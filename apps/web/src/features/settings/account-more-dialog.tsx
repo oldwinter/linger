@@ -16,6 +16,7 @@ import { Spinner } from "@/components/ui/spinner";
 import { ModalDialog } from "@/components/ui/modal-dialog";
 import { SegmentedTabs } from "@/components/ui/segmented-tabs";
 import { AppLogo } from "@/features/apps/app-logo";
+import { connectorMessages } from "@/features/apps/connectors.messages";
 import { writeClipboardText } from "@/lib/clipboard";
 import { connectionAuthorizationError } from "@/features/apps/authorization-error";
 import {
@@ -51,6 +52,14 @@ import { commonMessages } from "@/i18n/common.messages";
 import { translate } from "@/i18n/language";
 import type { Message } from "@/i18n/messages";
 import { useT } from "@/i18n/use-translation";
+import {
+  connectionSources,
+  invokeLocked,
+  parseCreatedConnection,
+  safeDialogError,
+  validConnections,
+  validProfileApps,
+} from "./account-more-dialog-guards";
 import { accountSettingsMessages } from "./account-settings.messages";
 import {
   PROFILE_FILE_ACCEPT,
@@ -75,31 +84,29 @@ const SOURCE_PANES: {
   { id: "ai", label: accountSettingsMessages.anotherAI },
 ];
 
-function collectManualSources({
-  externalAISummary,
-  pane,
-  uploadedFiles,
-}: {
+function collectManualSources(input: {
   externalAISummary: string;
   pane: SourcePane;
   uploadedFiles: UploadedProfileFile[];
 }):
   | { error: string }
   | { sources: TeamHubPersonalProfileGenerationSourceInput[] } {
-  if (pane === "ai") {
-    const summary = externalAISummary.trim();
+  if (input.pane === "ai") {
+    const summary = input.externalAISummary.trim();
     return summary
       ? { sources: [{ kind: "external_ai_summary", summary }] }
       : { error: translate(accountSettingsMessages.pasteSummaryFirst) };
   }
-  if (uploadedFiles.length === 0) {
+  if (input.uploadedFiles.length === 0) {
     return { error: translate(accountSettingsMessages.addFileFirst) };
   }
   return {
-    sources: uploadedFiles.slice(0, PROFILE_FILE_MAX_COUNT).map((file) => ({
-      kind: "input_version" as const,
-      input_version_id: file.inputVersionId,
-    })),
+    sources: input.uploadedFiles
+      .slice(0, PROFILE_FILE_MAX_COUNT)
+      .map((file) => ({
+        kind: "input_version" as const,
+        input_version_id: file.inputVersionId,
+      })),
   };
 }
 
@@ -124,6 +131,44 @@ function useExternalAISummary(onError: (message: string) => void) {
       setSummary(value);
     },
     summary,
+  };
+}
+
+function useProfileFilesUpload(
+  client: TeamHubClient,
+  tenantId: string,
+  mountedRef: RefObject<boolean>,
+  onError: (err: unknown, fallback: string) => void,
+) {
+  const [uploadedFiles, setUploadedFiles] = useState<UploadedProfileFile[]>([]);
+  const [uploadingFiles, setUploadingFiles] = useState(false);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const uploadLockRef = useRef(false);
+  const onSelect = (selected: File[]) => {
+    if (uploadLockRef.current || !selected.length) return;
+    uploadLockRef.current = true;
+    onError("", "");
+    setUploadingFiles(true);
+    void uploadProfileInputFiles(client, tenantId, selected)
+      .then((u) => mountedRef.current && setUploadedFiles((c) => [...c, ...u]))
+      .catch((e: unknown) =>
+        onError(e, translate(accountSettingsMessages.fileUploadFailed)),
+      )
+      .finally(() => {
+        uploadLockRef.current = false;
+        if (mountedRef.current) setUploadingFiles(false);
+      });
+  };
+  const onChoose = () => fileInputRef.current?.click();
+  const onRemove = (id: string) =>
+    setUploadedFiles((c) => c.filter((item) => item.inputVersionId !== id));
+  return {
+    fileInputRef,
+    onChoose,
+    onRemove,
+    onSelect,
+    uploadedFiles,
+    uploadingFiles,
   };
 }
 
@@ -155,25 +200,45 @@ export function AccountMoreDialog({
   const [selections, setSelections] = useState<
     TeamHubPersonalProfileSourceSelection[]
   >([]);
-  const [uploadedFiles, setUploadedFiles] = useState<UploadedProfileFile[]>([]);
-  const [uploadingFiles, setUploadingFiles] = useState(false);
   const [pane, setPane] = useState<SourcePane>(startPane);
   const [error, setError] = useState("");
   const externalAI = useExternalAISummary(setError);
-  const fileInputRef = useRef<HTMLInputElement>(null);
   const automaticallyAddedConnectionId = useRef("");
   const startedWith = useRef(false);
+  const mountedRef = useRef(true);
+  const actionLockRef = useRef(false);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => void (mountedRef.current = false);
+  }, []);
+  const connectFallback = t(connectorMessages.connectionNotStarted);
+  const actionFallback = t(connectorMessages.connectionActionFailed);
+  const setSafeError = (err: unknown, fb: string) =>
+    mountedRef.current && setError(fb ? safeDialogError(err, fb) : "");
+  const files = useProfileFilesUpload(
+    client,
+    tenantId,
+    mountedRef,
+    setSafeError,
+  );
   const createConnection = useMutation({
     mutationFn: (appKey: TeamHubExternalAppKey) =>
       client.createExternalConnection(appKey),
-    onError: (connectError) => {
-      setError(connectError.message);
-    },
+    onError: (err) => setSafeError(err, connectFallback),
+    onSettled: () => void (actionLockRef.current = false),
     onSuccess: async (connection) => {
-      if (connection.connect_url && !openOAuthUrl(connection.connect_url)) {
-        setBlockedConnectUrl(connection.connect_url);
+      const valid = parseCreatedConnection(connection);
+      if (!valid) {
+        setSafeError(null, connectFallback);
+        return;
       }
-      setFlowConnectionId(connection.id);
+      if (
+        valid.connectUrl &&
+        !openOAuthUrl(valid.connectUrl) &&
+        mountedRef.current
+      )
+        setBlockedConnectUrl(valid.connectUrl);
+      if (mountedRef.current) setFlowConnectionId(valid.id);
       await queryClient.invalidateQueries({
         queryKey: externalConnectionsQueryKey(),
       });
@@ -182,31 +247,39 @@ export function AccountMoreDialog({
   const generate = useMutation({
     mutationFn: (sources: TeamHubPersonalProfileGenerationSourceInput[]) =>
       client.createPersonalProfileGeneration(tenantId, { sources }),
-    onError: (generateError: Error) => setError(generateError.message),
+    onError: (err: unknown) => setSafeError(err, actionFallback),
+    onSettled: () => void (actionLockRef.current = false),
     onSuccess: async () => {
-      await Promise.all([
-        queryClient.invalidateQueries({
-          queryKey: personalProfileQueryKey(tenantId),
-        }),
-        queryClient.invalidateQueries({
-          queryKey: accountProfileQueryKey(tenantId),
-        }),
-        queryClient.invalidateQueries({
-          queryKey: personalProfileGenerationsQueryKey(tenantId),
-        }),
-        queryClient.invalidateQueries({
-          queryKey: externalConnectionsQueryKey(),
-        }),
-      ]);
-      onClose();
+      await Promise.all(
+        [
+          personalProfileQueryKey(tenantId),
+          accountProfileQueryKey(tenantId),
+          personalProfileGenerationsQueryKey(tenantId),
+          externalConnectionsQueryKey(),
+        ].map((queryKey) => queryClient.invalidateQueries({ queryKey })),
+      );
+      if (mountedRef.current) onClose();
     },
   });
 
+  const { mutate: createExternal } = createConnection;
   const { mutate: generateSources } = generate;
+  const busy = createConnection.isPending || generate.isPending;
+  const lockRun = (fb: string, fn: () => void) =>
+    !busy && invokeLocked(actionLockRef, fn, (e) => setSafeError(e, fb));
+  const startGenerate = (
+    sources: TeamHubPersonalProfileGenerationSourceInput[],
+    clearFlow = false,
+  ) =>
+    lockRun(actionFallback, () => {
+      setError("");
+      if (clearFlow) setFlowConnectionId("");
+      generateSources(sources);
+    });
   // TeamHub lists only Connections that are not revoked.
-  const visibleConnections = connections.data?.connections ?? [];
+  const visibleConnections = validConnections(connections.data?.connections);
   const flowConnection = visibleConnections.find(
-    (connection) => connection.id === flowConnectionId,
+    (c) => c.id === flowConnectionId,
   );
   const pendingAuthError = flowConnection
     ? connectionAuthorizationError(flowConnection)
@@ -218,66 +291,81 @@ export function AccountMoreDialog({
     profileSourcePolicy(flowConnection.provider).selection !== "fixed"
       ? flowConnection
       : selectionConnection;
-  const displayError = pendingAuthError || error;
+  const displayError = pendingAuthError
+    ? safeDialogError(pendingAuthError, actionFallback)
+    : error
+      ? safeDialogError(error, actionFallback)
+      : "";
 
   useEffect(() => {
-    if (!flowConnection || pendingAuthError) return;
-    if (flowConnection.status !== "active") return;
-    if (profileSourcePolicy(flowConnection.provider).selection !== "fixed") {
+    if (
+      !flowConnection ||
+      pendingAuthError ||
+      flowConnection.status !== "active"
+    )
       return;
-    }
+    if (profileSourcePolicy(flowConnection.provider).selection !== "fixed")
+      return;
     if (automaticallyAddedConnectionId.current === flowConnection.id) return;
-    automaticallyAddedConnectionId.current = flowConnection.id;
-    generateSources(connectionSources(flowConnection, []));
-  }, [flowConnection, generateSources, pendingAuthError]);
+    invokeLocked(
+      actionLockRef,
+      () => {
+        automaticallyAddedConnectionId.current = flowConnection.id;
+        generateSources(connectionSources(flowConnection, []));
+      },
+      (err) =>
+        mountedRef.current && setError(safeDialogError(err, actionFallback)),
+    );
+  }, [actionFallback, flowConnection, generateSources, pendingAuthError]);
 
   // Starting an app connects it only when its row would offer Add or Choose;
   // a pending or expired connection stays on its row's Continue or Open Apps.
   // Desktop loopback callbacks are single-use, so a stale pending connection
   // does not block starting a fresh authorization.
   useEffect(() => {
-    if (!startWith || startedWith.current) return;
-    if (!apps.data || !connections.data) return;
+    if (!startWith || startedWith.current || !apps.data || !connections.data)
+      return;
     startedWith.current = true;
-    const app = apps.data.apps.find((item) => item.key === startWith);
-    const own = connections.data.connections.filter(
+    const app = validProfileApps(apps.data.apps).find(
+      (item) => item.key === startWith,
+    );
+    const own = validConnections(connections.data.connections).filter(
       (connection) => connection.provider === startWith,
     );
     if (
       app?.availability !== "available" ||
       activeExternalConnections(own).length ||
       own.some(
-        (connection) =>
-          (connection.status === "pending" &&
-            canResumePendingExternalConnection(connection.provider)) ||
-          externalConnectionNeedsAttention(connection),
+        (c) =>
+          (c.status === "pending" &&
+            canResumePendingExternalConnection(c.provider)) ||
+          externalConnectionNeedsAttention(c),
       )
-    ) {
+    )
       return;
-    }
-    createConnection.mutate(app.key);
-  }, [apps.data, connections.data, createConnection, startWith]);
+    invokeLocked(
+      actionLockRef,
+      () => createExternal(app.key),
+      (err) =>
+        mountedRef.current && setError(safeDialogError(err, connectFallback)),
+    );
+  }, [apps.data, connectFallback, connections.data, createExternal, startWith]);
 
   function generateManualSources() {
+    if (actionLockRef.current || busy) return;
     const result = collectManualSources({
       externalAISummary: externalAI.summary,
       pane,
-      uploadedFiles,
+      uploadedFiles: files.uploadedFiles,
     });
     if ("error" in result) {
       setError(result.error);
       return;
     }
-    setError("");
-    generate.mutate(result.sources);
+    startGenerate(result.sources);
   }
 
-  const profileApps = (apps.data?.apps ?? []).filter(
-    (app) =>
-      app.capabilities.includes("personal_wiki_import") &&
-      profileSourcePolicy(app.key).selection !== "unsupported",
-  );
-  const busy = createConnection.isPending || generate.isPending;
+  const profileApps = validProfileApps(apps.data?.apps);
 
   return (
     <ModalDialog
@@ -289,10 +377,10 @@ export function AccountMoreDialog({
           addDisabled={
             pane === "ai"
               ? !externalAI.summary.trim()
-              : pane === "files" && uploadedFiles.length === 0
+              : pane === "files" && files.uploadedFiles.length === 0
           }
-          showAddButton={pane !== "accounts" || uploadedFiles.length > 0}
-          uploadingFiles={uploadingFiles}
+          showAddButton={pane !== "accounts" || files.uploadedFiles.length > 0}
+          uploadingFiles={files.uploadingFiles}
           onAdd={() => void generateManualSources()}
           onClose={onClose}
           onContinueInBrowser={() => {
@@ -306,7 +394,15 @@ export function AccountMoreDialog({
       title={t(accountSettingsMessages.addToProfile)}
     >
       <div className="px-5 pt-1">
-        <AccountMorePaneNav pane={pane} onPaneChange={setPane} />
+        <SegmentedTabs
+          items={SOURCE_PANES.map((item) => ({
+            id: item.id,
+            label: t(item.label),
+          }))}
+          label={t(accountSettingsMessages.profileSources)}
+          onChange={setPane}
+          value={pane}
+        />
       </div>
       {/* One height for every tab, so switching never resizes the dialog. */}
       <div className="workspace-scrollbar h-[min(420px,calc(100vh-16rem))] overflow-y-auto px-5 py-4">
@@ -326,69 +422,37 @@ export function AccountMoreDialog({
               setSelectionConnection(null);
               setSelections([]);
             }}
-            onConnect={(appKey) => {
-              setError("");
-              setBlockedConnectUrl("");
-              createConnection.mutate(appKey);
-            }}
+            onConnect={(appKey) =>
+              lockRun(connectFallback, () => {
+                setError("");
+                setBlockedConnectUrl("");
+                createExternal(appKey);
+              })
+            }
             onContinueAuthorization={(connection, connectUrl) => {
               setFlowConnectionId(connection.id);
               setBlockedConnectUrl("");
-              if (!openOAuthUrl(connectUrl)) {
-                setBlockedConnectUrl(connectUrl);
-              }
+              if (!openOAuthUrl(connectUrl)) setBlockedConnectUrl(connectUrl);
             }}
-            onGenerate={(connection, selected) => {
-              setError("");
-              setFlowConnectionId("");
-              generate.mutate(connectionSources(connection, selected));
-            }}
+            onGenerate={(connection, selected) =>
+              startGenerate(connectionSources(connection, selected), true)
+            }
             onSelectionsChange={setSelections}
             onUse={(connection) => {
-              setError("");
-              setFlowConnectionId("");
               if (
                 profileSourcePolicy(connection.provider).selection !== "fixed"
               ) {
+                setError("");
+                setFlowConnectionId("");
                 setSelectionConnection(connection);
                 setSelections([]);
                 return;
               }
-              generate.mutate(connectionSources(connection, []));
+              startGenerate(connectionSources(connection, []), true);
             }}
           />
         ) : null}
-        {pane === "files" ? (
-          <AccountMoreFilesPane
-            fileInputRef={fileInputRef}
-            uploadedFiles={uploadedFiles}
-            uploadingFiles={uploadingFiles}
-            onChoose={() => fileInputRef.current?.click()}
-            onRemove={(inputVersionId) =>
-              setUploadedFiles((current) =>
-                current.filter(
-                  (item) => item.inputVersionId !== inputVersionId,
-                ),
-              )
-            }
-            onSelect={(selected) => {
-              setError("");
-              setUploadingFiles(true);
-              void uploadProfileInputFiles(client, tenantId, selected)
-                .then((uploaded) => {
-                  setUploadedFiles((current) => [...current, ...uploaded]);
-                })
-                .catch((uploadError: unknown) => {
-                  setError(
-                    uploadError instanceof Error
-                      ? uploadError.message
-                      : translate(accountSettingsMessages.fileUploadFailed),
-                  );
-                })
-                .finally(() => setUploadingFiles(false));
-            }}
-          />
-        ) : null}
+        {pane === "files" ? <AccountMoreFilesPane {...files} /> : null}
         {pane === "ai" ? (
           <AccountMoreExternalAIPane
             promptCopied={externalAI.promptCopied}
@@ -410,44 +474,7 @@ export function AccountMoreDialog({
   );
 }
 
-function AccountMorePaneNav({
-  onPaneChange,
-  pane,
-}: {
-  onPaneChange: (pane: SourcePane) => void;
-  pane: SourcePane;
-}) {
-  const t = useT();
-  return (
-    <SegmentedTabs
-      items={SOURCE_PANES.map((item) => ({
-        id: item.id,
-        label: t(item.label),
-      }))}
-      label={t(accountSettingsMessages.profileSources)}
-      onChange={onPaneChange}
-      value={pane}
-    />
-  );
-}
-
-function AccountMoreAccountsPane({
-  appsPending,
-  busy,
-  client,
-  onBackSelection,
-  onConnect,
-  onContinueAuthorization,
-  onGenerate,
-  onSelectionsChange,
-  onUse,
-  pickerConnection,
-  profileApps,
-  selections,
-  tenantId,
-  visibleConnections,
-  waiting,
-}: {
+function AccountMoreAccountsPane(props: {
   appsPending: boolean;
   busy: boolean;
   client: TeamHubClient;
@@ -473,16 +500,16 @@ function AccountMoreAccountsPane({
   waiting: boolean;
 }) {
   const t = useT();
-  if (pickerConnection) {
+  if (props.pickerConnection) {
     return (
       <AccountMoreSelectionStep
-        busy={busy}
-        client={client}
-        connection={pickerConnection}
-        selections={selections}
-        onBack={onBackSelection}
-        onGenerate={onGenerate}
-        onSelectionsChange={onSelectionsChange}
+        busy={props.busy}
+        client={props.client}
+        connection={props.pickerConnection}
+        selections={props.selections}
+        onBack={props.onBackSelection}
+        onGenerate={props.onGenerate}
+        onSelectionsChange={props.onSelectionsChange}
       />
     );
   }
@@ -490,34 +517,34 @@ function AccountMoreAccountsPane({
   return (
     <section>
       <div className="mt-3">
-        {appsPending ? (
+        {props.appsPending ? (
           <p className="flex items-center gap-2 py-3 text-sm text-muted-foreground">
             <Spinner size={15} />
             {t(accountSettingsMessages.loadingAccounts)}
           </p>
-        ) : profileApps.length === 0 ? (
+        ) : props.profileApps.length === 0 ? (
           <p className="py-3 text-sm text-muted-foreground">
             {t(accountSettingsMessages.profileAppsUnavailable)}
           </p>
         ) : (
-          profileApps.map((app) => (
+          props.profileApps.map((app) => (
             <AppConnectRow
               app={app}
-              busy={busy}
-              client={client}
-              connections={visibleConnections.filter(
+              busy={props.busy}
+              client={props.client}
+              connections={props.visibleConnections.filter(
                 (connection) => connection.provider === app.key,
               )}
               key={app.key}
-              onConnect={() => onConnect(app.key)}
-              onContinueAuthorization={onContinueAuthorization}
-              onUse={onUse}
-              tenantId={tenantId}
+              onConnect={() => props.onConnect(app.key)}
+              onContinueAuthorization={props.onContinueAuthorization}
+              onUse={props.onUse}
+              tenantId={props.tenantId}
             />
           ))
         )}
       </div>
-      {waiting ? (
+      {props.waiting ? (
         <p
           className="mt-3 flex items-center gap-2 text-xs text-muted-foreground"
           role="status"
@@ -536,15 +563,7 @@ function AccountMoreAccountsPane({
   );
 }
 
-function AccountMoreSelectionStep({
-  onBack,
-  busy,
-  client,
-  connection,
-  onGenerate,
-  onSelectionsChange,
-  selections,
-}: {
+function AccountMoreSelectionStep(props: {
   busy: boolean;
   client: TeamHubClient;
   connection: TeamHubExternalConnection;
@@ -558,11 +577,12 @@ function AccountMoreSelectionStep({
   ) => void;
   selections: TeamHubPersonalProfileSourceSelection[];
 }) {
+  const { connection } = props;
   const t = useT();
   const policy = profileSourcePolicy(connection.provider);
   const submitLabel = profileSourceSubmitLabel(
     connection.provider,
-    selections.length,
+    props.selections.length,
     t,
   );
   return (
@@ -570,7 +590,7 @@ function AccountMoreSelectionStep({
       <Button
         aria-label={t(accountSettingsMessages.backToAccounts)}
         className="mb-4"
-        onClick={onBack}
+        onClick={props.onBack}
         size="compact"
         tone="ghost"
       >
@@ -591,9 +611,9 @@ function AccountMoreSelectionStep({
         </p>
       </div>
       <ProviderSelectionPicker
-        client={client}
+        client={props.client}
         connectionId={connection.id}
-        onChange={onSelectionsChange}
+        onChange={props.onSelectionsChange}
         provider={
           connection.provider as
             | "discord"
@@ -602,14 +622,15 @@ function AccountMoreSelectionStep({
             | "notion"
             | "slack"
         }
-        selections={selections}
+        selections={props.selections}
       />
       <Button
         className="mt-4"
         disabled={
-          busy || (policy.selection === "required" && selections.length === 0)
+          props.busy ||
+          (policy.selection === "required" && props.selections.length === 0)
         }
-        onClick={() => onGenerate(connection, selections)}
+        onClick={() => props.onGenerate(connection, props.selections)}
         size="compact"
         tone="primary"
       >
@@ -619,14 +640,7 @@ function AccountMoreSelectionStep({
   );
 }
 
-function AccountMoreFilesPane({
-  fileInputRef,
-  onChoose,
-  onRemove,
-  onSelect,
-  uploadedFiles,
-  uploadingFiles,
-}: {
+function AccountMoreFilesPane(props: {
   fileInputRef: RefObject<HTMLInputElement | null>;
   onChoose: () => void;
   onRemove: (inputVersionId: string) => void;
@@ -645,12 +659,12 @@ function AccountMoreFilesPane({
         onChange={(event) => {
           const selected = Array.from(event.target.files ?? []).slice(
             0,
-            PROFILE_FILE_MAX_COUNT - uploadedFiles.length,
+            PROFILE_FILE_MAX_COUNT - props.uploadedFiles.length,
           );
           event.target.value = "";
-          onSelect(selected);
+          props.onSelect(selected);
         }}
-        ref={fileInputRef}
+        ref={props.fileInputRef}
         type="file"
       />
       <button
@@ -658,18 +672,19 @@ function AccountMoreFilesPane({
         aria-label={t(accountSettingsMessages.chooseFiles)}
         className="flex w-full flex-col items-center justify-center gap-1.5 rounded-xl bg-muted/60 px-4 py-10 text-center transition-colors duration-150 hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-60 motion-reduce:transition-none"
         disabled={
-          uploadingFiles || uploadedFiles.length >= PROFILE_FILE_MAX_COUNT
+          props.uploadingFiles ||
+          props.uploadedFiles.length >= PROFILE_FILE_MAX_COUNT
         }
-        onClick={onChoose}
+        onClick={props.onChoose}
         type="button"
       >
         <Icon
           className={
-            uploadingFiles
+            props.uploadingFiles
               ? "motion-safe:animate-spin text-muted-foreground"
               : "text-muted-foreground"
           }
-          icon={uploadingFiles ? Loading03Icon : Attachment01Icon}
+          icon={props.uploadingFiles ? Loading03Icon : Attachment01Icon}
           size={20}
         />
         <span className="text-sm font-medium text-foreground">
@@ -680,7 +695,7 @@ function AccountMoreFilesPane({
         </span>
       </button>
       <ul className="mt-3 space-y-1.5">
-        {uploadedFiles.map((file) => (
+        {props.uploadedFiles.map((file) => (
           <li
             className="flex items-center justify-between gap-2 rounded-lg border border-border bg-card px-2.5 py-1.5 text-sm"
             key={file.inputVersionId}
@@ -691,7 +706,7 @@ function AccountMoreFilesPane({
               aria-label={t(accountSettingsMessages.removeFile, {
                 name: file.name,
               })}
-              onClick={() => onRemove(file.inputVersionId)}
+              onClick={() => props.onRemove(file.inputVersionId)}
               size="compactIcon"
               tone="ghost"
             >
@@ -704,12 +719,7 @@ function AccountMoreFilesPane({
   );
 }
 
-function AccountMoreExternalAIPane({
-  onCopyPrompt,
-  onSummaryChange,
-  promptCopied,
-  summary,
-}: {
+function AccountMoreExternalAIPane(props: {
   onCopyPrompt: () => void;
   onSummaryChange: (value: string) => void;
   promptCopied: boolean;
@@ -717,7 +727,7 @@ function AccountMoreExternalAIPane({
 }) {
   const t = useT();
   const copyLabel = t(
-    promptCopied
+    props.promptCopied
       ? accountSettingsMessages.promptCopied
       : accountSettingsMessages.copyPrompt,
   );
@@ -733,12 +743,12 @@ function AccountMoreExternalAIPane({
           </span>
           <Button
             aria-label={copyLabel}
-            onClick={onCopyPrompt}
+            onClick={props.onCopyPrompt}
             size="compactIcon"
             title={copyLabel}
             tone="ghost"
           >
-            {promptCopied ? (
+            {props.promptCopied ? (
               <Icon icon={Tick02Icon} size={14} />
             ) : (
               <Icon icon={Copy01Icon} size={14} />
@@ -762,26 +772,16 @@ function AccountMoreExternalAIPane({
         <textarea
           className="ui-field-control min-h-32 w-full resize-y py-2"
           maxLength={65_536}
-          onChange={(event) => onSummaryChange(event.target.value)}
+          onChange={(event) => props.onSummaryChange(event.target.value)}
           placeholder={t(accountSettingsMessages.aiSummaryPlaceholder)}
-          value={summary}
+          value={props.summary}
         />
       </label>
     </section>
   );
 }
 
-function AccountMoreFooter({
-  addDisabled,
-  blockedConnectUrl,
-  busy,
-  generatePending,
-  onAdd,
-  onClose,
-  onContinueInBrowser,
-  showAddButton,
-  uploadingFiles,
-}: {
+function AccountMoreFooter(props: {
   addDisabled: boolean;
   blockedConnectUrl: string;
   busy: boolean;
@@ -795,19 +795,19 @@ function AccountMoreFooter({
   const t = useT();
   return (
     <>
-      {blockedConnectUrl ? (
-        <Button onClick={onContinueInBrowser} tone="primary">
+      {props.blockedConnectUrl ? (
+        <Button onClick={props.onContinueInBrowser} tone="primary">
           {t(accountSettingsMessages.continueInBrowser)}
         </Button>
       ) : null}
-      <Button disabled={busy} onClick={onClose}>
+      <Button disabled={props.busy} onClick={props.onClose}>
         {t(commonMessages.cancel)}
       </Button>
-      {showAddButton ? (
+      {props.showAddButton ? (
         <Button
-          disabled={busy || uploadingFiles || addDisabled}
-          loading={generatePending}
-          onClick={onAdd}
+          disabled={props.busy || props.uploadingFiles || props.addDisabled}
+          loading={props.generatePending}
+          onClick={props.onAdd}
           tone="primary"
         >
           {t(accountSettingsMessages.add)}
@@ -817,16 +817,7 @@ function AccountMoreFooter({
   );
 }
 
-function AppConnectRow({
-  app,
-  busy,
-  client,
-  connections,
-  onConnect,
-  onContinueAuthorization,
-  onUse,
-  tenantId,
-}: {
+function AppConnectRow(props: {
   app: TeamHubExternalApp;
   busy: boolean;
   client: TeamHubClient;
@@ -839,6 +830,7 @@ function AppConnectRow({
   onUse: (connection: TeamHubExternalConnection) => void;
   tenantId: string;
 }) {
+  const { app, busy, client, connections, tenantId } = props;
   const t = useT();
   const active = activeExternalConnections(connections);
   const needsAttention = connections.some(externalConnectionNeedsAttention);
@@ -913,7 +905,7 @@ function AppConnectRow({
           <Button
             aria-label={actionLabel}
             disabled={busy}
-            onClick={() => onUse(singleActive)}
+            onClick={() => props.onUse(singleActive)}
             size="compact"
           >
             {actionText}
@@ -926,7 +918,10 @@ function AppConnectRow({
               })}
               disabled={busy}
               onClick={() =>
-                onContinueAuthorization(pendingConnection, pendingConnectUrl)
+                props.onContinueAuthorization(
+                  pendingConnection,
+                  pendingConnectUrl,
+                )
               }
               size="compact"
             >
@@ -951,7 +946,7 @@ function AppConnectRow({
           <Button
             aria-label={actionLabel}
             disabled={busy || unavailable}
-            onClick={onConnect}
+            onClick={props.onConnect}
             size="compact"
           >
             {actionText}
@@ -980,7 +975,7 @@ function AppConnectRow({
                       { app: app.display_name, account: identity },
                     )}
                     disabled={busy}
-                    onClick={() => onUse(connection)}
+                    onClick={() => props.onUse(connection)}
                     size="compact"
                   >
                     {actionText}
@@ -1022,17 +1017,4 @@ function AppConnectRow({
       ) : null}
     </div>
   );
-}
-
-function connectionSources(
-  connection: TeamHubExternalConnection,
-  selected: TeamHubPersonalProfileSourceSelection[],
-): TeamHubPersonalProfileGenerationSourceInput[] {
-  return [
-    {
-      kind: "connection",
-      connection_id: connection.id,
-      ...(selected.length ? { selections: selected } : {}),
-    },
-  ];
 }

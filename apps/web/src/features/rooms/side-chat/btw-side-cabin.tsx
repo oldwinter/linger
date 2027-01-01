@@ -25,6 +25,7 @@ import { Select, SelectItem } from "@/components/ui/select";
 import { idempotencyHeader, teamHubData } from "@/features/teamhub/teamhub-api";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 import { TeamHubError } from "@/features/teamhub/teamhub-error";
+import { teamHubErrorText } from "@/features/teamhub/teamhub-error-text";
 import type {
   TeamHubAgentReasoningEffort,
   TeamHubMessage,
@@ -34,6 +35,7 @@ import { useT } from "@/i18n/use-translation";
 import { uxA11yW2Messages as uxa } from "@/i18n/ux-a11y-w2.messages";
 import { compactAriaTarget } from "@/lib/aria-target";
 import { cn } from "@/lib/cn";
+import { formatSafeUiError } from "@/lib/safe-error-detail";
 
 import { reasoningEffortLabel } from "../members/use-agent-model-selection";
 import type { MainRunSteerableInfo } from "../room-connectivity";
@@ -171,6 +173,8 @@ export function BtwSideCabin({
   const mountedRef = useRef(true);
   const composingRef = useRef(false);
   const recapComposingRef = useRef(false);
+  const sendInFlightRef = useRef(false);
+  const recapInFlightRef = useRef(false);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
 
@@ -342,11 +346,14 @@ export function BtwSideCabin({
     onError: (cause) => {
       setFeedback({
         text:
-          cause instanceof Error && cause.message.trim()
-            ? cause.message
-            : t(m.sendFailed),
+          cause instanceof TeamHubError
+            ? teamHubErrorText(cause, t)
+            : formatSafeUiError(cause, t(m.sendFailed)),
         tone: "danger",
       });
+    },
+    onSettled: () => {
+      sendInFlightRef.current = false;
     },
   });
 
@@ -388,11 +395,14 @@ export function BtwSideCabin({
       }
       setFeedback({
         text:
-          cause instanceof Error && cause.message.trim()
-            ? cause.message
-            : t(m.recapFailed),
+          cause instanceof TeamHubError
+            ? teamHubErrorText(cause, t)
+            : formatSafeUiError(cause, t(m.recapFailed)),
         tone: "danger",
       });
+    },
+    onSettled: () => {
+      recapInFlightRef.current = false;
     },
   });
 
@@ -408,10 +418,22 @@ export function BtwSideCabin({
 
   function handleSendSubmit(event?: FormEvent<HTMLFormElement>) {
     event?.preventDefault();
-    if (composingRef.current || sendMutation.isPending) return;
+    if (
+      composingRef.current ||
+      sendInFlightRef.current ||
+      sendMutation.isPending
+    ) {
+      return;
+    }
     const trimmed = draft.trim();
     if (!trimmed) return;
-    sendMutation.mutate(trimmed);
+    sendInFlightRef.current = true;
+    try {
+      sendMutation.mutate(trimmed);
+    } catch (cause) {
+      sendInFlightRef.current = false;
+      throw cause;
+    }
   }
 
   function handleDraftKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
@@ -470,7 +492,13 @@ export function BtwSideCabin({
 
   function handleSubmitRecap(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (recapComposingRef.current || recapMutation.isPending) return;
+    if (
+      recapComposingRef.current ||
+      recapInFlightRef.current ||
+      recapMutation.isPending
+    ) {
+      return;
+    }
     const trimmed = recapSummary.trim();
     if (!trimmed) {
       setFeedback({ text: t(m.recapEmptyError), tone: "danger" });
@@ -485,7 +513,13 @@ export function BtwSideCabin({
       setFeedback({ text: t(m.recapIdleDegradedNotice), tone: "neutral" });
       return;
     }
-    recapMutation.mutate({ activeCabinId: cabinId, summary: trimmed });
+    recapInFlightRef.current = true;
+    try {
+      recapMutation.mutate({ activeCabinId: cabinId, summary: trimmed });
+    } catch (cause) {
+      recapInFlightRef.current = false;
+      throw cause;
+    }
   }
 
   interface BtwExportVariables {

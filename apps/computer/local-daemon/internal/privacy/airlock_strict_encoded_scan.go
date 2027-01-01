@@ -26,34 +26,82 @@ func appendStringEncodedInspectionSlots(raw string, trusted opaqueTokenChecker, 
 }
 
 func appendStringEncodedInspectionSlotsDepth(raw string, depth int, trusted opaqueTokenChecker, slots *[]textSlot) {
-	if raw == "" {
+	if raw == "" || (trusted != nil && trusted(strictDoSAbortedQueryKind, "")) {
 		return
 	}
 	if depth <= maxBase64DecodeDepth && hasZeroWidthFormatRune(raw) {
 		if stripped := stripZeroWidthFormatRunes(raw); stripped != "" && stripped != raw {
 			appendStringEncodedInspectionSlotsNormalized(stripped, depth, trusted, slots)
+			if trusted != nil && trusted(strictDoSAbortedQueryKind, "") {
+				return
+			}
 		}
 		if nlNorm, hasLineSep := normalizeUnicodeLineSeparatorsToNewline3305(raw); hasLineSep && nlNorm != "" && nlNorm != raw {
 			appendStringEncodedInspectionSlotsNormalized(nlNorm, depth, trusted, slots)
+			if trusted != nil && trusted(strictDoSAbortedQueryKind, "") {
+				return
+			}
 		}
 	}
 	appendStringEncodedInspectionSlotsNormalized(raw, depth, trusted, slots)
 }
 
 func appendStringEncodedInspectionSlotsNormalized(raw string, depth int, trusted opaqueTokenChecker, slots *[]textSlot) {
-	if containsDataSchemeASCII(raw) {
-		for _, cand := range findInspectionDataURICandidates(raw) {
-			inspectSingleDataURISlotDepth(cand, depth, trusted, slots)
+	if findNextDataSchemeASCII3338(raw, 0) >= 0 {
+		cands := findInspectionDataURICandidates(raw)
+		if trusted != nil && len(cands) > 0 && cands[len(cands)-1].oversizedBase64 {
+			trusted(strictOversizedBase64RecordKind, "oversized_base64")
+			if trusted(strictFastAbortEligibleQueryKind, "") {
+				trusted(strictDoSAbortedRecordKind, "oversized_base64")
+			}
+			return
+		}
+		for _, cand := range cands {
+			if trusted != nil && exceedsDoublePercentAmplification3338(cand.raw) {
+				trusted(strictEncodingDepthRecordKind, "encoding_depth_exceeded")
+				if trusted(strictFastAbortEligibleQueryKind, "") {
+					trusted(strictDoSAbortedRecordKind, "encoding_depth_exceeded")
+				}
+				return
+			}
+			inspectSingleDataURISlotDepthMode3464(cand, depth, trusted, slots, true)
+			if trusted != nil && trusted(strictDoSAbortedQueryKind, "") {
+				return
+			}
+		}
+		inspectSpacedPlainDataURICandidates3386(raw, depth, trusted, slots)
+		if trusted != nil && trusted(strictDoSAbortedQueryKind, "") {
+			return
 		}
 	}
-	if looksLikeStandaloneBase64(raw) {
-		appendStandaloneBase64InspectionSlotsDepth(raw, depth, trusted, slots)
+	appendStandaloneBase64InspectionSlotsDepth(raw, depth, trusted, slots)
+	if trusted != nil && trusted(strictDoSAbortedQueryKind, "") {
+		return
 	}
 	appendEmbeddedBase64InspectionSlots(raw, depth, trusted, slots)
+	if trusted != nil && trusted(strictDoSAbortedQueryKind, "") {
+		return
+	}
 	appendMultilineWrappedBase64Slots(raw, depth, trusted, slots)
+	if trusted != nil && trusted(strictDoSAbortedQueryKind, "") {
+		return
+	}
+	appendSpaceSplitBase64Slots3366(raw, depth, trusted, slots)
+	if trusted != nil && trusted(strictDoSAbortedQueryKind, "") {
+		return
+	}
+	appendDelimitedOrQuotedBase64Slots3378(raw, depth, trusted, slots)
+	if trusted != nil && trusted(strictDoSAbortedQueryKind, "") {
+		return
+	}
+	scanMixedAlnumShortChunkRuns3502(raw, depth, trusted, slots)
 }
 
 func inspectSingleDataURISlotDepth(cand inspectionDataURICandidate, depth int, trusted opaqueTokenChecker, slots *[]textSlot) {
+	inspectSingleDataURISlotDepthMode3464(cand, depth, trusted, slots, false)
+}
+
+func inspectSingleDataURISlotDepthMode3464(cand inspectionDataURICandidate, depth int, trusted opaqueTokenChecker, slots *[]textSlot, outerScanned bool) {
 	if cand.oversizedBase64 {
 		if trusted != nil {
 			trusted(strictOversizedBase64RecordKind, "oversized_base64")
@@ -61,6 +109,10 @@ func inspectSingleDataURISlotDepth(cand inspectionDataURICandidate, depth int, t
 		return
 	}
 	raw := cand.raw
+	if trusted != nil && exceedsDoublePercentAmplification3338(raw) {
+		trusted(strictEncodingDepthRecordKind, "encoding_depth_exceeded")
+		return
+	}
 	collectDataURIParameterSlots(raw, trusted, slots)
 	if beforeFrag, frag, hasFrag := strings.Cut(raw, "#"); hasFrag && frag != "" {
 		appendReadOnlyTextSlot(frag, false, slots)
@@ -73,20 +125,52 @@ func inspectSingleDataURISlotDepth(cand inspectionDataURICandidate, depth int, t
 	}
 	if payload, verbatim := verbatimPlainDataURIPayload(raw); verbatim {
 		if depth < maxBase64DecodeDepth {
+			if outerScanned && len(payload) > largeFastAbortRawThresh3464 &&
+				strings.IndexByte(payload, '\n') < 0 && strings.IndexByte(payload, '\r') < 0 &&
+				findNextDataSchemeASCII3338(payload, 0) < 0 && !hasZeroWidthFormatRune(payload) &&
+				!looksLikeStandaloneBase64(payload) {
+				appendDelimitedOrQuotedBase64Slots3378(payload[:min(len(payload), 256)], depth+1, trusted, slots)
+				return
+			}
 			appendStringEncodedInspectionSlotsDepth(payload, depth+1, trusted, slots)
 		}
 		return
 	}
-	if _, dec, ok := decodeDataURI(raw); ok {
+	var decodedText string
+	var decodedBytes []byte
+	var decodedOK bool
+	if len(raw) > largeDecodedPercentFixpointThresh3338 {
+		if text, ok, handled := decodeLargePlainDataURI3338(raw); handled {
+			decodedText, decodedOK = text, ok
+		} else if dec, ok, handledB64 := decodeLargeBase64DataURI3386(raw); handledB64 {
+			if ok && !isValidAuditableTextBytes(dec) && fastAbortLargeMalformedDataURI3386(raw, trusted) {
+				return
+			}
+			decodedBytes, decodedOK = dec, ok
+		} else if _, dec, ok := decodeDataURI(raw); ok {
+			decodedBytes, decodedOK = dec, true
+		}
+	} else if _, dec, ok := decodeDataURI(raw); ok {
+		decodedBytes, decodedOK = dec, true
+	}
+	if decodedOK {
 		if depth >= maxBase64DecodeDepth {
-			if isValidAuditableTextBytes(dec) && trusted != nil {
+			if decodedBytes == nil {
+				decodedBytes = []byte(decodedText)
+			}
+			if isValidAuditableTextBytes(decodedBytes) && trusted != nil {
 				trusted(strictEncodingDepthRecordKind, "encoding_depth_exceeded")
 			}
 			return
 		}
-		text := string(dec)
-		appendReadOnlyTextSlot(text, false, slots)
-		appendDecodedTextInspectionSlots(text, depth+1, trusted, slots)
+		if decodedText == "" {
+			decodedText = string(decodedBytes)
+		}
+		appendReadOnlyTextSlot(decodedText, false, slots)
+		appendDecodedTextInspectionSlots(decodedText, depth+1, trusted, slots)
+		return
+	}
+	if fastAbortLargeMalformedDataURI3386(raw, trusted) {
 		return
 	}
 	// Fallback inspection for malformed headers (e.g. duplicate ;base64 or
@@ -155,21 +239,7 @@ func decodePercentBestEffort(s string) string {
 }
 
 func appendDecodedTextInspectionSlots(decodedText string, depth int, trusted opaqueTokenChecker, slots *[]textSlot) {
-	if decodedText == "" {
-		return
-	}
-	if trusted != nil {
-		if reason, opaque := findStrictOpaqueStringTree(decodedText, 0, 0); opaque {
-			recordStrictOpaqueReason(trusted, reason)
-		}
-	}
-	if unescaped, changed := unescapeJSONUnicodeEscapes(decodedText); changed {
-		appendReadOnlyTextSlot(unescaped, false, slots)
-		appendStringEncodedInspectionSlotsDepth(unescaped, depth, trusted, slots)
-	}
-	appendDecodedPercentSlotsDepth3305(decodedText, depth, trusted, slots)
-	appendStringEncodedInspectionSlotsDepth(decodedText, depth, trusted, slots)
-	appendNestedJSONReadOnlySlots(decodedText, 0, trusted, slots)
+	appendDecodedTextFixpointSlots3338(decodedText, depth, trusted, slots)
 }
 
 func recordStrictOpaqueReason(trusted opaqueTokenChecker, reason string) {
@@ -204,11 +274,15 @@ func appendStandaloneBase64InspectionSlotsDepth(raw string, depth int, trusted o
 		}
 		return
 	}
+	trimmed := strings.TrimSpace(raw)
 	decoded, ok := decodeBoundedBase64(raw)
 	if ok {
-		inspectDecodedBase64Bytes(raw, decoded, depth, trusted, slots)
+		tokTrusted := trusted
+		if shouldRelaxStandaloneSingleEqTrust3386(trimmed, decoded) {
+			tokTrusted = nil
+		}
+		inspectDecodedBase64Bytes(raw, decoded, depth, tokTrusted, slots)
 	}
-	trimmed := strings.TrimSpace(raw)
 	if strings.HasPrefix(trimmed, "/") {
 		if noLead := strings.TrimLeft(trimmed, "/"); len(noLead) >= 12 {
 			if dec2, ok2 := decodeBoundedBase64(noLead); ok2 {
@@ -218,9 +292,19 @@ func appendStandaloneBase64InspectionSlotsDepth(raw string, depth int, trusted o
 	}
 }
 
+const (
+	embeddedB64LoMask3445 uint64 = delimTokLoMask3432 | (uint64(1) << '=')
+	embeddedB64HiMask3445 uint64 = delimTokHiMask3432
+)
+
 func isEmbeddedBase64Byte(c byte) bool {
-	return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
-		c == '+' || c == '/' || c == '=' || c == '-' || c == '_'
+	if c < 64 {
+		return (embeddedB64LoMask3445 & (uint64(1) << c)) != 0
+	}
+	if c < 128 {
+		return (embeddedB64HiMask3445 & (uint64(1) << (c - 64))) != 0
+	}
+	return false
 }
 
 // appendEmbeddedBase64InspectionSlots scans raw in a single O(N) pass for
@@ -235,15 +319,16 @@ func appendEmbeddedBase64InspectionSlots(raw string, depth int, trusted opaqueTo
 	totalDecoded := 0
 	candidates := 0
 	budgetExhausted := false
+	plusBudget := maxPlusAffixProbesPerString3464
+	var benignTokCache benignRunCache3464
+	benignTokCacheCount := 0
 
 	tryCandidateWithTracker := func(cand string, candTrusted opaqueTokenChecker) bool {
 		if len(cand) < 12 {
 			return false
 		}
 		if len(cand) > maxEncoded {
-			if candTrusted != nil {
-				candTrusted(strictOversizedBase64RecordKind, "oversized_base64")
-			}
+			recordStrictFastAbort3464(candTrusted, strictOversizedBase64RecordKind, "oversized_base64", len(raw))
 			return false
 		}
 		if budgetExhausted {
@@ -251,27 +336,44 @@ func appendEmbeddedBase64InspectionSlots(raw string, depth int, trusted opaqueTo
 		}
 		if isOrdinaryProseWord(cand) || isUUIDShape(cand) || isGitSHAShape(cand) ||
 			isBenignModelPathSegment(cand) || isDatedProtocolTag(cand) ||
-			isCamelCaseCodeIdentifier(cand) || isSafeSnakeCaseCodeIdentifier3305(cand) {
+			isCamelCaseCodeIdentifier(cand) || isSafeSnakeCaseCodeIdentifier3305(cand) ||
+			isBenignLowerKebabBEMSlug3502(cand) || isBenignCLIFlagToken3366(cand) ||
+			isISO8601DateHourPrefix3432(cand) || isBenignKeyValueToken3432(cand) {
 			return false
 		}
-		candidates++
-		if candidates > maxEmbeddedBase64Candidates {
-			budgetExhausted = true
-			if trusted != nil {
-				trusted(strictOversizedBase64RecordKind, "oversized_base64")
-			}
+		if !isSyntacticallyDecodableBase643378(cand) {
 			return false
+		}
+		benignSlash := (!strings.ContainsAny(cand, "+=") && strings.IndexByte(cand, '/') >= 0 && looksLikeBenignSlashToken(cand)) ||
+			isHyphenatedTitleCaseHeaderName3445(cand) || isBenignPlusGluedToken3445(cand)
+		if !benignSlash {
+			candidates++
+			if candidates > maxEmbeddedBase64Candidates {
+				budgetExhausted = true
+				recordStrictFastAbort3464(trusted, strictOversizedBase64RecordKind, "oversized_base64", len(raw))
+				return false
+			}
 		}
 		decoded, ok := decodeBoundedBase64(cand)
 		if !ok {
 			return false
 		}
+		if benignSlash {
+			if !isValidAuditableTextBytes(decoded) && !hasBinaryFileMagic(decoded) &&
+				!hasExplicitControlHeavyBinary3265(decoded) && !hasPrintableTextRun3366(decoded) {
+				return false
+			}
+			candidates++
+			if candidates > maxEmbeddedBase64Candidates {
+				budgetExhausted = true
+				recordStrictFastAbort3464(trusted, strictOversizedBase64RecordKind, "oversized_base64", len(raw))
+				return false
+			}
+		}
 		totalDecoded += len(decoded)
 		if totalDecoded > maxMultimodalBase64InspectBytes {
 			budgetExhausted = true
-			if trusted != nil {
-				trusted(strictOversizedBase64RecordKind, "oversized_base64")
-			}
+			recordStrictFastAbort3464(trusted, strictOversizedBase64RecordKind, "oversized_base64", len(raw))
 			return false
 		}
 		inspectDecodedBase64Bytes(cand, decoded, depth, candTrusted, slots)
@@ -281,78 +383,203 @@ func appendEmbeddedBase64InspectionSlots(raw string, depth int, trusted opaqueTo
 		return tryCandidateWithTracker(cand, trusted)
 	}
 
-	for i := 0; i < len(raw); {
-		if !isEmbeddedBase64Byte(raw[i]) {
+	lineStart := 0
+	lineDirty := false
+	localExhausted := false
+	nextAbortCheck := 4096
+	lastSafeSnakePfx := ""
+	lastSafeSnakeLen := 0
+	lastSafeSnakeNoProbe := false
+	n := len(raw)
+	for i := 0; i < n; {
+		if i >= nextAbortCheck {
+			if trusted != nil && trusted(strictDoSAbortedQueryKind, "") {
+				return
+			}
+			nextAbortCheck = i + 4096
+		}
+		c := raw[i]
+		if embB64Class3502[c] == ebOther3502 {
 			i++
+			if c == '\n' {
+				if !localExhausted && !lineDirty {
+					if nextI := skipRepeatedNoOpUnit3464(raw, lineStart, i); nextI > i {
+						i = nextI
+					}
+				}
+				lineStart = i
+				lineDirty = false
+			}
 			continue
 		}
 		start := i
-		for i < len(raw) && isEmbeddedBase64Byte(raw[i]) {
+		slashCnt, dashCnt, underCnt := 0, 0, 0
+		hasPlus := false
+		hasEq := false
+		hasUpper := false
+		segStart := i
+		maxSlashSegLen := 0
+		lastURLSym := -1
+		for i < n {
+			cls := embB64Class3502[raw[i]]
+			if cls == ebOther3502 {
+				break
+			}
+			if cls > ebLowerDigit3502 {
+				switch cls {
+				case ebUpper3502:
+					hasUpper = true
+				case ebSlash3502:
+					if i-segStart > maxSlashSegLen {
+						maxSlashSegLen = i - segStart
+					}
+					segStart = i + 1
+					slashCnt++
+				case ebDash3502:
+					dashCnt++
+					lastURLSym = i - start
+				case ebUnder3502:
+					underCnt++
+					lastURLSym = i - start
+				case ebPlus3502:
+					hasPlus = true
+				case ebEq3502:
+					hasEq = true
+				}
+			}
 			i++
 		}
+		if i-segStart > maxSlashSegLen {
+			maxSlashSegLen = i - segStart
+		}
+		hasSlash := slashCnt > 0
+		hasDash := dashCnt > 0
+		hasUnder := underCnt > 0
 		tok := raw[start:i]
 		if len(tok) < 12 {
 			continue
 		}
 		if len(tok) > maxEncoded {
-			if trusted != nil {
-				trusted(strictOversizedBase64RecordKind, "oversized_base64")
+			recordStrictFastAbort3464(trusted, strictOversizedBase64RecordKind, "oversized_base64", len(raw))
+			lineDirty = true
+			continue
+		}
+		if localExhausted {
+			continue
+		}
+		nextByte := byte(0)
+		if i < len(raw) {
+			nextByte = raw[i]
+		}
+		if benignTokCacheCount > 0 && benignTokCache.contains(tok, nextByte) {
+			continue
+		}
+		// Fast path for consecutive identical-prefix numeric-suffix lowercase
+		// snake_case identifiers where both short-seg prefilter and snake_case
+		// verification were proven strictly inside tok[:len(prefix)].
+		if lastSafeSnakeNoProbe && !hasSlash && !hasPlus && !hasEq && !hasDash && !hasUpper && hasUnder &&
+			matchesSafeSnakeDigitSuffix3502(tok, lastSafeSnakePfx, lastSafeSnakeLen) {
+			continue
+		}
+		// P0-6: BEFORE path/identifier whitelists exempt short '-', '_', or
+		// '/'-delimited tokens (including mixed/multi-char separators such as
+		// "-/", "/-", "_-", "_/", and alternating -/_//), strip delimiters and
+		// decode for known secrets and binary magic.
+		shortSegMaxRead := len(tok)
+		if slashCnt+dashCnt+underCnt >= 2 || (hasEq && (hasSlash || hasDash || hasUnder)) {
+			var needProbe bool
+			if !hasSlash && !hasDash && !hasUpper && !hasPlus && !hasEq && underCnt >= 2 {
+				needProbe, shortSegMaxRead = needsSingleSepShortSegProbeTracked3502(tok, '_', underCnt-1)
+			} else {
+				needProbe = needsShortSegProbe3502(tok, slashCnt, dashCnt, underCnt, hasUpper, hasPlus, hasEq)
 			}
-			continue
-		}
-		if budgetExhausted {
-			continue
-		}
-		hasSlash := strings.IndexByte(tok, '/') >= 0
-		if len(tok) == len(raw) && !hasSlash && !isKnownProviderIDPrefixToken(tok) {
-			continue
-		}
-		wholeDecoded := false
-		if len(tok) != len(raw) {
-			wholeDecoded = tryCandidate(tok)
-		}
-		if isKnownProviderIDPrefixToken(tok) && !isKnownPureHexProviderID3290(tok) {
-			if sep := strings.IndexAny(tok, "_-"); sep > 0 && len(tok)-sep-1 >= 12 {
-				suffix := tok[sep+1:]
-				suffixTrusted := trusted
-				if len(tok) <= 64 && !strings.ContainsAny(tok, "+/=") && !hasProviderIDExplicitBinarySuffix3290(tok) {
-					suffixTrusted = nil
+			if needProbe {
+				slotsPre := len(*slots)
+				if probeDelimitedShortSegSecretsFast3502(tok, slashCnt, dashCnt, underCnt, hasUpper, hasPlus, hasEq, depth, trusted, slots) {
+					lineDirty = true
+					if trusted != nil && trusted(strictDoSAbortedQueryKind, "") {
+						return
+					}
 				}
-				tryCandidateWithTracker(suffix, suffixTrusted)
+				if len(*slots) != slotsPre {
+					lineDirty = true
+				}
 			}
 		}
-		if !hasSlash {
+		// Fast path for pure lowercase snake_case identifiers with no '=', '+',
+		// '/', or '-' (e.g. 16,000 unique config_section_key_NNNNN keys).
+		if !hasSlash && !hasPlus && !hasEq && !hasDash && !hasUpper && hasUnder {
+			if matchesSafeSnakeDigitSuffix3502(tok, lastSafeSnakePfx, lastSafeSnakeLen) {
+				continue
+			}
+			if isSafeLowerSnakeCaseFast3502(tok) {
+				if pfx, tl, ok := splitSafeSnakeDigitSuffix3502(tok); ok {
+					lastSafeSnakePfx, lastSafeSnakeLen = pfx, tl
+					lastSafeSnakeNoProbe = shortSegMaxRead < len(pfx)
+				}
+				continue
+			}
+			if isSafeSnakeCaseCodeIdentifier3305(tok) {
+				continue
+			}
+		}
+		mixedBase64Alphabet := hasSlash && (hasDash || hasUnder) && !hasPlus && !hasEq
+		benignSlash := hasSlash && !hasPlus && !hasEq && (isFastLowerSlashPath3502(tok) || looksLikeBenignSlashToken3502(tok))
+		if benignSlash && mixedBase64Alphabet && maxSlashSegLen < 12 && len(tok)-1-lastURLSym < 12 {
 			continue
 		}
-		if strings.HasPrefix(tok, "/") {
+		slotsBefore := len(*slots)
+		candsBefore := candidates
+		decBefore := totalDecoded
+		plusBefore := plusBudget
+		wholeDecoded := false
+		if !mixedBase64Alphabet && len(tok) != len(raw) {
+			wholeDecoded = tryEmbeddedBase64Token3386(tok, nextByte, tryCandidate)
+		}
+		if !hasSlash && (hasDash || hasUnder) && isKnownProviderIDPrefixToken(tok) && !isKnownPureHexProviderID3290(tok) {
+			suffixTrusted := trusted
+			if len(tok) <= 64 && !hasPlus && !hasEq && !hasProviderIDExplicitBinarySuffix3290(tok) {
+				suffixTrusted = nil
+			}
+			overflow := visitProviderIDShiftedCandidates3366(tok, func(cand string, _ int) {
+				tryCandidateWithTracker(cand, suffixTrusted)
+			})
+			if overflow {
+				recordStrictFastAbort3464(trusted, strictOversizedBase64RecordKind, "oversized_base64", len(raw))
+			}
+		}
+		if !benignSlash && (hasEq || hasDash || hasUnder || hasPlus) {
+			probeGluedEmbeddedBase64Budgeted3464(tok, nextByte, tryCandidate, trusted, &plusBudget, len(raw))
+		}
+		localExhausted = budgetExhausted
+		if !hasSlash {
+			if !localExhausted && len(*slots) == slotsBefore && candidates == candsBefore && totalDecoded == decBefore && plusBudget == plusBefore {
+				benignTokCache.record(tok, nextByte)
+				benignTokCacheCount++
+			} else {
+				lineDirty = true
+			}
+			continue
+		}
+		if !mixedBase64Alphabet && strings.HasPrefix(tok, "/") {
 			if noLead := strings.TrimLeft(tok, "/"); len(noLead) >= 12 && noLead != tok {
 				if tryCandidate(noLead) {
 					wholeDecoded = true
 				}
 			}
 		}
-		// Inspect individual '/'-separated segments (e.g. paths/URLs carrying
-		// an embedded base64 segment) and bounded suffixes for slash-containing
-		// base64 payloads preceded by a path prefix.
-		segStart := 0
-		slashProbes := 0
-		for j := 0; j <= len(tok); j++ {
-			if j < len(tok) && tok[j] != '/' {
-				continue
-			}
-			seg := tok[segStart:j]
-			if len(seg) >= 12 && seg != tok {
-				tryCandidate(seg)
-			}
-			if !wholeDecoded && j < len(tok) && slashProbes < 8 {
-				slashProbes++
-				if suffix := tok[j+1:]; len(suffix) >= 12 && suffix != tok && !strings.HasPrefix(suffix, "/") {
-					if tryCandidate(suffix) {
-						wholeDecoded = true
-					}
-				}
-			}
-			segStart = j + 1
+		if !(benignSlash && maxSlashSegLen < 12 && (wholeDecoded || ((hasDash || hasUnder) && len(tok)-1-lastURLSym < 12))) {
+			probeEmbeddedSlashBase64WithHint3502(tok, wholeDecoded, true, benignSlash, tryCandidate, trusted)
+		}
+		localExhausted = budgetExhausted
+		if trusted != nil && trusted(strictDoSAbortedQueryKind, "") {
+			return
+		}
+		if !localExhausted && len(*slots) == slotsBefore && candidates == candsBefore && totalDecoded == decBefore && plusBudget == plusBefore {
+			benignTokCache.record(tok, nextByte)
+			benignTokCacheCount++
+		} else {
+			lineDirty = true
 		}
 	}
 }
@@ -436,10 +663,11 @@ func findInspectionDataURICandidates(s string) []inspectionDataURICandidate {
 	var out []inspectionDataURICandidate
 	n := len(s)
 	for i := 0; i+5 < n; {
-		if (s[i] != 'd' && s[i] != 'D') || !equalFoldASCII(s[i:i+5], "data:") {
-			i++
-			continue
+		next := findNextDataSchemeASCII3338(s, i)
+		if next < 0 || next+5 >= n {
+			break
 		}
+		i = next
 		if i > 0 && isAlphaNum(s[i-1]) {
 			i++
 			continue
@@ -473,39 +701,23 @@ func findInspectionDataURICandidates(s string) []inspectionDataURICandidate {
 		strictWrap := byte(0)
 		oversized := false
 		if closeDelim != 0 {
-			seenComma := false
-			commaIdx := -1
-			parenDepth := 0
-			for j < n && !isASCIIWhitespace(s[j]) {
-				if s[j] == ',' {
-					if !seenComma {
-						commaIdx = j
-					}
-					seenComma = true
-				}
-				if closeDelim == ')' {
-					if s[j] == '(' {
-						parenDepth++
-						j++
-						continue
-					}
-					if s[j] == ')' && parenDepth > 0 {
-						parenDepth--
-						j++
-						continue
+			var commaIdx int
+			var seenComma bool
+			if n-j > 4096 {
+				j, commaIdx, seenComma, strictWrap = scanClosedDelimDataURILarge3502(s, j, n, prev, closeDelim)
+			} else {
+				j, commaIdx, seenComma, strictWrap = scanClosedDelimDataURI3464(s, j, n, prev, closeDelim)
+			}
+			if !seenComma && j < n && (s[j] == ' ' || s[j] == '\t') {
+				if hdrComma, ok := findDataURIHeaderCommaWithOWS3432(s, i+5); ok && hdrComma > j &&
+					shouldInspectOWSDataURIHeader3432(s, i+5, hdrComma) {
+					closedBefore, hdrDepth := scanDataURIHeaderOWSClosedBefore3445(s, i+5, hdrComma, prev, closeDelim)
+					if !closedBefore {
+						seenComma = true
+						commaIdx = hdrComma
+						j, strictWrap = scanClosedDelimDataURIPayload3464(s, hdrComma+1, n, prev, closeDelim, hdrDepth)
 					}
 				}
-				if s[j] == closeDelim {
-					if closeDelim == '\'' && !canCloseSingleQuotedCandidate(s, j, seenComma) {
-						j++
-						continue
-					}
-					if prev == '[' || prev == '{' || prev == '`' || prev == '|' || prev == '^' {
-						strictWrap = prev
-					}
-					break
-				}
-				j++
 			}
 			if seenComma && j < n && isASCIIWhitespace(s[j]) && headerHasBase64Token(s[i+5:commaIdx]) {
 				j, oversized = scanBase64DataURIPayloadEnd(s, commaIdx+1, n, closeDelim, prev)
@@ -515,7 +727,14 @@ func findInspectionDataURICandidates(s string) []inspectionDataURICandidate {
 			}
 			cand := trimRightDataURIWrapperRunes3290(s[i:j], false)
 			if len(cand) > 5 {
+				if len(out) >= maxDataURICandidatesPerString3338 {
+					out = append(out, inspectionDataURICandidate{oversizedBase64: true})
+					return out
+				}
 				out = append(out, inspectionDataURICandidate{raw: cand, strictWrapperKind: strictWrap, oversizedBase64: oversized})
+				if oversized {
+					return out
+				}
 			}
 			i = j
 			if i < n && s[i] == closeDelim {
@@ -524,20 +743,50 @@ func findInspectionDataURICandidates(s string) []inspectionDataURICandidate {
 			continue
 		}
 		commaIdx := -1
-		for j < n && !isASCIIWhitespace(s[j]) {
-			if closeRune != 0 && s[j] >= 0x80 {
-				if r, _ := utf8.DecodeRuneInString(s[j:]); r == closeRune {
-					strictWrap = 1
+		if closeRune == 0 && prev != '=' {
+			j = findFirstASCIIWhitespaceSIMD3338(s, j)
+			if rel := strings.IndexByte(s[i+5:j], ','); rel >= 0 {
+				commaIdx = i + 5 + rel
+			}
+		} else {
+			for j < n && !isASCIIWhitespace(s[j]) {
+				if closeRune != 0 && s[j] >= 0x80 {
+					if r, _ := utf8.DecodeRuneInString(s[j:]); r == closeRune {
+						strictWrap = 1
+						break
+					}
+				}
+				if s[j] == ',' && commaIdx < 0 {
+					commaIdx = j
+				}
+				if prev == '=' && (s[j] == ']' || s[j] == ')' || s[j] == '>' || s[j] == '}' || s[j] == '"' || s[j] == '\'') {
 					break
 				}
+				j++
 			}
-			if s[j] == ',' && commaIdx < 0 {
-				commaIdx = j
+		}
+		if commaIdx < 0 && j < n && (s[j] == ' ' || s[j] == '\t') {
+			if hdrComma, ok := findDataURIHeaderCommaWithOWS3432(s, i+5); ok && hdrComma > j &&
+				shouldInspectOWSDataURIHeader3432(s, i+5, hdrComma) {
+				commaIdx = hdrComma
+				if closeRune == 0 && prev != '=' {
+					j = findFirstASCIIWhitespaceSIMD3338(s, hdrComma+1)
+				} else {
+					j = hdrComma + 1
+					for j < n && !isASCIIWhitespace(s[j]) {
+						if closeRune != 0 && s[j] >= 0x80 {
+							if r, _ := utf8.DecodeRuneInString(s[j:]); r == closeRune {
+								strictWrap = 1
+								break
+							}
+						}
+						if prev == '=' && (s[j] == ']' || s[j] == ')' || s[j] == '>' || s[j] == '}' || s[j] == '"' || s[j] == '\'') {
+							break
+						}
+						j++
+					}
+				}
 			}
-			if prev == '=' && (s[j] == ']' || s[j] == ')' || s[j] == '>' || s[j] == '}' || s[j] == '"' || s[j] == '\'') {
-				break
-			}
-			j++
 		}
 		if commaIdx >= 0 && j < n && isASCIIWhitespace(s[j]) && headerHasBase64Token(s[i+5:commaIdx]) {
 			j, oversized = scanBase64DataURIPayloadEnd(s, commaIdx+1, n, 0, prev)
@@ -554,7 +803,14 @@ func findInspectionDataURICandidates(s string) []inspectionDataURICandidate {
 			cand = trimRightDataURIWrapperRunes3290(cand, false)
 		}
 		if len(cand) > 5 {
+			if len(out) >= maxDataURICandidatesPerString3338 {
+				out = append(out, inspectionDataURICandidate{oversizedBase64: true})
+				return out
+			}
 			out = append(out, inspectionDataURICandidate{raw: cand, strictWrapperKind: strictWrap, oversizedBase64: oversized})
+			if oversized {
+				return out
+			}
 		}
 		i = j
 		if closeRune != 0 && i < n && s[i] >= 0x80 {
@@ -588,14 +844,17 @@ func rawStrictOpaqueDataURI(s string) bool {
 	if !containsDataSchemeASCII(s) {
 		return false
 	}
-	for _, cand := range findDataURICandidates(s) {
-		parsed, ok := parseRFC2397DataURI(s[cand.start:cand.end], nil)
-		if ok && isStrictOpaqueParsedDataURI(parsed) {
+	// Check bounded inspection candidates first so excessive (>256) data: URI
+	// fan-out payloads fail closed immediately without walking all 30k-125k
+	// URIs in findDataURICandidates.
+	for _, cand := range findInspectionDataURICandidates(s) {
+		if isStrictOpaqueInspectionDataURI(cand) {
 			return true
 		}
 	}
-	for _, cand := range findInspectionDataURICandidates(s) {
-		if isStrictOpaqueInspectionDataURI(cand) {
+	for _, cand := range findDataURICandidates(s) {
+		parsed, ok := parseRFC2397DataURI(s[cand.start:cand.end], nil)
+		if ok && isStrictOpaqueParsedDataURI(parsed) {
 			return true
 		}
 	}
@@ -613,7 +872,8 @@ func isStrictOpaqueInspectionDataURI(cand inspectionDataURICandidate) bool {
 	if hasStrictDisallowedDataURIHeaderParams3305(header) {
 		return true
 	}
-	parts := strings.Split(header, ";")
+	cleanedHdr, _, _ := stripRFC2045Comments3464(header)
+	parts := strings.Split(cleanedHdr, ";")
 	base := strings.TrimSpace(parts[0])
 	hasBase64 := equalFoldASCII(base, "base64")
 	if hasBase64 {
@@ -665,61 +925,4 @@ func isMediaTypeShape(s string) bool {
 		}
 	}
 	return true
-}
-
-func isStdBase64TokenByte(c byte) bool {
-	return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
-		c == '+' || c == '/' || c == '='
-}
-
-func detectSlashBase64HighEntropy(input string, minLen int, minEntropy float64) []Finding {
-	var findings []Finding
-	for i := 0; i < len(input); {
-		if !isStdBase64TokenByte(input[i]) {
-			i++
-			continue
-		}
-		start := i
-		hasSlash := false
-		for i < len(input) && isStdBase64TokenByte(input[i]) {
-			if input[i] == '/' {
-				hasSlash = true
-			}
-			i++
-		}
-		if !hasSlash {
-			continue
-		}
-		raw := input[start:i]
-		trimmed := strings.TrimRight(raw, "=")
-		if len(raw)-len(trimmed) > 2 || strings.ContainsRune(trimmed, '=') {
-			continue
-		}
-		candidate := trimmed
-		candStart := start
-		if strings.HasPrefix(candidate, "/") {
-			noLead := strings.TrimLeft(candidate, "/")
-			candStart += len(candidate) - len(noLead)
-			candidate = noLead
-		}
-		if len(candidate) < minLen {
-			continue
-		}
-		if isBenignSlashPath(input, start, i, raw) {
-			continue
-		}
-		if hasHighEntropyShapeSampled(candidate, minEntropy) {
-			findings = append(findings, Finding{
-				Start:      candStart,
-				End:        candStart + len(candidate),
-				Category:   CategorySecret,
-				Label:      "HIGH_ENTROPY_SECRET",
-				Value:      candidate,
-				Risk:       RiskHigh,
-				Confidence: 0.85,
-				Source:     SourceDeterministic,
-			})
-		}
-	}
-	return findings
 }

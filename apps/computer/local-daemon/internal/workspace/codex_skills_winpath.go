@@ -4,7 +4,10 @@ import (
 	"errors"
 	"path"
 	"strings"
+	"unicode"
 )
+
+const windowsIllegalSkillFilenameChars = "<>:\"/\\|?*"
 
 func hasWin32DrivePrefix(s string) bool {
 	return len(s) >= 2 && ((s[0] >= 'A' && s[0] <= 'Z') || (s[0] >= 'a' && s[0] <= 'z')) && s[1] == ':'
@@ -44,13 +47,14 @@ func hasWin32TrailingSpaceOrDotInPath(raw string) bool {
 }
 
 // isWindowsReservedDeviceName reports whether a path segment matches a
-// reserved Windows DOS device name (CON, PRN, AUX, NUL, CONIN$, CONOUT$,
-// COM1-COM9, LPT1-LPT9, and superscript COM/LPT digits U+00B9..U+00B3),
-// case-insensitively, bare or with extensions, ADS colons, or trailing ASCII
-// spaces/dots before the stem (e.g., "CON.txt", "NUL.a.b", "CON .txt",
+// reserved Windows DOS device name (CON, PRN, AUX, NUL, CONIN, CONOUT,
+// CONIN$, CONOUT$, COM0-COM9, LPT0-LPT9, and superscript COM/LPT digits
+// U+00B9..U+00B3), case-insensitively, bare or with extensions, ADS colons,
+// leading whitespace, or trailing ASCII spaces/dots before the stem (e.g.,
+// "CON.txt", "NUL.a.b", "CON .txt", " CON", "COM0.txt", "CONIN.md",
 // "CONIN$.md", "COM\u00b9.txt").
 func isWindowsReservedDeviceName(segment string) bool {
-	trimmed := strings.TrimRight(segment, " .")
+	trimmed := strings.TrimRight(strings.TrimSpace(segment), ". ")
 	if trimmed == "" {
 		return false
 	}
@@ -65,12 +69,15 @@ func isWindowsReservedDeviceName(segment string) bool {
 			strings.EqualFold(stem, "NUL")
 	case 4:
 		d := stem[3]
-		if d < '1' || d > '9' {
+		if d < '0' || d > '9' {
 			return false
 		}
 		prefix := stem[:3]
 		return strings.EqualFold(prefix, "COM") || strings.EqualFold(prefix, "LPT")
 	case 5:
+		if strings.EqualFold(stem, "CONIN") {
+			return true
+		}
 		prefix := stem[:3]
 		if !strings.EqualFold(prefix, "COM") && !strings.EqualFold(prefix, "LPT") {
 			return false
@@ -82,7 +89,7 @@ func isWindowsReservedDeviceName(segment string) bool {
 			return false
 		}
 	case 6:
-		return strings.EqualFold(stem, "CONIN$")
+		return strings.EqualFold(stem, "CONOUT") || strings.EqualFold(stem, "CONIN$")
 	case 7:
 		return strings.EqualFold(stem, "CONOUT$")
 	default:
@@ -159,6 +166,30 @@ func isUnsafeSkillEntryNameForOS(goos, name string) bool {
 		return false
 	}
 	return isUnsafeWindowsSkillEntryName(name)
+}
+
+// IsUnsafeWindowsPathSegment reports whether a single path segment is unsafe
+// across platforms due to empty/dot traversal names, Windows-illegal filename
+// characters (< > : " / \ | ? *), control characters, trailing ASCII spaces or
+// dots, or reserved Windows DOS device names.
+func IsUnsafeWindowsPathSegment(segment string) bool {
+	if segment == "" || segment == "." || segment == ".." {
+		return true
+	}
+	if strings.ContainsAny(segment, windowsIllegalSkillFilenameChars) || strings.IndexFunc(segment, unicode.IsControl) >= 0 {
+		return true
+	}
+	return hasWin32TrailingSpaceOrDotSegment(segment) || isWindowsReservedDeviceName(segment)
+}
+
+// safeSkillDiscoveryComponent validates a Skill directory entry or frontmatter
+// name across platforms by enforcing safeSkillComponent plus rejecting hidden
+// dot-prefixed names and all Windows-illegal filename characters.
+func safeSkillDiscoveryComponent(value string) bool {
+	if strings.HasPrefix(value, ".") || strings.ContainsAny(value, windowsIllegalSkillFilenameChars) {
+		return false
+	}
+	return safeSkillComponent(value)
 }
 
 // formatWin32ExtendedPath unconditionally converts any absolute Windows drive

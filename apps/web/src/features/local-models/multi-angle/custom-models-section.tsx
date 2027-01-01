@@ -7,24 +7,33 @@ import {
   Shield01Icon,
 } from "@hugeicons/core-free-icons";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { type FormEvent, useEffect, useRef, useState } from "react";
+import { type FormEvent, useEffect, useMemo, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { FormFeedback } from "@/components/ui/form-feedback";
 import { Icon } from "@/components/ui/icon";
 import { Select, SelectItem } from "@/components/ui/select";
 import { useAirgap } from "@/features/airgap/airgap-context";
-import { TeamHubError } from "@/features/teamhub/teamhub-error";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
-import type { Translate } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
 import { HubSearchDrawer } from "../hub-search-drawer";
-import { localModelsMessages } from "../local-models.messages";
 import { localMultimodalStatusQueryKey } from "../local-models-queries";
 import { formatGigabytes } from "../local-models-rules";
 import { localModelsCustomHubMessages as m } from "./custom-hub.messages";
+import {
+  CATEGORIES,
+  categoryLabel,
+  customErrorCopy,
+  fitBadge,
+  stateBadge,
+} from "./custom-models-copy";
+import {
+  buildCustomModelRowKeys,
+  normalizeCustomModelList,
+  normalizeCustomModelProbeResponse,
+} from "./custom-models-normalize";
 import {
   installLocalCustomModel,
   localCustomModelsQueryKey,
@@ -36,156 +45,6 @@ import {
   type LocalCustomModelSource,
   type LocalCustomModelView,
 } from "./custom-models-queries";
-
-const CATEGORIES: readonly LocalCustomModelCategory[] = [
-  "llm",
-  "vlm",
-  "embedding",
-  "reranker",
-  "asr",
-  "tts",
-  "ocr",
-  "image",
-  "video",
-  "other",
-];
-
-function categoryLabel(
-  category: LocalCustomModelCategory,
-  t: Translate,
-): string {
-  switch (category) {
-    case "llm":
-      return t(m.catLlm);
-    case "vlm":
-      return t(m.catVlm);
-    case "embedding":
-      return t(m.catEmbedding);
-    case "reranker":
-      return t(m.catReranker);
-    case "asr":
-      return t(m.catAsr);
-    case "tts":
-      return t(m.catTts);
-    case "ocr":
-      return t(m.catOcr);
-    case "image":
-      return t(m.catImage);
-    case "video":
-      return t(m.catVideo);
-    default:
-      return t(m.catOther);
-  }
-}
-
-function customErrorCopy(error: unknown, t: Translate): string {
-  if (error instanceof TeamHubError) {
-    switch (error.code) {
-      case "AIRGAP_BLOCKED":
-      case "HUB_SEARCH_AIRGAP_BLOCKED":
-        return t(m.errorAirgap);
-      case "INVALID_REPO_ID":
-        return t(m.errorInvalidRepo);
-      case "INVALID_LOCAL_PATH":
-      case "LOCAL_PATH_NOT_FOUND":
-        return t(m.errorInvalidPath);
-      case "BUILTIN_MODEL_PROTECTED":
-        return t(m.errorBuiltinProtected);
-      case "SYMLINK_FORBIDDEN":
-        return t(m.errorSymlinkForbidden);
-      case "NO_WEIGHT_FILES":
-        return t(m.errorNoWeights);
-      case "CUSTOM_MODEL_EXISTS":
-        return t(m.errorModelExists);
-      case "CUSTOM_REGISTRY_FULL":
-      case "CUSTOM_REGISTRY_TOO_LARGE":
-        return t(m.errorRegistryFull);
-      case "JOB_RUNNING":
-        return t(m.errorJobRunning);
-      case "LOCAL_COMPUTER_OFFLINE":
-        return t(m.errorOffline);
-      case "LOCAL_MEDIA_TIMEOUT":
-      case "LOCAL_AI_CONTROL_TIMEOUT":
-      case "LOCAL_AI_CONTROL_EXPIRED":
-        return t(m.errorTimeout);
-      case "NETWORK_UNAVAILABLE":
-        return t(m.errorNetworkUnavailable);
-      case "PROBE_FAILED":
-        return t(m.errorProbeFailed);
-      default:
-        return t(m.errorGeneric);
-    }
-  }
-  return t(m.errorGeneric);
-}
-
-function stateBadge(
-  state: LocalCustomModelView["state"],
-  t: Translate,
-): { className: string; label: string } {
-  switch (state) {
-    case "installed":
-      return {
-        className:
-          "bg-(--app-status-success-surface) text-(--app-status-success-text)",
-        label: t(m.stateInstalled),
-      };
-    case "downloading":
-      return {
-        className:
-          "bg-(--app-status-warning-surface) text-(--app-status-warning-text)",
-        label: t(m.stateDownloading),
-      };
-    case "removing":
-      return {
-        className:
-          "bg-(--app-status-warning-surface) text-(--app-status-warning-text)",
-        label: t(m.stateRemoving),
-      };
-    case "missing":
-      return {
-        className:
-          "bg-(--app-status-danger-surface) text-(--app-status-danger-text)",
-        label: t(m.stateMissing),
-      };
-    case "failed":
-      return {
-        className:
-          "bg-(--app-status-danger-surface) text-(--app-status-danger-text)",
-        label: t(m.stateFailed),
-      };
-    default:
-      return {
-        className: "bg-muted text-muted-foreground",
-        label: t(m.stateAbsent),
-      };
-  }
-}
-
-function fitBadge(
-  fit: LocalCustomModelProbeResponse["fit"],
-  t: Translate,
-): { className: string; label: string } | null {
-  switch (fit) {
-    case "fits_comfortably":
-      return {
-        className: "town-badge town-badge-success",
-        label: t(localModelsMessages.hubSearchFitComfortable),
-      };
-    case "tight_fit":
-      return {
-        className: "town-badge town-badge-warning",
-        label: t(localModelsMessages.hubSearchFitTight),
-      };
-    case "exceeds_budget":
-      return {
-        className: "town-badge town-badge-danger",
-        label: t(localModelsMessages.hubSearchFitExceeds),
-      };
-    default:
-      return null;
-  }
-}
 
 export interface CustomModelsSectionProps {
   readonly computerId: string;
@@ -285,11 +144,40 @@ export function CustomModelsSection({
     readonly text: string;
     readonly tone: "danger" | "success";
   } | null>(null);
+  const isMountedRef = useRef(true);
+  const remoteInstallInFlightRef = useRef(false);
+  const remoteInstallSeqRef = useRef(0);
+  const localImportInFlightRef = useRef(false);
+  const localImportSeqRef = useRef(0);
+  const removeOrCancelInFlightRef = useRef<string | null>(null);
+  const removeOrCancelSeqRef = useRef(0);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      remoteInstallSeqRef.current += 1;
+      localImportSeqRef.current += 1;
+      removeOrCancelSeqRef.current += 1;
+      remoteInstallInFlightRef.current = false;
+      localImportInFlightRef.current = false;
+      removeOrCancelInFlightRef.current = null;
+    };
+  }, []);
 
   useEffect(() => {
     cancelPendingProbe();
+    remoteInstallSeqRef.current += 1;
+    localImportSeqRef.current += 1;
+    removeOrCancelSeqRef.current += 1;
+    remoteInstallInFlightRef.current = false;
+    localImportInFlightRef.current = false;
+    removeOrCancelInFlightRef.current = null;
+    setBusyModelId(null);
     setRemoteError(null);
     setRemoteNotice(null);
+    setLocalError(null);
+    setLocalNotice(null);
     setListFeedback(null);
     return () => {
       probeAbortRef.current?.abort();
@@ -301,18 +189,22 @@ export function CustomModelsSection({
     enabled: Boolean(tenantId && computerId),
   });
 
-  const models = customQuery.data?.models ?? [];
+  const models = useMemo(
+    () => normalizeCustomModelList(customQuery.data?.models),
+    [customQuery.data?.models],
+  );
+  const modelRowKeys = useMemo(() => buildCustomModelRowKeys(models), [models]);
   const computerOffline = offline || customQuery.data?.online === false;
   const canMutate = !readOnly && !computerOffline;
   const remoteDisabled = !canMutate || airgap.enabled;
 
-  async function refreshCustomCaches() {
+  async function refreshCustomCaches(tId = tenantId, cId = computerId) {
     await Promise.all([
       queryClient.invalidateQueries({
-        queryKey: localCustomModelsQueryKey(tenantId, computerId),
+        queryKey: localCustomModelsQueryKey(tId, cId),
       }),
       queryClient.invalidateQueries({
-        queryKey: localMultimodalStatusQueryKey(tenantId, computerId),
+        queryKey: localMultimodalStatusQueryKey(tId, cId),
       }),
     ]);
   }
@@ -371,104 +263,116 @@ export function CustomModelsSection({
   }
 
   const remoteInstallMutation = useMutation({
-    mutationFn: async () => {
-      const trimmed = repoId.trim();
-      const submitSelectionKey = buildRemoteSelectionKey(
-        tenantId,
-        computerId,
-        source,
-        trimmed,
-      );
-      const matchesProbedSelection = probeSelectionKey === submitSelectionKey;
-      const effectiveCategory: LocalCustomModelCategory = remoteCategoryDirty
-        ? remoteCategory
-        : matchesProbedSelection
-          ? remoteCategory
-          : "other";
-      const effectiveName = remoteNameDirty
-        ? remoteName.trim()
-        : matchesProbedSelection
-          ? remoteName.trim()
-          : "";
-      return await installLocalCustomModel(client, tenantId, computerId, {
+    mutationFn: async (vars: {
+      readonly category: LocalCustomModelCategory;
+      readonly name: string;
+      readonly repo: string;
+      readonly reqComputerId: string;
+      readonly reqSeq: number;
+      readonly reqSource: LocalCustomModelSource;
+      readonly reqTenantId: string;
+    }) =>
+      installLocalCustomModel(client, vars.reqTenantId, vars.reqComputerId, {
+        category: vars.category,
         mode: "remote",
-        repo_id: trimmed,
-        source,
-        category: effectiveCategory,
-        ...(effectiveName ? { name: effectiveName } : {}),
-      });
-    },
+        repo_id: vars.repo,
+        source: vars.reqSource,
+        ...(vars.name ? { name: vars.name } : {}),
+      }),
     onMutate: () => {
       setRemoteError(null);
       setRemoteNotice(null);
     },
-    onSuccess: async (resp) => {
-      const label = resp.model?.name || repoId.trim();
-      currentSelectionKeyRef.current = buildRemoteSelectionKey(
-        tenantId,
-        computerId,
-        source,
-        "",
-      );
-      remoteNameDirtyRef.current = false;
-      remoteCategoryDirtyRef.current = false;
-      cancelPendingProbe(false);
-      setRemoteNotice(t(m.remoteInstallSuccess, { name: label }));
-      setRepoId("");
-      setRemoteName("");
-      setRemoteNameDirty(false);
-      setRemoteCategory("other");
-      setRemoteCategoryDirty(false);
-      if (Array.isArray(resp.models)) {
+    onSuccess: async (resp, vars) => {
+      if (Array.isArray(resp?.models)) {
         queryClient.setQueryData(
-          localCustomModelsQueryKey(tenantId, computerId),
+          localCustomModelsQueryKey(vars.reqTenantId, vars.reqComputerId),
           {
-            computer_id: computerId,
+            computer_id: vars.reqComputerId,
+            models: normalizeCustomModelList(resp.models),
             online: true,
-            models: resp.models,
           },
         );
       }
-      await refreshCustomCaches();
+      if (isMountedRef.current && remoteInstallSeqRef.current === vars.reqSeq) {
+        const label = resp.model?.name || vars.repo;
+        currentSelectionKeyRef.current = buildRemoteSelectionKey(
+          vars.reqTenantId,
+          vars.reqComputerId,
+          vars.reqSource,
+          "",
+        );
+        remoteNameDirtyRef.current = false;
+        remoteCategoryDirtyRef.current = false;
+        cancelPendingProbe(false);
+        setRemoteNotice(t(m.remoteInstallSuccess, { name: label }));
+        setRepoId("");
+        setRemoteName("");
+        setRemoteNameDirty(false);
+        setRemoteCategory("other");
+        setRemoteCategoryDirty(false);
+      }
+      await refreshCustomCaches(vars.reqTenantId, vars.reqComputerId);
     },
-    onError: (error) => {
-      setRemoteError(customErrorCopy(error, t));
+    onError: (error, vars) => {
+      if (isMountedRef.current && remoteInstallSeqRef.current === vars.reqSeq) {
+        setRemoteError(customErrorCopy(error, t));
+      }
+    },
+    onSettled: (_data, _error, vars) => {
+      if (remoteInstallSeqRef.current === vars.reqSeq) {
+        remoteInstallInFlightRef.current = false;
+      }
     },
   });
 
   const localImportMutation = useMutation({
-    mutationFn: async () => {
-      const trimmed = localPath.trim();
-      return await installLocalCustomModel(client, tenantId, computerId, {
+    mutationFn: async (vars: {
+      readonly category: LocalCustomModelCategory;
+      readonly name: string;
+      readonly path: string;
+      readonly reqComputerId: string;
+      readonly reqSeq: number;
+      readonly reqTenantId: string;
+    }) =>
+      installLocalCustomModel(client, vars.reqTenantId, vars.reqComputerId, {
+        category: vars.category,
+        local_path: vars.path,
         mode: "local_import",
-        local_path: trimmed,
-        category: localCategory,
-        ...(localName.trim() ? { name: localName.trim() } : {}),
-      });
-    },
+        ...(vars.name ? { name: vars.name } : {}),
+      }),
     onMutate: () => {
       setLocalError(null);
       setLocalNotice(null);
     },
-    onSuccess: async (resp) => {
-      const label = resp.model?.name || localPath.trim();
-      setLocalNotice(t(m.localImportSuccess, { name: label }));
-      setLocalPath("");
-      setLocalName("");
-      if (Array.isArray(resp.models)) {
+    onSuccess: async (resp, vars) => {
+      if (Array.isArray(resp?.models)) {
         queryClient.setQueryData(
-          localCustomModelsQueryKey(tenantId, computerId),
+          localCustomModelsQueryKey(vars.reqTenantId, vars.reqComputerId),
           {
-            computer_id: computerId,
+            computer_id: vars.reqComputerId,
+            models: normalizeCustomModelList(resp.models),
             online: true,
-            models: resp.models,
           },
         );
       }
-      await refreshCustomCaches();
+      if (isMountedRef.current && localImportSeqRef.current === vars.reqSeq) {
+        const label = resp.model?.name || vars.path;
+        setLocalNotice(t(m.localImportSuccess, { name: label }));
+        setLocalPath("");
+        setLocalName("");
+      }
+      await refreshCustomCaches(vars.reqTenantId, vars.reqComputerId);
     },
-    onError: (error) => {
-      setLocalError(customErrorCopy(error, t));
+    onError: (error, vars) => {
+      if (isMountedRef.current && localImportSeqRef.current === vars.reqSeq) {
+        setLocalError(customErrorCopy(error, t));
+      }
+    },
+    onSettled: (_data, _error, vars) => {
+      if (localImportSeqRef.current === vars.reqSeq) {
+        localImportInFlightRef.current = false;
+      }
     },
   });
 
@@ -476,68 +380,150 @@ export function CustomModelsSection({
     model: LocalCustomModelView,
     cancel: boolean,
   ) {
-    if (!canMutate || busyModelId !== null) return;
+    if (
+      !canMutate ||
+      removeOrCancelInFlightRef.current !== null ||
+      busyModelId !== null
+    ) {
+      return;
+    }
+    const reqTenantId = tenantId;
+    const reqComputerId = computerId;
+    const reqSeq = ++removeOrCancelSeqRef.current;
+    removeOrCancelInFlightRef.current = model.id;
     setBusyModelId(model.id);
     setListFeedback(null);
     try {
       const resp = await removeLocalCustomModel(
         client,
-        tenantId,
-        computerId,
+        reqTenantId,
+        reqComputerId,
         model.id,
         cancel,
       );
-      if (Array.isArray(resp.models)) {
+      if (Array.isArray(resp?.models)) {
         queryClient.setQueryData(
-          localCustomModelsQueryKey(tenantId, computerId),
+          localCustomModelsQueryKey(reqTenantId, reqComputerId),
           {
-            computer_id: computerId,
+            computer_id: reqComputerId,
+            models: normalizeCustomModelList(resp.models),
             online: true,
-            models: resp.models,
           },
         );
       }
-      const feedbackText = cancel
-        ? resp.cancelled === true
-          ? t(m.cancelSuccess, { name: model.name })
-          : resp.already_installed === true
-            ? t(m.cancelAlreadyInstalled, { name: model.name })
-            : t(m.cancelNoActiveDownload, { name: model.name })
-        : model.origin === "local_import"
-          ? t(m.removeSuccessLocal, { name: model.name })
-          : t(m.removeSuccessRemote, { name: model.name });
-      setListFeedback({
-        tone: "success",
-        text: feedbackText,
-      });
-      await refreshCustomCaches();
+      if (isMountedRef.current && removeOrCancelSeqRef.current === reqSeq) {
+        const feedbackText = cancel
+          ? resp.cancelled === true
+            ? t(m.cancelSuccess, { name: model.name })
+            : resp.already_installed === true
+              ? t(m.cancelAlreadyInstalled, { name: model.name })
+              : t(m.cancelNoActiveDownload, { name: model.name })
+          : model.origin === "local_import"
+            ? t(m.removeSuccessLocal, { name: model.name })
+            : t(m.removeSuccessRemote, { name: model.name });
+        setListFeedback({
+          tone: "success",
+          text: feedbackText,
+        });
+      }
+      await refreshCustomCaches(reqTenantId, reqComputerId);
     } catch (error) {
-      setListFeedback({
-        tone: "danger",
-        text: customErrorCopy(error, t),
-      });
+      if (isMountedRef.current && removeOrCancelSeqRef.current === reqSeq) {
+        setListFeedback({
+          tone: "danger",
+          text: customErrorCopy(error, t),
+        });
+      }
     } finally {
-      setBusyModelId(null);
+      if (removeOrCancelSeqRef.current === reqSeq) {
+        removeOrCancelInFlightRef.current = null;
+        if (isMountedRef.current) {
+          setBusyModelId(null);
+        }
+      }
     }
   }
 
   function handleRemoteSubmit(event: FormEvent) {
     event.preventDefault();
-    if (remoteDisabled || !repoId.trim() || remoteInstallMutation.isPending) {
+    const trimmed = repoId.trim();
+    if (
+      remoteDisabled ||
+      !trimmed ||
+      remoteInstallInFlightRef.current ||
+      remoteInstallMutation.isPending
+    ) {
       return;
     }
-    remoteInstallMutation.mutate();
+    const submitSelectionKey = buildRemoteSelectionKey(
+      tenantId,
+      computerId,
+      source,
+      trimmed,
+    );
+    const matchesProbedSelection = probeSelectionKey === submitSelectionKey;
+    const category: LocalCustomModelCategory =
+      remoteCategoryDirty || matchesProbedSelection ? remoteCategory : "other";
+    const name =
+      remoteNameDirty || matchesProbedSelection ? remoteName.trim() : "";
+    const reqSeq = ++remoteInstallSeqRef.current;
+    remoteInstallInFlightRef.current = true;
+    try {
+      remoteInstallMutation.mutate({
+        category,
+        name,
+        repo: trimmed,
+        reqComputerId: computerId,
+        reqSeq,
+        reqSource: source,
+        reqTenantId: tenantId,
+      });
+    } catch (error) {
+      if (remoteInstallSeqRef.current === reqSeq) {
+        remoteInstallInFlightRef.current = false;
+      }
+      throw error;
+    }
   }
 
   function handleLocalSubmit(event: FormEvent) {
     event.preventDefault();
-    if (!canMutate || !localPath.trim() || localImportMutation.isPending) {
+    const trimmed = localPath.trim();
+    if (
+      !canMutate ||
+      !trimmed ||
+      localImportInFlightRef.current ||
+      localImportMutation.isPending
+    ) {
       return;
     }
-    localImportMutation.mutate();
+    const reqSeq = ++localImportSeqRef.current;
+    localImportInFlightRef.current = true;
+    try {
+      localImportMutation.mutate({
+        category: localCategory,
+        name: localName.trim(),
+        path: trimmed,
+        reqComputerId: computerId,
+        reqSeq,
+        reqTenantId: tenantId,
+      });
+    } catch (error) {
+      if (localImportSeqRef.current === reqSeq) {
+        localImportInFlightRef.current = false;
+      }
+      throw error;
+    }
   }
 
-  const probeFit = probeResult ? fitBadge(probeResult.fit, t) : null;
+  const safeProbe = useMemo(
+    () =>
+      probeResult
+        ? normalizeCustomModelProbeResponse(probeResult, computerId, repoId)
+        : null,
+    [computerId, probeResult, repoId],
+  );
+  const probeFit = safeProbe ? fitBadge(safeProbe.fit, t) : null;
 
   return (
     <div className="mt-4 space-y-4" data-custom-models-panel="">
@@ -740,7 +726,7 @@ export function CustomModelsSection({
                 </label>
               </div>
 
-              {probeResult ? (
+              {safeProbe ? (
                 <div
                   className="rounded-lg border border-border bg-card px-3 py-2.5 text-xs"
                   data-custom-probe-result=""
@@ -756,7 +742,7 @@ export function CustomModelsSection({
                     </span>
                     <div className="flex flex-wrap items-center gap-1">
                       <span className="town-badge town-badge-neutral">
-                        {categoryLabel(probeResult.suggested_category, t)}
+                        {categoryLabel(safeProbe.suggested_category, t)}
                       </span>
                       {probeFit ? (
                         <span className={probeFit.className}>
@@ -767,16 +753,15 @@ export function CustomModelsSection({
                   </div>
                   <p className="mt-1 font-mono text-[11px] tabular-nums text-muted-foreground">
                     {t(m.remoteProbeSummary, {
-                      engine: probeResult.suggested_engine,
-                      files: probeResult.file_count,
-                      format: probeResult.detected_format.toUpperCase(),
-                      size: formatGigabytes(
-                        probeResult.estimated_disk_bytes,
-                        t,
-                      ),
+                      engine: safeProbe.suggested_engine || "auto",
+                      files: safeProbe.file_count,
+                      format: (
+                        safeProbe.detected_format || "unknown"
+                      ).toUpperCase(),
+                      size: formatGigabytes(safeProbe.estimated_disk_bytes, t),
                     })}
                   </p>
-                  {!probeResult.has_weights ? (
+                  {!safeProbe.has_weights ? (
                     <p className="mt-1 text-[11px] text-(--app-status-warning-text)">
                       {t(m.remoteProbeNoWeightsWarning)}
                     </p>
@@ -962,15 +947,20 @@ export function CustomModelsSection({
           </div>
         ) : (
           <ul className="mt-3 space-y-2.5">
-            {models.map((model) => {
+            {models.map((model, index) => {
               const badge = stateBadge(model.state, t);
               const isBusy = busyModelId === model.id;
               const isDownloading = model.state === "downloading";
               const job = model.job;
+              const formatLabel =
+                typeof model.format === "string" && model.format.trim()
+                  ? model.format.trim().toUpperCase()
+                  : null;
               const pct =
                 job?.total_bytes &&
                 job.total_bytes > 0 &&
-                job.done_bytes != null
+                job.done_bytes != null &&
+                Number.isFinite(job.done_bytes)
                   ? Math.min(
                       100,
                       Math.round((job.done_bytes / job.total_bytes) * 100),
@@ -982,7 +972,10 @@ export function CustomModelsSection({
                   className="rounded-xl border border-border/80 bg-muted/20 px-3.5 py-3"
                   data-custom-model-id={model.id}
                   data-custom-model-origin={model.origin}
-                  key={model.id}
+                  key={
+                    modelRowKeys[index] ??
+                    `${model.origin}:${model.id}:${index}`
+                  }
                 >
                   <div className="flex flex-wrap items-start justify-between gap-2.5">
                     <div className="min-w-0 flex-1">
@@ -1009,8 +1002,8 @@ export function CustomModelsSection({
                       </div>
 
                       <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-[11px] tabular-nums text-muted-foreground">
-                        <span>{model.format.toUpperCase()}</span>
-                        <span>{model.engine}</span>
+                        {formatLabel ? <span>{formatLabel}</span> : null}
+                        {model.engine ? <span>{model.engine}</span> : null}
                         <span>
                           {formatGigabytes(
                             model.disk_bytes > 0

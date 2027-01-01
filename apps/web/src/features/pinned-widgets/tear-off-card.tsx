@@ -348,6 +348,14 @@ function Editor({ card, rooms }: { card: Card; rooms: Rooms }) {
   const [confirm, setConfirm] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<unknown>(null);
+  const submittingRef = useRef(false);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
   const settings = draft?.settings ?? card.summary_json.briefing;
   const title = draft?.title ?? card.title;
   const stale = draft && draft.version !== card.updated_at;
@@ -364,7 +372,8 @@ function Editor({ card, rooms }: { card: Card; rooms: Rooms }) {
     setError(null);
   }
   async function commit(remove: boolean) {
-    if (busy || stale) return;
+    if (submittingRef.current || busy || stale) return;
+    submittingRef.current = true;
     setBusy(true);
     setError(null);
     try {
@@ -387,12 +396,13 @@ function Editor({ card, rooms }: { card: Card; rooms: Rooms }) {
         });
         await cache.cancelQueries({ queryKey: key });
         upsertPinnedWidgetInCache(cache, card.tenant_id, next);
-        setDraft(null);
+        if (mountedRef.current) setDraft(null);
       }
     } catch (e) {
-      setError(e);
+      if (mountedRef.current) setError(e);
     } finally {
-      setBusy(false);
+      if (mountedRef.current) setBusy(false);
+      submittingRef.current = false;
     }
   }
   function reload() {

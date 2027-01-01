@@ -1,6 +1,5 @@
 import {
   ArrowDown01Icon,
-  ArrowUpRight01Icon,
   CheckmarkCircle02Icon,
   ClipboardCopyIcon,
   InformationCircleIcon,
@@ -17,7 +16,6 @@ import {
   useState,
 } from "react";
 
-import { isDesktopShell } from "@/app/desktop-shell";
 import { Button } from "@/components/ui/button";
 import { FormFeedback } from "@/components/ui/form-feedback";
 import { Icon } from "@/components/ui/icon";
@@ -37,19 +35,8 @@ import { commonMessages } from "@/i18n/common.messages";
 import type { Translate } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
+import { useScopedActionLock } from "@/lib/use-scoped-action-lock";
 
-import {
-  canUseDesktopHomebrewInstall,
-  type DesktopLocalGatewayInstallSpec,
-  getDefaultMagpieInstallSpec,
-  getDesktopLocalGatewayApi,
-  isAllowedMagpieHomebrewCommand,
-  isAllowedMagpieReleasesUrl,
-  MAGPIE_HOMEBREW_COMMAND,
-  MAGPIE_RELEASES_URL,
-  type MagpieInstallDisclosureId,
-  REQUIRED_MAGPIE_DISCLOSURE_IDS,
-} from "./desktop-local-gateway";
 import {
   countMagpieRouteGroups,
   deriveMagpieCardState,
@@ -61,7 +48,6 @@ import {
   isLocalLibraryPiModel,
   type LocalGatewayFallbackPolicy,
   type LocalGatewayRuntimeCapability,
-  type LocalGatewayStatus,
   type LocalGatewayView,
   localGatewayModelsQueryKey,
   localGatewayModelsQueryOptions,
@@ -69,6 +55,7 @@ import {
   MAGPIE_HANDSHAKE_MAX_ATTEMPTS,
   MAGPIE_HANDSHAKE_MAX_DURATION_MS,
   MAGPIE_HANDSHAKE_REQUEST_TIMEOUT_MS,
+  normalizeGatewayCapabilities,
   restoreLocalGateway,
   takeoverLocalGateway,
 } from "./local-gateway-queries";
@@ -78,6 +65,7 @@ import {
 } from "./local-models-queries";
 import { joinList } from "./local-models-rules";
 import { magpieGatewayMessages as m } from "./magpie-gateway.messages";
+import { MagpieInstallDialog } from "./magpie-install-dialog";
 import {
   MagpieLocalBackendsStrip,
   runtimeLabel,
@@ -126,37 +114,6 @@ function fallbackPolicyCopy(
       return t(m.fallbackDirect);
     default:
       return t(m.fallbackFailFast);
-  }
-}
-
-function disclosureCopy(
-  id: MagpieInstallDisclosureId,
-  t: Translate,
-): { readonly summary: string; readonly title: string } {
-  switch (id) {
-    case "posthog_telemetry":
-      return {
-        summary: t(m.disclosureTelemetrySummary),
-        title: t(m.disclosureTelemetryTitle),
-      };
-    case "macos_keychain_discovery":
-      return {
-        summary: t(m.disclosureKeychainSummary),
-        title: t(m.disclosureKeychainTitle),
-      };
-    case "auto_update":
-      return {
-        summary: t(m.disclosureAutoUpdateSummary),
-        title: t(m.disclosureAutoUpdateTitle),
-      };
-    default: {
-      const raw: unknown = id;
-      const fallback = typeof raw === "string" ? raw : "";
-      return {
-        summary: fallback,
-        title: fallback,
-      };
-    }
   }
 }
 
@@ -253,7 +210,13 @@ export function MagpieGatewayCard({
   const [actionError, setActionError] = useState<string | null>(null);
   const [copiedAgentId, setCopiedAgentId] = useState<string | null>(null);
   const copyTimerRef = useRef<number | null>(null);
+  const activeScopeRef = useRef(`${tenantId}\0${computerId}`);
+  const gatewaySwitchLock = useScopedActionLock(tenantId, computerId);
   const detailsPanelId = useId();
+
+  useEffect(() => {
+    activeScopeRef.current = `${tenantId}\0${computerId}`;
+  }, [computerId, tenantId]);
 
   useEffect(
     () => () => {
@@ -307,16 +270,20 @@ export function MagpieGatewayCard({
     [status],
   );
 
+  const normalizedCapabilities = useMemo(
+    () => normalizeGatewayCapabilities(status?.capabilities),
+    [status?.capabilities],
+  );
+
   const eligibleRuntimeSet = useMemo(() => {
     const runtimes = new Set<string>();
-    const caps = Array.isArray(status?.capabilities) ? status.capabilities : [];
-    for (const capability of caps) {
-      if (capability?.takeover_eligible && capability.runtime) {
+    for (const capability of normalizedCapabilities) {
+      if (capability.takeover_eligible && capability.runtime) {
         runtimes.add(capability.runtime);
       }
     }
     return runtimes;
-  }, [status?.capabilities]);
+  }, [normalizedCapabilities]);
 
   const managedAttributionAgents = useMemo(
     () =>
@@ -383,28 +350,34 @@ export function MagpieGatewayCard({
     [busyIds, managedAttributionAgents],
   );
 
-  const invalidateAfterGatewayChange = useCallback(() => {
-    void Promise.all([
-      queryClient.invalidateQueries({
-        queryKey: localModelsQueryKey(tenantId, computerId),
-      }),
-      queryClient.invalidateQueries({
-        queryKey: localComputersQueryKey(tenantId),
-      }),
-      queryClient.invalidateQueries({
-        queryKey: modelSourceQueryKey(tenantId, computerId),
-      }),
-      queryClient.invalidateQueries({
-        queryKey: localGatewayModelsQueryKey(tenantId, computerId),
-      }),
-      queryClient.invalidateQueries({
-        queryKey: tenantAgentsQueryKey(tenantId),
-      }),
-      queryClient.invalidateQueries({
-        queryKey: tenantAgentAvailabilityQueryKey(tenantId),
-      }),
-    ]);
-  }, [computerId, queryClient, tenantId]);
+  const invalidateAfterGatewayChange = useCallback(
+    (targetTenantId = tenantId, targetComputerId = computerId) => {
+      void Promise.all([
+        queryClient.invalidateQueries({
+          queryKey: localModelsQueryKey(targetTenantId, targetComputerId),
+        }),
+        queryClient.invalidateQueries({
+          queryKey: localComputersQueryKey(targetTenantId),
+        }),
+        queryClient.invalidateQueries({
+          queryKey: modelSourceQueryKey(targetTenantId, targetComputerId),
+        }),
+        queryClient.invalidateQueries({
+          queryKey: localGatewayModelsQueryKey(
+            targetTenantId,
+            targetComputerId,
+          ),
+        }),
+        queryClient.invalidateQueries({
+          queryKey: tenantAgentsQueryKey(targetTenantId),
+        }),
+        queryClient.invalidateQueries({
+          queryKey: tenantAgentAvailabilityQueryKey(targetTenantId),
+        }),
+      ]);
+    },
+    [computerId, queryClient, tenantId],
+  );
 
   const recheckMutation = useMutation({
     mutationFn: () =>
@@ -437,66 +410,110 @@ export function MagpieGatewayCard({
     },
   });
 
+  interface GatewaySwitchVars {
+    readonly computerId: string;
+    readonly seq: number;
+    readonly tenantId: string;
+  }
+
   const takeoverMutation = useMutation({
-    mutationFn: () => takeoverLocalGateway(client, tenantId, computerId),
-    onError: (error) => {
+    mutationFn: ({
+      computerId: targetComputerId,
+      tenantId: targetTenantId,
+    }: GatewaySwitchVars) =>
+      takeoverLocalGateway(client, targetTenantId, targetComputerId),
+    onError: (error, vars) => {
       if (
         error instanceof TeamHubError &&
         error.code === "LOCAL_COMPUTER_OFFLINE"
       ) {
-        void invalidateOfflineComputer(queryClient, tenantId, computerId);
+        void invalidateOfflineComputer(
+          queryClient,
+          vars.tenantId,
+          vars.computerId,
+        );
         return;
       }
-      setActionError(t(m.takeoverFailed));
+      if (activeScopeRef.current === `${vars.tenantId}\0${vars.computerId}`) {
+        setActionError(t(m.takeoverFailed));
+      }
     },
     onMutate: () => {
       setActionError(null);
       setRestoredNotice(false);
     },
-    onSuccess: (nextView, _vars) => {
+    onSettled: (_data, _error, vars) => {
+      gatewaySwitchLock.release(vars.seq);
+    },
+    onSuccess: (nextView, vars) => {
       queryClient.setQueryData(
-        localGatewayQueryKey(tenantId, computerId),
+        localGatewayQueryKey(vars.tenantId, vars.computerId),
         nextView,
       );
-      setWaitingHandshake(false);
-      setHandshakeTimedOut(false);
-      setShowInlineUndo(true);
-      onTakenOver?.();
-      invalidateAfterGatewayChange();
+      if (activeScopeRef.current === `${vars.tenantId}\0${vars.computerId}`) {
+        setWaitingHandshake(false);
+        setHandshakeTimedOut(false);
+        setShowInlineUndo(true);
+        onTakenOver?.();
+      }
+      invalidateAfterGatewayChange(vars.tenantId, vars.computerId);
     },
   });
 
   const restoreMutation = useMutation({
-    mutationFn: () => restoreLocalGateway(client, tenantId, computerId),
-    onError: (error) => {
+    mutationFn: ({
+      computerId: targetComputerId,
+      tenantId: targetTenantId,
+    }: GatewaySwitchVars) =>
+      restoreLocalGateway(client, targetTenantId, targetComputerId),
+    onError: (error, vars) => {
       if (
         error instanceof TeamHubError &&
         error.code === "LOCAL_COMPUTER_OFFLINE"
       ) {
-        void invalidateOfflineComputer(queryClient, tenantId, computerId);
+        void invalidateOfflineComputer(
+          queryClient,
+          vars.tenantId,
+          vars.computerId,
+        );
         return;
       }
-      setActionError(t(m.restoreFailed));
+      if (activeScopeRef.current === `${vars.tenantId}\0${vars.computerId}`) {
+        setActionError(t(m.restoreFailed));
+      }
     },
     onMutate: () => {
       setActionError(null);
       setShowInlineUndo(false);
     },
-    onSuccess: (nextView) => {
+    onSettled: (_data, _error, vars) => {
+      gatewaySwitchLock.release(vars.seq);
+    },
+    onSuccess: (nextView, vars) => {
       queryClient.setQueryData(
-        localGatewayQueryKey(tenantId, computerId),
+        localGatewayQueryKey(vars.tenantId, vars.computerId),
         nextView,
       );
-      if (onRestored) {
-        onRestored();
-      } else {
-        setRestoredNotice(true);
+      if (activeScopeRef.current === `${vars.tenantId}\0${vars.computerId}`) {
+        if (onRestored) {
+          onRestored();
+        } else {
+          setRestoredNotice(true);
+        }
       }
-      invalidateAfterGatewayChange();
+      invalidateAfterGatewayChange(vars.tenantId, vars.computerId);
     },
   });
 
-  const isSwitching = takeoverMutation.isPending || restoreMutation.isPending;
+  const activeTakeoverPending =
+    takeoverMutation.isPending &&
+    takeoverMutation.variables?.tenantId === tenantId &&
+    takeoverMutation.variables?.computerId === computerId;
+  const activeRestorePending =
+    restoreMutation.isPending &&
+    restoreMutation.variables?.tenantId === tenantId &&
+    restoreMutation.variables?.computerId === computerId;
+  const isSwitching = activeTakeoverPending || activeRestorePending;
   const cardState = deriveMagpieCardState({
     computerOffline,
     isSwitching,
@@ -652,9 +669,7 @@ export function MagpieGatewayCard({
     return null;
   }
 
-  const capabilities = Array.isArray(status?.capabilities)
-    ? status.capabilities
-    : [];
+  const capabilities = normalizedCapabilities;
   const directOnlyCapabilities = capabilities.filter(
     (item) => item.status === "direct_only",
   );
@@ -665,7 +680,42 @@ export function MagpieGatewayCard({
     (item) => item.takeover_eligible,
   );
   const routeGroupCount = countMagpieRouteGroups(modelsQuery.data?.models);
-  const modelCount = status?.model_count ?? 0;
+  const modelCount =
+    typeof status?.model_count === "number" &&
+    Number.isFinite(status.model_count) &&
+    status.model_count >= 0
+      ? status.model_count
+      : 0;
+
+  function dispatchTakeover() {
+    const token = gatewaySwitchLock.tryAcquire(tenantId, computerId);
+    if (!token) return;
+    try {
+      takeoverMutation.mutate({
+        computerId: token.computerId,
+        seq: token.seq,
+        tenantId: token.tenantId,
+      });
+    } catch (error) {
+      gatewaySwitchLock.release(token.seq);
+      throw error;
+    }
+  }
+
+  function dispatchRestore() {
+    const token = gatewaySwitchLock.tryAcquire(tenantId, computerId);
+    if (!token) return;
+    try {
+      restoreMutation.mutate({
+        computerId: token.computerId,
+        seq: token.seq,
+        tenantId: token.tenantId,
+      });
+    } catch (error) {
+      gatewaySwitchLock.release(token.seq);
+      throw error;
+    }
+  }
 
   function handleTakeoverClick() {
     if (readOnly || computerOffline || isSwitching) return;
@@ -673,7 +723,7 @@ export function MagpieGatewayCard({
       setBusyConfirm("takeover");
       return;
     }
-    takeoverMutation.mutate();
+    dispatchTakeover();
   }
 
   function handleRestoreClick() {
@@ -682,7 +732,7 @@ export function MagpieGatewayCard({
       setBusyConfirm("restore");
       return;
     }
-    restoreMutation.mutate();
+    dispatchRestore();
   }
 
   function startHandshakeWaiting() {
@@ -779,7 +829,7 @@ export function MagpieGatewayCard({
       case "waiting_handshake":
         return t(m.waitingTitle);
       case "switching":
-        return takeoverMutation.isPending
+        return activeTakeoverPending
           ? t(m.switchingTakeover)
           : t(m.switchingRestore);
       case "offline":
@@ -1331,9 +1381,9 @@ export function MagpieGatewayCard({
                   const action = busyConfirm;
                   setBusyConfirm(null);
                   if (action === "takeover") {
-                    takeoverMutation.mutate();
+                    dispatchTakeover();
                   } else {
-                    restoreMutation.mutate();
+                    dispatchRestore();
                   }
                 }}
                 size="compact"
@@ -1367,277 +1417,5 @@ export function MagpieGatewayCard({
         </ModalDialog>
       ) : null}
     </>
-  );
-}
-
-function MagpieInstallDialog({
-  isLocalDesktop,
-  onClose,
-  onStartedWaiting,
-  status,
-}: {
-  readonly isLocalDesktop: boolean;
-  readonly onClose: () => void;
-  readonly onStartedWaiting: () => void;
-  readonly status: LocalGatewayStatus | undefined;
-}) {
-  const t = useT();
-  const desktopApi = useMemo(
-    () => getDesktopLocalGatewayApi({ isLocalDesktop }),
-    [isLocalDesktop],
-  );
-  const canBrew = useMemo(
-    () => canUseDesktopHomebrewInstall({ isLocalDesktop }),
-    [isLocalDesktop],
-  );
-  const inDesktopViewingRemote = isDesktopShell() && !isLocalDesktop;
-
-  const disclosureIdPrefix = useId();
-  const [desktopSpec, setDesktopSpec] =
-    useState<DesktopLocalGatewayInstallSpec | null>(null);
-  const [acknowledged, setAcknowledged] = useState<
-    Record<MagpieInstallDisclosureId, boolean>
-  >({
-    auto_update: false,
-    macos_keychain_discovery: false,
-    posthog_telemetry: false,
-  });
-  const [installing, setInstalling] = useState(false);
-  const [feedback, setFeedback] = useState<string | null>(null);
-
-  useEffect(() => {
-    if (!desktopApi) return;
-    let cancelled = false;
-    void desktopApi
-      .getInstallSpec()
-      .then((spec) => {
-        if (!cancelled) setDesktopSpec(spec);
-      })
-      .catch(() => {
-        // Fallback to hardcoded install specification.
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [desktopApi]);
-
-  const fallbackSpec = useMemo(() => getDefaultMagpieInstallSpec(), []);
-  const homebrewCommandText = useMemo(() => {
-    const candidate =
-      desktopSpec?.homebrewCommand ?? status?.install?.homebrew_command;
-    return isAllowedMagpieHomebrewCommand(candidate)
-      ? candidate.join(" ")
-      : MAGPIE_HOMEBREW_COMMAND.join(" ");
-  }, [desktopSpec?.homebrewCommand, status?.install?.homebrew_command]);
-
-  const releasesUrl = useMemo(() => {
-    const candidate =
-      desktopSpec?.releasesUrl ??
-      status?.install?.releases_url ??
-      fallbackSpec.releasesUrl;
-    return isAllowedMagpieReleasesUrl(candidate)
-      ? candidate
-      : MAGPIE_RELEASES_URL;
-  }, [
-    desktopSpec?.releasesUrl,
-    fallbackSpec.releasesUrl,
-    status?.install?.releases_url,
-  ]);
-
-  const allAcknowledged = REQUIRED_MAGPIE_DISCLOSURE_IDS.every(
-    (id) => acknowledged[id],
-  );
-
-  async function runHomebrewInstall() {
-    if (!desktopApi || !canBrew || !allAcknowledged || installing) return;
-    setInstalling(true);
-    setFeedback(null);
-    try {
-      const result = await desktopApi.installMagpie({
-        acknowledgedDisclosures: [...REQUIRED_MAGPIE_DISCLOSURE_IDS],
-        method: "homebrew_cask",
-        sponsorConfirmed: true,
-      });
-      if (result.ok && result.status === "installed") {
-        onStartedWaiting();
-        return;
-      }
-      if (result.status === "cancelled") {
-        setFeedback(t(m.installCancelledNotice));
-        return;
-      }
-      if (result.status === "unsupported_platform") {
-        setFeedback(t(m.installUnsupportedNotice));
-        return;
-      }
-      if (result.code === "INSTALL_ALREADY_IN_PROGRESS") {
-        setFeedback(t(m.installInProgressNotice));
-        return;
-      }
-      setFeedback(t(m.installFailedFallback));
-    } catch {
-      setFeedback(t(m.installFailedFallback));
-    } finally {
-      setInstalling(false);
-    }
-  }
-
-  async function openOfficialReleases() {
-    if (!allAcknowledged || installing) return;
-    setFeedback(null);
-    if (desktopApi) {
-      setInstalling(true);
-      try {
-        const result = await desktopApi.installMagpie({
-          acknowledgedDisclosures: [...REQUIRED_MAGPIE_DISCLOSURE_IDS],
-          method: "open_releases",
-          sponsorConfirmed: true,
-        });
-        if (result.ok) {
-          onStartedWaiting();
-          return;
-        }
-        setFeedback(t(m.releasesOpenFailed));
-      } catch {
-        setFeedback(t(m.releasesOpenFailed));
-      } finally {
-        setInstalling(false);
-      }
-      return;
-    }
-    window.open(releasesUrl, "_blank", "noopener,noreferrer");
-    onStartedWaiting();
-  }
-
-  return (
-    <ModalDialog
-      description={t(m.installDialogDescription)}
-      footer={
-        <>
-          <Button
-            data-voice-close
-            disabled={installing}
-            onClick={onClose}
-            size="compact"
-            tone="secondary"
-          >
-            {t(commonMessages.cancel)}
-          </Button>
-          {canBrew ? (
-            <>
-              <Button
-                data-voice-risk="confirm"
-                disabled={!allAcknowledged || installing}
-                onClick={() => void openOfficialReleases()}
-                size="compact"
-                tone="subtle"
-              >
-                <Icon icon={ArrowUpRight01Icon} size={14} />
-                {t(m.openReleasesAction)}
-              </Button>
-              <Button
-                className="rounded-lg"
-                data-voice-risk="confirm"
-                disabled={!allAcknowledged || installing}
-                loading={installing}
-                onClick={() => void runHomebrewInstall()}
-                size="compact"
-                tone="primary"
-              >
-                {t(
-                  installing ? m.installingBrewLabel : m.authorizeInstallAction,
-                )}
-              </Button>
-            </>
-          ) : (
-            <Button
-              className="rounded-lg"
-              data-voice-risk="confirm"
-              disabled={!allAcknowledged || installing}
-              loading={installing}
-              onClick={() => void openOfficialReleases()}
-              size="compact"
-              tone="primary"
-            >
-              <Icon icon={ArrowUpRight01Icon} size={14} />
-              {t(m.confirmOpenReleasesAction)}
-            </Button>
-          )}
-        </>
-      }
-      onClose={installing ? () => {} : onClose}
-      size="md"
-      title={t(m.installDialogTitle)}
-    >
-      <div className="space-y-4 px-5 py-4 text-sm">
-        {canBrew ? (
-          <div>
-            <span className="block text-xs font-medium text-muted-foreground">
-              {t(m.installCommandLabel)}
-            </span>
-            <pre className="mt-1.5 overflow-x-auto rounded-xl border border-border/60 bg-muted/45 px-3.5 py-2.5 font-mono text-xs text-foreground">
-              {homebrewCommandText}
-            </pre>
-          </div>
-        ) : (
-          <p className="rounded-xl border border-border/60 bg-muted/35 px-3.5 py-2.5 text-xs text-muted-foreground">
-            {t(
-              inDesktopViewingRemote
-                ? m.installRemoteDesktopHint
-                : m.installReleasesHint,
-            )}
-          </p>
-        )}
-
-        <div>
-          <p className="text-xs font-medium text-foreground">
-            {t(m.installDisclosureHeading)}
-          </p>
-          <div className="mt-2 space-y-2">
-            {REQUIRED_MAGPIE_DISCLOSURE_IDS.map((id) => {
-              const copy = disclosureCopy(id, t);
-              const checked = acknowledged[id];
-              const inputId = `${disclosureIdPrefix}-${id}`;
-              return (
-                <label
-                  className={cn(
-                    "flex cursor-pointer items-start gap-2.5 rounded-xl border px-3 py-2.5 text-xs transition-colors duration-150 motion-reduce:transition-none",
-                    checked
-                      ? "border-border-hover bg-muted/45 text-foreground"
-                      : "border-border/55 bg-card text-muted-foreground hover:bg-muted/30",
-                  )}
-                  htmlFor={inputId}
-                  key={id}
-                >
-                  <input
-                    checked={checked}
-                    className="mt-0.5 size-4 shrink-0 cursor-pointer rounded-[4px] border-app-border-strong accent-[var(--app-action)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                    disabled={installing}
-                    id={inputId}
-                    onChange={(event) =>
-                      setAcknowledged((current) => ({
-                        ...current,
-                        [id]: event.target.checked,
-                      }))
-                    }
-                    type="checkbox"
-                  />
-                  <span className="min-w-0 flex-1 font-medium text-foreground">
-                    {copy.title}
-                    <span className="mt-0.5 block font-normal text-muted-foreground">
-                      {copy.summary}
-                    </span>
-                  </span>
-                </label>
-              );
-            })}
-          </div>
-        </div>
-
-        {feedback ? (
-          <FormFeedback tone="warning">{feedback}</FormFeedback>
-        ) : null}
-      </div>
-    </ModalDialog>
   );
 }

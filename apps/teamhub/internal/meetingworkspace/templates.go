@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"time"
 )
 
 // LengthMode controls the verbosity of generated meeting summaries and quick notes.
@@ -142,6 +143,8 @@ type Template struct {
 	PromptInstructions string            `json:"prompt_instructions"`
 	AllowedVariables   []string          `json:"allowed_variables"`
 	DefaultLengthMode  LengthMode        `json:"default_length_mode"`
+	CreatedAt          *time.Time        `json:"created_at,omitempty"`
+	UpdatedAt          *time.Time        `json:"updated_at,omitempty"`
 }
 
 // BuiltinTemplates returns the 6 immutable bilingual summary templates.

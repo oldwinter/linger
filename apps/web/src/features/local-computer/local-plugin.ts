@@ -1,9 +1,123 @@
 import type {
   TeamHubAgentReasoningEffort,
   TeamHubPluginCapability,
+  TeamHubPluginEnvKeySpec,
   TeamHubLocalComputer,
   TeamHubLocalComputerPlugin,
 } from "@/features/teamhub/teamhub-types";
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function normalizeAllowedEnvList(raw: unknown): TeamHubPluginEnvKeySpec[] {
+  if (!Array.isArray(raw)) return [];
+  const specs: TeamHubPluginEnvKeySpec[] = [];
+  for (const entry of raw) {
+    if (!isPlainObject(entry)) continue;
+    const key = typeof entry.key === "string" ? entry.key.trim() : "";
+    if (!key) continue;
+    const label =
+      typeof entry.label === "string" && entry.label.trim()
+        ? entry.label.trim()
+        : key;
+    const placeholder =
+      typeof entry.placeholder === "string" ? entry.placeholder : undefined;
+    specs.push({
+      key,
+      label,
+      required: Boolean(entry.required),
+      secret: Boolean(entry.secret),
+      ...(placeholder !== undefined ? { placeholder } : {}),
+    });
+  }
+  return specs;
+}
+
+function normalizeStringList(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.filter((item): item is string => typeof item === "string");
+}
+
+function normalizeObjectList<T extends Record<string, unknown>>(
+  raw: unknown,
+  requiredKey: keyof T & string,
+): T[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  return raw.filter(
+    (entry): entry is T =>
+      isPlainObject(entry) &&
+      typeof entry[requiredKey] === "string" &&
+      entry[requiredKey].length > 0,
+  );
+}
+
+/**
+ * Defensively normalizes one wire `local_plugins` entry so null items or
+ * malformed array fields (`allowed_env: null`, `configured_env_keys: null`,
+ * `connectors: [null]`) never throw during render or polling.
+ */
+export function normalizeLocalPlugin(
+  raw: unknown,
+): TeamHubLocalComputerPlugin | null {
+  if (!isPlainObject(raw)) return null;
+  const id = typeof raw.id === "string" ? raw.id.trim() : "";
+  if (!id) return null;
+  const rawChannels = normalizeObjectList<
+    NonNullable<TeamHubLocalComputerPlugin["channels"]>[number]
+  >(raw.channels, "id");
+  const rawConnectors = normalizeObjectList<
+    NonNullable<TeamHubLocalComputerPlugin["connectors"]>[number]
+  >(raw.connectors, "id");
+  const rawSkills = normalizeObjectList<
+    NonNullable<TeamHubLocalComputerPlugin["skills"]>[number]
+  >(raw.skills, "name")?.map((skill) => ({
+    ...skill,
+    description: typeof skill.description === "string" ? skill.description : "",
+  }));
+  const rawModels =
+    normalizeObjectList<TeamHubLocalComputerPlugin["models"][number]>(
+      raw.models,
+      "id",
+    ) ?? [];
+  const capabilities = Array.isArray(raw.capabilities)
+    ? raw.capabilities.filter(
+        (item): item is TeamHubPluginCapability => typeof item === "string",
+      )
+    : undefined;
+
+  return {
+    ...(raw as unknown as TeamHubLocalComputerPlugin),
+    id,
+    name: typeof raw.name === "string" && raw.name ? raw.name : id,
+    enabled: Boolean(raw.enabled),
+    installed: Boolean(raw.installed),
+    allowed_env: normalizeAllowedEnvList(raw.allowed_env),
+    configured_env_keys: normalizeStringList(raw.configured_env_keys),
+    models: rawModels,
+    ...(capabilities !== undefined ? { capabilities } : {}),
+    ...(rawChannels !== undefined ? { channels: rawChannels } : {}),
+    ...(rawConnectors !== undefined ? { connectors: rawConnectors } : {}),
+    ...(rawSkills !== undefined ? { skills: rawSkills } : {}),
+  };
+}
+
+/**
+ * Normalizes a Computer's `local_plugins` inventory. Preserves `undefined` when
+ * the list is absent (unknown inventory) and returns a sanitized array when
+ * present (empty array remains authoritative).
+ */
+export function normalizeLocalPlugins(
+  raw: unknown,
+): TeamHubLocalComputerPlugin[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const normalized: TeamHubLocalComputerPlugin[] = [];
+  for (const entry of raw) {
+    const plugin = normalizeLocalPlugin(entry);
+    if (plugin) normalized.push(plugin);
+  }
+  return normalized;
+}
 
 export function splitPluginModelId(
   modelId: string | undefined | null,
@@ -39,9 +153,12 @@ export function stripPluginPrefixFromModelLabel(
 }
 
 export function resolvePluginCapabilities(
-  plugin: Pick<TeamHubLocalComputerPlugin, "capabilities">,
+  plugin: Pick<TeamHubLocalComputerPlugin, "capabilities"> | null | undefined,
 ): readonly TeamHubPluginCapability[] {
-  return plugin.capabilities ?? [];
+  if (!plugin || !Array.isArray(plugin.capabilities)) return [];
+  return plugin.capabilities.filter(
+    (item): item is TeamHubPluginCapability => typeof item === "string",
+  );
 }
 
 export function hasAcpRuntimeCapability(
@@ -57,17 +174,27 @@ export function isStandaloneRuntime(
   return capabilities.length === 1 && capabilities[0] === "runtime";
 }
 
-// A composite package may still provide Markdown skills or HTTP connectors.
-export function runtimeBlockedByPolicy(
+export function localExecutionBlocked(
   computer: Pick<TeamHubLocalComputer, "allow_unverified_plugins">,
   plugin: TeamHubLocalComputerPlugin,
 ): boolean {
   return (
     plugin.source === "local" &&
     computer.allow_unverified_plugins === false &&
+    !plugin.allow_unverified
+  );
+}
+
+// A composite package may still provide Markdown skills or HTTP connectors.
+export function runtimeBlockedByPolicy(
+  computer: Pick<TeamHubLocalComputer, "allow_unverified_plugins">,
+  plugin: TeamHubLocalComputerPlugin,
+): boolean {
+  const channels = Array.isArray(plugin.channels) ? plugin.channels : [];
+  return (
+    localExecutionBlocked(computer, plugin) &&
     (isStandaloneRuntime(plugin) ||
-      (!!plugin.channels?.length &&
-        resolvePluginCapabilities(plugin).length === 1))
+      (channels.length > 0 && resolvePluginCapabilities(plugin).length === 1))
   );
 }
 
@@ -91,22 +218,52 @@ export function canPairChannel(
   );
 }
 
-export function needsRuntimeSetup(plugin: TeamHubLocalComputerPlugin): boolean {
-  if (
-    plugin.channels?.some(
-      (channel) => channel.status === "authentication_required",
-    )
-  )
-    return true;
-  if (!isStandaloneRuntime(plugin) && !plugin.channels?.length) return false;
-  // A running CLI can authenticate through its own login without a saved key.
+// Skills and HTTP connectors do not start the programs that are missing.
+export function usableWithoutInstall(
+  plugin: TeamHubLocalComputerPlugin,
+): boolean {
   return (
-    plugin.status === "authentication_required" ||
-    (!plugin.enabled &&
-      plugin.allowed_env.some(
-        (field) =>
-          field.required && !plugin.configured_env_keys.includes(field.key),
-      ))
+    Boolean(plugin.install) &&
+    (resolvePluginCapabilities(plugin).includes("skill") ||
+      Boolean(plugin.connectors?.some((c) => c.transport === "http")))
+  );
+}
+
+export function needsRuntimeSetup(
+  plugin: TeamHubLocalComputerPlugin | null | undefined,
+): boolean {
+  if (!isPlainObject(plugin)) return false;
+  if (plugin.install) return true;
+  const channels = Array.isArray(plugin.channels)
+    ? plugin.channels.filter(isPlainObject)
+    : [];
+  if (
+    channels.some((channel) => channel.status === "authentication_required")
+  ) {
+    return true;
+  }
+  if (!isStandaloneRuntime(plugin) && channels.length === 0) return false;
+  const allowedEnv = Array.isArray(plugin.allowed_env)
+    ? plugin.allowed_env.filter(isPlainObject)
+    : [];
+  const configuredEnvKeys = Array.isArray(plugin.configured_env_keys)
+    ? plugin.configured_env_keys.filter(
+        (key): key is string => typeof key === "string",
+      )
+    : [];
+  // A running CLI can authenticate through its own login without a saved key.
+  if (plugin.status === "authentication_required") return true;
+  if (plugin.enabled) return false;
+  const signedIn = plugin.sign_in === "signed_in";
+  return (
+    (Boolean(plugin.sign_in) && !signedIn && configuredEnvKeys.length === 0) ||
+    allowedEnv.some(
+      (field) =>
+        Boolean(field.required) &&
+        !(signedIn && Boolean(field.secret)) &&
+        typeof field.key === "string" &&
+        !configuredEnvKeys.includes(field.key),
+    )
   );
 }
 
@@ -116,7 +273,7 @@ export function resolveAgentPlugin(
   modelId: string | undefined | null,
 ): TeamHubLocalComputerPlugin | undefined {
   if (runtimeType !== "acp") return undefined;
-  const plugins = (computer?.local_plugins ?? []).filter(
+  const plugins = (normalizeLocalPlugins(computer?.local_plugins) ?? []).filter(
     hasAcpRuntimeCapability,
   );
   if (plugins.length === 0) return undefined;
@@ -160,9 +317,9 @@ export function pluginRuntimeSelection({
   modelId?: string;
   models: readonly Runtime["models"][number][];
 }) {
-  const enabledPlugins = (computer?.local_plugins ?? []).filter(
-    (plugin) => plugin.enabled && hasAcpRuntimeCapability(plugin),
-  );
+  const enabledPlugins = (
+    normalizeLocalPlugins(computer?.local_plugins) ?? []
+  ).filter((plugin) => plugin.enabled && hasAcpRuntimeCapability(plugin));
   // The aggregate ACP catalog may belong to another plugin while this one signs in.
   const activePlugin = pluginId
     ? enabledPlugins.find((plugin) => plugin.id === pluginId)
@@ -177,7 +334,10 @@ export function pluginRuntimeSelection({
       : pluginId || (runtime?.type === "acp" && computer?.local_plugins)
         ? []
         : models;
-  const preferredId = activePlugin?.models.find((item) => item.is_default)?.id;
+  const activeModels = Array.isArray(activePlugin?.models)
+    ? activePlugin.models
+    : [];
+  const preferredId = activeModels.find((item) => item?.is_default)?.id;
   return {
     enabledPlugins,
     activePlugin,

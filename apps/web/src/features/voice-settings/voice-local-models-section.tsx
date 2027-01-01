@@ -35,10 +35,16 @@ import type {
 } from "@/features/teamhub/teamhub-types";
 import { commonMessages } from "@/i18n/common.messages";
 import { RichMessage, useT } from "@/i18n/use-translation";
+import { useScopedActionLock } from "@/lib/use-scoped-action-lock";
 
 import {
+  clearScopedErrorEntry,
+  decrementScopedCounter,
+  incrementScopedCounter,
   requestedVoiceModelSnapshot,
   type RequestedVoiceModelSnapshot,
+  setScopedErrorEntry,
+  useVoiceDeleteConfirmLock,
   useVoiceModelActionState,
   useVoiceModelPrewarm,
   voiceModelRowKey,
@@ -98,7 +104,9 @@ export interface VoiceLocalModelsSectionProps {
 }
 
 interface LocalSpeechActionVariables {
+  cancelSeq?: number;
   computerId: string;
+  deleteSeq?: number;
   request: TeamHubLocalSpeechActionRequest;
   requestTenantId?: string;
 }
@@ -111,6 +119,8 @@ interface LocalSpeechActionContext {
 interface UseLocalSpeechModelVariables {
   computerId: string;
   model: TeamHubLocalSpeechModel;
+  requestTenantId?: string;
+  useSeq?: number;
 }
 
 interface UseLocalSpeechModelContext {
@@ -120,13 +130,9 @@ interface UseLocalSpeechModelContext {
 interface ScopedSpeechModelTarget {
   computerId: string;
   model: TeamHubLocalSpeechModel;
+  tenantId: string;
 }
 
-/**
- * Local speech-to-text model library mounted in Settings → Voice.
- * Reads and mutates the shared TanStack Query cache so download progress,
- * active model, and GPU/CPU runtime state stay synced with quick setup.
- */
 export function VoiceLocalModelsSection({
   computerId,
   computerName,
@@ -148,11 +154,15 @@ export function VoiceLocalModelsSection({
   >({});
   const [deleteTarget, setDeleteTarget] =
     useState<ScopedSpeechModelTarget | null>(null);
-  const [dialogComputerId, setDialogComputerId] = useState(computerId);
-  if (dialogComputerId !== computerId) {
-    setDialogComputerId(computerId);
+  const dialogScopeKey = `${tenantId}\0${computerId ?? ""}`;
+  const [dialogScope, setDialogScope] = useState(dialogScopeKey);
+  if (dialogScope !== dialogScopeKey) {
+    setDialogScope(dialogScopeKey);
     if (deleteTarget !== null) setDeleteTarget(null);
   }
+  const deleteLock = useVoiceDeleteConfirmLock(tenantId, computerId);
+  const cancelLock = useScopedActionLock(tenantId, computerId);
+  const useLock = useScopedActionLock(tenantId, computerId);
   const [refreshingByComputer, setRefreshingByComputer] = useState<
     Record<string, number>
   >({});
@@ -183,44 +193,31 @@ export function VoiceLocalModelsSection({
     </>
   );
   const activeDeleteTarget =
-    deleteTarget && deleteTarget.computerId === computerId
+    deleteTarget &&
+    deleteTarget.computerId === computerId &&
+    deleteTarget.tenantId === tenantId
       ? deleteTarget
       : null;
 
   function setComputerActionError(targetComputerId: string, message: string) {
-    if (!targetComputerId) return;
-    setActionErrorByComputer((current) =>
-      current[targetComputerId] === message
-        ? current
-        : { ...current, [targetComputerId]: message },
+    setActionErrorByComputer((cur) =>
+      setScopedErrorEntry(cur, targetComputerId, message),
     );
   }
-
   function clearComputerActionError(targetComputerId: string) {
-    if (!targetComputerId) return;
-    setActionErrorByComputer((current) => {
-      if (!(targetComputerId in current)) return current;
-      const { [targetComputerId]: _cleared, ...rest } = current;
-      return rest;
-    });
-  }
-
-  function setComputerRefreshError(targetComputerId: string, message: string) {
-    if (!targetComputerId) return;
-    setRefreshErrorByComputer((current) =>
-      current[targetComputerId] === message
-        ? current
-        : { ...current, [targetComputerId]: message },
+    setActionErrorByComputer((cur) =>
+      clearScopedErrorEntry(cur, targetComputerId),
     );
   }
-
+  function setComputerRefreshError(targetComputerId: string, message: string) {
+    setRefreshErrorByComputer((cur) =>
+      setScopedErrorEntry(cur, targetComputerId, message),
+    );
+  }
   function clearComputerRefreshError(targetComputerId: string) {
-    if (!targetComputerId) return;
-    setRefreshErrorByComputer((current) => {
-      if (!(targetComputerId in current)) return current;
-      const { [targetComputerId]: _cleared, ...rest } = current;
-      return rest;
-    });
+    setRefreshErrorByComputer((cur) =>
+      clearScopedErrorEntry(cur, targetComputerId),
+    );
   }
 
   const actionState = useVoiceModelActionState<
@@ -395,9 +392,17 @@ export function VoiceLocalModelsSection({
     onSettled: (
       _accepted,
       _error,
-      { computerId: targetComputerId, request, requestTenantId },
+      {
+        cancelSeq,
+        computerId: targetComputerId,
+        deleteSeq,
+        request,
+        requestTenantId,
+      },
       context,
     ) => {
+      deleteLock.releaseDelete(deleteSeq);
+      cancelLock.release(cancelSeq, request.model_id ?? "");
       const actionTenantId = requestTenantId ?? tenantId;
       if (request.model_id) {
         actionState.clearPending(
@@ -422,11 +427,15 @@ export function VoiceLocalModelsSection({
     UseLocalSpeechModelVariables,
     UseLocalSpeechModelContext
   >({
-    mutationFn: async ({ computerId: targetComputerId, model }) => {
+    mutationFn: async ({
+      computerId: targetComputerId,
+      model,
+      requestTenantId,
+    }) => {
       if (!targetComputerId) throw new Error("No computer selected");
       return activateLocalSpeechModel(
         client,
-        tenantId,
+        requestTenantId ?? tenantId,
         targetComputerId,
         model.id,
         queryClient,
@@ -451,16 +460,18 @@ export function VoiceLocalModelsSection({
     onSettled: (
       _accepted,
       _error,
-      { computerId: targetComputerId, model },
+      { computerId: targetComputerId, model, requestTenantId, useSeq },
       context,
     ) => {
+      useLock.release(useSeq);
+      const actionTenantId = requestTenantId ?? tenantId;
       actionState.clearPending(targetComputerId, model.id, context?.seq);
       void queryClient.invalidateQueries({
-        queryKey: voiceSettingsQueryKey(tenantId),
+        queryKey: voiceSettingsQueryKey(actionTenantId),
       });
       if (targetComputerId) {
         void queryClient.invalidateQueries({
-          queryKey: localSpeechQueryKey(tenantId, targetComputerId),
+          queryKey: localSpeechQueryKey(actionTenantId, targetComputerId),
         });
       }
     },
@@ -477,27 +488,18 @@ export function VoiceLocalModelsSection({
     },
     onMutate: (targetComputerId) => {
       clearComputerRefreshError(targetComputerId);
-      if (targetComputerId) {
-        setRefreshingByComputer((current) => ({
-          ...current,
-          [targetComputerId]: (current[targetComputerId] ?? 0) + 1,
-        }));
-      }
+      setRefreshingByComputer((cur) =>
+        incrementScopedCounter(cur, targetComputerId),
+      );
     },
     onSuccess: (_data, targetComputerId) => {
       clearComputerRefreshError(targetComputerId);
     },
     onSettled: (_data, _error, targetComputerId) => {
       if (targetComputerId) {
-        setRefreshingByComputer((current) => {
-          const remaining = (current[targetComputerId] ?? 0) - 1;
-          if (remaining > 0) {
-            return { ...current, [targetComputerId]: remaining };
-          }
-          if (!(targetComputerId in current)) return current;
-          const { [targetComputerId]: _done, ...rest } = current;
-          return rest;
-        });
+        setRefreshingByComputer((cur) =>
+          decrementScopedCounter(cur, targetComputerId),
+        );
         void queryClient.invalidateQueries({
           queryKey: localSpeechQueryKey(tenantId, targetComputerId),
         });
@@ -530,15 +532,36 @@ export function VoiceLocalModelsSection({
 
   function handleCancel(model: TeamHubLocalSpeechModel) {
     if (!computerId) return;
-    actionMutation.mutate({
-      computerId,
-      request: { action: "cancel", model_id: model.id },
-    });
+    const token = cancelLock.tryAcquire(tenantId, computerId, model.id);
+    if (!token) return;
+    try {
+      actionMutation.mutate({
+        cancelSeq: token.seq,
+        computerId: token.computerId,
+        request: { action: "cancel", model_id: model.id },
+        requestTenantId: token.tenantId,
+      });
+    } catch (error) {
+      cancelLock.release(token.seq, model.id);
+      throw error;
+    }
   }
 
   function handleUse(model: TeamHubLocalSpeechModel) {
     if (!computerId) return;
-    useModelMutation.mutate({ computerId, model });
+    const token = useLock.tryAcquire(tenantId, computerId);
+    if (!token) return;
+    try {
+      useModelMutation.mutate({
+        computerId: token.computerId,
+        model,
+        requestTenantId: token.tenantId,
+        useSeq: token.seq,
+      });
+    } catch (error) {
+      useLock.release(token.seq);
+      throw error;
+    }
   }
 
   function handleRetryLoad(model: TeamHubLocalSpeechModel) {
@@ -551,13 +574,29 @@ export function VoiceLocalModelsSection({
 
   function handleConfirmDelete() {
     if (!activeDeleteTarget) return;
-    const { computerId: targetComputerId, model: target } = activeDeleteTarget;
-    setDeleteTarget(null);
-    actionMutation.mutate({
+    const {
       computerId: targetComputerId,
-      request: { action: "remove", model_id: target.id },
-      requestTenantId: tenantId,
-    });
+      model: target,
+      tenantId: targetTenantId,
+    } = activeDeleteTarget;
+    const token = deleteLock.tryAcquireDelete(
+      targetTenantId,
+      targetComputerId,
+      target.id,
+    );
+    if (!token) return;
+    setDeleteTarget(null);
+    try {
+      actionMutation.mutate({
+        computerId: targetComputerId,
+        deleteSeq: token.seq,
+        request: { action: "remove", model_id: target.id },
+        requestTenantId: targetTenantId,
+      });
+    } catch (error) {
+      deleteLock.releaseDelete(token.seq);
+      throw error;
+    }
   }
 
   const runtime = view?.runtime;
@@ -836,7 +875,7 @@ export function VoiceLocalModelsSection({
               loadFailed={runtimeFailed && model.id === failedModelId}
               model={model}
               onCancel={() => handleCancel(model)}
-              onDelete={() => setDeleteTarget({ computerId, model })}
+              onDelete={() => setDeleteTarget({ computerId, model, tenantId })}
               onDownload={() => handleDownload(model)}
               onUse={() => handleUse(model)}
               pendingAction={pendingAction}

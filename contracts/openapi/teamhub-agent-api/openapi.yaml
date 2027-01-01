@@ -85,6 +85,16 @@ paths:
     $ref: "../paths/agent-meetings.yaml#/speakersDelete"
   /api/agent/v1/meetings/hide:
     $ref: "../paths/agent-meetings.yaml#/hide"
+  /api/agent/v1/meetings/preferences:
+    $ref: "../paths/agent-meeting-templates.yaml#/preferences"
+  /api/agent/v1/meetings/templates:
+    $ref: "../paths/agent-meeting-templates.yaml#/templates"
+  /api/agent/v1/meetings/templates/{templateId}:
+    $ref: "../paths/agent-meeting-templates.yaml#/templateById"
+  /api/agent/v1/meetings/templates/{templateId}/favorite:
+    $ref: "../paths/agent-meeting-templates.yaml#/templateFavorite"
+  /api/agent/v1/meetings/series-defaults/{calendarSeriesId}:
+    $ref: "../paths/agent-meeting-templates.yaml#/seriesDefault"
   /api/agent/v1/personal-profile/query:
     $ref: "../paths/agent-personal-profile.yaml#/personalProfileQuery"
   /api/agent/v1/personal-profile/builds:
@@ -2169,6 +2179,18 @@ paths:
     $ref: "../paths/agent-library-gallery.yaml#/restoreAll"
   /api/agent/v1/library/gallery/clear:
     $ref: "../paths/agent-library-gallery.yaml#/clear"
+  /api/agent/v1/library/documents/search:
+    $ref: "../paths/agent-library-docs.yaml#/search"
+  /api/agent/v1/library/storage/summary:
+    $ref: "../paths/agent-library-docs.yaml#/storageSummary"
+  /api/agent/v1/library/trash:
+    $ref: "../paths/agent-library-docs.yaml#/trashList"
+  /api/agent/v1/library/trash/move:
+    $ref: "../paths/agent-library-docs.yaml#/trashMove"
+  /api/agent/v1/library/trash/restore:
+    $ref: "../paths/agent-library-docs.yaml#/trashRestore"
+  /api/agent/v1/library/trash/purge:
+    $ref: "../paths/agent-library-docs.yaml#/trashPurge"
 components:
   schemas:
     AgentEventStreamType:

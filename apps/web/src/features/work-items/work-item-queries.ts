@@ -1,3 +1,4 @@
+import { isRecord } from "@linger/service-kit";
 import type { components } from "@linger/wire-contracts/teamhub-public/types";
 import {
   keepPreviousData,
@@ -81,7 +82,12 @@ export function tenantWorkItemTargetQueryOptions(
           params: { path: { workItemId } },
         }),
       );
-      if (item.id !== workItemId || item.tenant_id !== tenantId) {
+      if (
+        !isRecord(item) ||
+        typeof item.id !== "string" ||
+        item.id !== workItemId ||
+        item.tenant_id !== tenantId
+      ) {
         throw new TeamHubError({
           code: "WORK_ITEM_NOT_FOUND",
           // Shown on the Dashboard, worded when the check fails.
@@ -111,15 +117,25 @@ export function tenantWorkItemCommentsQueryOptions(
 ) {
   return queryOptions({
     queryFn: async () => {
-      const page = await collectTeamHubCursorPages((pagination) =>
-        teamHubData(
+      const page = await collectTeamHubCursorPages(async (pagination) => {
+        const res = await teamHubData(
           client.api.GET("/v0/work-items/{workItemId}/comments", {
             params: { path: { workItemId }, query: pagination },
           }),
-        ),
-      );
+        );
+        return isRecord(res) ? res : { items: [], page: { has_more: false } };
+      });
+      const comments = Array.isArray(page.items)
+        ? page.items.filter(
+            (comment): comment is TeamHubWorkItemComment =>
+              isRecord(comment) &&
+              typeof comment.id === "string" &&
+              isRecord(comment.author) &&
+              typeof comment.author.id === "string",
+          )
+        : [];
       if (
-        page.items.some(
+        comments.some(
           (comment) =>
             comment.tenant_id !== tenantId ||
             comment.work_item_id !== workItemId,
@@ -127,7 +143,7 @@ export function tenantWorkItemCommentsQueryOptions(
       ) {
         throw new Error("Work Item Comments do not match the requested Item.");
       }
-      return page.items;
+      return comments;
     },
     queryKey: tenantWorkItemCommentsQueryKey(tenantId, workItemId),
     refetchOnWindowFocus: true,
@@ -149,14 +165,22 @@ export function tenantWorkItemTimelineQueryOptions(
 ) {
   return queryOptions({
     queryFn: async () => {
-      const page = await collectTeamHubCursorPages((pagination) =>
-        teamHubData(
+      const page = await collectTeamHubCursorPages(async (pagination) => {
+        const res = await teamHubData(
           client.api.GET("/v0/work-items/{workItemId}/timeline", {
             params: { path: { workItemId }, query: pagination },
           }),
-        ),
-      );
-      return Array.isArray(page.items) ? page.items : [];
+        );
+        return isRecord(res) ? res : { items: [], page: { has_more: false } };
+      });
+      return Array.isArray(page.items)
+        ? page.items.filter(
+            (entry) =>
+              isRecord(entry) &&
+              ((entry.type === "comment" && isRecord(entry.comment)) ||
+                (entry.type === "activity" && isRecord(entry.activity))),
+          )
+        : [];
     },
     queryKey: tenantWorkItemTimelineQueryKey(tenantId, workItemId),
     refetchOnWindowFocus: true,
@@ -238,10 +262,12 @@ export function useWorkItemTransition(tenantId: string, workItemId: string) {
         }),
       ),
     onSuccess: (item) => {
-      queryClient.setQueryData(
-        tenantWorkItemTargetQueryKey(tenantId, workItemId),
-        normalizeWorkItem(item),
-      );
+      if (isRecord(item)) {
+        queryClient.setQueryData(
+          tenantWorkItemTargetQueryKey(tenantId, workItemId),
+          normalizeWorkItem(item),
+        );
+      }
       void queryClient.invalidateQueries({
         queryKey: tenantWorkItemsDashboardQueryPrefix(tenantId),
       });
@@ -315,10 +341,12 @@ export function useUpdateWorkItem(tenantId: string, workItemId: string) {
         }),
       ),
     onSuccess: (item) => {
-      queryClient.setQueryData(
-        tenantWorkItemTargetQueryKey(tenantId, workItemId),
-        normalizeWorkItem(item),
-      );
+      if (isRecord(item)) {
+        queryClient.setQueryData(
+          tenantWorkItemTargetQueryKey(tenantId, workItemId),
+          normalizeWorkItem(item),
+        );
+      }
       void queryClient.invalidateQueries({
         queryKey: tenantWorkItemsDashboardQueryPrefix(tenantId),
       });
@@ -359,6 +387,7 @@ export function refreshWorkItemsAfterArchive(
   items: readonly TeamHubWorkItem[],
 ) {
   for (const rawItem of items) {
+    if (!isRecord(rawItem) || typeof rawItem.id !== "string") continue;
     const item = normalizeWorkItem(rawItem);
     queryClient.setQueryData(
       tenantWorkItemTargetQueryKey(tenantId, item.id),
@@ -566,6 +595,15 @@ export function tenantAgentWorkItemsQueryKey(
   return ["teamhub", tenantId, "work-items", "agent", agentActorId] as const;
 }
 
+function workItemRows(items: TeamHubWorkItem[]) {
+  return Array.isArray(items)
+    ? items.filter(
+        (item): item is TeamHubWorkItem =>
+          isRecord(item) && typeof item.id === "string",
+      )
+    : [];
+}
+
 export function tenantAgentWorkItemsQueryOptions(
   client: Pick<TeamHubClient, "api">,
   tenantId: string,
@@ -573,17 +611,18 @@ export function tenantAgentWorkItemsQueryOptions(
 ) {
   return queryOptions({
     queryFn: async () => {
-      const page = await collectTeamHubCursorPages((pagination) =>
-        teamHubData(
+      const page = await collectTeamHubCursorPages(async (pagination) => {
+        const res = await teamHubData(
           client.api.GET("/v0/tenants/{tenantId}/work-items", {
             params: {
               path: { tenantId },
               query: { ...pagination, scope: "tenant" },
             },
           }),
-        ),
-      );
-      const rawItems = Array.isArray(page.items) ? page.items : [];
+        );
+        return isRecord(res) ? res : { items: [], page: { has_more: false } };
+      });
+      const rawItems = workItemRows(page.items);
       if (rawItems.some((item) => item.tenant_id !== tenantId)) {
         throw new Error(translate(m.agentListTenantMismatch));
       }
@@ -612,8 +651,8 @@ export function tenantWorkItemsDashboardQueryOptions(
   return queryOptions({
     placeholderData: keepPreviousData,
     queryFn: async () => {
-      const page = await collectTeamHubCursorPages((pagination) =>
-        teamHubData(
+      const page = await collectTeamHubCursorPages(async (pagination) => {
+        const res = await teamHubData(
           client.api.GET("/v0/tenants/{tenantId}/work-items", {
             params: {
               path: { tenantId },
@@ -624,9 +663,10 @@ export function tenantWorkItemsDashboardQueryOptions(
               },
             },
           }),
-        ),
-      );
-      const rawItems = Array.isArray(page.items) ? page.items : [];
+        );
+        return isRecord(res) ? res : { items: [], page: { has_more: false } };
+      });
+      const rawItems = workItemRows(page.items);
       if (rawItems.some((item) => item.tenant_id !== tenantId)) {
         throw new Error(translate(m.dashboardTenantMismatch));
       }

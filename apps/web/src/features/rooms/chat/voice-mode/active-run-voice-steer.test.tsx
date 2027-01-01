@@ -82,4 +82,98 @@ describe("ActiveRunVoiceSteer", () => {
     fireEvent.keyDown(screen.getByRole("textbox"), { key: "Escape" });
     expect(onCancel).toHaveBeenCalledOnce();
   });
+
+  it("sends one correction for a same-tick double click and retries after failure", async () => {
+    let release: (() => void) | undefined;
+    let calls = 0;
+    const onSend = vi.fn(
+      () =>
+        new Promise<boolean>((_resolve, reject) => {
+          calls += 1;
+          if (calls === 1) {
+            release = () =>
+              reject(new TypeError("Cannot read properties of null"));
+            return;
+          }
+          reject(new Error("retry should resolve"));
+        }),
+    );
+    render(
+      <ActiveRunVoiceSteer
+        draft={draft}
+        onCancel={vi.fn()}
+        onChange={vi.fn()}
+        onSend={onSend}
+      />,
+    );
+    const send = screen.getByRole("button", { name: "Send correction" });
+    fireEvent.click(send);
+    fireEvent.click(send);
+    await vi.waitFor(() => expect(onSend).toHaveBeenCalledOnce());
+
+    release?.();
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent(
+      "Correction was not sent. Your draft is still available.",
+    );
+    expect(alert).not.toHaveTextContent("TypeError");
+    expect(alert).not.toHaveTextContent("Cannot read properties of null");
+    expect(screen.getByRole("textbox")).toHaveValue(draft.body);
+
+    onSend.mockImplementation(async () => true);
+    fireEvent.click(send);
+    await vi.waitFor(() => expect(onSend).toHaveBeenCalledTimes(2));
+  });
+
+  it("sends one correction for a rapid Cmd+Enter pair", async () => {
+    let release: (() => void) | undefined;
+    const onSend = vi.fn(
+      () =>
+        new Promise<boolean>((resolve) => {
+          release = () => resolve(true);
+        }),
+    );
+    render(
+      <ActiveRunVoiceSteer
+        draft={draft}
+        onCancel={vi.fn()}
+        onChange={vi.fn()}
+        onSend={onSend}
+      />,
+    );
+    const editor = screen.getByRole("textbox");
+    fireEvent.keyDown(editor, { key: "Enter", metaKey: true });
+    fireEvent.keyDown(editor, { key: "Enter", metaKey: true });
+    await vi.waitFor(() => expect(onSend).toHaveBeenCalledOnce());
+    release?.();
+    await vi.waitFor(() =>
+      expect(
+        screen.getByRole("button", { name: "Send correction" }),
+      ).toBeEnabled(),
+    );
+  });
+
+  it("ignores Escape and Cmd+Enter while an IME composition is open", () => {
+    const onCancel = vi.fn();
+    const onSend = vi.fn(async () => true);
+    render(
+      <ActiveRunVoiceSteer
+        draft={draft}
+        onCancel={onCancel}
+        onChange={vi.fn()}
+        onSend={onSend}
+      />,
+    );
+    const editor = screen.getByRole("textbox");
+    fireEvent.keyDown(editor, { key: "Escape", isComposing: true });
+    fireEvent.keyDown(editor, { key: "Escape", keyCode: 229 });
+    fireEvent.keyDown(editor, {
+      key: "Enter",
+      metaKey: true,
+      isComposing: true,
+    });
+    expect(onCancel).not.toHaveBeenCalled();
+    expect(onSend).not.toHaveBeenCalled();
+    expect(editor).toHaveValue(draft.body);
+  });
 });

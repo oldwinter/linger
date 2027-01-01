@@ -22,6 +22,7 @@ public struct EdgeOfflineStreamState: Sendable, Equatable {
     public var status: EdgeOfflineStreamStatus
     public var text: String
     public var accumulatedChars: Int
+    public var textTruncated: Bool
     public var engineKind: String
     public var provider: String
     public var modelId: String
@@ -62,6 +63,7 @@ public struct EdgeOfflineStreamState: Sendable, Equatable {
         status: EdgeOfflineStreamStatus = .idle,
         text: String = "",
         accumulatedChars: Int = 0,
+        textTruncated: Bool = false,
         engineKind: String = "",
         provider: String = "",
         modelId: String = "",
@@ -85,6 +87,7 @@ public struct EdgeOfflineStreamState: Sendable, Equatable {
         self.status = status
         self.text = text
         self.accumulatedChars = accumulatedChars
+        self.textTruncated = textTruncated
         self.engineKind = engineKind
         self.provider = provider
         self.modelId = modelId
@@ -115,6 +118,7 @@ public struct EdgeStreamTransition: Sendable, Equatable {
 public enum EdgeOfflineStreamGuard: Sendable {
     public static let maxPendingEvents = 64
     public static let maxPendingBytes = 256 * 1024
+    public static let maxAccumulatedTextBytes = 256 * 1024
     public static let maxDeltaBytes = 16 * 1024
     public static let maxErrorMessageBytes = 1024
     public static let maxCitations = 16
@@ -436,7 +440,16 @@ public enum EdgeOfflineStreamGuard: Sendable {
         switch clamped.phase.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
         case "delta":
             next.status = .streaming
-            next.text += clamped.delta
+            let remainingBytes = max(0, maxAccumulatedTextBytes - next.text.utf8.count)
+            let incomingBytes = clamped.delta.utf8.count
+            if incomingBytes <= remainingBytes {
+                next.text += clamped.delta
+            } else {
+                if remainingBytes > 0 {
+                    next.text += truncateUTF8Bytes(clamped.delta, maxBytes: remainingBytes)
+                }
+                next.textTruncated = true
+            }
             next.accumulatedChars = max(clamped.accumulatedChars, next.text.count)
             next.errorCode = nil
             next.errorMessage = nil

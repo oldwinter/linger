@@ -600,7 +600,7 @@ func (s *Service) FinishLocalRun(ctx context.Context, input FinishLocalRunInput)
 	var commitResult string
 	var finishedAt time.Time
 	var settledTenantID, settledActorID string
-	var failedEvent *InterruptedRunEvent
+	var afterCommit []func()
 	result, err := executeEpochTx(ctx, s, input.Epoch, func(ctx context.Context, tx pgx.Tx, queries *store.Queries) (FinishLocalRunResult, error) {
 		contextRow, err := lockContext(ctx, queries, input.ContextKey)
 		if err != nil {
@@ -688,7 +688,7 @@ func (s *Service) FinishLocalRun(ctx context.Context, input FinishLocalRunInput)
 		}
 		commitResult, finishedAt = "committed", finished.FinishedAt.Time
 		settledTenantID, settledActorID = contextRow.TenantID, contextRow.AgentActorID
-		if stop.status == "failed" {
+		if stop.status == "failed" && contextRow.ContextKind != "alter_ego" {
 			ev := InterruptedRunEvent{
 				RunID:      input.RunID,
 				ContextKey: input.ContextKey,
@@ -706,15 +706,18 @@ func (s *Service) FinishLocalRun(ctx context.Context, input FinishLocalRunInput)
 				cr := preCreatedAt.Time.UTC()
 				ev.CreatedAt = &cr
 			}
-			failedEvent = &ev
+			afterCommit, err = s.recordInterruptions(ctx, queries, []InterruptedRunEvent{ev}, false)
+			if err != nil {
+				return FinishLocalRunResult{}, err
+			}
 		}
 		converted, err := localRunFromRow(ctx, queries, finished)
 		return FinishLocalRunResult{Run: converted, Session: session}, err
 	})
 	if err == nil {
 		observeRunTerminalCommit(ctx, input.RunID, stop.status, commitResult, finishedAt)
-		if failedEvent != nil {
-			s.notifyRunsInterrupted(ctx, []InterruptedRunEvent{*failedEvent}, false)
+		for _, after := range afterCommit {
+			after()
 		}
 		if settledActorID != "" {
 			s.notifyAgentLocalWorkSettled(ctx, settledTenantID, settledActorID)

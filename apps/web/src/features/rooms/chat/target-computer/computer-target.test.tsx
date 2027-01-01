@@ -19,6 +19,7 @@ import { MessageComposer } from "../message-composer";
 import { computerCopy } from "./computer-copy";
 import {
   hasComputerBindings,
+  shortId,
   useComputerTarget,
   useDraftComputer,
 } from "./computer-target";
@@ -38,10 +39,12 @@ const computer = (
 const send = vi.fn();
 
 function Composer({
+  computers,
   room = scope,
   state = "online",
   files = false,
 }: {
+  computers?: ReturnType<typeof computer>[];
   room?: RoomDraftScope;
   state?: "online" | "offline" | "removed" | "unknown";
   files?: boolean;
@@ -53,12 +56,13 @@ function Composer({
     hasFiles: files,
     unavailable: state === "unknown",
     computers:
-      state === "removed"
+      computers ??
+      (state === "removed"
         ? [computer("comp_a")]
         : [
             computer("comp_a"),
             computer("comp_b", state === "offline" ? "offline" : "online"),
-          ],
+          ]),
     onChange: () => undefined,
   });
   return (
@@ -94,6 +98,33 @@ describe("Room computer selection", () => {
     clearRoomDrafts();
     send.mockReset();
   });
+  it("ignores absent and non-string short IDs", () => {
+    for (const id of [undefined, null, "", "  ", 9, {}]) {
+      expect(shortId(id, [])).toBe("");
+    }
+    const peers = [null, {}, computer("comp_b12345678")];
+    expect(
+      shortId("comp_a12345678", peers as ReturnType<typeof computer>[]),
+    ).toBe("a12345678");
+  });
+
+  it("selects a valid computer beside malformed picker options", async () => {
+    const computers = [
+      null,
+      { status: "online", display_name: "Nameless Computer Without ID" },
+      computer("   "),
+      { ...computer("comp_c"), display_name: {} },
+      computer("comp_b"),
+    ];
+    render(<Composer computers={computers as ReturnType<typeof computer>[]} />);
+    fireEvent.click(screen.getByTestId("target-computer"));
+    const valid = await screen.findByLabelText("MacBook Pro · comp_b");
+    expect(screen.queryByText("Nameless Computer Without ID")).toBeNull();
+    expect(screen.getByText("comp_c")).toBeVisible();
+    fireEvent.click(valid);
+    expect(readRoomComposerDraft(scope).targetComputerId).toBe("comp_b");
+  });
+
   it("keeps the exact same-name target through disconnect, navigation, removal and reconnect until confirmed", async () => {
     const view = render(<Composer />);
     await choose("comp_b");

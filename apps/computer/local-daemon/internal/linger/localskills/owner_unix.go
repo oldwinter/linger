@@ -7,7 +7,6 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"strings"
 	"syscall"
 
 	"golang.org/x/sys/unix"
@@ -79,7 +78,7 @@ func (d *skillDir) readDirBounded(maxEntries int) ([]os.DirEntry, error) {
 }
 
 func (d *skillDir) openChild(name string, currentUID int) (*os.File, *skillDir, fs.FileInfo, error) {
-	if name == "" || name == "." || name == ".." || strings.ContainsRune(name, '/') || strings.ContainsRune(name, 0) || hasWin32TrailingSpaceOrDotSegment(name) || isWindowsReservedDeviceName(name) {
+	if isUnsafeSkillPathSegment(name) {
 		return nil, nil, nil, &catalogError{Code: "LOCAL_SKILL_PATH_UNSAFE", Message: "Local Skill contains an unsafe path"}
 	}
 	rawConn, err := d.file.SyscallConn()
@@ -137,13 +136,13 @@ func (d *skillDir) openChildFile(name string, currentUID int) (*os.File, fs.File
 	return file, info, nil
 }
 
-func (d *skillDir) statChild(name string) (unix.Stat_t, bool) {
-	if name == "" || name == "." || name == ".." || strings.ContainsRune(name, '/') || strings.ContainsRune(name, 0) || hasWin32TrailingSpaceOrDotSegment(name) || isWindowsReservedDeviceName(name) {
-		return unix.Stat_t{}, false
+func (d *skillDir) statChild(name string) (unix.Stat_t, bool, error) {
+	if isUnsafeSkillPathSegment(name) {
+		return unix.Stat_t{}, false, nil
 	}
 	rawConn, err := d.file.SyscallConn()
 	if err != nil {
-		return unix.Stat_t{}, false
+		return unix.Stat_t{}, false, err
 	}
 	var (
 		stat    unix.Stat_t
@@ -156,20 +155,43 @@ func (d *skillDir) statChild(name string) (unix.Stat_t, bool) {
 				break
 			}
 		}
-	}); controlErr != nil || statErr != nil {
-		return unix.Stat_t{}, false
+	}); controlErr != nil {
+		return unix.Stat_t{}, false, controlErr
 	}
-	return stat, true
+	if statErr != nil {
+		if errors.Is(statErr, unix.ENOENT) || errors.Is(statErr, unix.ENOTDIR) {
+			return unix.Stat_t{}, false, nil
+		}
+		return unix.Stat_t{}, false, &os.PathError{Op: "fstatat", Path: filepath.Join(d.path, name), Err: statErr}
+	}
+	return stat, true, nil
 }
 
 func (d *skillDir) hasRegularFile(name string) bool {
-	stat, ok := d.statChild(name)
-	return ok && (stat.Mode&unix.S_IFMT) == unix.S_IFREG
+	stat, ok, err := d.statChild(name)
+	return err == nil && ok && (stat.Mode&unix.S_IFMT) == unix.S_IFREG
 }
 
 func (d *skillDir) hasLinkEntry(name string) bool {
-	stat, ok := d.statChild(name)
-	return ok && (stat.Mode&unix.S_IFMT) == unix.S_IFLNK
+	stat, ok, err := d.statChild(name)
+	return err == nil && ok && (stat.Mode&unix.S_IFMT) == unix.S_IFLNK
+}
+
+func (d *skillDir) hasLinkEntryErr(name string) (bool, error) {
+	stat, ok, err := d.statChild(name)
+	if err != nil || !ok {
+		return false, err
+	}
+	return (stat.Mode & unix.S_IFMT) == unix.S_IFLNK, nil
+}
+
+func (d *skillDir) hasRegularOrLinkEntry(name string) (bool, error) {
+	stat, ok, err := d.statChild(name)
+	if err != nil || !ok {
+		return false, err
+	}
+	kind := stat.Mode & unix.S_IFMT
+	return kind == unix.S_IFREG || kind == unix.S_IFLNK, nil
 }
 
 func openSkillFile(path string, currentUID int) (*os.File, fs.FileInfo, error) {

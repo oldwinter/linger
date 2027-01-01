@@ -44,6 +44,10 @@ type SourcesView =
   | { kind: "add"; pane?: SourcePane; startWith?: string }
   | { kind: "disconnect"; connection: TeamHubExternalConnection };
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
 export function useProfileSources(client: TeamHubClient) {
   const apps = useQuery(externalAppsQueryOptions(client));
   const connections = useQuery(externalConnectionsQueryOptions(client));
@@ -51,48 +55,74 @@ export function useProfileSources(client: TeamHubClient) {
   const t = useT();
   const catalog = Array.isArray(apps.data?.apps) ? apps.data.apps : [];
   const allConnections = Array.isArray(connections.data?.connections)
-    ? connections.data.connections
+    ? connections.data.connections.filter(
+        (connection): connection is TeamHubExternalConnection =>
+          isPlainObject(connection) &&
+          typeof connection.provider === "string" &&
+          typeof connection.status === "string",
+      )
     : [];
   const sources: ProfileSource[] = catalog
-    .filter(
-      (app) =>
-        Array.isArray(app?.capabilities) &&
-        app.capabilities.includes("personal_wiki_import") &&
-        profileSourcePolicy(app.key).selection !== "unsupported",
-    )
     .flatMap((app): ProfileSource[] => {
+      if (
+        !isPlainObject(app) ||
+        typeof app.key !== "string" ||
+        app.key.length === 0 ||
+        !Array.isArray(app.capabilities) ||
+        !app.capabilities.includes("personal_wiki_import") ||
+        profileSourcePolicy(app.key).selection === "unsupported"
+      ) {
+        return [];
+      }
+      const displayName =
+        typeof app.display_name === "string" && app.display_name.trim()
+          ? app.display_name
+          : app.key;
+      const logoUrl =
+        typeof app.logo_url === "string" ? app.logo_url : undefined;
       const own = allConnections.filter(
         (connection) => connection.provider === app.key,
       );
       const active = activeExternalConnections(own);
       const reconnect = own.some(externalConnectionNeedsAttention);
       const reconnectSource: ProfileSource = {
-        app: app.display_name,
+        app: displayName,
         id: app.key,
-        label: t(m.reconnectSource, { app: app.display_name }),
-        logoUrl: app.logo_url,
+        label: t(m.reconnectSource, { app: displayName }),
+        logoUrl,
         provider: app.key,
         state: "reconnect",
       };
       if (active.length) {
         // An account that needs reconnecting stays visible beside active ones.
         return [
-          ...active.map(
-            (connection): ProfileSource => ({
-              app: app.display_name,
-              connection,
-              id: connection.id,
+          ...active.map((connection, index): ProfileSource => {
+            const connectionId =
+              typeof connection.id === "string" && connection.id.length > 0
+                ? connection.id
+                : `${app.key}:connected:${index}`;
+            const identityLabel =
+              typeof connection.identity_label === "string"
+                ? connection.identity_label
+                : undefined;
+            return {
+              app: displayName,
+              connection:
+                typeof connection.id === "string" && connection.id.length > 0
+                  ? connection
+                  : undefined,
+              id: connectionId,
               label: t(m.connectedSource, {
                 account:
-                  accountIdentityText(app.key, connection.identity_label, t) ??
+                  accountIdentityText(app.key, identityLabel, t) ??
                   t(m.connectedAccount),
-                app: app.display_name,
+                app: displayName,
               }),
-              logoUrl: app.logo_url,
+              logoUrl,
               provider: app.key,
               state: "connected",
-            }),
-          ),
+            };
+          }),
           ...(reconnect ? [reconnectSource] : []),
         ];
       }
@@ -100,10 +130,10 @@ export function useProfileSources(client: TeamHubClient) {
         reconnect
           ? reconnectSource
           : {
-              app: app.display_name,
+              app: displayName,
               id: app.key,
-              label: t(m.connectSource, { app: app.display_name }),
-              logoUrl: app.logo_url,
+              label: t(m.connectSource, { app: displayName }),
+              logoUrl,
               provider: app.key,
               state: "connect",
             },

@@ -16,6 +16,10 @@ func analyzePowerShellIEXRaw(rawSegment string, depth int, allowTailFallback boo
 	}
 	out := windowsDesktopCandidatesFromResolvedPath(head, true)
 	toks := tokenizePowerShellRawArgs(rest)
+	if hasPowerShellSplatToken(toks) {
+		out = append(out, windowsFailClosedBlockedAppDesktop("dynamic PowerShell Invoke-Expression splatting target"))
+		return out, true
+	}
 	idx := 0
 	expr := ""
 	for idx < len(toks) {
@@ -62,6 +66,11 @@ func analyzePowerShellStartProcessRaw(rawSegment string, depth int, allowTailFal
 	toks := tokenizePowerShellRawArgs(rest)
 	if len(toks) == 0 {
 		return nil, false
+	}
+	if hasPowerShellSplatToken(toks) {
+		out := windowsDesktopCandidatesFromResolvedPath(head, true)
+		out = append(out, windowsFailClosedBlockedAppDesktop("dynamic PowerShell Start-Process splatting target"))
+		return out, true
 	}
 	var (
 		rawFilePath string
@@ -210,6 +219,11 @@ func analyzePowerShellInvokeItemRaw(rawSegment string, depth int, allowTailFallb
 	if len(toks) == 0 {
 		return nil, false
 	}
+	if hasPowerShellSplatToken(toks) {
+		out := windowsDesktopCandidatesFromResolvedPath(head, true)
+		out = append(out, windowsFailClosedBlockedAppDesktop("dynamic PowerShell Invoke-Item splatting target"))
+		return out, true
+	}
 	var targetExpr string
 	for i := 0; i < len(toks); i++ {
 		tok := strings.TrimSpace(toks[i])
@@ -229,7 +243,19 @@ func analyzePowerShellInvokeItemRaw(rawSegment string, depth int, allowTailFallb
 					targetExpr = inlineVal
 				} else if i+1 < len(toks) {
 					i++
-					targetExpr = toks[i]
+					buf := toks[i]
+					for i+1 < len(toks) {
+						nextTrim := strings.TrimSpace(toks[i+1])
+						if strings.HasPrefix(normalizePowerShellToken(nextTrim), "-") {
+							break
+						}
+						if !strings.HasSuffix(strings.TrimSpace(toks[i]), ",") && !strings.HasPrefix(nextTrim, ",") {
+							break
+						}
+						i++
+						buf += " " + toks[i]
+					}
+					targetExpr = buf
 				}
 			case isUnambiguousOptionPrefix(lowFlag, "filter", 2),
 				isUnambiguousOptionPrefix(lowFlag, "include", 2),
@@ -243,7 +269,19 @@ func analyzePowerShellInvokeItemRaw(rawSegment string, depth int, allowTailFallb
 			continue
 		}
 		if targetExpr == "" {
-			targetExpr = tok
+			buf := tok
+			for i+1 < len(toks) {
+				nextTrim := strings.TrimSpace(toks[i+1])
+				if strings.HasPrefix(normalizePowerShellToken(nextTrim), "-") {
+					break
+				}
+				if !strings.HasSuffix(strings.TrimSpace(toks[i]), ",") && !strings.HasPrefix(nextTrim, ",") {
+					break
+				}
+				i++
+				buf += " " + toks[i]
+			}
+			targetExpr = buf
 		}
 	}
 	if strings.TrimSpace(targetExpr) == "" {
@@ -269,6 +307,9 @@ func analyzePowerShellInvokeItemRaw(rawSegment string, depth int, allowTailFallb
 }
 
 func findPowerShellDotNetProcessCall(raw string) (methodRest string, isStaticStart bool, ok bool) {
+	if !strings.Contains(raw, "::") {
+		return "", false, false
+	}
 	s := normalizePowerShellCommandText(raw)
 	low := asciiLowerString(s)
 	searchFrom := 0
@@ -295,16 +336,18 @@ func findPowerShellDotNetProcessCall(raw string) (methodRest string, isStaticSta
 		if typeName != "system.diagnostics.process" && typeName != "diagnostics.process" && typeName != "process" {
 			continue
 		}
-		after := strings.TrimSpace(s[colonPos+2:])
-		afterLow := asciiLowerString(after)
-		if strings.HasPrefix(afterLow, "start") {
-			rem := strings.TrimSpace(after[5:])
+		methLow, nextPos, _, isDyn, parsed := readPowerShellMemberName(s, colonPos+2)
+		if !parsed {
+			continue
+		}
+		if isDyn {
+			return s[colonPos+2:], false, true
+		}
+		if methLow == "start" {
+			rem := strings.TrimSpace(s[nextPos:])
 			if strings.HasPrefix(rem, "(") {
 				return rem, true, true
 			}
-		}
-		if strings.HasPrefix(after, "(") || strings.HasPrefix(after, "$") {
-			return after, false, true
 		}
 	}
 	return "", false, false
@@ -374,11 +417,6 @@ func isWindowsPowerShellCimWmiCmdlet(raw string) bool {
 	}
 }
 
-func hasPowerShellWmiClassCreate(raw string) bool {
-	low := asciiLowerString(normalizePowerShellCommandText(raw))
-	return strings.Contains(low, "[wmiclass]") && strings.Contains(low, ".create(")
-}
-
 func extractPowerShellHashtableCommandLineExpr(htRaw string) (string, bool) {
 	s := strings.TrimSpace(htRaw)
 	if !strings.HasPrefix(s, "@{") || !isBalancedPowerShellOuterPair(s[1:], '{', '}') {
@@ -445,35 +483,9 @@ func extractPowerShellHashtableCommandLineExpr(htRaw string) (string, bool) {
 	return "", false
 }
 
-func analyzePowerShellWmiClassCreateRaw(raw string, depth int, allowTailFallback bool) ([]*permission.Desktop, bool) {
-	s := normalizePowerShellCommandText(raw)
-	low := asciiLowerString(s)
-	if !strings.Contains(low, "[wmiclass]") {
-		return nil, false
-	}
-	createIdx := strings.Index(low, ".create(")
-	if createIdx < 0 {
-		return nil, false
-	}
-	openIdx := createIdx + len(".create")
-	closeIdx := findBalancedPowerShellClose(s, openIdx, '(', ')')
-	if closeIdx <= openIdx {
-		return []*permission.Desktop{windowsFailClosedBlockedAppDesktop("dynamic PowerShell wmiclass Create invocation")}, true
-	}
-	args := splitPowerShellTopLevelCommas(s[openIdx+1 : closeIdx])
-	if len(args) == 0 {
-		return []*permission.Desktop{windowsFailClosedBlockedAppDesktop("empty PowerShell wmiclass Create invocation")}, true
-	}
-	foldedCmd, static := foldPowerShellStringExpr(args[0])
-	if !static {
-		return []*permission.Desktop{windowsFailClosedBlockedAppDesktop("dynamic PowerShell wmiclass Create CommandLine")}, true
-	}
-	return extractWindowsCommandArgCandidatesWithFallback(foldedCmd, true, depth+1, allowTailFallback), true
-}
-
-func analyzePowerShellCimWmiRaw(rawSegment string, depth int, allowTailFallback bool) ([]*permission.Desktop, bool) {
-	if hasPowerShellWmiClassCreate(rawSegment) {
-		return analyzePowerShellWmiClassCreateRaw(rawSegment, depth, allowTailFallback)
+func analyzePowerShellCimWmiRaw(rawSegment string, pipedIn bool, depth int, allowTailFallback bool) ([]*permission.Desktop, bool) {
+	if hasPowerShellWmiClassReference(rawSegment) {
+		return analyzePowerShellWmiClassReferenceRaw(rawSegment, depth, allowTailFallback)
 	}
 	head, rest := stripPowerShellRawCmdHead(rawSegment)
 	if !isWindowsPowerShellCimWmiCmdlet(head) {
@@ -483,11 +495,16 @@ func analyzePowerShellCimWmiRaw(rawSegment string, depth int, allowTailFallback 
 	if len(toks) == 0 {
 		return nil, false
 	}
+	if hasPowerShellSplatToken(toks) {
+		out := windowsDesktopCandidatesFromResolvedPath(head, true)
+		out = append(out, windowsFailClosedBlockedAppDesktop("dynamic PowerShell CIM/WMI splatting target"))
+		return out, true
+	}
 	var (
 		classExpr     string
 		methodExpr    string
 		argsExpr      string
-		hasInputObj   bool
+		hasInputObj   = pipedIn
 		positionals   []string
 		isWmiCmdlet   = strings.Contains(asciiLowerString(head), "wmi")
 		sawMethodFlag bool

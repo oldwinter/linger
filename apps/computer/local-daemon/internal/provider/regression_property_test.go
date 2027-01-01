@@ -237,8 +237,9 @@ func TestPropertyOperationSandboxPolicyConstruction_e769aeea6(t *testing.T) {
 			if homeIsAbs && prov == "codex" {
 				for _, rel := range []string{"config.toml", "hooks.json", "rules"} {
 					candidate := filepath.Join(runtimeHome, rel)
-					if slices.Contains(policy.ReadOnlyPaths, candidate) != existingCodexFiles[rel] {
-						rt.Fatalf("codex managed file %q in ReadOnlyPaths = %v, want %v", candidate, slices.Contains(policy.ReadOnlyPaths, candidate), existingCodexFiles[rel])
+					wantSealed := runtime.GOOS != "linux" && existingCodexFiles[rel]
+					if slices.Contains(policy.ReadOnlyPaths, candidate) != wantSealed {
+						rt.Fatalf("codex managed file %q in ReadOnlyPaths = %v, want %v (goos=%s)", candidate, slices.Contains(policy.ReadOnlyPaths, candidate), wantSealed, runtime.GOOS)
 					}
 				}
 			}
@@ -268,14 +269,29 @@ func TestPropertyOperationSandboxPolicyConstruction_e769aeea6(t *testing.T) {
 
 		if workIsAbs {
 			cliDir := filepath.Join(workDir, ".teamhub", "cli")
-			if slices.Contains(policy.ReadOnlyPaths, cliDir) != hasTeamHubCLI {
-				rt.Fatalf(".teamhub/cli in ReadOnlyPaths = %v, want %v", slices.Contains(policy.ReadOnlyPaths, cliDir), hasTeamHubCLI)
+			wantCLISealed := hasTeamHubCLI && (readOnlySweep || runtime.GOOS != "linux")
+			if slices.Contains(policy.ReadOnlyPaths, cliDir) != wantCLISealed {
+				rt.Fatalf(".teamhub/cli in ReadOnlyPaths = %v, want %v (goos=%s readOnlySweep=%v hasTeamHubCLI=%v)", slices.Contains(policy.ReadOnlyPaths, cliDir), wantCLISealed, runtime.GOOS, readOnlySweep, hasTeamHubCLI)
+			}
+			for _, goos := range []string{"darwin", "windows", "linux"} {
+				gotRO := appendContextWorkspaceReadOnlyPathsForOS(nil, goos, spec, readOnlySweep)
+				wantOSCLISealed := hasTeamHubCLI && (readOnlySweep || goos != "linux")
+				if slices.Contains(gotRO, cliDir) != wantOSCLISealed {
+					rt.Fatalf("appendContextWorkspaceReadOnlyPathsForOS(%s, readOnlySweep=%v) .teamhub/cli = %v, want %v", goos, readOnlySweep, slices.Contains(gotRO, cliDir), wantOSCLISealed)
+				}
 			}
 		}
 		if homeIsAbs && native.IsBYORACPRuntime(prov) {
-			for _, managed := range localworkspace.BYORManagedReadOnlyPaths(prov, runtimeHome) {
-				if !slices.Contains(policy.ReadOnlyPaths, managed) {
-					rt.Fatalf("BYOR %s managed path %q missing from ReadOnlyPaths %v", prov, managed, policy.ReadOnlyPaths)
+			if readOnlySweep {
+				if !slices.Contains(policy.ReadOnlyPaths, runtimeHome) {
+					rt.Fatalf("readOnlySweep missing BYOR runtimeHome %q in ReadOnlyPaths for %s: %v", runtimeHome, prov, policy.ReadOnlyPaths)
+				}
+			} else {
+				wantSealed := runtime.GOOS != "linux"
+				for _, managed := range localworkspace.BYORManagedReadOnlyPaths(prov, runtimeHome) {
+					if slices.Contains(policy.ReadOnlyPaths, managed) != wantSealed {
+						rt.Fatalf("BYOR %s managed path %q in ReadOnlyPaths = %v, want %v (goos=%s)", prov, managed, slices.Contains(policy.ReadOnlyPaths, managed), wantSealed, runtime.GOOS)
+					}
 				}
 			}
 		}

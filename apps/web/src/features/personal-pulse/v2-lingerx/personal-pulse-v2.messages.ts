@@ -163,7 +163,7 @@ export const personalPulseV2Messages = defineMessages(
     goalsSubtitle:
       "Keep meaningful work moving with clear steps and calm check-ins from your assistant.",
     goalsRefreshButton: "Refresh advice",
-    goalsQuickCreatePlaceholder: "What goal do you want to move forward next?",
+    goalsQuickCreatePlaceholder: "What goal do you want to focus on?",
     goalsQuickCreateSubmit: "Add goal",
     goalsQuickCreateDetailsToggle: "Add timeline & steps",
     goalsQuickCreateDetailsFold: "Fewer options",

@@ -84,7 +84,7 @@ func (review *RoomCreationArtifactReview) BindToRoom(ctx context.Context, input 
 		return "", ErrInvalidInput
 	}
 	input.DocumentIDs = []string{review.documentID}
-	_, err := ensureRoomBindingsInTransaction(ctx, review.tx, input, review.access)
+	_, err := ensureRoomBindingsInTransaction(ctx, review.tx, input, review.access, roomBindingOriginStandalone)
 	if errors.Is(err, errRoomCreationSharingForbidden) {
 		return "sharing_forbidden", nil
 	}

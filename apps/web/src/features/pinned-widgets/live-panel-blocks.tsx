@@ -21,6 +21,7 @@ import type {
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 import { isImeComposition } from "@/lib/ime";
+import { isPlainRecord, safeString as safeText } from "@/lib/payload-records";
 
 import { LivePanelBlockReplyPopover } from "./live-panel-block-reply";
 import {
@@ -102,9 +103,7 @@ function filterObjects<T>(
   raw: readonly (T | null | undefined)[] | null | undefined,
 ): T[] {
   return Array.isArray(raw)
-    ? raw.filter(
-        (entry): entry is T => Boolean(entry) && typeof entry === "object",
-      )
+    ? raw.filter((entry): entry is T => isPlainRecord(entry))
     : [];
 }
 
@@ -156,11 +155,11 @@ export function LivePanelBlockView({
       <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
         <div className="flex min-w-0 items-center gap-1.5">
           <h3 className="truncate text-xs font-semibold text-foreground">
-            {block.title}
+            {safeText(block.title)}
           </h3>
           {block.source_label ? (
             <span className="rounded-md bg-muted/60 px-1.5 py-0.5 text-[10px] text-muted-foreground">
-              {block.source_label}
+              {safeText(block.source_label)}
             </span>
           ) : null}
         </div>
@@ -339,7 +338,7 @@ function TodoListBlockBody({
               key={item.id}
             >
               <input
-                aria-label={item.text}
+                aria-label={safeText(item.text)}
                 checked={item.done}
                 className="mt-0.5 size-4 shrink-0 cursor-pointer rounded border-border accent-primary disabled:cursor-default"
                 disabled={readOnly}
@@ -355,7 +354,7 @@ function TodoListBlockBody({
                       : "text-foreground",
                   )}
                 >
-                  {item.text}
+                  {safeText(item.text)}
                 </span>
                 <div className="mt-1 flex flex-wrap items-center gap-1">
                   {item.priority ? (
@@ -374,9 +373,9 @@ function TodoListBlockBody({
                       )}
                     </span>
                   ) : null}
-                  {item.due_label ? (
+                  {safeText(item.due_label) ? (
                     <span className="text-[10px] text-muted-foreground">
-                      {item.due_label}
+                      {safeText(item.due_label)}
                     </span>
                   ) : null}
                   {item.work_item_id ? (
@@ -405,7 +404,9 @@ function TodoListBlockBody({
               </div>
               {!readOnly ? (
                 <button
-                  aria-label={t(m.todoDeleteAria, { text: item.text })}
+                  aria-label={t(m.todoDeleteAria, {
+                    text: safeText(item.text),
+                  })}
                   className="inline-flex size-6 shrink-0 items-center justify-center rounded-md text-muted-foreground opacity-70 transition-colors hover:bg-app-hover hover:text-foreground hover:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                   data-voice-risk="never"
                   onClick={() => handleDelete(item.id)}
@@ -579,7 +580,7 @@ function HabitTrackerBlockBody({
                   <div className="min-w-0 flex-1">
                     <div className="flex flex-wrap items-center gap-1.5">
                       <span className="truncate font-semibold text-foreground">
-                        {habit.name}
+                        {safeText(habit.name)}
                       </span>
                       <span className="inline-flex items-center gap-0.5 rounded-full border border-(--app-status-warning-border) bg-(--app-status-warning-surface) px-1.5 py-0.5 text-[10px] font-medium tabular-nums text-(--app-status-warning-text)">
                         <Icon icon={FireIcon} size={10} />
@@ -596,7 +597,7 @@ function HabitTrackerBlockBody({
                       {t(m.habitProgress, {
                         current: habit.current_today,
                         target,
-                        unit: habit.unit,
+                        unit: safeText(habit.unit),
                       })}
                     </p>
                   </div>
@@ -725,21 +726,21 @@ function MetricGridBlockBody({
           key={metric.id}
         >
           <span className="truncate text-[11px] opacity-85">
-            {metric.label}
+            {safeText(metric.label)}
           </span>
           <div className="flex flex-wrap items-baseline justify-between gap-1">
             <strong className="text-base font-semibold tabular-nums">
-              {metric.value}
+              {safeText(metric.value)}
             </strong>
             {metric.delta ? (
               <span className="text-[11px] font-medium tabular-nums opacity-85">
-                {metric.delta}
+                {safeText(metric.delta)}
               </span>
             ) : null}
           </div>
           {metric.source_label ? (
             <span className="truncate text-[10px] opacity-70">
-              {metric.source_label}
+              {safeText(metric.source_label)}
             </span>
           ) : null}
         </div>
@@ -775,14 +776,16 @@ function ChartBlockBody({
   const categories = Array.from(
     new Set(
       allPoints
-        .map((point) => point.category?.trim() ?? "")
+        .map((point) => safeText(point.category).trim())
         .filter((category) => category.length > 0),
     ),
   );
   const points =
     selectedCategory === "all"
       ? allPoints
-      : allPoints.filter((point) => point.category === selectedCategory);
+      : allPoints.filter(
+          (p) => safeText(p.category).trim() === selectedCategory,
+        );
 
   function selectChartType(nextType: LivePanelChartType) {
     if (!readOnly && onUpdateBlock) {
@@ -893,19 +896,21 @@ function ChartBlockBody({
                   key={`${point.label}-${index}`}
                 >
                   <td className="px-2.5 py-1.5 font-medium text-foreground">
-                    {point.label}
+                    {safeText(point.label)}
                   </td>
                   <td className="px-2.5 py-1.5 text-right tabular-nums text-foreground">
-                    {point.value}
-                    {block.unit ? ` ${block.unit}` : ""}
+                    {Number.isFinite(point.value)
+                      ? point.value
+                      : safeText(point.value)}
+                    {safeText(block.unit) ? ` ${safeText(block.unit)}` : ""}
                   </td>
                   {categories.length > 0 ? (
                     <td className="px-2.5 py-1.5 text-muted-foreground">
-                      {point.category ?? "—"}
+                      {safeText(point.category) || "—"}
                     </td>
                   ) : null}
                   <td className="px-2.5 py-1.5 text-muted-foreground">
-                    {point.note ?? "—"}
+                    {safeText(point.note) || "—"}
                   </td>
                 </tr>
               ))}
@@ -916,8 +921,8 @@ function ChartBlockBody({
         <DeclarativeSvgChart
           chartType={activeType}
           points={points}
-          title={block.title}
-          unit={block.unit}
+          title={safeText(block.title)}
+          unit={safeText(block.unit)}
         />
       )}
     </div>
@@ -1070,7 +1075,7 @@ function DeclarativeSvgChart({
             x={c.x}
             y={height - 6}
           >
-            {String(c.point.label ?? "").slice(0, 10)}
+            {safeText(c.point.label).slice(0, 10)}
           </text>
         ))}
       </svg>
@@ -1177,7 +1182,7 @@ function ActionBarBlockBody({
                 <div className="space-y-1">
                   <div className="flex items-start justify-between gap-1.5">
                     <span className="font-semibold text-foreground [overflow-wrap:anywhere]">
-                      {action.label}
+                      {safeText(action.label)}
                     </span>
                     <span
                       className={cn(
@@ -1198,9 +1203,9 @@ function ActionBarBlockBody({
                       )}
                     </span>
                   </div>
-                  {action.description ? (
+                  {safeText(action.description) ? (
                     <p className="text-[11px] leading-snug text-muted-foreground">
-                      {action.description}
+                      {safeText(action.description)}
                     </p>
                   ) : null}
                 </div>

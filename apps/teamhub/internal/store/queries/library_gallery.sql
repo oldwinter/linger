@@ -5,7 +5,17 @@ SELECT actor.id
 FROM actors actor
 WHERE actor.account_id = sqlc.arg(account_id)::text
   AND actor.tenant_id = sqlc.arg(tenant_id)::text
-  AND actor.kind = 'human';
+  AND actor.kind = 'human'
+  AND NOT EXISTS (
+      SELECT 1
+      FROM enterprise_memberships em
+      WHERE em.tenant_id = actor.tenant_id
+        AND em.status <> 'active'
+        AND (
+            em.actor_id = actor.id
+            OR (actor.account_id IS NOT NULL AND em.account_id = actor.account_id)
+        )
+  );
 
 -- name: ListLibraryGalleryImages :many
 WITH principal AS MATERIALIZED (
@@ -14,6 +24,16 @@ WITH principal AS MATERIALIZED (
     WHERE actor.account_id = sqlc.arg(account_id)::text
       AND actor.tenant_id = sqlc.arg(tenant_id)::text
       AND actor.kind = 'human'
+      AND NOT EXISTS (
+          SELECT 1
+          FROM enterprise_memberships em
+          WHERE em.tenant_id = actor.tenant_id
+            AND em.status <> 'active'
+            AND (
+                em.actor_id = actor.id
+                OR (actor.account_id IS NOT NULL AND em.account_id = actor.account_id)
+            )
+      )
 ),
 owned_agent_actors AS MATERIALIZED (
     SELECT reg.actor_id
@@ -26,38 +46,61 @@ owned_agent_actors AS MATERIALIZED (
         reg.created_by_actor_id
     ) = p.id
 ),
+participating_root_rooms AS MATERIALIZED (
+    SELECT
+        access_room.id AS root_room_id,
+        access_room.tenant_id,
+        access_room.name AS root_room_name
+    FROM principal p
+    JOIN active_room_members arm
+      ON arm.tenant_id = p.tenant_id
+     AND arm.actor_id = p.id
+    JOIN rooms access_room
+      ON access_room.id = arm.room_id
+     AND access_room.tenant_id = p.tenant_id
+     AND access_room.parent_room_id IS NULL
+     AND access_room.deleted_at IS NULL
+     AND access_room.deletion_started_at IS NULL
+     AND (access_room.side_chat_kind <> 'btw' OR access_room.owner_human_actor_id = p.id)
+    LEFT JOIN room_member_states rms
+      ON rms.room_id = access_room.id
+     AND rms.actor_id = p.id
+     AND rms.participation_epoch_id = arm.membership_epoch_id
+     AND rms.left_at IS NOT NULL
+    WHERE p.id = sqlc.arg(actor_id)::text
+      AND rms.room_id IS NULL
+),
 accessible_rooms AS MATERIALIZED (
     SELECT
-        r.id AS room_id,
-        r.name AS raw_room_name,
-        COALESCE(r.parent_room_id, r.id)::text AS group_room_id,
-        COALESCE(parent_room.name, r.name)::text AS display_room_name,
-        COALESCE(r.parent_room_id, '')::text AS parent_room_id,
-        COALESCE(parent_room.name, '')::text AS parent_room_name
-    FROM rooms r
-    LEFT JOIN rooms parent_room
-      ON parent_room.id = r.parent_room_id
-     AND parent_room.tenant_id = r.tenant_id
-    JOIN active_room_members arm
-      ON arm.room_id = COALESCE(r.parent_room_id, r.id)
-     AND arm.tenant_id = r.tenant_id
-     AND arm.actor_id = sqlc.arg(actor_id)::text
-    WHERE r.tenant_id = sqlc.arg(tenant_id)::text
-      AND r.deletion_started_at IS NULL
-      AND r.deleted_at IS NULL
-      AND (
-          r.parent_room_id IS NULL
-          OR (
-              parent_room.id IS NOT NULL
-              AND parent_room.deletion_started_at IS NULL
-              AND parent_room.deleted_at IS NULL
-          )
-      )
-      AND (
-          sqlc.arg(room_id_filter)::text = ''
-          OR r.id = sqlc.arg(room_id_filter)::text
-          OR r.parent_room_id = sqlc.arg(room_id_filter)::text
-      )
+        prr.root_room_id AS room_id,
+        prr.root_room_name AS raw_room_name,
+        prr.root_room_id::text AS group_room_id,
+        prr.root_room_name::text AS display_room_name,
+        ''::text AS parent_room_id,
+        ''::text AS parent_room_name
+    FROM participating_root_rooms prr
+    WHERE sqlc.arg(room_id_filter)::text = ''
+       OR prr.root_room_id = sqlc.arg(room_id_filter)::text
+    UNION ALL
+    SELECT
+        child.id AS room_id,
+        child.name AS raw_room_name,
+        prr.root_room_id::text AS group_room_id,
+        prr.root_room_name::text AS display_room_name,
+        prr.root_room_id::text AS parent_room_id,
+        prr.root_room_name::text AS parent_room_name
+    FROM participating_root_rooms prr
+    JOIN principal p
+      ON p.tenant_id = prr.tenant_id
+    JOIN rooms child
+      ON child.parent_room_id = prr.root_room_id
+     AND child.tenant_id = prr.tenant_id
+     AND child.deleted_at IS NULL
+     AND child.deletion_started_at IS NULL
+     AND (child.side_chat_kind <> 'btw' OR child.owner_human_actor_id = p.id)
+    WHERE sqlc.arg(room_id_filter)::text = ''
+       OR child.id = sqlc.arg(room_id_filter)::text
+       OR child.parent_room_id = sqlc.arg(room_id_filter)::text
 ),
 hidden_versions AS MATERIALIZED (
     SELECT hidden.document_version_id
@@ -213,15 +256,20 @@ unchecked_docs AS MATERIALIZED (
     WHERE NOT cr.is_directly_accessible
 ),
 principal_member_rooms AS MATERIALIZED (
-    SELECT room.id AS room_id
-    FROM active_room_members member
+    SELECT prr.root_room_id AS room_id
+    FROM participating_root_rooms prr
+    WHERE EXISTS (SELECT 1 FROM unchecked_docs)
+    UNION ALL
+    SELECT child.id AS room_id
+    FROM participating_root_rooms prr
     JOIN principal p
-      ON member.tenant_id = p.tenant_id
-     AND member.actor_id = p.id
-    JOIN rooms room
-      ON room.id = member.room_id
-     AND room.tenant_id = member.tenant_id
-     AND room.deletion_started_at IS NULL
+      ON p.tenant_id = prr.tenant_id
+    JOIN rooms child
+      ON child.parent_room_id = prr.root_room_id
+     AND child.tenant_id = prr.tenant_id
+     AND child.deleted_at IS NULL
+     AND child.deletion_started_at IS NULL
+     AND (child.side_chat_kind <> 'btw' OR child.owner_human_actor_id = p.id)
     WHERE EXISTS (SELECT 1 FROM unchecked_docs)
 ),
 principal_direct_collaborators AS MATERIALIZED (
@@ -405,6 +453,16 @@ WITH principal AS MATERIALIZED (
     WHERE actor.account_id = sqlc.arg(account_id)::text
       AND actor.tenant_id = sqlc.arg(tenant_id)::text
       AND actor.kind = 'human'
+      AND NOT EXISTS (
+          SELECT 1
+          FROM enterprise_memberships em
+          WHERE em.tenant_id = actor.tenant_id
+            AND em.status <> 'active'
+            AND (
+                em.actor_id = actor.id
+                OR (actor.account_id IS NOT NULL AND em.account_id = actor.account_id)
+            )
+      )
 ),
 owned_agent_actors AS MATERIALIZED (
     SELECT reg.actor_id
@@ -417,35 +475,55 @@ owned_agent_actors AS MATERIALIZED (
         reg.created_by_actor_id
     ) = p.id
 ),
+participating_root_rooms AS MATERIALIZED (
+    SELECT
+        access_room.id AS root_room_id,
+        access_room.tenant_id,
+        access_room.name AS root_room_name
+    FROM principal p
+    JOIN active_room_members arm
+      ON arm.tenant_id = p.tenant_id
+     AND arm.actor_id = p.id
+    JOIN rooms access_room
+      ON access_room.id = arm.room_id
+     AND access_room.tenant_id = p.tenant_id
+     AND access_room.parent_room_id IS NULL
+     AND access_room.deleted_at IS NULL
+     AND access_room.deletion_started_at IS NULL
+     AND (access_room.side_chat_kind <> 'btw' OR access_room.owner_human_actor_id = p.id)
+    LEFT JOIN room_member_states rms
+      ON rms.room_id = access_room.id
+     AND rms.actor_id = p.id
+     AND rms.participation_epoch_id = arm.membership_epoch_id
+     AND rms.left_at IS NOT NULL
+    WHERE p.id = sqlc.arg(actor_id)::text
+      AND rms.room_id IS NULL
+),
 accessible_rooms AS MATERIALIZED (
     SELECT
-        r.id AS room_id,
-        r.name AS raw_room_name,
-        COALESCE(parent_room.name, '')::text AS parent_room_name
-    FROM rooms r
-    LEFT JOIN rooms parent_room
-      ON parent_room.id = r.parent_room_id
-     AND parent_room.tenant_id = r.tenant_id
-    JOIN active_room_members arm
-      ON arm.room_id = COALESCE(r.parent_room_id, r.id)
-     AND arm.tenant_id = r.tenant_id
-     AND arm.actor_id = sqlc.arg(actor_id)::text
-    WHERE r.tenant_id = sqlc.arg(tenant_id)::text
-      AND r.deletion_started_at IS NULL
-      AND r.deleted_at IS NULL
-      AND (
-          r.parent_room_id IS NULL
-          OR (
-              parent_room.id IS NOT NULL
-              AND parent_room.deletion_started_at IS NULL
-              AND parent_room.deleted_at IS NULL
-          )
-      )
-      AND (
-          sqlc.arg(room_id_filter)::text = ''
-          OR r.id = sqlc.arg(room_id_filter)::text
-          OR r.parent_room_id = sqlc.arg(room_id_filter)::text
-      )
+        prr.root_room_id AS room_id,
+        prr.root_room_name AS raw_room_name,
+        ''::text AS parent_room_name
+    FROM participating_root_rooms prr
+    WHERE sqlc.arg(room_id_filter)::text = ''
+       OR prr.root_room_id = sqlc.arg(room_id_filter)::text
+    UNION ALL
+    SELECT
+        child.id AS room_id,
+        child.name AS raw_room_name,
+        prr.root_room_name::text AS parent_room_name
+    FROM participating_root_rooms prr
+    JOIN principal p
+      ON p.tenant_id = prr.tenant_id
+    JOIN rooms child
+      ON child.parent_room_id = prr.root_room_id
+     AND child.tenant_id = prr.tenant_id
+     AND child.deleted_at IS NULL
+     AND child.deletion_started_at IS NULL
+     AND (child.side_chat_kind <> 'btw' OR child.owner_human_actor_id = p.id)
+    WHERE sqlc.arg(room_id_filter)::text = ''
+       OR child.id = sqlc.arg(room_id_filter)::text
+       OR child.parent_room_id = sqlc.arg(room_id_filter)::text
 ),
 hidden_versions AS MATERIALIZED (
     SELECT hidden.document_version_id
@@ -568,15 +646,20 @@ unchecked_docs AS MATERIALIZED (
     WHERE NOT cr.is_directly_accessible
 ),
 principal_member_rooms AS MATERIALIZED (
-    SELECT room.id AS room_id
-    FROM active_room_members member
+    SELECT prr.root_room_id AS room_id
+    FROM participating_root_rooms prr
+    WHERE EXISTS (SELECT 1 FROM unchecked_docs)
+    UNION ALL
+    SELECT child.id AS room_id
+    FROM participating_root_rooms prr
     JOIN principal p
-      ON member.tenant_id = p.tenant_id
-     AND member.actor_id = p.id
-    JOIN rooms room
-      ON room.id = member.room_id
-     AND room.tenant_id = member.tenant_id
-     AND room.deletion_started_at IS NULL
+      ON p.tenant_id = prr.tenant_id
+    JOIN rooms child
+      ON child.parent_room_id = prr.root_room_id
+     AND child.tenant_id = prr.tenant_id
+     AND child.deleted_at IS NULL
+     AND child.deletion_started_at IS NULL
+     AND (child.side_chat_kind <> 'btw' OR child.owner_human_actor_id = p.id)
     WHERE EXISTS (SELECT 1 FROM unchecked_docs)
 ),
 principal_direct_collaborators AS MATERIALIZED (
@@ -676,6 +759,16 @@ WITH principal AS MATERIALIZED (
     WHERE actor.account_id = sqlc.arg(account_id)::text
       AND actor.tenant_id = sqlc.arg(tenant_id)::text
       AND actor.kind = 'human'
+      AND NOT EXISTS (
+          SELECT 1
+          FROM enterprise_memberships em
+          WHERE em.tenant_id = actor.tenant_id
+            AND em.status <> 'active'
+            AND (
+                em.actor_id = actor.id
+                OR (actor.account_id IS NOT NULL AND em.account_id = actor.account_id)
+            )
+      )
 ),
 owned_agent_actors AS MATERIALIZED (
     SELECT reg.actor_id
@@ -688,30 +781,50 @@ owned_agent_actors AS MATERIALIZED (
         reg.created_by_actor_id
     ) = p.id
 ),
+participating_root_rooms AS MATERIALIZED (
+    SELECT
+        access_room.id AS root_room_id,
+        access_room.tenant_id,
+        access_room.name AS root_room_name
+    FROM principal p
+    JOIN active_room_members arm
+      ON arm.tenant_id = p.tenant_id
+     AND arm.actor_id = p.id
+    JOIN rooms access_room
+      ON access_room.id = arm.room_id
+     AND access_room.tenant_id = p.tenant_id
+     AND access_room.parent_room_id IS NULL
+     AND access_room.deleted_at IS NULL
+     AND access_room.deletion_started_at IS NULL
+     AND (access_room.side_chat_kind <> 'btw' OR access_room.owner_human_actor_id = p.id)
+    LEFT JOIN room_member_states rms
+      ON rms.room_id = access_room.id
+     AND rms.actor_id = p.id
+     AND rms.participation_epoch_id = arm.membership_epoch_id
+     AND rms.left_at IS NOT NULL
+    WHERE p.id = sqlc.arg(actor_id)::text
+      AND rms.room_id IS NULL
+),
 accessible_rooms AS MATERIALIZED (
     SELECT
-        r.id AS room_id,
-        COALESCE(r.parent_room_id, r.id)::text AS group_room_id,
-        COALESCE(parent_room.name, r.name)::text AS display_room_name
-    FROM rooms r
-    LEFT JOIN rooms parent_room
-      ON parent_room.id = r.parent_room_id
-     AND parent_room.tenant_id = r.tenant_id
-    JOIN active_room_members arm
-      ON arm.room_id = COALESCE(r.parent_room_id, r.id)
-     AND arm.tenant_id = r.tenant_id
-     AND arm.actor_id = sqlc.arg(actor_id)::text
-    WHERE r.tenant_id = sqlc.arg(tenant_id)::text
-      AND r.deletion_started_at IS NULL
-      AND r.deleted_at IS NULL
-      AND (
-          r.parent_room_id IS NULL
-          OR (
-              parent_room.id IS NOT NULL
-              AND parent_room.deletion_started_at IS NULL
-              AND parent_room.deleted_at IS NULL
-          )
-      )
+        prr.root_room_id AS room_id,
+        prr.root_room_id::text AS group_room_id,
+        prr.root_room_name::text AS display_room_name
+    FROM participating_root_rooms prr
+    UNION ALL
+    SELECT
+        child.id AS room_id,
+        prr.root_room_id::text AS group_room_id,
+        prr.root_room_name::text AS display_room_name
+    FROM participating_root_rooms prr
+    JOIN principal p
+      ON p.tenant_id = prr.tenant_id
+    JOIN rooms child
+      ON child.parent_room_id = prr.root_room_id
+     AND child.tenant_id = prr.tenant_id
+     AND child.deleted_at IS NULL
+     AND child.deletion_started_at IS NULL
+     AND (child.side_chat_kind <> 'btw' OR child.owner_human_actor_id = p.id)
 ),
 hidden_versions AS MATERIALIZED (
     SELECT hidden.document_version_id
@@ -831,15 +944,20 @@ unchecked_docs AS MATERIALIZED (
     WHERE NOT cr.is_directly_accessible
 ),
 principal_member_rooms AS MATERIALIZED (
-    SELECT room.id AS room_id
-    FROM active_room_members member
+    SELECT prr.root_room_id AS room_id
+    FROM participating_root_rooms prr
+    WHERE EXISTS (SELECT 1 FROM unchecked_docs)
+    UNION ALL
+    SELECT child.id AS room_id
+    FROM participating_root_rooms prr
     JOIN principal p
-      ON member.tenant_id = p.tenant_id
-     AND member.actor_id = p.id
-    JOIN rooms room
-      ON room.id = member.room_id
-     AND room.tenant_id = member.tenant_id
-     AND room.deletion_started_at IS NULL
+      ON p.tenant_id = prr.tenant_id
+    JOIN rooms child
+      ON child.parent_room_id = prr.root_room_id
+     AND child.tenant_id = prr.tenant_id
+     AND child.deleted_at IS NULL
+     AND child.deletion_started_at IS NULL
+     AND (child.side_chat_kind <> 'btw' OR child.owner_human_actor_id = p.id)
     WHERE EXISTS (SELECT 1 FROM unchecked_docs)
 ),
 principal_direct_collaborators AS MATERIALIZED (
@@ -944,6 +1062,16 @@ WITH principal AS MATERIALIZED (
     WHERE actor.account_id = sqlc.arg(account_id)::text
       AND actor.tenant_id = sqlc.arg(tenant_id)::text
       AND actor.kind = 'human'
+      AND NOT EXISTS (
+          SELECT 1
+          FROM enterprise_memberships em
+          WHERE em.tenant_id = actor.tenant_id
+            AND em.status <> 'active'
+            AND (
+                em.actor_id = actor.id
+                OR (actor.account_id IS NOT NULL AND em.account_id = actor.account_id)
+            )
+      )
 ),
 target_version AS MATERIALIZED (
     SELECT
@@ -1008,15 +1136,30 @@ accessible_target AS MATERIALIZED (
            JOIN rooms room
              ON room.id = binding.room_id
             AND room.tenant_id = binding.tenant_id
+            AND room.deleted_at IS NULL
             AND room.deletion_started_at IS NULL
+            AND (room.side_chat_kind <> 'btw' OR room.owner_human_actor_id = p.id)
+           JOIN rooms access_room
+             ON access_room.id = COALESCE(room.parent_room_id, room.id)
+            AND access_room.tenant_id = binding.tenant_id
+            AND access_room.parent_room_id IS NULL
+            AND access_room.deleted_at IS NULL
+            AND access_room.deletion_started_at IS NULL
+            AND (access_room.side_chat_kind <> 'btw' OR access_room.owner_human_actor_id = p.id)
            JOIN active_room_members member
-             ON member.room_id = binding.room_id
+             ON member.room_id = access_room.id
             AND member.tenant_id = binding.tenant_id
             AND member.actor_id = p.id
+           LEFT JOIN room_member_states rms
+             ON rms.room_id = access_room.id
+            AND rms.actor_id = p.id
+            AND rms.participation_epoch_id = member.membership_epoch_id
+            AND rms.left_at IS NOT NULL
            WHERE binding.document_id = tv.document_id
              AND binding.tenant_id = tv.tenant_id
              AND binding.status = 'active'
              AND binding.binding_kind = 'room'
+             AND rms.room_id IS NULL
        )
        OR EXISTS (
            SELECT 1
@@ -1089,22 +1232,36 @@ FROM accessible_target at
 WHERE EXISTS (
     SELECT 1
     FROM messages m
+    JOIN principal p
+      ON p.tenant_id = m.tenant_id
+     AND p.id = sqlc.arg(actor_id)::text
     JOIN rooms r
       ON r.id = m.room_id
      AND r.tenant_id = m.tenant_id
      AND r.deletion_started_at IS NULL
      AND r.deleted_at IS NULL
-    LEFT JOIN rooms parent_room
-      ON parent_room.id = r.parent_room_id
-     AND parent_room.tenant_id = r.tenant_id
+     AND (r.side_chat_kind <> 'btw' OR r.owner_human_actor_id = p.id)
+    JOIN rooms access_room
+      ON access_room.id = COALESCE(r.parent_room_id, r.id)
+     AND access_room.tenant_id = r.tenant_id
+     AND access_room.parent_room_id IS NULL
+     AND access_room.deletion_started_at IS NULL
+     AND access_room.deleted_at IS NULL
+     AND (access_room.side_chat_kind <> 'btw' OR access_room.owner_human_actor_id = p.id)
     JOIN active_room_members arm
-      ON arm.room_id = COALESCE(r.parent_room_id, r.id)
+      ON arm.room_id = access_room.id
      AND arm.tenant_id = m.tenant_id
-     AND arm.actor_id = sqlc.arg(actor_id)::text
+     AND arm.actor_id = p.id
+    LEFT JOIN room_member_states rms
+      ON rms.room_id = access_room.id
+     AND rms.actor_id = p.id
+     AND rms.participation_epoch_id = arm.membership_epoch_id
+     AND rms.left_at IS NOT NULL
     JOIN actors author
       ON author.id = m.author_actor_id
      AND author.tenant_id = m.tenant_id
     WHERE m.tenant_id = at.tenant_id
+      AND rms.room_id IS NULL
       AND m.message_kind = 'conversation'
       AND m.attachments <> '[]'::jsonb
       AND NOT EXISTS (
@@ -1112,14 +1269,6 @@ WHERE EXISTS (
           WHERE withdrawn.source_kind='inbox' AND withdrawn.source_message_id=m.id
             AND withdrawn.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb
             AND NOT EXISTS (SELECT 1 FROM agent_runtime_inputs remaining WHERE remaining.source_kind='inbox' AND remaining.source_message_id=withdrawn.source_message_id AND (remaining.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb) IS NOT TRUE)
-      )
-      AND (
-          r.parent_room_id IS NULL
-          OR (
-              parent_room.id IS NOT NULL
-              AND parent_room.deletion_started_at IS NULL
-              AND parent_room.deleted_at IS NULL
-          )
       )
       AND EXISTS (
           SELECT 1
@@ -1141,34 +1290,67 @@ WHERE EXISTS (
 );
 
 -- name: GetLibraryGalleryAccessibleRoomName :one
-SELECT COALESCE(parent_room.name, r.name)::text AS room_name
+SELECT access_room.name::text AS room_name
 FROM rooms r
-LEFT JOIN rooms parent_room
-  ON parent_room.id = r.parent_room_id
- AND parent_room.tenant_id = r.tenant_id
+JOIN rooms access_room
+  ON access_room.id = COALESCE(r.parent_room_id, r.id)
+ AND access_room.tenant_id = r.tenant_id
+ AND access_room.parent_room_id IS NULL
+ AND access_room.deletion_started_at IS NULL
+ AND access_room.deleted_at IS NULL
 JOIN active_room_members arm
-  ON arm.room_id = COALESCE(r.parent_room_id, r.id)
+  ON arm.room_id = access_room.id
  AND arm.tenant_id = r.tenant_id
  AND arm.actor_id = sqlc.arg(actor_id)::text
+JOIN actors actor
+  ON actor.id = arm.actor_id
+ AND actor.tenant_id = arm.tenant_id
+ AND actor.kind = 'human'
+LEFT JOIN room_member_states rms
+  ON rms.room_id = access_room.id
+ AND rms.actor_id = actor.id
+ AND rms.participation_epoch_id = arm.membership_epoch_id
+ AND rms.left_at IS NOT NULL
 WHERE r.id = sqlc.arg(room_id)::text
   AND r.tenant_id = sqlc.arg(tenant_id)::text
   AND r.deletion_started_at IS NULL
   AND r.deleted_at IS NULL
-  AND (
-      r.parent_room_id IS NULL
-      OR (
-          parent_room.id IS NOT NULL
-          AND parent_room.deletion_started_at IS NULL
-          AND parent_room.deleted_at IS NULL
-      )
+  AND (r.side_chat_kind <> 'btw' OR r.owner_human_actor_id = actor.id)
+  AND (access_room.side_chat_kind <> 'btw' OR access_room.owner_human_actor_id = actor.id)
+  AND rms.room_id IS NULL
+  AND NOT EXISTS (
+      SELECT 1
+      FROM enterprise_memberships em
+      WHERE em.tenant_id = actor.tenant_id
+        AND em.status <> 'active'
+        AND (
+            em.actor_id = actor.id
+            OR (actor.account_id IS NOT NULL AND em.account_id = actor.account_id)
+        )
   );
 
 -- name: HideLibraryGalleryItem :exec
 INSERT INTO gallery_hidden_items (account_id, tenant_id, document_version_id)
-VALUES (
+SELECT
     sqlc.arg(account_id)::text,
     sqlc.arg(tenant_id)::text,
     sqlc.arg(document_version_id)::text
+WHERE EXISTS (
+    SELECT 1
+    FROM actors actor
+    WHERE actor.tenant_id = sqlc.arg(tenant_id)::text
+      AND actor.account_id = sqlc.arg(account_id)::text
+      AND actor.kind = 'human'
+      AND NOT EXISTS (
+          SELECT 1
+          FROM enterprise_memberships em
+          WHERE em.tenant_id = actor.tenant_id
+            AND em.status <> 'active'
+            AND (
+                em.actor_id = actor.id
+                OR (actor.account_id IS NOT NULL AND em.account_id = actor.account_id)
+            )
+      )
 )
 ON CONFLICT (account_id, tenant_id, document_version_id) DO NOTHING;
 
@@ -1179,6 +1361,16 @@ WITH principal AS MATERIALIZED (
     WHERE actor.account_id = sqlc.arg(account_id)::text
       AND actor.tenant_id = sqlc.arg(tenant_id)::text
       AND actor.kind = 'human'
+      AND NOT EXISTS (
+          SELECT 1
+          FROM enterprise_memberships em
+          WHERE em.tenant_id = actor.tenant_id
+            AND em.status <> 'active'
+            AND (
+                em.actor_id = actor.id
+                OR (actor.account_id IS NOT NULL AND em.account_id = actor.account_id)
+            )
+      )
 ),
 owned_agent_actors AS MATERIALIZED (
     SELECT reg.actor_id
@@ -1228,28 +1420,44 @@ hidden_candidates AS MATERIALIZED (
       )
       AND lower(v.filename) NOT LIKE '%.svg'
 ),
-accessible_rooms AS MATERIALIZED (
-    SELECT r.id AS room_id
-    FROM rooms r
-    LEFT JOIN rooms parent_room
-      ON parent_room.id = r.parent_room_id
-     AND parent_room.tenant_id = r.tenant_id
+participating_root_rooms AS MATERIALIZED (
+    SELECT
+        access_room.id AS root_room_id,
+        access_room.tenant_id
+    FROM principal p
     JOIN active_room_members arm
-      ON arm.room_id = COALESCE(r.parent_room_id, r.id)
-     AND arm.tenant_id = r.tenant_id
-     AND arm.actor_id = sqlc.arg(actor_id)::text
+      ON arm.tenant_id = p.tenant_id
+     AND arm.actor_id = p.id
+    JOIN rooms access_room
+      ON access_room.id = arm.room_id
+     AND access_room.tenant_id = p.tenant_id
+     AND access_room.parent_room_id IS NULL
+     AND access_room.deleted_at IS NULL
+     AND access_room.deletion_started_at IS NULL
+     AND (access_room.side_chat_kind <> 'btw' OR access_room.owner_human_actor_id = p.id)
+    LEFT JOIN room_member_states rms
+      ON rms.room_id = access_room.id
+     AND rms.actor_id = p.id
+     AND rms.participation_epoch_id = arm.membership_epoch_id
+     AND rms.left_at IS NOT NULL
     WHERE EXISTS (SELECT 1 FROM hidden_candidates)
-      AND r.tenant_id = sqlc.arg(tenant_id)::text
-      AND r.deletion_started_at IS NULL
-      AND r.deleted_at IS NULL
-      AND (
-          r.parent_room_id IS NULL
-          OR (
-              parent_room.id IS NOT NULL
-              AND parent_room.deletion_started_at IS NULL
-              AND parent_room.deleted_at IS NULL
-          )
-      )
+      AND p.id = sqlc.arg(actor_id)::text
+      AND rms.room_id IS NULL
+),
+accessible_rooms AS MATERIALIZED (
+    SELECT prr.root_room_id AS room_id
+    FROM participating_root_rooms prr
+    UNION ALL
+    SELECT child.id AS room_id
+    FROM participating_root_rooms prr
+    JOIN principal p
+      ON p.tenant_id = prr.tenant_id
+    JOIN rooms child
+      ON child.parent_room_id = prr.root_room_id
+     AND child.tenant_id = prr.tenant_id
+     AND child.deleted_at IS NULL
+     AND child.deletion_started_at IS NULL
+     AND (child.side_chat_kind <> 'btw' OR child.owner_human_actor_id = p.id)
 ),
 matched_hidden AS MATERIALIZED (
     SELECT DISTINCT
@@ -1294,15 +1502,20 @@ unchecked_docs AS MATERIALIZED (
     WHERE NOT mh.is_directly_accessible
 ),
 principal_member_rooms AS MATERIALIZED (
-    SELECT room.id AS room_id
-    FROM active_room_members member
+    SELECT prr.root_room_id AS room_id
+    FROM participating_root_rooms prr
+    WHERE EXISTS (SELECT 1 FROM unchecked_docs)
+    UNION ALL
+    SELECT child.id AS room_id
+    FROM participating_root_rooms prr
     JOIN principal p
-      ON member.tenant_id = p.tenant_id
-     AND member.actor_id = p.id
-    JOIN rooms room
-      ON room.id = member.room_id
-     AND room.tenant_id = member.tenant_id
-     AND room.deletion_started_at IS NULL
+      ON p.tenant_id = prr.tenant_id
+    JOIN rooms child
+      ON child.parent_room_id = prr.root_room_id
+     AND child.tenant_id = prr.tenant_id
+     AND child.deleted_at IS NULL
+     AND child.deletion_started_at IS NULL
+     AND (child.side_chat_kind <> 'btw' OR child.owner_human_actor_id = p.id)
     WHERE EXISTS (SELECT 1 FROM unchecked_docs)
 ),
 principal_direct_collaborators AS MATERIALIZED (
@@ -1402,6 +1615,16 @@ WITH principal AS MATERIALIZED (
     WHERE actor.account_id = sqlc.arg(account_id)::text
       AND actor.tenant_id = sqlc.arg(tenant_id)::text
       AND actor.kind = 'human'
+      AND NOT EXISTS (
+          SELECT 1
+          FROM enterprise_memberships em
+          WHERE em.tenant_id = actor.tenant_id
+            AND em.status <> 'active'
+            AND (
+                em.actor_id = actor.id
+                OR (actor.account_id IS NOT NULL AND em.account_id = actor.account_id)
+            )
+      )
 ),
 target_version AS MATERIALIZED (
     SELECT
@@ -1461,15 +1684,30 @@ accessible_target AS MATERIALIZED (
            JOIN rooms room
              ON room.id = binding.room_id
             AND room.tenant_id = binding.tenant_id
+            AND room.deleted_at IS NULL
             AND room.deletion_started_at IS NULL
+            AND (room.side_chat_kind <> 'btw' OR room.owner_human_actor_id = p.id)
+           JOIN rooms access_room
+             ON access_room.id = COALESCE(room.parent_room_id, room.id)
+            AND access_room.tenant_id = binding.tenant_id
+            AND access_room.parent_room_id IS NULL
+            AND access_room.deleted_at IS NULL
+            AND access_room.deletion_started_at IS NULL
+            AND (access_room.side_chat_kind <> 'btw' OR access_room.owner_human_actor_id = p.id)
            JOIN active_room_members member
-             ON member.room_id = binding.room_id
+             ON member.room_id = access_room.id
             AND member.tenant_id = binding.tenant_id
             AND member.actor_id = p.id
+           LEFT JOIN room_member_states rms
+             ON rms.room_id = access_room.id
+            AND rms.actor_id = p.id
+            AND rms.participation_epoch_id = member.membership_epoch_id
+            AND rms.left_at IS NOT NULL
            WHERE binding.document_id = tv.document_id
              AND binding.tenant_id = tv.tenant_id
              AND binding.status = 'active'
              AND binding.binding_kind = 'room'
+             AND rms.room_id IS NULL
        )
        OR EXISTS (
            SELECT 1
@@ -1540,29 +1778,35 @@ SELECT EXISTS (
            AND withdrawn.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb
            AND NOT EXISTS (SELECT 1 FROM agent_runtime_inputs remaining WHERE remaining.source_kind='inbox' AND remaining.source_message_id=withdrawn.source_message_id AND (remaining.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb) IS NOT TRUE)
      )
+    JOIN principal p
+      ON p.tenant_id = m.tenant_id
+     AND p.id = sqlc.arg(actor_id)::text
     JOIN rooms r
       ON r.id = m.room_id
      AND r.tenant_id = m.tenant_id
      AND r.deletion_started_at IS NULL
      AND r.deleted_at IS NULL
-    LEFT JOIN rooms parent_room
-      ON parent_room.id = r.parent_room_id
-     AND parent_room.tenant_id = r.tenant_id
+     AND (r.side_chat_kind <> 'btw' OR r.owner_human_actor_id = p.id)
+    JOIN rooms access_room
+      ON access_room.id = COALESCE(r.parent_room_id, r.id)
+     AND access_room.tenant_id = r.tenant_id
+     AND access_room.parent_room_id IS NULL
+     AND access_room.deletion_started_at IS NULL
+     AND access_room.deleted_at IS NULL
+     AND (access_room.side_chat_kind <> 'btw' OR access_room.owner_human_actor_id = p.id)
     JOIN active_room_members arm
-      ON arm.room_id = COALESCE(r.parent_room_id, r.id)
+      ON arm.room_id = access_room.id
      AND arm.tenant_id = m.tenant_id
-     AND arm.actor_id = sqlc.arg(actor_id)::text
+     AND arm.actor_id = p.id
+    LEFT JOIN room_member_states rms
+      ON rms.room_id = access_room.id
+     AND rms.actor_id = p.id
+     AND rms.participation_epoch_id = arm.membership_epoch_id
+     AND rms.left_at IS NOT NULL
     JOIN actors author
       ON author.id = m.author_actor_id
      AND author.tenant_id = m.tenant_id
-    WHERE (
-          r.parent_room_id IS NULL
-          OR (
-              parent_room.id IS NOT NULL
-              AND parent_room.deletion_started_at IS NULL
-              AND parent_room.deleted_at IS NULL
-          )
-      )
+    WHERE rms.room_id IS NULL
       AND EXISTS (
           SELECT 1
           FROM jsonb_array_elements(m.attachments) item(value)
@@ -1586,7 +1830,24 @@ SELECT EXISTS (
 DELETE FROM gallery_hidden_items
 WHERE account_id = sqlc.arg(account_id)::text
   AND tenant_id = sqlc.arg(tenant_id)::text
-  AND document_version_id = sqlc.arg(document_version_id)::text;
+  AND document_version_id = sqlc.arg(document_version_id)::text
+  AND EXISTS (
+      SELECT 1
+      FROM actors actor
+      WHERE actor.tenant_id = gallery_hidden_items.tenant_id
+        AND actor.account_id = gallery_hidden_items.account_id
+        AND actor.kind = 'human'
+        AND NOT EXISTS (
+            SELECT 1
+            FROM enterprise_memberships em
+            WHERE em.tenant_id = actor.tenant_id
+              AND em.status <> 'active'
+              AND (
+                  em.actor_id = actor.id
+                  OR (actor.account_id IS NOT NULL AND em.account_id = actor.account_id)
+              )
+        )
+  );
 
 -- name: RestoreAllLibraryGalleryItems :one
 WITH principal AS MATERIALIZED (
@@ -1595,6 +1856,16 @@ WITH principal AS MATERIALIZED (
     WHERE actor.account_id = sqlc.arg(account_id)::text
       AND actor.tenant_id = sqlc.arg(tenant_id)::text
       AND actor.kind = 'human'
+      AND NOT EXISTS (
+          SELECT 1
+          FROM enterprise_memberships em
+          WHERE em.tenant_id = actor.tenant_id
+            AND em.status <> 'active'
+            AND (
+                em.actor_id = actor.id
+                OR (actor.account_id IS NOT NULL AND em.account_id = actor.account_id)
+            )
+      )
 ),
 owned_agent_actors AS MATERIALIZED (
     SELECT reg.actor_id
@@ -1644,28 +1915,44 @@ hidden_candidates AS MATERIALIZED (
       )
       AND lower(v.filename) NOT LIKE '%.svg'
 ),
-accessible_rooms AS MATERIALIZED (
-    SELECT r.id AS room_id
-    FROM rooms r
-    LEFT JOIN rooms parent_room
-      ON parent_room.id = r.parent_room_id
-     AND parent_room.tenant_id = r.tenant_id
+participating_root_rooms AS MATERIALIZED (
+    SELECT
+        access_room.id AS root_room_id,
+        access_room.tenant_id
+    FROM principal p
     JOIN active_room_members arm
-      ON arm.room_id = COALESCE(r.parent_room_id, r.id)
-     AND arm.tenant_id = r.tenant_id
-     AND arm.actor_id = sqlc.arg(actor_id)::text
+      ON arm.tenant_id = p.tenant_id
+     AND arm.actor_id = p.id
+    JOIN rooms access_room
+      ON access_room.id = arm.room_id
+     AND access_room.tenant_id = p.tenant_id
+     AND access_room.parent_room_id IS NULL
+     AND access_room.deleted_at IS NULL
+     AND access_room.deletion_started_at IS NULL
+     AND (access_room.side_chat_kind <> 'btw' OR access_room.owner_human_actor_id = p.id)
+    LEFT JOIN room_member_states rms
+      ON rms.room_id = access_room.id
+     AND rms.actor_id = p.id
+     AND rms.participation_epoch_id = arm.membership_epoch_id
+     AND rms.left_at IS NOT NULL
     WHERE EXISTS (SELECT 1 FROM hidden_candidates)
-      AND r.tenant_id = sqlc.arg(tenant_id)::text
-      AND r.deletion_started_at IS NULL
-      AND r.deleted_at IS NULL
-      AND (
-          r.parent_room_id IS NULL
-          OR (
-              parent_room.id IS NOT NULL
-              AND parent_room.deletion_started_at IS NULL
-              AND parent_room.deleted_at IS NULL
-          )
-      )
+      AND p.id = sqlc.arg(actor_id)::text
+      AND rms.room_id IS NULL
+),
+accessible_rooms AS MATERIALIZED (
+    SELECT prr.root_room_id AS room_id
+    FROM participating_root_rooms prr
+    UNION ALL
+    SELECT child.id AS room_id
+    FROM participating_root_rooms prr
+    JOIN principal p
+      ON p.tenant_id = prr.tenant_id
+    JOIN rooms child
+      ON child.parent_room_id = prr.root_room_id
+     AND child.tenant_id = prr.tenant_id
+     AND child.deleted_at IS NULL
+     AND child.deletion_started_at IS NULL
+     AND (child.side_chat_kind <> 'btw' OR child.owner_human_actor_id = p.id)
 ),
 matched_hidden AS MATERIALIZED (
     SELECT DISTINCT
@@ -1710,15 +1997,20 @@ unchecked_docs AS MATERIALIZED (
     WHERE NOT mh.is_directly_accessible
 ),
 principal_member_rooms AS MATERIALIZED (
-    SELECT room.id AS room_id
-    FROM active_room_members member
+    SELECT prr.root_room_id AS room_id
+    FROM participating_root_rooms prr
+    WHERE EXISTS (SELECT 1 FROM unchecked_docs)
+    UNION ALL
+    SELECT child.id AS room_id
+    FROM participating_root_rooms prr
     JOIN principal p
-      ON member.tenant_id = p.tenant_id
-     AND member.actor_id = p.id
-    JOIN rooms room
-      ON room.id = member.room_id
-     AND room.tenant_id = member.tenant_id
-     AND room.deletion_started_at IS NULL
+      ON p.tenant_id = prr.tenant_id
+    JOIN rooms child
+      ON child.parent_room_id = prr.root_room_id
+     AND child.tenant_id = prr.tenant_id
+     AND child.deleted_at IS NULL
+     AND child.deletion_started_at IS NULL
+     AND (child.side_chat_kind <> 'btw' OR child.owner_human_actor_id = p.id)
     WHERE EXISTS (SELECT 1 FROM unchecked_docs)
 ),
 principal_direct_collaborators AS MATERIALIZED (
@@ -1830,6 +2122,16 @@ WITH principal AS MATERIALIZED (
     WHERE actor.account_id = sqlc.arg(account_id)::text
       AND actor.tenant_id = sqlc.arg(tenant_id)::text
       AND actor.kind = 'human'
+      AND NOT EXISTS (
+          SELECT 1
+          FROM enterprise_memberships em
+          WHERE em.tenant_id = actor.tenant_id
+            AND em.status <> 'active'
+            AND (
+                em.actor_id = actor.id
+                OR (actor.account_id IS NOT NULL AND em.account_id = actor.account_id)
+            )
+      )
 ),
 owned_agent_actors AS MATERIALIZED (
     SELECT reg.actor_id
@@ -1842,32 +2144,49 @@ owned_agent_actors AS MATERIALIZED (
         reg.created_by_actor_id
     ) = p.id
 ),
-accessible_rooms AS MATERIALIZED (
-    SELECT r.id AS room_id
-    FROM rooms r
-    LEFT JOIN rooms parent_room
-      ON parent_room.id = r.parent_room_id
-     AND parent_room.tenant_id = r.tenant_id
+participating_root_rooms AS MATERIALIZED (
+    SELECT
+        access_room.id AS root_room_id,
+        access_room.tenant_id,
+        access_room.name AS root_room_name
+    FROM principal p
     JOIN active_room_members arm
-      ON arm.room_id = COALESCE(r.parent_room_id, r.id)
-     AND arm.tenant_id = r.tenant_id
-     AND arm.actor_id = sqlc.arg(actor_id)::text
-    WHERE r.tenant_id = sqlc.arg(tenant_id)::text
-      AND r.deletion_started_at IS NULL
-      AND r.deleted_at IS NULL
-      AND (
-          r.parent_room_id IS NULL
-          OR (
-              parent_room.id IS NOT NULL
-              AND parent_room.deletion_started_at IS NULL
-              AND parent_room.deleted_at IS NULL
-          )
-      )
-      AND (
-          sqlc.arg(room_id_filter)::text = ''
-          OR r.id = sqlc.arg(room_id_filter)::text
-          OR r.parent_room_id = sqlc.arg(room_id_filter)::text
-      )
+      ON arm.tenant_id = p.tenant_id
+     AND arm.actor_id = p.id
+    JOIN rooms access_room
+      ON access_room.id = arm.room_id
+     AND access_room.tenant_id = p.tenant_id
+     AND access_room.parent_room_id IS NULL
+     AND access_room.deleted_at IS NULL
+     AND access_room.deletion_started_at IS NULL
+     AND (access_room.side_chat_kind <> 'btw' OR access_room.owner_human_actor_id = p.id)
+    LEFT JOIN room_member_states rms
+      ON rms.room_id = access_room.id
+     AND rms.actor_id = p.id
+     AND rms.participation_epoch_id = arm.membership_epoch_id
+     AND rms.left_at IS NOT NULL
+    WHERE p.id = sqlc.arg(actor_id)::text
+      AND rms.room_id IS NULL
+),
+accessible_rooms AS MATERIALIZED (
+    SELECT prr.root_room_id AS room_id
+    FROM participating_root_rooms prr
+    WHERE sqlc.arg(room_id_filter)::text = ''
+       OR prr.root_room_id = sqlc.arg(room_id_filter)::text
+    UNION ALL
+    SELECT child.id AS room_id
+    FROM participating_root_rooms prr
+    JOIN principal p
+      ON p.tenant_id = prr.tenant_id
+    JOIN rooms child
+      ON child.parent_room_id = prr.root_room_id
+     AND child.tenant_id = prr.tenant_id
+     AND child.deleted_at IS NULL
+     AND child.deletion_started_at IS NULL
+     AND (child.side_chat_kind <> 'btw' OR child.owner_human_actor_id = p.id)
+    WHERE sqlc.arg(room_id_filter)::text = ''
+       OR child.id = sqlc.arg(room_id_filter)::text
+       OR child.parent_room_id = sqlc.arg(room_id_filter)::text
 ),
 hidden_versions AS MATERIALIZED (
     SELECT hidden.document_version_id
@@ -1974,15 +2293,20 @@ unchecked_docs AS MATERIALIZED (
     WHERE NOT cr.is_directly_accessible
 ),
 principal_member_rooms AS MATERIALIZED (
-    SELECT room.id AS room_id
-    FROM active_room_members member
+    SELECT prr.root_room_id AS room_id
+    FROM participating_root_rooms prr
+    WHERE EXISTS (SELECT 1 FROM unchecked_docs)
+    UNION ALL
+    SELECT child.id AS room_id
+    FROM participating_root_rooms prr
     JOIN principal p
-      ON member.tenant_id = p.tenant_id
-     AND member.actor_id = p.id
-    JOIN rooms room
-      ON room.id = member.room_id
-     AND room.tenant_id = member.tenant_id
-     AND room.deletion_started_at IS NULL
+      ON p.tenant_id = prr.tenant_id
+    JOIN rooms child
+      ON child.parent_room_id = prr.root_room_id
+     AND child.tenant_id = prr.tenant_id
+     AND child.deleted_at IS NULL
+     AND child.deletion_started_at IS NULL
+     AND (child.side_chat_kind <> 'btw' OR child.owner_human_actor_id = p.id)
     WHERE EXISTS (SELECT 1 FROM unchecked_docs)
 ),
 principal_direct_collaborators AS MATERIALIZED (
@@ -2087,6 +2411,16 @@ WITH principal AS MATERIALIZED (
     WHERE actor.account_id = sqlc.arg(account_id)::text
       AND actor.tenant_id = sqlc.arg(tenant_id)::text
       AND actor.kind = 'human'
+      AND NOT EXISTS (
+          SELECT 1
+          FROM enterprise_memberships em
+          WHERE em.tenant_id = actor.tenant_id
+            AND em.status <> 'active'
+            AND (
+                em.actor_id = actor.id
+                OR (actor.account_id IS NOT NULL AND em.account_id = actor.account_id)
+            )
+      )
 ),
 owned_agent_actors AS MATERIALIZED (
     SELECT reg.actor_id
@@ -2099,32 +2433,49 @@ owned_agent_actors AS MATERIALIZED (
         reg.created_by_actor_id
     ) = p.id
 ),
-accessible_rooms AS MATERIALIZED (
-    SELECT r.id AS room_id
-    FROM rooms r
-    LEFT JOIN rooms parent_room
-      ON parent_room.id = r.parent_room_id
-     AND parent_room.tenant_id = r.tenant_id
+participating_root_rooms AS MATERIALIZED (
+    SELECT
+        access_room.id AS root_room_id,
+        access_room.tenant_id,
+        access_room.name AS root_room_name
+    FROM principal p
     JOIN active_room_members arm
-      ON arm.room_id = COALESCE(r.parent_room_id, r.id)
-     AND arm.tenant_id = r.tenant_id
-     AND arm.actor_id = sqlc.arg(actor_id)::text
-    WHERE r.tenant_id = sqlc.arg(tenant_id)::text
-      AND r.deletion_started_at IS NULL
-      AND r.deleted_at IS NULL
-      AND (
-          r.parent_room_id IS NULL
-          OR (
-              parent_room.id IS NOT NULL
-              AND parent_room.deletion_started_at IS NULL
-              AND parent_room.deleted_at IS NULL
-          )
-      )
-      AND (
-          sqlc.arg(room_id_filter)::text = ''
-          OR r.id = sqlc.arg(room_id_filter)::text
-          OR r.parent_room_id = sqlc.arg(room_id_filter)::text
-      )
+      ON arm.tenant_id = p.tenant_id
+     AND arm.actor_id = p.id
+    JOIN rooms access_room
+      ON access_room.id = arm.room_id
+     AND access_room.tenant_id = p.tenant_id
+     AND access_room.parent_room_id IS NULL
+     AND access_room.deleted_at IS NULL
+     AND access_room.deletion_started_at IS NULL
+     AND (access_room.side_chat_kind <> 'btw' OR access_room.owner_human_actor_id = p.id)
+    LEFT JOIN room_member_states rms
+      ON rms.room_id = access_room.id
+     AND rms.actor_id = p.id
+     AND rms.participation_epoch_id = arm.membership_epoch_id
+     AND rms.left_at IS NOT NULL
+    WHERE p.id = sqlc.arg(actor_id)::text
+      AND rms.room_id IS NULL
+),
+accessible_rooms AS MATERIALIZED (
+    SELECT prr.root_room_id AS room_id
+    FROM participating_root_rooms prr
+    WHERE sqlc.arg(room_id_filter)::text = ''
+       OR prr.root_room_id = sqlc.arg(room_id_filter)::text
+    UNION ALL
+    SELECT child.id AS room_id
+    FROM participating_root_rooms prr
+    JOIN principal p
+      ON p.tenant_id = prr.tenant_id
+    JOIN rooms child
+      ON child.parent_room_id = prr.root_room_id
+     AND child.tenant_id = prr.tenant_id
+     AND child.deleted_at IS NULL
+     AND child.deletion_started_at IS NULL
+     AND (child.side_chat_kind <> 'btw' OR child.owner_human_actor_id = p.id)
+    WHERE sqlc.arg(room_id_filter)::text = ''
+       OR child.id = sqlc.arg(room_id_filter)::text
+       OR child.parent_room_id = sqlc.arg(room_id_filter)::text
 ),
 hidden_versions AS MATERIALIZED (
     SELECT hidden.document_version_id
@@ -2231,15 +2582,20 @@ unchecked_docs AS MATERIALIZED (
     WHERE NOT cr.is_directly_accessible
 ),
 principal_member_rooms AS MATERIALIZED (
-    SELECT room.id AS room_id
-    FROM active_room_members member
+    SELECT prr.root_room_id AS room_id
+    FROM participating_root_rooms prr
+    WHERE EXISTS (SELECT 1 FROM unchecked_docs)
+    UNION ALL
+    SELECT child.id AS room_id
+    FROM participating_root_rooms prr
     JOIN principal p
-      ON member.tenant_id = p.tenant_id
-     AND member.actor_id = p.id
-    JOIN rooms room
-      ON room.id = member.room_id
-     AND room.tenant_id = member.tenant_id
-     AND room.deletion_started_at IS NULL
+      ON p.tenant_id = prr.tenant_id
+    JOIN rooms child
+      ON child.parent_room_id = prr.root_room_id
+     AND child.tenant_id = prr.tenant_id
+     AND child.deleted_at IS NULL
+     AND child.deletion_started_at IS NULL
+     AND (child.side_chat_kind <> 'btw' OR child.owner_human_actor_id = p.id)
     WHERE EXISTS (SELECT 1 FROM unchecked_docs)
 ),
 principal_direct_collaborators AS MATERIALIZED (
@@ -2340,6 +2696,16 @@ WITH principal AS MATERIALIZED (
     WHERE actor.account_id = sqlc.arg(account_id)::text
       AND actor.tenant_id = sqlc.arg(tenant_id)::text
       AND actor.kind = 'human'
+      AND NOT EXISTS (
+          SELECT 1
+          FROM enterprise_memberships em
+          WHERE em.tenant_id = actor.tenant_id
+            AND em.status <> 'active'
+            AND (
+                em.actor_id = actor.id
+                OR (actor.account_id IS NOT NULL AND em.account_id = actor.account_id)
+            )
+      )
 ),
 owned_agent_actors AS MATERIALIZED (
     SELECT reg.actor_id
@@ -2389,28 +2755,44 @@ hidden_candidates AS MATERIALIZED (
       )
       AND lower(v.filename) NOT LIKE '%.svg'
 ),
-accessible_rooms AS MATERIALIZED (
-    SELECT r.id AS room_id
-    FROM rooms r
-    LEFT JOIN rooms parent_room
-      ON parent_room.id = r.parent_room_id
-     AND parent_room.tenant_id = r.tenant_id
+participating_root_rooms AS MATERIALIZED (
+    SELECT
+        access_room.id AS root_room_id,
+        access_room.tenant_id
+    FROM principal p
     JOIN active_room_members arm
-      ON arm.room_id = COALESCE(r.parent_room_id, r.id)
-     AND arm.tenant_id = r.tenant_id
-     AND arm.actor_id = sqlc.arg(actor_id)::text
+      ON arm.tenant_id = p.tenant_id
+     AND arm.actor_id = p.id
+    JOIN rooms access_room
+      ON access_room.id = arm.room_id
+     AND access_room.tenant_id = p.tenant_id
+     AND access_room.parent_room_id IS NULL
+     AND access_room.deleted_at IS NULL
+     AND access_room.deletion_started_at IS NULL
+     AND (access_room.side_chat_kind <> 'btw' OR access_room.owner_human_actor_id = p.id)
+    LEFT JOIN room_member_states rms
+      ON rms.room_id = access_room.id
+     AND rms.actor_id = p.id
+     AND rms.participation_epoch_id = arm.membership_epoch_id
+     AND rms.left_at IS NOT NULL
     WHERE EXISTS (SELECT 1 FROM hidden_candidates)
-      AND r.tenant_id = sqlc.arg(tenant_id)::text
-      AND r.deletion_started_at IS NULL
-      AND r.deleted_at IS NULL
-      AND (
-          r.parent_room_id IS NULL
-          OR (
-              parent_room.id IS NOT NULL
-              AND parent_room.deletion_started_at IS NULL
-              AND parent_room.deleted_at IS NULL
-          )
-      )
+      AND p.id = sqlc.arg(actor_id)::text
+      AND rms.room_id IS NULL
+),
+accessible_rooms AS MATERIALIZED (
+    SELECT prr.root_room_id AS room_id
+    FROM participating_root_rooms prr
+    UNION ALL
+    SELECT child.id AS room_id
+    FROM participating_root_rooms prr
+    JOIN principal p
+      ON p.tenant_id = prr.tenant_id
+    JOIN rooms child
+      ON child.parent_room_id = prr.root_room_id
+     AND child.tenant_id = prr.tenant_id
+     AND child.deleted_at IS NULL
+     AND child.deletion_started_at IS NULL
+     AND (child.side_chat_kind <> 'btw' OR child.owner_human_actor_id = p.id)
 ),
 matched_hidden AS MATERIALIZED (
     SELECT DISTINCT
@@ -2455,15 +2837,20 @@ unchecked_docs AS MATERIALIZED (
     WHERE NOT mh.is_directly_accessible
 ),
 principal_member_rooms AS MATERIALIZED (
-    SELECT room.id AS room_id
-    FROM active_room_members member
+    SELECT prr.root_room_id AS room_id
+    FROM participating_root_rooms prr
+    WHERE EXISTS (SELECT 1 FROM unchecked_docs)
+    UNION ALL
+    SELECT child.id AS room_id
+    FROM participating_root_rooms prr
     JOIN principal p
-      ON member.tenant_id = p.tenant_id
-     AND member.actor_id = p.id
-    JOIN rooms room
-      ON room.id = member.room_id
-     AND room.tenant_id = member.tenant_id
-     AND room.deletion_started_at IS NULL
+      ON p.tenant_id = prr.tenant_id
+    JOIN rooms child
+      ON child.parent_room_id = prr.root_room_id
+     AND child.tenant_id = prr.tenant_id
+     AND child.deleted_at IS NULL
+     AND child.deletion_started_at IS NULL
+     AND (child.side_chat_kind <> 'btw' OR child.owner_human_actor_id = p.id)
     WHERE EXISTS (SELECT 1 FROM unchecked_docs)
 ),
 principal_direct_collaborators AS MATERIALIZED (
@@ -2564,10 +2951,44 @@ SELECT
     sqlc.arg(tenant_id)::text,
     version_id
 FROM unnest(sqlc.arg(document_version_ids)::text[]) AS version_id
+WHERE EXISTS (
+    SELECT 1
+    FROM actors actor
+    WHERE actor.tenant_id = sqlc.arg(tenant_id)::text
+      AND actor.account_id = sqlc.arg(account_id)::text
+      AND actor.kind = 'human'
+      AND NOT EXISTS (
+          SELECT 1
+          FROM enterprise_memberships em
+          WHERE em.tenant_id = actor.tenant_id
+            AND em.status <> 'active'
+            AND (
+                em.actor_id = actor.id
+                OR (actor.account_id IS NOT NULL AND em.account_id = actor.account_id)
+            )
+      )
+)
 ON CONFLICT (account_id, tenant_id, document_version_id) DO NOTHING;
 
 -- name: RestoreLibraryGalleryItemsByID :execrows
 DELETE FROM gallery_hidden_items
 WHERE account_id = sqlc.arg(account_id)::text
   AND tenant_id = sqlc.arg(tenant_id)::text
-  AND document_version_id = ANY(sqlc.arg(document_version_ids)::text[]);
+  AND document_version_id = ANY(sqlc.arg(document_version_ids)::text[])
+  AND EXISTS (
+      SELECT 1
+      FROM actors actor
+      WHERE actor.tenant_id = gallery_hidden_items.tenant_id
+        AND actor.account_id = gallery_hidden_items.account_id
+        AND actor.kind = 'human'
+        AND NOT EXISTS (
+            SELECT 1
+            FROM enterprise_memberships em
+            WHERE em.tenant_id = actor.tenant_id
+              AND em.status <> 'active'
+              AND (
+                  em.actor_id = actor.id
+                  OR (actor.account_id IS NOT NULL AND em.account_id = actor.account_id)
+              )
+        )
+  );

@@ -1,4 +1,5 @@
 import { Delete02Icon, Message01Icon } from "@hugeicons/core-free-icons";
+import { isRecord } from "@linger/service-kit";
 import type { components } from "@linger/wire-contracts/teamhub-public/types";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -48,6 +49,13 @@ import { writeClipboardText } from "@/lib/clipboard";
 
 import { ChannelCard, type ChannelStatusTone } from "./channel-card";
 import { ChannelPairingView } from "./channel-pairing-view";
+import {
+  buildPairedChannelTargets,
+  normalizeChannelBindings,
+  normalizeChannelPlugins,
+  normalizeSupportedProviders,
+  type PairingTarget,
+} from "./channels/channel-payload-guards";
 import { DiscordChannelCard } from "./channels/providers/discord-channel-card";
 import { FeishuChannelCard } from "./channels/providers/feishu-channel-card";
 import { TelegramChannelCard } from "./channels/providers/telegram-channel-card";
@@ -89,17 +97,6 @@ const CHANNEL_DISPLAY_NAME_MESSAGES: Readonly<
   matrix: anotherMeChannelsMessages.channelMatrix,
   mattermost: anotherMeChannelsMessages.channelMattermost,
 };
-
-interface PairingTarget {
-  provider: string;
-  name: string;
-  pairingHint?: components["schemas"]["IMChannelPlugin"]["pairing_hint"];
-  computerId?: string;
-  computerName?: string;
-  fingerprint?: string;
-  icon?: string;
-  capabilities?: readonly string[] | undefined;
-}
 
 interface ChannelStatusMeta {
   label?: string;
@@ -188,11 +185,17 @@ function ChannelPairingSessionBody({
     null,
   );
   const [verifying, setVerifying] = useState(false);
+  const verifyingRef = useRef(false);
   const mountedRef = useRef(true);
   const activePairingIdRef = useRef<string | undefined>(undefined);
   const verifyControllerRef = useRef<AbortController | undefined>(undefined);
 
   function updateSession(next: IMChannelPairingSession) {
+    if (activePairingIdRef.current !== next.pairing_id) {
+      verifyControllerRef.current?.abort();
+      verifyingRef.current = false;
+      setVerifying(false);
+    }
     activePairingIdRef.current = next.pairing_id;
     setSession(next);
   }
@@ -201,6 +204,7 @@ function ChannelPairingSessionBody({
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      verifyingRef.current = false;
       verifyControllerRef.current?.abort();
     };
   }, []);
@@ -303,7 +307,9 @@ function ChannelPairingSessionBody({
   async function submitVerification(input: string) {
     const trimmed = input.trim();
     const submittedPairingId = pairingId;
-    if (!trimmed || !submittedPairingId || verifying) return false;
+    if (!trimmed || !submittedPairingId || verifying || verifyingRef.current)
+      return false;
+    verifyingRef.current = true;
     verifyControllerRef.current?.abort();
     const controller = new AbortController();
     verifyControllerRef.current = controller;
@@ -352,6 +358,9 @@ function ChannelPairingSessionBody({
       }
       return false;
     } finally {
+      if (verifyControllerRef.current === controller) {
+        verifyingRef.current = false;
+      }
       if (
         mountedRef.current &&
         !controller.signal.aborted &&
@@ -567,6 +576,16 @@ function PairedChannelCard({
       </div>
     ) : undefined;
 
+  const remoteUserId =
+    typeof binding?.remote_user_id === "string" && binding.remote_user_id.trim()
+      ? binding.remote_user_id
+      : undefined;
+  const capabilities = Array.isArray(target.capabilities)
+    ? target.capabilities.filter(
+        (capability): capability is string => typeof capability === "string",
+      )
+    : [];
+
   return (
     <ChannelCard
       collapsible={Boolean(binding)}
@@ -602,7 +621,7 @@ function PairedChannelCard({
       statusLabel={status.label}
       statusPending={status.pending}
       statusTone={status.tone}
-      subtitle={binding?.remote_user_id ?? target.computerName}
+      subtitle={remoteUserId ?? target.computerName}
       switchDisabled={
         binding
           ? busy || (!binding.enabled && !available)
@@ -611,9 +630,9 @@ function PairedChannelCard({
       switchLabel={t(channelsMessages.useChannel, { name: target.name })}
       title={target.name}
     >
-      {target.capabilities?.length ? (
+      {capabilities.length ? (
         <p className="text-xs text-muted-foreground">
-          {target.capabilities
+          {capabilities
             .map((c) =>
               t(
                 c === "file"
@@ -625,22 +644,22 @@ function PairedChannelCard({
                       : channelsMessages.text,
               ),
             )
-            .join(" · ")}
+            .join(" \u00b7 ")}
         </p>
       ) : null}
-      {binding?.remote_user_id ? (
+      {remoteUserId ? (
         <div className="flex items-center justify-between gap-3">
           <div className="min-w-0">
             <p className="text-sm font-medium text-foreground">
               {t(channelsMessages.accountId)}
             </p>
             <p className="mt-0.5 truncate font-mono text-xs text-muted-foreground">
-              {binding.remote_user_id}
+              {remoteUserId}
             </p>
           </div>
           <Button
             className="shrink-0 px-3"
-            onClick={() => handleCopyId(binding.remote_user_id!)}
+            onClick={() => handleCopyId(remoteUserId)}
             size="compact"
             tone="subtle"
             type="button"
@@ -786,6 +805,7 @@ export function ChannelsSettingsPage() {
       ? roomsQuery.data.items
       : [];
     for (const room of items) {
+      if (!isRecord(room) || typeof room.id !== "string") continue;
       const provider = normalizeChannelProvider(room.channel);
       if (!provider || room.archived_at) continue;
       if (!map.has(provider)) {
@@ -879,34 +899,21 @@ export function ChannelsSettingsPage() {
   }, [queryClient]);
 
   const data = channelsQuery.data;
-  const supportedProvidersList = Array.isArray(data?.supported_providers)
-    ? data.supported_providers
-    : [];
+  const supportedProvidersList = normalizeSupportedProviders(
+    data?.supported_providers,
+  );
   const supportedProviders = data ? new Set(supportedProvidersList) : undefined;
-  const safeBindings = Array.isArray(data?.bindings)
-    ? data.bindings.filter(Boolean)
-    : [];
-  const telegramBinding = safeBindings.find(
-    (binding) => binding.provider === "telegram",
-  );
-  const discordBinding = safeBindings.find(
-    (binding) => binding.provider === "discord",
-  );
-  const feishuBinding = safeBindings.find(
-    (binding) => binding.provider === "feishu",
-  );
-  const slackBinding = safeBindings.find(
-    (binding) => binding.provider === "slack",
-  );
-  const dingtalkBinding = safeBindings.find(
-    (binding) => binding.provider === "dingtalk",
-  );
-  const matrixBinding = safeBindings.find(
-    (binding) => binding.provider === "matrix",
-  );
-  const mattermostBinding = safeBindings.find(
-    (binding) => binding.provider === "mattermost",
-  );
+  const safeBindings = normalizeChannelBindings(data?.bindings);
+  const safePlugins = normalizeChannelPlugins(data?.plugins);
+  const bindingByProvider = (provider: string) =>
+    safeBindings.find((binding) => binding.provider === provider);
+  const telegramBinding = bindingByProvider("telegram");
+  const discordBinding = bindingByProvider("discord");
+  const feishuBinding = bindingByProvider("feishu");
+  const slackBinding = bindingByProvider("slack");
+  const dingtalkBinding = bindingByProvider("dingtalk");
+  const matrixBinding = bindingByProvider("matrix");
+  const mattermostBinding = bindingByProvider("mattermost");
   const showTelegram = Boolean(supportedProviders?.has("telegram"));
   const showDiscord = Boolean(supportedProviders?.has("discord"));
   const showFeishu = Boolean(supportedProviders?.has("feishu"));
@@ -923,76 +930,20 @@ export function ChannelsSettingsPage() {
     !openMatrix &&
     !openMattermost;
 
-  const pairedTargets = new Map<string, PairingTarget>();
-  if (!data && channelsQuery.isPending) {
-    pairedTargets.set("wechat", {
-      provider: "wechat",
-      name: channelName(t, "wechat", "WeChat"),
-      pairingHint: "scan",
-    });
-  }
-  for (const provider of supportedProvidersList) {
-    if (DEDICATED_PROVIDER_CARDS.has(provider)) continue;
-    const plugin = data?.plugins?.find((p) => p.id === provider);
-    pairedTargets.set(provider, {
-      provider,
-      name: channelName(t, provider, plugin?.name ?? provider),
-      pairingHint: plugin?.pairing_hint,
-      capabilities: plugin?.capabilities,
-      ...(plugin?.icon_svg ? { icon: plugin.icon_svg } : {}),
-    });
-  }
-  for (const computer of computers?.items ?? []) {
-    if (computer.status !== "online") continue;
-    for (const plugin of computer.local_plugins ?? []) {
-      if (
-        !plugin.fingerprint ||
-        (plugin.source === "local" &&
-          computer.allow_unverified_plugins === false)
-      )
-        continue;
-      for (const channel of plugin.channels ?? []) {
-        if (!canPairChannel(plugin, channel)) continue;
-        const provider = "plugin." + plugin.id + "." + channel.id;
-        const binding = safeBindings.find((item) => item.provider === provider);
-        // A deep link pins only its channel. Otherwise prefer the bound Computer
-        // over the first available target, without moving the binding on read.
-        const pinned = openParam === provider && searchParams.get("computer");
-        if (pinned && pinned !== computer.computer_id) continue;
-        if (
-          pairedTargets.has(provider) &&
-          binding?.computer_id !== computer.computer_id
-        )
-          continue;
-        pairedTargets.set(provider, {
-          provider,
-          name: channel.name,
-          capabilities: channel.capabilities ?? ["text"],
-          computerId: computer.computer_id,
-          computerName: computer.display_name || computer.computer_id,
-          fingerprint: plugin.fingerprint,
-          ...(plugin.icon_svg ? { icon: plugin.icon_svg } : {}),
-        });
-      }
-    }
-  }
-  for (const binding of safeBindings) {
-    // Server/built-in providers are strictly gated by supported_providers;
-    // only local Computer plugin bindings keep a fallback row when offline.
-    if (
-      !binding.provider.startsWith("plugin.") ||
-      pairedTargets.has(binding.provider)
-    ) {
-      continue;
-    }
-    pairedTargets.set(binding.provider, {
-      provider: binding.provider,
-      name:
-        binding.display_label ||
-        binding.provider.split(".")[1] ||
-        binding.provider,
-    });
-  }
+  const pairedTargets = buildPairedChannelTargets({
+    dataPresent: Boolean(data),
+    isPending: channelsQuery.isPending,
+    supportedProviders: supportedProvidersList,
+    plugins: safePlugins,
+    bindings: safeBindings,
+    computers: computers?.items,
+    dedicatedProviders: DEDICATED_PROVIDER_CARDS,
+    openParam,
+    pinnedComputerId: searchParams.get("computer"),
+    resolveChannelName: (provider, fallback) =>
+      channelName(t, provider, fallback),
+    canPairLocalChannel: canPairChannel,
+  });
   const hasVisibleChannelCard =
     hasDesktopIMessageCard ||
     pairedTargets.size > 0 ||
@@ -1012,10 +963,10 @@ export function ChannelsSettingsPage() {
     }
     const targetKey = `${location.key}:${openParam}`;
     if (scrolledTargetKeyRef.current === targetKey) return;
-    const escapedProvider = openParam.replace(/["\\]/g, "\\$&");
-    const target = cardsContainerRef.current?.querySelector(
-      `[data-channel-settings-provider="${escapedProvider}"]`,
-    );
+    const attr = "data-channel-settings-provider";
+    const target = Array.from(
+      cardsContainerRef.current?.querySelectorAll(`[${attr}]`) ?? [],
+    ).find((el) => el.getAttribute(attr) === openParam);
     if (!target) return;
     scrolledTargetKeyRef.current = targetKey;
     if (typeof target.scrollIntoView === "function") {

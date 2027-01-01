@@ -66,6 +66,15 @@ func (a *App) agentAPIRoutes() []contractRoute {
 		route(http.MethodPost, "/api/agent/v1/meetings/speakers/set", nil, a.upsertAgentMeetingSpeaker),
 		route(http.MethodPost, "/api/agent/v1/meetings/speakers/delete", nil, a.deleteAgentMeetingSpeaker),
 		route(http.MethodPost, "/api/agent/v1/meetings/hide", nil, a.hideAgentMeeting),
+		route(http.MethodGet, "/api/agent/v1/meetings/preferences", nil, a.getAgentMeetingPreferences),
+		route(http.MethodPut, "/api/agent/v1/meetings/preferences", nil, a.updateAgentMeetingPreferences),
+		route(http.MethodGet, "/api/agent/v1/meetings/templates", nil, a.listAgentMeetingTemplates),
+		route(http.MethodPost, "/api/agent/v1/meetings/templates", nil, a.createAgentMeetingTemplate),
+		route(http.MethodPatch, "/api/agent/v1/meetings/templates/:templateId", nil, a.updateAgentMeetingTemplate),
+		route(http.MethodDelete, "/api/agent/v1/meetings/templates/:templateId", nil, a.deleteAgentMeetingTemplate),
+		route(http.MethodPut, "/api/agent/v1/meetings/templates/:templateId/favorite", nil, a.setAgentMeetingTemplateFavorite),
+		route(http.MethodPut, "/api/agent/v1/meetings/series-defaults/:calendarSeriesId", nil, a.setAgentMeetingSeriesDefault),
+		route(http.MethodDelete, "/api/agent/v1/meetings/series-defaults/:calendarSeriesId", nil, a.deleteAgentMeetingSeriesDefault),
 		route(http.MethodPost, "/api/agent/v1/memory/forget", nil, a.forgetAgentMemory),
 		route(http.MethodPost, "/api/agent/v1/memory/tidy", nil, a.tidyAgentMemory),
 		route(http.MethodPost, "/api/agent/v1/run-communication", teamhubagentapi.CommunicateAgentRunParams{}, a.communicateAgentRun),
@@ -267,6 +276,12 @@ func (a *App) agentAPIRoutes() []contractRoute {
 		route(http.MethodPost, "/api/agent/v1/library/gallery/restore", nil, a.restoreAgentLibraryGalleryItem),
 		route(http.MethodPost, "/api/agent/v1/library/gallery/restore-all", nil, a.restoreAllAgentLibraryGalleryItems),
 		route(http.MethodPost, "/api/agent/v1/library/gallery/clear", nil, a.clearAgentLibraryGallery),
+		route(http.MethodGet, "/api/agent/v1/library/documents/search", teamhubagentapi.SearchAgentLibraryDocumentsParams{}, a.searchAgentLibraryDocuments),
+		route(http.MethodGet, "/api/agent/v1/library/storage/summary", nil, a.getAgentLibraryStorageSummary),
+		route(http.MethodGet, "/api/agent/v1/library/trash", teamhubagentapi.ListAgentLibraryTrashParams{}, a.listAgentLibraryTrash),
+		route(http.MethodPost, "/api/agent/v1/library/trash/move", nil, a.moveAgentLibraryDocumentsToTrash),
+		route(http.MethodPost, "/api/agent/v1/library/trash/restore", nil, a.restoreAgentLibraryTrashDocument),
+		route(http.MethodPost, "/api/agent/v1/library/trash/purge", nil, a.purgeAgentLibraryTrash),
 	}
 }
 

@@ -1,7 +1,10 @@
+import { isRecord } from "@linger/service-kit";
+
 import { teamHubData, type TeamHubApi } from "./teamhub-api";
 import type {
   TeamHubApplySystemModelRoutePresetRequest,
   TeamHubApplySystemModelRoutePresetResponse,
+  TeamHubLocalComputer,
   TeamHubLocalComputerPage,
   TeamHubSystemModelRouteItem,
   TeamHubSystemModelRouteList,
@@ -26,6 +29,34 @@ export interface TeamHubAgentClient {
   ): Promise<TeamHubApplySystemModelRoutePresetResponse>;
 }
 
+export function normalizeComputerTargets<
+  T extends Pick<
+    TeamHubLocalComputer,
+    "computer_id" | "display_name" | "status"
+  >,
+>(items: readonly T[] | undefined): T[] {
+  const computers: readonly T[] = Array.isArray(items) ? items : [];
+  return computers
+    .filter(
+      (item) =>
+        isRecord(item) &&
+        typeof item.computer_id === "string" &&
+        item.computer_id.trim().length > 0,
+    )
+    .map((item) => ({
+      ...item,
+      display_name:
+        typeof item.display_name === "string" && item.display_name.trim()
+          ? item.display_name
+          : item.computer_id,
+      status: item.status === "online" ? "online" : "offline",
+    }));
+}
+
+function optionalString<T extends string>(value: T | undefined) {
+  return typeof value === "string" ? value : undefined;
+}
+
 export function createTeamHubAgentClient(api: TeamHubApi): TeamHubAgentClient {
   return {
     listTenantLocalComputers: async (tenantId, options) => {
@@ -35,23 +66,21 @@ export function createTeamHubAgentClient(api: TeamHubApi): TeamHubAgentClient {
           ...(options?.signal ? { signal: options.signal } : {}),
         }),
       );
-      const items = Array.isArray(page?.items)
-        ? page.items.filter(
-            (entry): entry is NonNullable<typeof entry> =>
-              Boolean(entry) && typeof entry === "object",
-          )
-        : [];
       return {
         ...page,
-        items: items.map((computer) => ({
+        items: normalizeComputerTargets(page?.items).map((computer) => ({
           ...computer,
-          workspace_grants: Array.isArray(computer?.workspace_grants)
+          daemon_version: optionalString(computer.daemon_version),
+          recommended_version: optionalString(computer.recommended_version),
+          last_seen_at: optionalString(computer.last_seen_at),
+          platform: optionalString(computer.platform),
+          workspace_grants: Array.isArray(computer.workspace_grants)
             ? computer.workspace_grants.filter(
                 (grant): grant is NonNullable<typeof grant> =>
                   Boolean(grant) && typeof grant === "object",
               )
             : [],
-          runtimes: (Array.isArray(computer?.runtimes)
+          runtimes: (Array.isArray(computer.runtimes)
             ? computer.runtimes
             : []
           ).filter(

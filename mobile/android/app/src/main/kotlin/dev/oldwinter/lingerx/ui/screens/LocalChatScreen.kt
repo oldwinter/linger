@@ -33,6 +33,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -54,6 +55,9 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import dev.oldwinter.lingerx.R
 import dev.oldwinter.lingerx.core.ApkInstaller
 import dev.oldwinter.lingerx.core.InterfaceMode
@@ -71,6 +75,7 @@ import dev.oldwinter.lingerx.ondevice.OnDeviceController
 import dev.oldwinter.lingerx.ondevice.OnDeviceModelSpec
 import dev.oldwinter.lingerx.ondevice.OnDeviceUiState
 import dev.oldwinter.lingerx.ui.components.LaunchPreflightSheet
+import dev.oldwinter.lingerx.ui.components.OnDeviceEngineErrorBanner
 import dev.oldwinter.lingerx.ui.components.LocalImageAttachmentBubbleRow
 import dev.oldwinter.lingerx.ui.components.LocalModes
 import dev.oldwinter.lingerx.ui.components.OnDeviceLiveHudCapsule
@@ -142,7 +147,7 @@ fun LocalChatScreen(
     var htpResetState by remember { mutableStateOf(OnDeviceUiProjections.HtpSafeModeRecoveryState()) }
     var lastParkResult by remember(state.loadedModelId) { mutableStateOf<ExpertMemoryParkResult?>(null) }
     var launchPreflightTarget by remember { mutableStateOf<OnDeviceModelSpec?>(null) }
-    var pendingUpgradeState by remember { mutableStateOf(OnDeviceUiProjections.PendingPackUpgradeState()) }
+    var pendingUpgradeState by rememberSaveable { mutableStateOf(OnDeviceUiProjections.PendingPackUpgradeState.IDLE) }
     val latestLoadedModelId by rememberUpdatedState(state.loadedModelId)
 
     val packGuidance = OnDeviceUiProjections.projectInferPackGuidance(state.hardware, state.inferPack)
@@ -150,12 +155,15 @@ fun LocalChatScreen(
         val (nextPending, action) = OnDeviceUiProjections.beginInferPackUpgrade(
             guidance = packGuidance,
             canRequestInstalls = ApkInstaller.canRequestInstalls(context),
+            packPhase = state.inferPack.phase,
         )
         pendingUpgradeState = nextPending
         when (action) {
             OnDeviceUiProjections.InferPackUpgradeTriggerAction.NO_OP_BUNDLED_APP_UPDATE_REQUIRED -> Unit
             OnDeviceUiProjections.InferPackUpgradeTriggerAction.OPEN_INSTALL_PERMISSION ->
                 ApkInstaller.openUnknownSourcesSettings(context)
+            OnDeviceUiProjections.InferPackUpgradeTriggerAction.INSTALL_STAGED ->
+                controller.installStagedInferPackBase()
             OnDeviceUiProjections.InferPackUpgradeTriggerAction.REMOVE_THEN_INSTALL ->
                 controller.removeInferPackBase()
             OnDeviceUiProjections.InferPackUpgradeTriggerAction.START_INSTALL_DIRECT ->
@@ -164,7 +172,7 @@ fun LocalChatScreen(
     }
 
     fun cancelInferPackUpgrade() {
-        pendingUpgradeState = OnDeviceUiProjections.PendingPackUpgradeState()
+        pendingUpgradeState = OnDeviceUiProjections.PendingPackUpgradeState.IDLE
         controller.cancelInferPackBaseDownload()
     }
 
@@ -211,7 +219,7 @@ fun LocalChatScreen(
                 if (pendingUpgradeState.pendingAfterRemove && !pendingUpgradeState.observedRemoving) {
                     delay(1_500L)
                     if (pendingUpgradeState.pendingAfterRemove && !pendingUpgradeState.observedRemoving) {
-                        pendingUpgradeState = OnDeviceUiProjections.PendingPackUpgradeState()
+                        pendingUpgradeState = OnDeviceUiProjections.PendingPackUpgradeState.IDLE
                     }
                 }
             }
@@ -330,8 +338,23 @@ fun LocalChatScreen(
         }
     }
 
+    val lifecycleOwner = LocalLifecycleOwner.current
     LaunchedEffect(Unit) {
         controller.refreshHardwareAndDisk()
+    }
+    DisposableEffect(lifecycleOwner, controller) {
+        var sawFirstResume = false
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                if (sawFirstResume) {
+                    controller.refreshHardwareAndDisk()
+                } else {
+                    sawFirstResume = true
+                }
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
     val activeSession = state.activeSession
@@ -370,21 +393,22 @@ fun LocalChatScreen(
     }
 
     fun submitDraft() {
-        val trimmed = draft.trim()
+        val submittedText = draft
         val imagesToSend = if (supportsVision) {
             pendingImages.map { it.copy(maxEdge = state.config.visionResolution) }
         } else {
             emptyList()
         }
-        if ((trimmed.isEmpty() && imagesToSend.isEmpty()) || state.isGenerating) return
-        draft = ""
-        pendingImages = emptyList()
-        imagePickError = null
-        sourceSwitchNotice = null
         controller.sendMessage(
-            rawText = trimmed,
+            rawText = submittedText,
             images = imagesToSend,
             thinkingEffortOverride = effectiveThinkingEffort,
+            onTurnCommitted = {
+                if (draft == submittedText) draft = ""
+                pendingImages = pendingImages.filterNot { image -> imagesToSend.any { it.path == image.path } }
+                imagePickError = null
+                sourceSwitchNotice = null
+            },
         )
     }
 
@@ -503,7 +527,14 @@ fun LocalChatScreen(
 
         if (state.enginePhase != EngineRuntimePhase.LOADING && !state.engineError.isNullOrBlank()) {
             Box(modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)) {
-                TownNoticeBanner(message = state.engineError!!, isError = true)
+                OnDeviceEngineErrorBanner(
+                    state = state,
+                    packGuidance = packGuidance,
+                    interfaceMode = interfaceMode,
+                    onInstallOrUpgrade = { triggerInferPackUpgrade() },
+                    onInstallStaged = { controller.installStagedInferPackBase() },
+                    onOpenPermission = { ApkInstaller.openUnknownSourcesSettings(context) },
+                )
             }
         }
         if (!imagePickError.isNullOrBlank()) {
@@ -810,12 +841,25 @@ fun LocalChatScreen(
                 launchPreflightTarget = null
                 if (OnDeviceUiProjections.isModelDownloadedForQuickSwitch(state, altId)) {
                     val altSpec = state.allModels.firstOrNull { it.id == altId }
-                    if (state.isGenerating && state.config.activeSource != LocalExecutionSource.ON_DEVICE_LITERT) {
-                        sourceSwitchNotice = sourceSwitchStoppedText
+                    val altLaunchProj = altSpec?.let {
+                        OnDeviceUiProjections.projectLaunchPreflight(
+                            spec = it,
+                            hardware = state.hardware,
+                            inferPack = state.inferPack,
+                            loadedModelSpec = loadedSpec,
+                            isElasticMoeCurrentlyLoaded = elasticLoaded,
+                        )
                     }
-                    controller.selectExecutionSource(LocalExecutionSource.ON_DEVICE_LITERT)
-                    controller.selectModel(altId, explicitStorageSaverOptIn = altSpec?.manualOptInOnly == true)
-                    controller.loadModel(altId)
+                    if (altSpec != null && altLaunchProj?.requiresConfirmation == true) {
+                        launchPreflightTarget = altSpec
+                    } else {
+                        if (state.isGenerating && state.config.activeSource != LocalExecutionSource.ON_DEVICE_LITERT) {
+                            sourceSwitchNotice = sourceSwitchStoppedText
+                        }
+                        controller.selectExecutionSource(LocalExecutionSource.ON_DEVICE_LITERT)
+                        controller.selectModel(altId, explicitStorageSaverOptIn = altSpec?.manualOptInOnly == true)
+                        controller.loadModel(altId)
+                    }
                 } else {
                     onOpenSettings()
                 }

@@ -1,14 +1,28 @@
 // Pure file-drop validation, TOCTOU-safe reading, and media-type inference for
 // the Desktop Dynamic Island HUD. Zero runtime Electron imports.
-import { constants as fsConstants, lstatSync, realpathSync } from "node:fs";
-import { open } from "node:fs/promises";
+import {
+  type BigIntStats,
+  constants as fsConstants,
+  lstatSync,
+  realpathSync,
+} from "node:fs";
+import { lstat, open } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
 import {
+  canonicalizeSegmentForSecurityCheck,
+  hasWindowsAdsPath,
+  isHardlinkedRegularFile,
+  isValidOpenedRegularFileIdentity,
+  isValidPreOpenRegularFileIdentity,
+  validateBigIntFileSize,
+} from "./companion/workspace-path-guard.js";
+import {
   isAbsolutePlatformPath,
   isCaseInsensitivePlatform,
   isWindowsDeviceNamespacePath,
+  isWindowsUncPath,
   stripWindowsExtendedPrefix,
 } from "./local-models-storage.js";
 import { HOME_SENSITIVE_SUBPATHS } from "./workspace-grants.js";
@@ -23,6 +37,9 @@ const BLOCKED_DROP_BASENAMES = new Set<string>([
   "..",
   "credential.json",
   "credentials.json",
+  "owner.json",
+  "user.env",
+  "private.env",
   ".env",
   ".envrc",
   ".netrc",
@@ -85,7 +102,8 @@ const MEDIA_TYPES: Readonly<Record<string, string>> = {
 };
 
 function isSensitiveDropFilename(filename: string): boolean {
-  const lower = filename.toLowerCase();
+  const canonical = canonicalizeSegmentForSecurityCheck(filename);
+  const lower = canonical.toLowerCase();
   if (!lower || BLOCKED_DROP_BASENAMES.has(lower)) return true;
   if (lower.startsWith(".env.")) return true;
   const ext = path.extname(lower);
@@ -109,9 +127,26 @@ export async function readValidatedDropFile(
   resolvedPath: string,
   maxBytes: number,
 ): Promise<ReadValidatedDropResult> {
+  let linfo: BigIntStats;
+  try {
+    linfo = await lstat(resolvedPath, { bigint: true });
+  } catch {
+    return { ok: false, reason: "unreadable" };
+  }
+  if (
+    isHardlinkedRegularFile(linfo) ||
+    !isValidPreOpenRegularFileIdentity(linfo)
+  ) {
+    return { ok: false, reason: "unsafe_path" };
+  }
+  const maxBytesBig = BigInt(Math.max(0, Math.floor(maxBytes)));
+  if (linfo.size > maxBytesBig) {
+    return { ok: false, reason: "too_large" };
+  }
   const flags =
     fsConstants.O_RDONLY |
-    (typeof fsConstants.O_NOFOLLOW === "number" ? fsConstants.O_NOFOLLOW : 0);
+    (typeof fsConstants.O_NOFOLLOW === "number" ? fsConstants.O_NOFOLLOW : 0) |
+    (typeof fsConstants.O_NONBLOCK === "number" ? fsConstants.O_NONBLOCK : 0);
   let handle: Awaited<ReturnType<typeof open>>;
   try {
     handle = await open(resolvedPath, flags);
@@ -123,11 +158,15 @@ export async function readValidatedDropFile(
     return { ok: false, reason: "unreadable" };
   }
   try {
-    const stat = await handle.stat();
-    if (!stat.isFile()) {
+    const stat = await handle.stat({ bigint: true });
+    if (!isValidOpenedRegularFileIdentity(linfo, stat)) {
       return { ok: false, reason: "unsafe_path" };
     }
-    if (stat.size > maxBytes) {
+    const sizeCheck = validateBigIntFileSize(stat.size);
+    if (!sizeCheck.ok) {
+      return { ok: false, reason: "unreadable" };
+    }
+    if (stat.size > maxBytesBig) {
       return { ok: false, reason: "too_large" };
     }
     const chunkSize = Math.min(
@@ -167,6 +206,27 @@ export type DropFileValidationResult =
       readonly reason: "unsafe_path" | "too_large" | "unreadable";
     };
 
+function canonicalizePathSegmentsForCompare(
+  normalized: string,
+  platform: NodeJS.Platform,
+): string {
+  const slashNormalized = normalized.replace(/\\/gu, "/");
+  const hasLeadingSlash = slashNormalized.startsWith("/");
+  const parts = slashNormalized.split("/");
+  const out: string[] = [];
+  for (let i = 0; i < parts.length; i += 1) {
+    const part = parts[i]!;
+    if (part.length === 0) continue;
+    if (i === 0 && platform === "win32" && /^[A-Za-z]:$/u.test(part)) {
+      out.push(part);
+      continue;
+    }
+    const cleaned = canonicalizeSegmentForSecurityCheck(part);
+    if (cleaned.length > 0) out.push(cleaned);
+  }
+  return `${hasLeadingSlash ? "/" : ""}${out.join("/")}`;
+}
+
 function normalizePathForCompare(
   filePath: string,
   platform: NodeJS.Platform,
@@ -177,9 +237,10 @@ function normalizePathForCompare(
     platform === "win32" && isAbsolutePlatformPath(stripped, "win32")
       ? path.win32.normalize(stripped)
       : path.resolve(stripped);
+  const canonical = canonicalizePathSegmentsForCompare(normalized, platform);
   return isCaseInsensitivePlatform(platform)
-    ? normalized.toLowerCase()
-    : normalized;
+    ? canonical.toLowerCase()
+    : canonical;
 }
 
 function isInsideOrEqual(
@@ -190,8 +251,7 @@ function isInsideOrEqual(
   const normCandidate = normalizePathForCompare(candidate, platform);
   const normRoot = normalizePathForCompare(blockedRoot, platform);
   if (normCandidate === normRoot) return true;
-  const sep = platform === "win32" ? path.win32.sep : path.sep;
-  const prefix = normRoot.endsWith(sep) ? normRoot : `${normRoot}${sep}`;
+  const prefix = normRoot.endsWith("/") ? normRoot : `${normRoot}/`;
   return normCandidate.startsWith(prefix);
 }
 
@@ -218,23 +278,41 @@ export function validateDropFilePath(
     typeof filePath !== "string" ||
     filePath.length === 0 ||
     filePath.includes("\0") ||
-    (platform === "win32" && isWindowsDeviceNamespacePath(filePath)) ||
-    !path.isAbsolute(filePath)
+    (platform === "win32" &&
+      (isWindowsDeviceNamespacePath(filePath) ||
+        isWindowsUncPath(filePath) ||
+        hasWindowsAdsPath(filePath, "win32")))
   ) {
     return { ok: false, reason: "unsafe_path" };
   }
 
-  let lstat: ReturnType<typeof lstatSync>;
+  const isAbsoluteForHost =
+    platform === "win32"
+      ? isAbsolutePlatformPath(filePath, "win32") ||
+        (process.platform !== "win32" && path.isAbsolute(filePath))
+      : path.isAbsolute(filePath);
+  if (!isAbsoluteForHost) {
+    return { ok: false, reason: "unsafe_path" };
+  }
+
+  let linfo: BigIntStats;
   try {
-    lstat = lstatSync(filePath);
+    linfo = lstatSync(filePath, { bigint: true });
   } catch {
     return { ok: false, reason: "unreadable" };
   }
 
-  if (lstat.isSymbolicLink() || !lstat.isFile()) {
+  if (
+    isHardlinkedRegularFile(linfo) ||
+    !isValidPreOpenRegularFileIdentity(linfo)
+  ) {
     return { ok: false, reason: "unsafe_path" };
   }
-  if (lstat.size > maxBytes) {
+  const sizeCheck = validateBigIntFileSize(linfo.size);
+  if (!sizeCheck.ok) {
+    return { ok: false, reason: "unreadable" };
+  }
+  if (linfo.size > BigInt(Math.max(0, Math.floor(maxBytes)))) {
     return { ok: false, reason: "too_large" };
   }
 
@@ -244,19 +322,28 @@ export function validateDropFilePath(
   } catch {
     return { ok: false, reason: "unreadable" };
   }
-  if (platform === "win32" && isWindowsDeviceNamespacePath(resolvedPath)) {
+  if (
+    platform === "win32" &&
+    (isWindowsDeviceNamespacePath(resolvedPath) ||
+      isWindowsUncPath(resolvedPath) ||
+      hasWindowsAdsPath(resolvedPath, "win32"))
+  ) {
     return { ok: false, reason: "unsafe_path" };
   }
 
   const platformPath = platform === "win32" ? path.win32 : path;
+  const homePath =
+    platform === "win32" && isAbsolutePlatformPath(homeDir, "win32")
+      ? path.win32
+      : path;
   const blockedRoots: string[] = [
     ...HOME_SENSITIVE_SUBPATHS.map((sub) =>
-      path.join(homeDir, ...sub.split("/")),
+      homePath.join(homeDir, ...sub.split("/")),
     ),
-    path.join(homeDir, ".netrc"),
-    path.join(homeDir, ".npmrc"),
-    path.join(homeDir, ".pypirc"),
-    path.join(homeDir, ".git-credentials"),
+    homePath.join(homeDir, ".netrc"),
+    homePath.join(homeDir, ".npmrc"),
+    homePath.join(homeDir, ".pypirc"),
+    homePath.join(homeDir, ".git-credentials"),
     "/Applications/LingerX.app",
     "/System",
     "/etc/shadow",
@@ -304,8 +391,19 @@ export function validateDropFilePath(
     }
   }
 
-  const filename = path.basename(resolvedPath);
-  if (isSensitiveDropFilename(filename)) {
+  const rawPathApi =
+    platform === "win32" && isAbsolutePlatformPath(filePath, "win32")
+      ? path.win32
+      : path;
+  const resolvedPathApi =
+    platform === "win32" && isAbsolutePlatformPath(resolvedPath, "win32")
+      ? path.win32
+      : path;
+  const filename = resolvedPathApi.basename(resolvedPath);
+  if (
+    isSensitiveDropFilename(rawPathApi.basename(filePath)) ||
+    isSensitiveDropFilename(filename)
+  ) {
     return { ok: false, reason: "unsafe_path" };
   }
 
@@ -313,7 +411,7 @@ export function validateDropFilePath(
     ok: true,
     resolvedPath,
     filename,
-    size: lstat.size,
+    size: sizeCheck.sizeBytes,
     mediaType: inferDropMediaType(filename),
   };
 }

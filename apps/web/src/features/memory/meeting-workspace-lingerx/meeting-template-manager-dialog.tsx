@@ -127,6 +127,9 @@ export function MeetingTemplateManagerDialog({
   const saveAutoFormatInFlightRef = useRef(false);
   const savePreferencesInFlightRef = useRef(false);
   const deleteTemplateInFlightRef = useRef(false);
+  const seriesDefaultInFlightRef = useRef(false);
+  const seriesPending =
+    putSeriesDefault.isPending || deleteSeriesDefault.isPending;
 
   useEffect(() => {
     const favoriteLocks = favoriteInFlightRef.current;
@@ -136,6 +139,7 @@ export function MeetingTemplateManagerDialog({
     saveAutoFormatInFlightRef.current = false;
     savePreferencesInFlightRef.current = false;
     deleteTemplateInFlightRef.current = false;
+    seriesDefaultInFlightRef.current = false;
     return () => {
       mountedRef.current = false;
       saveTemplateInFlightRef.current = false;
@@ -143,6 +147,7 @@ export function MeetingTemplateManagerDialog({
       saveAutoFormatInFlightRef.current = false;
       savePreferencesInFlightRef.current = false;
       deleteTemplateInFlightRef.current = false;
+      seriesDefaultInFlightRef.current = false;
     };
   }, [tenantId]);
 
@@ -510,6 +515,31 @@ export function MeetingTemplateManagerDialog({
       variable as AllowedTemplateVariable,
     );
     return friendly ? t(friendly) : variable;
+  }
+
+  async function changeSeriesDefault(
+    series: MeetingSeriesTemplateDefault,
+    templateId?: string,
+  ) {
+    if (seriesDefaultInFlightRef.current) return;
+    seriesDefaultInFlightRef.current = true;
+    setPrefsError(null);
+    try {
+      const calendarSeriesId = series.calendar_series_id;
+      if (templateId === undefined) {
+        await deleteSeriesDefault.mutateAsync(calendarSeriesId);
+      } else {
+        await putSeriesDefault.mutateAsync({
+          calendarSeriesId,
+          body: { template_id: templateId, length_mode: series.length_mode },
+        });
+      }
+    } catch (error) {
+      if (mountedRef.current)
+        setPrefsError(formatMeetingWorkspaceError(error, t));
+    } finally {
+      seriesDefaultInFlightRef.current = false;
+    }
   }
 
   const hasSelfProfile = Boolean(prefs?.self_speaker_profile?.display_name);
@@ -1129,22 +1159,10 @@ export function MeetingTemplateManagerDialog({
                       <div className="flex flex-wrap items-center gap-2">
                         <Select
                           aria-label={t(m.prefDefaultTemplateLabel)}
-                          onValueChange={(nextTemplateId) => {
-                            setPrefsError(null);
-                            void putSeriesDefault
-                              .mutateAsync({
-                                calendarSeriesId: series.calendar_series_id,
-                                body: {
-                                  template_id: nextTemplateId,
-                                  length_mode: series.length_mode,
-                                },
-                              })
-                              .catch((error: unknown) => {
-                                setPrefsError(
-                                  formatMeetingWorkspaceError(error, t),
-                                );
-                              });
-                          }}
+                          disabled={seriesPending}
+                          onValueChange={(templateId) =>
+                            void changeSeriesDefault(series, templateId)
+                          }
                           value={series.template_id}
                           variant="pill"
                         >
@@ -1156,17 +1174,8 @@ export function MeetingTemplateManagerDialog({
                         </Select>
                         <Button
                           data-voice-risk="never"
-                          disabled={deleteSeriesDefault.isPending}
-                          onClick={() => {
-                            setPrefsError(null);
-                            void deleteSeriesDefault
-                              .mutateAsync(series.calendar_series_id)
-                              .catch((error: unknown) => {
-                                setPrefsError(
-                                  formatMeetingWorkspaceError(error, t),
-                                );
-                              });
-                          }}
+                          disabled={seriesPending}
+                          onClick={() => void changeSeriesDefault(series)}
                           size="compact"
                           tone="ghost"
                           type="button"

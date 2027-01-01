@@ -355,6 +355,7 @@ func startByokPathProxyWithAirlock(
 				return
 			}
 		}
+		cleanReq = privacy.DetachServerProxyRequestBody(cleanReq)
 		proxy.ServeHTTP(w, cleanReq)
 	})
 

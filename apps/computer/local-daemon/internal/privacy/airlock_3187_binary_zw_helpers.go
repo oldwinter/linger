@@ -127,9 +127,12 @@ func isHighEntropyCandidate3187(input string, start, end int, minLen int, minEnt
 	if strings.Count(token, ".") >= 2 {
 		return false
 	}
+	if strings.IndexByte(token, '_') >= 0 && token[0] >= 'a' && token[0] <= 'z' && isSafeSnakeCaseCodeIdentifier3305(token) {
+		return false
+	}
 	if isUUIDShape(token) || isGitSHAShape(token) || isHexDigestToken(token) ||
 		isUpperSnakeCaseIdentifier(token) || isCamelCaseCodeIdentifier(token) ||
-		isSafeSnakeCaseCodeIdentifier3305(token) {
+		isSafeSnakeCaseCodeIdentifier3305(token) || isBenignDottedCodeIdent3502(token) {
 		return false
 	}
 	if isBenignURLOrPathComponent(input, start, end, token) {
@@ -214,79 +217,8 @@ func isKnownBenignFileExt(word string) bool {
 	}
 }
 
-func isBenignPathSegmentToken(seg string) bool {
-	if seg == "" {
-		return true
-	}
-	if isOrdinaryProseWord(seg) || isUUIDShape(seg) || isGitSHAShape(seg) || isHexDigestToken(seg) ||
-		isBenignModelPathSegment(seg) || isDatedProtocolTag(seg) || isLowercaseBenignPathSlug(seg) {
-		return true
-	}
-	if allASCIIBase10(seg) && len(seg) <= 10 {
-		return true
-	}
-	if len(seg) < 16 {
-		var hasUpper, hasLower, hasDigit bool
-		for i := 0; i < len(seg); i++ {
-			c := seg[i]
-			switch {
-			case c >= 'A' && c <= 'Z':
-				hasUpper = true
-			case c >= 'a' && c <= 'z':
-				hasLower = true
-			case c >= '0' && c <= '9':
-				hasDigit = true
-			case c == '-' || c == '_' || c == '.':
-			default:
-				return false
-			}
-		}
-		if !(hasUpper && hasLower && hasDigit) {
-			return true
-		}
-	}
-	return false
-}
-
 func isBenignSlashPath(input string, start, end int, raw string) bool {
-	if strings.ContainsAny(raw, "+=") {
-		return false
-	}
-	wStart := start
-	for wStart > 0 && !isASCIIWhitespace(input[wStart-1]) {
-		wStart--
-	}
-	wEnd := end
-	for wEnd < len(input) && !isASCIIWhitespace(input[wEnd]) {
-		wEnd++
-	}
-	word := strings.Trim(input[wStart:wEnd], `"'<>()[],;`)
-	if word == "" {
-		return false
-	}
-	segs := strings.Split(strings.Trim(raw, "/"), "/")
-	if len(segs) < 2 {
-		return false
-	}
-	for _, seg := range segs {
-		if !isBenignPathSegmentToken(seg) {
-			return false
-		}
-	}
-	if strings.Contains(word, "://") {
-		if start >= 3 && input[start-3:start] == "://" && !strings.ContainsRune(segs[0], '.') {
-			return false
-		}
-		return true
-	}
-	if strings.HasPrefix(word, "/") || strings.HasPrefix(word, "./") ||
-		strings.HasPrefix(word, "../") || strings.HasPrefix(word, "~/") {
-		return true
-	}
-	if isKnownBenignFileExt(word) {
-		return true
-	}
-	return slashIdxHasDomainPrefix(word)
+	return isBenignSlashPath3502(input, start, end, raw)
 }
 
 func slashIdxHasDomainPrefix(word string) bool {
@@ -295,19 +227,7 @@ func slashIdxHasDomainPrefix(word string) bool {
 }
 
 func looksLikeBenignSlashToken(tok string) bool {
-	if isCanonicalCleanMediaType(tok) || isMediaTypeShape(tok) {
-		return true
-	}
-	parts := strings.Split(strings.Trim(tok, "/"), "/")
-	if len(parts) < 2 {
-		return false
-	}
-	for _, p := range parts {
-		if !isBenignPathSegmentToken(p) {
-			return false
-		}
-	}
-	return true
+	return looksLikeBenignSlashToken3502(tok)
 }
 
 func hasBinaryFileMagic(b []byte) bool {
@@ -428,8 +348,10 @@ func isStrictOpaqueBinaryBase64(tok string, decoded []byte) bool {
 		return false
 	}
 	hasMagic := hasBinaryFileMagic(decoded)
+	hasExplicitCtrl := hasExplicitControlHeavyBinary3265(decoded)
 	if isOrdinaryProseWord(compact) || isUUIDShape(compact) || isGitSHAShape(compact) ||
 		(!hasMagic && (isHexDigestToken(compact) || isPureHexString(compact) || isCamelCaseCodeIdentifier(compact))) ||
+		(!hasMagic && !hasExplicitCtrl && (isHyphenatedTitleCaseHeaderName3445(compact) || isBenignPlusGluedToken3445(compact) || isBenignLowerKebabBEMSlug3502(compact) || isBenignCLIFlagToken3366(compact))) ||
 		isBenignModelPathSegment(compact) || isDatedProtocolTag(compact) {
 		return false
 	}
@@ -439,13 +361,20 @@ func isStrictOpaqueBinaryBase64(tok string, decoded []byte) bool {
 	if len(compact) <= 64 && isKnownProviderIDPrefixToken(compact) && !hasMagic {
 		return hasProviderIDExplicitBinarySuffix3290(compact)
 	}
-	if strings.ContainsRune(compact, '/') && !hasMagic && looksLikeBenignSlashToken(compact) {
+	if isAllUpperMultiSegExplicitBinary3445(compact) {
+		return true
+	}
+	if strings.ContainsRune(compact, '/') && !hasMagic && !hasExplicitCtrl && looksLikeBenignSlashToken(compact) {
 		return false
 	}
 	if hasMagic {
 		return true
 	}
-	if len(decoded) >= minBinaryBase64AutoBlockBytes && !isLowercaseBenignPathSlug(compact) && !isUpperSnakeCaseIdentifier(compact) {
+	if hasExplicitCtrl && (!isUpperSnakeCaseIdentifier(compact) || hasUpperSnakeExplicitBinary3338(decoded)) {
+		return true
+	}
+	if len(decoded) >= minBinaryBase64AutoBlockBytes && !isLowercaseBenignPathSlug(compact) &&
+		(!isUpperSnakeCaseIdentifier(compact) || hasUpperSnakeExplicitBinary3338(decoded)) {
 		return true
 	}
 	hasNulOrBadUTF8 := bytes.IndexByte(decoded, 0) >= 0 || !utf8.Valid(decoded)
@@ -462,16 +391,7 @@ func isStrictOpaqueBinaryBase64(tok string, decoded []byte) bool {
 }
 
 func isUpperSnakeCaseIdentifier(s string) bool {
-	if len(s) > 128 || strings.IndexByte(s, '_') < 0 {
-		return false
-	}
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if !((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_') {
-			return false
-		}
-	}
-	return true
+	return isUpperSnakeCaseIdentifier3366(s)
 }
 
 func inspectDecodedBase64Bytes(tok string, decoded []byte, depth int, trusted opaqueTokenChecker, slots *[]textSlot) {
@@ -537,6 +457,7 @@ func inspectDecodedBase64Bytes(tok string, decoded []byte, depth int, trusted op
 			appendEmbeddedBase64InspectionSlots(run, depth+1, nestedTrusted, slots)
 		}
 	}
+	appendStrippedPrintableBase64Slot3378(decoded, depth, slots)
 }
 
 func hasZeroWidthFormatRune(s string) bool {
@@ -604,46 +525,59 @@ func (d *HybridDetector) detectZeroWidthStripped(
 	return mapped
 }
 
-func hasConsecutiveDigits(s string, minRun int) bool {
-	run := 0
-	for i := 0; i < len(s); i++ {
-		if s[i] >= '0' && s[i] <= '9' {
-			run++
-			if run >= minRun {
-				return true
-			}
-			continue
-		}
-		run = 0
-	}
-	return false
-}
-
 func hasCreditCardDigitRun(s string) bool {
+	if len(s) >= simdDigitCountMinBytes3338 && !hasAtLeastASCIIDigitsSIMD3338(s, 13) {
+		return false
+	}
 	digits := 0
-	for i := 0; i < len(s); i++ {
+	n := len(s)
+	for i := 0; i < n; {
 		c := s[i]
 		if c >= '0' && c <= '9' {
-			digits++
+			start := i
+			for i < n && s[i] >= '0' && s[i] <= '9' {
+				i++
+			}
+			runLen := i - start
+			if runLen > 19 {
+				digits = 0
+				continue
+			}
+			digits += runLen
 			if digits >= 13 {
 				return true
 			}
 			continue
 		}
 		if c == ' ' || c == '-' {
+			i++
 			continue
 		}
 		digits = 0
+		i++
 	}
 	return false
 }
 
 func hasPhoneDigitRun(s string) bool {
+	if len(s) >= simdDigitCountMinBytes3338 && !hasAtLeastASCIIDigitsSIMD3338(s, 10) {
+		return false
+	}
 	digits := 0
-	for i := 0; i < len(s); i++ {
+	n := len(s)
+	for i := 0; i < n; {
 		c := s[i]
 		if c >= '0' && c <= '9' {
-			digits++
+			start := i
+			for i < n && s[i] >= '0' && s[i] <= '9' {
+				i++
+			}
+			runLen := i - start
+			if runLen > 15 {
+				digits = 0
+				continue
+			}
+			digits += runLen
 			if digits >= 10 {
 				return true
 			}
@@ -651,10 +585,10 @@ func hasPhoneDigitRun(s string) bool {
 		}
 		switch c {
 		case '+', '(', ')', '.', '-', ' ', '\t', '\n', '\r', '\f':
-			continue
 		default:
 			digits = 0
 		}
+		i++
 	}
 	return false
 }

@@ -740,6 +740,817 @@ describe("point-chat-card.html composer, chat stage, privacy badges, safe Markdo
     expect(button.closest("[hidden]")).toBeTruthy();
   });
 
+  it("deduplicates rapid recapture/discard double-clicks and cross-clicks before busy arrives and recovers cleanly", async () => {
+    let update!: (state: object) => void;
+    const deferred = () => {
+      let resolve!: () => void;
+      let reject!: (error: Error) => void;
+      const promise = new Promise<void>((res, rej) => {
+        resolve = res;
+        reject = rej;
+      });
+      return { promise, resolve, reject };
+    };
+    const recaptureQueue: ReturnType<typeof deferred>[] = [];
+    const discardQueue: ReturnType<typeof deferred>[] = [];
+    const repointQueue: ReturnType<typeof deferred>[] = [];
+    const recaptureRegion = vi.fn(() => {
+      const next = deferred();
+      recaptureQueue.push(next);
+      return next.promise;
+    });
+    const discardRecapture = vi.fn(() => {
+      const next = deferred();
+      discardQueue.push(next);
+      return next.promise;
+    });
+    const repoint = vi.fn(() => {
+      const next = deferred();
+      repointQueue.push(next);
+      return next.promise;
+    });
+    Object.defineProperty(window, "lingerPointChatCard", {
+      configurable: true,
+      value: {
+        regionLabels,
+        recaptureRegion,
+        discardRecapture,
+        repoint,
+        onState: (cb: typeof update) => {
+          update = cb;
+        },
+        onLanguageChanged: () => () => undefined,
+      },
+    });
+    mountShellHtml(rawCard);
+
+    const previewSection = document.getElementById("region-preview")!;
+    const recaptureBtn =
+      document.querySelector<HTMLButtonElement>("#region-recapture")!;
+    const discardBtn =
+      document.querySelector<HTMLButtonElement>("#region-discard")!;
+    const guardBanner = document.getElementById("guard-banner")!;
+    const beforeDataUrl = "data:image/png;base64,QQ==";
+    const screenshotDataUrl = "data:image/png;base64,Qg==";
+    const readyState = {
+      stage: "composer",
+      connected: true,
+      signedIn: true,
+      pendingTurnCapture: true,
+      capture: { captureId: "cap-1", mode: "region", screenshotDataUrl },
+      regionPreview: { busy: false, beforeDataUrl },
+    };
+    update(readyState);
+
+    // Rapid double-click and cross-click on #region-recapture before main pushes busy: true.
+    recaptureBtn.click();
+    recaptureBtn.click();
+    discardBtn.click();
+    expect(recaptureRegion).toHaveBeenCalledTimes(1);
+    expect(discardRecapture).not.toHaveBeenCalled();
+    expect(recaptureBtn.disabled).toBe(true);
+    expect(discardBtn.disabled).toBe(true);
+    expect(previewSection.getAttribute("aria-busy")).toBe("true");
+
+    // Unrelated streaming update with busy: false while IPC is still in flight must not unlock early.
+    update({ messages: [], regionPreview: { busy: false, beforeDataUrl } });
+    recaptureBtn.click();
+    expect(recaptureRegion).toHaveBeenCalledTimes(1);
+    expect(recaptureBtn.disabled).toBe(true);
+
+    // Resolving without ever receiving busy: true unlocks cleanly.
+    recaptureQueue.shift()!.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(recaptureBtn.disabled).toBe(false);
+    expect(discardBtn.disabled).toBe(false);
+    expect(previewSection.getAttribute("aria-busy")).toBe("false");
+
+    // Rapid double-click and cross-click on #region-discard before busy arrives.
+    discardBtn.click();
+    discardBtn.click();
+    recaptureBtn.click();
+    expect(discardRecapture).toHaveBeenCalledTimes(1);
+    expect(recaptureRegion).toHaveBeenCalledTimes(1);
+    expect(discardBtn.disabled).toBe(true);
+    expect(recaptureBtn.disabled).toBe(true);
+
+    // Rejection surfaces the error banner and unlocks cleanly.
+    discardQueue.shift()!.reject(new Error("ipc_failed"));
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(discardBtn.disabled).toBe(false);
+    expect(recaptureBtn.disabled).toBe(false);
+    expect(guardBanner.hidden).toBe(false);
+
+    // Synchronous throw releases the lock immediately.
+    recaptureRegion.mockImplementationOnce(() => {
+      throw new Error("sync_ipc_throw");
+    });
+    recaptureBtn.click();
+    expect(recaptureRegion).toHaveBeenCalledTimes(2);
+    expect(recaptureBtn.disabled).toBe(false);
+    expect(discardBtn.disabled).toBe(false);
+
+    // Busy true -> false cycle unlocks even before an orphaned promise settles,
+    // and the stale promise settling later cannot clear a subsequent lock.
+    recaptureBtn.click();
+    expect(recaptureRegion).toHaveBeenCalledTimes(3);
+    const stalePending = recaptureQueue.shift()!;
+    update({ regionPreview: { busy: true, beforeDataUrl } });
+    update({ regionPreview: { busy: false, beforeDataUrl } });
+    expect(recaptureBtn.disabled).toBe(false);
+
+    discardBtn.click();
+    expect(discardRecapture).toHaveBeenCalledTimes(2);
+    expect(discardBtn.disabled).toBe(true);
+    stalePending.reject(new Error("stale_failure"));
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(discardBtn.disabled).toBe(true);
+
+    // Card reset / hide / reopen clears the lock cleanly.
+    update({ stage: "idle", regionPreview: null });
+    update({
+      ...readyState,
+      capture: { captureId: "cap-2", mode: "region", screenshotDataUrl },
+      regionPreview: { busy: false, error: "displayChanged" },
+    });
+    expect(recaptureBtn.disabled).toBe(false);
+    recaptureBtn.click();
+    recaptureBtn.click();
+    expect(repoint).toHaveBeenCalledTimes(1);
+    expect(recaptureBtn.disabled).toBe(true);
+
+    // pagehide itself releases the lock without changing captureId or pushing state.
+    window.dispatchEvent(new Event("pagehide"));
+    expect(recaptureBtn.disabled).toBe(false);
+    expect(
+      document.querySelector<HTMLButtonElement>("#btn-repoint")!.disabled,
+    ).toBe(false);
+    recaptureBtn.click();
+    expect(repoint).toHaveBeenCalledTimes(2);
+    discardQueue.shift()?.resolve();
+    repointQueue.shift()?.resolve();
+    repointQueue.shift()?.resolve();
+  });
+
+  it("refreshes quick-action submit buttons across region lock lifecycle, guards busy-first session handoff, and shares repoint lock across controls", async () => {
+    let update!: (state: object) => void;
+    const deferred = () => {
+      let resolve!: () => void;
+      let reject!: (error: Error) => void;
+      const promise = new Promise<void>((res, rej) => {
+        resolve = res;
+        reject = rej;
+      });
+      return { promise, resolve, reject };
+    };
+    const recaptureQueue: ReturnType<typeof deferred>[] = [];
+    const discardQueue: ReturnType<typeof deferred>[] = [];
+    const repointQueue: ReturnType<typeof deferred>[] = [];
+    const recaptureRegion = vi.fn(() => {
+      const next = deferred();
+      recaptureQueue.push(next);
+      return next.promise;
+    });
+    const discardRecapture = vi.fn(() => {
+      const next = deferred();
+      discardQueue.push(next);
+      return next.promise;
+    });
+    const repoint = vi.fn(() => {
+      const next = deferred();
+      repointQueue.push(next);
+      return next.promise;
+    });
+    const submit = vi.fn(async () => ({ ok: true as const }));
+
+    Object.defineProperty(window, "lingerPointChatCard", {
+      configurable: true,
+      value: {
+        regionLabels,
+        recaptureRegion,
+        discardRecapture,
+        repoint,
+        submit,
+        onState: (cb: typeof update) => {
+          update = cb;
+        },
+        onLanguageChanged: () => () => undefined,
+      },
+    });
+    mountShellHtml(rawCard);
+
+    const recaptureBtn =
+      document.querySelector<HTMLButtonElement>("#region-recapture")!;
+    const discardBtn =
+      document.querySelector<HTMLButtonElement>("#region-discard")!;
+    const repointBtn =
+      document.querySelector<HTMLButtonElement>("#btn-repoint")!;
+    const sendBtn = document.querySelector<HTMLButtonElement>("#btn-send")!;
+    const promptInput =
+      document.querySelector<HTMLTextAreaElement>("#prompt-input")!;
+    const guardBanner = document.getElementById("guard-banner")!;
+    const beforeDataUrl = "data:image/png;base64,QQ==";
+    const screenshotDataUrl = "data:image/png;base64,Qg==";
+    const quickActionIds = ["explain", "summarize", "translate", "fix"];
+    const getSubmitQuickActions = () =>
+      quickActionIds.map(
+        (id) =>
+          document.querySelector<HTMLButtonElement>(
+            `.quick-chip[data-action-id="${id}"]`,
+          )!,
+      );
+    const readyComposerState = {
+      stage: "composer",
+      connected: true,
+      signedIn: true,
+      pendingTurnCapture: true,
+      includeScreenshot: true,
+      agents: [
+        {
+          actorId: "agent-vision",
+          displayName: "Another Me",
+          isAnotherMe: true,
+          modelLabel: "Vision",
+          isLocal: true,
+          supportsVision: true,
+          blockedByAirgap: false,
+        },
+      ],
+      selectedAgentActorId: "agent-vision",
+      capture: {
+        captureId: "cap-qa-1",
+        mode: "region",
+        screenshotDataUrl,
+        text: "Sample capture",
+      },
+      regionPreview: { busy: false, beforeDataUrl },
+      quickActions: [
+        ...quickActionIds.map((id) => ({
+          id,
+          kind: "prompt",
+          label: "",
+          icon: "sparkles",
+          enabled: true,
+          builtIn: true,
+          submitMode: "send",
+        })),
+        {
+          id: "fill_custom",
+          kind: "prompt",
+          label: "Insert note",
+          icon: "sparkles",
+          enabled: true,
+          prompt: "Check this",
+          submitMode: "fill",
+        },
+      ],
+    };
+
+    update(readyComposerState);
+    promptInput.value = "Draft question";
+    promptInput.dispatchEvent(new Event("input", { bubbles: true }));
+
+    // Before lock: all 4 quick-action submit buttons and Send are enabled.
+    expect(getSubmitQuickActions().map((b) => b.disabled)).toEqual([
+      false,
+      false,
+      false,
+      false,
+    ]);
+    expect(
+      document.querySelector<HTMLButtonElement>(
+        '.quick-chip[data-action-id="fill_custom"]',
+      )!.disabled,
+    ).toBe(false);
+    expect(sendBtn.disabled).toBe(false);
+
+    // Recapture lock: immediately disables quick-action submit buttons while keeping fill enabled.
+    recaptureBtn.click();
+    expect(recaptureRegion).toHaveBeenCalledTimes(1);
+    expect(getSubmitQuickActions().map((b) => b.disabled)).toEqual([
+      true,
+      true,
+      true,
+      true,
+    ]);
+    expect(
+      document.querySelector<HTMLButtonElement>(
+        '.quick-chip[data-action-id="fill_custom"]',
+      )!.disabled,
+    ).toBe(false);
+    expect(sendBtn.disabled).toBe(true);
+
+    // Same-session busy: false state push while IPC is still unsettled keeps quick actions disabled.
+    update({
+      regionPreview: { busy: false, error: "permissionDenied", beforeDataUrl },
+    });
+    expect(getSubmitQuickActions().map((b) => b.disabled)).toEqual([
+      true,
+      true,
+      true,
+      true,
+    ]);
+
+    // Settling the recapture promise re-enables all 4 quick-action submit buttons without another state push.
+    recaptureQueue.shift()!.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(recaptureBtn.disabled).toBe(false);
+    expect(sendBtn.disabled).toBe(false);
+    expect(getSubmitQuickActions().map((b) => b.disabled)).toEqual([
+      false,
+      false,
+      false,
+      false,
+    ]);
+
+    getSubmitQuickActions()[0]!.click();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(submit).toHaveBeenCalledTimes(1);
+
+    // Repeat the same mid-flight busy: false verification starting from #region-discard.
+    update(readyComposerState);
+    expect(getSubmitQuickActions().map((b) => b.disabled)).toEqual([
+      false,
+      false,
+      false,
+      false,
+    ]);
+    discardBtn.click();
+    expect(discardRecapture).toHaveBeenCalledTimes(1);
+    expect(getSubmitQuickActions().map((b) => b.disabled)).toEqual([
+      true,
+      true,
+      true,
+      true,
+    ]);
+    update({ regionPreview: { busy: false, beforeDataUrl } });
+    expect(getSubmitQuickActions().map((b) => b.disabled)).toEqual([
+      true,
+      true,
+      true,
+      true,
+    ]);
+    discardQueue.shift()!.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(getSubmitQuickActions().map((b) => b.disabled)).toEqual([
+      false,
+      false,
+      false,
+      false,
+    ]);
+    getSubmitQuickActions()[1]!.click();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(submit).toHaveBeenCalledTimes(2);
+
+    // Synchronous throw during recapture releases lock and keeps quick actions enabled.
+    update(readyComposerState);
+    recaptureRegion.mockImplementationOnce(() => {
+      throw new Error("sync_recapture_throw");
+    });
+    recaptureBtn.click();
+    expect(recaptureBtn.disabled).toBe(false);
+    expect(sendBtn.disabled).toBe(false);
+    expect(getSubmitQuickActions().map((b) => b.disabled)).toEqual([
+      false,
+      false,
+      false,
+      false,
+    ]);
+
+    // Session handoff whose first frame already has busy: true must supersede prior-session rejection.
+    update(readyComposerState);
+    recaptureBtn.click();
+    const priorSessionPending = recaptureQueue.shift()!;
+    update({
+      ...readyComposerState,
+      capture: {
+        captureId: "cap-qa-2",
+        mode: "region",
+        screenshotDataUrl,
+        text: "Next session",
+      },
+      regionPreview: { busy: true, beforeDataUrl },
+    });
+    priorSessionPending.reject(new Error("stale_session_failure"));
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(guardBanner.hidden).toBe(true);
+    expect(recaptureBtn.disabled).toBe(true);
+    expect(getSubmitQuickActions().map((b) => b.disabled)).toEqual([
+      true,
+      true,
+      true,
+      true,
+    ]);
+    update({ regionPreview: { busy: false, beforeDataUrl } });
+    expect(recaptureBtn.disabled).toBe(false);
+    expect(getSubmitQuickActions().map((b) => b.disabled)).toEqual([
+      false,
+      false,
+      false,
+      false,
+    ]);
+
+    // Shared repoint lock across #region-recapture (displayChanged), #btn-repoint, and Cmd/Ctrl+Shift+P.
+    const chatDisplayChanged = {
+      ...readyComposerState,
+      stage: "chat",
+      sideChatId: "sc-repoint-1",
+      regionPreview: { busy: false, error: "displayChanged" },
+    };
+    update(chatDisplayChanged);
+
+    // #region-recapture then #btn-repoint -> strictly 1 repoint call.
+    recaptureBtn.click();
+    repointBtn.click();
+    expect(repoint).toHaveBeenCalledTimes(1);
+    expect(recaptureBtn.disabled).toBe(true);
+    expect(repointBtn.disabled).toBe(true);
+    repointQueue.shift()!.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(recaptureBtn.disabled).toBe(false);
+    expect(repointBtn.disabled).toBe(false);
+
+    // Reverse order: #btn-repoint then #region-recapture -> strictly 1 repoint call.
+    repointBtn.click();
+    recaptureBtn.click();
+    expect(repoint).toHaveBeenCalledTimes(2);
+    expect(recaptureBtn.disabled).toBe(true);
+    expect(repointBtn.disabled).toBe(true);
+    repointQueue.shift()!.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(repointBtn.disabled).toBe(false);
+
+    // Shortcut race: #region-recapture then Cmd+Shift+P -> strictly 1 repoint call.
+    recaptureBtn.click();
+    document.dispatchEvent(
+      new KeyboardEvent("keydown", {
+        key: "p",
+        metaKey: true,
+        shiftKey: true,
+        bubbles: true,
+      }),
+    );
+    expect(repoint).toHaveBeenCalledTimes(3);
+    repointQueue.shift()!.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // Shortcut race: #btn-repoint then Ctrl+Shift+P and overflow menu repoint -> strictly 1 repoint call.
+    repointBtn.click();
+    document.dispatchEvent(
+      new KeyboardEvent("keydown", {
+        key: "p",
+        ctrlKey: true,
+        shiftKey: true,
+        bubbles: true,
+      }),
+    );
+    document.getElementById("btn-more")!.click();
+    const moreRepointItem = document.querySelector<HTMLButtonElement>(
+      '#more-popover [role="menuitem"]',
+    )!;
+    expect(moreRepointItem.disabled).toBe(true);
+    moreRepointItem.click();
+    expect(repoint).toHaveBeenCalledTimes(4);
+    repointQueue.shift()!.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(
+      document.querySelector<HTMLButtonElement>(
+        '#more-popover [role="menuitem"]',
+      )!.disabled,
+    ).toBe(false);
+    document.getElementById("btn-more")!.click();
+
+    // Standalone repoint with regionPreview: null -> double-click + shortcut fire strictly 1 call and recover on resolve/reject.
+    update({
+      ...chatDisplayChanged,
+      capture: {
+        captureId: "cap-standalone",
+        mode: "element",
+        text: "Button",
+      },
+      regionPreview: null,
+    });
+    expect(repointBtn.disabled).toBe(false);
+    repointBtn.click();
+    repointBtn.click();
+    document.dispatchEvent(
+      new KeyboardEvent("keydown", {
+        key: "p",
+        metaKey: true,
+        shiftKey: true,
+        bubbles: true,
+      }),
+    );
+    expect(repoint).toHaveBeenCalledTimes(5);
+    expect(repointBtn.disabled).toBe(true);
+
+    // Same-session update with regionPreview: null must not prematurely unlock standalone repoint.
+    update({ messages: [], regionPreview: null });
+    repointBtn.click();
+    expect(repoint).toHaveBeenCalledTimes(5);
+    expect(repointBtn.disabled).toBe(true);
+
+    repointQueue.shift()!.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(repointBtn.disabled).toBe(false);
+
+    // Standalone repoint rejection also unlocks cleanly and shows error banner.
+    repointBtn.click();
+    expect(repoint).toHaveBeenCalledTimes(6);
+    expect(repointBtn.disabled).toBe(true);
+    repointQueue.shift()!.reject(new Error("repoint_failed"));
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(repointBtn.disabled).toBe(false);
+    expect(guardBanner.hidden).toBe(false);
+  });
+
+  it("synchronously disables region, repoint, send, quick-action submit, and overflow repoint controls while submit is pending", async () => {
+    let update!: (state: object) => void;
+    const submitQueue: {
+      resolve: (value: { ok: boolean; error?: string }) => void;
+    }[] = [];
+    const submit = vi.fn(
+      () =>
+        new Promise<{ ok: boolean; error?: string }>((resolve) => {
+          submitQueue.push({ resolve });
+        }),
+    );
+    const recaptureRegion = vi.fn();
+    const discardRecapture = vi.fn();
+    const repoint = vi.fn();
+
+    Object.defineProperty(window, "lingerPointChatCard", {
+      configurable: true,
+      value: {
+        regionLabels,
+        recaptureRegion,
+        discardRecapture,
+        repoint,
+        submit,
+        onState: (cb: typeof update) => {
+          update = cb;
+        },
+        onLanguageChanged: () => () => undefined,
+      },
+    });
+    mountShellHtml(rawCard);
+
+    const previewSection = document.getElementById("region-preview")!;
+    const recaptureBtn =
+      document.querySelector<HTMLButtonElement>("#region-recapture")!;
+    const discardBtn =
+      document.querySelector<HTMLButtonElement>("#region-discard")!;
+    const repointBtn =
+      document.querySelector<HTMLButtonElement>("#btn-repoint")!;
+    const sendBtn = document.querySelector<HTMLButtonElement>("#btn-send")!;
+    const promptInput =
+      document.querySelector<HTMLTextAreaElement>("#prompt-input")!;
+    const beforeDataUrl = "data:image/png;base64,QQ==";
+    const screenshotDataUrl = "data:image/png;base64,Qg==";
+    const submitActionIds = ["explain", "summarize", "translate", "fix"];
+    const getSubmitQuickActions = () =>
+      submitActionIds.map(
+        (id) =>
+          document.querySelector<HTMLButtonElement>(
+            `.quick-chip[data-action-id="${id}"]`,
+          )!,
+      );
+    const baseState = {
+      stage: "composer",
+      connected: true,
+      signedIn: true,
+      pendingTurnCapture: true,
+      includeScreenshot: true,
+      agents: [
+        {
+          actorId: "agent-vision",
+          displayName: "Another Me",
+          isAnotherMe: true,
+          modelLabel: "Vision",
+          isLocal: true,
+          supportsVision: true,
+          blockedByAirgap: false,
+        },
+      ],
+      selectedAgentActorId: "agent-vision",
+      capture: {
+        captureId: "cap-sub-1",
+        mode: "region",
+        screenshotDataUrl,
+        text: "Selected region text",
+      },
+      regionPreview: { busy: false, beforeDataUrl },
+      quickActions: [
+        ...submitActionIds.map((id) => ({
+          id,
+          kind: "prompt",
+          label: "",
+          icon: "sparkles",
+          enabled: true,
+          builtIn: true,
+          submitMode: "send",
+        })),
+        {
+          id: "fill_custom",
+          kind: "prompt",
+          label: "Insert note",
+          icon: "sparkles",
+          enabled: true,
+          prompt: "Check this",
+          submitMode: "fill",
+        },
+        {
+          id: "copy_capture",
+          kind: "local_copy",
+          label: "",
+          icon: "copy",
+          enabled: true,
+          builtIn: true,
+        },
+        {
+          id: "save_note",
+          kind: "local_note",
+          label: "",
+          icon: "note",
+          enabled: true,
+          builtIn: true,
+        },
+      ],
+    };
+
+    // Composer stage with active region preview: clicking Send immediately disables
+    // region, repoint, send, quick-action submit, and overflow repoint before any state push.
+    update(baseState);
+    promptInput.value = "Check layout";
+    promptInput.dispatchEvent(new Event("input", { bubbles: true }));
+    sendBtn.click();
+    expect(submit).toHaveBeenCalledTimes(1);
+    expect(repointBtn.disabled).toBe(true);
+    expect(recaptureBtn.disabled).toBe(true);
+    expect(discardBtn.disabled).toBe(true);
+    expect(sendBtn.disabled).toBe(true);
+    expect(previewSection.getAttribute("aria-busy")).toBe("true");
+    expect(getSubmitQuickActions().map((b) => b.disabled)).toEqual([
+      true,
+      true,
+      true,
+      true,
+    ]);
+    // Fill, local copy, and save-note still follow their own rules.
+    expect(
+      document.querySelector<HTMLButtonElement>(
+        '.quick-chip[data-action-id="fill_custom"]',
+      )!.disabled,
+    ).toBe(false);
+    expect(
+      document.querySelector<HTMLButtonElement>(
+        '.quick-chip[data-action-id="copy_capture"]',
+      )!.disabled,
+    ).toBe(false);
+    expect(
+      document.querySelector<HTMLButtonElement>(
+        '.quick-chip[data-action-id="save_note"]',
+      )!.disabled,
+    ).toBe(false);
+    document.getElementById("btn-composer-more")!.click();
+    const composerMoreRepoint = document.querySelector<HTMLButtonElement>(
+      '#more-popover [role="menuitem"]',
+    )!;
+    expect(composerMoreRepoint.disabled).toBe(true);
+    composerMoreRepoint.click();
+    document.dispatchEvent(
+      new KeyboardEvent("keydown", {
+        key: "p",
+        metaKey: true,
+        shiftKey: true,
+        bubbles: true,
+      }),
+    );
+    expect(repoint).not.toHaveBeenCalled();
+
+    // Settling restores every disabled control cleanly.
+    submitQueue.shift()!.resolve({ ok: false, error: "Temporary failure" });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(repointBtn.disabled).toBe(false);
+    expect(recaptureBtn.disabled).toBe(false);
+    expect(discardBtn.disabled).toBe(false);
+    expect(sendBtn.disabled).toBe(false);
+    expect(previewSection.getAttribute("aria-busy")).toBe("false");
+    expect(getSubmitQuickActions().map((b) => b.disabled)).toEqual([
+      false,
+      false,
+      false,
+      false,
+    ]);
+    expect(
+      document.querySelector<HTMLButtonElement>(
+        '#more-popover [role="menuitem"]',
+      )!.disabled,
+    ).toBe(false);
+    document.getElementById("btn-composer-more")!.click();
+
+    // Chat stage with active region preview: clicking Send disables controls immediately.
+    update({
+      ...baseState,
+      stage: "chat",
+      sideChatId: "sc-sub-1",
+    });
+    promptInput.value = "Follow-up with preview";
+    promptInput.dispatchEvent(new Event("input", { bubbles: true }));
+    sendBtn.click();
+    expect(submit).toHaveBeenCalledTimes(2);
+    expect(repointBtn.disabled).toBe(true);
+    expect(recaptureBtn.disabled).toBe(true);
+    expect(discardBtn.disabled).toBe(true);
+    expect(sendBtn.disabled).toBe(true);
+    document.getElementById("btn-more")!.click();
+    expect(
+      document.querySelector<HTMLButtonElement>(
+        '#more-popover [role="menuitem"]',
+      )!.disabled,
+    ).toBe(true);
+    repointBtn.click();
+    recaptureBtn.click();
+    discardBtn.click();
+    expect(repoint).not.toHaveBeenCalled();
+    expect(recaptureRegion).not.toHaveBeenCalled();
+    expect(discardRecapture).not.toHaveBeenCalled();
+
+    submitQueue.shift()!.resolve({ ok: true });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(repointBtn.disabled).toBe(false);
+    expect(recaptureBtn.disabled).toBe(false);
+    expect(discardBtn.disabled).toBe(false);
+    expect(
+      document.querySelector<HTMLButtonElement>(
+        '#more-popover [role="menuitem"]',
+      )!.disabled,
+    ).toBe(false);
+    document.getElementById("btn-more")!.click();
+
+    // Chat stage with regionPreview: null: clicking Send disables #btn-repoint and overflow repoint immediately.
+    update({
+      ...baseState,
+      stage: "chat",
+      sideChatId: "sc-sub-2",
+      capture: {
+        captureId: "cap-sub-2",
+        mode: "element",
+        text: "Button",
+      },
+      regionPreview: null,
+    });
+    promptInput.value = "Follow-up without preview";
+    promptInput.dispatchEvent(new Event("input", { bubbles: true }));
+    sendBtn.click();
+    expect(submit).toHaveBeenCalledTimes(3);
+    expect(repointBtn.disabled).toBe(true);
+    expect(sendBtn.disabled).toBe(true);
+    document.getElementById("btn-more")!.click();
+    expect(
+      document.querySelector<HTMLButtonElement>(
+        '#more-popover [role="menuitem"]',
+      )!.disabled,
+    ).toBe(true);
+    repointBtn.click();
+    document.dispatchEvent(
+      new KeyboardEvent("keydown", {
+        key: "p",
+        ctrlKey: true,
+        shiftKey: true,
+        bubbles: true,
+      }),
+    );
+    expect(repoint).not.toHaveBeenCalled();
+
+    submitQueue.shift()!.resolve({ ok: false, error: "Retry" });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(repointBtn.disabled).toBe(false);
+    expect(sendBtn.disabled).toBe(false);
+    expect(
+      document.querySelector<HTMLButtonElement>(
+        '#more-popover [role="menuitem"]',
+      )!.disabled,
+    ).toBe(false);
+  });
+
   it("handles Stage 1 composer guards, Stage 2 safe Markdown + privacy badges, and 16kHz PCM16 WAV voice capture", async () => {
     let stateCb: ((next: unknown) => void) | undefined;
     const selectAgent = vi.fn();
@@ -1112,7 +1923,7 @@ describe("point-chat-card.html composer, chat stage, privacy badges, safe Markdo
     expect(cancelRun).toHaveBeenCalledOnce();
     expect(close).not.toHaveBeenCalled();
 
-    // P1-7: Cmd+O surfaces promote failure in the guard banner instead of discarding it silently.
+    // P1-7: Cmd+O surfaces sanitized promote failure in the guard banner instead of discarding it silently or leaking raw details.
     openInMain.mockResolvedValueOnce({
       ok: false,
       error: "Promote failed (503)",
@@ -1124,7 +1935,10 @@ describe("point-chat-card.html composer, chat stage, privacy badges, safe Markdo
     await Promise.resolve();
     expect(openInMain).toHaveBeenCalledOnce();
     expect(document.getElementById("guard-banner")?.hidden).toBe(false);
-    expect(document.getElementById("guard-banner")?.textContent).toContain(
+    expect(document.getElementById("guard-banner")?.textContent).toBe(
+      "Couldn't open conversation in LingerX.",
+    );
+    expect(document.getElementById("guard-banner")?.textContent).not.toContain(
       "Promote failed (503)",
     );
 
@@ -1483,7 +2297,7 @@ describe("point-chat-card.html composer, chat stage, privacy badges, safe Markdo
     });
     expect(banner.hidden).toBe(true);
 
-    // 2b. Session switch after explicit submit error clears stale localError.
+    // 2b. Session switch after explicit submit error clears stale localError (and sanitizes unmapped raw errors).
     submit.mockResolvedValueOnce({
       ok: false,
       error: "BACKEND_500_GATEWAY_TIMEOUT",
@@ -1492,7 +2306,8 @@ describe("point-chat-card.html composer, chat stage, privacy badges, safe Markdo
     await Promise.resolve();
     await Promise.resolve();
     expect(banner.hidden).toBe(false);
-    expect(banner.textContent).toContain("BACKEND_500_GATEWAY_TIMEOUT");
+    expect(banner.textContent).toBe("Couldn't send message. Try again.");
+    expect(banner.textContent).not.toContain("BACKEND_500_GATEWAY_TIMEOUT");
 
     stateCb?.({
       ...composerState,
@@ -1780,7 +2595,7 @@ describe("point-chat-card.html composer, chat stage, privacy badges, safe Markdo
     expect(runLocalAction).toHaveBeenCalledWith({ kind: "local_copy" });
     expect(document.getElementById("toast-pill")?.hidden).toBe(false);
 
-    // Zero-token local_note surfaces real error instead of faking success
+    // Zero-token local_note surfaces sanitized localized error instead of faking success or leaking raw strings.
     stateCb?.({ ...baseState, connected: true, airgapEnabled: false });
     runLocalAction.mockResolvedValueOnce({
       ok: false,
@@ -1795,7 +2610,10 @@ describe("point-chat-card.html composer, chat stage, privacy badges, safe Markdo
     await Promise.resolve();
     expect(runLocalAction).toHaveBeenCalledWith({ kind: "local_note" });
     expect(document.getElementById("guard-banner")?.hidden).toBe(false);
-    expect(document.getElementById("guard-banner")?.textContent).toContain(
+    expect(document.getElementById("guard-banner")?.textContent).toBe(
+      zhCN.pointChat.localActionFailed,
+    );
+    expect(document.getElementById("guard-banner")?.textContent).not.toContain(
       "Quick Note storage unavailable",
     );
 
@@ -2800,4 +3618,362 @@ describe("point-chat-card.html composer, chat stage, privacy badges, safe Markdo
       process.off("unhandledRejection", onUnhandled);
     }
   });
+
+  it.each(["en", "zh-CN"] as const)(
+    "#3544 (%s): sanitizes INTERNAL_ERROR, unmapped codes, and raw IPC/action errors while preserving known safe localized error codes",
+    async (language) => {
+      const SYNTHETIC_LEAK =
+        "ENOENT: no such file or directory, open '/var/folders/xx/synthetic-sandbox/daemon.sock' at connectLocalSocket (/app/internal/ipc.js:142:11)";
+      const LEAK_TOKENS = [
+        "/var/folders",
+        "daemon.sock",
+        "ENOENT",
+        "/app/internal/",
+        "connectLocalSocket",
+        "ipc.js:142",
+      ];
+      const expected =
+        language === "zh-CN"
+          ? {
+              submitFailed: zhCN.pointChat.submitFailed,
+              localActionFailed: zhCN.pointChat.localActionFailed,
+              openInMainFailed: zhCN.pointChat.openInMainFailed,
+              privacyExclusionBlockedBanner:
+                zhCN.pointChat.privacyExclusionBlockedBanner,
+              airgapBlockedBanner: zhCN.pointChat.airgapBlockedBanner,
+              draftTargetAgentUnavailable:
+                zhCN.pointChat.draftTargetAgentUnavailable,
+              localActionNoCapture: zhCN.pointChat.localActionNoCapture,
+              localActionCopyFailed: zhCN.pointChat.localActionCopyFailed,
+              localActionPrivacyBlocked:
+                zhCN.pointChat.localActionPrivacyBlocked,
+              localActionNoteUnavailable:
+                zhCN.pointChat.localActionNoteUnavailable,
+            }
+          : {
+              submitFailed: String(pointChatMessages.submitFailed.source),
+              localActionFailed: String(
+                pointChatMessages.localActionFailed.source,
+              ),
+              openInMainFailed: String(
+                pointChatMessages.openInMainFailed.source,
+              ),
+              privacyExclusionBlockedBanner: String(
+                pointChatMessages.privacyExclusionBlockedBanner.source,
+              ),
+              airgapBlockedBanner: String(
+                pointChatMessages.airgapBlockedBanner.source,
+              ),
+              draftTargetAgentUnavailable: String(
+                pointChatMessages.draftTargetAgentUnavailable.source,
+              ),
+              localActionNoCapture: String(
+                pointChatMessages.localActionNoCapture.source,
+              ),
+              localActionCopyFailed: String(
+                pointChatMessages.localActionCopyFailed.source,
+              ),
+              localActionPrivacyBlocked: String(
+                pointChatMessages.localActionPrivacyBlocked.source,
+              ),
+              localActionNoteUnavailable: String(
+                pointChatMessages.localActionNoteUnavailable.source,
+              ),
+            };
+
+      const submit = vi.fn<
+        (input: {
+          prompt: string;
+        }) => Promise<{ ok: boolean; code?: string; error?: unknown }>
+      >(async () => ({ ok: true }));
+      const runLocalAction = vi.fn<
+        (input: { kind: string }) => Promise<{
+          ok: boolean;
+          errorCode?: string;
+          error?: unknown;
+        }>
+      >(async () => ({ ok: true }));
+      const openInMain = vi.fn<
+        () => Promise<{ ok: boolean; code?: string; error?: unknown }>
+      >(async () => ({ ok: true }));
+
+      let stateCb: ((s: Record<string, unknown>) => void) | undefined;
+      const baseState: Record<string, unknown> = {
+        stage: "composer",
+        theme: "light",
+        platform: "darwin",
+        surface: "solid",
+        shadowInset: 0,
+        connected: true,
+        signedIn: true,
+        airgapEnabled: false,
+        accessibilityGranted: true,
+        screenRecordingGranted: true,
+        screenRecordingRelaunchRequired: false,
+        voiceAvailable: false,
+        compactMode: false,
+        pinned: true,
+        opacity: 1,
+        opaqueOnHover: true,
+        opacitySupported: true,
+        reasoningEffort: "low",
+        quickActions: [
+          {
+            id: "copy_capture",
+            kind: "local_copy",
+            label: "",
+            icon: "copy",
+            enabled: true,
+            builtIn: true,
+          },
+          {
+            id: "save_note",
+            kind: "local_note",
+            label: "",
+            icon: "note",
+            enabled: true,
+            builtIn: true,
+          },
+        ],
+        smartActionOrdering: false,
+        capture: {
+          captureId: "cap-3544",
+          capturedAt: "2026-12-31T00:00:00Z",
+          mode: "element",
+          bounds: { x: 0, y: 0, width: 200, height: 80 },
+          displayId: "d1",
+          displayBounds: { x: 0, y: 0, width: 1440, height: 900 },
+          appName: "Sandbox Editor",
+          windowTitle: "notes.md",
+          role: "AXTextArea",
+          label: "Document editor",
+          text: "Sample",
+          scopeDepth: 1,
+          maxScopeDepth: 1,
+          isSecure: false,
+          redactedFieldCount: 0,
+          secretPatternsRedacted: 0,
+        },
+        includeScreenshot: true,
+        includeSurrounding: true,
+        agents: [
+          {
+            actorId: "agent-local",
+            displayName: "Another Me",
+            isAnotherMe: true,
+            modelLabel: "Local Model",
+            isLocal: true,
+            supportsVision: true,
+            blockedByAirgap: false,
+          },
+        ],
+        agentsLoaded: true,
+        selectedAgentActorId: "agent-local",
+        sideChatId: null,
+        messages: [],
+        activeRun: null,
+        error: null,
+      };
+
+      const consoleErrorSpy = vi
+        .spyOn(console, "error")
+        .mockImplementation(() => undefined);
+
+      Object.defineProperty(window, "lingerPointChatCard", {
+        configurable: true,
+        value: {
+          regionLabels,
+          platform: "darwin",
+          surface: "solid",
+          shadowInset: 0,
+          getState: vi.fn(async () => baseState),
+          onState: vi.fn((cb: (s: Record<string, unknown>) => void) => {
+            stateCb = cb;
+            return () => undefined;
+          }),
+          onLanguageChanged: vi.fn(() => () => undefined),
+          onQueryInteractionState: vi.fn(() => () => undefined),
+          selectAgent: vi.fn(async () => undefined),
+          toggleOption: vi.fn(async () => undefined),
+          setPinned: vi.fn(async () => undefined),
+          setInteractionState: vi.fn(),
+          submit,
+          runLocalAction,
+          cancelRun: vi.fn(async () => undefined),
+          recaptureRegion: vi.fn(async () => undefined),
+          discardRecapture: vi.fn(async () => undefined),
+          repoint: vi.fn(async () => undefined),
+          openInMain,
+          openSettings: vi.fn(),
+          signIn: vi.fn(),
+          openPermission: vi.fn(async () => undefined),
+          armDictation: vi.fn(async () => false),
+          openExternalUrl: vi.fn(async () => true),
+          transcribeWav: vi.fn(async () => ({
+            ok: false,
+            error: SYNTHETIC_LEAK,
+          })),
+          resize: vi.fn(),
+          close: vi.fn(),
+        },
+      });
+
+      mountShellHtml(rawCard, language);
+      await Promise.resolve();
+      await Promise.resolve();
+
+      const banner = document.getElementById("guard-banner")!;
+      const assertNoLeak = () => {
+        expect(banner.hidden).toBe(false);
+        const text = banner.textContent ?? "";
+        for (const token of LEAK_TOKENS) {
+          expect(text).not.toContain(token);
+        }
+      };
+
+      // Benign initial render stays clean with no banner.
+      expect(banner.hidden).toBe(true);
+
+      // 1. cardState.error with INTERNAL_ERROR, unmapped code, missing code, prototype key, and raw string.
+      for (const badError of [
+        { code: "INTERNAL_ERROR", message: SYNTHETIC_LEAK },
+        { code: "UNKNOWN_IPC_FAULT", message: SYNTHETIC_LEAK },
+        { message: SYNTHETIC_LEAK },
+        { code: "__proto__", message: SYNTHETIC_LEAK },
+        { code: "constructor", message: SYNTHETIC_LEAK },
+        SYNTHETIC_LEAK,
+      ]) {
+        stateCb?.({ ...baseState, error: badError });
+        assertNoLeak();
+        expect(banner.textContent).toBe(expected.submitFailed);
+      }
+
+      // 2. Known safe cardState.error codes still map to their exact localized messages.
+      for (const [code, expectedText] of [
+        ["PRIVACY_EXCLUSION_BLOCKED", expected.privacyExclusionBlockedBanner],
+        ["AIRGAP_CLOUD_BLOCKED", expected.airgapBlockedBanner],
+        ["AGENT_UNAVAILABLE", expected.draftTargetAgentUnavailable],
+        ["NO_CAPTURE", expected.localActionNoCapture],
+      ] as const) {
+        stateCb?.({
+          ...baseState,
+          error: { code, message: SYNTHETIC_LEAK },
+        });
+        assertNoLeak();
+        expect(banner.textContent).toBe(expectedText);
+      }
+
+      // Clear state error before testing action results.
+      stateCb?.({ ...baseState, error: null });
+      expect(banner.hidden).toBe(true);
+
+      // 3. submit() returning INTERNAL_ERROR / unmapped error object / raw string / throwing Error.
+      const input = document.getElementById(
+        "prompt-input",
+      ) as HTMLTextAreaElement;
+      const sendBtn = document.getElementById("btn-send") as HTMLButtonElement;
+      input.value = "Inspect this";
+      input.dispatchEvent(new Event("input"));
+
+      for (const res of [
+        { ok: false, code: "INTERNAL_ERROR", error: SYNTHETIC_LEAK },
+        {
+          ok: false,
+          error: { code: "UNKNOWN_IPC_FAULT", message: SYNTHETIC_LEAK },
+        },
+        { ok: false, error: SYNTHETIC_LEAK },
+      ]) {
+        submit.mockResolvedValueOnce(res);
+        sendBtn.click();
+        await Promise.resolve();
+        await Promise.resolve();
+        assertNoLeak();
+        expect(banner.textContent).toBe(expected.submitFailed);
+      }
+
+      submit.mockRejectedValueOnce(new Error(SYNTHETIC_LEAK));
+      sendBtn.click();
+      await Promise.resolve();
+      await Promise.resolve();
+      assertNoLeak();
+      expect(banner.textContent).toBe(expected.submitFailed);
+
+      // Known safe submit() code still maps cleanly.
+      submit.mockResolvedValueOnce({
+        ok: false,
+        code: "AIRGAP_CLOUD_BLOCKED",
+        error: SYNTHETIC_LEAK,
+      });
+      sendBtn.click();
+      await Promise.resolve();
+      await Promise.resolve();
+      assertNoLeak();
+      expect(banner.textContent).toBe(expected.airgapBlockedBanner);
+
+      // 4. runLocalAction() unmapped / INTERNAL_ERROR vs known safe error codes.
+      const copyChip = document.querySelector<HTMLButtonElement>(
+        '.quick-chip[data-action-id="copy_capture"]',
+      )!;
+      runLocalAction.mockResolvedValueOnce({
+        ok: false,
+        errorCode: "INTERNAL_ERROR",
+        error: SYNTHETIC_LEAK,
+      });
+      copyChip.click();
+      await Promise.resolve();
+      await Promise.resolve();
+      assertNoLeak();
+      expect(banner.textContent).toBe(expected.localActionFailed);
+
+      runLocalAction.mockResolvedValueOnce({
+        ok: false,
+        errorCode: "COPY_FAILED",
+        error: SYNTHETIC_LEAK,
+      });
+      copyChip.click();
+      await Promise.resolve();
+      await Promise.resolve();
+      assertNoLeak();
+      expect(banner.textContent).toBe(expected.localActionCopyFailed);
+
+      const noteChip = document.querySelector<HTMLButtonElement>(
+        '.quick-chip[data-action-id="save_note"]',
+      )!;
+      runLocalAction.mockResolvedValueOnce({
+        ok: false,
+        errorCode: "NOTE_UNAVAILABLE",
+        error: SYNTHETIC_LEAK,
+      });
+      noteChip.click();
+      await Promise.resolve();
+      await Promise.resolve();
+      assertNoLeak();
+      expect(banner.textContent).toBe(expected.localActionNoteUnavailable);
+
+      runLocalAction.mockResolvedValueOnce({
+        ok: false,
+        errorCode: "PRIVACY_BLOCKED",
+        error: SYNTHETIC_LEAK,
+      });
+      copyChip.click();
+      await Promise.resolve();
+      await Promise.resolve();
+      assertNoLeak();
+      expect(banner.textContent).toBe(expected.localActionPrivacyBlocked);
+
+      // 5. openInMain() failure never leaks raw error string.
+      openInMain.mockResolvedValueOnce({
+        ok: false,
+        code: "INTERNAL_ERROR",
+        error: SYNTHETIC_LEAK,
+      });
+      document.getElementById("btn-open-main")!.click();
+      await Promise.resolve();
+      await Promise.resolve();
+      assertNoLeak();
+      expect(banner.textContent).toBe(expected.openInMainFailed);
+
+      expect(consoleErrorSpy).not.toHaveBeenCalled();
+    },
+  );
 });

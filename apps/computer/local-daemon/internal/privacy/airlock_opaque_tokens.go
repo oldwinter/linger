@@ -289,8 +289,18 @@ func (c *airlockCore) opaqueTokenCheckerForSession(sessionID string) opaqueToken
 	hasStrictNestedDepth := false
 	hasStrictEncodingDepth := false
 	hasStrictBinaryBase64 := false
+	hasStrictDoSAborted := false
 	return func(kind opaqueTokenKind, value string) bool {
 		switch kind {
+		case strictModeQueryKind3386:
+			return c.policy != nil && c.policy.Config().Mode == PolicyModeStrict
+		case strictFastAbortEligibleQueryKind:
+			return canStrictFastAbortDoS3338(c)
+		case strictDoSAbortedRecordKind:
+			hasStrictDoSAborted = true
+			return true
+		case strictDoSAbortedQueryKind:
+			return hasStrictDoSAborted
 		case strictDataURIRecordKind:
 			hasStrictOpaqueDataURI = true
 			return true

@@ -69,6 +69,7 @@ describe("UI primitives", () => {
     expect(third).toHaveFocus();
     expect(third).toHaveAttribute("aria-selected", "true");
 
+    third.style.padding = "0 12px";
     Object.defineProperty(third, "offsetLeft", {
       configurable: true,
       value: 140,

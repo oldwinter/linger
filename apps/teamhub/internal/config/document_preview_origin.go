@@ -153,6 +153,25 @@ func parseOriginURL(raw string) (*url.URL, string, bool) {
 	return parsed, canonical, true
 }
 
+// ParseStrictPort validates an explicit TCP port string strictly as canonical
+// ASCII base-10 digits in 1..65535 with no leading zeros, signs, whitespace,
+// or non-ASCII digits.
+func ParseStrictPort(raw string) (string, bool) {
+	if len(raw) == 0 || len(raw) > 5 || raw[0] < '1' || raw[0] > '9' {
+		return "", false
+	}
+	for i := 1; i < len(raw); i++ {
+		if raw[i] < '0' || raw[i] > '9' {
+			return "", false
+		}
+	}
+	portNum, err := strconv.Atoi(raw)
+	if err != nil || portNum < 1 || portNum > 65535 {
+		return "", false
+	}
+	return strconv.Itoa(portNum), true
+}
+
 func canonicalOrigin(parsed *url.URL) (string, bool) {
 	if parsed == nil || parsed.Host == "" || parsed.User != nil ||
 		parsed.RawQuery != "" || parsed.ForceQuery || parsed.Fragment != "" ||
@@ -169,10 +188,11 @@ func canonicalOrigin(parsed *url.URL) (string, bool) {
 	}
 	port := parsed.Port()
 	if port != "" {
-		portNum, err := strconv.Atoi(port)
-		if err != nil || portNum < 1 || portNum > 65535 {
+		strictPort, portOK := ParseStrictPort(port)
+		if !portOK {
 			return "", false
 		}
+		port = strictPort
 	}
 	if (scheme == "http" && port == "80") || (scheme == "https" && port == "443") {
 		port = ""
@@ -241,8 +261,16 @@ func (c Config) HasDistinctDocumentPreviewOrigin() bool {
 	if !ok {
 		return false
 	}
+	previewPort, ok := effectiveURLPort(preview)
+	if !ok {
+		return false
+	}
+	webPort, ok := effectiveURLPort(web)
+	if !ok {
+		return false
+	}
 	if isLoopbackHostname(previewHost) && isLoopbackHostname(webHost) &&
-		effectiveURLPort(preview) == effectiveURLPort(web) {
+		previewPort == webPort {
 		return false
 	}
 	return true
@@ -295,6 +323,14 @@ func originsAreIsolated(preview, other *url.URL) bool {
 	if !ok {
 		return false
 	}
+	previewPort, ok := effectiveURLPort(preview)
+	if !ok {
+		return false
+	}
+	otherPort, ok := effectiveURLPort(other)
+	if !ok {
+		return false
+	}
 
 	previewAddr, previewIsIP := parseUnmappedIP(previewHost)
 	otherAddr, otherIsIP := parseUnmappedIP(otherHost)
@@ -310,7 +346,7 @@ func originsAreIsolated(preview, other *url.URL) bool {
 			return false
 		}
 		if previewAddr.IsLoopback() && otherAddr.IsLoopback() &&
-			effectiveURLPort(preview) == effectiveURLPort(other) {
+			previewPort == otherPort {
 			return false
 		}
 		return true
@@ -319,7 +355,7 @@ func originsAreIsolated(preview, other *url.URL) bool {
 	if previewIsIP || otherIsIP {
 		if isLoopbackHost(previewHost, previewAddr, previewIsIP) &&
 			isLoopbackHost(otherHost, otherAddr, otherIsIP) &&
-			effectiveURLPort(preview) == effectiveURLPort(other) {
+			previewPort == otherPort {
 			return false
 		}
 		return true
@@ -329,7 +365,7 @@ func originsAreIsolated(preview, other *url.URL) bool {
 		return false
 	}
 	if isLoopbackHostname(previewHost) && isLoopbackHostname(otherHost) &&
-		effectiveURLPort(preview) == effectiveURLPort(other) {
+		previewPort == otherPort {
 		return false
 	}
 	if strings.HasSuffix(previewHost, "."+otherHost) || strings.HasSuffix(otherHost, "."+previewHost) {
@@ -377,12 +413,18 @@ func isLoopbackDNSName(host string) bool {
 	return host == "localhost" || strings.HasSuffix(host, ".localhost")
 }
 
-func effectiveURLPort(parsed *url.URL) string {
+func effectiveURLPort(parsed *url.URL) (string, bool) {
+	if parsed == nil {
+		return "", false
+	}
 	if port := parsed.Port(); port != "" {
-		return port
+		return ParseStrictPort(port)
 	}
 	if strings.EqualFold(parsed.Scheme, "https") {
-		return "443"
+		return "443", true
 	}
-	return "80"
+	if strings.EqualFold(parsed.Scheme, "http") {
+		return "80", true
+	}
+	return "", false
 }

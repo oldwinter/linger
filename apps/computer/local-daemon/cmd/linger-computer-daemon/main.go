@@ -106,12 +106,19 @@ func main() {
 		os.Exit(code)
 	}
 	maybeDispatchFileOrganizer()
-	if len(os.Args) == 2 && os.Args[1] == "plugin-manifest" || len(os.Args) == 3 && os.Args[1] == "plugin-metadata" {
+	if len(os.Args) == 2 && os.Args[1] == "plugin-manifest" ||
+		len(os.Args) == 3 && os.Args[1] == "plugin-metadata" ||
+		len(os.Args) == 4 && os.Args[1] == "plugin-install-target" {
 		var data []byte
 		var err error
-		if os.Args[1] == "plugin-metadata" {
+		switch os.Args[1] {
+		case "plugin-install-target":
+			var digest string
+			digest, err = plugins.InstallationDigest(os.Args[2], os.Args[3])
+			data = []byte(digest)
+		case "plugin-metadata":
 			data, err = plugins.PackageMetadata(os.Args[2])
-		} else {
+		default:
 			data, err = plugins.ImportManifest(os.Stdin)
 		}
 		if err != nil {
@@ -878,6 +885,13 @@ func run(args []string) (resultErr error) {
 		PinnedSkills:       pinnedMinimalSkills,
 		TempBase:           operationTempBase,
 		WarmupMCPServers:   warmupMCPServers,
+		WaitBeforeStep: func(waitCtx context.Context, piModel string) error {
+			d := activeDaemon.Load()
+			if d == nil {
+				return nil
+			}
+			return d.WaitForLocalUnifiedMemoryIdle(waitCtx, piModel)
+		},
 	}
 	warmupPrefixFn = prefixWarmupRunner.Warmup
 	warmupOMLXPrefixFn = (&omlxPrefixWarmupRunner{
@@ -1216,6 +1230,7 @@ func run(args []string) (resultErr error) {
 			}
 			return installed.ExecutablePath, installed.Version, installed.Environment, true, nil
 		},
+		UIAdvisorModel:              computer.UIAdvisorModel,
 		WarmupRoomPrefix:            prefixWarmupRunner.WarmupRoomPrefix,
 		ProbeRoomWarmupCapabilities: localModels.ProbeRoomWarmup,
 		PinnedMinimalSkills:         pinnedMinimalSkills,
@@ -1552,6 +1567,30 @@ func run(args []string) (resultErr error) {
 		} else {
 			defer unregisterNativeHost()
 		}
+	}
+	handleForegroundLease := func(req localtools.ExternalForegroundLeaseRequest) bool {
+		req.Action = strings.ToLower(strings.TrimSpace(req.Action))
+		switch req.Action {
+		case "acquire", "renew":
+			if _, err := localDaemon.AcquireExternalForegroundLease(req); err != nil {
+				slog.Warn("desktop.foreground_lease_rejected", "action", req.Action, "error", err)
+				return false
+			}
+		case "release":
+			if strings.TrimSpace(req.HolderID) != "" {
+				localDaemon.ReleaseExternalForegroundLease(req.HolderID)
+			}
+		case "release_all":
+			localDaemon.ReleaseAllExternalForegroundLeases()
+		}
+		return true
+	}
+	if desktopBridgeServer != nil {
+		desktopBridgeServer.onForegroundLease = func(line desktopLine) bool { return handleForegroundLease(line.foregroundLeaseRequest()) }
+		desktopBridgeServer.onForegroundLeaseRelease = func(holder string) { localDaemon.ReleaseExternalForegroundLease(holder) }
+	} else if desktop != nil {
+		desktop.onForegroundLease = func(req localtools.ExternalForegroundLeaseRequest) { handleForegroundLease(req) }
+		desktop.onForegroundLeaseReleaseAll = localDaemon.ReleaseAllExternalForegroundLeases
 	}
 	wireDesktopBridgeHandlers(desktopBridgeServer, desktop, localDaemon, controller)
 	wireDesktopAirgapHandlers(desktopBridgeServer, desktop, controller)

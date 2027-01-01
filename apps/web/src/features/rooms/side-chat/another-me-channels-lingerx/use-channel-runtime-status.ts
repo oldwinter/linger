@@ -3,7 +3,10 @@ import { useQuery } from "@tanstack/react-query";
 import { useEffect, useMemo, useState } from "react";
 
 import { useAirgap } from "@/features/airgap/airgap-context";
-import type { DesktopIMessageStatus } from "@/features/local-computer/desktop-imessage";
+import {
+  normalizeDesktopIMessageStatus,
+  type DesktopIMessageStatus,
+} from "@/features/local-computer/desktop-imessage";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type { Message } from "@/i18n/messages";
@@ -117,13 +120,24 @@ const AIRGAP_PAUSED_STATUS: ChannelVisualStatus = {
   tooltipMessage: m.tooltipAirgapPaused,
 };
 
-function resolveIMessageVisualStatus(
+export function resolveIMessageVisualStatus(
   status: DesktopIMessageStatus | undefined,
   airgapEnabled: boolean,
 ): ChannelVisualStatus {
-  if (!status) return UNKNOWN_STATUS;
-  if (!status.enabled) return DISCONNECTED_HISTORY_STATUS;
+  if (!status || typeof status !== "object" || Array.isArray(status)) {
+    return UNKNOWN_STATUS;
+  }
+  if (status.enabled !== true) return DISCONNECTED_HISTORY_STATUS;
   if (airgapEnabled) return AIRGAP_PAUSED_STATUS;
+  const handles = Array.isArray(status.handles)
+    ? status.handles.filter((item): item is string => typeof item === "string")
+    : [];
+  const hasPairing =
+    typeof status.pairing === "object" &&
+    status.pairing !== null &&
+    !Array.isArray(status.pairing) &&
+    typeof status.pairing.code === "string" &&
+    status.pairing.code.length > 0;
   if (status.bridge === "signed_out" || status.iMessageSignedIn === "no") {
     return {
       health: "danger",
@@ -160,7 +174,7 @@ function resolveIMessageVisualStatus(
   if (status.bridge === "starting" || status.runtime === "installing") {
     return STARTING_STATUS;
   }
-  if (status.pairing && status.handles.length === 0) {
+  if (hasPairing && handles.length === 0) {
     return {
       health: "warning",
       isHistoricalDisconnected: false,
@@ -178,9 +192,9 @@ function resolveIMessageVisualStatus(
     status.iMessageSignedIn === "yes";
   if (
     status.bridge === "running" &&
-    status.ready &&
+    status.ready === true &&
     permissionsGranted &&
-    status.handles.length > 0
+    handles.length > 0
   ) {
     return CONNECTED_STATUS;
   }
@@ -411,18 +425,18 @@ export function useChannelRuntimeStatusMap({
     const api = readDesktopIMessageBridge();
     if (!api) return;
     let active = true;
+    const applyStatus = (next: unknown): void => {
+      const normalized = normalizeDesktopIMessageStatus(next);
+      if (active && normalized) setDesktopIMessage(normalized);
+    };
     const refresh = () => {
       void api
         .getStatus()
-        .then((next) => {
-          if (active) setDesktopIMessage(next);
-        })
+        .then(applyStatus)
         .catch(() => undefined);
     };
     refresh();
-    const unsubscribe = api.onStatus((next) => {
-      if (active) setDesktopIMessage(next);
-    });
+    const unsubscribe = api.onStatus(applyStatus);
     window.addEventListener("focus", refresh);
     return () => {
       active = false;

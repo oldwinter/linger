@@ -3,8 +3,52 @@ package localskills
 import (
 	"errors"
 	"path"
+	"path/filepath"
 	"strings"
+	"unicode"
 )
+
+// windowsIllegalFilenameChars lists the ASCII characters disallowed in Windows
+// filenames and path segments (including NTFS ADS separator ':' and both path
+// separators '/' and '\').
+const windowsIllegalFilenameChars = "<>:\"/\\|?*"
+
+// hasWindowsIllegalFilenameChar reports whether a single path segment contains
+// any character disallowed in Windows filenames (< > : " / \ | ? *) or any
+// Unicode control character (ASCII 0x00..0x1f, 0x7f, and C1 controls).
+func hasWindowsIllegalFilenameChar(seg string) bool {
+	return strings.ContainsAny(seg, windowsIllegalFilenameChars) || strings.IndexFunc(seg, unicode.IsControl) >= 0
+}
+
+// isUnsafeSkillPathSegment reports whether a single path segment is unsafe
+// across platforms due to empty/dot traversal names, Windows-illegal filename
+// characters, Unicode control characters, trailing ASCII spaces or dots, or
+// reserved Windows DOS device names.
+func isUnsafeSkillPathSegment(seg string) bool {
+	if seg == "" || seg == "." || seg == ".." {
+		return true
+	}
+	return hasWindowsIllegalFilenameChar(seg) || hasWin32TrailingSpaceOrDotSegment(seg) || isWindowsReservedDeviceName(seg)
+}
+
+// hasWindowsIllegalFilenameCharInRelPath checks every OS-separated segment in a
+// relative path for Windows-illegal filename characters (including literal '\'
+// on Unix and literal '/' on Windows) and Unicode control characters.
+func hasWindowsIllegalFilenameCharInRelPath(rel string) bool {
+	for _, seg := range strings.Split(rel, string(filepath.Separator)) {
+		if hasWindowsIllegalFilenameChar(seg) {
+			return true
+		}
+	}
+	return false
+}
+
+// hasUnsafeSkillPathInRelPath checks every segment of a relative Skill path for
+// trailing ASCII spaces/dots, reserved Windows DOS device names,
+// Windows-illegal filename characters, or Unicode control characters.
+func hasUnsafeSkillPathInRelPath(rel string) bool {
+	return hasWin32TrailingSpaceOrDotInPath(rel) || hasWindowsReservedDeviceNameInPath(rel) || hasWindowsIllegalFilenameCharInRelPath(rel)
+}
 
 func hasWin32DrivePrefix(s string) bool {
 	return len(s) >= 2 && ((s[0] >= 'A' && s[0] <= 'Z') || (s[0] >= 'a' && s[0] <= 'z')) && s[1] == ':'
@@ -43,13 +87,14 @@ func hasWin32TrailingSpaceOrDotInPath(raw string) bool {
 }
 
 // isWindowsReservedDeviceName reports whether a path segment matches a
-// reserved Windows DOS device name (CON, PRN, AUX, NUL, CONIN$, CONOUT$,
-// COM1-COM9, LPT1-LPT9, and superscript COM/LPT digits U+00B9..U+00B3),
-// case-insensitively, bare or with extensions, ADS colons, or trailing ASCII
-// spaces/dots before the stem (e.g., "CON.txt", "NUL.a.b", "CON .txt",
+// reserved Windows DOS device name (CON, PRN, AUX, NUL, CONIN, CONOUT,
+// CONIN$, CONOUT$, COM0-COM9, LPT0-LPT9, and superscript COM/LPT digits
+// U+00B9..U+00B3), case-insensitively, bare or with extensions, ADS colons,
+// leading whitespace, or trailing ASCII spaces/dots before the stem (e.g.,
+// "CON.txt", "NUL.a.b", "CON .txt", " CON", "COM0.txt", "CONIN.md",
 // "CONIN$.md", "COM\u00b9.txt").
 func isWindowsReservedDeviceName(segment string) bool {
-	trimmed := strings.TrimRight(segment, " .")
+	trimmed := strings.TrimRight(strings.TrimSpace(segment), ". ")
 	if trimmed == "" {
 		return false
 	}
@@ -64,12 +109,15 @@ func isWindowsReservedDeviceName(segment string) bool {
 			strings.EqualFold(stem, "NUL")
 	case 4:
 		d := stem[3]
-		if d < '1' || d > '9' {
+		if d < '0' || d > '9' {
 			return false
 		}
 		prefix := stem[:3]
 		return strings.EqualFold(prefix, "COM") || strings.EqualFold(prefix, "LPT")
 	case 5:
+		if strings.EqualFold(stem, "CONIN") {
+			return true
+		}
 		prefix := stem[:3]
 		if !strings.EqualFold(prefix, "COM") && !strings.EqualFold(prefix, "LPT") {
 			return false
@@ -81,7 +129,7 @@ func isWindowsReservedDeviceName(segment string) bool {
 			return false
 		}
 	case 6:
-		return strings.EqualFold(stem, "CONIN$")
+		return strings.EqualFold(stem, "CONOUT") || strings.EqualFold(stem, "CONIN$")
 	case 7:
 		return strings.EqualFold(stem, "CONOUT$")
 	default:
@@ -344,7 +392,7 @@ func isConsistentWin32FinalPath(expectedLocalPath, finalPath string) bool {
 	if expectedBase == "" {
 		return true
 	}
-	if hasWin32TrailingSpaceOrDotSegment(expectedBase) || isWindowsReservedDeviceName(expectedBase) {
+	if hasWin32TrailingSpaceOrDotSegment(expectedBase) || isWindowsReservedDeviceName(expectedBase) || hasWindowsIllegalFilenameChar(expectedBase) {
 		return false
 	}
 	if strings.Contains(expectedBase, "~") {
@@ -357,7 +405,7 @@ func isConsistentWin32FinalPath(expectedLocalPath, finalPath string) bool {
 // to a pinned parent directory resolves directly beneath parentFinalPath with
 // the exact requested child segment name (case-insensitively on NTFS).
 func isConsistentWin32ChildFinalPath(parentFinalPath, childName, childFinalPath string) bool {
-	if parentFinalPath == "" || childName == "" || hasWin32TrailingSpaceOrDotSegment(childName) || isWindowsReservedDeviceName(childName) {
+	if parentFinalPath == "" || isUnsafeSkillPathSegment(childName) {
 		return false
 	}
 	if len(childFinalPath) < 3 || !hasWin32DrivePrefix(childFinalPath) || childFinalPath[2] != '\\' || strings.Contains(childFinalPath[2:], ":") {

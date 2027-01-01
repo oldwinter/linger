@@ -4,6 +4,7 @@ import {
   useSuspenseQuery,
 } from "@tanstack/react-query";
 import {
+  act,
   cleanup,
   fireEvent,
   render,
@@ -127,6 +128,468 @@ describe("PluginsPage", () => {
     cleanup();
     delete (window as { lingerDesktop?: unknown }).lingerDesktop;
   });
+
+  it("asks for the credential the owner used", async () => {
+    const fixture = createTestTeamHubRuntime();
+    const { items } =
+      await fixture.client.listTenantLocalComputers("tenant-northstar");
+    const refused = {
+      ...readyDshHarness,
+      status: "authentication_required" as const,
+    };
+    fixture.server.on("GET", "/v0/tenants/{tenantId}/local-computers", () => ({
+      items: [
+        {
+          ...items[0]!,
+          status: "online",
+          local_plugins: [
+            {
+              ...refused,
+              id: "account",
+              name: "Account",
+              configured_env_keys: [],
+              sign_in: "available",
+            },
+            { ...refused, id: "key", name: "Key", sign_in: "available" },
+            {
+              ...refused,
+              id: "key-only",
+              name: "Key only",
+              configured_env_keys: [],
+            },
+          ],
+        },
+      ],
+    }));
+    renderPlugins(fixture);
+    const row = async (name: string) =>
+      (await screen.findByText(name)).closest("li")!;
+    expect(await row("Account")).toHaveTextContent("Sign-in required");
+    expect(await row("Key")).toHaveTextContent("API key required");
+    expect(await row("Key only")).toHaveTextContent("API key required");
+  });
+
+  it("keeps the native picker and reviews a pinned GitHub release before installation", async () => {
+    const fixture = createTestTeamHubRuntime();
+    const { items } =
+      await fixture.client.listTenantLocalComputers("tenant-northstar");
+    const computerId = items[0]!.computer_id;
+    fixture.server.on("GET", "/v0/tenants/{tenantId}/local-computers", () => ({
+      items: [{ ...items[0]!, status: "online", local_plugins: [] }],
+    }));
+    const repo = "demo/collection";
+    const release = "catalog-" + "a".repeat(40);
+    const plugin = {
+      id: "example",
+      name: "Example",
+      version: "1.0.0",
+      sha256: "1".repeat(64),
+      icon_sha256: "2".repeat(64),
+      capabilities: ["skill"],
+      platforms: [],
+      requirements: [],
+      npm_packages: [],
+      connector_urls: [],
+      runs_local_code: true,
+      manifest_version: 1,
+      description: "Example skill.",
+    };
+    const plain = {
+      ...plugin,
+      id: "plain",
+      name: "Plain",
+      icon_sha256: "3".repeat(64),
+      description: "Another skill.",
+    };
+    const sources: unknown[] = [
+      {
+        repo: "simplexai-labs/linger-plugins",
+        catalog: {
+          name: "Linger Plugins",
+          release,
+          plugins: [],
+          withdrawn: [],
+        },
+      },
+    ];
+    const marketplace = vi.fn(async (_id: string, cmd: { action: string }) => {
+      if (cmd.action === "add")
+        sources.push({
+          repo,
+          catalog: {
+            name: "My catalog",
+            plugins: [plugin, plain],
+            withdrawn: [],
+            release,
+          },
+          icons: {
+            [plugin.icon_sha256]: "<svg id='original'></svg>",
+            [plain.icon_sha256]: "<svg/>",
+          },
+        });
+      if (cmd.action === "install") return { ok: false, error: "corrupt" };
+      return {
+        ok: true,
+        state: { sources: [...sources], installed: [], platform: "linux" },
+      };
+    });
+    const importZip = vi.fn().mockResolvedValue({ ok: false, canceled: true });
+    (window as { lingerDesktop?: unknown }).lingerDesktop = {
+      computer: {
+        getStatus: async () => ({
+          computerId,
+          bridge: "connected",
+          runtime: "ready",
+        }),
+        onStatus: () => () => {},
+        enroll: async () => ({ computerId }),
+      },
+      plugins: { marketplace, importZip },
+    };
+    renderPlugins(fixture);
+    fireEvent.click(await screen.findByRole("button", { name: "Add" }));
+    fireEvent.click(await screen.findByText("Import local ZIP"));
+    await waitFor(() => expect(importZip).toHaveBeenCalledWith(computerId));
+    fireEvent.click(screen.getByRole("button", { name: "Add" }));
+    fireEvent.click(await screen.findByText("Add marketplace"));
+    const add = within(await screen.findByRole("dialog"));
+    const input = add.getByRole("textbox");
+    fireEvent.change(input, {
+      target: { value: "https://evil.test/demo/collection" },
+    });
+    expect(add.getByRole("button", { name: "Add marketplace" })).toBeDisabled();
+    fireEvent.change(input, {
+      target: { value: "https://github.com/Demo/Collection.git" },
+    });
+    fireEvent.click(add.getByRole("button", { name: "Add marketplace" }));
+    const added = await screen.findByText("My catalog");
+    expect(
+      screen.getByRole("img", { name: "Official marketplace" }).closest("li"),
+    ).toHaveTextContent("simplexai-labs/linger-plugins");
+    fireEvent.click(added);
+    expect(marketplace).toHaveBeenCalledWith(computerId, {
+      action: "add",
+      repo,
+    });
+    const row = (await screen.findByText("Example")).closest("li")!;
+    expect(row.querySelector("img")?.src).toContain("original");
+    // An icon that cannot be shown leaves the one for the capability.
+    expect(
+      screen.getByText("Plain").closest("li")!.querySelector("img"),
+    ).toBeNull();
+    expect(marketplace).toHaveBeenCalledWith(computerId, { action: "refresh" });
+    const source = screen.getByRole("combobox", { name: "Source" });
+    expect(source).toHaveValue(repo);
+    expect(source).toHaveTextContent(repo);
+    fireEvent.keyDown(source, { key: "Enter" });
+    const selected = await screen.findByRole("option", { name: repo });
+    expect(selected).toHaveFocus();
+    fireEvent.keyDown(selected, { key: "ArrowUp" });
+    const official = screen.getByRole("option", {
+      name: "simplexai-labs/linger-plugins",
+    });
+    expect(official).toHaveFocus();
+    fireEvent.keyDown(official, { key: "Enter" });
+    expect(source).toHaveValue("simplexai-labs/linger-plugins");
+    expect(screen.queryByText("Example")).not.toBeInTheDocument();
+    fireEvent.click(source);
+    fireEvent.click(await screen.findByRole("option", { name: "All sources" }));
+    expect(source).toHaveValue("");
+    expect(source).toHaveTextContent("All sources");
+    expect(screen.getByText("Example")).toBeVisible();
+    fireEvent.change(screen.getByRole("searchbox"), {
+      target: { value: "missing" },
+    });
+    expect(screen.getByText("No matching plugins")).toBeVisible();
+    fireEvent.change(screen.getByRole("searchbox"), {
+      target: { value: "example" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Install" }));
+    const confirm = await screen.findByRole("dialog");
+    expect(confirm).toHaveTextContent(repo);
+    expect(confirm).toHaveTextContent("Can run programs on this Computer");
+    expect(
+      marketplace.mock.calls.some(([, cmd]) => cmd.action === "install"),
+    ).toBe(false);
+    fireEvent.click(within(confirm).getByRole("button", { name: "Install" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "verification failed",
+    );
+    expect(marketplace).toHaveBeenCalledWith(computerId, {
+      action: "install",
+      repo,
+      id: plugin.id,
+      release,
+      version: plugin.version,
+      sha256: plugin.sha256,
+      previous: undefined,
+    });
+  });
+
+  it("highlights only new execution and dependency requirements on update", async () => {
+    const fixture = createTestTeamHubRuntime();
+    const { items } =
+      await fixture.client.listTenantLocalComputers("tenant-northstar");
+    const computerId = items[0]!.computer_id;
+    const repo = "studio/tools";
+    const installed = {
+      id: "notes",
+      name: "Notes",
+      source: "local",
+      enabled: false,
+      installed: true,
+      status: "disabled",
+      fingerprint: "a".repeat(64),
+      plugin_version: "1.0.0",
+      capabilities: ["skill"],
+    };
+    fixture.server.on("GET", "/v0/tenants/{tenantId}/local-computers", () => ({
+      items: [{ ...items[0]!, status: "online", local_plugins: [installed] }],
+    }));
+    const before = {
+      capabilities: ["skill"],
+      runs_local_code: false,
+      requirements: ["already-there"],
+      npm_packages: [],
+      connector_urls: ["https://same.example.org/mcp"],
+    };
+    const plugin = {
+      ...before,
+      id: "notes",
+      name: "Notes",
+      manifest_version: 1,
+      version: "1.1.0",
+      sha256: "1".repeat(64),
+      description: "Review notes.",
+      platforms: [],
+      capabilities: ["skill", "connector"],
+      runs_local_code: true,
+      requirements: ["already-there", "extra-command"],
+      npm_packages: ["sample@1.0.0"],
+      connector_urls: [
+        "https://same.example.org/mcp",
+        "https://new.example.org/mcp",
+      ],
+    };
+    const state = {
+      sources: [
+        {
+          repo,
+          catalog: {
+            name: "Studio",
+            release: "catalog-" + "b".repeat(40),
+            plugins: [plugin],
+            withdrawn: [],
+          },
+        },
+      ],
+      installed: [
+        {
+          repo,
+          id: "notes",
+          version: "1.0.0",
+          sha256: "2".repeat(64),
+          review: before,
+        },
+      ],
+      platform: "macos",
+    };
+    fixture.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/local-computers/{computerId}/local-plugins/{pluginId}",
+      () => ({
+        computer_id: computerId,
+        viewer_is_owner: true,
+        online: true,
+        plugin: { ...installed, plugin_version: plugin.version },
+      }),
+    );
+    let published = false;
+    const marketplace = vi.fn(async (_id: string, cmd: { action: string }) => {
+      if (cmd.action === "install") {
+        published = true;
+        return {
+          ok: true,
+          published: {
+            repo,
+            id: plugin.id,
+            version: plugin.version,
+            sha256: plugin.sha256,
+          },
+        };
+      }
+      if (published) throw new Error("Inventory unavailable");
+      return { ok: true, state };
+    });
+    (window as { lingerDesktop?: unknown }).lingerDesktop = {
+      computer: {
+        getStatus: async () => ({
+          computerId,
+          bridge: "connected",
+          runtime: "ready",
+        }),
+        onStatus: () => () => {},
+        enroll: async () => ({ computerId }),
+      },
+      plugins: {
+        marketplace,
+        importZip: vi.fn(),
+      },
+    };
+    renderPlugins(fixture);
+    fireEvent.click(await screen.findByRole("button", { name: "Update" }));
+    const dialog = await screen.findByRole("dialog");
+    expect(dialog).toHaveTextContent("New in this version");
+    expect(dialog).toHaveTextContent("Can run programs on this Computer");
+    expect(dialog).toHaveTextContent("extra-command");
+    expect(dialog).toHaveTextContent("sample@1.0.0");
+    expect(dialog).toHaveTextContent("MCP");
+    expect(dialog).toHaveTextContent("https://new.example.org/mcp");
+    expect(dialog).not.toHaveTextContent("https://same.example.org/mcp");
+    expect(dialog).not.toHaveTextContent("already-there");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Update" }));
+    expect(
+      await screen.findByText(/Installed. Refresh the plugin list/),
+    ).toBeVisible();
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Update" })).toBeNull();
+    expect(
+      marketplace.mock.calls.filter(([, cmd]) => cmd.action === "install"),
+    ).toHaveLength(1);
+  });
+
+  it.each([true, false])(
+    "finishes an installation when the Computer enrolls again meanwhile (listed=%s)",
+    async (listed) => {
+      const fixture = createTestTeamHubRuntime();
+      const { items } =
+        await fixture.client.listTenantLocalComputers("tenant-northstar");
+      const before = {
+        ...items[0]!,
+        computer_id: "comp_before",
+        status: "online",
+        local_plugins: [],
+      };
+      const after = { ...before, computer_id: "comp_after" };
+      fixture.server.on(
+        "GET",
+        "/v0/tenants/{tenantId}/local-computers",
+        () => ({ items: listed ? [before, after] : [before] }),
+      );
+      const configured = vi.fn();
+      fixture.server.on(
+        "POST",
+        "/v0/tenants/{tenantId}/local-computers/{computerId}/local-plugins/{pluginId}",
+        ({ params }) => {
+          configured(params.computerId);
+          return teamHubErrorResponse(409, "CONFLICT", "Not ready");
+        },
+      );
+      const repo = "studio/tools";
+      const receipt = {
+        id: "notes",
+        version: "1.0.0",
+        sha256: "1".repeat(64),
+      };
+      const plugin = {
+        ...receipt,
+        name: "Notes",
+        description: "Review notes.",
+        manifest_version: 1,
+        capabilities: ["skill"],
+        platforms: [],
+        requirements: [],
+        npm_packages: [],
+        connector_urls: [],
+        runs_local_code: false,
+      };
+      const state = {
+        sources: [
+          {
+            repo,
+            catalog: {
+              name: "Studio",
+              release: "catalog-" + "b".repeat(40),
+              plugins: [plugin],
+              withdrawn: [],
+            },
+          },
+        ],
+        installed: [],
+        platform: "macos",
+      };
+      let finish = (_result: unknown) => {};
+      const marketplace = vi.fn((_id: string, cmd: { action: string }) =>
+        cmd.action === "install"
+          ? new Promise((resolve) => {
+              finish = resolve;
+            })
+          : Promise.resolve({ ok: true, state }),
+      );
+      let status = {
+        computerId: "comp_before",
+        bridge: "connected",
+        runtime: "ready",
+      };
+      let announce = (_status: typeof status) => {};
+      (window as { lingerDesktop?: unknown }).lingerDesktop = {
+        computer: {
+          getStatus: async () => status,
+          onStatus: (callback: typeof announce) => {
+            announce = callback;
+            return () => {};
+          },
+          enroll: async () => status,
+        },
+        plugins: { marketplace, importZip: vi.fn() },
+      };
+      renderPlugins(fixture);
+      fireEvent.click(
+        await screen.findByRole("button", { name: "Browse catalog" }),
+      );
+      const install = await screen.findByRole("button", { name: "Install" });
+      await waitFor(() => expect(install).toBeEnabled());
+      fireEvent.click(install);
+      fireEvent.click(
+        within(await screen.findByRole("dialog")).getByRole("button", {
+          name: "Install",
+        }),
+      );
+      await waitFor(() =>
+        expect(marketplace).toHaveBeenCalledWith(
+          "comp_before",
+          expect.objectContaining({ action: "install" }),
+        ),
+      );
+      status = { ...status, computerId: "comp_after" };
+      act(() => announce(status));
+      if (listed)
+        await waitFor(() =>
+          expect(marketplace).toHaveBeenCalledWith("comp_after", {
+            action: "list",
+          }),
+        );
+      marketplace.mockClear();
+      await act(async () =>
+        finish({ ok: true, published: { ...receipt, repo } }),
+      );
+
+      await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+      if (listed) {
+        // The new enrollment reads the same installation directory.
+        await waitFor(() =>
+          expect(configured).toHaveBeenCalledWith("comp_after"),
+        );
+        expect(marketplace).toHaveBeenCalledWith("comp_after", {
+          action: "list",
+        });
+      } else {
+        expect(
+          await screen.findByText(/Installed. Refresh the plugin list/),
+        ).toBeVisible();
+      }
+    },
+  );
 
   it("allows removal but no activation or setup for a damaged package", async () => {
     const fixture = createTestTeamHubRuntime();
@@ -772,7 +1235,9 @@ describe("PluginsPage", () => {
     fireEvent.click(policySwitch);
     await waitFor(() => expect(policySwitch).toBeChecked());
     expect(
-      screen.getByText("These plugins can run programs on this Computer."),
+      screen.getByText(
+        "Plugins from outside the official marketplace can run programs on this Computer.",
+      ),
     ).toBeVisible();
 
     openDetails();
@@ -1244,4 +1709,461 @@ it("keeps a finished import and a confirmed execution switch when the list is be
     cleanup();
     delete (window as { lingerDesktop?: unknown }).lingerDesktop;
   }
+});
+
+it("keeps the parts that need no program usable before an install", async () => {
+  const fixture = createTestTeamHubRuntime();
+  const { items } =
+    await fixture.client.listTenantLocalComputers("tenant-northstar");
+  const mail: TeamHubLocalComputerPlugin = {
+    ...readyDshHarness,
+    id: "mail",
+    name: "Mail",
+    source: "local",
+    enabled: false,
+    installed: false,
+    status: "disabled",
+    capabilities: ["connector"],
+    // The Computer accepts this comment, but the page cannot show the icon.
+    icon_svg: "<!-- Exported --><svg></svg>",
+    allowed_env: [],
+    install: { state: "available", packages: ["mail@1.0.0"] },
+  };
+  const notes: TeamHubLocalComputerPlugin = {
+    ...mail,
+    id: "notes",
+    name: "Notes",
+    capabilities: ["connector", "skill"],
+  };
+  fixture.server.on("GET", "/v0/tenants/{tenantId}/local-computers", () => ({
+    items: [
+      {
+        ...items[0]!,
+        status: "online",
+        allow_unverified_plugins: false,
+        local_plugins: [mail, notes],
+      },
+    ],
+  }));
+  const configure = vi.fn(() => ({
+    computer_id: items[0]!.computer_id,
+    viewer_is_owner: true,
+    online: true,
+    plugin: { ...notes, enabled: true },
+  }));
+  fixture.server.on(
+    "POST",
+    "/v0/tenants/{tenantId}/local-computers/{computerId}/local-plugins/{pluginId}",
+    async ({ params, request }) => {
+      expect(params.pluginId).toBe("notes");
+      expect(await request.json()).toEqual({
+        enabled: true,
+        fingerprint: notes.fingerprint,
+      });
+      return configure();
+    },
+  );
+  renderPlugins(fixture);
+  const row = (await screen.findByRole("link", { name: "Mail" })).closest(
+    "li",
+  )!;
+  expect(row.querySelector("img")).toBeNull();
+  expect(within(row).queryByRole("switch")).toBeNull();
+  fireEvent.click(within(row).getByRole("button", { name: "Set up" }));
+  expect(screen.getByRole("button", { name: "Install" })).toBeDisabled();
+  fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+  // The Skill runs nothing, so neither the missing program nor the execution
+  // policy holds it back.
+  fireEvent.click(screen.getByRole("switch", { name: "Enable Notes" }));
+  await waitFor(() => expect(configure).toHaveBeenCalledOnce());
+  expect(screen.queryByRole("alert")).toBeNull();
+});
+
+describe("PluginsPage hardening (P1-05, P1-06, P1-07)", () => {
+  afterEach(() => {
+    cleanup();
+    delete (window as { lingerDesktop?: unknown }).lingerDesktop;
+  });
+
+  it("renders list and details safely when local_plugins contains null entries and null array fields (P1-05)", async () => {
+    const fixture = createTestTeamHubRuntime();
+    const { items } =
+      await fixture.client.listTenantLocalComputers("tenant-northstar");
+    fixture.server.on("GET", "/v0/tenants/{tenantId}/local-computers", () => ({
+      items: [
+        {
+          ...items[0]!,
+          status: "online",
+          local_plugins: [
+            null as never,
+            {
+              id: "dsh",
+              name: "Malformed Plugin",
+              source: "local",
+              enabled: false,
+              installed: true,
+              status: "authentication_required",
+              capabilities: ["runtime", null as never],
+              allowed_env: null as never,
+              configured_env_keys: null as never,
+              models: null as never,
+              channels: [null as never],
+              connectors: [null as never],
+              skills: [null as never],
+            },
+          ],
+        },
+      ],
+    }));
+
+    renderPlugins(fixture);
+    const link = await screen.findByRole("link", { name: "Malformed Plugin" });
+    expect(link).toBeVisible();
+    fireEvent.click(link);
+    expect(
+      await screen.findByRole("heading", { name: "Malformed Plugin" }),
+    ).toBeVisible();
+    expect(
+      screen.getByRole("button", { name: "Uninstall Malformed Plugin" }),
+    ).toBeEnabled();
+  });
+
+  it("synchronously locks same-frame double-clicks across toggle, policy, connector actions, and uninstall (P1-06)", async () => {
+    const fixture = createTestTeamHubRuntime();
+    const { items } =
+      await fixture.client.listTenantLocalComputers("tenant-northstar");
+    const computerId = items[0]!.computer_id;
+    let dshPlugin: TeamHubLocalComputerPlugin = {
+      ...readyDshHarness,
+      id: "dsh",
+      name: "DSH Runtime",
+      enabled: true,
+      allowed_env: [],
+      configured_env_keys: [],
+      capabilities: ["runtime", "skill"],
+    };
+    const connPlugin: TeamHubLocalComputerPlugin = {
+      id: "conn-plugin",
+      name: "Conn Plugin",
+      fingerprint: "f".repeat(64),
+      source: "local",
+      enabled: true,
+      installed: true,
+      status: "ready",
+      capabilities: ["connector"],
+      allowed_env: [],
+      configured_env_keys: [],
+      models: [],
+      connectors: [
+        {
+          id: "remote-mcp",
+          name: "Remote MCP",
+          transport: "http",
+          status: "ready",
+          tool_count: 3,
+          authorization: "ready",
+          has_saved_grant: true,
+        },
+      ],
+    };
+    let allowUnverified = false;
+    const calls: Array<{ pluginId: string; body: Record<string, unknown> }> =
+      [];
+    const gate: { release?: () => void } = {};
+
+    fixture.server.on("GET", "/v0/tenants/{tenantId}/local-computers", () => ({
+      items: [
+        {
+          ...items[0]!,
+          status: "online",
+          allow_unverified_plugins: allowUnverified,
+          local_plugins: [dshPlugin, connPlugin],
+        },
+      ],
+    }));
+    fixture.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/local-computers/{computerId}/local-plugins/{pluginId}",
+      async ({ params, request }) => {
+        const body = (await request.json()) as Record<string, unknown>;
+        const pluginId = params.pluginId ?? "";
+        calls.push({ pluginId, body });
+        await new Promise<void>((resolve) => {
+          gate.release = resolve;
+        });
+        if (pluginId === "local-policy") {
+          allowUnverified = Boolean(body.allow_unverified);
+          return {
+            computer_id: computerId,
+            viewer_is_owner: true,
+            online: true,
+            allow_unverified: allowUnverified,
+            plugin: { ...dshPlugin, id: "local-policy" },
+          };
+        }
+        if (pluginId === "dsh" && typeof body.enabled === "boolean") {
+          dshPlugin = { ...dshPlugin, enabled: body.enabled };
+          return {
+            computer_id: computerId,
+            viewer_is_owner: true,
+            online: true,
+            plugin: dshPlugin,
+          };
+        }
+        return {
+          computer_id: computerId,
+          viewer_is_owner: true,
+          online: true,
+          plugin: pluginId === "conn-plugin" ? connPlugin : dshPlugin,
+        };
+      },
+    );
+
+    renderPlugins(fixture);
+
+    // 1. Enable/disable toggle double-click -> strictly 1x POST
+    const toggle = await screen.findByRole("switch", {
+      name: "Enable DSH Runtime",
+    });
+    fireEvent.click(toggle);
+    fireEvent.click(toggle);
+    await waitFor(() => expect(calls).toHaveLength(1));
+    gate.release?.();
+    await waitFor(() => expect(toggle).toBeEnabled());
+
+    // 2. Allow unverified policy switch double-click -> strictly 1x POST
+    const policySwitch = screen.getByRole("switch", {
+      name: "Allow unverified local plugins",
+    });
+    fireEvent.click(policySwitch);
+    fireEvent.click(policySwitch);
+    await waitFor(() => expect(calls).toHaveLength(2));
+    expect(calls[1]?.pluginId).toBe("local-policy");
+    gate.release?.();
+    await waitFor(() => expect(policySwitch).toBeEnabled());
+
+    // 3. Connector Sign in again & Disconnect double-clicks -> strictly 1x POST each
+    fireEvent.click(screen.getByRole("link", { name: "Conn Plugin" }));
+    const signInAgain = await screen.findByRole("button", {
+      name: "Sign in again",
+    });
+    fireEvent.click(signInAgain);
+    fireEvent.click(signInAgain);
+    await waitFor(() => expect(calls).toHaveLength(3));
+    expect(calls[2]).toEqual({
+      pluginId: "conn-plugin",
+      body: {
+        authorize_connector: "remote-mcp",
+        fingerprint: connPlugin.fingerprint,
+      },
+    });
+    gate.release?.();
+    await waitFor(() => expect(signInAgain).toBeEnabled());
+
+    const disconnectBtn = screen.getByRole("button", {
+      name: "Disconnect on this Computer",
+    });
+    fireEvent.click(disconnectBtn);
+    fireEvent.click(disconnectBtn);
+    await waitFor(() => expect(calls).toHaveLength(4));
+    expect(calls[3]).toEqual({
+      pluginId: "conn-plugin",
+      body: {
+        disconnect_connector: "remote-mcp",
+        fingerprint: connPlugin.fingerprint,
+      },
+    });
+    gate.release?.();
+    await waitFor(() => expect(disconnectBtn).toBeEnabled());
+
+    // 4. Uninstall confirmation double-click -> strictly 1x POST
+    fireEvent.click(screen.getByRole("link", { name: "Plugins" }));
+    fireEvent.click(await screen.findByRole("link", { name: "DSH Runtime" }));
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Uninstall DSH Runtime" }),
+    );
+    const confirmUninstall = await screen.findByRole("button", {
+      name: "Uninstall",
+    });
+    fireEvent.click(confirmUninstall);
+    fireEvent.click(confirmUninstall);
+    await waitFor(() => expect(calls).toHaveLength(5));
+    expect(calls[4]).toEqual({
+      pluginId: "dsh",
+      body: { uninstall: true, fingerprint: dshPlugin.fingerprint },
+    });
+    gate.release?.();
+    await waitFor(() =>
+      expect(screen.queryByRole("heading", { name: "DSH Runtime" })).toBeNull(),
+    );
+  });
+
+  it("keeps the lock through chained mutations after the first request settles", async () => {
+    const fixture = createTestTeamHubRuntime();
+    const { items } =
+      await fixture.client.listTenantLocalComputers("tenant-northstar");
+    const computerId = items[0]!.computer_id;
+    let plugin: TeamHubLocalComputerPlugin = {
+      ...readyDshHarness,
+      enabled: false,
+      allowed_env: [],
+      configured_env_keys: [],
+      capabilities: ["connector"],
+      connectors: [
+        {
+          id: "chat",
+          name: "Chat",
+          transport: "stdio",
+          status: "disabled",
+          authorization: "required",
+          tool_count: 0,
+        },
+      ],
+    };
+    const calls: Record<string, unknown>[] = [];
+    let releaseSecondRequest: (() => void) | undefined;
+    fixture.server.on("GET", "/v0/tenants/{tenantId}/local-computers", () => ({
+      items: [
+        {
+          ...items[0]!,
+          computer_id: computerId,
+          status: "online",
+          local_plugins: [plugin],
+        },
+      ],
+    }));
+    fixture.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/local-computers/{computerId}/local-plugins/{pluginId}",
+      async ({ request }) => {
+        const body = (await request.json()) as Record<string, unknown>;
+        calls.push(body);
+        if (body.enabled === true) {
+          plugin = {
+            ...plugin,
+            enabled: true,
+            status: "ready",
+            connectors: [
+              {
+                id: "chat",
+                name: "Chat",
+                transport: "stdio",
+                status: "authentication_required",
+                authorization: "required",
+                tool_count: 0,
+              },
+            ],
+          };
+          return {
+            computer_id: computerId,
+            viewer_is_owner: true,
+            online: true,
+            plugin,
+          };
+        }
+        if (body.authorize_connector === "chat") {
+          await new Promise<void>((resolve) => {
+            releaseSecondRequest = resolve;
+          });
+          plugin = {
+            ...plugin,
+            connectors: [
+              {
+                id: "chat",
+                name: "Chat",
+                transport: "stdio",
+                status: "ready",
+                authorization: "ready",
+                tool_count: 1,
+              },
+            ],
+          };
+        } else {
+          plugin = { ...plugin, enabled: false };
+        }
+        return {
+          computer_id: computerId,
+          viewer_is_owner: true,
+          online: true,
+          plugin,
+        };
+      },
+    );
+
+    renderPlugins(fixture);
+    const toggle = await screen.findByRole("switch", {
+      name: "Enable DeepSeek Harness",
+    });
+    fireEvent.click(toggle);
+
+    // The first request settled and triggered the chained authorization request.
+    await waitFor(() => expect(calls).toHaveLength(2));
+    fireEvent.click(toggle);
+    expect(calls).toHaveLength(2);
+
+    releaseSecondRequest?.();
+    await waitFor(() => expect(toggle).toBeEnabled());
+    fireEvent.click(toggle);
+    await waitFor(() => expect(calls).toHaveLength(3));
+    expect(calls).toEqual([
+      { enabled: true, fingerprint: readyDshHarness.fingerprint },
+      { authorize_connector: "chat", fingerprint: readyDshHarness.fingerprint },
+      { enabled: false, fingerprint: readyDshHarness.fingerprint },
+    ]);
+  });
+
+  it("sanitizes 502 raw Unix socket errors and handles malformed 200 OK {} without V8 TypeError (P1-07)", async () => {
+    const fixture = createTestTeamHubRuntime();
+    const { items } =
+      await fixture.client.listTenantLocalComputers("tenant-northstar");
+    const plugin: TeamHubLocalComputerPlugin = {
+      ...readyDshHarness,
+      id: "dsh",
+      name: "DSH Runtime",
+      enabled: false,
+      allowed_env: [],
+      configured_env_keys: [],
+      capabilities: ["runtime", "skill"],
+    };
+    let attempt = 0;
+    fixture.server.on("GET", "/v0/tenants/{tenantId}/local-computers", () => ({
+      items: [{ ...items[0]!, status: "online", local_plugins: [plugin] }],
+    }));
+    fixture.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/local-computers/{computerId}/local-plugins/{pluginId}",
+      () => {
+        attempt += 1;
+        if (attempt === 1) {
+          return teamHubErrorResponse(
+            502,
+            "LOCAL_PLUGIN_UNAVAILABLE",
+            "dial unix /Users/victim/.lingerx/run/daemon.sock: connect: ENOENT",
+          );
+        }
+        return {};
+      },
+    );
+
+    renderPlugins(fixture);
+    const toggle = await screen.findByRole("switch", {
+      name: "Enable DSH Runtime",
+    });
+    fireEvent.click(toggle);
+
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent(
+      "Update LingerX on this computer to configure external local plugins.",
+    );
+    expect(alert.textContent).not.toMatch(
+      /\/Users\/victim|daemon\.sock|ENOENT|dial unix/,
+    );
+
+    // Second click receives malformed `200 OK {}` without throwing raw V8 TypeError.
+    await waitFor(() => expect(toggle).toBeEnabled());
+    fireEvent.click(toggle);
+    await waitFor(() => expect(attempt).toBe(2));
+    await waitFor(() => expect(toggle).toBeEnabled());
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
 });

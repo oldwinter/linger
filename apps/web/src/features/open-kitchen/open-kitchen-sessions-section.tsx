@@ -679,7 +679,10 @@ export function OpenKitchenSessionsSection({
         ) : (
           <ul className="mt-3 divide-y divide-border rounded-lg border border-border">
             {sites.map((site) => {
-              const busy = signingOutDomain === site.domain;
+              const signOutLabel =
+                signingOutDomain === site.domain
+                  ? t(m.sessionsSigningOutSite)
+                  : t(m.sessionsSignOutSite);
               return (
                 <li
                   className="flex flex-wrap items-center justify-between gap-2 px-3 py-2.5 sm:flex-nowrap"
@@ -707,6 +710,7 @@ export function OpenKitchenSessionsSection({
                     </div>
                   </div>
                   <Button
+                    aria-label={`${signOutLabel}: ${site.domain}`}
                     data-voice-risk="never"
                     disabled={signingOutDomain !== null || clearingAll}
                     onClick={() => void handleSignOut(site.domain)}
@@ -714,11 +718,7 @@ export function OpenKitchenSessionsSection({
                     tone="ghost"
                   >
                     <Icon icon={Logout03Icon} size={13} />
-                    <span>
-                      {busy
-                        ? t(m.sessionsSigningOutSite)
-                        : t(m.sessionsSignOutSite)}
-                    </span>
+                    <span>{signOutLabel}</span>
                   </Button>
                 </li>
               );

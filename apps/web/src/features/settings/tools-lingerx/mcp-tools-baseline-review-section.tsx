@@ -30,6 +30,7 @@ import {
   isStorageError,
   isTerminalDecisionStatus,
   localMcpToolsBaselinesQueryKey,
+  normalizeBaselines,
   pruneNoticesForComputer,
   type LocalMcpToolsBaselinesView,
   type McpToolBaselinePendingView,
@@ -43,6 +44,14 @@ import {
 } from "./mcp-tools-baseline-pending-card";
 
 export { localMcpToolsBaselinesQueryKey };
+
+interface ReviewTarget {
+  readonly computerId: string;
+  readonly computerName: string;
+  readonly expectedDigest: string;
+  readonly serverKey: string;
+  readonly lockKey: string;
+}
 
 /**
  * Calm conditional MCP tool-change review panel embedded inside
@@ -80,6 +89,7 @@ export function McpToolsBaselineReviewSection({
     useState<PendingConfirmationDialogState | null>(null);
   const [confirmError, setConfirmError] = useState<string | null>(null);
   const mountedRef = useRef(true);
+  const inFlight = useRef(new Set<string>());
 
   useEffect(() => {
     mountedRef.current = true;
@@ -113,6 +123,7 @@ export function McpToolsBaselineReviewSection({
       },
       queryKey: localMcpToolsBaselinesQueryKey(tenantId, item.computer_id),
       retry: false,
+      select: normalizeBaselines,
     })),
   });
 
@@ -448,15 +459,32 @@ export function McpToolsBaselineReviewSection({
     }
   }
 
+  function submitOnce(lockKey: string, submit: () => void) {
+    if (inFlight.current.has(lockKey)) return;
+    inFlight.current.add(lockKey);
+    try {
+      submit();
+    } catch (error) {
+      inFlight.current.delete(lockKey);
+      throw error;
+    }
+  }
+
+  function releaseLock(
+    _data: unknown,
+    _error: unknown,
+    { lockKey }: { lockKey: string },
+  ) {
+    inFlight.current.delete(lockKey);
+  }
+
   const startApprovalMutation = useMutation({
-    mutationFn: async (input: {
-      readonly computerId: string;
-      readonly computerName: string;
-      readonly expectedDigest: string;
-      readonly isInitial: boolean;
-      readonly serverId: string;
-      readonly serverKey: string;
-    }) => {
+    mutationFn: async (
+      input: ReviewTarget & {
+        readonly isInitial: boolean;
+        readonly serverId: string;
+      },
+    ) => {
       const confirmation = await teamHubData(
         client.api.POST(
           "/v0/tenants/{tenantId}/local-computers/{computerId}/mcp-tools-baselines/approve",
@@ -469,8 +497,18 @@ export function McpToolsBaselineReviewSection({
           },
         ),
       );
+      const action = confirmation?.cli_action_confirmation;
+      if (
+        !action ||
+        typeof action.action_code !== "string" ||
+        typeof confirmation.decision_id !== "string" ||
+        !confirmation.decision_id.trim()
+      ) {
+        throw new Error("Invalid MCP baseline confirmation");
+      }
       return { confirmation, input };
     },
+    onSettled: releaseLock,
     onError: (error, variables) => {
       reportActionError(
         error,
@@ -497,6 +535,7 @@ export function McpToolsBaselineReviewSection({
   const confirmDecisionMutation = useMutation({
     mutationFn: async (input: {
       readonly decision: "approve" | "deny";
+      readonly lockKey: string;
       readonly state: PendingConfirmationDialogState;
     }) => {
       const { confirmation } = input.state;
@@ -525,6 +564,7 @@ export function McpToolsBaselineReviewSection({
         decided,
       );
     },
+    onSettled: releaseLock,
     onError: async (error, variables) => {
       if (variables.decision === "deny") {
         // Re-read the card from the server before assuming whether deny failed
@@ -569,12 +609,9 @@ export function McpToolsBaselineReviewSection({
   });
 
   const rejectMutation = useMutation({
-    mutationFn: async (input: {
-      readonly computerId: string;
-      readonly computerName: string;
-      readonly expectedDigest: string;
-      readonly serverKey: string;
-    }): Promise<LocalMcpToolsBaselinesView> =>
+    mutationFn: async (
+      input: ReviewTarget,
+    ): Promise<LocalMcpToolsBaselinesView> =>
       teamHubData(
         client.api.POST(
           "/v0/tenants/{tenantId}/local-computers/{computerId}/mcp-tools-baselines/reject",
@@ -587,6 +624,7 @@ export function McpToolsBaselineReviewSection({
           },
         ),
       ),
+    onSettled: releaseLock,
     onError: (error, variables) => {
       reportActionError(
         error,
@@ -604,6 +642,19 @@ export function McpToolsBaselineReviewSection({
       clearNotice(variables.computerId, variables.serverKey);
     },
   });
+
+  function submitDecision(decision: "approve" | "deny") {
+    if (!pendingConfirmation) return;
+    const lockKey = `decision:${pendingConfirmation.confirmation.decision_id}`;
+    submitOnce(lockKey, () => {
+      setConfirmError(null);
+      confirmDecisionMutation.mutate({
+        decision,
+        lockKey,
+        state: pendingConfirmation,
+      });
+    });
+  }
 
   const displayedHasError = Boolean(displayedQuery?.isError);
   const displayedHasAttention = hasAttention(displayedData);
@@ -659,8 +710,39 @@ export function McpToolsBaselineReviewSection({
   }
 
   const allInitial =
-    pending.length > 0 && pending.every((item) => item.diff.initial_unverified);
-  const someInitial = pending.some((item) => item.diff.initial_unverified);
+    pending.length > 0 &&
+    pending.every((item) => item.diff?.initial_unverified);
+  const someInitial = pending.some((item) => item.diff?.initial_unverified);
+  const computerName = displayedComputer.display_name;
+
+  function submitReview(
+    item: McpToolBaselinePendingView,
+    action: "approve" | "reject",
+  ) {
+    const lockKey = JSON.stringify([
+      tenantId,
+      displayedComputerId,
+      item.server_key,
+    ]);
+    const target = {
+      computerId: displayedComputerId,
+      computerName,
+      expectedDigest: item.pending_digest,
+      serverKey: item.server_key,
+      lockKey,
+    };
+    submitOnce(lockKey, () => {
+      if (action === "reject") {
+        rejectMutation.mutate(target);
+      } else {
+        startApprovalMutation.mutate({
+          ...target,
+          isInitial: Boolean(item.diff?.initial_unverified),
+          serverId: item.server_id,
+        });
+      }
+    });
+  }
 
   const sectionTitle = allInitial
     ? t(bm.sectionTitleInitial)
@@ -670,14 +752,14 @@ export function McpToolsBaselineReviewSection({
       ? undefined
       : allInitial
         ? t(bm.sectionDescriptionInitial, {
-            computer: displayedComputer.display_name,
+            computer: computerName,
           })
         : someInitial
           ? t(bm.sectionDescriptionMixed, {
-              computer: displayedComputer.display_name,
+              computer: computerName,
             })
           : t(bm.sectionDescription, {
-              computer: displayedComputer.display_name,
+              computer: computerName,
             });
 
   const loadErrorIsStorage = isStorageError(displayedQuery?.error);
@@ -709,7 +791,7 @@ export function McpToolsBaselineReviewSection({
         title={sectionTitle}
       >
         <McpToolsBaselineStatusNotices
-          computerName={displayedComputer.display_name}
+          computerName={computerName}
           displayedHasError={displayedHasError}
           failClosed={Boolean(displayedData?.fail_closed)}
           isFetching={Boolean(displayedQuery?.isFetching)}
@@ -729,24 +811,8 @@ export function McpToolsBaselineReviewSection({
           failClosed={Boolean(displayedData?.fail_closed)}
           isFetching={Boolean(displayedQuery?.isFetching)}
           noticeByKey={noticeByKey}
-          onApprove={(item) =>
-            startApprovalMutation.mutate({
-              computerId: displayedComputerId,
-              computerName: displayedComputer.display_name,
-              expectedDigest: item.pending_digest,
-              isInitial: Boolean(item.diff.initial_unverified),
-              serverId: item.server_id,
-              serverKey: item.server_key,
-            })
-          }
-          onReject={(item) =>
-            rejectMutation.mutate({
-              computerId: displayedComputerId,
-              computerName: displayedComputer.display_name,
-              expectedDigest: item.pending_digest,
-              serverKey: item.server_key,
-            })
-          }
+          onApprove={(item) => submitReview(item, "approve")}
+          onReject={(item) => submitReview(item, "reject")}
           onRetryRow={(target) =>
             handleRetryRefresh(displayedComputerId, target)
           }
@@ -772,22 +838,8 @@ export function McpToolsBaselineReviewSection({
 
       <McpToolsBaselineConfirmModal
         confirmError={confirmError}
-        onCancel={() => {
-          if (!pendingConfirmation || confirmDecisionMutation.isPending) return;
-          setConfirmError(null);
-          confirmDecisionMutation.mutate({
-            decision: "deny",
-            state: pendingConfirmation,
-          });
-        }}
-        onConfirm={() => {
-          if (!pendingConfirmation || confirmDecisionMutation.isPending) return;
-          setConfirmError(null);
-          confirmDecisionMutation.mutate({
-            decision: "approve",
-            state: pendingConfirmation,
-          });
-        }}
+        onCancel={() => submitDecision("deny")}
+        onConfirm={() => submitDecision("approve")}
         pending={confirmDecisionMutation.isPending}
         pendingConfirmation={pendingConfirmation}
       />

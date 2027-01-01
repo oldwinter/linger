@@ -8,7 +8,10 @@ import type {
 import type { Translate } from "@/i18n/language";
 import type { Message } from "@/i18n/messages";
 
-import { voiceInventoryItems } from "./voice-inventory";
+import {
+  normalizeLocalTtsModels,
+  normalizeLocalTtsVoices,
+} from "./voice-inventory-normalize";
 import { voiceSettingsMessages as m } from "./voice-settings.messages";
 import { fallbackReasonCopy } from "./voice-speech-copy";
 
@@ -73,13 +76,17 @@ const JAPANESE_VOICE_DISPLAY_NAMES: Readonly<Record<string, string>> = {
 };
 
 export function formatTtsVoiceLabel(voice: TeamHubLocalTtsVoice): string {
+  if (!voice || typeof voice !== "object") return "";
+  const id = typeof voice.id === "string" ? voice.id : "";
   if (
     primaryLangSubtag(voice.language) === "ja" &&
-    Object.hasOwn(JAPANESE_VOICE_DISPLAY_NAMES, voice.id)
+    id.length > 0 &&
+    Object.hasOwn(JAPANESE_VOICE_DISPLAY_NAMES, id)
   ) {
-    return JAPANESE_VOICE_DISPLAY_NAMES[voice.id]!;
+    return JAPANESE_VOICE_DISPLAY_NAMES[id]!;
   }
-  return voice.name;
+  const name = typeof voice.name === "string" ? voice.name.trim() : "";
+  return name || id;
 }
 
 function ttsVoiceLanguageRank(language: string | undefined): number {
@@ -97,7 +104,7 @@ function ttsVoiceLanguageRank(language: string | undefined): number {
 export function sortLocalTtsVoices(
   voices: readonly TeamHubLocalTtsVoice[],
 ): TeamHubLocalTtsVoice[] {
-  return voiceInventoryItems(voices).sort(
+  return normalizeLocalTtsVoices(voices).sort(
     (left, right) =>
       ttsVoiceLanguageRank(left.language) -
       ttsVoiceLanguageRank(right.language),
@@ -163,7 +170,7 @@ const APPLE_VOICE_URI_RE =
 function appleVoiceUriParts(
   uri: string | undefined,
 ): { readonly speaker: string; readonly tier: string } | undefined {
-  if (!uri) return undefined;
+  if (typeof uri !== "string" || !uri) return undefined;
   const match = APPLE_VOICE_URI_RE.exec(uri.trim());
   if (!match) return undefined;
   return { speaker: match[3]!, tier: match[1]! };
@@ -172,11 +179,13 @@ function appleVoiceUriParts(
 function formatSystemVoiceLabel(voice: SystemVoiceDescriptor): string {
   // Drop trailing Windows " - <Language (Region)>" suffixes while preserving
   // speaker names and quality markers such as "Online (Natural)" or "(Enhanced)".
-  const trimmed = voice.name.split(/\s+-\s+/u)[0]?.trim();
-  return trimmed || voice.name;
+  const rawName = typeof voice.name === "string" ? voice.name : "";
+  const trimmed = rawName.split(/\s+-\s+/u)[0]?.trim();
+  return trimmed || rawName;
 }
 
 function extractSystemVoiceBaseName(name: string): string {
+  if (typeof name !== "string" || !name) return "";
   // Strip ASCII "(" or fullwidth "\uFF08" parenthetical suffixes and Windows
   // " - <Locale>" suffixes so OS voice matching stays independent of OS locale.
   const uriParts = appleVoiceUriParts(name);
@@ -206,7 +215,8 @@ function systemVoiceSpeakerKey(voice: SystemVoiceDescriptor): string {
 export function isLowPrioritySystemVoice(
   voice: Pick<SystemVoiceDescriptor, "name" | "voiceURI">,
 ): boolean {
-  const uri = voice.voiceURI;
+  if (!voice || typeof voice !== "object") return false;
+  const uri = typeof voice.voiceURI === "string" ? voice.voiceURI : "";
   if (
     uri &&
     LOW_PRIORITY_SYSTEM_URI_PREFIXES.some((prefix) => uri.startsWith(prefix))
@@ -219,7 +229,7 @@ export function isLowPrioritySystemVoice(
 }
 
 function isMicrosoftNaturalVoice(voice: SystemVoiceDescriptor): boolean {
-  const lower = voice.name.toLowerCase();
+  const lower = typeof voice.name === "string" ? voice.name.toLowerCase() : "";
   return lower.startsWith("microsoft ") && /\bnatural\b/u.test(lower);
 }
 
@@ -228,8 +238,9 @@ function isReliableOsVoice(voice: SystemVoiceDescriptor): boolean {
 }
 
 function voiceQualityRank(voice: SystemVoiceDescriptor): number {
-  const uri = voice.voiceURI ?? "";
-  const lowerName = voice.name.toLowerCase();
+  const uri = typeof voice.voiceURI === "string" ? voice.voiceURI : "";
+  const lowerName =
+    typeof voice.name === "string" ? voice.name.toLowerCase() : "";
   if (
     uri.startsWith("com.apple.voice.premium.") ||
     /\bpremium\b/u.test(lowerName)
@@ -255,12 +266,13 @@ function voiceQualityRank(voice: SystemVoiceDescriptor): number {
 }
 
 function primaryLangSubtag(tag: string | undefined): string {
-  if (!tag) return "";
+  if (typeof tag !== "string" || !tag) return "";
   return tag.trim().toLowerCase().split(/[-_]/)[0] ?? "";
 }
 
 function normalizedLangTag(tag: string | undefined): string {
-  return (tag ?? "").trim().toLowerCase().replace(/_/gu, "-");
+  if (typeof tag !== "string" || !tag) return "";
+  return tag.trim().toLowerCase().replace(/_/gu, "-");
 }
 
 function deduplicateSystemVoiceVariants<T extends SystemVoiceDescriptor>(
@@ -270,9 +282,10 @@ function deduplicateSystemVoiceVariants<T extends SystemVoiceDescriptor>(
   for (const voice of voices) {
     const speakerKey = systemVoiceSpeakerKey(voice);
     const langKey = normalizedLangTag(voice.lang);
-    const dedupeKey = speakerKey
-      ? `${speakerKey}|${langKey}`
-      : voice.voiceURI || voice.name;
+    const uriOrName =
+      (typeof voice.voiceURI === "string" && voice.voiceURI) ||
+      (typeof voice.name === "string" ? voice.name : "");
+    const dedupeKey = speakerKey ? `${speakerKey}|${langKey}` : uriOrName;
     const existing = bestBySpeaker.get(dedupeKey);
     if (!existing) {
       bestBySpeaker.set(dedupeKey, voice);
@@ -333,8 +346,12 @@ function curatedSystemVoicePool<T extends SystemVoiceDescriptor>(
 } {
   const seen = new Set<string>();
   const unique: T[] = [];
-  for (const voice of voices) {
-    const id = voice.voiceURI || voice.name;
+  const safeVoices = Array.isArray(voices) ? voices : [];
+  for (const voice of safeVoices) {
+    if (!voice || typeof voice !== "object" || Array.isArray(voice)) continue;
+    const uri = typeof voice.voiceURI === "string" ? voice.voiceURI.trim() : "";
+    const name = typeof voice.name === "string" ? voice.name.trim() : "";
+    const id = uri || name;
     if (!id || seen.has(id)) continue;
     seen.add(id);
     unique.push(voice);
@@ -433,9 +450,18 @@ export function resolvePlayableSystemVoice<T extends SystemVoiceDescriptor>(
   requestedVoiceId: string | undefined,
   preferredLanguages?: readonly string[],
 ): T | undefined {
-  const trimmed = requestedVoiceId?.trim();
+  const trimmed =
+    typeof requestedVoiceId === "string" ? requestedVoiceId.trim() : "";
+  const safeVoices = Array.isArray(voices)
+    ? voices.filter(
+        (candidate): candidate is T =>
+          candidate !== null &&
+          typeof candidate === "object" &&
+          !Array.isArray(candidate),
+      )
+    : [];
   if (trimmed) {
-    const direct = voices.find(
+    const direct = safeVoices.find(
       (candidate) =>
         (candidate.voiceURI === trimmed || candidate.name === trimmed) &&
         !isLowPrioritySystemVoice(candidate),
@@ -450,7 +476,7 @@ export function resolvePlayableSystemVoice<T extends SystemVoiceDescriptor>(
       const requestedKey = normalizeSystemVoiceSpeakerKey(trimmed);
       if (requestedKey) {
         const { activePool } = curatedSystemVoicePool(
-          voices,
+          safeVoices,
           preferredLanguages,
         );
         const bySpeaker = activePool.find(
@@ -460,14 +486,14 @@ export function resolvePlayableSystemVoice<T extends SystemVoiceDescriptor>(
       }
     }
   }
-  return selectDefaultSystemVoice(voices, preferredLanguages);
+  return selectDefaultSystemVoice(safeVoices, preferredLanguages);
 }
 
 export function resolveSelectedTtsModel(
   entries: readonly TeamHubLocalTtsModel[],
   configuredModelId: string | null | undefined,
 ): TeamHubLocalTtsModel | undefined {
-  const models = voiceInventoryItems(entries);
+  const models = normalizeLocalTtsModels(entries);
   if (models.length === 0) return undefined;
   if (configuredModelId) {
     return models.find((item) => item.id === configuredModelId);

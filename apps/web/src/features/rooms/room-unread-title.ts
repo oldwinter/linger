@@ -8,16 +8,11 @@ import { wrappedLingerxMessages } from "@/features/wrapped-lingerx/wrapped.messa
 import type { Translate } from "@/i18n/language";
 
 import { agentInfoMessages } from "./members/agent-info.messages";
+import { roomDisplayName } from "./room-display-name";
 import { navigationMessages } from "./room-navigation.messages";
 import { roomSurfaceMessages } from "./room-surface.messages";
 
 const DISPLAY_LIMIT = 99;
-
-function roomDisplayName(room: TeamHubRoomListItem): string {
-  return room.kind === "direct" && room.direct_peer?.display_name
-    ? room.direct_peer.display_name
-    : room.name;
-}
 
 function safeDecodeSegment(segment: string): string {
   try {
@@ -57,7 +52,7 @@ export function resolveShellPageTitle({
       (segments[1] ? safeDecodeSegment(segments[1]) : undefined);
     if (roomId) {
       const activeRoom = rooms?.find((room) => room.id === roomId);
-      const roomName = activeRoom ? roomDisplayName(activeRoom).trim() : "";
+      const roomName = activeRoom ? roomDisplayName(activeRoom, t).trim() : "";
       if (roomName) return roomName;
     }
     return t(navigationMessages.messages);

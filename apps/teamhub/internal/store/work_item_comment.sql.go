@@ -735,23 +735,61 @@ FROM work_items wi
 WHERE wi.tenant_id=$1::text
   AND ($2::text = '' OR wi.kind=$2::text)
   AND ($3::text = '' OR wi.state=$3::text)
-  AND ($4::text = '' OR wi.parent_work_item_id=$4::text)
-  AND ($5::boolean OR wi.archived_at IS NULL)
   AND (
-      $6::text = '' OR EXISTS (
+      $4::text = ''
+      OR (
+          wi.parent_work_item_id = $4::text
+          AND EXISTS (
+              SELECT 1
+              FROM work_items parent_wi
+              WHERE parent_wi.id = $4::text
+                AND parent_wi.tenant_id = wi.tenant_id
+                AND (
+                    parent_wi.created_by_actor_id = $5::text
+                    OR EXISTS (
+                        SELECT 1 FROM work_item_assignments pa
+                        WHERE pa.work_item_id = parent_wi.id
+                          AND pa.tenant_id = parent_wi.tenant_id
+                          AND pa.actor_id = $5::text
+                    )
+                    OR EXISTS (
+                        SELECT 1 FROM work_item_description_references pr
+                        WHERE pr.work_item_id = parent_wi.id
+                          AND pr.tenant_id = parent_wi.tenant_id
+                          AND pr.actor_id = $5::text
+                    )
+                    OR EXISTS (
+                        SELECT 1 FROM work_item_comment_references pr
+                        WHERE pr.work_item_id = parent_wi.id
+                          AND pr.tenant_id = parent_wi.tenant_id
+                          AND pr.actor_id = $5::text
+                    )
+                    OR EXISTS (
+                        SELECT 1 FROM work_item_access_grants pg
+                        WHERE pg.work_item_id = parent_wi.id
+                          AND pg.tenant_id = parent_wi.tenant_id
+                          AND pg.actor_id = $5::text
+                    )
+                )
+          )
+      )
+  )
+  AND ($6::boolean OR wi.archived_at IS NULL)
+  AND (
+      $7::text = '' OR EXISTS (
           SELECT 1 FROM work_item_room_links link
           WHERE link.work_item_id=wi.id
             AND link.tenant_id=wi.tenant_id
             AND link.link_type='work'
-            AND link.room_id=$6::text
+            AND link.room_id=$7::text
       )
   )
   AND (
-      wi.created_by_actor_id=$7::text OR
-      EXISTS (SELECT 1 FROM work_item_assignments a WHERE a.work_item_id=wi.id AND a.actor_id=$7::text) OR
-      EXISTS (SELECT 1 FROM work_item_description_references r WHERE r.work_item_id=wi.id AND r.actor_id=$7::text) OR
-      EXISTS (SELECT 1 FROM work_item_comment_references r WHERE r.work_item_id=wi.id AND r.actor_id=$7::text) OR
-      EXISTS (SELECT 1 FROM work_item_access_grants g WHERE g.work_item_id=wi.id AND g.actor_id=$7::text)
+      wi.created_by_actor_id=$5::text OR
+      EXISTS (SELECT 1 FROM work_item_assignments a WHERE a.work_item_id=wi.id AND a.actor_id=$5::text) OR
+      EXISTS (SELECT 1 FROM work_item_description_references r WHERE r.work_item_id=wi.id AND r.actor_id=$5::text) OR
+      EXISTS (SELECT 1 FROM work_item_comment_references r WHERE r.work_item_id=wi.id AND r.actor_id=$5::text) OR
+      EXISTS (SELECT 1 FROM work_item_access_grants g WHERE g.work_item_id=wi.id AND g.actor_id=$5::text)
   )
   AND (
       NOT $8::boolean OR
@@ -766,9 +804,9 @@ type ListWorkItemsForAgentParams struct {
 	KindFilter             string             `json:"kind_filter"`
 	StateFilter            string             `json:"state_filter"`
 	ParentWorkItemIDFilter string             `json:"parent_work_item_id_filter"`
+	AgentActorID           string             `json:"agent_actor_id"`
 	IncludeArchived        bool               `json:"include_archived"`
 	WorkRoomID             string             `json:"work_room_id"`
-	AgentActorID           string             `json:"agent_actor_id"`
 	HasCursor              bool               `json:"has_cursor"`
 	CursorUpdatedAt        pgtype.Timestamptz `json:"cursor_updated_at"`
 	CursorID               string             `json:"cursor_id"`
@@ -781,9 +819,9 @@ func (q *Queries) ListWorkItemsForAgent(ctx context.Context, arg ListWorkItemsFo
 		arg.KindFilter,
 		arg.StateFilter,
 		arg.ParentWorkItemIDFilter,
+		arg.AgentActorID,
 		arg.IncludeArchived,
 		arg.WorkRoomID,
-		arg.AgentActorID,
 		arg.HasCursor,
 		arg.CursorUpdatedAt,
 		arg.CursorID,

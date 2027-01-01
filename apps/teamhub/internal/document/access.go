@@ -2,11 +2,13 @@ package document
 
 import (
 	"context"
+	"errors"
 	"sort"
 	"strings"
 	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 )
 
 type bindingAccessActor struct {
@@ -15,52 +17,33 @@ type bindingAccessActor struct {
 }
 
 // CanReadInTx applies the read rule of Get without loading the Document by
-// delegating to resolve_human_document_access_v2.
+// delegating to the strict Human Document access query.
 func CanReadInTx(ctx context.Context, tx pgx.Tx, accountID, documentID string) (bool, error) {
 	if tx == nil || accountID == "" || documentID == "" {
 		return false, ErrInvalidInput
 	}
-	var readable bool
-	err := tx.QueryRow(ctx, `SELECT EXISTS(
-		SELECT 1 FROM resolve_human_document_access_v2($1, $2) access
-		WHERE access.can_read)`,
-		accountID, documentID).Scan(&readable)
-	return readable, err
+	access, err := resolve_human_document_access_v2(ctx, tx, accountID, documentID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return access.CanRead, nil
 }
 
-// RecomputeRoomMemberRevocationAccess invalidates the actor's access to every
-// active Document whose authority may change when a Room membership is revoked.
-func RecomputeRoomMemberRevocationAccess(
+// resolve_human_document_access_v2 delegates to ResolveHumanDocumentAccessV2Strict
+// so CanReadInTx enforces root-room participation, side-chat ownership, and
+// active enterprise membership without modifying database migrations.
+func resolve_human_document_access_v2(
 	ctx context.Context,
 	tx pgx.Tx,
-	tenantID, roomID, actorID, initiatedByActorID string,
-) error {
-	rows, err := tx.Query(ctx, `SELECT binding.document_id
-		FROM document_context_bindings binding
-		JOIN documents document ON document.id=binding.document_id
-			AND document.tenant_id=$1 AND document.status='active'
-		WHERE binding.tenant_id=$1 AND binding.binding_kind='room'
-		  AND binding.room_id=$2 AND binding.status='active'
-		ORDER BY binding.document_id
-		FOR KEY SHARE OF document`, tenantID, roomID)
-	if err != nil {
-		return err
-	}
-	documentIDs := make([]string, 0)
-	for rows.Next() {
-		var documentID string
-		if err := rows.Scan(&documentID); err != nil {
-			rows.Close()
-			return err
-		}
-		documentIDs = append(documentIDs, documentID)
-	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return err
-	}
-	rows.Close()
-	return invalidateDocumentsActorsAccess(ctx, tx, tenantID, documentIDs, []string{actorID}, initiatedByActorID)
+	accountID, documentID string,
+) (store.ResolveHumanDocumentAccessV2StrictRow, error) {
+	return store.New(tx).ResolveHumanDocumentAccessV2Strict(ctx, store.ResolveHumanDocumentAccessV2StrictParams{
+		AccountID:  accountID,
+		DocumentID: documentID,
+	})
 }
 
 // LockTaskBoundDocuments takes the advisory Document locks for every Document
@@ -409,6 +392,32 @@ func actorsWithoutWriteAccess(
 	rows, err := tx.Query(ctx, `WITH target_docs AS (
 		SELECT DISTINCT id AS document_id FROM unnest($2::text[]) AS t(id)
 	), target_actors AS (
+		SELECT DISTINCT t.id AS actor_id
+		FROM unnest($3::text[]) AS t(id)
+		JOIN actors a ON a.id=t.id AND a.tenant_id=$1
+		LEFT JOIN agent_registrations ag
+		  ON ag.actor_id=a.id AND ag.tenant_id=a.tenant_id
+		LEFT JOIN actors ag_owner
+		  ON ag_owner.id=COALESCE(ag.represented_human_actor_id, ag.user_artifact_owner_actor_id, ag.created_by_actor_id)
+		 AND ag_owner.tenant_id=a.tenant_id
+		 AND ag_owner.kind='human'
+		WHERE (
+		      a.kind <> 'human'
+		      OR NOT EXISTS (
+		          SELECT 1 FROM enterprise_memberships em
+		          WHERE em.tenant_id=a.tenant_id AND em.status <> 'active'
+		            AND (em.actor_id=a.id OR (a.account_id IS NOT NULL AND em.account_id=a.account_id))
+		      )
+		  )
+		  AND (
+		      ag_owner.id IS NULL
+		      OR NOT EXISTS (
+		          SELECT 1 FROM enterprise_memberships em
+		          WHERE em.tenant_id=ag_owner.tenant_id AND em.status <> 'active'
+		            AND (em.actor_id=ag_owner.id OR (ag_owner.account_id IS NOT NULL AND em.account_id=ag_owner.account_id))
+		      )
+		  )
+	), all_requested_actors AS (
 		SELECT DISTINCT id AS actor_id FROM unnest($3::text[]) AS t(id)
 	), doc_state AS (
 		SELECT document.id AS document_id,
@@ -495,11 +504,41 @@ func actorsWithoutWriteAccess(
 		 AND binding.role IN ('editor','manager')
 		JOIN rooms room
 		  ON room.id=binding.room_id AND room.tenant_id=binding.tenant_id
-		 AND room.deletion_started_at IS NULL
+		 AND room.deleted_at IS NULL AND room.deletion_started_at IS NULL
+		JOIN rooms access_room
+		  ON access_room.id=COALESCE(room.parent_room_id, room.id) AND access_room.tenant_id=binding.tenant_id
+		 AND access_room.deleted_at IS NULL AND access_room.deletion_started_at IS NULL
+		 AND access_room.parent_room_id IS NULL
 		JOIN active_room_members member
-		  ON member.room_id=binding.room_id AND member.tenant_id=binding.tenant_id
+		  ON member.room_id=access_room.id AND member.tenant_id=binding.tenant_id
 		JOIN target_actors target ON target.actor_id=member.actor_id
+		JOIN actors member_actor ON member_actor.id=target.actor_id AND member_actor.tenant_id=doc.tenant_id
+		LEFT JOIN agent_registrations member_reg
+		  ON member_reg.actor_id=member_actor.id AND member_reg.tenant_id=member_actor.tenant_id
 		WHERE NOT doc.is_wiki_page
+		  AND (room.side_chat_kind <> 'btw' OR member_actor.kind='agent' OR room.owner_human_actor_id=member_actor.id)
+		  AND (access_room.side_chat_kind <> 'btw' OR member_actor.kind='agent' OR access_room.owner_human_actor_id=member_actor.id)
+		  AND room_actor_participating(access_room.id, target.actor_id)
+		  AND (
+		      member_reg.actor_id IS NULL
+		      OR member_reg.agent_type <> 'anotherme'
+		      OR member_reg.represented_human_actor_id IS NULL
+		      OR (
+		          (room.side_chat_kind <> 'btw' OR room.owner_human_actor_id=member_reg.represented_human_actor_id)
+		          AND (access_room.side_chat_kind <> 'btw' OR access_room.owner_human_actor_id=member_reg.represented_human_actor_id)
+		          AND EXISTS (
+		              SELECT 1 FROM active_room_members owner_member
+		              WHERE owner_member.room_id=access_room.id AND owner_member.tenant_id=access_room.tenant_id
+		                AND owner_member.actor_id=member_reg.represented_human_actor_id
+		          )
+		          AND room_actor_participating(access_room.id, member_reg.represented_human_actor_id)
+		      )
+		  )
+		  AND (member_actor.kind <> 'human' OR NOT EXISTS (
+		      SELECT 1 FROM enterprise_memberships em
+		      WHERE em.tenant_id=member_actor.tenant_id AND em.status <> 'active'
+		        AND (em.actor_id=member_actor.id OR (member_actor.account_id IS NOT NULL AND em.account_id=member_actor.account_id))
+		  ))
 		UNION
 		SELECT doc.document_id,target.actor_id
 		FROM doc_state doc
@@ -538,7 +577,7 @@ func actorsWithoutWriteAccess(
 	)
 	SELECT doc.document_id,actor.actor_id
 	FROM target_docs doc
-	CROSS JOIN target_actors actor
+	CROSS JOIN all_requested_actors actor
 	LEFT JOIN writable_pairs writable
 	  ON writable.document_id=doc.document_id AND writable.actor_id=actor.actor_id
 	WHERE writable.document_id IS NULL
@@ -580,7 +619,33 @@ func currentActorAccess(
 	// Documents require explicit ownership, sponsor relationship, direct share,
 	// active Room/Wiki binding, or Work Item participation.
 	var access actorAccess
-	err := tx.QueryRow(ctx, `WITH wiki_page AS (
+	err := tx.QueryRow(ctx, `WITH active_actor AS (
+		SELECT a.id, a.tenant_id, a.kind
+		FROM actors a
+		LEFT JOIN agent_registrations ag
+		  ON ag.actor_id=a.id AND ag.tenant_id=a.tenant_id
+		LEFT JOIN actors ag_owner
+		  ON ag_owner.id=COALESCE(ag.represented_human_actor_id, ag.user_artifact_owner_actor_id, ag.created_by_actor_id)
+		 AND ag_owner.tenant_id=a.tenant_id
+		 AND ag_owner.kind='human'
+		WHERE a.id=$3 AND a.tenant_id=$2
+		  AND (
+		      a.kind <> 'human'
+		      OR NOT EXISTS (
+		          SELECT 1 FROM enterprise_memberships em
+		          WHERE em.tenant_id=a.tenant_id AND em.status <> 'active'
+		            AND (em.actor_id=a.id OR (a.account_id IS NOT NULL AND em.account_id=a.account_id))
+		      )
+		  )
+		  AND (
+		      ag_owner.id IS NULL
+		      OR NOT EXISTS (
+		          SELECT 1 FROM enterprise_memberships em
+		          WHERE em.tenant_id=ag_owner.tenant_id AND em.status <> 'active'
+		            AND (em.actor_id=ag_owner.id OR (ag_owner.account_id IS NOT NULL AND em.account_id=ag_owner.account_id))
+		      )
+		  )
+	), wiki_page AS (
 		SELECT EXISTS(SELECT 1 FROM document_context_bindings binding
 		  WHERE binding.document_id=$1 AND binding.tenant_id=$2
 		    AND binding.binding_kind='wiki_page') AS value
@@ -647,11 +712,42 @@ func currentActorAccess(
 		FROM document_context_bindings binding CROSS JOIN wiki_page
 		JOIN documents document ON document.id=binding.document_id
 		 AND document.tenant_id=binding.tenant_id AND document.status='active'
+		JOIN actors member_actor ON member_actor.id=$3 AND member_actor.tenant_id=binding.tenant_id
 		JOIN rooms room ON room.id=binding.room_id AND room.tenant_id=binding.tenant_id
-		JOIN active_room_members member ON member.room_id=binding.room_id
+		 AND room.deleted_at IS NULL AND room.deletion_started_at IS NULL
+		 AND (room.side_chat_kind <> 'btw' OR member_actor.kind='agent' OR room.owner_human_actor_id=member_actor.id)
+		JOIN rooms access_room ON access_room.id=COALESCE(room.parent_room_id, room.id)
+		 AND access_room.tenant_id=binding.tenant_id
+		 AND access_room.deleted_at IS NULL AND access_room.deletion_started_at IS NULL
+		 AND access_room.parent_room_id IS NULL
+		 AND (access_room.side_chat_kind <> 'btw' OR member_actor.kind='agent' OR access_room.owner_human_actor_id=member_actor.id)
+		JOIN active_room_members member ON member.room_id=access_room.id
 		 AND member.tenant_id=binding.tenant_id AND member.actor_id=$3
+		LEFT JOIN agent_registrations member_reg
+		  ON member_reg.actor_id=member_actor.id AND member_reg.tenant_id=member_actor.tenant_id
 		WHERE binding.document_id=$1 AND binding.tenant_id=$2 AND binding.status='active'
-		 AND binding.binding_kind='room' AND room.deletion_started_at IS NULL
+		 AND binding.binding_kind='room'
+		 AND room_actor_participating(access_room.id, $3)
+		 AND (
+		     member_reg.actor_id IS NULL
+		     OR member_reg.agent_type <> 'anotherme'
+		     OR member_reg.represented_human_actor_id IS NULL
+		     OR (
+		         (room.side_chat_kind <> 'btw' OR room.owner_human_actor_id=member_reg.represented_human_actor_id)
+		         AND (access_room.side_chat_kind <> 'btw' OR access_room.owner_human_actor_id=member_reg.represented_human_actor_id)
+		         AND EXISTS (
+		             SELECT 1 FROM active_room_members owner_member
+		             WHERE owner_member.room_id=access_room.id AND owner_member.tenant_id=access_room.tenant_id
+		               AND owner_member.actor_id=member_reg.represented_human_actor_id
+		         )
+		         AND room_actor_participating(access_room.id, member_reg.represented_human_actor_id)
+		     )
+		 )
+		 AND (member_actor.kind <> 'human' OR NOT EXISTS (
+		     SELECT 1 FROM enterprise_memberships em
+		     WHERE em.tenant_id=member_actor.tenant_id AND em.status <> 'active'
+		       AND (em.actor_id=member_actor.id OR (member_actor.account_id IS NOT NULL AND em.account_id=member_actor.account_id))
+		 ))
 		UNION ALL
 		SELECT true,binding.binding_kind='wiki_source' AND NOT wiki_page.value
 		FROM document_context_bindings binding CROSS JOIN wiki_page
@@ -683,44 +779,10 @@ func currentActorAccess(
 		   WHERE grant_row.work_item_id=item.id AND grant_row.tenant_id=item.tenant_id
 		    AND grant_row.actor_id=$3)
 	)
-	SELECT coalesce(bool_or(can_read),false),coalesce(bool_or(can_write),false) FROM sources`,
+	SELECT coalesce(bool_or(sources.can_read),false),coalesce(bool_or(sources.can_write),false)
+	FROM active_actor JOIN sources ON true`,
 		documentID, tenantID, actorID).Scan(&access.CanRead, &access.CanWrite)
 	return access, err
-}
-
-// RecomputeRoomMemberAdmissionAccess invalidates a newly active member's
-// access to every Document bound to the Room.
-func RecomputeRoomMemberAdmissionAccess(
-	ctx context.Context,
-	tx pgx.Tx,
-	tenantID, roomID, actorID, initiatedByActorID string,
-) error {
-	rows, err := tx.Query(ctx, `SELECT binding.document_id
-		FROM document_context_bindings binding
-		JOIN documents document ON document.id=binding.document_id
-		 AND document.tenant_id=binding.tenant_id AND document.status='active'
-		JOIN rooms room ON room.id=binding.room_id AND room.tenant_id=binding.tenant_id
-		 AND room.deletion_started_at IS NULL
-		WHERE binding.tenant_id=$1 AND binding.room_id=$2
-		 AND binding.binding_kind='room' AND binding.status='active'
-		ORDER BY binding.document_id`, tenantID, roomID)
-	if err != nil {
-		return err
-	}
-	defer rows.Close()
-	var documentIDs []string
-	for rows.Next() {
-		var documentID string
-		if err := rows.Scan(&documentID); err != nil {
-			return err
-		}
-		documentIDs = append(documentIDs, documentID)
-	}
-	if err := rows.Err(); err != nil {
-		return err
-	}
-	rows.Close()
-	return invalidateDocumentsActorsAccess(ctx, tx, tenantID, documentIDs, []string{actorID}, initiatedByActorID)
 }
 
 // invalidateBindingAccess invalidates the access of every Actor that a changed

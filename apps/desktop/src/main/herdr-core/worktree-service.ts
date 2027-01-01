@@ -1,12 +1,10 @@
 import { execFile, spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import {
+import fs, {
   closeSync,
   constants as fsConstants,
-  fstatSync,
   lstatSync,
   mkdirSync,
-  openSync,
   read,
   readFileSync,
   readSync,
@@ -24,6 +22,26 @@ import type {
   DesktopWorktreeOpenRequest,
   DesktopWorktreeOpenResult,
 } from "../../shared/api.js";
+import {
+  buildHardenedGitSubprocessEnv,
+  createGitHardeningSession,
+  hardenedGitEnv,
+  hardenedGitPrefixArgs,
+  hasBrokenGitDirFile,
+  isRegisteredLinkedWorktreeSync,
+  runHardenedGitWithStderr,
+  unsafeGitConfigError,
+  validateRepoDotGitBoundary,
+  verifyConfinedLinkedWorktreeAdmin,
+  verifyConfinedWorktreeMainRoot,
+  type GitHardeningSession,
+  type HardenedGitStderrResult,
+} from "../companion/git-hardening.js";
+import {
+  validateBigIntFileSize,
+  validateOpenedRegularFileIdentity,
+  validatePreOpenRegularFileIdentity,
+} from "../companion/workspace-path-guard.js";
 import {
   hasSensitiveDirectorySegment,
   hasWindowsAdsPath,
@@ -62,6 +80,8 @@ import type {
   WorktreeStatusResponse,
   WorktreeTreeResponse,
 } from "./worktree-types.js";
+
+export { hardenedGitEnv, hardenedGitPrefixArgs };
 
 export type {
   HerdrCoreWorktreePort,
@@ -156,6 +176,12 @@ const ALLOWED_OPEN_APPS: ReadonlySet<string> = new Set<DesktopWorktreeOpenApp>([
 
 function isNetworkOrDevicePath(rawPath: string): boolean {
   return rawPath.startsWith("\\\\") || rawPath.startsWith("//");
+}
+
+function isBlockedWorktreeRoot(rawPath: string): boolean {
+  return (
+    isNetworkOrDevicePath(rawPath) || isDisallowedAutoWorkspaceRoot(rawPath)
+  );
 }
 
 function isSafeLocalAbsolutePath(
@@ -262,39 +288,6 @@ function isSafeHttpUrl(raw: unknown): raw is string {
   }
 }
 
-function gitDevNullPath(platform: NodeJS.Platform): string {
-  return platform === "win32" ? "NUL" : "/dev/null";
-}
-
-export function hardenedGitPrefixArgs(
-  platform: NodeJS.Platform = process.platform,
-): readonly string[] {
-  return [
-    "--no-pager",
-    "--literal-pathspecs",
-    "-c",
-    "core.quotepath=false",
-    "-c",
-    "core.fsmonitor=false",
-    "-c",
-    `core.hooksPath=${gitDevNullPath(platform)}`,
-    "-c",
-    "protocol.ext.allow=never",
-    "-c",
-    "submodule.recurse=false",
-    "-c",
-    "credential.helper=",
-    "-c",
-    "status.relativePaths=true",
-    "-c",
-    "diff.external=",
-    "-c",
-    "diff.mnemonicPrefix=false",
-    "-c",
-    "diff.noprefix=false",
-  ];
-}
-
 interface PorcelainWorktree {
   readonly path: string;
   readonly headSha: string;
@@ -337,23 +330,6 @@ export interface HerdrCoreWorktreeServiceOptions {
   readonly now?: () => Date;
 }
 
-export function hardenedGitEnv(
-  env?: Readonly<Record<string, string | undefined>>,
-): NodeJS.ProcessEnv {
-  const source = env ?? process.env;
-  const cleaned: NodeJS.ProcessEnv = {};
-  for (const [key, value] of Object.entries(source)) {
-    if (key.toUpperCase().startsWith("GIT_")) {
-      continue;
-    }
-    cleaned[key] = value;
-  }
-  cleaned.GIT_TERMINAL_PROMPT = "0";
-  cleaned.GIT_LITERAL_PATHSPECS = "1";
-  cleaned.GCM_INTERACTIVE = "never";
-  return cleaned;
-}
-
 function countPorcelainV2DirtyEntries(stdout: string): number {
   let count = 0;
   for (const rawLine of stdout.split("\n")) {
@@ -362,6 +338,14 @@ function countPorcelainV2DirtyEntries(stdout: string): number {
     count += 1;
   }
   return count;
+}
+
+function blockedError(message: string): WorktreeServiceError {
+  return { ok: false, status: 403, code: "SENSITIVE_FILE_BLOCKED", message };
+}
+
+function gitFailedError(message: string): WorktreeServiceError {
+  return { ok: false, status: 500, code: "GIT_FAILED", message };
 }
 
 function sameCanonicalPath(
@@ -584,7 +568,14 @@ async function defaultDetectPr(
   dirReal: string,
   env?: Readonly<Record<string, string | undefined>>,
   platform: NodeJS.Platform = process.platform,
+  probeSession?: GitHardeningSession,
 ): Promise<WorktreePRInfo | null> {
+  const hardened = await buildHardenedGitSubprocessEnv(dirReal, {
+    platform,
+    env,
+    probeSession,
+  });
+  if (!hardened.ok) return null;
   try {
     const { stdout } = await execFileAsync(
       "gh",
@@ -601,16 +592,9 @@ async function defaultDetectPr(
         encoding: "utf8",
         windowsHide: true,
         env: {
-          ...hardenedGitEnv(env),
+          ...hardened.env,
           GH_PROMPT_DISABLED: "1",
           NO_COLOR: "1",
-          GIT_CONFIG_COUNT: "3",
-          GIT_CONFIG_KEY_0: "core.fsmonitor",
-          GIT_CONFIG_VALUE_0: "false",
-          GIT_CONFIG_KEY_1: "core.hooksPath",
-          GIT_CONFIG_VALUE_1: gitDevNullPath(platform),
-          GIT_CONFIG_KEY_2: "protocol.ext.allow",
-          GIT_CONFIG_VALUE_2: "never",
         },
       },
     );
@@ -884,7 +868,10 @@ export class HerdrCoreWorktreeService implements HerdrCoreWorktreePort {
     args: readonly string[],
     options?: WorktreeRunAppCommandOptions,
   ) => Promise<void>;
-  readonly #detectPr: (dirReal: string) => Promise<WorktreePRInfo | null>;
+  readonly #detectPr: (
+    dirReal: string,
+    probeSession?: GitHardeningSession,
+  ) => Promise<WorktreePRInfo | null>;
   readonly #getAllowedOpenRoots: (() => Promise<readonly string[]>) | undefined;
   readonly #now: () => Date;
 
@@ -908,7 +895,8 @@ export class HerdrCoreWorktreeService implements HerdrCoreWorktreePort {
         ));
     this.#detectPr =
       options.detectPr ??
-      ((dirReal) => defaultDetectPr(dirReal, this.#env, this.#platform));
+      ((dirReal, probeSession) =>
+        defaultDetectPr(dirReal, this.#env, this.#platform, probeSession));
     this.#getAllowedOpenRoots = options.getAllowedOpenRoots;
     this.#now = options.now ?? (() => new Date());
   }
@@ -943,34 +931,20 @@ export class HerdrCoreWorktreeService implements HerdrCoreWorktreePort {
     }
   }
 
-  async #runGit(
+  #runGit(
     cwd: string,
     args: readonly string[],
-  ): Promise<
-    | { readonly ok: true; readonly stdout: string }
-    | { readonly ok: false; readonly stderr: string }
-  > {
-    try {
-      const { stdout } = await execFileAsync(
-        "git",
-        [...hardenedGitPrefixArgs(this.#platform), ...args],
-        {
-          cwd,
-          timeout: GIT_TIMEOUT_MS,
-          maxBuffer: GIT_MAX_BUFFER,
-          encoding: "utf8",
-          windowsHide: true,
-          env: hardenedGitEnv(this.#env),
-        },
-      );
-      return { ok: true, stdout };
-    } catch (error) {
-      const stderr =
-        typeof (error as { stderr?: unknown } | undefined)?.stderr === "string"
-          ? ((error as { stderr: string }).stderr ?? "").trim()
-          : errorMessage(error);
-      return { ok: false, stderr };
-    }
+    probeSession?: GitHardeningSession,
+    extraProbeDir?: string,
+  ): Promise<HardenedGitStderrResult> {
+    return runHardenedGitWithStderr(cwd, args, {
+      timeoutMs: GIT_TIMEOUT_MS,
+      maxBuffer: GIT_MAX_BUFFER,
+      platform: this.#platform,
+      env: this.#env,
+      probeSession,
+      extraProbeDir,
+    });
   }
 
   #validateInspectableRoot(
@@ -986,12 +960,9 @@ export class HerdrCoreWorktreeService implements HerdrCoreWorktreePort {
       };
     }
     if (isDisallowedAutoWorkspaceRoot(trimmed)) {
-      return {
-        ok: false,
-        status: 403,
-        code: "SENSITIVE_FILE_BLOCKED",
-        message: "Target directory is not permitted for workspace inspection.",
-      };
+      return blockedError(
+        "Target directory is not permitted for workspace inspection.",
+      );
     }
     let realPath: string;
     try {
@@ -1016,16 +987,8 @@ export class HerdrCoreWorktreeService implements HerdrCoreWorktreePort {
         message: "Unable to resolve worktree path.",
       };
     }
-    if (
-      isNetworkOrDevicePath(realPath) ||
-      isDisallowedAutoWorkspaceRoot(realPath)
-    ) {
-      return {
-        ok: false,
-        status: 403,
-        code: "SENSITIVE_FILE_BLOCKED",
-        message: "Resolved worktree directory is not permitted.",
-      };
+    if (isBlockedWorktreeRoot(realPath)) {
+      return blockedError("Resolved worktree directory is not permitted.");
     }
     try {
       if (!statSync(realPath).isDirectory()) {
@@ -1049,15 +1012,24 @@ export class HerdrCoreWorktreeService implements HerdrCoreWorktreePort {
 
   async #resolveRepoMainRoot(
     repoPath: string | undefined,
+    probeSession?: GitHardeningSession,
   ): Promise<
-    { readonly ok: true; readonly repoReal: string } | WorktreeServiceError
+    | {
+        readonly ok: true;
+        readonly repoReal: string;
+        readonly commonDirReal: string;
+      }
+    | WorktreeServiceError
   > {
     const validated = this.#validateInspectableRoot(repoPath);
     if (!validated.ok) return validated;
-    const topRes = await this.#runGit(validated.rootReal, [
-      "rev-parse",
-      "--show-toplevel",
-    ]);
+    const topRes = await this.#runGit(
+      validated.rootReal,
+      ["rev-parse", "--show-toplevel"],
+      probeSession,
+    );
+    if (!topRes.ok && topRes.blocked)
+      return unsafeGitConfigError(topRes.stderr);
     if (!topRes.ok || !topRes.stdout.trim()) {
       return {
         ok: false,
@@ -1070,57 +1042,66 @@ export class HerdrCoreWorktreeService implements HerdrCoreWorktreePort {
       tryNativeRealpathSync(topRes.stdout.trim()),
       this.#platform,
     );
-    if (
-      isNetworkOrDevicePath(topReal) ||
-      isDisallowedAutoWorkspaceRoot(topReal)
-    ) {
-      return {
-        ok: false,
-        status: 403,
-        code: "SENSITIVE_FILE_BLOCKED",
-        message: "Git repository root is not permitted.",
-      };
+    if (isBlockedWorktreeRoot(topReal)) {
+      return blockedError("Git repository root is not permitted.");
     }
-    const wtList = await this.#listGitWorktrees(topReal);
-    if (wtList.ok && wtList.entries.length > 0 && !wtList.entries[0]!.bare) {
-      const mainPath = normalizePlatformPath(
-        wtList.entries[0]!.path,
-        this.#platform,
+    const wtList = await this.#listGitWorktrees(topReal, probeSession);
+    if (!wtList.ok && wtList.code === "UNSAFE_GIT_CONFIG") return wtList;
+    const rawMain =
+      wtList.ok && wtList.entries.length > 0 && !wtList.entries[0]!.bare
+        ? normalizePlatformPath(wtList.entries[0]!.path, this.#platform)
+        : undefined;
+    const repoReal = await verifyConfinedWorktreeMainRoot(
+      validated.rootReal,
+      topReal,
+      rawMain,
+      this.#platform,
+    );
+    if (!repoReal) {
+      return unsafeGitConfigError(
+        "Refusing to access Git repository outside verified workspace boundary.",
       );
-      if (
-        isNetworkOrDevicePath(mainPath) ||
-        isDisallowedAutoWorkspaceRoot(mainPath)
-      ) {
-        return {
-          ok: false,
-          status: 403,
-          code: "SENSITIVE_FILE_BLOCKED",
-          message: "Main Git repository root is not permitted.",
-        };
-      }
-      return { ok: true, repoReal: mainPath };
     }
-    return { ok: true, repoReal: topReal };
+    if (isBlockedWorktreeRoot(repoReal)) {
+      return blockedError("Main Git repository root is not permitted.");
+    }
+    const mainBoundary = await validateRepoDotGitBoundary(
+      repoReal,
+      this.#platform,
+    );
+    if (
+      !mainBoundary.ok ||
+      (mainBoundary.boundary.kind !== "worktree" &&
+        mainBoundary.boundary.kind !== "standalone")
+    ) {
+      return unsafeGitConfigError(
+        mainBoundary.ok
+          ? "Refusing to access Git repository outside verified workspace boundary."
+          : mainBoundary.reason,
+      );
+    }
+    return {
+      ok: true,
+      repoReal,
+      commonDirReal: mainBoundary.boundary.commonDirReal,
+    };
   }
 
   async #listGitWorktrees(
     repoReal: string,
+    probeSession?: GitHardeningSession,
   ): Promise<
     | { readonly ok: true; readonly entries: readonly PorcelainWorktree[] }
     | WorktreeServiceError
   > {
-    const res = await this.#runGit(repoReal, [
-      "worktree",
-      "list",
-      "--porcelain",
-    ]);
+    const res = await this.#runGit(
+      repoReal,
+      ["worktree", "list", "--porcelain"],
+      probeSession,
+    );
     if (!res.ok) {
-      return {
-        ok: false,
-        status: 500,
-        code: "GIT_FAILED",
-        message: res.stderr || "git worktree list failed.",
-      };
+      if (res.blocked) return unsafeGitConfigError(res.stderr);
+      return gitFailedError(res.stderr || "git worktree list failed.");
     }
     return { ok: true, entries: parseWorktreeListPorcelain(res.stdout) };
   }
@@ -1280,6 +1261,7 @@ export class HerdrCoreWorktreeService implements HerdrCoreWorktreePort {
       "",
       "",
       0,
+      createGitHardeningSession(),
     );
     const updated: WorktreeInfo = {
       ...described,
@@ -1293,7 +1275,8 @@ export class HerdrCoreWorktreeService implements HerdrCoreWorktreePort {
   async createWorktree(
     input: WorktreeCreateInput,
   ): Promise<WorktreeServiceResult<WorktreeInfo>> {
-    const repo = await this.#resolveRepoMainRoot(input.repo_path);
+    const probeSession = createGitHardeningSession();
+    const repo = await this.#resolveRepoMainRoot(input.repo_path, probeSession);
     if (!repo.ok) return repo;
 
     const branch =
@@ -1322,12 +1305,7 @@ export class HerdrCoreWorktreeService implements HerdrCoreWorktreePort {
         hasSensitiveDirectorySegment(override) ||
         hasBlockedBundleExtension(override)
       ) {
-        return {
-          ok: false,
-          status: 403,
-          code: "SENSITIVE_FILE_BLOCKED",
-          message: "worktree_root is not permitted.",
-        };
+        return blockedError("worktree_root is not permitted.");
       }
       // Resolve symlink ancestors before mkdirSync so a symlinked parent
       // with a nonexistent child cannot create directories inside sensitive
@@ -1340,12 +1318,7 @@ export class HerdrCoreWorktreeService implements HerdrCoreWorktreePort {
         hasSensitiveDirectorySegment(projected) ||
         hasBlockedBundleExtension(projected)
       ) {
-        return {
-          ok: false,
-          status: 403,
-          code: "SENSITIVE_FILE_BLOCKED",
-          message: "Resolved worktree_root is not permitted.",
-        };
+        return blockedError("Resolved worktree_root is not permitted.");
       }
       managedRoot = projected;
     } else if (this.#stateDir) {
@@ -1394,12 +1367,7 @@ export class HerdrCoreWorktreeService implements HerdrCoreWorktreePort {
       hasSensitiveDirectorySegment(managedRootReal) ||
       hasBlockedBundleExtension(managedRootReal)
     ) {
-      return {
-        ok: false,
-        status: 403,
-        code: "SENSITIVE_FILE_BLOCKED",
-        message: "Resolved worktree_root is not permitted.",
-      };
+      return blockedError("Resolved worktree_root is not permitted.");
     }
     const dirBase =
       sanitizeWorktreeSlug(branch.replace(/^linger\//u, "")) || "worktree";
@@ -1439,16 +1407,19 @@ export class HerdrCoreWorktreeService implements HerdrCoreWorktreePort {
       };
     }
 
-    const addRes = await this.#runGit(repo.repoReal, [
-      "worktree",
-      "add",
-      "-b",
-      branch,
-      "--",
-      destPath,
-      baseRef,
-    ]);
+    const preAddCheck = await validateRepoDotGitBoundary(
+      repo.repoReal,
+      this.#platform,
+    );
+    if (!preAddCheck.ok) return unsafeGitConfigError(preAddCheck.reason);
+
+    const addRes = await this.#runGit(
+      repo.repoReal,
+      ["worktree", "add", "-b", branch, "--", destPath, baseRef],
+      probeSession,
+    );
     if (!addRes.ok) {
+      if (addRes.blocked) return unsafeGitConfigError(addRes.stderr);
       const isConflict = addRes.stderr.toLowerCase().includes("already exists");
       return {
         ok: false,
@@ -1459,7 +1430,11 @@ export class HerdrCoreWorktreeService implements HerdrCoreWorktreePort {
     }
 
     const destReal = tryNativeRealpathSync(destPath);
-    const revRes = await this.#runGit(destReal, ["rev-parse", "HEAD"]);
+    const revRes = await this.#runGit(
+      destReal,
+      ["rev-parse", "HEAD"],
+      probeSession,
+    );
     const headSha = revRes.ok ? revRes.stdout.trim().slice(0, 8) : "";
 
     const cleanMetadata = sanitizeMetadata(input.metadata);
@@ -1507,14 +1482,24 @@ export class HerdrCoreWorktreeService implements HerdrCoreWorktreePort {
       return { ok: true, data: tracked };
     }
 
-    const repo = await this.#resolveRepoMainRoot(repoPath);
+    const probeSession = createGitHardeningSession();
+    const repo = await this.#resolveRepoMainRoot(repoPath, probeSession);
     if (!repo.ok) return repo;
-    const live = await this.#listGitWorktrees(repo.repoReal);
+    const live = await this.#listGitWorktrees(repo.repoReal, probeSession);
     if (!live.ok) return live;
 
     const items: WorktreeInfo[] = [];
     for (const wt of live.entries) {
       if (wt.bare) continue;
+      if (!wt.isMain) {
+        const wtCheck = await verifyConfinedLinkedWorktreeAdmin({
+          commonDirReal: repo.commonDirReal,
+          targetWorktreeReal: wt.path,
+          platform: this.#platform,
+          requireExistingBackPointer: false,
+        });
+        if (!wtCheck.ok) return unsafeGitConfigError(wtCheck.reason);
+      }
       const saved = this.#lookupLedgerByPath(ledger, wt.path);
       items.push({
         id: worktreeIdForPath(wt.path, this.#platform),
@@ -1538,6 +1523,15 @@ export class HerdrCoreWorktreeService implements HerdrCoreWorktreePort {
     return { ok: true, data: items };
   }
 
+  #isRegisteredLinkedWorktree(repoHint: string, target: string): boolean {
+    return isRegisteredLinkedWorktreeSync(
+      repoHint,
+      target,
+      this.#platform,
+      isDisallowedAutoWorkspaceRoot,
+    );
+  }
+
   async removeWorktree(
     input: WorktreeRemoveInput,
   ): Promise<
@@ -1553,36 +1547,35 @@ export class HerdrCoreWorktreeService implements HerdrCoreWorktreePort {
       };
     }
     if (isDisallowedAutoWorkspaceRoot(rawPath)) {
-      return {
-        ok: false,
-        status: 403,
-        code: "SENSITIVE_FILE_BLOCKED",
-        message: "Worktree path is not permitted.",
-      };
+      return blockedError("Worktree path is not permitted.");
     }
-
     const targetReal = normalizePlatformPath(
       tryNativeRealpathSync(rawPath),
       this.#platform,
     );
-    if (
-      isNetworkOrDevicePath(targetReal) ||
-      isDisallowedAutoWorkspaceRoot(targetReal)
-    ) {
-      return {
-        ok: false,
-        status: 403,
-        code: "SENSITIVE_FILE_BLOCKED",
-        message: "Resolved worktree path is not permitted.",
-      };
+    if (isBlockedWorktreeRoot(targetReal)) {
+      return blockedError("Resolved worktree path is not permitted.");
     }
+    const probeSession = createGitHardeningSession();
     const ledger = this.#readLedger();
     const saved = this.#lookupLedgerByPath(ledger, targetReal);
     const repoHint = input.repo_path?.trim() || saved?.repo_path || targetReal;
-    const repo = await this.#resolveRepoMainRoot(repoHint);
+    if (!input.force && (await hasBrokenGitDirFile(targetReal))) {
+      const vr = this.#validateInspectableRoot(repoHint);
+      if (!vr.ok) return vr;
+      if (
+        !sameCanonicalPath(vr.rootReal, targetReal, this.#platform) &&
+        this.#isRegisteredLinkedWorktree(vr.rootReal, targetReal)
+      ) {
+        return gitFailedError(
+          "Unable to verify worktree cleanliness before removal: worktree .git pointer references a missing gitdir.",
+        );
+      }
+    }
+    const repo = await this.#resolveRepoMainRoot(repoHint, probeSession);
     if (!repo.ok) return repo;
 
-    const live = await this.#listGitWorktrees(repo.repoReal);
+    const live = await this.#listGitWorktrees(repo.repoReal, probeSession);
     if (!live.ok) return live;
     const matched = live.entries.find((entry) =>
       sameCanonicalPath(entry.path, targetReal, this.#platform),
@@ -1603,34 +1596,35 @@ export class HerdrCoreWorktreeService implements HerdrCoreWorktreePort {
         message: "Main repository working tree cannot be removed.",
       };
     }
-    if (
-      isNetworkOrDevicePath(matched.path) ||
-      isDisallowedAutoWorkspaceRoot(matched.path)
-    ) {
-      return {
-        ok: false,
-        status: 403,
-        code: "SENSITIVE_FILE_BLOCKED",
-        message: "Resolved worktree path is not permitted.",
-      };
+    if (isBlockedWorktreeRoot(matched.path)) {
+      return blockedError("Resolved worktree path is not permitted.");
     }
+    const mainCheck = await validateRepoDotGitBoundary(
+      repo.repoReal,
+      this.#platform,
+    );
+    if (!mainCheck.ok) return unsafeGitConfigError(mainCheck.reason);
+    const adminCheck = await verifyConfinedLinkedWorktreeAdmin({
+      commonDirReal: repo.commonDirReal,
+      targetWorktreeReal: matched.path,
+      platform: this.#platform,
+      requireExistingBackPointer: true,
+    });
+    if (!adminCheck.ok) return unsafeGitConfigError(adminCheck.reason);
 
     if (!input.force) {
-      const statusRes = await this.#runGit(matched.path, [
-        "status",
-        "--porcelain=v2",
-        "--",
-        ".",
-      ]);
+      const statusRes = await this.#runGit(
+        matched.path,
+        ["status", "--porcelain=v2", "--ignore-submodules=all", "--", "."],
+        probeSession,
+      );
       if (!statusRes.ok) {
-        return {
-          ok: false,
-          status: 500,
-          code: "GIT_FAILED",
-          message: statusRes.stderr
+        if (statusRes.blocked) return unsafeGitConfigError(statusRes.stderr);
+        return gitFailedError(
+          statusRes.stderr
             ? `Unable to verify worktree cleanliness before removal: ${statusRes.stderr}`
             : "Unable to verify worktree cleanliness before removal.",
-        };
+        );
       }
       const dirtyCount = countPorcelainV2DirtyEntries(statusRes.stdout);
       if (dirtyCount > 0) {
@@ -1646,14 +1640,15 @@ export class HerdrCoreWorktreeService implements HerdrCoreWorktreePort {
     const removeArgs = ["worktree", "remove"];
     if (input.force) removeArgs.push("--force");
     removeArgs.push("--", matched.path);
-    const rmRes = await this.#runGit(repo.repoReal, removeArgs);
+    const rmRes = await this.#runGit(
+      repo.repoReal,
+      removeArgs,
+      probeSession,
+      matched.path,
+    );
     if (!rmRes.ok) {
-      return {
-        ok: false,
-        status: 500,
-        code: "GIT_FAILED",
-        message: rmRes.stderr || "git worktree remove failed.",
-      };
+      if (rmRes.blocked) return unsafeGitConfigError(rmRes.stderr);
+      return gitFailedError(rmRes.stderr || "git worktree remove failed.");
     }
 
     const branchToDelete = matched.branch || saved?.branch || "";
@@ -1662,12 +1657,11 @@ export class HerdrCoreWorktreeService implements HerdrCoreWorktreePort {
       branchToDelete.startsWith(DEFAULT_BRANCH_PREFIX) &&
       validateWorktreeBranchName(branchToDelete) === null
     ) {
-      await this.#runGit(repo.repoReal, [
-        "branch",
-        input.force ? "-D" : "-d",
-        "--",
-        branchToDelete,
-      ]);
+      await this.#runGit(
+        repo.repoReal,
+        ["branch", input.force ? "-D" : "-d", "--", branchToDelete],
+        probeSession,
+      );
     }
 
     this.#deleteLedgerPath(targetReal);
@@ -1677,11 +1671,12 @@ export class HerdrCoreWorktreeService implements HerdrCoreWorktreePort {
   async pruneWorktrees(
     repoPath?: string,
   ): Promise<WorktreeServiceResult<WorktreePruneResult>> {
+    const probeSession = createGitHardeningSession();
     const ledger = this.#readLedger();
     const repoPaths = new Set<string>();
     let filterReal = "";
     if (repoPath?.trim()) {
-      const repo = await this.#resolveRepoMainRoot(repoPath);
+      const repo = await this.#resolveRepoMainRoot(repoPath, probeSession);
       if (!repo.ok) return repo;
       repoPaths.add(repo.repoReal);
       filterReal = repo.repoReal;
@@ -1705,7 +1700,7 @@ export class HerdrCoreWorktreeService implements HerdrCoreWorktreePort {
       } catch {
         continue;
       }
-      const res = await this.#runGit(repo, ["worktree", "prune"]);
+      const res = await this.#runGit(repo, ["worktree", "prune"], probeSession);
       if (res.ok) prunedRepos.push(repo);
     }
     prunedRepos.sort();
@@ -1751,10 +1746,14 @@ export class HerdrCoreWorktreeService implements HerdrCoreWorktreePort {
     const validated = this.#validateInspectableRoot(targetPath);
     if (!validated.ok) return validated;
 
+    const probeSession = createGitHardeningSession();
     const wsRoot = this.#toWorkspaceRoot(validated.rootReal);
     const gitRes = await inspectWorkspaceGit(wsRoot, {
       diffPath: options.diffPath,
       staged: options.staged,
+      env: this.#env,
+      platform: this.#platform,
+      probeSession,
     });
     if (!gitRes.ok) {
       return {
@@ -1770,10 +1769,11 @@ export class HerdrCoreWorktreeService implements HerdrCoreWorktreePort {
       gitRes.data.branch,
       gitRes.data.head_sha,
       gitRes.data.dirty_count,
+      probeSession,
     );
     const pr =
       gitRes.data.is_git && options.includePr !== false
-        ? await this.#detectPr(validated.rootReal)
+        ? await this.#detectPr(validated.rootReal, probeSession)
         : null;
     const worktree: WorktreeInfo = pr ? { ...described, pr } : described;
 
@@ -1886,24 +1886,14 @@ export class HerdrCoreWorktreeService implements HerdrCoreWorktreePort {
       hasSensitiveDirectorySegment(validated.rootReal) ||
       isSensitiveFilePath(norm.relPath)
     ) {
-      return {
-        ok: false,
-        status: 403,
-        code: "SENSITIVE_FILE_BLOCKED",
-        message: "Sensitive credential files cannot be read.",
-      };
+      return blockedError("Sensitive credential files cannot be read.");
     }
 
     const resolved = resolveConfinedTarget(validated.rootReal, norm.relPath);
     if (!resolved.ok) return resolved;
 
     if (isSensitiveFilePath(resolved.relFromRoot)) {
-      return {
-        ok: false,
-        status: 403,
-        code: "SENSITIVE_FILE_BLOCKED",
-        message: "Sensitive credential files cannot be read.",
-      };
+      return blockedError("Sensitive credential files cannot be read.");
     }
 
     const maxBytes =
@@ -1914,9 +1904,8 @@ export class HerdrCoreWorktreeService implements HerdrCoreWorktreePort {
           )
         : MAX_FILE_READ_BYTES;
 
-    // Open with O_NOFOLLOW | O_NONBLOCK (where supported on POSIX) and verify
-    // the opened file descriptor via fstatSync so last-moment symlink swaps or
-    // FIFOs / special device files cannot bypass checks or block the main thread.
+    // Validate pre-open BigInt lstat against post-open BigInt fstat so TOCTOU
+    // swaps, hardlinks, FIFOs, and zero/mismatched 64-bit inodes fail closed.
     const openFlags =
       fsConstants.O_RDONLY |
       (fsConstants.O_NOFOLLOW ?? 0) |
@@ -1927,17 +1916,16 @@ export class HerdrCoreWorktreeService implements HerdrCoreWorktreePort {
     let bytesRead = 0;
     let buf: Buffer;
     try {
-      fd = openSync(resolved.realPath, openFlags);
-      const st = fstatSync(fd);
-      if (!st.isFile()) {
-        return {
-          ok: false,
-          status: 400,
-          code: "NOT_A_FILE",
-          message: "Target path is not a regular file.",
-        };
-      }
-      fileSize = st.size;
+      const preOpenStat = fs.lstatSync(resolved.realPath, { bigint: true });
+      const preErr = validatePreOpenRegularFileIdentity(preOpenStat);
+      if (preErr) return preErr;
+      fd = fs.openSync(resolved.realPath, openFlags);
+      const st = fs.fstatSync(fd, { bigint: true });
+      const postErr = validateOpenedRegularFileIdentity(preOpenStat, st);
+      if (postErr) return postErr;
+      const sizeCheck = validateBigIntFileSize(st.size);
+      if (!sizeCheck.ok) return sizeCheck;
+      fileSize = sizeCheck.sizeBytes;
       if (range) {
         const result = readLineRange(
           fd,
@@ -1954,7 +1942,8 @@ export class HerdrCoreWorktreeService implements HerdrCoreWorktreePort {
         fd = undefined;
         return result;
       }
-      const toRead = Math.min(fileSize, maxBytes);
+      const maxBytesBig = BigInt(maxBytes);
+      const toRead = Number(st.size < maxBytesBig ? st.size : maxBytesBig);
       buf = Buffer.alloc(toRead);
       while (bytesRead < toRead) {
         const n = readSync(fd, buf, bytesRead, toRead - bytesRead, bytesRead);
@@ -2010,7 +1999,7 @@ export class HerdrCoreWorktreeService implements HerdrCoreWorktreePort {
     } finally {
       if (fd !== undefined) {
         try {
-          closeSync(fd);
+          fs.closeSync(fd);
         } catch {
           // Ignore close errors.
         }
@@ -2365,6 +2354,7 @@ export class HerdrCoreWorktreeService implements HerdrCoreWorktreePort {
     branch: string,
     headSha: string,
     dirtyCount: number,
+    probeSession?: GitHardeningSession,
   ): Promise<WorktreeInfo> {
     const ledger = this.#readLedger();
     const saved = this.#lookupLedgerByPath(ledger, rootReal);
@@ -2373,7 +2363,7 @@ export class HerdrCoreWorktreeService implements HerdrCoreWorktreePort {
     let resolvedBranch = branch || saved?.branch || "";
     let resolvedHead = headSha.slice(0, 8);
 
-    const live = await this.#listGitWorktrees(rootReal);
+    const live = await this.#listGitWorktrees(rootReal, probeSession);
     if (live.ok && live.entries.length > 0) {
       if (!repoPath) repoPath = live.entries[0]!.path;
       const match = live.entries.find((wt) =>

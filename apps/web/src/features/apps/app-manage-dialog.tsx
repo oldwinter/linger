@@ -14,7 +14,6 @@ import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { ModalDialog } from "@/components/ui/modal-dialog";
 import { Select, SelectItem } from "@/components/ui/select";
 import { StatusPill } from "@/components/ui/status-pill";
-import { TeamHubError } from "@/features/teamhub/teamhub-client";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type {
   TeamHubExternalApp,
@@ -25,6 +24,7 @@ import { commonMessages } from "@/i18n/common.messages";
 import type { Translate } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
+import { formatSafeUiError } from "@/lib/safe-error-detail";
 
 import {
   externalConnectionAgentAccessQueryKey,
@@ -127,7 +127,7 @@ export function AppManageDialog({
               onClick={() =>
                 connectFlow.start(
                   app,
-                  openPendingExternalConnection(connections, app.key),
+                  openPendingExternalConnection(safeConnections, app.key),
                 )
               }
               size="compact"
@@ -146,7 +146,7 @@ export function AppManageDialog({
               <FeishuConnectGuide className="mt-3" error={setupError} />
             ) : (
               <p className="mt-3 text-xs text-app-danger" role="alert">
-                {setupError.message}
+                {formatSafeUiError(setupError, t(m.connectionActionFailed))}
               </p>
             )
           ) : null}
@@ -166,7 +166,10 @@ export function AppManageDialog({
                     app.supports_reauthorization === false
                       ? connectFlow.start(
                           app,
-                          openPendingExternalConnection(connections, app.key),
+                          openPendingExternalConnection(
+                            safeConnections,
+                            app.key,
+                          ),
                         )
                       : connectFlow.reconnect(connection)
                   }
@@ -801,7 +804,16 @@ export function DisconnectConnectionDialog({
     ...externalConnectionQueryOptions(client, connection.id),
     enabled: disconnected,
   });
-  const ended = current.data ?? disconnect.data;
+  const ended =
+    current.data &&
+    typeof current.data === "object" &&
+    !Array.isArray(current.data)
+      ? current.data
+      : disconnect.data &&
+          typeof disconnect.data === "object" &&
+          !Array.isArray(disconnect.data)
+        ? disconnect.data
+        : undefined;
 
   useEffect(() => {
     if (current.data?.status !== "revoked") return;
@@ -811,7 +823,7 @@ export function DisconnectConnectionDialog({
   }, [current.data?.status, queryClient]);
 
   function requestClose() {
-    if (!disconnect.isPending) onClose();
+    if (!disconnect.isPending && !disconnectInFlightRef.current) onClose();
   }
 
   return (
@@ -895,9 +907,7 @@ function ConnectionStatus({
 }
 
 function errorMessage(error: unknown, fallback: string) {
-  if (error instanceof TeamHubError || error instanceof Error)
-    return error.message;
-  return fallback;
+  return formatSafeUiError(error, fallback);
 }
 
 /** How far the provider is with taking the authorization back. */

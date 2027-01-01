@@ -5,6 +5,7 @@ import { createHash, randomBytes } from "node:crypto";
 import {
   cleanupPartialRoomDocumentE2ERoom,
   cleanupRoomDocumentE2EFixture,
+  cleanupTestCreatedTenantRooms,
 } from "./realtime-e2e-cleanup.js";
 
 // eslint-disable-next-line @typescript-eslint/consistent-type-definitions -- needs an implicit index signature
@@ -29,6 +30,7 @@ export class RealTeamHubFixtureManager {
   readonly #artifactRoot: string;
   readonly #baseUrl: string;
   readonly #sql: Sql;
+  #baselineRoomIds: string[] | undefined;
   #counter = 0;
 
   constructor(input: {
@@ -229,13 +231,32 @@ export class RealTeamHubFixtureManager {
     }
   }
 
-  async cleanup(fixture: RoomDocumentE2EFixture): Promise<void> {
+  async captureBaselineRooms(): Promise<void> {
+    const rows = await this.#sql<Array<{ id: string }>>`
+      SELECT id FROM rooms WHERE tenant_id = 'tenant_acme' ORDER BY id
+    `;
+    this.#baselineRoomIds = rows.map((row) => row.id);
+  }
+
+  async cleanup(fixture?: RoomDocumentE2EFixture): Promise<void> {
+    if (fixture === undefined && this.#baselineRoomIds === undefined) {
+      return;
+    }
     await this.#sql`DELETE FROM local_computers WHERE computer_id=(
       SELECT computer_id FROM agent_registrations WHERE actor_id='actor_acme_official')`;
-    await cleanupRoomDocumentE2EFixture(
-      { artifactRoot: this.#artifactRoot, sql: this.#sql },
-      fixture,
-    );
+    if (fixture !== undefined) {
+      await cleanupRoomDocumentE2EFixture(
+        { artifactRoot: this.#artifactRoot, sql: this.#sql },
+        fixture,
+      );
+    }
+    if (this.#baselineRoomIds !== undefined) {
+      await cleanupTestCreatedTenantRooms(
+        { artifactRoot: this.#artifactRoot, sql: this.#sql },
+        fixture?.tenant_id ?? "tenant_acme",
+        this.#baselineRoomIds,
+      );
+    }
   }
 
   async probePartialCleanup(): Promise<void> {

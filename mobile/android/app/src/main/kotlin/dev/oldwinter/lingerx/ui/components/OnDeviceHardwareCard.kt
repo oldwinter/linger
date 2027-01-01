@@ -1,5 +1,6 @@
 package dev.oldwinter.lingerx.ui.components
 
+import androidx.annotation.StringRes
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -27,6 +28,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
@@ -40,10 +42,52 @@ import dev.oldwinter.lingerx.core.NativePackUiState
 import dev.oldwinter.lingerx.core.formatByteSize
 import dev.oldwinter.lingerx.ondevice.EngineRuntimePhase
 import dev.oldwinter.lingerx.ondevice.OnDeviceUiState
+import dev.oldwinter.lingerx.ui.components.OnDeviceUiProjections.HardwareHealthTier
 import dev.oldwinter.lingerx.ui.screens.SettingsDepthCard
+import dev.oldwinter.lingerx.ui.theme.TownColors
 import dev.oldwinter.lingerx.ui.theme.TownTheme
 import dev.oldwinter.lingerx.ui.theme.tabular
 import kotlin.math.roundToInt
+
+internal data class HardwareHealthSummary(
+    @param:StringRes val badgeRes: Int,
+    @param:StringRes val line1Res: Int,
+    val dotColor: Color,
+)
+
+internal fun resolveHardwareHealthSummary(
+    projection: OnDeviceUiProjections.HardwareHealthProjection,
+    colors: TownColors,
+): HardwareHealthSummary {
+    if (projection.inferPackGuidance.status == OnDeviceUiProjections.InferPackUpgradeStatus.UNSUPPORTED) {
+        return HardwareHealthSummary(
+            R.string.ondevice_hw_tier_engine_unavailable, R.string.ondevice_hw_simple_line1_engine_unavailable, colors.infoDot,
+        )
+    }
+    if (!projection.inferPackReady) {
+        val line1 = when (projection.tier) {
+            HardwareHealthTier.FLAGSHIP -> R.string.ondevice_hw_simple_line1_flagship_pending
+            HardwareHealthTier.HIGH_MEMORY -> R.string.ondevice_hw_simple_line1_high_mem_pending
+            HardwareHealthTier.STANDARD -> R.string.ondevice_hw_simple_line1_standard_pending
+            HardwareHealthTier.CONSTRAINED -> R.string.ondevice_hw_simple_line1_constrained_pending
+        }
+        return HardwareHealthSummary(R.string.ondevice_hw_tier_engine_needed, line1, colors.warn)
+    }
+    return when (projection.tier) {
+        HardwareHealthTier.FLAGSHIP -> HardwareHealthSummary(
+            R.string.ondevice_hw_tier_flagship, R.string.ondevice_hw_simple_line1_flagship, colors.successDot,
+        )
+        HardwareHealthTier.HIGH_MEMORY -> HardwareHealthSummary(
+            R.string.ondevice_hw_tier_high_mem, R.string.ondevice_hw_simple_line1_high_mem, colors.successDot,
+        )
+        HardwareHealthTier.STANDARD -> HardwareHealthSummary(
+            R.string.ondevice_hw_tier_standard, R.string.ondevice_hw_simple_line1_standard, colors.infoDot,
+        )
+        HardwareHealthTier.CONSTRAINED -> HardwareHealthSummary(
+            R.string.ondevice_hw_tier_constrained, R.string.ondevice_hw_simple_line1_constrained, colors.warn,
+        )
+    }
+}
 
 /**
  * Module 1: Automatic Device Hardware Health Card for [dev.oldwinter.lingerx.ui.screens.OnDeviceSettingsScreen].
@@ -97,31 +141,20 @@ fun OnDeviceHardwareHealthCard(
     val htpSafeBanner = OnDeviceUiProjections.projectHtpSafeModeBanner(state, htpResetState)
     var telemetryExpanded by rememberSaveable { mutableStateOf(true) }
 
-    val tierBadgeLabel = when (projection.tier) {
-        OnDeviceUiProjections.HardwareHealthTier.FLAGSHIP -> stringResource(R.string.ondevice_hw_tier_flagship)
-        OnDeviceUiProjections.HardwareHealthTier.HIGH_MEMORY -> stringResource(R.string.ondevice_hw_tier_high_mem)
-        OnDeviceUiProjections.HardwareHealthTier.STANDARD -> stringResource(R.string.ondevice_hw_tier_standard)
-        OnDeviceUiProjections.HardwareHealthTier.CONSTRAINED -> stringResource(R.string.ondevice_hw_tier_constrained)
-    }
-    val tierDotColor = when (projection.tier) {
-        OnDeviceUiProjections.HardwareHealthTier.FLAGSHIP,
-        OnDeviceUiProjections.HardwareHealthTier.HIGH_MEMORY,
-        -> colors.successDot
-        OnDeviceUiProjections.HardwareHealthTier.STANDARD -> colors.infoDot
-        OnDeviceUiProjections.HardwareHealthTier.CONSTRAINED -> colors.warn
-    }
+    val summary = resolveHardwareHealthSummary(projection, colors)
 
     Box(modifier = modifier) {
         SettingsDepthCard(
             title = stringResource(R.string.ondevice_hw_card_title),
             trailingHeader = {
-                TownBadge(label = tierBadgeLabel, dotColor = tierDotColor)
+                TownBadge(label = stringResource(summary.badgeRes), dotColor = summary.dotColor)
             },
         ) {
             if (interfaceMode == InterfaceMode.SIMPLE) {
                 SimpleHardwareHealthBody(
                     state = state,
                     projection = projection,
+                    line1Res = summary.line1Res,
                     htpSafeBanner = htpSafeBanner,
                     upgradeInFlight = upgradeInFlight,
                     hexagonActionInProgress = hexagonActionInProgress,
@@ -152,6 +185,7 @@ fun OnDeviceHardwareHealthCard(
                         onCancel = onCancelInferPack,
                         onInstallStaged = onInstallStagedInferPack,
                         onOpenPermission = onOpenInstallPermission,
+                        upgradeInFlight = upgradeInFlight,
                     )
                 }
 
@@ -509,12 +543,19 @@ fun InferPackUpgradeBanner(
     onInstallStaged: () -> Unit,
     onOpenPermission: () -> Unit,
     modifier: Modifier = Modifier,
+    upgradeInFlight: Boolean = false,
 ) {
     val colors = TownTheme.colors
     val shape = RoundedCornerShape(10.dp)
-    val isUpgrade = guidance.needsUpgrade
+    val bannerMode = OnDeviceUiProjections.resolveInferPackBannerMode(
+        guidance = guidance,
+        packPhase = pack.phase,
+        upgradeInFlight = upgradeInFlight,
+    )
+    val isUpgrade = bannerMode == OnDeviceUiProjections.InferPackBannerMode.UPGRADE_EXISTING
+    val isRemoving = bannerMode == OnDeviceUiProjections.InferPackBannerMode.REMOVING_PACK
     val isBusy = pack.isBusy
-    val isBundledBlocked = guidance.requiresAppPackageUpdate
+    val isBundledBlocked = bannerMode == OnDeviceUiProjections.InferPackBannerMode.BUNDLED_APP_UPDATE
 
     Column(
         modifier = modifier
@@ -537,19 +578,30 @@ fun InferPackUpgradeBanner(
                     .background(if (pack.phase == NativePackPhase.ERROR) colors.dangerDot else colors.warn),
             )
             Text(
-                text = if (interfaceMode == InterfaceMode.SIMPLE) {
-                    stringResource(
-                        if (isUpgrade || isBusy) R.string.ondevice_pack_upgrade_simple_title
-                        else R.string.ondevice_hw_simple_pack_cta,
+                text = when (bannerMode) {
+                    OnDeviceUiProjections.InferPackBannerMode.BUNDLED_APP_UPDATE,
+                    OnDeviceUiProjections.InferPackBannerMode.UPGRADE_EXISTING,
+                    -> stringResource(
+                        if (interfaceMode == InterfaceMode.SIMPLE) R.string.ondevice_pack_upgrade_simple_title
+                        else R.string.ondevice_pack_upgrade_expert_title,
                     )
-                } else {
-                    stringResource(R.string.ondevice_pack_upgrade_expert_title)
+                    OnDeviceUiProjections.InferPackBannerMode.REMOVING_PACK -> stringResource(
+                        if (interfaceMode == InterfaceMode.SIMPLE) R.string.ondevice_pack_removing_simple_title
+                        else R.string.ondevice_pack_removing_expert_title,
+                    )
+                    OnDeviceUiProjections.InferPackBannerMode.MISSING_INSTALL -> stringResource(
+                        if (interfaceMode == InterfaceMode.SIMPLE) R.string.ondevice_pack_missing_simple_title
+                        else R.string.ondevice_pack_missing_expert_title,
+                    )
                 },
                 style = TownTheme.typography.badge.copy(fontWeight = FontWeight.SemiBold),
                 color = colors.ink,
                 modifier = Modifier.weight(1f),
             )
-            if (interfaceMode == InterfaceMode.EXPERT && isUpgrade) {
+            if (interfaceMode == InterfaceMode.EXPERT &&
+                isUpgrade &&
+                guidance.installedEngineVersion.isNotBlank()
+            ) {
                 Text(
                     text = "v${guidance.installedEngineVersion} → v${guidance.targetEngineVersion}",
                     style = TownTheme.typography.navLabel.tabular().copy(fontWeight = FontWeight.SemiBold),
@@ -558,36 +610,52 @@ fun InferPackUpgradeBanner(
             }
         }
 
-        val bodyText = when {
-            isBundledBlocked && interfaceMode == InterfaceMode.SIMPLE ->
-                stringResource(R.string.ondevice_pack_upgrade_bundled_simple_body)
-            isBundledBlocked ->
-                stringResource(
-                    R.string.ondevice_pack_upgrade_bundled_expert_body,
-                    guidance.splitName,
-                    guidance.installedEngineVersion,
-                    guidance.targetEngineVersion,
-                )
-            interfaceMode == InterfaceMode.SIMPLE ->
-                stringResource(
-                    if (isUpgrade || isBusy) R.string.ondevice_pack_upgrade_simple_body
-                    else R.string.ondevice_pack_missing_moe_simple,
-                )
-            isUpgrade ->
-                stringResource(
-                    R.string.ondevice_pack_upgrade_expert_body,
-                    guidance.splitName,
-                    guidance.installedEngineVersion,
-                    guidance.targetEngineVersion,
-                    guidance.pageAlignKb,
-                )
-            else ->
-                stringResource(
-                    R.string.ondevice_pack_missing_moe_expert,
-                    guidance.splitName,
-                    guidance.targetEngineVersion,
-                    guidance.pageAlignKb,
-                )
+        val bodyText = when (bannerMode) {
+            OnDeviceUiProjections.InferPackBannerMode.BUNDLED_APP_UPDATE ->
+                if (interfaceMode == InterfaceMode.SIMPLE) {
+                    stringResource(R.string.ondevice_pack_upgrade_bundled_simple_body)
+                } else {
+                    stringResource(
+                        R.string.ondevice_pack_upgrade_bundled_expert_body,
+                        guidance.splitName,
+                        guidance.installedEngineVersion,
+                        guidance.targetEngineVersion,
+                    )
+                }
+            OnDeviceUiProjections.InferPackBannerMode.REMOVING_PACK ->
+                if (interfaceMode == InterfaceMode.SIMPLE) {
+                    stringResource(R.string.ondevice_pack_removing_simple_body)
+                } else {
+                    stringResource(R.string.ondevice_pack_removing_expert_body, guidance.splitName)
+                }
+            OnDeviceUiProjections.InferPackBannerMode.UPGRADE_EXISTING ->
+                if (interfaceMode == InterfaceMode.SIMPLE) {
+                    stringResource(R.string.ondevice_pack_upgrade_simple_body)
+                } else if (guidance.installedEngineVersion.isNotBlank()) {
+                    stringResource(
+                        R.string.ondevice_pack_upgrade_expert_body,
+                        guidance.splitName,
+                        guidance.installedEngineVersion,
+                        guidance.targetEngineVersion,
+                        guidance.pageAlignKb,
+                    )
+                } else {
+                    stringResource(
+                        R.string.ondevice_pack_upgrade_expert_busy,
+                        guidance.targetEngineVersion,
+                    )
+                }
+            OnDeviceUiProjections.InferPackBannerMode.MISSING_INSTALL ->
+                if (interfaceMode == InterfaceMode.SIMPLE) {
+                    stringResource(R.string.ondevice_pack_missing_simple_body)
+                } else {
+                    stringResource(
+                        R.string.ondevice_pack_missing_expert_body,
+                        guidance.splitName,
+                        guidance.targetEngineVersion,
+                        guidance.pageAlignKb,
+                    )
+                }
         }
         Text(
             text = bodyText,
@@ -629,10 +697,23 @@ fun InferPackUpgradeBanner(
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
                 Text(
-                    text = if (interfaceMode == InterfaceMode.SIMPLE) {
-                        stringResource(R.string.ondevice_pack_upgrade_simple_busy)
-                    } else {
-                        stringResource(R.string.ondevice_pack_upgrade_expert_busy, guidance.targetEngineVersion)
+                    text = when {
+                        isRemoving && interfaceMode == InterfaceMode.SIMPLE ->
+                            stringResource(R.string.ondevice_pack_removing_simple_busy)
+                        isRemoving ->
+                            stringResource(R.string.ondevice_pack_removing_expert_busy, guidance.splitName)
+                        interfaceMode == InterfaceMode.SIMPLE && isUpgrade ->
+                            stringResource(R.string.ondevice_pack_upgrade_simple_busy)
+                        interfaceMode == InterfaceMode.SIMPLE ->
+                            stringResource(R.string.ondevice_hw_simple_pack_busy)
+                        isUpgrade ->
+                            stringResource(R.string.ondevice_pack_upgrade_expert_busy, guidance.targetEngineVersion)
+                        else ->
+                            stringResource(
+                                R.string.ondevice_pack_installing_expert_busy,
+                                guidance.splitName,
+                                guidance.targetEngineVersion,
+                            )
                     },
                     style = TownTheme.typography.badge.tabular(),
                     color = colors.inkSecondary,
@@ -894,6 +975,7 @@ fun HtpSafeModeRecoveryBanner(
 private fun SimpleHardwareHealthBody(
     state: OnDeviceUiState,
     projection: OnDeviceUiProjections.HardwareHealthProjection,
+    @StringRes line1Res: Int,
     htpSafeBanner: OnDeviceUiProjections.HtpSafeModeBannerProjection,
     upgradeInFlight: Boolean,
     hexagonActionInProgress: Boolean,
@@ -910,12 +992,6 @@ private fun SimpleHardwareHealthBody(
     onDismissHtpRecovered: (() -> Unit)?,
 ) {
     val colors = TownTheme.colors
-    val line1Res = when (projection.tier) {
-        OnDeviceUiProjections.HardwareHealthTier.FLAGSHIP -> R.string.ondevice_hw_simple_line1_flagship
-        OnDeviceUiProjections.HardwareHealthTier.HIGH_MEMORY -> R.string.ondevice_hw_simple_line1_high_mem
-        OnDeviceUiProjections.HardwareHealthTier.STANDARD -> R.string.ondevice_hw_simple_line1_standard
-        OnDeviceUiProjections.HardwareHealthTier.CONSTRAINED -> R.string.ondevice_hw_simple_line1_constrained
-    }
     Text(
         text = stringResource(line1Res),
         style = TownTheme.typography.body,
@@ -963,6 +1039,7 @@ private fun SimpleHardwareHealthBody(
             onCancel = onCancelInferPack,
             onInstallStaged = onInstallStagedInferPack,
             onOpenPermission = onOpenInstallPermission,
+            upgradeInFlight = upgradeInFlight,
         )
     } else if (projection.inferPackReady) {
         TownBadge(

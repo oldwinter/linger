@@ -122,7 +122,7 @@ describe("Anarlog Meeting Workspace CLI commands (P0-5a)", () => {
     }
     expect(
       commandDefinitions.filter((d) => d.command[0] === "meetings").length,
-    ).toBe(9);
+    ).toBe(18);
   });
 
   it("executes memo get/set (including --file, --dry-run, --operation-id) and renders cleanly", async () => {

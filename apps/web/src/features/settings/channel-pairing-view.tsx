@@ -1,10 +1,11 @@
-import { authorizationLink } from "@linger/service-kit";
+import { authorizationLink, isRecord } from "@linger/service-kit";
 import type { components } from "@linger/wire-contracts/teamhub-public/types";
 import { useEffect, useId, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { FormFeedback } from "@/components/ui/form-feedback";
 import { Select, SelectItem } from "@/components/ui/select";
+import { wikiGardenShareMessages } from "@/features/wiki/wiki-share-url.messages";
 import { useTranslation } from "@/i18n/use-translation";
 import { writeClipboardText } from "@/lib/clipboard";
 
@@ -23,19 +24,50 @@ interface ViewProps {
   submit: (value: string) => Promise<boolean>;
 }
 
-function safeLink(value?: string) {
+function safeLink(value?: unknown) {
   return authorizationLink(value, window.location.hostname);
+}
+
+function isRejectedPairingLink(rawValue: unknown, safeUrl: URL | undefined) {
+  if (safeUrl) return false;
+  if (rawValue === undefined || rawValue === null) return false;
+  if (typeof rawValue === "string") return rawValue.length > 0;
+  return true;
+}
+
+function safeOptions(options: unknown): NonNullable<Part["options"]> {
+  if (!Array.isArray(options)) return [];
+  return options.filter(
+    (option): option is NonNullable<Part["options"]>[number] =>
+      isRecord(option) && typeof option.value === "string",
+  );
 }
 
 // Previous servers expose a single challenge or only the legacy QR field.
 function partsFor(session: Session): Part[] {
+  if (!isRecord(session)) return [];
   const { challenge, status } = session;
-  if (challenge?.type === "view") return challenge.components ?? [];
+  if (isRecord(challenge) && challenge.type === "view") {
+    if (!Array.isArray(challenge.components)) return [];
+    return challenge.components.filter(
+      (item): item is Part => isRecord(item) && typeof item.type === "string",
+    );
+  }
   const parts: Part[] = [];
-  const qr = challenge?.type === "qr" ? challenge.value : session.qr_code_url;
-  if (qr) parts.push({ type: "qr", value: qr });
-  if (challenge?.type === "url" && challenge.value)
+  const qr =
+    isRecord(challenge) && challenge.type === "qr"
+      ? challenge.value
+      : session.qr_code_url;
+  if (typeof qr === "string" && qr) parts.push({ type: "qr", value: qr });
+  if (
+    isRecord(challenge) &&
+    challenge.type === "url" &&
+    challenge.value !== undefined &&
+    challenge.value !== null &&
+    challenge.value !== ""
+  ) {
     parts.push({ type: "link", value: challenge.value });
+  }
   if (status === "need_verify_code") parts.push({ type: "input" });
   return parts;
 }
@@ -43,6 +75,8 @@ function partsFor(session: Session): Part[] {
 function PairingQr({ name, value }: { name: string; value: string }) {
   const { t } = useTranslation();
   const [copied, setCopied] = useState(false);
+  const sanitizedUrl = safeLink(value);
+  const sanitizedHref = sanitizedUrl?.toString();
   useEffect(() => {
     if (!copied) return;
     const timer = window.setTimeout(() => setCopied(false), 2000);
@@ -51,13 +85,13 @@ function PairingQr({ name, value }: { name: string; value: string }) {
   return (
     <>
       <QrCodeGraphic label={t(messages.qrAlt, { name })} value={value} />
-      {safeLink(value) ? (
+      {sanitizedHref ? (
         <Button
           tone="ghost"
           size="compact"
           type="button"
           onClick={() =>
-            void writeClipboardText(value)
+            void writeClipboardText(sanitizedHref)
               .then(() => setCopied(true))
               .catch(() => undefined)
           }
@@ -70,11 +104,14 @@ function PairingQr({ name, value }: { name: string; value: string }) {
 }
 
 function textFor(item: Pick<Part, "label" | "translations">, language: string) {
-  return (
-    item.translations?.[language] ||
-    item.translations?.[language.split("-")[0]!] ||
-    item.label
-  );
+  const translations = isRecord(item.translations)
+    ? item.translations
+    : undefined;
+  const exact = translations?.[language];
+  if (typeof exact === "string" && exact) return exact;
+  const base = translations?.[language.split("-")[0]!];
+  if (typeof base === "string" && base) return base;
+  return typeof item.label === "string" ? item.label : undefined;
 }
 
 function PairingField({
@@ -129,7 +166,7 @@ function PairingField({
             placeholder={t(messages.pairingChoose)}
             value={value}
           >
-            {part.options?.map((option) => (
+            {safeOptions(part.options).map((option) => (
               <SelectItem key={option.value} value={option.value}>
                 {textFor(option, language)}
               </SelectItem>
@@ -187,21 +224,28 @@ export function ChannelPairingView({ session, ...actions }: ViewProps) {
         const label = textFor(part, language);
         switch (part.type) {
           case "qr":
-            return part.value ? (
+            return typeof part.value === "string" && part.value ? (
               <PairingQr key={key} name={name} value={part.value} />
             ) : null;
           case "link": {
             const url = safeLink(part.value);
-            return url ? (
-              <a
-                key={key}
-                className="max-w-full rounded-full bg-primary px-4 py-2 text-sm text-primary-foreground [overflow-wrap:anywhere]"
-                href={url.href}
-                rel="noopener noreferrer"
-                target="_blank"
-              >
-                {t(messages.openBrowser, { host: url.host })}
-              </a>
+            if (url) {
+              return (
+                <a
+                  key={key}
+                  className="max-w-full rounded-full bg-primary px-4 py-2 text-sm text-primary-foreground [overflow-wrap:anywhere]"
+                  href={url.toString()}
+                  rel="noopener noreferrer"
+                  target="_blank"
+                >
+                  {t(messages.openBrowser, { host: url.host })}
+                </a>
+              );
+            }
+            return isRejectedPairingLink(part.value, url) ? (
+              <FormFeedback key={key} tone="danger">
+                {t(wikiGardenShareMessages.unsafeSharePathNotice)}
+              </FormFeedback>
             ) : null;
           }
           case "select":
@@ -228,14 +272,14 @@ export function ChannelPairingView({ session, ...actions }: ViewProps) {
                     <p className="text-sm text-muted-foreground">{label}</p>
                   )
                 ) : null}
-                {part.value ? (
+                {typeof part.value === "string" && part.value ? (
                   <bdi className="max-w-full text-xl font-semibold tabular-nums">
                     {part.value}
                   </bdi>
                 ) : null}
                 {part.type === "confirm" ? (
                   <div className="flex flex-row-reverse flex-wrap justify-center gap-2">
-                    {part.options?.map((option, i) => (
+                    {safeOptions(part.options).map((option, i) => (
                       <Button
                         key={option.value}
                         type="button"

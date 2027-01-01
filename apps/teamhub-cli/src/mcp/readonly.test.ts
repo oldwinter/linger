@@ -817,4 +817,99 @@ describe("MCP --read-only enforcement and security audit regressions", () => {
       });
     }
   });
+
+  it("blocks all 7 Meeting Workspace Slice 2 writes under --read-only (including --dry-run) while allowing Tier A preferences get and templates list", async () => {
+    const readOnlyFixture = createServerFixture(
+      async (url) => {
+        const urlText = requestUrlText(url);
+        if (urlText.endsWith("/api/agent/v1/meetings/preferences")) {
+          return Response.json({
+            auto_summarize_meetings: true,
+            default_template_id: "auto",
+            default_length_mode: "standard",
+            auto_format_preference: { instructions: "", variables: [] },
+            allowed_template_variables: ["meeting_title"],
+            state_version: "mpref1:0123456789abcdef",
+          });
+        }
+        if (urlText.endsWith("/api/agent/v1/meetings/templates")) {
+          return Response.json({
+            items: [],
+            series_defaults: [],
+            allowed_template_variables: ["meeting_title"],
+            state_version: "mtpls1:0123456789abcdef",
+          });
+        }
+        throw new Error(`Unexpected --read-only network call: ${urlText}`);
+      },
+      { readOnly: true, transport: "mcp_stdio" },
+    );
+
+    for (const denied of [
+      {
+        command: "meetings preferences set",
+        tier: "B" as const,
+        args: ["--no-auto-summarize", "--dry-run"],
+      },
+      {
+        command: "meetings templates create",
+        tier: "B" as const,
+        args: ["--slug", "test", "--name-en", "Test", "--dry-run"],
+      },
+      {
+        command: "meetings templates update",
+        tier: "B" as const,
+        args: ["mstpl_1", "--name-en", "Updated", "--dry-run"],
+      },
+      {
+        command: "meetings templates delete",
+        tier: "C" as const,
+        args: ["mstpl_1", "--dry-run"],
+      },
+      {
+        command: "meetings templates favorite",
+        tier: "B" as const,
+        args: ["one_on_one", "--favorite", "--dry-run"],
+      },
+      {
+        command: "meetings series-defaults set",
+        tier: "B" as const,
+        args: ["cal_1", "--template", "auto", "--dry-run"],
+      },
+      {
+        command: "meetings series-defaults delete",
+        tier: "B" as const,
+        args: ["cal_1", "--dry-run"],
+      },
+    ]) {
+      const res = await readOnlyFixture.callTool("invoke_capability", {
+        command: denied.command,
+        args: denied.args,
+      });
+      expectDeniedReadOnlyReceipt(res, {
+        command: denied.command,
+        tier: denied.tier,
+        transport: "mcp_stdio",
+      });
+    }
+    expect(readOnlyFixture.fetcher).not.toHaveBeenCalled();
+
+    for (const allowed of [
+      "meetings preferences get",
+      "meetings templates list",
+    ]) {
+      const res = await readOnlyFixture.callTool("invoke_capability", {
+        command: allowed,
+        args: [],
+      });
+      expect(res.isError, allowed).toBe(false);
+      expect(res.receipt, allowed).toMatchObject({
+        command: allowed,
+        tier: "A",
+        read_only_enforced: true,
+        outcome: "succeeded",
+        exit_code: 0,
+      });
+    }
+  });
 });

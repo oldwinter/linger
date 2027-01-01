@@ -62,12 +62,15 @@ const (
 	maxBaselineJSONNumberExp   = 1000
 	maxBaselineJSONDigits      = 1024
 	maxBaselineToolNameBytes   = 256
+	maxBaselineCursorBytes     = 4096
+	maxIssuedCursorsPerServer  = 64
 	maxBaselineSummaryRunes    = 180
 	maxBaselineControlBody     = 16 * 1024
 	maxBaselineRPCJSONDepth    = 128
 	maxBaselineBatchItems      = 256
 	baselineJSONRPCErrorCode   = -32001
 	baselineInvalidRequestCode = -32600
+	jsonRPCMethodNotFoundCode  = -32601
 )
 
 // Sentinel errors surfaced by the MCP tools baseline gate.
@@ -254,6 +257,7 @@ type CanonicalTool struct {
 	OutputSchema json.RawMessage        `json:"output_schema,omitempty"`
 	Annotations  json.RawMessage        `json:"annotations,omitempty"`
 	Meta         json.RawMessage        `json:"meta,omitempty"`
+	ExtraFields  json.RawMessage        `json:"extra_fields,omitempty"`
 	ToolDigest   string                 `json:"tool_digest"`
 	RiskLevel    string                 `json:"risk_level"`
 	RiskReasons  []string               `json:"risk_reasons,omitempty"`
@@ -263,9 +267,11 @@ type CanonicalTool struct {
 // ToolsListSnapshot holds a parsed, sorted, canonicalized tools/list catalog
 // and its deterministic overall SHA-256 digest.
 type ToolsListSnapshot struct {
-	Digest     string          `json:"tools_list_digest"`
-	Tools      []CanonicalTool `json:"tools"`
-	NextCursor string          `json:"next_cursor,omitempty"`
+	Digest             string          `json:"tools_list_digest"`
+	Tools              []CanonicalTool `json:"tools"`
+	NextCursor         string          `json:"next_cursor,omitempty"`
+	ResultExtra        json.RawMessage `json:"result_extra,omitempty"`
+	ResultClaimsExempt bool            `json:"-"`
 }
 
 // ToolBaselineDiffEntry describes one added, modified, or removed MCP tool in
@@ -292,19 +298,31 @@ type ToolBaselineDiff struct {
 	InitialUnverified bool                    `json:"initial_unverified,omitempty"`
 }
 
+// BaselinePageRecord captures the exact approved tool ownership, per-page
+// canonical digest, and optional per-page result extension metadata for one
+// 0-indexed page of a paginated MCP tools/list catalog.
+type BaselinePageRecord struct {
+	PageDigest  string          `json:"page_digest"`
+	ToolNames   []string        `json:"tool_names"`
+	ResultExtra json.RawMessage `json:"result_extra,omitempty"`
+}
+
 // ToolBaselineEntry is one persisted approved MCP server tools/list baseline.
 type ToolBaselineEntry struct {
-	ServerKey           string          `json:"server_key"`
-	ServerID            string          `json:"server_id"`
-	DisplayName         string          `json:"display_name"`
-	Transport           string          `json:"transport"`
-	EndpointFingerprint string          `json:"endpoint_fingerprint"`
-	ToolsListDigest     string          `json:"tools_list_digest"`
-	Paginated           bool            `json:"paginated,omitempty"`
-	Page1Digest         string          `json:"page1_digest,omitempty"`
-	ApprovedAt          string          `json:"approved_at"`
-	ToolCount           int             `json:"tool_count"`
-	Tools               []CanonicalTool `json:"tools"`
+	ServerKey           string               `json:"server_key"`
+	ServerID            string               `json:"server_id"`
+	DisplayName         string               `json:"display_name"`
+	Transport           string               `json:"transport"`
+	EndpointFingerprint string               `json:"endpoint_fingerprint"`
+	ToolsListDigest     string               `json:"tools_list_digest"`
+	Paginated           bool                 `json:"paginated,omitempty"`
+	Page1Digest         string               `json:"page1_digest,omitempty"`
+	Page1ToolNames      []string             `json:"page1_tool_names,omitempty"`
+	Pages               []BaselinePageRecord `json:"pages,omitempty"`
+	ResultExtra         json.RawMessage      `json:"result_extra,omitempty"`
+	ApprovedAt          string               `json:"approved_at"`
+	ToolCount           int                  `json:"tool_count"`
+	Tools               []CanonicalTool      `json:"tools"`
 }
 
 // ToolBaselinePendingView describes one blocked MCP server awaiting owner
@@ -365,17 +383,23 @@ type ToolBaselineStoreSnapshot struct {
 }
 
 type storedToolsBaselineFile struct {
-	Version   int                          `json:"version"`
-	UpdatedAt string                       `json:"updated_at"`
-	Servers   map[string]ToolBaselineEntry `json:"servers"`
+	Version         int                          `json:"version"`
+	UpdatedAt       string                       `json:"updated_at"`
+	Servers         map[string]ToolBaselineEntry `json:"servers"`
+	RejectedDigests map[string]string            `json:"rejected_digests,omitempty"`
+	RejectedEntries map[string]ToolBaselineEntry `json:"rejected_entries,omitempty"`
 }
 
 type pendingDriftRecord struct {
-	view        ToolBaselinePendingView
-	snapshot    ToolsListSnapshot
-	identity    ToolBaselineServerIdentity
-	paginated   bool
-	page1Digest string
+	view              ToolBaselinePendingView
+	snapshot          ToolsListSnapshot
+	identity          ToolBaselineServerIdentity
+	paginated         bool
+	page1Digest       string
+	page1ToolNames    []string
+	pages             []BaselinePageRecord
+	reapproveBaseline bool
+	rejectedOnly      bool
 }
 
 // ToolBaselineStore manages fail-closed per-MCP-server tools/list baseline

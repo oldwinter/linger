@@ -341,52 +341,8 @@ func extractPosixSegmentVarBindings(segArgv []string) (bindings map[string]strin
 			}
 		}
 		return bindings, mutatedHome, true
-	case "printf":
-		if len(segArgv) < 2 {
-			return nil, false, false
-		}
-		t := strings.TrimSpace(segArgv[1])
-		if t == "--" {
-			return nil, false, false
-		}
-		var targetVar string
-		nextIdx := 2
-		if t == "-v" && len(segArgv) >= 3 {
-			targetVar = strings.TrimSpace(segArgv[2])
-			nextIdx = 3
-		} else if strings.HasPrefix(t, "-v") && len(t) > 2 {
-			targetVar = strings.TrimSpace(t[2:])
-		}
-		if targetVar != "" && isValidPosixVarName(targetVar) {
-			if targetVar == "HOME" {
-				mutatedHome = true
-			}
-			bindings = make(map[string]string, 1)
-			if nextIdx < len(segArgv) && strings.TrimSpace(segArgv[nextIdx]) == "--" {
-				nextIdx++
-			}
-			if nextIdx+1 < len(segArgv) {
-				bindings[targetVar] = strings.Join(segArgv[nextIdx+1:], " ")
-			} else if nextIdx < len(segArgv) {
-				bindings[targetVar] = segArgv[nextIdx]
-			}
-			return bindings, mutatedHome, true
-		}
+	case "printf", "read":
 		return nil, false, false
-	case "read":
-		for i := 1; i < len(segArgv); i++ {
-			t := strings.TrimSpace(segArgv[i])
-			if t == "--" {
-				continue
-			}
-			if strings.HasPrefix(t, "-") {
-				continue
-			}
-			if t == "HOME" {
-				mutatedHome = true
-			}
-		}
-		return nil, mutatedHome, mutatedHome
 	}
 	for _, tok := range segArgv {
 		if !isPosixEnvAssignment(tok) {
@@ -403,75 +359,6 @@ func extractPosixSegmentVarBindings(segArgv []string) (bindings map[string]strin
 		}
 	}
 	return bindings, mutatedHome, true
-}
-
-// stripPosixGroupingTokens strips unquoted `{ ... }` and `( ... )` grouping
-// delimiters from a POSIX segment (e.g. `{ sftp $X; }`, `($A)`, `{ $A; }`).
-func stripPosixGroupingTokens(argv []string, quoted []bool) ([]string, []bool) {
-	if len(argv) == 0 {
-		return argv, quoted
-	}
-	outArgv := append([]string(nil), argv...)
-	var outQuoted []bool
-	if len(quoted) > 0 {
-		outQuoted = append([]bool(nil), quoted...)
-	}
-	for len(outArgv) > 0 {
-		isQ := len(outQuoted) > 0 && outQuoted[0]
-		if isQ {
-			break
-		}
-		t := strings.TrimSpace(outArgv[0])
-		if t == "{" || t == "(" {
-			outArgv = outArgv[1:]
-			if len(outQuoted) > 0 {
-				outQuoted = outQuoted[1:]
-			}
-			continue
-		}
-		if len(t) > 1 && (t[0] == '(' || t[0] == '{') {
-			outArgv[0] = strings.TrimLeft(t, "({")
-			if outArgv[0] == "" {
-				outArgv = outArgv[1:]
-				if len(outQuoted) > 0 {
-					outQuoted = outQuoted[1:]
-				}
-				continue
-			}
-		}
-		break
-	}
-	for len(outArgv) > 0 {
-		last := len(outArgv) - 1
-		isQ := last < len(outQuoted) && outQuoted[last]
-		if isQ {
-			break
-		}
-		t := strings.TrimSpace(outArgv[last])
-		if t == "}" || t == ")" {
-			outArgv = outArgv[:last]
-			if last < len(outQuoted) {
-				outQuoted = outQuoted[:last]
-			}
-			continue
-		}
-		if len(t) > 1 && (t[len(t)-1] == ')' || t[len(t)-1] == '}') {
-			// Avoid stripping closing `}` of balanced tokens such as `${VAR}` or `xargs -I{} {}`.
-			if t[len(t)-1] == '}' && strings.Count(t, "{") > 0 && strings.Count(t, "{") == strings.Count(t, "}") {
-				break
-			}
-			outArgv[last] = strings.TrimRight(t, ")}")
-			if outArgv[last] == "" {
-				outArgv = outArgv[:last]
-				if last < len(outQuoted) {
-					outQuoted = outQuoted[:last]
-				}
-				continue
-			}
-		}
-		break
-	}
-	return outArgv, outQuoted
 }
 
 func substitutePosixVarsInToken(tok string, vars map[string]string) (string, bool) {
@@ -525,31 +412,158 @@ func substitutePosixVarsInToken(tok string, vars map[string]string) (string, boo
 	return b.String(), true
 }
 
-// substitutePosixSegmentVars expands previously bound `VAR=VAL` values into
-// segment tokens, keeping double-quoted tokens intact (so `"$A"` with spaces
-// stays a single path) and word-splitting unquoted expansions containing spaces.
-func substitutePosixSegmentVars(argv []string, quoted []bool, vars map[string]string) ([]string, bool) {
+// stripPosixGroupingTokensWithFlags strips unquoted `{ ... }` and `( ... )`
+// grouping delimiters while keeping per-token flags aligned with zero
+// allocations on segments that have no grouping boundaries.
+func stripPosixGroupingTokensWithFlags(argv []string, quoted []bool, flags []uint8) ([]string, []bool, []uint8) {
+	if len(argv) == 0 {
+		return argv, quoted, flags
+	}
+	firstT := strings.TrimSpace(argv[0])
+	lastT := strings.TrimSpace(argv[len(argv)-1])
+	firstMayStrip := (len(quoted) == 0 || !quoted[0]) && len(firstT) > 0 && (firstT[0] == '{' || firstT[0] == '(')
+	lastMayStrip := (len(quoted) < len(argv) || !quoted[len(argv)-1]) && len(lastT) > 0 && (lastT[len(lastT)-1] == '}' || lastT[len(lastT)-1] == ')')
+	if !firstMayStrip && !lastMayStrip {
+		return argv, quoted, flags
+	}
+	outArgv := append([]string(nil), argv...)
+	var outQuoted []bool
+	if len(quoted) > 0 {
+		outQuoted = append([]bool(nil), quoted...)
+	}
+	var outFlags []uint8
+	if len(flags) > 0 {
+		outFlags = append([]uint8(nil), flags...)
+	}
+	for len(outArgv) > 0 {
+		isQ := len(outQuoted) > 0 && outQuoted[0]
+		if isQ {
+			break
+		}
+		t := strings.TrimSpace(outArgv[0])
+		if t == "{" || t == "(" {
+			outArgv = outArgv[1:]
+			if len(outQuoted) > 0 {
+				outQuoted = outQuoted[1:]
+			}
+			if len(outFlags) > 0 {
+				outFlags = outFlags[1:]
+			}
+			continue
+		}
+		if len(t) > 1 && (t[0] == '(' || t[0] == '{') {
+			if t[0] == '{' && strings.Count(t, "{") <= strings.Count(t, "}") {
+				break
+			}
+			outArgv[0] = strings.TrimLeft(t, "({")
+			if outArgv[0] == "" {
+				outArgv = outArgv[1:]
+				if len(outQuoted) > 0 {
+					outQuoted = outQuoted[1:]
+				}
+				if len(outFlags) > 0 {
+					outFlags = outFlags[1:]
+				}
+				continue
+			}
+		}
+		break
+	}
+	for len(outArgv) > 0 {
+		last := len(outArgv) - 1
+		isQ := last < len(outQuoted) && outQuoted[last]
+		if isQ {
+			break
+		}
+		t := strings.TrimSpace(outArgv[last])
+		if t == "}" || t == ")" {
+			outArgv = outArgv[:last]
+			if last < len(outQuoted) {
+				outQuoted = outQuoted[:last]
+			}
+			if last < len(outFlags) {
+				outFlags = outFlags[:last]
+			}
+			continue
+		}
+		if len(t) > 1 && (t[len(t)-1] == ')' || t[len(t)-1] == '}') {
+			if t[len(t)-1] == '}' && strings.Count(t, "{") > 0 && strings.Count(t, "{") == strings.Count(t, "}") {
+				break
+			}
+			outArgv[last] = strings.TrimRight(t, ")}")
+			if outArgv[last] == "" {
+				outArgv = outArgv[:last]
+				if last < len(outQuoted) {
+					outQuoted = outQuoted[:last]
+				}
+				if last < len(outFlags) {
+					outFlags = outFlags[:last]
+				}
+				continue
+			}
+		}
+		break
+	}
+	return outArgv, outQuoted, outFlags
+}
+
+// substitutePosixSegmentVarsWithIFS expands previously bound `VAR=VAL`
+// values into segment tokens while preserving per-token flags, IFS word
+// splitting, and marking unquoted variable expansions so subsequent checks catch them.
+func substitutePosixSegmentVarsWithIFS(argv []string, quoted []bool, flags []uint8, vars map[string]string, ifsVal string, hasCustomIFS bool) ([]string, []uint8, bool) {
 	if len(vars) == 0 || len(argv) == 0 {
-		return argv, false
+		return argv, flags, false
 	}
 	out := make([]string, 0, len(argv))
+	var outFlags []uint8
+	if len(flags) > 0 {
+		outFlags = make([]uint8, 0, len(argv))
+	}
 	anyChanged := false
 	for i, tok := range argv {
+		var f uint8
+		if i < len(flags) {
+			f = flags[i]
+		}
+		if f&posixTokSingleQuotedOnly != 0 {
+			out = append(out, tok)
+			if outFlags != nil {
+				outFlags = append(outFlags, f)
+			}
+			continue
+		}
 		sub, changed := substitutePosixVarsInToken(tok, vars)
 		if !changed {
 			out = append(out, tok)
+			if outFlags != nil {
+				outFlags = append(outFlags, f)
+			}
 			continue
 		}
 		anyChanged = true
 		isQuoted := i < len(quoted) && quoted[i]
-		if !isQuoted && strings.ContainsAny(sub, " \t") {
-			out = append(out, strings.Fields(sub)...)
-		} else {
-			out = append(out, sub)
+		if !isQuoted {
+			if parts := splitPosixByIFS(sub, ifsVal, hasCustomIFS); len(parts) > 0 {
+				out = append(out, parts...)
+				if outFlags != nil {
+					for range parts {
+						outFlags = append(outFlags, posixTokFromUnquotedVar)
+					}
+				}
+				continue
+			}
+		}
+		out = append(out, sub)
+		if outFlags != nil {
+			nf := f
+			if !isQuoted {
+				nf |= posixTokFromUnquotedVar
+			}
+			outFlags = append(outFlags, nf)
 		}
 	}
 	if !anyChanged {
-		return argv, false
+		return argv, flags, false
 	}
-	return out, true
+	return out, outFlags, true
 }

@@ -1532,6 +1532,134 @@ export const atlasMilestoneMessages = defineMessages("atlasMilestones", {
     "Reopening the standalone gateway could mismatch title-bar and page themes or let OS Dark Mode override Pure Black, rapid theme toggles risked losing focus or stale saves, and the sidebar always showed a stale Local Only notice.",
   node_standalone_gateway_theme_airgap_sync_v0166_after:
     "Persists standalone gateway and full workspace appearance separately so the title bar and gateway page match on restart; scopes OS dark media queries to :root:not([data-theme]) so Pure Black stays true #000000 (title bar #07080a) under system Dark Mode; applies rapid Quick Settings theme toggles immediately while preserving keyboard focus and restoring the prior selection if the final save fails; and unifies toolbar and Quick Settings Air-Gapped Mode wording while removing the always-on sidebar Local Only notice (PR #3177, commit 7f5659ef).",
+  node_self_hosted_models_reuse_vlm_recovery_v017_title:
+    "Self-hosted model discovery, read-only directory reuse, and safe VLM fallback",
+  node_self_hosted_models_reuse_vlm_recovery_v017_summary:
+    "Discover and connect self-hosted model endpoints directly in Settings › Models, reuse existing read-only local model folders without copying weights, and recover cleanly to text-only mode if vision loading fails.",
+  node_self_hosted_models_reuse_vlm_recovery_v017_before:
+    "Connecting self-hosted inference endpoints required manual configuration, reusing an existing local model directory risked duplicating multi-gigabyte weights, and vision-encoder failures could block text chat.",
+  node_self_hosted_models_reuse_vlm_recovery_v017_after:
+    "Auto-discovers self-hosted endpoints with isolated routing and separate BYOK/self-hosted queues (PR #2866, commit 6028f591), mounts read-only local model folders without duplicating files, and automatically recovers to text-only mode when VLM loading fails (PR #3350).",
+  node_omlx_wave2_sampling_bench_idle_ttl_v017_title:
+    "Apple silicon oMLX Wave 2 runtime, >64K compaction, LoRA, bench SSE, and idle TTL",
+  node_omlx_wave2_sampling_bench_idle_ttl_v017_summary:
+    "Upgrade the Apple silicon macOS oMLX runtime with model-family sampling, thinking-depth controls, >64K local compaction, cache maintenance, Metal OOM recovery, streaming benchmarks, per-request LoRA, aliases, and per-model idle TTL.",
+  node_omlx_wave2_sampling_bench_idle_ttl_v017_before:
+    "Local oMLX runs lacked model-family sampling presets, smooth >64K compaction, cache probing, streaming throughput benchmarks, per-request LoRA or aliases, and per-model idle unloading caps.",
+  node_omlx_wave2_sampling_bench_idle_ttl_v017_after:
+    "On Apple silicon macOS, adds family sampling profiles, thinking gears, and >64K local compaction (PR #3108); smart selection, cache probe/maintenance, speculative guardrails, and Metal OOM recovery (PR #3164); live bench SSE, per-request LoRA, model aliases, and multimodal embeddings (PR #3278); per-model idle TTL and JIT LRU caps (PR #3302); plus auxiliary pin retry, SSE/overflow, and cross-OS loopback probe hardening (PR #3304, #3342, #3231, #3273).",
+  node_memory_arbiter_24gb_lan_offload_v017_title:
+    "24 GB local memory arbiter, <100ms task-tier failover, and verified LAN peer offload",
+  node_memory_arbiter_24gb_lan_offload_v017_summary:
+    "Coordinate chat, voice, and multimodal workloads under a centralized 24 GB local memory arbiter with event-driven <100ms task-tier failover and verified LAN ComputeMesh peer offload when local compute is busy.",
+  node_memory_arbiter_24gb_lan_offload_v017_before:
+    "Concurrent local chat, speech, and image/video jobs could contend for 24 GB unified memory without centralized lease admission or automatic failover to a verified LAN peer.",
+  node_memory_arbiter_24gb_lan_offload_v017_after:
+    "Enforces centralized 24 GB unified-memory lease admission with worker completion fences and hardened Darwin/multimodal budget guards (PR #3179, #3167, #3308, #3368), adds event-driven <100ms task-tier yield failover in hybrid-router (PR #3298, #3329), and offloads contended requests to verified LAN ComputeMesh peers with loopback and host-NIC SSRF guards (PR #3294, #3343, #3387).",
+  node_privacy_airlock_loopback_strict_hardening_v017_title:
+    "Privacy Airlock live loopback fallback and cross-transport Strict hardening",
+  node_privacy_airlock_loopback_strict_hardening_v017_summary:
+    "Wire live fail-closed loopback local fallback for Privacy Airlock with monotonic security-posture floors, cold-start Air-Gap protection, formal TLA+ Strict-mode verification, and bounded scanner hardening across all transports.",
+  node_privacy_airlock_loopback_strict_hardening_v017_before:
+    "Privacy Airlock lacked a live fail-closed loopback local fallback when cloud egress was blocked, and adversarial Strict-mode probing exposed multi-transport parser and regex CPU-amplification edges.",
+  node_privacy_airlock_loopback_strict_hardening_v017_after:
+    "Routes blocked requests through a live fail-closed loopback local fallback enforcing monotonic host security posture (PR #3281, #3344, #3351), seals cold-start Air-Gap egress (PR #3295), adds a TLA+ Privacy Airlock Strict model with Go trace crosschecks (PR #3244), and closes residual Strict-mode bypasses across all 5 transports while cutting code-identifier false positives and capping scanner CPU (PR #3101, #3180, #3229, #3245, #3280, #3299, #3330, #3361, #3372, #3385).",
+  node_local_plugins_ecosystem_v017_title:
+    "Desktop local plugin architecture for runtimes, OAuth MCP, skills, and channels",
+  node_local_plugins_ecosystem_v017_summary:
+    "Import owner-approved local plugin archives on Desktop to extend local agent runtimes, owner-initiated OAuth MCP connectors, CLI skills, and private messaging channels while keeping credentials strictly local.",
+  node_local_plugins_ecosystem_v017_before:
+    "Extending LingerX with custom local agent runtimes, OAuth-backed MCP connectors, CLI skills, or private messaging channels required hardcoded integrations rather than owner-approved local packages.",
+  node_local_plugins_ecosystem_v017_after:
+    "Imports local plugin archives on Desktop behind explicit owner confirmation and manages them in Settings › Plugins, supporting local runtimes, owner-OAuth MCP connectors, CLI skills, and private channels with credentials kept strictly on-device (PR #2866, commit 3b819d70).",
+  node_mcp_tools_baseline_owner_approval_v017_title:
+    "MCP tools/list baseline verification and Tier C owner approval",
+  node_mcp_tools_baseline_owner_approval_v017_summary:
+    "Persist cryptographic MCP tools/list baseline digests with fail-closed drift detection so first-time activation or unexpected high-risk tool changes require explicit owner approval.",
+  node_mcp_tools_baseline_owner_approval_v017_before:
+    "External MCP servers could silently change or shadow advertised tool definitions between sessions without baseline digest verification or an explicit owner review gate.",
+  node_mcp_tools_baseline_owner_approval_v017_after:
+    "Persists MCP tools/list baseline digests with fail-closed drift guards and Tier C owner approval in Settings › MCP and Room Chat (PR #3239), while closing JSON-RPC multi-frame SSE, cursor-page provenance, tool-shadowing, persisted Reject, and malformed-baseline UI edges (PR #3336, #3371, #3388).",
+  node_desktop_point_chat_recapture_quick_panel_v017_title:
+    "Desktop Point & Chat region recapture and multi-display Quick Panel",
+  node_desktop_point_chat_recapture_quick_panel_v017_summary:
+    "Upgrade Desktop Point & Chat with one-click region recapture or reselection and in-memory Before/After comparison, plus multi-display Quick Panel placement with automatic disconnect fallback.",
+  node_desktop_point_chat_recapture_quick_panel_v017_before:
+    "Point & Chat required starting a brand-new capture to re-check an updated screen region, and Quick Panel lacked multi-monitor placement modes or safe fallback when an external display disconnected.",
+  node_desktop_point_chat_recapture_quick_panel_v017_after:
+    "Desktop-only Point & Chat recaptures the same region or reselects a new one with in-memory Before/After comparison, while Quick Panel follows the cursor, focused window, or a pinned display with automatic fallback and intact drafts, plus display-menu overlap, null-display, and recapture lock fixes (PR #3216, #3391).",
+  node_usage_insights_cache_heatmap_quota_v017_title:
+    "Usage insights: prompt-cache countdown, 53-week heatmap, and opt-in sidebar quota",
+  node_usage_insights_cache_heatmap_quota_v017_summary:
+    "Add an honest prompt-cache expiry countdown in Room Chat, a 53-week activity heatmap and token composition view in Settings › System, and an opt-in sidebar quota tail.",
+  node_usage_insights_cache_heatmap_quota_v017_before:
+    "Users could not tell when an active prompt cache window was about to expire, lacked a long-horizon weekly activity heatmap, and had no optional compact quota indicator in the sidebar.",
+  node_usage_insights_cache_heatmap_quota_v017_after:
+    "Displays an honest prompt-cache expiry countdown beside the chat composer, renders a 53-week activity heatmap and 5-way token composition card in Settings › System, and offers an opt-in sidebar quota tail disabled by default until enabled (PR #2735).",
+  node_library_meetings_full_cli_parity_v017_title:
+    "Full CLI parity for Library and Anarlog Meeting Workspace",
+  node_library_meetings_full_cli_parity_v017_summary:
+    "Bring full teamhub CLI parity to Library (search, storage summary, trash) and Meeting Workspace (memos, transcript edits, speakers, idempotent hide, and on-demand regeneration of unavailable summaries).",
+  node_library_meetings_full_cli_parity_v017_before:
+    "Library search, storage summary, trash management, and Meeting Workspace memos, transcript revisions, speaker edits, and unavailable summary regeneration were only partially accessible from the CLI.",
+  node_library_meetings_full_cli_parity_v017_after:
+    "Exposes full Library search, storage summary, and trash operations in teamhub CLI (PR #3348) alongside Meeting Workspace memos, transcript revisions, speakers, and idempotent hide (PR #3123, #3226), plus Web and CLI regeneration of unavailable meeting summaries (PR #2866, commit 6f15777b).",
+  node_localvault_search_modes_routines_preflight_v017_title:
+    "Local Vault filename vs. content search and automation preflight drafts",
+  node_localvault_search_modes_routines_preflight_v017_summary:
+    "Distinguish Local Vault filename search from indexed content search with explicit index-absent status, and add automation preflight dependency checks with local disabled draft preservation.",
+  node_localvault_search_modes_routines_preflight_v017_before:
+    "Local Vault search blended filename and content queries without signaling an absent index, and editing scheduled automations lacked preflight dependency checks or local draft saving while disabled.",
+  node_localvault_search_modes_routines_preflight_v017_after:
+    "Separates Local Vault filename and indexed content search with honest index-absent degradation and Win11 pagination/path fixes (PR #3192, #3288), while scheduled automations run preflight dependency checks and preserve local disabled drafts before activation (PR #3152).",
+  node_another_me_top_right_notice_canvas_60fps_v017_title:
+    "Another Me top-right arrival card and Live Studio 2D 60fps viewport",
+  node_another_me_top_right_notice_canvas_60fps_v017_summary:
+    "Default Another Me arrival notices to a configurable top-right card, localize pinned chat titles for clearer sidebars, and optimize Live Studio 2D Ops Canvas viewport rendering, trackpad gestures, and scoped SSE sync.",
+  node_another_me_top_right_notice_canvas_60fps_v017_before:
+    "Another Me arrival alerts occupied fixed bottom-edge space without position preference, pinned titles could appear unlocalized, and dense 2D Ops Canvas graphs dropped frames during trackpad zoom and pan.",
+  node_another_me_top_right_notice_canvas_60fps_v017_after:
+    "Defaults Another Me arrival notices to a top-right card with a position selector in Settings › General (PR #3171), localizes pinned chat titles with clearer sidebar typography (PR #3392), and upgrades Live Studio 2D Ops Canvas with a 60fps viewport engine, smoother trackpad pan/zoom, and scoped SSE live sync (PR #3050).",
+  node_doc_preview_origin_staged_shell_updates_v017_title:
+    "Isolated HTTP document preview origin and quit-time staged shell updates",
+  node_doc_preview_origin_staged_shell_updates_v017_summary:
+    "Serve document HTML previews from a dedicated isolated HTTP origin with hardened headers and native web previews, and persist staged Desktop shell updates across restarts to apply cleanly on explicit quit.",
+  node_doc_preview_origin_staged_shell_updates_v017_before:
+    "HTML previews needed stronger cross-origin isolation, native web previews lacked localized retry and progress polish, and staged Desktop shell updates could be lost across restarts or collide with active runtime proxies.",
+  node_doc_preview_origin_staged_shell_updates_v017_after:
+    "Isolates document HTML previews on a dedicated HTTP origin with strict headers and CORS (PR #2866 commit 4bb103e2, PR #3210), hardens native web preview errors and protocol gating (PR #3249), persists staged Desktop shell updates across restarts to apply on quit including macOS Cmd+Q confirmation (PR #2866 commit 38a5ca92, fail-closed proxy guard PR #3126), and verifies Windows staged updater SHA-256, Ed25519, Authenticode, and zip bijection (PR #3214, #3223, #3269).",
+  node_mobile_pulse_brief_vocab_wiki_v017_title:
+    "Android & iOS Personal Pulse Today's Brief, Personal Vocabulary, and Wiki import",
+  node_mobile_pulse_brief_vocab_wiki_v017_summary:
+    "Launch Personal Pulse Today's Brief with interactive curation and undo protection across Android and iOS, alongside mobile Personal Vocabulary management, read-only Personal Wiki import, and decoupled voice languages.",
+  node_mobile_pulse_brief_vocab_wiki_v017_before:
+    "Personal Pulse v2 Today's Brief, Personal Vocabulary editing, read-only Wiki term import, and independent spoken versus summary voice languages were available on Desktop and Web but not yet on native mobile apps.",
+  node_mobile_pulse_brief_vocab_wiki_v017_after:
+    "Delivers native Personal Pulse v2 Today's Brief across Mobile Gateway, Go CoreBridge, Android, and iOS with interactive curation and undo safety (PR #3228), plus mobile Personal Vocabulary, read-only Personal Wiki import, and decoupled spoken/summary voice languages (PR #3247).",
+  node_mobile_edge_sse_streaming_offline_banner_v017_title:
+    "Android & iOS on-device live token streaming and Android offline workspace banner",
+  node_mobile_edge_sse_streaming_offline_banner_v017_summary:
+    "Upgrade Android and iOS on-device AI to live loopback SSE token streaming with responsive cancellation and native model-family chat templates, plus Android offline workspace banner parity and iOS Briefing/APNs hardening.",
+  node_mobile_edge_sse_streaming_offline_banner_v017_before:
+    "Mobile on-device inference buffered full replies without live token-by-token streaming or snappy cancellation, and Android lacked an explicit offline workspace banner when disconnected.",
+  node_mobile_edge_sse_streaming_offline_banner_v017_after:
+    "Ships loopback SSE streaming and native model-family chat templates in shared mobile edgemodel (PR #3285), wires live streaming and cancel UX across Android and iOS with sanitized chat output (PR #3340, #3334), and adds Android OfflineWorkspaceBanner parity alongside iOS Briefing and APNs reliability fixes (PR #3100).",
+  node_cross_device_computer_pin_withdrawal_scrub_v017_title:
+    "Multi-computer target lock, offline draft retention, and zero-leak withdrawal scrub",
+  node_cross_device_computer_pin_withdrawal_scrub_v017_summary:
+    "Pin messages and retained offline drafts to a specific linked computer across Web, Desktop, Android, and iOS, and scrub withdrawn message quotes across drafts, outboxes, searches, attachments, and mobile SQLite caches.",
+  node_cross_device_computer_pin_withdrawal_scrub_v017_before:
+    "Users with multiple linked computers could not lock queued or offline drafts to a specific host, and withdrawing a message could leave stale quotes in drafts, queues, galleries, or mobile local caches.",
+  node_cross_device_computer_pin_withdrawal_scrub_v017_after:
+    "Adds paired-computer target disambiguation and offline draft retention across Web, Desktop, Android, and iOS (PR #3282, #3301), unifies 3-platform pair URI/QR validation (PR #3221), and scrubs retracted quotes and withdrawn queued messages consistently across drafts, outboxes, SQLite caches, search, previews, unreads, galleries, attachments, quiet wakes, reactions, and threads (PR #3219, #3284, #3275, #3339).",
+  node_long_context_compaction_breaker_isolation_v017_title:
+    "Constraint-safe compaction, outbound breaker alerts, visibility defense, and 152nd sync",
+  node_long_context_compaction_breaker_isolation_v017_summary:
+    "Preserve user constraints during long-context compaction with cooldown and 429 fallback, surface outbound breaker alerts with Retry-After timers, unify cross-stack visibility, and land the 152nd upstream sync.",
+  node_long_context_compaction_breaker_isolation_v017_before:
+    "Long-context compaction could drop active constraints or retry without cooldown, outbound denials lacked visible user alerts and Retry-After countdowns, and room/work-item visibility checks varied across surfaces.",
+  node_long_context_compaction_breaker_isolation_v017_after:
+    "Retains user constraints, masks bulky tool outputs, adds failure cooldown with manual retry and privacy-safe 429 fallback (PR #3211, #3341); halts the outbound breaker on explicit denial with alert banners and Retry-After timers (PR #3181, #3289, #3345); adds context-aware local MCP exposure, O(n) tool repair, and streamed large-file reads (PR #3287, #3174); unifies cross-stack visibility, strong ETag/206 attachment downloads, and the 152nd upstream sync at 3b819d702 (PR #3238, #3309, #3310, #3400, #3158, #3365, #3390, #2866).",
 });
 
 const nodeMessages: Record<string, Message<string>> = {

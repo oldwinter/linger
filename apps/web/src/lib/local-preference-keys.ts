@@ -1,6 +1,7 @@
 /** Canonical localStorage key prefixes for account-scoped browser preferences. */
 export const ACCOUNT_PREFERENCE_KEY_PREFIXES = {
   agentModelReasoningEffort: "lingerx.agent-model-effort.v1:",
+  arrivalNotificationPosition: "lingerx:arrival-notification-position:v1:",
   batchRows: "linger:agent-batch-rows:v1:",
   commandPalettePins: "lingerx.command-palette-pins.v1:",
   commitments: "linger.commitments.v1:",
@@ -27,9 +28,28 @@ export const ACCOUNT_PREFERENCE_KEY_PREFIXES = {
     "lingerx:subsession-completion-notifications:v1:",
 } as const;
 
+const accountPreferenceCleaners = new Set<() => void>();
+
+/**
+ * Registers an in-memory cleanup callback that runs alongside
+ * `clearAccountPreferenceKeys()` (e.g., for preference stores that retain an
+ * in-memory fallback when `window.localStorage` throws `SecurityError`).
+ */
+export function registerAccountPreferenceCleaner(
+  cleaner: () => void,
+): () => void {
+  accountPreferenceCleaners.add(cleaner);
+  return () => {
+    accountPreferenceCleaners.delete(cleaner);
+  };
+}
+
 /** Removes all account-scoped browser preference keys without importing feature hooks. */
 export function clearAccountPreferenceKeys(): void {
   removePreferenceKeys(Object.values(ACCOUNT_PREFERENCE_KEY_PREFIXES));
+  for (const cleaner of accountPreferenceCleaners) {
+    cleaner();
+  }
 }
 
 /**

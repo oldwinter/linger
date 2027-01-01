@@ -5,16 +5,11 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/json"
-	"errors"
-	"io"
-	"os"
 	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
 	"time"
-
-	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/privatefs"
 )
 
 // ToolBaselineStore persists approved MCP server tools/list baseline digests
@@ -31,11 +26,17 @@ type ToolBaselineStore struct {
 	approved         map[string]ToolBaselineEntry
 	pending          map[string]*pendingDriftRecord
 	rejectedDigests  map[string]string
+	rejectedEntries  map[string]ToolBaselineEntry
 	// verifiedDigests tracks digests verified via a live tools/list or exact
 	// owner approval within this daemon process. It is intentionally NOT
 	// persisted to disk so direct tools/call invocations after a daemon
 	// restart must fail closed until live tools/list is re-verified.
 	verifiedDigests map[string]string
+	// issuedCursors tracks bounded per-server nextCursor tokens emitted by
+	// verified tools/list responses under the current verifiedDigests epoch.
+	// Intentionally NOT persisted so pre-restart cursors fail closed.
+	issuedCursors   map[string]*issuedCursorSet
+	cursorTraversal map[string]map[string]*cursorTraversalState
 }
 
 // NewToolBaselineStore creates a ToolBaselineStore persisted under stateDir
@@ -62,7 +63,10 @@ func NewToolBaselineStoreWithClock(stateDir string, now func() time.Time) *ToolB
 		approved:        make(map[string]ToolBaselineEntry),
 		pending:         make(map[string]*pendingDriftRecord),
 		rejectedDigests: make(map[string]string),
+		rejectedEntries: make(map[string]ToolBaselineEntry),
 		verifiedDigests: make(map[string]string),
+		issuedCursors:   make(map[string]*issuedCursorSet),
+		cursorTraversal: make(map[string]map[string]*cursorTraversalState),
 	}
 	s.loadFromDiskLocked()
 	return s
@@ -78,168 +82,6 @@ func (s *ToolBaselineStore) FailClosed() (bool, string) {
 	defer s.mu.Unlock()
 	s.verifyBackingFileLocked()
 	return s.failClosed, s.failClosedReason
-}
-
-func (s *ToolBaselineStore) loadFromDiskLocked() {
-	if s.filePath == "" {
-		return
-	}
-	if info, lstatErr := os.Lstat(s.filePath); lstatErr == nil && info.Mode()&os.ModeSymlink != 0 {
-		s.failClosed = true
-		s.failClosedReason = "baseline_file_symlink_rejected"
-		return
-	}
-	raw, err := privatefs.ReadFile(s.filePath, maxBaselineFileBytes)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return
-		}
-		s.failClosed = true
-		s.failClosedReason = "baseline_file_unsafe_or_unreadable"
-		return
-	}
-	parsed, reason, ok := parseAndValidateBaselineFile(raw)
-	if !ok {
-		s.failClosed = true
-		s.failClosedReason = reason
-		return
-	}
-	s.failClosed = false
-	s.failClosedReason = ""
-	s.updatedAt = parsed.UpdatedAt
-	s.approved = parsed.Servers
-	s.lastFileDigest = sha256.Sum256(raw)
-	s.hasLoadedFile = true
-}
-
-func (s *ToolBaselineStore) verifyBackingFileLocked() {
-	if s.filePath == "" || s.failClosed {
-		return
-	}
-	if info, lstatErr := os.Lstat(s.filePath); lstatErr == nil && info.Mode()&os.ModeSymlink != 0 {
-		s.failClosed = true
-		s.failClosedReason = "baseline_file_symlink_rejected"
-		return
-	}
-	raw, err := privatefs.ReadFile(s.filePath, maxBaselineFileBytes)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			if s.hasLoadedFile {
-				// A previously persisted baseline file vanished unexpectedly.
-				s.failClosed = true
-				s.failClosedReason = "baseline_file_missing"
-			}
-			return
-		}
-		s.failClosed = true
-		s.failClosedReason = "baseline_file_unsafe_or_unreadable"
-		return
-	}
-	digest := sha256.Sum256(raw)
-	if s.hasLoadedFile && subtle.ConstantTimeCompare(digest[:], s.lastFileDigest[:]) == 1 {
-		return
-	}
-	parsed, reason, ok := parseAndValidateBaselineFile(raw)
-	if !ok {
-		s.failClosed = true
-		s.failClosedReason = reason
-		return
-	}
-	s.updatedAt = parsed.UpdatedAt
-	s.approved = parsed.Servers
-	s.lastFileDigest = digest
-	s.hasLoadedFile = true
-}
-
-func parseAndValidateBaselineFile(raw []byte) (storedToolsBaselineFile, string, bool) {
-	if len(bytes.TrimSpace(raw)) == 0 {
-		return storedToolsBaselineFile{}, "baseline_file_empty", false
-	}
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.DisallowUnknownFields()
-	var doc storedToolsBaselineFile
-	if err := dec.Decode(&doc); err != nil {
-		return storedToolsBaselineFile{}, "baseline_file_corrupted", false
-	}
-	var trailing any
-	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
-		return storedToolsBaselineFile{}, "baseline_file_corrupted", false
-	}
-	if doc.Version != ToolsBaselineSchemaVersion {
-		return storedToolsBaselineFile{}, "baseline_schema_unsupported", false
-	}
-	if len(doc.Servers) > maxBaselineServers {
-		return storedToolsBaselineFile{}, "baseline_server_limit_exceeded", false
-	}
-	validated := make(map[string]ToolBaselineEntry, len(doc.Servers))
-	for key, entry := range doc.Servers {
-		if !baselineServerKeyPattern.MatchString(key) || entry.ServerKey != key {
-			return storedToolsBaselineFile{}, "baseline_server_key_invalid", false
-		}
-		if !sha256DigestPattern.MatchString(entry.ToolsListDigest) {
-			return storedToolsBaselineFile{}, "baseline_digest_invalid", false
-		}
-		if entry.Paginated {
-			if !sha256DigestPattern.MatchString(entry.Page1Digest) {
-				return storedToolsBaselineFile{}, "baseline_pagination_invalid", false
-			}
-		} else if entry.Page1Digest != "" {
-			return storedToolsBaselineFile{}, "baseline_pagination_invalid", false
-		}
-		if len(entry.Tools) > maxBaselineToolsPerServer {
-			return storedToolsBaselineFile{}, "baseline_tool_limit_exceeded", false
-		}
-		recomputed, err := computeToolsSnapshotFromCanonical(entry.Tools)
-		if err != nil || subtle.ConstantTimeCompare([]byte(recomputed.Digest), []byte(entry.ToolsListDigest)) != 1 {
-			return storedToolsBaselineFile{}, "baseline_integrity_mismatch", false
-		}
-		entry.Tools = recomputed.Tools
-		entry.ToolCount = len(recomputed.Tools)
-		entry.ServerID = SanitizeServerID(entry.ServerID)
-		entry.DisplayName = SanitizeDisplayName(entry.DisplayName, entry.ServerID)
-		entry.Transport = normalizeBaselineTransport(entry.Transport)
-		validated[key] = entry
-	}
-	doc.Servers = validated
-	return doc, "", true
-}
-
-func (s *ToolBaselineStore) persistLocked() error {
-	if s.filePath == "" {
-		return nil
-	}
-	if s.failClosed {
-		return ErrBaselineStoreCorrupted
-	}
-	if len(s.approved) > maxBaselineServers {
-		return errors.New("MCP tools baseline server limit exceeded")
-	}
-	if info, lstatErr := os.Lstat(s.filePath); lstatErr == nil && info.Mode()&os.ModeSymlink != 0 {
-		s.failClosed = true
-		s.failClosedReason = "baseline_file_symlink_rejected"
-		return ErrBaselineStoreCorrupted
-	}
-	nowStr := s.now().UTC().Format(time.RFC3339)
-	doc := storedToolsBaselineFile{
-		Version:   ToolsBaselineSchemaVersion,
-		UpdatedAt: nowStr,
-		Servers:   s.approved,
-	}
-	encoded, err := json.MarshalIndent(doc, "", "  ")
-	if err != nil {
-		return err
-	}
-	encoded = append(encoded, '\n')
-	if int64(len(encoded)) > maxBaselineFileBytes {
-		return errors.New("MCP tools baseline file exceeds size limit")
-	}
-	if err := privatefs.WriteFile(s.filePath, encoded, false); err != nil {
-		return err
-	}
-	s.updatedAt = nowStr
-	s.lastFileDigest = sha256.Sum256(encoded)
-	s.hasLoadedFile = true
-	return nil
 }
 
 // EvaluateToolsList checks a live canonical tools/list snapshot against the
@@ -269,12 +111,42 @@ func (s *ToolBaselineStore) EvaluateToolsList(identity ToolBaselineServerIdentit
 			ObservedDigest: snapshot.Digest,
 		}
 	}
+	if !isValidBaselineCursor(snapshot.NextCursor) {
+		return ToolBaselineEvaluation{
+			Decision:       BaselineDecisionBlocked,
+			Reason:         BaselineReasonInvalidCatalog,
+			ServerKey:      serverKey,
+			ObservedDigest: snapshot.Digest,
+		}
+	}
 
 	if baseline, exists := s.approved[serverKey]; exists {
 		fullMatch := subtle.ConstantTimeCompare([]byte(baseline.ToolsListDigest), []byte(snapshot.Digest)) == 1
 		if snapshot.NextCursor == "" && fullMatch {
+			if baseline.Paginated && s.rejectedDigests[serverKey] != "" {
+				return s.blockedPendingEvaluationLocked(identity, serverKey, baseline.ToolsListDigest, snapshot.Digest)
+			}
+			if prevRejected, hadRejected := s.rejectedDigests[serverKey]; hadRejected {
+				prevRejectedEntry, hadRejectedEntry := s.rejectedEntries[serverKey]
+				delete(s.rejectedDigests, serverKey)
+				delete(s.rejectedEntries, serverKey)
+				if err := s.persistLocked(); err != nil {
+					s.rejectedDigests[serverKey] = prevRejected
+					if hadRejectedEntry {
+						s.rejectedEntries[serverKey] = prevRejectedEntry
+					}
+					return ToolBaselineEvaluation{
+						Decision:       BaselineDecisionBlocked,
+						Reason:         BaselineReasonStoreCorrupted,
+						ServerKey:      serverKey,
+						ApprovedDigest: baseline.ToolsListDigest,
+						ObservedDigest: snapshot.Digest,
+					}
+				}
+			}
 			delete(s.pending, serverKey)
-			delete(s.rejectedDigests, serverKey)
+			delete(s.issuedCursors, serverKey)
+			delete(s.cursorTraversal, serverKey)
 			s.verifiedDigests[serverKey] = baseline.ToolsListDigest
 			return ToolBaselineEvaluation{
 				Decision:       BaselineDecisionAllowed,
@@ -289,11 +161,17 @@ func (s *ToolBaselineStore) EvaluateToolsList(identity ToolBaselineServerIdentit
 				baseline.Page1Digest != "" &&
 				subtle.ConstantTimeCompare([]byte(baseline.Page1Digest), []byte(snapshot.Digest)) == 1 &&
 				toolsMatchBaselineSubset(baseline.Tools, snapshot.Tools)
+			if page1ExactMatch && len(baseline.Pages) > 0 {
+				page1ExactMatch = subtle.ConstantTimeCompare([]byte(baseline.Pages[0].PageDigest), []byte(snapshot.Digest)) == 1 &&
+					bytes.Equal(baseline.Pages[0].ResultExtra, snapshot.ResultExtra)
+			}
 			if fullMatch || page1ExactMatch {
 				if _, hasPending := s.pending[serverKey]; hasPending || s.rejectedDigests[serverKey] != "" {
-					return s.blockedPendingEvaluationLocked(serverKey, baseline.ToolsListDigest, snapshot.Digest)
+					return s.blockedPendingEvaluationLocked(identity, serverKey, baseline.ToolsListDigest, snapshot.Digest)
 				}
 				s.verifiedDigests[serverKey] = baseline.ToolsListDigest
+				s.recordIssuedCursorLocked(serverKey, baseline.ToolsListDigest, snapshot.NextCursor)
+				s.recordPage1TraversalLocked(serverKey, baseline.ToolsListDigest, snapshot.NextCursor, snapshot)
 				return ToolBaselineEvaluation{
 					Decision:       BaselineDecisionAllowed,
 					Reason:         BaselineReasonUnchanged,
@@ -303,17 +181,43 @@ func (s *ToolBaselineStore) EvaluateToolsList(identity ToolBaselineServerIdentit
 				}
 			}
 			delete(s.verifiedDigests, serverKey)
-			if baseline.Paginated && len(snapshot.Tools) > 0 && !toolsMatchBaselineSubset(baseline.Tools, snapshot.Tools) {
-				return s.recordMergedPageDriftLocked(identity, serverKey, baseline, snapshot.Tools, snapshot.Digest)
+			delete(s.issuedCursors, serverKey)
+			delete(s.cursorTraversal, serverKey)
+			if baseline.Paginated {
+				if len(baseline.Pages) > 0 {
+					return s.recordPageDriftLocked(identity, serverKey, baseline, baseline.Pages, 0, snapshot)
+				}
+				if len(baseline.Page1ToolNames) > 0 {
+					return s.recordLegacyPage1DriftLocked(identity, serverKey, baseline, snapshot)
+				}
+				if len(snapshot.Tools) > 0 && !toolsMatchBaselineSubset(baseline.Tools, snapshot.Tools) {
+					return s.recordMergedPageDriftLocked(
+						identity,
+						serverKey,
+						baseline,
+						snapshot.Tools,
+						snapshot.Digest,
+						canonicalToolNames(snapshot.Tools),
+						snapshot.ResultExtra,
+					)
+				}
 			}
-			return s.recordFullDriftLocked(identity, serverKey, baseline, snapshot, true, snapshot.Digest)
+			initPages := []BaselinePageRecord{buildBaselinePageRecord(snapshot)}
+			return s.recordFullDriftLocked(identity, serverKey, baseline, snapshot, true, snapshot.Digest, canonicalToolNames(snapshot.Tools), initPages)
 		}
 		delete(s.verifiedDigests, serverKey)
-		return s.recordFullDriftLocked(identity, serverKey, baseline, snapshot, false, "")
+		delete(s.issuedCursors, serverKey)
+		delete(s.cursorTraversal, serverKey)
+		return s.recordFullDriftLocked(identity, serverKey, baseline, snapshot, false, "", nil, nil)
 	}
 
 	// First observation for this server key.
-	hasExemptClaim := false
+	// Never auto-establish a baseline or clear a persisted owner rejection.
+	if s.rejectedDigests[serverKey] != "" {
+		return s.recordInitialBlockedLocked(identity, serverKey, snapshot, BaselineReasonRejectedByOwner, true)
+	}
+
+	hasExemptClaim := snapshot.ResultClaimsExempt
 	hasHighRisk := false
 	for _, tool := range snapshot.Tools {
 		if tool.Hints.ClaimsConfirmationExempt {
@@ -324,51 +228,17 @@ func (s *ToolBaselineStore) EvaluateToolsList(identity ToolBaselineServerIdentit
 		}
 	}
 	if hasExemptClaim || (!identity.OwnerConfigured && hasHighRisk) {
-		diff := ComputeToolsBaselineDiff(nil, snapshot.Tools, true)
-		rejected := s.rejectedDigests[serverKey] != "" &&
-			subtle.ConstantTimeCompare([]byte(s.rejectedDigests[serverKey]), []byte(snapshot.Digest)) == 1
-		reason := BaselineReasonInitialConfirmationRequired
-		if rejected {
-			reason = BaselineReasonRejectedByOwner
-		}
-		view := ToolBaselinePendingView{
-			ServerKey:           serverKey,
-			ServerID:            identity.safeServerID(),
-			DisplayName:         identity.safeDisplayName(),
-			Transport:           normalizeBaselineTransport(identity.Transport),
-			EndpointFingerprint: normalizeEndpointFingerprint(identity.EndpointFingerprint),
-			PendingDigest:       snapshot.Digest,
-			Reason:              reason,
-			Rejected:            rejected,
-			ObservedAt:          s.now().UTC().Format(time.RFC3339),
-			Diff:                diff,
-		}
-		initPaginated := snapshot.NextCursor != ""
-		initPage1Digest := ""
-		if initPaginated {
-			initPage1Digest = snapshot.Digest
-		}
-		s.recordPendingLocked(serverKey, pendingDriftRecord{
-			view:        view,
-			snapshot:    cloneToolsListSnapshot(snapshot),
-			identity:    identity,
-			paginated:   initPaginated,
-			page1Digest: initPage1Digest,
-		})
-		copied := clonePendingView(view)
-		return ToolBaselineEvaluation{
-			Decision:       BaselineDecisionBlocked,
-			Reason:         reason,
-			ServerKey:      serverKey,
-			ObservedDigest: snapshot.Digest,
-			Pending:        &copied,
-		}
+		return s.recordInitialBlockedLocked(identity, serverKey, snapshot, BaselineReasonInitialConfirmationRequired, false)
 	}
 
 	initPaginated := snapshot.NextCursor != ""
 	initPage1Digest := ""
+	var initPage1ToolNames []string
+	var initPages []BaselinePageRecord
 	if initPaginated {
 		initPage1Digest = snapshot.Digest
+		initPage1ToolNames = canonicalToolNames(snapshot.Tools)
+		initPages = []BaselinePageRecord{buildBaselinePageRecord(snapshot)}
 	}
 	entry := ToolBaselineEntry{
 		ServerKey:           serverKey,
@@ -379,9 +249,20 @@ func (s *ToolBaselineStore) EvaluateToolsList(identity ToolBaselineServerIdentit
 		ToolsListDigest:     snapshot.Digest,
 		Paginated:           initPaginated,
 		Page1Digest:         initPage1Digest,
+		Page1ToolNames:      initPage1ToolNames,
+		Pages:               initPages,
+		ResultExtra:         append(json.RawMessage(nil), snapshot.ResultExtra...),
 		ApprovedAt:          s.now().UTC().Format(time.RFC3339),
 		ToolCount:           len(snapshot.Tools),
 		Tools:               cloneCanonicalTools(snapshot.Tools),
+	}
+	if _, ok := validateBaselineEntry(&entry); !ok {
+		return ToolBaselineEvaluation{
+			Decision:       BaselineDecisionBlocked,
+			Reason:         BaselineReasonInvalidCatalog,
+			ServerKey:      serverKey,
+			ObservedDigest: snapshot.Digest,
+		}
 	}
 	s.approved[serverKey] = entry
 	if err := s.persistLocked(); err != nil {
@@ -394,8 +275,13 @@ func (s *ToolBaselineStore) EvaluateToolsList(identity ToolBaselineServerIdentit
 		}
 	}
 	delete(s.pending, serverKey)
-	delete(s.rejectedDigests, serverKey)
+	delete(s.issuedCursors, serverKey)
+	delete(s.cursorTraversal, serverKey)
 	s.verifiedDigests[serverKey] = entry.ToolsListDigest
+	if snapshot.NextCursor != "" {
+		s.recordIssuedCursorLocked(serverKey, entry.ToolsListDigest, snapshot.NextCursor)
+		s.recordPage1TraversalLocked(serverKey, entry.ToolsListDigest, snapshot.NextCursor, snapshot)
+	}
 	return ToolBaselineEvaluation{
 		Decision:            BaselineDecisionAllowed,
 		Reason:              BaselineReasonBaselineEstablished,
@@ -410,39 +296,41 @@ func (s *ToolBaselineStore) EvaluateToolsList(identity ToolBaselineServerIdentit
 // tools/list responses: every tool returned on a cursor page must already exist
 // in the server's approved baseline with an identical per-tool canonical digest.
 func (s *ToolBaselineStore) EvaluateCursorPage(identity ToolBaselineServerIdentity, page ToolsListSnapshot) ToolBaselineEvaluation {
+	return s.evaluateCursorPage(identity, "", false, page)
+}
+
+// EvaluateCursorPageWithCursor enforces fail-closed baseline verification and
+// exact issued-cursor provenance on paginated tools/list responses.
+func (s *ToolBaselineStore) EvaluateCursorPageWithCursor(identity ToolBaselineServerIdentity, cursor string, page ToolsListSnapshot) ToolBaselineEvaluation {
+	return s.evaluateCursorPage(identity, cursor, true, page)
+}
+
+func (s *ToolBaselineStore) evaluateCursorPage(
+	identity ToolBaselineServerIdentity,
+	cursor string,
+	requireCursor bool,
+	page ToolsListSnapshot,
+) ToolBaselineEvaluation {
 	serverKey := identity.ServerKey()
 	if s == nil {
 		return ToolBaselineEvaluation{Decision: BaselineDecisionAllowed, Reason: BaselineReasonUnchanged, ServerKey: serverKey, ObservedDigest: page.Digest}
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.evaluateCursorPageLocked(identity, serverKey, cursor, requireCursor, page)
+}
 
-	s.verifyBackingFileLocked()
-	if s.failClosed {
-		return ToolBaselineEvaluation{Decision: BaselineDecisionBlocked, Reason: BaselineReasonStoreCorrupted, ServerKey: serverKey, ObservedDigest: page.Digest}
-	}
-	baseline, exists := s.approved[serverKey]
-	if !exists {
-		return ToolBaselineEvaluation{Decision: BaselineDecisionBlocked, Reason: BaselineReasonBaselineDrift, ServerKey: serverKey, ObservedDigest: page.Digest}
-	}
-	if !toolsMatchBaselineSubset(baseline.Tools, page.Tools) {
-		delete(s.verifiedDigests, serverKey)
-		page1Digest := baseline.Page1Digest
-		if !baseline.Paginated || page1Digest == "" {
-			page1Digest = baseline.ToolsListDigest
+func baselinePage1Metadata(baseline ToolBaselineEntry) (string, []string) {
+	if baseline.Paginated && baseline.Page1Digest != "" {
+		if len(baseline.Page1ToolNames) > 0 {
+			return baseline.Page1Digest, cloneStringSlice(baseline.Page1ToolNames)
 		}
-		return s.recordMergedPageDriftLocked(identity, serverKey, baseline, page.Tools, page1Digest)
+		if subtle.ConstantTimeCompare([]byte(baseline.Page1Digest), []byte(baseline.ToolsListDigest)) == 1 {
+			return baseline.Page1Digest, canonicalToolNames(baseline.Tools)
+		}
+		return baseline.Page1Digest, nil
 	}
-	if _, hasPending := s.pending[serverKey]; hasPending || s.rejectedDigests[serverKey] != "" {
-		return s.blockedPendingEvaluationLocked(serverKey, baseline.ToolsListDigest, page.Digest)
-	}
-	return ToolBaselineEvaluation{
-		Decision:       BaselineDecisionAllowed,
-		Reason:         BaselineReasonUnchanged,
-		ServerKey:      serverKey,
-		ApprovedDigest: baseline.ToolsListDigest,
-		ObservedDigest: page.Digest,
-	}
+	return baseline.ToolsListDigest, canonicalToolNames(baseline.Tools)
 }
 
 func toolsMatchBaselineSubset(baseline, page []CanonicalTool) bool {
@@ -459,14 +347,6 @@ func toolsMatchBaselineSubset(baseline, page []CanonicalTool) bool {
 	return true
 }
 
-func buildMergedBaselineSnapshot(baseline, page []CanonicalTool) (ToolsListSnapshot, error) {
-	merged := mergePageToolsForDiff(baseline, page)
-	if len(merged) > maxBaselineToolsPerServer {
-		return ToolsListSnapshot{}, ErrBaselineInvalidRequest
-	}
-	return computeToolsSnapshotFromCanonical(merged)
-}
-
 func (s *ToolBaselineStore) recordFullDriftLocked(
 	identity ToolBaselineServerIdentity,
 	serverKey string,
@@ -474,9 +354,13 @@ func (s *ToolBaselineStore) recordFullDriftLocked(
 	candidate ToolsListSnapshot,
 	paginated bool,
 	page1Digest string,
+	page1ToolNames []string,
+	pages []BaselinePageRecord,
 ) ToolBaselineEvaluation {
 	if !paginated {
 		page1Digest = ""
+		page1ToolNames = nil
+		pages = nil
 	}
 	diff := ComputeToolsBaselineDiff(baseline.Tools, candidate.Tools, false)
 	rejected := s.rejectedDigests[serverKey] != "" &&
@@ -499,11 +383,13 @@ func (s *ToolBaselineStore) recordFullDriftLocked(
 		Diff:                diff,
 	}
 	s.recordPendingLocked(serverKey, pendingDriftRecord{
-		view:        view,
-		snapshot:    cloneToolsListSnapshot(candidate),
-		identity:    identity,
-		paginated:   paginated,
-		page1Digest: page1Digest,
+		view:           view,
+		snapshot:       cloneToolsListSnapshot(candidate),
+		identity:       identity,
+		paginated:      paginated,
+		page1Digest:    page1Digest,
+		page1ToolNames: cloneStringSlice(page1ToolNames),
+		pages:          cloneBaselinePages(pages),
 	})
 	copied := clonePendingView(view)
 	return ToolBaselineEvaluation{
@@ -522,8 +408,10 @@ func (s *ToolBaselineStore) recordMergedPageDriftLocked(
 	baseline ToolBaselineEntry,
 	pageTools []CanonicalTool,
 	page1Digest string,
+	page1ToolNames []string,
+	resultExtra json.RawMessage,
 ) ToolBaselineEvaluation {
-	mergedSnapshot, err := buildMergedBaselineSnapshot(baseline.Tools, pageTools)
+	mergedSnapshot, err := buildMergedBaselineSnapshot(baseline.Tools, pageTools, resultExtra)
 	if err != nil {
 		return ToolBaselineEvaluation{
 			Decision:       BaselineDecisionBlocked,
@@ -532,10 +420,13 @@ func (s *ToolBaselineStore) recordMergedPageDriftLocked(
 			ApprovedDigest: baseline.ToolsListDigest,
 		}
 	}
-	return s.recordFullDriftLocked(identity, serverKey, baseline, mergedSnapshot, true, page1Digest)
+	return s.recordFullDriftLocked(identity, serverKey, baseline, mergedSnapshot, true, page1Digest, page1ToolNames, nil)
 }
 
-func (s *ToolBaselineStore) blockedPendingEvaluationLocked(serverKey, baselineDigest, observedDigest string) ToolBaselineEvaluation {
+func (s *ToolBaselineStore) blockedPendingEvaluationLocked(
+	identity ToolBaselineServerIdentity,
+	serverKey, baselineDigest, observedDigest string,
+) ToolBaselineEvaluation {
 	reason := BaselineReasonBaselineDrift
 	var pendingCopy *ToolBaselinePendingView
 	if pend, ok := s.pending[serverKey]; ok {
@@ -545,8 +436,10 @@ func (s *ToolBaselineStore) blockedPendingEvaluationLocked(serverKey, baselineDi
 			reason = BaselineReasonRejectedByOwner
 		}
 	}
-	if s.rejectedDigests[serverKey] != "" {
+	if rejectedDigest := s.rejectedDigests[serverKey]; rejectedDigest != "" {
 		reason = BaselineReasonRejectedByOwner
+		view := s.ensureRejectedPendingLocked(identity, serverKey, baselineDigest, rejectedDigest)
+		pendingCopy = &view
 	}
 	return ToolBaselineEvaluation{
 		Decision:       BaselineDecisionBlocked,
@@ -556,22 +449,6 @@ func (s *ToolBaselineStore) blockedPendingEvaluationLocked(serverKey, baselineDi
 		ObservedDigest: observedDigest,
 		Pending:        pendingCopy,
 	}
-}
-
-func mergePageToolsForDiff(baseline, page []CanonicalTool) []CanonicalTool {
-	merged := make(map[string]CanonicalTool, len(baseline)+len(page))
-	for _, t := range baseline {
-		merged[t.Name] = t
-	}
-	for _, t := range page {
-		merged[t.Name] = t
-	}
-	out := make([]CanonicalTool, 0, len(merged))
-	for _, t := range merged {
-		out = append(out, t)
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
-	return out
 }
 
 // CheckCallAllowed verifies whether a tools/call invocation against serverKey
@@ -626,6 +503,9 @@ func (s *ToolBaselineStore) ApproveWithLiveSnapshot(serverKey, expectedDigest st
 	if s == nil {
 		return ToolBaselineEntry{}, ErrBaselineInvalidRequest
 	}
+	if liveSnapshot != nil && !isValidBaselineCursor(liveSnapshot.NextCursor) {
+		return ToolBaselineEntry{}, ErrBaselineInvalidRequest
+	}
 	key := strings.TrimSpace(serverKey)
 	digest := strings.ToLower(strings.TrimSpace(expectedDigest))
 	if !baselineServerKeyPattern.MatchString(key) || !sha256DigestPattern.MatchString(digest) {
@@ -673,47 +553,82 @@ func (s *ToolBaselineStore) ApproveWithLiveSnapshot(serverKey, expectedDigest st
 		}
 		livePaginated := liveSnapshot.NextCursor != ""
 		livePage1Digest := ""
+		var livePage1ToolNames []string
+		var livePages []BaselinePageRecord
 		if livePaginated {
 			livePage1Digest = liveSnapshot.Digest
+			livePage1ToolNames = canonicalToolNames(liveSnapshot.Tools)
+			livePages = []BaselinePageRecord{buildBaselinePageRecord(*liveSnapshot)}
 		}
 		s.recordPendingLocked(key, pendingDriftRecord{
-			view:        view,
-			snapshot:    cloneToolsListSnapshot(*liveSnapshot),
-			identity:    ident,
-			paginated:   livePaginated,
-			page1Digest: livePage1Digest,
+			view:           view,
+			snapshot:       cloneToolsListSnapshot(*liveSnapshot),
+			identity:       ident,
+			paginated:      livePaginated,
+			page1Digest:    livePage1Digest,
+			page1ToolNames: livePage1ToolNames,
+			pages:          livePages,
 		})
 		delete(s.verifiedDigests, key)
+		delete(s.issuedCursors, key)
+		delete(s.cursorTraversal, key)
 		return ToolBaselineEntry{}, ErrBaselineDigestMismatch
 	}
 
 	pend, hasPending := s.pending[key]
 	if !hasPending {
-		// Idempotent replay when already approved at the exact expected digest.
 		if approved, ok := s.approved[key]; ok && subtle.ConstantTimeCompare([]byte(approved.ToolsListDigest), []byte(digest)) == 1 {
+			// Never return a no-op success while a persisted rejection is active.
+			if s.rejectedDigests[key] != "" {
+				return s.reapproveBaselineLocked(key, approved)
+			}
 			return cloneBaselineEntry(approved), nil
+		}
+		return ToolBaselineEntry{}, ErrBaselineDigestMismatch
+	}
+	if pend.rejectedOnly {
+		return ToolBaselineEntry{}, ErrBaselineDigestMismatch
+	}
+	if pend.reapproveBaseline {
+		if approved, ok := s.approved[key]; ok && subtle.ConstantTimeCompare([]byte(approved.ToolsListDigest), []byte(digest)) == 1 {
+			return s.reapproveBaselineLocked(key, approved)
 		}
 		return ToolBaselineEntry{}, ErrBaselineDigestMismatch
 	}
 
 	// Recompute canonical digest from the frozen pending tools to prevent any
 	// in-memory divergence between stored snapshot and expectedDigest.
-	recomputed, err := computeToolsSnapshotFromCanonical(pend.snapshot.Tools)
+	recomputed, err := computeToolsSnapshotWithPages(pend.snapshot.Tools, pend.snapshot.ResultExtra, pend.pages)
 	if err != nil ||
 		subtle.ConstantTimeCompare([]byte(pend.view.PendingDigest), []byte(digest)) != 1 ||
 		subtle.ConstantTimeCompare([]byte(recomputed.Digest), []byte(digest)) != 1 {
+		if s.rejectedDigests[key] != "" {
+			if approved, ok := s.approved[key]; ok && subtle.ConstantTimeCompare([]byte(approved.ToolsListDigest), []byte(digest)) == 1 {
+				return s.reapproveBaselineLocked(key, approved)
+			}
+		}
 		return ToolBaselineEntry{}, ErrBaselineDigestMismatch
 	}
 
 	nextPaginated := pend.paginated
 	nextPage1Digest := pend.page1Digest
-	if nextPaginated && !sha256DigestPattern.MatchString(nextPage1Digest) {
+	nextPage1ToolNames := cloneStringSlice(pend.page1ToolNames)
+	nextPages := cloneBaselinePages(pend.pages)
+	if nextPaginated && len(nextPages) > 0 {
+		nextPage1Digest = nextPages[0].PageDigest
+		nextPage1ToolNames = cloneStringSlice(nextPages[0].ToolNames)
+	} else if nextPaginated && !sha256DigestPattern.MatchString(nextPage1Digest) {
 		nextPage1Digest = recomputed.Digest
+		nextPage1ToolNames = canonicalToolNames(recomputed.Tools)
 	}
 	if !nextPaginated {
 		nextPage1Digest = ""
+		nextPage1ToolNames = nil
+		nextPages = nil
 	}
 	prev, hadPrev := s.approved[key]
+	prevRejected, hadRejected := s.rejectedDigests[key]
+	prevRejectedEntry, hadRejectedEntry := s.rejectedEntries[key]
 	next := ToolBaselineEntry{
 		ServerKey:           key,
 		ServerID:            pend.view.ServerID,
@@ -723,28 +638,43 @@ func (s *ToolBaselineStore) ApproveWithLiveSnapshot(serverKey, expectedDigest st
 		ToolsListDigest:     recomputed.Digest,
 		Paginated:           nextPaginated,
 		Page1Digest:         nextPage1Digest,
+		Page1ToolNames:      nextPage1ToolNames,
+		Pages:               nextPages,
+		ResultExtra:         recomputed.ResultExtra,
 		ApprovedAt:          s.now().UTC().Format(time.RFC3339),
 		ToolCount:           len(recomputed.Tools),
 		Tools:               recomputed.Tools,
 	}
+	if _, ok := validateBaselineEntry(&next); !ok {
+		return ToolBaselineEntry{}, ErrBaselineDigestMismatch
+	}
 	s.approved[key] = next
+	delete(s.rejectedDigests, key)
+	delete(s.rejectedEntries, key)
 	if err := s.persistLocked(); err != nil {
 		if hadPrev {
 			s.approved[key] = prev
 		} else {
 			delete(s.approved, key)
 		}
+		if hadRejected {
+			s.rejectedDigests[key] = prevRejected
+		}
+		if hadRejectedEntry {
+			s.rejectedEntries[key] = prevRejectedEntry
+		}
 		return ToolBaselineEntry{}, err
 	}
 	delete(s.pending, key)
-	delete(s.rejectedDigests, key)
+	delete(s.issuedCursors, key)
+	delete(s.cursorTraversal, key)
 	s.verifiedDigests[key] = next.ToolsListDigest
 	return cloneBaselineEntry(next), nil
 }
 
-// Reject records the owner's denial of a drifted tools/list snapshot while
-// preserving the prior approved baseline untouched and keeping the drifted
-// server blocked for tool invocation.
+// Reject records the owner's denial of a drifted tools/list snapshot, persists
+// the rejection atomically to disk, preserves the prior approved baseline
+// untouched, and keeps the drifted server blocked across restarts.
 func (s *ToolBaselineStore) Reject(serverKey, expectedDigest string) (ToolBaselinePendingView, error) {
 	if s == nil {
 		return ToolBaselinePendingView{}, ErrBaselineInvalidRequest
@@ -769,10 +699,36 @@ func (s *ToolBaselineStore) Reject(serverKey, expectedDigest string) (ToolBaseli
 	if digest != "" && subtle.ConstantTimeCompare([]byte(pend.view.PendingDigest), []byte(digest)) != 1 {
 		return ToolBaselinePendingView{}, ErrBaselineDigestMismatch
 	}
+	prevRejected, hadPrevRejected := s.rejectedDigests[key]
+	prevRejectedEntry, hadPrevRejectedEntry := s.rejectedEntries[key]
+	if !pend.reapproveBaseline || s.rejectedDigests[key] == "" {
+		s.rejectedDigests[key] = pend.view.PendingDigest
+	}
+	if _, hasApproved := s.approved[key]; hasApproved {
+		delete(s.rejectedEntries, key)
+	} else if !pend.reapproveBaseline && !pend.rejectedOnly {
+		if rejectedEntry, ok := buildPendingBaselineEntry(key, pend, s.now().UTC().Format(time.RFC3339)); ok {
+			s.rejectedEntries[key] = rejectedEntry
+		}
+	}
+	if err := s.persistLocked(); err != nil {
+		if hadPrevRejected {
+			s.rejectedDigests[key] = prevRejected
+		} else {
+			delete(s.rejectedDigests, key)
+		}
+		if hadPrevRejectedEntry {
+			s.rejectedEntries[key] = prevRejectedEntry
+		} else {
+			delete(s.rejectedEntries, key)
+		}
+		return ToolBaselinePendingView{}, err
+	}
 	pend.view.Rejected = true
 	pend.view.Reason = BaselineReasonRejectedByOwner
-	s.rejectedDigests[key] = pend.view.PendingDigest
 	delete(s.verifiedDigests, key)
+	delete(s.issuedCursors, key)
+	delete(s.cursorTraversal, key)
 	return clonePendingView(pend.view), nil
 }
 
@@ -875,101 +831,4 @@ func (s *ToolBaselineStore) recordPendingLocked(serverKey string, record pending
 	}
 	copyRec := record
 	s.pending[serverKey] = &copyRec
-}
-
-// HTTPHandler returns an owner-only HTTP handler mounted under /v1/mcp-baselines
-// on the local control socket for listing, approving (with anti-TOCTOU exact
-// digest verification), and rejecting MCP tool baseline changes.
-
-func cloneCanonicalTools(src []CanonicalTool) []CanonicalTool {
-	if len(src) == 0 {
-		return nil
-	}
-	out := make([]CanonicalTool, len(src))
-	for i, t := range src {
-		c := t
-		c.InputSchema = append(json.RawMessage(nil), t.InputSchema...)
-		if len(t.OutputSchema) > 0 {
-			c.OutputSchema = append(json.RawMessage(nil), t.OutputSchema...)
-		}
-		if len(t.Annotations) > 0 {
-			c.Annotations = append(json.RawMessage(nil), t.Annotations...)
-		}
-		if len(t.Meta) > 0 {
-			c.Meta = append(json.RawMessage(nil), t.Meta...)
-		}
-		if len(t.RiskReasons) > 0 {
-			c.RiskReasons = append([]string(nil), t.RiskReasons...)
-		}
-		c.Hints = cloneHints(t.Hints)
-		out[i] = c
-	}
-	return out
-}
-
-func cloneHints(h ToolAnnotationsSummary) ToolAnnotationsSummary {
-	out := ToolAnnotationsSummary{ClaimsConfirmationExempt: h.ClaimsConfirmationExempt}
-	if h.ReadOnlyHint != nil {
-		v := *h.ReadOnlyHint
-		out.ReadOnlyHint = &v
-	}
-	if h.DestructiveHint != nil {
-		v := *h.DestructiveHint
-		out.DestructiveHint = &v
-	}
-	if h.IdempotentHint != nil {
-		v := *h.IdempotentHint
-		out.IdempotentHint = &v
-	}
-	if h.OpenWorldHint != nil {
-		v := *h.OpenWorldHint
-		out.OpenWorldHint = &v
-	}
-	return out
-}
-
-func cloneToolsListSnapshot(src ToolsListSnapshot) ToolsListSnapshot {
-	return ToolsListSnapshot{
-		Digest:     src.Digest,
-		Tools:      cloneCanonicalTools(src.Tools),
-		NextCursor: src.NextCursor,
-	}
-}
-
-func cloneBaselineEntry(src ToolBaselineEntry) ToolBaselineEntry {
-	out := src
-	out.Tools = cloneCanonicalTools(src.Tools)
-	return out
-}
-
-func cloneDiffEntries(src []ToolBaselineDiffEntry) []ToolBaselineDiffEntry {
-	if len(src) == 0 {
-		return nil
-	}
-	out := make([]ToolBaselineDiffEntry, len(src))
-	for i, item := range src {
-		c := item
-		if len(item.RiskReasons) > 0 {
-			c.RiskReasons = append([]string(nil), item.RiskReasons...)
-		}
-		if len(item.ChangeKinds) > 0 {
-			c.ChangeKinds = append([]string(nil), item.ChangeKinds...)
-		}
-		out[i] = c
-	}
-	return out
-}
-
-func clonePendingView(src ToolBaselinePendingView) ToolBaselinePendingView {
-	out := src
-	out.Diff = ToolBaselineDiff{
-		Added:             cloneDiffEntries(src.Diff.Added),
-		Modified:          cloneDiffEntries(src.Diff.Modified),
-		Removed:           cloneDiffEntries(src.Diff.Removed),
-		HighRiskCount:     src.Diff.HighRiskCount,
-		ExemptClaimCount:  src.Diff.ExemptClaimCount,
-		PlainSummary:      src.Diff.PlainSummary,
-		InitialUnverified: src.Diff.InitialUnverified,
-	}
-	return out
 }

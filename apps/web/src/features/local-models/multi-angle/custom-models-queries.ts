@@ -5,6 +5,13 @@ import { teamHubData } from "@/features/teamhub/teamhub-api";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 
 import { localModelsQueryKey } from "../local-models-queries";
+import {
+  normalizeCustomModelInstallResponse,
+  normalizeCustomModelList,
+  normalizeCustomModelListResponse,
+  normalizeCustomModelProbeResponse,
+  normalizeCustomModelRemoveResponse,
+} from "./custom-models-normalize";
 
 type Schemas = components["schemas"];
 export type LocalCustomModelCategory = Schemas["LocalCustomModelCategory"];
@@ -47,18 +54,19 @@ export function localCustomModelsQueryOptions(
   computerId: string,
 ) {
   return queryOptions({
-    queryFn: ({ signal }) =>
-      teamHubData(
+    queryFn: async ({ signal }) => {
+      const data = await teamHubData(
         client.api.GET(localCustomModelsPath, {
           params: { path: { computerId, tenantId } },
           signal,
         }),
-      ),
+      );
+      return normalizeCustomModelListResponse(data, computerId);
+    },
     queryKey: localCustomModelsQueryKey(tenantId, computerId),
     refetchInterval: (query) => {
-      const models = query.state.data?.models;
+      const models = normalizeCustomModelList(query.state.data?.models);
       if (
-        Array.isArray(models) &&
         models.some(
           (item) => item.state === "downloading" || item.state === "removing",
         )
@@ -73,44 +81,46 @@ export function localCustomModelsQueryOptions(
   });
 }
 
-export function probeLocalCustomModel(
+export async function probeLocalCustomModel(
   client: TeamHubClient,
   tenantId: string,
   computerId: string,
   body: LocalCustomModelProbeRequest,
   signal?: AbortSignal,
-) {
-  return teamHubData(
+): Promise<LocalCustomModelProbeResponse> {
+  const data = await teamHubData(
     client.api.POST(localCustomModelProbePath, {
       body,
       params: { path: { computerId, tenantId } },
       signal,
     }),
   );
+  return normalizeCustomModelProbeResponse(data, computerId, body.repo_id);
 }
 
-export function installLocalCustomModel(
+export async function installLocalCustomModel(
   client: TeamHubClient,
   tenantId: string,
   computerId: string,
   body: LocalCustomModelInstallRequest,
-) {
-  return teamHubData(
+): Promise<LocalCustomModelInstallResponse> {
+  const data = await teamHubData(
     client.api.POST(localCustomModelsPath, {
       body,
       params: { path: { computerId, tenantId } },
     }),
   );
+  return normalizeCustomModelInstallResponse(data, computerId);
 }
 
-export function removeLocalCustomModel(
+export async function removeLocalCustomModel(
   client: TeamHubClient,
   tenantId: string,
   computerId: string,
   modelId: string,
   cancel?: boolean,
-) {
-  return teamHubData(
+): Promise<LocalCustomModelRemoveResponse> {
+  const data = await teamHubData(
     client.api.DELETE(localCustomModelItemPath, {
       params: {
         path: { computerId, modelId, tenantId },
@@ -118,4 +128,5 @@ export function removeLocalCustomModel(
       },
     }),
   );
+  return normalizeCustomModelRemoveResponse(data, computerId, modelId);
 }

@@ -139,12 +139,25 @@ function formatCountdown(remainingMs: number): {
   };
 }
 
-function formatCodeDisplay(code: string): string {
+function formatCodeDisplay(code: unknown): string {
+  if (typeof code !== "string") return "";
   const clean = code.trim().toUpperCase();
   if (clean.length === 6) {
     return `${clean.slice(0, 3)} ${clean.slice(3)}`;
   }
   return clean;
+}
+
+function extractActiveCode(
+  res: IMChannelPairingChallengeResponse | undefined,
+): ActiveCodeState | null {
+  const bindingId = typeof res?.binding?.id === "string" ? res.binding.id : "";
+  const code =
+    typeof res?.pairing_code === "string" ? res.pairing_code.trim() : "";
+  if (!bindingId || !code) return null;
+  const expiresAtIso =
+    typeof res?.pairing_expires_at === "string" ? res.pairing_expires_at : "";
+  return { bindingId, code, expiresAtIso };
 }
 
 /**
@@ -177,9 +190,26 @@ export function TokenPairingChannelCard({
   const { enabled: airgapEnabled } = useAirgap();
   const tokenInputId = useId();
 
+  const safeBotUsername =
+    typeof binding?.bot_username === "string" && binding.bot_username.trim()
+      ? binding.bot_username
+      : undefined;
+  const safeDisplayLabel =
+    typeof binding?.display_label === "string" && binding.display_label.trim()
+      ? binding.display_label
+      : undefined;
+  const safeRemoteDisplayName =
+    typeof binding?.remote_display_name === "string" &&
+    binding.remote_display_name.trim()
+      ? binding.remote_display_name
+      : undefined;
+  const safeRemoteUserId =
+    typeof binding?.remote_user_id === "string" && binding.remote_user_id.trim()
+      ? binding.remote_user_id
+      : undefined;
   const status = channelBindingStatusMeta(binding, t, airgapEnabled);
   const statusError = bindingErrorHint(binding, airgapEnabled);
-  const isPaired = Boolean(binding?.remote_user_id);
+  const isPaired = Boolean(safeRemoteUserId);
   const isWaitingPair = Boolean(binding && !isPaired);
   const hasError = Boolean(statusError);
 
@@ -250,7 +280,10 @@ export function TokenPairingChannelCard({
     activeCode && binding?.id === activeCode.bindingId
       ? activeCode.expiresAtIso
       : binding?.pairing_expires_at;
-  const expiresAtMs = effectiveExpiresIso ? Date.parse(effectiveExpiresIso) : 0;
+  const expiresAtMs =
+    typeof effectiveExpiresIso === "string" && effectiveExpiresIso
+      ? Date.parse(effectiveExpiresIso)
+      : 0;
   const remainingMs = Number.isFinite(expiresAtMs) ? expiresAtMs - nowMs : 0;
   const shouldTickCountdown = Boolean(
     binding &&
@@ -363,11 +396,7 @@ export function TokenPairingChannelCard({
       setEditingToken(false);
       setTestResult(null);
       setNowMs(Date.now());
-      setActiveCode({
-        bindingId: res.binding.id,
-        code: res.pairing_code,
-        expiresAtIso: res.pairing_expires_at,
-      });
+      setActiveCode(extractActiveCode(res));
       setOpen(true);
       testMutation.reset();
       configureMutation.reset();
@@ -399,11 +428,7 @@ export function TokenPairingChannelCard({
     onSuccess: (res) => {
       setEditingToken(false);
       setNowMs(Date.now());
-      setActiveCode({
-        bindingId: res.binding.id,
-        code: res.pairing_code,
-        expiresAtIso: res.pairing_expires_at,
-      });
+      setActiveCode(extractActiveCode(res));
       setOpen(true);
       void queryClient.invalidateQueries({ queryKey: CHANNELS_QUERY_KEY });
     },
@@ -482,7 +507,12 @@ export function TokenPairingChannelCard({
       Boolean(binding)),
   );
   const visibleActiveCode =
-    !isPaired && activeCode && binding && activeCode.bindingId === binding.id
+    !isPaired &&
+    activeCode &&
+    typeof activeCode.code === "string" &&
+    activeCode.code.trim().length > 0 &&
+    binding &&
+    activeCode.bindingId === binding.id
       ? activeCode
       : null;
 
@@ -493,13 +523,11 @@ export function TokenPairingChannelCard({
 
   const subtitle = binding
     ? [
-        binding.bot_username
-          ? `@${binding.bot_username}`
-          : binding.display_label,
-        binding.remote_display_name || binding.remote_user_id,
+        safeBotUsername ? `@${safeBotUsername}` : safeDisplayLabel,
+        safeRemoteDisplayName || safeRemoteUserId,
       ]
         .filter((part): part is string => Boolean(part))
-        .join(" · ")
+        .join(" \u00b7 ")
     : copy.unconfiguredSubtitle;
 
   const notice =
@@ -726,7 +754,7 @@ export function TokenPairingChannelCard({
           ) : visibleActiveCode ? (
             <>
               <p className="text-xs text-muted-foreground">
-                {copy.formatPairingInstructions(binding.bot_username)}
+                {copy.formatPairingInstructions(safeBotUsername)}
               </p>
               <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border bg-background px-4 py-3">
                 <span
@@ -802,14 +830,14 @@ export function TokenPairingChannelCard({
 
       {binding && isPaired && !editingToken ? (
         <div className="flex flex-col gap-4">
-          {binding.bot_username ? (
+          {safeBotUsername ? (
             <div className="flex items-center justify-between gap-3">
               <div className="min-w-0">
                 <p className="text-sm font-medium text-foreground">
                   {copy.botAccountLabel}
                 </p>
                 <p className="mt-0.5 truncate font-mono text-xs text-muted-foreground">
-                  @{binding.bot_username}
+                  @{safeBotUsername}
                 </p>
               </div>
               {externalBotLink ? (
@@ -832,14 +860,18 @@ export function TokenPairingChannelCard({
                 {copy.ownerAccountLabel}
               </p>
               <p className="mt-0.5 truncate font-mono text-xs text-muted-foreground">
-                {binding.remote_display_name
-                  ? `${binding.remote_display_name} (${binding.remote_user_id})`
-                  : binding.remote_user_id}
+                {safeRemoteDisplayName
+                  ? `${safeRemoteDisplayName} (${safeRemoteUserId})`
+                  : safeRemoteUserId}
               </p>
             </div>
             <Button
               className="shrink-0 px-3"
-              onClick={() => copyWithFeedback(binding.remote_user_id!, "owner")}
+              onClick={() => {
+                if (safeRemoteUserId) {
+                  copyWithFeedback(safeRemoteUserId, "owner");
+                }
+              }}
               size="compact"
               tone="subtle"
               type="button"

@@ -72,14 +72,20 @@ func localDisplay(r *http.Request) bool {
 			return false
 		}
 		origin := strings.TrimSpace(rawOrigin)
+		if origin == "" || strings.HasSuffix(origin, "/") || config.OriginHostHasTrailingDot(origin) {
+			return false
+		}
 		canonical, err := config.ParseOrigin(origin)
-		if err != nil || config.OriginHostHasTrailingDot(origin) {
+		if err != nil {
 			return false
 		}
 		u, err := url.Parse(canonical)
 		if err != nil || !host(u.Hostname()) {
 			return false
 		}
+	}
+	if hasCrossSiteFetchMetadata(r.Header) {
+		return false
 	}
 	return r.Header.Get("Sec-Fetch-Site") != "cross-site"
 }

@@ -1,6 +1,6 @@
 import type { Audience } from "../privacy-hold-lingerx/membership";
 import { roomMembersQueryKey, roomQueryKey } from "../room-queries";
-import { type QueryKey, useQueryClient } from "@tanstack/react-query";
+import { hashKey, type QueryKey, useQueryClient } from "@tanstack/react-query";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { createTeamHubIdempotencyKey } from "@/features/teamhub/teamhub-client";
@@ -10,19 +10,39 @@ import type {
   TeamHubMessage,
   TeamHubRoom,
 } from "@/features/teamhub/teamhub-types";
-import type { Translate } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
 import {
   releaseLocalImage,
   rememberLocalMessageImage,
 } from "@/features/rooms/files/local-message-images";
 
-import { composerMessages } from "./composer.messages";
 import type { MessageComposition } from "./message-composer";
 import {
-  describePendingMessageFailure,
-  type PendingMessageFailure,
-} from "./pending-message-failure";
+  activeLease,
+  canceledAfterNetworkStartedIntent,
+  clientFailure,
+  createLocalMessageId,
+  describeOutboxFailure,
+  failedIntent,
+  isStorageFull,
+  leaseDuration,
+  normalizeRestoredIntent,
+  outboxCancelFailedIntent,
+  outboxPersistenceFailedIntent,
+  sameIntentIdentity,
+  sendingIntent,
+  storageFailureDetail,
+  withDeliveryLock,
+  withFailureText,
+  type OutboxFailure,
+} from "./room-message-delivery-helpers";
+import {
+  findMatchingSyncDeliveryReceipt,
+  pruneOrphanSyncDeliveryReceipts,
+  recordSyncDeliveryReceipt,
+  refreshMissingServerMessage,
+  removeSyncDeliveryReceipt,
+} from "./room-message-delivery-receipts";
 import {
   browserRoomMessageOutbox,
   createMemoryRoomMessageOutbox,
@@ -58,12 +78,6 @@ import {
 } from "./target-computer-query-invalidation";
 
 type OutgoingMessage = PersistedRoomMessageIntent;
-
-/** Why saved Messages could not be read back or brought up to date. */
-interface OutboxFailure {
-  reason: "normalization_failed" | "restore_failed";
-  detail: string;
-}
 
 type RoomMessageComposition = MessageComposition & {
   wireBody?: string;
@@ -155,6 +169,8 @@ export function useRoomMessageDelivery({
   const outboxRoomId = outboxScope.roomId;
   const outboxTenantId = outboxScope.tenantId;
   const activeScope = useRef(outboxScope);
+  const messagesQueryKeyRef = useRef(messagesQueryKey);
+  const messagesQueryHash = hashKey(messagesQueryKey);
   const refreshOutbox = useRef<() => void>(() => {});
   const removing = useRef(new Set<string>());
   const unsaved = useRef(new Set<string>());
@@ -162,27 +178,87 @@ export function useRoomMessageDelivery({
   const clearReceipt = useCallback(
     async (receipt: OutgoingMessage) => {
       try {
-        await outbox.remove(receipt.scope, receipt.clientId);
+        if (outbox.get) {
+          const latest = await outbox.get(receipt.scope, receipt.clientId);
+          if (latest && latest.idempotencyKey !== receipt.idempotencyKey) {
+            removeSyncDeliveryReceipt(
+              receipt.scope,
+              receipt.clientId,
+              receipt.idempotencyKey,
+            );
+            if (sameScope(activeScope.current, receipt.scope))
+              setOutgoing((items) =>
+                items.filter((item) => !sameIntentIdentity(item, receipt)),
+              );
+            return;
+          }
+        }
+        await outbox.remove(receipt.scope, receipt.clientId, {
+          idempotencyKey: receipt.idempotencyKey,
+          kind: "receipt",
+        });
+        removeSyncDeliveryReceipt(
+          receipt.scope,
+          receipt.clientId,
+          receipt.idempotencyKey,
+        );
         if (sameScope(activeScope.current, receipt.scope))
           setOutgoing((items) =>
-            items.filter((item) => item.clientId !== receipt.clientId),
+            items.filter((item) => !sameIntentIdentity(item, receipt)),
           );
       } catch (error) {
         if (!sameScope(activeScope.current, receipt.scope)) return;
-        setOutgoing((items) => [
-          ...items.filter((item) => item.clientId !== receipt.clientId),
-          {
-            ...receipt,
-            failure: {
-              reason: "outbox_cleanup_failed",
-              storageFull: isStorageFull(error),
+        setOutgoing((items) => {
+          if (
+            items.some(
+              (item) =>
+                item.clientId === receipt.clientId &&
+                item.idempotencyKey !== receipt.idempotencyKey,
+            )
+          ) {
+            return items;
+          }
+          return [
+            ...items.filter((item) => !sameIntentIdentity(item, receipt)),
+            {
+              ...receipt,
+              failure: {
+                reason: "outbox_cleanup_failed",
+                storageFull: isStorageFull(error),
+              },
             },
-          },
-        ]);
+          ];
+        });
       }
     },
     [outbox],
   );
+
+  const reconcileOutgoingWithReceipts = useCallback(() => {
+    const scope = activeScope.current;
+    if (!scope.accountId || !scope.roomId || !scope.tenantId) return;
+    for (const item of outgoingRef.current) {
+      if (
+        !sameScope(item.scope, scope) ||
+        item.failure?.reason === "outbox_cleanup_failed" ||
+        abortControllersRef.current.has(item.clientId) ||
+        removing.current.has(item.clientId)
+      )
+        continue;
+      const syncReceipt = findMatchingSyncDeliveryReceipt(scope, item);
+      if (!syncReceipt) continue;
+      removing.current.add(item.clientId);
+      void clearReceipt(
+        roomMessageReceipt(item, syncReceipt.serverMessageId),
+      ).finally(() => {
+        removing.current.delete(item.clientId);
+      });
+    }
+  }, [clearReceipt]);
+
+  useEffect(() => {
+    messagesQueryKeyRef.current = messagesQueryKey;
+  }, [messagesQueryKey]);
 
   useEffect(() => {
     const scope = {
@@ -190,6 +266,7 @@ export function useRoomMessageDelivery({
       roomId: outboxRoomId,
       tenantId: outboxTenantId,
     };
+    const scopeMessagesQueryKey = messagesQueryKeyRef.current;
     if (!sameScope(activeScope.current, scope)) setOutgoing([]);
     activeScope.current = scope;
     if (!outboxAccountId || !outboxRoomId || !outboxTenantId) return;
@@ -207,6 +284,23 @@ export function useRoomMessageDelivery({
         // Such a draft belongs to the paused queue, never to automatic retry.
         const saved = await outbox.list(scope);
         if (canceled) return;
+        pruneOrphanSyncDeliveryReceipts(
+          scope,
+          (receipt) =>
+            saved.some(
+              (row) =>
+                row.clientId === receipt.clientId &&
+                row.idempotencyKey === receipt.idempotencyKey,
+            ) ||
+            abortControllersRef.current.has(receipt.clientId) ||
+            unsaved.current.has(receipt.clientId) ||
+            outgoingRef.current.some(
+              (item) =>
+                sameScope(item.scope, scope) &&
+                item.clientId === receipt.clientId &&
+                item.idempotencyKey === receipt.idempotencyKey,
+            ),
+        );
         // Publish the room's initial snapshot even for an empty Outbox.
         // Records awaiting another tab's lock can arrive independently.
         setOutgoing((items) =>
@@ -224,7 +318,7 @@ export function useRoomMessageDelivery({
         await Promise.all(
           saved.map((snapshot) =>
             withDeliveryLock(snapshot, async () => {
-              if (canceled || "awaitingQueueCheck" in snapshot) return;
+              if (canceled) return;
               // The owner may have finished (or logged out) since the initial list.
               const intent = outbox.get
                 ? await outbox.get(scope, snapshot.clientId)
@@ -232,7 +326,6 @@ export function useRoomMessageDelivery({
               if (
                 canceled ||
                 !intent ||
-                "awaitingQueueCheck" in intent ||
                 abortControllersRef.current.has(intent.clientId)
               )
                 return;
@@ -240,6 +333,24 @@ export function useRoomMessageDelivery({
                 await clearReceipt(intent);
                 return;
               }
+              const syncReceipt = findMatchingSyncDeliveryReceipt(
+                scope,
+                intent,
+              );
+              if (syncReceipt) {
+                await clearReceipt(
+                  roomMessageReceipt(intent, syncReceipt.serverMessageId),
+                );
+                if (!canceled && sameScope(activeScope.current, scope)) {
+                  refreshMissingServerMessage(
+                    queryClient,
+                    scopeMessagesQueryKey,
+                    syncReceipt.serverMessageId,
+                  );
+                }
+                return;
+              }
+              if ("awaitingQueueCheck" in intent) return;
               const until = activeLease(intent);
               if (until) {
                 // A crashed owner cannot notify us. Recheck its lease at expiry.
@@ -297,7 +408,34 @@ export function useRoomMessageDelivery({
       clearTimeout(wake);
       unsubscribe?.();
     };
-  }, [clearReceipt, outbox, outboxAccountId, outboxRoomId, outboxTenantId]);
+  }, [
+    clearReceipt,
+    outbox,
+    outboxAccountId,
+    outboxRoomId,
+    outboxTenantId,
+    queryClient,
+  ]);
+
+  useEffect(() => {
+    if (!outboxAccountId || !outboxRoomId || !outboxTenantId) return;
+    reconcileOutgoingWithReceipts();
+    return queryClient.getQueryCache().subscribe((event) => {
+      if (
+        (event.type === "added" || event.type === "updated") &&
+        event.query.queryHash === messagesQueryHash
+      ) {
+        reconcileOutgoingWithReceipts();
+      }
+    });
+  }, [
+    messagesQueryHash,
+    outboxAccountId,
+    outboxRoomId,
+    outboxTenantId,
+    queryClient,
+    reconcileOutgoingWithReceipts,
+  ]);
 
   useEffect(
     () => () => {
@@ -329,12 +467,19 @@ export function useRoomMessageDelivery({
       away = false;
       for (const item of outgoingRef.current) {
         if (item.status !== "unknown" || item.heldByPerson) continue;
+        const syncReceipt = findMatchingSyncDeliveryReceipt(item.scope, item);
+        if (syncReceipt) {
+          void clearReceipt(
+            roomMessageReceipt(item, syncReceipt.serverMessageId),
+          );
+          continue;
+        }
         void commitRef.current(item).catch(() => undefined);
       }
     }
     document.addEventListener("visibilitychange", onVisibility);
     return () => document.removeEventListener("visibilitychange", onVisibility);
-  }, []);
+  }, [clearReceipt]);
 
   function commitOutgoing(
     current: OutgoingMessage,
@@ -442,11 +587,19 @@ export function useRoomMessageDelivery({
     const saved = outbox.get
       ? await outbox.get(current.scope, current.clientId)
       : current;
-    if (!saved || saved.confirmedMessageId) {
+    const syncReceipt = saved
+      ? findMatchingSyncDeliveryReceipt(saved.scope, saved)
+      : undefined;
+    if (!saved || saved.confirmedMessageId || syncReceipt) {
       setOutgoing((items) =>
-        items.filter((item) => item.clientId !== current.clientId),
+        items.filter((item) => !sameIntentIdentity(item, current)),
       );
-      if (saved) await clearReceipt(saved);
+      if (saved)
+        await clearReceipt(
+          syncReceipt && !saved.confirmedMessageId
+            ? roomMessageReceipt(saved, syncReceipt.serverMessageId)
+            : saved,
+        );
       return;
     }
     if (
@@ -697,6 +850,13 @@ export function useRoomMessageDelivery({
         roomId,
         signal: controller.signal,
       });
+      // Synchronously record the HTTP 201 receipt before async IDB cleanup so a
+      // fast reload in the post-ack window reconciles without duplicate rows.
+      recordSyncDeliveryReceipt(sending.scope, {
+        clientId: sending.clientId,
+        idempotencyKey: sending.idempotencyKey,
+        serverMessageId: result.message.id,
+      });
       networkStartedRef.current.delete(current.clientId);
       attemptsRef.current.delete(current.clientId);
       // Voice Mode turns (Live or dictation) were already shown by
@@ -736,7 +896,7 @@ export function useRoomMessageDelivery({
         }));
       }
       setOutgoing((items) =>
-        items.filter((item) => item.clientId !== sending.clientId),
+        items.filter((item) => !sameIntentIdentity(item, sending)),
       );
       appendRoomMessage(queryClient, messagesQueryKey, result.message);
       didCommit = true;
@@ -759,7 +919,12 @@ export function useRoomMessageDelivery({
       const receipt = roomMessageReceipt(sending, result.message.id);
       // Even if storage is full, deletion may still succeed. A local failure
       // cannot change the server's acceptance into a failed send.
-      await outbox.put(receipt, "update").catch(() => undefined);
+      await outbox
+        .put(receipt, {
+          idempotencyKey: sending.idempotencyKey,
+          kind: "receipt",
+        })
+        .catch(() => undefined);
       await clearReceipt(receipt);
       return true;
       // The response is authoritative and already appended. Realtime gap and
@@ -770,7 +935,7 @@ export function useRoomMessageDelivery({
       const cleaned = quotes.clean(sending);
       if (withdrawn || (cleaned !== sending && emptyAfterWithdrawal(cleaned))) {
         setOutgoing((items) =>
-          items.filter((item) => item.clientId !== sending.clientId),
+          items.filter((item) => !sameIntentIdentity(item, sending)),
         );
         await outbox.remove(sending.scope, sending.clientId);
         return false;
@@ -1038,9 +1203,19 @@ export function useRoomMessageDelivery({
     if (!current) return;
     if (current.confirmedMessageId) {
       setOutgoing((items) =>
-        items.filter((item) => item.clientId !== clientId),
+        items.filter((item) => !sameIntentIdentity(item, current)),
       );
       void clearReceipt(current);
+      return;
+    }
+    const syncReceipt = findMatchingSyncDeliveryReceipt(current.scope, current);
+    if (syncReceipt) {
+      setOutgoing((items) =>
+        items.filter((item) => !sameIntentIdentity(item, current)),
+      );
+      void clearReceipt(
+        roomMessageReceipt(current, syncReceipt.serverMessageId),
+      );
       return;
     }
     void commitOutgoing(current).catch(() => undefined);
@@ -1150,6 +1325,7 @@ export function useRoomMessageDelivery({
       removing.current.delete(clientId);
     }
     unsaved.current.delete(clientId);
+    removeSyncDeliveryReceipt(current.scope, clientId, current.idempotencyKey);
     setOutgoing((items) =>
       items.filter(
         (item) =>
@@ -1206,199 +1382,4 @@ export function useRoomMessageDelivery({
   };
 }
 
-/** What the browser said about a storage failure, when it said anything. */
-function storageFailureDetail(error: unknown) {
-  return error instanceof Error && !(error instanceof DOMException)
-    ? error.message.trim()
-    : "";
-}
-
-function describeOutboxFailure(
-  { detail, reason }: OutboxFailure,
-  t: Translate,
-) {
-  if (reason === "restore_failed")
-    return detail
-      ? t(composerMessages.outboxRestoreFailedDetail, { detail })
-      : t(composerMessages.outboxRestoreFailed);
-  return detail
-    ? t(composerMessages.outboxNormalizationFailedDetail, { detail })
-    : t(composerMessages.outboxNormalizationFailed);
-}
-
-/** The intent as a row shows it: its failure worded in the language on screen. */
-function withFailureText(intent: OutgoingMessage, t: Translate) {
-  if (!intent.failure) return intent;
-  const error = describePendingMessageFailure(intent.failure, t);
-  return error ? { ...intent, error } : intent;
-}
-
-/** A failure this client words itself; any earlier sentence is dropped. */
-function clientFailure(
-  reason: PendingMessageFailure["reason"],
-  detail?: string,
-): Pick<OutgoingMessage, "error" | "failure"> {
-  return {
-    error: undefined,
-    failure: detail ? { detail, reason } : { reason },
-  };
-}
-
-function canceledAfterNetworkStartedIntent(
-  intent: OutgoingMessage,
-): OutgoingMessage {
-  return {
-    ...intent,
-    ...clientFailure("delivery_may_have_reached"),
-    heldByPerson: true,
-    status: "unknown",
-  };
-}
-
-function outboxCancelFailedIntent(intent: OutgoingMessage): OutgoingMessage {
-  return {
-    ...intent,
-    ...clientFailure("outbox_cancel_failed"),
-    heldByPerson: true,
-    status: intent.status === "unknown" ? "unknown" : "failed",
-  };
-}
-
-function sendingIntent(intent: OutgoingMessage): OutgoingMessage {
-  return {
-    ...intent,
-    deliveryLease: undefined,
-    // Only a manual retry of an explicitly unavailable upload can restage it.
-    uploadAttempts:
-      intent.failure?.reason === "attachment_unavailable"
-        ? intent.attachmentInputs.map(
-            (_, i) => (intent.uploadAttempts?.[i] ?? 0) + 1,
-          )
-        : intent.uploadAttempts,
-    attachments: intent.attachments.map((attachment) => ({
-      ...attachment,
-      error: undefined,
-      progress: 0,
-      status: "staging",
-    })),
-    error: undefined,
-    failure: undefined,
-    status: "sending",
-  };
-}
-
-function failedIntent(
-  intent: OutgoingMessage,
-  error: unknown,
-  uncertain: boolean,
-): OutgoingMessage {
-  // A gateway timeout can follow a commit. A later rejection only describes
-  // that retry, not what happened to the earlier request.
-  const refused =
-    !uncertain &&
-    error instanceof TeamHubError &&
-    error.status >= 400 &&
-    error.status < 500 &&
-    error.status !== 408 &&
-    error.code !== "IDEMPOTENCY_KEY_REUSED";
-  const unavailable =
-    error instanceof TeamHubError &&
-    error.code === "ATTACHMENT_UPLOAD_UNAVAILABLE" &&
-    intent.attachmentInputs.length > 0;
-  const message = refused ? error.message : undefined;
-  return {
-    ...intent,
-    attachments: intent.attachments.map((attachment) => ({
-      ...attachment,
-      error: message,
-      status: "failed",
-    })),
-    ...(unavailable
-      ? {
-          ...clientFailure("attachment_unavailable"),
-          heldByPerson: true as const,
-        }
-      : refused
-        ? { error: message, failure: undefined }
-        : clientFailure("delivery_unconfirmed")),
-    ...(error instanceof TeamHubError && error.code === "ROOM_MEMBERS_CHANGED"
-      ? { heldByPerson: true as const, reviewRequired: true }
-      : {}),
-    status: refused ? "failed" : "unknown",
-  };
-}
-
-function outboxPersistenceFailedIntent(
-  intent: OutgoingMessage,
-  error: unknown,
-): OutgoingMessage {
-  return {
-    ...intent,
-    attachments: intent.attachments.map((attachment) => ({
-      ...attachment,
-      error: undefined,
-      status: "failed",
-    })),
-    ...(isStorageFull(error)
-      ? clientFailure("local_storage_full")
-      : clientFailure("local_save_failed")),
-    status: intent.status === "unknown" ? "unknown" : "failed",
-  };
-}
-
-function isStorageFull(error: unknown) {
-  return error instanceof DOMException && error.name === "QuotaExceededError";
-}
-
-// Only browsers without Web Locks need a renewable claim. Expiration makes
-// recovery manual and never shifts the seven-day retention window.
-const leaseDuration = 15_000;
-
-function activeLease(intent: OutgoingMessage) {
-  if (
-    intent.status === "sending" &&
-    intent.deliveryLease &&
-    intent.deliveryLease.until > Date.now()
-  )
-    return intent.deliveryLease.until;
-}
-
-function withDeliveryLock<T>(
-  intent: OutgoingMessage,
-  run: () => Promise<T>,
-): Promise<T> {
-  if (!globalThis.navigator?.locks) return run();
-  // Legacy rows share a lock rather than exposing account, Room or command IDs.
-  return navigator.locks.request(
-    `linger-outbox-${intent.deliveryLock ?? "legacy"}`,
-    run,
-  );
-}
-
-function normalizeRestoredIntent(intent: PersistedRoomMessageIntent) {
-  if (intent.status !== "sending") return intent;
-  return {
-    ...intent,
-    deliveryLease: undefined,
-    heldByPerson: intent.deliveryLease ? (true as const) : intent.heldByPerson,
-    ...clientFailure("delivery_interrupted"),
-    status: "unknown" as const,
-  };
-}
-
-export function createLocalMessageId() {
-  const randomUuid = globalThis.crypto?.randomUUID?.();
-  if (randomUuid) {
-    return randomUuid;
-  }
-
-  localMessageSequence =
-    localMessageSequence >= Number.MAX_SAFE_INTEGER
-      ? 1
-      : localMessageSequence + 1;
-  return `local:${Date.now()}:${localMessageSequence}:${Math.random()
-    .toString(36)
-    .slice(2)}`;
-}
-
-let localMessageSequence = 0;
+export { createLocalMessageId };

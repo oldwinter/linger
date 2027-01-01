@@ -34,6 +34,18 @@ import { useTranslation } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
 import { HardwareBudgetBar } from "./hardware-budget-bar";
+import {
+  buildHubSearchResultKeys,
+  fitBadgeClass,
+  formatCompactCount,
+  isCustomModelObject,
+  mapHubModalityToCategory,
+  matchCustomEntryForHubItem,
+  normalizeHubSearchBudget,
+  normalizeHubSearchResults,
+  normalizeHubSearchWarnings,
+  safeExternalUrl,
+} from "./hub-search-normalize";
 import { localModelsMessages as m } from "./local-models.messages";
 import { localModelsUxMessages as ux } from "./locmodel-ux-lingerx/local-models-ux.messages";
 import {
@@ -50,7 +62,6 @@ import {
   installLocalCustomModel,
   localCustomModelsQueryKey,
   localCustomModelsQueryOptions,
-  type LocalCustomModelCategory,
   type LocalCustomModelView,
 } from "./multi-angle/custom-models-queries";
 
@@ -68,84 +79,12 @@ type HubModalityPill =
   | "image"
   | "video";
 
-function matchCustomEntryForHubItem(
-  models: readonly LocalCustomModelView[],
-  item: HubSearchResult,
-): LocalCustomModelView | undefined {
-  const targetRepo = item.repo_id.trim().toLowerCase();
-  return models.find((entry) => {
-    if (entry.origin !== "remote") return false;
-    if ((entry.repo_id ?? "").trim().toLowerCase() !== targetRepo) return false;
-    if (entry.source && entry.source !== "auto" && entry.source !== item.hub) {
-      return false;
-    }
-    return true;
-  });
-}
-
-function mapHubModalityToCategory(
-  modality: string | null | undefined,
-  activePill: HubModalityPill,
-): LocalCustomModelCategory {
-  switch ((modality ?? "").toLowerCase()) {
-    case "llm":
-    case "vlm":
-    case "embedding":
-    case "reranker":
-    case "asr":
-    case "tts":
-    case "ocr":
-    case "image":
-    case "video":
-      return (modality ?? "other").toLowerCase() as LocalCustomModelCategory;
-    default:
-      return activePill === "all" ? "other" : activePill;
-  }
-}
-
 const QUICK_QUERIES = ["Qwen3", "Llama 3.3", "Gemma 3", "DeepSeek"] as const;
 
 const LazyLocalModelCheckupSlot = lazy(async () => ({
   default: (await import("./health-checkup/checkup-global-surfaces"))
     .LocalModelCheckupSlot,
 }));
-
-function safeExternalUrl(raw: string): string | null {
-  try {
-    const parsed = new URL(raw);
-    if (parsed.protocol === "https:" || parsed.protocol === "http:") {
-      return parsed.toString();
-    }
-    return null;
-  } catch {
-    return null;
-  }
-}
-
-function formatCompactCount(count: number, language: string): string {
-  if (!Number.isFinite(count) || count < 0) return "0";
-  try {
-    return new Intl.NumberFormat(language === "zh-CN" ? "zh-CN" : "en-US", {
-      notation: "compact",
-      maximumFractionDigits: 1,
-    }).format(count);
-  } catch {
-    return String(count);
-  }
-}
-
-function fitBadgeClass(fit: HubSearchFitGrade | null | undefined): string {
-  switch (fit) {
-    case "fits_comfortably":
-      return "town-badge town-badge-success";
-    case "tight_fit":
-      return "town-badge town-badge-warning";
-    case "exceeds_budget":
-      return "town-badge town-badge-danger";
-    default:
-      return "town-badge town-badge-neutral";
-  }
-}
 
 function formatHubSearchError(error: unknown, t: Translate): string {
   if (error instanceof TeamHubTransportError) {
@@ -211,11 +150,38 @@ export function HubSearchDrawer({
     null,
   );
   const [installError, setInstallError] = useState<string | null>(null);
+  const installingRepoKeyRef = useRef<string | null>(null);
+  const installSeqRef = useRef(0);
+  const isMountedRef = useRef(true);
+  const refetchInFlightRef = useRef(false);
 
   useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      installSeqRef.current += 1;
+      installingRepoKeyRef.current = null;
+      refetchInFlightRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    installSeqRef.current += 1;
+    installingRepoKeyRef.current = null;
+    refetchInFlightRef.current = false;
     setInstallingRepoKey(null);
     setInstallError(null);
   }, [computerId, tenantId]);
+
+  useEffect(() => {
+    if (!open) {
+      installSeqRef.current += 1;
+      installingRepoKeyRef.current = null;
+      refetchInFlightRef.current = false;
+      setInstallingRepoKey(null);
+      setInstallError(null);
+    }
+  }, [open]);
 
   const searchQuery = useQuery({
     ...localModelsHubSearchQueryOptions(client, tenantId, computerId, {
@@ -232,51 +198,94 @@ export function HubSearchDrawer({
     ...localCustomModelsQueryOptions(client, tenantId, computerId),
     enabled: open && Boolean(tenantId && computerId),
   });
-  const liveCustomModels = customModelsQuery.data?.models ?? [];
+  const rawCustomModels = customModelsQuery.data?.models;
+  const liveCustomModels: readonly LocalCustomModelView[] = Array.isArray(
+    rawCustomModels,
+  )
+    ? rawCustomModels.filter(isCustomModelObject)
+    : [];
 
   if (!open) return null;
 
   async function handleOneClickInstall(item: HubSearchResult) {
-    const repoKey = `${item.hub}:${item.repo_id}`;
-    if (airgap.enabled || installingRepoKey !== null) return;
+    const repoId = item.repo_id.trim();
+    if (!repoId) return;
+    const repoKey = `${item.hub}:${repoId}`;
+    if (
+      airgap.enabled ||
+      installingRepoKeyRef.current !== null ||
+      installingRepoKey !== null
+    ) {
+      return;
+    }
+    const existing = matchCustomEntryForHubItem(liveCustomModels, item);
+    if (existing?.state === "installed" || existing?.state === "downloading") {
+      return;
+    }
+    const reqTenantId = tenantId;
+    const reqComputerId = computerId;
+    const seq = ++installSeqRef.current;
+    installingRepoKeyRef.current = repoKey;
     setInstallingRepoKey(repoKey);
     setInstallError(null);
     try {
-      const resp = await installLocalCustomModel(client, tenantId, computerId, {
-        mode: "remote",
-        repo_id: item.repo_id,
-        source: item.hub === "modelscope" ? "modelscope" : "huggingface",
-        category: mapHubModalityToCategory(item.modality, modality),
-        name: item.title || undefined,
-      });
+      const resp = await installLocalCustomModel(
+        client,
+        reqTenantId,
+        reqComputerId,
+        {
+          mode: "remote",
+          repo_id: repoId,
+          source: item.hub === "modelscope" ? "modelscope" : "huggingface",
+          category: mapHubModalityToCategory(item.modality, modality),
+          name: item.title || undefined,
+        },
+      );
       if (Array.isArray(resp.models)) {
         queryClient.setQueryData(
-          localCustomModelsQueryKey(tenantId, computerId),
+          localCustomModelsQueryKey(reqTenantId, reqComputerId),
           {
-            computer_id: computerId,
+            computer_id: reqComputerId,
             online: true,
-            models: resp.models,
+            models: resp.models.filter(isCustomModelObject),
           },
         );
       }
       await Promise.all([
         queryClient.invalidateQueries({
-          queryKey: localCustomModelsQueryKey(tenantId, computerId),
+          queryKey: localCustomModelsQueryKey(reqTenantId, reqComputerId),
         }),
         queryClient.invalidateQueries({
-          queryKey: localMultimodalStatusQueryKey(tenantId, computerId),
+          queryKey: localMultimodalStatusQueryKey(reqTenantId, reqComputerId),
         }),
       ]);
     } catch (error) {
-      setInstallError(formatHubSearchError(error, t));
+      if (isMountedRef.current && installSeqRef.current === seq) {
+        setInstallError(formatHubSearchError(error, t));
+      }
     } finally {
-      setInstallingRepoKey(null);
+      if (installSeqRef.current === seq) {
+        installingRepoKeyRef.current = null;
+        if (isMountedRef.current) {
+          setInstallingRepoKey(null);
+        }
+      }
     }
   }
 
   function handleSubmit(event: FormEvent) {
     event.preventDefault();
-    setSubmittedQuery(draftQuery.trim());
+    const nextQuery = draftQuery.trim();
+    if (nextQuery === submittedQuery) {
+      if (!searchQuery.isFetching && !refetchInFlightRef.current) {
+        refetchInFlightRef.current = true;
+        void searchQuery.refetch().finally(() => {
+          refetchInFlightRef.current = false;
+        });
+      }
+      return;
+    }
+    setSubmittedQuery(nextQuery);
   }
 
   function applyQuickQuery(term: string) {
@@ -298,9 +307,10 @@ export function HubSearchDrawer({
   }
 
   const data = searchQuery.data;
-  const budget = data?.memory_budget ?? null;
-  const results: readonly HubSearchResult[] = data?.results ?? [];
-  const warnings = data?.warnings ?? [];
+  const budget = normalizeHubSearchBudget(data?.memory_budget) ?? null;
+  const results = normalizeHubSearchResults(data?.results);
+  const resultKeys = buildHubSearchResultKeys(results);
+  const warnings = normalizeHubSearchWarnings(data?.warnings);
 
   const sourceOptions: readonly {
     readonly id: HubSource;
@@ -584,14 +594,16 @@ export function HubSearchDrawer({
             className="max-h-[420px] space-y-2 overflow-y-auto pr-1"
             data-hub-search-results=""
           >
-            {results.map((item) => {
+            {results.map((item, idx) => {
               const href = safeExternalUrl(item.url);
+              const itemKey =
+                resultKeys[idx] ?? `${item.hub}:${item.repo_id}:${idx}`;
               return (
                 <li
                   className="rounded-xl border border-border bg-card p-3 transition-colors hover:border-border-hover"
                   data-hub-fit={item.fit ?? "unknown"}
                   data-hub-repo={item.repo_id}
-                  key={`${item.hub}:${item.repo_id}`}
+                  key={itemKey}
                 >
                   <div className="flex flex-wrap items-start justify-between gap-2">
                     <div className="min-w-0 flex-1">
@@ -639,9 +651,11 @@ export function HubSearchDrawer({
                             {item.quantization}
                           </span>
                         ) : null}
-                        <span className="font-mono uppercase text-[10px]">
-                          {item.format}
-                        </span>
+                        {item.format ? (
+                          <span className="font-mono uppercase text-[10px]">
+                            {item.format}
+                          </span>
+                        ) : null}
                         {item.suggested_engine ? (
                           <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] text-foreground">
                             {t(ch.hubResultSuggestedEngine, {

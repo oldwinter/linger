@@ -170,7 +170,7 @@ android {
         buildConfigField("String", "VOICE_PACK_SPLIT_NAME", "\"voice_pack\"")
         buildConfigField("String", "INFER_PACK_BASE_SPLIT_NAME", "\"infer_pack_base_arm64\"")
         buildConfigField("String", "INFER_PACK_HEXAGON_SPLIT_NAME", "\"infer_pack_hexagon_arm64\"")
-        buildConfigField("String", "INFER_ENGINE_VERSION", "\"0.1.0\"")
+        buildConfigField("String", "INFER_ENGINE_VERSION", "\"0.3.0\"")
         buildConfigField(
             "String",
             "VOICE_PACK_RELEASE_REPO",

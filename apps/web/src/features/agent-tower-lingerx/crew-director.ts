@@ -1,8 +1,18 @@
 import * as T from "three";
+import { agentAvatarAppearance } from "../rooms/members/agent-avatar";
 import { disposeTree } from "./geometry";
 import { Models, standIn } from "./models";
 import type { Plan, Slot } from "./plan";
 import type { Action } from "./pose";
+import type { CharacterMode } from "./preferences";
+import {
+  alignFigureToPivot,
+  applyProceduralPose,
+  createProceduralPoseState,
+  type ProceduralPoseState,
+} from "./procedural-pose";
+import { type FigureCache, type FigureInstance } from "./pocket/figure-model";
+import { figureUrl } from "./pocket/figures";
 import { elevation, statusColor, type buildTower } from "./tower-builder";
 import type { Screens } from "./screens";
 import type { Perk } from "./fx";
@@ -14,6 +24,32 @@ const v = (x: number, y: number, z: number) => new T.Vector3(x, y, z);
 const RING_COLOR_SELECTED = new T.Color("#0ea5e9");
 const RING_COLOR_HOVER = new T.Color("#38bdf8");
 const RING_COLOR_SIBLING = new T.Color("#64ffe4");
+const WHITE = new T.Color("#ffffff");
+const TINT_SCRATCH = new T.Color();
+
+export function resolveSlotFigure(
+  slot: Pick<Slot, "id" | "avatarKey" | "figure">,
+): string {
+  if (slot.figure && figureUrl(slot.figure)) return slot.figure;
+  const appearance = agentAvatarAppearance(slot.avatarKey ?? slot.id, slot.id);
+  return figureUrl(appearance.figure) ? appearance.figure : "note_01";
+}
+
+function tintFallback(fallback: T.Group, hex?: string) {
+  if (hex) {
+    TINT_SCRATCH.set(hex).lerp(WHITE, 0.55);
+  } else {
+    TINT_SCRATCH.copy(WHITE);
+  }
+  fallback.traverse((obj) => {
+    if (
+      obj instanceof T.Mesh &&
+      obj.material instanceof T.MeshLambertMaterial
+    ) {
+      obj.material.color.copy(TINT_SCRATCH);
+    }
+  });
+}
 
 // A* over the inter-desk aisles, perimeter paths and lift landing.
 export function pathToLift(slot: Slot, plan: Plan) {
@@ -111,10 +147,22 @@ export interface LoadingProgress {
   total: number;
 }
 
+export interface CrewUpdateOptions {
+  characterMode?: CharacterMode;
+  selected?: string | null;
+  focusFloor?: number | null;
+}
+
 interface Person {
   group: T.Group;
   fallback: T.Group;
   body?: Body;
+  figurePivot?: T.Group;
+  figureInstance?: FigureInstance;
+  figureId: string;
+  figureAbort?: AbortController;
+  poseState: ProceduralPoseState;
+  renderMode: CharacterMode;
   baseScale: number;
   reveal: number;
   outfit: string;
@@ -136,9 +184,33 @@ export class Crew {
   private closed = false;
   private journey = 0;
   private passenger?: Person;
+  private characterMode: CharacterMode = "bots";
   private scratchSphere = new T.Sphere(new T.Vector3(), 2.2);
   private scratchActiveSiblings = new Set<string>();
   private lastProgress: LoadingProgress = { loaded: -1, total: -1 };
+  private scratchPoseTarget: {
+    pivot: T.Group;
+    bounds: FigureInstance["bounds"];
+  } = {
+    pivot: new T.Group(),
+    bounds: undefined as unknown as FigureInstance["bounds"],
+  };
+  private scratchPoseInput: {
+    action: Action;
+    time: number;
+    dt: number;
+    walkPhase: number;
+    reduce: boolean;
+    cameraYaw?: number;
+    groupYaw?: number;
+    beat?: number;
+  } = {
+    action: "idle",
+    time: 0,
+    dt: 0,
+    walkPhase: 0,
+    reduce: false,
+  };
 
   constructor(
     private root: T.Group,
@@ -148,8 +220,11 @@ export class Crew {
     private plan: Plan,
     private modelChanged: () => void,
     private onProgress?: (progress: LoadingProgress) => void,
+    private figureCache?: FigureCache,
+    initialMode: CharacterMode = "bots",
   ) {
-    this.update(plan);
+    this.characterMode = initialMode;
+    this.update(plan, { characterMode: initialMode });
   }
 
   private createPerson(s: Slot, index: number): Person {
@@ -189,6 +264,9 @@ export class Crew {
     return {
       group,
       fallback,
+      figureId: "",
+      poseState: createProceduralPoseState(),
+      renderMode: this.characterMode,
       baseScale: 1,
       reveal: 1,
       badge,
@@ -205,12 +283,30 @@ export class Crew {
     };
   }
 
-  private disposePerson(person: Person) {
-    if (this.passenger === person) this.passenger = undefined;
+  private clearPersonFigure(person: Person) {
+    person.figureAbort?.abort();
+    person.figureAbort = undefined;
+    if (person.figureInstance) {
+      person.figureInstance.release();
+      person.figureInstance = undefined;
+    }
+    if (person.figurePivot) {
+      person.figurePivot.removeFromParent();
+      person.figurePivot = undefined;
+    }
+  }
+
+  private clearPersonBody(person: Person) {
     if (person.body) {
       disposeTree(person.body.pivot, true);
       person.body = undefined;
     }
+  }
+
+  private disposePerson(person: Person) {
+    if (this.passenger === person) this.passenger = undefined;
+    this.clearPersonFigure(person);
+    this.clearPersonBody(person);
     disposeTree(person.group);
   }
 
@@ -245,13 +341,16 @@ export class Crew {
   }
 
   /**
-   * Incrementally diff seats in place when tasks, decisions, or assignments
-   * change, recycling loaded bodies across seat-key transitions instead of
-   * tearing down the entire tower.
+   * Incrementally diff seats in place when tasks, decisions, character mode,
+   * or figure/outfit assignments change — recycling loaded bodies/figures
+   * across transitions with zero full tower rebuilds.
    */
-  update(plan: Plan): boolean {
+  update(plan: Plan, options?: CrewUpdateOptions): boolean {
     this.plan = plan;
-    let membershipChanged = false;
+    const nextMode = options?.characterMode ?? this.characterMode;
+    const modeChanged = nextMode !== this.characterMode;
+    this.characterMode = nextMode;
+    let membershipChanged = modeChanged;
     const nextKeys = new Set(plan.slots.map((s) => s.key));
     const outgoing: { key: string; person: Person }[] = [];
     for (const [key, person] of this.people) {
@@ -262,12 +361,15 @@ export class Crew {
       let person = this.people.get(slot.key);
       if (!person) {
         // Recycle an outgoing seat belonging to the same actor (preferring
-        // the same room and outfit) so loaded GLTF bodies stay intact.
+        // the same room and visual appearance) so loaded bodies stay intact.
+        const targetFigure = resolveSlotFigure(slot);
         const recycleIdx = outgoing.findIndex(
           (o) =>
             o.person.slot.id === slot.id &&
             o.person.slot.room === slot.room &&
-            o.person.outfit === slot.outfit,
+            (nextMode === "minis"
+              ? o.person.figureId === targetFigure
+              : o.person.outfit === slot.outfit),
         );
         const fallbackIdx =
           recycleIdx >= 0
@@ -325,15 +427,100 @@ export class Crew {
         this.screens.channel(desk.monitor, person.channel);
         this.screens.channel(desk.back, person.channel);
       }
-      if (person.outfit === slot.outfit) continue;
+
+      if (nextMode === "minis" && this.figureCache) {
+        const targetFigure = resolveSlotFigure(slot);
+        if (person.renderMode === "minis" && person.figureId === targetFigure) {
+          continue;
+        }
+        this.clearPersonBody(person);
+        this.clearPersonFigure(person);
+        person.renderMode = "minis";
+        person.outfit = "";
+        person.figureId = targetFigure;
+        person.settledOutfit = false;
+        person.poseState = createProceduralPoseState();
+        const appearance = agentAvatarAppearance(
+          slot.avatarKey ?? slot.id,
+          slot.id,
+        );
+        tintFallback(person.fallback, appearance.color);
+        person.fallback.visible = true;
+
+        const priority =
+          options?.selected === slot.key
+            ? 100
+            : options?.focusFloor !== undefined &&
+                options.focusFloor !== null &&
+                slot.floor === options.focusFloor
+              ? 60
+              : slot.state === "needs_you" || slot.state === "working"
+                ? 30
+                : 10;
+        const controller = new AbortController();
+        person.figureAbort = controller;
+        void this.figureCache
+          .instantiate(targetFigure, { priority, signal: controller.signal })
+          .then((instance) => {
+            if (
+              this.closed ||
+              controller.signal.aborted ||
+              person.renderMode !== "minis" ||
+              person.figureId !== targetFigure ||
+              this.people.get(person.slot.key) !== person
+            ) {
+              instance.release();
+              return;
+            }
+            const pivot = new T.Group();
+            alignFigureToPivot(instance.root, instance.bounds);
+            pivot.add(instance.root);
+            person.figureInstance = instance;
+            person.figurePivot = pivot;
+            person.reveal = 0;
+            person.fallback.visible = false;
+            person.settledOutfit = true;
+            person.group.add(pivot);
+            this.emitProgress();
+            this.modelChanged();
+          })
+          .catch(() => {
+            if (
+              !this.closed &&
+              !controller.signal.aborted &&
+              person.renderMode === "minis" &&
+              person.figureId === targetFigure
+            ) {
+              person.fallback.visible = true;
+              person.settledOutfit = true;
+              this.emitProgress();
+              this.modelChanged();
+            }
+          });
+        continue;
+      }
+
+      // Office Bots mode (default).
+      if (person.renderMode === "bots" && person.outfit === slot.outfit) {
+        continue;
+      }
+      this.clearPersonFigure(person);
+      person.renderMode = "bots";
+      person.figureId = "";
       person.outfit = slot.outfit;
       person.settledOutfit = false;
+      tintFallback(person.fallback);
+      if (!person.body) person.fallback.visible = true;
       const targetOutfit = slot.outfit;
       void this.models
         .instance(targetOutfit)
         .then((body) => {
           if (!body) {
-            if (!this.closed && person.outfit === targetOutfit) {
+            if (
+              !this.closed &&
+              person.renderMode === "bots" &&
+              person.outfit === targetOutfit
+            ) {
               person.settledOutfit = true;
               this.emitProgress();
             }
@@ -341,6 +528,7 @@ export class Crew {
           }
           if (
             this.closed ||
+            person.renderMode !== "bots" ||
             person.outfit !== targetOutfit ||
             !this.people.has(person.slot.key) ||
             this.people.get(person.slot.key) !== person
@@ -348,7 +536,7 @@ export class Crew {
             disposeTree(body.pivot, true);
             return;
           }
-          if (person.body) disposeTree(person.body.pivot, true);
+          this.clearPersonBody(person);
           person.body = body;
           person.baseScale = body.pivot.scale.x;
           person.reveal = 0;
@@ -359,9 +547,12 @@ export class Crew {
           this.modelChanged();
         })
         .catch(() => {
-          if (!this.closed && person.outfit === targetOutfit) {
-            if (person.body) disposeTree(person.body.pivot, true);
-            person.body = undefined;
+          if (
+            !this.closed &&
+            person.renderMode === "bots" &&
+            person.outfit === targetOutfit
+          ) {
+            this.clearPersonBody(person);
             person.fallback.visible = true;
             person.settledOutfit = true;
             this.emitProgress();
@@ -387,6 +578,7 @@ export class Crew {
       onlyKey?: string | null;
       frustum?: T.Frustum;
       floorVisible?: (floor: number) => boolean;
+      cameraPosition?: T.Vector3;
     },
   ) {
     let i = 0;
@@ -396,6 +588,7 @@ export class Crew {
     const onlyKey = options?.onlyKey;
     const frustum = options?.frustum;
     const floorVisible = options?.floorVisible;
+    const cameraPosition = options?.cameraPosition;
     const selectedPerson = selected ? this.people.get(selected) : undefined;
     const hoverPerson = hover ? this.people.get(hover) : undefined;
     const activeSiblings = this.scratchActiveSiblings;
@@ -541,15 +734,7 @@ export class Crew {
         }
       }
 
-      // Gentle scale-in reveal when a streamed GLTF body arrives.
-      if (p.body && p.reveal < 1) {
-        p.reveal = reduce ? 1 : Math.min(1, p.reveal + dt * 4.5);
-        const eased = 1 - (1 - p.reveal) ** 3;
-        p.body.pivot.scale.setScalar(p.baseScale * (0.84 + 0.16 * eased));
-        if (p.reveal < 1) moving = true;
-      }
-
-      // Gate CPU bone skinning for agents outside the active camera frustum.
+      // Gate CPU bone skinning & procedural animation outside the active frustum.
       if (frustum && !p.path) {
         this.scratchSphere.center.set(pos.x, posY + 1.2, pos.z);
         if (!frustum.intersectsSphere(this.scratchSphere)) continue;
@@ -559,9 +744,43 @@ export class Crew {
       p.badge.visible =
         !!s.lead || ["cursor", "dsh", "pi", "hermes"].includes(s.engine ?? "");
       p.badge.position.y = beat;
-      p.body?.animate(action, t, p.phase, dt);
-      if (p.body) p.body.pivot.position.y += beat;
-      p.fallback.rotation.z = Math.sin(t * 2) * 0.043;
+
+      if (p.figurePivot && p.figureInstance) {
+        this.scratchPoseTarget.pivot = p.figurePivot;
+        this.scratchPoseTarget.bounds = p.figureInstance.bounds;
+        this.scratchPoseInput.action = action;
+        this.scratchPoseInput.time = t;
+        this.scratchPoseInput.dt = dt;
+        this.scratchPoseInput.walkPhase = p.phase;
+        this.scratchPoseInput.reduce = reduce;
+        this.scratchPoseInput.cameraYaw = cameraPosition
+          ? Math.atan2(cameraPosition.x - pos.x, cameraPosition.z - pos.z)
+          : undefined;
+        this.scratchPoseInput.groupYaw = group.rotation.y;
+        this.scratchPoseInput.beat = beat;
+        applyProceduralPose(
+          this.scratchPoseTarget,
+          p.poseState,
+          this.scratchPoseInput,
+        );
+        if (p.reveal < 1) {
+          p.reveal = reduce ? 1 : Math.min(1, p.reveal + dt * 4.5);
+          const eased = 1 - (1 - p.reveal) ** 3;
+          p.figurePivot.scale.multiplyScalar(0.84 + 0.16 * eased);
+          if (p.reveal < 1) moving = true;
+        }
+      } else {
+        // Gentle scale-in reveal when a streamed Office Bot GLTF body arrives.
+        if (p.body && p.reveal < 1) {
+          p.reveal = reduce ? 1 : Math.min(1, p.reveal + dt * 4.5);
+          const eased = 1 - (1 - p.reveal) ** 3;
+          p.body.pivot.scale.setScalar(p.baseScale * (0.84 + 0.16 * eased));
+          if (p.reveal < 1) moving = true;
+        }
+        p.body?.animate(action, t, p.phase, dt);
+        if (p.body) p.body.pivot.position.y += beat;
+      }
+      p.fallback.rotation.z = reduce ? 0 : Math.sin(t * 2) * 0.043;
       desk.lamp.scale.setScalar(
         s.state === "needs_you"
           ? 1.32 + Math.sin(t * 4) * 0.38
@@ -575,8 +794,10 @@ export class Crew {
 
   dispose() {
     this.closed = true;
-    for (const p of this.people.values())
-      if (p.body) disposeTree(p.body.pivot, true);
+    for (const p of this.people.values()) {
+      this.clearPersonFigure(p);
+      this.clearPersonBody(p);
+    }
     this.people.clear();
   }
 }

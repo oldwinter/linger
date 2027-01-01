@@ -799,6 +799,12 @@ export const commandExamples: Record<string, string[]> = {
   gallery_restore: ["doc_ver_example_1"],
   gallery_restore_all: [],
   gallery_clear: ["--origin", "generated", "--rationale", "Declutter drafts"],
+  library_docs_search: ["quarterly budget", "--limit", "10"],
+  library_storage_summary: [],
+  library_trash_list: ["--limit", "10"],
+  library_trash_move: ["document_one"],
+  library_trash_restore: ["document_one"],
+  library_trash_purge: ["--all", "--rationale", "Reclaim storage space"],
   meetings_memo_get: ["capture_one"],
   meetings_memo_set: ["capture_one", "--content", "Private follow-up notes"],
   meetings_transcript_get: ["capture_one"],
@@ -819,6 +825,41 @@ export const commandExamples: Record<string, string[]> = {
   ],
   meetings_speaker_delete: ["capture_one", "speaker_0"],
   meetings_hide: ["capture_one", "--rationale", "Accidental test recording"],
+  meetings_preferences_get: [],
+  meetings_preferences_set: [
+    "--default-template",
+    "decisions_actions",
+    "--default-length",
+    "concise",
+  ],
+  meetings_templates_list: [],
+  meetings_templates_create: [
+    "--slug",
+    "weekly_standup",
+    "--name-en",
+    "Weekly Standup",
+    "--default-length",
+    "concise",
+  ],
+  meetings_templates_update: [
+    "mstpl_example_1",
+    "--name-en",
+    "Updated Weekly Standup",
+  ],
+  meetings_templates_delete: [
+    "mstpl_example_1",
+    "--rationale",
+    "Retired quarterly format",
+  ],
+  meetings_templates_favorite: ["one_on_one", "--favorite"],
+  meetings_series_defaults_set: [
+    "cal_weekly_eng",
+    "--template",
+    "decisions_actions",
+    "--length",
+    "concise",
+  ],
+  meetings_series_defaults_delete: ["cal_weekly_eng"],
   ...briefingCommandExamples,
 };
 
@@ -1945,6 +1986,335 @@ export async function optionalAgentDomainMockResponse(
       expires_at: "2026-12-14T10:15:00Z",
       action_code: "meetings.hide",
       action_summary: "Hide meeting capture_one from your Meetings view",
+    });
+  }
+  if (endpoint === "/api/agent/v1/meetings/preferences") {
+    if (request.method === "GET") {
+      return Response.json({
+        auto_summarize_meetings: true,
+        default_template_id: "auto",
+        default_length_mode: "standard",
+        auto_format_preference: {
+          instructions: "Highlight decisions first.",
+          variables: ["meeting_title"],
+        },
+        allowed_template_variables: [
+          "meeting_title",
+          "meeting_date",
+          "attendees",
+          "duration",
+          "length_mode",
+          "output_language",
+          "memo_outline",
+        ],
+        updated_at: "2026-12-14T10:00:00Z",
+        state_version: "mpref1:0123456789abcdef",
+      });
+    }
+    const body = (await request.json()) as {
+      auto_summarize_meetings?: boolean;
+      default_template_id?: string;
+      default_length_mode?: string;
+    };
+    return Response.json({
+      auto_summarize_meetings: body.auto_summarize_meetings ?? true,
+      default_template_id: body.default_template_id ?? "decisions_actions",
+      default_length_mode: body.default_length_mode ?? "concise",
+      auto_format_preference: {
+        instructions: "",
+        variables: [],
+      },
+      allowed_template_variables: [
+        "meeting_title",
+        "meeting_date",
+        "attendees",
+        "duration",
+        "length_mode",
+        "output_language",
+        "memo_outline",
+      ],
+      updated_at: "2026-12-14T10:05:00Z",
+      state_version: "mpref1:fedcba9876543210",
+    });
+  }
+  if (endpoint === "/api/agent/v1/meetings/templates") {
+    const sampleTemplate = {
+      id: "mstpl_example_1",
+      slug: "weekly_standup",
+      is_builtin: false,
+      is_favorite: false,
+      name: { en: "Weekly Standup", zh_cn: "" },
+      description: { en: "Team sync summary.", zh_cn: "" },
+      sections: [
+        { key: "decisions", heading_en: "Decisions", guidance: "Key calls" },
+      ],
+      prompt_instructions: "",
+      allowed_variables: ["meeting_title"],
+      default_length_mode: "concise",
+      created_at: "2026-12-14T10:00:00Z",
+      updated_at: "2026-12-14T10:00:00Z",
+      state_version: "mtpl1:mstpl_example_1:0123456789abcdef",
+    };
+    if (request.method === "GET") {
+      return Response.json({
+        items: [
+          {
+            id: "auto",
+            slug: "auto",
+            is_builtin: true,
+            is_favorite: false,
+            name: { en: "Auto", zh_cn: "\u81ea\u52a8" },
+            description: {
+              en: "Automatically selects structure.",
+              zh_cn: "\u81ea\u52a8\u9009\u62e9\u7ed3\u6784\u3002",
+            },
+            sections: [],
+            prompt_instructions: "",
+            allowed_variables: ["meeting_title"],
+            default_length_mode: "standard",
+            state_version: "mtpl1:auto:0123456789abcdef",
+          },
+          sampleTemplate,
+        ],
+        series_defaults: [
+          {
+            calendar_series_id: "cal_weekly_eng",
+            template_id: "decisions_actions",
+            length_mode: "concise",
+            updated_at: "2026-12-14T10:00:00Z",
+            state_version: "mser1:0123456789ab:0123456789abcdef",
+          },
+        ],
+        allowed_template_variables: [
+          "meeting_title",
+          "meeting_date",
+          "attendees",
+          "duration",
+          "length_mode",
+          "output_language",
+          "memo_outline",
+        ],
+        state_version: "mtpls1:0123456789abcdef",
+      });
+    }
+    return Response.json(sampleTemplate, { status: 201 });
+  }
+  if (
+    endpoint.startsWith("/api/agent/v1/meetings/templates/") &&
+    endpoint.endsWith("/favorite")
+  ) {
+    const templateId = decodeURIComponent(
+      endpoint.slice(
+        "/api/agent/v1/meetings/templates/".length,
+        endpoint.length - "/favorite".length,
+      ),
+    );
+    const body = (await request.json()) as { is_favorite: boolean };
+    return Response.json({
+      id: templateId,
+      slug: templateId,
+      is_builtin: templateId === "one_on_one",
+      is_favorite: body.is_favorite,
+      name: { en: "1:1", zh_cn: "\u4e00\u5bf9\u4e00" },
+      description: {
+        en: "One-on-one sync.",
+        zh_cn: "\u4e00\u5bf9\u4e00\u6c9f\u901a\u3002",
+      },
+      sections: [],
+      prompt_instructions: "",
+      allowed_variables: ["meeting_title"],
+      default_length_mode: "standard",
+      state_version: `mtpl1:${templateId}:fedcba9876543210`,
+    });
+  }
+  if (endpoint.startsWith("/api/agent/v1/meetings/templates/")) {
+    const templateId = decodeURIComponent(
+      endpoint.slice("/api/agent/v1/meetings/templates/".length),
+    );
+    if (request.method === "DELETE") {
+      return Response.json({
+        status: "pending_confirmation",
+        approval_request_id: "dec_mtg_tpl_del_1",
+        room_id: "room_one",
+        message_id: "msg_mtg_tpl_del_1",
+        expires_at: "2026-12-14T10:15:00Z",
+        action_code: "meetings.templates.delete",
+        action_summary: `Permanently delete custom meeting summary template ${templateId}`,
+      });
+    }
+    return Response.json({
+      id: templateId,
+      slug: "weekly_standup",
+      is_builtin: false,
+      is_favorite: false,
+      name: { en: "Updated Weekly Standup", zh_cn: "" },
+      description: { en: "Team sync summary.", zh_cn: "" },
+      sections: [],
+      prompt_instructions: "",
+      allowed_variables: ["meeting_title"],
+      default_length_mode: "concise",
+      created_at: "2026-12-14T10:00:00Z",
+      updated_at: "2026-12-14T10:05:00Z",
+      state_version: `mtpl1:${templateId}:fedcba9876543210`,
+    });
+  }
+  if (endpoint.startsWith("/api/agent/v1/meetings/series-defaults/")) {
+    const seriesId = decodeURIComponent(
+      endpoint.slice("/api/agent/v1/meetings/series-defaults/".length),
+    );
+    if (request.method === "DELETE") {
+      return Response.json({
+        calendar_series_id: seriesId,
+        deleted: true,
+      });
+    }
+    const body = (await request.json()) as {
+      template_id: string;
+      length_mode?: string;
+    };
+    return Response.json({
+      calendar_series_id: seriesId,
+      template_id: body.template_id,
+      length_mode: body.length_mode ?? "concise",
+      updated_at: "2026-12-14T10:05:00Z",
+      state_version: "mser1:0123456789ab:fedcba9876543210",
+    });
+  }
+  if (endpoint === "/api/agent/v1/library/documents/search") {
+    return Response.json({
+      items: [
+        {
+          id: "document_one",
+          title: "Quarterly Budget Plan",
+          format: "blocknote",
+          representation_format: "markdown",
+          size_bytes: 4096,
+          updated_at: "2026-12-30T10:00:00Z",
+          owner: { id: "actor_human_1", kind: "human", display_name: "Alice" },
+          creator: {
+            id: "actor_human_1",
+            kind: "human",
+            display_name: "Alice",
+          },
+          from: [
+            {
+              binding_kind: "room",
+              context_id: "room_one",
+              label: "Finance",
+            },
+          ],
+          capabilities: {
+            read: true,
+            write: true,
+            manage: true,
+            delete: true,
+            can_restore: true,
+            duplicate: true,
+            export: true,
+            comment: true,
+            use_as_context: true,
+          },
+          search_match: {
+            body_index_status: "ready",
+            body_snippet: "...quarterly budget forecast...",
+          },
+        },
+      ],
+      has_more: false,
+    });
+  }
+  if (endpoint === "/api/agent/v1/library/storage/summary") {
+    return Response.json({
+      active_documents_count: 12,
+      active_logical_bytes: 204800,
+      active_unique_bytes: 163840,
+      owned: {
+        documents_count: 10,
+        logical_bytes: 184320,
+        unique_bytes: 147456,
+      },
+      shared: {
+        documents_count: 2,
+        logical_bytes: 20480,
+        unique_bytes: 16384,
+      },
+      trash_documents_count: 2,
+      trash_reclaimable_bytes: 12288,
+      trash_logical_bytes: 16384,
+      trash_snapshot_token:
+        "trash_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      top_large_documents: [
+        {
+          id: "document_one",
+          title: "Quarterly Budget Plan",
+          format: "blocknote",
+          representation_format: "markdown",
+          size_bytes: 40960,
+          updated_at: "2026-12-30T10:00:00Z",
+          owner: { id: "actor_human_1", kind: "human", display_name: "Alice" },
+          scope: "owned",
+          capabilities: { delete: true, can_restore: true },
+        },
+      ],
+      by_owner: [
+        {
+          owner: { id: "actor_human_1", kind: "human", display_name: "Alice" },
+          scope: "owned",
+          documents_count: 10,
+          logical_bytes: 184320,
+          unique_bytes: 147456,
+        },
+      ],
+    });
+  }
+  if (endpoint === "/api/agent/v1/library/trash") {
+    return Response.json({
+      items: [
+        {
+          id: "document_one",
+          title: "Old Draft",
+          format: "blocknote",
+          representation_format: "markdown",
+          owner: { id: "actor_human_1", kind: "human", display_name: "Alice" },
+          size_bytes: 8192,
+          trashed_at: "2026-12-30T09:00:00Z",
+        },
+      ],
+      total_count: 1,
+      reclaimable_bytes: 8192,
+      logical_bytes: 8192,
+      snapshot_token:
+        "trash_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      has_more: false,
+    });
+  }
+  if (endpoint === "/api/agent/v1/library/trash/move") {
+    return Response.json({
+      succeeded: ["document_one"],
+      already_trashed: [],
+      failed: [],
+      state_version:
+        "ltrashv1:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    });
+  }
+  if (endpoint === "/api/agent/v1/library/trash/restore") {
+    return Response.json({
+      document_id: "document_one",
+      restored: true,
+      state_version:
+        "ltrashv1:abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
+    });
+  }
+  if (endpoint === "/api/agent/v1/library/trash/purge") {
+    return Response.json({
+      status: "pending_confirmation",
+      approval_request_id: "dec_docs_trash_purge_1",
+      room_id: "room_one",
+      message_id: "msg_docs_trash_purge_1",
+      expires_at: "2026-12-30T10:15:00Z",
+      action_code: "docs.trash.purge",
+      action_summary:
+        "Permanently purge 1 eligible Document(s) from all Library Trash Documents",
     });
   }
   const sawMock = await studioAlchemyWidgetsMockResponse(endpoint, request);

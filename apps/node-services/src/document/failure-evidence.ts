@@ -1,19 +1,15 @@
-import {
-  chmodSync,
-  closeSync,
-  constants,
-  fchmodSync,
-  fstatSync,
-  mkdirSync,
-  openSync,
-  readdirSync,
-  statSync,
-  unlinkSync,
-  writeFileSync,
-} from "node:fs";
+import { lstatSync, readdirSync, unlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import type { components } from "@linger/wire-contracts/node-services-internal/types";
+import {
+  ensureConfinedParentDirSync,
+  hardenConfinedDirModeSync,
+  pinParentDirSync,
+  resolveConfinedFileUnderRootSync,
+  verifyParentConfinementSync,
+  writeConfinedFileAtomicSync,
+} from "../confined-file-io.js";
 import { documentLogger } from "./log.js";
 
 export type DocumentDurabilityFailureCode =
@@ -45,12 +41,17 @@ export class DocumentFailureEvidenceStore {
   readonly #initializationError?: string;
 
   constructor(input: { directory?: string; runtimeInstanceId: string }) {
-    this.#directory =
-      input.directory ?? join(tmpdir(), "document-runtime-failure-evidence");
+    this.#directory = resolve(
+      input.directory ?? join(tmpdir(), "document-runtime-failure-evidence"),
+    );
     this.#runtimeInstanceId = input.runtimeInstanceId;
     try {
-      mkdirSync(this.#directory, { recursive: true, mode: 0o700 });
-      chmodSync(this.#directory, 0o700);
+      const pinned = ensureConfinedParentDirSync(
+        this.#directory,
+        "Evidence",
+        0o700,
+      );
+      hardenConfinedDirModeSync(pinned, 0o700, "Evidence");
     } catch (error) {
       this.#initializationError = errorMessage(error);
       documentLogger().log(
@@ -74,69 +75,105 @@ export class DocumentFailureEvidenceStore {
       persisted_seq: evidence.head.persisted_seq,
       runtime_instance_id: this.#runtimeInstanceId,
     };
-    let descriptor: number | undefined;
     try {
       if (this.#initializationError !== undefined)
         throw new Error(this.#initializationError);
+      const pinnedDir = pinParentDirSync(this.#directory, "Evidence");
       // Windows chmod does not enforce POSIX group/other bits, so mode is not
       // an ACL privacy check there.
       if (
         process.platform !== "win32" &&
-        (statSync(this.#directory).mode & 0o077) !== 0
+        (lstatSync(pinnedDir.canonicalPath).mode & 0o077) !== 0
       )
         throw new Error("Evidence directory is not private");
-      const path = join(
+      verifyParentConfinementSync(this.#directory, pinnedDir, "Evidence");
+      const filePath = join(
         this.#directory,
         `${evidence.document_id}-${evidence.failure_at.replaceAll(":", "-")}.json`,
       );
+      resolveConfinedFileUnderRootSync(filePath, pinnedDir, "Evidence");
       const bytes = Buffer.from(
         JSON.stringify({
           ...evidence,
           runtime_instance_id: this.#runtimeInstanceId,
         }),
       );
-      const files = readdirSync(this.#directory, { withFileTypes: true })
-        .filter((entry) => entry.isFile())
-        .map((entry) => {
-          const filePath = join(this.#directory, entry.name);
-          const stat = statSync(filePath);
-          return { path: filePath, bytes: stat.size, modified: stat.mtimeMs };
-        })
-        .sort(
-          (left, right) =>
-            left.modified - right.modified ||
-            left.path.localeCompare(right.path),
-        );
+      const files: Array<{
+        readonly path: string;
+        readonly bytes: number;
+        readonly modified: number;
+        readonly dev: bigint;
+        readonly ino: bigint;
+      }> = [];
+      for (const entry of readdirSync(this.#directory, {
+        withFileTypes: true,
+      })) {
+        if (!entry.isFile()) continue;
+        const entryPath = join(this.#directory, entry.name);
+        let entryStat;
+        try {
+          entryStat = lstatSync(entryPath, { bigint: true });
+        } catch {
+          continue;
+        }
+        if (
+          entryStat.isSymbolicLink() ||
+          !entryStat.isFile() ||
+          entryStat.nlink !== 1n
+        ) {
+          continue;
+        }
+        files.push({
+          path: entryPath,
+          bytes: Number(entryStat.size),
+          modified: Number(entryStat.mtimeMs),
+          dev: entryStat.dev,
+          ino: entryStat.ino,
+        });
+      }
+      files.sort(
+        (left, right) =>
+          left.modified - right.modified || left.path.localeCompare(right.path),
+      );
       let total =
         bytes.byteLength +
         files.reduce(
-          (size, file) => size + (file.path === path ? 0 : file.bytes),
+          (size, file) => size + (file.path === filePath ? 0 : file.bytes),
           0,
         );
       for (const file of files) {
         if (total <= maxDirectoryBytes) break;
-        if (file.path === path) continue;
+        if (file.path === filePath) continue;
+        verifyParentConfinementSync(this.#directory, pinnedDir, "Evidence");
+        let currentStat;
+        try {
+          currentStat = lstatSync(file.path, { bigint: true });
+        } catch {
+          continue;
+        }
+        if (
+          currentStat.isSymbolicLink() ||
+          !currentStat.isFile() ||
+          currentStat.nlink !== 1n ||
+          currentStat.dev !== file.dev ||
+          currentStat.ino !== file.ino
+        ) {
+          continue;
+        }
+        verifyParentConfinementSync(this.#directory, pinnedDir, "Evidence");
         unlinkSync(file.path);
         total -= file.bytes;
       }
-      // Never follow a link or expose bytes through a previously permissive file.
       if (total > maxDirectoryBytes)
         throw new Error("Evidence exceeds the directory budget");
-      descriptor = openSync(
-        path,
-        constants.O_WRONLY |
-          constants.O_CREAT |
-          constants.O_TRUNC |
-          constants.O_NOFOLLOW,
-        0o600,
-      );
-      fchmodSync(descriptor, 0o600);
-      if (!fstatSync(descriptor).isFile())
-        throw new Error("Evidence target is not a file");
-      writeFileSync(descriptor, bytes);
+      writeConfinedFileAtomicSync(filePath, bytes, {
+        label: "Evidence",
+        fileMode: 0o600,
+        pinnedParent: pinnedDir,
+      });
       documentLogger().log("info", EVIDENCE_EVENT, {
         ...metadata,
-        evidence_path: path,
+        evidence_path: filePath,
       });
     } catch (error) {
       // Capturing diagnostic evidence must never retain a failed resident queue.
@@ -144,17 +181,6 @@ export class DocumentFailureEvidenceStore {
         ...metadata,
         write_error: errorMessage(error),
       });
-    } finally {
-      if (descriptor !== undefined) {
-        try {
-          closeSync(descriptor);
-        } catch (error) {
-          documentLogger().log("error", EVIDENCE_EVENT, {
-            ...metadata,
-            write_error: errorMessage(error),
-          });
-        }
-      }
     }
   }
 }

@@ -15,6 +15,7 @@ import {
   surface,
 } from "./geometry";
 import { clearSharedModelCache, Models, sharedModelCacheSize } from "./models";
+import { disposeFigureCache } from "./pocket/figure-model";
 import { clearRigCache, rig } from "./pose";
 import { Screens } from "./screens";
 import { buildTower, elevation } from "./tower-builder";
@@ -98,6 +99,7 @@ describe("Stage lifecycle with real geometry and a recording renderer", () => {
   });
   afterEach(() => {
     clearSharedModelCache();
+    disposeFigureCache();
     clearSurfaceCache();
     clearRigCache();
     vi.restoreAllMocks();
@@ -1305,5 +1307,255 @@ describe("Stage lifecycle with real geometry and a recording renderer", () => {
         screens.dispose();
       }
     }
+  });
+
+  it("switches Office Bots <-> Music Minis (81) and swaps figures with 0 full tower rebuilds", async () => {
+    const botModel = { pivot: new T.Group(), animate: vi.fn(), stride: 1 };
+    vi.spyOn(Models.prototype, "instance").mockResolvedValue(botModel);
+    const loadSpy = vi
+      .spyOn(GLTFLoader.prototype, "loadAsync")
+      .mockImplementation(async (url) => {
+        const id = /(?:band|beat|note)_\d\d/.exec(url)?.[0] ?? "band_01";
+        const mesh = new T.Mesh(
+          new T.BoxGeometry(0.6, 1.6, 0.5),
+          new T.MeshStandardMaterial(),
+        );
+        mesh.name = id;
+        return { scene: new T.Group().add(mesh) } as GLTF;
+      });
+
+    const makePlan = (figure: string) =>
+      plan(
+        {
+          people: [
+            {
+              id: "a",
+              name: "Ada",
+              outfit: "codex",
+              avatarKey: `figure:${figure}:C5AFDC`,
+              figure,
+            },
+          ],
+          home: "Studio",
+          rooms: [{ id: "r0", title: "Lab", state: "working", members: ["a"] }],
+          signals: [{ actor: "a", room: "r0", state: "working", task: "t1" }],
+        },
+        "auto",
+      );
+
+    const first = makePlan("band_01");
+    const swapped = makePlan("beat_12");
+    const controller = new AgentTowerStageController(host, events);
+    try {
+      controller.updateScene({
+        ...scene,
+        plan: first,
+        characterMode: "bots",
+        reduce: true,
+      });
+      vi.advanceTimersByTime(32);
+      await Promise.resolve();
+      expect(controller.rebuilds).toBe(1);
+      expect(loadSpy).not.toHaveBeenCalled();
+
+      // Toggle to Music Minis (81) -> 0 full tower rebuilds, loads band_01 via FigureCache.
+      controller.updateScene({
+        ...scene,
+        plan: first,
+        characterMode: "minis",
+        reduce: true,
+      });
+      vi.advanceTimersByTime(32);
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(controller.rebuilds).toBe(1);
+      expect(loadSpy).toHaveBeenCalledTimes(1);
+      expect(controller.getTelemetry().characterMode).toBe("minis");
+
+      // Swap agent figure band_01 -> beat_12 -> still 0 full tower rebuilds!
+      controller.updateScene({
+        ...scene,
+        plan: swapped,
+        characterMode: "minis",
+        reduce: true,
+      });
+      vi.advanceTimersByTime(32);
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(controller.rebuilds).toBe(1);
+      expect(loadSpy).toHaveBeenCalledTimes(2);
+      expect(controller.getTelemetry().figureCache?.cached).toBe(2);
+
+      // Toggle back to Office Bots -> still 0 full tower rebuilds!
+      controller.updateScene({
+        ...scene,
+        plan: swapped,
+        characterMode: "bots",
+        reduce: true,
+      });
+      vi.advanceTimersByTime(32);
+      expect(controller.rebuilds).toBe(1);
+      expect(controller.getTelemetry().characterMode).toBe("bots");
+    } finally {
+      controller.dispose();
+    }
+  });
+
+  it("mounts <= 12 live 3D desk figurines on focused floor in Bots mode, 0 in overview, and 0 in Minis mode", async () => {
+    vi.spyOn(Models.prototype, "instance").mockResolvedValue(undefined);
+    vi.spyOn(GLTFLoader.prototype, "loadAsync").mockImplementation(
+      async (url) => {
+        const id = /(?:band|beat|note)_\d\d/.exec(url)?.[0] ?? "band_01";
+        const mesh = new T.Mesh(
+          new T.BoxGeometry(0.6, 1.6, 0.5),
+          new T.MeshStandardMaterial(),
+        );
+        mesh.name = id;
+        return { scene: new T.Group().add(mesh) } as GLTF;
+      },
+    );
+
+    const people = Array.from({ length: 15 }, (_, idx) => {
+      const fig = `band_${String((idx % 27) + 1).padStart(2, "0")}`;
+      return {
+        id: `a${idx}`,
+        name: `Agent ${idx}`,
+        outfit: "codex" as const,
+        avatarKey: `figure:${fig}:C5AFDC`,
+        figure: fig,
+      };
+    });
+    const office = plan(
+      {
+        people,
+        home: "Studio",
+        rooms: [
+          {
+            id: "r0",
+            title: "Main Lab",
+            state: "working",
+            members: people.map((p) => p.id),
+          },
+        ],
+        signals: [],
+      },
+      "auto",
+    );
+    const targetFloor = office.suites[0]!.floor;
+
+    const controller = new AgentTowerStageController(host, events);
+    try {
+      // Overview -> 0 desk figurines.
+      controller.updateScene({
+        ...scene,
+        plan: office,
+        focus: overview,
+        characterMode: "bots",
+        reduce: true,
+      });
+      vi.advanceTimersByTime(32);
+      expect(controller.getTelemetry().floorDeskFigurines).toBe(0);
+
+      // Focus floor in Office Bots mode -> capped at 12 visible desk figurines.
+      controller.updateScene({
+        ...scene,
+        plan: office,
+        focus: { floor: targetFloor, room: "r0" },
+        characterMode: "bots",
+        reduce: true,
+      });
+      vi.advanceTimersByTime(32);
+      expect(controller.getTelemetry().floorDeskFigurines).toBe(12);
+
+      // Switch to Music Minis mode on the same focused floor -> 0 duplicate desk figurines!
+      controller.updateScene({
+        ...scene,
+        plan: office,
+        focus: { floor: targetFloor, room: "r0" },
+        characterMode: "minis",
+        reduce: true,
+      });
+      vi.advanceTimersByTime(32);
+      expect(controller.getTelemetry().floorDeskFigurines).toBe(0);
+    } finally {
+      controller.dispose();
+    }
+  });
+
+  it("retains 0/8 WebGLRenderers across 8 mount/unmount cycles spanning Bots, Minis, and Gallery suspend", async () => {
+    vi.spyOn(Models.prototype, "instance").mockResolvedValue(undefined);
+    const activeListeners: number[] = [];
+    vi.spyOn(GLTFLoader.prototype, "loadAsync").mockImplementation(
+      async (url) => {
+        const id = /(?:band|beat|note)_\d\d/.exec(url)?.[0] ?? "band_01";
+        const geo = new T.BoxGeometry(0.6, 1.6, 0.5);
+        const mat = new T.MeshStandardMaterial();
+        const idx = activeListeners.length;
+        activeListeners.push(2);
+        const onDispose = () => {
+          activeListeners[idx] = (activeListeners[idx] ?? 0) - 1;
+        };
+        geo.addEventListener("dispose", onDispose);
+        mat.addEventListener("dispose", onDispose);
+        const mesh = new T.Mesh(geo, mat);
+        mesh.name = id;
+        return { scene: new T.Group().add(mesh) } as GLTF;
+      },
+    );
+
+    const office = plan(
+      {
+        people: [
+          {
+            id: "a",
+            name: "Ada",
+            outfit: "codex",
+            avatarKey: "figure:band_01:C5AFDC",
+            figure: "band_01",
+          },
+          {
+            id: "b",
+            name: "Bram",
+            outfit: "claude",
+            avatarKey: "figure:beat_12:DA785A",
+            figure: "beat_12",
+          },
+        ],
+        home: "Studio",
+        rooms: [
+          { id: "r0", title: "Lab", state: "working", members: ["a", "b"] },
+        ],
+        signals: [],
+      },
+      "auto",
+    );
+
+    for (let cycle = 0; cycle < 8; cycle++) {
+      const controller = new AgentTowerStageController(host, events);
+      controller.updateScene({
+        ...scene,
+        plan: office,
+        characterMode: cycle % 2 === 0 ? "minis" : "bots",
+        focus: { floor: office.suites[0]!.floor, room: "r0" },
+        reduce: true,
+      });
+      vi.advanceTimersByTime(32);
+      await Promise.resolve();
+      await Promise.resolve();
+      // Simulate opening & closing the 1-click 81 Gallery overlay.
+      controller.updateScene({
+        ...scene,
+        plan: office,
+        characterMode: cycle % 2 === 0 ? "minis" : "bots",
+        focus: { floor: office.suites[0]!.floor, room: "r0" },
+        pocket: { suspended: true },
+        reduce: true,
+      });
+      vi.advanceTimersByTime(32);
+      controller.dispose();
+    }
+
+    expect(activeListeners.length).toBeGreaterThanOrEqual(16);
+    expect(activeListeners.every((count) => count === 0)).toBe(true);
   });
 });

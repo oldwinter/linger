@@ -3,6 +3,7 @@ package provider
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 )
 
 // WorktreeBinding identifies an isolated Git worktree allocated for a native
@@ -27,6 +28,23 @@ func (spec OperationSpec) ContextWorkspaceDir() string {
 }
 
 func appendContextWorkspaceReadOnlyPaths(readOnlyPaths []string, spec OperationSpec, readOnlySweep bool) []string {
+	return appendContextWorkspaceReadOnlyPathsForOS(readOnlyPaths, runtime.GOOS, spec, readOnlySweep)
+}
+
+// appendContextWorkspaceReadOnlyPathsForOS appends workspace and TeamHub CLI
+// read-only entries for goos.
+//
+//   - readOnlySweep=true (all platforms): seals WorkingDirectory, distinct
+//     ContextWorkspaceDir, and an existing <contextWorkspace>/.teamhub/cli.
+//   - readOnlySweep=false on darwin (Seatbelt) and windows (NTFS DACL): seals
+//     <contextWorkspace>/.teamhub/cli while preserving writable sibling access
+//     inside <contextWorkspace>.
+//   - readOnlySweep=false on linux (Landlock): omits <contextWorkspace>/.teamhub/cli
+//     because Landlock's addAllowedTree omits every strict ancestor of any
+//     excluded ReadOnlyPaths entry, which strips writeDir | readDir from
+//     <contextWorkspace> (and WorkingDirectory when equal) and
+//     <contextWorkspace>/.teamhub.
+func appendContextWorkspaceReadOnlyPathsForOS(readOnlyPaths []string, goos string, spec OperationSpec, readOnlySweep bool) []string {
 	contextWorkspace := spec.ContextWorkspaceDir()
 	if spec.WorkingDirectory != "" && filepath.IsAbs(spec.WorkingDirectory) && readOnlySweep {
 		readOnlyPaths = append(readOnlyPaths, spec.WorkingDirectory)
@@ -35,9 +53,11 @@ func appendContextWorkspaceReadOnlyPaths(readOnlyPaths []string, spec OperationS
 		if readOnlySweep && contextWorkspace != spec.WorkingDirectory {
 			readOnlyPaths = append(readOnlyPaths, contextWorkspace)
 		}
-		teamhubCLIDir := filepath.Join(contextWorkspace, ".teamhub", "cli")
-		if _, err := os.Lstat(teamhubCLIDir); err == nil {
-			readOnlyPaths = append(readOnlyPaths, teamhubCLIDir)
+		if readOnlySweep || goos != "linux" {
+			teamhubCLIDir := filepath.Join(contextWorkspace, ".teamhub", "cli")
+			if _, err := os.Lstat(teamhubCLIDir); err == nil {
+				readOnlyPaths = append(readOnlyPaths, teamhubCLIDir)
+			}
 		}
 	}
 	return readOnlyPaths

@@ -27,62 +27,69 @@ export interface LocalModelMetricsMessageContext {
   readonly roomCreatedAt?: string;
 }
 
-/**
- * Returns the on-demand single-request metrics target for an Agent reply
- * message ONLY when the author is an owned Agent running a managed local
- * library Pi model and the message is a completed conversation reply. Strictly
- * excludes human messages, cloud models, BYOK, interim progress (`continues`)
- * messages, system/card messages, and verified server-seeded Agent opening
- * welcome messages (which have no local model run).
- */
-export function resolveLocalModelMetricsTarget({
-  agents,
-  computers,
-  currentActorId,
-  directPeerId,
-  hasEarlierMessages,
-  isEarliestInRoom,
-  message,
-  nextMessage,
-  roomCreatedAt,
-}: {
+interface LocalModelMetricsDirectory {
   agents: readonly TeamHubTenantAgent[] | undefined;
   computers?: readonly TeamHubLocalComputerPage["items"][number][];
   currentActorId: string | undefined;
-  directPeerId?: string;
-  hasEarlierMessages?: boolean;
-  isEarliestInRoom?: boolean;
-  message: TeamHubMessage;
-  nextMessage?: TeamHubMessage;
-  roomCreatedAt?: string;
-}): LocalModelMetricsTarget | undefined {
-  if (!currentActorId || !agents?.length) return undefined;
-  if (message.author.kind !== "agent") return undefined;
-  if (message.author.id === currentActorId) return undefined;
-  if (
-    message.message_kind !== "conversation" ||
-    message.continues === true ||
-    message.card !== undefined ||
-    Boolean(message.card_title) ||
-    Boolean(message.card_context_message_id)
-  ) {
-    return undefined;
-  }
-  if (
-    isServerSeededAgentOpeningGreeting(message, {
-      directPeerId,
-      hasEarlierMessages,
-      isEarliestInRoom,
-      next: nextMessage,
-      roomCreatedAt,
-    })
-  ) {
-    return undefined;
+}
+
+export function resolveLocalModelMetricsTarget(
+  input: LocalModelMetricsDirectory &
+    LocalModelMetricsMessageContext & { message: TeamHubMessage },
+) {
+  if (!input.agents?.length) return undefined;
+  return createLocalModelMetricsResolver(input)(input.message, input);
+}
+
+/** Resolve each owned local Pi model once per directory and computer inventory. */
+export function createLocalModelMetricsResolver({
+  agents,
+  computers,
+  currentActorId,
+}: LocalModelMetricsDirectory) {
+  const targets = new Map<string, LocalModelMetricsTarget>();
+  if (currentActorId) {
+    for (const agent of agents ?? []) {
+      if (
+        agent.created_by.id !== currentActorId ||
+        agent.actor.id === currentActorId
+      )
+        continue;
+      const target = localModelTarget(agent, computers);
+      if (target) targets.set(agent.actor.id, target);
+    }
   }
 
-  const agent = agents.find((item) => item.actor.id === message.author.id);
-  if (!agent || agent.created_by.id !== currentActorId) return undefined;
+  return (
+    message: TeamHubMessage,
+    context: LocalModelMetricsMessageContext = {},
+  ) => {
+    const target = targets.get(message.author.id);
+    if (
+      !target ||
+      message.author.kind !== "agent" ||
+      message.message_kind !== "conversation" ||
+      message.continues === true ||
+      message.card !== undefined ||
+      message.card_title ||
+      message.card_context_message_id ||
+      isServerSeededAgentOpeningGreeting(message, {
+        directPeerId: context.directPeerId,
+        hasEarlierMessages: context.hasEarlierMessages,
+        isEarliestInRoom: context.isEarliestInRoom,
+        next: context.nextMessage,
+        roomCreatedAt: context.roomCreatedAt,
+      })
+    )
+      return undefined;
+    return target;
+  };
+}
 
+function localModelTarget(
+  agent: TeamHubTenantAgent,
+  computers: readonly TeamHubLocalComputerPage["items"][number][] | undefined,
+): LocalModelMetricsTarget | undefined {
   const placement = agent.runtime.placement;
   if (
     placement?.type !== "local" ||

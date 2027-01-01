@@ -17,6 +17,7 @@ import type { CompanionStatus } from "./companion-queries";
 import { CompanionRecoveryDialog } from "./companion-recovery-dialog";
 import { CompanionRemoteSection } from "./companion-remote-section";
 import { CompanionSyncSection } from "./companion-sync-section";
+import { CompanionSecretBlockedCard } from "./companion-ui";
 
 const TEST_MNEMONIC = Array.from(
   { length: 24 },
@@ -285,5 +286,116 @@ describe("Companion Console [null] resilience and same-frame double-click locks 
     fireEvent.click(unlockBtn);
     await waitFor(() => expect(unlockSpy).toHaveBeenCalledTimes(1));
     resolveUnlock({ vault_id: "vault_1" });
+  });
+
+  it("blocks unsafe/object public_url values, guards malformed garden fields, and keeps valid https gardens clickable (#3496)", () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+    const status = baseStatus({
+      gardens: [
+        null as never,
+        { slug: { nested: 1 } } as never,
+        {
+          bundle_sha256: { nested: 1 } as never,
+          custom_domain: "",
+          custom_domain_status: "none",
+          page_count: Number.NaN,
+          public_url: "data:text/html,<script>alert(1)</script>",
+          published_at: "2026-12-30T09:00:00Z",
+          slug: "unsafe-data-garden",
+          status: "published",
+          title: "Unsafe Data Garden",
+          updated_at: "2026-12-30T09:00:00Z",
+          verification_token: "",
+        },
+        {
+          bundle_sha256: "",
+          custom_domain: "",
+          custom_domain_status: "none",
+          page_count: 1,
+          public_url: { nested: 1 } as never,
+          published_at: "2026-12-30T09:00:00Z",
+          slug: "object-url-garden",
+          status: "published",
+          title: { nested: 2 } as never,
+          updated_at: "2026-12-30T09:00:00Z",
+          verification_token: "",
+        },
+        {
+          bundle_sha256: "c".repeat(64),
+          custom_domain: "",
+          custom_domain_status: "none",
+          page_count: 3,
+          public_url: "https://garden.lingerx.example/g/ok",
+          published_at: "2026-12-30T10:00:00Z",
+          slug: "safe-garden",
+          status: "published",
+          title: "Safe Garden",
+          updated_at: "2026-12-30T10:00:00Z",
+          verification_token: "",
+        },
+      ],
+    });
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    const { container } = render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <CompanionGardenSection expert status={status} tenantId={tenantId} />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    const anchors = [...container.querySelectorAll("a[href]")];
+    expect(anchors).toHaveLength(1);
+    expect(anchors[0]?.getAttribute("href")).toBe(
+      "https://garden.lingerx.example/g/ok",
+    );
+    expect(
+      screen.getAllByTestId("companion-garden-unsafe-url-notice"),
+    ).toHaveLength(2);
+    expect(screen.getAllByRole("button", { name: "Copy URL" })).toHaveLength(1);
+    expect(screen.getByText("object-url-garden")).toBeVisible();
+    expect(container.textContent).not.toContain("data:text/html");
+  });
+
+  it("renders CompanionSecretBlockedCard safely when findings contain null or non-string fields (#3496)", () => {
+    render(
+      <CompanionSecretBlockedCard
+        blocked={{
+          code: "GARDEN_SECRET_SCAN_BLOCKED",
+          findings: [
+            null as never,
+            {
+              column: Number.NaN,
+              file: { nested: 1 } as never,
+              line: -1,
+              masked_location: 777 as never,
+              rule: 999 as never,
+              severity: 888 as never,
+            },
+            {
+              column: 0,
+              file: "",
+              line: 0,
+              masked_location: { nested: 2 } as never,
+              rule: { nested: 3 } as never,
+              severity: null as never,
+            },
+          ],
+          message: "Blocked",
+        }}
+        summary="Secret scanner blocked publishing."
+        title="Publish blocked"
+      />,
+    );
+
+    expect(screen.getByText("Publish blocked")).toBeVisible();
+    expect(screen.getByText("777")).toBeVisible();
+    expect(screen.getByText(/888 \u00b7 999/)).toBeVisible();
+    expect(screen.getByText("redacted")).toBeVisible();
+    expect(screen.getByText(/high \u00b7 unknown_rule/)).toBeVisible();
   });
 });

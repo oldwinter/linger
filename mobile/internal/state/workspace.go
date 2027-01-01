@@ -30,8 +30,31 @@ func (s *AppStore) advanceWorkspaceLocked() {
 	}
 }
 
+// A cold launch may lose authorization before the first identity response.
+// Resolve the persisted owner before changing the profile or its active host.
+func (s *AppStore) attachmentScopeLocked() string {
+	if s.workspaceScope != "" || s.cfg == nil {
+		return s.workspaceScope
+	}
+	var h config.HostProfile
+	if s.identityHostID != "" {
+		h, _ = s.cfg.Host(s.identityHostID)
+	} else {
+		h, _ = s.cfg.ActiveHost()
+	}
+	return config.WorkspaceScope(h, h.AccountID, h.TenantID)
+}
+
 func (s *AppStore) resetWorkspaceLocked() {
+	s.switchWorkspaceLocked(s.attachmentScopeLocked(), "")
+}
+
+// Every rebind stops the old writers. Only a change of owner drops their files.
+func (s *AppStore) switchWorkspaceLocked(previous, next string) {
 	s.advanceWorkspaceLocked()
+	if previous != "" && previous != next {
+		_ = s.attachments.purge(previous)
+	}
 	if s.workspaceScope != "" {
 		s.statusMessage = ""
 		if s.workspaceDrafts == nil {
@@ -229,6 +252,7 @@ func (s *AppStore) bindWorkspaceSession(
 		s.mu.Unlock()
 		return sess, true, supErr
 	}
+	previousScope := s.attachmentScopeLocked()
 	account := h.AccountID
 	if me == nil {
 		if !s.selectionCurrentLocked(ctx) || s.phase == PhaseExpired || s.workspaceScope != "" || !s.cfg.CanResumeWorkspace(h, s.workspaceKey) {
@@ -274,7 +298,7 @@ func (s *AppStore) bindWorkspaceSession(
 		// selected while the initial identity lookup was running.
 		current := s.roomBodies.current
 		first := s.workspaceScope == ""
-		s.resetWorkspaceLocked()
+		s.switchWorkspaceLocked(previousScope, scope)
 		if first {
 			s.roomBodies.current = current
 		}
@@ -583,6 +607,11 @@ func (s *AppStore) expireWorkspaceLocked() {
 	s.clearWorkspaceLocked()
 }
 
+// disconnectLocked consumes the lock and revokes the bound or persisted owner.
+func (s *AppStore) disconnectLocked() {
+	s.closeConnectionLocked(s.attachmentScopeLocked())
+}
+
 // A change of account invalidates the old owner's data and offline proof,
 // even when the connection is still authorized for the new account.
 func (s *AppStore) clearWorkspaceLocked() {
@@ -613,6 +642,18 @@ func (s *AppStore) acceptReplayResult(session OutboxSession, err error) bool {
 		s.mu.Unlock()
 		return true
 	}
+	streamCancel := s.revokeSessionLocked(err)
+	s.mu.Unlock()
+	if streamCancel != nil {
+		streamCancel()
+	}
+	s.notify()
+	return false
+}
+
+// revokeSessionLocked expires the owner before another action can use the client.
+// The caller stops the detached stream and notifies observers outside s.mu.
+func (s *AppStore) revokeSessionLocked(err error) context.CancelFunc {
 	s.invalidateRefreshLocked()
 	s.expireWorkspaceLocked()
 	if relaytransport.IsPhoneRevokedError(err) {
@@ -622,15 +663,49 @@ func (s *AppStore) acceptReplayResult(session OutboxSession, err error) bool {
 	streamCancel := s.streamCancel
 	s.streamCancel = nil
 	s.stream = nil
-	s.mu.Unlock()
-	if streamCancel != nil {
-		streamCancel()
-	}
-	s.notify()
-	return false
+	return streamCancel
 }
 
 func (s *AppStore) invalidateRefreshLocked() {
 	s.refreshSeq++
 	s.appliedRefreshSeq = s.refreshSeq
+}
+
+// ClearCache cancels transfers and removes the active workspace's files and tables.
+func (s *AppStore) ClearCache(ctx context.Context) error {
+	s.mu.Lock()
+	v := s.outboxSessionLocked()
+	if ctx.Err() != nil || sessionFor(ctx, v) != v {
+		s.mu.Unlock()
+		return context.Canceled
+	}
+	cs, session := v.Cache, s.routineSession
+	if err := s.attachments.purge(s.attachmentScopeLocked()); err != nil {
+		s.mu.Unlock()
+		return err
+	}
+	s.mu.Unlock()
+	if cs == nil {
+		return nil
+	}
+	if session != nil {
+		session.mu.Lock()
+		defer session.mu.Unlock()
+	}
+	if err := cs.Clear(ctx); err != nil {
+		return err
+	}
+	st, _ := cs.Stats(ctx)
+	s.mu.Lock()
+	if s.cacheStore == cs && s.routineSession == session {
+		if session != nil {
+			session.pages = nil
+			session.retry = nil
+		}
+		s.routines = nil
+		s.cacheStats = st
+	}
+	s.mu.Unlock()
+	s.notify()
+	return nil
 }

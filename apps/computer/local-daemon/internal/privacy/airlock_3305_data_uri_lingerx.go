@@ -6,13 +6,7 @@ import (
 )
 
 const (
-	// maxUnwrappedHorizSpaceB64Tokens3305 caps horizontal-space-separated
-	// tokens inside a single unwrapped data:...;base64, URI. Legitimate MIME
-	// line-wrapped text uses newlines (0 horizontal-space tokens); adversarial
-	// 160,000+ space-chunked payloads fail closed as oversized_base64 in O(N)
-	// well under 20ms.
-	maxUnwrappedHorizSpaceB64Tokens3305 = 65536
-	maxSpeculativeInvalidB64Tokens3305  = 8
+	maxSpeculativeInvalidB64Tokens3305 = 8
 )
 
 var base64ValTable3305 = func() [256]int8 {
@@ -176,277 +170,9 @@ func isUnwrappedDataURITokenStop3305(c, closeDelim, prev byte) bool {
 	return prev == '=' && (c == ']' || c == ')' || c == '>' || c == '}' || c == '"' || c == '\'')
 }
 
-// scanBase64DataURIPayloadEnd3305 locates the end of a data:...;base64,
-// payload in a single O(N) linear pass with zero per-token allocations or
-// http.DetectContentType calls. It closes both the 64-token lowercase prose
-// lookahead cutoff (P0-4) and the 5.87s multi-pass CPU amplification (P1-10)
-// while preserving clean termination before ordinary trailing English prose
-// ("is a greeting.", "JSON is the output format.").
+// scanBase64DataURIPayloadEnd3305 delegates to the 3338 single-pass scanner.
 func scanBase64DataURIPayloadEnd3305(s string, payloadStart, limit int, closeDelim, prev byte) (int, bool) {
-	maxEncoded := base64.StdEncoding.EncodedLen(maxMultimodalBase64InspectBytes)
-	if closeDelim != 0 {
-		j := payloadStart
-		accB64Len := 0
-		sawPad := false
-		for j < limit {
-			if s[j] == closeDelim {
-				break
-			}
-			if !isASCIIWhitespace(s[j]) {
-				if isEmbeddedBase64Byte(s[j]) {
-					accB64Len++
-					if accB64Len > maxEncoded {
-						return j, true
-					}
-					if s[j] == '=' {
-						sawPad = true
-					}
-				}
-				j++
-				continue
-			}
-			if sawPad {
-				break
-			}
-			wsEnd := j
-			newlines := 0
-			for wsEnd < limit && isASCIIWhitespace(s[wsEnd]) {
-				if s[wsEnd] == '\n' || (s[wsEnd] == '\r' && (wsEnd+1 >= limit || s[wsEnd+1] != '\n')) {
-					newlines++
-				}
-				wsEnd++
-			}
-			if newlines >= 2 || wsEnd >= limit || s[wsEnd] == closeDelim {
-				break
-			}
-			j = wsEnd
-		}
-		return j, false
-	}
-
-	// Unwrapped single-pass linear streaming state machine.
-	j := payloadStart
-	for j < limit && !isUnwrappedDataURITokenStop3305(s[j], 0, prev) {
-		j++
-	}
-	rawFirst := s[payloadStart:j]
-	firstTok := trimRightDataURIWrapperRunes3290(rawFirst, true)
-	if firstTok == "" {
-		return j, false
-	}
-	var accepted streamingBase643305
-	accB64Len := accepted.feedToken(firstTok)
-	if accB64Len > maxEncoded {
-		return payloadStart + len(firstTok), true
-	}
-	lastAcceptedEnd := payloadStart + len(firstTok)
-	if len(firstTok) < len(rawFirst) || accepted.padSeen {
-		return lastAcceptedEnd, false
-	}
-
-	lineStart := payloadStart
-	lineContiguous := true
-	prefixNonText := accepted.utf8.invalid
-	committedProseRun := false
-	horizSpaceTokens := 0
-
-	specActive := false
-	specState := accepted
-	specTokens := 0
-	specInvalidTokens := 0
-	specHasNonProse := false
-	specSingleCharCount := 0
-	specQuantaBase := accepted.quanta
-	specB64Added := 0
-
-	commitSpec := func(endPos int, hasLineBreak bool, tokStart int) {
-		lastAcceptedEnd = endPos
-		accepted = specState
-		accB64Len += specB64Added
-		if accepted.utf8.invalid {
-			prefixNonText = true
-		}
-		specActive = false
-		specTokens = 0
-		specInvalidTokens = 0
-		specHasNonProse = false
-		specSingleCharCount = 0
-		specQuantaBase = accepted.quanta
-		specB64Added = 0
-		if hasLineBreak {
-			lineStart = tokStart
-			lineContiguous = true
-		} else {
-			lineContiguous = false
-		}
-	}
-
-	for j < limit {
-		wsEnd := j
-		newlines := 0
-		hasLineBreak := false
-		for wsEnd < limit && isASCIIWhitespace(s[wsEnd]) {
-			if s[wsEnd] == '\n' {
-				newlines++
-				hasLineBreak = true
-			} else if s[wsEnd] == '\r' {
-				if wsEnd+1 >= limit || s[wsEnd+1] != '\n' {
-					newlines++
-				}
-				hasLineBreak = true
-			}
-			wsEnd++
-		}
-		if newlines >= 2 || wsEnd >= limit {
-			break
-		}
-		if prev == '=' && isUnwrappedDataURITokenStop3305(s[wsEnd], 0, prev) {
-			break
-		}
-		tokEnd := wsEnd
-		for tokEnd < limit && !isUnwrappedDataURITokenStop3305(s[tokEnd], 0, prev) {
-			tokEnd++
-		}
-		rawNextTok := s[wsEnd:tokEnd]
-		nextTok := trimRightDataURIWrapperRunes3290(rawNextTok, true)
-		trimmedRight := len(nextTok) < len(rawNextTok)
-		if nextTok == "" || !isBase64OrPercentToken(nextTok) {
-			break
-		}
-
-		if !hasLineBreak {
-			horizSpaceTokens++
-			if horizSpaceTokens > maxUnwrappedHorizSpaceB64Tokens3305 {
-				return wsEnd, true
-			}
-		}
-
-		if !specActive {
-			specState = accepted
-			specQuantaBase = accepted.quanta
-			specB64Added = 0
-			specTokens = 0
-			specInvalidTokens = 0
-			specHasNonProse = false
-			specSingleCharCount = 0
-			specActive = true
-		}
-
-		added := specState.feedToken(nextTok)
-		specB64Added += added
-		if accB64Len+specB64Added > maxEncoded {
-			return wsEnd, true
-		}
-		specTokens++
-		nextEndPos := wsEnd + len(nextTok)
-
-		isProse := isOrdinaryProseWord(nextTok)
-		isAllUpper := isAllUpperASCIIWord(nextTok)
-		if !isProse && !isAllUpper {
-			specHasNonProse = true
-		}
-		if len(nextTok) == 1 {
-			specSingleCharCount++
-			if specSingleCharCount >= 4 {
-				specHasNonProse = true
-			}
-		}
-
-		// Completed padded Base64 terminator: always commit and finish.
-		if specState.padSeen && !specState.badB64 && specState.qLen == 0 {
-			commitSpec(nextEndPos, hasLineBreak, wsEnd)
-			break
-		}
-
-		// If the accepted prefix had an incomplete quantum (len%4 != 0) or was
-		// already confirmed binary, keep accepting until prose or padding.
-		if accepted.qLen != 0 && !specState.badB64 {
-			commitSpec(nextEndPos, hasLineBreak, wsEnd)
-			if trimmedRight || accepted.padSeen {
-				break
-			}
-			j = tokEnd
-			continue
-		}
-		if prefixNonText {
-			if !isProse || strings.ContainsRune(nextTok, '=') || hasLineBreak {
-				commitSpec(nextEndPos, hasLineBreak, wsEnd)
-				if trimmedRight || accepted.padSeen {
-					break
-				}
-				j = tokEnd
-				continue
-			}
-			specInvalidTokens++
-			if trimmedRight || specInvalidTokens >= maxSpeculativeInvalidB64Tokens3305 {
-				break
-			}
-			j = tokEnd
-			continue
-		}
-
-		// Prefix is clean complete auditable text. If speculative tokens also
-		// decode to clean auditable UTF-8 text, commit linearly in O(1).
-		if !specState.badB64 && !specState.utf8.invalid {
-			quantaDelta := specState.quanta - specQuantaBase
-			if specState.qLen == 0 && specState.utf8.utf8Rem == 0 {
-				if specHasNonProse || quantaDelta >= 2 || (committedProseRun && quantaDelta >= 1) {
-					if !specHasNonProse {
-						committedProseRun = true
-					}
-					commitSpec(nextEndPos, hasLineBreak, wsEnd)
-				}
-			}
-			if trimmedRight {
-				break
-			}
-			j = tokEnd
-			continue
-		}
-
-		// Speculative token introduced non-text binary after a valid text
-		// prefix. Check structural MIME wrapped continuation once at the
-		// transition boundary (e.g. "SGVsbG8gd29ybGQh\n/wAA/wAA" or 64-char
-		// binary MIME lines), otherwise allow a small bounded window only to
-		// catch a nearby '=' terminator.
-		if specTokens == 1 && hasLineBreak && !specState.badB64 {
-			nextUnesc := unescapePercentIfNeeded(nextTok)
-			if nextUnesc != "" {
-				nextDec, nextDecOK := decodeBoundedBase64(nextUnesc)
-				if isStructuralMIMEWrappedContinuation(
-					s, lineStart, lastAcceptedEnd, wsEnd, limit, prev,
-					lineContiguous, nextTok, nextUnesc, nextDec, nextDecOK,
-				) {
-					prefixNonText = true
-					commitSpec(nextEndPos, hasLineBreak, wsEnd)
-					if trimmedRight || accepted.padSeen {
-						break
-					}
-					j = tokEnd
-					continue
-				}
-			}
-		}
-
-		// Detect vertical/spaced 1-char binary continuation (e.g. "g Y K D ...").
-		if specSingleCharCount >= 4 && specState.qLen == 0 && !specState.badB64 && specTokens <= maxSpeculativeInvalidB64Tokens3305 {
-			prefixNonText = true
-			commitSpec(nextEndPos, hasLineBreak, wsEnd)
-			if trimmedRight || accepted.padSeen {
-				break
-			}
-			j = tokEnd
-			continue
-		}
-
-		specInvalidTokens++
-		if trimmedRight || specInvalidTokens >= maxSpeculativeInvalidB64Tokens3305 {
-			break
-		}
-		j = tokEnd
-	}
-
-	return lastAcceptedEnd, false
+	return scanBase64DataURIPayloadEnd3338(s, payloadStart, limit, closeDelim, prev)
 }
 
 // hasStrictDisallowedDataURIHeaderParams3305 inspects EVERY semicolon-delimited
@@ -455,10 +181,17 @@ func scanBase64DataURIPayloadEnd3305(s string, payloadStart, limit int, closeDel
 // Strict mode allows only a single optional ;base64 flag and validated
 // charset=<allowed> parameters.
 func hasStrictDisallowedDataURIHeaderParams3305(header string) bool {
-	parts := strings.Split(header, ";")
+	cleaned, sawComment, unclosed := stripRFC2045Comments3464(header)
+	if unclosed {
+		return true
+	}
+	parts := strings.Split(cleaned, ";")
 	base := strings.TrimSpace(parts[0])
 	if base != "" && !equalFoldASCII(base, "base64") && !isMediaTypeShape(base) {
 		return false
+	}
+	if sawComment {
+		return true
 	}
 	base64Count := 0
 	for i, part := range parts {
@@ -494,56 +227,6 @@ func hasStrictDisallowedDataURIHeaderParams3305(header string) bool {
 	return false
 }
 
-// appendDecodedPercentSlotsDepth3305 runs depth-bounded iterative percent
-// decoding and invalid-percent break variants on decoded data:text/plain,
-// text so double-encoded payloads (%2531%2532%2533-45-6789, %25Z123-45-6789)
-// are always decoded and inspected in Strict mode.
-func appendDecodedPercentSlotsDepth3305(decodedText string, depth int, trusted opaqueTokenChecker, slots *[]textSlot) {
-	if strings.IndexByte(decodedText, '%') < 0 {
-		return
-	}
-	if depth >= maxBase64DecodeDepth {
-		if _, pctChanged, _ := lenientPercentDecode(decodedText, false); pctChanged && trusted != nil {
-			trusted(strictEncodingDepthRecordKind, "encoding_depth_exceeded")
-		}
-		return
-	}
-	seen := map[string]struct{}{decodedText: {}}
-	emitVariant := func(s string) {
-		if s == "" {
-			return
-		}
-		if _, dup := seen[s]; dup {
-			return
-		}
-		seen[s] = struct{}{}
-		appendReadOnlyTextSlot(s, false, slots)
-		appendStringEncodedInspectionSlotsDepth(s, depth+1, trusted, slots)
-		appendNestedJSONReadOnlySlots(s, depth+1, trusted, slots)
-	}
-
-	emitInvalidPercentBreakVariants3290(decodedText, false, emitVariant)
-	cur := decodedText
-	for range maxPercentDecodeLayers {
-		if strings.IndexByte(cur, '%') < 0 {
-			return
-		}
-		emitInvalidPercentBreakVariants3290(cur, false, emitVariant)
-		next, pctChanged, _ := lenientPercentDecode(cur, false)
-		if !pctChanged || next == cur {
-			return
-		}
-		emitVariant(next)
-		cur = next
-	}
-	if strings.IndexByte(cur, '%') >= 0 {
-		emitInvalidPercentBreakVariants3290(cur, false, emitVariant)
-		if _, pctChanged, _ := lenientPercentDecode(cur, false); pctChanged && trusted != nil {
-			trusted(strictEncodingDepthRecordKind, "encoding_depth_exceeded")
-		}
-	}
-}
-
 // mayContainDataSchemeAfterNormalize3305 is a fast O(N) guard for
 // stringHasStrictOpaqueDataURI: normalization can only synthesize "data:" when
 // s already contains ASCII ':', fullwidth ':' (U+FF1A), or a JSON \u escape.
@@ -558,13 +241,19 @@ func mayContainDataSchemeAfterNormalize3305(s string) bool {
 // large dot-bearing payloads that have no dotted numeric quad.
 func hasIPv4DotTriple(s string) bool {
 	dots := 0
-	for i := 1; i+1 < len(s); i++ {
-		if s[i] == '.' && s[i-1] >= '0' && s[i-1] <= '9' && s[i+1] >= '0' && s[i+1] <= '9' {
+	for i := 1; i+1 < len(s); {
+		rel := strings.IndexByte(s[i:len(s)-1], '.')
+		if rel < 0 {
+			return false
+		}
+		i += rel
+		if s[i-1] >= '0' && s[i-1] <= '9' && s[i+1] >= '0' && s[i+1] <= '9' {
 			dots++
 			if dots >= 3 {
 				return true
 			}
 		}
+		i++
 	}
 	return false
 }

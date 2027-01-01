@@ -73,7 +73,24 @@ func isAgentMeetingWorkspacePath(path string) bool {
 		"/api/agent/v1/meetings/transcript/edits",
 		"/api/agent/v1/meetings/speakers/set",
 		"/api/agent/v1/meetings/speakers/delete",
-		"/api/agent/v1/meetings/hide":
+		"/api/agent/v1/meetings/hide",
+		"/api/agent/v1/meetings/preferences",
+		"/api/agent/v1/meetings/templates":
+		return true
+	default:
+		return strings.HasPrefix(path, "/api/agent/v1/meetings/templates/") ||
+			strings.HasPrefix(path, "/api/agent/v1/meetings/series-defaults/")
+	}
+}
+
+func isAgentLibraryDocsPath(path string) bool {
+	switch path {
+	case "/api/agent/v1/library/documents/search",
+		"/api/agent/v1/library/storage/summary",
+		"/api/agent/v1/library/trash",
+		"/api/agent/v1/library/trash/move",
+		"/api/agent/v1/library/trash/restore",
+		"/api/agent/v1/library/trash/purge":
 		return true
 	default:
 		return false
@@ -81,7 +98,7 @@ func isAgentMeetingWorkspacePath(path string) bool {
 }
 
 func isStrictAgentAPINoStorePath(path string) bool {
-	return isAgentLibraryGalleryPath(path) || isAgentMeetingWorkspacePath(path)
+	return isAgentLibraryGalleryPath(path) || isAgentMeetingWorkspacePath(path) || isAgentLibraryDocsPath(path)
 }
 
 func (a *App) writeAgentTargetError(

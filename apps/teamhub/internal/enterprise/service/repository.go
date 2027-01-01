@@ -20,6 +20,7 @@ type Repository interface {
 	GetMembershipByOrgAndAccount(ctx context.Context, orgID, accountID string) (Member, error)
 	GetMembershipByTenantAndAccount(ctx context.Context, tenantID, accountID string) (Member, error)
 	GetMembershipByAccount(ctx context.Context, accountID string) (Member, error)
+	ListMembershipsByAccount(ctx context.Context, accountID string) ([]Member, error)
 	GetMembershipByID(ctx context.Context, orgID, memberID string) (Member, error)
 	GetMembershipBySSOSubject(ctx context.Context, orgID, providerID, subject string) (Member, error)
 	ListMemberships(ctx context.Context, orgID, statusFilter, roleFilter string, limit, offset int) ([]Member, error)

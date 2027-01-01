@@ -584,13 +584,8 @@ func (l *Library) TrashDeleteModel(ctx context.Context, modelID string, permanen
 	if !ValidModelID(modelID) {
 		return result, ErrModelStorageNotFound
 	}
-	if busy, detail := l.BusyForStorageChange(); busy {
-		_ = detail
-		// A busy *other* model does not block deleting this idle one; only
-		// this model's own state or active leases/jobs do. Re-check narrowly.
-		if own := l.modelBusyForDelete(modelID); own {
-			return result, ErrModelStorageBusy
-		}
+	if l.modelBusyForDelete(modelID) {
+		return result, ErrModelStorageBusy
 	}
 	snap := l.Snapshot()
 	if snap == nil || !snap.Available {
@@ -621,6 +616,9 @@ func (l *Library) TrashDeleteModel(ctx context.Context, modelID string, permanen
 		return result, ErrStorageMutationBusy
 	}
 	defer reservation.release()
+	if l.modelBusyForDelete(modelID) {
+		return result, ErrModelStorageBusy
+	}
 	if permanent {
 		candidates := permanentFreedCandidates(row.Storage)
 		refusal, answered := l.Act(ctx, Action{Name: ActionRemove, Model: modelID}, time.Now().Add(trashDeleteActTimeout))
@@ -647,6 +645,9 @@ func (l *Library) TrashDeleteModel(ctx context.Context, modelID string, permanen
 	targets, err := l.resolveModelTrashTargets(ctx, modelID, *row)
 	if err != nil {
 		return result, err
+	}
+	if l.modelBusyForDelete(modelID) {
+		return result, ErrModelStorageBusy
 	}
 	type moved struct{ dest, src string }
 	var done []moved
@@ -683,7 +684,21 @@ func (l *Library) TrashDeleteModel(ctx context.Context, modelID string, permanen
 }
 
 func (l *Library) modelBusyForDelete(modelID string) bool {
-	if l.ActiveJobCount() > 0 || l.ActiveInferenceLeaseCount() > 0 {
+	if l == nil {
+		return true
+	}
+	l.mu.Lock()
+	_, inProcJob := l.jobs[modelID]
+	preLaunching := l.activePreLaunch > 0 || l.activeUpgradeLaunches > 0
+	hasUpgrade := l.hasPendingOrActiveEngineUpgradeLocked(modelID)
+	unloading := l.isUnloadingLocked(modelID)
+	act := l.activity[modelID]
+	hasLease := act != nil && act.activeLeases > 0
+	l.mu.Unlock()
+	if inProcJob || preLaunching || hasUpgrade || unloading || hasLease {
+		return true
+	}
+	if isModelBusyWithAdoptedDiskJob(l, modelID) {
 		return true
 	}
 	snap := l.Snapshot()
@@ -820,7 +835,7 @@ func (l *Library) resolveModelTrashTargets(ctx context.Context, modelID string, 
 			if err != nil {
 				return nil, fmt.Errorf("%w: listed model file is missing on disk", ErrModelStorageUnknown)
 			}
-			if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+			if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() || !hasSingleHardLink(info) {
 				return nil, ErrModelTrashPathRejected
 			}
 			if err := add(cleaned); err != nil {
@@ -856,7 +871,7 @@ func verifyPrimaryWeights(storage *wire.LocalModelStorage, canonModels string) e
 	if err != nil {
 		return fmt.Errorf("%w: primary weights file is missing on disk; refusing Trash delete", ErrModelStorageUnknown)
 	}
-	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() || !hasSingleHardLink(info) {
 		return ErrModelTrashPathRejected
 	}
 	resolved, err := filepath.EvalSymlinks(cleanPrimary)
@@ -898,7 +913,7 @@ func verifyDedicatedDirOwnership(ctx context.Context, dir string, storage *wire.
 		if err != nil {
 			return fmt.Errorf("%w: listed model file is missing on disk", ErrModelStorageUnknown)
 		}
-		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() || !hasSingleHardLink(info) {
 			return ErrModelTrashPathRejected
 		}
 		canon := canonicalExistingPath(cleaned)
@@ -922,6 +937,9 @@ func verifyDedicatedDirOwnership(ctx context.Context, dir string, storage *wire.
 			return nil
 		}
 		if !d.Type().IsRegular() {
+			return ErrModelTrashPathRejected
+		}
+		if fInfo, fErr := d.Info(); fErr != nil || !hasSingleHardLink(fInfo) {
 			return ErrModelTrashPathRejected
 		}
 		canon := canonicalExistingPath(filepath.Clean(path))

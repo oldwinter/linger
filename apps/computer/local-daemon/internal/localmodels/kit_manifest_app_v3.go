@@ -3,9 +3,7 @@ package localmodels
 import (
 	"crypto/ed25519"
 	"encoding/json"
-	"errors"
 	"fmt"
-	"net/url"
 	"strings"
 	"unicode/utf8"
 
@@ -66,24 +64,7 @@ type desktopAppLocalmodelsPythonArtifact struct {
 }
 
 func validateDesktopManifestExternalURL(raw string) error {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" || trimmed != raw {
-		return errors.New("artifact URL must not be empty or contain surrounding whitespace")
-	}
-	parsed, err := url.Parse(trimmed)
-	if err != nil {
-		return errors.New("malformed artifact URL")
-	}
-	if !strings.EqualFold(parsed.Scheme, "https") {
-		return fmt.Errorf("artifact URL scheme %q must be https", parsed.Scheme)
-	}
-	if parsed.User != nil {
-		return errors.New("artifact URL must not embed credentials")
-	}
-	if strings.TrimSpace(parsed.Hostname()) == "" {
-		return errors.New("artifact URL missing hostname")
-	}
-	return nil
+	return validatePublicHTTPSURL(raw)
 }
 
 func validateDesktopManifestMirrors(mirrors []string, label string) error {

@@ -12,6 +12,11 @@ import {
 } from "@/features/teamhub/teamhub-error";
 
 import { localModelsQueryKey } from "../local-models-queries";
+import {
+  normalizeLocalHealthOverview,
+  normalizeLocalHealthReport,
+  normalizeTenantLocalHealthSummary,
+} from "./checkup-normalize";
 
 type Schemas = components["schemas"];
 
@@ -142,7 +147,7 @@ export function tenantLocalHealthSummaryQueryOptions(
             signal,
           }),
         );
-        return data ?? null;
+        return normalizeTenantLocalHealthSummary(data);
       } catch (error) {
         if (error instanceof Error && error.name === "AbortError") throw error;
         if (isGracefullyUnsupportedError(error)) return null;
@@ -177,7 +182,7 @@ export function localHealthOverviewQueryOptions(
             signal,
           }),
         );
-        return data ?? null;
+        return normalizeLocalHealthOverview(data);
       } catch (error) {
         if (error instanceof Error && error.name === "AbortError") throw error;
         if (
@@ -197,18 +202,26 @@ export function localHealthOverviewQueryOptions(
   });
 }
 
-export function runLocalHealthCheckup(
+export async function runLocalHealthCheckup(
   client: TeamHubClient,
   tenantId: string,
   computerId: string,
   body: RunLocalHealthCheckupRequest = {},
 ): Promise<RunLocalHealthCheckupResponse> {
-  return teamHubData(
+  const response = await teamHubData(
     client.api.POST(computerRunPath, {
       body,
       params: { path: { computerId, tenantId } },
     }),
   );
+  const normalizedOverview =
+    normalizeLocalHealthOverview(response?.overview) ?? response.overview;
+  const normalizedReport =
+    normalizeLocalHealthReport(response?.report) ?? response.report;
+  return {
+    overview: normalizedOverview,
+    report: normalizedReport,
+  };
 }
 
 export function applyLocalHealthTuning(

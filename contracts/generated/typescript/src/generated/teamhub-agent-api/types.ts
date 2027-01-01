@@ -428,6 +428,101 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/api/agent/v1/meetings/preferences": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /** Read the bound Human owner's Meeting Workspace preferences. */
+    get: operations["getAgentMeetingPreferences"];
+    /** Update the bound Human owner's Meeting Workspace preferences with optimistic-concurrency and dry-run support. */
+    put: operations["updateAgentMeetingPreferences"];
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/meetings/templates": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /** List the 6 bilingual built-in summary templates, owner custom templates, and recurring series defaults. */
+    get: operations["listAgentMeetingTemplates"];
+    put?: never;
+    /** Create an owner-scoped custom meeting summary template with variable allowlist and dry-run support. */
+    post: operations["createAgentMeetingTemplate"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/meetings/templates/{templateId}": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        templateId: string;
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    post?: never;
+    /** Request Sponsor confirmation to permanently delete an owner-scoped custom summary template (Tier C). */
+    delete: operations["deleteAgentMeetingTemplate"];
+    options?: never;
+    head?: never;
+    /** Update an owner-scoped custom summary template (built-in templates are immutable and return 403). */
+    patch: operations["updateAgentMeetingTemplate"];
+    trace?: never;
+  };
+  "/api/agent/v1/meetings/templates/{templateId}/favorite": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        templateId: string;
+      };
+      cookie?: never;
+    };
+    get?: never;
+    /** Pin or unpin any built-in or owner-scoped custom summary template as a favorite. */
+    put: operations["setAgentMeetingTemplateFavorite"];
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/meetings/series-defaults/{calendarSeriesId}": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        calendarSeriesId: string;
+      };
+      cookie?: never;
+    };
+    get?: never;
+    /** Set the default summary template and length mode for a recurring calendar series. */
+    put: operations["setAgentMeetingSeriesDefault"];
+    post?: never;
+    /** Remove the default summary template override for a recurring calendar series. */
+    delete: operations["deleteAgentMeetingSeriesDefault"];
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/api/agent/v1/personal-profile/query": {
     parameters: {
       query?: never;
@@ -4548,6 +4643,108 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/api/agent/v1/library/documents/search": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /** Full-text search accessible Library Documents for the calling AnotherMe's bound Human owner inside the authenticated Tenant. */
+    get: operations["searchAgentLibraryDocuments"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/library/storage/summary": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /** Retrieve Tenant-pinned Library storage breakdown and Trash footprint for the calling AnotherMe's bound Human owner without host database size. */
+    get: operations["getAgentLibraryStorageSummary"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/library/trash": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /** List paginated trashed Library Documents and reclaimable byte totals for the calling AnotherMe's bound Human owner. */
+    get: operations["listAgentLibraryTrash"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/library/trash/move": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Soft-trash 1 to 200 Tenant-pinned Library Documents atomically with optimistic concurrency and transactional idempotency. */
+    post: operations["moveAgentLibraryDocumentsToTrash"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/library/trash/restore": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Restore one Tenant-pinned trashed Library Document to active status atomically with optimistic concurrency and transactional idempotency. */
+    post: operations["restoreAgentLibraryTrashDocument"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/library/trash/purge": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Request irreversible permanent purge of trashed Library Documents behind a Sponsor cli_action_confirmation card (Tier C). */
+    post: operations["purgeAgentLibraryTrash"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -5120,6 +5317,8 @@ export interface components {
       blocking_child_work_item_ids?: string[];
       /** @description Active delegated Task execution status blocking a Work Item close. */
       active_task_status?: string;
+      /** @description Fresh optimistic-concurrency state version token observed by TeamHub when rejecting a stale expected_state_version with version_conflict. */
+      current_state_version?: string;
     };
     /** @description Safe error detail returned by the TeamHub Agent API. */
     AgentApiError: {
@@ -5626,6 +5825,168 @@ export interface components {
     };
     AgentMeetingHideResponse:
       | components["schemas"]["AgentCliPendingConfirmationResponse"]
+      | components["schemas"]["AgentDryRunPlan"];
+    /**
+     * @description Output detail density for generated meeting summaries and quick notes.
+     * @enum {string}
+     */
+    AgentMeetingSummaryLengthMode: "concise" | "standard" | "detailed";
+    AgentMeetingAutoFormatPreference: {
+      instructions: string;
+      variables: string[];
+    };
+    AgentMeetingWorkspacePreferences: {
+      auto_summarize_meetings: boolean;
+      default_template_id: string;
+      default_length_mode: components["schemas"]["AgentMeetingSummaryLengthMode"];
+      auto_format_preference: components["schemas"]["AgentMeetingAutoFormatPreference"];
+      self_speaker_profile?: components["schemas"]["AgentMeetingSelfSpeakerProfile"];
+      allowed_template_variables: string[];
+      updated_at?: components["schemas"]["Timestamp"];
+      /** @description Deterministic state version token (mpref1:...) for optimistic-concurrency updates. */
+      state_version: string;
+    };
+    AgentMeetingWorkspacePreferencesUpdateRequest: {
+      auto_summarize_meetings?: boolean;
+      default_template_id?: string;
+      default_length_mode?: components["schemas"]["AgentMeetingSummaryLengthMode"];
+      auto_format_preference?: components["schemas"]["AgentMeetingAutoFormatPreference"];
+      self_speaker_profile?: components["schemas"]["AgentMeetingSelfSpeakerProfile"];
+      /** @description When true (mutually exclusive with self_speaker_profile), clears the stored self speaker profile. */
+      clear_self_speaker_profile?: boolean;
+      /** @description When true, authorizes and returns a canonical dry-run plan without mutating preferences. */
+      dry_run?: boolean;
+      /** @description Optimistic-concurrency state version token (mpref1:...) from a prior read or dry-run plan. */
+      expected_state_version?: string;
+      operation_id?: string;
+    };
+    AgentMeetingWorkspacePreferencesUpdateResponse:
+      | components["schemas"]["AgentMeetingWorkspacePreferences"]
+      | components["schemas"]["AgentDryRunPlan"];
+    AgentMeetingLocalizedText: {
+      en: string;
+      zh_cn: string;
+    };
+    AgentMeetingSummaryTemplateSection: {
+      key: string;
+      heading_en: string;
+      heading_zh_cn?: string;
+      guidance?: string;
+    };
+    AgentMeetingSummaryTemplate: {
+      id: string;
+      slug: string;
+      is_builtin: boolean;
+      is_favorite: boolean;
+      name: components["schemas"]["AgentMeetingLocalizedText"];
+      description: components["schemas"]["AgentMeetingLocalizedText"];
+      sections: components["schemas"]["AgentMeetingSummaryTemplateSection"][];
+      prompt_instructions: string;
+      allowed_variables: string[];
+      default_length_mode: components["schemas"]["AgentMeetingSummaryLengthMode"];
+      created_at?: components["schemas"]["Timestamp"];
+      updated_at?: components["schemas"]["Timestamp"];
+      /** @description Deterministic state version token (mtpl1:...) for optimistic-concurrency updates and deletion. */
+      state_version: string;
+    };
+    AgentMeetingSeriesTemplateDefault: {
+      calendar_series_id: string;
+      template_id: string;
+      length_mode: components["schemas"]["AgentMeetingSummaryLengthMode"];
+      updated_at: components["schemas"]["Timestamp"];
+      /** @description Deterministic state version token (mser1:...) for optimistic-concurrency series default updates. */
+      state_version: string;
+    };
+    AgentMeetingSummaryTemplateListResponse: {
+      items: components["schemas"]["AgentMeetingSummaryTemplate"][];
+      series_defaults: components["schemas"]["AgentMeetingSeriesTemplateDefault"][];
+      allowed_template_variables: string[];
+      /** @description Deterministic state version digest across templates and recurring series defaults. */
+      state_version: string;
+    };
+    AgentMeetingSummaryTemplateCreateRequest: {
+      slug: string;
+      name_en: string;
+      name_zh_cn?: string;
+      description_en?: string;
+      description_zh_cn?: string;
+      sections?: components["schemas"]["AgentMeetingSummaryTemplateSection"][];
+      prompt_instructions?: string;
+      allowed_variables?: string[];
+      default_length_mode?: components["schemas"]["AgentMeetingSummaryLengthMode"];
+      is_favorite?: boolean;
+      /** @description When true, authorizes and validates the template without persisting it. */
+      dry_run?: boolean;
+      /** @description Optional slug state version token (mtplslug1:...) from a prior dry-run plan. */
+      expected_state_version?: string;
+      operation_id?: string;
+    };
+    AgentMeetingSummaryTemplateDeleteRequest: {
+      rationale?: string;
+      /** @description When true, computes the deletion preview and expected_state_version without creating a confirmation card. */
+      dry_run?: boolean;
+      /** @description Optimistic-concurrency state version token (mtpl1:...) from a prior list or dry-run plan. */
+      expected_state_version?: string;
+      operation_id?: string;
+    };
+    AgentMeetingSummaryTemplateDeleteResponse:
+      | components["schemas"]["AgentCliPendingConfirmationResponse"]
+      | components["schemas"]["AgentDryRunPlan"];
+    AgentMeetingSummaryTemplateUpdateRequest: {
+      name_en?: string;
+      name_zh_cn?: string;
+      description_en?: string;
+      description_zh_cn?: string;
+      sections?: components["schemas"]["AgentMeetingSummaryTemplateSection"][];
+      prompt_instructions?: string;
+      allowed_variables?: string[];
+      default_length_mode?: components["schemas"]["AgentMeetingSummaryLengthMode"];
+      is_favorite?: boolean;
+      /** @description When true, authorizes and previews the template patch without modifying stored state. */
+      dry_run?: boolean;
+      /** @description Optimistic-concurrency state version token (mtpl1:...) from a prior read or dry-run plan. */
+      expected_state_version?: string;
+      operation_id?: string;
+    };
+    AgentMeetingSummaryTemplateUpdateResponse:
+      | components["schemas"]["AgentMeetingSummaryTemplate"]
+      | components["schemas"]["AgentDryRunPlan"];
+    AgentMeetingSummaryTemplateFavoriteRequest: {
+      is_favorite: boolean;
+      /** @description When true, authorizes and previews the favorite toggle without mutating state. */
+      dry_run?: boolean;
+      /** @description Optimistic-concurrency state version token (mtpl1:...) from a prior list or dry-run plan. */
+      expected_state_version?: string;
+      operation_id?: string;
+    };
+    AgentMeetingSummaryTemplateFavoriteResponse:
+      | components["schemas"]["AgentMeetingSummaryTemplate"]
+      | components["schemas"]["AgentDryRunPlan"];
+    AgentMeetingSeriesDefaultSetRequest: {
+      template_id: string;
+      length_mode?: components["schemas"]["AgentMeetingSummaryLengthMode"];
+      /** @description When true, validates the template reference and previews the series default without mutating state. */
+      dry_run?: boolean;
+      /** @description Optimistic-concurrency state version token (mser1:...) for this recurring series default. */
+      expected_state_version?: string;
+      operation_id?: string;
+    };
+    AgentMeetingSeriesDefaultSetResponse:
+      | components["schemas"]["AgentMeetingSeriesTemplateDefault"]
+      | components["schemas"]["AgentDryRunPlan"];
+    AgentMeetingSeriesDefaultDeleteRequest: {
+      /** @description When true, previews removal of the recurring series default without mutating state. */
+      dry_run?: boolean;
+      /** @description Optimistic-concurrency state version token (mser1:...) for this recurring series default. */
+      expected_state_version?: string;
+      operation_id?: string;
+    };
+    AgentMeetingSeriesDefaultDeleteResult: {
+      calendar_series_id: string;
+      deleted: boolean;
+    };
+    AgentMeetingSeriesDefaultDeleteResponse:
+      | components["schemas"]["AgentMeetingSeriesDefaultDeleteResult"]
       | components["schemas"]["AgentDryRunPlan"];
     /** @description Reads the Personal Profile of the Human who owns this Agent. */
     AgentPersonalProfileQueryRequest: Record<string, never>;
@@ -11819,6 +12180,203 @@ export interface components {
     AgentLibraryGalleryClearResponse:
       | components["schemas"]["AgentCliPendingConfirmationResponse"]
       | components["schemas"]["AgentDryRunPlan"];
+    /**
+     * @description Kind of actor associated with a Library Document.
+     * @enum {string}
+     */
+    AgentLibraryActorKind: "human" | "agent";
+    AgentLibraryActor: {
+      id: components["schemas"]["Id"];
+      kind: components["schemas"]["AgentLibraryActorKind"];
+      display_name: string;
+    };
+    AgentLibraryDocumentSource: {
+      binding_kind: string;
+      context_id: components["schemas"]["Id"];
+      label: string;
+      page_key?: string;
+    };
+    AgentLibraryDocumentCapabilities: {
+      read: boolean;
+      write: boolean;
+      manage: boolean;
+      delete: boolean;
+      can_restore: boolean;
+      duplicate: boolean;
+      export: boolean;
+      comment: boolean;
+      use_as_context: boolean;
+    };
+    AgentLibrarySearchMatch: {
+      body_index_status: string;
+      body_snippet?: string;
+    };
+    /** @description Sanitized Library Document search hit scoped to the calling AnotherMe's bound Human owner and authenticated Tenant. Never exposes AccessV2 provenance graphs, account_id, credentials, or host filesystem paths. */
+    AgentLibrarySearchDocument: {
+      id: components["schemas"]["Id"];
+      title: string;
+      format: string;
+      representation_format: string;
+      /** Format: int64 */
+      size_bytes: number;
+      updated_at: components["schemas"]["Timestamp"];
+      owner: components["schemas"]["AgentLibraryActor"];
+      creator: components["schemas"]["AgentLibraryActor"];
+      from: components["schemas"]["AgentLibraryDocumentSource"][];
+      capabilities: components["schemas"]["AgentLibraryDocumentCapabilities"];
+      search_match?: components["schemas"]["AgentLibrarySearchMatch"];
+    };
+    AgentLibraryDocumentSearchResponse: {
+      items: components["schemas"]["AgentLibrarySearchDocument"][];
+      has_more: boolean;
+      next_cursor?: string;
+    };
+    AgentLibraryStorageScopeBreakdown: {
+      documents_count: number;
+      /** Format: int64 */
+      logical_bytes: number;
+      /** Format: int64 */
+      unique_bytes: number;
+    };
+    /**
+     * @description Ownership visibility scope for Library storage attribution.
+     * @enum {string}
+     */
+    AgentLibraryStorageScope: "owned" | "shared";
+    AgentLibraryStorageLargeDocumentCapabilities: {
+      delete: boolean;
+      can_restore: boolean;
+    };
+    AgentLibraryStorageLargeDocument: {
+      id: components["schemas"]["Id"];
+      title: string;
+      format: string;
+      representation_format: string;
+      /** Format: int64 */
+      size_bytes: number;
+      updated_at: components["schemas"]["Timestamp"];
+      owner: components["schemas"]["AgentLibraryActor"];
+      scope: components["schemas"]["AgentLibraryStorageScope"];
+      capabilities: components["schemas"]["AgentLibraryStorageLargeDocumentCapabilities"];
+    };
+    AgentLibraryStorageOwnerBreakdown: {
+      owner: components["schemas"]["AgentLibraryActor"];
+      scope: components["schemas"]["AgentLibraryStorageScope"];
+      documents_count: number;
+      /** Format: int64 */
+      logical_bytes: number;
+      /** Format: int64 */
+      unique_bytes: number;
+    };
+    /** @description Tenant-pinned Library storage summary for the calling AnotherMe's bound Human owner. Intentionally omits host database_size_bytes. */
+    AgentLibraryStorageSummaryResponse: {
+      active_documents_count: number;
+      /** Format: int64 */
+      active_logical_bytes: number;
+      /** Format: int64 */
+      active_unique_bytes: number;
+      owned: components["schemas"]["AgentLibraryStorageScopeBreakdown"];
+      shared: components["schemas"]["AgentLibraryStorageScopeBreakdown"];
+      trash_documents_count: number;
+      /** Format: int64 */
+      trash_reclaimable_bytes: number;
+      /** Format: int64 */
+      trash_logical_bytes: number;
+      trash_snapshot_token: string;
+      top_large_documents: components["schemas"]["AgentLibraryStorageLargeDocument"][];
+      by_owner: components["schemas"]["AgentLibraryStorageOwnerBreakdown"][];
+    };
+    AgentLibraryTrashItem: {
+      id: components["schemas"]["Id"];
+      title: string;
+      format: string;
+      representation_format: string;
+      owner: components["schemas"]["AgentLibraryActor"];
+      /** Format: int64 */
+      size_bytes: number;
+      trashed_at: components["schemas"]["Timestamp"];
+    };
+    AgentLibraryTrashListResponse: {
+      items: components["schemas"]["AgentLibraryTrashItem"][];
+      total_count: number;
+      /** Format: int64 */
+      reclaimable_bytes: number;
+      /** Format: int64 */
+      logical_bytes: number;
+      snapshot_token: string;
+      has_more: boolean;
+      next_cursor?: string;
+    };
+    AgentLibraryTrashMoveRequest: {
+      document_ids: components["schemas"]["Id"][];
+      /** @description When true, authorizes and returns a canonical dry-run plan without moving Documents to Trash. */
+      dry_run?: boolean;
+      /** @description Optimistic-concurrency state version token from a prior dry-run plan. */
+      expected_state_version?: string;
+      operation_id?: string;
+    };
+    AgentLibraryTrashMoveFailure: {
+      document_id: components["schemas"]["Id"];
+      code: string;
+      message: string;
+    };
+    AgentLibraryTrashMoveResult: {
+      /** @description Document IDs newly transitioned from active to trashed by this call. */
+      succeeded: components["schemas"]["Id"][];
+      /** @description Document IDs that were already in Library Trash (no-op). */
+      already_trashed: components["schemas"]["Id"][];
+      failed: components["schemas"]["AgentLibraryTrashMoveFailure"][];
+      state_version: string;
+    };
+    AgentLibraryTrashMoveResponse:
+      | components["schemas"]["AgentLibraryTrashMoveResult"]
+      | components["schemas"]["AgentDryRunPlan"];
+    AgentLibraryTrashRestoreRequest: {
+      document_id: components["schemas"]["Id"];
+      /** @description When true, authorizes and returns a canonical dry-run plan without restoring the Document. */
+      dry_run?: boolean;
+      /** @description Optimistic-concurrency state version token from a prior dry-run plan. */
+      expected_state_version?: string;
+      operation_id?: string;
+    };
+    AgentLibraryTrashRestoreResult: {
+      document_id: components["schemas"]["Id"];
+      restored: boolean;
+      state_version: string;
+    };
+    AgentLibraryTrashRestoreResponse:
+      | components["schemas"]["AgentLibraryTrashRestoreResult"]
+      | components["schemas"]["AgentDryRunPlan"];
+    AgentLibraryTrashPurgeAllRequest: {
+      /**
+       * @description When true, request permanent purge of all eligible trashed Documents in the authenticated Tenant. Mutually exclusive with document_ids.
+       * @constant
+       */
+      purge_all: true;
+      rationale?: string;
+      /** @description When true, runs full preflight authorization and returns a canonical dry-run plan without creating a confirmation card or purging Documents. */
+      dry_run?: boolean;
+      /** @description Optimistic-concurrency state version token from a prior dry-run plan; fails closed with HTTP 409 version_conflict before creating a confirmation card. */
+      expected_state_version?: string;
+      operation_id?: string;
+    };
+    AgentLibraryTrashPurgeSelectedRequest: {
+      /** @description Specific trashed Document IDs to purge permanently. Mutually exclusive with purge_all. */
+      document_ids: components["schemas"]["Id"][];
+      rationale?: string;
+      /** @description When true, runs full preflight authorization and returns a canonical dry-run plan without creating a confirmation card or purging Documents. */
+      dry_run?: boolean;
+      /** @description Optimistic-concurrency state version token from a prior dry-run plan; fails closed with HTTP 409 version_conflict before creating a confirmation card. */
+      expected_state_version?: string;
+      operation_id?: string;
+    };
+    /** @description Request permanent purge of either all eligible trashed Documents in the authenticated Tenant (`purge_all: true`) or 1..200 specific trashed Document IDs (`document_ids`). The two modes are mutually exclusive. */
+    AgentLibraryTrashPurgeRequest:
+      | components["schemas"]["AgentLibraryTrashPurgeAllRequest"]
+      | components["schemas"]["AgentLibraryTrashPurgeSelectedRequest"];
+    AgentLibraryTrashPurgeResponse:
+      | components["schemas"]["AgentCliPendingConfirmationResponse"]
+      | components["schemas"]["AgentDryRunPlan"];
   };
   responses: {
     /** @description The TeamHub Agent API operation could not be completed. */
@@ -12839,6 +13397,298 @@ export interface operations {
         };
         content: {
           "application/json": components["schemas"]["AgentMeetingHideResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      413: components["responses"]["PayloadTooLarge"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  getAgentMeetingPreferences: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Current owner-scoped Meeting Workspace preferences and state version. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentMeetingWorkspacePreferences"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  updateAgentMeetingPreferences: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentMeetingWorkspacePreferencesUpdateRequest"];
+      };
+    };
+    responses: {
+      /** @description Updated Meeting Workspace preferences or canonical dry-run plan when dry_run is true. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentMeetingWorkspacePreferencesUpdateResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      413: components["responses"]["PayloadTooLarge"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  listAgentMeetingTemplates: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Owner-scoped meeting summary templates and recurring calendar series defaults. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentMeetingSummaryTemplateListResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  createAgentMeetingTemplate: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentMeetingSummaryTemplateCreateRequest"];
+      };
+    };
+    responses: {
+      /** @description Canonical dry-run plan when dry_run is true. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentDryRunPlan"];
+        };
+      };
+      /** @description Created owner-scoped custom meeting summary template. */
+      201: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentMeetingSummaryTemplate"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      409: components["responses"]["Conflict"];
+      413: components["responses"]["PayloadTooLarge"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  deleteAgentMeetingTemplate: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        templateId: string;
+      };
+      cookie?: never;
+    };
+    requestBody?: {
+      content: {
+        "application/json": components["schemas"]["AgentMeetingSummaryTemplateDeleteRequest"];
+      };
+    };
+    responses: {
+      /** @description Pending Sponsor confirmation receipt or canonical dry-run plan when dry_run is true. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentMeetingSummaryTemplateDeleteResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      413: components["responses"]["PayloadTooLarge"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  updateAgentMeetingTemplate: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        templateId: string;
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentMeetingSummaryTemplateUpdateRequest"];
+      };
+    };
+    responses: {
+      /** @description Updated custom summary template or canonical dry-run plan when dry_run is true. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentMeetingSummaryTemplateUpdateResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      413: components["responses"]["PayloadTooLarge"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  setAgentMeetingTemplateFavorite: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        templateId: string;
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentMeetingSummaryTemplateFavoriteRequest"];
+      };
+    };
+    responses: {
+      /** @description Updated template favorite state or canonical dry-run plan when dry_run is true. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentMeetingSummaryTemplateFavoriteResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      413: components["responses"]["PayloadTooLarge"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  setAgentMeetingSeriesDefault: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        calendarSeriesId: string;
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentMeetingSeriesDefaultSetRequest"];
+      };
+    };
+    responses: {
+      /** @description Saved recurring series default or canonical dry-run plan when dry_run is true. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentMeetingSeriesDefaultSetResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      413: components["responses"]["PayloadTooLarge"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  deleteAgentMeetingSeriesDefault: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        calendarSeriesId: string;
+      };
+      cookie?: never;
+    };
+    requestBody?: {
+      content: {
+        "application/json": components["schemas"]["AgentMeetingSeriesDefaultDeleteRequest"];
+      };
+    };
+    responses: {
+      /** @description Series default removal result or canonical dry-run plan when dry_run is true. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentMeetingSeriesDefaultDeleteResponse"];
         };
       };
       400: components["responses"]["BadRequest"];
@@ -20464,6 +21314,186 @@ export interface operations {
       403: components["responses"]["Forbidden"];
       404: components["responses"]["NotFound"];
       409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  searchAgentLibraryDocuments: {
+    parameters: {
+      query: {
+        q: string;
+        cursor?: string;
+        limit?: number;
+      };
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Sanitized Library Document search page for the bound Human owner. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentLibraryDocumentSearchResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  getAgentLibraryStorageSummary: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Sanitized Library storage summary for the bound Human owner. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentLibraryStorageSummaryResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  listAgentLibraryTrash: {
+    parameters: {
+      query?: {
+        cursor?: string;
+        limit?: number;
+      };
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Sanitized Library Trash page for the bound Human owner. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentLibraryTrashListResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  moveAgentLibraryDocumentsToTrash: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentLibraryTrashMoveRequest"];
+      };
+    };
+    responses: {
+      /** @description Soft-trash result or canonical dry-run plan when dry_run is true. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentLibraryTrashMoveResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      413: components["responses"]["PayloadTooLarge"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  restoreAgentLibraryTrashDocument: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentLibraryTrashRestoreRequest"];
+      };
+    };
+    responses: {
+      /** @description Restore result or canonical dry-run plan when dry_run is true. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentLibraryTrashRestoreResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      413: components["responses"]["PayloadTooLarge"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  purgeAgentLibraryTrash: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentLibraryTrashPurgeRequest"];
+      };
+    };
+    responses: {
+      /** @description Sponsor confirmation card created or reused (CLI exits with code 6), or canonical dry-run plan when dry_run is true. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentLibraryTrashPurgeResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      413: components["responses"]["PayloadTooLarge"];
       503: components["responses"]["ServiceUnavailable"];
       default: components["responses"]["InternalError"];
     };

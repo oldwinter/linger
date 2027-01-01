@@ -127,13 +127,24 @@ func TestEnsureRejectsASkillPackageThatIsNotItsDigest(t *testing.T) {
 
 func TestSkillPackageRejectsUnsafeArchives(t *testing.T) {
 	for name, entries := range map[string][]zipEntry{
-		"parent path":      {{name: "SKILL.md"}, {name: "../escape.txt"}},
-		"absolute path":    {{name: "SKILL.md"}, {name: "/etc/passwd"}},
-		"symbolic link":    {{name: "SKILL.md"}, {name: "link", mode: os.ModeSymlink | 0o777}},
-		"no Skill":         {{name: "README.md"}},
-		"two wrappers":     {{name: "a/SKILL.md"}, {name: "b/other.md"}},
-		"case duplicate":   {{name: "SKILL.md"}, {name: "Notes.md"}, {name: "notes.md"}},
-		"dot segment path": {{name: "SKILL.md"}, {name: "a/./b.md"}},
+		"parent path":             {{name: "SKILL.md"}, {name: "../escape.txt"}},
+		"absolute path":           {{name: "SKILL.md"}, {name: "/etc/passwd"}},
+		"symbolic link":           {{name: "SKILL.md"}, {name: "link", mode: os.ModeSymlink | 0o777}},
+		"no Skill":                {{name: "README.md"}},
+		"two wrappers":            {{name: "a/SKILL.md"}, {name: "b/other.md"}},
+		"case duplicate":          {{name: "SKILL.md"}, {name: "Notes.md"}, {name: "notes.md"}},
+		"dot segment path":        {{name: "SKILL.md"}, {name: "a/./b.md"}},
+		"ads colon":               {{name: "SKILL.md"}, {name: "references/note.txt:ads"}},
+		"ntfs data stream":        {{name: "SKILL.md"}, {name: "references/sub::$DATA"}},
+		"backslash traversal":     {{name: "SKILL.md"}, {name: `references/a\..\b.md`}},
+		"windows angle bracket":   {{name: "SKILL.md"}, {name: "references/foo<bar>.md"}},
+		"windows quote":           {{name: "SKILL.md"}, {name: `references/foo"bar.md`}},
+		"windows pipe":            {{name: "SKILL.md"}, {name: "references/foo|bar.md"}},
+		"windows wildcard":        {{name: "SKILL.md"}, {name: "references/foo?bar*.md"}},
+		"windows dos device":      {{name: "SKILL.md"}, {name: "references/CONIN$.md"}},
+		"windows superscript dos": {{name: "SKILL.md"}, {name: "references/COM\u00b9.md"}},
+		"windows trailing dot":    {{name: "SKILL.md"}, {name: "references/trailing."}},
+		"windows trailing space":  {{name: "SKILL.md"}, {name: "references/trailing "}},
 	} {
 		if _, err := extractSkillPackage(skillArchive(t, entries), filepath.Join(t.TempDir(), "files")); err == nil {
 			t.Fatalf("%s was extracted", name)

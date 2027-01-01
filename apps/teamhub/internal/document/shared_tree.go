@@ -41,6 +41,12 @@ const getSharedTreeSQL = `
 		WITH principal AS MATERIALIZED (
 			SELECT actor.id,actor.tenant_id FROM actors actor
 			WHERE actor.account_id=$1 AND actor.tenant_id=$2 AND actor.kind='human'
+			  AND NOT EXISTS (
+			      SELECT 1 FROM enterprise_memberships em
+			      WHERE em.tenant_id=actor.tenant_id
+			        AND em.account_id=actor.account_id
+			        AND em.status IN ('suspended', 'offboarded')
+			  )
 		), owned_agents AS MATERIALIZED (
 			SELECT reg.actor_id
 			FROM agent_registrations reg
@@ -127,7 +133,15 @@ func (s *Service) GetSharedTree(ctx context.Context, accountID, tenantID string)
 	if accountID == "" || tenantID == "" || invalidDocumentText(accountID) || invalidDocumentText(tenantID) {
 		return nil, ErrInvalidInput
 	}
-	rows, err := s.pool.Query(ctx, getSharedTreeSQL, accountID, tenantID)
+	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, _, err := personalTreePrincipal(ctx, tx, accountID, tenantID); err != nil {
+		return nil, err
+	}
+	rows, err := tx.Query(ctx, getSharedTreeSQL, accountID, tenantID)
 	if err != nil {
 		return nil, err
 	}
@@ -165,7 +179,14 @@ func (s *Service) GetSharedTree(ctx context.Context, accountID, tenantID string)
 		}
 		items = append(items, item)
 	}
-	return items, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	rows.Close()
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 func invalidOptionalParentID(parentID *string) bool {
@@ -187,7 +208,7 @@ func (s *Service) CreateSharedFolder(ctx context.Context, input SharedFolderInpu
 	if err = lockSharedTree(ctx, tx, input.AccountID, input.TenantID); err != nil {
 		return Placement{}, err
 	}
-	actor, err := resolveActiveHumanActorTx(ctx, tx, input.AccountID, input.TenantID)
+	_, actor, err := personalTreePrincipal(ctx, tx, input.AccountID, input.TenantID)
 	if err != nil {
 		return Placement{}, err
 	}
@@ -229,6 +250,9 @@ func (s *Service) UpdateSharedFolder(ctx context.Context, input UpdateSharedFold
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	if err = lockSharedTree(ctx, tx, input.AccountID, input.TenantID); err != nil {
+		return Placement{}, err
+	}
+	if _, _, err = personalTreePrincipal(ctx, tx, input.AccountID, input.TenantID); err != nil {
 		return Placement{}, err
 	}
 	item, err := getSharedFolder(ctx, tx, input.AccountID, input.TenantID, input.FolderID)
@@ -295,7 +319,7 @@ func (s *Service) MoveSharedDocument(ctx context.Context, input MoveSharedDocume
 	if err = lockSharedTree(ctx, tx, input.AccountID, input.TenantID); err != nil {
 		return Placement{}, err
 	}
-	actor, err := resolveActiveHumanActorTx(ctx, tx, input.AccountID, input.TenantID)
+	_, actor, err := personalTreePrincipal(ctx, tx, input.AccountID, input.TenantID)
 	if err != nil {
 		return Placement{}, err
 	}
@@ -347,7 +371,7 @@ func lockSharedTree(ctx context.Context, tx pgx.Tx, accountID, tenantID string) 
 
 func getSharedFolder(ctx context.Context, tx pgx.Tx, accountID, tenantID, id string) (Placement, error) {
 	var item Placement
-	err := tx.QueryRow(ctx, `SELECT folder.id,'folder',folder.name,'',folder.parent_id,folder.sort_key,folder.created_at,folder.updated_at FROM document_placements folder JOIN actors actor ON actor.id=folder.owner_human_actor_id AND actor.tenant_id=folder.tenant_id WHERE actor.account_id=$1 AND actor.tenant_id=$2 AND actor.kind='human' AND folder.id=$3 AND folder.scope_kind='shared' AND folder.node_kind='folder' AND folder.deleted_at IS NULL FOR UPDATE OF folder`, accountID, tenantID, id).Scan(&item.ID, &item.NodeKind, &item.Name, &item.DocumentID, &item.ParentID, &item.SortKey, &item.CreatedAt, &item.UpdatedAt)
+	err := tx.QueryRow(ctx, `SELECT folder.id,'folder',folder.name,'',folder.parent_id,folder.sort_key,folder.created_at,folder.updated_at FROM document_placements folder JOIN actors actor ON actor.id=folder.owner_human_actor_id AND actor.tenant_id=folder.tenant_id WHERE actor.account_id=$1 AND actor.tenant_id=$2 AND actor.kind='human' AND folder.id=$3 AND folder.scope_kind='shared' AND folder.node_kind='folder' AND folder.deleted_at IS NULL AND NOT EXISTS (SELECT 1 FROM enterprise_memberships em WHERE em.tenant_id=actor.tenant_id AND em.account_id=actor.account_id AND em.status IN ('suspended', 'offboarded')) FOR UPDATE OF folder`, accountID, tenantID, id).Scan(&item.ID, &item.NodeKind, &item.Name, &item.DocumentID, &item.ParentID, &item.SortKey, &item.CreatedAt, &item.UpdatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Placement{}, ErrNotFound
 	}

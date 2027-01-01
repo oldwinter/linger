@@ -1944,4 +1944,354 @@ describe("MCP progressive discovery and governed invocation", () => {
       /exceeds maximum list length \(64\)/u,
     );
   });
+
+  it("P0-4: honors schema maxItems up to 200 for docs trash move/purge document_ids and rejects 201 before HTTP", async () => {
+    const seenCounts: Array<{ path: string; count: number }> = [];
+    const { server, callTool, fetcher } = createConfiguredServer(
+      async (input, init) => {
+        const urlText = requestUrlText(input);
+        const bodyText =
+          input instanceof Request
+            ? await input.clone().text()
+            : requestBodyText(init?.body);
+        const body = bodyText
+          ? (JSON.parse(bodyText) as { document_ids?: string[] })
+          : {};
+        if (urlText.endsWith("/api/agent/v1/library/trash/move")) {
+          seenCounts.push({
+            path: "move",
+            count: body.document_ids?.length ?? 0,
+          });
+          return Response.json({
+            succeeded: body.document_ids ?? [],
+            failed: [],
+            state_version: `ltrashv1:${"a".repeat(64)}`,
+          });
+        }
+        if (urlText.endsWith("/api/agent/v1/library/trash/purge")) {
+          seenCounts.push({
+            path: "purge",
+            count: body.document_ids?.length ?? 0,
+          });
+          return Response.json({
+            status: "pending_confirmation",
+            approval_request_id: "dec_mcp_purge_1",
+            room_id: "room_one",
+            message_id: "msg_mcp_purge_1",
+            expires_at: "2026-12-30T10:15:00Z",
+            action_code: "docs.trash.purge",
+            action_summary: "Permanently purge 200 eligible Document(s)",
+          });
+        }
+        throw new Error(`Unexpected URL: ${urlText}`);
+      },
+    );
+
+    const ids65 = Array.from({ length: 65 }, (_, i) => `doc_${i + 1}`);
+    const ids200 = Array.from({ length: 200 }, (_, i) => `doc_${i + 1}`);
+    const ids201 = Array.from({ length: 201 }, (_, i) => `doc_${i + 1}`);
+
+    const move65 = await callTool("invoke_capability", {
+      command: "docs trash move",
+      args: { document_ids: ids65 },
+    });
+    expect(move65.isError).toBe(false);
+
+    const purge200 = await callTool("invoke_capability", {
+      command: "docs trash purge",
+      args: { document_ids: ids200, rationale: "Bulk cleanup" },
+    });
+    expect(purge200.isError).toBe(false);
+    expect(seenCounts).toEqual([
+      { path: "move", count: 65 },
+      { path: "purge", count: 200 },
+    ]);
+
+    const callsBefore201 = fetcher.mock.calls.length;
+    const raw201 = (await server.handleRawJson(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 4,
+        method: "tools/call",
+        params: {
+          name: "invoke_capability",
+          arguments: {
+            command: "docs trash move",
+            args: { document_ids: ids201 },
+          },
+        },
+      }),
+    )) as { error?: { code: number; message: string } };
+    expect(raw201.error?.code).toBe(JSONRPC_ERROR.INVALID_PARAMS);
+    expect(raw201.error?.message).toMatch(
+      /exceeds maximum list length \(200\)/u,
+    );
+    expect(fetcher.mock.calls.length).toBe(callsBefore201);
+  });
+
+  it("P0-4 R2: rejects invalid docs trash purge selectors (all=false, empty, conflicting) before HTTP in MCP invoke_capability", async () => {
+    const receivedBodies: Array<Record<string, unknown>> = [];
+    const { server, callTool, fetcher } = createConfiguredServer(
+      async (input, init) => {
+        const urlText = requestUrlText(input);
+        const bodyText =
+          input instanceof Request
+            ? await input.clone().text()
+            : requestBodyText(init?.body);
+        const body = bodyText
+          ? (JSON.parse(bodyText) as Record<string, unknown>)
+          : {};
+        if (urlText.endsWith("/api/agent/v1/library/trash/purge")) {
+          receivedBodies.push(body);
+          return Response.json({
+            status: "pending_confirmation",
+            approval_request_id: "dec_mcp_purge_r2",
+            room_id: "room_one",
+            message_id: "msg_mcp_purge_r2",
+            expires_at: "2026-12-30T10:15:00Z",
+            action_code: "docs.trash.purge",
+            action_summary: "Permanently purge trashed Document(s)",
+          });
+        }
+        throw new Error(`Unexpected URL: ${urlText}`);
+      },
+    );
+
+    const invalidArgsList: Array<Record<string, unknown>> = [
+      { all: false, document_ids: ["doc_1"] },
+      { all: false },
+      {},
+      { all: true, document_ids: ["doc_1"] },
+      { "--all": false, "document-ids": ["doc_1"] },
+      { all: false, document_id: ["doc_1"] },
+      { all: true, document_id: ["doc_1"] },
+      { positionals: [], all: true, document_id: [] },
+      { _positionals: [], all: true, document_id: [] },
+      { positionals: [], all: false, document_ids: ["doc_1"] },
+      { document_id: [] },
+      { _positionals: ["extra"], all: true, document_id: [] },
+      { _positionals: ["extra"], all: true, document_ids: ["doc_1"] },
+    ];
+    for (let i = 0; i < invalidArgsList.length; i += 1) {
+      const invalidArgs = invalidArgsList[i]!;
+      const raw = (await server.handleRawJson(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 100 + i,
+          method: "tools/call",
+          params: {
+            name: "invoke_capability",
+            arguments: {
+              command: "docs trash purge",
+              args: invalidArgs,
+            },
+          },
+        }),
+      )) as { error?: { code: number; message: string } };
+      expect(raw.error?.code, JSON.stringify(invalidArgs)).toBe(
+        JSONRPC_ERROR.INVALID_PARAMS,
+      );
+    }
+    expect(fetcher).not.toHaveBeenCalled();
+
+    const validAll = await callTool("invoke_capability", {
+      command: "docs trash purge",
+      args: { all: true },
+    });
+    expect(validAll.isError).toBe(false);
+
+    const validAllDryFalse = await callTool("invoke_capability", {
+      command: "docs trash purge",
+      args: { all: true, dry_run: false },
+    });
+    expect(validAllDryFalse.isError).toBe(false);
+
+    const validIds = await callTool("invoke_capability", {
+      command: "docs trash purge",
+      args: { document_ids: ["doc_1"] },
+    });
+    expect(validIds.isError).toBe(false);
+
+    const validSingularId = await callTool("invoke_capability", {
+      command: "docs trash purge",
+      args: { document_id: ["doc_2"] },
+    });
+    expect(validSingularId.isError).toBe(false);
+
+    expect(receivedBodies).toEqual([
+      { purge_all: true, operation_id: expect.any(String) },
+      { purge_all: true, operation_id: expect.any(String) },
+      { document_ids: ["doc_1"], operation_id: expect.any(String) },
+      { document_ids: ["doc_2"], operation_id: expect.any(String) },
+    ]);
+  });
+
+  it("P0-5b: supports Meeting Workspace templates, preferences, and series-defaults via MCP object args and enforces input-schema-guard", async () => {
+    const received: Array<{
+      method: string;
+      url: string;
+      body: Record<string, unknown>;
+    }> = [];
+    const { server, callTool, fetcher } = createConfiguredServer(
+      async (input, init) => {
+        const urlText = requestUrlText(input);
+        const method =
+          input instanceof Request ? input.method : (init?.method ?? "GET");
+        const bodyText =
+          input instanceof Request
+            ? await input.clone().text()
+            : requestBodyText(init?.body);
+        const body = bodyText
+          ? (JSON.parse(bodyText) as Record<string, unknown>)
+          : {};
+        received.push({ method, url: urlText, body });
+        if (
+          urlText.endsWith("/api/agent/v1/meetings/templates") &&
+          method === "POST"
+        ) {
+          return Response.json(
+            {
+              id: "mstpl_mcp_1",
+              slug: body.slug,
+              is_builtin: false,
+              is_favorite: false,
+              name: { en: body.name_en, zh_cn: "" },
+              description: { en: "", zh_cn: "" },
+              sections: body.sections ?? [],
+              prompt_instructions: "",
+              allowed_variables: body.allowed_variables ?? [],
+              default_length_mode: "concise",
+              state_version: "mtpl1:mstpl_mcp_1:0123456789abcdef",
+            },
+            { status: 201 },
+          );
+        }
+        if (
+          urlText.endsWith(
+            "/api/agent/v1/meetings/templates/one_on_one/favorite",
+          )
+        ) {
+          return Response.json({
+            id: "one_on_one",
+            slug: "one_on_one",
+            is_builtin: true,
+            is_favorite: body.is_favorite === true,
+            name: { en: "1:1", zh_cn: "" },
+            description: { en: "", zh_cn: "" },
+            sections: [],
+            prompt_instructions: "",
+            allowed_variables: [],
+            default_length_mode: "standard",
+            state_version: "mtpl1:one_on_one:fedcba9876543210",
+          });
+        }
+        if (
+          urlText.endsWith("/api/agent/v1/meetings/templates/mstpl_mcp_1") &&
+          method === "DELETE"
+        ) {
+          return Response.json({
+            status: "pending_confirmation",
+            approval_request_id: "dec_mcp_tpl_del_1",
+            room_id: "room_one",
+            message_id: "msg_mcp_tpl_del_1",
+            expires_at: "2026-12-30T10:15:00Z",
+            action_code: "meetings.templates.delete",
+            action_summary: "Permanently delete custom template mstpl_mcp_1",
+          });
+        }
+        throw new Error(`Unexpected URL: ${method} ${urlText}`);
+      },
+    );
+
+    // 1. Guard rejects boolean=false and conflicting/missing favorite selectors before any HTTP call.
+    const invalidCalls: ReadonlyArray<{
+      command: string;
+      args: Record<string, unknown>;
+    }> = [
+      {
+        command: "meetings templates favorite",
+        args: { template_id: "one_on_one", favorite: false },
+      },
+      {
+        command: "meetings templates favorite",
+        args: { template_id: "one_on_one", no_favorite: false },
+      },
+      {
+        command: "meetings templates favorite",
+        args: { template_id: "one_on_one", favorite: true, no_favorite: true },
+      },
+      {
+        command: "meetings templates favorite",
+        args: { template_id: "one_on_one" },
+      },
+      {
+        command: "meetings preferences set",
+        args: { auto_summarize: false },
+      },
+      {
+        command: "meetings preferences set",
+        args: { clear_self_speaker_profile: false },
+      },
+    ];
+    for (let i = 0; i < invalidCalls.length; i += 1) {
+      const item = invalidCalls[i]!;
+      const raw = (await server.handleRawJson(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 500 + i,
+          method: "tools/call",
+          params: {
+            name: "invoke_capability",
+            arguments: item,
+          },
+        }),
+      )) as { error?: { code: number; message: string } };
+      expect(raw.error?.code, JSON.stringify(item)).toBe(
+        JSONRPC_ERROR.INVALID_PARAMS,
+      );
+    }
+    expect(fetcher).not.toHaveBeenCalled();
+
+    // 2. Object args with `sections_json` array of objects and `allowed_variables` array convert cleanly.
+    const created = await callTool("invoke_capability", {
+      command: "meetings templates create",
+      args: {
+        slug: "mcp_sync",
+        name_en: "MCP Sync",
+        sections_json: [{ key: "decisions", heading_en: "Decisions" }],
+        allowed_variables: ["meeting_title", "attendees"],
+        default_length: "concise",
+      },
+    });
+    expect(created.isError).toBe(false);
+    expect(received[0]?.body).toMatchObject({
+      slug: "mcp_sync",
+      name_en: "MCP Sync",
+      sections: [{ key: "decisions", heading_en: "Decisions" }],
+      allowed_variables: ["meeting_title", "attendees"],
+      default_length_mode: "concise",
+    });
+
+    // 3. Valid `meetings templates favorite` with `no_favorite: true` passes guard and sends `is_favorite: false`.
+    const unpinned = await callTool("invoke_capability", {
+      command: "meetings templates favorite",
+      args: { template_id: "one_on_one", no_favorite: true },
+    });
+    expect(unpinned.isError).toBe(false);
+    expect(received[1]?.body).toMatchObject({ is_favorite: false });
+
+    // 4. Tier C `meetings templates delete` maps exit-code 6 to MCP `approval_required` receipt.
+    const delCard = await callTool("invoke_capability", {
+      command: "meetings templates delete",
+      args: { template_id: "mstpl_mcp_1", rationale: "Retired" },
+    });
+    expect(delCard.isError).toBe(false);
+    expect(delCard.parsed).toMatchObject({
+      status: "approval_required",
+      exit_code: 6,
+      request_id: "dec_mcp_tpl_del_1",
+      action: "meetings.templates.delete",
+      next_action: "wait_for_approval",
+    });
+  });
 });

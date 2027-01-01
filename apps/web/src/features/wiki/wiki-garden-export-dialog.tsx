@@ -4,7 +4,6 @@ import {
   Copy01Icon,
   Delete02Icon,
   Download04Icon,
-  LinkSquare02Icon,
   PencilEdit01Icon,
   RefreshIcon,
   Shield01Icon,
@@ -43,6 +42,10 @@ import { useT } from "@/i18n/use-translation";
 import { uxA11yW2Messages as uxa } from "@/i18n/ux-a11y-w2.messages";
 import { compactAriaTarget } from "@/lib/aria-target";
 import { formatDateTime } from "@/lib/date-format";
+import {
+  normalizePageRedactions,
+  normalizeSecretFindings,
+} from "@/lib/garden-payload-guards";
 
 import { WikiMarkdownDiffView, type WikiDiffViewMode } from "./wiki-diff-view";
 import { formatWikiCollectionLabel } from "./wiki-display-state";
@@ -55,7 +58,13 @@ import {
   SEVERITY_MESSAGES,
 } from "./wiki-garden-format";
 import { wikiLivingMessages as m } from "./wiki-living.messages";
+import { WikiGardenSnapshotBanner } from "./wiki-garden-snapshot-banner";
 import { wikiDocumentPath } from "./wiki-routes";
+import {
+  buildAbsoluteShareUrl,
+  normalizeWikiGardenPublishApprovals,
+  normalizeWikiGardenSnapshots,
+} from "./wiki-share-url";
 
 export type WikiGardenLinkFormat = components["schemas"]["WikiSyncLinkFormat"];
 export type WikiGardenExportPage =
@@ -125,15 +134,15 @@ function extractBlockedGardenPayload(
 ): WikiGardenBlockedResponse | null {
   if (!candidate || typeof candidate !== "object") return null;
   const obj = candidate as Partial<WikiGardenBlockedResponse>;
-  if (obj.blocked === true && Array.isArray(obj.findings)) {
-    return {
-      blocked: true,
-      code: typeof obj.code === "string" ? obj.code : "SECRET_SCAN_BLOCKED",
-      message: typeof obj.message === "string" ? obj.message : fallbackMessage,
-      findings: obj.findings,
-    };
-  }
-  return null;
+  if (obj.blocked !== true) return null;
+  return {
+    blocked: true,
+    code: typeof obj.code === "string" ? obj.code : "SECRET_SCAN_BLOCKED",
+    message: typeof obj.message === "string" ? obj.message : fallbackMessage,
+    findings: normalizeSecretFindings(
+      obj.findings,
+    ) as WikiGardenBlockedResponse["findings"],
+  };
 }
 
 /**
@@ -162,7 +171,7 @@ export async function requestWikiGardenExport(
       if (blocked) return { blocked: true, response: blocked };
     }
     const page = result.data?.pages?.[0];
-    if (!page) {
+    if (!page || typeof page !== "object" || Array.isArray(page)) {
       throw new Error("Public Garden export returned no matching page.");
     }
     return { blocked: false, page };
@@ -185,7 +194,7 @@ export async function fetchWikiGardenPublishApprovals(
       params: { path: { tenantId } },
     },
   );
-  return Array.isArray(result.data?.items) ? result.data.items : [];
+  return normalizeWikiGardenPublishApprovals(result.data?.items);
 }
 
 export async function updateWikiGardenPublishApprovals(
@@ -200,7 +209,7 @@ export async function updateWikiGardenPublishApprovals(
       body: { updates },
     },
   );
-  return Array.isArray(result.data?.items) ? result.data.items : [];
+  return normalizeWikiGardenPublishApprovals(result.data?.items);
 }
 
 export async function fetchWikiGardenSnapshots(
@@ -213,7 +222,7 @@ export async function fetchWikiGardenSnapshots(
       params: { path: { tenantId } },
     },
   );
-  return Array.isArray(result.data?.items) ? result.data.items : [];
+  return normalizeWikiGardenSnapshots(result.data?.items);
 }
 
 export async function createWikiGardenSnapshot(
@@ -236,7 +245,11 @@ export async function createWikiGardenSnapshot(
       );
       if (blocked) return { blocked: true, response: blocked };
     }
-    if (!result.data) {
+    if (
+      !result.data ||
+      typeof result.data !== "object" ||
+      Array.isArray(result.data)
+    ) {
       throw new Error("Public Garden snapshot creation returned no payload.");
     }
     return { blocked: false, snapshot: result.data };
@@ -282,14 +295,6 @@ function triggerMarkdownDownload(
   anchor.click();
   anchor.remove();
   window.setTimeout(() => URL.revokeObjectURL(url), 1000);
-}
-
-function buildAbsoluteShareUrl(sharePath: string | undefined): string {
-  if (!sharePath) return "";
-  if (typeof window === "undefined" || !window.location?.origin) {
-    return sharePath;
-  }
-  return `${window.location.origin}${sharePath}`;
 }
 
 function SpaWikiLink({
@@ -379,9 +384,7 @@ function GardenBlockedAlertCard({
   tenantId: string;
 }) {
   const t = useT();
-  const findings = Array.isArray(blockedResponse.findings)
-    ? blockedResponse.findings
-    : [];
+  const findings = normalizeSecretFindings(blockedResponse?.findings);
 
   return (
     <div
@@ -394,37 +397,32 @@ function GardenBlockedAlertCard({
           <div className="flex flex-wrap items-center gap-2">
             <p className="text-sm font-semibold">{t(m.gardenBlockedTitle)}</p>
             <span className="rounded-full border border-current/30 px-2 py-0.5 text-[11px] font-medium">
-              {t(m.gardenFindingCount, {
-                count: findings.length,
-              })}
+              {t(m.gardenFindingCount, { count: findings.length })}
             </span>
           </div>
           <p className="mt-1 text-xs opacity-90">{t(m.gardenBlockedSummary)}</p>
         </div>
       </div>
       <ul className="space-y-1.5 text-xs">
-        {findings.map((finding) => {
-          const sevMsg = lookupMessage(
-            SEVERITY_MESSAGES,
-            finding.severity ?? "",
-          );
-          const ruleMsg = lookupMessage(
-            SECRET_RULE_MESSAGES,
-            finding.rule ?? "",
-          );
+        {findings.map((finding, index) => {
+          const sevMsg = lookupMessage(SEVERITY_MESSAGES, finding.severity);
+          const ruleMsg = lookupMessage(SECRET_RULE_MESSAGES, finding.rule);
           const sevLabel = sevMsg ? t(sevMsg) : finding.severity;
           const ruleLabel = ruleMsg ? t(ruleMsg) : finding.rule;
           const matchedDocId =
             fileToDocumentId.get(normalizeFindingFileKey(finding.file)) ??
             fallbackDocumentId;
+          const ariaTarget = compactAriaTarget(
+            finding.file || finding.masked_location,
+          );
           return (
             <li
               className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-current/20 bg-app-surface/70 px-3 py-2 text-app-ink"
               data-rule={finding.rule}
-              key={`${finding.file}:${finding.line}:${finding.column}:${finding.rule}`}
+              key={`${finding.file}:${finding.line}:${finding.column}:${finding.rule}:${index}`}
             >
               <span className="font-mono font-medium [overflow-wrap:anywhere]">
-                {formatMaskedLocation(finding.masked_location ?? "", t)}
+                {formatMaskedLocation(finding.masked_location, t)}
               </span>
               <div className="flex flex-wrap items-center gap-2">
                 <span
@@ -436,12 +434,8 @@ function GardenBlockedAlertCard({
                 {matchedDocId ? (
                   <RouterAwareWikiLink
                     ariaLabel={
-                      compactAriaTarget(finding.file || finding.masked_location)
-                        ? t(uxa.editBlockedPageTarget, {
-                            target: compactAriaTarget(
-                              finding.file || finding.masked_location,
-                            ),
-                          })
+                      ariaTarget
+                        ? t(uxa.editBlockedPageTarget, { target: ariaTarget })
                         : undefined
                     }
                     className="inline-flex min-h-11 items-center gap-1 rounded border border-app-border bg-app-surface px-2.5 py-1 text-[11px] font-medium text-app-ink hover:bg-app-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:min-h-8"
@@ -675,13 +669,8 @@ export function WikiGardenExportDialog({
   const outcome = exportQuery.data;
   const safePage = outcome && !outcome.blocked ? outcome.page : null;
   const blockedResponse = outcome && outcome.blocked ? outcome.response : null;
-  const redactions = Array.isArray(safePage?.redactions)
-    ? safePage.redactions
-    : [];
-  const totalRedactions = redactions.reduce(
-    (sum, item) => sum + (Number.isFinite(item?.count) ? item.count : 0),
-    0,
-  );
+  const redactions = normalizePageRedactions(safePage?.redactions);
+  const totalRedactions = redactions.reduce((sum, item) => sum + item.count, 0);
 
   const sanitizedMarkdown =
     typeof safePage?.sanitized_markdown === "string"
@@ -693,7 +682,7 @@ export function WikiGardenExportDialog({
       : "";
 
   const approvals = useMemo(
-    () => (Array.isArray(approvalsQuery.data) ? approvalsQuery.data : []),
+    () => normalizeWikiGardenPublishApprovals(approvalsQuery.data),
     [approvalsQuery.data],
   );
   const eligibleApprovals = useMemo(
@@ -726,7 +715,7 @@ export function WikiGardenExportDialog({
   }, [approvals]);
 
   const snapshots = useMemo(
-    () => (Array.isArray(snapshotsQuery.data) ? snapshotsQuery.data : []),
+    () => normalizeWikiGardenSnapshots(snapshotsQuery.data),
     [snapshotsQuery.data],
   );
 
@@ -1069,16 +1058,18 @@ export function WikiGardenExportDialog({
                     className="flex flex-nowrap gap-1.5 overflow-x-auto pb-1 sm:flex-wrap sm:overflow-visible sm:pb-0"
                     data-testid="garden-redaction-pills"
                   >
-                    {redactions.map((item) => {
+                    {redactions.map((item, index) => {
                       const kindMsg = lookupMessage(
                         REDACTION_KIND_MESSAGES,
                         item.kind,
                       );
-                      const label = kindMsg ? t(kindMsg) : item.description;
+                      const label = kindMsg
+                        ? t(kindMsg)
+                        : item.description || item.kind;
                       return (
                         <span
                           className="shrink-0 whitespace-nowrap rounded-md border border-app-border bg-app-surface-soft px-2 py-1 text-[11px] text-app-muted"
-                          key={item.kind}
+                          key={`${item.kind}:${index}`}
                           title={label}
                         >
                           {label} ({item.count})
@@ -1301,61 +1292,13 @@ export function WikiGardenExportDialog({
         ) : (
           <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto pr-0.5">
             {createdSnapshot ? (
-              <div
-                className="rounded-lg border border-[var(--app-status-success-border)] bg-[var(--app-status-success-surface)] p-3 text-xs text-[var(--app-status-success-text)]"
-                role="status"
-              >
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <p className="font-semibold">
-                    {t(m.gardenSnapshotCreatedTitle)}
-                  </p>
-                  <div className="flex flex-wrap items-center gap-2">
-                    <Button
-                      className="h-auto min-h-11 sm:min-h-8"
-                      onClick={() =>
-                        void handleCopySnapshotLink(createdSnapshot.share_path)
-                      }
-                      size="compact"
-                      tone="secondary"
-                    >
-                      <Icon
-                        icon={
-                          snapshotCopyState === "copied"
-                            ? CheckmarkCircle02Icon
-                            : Copy01Icon
-                        }
-                        size={13}
-                      />
-                      <span>
-                        {snapshotCopyState === "copied"
-                          ? t(m.gardenSnapshotCopiedLink)
-                          : snapshotCopyState === "failed"
-                            ? t(m.gardenCopyFailed)
-                            : t(m.gardenSnapshotCopyLink)}
-                      </span>
-                    </Button>
-                    {createdSnapshot.share_path ? (
-                      <a
-                        className="inline-flex min-h-11 items-center gap-1 rounded-md border border-app-border bg-app-surface px-2.5 py-1 font-medium text-app-ink hover:bg-app-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:min-h-8"
-                        href={createdSnapshot.share_path}
-                        rel="noopener noreferrer"
-                        target="_blank"
-                      >
-                        <Icon icon={LinkSquare02Icon} size={13} />
-                        <span>{t(m.gardenSnapshotOpenLink)}</span>
-                      </a>
-                    ) : null}
-                  </div>
-                </div>
-                <p className="mt-1 opacity-90">
-                  {t(m.gardenSnapshotCreatedHint)}
-                </p>
-                {createdSnapshot.share_path ? (
-                  <code className="mt-2 block overflow-x-auto rounded border border-current/20 bg-app-surface px-2.5 py-1.5 font-mono text-[11px] text-app-ink">
-                    {buildAbsoluteShareUrl(createdSnapshot.share_path)}
-                  </code>
-                ) : null}
-              </div>
+              <WikiGardenSnapshotBanner
+                copyState={snapshotCopyState}
+                onCopyLink={(sharePath) =>
+                  void handleCopySnapshotLink(sharePath)
+                }
+                snapshot={createdSnapshot}
+              />
             ) : null}
 
             <CompanionWikiGardenPublishBanner

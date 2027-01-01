@@ -67,6 +67,9 @@ func (s *ViewStore) skillMapping(ctx context.Context, skills []Skill, fetch func
 	mapping := Mapping{Kind: "skills", TargetPath: skillsTargetPath, Access: "read_only"}
 	names := make(map[string]struct{}, len(skills))
 	for _, skill := range skills {
+		if !validSkillPackageName(skill.PackageName) {
+			return Mapping{}, errors.New("Context View manifest Skill is invalid")
+		}
 		if _, duplicate := names[skill.PackageName]; duplicate {
 			return Mapping{}, errors.New("Context View names one Skill package twice")
 		}
@@ -311,21 +314,26 @@ func skillRootPrefix(entries []*zip.File) (string, error) {
 	return "", errors.New("Skill package must contain SKILL.md at its root or inside one wrapper directory")
 }
 
+// validSkillPackageName checks that a manifest Skill package name conforms to
+// the package naming grammar, fits within 64 bytes, and is a valid cross-platform
+// Windows path segment (rejecting reserved DOS device names, control characters,
+// stream separators, and trailing spaces or dots).
+func validSkillPackageName(name string) bool {
+	if len(name) > 64 || !packageNamePattern.MatchString(name) {
+		return false
+	}
+	return validateWindowsRelativePath(name) == nil
+}
+
 func safeSkillPath(name string) bool {
-	if name == "" || strings.ContainsAny(name, "\x00\\") || strings.HasPrefix(name, "/") ||
-		(len(name) >= 2 && name[1] == ':') {
+	if name == "" || strings.HasPrefix(name, "/") {
 		return false
 	}
 	trimmed := strings.TrimSuffix(name, "/")
 	if trimmed == "" || path.Clean(trimmed) != trimmed {
 		return false
 	}
-	for _, segment := range strings.Split(trimmed, "/") {
-		if segment == "" || segment == "." || segment == ".." {
-			return false
-		}
-	}
-	return true
+	return validateWindowsRelativePath(trimmed) == nil
 }
 
 // skillPackageDigest is TeamHub's content identity of a package, independent

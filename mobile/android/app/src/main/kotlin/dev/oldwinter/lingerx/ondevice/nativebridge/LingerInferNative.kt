@@ -1,7 +1,19 @@
 package dev.oldwinter.lingerx.ondevice.nativebridge
 
 import android.os.Build
+import android.util.Log
 import java.io.File
+import java.util.Locale
+
+/**
+ * Structured classification for failures while loading `liblinger_infer.so` / `liblinger_infer_jni.so`.
+ */
+enum class NativeLibraryLoadFailureKind {
+    NONE,
+    API_UNSUPPORTED,
+    MISSING_INFER_LIBRARY,
+    INCOMPATIBLE_OR_LOAD_FAILED,
+}
 
 /**
  * Result of attempting to load `liblinger_infer_jni.so` (and its dependency `liblinger_infer.so`).
@@ -10,7 +22,26 @@ data class NativeLibraryLoadResult(
     val loaded: Boolean,
     val apiSupported: Boolean,
     val reason: String? = null,
+    val failureKind: NativeLibraryLoadFailureKind = when {
+        loaded -> NativeLibraryLoadFailureKind.NONE
+        !apiSupported -> NativeLibraryLoadFailureKind.API_UNSUPPORTED
+        reason == LingerInferNative.MISSING_INFER_PACK_MESSAGE ||
+            LingerInferNative.looksLikeMissingNativeLibraryError(reason) ->
+            NativeLibraryLoadFailureKind.MISSING_INFER_LIBRARY
+        else -> NativeLibraryLoadFailureKind.INCOMPATIBLE_OR_LOAD_FAILED
+    },
 )
+
+/**
+ * Typed exception thrown when `LingerFastEngineManager` or [AndroidLingerInferNativeBridge]
+ * cannot initialize the GGML native runtime, preserving [failureKind] so callers never confuse
+ * missing engine packs with incompatible binaries, LiteRT failures, or model runtime errors.
+ */
+class InferPackLoadException(
+    val failureKind: NativeLibraryLoadFailureKind,
+    override val message: String,
+    cause: Throwable? = null,
+) : IllegalStateException(message, cause)
 
 /**
  * Exact JNI binding matching `oldwinter/linger-infer-android` v0.3.0 (ABI v3, backward-compatible
@@ -49,6 +80,14 @@ object LingerInferNative {
     const val SPECULATIVE_MTP: Int = 4
     const val SPECULATIVE_DFLASH2: Int = 5
 
+    private const val LOG_TAG: String = "LingerInferNative"
+
+    const val MISSING_INFER_PACK_MESSAGE: String =
+        "Native acceleration engine pack (infer_pack_base_arm64) is not installed. Install it from the Hardware Health card first."
+
+    const val FAILED_INFER_PACK_LOAD_MESSAGE: String =
+        "Native acceleration engine pack (infer_pack_base_arm64) failed to initialize. Reinstall the engine pack and try again."
+
     @Volatile
     private var loaded: Boolean = false
 
@@ -58,6 +97,47 @@ object LingerInferNative {
     private val loadLock = Any()
 
     fun isSdkSupported(sdkInt: Int = Build.VERSION.SDK_INT): Boolean = sdkInt >= MIN_ANDROID_API
+
+    private const val INFER_SO = """(?-i:liblinger_infer(?:_jni)?\.so)"""
+    private const val INFER_OPERAND = """(?:"(?:[^"\n]*/)?$INFER_SO"|(?:[^\s"]*/)?$INFER_SO)"""
+    private val missingInferSoPatterns = listOf(
+        Regex("""(?i)\b(?:library|file)\s+$INFER_OPERAND\s+not found\b"""),
+        Regex("""(?i)\bcouldn't find\s+$INFER_OPERAND(?=\s|$)"""),
+        Regex("""\bno\s+linger_infer(?:_jni)?\s+in\s+java\.library\.path\b"""),
+        Regex("""(?i)(?:^|\s)$INFER_OPERAND(?::?\s+(?:open\s+)?failed)?:?\s+\(?enoent\b"""),
+    )
+
+    internal fun looksLikeMissingNativeLibraryError(raw: String?): Boolean {
+        if (raw.isNullOrBlank()) return false
+        val text = raw.lowercase(Locale.ROOT)
+        if (text.contains("cannot locate symbol") ||
+            text.contains("undefined symbol") ||
+            text.contains("unexpected e_machine") ||
+            text.contains("instead of 64-bit") ||
+            text.contains("instead of 32-bit") ||
+            text.contains("is not accessible for the namespace")
+        ) {
+            return false
+        }
+        return missingInferSoPatterns.any { it.containsMatchIn(raw) }
+    }
+
+    internal fun classifyLoadFailure(raw: String?): NativeLibraryLoadFailureKind = when {
+        looksLikeMissingNativeLibraryError(raw) -> NativeLibraryLoadFailureKind.MISSING_INFER_LIBRARY
+        else -> NativeLibraryLoadFailureKind.INCOMPATIBLE_OR_LOAD_FAILED
+    }
+
+    internal fun sanitizeLoadFailureMessage(
+        raw: String?,
+        failureKind: NativeLibraryLoadFailureKind = classifyLoadFailure(raw),
+    ): String = when (failureKind) {
+        NativeLibraryLoadFailureKind.NONE -> ""
+        NativeLibraryLoadFailureKind.API_UNSUPPORTED ->
+            raw?.takeIf { it.isNotBlank() }
+                ?: "Linger Fast GGML runtime requires Android 10 (API $MIN_ANDROID_API) or newer."
+        NativeLibraryLoadFailureKind.MISSING_INFER_LIBRARY -> MISSING_INFER_PACK_MESSAGE
+        NativeLibraryLoadFailureKind.INCOMPATIBLE_OR_LOAD_FAILED -> FAILED_INFER_PACK_LOAD_MESSAGE
+    }
 
     /**
      * Loads `liblinger_infer_jni.so` safely on Android 10+ (API 29+).
@@ -74,14 +154,23 @@ object LingerInferNative {
                 loaded = false,
                 apiSupported = false,
                 reason = "Linger Fast GGML runtime requires Android 10 (API $MIN_ANDROID_API) or newer; current API is $sdkInt.",
+                failureKind = NativeLibraryLoadFailureKind.API_UNSUPPORTED,
             )
         }
         if (loaded) {
-            return NativeLibraryLoadResult(loaded = true, apiSupported = true)
+            return NativeLibraryLoadResult(
+                loaded = true,
+                apiSupported = true,
+                failureKind = NativeLibraryLoadFailureKind.NONE,
+            )
         }
         return synchronized(loadLock) {
             if (loaded) {
-                return@synchronized NativeLibraryLoadResult(loaded = true, apiSupported = true)
+                return@synchronized NativeLibraryLoadResult(
+                    loaded = true,
+                    apiSupported = true,
+                    failureKind = NativeLibraryLoadFailureKind.NONE,
+                )
             }
             val result = try {
                 if (nativeLibDir != null && nativeLibDir.isDirectory) {
@@ -91,22 +180,42 @@ object LingerInferNative {
                         loadPathFn(coreSo.absolutePath)
                         loadPathFn(jniSo.absolutePath)
                     } else {
+                        loadLibraryFn("linger_infer")
                         loadLibraryFn("linger_infer_jni")
                     }
                 } else {
+                    loadLibraryFn("linger_infer")
                     loadLibraryFn("linger_infer_jni")
                 }
                 loaded = true
                 lastFailureReason = null
-                NativeLibraryLoadResult(loaded = true, apiSupported = true)
+                NativeLibraryLoadResult(
+                    loaded = true,
+                    apiSupported = true,
+                    failureKind = NativeLibraryLoadFailureKind.NONE,
+                )
             } catch (err: UnsatisfiedLinkError) {
-                val msg = err.message ?: "liblinger_infer_jni.so is not installed on this device."
+                runCatching { Log.w(LOG_TAG, "Failed to load native inference library: ${err.message}", err) }
+                val failureKind = classifyLoadFailure(err.message)
+                val msg = sanitizeLoadFailureMessage(err.message, failureKind)
                 lastFailureReason = msg
-                NativeLibraryLoadResult(loaded = false, apiSupported = true, reason = msg)
+                NativeLibraryLoadResult(
+                    loaded = false,
+                    apiSupported = true,
+                    reason = msg,
+                    failureKind = failureKind,
+                )
             } catch (err: Throwable) {
-                val msg = err.message ?: "Failed to load liblinger_infer_jni.so."
+                runCatching { Log.w(LOG_TAG, "Unexpected error loading native inference library: ${err.message}", err) }
+                val failureKind = classifyLoadFailure(err.message)
+                val msg = sanitizeLoadFailureMessage(err.message, failureKind)
                 lastFailureReason = msg
-                NativeLibraryLoadResult(loaded = false, apiSupported = true, reason = msg)
+                NativeLibraryLoadResult(
+                    loaded = false,
+                    apiSupported = true,
+                    reason = msg,
+                    failureKind = failureKind,
+                )
             }
             result
         }
@@ -306,7 +415,13 @@ class AndroidLingerInferNativeBridge(
     private fun requireLoaded() {
         val res = ensureAvailable()
         if (!res.loaded) {
-            throw IllegalStateException(res.reason ?: "Linger Fast GGML native runtime is unavailable.")
+            val effectiveKind = if (!res.apiSupported) {
+                NativeLibraryLoadFailureKind.API_UNSUPPORTED
+            } else {
+                res.failureKind
+            }
+            val safeReason = LingerInferNative.sanitizeLoadFailureMessage(res.reason, effectiveKind)
+            throw InferPackLoadException(effectiveKind, safeReason)
         }
     }
 

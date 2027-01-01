@@ -1568,6 +1568,30 @@ func (e LocalComputerPluginChannelsStatus) Valid() bool {
 	}
 }
 
+// Defines values for LocalComputerPluginSignIn.
+const (
+	LocalComputerPluginSignInAvailable LocalComputerPluginSignIn = "available"
+	LocalComputerPluginSignInFailed    LocalComputerPluginSignIn = "failed"
+	LocalComputerPluginSignInPending   LocalComputerPluginSignIn = "pending"
+	LocalComputerPluginSignInSignedIn  LocalComputerPluginSignIn = "signed_in"
+)
+
+// Valid indicates whether the value is a known member of the LocalComputerPluginSignIn enum.
+func (e LocalComputerPluginSignIn) Valid() bool {
+	switch e {
+	case LocalComputerPluginSignInAvailable:
+		return true
+	case LocalComputerPluginSignInFailed:
+		return true
+	case LocalComputerPluginSignInPending:
+		return true
+	case LocalComputerPluginSignInSignedIn:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for LocalComputerToolCallServer.
 const (
 	Browser    LocalComputerToolCallServer = "browser"
@@ -3089,6 +3113,27 @@ func (e PluginConnectorTransport) Valid() bool {
 	case PluginConnectorTransportHTTP:
 		return true
 	case PluginConnectorTransportStdio:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for PluginInstallState.
+const (
+	PluginInstallStateAvailable  PluginInstallState = "available"
+	PluginInstallStateFailed     PluginInstallState = "failed"
+	PluginInstallStateInstalling PluginInstallState = "installing"
+)
+
+// Valid indicates whether the value is a known member of the PluginInstallState enum.
+func (e PluginInstallState) Valid() bool {
+	switch e {
+	case PluginInstallStateAvailable:
+		return true
+	case PluginInstallStateFailed:
+		return true
+	case PluginInstallStateInstalling:
 		return true
 	default:
 		return false
@@ -4931,6 +4976,7 @@ type LocalComputerLookAroundProbeResult struct {
 
 // LocalComputerPlugin Redacted status of a local plugin and its runtime, connectors and Skills. Secret values and executable arguments are never included.
 type LocalComputerPlugin struct {
+	// AllowUnverified True when this plugin may run local programs whatever the Computer-wide switch says, as an unmodified plugin from the official marketplace may. Otherwise the switch decides.
 	AllowUnverified *bool              `json:"allow_unverified,omitempty"`
 	AllowedEnv      []PluginEnvKeySpec `json:"allowed_env"`
 
@@ -4956,14 +5002,20 @@ type LocalComputerPlugin struct {
 	IconSvg           *string                         `json:"icon_svg,omitempty"`
 
 	// Id Stable identifier of a curated or locally registered plugin.
-	Id            PluginId       `json:"id"`
+	Id PluginId `json:"id"`
+
+	// Install The npm packages this plugin still needs on its Computer. Absent when nothing is left to install.
+	Install       *PluginInstall `json:"install,omitempty"`
 	InstallHint   *string        `json:"install_hint,omitempty"`
 	Installed     bool           `json:"installed"`
 	Message       *string        `json:"message,omitempty"`
 	Models        []AgentModel   `json:"models"`
 	Name          string         `json:"name"`
 	PluginVersion *string        `json:"plugin_version,omitempty"`
-	Skills        *[]PluginSkill `json:"skills,omitempty"`
+
+	// SignIn State of the plugin's own browser sign-in. Absent when the plugin declares none or its Computer cannot run one.
+	SignIn *LocalComputerPluginSignIn `json:"sign_in,omitempty"`
+	Skills *[]PluginSkill             `json:"skills,omitempty"`
 
 	// Source Where the Computer loaded this executable plugin definition from: builtin (curated in the Daemon) or local (an owner-only manifest in ~/.lingerx/plugins/). Executable commands never come from the network.
 	Source PluginSource `json:"source"`
@@ -4982,6 +5034,9 @@ type LocalComputerPluginChannelsCapabilities string
 
 // LocalComputerPluginChannelsStatus defines model for LocalComputerPlugin.Channels.Status.
 type LocalComputerPluginChannelsStatus string
+
+// LocalComputerPluginSignIn State of the plugin's own browser sign-in. Absent when the plugin declares none or its Computer cannot run one.
+type LocalComputerPluginSignIn string
 
 // LocalComputerRoutinePrecheckRequest defines model for LocalComputerRoutinePrecheckRequest.
 type LocalComputerRoutinePrecheckRequest struct {
@@ -6170,7 +6225,13 @@ type PluginConfigureRequest struct {
 	Enabled             *bool              `json:"enabled,omitempty"`
 	Env                 *map[string]string `json:"env,omitempty"`
 	Fingerprint         *string            `json:"fingerprint,omitempty"`
-	Uninstall           *bool              `json:"uninstall,omitempty"`
+
+	// Install Download and install the plugin's npm packages on the Computer, with the reviewed fingerprint and no other change. A running install continues. False cancels it.
+	Install *bool `json:"install,omitempty"`
+
+	// SignIn Run the plugin's own browser sign-in on the Computer first. Enabling and the env values of this request apply once it succeeds. A running sign-in continues. False cancels it, with no other change.
+	SignIn    *bool `json:"sign_in,omitempty"`
+	Uninstall *bool `json:"uninstall,omitempty"`
 }
 
 // PluginConnector Redacted status and discovered tool count for one plugin MCP connector.
@@ -6219,6 +6280,20 @@ type PluginEnvKeySpec struct {
 // PluginId Stable identifier of a curated or locally registered plugin.
 type PluginId = string
 
+// PluginInstall The npm packages this plugin still needs on its Computer. Absent when nothing is left to install.
+type PluginInstall struct {
+	// Message Why the last install failed.
+	Message  *string  `json:"message,omitempty"`
+	Packages []string `json:"packages"`
+
+	// Progress Byte-level download progress reported while installing a runtime.
+	Progress *RuntimeSetupProgress `json:"progress,omitempty"`
+	State    PluginInstallState    `json:"state"`
+}
+
+// PluginInstallState defines model for PluginInstall.State.
+type PluginInstallState string
+
 // PluginSkill Metadata of one Agent Skill bundled inside a local plugin.
 type PluginSkill struct {
 	Description string `json:"description"`
@@ -6244,8 +6319,10 @@ type ProactiveEventJudgeRequest struct {
 
 	// OpenItems The Human's open Tracking Items.
 	OpenItems []struct {
-		Content string     `json:"content"`
-		DueAt   *time.Time `json:"dueAt,omitempty"`
+		Content    string     `json:"content"`
+		DueAt      *time.Time `json:"dueAt,omitempty"`
+		DueText    *string    `json:"dueText,omitempty"`
+		SourceDate *string    `json:"sourceDate,omitempty"`
 	} `json:"openItems"`
 
 	// Rules The Human's own active rules; they decide.
@@ -7251,6 +7328,12 @@ type CompactAgentContextJSONBody struct {
 
 // CompactAgentContextJSONBodyThresholdPercent defines parameters for CompactAgentContext.
 type CompactAgentContextJSONBodyThresholdPercent int
+
+// JudgeProactiveEventParams defines parameters for JudgeProactiveEvent.
+type JudgeProactiveEventParams struct {
+	// XLingerEventSummaryRunes Unicode code points in the trimmed event summary TeamHub appends to the instructions. When omitted, reserve the maximum length.
+	XLingerEventSummaryRunes *int `json:"X-Linger-Event-Summary-Runes,omitempty"`
+}
 
 // GenerateActivityGroupSummaryJSONRequestBody defines body for GenerateActivityGroupSummary for application/json ContentType.
 type GenerateActivityGroupSummaryJSONRequestBody = ActivityGroupSummaryGenerateRequest
@@ -8716,9 +8799,9 @@ type ClientInterface interface {
 	CallModel(ctx context.Context, body CallModelJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error)
 
 	// JudgeProactiveEventWithBody request with any body
-	JudgeProactiveEventWithBody(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error)
+	JudgeProactiveEventWithBody(ctx context.Context, params *JudgeProactiveEventParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error)
 
-	JudgeProactiveEvent(ctx context.Context, body JudgeProactiveEventJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error)
+	JudgeProactiveEvent(ctx context.Context, params *JudgeProactiveEventParams, body JudgeProactiveEventJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error)
 
 	// RemoveLocalComputer request
 	RemoveLocalComputer(ctx context.Context, tenantId TenantId, ownerActorId OwnerActorId, computerId ComputerId, reqEditors ...RequestEditorFn) (*http.Response, error)
@@ -9878,8 +9961,8 @@ func (c *Client) CallModel(ctx context.Context, body CallModelJSONRequestBody, r
 	return c.Client.Do(req)
 }
 
-func (c *Client) JudgeProactiveEventWithBody(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
-	req, err := NewJudgeProactiveEventRequestWithBody(c.Server, contentType, body)
+func (c *Client) JudgeProactiveEventWithBody(ctx context.Context, params *JudgeProactiveEventParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewJudgeProactiveEventRequestWithBody(c.Server, params, contentType, body)
 	if err != nil {
 		return nil, err
 	}
@@ -9890,8 +9973,8 @@ func (c *Client) JudgeProactiveEventWithBody(ctx context.Context, contentType st
 	return c.Client.Do(req)
 }
 
-func (c *Client) JudgeProactiveEvent(ctx context.Context, body JudgeProactiveEventJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
-	req, err := NewJudgeProactiveEventRequest(c.Server, body)
+func (c *Client) JudgeProactiveEvent(ctx context.Context, params *JudgeProactiveEventParams, body JudgeProactiveEventJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewJudgeProactiveEventRequest(c.Server, params, body)
 	if err != nil {
 		return nil, err
 	}
@@ -12683,18 +12766,18 @@ func NewCallModelRequestWithBody(server string, contentType string, body io.Read
 }
 
 // NewJudgeProactiveEventRequest calls the generic JudgeProactiveEvent builder with application/json body
-func NewJudgeProactiveEventRequest(server string, body JudgeProactiveEventJSONRequestBody) (*http.Request, error) {
+func NewJudgeProactiveEventRequest(server string, params *JudgeProactiveEventParams, body JudgeProactiveEventJSONRequestBody) (*http.Request, error) {
 	var bodyReader io.Reader
 	buf, err := json.Marshal(body)
 	if err != nil {
 		return nil, err
 	}
 	bodyReader = bytes.NewReader(buf)
-	return NewJudgeProactiveEventRequestWithBody(server, "application/json", bodyReader)
+	return NewJudgeProactiveEventRequestWithBody(server, params, "application/json", bodyReader)
 }
 
 // NewJudgeProactiveEventRequestWithBody generates requests for JudgeProactiveEvent with any type of body
-func NewJudgeProactiveEventRequestWithBody(server string, contentType string, body io.Reader) (*http.Request, error) {
+func NewJudgeProactiveEventRequestWithBody(server string, params *JudgeProactiveEventParams, contentType string, body io.Reader) (*http.Request, error) {
 	var err error
 
 	serverURL, err := url.Parse(server)
@@ -12718,6 +12801,21 @@ func NewJudgeProactiveEventRequestWithBody(server string, contentType string, bo
 	}
 
 	req.Header.Add("Content-Type", contentType)
+
+	if params != nil {
+
+		if params.XLingerEventSummaryRunes != nil {
+			var headerParam0 string
+
+			headerParam0, err = runtime.StyleParamWithOptions("simple", false, "X-Linger-Event-Summary-Runes", *params.XLingerEventSummaryRunes, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationHeader, Type: "integer", Format: ""})
+			if err != nil {
+				return nil, err
+			}
+
+			req.Header.Set("X-Linger-Event-Summary-Runes", headerParam0)
+		}
+
+	}
 
 	return req, nil
 }
@@ -14921,9 +15019,9 @@ type ClientWithResponsesInterface interface {
 	CallModelWithResponse(ctx context.Context, body CallModelJSONRequestBody, reqEditors ...RequestEditorFn) (*CallModelResponse, error)
 
 	// JudgeProactiveEventWithBodyWithResponse request with any body
-	JudgeProactiveEventWithBodyWithResponse(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*JudgeProactiveEventResponse, error)
+	JudgeProactiveEventWithBodyWithResponse(ctx context.Context, params *JudgeProactiveEventParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*JudgeProactiveEventResponse, error)
 
-	JudgeProactiveEventWithResponse(ctx context.Context, body JudgeProactiveEventJSONRequestBody, reqEditors ...RequestEditorFn) (*JudgeProactiveEventResponse, error)
+	JudgeProactiveEventWithResponse(ctx context.Context, params *JudgeProactiveEventParams, body JudgeProactiveEventJSONRequestBody, reqEditors ...RequestEditorFn) (*JudgeProactiveEventResponse, error)
 
 	// RemoveLocalComputerWithResponse request
 	RemoveLocalComputerWithResponse(ctx context.Context, tenantId TenantId, ownerActorId OwnerActorId, computerId ComputerId, reqEditors ...RequestEditorFn) (*RemoveLocalComputerResponse, error)
@@ -18691,16 +18789,16 @@ func (c *ClientWithResponses) CallModelWithResponse(ctx context.Context, body Ca
 }
 
 // JudgeProactiveEventWithBodyWithResponse request with arbitrary body returning *JudgeProactiveEventResponse
-func (c *ClientWithResponses) JudgeProactiveEventWithBodyWithResponse(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*JudgeProactiveEventResponse, error) {
-	rsp, err := c.JudgeProactiveEventWithBody(ctx, contentType, body, reqEditors...)
+func (c *ClientWithResponses) JudgeProactiveEventWithBodyWithResponse(ctx context.Context, params *JudgeProactiveEventParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*JudgeProactiveEventResponse, error) {
+	rsp, err := c.JudgeProactiveEventWithBody(ctx, params, contentType, body, reqEditors...)
 	if err != nil {
 		return nil, err
 	}
 	return ParseJudgeProactiveEventResponse(rsp)
 }
 
-func (c *ClientWithResponses) JudgeProactiveEventWithResponse(ctx context.Context, body JudgeProactiveEventJSONRequestBody, reqEditors ...RequestEditorFn) (*JudgeProactiveEventResponse, error) {
-	rsp, err := c.JudgeProactiveEvent(ctx, body, reqEditors...)
+func (c *ClientWithResponses) JudgeProactiveEventWithResponse(ctx context.Context, params *JudgeProactiveEventParams, body JudgeProactiveEventJSONRequestBody, reqEditors ...RequestEditorFn) (*JudgeProactiveEventResponse, error) {
+	rsp, err := c.JudgeProactiveEvent(ctx, params, body, reqEditors...)
 	if err != nil {
 		return nil, err
 	}

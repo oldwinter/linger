@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -75,10 +76,12 @@ func moveToTrashOrQuarantine(
 		return TrashMoveOutcome{}, fmt.Errorf("%w: refusing to move symlink/reparse point: %q", errHistoryTrashInvalidPath, targetPath)
 	}
 
-	// Moving a read-only directory across parents can require permission
-	// to update its parent entry. Restore the mode through the same handle
-	// after rename or on failure, without modifying any descendants.
-	if info.IsDir() && info.Mode().Perm()&0o200 == 0 {
+	// Moving a read-only directory across parents on POSIX can require
+	// permission to update its parent entry. Restore the mode through the
+	// same handle after rename or on failure, without modifying descendants.
+	// On Windows, holding an open handle to the directory blocks os.Rename
+	// with ERROR_ACCESS_DENIED and File.Chmod is unsupported on directories.
+	if runtime.GOOS != "windows" && info.IsDir() && info.Mode().Perm()&0o200 == 0 {
 		dir, openErr := os.Open(cleaned)
 		if openErr != nil {
 			return TrashMoveOutcome{}, openErr

@@ -236,6 +236,7 @@ type SharedFolderSummaryInput struct {
 // BatchTrashInput specifies up to 200 Documents to move to Trash in one request.
 type BatchTrashInput struct {
 	AccountID   string
+	TenantID    string
 	DocumentIDs []string
 }
 
@@ -289,14 +290,15 @@ type PurgeTrashTarget struct {
 // trash generation targets) or all Trash entries matching ExpectedSnapshotToken
 // to purge permanently.
 type PurgeTrashInput struct {
-	AccountID             string
-	TenantID              string
-	Targets               []PurgeTrashTarget
-	TargetsPresent        bool
-	DocumentIDs           []string
-	DocumentIDsPresent    bool
-	PurgeAll              bool
-	ExpectedSnapshotToken string
+	AccountID              string
+	TenantID               string
+	Targets                []PurgeTrashTarget
+	TargetsPresent         bool
+	DocumentIDs            []string
+	DocumentIDsPresent     bool
+	PurgeAll               bool
+	ExpectedSnapshotToken  string
+	ExpectedEligibleDigest string
 }
 
 // PurgeTrashResult reports how many trashed Documents were purged, skipped, and bytes reclaimed.
@@ -464,7 +466,7 @@ func (s *Service) deleteFolderOnce(ctx context.Context, input DeleteFolderInput)
 		TrashedDocumentIDs: make([]string, 0, len(activeDocIDs)),
 	}
 	for _, docID := range activeDocIDs {
-		docTenantID, requesterActorID, docStatus, lockErr := lockTrashRequester(ctx, tx, input.AccountID, docID)
+		docTenantID, requesterActorID, docStatus, lockErr := lockTrashRequester(ctx, tx, input.AccountID, docID, tenantID)
 		if errors.Is(lockErr, ErrNotFound) {
 			result.KeptDocuments++
 			continue
@@ -757,7 +759,7 @@ func (s *Service) deleteSharedFolderOnce(ctx context.Context, input DeleteShared
 		result.KeptDocuments = len(visibleDocIDs)
 	} else {
 		for _, docID := range visibleDocIDs {
-			docTenantID, requesterActorID, docStatus, lockErr := lockTrashRequester(ctx, tx, input.AccountID, docID)
+			docTenantID, requesterActorID, docStatus, lockErr := lockTrashRequester(ctx, tx, input.AccountID, docID, input.TenantID)
 			if errors.Is(lockErr, ErrNotFound) {
 				result.KeptDocuments++
 				continue
@@ -868,6 +870,7 @@ func listSharedSubtreeVisibleDocumentIDs(ctx context.Context, tx pgx.Tx, account
 // valid deletions.
 func (s *Service) BatchTrash(ctx context.Context, input BatchTrashInput) (BatchTrashResult, error) {
 	if input.AccountID == "" || invalidDocumentText(input.AccountID) ||
+		invalidDocumentText(input.TenantID) || (input.TenantID != "" && !validOpaqueID(input.TenantID)) ||
 		len(input.DocumentIDs) == 0 || len(input.DocumentIDs) > MaxBatchDocumentIDs {
 		return BatchTrashResult{}, ErrInvalidInput
 	}
@@ -888,7 +891,7 @@ func (s *Service) BatchTrash(ctx context.Context, input BatchTrashInput) (BatchT
 		Failed:    make([]BatchTrashFailure, 0),
 	}
 	for _, docID := range unique {
-		err := s.Trash(ctx, TrashDocumentInput{AccountID: input.AccountID, DocumentID: docID})
+		err := s.Trash(ctx, TrashDocumentInput{AccountID: input.AccountID, TenantID: input.TenantID, DocumentID: docID})
 		if err == nil {
 			result.Succeeded = append(result.Succeeded, docID)
 			continue
@@ -1026,6 +1029,9 @@ func (s *Service) PurgeTrash(ctx context.Context, input PurgeTrashInput) (PurgeT
 	if input.AccountID == "" || invalidDocumentText(input.AccountID) || !validOpaqueID(input.TenantID) {
 		return PurgeTrashResult{}, ErrInvalidInput
 	}
+	if input.ExpectedEligibleDigest != "" && !validSnapshotToken(input.ExpectedEligibleDigest) {
+		return PurgeTrashResult{}, ErrInvalidInput
+	}
 	hasTargets := input.TargetsPresent || len(input.Targets) > 0
 	hasDocIDs := input.DocumentIDsPresent || len(input.DocumentIDs) > 0
 	var (
@@ -1157,6 +1163,9 @@ func (s *Service) PurgeTrash(ctx context.Context, input PurgeTrashInput) (PurgeT
 		result.SkippedDocuments = len(requestedIDs) - len(candidates)
 	}
 	if len(candidates) == 0 {
+		if !purgeEligibleDigestMatches(nil, input.ExpectedEligibleDigest) {
+			return PurgeTrashResult{}, ErrTrashSnapshotChanged
+		}
 		if err := tx.Commit(ctx); err != nil {
 			return PurgeTrashResult{}, err
 		}
@@ -1180,6 +1189,9 @@ func (s *Service) PurgeTrash(ctx context.Context, input PurgeTrashInput) (PurgeT
 	purgeable, protectedCount, err := filterPurgeableDocumentIDs(ctx, tx, tenantID, candidates)
 	if err != nil {
 		return PurgeTrashResult{}, err
+	}
+	if !purgeEligibleDigestMatches(purgeable, input.ExpectedEligibleDigest) {
+		return PurgeTrashResult{}, ErrTrashSnapshotChanged
 	}
 	result.SkippedDocuments += protectedCount
 	if len(purgeable) == 0 {

@@ -2300,64 +2300,277 @@ WHERE room.id=sqlc.arg(room_id)::text
 -- ones whose sources or published Messages are among the given Messages.
 -- With a Run ID, only that Run in any state (including early-failed Meta Runs
 -- without a status_room_id).
-WITH latest AS (
-  SELECT run.run_id,run.status,run.created_at,run.updated_at,run.finished_at,run.attempt_count,run.terminal,run.usage,
-         context.tenant_id,context.agent_actor_id,
-         COALESCE(CASE WHEN run.status='canceled' THEN left(run.terminal->>'reason',1000) END,'')::text AS stop_reason,
-         coalesce(agent_local_run_effective_visibility_kind(run.run_id,run.visibility_kind),'')::text AS visibility_kind,
-         coalesce(agent_local_run_queue_ahead(run.run_id),-1)::integer AS queue_ahead,
-         coalesce(run.visibility_title,'')::text AS visibility_title
+WITH caller_actor AS MATERIALIZED (
+  SELECT caller.id AS actor_id,
+         caller.tenant_id
+  FROM actors caller
+  WHERE caller.account_id = sqlc.arg(account_id)::text
+    AND caller.kind = 'human'
+),
+explicit_run AS (
+  SELECT run.run_id,
+         run.status,
+         run.created_at,
+         run.updated_at,
+         run.finished_at,
+         run.attempt_count,
+         run.terminal,
+         run.usage,
+         run.visibility_kind,
+         run.visibility_title,
+         run.status_room_id,
+         context.tenant_id,
+         context.agent_actor_id,
+         context.context_kind,
+         context.room_id AS context_room_id
+  FROM agent_local_runs run
+  JOIN agent_execution_contexts context
+    ON context.context_key = run.context_key
+  WHERE sqlc.arg(run_id)::text <> ''
+    AND run.run_id = sqlc.arg(run_id)::text
+),
+room_auth AS MATERIALIZED (
+  SELECT room.id AS room_id,
+         room.tenant_id
   FROM rooms room
-  JOIN actors caller ON caller.tenant_id=room.tenant_id
-   AND caller.account_id=sqlc.arg(account_id)::text AND caller.kind='human'
+  JOIN caller_actor caller
+    ON caller.tenant_id = room.tenant_id
   JOIN active_room_members membership
-    ON membership.room_id=collaboration_membership_room_id(room.id) AND membership.actor_id=caller.id
-   AND room_actor_participating(room.id,caller.id)
-  JOIN agent_execution_contexts context ON context.tenant_id=room.tenant_id
-  JOIN agent_local_runs run ON run.context_key=context.context_key
+    ON membership.room_id = collaboration_membership_room_id(room.id)
+   AND membership.actor_id = caller.actor_id
+   AND room_actor_participating(room.id, caller.actor_id)
+  WHERE room.id = sqlc.arg(room_id)::text
+),
+target_messages AS MATERIALIZED (
+  SELECT msg.id,
+         msg.tenant_id,
+         msg.room_id,
+         msg.author_actor_id,
+         msg.local_run_id
+  FROM room_auth ra
+  CROSS JOIN LATERAL (
+    SELECT DISTINCT req.id
+    FROM unnest(sqlc.arg(message_ids)::text[]) AS req(id)
+    WHERE req.id IS NOT NULL
+  ) requested
+  JOIN messages msg
+    ON msg.id = requested.id
+   AND msg.tenant_id = ra.tenant_id
+   AND msg.room_id = ra.room_id
+  WHERE sqlc.arg(run_id)::text = ''
+),
+target_message_ids AS (
+  SELECT source.room_id,
+         source.tenant_id,
+         array_agg(source.id) AS ids
+  FROM target_messages source
+  GROUP BY source.room_id, source.tenant_id
+),
+candidate_runs AS (
+  SELECT er.run_id,
+         er.status,
+         er.created_at,
+         er.updated_at,
+         er.finished_at,
+         er.attempt_count,
+         er.terminal,
+         er.usage,
+         er.visibility_kind,
+         er.visibility_title,
+         er.tenant_id,
+         er.agent_actor_id
+  FROM room_auth ra
+  JOIN explicit_run er
+    ON er.tenant_id = ra.tenant_id
    AND (
-     run.status_room_id=room.id
-     OR (sqlc.arg(run_id)::text<>'' AND run.status_room_id IS NULL AND context.context_kind='meta' AND context.room_id=room.id)
+     er.status_room_id = ra.room_id
+     OR (er.status_room_id IS NULL AND er.context_kind = 'meta' AND er.context_room_id = ra.room_id)
    )
-  WHERE room.id=sqlc.arg(room_id)::text
-    AND (sqlc.arg(run_id)::text='' OR run.run_id=sqlc.arg(run_id)::text)
-    AND (
-      sqlc.arg(run_id)::text<>''
-      OR run.status IN ('queued','running')
-      OR EXISTS (
-        SELECT 1 FROM agent_local_run_inputs relation
-        JOIN agent_runtime_inputs input
-          ON input.context_key=relation.context_key AND input.input_id=relation.input_id
-        JOIN messages source
-          ON (source.id=input.source_message_id
-              OR (input.source_kind='inbox' AND (input.payload->'invocationMessageIds') ? source.id))
-         AND source.room_id=room.id
-         AND source.tenant_id=room.tenant_id
-        WHERE relation.run_id=run.run_id
-          AND source.id=ANY(sqlc.arg(message_ids)::text[])
-      )
-      OR EXISTS (
-        SELECT 1
-        FROM messages message
-        WHERE message.local_run_id=run.run_id
-          AND message.tenant_id=room.tenant_id
-          AND message.room_id=room.id
-          AND message.author_actor_id=context.agent_actor_id
-          AND message.id=ANY(sqlc.arg(message_ids)::text[])
-      )
-    )
-  ORDER BY (run.status IN ('queued','running')) DESC,run.created_at DESC,run.run_id DESC
+  WHERE sqlc.arg(run_id)::text <> ''
+  UNION ALL
+  SELECT run.run_id,
+         run.status,
+         run.created_at,
+         run.updated_at,
+         run.finished_at,
+         run.attempt_count,
+         run.terminal,
+         run.usage,
+         run.visibility_kind,
+         run.visibility_title,
+         context.tenant_id,
+         context.agent_actor_id
+  FROM room_auth ra
+  JOIN agent_local_runs run
+    ON run.status = 'running'
+   AND run.status_room_id = ra.room_id
+   AND run.status_room_id IS NOT NULL
+  JOIN agent_execution_contexts context
+    ON context.context_key = run.context_key
+   AND context.tenant_id = ra.tenant_id
+  WHERE sqlc.arg(run_id)::text = ''
+  UNION ALL
+  SELECT run.run_id,
+         run.status,
+         run.created_at,
+         run.updated_at,
+         run.finished_at,
+         run.attempt_count,
+         run.terminal,
+         run.usage,
+         run.visibility_kind,
+         run.visibility_title,
+         context.tenant_id,
+         context.agent_actor_id
+  FROM room_auth ra
+  JOIN agent_local_runs run
+    ON run.status = 'queued'
+   AND run.status_room_id = ra.room_id
+   AND run.status_room_id IS NOT NULL
+  JOIN agent_execution_contexts context
+    ON context.context_key = run.context_key
+   AND context.tenant_id = ra.tenant_id
+  WHERE sqlc.arg(run_id)::text = ''
+  UNION ALL
+  SELECT run.run_id,
+         run.status,
+         run.created_at,
+         run.updated_at,
+         run.finished_at,
+         run.attempt_count,
+         run.terminal,
+         run.usage,
+         run.visibility_kind,
+         run.visibility_title,
+         context.tenant_id,
+         context.agent_actor_id
+  FROM target_messages source
+  JOIN agent_runtime_inputs input
+    ON input.source_message_id = source.id
+   AND input.source_message_id IS NOT NULL
+  JOIN agent_local_run_inputs relation
+    ON relation.context_key = input.context_key
+   AND relation.input_id = input.input_id
+  JOIN agent_local_runs run
+    ON run.run_id = relation.run_id
+   AND run.status_room_id = source.room_id
+   AND run.status_room_id IS NOT NULL
+  JOIN agent_execution_contexts context
+    ON context.context_key = run.context_key
+   AND context.tenant_id = source.tenant_id
+  WHERE sqlc.arg(run_id)::text = ''
+  UNION ALL
+  SELECT run.run_id,
+         run.status,
+         run.created_at,
+         run.updated_at,
+         run.finished_at,
+         run.attempt_count,
+         run.terminal,
+         run.usage,
+         run.visibility_kind,
+         run.visibility_title,
+         context.tenant_id,
+         context.agent_actor_id
+  FROM target_message_ids tm
+  JOIN agent_runtime_inputs input
+    ON input.source_kind = 'inbox'
+   AND jsonb_typeof(input.payload -> 'invocationMessageIds') = 'array'
+   AND (input.payload -> 'invocationMessageIds') ?| tm.ids
+  JOIN agent_local_run_inputs relation
+    ON relation.context_key = input.context_key
+   AND relation.input_id = input.input_id
+  JOIN agent_local_runs run
+    ON run.run_id = relation.run_id
+   AND run.status_room_id = tm.room_id
+   AND run.status_room_id IS NOT NULL
+  JOIN agent_execution_contexts context
+    ON context.context_key = run.context_key
+   AND context.tenant_id = tm.tenant_id
+  WHERE sqlc.arg(run_id)::text = ''
+  UNION ALL
+  SELECT run.run_id,
+         run.status,
+         run.created_at,
+         run.updated_at,
+         run.finished_at,
+         run.attempt_count,
+         run.terminal,
+         run.usage,
+         run.visibility_kind,
+         run.visibility_title,
+         context.tenant_id,
+         context.agent_actor_id
+  FROM target_messages message
+  JOIN agent_local_runs run
+    ON run.run_id = message.local_run_id
+   AND run.status_room_id = message.room_id
+   AND run.status_room_id IS NOT NULL
+  JOIN agent_execution_contexts context
+    ON context.context_key = run.context_key
+   AND context.tenant_id = message.tenant_id
+   AND context.agent_actor_id = message.author_actor_id
+  WHERE sqlc.arg(run_id)::text = ''
+    AND message.local_run_id IS NOT NULL
+),
+deduped AS (
+  SELECT DISTINCT ON (cand.run_id)
+         cand.run_id,
+         cand.status,
+         cand.created_at,
+         cand.updated_at,
+         cand.finished_at,
+         cand.attempt_count,
+         cand.terminal,
+         cand.usage,
+         cand.visibility_kind,
+         cand.visibility_title,
+         cand.tenant_id,
+         cand.agent_actor_id
+  FROM candidate_runs cand
+  ORDER BY cand.run_id
+),
+latest AS (
+  SELECT deduped.run_id,
+         deduped.status,
+         deduped.created_at,
+         deduped.updated_at,
+         deduped.finished_at,
+         deduped.attempt_count,
+         deduped.terminal,
+         deduped.usage,
+         deduped.visibility_kind,
+         deduped.visibility_title,
+         deduped.tenant_id,
+         deduped.agent_actor_id,
+         COALESCE(CASE WHEN deduped.status = 'canceled' THEN left(deduped.terminal ->> 'reason', 1000) END, '')::text AS stop_reason
+  FROM deduped
+  ORDER BY (deduped.status IN ('queued', 'running')) DESC, deduped.created_at DESC, deduped.run_id DESC
   LIMIT 100
 )
-SELECT latest.run_id,latest.status,latest.created_at,latest.updated_at,latest.finished_at,latest.attempt_count,latest.terminal,latest.usage,latest.agent_actor_id,latest.stop_reason,
-       actor.kind AS agent_kind,actor.display_name AS agent_display_name,
+SELECT latest.run_id,
+       latest.status,
+       latest.created_at,
+       latest.updated_at,
+       latest.finished_at,
+       latest.attempt_count,
+       latest.terminal,
+       latest.usage,
+       latest.agent_actor_id,
+       latest.stop_reason,
+       actor.kind AS agent_kind,
+       actor.display_name AS agent_display_name,
        coalesce((SELECT max(event.event_ordinal) FROM agent_runtime_status_events event
-                 WHERE event.local_run_id=latest.run_id),0)::bigint AS event_ordinal,
+                 WHERE event.local_run_id = latest.run_id), 0)::bigint AS event_ordinal,
        agent_local_run_replied(latest.run_id)::boolean AS replied,
-       latest.visibility_kind,latest.queue_ahead,latest.visibility_title
+       coalesce(agent_local_run_effective_visibility_kind(latest.run_id, latest.visibility_kind), '')::text AS visibility_kind,
+       coalesce(agent_local_run_queue_ahead(latest.run_id), -1)::integer AS queue_ahead,
+       coalesce(latest.visibility_title, '')::text AS visibility_title
 FROM latest
-JOIN actors actor ON actor.id=latest.agent_actor_id AND actor.tenant_id=latest.tenant_id
-ORDER BY latest.created_at,latest.run_id;
+JOIN actors actor
+  ON actor.id = latest.agent_actor_id
+ AND actor.tenant_id = latest.tenant_id
+ORDER BY latest.created_at, latest.run_id;
 
 -- name: GetAgentRunStatusForMessage :one
 SELECT run.run_id,run.context_key,context.tenant_id,context.agent_actor_id,context.task_id,
@@ -2578,20 +2791,23 @@ LEFT JOIN room_reminders rr
   ON rr.id = m.fired_routine_id
  AND rr.tenant_id = m.tenant_id
 LEFT JOIN LATERAL (
-  SELECT rrun.results_to_mode
-  FROM routine_runs rrun
-  WHERE rrun.tenant_id = m.tenant_id
-    AND (
-      rrun.message_id = m.id
-      OR EXISTS (
-        SELECT 1
-        FROM routine_run_messages rrm
-        WHERE rrm.routine_run_id = rrun.id
-          AND rrm.tenant_id = rrun.tenant_id
-          AND rrm.message_id = m.id
-      )
-    )
-  ORDER BY rrun.started_at DESC, rrun.id DESC
+  SELECT cand.results_to_mode
+  FROM (
+    SELECT rrun.results_to_mode, rrun.started_at, rrun.id
+    FROM routine_runs rrun
+    WHERE rrun.tenant_id = m.tenant_id
+      AND rrun.message_id = m.id
+      AND rrun.message_id IS NOT NULL
+    UNION ALL
+    SELECT rrun.results_to_mode, rrun.started_at, rrun.id
+    FROM routine_run_messages rrm
+    JOIN routine_runs rrun
+      ON rrun.id = rrm.routine_run_id
+     AND rrun.tenant_id = rrm.tenant_id
+    WHERE rrm.tenant_id = m.tenant_id
+      AND rrm.message_id = m.id
+  ) cand
+  ORDER BY cand.started_at DESC, cand.id DESC
   LIMIT 1
 ) run_snap ON true
 WHERE m.tenant_id = sqlc.arg(tenant_id)::text

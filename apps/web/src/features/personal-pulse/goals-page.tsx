@@ -43,11 +43,13 @@ import { uxA11yW2Messages as uxa } from "@/i18n/ux-a11y-w2.messages";
 import { compactAriaTarget } from "@/lib/aria-target";
 import { cn } from "@/lib/cn";
 
+import { resolveGoalBucketCount } from "./goal-bucket-summary";
 import { GoalProgressBar } from "./goal-progress";
 import { personalPulseMessages as m } from "./personal-pulse.messages";
 import { PersonalPulseNav } from "./personal-pulse-nav";
 import {
   getPulseAuthEpoch,
+  isPersonalGoalDeletedInScope,
   personalGoalsQueryKey,
   useCreatePersonalGoal,
   useDeletePersonalGoal,
@@ -63,7 +65,6 @@ import {
   type PersonalGoalCadence,
   type PersonalGoalHealth,
   type PersonalGoalLinkedWorkItem,
-  type PersonalGoalListResponse,
   type PersonalGoalRecommendation,
 } from "./queries";
 import {
@@ -184,12 +185,6 @@ function cadenceMessage(cadence: PersonalGoalCadence | undefined) {
   }
 }
 
-function safeNonNegativeCount(value: number | null | undefined): number {
-  return typeof value === "number" && Number.isFinite(value) && value > 0
-    ? Math.trunc(value)
-    : 0;
-}
-
 function recommendationKey(rec: PersonalGoalRecommendation): string {
   return rec.source_key || rec.source_idea_id || rec.title;
 }
@@ -297,108 +292,28 @@ function useGoalsPageController(
     [goalsQuery.data?.recommendations],
   );
 
-  function resolveBucketCount(bucket: "active" | "achieved"): number {
-    const currentState = queryClient.getQueryState<PersonalGoalListResponse>(
-      personalGoalsQueryKey(
-        tenantId,
-        statusFilter,
-        language,
-        authEpoch,
-        principalScope,
-      ),
-    );
-    const serverVal =
-      !goalsQuery.isPlaceholderData && !currentState?.isInvalidated
-        ? safeNonNegativeCount(goalsQuery.data?.summary?.[bucket])
-        : 0;
-    if (serverVal > 0) return serverVal;
-    if (
-      !goalsQuery.isPlaceholderData &&
-      goalsQuery.data !== undefined &&
-      (statusFilter === bucket || statusFilter === "all")
-    ) {
-      return goals.filter((g) => g.status === bucket).length;
-    }
-    const bucketState = queryClient.getQueryState<PersonalGoalListResponse>(
-      personalGoalsQueryKey(
-        tenantId,
-        bucket,
-        language,
-        authEpoch,
-        principalScope,
-      ),
-    );
-    const allState = queryClient.getQueryState<PersonalGoalListResponse>(
-      personalGoalsQueryKey(
-        tenantId,
-        "all",
-        language,
-        authEpoch,
-        principalScope,
-      ),
-    );
-    const countFromState = (
-      state:
-        | {
-            readonly data?: PersonalGoalListResponse;
-            readonly isInvalidated?: boolean;
-          }
-        | undefined,
-    ): number => {
-      if (!state?.data) return 0;
-      if (!state.isInvalidated) {
-        const cachedSummary = safeNonNegativeCount(
-          state.data.summary?.[bucket],
-        );
-        if (cachedSummary > 0) return cachedSummary;
-      }
-      return safeGoals(state.data.items).filter((g) => g.status === bucket)
-        .length;
-    };
-    const bucketFresh = Boolean(
-      bucketState?.data && !bucketState.isInvalidated,
-    );
-    const allFresh = Boolean(allState?.data && !allState.isInvalidated);
-    const bucketAt = bucketState?.data ? bucketState.dataUpdatedAt : -1;
-    const allAt = allState?.data ? allState.dataUpdatedAt : -1;
-    if (bucketFresh && !allFresh && bucketState?.data) {
-      return countFromState(bucketState);
-    }
-    if (allFresh && !bucketFresh && allState?.data) {
-      return countFromState(allState);
-    }
-    if (bucketAt >= allAt && bucketState?.data) {
-      return countFromState(bucketState);
-    }
-    if (allState?.data) {
-      return countFromState(allState);
-    }
-    const cachedEntries = queryClient.getQueriesData<PersonalGoalListResponse>({
-      queryKey: ["personal-pulse", "goals", tenantId, authEpoch],
+  const getBucketCount = (bucket: "active" | "achieved") =>
+    resolveGoalBucketCount({
+      authEpoch,
+      bucket,
+      goals,
+      goalsQueryData: goalsQuery.data,
+      goalsQueryKeyForStatus: (status) =>
+        personalGoalsQueryKey(
+          tenantId,
+          status,
+          language,
+          authEpoch,
+          principalScope,
+        ),
+      isPlaceholderData: goalsQuery.isPlaceholderData,
+      principalScope,
+      queryClient,
+      statusFilter,
+      tenantId,
     });
-    let bestSummary = 0;
-    let bestUpdatedAt = -1;
-    for (const [key, data] of cachedEntries) {
-      if (!data?.summary) continue;
-      const meta = key[4] as { readonly principalScope?: string } | undefined;
-      if ((meta?.principalScope ?? "__unowned__") !== principalScope) continue;
-      const st = queryClient.getQueryState<PersonalGoalListResponse>(key);
-      const updatedAt = st?.dataUpdatedAt ?? 0;
-      const val = safeNonNegativeCount(data.summary[bucket]);
-      if (updatedAt >= bestUpdatedAt && val > 0) {
-        bestUpdatedAt = updatedAt;
-        bestSummary = val;
-      }
-    }
-    if (bestSummary > 0) return bestSummary;
-    if (!goalsQuery.isPlaceholderData) {
-      return goals.filter((g) => g.status === bucket).length;
-    }
-    return 0;
-  }
-
-  const activeCount = resolveBucketCount("active");
-  const achievedCount = resolveBucketCount("achieved");
+  const activeCount = getBucketCount("active");
+  const achievedCount = getBucketCount("achieved");
 
   const requestedGoalId = searchParams.get("goal");
   const autoExpandedForGoalRef = useRef<string | null>(null);
@@ -733,7 +648,18 @@ function useGoalsPageController(
         goalTitle: targetGoal.title,
         title,
       });
-      if (!isCurrentScope(reqScope, scopeSeq) || res.goalDeleted) return;
+      if (
+        !isCurrentScope(reqScope, scopeSeq) ||
+        res.goalDeleted ||
+        isPersonalGoalDeletedInScope(
+          queryClient,
+          authEpoch,
+          tenantId,
+          targetGoalId,
+        )
+      ) {
+        return;
+      }
       setBanner({
         linkLabel: t(m.checkpointOpenWorkItem),
         linkTo: `/t/${encodeURIComponent(tenantId)}/dashboard/${encodeURIComponent(res.workItem.id)}`,

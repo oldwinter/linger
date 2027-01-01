@@ -513,14 +513,9 @@ func (s *Service) HandleEvent(ctx context.Context, event Event) (Outcome, error)
 	if err != nil {
 		return Outcome{}, err
 	}
-	request := EventJudgeRequest{Rules: guideline.JudgeRulesForEvent(event), OpenItems: []OpenItem{}}
+	request := EventJudgeRequest{Rules: guideline.JudgeRulesForEvent(event), OpenItems: []OpenItem{}, SummaryRunes: utf8.RuneCountInString(candidate.Content)}
 	for _, item := range items {
-		open := OpenItem{ID: item.ID, Kind: item.Kind, Content: item.Content}
-		if item.DueAt.Valid {
-			due := item.DueAt.Time
-			open.DueAt = &due
-		}
-		request.OpenItems = append(request.OpenItems, open)
+		request.OpenItems = append(request.OpenItems, previewItem(item))
 	}
 	outcome := Outcome{Candidate: candidate, CoalescedCount: 1 + len(event.FollowUps)}
 	var triageSummaryFence string
@@ -770,24 +765,47 @@ func formatEventInner(event Event, accountLabel string, receivedAt time.Time) st
 
 func eventText(label string, event Event, accountLabel string, receivedAt time.Time) string {
 	inner := formatEventInner(event, accountLabel, receivedAt)
-	text := label + "\n<event>\n" + inner + "\n</event>\n" + reminder.Prompt(reminder.EventData, nil)
+	header := label + "\n<event>\n"
+	trailer := "\n</event>\n" + reminder.Prompt(reminder.EventData, nil)
 	if event.Herdr != nil && event.Kind == HerdrAgentBlocked {
 		if paneID, ok := validHerdrTargetToken(event.Herdr.PaneID); ok {
-			text += "\n" + reminder.Prompt(reminder.HerdrBlocked, map[string]string{
+			trailer += "\n" + reminder.Prompt(reminder.HerdrBlocked, map[string]string{
 				"pane_id": paneID, "state": strconv.FormatInt(event.Herdr.StateChangeSeq, 10),
 			})
 		}
 	}
 	if event.HerdrCore != nil && event.Kind == HerdrCoreAgentBlocked {
 		if address, ok := validHerdrTargetToken(event.HerdrCore.Address); ok {
-			text += "\n" + reminder.Prompt(reminder.HerdrCoreBlocked, map[string]string{
+			trailer += "\n" + reminder.Prompt(reminder.HerdrCoreBlocked, map[string]string{
 				"address":   address,
 				"turn":      strconv.FormatInt(event.HerdrCore.Turn, 10),
 				"status_ms": strconv.FormatInt(event.HerdrCore.StatusMs, 10),
 			})
 		}
 	}
-	return text
+	remaining := reminder.MaxWakeRunes - utf8.RuneCountInString(header) - utf8.RuneCountInString(trailer)
+	return header + boundedEventData(inner, remaining) + trailer
+}
+
+func boundedEventData(text string, limit int) string {
+	if utf8.RuneCountInString(text) <= limit {
+		return text
+	}
+	const marker = "\n[Event truncated]"
+	if limit <= len(marker) {
+		return marker[:max(0, limit)]
+	}
+	prefix := string([]rune(text)[:limit-len(marker)])
+	// Include only whole follow-ups, even when the cut falls inside a tag.
+	const openTag, closeTag = "\n<follow_up_event ", "\n</follow_up_event>"
+	if first := strings.Index(text, openTag); first >= 0 && len(prefix) > first {
+		end := first
+		if last := strings.LastIndex(prefix, closeTag); last >= first {
+			end = last + len(closeTag)
+		}
+		prefix = prefix[:end]
+	}
+	return prefix + marker
 }
 
 // ManualEventSummary is the block content of an event handed in by hand in

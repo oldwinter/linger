@@ -468,200 +468,19 @@ func (s *Service) sleepCtx(d time.Duration) bool {
 	}
 }
 
-// HandleInterruptedRuns is the callback wired into agentruntimestate.Service.OnRunsInterrupted.
-func (s *Service) HandleInterruptedRuns(ctx context.Context, events []agentruntimestate.InterruptedRunEvent, fromEpochStart bool) error {
-	if s == nil || s.pool == nil {
-		return nil
+func (s *Service) logRecordedRun(ctx context.Context, saved RecordResult) {
+	if !saved.Recorded {
+		return
 	}
-	if fromEpochStart {
-		s.OnEpochStarted()
-	}
-	now := s.nowFn()
-	var errs []error
-	for _, ev := range events {
-		obs := InterruptedRunObservation{
-			RunID:                 ev.RunID,
-			ContextKey:            ev.ContextKey,
-			Terminal:              ev.Terminal,
-			PreTerminateUpdatedAt: ev.PreTerminateUpdatedAt,
-			StartedAt:             ev.StartedAt,
-			CreatedAt:             ev.CreatedAt,
-		}
-		if _, err := s.RecordInterruptedRun(ctx, obs); err != nil {
-			errs = append(errs, err)
-			s.logger.WarnContext(ctx, "restart_resume.record_interrupted_failed",
-				"run_id", ev.RunID, "context_key", ev.ContextKey, "error", err)
-		}
-	}
-	if fromEpochStart {
-		queries := store.New(s.pool)
-		dbNow, err := queries.RestartResumeDatabaseNow(ctx)
-		cutoff := now
-		if err == nil && dbNow.Valid {
-			cutoff = dbNow.Time.UTC()
-		}
-		if _, err := queries.ConsumeRestartResumeShutdownHintsBefore(ctx, pgtype.Timestamptz{Time: cutoff, Valid: true}); err != nil {
-			errs = append(errs, err)
-		}
-	}
-	return errors.Join(errs...)
-}
-
-// RecordInterruptedRun inspects one newly-failed Run, evaluates all L2 rules,
-// persists its sidecar recovery record, and invalidates Room status when a
-// manual CTA becomes available.
-func (s *Service) RecordInterruptedRun(ctx context.Context, obs InterruptedRunObservation) (RecordResult, error) {
-	if s == nil || s.pool == nil || strings.TrimSpace(obs.RunID) == "" {
-		return RecordResult{}, ErrInvalid
-	}
-	queries := store.New(s.pool)
-	snap, err := queries.GetRestartResumeRunSnapshot(ctx, obs.RunID)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return RecordResult{}, nil
-	}
-	if err != nil {
-		return RecordResult{}, err
-	}
-	if snap.ExecContextKind == "alter_ego" {
-		return RecordResult{}, nil
-	}
-	terminal := obs.Terminal
-	if len(terminal) == 0 {
-		terminal = snap.Terminal
-	}
-	hadStarted := snap.StartedAt.Valid || (obs.StartedAt != nil && !obs.StartedAt.IsZero())
-	terminalCause, recoverable := ClassifyTerminalInterrupt(terminal, hadStarted)
-	if !recoverable {
-		return RecordResult{}, nil
-	}
-
-	now, err := s.databaseNow(ctx, queries)
-	if err != nil {
-		return RecordResult{}, err
-	}
-
-	runStart := snap.CreatedAt.Time.UTC()
-	if snap.StartedAt.Valid {
-		runStart = snap.StartedAt.Time.UTC()
-	} else if obs.StartedAt != nil && !obs.StartedAt.IsZero() {
-		runStart = obs.StartedAt.UTC()
-	}
-	shutdownHintCause := ""
-	hint, hintErr := queries.GetActiveRestartResumeShutdownHintForRun(ctx, store.GetActiveRestartResumeShutdownHintForRunParams{
-		TenantID:     snap.TenantID,
-		ComputerID:   snap.ComputerID,
-		RunStartedAt: pgtype.Timestamptz{Time: runStart, Valid: true},
-	})
-	if hintErr == nil {
-		shutdownHintCause = hint.Cause
-	} else if !errors.Is(hintErr, pgx.ErrNoRows) {
-		return RecordResult{}, hintErr
-	}
-	effectiveCause := ResolveEffectiveCause(terminalCause, shutdownHintCause)
-
-	replied, err := lookupReplyDelivered(ctx, queries, snap.ContextKey, snap.RunID)
-	if err != nil {
-		return RecordResult{}, err
-	}
-
-	settings, err := s.getSettingsWithQueries(ctx, queries, snap.TenantID)
-	if err != nil {
-		return RecordResult{}, err
-	}
-
-	var priorLink *PriorRecoveryLink
-	priorRow, priorErr := queries.GetRestartRecoveryByResumedRunID(ctx, snap.RunID)
-	if priorErr == nil {
-		priorLink = &PriorRecoveryLink{
-			RootRunID:      priorRow.RootRunID,
-			AttemptNumber:  priorRow.AttemptNumber,
-			RecoveryOrigin: priorRow.RecoveryOrigin.String,
-		}
-	} else if !errors.Is(priorErr, pgx.ErrNoRows) {
-		return RecordResult{}, priorErr
-	}
-
-	lastActivity := ComputeLastActivityAt(
-		optionalTimePtr(snap.FinishedAt),
-		optionalTimePtr(snap.LastStatusEventCreatedAt),
-		obs.PreTerminateUpdatedAt,
-		optionalTimePtr(snap.StartedAt),
-		snap.CreatedAt.Time.UTC(),
-	)
-
-	decision := EvaluateEligibility(EligibilityInput{
-		RunID:                    snap.RunID,
-		RunStatus:                snap.Status,
-		ExecContextKind:          snap.ExecContextKind,
-		ResolvedVisibilityKind:   snap.ResolvedVisibilityKind,
-		ServesChat:               snap.ServesChat,
-		InterruptedCause:         effectiveCause,
-		LastActivityAt:           lastActivity,
-		StartedAt:                optionalTimePtr(snap.StartedAt),
-		FinishedAt:               optionalTimePtr(snap.FinishedAt),
-		Now:                      now,
-		Settings:                 settings,
-		SettleWindow:             s.eligibilitySettleWindow(),
-		ContextTerminated:        snap.TerminatedAt.Valid,
-		TaskArchiveSuspended:     snap.TaskArchiveSuspended,
-		RegistrationStatus:       snap.RegistrationStatus,
-		RoomAuthorized:           snap.RoomAuthorized,
-		DocumentRunClaimable:     snap.DocumentRunClaimable,
-		HasActiveRunOnContext:    snap.HasActiveRunOnContext,
-		SupersededByNewerRun:     snap.SupersededByNewerRun,
-		HasInitialInputs:         snap.HasInitialInputs,
-		Replied:                  replied,
-		HasOpenNonNativeDecision: snap.HasOpenNonNativeDecision,
-		HasCanceledRoomMessages:  snap.HasCanceledRoomMessages,
-		PriorRecovery:            priorLink,
-	})
-
-	statusRoomID := snap.StatusRoomID
-	if !statusRoomID.Valid && snap.ExecContextKind == "meta" && snap.ExecRoomID.Valid {
-		statusRoomID = snap.ExecRoomID
-	}
-
-	saved, err := queries.UpsertRestartRecoveryRecord(ctx, store.UpsertRestartRecoveryRecordParams{
-		SourceRunID:       snap.RunID,
-		RootRunID:         decision.RootRunID,
-		ContextKey:        snap.ContextKey,
-		TenantID:          snap.TenantID,
-		StatusRoomID:      statusRoomID,
-		InterruptedCause:  effectiveCause,
-		LastActivityAt:    pgtype.Timestamptz{Time: lastActivity.UTC(), Valid: true},
-		AttemptNumber:     decision.AttemptNumber,
-		RecoveryState:     decision.State,
-		SuppressionReason: optionalText(decision.SuppressionReason),
-		NextEligibleAt:    optionalTimestamptz(decision.NextEligibleAt),
-	})
-	if err != nil {
-		return RecordResult{}, err
-	}
-
-	if statusRoomID.Valid && statusRoomID.String != "" && isManualCTASurfaceState(decision.State) {
-		_ = publishRoomRunInvalidation(ctx, queries, snap.TenantID, statusRoomID.String)
-	}
-
 	s.logger.InfoContext(ctx, "restart_resume.candidate_recorded",
 		"source_run_id", saved.SourceRunID,
 		"root_run_id", saved.RootRunID,
-		"context_key", saved.ContextKey,
+		"context_key", saved.contextKey,
 		"cause", saved.InterruptedCause,
 		"recovery_state", saved.RecoveryState,
-		"suppression_reason", saved.SuppressionReason.String,
+		"suppression_reason", saved.SuppressionReason,
 		"attempt_number", saved.AttemptNumber,
 	)
-
-	return RecordResult{
-		Recorded:          true,
-		SourceRunID:       saved.SourceRunID,
-		RootRunID:         saved.RootRunID,
-		RecoveryState:     saved.RecoveryState,
-		SuppressionReason: saved.SuppressionReason.String,
-		InterruptedCause:  saved.InterruptedCause,
-		AttemptNumber:     saved.AttemptNumber,
-		NextEligibleAt:    optionalTimePtr(saved.NextEligibleAt),
-	}, nil
 }
 
 // ManualResumeRun handles POST /v1/rooms/:roomId/runs/:runId/resume. It is
@@ -954,7 +773,7 @@ func (s *Service) databaseNow(ctx context.Context, queries *store.Queries) (time
 	if dbNow.Valid {
 		return dbNow.Time.UTC(), nil
 	}
-	return s.nowFn().UTC(), nil
+	return time.Time{}, ErrInvalid
 }
 
 func runBelongsToRoom(snap store.GetRestartResumeRunSnapshotRow, roomID string) bool {

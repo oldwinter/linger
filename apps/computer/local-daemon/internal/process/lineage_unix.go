@@ -16,6 +16,8 @@ const (
 	lineagePollInterval = 20 * time.Millisecond
 )
 
+var errLineageSnapshotDeadline = errors.New("lineage process scan deadline exceeded")
+
 type matchedLineageTarget struct {
 	info       lineageProcessInfo
 	ownership  OwnershipSource
@@ -35,6 +37,7 @@ type atomicProcessSignaler func(pid int, expectedStartToken string, sig syscall.
 
 type lineageReapOps struct {
 	selfPID              int
+	deadline             time.Time
 	termGrace            time.Duration
 	killGrace            time.Duration
 	snapshot             func() ([]lineageProcessInfo, error)
@@ -552,11 +555,11 @@ func runLaunchLineageReapDetailed(
 }
 
 func hasLiveLaunchLineageTargetsPlatform(lease *ownership) bool {
-	launchID, opID, rootPID, rootToken, ok := extractLeaseReapIdentity(lease)
+	launchID, opID, rootPID, rootToken, immutableRootToken, ok := extractLeaseReapIdentity(lease)
 	if !ok {
 		return false
 	}
-	snapshot, err := snapshotLineageProcesses()
+	snapshot, err := snapshotLaunchLineageProcessesPlatform(launchID, rootPID, immutableRootToken, time.Time{})
 	if err != nil {
 		return true
 	}
@@ -585,24 +588,25 @@ func hasLiveLaunchLineageTargetsPlatform(lease *ownership) bool {
 	return len(matched) > 0
 }
 
-func extractLeaseReapIdentity(lease *ownership) (launchID, opID string, rootPID int, rootToken string, ok bool) {
+func extractLeaseReapIdentity(lease *ownership) (launchID, opID string, rootPID int, rootToken, immutableRootToken string, ok bool) {
 	if lease == nil {
-		return "", "", 0, "", false
+		return "", "", 0, "", "", false
 	}
 	lease.mu.Lock()
 	defer lease.mu.Unlock()
 	if !lease.lineageTracked || lease.launchID == "" {
-		return "", "", 0, "", false
+		return "", "", 0, "", "", false
 	}
-	tok := lease.lineageRootToken
+	immutableTok := lease.lineageRootToken
+	tok := immutableTok
 	if lease.rootExited {
 		tok = ""
 	}
-	return lease.launchID, lease.lineageTags.OperationID, lease.lineageRootPID, tok, true
+	return lease.launchID, lease.lineageTags.OperationID, lease.lineageRootPID, tok, immutableTok, true
 }
 
 func reapLaunchLineagePlatform(lease *ownership) ReapReport {
-	launchID, opID, rootPID, rootToken, ok := extractLeaseReapIdentity(lease)
+	launchID, opID, rootPID, rootToken, immutableRootToken, ok := extractLeaseReapIdentity(lease)
 	if !ok {
 		return ReapReport{}
 	}
@@ -610,6 +614,9 @@ func reapLaunchLineagePlatform(lease *ownership) ReapReport {
 	report := runMultiRoundReap(maxRounds, func(_ int) (ReapReport, reapRoundKeys, bool) {
 		syncLaunchWatcherBarrierPlatform(lease)
 		ops := defaultLineageReapOps()
+		ops.snapshot = func() ([]lineageProcessInfo, error) {
+			return snapshotLaunchLineageProcessesPlatform(launchID, rootPID, immutableRootToken, time.Time{})
+		}
 		ops.beforeRescan = func() bool {
 			syncLaunchWatcherBarrierPlatform(lease)
 			return true
@@ -624,7 +631,7 @@ func reapLaunchLineagePlatform(lease *ownership) ReapReport {
 }
 
 func reapLaunchLineageBoundedPlatform(lease *ownership, budget time.Duration) ReapReport {
-	launchID, opID, rootPID, rootToken, ok := extractLeaseReapIdentity(lease)
+	launchID, opID, rootPID, rootToken, immutableRootToken, ok := extractLeaseReapIdentity(lease)
 	if !ok {
 		return ReapReport{}
 	}
@@ -644,6 +651,10 @@ func reapLaunchLineageBoundedPlatform(lease *ownership, budget time.Duration) Re
 		}
 		rem = time.Until(deadline)
 		ops := defaultLineageReapOps()
+		ops.deadline = deadline
+		ops.snapshot = func() ([]lineageProcessInfo, error) {
+			return snapshotLaunchLineageProcessesPlatform(launchID, rootPID, immutableRootToken, deadline)
+		}
 		ops.beforeRescan = func() bool {
 			return syncLaunchWatcherBarrierBoundedPlatform(lease, time.Until(deadline))
 		}
@@ -1384,7 +1395,11 @@ func runLineageReapDetailed(selector lineageSelector, ops lineageReapOps) (ReapR
 	}
 	report.Signaled = len(sigtermSent)
 
-	waitForTargetsGone(initialTargets, ops.termGrace, probeFn)
+	termWait := ops.termGrace
+	if !ops.deadline.IsZero() {
+		termWait = min(termWait, max(time.Duration(0), time.Until(ops.deadline)))
+	}
+	waitForTargetsGone(initialTargets, termWait, probeFn)
 
 	// Flush pending watcher commits BEFORE the Round-2 rescan so a replacement
 	// child spawned on SIGTERM is visible even when commit is delayed.
@@ -1418,6 +1433,7 @@ func runLineageReapDetailed(selector lineageSelector, ops lineageReapOps) (ReapR
 		}
 	}
 	rescan, rescanErr := ops.snapshot()
+	var postKillErr error
 	if rescanErr == nil && len(rescan) > 0 {
 		rescanByPID := make(map[int]lineageProcessInfo, len(rescan))
 		for _, p := range rescan {
@@ -1445,12 +1461,18 @@ func runLineageReapDetailed(selector lineageSelector, ops lineageReapOps) (ReapR
 				keys.killed[key] = true
 			}
 			report.Killed = len(killed)
-			waitForTargetsGone(escalate, ops.killGrace, probeFn)
+			killWait := ops.killGrace
+			if !ops.deadline.IsZero() {
+				killWait = min(killWait, max(time.Duration(0), time.Until(ops.deadline)))
+			}
+			waitForTargetsGone(escalate, killWait, probeFn)
 			if len(killed) > 0 {
 				if ops.beforeRescan != nil && !ops.beforeRescan() {
 					barrierPending = true
 				}
-				if postKillSnap, postErr := ops.snapshot(); postErr == nil && len(postKillSnap) > 0 {
+				var postKillSnap []lineageProcessInfo
+				postKillSnap, postKillErr = ops.snapshot()
+				if postKillErr == nil && len(postKillSnap) > 0 {
 					postByPID := make(map[int]lineageProcessInfo, len(postKillSnap))
 					for _, p := range postKillSnap {
 						postByPID[p.PID] = p
@@ -1533,6 +1555,17 @@ func runLineageReapDetailed(selector lineageSelector, ops lineageReapOps) (ReapR
 			Status: ProbeUnknown,
 			Code:   "watcher_barrier_pending",
 			Reason: "Watcher barrier timed out before descendant rescan completed",
+		})
+	} else if report.Remaining == 0 && (rescanErr != nil || postKillErr != nil) {
+		scanErr := rescanErr
+		if scanErr == nil {
+			scanErr = postKillErr
+		}
+		report.Remaining++
+		report.Survivors = append(report.Survivors, ReapSurvivor{
+			Status: ProbeUnknown,
+			Code:   "probe_error",
+			Reason: "Failed to rescan process table for replacement descendants: " + scanErr.Error(),
 		})
 	}
 	return report, keys

@@ -4,4 +4,6 @@ package mcpproxy
 
 import "os"
 
-func openSpillNoFollow(path string) (*os.File, error) { return os.Open(path) }
+func openSpillInRootReadOnly(root *os.Root, name string) (*os.File, error) {
+	return root.OpenFile(name, os.O_RDONLY, 0)
+}

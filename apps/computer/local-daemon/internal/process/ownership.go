@@ -103,6 +103,16 @@ type ownership struct {
 	stdinCopy        *deferredStdinCopy
 }
 
+func (o *ownership) ensureLineageGuardLocked() *launchGuardState {
+	if o == nil || !o.lineageTracked {
+		return nil
+	}
+	if o.lineageGuard == nil {
+		o.lineageGuard = newLaunchGuardState()
+	}
+	return o.lineageGuard
+}
+
 // Keys represent launches, not reusable operating-system process numbers.
 var launches sync.Map // *exec.Cmd -> *ownership
 
@@ -370,7 +380,7 @@ func MarkRootExited(cmd *exec.Cmd) {
 			rootPID = lease.lineageRootPID
 			immutableRootToken = lease.lineageRootToken
 			tags = lease.lineageTags
-			guard = lease.lineageGuard
+			guard = lease.ensureLineageGuardLocked()
 		}
 		lease.mu.Unlock()
 	}
@@ -403,7 +413,7 @@ func SnapshotLaunchDescendants(cmd *exec.Cmd) {
 	immutableRootToken := lease.lineageRootToken
 	rootExited := lease.rootExited
 	tags := lease.lineageTags
-	guard := lease.lineageGuard
+	guard := lease.ensureLineageGuardLocked()
 	lease.mu.Unlock()
 	syncLaunchWatcherBarrierPlatform(lease)
 	if pgid > 1 && immutableRootToken != "" {
@@ -504,7 +514,7 @@ func Signal(cmd *exec.Cmd, signal syscall.Signal) error {
 	immutableRootToken := lease.lineageRootToken
 	rootExited := lease.rootExited
 	tags := lease.lineageTags
-	guard := lease.lineageGuard
+	guard := lease.ensureLineageGuardLocked()
 	lease.mu.Unlock()
 	if tracked && (signal == syscall.SIGTERM || signal == syscall.SIGKILL) {
 		syncLaunchWatcherBarrierPlatform(lease)
@@ -580,7 +590,7 @@ func snapshotLaunchDescendantsBounded(lease *ownership, budget time.Duration) bo
 	immutableRootToken := lease.lineageRootToken
 	rootExited := lease.rootExited
 	tags := lease.lineageTags
-	guard := lease.lineageGuard
+	guard := lease.ensureLineageGuardLocked()
 	lease.mu.Unlock()
 	if !syncLaunchWatcherBarrierBoundedPlatform(lease, budget) {
 		return false

@@ -29,6 +29,7 @@ var disallowedGitFollowRefLongFlags = []struct {
 	{"--bisect-vars", 5},
 	{"--bisect-all", 5},
 	{"--stdin", 5},
+	{"--merge", 7},
 }
 
 func isDisallowedGitFollowRefFlag(subcommand, arg string) bool {
@@ -55,6 +56,9 @@ func hasDisallowedGitFollowRefFlag(subcommand string, subArgs []string) bool {
 	for _, arg := range subArgs {
 		if skipNext {
 			skipNext = false
+			if strings.HasPrefix(arg, "-") {
+				return true
+			}
 			continue
 		}
 		if arg == "--" {
@@ -66,9 +70,8 @@ func hasDisallowedGitFollowRefFlag(subcommand string, subArgs []string) bool {
 		if isDisallowedGitFollowRefFlag(subcommand, arg) {
 			return true
 		}
-		if isGitSeparatePathValueFlag(arg) || arg == "-L" ||
-			(subcommand == "log" && isGitLogNonPathValueFlag(arg)) ||
-			(subcommand == "blame" && isGitBlameNonPathValueFlag(arg)) {
+		if isGitSeparatePathValueFlag(arg) || isGitLineRangeNextArgFlag(subcommand, arg) ||
+			isGitSubcommandNonPathValueFlag(subcommand, arg) {
 			skipNext = true
 		}
 	}
@@ -116,7 +119,9 @@ func collectGitLineageRefFlags(subcommand string, subArgs []string) []string {
 	for _, arg := range subArgs {
 		if skipNext {
 			skipNext = false
-			continue
+			if !strings.HasPrefix(arg, "-") {
+				continue
+			}
 		}
 		if arg == "--" {
 			break
@@ -128,9 +133,8 @@ func collectGitLineageRefFlags(subcommand string, subArgs []string) []string {
 		if isGitAllRefSelectorFlag(name) {
 			return []string{"--all"}
 		}
-		if isGitSeparatePathValueFlag(arg) || arg == "-L" ||
-			(subcommand == "log" && isGitLogNonPathValueFlag(arg)) ||
-			(subcommand == "blame" && isGitBlameNonPathValueFlag(arg)) {
+		if isGitSeparatePathValueFlag(arg) || isGitLineRangeNextArgFlag(subcommand, arg) ||
+			isGitSubcommandNonPathValueFlag(subcommand, arg) {
 			skipNext = true
 		}
 	}
@@ -152,7 +156,9 @@ func collectGitLineageRenameFlags(inv parsedReadOnlyGitInvocation) (flags []stri
 	for _, arg := range inv.subArgs {
 		if skipNext {
 			skipNext = false
-			continue
+			if !strings.HasPrefix(arg, "-") {
+				continue
+			}
 		}
 		if arg == "--" {
 			break
@@ -160,9 +166,8 @@ func collectGitLineageRenameFlags(inv parsedReadOnlyGitInvocation) (flags []stri
 		if !strings.HasPrefix(arg, "-") {
 			continue
 		}
-		if isGitSeparatePathValueFlag(arg) || arg == "-L" ||
-			(inv.subcommand == "log" && isGitLogNonPathValueFlag(arg)) ||
-			(inv.subcommand == "blame" && isGitBlameNonPathValueFlag(arg)) {
+		if isGitSeparatePathValueFlag(arg) || isGitLineRangeNextArgFlag(inv.subcommand, arg) ||
+			isGitSubcommandNonPathValueFlag(inv.subcommand, arg) {
 			skipNext = true
 			continue
 		}
@@ -284,7 +289,7 @@ func scanConfinedGitPathAllParentCommits(
 	env []string,
 	topLevel string,
 ) (safe bool, validRecords int, candidateCommits []string, timedOut, canceled bool) {
-	probeArgs := []string{"log", "--full-history", "--diff-merges=separate", "--format=%x1e%H", "--raw", "--no-abbrev", "-z"}
+	probeArgs := []string{"--literal-pathspecs", "log", "--full-history", "--diff-merges=separate", "--format=%x1e%H", "--raw", "--no-abbrev", "-z"}
 	probeArgs = append(probeArgs, refFlags...)
 	probeArgs = append(probeArgs, leadRevs...)
 	probeArgs = append(probeArgs, "--", curPath)

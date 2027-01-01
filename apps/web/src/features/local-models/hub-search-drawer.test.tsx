@@ -6,6 +6,7 @@ import {
   screen,
   waitFor,
 } from "@testing-library/react";
+import { Component, type ReactNode } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
@@ -17,6 +18,7 @@ import { teamHubErrorResponse } from "@/test/teamhub-test-server";
 import { HubSearchDrawer } from "./hub-search-drawer";
 import {
   localModelsHubSearchPath,
+  localModelsHubSearchQueryKey,
   type LocalModelsHubSearchResponse,
 } from "./local-models-queries";
 import { localCustomModelsPath } from "./multi-angle/custom-models-queries";
@@ -312,5 +314,499 @@ describe("HubSearchDrawer", () => {
       expect(banner.textContent).not.toContain('Put "https://modelscope.cn');
       unmount();
     }
+  });
+
+  class CatchErrorBoundary extends Component<
+    { readonly children: ReactNode; readonly onError: (error: Error) => void },
+    { readonly hasError: boolean }
+  > {
+    override state = { hasError: false };
+
+    static getDerivedStateFromError() {
+      return { hasError: true };
+    }
+
+    override componentDidCatch(error: Error) {
+      this.props.onError(error);
+    }
+
+    override render() {
+      return this.state.hasError ? (
+        <div data-testid="caught-render-error">Render crashed</div>
+      ) : (
+        this.props.children
+      );
+    }
+  }
+
+  it("serializes same-tick double-click and cross-repo clicks on Install to at most 1 concurrent POST and releases lock after success, failure, or close (#3475)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on("GET", localModelsHubSearchPath, () =>
+      makeHubSearchResponse(),
+    );
+    runtime.server.on("GET", localCustomModelsPath, () => ({
+      computer_id: computerId,
+      online: true,
+      models: [],
+    }));
+
+    let installCalls = 0;
+    let pendingResolvers: Array<(value: unknown) => void> = [];
+    let shouldRejectNext = false;
+
+    runtime.server.on("POST", localCustomModelsPath, () => {
+      installCalls += 1;
+      if (shouldRejectNext) {
+        shouldRejectNext = false;
+        return Promise.resolve(
+          teamHubErrorResponse(
+            502,
+            "HUB_SEARCH_UPSTREAM_FAILED",
+            "upstream temporary failure",
+          ),
+        );
+      }
+      return new Promise((resolve) => {
+        pendingResolvers.push(resolve);
+      });
+    });
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const { baseElement, rerender } = render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <HubSearchDrawer
+            client={runtime.client}
+            computerId={computerId}
+            onClose={vi.fn()}
+            open
+            tenantId={tenantId}
+          />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText("mlx-community/Qwen3-8B-4bit")).toBeVisible();
+    });
+
+    const firstInstallBtn = baseElement.querySelector<HTMLButtonElement>(
+      '[data-hub-install-repo="mlx-community/Qwen3-8B-4bit"]',
+    );
+    const secondInstallBtn = baseElement.querySelector<HTMLButtonElement>(
+      '[data-hub-install-repo="Qwen/Qwen3-14B-GGUF"]',
+    );
+    expect(firstInstallBtn).not.toBeNull();
+    expect(secondInstallBtn).not.toBeNull();
+
+    // 1. Same-tick double-click on the same repo must fire exactly 1 POST
+    firstInstallBtn!.click();
+    firstInstallBtn!.click();
+
+    await waitFor(() => {
+      expect(installCalls).toBeGreaterThan(0);
+    });
+    expect(installCalls).toBe(1);
+
+    // 2. Clicking a second repo while the first install is pending must also stay serialized at 1
+    secondInstallBtn!.click();
+    fireEvent.click(secondInstallBtn!);
+    await Promise.resolve();
+    expect(installCalls).toBe(1);
+
+    await waitFor(() => {
+      expect(firstInstallBtn).toHaveAttribute(
+        "data-hub-install-state",
+        "starting",
+      );
+      expect(firstInstallBtn).toBeDisabled();
+      expect(secondInstallBtn).toBeDisabled();
+    });
+
+    // 3. Resolve first install -> lock releases cleanly so next install can run
+    const resolversBatch1 = pendingResolvers;
+    pendingResolvers = [];
+    for (const resolve of resolversBatch1) {
+      resolve({
+        accepted: true,
+        computer_id: computerId,
+        models: [],
+      });
+    }
+
+    await waitFor(() => {
+      expect(firstInstallBtn).toHaveAttribute(
+        "data-hub-install-state",
+        "available",
+      );
+      expect(firstInstallBtn).not.toBeDisabled();
+    });
+
+    // 4. Next install rejects -> lock must also release in finally so retry succeeds
+    shouldRejectNext = true;
+    firstInstallBtn!.click();
+    await waitFor(() => {
+      expect(installCalls).toBe(2);
+    });
+    await waitFor(() => {
+      expect(firstInstallBtn).not.toBeDisabled();
+    });
+
+    // 5. Retry after rejection succeeds and locks synchronously again
+    firstInstallBtn!.click();
+    firstInstallBtn!.click();
+    await waitFor(() => {
+      expect(installCalls).toBe(3);
+    });
+
+    // 6. Closing and reopening the mounted drawer while an install is pending resets the lock without leaking a stuck ref
+    rerender(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <HubSearchDrawer
+            client={runtime.client}
+            computerId={computerId}
+            onClose={vi.fn()}
+            open={false}
+            tenantId={tenantId}
+          />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+    rerender(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <HubSearchDrawer
+            client={runtime.client}
+            computerId={computerId}
+            onClose={vi.fn()}
+            open
+            tenantId={tenantId}
+          />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    const reopenedBtn = await waitFor(() => {
+      const btn = baseElement.querySelector<HTMLButtonElement>(
+        '[data-hub-install-repo="Qwen/Qwen3-14B-GGUF"]',
+      );
+      expect(btn).not.toBeNull();
+      expect(btn).not.toBeDisabled();
+      return btn!;
+    });
+
+    reopenedBtn.click();
+    await waitFor(() => {
+      expect(installCalls).toBe(4);
+    });
+
+    for (const resolve of pendingResolvers) {
+      resolve({
+        accepted: true,
+        computer_id: computerId,
+        models: [],
+      });
+    }
+  });
+
+  it("filters null and non-object entries in results and sanitizes malformed nested fields without crashing (#3475)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on("GET", localCustomModelsPath, () => ({
+      computer_id: computerId,
+      online: true,
+      models: [null, "bad-custom-entry"],
+    }));
+
+    let payloadVariant:
+      | "null-in-results"
+      | "mixed-malformed"
+      | "null-results"
+      | "object-results" = "null-in-results";
+
+    runtime.server.on("GET", localModelsHubSearchPath, () => {
+      if (payloadVariant === "null-in-results") {
+        return {
+          computer_id: computerId,
+          online: true,
+          supported: true,
+          query: "Qwen3",
+          hub: "all",
+          format: "auto",
+          results: [null, { hub: "huggingface", repo_id: "test/ok" }],
+          warnings: [],
+        };
+      }
+      if (payloadVariant === "null-results") {
+        return {
+          computer_id: computerId,
+          online: true,
+          supported: true,
+          query: "Qwen3",
+          hub: "all",
+          format: "auto",
+          results: null,
+          warnings: null,
+        };
+      }
+      if (payloadVariant === "object-results") {
+        return {
+          computer_id: computerId,
+          online: true,
+          supported: true,
+          query: "Qwen3",
+          hub: "all",
+          format: "auto",
+          results: { unexpected: true },
+          warnings: { bad: true },
+        };
+      }
+      return {
+        computer_id: computerId,
+        online: true,
+        supported: true,
+        query: "Qwen3",
+        hub: "all",
+        format: "auto",
+        memory_budget: {
+          total_bytes: Number.NaN,
+          safe_budget_bytes: 15 * GiB,
+          comfortable_bytes: 12 * GiB,
+          system_reserve_bytes: 9 * GiB,
+          constrained_24gb: "yes",
+        },
+        results: [
+          null,
+          undefined,
+          42,
+          "bad",
+          [],
+          {},
+          { hub: "huggingface", repo_id: "   " },
+          {
+            hub: "huggingface",
+            repo_id: "test/ok",
+            title: 123,
+            owner: null,
+            format: null,
+            quantization: 999,
+            estimated_memory_bytes: Number.NaN,
+            estimated_disk_bytes: Number.POSITIVE_INFINITY,
+            downloads: Number.NaN,
+            likes: -50,
+            url: 123,
+            tags: [null, 123, "gguf"],
+            compatible_engines: [null, 42, "omlx"],
+            fit: "invalid_fit",
+            compatible: "yes",
+            gated: null,
+            license: 404,
+          },
+          {
+            hub: "huggingface",
+            repo_id: "test/ok",
+            title: "Duplicate Repo Key Test",
+            owner: "test",
+            format: "gguf",
+            downloads: 1200,
+            likes: 35,
+            url: "javascript:alert(1)",
+            fit: "fits_comfortably",
+            compatible: true,
+            gated: false,
+          },
+        ],
+        warnings: [
+          null,
+          "bad-warning",
+          [],
+          { hub: "modelscope", code: "RATE_LIMITED", detail: null },
+        ],
+      };
+    });
+
+    const mountWithBoundary = () => {
+      let caughtError: Error | null = null;
+      const queryClient = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+      const view = render(
+        <CatchErrorBoundary
+          onError={(err) => {
+            caughtError = err;
+          }}
+        >
+          <QueryClientProvider client={queryClient}>
+            <TeamHubRuntimeProvider runtime={runtime}>
+              <HubSearchDrawer
+                client={runtime.client}
+                computerId={computerId}
+                onClose={vi.fn()}
+                open
+                tenantId={tenantId}
+              />
+            </TeamHubRuntimeProvider>
+          </QueryClientProvider>
+        </CatchErrorBoundary>,
+      );
+      return {
+        ...view,
+        getCaughtError: () => caughtError,
+      };
+    };
+
+    // 1. Exact #3475 repro: results: [null, { hub: "huggingface", repo_id: "test/ok" }]
+    const first = mountWithBoundary();
+    await waitFor(() => {
+      expect(
+        first.getCaughtError() !== null ||
+          first.baseElement.querySelectorAll("[data-hub-repo]").length > 0,
+      ).toBe(true);
+    });
+    expect(first.getCaughtError()).toBeNull();
+    expect(first.baseElement.querySelectorAll("[data-hub-repo]")).toHaveLength(
+      1,
+    );
+    expect(screen.getByText("test/ok")).toBeVisible();
+    first.unmount();
+
+    // 2. Full adversarial matrix: [null, undefined, 42, "bad", [], {}, blank repo_id, malformed nested fields, duplicate repo_id]
+    payloadVariant = "mixed-malformed";
+    const second = mountWithBoundary();
+    await waitFor(() => {
+      expect(
+        second.getCaughtError() !== null ||
+          second.baseElement.querySelectorAll("[data-hub-repo]").length > 0,
+      ).toBe(true);
+    });
+    expect(second.getCaughtError()).toBeNull();
+    expect(second.baseElement.querySelectorAll("[data-hub-repo]")).toHaveLength(
+      2,
+    );
+    expect(screen.getAllByText("test/ok")).toHaveLength(2);
+    expect(screen.queryAllByRole("link", { name: /Open/u })).toHaveLength(0);
+    expect(screen.getByText("0 downloads")).toBeVisible();
+    expect(screen.getByText("0 likes")).toBeVisible();
+    expect(screen.getByText(/RATE_LIMITED/u)).toBeVisible();
+    second.unmount();
+
+    // 3. Non-array results: null -> renders empty state without throwing
+    payloadVariant = "null-results";
+    const renderNull = mountWithBoundary();
+    await waitFor(() => {
+      expect(renderNull.getCaughtError()).toBeNull();
+      expect(
+        screen.getByText(/No repositories matched your search/u),
+      ).toBeVisible();
+    });
+    renderNull.unmount();
+
+    // 4. Non-array results: {} -> renders empty state without throwing
+    payloadVariant = "object-results";
+    const renderObj = mountWithBoundary();
+    await waitFor(() => {
+      expect(renderObj.getCaughtError()).toBeNull();
+      expect(
+        screen.getByText(/No repositories matched your search/u),
+      ).toBeVisible();
+    });
+    renderObj.unmount();
+  });
+
+  it("defensively sanitizes pre-hydrated unnormalized cache data and deduplicates same-tick search form retries (#3475)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    let searchHits = 0;
+    let pendingSearchResolvers: Array<(value: unknown) => void> = [];
+
+    runtime.server.on("GET", localCustomModelsPath, () => ({
+      computer_id: computerId,
+      online: true,
+      models: [],
+    }));
+    runtime.server.on("GET", localModelsHubSearchPath, () => {
+      searchHits += 1;
+      return new Promise((resolve) => {
+        pendingSearchResolvers.push(resolve);
+      });
+    });
+
+    const queryClient = new QueryClient({
+      defaultOptions: {
+        queries: {
+          retry: false,
+          staleTime: 60_000,
+        },
+      },
+    });
+    // Pre-seed raw unnormalized data directly into QueryClient cache (bypassing queryFn)
+    queryClient.setQueryData(
+      localModelsHubSearchQueryKey(tenantId, computerId, {
+        query: "Qwen3",
+        hub: "all",
+        format: "auto",
+        modality: "all",
+        limit: 20,
+      }),
+      {
+        computer_id: computerId,
+        online: true,
+        supported: true,
+        query: "Qwen3",
+        hub: "all",
+        format: "auto",
+        results: [
+          null,
+          undefined,
+          {},
+          { hub: "huggingface", repo_id: "test/ok" },
+        ],
+        warnings: [null],
+      },
+    );
+
+    let caughtError: Error | null = null;
+    const { baseElement } = render(
+      <CatchErrorBoundary
+        onError={(err) => {
+          caughtError = err;
+        }}
+      >
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <HubSearchDrawer
+              client={runtime.client}
+              computerId={computerId}
+              onClose={vi.fn()}
+              open
+              tenantId={tenantId}
+            />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </CatchErrorBoundary>,
+    );
+
+    await waitFor(() => {
+      expect(baseElement.querySelectorAll("[data-hub-repo]")).toHaveLength(1);
+    });
+    expect(caughtError).toBeNull();
+    expect(screen.getByText("test/ok")).toBeVisible();
+    expect(searchHits).toBe(0);
+
+    // Same-tick double-submit on the Search form for the current query fires at most 1 refetch
+    const form = baseElement.querySelector("form");
+    expect(form).not.toBeNull();
+    fireEvent.submit(form!);
+    fireEvent.submit(form!);
+
+    await waitFor(() => {
+      expect(searchHits).toBe(1);
+    });
+
+    for (const resolve of pendingSearchResolvers) {
+      resolve(makeHubSearchResponse());
+    }
+    pendingSearchResolvers = [];
   });
 });

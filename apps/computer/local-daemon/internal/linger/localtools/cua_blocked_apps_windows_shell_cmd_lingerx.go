@@ -15,6 +15,7 @@ type windowsShellSegment struct {
 	argv        []string
 	quoted      []bool
 	rawText     string
+	pipedIn     bool
 	pipedOut    bool
 	hasRedirect bool
 	unsafeMeta  bool
@@ -46,7 +47,10 @@ func isWindowsPowerShellLauncher(raw string) bool {
 	if isWindowsPowerShellAUMID(trimmed) {
 		return true
 	}
-	lowTrim := strings.Join(strings.Fields(asciiLowerString(trimmed)), " ")
+	lowTrim := ""
+	if len(trimmed) <= 64 && strings.ContainsAny(trimmed, " \t") {
+		lowTrim = strings.Join(strings.Fields(asciiLowerString(trimmed)), " ")
+	}
 	switch lowTrim {
 	case "windows powershell", "windows powershell (x86)", "windows powershell ise", "windows powershell ise (x86)", "powershell ise":
 		return true
@@ -63,40 +67,8 @@ func isWindowsStartWrapper(raw string) bool {
 	return normalizeWindowsLauncherBase(unwrapMatchingQuotes(strings.TrimSpace(raw))) == "start"
 }
 
-func isWindowsConhostWrapper(raw string) bool {
-	base := normalizeWindowsLauncherBase(unwrapMatchingQuotes(strings.TrimSpace(raw)))
-	return base == "conhost" || matchesWindows83LauncherPrefix(base, "conhos~")
-}
-
-func isWindowsWTWrapper(raw string) bool {
-	return isWindowsTerminalAUMIDOrAlias(raw)
-}
-
-func isWindowsPcaluaWrapper(raw string) bool {
-	return normalizeWindowsLauncherBase(unwrapMatchingQuotes(strings.TrimSpace(raw))) == "pcalua"
-}
-
 func windowsWrapperKindForExe(raw string) windowsWrapperKind {
-	switch {
-	case isWindowsCmdLauncher(raw):
-		return winWrapperCmd
-	case isWindowsPowerShellLauncher(raw):
-		return winWrapperPowerShell
-	case isWindowsStartWrapper(raw):
-		return winWrapperStart
-	case isWindowsConhostWrapper(raw):
-		return winWrapperConhost
-	case isWindowsWTWrapper(raw):
-		return winWrapperWT
-	case isWindowsPcaluaWrapper(raw):
-		return winWrapperPcalua
-	case isWindowsWSLWrapper(raw):
-		return winWrapperWSL
-	case isWindowsPosixShellWrapper(raw):
-		return winWrapperPosixShell
-	default:
-		return winWrapperNone
-	}
+	return windowsWrapperKindForExeFast(raw)
 }
 
 // splitWindowsShellCommandSegments splits a command string into segments
@@ -105,8 +77,12 @@ func windowsWrapperKindForExe(raw string) windowsWrapperKind {
 // tokens separately from internal quotes (so `start /b C:\"Program Files"\...`
 // is never misclassified as a window title), and preserves benign redirections.
 func splitWindowsShellCommandSegments(raw string, dialect windowsShellDialect) []windowsShellSegment {
+	var psMarks []uint8
 	if dialect == winShellDialectPowerShell {
 		raw = normalizePowerShellCommandText(raw)
+		if strings.ContainsAny(raw, ";|&\r\n") || strings.Contains(raw, "--%") {
+			psMarks = computePowerShellBracketMarks(raw)
+		}
 	}
 	var (
 		segments         []windowsShellSegment
@@ -119,11 +95,17 @@ func splitWindowsShellCommandSegments(raw string, dialect windowsShellDialect) [
 		tokHasQuote      bool
 		segUnsafe        bool
 		inQuote          byte
+		psNestDepth      int
+		psStopParsing    bool
 	)
 	segStart := 0
 	flushToken := func() {
 		if hasToken {
-			argv = append(argv, cur.String())
+			tokStr := cur.String()
+			if dialect == winShellDialectPowerShell && !tokLeadingQuoted && !tokHasQuote && psNestDepth == 0 && tokStr == "--%" {
+				psStopParsing = true
+			}
+			argv = append(argv, tokStr)
 			quoted = append(quoted, tokLeadingQuoted)
 			hasQuote = append(hasQuote, tokHasQuote)
 			cur.Reset()
@@ -150,6 +132,7 @@ func splitWindowsShellCommandSegments(raw string, dialect windowsShellDialect) [
 		quoted = nil
 		hasQuote = nil
 		segUnsafe = false
+		psStopParsing = false
 	}
 
 	n := len(raw)
@@ -177,13 +160,16 @@ func splitWindowsShellCommandSegments(raw string, dialect windowsShellDialect) [
 			continue
 		}
 
-		// In cmd.exe outside quotes, `^"` escapes the double quote so it does
-		// not enter quote mode (e.g., `echo ^" & sftp -F "NUL" -D1Password`).
-		if dialect == winShellDialectCmd && ch == '^' && i+1 < n && raw[i+1] == '"' {
+		// In cmd.exe outside double quotes, `^` escapes the next byte (`^"`,
+		// `^&`, `^|`, `a^ssword`, etc.) without entering quote mode or splitting
+		// outer segments on escaped separators.
+		if dialect == winShellDialectCmd && ch == '^' {
 			segUnsafe = true
-			cur.WriteByte('"')
-			hasToken = true
-			i++
+			if i+1 < n {
+				cur.WriteByte(raw[i+1])
+				hasToken = true
+				i++
+			}
 			continue
 		}
 
@@ -210,10 +196,15 @@ func splitWindowsShellCommandSegments(raw string, dialect windowsShellDialect) [
 		case ' ', '\t':
 			flushToken()
 		case '\r', '\n':
+			if psNestDepth > 0 {
+				cur.WriteByte(ch)
+				hasToken = true
+				continue
+			}
 			flushSegment(i, false)
 			segStart = i + 1
 		case ';':
-			if dialect == winShellDialectPowerShell {
+			if dialect == winShellDialectPowerShell && psNestDepth == 0 && !psStopParsing {
 				flushSegment(i, false)
 				segStart = i + 1
 			} else {
@@ -222,6 +213,11 @@ func splitWindowsShellCommandSegments(raw string, dialect windowsShellDialect) [
 			}
 		case '&':
 			if cur.Len() > 0 && cur.String()[cur.Len()-1] == '>' && i+1 < n && (raw[i+1] == '1' || raw[i+1] == '2') {
+				cur.WriteByte(ch)
+				hasToken = true
+				continue
+			}
+			if psNestDepth > 0 || psStopParsing {
 				cur.WriteByte(ch)
 				hasToken = true
 				continue
@@ -235,13 +231,17 @@ func splitWindowsShellCommandSegments(raw string, dialect windowsShellDialect) [
 						(len(argv) == 1 && strings.HasSuffix(argv[0], "=") && isPowerShellVarLHS(strings.TrimSuffix(argv[0], "="))))
 				isPSAssignCur := hasToken && len(argv) == 0 &&
 					strings.HasSuffix(cur.String(), "=") && isPowerShellVarLHS(strings.TrimSuffix(cur.String(), "="))
-				if (!hasToken && len(argv) == 0) || isPSAssignLHS || isPSAssignCur {
+				isPSAfterOpenParen := (hasToken && strings.HasSuffix(cur.String(), "(")) ||
+					(!hasToken && len(argv) > 0 && strings.HasSuffix(argv[len(argv)-1], "("))
+				if (!hasToken && len(argv) == 0) || isPSAssignLHS || isPSAssignCur || isPSAfterOpenParen {
 					if isPSAssignCur {
 						flushToken()
 					}
 					cur.WriteByte(ch)
 					hasToken = true
-					flushToken()
+					if !isPSAfterOpenParen {
+						flushToken()
+					}
 					continue
 				}
 			}
@@ -251,6 +251,11 @@ func splitWindowsShellCommandSegments(raw string, dialect windowsShellDialect) [
 			}
 			segStart = i + 1
 		case '|':
+			if psNestDepth > 0 {
+				cur.WriteByte(ch)
+				hasToken = true
+				continue
+			}
 			if i+1 < n && raw[i+1] == '|' {
 				flushSegment(i, false)
 				i++
@@ -272,6 +277,16 @@ func splitWindowsShellCommandSegments(raw string, dialect windowsShellDialect) [
 			hasToken = true
 		case '%', '!', '^', '(', ')', '{', '}', '`', '$':
 			segUnsafe = true
+			if psMarks != nil && !psStopParsing {
+				switch psMarks[i] {
+				case psMarkBraceOpen, psMarkSubExprOpen:
+					psNestDepth++
+				case psMarkBraceClose, psMarkSubExprClose:
+					if psNestDepth > 0 {
+						psNestDepth--
+					}
+				}
+			}
 			cur.WriteByte(ch)
 			hasToken = true
 		default:
@@ -322,7 +337,7 @@ func isSafeWindowsPrintSegment(seg windowsShellSegment, dialect windowsShellDial
 // consumeWindowsCmdSwitchToken consumes one or more attached cmd.exe switches
 // in a single token (such as `/d`, `/t:07`, `/x`, `/y`, `/d/c`, `/d/r`, `/d/csftp`).
 func consumeWindowsCmdSwitchToken(raw string) (foundCK bool, inlineCmd string, validSwitch bool) {
-	s := stripWindowsPairedInlineQuotes(strings.TrimSpace(raw))
+	s := unescapeWindowsCmdCarets(stripWindowsPairedInlineQuotes(strings.TrimSpace(raw)))
 	if len(s) < 2 || s[0] != '/' {
 		return false, "", false
 	}
@@ -362,18 +377,22 @@ func consumeWindowsCmdSwitchToken(raw string) (foundCK bool, inlineCmd string, v
 func extractWindowsCmdWrappedRestQuoted(args []string, quoted []bool) ([]string, []bool, bool) {
 	if len(args) == 1 && strings.ContainsAny(args[0], " \t") {
 		raw := strings.TrimSpace(args[0])
-		if strings.HasPrefix(raw, "/") || strings.HasPrefix(raw, `"/`) {
+		if strings.HasPrefix(raw, "/") || strings.HasPrefix(raw, `"/`) || strings.HasPrefix(raw, "--%") {
 			pos := 0
 			for pos < len(raw) {
 				for pos < len(raw) && (raw[pos] == ' ' || raw[pos] == '\t') {
 					pos++
 				}
-				if pos >= len(raw) || (raw[pos] != '/' && raw[pos] != '"') {
+				if pos >= len(raw) || (raw[pos] != '/' && raw[pos] != '"' && !strings.HasPrefix(raw[pos:], "--%")) {
 					break
 				}
 				end := pos
 				for end < len(raw) && raw[end] != ' ' && raw[end] != '\t' {
 					end++
+				}
+				if isPowerShellStopParsingToken(raw[pos:end]) {
+					pos = end
+					continue
 				}
 				foundCK, inlineCmd, valid := consumeWindowsCmdSwitchToken(raw[pos:end])
 				if !valid {
@@ -381,6 +400,9 @@ func extractWindowsCmdWrappedRestQuoted(args []string, quoted []bool) ([]string,
 				}
 				if foundCK {
 					tail := strings.TrimSpace(raw[end:])
+					if strings.HasPrefix(tail, "--% ") || strings.HasPrefix(tail, "--%\t") {
+						tail = strings.TrimSpace(tail[3:])
+					}
 					if inlineCmd != "" {
 						if tail != "" {
 							return []string{inlineCmd + " " + tail}, nil, true
@@ -398,6 +420,10 @@ func extractWindowsCmdWrappedRestQuoted(args []string, quoted []bool) ([]string,
 	}
 	idx := 0
 	for idx < len(args) {
+		if isPowerShellStopParsingToken(args[idx]) {
+			idx++
+			continue
+		}
 		foundCK, inlineCmd, valid := consumeWindowsCmdSwitchToken(args[idx])
 		if !valid {
 			return nil, nil, false
@@ -415,10 +441,14 @@ func extractWindowsCmdWrappedRestQuoted(args []string, quoted []bool) ([]string,
 				}
 				return rest, restQ, true
 			}
-			if idx+1 >= len(args) {
+			nextIdx := idx + 1
+			for nextIdx < len(args) && isPowerShellStopParsingToken(args[nextIdx]) {
+				nextIdx++
+			}
+			if nextIdx >= len(args) {
 				return nil, nil, false
 			}
-			return args[idx+1:], quotedAfter(quoted, idx+1), true
+			return args[nextIdx:], quotedAfter(quoted, nextIdx), true
 		}
 		idx++
 	}
@@ -490,13 +520,20 @@ func splitCmdLeadingBuiltinDelimiter(argv []string, quoted []bool) ([]string, []
 	if tok == "" {
 		return argv, quoted
 	}
+	leadQ := len(quoted) > 0 && quoted[0]
+	if !leadQ {
+		tok = strings.TrimLeft(tok, ",;=")
+		if tok == "" {
+			return argv[1:], quotedAfter(quoted, 1)
+		}
+	}
 	cleanHead := strings.TrimLeft(tok, "@(")
 	leadPrefix := tok[:len(tok)-len(cleanHead)]
 	delimPos := strings.IndexAny(cleanHead, "/,=;")
 	if delimPos <= 0 {
 		return argv, quoted
 	}
-	head := asciiLowerString(cleanHead[:delimPos])
+	head := asciiLowerString(unescapeWindowsCmdTokenCarets(cleanHead[:delimPos], leadQ))
 	switch head {
 	case "cmd", "cmd.exe", "start", "call", "if", "for", "else":
 	default:
@@ -542,7 +579,9 @@ func splitWindowsCmdIfElseBranches(argv []string, quoted []bool) (thenArgv []str
 	parenDepth := 0
 	for i := 0; i < len(argv); i++ {
 		tok := strings.TrimSpace(argv[i])
-		low := asciiLowerString(tok)
+		isQ := i < len(quoted) && quoted[i]
+		tokUnesc := unescapeWindowsCmdTokenCarets(tok, isQ)
+		low := asciiLowerString(tokUnesc)
 		if parenDepth == 0 && i > 0 {
 			if low == "else" && i+1 < len(argv) {
 				return argv[:i], quoted[:min(i, len(quoted))], argv[i+1:], quotedAfter(quoted, i+1)
@@ -634,6 +673,12 @@ func stripWindowsCmdCommandPrefixes(argv []string, quoted []bool) ([]string, []b
 		}
 		return argv[idx]
 	}
+	curQuoted := func() bool {
+		if hasLeadingOverride {
+			return false
+		}
+		return idx < len(quoted) && quoted[idx]
+	}
 	advance := func() {
 		idx++
 		hasLeadingOverride = false
@@ -643,6 +688,17 @@ func stripWindowsCmdCommandPrefixes(argv []string, quoted []bool) ([]string, []b
 		tok := strings.TrimSpace(curTok())
 		if tok == "" {
 			advance()
+			continue
+		}
+		isQ := curQuoted()
+		if !isQ && (tok[0] == ',' || tok[0] == ';' || tok[0] == '=') {
+			stripped := strings.TrimLeft(tok, ",;=")
+			if stripped == "" {
+				advance()
+				continue
+			}
+			leadingOverride = stripped
+			hasLeadingOverride = true
 			continue
 		}
 		if strings.HasPrefix(tok, "@") {
@@ -674,18 +730,19 @@ func stripWindowsCmdCommandPrefixes(argv []string, quoted []bool) ([]string, []b
 			}
 			continue
 		}
-		// Split attached delimiter on nested built-in after stripping @/(/call/if/for.
-		if delimPos := strings.IndexAny(tok, "/,=;"); delimPos > 0 {
-			head := asciiLowerString(tok[:delimPos])
+		tokUnesc := unescapeWindowsCmdTokenCarets(tok, isQ)
+		// Split attached delimiter on nested built-in after stripping @/(/,/;/=/call/if/for.
+		if delimPos := strings.IndexAny(tokUnesc, "/,=;"); delimPos > 0 {
+			head := asciiLowerString(tokUnesc[:delimPos])
 			if head == "cmd" || head == "cmd.exe" || head == "start" || head == "call" || head == "if" || head == "for" {
 				remArgv := argv[idx:end]
 				remQuoted := quotedAfter(quoted, idx)
 				if len(remQuoted) > len(remArgv) {
 					remQuoted = remQuoted[:len(remArgv)]
 				}
-				if hasLeadingOverride {
+				if hasLeadingOverride || tokUnesc != tok {
 					copied := append([]string(nil), remArgv...)
-					copied[0] = leadingOverride
+					copied[0] = tokUnesc
 					remArgv = copied
 				}
 				splitArgv, splitQuoted := splitCmdLeadingBuiltinDelimiter(remArgv, remQuoted)
@@ -700,21 +757,21 @@ func stripWindowsCmdCommandPrefixes(argv []string, quoted []bool) ([]string, []b
 				}
 			}
 		}
-		low := asciiLowerString(tok)
+		low := asciiLowerString(tokUnesc)
 		if low == "call" && idx+1 < end {
 			advance()
 			continue
 		}
 		if low == "if" && idx+1 < end {
 			next := idx + 1
-			if next < end && strings.EqualFold(strings.TrimSpace(argv[next]), "/i") {
+			if next < end && strings.EqualFold(unescapeWindowsCmdTokenCarets(strings.TrimSpace(argv[next]), next < len(quoted) && quoted[next]), "/i") {
 				next++
 			}
-			if next < end && strings.EqualFold(strings.TrimSpace(argv[next]), "not") {
+			if next < end && strings.EqualFold(unescapeWindowsCmdTokenCarets(strings.TrimSpace(argv[next]), next < len(quoted) && quoted[next]), "not") {
 				next++
 			}
 			if next < end {
-				condTok := strings.TrimSpace(argv[next])
+				condTok := unescapeWindowsCmdTokenCarets(strings.TrimSpace(argv[next]), next < len(quoted) && quoted[next])
 				condLow := asciiLowerString(condTok)
 				switch {
 				case (condLow == "errorlevel" || condLow == "cmdextversion" || condLow == "exist" || condLow == "defined") && next+1 < end:
@@ -767,7 +824,7 @@ func stripWindowsCmdCommandPrefixes(argv []string, quoted []bool) ([]string, []b
 						hasLeadingOverride = false
 						continue
 					}
-				case next+2 < end && isWindowsCmdIfComparisonOp(asciiLowerString(strings.TrimSpace(argv[next+1]))):
+				case next+2 < end && isWindowsCmdIfComparisonOp(asciiLowerString(unescapeWindowsCmdTokenCarets(strings.TrimSpace(argv[next+1]), next+1 < len(quoted) && quoted[next+1]))):
 					if attached, ok := splitAttachedCmdTail(strings.TrimSpace(argv[next+2])); ok {
 						idx = next + 2
 						leadingOverride = attached
@@ -788,7 +845,7 @@ func stripWindowsCmdCommandPrefixes(argv []string, quoted []bool) ([]string, []b
 			inSeen := false
 			parenDepth := 0
 			for j := idx + 1; j < end; j++ {
-				jt := strings.TrimSpace(argv[j])
+				jt := unescapeWindowsCmdTokenCarets(strings.TrimSpace(argv[j]), j < len(quoted) && quoted[j])
 				jLow := asciiLowerString(jt)
 				if !inSeen {
 					if jLow == "in" {
@@ -825,18 +882,20 @@ func stripWindowsCmdCommandPrefixes(argv []string, quoted []bool) ([]string, []b
 						}
 					}
 				}
-				// Handle `)do` / `)do(` / `)do,` / `)do;` / `)do=` attached directly
-				// to the closing paren of `in (...)` (e.g. `for %i in (1)do(sftp ...)`).
-				if closeDo := strings.Index(jLow, ")do"); closeDo >= 0 {
-					depthAtClose := parenDepth + strings.Count(jt[:closeDo+1], "(") - strings.Count(jt[:closeDo+1], ")")
+				// Handle `)do` / `),do` / `);do` / `)=do` attached directly to
+				// the closing paren of `in (...)`.
+				if closeParen := strings.LastIndexByte(jLow, ')'); closeParen >= 0 {
+					depthAtClose := parenDepth + strings.Count(jt[:closeParen+1], "(") - strings.Count(jt[:closeParen+1], ")")
 					if depthAtClose <= 0 {
-						afterDo := closeDo + 3
-						if afterDo == len(jLow) && j+1 < end {
+						afterClose := strings.TrimLeft(jt[closeParen+1:], ",;=")
+						afterLow := asciiLowerString(afterClose)
+						if afterLow == "do" && j+1 < end {
 							doIdx = j
 							break
 						}
-						if afterDo < len(jLow) && (jLow[afterDo] == '(' || jLow[afterDo] == ',' || jLow[afterDo] == ';' || jLow[afterDo] == '=') {
-							restTok := jt[afterDo:]
+						if len(afterLow) > 2 && strings.HasPrefix(afterLow, "do") &&
+							(afterLow[2] == '(' || afterLow[2] == ',' || afterLow[2] == ';' || afterLow[2] == '=') {
+							restTok := afterClose[2:]
 							if restTok[0] != '(' {
 								restTok = strings.TrimLeft(restTok, ",;=")
 							}

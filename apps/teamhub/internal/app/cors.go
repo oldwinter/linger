@@ -54,14 +54,18 @@ func (a *App) cors() gin.HandlerFunc {
 		c.Abort()
 	}
 	return func(c *gin.Context) {
-		rawOrigin, originPresent, multipleOrigins := extractSingleOrigin(c.Request.Header)
-		if !originPresent {
-			c.Next()
-			return
-		}
 		isSafeMethod := c.Request.Method == http.MethodGet ||
 			c.Request.Method == http.MethodHead ||
 			c.Request.Method == http.MethodOptions
+		rawOrigin, originPresent, multipleOrigins := extractSingleOrigin(c.Request.Header)
+		if !originPresent {
+			if !isSafeMethod && hasCrossSiteFetchMetadata(c.Request.Header) {
+				rejectCrossOriginMutation(c)
+				return
+			}
+			c.Next()
+			return
+		}
 		if multipleOrigins {
 			if !isSafeMethod {
 				rejectCrossOriginMutation(c)

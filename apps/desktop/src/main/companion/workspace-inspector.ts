@@ -1,28 +1,44 @@
-import { execFile, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import type { Dirent } from "node:fs";
 import * as fsp from "node:fs/promises";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
-import { promisify } from "node:util";
 
 import type { HerdrCoreLocalBridge } from "../herdr-core/local-bridge.js";
 import {
   isCaseInsensitivePlatform,
   isPathWithinRoot,
 } from "../local-models-storage.js";
+import { hasControlChars } from "../navigation.js";
 import {
   isDisallowedWindowsWorkspaceRoot,
+  isProtectedHomeWorkspacePath,
   normalizeWorkspacePath,
 } from "../workspace-grants.js";
+import {
+  createGitHardeningSession,
+  runHardenedGit,
+  runHardenedGitBounded,
+  unsafeGitConfigError,
+  verifyConfinedGitTopLevel,
+  type GitHardeningSession,
+  type HardenedGitBoundedResult,
+  type HardenedGitExecResult,
+} from "./git-hardening.js";
 import {
   canonicalizeSegmentForSecurityCheck,
   hasGitInternalSegment,
   hasSensitiveDirectorySegment,
   hasWindowsAdsPath,
+  isDisallowedPosixSystemPath,
+  isHardlinkedRegularFile,
   isSensitiveFilePath,
+  isSensitiveWorkspaceDirPath,
+  isSensitiveWorkspaceFilePath,
+  isUnsafeWorkingTreeDiffTargetAsync,
   normalizeWorkspaceRelPath,
+  readConfinedRegularFileAsync,
   resolveConfinedTarget,
   resolveConfinedTargetAsync,
   tryNativeRealpathSync,
@@ -35,6 +51,7 @@ export {
   hasGitInternalSegment,
   hasSensitiveDirectorySegment,
   hasWindowsAdsPath,
+  isHardlinkedRegularFile,
   isSensitiveFilePath,
   normalizeWorkspaceRelPath,
   resolveConfinedTarget,
@@ -43,8 +60,6 @@ export {
   type ConfinedWorkspaceTarget,
   type WorkspaceInspectError,
 };
-
-const execFileAsync = promisify(execFile);
 
 export const MAX_WORKSPACES = 32;
 export const MAX_TREE_ENTRIES = 300;
@@ -234,162 +249,38 @@ function truncateUtf8(
   return { text: buf.subarray(0, end).toString("utf8"), truncated: true };
 }
 
-const STRIPPED_GIT_ENV_KEYS: ReadonlySet<string> = new Set([
-  "GIT_DIR",
-  "GIT_WORK_TREE",
-  "GIT_COMMON_DIR",
-  "GIT_INDEX_FILE",
-  "GIT_SSH_COMMAND",
-  "GIT_CONFIG",
-  "GIT_CONFIG_PARAMETERS",
-  "GIT_CONFIG_COUNT",
-]);
-
-const HARDENED_GIT_PREFIX_ARGS = [
-  "--no-pager",
-  "--literal-pathspecs",
-  "-c",
-  `core.hooksPath=${process.platform === "win32" ? "NUL" : "/dev/null"}`,
-  "-c",
-  "protocol.ext.allow=never",
-  "-c",
-  "core.quotepath=false",
-  "-c",
-  "core.fsmonitor=false",
-  "-c",
-  "status.relativePaths=true",
-  "-c",
-  "diff.external=",
-  "-c",
-  "diff.mnemonicPrefix=false",
-  "-c",
-  "diff.noprefix=false",
-] as const;
-
-function hardenedGitEnv(): NodeJS.ProcessEnv {
-  const cleaned: NodeJS.ProcessEnv = {};
-  for (const [key, value] of Object.entries(process.env)) {
-    if (STRIPPED_GIT_ENV_KEYS.has(key.toUpperCase())) {
-      continue;
-    }
-    cleaned[key] = value;
-  }
-  cleaned.GIT_TERMINAL_PROMPT = "0";
-  cleaned.GIT_LITERAL_PATHSPECS = "1";
-  return cleaned;
+interface WorkspaceGitExecContext {
+  readonly env?: Readonly<Record<string, string | undefined>>;
+  readonly platform?: NodeJS.Platform;
+  readonly probeSession?: GitHardeningSession;
 }
 
 async function runGit(
   cwd: string,
   args: readonly string[],
-): Promise<
-  { readonly ok: true; readonly stdout: string } | { readonly ok: false }
-> {
-  try {
-    const { stdout } = await execFileAsync(
-      "git",
-      [...HARDENED_GIT_PREFIX_ARGS, ...args],
-      {
-        cwd,
-        timeout: GIT_TIMEOUT_MS,
-        maxBuffer: GIT_MAX_BUFFER,
-        encoding: "utf8",
-        env: hardenedGitEnv(),
-        windowsHide: true,
-      },
-    );
-    return { ok: true, stdout };
-  } catch {
-    return { ok: false };
-  }
+  ctx?: WorkspaceGitExecContext,
+): Promise<HardenedGitExecResult> {
+  return runHardenedGit(cwd, args, {
+    timeoutMs: GIT_TIMEOUT_MS,
+    maxBuffer: GIT_MAX_BUFFER,
+    env: ctx?.env,
+    platform: ctx?.platform,
+    probeSession: ctx?.probeSession,
+  });
 }
 
 async function runGitDiffBounded(
   cwd: string,
   args: readonly string[],
   maxCaptureBytes: number,
-): Promise<
-  | { readonly ok: true; readonly stdout: string; readonly capped: boolean }
-  | { readonly ok: false }
-> {
-  return new Promise((resolve) => {
-    const child = spawn("git", [...HARDENED_GIT_PREFIX_ARGS, ...args], {
-      cwd,
-      env: hardenedGitEnv(),
-      windowsHide: true,
-      stdio: ["ignore", "pipe", "ignore"],
-    });
-    const chunks: Buffer[] = [];
-    let collected = 0;
-    let capped = false;
-    let settled = false;
-    let killTimer: NodeJS.Timeout | undefined;
-
-    const finish = (
-      result:
-        | {
-            readonly ok: true;
-            readonly stdout: string;
-            readonly capped: boolean;
-          }
-        | { readonly ok: false },
-    ): void => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timeoutTimer);
-      if (killTimer) clearTimeout(killTimer);
-      resolve(result);
-    };
-
-    const terminateChild = (): void => {
-      try {
-        child.kill("SIGTERM");
-      } catch {
-        // Ignore already-exited child.
-      }
-      killTimer = setTimeout(() => {
-        try {
-          child.kill("SIGKILL");
-        } catch {
-          // Ignore already-exited child.
-        }
-      }, 250);
-    };
-
-    const timeoutTimer = setTimeout(() => {
-      terminateChild();
-      finish({ ok: false });
-    }, GIT_TIMEOUT_MS);
-
-    child.stdout.on("data", (chunk: Buffer) => {
-      if (capped || settled) return;
-      const remaining = maxCaptureBytes - collected;
-      if (chunk.byteLength <= remaining) {
-        chunks.push(chunk);
-        collected += chunk.byteLength;
-      } else {
-        if (remaining > 0) {
-          chunks.push(chunk.subarray(0, remaining));
-          collected += remaining;
-        }
-        capped = true;
-        child.stdout.destroy();
-        terminateChild();
-      }
-    });
-
-    child.on("error", () => finish({ ok: false }));
-    child.on("close", (code) => {
-      if (capped || code === 0) {
-        finish({
-          ok: true,
-          stdout: Buffer.concat(chunks, collected).toString("utf8"),
-          capped,
-        });
-      } else {
-        finish({ ok: false });
-      }
-    });
+  ctx?: WorkspaceGitExecContext,
+): Promise<HardenedGitBoundedResult> {
+  return runHardenedGitBounded(cwd, args, {
+    timeoutMs: GIT_TIMEOUT_MS,
+    maxCaptureBytes,
+    env: ctx?.env,
+    platform: ctx?.platform,
+    probeSession: ctx?.probeSession,
   });
 }
 
@@ -397,11 +288,10 @@ async function resolveGitTopLevel(
   dirReal: string,
 ): Promise<string | undefined> {
   const res = await runGit(dirReal, ["rev-parse", "--show-toplevel"]);
-  if (!res.ok) return undefined;
-  const top = res.stdout.trim();
+  const top = res.ok ? res.stdout.trim() : "";
   if (!top) return undefined;
   try {
-    return await fsp.realpath(top);
+    return await verifyConfinedGitTopLevel(dirReal, await fsp.realpath(top));
   } catch {
     return undefined;
   }
@@ -491,107 +381,51 @@ function tryRealpath(p: string): string {
   return tryNativeRealpathSync(p);
 }
 
-function isPosixEqualOrInside(prefix: string, target: string): boolean {
-  if (target === prefix) return true;
-  const withSlash = prefix.endsWith("/") ? prefix : `${prefix}/`;
-  return target.startsWith(withSlash);
-}
-
 export function isDisallowedAutoWorkspaceRoot(dirReal: string): boolean {
   const trimmed = dirReal.trim();
-  if (!trimmed) return true;
-
-  // Reject Win32 device namespace paths (`\\.\`, `//./`, `\??\`, non-standard
-  // `\\?\` targets) and disallowed Windows drive/UNC roots across platforms.
-  if (isDisallowedWindowsWorkspaceRoot(trimmed)) return true;
-
-  // Reject sensitive credential directories and .git on both the requested path
-  // (e.g. ~/.config/gh symlinked to a dotfiles checkout) and its resolved realpath.
-  if (hasSensitiveDirectorySegment(trimmed)) return true;
-
-  const normalized = normalizeWorkspacePath(
-    tryRealpath(trimmed),
-    process.platform,
+  if (
+    !trimmed ||
+    hasControlChars(dirReal) ||
+    isDisallowedWindowsWorkspaceRoot(trimmed) ||
+    hasSensitiveDirectorySegment(trimmed) ||
+    isProtectedHomeWorkspacePath(trimmed)
+  ) {
+    return true;
+  }
+  const rawTmp = os.tmpdir();
+  const tmpReal = normalizeWorkspacePath(tryRealpath(rawTmp), process.platform);
+  const tempBases = [tmpReal, rawTmp].map((p) =>
+    p.replace(/\\/gu, "/").replace(/\/+$/u, "").toLowerCase(),
   );
-  if (isDisallowedWindowsWorkspaceRoot(normalized)) return true;
-  const parsedRoot = path.parse(normalized).root;
-  if (normalized === parsedRoot) return true;
-
-  const fold = (value: string) =>
-    isCaseInsensitivePlatform(process.platform) ? value.toLowerCase() : value;
+  if (
+    trimmed.startsWith("/") &&
+    !trimmed.startsWith("//") &&
+    isDisallowedPosixSystemPath(trimmed, tempBases)
+  ) {
+    return true;
+  }
+  const resolvedRaw = tryRealpath(trimmed);
+  const normalized = normalizeWorkspacePath(resolvedRaw, process.platform);
+  if (
+    isDisallowedWindowsWorkspaceRoot(resolvedRaw) ||
+    isDisallowedWindowsWorkspaceRoot(normalized) ||
+    normalized === path.parse(normalized).root
+  ) {
+    return true;
+  }
+  const fold = (v: string) =>
+    isCaseInsensitivePlatform(process.platform) ? v.toLowerCase() : v;
   const homeReal = normalizeWorkspacePath(
     tryRealpath(os.homedir()),
     process.platform,
   );
-  if (fold(normalized) === fold(homeReal)) return true;
-
-  const tmpReal = normalizeWorkspacePath(
-    tryRealpath(os.tmpdir()),
-    process.platform,
+  return (
+    fold(normalized) === fold(homeReal) ||
+    fold(normalized) === fold(tmpReal) ||
+    hasSensitiveDirectorySegment(normalized) ||
+    isProtectedHomeWorkspacePath(normalized, { homeDir: homeReal }) ||
+    isDisallowedPosixSystemPath(normalized, tempBases)
   );
-  if (fold(normalized) === fold(tmpReal)) return true;
-
-  if (hasSensitiveDirectorySegment(normalized)) return true;
-
-  const posixLower = normalized
-    .replace(/\\/gu, "/")
-    .replace(/\/+$/u, "")
-    .toLowerCase();
-  const tmpLower = tmpReal
-    .replace(/\\/gu, "/")
-    .replace(/\/+$/u, "")
-    .toLowerCase();
-
-  // Exact-only disallowed container roots (user workspaces may live in subdirectories).
-  const disallowedExactUnix = new Set([
-    "/home",
-    "/users",
-    "/tmp",
-    "/opt",
-    "/private",
-    "/private/tmp",
-    "/volumes",
-  ]);
-  if (disallowedExactUnix.has(posixLower)) return true;
-
-  // OS/system directories disallowed both at the root and for every descendant.
-  const disallowedSubtreeUnix = [
-    "/etc",
-    "/private/etc",
-    "/usr",
-    "/bin",
-    "/sbin",
-    "/lib",
-    "/lib64",
-    "/proc",
-    "/sys",
-    "/dev",
-    "/boot",
-    "/root",
-    "/system",
-    "/library",
-    "/applications",
-  ];
-  for (const prefix of disallowedSubtreeUnix) {
-    if (isPosixEqualOrInside(prefix, posixLower)) return true;
-  }
-
-  // Block /var and /private/var and their descendants (e.g. /var/log, /private/var/db),
-  // while permitting strict subdirectories inside os.tmpdir() (e.g. macOS /private/var/folders/.../T/<repo>).
-  if (
-    isPosixEqualOrInside("/var", posixLower) ||
-    isPosixEqualOrInside("/private/var", posixLower)
-  ) {
-    const isStrictTempChild =
-      tmpLower.length > 0 &&
-      posixLower !== tmpLower &&
-      isPosixEqualOrInside(tmpLower, posixLower);
-    if (!isStrictTempChild) {
-      return true;
-    }
-  }
-
-  return false;
 }
 
 export async function discoverWorkspaceRoots(options: {
@@ -666,6 +500,7 @@ export async function discoverWorkspaceRoots(options: {
 
 interface GitHeaderSummary {
   readonly isGit: boolean;
+  readonly blockedReason?: string;
   readonly branch: string;
   readonly headSha: string;
   readonly headSubject: string;
@@ -823,17 +658,29 @@ function parseNumstatMap(
 
 async function readGitHeaderSummary(
   rootReal: string,
+  ctx?: WorkspaceGitExecContext,
 ): Promise<GitHeaderSummary> {
-  const statusRes = await runGit(rootReal, [
-    "status",
-    "--porcelain=v2",
-    "--branch",
-    "--",
-    ".",
-  ]);
+  const statusRes = await runGit(
+    rootReal,
+    [
+      "status",
+      "--porcelain=v2",
+      "--branch",
+      "--ignore-submodules=all",
+      "--",
+      ".",
+    ],
+    ctx,
+  );
   if (!statusRes.ok) {
     return {
       isGit: false,
+      ...(statusRes.blocked
+        ? {
+            blockedReason:
+              statusRes.reason || "Repository Git configuration was blocked.",
+          }
+        : {}),
       branch: "",
       headSha: "",
       headSubject: "",
@@ -845,13 +692,24 @@ async function readGitHeaderSummary(
   const parsed = parsePorcelainV2Status(statusRes.stdout);
   let headSubject = "";
   if (parsed.headSha) {
-    const logRes = await runGit(rootReal, [
-      "log",
-      "-1",
-      "--format=%s",
-      "--",
-      ".",
-    ]);
+    const logRes = await runGit(
+      rootReal,
+      ["log", "-1", "--format=%s", "--", "."],
+      ctx,
+    );
+    if (!logRes.ok && logRes.blocked) {
+      return {
+        isGit: false,
+        blockedReason:
+          logRes.reason || "Repository Git configuration was blocked.",
+        branch: "",
+        headSha: "",
+        headSubject: "",
+        ahead: 0,
+        behind: 0,
+        files: [],
+      };
+    }
     if (logRes.ok) {
       headSubject = logRes.stdout.trim();
     }
@@ -878,8 +736,14 @@ function formatDisplayPath(realPath: string): string {
 
 export async function summarizeWorkspace(
   ws: ResolvedWorkspaceRoot,
+  options?: WorkspaceGitExecContext,
 ): Promise<WorkspaceSummary> {
-  const git = await readGitHeaderSummary(ws.rootReal);
+  const ctx: WorkspaceGitExecContext = {
+    env: options?.env,
+    platform: options?.platform,
+    probeSession: options?.probeSession ?? createGitHardeningSession(),
+  };
+  const git = await readGitHeaderSummary(ws.rootReal, ctx);
   return {
     id: ws.id,
     name: ws.name,
@@ -896,22 +760,107 @@ export async function summarizeWorkspace(
   };
 }
 
+function sensitiveBlockedError(message: string): WorkspaceInspectError {
+  return { ok: false, status: 403, code: "SENSITIVE_FILE_BLOCKED", message };
+}
+
+async function classifyTreeEntry(
+  rootReal: string,
+  entryAbs: string,
+  entryRel: string,
+  resolveDirReal: boolean,
+): Promise<{
+  readonly kind: "dir" | "file";
+  readonly sizeBytes: number;
+  readonly modifiedAt: string;
+  readonly dirReal: string;
+  readonly restricted: boolean;
+} | null> {
+  let kind: "dir" | "file";
+  let sizeBytes = 0;
+  let modifiedAt: string;
+  let targetRel = entryRel;
+  let dirReal = "";
+  let entryReal = entryAbs;
+  let isHardlink = false;
+  try {
+    const lst = await fsp.lstat(entryAbs);
+    if (lst.isSymbolicLink()) {
+      const targetReal = await fsp.realpath(entryAbs);
+      if (!isInsideRoot(rootReal, targetReal)) return null;
+      entryReal = targetReal;
+      targetRel = path.relative(rootReal, targetReal).split(path.sep).join("/");
+      if (
+        hasGitInternalSegment(targetRel) ||
+        !normalizeWorkspaceRelPath(targetRel).ok
+      ) {
+        return null;
+      }
+      const tst = await fsp.stat(targetReal);
+      if (tst.isDirectory()) {
+        kind = "dir";
+        dirReal = targetReal;
+      } else if (tst.isFile()) {
+        kind = "file";
+        sizeBytes = tst.size;
+        isHardlink = isHardlinkedRegularFile(tst);
+      } else {
+        return null;
+      }
+      modifiedAt = tst.mtime.toISOString();
+    } else if (lst.isDirectory()) {
+      kind = "dir";
+      if (resolveDirReal) {
+        dirReal = await fsp.realpath(entryAbs);
+        entryReal = dirReal;
+      }
+      modifiedAt = lst.mtime.toISOString();
+    } else if (lst.isFile()) {
+      kind = "file";
+      sizeBytes = lst.size;
+      isHardlink = isHardlinkedRegularFile(lst);
+      modifiedAt = lst.mtime.toISOString();
+    } else {
+      return null;
+    }
+  } catch {
+    return null;
+  }
+
+  const entryFull = path.join(rootReal, entryRel);
+  const restricted =
+    kind === "dir"
+      ? isSensitiveWorkspaceDirPath(entryFull) ||
+        isSensitiveWorkspaceDirPath(entryReal)
+      : isHardlink ||
+        isSensitiveWorkspaceFilePath(rootReal, entryRel, entryReal) ||
+        isSensitiveWorkspaceFilePath(rootReal, targetRel, entryReal);
+  return { kind, sizeBytes, modifiedAt, dirReal, restricted };
+}
+
 export async function listWorkspaceTree(
   ws: ResolvedWorkspaceRoot,
   relPath: string | null | undefined,
   queryFilter: string | null | undefined,
 ): Promise<WorkspaceInspectResult<WorkspaceTreeResponse>> {
-  if (hasSensitiveDirectorySegment(ws.rootReal)) {
-    return {
-      ok: false,
-      status: 403,
-      code: "SENSITIVE_FILE_BLOCKED",
-      message:
-        "Sensitive credential directories cannot be listed over companion gateway.",
-    };
+  if (isSensitiveWorkspaceDirPath(ws.rootReal)) {
+    return sensitiveBlockedError(
+      "Sensitive credential directories cannot be listed over companion gateway.",
+    );
   }
   const resolved = await resolveConfinedTargetAsync(ws.rootReal, relPath);
   if (!resolved.ok) return resolved;
+  const resolvedJoined = resolved.relPath
+    ? path.join(ws.rootReal, resolved.relPath)
+    : ws.rootReal;
+  if (
+    isSensitiveWorkspaceDirPath(resolvedJoined) ||
+    isSensitiveWorkspaceDirPath(resolved.realPath)
+  ) {
+    return sensitiveBlockedError(
+      "Sensitive credential directories cannot be listed over companion gateway.",
+    );
+  }
 
   let st: Awaited<ReturnType<typeof fsp.stat>>;
   try {
@@ -969,57 +918,28 @@ export async function listWorkspaceTree(
       }
       for (const dirent of dirents) {
         const name = String(dirent.name);
-        if (name.toLowerCase() === ".git") continue;
+        const canonicalLower =
+          canonicalizeSegmentForSecurityCheck(name).toLowerCase();
+        if (canonicalLower === ".git") continue;
         const entryRel = cur.relDir ? `${cur.relDir}/${name}` : name;
+        if (!normalizeWorkspaceRelPath(entryRel).ok) continue;
         const entryAbs = path.join(cur.absDir, name);
-        let kind: "dir" | "file";
-        let sizeBytes = 0;
-        let modifiedAt: string;
-        let targetRel = entryRel;
-        let dirReal = "";
-        try {
-          const lst = await fsp.lstat(entryAbs);
-          if (lst.isSymbolicLink()) {
-            const targetReal = await fsp.realpath(entryAbs);
-            if (!isInsideRoot(ws.rootReal, targetReal)) continue;
-            targetRel = path
-              .relative(ws.rootReal, targetReal)
-              .split(path.sep)
-              .join("/");
-            if (hasGitInternalSegment(targetRel)) continue;
-            const tst = await fsp.stat(targetReal);
-            if (tst.isDirectory()) {
-              kind = "dir";
-              dirReal = targetReal;
-            } else if (tst.isFile()) {
-              kind = "file";
-              sizeBytes = tst.size;
-            } else {
-              continue;
-            }
-            modifiedAt = tst.mtime.toISOString();
-          } else if (lst.isDirectory()) {
-            kind = "dir";
-            dirReal = await fsp.realpath(entryAbs);
-            modifiedAt = lst.mtime.toISOString();
-          } else if (lst.isFile()) {
-            kind = "file";
-            sizeBytes = lst.size;
-            modifiedAt = lst.mtime.toISOString();
-          } else {
-            continue;
-          }
-        } catch {
-          continue;
-        }
+        const item = await classifyTreeEntry(
+          ws.rootReal,
+          entryAbs,
+          entryRel,
+          true,
+        );
+        if (!item) continue;
 
         if (
-          kind === "dir" &&
-          !SKIP_DIRS.has(name.toLowerCase()) &&
-          dirReal &&
-          !visitedRealDirs.has(dirReal)
+          item.kind === "dir" &&
+          !SKIP_DIRS.has(canonicalLower) &&
+          !item.restricted &&
+          item.dirReal &&
+          !visitedRealDirs.has(item.dirReal)
         ) {
-          visitedRealDirs.add(dirReal);
+          visitedRealDirs.add(item.dirReal);
           queue.push({ absDir: entryAbs, relDir: entryRel });
         }
         if (
@@ -1029,12 +949,10 @@ export async function listWorkspaceTree(
           entries.push({
             name,
             path: entryRel,
-            kind,
-            size_bytes: sizeBytes,
-            modified_at: modifiedAt,
-            restricted:
-              kind === "file" &&
-              (isSensitiveFilePath(entryRel) || isSensitiveFilePath(targetRel)),
+            kind: item.kind,
+            size_bytes: item.sizeBytes,
+            modified_at: item.modifiedAt,
+            restricted: item.restricted,
           });
           if (entries.length > MAX_TREE_ENTRIES) {
             truncated = true;
@@ -1062,59 +980,27 @@ export async function listWorkspaceTree(
 
     for (const dirent of dirents) {
       const name = String(dirent.name);
-      if (name.toLowerCase() === ".git") continue;
+      const canonicalLower =
+        canonicalizeSegmentForSecurityCheck(name).toLowerCase();
+      if (canonicalLower === ".git") continue;
 
       const entryRel = resolved.relPath ? `${resolved.relPath}/${name}` : name;
-      const entryAbs = path.join(resolved.realPath, name);
-      let kind: "dir" | "file";
-      let sizeBytes = 0;
-      let modifiedAt: string;
-      let targetRel = entryRel;
-
-      try {
-        const lst = await fsp.lstat(entryAbs);
-        if (lst.isSymbolicLink()) {
-          // Hide symlinks that escape the workspace root or point into .git metadata.
-          const targetReal = await fsp.realpath(entryAbs);
-          if (!isInsideRoot(ws.rootReal, targetReal)) continue;
-          targetRel = path
-            .relative(ws.rootReal, targetReal)
-            .split(path.sep)
-            .join("/");
-          if (hasGitInternalSegment(targetRel)) continue;
-          const tst = await fsp.stat(targetReal);
-          if (tst.isDirectory()) {
-            kind = "dir";
-          } else if (tst.isFile()) {
-            kind = "file";
-            sizeBytes = tst.size;
-          } else {
-            continue;
-          }
-          modifiedAt = tst.mtime.toISOString();
-        } else if (lst.isDirectory()) {
-          kind = "dir";
-          modifiedAt = lst.mtime.toISOString();
-        } else if (lst.isFile()) {
-          kind = "file";
-          sizeBytes = lst.size;
-          modifiedAt = lst.mtime.toISOString();
-        } else {
-          continue;
-        }
-      } catch {
-        continue;
-      }
+      if (!normalizeWorkspaceRelPath(entryRel).ok) continue;
+      const item = await classifyTreeEntry(
+        ws.rootReal,
+        path.join(resolved.realPath, name),
+        entryRel,
+        false,
+      );
+      if (!item) continue;
 
       entries.push({
         name,
         path: entryRel,
-        kind,
-        size_bytes: sizeBytes,
-        modified_at: modifiedAt,
-        restricted:
-          kind === "file" &&
-          (isSensitiveFilePath(entryRel) || isSensitiveFilePath(targetRel)),
+        kind: item.kind,
+        size_bytes: item.sizeBytes,
+        modified_at: item.modifiedAt,
+        restricted: item.restricted,
       });
     }
   }
@@ -1164,51 +1050,26 @@ export async function readWorkspaceFile(
       message: "File path is required.",
     };
   }
-  if (
-    hasSensitiveDirectorySegment(ws.rootReal) ||
-    isSensitiveFilePath(norm.relPath)
-  ) {
-    return {
-      ok: false,
-      status: 403,
-      code: "SENSITIVE_FILE_BLOCKED",
-      message:
-        "Sensitive credential files cannot be read over companion gateway.",
-    };
+  if (isSensitiveWorkspaceFilePath(ws.rootReal, norm.relPath)) {
+    return sensitiveBlockedError(
+      "Sensitive credential files cannot be read over companion gateway.",
+    );
   }
 
   const resolved = await resolveConfinedTargetAsync(ws.rootReal, norm.relPath);
   if (!resolved.ok) return resolved;
 
-  // Re-check resolved basename in case a non-sensitive symlink points to .env or a private key.
-  if (isSensitiveFilePath(resolved.relFromRoot)) {
-    return {
-      ok: false,
-      status: 403,
-      code: "SENSITIVE_FILE_BLOCKED",
-      message:
-        "Sensitive credential files cannot be read over companion gateway.",
-    };
-  }
-
-  let st: Awaited<ReturnType<typeof fsp.stat>>;
-  try {
-    st = await fsp.stat(resolved.realPath);
-  } catch {
-    return {
-      ok: false,
-      status: 404,
-      code: "NOT_FOUND",
-      message: "File not found.",
-    };
-  }
-  if (!st.isFile()) {
-    return {
-      ok: false,
-      status: 400,
-      code: "NOT_A_FILE",
-      message: "Target path is not a regular file.",
-    };
+  // Re-check resolved full path in case a non-sensitive symlink points to a sensitive file or protected home subtree.
+  if (
+    isSensitiveWorkspaceFilePath(
+      ws.rootReal,
+      resolved.relFromRoot,
+      resolved.realPath,
+    )
+  ) {
+    return sensitiveBlockedError(
+      "Sensitive credential files cannot be read over companion gateway.",
+    );
   }
 
   const maxBytes =
@@ -1219,36 +1080,13 @@ export async function readWorkspaceFile(
         )
       : MAX_FILE_READ_BYTES;
 
-  const toRead = Math.min(st.size, maxBytes);
-  const buf = Buffer.alloc(toRead);
-  let bytesRead = 0;
-  let handle: fsp.FileHandle | undefined;
-  try {
-    handle = await fsp.open(resolved.realPath, "r");
-    while (bytesRead < toRead) {
-      const { bytesRead: n } = await handle.read(
-        buf,
-        bytesRead,
-        toRead - bytesRead,
-        bytesRead,
-      );
-      if (n <= 0) break;
-      bytesRead += n;
-    }
-  } catch {
-    return {
-      ok: false,
-      status: 403,
-      code: "READ_FAILED",
-      message: "Unable to read workspace file.",
-    };
-  } finally {
-    if (handle !== undefined) {
-      await handle.close().catch(() => undefined);
-    }
-  }
+  const readRes = await readConfinedRegularFileAsync(
+    resolved.realPath,
+    maxBytes,
+  );
+  if (!readRes.ok) return readRes;
 
-  const slice = buf.subarray(0, bytesRead);
+  const slice = readRes.bytes;
   const sniffLen = Math.min(slice.byteLength, BINARY_SNIFF_BYTES);
   let isBinary = false;
   for (let i = 0; i < sniffLen; i += 1) {
@@ -1266,7 +1104,7 @@ export async function readWorkspaceFile(
         workspace_id: ws.id,
         path: resolved.relPath,
         name,
-        size_bytes: st.size,
+        size_bytes: readRes.sizeBytes,
         line_count: 0,
         language: "binary",
         is_binary: true,
@@ -1276,7 +1114,7 @@ export async function readWorkspaceFile(
     };
   }
 
-  const truncated = st.size > bytesRead;
+  const truncated = readRes.sizeBytes > slice.byteLength;
   const content = slice.toString("utf8");
   const lineCount =
     content.length === 0 ? 0 : content.replace(/\n$/u, "").split("\n").length;
@@ -1287,7 +1125,7 @@ export async function readWorkspaceFile(
       workspace_id: ws.id,
       path: resolved.relPath,
       name,
-      size_bytes: st.size,
+      size_bytes: readRes.sizeBytes,
       line_count: lineCount,
       language: inferLanguage(name),
       is_binary: false,
@@ -1454,8 +1292,38 @@ export function parseCombinedDiffHeaderPath(line: string): string | undefined {
   return parseSingleDiffPathToken(rest);
 }
 
-export function filterSensitiveDiffSections(rawDiff: string): string {
+function collectDiffHeaderPaths(rawDiff: string): Set<string> {
+  const paths = new Set<string>();
+  for (const line of rawDiff.split("\n")) {
+    if (line.startsWith("* Unmerged path ")) {
+      const unmerged = parseSingleDiffPathToken(
+        line.slice("* Unmerged path ".length).trim(),
+      );
+      if (unmerged) paths.add(unmerged);
+    } else if (line.startsWith("diff --git ")) {
+      const parsed = parseGitDiffHeaderPaths(line);
+      if (parsed) {
+        paths.add(parsed[0]);
+        paths.add(parsed[1]);
+      }
+    } else if (
+      line.startsWith("diff --cc ") ||
+      line.startsWith("diff --combined ")
+    ) {
+      const combinedPath = parseCombinedDiffHeaderPath(line);
+      if (combinedPath) paths.add(combinedPath);
+    }
+  }
+  return paths;
+}
+
+export function filterSensitiveDiffSections(
+  rawDiff: string,
+  extraBlockedPaths?: ReadonlySet<string>,
+): string {
   if (!rawDiff) return "";
+  const isBlocked = (relPath: string): boolean =>
+    isBlockedDiffPath(relPath) || Boolean(extraBlockedPaths?.has(relPath));
   const lines = rawDiff.split("\n");
   const out: string[] = [];
   // Fail closed until a verified safe diff section header begins.
@@ -1466,7 +1334,7 @@ export function filterSensitiveDiffSections(rawDiff: string): string {
       const unmerged = parseSingleDiffPathToken(
         line.slice("* Unmerged path ".length).trim(),
       );
-      if (unmerged && !isBlockedDiffPath(unmerged)) {
+      if (unmerged && !isBlocked(unmerged)) {
         out.push(line);
       }
       continue;
@@ -1478,15 +1346,14 @@ export function filterSensitiveDiffSections(rawDiff: string): string {
         if (!parsed) {
           skipSection = true;
         } else {
-          skipSection =
-            isBlockedDiffPath(parsed[0]) || isBlockedDiffPath(parsed[1]);
+          skipSection = isBlocked(parsed[0]) || isBlocked(parsed[1]);
         }
       } else if (
         line.startsWith("diff --cc ") ||
         line.startsWith("diff --combined ")
       ) {
         const combinedPath = parseCombinedDiffHeaderPath(line);
-        skipSection = !combinedPath || isBlockedDiffPath(combinedPath);
+        skipSection = !combinedPath || isBlocked(combinedPath);
       } else {
         // Any unrecognized diff header format fails closed.
         skipSection = true;
@@ -1504,20 +1371,19 @@ export async function inspectWorkspaceGit(
   options: {
     readonly diffPath?: string | null;
     readonly staged?: boolean;
+    readonly env?: Readonly<Record<string, string | undefined>>;
+    readonly platform?: NodeJS.Platform;
+    readonly probeSession?: GitHardeningSession;
   } = {},
 ): Promise<WorkspaceInspectResult<WorkspaceGitResponse>> {
-  if (hasSensitiveDirectorySegment(ws.rootReal)) {
-    return {
-      ok: false,
-      status: 403,
-      code: "SENSITIVE_FILE_BLOCKED",
-      message:
-        "Sensitive credential directories cannot be inspected over companion gateway.",
-    };
+  if (isSensitiveWorkspaceDirPath(ws.rootReal)) {
+    return sensitiveBlockedError(
+      "Sensitive credential directories cannot be inspected over companion gateway.",
+    );
   }
   const staged = Boolean(options.staged);
   let diffRelPath = "";
-  if (options.diffPath && options.diffPath.trim() !== "") {
+  if (typeof options.diffPath === "string" && options.diffPath.length > 0) {
     const norm = normalizeWorkspaceRelPath(options.diffPath);
     if (!norm.ok) return norm;
     if (norm.relPath.startsWith("-") || norm.relPath.startsWith(":")) {
@@ -1528,44 +1394,67 @@ export async function inspectWorkspaceGit(
         message: "Diff path cannot begin with '-' or Git pathspec magic ':'.",
       };
     }
-    if (isSensitiveFilePath(norm.relPath)) {
-      return {
-        ok: false,
-        status: 403,
-        code: "SENSITIVE_FILE_BLOCKED",
-        message:
-          "Sensitive credential files cannot be diffed over companion gateway.",
-      };
-    }
-    // If the file still exists on disk (i.e. not deleted), verify symlink confinement.
-    const candidateAbs = path.join(ws.rootReal, norm.relPath);
-    let existsOnDisk: boolean;
-    try {
-      await fsp.lstat(candidateAbs);
-      existsOnDisk = true;
-    } catch {
-      existsOnDisk = false;
-    }
-    if (existsOnDisk) {
-      const confined = await resolveConfinedTargetAsync(
-        ws.rootReal,
-        norm.relPath,
+    if (isSensitiveWorkspaceFilePath(ws.rootReal, norm.relPath)) {
+      return sensitiveBlockedError(
+        "Sensitive credential files cannot be diffed over companion gateway.",
       );
-      if (!confined.ok) return confined;
-      if (isSensitiveFilePath(confined.relFromRoot)) {
-        return {
-          ok: false,
-          status: 403,
-          code: "SENSITIVE_FILE_BLOCKED",
-          message:
+    }
+    if (norm.relPath) {
+      // If the file exists on disk (not deleted), verify hardlink and symlink confinement.
+      const candidateAbs = path.join(ws.rootReal, norm.relPath);
+      let existsOnDisk = false;
+      try {
+        const lst = await fsp.lstat(candidateAbs);
+        if (isHardlinkedRegularFile(lst)) {
+          return {
+            ok: false,
+            status: 403,
+            code: "FORBIDDEN_PATH",
+            message: "Hardlinked files cannot be diffed.",
+          };
+        }
+        existsOnDisk = true;
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException | undefined)?.code;
+        if (code !== "ENOENT" && code !== "ENOTDIR") {
+          return {
+            ok: false,
+            status: 403,
+            code: "PATH_OUTSIDE_WORKSPACE",
+            message: "Unable to verify diff target path confinement.",
+          };
+        }
+      }
+      if (existsOnDisk) {
+        const confined = await resolveConfinedTargetAsync(
+          ws.rootReal,
+          norm.relPath,
+        );
+        if (!confined.ok) return confined;
+        if (
+          isSensitiveWorkspaceFilePath(
+            ws.rootReal,
+            confined.relFromRoot,
+            confined.realPath,
+          )
+        ) {
+          return sensitiveBlockedError(
             "Sensitive credential files cannot be diffed over companion gateway.",
-        };
+          );
+        }
       }
     }
     diffRelPath = norm.relPath;
   }
 
-  const header = await readGitHeaderSummary(ws.rootReal);
+  const gitCtx: WorkspaceGitExecContext = {
+    env: options.env,
+    platform: options.platform,
+    probeSession: options.probeSession ?? createGitHardeningSession(),
+  };
+
+  const header = await readGitHeaderSummary(ws.rootReal, gitCtx);
+  if (header.blockedReason) return unsafeGitConfigError(header.blockedReason);
   if (!header.isGit) {
     return {
       ok: true,
@@ -1589,35 +1478,37 @@ export async function inspectWorkspaceGit(
   }
 
   // Merge unstaged + staged numstat counts scoped strictly to ws.rootReal.
+  const safeDiffBase = [
+    "diff",
+    "--no-ext-diff",
+    "--no-textconv",
+    "--ignore-submodules=all",
+    "--relative",
+  ];
   const [wtStat, cachedStat, logRes] = await Promise.all([
-    runGit(ws.rootReal, [
-      "diff",
-      "--no-ext-diff",
-      "--no-textconv",
-      "--relative",
-      "--numstat",
-      "--",
-      ".",
-    ]),
-    runGit(ws.rootReal, [
-      "diff",
-      "--no-ext-diff",
-      "--no-textconv",
-      "--relative",
-      "--cached",
-      "--numstat",
-      "--",
-      ".",
-    ]),
-    runGit(ws.rootReal, [
-      "log",
-      `-n`,
-      String(MAX_GIT_COMMITS),
-      "--format=%H%x1f%h%x1f%s%x1f%an%x1f%aI",
-      "--",
-      ".",
-    ]),
+    runGit(ws.rootReal, [...safeDiffBase, "--numstat", "--", "."], gitCtx),
+    runGit(
+      ws.rootReal,
+      [...safeDiffBase, "--cached", "--numstat", "--", "."],
+      gitCtx,
+    ),
+    runGit(
+      ws.rootReal,
+      [
+        "log",
+        `-n`,
+        String(MAX_GIT_COMMITS),
+        "--format=%H%x1f%h%x1f%s%x1f%an%x1f%aI",
+        "--",
+        ".",
+      ],
+      gitCtx,
+    ),
   ]);
+
+  for (const res of [wtStat, cachedStat, logRes]) {
+    if (!res.ok && res.blocked) return unsafeGitConfigError(res.reason);
+  }
 
   const numstats = new Map<
     string,
@@ -1690,13 +1581,10 @@ export async function inspectWorkspaceGit(
     }
   } else {
     const diffArgs = [
-      "diff",
+      ...safeDiffBase,
       "--no-color",
-      "--no-ext-diff",
-      "--no-textconv",
       "--src-prefix=a/",
       "--dst-prefix=b/",
-      "--relative",
     ];
     if (staged) diffArgs.push("--cached");
     diffArgs.push("--", diffRelPath || ".");
@@ -1704,9 +1592,26 @@ export async function inspectWorkspaceGit(
       ws.rootReal,
       diffArgs,
       MAX_GIT_DIFF_CAPTURE_BYTES,
+      gitCtx,
     );
+    if (!diffRes.ok && diffRes.blocked) {
+      return unsafeGitConfigError(diffRes.reason);
+    }
     if (diffRes.ok) {
-      const sanitized = filterSensitiveDiffSections(diffRes.stdout);
+      const extraBlocked = new Set<string>();
+      for (const candidatePath of collectDiffHeaderPaths(diffRes.stdout)) {
+        if (isBlockedDiffPath(candidatePath)) continue;
+        if (
+          isSensitiveWorkspaceFilePath(ws.rootReal, candidatePath) ||
+          (await isUnsafeWorkingTreeDiffTargetAsync(ws.rootReal, candidatePath))
+        ) {
+          extraBlocked.add(candidatePath);
+        }
+      }
+      const sanitized = filterSensitiveDiffSections(
+        diffRes.stdout,
+        extraBlocked,
+      );
       const bounded = truncateUtf8(sanitized, MAX_GIT_DIFF_BYTES);
       diffText = bounded.text;
       diffTruncated = diffRes.capped || bounded.truncated;

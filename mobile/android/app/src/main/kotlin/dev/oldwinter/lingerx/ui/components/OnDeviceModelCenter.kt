@@ -430,6 +430,38 @@ private fun ModelCenterRow(
                     if (interfaceMode == InterfaceMode.EXPERT) {
                         TownBadge(label = card.expertEngineLabel)
                     }
+                    val rowPackCue = OnDeviceUiProjections.resolveModelRowPackCue(
+                        spec = spec,
+                        isDownloaded = progress.phase == DownloadPhase.DOWNLOADED,
+                        isLoaded = isLoaded,
+                        hardware = state.hardware,
+                        inferPack = state.inferPack,
+                    )
+                    when (rowPackCue) {
+                        OnDeviceUiProjections.ModelRowPackCue.UNSUPPORTED_API -> {
+                            TownBadge(
+                                label = stringResource(
+                                    if (interfaceMode == InterfaceMode.SIMPLE) {
+                                        R.string.ondevice_model_api_unsupported_badge_simple
+                                    } else {
+                                        R.string.ondevice_model_api_unsupported_badge_expert
+                                    },
+                                ),
+                                dotColor = colors.dangerDot,
+                            )
+                        }
+                        OnDeviceUiProjections.ModelRowPackCue.NEEDS_PACK_INSTALL -> {
+                            TownBadge(
+                                label = if (interfaceMode == InterfaceMode.SIMPLE) {
+                                    stringResource(R.string.ondevice_model_needs_pack_badge_simple)
+                                } else {
+                                    stringResource(R.string.ondevice_model_needs_pack_badge_expert, state.inferPack.splitName)
+                                },
+                                dotColor = colors.warn,
+                            )
+                        }
+                        OnDeviceUiProjections.ModelRowPackCue.NONE -> Unit
+                    }
                 }
             }
 
@@ -1546,7 +1578,18 @@ fun LaunchPreflightSheet(
                 )
             }
 
-            if (projection.needsInferPackUpgrade && projection.inferPackGuidance != null) {
+            if (projection.unsupportedApiForFastGgml) {
+                PreflightCheckRow(
+                    title = stringResource(R.string.ondevice_launch_preflight_api_title),
+                    detail = stringResource(
+                        if (interfaceMode == InterfaceMode.SIMPLE) R.string.ondevice_hw_api_below_simple_notice
+                        else R.string.ondevice_hw_api_below_notice,
+                    ),
+                    dotColor = colors.dangerDot,
+                )
+            } else if ((projection.missingInferPackBase || projection.needsInferPackUpgrade) &&
+                projection.inferPackGuidance != null
+            ) {
                 InferPackUpgradeBanner(
                     guidance = projection.inferPackGuidance,
                     pack = inferPack,
@@ -1717,7 +1760,7 @@ private fun EngramOffloadPreflightRow(
         }
         OnDeviceUiProjections.EngramOffloadUiStatus.ENGINE_PACK_MISSING -> {
             val text = if (interfaceMode == InterfaceMode.SIMPLE) {
-                stringResource(R.string.ondevice_engram_upgrade_simple)
+                stringResource(R.string.ondevice_engram_missing_simple)
             } else {
                 stringResource(R.string.ondevice_engram_missing_expert_fmt, engram.targetEngineVersion)
             }

@@ -6,8 +6,10 @@ import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { ModalDialog } from "@/components/ui/modal-dialog";
 import { TeamHubError } from "@/features/teamhub/teamhub-error";
+import { teamHubErrorMessages } from "@/features/teamhub/teamhub-error.messages";
 import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
+import { formatSafeUiError } from "@/lib/safe-error-detail";
 
 import { accountSettingsMessages } from "./account-settings.messages";
 
@@ -48,8 +50,22 @@ export function ChangeAccountDialog({
   const [validationError, setValidationError] = useState("");
 
   const mutation = useMutation({
-    mutationFn: (normalizedEmail: string) =>
-      changeEmail({ currentPassword, newEmail: normalizedEmail }),
+    mutationFn: async (normalizedEmail: string) => {
+      const result = await changeEmail({
+        currentPassword,
+        newEmail: normalizedEmail,
+      });
+      if (
+        !result ||
+        typeof result !== "object" ||
+        Array.isArray(result) ||
+        typeof result.email !== "string" ||
+        !result.email.trim()
+      ) {
+        throw new Error(t(teamHubErrorMessages.internal));
+      }
+      return result;
+    },
     retry: false,
     onSuccess: (result) => {
       onChanged(result.email);
@@ -98,7 +114,7 @@ export function ChangeAccountDialog({
   }
 
   function requestClose() {
-    if (!mutation.isPending) onClose();
+    if (!mutation.isPending && !submitInFlightRef.current) onClose();
   }
 
   function errorMessage(): string | undefined {
@@ -116,7 +132,7 @@ export function ChangeAccountDialog({
         return t(accountSettingsMessages.emailMatchesCurrent);
       }
     }
-    return error.message;
+    return formatSafeUiError(error, t(teamHubErrorMessages.internal));
   }
 
   const alertText = errorMessage();

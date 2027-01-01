@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -58,7 +57,7 @@ func verifyConfinedGitRuntimePolicy(
 		}
 	}
 	switch inv.subcommand {
-	case "grep", "diff", "blame":
+	case "grep", "diff", "blame", "describe":
 		treeOK, timedOut, canceled := verifyConfinedGitWorkingTree(runCtx, parentCtx, execPath, topLevel, env, resolvedRoot, true)
 		if !treeOK || timedOut || canceled {
 			return gitRuntimePolicyOutcome{timedOut: timedOut, canceled: canceled}
@@ -71,7 +70,7 @@ func verifyConfinedGitRuntimePolicy(
 	}
 	switch inv.subcommand {
 	case "cat-file", "diff", "ls-tree", "grep":
-		allowed, confirmedBlobs, timedOut, canceled := verifyConfinedGitObjectOperands(runCtx, parentCtx, execPath, args, inv, env, workDir)
+		allowed, confirmedBlobs, timedOut, canceled := verifyConfinedGitObjectOperands(runCtx, parentCtx, execPath, args, inv, env, workDir, topLevel, resolvedRoot)
 		return gitRuntimePolicyOutcome{
 			allowed:                   allowed,
 			confirmedBlobOperandsOnly: confirmedBlobs,
@@ -88,7 +87,7 @@ func verifyConfinedGitRuntimePolicy(
 		)
 		return gitRuntimePolicyOutcome{allowed: blameAllowed, timedOut: blameTO, canceled: blameCanc}
 	case "show":
-		allowed, confirmedBlobs, timedOut, canceled := verifyConfinedGitObjectOperands(runCtx, parentCtx, execPath, args, inv, env, workDir)
+		allowed, confirmedBlobs, timedOut, canceled := verifyConfinedGitObjectOperands(runCtx, parentCtx, execPath, args, inv, env, workDir, topLevel, resolvedRoot)
 		if !allowed || timedOut || canceled {
 			return gitRuntimePolicyOutcome{timedOut: timedOut, canceled: canceled}
 		}
@@ -112,6 +111,10 @@ func verifyConfinedGitRuntimePolicy(
 				runCtx, parentCtx, execPath, args, inv, leadRevs, followPath, true, env, workDir, resolvedRoot,
 			)
 			return gitRuntimePolicyOutcome{allowed: followAllowed, timedOut: followTO, canceled: followCanc}
+		}
+		if len(inv.lineRangeSpecs) == 0 {
+			allowed, _, timedOut, canceled := verifyConfinedGitObjectOperands(runCtx, parentCtx, execPath, args, inv, env, workDir, topLevel, resolvedRoot)
+			return gitRuntimePolicyOutcome{allowed: allowed, timedOut: timedOut, canceled: canceled}
 		}
 	}
 	return gitRuntimePolicyOutcome{allowed: true}
@@ -139,48 +142,6 @@ func verifyConfinedGitWorkingTree(
 		return true, false, false
 	}
 	return verifyConfinedGitGitlinks(runCtx, parentCtx, execPath, topLevel, gitlinks, env, resolvedRoot)
-}
-
-func readBoundedNulRecord(reader *bufio.Reader, scratch []byte, maxBytes int) (rec, nextScratch []byte, eof, ok bool) {
-	chunk, err := reader.ReadSlice(0)
-	if err == nil {
-		if len(chunk) == 0 || len(chunk)-1 > maxBytes {
-			return nil, scratch[:0], false, false
-		}
-		return chunk[:len(chunk)-1], scratch[:0], false, true
-	}
-	if errors.Is(err, io.EOF) {
-		if len(chunk) == 0 {
-			return nil, scratch[:0], true, true
-		}
-		return nil, scratch[:0], false, false
-	}
-	if !errors.Is(err, bufio.ErrBufferFull) {
-		return nil, scratch[:0], false, false
-	}
-
-	scratch = append(scratch[:0], chunk...)
-	for {
-		if len(scratch) > maxBytes {
-			return nil, scratch[:0], false, false
-		}
-		part, partErr := reader.ReadSlice(0)
-		if partErr == nil {
-			if len(part) == 0 || len(scratch)+len(part)-1 > maxBytes {
-				return nil, scratch[:0], false, false
-			}
-			scratch = append(scratch, part[:len(part)-1]...)
-			return scratch, scratch, false, true
-		}
-		if errors.Is(partErr, bufio.ErrBufferFull) {
-			if len(scratch)+len(part) > maxBytes {
-				return nil, scratch[:0], false, false
-			}
-			scratch = append(scratch, part...)
-			continue
-		}
-		return nil, scratch[:0], false, false
-	}
 }
 
 func inspectGitTrackedWorkingTreeEntries(
@@ -466,22 +427,28 @@ func verifyConfinedGitGitlinks(
 		if !verifyConfinedGitControlFilesInDir(resolvedSub) {
 			return false, false, false
 		}
-		if subOutsideSymlinks, subCtrlOK := verifyConfinedGitWorkingTreeUntrackedControlDirs(resolvedSub); !subCtrlOK {
+		subOutsideSymlinks, subCtrlOK := verifyConfinedGitWorkingTreeUntrackedControlDirs(resolvedSub)
+		if !subCtrlOK {
 			return false, false, false
-		} else if len(subOutsideSymlinks) > 0 {
-			unusedOK, symTO, symCanc := verifyConfinedGitOutsideSymlinkDirsUnusedInHistory(
-				runCtx, parentCtx, execPath, parsedReadOnlyGitInvocation{}, env, resolvedSub, subOutsideSymlinks,
-			)
-			if !unusedOK || symTO || symCanc {
-				return false, symTO, symCanc
-			}
 		}
+		// Audit submodule config (starting with isolated --file --no-includes
+		// pre-scan) strictly before spawning any repo-discovering git subprocess
+		// in resolvedSub so an include.path / includeIf.*.path FIFO cannot block
+		// history discovery or ls-files during setup_git_directory.
 		cfgOK, cfgTO, cfgCanc := gitPrecheckSubmoduleConfigSafe(runCtx, parentCtx, execPath, resolvedSub, subGitDir, env, resolvedRoot)
 		if cfgTO || cfgCanc {
 			return false, cfgTO, cfgCanc
 		}
 		if !cfgOK {
 			return false, false, false
+		}
+		if len(subOutsideSymlinks) > 0 {
+			unusedOK, symTO, symCanc := verifyConfinedGitOutsideSymlinkDirsUnusedInHistory(
+				runCtx, parentCtx, execPath, parsedReadOnlyGitInvocation{}, env, resolvedSub, subOutsideSymlinks,
+			)
+			if !unusedOK || symTO || symCanc {
+				return false, symTO, symCanc
+			}
 		}
 
 		lsCmd := buildDirectPrecheckCommand(execPath, hardenGitPrecheckBaseArgs([]string{"ls-files", "-s", "-z"}))
@@ -512,14 +479,19 @@ func gitPrecheckSubmoduleConfigSafe(
 	if parentCtx != nil && parentCtx.Err() != nil {
 		return false, false, errors.Is(parentCtx.Err(), context.Canceled)
 	}
-	localCmd := buildDirectPrecheckCommand(execPath, hardenGitPrecheckBaseArgs([]string{"config", "--local", "--null", "--list", "--name-only"}))
+	sawWorktree := false
+	if !verifyConfinedGitDirConfigFilesNoIncludes(runCtx, execPath, env, resolvedRoot, subGitDir, func(scope, name string) bool {
+		return isSafeGitSubmoduleConfigEntry(scope, name, &sawWorktree)
+	}) {
+		return checkGitRunCtxOutcome(runCtx, parentCtx)
+	}
+	localCmd := buildDirectPrecheckCommand(execPath, hardenGitPrecheckBaseArgs([]string{"config", "--local", "--no-includes", "--null", "--list", "--name-only"}))
 	localCmd.Dir, localCmd.Env = subDir, env
 	if !runGitLocalConfigRepoCheck(runCtx, localCmd) {
 		return checkGitRunCtxOutcome(runCtx, parentCtx)
 	}
 
-	sawWorktree := false
-	scopeCmd := buildDirectPrecheckCommand(execPath, hardenGitPrecheckBaseArgs([]string{"config", "--show-scope", "--includes", "--null", "--list", "--name-only"}))
+	scopeCmd := buildDirectPrecheckCommand(execPath, hardenGitPrecheckBaseArgs([]string{"config", "--show-scope", "--no-includes", "--null", "--list", "--name-only"}))
 	scopeCmd.Dir, scopeCmd.Env = subDir, env
 	if !streamInspectGitConfigScopeKeysWithPolicy(runCtx, scopeCmd, func(scope, name string) bool {
 		return isSafeGitSubmoduleConfigEntry(scope, name, &sawWorktree)
@@ -542,7 +514,7 @@ func verifyConfinedSubmoduleWorktree(
 	env []string,
 	resolvedRoot string,
 ) (ok, timedOut, canceled bool) {
-	cmd := buildDirectPrecheckCommand(execPath, hardenGitPrecheckBaseArgs([]string{"config", "--includes", "--null", "--get-all", "core.worktree"}))
+	cmd := buildDirectPrecheckCommand(execPath, hardenGitPrecheckBaseArgs([]string{"config", "--no-includes", "--null", "--get-all", "core.worktree"}))
 	cmd.Dir, cmd.Env = subDir, env
 	out := &limitedPrecheckBuffer{limit: maxGitMetadataFileBytes}
 	code, to, canc, err := executePrecheckProcess(runCtx, parentCtx, cmd, precheckStderrDiscard, out)
@@ -584,53 +556,10 @@ func checkGitRunCtxOutcome(runCtx, parentCtx context.Context) (ok, timedOut, can
 	return false, false, false
 }
 
-// splitGitRevPathSpec detects a top-level Git `<rev>:<path>` or index-stage
-// (`:<path>`, `:0:<path>`..`:3:<path>`) syntax while ignoring colons inside
-// reflog/search brace blocks (`HEAD@{2099-01-01 00:00:00}`, `HEAD^{/fix:}`)
-// and commit-message search syntax (`:/fix`).
-func splitGitRevPathSpec(arg string) (rev, pathPart string, isIndexStage, isRevPath bool) {
-	if arg == "" || strings.HasPrefix(arg, ":/") || hasGitPathspecMagic(arg) {
-		return "", "", false, false
-	}
-	if arg[0] == ':' {
-		if len(arg) >= 4 && arg[1] >= '0' && arg[1] <= '3' && arg[2] == ':' {
-			return "", arg[3:], true, true
-		}
-		if len(arg) > 1 {
-			return "", arg[1:], true, true
-		}
-		return "", "", false, false
-	}
-	braceDepth := 0
-	for i := 0; i < len(arg); i++ {
-		switch arg[i] {
-		case '{':
-			if braceDepth > 0 || (i > 0 && (arg[i-1] == '@' || arg[i-1] == '^')) {
-				braceDepth++
-			}
-		case '}':
-			if braceDepth > 0 {
-				braceDepth--
-			}
-		case ':':
-			if braceDepth == 0 {
-				if i == 0 || i+1 >= len(arg) {
-					return "", "", false, false
-				}
-				return arg[:i], arg[i+1:], false, true
-			}
-		}
-	}
-	return "", "", false, false
-}
-
 func verifyConfinedGitObjectOperands(
 	runCtx, parentCtx context.Context,
-	execPath string,
-	args []string,
-	inv parsedReadOnlyGitInvocation,
-	env []string,
-	workDir string,
+	execPath string, args []string, inv parsedReadOnlyGitInvocation,
+	env []string, workDir, topLevel, resolvedRoot string,
 ) (allowed, confirmedBlobOperandsOnly, timedOut, canceled bool) {
 	prefix := slices.Clone(args[:inv.subcommandIdx])
 	probeType := func(obj string) (objType string, found, to, canc bool) {
@@ -655,45 +584,94 @@ func verifyConfinedGitObjectOperands(
 			return objType, false, false
 		}
 		peeled, found, to, canc := probeType(obj + "^{}")
-		if to || canc {
+		if to || canc || !found {
 			return "", to, canc
-		}
-		if !found {
-			return "", false, false
 		}
 		return peeled, false, false
 	}
-	verifyCommitOrMissing := func(obj string) (ok, to, canc bool) {
-		objType, found, to, canc := probeType(obj)
+	verifyCommit := func(obj string, allowMissing bool) (ok, to, canc bool) {
+		trimmed := strings.TrimSpace(obj)
+		if trimmed == "" || strings.HasPrefix(trimmed, "-") {
+			return false, false, false
+		}
+		objType, found, to, canc := probeType(trimmed)
 		if to || canc {
 			return false, to, canc
 		}
 		if !found {
-			return true, false, false
+			return allowMissing, false, false
 		}
-		resolvedType, to, canc := resolveTagTarget(obj, objType)
+		resolvedType, to, canc := resolveTagTarget(trimmed, objType)
 		if to || canc {
 			return false, to, canc
 		}
 		return resolvedType == "commit", false, false
 	}
-	verifyRangeSides := func(arg string) (ok, to, canc bool) {
-		sep := ".."
-		if strings.Contains(arg, "...") {
-			sep = "..."
+	verifyRequiredCommit := func(obj string) (ok, to, canc bool) {
+		if _, hasNested := stripGitCaretRangeSuffix(obj); obj == "" || strings.HasPrefix(obj, "^") || hasNested {
+			return false, false, false
 		}
-		left, right, _ := strings.Cut(arg, sep)
+		return verifyCommit(obj, false)
+	}
+	verifyCommitOperand := func(raw string) (ok, to, canc bool) {
+		trimmed, neg := strings.CutPrefix(strings.TrimSpace(raw), "^")
+		if base, hasCaretRange := stripGitCaretRangeSuffix(trimmed); hasCaretRange {
+			return verifyRequiredCommit(base)
+		}
+		if neg {
+			return verifyRequiredCommit(trimmed)
+		}
+		return verifyCommit(trimmed, true)
+	}
+	verifyRevPathPrefix := func(rev, pathPart string, isIndexStage bool) (ok, to, canc bool) {
+		if !validateGitPathOperandLexical(pathPart) {
+			return false, false, false
+		}
+		if isIndexStage {
+			return true, false, false
+		}
+		if _, _, isRevRange := splitGitDotRange(rev); isRevRange {
+			return false, false, false
+		}
+		return verifyCommit(rev, true)
+	}
+	verifyDotRangeOperand := func(arg, left, right string, allowPathspec bool) (ok, to, canc bool) {
+		if isInvalidGitDotRangeEnds(arg, left, right) {
+			return false, false, false
+		}
+		validRange := true
 		for _, side := range []string{left, right} {
-			side = strings.TrimPrefix(strings.TrimSpace(side), "^")
+			side = strings.TrimSpace(side)
 			if side == "" {
 				continue
 			}
-			sideOK, to, canc := verifyCommitOrMissing(side)
-			if !sideOK || to || canc {
+			if strings.HasPrefix(side, ".") || strings.Contains(side, "..") || hasUnbracketedGitColon(side) {
+				validRange = false
+				break
+			}
+			sideOK, to, canc := verifyRequiredCommit(side)
+			if to || canc {
 				return false, to, canc
 			}
+			if !sideOK {
+				validRange = false
+				break
+			}
 		}
-		return true, false, false
+		if validRange {
+			return true, false, false
+		}
+		if !allowPathspec || strings.HasPrefix(arg, "^") || hasUnbracketedGitColon(arg) || hasGitUnsafeOutsideSymlinkRevSyntax(arg) {
+			return false, false, false
+		}
+		if !isConfinedExistingGitWorktreePath(resolvedRoot, topLevel, workDir, inv.globalCDirs, arg) {
+			return false, false, false
+		}
+		oids, probeOK, to, canc := runGitRevsOnlyProbe(runCtx, parentCtx, execPath, topLevel, env, arg)
+		if to || canc {
+			return false, to, canc
+		}
+		return probeOK && len(oids) == 0, false, false
 	}
 
 	switch inv.subcommand {
@@ -703,55 +681,36 @@ func verifyConfinedGitObjectOperands(
 			return false, false, false, false
 		}
 		rev, pathPart, isIndexStage, isRevPath := splitGitRevPathSpec(operand)
-		if !isRevPath || !validateGitPathOperandLexical(pathPart) {
+		if !isRevPath {
 			return false, false, false, false
 		}
-		if !isIndexStage {
-			revOK, to, canc := verifyCommitOrMissing(rev)
-			if !revOK || to || canc {
-				return false, false, to, canc
-			}
-		}
-		objType, found, to, canc := probeType(operand)
-		if to || canc {
+		if revOK, to, canc := verifyRevPathPrefix(rev, pathPart, isIndexStage); !revOK || to || canc {
 			return false, false, to, canc
 		}
-		if found && objType != "blob" {
-			return false, false, false, false
-		}
-		return true, false, false, false
+		objType, found, to, canc := probeType(operand)
+		return !to && !canc && (!found || objType == "blob"), false, to, canc
 
 	case "show", "diff":
 		if inv.subcommand == "show" && len(inv.preDoubleDashArgs) == 0 {
-			headOK, to, canc := verifyCommitOrMissing("HEAD")
-			if !headOK || to || canc {
+			if headOK, to, canc := verifyCommit("HEAD", true); !headOK || to || canc {
 				return false, false, to, canc
 			}
 		}
 		allConfirmedBlobs := len(inv.preDoubleDashArgs) > 0 &&
+			!inv.hasDoubleDash &&
 			len(inv.preDoubleDashArgs) == len(inv.positionalArgs) &&
 			(inv.subcommand == "show" || len(inv.preDoubleDashArgs) == 2) &&
-			(inv.subcommand != "show" || len(inv.lineRangeSpecs) == 0)
+			(inv.subcommand != "show" || len(inv.lineRangeSpecs) == 0) &&
+			gitSubArgsAllowConfirmedBlobOperandsOnly(inv.subcommand, inv.subArgs)
 
 		for _, arg := range inv.preDoubleDashArgs {
-			if strings.Contains(arg, "..") {
-				allConfirmedBlobs = false
-				rangeOK, to, canc := verifyRangeSides(arg)
-				if !rangeOK || to || canc {
-					return false, false, to, canc
-				}
-				continue
-			}
 			rev, pathPart, isIndexStage, isRevPath := splitGitRevPathSpec(arg)
 			if isRevPath {
-				if !validateGitPathOperandLexical(pathPart) {
-					return false, false, false, false
+				if revOK, to, canc := verifyRevPathPrefix(rev, pathPart, isIndexStage); !revOK || to || canc {
+					return false, false, to, canc
 				}
-				if !isIndexStage {
-					revOK, to, canc := verifyCommitOrMissing(rev)
-					if !revOK || to || canc {
-						return false, false, to, canc
-					}
+				if allConfirmedBlobs && gitOperandHasWorkspaceDiskCollision(resolvedRoot, topLevel, workDir, inv.globalCDirs, arg) {
+					allConfirmedBlobs = false
 				}
 				objType, found, to, canc := probeType(arg)
 				if to || canc {
@@ -774,26 +733,34 @@ func verifyConfinedGitObjectOperands(
 				allConfirmedBlobs = false
 				continue
 			}
+			if left, right, isRange := splitGitDotRange(arg); isRange {
+				allConfirmedBlobs = false
+				if rangeOK, to, canc := verifyDotRangeOperand(arg, left, right, !inv.hasDoubleDash); !rangeOK || to || canc {
+					return false, false, to, canc
+				}
+				continue
+			}
 
 			allConfirmedBlobs = false
-			argOK, to, canc := verifyCommitOrMissing(strings.TrimPrefix(arg, "^"))
-			if !argOK || to || canc {
+			if argOK, to, canc := verifyCommitOperand(arg); !argOK || to || canc {
 				return false, false, to, canc
 			}
 		}
 		return true, allConfirmedBlobs, false, false
 
-	case "grep":
-		for _, arg := range inv.positionalArgs {
-			if strings.Contains(arg, "..") {
-				rangeOK, to, canc := verifyRangeSides(arg)
-				if !rangeOK || to || canc {
+	case "grep", "log":
+		operands, hasPathspecSep := inv.preDoubleDashArgs, inv.hasDoubleDash
+		if inv.subcommand == "grep" {
+			operands, hasPathspecSep = gitGrepPrePathspecOperands(inv.subArgs)
+		}
+		for _, arg := range operands {
+			if left, right, isRange := splitGitDotRange(arg); isRange {
+				if rangeOK, to, canc := verifyDotRangeOperand(arg, left, right, !hasPathspecSep); !rangeOK || to || canc {
 					return false, false, to, canc
 				}
 				continue
 			}
-			argOK, to, canc := verifyCommitOrMissing(arg)
-			if !argOK || to || canc {
+			if argOK, to, canc := verifyCommitOperand(arg); !argOK || to || canc {
 				return false, false, to, canc
 			}
 		}
@@ -803,25 +770,24 @@ func verifyConfinedGitObjectOperands(
 		if len(inv.preDoubleDashArgs) == 0 {
 			return false, false, false, false
 		}
-		treeIsh := inv.preDoubleDashArgs[0]
+		treeIsh := strings.TrimSpace(inv.preDoubleDashArgs[0])
+		if treeIsh == "" || strings.HasPrefix(treeIsh, "-") {
+			return false, false, false, false
+		}
+		if _, hasCaretRange := stripGitCaretRangeSuffix(strings.TrimPrefix(treeIsh, "^")); hasCaretRange {
+			return false, false, false, false
+		}
 		rev, pathPart, isIndexStage, isRevPath := splitGitRevPathSpec(treeIsh)
 		if isRevPath {
-			if !validateGitPathOperandLexical(pathPart) {
-				return false, false, false, false
+			if revOK, to, canc := verifyRevPathPrefix(rev, pathPart, isIndexStage); !revOK || to || canc {
+				return false, false, to, canc
 			}
-			if !isIndexStage {
-				revOK, to, canc := verifyCommitOrMissing(rev)
-				if !revOK || to || canc {
-					return false, false, to, canc
-				}
-			}
+		} else if _, _, isRange := splitGitDotRange(treeIsh); isRange {
+			return false, false, false, false
 		}
 		objType, found, to, canc := probeType(treeIsh)
-		if to || canc {
-			return false, false, to, canc
-		}
-		if !found {
-			return true, false, false, false
+		if to || canc || !found {
+			return !to && !canc, false, to, canc
 		}
 		resolvedType, to, canc := resolveTagTarget(treeIsh, objType)
 		if to || canc {
@@ -835,121 +801,48 @@ func verifyConfinedGitObjectOperands(
 	return true, false, false, false
 }
 
-func gitCatFileObjectOperand(inv parsedReadOnlyGitInvocation) (string, bool) {
-	if len(inv.positionalArgs) == 1 {
-		if _, _, _, isRevPath := splitGitRevPathSpec(inv.positionalArgs[0]); !isRevPath {
-			return "", false
-		}
-		return inv.positionalArgs[0], true
+// isConfinedExistingGitWorktreePath reports whether arg names an existing
+// non-symlink regular file or directory strictly inside both resolvedRoot and
+// topLevel relative to the effective -C working directory.
+func isConfinedExistingGitWorktreePath(resolvedRoot, topLevel, workDir string, globalCDirs []string, arg string) bool {
+	if resolvedRoot == "" || topLevel == "" || arg != strings.TrimSpace(arg) || !validateGitPathOperandLexical(arg) {
+		return false
 	}
-	if len(inv.positionalArgs) == 2 && inv.positionalArgs[0] == "blob" {
-		if _, _, _, isRevPath := splitGitRevPathSpec(inv.positionalArgs[1]); !isRevPath {
-			return "", false
-		}
-		return inv.positionalArgs[1], true
+	effectiveDir := workDir
+	for _, cDir := range globalCDirs {
+		effectiveDir = filepath.Join(effectiveDir, cDir)
 	}
-	return "", false
-}
-
-func filterProtectedGitLsTreeOutput(raw []byte, truncated bool, args []string, resolvedRoot string) []byte {
-	if len(raw) == 0 {
-		return nil
+	resolvedEff, err := resolveDirectoryInsideRoot(resolvedRoot, effectiveDir)
+	if err != nil {
+		return false
 	}
-	inv, ok := parseReadOnlyGitInvocation(args)
-	if !ok {
-		return nil
+	slashed := strings.ReplaceAll(arg, `\`, "/")
+	absPath := filepath.Clean(filepath.Join(resolvedEff, filepath.FromSlash(arg)))
+	if relRoot, relErr := filepath.Rel(resolvedRoot, absPath); relErr != nil || !isWithinPrecheckRel(relRoot) || relRoot == "." || isProtectedPrecheckPath(relRoot) {
+		return false
 	}
-	nulDelim := false
-	nameOnly := false
-	for _, a := range inv.subArgs {
-		if a == "--" {
-			break
-		}
-		if a == "-z" {
-			nulDelim = true
-			continue
-		}
-		if strings.HasPrefix(a, "--") {
-			flagName, _, hasEq := strings.Cut(a, "=")
-			if !hasEq && len(flagName) >= 8 {
-				for _, opt := range []string{"--name-only", "--name-status"} {
-					if strings.HasPrefix(opt, flagName) {
-						nameOnly = true
-						break
-					}
-				}
-			}
-			continue
-		}
-		if strings.HasPrefix(a, "-") && strings.ContainsRune(a[1:], 'z') {
-			nulDelim = true
+	relTop, err := filepath.Rel(topLevel, absPath)
+	if err != nil || !isWithinPrecheckRel(relTop) || relTop == "." || isProtectedPrecheckPath(relTop) {
+		return false
+	}
+	parts := strings.Split(filepath.ToSlash(relTop), "/")
+	cur := topLevel
+	for _, seg := range parts[:len(parts)-1] {
+		cur = filepath.Join(cur, seg)
+		if info, lerr := os.Lstat(cur); lerr != nil || info.Mode()&os.ModeSymlink != 0 || isPrecheckReparsePoint(cur, info) || !info.IsDir() {
+			return false
 		}
 	}
-
-	relPrefix := ""
-	if resolvedRoot != "" && len(inv.globalCDirs) > 0 {
-		relPrefix = filepath.ToSlash(filepath.Clean(filepath.Join(inv.globalCDirs...)))
-		if relPrefix == "." {
-			relPrefix = ""
-		}
+	info, lerr := os.Lstat(absPath)
+	if lerr != nil || info.Mode()&os.ModeSymlink != 0 || isPrecheckReparsePoint(absPath, info) {
+		return false
 	}
-	treePathPrefix := ""
-	if len(inv.preDoubleDashArgs) > 0 {
-		if _, p, _, isRevPath := splitGitRevPathSpec(inv.preDoubleDashArgs[0]); isRevPath {
-			treePathPrefix = strings.TrimLeft(filepath.ToSlash(p), "/")
-		}
-	}
-
-	delim := byte('\n')
-	if nulDelim {
-		delim = 0
-	}
-
-	// Drop any incomplete trailing fragment when truncated so partial protected
-	// paths can never leak into Detail.
-	work := raw
-	hadTrailingDelim := len(work) > 0 && work[len(work)-1] == delim
-	if truncated && !hadTrailingDelim {
-		last := bytes.LastIndexByte(work, delim)
-		if last < 0 {
-			return nil
-		}
-		work = work[:last+1]
-	}
-
-	var out bytes.Buffer
-	out.Grow(len(work))
-	for _, rec := range bytes.Split(bytes.TrimSuffix(work, []byte{delim}), []byte{delim}) {
-		if len(rec) == 0 {
-			continue
-		}
-		entryPath := string(rec)
-		if !nameOnly {
-			if _, afterTab, hasTab := strings.Cut(entryPath, "\t"); hasTab {
-				entryPath = afterTab
-			}
-		}
-		if !nulDelim {
-			entryPath = strings.TrimSuffix(entryPath, "\r")
-		}
-		if isProtectedGitLsTreeEntry(entryPath, relPrefix, treePathPrefix) {
-			continue
-		}
-		out.Write(rec)
-		out.WriteByte(delim)
-	}
-	return out.Bytes()
-}
-
-func isProtectedGitLsTreeEntry(entryPath, relPrefix, treePathPrefix string) bool {
-	if isProtectedPrecheckPath(entryPath) {
+	if info.IsDir() {
 		return true
 	}
-	if relPrefix != "" && isProtectedPrecheckPath(relPrefix+"/"+entryPath) {
-		return true
+	if strings.HasSuffix(slashed, "/") || strings.HasSuffix(slashed, "/.") || !info.Mode().IsRegular() {
+		return false
 	}
-	if treePathPrefix != "" && isProtectedPrecheckPath(treePathPrefix+"/"+entryPath) {
-		return true
-	}
-	return false
+	links, linkErr := precheckFileLinkCount(absPath, info)
+	return linkErr == nil && links == 1
 }

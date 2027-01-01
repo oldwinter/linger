@@ -997,6 +997,80 @@ describe("Wiki Profile sources", () => {
       gmailButton.querySelector('[data-builtin-logo="gmail"]'),
     ).toBeTruthy();
   });
+
+  it("renders cleanly when external connections payload is [null] or contains malformed entries", async () => {
+    const runtime = await testRuntime();
+    vi.spyOn(runtime.client, "listExternalConnections").mockResolvedValue({
+      connections: [null as never],
+    });
+
+    renderProfile(runtime);
+
+    const sources = await screen.findByRole("list", {
+      name: "Profile sources",
+    });
+    expect(
+      await within(sources).findByRole("button", { name: "Connect Gmail" }),
+    ).toBeVisible();
+    expect(
+      within(sources).getByRole("button", { name: "Add source" }),
+    ).toBeVisible();
+  });
+
+  it("ignores mixed null, primitive, array, and non-string fields while keeping valid profile sources usable", async () => {
+    const runtime = await testRuntime();
+    const valid = (await runtime.client.listExternalConnections())
+      .connections[0]!;
+    const catalog = await runtime.client.listExternalApps();
+    const gmailApp = catalog.apps.find((app) => app.key === "gmail")!;
+    const notionApp = catalog.apps.find((app) => app.key === "notion")!;
+    vi.spyOn(runtime.client, "listExternalApps").mockResolvedValue({
+      ...catalog,
+      apps: [
+        null as never,
+        "broken" as never,
+        [] as never,
+        { key: 123, capabilities: ["personal_wiki_import"] } as never,
+        { ...notionApp, display_name: null as never, logo_url: 42 as never },
+        gmailApp,
+      ],
+    });
+    vi.spyOn(runtime.client, "listExternalConnections").mockResolvedValue({
+      connections: [
+        null as never,
+        undefined as never,
+        "bad" as never,
+        [] as never,
+        { id: "bad-1", provider: null, status: "active" } as never,
+        { id: "bad-2", provider: "gmail", status: 99 } as never,
+        {
+          ...valid,
+          id: "valid-nonstring-label",
+          identity_label: { nested: true } as never,
+        },
+        valid,
+      ],
+    });
+
+    renderProfile(runtime);
+
+    const sources = await screen.findByRole("list", {
+      name: "Profile sources",
+    });
+    expect(
+      await within(sources).findByRole("button", {
+        name: "Gmail · jenny@linger.test — connected",
+      }),
+    ).toBeVisible();
+    expect(
+      within(sources).getByRole("button", {
+        name: "Gmail · Connected account — connected",
+      }),
+    ).toBeVisible();
+    expect(
+      within(sources).getByRole("button", { name: "Connect notion" }),
+    ).toBeVisible();
+  });
 });
 
 async function testRuntime() {

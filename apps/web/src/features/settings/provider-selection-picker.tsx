@@ -3,11 +3,13 @@ import { Icon } from "@/components/ui/icon";
 import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
 
 import { Button } from "@/components/ui/button";
+import { connectorMessages } from "@/features/apps/connectors.messages";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 import type { TeamHubPersonalProfileSourceSelection } from "@/features/teamhub/teamhub-types";
 import type { Message } from "@/i18n/messages";
 import { useT } from "@/i18n/use-translation";
 
+import { isPlainObject, safeDialogError } from "./account-more-dialog-guards";
 import { accountSettingsMessages } from "./account-settings.messages";
 
 export const sourceCheckClassName =
@@ -44,6 +46,183 @@ const PICKER_LOAD_MORE: Record<SelectionPickerProvider, Message<string>> = {
   slack: accountSettingsMessages.loadMoreChannels,
 };
 
+const DISCORD_CHANNEL_KINDS = new Set([
+  "text",
+  "announcement",
+  "forum",
+  "media",
+]);
+
+function nonEmptyString(value: unknown): string | undefined {
+  return typeof value === "string" && value.trim() ? value : undefined;
+}
+
+function nextCursorFromPage(
+  page: unknown,
+  field: "next_cursor" | "next_page_token",
+): string | undefined {
+  return isPlainObject(page) ? nonEmptyString(page[field]) : undefined;
+}
+
+function dedupeSelections(
+  items: TeamHubPersonalProfileSourceSelection[],
+): TeamHubPersonalProfileSourceSelection[] {
+  const seen = new Set<string>();
+  return items.filter((item) => {
+    if (seen.has(item.remote_id)) return false;
+    seen.add(item.remote_id);
+    return true;
+  });
+}
+
+function extractPickerOptions(params: {
+  calendarPages: readonly unknown[] | undefined;
+  discordData: unknown;
+  githubPages: readonly unknown[] | undefined;
+  notionPages: readonly unknown[] | undefined;
+  provider: SelectionPickerProvider;
+  slackPages: readonly unknown[] | undefined;
+}): TeamHubPersonalProfileSourceSelection[] {
+  const {
+    calendarPages,
+    discordData,
+    githubPages,
+    notionPages,
+    provider,
+    slackPages,
+  } = params;
+  if (provider === "slack") {
+    return dedupeSelections(
+      (Array.isArray(slackPages) ? slackPages : []).flatMap((page) => {
+        if (!isPlainObject(page) || !Array.isArray(page.conversations)) {
+          return [];
+        }
+        return page.conversations.flatMap(
+          (item): TeamHubPersonalProfileSourceSelection[] => {
+            if (!isPlainObject(item)) return [];
+            const id = nonEmptyString(item.id);
+            if (!id) return [];
+            const isPrivate = Boolean(item.is_private);
+            const kind: TeamHubPersonalProfileSourceSelection["kind"] =
+              item.kind === "private_channel" || item.kind === "public_channel"
+                ? item.kind
+                : isPrivate
+                  ? "private_channel"
+                  : "public_channel";
+            return [
+              {
+                is_private: isPrivate,
+                kind,
+                name: nonEmptyString(item.name) ?? id,
+                remote_id: id,
+              },
+            ];
+          },
+        );
+      }),
+    );
+  }
+  if (provider === "discord") {
+    const channels =
+      isPlainObject(discordData) && Array.isArray(discordData.channels)
+        ? discordData.channels
+        : [];
+    return dedupeSelections(
+      channels.flatMap((item): TeamHubPersonalProfileSourceSelection[] => {
+        if (!isPlainObject(item)) return [];
+        const id = nonEmptyString(item.id);
+        if (!id) return [];
+        const rawKind =
+          typeof item.kind === "string" && DISCORD_CHANNEL_KINDS.has(item.kind)
+            ? item.kind
+            : "text";
+        return [
+          {
+            is_private: false,
+            kind: `${rawKind}_channel` as TeamHubPersonalProfileSourceSelection["kind"],
+            name: nonEmptyString(item.name) ?? id,
+            remote_id: id,
+          },
+        ];
+      }),
+    );
+  }
+  if (provider === "github") {
+    return dedupeSelections(
+      (Array.isArray(githubPages) ? githubPages : []).flatMap((page) => {
+        if (!isPlainObject(page) || !Array.isArray(page.repositories)) {
+          return [];
+        }
+        return page.repositories.flatMap(
+          (item): TeamHubPersonalProfileSourceSelection[] => {
+            if (!isPlainObject(item)) return [];
+            const id = nonEmptyString(item.id);
+            if (!id) return [];
+            return [
+              {
+                is_private: false,
+                kind: "github_repository",
+                name: nonEmptyString(item.full_name) ?? id,
+                remote_id: id,
+              },
+            ];
+          },
+        );
+      }),
+    );
+  }
+  if (provider === "notion") {
+    return dedupeSelections(
+      (Array.isArray(notionPages) ? notionPages : []).flatMap((page) => {
+        if (!isPlainObject(page) || !Array.isArray(page.resources)) {
+          return [];
+        }
+        return page.resources.flatMap(
+          (item): TeamHubPersonalProfileSourceSelection[] => {
+            if (!isPlainObject(item)) return [];
+            const id = nonEmptyString(item.id);
+            if (!id) return [];
+            const kind: TeamHubPersonalProfileSourceSelection["kind"] =
+              item.kind === "notion_database"
+                ? "notion_database"
+                : "notion_page";
+            return [
+              {
+                is_private: false,
+                kind,
+                name: nonEmptyString(item.title) ?? id,
+                remote_id: id,
+              },
+            ];
+          },
+        );
+      }),
+    );
+  }
+  return dedupeSelections(
+    (Array.isArray(calendarPages) ? calendarPages : []).flatMap((page) => {
+      if (!isPlainObject(page) || !Array.isArray(page.calendars)) {
+        return [];
+      }
+      return page.calendars.flatMap(
+        (item): TeamHubPersonalProfileSourceSelection[] => {
+          if (!isPlainObject(item)) return [];
+          const id = nonEmptyString(item.id);
+          if (!id) return [];
+          return [
+            {
+              is_private: false,
+              kind: "google_calendar",
+              name: nonEmptyString(item.summary) ?? id,
+              remote_id: id,
+            },
+          ];
+        },
+      );
+    }),
+  );
+}
+
 export function ProviderSelectionPicker({
   client,
   connectionId,
@@ -58,6 +237,7 @@ export function ProviderSelectionPicker({
   selections: TeamHubPersonalProfileSourceSelection[];
 }) {
   const t = useT();
+  const safeSelections = Array.isArray(selections) ? selections : [];
   const slackQuery = useInfiniteQuery({
     enabled: provider === "slack",
     queryKey: ["teamhub", "profile-source-selections", "slack", connectionId],
@@ -67,7 +247,7 @@ export function ProviderSelectionPicker({
         cursor: pageParam,
         limit: 100,
       }),
-    getNextPageParam: (page) => page.next_cursor ?? undefined,
+    getNextPageParam: (page) => nextCursorFromPage(page, "next_cursor"),
     retry: false,
   });
   const discordQuery = useQuery({
@@ -90,7 +270,7 @@ export function ProviderSelectionPicker({
         limit: 100,
         pageToken: pageParam,
       }),
-    getNextPageParam: (page) => page.next_page_token ?? undefined,
+    getNextPageParam: (page) => nextCursorFromPage(page, "next_page_token"),
     retry: false,
   });
   const githubQuery = useInfiniteQuery({
@@ -102,7 +282,7 @@ export function ProviderSelectionPicker({
         cursor: pageParam,
         limit: 50,
       }),
-    getNextPageParam: (page) => page.next_cursor ?? undefined,
+    getNextPageParam: (page) => nextCursorFromPage(page, "next_cursor"),
     retry: false,
   });
   const notionQuery = useInfiniteQuery({
@@ -114,52 +294,17 @@ export function ProviderSelectionPicker({
         cursor: pageParam,
         limit: 50,
       }),
-    getNextPageParam: (page) => page.next_cursor ?? undefined,
+    getNextPageParam: (page) => nextCursorFromPage(page, "next_cursor"),
     retry: false,
   });
-  const options: TeamHubPersonalProfileSourceSelection[] =
-    provider === "slack"
-      ? (slackQuery.data?.pages.flatMap((page) =>
-          page.conversations.map((item) => ({
-            is_private: item.is_private,
-            kind: item.kind,
-            name: item.name,
-            remote_id: item.id,
-          })),
-        ) ?? [])
-      : provider === "discord"
-        ? (discordQuery.data?.channels ?? []).map((item) => ({
-            is_private: false,
-            kind: `${item.kind}_channel` as TeamHubPersonalProfileSourceSelection["kind"],
-            name: item.name,
-            remote_id: item.id,
-          }))
-        : provider === "github"
-          ? (githubQuery.data?.pages.flatMap((page) =>
-              page.repositories.map((item) => ({
-                is_private: false,
-                kind: "github_repository",
-                name: item.full_name,
-                remote_id: item.id,
-              })),
-            ) ?? [])
-          : provider === "notion"
-            ? (notionQuery.data?.pages.flatMap((page) =>
-                page.resources.map((item) => ({
-                  is_private: false,
-                  kind: item.kind,
-                  name: item.title,
-                  remote_id: item.id,
-                })),
-              ) ?? [])
-            : (calendarQuery.data?.pages.flatMap((page) =>
-                page.calendars.map((item) => ({
-                  is_private: false,
-                  kind: "google_calendar",
-                  name: item.summary,
-                  remote_id: item.id,
-                })),
-              ) ?? []);
+  const options = extractPickerOptions({
+    calendarPages: calendarQuery.data?.pages,
+    discordData: discordQuery.data,
+    githubPages: githubQuery.data?.pages,
+    notionPages: notionQuery.data?.pages,
+    provider,
+    slackPages: slackQuery.data?.pages,
+  });
   const maximum = PICKER_MAXIMUM[provider];
   const queryError =
     provider === "slack"
@@ -208,7 +353,7 @@ export function ProviderSelectionPicker({
         </h3>
         <span className="shrink-0 text-xs tabular-nums text-app-muted">
           {t(accountSettingsMessages.selectedOfMaximum, {
-            selected: selections.length,
+            selected: safeSelections.length,
             maximum,
           })}
         </span>
@@ -225,7 +370,7 @@ export function ProviderSelectionPicker({
       ) : null}
       <div className="workspace-scrollbar mt-2 grid max-h-64 gap-0.5 overflow-y-auto rounded-md border border-app-border p-1">
         {options.map((option) => {
-          const selected = selections.some(
+          const selected = safeSelections.some(
             (item) => item.remote_id === option.remote_id,
           );
           return (
@@ -234,18 +379,18 @@ export function ProviderSelectionPicker({
                 selected
                   ? "bg-app-selected text-app-ink"
                   : "text-app-body hover:bg-app-hover"
-              } ${!selected && selections.length >= maximum ? "cursor-not-allowed opacity-45" : ""}`}
+              } ${!selected && safeSelections.length >= maximum ? "cursor-not-allowed opacity-45" : ""}`}
               key={option.remote_id}
             >
               <input
                 checked={selected}
                 className={sourceCheckClassName}
-                disabled={!selected && selections.length >= maximum}
+                disabled={!selected && safeSelections.length >= maximum}
                 onChange={(event) =>
                   onChange(
                     event.target.checked
-                      ? [...selections, option]
-                      : selections.filter(
+                      ? [...safeSelections, option]
+                      : safeSelections.filter(
                           (item) => item.remote_id !== option.remote_id,
                         ),
                   )
@@ -272,7 +417,10 @@ export function ProviderSelectionPicker({
           className="mt-2 text-sm text-(--app-status-danger-text) [overflow-wrap:anywhere]"
           role="alert"
         >
-          {queryError.message}
+          {safeDialogError(
+            queryError,
+            t(connectorMessages.connectionActionFailed),
+          )}
         </p>
       ) : null}
       {hasNextPage ? (

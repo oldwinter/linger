@@ -75,9 +75,10 @@ import { DshExtensionSettingsCard } from "./dsh-extension-settings-card";
 import { pluginsMessages } from "@/features/plugins/plugins.messages";
 import { PluginLogo } from "./local-plugin-brand";
 import {
-  pluginRuntimeStatus,
   hasAcpRuntimeCapability,
   needsRuntimeSetup,
+  normalizeLocalPlugins,
+  pluginRuntimeStatus,
 } from "./local-plugin";
 import { ComputerPluginSetupDialog } from "./local-plugin-setup-dialog";
 import type { BuiltinRuntime } from "./local-runtime-commands";
@@ -177,11 +178,10 @@ export function ComputerDetail({
   );
   const navigate = useNavigate();
   const [pluginId, setPluginId] = useState<string | null>(null);
-  const runtimePlugins =
-    computer.local_plugins?.filter(hasAcpRuntimeCapability) ?? [];
-  const selectedPlugin = runtimePlugins.find(
-    (plugin) => plugin.id === pluginId,
-  );
+  const runtimePlugins = (
+    normalizeLocalPlugins(computer.local_plugins) ?? []
+  ).filter(hasAcpRuntimeCapability);
+  const selectedPlugin = runtimePlugins.find((p) => p.id === pluginId);
   const [setup, setSetup] = useState<AppSetup | null>(null);
   const [updateOpen, setUpdateOpen] = useState(false);
   const [organizerOpen, setOrganizerOpen] = useState(false);
@@ -301,7 +301,8 @@ export function ComputerDetail({
           }
           const plugin = item;
           const locked = plugin.error_code === "PLUGIN_CREDENTIALS_LOCKED";
-          const ready = !locked && pluginRuntimeStatus(plugin) === "ready";
+          const runtimeStatus = pluginRuntimeStatus(plugin);
+          const ready = !locked && runtimeStatus === "ready";
           const status = !online
             ? computersMessages.offline
             : locked
@@ -312,7 +313,7 @@ export function ComputerDetail({
                   : computersMessages.setUp
                 : !plugin.enabled
                   ? computersMessages.acpDisabled
-                  : runtimeStatusLabels[pluginRuntimeStatus(plugin)];
+                  : runtimeLabel(runtimeStatusLabels, runtimeStatus);
           return (
             <button
               className={cn(
@@ -990,7 +991,7 @@ function HarnessTile({
   const navigate = useNavigate();
   const runtime = computer.runtimes.find((item) => item.type === app);
   const supported = appSupported(computer, app);
-  const rawStatus = runtime?.status ?? "not_installed";
+  const rawStatus = runtime ? runtime.status : "not_installed";
   // Pi ships with Linger: once installed it is lit, and a missing model source
   // shows where a model is chosen, not here. Not installed, it is set up from
   // Settings › Models; its other failures show the runtime check like any app.
@@ -1135,11 +1136,11 @@ function HarnessTile({
     </span>
   ) : installed && !online ? (
     <span className="mt-0.5 block truncate text-[11px] text-muted-foreground">
-      {t(offlineAppStates[isReady ? "ready" : rawStatus])}
+      {t(runtimeLabel(offlineAppStates, isReady ? "ready" : rawStatus))}
     </span>
   ) : needsAction ? (
     <span className="mt-0.5 block truncate text-[11px] text-app-warning">
-      {t(onlineAppStates[rawStatus])}
+      {t(runtimeLabel(onlineAppStates, rawStatus))}
     </span>
   ) : null;
   const health = runtime?.health;
@@ -1343,6 +1344,15 @@ function RuntimeHealthSummary({
   );
 }
 
+function runtimeLabel<Status extends string>(
+  labels: Record<Status | "unknown", Message<string>>,
+  status: Status | "unknown",
+) {
+  return typeof status === "string" && Object.hasOwn(labels, status)
+    ? labels[status]
+    : labels.unknown;
+}
+
 type InstalledAppStatus = Exclude<
   LocalComputer["runtimes"][number]["status"],
   "not_installed"
@@ -1373,7 +1383,9 @@ function runtimeMessage(
 ) {
   const runtime = computer.runtimes.find((item) => item.type === app);
   return (
-    (runtime && localRuntimeMessage(runtime, app, computer.display_name, t)) ??
+    (runtime && typeof runtime.status === "string"
+      ? localRuntimeMessage(runtime, app, computer.display_name, t)
+      : undefined) ??
     t(computersMessages.couldNotCheckApp, { app: appNames[app] })
   );
 }
@@ -1445,7 +1457,8 @@ function UpgradeCommand({ platform }: { platform?: ComputerPlatform }) {
 }
 
 function platformLabel(platform?: ComputerPlatform) {
-  return platform
-    ? { darwin: "macOS", linux: "Linux", win32: "Windows" }[platform]
+  const labels = { darwin: "macOS", linux: "Linux", win32: "Windows" };
+  return typeof platform === "string" && Object.hasOwn(labels, platform)
+    ? labels[platform]
     : null;
 }

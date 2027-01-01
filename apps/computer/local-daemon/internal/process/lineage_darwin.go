@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"syscall"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/unix"
@@ -69,6 +70,28 @@ func darwinCommString[T ~int8 | ~uint8](comm [17]T) string {
 func snapshotLineageProcesses() ([]lineageProcessInfo, error) {
 	res, err := snapshotLineageProcessesWithStatus()
 	return res.processes, err
+}
+
+func snapshotLaunchLineageProcessesPlatform(_ string, _ int, _ string, deadline time.Time) ([]lineageProcessInfo, error) {
+	hasDeadline := !deadline.IsZero()
+	if hasDeadline && !time.Now().Before(deadline) {
+		return nil, errLineageSnapshotDeadline
+	}
+	basic, err := snapshotBasicProcessesPlatform()
+	if err != nil {
+		return nil, err
+	}
+	for i := range basic {
+		if hasDeadline && !time.Now().Before(deadline) {
+			return nil, errLineageSnapshotDeadline
+		}
+		enrichCandidateProcessPlatform(&basic[i])
+	}
+	return basic, nil
+}
+
+func snapshotGroupProcessesWithStatusPlatform(_, _ int) (lineageSnapshotResult, error) {
+	return snapshotLineageProcessesWithStatus()
 }
 
 // snapshotBasicProcessesPlatform collects only kernel-table process metadata

@@ -11,6 +11,8 @@ import {
 import { Icon } from "@/components/ui/icon";
 import { Spinner } from "@/components/ui/spinner";
 import {
+  lazy,
+  Suspense,
   useLayoutEffect,
   useRef,
   useState,
@@ -63,6 +65,16 @@ import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
 
 import { meetingsMessages as m } from "./meetings.messages";
+
+const LazyMeetingCallCountdownBanner = lazy(async () => {
+  const { MeetingCallCountdownBanner } =
+    await import("@/features/voice-settings/dictation-call-capture-lingerx/dictation-call-capture-section");
+  return { default: MeetingCallCountdownBanner };
+});
+
+function hasNonEmptyId(value: string | null | undefined): boolean {
+  return typeof value === "string" && value.trim().length > 0;
+}
 
 /** One read-only meeting, named by the `entry` query of `/library/meetings`. */
 export function MeetingPage() {
@@ -218,52 +230,68 @@ export function MeetingPage() {
               </Button>
             </div>
           ) : listed && selected.data?.meeting ? (
-            <MeetingReader
-              continueRecording={continuesRecording(location.state)}
-              entry={selected.data}
-              file={searchParams.get("file")}
-              key={selected.data.id}
-              onRecordingEnded={() => {
-                if (!listed) return;
-                const next = nextRecordingSameDay(
-                  meetings.data ?? [],
-                  listed.id,
-                );
-                if (!next) return;
-                void navigate(`${meetingPath(tenantId, next)}&file=summary`, {
-                  state: { continueRecording: true },
-                });
-              }}
-              startAt={meetingStartAt(searchParams.get("at"))}
-              onAskAnotherMe={
-                accountId && anotherMeRoomId && selected.data
-                  ? () => {
-                      const entry = selected.data;
-                      if (!entry) return;
-                      const placed = askAnotherMeAboutMeeting({
-                        accountId,
-                        entry,
-                        roomId: anotherMeRoomId,
-                        tenantId,
-                      });
-                      void navigate(placed.to, { state: placed.state });
-                    }
-                  : undefined
-              }
-              onHidden={() => void navigate(meetingsTabPath(tenantId, "week"))}
-              onSelectTab={(tab) =>
-                setSearchParams(
-                  (current) => {
-                    const next = new URLSearchParams(current);
-                    next.set("file", tab);
-                    return next;
-                  },
-                  { replace: true },
-                )
-              }
-              resolveLink={resolveMemoryDocumentLink}
-              tenantId={tenantId}
-            />
+            <>
+              <Suspense fallback={null}>
+                <LazyMeetingCallCountdownBanner
+                  isUnrecordedNote={
+                    !hasNonEmptyId(
+                      selected.data.meeting.recording_document_id,
+                    ) &&
+                    !hasNonEmptyId(selected.data.meeting.transcript_document_id)
+                  }
+                  meetingId={selected.data.id}
+                  tenantId={tenantId}
+                />
+              </Suspense>
+              <MeetingReader
+                continueRecording={continuesRecording(location.state)}
+                entry={selected.data}
+                file={searchParams.get("file")}
+                key={selected.data.id}
+                onRecordingEnded={() => {
+                  if (!listed) return;
+                  const next = nextRecordingSameDay(
+                    meetings.data ?? [],
+                    listed.id,
+                  );
+                  if (!next) return;
+                  void navigate(`${meetingPath(tenantId, next)}&file=summary`, {
+                    state: { continueRecording: true },
+                  });
+                }}
+                startAt={meetingStartAt(searchParams.get("at"))}
+                onAskAnotherMe={
+                  accountId && anotherMeRoomId && selected.data
+                    ? () => {
+                        const entry = selected.data;
+                        if (!entry) return;
+                        const placed = askAnotherMeAboutMeeting({
+                          accountId,
+                          entry,
+                          roomId: anotherMeRoomId,
+                          tenantId,
+                        });
+                        void navigate(placed.to, { state: placed.state });
+                      }
+                    : undefined
+                }
+                onHidden={() =>
+                  void navigate(meetingsTabPath(tenantId, "week"))
+                }
+                onSelectTab={(tab) =>
+                  setSearchParams(
+                    (current) => {
+                      const next = new URLSearchParams(current);
+                      next.set("file", tab);
+                      return next;
+                    },
+                    { replace: true },
+                  )
+                }
+                resolveLink={resolveMemoryDocumentLink}
+                tenantId={tenantId}
+              />
+            </>
           ) : (
             <div className="mx-auto flex max-w-md flex-col items-start gap-3 px-6 py-12">
               <h2 className="text-base font-medium text-app-ink">

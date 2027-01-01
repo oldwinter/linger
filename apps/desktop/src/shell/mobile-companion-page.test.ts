@@ -362,7 +362,7 @@ describe("mobile-companion.html UX, accessibility, security, and dark mode", () 
     openPairBtn.click();
     expect(mounted.run).toHaveBeenCalledTimes(1);
 
-    // Rejecting the IPC promise restores controls and surfaces error without discarding edits.
+    // Rejecting the IPC promise restores controls and surfaces sanitized error without discarding edits.
     rejectRun(new Error("Port already in use"));
     await flushMicrotasks();
 
@@ -373,7 +373,7 @@ describe("mobile-companion.html UX, accessibility, security, and dark mode", () 
     expect(portInput.disabled).toBe(false);
     expect(portInput.value).toBe("48215");
     expect(document.getElementById("error-banner")?.textContent).toBe(
-      "Port already in use",
+      "Action failed. Please try again.",
     );
     expect(
       document.getElementById("unsaved-badge")?.classList.contains("hidden"),
@@ -401,7 +401,7 @@ describe("mobile-companion.html UX, accessibility, security, and dark mode", () 
     expect(toggle.getAttribute("aria-checked")).toBe("true");
     expect(toggle.disabled).toBe(false);
     expect(document.getElementById("error-banner")?.textContent).toBe(
-      "Gateway failed to stop",
+      "Action failed. Please try again.",
     );
   });
 
@@ -725,10 +725,13 @@ describe("mobile-companion.html UX, accessibility, security, and dark mode", () 
     await flushMicrotasks();
 
     expect(document.getElementById("error-banner")?.textContent).toBe(
-      "Address already in use on port 48444",
+      "Action failed. Please try again.",
     );
     expect(document.getElementById("live-status")?.textContent).toBe(
-      "Address already in use on port 48444",
+      "Action failed. Please try again.",
+    );
+    expect(document.getElementById("live-status")?.textContent).not.toContain(
+      "Gateway settings saved.",
     );
   });
 
@@ -903,4 +906,189 @@ describe("mobile-companion.html UX, accessibility, security, and dark mode", () 
       "Ready to pair",
     );
   });
+
+  it.each(["en", "zh-CN"] as const)(
+    "#3544 (%s): sanitizes raw IPC Error/string rejections and INTERNAL_ERROR banners while preserving known safe localized errors",
+    async (language) => {
+      const SYNTHETIC_LEAK =
+        "ENOENT: no such file or directory, open '/var/folders/xx/synthetic-sandbox/daemon.sock' at connectLocalSocket (/app/internal/ipc.js:142:11)";
+      const LEAK_TOKENS = [
+        "/var/folders",
+        "daemon.sock",
+        "ENOENT",
+        "/app/internal/",
+        "connectLocalSocket",
+        "ipc.js:142",
+      ];
+      const expectedGeneric =
+        language === "zh-CN"
+          ? "\u64cd\u4f5c\u5931\u8d25\uff0c\u8bf7\u7a0d\u540e\u91cd\u8bd5\u3002"
+          : "Action failed. Please try again.";
+      const expectedEnable =
+        language === "zh-CN"
+          ? zhCN.mobileCompanion.errEnableBeforePairing
+          : String(mobileCompanionMessages.errEnableBeforePairing.source);
+      const expectedNoReachable =
+        language === "zh-CN"
+          ? zhCN.mobileCompanion.errNoReachableAddress
+          : String(mobileCompanionMessages.errNoReachableAddress.source);
+      const expectedNotOpen =
+        language === "zh-CN"
+          ? zhCN.mobileCompanion.errPairingNotOpen
+          : String(mobileCompanionMessages.errPairingNotOpen.source);
+      const expectedPortInUse = (
+        language === "zh-CN"
+          ? zhCN.mobileCompanion.errPortInUse
+          : String(mobileCompanionMessages.errPortInUse.source)
+      ).replace("{port}", "48210");
+
+      const consoleErrorSpy = vi
+        .spyOn(console, "error")
+        .mockImplementation(() => undefined);
+
+      let nextRunBehavior: () => Promise<MobileCompanionState> = async () => {
+        throw new Error(SYNTHETIC_LEAK);
+      };
+      let nextGetStateBehavior: () => Promise<MobileCompanionState> =
+        async () => makeState();
+
+      const mounted = await mountPage({
+        language,
+        initialState: makeState(),
+        runImpl: async () => nextRunBehavior(),
+        getStateImpl: async () => nextGetStateBehavior(),
+      });
+
+      const banner = document.getElementById("error-banner")!;
+      const liveStatus = document.getElementById("live-status")!;
+      const openPairBtn = document.getElementById(
+        "open-pair-btn",
+      ) as HTMLButtonElement;
+      const refreshBtn = document.getElementById(
+        "refresh-btn",
+      ) as HTMLButtonElement;
+      const copyUriBtn = document.getElementById(
+        "copy-uri-btn",
+      ) as HTMLButtonElement;
+
+      const assertSanitizedBanner = (expectedText: string) => {
+        expect(banner.classList.contains("hidden")).toBe(false);
+        expect(banner.textContent).toBe(expectedText);
+        for (const token of LEAK_TOKENS) {
+          expect(banner.textContent).not.toContain(token);
+          expect(liveStatus.textContent).not.toContain(token);
+        }
+      };
+
+      // Benign initial render stays clean with hidden banner.
+      expect(banner.classList.contains("hidden")).toBe(true);
+
+      // 1. run() rejects with raw Error containing host path, Unix socket, and stack trace.
+      openPairBtn.click();
+      await flushMicrotasks();
+      assertSanitizedBanner(expectedGeneric);
+
+      const rejectNonError = (reason: unknown): Promise<MobileCompanionState> =>
+        Reflect.apply(Promise.reject, Promise, [reason]);
+
+      // 2. run() rejects with raw string.
+      nextRunBehavior = () => rejectNonError(SYNTHETIC_LEAK);
+      openPairBtn.click();
+      await flushMicrotasks();
+      assertSanitizedBanner(expectedGeneric);
+
+      // 3. run() rejects with structured INTERNAL_ERROR or unmapped code object.
+      nextRunBehavior = () =>
+        rejectNonError({ code: "INTERNAL_ERROR", message: SYNTHETIC_LEAK });
+      openPairBtn.click();
+      await flushMicrotasks();
+      assertSanitizedBanner(expectedGeneric);
+
+      nextRunBehavior = () =>
+        rejectNonError({ code: "UNKNOWN_IPC_FAULT", message: SYNTHETIC_LEAK });
+      openPairBtn.click();
+      await flushMicrotasks();
+      assertSanitizedBanner(expectedGeneric);
+
+      // 4. refreshState() (getState rejection) also sanitizes raw Error.
+      nextGetStateBehavior = async () => {
+        throw new Error(SYNTHETIC_LEAK);
+      };
+      refreshBtn.click();
+      await flushMicrotasks();
+      assertSanitizedBanner(expectedGeneric);
+
+      // 5. copyUriBtn catch block sanitizes raw Error in both #error-banner and aria-live status.
+      nextRunBehavior = async () => {
+        throw new Error(SYNTHETIC_LEAK);
+      };
+      copyUriBtn.click();
+      await flushMicrotasks();
+      assertSanitizedBanner(expectedGeneric);
+      expect(liveStatus.textContent).toBe(expectedGeneric);
+
+      // Successful refresh clears localError before testing state.error sanitization.
+      nextGetStateBehavior = async () => makeState();
+      refreshBtn.click();
+      await flushMicrotasks();
+      expect(banner.classList.contains("hidden")).toBe(true);
+
+      // 6. state.error with raw host path/socket/stack trace is sanitized too.
+      mounted.pushState(
+        makeState({
+          running: false,
+          error: SYNTHETIC_LEAK,
+        }),
+      );
+      assertSanitizedBanner(expectedGeneric);
+
+      // Restore live running state before testing known safe errors.
+      mounted.pushState(makeState());
+      expect(banner.classList.contains("hidden")).toBe(true);
+
+      // 7. Known safe localized errors (including Electron IPC-wrapped messages & EADDRINUSE) still render cleanly.
+      for (const [thrown, expectedText] of [
+        [
+          new Error(
+            `Error invoking remote method 'mobile-companion.run': Error: ${expectedEnable}`,
+          ),
+          expectedEnable,
+        ],
+        [
+          new Error(
+            `Error invoking remote method 'mobile-companion.run': Error: ${expectedNoReachable}`,
+          ),
+          expectedNoReachable,
+        ],
+        [
+          new Error(
+            `Error invoking remote method 'mobile-companion.run': Error: ${expectedNotOpen}`,
+          ),
+          expectedNotOpen,
+        ],
+        [
+          new Error("listen EADDRINUSE: address already in use 0.0.0.0:48210"),
+          expectedPortInUse,
+        ],
+      ] as const) {
+        nextRunBehavior = async () => {
+          throw thrown;
+        };
+        openPairBtn.click();
+        await flushMicrotasks();
+        assertSanitizedBanner(expectedText);
+      }
+
+      // Main-process pre-formatted errPortInUse in state.error is preserved verbatim.
+      mounted.pushState(
+        makeState({
+          running: false,
+          error: expectedPortInUse,
+        }),
+      );
+      assertSanitizedBanner(expectedPortInUse);
+
+      expect(consoleErrorSpy).not.toHaveBeenCalled();
+    },
+  );
 });

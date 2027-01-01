@@ -487,6 +487,7 @@ export async function writeWeeklyReport(
         {
           path: `${memorySubjectKey}/timeline/weekly/${weekStart}.md`,
           content: renderWeeklyReport(report, {
+            reportLanguage: subject.reportLanguage,
             weekStart,
             memorySubjectKey,
             hasPreviousWeekly: collection.existingMemoryFiles.some(({ path }) =>

@@ -1,0 +1,226 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { act, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import type { DesktopIMessageStatus } from "@/features/local-computer/desktop-imessage";
+import {
+  TeamHubRuntimeProvider,
+  type TeamHubRuntime,
+} from "@/features/teamhub/teamhub-runtime";
+
+import {
+  resolveChannelVisualStatus,
+  resolveIMessageVisualStatus,
+  useChannelRuntimeStatusMap,
+} from "./use-channel-runtime-status";
+
+const VALID_CONNECTED_STATUS: DesktopIMessageStatus = {
+  enabled: true,
+  handles: ["+14155550100"],
+  runtime: "ready",
+  fullDisk: "granted",
+  messagesAutomation: "granted",
+  iMessageSignedIn: "yes",
+  iMessageAccount: "bot@icloud.com",
+  ready: true,
+  bridge: "running",
+};
+
+function installDesktopIMessageBridge(initialStatus: unknown) {
+  let listener: ((next: unknown) => void) | undefined;
+  const api = {
+    getStatus: vi.fn(async () => initialStatus),
+    onStatus: vi.fn((callback: (next: unknown) => void) => {
+      listener = callback;
+      return () => {
+        listener = undefined;
+      };
+    }),
+  };
+  (window as { lingerDesktop?: unknown }).lingerDesktop = { imessage: api };
+  return {
+    api,
+    push: (next: unknown) => listener?.(next),
+  };
+}
+
+function StatusProbe() {
+  const { byProvider } = useChannelRuntimeStatusMap({
+    enabled: true,
+    hasIMessageRoom: true,
+    hasNetworkChannelRoom: false,
+  });
+  const imessage = byProvider.get("imessage");
+  return (
+    <div data-testid="imessage-status">
+      {imessage ? `${imessage.health}:${imessage.reason}` : "none"}
+    </div>
+  );
+}
+
+function renderStatusProbe() {
+  const queryClient = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+  const runtime = { client: { api: {} } } as unknown as TeamHubRuntime;
+  return render(
+    <QueryClientProvider client={queryClient}>
+      <TeamHubRuntimeProvider runtime={runtime}>
+        <StatusProbe />
+      </TeamHubRuntimeProvider>
+    </QueryClientProvider>,
+  );
+}
+
+afterEach(() => {
+  delete (window as { lingerDesktop?: unknown }).lingerDesktop;
+});
+
+describe("resolveIMessageVisualStatus", () => {
+  it("guards direct calls with unsanitized handles: null, non-array handles, or malformed objects", () => {
+    expect(resolveIMessageVisualStatus(null as never, false).reason).toBe(
+      "unknown",
+    );
+    expect(resolveIMessageVisualStatus(["bad"] as never, false).reason).toBe(
+      "unknown",
+    );
+
+    const nullHandlesPairing = resolveIMessageVisualStatus(
+      {
+        ...VALID_CONNECTED_STATUS,
+        handles: null as never,
+        pairing: { code: "4821", expiresAt: "2026-12-31T10:00:00Z" },
+      },
+      false,
+    );
+    expect(nullHandlesPairing.reason).toBe("waiting_pairing");
+
+    const nonArrayHandles = resolveIMessageVisualStatus(
+      {
+        ...VALID_CONNECTED_STATUS,
+        handles: "not-an-array" as never,
+      },
+      false,
+    );
+    expect(nonArrayHandles.reason).toBe("needs_setup");
+
+    const garbageHandleEntries = resolveIMessageVisualStatus(
+      {
+        ...VALID_CONNECTED_STATUS,
+        handles: [null, { bad: true }] as never,
+      },
+      false,
+    );
+    expect(garbageHandleEntries.reason).toBe("needs_setup");
+
+    const malformedPairing = resolveIMessageVisualStatus(
+      {
+        ...VALID_CONNECTED_STATUS,
+        handles: [],
+        pairing: { code: null } as never,
+      },
+      false,
+    );
+    expect(malformedPairing.reason).toBe("needs_setup");
+
+    expect(
+      resolveChannelVisualStatus({
+        channel: "imessage",
+        desktopIMessage: {
+          ...VALID_CONNECTED_STATUS,
+          handles: null as never,
+        },
+      }).reason,
+    ).toBe("needs_setup");
+  });
+
+  it("preserves benign valid connected iMessage status behavior", () => {
+    const status = resolveIMessageVisualStatus(VALID_CONNECTED_STATUS, false);
+    expect(status.health).toBe("connected");
+    expect(status.reason).toBe("connected");
+    expect(status.tone).toBe("success");
+  });
+});
+
+describe("useChannelRuntimeStatusMap desktop iMessage IPC guards", () => {
+  it("normalizes malformed getStatus and onStatus payloads and ignores null updates without wiping valid state", async () => {
+    const { push } = installDesktopIMessageBridge({
+      enabled: true,
+      handles: null,
+      runtime: "ready",
+      fullDisk: "granted",
+      messagesAutomation: "granted",
+      iMessageSignedIn: "yes",
+      ready: true,
+      bridge: "running",
+    });
+
+    renderStatusProbe();
+    await waitFor(() =>
+      expect(screen.getByTestId("imessage-status")).toHaveTextContent(
+        "warning:needs_setup",
+      ),
+    );
+
+    // Malformed handles entries filter out cleanly without crashing.
+    act(() => {
+      push({
+        enabled: true,
+        handles: [null, { bad: true }],
+        runtime: "ready",
+        fullDisk: "granted",
+        messagesAutomation: "granted",
+        iMessageSignedIn: "yes",
+        ready: true,
+        bridge: "running",
+      });
+    });
+    expect(screen.getByTestId("imessage-status")).toHaveTextContent(
+      "warning:needs_setup",
+    );
+
+    // Valid connected payload transitions to connected.
+    act(() => {
+      push(VALID_CONNECTED_STATUS);
+    });
+    expect(screen.getByTestId("imessage-status")).toHaveTextContent(
+      "connected:connected",
+    );
+
+    // Non-object / null IPC payloads are ignored and never wipe last valid state.
+    act(() => {
+      push(null);
+      push(undefined);
+      push("corrupt");
+      push(["bad"]);
+    });
+    expect(screen.getByTestId("imessage-status")).toHaveTextContent(
+      "connected:connected",
+    );
+
+    // Plain object missing valid fields normalizes defensively instead of crashing.
+    act(() => {
+      push({ bad: true });
+    });
+    expect(screen.getByTestId("imessage-status")).toHaveTextContent(
+      "disconnected:disconnected_history",
+    );
+  });
+
+  it("handles null initial getStatus payload safely without crashing", async () => {
+    const { push } = installDesktopIMessageBridge(null);
+    renderStatusProbe();
+    await waitFor(() =>
+      expect(screen.getByTestId("imessage-status")).toHaveTextContent(
+        "unknown:unknown",
+      ),
+    );
+
+    act(() => {
+      push(VALID_CONNECTED_STATUS);
+    });
+    expect(screen.getByTestId("imessage-status")).toHaveTextContent(
+      "connected:connected",
+    );
+  });
+});

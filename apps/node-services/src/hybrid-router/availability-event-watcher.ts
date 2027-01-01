@@ -1,9 +1,14 @@
 import fs from "node:fs";
-import { lstat, open } from "node:fs/promises";
 import path from "node:path";
 
 import type { JsonLogger } from "@linger/service-kit/node";
 
+import {
+  ConfinedFileConcurrentReplaceError,
+  ensureConfinedParentDirSync,
+  readConfinedRegularFile,
+  type PinnedParentDir,
+} from "../confined-file-io.js";
 import { resolveArenaOmlxDescriptorPath } from "../local-arena/omlx-runtime.js";
 import {
   MAX_AVAILABILITY_EVENT_BODY_BYTES,
@@ -13,6 +18,8 @@ import {
 import { hasAsciiControlChars, sanitizeRouterErrorMessage } from "./types.js";
 
 export const DEFAULT_AVAILABILITY_EVENT_FILENAME = "memory-arbiter-event.json";
+
+const MAX_CONCURRENT_REPLACE_RETRIES = 1;
 
 /**
  * Resolves the atomic daemon availability-event signal file path from explicit
@@ -73,7 +80,9 @@ export interface AvailabilityEventFileWatcherHandle {
 /**
  * Watches an atomic daemon availability-event signal file (`fs.watch` on the
  * parent directory) so local-daemon filesystem notifications propagate in
- * `<100ms` while refusing symlinks and oversized or malformed payloads.
+ * `<100ms` while confining ancestor directories, rejecting symlinks,
+ * hardlinks, and FIFOs without blocking libuv, and refusing oversized or
+ * malformed payloads.
  */
 export function watchAvailabilityEventFile(
   options: AvailabilityEventFileWatcherOptions,
@@ -83,72 +92,80 @@ export function watchAvailabilityEventFile(
   const targetBase = path.basename(resolvedFile);
 
   let stopped = false;
-  let reading = false;
   let rereadPending = false;
   let watcher: fs.FSWatcher | undefined;
   let activeRead: Promise<void> | undefined;
+  let pinnedParent: PinnedParentDir | undefined;
 
-  const consumeSignalFile = async (): Promise<void> => {
-    if (stopped) return;
-    if (reading) {
-      rereadPending = true;
-      return;
-    }
-    reading = true;
-    try {
-      do {
-        rereadPending = false;
-        const stat = await lstat(resolvedFile).catch(() => null);
+  const readSignalFileOnce = async (): Promise<void> => {
+    if (stopped || !pinnedParent) return;
+
+    for (
+      let attempt = 0;
+      attempt <= MAX_CONCURRENT_REPLACE_RETRIES;
+      attempt += 1
+    ) {
+      if (stopped) return;
+      let rawText: string;
+      try {
+        const readResult = await readConfinedRegularFile(resolvedFile, {
+          maxBytes: MAX_AVAILABILITY_EVENT_BODY_BYTES,
+          allowEmpty: false,
+          label: "Availability event",
+          pinnedParent,
+        });
+        rawText = readResult.content;
+      } catch (error) {
         if (
-          !stat ||
-          stat.isSymbolicLink() ||
-          !stat.isFile() ||
-          stat.size <= 0 ||
-          stat.size > MAX_AVAILABILITY_EVENT_BODY_BYTES
+          error instanceof ConfinedFileConcurrentReplaceError &&
+          attempt < MAX_CONCURRENT_REPLACE_RETRIES &&
+          !stopped
         ) {
           continue;
         }
-        const handle = await open(
-          resolvedFile,
-          fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0),
-        ).catch(() => null);
-        if (!handle) continue;
-        let rawText = "";
-        try {
-          const fdStat = await handle.stat();
-          if (
-            !fdStat.isFile() ||
-            fdStat.size <= 0 ||
-            fdStat.size > MAX_AVAILABILITY_EVENT_BODY_BYTES
-          ) {
-            continue;
-          }
-          const buf = Buffer.allocUnsafe(fdStat.size);
-          const { bytesRead } = await handle.read(buf, 0, fdStat.size, 0);
-          rawText = buf.subarray(0, bytesRead).toString("utf8");
-        } finally {
-          await handle.close().catch(() => undefined);
-        }
-        let decoded: unknown;
-        try {
-          decoded = JSON.parse(rawText) as unknown;
-        } catch {
-          continue;
-        }
-        const parsed = parseAvailabilityPushEvent(decoded);
-        if (parsed.ok && !stopped) options.onEvent(parsed.event);
+        return;
+      }
+      if (stopped) return;
+
+      let decoded: unknown;
+      try {
+        decoded = JSON.parse(rawText) as unknown;
+      } catch {
+        return;
+      }
+      const parsed = parseAvailabilityPushEvent(decoded);
+      if (parsed.ok && !stopped) options.onEvent(parsed.event);
+      return;
+    }
+  };
+
+  const consumeSignalFile = async (): Promise<void> => {
+    try {
+      do {
+        rereadPending = false;
+        await readSignalFileOnce();
       } while (rereadPending && !stopped);
     } catch (error) {
       options.logger?.log("warn", "hybrid_router.availability_watch_failed", {
         error: sanitizeRouterErrorMessage(error),
       });
     } finally {
-      reading = false;
+      activeRead = undefined;
+      if (rereadPending && !stopped) {
+        triggerRead();
+      }
     }
   };
 
   const triggerRead = (): void => {
-    if (!stopped) activeRead = consumeSignalFile();
+    if (stopped) return;
+    // Never overwrite activeRead while a read loop is already in flight; mark
+    // rereadPending so the active loop drains it and stop() awaits the real run.
+    if (activeRead !== undefined) {
+      rereadPending = true;
+      return;
+    }
+    activeRead = consumeSignalFile();
   };
 
   const stop = async (): Promise<void> => {
@@ -174,7 +191,15 @@ export function watchAvailabilityEventFile(
   options.signal?.addEventListener("abort", onAbort, { once: true });
 
   try {
-    fs.mkdirSync(parentDir, { recursive: true });
+    if (!targetBase || targetBase === "." || targetBase === "..") {
+      throw new Error("Availability event filePath must name a file");
+    }
+    pinnedParent = ensureConfinedParentDirSync(
+      parentDir,
+      "Availability event",
+      0o700,
+    );
+
     watcher = fs.watch(parentDir, (_eventType, filename) => {
       if (!filename || filename === targetBase) triggerRead();
     });

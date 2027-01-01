@@ -1,9 +1,21 @@
 import type { Language, Translate } from "@/i18n/language";
 import { formatLocale } from "@/i18n/language";
 import type { Message } from "@/i18n/messages";
-import { TeamHubError } from "@/features/teamhub/teamhub-error";
+import {
+  TeamHubError,
+  TeamHubTransportError,
+} from "@/features/teamhub/teamhub-error";
+import { teamHubErrorMessages } from "@/features/teamhub/teamhub-error.messages";
 
+import { localModelsMessages } from "../local-models.messages";
 import { checkupMessages as m } from "./local-model-checkup.messages";
+import {
+  normalizeLocalHealthFindings,
+  normalizeLocalHealthManualCommands,
+  normalizeLocalHealthParamDiffs,
+  normalizeLocalHealthSnapshots,
+  normalizeLocalHealthVerification,
+} from "./checkup-normalize";
 import type {
   LocalHealthComputerSummary,
   LocalHealthEvidenceMetric,
@@ -146,10 +158,12 @@ export function shouldBreakThroughSnooze(
 }
 
 export function isComputerSummaryActionable(
-  summary: LocalHealthComputerSummary,
+  summary: LocalHealthComputerSummary | null | undefined,
   nowMs: number,
 ): boolean {
   if (
+    !summary ||
+    typeof summary !== "object" ||
     !summary.supported ||
     !summary.viewer_is_owner ||
     summary.status === "hidden_cloud_only"
@@ -189,8 +203,9 @@ export function selectAmbientTargetComputer(
   ) {
     return null;
   }
-  const eligible = summary.computers.filter((item) =>
-    isComputerSummaryActionable(item, nowMs),
+  const eligible = summary.computers.filter(
+    (item): item is LocalHealthComputerSummary =>
+      Boolean(item) && isComputerSummaryActionable(item, nowMs),
   );
   if (eligible.length === 0) return null;
   const sorted = [...eligible].sort((a, b) => {
@@ -224,7 +239,7 @@ export function getComputerAmbientSummary(
 ): LocalHealthComputerSummary | null {
   if (!summary || !computerId || !Array.isArray(summary.computers)) return null;
   const match = summary.computers.find(
-    (item) => item.computer_id === computerId,
+    (item) => Boolean(item) && item.computer_id === computerId,
   );
   if (!match || !isComputerSummaryActionable(match, nowMs)) return null;
   return match;
@@ -249,12 +264,10 @@ export function resolveLocalAgentComputerId(
 export function rankFindings(
   findings: readonly LocalHealthFinding[] | null | undefined,
 ): readonly LocalHealthFinding[] {
-  if (!Array.isArray(findings) || findings.length === 0) return [];
-  const safeFindings: readonly LocalHealthFinding[] = findings;
-  return [...safeFindings]
-    .filter(
-      (item): item is LocalHealthFinding => Boolean(item) && !item.dismissed,
-    )
+  const safeFindings = normalizeLocalHealthFindings(findings);
+  if (safeFindings.length === 0) return [];
+  return safeFindings
+    .filter((item) => !item.dismissed)
     .sort((a, b) => {
       if (a.applied !== b.applied) return a.applied ? 1 : -1;
       if (a.severity !== b.severity) return a.severity === "critical" ? -1 : 1;
@@ -431,20 +444,15 @@ export function findRollbackableSnapshot(
   snapshots: readonly LocalHealthTuningSnapshot[] | null | undefined,
   preferredSnapshotId?: string,
 ): LocalHealthTuningSnapshot | null {
-  if (!Array.isArray(snapshots) || snapshots.length === 0) return null;
-  const safeSnapshots: readonly LocalHealthTuningSnapshot[] = snapshots;
+  const safeSnapshots = normalizeLocalHealthSnapshots(snapshots);
+  if (safeSnapshots.length === 0) return null;
   if (preferredSnapshotId) {
     const exact = safeSnapshots.find(
-      (item) =>
-        Boolean(item) &&
-        item.snapshot_id === preferredSnapshotId &&
-        item.can_rollback,
+      (item) => item.snapshot_id === preferredSnapshotId && item.can_rollback,
     );
     if (exact) return exact;
   }
-  return (
-    safeSnapshots.find((item) => Boolean(item) && item.can_rollback) ?? null
-  );
+  return safeSnapshots.find((item) => item.can_rollback) ?? null;
 }
 
 export function projectSimpleCheckup(
@@ -524,7 +532,7 @@ function buildSimpleVerificationSummary(
   overview: LocalHealthOverviewResponse,
   t: Translate,
 ): SimpleVerificationSummary | null {
-  const active = overview.active_verification;
+  const active = normalizeLocalHealthVerification(overview.active_verification);
   if (!active) {
     const rollbackable = findRollbackableSnapshot(overview.snapshots);
     if (!rollbackable) return null;
@@ -930,11 +938,7 @@ export function resolveManualInstructionText(
   }
 }
 
-/**
- * POSIX-safe shell argument escaping. Strips ASCII control chars (including
- * NUL and newlines) so generated external-engine commands can never break out
- * into extra commands or shell substitution (`$(...)`, backticks, `;`, `|`).
- */
+/** POSIX-safe shell escaping that strips ASCII control chars and NUL/newlines. */
 export function escapeShellArg(raw: string): string {
   const cleaned = raw.replace(SHELL_CONTROL_CHARS_RE, "").trim();
   if (cleaned.length === 0) return "''";
@@ -973,35 +977,34 @@ const LLAMACPP_KNOB_FLAG_MAP: Readonly<Record<string, string>> = {
 };
 
 export function buildExternalEngineCommands(
-  finding: Pick<
-    LocalHealthFinding,
-    "engine" | "manual_commands" | "model_id" | "param_diffs"
-  >,
+  finding:
+    | Pick<
+        LocalHealthFinding,
+        "engine" | "manual_commands" | "model_id" | "param_diffs"
+      >
+    | null
+    | undefined,
 ): readonly ExternalCommandItem[] {
-  const manualCommands = Array.isArray(finding.manual_commands)
-    ? finding.manual_commands
-    : [];
-  const paramDiffs = Array.isArray(finding.param_diffs)
-    ? finding.param_diffs
-    : [];
+  if (!finding || typeof finding !== "object") return [];
+  const manualCommands = normalizeLocalHealthManualCommands(
+    finding.manual_commands,
+  );
   if (manualCommands.length > 0) {
     return manualCommands
-      .map((item) => {
-        const kind: "shell_command" | "ui_instruction" =
+      .map((item) => ({
+        engine: item.engine,
+        labelCode: item.label_code,
+        command: sanitizeShellCommandLine(item.command),
+        kind:
           item.kind === "ui_instruction" ||
           (item.kind !== "shell_command" &&
             UI_INSTRUCTION_LABEL_CODES.has(item.label_code))
-            ? "ui_instruction"
-            : "shell_command";
-        return {
-          engine: item.engine,
-          labelCode: item.label_code,
-          command: sanitizeShellCommandLine(item.command),
-          kind,
-        };
-      })
+            ? ("ui_instruction" as const)
+            : ("shell_command" as const),
+      }))
       .filter((item) => item.command.length > 0);
   }
+  const paramDiffs = normalizeLocalHealthParamDiffs(finding.param_diffs);
   if (paramDiffs.length === 0) return [];
 
   if (finding.engine === "ollama") {
@@ -1110,10 +1113,39 @@ export function formatKnobKeyFriendly(knobKey: string): string {
   return FRIENDLY_KNOB_NAMES[knobKey] ?? knobKey;
 }
 
+const CHECKUP_ERROR_CODE_MESSAGES: Readonly<Record<string, Message<string>>> = {
+  BAD_GATEWAY: localModelsMessages.refusalServiceUnavailable,
+  COMPUTER_NOT_FOUND: localModelsMessages.refusalComputerNotFound,
+  COMPUTER_NOT_OWNED: localModelsMessages.refusalForbidden,
+  COMPUTER_OFFLINE: localModelsMessages.refusalOffline,
+  DAEMON_UNAVAILABLE: localModelsMessages.refusalServiceUnavailable,
+  FORBIDDEN: localModelsMessages.refusalForbidden,
+  GATEWAY_TIMEOUT: localModelsMessages.refusalServiceUnavailable,
+  INTERNAL_ERROR: teamHubErrorMessages.internal,
+  LOCAL_AI_CONTROL_EXPIRED: localModelsMessages.refusalServiceUnavailable,
+  LOCAL_AI_CONTROL_TIMEOUT: localModelsMessages.refusalServiceUnavailable,
+  LOCAL_AI_FORBIDDEN: localModelsMessages.refusalForbidden,
+  LOCAL_COMPUTER_NOT_FOUND: localModelsMessages.refusalComputerNotFound,
+  LOCAL_COMPUTER_OFFLINE: localModelsMessages.refusalOffline,
+  LOCAL_HEALTH_FORBIDDEN: localModelsMessages.refusalForbidden,
+  RATE_LIMITED: teamHubErrorMessages.rateLimited,
+  SERVICE_UNAVAILABLE: localModelsMessages.refusalServiceUnavailable,
+  UNAUTHENTICATED: teamHubErrorMessages.unauthenticated,
+  UPSTREAM_UNAVAILABLE: localModelsMessages.refusalServiceUnavailable,
+};
+
 export function extractConflictInfo(
   error: unknown,
   t: Translate,
 ): CheckupConflictInfo {
+  if (error instanceof TeamHubTransportError) {
+    return {
+      kind: "unknown",
+      driftedKeys: [],
+      friendlyDriftedKeys: [],
+      message: t(teamHubErrorMessages.unreachable),
+    };
+  }
   if (!(error instanceof TeamHubError)) {
     return {
       kind: "unknown",
@@ -1123,7 +1155,9 @@ export function extractConflictInfo(
     };
   }
   const driftedFromField = Array.isArray(error.driftedKeys)
-    ? error.driftedKeys
+    ? error.driftedKeys.filter(
+        (item): item is string => typeof item === "string" && item.length > 0,
+      )
     : [];
   const driftedFromDetails = Array.isArray(error.details)
     ? error.details
@@ -1140,8 +1174,10 @@ export function extractConflictInfo(
     ...new Set([...driftedFromField, ...driftedFromDetails]),
   ];
   const friendlyDriftedKeys = driftedKeys.map(formatKnobKeyFriendly);
+  const code =
+    typeof error.code === "string" ? error.code.trim().toUpperCase() : "";
 
-  switch (error.code) {
+  switch (code) {
     case "APPLY_IN_PROGRESS":
       return {
         kind: "apply_in_progress",
@@ -1170,13 +1206,17 @@ export function extractConflictInfo(
         friendlyDriftedKeys,
         message: t(m.conflictRollbackInProgress),
       };
-    default:
+    default: {
+      const mapped = Object.hasOwn(CHECKUP_ERROR_CODE_MESSAGES, code)
+        ? CHECKUP_ERROR_CODE_MESSAGES[code]
+        : undefined;
       return {
         kind: "unknown",
         driftedKeys,
         friendlyDriftedKeys,
-        message: error.message || t(m.genericActionError),
+        message: t(mapped ?? m.genericActionError),
       };
+    }
   }
 }
 

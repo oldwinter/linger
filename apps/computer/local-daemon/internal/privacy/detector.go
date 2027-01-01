@@ -13,15 +13,14 @@ import (
 const maxHighEntropyTokenLen = 4096
 
 var (
-	placeholderPattern      = regexp.MustCompile(`\{\{[A-Z][A-Z0-9_]{0,31}_[0-9]{1,8}\}\}`)
-	emailPattern            = regexp.MustCompile(`\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,24}\b`)
-	ipv4Pattern             = regexp.MustCompile(`(?:\d{1,3}\.){3}\d{1,3}`)
-	ssnPattern              = regexp.MustCompile(`\b(\d{3})-(\d{2})-(\d{4})\b`)
-	cnResidentIDPattern     = regexp.MustCompile(`[1-8]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx]`)
-	creditCardPattern       = regexp.MustCompile(`(?:\d[ \-]?){12,18}\d`)
-	phonePattern            = regexp.MustCompile(`(?:\+\d{1,3}[\s.\-]?)?(?:\(\d{2,4}\)[\s.\-]?|\d{2,4}[\s.\-])\d{3,4}[\s.\-]\d{4}`)
-	cnMobilePattern         = regexp.MustCompile(`(?:\+?86[\s.\-]?)?1[3-9]\d[\s.\-]?\d{4}[\s.\-]?\d{4}`)
-	credentialFieldReplacer = strings.NewReplacer("-", "_", ".", "_")
+	placeholderPattern  = regexp.MustCompile(`\{\{[A-Z][A-Z0-9_]{0,31}_[0-9]{1,8}\}\}`)
+	emailPattern        = regexp.MustCompile(`\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,24}\b`)
+	ipv4Pattern         = regexp.MustCompile(`(?:\d{1,3}\.){3}\d{1,3}`)
+	ssnPattern          = regexp.MustCompile(`\b(\d{3})-(\d{2})-(\d{4})\b`)
+	cnResidentIDPattern = regexp.MustCompile(`[1-8]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx]`)
+	creditCardPattern   = regexp.MustCompile(`(?:\d[ \-]?){12,18}\d`)
+	phonePattern        = regexp.MustCompile(`(?:\+\d{1,3}[\s.\-]?)?(?:\(\d{2,4}\)[\s.\-]?|\d{2,4}[\s.\-])\d{3,4}[\s.\-]\d{4}`)
+	cnMobilePattern     = regexp.MustCompile(`(?:\+?86[\s.\-]?)?1[3-9]\d[\s.\-]?\d{4}[\s.\-]?\d{4}`)
 )
 
 // DetectResult contains all normalized findings plus classifier execution status.
@@ -149,10 +148,19 @@ func (d *HybridDetector) Detect(ctx context.Context, text string) DetectResult {
 	}
 	raw = append(raw, detectInternalIPs(text)...)
 	raw = append(raw, detectEmails(text)...)
-	raw = append(raw, detectCreditCards(text)...)
-	raw = append(raw, detectSSNs(text)...)
-	raw = append(raw, detectCNResidentIDs(text)...)
-	raw = append(raw, detectPhones(text)...)
+	if hasASCIIDigitSIMD3432(text) {
+		raw = append(raw, detectSSNs(text)...)
+		hasCC, hasCN, hasPhone := scanDigitPIICandidates3502(text)
+		if hasCC {
+			raw = append(raw, detectCreditCards(text)...)
+		}
+		if hasCN {
+			raw = append(raw, detectCNResidentIDs(text)...)
+		}
+		if hasPhone {
+			raw = append(raw, detectPhones(text)...)
+		}
+	}
 	raw = append(raw, detectGlossary(text, glossary)...)
 	if regexMatcher != nil {
 		raw = append(raw, regexMatcher.Detect(text)...)
@@ -248,171 +256,11 @@ func detectPEMPrivateKeys(input string) []Finding {
 }
 
 func detectTokenAndAssignmentSecrets(input string, enableHighEntropy bool, minEntropyLen int, minEntropy float64) []Finding {
-	var findings []Finding
-	for i := 0; i < len(input); {
-		if !isTokenWordByte(input[i]) {
-			i++
-			continue
-		}
-		start := i
-		for i < len(input) && isTokenWordByte(input[i]) {
-			i++
-		}
-		atom := input[start:i]
-
-		// 1. Known API key prefixes & JWTs (matching internal/provider/redact/sanitize.go).
-		if cat, label, risk := classifyKnownToken(atom); cat != "" {
-			trimmed := strings.TrimRight(atom, ".")
-			findings = append(findings, Finding{
-				Start:      start,
-				End:        start + len(trimmed),
-				Category:   cat,
-				Label:      label,
-				Value:      trimmed,
-				Risk:       risk,
-				Confidence: 1.0,
-				Source:     SourceDeterministic,
-			})
-		} else if enableHighEntropy && len(atom) >= minEntropyLen && isHighEntropyCandidate(input, start, i, minEntropyLen, minEntropy) {
-			trimmed := strings.TrimRight(atom, ".")
-			findings = append(findings, Finding{
-				Start:      start,
-				End:        start + len(trimmed),
-				Category:   CategorySecret,
-				Label:      "HIGH_ENTROPY_SECRET",
-				Value:      trimmed,
-				Risk:       RiskHigh,
-				Confidence: 0.85,
-				Source:     SourceDeterministic,
-			})
-		} else if len(atom) >= 12 {
-			if dotFindings := detectDotDelimitedTokenSecrets(input, start, i, enableHighEntropy, minEntropyLen, minEntropy); len(dotFindings) > 0 {
-				findings = append(findings, dotFindings...)
-			} else if len(atom) >= 16 {
-				if embeddedFindings := detectEmbeddedCamelCaseKnownSecret3290(input, start, i); len(embeddedFindings) > 0 {
-					findings = append(findings, embeddedFindings...)
-				}
-			}
-		}
-
-		// 2. Bearer / Basic auth tokens (capture only the credential value).
-		if (len(atom) == 6 && strings.EqualFold(atom, "Bearer")) || (len(atom) == 5 && strings.EqualFold(atom, "Basic")) {
-			at := skipHorizontalSpace(input, i)
-			end := scanValueEnd(input, at)
-			if at > i && end-at >= 8 && !strings.HasPrefix(input[at:end], "{{") {
-				findings = append(findings, Finding{
-					Start:      at,
-					End:        end,
-					Category:   CategoryBearerToken,
-					Label:      strings.ToUpper(atom) + "_TOKEN",
-					Value:      input[at:end],
-					Risk:       RiskHigh,
-					Confidence: 0.98,
-					Source:     SourceDeterministic,
-				})
-			}
-		}
-
-		// 3. Named credential assignments (JSON, env, shell, headers).
-		if len(atom) >= 6 {
-			at := i
-			if start > 0 && (input[start-1] == '"' || input[start-1] == '\'') && at < len(input) && input[at] == input[start-1] {
-				at++
-			}
-			at = skipHorizontalSpace(input, at)
-			if at < len(input) && (input[at] == ':' || input[at] == '=') && isCredentialFieldName(atom) {
-				at = skipHorizontalSpace(input, at+1)
-				valStart, valEnd := extractAssignedValue(input, at)
-				if valEnd-valStart >= 6 {
-					val := input[valStart:valEnd]
-					if !strings.HasPrefix(val, "{{") && !strings.HasPrefix(val, "[REDACTED") && !isBenignPlaceholderWord(val) {
-						findings = append(findings, Finding{
-							Start:      valStart,
-							End:        valEnd,
-							Category:   CategorySecret,
-							Label:      "CREDENTIAL_ASSIGNMENT",
-							Value:      val,
-							Risk:       RiskHigh,
-							Confidence: 0.92,
-							Source:     SourceDeterministic,
-						})
-					}
-				}
-			}
-		}
-
-		// 4. URL userinfo credentials (scheme://user:pass@host).
-		if strings.HasPrefix(input[i:], "://") {
-			at := i + 3
-			end := at
-			for end < len(input) && !strings.ContainsRune("/\r\n\t ?#\"'<>}", rune(input[end])) {
-				end++
-			}
-			if sep := strings.LastIndexByte(input[at:end], '@'); sep >= 0 && strings.Contains(input[at:at+sep], ":") {
-				findings = append(findings, Finding{
-					Start:      at,
-					End:        at + sep,
-					Category:   CategorySecret,
-					Label:      "URL_USERINFO_SECRET",
-					Value:      input[at : at+sep],
-					Risk:       RiskHigh,
-					Confidence: 0.98,
-					Source:     SourceDeterministic,
-				})
-			}
-		}
-	}
-	return findings
+	return detectTokenAndAssignmentSecrets3464(input, enableHighEntropy, minEntropyLen, minEntropy)
 }
 
 func classifyKnownToken(token string) (EntityCategory, string, RiskLevel) {
-	if len(token) < 15 {
-		return "", "", ""
-	}
-	token = strings.TrimRight(token, ".")
-	if len(token) < 15 {
-		return "", "", ""
-	}
-	if (strings.HasPrefix(token, "sk-") || strings.HasPrefix(token, "pk-") || strings.HasPrefix(token, "rk-")) && len(token) >= 19 {
-		return CategoryAPIKey, "API_KEY", RiskHigh
-	}
-	if (strings.HasPrefix(token, "AKIA") || strings.HasPrefix(token, "ASIA")) && len(token) == 20 && isUpperAlphaNum(token) {
-		return CategoryAPIKey, "AWS_ACCESS_KEY", RiskHigh
-	}
-	if strings.HasPrefix(token, "LTAI") && len(token) >= 16 && len(token) <= 28 && isAlphaNumStr(token) {
-		return CategoryAPIKey, "ALIBABA_ACCESS_KEY", RiskHigh
-	}
-	if strings.HasPrefix(token, "AKID") && len(token) == 36 && isAlphaNumStr(token) {
-		return CategoryAPIKey, "TENCENT_SECRET_ID", RiskHigh
-	}
-	if strings.HasPrefix(token, "AIza") && len(token) == 39 {
-		return CategoryAPIKey, "GOOGLE_API_KEY", RiskHigh
-	}
-	if strings.HasPrefix(token, "github_pat_") && len(token) >= 24 {
-		return CategoryAPIKey, "GITHUB_PAT", RiskHigh
-	}
-	for _, prefix := range []string{"ghp_", "gho_", "ghu_", "ghs_", "ghr_"} {
-		if strings.HasPrefix(token, prefix) && len(token) >= 24 {
-			return CategoryAPIKey, "GITHUB_TOKEN", RiskHigh
-		}
-	}
-	if strings.HasPrefix(token, "glpat-") && len(token) >= 26 {
-		return CategoryAPIKey, "GITLAB_TOKEN", RiskHigh
-	}
-	for _, prefix := range []string{"xoxb-", "xoxp-", "xoxo-", "xoxr-", "xoxa-", "xoxs-", "xoxe-", "xapp-"} {
-		if strings.HasPrefix(token, prefix) && len(token) >= 15 {
-			return CategoryAPIKey, "SLACK_TOKEN", RiskHigh
-		}
-	}
-	if (strings.HasPrefix(token, "sk_live_") || strings.HasPrefix(token, "rk_live_")) && len(token) >= 24 {
-		return CategoryAPIKey, "STRIPE_LIVE_KEY", RiskHigh
-	}
-	if len(token) >= 34 && strings.HasPrefix(token, "ey") && strings.IndexByte(token, '.') >= 12 {
-		if parts := strings.Split(token, "."); len(parts) == 3 && len(parts[0]) >= 12 && len(parts[1]) >= 10 && len(parts[2]) >= 10 {
-			return CategoryJWT, "JWT_TOKEN", RiskHigh
-		}
-	}
-	return "", "", ""
+	return classifyKnownTokenFast3502(token)
 }
 
 func isHighEntropyCandidate(input string, start, end int, minLen int, minEntropy float64) bool {
@@ -667,8 +515,24 @@ func passesLuhn(digits string) bool {
 	return sum%10 == 0
 }
 
+func hasSSNDigitDashCandidate3502(input string) bool {
+	n := len(input)
+	for pos := 0; pos < n; {
+		idx := strings.IndexByte(input[pos:], '-')
+		if idx < 0 {
+			return false
+		}
+		dash := pos + idx
+		if dash > 0 && dash+1 < n && isDigit(input[dash-1]) && isDigit(input[dash+1]) {
+			return true
+		}
+		pos = dash + 1
+	}
+	return false
+}
+
 func detectSSNs(input string) []Finding {
-	if strings.IndexByte(input, '-') < 0 {
+	if len(input) < 11 || strings.IndexByte(input, '-') < 0 || !hasASCIIDigitSIMD3432(input) || !hasSSNDigitDashCandidate3502(input) {
 		return nil
 	}
 	matches := ssnPattern.FindAllStringSubmatchIndex(input, -1)
@@ -705,7 +569,7 @@ func detectSSNs(input string) []Finding {
 }
 
 func detectCNResidentIDs(input string) []Finding {
-	if !hasConsecutiveDigits(input, 17) {
+	if !hasCNResidentIDDigitCandidate3338(input) {
 		return nil
 	}
 	matches := cnResidentIDPattern.FindAllStringIndex(input, -1)
@@ -747,6 +611,9 @@ func isValidCNResidentID(id string) bool {
 	if len(id) != 18 {
 		return false
 	}
+	if id[0] < '1' || id[0] > '8' {
+		return false
+	}
 	sum := 0
 	for i := 0; i < 17; i++ {
 		if !isDigit(id[i]) {
@@ -755,8 +622,14 @@ func isValidCNResidentID(id string) bool {
 		sum += int(id[i]-'0') * cnIDWeights[i]
 	}
 	year := int(id[6]-'0')*1000 + int(id[7]-'0')*100 + int(id[8]-'0')*10 + int(id[9]-'0')
+	if year < 1900 || year > 2099 {
+		return false
+	}
 	month := int(id[10]-'0')*10 + int(id[11]-'0')
 	day := int(id[12]-'0')*10 + int(id[13]-'0')
+	if month < 1 || month > 12 || day < 1 || day > 31 {
+		return false
+	}
 	dt := time.Date(year, time.Month(month), day, 0, 0, 0, 0, time.UTC)
 	if dt.Year() != year || int(dt.Month()) != month || dt.Day() != day {
 		return false
@@ -959,17 +832,7 @@ func extractAssignedValue(input string, at int) (int, int) {
 }
 
 func isCredentialFieldName(name string) bool {
-	norm := strings.ToLower(credentialFieldReplacer.Replace(name))
-	switch norm {
-	case "password", "passwd", "secret", "api_key", "apikey", "access_token", "auth_token", "refresh_token", "client_secret", "private_key", "database_url", "db_url", "redis_url":
-		return true
-	}
-	for _, suffix := range []string{"_api_key", "_apikey", "_secret", "_secret_key", "_secret_access_key", "_access_key", "_access_token", "_auth_token", "_refresh_token", "_password", "_private_key"} {
-		if strings.HasSuffix("_"+norm, suffix) {
-			return true
-		}
-	}
-	return false
+	return isCredentialFieldNameFast3502(name)
 }
 
 func isBenignPlaceholderWord(val string) bool {

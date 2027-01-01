@@ -14,6 +14,11 @@ import {
   type TeamHubClient,
 } from "@/features/teamhub/teamhub-client";
 
+import {
+  normalizeWidget,
+  normalizeWidgetList,
+} from "./pinned-widget-normalize";
+
 export type PinnedWidget = components["schemas"]["PinnedWidget"];
 export type PinnedWidgetListResponse =
   components["schemas"]["PinnedWidgetListResponse"];
@@ -61,14 +66,7 @@ export async function listPinnedWidgets(
       signal,
     }),
   );
-  const items = Array.isArray(raw?.items)
-    ? raw.items.filter(
-        (entry): entry is PinnedWidget =>
-          Boolean(entry) &&
-          typeof entry === "object" &&
-          typeof entry.id === "string",
-      )
-    : [];
+  const items = normalizeWidgetList(raw?.items);
   return {
     ...raw,
     items,
@@ -87,31 +85,43 @@ export function pinnedWidgetsQueryOptions(
   });
 }
 
-export function createPinnedWidget(
+export async function createPinnedWidget(
   client: Pick<TeamHubClient, "api">,
   tenantId: string,
   body: CreatePinnedWidgetRequest,
 ): Promise<PinnedWidget> {
-  return teamHubData(
-    client.api.POST("/v0/tenants/{tenantId}/pinned-widgets", {
-      params: { path: { tenantId } },
-      body,
-    }),
+  const created = normalizeWidget(
+    await teamHubData(
+      client.api.POST("/v0/tenants/{tenantId}/pinned-widgets", {
+        params: { path: { tenantId } },
+        body,
+      }),
+    ),
   );
+  if (!created) {
+    throw new Error("Pinned widget creation returned no payload.");
+  }
+  return created;
 }
 
-export function updatePinnedWidget(
+export async function updatePinnedWidget(
   client: Pick<TeamHubClient, "api">,
   tenantId: string,
   widgetId: string,
   body: UpdatePinnedWidgetRequest,
 ): Promise<PinnedWidget> {
-  return teamHubData(
-    client.api.PATCH("/v0/tenants/{tenantId}/pinned-widgets/{widgetId}", {
-      params: { path: { tenantId, widgetId } },
-      body,
-    }),
+  const updated = normalizeWidget(
+    await teamHubData(
+      client.api.PATCH("/v0/tenants/{tenantId}/pinned-widgets/{widgetId}", {
+        params: { path: { tenantId, widgetId } },
+        body,
+      }),
+    ),
   );
+  if (!updated) {
+    throw new Error("Pinned widget update returned no payload.");
+  }
+  return updated;
 }
 
 export async function deletePinnedWidget(
@@ -179,19 +189,18 @@ export function upsertPinnedWidgetInCache(
   tenantId: string,
   widget: PinnedWidget,
 ): void {
+  const safeWidget = normalizeWidget(widget);
+  if (!safeWidget) return;
   queryClient.setQueryData<PinnedWidgetListResponse>(
     pinnedWidgetsQueryKey(tenantId),
     (current) => {
-      const prevItems = Array.isArray(current?.items)
-        ? current.items.filter(
-            (entry): entry is PinnedWidget =>
-              Boolean(entry) && typeof entry === "object",
-          )
-        : [];
-      const exists = prevItems.some((item) => item.id === widget.id);
+      const prevItems = normalizeWidgetList(current?.items);
+      const exists = prevItems.some((item) => item.id === safeWidget.id);
       const nextItems = exists
-        ? prevItems.map((item) => (item.id === widget.id ? widget : item))
-        : [widget, ...prevItems];
+        ? prevItems.map((item) =>
+            item.id === safeWidget.id ? safeWidget : item,
+          )
+        : [safeWidget, ...prevItems];
       const desktopPinnedCount = nextItems.filter(
         (item) => item.desktop_pinned,
       ).length;
@@ -215,12 +224,7 @@ export function removePinnedWidgetFromCache(
     pinnedWidgetsQueryKey(tenantId),
     (current) => {
       if (!current) return current;
-      const prevItems = Array.isArray(current.items)
-        ? current.items.filter(
-            (entry): entry is PinnedWidget =>
-              Boolean(entry) && typeof entry === "object",
-          )
-        : [];
+      const prevItems = normalizeWidgetList(current.items);
       const nextItems = prevItems.filter((item) => item.id !== widgetId);
       return {
         ...current,

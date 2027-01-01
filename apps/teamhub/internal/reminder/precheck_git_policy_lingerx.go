@@ -98,6 +98,7 @@ var bannedGitLongFlags = []string{
 	"--recurse-submodules",
 	"--submodule",
 	"--ignore-submodules",
+	"--no-ignore-submodules",
 	"--with-tree",
 	"--untracked",
 	"--no-exclude-standard",
@@ -116,6 +117,13 @@ var bannedGitLongFlags = []string{
 	"--remerge-diff",
 	"--diff-merges",
 	"--alternate-refs",
+	"--bisect-vars",
+	"--bisect-all",
+	"--stdin",
+	"--end-of-options",
+	"--reflog",
+	"--walk-reflogs",
+	"--default",
 }
 
 func buildValidatedPrecheckClause(op precheckChainOp, argv []string) (precheckClause, bool) {
@@ -225,9 +233,36 @@ func validateReadOnlyGitArgs(args []string) bool {
 	return ok
 }
 
+func isAllowedExactReadOnlyGitLongFlag(subcommand, flagName string) bool {
+	switch flagName {
+	case "--exclude":
+		// Exact ref-exclusion filter on revision-walking subcommands; all
+		// prefixes of --exclude-from / --exclude-per-directory (including
+		// --exclude-f, --exclude-p, --exclude-, --exc) and ls-files --exclude
+		// remain rejected fail-closed.
+		return subcommand == "log" || subcommand == "rev-list" || subcommand == "shortlog"
+	case "--text":
+		// Exact equivalent of -a on diff/log/show/grep; --textc..--textconv
+		// remain rejected fail-closed.
+		return subcommand == "diff" || subcommand == "log" || subcommand == "show" || subcommand == "grep"
+	case "--ignore-rev":
+		// Commit-OID-only blame filter (never reads a file from disk);
+		// --ignore-revs..--ignore-revs-file remain rejected fail-closed.
+		return subcommand == "blame"
+	default:
+		return false
+	}
+}
+
 func isBannedReadOnlyGitFlag(subcommand, arg string) bool {
 	flagName, _, _ := strings.Cut(arg, "=")
 	if strings.HasPrefix(flagName, "--") {
+		// Exact `--merge` (and `--merge=...`) implicitly loads `.git/MERGE_HEAD`
+		// without a CLI revision argument, bypassing outside-symlink history checks.
+		// Match exact flagName so benign `--merges` and `--merge-base` stay allowed.
+		if flagName == "--merge" {
+			return true
+		}
 		if subcommand == "status" && len(flagName) > 2 {
 			verboseFlag := "--verbose"
 			if strings.HasPrefix(verboseFlag, flagName) {
@@ -241,16 +276,25 @@ func isBannedReadOnlyGitFlag(subcommand, arg string) bool {
 				}
 			}
 		}
+		if subcommand == "describe" && len(flagName) > 2 {
+			for _, banned := range []string{"--dirty", "--broken"} {
+				if strings.HasPrefix(banned, flagName) {
+					return true
+				}
+			}
+		}
 		if (subcommand == "show" || subcommand == "blame") && len(flagName) > 2 {
 			if isBannedGitShowOrBlameLongFlag(subcommand, flagName) {
 				return true
 			}
 		}
-		// Git accepts unique prefixes. The shortest one depends on the
-		// subcommand and Git version, so reject every prefix of a banned name.
-		for _, banned := range bannedGitLongFlags {
-			if strings.HasPrefix(banned, flagName) {
-				return true
+		if !isAllowedExactReadOnlyGitLongFlag(subcommand, flagName) {
+			// Git accepts unique prefixes. The shortest one depends on the
+			// subcommand and Git version, so reject every prefix of a banned name.
+			for _, banned := range bannedGitLongFlags {
+				if strings.HasPrefix(banned, flagName) {
+					return true
+				}
 			}
 		}
 		return false
@@ -264,29 +308,41 @@ func isBannedReadOnlyGitFlag(subcommand, arg string) bool {
 	}
 	switch subcommand {
 	case "status":
-		if hasBundledShortFlag(arg, 'v', "u") {
+		if hasBundledShortFlag(arg, 'v', "u") || hasBundledShortFlag(arg, 'g', "u") {
 			return true
 		}
 	case "grep":
-		if hasBundledShortFlag(arg, 'O', "efABCm") || hasBundledShortFlag(arg, 'f', "eOABCm") {
+		if hasBundledShortFlag(arg, 'O', "efABCm") ||
+			hasBundledShortFlag(arg, 'f', "eOABCm") ||
+			hasBundledShortFlag(arg, 'g', "efABCm") {
 			return true
 		}
-	case "diff", "log", "show", "rev-list", "shortlog":
-		if hasBundledShortFlag(arg, 'O', "SGILCMUln") {
+	case "diff", "log", "show", "rev-list":
+		if hasBundledShortFlag(arg, 'O', "SGILCMUln") ||
+			hasBundledShortFlag(arg, 'g', "SGILCMBUlnO") ||
+			hasBundledShortFlag(arg, '-', "SGILCMBUlnO") {
 			return true
 		}
-		if subcommand == "show" && hasBundledShortFlag(arg, 'g', "SGILCMBUlnO") {
+	case "shortlog":
+		if hasBundledShortFlag(arg, 'O', "SGILCMUln") ||
+			hasBundledShortFlag(arg, 'g', "SGILCMBUlnO") ||
+			hasBundledShortFlag(arg, '-', "SGILCMBUlnOw") {
 			return true
 		}
 	case "blame":
 		if hasBundledShortFlag(arg, 'S', "LCM") ||
 			hasBundledShortFlag(arg, 'C', "LS") ||
 			hasBundledShortFlag(arg, 'M', "LS") ||
-			hasBundledShortFlag(arg, 'g', "LSCM") {
+			hasBundledShortFlag(arg, 'g', "LSCM") ||
+			hasBundledShortFlag(arg, '-', "LSCMGI") {
 			return true
 		}
 	case "ls-files":
-		if hasBundledShortFlag(arg, 'X', "x") {
+		if hasBundledShortFlag(arg, 'X', "x") || hasBundledShortFlag(arg, 'g', "xX") {
+			return true
+		}
+	default:
+		if hasBundledShortFlag(arg, 'g', "") {
 			return true
 		}
 	}
@@ -318,7 +374,7 @@ func isUnsafeGitPathOperand(arg string) bool {
 		return true
 	}
 	normalized := strings.ReplaceAll(trimmed, "\\", "/")
-	if strings.HasPrefix(normalized, "/") || strings.HasPrefix(normalized, "~") {
+	if strings.HasPrefix(normalized, "/") || strings.HasPrefix(normalized, "~") || strings.HasPrefix(normalized, "-") {
 		return true
 	}
 	if len(normalized) >= 2 && normalized[1] == ':' &&
@@ -440,10 +496,12 @@ func applyHardenedGitPrecheckEnv(kept map[string]string) {
 }
 
 // Clean and process filters and file-reading repository configs can execute or
-// disclose outside files even during read-only commands. Verify the target is a
-// real Git repository (--local fails closed outside a repo) and inspect all
-// effective key names and scopes (including -C, includes, and worktreeConfig)
-// before allowing Git to inspect the working tree. Never expose config in Detail.
+// disclose outside files even during read-only commands. Pre-scan repo-local
+// config files with --no-includes before repo discovery so include.path /
+// includeIf.*.path pointing to a FIFO fails closed immediately without hanging,
+// then verify the target is a real Git repository (--local fails closed outside
+// a repo) and inspect all effective key names and scopes with --no-includes.
+// Never expose config in Detail.
 func gitPrecheckFiltersSafe(ctx, parent context.Context, executable string, args, env []string, dir string) bool {
 	if parent != nil && parent.Err() != nil {
 		return false
@@ -452,14 +510,17 @@ func gitPrecheckFiltersSafe(ctx, parent context.Context, executable string, args
 	if idx < 0 {
 		return false
 	}
-	localProbe := append(slices.Clone(args[:idx]), "config", "--local", "--null", "--list", "--name-only")
+	if !verifyConfinedGitLocalConfigFilesNoIncludes(ctx, executable, args[:idx], env, dir, isSafeGitPrecheckConfigEntry) {
+		return false
+	}
+	localProbe := append(slices.Clone(args[:idx]), "config", "--local", "--no-includes", "--null", "--list", "--name-only")
 	localCmd := buildDirectPrecheckCommand(executable, hardenGitPrecheckBaseArgs(localProbe))
 	localCmd.Dir, localCmd.Env = dir, env
 	if !runGitLocalConfigRepoCheck(ctx, localCmd) {
 		return false
 	}
 
-	probe := append(slices.Clone(args[:idx]), "config", "--show-scope", "--includes", "--null", "--list", "--name-only")
+	probe := append(slices.Clone(args[:idx]), "config", "--show-scope", "--no-includes", "--null", "--list", "--name-only")
 	cmd := buildDirectPrecheckCommand(executable, hardenGitPrecheckBaseArgs(probe))
 	cmd.Dir, cmd.Env = dir, env
 	return streamInspectGitConfigScopeKeys(ctx, cmd)

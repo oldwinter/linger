@@ -48,6 +48,7 @@ import {
 import { requireRoomRouteParam } from "@/features/rooms/room-route-params";
 import { teamHubData, teamHubDone } from "@/features/teamhub/teamhub-api";
 import { TeamHubError } from "@/features/teamhub/teamhub-error";
+import { teamHubErrorMessages } from "@/features/teamhub/teamhub-error.messages";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type { TeamHubAccountProfile } from "@/features/teamhub/teamhub-types";
 import { commonMessages } from "@/i18n/common.messages";
@@ -58,6 +59,7 @@ import { useInterfaceMode } from "../rooms/interface-mode/workspace-context";
 import { modeMessages } from "@/features/rooms/interface-mode/mode.messages";
 import { useT, useTranslation } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
+import { formatSafeUiError } from "@/lib/safe-error-detail";
 
 import {
   AccountProfileHero,
@@ -270,8 +272,14 @@ export function AccountSettingsPage() {
   // The shell already read the identity, so this names the Account for its
   // browser-local settings without another request.
   const identity = useQuery(teamHubIdentityQueryOptions(client)).data;
-  const accountId = identity?.account.id;
+  const accountId = identity?.account?.id;
   const accountQuery = useQuery(accountProfileQueryOptions(client, tenantId));
+  const accountProfile =
+    accountQuery.data &&
+    typeof accountQuery.data === "object" &&
+    !Array.isArray(accountQuery.data)
+      ? accountQuery.data
+      : null;
   const workspaceState = useDesktopLocalWorkspaceState();
   const hideCredentials = workspaceState !== "remote";
   const [changeAccountOpen, setChangeAccountOpen] = useState(false);
@@ -298,7 +306,10 @@ export function AccountSettingsPage() {
       ) : accountQuery.error ? (
         <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-(--app-status-danger-border) bg-(--app-status-danger-surface) p-4 text-sm text-(--app-status-danger-text)">
           <p className="min-w-0 flex-1 [overflow-wrap:anywhere]" role="alert">
-            {accountQuery.error.message}
+            {formatSafeUiError(
+              accountQuery.error,
+              t(teamHubErrorMessages.unavailable),
+            )}
           </p>
           <Button
             loading={accountQuery.isFetching}
@@ -312,7 +323,7 @@ export function AccountSettingsPage() {
         </div>
       ) : (
         <AccountProfileHero
-          account={accountQuery.data}
+          account={accountProfile}
           client={client}
           hideCredentials={hideCredentials}
           onChangeAccountClick={() => {
@@ -358,7 +369,7 @@ export function AccountSettingsPage() {
       ) : null}
 
       <BrowserPreferencesSettings actors={identity?.actors} />
-      {!hideCredentials && changeAccountOpen && accountQuery.data ? (
+      {!hideCredentials && changeAccountOpen && accountProfile ? (
         <ChangeAccountDialog
           changeEmail={({ currentPassword, newEmail }) =>
             teamHubData(
@@ -370,8 +381,10 @@ export function AccountSettingsPage() {
               }),
             )
           }
-          currentEmail={accountQuery.data.email}
-          isDefaultEmail={isDefaultLoginEmail(accountQuery.data.email)}
+          currentEmail={
+            typeof accountProfile.email === "string" ? accountProfile.email : ""
+          }
+          isDefaultEmail={isDefaultLoginEmail(accountProfile.email)}
           onChanged={(email) => {
             queryClient.setQueryData<TeamHubAccountProfile>(
               accountProfileQueryKey(tenantId),

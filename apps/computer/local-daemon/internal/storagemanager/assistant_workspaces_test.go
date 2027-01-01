@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -1906,18 +1907,18 @@ func TestValidateAssistantWorkspacePathAllowsSandboxHomeInVarFoldersAndTmp(t *te
 	macOpts := WorkspacePathValidationOptions{
 		Platform:             "darwin",
 		HomeDir:              macSandboxHome,
-		ProtectedPaths:       []string{filepath.Join(macSandboxHome, "state"), filepath.Join(macSandboxHome, "computer.json")},
+		ProtectedPaths:       []string{path.Join(macSandboxHome, "state"), path.Join(macSandboxHome, "computer.json")},
 		SkipFilesystemChecks: true,
 	}
-	if err := ValidateAssistantWorkspacePath(filepath.Join(macSandboxHome, "LingerX", "Assistants", "agent-1"), macOpts); err != nil {
+	if err := ValidateAssistantWorkspacePath(path.Join(macSandboxHome, "LingerX", "Assistants", "agent-1"), macOpts); err != nil {
 		t.Fatalf("expected sandbox HOME default assistant folder on macOS to be allowed: %v", err)
 	}
 	for _, blocked := range []string{
 		macSandboxHome,
-		filepath.Join(macSandboxHome, "state"),
-		filepath.Join(macSandboxHome, "state", "context-views"),
-		filepath.Join(macSandboxHome, "computer.json"),
-		filepath.Join(macSandboxHome, ".ssh"),
+		path.Join(macSandboxHome, "state"),
+		path.Join(macSandboxHome, "state", "context-views"),
+		path.Join(macSandboxHome, "computer.json"),
+		path.Join(macSandboxHome, ".ssh"),
 		"/System/Library",
 		"/etc",
 		"/var/db",
@@ -1932,17 +1933,17 @@ func TestValidateAssistantWorkspacePathAllowsSandboxHomeInVarFoldersAndTmp(t *te
 	linuxOpts := WorkspacePathValidationOptions{
 		Platform:             "linux",
 		HomeDir:              linuxSandboxHome,
-		ProtectedPaths:       []string{filepath.Join(linuxSandboxHome, "state"), filepath.Join(linuxSandboxHome, "computer.json")},
+		ProtectedPaths:       []string{path.Join(linuxSandboxHome, "state"), path.Join(linuxSandboxHome, "computer.json")},
 		SkipFilesystemChecks: true,
 	}
-	if err := ValidateAssistantWorkspacePath(filepath.Join(linuxSandboxHome, "LingerX", "Assistants", "agent-1"), linuxOpts); err != nil {
+	if err := ValidateAssistantWorkspacePath(path.Join(linuxSandboxHome, "LingerX", "Assistants", "agent-1"), linuxOpts); err != nil {
 		t.Fatalf("expected sandbox HOME default assistant folder on Linux to be allowed: %v", err)
 	}
 	for _, blocked := range []string{
 		linuxSandboxHome,
-		filepath.Join(linuxSandboxHome, "state"),
-		filepath.Join(linuxSandboxHome, "computer.json"),
-		filepath.Join(linuxSandboxHome, ".ssh"),
+		path.Join(linuxSandboxHome, "state"),
+		path.Join(linuxSandboxHome, "computer.json"),
+		path.Join(linuxSandboxHome, ".ssh"),
 		"/etc",
 		"/usr",
 		"/var/lib",
@@ -1984,7 +1985,7 @@ func TestValidateAssistantWorkspacePathPosixMatrixMatchesDesktop(t *testing.T) {
 				t.Fatalf("platform=%s expected %q to be blocked", platform, bad)
 			}
 		}
-		if err := ValidateAssistantWorkspacePath(filepath.Join(home, "LingerX", "Assistants", "Agent1"), opts); err != nil {
+		if err := ValidateAssistantWorkspacePath(path.Join(home, "LingerX", "Assistants", "Agent1"), opts); err != nil {
 			t.Fatalf("platform=%s expected valid assistant folder to pass: %v", platform, err)
 		}
 	}

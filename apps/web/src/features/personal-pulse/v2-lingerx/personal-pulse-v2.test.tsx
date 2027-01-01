@@ -4990,6 +4990,7 @@ describe("Personal Pulse v2 R4 closure regressions (3 P1 + 6 P2 + 2 P3 under Str
     const tenantId = runtime.seed.tenant.id;
     let currentAccount: "acc-a" | "acc-b" = "acc-a";
     let ideaGets = 0;
+    const goalGetAccounts: string[] = [];
     const delegatedPayloads: Array<{ roomId: string; text: string }> = [];
 
     runtime.server.on(
@@ -5012,23 +5013,26 @@ describe("Personal Pulse v2 R4 closure regressions (3 P1 + 6 P2 + 2 P3 under Str
     runtime.server.on(
       "GET",
       "/v0/tenants/{tenantId}/personal-pulse/goals",
-      (): PersonalGoalListResponse => ({
-        items: [
-          makeGoal(tenantId, {
-            contract_locked: false,
-            id: `goal_${currentAccount}`,
-            title: `Private Goal ${currentAccount}`,
-          }),
-        ],
-        recommendations: [],
-        summary: {
-          achieved: 0,
-          active: 1,
-          locked_contracts: 0,
-          total_checkpoints: 1,
-          verified_checkpoints: 0,
-        },
-      }),
+      (): PersonalGoalListResponse => {
+        goalGetAccounts.push(currentAccount);
+        return {
+          items: [
+            makeGoal(tenantId, {
+              contract_locked: false,
+              id: `goal_${currentAccount}`,
+              title: `Private Goal ${currentAccount}`,
+            }),
+          ],
+          recommendations: [],
+          summary: {
+            achieved: 0,
+            active: 1,
+            locked_contracts: 0,
+            total_checkpoints: 1,
+            verified_checkpoints: 0,
+          },
+        };
+      },
     );
     runtime.server.on("GET", "/v0/tenants/{tenantId}/another-me", () => ({
       room_id: `room_${currentAccount}`,
@@ -5077,7 +5081,7 @@ describe("Personal Pulse v2 R4 closure regressions (3 P1 + 6 P2 + 2 P3 under Str
     expect(delegatedPayloads).toEqual([]);
     ideasView.unmount();
 
-    // 2. GoalsPage cold unowned read -> hydrating Account B within 15s discards A's Goal & open editor!
+    // 2. GoalsPage on cold QueryClient: 0 unowned GETs, 0 private UI, Brief editor inaccessible until Account B hydrates
     currentAccount = "acc-a";
     const coldGoalsQc = new QueryClient({
       defaultOptions: {
@@ -5098,12 +5102,12 @@ describe("Personal Pulse v2 R4 closure regressions (3 P1 + 6 P2 + 2 P3 under Str
         </QueryClientProvider>
       </StrictMode>,
     );
-    expect(
-      (await screen.findAllByRole("heading", { name: "Private Goal acc-a" }))
-        .length,
-    ).toBeGreaterThan(0);
-    fireEvent.click(screen.getByRole("button", { name: "Edit brief" }));
-    expect(screen.getByDisplayValue("Private Goal acc-a")).toBeVisible();
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(goalGetAccounts).toEqual([]);
+    expect(screen.queryByText("Private Goal acc-a")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Edit brief" })).toBeNull();
 
     currentAccount = "acc-b";
     act(() => {
@@ -5113,8 +5117,11 @@ describe("Personal Pulse v2 R4 closure regressions (3 P1 + 6 P2 + 2 P3 under Str
       (await screen.findAllByRole("heading", { name: "Private Goal acc-b" }))
         .length,
     ).toBeGreaterThan(0);
-    expect(screen.queryByDisplayValue("Private Goal acc-a")).toBeNull();
+    expect(goalGetAccounts.length).toBeGreaterThan(0);
+    expect(goalGetAccounts.every((acc) => acc === "acc-b")).toBe(true);
     expect(screen.queryByText("Private Goal acc-a")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Edit brief" }));
+    expect(screen.getByDisplayValue("Private Goal acc-b")).toBeVisible();
     goalsView.unmount();
   });
 
@@ -5281,7 +5288,7 @@ describe("Personal Pulse v2 R4 closure regressions (3 P1 + 6 P2 + 2 P3 under Str
 
     // Quick-create unrelated Goal B while Goal A's spawn is in flight!
     const quickInput = screen.getByPlaceholderText(
-      /What goal do you want to move forward next/i,
+      "What goal do you want to focus on?",
     );
     fireEvent.change(quickInput, { target: { value: "Goal B Quick" } });
     fireEvent.submit(quickInput.closest("form")!);

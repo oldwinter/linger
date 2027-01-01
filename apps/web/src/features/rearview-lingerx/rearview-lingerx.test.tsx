@@ -172,6 +172,68 @@ afterEach(() => {
 });
 
 describe("RearviewLedgerCard", () => {
+  it("keeps valid and partial receipts in the card and drawer across corrupt records", async () => {
+    const client = createMockClient({
+      entries: async () =>
+        [
+          null,
+          { i: "rv_1", c: undefined },
+          { i: "rv_2", c: {}, m: {}, t: {}, x: { roomId: {} } },
+          { i: 3 },
+          SAMPLE_ENTRIES[0],
+        ] as unknown as RearviewEntry[],
+    });
+    render(
+      <MemoryRouter>
+        <RearviewLedgerCard client={client} tenantId="t1" />
+      </MemoryRouter>,
+    );
+    for (const prefix of ["rearview-row", "rearview-drawer-row"]) {
+      if (prefix === "rearview-drawer-row") {
+        fireEvent.click(screen.getByTestId("rearview-open-drawer-button"));
+      }
+      expect(
+        await screen.findByTestId(`${prefix}-rv_err12345`),
+      ).toHaveTextContent("Read file");
+      expect(screen.getByTestId(`${prefix}-rv_1`)).toHaveTextContent("?");
+      expect(screen.getByTestId(`${prefix}-rv_2`)).toHaveTextContent("?");
+      expect(screen.queryByTestId(`${prefix}-3`)).toBeNull();
+    }
+    expect(screen.queryByTestId("rearview-jump-rv_2")).toBeNull();
+  });
+
+  it("advances the drawer by raw rows even when a page contains corrupt records", async () => {
+    const rows = [
+      null,
+      SAMPLE_ENTRIES[0],
+      null,
+      SAMPLE_ENTRIES[1],
+      SAMPLE_ENTRIES[2],
+    ];
+    const client = createMockClient({
+      entries: async ({ offset = 0, limit = 3 } = {}) =>
+        rows.slice(offset, offset + limit) as RearviewEntry[],
+    });
+    render(
+      <RearviewEntriesDrawer
+        client={client}
+        onAskInChat={vi.fn()}
+        onClose={vi.fn()}
+        onFreeze={vi.fn()}
+        pageSize={2}
+      />,
+    );
+    fireEvent.click(await screen.findByTestId("rearview-drawer-load-more"));
+    expect(
+      await screen.findByTestId("rearview-drawer-row-rv_unk67890"),
+    ).toBeVisible();
+    fireEvent.click(screen.getByTestId("rearview-drawer-load-more"));
+    expect(
+      await screen.findByTestId("rearview-drawer-row-rv_ok111111"),
+    ).toBeVisible();
+    expect(screen.queryByTestId("rearview-drawer-load-more")).toBeNull();
+  });
+
   it("renders metrics, Everyday human labels with raw tooltip, milestone dot, and public-only snapshot modal", async () => {
     const client = createMockClient();
     render(

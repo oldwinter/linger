@@ -724,16 +724,26 @@ operations:
     path: /v0/documents/batch-trash
     operation_id: batchTrashDocuments
     domain: docs
-    status: exempt
-    exemption_reason: ui_workflow_only
-    notes: Human library folder organization, history UI, or document editor workflow plumbing.
+    status: mapped
+    tier: B
+    mapped_cli:
+      - docs
+      - trash
+      - move
+    server_action: library_trash_move
+    notes: AnotherMe-only Tenant-pinned soft-trash via POST /api/agent/v1/library/trash/move with --dry-run, --expected-version, and shared transactional idempotency.
   - method: DELETE
     path: /v0/documents/{documentId}
     operation_id: trashDocument
     domain: docs
-    status: exempt
-    exemption_reason: ui_workflow_only
-    notes: Human library folder organization, history UI, or document editor workflow plumbing.
+    status: mapped
+    tier: B
+    mapped_cli:
+      - docs
+      - trash
+      - move
+    server_action: library_trash_move
+    notes: AnotherMe-only Tenant-pinned soft-trash via POST /api/agent/v1/library/trash/move (single or batch 1..200 document IDs).
   - method: GET
     path: /v0/documents/{documentId}
     operation_id: getDocument
@@ -887,9 +897,14 @@ operations:
     path: /v0/documents/{documentId}/restore
     operation_id: restoreDocument
     domain: docs
-    status: exempt
-    exemption_reason: ui_workflow_only
-    notes: Human library folder organization, history UI, or document editor workflow plumbing.
+    status: mapped
+    tier: B
+    mapped_cli:
+      - docs
+      - trash
+      - restore
+    server_action: library_trash_restore
+    notes: AnotherMe-only Tenant-pinned restore from Library Trash via POST /api/agent/v1/library/trash/restore with --dry-run and optimistic concurrency.
   - method: POST
     path: /v0/documents/{documentId}/room-bindings/{roomId}/remove
     operation_id: removeDocumentFromRoom
@@ -1084,9 +1099,13 @@ operations:
     path: /v0/library/documents/search
     operation_id: searchLibraryDocuments
     domain: docs
-    status: exempt
-    exemption_reason: ui_workflow_only
-    notes: Human library folder organization, history UI, or document editor workflow plumbing.
+    status: mapped
+    tier: A
+    mapped_cli:
+      - docs
+      - search
+    server_action: library_docs_search
+    notes: AnotherMe-only Tenant-pinned full-text search via GET /api/agent/v1/library/documents/search with Cache-Control no-store and sanitized snippets.
   - method: POST
     path: /v0/local-arena/debates
     operation_id: runLocalArenaDebate
@@ -3653,65 +3672,110 @@ operations:
     path: /v0/tenants/{tenantId}/me/meetings/preferences
     operation_id: getMeetingWorkspacePreferences
     domain: personal-wiki
-    status: exempt
-    exemption_reason: ui_workflow_only
-    notes: Human Meeting Workspace preferences UI endpoint.
+    status: mapped
+    tier: A
+    mapped_cli:
+      - meetings
+      - preferences
+      - get
+    server_action: meetings_preferences_get
+    notes: Reads the bound Human owner's Meeting Workspace preferences (auto-summarize, default template/length, Auto format, and self speaker profile) with state_version.
   - method: PUT
     path: /v0/tenants/{tenantId}/me/meetings/preferences
     operation_id: updateMeetingWorkspacePreferences
     domain: personal-wiki
-    status: exempt
-    exemption_reason: ui_workflow_only
-    notes: Human Meeting Workspace preferences UI endpoint.
+    status: mapped
+    tier: B
+    mapped_cli:
+      - meetings
+      - preferences
+      - set
+    server_action: meetings_preferences_set
+    notes: Updates the bound Human owner's Meeting Workspace preferences with --dry-run, --expected-version TOCTOU checks, and --operation-id idempotency.
   - method: GET
     path: /v0/tenants/{tenantId}/me/meetings/templates
     operation_id: listMeetingSummaryTemplates
     domain: personal-wiki
-    status: exempt
-    exemption_reason: ui_workflow_only
-    notes: Human Meeting Workspace summary templates UI endpoint.
+    status: mapped
+    tier: A
+    mapped_cli:
+      - meetings
+      - templates
+      - list
+    server_action: meetings_templates_list
+    notes: Lists built-in bilingual summary templates, custom owner templates, and recurring calendar series defaults with deterministic state_version tokens.
   - method: POST
     path: /v0/tenants/{tenantId}/me/meetings/templates
     operation_id: createMeetingSummaryTemplate
     domain: personal-wiki
-    status: exempt
-    exemption_reason: ui_workflow_only
-    notes: Human Meeting Workspace custom summary template creation UI endpoint.
+    status: mapped
+    tier: B
+    mapped_cli:
+      - meetings
+      - templates
+      - create
+    server_action: meetings_templates_create
+    notes: Creates an owner-scoped custom meeting summary template with allowlisted variable validation, --dry-run, --expected-version, and --operation-id.
   - method: PATCH
     path: /v0/tenants/{tenantId}/me/meetings/templates/{templateId}
     operation_id: updateMeetingSummaryTemplate
     domain: personal-wiki
-    status: exempt
-    exemption_reason: ui_workflow_only
-    notes: Human Meeting Workspace custom summary template update UI endpoint.
+    status: mapped
+    tier: B
+    mapped_cli:
+      - meetings
+      - templates
+      - update
+    server_action: meetings_templates_update
+    notes: Updates an owner-scoped custom meeting summary template (built-in templates immutable) with --dry-run, --expected-version, and --operation-id.
   - method: DELETE
     path: /v0/tenants/{tenantId}/me/meetings/templates/{templateId}
     operation_id: deleteMeetingSummaryTemplate
     domain: personal-wiki
-    status: exempt
-    exemption_reason: ui_workflow_only
-    notes: Human Meeting Workspace custom summary template deletion UI endpoint.
+    status: mapped
+    tier: C
+    mapped_cli:
+      - meetings
+      - templates
+      - delete
+    server_action: meetings_templates_delete
+    notes: Requests Sponsor cli_action_confirmation (meetings.templates.delete, exit code 6) to permanently delete a custom summary template with TOCTOU verification and cascading reference cleanup.
   - method: PUT
     path: /v0/tenants/{tenantId}/me/meetings/templates/{templateId}/favorite
     operation_id: setMeetingSummaryTemplateFavorite
     domain: personal-wiki
-    status: exempt
-    exemption_reason: ui_workflow_only
-    notes: Human Meeting Workspace template pin/favorite UI endpoint.
+    status: mapped
+    tier: B
+    mapped_cli:
+      - meetings
+      - templates
+      - favorite
+    server_action: meetings_templates_favorite
+    notes: Pins or unpins a built-in or custom meeting summary template as favorite with --dry-run, --expected-version, and --operation-id.
   - method: PUT
     path: /v0/tenants/{tenantId}/me/meetings/series-defaults/{calendarSeriesId}
     operation_id: putMeetingSeriesTemplateDefault
     domain: personal-wiki
-    status: exempt
-    exemption_reason: ui_workflow_only
-    notes: Human Meeting Workspace recurring calendar series default template UI endpoint.
+    status: mapped
+    tier: B
+    mapped_cli:
+      - meetings
+      - series-defaults
+      - set
+    server_action: meetings_series_defaults_set
+    notes: Sets the default summary template and optional length mode for a recurring calendar series with --dry-run, --expected-version, and --operation-id.
   - method: DELETE
     path: /v0/tenants/{tenantId}/me/meetings/series-defaults/{calendarSeriesId}
     operation_id: deleteMeetingSeriesTemplateDefault
     domain: personal-wiki
-    status: exempt
-    exemption_reason: ui_workflow_only
-    notes: Human Meeting Workspace recurring calendar series default template UI endpoint.
+    status: mapped
+    tier: B
+    mapped_cli:
+      - meetings
+      - series-defaults
+      - delete
+    server_action: meetings_series_defaults_delete
+    notes: Removes a recurring calendar series default summary template override with --dry-run, --expected-version, and --operation-id.
   - method: DELETE
     path: /v0/tenants/{tenantId}/me/meetings/{captureSessionId}
     operation_id: hideMeeting
@@ -3916,23 +3980,37 @@ operations:
     path: /v0/tenants/{tenantId}/library/trash
     operation_id: listLibraryTrashDocuments
     domain: docs
-    status: exempt
-    exemption_reason: ui_workflow_only
-    notes: Human library folder organization, history UI, or document editor workflow plumbing.
+    status: mapped
+    tier: A
+    mapped_cli:
+      - docs
+      - trash
+      - list
+    server_action: library_trash_list
+    notes: AnotherMe-only Tenant-pinned Library Trash listing via GET /api/agent/v1/library/trash with snapshot_token and reclaimable bytes.
   - method: POST
     path: /v0/tenants/{tenantId}/library/trash/purge
     operation_id: purgeLibraryTrashDocuments
     domain: docs
-    status: exempt
-    exemption_reason: ui_workflow_only
-    notes: Human library folder organization, history UI, or document editor workflow plumbing.
+    status: mapped
+    tier: C
+    mapped_cli:
+      - docs
+      - trash
+      - purge
+    server_action: library_trash_purge
+    notes: AnotherMe-only irreversible Trash purge gated by critical Sponsor cli_action_confirmation card (docs.trash.purge) with anti-TOCTOU snapshot/timestamp binding.
   - method: GET
     path: /v0/tenants/{tenantId}/storage/summary
     operation_id: getTenantStorageSummary
     domain: docs
-    status: exempt
-    exemption_reason: ui_workflow_only
-    notes: Human Storage Manager UI breakdown of accessible Library documents, Trash reclaimable footprint, and helper attribution.
+    status: mapped
+    tier: A
+    mapped_cli:
+      - docs
+      - storage
+    server_action: library_storage_summary
+    notes: AnotherMe-only Tenant-pinned storage summary via GET /api/agent/v1/library/storage/summary with IncludeDatabaseSize hardcoded false.
   - method: GET
     path: /v0/tenants/{tenantId}/me/shared-document-tree
     operation_id: getMySharedDocumentTree

@@ -91,13 +91,26 @@ func TestResolveCompletedIdleTasksMigration(t *testing.T) {
 				now(), now(), 0,
 				$6, $7
 			);
+		`, s.id, s.number, s.state, s.execStatus, reasonArg, waitReasonArg, wakeSourceArg); err != nil {
+			t.Fatalf("seed %s: %v", s.id, err)
+		}
+		if _, err := tx.Exec(ctx, `
 			INSERT INTO task_execution_generations(
 				task_id, tenant_id, generation, result_agent_actor_id, spec, spec_hash
 			) VALUES (
 				$1, 'tenant_document_a', 1, 'actor_agent_a', '{}'::jsonb, decode(repeat('ab', 32), 'hex')
 			);
-		`, s.id, s.number, s.state, s.execStatus, reasonArg, waitReasonArg, wakeSourceArg); err != nil {
-			t.Fatalf("seed %s: %v", s.id, err)
+		`, s.id); err != nil {
+			t.Fatalf("seed %s generation: %v", s.id, err)
+		}
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO task_execution_participants(
+				task_id, tenant_id, generation, actor_id, agent_management_id, execution_context_ref
+			) VALUES (
+				$1, 'tenant_document_a', 1, 'actor_agent_a', 'agent_document_a', '{}'::jsonb
+			);
+		`, s.id); err != nil {
+			t.Fatalf("seed %s participant: %v", s.id, err)
 		}
 	}
 

@@ -3,7 +3,6 @@ import {
   LaptopIcon,
   RefreshIcon,
 } from "@hugeicons/core-free-icons";
-import { errorMessage } from "@linger/service-kit";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useRef } from "react";
 
@@ -287,9 +286,7 @@ export function ComputeMeshSection({
           </p>
         ) : meshQuery.isError ? (
           <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-4">
-            <FormFeedback tone="danger">
-              {errorMessage(meshQuery.error) || t(m.loadError)}
-            </FormFeedback>
+            <FormFeedback tone="danger">{t(m.loadError)}</FormFeedback>
             <Button
               onClick={() => void meshQuery.refetch()}
               size="compact"
@@ -435,9 +432,7 @@ export function ComputeMeshSection({
 
             {gameModeMutation.isError ? (
               <div className="px-4 py-2.5">
-                <FormFeedback tone="danger">
-                  {errorMessage(gameModeMutation.error) || t(m.updateError)}
-                </FormFeedback>
+                <FormFeedback tone="danger">{t(m.updateError)}</FormFeedback>
               </div>
             ) : null}
 

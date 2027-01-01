@@ -61,7 +61,11 @@ import { eventsCommandDefinitions } from "./events-commands.js";
 import { compositeViewCommandDefinitions } from "./composite-view-commands.js";
 import { skillsCommandDefinitions } from "./skills-commands.js";
 import { galleryCommandDefinitions } from "./gallery-commands.js";
+import { libraryCommandDefinitions } from "./library-commands.js";
 import { meetingWorkspaceCommandDefinitions } from "./meeting-workspace-commands.js";
+import { meetingPreferencesCommandDefinitions } from "./meeting-preferences-commands.js";
+import { meetingTemplateCommandDefinitions } from "./meeting-template-commands.js";
+import { meetingTemplateActionCommandDefinitions } from "./meeting-template-actions-commands.js";
 import { publicBusinessSchemas } from "./business-schemas.js";
 import { CliError } from "./errors.js";
 import {
@@ -124,7 +128,11 @@ export const commandDefinitions: readonly CommandDefinition[] = [
   ...compositeViewCommandDefinitions,
   ...skillsCommandDefinitions,
   ...galleryCommandDefinitions,
+  ...libraryCommandDefinitions,
   ...meetingWorkspaceCommandDefinitions,
+  ...meetingPreferencesCommandDefinitions,
+  ...meetingTemplateCommandDefinitions,
+  ...meetingTemplateActionCommandDefinitions,
 ];
 export interface DomainCommand {
   readonly route: "commands" | "schema" | "help";

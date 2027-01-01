@@ -1,0 +1,338 @@
+preferences:
+  get:
+    tags: [Agent Business API]
+    operationId: getAgentMeetingPreferences
+    summary: Read the bound Human owner's Meeting Workspace preferences.
+    security: [{ agentBearer: [] }]
+    x-deadline-ms: 10000
+    responses:
+      "200":
+        description: Current owner-scoped Meeting Workspace preferences and state version.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-meeting-templates.yaml#/components/schemas/AgentMeetingWorkspacePreferences"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+  put:
+    tags: [Agent Business API]
+    operationId: updateAgentMeetingPreferences
+    summary: Update the bound Human owner's Meeting Workspace preferences with optimistic-concurrency and dry-run support.
+    security: [{ agentBearer: [] }]
+    x-deadline-ms: 10000
+    x-max-request-body-bytes: 65536
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/agent-meeting-templates.yaml#/components/schemas/AgentMeetingWorkspacePreferencesUpdateRequest"
+    responses:
+      "200":
+        description: Updated Meeting Workspace preferences or canonical dry-run plan when dry_run is true.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-meeting-templates.yaml#/components/schemas/AgentMeetingWorkspacePreferencesUpdateResponse"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Conflict"
+      "413":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/PayloadTooLarge"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+
+templates:
+  get:
+    tags: [Agent Business API]
+    operationId: listAgentMeetingTemplates
+    summary: List the 6 bilingual built-in summary templates, owner custom templates, and recurring series defaults.
+    security: [{ agentBearer: [] }]
+    x-deadline-ms: 10000
+    responses:
+      "200":
+        description: Owner-scoped meeting summary templates and recurring calendar series defaults.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-meeting-templates.yaml#/components/schemas/AgentMeetingSummaryTemplateListResponse"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+  post:
+    tags: [Agent Business API]
+    operationId: createAgentMeetingTemplate
+    summary: Create an owner-scoped custom meeting summary template with variable allowlist and dry-run support.
+    security: [{ agentBearer: [] }]
+    x-deadline-ms: 10000
+    x-max-request-body-bytes: 65536
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/agent-meeting-templates.yaml#/components/schemas/AgentMeetingSummaryTemplateCreateRequest"
+    responses:
+      "200":
+        description: Canonical dry-run plan when dry_run is true.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-dry-run.yaml#/components/schemas/AgentDryRunPlan"
+      "201":
+        description: Created owner-scoped custom meeting summary template.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-meeting-templates.yaml#/components/schemas/AgentMeetingSummaryTemplate"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "409":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Conflict"
+      "413":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/PayloadTooLarge"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+
+templateById:
+  parameters:
+    - name: templateId
+      in: path
+      required: true
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 128
+        pattern: ^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$
+  patch:
+    tags: [Agent Business API]
+    operationId: updateAgentMeetingTemplate
+    summary: Update an owner-scoped custom summary template (built-in templates are immutable and return 403).
+    security: [{ agentBearer: [] }]
+    x-deadline-ms: 10000
+    x-max-request-body-bytes: 65536
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/agent-meeting-templates.yaml#/components/schemas/AgentMeetingSummaryTemplateUpdateRequest"
+    responses:
+      "200":
+        description: Updated custom summary template or canonical dry-run plan when dry_run is true.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-meeting-templates.yaml#/components/schemas/AgentMeetingSummaryTemplateUpdateResponse"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Conflict"
+      "413":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/PayloadTooLarge"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+  delete:
+    tags: [Agent Business API]
+    operationId: deleteAgentMeetingTemplate
+    summary: Request Sponsor confirmation to permanently delete an owner-scoped custom summary template (Tier C).
+    security: [{ agentBearer: [] }]
+    x-deadline-ms: 10000
+    x-max-request-body-bytes: 32768
+    requestBody:
+      required: false
+      content:
+        application/json:
+          schema:
+            $ref: "../components/agent-meeting-templates.yaml#/components/schemas/AgentMeetingSummaryTemplateDeleteRequest"
+    responses:
+      "200":
+        description: Pending Sponsor confirmation receipt or canonical dry-run plan when dry_run is true.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-meeting-templates.yaml#/components/schemas/AgentMeetingSummaryTemplateDeleteResponse"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Conflict"
+      "413":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/PayloadTooLarge"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+
+templateFavorite:
+  parameters:
+    - name: templateId
+      in: path
+      required: true
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 128
+        pattern: ^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$
+  put:
+    tags: [Agent Business API]
+    operationId: setAgentMeetingTemplateFavorite
+    summary: Pin or unpin any built-in or owner-scoped custom summary template as a favorite.
+    security: [{ agentBearer: [] }]
+    x-deadline-ms: 10000
+    x-max-request-body-bytes: 16384
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/agent-meeting-templates.yaml#/components/schemas/AgentMeetingSummaryTemplateFavoriteRequest"
+    responses:
+      "200":
+        description: Updated template favorite state or canonical dry-run plan when dry_run is true.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-meeting-templates.yaml#/components/schemas/AgentMeetingSummaryTemplateFavoriteResponse"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Conflict"
+      "413":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/PayloadTooLarge"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+
+seriesDefault:
+  parameters:
+    - name: calendarSeriesId
+      in: path
+      required: true
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 256
+        pattern: ^[A-Za-z0-9][A-Za-z0-9._:@+=-]{0,255}$
+  put:
+    tags: [Agent Business API]
+    operationId: setAgentMeetingSeriesDefault
+    summary: Set the default summary template and length mode for a recurring calendar series.
+    security: [{ agentBearer: [] }]
+    x-deadline-ms: 10000
+    x-max-request-body-bytes: 16384
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/agent-meeting-templates.yaml#/components/schemas/AgentMeetingSeriesDefaultSetRequest"
+    responses:
+      "200":
+        description: Saved recurring series default or canonical dry-run plan when dry_run is true.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-meeting-templates.yaml#/components/schemas/AgentMeetingSeriesDefaultSetResponse"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Conflict"
+      "413":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/PayloadTooLarge"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+  delete:
+    tags: [Agent Business API]
+    operationId: deleteAgentMeetingSeriesDefault
+    summary: Remove the default summary template override for a recurring calendar series.
+    security: [{ agentBearer: [] }]
+    x-deadline-ms: 10000
+    x-max-request-body-bytes: 16384
+    requestBody:
+      required: false
+      content:
+        application/json:
+          schema:
+            $ref: "../components/agent-meeting-templates.yaml#/components/schemas/AgentMeetingSeriesDefaultDeleteRequest"
+    responses:
+      "200":
+        description: Series default removal result or canonical dry-run plan when dry_run is true.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-meeting-templates.yaml#/components/schemas/AgentMeetingSeriesDefaultDeleteResponse"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Conflict"
+      "413":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/PayloadTooLarge"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"

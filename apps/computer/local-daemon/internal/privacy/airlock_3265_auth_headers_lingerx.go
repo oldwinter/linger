@@ -18,6 +18,9 @@ func classifySingleAuthHeaderValue(lowerName, trimmed string) (benign bool, forc
 	if lowerName == "authorization" {
 		scheme, rest, ok := strings.Cut(trimmed, " ")
 		if !ok || !equalFoldASCII(strings.TrimSpace(scheme), "bearer") {
+			if authHeaderInspectNonStandardValue3338(lowerName, trimmed) {
+				return false, true
+			}
 			return false, false
 		}
 		tok = strings.TrimSpace(rest)
@@ -26,75 +29,13 @@ func classifySingleAuthHeaderValue(lowerName, trimmed string) (benign bool, forc
 		}
 	}
 	if len(tok) > 512 || strings.ContainsAny(tok, " \t\r\n,;") {
-		return false, false
-	}
-	if containsDataSchemeASCII(tok) || needsInvisibleOrFullwidthNormalize(tok) {
-		return false, true
-	}
-
-	seen := make(map[string]struct{}, 8)
-	inspectLayer := func(cand string) bool {
-		if cand == "" {
-			return false
-		}
-		if _, dup := seen[cand]; dup {
-			return false
-		}
-		seen[cand] = struct{}{}
-		return authTokenInspectCandidate3265(lowerName, cand)
-	}
-
-	if inspectLayer(tok) {
-		return false, true
-	}
-	if strings.IndexByte(tok, '%') >= 0 {
-		brokenHit := false
-		emitInvalidPercentBreakVariants3290(tok, false, func(broken string) {
-			if !brokenHit && broken != tok && inspectLayer(broken) {
-				brokenHit = true
-			}
-		})
-		if brokenHit {
+		if authHeaderInspectNonStandardValue3338(lowerName, trimmed) {
 			return false, true
 		}
-		cur := tok
-		for range maxPercentDecodeLayers {
-			if strings.IndexByte(cur, '%') < 0 {
-				break
-			}
-			emitInvalidPercentBreakVariants3290(cur, false, func(broken string) {
-				if !brokenHit && broken != cur && inspectLayer(broken) {
-					brokenHit = true
-				}
-			})
-			if brokenHit {
-				return false, true
-			}
-			dec, pctChanged, _ := lenientPercentDecode(cur, false)
-			if !pctChanged || dec == cur {
-				break
-			}
-			if containsDataSchemeASCII(dec) || needsInvisibleOrFullwidthNormalize(dec) {
-				return false, true
-			}
-			if inspectLayer(dec) {
-				return false, true
-			}
-			cur = dec
-		}
-		if strings.IndexByte(cur, '%') >= 0 {
-			emitInvalidPercentBreakVariants3290(cur, false, func(broken string) {
-				if !brokenHit && broken != cur && inspectLayer(broken) {
-					brokenHit = true
-				}
-			})
-			if brokenHit {
-				return false, true
-			}
-			if _, pctChanged, _ := lenientPercentDecode(cur, false); pctChanged {
-				return false, true
-			}
-		}
+		return false, false
+	}
+	if authTokenInspectSingleValueLayers3338(lowerName, tok) {
+		return false, true
 	}
 	if !isStrictBenignAuthTokenCharset3290(tok) {
 		return false, false
@@ -195,7 +136,7 @@ func isAllowedOpaqueProviderAuthToken3265(lowerName, tok string) bool {
 }
 
 func stripAuthProviderKeyPrefix3265(tok string) (string, bool) {
-	for _, pfx := range []string{"sk-proj-", "sk-ant-api03-", "sk-ant-", "sk-svcacct-", "sk-", "pk-", "rk-"} {
+	for _, pfx := range []string{"sk-proj-", "sk-ant-api03-", "sk-ant-", "sk-svcacct-", "sk-", "pk-", "rk-", "AIza"} {
 		if strings.HasPrefix(tok, pfx) && len(tok) > len(pfx) {
 			return tok[len(pfx):], true
 		}
@@ -254,30 +195,43 @@ func authTokenCheckBase64Layers3265(lowerName, raw string, allowOpaqueProviderKe
 		return true
 	}
 	if isValidAuditableTextBytes(decoded) {
+		if allowOpaqueProviderKey {
+			return authTokenInspectDecodedTextDeterministic3366(lowerName, string(decoded), depth+1)
+		}
 		return authTokenInspectDecodedText3265(lowerName, string(decoded), depth+1)
 	}
 	if utf16Text, ok16 := decodeUTF16TextIfLikely(decoded); ok16 {
-		if authTokenInspectDecodedText3265(lowerName, utf16Text, depth+1) {
+		if allowOpaqueProviderKey {
+			if authTokenInspectDecodedTextDeterministic3366(lowerName, utf16Text, depth+1) {
+				return true
+			}
+		} else if authTokenInspectDecodedText3265(lowerName, utf16Text, depth+1) {
 			return true
 		}
 	}
 	if utf32Text, ok32 := decodeUTF32TextIfLikely(decoded); ok32 {
-		if authTokenInspectDecodedText3265(lowerName, utf32Text, depth+1) {
-			return true
-		}
-	}
-	for _, run := range extractPrintableTextRuns(decoded) {
-		if authTokenHasInnerDisallowedSecretOrPII3290(run) {
+		if allowOpaqueProviderKey {
+			if authTokenInspectDecodedTextDeterministic3366(lowerName, utf32Text, depth+1) {
+				return true
+			}
+		} else if authTokenInspectDecodedText3265(lowerName, utf32Text, depth+1) {
 			return true
 		}
 	}
 	if allowOpaqueProviderKey {
-		// Even on sk-/AIza-prefixed tokens, reject explicit NUL-heavy/control
-		// binary or non-URL-safe base64 symbols.
+		if authTokenInspectPrintableBytesDeterministic3366(lowerName, decoded, depth+1) {
+			return true
+		}
+		// Even on sk-/AIza-prefixed tokens, reject explicit NUL-heavy/dense-
+		// control binary or non-URL-safe base64 symbols without false-blocking
+		// random bytes in legitimate opaque API keys.
 		if strings.ContainsAny(raw, "+/=") {
 			return isStrictOpaqueBinaryBase64(raw, decoded)
 		}
-		return hasExplicitControlHeavyBinary3265(decoded)
+		return hasOpaqueProviderKeyExplicitBinary3366(decoded)
+	}
+	if authTokenInspectPrintableBytes3338(lowerName, decoded, depth+1) {
+		return true
 	}
 	return isStrictOpaqueBinaryBase64(raw, decoded)
 }

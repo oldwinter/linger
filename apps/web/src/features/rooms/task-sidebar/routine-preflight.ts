@@ -1,8 +1,10 @@
+import { isRecord } from "@linger/service-kit";
 import type { components } from "@linger/wire-contracts/teamhub-public/types";
 import { useQuery } from "@tanstack/react-query";
 
 import { tenantExternalConnectionsQueryOptions } from "@/features/apps/connected-apps-queries";
-import { localComputersQueryOptions } from "@/features/local-computer/local-computer-queries";
+import { localComputersQueryKey } from "@/features/local-computer/local-computer-queries";
+import { normalizeComputerTargets } from "@/features/teamhub/teamhub-agent-client";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 import type {
@@ -42,6 +44,19 @@ export interface WebhookOption {
 }
 
 type ExternalBinding = components["schemas"]["ExternalChannelBinding"];
+
+// A nil slice is an empty list. A missing or malformed response cannot confirm readiness.
+function listRows<Item>(value: Item[] | null | undefined): Item[] | undefined {
+  if (value === null) return [];
+  return Array.isArray(value) ? value.filter(isRecord) : undefined;
+}
+
+function successfulData<T>(query?: {
+  isSuccess: boolean;
+  data: T | null | undefined;
+}) {
+  return query?.isSuccess ? (query.data ?? undefined) : undefined;
+}
 
 function deliveryTarget(draft: RoutineDraft, editingWatchPr: boolean) {
   if (draft.mode === "watch_pr" && !editingWatchPr) return;
@@ -117,33 +132,49 @@ export function useRoutinePreflight(
     ...tenantExternalConnectionsQueryOptions(client, tenantId),
     ...live,
     enabled: needsApps || draft.mode === "event_listener",
+    select: (data) => listRows(data?.connections),
   });
   const agents = useQuery({
     ...tenantAgentsQueryOptions(client, tenantId),
     ...live,
+    select: (data) => listRows(data?.items),
     enabled: needsAgent && Boolean(tenantId),
   });
   const availability = useQuery({
     ...tenantAgentAvailabilityQueryOptions(client, tenantId),
     ...live,
+    select: (data) => listRows(data?.items),
     enabled: needsAgent && Boolean(tenantId),
     refetchInterval: false,
   });
   const computers = useQuery({
-    ...localComputersQueryOptions(client, tenantId),
     ...live,
     enabled: needsComputer && Boolean(tenantId),
+    // The shared inventory client collapses a null body into an empty inventory.
+    queryKey: [...localComputersQueryKey(tenantId), "routine-preflight"],
+    queryFn: async ({ signal }) => {
+      const page = await teamHubData(
+        client.api.GET("/v0/tenants/{tenantId}/local-computers", {
+          params: { path: { tenantId } },
+          signal,
+        }),
+      );
+      const items = listRows(page?.items);
+      return items ? normalizeComputerTargets(items) : null;
+    },
   });
   const channels = useQuery({
     ...live,
     enabled: needsChannels,
     queryKey: IM_CHANNELS_QUERY_KEY,
     queryFn: () => teamHubData(client.api.GET("/v0/channels")),
+    select: (data) => listRows(data?.bindings),
   });
   const bindings = useQuery({
     ...live,
     enabled: needsBindings,
     queryKey: ["agent-external-channel-bindings", tenantId, actorId],
+    select: (data) => listRows(data?.items),
     queryFn: () =>
       teamHubData(
         client.api.GET(
@@ -164,7 +195,9 @@ export function useRoutinePreflight(
           params: { path: { tenantId }, query: { limit: 100 } },
         }),
       );
-      return res.items.map(
+      const items = listRows(res?.items);
+      if (!items) return null;
+      return items.map(
         (item): WebhookOption => ({
           id: item.id,
           safeName: sanitizeWebhookDisplayName(item.name),
@@ -299,7 +332,7 @@ export function useRoutinePreflight(
     if (needsComputer) {
       const agent = directory?.find(
         (entry) =>
-          entry.actor.id === actorId &&
+          entry.actor?.id === actorId &&
           entry.actor.tenant_id === tenantId &&
           entry.status !== "archived",
       );
@@ -360,13 +393,13 @@ export function useRoutinePreflight(
         needsAgent && tenantId ? availability.refetch() : undefined,
       ]);
     return evaluate(
-      apps?.isSuccess ? apps.data.connections : undefined,
-      hooks?.isSuccess ? hooks.data : undefined,
-      directory?.isSuccess ? directory.data.items : undefined,
-      inventory?.isSuccess ? inventory.data.items : undefined,
-      im?.isSuccess ? im.data.bindings : undefined,
-      agentBindings?.isSuccess ? agentBindings.data.items : undefined,
-      snapshots?.isSuccess ? snapshots.data.items : undefined,
+      successfulData(apps),
+      successfulData(hooks),
+      successfulData(directory),
+      successfulData(inventory),
+      successfulData(im),
+      successfulData(agentBindings),
+      successfulData(snapshots),
     );
   }
 
@@ -379,18 +412,18 @@ export function useRoutinePreflight(
     (needsComputer && computers.isFetching);
   return {
     ...evaluate(
-      connections.isSuccess ? connections.data.connections : undefined,
-      webhooks.isSuccess ? webhooks.data : undefined,
-      agents.isSuccess ? agents.data.items : undefined,
-      computers.isSuccess ? computers.data.items : undefined,
-      channels.isSuccess ? channels.data.bindings : undefined,
-      bindings.isSuccess ? bindings.data.items : undefined,
-      availability.isSuccess ? availability.data.items : undefined,
+      successfulData(connections),
+      successfulData(webhooks),
+      successfulData(agents),
+      successfulData(computers),
+      successfulData(channels),
+      successfulData(bindings),
+      successfulData(availability),
     ),
     copy,
     checking,
     recheck,
-    connections: connections.data?.connections ?? [],
+    connections: connections.data ?? [],
     webhooks: webhooks.data ?? [],
   };
 }

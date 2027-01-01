@@ -18,8 +18,10 @@ export function accountIdentityText(
   label: string | null | undefined,
   t: Translate = translate,
 ): string | undefined {
-  if (!label) return undefined;
+  if (typeof label !== "string") return undefined;
+  const trimmed = label.trim();
+  if (!trimmed) return undefined;
   return provider === "outlook"
-    ? t(signedInAsMessage, { account: label })
-    : label;
+    ? t(signedInAsMessage, { account: trimmed })
+    : trimmed;
 }

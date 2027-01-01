@@ -35,6 +35,7 @@ func browserAuthorizationState(raw json.RawMessage) string {
 	return ""
 }
 
+// An empty connector names the plugin's own runtime.
 type connectorKey struct{ plugin, connector string }
 type browserAuthorization struct {
 	grant      uint64
@@ -97,11 +98,15 @@ func (j *browserAuthorization) getSession() *stdioRPCSession {
 func (m *Manager) Close() {
 	m.writeMu.Lock()
 	defer m.writeMu.Unlock()
-	m.pruneChannels(nil, false)
+	m.pruneChannels(nil)
 	m.wrappingKey = nil
 	m.oauthClient.CloseIdleConnections()
 	for key, job := range m.authorizations {
 		_ = m.stopAuthorizationLocked(key, job)
+	}
+	for id, job := range m.installs {
+		job.cancel()
+		delete(m.installs, id)
 	}
 	for key, job := range m.drainingAuths {
 		job.stop()
@@ -184,7 +189,7 @@ func (m *Manager) authorizeConnector(p resolvedPlugin, id string, allow bool) (w
 				continue
 			}
 			isHTTP := c.spec.Transport == "http"
-			if (isHTTP && c.spec.AuthEnv != "") || (!isHTTP && !allow) {
+			if (isHTTP && c.spec.AuthEnv != "") || (!isHTTP && !p.spec.mayRunLocally(allow)) {
 				continue
 			}
 			key := connectorKey{p.spec.ID, id}
@@ -302,8 +307,15 @@ func (m *Manager) invalidateConnectorProbes(pluginID string) {
 func (m *Manager) reconcileAuthorizations(next map[string]resolvedPlugin, allow bool) {
 	for key, job := range m.authorizations {
 		p := next[key.plugin]
-		if (!allow && !job.http) || !p.diagnostic.Enabled || p.grant != job.grant {
+		// A runtime signs in before it is enabled.
+		if (!p.spec.mayRunLocally(allow) && !job.http) || (!p.diagnostic.Enabled && key.connector != "") || p.grant != job.grant {
 			_ = m.stopAuthorizationLocked(key, job)
+		}
+	}
+	for id, job := range m.installs {
+		if spec := next[id].spec; !spec.mayRunLocally(allow) || spec.fingerprint != job.fingerprint {
+			job.cancel()
+			delete(m.installs, id)
 		}
 	}
 	for id, p := range next {
@@ -330,6 +342,8 @@ func (m *Manager) publishAttempt(id string) {
 				inv := *snapshot
 				inv.Plugins = slices.Clone(snapshot.Plugins)
 				inv.Plugins[i].Connectors = p.diagnostic.Connectors
+				inv.Plugins[i].SignIn = p.diagnostic.SignIn
+				inv.Plugins[i].Install = p.diagnostic.Install
 				m.inventory.PluginInventory = &inv
 				break
 			}
@@ -339,6 +353,8 @@ func (m *Manager) publishAttempt(id string) {
 }
 
 func (m *Manager) projectAuthorization(p *resolvedPlugin) {
+	p.diagnostic.SignIn = m.signInState(*p)
+	p.diagnostic.Install = m.installState(*p)
 	p.diagnostic.Connectors = slices.Clone(p.diagnostic.Connectors)
 	p.connectors = slices.Clone(p.connectors)
 	for i := range p.connectors {

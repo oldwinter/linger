@@ -2,6 +2,7 @@ package app
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -79,15 +80,16 @@ func (a *App) login(c *gin.Context) {
 		a.writeError(c, http.StatusUnauthorized, "INVALID_CREDENTIALS", "email or password is incorrect")
 		return
 	}
-	sessionTTL := a.cfg.EffectiveSessionTTL()
 	if a.cfg.Enterprise.Mode && a.enterprise != nil {
 		if err := a.enterprise.CheckPasswordLoginAllowed(ctx, accountRow.ID); err != nil {
 			a.writeEnterpriseError(c, "check enterprise password login", err)
 			return
 		}
-		if actors, actorsErr := a.sessions.Actors(ctx, accountRow.ID); actorsErr == nil && len(actors) > 0 {
-			sessionTTL = a.enterprise.EffectiveSessionTTL(ctx, actors[0].TenantID, sessionTTL)
-		}
+	}
+	sessionTTL, maxLifetime, err := a.resolveSessionLifetimes(ctx, accountRow.ID, "")
+	if err != nil {
+		a.internalError(c, "resolve session lifetime", err)
+		return
 	}
 	token := make([]byte, 32)
 	if _, err := rand.Read(token); err != nil {
@@ -96,7 +98,7 @@ func (a *App) login(c *gin.Context) {
 	}
 	expiresAt := time.Now().UTC().Add(sessionTTL)
 	// The database stores only the token digest; the random raw token is returned to the client only in an HttpOnly Cookie.
-	created, err := a.sessions.Create(ctx, accountRow.ID, accountRow.PasswordHash, tokenDigest(token), expiresAt)
+	created, err := a.sessions.CreateWithMaxLifetime(ctx, accountRow.ID, accountRow.PasswordHash, tokenDigest(token), expiresAt, maxLifetime)
 	if errors.Is(err, account.ErrStaleCredentials) {
 		// A password changed since the unlocked read means the verified one is stale.
 		a.loginFailures.fail(address)
@@ -159,7 +161,13 @@ func (a *App) logout(c *gin.Context) {
 // Only explicit foreground activity renews a Session; reads and stream heartbeats do not.
 func (a *App) renewSession(c *gin.Context) {
 	principal := currentPrincipal(c)
-	session, err := a.sessions.Renew(c.Request.Context(), principal.Token, a.cfg.EffectiveSessionTTL())
+	ctx := c.Request.Context()
+	sessionTTL, maxLifetime, err := a.resolveSessionLifetimes(ctx, principal.Session.AccountID, principal.Session.HumanTenantID)
+	if err != nil {
+		a.internalError(c, "resolve session lifetime", err)
+		return
+	}
+	session, err := a.sessions.RenewWithMaxLifetime(ctx, principal.Token, sessionTTL, maxLifetime)
 	if errors.Is(err, pgx.ErrNoRows) {
 		a.writeError(c, http.StatusUnauthorized, "UNAUTHENTICATED", "authentication is invalid or expired")
 		return
@@ -172,6 +180,30 @@ func (a *App) renewSession(c *gin.Context) {
 	token, _ := hex.DecodeString(value)
 	c.Header("Cache-Control", "no-store")
 	a.writeAuthenticatedSession(c, http.StatusOK, session, token)
+}
+
+func (a *App) resolveSessionLifetimes(ctx context.Context, accountID, primaryTenantID string) (idleTTL, maxLifetime time.Duration, err error) {
+	baseIdle := a.cfg.EffectiveSessionTTL()
+	baseMax := a.cfg.EffectiveSessionMaxLifetime()
+	if !a.cfg.Enterprise.Mode || a.enterprise == nil {
+		return baseIdle, baseMax, nil
+	}
+	var tenantIDs []string
+	if primaryTenantID != "" {
+		tenantIDs = append(tenantIDs, primaryTenantID)
+	}
+	if a.sessions != nil && accountID != "" {
+		actors, actorsErr := a.sessions.Actors(ctx, accountID)
+		if actorsErr != nil {
+			return 0, 0, fmt.Errorf("list actors for session lifetime: %w", actorsErr)
+		}
+		for _, actor := range actors {
+			if actor.TenantID != "" {
+				tenantIDs = append(tenantIDs, actor.TenantID)
+			}
+		}
+	}
+	return a.enterprise.EffectiveSessionLifetimes(ctx, accountID, tenantIDs, baseIdle, baseMax)
 }
 
 func (a *App) getSession(c *gin.Context) {

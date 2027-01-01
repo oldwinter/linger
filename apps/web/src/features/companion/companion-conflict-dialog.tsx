@@ -15,6 +15,7 @@ import { commonMessages } from "@/i18n/common.messages";
 import { formatLocale } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
 import { formatDateTime } from "@/lib/date-format";
+import { safeString } from "@/lib/payload-records";
 
 import { companionMessages as m } from "./companion.messages";
 import { formatCompanionError } from "./companion-error";
@@ -44,9 +45,16 @@ export function CompanionConflictDialog({
   const { client } = useTeamHubRuntime();
   const queryClient = useQueryClient();
 
+  const localContent = safeString(conflict.local_content);
+  const remoteContent = safeString(conflict.remote_content);
+  const sourcePath = safeString(conflict.source_path);
+  const conflictPath = safeString(conflict.conflict_path);
+  const remoteDeviceId = safeString(conflict.remote_device_id);
+  const createdAt = safeString(conflict.created_at);
+
   const [diffMode, setDiffMode] = useState<WikiDiffViewMode>("split");
   const [mergeMode, setMergeMode] = useState(false);
-  const [mergedText, setMergedText] = useState(conflict.local_content);
+  const [mergedText, setMergedText] = useState(localContent);
   const resolveInFlightRef = useRef(false);
 
   const resolveMutation = useMutation({
@@ -75,7 +83,7 @@ export function CompanionConflictDialog({
       closeDisabled={busy}
       closeOnBackdrop
       description={t(m.conflictDialogDescription, {
-        path: conflict.source_path,
+        path: sourcePath,
       })}
       footer={
         <div className="flex w-full flex-wrap items-center justify-between gap-2">
@@ -121,7 +129,7 @@ export function CompanionConflictDialog({
                   disabled={busy}
                   onClick={() => {
                     resolveMutation.reset();
-                    setMergedText(conflict.local_content);
+                    setMergedText(localContent);
                     setMergeMode(true);
                   }}
                   size="compact"
@@ -160,25 +168,19 @@ export function CompanionConflictDialog({
       <div className="flex max-h-[76vh] flex-col gap-3 overflow-y-auto px-5 pt-1 pb-4">
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-muted/40 px-3 py-2 text-xs text-muted-foreground">
           <div className="flex flex-wrap items-center gap-2">
-            <span className="font-mono text-foreground">
-              {conflict.source_path}
-            </span>
+            <span className="font-mono text-foreground">{sourcePath}</span>
             <span aria-hidden="true">·</span>
-            <span>
-              {t(m.syncConflictPathMeta, { path: conflict.conflict_path })}
-            </span>
+            <span>{t(m.syncConflictPathMeta, { path: conflictPath })}</span>
           </div>
           <div className="flex flex-wrap items-center gap-2">
-            {conflict.remote_device_id ? (
+            {remoteDeviceId ? (
               <span>
                 {t(m.syncConflictRemoteDevice, {
-                  device: conflict.remote_device_id,
+                  device: remoteDeviceId,
                 })}
               </span>
             ) : null}
-            <span>
-              {formatDateTime(conflict.created_at, undefined, formatLocale())}
-            </span>
+            <span>{formatDateTime(createdAt, undefined, formatLocale())}</span>
           </div>
         </div>
 
@@ -207,9 +209,9 @@ export function CompanionConflictDialog({
         ) : (
           <div className="min-h-[16rem] flex-1 overflow-y-auto">
             <WikiMarkdownDiffView
-              after={conflict.remote_content}
+              after={remoteContent}
               baseLabel={t(m.conflictLocalLabel)}
-              before={conflict.local_content}
+              before={localContent}
               mode={diffMode}
               onModeChange={setDiffMode}
               targetLabel={t(m.conflictRemoteLabel)}

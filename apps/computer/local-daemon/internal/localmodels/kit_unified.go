@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -411,25 +410,32 @@ func (u *KitUpdater) triggerBackgroundEnginePrefetch() {
 }
 
 func verifyLocalArchiveDigest(archivePath string, expectedBytes int64, expectedSHA256 string) error {
-	cleanPath := filepath.Clean(strings.TrimSpace(archivePath))
+	rawPath := strings.TrimSpace(archivePath)
+	if rawPath == "" || hasPathTraversalOrNul(rawPath) {
+		return errors.New("archive path must not contain traversal segments or NUL bytes")
+	}
+	if expectedBytes <= 0 || expectedBytes > MaxKitArchiveBytes {
+		return fmt.Errorf("expected archive size %d is out of bounds", expectedBytes)
+	}
+	cleanPath := filepath.Clean(rawPath)
 	if !filepath.IsAbs(cleanPath) {
 		return errors.New("archive path must be absolute")
 	}
-	info, err := os.Lstat(cleanPath)
-	if err != nil {
-		return fmt.Errorf("stat archive: %w", err)
-	}
-	if !info.Mode().IsRegular() {
-		return errors.New("archive path must be a regular non-symlink file")
-	}
-	if info.Size() != expectedBytes {
-		return fmt.Errorf("archive size %d does not match expected %d", info.Size(), expectedBytes)
-	}
-	f, err := os.Open(cleanPath)
+	f, err := openNoFollowReadOnly(cleanPath)
 	if err != nil {
 		return fmt.Errorf("open archive: %w", err)
 	}
 	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return fmt.Errorf("stat archive: %w", err)
+	}
+	if !isOwnedSingleRegularFile(info) {
+		return errors.New("archive path must be an owned single-link regular non-symlink file")
+	}
+	if info.Size() != expectedBytes {
+		return fmt.Errorf("archive size %d does not match expected %d", info.Size(), expectedBytes)
+	}
 	hasher := sha256.New()
 	copied, err := io.Copy(hasher, io.LimitReader(f, expectedBytes+1))
 	if err != nil {

@@ -8,9 +8,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
-	"crypto/sha256"
 	"encoding/binary"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -36,7 +34,6 @@ import (
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/artifact"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/netguard"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/privatefs"
-	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/redact"
 	"github.com/simplexai-labs/linger/secguard-go/airgap"
 	"github.com/simplexai-labs/linger/secguard-go/networkactivity"
 )
@@ -229,8 +226,14 @@ type KitUpdaterOptions struct {
 	JobWaitTimeout        time.Duration
 	JobPollInterval       time.Duration
 	ProgressInterval      time.Duration
-	Now                   func() time.Time
-	Logger                *slog.Logger
+	// DownloadStallTimeout overrides the per-read inactivity timeout during archive downloads.
+	DownloadStallTimeout time.Duration
+	// FreeSpace overrides free-disk-space inspection for download staging preflight in tests.
+	FreeSpace func(dir string) (uint64, error)
+	// DiskHeadroomBytes overrides the free-disk safety margin required above remaining download bytes.
+	DiskHeadroomBytes *uint64
+	Now               func() time.Time
+	Logger            *slog.Logger
 }
 
 type verifiedKitCandidate struct {
@@ -266,7 +269,7 @@ func isTrackNotPublishedError(err error) bool {
 }
 
 func isCDNOutageError(err error) bool {
-	if err == nil {
+	if err == nil || isKitAirgapError(err) {
 		return false
 	}
 	var ke *kitUpdaterError
@@ -350,6 +353,12 @@ type KitUpdater struct {
 	jobWaitTimeout            time.Duration
 	jobPollInterval           time.Duration
 	progressInterval          time.Duration
+	downloadStallTimeout      time.Duration
+	freeSpaceFn               func(dir string) (uint64, error)
+	diskHeadroomBytes         *uint64
+	wrapPartPrefixReader      func(io.Reader) io.Reader
+	writePartChunkFn          func(io.Writer, []byte) (int, error)
+	syncPartFileFn            func(*os.File) error
 	now                       func() time.Time
 	lookupDNS                 func(ctx context.Context, host string) (cname string, addrs []string, err error)
 	logger                    *slog.Logger
@@ -436,7 +445,7 @@ func NewKitUpdater(opts KitUpdaterOptions) *KitUpdater {
 	var client *http.Client
 	customClient := opts.HTTPClient != nil
 	if customClient {
-		client = opts.HTTPClient
+		client = wrapInjectedKitHTTPClient(opts.HTTPClient)
 	} else {
 		client = newKitHTTPClient(envCopy)
 	}
@@ -490,6 +499,15 @@ func NewKitUpdater(opts KitUpdaterOptions) *KitUpdater {
 	progressInterval := opts.ProgressInterval
 	if progressInterval <= 0 {
 		progressInterval = defaultKitProgressInterval
+	}
+	downloadStallTimeout := opts.DownloadStallTimeout
+	if downloadStallTimeout <= 0 {
+		downloadStallTimeout = defaultKitDownloadStallTimeout
+	}
+	var diskHeadroomCopy *uint64
+	if opts.DiskHeadroomBytes != nil {
+		v := *opts.DiskHeadroomBytes
+		diskHeadroomCopy = &v
 	}
 
 	origin := handle.ActiveOrigin()
@@ -567,6 +585,9 @@ func NewKitUpdater(opts KitUpdaterOptions) *KitUpdater {
 		jobWaitTimeout:            jobWaitTimeout,
 		jobPollInterval:           jobPollInterval,
 		progressInterval:          progressInterval,
+		downloadStallTimeout:      downloadStallTimeout,
+		freeSpaceFn:               opts.FreeSpace,
+		diskHeadroomBytes:         diskHeadroomCopy,
 		now:                       nowFn,
 		logger:                    logger,
 		ctx:                       ctx,
@@ -848,6 +869,9 @@ func (u *KitUpdater) checkLocked(ctx context.Context, opts KitCheckOptions) (sta
 	channels, err := resolveCheckChannels(requestedChannel, u.updateChannel)
 	if err != nil {
 		return u.failStatus("invalid_channel", err.Error(), curVer, curOrig), err
+	}
+	if err := checkKitUpdaterAirgap(feedURL); err != nil {
+		return u.failStatus("airgap_blocked", err.Error(), curVer, curOrig), err
 	}
 	effectivePolicy := u.updateChannel
 	if requestedChannel != "" {
@@ -1392,7 +1416,7 @@ func (u *KitUpdater) stageAndVerifyCandidate(
 
 	stagingRoot := filepath.Join(u.toolsRoot, kitStagingDirName)
 	if err := privatefs.EnsureDir(stagingRoot); err != nil {
-		return unpackedKitResult{}, &kitUpdaterError{code: "staging_failed", message: err.Error(), err: err}
+		return unpackedKitResult{}, newStagingOrDiskError(err, "staging_failed")
 	}
 
 	var (
@@ -1427,7 +1451,6 @@ func (u *KitUpdater) stageAndVerifyCandidate(
 	if runtimeNeedsDownload && cand.kit.PythonRuntime != nil {
 		rt := *cand.kit.PythonRuntime
 		rtPartPath := filepath.Join(stagingRoot, rt.SHA256+".runtime.tgz.part")
-		defer func() { _ = os.Remove(rtPartPath) }()
 
 		rtURLs := make([]string, 0, 1+len(rt.Mirrors))
 		rtURLs = append(rtURLs, rt.URL)
@@ -1436,18 +1459,18 @@ func (u *KitUpdater) stageAndVerifyCandidate(
 			return unpackedKitResult{}, err
 		}
 		unpackedRuntimePython, err := unpackAndVerifyRuntimeArchive(ctx, rtPartPath, u.toolsRoot, cand.target, rt)
+		_ = os.Remove(rtPartPath)
 		if err != nil {
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				return unpackedKitResult{}, &kitUpdaterError{code: "canceled", message: ctxErr.Error(), err: ctxErr}
 			}
-			return unpackedKitResult{}, &kitUpdaterError{code: "unpack_verify_failed", message: err.Error(), err: err}
+			return unpackedKitResult{}, newStagingOrDiskError(err, "unpack_verify_failed")
 		}
 		verifiedRuntimePython = unpackedRuntimePython
 		downloadedOffset = rt.Bytes
 	}
 
 	partPath := filepath.Join(stagingRoot, cand.kit.SHA256+".tgz.part")
-	defer func() { _ = os.Remove(partPath) }()
 
 	if err := u.downloadKitArchive(ctx, cand.kit, partPath, downloadedOffset, totalBytes); err != nil {
 		return unpackedKitResult{}, err
@@ -1461,11 +1484,12 @@ func (u *KitUpdater) stageAndVerifyCandidate(
 	})
 
 	unpacked, err := unpackAndVerifyKitArchive(ctx, partPath, u.toolsRoot, cand.target, cand.kit, verifiedRuntimePython)
+	_ = os.Remove(partPath)
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return unpackedKitResult{}, &kitUpdaterError{code: "canceled", message: ctxErr.Error(), err: ctxErr}
 		}
-		return unpackedKitResult{}, &kitUpdaterError{code: "unpack_verify_failed", message: err.Error(), err: err}
+		return unpackedKitResult{}, newStagingOrDiskError(err, "unpack_verify_failed")
 	}
 
 	if smokeErr := RunKitSmokeTests(ctx, unpacked.Python, unpacked.ModuleDirectory, KitSmokeOptions{
@@ -2428,7 +2452,7 @@ func (u *KitUpdater) logFeedDiagnosticOnce(
 	bodySnippet string,
 ) {
 	host := sanitizeURLHost(finalURL)
-	if host == "" || host == "<invalid-url>" {
+	if host == "" || host == "<invalid-url>" || airgap.Enabled() {
 		return
 	}
 	if hostname, _, splitErr := net.SplitHostPort(host); splitErr == nil && hostname != "" {
@@ -2720,10 +2744,16 @@ func (u *KitUpdater) downloadVerifiedArchive(
 	region := u.currentEffectiveRegion()
 	ordered := artifact.OrderURLsByRegion(region, rawURLs)
 
-	var lastErr error
+	var (
+		lastErr      error
+		rangeDiskErr error
+	)
 	for idx, rawURL := range ordered {
 		if err := ctx.Err(); err != nil {
 			return &kitUpdaterError{code: "canceled", message: err.Error(), err: err}
+		}
+		if err := checkKitUpdaterAirgap(rawURL); err != nil {
+			return err
 		}
 		if err := u.validateFetchURL(rawURL); err != nil {
 			lastErr = &kitUpdaterError{code: "invalid_download_url", message: err.Error(), err: err}
@@ -2734,9 +2764,20 @@ func (u *KitUpdater) downloadVerifiedArchive(
 			return nil
 		}
 		lastErr = dlErr
-		_ = os.Remove(partPath)
+		if isKitAirgapError(dlErr) {
+			return dlErr
+		}
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return &kitUpdaterError{code: "canceled", message: ctxErr.Error(), err: ctxErr}
+		}
+		if isLocalStagingError(dlErr) {
+			return dlErr
+		}
+		if isInsufficientDiskSpaceError(dlErr) {
+			if !isRangeFallbackDiskInsufficientError(dlErr) {
+				return dlErr
+			}
+			rangeDiskErr = dlErr
 		}
 		if idx+1 < len(ordered) {
 			u.logger.Warn("localmodels.kit_update.mirror_failover",
@@ -2745,6 +2786,9 @@ func (u *KitUpdater) downloadVerifiedArchive(
 				"error", dlErr,
 			)
 		}
+	}
+	if rangeDiskErr != nil {
+		return rangeDiskErr
 	}
 	if lastErr == nil {
 		lastErr = &kitUpdaterError{code: "download_failed", message: "no download URLs available"}
@@ -2761,140 +2805,19 @@ func (u *KitUpdater) downloadVerifiedArchiveOnce(
 	progressOffset int64,
 	totalBytes int64,
 ) error {
-	dlCtx, cancel := context.WithTimeout(ctx, u.downloadTimeout)
-	defer cancel()
-
-	req, err := http.NewRequestWithContext(dlCtx, http.MethodGet, rawURL, nil)
-	if err != nil {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return &kitUpdaterError{code: "canceled", message: ctxErr.Error(), err: ctxErr}
-		}
-		return &kitUpdaterError{code: "download_failed", message: err.Error(), err: err}
-	}
-	req.Header.Set("User-Agent", artifact.UserAgent)
-
-	resp, err := doObserved(u.httpClient, req, "download", "metadata")
-	if err != nil {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return &kitUpdaterError{code: "canceled", message: ctxErr.Error(), err: ctxErr}
-		}
-		return &kitUpdaterError{code: "download_failed", message: err.Error(), err: err}
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return &kitUpdaterError{
-			code:    "download_http_error",
-			message: fmt.Sprintf("HTTP %d from %s", resp.StatusCode, sanitizeURLHost(rawURL)),
-		}
-	}
-	if resp.ContentLength > 0 && resp.ContentLength != expectedBytes {
-		return &kitUpdaterError{
-			code:    "size_mismatch",
-			message: fmt.Sprintf("expected %d bytes, server reported %d", expectedBytes, resp.ContentLength),
-		}
-	}
-
-	_ = os.Remove(partPath)
-	out, err := artifact.OpenNewStagedFile(partPath, 0o600)
-	if err != nil {
-		return &kitUpdaterError{code: "staging_failed", message: err.Error(), err: err}
-	}
-
-	hasher := sha256.New()
-	limited := io.LimitReader(resp.Body, expectedBytes+1)
-	buf := make([]byte, 32*1024)
-	var downloaded int64
-	startedAt := u.now()
-	lastEmit := startedAt
-
-	for {
-		n, readErr := limited.Read(buf)
-		if n > 0 {
-			downloaded += int64(n)
-			if downloaded > expectedBytes {
-				_ = out.Close()
-				return &kitUpdaterError{
-					code:    "size_mismatch",
-					message: fmt.Sprintf("download exceeded declared %d bytes", expectedBytes),
-				}
-			}
-			if _, wErr := out.Write(buf[:n]); wErr != nil {
-				_ = out.Close()
-				return &kitUpdaterError{code: "staging_failed", message: wErr.Error(), err: wErr}
-			}
-			_, _ = hasher.Write(buf[:n])
-
-			now := u.now()
-			if now.Sub(lastEmit) >= u.progressInterval {
-				lastEmit = now
-				elapsed := now.Sub(startedAt).Seconds()
-				var speed int64
-				if elapsed > 0 {
-					speed = int64(float64(downloaded) / elapsed)
-				}
-				u.updateStatus(func(s *KitUpdateStatus) {
-					s.State = KitUpdateStateDownloading
-					s.DownloadBytes = totalBytes
-					s.DownloadedBytes = progressOffset + downloaded
-					s.SpeedBps = speed
-				})
-			}
-		}
-		if errors.Is(readErr, io.EOF) {
-			break
-		}
-		if readErr != nil {
-			_ = out.Close()
-			if ctxErr := ctx.Err(); ctxErr != nil {
-				return &kitUpdaterError{code: "canceled", message: ctxErr.Error(), err: ctxErr}
-			}
-			return &kitUpdaterError{code: "download_failed", message: readErr.Error(), err: readErr}
-		}
-	}
-	if err := out.Sync(); err != nil {
-		_ = out.Close()
-		return &kitUpdaterError{code: "staging_failed", message: err.Error(), err: err}
-	}
-	if err := out.Close(); err != nil {
-		return &kitUpdaterError{code: "staging_failed", message: err.Error(), err: err}
-	}
-
-	if downloaded != expectedBytes {
-		return &kitUpdaterError{
-			code:    "size_mismatch",
-			message: fmt.Sprintf("downloaded %d bytes, expected %d", downloaded, expectedBytes),
-		}
-	}
-	actualSHA := hex.EncodeToString(hasher.Sum(nil))
-	if actualSHA != expectedSHA256 {
-		return &kitUpdaterError{
-			code:    "checksum_mismatch",
-			message: fmt.Sprintf("archive sha256 %s does not match manifest %s", actualSHA, expectedSHA256),
-		}
-	}
-
-	elapsed := u.now().Sub(startedAt).Seconds()
-	var finalSpeed int64
-	if elapsed > 0 {
-		finalSpeed = int64(float64(downloaded) / elapsed)
-	}
-	u.updateStatus(func(s *KitUpdateStatus) {
-		s.State = KitUpdateStateDownloading
-		s.DownloadBytes = totalBytes
-		s.DownloadedBytes = progressOffset + downloaded
-		s.SpeedBps = finalSpeed
-	})
-	return nil
+	return u.downloadVerifiedArchiveOnceResumable(ctx, rawURL, expectedBytes, expectedSHA256, partPath, progressOffset, totalBytes)
 }
 
 func (u *KitUpdater) fetchBoundedBytes(ctx context.Context, rawURL string, maxBytes int64, accept string) ([]byte, error) {
 	if err := u.validateFetchURL(rawURL); err != nil {
 		return nil, &kitUpdaterError{code: "invalid_url", message: err.Error(), err: err}
 	}
+	if err := checkKitUpdaterAirgap(rawURL); err != nil {
+		return nil, err
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
-		return nil, &kitUpdaterError{code: "fetch_failed", message: err.Error(), err: err}
+		return nil, &kitUpdaterError{code: "fetch_failed", message: sanitizeTransportErrorText(err), err: err}
 	}
 	req.Header.Set("User-Agent", artifact.UserAgent)
 	if accept != "" {
@@ -2902,9 +2825,18 @@ func (u *KitUpdater) fetchBoundedBytes(ctx context.Context, rawURL string, maxBy
 	}
 	resp, err := doObserved(u.httpClient, req, "update", "metadata")
 	if err != nil {
+		if isKitAirgapError(err) {
+			return nil, &kitUpdaterError{
+				code:     "airgap_blocked",
+				message:  "Air-Gapped Mode blocked manifest fetch",
+				err:      airgap.ErrBlocked,
+				finalURL: sanitizeURLForLog(rawURL),
+				reason:   "airgap_blocked",
+			}
+		}
 		return nil, &kitUpdaterError{
 			code:     "fetch_failed",
-			message:  err.Error(),
+			message:  sanitizeTransportErrorText(err),
 			err:      err,
 			finalURL: sanitizeURLForLog(rawURL),
 			reason:   classifyFetchErrorReason(err),
@@ -3067,6 +2999,7 @@ func newKitHTTPClientWithDeps(
 	}
 
 	transport := cloneBaseKitTransport()
+	transport.ResponseHeaderTimeout = defaultKitResponseHeaderTimeout
 
 	var proxyHostsMu sync.RWMutex
 	proxyHosts := collectConfiguredProxyHosts(environment)
@@ -3145,37 +3078,9 @@ func newKitHTTPClientWithDeps(
 	}
 
 	return guardLocalModelsPublicClient(&http.Client{
-		Transport: transport,
-		Jar:       nil,
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if airgapActive() {
-				host := ""
-				if req != nil && req.URL != nil {
-					host = req.URL.Hostname()
-				}
-				airgap.RecordBlocked(&networkactivity.Device, networkactivity.Scope{}, "updater", "app_update", host)
-				return airgap.ErrBlocked
-			}
-			if len(via) >= maxKitRedirects {
-				return errors.New("too many redirects")
-			}
-			if !strings.EqualFold(req.URL.Scheme, "https") || req.URL.User != nil {
-				return errors.New("redirect target must be HTTPS without credentials")
-			}
-			if err := validatePublicHTTPSHost(req.URL.Hostname()); err != nil {
-				return fmt.Errorf("redirect target rejected: %w", err)
-			}
-			// Keep every redirect hop strictly read-only and privacy-minimal.
-			if req.Header == nil {
-				req.Header = make(http.Header)
-			}
-			req.Header.Del("Referer")
-			req.Header.Del("Cookie")
-			req.Header.Del("Authorization")
-			req.Header.Del("X-Forwarded-For")
-			req.Header.Set("User-Agent", kitHTTPUserAgent)
-			return nil
-		},
+		Transport:     transport,
+		Jar:           nil,
+		CheckRedirect: buildKitCheckRedirect(airgapActive, false),
 	}, transport, true, "updater", "app_update")
 }
 
@@ -3599,15 +3504,7 @@ func sanitizeURLForLog(raw string) string {
 }
 
 func summarizeHTTPBodySnippet(body []byte, maxLen int) string {
-	text := strings.TrimSpace(redact.Text(string(body)))
-	if text == "" {
-		return ""
-	}
-	text = strings.Join(strings.Fields(text), " ")
-	if maxLen > 0 && len(text) > maxLen {
-		return text[:maxLen] + "..."
-	}
-	return text
+	return sanitizeDiagnosticBodySnippet(string(body), maxLen)
 }
 
 func classifyHTTPStatusReason(statusCode int, server, bodySnippet string) string {

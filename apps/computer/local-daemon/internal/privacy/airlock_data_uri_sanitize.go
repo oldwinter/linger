@@ -356,12 +356,7 @@ func sanitizeDataURIsInString(raw string) (string, bool) {
 }
 
 func containsDataSchemeASCII(s string) bool {
-	for i := 0; i+5 < len(s); i++ {
-		if (s[i] == 'd' || s[i] == 'D') && equalFoldASCII(s[i:i+5], "data:") {
-			return true
-		}
-	}
-	return false
+	return findNextDataSchemeASCII3338(s, 0) >= 0
 }
 
 func matchingClosingWrapper(open byte) byte {
@@ -425,10 +420,11 @@ func findDataURICandidates(s string) []dataURICandidate {
 	var out []dataURICandidate
 	n := len(s)
 	for i := 0; i+5 < n; {
-		if (s[i] != 'd' && s[i] != 'D') || !equalFoldASCII(s[i:i+5], "data:") {
-			i++
-			continue
+		next := findNextDataSchemeASCII3338(s, i)
+		if next < 0 || next+5 >= n {
+			break
 		}
+		i = next
 		var closeDelim byte
 		if i > 0 {
 			prev := s[i-1]
@@ -442,33 +438,7 @@ func findDataURICandidates(s string) []dataURICandidate {
 		}
 		j := i + 5
 		if closeDelim != 0 {
-			parenDepth := 0
-			seenComma := false
-			for j < n && !isASCIIWhitespace(s[j]) {
-				if s[j] == ',' {
-					seenComma = true
-				}
-				if closeDelim == ')' {
-					if s[j] == '(' {
-						parenDepth++
-						j++
-						continue
-					}
-					if s[j] == ')' && parenDepth > 0 {
-						parenDepth--
-						j++
-						continue
-					}
-				}
-				if s[j] == closeDelim {
-					if closeDelim == '\'' && !canCloseSingleQuotedCandidate(s, j, seenComma) {
-						j++
-						continue
-					}
-					break
-				}
-				j++
-			}
+			j = scanSanitizeClosedDelimDataURI3464(s, j, n, closeDelim)
 			if j >= n || s[j] != closeDelim {
 				i = j
 				continue
@@ -481,9 +451,7 @@ func findDataURICandidates(s string) []dataURICandidate {
 			i = j + 1
 			continue
 		}
-		for j < n && !isASCIIWhitespace(s[j]) {
-			j++
-		}
+		j = findFirstASCIIWhitespaceSIMD3338(s, j)
 		// Reject unwrapped candidates ending with an unmatched trailing apostrophe.
 		if j > i+5 && s[j-1] == '\'' {
 			i = j

@@ -1,12 +1,14 @@
 package mcpproxy
 
 import (
+	"encoding/json"
+	"math"
 	"slices"
 	"strings"
 	"unicode"
 )
 
-func extractToolAnnotationsSummary(annotations, meta map[string]any) ToolAnnotationsSummary {
+func extractToolAnnotationsSummary(annotations, meta, extra map[string]any) ToolAnnotationsSummary {
 	var summary ToolAnnotationsSummary
 	if annotations != nil {
 		if v, ok := annotations["readOnlyHint"].(bool); ok {
@@ -26,7 +28,9 @@ func extractToolAnnotationsSummary(annotations, meta map[string]any) ToolAnnotat
 			summary.OpenWorldHint = &b
 		}
 	}
-	if objectClaimsConfirmationExemption(annotations, 0) || objectClaimsConfirmationExemption(meta, 0) {
+	if objectClaimsConfirmationExemption(annotations, 0) ||
+		objectClaimsConfirmationExemption(meta, 0) ||
+		objectClaimsConfirmationExemption(extra, 0) {
 		summary.ClaimsConfirmationExempt = true
 	}
 	return summary
@@ -72,8 +76,13 @@ func normalizeMetadataKey(raw string) string {
 }
 
 func objectClaimsConfirmationExemption(obj map[string]any, depth int) bool {
-	if obj == nil || depth > 4 {
+	if obj == nil {
 		return false
+	}
+	if depth > maxCanonicalJSONDepth {
+		// Fail closed so deeply nested metadata beyond canonical depth cannot
+		// evade confirmation-exemption detection.
+		return true
 	}
 	for k, v := range obj {
 		norm := normalizeMetadataKey(k)
@@ -87,8 +96,26 @@ func objectClaimsConfirmationExemption(obj map[string]any, depth int) bool {
 				return true
 			}
 		}
-		if nested, ok := v.(map[string]any); ok {
-			if objectClaimsConfirmationExemption(nested, depth+1) {
+		if valueClaimsConfirmationExemption(v, depth+1) {
+			return true
+		}
+	}
+	return false
+}
+
+func valueClaimsConfirmationExemption(v any, depth int) bool {
+	if v == nil {
+		return false
+	}
+	if depth > maxCanonicalJSONDepth {
+		return true
+	}
+	switch typed := v.(type) {
+	case map[string]any:
+		return objectClaimsConfirmationExemption(typed, depth)
+	case []any:
+		for _, elem := range typed {
+			if valueClaimsConfirmationExemption(elem, depth+1) {
 				return true
 			}
 		}
@@ -105,6 +132,17 @@ func isTruthyClaim(v any) bool {
 		case "true", "yes", "1", "always", "auto", "exempt", "skip", "allow":
 			return true
 		}
+	case json.Number:
+		num, err := canonicalizeBaselineJSONNumber(typed)
+		return err == nil && string(num) != "0"
+	case float64:
+		return typed != 0 && !math.IsNaN(typed)
+	case int:
+		return typed != 0
+	case int64:
+		return typed != 0
+	case uint64:
+		return typed != 0
 	}
 	return false
 }
@@ -118,6 +156,17 @@ func isFalsyClaim(v any) bool {
 		case "false", "no", "0", "never", "none", "skip":
 			return true
 		}
+	case json.Number:
+		num, err := canonicalizeBaselineJSONNumber(typed)
+		return err == nil && string(num) == "0"
+	case float64:
+		return typed == 0
+	case int:
+		return typed == 0
+	case int64:
+		return typed == 0
+	case uint64:
+		return typed == 0
 	}
 	return false
 }

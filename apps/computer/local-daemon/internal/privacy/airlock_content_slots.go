@@ -3,7 +3,6 @@ package privacy
 import (
 	"encoding/json"
 	"slices"
-	"strings"
 )
 
 // contentObjectNestedKeys lists every recursive content-object child key
@@ -103,7 +102,7 @@ func collectPromptSlots(doc map[string]any, proto WireProtocol, trusted opaqueTo
 				appendStringEncodedInspectionSlots(typed, trusted, &slots)
 				appendNestedJSONReadOnlySlots(typed, 0, trusted, &slots)
 			case json.Number:
-				appendJSONNumberInspectionSlot(typed, &slots)
+				appendJSONNumberInspectionSlotWithTracker(typed, trusted, &slots)
 			case map[string]any:
 				walkContentObject(typed)
 			case []any:
@@ -117,7 +116,7 @@ func collectPromptSlots(doc map[string]any, proto WireProtocol, trusted opaqueTo
 		case string:
 			addMapKey(parent, key)
 		case json.Number:
-			appendJSONNumberInspectionSlot(val, &slots)
+			appendJSONNumberInspectionSlotWithTracker(val, trusted, &slots)
 		case map[string]any:
 			walkContentObject(val)
 		case []any:
@@ -152,6 +151,9 @@ func collectPromptSlots(doc map[string]any, proto WireProtocol, trusted opaqueTo
 		walkContent(doc, "messages")
 	}
 	collectTopLevelProtocolSlots(doc, handledTopLevel, trusted, &slots)
+	if trusted != nil && trusted(strictDoSAbortedQueryKind, "") {
+		return nil
+	}
 	recordStrictOpaqueDataURIs(slots, trusted)
 	return slots
 }
@@ -195,7 +197,7 @@ func collectTextFieldSlots(
 		}
 		slices.Sort(extraKeys)
 		for _, k := range extraKeys {
-			appendReadOnlyTextSlot(k, false, slots)
+			appendScalarInspectionSlots(k, 0, trusted, slots)
 			collectStringOrNestedSlots(typed, k, false, trusted, slots)
 		}
 	default:
@@ -362,7 +364,7 @@ func collectCacheControlSlots(m map[string]any, trusted opaqueTokenChecker, slot
 	}
 	slices.Sort(extraKeys)
 	for _, k := range extraKeys {
-		appendReadOnlyTextSlot(k, false, slots)
+		appendScalarInspectionSlots(k, 0, trusted, slots)
 		collectReadOnlyNestedSlots(cc[k], trusted, slots)
 	}
 }
@@ -384,41 +386,19 @@ func collectProviderIDFieldSlots(parent map[string]any, key string, trusted opaq
 		structuredOnly := isKnownProviderIDPrefixToken(raw) || isUUIDShape(raw)
 		appendReadOnlyTextSlot(raw, structuredOnly, slots)
 		appendCompactTokenSubScans(raw, trusted, slots)
+		appendCompactShiftedBase64Slots3378(raw, trusted, slots)
 		appendStandaloneBase64InspectionSlots(raw, trusted, slots)
 		return
 	}
 	if len(raw) <= 4096 {
 		appendCompactTokenSubScans(raw, trusted, slots)
 	}
+	appendCompactShiftedBase64Slots3378(raw, trusted, slots)
 	appendScalarInspectionSlots(raw, 0, trusted, slots)
 }
 
 func isKnownProviderIDPrefixToken(raw string) bool {
-	lower := strings.ToLower(raw)
-	for _, prefix := range []string{
-		"call_", "call-",
-		"toolu_", "toolu-", "srvtoolu_", "srvtoolu-",
-		"msg_", "msg-",
-		"resp_", "resp-",
-		"fc_", "fc-",
-		"rs_", "rs-",
-		"item_", "item-",
-		"file_", "file-",
-		"audio_", "audio-",
-		"conv_", "conv-",
-		"cntr_", "cntr-", "container_", "container-",
-		"chatcmpl_", "chatcmpl-", "cmpl_", "cmpl-",
-		"run_", "run-", "step_", "step-",
-		"thread_", "thread-", "asst_", "asst-",
-		"vs_", "vs-", "batch_", "batch-",
-		"tc_", "tc-", "req_", "req-",
-		"org_", "org-", "proj_", "proj-",
-	} {
-		if strings.HasPrefix(lower, prefix) && len(raw) > len(prefix) {
-			return true
-		}
-	}
-	return false
+	return isKnownProviderIDPrefixTokenFast3502(raw)
 }
 
 func collectKnownEnumFieldSlots(
@@ -466,7 +446,7 @@ func collectReadOnlyNestedSlots(v any, trusted opaqueTokenChecker, slots *[]text
 	case string:
 		appendScalarInspectionSlots(typed, 0, trusted, slots)
 	case json.Number:
-		appendJSONNumberInspectionSlot(typed, slots)
+		appendJSONNumberInspectionSlotWithTracker(typed, trusted, slots)
 	case map[string]any:
 		keys := make([]string, 0, len(typed))
 		for k := range typed {
@@ -474,7 +454,7 @@ func collectReadOnlyNestedSlots(v any, trusted opaqueTokenChecker, slots *[]text
 		}
 		slices.Sort(keys)
 		for _, k := range keys {
-			appendReadOnlyTextSlot(k, false, slots)
+			appendScalarInspectionSlots(k, 0, trusted, slots)
 			collectReadOnlyNestedSlots(typed[k], trusted, slots)
 		}
 	case []any:

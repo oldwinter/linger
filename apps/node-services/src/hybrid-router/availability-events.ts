@@ -2,38 +2,60 @@ import { isRecord } from "@linger/service-kit";
 import { hasBearerToken } from "@linger/service-kit/node";
 
 import { assertLoopbackUrl } from "../local-arena/types.js";
-import { saturatingAddSafeInt } from "./hardening-lingerx.js";
+import {
+  AVAILABILITY_EVENT_KINDS,
+  AvailabilityOrderingGuard,
+  DEFAULT_YIELD_LEASE_TTL_MS,
+  MAX_AVAILABILITY_EVENT_SEQ,
+  MAX_AVAILABILITY_EVENT_SEQ_JUMP,
+  MAX_AVAILABILITY_GENERATION,
+  MAX_AVAILABILITY_GENERATION_JUMP,
+  MAX_FUTURE_CLOCK_SKEW_MS,
+  MAX_YIELD_LEASE_TTL_MS,
+  MIN_YIELD_LEASE_TTL_MS,
+  PRIVACY_AIRLOCK_ROUTING_MODES,
+  type AvailabilityEventKind,
+  type AvailabilityOrderingGuardOptions,
+  type AvailabilityOrderingSnapshot,
+  type AvailabilityPushEventInput,
+  type AvailabilityStaleReason,
+  type EvaluatePollParams,
+  type EvaluatePollResult,
+  type LocalRuntimeAvailabilityPatch,
+  type PrivacyAirlockRoutingMode,
+  type ValidatedAvailabilityPushEvent,
+} from "./availability-ordering-guard.js";
 import { hasAsciiControlChars, isDangerousKey } from "./types.js";
 
-export const AVAILABILITY_EVENT_KINDS = [
-  "memory_arbiter_yield",
-  "memory_arbiter_resume",
-  "availability_sync",
-] as const;
-
-export type AvailabilityEventKind = (typeof AVAILABILITY_EVENT_KINDS)[number];
+export {
+  AVAILABILITY_EVENT_KINDS,
+  AvailabilityOrderingGuard,
+  DEFAULT_YIELD_LEASE_TTL_MS,
+  MAX_AVAILABILITY_EVENT_SEQ,
+  MAX_AVAILABILITY_EVENT_SEQ_JUMP,
+  MAX_AVAILABILITY_GENERATION,
+  MAX_AVAILABILITY_GENERATION_JUMP,
+  MAX_FUTURE_CLOCK_SKEW_MS,
+  MAX_YIELD_LEASE_TTL_MS,
+  MIN_YIELD_LEASE_TTL_MS,
+  PRIVACY_AIRLOCK_ROUTING_MODES,
+  type AvailabilityEventKind,
+  type AvailabilityOrderingGuardOptions,
+  type AvailabilityOrderingSnapshot,
+  type AvailabilityPushEventInput,
+  type AvailabilityStaleReason,
+  type EvaluatePollParams,
+  type EvaluatePollResult,
+  type LocalRuntimeAvailabilityPatch,
+  type PrivacyAirlockRoutingMode,
+  type ValidatedAvailabilityPushEvent,
+};
 
 export type AvailabilityEventSource =
   | "event_push"
   | "in_process"
   | "fs_signal"
   | "poll";
-
-export type AvailabilityStaleReason =
-  | "stale_generation"
-  | "stale_event_seq"
-  | "stale_timestamp"
-  | "unsequenced_event"
-  | "future_timestamp";
-
-export const PRIVACY_AIRLOCK_ROUTING_MODES = [
-  "off",
-  "standard",
-  "strict",
-] as const;
-
-export type PrivacyAirlockRoutingMode =
-  (typeof PRIVACY_AIRLOCK_ROUTING_MODES)[number];
 
 const PRIVACY_AIRLOCK_MODE_RANK: Readonly<
   Record<PrivacyAirlockRoutingMode, number>
@@ -53,20 +75,6 @@ export interface LocalRuntimeAvailabilitySnapshot {
   readonly updatedAt: string;
 }
 
-export interface LocalRuntimeAvailabilityPatch {
-  readonly localModelAvailable?: boolean;
-  readonly memoryArbiterYielded?: boolean;
-  readonly privacyAirlockEnabled?: boolean;
-  readonly privacyAirlockMode?: PrivacyAirlockRoutingMode;
-  readonly airGapped?: boolean;
-  readonly activeLocalModelId?: string | null;
-  readonly activeLocalModelBytes?: number | null;
-}
-
-export const DEFAULT_YIELD_LEASE_TTL_MS = 30_000;
-export const MIN_YIELD_LEASE_TTL_MS = 50;
-export const MAX_YIELD_LEASE_TTL_MS = 300_000;
-export const MAX_FUTURE_CLOCK_SKEW_MS = 5 * 60 * 1000;
 export const MAX_AVAILABILITY_EVENT_BODY_BYTES = 8 * 1024;
 
 const MAX_MODEL_ID_LENGTH = 128;
@@ -89,36 +97,6 @@ const ALLOWED_EVENT_KEYS = new Set([
   "ttlMs",
   "reason",
 ]);
-
-export interface AvailabilityPushEventInput {
-  readonly kind?: AvailabilityEventKind;
-  readonly memoryArbiterYielded?: boolean;
-  readonly localModelAvailable?: boolean;
-  readonly privacyAirlockEnabled?: boolean;
-  readonly privacyAirlockMode?: PrivacyAirlockRoutingMode;
-  readonly airGapped?: boolean;
-  readonly activeLocalModelId?: string | null;
-  readonly activeLocalModelBytes?: number | null;
-  readonly eventSeq?: number;
-  readonly updatedAtMs?: number;
-  readonly generation?: number;
-  readonly ttlMs?: number;
-  readonly reason?: string;
-}
-
-export interface ValidatedAvailabilityPushEvent extends AvailabilityPushEventInput {
-  readonly kind: AvailabilityEventKind;
-}
-
-export interface AvailabilityOrderingSnapshot {
-  readonly generation: number;
-  readonly arbiterGeneration: number;
-  readonly localModelGeneration: number;
-  readonly pushedGeneration: number | null;
-  readonly lastEventSeq: number | null;
-  readonly lastEventUpdatedAtMs: number | null;
-  readonly yieldLeaseExpiresAtMs: number | null;
-}
 
 export interface AvailabilityEventApplyResult {
   readonly applied: boolean;
@@ -325,6 +303,7 @@ const invalidEvent = (message: string): ParseEventOutcome => ({
 function readOptionalSafeNonNegInt(
   value: unknown,
   field: string,
+  max?: number,
 ):
   | { readonly ok: true; readonly value?: number }
   | { readonly ok: false; readonly message: string } {
@@ -333,6 +312,12 @@ function readOptionalSafeNonNegInt(
     return {
       ok: false,
       message: `${field} must be a non-negative safe integer`,
+    };
+  }
+  if (max !== undefined && value > max) {
+    return {
+      ok: false,
+      message: `${field} must be an integer between 0 and ${String(max)}`,
     };
   }
   return { ok: true, value };
@@ -448,11 +433,19 @@ export function parseAvailabilityPushEvent(raw: unknown): ParseEventOutcome {
     }
   }
 
-  const eventSeq = readOptionalSafeNonNegInt(raw.eventSeq, "eventSeq");
+  const eventSeq = readOptionalSafeNonNegInt(
+    raw.eventSeq,
+    "eventSeq",
+    MAX_AVAILABILITY_EVENT_SEQ,
+  );
   if (!eventSeq.ok) return invalidEvent(eventSeq.message);
   const updatedAtMs = readOptionalSafeNonNegInt(raw.updatedAtMs, "updatedAtMs");
   if (!updatedAtMs.ok) return invalidEvent(updatedAtMs.message);
-  const generation = readOptionalSafeNonNegInt(raw.generation, "generation");
+  const generation = readOptionalSafeNonNegInt(
+    raw.generation,
+    "generation",
+    MAX_AVAILABILITY_GENERATION,
+  );
   if (!generation.ok) return invalidEvent(generation.message);
 
   let ttlMs: number | undefined;
@@ -537,276 +530,6 @@ export function parseAvailabilityPushEvent(raw: unknown): ParseEventOutcome {
       ...(reason !== undefined ? { reason } : {}),
     },
   };
-}
-
-/**
- * Monotonic ordering and yield-lease guard preventing out-of-order push events
- * or older in-flight polls from clobbering newer MemoryArbiter transitions.
- */
-export class AvailabilityOrderingGuard {
-  readonly #defaultYieldLeaseTtlMs: number;
-  #generation = 0;
-  #arbiterGeneration = 0;
-  #localModelGeneration = 0;
-  #pushedGeneration: number | null = null;
-  #lastEventSeq: number | null = null;
-  #hasExplicitTimestamp = false;
-  #lastEventUpdatedAtMs: number | null = null;
-  #lastArbiterEventReceivedAtMs: number | null = null;
-  #yieldLeaseExpiresAtMs: number | null = null;
-
-  constructor(defaultYieldLeaseTtlMs: number = DEFAULT_YIELD_LEASE_TTL_MS) {
-    this.#defaultYieldLeaseTtlMs =
-      Number.isSafeInteger(defaultYieldLeaseTtlMs) &&
-      defaultYieldLeaseTtlMs >= MIN_YIELD_LEASE_TTL_MS
-        ? Math.min(MAX_YIELD_LEASE_TTL_MS, defaultYieldLeaseTtlMs)
-        : DEFAULT_YIELD_LEASE_TTL_MS;
-  }
-
-  getSnapshot(): AvailabilityOrderingSnapshot {
-    return {
-      generation: this.#generation,
-      arbiterGeneration: this.#arbiterGeneration,
-      localModelGeneration: this.#localModelGeneration,
-      pushedGeneration: this.#pushedGeneration,
-      lastEventSeq: this.#lastEventSeq,
-      lastEventUpdatedAtMs: this.#lastEventUpdatedAtMs,
-      yieldLeaseExpiresAtMs: this.#yieldLeaseExpiresAtMs,
-    };
-  }
-
-  recordDirectUpdate(patch: LocalRuntimeAvailabilityPatch): void {
-    this.#generation += 1;
-    if (patch.memoryArbiterYielded !== undefined) {
-      this.#arbiterGeneration += 1;
-      this.#yieldLeaseExpiresAtMs = null;
-    }
-    if (
-      patch.localModelAvailable !== undefined ||
-      patch.activeLocalModelId !== undefined ||
-      patch.activeLocalModelBytes !== undefined
-    ) {
-      this.#localModelGeneration += 1;
-    }
-  }
-
-  acceptEvent(
-    event: ValidatedAvailabilityPushEvent,
-    nowMs: number,
-  ):
-    | { readonly accept: true }
-    | {
-        readonly accept: false;
-        readonly staleReason: AvailabilityStaleReason;
-      } {
-    const safeNowMs =
-      typeof nowMs === "number" && Number.isFinite(nowMs) && nowMs >= 0
-        ? Math.min(Number.MAX_SAFE_INTEGER, Math.trunc(nowMs))
-        : Date.now();
-    const maxAllowedUpdatedAtMs = saturatingAddSafeInt(
-      safeNowMs,
-      MAX_FUTURE_CLOCK_SKEW_MS,
-    );
-
-    if (
-      event.generation !== undefined &&
-      (typeof event.generation !== "number" ||
-        !Number.isSafeInteger(event.generation) ||
-        event.generation < 0)
-    ) {
-      return { accept: false, staleReason: "stale_generation" };
-    }
-    if (
-      event.eventSeq !== undefined &&
-      (typeof event.eventSeq !== "number" ||
-        !Number.isSafeInteger(event.eventSeq) ||
-        event.eventSeq < 0)
-    ) {
-      return { accept: false, staleReason: "stale_event_seq" };
-    }
-
-    if (this.#pushedGeneration !== null) {
-      if (event.generation === undefined) {
-        return { accept: false, staleReason: "unsequenced_event" };
-      }
-      if (event.generation < this.#pushedGeneration) {
-        return { accept: false, staleReason: "stale_generation" };
-      }
-    }
-
-    if (event.updatedAtMs !== undefined) {
-      if (
-        typeof event.updatedAtMs !== "number" ||
-        Number.isNaN(event.updatedAtMs) ||
-        event.updatedAtMs < 0
-      ) {
-        return { accept: false, staleReason: "stale_timestamp" };
-      }
-      if (
-        !Number.isSafeInteger(event.updatedAtMs) ||
-        event.updatedAtMs > maxAllowedUpdatedAtMs
-      ) {
-        return { accept: false, staleReason: "future_timestamp" };
-      }
-    }
-
-    const restartedEpoch =
-      event.generation !== undefined &&
-      (this.#pushedGeneration === null ||
-        event.generation > this.#pushedGeneration);
-
-    if (restartedEpoch) {
-      if (this.#lastEventSeq !== null && event.eventSeq === undefined) {
-        return { accept: false, staleReason: "unsequenced_event" };
-      }
-      if (
-        (this.#pushedGeneration !== null || this.#hasExplicitTimestamp) &&
-        event.eventSeq === undefined &&
-        event.updatedAtMs === undefined
-      ) {
-        return { accept: false, staleReason: "unsequenced_event" };
-      }
-    } else {
-      if (event.eventSeq !== undefined) {
-        if (
-          this.#lastEventSeq !== null &&
-          event.eventSeq <= this.#lastEventSeq
-        ) {
-          return { accept: false, staleReason: "stale_event_seq" };
-        }
-      } else {
-        if (
-          event.updatedAtMs !== undefined &&
-          this.#lastEventUpdatedAtMs !== null &&
-          event.updatedAtMs < this.#lastEventUpdatedAtMs
-        ) {
-          return { accept: false, staleReason: "stale_timestamp" };
-        }
-        if (this.#lastEventSeq !== null) {
-          return { accept: false, staleReason: "unsequenced_event" };
-        }
-        if (
-          event.updatedAtMs === undefined &&
-          (this.#pushedGeneration !== null || this.#hasExplicitTimestamp)
-        ) {
-          return { accept: false, staleReason: "unsequenced_event" };
-        }
-      }
-    }
-
-    this.#generation += 1;
-    if (event.memoryArbiterYielded !== undefined) {
-      this.#arbiterGeneration += 1;
-      this.#lastArbiterEventReceivedAtMs = Math.max(
-        this.#lastArbiterEventReceivedAtMs ?? 0,
-        safeNowMs,
-      );
-    }
-    if (
-      event.localModelAvailable !== undefined ||
-      event.activeLocalModelId !== undefined ||
-      event.activeLocalModelBytes !== undefined
-    ) {
-      this.#localModelGeneration += 1;
-    }
-    if (event.generation !== undefined) {
-      this.#pushedGeneration = event.generation;
-    }
-    if (restartedEpoch) {
-      this.#lastEventSeq = event.eventSeq ?? null;
-      this.#hasExplicitTimestamp = event.updatedAtMs !== undefined;
-      this.#lastEventUpdatedAtMs = event.updatedAtMs ?? safeNowMs;
-    } else {
-      if (event.eventSeq !== undefined) {
-        this.#lastEventSeq = event.eventSeq;
-      }
-      if (event.updatedAtMs !== undefined) {
-        this.#hasExplicitTimestamp = true;
-      }
-      this.#lastEventUpdatedAtMs = Math.max(
-        this.#lastEventUpdatedAtMs ?? 0,
-        event.updatedAtMs ?? safeNowMs,
-      );
-    }
-
-    if (event.memoryArbiterYielded === true) {
-      const effectiveTtlMs =
-        typeof event.ttlMs === "number" &&
-        Number.isFinite(event.ttlMs) &&
-        event.ttlMs >= MIN_YIELD_LEASE_TTL_MS
-          ? Math.min(MAX_YIELD_LEASE_TTL_MS, Math.trunc(event.ttlMs))
-          : this.#defaultYieldLeaseTtlMs;
-      this.#yieldLeaseExpiresAtMs = saturatingAddSafeInt(
-        safeNowMs,
-        effectiveTtlMs,
-      );
-    } else if (event.memoryArbiterYielded === false) {
-      this.#yieldLeaseExpiresAtMs = null;
-    }
-    return { accept: true };
-  }
-
-  evaluatePoll(params: {
-    readonly pollStartedArbiterGeneration: number;
-    readonly pollStartedLocalGeneration: number;
-    readonly pollStartedAtMs: number;
-    readonly nowMs: number;
-    readonly currentMemoryArbiterYielded: boolean;
-    readonly probedLocalModelAvailable: boolean;
-    readonly probedMemoryArbiterYielded?: boolean;
-  }): {
-    readonly allowLocalModelUpdate: boolean;
-    readonly nextMemoryArbiterYielded?: boolean;
-  } {
-    const safePollNowMs =
-      typeof params.nowMs === "number" &&
-      Number.isFinite(params.nowMs) &&
-      params.nowMs >= 0
-        ? Math.min(Number.MAX_SAFE_INTEGER, Math.trunc(params.nowMs))
-        : Date.now();
-    const safePollStartedAtMs =
-      typeof params.pollStartedAtMs === "number" &&
-      Number.isFinite(params.pollStartedAtMs) &&
-      params.pollStartedAtMs >= 0
-        ? Math.min(Number.MAX_SAFE_INTEGER, Math.trunc(params.pollStartedAtMs))
-        : 0;
-    const allowLocalModelUpdate =
-      params.pollStartedLocalGeneration === this.#localModelGeneration;
-    const arbiterChangedMidPoll =
-      params.pollStartedArbiterGeneration < this.#arbiterGeneration ||
-      (this.#lastArbiterEventReceivedAtMs !== null &&
-        safePollStartedAtMs < this.#lastArbiterEventReceivedAtMs);
-    if (arbiterChangedMidPoll) {
-      return { allowLocalModelUpdate };
-    }
-
-    const leaseActive =
-      this.#yieldLeaseExpiresAtMs !== null &&
-      safePollNowMs < this.#yieldLeaseExpiresAtMs;
-    if (params.currentMemoryArbiterYielded) {
-      if (leaseActive || params.probedMemoryArbiterYielded === true) {
-        return { allowLocalModelUpdate };
-      }
-      if (
-        params.probedMemoryArbiterYielded === false ||
-        params.probedLocalModelAvailable
-      ) {
-        this.#yieldLeaseExpiresAtMs = null;
-        this.#arbiterGeneration += 1;
-        return { allowLocalModelUpdate, nextMemoryArbiterYielded: false };
-      }
-      return { allowLocalModelUpdate };
-    }
-    if (params.probedMemoryArbiterYielded === true) {
-      this.#yieldLeaseExpiresAtMs = saturatingAddSafeInt(
-        safePollNowMs,
-        this.#defaultYieldLeaseTtlMs,
-      );
-      this.#arbiterGeneration += 1;
-      return { allowLocalModelUpdate, nextMemoryArbiterYielded: true };
-    }
-    return { allowLocalModelUpdate };
-  }
 }
 
 export interface AvailabilityEventAuthOptions {

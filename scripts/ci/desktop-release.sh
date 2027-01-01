@@ -219,6 +219,8 @@ cmd_fetch_native() {
     # set -u on macOS's stock bash 3.2, which a contributor's machine runs.
     curl -fsSL --retry 3 ${header[@]+"${header[@]}"} -o "$part" "${base%/}/$name" 2>/dev/null ||
       { rm -f "$part"; die "cannot download $name from LINGER_NATIVE_DEPS_URL (upload it there; see docs/desktop-release.md)"; }
+    [[ -f "$part" ]] ||
+      die "cannot download $name from LINGER_NATIVE_DEPS_URL (upload it there; see docs/desktop-release.md)"
     if [[ "$(wc -c <"$part" | tr -d ' ')" != "$bytes" || "$(sha256_of "$part")" != "$sha" ]]; then
       rm -f "$part"
       die "$name from LINGER_NATIVE_DEPS_URL does not match distribution/$target.json"

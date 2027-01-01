@@ -132,6 +132,11 @@
       "linger-production": "./dist/prompt-fence.js",
       "default": "./src/prompt-fence.ts"
     },
+    "./plugin-marketplace": {
+      "types": "./src/plugin-marketplace.ts",
+      "linger-production": "./dist/plugin-marketplace.js",
+      "default": "./src/plugin-marketplace.ts"
+    },
     "./steady-download": {
       "types": "./src/steady-download.ts",
       "linger-production": "./dist/steady-download.js",

@@ -711,7 +711,7 @@ func TestWorkspaceDropWatcherAdvancesPastRetainedPage(t *testing.T) {
 	if len(dispatched) != 1 || dispatched[0] != last || w.hashCount.Load() != 1 {
 		t.Fatalf("want only %q once, got %d dispatches and %d hashes", last, len(dispatched), w.hashCount.Load())
 	}
-	if _, err := cursor.Stat(); !errors.Is(err, os.ErrClosed) {
+	if err := cursor.Close(); !errors.Is(err, os.ErrClosed) {
 		t.Fatalf("directory still open after a completed sweep: %v", err)
 	}
 
@@ -738,7 +738,7 @@ func TestWorkspaceDropWatcherAdvancesPastRetainedPage(t *testing.T) {
 			t.Fatalf("%s: no directory cursor", release.name)
 		}
 		release.fn()
-		if _, err := parked.Stat(); !errors.Is(err, os.ErrClosed) {
+		if err := parked.Close(); !errors.Is(err, os.ErrClosed) {
 			t.Fatalf("%s did not close directory: %v", release.name, err)
 		}
 	}

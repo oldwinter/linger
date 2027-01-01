@@ -455,6 +455,7 @@ func (l *Library) scrapeEngineTelemetry(ctx context.Context, selected *OMLXBacke
 	}
 	var stateDir string
 	var omlxBackends []*OMLXBackend
+	var budgetOMLXBackends []*OMLXBackend
 	if l != nil {
 		stateDir = l.effectiveStateDir()
 	}
@@ -463,10 +464,14 @@ func (l *Library) scrapeEngineTelemetry(ctx context.Context, selected *OMLXBacke
 		// Controller-selected current oMLX backend is the sole authoritative
 		// oMLX source; never mix in or let stale startup backends override it.
 		omlxBackends = []*OMLXBackend{selected}
+		budgetOMLXBackends = omlxBackends
 	case len(directOMLX) > 0:
 		omlxBackends = mergeUniqueOMLXBackends(directOMLX, nil)
+		budgetOMLXBackends = directOMLX
 	case l != nil:
-		omlxBackends = mergeUniqueOMLXBackends(l.registeredOMLXBackends(), nil)
+		registered := l.registeredOMLXBackends()
+		omlxBackends = mergeUniqueOMLXBackends(registered, nil)
+		budgetOMLXBackends = registered
 	}
 	if stateDir == "" && len(omlxBackends) == 0 {
 		if l != nil {
@@ -592,7 +597,7 @@ func (l *Library) scrapeEngineTelemetry(ctx context.Context, selected *OMLXBacke
 	}
 	snapshot.OMLX = aggregateOMLXRuntimeStatus(backendStatuses, merged, omlxStallTimeout)
 	if l != nil {
-		snapshot.HostMemory = l.collectHostMemoryTelemetry(omlxBackends, merged)
+		snapshot.HostMemory = l.collectHostMemoryTelemetry(budgetOMLXBackends, merged)
 	}
 
 	for i := range merged {
@@ -958,18 +963,12 @@ func (l *Library) registeredOMLXBackends() []*OMLXBackend {
 }
 
 func (l *Library) collectHostMemoryTelemetry(omlxBackends []*OMLXBackend, models []EngineModelTelemetry) *EngineHostMemoryTelemetry {
-	var totalBytes, metalBytes uint64
-	if l != nil {
-		totalBytes = l.hostTotalMemoryBytes
-		metalBytes = l.hostMetalWorkingSetBytes
-	}
-	if totalBytes == 0 {
-		for _, backend := range omlxBackends {
-			if cfgTotal := backend.Config().TotalMemoryBytes; cfgTotal > 0 {
-				totalBytes = cfgTotal
-				break
-			}
-		}
+	resolved := resolveOMLXBackendsUnifiedMemory(omlxBackends)
+	totalBytes := resolved.totalBytes
+	metalBytes := resolved.metalWorkingSetBytes
+	if l != nil && l.hostTotalMemoryBytes > 0 {
+		totalBytes = tightenPositiveUint64(totalBytes, l.hostTotalMemoryBytes)
+		metalBytes = tightenPositiveUint64(metalBytes, l.hostMetalWorkingSetBytes)
 	}
 	var currentLoadedBytes uint64
 	if l != nil {
@@ -995,8 +994,17 @@ func (l *Library) collectHostMemoryTelemetry(omlxBackends []*OMLXBackend, models
 		}
 		l.mu.Unlock()
 	}
-	if totalBytes == 0 && runtime.GOOS == "darwin" && runtime.GOARCH == "arm64" {
-		totalBytes, metalBytes = DetectHostUnifiedMemory()
+	if !resolved.suppressLiveHostProbe {
+		if totalBytes == 0 && runtime.GOOS == "darwin" && runtime.GOARCH == "arm64" {
+			detTotal, detMetal := detectLiveHostUnifiedMemory()
+			totalBytes = detTotal
+			if detTotal > 0 {
+				metalBytes = tightenPositiveUint64(metalBytes, detMetal)
+			}
+		} else if totalBytes > 0 && metalBytes == 0 {
+			detTotal, detMetal := detectLiveHostUnifiedMemory()
+			metalBytes = tightenPositiveUint64(metalBytes, liveHostMetalForTotal(totalBytes, detTotal, detMetal))
+		}
 	}
 	if totalBytes == 0 {
 		return nil
@@ -1010,13 +1018,19 @@ func (l *Library) collectHostMemoryTelemetry(omlxBackends []*OMLXBackend, models
 	}
 	loadedBytes := max(scrapedLoadedBytes, currentLoadedBytes)
 	budget := ComputeUnifiedMemoryBudget(totalBytes, metalBytes)
-	redline := computeUnifiedMemorySafeRedlineBytes(totalBytes, metalBytes)
+	redline := tightenPositiveUint64(computeOMLXSafeBudgetBytes(totalBytes, metalBytes), resolved.safeBudgetBytes)
+	if l != nil && l.hostTotalMemoryBytes > 0 {
+		redline = tightenPositiveUint64(redline, computeOMLXSafeBudgetBytes(l.hostTotalMemoryBytes, l.hostMetalWorkingSetBytes))
+	}
+	if redline > 0 && budget.SafeCeiling > redline {
+		budget.SafeCeiling = redline
+	}
 	guard := AdaptiveOMLXMemoryGuard(totalBytes)
-	if len(omlxBackends) > 0 {
-		guard = omlxBackends[0].Config().EffectiveMemoryGuard()
+	if resolved.hasGuard {
+		guard = resolved.guard
 	}
 	var availableEstimate uint64
-	if redline > loadedBytes {
+	if loadedBytes < redline {
 		availableEstimate = redline - loadedBytes
 	}
 	return &EngineHostMemoryTelemetry{

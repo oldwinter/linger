@@ -131,6 +131,12 @@ import { isStandaloneGatewayInstall, type DesktopConfig } from "./config.js";
 import { applyAirgapChildEnv, isDesktopAirgapEnabled } from "./airgap-guard.js";
 import { NetworkActivityBridge } from "./network-activity.js";
 import {
+  parseComputerUseApps,
+  parseForegroundLease,
+  sameComputerUseApps,
+  sameForegroundLease,
+} from "./computer-use-status.js";
+import {
   applyDevLocalmodelsEnvironment,
   ensureDevLocalmodelsDirectories,
 } from "./dev-localmodels.js";
@@ -140,6 +146,7 @@ import {
 } from "./log.js";
 import type {
   ComputerUseApp,
+  ExternalForegroundLeaseStatus,
   Module,
   ModuleContext,
   StopReason,
@@ -315,56 +322,12 @@ export interface ComputerDaemonOptions {
   readonly waitForGatewayDrain?: (timeoutMs: number) => Promise<void>;
 }
 
-function parseComputerUseApps(raw: unknown): ComputerUseApp[] {
-  if (!Array.isArray(raw)) return [];
-  const apps: ComputerUseApp[] = [];
-  for (const item of raw) {
-    if (!item || typeof item !== "object") continue;
-    const record = item as Record<string, unknown>;
-    const bundleId =
-      typeof record.bundle_id === "string" ? record.bundle_id.trim() : "";
-    const pid =
-      typeof record.pid === "number" && Number.isFinite(record.pid)
-        ? Math.trunc(record.pid)
-        : 0;
-    const rawName =
-      typeof record.app_name === "string" ? record.app_name.trim() : "";
-    const appName = rawName || bundleId || (pid > 0 ? `PID ${pid}` : "");
-    if (!appName && !bundleId && pid <= 0) continue;
-    const windowIds = Array.isArray(record.window_ids)
-      ? record.window_ids
-          .filter(
-            (id): id is number =>
-              typeof id === "number" && Number.isFinite(id) && id > 0,
-          )
-          .map((id) => Math.trunc(id))
-      : [];
-    apps.push({ bundleId, appName, pid, windowIds });
-  }
-  return apps;
-}
-
-function sameComputerUseApps(
-  left: readonly ComputerUseApp[],
-  right: readonly ComputerUseApp[],
-): boolean {
-  if (left.length !== right.length) return false;
-  for (let i = 0; i < left.length; i++) {
-    const a = left[i]!;
-    const b = right[i]!;
-    if (
-      a.bundleId !== b.bundleId ||
-      a.appName !== b.appName ||
-      a.pid !== b.pid ||
-      a.windowIds.length !== b.windowIds.length
-    ) {
-      return false;
-    }
-    for (let j = 0; j < a.windowIds.length; j++) {
-      if (a.windowIds[j] !== b.windowIds[j]) return false;
-    }
-  }
-  return true;
+export interface ForegroundLeaseAcquireOptions {
+  readonly holderId: string;
+  readonly ownerKind?: string;
+  readonly mode?: "drive";
+  readonly ttlMs?: number;
+  readonly deferLocalUnifiedMemory?: boolean;
 }
 
 // Structured shutdown reason telling the daemon to cancel in-flight Operations
@@ -384,6 +347,7 @@ const SPAWN_SOCKET_MAX_RECONNECT_ATTEMPTS = 5;
 const SPAWN_SOCKET_RECONNECT_BASE_DELAY_MS = 100;
 const DETACHED_LOG_MAX_BYTES = 10 * 1024 * 1024;
 const DETACHED_LOG_MAX_ROTATIONS = 3;
+
 interface PermissionRequest {
   readonly id: string;
   readonly op: unknown;
@@ -1115,6 +1079,7 @@ export class ComputerDaemonModule implements Module {
       readonly error?: string;
     }) => void
   >();
+  #foregroundLease: ExternalForegroundLeaseStatus | undefined;
   readonly #pendingLocalmodelsApplies = new Map<
     string,
     {
@@ -1508,6 +1473,54 @@ export class ComputerDaemonModule implements Module {
   // Ask the daemon to stop all active Computer Use overlays and tasks.
   stopAllComputerUse(): void {
     this.#send(this.#child, { type: "computer_use.stop_all" });
+  }
+
+  // Current external foreground physical desktop lease reported by the daemon.
+  foregroundLease(): ExternalForegroundLeaseStatus | undefined {
+    return this.#foregroundLease;
+  }
+
+  // Acquire or renew an external foreground physical desktop lease (drive mode
+  // only) so physical CUA inputs yield cleanly while headless/background AX
+  // tasks continue concurrently.
+  acquireForegroundLease(options: ForegroundLeaseAcquireOptions): void {
+    const child = this.#child;
+    const holderId = options.holderId.trim();
+    if (!child || !holderId) return;
+    this.#send(child, {
+      type: "desktop.foreground_lease",
+      action: "acquire",
+      holder_id: holderId,
+      owner_kind: options.ownerKind?.trim() || "skydive",
+      mode: options.mode ?? "drive",
+      ...(options.ttlMs !== undefined && Number.isFinite(options.ttlMs)
+        ? { ttl_ms: Math.max(0, Math.trunc(options.ttlMs)) }
+        : {}),
+      defer_local_unified_memory: options.deferLocalUnifiedMemory === true,
+    });
+  }
+
+  // Release the external foreground lease held by holderId, or all holders when
+  // holderId is omitted (undefined). Explicit empty/whitespace holderIds are a
+  // strict no-op so uninitialized caller teardowns never revoke another
+  // holder's active lease.
+  releaseForegroundLease(holderId?: string): void {
+    const child = this.#child;
+    if (!child) return;
+    if (holderId !== undefined) {
+      const trimmed = holderId.trim();
+      if (!trimmed) return;
+      this.#send(child, {
+        type: "desktop.foreground_lease",
+        action: "release",
+        holder_id: trimmed,
+      });
+      return;
+    }
+    this.#send(child, {
+      type: "desktop.foreground_lease",
+      action: "release_all",
+    });
   }
 
   // Waits boundedly for the daemon to reach "ready" (e.g. immediately after
@@ -2329,6 +2342,7 @@ export class ComputerDaemonModule implements Module {
       this.#resolvePendingDaemonModeAcksLost();
       this.#resetAllActivity();
       this.#setComputerUseApps([]);
+      this.#setForegroundLease(undefined);
       this.#setConnection("disconnected");
     }
     const rawTerm = this.#terminateHandle(entry.child, {
@@ -2918,6 +2932,7 @@ export class ComputerDaemonModule implements Module {
     const closingDriver = this.#closeDriver();
     this.#resetAllActivity();
     this.#setComputerUseApps([]);
+    this.#setForegroundLease(undefined);
     this.#setConnection("disconnected");
     try {
       await child.detach();
@@ -4901,6 +4916,7 @@ export class ComputerDaemonModule implements Module {
       herdr_core_watch_online?: unknown;
       computer_use_apps?: unknown;
       pid?: unknown;
+      foreground_lease?: unknown;
       executable_path?: unknown;
       app_version?: unknown;
       bridge_protocol_version?: unknown;
@@ -5151,6 +5167,7 @@ export class ComputerDaemonModule implements Module {
       this.#observedBridgeProtocolVersion = 0;
     }
     this.#setComputerUseApps(parseComputerUseApps(status.computer_use_apps));
+    this.#setForegroundLease(parseForegroundLease(status.foreground_lease));
   }
 
   #wireChildExit(
@@ -5188,6 +5205,7 @@ export class ComputerDaemonModule implements Module {
       void this.#closeDriver();
       this.#resetAllActivity();
       this.#setComputerUseApps([]);
+      this.#setForegroundLease(undefined);
       this.#setConnection("disconnected");
       if (this.#stopping) return;
       if (Date.now() - this.#startedAt >= HEALTHY_AFTER_MS) this.#failures = 0;
@@ -5793,6 +5811,7 @@ export class ComputerDaemonModule implements Module {
     this.#resolvePendingDaemonModeAcksLost();
     this.#resetAllActivity();
     this.#setComputerUseApps([]);
+    this.#setForegroundLease(undefined);
     this.#setConnection("disconnected");
     const standaloneEntry =
       childKind === "standalone"
@@ -6119,6 +6138,12 @@ export class ComputerDaemonModule implements Module {
     if (sameComputerUseApps(this.#computerUseApps, apps)) return;
     this.#computerUseApps = apps;
     this.#ctx?.bus.emit("computer_use.changed", apps);
+  }
+
+  #setForegroundLease(lease: ExternalForegroundLeaseStatus | undefined): void {
+    if (sameForegroundLease(this.#foregroundLease, lease)) return;
+    this.#foregroundLease = lease;
+    this.#ctx?.bus.emit("foreground_lease.changed", lease);
   }
 
   #setConnection(connection: string): void {
@@ -6626,6 +6651,10 @@ function spawnDetachedSocketDaemon(
   };
 }
 
+// Cap buffered log bytes when disk writes stall so stderr stays draining
+// without growing memory unboundedly.
+const MAX_LOG_BUFFER_BYTES = 1024 * 1024;
+
 export const spawnDaemon =
   (
     executable: string,
@@ -6664,18 +6693,34 @@ export const spawnDaemon =
       windowsHide: true,
     });
     const log = createRotatingLogStream(logFile, logOptions);
-    // A full disk can break the log while the daemon is still serving. Keep
-    // consuming its output and reporting its status until it actually exits.
+    // A full or stalled disk can break or backpressure the log while the daemon
+    // is still serving. Do not use child.stderr.pipe(log): pipe() and unpipe()
+    // pause child.stderr on log stream errors or backpressure even with
+    // readline attached, which would fill the OS pipe buffer and block the
+    // daemon on stderr writes.
     log.on("error", () => {});
+    const writeLog = (chunk: string | Buffer): void => {
+      if (
+        log.destroyed ||
+        log.writableEnded ||
+        !log.writable ||
+        log.writableLength >= MAX_LOG_BUFFER_BYTES
+      ) {
+        return;
+      }
+      log.write(chunk);
+    };
     const lines: ((line: string) => void)[] = [];
     const exits: ((code: number | null, reason?: string) => void)[] = [];
     let exiting = false;
     let exited: { code: number | null; reason?: string } | undefined;
     let reason: string | undefined;
     let drainTimer: NodeJS.Timeout | undefined;
-    child.stderr.pipe(log, { end: false });
     child.stdout.on("error", () => {});
     child.stderr.on("error", () => {});
+    child.stderr.on("data", (chunk: Buffer | string) => {
+      writeLog(chunk);
+    });
     // The daemon prints why it stopped as its last line outside its log;
     // its log records (a timestamp, then the level) may come from any time
     // before. A Go runtime crash leads with its panic line, then a trace.
@@ -6690,7 +6735,7 @@ export const spawnDaemon =
     const stdoutLines = createInterface({ input: child.stdout });
     stdoutLines.on("line", (line) => {
       if (line.startsWith("{")) for (const listener of lines) listener(line);
-      else if (!log.destroyed && !log.writableEnded) log.write(`${line}\n`);
+      else writeLog(`${line}\n`);
     });
     const exit = (code: number | null, destroyPipes = false): void => {
       if (exiting) return;
@@ -6700,7 +6745,6 @@ export const spawnDaemon =
         drainTimer = undefined;
       }
       if (destroyPipes) {
-        child.stderr.unpipe(log);
         stderrLines.close();
         stdoutLines.close();
         child.stdout.destroy();
@@ -6708,7 +6752,7 @@ export const spawnDaemon =
         child.stdin.destroy();
       }
       const result = { code, ...(reason ? { reason } : {}) };
-      log.end();
+      if (!log.destroyed && !log.writableEnded) log.end();
       let logTimer: NodeJS.Timeout | undefined;
       const notify = (): void => {
         if (exited) return;
@@ -6736,7 +6780,7 @@ export const spawnDaemon =
     child.stdin.on("error", () => {});
     child.on("error", (error) => {
       reason = `spawn failed: ${String(error)}`;
-      if (!log.destroyed && !log.writableEnded) log.write(`${reason}\n`);
+      writeLog(`${reason}\n`);
       exit(null);
     });
     // If a grandchild inherits stdout/stderr pipes, "close" may never fire

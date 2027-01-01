@@ -229,8 +229,10 @@ func streamInspectGitConfigScopeKeysWithPolicy(
 }
 
 func isBlockedRepoGitConfigKey(lowerName string) bool {
-	if strings.HasPrefix(lowerName, "includeif.") ||
+	if strings.HasPrefix(lowerName, "include.") ||
+		strings.HasPrefix(lowerName, "includeif.") ||
 		strings.HasPrefix(lowerName, "filter.") ||
+		strings.HasPrefix(lowerName, "hook.") ||
 		strings.HasPrefix(lowerName, "mergetool.") ||
 		strings.HasPrefix(lowerName, "difftool.") ||
 		strings.HasPrefix(lowerName, "uploadpack.") ||
@@ -248,7 +250,8 @@ func isBlockedRepoGitConfigKey(lowerName string) bool {
 				strings.HasSuffix(lowerName, ".recursive"))) ||
 		(strings.HasPrefix(lowerName, "submodule.") &&
 			(strings.HasSuffix(lowerName, ".ignore") ||
-				strings.HasSuffix(lowerName, ".update"))) ||
+				strings.HasSuffix(lowerName, ".update") ||
+				strings.HasSuffix(lowerName, ".gitdir"))) ||
 		(strings.HasPrefix(lowerName, "credential.") && strings.HasSuffix(lowerName, ".helper")) ||
 		(strings.HasPrefix(lowerName, "gpg.") && strings.HasSuffix(lowerName, ".program")) ||
 		(strings.HasPrefix(lowerName, "protocol.") && strings.HasSuffix(lowerName, ".allow")) ||
@@ -268,6 +271,7 @@ func isBlockedRepoGitConfigKey(lowerName string) bool {
 	// rename-limit/submodule keys remain blocked fail-closed.
 	switch lowerName {
 	case "include.path",
+		"extensions.submodulepathconfig",
 		"core.gitproxy",
 		"core.alternaterefscommand",
 		"core.alternaterefsprefixes",
@@ -339,10 +343,13 @@ func gitRevListIsPureMetadata(inv parsedReadOnlyGitInvocation) bool {
 	if inv.subcommand != "rev-list" {
 		return false
 	}
+	if hasPreDoubleDashBannedReadOnlyGitFlag(inv.subcommand, inv.subArgs) {
+		return false
+	}
 	skipNext := false
 	for _, arg := range inv.subArgs {
 		if skipNext {
-			if arg == "--" {
+			if strings.ContainsRune(arg, '\x00') || strings.HasPrefix(arg, "-") {
 				return false
 			}
 			skipNext = false
@@ -410,7 +417,7 @@ func classifyPureMetadataGitRevListFlag(arg string) (pure, consumesNext bool) {
 		"--since", "--until", "--after", "--before", "--since-as-filter",
 		"--max-age", "--min-age",
 		"--author", "--committer", "--grep", "--grep-reflog",
-		"--date", "--encoding", "--glob":
+		"--date", "--encoding", "--glob", "--exclude", "--exclude-hidden":
 		return true, !hasEq
 	default:
 		return false, false
@@ -436,10 +443,13 @@ func gitShortlogIsPureMetadata(inv parsedReadOnlyGitInvocation) bool {
 	if inv.subcommand != "shortlog" {
 		return false
 	}
+	if hasPreDoubleDashBannedReadOnlyGitFlag(inv.subcommand, inv.subArgs) {
+		return false
+	}
 	skipNext := false
 	for _, arg := range inv.subArgs {
 		if skipNext {
-			if arg == "--" {
+			if strings.ContainsRune(arg, '\x00') || strings.HasPrefix(arg, "-") {
 				return false
 			}
 			skipNext = false
@@ -495,7 +505,7 @@ func classifyPureMetadataGitShortlogFlag(arg string) (pure, consumesNext bool) {
 		"--topo-order", "--date-order", "--author-date-order",
 		"--regexp-ignore-case", "--fixed-strings", "--invert-grep", "--all-match":
 		return !hasEq, false
-	case "--format":
+	case "--format", "--exclude", "--exclude-hidden":
 		return hasEq, false
 	case "--branches", "--tags", "--remotes":
 		return true, false
@@ -558,10 +568,20 @@ func isValidGitShortlogWidthSpec(spec string) bool {
 }
 
 func gitHistoryFlagsArePureMetadata(subArgs []string, requireExplicitNoPatch bool) bool {
+	subcommand := "log"
+	if requireExplicitNoPatch {
+		subcommand = "show"
+	}
+	if hasPreDoubleDashBannedReadOnlyGitFlag(subcommand, subArgs) {
+		return false
+	}
 	seenNoPatch := false
 	skipNext := false
 	for _, arg := range subArgs {
 		if skipNext {
+			if strings.ContainsRune(arg, '\x00') || strings.HasPrefix(arg, "-") {
+				return false
+			}
 			skipNext = false
 			continue
 		}
@@ -582,7 +602,7 @@ func gitHistoryFlagsArePureMetadata(subArgs []string, requireExplicitNoPatch boo
 			skipNext = true
 		}
 	}
-	return !requireExplicitNoPatch || seenNoPatch
+	return !skipNext && (!requireExplicitNoPatch || seenNoPatch)
 }
 
 func classifyPureMetadataGitHistoryFlag(arg string) (pure, consumesNext, isNoPatch bool) {
@@ -629,7 +649,8 @@ func classifyPureMetadataGitHistoryFlag(arg string) (pure, consumesNext, isNoPat
 	case "--max-count", "--skip", "--since", "--until", "--after", "--before",
 		"--since-as-filter", "--max-age", "--min-age",
 		"--author", "--committer", "--grep", "--grep-reflog",
-		"--date", "--encoding", "--decorate-refs", "--decorate-refs-exclude", "--glob":
+		"--date", "--encoding", "--decorate-refs", "--decorate-refs-exclude", "--glob",
+		"--exclude", "--exclude-hidden":
 		return true, !hasEq, false
 	default:
 		return false, false, false
@@ -644,6 +665,9 @@ func gitLogFollowPathspec(inv parsedReadOnlyGitInvocation) (hasFollow bool, lead
 	for _, arg := range inv.subArgs {
 		if skipNext {
 			skipNext = false
+			if strings.HasPrefix(arg, "-") {
+				return true, nil, "", false
+			}
 			continue
 		}
 		if arg == "--" {
@@ -652,7 +676,7 @@ func gitLogFollowPathspec(inv parsedReadOnlyGitInvocation) (hasFollow bool, lead
 		if !strings.HasPrefix(arg, "-") {
 			continue
 		}
-		if isGitLogNonPathValueFlag(arg) || isGitSeparatePathValueFlag(arg) || arg == "-L" {
+		if isGitSubcommandNonPathValueFlag(inv.subcommand, arg) || isGitSeparatePathValueFlag(arg) || isGitLineRangeNextArgFlag(inv.subcommand, arg) {
 			skipNext = true
 			continue
 		}
@@ -716,7 +740,7 @@ func gitBlameTarget(inv parsedReadOnlyGitInvocation) (leadRevs []string, pathspe
 }
 
 func isBannedGitShowOrBlameLongFlag(subcommand, flagName string) bool {
-	if flagName == "--all" {
+	if flagName == "--all" || flagName == "--merge" {
 		return true
 	}
 	for _, spec := range []struct {

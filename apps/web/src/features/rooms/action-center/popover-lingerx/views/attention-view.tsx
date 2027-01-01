@@ -5,7 +5,7 @@ import {
   Tick02Icon,
 } from "@hugeicons/core-free-icons";
 import { useQueryClient } from "@tanstack/react-query";
-import { useState } from "react";
+import { useRef, useState } from "react";
 
 import { Icon } from "@/components/ui/icon";
 import { StatusPill } from "@/components/ui/status-pill";
@@ -13,11 +13,13 @@ import { showToast } from "@/components/ui/toast-store";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import { createTeamHubIdempotencyKey } from "@/features/teamhub/teamhub-client";
 import { TeamHubError } from "@/features/teamhub/teamhub-error";
+import { teamHubErrorText } from "@/features/teamhub/teamhub-error-text";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type { TeamHubRoomListItem } from "@/features/teamhub/teamhub-types";
 import { commonMessages } from "@/i18n/common.messages";
 import { useTranslation } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
+import { formatSafeUiError } from "@/lib/safe-error-detail";
 
 import { useInterfaceMode } from "../../../interface-mode/workspace-context";
 import {
@@ -94,6 +96,7 @@ export function AttentionPopoverView({
 
   const [resuming, setResuming] = useState(false);
   const [resumeHint, setResumeHint] = useState<string | null>(null);
+  const retryingRunIdsRef = useRef(new Set<string>());
 
   const resolvedRoomId = room?.id;
   const messages = usePopoverRoomMessages({
@@ -117,7 +120,12 @@ export function AttentionPopoverView({
   );
 
   async function handleRetryRun() {
-    if (!failedRun?.run_id || !failedRun.room_id || resuming) return;
+    const runId = failedRun?.run_id;
+    const roomId = failedRun?.room_id;
+    if (!runId || !roomId || resuming || retryingRunIdsRef.current.has(runId)) {
+      return;
+    }
+    retryingRunIdsRef.current.add(runId);
     setResuming(true);
     setResumeHint(null);
     try {
@@ -126,8 +134,8 @@ export function AttentionPopoverView({
           body: { request_id: createTeamHubIdempotencyKey() },
           params: {
             path: {
-              roomId: failedRun.room_id,
-              runId: failedRun.run_id,
+              roomId,
+              runId,
             },
           },
         }),
@@ -148,7 +156,7 @@ export function AttentionPopoverView({
           queryKey: tenantRoomActivityQueryKey(tenantId),
         }),
         queryClient.invalidateQueries({
-          queryKey: roomRunStatusesQueryKey(tenantId, failedRun.room_id),
+          queryKey: roomRunStatusesQueryKey(tenantId, roomId),
         }),
       ]);
       if (status === "resumed" || status === "already_active") {
@@ -164,11 +172,12 @@ export function AttentionPopoverView({
       setResumeHint(
         nonResumable || isSimpleMode
           ? t(pm.failedNonResumableHint)
-          : error instanceof Error && error.message
-            ? error.message
-            : t(pm.failedNonResumableHint),
+          : error instanceof TeamHubError
+            ? teamHubErrorText(error, t)
+            : formatSafeUiError(error, t(pm.failedNonResumableHint)),
       );
     } finally {
+      retryingRunIdsRef.current.delete(runId);
       setResuming(false);
     }
   }

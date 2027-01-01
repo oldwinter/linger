@@ -6,11 +6,14 @@ import { Icon } from "@/components/ui/icon";
 import { Select, SelectItem } from "@/components/ui/select";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import { TeamHubError } from "@/features/teamhub/teamhub-error";
+import { teamHubErrorText } from "@/features/teamhub/teamhub-error-text";
+import { teamHubErrorMessages } from "@/features/teamhub/teamhub-error.messages";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type { TeamHubWebSearchKeyBackend } from "@/features/teamhub/teamhub-types";
 import {
   detectWebSearchBackendFromKey,
   isWebSearchKeyBackend,
+  sanitizeWebSearchKeyUrl,
   webSearchBackendInfoQueryOptions,
   webSearchBackendName,
   webSearchKeySite,
@@ -21,6 +24,7 @@ import { WebSearchKeysUnavailable } from "@/features/web-search/web-search-keys-
 import { commonMessages } from "@/i18n/common.messages";
 import type { Translate } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
+import { formatSafeUiError } from "@/lib/safe-error-detail";
 
 import { decisionCardHeading } from "./card-prompts";
 import {
@@ -36,17 +40,20 @@ import { useKeyDecision } from "./use-key-decision";
 
 function describeSearchKeyError(
   error: Error,
-  backend: { key_url?: string; name: string },
+  backend: { keySite: string; name: string },
   t: Translate,
 ): string {
-  if (error instanceof TeamHubError && error.code === "WEB_SEARCH_KEY_REJECTED")
-    return backend.key_url
-      ? t(webSearchMessages.keyRejectedAt, {
-          backend: backend.name,
-          site: webSearchKeySite(backend.key_url),
-        })
-      : t(webSearchMessages.keyRejected, { backend: backend.name });
-  return error.message;
+  if (error instanceof TeamHubError) {
+    if (error.code === "WEB_SEARCH_KEY_REJECTED")
+      return backend.keySite
+        ? t(webSearchMessages.keyRejectedAt, {
+            backend: backend.name,
+            site: backend.keySite,
+          })
+        : t(webSearchMessages.keyRejected, { backend: backend.name });
+    return teamHubErrorText(error, t);
+  }
+  return formatSafeUiError(error, t(teamHubErrorMessages.unavailable));
 }
 
 /**
@@ -78,7 +85,10 @@ export function SearchKeyDecision(props: RoomMessageCardProps) {
   );
   const view = card.search_key;
 
-  const keyBackends = (list.data?.backends ?? []).filter(isWebSearchKeyBackend);
+  const rawBackends = Array.isArray(list.data?.backends)
+    ? list.data.backends
+    : [];
+  const keyBackends = rawBackends.filter(isWebSearchKeyBackend);
   const requestedId = view?.backend ?? "tavily";
   const requested = {
     id: requestedId,
@@ -103,12 +113,23 @@ export function SearchKeyDecision(props: RoomMessageCardProps) {
   const matched = keyBackends.find((item) => item.id === activeId);
   const target: {
     id: TeamHubWebSearchKeyBackend;
-    key_url?: string;
+    key_url?: unknown;
     name: string;
-  } = matched ?? {
-    id: activeId,
-    name: webSearchBackendName(activeId),
-  };
+  } = matched
+    ? {
+        id: matched.id,
+        key_url: matched.key_url,
+        name:
+          typeof matched.name === "string" && matched.name
+            ? matched.name
+            : webSearchBackendName(matched.id),
+      }
+    : {
+        id: activeId,
+        name: webSearchBackendName(activeId),
+      };
+  const safeKeyUrl = sanitizeWebSearchKeyUrl(target.key_url);
+  const keySite = safeKeyUrl ? webSearchKeySite(safeKeyUrl) : "";
 
   const detectedRaw = detectWebSearchBackendFromKey(apiKey);
   const detected =
@@ -129,7 +150,7 @@ export function SearchKeyDecision(props: RoomMessageCardProps) {
   if (!view) return null;
 
   const saveError = rawSaveError
-    ? describeSearchKeyError(rawSaveError, target, t)
+    ? describeSearchKeyError(rawSaveError, { keySite, name: target.name }, t)
     : undefined;
   const showInteractive = canDecide && !notice;
   const title = t(m.addBackendKey, { backend: target.name });
@@ -149,10 +170,10 @@ export function SearchKeyDecision(props: RoomMessageCardProps) {
           badge={
             showInteractive ? (
               <div className="flex shrink-0 items-center gap-1.5">
-                {canSave && target.key_url ? (
+                {canSave && safeKeyUrl && keySite ? (
                   <a
                     className="inline-flex shrink-0 items-center gap-0.5 text-xs font-medium text-app-muted transition-colors hover:text-app-ink"
-                    href={target.key_url}
+                    href={safeKeyUrl}
                     rel="noopener noreferrer"
                     target="_blank"
                   >
@@ -189,17 +210,23 @@ export function SearchKeyDecision(props: RoomMessageCardProps) {
                   value={target.id}
                   variant="pill"
                 >
-                  {keyBackends.map((backend) => (
-                    <SelectItem
-                      key={backend.id}
-                      triggerLabel={
-                        <span className="card-title">{backend.name}</span>
-                      }
-                      value={backend.id}
-                    >
-                      {backend.name}
-                    </SelectItem>
-                  ))}
+                  {keyBackends.map((backend) => {
+                    const backendLabel =
+                      typeof backend.name === "string" && backend.name
+                        ? backend.name
+                        : webSearchBackendName(backend.id);
+                    return (
+                      <SelectItem
+                        key={backend.id}
+                        triggerLabel={
+                          <span className="card-title">{backendLabel}</span>
+                        }
+                        value={backend.id}
+                      >
+                        {backendLabel}
+                      </SelectItem>
+                    );
+                  })}
                 </Select>
               </h3>
             ) : (
@@ -212,7 +239,13 @@ export function SearchKeyDecision(props: RoomMessageCardProps) {
     >
       {showInteractive && list.isError ? (
         <div className="mt-2.5 flex items-center justify-between gap-2">
-          <CardError>{list.error.message}</CardError>
+          <CardError>
+            {describeSearchKeyError(
+              list.error,
+              { keySite, name: target.name },
+              t,
+            )}
+          </CardError>
           <CardButton
             inline
             tone="subtle"

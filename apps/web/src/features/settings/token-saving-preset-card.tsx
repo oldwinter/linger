@@ -73,7 +73,8 @@ export function isTokenSavingPresetActive(
   plan: TieredPresetPlan,
 ): boolean {
   const routeByKind = new Map(items.map((item) => [item.workload_kind, item]));
-  const targetModelId = effectiveModelId?.trim() ?? "";
+  const targetModelId =
+    typeof effectiveModelId === "string" ? effectiveModelId.trim() : "";
   const targetMatches = (item: TeamHubSystemModelRouteItem): boolean => {
     if (
       item.mode !== "custom" ||
@@ -84,11 +85,17 @@ export function isTokenSavingPresetActive(
       return false;
     }
 
-    const configuredModel = item.configured.runtime_model?.trim() ?? "";
+    const configuredModel =
+      typeof item.configured.runtime_model === "string"
+        ? item.configured.runtime_model.trim()
+        : "";
     if (configuredModel !== "") return configuredModel === targetModelId;
     if (draft.model !== RUNTIME_DEFAULT_SENTINEL) return false;
 
-    const effectiveRouteModel = item.effective?.runtime_model?.trim() ?? "";
+    const effectiveRouteModel =
+      typeof item.effective?.runtime_model === "string"
+        ? item.effective.runtime_model.trim()
+        : "";
     return effectiveRouteModel === "" || effectiveRouteModel === targetModelId;
   };
 

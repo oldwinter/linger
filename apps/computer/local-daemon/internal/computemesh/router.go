@@ -9,7 +9,6 @@ import (
 	"net/url"
 	"reflect"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -552,7 +551,7 @@ func (r *MeshRouter) UpsertPeer(peer PeerNode) error {
 			peer.LastSeenAt = now
 		}
 		endpoints := collectSimpleTrackedEndpoints(peer, now)
-		chosen, validRTT := selectCanonicalEndpoint(endpoints, now, 0, strings.TrimSpace(peer.EndpointURL), peer.DiscoverySource)
+		chosen, validRTT := selectCanonicalEndpoint(endpoints, now, 0, peer.EndpointURL, peer.DiscoverySource)
 		endpoints = pruneAndBoundEndpoints(endpoints, chosen.url, chosen.source, now, 0)
 		applyEndpointProjection(&peer, chosen, validRTT, endpoints, now, 0)
 		if hasExisting {
@@ -603,7 +602,7 @@ func (r *MeshRouter) UpsertPeer(peer PeerNode) error {
 	if len(endpoints) == 0 {
 		return fmt.Errorf("%w: remote peer requires a valid endpoint URL", ErrInvalidPeer)
 	}
-	chosen, validRTT := selectCanonicalEndpoint(endpoints, now, r.cfg.PeerStaleTTL, strings.TrimSpace(peer.EndpointURL), peer.DiscoverySource)
+	chosen, validRTT := selectCanonicalEndpoint(endpoints, now, r.cfg.PeerStaleTTL, peer.EndpointURL, peer.DiscoverySource)
 	if chosen.url == "" {
 		return fmt.Errorf("%w: remote peer requires a valid endpoint URL", ErrInvalidPeer)
 	}
@@ -1688,16 +1687,7 @@ func hasUnavailableMeasuredHeadroom(hw wire.SystemTelemetryHardware, h memoryHea
 }
 
 func isValidPort(port string) bool {
-	if len(port) == 0 || len(port) > 5 {
-		return false
-	}
-	for i := range len(port) {
-		if port[i] < '0' || port[i] > '9' {
-			return false
-		}
-	}
-	n, err := strconv.Atoi(port)
-	return err == nil && n >= 1 && n <= 65535
+	return IsValidPort(port)
 }
 
 func isValidIPv6Zone(zone string) bool {
@@ -1716,17 +1706,16 @@ func isValidIPv6Zone(zone string) bool {
 }
 
 func isValidEndpointURL(raw string) bool {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
+	if raw == "" {
 		return false
 	}
-	for i := range len(trimmed) {
-		b := trimmed[i]
+	for i := range len(raw) {
+		b := raw[i]
 		if b <= 0x20 || b >= 0x7f {
 			return false
 		}
 	}
-	u, err := url.Parse(trimmed)
+	u, err := url.Parse(raw)
 	if err != nil {
 		return false
 	}
@@ -1903,10 +1892,10 @@ func collectRemoteEndpoints(peer PeerNode, sampleAt time.Time, expired bool) []t
 func collectEndpoints(peer PeerNode, sampleAt time.Time, expired bool, validateURL bool) []trackedEndpoint {
 	out := make([]trackedEndpoint, 0, 1+len(peer.AltEndpoints))
 	add := func(src DiscoverySource, rawURL string, rtt float64, markedInvalid bool) {
-		u := strings.TrimSpace(rawURL)
-		if u == "" || (validateURL && !isValidEndpointURL(u)) {
+		if rawURL == "" || strings.ContainsFunc(rawURL, unicode.IsSpace) || (validateURL && !isValidEndpointURL(rawURL)) {
 			return
 		}
+		u := rawURL
 		ep := trackedEndpoint{source: src, url: u, rttMs: -1, rttInvalid: true}
 		if !markedInvalid && isValidRTT(rtt) {
 			ep.rttMs = rtt
@@ -2102,7 +2091,7 @@ func resolveBestEndpoint(peer PeerNode) (string, DiscoverySource, float64) {
 		endpoints,
 		time.Time{},
 		0,
-		strings.TrimSpace(peer.EndpointURL),
+		peer.EndpointURL,
 		peer.DiscoverySource,
 	)
 	if !valid {

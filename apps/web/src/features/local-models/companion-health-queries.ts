@@ -4,6 +4,8 @@ import { queryOptions } from "@tanstack/react-query";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 
+import { normalizeCompanionHealthSummary } from "./topology-normalize";
+
 type Schemas = components["schemas"];
 
 export type LocalAiCompanionHealthSummary =
@@ -42,8 +44,8 @@ export function localAiCompanionHealthQueryOptions(
   computerId?: string,
 ) {
   return queryOptions({
-    queryFn: ({ signal }) =>
-      teamHubData(
+    queryFn: async ({ signal }) => {
+      const data = await teamHubData(
         client.api.GET(localAiCompanionHealthPath, {
           params: {
             path: { tenantId },
@@ -51,7 +53,9 @@ export function localAiCompanionHealthQueryOptions(
           },
           signal,
         }),
-      ),
+      );
+      return normalizeCompanionHealthSummary(data) ?? data;
+    },
     queryKey: localAiCompanionHealthQueryKey(tenantId, computerId),
     refetchOnWindowFocus: false,
     retry: false,

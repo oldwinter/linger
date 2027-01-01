@@ -35,6 +35,14 @@ function extractRawError(error: unknown): {
   readonly code?: string;
   readonly message?: string;
 } {
+  if (
+    error instanceof TypeError ||
+    error instanceof ReferenceError ||
+    error instanceof SyntaxError ||
+    (error instanceof Error && error.name === "CompanionPayloadError")
+  ) {
+    return {};
+  }
   if (typeof error === "string") {
     return { message: error.trim() || undefined };
   }

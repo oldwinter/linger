@@ -147,11 +147,13 @@ func collectCompactTopLevelIDValue(raw string, allowSlash bool, trusted opaqueTo
 		if len(raw) <= 4096 {
 			appendCompactTokenSubScans(raw, trusted, slots)
 		}
+		appendCompactShiftedBase64Slots3378(raw, trusted, slots)
 		appendScalarInspectionSlots(raw, 0, trusted, slots)
 		return
 	}
 	appendReadOnlyTextSlot(raw, true, slots)
 	appendCompactTokenSubScans(raw, trusted, slots)
+	appendCompactShiftedBase64Slots3378(raw, trusted, slots)
 	appendStandaloneBase64InspectionSlots(raw, trusted, slots)
 }
 
@@ -272,6 +274,19 @@ func appendCompactTokenSubScans(raw string, trusted opaqueTokenChecker, slots *[
 		segEnds[i] = s.end
 	}
 	appendCompactSecretPrefixTailScans(raw, segStarts, segEnds, emitStructured)
+
+	// For provider-ID tokens (call_*, resp_*, toolu_*, msg_*, etc.), also
+	// probe 1..3-byte modulo-4 shifts after every '_'/'-' delimiter so shifted
+	// Base64 secrets or dense invalid-UTF-8 binary cannot hide in call_id or
+	// previous_response_id fields.
+	if isKnownProviderIDPrefixToken(raw) && !isKnownPureHexProviderID3290(raw) {
+		overflow := visitProviderIDShiftedCandidates3366(raw, func(cand string, _ int) {
+			emitBase64(cand)
+		})
+		if overflow && trusted != nil {
+			trusted(strictOversizedBase64RecordKind, "oversized_base64")
+		}
+	}
 }
 
 // isDatedProtocolTag reports whether s is a lowercase versioned protocol tag
@@ -348,10 +363,13 @@ func isKnownTopLevelProtocolKeyName(key string) bool {
 	}
 }
 
-func appendJSONNumberInspectionSlot(num json.Number, slots *[]textSlot) {
-	emitJSONNumberInspectionStrings3290(num.String(), func(s string) {
+func appendJSONNumberInspectionSlotWithTracker(num json.Number, trusted opaqueTokenChecker, slots *[]textSlot) {
+	overflow := emitJSONNumberInspectionStringsWithOverflow3378(num.String(), func(s string) {
 		appendReadOnlyTextSlot(s, true, slots)
 	})
+	if overflow && trusted != nil {
+		trusted(strictOversizedBase64RecordKind, "oversized_base64")
+	}
 }
 
 // collectDeepPromptStrings recursively collects text slots across arbitrary
@@ -366,7 +384,7 @@ func collectDeepPromptStrings(v any, depth int, trusted opaqueTokenChecker, slot
 	case string:
 		appendScalarInspectionSlots(typed, 0, trusted, slots)
 	case json.Number:
-		appendJSONNumberInspectionSlot(typed, slots)
+		appendJSONNumberInspectionSlotWithTracker(typed, trusted, slots)
 	case map[string]any:
 		keys := make([]string, 0, len(typed))
 		for k := range typed {
@@ -494,7 +512,7 @@ func collectInlineDataSlots(m map[string]any, key string, trusted opaqueTokenChe
 		case isMediaTypeFieldKey(k):
 			collectMediaTypeFieldSlots(obj, k, trusted, slots)
 		default:
-			appendReadOnlyTextSlot(k, false, slots)
+			appendScalarInspectionSlots(k, 0, trusted, slots)
 			collectDeepPromptStrings(obj[k], 0, trusted, slots)
 		}
 	}

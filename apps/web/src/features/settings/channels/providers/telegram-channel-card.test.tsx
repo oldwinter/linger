@@ -495,4 +495,31 @@ describe("TelegramChannelCard on ChannelsSettingsPage", () => {
       vi.useRealTimers();
     }
   });
+
+  it("renders safely when bot_username is a non-string value", async () => {
+    const api = {
+      GET: vi.fn(async () => ({
+        data: {
+          available: true,
+          supported_providers: ["telegram"],
+          bindings: [
+            {
+              id: "imc_tg_num_user",
+              provider: "telegram",
+              enabled: true,
+              bot_username: 12345,
+              pairing_active: false,
+              runtime_status: "connected",
+            },
+          ],
+        },
+      })),
+    };
+
+    renderChannelsPage(api, "/settings/channels?open=telegram");
+    expect(
+      await screen.findByRole("switch", { name: "Use Telegram" }),
+    ).toBeVisible();
+    expect(screen.queryByRole("link", { name: /Open @12345/i })).toBeNull();
+  });
 });

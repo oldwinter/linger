@@ -5,9 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -24,6 +27,57 @@ import (
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider"
 	pinative "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/native"
 )
+
+type daemonFakeOMLXRoundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f daemonFakeOMLXRoundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+func writeExecutableFromChild(path, body string) error {
+	if runtime.GOOS == "windows" {
+		return os.WriteFile(path, []byte(body), 0o700)
+	}
+	cmd := exec.Command("/bin/sh", "-c", `cat > "$1" && chmod 0700 "$1"`, "--", path)
+	cmd.Stdin = strings.NewReader(body)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("write executable %s: %w (%s)", path, err, out)
+	}
+	return nil
+}
+
+func daemonFreeLoopbackPort(t *testing.T) int {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen free loopback port: %v", err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	_ = ln.Close()
+	return port
+}
+
+func daemonForwardingHTTPClientForFakeOMLX(t *testing.T, srv *httptest.Server) *http.Client {
+	t.Helper()
+	target, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatalf("parse httptest url %q: %v", srv.URL, err)
+	}
+	base := srv.Client().Transport
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	return &http.Client{
+		Transport: daemonFakeOMLXRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+			cloned := r.Clone(r.Context())
+			cloned.URL.Scheme = target.Scheme
+			cloned.URL.Host = target.Host
+			cloned.Host = target.Host
+			return base.RoundTrip(cloned)
+		}),
+	}
+}
 
 type fakePresetResetLibrary struct {
 	fakeTunableLibrary
@@ -2867,7 +2921,10 @@ func TestR6P1_3_DaemonGlobalResetFailurePreservesNewerOwnerBProcessLimitsAcrossC
 		argsLog := filepath.Join(t.TempDir(), "omlx-args.log")
 		fakeBin := filepath.Join(t.TempDir(), "fake-omlx")
 		script := fmt.Sprintf("#!/bin/sh\nprintf '%%s\\n' \"$*\" >> %q\nexec /bin/sleep 60\n", argsLog)
-		if err := os.WriteFile(fakeBin, []byte(script), 0o700); err != nil {
+		// A child writes and closes the executable. Writing it in this process
+		// leaves an O_CLOEXEC fd that a sibling fork can inherit, and Linux then
+		// returns ETXTBSY when this test execs the file (golang/go#22315).
+		if err := writeExecutableFromChild(fakeBin, script); err != nil {
 			t.Fatal(err)
 		}
 		waitArgs := func(wantSubstrs ...string) []string {
@@ -2905,6 +2962,9 @@ func TestR6P1_3_DaemonGlobalResetFailurePreservesNewerOwnerBProcessLimitsAcrossC
 			case r.URL.Path == "/health":
 				w.WriteHeader(http.StatusOK)
 				_, _ = w.Write([]byte(`{"status":"ok"}`))
+			case r.URL.Path == "/admin/api/activity":
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"active_requests":0}`))
 			case r.URL.Path == "/v1/models":
 				w.Header().Set("Content-Type", "application/json")
 				_, _ = w.Write([]byte(`{"data":[{"id":"model-a-8b"},{"id":"model-b-8b"}]}`))
@@ -2935,7 +2995,9 @@ func TestR6P1_3_DaemonGlobalResetFailurePreservesNewerOwnerBProcessLimitsAcrossC
 		}
 		backend, err := localmodels.NewOMLXBackend(localmodels.OMLXConfig{
 			BinaryPath:            fakeBin,
-			BaseURL:               srv.URL,
+			Host:                  "127.0.0.1",
+			Port:                  daemonFreeLoopbackPort(t),
+			HTTPClient:            daemonForwardingHTTPClientForFakeOMLX(t, srv),
 			TotalMemoryBytes:      24 << 30,
 			MemoryGuardGB:         15,
 			HotCacheMaxSize:       "1GB",

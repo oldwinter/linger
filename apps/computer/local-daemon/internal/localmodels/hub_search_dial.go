@@ -38,6 +38,14 @@ func validateHubRedirect(target, original *url.URL) error {
 	if private && !(originLoopback && targetLoopback) {
 		return errors.New("hub redirect to a private address is not allowed")
 	}
+	if !targetLoopback {
+		cleanTarget := netaddr.NormalizeHost(target.Hostname())
+		if _, parseErr := netip.ParseAddr(cleanTarget); parseErr != nil {
+			if !hubnetguard.IsPublicHostname(target.Hostname()) || validatePublicHTTPSHost(target.Hostname()) != nil {
+				return errors.New("hub redirect to a non-public hostname is not allowed")
+			}
+		}
+	}
 	switch strings.ToLower(target.Scheme) {
 	case "https":
 		return nil
@@ -72,6 +80,12 @@ func validateHubEndpoint(raw string, allowLoopbackHTTP bool) error {
 	}
 	if private {
 		return errors.New("hub endpoint must not target a private address")
+	}
+	cleanHost := netaddr.NormalizeHost(parsed.Hostname())
+	if _, parseErr := netip.ParseAddr(cleanHost); parseErr != nil {
+		if !hubnetguard.IsPublicHostname(parsed.Hostname()) || validatePublicHTTPSHost(parsed.Hostname()) != nil {
+			return errors.New("hub endpoint must use a public hostname")
+		}
 	}
 	return nil
 }
@@ -231,6 +245,9 @@ func resolvePublicHubAddrs(
 		return []netip.Addr{ip.Unmap()}, nil, nil
 	}
 	if err := netaddr.ValidatePublicHostSyntax(host); err != nil {
+		return nil, nil, errHubDialPrivateBlocked
+	}
+	if validatePublicHTTPSHost(host) != nil {
 		return nil, nil, errHubDialPrivateBlocked
 	}
 	lookup := deps.lookup

@@ -28,7 +28,7 @@ describe("Work Item Dashboard query", () => {
     const unrelated = workItem({ id: "workitem-unrelated", number: 2 });
     const runtime = createTestTeamHubRuntime();
     runtime.server.on("GET", WORK_ITEMS_PATH, () => ({
-      items: [assigned, unrelated],
+      items: [null, assigned, unrelated, false],
       page: { has_more: false },
     }));
     const queryClient = new QueryClient();
@@ -114,10 +114,32 @@ describe("Work Item Dashboard query", () => {
     expect(result.items).toEqual([active]);
   });
 
+  it.each([
+    {
+      items: [null, { ...workItem(), assignees: null }],
+      expected: [workItem()],
+    },
+    { items: [null], expected: [] },
+  ])("skips invalid dashboard rows in $items", async ({ items, expected }) => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on("GET", WORK_ITEMS_PATH, () => ({
+      items,
+      page: { has_more: false },
+    }));
+    const result = await new QueryClient().fetchQuery(
+      tenantWorkItemsDashboardQueryOptions(
+        runtime.client,
+        "tenant-a",
+        EMPTY_WORK_ITEM_DASHBOARD_FILTERS,
+      ),
+    );
+    expect(result.items).toEqual(expected);
+  });
+
   it("rejects a Work Item from another Tenant", async () => {
     const runtime = createTestTeamHubRuntime();
     runtime.server.on("GET", WORK_ITEMS_PATH, () => ({
-      items: [workItem({ tenant_id: "tenant-b" })],
+      items: [null, workItem({ tenant_id: "tenant-b" })],
       page: { has_more: false },
     }));
 

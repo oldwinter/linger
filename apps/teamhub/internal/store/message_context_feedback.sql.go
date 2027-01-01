@@ -266,7 +266,153 @@ func (q *Queries) ListRoomQuoteContextKeys(ctx context.Context, arg ListRoomQuot
 }
 
 const removeWithdrawnMessageReferences = `-- name: RemoveWithdrawnMessageReferences :exec
-WITH affected AS (
+WITH target_message AS MATERIALIZED (
+    SELECT m.id,
+           m.tenant_id,
+           m.room_id,
+           collaboration_membership_room_id(m.room_id) AS membership_room_id,
+           m.author_actor_id,
+           m.created_at,
+           m.room_seq,
+           m.attachments,
+           m.segments
+    FROM messages m
+    WHERE m.id = $3::text
+      AND m.room_id = $2::text
+      AND m.tenant_id = $1::text
+), withdrawn_msg_docs AS MATERIALIZED (
+    SELECT DISTINCT tm.id AS message_id,
+           tm.tenant_id,
+           tm.room_id AS message_room_id,
+           tm.membership_room_id,
+           tm.created_at AS message_created_at,
+           tm.room_seq AS message_room_seq,
+           doc_ref.document_id
+    FROM target_message tm
+    CROSS JOIN LATERAL (
+        SELECT elem->>'document_id' AS document_id
+        FROM jsonb_array_elements(tm.attachments) elem
+        WHERE tm.attachments <> '[]'::jsonb
+          AND COALESCE(elem->>'document_id', '') <> ''
+        UNION
+        SELECT seg->>'document_id' AS document_id
+        FROM jsonb_array_elements(tm.segments) seg
+        WHERE COALESCE(seg->>'document_id', '') <> ''
+    ) doc_ref
+), revoked_bindings AS (
+    UPDATE document_context_bindings b
+    SET status = 'suspended',
+        access_epoch = b.access_epoch + 1,
+        updated_at = clock_timestamp()
+    FROM withdrawn_msg_docs wmd
+    WHERE b.tenant_id = wmd.tenant_id
+      AND b.document_id = wmd.document_id
+      AND b.binding_kind = 'room'
+      AND b.status = 'active'
+      AND b.room_id IN (wmd.message_room_id, wmd.membership_room_id)
+      AND b.role <> 'viewer'
+      AND NOT EXISTS (
+          SELECT 1
+          FROM document_events de
+          WHERE de.tenant_id = b.tenant_id
+            AND de.document_id = b.document_id
+            AND de.event_type = 'document.binding_updated'
+            AND de.resource_kind = 'binding_context'
+            AND de.resource_id LIKE ('room_standalone:' || b.room_id || '|%')
+            AND NOT EXISTS (
+                SELECT 1
+                FROM document_events rev
+                WHERE rev.tenant_id = de.tenant_id
+                  AND rev.document_id = de.document_id
+                  AND rev.sequence > de.sequence
+                  AND (
+                      rev.event_type = 'document.trashed'
+                      OR (
+                          rev.event_type = 'document.binding_updated'
+                          AND rev.resource_kind = 'binding_context'
+                          AND rev.resource_id LIKE ('room_removed:' || b.room_id || '|%')
+                      )
+                  )
+            )
+      )
+      AND NOT (
+          b.access_epoch = 1
+          AND b.updated_at < wmd.message_created_at
+          AND (
+              b.role = 'editor'
+              OR EXISTS (
+                  SELECT 1 FROM documents d
+                  WHERE d.id = b.document_id
+                    AND d.tenant_id = b.tenant_id
+                    AND d.owner_actor_kind = 'agent'
+              )
+          )
+          AND EXISTS (
+              SELECT 1 FROM document_events de
+              WHERE de.tenant_id = b.tenant_id
+                AND de.document_id = b.document_id
+                AND de.event_type = 'document.created'
+                AND de.occurred_at < wmd.message_created_at
+          )
+          AND NOT EXISTS (
+              SELECT 1
+              FROM room_events upload_evt
+              JOIN rooms upload_room
+                ON upload_room.id = upload_evt.room_id
+               AND upload_room.tenant_id = upload_evt.tenant_id
+              WHERE upload_evt.tenant_id = b.tenant_id
+                AND upload_evt.event_type = 'document.created'
+                AND upload_evt.resource_id = b.document_id
+                AND (upload_room.id = b.room_id OR upload_room.parent_room_id = b.room_id)
+          )
+          AND NOT EXISTS (
+              SELECT 1 FROM document_events msg_bind
+              WHERE msg_bind.tenant_id = b.tenant_id
+                AND msg_bind.document_id = b.document_id
+                AND msg_bind.event_type = 'document.binding_updated'
+                AND msg_bind.resource_kind = 'binding_context'
+                AND msg_bind.resource_id LIKE ('room_message_attachment:' || b.room_id || '|%')
+          )
+          AND NOT EXISTS (
+              SELECT 1 FROM document_events tr
+              WHERE tr.tenant_id = b.tenant_id
+                AND tr.document_id = b.document_id
+                AND tr.event_type = 'document.trashed'
+          )
+      )
+      AND NOT EXISTS (
+          SELECT 1
+          FROM rooms scope_room
+          JOIN messages other
+            ON other.tenant_id = b.tenant_id
+           AND other.room_id = scope_room.id
+           AND other.id <> wmd.message_id
+          WHERE scope_room.tenant_id = b.tenant_id
+            AND (scope_room.id = b.room_id OR scope_room.parent_room_id = b.room_id)
+            AND (
+                (other.attachments <> '[]'::jsonb
+                 AND other.attachments @> jsonb_build_array(jsonb_build_object('document_id', b.document_id)))
+                OR other.segments @> jsonb_build_array(jsonb_build_object('document_id', b.document_id))
+            )
+            AND NOT EXISTS (
+                SELECT 1 FROM agent_runtime_inputs withdrawn
+                WHERE withdrawn.source_kind = 'inbox'
+                  AND withdrawn.source_message_id = other.id
+                  AND withdrawn.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb
+                  AND NOT EXISTS (
+                      SELECT 1 FROM agent_runtime_inputs remaining
+                      WHERE remaining.source_kind = 'inbox'
+                        AND remaining.source_message_id = withdrawn.source_message_id
+                        AND (remaining.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb) IS NOT TRUE
+                  )
+            )
+      )
+    RETURNING b.document_id
+), bumped_permission_counts AS (
+    UPDATE document_permission_counts counts
+    SET permission_count = counts.permission_count + 1
+    WHERE counts.document_id IN (SELECT DISTINCT document_id FROM revoked_bindings)
+), affected AS (
     UPDATE messages m
     SET context_message_ids=array_remove(m.context_message_ids, $3::text),
         reply_to_message_id=nullif(m.reply_to_message_id, $3::text)
@@ -285,15 +431,12 @@ WITH affected AS (
     WHERE e.event_type='message.created' AND e.room_id=$2::text
       AND e.tenant_id=$1::text AND e.resource_id IN (SELECT id FROM affected)
 ), uploads AS (
-    -- Only the upload events created in the same transaction as this
-    -- Message belong to it. Withdrawal hides the upload announcement only.
-    -- Room Documents have their own permissions and lifetime. Preserve every
-    -- document binding and version, including the original uploaded file.
+    -- Hide upload announcement events created in the same transaction as this
+    -- Message while preserving the owner's Document and version rows.
     UPDATE room_events e SET payload='{"kind":"message.hidden"}'::jsonb
-    FROM messages m
+    FROM target_message m
     JOIN room_events published ON published.room_id=m.room_id AND published.room_seq=m.room_seq
-    WHERE m.id=$3::text AND m.room_id=$2::text AND m.tenant_id=$1::text
-      AND e.room_id=m.room_id AND e.tenant_id=m.tenant_id AND e.actor_id=m.author_actor_id
+    WHERE e.room_id=m.room_id AND e.tenant_id=m.tenant_id AND e.actor_id=m.author_actor_id
       AND e.event_type='document.created' AND e.occurred_at=published.occurred_at
       AND m.attachments @> jsonb_build_array(jsonb_build_object('document_id',e.resource_id))
 ), pins AS (
@@ -317,6 +460,9 @@ type RemoveWithdrawnMessageReferencesParams struct {
 
 // Serialized with new Messages by the delivery Room lock. Frozen Inbox
 // notifications carry only context IDs. Event replay also has inline previews.
+// Room document bindings backed solely by the withdrawn Message are suspended
+// so other Room members lose access, while the Document, its versions, and
+// bindings backed by another visible Message or standalone Room share stay.
 func (q *Queries) RemoveWithdrawnMessageReferences(ctx context.Context, arg RemoveWithdrawnMessageReferencesParams) error {
 	_, err := q.db.Exec(ctx, removeWithdrawnMessageReferences, arg.TenantID, arg.RoomID, arg.MessageID)
 	return err

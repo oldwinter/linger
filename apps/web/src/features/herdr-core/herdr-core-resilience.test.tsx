@@ -1,4 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { MemoryRouter } from "react-router";
 import {
   cleanup,
   fireEvent,
@@ -8,8 +9,12 @@ import {
 } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
+import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
+
 import { createHerdrCoreClient, type HerdrCoreClient } from "./api";
 import { HerdrCoreCockpitCard } from "./herdr-core-cockpit-card";
+import { HerdrCoreRoomPanel } from "./herdr-core-room-panel";
 import { HerdrCoreWorkbench } from "./herdr-core-workbench";
 import { LaunchTerminalDialog } from "./launch-terminal-dialog";
 import { TerminalLightView } from "./terminal-light-view";
@@ -362,5 +367,111 @@ describe("herdr-core chaos resilience and UX polish (#597, #598)", () => {
         params: { path: { computerId: "comp-1" } },
       },
     );
+  });
+
+  it("renders valid terminals and machines when the lists contain null entries", () => {
+    render(
+      <QueryClientProvider client={makeQueryClient()}>
+        <HerdrCoreCockpitCard
+          computerId="comp-1"
+          status={{
+            available: true,
+            blocked_count: 0,
+            core_id: "core-1",
+            core_name: "lab",
+            finished_count: 0,
+            live_count: 1,
+            machines: [null as never, { connected: true, name: "vps" }],
+            pid: 100,
+            uptime_ms: 1000,
+            version: "0.1.21",
+            working_count: 1,
+          }}
+          terminals={[
+            null as never,
+            makeTerminal({ address: "t-valid", name: "valid-agent" }),
+          ]}
+        />
+      </QueryClientProvider>,
+    );
+
+    expect(screen.getByText("1 live")).toBeVisible();
+    expect(screen.getByText("2/2 machines")).toBeVisible();
+    expect(screen.getByText("vps")).toBeVisible();
+    expect(screen.queryByText("null")).toBeNull();
+  });
+
+  it("renders a valid computer when the computer list contains a null entry", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const page =
+      await runtime.client.listTenantLocalComputers("tenant-northstar");
+    const valid = page.items[0]!;
+    runtime.server.allowUnhandledRoutes();
+    vi.spyOn(runtime.client, "listTenantLocalComputers").mockResolvedValue({
+      ...page,
+      items: [
+        null as never,
+        { ...valid, computer_id: "comp-valid", display_name: "Valid Computer" },
+        {
+          ...valid,
+          computer_id: "comp-second",
+          display_name: "Second Computer",
+          status: "offline",
+        },
+      ],
+    });
+
+    render(
+      <MemoryRouter>
+        <QueryClientProvider client={makeQueryClient()}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <HerdrCoreRoomPanel tenantId="tenant-northstar" />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </MemoryRouter>,
+    );
+
+    expect(await screen.findByText("Valid Computer")).toBeVisible();
+    fireEvent.click(screen.getByRole("combobox", { name: "Select computer" }));
+    expect(
+      await screen.findByRole("option", { name: /Second Computer/ }),
+    ).toBeVisible();
+  });
+
+  it("skips a nested array computer and still renders the valid computer", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const page =
+      await runtime.client.listTenantLocalComputers("tenant-northstar");
+    const valid = page.items[0]!;
+    runtime.server.allowUnhandledRoutes();
+    vi.spyOn(runtime.client, "listTenantLocalComputers").mockResolvedValue({
+      ...page,
+      items: [
+        [] as never,
+        { ...valid, computer_id: "comp-valid", display_name: "Valid Computer" },
+        {
+          ...valid,
+          computer_id: "comp-second",
+          display_name: "Second Computer",
+          status: "offline",
+        },
+      ],
+    });
+
+    render(
+      <MemoryRouter>
+        <QueryClientProvider client={makeQueryClient()}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <HerdrCoreRoomPanel tenantId="tenant-northstar" />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </MemoryRouter>,
+    );
+
+    expect(await screen.findByText("Valid Computer")).toBeVisible();
+    fireEvent.click(screen.getByRole("combobox", { name: "Select computer" }));
+    expect(
+      await screen.findByRole("option", { name: /Second Computer/ }),
+    ).toBeVisible();
   });
 });

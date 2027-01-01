@@ -3715,4 +3715,79 @@ describe("MessageComposer history", () => {
     expect(screen.queryByTestId("composer-prompt-optimize-button")).toBeNull();
     expect(screen.queryByTestId("composer-delivery-mode-toggle")).toBeNull();
   });
+
+  it("binds unique accessible error descriptions per failed upload and clears them on retry, replace, and remove", async () => {
+    let failMode: Record<string, string | null> = {
+      "r1.png": "Offline A",
+      "r2.png": "Quota B",
+    };
+    const onStageAttachment = vi.fn(
+      async ({ attachment }: { attachment: { file: File } }) => {
+        const err = failMode[attachment.file.name];
+        if (err) {
+          throw new Error(err);
+        }
+      },
+    );
+
+    render(
+      <MessageComposer
+        attachmentEnabled
+        onSend={vi.fn()}
+        onStageAttachment={onStageAttachment}
+      />,
+    );
+
+    const fileInput = screen.getByLabelText("Choose message attachments");
+    fireEvent.change(fileInput, {
+      target: {
+        files: [
+          new File(["a"], "r1.png", { type: "image/png" }),
+          new File(["b"], "r2.png", { type: "image/png" }),
+        ],
+      },
+    });
+
+    const retry1 = await screen.findByRole("button", {
+      name: "Retry upload r1.png",
+    });
+    const retry2 = await screen.findByRole("button", {
+      name: "Retry upload r2.png",
+    });
+
+    const descId1 = retry1.getAttribute("aria-describedby");
+    const descId2 = retry2.getAttribute("aria-describedby");
+    expect(descId1).toBeTruthy();
+    expect(descId2).toBeTruthy();
+    expect(descId1).not.toBe(descId2);
+    expect(document.getElementById(descId1!)).toHaveTextContent(
+      "r1.png: Offline A",
+    );
+    expect(document.getElementById(descId2!)).toHaveTextContent(
+      "r2.png: Quota B",
+    );
+    expect(retry1).toHaveAccessibleDescription("r1.png: Offline A");
+    expect(retry2).toHaveAccessibleDescription("r2.png: Quota B");
+    // Independent global live alert stays intact
+    expect(screen.getByRole("alert")).toHaveTextContent("r1.png: Offline A");
+
+    // Retrying r1.png to success clears r1's description while r2 keeps its own
+    failMode = { "r1.png": null, "r2.png": "Quota B" };
+    fireEvent.click(retry1);
+    await waitFor(() => {
+      expect(
+        screen.queryByRole("button", { name: "Retry upload r1.png" }),
+      ).not.toBeInTheDocument();
+    });
+    expect(document.getElementById(descId1!)).toBeNull();
+    expect(
+      screen.getByRole("button", { name: "Retry upload r2.png" }),
+    ).toHaveAccessibleDescription("r2.png: Quota B");
+    expect(screen.getByRole("alert")).toHaveTextContent("r2.png: Quota B");
+
+    // Removing r2.png clears its description and global alert completely
+    fireEvent.click(screen.getByRole("button", { name: "Remove r2.png" }));
+    expect(document.getElementById(descId2!)).toBeNull();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
 });

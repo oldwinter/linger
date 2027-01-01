@@ -3,7 +3,6 @@ package localtools
 import (
 	"cmp"
 	"encoding/json"
-	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -94,7 +93,7 @@ func (g *toolOutputGuard) Close() {
 	g.spillCreated = false
 	g.mu.Unlock()
 	if created && dir != "" {
-		_ = os.RemoveAll(dir)
+		_ = mcpproxy.RemoveSpillDirConfined(dir)
 	}
 	for _, path := range owned {
 		mcpproxy.UnregisterSpillOwner(path)
@@ -198,7 +197,7 @@ func (g *toolOutputGuard) MaskResult(toolName string, raw json.RawMessage) json.
 
 func discardSpillFile(spillPath string) {
 	if spillPath != "" {
-		_ = os.Remove(spillPath)
+		_ = mcpproxy.RemoveSpillFileConfined(spillPath)
 		mcpproxy.UnregisterSpillOwner(spillPath)
 	}
 }

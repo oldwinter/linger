@@ -464,4 +464,16 @@ describe("ModelRow unavailable VRAM and reclaimable RAM copy", () => {
     render(<AdvancedDialog onClose={vi.fn()} view={nullSlicesView} />);
     expect(screen.getByText(/Studio Mac/)).toBeInTheDocument();
   });
+
+  it("renders a model row when the computer object is omitted", () => {
+    const model = makeModel({ state: "idle" });
+    const view = {
+      ...makeView(model),
+      computer: undefined,
+    } as unknown as LocalModelsView;
+
+    render(renderRow(model, { view }));
+
+    expect(screen.getByText("Qwen3 8B")).toBeVisible();
+  });
 });

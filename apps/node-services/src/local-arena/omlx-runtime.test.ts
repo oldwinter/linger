@@ -1,14 +1,19 @@
-import {
+import { execFileSync } from "node:child_process";
+import fs, {
+  linkSync,
+  mkdirSync,
   mkdtempSync,
   renameSync,
   rmSync,
   symlinkSync,
+  unlinkSync,
   writeFileSync,
 } from "node:fs";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
+import { Worker } from "node:worker_threads";
 
 import * as serviceKit from "@linger/service-kit";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -35,9 +40,11 @@ import {
 const fsAccessCounts = vi.hoisted(() => ({
   stats: new Map<string, number>(),
   reads: new Map<string, number>(),
+  beforeSyncRead: undefined as ((targetPath: string) => void) | undefined,
   reset(): void {
     this.stats.clear();
     this.reads.clear();
+    this.beforeSyncRead = undefined;
   },
   statCount(targetPath: string): number {
     return this.stats.get(targetPath) ?? 0;
@@ -58,10 +65,19 @@ vi.mock("node:fs", async (importOriginal) => {
         return Reflect.apply(target, thisArg, argArray);
       },
     }),
+    openSync: new Proxy(actual.openSync, {
+      apply(target, thisArg, argArray) {
+        const key = String(argArray[0]);
+        fsAccessCounts.reads.set(key, (fsAccessCounts.reads.get(key) ?? 0) + 1);
+        fsAccessCounts.beforeSyncRead?.(key);
+        return Reflect.apply(target, thisArg, argArray);
+      },
+    }),
     readFileSync: new Proxy(actual.readFileSync, {
       apply(target, thisArg, argArray) {
         const key = String(argArray[0]);
         fsAccessCounts.reads.set(key, (fsAccessCounts.reads.get(key) ?? 0) + 1);
+        fsAccessCounts.beforeSyncRead?.(key);
         return Reflect.apply(target, thisArg, argArray);
       },
     }),
@@ -84,6 +100,7 @@ function makeTempDir(): string {
 }
 
 afterEach(async () => {
+  fsAccessCounts.reset();
   await Promise.all(
     openServers.splice(0).map(
       (server) =>
@@ -1501,4 +1518,319 @@ describe("local-arena managed oMLX Bearer auth and servedID alignment (#711)", (
     expect(fsAccessCounts.statCount(onnxCancelKeyFile)).toBe(0);
     expect(fsAccessCounts.readCount(onnxCancelKeyFile)).toBe(0);
   });
+
+  describe.skipIf(process.platform === "win32")(
+    "POSIX confinement for descriptor and API keyfile reads",
+    () => {
+      function countOpenFds(): number {
+        const fdDir =
+          process.platform === "linux" ? "/proc/self/fd" : "/dev/fd";
+        return fs.readdirSync(fdDir).length;
+      }
+
+      it("rejects ancestor-symlink descriptors and hard-linked API keyfiles so outside secrets never leak in Authorization headers", async () => {
+        const baseDir = makeTempDir();
+        const outsideDir = path.join(baseDir, "outside");
+        const stateDir = path.join(baseDir, "state");
+        mkdirSync(outsideDir, { recursive: true });
+        mkdirSync(stateDir, { recursive: true });
+
+        const outsideSecret = path.join(outsideDir, "secret.key");
+        writeFileSync(outsideSecret, "leaked-outside-bearer-secret\n", {
+          mode: 0o600,
+        });
+
+        // 1. Ancestor symlink descriptor pointing to outsideDir.
+        const outsideDescriptor = path.join(outsideDir, "omlx-runtime.json");
+        writeFileSync(
+          outsideDescriptor,
+          JSON.stringify({
+            version: 1,
+            provider: "omlx",
+            base_url: "http://127.0.0.1:8000",
+            api_key: "leaked-via-ancestor-symlink",
+          }),
+          "utf8",
+        );
+        const symlinkParent = path.join(baseDir, "linked-state");
+        symlinkSync(outsideDir, symlinkParent);
+        const escapedDescriptorPath = path.join(
+          symlinkParent,
+          "omlx-runtime.json",
+        );
+
+        expect(
+          inspectLocalArenaOmlxDescriptor(
+            escapedDescriptorPath,
+            assertLoopbackUrl,
+          ),
+        ).toEqual({ kind: "absent" });
+        const ancestorCache = new ArenaOmlxDescriptorCache({
+          assertLoopback: assertLoopbackUrl,
+        });
+        expect(ancestorCache.readState(escapedDescriptorPath)).toEqual({
+          kind: "absent",
+        });
+
+        // 2. Hard-linked (nlink=2) API keyfile must never be accepted or sent as Bearer auth.
+        const hardlinkedKey = path.join(stateDir, "hardlinked.key");
+        linkSync(outsideSecret, hardlinkedKey);
+        const descriptorWithHardlinkedKey = path.join(
+          stateDir,
+          "omlx-runtime.json",
+        );
+        writeFileSync(
+          descriptorWithHardlinkedKey,
+          JSON.stringify({
+            version: 1,
+            provider: "omlx",
+            base_url: "http://127.0.0.1:8000",
+            api_key_file: hardlinkedKey,
+          }),
+          "utf8",
+        );
+
+        const inspectedHardlink = inspectLocalArenaOmlxDescriptor(
+          descriptorWithHardlinkedKey,
+          assertLoopbackUrl,
+        );
+        expect(inspectedHardlink.kind).toBe("omlx");
+        if (inspectedHardlink.kind === "omlx") {
+          expect(inspectedHardlink.descriptor.apiKey).toBeUndefined();
+        }
+
+        const seenAuthHeaders: Array<string | null> = [];
+        const caller = createLoopbackLlmCaller({
+          descriptorFile: descriptorWithHardlinkedKey,
+          environment: { LINGER_OMLX_API_KEY_FILE: hardlinkedKey },
+          fetchImpl: async (_input, init) => {
+            const headers = new Headers(init?.headers);
+            seenAuthHeaders.push(headers.get("authorization"));
+            return new Response(
+              JSON.stringify({
+                choices: [{ message: { content: "ok" } }],
+                usage: { prompt_tokens: 1, completion_tokens: 1 },
+              }),
+              {
+                status: 200,
+                headers: { "content-type": "application/json" },
+              },
+            );
+          },
+        });
+        await caller({
+          modelId: "qwen3-local",
+          messages: [{ role: "user", content: "check auth" }],
+          maxTokens: 16,
+        });
+        expect(seenAuthHeaders).toEqual([null]);
+
+        // 3. Hard-linked (nlink=2) descriptor itself must be rejected.
+        const hardlinkDescSource = path.join(stateDir, "desc-source.json");
+        const hardlinkDesc = path.join(stateDir, "desc-hardlink.json");
+        writeFileSync(
+          hardlinkDescSource,
+          JSON.stringify({
+            version: 1,
+            provider: "omlx",
+            base_url: "http://127.0.0.1:8000",
+            api_key: "hardlinked-desc-secret",
+          }),
+          "utf8",
+        );
+        linkSync(hardlinkDescSource, hardlinkDesc);
+        expect(
+          inspectLocalArenaOmlxDescriptor(hardlinkDesc, assertLoopbackUrl),
+        ).toEqual({ kind: "absent" });
+        const hardlinkCache = new ArenaOmlxDescriptorCache({
+          assertLoopback: assertLoopbackUrl,
+        });
+        expect(hardlinkCache.readState(hardlinkDesc)).toEqual({
+          kind: "absent",
+        });
+
+        // 4. Ancestor-symlink API keyfile must be rejected.
+        const escapedKeyPath = path.join(symlinkParent, "secret.key");
+        const descriptorWithEscapedKey = path.join(
+          stateDir,
+          "escaped-key-desc.json",
+        );
+        writeFileSync(
+          descriptorWithEscapedKey,
+          JSON.stringify({
+            version: 1,
+            provider: "omlx",
+            base_url: "http://127.0.0.1:8000",
+            api_key_file: escapedKeyPath,
+          }),
+          "utf8",
+        );
+        const inspectedEscapedKey = inspectLocalArenaOmlxDescriptor(
+          descriptorWithEscapedKey,
+          assertLoopbackUrl,
+        );
+        expect(inspectedEscapedKey.kind).toBe("omlx");
+        if (inspectedEscapedKey.kind === "omlx") {
+          expect(inspectedEscapedKey.descriptor.apiKey).toBeUndefined();
+        }
+      });
+
+      it("rejects direct and TOCTOU mkfifo on descriptor and keyfile without freezing the Node event loop (<50ms) and leaks 0 FDs", async () => {
+        const dir = makeTempDir();
+        const descriptorPath = path.join(dir, "omlx-runtime.json");
+        const keyFilePath = path.join(dir, "omlx.key");
+        const fifoStaging = path.join(dir, "trap.fifo");
+
+        // Spawn a background safety unblocker ONLY in case an unpatched sync
+        // read blocks the main thread; patched code returns in <5ms so the
+        // worker never even fires before termination.
+        const spawnSafetyUnblocker = (fifoPath: string) =>
+          new Worker(
+            `
+            const fs = require("node:fs");
+            const { workerData } = require("node:worker_threads");
+            setTimeout(() => {
+              try {
+                const fd = fs.openSync(workerData.fifoPath, fs.constants.O_WRONLY | (fs.constants.O_NONBLOCK ?? 0));
+                fs.closeSync(fd);
+              } catch {}
+            }, 250);
+          `,
+            { eval: true, workerData: { fifoPath } },
+          );
+
+        // 1. Direct mkfifo on descriptor and keyfile across inspect + cache.
+        execFileSync("mkfifo", [descriptorPath], { windowsHide: true });
+        execFileSync("mkfifo", [keyFilePath], { windowsHide: true });
+
+        let heartbeats = 0;
+        const heartbeatTimer = setInterval(() => {
+          heartbeats += 1;
+        }, 5);
+        try {
+          const directStart = performance.now();
+          expect(
+            inspectLocalArenaOmlxDescriptor(descriptorPath, assertLoopbackUrl),
+          ).toEqual({ kind: "absent" });
+          const cache = new ArenaOmlxDescriptorCache({
+            assertLoopback: assertLoopbackUrl,
+          });
+          expect(cache.readState(descriptorPath)).toEqual({ kind: "absent" });
+          expect(performance.now() - directStart).toBeLessThan(50);
+
+          // 2. TOCTOU regular-file -> mkfifo swap right before descriptor read.
+          renameSync(descriptorPath, fifoStaging);
+          writeFileSync(
+            descriptorPath,
+            JSON.stringify({
+              version: 1,
+              provider: "omlx",
+              base_url: "http://127.0.0.1:8000",
+              api_key: "decoy",
+            }),
+            "utf8",
+          );
+          let descSwapped = false;
+          fsAccessCounts.beforeSyncRead = (targetPath) => {
+            if (!descSwapped && targetPath === descriptorPath) {
+              descSwapped = true;
+              unlinkSync(descriptorPath);
+              renameSync(fifoStaging, descriptorPath);
+            }
+          };
+
+          const unblocker1 = spawnSafetyUnblocker(descriptorPath);
+          const toctouDescStart = performance.now();
+          const toctouDescResult = inspectLocalArenaOmlxDescriptor(
+            descriptorPath,
+            assertLoopbackUrl,
+          );
+          const toctouDescElapsed = performance.now() - toctouDescStart;
+          await unblocker1.terminate();
+          fsAccessCounts.beforeSyncRead = undefined;
+          expect(descSwapped).toBe(true);
+          expect(toctouDescResult).toEqual({ kind: "absent" });
+          expect(toctouDescElapsed).toBeLessThan(50);
+
+          // 3. TOCTOU regular-file -> mkfifo swap right before readPrivateKeyFile.
+          renameSync(descriptorPath, fifoStaging);
+          unlinkSync(keyFilePath);
+          writeFileSync(keyFilePath, "benign-secret-before-swap\n", {
+            mode: 0o600,
+          });
+          writeFileSync(
+            descriptorPath,
+            JSON.stringify({
+              version: 1,
+              provider: "omlx",
+              base_url: "http://127.0.0.1:8000",
+              api_key_file: keyFilePath,
+            }),
+            "utf8",
+          );
+          let keySwapped = false;
+          fsAccessCounts.beforeSyncRead = (targetPath) => {
+            if (!keySwapped && targetPath === keyFilePath) {
+              keySwapped = true;
+              unlinkSync(keyFilePath);
+              renameSync(fifoStaging, keyFilePath);
+            }
+          };
+          const unblocker2 = spawnSafetyUnblocker(keyFilePath);
+          const toctouKeyStart = performance.now();
+          const toctouKeyState = cache.readState(descriptorPath, {
+            forceRevalidate: true,
+          });
+          const toctouKeyElapsed = performance.now() - toctouKeyStart;
+          await unblocker2.terminate();
+          fsAccessCounts.beforeSyncRead = undefined;
+          expect(keySwapped).toBe(true);
+          expect(toctouKeyState.kind).toBe("omlx");
+          if (toctouKeyState.kind === "omlx") {
+            expect(toctouKeyState.descriptor.apiKey).toBeUndefined();
+          }
+          expect(toctouKeyElapsed).toBeLessThan(50);
+
+          // Confirm event loop remained responsive and timer heartbeats advance.
+          await new Promise((resolve) => setTimeout(resolve, 25));
+          expect(heartbeats).toBeGreaterThanOrEqual(2);
+
+          // 4. Restore benign single-link descriptor + keyfile and verify 0 FD leaks across repeated cycles.
+          unlinkSync(keyFilePath);
+          writeFileSync(keyFilePath, "clean-omlx-key-confined\n", {
+            mode: 0o600,
+          });
+          const cleanCache = new ArenaOmlxDescriptorCache({
+            assertLoopback: assertLoopbackUrl,
+          });
+          // Warm up once before measuring baseline open FD count.
+          const warmState = cleanCache.readState(descriptorPath, {
+            forceRevalidate: true,
+          });
+          expect(warmState).toEqual({
+            kind: "omlx",
+            descriptor: {
+              version: 1,
+              baseUrl: "http://127.0.0.1:8000",
+              apiKey: "clean-omlx-key-confined",
+            },
+          });
+
+          const fdsBefore = countOpenFds();
+          for (let i = 0; i < 40; i += 1) {
+            const state = cleanCache.readState(descriptorPath, {
+              forceRevalidate: true,
+            });
+            expect(state.kind).toBe("omlx");
+            inspectLocalArenaOmlxDescriptor(descriptorPath, assertLoopbackUrl);
+          }
+          const fdsAfter = countOpenFds();
+          expect(fdsAfter - fdsBefore).toBe(0);
+        } finally {
+          clearInterval(heartbeatTimer);
+          fsAccessCounts.beforeSyncRead = undefined;
+        }
+      });
+    },
+  );
 });

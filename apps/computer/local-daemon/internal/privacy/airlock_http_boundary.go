@@ -5,12 +5,13 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
-	"reflect"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 )
 
 const maxReadOnlyBodyConsecutiveEmptyReads = 100
@@ -34,23 +35,74 @@ func (o *onceReadCloser) Close() error {
 	return o.closeFn()
 }
 
+// detachedCloseBody guards an inbound net/http.Server request body passed into
+// httputil.ReverseProxy so early-rejection Close calls in ReverseProxy or
+// AirlockRoundTripper do not synchronously close net/http's server body and
+// trigger transfer.go's 256 KiB drain before Connection: close is flushed.
+// Reads after Close return http.ErrBodyReadAfterClose, while net/http.Server
+// retains ownership of the underlying request body and closes it in
+// finishRequest after writing the response.
+type detachedCloseBody struct {
+	rc     io.ReadCloser
+	closed atomic.Bool
+}
+
+func (b *detachedCloseBody) Read(p []byte) (int, error) {
+	if b.closed.Load() {
+		return 0, http.ErrBodyReadAfterClose
+	}
+	return b.rc.Read(p)
+}
+
+func (b *detachedCloseBody) Close() error {
+	b.closed.Store(true)
+	return nil
+}
+
+// DetachServerProxyRequestBody returns a shallow clone of r whose non-empty
+// request body is wrapped so httputil.ReverseProxy and http.RoundTripper
+// early-rejection Close calls do not synchronously close net/http.Server's
+// underlying request body before Connection: close is flushed. It is a no-op
+// for nil, http.NoBody, zero-length unframed, or already-detached bodies.
+func DetachServerProxyRequestBody(r *http.Request) *http.Request {
+	if r == nil || r.Body == nil || r.Body == http.NoBody {
+		return r
+	}
+	if r.ContentLength == 0 && len(r.TransferEncoding) == 0 {
+		return r
+	}
+	if _, ok := r.Body.(*detachedCloseBody); ok {
+		return r
+	}
+	cp := *r
+	cp.Body = &detachedCloseBody{rc: r.Body}
+	return &cp
+}
+
 // roundTripBodyGuard enforces Go's http.RoundTripper contract: caller req.Body
-// is never mutated and is closed exactly once on every non-passthrough exit.
+// is never mutated and is closed exactly once on every non-passthrough exit,
+// except when wrapping a raw live net/http.Server body directly (where
+// net/http.Server owns Close in finishRequest after flushing Connection: close).
 type roundTripBodyGuard struct {
-	orig        io.ReadCloser
-	once        sync.Once
-	handedToNxt bool
+	orig            io.ReadCloser
+	once            sync.Once
+	handedToNxt     bool
+	skipCloseOnExit bool
 }
 
 func newRoundTripBodyGuard(req *http.Request) *roundTripBodyGuard {
 	if req == nil {
 		return &roundTripBodyGuard{}
 	}
-	return &roundTripBodyGuard{orig: req.Body}
+	_, detached := req.Body.(*detachedCloseBody)
+	return &roundTripBodyGuard{
+		orig:            req.Body,
+		skipCloseOnExit: !detached && req.Context().Value(http.ServerContextKey) != nil,
+	}
 }
 
 func (g *roundTripBodyGuard) closeOnce() error {
-	if g == nil || g.orig == nil {
+	if g == nil || g.orig == nil || g.skipCloseOnExit {
 		return nil
 	}
 	var err error
@@ -147,18 +199,34 @@ func mayHaveUnreadRequestBody(r *http.Request) bool {
 	return r != nil && (r.ContentLength != 0 || len(r.TransferEncoding) > 0 || (r.Body != nil && r.Body != http.NoBody))
 }
 
-// isReverseProxyNoopCloseBody reports whether body is net/http/httputil's
-// unexported noopCloseReader wrapper. ReverseProxy wraps non-zero-length
-// outbound bodies in noopCloseReader so RoundTrip cannot close the inbound
-// body; calling Close therefore cannot interrupt a blocked peek Read.
-func isReverseProxyNoopCloseBody(body io.ReadCloser) bool {
-	if body == nil {
+// isInboundServerOrigin reports whether r carries exported net/http server-request
+// markers (a live http.Server context or inbound RemoteAddr/RequestURI).
+func isInboundServerOrigin(r *http.Request) bool {
+	if r == nil {
 		return false
 	}
-	t := reflect.TypeOf(body)
-	return t != nil && t.Kind() == reflect.Pointer &&
-		t.Elem().PkgPath() == "net/http/httputil" &&
-		t.Elem().Name() == "noopCloseReader"
+	return r.Context().Value(http.ServerContextKey) != nil || r.RemoteAddr != "" || r.RequestURI != ""
+}
+
+// isProxiedServerRequest reports whether an outbound RoundTrip request
+// originated from an inbound server or httputil.ReverseProxy rather than an
+// in-process HTTP client. It relies strictly on exported, Go-version-independent
+// net/http request/context fields and our own detached body wrapper, with zero
+// reflection on unexported stdlib types.
+func isProxiedServerRequest(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	if isInboundServerOrigin(r) {
+		return true
+	}
+	if _, ok := r.Body.(*detachedCloseBody); ok {
+		return true
+	}
+	if trace := httptrace.ContextClientTrace(r.Context()); trace != nil && trace.Got1xxResponse != nil {
+		return true
+	}
+	return false
 }
 
 // PrepareServerRequest enforces pre-proxy HTTP boundary invariants (protocol
@@ -167,7 +235,8 @@ func isReverseProxyNoopCloseBody(body io.ReadCloser) bool {
 // httputil.ReverseProxy backed by t. It also binds a post-body inbound trailer
 // observer on the returned request context so undeclared HTTP/2 trailing
 // headers populated on origReq after ReverseProxy drains the body still fail
-// closed inside AirlockRoundTripper.
+// closed inside AirlockRoundTripper, and detaches non-empty server request
+// bodies so early rejections never trigger net/http's synchronous body drain.
 func (t *AirlockRoundTripper) PrepareServerRequest(
 	w http.ResponseWriter,
 	origReq *http.Request,
@@ -175,10 +244,10 @@ func (t *AirlockRoundTripper) PrepareServerRequest(
 	target *url.URL,
 ) (*http.Request, bool) {
 	if t == nil || t.core == nil || t.core.policy.Config().Mode == PolicyModeOff {
-		return cleanReq, false
+		return DetachServerProxyRequestBody(cleanReq), false
 	}
 	if w == nil || cleanReq == nil {
-		return cleanReq, false
+		return DetachServerProxyRequestBody(cleanReq), false
 	}
 	checkReq := origReq
 	if checkReq == nil {
@@ -222,7 +291,7 @@ func (t *AirlockRoundTripper) PrepareServerRequest(
 		})
 		outReq = outReq.WithContext(ctx)
 	}
-	return outReq, false
+	return DetachServerProxyRequestBody(outReq), false
 }
 
 func auditRequestWithTarget(r *http.Request, target *url.URL) *http.Request {
@@ -251,8 +320,8 @@ func auditRequestWithTarget(r *http.Request, target *url.URL) *http.Request {
 // read-only requests fail closed immediately with Connection: close and zero
 // body reads using t's configured Airlock core (trusted session, target host
 // classification, local/enterprise audit emission, reason headers, and
-// structured error details) so ReverseProxy's noopCloseReader never reaches
-// RoundTrip with a stalled read-only body.
+// structured error details) so a stalled read-only body never reaches
+// ReverseProxy or RoundTrip.
 func (t *AirlockRoundTripper) PrepareServerReadOnlyRequest(
 	w http.ResponseWriter,
 	r *http.Request,
@@ -341,7 +410,15 @@ func checkReadOnlyBody(isHandler bool, r *http.Request) (hasBody bool, consumedE
 	if err := ctx.Err(); err != nil {
 		return false, false, false, nil, err
 	}
-	if r.ContentLength > 0 || len(r.TransferEncoding) > 0 || isReverseProxyNoopCloseBody(r.Body) {
+	if !isHandler {
+		if isInboundServerOrigin(r) && r.ContentLength == 0 && len(r.TransferEncoding) == 0 {
+			return false, true, false, nil, nil
+		}
+		if isProxiedServerRequest(r) {
+			return true, false, true, nil, nil
+		}
+	}
+	if r.ContentLength > 0 || len(r.TransferEncoding) > 0 {
 		return true, false, false, nil, nil
 	}
 	body := r.Body
@@ -716,6 +793,7 @@ func (c *airlockCore) inspectRequestHeaders(r *http.Request) (*inspectedRequest,
 			totalBytes += int64(len(name))
 			appendReadOnlyTextSlot(name, true, &slots)
 			appendCompactTokenSubScans(name, strictTracker, &slots)
+			appendCompactShiftedBase64Slots3378(name, strictTracker, &slots)
 		}
 		for idx, val := range vals {
 			trimmed := strings.TrimSpace(val)
@@ -780,6 +858,7 @@ func (c *airlockCore) inspectRequestHeaders(r *http.Request) (*inspectedRequest,
 			structuredOnly := lowerName == "if-none-match" && isBenignETagValue(trimmed)
 			appendReadOnlyTextSlot(trimmed, structuredOnly, &slots)
 			appendCompactTokenSubScans(trimmed, strictTracker, &slots)
+			appendCompactShiftedBase64Slots3378(trimmed, strictTracker, &slots)
 			appendStringEncodedInspectionSlots(trimmed, strictTracker, &slots)
 			appendBoundedPercentDecodedSlots(trimmed, structuredOnly, strictTracker, &slots)
 		}

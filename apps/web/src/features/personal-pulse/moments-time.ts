@@ -1,4 +1,15 @@
+import { dayKey } from "@/lib/date-format";
+
 import type { PersonalMomentsEditionSlot } from "./queries";
+
+export function shiftDayKey(rawDay: string, deltaDays: number): string {
+  const parts = rawDay.split("-").map(Number);
+  const year = parts[0] ?? new Date().getFullYear();
+  const month = (parts[1] ?? 1) - 1;
+  const day = parts[2] ?? 1;
+  const d = new Date(year, month, day + deltaDays);
+  return dayKey(d);
+}
 
 function localHourForDate(date: Date, timeZone?: string): number {
   if (!timeZone) {

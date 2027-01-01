@@ -2,7 +2,6 @@ package privacy
 
 import (
 	"bytes"
-	"encoding/base64"
 	"strings"
 	"unicode"
 	"unicode/utf16"
@@ -223,12 +222,22 @@ func appendNestedPathPercentDecodes(s string, emit func(string), depthExceeded *
 }
 
 // needsInvisibleOrFullwidthNormalize returns false with zero allocations for
-// all pure-ASCII strings and for non-ASCII strings without invisible format
+// all clean ASCII strings and for non-ASCII strings without invisible format/C1
 // runes, confusables, or ASCII-adjacent spacing combining marks.
 func needsInvisibleOrFullwidthNormalize(s string) bool {
+	if len(s) >= 64 && isAllCleanASCIIAndWSFast3502(s) {
+		return false
+	}
+	if len(s) >= fastStrictJSONMinBytes3338 {
+		return needsInvisibleOrFullwidthNormalizeFast3445(s)
+	}
 	for i := 0; i < len(s); i++ {
-		if s[i] >= 0x80 {
+		c := s[i]
+		if c >= 0x80 {
 			return needsInvisibleOrFullwidthNormalizeSlow3305(s, i)
+		}
+		if isNonWhitespaceASCIICtrl3338(c) {
+			return true
 		}
 	}
 	return false
@@ -318,6 +327,9 @@ func decodeUTF16TextIfLikely(b []byte) (string, bool) {
 	}
 	pairs := len(payload) / 2
 	if !hasBOM {
+		if len(payload) >= 256 && bytes.Count(payload, []byte{0})*4 < len(payload) {
+			return "", false
+		}
 		evenZero, oddZero := 0, 0
 		for i := 0; i < len(payload); i += 2 {
 			if payload[i] == 0 {
@@ -512,28 +524,24 @@ func looksLikeStandaloneBase643236(raw string) bool {
 	}
 	nonWS := 0
 	lineCount := 0
-	firstLineLen := 0
-	uniformNarrow := true
+	maxLineLen := 0
 	allOrdinaryProse := true
 	allWordOrIdent := true
 	hasPadOrStdSym := false
 	hasMixedSignal := false
 	sawPad := false
 
+	hasCR := strings.IndexByte(trimmed, '\r') >= 0
 	start := 0
-	for start <= len(trimmed) {
-		nl := strings.IndexByte(trimmed[start:], '\n')
+	for start < len(trimmed) {
+		lineStart := start
 		var line string
-		if nl < 0 {
-			line = trimmed[start:]
-			start = len(trimmed) + 1
-		} else {
-			line = trimmed[start : start+nl]
-			start += nl + 1
+		line, start = nextLineBreak3432(trimmed, start, hasCR)
+		if len(line) > 0 && (line[0] == ' ' || line[0] == '\t' || line[len(line)-1] == ' ' || line[len(line)-1] == '\t' || line[len(line)-1] == '\r') {
+			line = strings.Trim(line, " \t\r")
 		}
-		line = strings.Trim(line, " \t\r")
 		if line == "" {
-			if lineCount > 0 && start <= len(trimmed) {
+			if lineCount > 0 && start < len(trimmed) {
 				return false
 			}
 			continue
@@ -541,13 +549,8 @@ func looksLikeStandaloneBase643236(raw string) bool {
 		if sawPad {
 			return false
 		}
-		if lineCount == 0 {
-			firstLineLen = len(line)
-			if firstLineLen != 1 && firstLineLen != 2 {
-				uniformNarrow = false
-			}
-		} else if uniformNarrow && len(line) != firstLineLen && (start <= len(trimmed) || len(line) > firstLineLen) {
-			uniformNarrow = false
+		if len(line) > maxLineLen {
+			maxLineLen = len(line)
 		}
 		padInLine := 0
 		for i := 0; i < len(line); i++ {
@@ -583,16 +586,24 @@ func looksLikeStandaloneBase643236(raw string) bool {
 		}
 		if !isOrdinaryProseWord(line) && !isAllUpperASCIIWord(line) &&
 			!isUpperSnakeCaseIdentifier(line) &&
+			!isSafeSnakeCaseCodeIdentifier3305(line) &&
 			!(isLowercaseBenignPathSlug(line) && !hasEdgeOrConsecutiveSlugSep(line)) &&
 			!isCamelCaseCodeIdentifier(line) {
 			allWordOrIdent = false
 		}
 		lineCount++
+		if !sawPad && len(line) <= 4 && start <= len(trimmed) && start-lineStart <= 8 {
+			if reps, nextPos := countRepeatingShortLine3445(trimmed, trimmed[lineStart:start], start); reps > 0 {
+				nonWS += reps * len(line)
+				lineCount += reps
+				start = nextPos
+			}
+		}
 	}
 	if nonWS < 12 {
 		return false
 	}
-	narrowStack := uniformNarrow && ((firstLineLen == 1 && lineCount >= 12) || (firstLineLen == 2 && lineCount >= 8))
+	narrowStack := maxLineLen <= 3 && lineCount >= 8 && nonWS >= 12
 	if lineCount > 1 && !narrowStack && (!hasMixedSignal || allOrdinaryProse || (allWordOrIdent && !hasPadOrStdSym)) {
 		return false
 	}
@@ -600,115 +611,21 @@ func looksLikeStandaloneBase643236(raw string) bool {
 }
 
 // appendMultilineWrappedBase64Slots scans multi-line strings (including
-// prose-prefixed or space/tab-indented wrapped base64 blocks) for contiguous
-// runs of >=2 base64 lines, joining and decoding each run with bounded budgets.
+// prose-prefixed, space/tab-indented, Markdown/code-prefixed, and
+// blank-line-separated wrapped base64 blocks) for runs of >=2 base64 lines,
+// joining and decoding each run with fail-closed bounded budgets.
 func appendMultilineWrappedBase64Slots(raw string, depth int, trusted opaqueTokenChecker, slots *[]textSlot) {
-	if !strings.ContainsAny(raw, "\r\n") {
+	if strings.IndexByte(raw, '\n') < 0 && strings.IndexByte(raw, '\r') < 0 {
 		return
 	}
-	maxEncoded := base64.StdEncoding.EncodedLen(maxMultimodalBase64InspectBytes)
-	var run []string
-	runBytes := 0
-	runsChecked := 0
-
-	flushRun := func() {
-		if len(run) < 2 {
-			run = run[:0]
-			runBytes = 0
+	if sawBlank := scanMultilineWrappedBase64Pass3338(raw, false, depth, trusted, slots); sawBlank {
+		if trusted != nil && trusted(strictDoSAbortedQueryKind, "") {
 			return
 		}
-		lines := run
-		totalLen := runBytes
-		run = run[:0]
-		runBytes = 0
-
-		allOrdinaryProse := true
-		allWordOrSnake := true
-		hasPadOrStdSym := false
-		for _, ln := range lines {
-			if !isOrdinaryProseWord(ln) {
-				allOrdinaryProse = false
-			}
-			if !isOrdinaryProseWord(ln) && !isAllUpperASCIIWord(ln) &&
-				!isUpperSnakeCaseIdentifier(ln) &&
-				!(isLowercaseBenignPathSlug(ln) && !hasEdgeOrConsecutiveSlugSep(ln)) &&
-				!isCamelCaseCodeIdentifier(ln) {
-				allWordOrSnake = false
-			}
-			if strings.ContainsAny(ln, "+/=") {
-				hasPadOrStdSym = true
-			}
-		}
-		if allOrdinaryProse && !isNarrowUniformBase64Stack3305(lines) {
-			return
-		}
-		if totalLen > maxEncoded {
-			if trusted != nil && !allWordOrSnake {
-				trusted(strictOversizedBase64RecordKind, "oversized_base64")
-			}
-			return
-		}
-		if totalLen < 12 || runsChecked >= 64 {
-			return
-		}
-		runsChecked++
-		joined := strings.Join(lines, "")
-		decoded, ok := decodeBoundedBase64(joined)
-		if !ok {
-			return
-		}
-		if isValidAuditableTextBytes(decoded) {
-			inspectDecodedBase64Bytes(joined, decoded, depth, trusted, slots)
-			return
-		}
-		if _, isUTF16 := decodeUTF16TextIfLikely(decoded); isUTF16 {
-			inspectDecodedBase64Bytes(joined, decoded, depth, trusted, slots)
-			return
-		}
-		if _, isUTF32 := decodeUTF32TextIfLikely(decoded); isUTF32 {
-			inspectDecodedBase64Bytes(joined, decoded, depth, trusted, slots)
-			return
-		}
-		// For non-text binary decoded from a multi-line run, arm the Strict
-		// auto-block tracker when the run has wrapped-base64 structure
-		// (including narrow uniform line widths 2/3/4/6 and uneven >=40B wraps)
-		// while preserving stacked benign code identifiers.
-		runTrusted := opaqueTokenChecker(nil)
-		if shouldTrustMultilineWrappedBinary3290(lines, decoded, hasPadOrStdSym, allWordOrSnake, allOrdinaryProse) {
-			runTrusted = trusted
-		}
-		inspectDecodedBase64Bytes(joined, decoded, depth, runTrusted, slots)
+		scanMultilineWrappedBase64Pass3338(raw, true, depth, trusted, slots)
 	}
+}
 
-	start := 0
-	for start <= len(raw) {
-		nl := strings.IndexByte(raw[start:], '\n')
-		var line string
-		if nl < 0 {
-			line = raw[start:]
-			start = len(raw) + 1
-		} else {
-			line = raw[start : start+nl]
-			start += nl + 1
-		}
-		trimmed := strings.Trim(line, " \t\r")
-		if trimmed == "" || !isCompactBase64Token(trimmed) {
-			flushRun()
-			continue
-		}
-		if strings.ContainsRune(trimmed, '/') && (isMediaTypeShape(trimmed) || looksLikeBenignSlashToken(trimmed)) {
-			flushRun()
-			continue
-		}
-		if isUUIDShapeStrict(trimmed) || isGitSHAShape(trimmed) || isPureHexString(trimmed) || isDatedProtocolTag(trimmed) {
-			flushRun()
-			continue
-		}
-		run = append(run, trimmed)
-		runBytes += len(trimmed)
-		if strings.HasSuffix(trimmed, "=") {
-			flushRun()
-		}
-	}
-	flushRun()
+func scanMultilineWrappedBase64Pass3338(raw string, allowBlankLines bool, depth int, trusted opaqueTokenChecker, slots *[]textSlot) bool {
+	return scanMultilineWrappedBase64Pass3502(raw, allowBlankLines, depth, trusted, slots)
 }

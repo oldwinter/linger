@@ -138,6 +138,9 @@ type Options struct {
 	// When nil and StateDirectory is set, Daemon initializes a default Manager
 	// beneath <StateDirectory>/worktrees.
 	Worktrees *worktree.Manager
+	// UIAdvisorModel optionally names an explicit high-capability model for
+	// out-of-band Computer-Use and Browser-Use Advisor escalations.
+	UIAdvisorModel string
 	// LocalModels runs owner-chosen localmodels library actions; nil
 	// refuses each with TOOL_NOT_INSTALLED.
 	LocalModels LocalModelLibrary
@@ -261,6 +264,13 @@ type LocalToolBinder interface {
 	Bind(context.Context, provider.OperationSpec, mcpproxy.OperationIdentity, *mcpproxy.Set) error
 	// BindUI runs after Bind and publishes the script entry over its drivers.
 	BindUI(context.Context, provider.OperationSpec, mcpproxy.OperationIdentity, *mcpproxy.Set) error
+}
+
+// preparedLocalToolAdopter is optional: a LocalToolBinder that updates bound
+// start-time OperationSpec fields (such as Prompt and UIAdvisor) when a
+// speculatively prepared MCP Set is adopted by run.start implements it.
+type preparedLocalToolAdopter interface {
+	AdoptOperationSpec(mcpproxy.OperationIdentity, provider.OperationSpec)
 }
 
 // localToolPrewarmer is optional: a LocalToolBinder that can discover its tool
@@ -575,6 +585,9 @@ type Daemon struct {
 	agentTaskWorktree   atomic.Bool
 	lookAroundWakeCheck wakeCheckFunc
 	workspaceGrantRoots map[string]lingercontext.WorkspaceGrant
+	// localPluginSetup holds whether the current Agent Service declared
+	// serviceFeaturePluginSetup in its welcome.
+	localPluginSetup atomic.Bool
 	// authorityRevision counts, under admissionMu, the commands that can change
 	// what an accepted Operation may start with: Registration snapshots, Agent
 	// Runner commands and Context commands. A start whose revision is unchanged
@@ -621,6 +634,7 @@ type Daemon struct {
 	systemTelemetry          SystemTelemetryProvider
 	localAiControl           *LocalAiController
 	telemetryTracker         *telemetry.Tracker
+	uiAdvisorModel           string
 	// dialNetwork opens and closes one connection for the reachability check
 	// after a failed model call; nil dials for real.
 	dialNetwork         func(ctx context.Context, network, address string) error
@@ -855,12 +869,20 @@ func New(options Options) (*Daemon, error) {
 				setter.SetMemoryArbiter(sharedArbiter)
 			}
 		}
+		if localMedia != nil && localMedia.yieldPublisher != nil {
+			if pubSetter, ok := options.LocalModels.(interface {
+				SetMemoryArbiterYieldPublisher(*localmodels.MemoryArbiterYieldPublisher)
+			}); ok {
+				pubSetter.SetMemoryArbiterYieldPublisher(localMedia.yieldPublisher)
+			}
+		}
 	}
 	audioProvider := resolveDefaultAudioProvider(options.AudioProvider, options.StateDirectory, options.LocalModelsStateDir, options.LocalModels, sharedArbiter)
 	if localMedia != nil && audioProvider != nil {
 		localMedia.SetAudioMemoryProbe(audioProvider.ResidentMemory)
 	}
 	d := &Daemon{
+		uiAdvisorModel:                 strings.TrimSpace(options.UIAdvisorModel),
 		controlPlane:                   options.ControlPlane,
 		pinnedMinimalSkills:            options.PinnedMinimalSkills,
 		identityStore:                  options.IdentityStore,

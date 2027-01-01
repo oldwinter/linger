@@ -37,6 +37,7 @@ import {
   type RearviewStatus,
 } from "./rearview-client";
 import {
+  normalizeRearviewEntries,
   RearviewEntriesDrawer,
   RearviewSnapshotDialog,
 } from "./rearview-entries-drawer";
@@ -120,7 +121,7 @@ export function RearviewLedgerCard({
       .then(([nextStatus, nextEntries]) => {
         if (cancelled) return;
         setStatus(nextStatus);
-        setEntries(Array.isArray(nextEntries) ? nextEntries : EMPTY_ENTRIES);
+        setEntries(normalizeRearviewEntries(nextEntries));
         setErrorText(null);
       })
       .catch(() => {

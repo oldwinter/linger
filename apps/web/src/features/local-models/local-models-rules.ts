@@ -525,10 +525,25 @@ function recommendationRank(
   }
 }
 
+function objectItems<T>(entries: readonly T[] | null | undefined): T[] {
+  return Array.isArray(entries)
+    ? entries.filter(
+        (entry): entry is T =>
+          entry !== null && typeof entry === "object" && !Array.isArray(entry),
+      )
+    : [];
+}
+
+function safeBytes(value: unknown): number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0
+    ? value
+    : 0;
+}
+
 function poolLoadedModelBytes(pool: LocalModelPool): number {
-  const holders = Array.isArray(pool.holders) ? pool.holders : [];
-  return holders.reduce(
-    (sum, holder) => (holder.kind === "model" ? sum + holder.bytes : sum),
+  return objectItems(pool?.holders).reduce(
+    (sum, holder) =>
+      holder.kind === "model" ? sum + safeBytes(holder.bytes) : sum,
     0,
   );
 }
@@ -538,14 +553,17 @@ export function modelFitsPoolCapacity(
   view: LocalModelsView,
   model: LocalModel,
 ): boolean {
-  const pools = Array.isArray(view?.pools) ? view.pools : [];
+  const pools = objectItems(view?.pools);
   if (model.pool === undefined) return pools.length === 0;
   const pool = poolOf(view, model.pool);
   if (!pool) return true;
-  if (model.memory_bytes > pool.total_bytes) return false;
+  if (model.memory_bytes > safeBytes(pool.total_bytes)) return false;
   if (model.host_ram_bytes && model.host_ram_bytes > 0) {
     const systemPool = pools.find((item) => item.kind === "system");
-    if (systemPool && model.host_ram_bytes > systemPool.total_bytes) {
+    if (
+      systemPool &&
+      model.host_ram_bytes > safeBytes(systemPool.total_bytes)
+    ) {
       return false;
     }
   }
@@ -562,12 +580,12 @@ export function modelFitsCurrentMemory(
   model: LocalModel,
 ): boolean {
   if (!modelFitsPoolCapacity(view, model)) return false;
-  const pools = Array.isArray(view?.pools) ? view.pools : [];
+  const pools = objectItems(view?.pools);
   if (model.pool === undefined) return pools.length === 0;
   const pool = poolOf(view, model.pool);
   if (!pool) return true;
   const roomNow = Math.min(
-    pool.total_bytes,
+    safeBytes(pool.total_bytes),
     poolFreeBytes(pool) + poolLoadedModelBytes(pool),
   );
   if (model.memory_bytes > roomNow) return false;
@@ -575,7 +593,7 @@ export function modelFitsCurrentMemory(
     const systemPool = pools.find((item) => item.kind === "system");
     if (systemPool) {
       const systemRoomNow = Math.min(
-        systemPool.total_bytes,
+        safeBytes(systemPool.total_bytes),
         poolFreeBytes(systemPool) + poolLoadedModelBytes(systemPool),
       );
       if (model.host_ram_bytes > systemRoomNow) return false;
@@ -645,9 +663,17 @@ function assignRecommendations(
   return result;
 }
 
+function modelRecord(entry: unknown): entry is LocalModelView {
+  if (!entry || typeof entry !== "object") return false;
+  const model = (entry as { model?: unknown }).model;
+  return Boolean(model) && typeof model === "object" && !Array.isArray(model);
+}
+
 /** The library as one list: by status, then memory-aware recommendation / best_for_host, then featured, then fit. */
 export function modelEntries(view: LocalModelsView): ModelEntry[] {
-  const models = Array.isArray(view?.models) ? view.models : [];
+  const models = (Array.isArray(view?.models) ? view.models : []).filter(
+    modelRecord,
+  );
   const baseEntries: ModelEntry[] = models.map((item) => ({
     ...item,
     status: modelStatus(item.model),
@@ -679,15 +705,14 @@ export function modelEntries(view: LocalModelsView): ModelEntry[] {
 
 /** The pool a model lives in; none when it fits nowhere or the pool is unreported. */
 export function poolOf(view: LocalModelsView, poolId: string | undefined) {
-  if (poolId === undefined || !Array.isArray(view?.pools)) return undefined;
-  return view.pools.find((pool) => pool.id === poolId);
+  if (poolId === undefined) return undefined;
+  return objectItems(view?.pools).find((pool) => pool.id === poolId);
 }
 
 function gpuName(view: LocalModelsView, pool: LocalModelPool) {
-  const gpus = Array.isArray(view.computer?.host?.gpus)
-    ? view.computer.host.gpus
-    : [];
-  return gpus.find((gpu) => gpu.index === pool.gpu_index)?.name;
+  const gpus = objectItems(view.computer?.host?.gpus);
+  const name = gpus.find((gpu) => gpu.index === pool.gpu_index)?.name;
+  return typeof name === "string" ? name : undefined;
 }
 
 /** A pool's full name: "GPU 0 · RTX 4090", "System memory", "Unified memory". */
@@ -739,17 +764,22 @@ export function formatGigabytes(bytes: number, t: Translate) {
 }
 
 export function poolFreeBytes(pool: LocalModelPool) {
-  return Math.max(0, pool.total_bytes - pool.used_bytes);
+  return Math.max(
+    0,
+    safeBytes(pool?.total_bytes) - safeBytes(pool?.used_bytes),
+  );
 }
 
 /** Memory held by known models and foundation components in one pool. */
 export function poolHolderBytes(pool: LocalModelPool) {
-  const holders = Array.isArray(pool.holders) ? pool.holders : [];
-  return holders.reduce((sum, holder) => sum + holder.bytes, 0);
+  return objectItems(pool?.holders).reduce(
+    (sum, holder) => sum + safeBytes(holder.bytes),
+    0,
+  );
 }
 
 function poolResidualBytes(pool: LocalModelPool) {
-  return Math.max(0, pool.used_bytes - poolHolderBytes(pool));
+  return Math.max(0, safeBytes(pool?.used_bytes) - poolHolderBytes(pool));
 }
 
 /**
@@ -759,9 +789,9 @@ function poolResidualBytes(pool: LocalModelPool) {
  */
 export function poolOtherBytes(pool: LocalModelPool) {
   const residual = poolResidualBytes(pool);
-  if (!Array.isArray(pool.external_holders)) return residual;
-  const listed = pool.external_holders.reduce(
-    (sum, holder) => sum + holder.bytes,
+  if (!Array.isArray(pool?.external_holders)) return residual;
+  const listed = objectItems(pool.external_holders).reduce(
+    (sum, holder) => sum + safeBytes(holder.bytes),
     0,
   );
   return Math.min(residual, listed);
@@ -782,20 +812,20 @@ export function poolReclaimableBytes(pool: LocalModelPool) {
 }
 
 function maxHardwareCapacity(view: LocalModelsView) {
-  const pools = Array.isArray(view?.pools) ? view.pools : [];
+  const pools = objectItems(view?.pools);
   const gpus = pools.filter((pool) => pool.kind === "gpu");
   if (gpus.length) {
-    const hostGpus = Array.isArray(view.computer?.host?.gpus)
-      ? view.computer.host.gpus
-      : [];
+    const hostGpus = objectItems(view.computer?.host?.gpus);
     return Math.max(
-      ...gpus.map((pool) => pool.total_bytes),
-      ...(hostGpus.length ? hostGpus.map((gpu) => gpu.total_bytes) : [0]),
+      ...gpus.map((pool) => safeBytes(pool.total_bytes)),
+      ...(hostGpus.length
+        ? hostGpus.map((gpu) => safeBytes(gpu.total_bytes))
+        : [0]),
     );
   }
-  const unifiedOrSystem = pools.map((pool) => pool.total_bytes);
+  const unifiedOrSystem = pools.map((pool) => safeBytes(pool.total_bytes));
   if (unifiedOrSystem.length) return Math.max(...unifiedOrSystem);
-  return view.computer?.host?.ram_total_bytes ?? 0;
+  return safeBytes(view.computer?.host?.ram_total_bytes);
 }
 
 const GIB = 1024 ** 3;
@@ -839,12 +869,12 @@ export function memoryReclaimable(
   ) {
     return false;
   }
-  const viewPools = Array.isArray(view?.pools) ? view.pools : [];
+  const viewPools = objectItems(view?.pools);
   if (reason.memory_kind === "ram") {
     const systemPools = viewPools.filter((pool) => pool.kind === "system");
     const ramCapacity = Math.max(
-      view.computer?.host?.ram_total_bytes ?? 0,
-      ...systemPools.map((pool) => pool.total_bytes),
+      safeBytes(view.computer?.host?.ram_total_bytes),
+      ...systemPools.map((pool) => safeBytes(pool.total_bytes)),
       0,
     );
     return (
@@ -882,7 +912,9 @@ const hostBlockerPriority = [
  * unsupported GPU). Null once any model is downloadable or active.
  */
 export function hostBlocker(view: LocalModelsView): HostBlockerReason | null {
-  const models = Array.isArray(view?.models) ? view.models : [];
+  const models = (Array.isArray(view?.models) ? view.models : []).filter(
+    modelRecord,
+  );
   if (!view.available || !models.length) return null;
   const hasDownloadableOrActive = models.some(({ model }) => {
     const status = modelStatus(model);
@@ -1023,7 +1055,7 @@ export function loadCheck(
       ? { canForce: model.error.can_force }
       : {}),
     freeBytes: poolFreeBytes(pool),
-    kept: (Array.isArray(pool.holders) ? pool.holders : []).filter(
+    kept: objectItems(pool.holders).filter(
       (holder) => !loaded.some((entry) => entry.model.id === holder.id),
     ),
     loaded,

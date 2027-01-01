@@ -421,11 +421,12 @@ describe("Open Kitchen live viewport and Take Over loop", () => {
     expect(await screen.findByText("github.com")).toBeVisible();
     expect(screen.getByText("example.org")).toBeVisible();
 
-    // Sign out of github.com only.
-    const signOutButtons = screen.getAllByRole("button", {
-      name: /^Sign out$/i,
-    });
-    fireEvent.click(signOutButtons[0]!);
+    expect(
+      screen.getByRole("button", { name: "Sign out: example.org" }),
+    ).toHaveTextContent("Sign out");
+    fireEvent.click(
+      screen.getByRole("button", { name: "Sign out: github.com" }),
+    );
     await waitFor(() => {
       expect(bridge.clearSiteSession).toHaveBeenCalledWith("github.com");
     });
@@ -570,7 +571,9 @@ describe("Open Kitchen live viewport and Take Over loop", () => {
       })),
     });
     render(<OpenKitchenSessionsSection />);
-    const signOutBtn = await screen.findByRole("button", { name: "Sign out" });
+    const signOutBtn = await screen.findByRole("button", {
+      name: "Sign out: github.com",
+    });
     fireEvent.click(signOutBtn);
     fireEvent.click(signOutBtn);
     expect(clearSiteSession).toHaveBeenCalledTimes(1);

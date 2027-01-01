@@ -1,10 +1,68 @@
-import { describe, expect, it } from "vitest";
+// @vitest-environment jsdom
 
-import { retainWorkingSince, workingDuration } from "./working-duration";
+import { act, renderHook } from "@testing-library/react";
+import { describe, expect, it, vi } from "vitest";
+
+import {
+  retainWorkingSince,
+  useWorkingClock,
+  workingDuration,
+} from "./working-duration";
 
 const start = Date.parse("2026-11-14T10:00:00Z");
 
 describe("working duration", () => {
+  it("pauses the working clock while hidden and catches up on return", () => {
+    vi.useFakeTimers({ now: start });
+    const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(true);
+    const remove = vi.spyOn(document, "removeEventListener");
+    try {
+      const { result, rerender, unmount } = renderHook(() =>
+        useWorkingClock(["room-a"]),
+      );
+      act(() => {
+        vi.advanceTimersByTime(60_000);
+      });
+      expect(result.current.now).toBe(start);
+      hidden.mockReturnValue(false);
+      act(() => {
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
+      expect(result.current.now).toBe(start + 60_000);
+      act(() => {
+        vi.advanceTimersByTime(10_000);
+      });
+      rerender();
+      act(() => {
+        vi.advanceTimersByTime(5_000);
+      });
+      expect(result.current.now).toBe(start + 75_000);
+      hidden.mockReturnValue(true);
+      act(() => {
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
+      act(() => {
+        vi.advanceTimersByTime(60_000);
+      });
+      expect(result.current.now).toBe(start + 75_000);
+      hidden.mockReturnValue(false);
+      act(() => {
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
+      expect(vi.getTimerCount()).toBe(1);
+      unmount();
+      expect(remove).toHaveBeenCalledWith(
+        "visibilitychange",
+        expect.any(Function),
+      );
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      hidden.mockRestore();
+      remove.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
   it("remembers when a Room started and forgets it when it stops", () => {
     const first = retainWorkingSince(["room-a"], {}, start);
     expect(first).toEqual({ "room-a": start });

@@ -1,6 +1,7 @@
 package privacy
 
 import (
+	"bytes"
 	"encoding/binary"
 	"strings"
 	"unicode"
@@ -37,6 +38,9 @@ func decodeUTF32TextIfLikely(b []byte) (string, bool) {
 	}
 	count := len(payload) / 4
 	if !hasBOM {
+		if len(payload) >= 256 && bytes.Count(payload, []byte{0})*4 < len(payload) {
+			return "", false
+		}
 		leHighZero, beHighZero := 0, 0
 		for i := 0; i < len(payload); i += 4 {
 			if payload[i+2] == 0 && payload[i+3] == 0 && (payload[i] != 0 || payload[i+1] != 0) {
@@ -111,8 +115,12 @@ func isStrictOpaqueShortRawURLBinary3265(compact string, decoded []byte) bool {
 	if isPureHexString(compact) || isPureHexOrHyphenHex(compact) || isLowercasePrefixHexID(compact) ||
 		isAllUpperASCIIWord(compact) ||
 		(isLowercaseBenignPathSlug(compact) && !hasEdgeOrConsecutiveSlugSep(compact)) ||
-		isUpperSnakeCaseIdentifier(compact) || allASCIIBase10(compact) ||
-		isCamelCaseCodeIdentifier(compact) {
+		isBenignLowerKebabBEMSlug3502(compact) ||
+		isBenignCLIFlagToken3366(compact) ||
+		(isUpperSnakeCaseIdentifier(compact) && !hasUpperSnakeExplicitBinary3338(decoded)) ||
+		allASCIIBase10(compact) ||
+		isCamelCaseCodeIdentifier(compact) ||
+		isHyphenatedTitleCaseHeaderName3445(compact) {
 		return false
 	}
 	var (

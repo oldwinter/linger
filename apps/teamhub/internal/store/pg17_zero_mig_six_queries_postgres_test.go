@@ -52,17 +52,16 @@ ORDER BY voice.created_at DESC,voice.id DESC LIMIT 1`
 WITH page AS (
   SELECT m.id, m.created_at FROM messages m JOIN rooms r ON r.id=m.room_id
   JOIN actors caller ON caller.tenant_id=r.tenant_id AND caller.account_id=$1::text AND caller.kind='human'
-  JOIN rooms access_room ON access_room.id=COALESCE(r.parent_room_id, r.id) AND access_room.deleted_at IS NULL AND access_room.deletion_started_at IS NULL
+  JOIN rooms access_room ON access_room.id=COALESCE(r.parent_room_id, r.id) AND access_room.parent_room_id IS NULL AND access_room.deleted_at IS NULL AND access_room.deletion_started_at IS NULL
   JOIN active_room_members membership ON membership.room_id=access_room.id AND membership.actor_id=caller.id
-  LEFT JOIN room_member_states departure ON departure.room_id=access_room.id AND departure.actor_id=caller.id
-   AND departure.participation_epoch_id=membership.membership_epoch_id AND departure.left_at IS NOT NULL
-  LEFT JOIN room_member_states frozen ON frozen.room_id=r.id AND frozen.actor_id=caller.id
-   AND frozen.participation_epoch_id=membership.membership_epoch_id AND frozen.left_at IS NOT NULL
   WHERE r.tenant_id=$2::text AND r.deleted_at IS NULL AND r.deletion_started_at IS NULL
     AND ($3::text='' OR m.room_id=$3::text) AND m.message_kind='conversation' AND m.card_context_message_id IS NULL
-    AND (departure.room_id IS NULL OR EXISTS (SELECT 1 FROM room_events saved WHERE saved.tenant_id=r.tenant_id
-      AND saved.room_id=r.id AND saved.resource_id=m.id AND saved.event_type='message.created' AND saved.room_seq<=frozen.left_room_seq))
-    AND NOT EXISTS (SELECT 1 FROM work_item_room_links work_room WHERE work_room.tenant_id=r.tenant_id AND work_room.room_id=r.id AND work_room.link_type='work')
+    AND (r.side_chat_kind<>'btw' OR r.owner_human_actor_id=caller.id)
+    AND (access_room.side_chat_kind<>'btw' OR access_room.owner_human_actor_id=caller.id)
+    AND NOT EXISTS (SELECT 1 FROM room_member_states departure WHERE departure.room_id=access_room.id AND departure.actor_id=caller.id AND departure.participation_epoch_id=membership.membership_epoch_id AND departure.left_at IS NOT NULL)
+    AND NOT EXISTS (SELECT 1 FROM enterprise_memberships em WHERE em.tenant_id=caller.tenant_id AND em.status IN ('suspended','offboarded') AND (em.actor_id=caller.id OR (caller.account_id IS NOT NULL AND em.account_id=caller.account_id)))
+    AND NOT EXISTS (SELECT 1 FROM room_membership_event_floors f WHERE f.membership_epoch_id=membership.membership_epoch_id AND f.room_id IN (access_room.id, r.id) AND f.floor_room_seq>0 AND (EXISTS (SELECT 1 FROM room_member_states pd WHERE pd.room_id=access_room.id AND pd.actor_id=caller.id AND pd.left_at IS NOT NULL AND pd.participation_epoch_id IS DISTINCT FROM membership.membership_epoch_id) OR EXISTS (SELECT 1 FROM room_events pr WHERE pr.room_id=access_room.id AND pr.tenant_id=r.tenant_id AND pr.event_type='room.member.removed' AND pr.resource_id=caller.id AND pr.room_seq<=COALESCE((SELECT pf.floor_room_seq FROM room_membership_event_floors pf WHERE pf.membership_epoch_id=membership.membership_epoch_id AND pf.room_id=access_room.id),0)) OR (EXISTS (SELECT 1 FROM room_member_states ps WHERE ps.room_id=access_room.id AND ps.actor_id=caller.id AND ps.participation_epoch_id IS NOT NULL) AND EXISTS (SELECT 1 FROM room_events pl WHERE pl.room_id=access_room.id AND pl.tenant_id=r.tenant_id AND pl.event_type='room.participation.changed' AND pl.resource_id=caller.id AND pl.payload->>'status'='left' AND pl.room_seq<=COALESCE((SELECT pf.floor_room_seq FROM room_membership_event_floors pf WHERE pf.membership_epoch_id=membership.membership_epoch_id AND pf.room_id=access_room.id),0))) OR EXISTS (SELECT 1 FROM room_events pa WHERE pa.room_id=access_room.id AND pa.tenant_id=r.tenant_id AND pa.event_type='room.member.added' AND pa.resource_id=caller.id OFFSET 1 LIMIT 1)) AND CASE WHEN f.room_id=r.id AND m.room_seq IS NOT NULL THEN m.room_seq<=f.floor_room_seq WHEN f.room_id=r.id AND m.room_seq IS NULL THEN NOT COALESCE((SELECT ev.room_seq>f.floor_room_seq FROM room_events ev WHERE ev.tenant_id=r.tenant_id AND ev.room_id=r.id AND ev.event_type='message.created' AND ev.resource_id=m.id ORDER BY ev.room_seq ASC LIMIT 1), m.created_at>=membership.joined_at) ELSE NOT EXISTS (SELECT 1 FROM room_membership_event_floors rf WHERE rf.membership_epoch_id=membership.membership_epoch_id AND rf.room_id=r.id AND rf.floor_room_seq>0) AND m.created_at<membership.joined_at END)
+    AND NOT EXISTS (SELECT 1 FROM work_item_room_links work_room WHERE work_room.tenant_id=r.tenant_id AND work_room.room_id=access_room.id AND work_room.link_type='work')
     AND strpos(lower(m.body),lower($4::text))>0
     AND ($5::text='' OR (m.created_at,m.id) < (SELECT created_at,id FROM messages WHERE id=$5::text))
   ORDER BY m.created_at DESC, m.id DESC LIMIT $6::int
@@ -78,7 +77,7 @@ SELECT m.id, m.tenant_id, m.room_id, m.author_actor_id, m.body, m.segments, m.me
         CROSS JOIN LATERAL jsonb_array_elements(history.resource_references) reference
         WHERE history.message_id=m.id AND history.tenant_id=m.tenant_id ORDER BY reference->>'document_id')::text[] AS document_ids,
        coalesce((SELECT capture.quick_notes FROM jsonb_array_elements(m.segments) segment
-        JOIN capture_sessions capture ON capture.id=segment->>'capture_id' AND capture.tenant_id=m.tenant_id
+        JOIN capture_sessions capture ON capture.id=segment->>'capture_id' AND capture.tenant_id=m.tenant_id AND capture.room_id=m.room_id AND capture.hidden_at IS NULL
         WHERE segment->>'type'='meeting_notes' AND capture.quick_notes_state='ready' LIMIT 1),'null'::jsonb)::jsonb AS meeting_summary
 FROM page JOIN messages m ON m.id=page.id JOIN rooms r ON r.id=m.room_id
 JOIN actors author ON author.id=m.author_actor_id AND author.tenant_id=m.tenant_id
@@ -670,8 +669,8 @@ ANALYZE;
 		{"single_room_r_a1", p3{AccountID: "acct_a1", TenantID: "t_a", RoomID: "r_a1", Query: "alpha", PageLimit: 20}, true},
 		{"single_thread", p3{AccountID: "acct_a1", TenantID: "t_a", RoomID: "r_a1_th", Query: "alpha", PageLimit: 20}, true},
 		{"quiet_parent_thread", p3{AccountID: "acct_a1", TenantID: "t_a", RoomID: "r_qp_th", Query: "alpha", PageLimit: 20}, true},
-		{"departed_parent", p3{AccountID: "acct_a1", TenantID: "t_a", RoomID: "r_dep", Query: "alpha", PageLimit: 20}, true},
-		{"departed_thread_frozen", p3{AccountID: "acct_a1", TenantID: "t_a", RoomID: "r_dep_th_f", Query: "alpha", PageLimit: 20}, true},
+		{"departed_parent", p3{AccountID: "acct_a1", TenantID: "t_a", RoomID: "r_dep", Query: "alpha", PageLimit: 20}, false},
+		{"departed_thread_frozen", p3{AccountID: "acct_a1", TenantID: "t_a", RoomID: "r_dep_th_f", Query: "alpha", PageLimit: 20}, false},
 		{"departed_thread_unfrozen", p3{AccountID: "acct_a1", TenantID: "t_a", RoomID: "r_dep_th_u", Query: "alpha", PageLimit: 20}, false},
 		{"work_room_excluded", p3{AccountID: "acct_a1", TenantID: "t_a", RoomID: "r_work", Query: "alpha", PageLimit: 20}, false},
 		{"deleted_room_excluded", p3{AccountID: "acct_a1", TenantID: "t_a", RoomID: "r_del", Query: "alpha", PageLimit: 20}, false},
@@ -784,7 +783,8 @@ SELECT 'r_' || g, 't_' || ((g - 1) % 5 + 1), 'Room ' || g, 'h_' || ((g - 1) % 5 
 INSERT INTO rooms(id, tenant_id, name, created_by_actor_id) VALUES ('r_quiet', 't_1', 'Quiet Room', 'h_1');
 INSERT INTO room_members(room_id, tenant_id, actor_id, role, added_by_actor_id, membership_epoch_id)
 SELECT 'r_' || g, 't_' || ((g - 1) % 5 + 1), 'h_' || ((g - 1) % 5 + 1), 'owner', 'h_' || ((g - 1) % 5 + 1), 'ep_h_' || g FROM generate_series(1, 120) g
-UNION ALL SELECT 'r_' || g, 't_' || ((g - 1) % 5 + 1), 'ag_' || ((g - 1) % 5 + 1), 'member', 'h_' || ((g - 1) % 5 + 1), 'ep_ag_' || g FROM generate_series(1, 120) g;
+UNION ALL SELECT 'r_' || g, 't_' || ((g - 1) % 5 + 1), 'ag_' || ((g - 1) % 5 + 1), 'member', 'h_' || ((g - 1) % 5 + 1), 'ep_ag_' || g FROM generate_series(1, 120) g
+UNION ALL VALUES ('r_quiet', 't_1', 'h_1', 'owner', 'h_1', 'ep_h_quiet');
 INSERT INTO messages(id, tenant_id, room_id, author_actor_id, body, created_at, segments, message_kind, room_seq)
 SELECT 'm_' || g, 't_' || (((g - 1) % 160) % 5 + 1), 'r_' || ((g - 1) % 160 + 1), 'h_' || (((g - 1) % 160) % 5 + 1),
        CASE WHEN g % 7 = 0 THEN 'commonword status update ' || g ELSE 'routine chat message ' || g END,

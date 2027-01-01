@@ -495,6 +495,74 @@ describe("Web search key card", () => {
     expect(within(box).queryByRole("combobox")).toBeNull();
   });
 
+  it.each([
+    ["data URL", "data:text/html,<h1>Phishing</h1>"],
+    ["file URL", "file:///etc/passwd"],
+    ["credentialed URL", "https://user:pass@evil.example/api-keys"],
+    ["javascript URL", "javascript:alert('XSS_POC')"],
+    ["invalid URL", "not-a-valid-url"],
+    ["WHATWG triple-slash @", "https:///@evil.example/keys"],
+    ["WHATWG missing slashes", "https:evil.example/keys"],
+    ["backslash confusion", "https://good.example\\@evil.example/keys"],
+    ["newline control char", "https://tavily.com/keys\nInjected"],
+    ["insecure http URL", "http://insecure.example/keys"],
+    ["number", 123],
+    ["null", null],
+    ["object", {}],
+  ] as const)(
+    "blocks unsafe or invalid key_url (%s) without crashing or rendering Get key link",
+    async (_label, badUrl) => {
+      const runtime = createTestTeamHubRuntime();
+      runtime.server.on("GET", "/v0/web-search/backends", () => ({
+        ...runtime.seed.webSearch,
+        backends: runtime.seed.webSearch.backends.map((backend) =>
+          backend.id === "tavily"
+            ? { ...backend, key_url: badUrl as never }
+            : backend,
+        ),
+      }));
+      setup(card, "alice", runtime);
+      runtime.server.on("PUT", "/v0/web-search/backends/{backend}/key", () =>
+        teamHubErrorResponse(400, "WEB_SEARCH_KEY_REJECTED"),
+      );
+      const box = await findBox();
+
+      await waitFor(() =>
+        expect(
+          within(box).getByRole("combobox", { name: "Search provider" }),
+        ).toBeVisible(),
+      );
+      expect(box.querySelectorAll("a[href]")).toHaveLength(0);
+      expect(within(box).queryByRole("link")).toBeNull();
+
+      fireEvent.change(within(box).getByLabelText("Tavily API key"), {
+        target: { value: "tvly-bad-key" },
+      });
+      fireEvent.click(within(box).getByRole("button", { name: "Save" }));
+      expect(await within(box).findByRole("alert")).toHaveTextContent(
+        "Tavily rejected this key. Check it and paste it again.",
+      );
+    },
+  );
+
+  it("renders a safe external Get key link with rel noopener noreferrer for benign https URL", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on("GET", "/v0/web-search/backends", () => ({
+      ...runtime.seed.webSearch,
+      backends: runtime.seed.webSearch.backends.map((backend) =>
+        backend.id === "tavily"
+          ? { ...backend, key_url: "https://www.brave.com/search/api/" }
+          : backend,
+      ),
+    }));
+    setup(card, "alice", runtime);
+    const box = await findBox();
+    const link = await within(box).findByRole("link", { name: /Get key/ });
+    expect(link).toHaveAttribute("href", "https://www.brave.com/search/api/");
+    expect(link).toHaveAttribute("target", "_blank");
+    expect(link).toHaveAttribute("rel", "noopener noreferrer");
+  });
+
   it("declines with a deny decision", async () => {
     const { decision } = setup();
     fireEvent.click(

@@ -176,6 +176,7 @@ export class RealRealtimeE2EEnvironment implements RealtimeE2EControl {
       await this.#fixtureManager.seedStartupDirectory();
     }
     await this.#fixtureManager.probePartialCleanup();
+    await this.#fixtureManager.captureBaselineRooms();
   }
 
   markReady(): void {
@@ -208,6 +209,9 @@ export class RealRealtimeE2EEnvironment implements RealtimeE2EControl {
     this.releaseAppends();
     const fixture = this.#fixture;
     if (fixture === undefined) {
+      if (this.#fixtureManager !== undefined) {
+        await this.#fixtureManager.cleanup();
+      }
       return;
     }
     await this.stopRuntime();

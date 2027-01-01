@@ -68,16 +68,40 @@ export function QueuedMessagesBar({
   const outletContext = useRoomOutletContext();
   const restoreDraft = onRestoreDraft ?? outletContext.insertComposerDraft;
   const expertMode = useInterfaceMode()?.simple === false;
-  const cancelingIdsRef = useRef(new Set<string>());
+  const pendingIdsRef = useRef<Set<string>>(new Set());
   const restoredIdsRef = useRef(new Set<string>());
+  const mountedRef = useRef(true);
   const [recoveryMsgs, setRecoveryMsgs] = useState<
     typeof recoveryLingerxMessages | null
   >(null);
   const [fallback, setFallback] = useState<QueuedWithdrawFallbackEntry | null>(
     null,
   );
-  const safeItems = Array.isArray(items) ? items : [];
+  const safeItems = Array.isArray(items)
+    ? items.filter(
+        (item): item is TeamHubRoomQueuedMessage =>
+          Boolean(item) &&
+          typeof item === "object" &&
+          typeof item.message_id === "string" &&
+          item.message_id.length > 0,
+      )
+    : [];
   const hasItems = safeItems.length > 0;
+  const activeRoomId = safeItems[0]?.room_id;
+  const activeRoomIdRef = useRef<string | undefined>(activeRoomId);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    const pendingIds = pendingIdsRef.current;
+    return () => {
+      mountedRef.current = false;
+      pendingIds.clear();
+    };
+  }, []);
+
+  useEffect(() => {
+    activeRoomIdRef.current = activeRoomId;
+  }, [activeRoomId]);
 
   useEffect(() => {
     if (!hasItems || recoveryMsgs) return;
@@ -96,7 +120,6 @@ export function QueuedMessagesBar({
     };
   }, [hasItems, recoveryMsgs]);
 
-  const activeRoomId = safeItems[0]?.room_id;
   const visibleFallback =
     fallback &&
     (!activeRoomId || !fallback.roomId || fallback.roomId === activeRoomId)
@@ -105,14 +128,36 @@ export function QueuedMessagesBar({
 
   if (!hasItems && !actionError && !visibleFallback) return null;
 
+  async function handleSteerItem(item: TeamHubRoomQueuedMessage) {
+    const lockKey = `${item.room_id ?? ""}:${item.message_id}`;
+    if (pendingIdsRef.current.has(lockKey)) return;
+    pendingIdsRef.current.add(lockKey);
+    try {
+      await onSteer(item.message_id);
+    } catch {
+      // Errors are surfaced by onSteer / actionError.
+    } finally {
+      pendingIdsRef.current.delete(lockKey);
+    }
+  }
+
   async function handleCancelItem(item: TeamHubRoomQueuedMessage) {
-    if (cancelingIdsRef.current.has(item.message_id)) return;
-    cancelingIdsRef.current.add(item.message_id);
+    const lockKey = `${item.room_id ?? ""}:${item.message_id}`;
+    if (pendingIdsRef.current.has(lockKey)) return;
+    pendingIdsRef.current.add(lockKey);
     try {
       const [outcome, mod] = await Promise.all([
         onCancel(item.message_id),
         loadRecoveryModule(),
       ]);
+      if (!mountedRef.current) return;
+      if (
+        item.room_id &&
+        activeRoomIdRef.current &&
+        activeRoomIdRef.current !== item.room_id
+      ) {
+        return;
+      }
       const next = mod.applyWithdrawnDraftRecovery({
         itemId: item.message_id,
         onDismiss: () => setFallback(null),
@@ -127,7 +172,7 @@ export function QueuedMessagesBar({
     } catch {
       // Errors are surfaced by onCancel / actionError; never restore on failure.
     } finally {
-      cancelingIdsRef.current.delete(item.message_id);
+      pendingIdsRef.current.delete(lockKey);
     }
   }
 
@@ -205,7 +250,7 @@ export function QueuedMessagesBar({
                             data-testid={`queued-message-steer-${item.message_id}`}
                             data-voice-risk="never"
                             disabled={Boolean(pendingAction)}
-                            onClick={() => void onSteer(item.message_id)}
+                            onClick={() => void handleSteerItem(item)}
                             size="compact"
                             title={t(
                               composerMessages.queuedMessageSteerNowHint,

@@ -148,6 +148,8 @@ func TestReadOnlySweepRoutePolicyMatchesActionPolicyTable(t *testing.T) {
 		{http.MethodGet, "/api/agent/v1/library/gallery"},
 		{http.MethodGet, "/api/agent/v1/meetings/memo"},
 		{http.MethodGet, "/api/agent/v1/meetings/transcript"},
+		{http.MethodGet, "/api/agent/v1/meetings/preferences"},
+		{http.MethodGet, "/api/agent/v1/meetings/templates"},
 	} {
 		if !readOnlySweepAllowedRoute(tc.method, tc.path, tc.path) {
 			t.Errorf("expected fixed read_only_sweep route %s %s to be allowed", tc.method, tc.path)
@@ -187,6 +189,13 @@ func TestReadOnlySweepRoutePolicyMatchesActionPolicyTable(t *testing.T) {
 		{http.MethodPost, "/api/agent/v1/meetings/speakers/set"},
 		{http.MethodPost, "/api/agent/v1/meetings/speakers/delete"},
 		{http.MethodPost, "/api/agent/v1/meetings/hide"},
+		{http.MethodPut, "/api/agent/v1/meetings/preferences"},
+		{http.MethodPost, "/api/agent/v1/meetings/templates"},
+		{http.MethodPatch, "/api/agent/v1/meetings/templates/:templateId"},
+		{http.MethodDelete, "/api/agent/v1/meetings/templates/:templateId"},
+		{http.MethodPut, "/api/agent/v1/meetings/templates/:templateId/favorite"},
+		{http.MethodPut, "/api/agent/v1/meetings/series-defaults/:calendarSeriesId"},
+		{http.MethodDelete, "/api/agent/v1/meetings/series-defaults/:calendarSeriesId"},
 	} {
 		if readOnlySweepAllowedRoute(tc.method, tc.path, tc.path) {
 			t.Errorf("expected non-sweep route %s %s to be denied", tc.method, tc.path)

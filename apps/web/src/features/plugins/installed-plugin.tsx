@@ -3,7 +3,7 @@ import {
   PlugSocketIcon,
   SparklesIcon,
 } from "@hugeicons/core-free-icons";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { Link, useSearchParams } from "react-router";
 
 import { Button } from "@/components/ui/button";
@@ -14,9 +14,10 @@ import {
   canPairChannel,
   hasAcpRuntimeCapability,
   needsRuntimeSetup,
+  normalizeLocalPlugin,
   resolvePluginCapabilities,
+  usableWithoutInstall,
 } from "@/features/local-computer/local-plugin";
-import { PluginLogo } from "@/features/local-computer/local-plugin-brand";
 import { SettingRow, SettingsSection } from "@/features/settings/settings-ui";
 import type { TeamHubLocalComputerPlugin } from "@/features/teamhub/teamhub-types";
 import { commonMessages } from "@/i18n/common.messages";
@@ -24,6 +25,7 @@ import type { Translate } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
+import { PluginIcon } from "./plugin-icon";
 import {
   canDisconnect,
   connectorAction,
@@ -57,12 +59,29 @@ function pluginIssue(plugin: TeamHubLocalComputerPlugin) {
     return plugin.status === "error"
       ? pluginsMessages.statusNeedsAttention
       : null;
-  if (plugin.connectors?.length && !hasAcpRuntimeCapability(plugin)) {
-    const connectorError = plugin.connectors.some((c) => c.status === "error");
+  const connectors = Array.isArray(plugin.connectors)
+    ? plugin.connectors.filter(
+        (c): c is NonNullable<typeof c> => Boolean(c) && typeof c === "object",
+      )
+    : [];
+  if (connectors.length && !hasAcpRuntimeCapability(plugin)) {
+    const connectorError = connectors.some((c) => c.status === "error");
     if (plugin.status !== "error" || connectorError) return null;
   }
+  const allowedEnv = Array.isArray(plugin.allowed_env)
+    ? plugin.allowed_env.filter(
+        (field): field is NonNullable<typeof field> =>
+          Boolean(field) && typeof field === "object",
+      )
+    : [];
   if (plugin.status === "authentication_required")
-    return plugin.allowed_env.some((field) => field.required && field.secret)
+    // An account replaces the key, so ask for a key only where it is in use.
+    return allowedEnv.some(
+      (field) =>
+        field.required &&
+        field.secret &&
+        (!plugin.sign_in || plugin.configured_env_keys.includes(field.key)),
+    )
       ? pluginsMessages.statusApiKeyRequired
       : pluginsMessages.statusSignInRequired;
   if (!plugin.installed) return pluginsMessages.statusNotInstalled;
@@ -71,49 +90,25 @@ function pluginIssue(plugin: TeamHubLocalComputerPlugin) {
     : pluginsMessages.statusNeedsAttention;
 }
 
-function PluginIcon({
-  plugin,
-  large = false,
-}: {
-  plugin: TeamHubLocalComputerPlugin;
-  large?: boolean;
-}) {
-  return (
-    <span
-      className={cn(
-        "flex shrink-0 items-center justify-center border border-border",
-        large ? "size-15 rounded-2xl" : "size-9 rounded-[10px]",
-      )}
-    >
-      {plugin.icon_svg || hasAcpRuntimeCapability(plugin) ? (
-        <PluginLogo iconSvg={plugin.icon_svg} size={large ? 42 : 25} />
-      ) : (
-        <Icon
-          icon={
-            resolvePluginCapabilities(plugin).includes("connector")
-              ? PlugSocketIcon
-              : SparklesIcon
-          }
-          size={large ? 34 : 20}
-        />
-      )}
-    </span>
-  );
-}
-
 export function PluginRow({
   online,
-  plugin,
+  plugin: rawPlugin,
   search,
   disabled,
   onConfigure,
   onRetryCredentials,
   onAuthorize,
   onToggle,
-}: PluginProps & { search: string; onToggle: (enabled: boolean) => void }) {
+  onUpdate,
+}: PluginProps & {
+  onUpdate?: () => void;
+  search: string;
+  onToggle: (enabled: boolean) => void;
+}) {
   const t = useT();
+  const plugin = normalizeLocalPlugin(rawPlugin) ?? rawPlugin;
   const issue = pluginIssue(plugin);
-  const connectors = plugin.connectors ?? [];
+  const connectors = Array.isArray(plugin.connectors) ? plugin.connectors : [];
   const connector = connectors.length === 1 ? connectors[0] : undefined;
   const states = connectors.map((c) => connectorState(online, plugin, c));
   const state =
@@ -126,13 +121,17 @@ export function PluginRow({
     state && connector
       ? connectorAction(state, connector.transport)
       : undefined;
-  const subtitle = issue
-    ? t(issue)
-    : state && state !== "available"
-      ? t(connectorLabels[state])
-      : !plugin.enabled && !needsRuntimeSetup(plugin)
-        ? t(pluginsMessages.statusDisabled)
-        : pluginCategory(plugin, t);
+  const installing = plugin.install?.state === "installing";
+  const setup = needsRuntimeSetup(plugin);
+  const subtitle = installing
+    ? t(computersMessages.autoInstallHint)
+    : issue
+      ? t(issue)
+      : state && state !== "available"
+        ? t(connectorLabels[state])
+        : !plugin.enabled && !setup
+          ? t(pluginsMessages.statusDisabled)
+          : pluginCategory(plugin, t);
   return (
     <li className="group relative flex items-center gap-3 py-3.5">
       <Link
@@ -141,7 +140,10 @@ export function PluginRow({
         className="flex min-w-0 flex-1 items-center gap-3 after:absolute after:inset-0 after:rounded-lg hover:after:bg-muted/40 focus-visible:outline-none focus-visible:after:ring-2 focus-visible:after:ring-ring"
         to={{ search }}
       >
-        <PluginIcon plugin={plugin} />
+        <PluginIcon
+          capabilities={resolvePluginCapabilities(plugin)}
+          iconSvg={plugin.icon_svg}
+        />
         <span className="min-w-0">
           <span className="block text-sm font-medium [overflow-wrap:anywhere]">
             {plugin.name}
@@ -149,13 +151,20 @@ export function PluginRow({
           <span
             className={cn(
               "block text-xs",
-              issue ? "text-app-danger" : "text-muted-foreground",
+              issue && !installing
+                ? "text-app-danger"
+                : "text-muted-foreground",
             )}
           >
             {subtitle}
           </span>
         </span>
       </Link>
+      {onUpdate ? (
+        <Button size="compact" disabled={disabled} onClick={onUpdate}>
+          {t(pluginsMessages.update)}
+        </Button>
+      ) : null}
       {connector && action ? (
         <Button
           className="relative"
@@ -175,24 +184,29 @@ export function PluginRow({
         >
           {t(commonMessages.retry)}
         </Button>
-      ) : needsRuntimeSetup(plugin) ? (
-        <Button size="compact" disabled={disabled} onClick={onConfigure}>
-          {t(
-            plugin.enabled
-              ? computersMessages.acpConfigure
-              : computersMessages.setUp,
-          )}
-        </Button>
       ) : (
-        <input
-          aria-label={t(pluginsMessages.enableAria, { name: plugin.name })}
-          checked={plugin.enabled}
-          className="agent-connector-switch"
-          disabled={disabled || !resolvePluginCapabilities(plugin).length}
-          onChange={(event) => onToggle(event.target.checked)}
-          role="switch"
-          type="checkbox"
-        />
+        <>
+          {setup ? (
+            <Button size="compact" disabled={disabled} onClick={onConfigure}>
+              {t(
+                plugin.enabled
+                  ? computersMessages.acpConfigure
+                  : computersMessages.setUp,
+              )}
+            </Button>
+          ) : null}
+          {!setup || usableWithoutInstall(plugin) ? (
+            <input
+              aria-label={t(pluginsMessages.enableAria, { name: plugin.name })}
+              checked={plugin.enabled}
+              className="agent-connector-switch"
+              disabled={disabled || !resolvePluginCapabilities(plugin).length}
+              onChange={(event) => onToggle(event.target.checked)}
+              role="switch"
+              type="checkbox"
+            />
+          ) : null}
+        </>
       )}
       <Icon
         icon={ArrowRight01Icon}
@@ -204,27 +218,38 @@ export function PluginRow({
 }
 
 export function PluginDetails({
+  repository,
   online,
   disabled,
-  plugin,
+  plugin: rawPlugin,
   onConfigure,
   onRetryCredentials,
   onAuthorize,
   onUninstall,
   onDisconnect,
 }: PluginProps & {
+  repository?: string;
   onUninstall: () => void;
   onDisconnect: (id: string) => void;
 }) {
   const t = useT();
   const [searchParams] = useSearchParams();
   const [confirming, setConfirming] = useState(false);
+  const confirmSubmitRef = useRef(false);
+  const plugin = normalizeLocalPlugin(rawPlugin) ?? rawPlugin;
+  const allowedEnv = Array.isArray(plugin.allowed_env)
+    ? plugin.allowed_env
+    : [];
+  const connectors = Array.isArray(plugin.connectors) ? plugin.connectors : [];
+  const channels = Array.isArray(plugin.channels) ? plugin.channels : [];
+  const skills = Array.isArray(plugin.skills) ? plugin.skills : [];
   const issue = pluginIssue(plugin);
   const canConfigure =
-    plugin.allowed_env.length > 0 ||
+    Boolean(plugin.install) ||
+    allowedEnv.length > 0 ||
     Boolean(plugin.docs_url) ||
     (Boolean(plugin.install_hint) &&
-      !plugin.connectors?.some((c) => c.authorization)) ||
+      !connectors.some((c) => c.authorization)) ||
     hasAcpRuntimeCapability(plugin);
 
   const about = [
@@ -239,17 +264,22 @@ export function PluginDetails({
     ],
     [
       t(pluginsMessages.source),
-      t(
-        plugin.source === "local"
-          ? pluginsMessages.local
-          : pluginsMessages.builtin,
-      ),
+      repository ??
+        t(
+          plugin.source === "local"
+            ? pluginsMessages.local
+            : pluginsMessages.builtin,
+        ),
     ],
   ];
   return (
     <>
       <header className="flex flex-wrap items-center gap-3 [overflow-wrap:anywhere]">
-        <PluginIcon plugin={plugin} large />
+        <PluginIcon
+          capabilities={resolvePluginCapabilities(plugin)}
+          iconSvg={plugin.icon_svg}
+          large
+        />
         <div className="min-w-0 flex-1 basis-52">
           <h1 className="break-words text-xl font-medium">{plugin.name}</h1>
           {plugin.description?.trim() ? (
@@ -288,13 +318,16 @@ export function PluginDetails({
             disabled={disabled}
             tone="danger"
             data-voice-risk="never"
-            onClick={() => setConfirming(true)}
+            onClick={() => {
+              confirmSubmitRef.current = false;
+              setConfirming(true);
+            }}
           >
             {t(pluginsMessages.uninstall)}
           </Button>
         </div>
       </header>
-      {plugin.channels?.map((channel) => (
+      {channels.map((channel) => (
         <SettingRow key={channel.id} label={channel.name}>
           {online && canPairChannel(plugin, channel) ? (
             <Link
@@ -324,10 +357,10 @@ export function PluginDetails({
           ) : null}
         </SettingRow>
       ))}
-      {plugin.connectors?.length ? (
+      {connectors.length ? (
         <SettingsSection title={t(pluginsMessages.connectorSection)}>
           <div className="divide-y divide-border border-t border-border">
-            {plugin.connectors.map((connector) => {
+            {connectors.map((connector) => {
               const state = connectorState(online, plugin, connector);
               const action = connectorDetailAction(state, connector);
               return (
@@ -372,17 +405,19 @@ export function PluginDetails({
           </div>
         </SettingsSection>
       ) : null}
-      {plugin.skills?.length ? (
+      {skills.length ? (
         <SettingsSection title={t(pluginsMessages.skillsSection)}>
           <div className="divide-y divide-border border-t border-border">
-            {plugin.skills.map((skill) => (
+            {skills.map((skill) => (
               <SettingRow
                 key={skill.name}
                 className="px-0 [overflow-wrap:anywhere]"
                 leading={<Icon icon={SparklesIcon} size={20} />}
                 label={"/" + skill.name}
                 description={
-                  skill.description.trim() !== plugin.description?.trim()
+                  (typeof skill.description === "string"
+                    ? skill.description.trim()
+                    : "") !== plugin.description?.trim()
                     ? skill.description
                     : undefined
                 }
@@ -421,6 +456,8 @@ export function PluginDetails({
                 data-voice-risk="never"
                 disabled={disabled}
                 onClick={() => {
+                  if (confirmSubmitRef.current || disabled) return;
+                  confirmSubmitRef.current = true;
                   setConfirming(false);
                   onUninstall();
                 }}

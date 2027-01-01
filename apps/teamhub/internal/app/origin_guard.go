@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"net/url"
 	"strings"
+	"unicode"
 
 	"github.com/gin-gonic/gin"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/config"
@@ -29,13 +30,35 @@ func extractSingleOrigin(h http.Header) (origin string, present bool, multiple b
 	}
 }
 
+// hasCrossSiteFetchMetadata reports whether Fetch Metadata headers indicate a
+// cross-site browser request or an ambiguous/malformed Sec-Fetch-Site header
+// (duplicate header lines, comma-joined lists, or non-standard tokens).
+// Absent Sec-Fetch-Site headers return false so non-browser clients continue
+// working.
+func hasCrossSiteFetchMetadata(h http.Header) bool {
+	vals := h.Values("Sec-Fetch-Site")
+	if len(vals) == 0 {
+		return false
+	}
+	if len(vals) > 1 {
+		return true
+	}
+	v := strings.TrimSpace(vals[0])
+	if strings.EqualFold(v, "same-origin") ||
+		strings.EqualFold(v, "same-site") ||
+		strings.EqualFold(v, "none") {
+		return false
+	}
+	return true
+}
+
 func (a *App) allowHerdrCoreWSOrigin(r *http.Request) bool {
 	if r == nil {
 		return false
 	}
 	rawOrigin, present, multiple := extractSingleOrigin(r.Header)
 	if !present {
-		return true
+		return !hasCrossSiteFetchMetadata(r.Header)
 	}
 	if multiple {
 		return false
@@ -89,10 +112,9 @@ func isTrustedProxyRequest(r *http.Request, trustedCIDRs []string) bool {
 	if err != nil {
 		return false
 	}
-	unmapped := peerIP.Unmap()
 	for _, value := range trustedCIDRs {
 		prefix, err := netip.ParsePrefix(strings.TrimSpace(value))
-		if err == nil && (prefix.Contains(peerIP) || prefix.Contains(unmapped)) {
+		if err == nil && addrMatchesTrustedPrefix(peerIP, prefix) {
 			return true
 		}
 	}
@@ -121,13 +143,15 @@ func forwardedProtoTrustedHop(r *http.Request) string {
 
 // canonicalOriginHost lowercases host and strips the default port for scheme
 // (:80 for http, :443 for https) so explicit default ports compare equal.
+// Raw HTTP Host/Origin values containing leading, trailing, or internal
+// whitespace or control characters fail closed.
 func canonicalOriginHost(scheme, host string) (string, bool) {
-	trimmed := strings.TrimSpace(host)
-	if trimmed == "" {
+	if host == "" || strings.HasSuffix(host, ":") ||
+		strings.ContainsFunc(host, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) {
 		return "", false
 	}
 	schemeLower := strings.ToLower(scheme)
-	parsed, err := url.Parse(schemeLower + "://" + trimmed)
+	parsed, err := url.Parse(schemeLower + "://" + host)
 	if err != nil || parsed.Host == "" || parsed.User != nil ||
 		parsed.Path != "" || parsed.RawQuery != "" || parsed.Fragment != "" {
 		return "", false
@@ -137,6 +161,13 @@ func canonicalOriginHost(scheme, host string) (string, bool) {
 		return "", false
 	}
 	port := parsed.Port()
+	if port != "" {
+		strictPort, ok := config.ParseStrictPort(port)
+		if !ok {
+			return "", false
+		}
+		port = strictPort
+	}
 	if (schemeLower == "http" && port == "80") || (schemeLower == "https" && port == "443") {
 		port = ""
 	}

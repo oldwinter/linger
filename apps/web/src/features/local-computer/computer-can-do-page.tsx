@@ -17,6 +17,7 @@ import {
   Shield01Icon,
 } from "@hugeicons/core-free-icons";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useRef } from "react";
 import { Link, useParams } from "react-router";
 
 import { Button } from "@/components/ui/button";
@@ -336,6 +337,7 @@ export function ComputerCanDoPage() {
     enabled: Boolean(computer && computer.status === "online"),
   });
 
+  const actPendingRef = useRef(false);
   const act = useMutation({
     mutationFn: async (payload: PageAction) => {
       if (payload.kind === "desktop") {
@@ -352,6 +354,9 @@ export function ComputerCanDoPage() {
         payload.action,
       );
     },
+    onSettled: () => {
+      actPendingRef.current = false;
+    },
     onSuccess: async (nextStatus) => {
       const teamHubKey = computerPermissionsQueryKey(tenantId, computerId);
       if (nextStatus) {
@@ -366,6 +371,12 @@ export function ComputerCanDoPage() {
       }
     },
   });
+
+  function runPermissionAction(payload: PageAction) {
+    if (actPendingRef.current || act.isPending) return;
+    actPendingRef.current = true;
+    act.mutate(payload);
+  }
 
   const name =
     computer?.display_name ?? t(computersMessages.thisComputerFallback);
@@ -592,7 +603,7 @@ export function ComputerCanDoPage() {
           <Button
             disabled={act.isPending}
             onClick={() =>
-              act.mutate(
+              runPermissionAction(
                 useLocalIpcForLinger
                   ? {
                       kind: "desktop",
@@ -679,7 +690,7 @@ export function ComputerCanDoPage() {
           {controlRows.length > 0 ? (
             <PermissionCardSection
               disabled={act.isPending}
-              onAction={(payload) => act.mutate(payload)}
+              onAction={runPermissionAction}
               rows={controlRows}
               t={t}
               title={t(computersMessages.canDoSectionControl)}
@@ -690,7 +701,7 @@ export function ComputerCanDoPage() {
             <PermissionCardSection
               disabled={act.isPending}
               hint={t(computersMessages.canDoSectionComputerUseHint)}
-              onAction={(payload) => act.mutate(payload)}
+              onAction={runPermissionAction}
               rows={cuaRows}
               t={t}
               title={t(computersMessages.canDoSectionComputerUse)}
@@ -700,7 +711,7 @@ export function ComputerCanDoPage() {
           {voiceAndFilesRows.length > 0 ? (
             <PermissionCardSection
               disabled={act.isPending}
-              onAction={(payload) => act.mutate(payload)}
+              onAction={runPermissionAction}
               rows={voiceAndFilesRows}
               t={t}
               title={t(computersMessages.canDoSectionVoiceAndFiles)}
@@ -710,7 +721,7 @@ export function ComputerCanDoPage() {
           {updatesRows.length > 0 ? (
             <PermissionCardSection
               disabled={act.isPending}
-              onAction={(payload) => act.mutate(payload)}
+              onAction={runPermissionAction}
               rows={updatesRows}
               t={t}
               title={t(computersMessages.canDoSectionUpdates)}
@@ -731,7 +742,7 @@ export function ComputerCanDoPage() {
               <PermissionCardSection
                 disabled={act.isPending}
                 key={subject.subject}
-                onAction={(payload) => act.mutate(payload)}
+                onAction={runPermissionAction}
                 rows={rows}
                 t={t}
                 title={subjectLabel}

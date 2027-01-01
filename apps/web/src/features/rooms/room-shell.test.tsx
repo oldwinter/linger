@@ -14,6 +14,7 @@ import {
   Link,
   RouterProvider,
   useOutletContext,
+  useLocation,
 } from "react-router";
 import {
   afterEach,
@@ -46,12 +47,17 @@ import {
 } from "@/features/teamhub/teamhub-runtime";
 
 import {
+  clearArrivalNotificationPositions,
+  writeArrivalNotificationPosition,
+} from "./arrival-notification-position";
+import {
   teamHubIdentityQueryKey,
   teamHubIdentityQueryOptions,
   teamHubTenantQueryOptions,
   tenantRoomsQueryKey,
 } from "./room-queries";
 import { browserRoomMessageOutbox } from "./chat/room-message-outbox";
+import { useInterfaceMode } from "./interface-mode/workspace-context";
 import { RoomShell } from "./room-shell";
 import { RoomSurface } from "./room-surface";
 import {
@@ -941,36 +947,105 @@ function mockMobileViewport() {
 }
 
 describe("Room shell mention notifications", () => {
-  it("reserves a row outside the active page for Another Me until dismissed", async () => {
-    const { queryClient, runtime } = await renderAccountShell({
+  it("shows Another Me arrivals in the top-right card by default, switches immediately to the bottom row, and preserves open and dismiss", async () => {
+    clearArrivalNotificationPositions();
+    const { queryClient, router, runtime } = await renderAccountShell({
       initialEntry: "/t/tenant-northstar/rooms/room-all/chat",
     });
     await screen.findByRole("link", { name: "all" });
     const page = screen.getByText("Shell content").closest(".app-page-card");
     const notice = { name: "Another Me arrived" };
     expect(screen.queryByRole("complementary", notice)).toBeNull();
-    const items = runtime.seed.rooms.map((room) =>
-      room.id === "room-another-me"
-        ? {
-            ...room,
-            latest_message: {
-              ...room.latest_message!,
-              id: "new-arrival",
-              raw_message: "The notes are ready.",
-            },
-          }
-        : room,
-    );
-    act(() => {
-      queryClient.setQueryData(tenantRoomsQueryKey(runtime.seed.tenant.id), {
-        items,
+    const pushArrival = (id: string, rawMessage: string) => {
+      const items = runtime.seed.rooms.map((room) =>
+        room.id === "room-another-me"
+          ? {
+              ...room,
+              latest_message: {
+                ...room.latest_message!,
+                id,
+                raw_message: rawMessage,
+              },
+            }
+          : room,
+      );
+      act(() => {
+        queryClient.setQueryData(tenantRoomsQueryKey(runtime.seed.tenant.id), {
+          items,
+        });
       });
-    });
+    };
+
+    const liveRegion = screen.getByTestId("another-me-arrived-live-region");
+    expect(liveRegion).not.toHaveAttribute("role", "status");
+    expect(liveRegion).toHaveAttribute("aria-live", "polite");
+    expect(liveRegion).toHaveAttribute("aria-atomic", "true");
+    expect(liveRegion).toHaveTextContent("");
+    expect(within(liveRegion).queryAllByRole("button")).toEqual([]);
+    expect(screen.queryByRole("status")).toBeNull();
+
+    pushArrival("new-arrival-1", "The notes are ready.");
     const banner = await screen.findByRole("complementary", notice);
-    expect(banner.parentElement).toHaveClass("app-work-surface", "flex-col");
+    expect(liveRegion).toHaveTextContent(
+      "Jenny's Delegate: The notes are ready.",
+    );
+    expect(within(liveRegion).queryAllByRole("button")).toEqual([]);
+    expect(banner.parentElement).toHaveClass(
+      "app-work-surface",
+      "relative",
+      "flex-col",
+    );
+    expect(banner).toHaveAttribute("data-notification-position", "top-right");
+    expect(
+      within(banner).getAllByTestId("another-me-arrived-card"),
+    ).toHaveLength(1);
+
+    // Consecutive arrival stacks without replacing or overlapping the first.
+    pushArrival("new-arrival-2", "Second follow-up ready.");
+    await waitFor(() =>
+      expect(
+        within(banner).getAllByTestId("another-me-arrived-card"),
+      ).toHaveLength(2),
+    );
+
+    // Switching preference to bottom takes effect immediately in the live shell.
+    act(() => {
+      writeArrivalNotificationPosition(
+        runtime.seed.identity.account.id,
+        "bottom",
+      );
+    });
+    expect(banner).toHaveAttribute("data-notification-position", "bottom");
     expect(banner.previousElementSibling).toBe(page);
-    fireEvent.click(within(banner).getByRole("button", { name: "Dismiss" }));
-    expect(screen.queryByRole("complementary", notice)).toBeNull();
+
+    // Switching back to top-right restores the floating cards immediately.
+    act(() => {
+      writeArrivalNotificationPosition(
+        runtime.seed.identity.account.id,
+        "top-right",
+      );
+    });
+    expect(banner).toHaveAttribute("data-notification-position", "top-right");
+
+    // Dismissing the top card keeps the earlier card visible.
+    fireEvent.click(
+      within(banner).getAllByRole("button", { name: "Dismiss" })[0]!,
+    );
+    expect(
+      within(banner).getAllByTestId("another-me-arrived-card"),
+    ).toHaveLength(1);
+
+    // Clicking Open navigates to Another Me's room on that exact message.
+    fireEvent.click(within(banner).getByRole("button", { name: "Open" }));
+    await waitFor(() =>
+      expect(router.state.location.pathname).toBe(
+        "/t/tenant-northstar/rooms/room-another-me/chat",
+      ),
+    );
+    expect(router.state.location.search).toBe("?message=new-arrival-1");
+    await waitFor(() =>
+      expect(screen.queryByRole("complementary", notice)).toBeNull(),
+    );
     expect(page).toBeVisible();
   });
 
@@ -1049,12 +1124,40 @@ function shellControl(name: string) {
   return screen.findByRole("button", { name }, { timeout: 10_000 });
 }
 
+it("keeps the interface value across unrelated navigation state and refreshes it on a mode change", async () => {
+  const observe = vi.fn();
+  function Probe() {
+    observe(useLocation().key, useInterfaceMode());
+    return null;
+  }
+  const { router } = await renderAccountShell({
+    content: <Probe />,
+    initialEntry: "/t/tenant-northstar/rooms/room-all/chat",
+  });
+  await screen.findByRole("link", { name: "all" });
+  const before = observe.mock.lastCall!;
+  const mode = before[1];
+  await act(async () => {
+    await router.navigate(router.state.location.pathname, {
+      state: { refresh: true },
+    });
+  });
+  expect(observe.mock.lastCall![0]).not.toBe(before[0]);
+  expect(observe.mock.lastCall![1]).toBe(mode);
+  act(() => {
+    mode.choose(mode.simple ? "expert" : "simple");
+  });
+  expect(observe.mock.lastCall![1].simple).toBe(!mode.simple);
+});
+
 async function renderAccountShell({
+  content = <p>Shell content</p>,
   anotherMeReady = Promise.resolve(),
   initialEntry = "/t/tenant-northstar/apps",
   nextTenantLoader = Promise.resolve(),
   configureRuntime,
 }: {
+  content?: React.ReactNode;
   /** Holds the Another Me read until it settles. */
   anotherMeReady?: Promise<void>;
   initialEntry?: string;
@@ -1113,7 +1216,7 @@ async function renderAccountShell({
         element: <RoomShell />,
         loader: ({ params }) =>
           params.tenantId === nextTenant.id ? nextTenantLoader : null,
-        children: [{ path: "*", element: <p>Shell content</p> }],
+        children: [{ path: "*", element: content }],
       },
     ],
     { initialEntries: [initialEntry] },

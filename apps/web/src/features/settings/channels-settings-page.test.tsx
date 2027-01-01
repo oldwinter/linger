@@ -802,4 +802,179 @@ describe("ChannelsSettingsPage", () => {
       "More channels (2)",
     );
   });
+
+  it("blocks duplicate concurrent WeChat verify-code submissions on same-tick double-click and unlocks on retry (#3000)", async () => {
+    let rejectFirstVerify!: (error: Error) => void;
+    let verifyPostCount = 0;
+    const api = {
+      GET: vi.fn(async () => ({
+        data: {
+          available: true,
+          supported_providers: ["wechat"],
+          plugins: [
+            {
+              id: "wechat",
+              name: "WeChat",
+              pairing_hint: "scan",
+              capabilities: ["text"],
+              max_text_chars: 3800,
+            },
+          ],
+          bindings: [],
+        },
+      })),
+      POST: vi.fn((path: string) => {
+        if (path === "/v0/channels/{provider}/pairings") {
+          return Promise.resolve({
+            data: {
+              pairing_id: "pair_double_click",
+              provider: "wechat",
+              status: "need_verify_code",
+              qr_code_url: "https://ilinkai.weixin.qq.com/qr/double-click",
+            },
+          });
+        }
+        if (path === "/v0/channels/pairings/{pairingId}/verify-code") {
+          verifyPostCount += 1;
+          if (verifyPostCount === 1) {
+            return new Promise((_, reject) => {
+              rejectFirstVerify = reject;
+            });
+          }
+          return Promise.resolve({
+            data: {
+              pairing_id: "pair_double_click",
+              provider: "wechat",
+              status: "confirmed",
+            },
+          });
+        }
+        return Promise.resolve({ data: {} });
+      }),
+      PATCH: vi.fn(),
+      DELETE: vi.fn(),
+    };
+
+    renderPage(api, "/t/tenant-qa/settings/channels?open=wechat");
+    const weChatSwitch = await screen.findByRole("switch", {
+      name: "Use WeChat",
+    });
+    await waitFor(() => expect(weChatSwitch).toBeEnabled());
+    fireEvent.click(weChatSwitch);
+
+    const codeInput = await screen.findByPlaceholderText("Verification code");
+    fireEvent.change(codeInput, { target: { value: "123456" } });
+    const verifyButton = screen.getByRole("button", { name: "Verify" });
+
+    // Same-tick double-click must send only a single verify-code POST.
+    fireEvent.click(verifyButton);
+    fireEvent.click(verifyButton);
+    expect(verifyPostCount).toBe(1);
+
+    // After failure, the lock releases so the user can retry cleanly.
+    rejectFirstVerify(new Error("Temporary network error"));
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "Verify" })).toBeEnabled(),
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Verify" }));
+    await waitFor(() => expect(verifyPostCount).toBe(2));
+  });
+
+  it("survives malformed channels and local-computers payloads without crashing", async () => {
+    const api = {
+      GET: vi.fn(async () => ({
+        data: {
+          available: true,
+          supported_providers: [null, 123, "wechat", "telegram"],
+          plugins: [
+            null,
+            {
+              id: "wechat",
+              name: "WeChat",
+              capabilities: "text",
+              max_text_chars: 3800,
+            },
+          ],
+          bindings: [
+            {},
+            {
+              id: "imc_tg_bad_user",
+              provider: "telegram",
+              enabled: true,
+              bot_username: 12345,
+              runtime_status: "connected",
+            },
+          ],
+        },
+      })),
+    };
+
+    const view1 = renderPage(api, "/t/ten-malformed/settings/channels", [
+      null as never,
+      {
+        computer_id: "comp_1",
+        status: "online",
+        local_plugins: [null],
+      },
+    ]);
+
+    expect(
+      await screen.findByRole("switch", { name: "Use Telegram" }),
+    ).toBeVisible();
+    expect(screen.getByRole("switch", { name: "Use WeChat" })).toBeVisible();
+    view1.unmount();
+
+    const nonArrayPluginsApi = {
+      GET: vi.fn(async () => ({
+        data: {
+          available: true,
+          supported_providers: ["wechat"],
+          plugins: {},
+          bindings: [{}],
+        },
+      })),
+    };
+    renderPage(nonArrayPluginsApi, "/t/ten-malformed/settings/channels");
+    const weChatSwitch = await screen.findByRole("switch", {
+      name: "Use WeChat",
+    });
+    await waitFor(() => expect(weChatSwitch).toBeEnabled());
+  });
+
+  it("handles malformed ?open= params without SyntaxError and still scrolls benign targets", async () => {
+    const api = {
+      GET: vi.fn(async () => ({
+        data: { available: true, supported_providers: ["wechat", "telegram"] },
+      })),
+    };
+    const queries = ["wechat%0Afoo", "foo%0Abar", "foo%0Dbar", 'foo"bar\\baz'];
+    for (const q of queries) {
+      const view = renderPage(api, `/t/ten_1/settings/channels?open=${q}`);
+      expect(
+        await screen.findByRole("switch", { name: "Use Telegram" }),
+      ).toBeVisible();
+      view.unmount();
+    }
+    const scroll = vi.spyOn(HTMLElement.prototype, "scrollIntoView");
+    try {
+      for (const target of ["wechat", "imessage", "telegram"]) {
+        scroll.mockClear();
+        const view = renderPage(
+          api,
+          `/t/ten_1/settings/channels?open=${target}`,
+        );
+        if (target === "telegram") {
+          expect(
+            await screen.findByRole("switch", { name: "Use Telegram" }),
+          ).toBeVisible();
+        } else {
+          await waitFor(() => expect(scroll).toHaveBeenCalledTimes(1));
+        }
+        view.unmount();
+      }
+    } finally {
+      scroll.mockRestore();
+    }
+  });
 });
