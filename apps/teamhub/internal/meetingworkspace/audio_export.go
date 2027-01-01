@@ -85,7 +85,7 @@ func (s *Service) ExportMeetingAudioClip(ctx context.Context, input ExportAudioC
 		return ExportAudioClipResult{}, ErrAudioNotRetained
 	}
 
-	segments, err := s.listCaptureSegmentsSummaryTx(ctx, s.queries, capture)
+	segments, err := s.listCaptureSegmentsSummaryTx(ctx, s.queries, input.OwnerActorID, capture)
 	if err != nil {
 		return ExportAudioClipResult{}, err
 	}
@@ -121,7 +121,7 @@ func (s *Service) ExportMeetingAudioClip(ctx context.Context, input ExportAudioC
 		if seg.Status != "finalized" || seg.AudioDeletedAt.Valid {
 			continue
 		}
-		if ref, ok, refErr := s.resolveContinuationSegmentAudioRefTx(ctx, s.queries, capture, seg, deletedKeys); refErr != nil {
+		if ref, ok, refErr := s.resolveContinuationSegmentAudioRefTx(ctx, s.queries, input.OwnerActorID, capture, seg, deletedKeys); refErr != nil {
 			return ExportAudioClipResult{}, refErr
 		} else if ok {
 			verifiedKeyBySegID[seg.ID] = ref.ObjectKey

@@ -204,7 +204,7 @@ func (s *Service) RetranscribeMeeting(ctx context.Context, input RetranscribeMee
 			}
 		}
 
-		refs, refErr := s.collectStrictRetainedAudioSegmentsTx(ctx, q, capture, segRows)
+		refs, refErr := s.collectStrictRetainedAudioSegmentsTx(ctx, q, input.OwnerActorID, capture, segRows)
 		if refErr != nil {
 			return refErr
 		}
@@ -473,9 +473,13 @@ func validateRetranscribeCaptureState(capture store.AuthorizeMeetingWorkspaceCap
 	case "starting", "recording", "finalizing", "recovering":
 		return ErrMeetingCaptureInProgress
 	case "finalized":
-		// Eligible.
+		// Eligible only once original transcript document delivery completed
+		// and no archive recovery is active.
 	default:
 		return ErrMeetingNotEligible
+	}
+	if err := ensureOriginalTranscriptReady(capture); err != nil {
+		return err
 	}
 	if capture.AudioDeletedAt.Valid {
 		return ErrAudioNotRetained
@@ -529,6 +533,7 @@ func validateContiguousContinuationSegments(resumedRows []store.MeetingCaptureSe
 func (s *Service) collectStrictRetainedAudioSegmentsTx(
 	ctx context.Context,
 	q *store.Queries,
+	requesterActorID string,
 	capture store.AuthorizeMeetingWorkspaceCaptureRow,
 	resumedRows []store.MeetingCaptureSegment,
 ) ([]RetainedAudioSegmentRef, error) {
@@ -576,7 +581,7 @@ func (s *Service) collectStrictRetainedAudioSegmentsTx(
 	seenKeys := map[string]struct{}{seg0.ObjectKey: {}}
 
 	for _, seg := range orderedSegs {
-		ref, segOK, segErr := s.resolveContinuationSegmentAudioRefTx(ctx, q, capture, seg, deletedKeys)
+		ref, segOK, segErr := s.resolveContinuationSegmentAudioRefTx(ctx, q, requesterActorID, capture, seg, deletedKeys)
 		if segErr != nil {
 			return nil, segErr
 		}
@@ -675,6 +680,7 @@ func (s *Service) resolveSingleCaptureAudioRefTx(
 func (s *Service) resolveContinuationSegmentAudioRefTx(
 	ctx context.Context,
 	q *store.Queries,
+	requesterActorID string,
 	capture store.AuthorizeMeetingWorkspaceCaptureRow,
 	seg store.MeetingCaptureSegment,
 	deletedKeys map[string]struct{},
@@ -682,14 +688,15 @@ func (s *Service) resolveContinuationSegmentAudioRefTx(
 	if seg.AudioDeletedAt.Valid {
 		return RetainedAudioSegmentRef{}, false, nil
 	}
-	// Path 1: authoritative continuation capture session.
+	// Path 1: authoritative continuation capture session, authorized strictly
+	// for the current requester (never substituting seg.OwnerActorID).
 	if seg.ContinuationCaptureSessionID.Valid && strings.TrimSpace(seg.ContinuationCaptureSessionID.String) != "" {
 		resolved, err := q.ResolveAuthorizedContinuationCaptureAudio(ctx, store.ResolveAuthorizedContinuationCaptureAudioParams{
 			ContinuationCaptureSessionID: seg.ContinuationCaptureSessionID.String,
 			TenantID:                     capture.TenantID,
 			RoomID:                       capture.RoomID,
 			MeetingCaptureSessionID:      capture.ID,
-			OwnerActorID:                 seg.OwnerActorID,
+			OwnerActorID:                 requesterActorID,
 		})
 		if errors.Is(err, pgx.ErrNoRows) {
 			return RetainedAudioSegmentRef{}, false, nil
@@ -711,12 +718,13 @@ func (s *Service) resolveContinuationSegmentAudioRefTx(
 		}, true, nil
 	}
 
-	// Path 2: authoritative capture-bound audio/* document version.
+	// Path 2: authoritative capture-bound audio/* document version, authorized
+	// strictly for the current requester (never substituting seg.OwnerActorID).
 	if seg.AudioDocumentVersionID.Valid && strings.TrimSpace(seg.AudioDocumentVersionID.String) != "" {
 		resolved, err := q.ResolveAuthorizedAudioDocumentVersion(ctx, store.ResolveAuthorizedAudioDocumentVersionParams{
 			DocumentVersionID:       seg.AudioDocumentVersionID.String,
 			TenantID:                capture.TenantID,
-			OwnerActorID:            seg.OwnerActorID,
+			OwnerActorID:            requesterActorID,
 			RoomID:                  capture.RoomID,
 			MeetingCaptureSessionID: capture.ID,
 		})

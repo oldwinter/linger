@@ -398,7 +398,7 @@ func (s *Service) ResumeMeetingCapture(ctx context.Context, input ResumeCaptureI
 			}
 		}
 
-		allSegments, listErr := s.listCaptureSegmentsSummaryTx(ctx, q, lockedCapture)
+		allSegments, listErr := s.listCaptureSegmentsSummaryTx(ctx, q, input.OwnerActorID, lockedCapture)
 		if listErr != nil {
 			return listErr
 		}
@@ -409,9 +409,20 @@ func (s *Service) ResumeMeetingCapture(ctx context.Context, input ResumeCaptureI
 			}
 		}
 
+		segSummary := captureSegmentSummaryFromRow(row, len(storedUtterances), RetainedAudioSegmentRef{
+			ObjectKey: resolvedAudio.ObjectKey,
+			Filename:  resolvedAudio.Filename,
+			MediaType: resolvedAudio.MediaType,
+		}, hasAudio)
+		for _, seg := range allSegments {
+			if seg.SegmentID == row.ID {
+				segSummary = seg
+				break
+			}
+		}
 		result = ResumeCaptureResult{
 			MeetingID:                 lockedCapture.ID,
-			Segment:                   captureSegmentSummaryFromRow(row, len(storedUtterances), deletedObjectKeySet(lockedCapture.AudioDeletedObjectKeys)),
+			Segment:                   segSummary,
 			TotalSegmentCount:         len(allSegments),
 			MergedTranscriptSegments:  mergedCount,
 			MeetingTimelineDurationMS: timelineEnd,
@@ -663,7 +674,7 @@ func (s *Service) CompleteResumedCaptureSegment(ctx context.Context, input Compl
 		if mergeErr != nil {
 			return mergeErr
 		}
-		allSegments, listErr := s.listCaptureSegmentsSummaryTx(ctx, q, lockedCapture)
+		allSegments, listErr := s.listCaptureSegmentsSummaryTx(ctx, q, input.OwnerActorID, lockedCapture)
 		if listErr != nil {
 			return listErr
 		}
@@ -674,9 +685,20 @@ func (s *Service) CompleteResumedCaptureSegment(ctx context.Context, input Compl
 			}
 		}
 
+		segSummary := captureSegmentSummaryFromRow(completed, len(storedUtterances), RetainedAudioSegmentRef{
+			ObjectKey: resolvedAudio.ObjectKey,
+			Filename:  resolvedAudio.Filename,
+			MediaType: resolvedAudio.MediaType,
+		}, hasAudio)
+		for _, seg := range allSegments {
+			if seg.SegmentID == completed.ID {
+				segSummary = seg
+				break
+			}
+		}
 		result = ResumeCaptureResult{
 			MeetingID:                 lockedCapture.ID,
-			Segment:                   captureSegmentSummaryFromRow(completed, len(storedUtterances), deletedObjectKeySet(lockedCapture.AudioDeletedObjectKeys)),
+			Segment:                   segSummary,
 			TotalSegmentCount:         len(allSegments),
 			MergedTranscriptSegments:  mergedCount,
 			MeetingTimelineDurationMS: timelineEnd,

@@ -74,7 +74,7 @@ UPDATE capture_sessions
 SET transcript_document_id=$2,transcript_document_version_id=$3,updated_at=clock_timestamp()
 WHERE id=$1 AND status='finalized'
   AND transcript_document_id IS NULL AND transcript_document_version_id IS NULL
-RETURNING id, tenant_id, room_id, created_by_actor_id, status, created_at, updated_at, transcript_start_offset_ms, transcript_end_offset_ms, document_id, document_version_id, transcript_document_id, transcript_document_version_id, voice_session_id, transcript_integrity_lost, source_audio_document_id, source_audio_document_version_id, transcript_recovered_at, requested_transcript_start_offset_ms, voice_completion_attempts, voice_completion_failed_at, voice_completion_failure_code, staging_deleted_at, stop_requested_at, materialize_requested_at, materialize_attempts, materialize_retry_at, transcript_recovery_status, transcript_recovery_progress_ms, transcript_recovery_total_ms, transcript_recovery_failures, transcript_recovery_failure_code, transcript_recovery_retry_at, hidden_at, quick_notes_state, quick_notes, quick_notes_memo_fused, calendar_series_id, base_timeline_duration_ms, audio_deleted_at, audio_deletion_last_error, audio_deletion_failed_at, audio_deletion_next_retry_at, audio_deletion_attempts, audio_deleted_object_keys, retranscribe_count, last_retranscribed_at
+RETURNING id, tenant_id, room_id, created_by_actor_id, status, created_at, updated_at, transcript_start_offset_ms, transcript_end_offset_ms, document_id, document_version_id, transcript_document_id, transcript_document_version_id, voice_session_id, transcript_integrity_lost, source_audio_document_id, source_audio_document_version_id, transcript_recovered_at, requested_transcript_start_offset_ms, voice_completion_attempts, voice_completion_failed_at, voice_completion_failure_code, staging_deleted_at, stop_requested_at, materialize_requested_at, materialize_attempts, materialize_retry_at, transcript_recovery_status, transcript_recovery_progress_ms, transcript_recovery_total_ms, transcript_recovery_failures, transcript_recovery_failure_code, transcript_recovery_retry_at, hidden_at, quick_notes_state, quick_notes, quick_notes_memo_fused, calendar_series_id, calendar_series_version, calendar_series_updated_at, base_timeline_duration_ms, audio_deleted_at, audio_deletion_last_error, audio_deletion_failed_at, audio_deletion_next_retry_at, audio_deletion_attempts, audio_deleted_object_keys, retranscribe_count, last_retranscribed_at
 `
 
 type AttachCaptureTranscriptDocumentParams struct {
@@ -125,6 +125,8 @@ func (q *Queries) AttachCaptureTranscriptDocument(ctx context.Context, arg Attac
 		&i.QuickNotes,
 		&i.QuickNotesMemoFused,
 		&i.CalendarSeriesID,
+		&i.CalendarSeriesVersion,
+		&i.CalendarSeriesUpdatedAt,
 		&i.BaseTimelineDurationMs,
 		&i.AudioDeletedAt,
 		&i.AudioDeletionLastError,
@@ -139,7 +141,7 @@ func (q *Queries) AttachCaptureTranscriptDocument(ctx context.Context, arg Attac
 }
 
 const getCaptureSessionForAccount = `-- name: GetCaptureSessionForAccount :one
-SELECT session.id, session.tenant_id, session.room_id, session.created_by_actor_id, session.status, session.created_at, session.updated_at, session.transcript_start_offset_ms, session.transcript_end_offset_ms, session.document_id, session.document_version_id, session.transcript_document_id, session.transcript_document_version_id, session.voice_session_id, session.transcript_integrity_lost, session.source_audio_document_id, session.source_audio_document_version_id, session.transcript_recovered_at, session.requested_transcript_start_offset_ms, session.voice_completion_attempts, session.voice_completion_failed_at, session.voice_completion_failure_code, session.staging_deleted_at, session.stop_requested_at, session.materialize_requested_at, session.materialize_attempts, session.materialize_retry_at, session.transcript_recovery_status, session.transcript_recovery_progress_ms, session.transcript_recovery_total_ms, session.transcript_recovery_failures, session.transcript_recovery_failure_code, session.transcript_recovery_retry_at, session.hidden_at, session.quick_notes_state, session.quick_notes, session.quick_notes_memo_fused, session.calendar_series_id, session.base_timeline_duration_ms, session.audio_deleted_at, session.audio_deletion_last_error, session.audio_deletion_failed_at, session.audio_deletion_next_retry_at, session.audio_deletion_attempts, session.audio_deleted_object_keys, session.retranscribe_count, session.last_retranscribed_at
+SELECT session.id, session.tenant_id, session.room_id, session.created_by_actor_id, session.status, session.created_at, session.updated_at, session.transcript_start_offset_ms, session.transcript_end_offset_ms, session.document_id, session.document_version_id, session.transcript_document_id, session.transcript_document_version_id, session.voice_session_id, session.transcript_integrity_lost, session.source_audio_document_id, session.source_audio_document_version_id, session.transcript_recovered_at, session.requested_transcript_start_offset_ms, session.voice_completion_attempts, session.voice_completion_failed_at, session.voice_completion_failure_code, session.staging_deleted_at, session.stop_requested_at, session.materialize_requested_at, session.materialize_attempts, session.materialize_retry_at, session.transcript_recovery_status, session.transcript_recovery_progress_ms, session.transcript_recovery_total_ms, session.transcript_recovery_failures, session.transcript_recovery_failure_code, session.transcript_recovery_retry_at, session.hidden_at, session.quick_notes_state, session.quick_notes, session.quick_notes_memo_fused, session.calendar_series_id, session.calendar_series_version, session.calendar_series_updated_at, session.base_timeline_duration_ms, session.audio_deleted_at, session.audio_deletion_last_error, session.audio_deletion_failed_at, session.audio_deletion_next_retry_at, session.audio_deletion_attempts, session.audio_deleted_object_keys, session.retranscribe_count, session.last_retranscribed_at
 FROM public.capture_sessions session
 JOIN public.rooms room
   ON room.id = session.room_id
@@ -338,6 +340,8 @@ func (q *Queries) GetCaptureSessionForAccount(ctx context.Context, arg GetCaptur
 		&i.QuickNotes,
 		&i.QuickNotesMemoFused,
 		&i.CalendarSeriesID,
+		&i.CalendarSeriesVersion,
+		&i.CalendarSeriesUpdatedAt,
 		&i.BaseTimelineDurationMs,
 		&i.AudioDeletedAt,
 		&i.AudioDeletionLastError,
@@ -388,7 +392,7 @@ func (q *Queries) GetCaptureTranscriptAcceptedOffset(ctx context.Context, id str
 }
 
 const getPendingCaptureQuickNotes = `-- name: GetPendingCaptureQuickNotes :one
-SELECT session.id, session.tenant_id, session.room_id, session.created_by_actor_id, session.status, session.created_at, session.updated_at, session.transcript_start_offset_ms, session.transcript_end_offset_ms, session.document_id, session.document_version_id, session.transcript_document_id, session.transcript_document_version_id, session.voice_session_id, session.transcript_integrity_lost, session.source_audio_document_id, session.source_audio_document_version_id, session.transcript_recovered_at, session.requested_transcript_start_offset_ms, session.voice_completion_attempts, session.voice_completion_failed_at, session.voice_completion_failure_code, session.staging_deleted_at, session.stop_requested_at, session.materialize_requested_at, session.materialize_attempts, session.materialize_retry_at, session.transcript_recovery_status, session.transcript_recovery_progress_ms, session.transcript_recovery_total_ms, session.transcript_recovery_failures, session.transcript_recovery_failure_code, session.transcript_recovery_retry_at, session.hidden_at, session.quick_notes_state, session.quick_notes, session.quick_notes_memo_fused, session.calendar_series_id, session.base_timeline_duration_ms, session.audio_deleted_at, session.audio_deletion_last_error, session.audio_deletion_failed_at, session.audio_deletion_next_retry_at, session.audio_deletion_attempts, session.audio_deleted_object_keys, session.retranscribe_count, session.last_retranscribed_at,
+SELECT session.id, session.tenant_id, session.room_id, session.created_by_actor_id, session.status, session.created_at, session.updated_at, session.transcript_start_offset_ms, session.transcript_end_offset_ms, session.document_id, session.document_version_id, session.transcript_document_id, session.transcript_document_version_id, session.voice_session_id, session.transcript_integrity_lost, session.source_audio_document_id, session.source_audio_document_version_id, session.transcript_recovered_at, session.requested_transcript_start_offset_ms, session.voice_completion_attempts, session.voice_completion_failed_at, session.voice_completion_failure_code, session.staging_deleted_at, session.stop_requested_at, session.materialize_requested_at, session.materialize_attempts, session.materialize_retry_at, session.transcript_recovery_status, session.transcript_recovery_progress_ms, session.transcript_recovery_total_ms, session.transcript_recovery_failures, session.transcript_recovery_failure_code, session.transcript_recovery_retry_at, session.hidden_at, session.quick_notes_state, session.quick_notes, session.quick_notes_memo_fused, session.calendar_series_id, session.calendar_series_version, session.calendar_series_updated_at, session.base_timeline_duration_ms, session.audio_deleted_at, session.audio_deletion_last_error, session.audio_deletion_failed_at, session.audio_deletion_next_retry_at, session.audio_deletion_attempts, session.audio_deleted_object_keys, session.retranscribe_count, session.last_retranscribed_at,
        coalesce(a.generation_language, '')::text AS output_language,
        coalesce(vs.custom_vocabulary, '[]'::jsonb)::jsonb AS custom_vocabulary,
        vs.summary_output_language AS summary_output_language
@@ -448,6 +452,8 @@ func (q *Queries) GetPendingCaptureQuickNotes(ctx context.Context, id string) (G
 		&i.CaptureSession.QuickNotes,
 		&i.CaptureSession.QuickNotesMemoFused,
 		&i.CaptureSession.CalendarSeriesID,
+		&i.CaptureSession.CalendarSeriesVersion,
+		&i.CaptureSession.CalendarSeriesUpdatedAt,
 		&i.CaptureSession.BaseTimelineDurationMs,
 		&i.CaptureSession.AudioDeletedAt,
 		&i.CaptureSession.AudioDeletionLastError,

@@ -1028,6 +1028,33 @@ func (s *Service) importVoiceSettings(
 	targetComputerID string,
 	policy string,
 ) (string, string, error) {
+	if s.pool == nil {
+		return importVoiceSettingsTx(ctx, queries, accountID, tenantID, imported, targetComputerID, policy)
+	}
+	var action, warn string
+	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		q := store.New(tx)
+		// Serialize on the same per-(tenant, account) advisory lock as
+		// voice.Service.UpdateVoiceSettings and SweepAudioRetention so a
+		// concurrent retention switch (e.g. to 'forever') can never race.
+		if lockErr := q.AcquireAdvisoryTransactionLock(ctx, "voice_audio_retention_policy:"+tenantID+":"+accountID); lockErr != nil {
+			return lockErr
+		}
+		var txErr error
+		action, warn, txErr = importVoiceSettingsTx(ctx, q, accountID, tenantID, imported, targetComputerID, policy)
+		return txErr
+	})
+	return action, warn, err
+}
+
+func importVoiceSettingsTx(
+	ctx context.Context,
+	queries *store.Queries,
+	accountID, tenantID string,
+	imported WorkspaceVoiceSettings,
+	targetComputerID string,
+	policy string,
+) (string, string, error) {
 	existing, err := queries.GetVoiceSettings(ctx, store.GetVoiceSettingsParams{
 		AccountID: accountID,
 		TenantID:  tenantID,
@@ -1088,7 +1115,6 @@ func (s *Service) importVoiceSettings(
 	customVocabulary := []byte("[]")
 	spokenLanguages := []byte("[]")
 	var summaryOutputLanguage pgtype.Text
-	audioRetentionPolicy := "forever"
 	if hasExisting {
 		if len(existing.CustomVocabulary) > 0 {
 			customVocabulary = existing.CustomVocabulary
@@ -1097,12 +1123,9 @@ func (s *Service) importVoiceSettings(
 			spokenLanguages = existing.SpokenLanguages
 		}
 		summaryOutputLanguage = existing.SummaryOutputLanguage
-		if strings.TrimSpace(existing.AudioRetentionPolicy) != "" {
-			audioRetentionPolicy = existing.AudioRetentionPolicy
-		}
 	}
 
-	if _, err := queries.UpsertVoiceSettings(ctx, store.UpsertVoiceSettingsParams{
+	if _, err := queries.UpsertVoiceSettingsPreservingRetention(ctx, store.UpsertVoiceSettingsPreservingRetentionParams{
 		AccountID:             accountID,
 		TenantID:              tenantID,
 		SpeechProvider:        speechProvider,
@@ -1123,7 +1146,6 @@ func (s *Service) importVoiceSettings(
 		CustomVocabulary:      customVocabulary,
 		SpokenLanguages:       spokenLanguages,
 		SummaryOutputLanguage: summaryOutputLanguage,
-		AudioRetentionPolicy:  audioRetentionPolicy,
 	}); err != nil {
 		return "", "", err
 	}

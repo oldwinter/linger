@@ -131,6 +131,17 @@ func resolveAuthoritativeContinuationAudioTx(
 	return ContinuationAudioMetadata{}, false, fmt.Errorf("%w: continuation audio requires an authorized continuation_capture_session_id or audio_document_version_id", ErrInvalidInput)
 }
 
+func ensureOriginalTranscriptReady(capture store.AuthorizeMeetingWorkspaceCaptureRow) error {
+	if !capture.TranscriptDocumentID.Valid || !capture.TranscriptDocumentVersionID.Valid {
+		return ErrMeetingCaptureInProgress
+	}
+	if capture.TranscriptRecoveryStatus.Valid &&
+		(capture.TranscriptRecoveryStatus.String == "pending" || capture.TranscriptRecoveryStatus.String == "running") {
+		return ErrMeetingCaptureInProgress
+	}
+	return nil
+}
+
 func ensureCaptureResumable(ctx context.Context, q *store.Queries, capture store.AuthorizeMeetingWorkspaceCaptureRow) error {
 	if capture.IsHidden || capture.HiddenAt.Valid {
 		return ErrMeetingArchived
@@ -147,12 +158,8 @@ func ensureCaptureResumable(ctx context.Context, q *store.Queries, capture store
 	default:
 		return ErrMeetingNotEligible
 	}
-	if !capture.TranscriptDocumentID.Valid || !capture.TranscriptDocumentVersionID.Valid {
-		return ErrMeetingCaptureInProgress
-	}
-	if capture.TranscriptRecoveryStatus.Valid &&
-		(capture.TranscriptRecoveryStatus.String == "pending" || capture.TranscriptRecoveryStatus.String == "running") {
-		return ErrMeetingCaptureInProgress
+	if err := ensureOriginalTranscriptReady(capture); err != nil {
+		return err
 	}
 	active, err := q.HasActiveMeetingCaptureSegment(ctx, capture.ID)
 	if err != nil {
@@ -220,6 +227,7 @@ func computeMeetingTimelineEndFromRows(baseDurationMS int64, segments []store.Me
 func (s *Service) listCaptureSegmentsSummaryTx(
 	ctx context.Context,
 	q *store.Queries,
+	requesterActorID string,
 	capture store.AuthorizeMeetingWorkspaceCaptureRow,
 ) ([]CaptureSegmentSummary, error) {
 	rows, err := q.ListMeetingCaptureSegments(ctx, store.ListMeetingCaptureSegmentsParams{
@@ -234,48 +242,51 @@ func (s *Service) listCaptureSegmentsSummaryTx(
 		return nil, fmt.Errorf("list base capture media outputs: %w", outErr)
 	}
 
+	deletedKeys := deletedObjectKeySet(capture.AudioDeletedObjectKeys)
 	baseDuration := computeBaseSegmentDurationFromRows(capture, outputs, rows)
-	baseObjectKey := ""
-	baseDocID := capture.DocumentID.String
-	baseVerID := capture.DocumentVersionID.String
-	baseFilename := ""
+	baseDocID := capture.SourceAudioDocumentID.String
+	baseVerID := capture.SourceAudioDocumentVersionID.String
 	if baseDocID == "" {
-		baseDocID = capture.SourceAudioDocumentID.String
-		baseVerID = capture.SourceAudioDocumentVersionID.String
+		baseDocID = capture.DocumentID.String
+		baseVerID = capture.DocumentVersionID.String
 	}
-	for _, out := range outputs {
-		if isVerifiedAudioOutput(out) {
-			if baseObjectKey == "" || out.Purpose == "source" {
-				baseObjectKey = out.ObjectKey
-				baseFilename = out.Filename
+
+	seg0Ref, seg0OK, seg0Err := s.resolveSingleCaptureAudioRefTx(
+		ctx, q, capture.TenantID, capture.ID,
+		pgTextAdapter{s: capture.SourceAudioDocumentVersionID.String, valid: capture.SourceAudioDocumentVersionID.Valid},
+		pgTextAdapter{s: capture.DocumentVersionID.String, valid: capture.DocumentVersionID.Valid},
+		pgTextAdapter{s: capture.TranscriptDocumentVersionID.String, valid: capture.TranscriptDocumentVersionID.Valid},
+		deletedKeys,
+	)
+	if seg0Err != nil {
+		return nil, seg0Err
+	}
+
+	baseObjectKey := ""
+	baseFilename := ""
+	if seg0OK {
+		baseObjectKey = seg0Ref.ObjectKey
+		baseFilename = seg0Ref.Filename
+		for _, out := range outputs {
+			if out.ObjectKey == seg0Ref.ObjectKey && isVerifiedAudioOutput(out) {
 				if out.DocumentID.Valid {
 					baseDocID = out.DocumentID.String
 				}
 				if out.DocumentVersionID.Valid {
 					baseVerID = out.DocumentVersionID.String
 				}
+				break
 			}
 		}
 	}
-	if baseObjectKey == "" && baseVerID != "" && baseVerID != capture.TranscriptDocumentVersionID.String {
-		if dv, dvErr := q.GetVerifiedAudioDocumentVersion(ctx, store.GetVerifiedAudioDocumentVersionParams{
-			DocumentVersionID: baseVerID,
-			TenantID:          capture.TenantID,
-		}); dvErr == nil {
-			baseObjectKey = dv.ContentObjectID
-			baseFilename = dv.Filename
-		}
-	}
 
-	deletedKeys := deletedObjectKeySet(capture.AudioDeletedObjectKeys)
 	var baseDeletedAt *time.Time
 	if capture.AudioDeletedAt.Valid {
 		ts := capture.AudioDeletedAt.Time.UTC()
 		baseDeletedAt = &ts
 	}
 	baseEnded := capture.UpdatedAt.Time.UTC()
-	_, baseKeyAlreadyDeleted := deletedKeys[baseObjectKey]
-	baseRetained := baseDeletedAt == nil && !baseKeyAlreadyDeleted && (baseObjectKey != "" || baseDocID != "")
+	baseRetained := baseDeletedAt == nil && seg0OK && validAudioObjectKey(baseObjectKey)
 
 	summary := []CaptureSegmentSummary{
 		{
@@ -298,7 +309,11 @@ func (s *Service) listCaptureSegmentsSummaryTx(
 	for _, row := range rows {
 		var segEntries []StoredSegment
 		_ = json.Unmarshal(row.TranscriptSegments, &segEntries)
-		summary = append(summary, captureSegmentSummaryFromRow(row, len(segEntries), deletedKeys))
+		segRef, segOK, segErr := s.resolveContinuationSegmentAudioRefTx(ctx, q, requesterActorID, capture, row, deletedKeys)
+		if segErr != nil {
+			return nil, segErr
+		}
+		summary = append(summary, captureSegmentSummaryFromRow(row, len(segEntries), segRef, segOK))
 	}
 	return summary, nil
 }
@@ -306,21 +321,30 @@ func (s *Service) listCaptureSegmentsSummaryTx(
 func captureSegmentSummaryFromRow(
 	row store.MeetingCaptureSegment,
 	transcriptEntries int,
-	deletedKeys map[string]struct{},
+	resolved RetainedAudioSegmentRef,
+	hasVerifiedAudio bool,
 ) CaptureSegmentSummary {
-	objKey := strings.TrimSpace(row.AudioObjectKey.String)
-	_, keyDeleted := deletedKeys[objKey]
+	objKey := ""
+	filename := row.AudioFilename.String
+	retained := false
+	if hasVerifiedAudio && !row.AudioDeletedAt.Valid && validAudioObjectKey(resolved.ObjectKey) {
+		objKey = resolved.ObjectKey
+		if strings.TrimSpace(resolved.Filename) != "" {
+			filename = resolved.Filename
+		}
+		retained = true
+	}
 	item := CaptureSegmentSummary{
 		SegmentID:         row.ID,
 		SegmentIndex:      int(row.SegmentIndex),
 		Status:            row.Status,
 		TimelineOffsetMS:  row.TimelineOffsetMs,
 		DurationMS:        row.DurationMs,
-		AudioRetained:     !row.AudioDeletedAt.Valid && !keyDeleted && (objKey != "" || row.AudioDocumentID.Valid),
+		AudioRetained:     retained,
 		AudioObjectKey:    objKey,
 		AudioDocumentID:   row.AudioDocumentID.String,
 		AudioVersionID:    row.AudioDocumentVersionID.String,
-		AudioFilename:     row.AudioFilename.String,
+		AudioFilename:     filename,
 		StartedAt:         row.StartedAt.Time.UTC(),
 		TranscriptEntries: transcriptEntries,
 	}

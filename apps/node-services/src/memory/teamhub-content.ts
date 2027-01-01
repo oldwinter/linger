@@ -121,7 +121,12 @@ export async function fetchTeamHubEffectiveMeetingTranscriptContent(
     .get("x-content-sha256")
     ?.trim()
     .toLowerCase();
-  if (expectedSha && actualSha !== expectedSha) {
+  if (!expectedSha || !/^[a-f0-9]{64}$/.test(expectedSha)) {
+    throw new Error(
+      "Effective meeting transcript integrity header is missing or malformed",
+    );
+  }
+  if (actualSha !== expectedSha) {
     throw new Error("Effective meeting transcript integrity check failed");
   }
   return { bytes, sha256: actualSha };

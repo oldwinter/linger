@@ -243,7 +243,7 @@ func (tx *fakeMeetingWorkspaceTx) QueryRow(_ context.Context, sql string, args .
 			pgtype.Text{}, pgtype.Text{}, pgtype.Text{}, pgtype.Text{}, pgtype.Text{}, pgtype.Text{}, pgtype.Text{},
 			pgtype.Int8{}, pgtype.Int8{}, int64(0), pgtype.Text{}, pgtype.Timestamptz{},
 			pgtype.Text{String: "none", Valid: true}, []byte(nil), false,
-			pgtype.Text{}, pgtype.Int8{}, pgtype.Timestamptz{}, pgtype.Timestamptz{}, pgtype.Text{}, pgtype.Timestamptz{}, pgtype.Timestamptz{},
+			pgtype.Text{}, int64(0), pgtype.Timestamptz{}, pgtype.Int8{}, pgtype.Timestamptz{}, pgtype.Timestamptz{}, pgtype.Text{}, pgtype.Timestamptz{}, pgtype.Timestamptz{},
 			int32(0), []byte("[]"), int32(0), pgtype.Timestamptz{},
 			ts, ts, tx.isHidden,
 		}}

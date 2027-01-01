@@ -305,11 +305,26 @@ func TestMigration01064DownAndUpRoundtripOnPostgres(t *testing.T) {
 	if err := pool.QueryRow(ctx, `SELECT to_regclass('public.meeting_pre_briefs') IS NOT NULL`).Scan(&hasPreBriefs); err != nil || hasPreBriefs {
 		t.Fatalf("meeting_pre_briefs should be dropped after Down: exists=%t err=%v", hasPreBriefs, err)
 	}
+	var seriesVerCols int
+	if err := pool.QueryRow(ctx, `
+		SELECT COUNT(*) FROM information_schema.columns
+		WHERE table_schema='public' AND table_name='capture_sessions'
+		  AND column_name IN ('calendar_series_version', 'calendar_series_updated_at')
+	`).Scan(&seriesVerCols); err != nil || seriesVerCols != 0 {
+		t.Fatalf("calendar_series_version/updated_at should be dropped after Down: count=%d err=%v", seriesVerCols, err)
+	}
 	if _, err := provider.Up(ctx); err != nil {
 		t.Fatalf("goose Up(re-apply 01064): %v", err)
 	}
 	if err := pool.QueryRow(ctx, `SELECT to_regclass('public.meeting_capture_segments') IS NOT NULL`).Scan(&hasPreBriefs); err != nil || !hasPreBriefs {
 		t.Fatalf("meeting_capture_segments missing after re-Up: exists=%t err=%v", hasPreBriefs, err)
+	}
+	if err := pool.QueryRow(ctx, `
+		SELECT COUNT(*) FROM information_schema.columns
+		WHERE table_schema='public' AND table_name='capture_sessions'
+		  AND column_name IN ('calendar_series_version', 'calendar_series_updated_at')
+	`).Scan(&seriesVerCols); err != nil || seriesVerCols != 2 {
+		t.Fatalf("calendar_series_version/updated_at missing after re-Up: count=%d err=%v", seriesVerCols, err)
 	}
 }
 

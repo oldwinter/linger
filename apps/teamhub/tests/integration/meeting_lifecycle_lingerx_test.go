@@ -549,3 +549,187 @@ func TestMultiSegmentExportTrim50To75SecondsExact25sHTTPAndPostgres(t *testing.T
 		t.Fatalf("effective transcript endpoint missing continuation speech:\n%s", effText)
 	}
 }
+
+// TestSeriesAndPreBriefDenyDepartedRejoinedAndDeletingRoomsR5 verifies [P1-1]
+// parity with #3194: GET .../meetings/series/{seriesId} and POST .../meetings/pre-brief
+// enforce active root rooms, non-deleting rooms, departed-member exclusions (never
+// bypassed by created_by in group rooms), and rejoin-epoch floors strictly BEFORE
+// pagination (LIMIT) so excluded titles, summaries, and action items can never leak.
+func TestSeriesAndPreBriefDenyDepartedRejoinedAndDeletingRoomsR5(t *testing.T) {
+	allowParallelIntegrationTest(t)
+
+	fx := seedDepartedMemberMeetings3194(t)
+	ctx := t.Context()
+
+	const seriesID = "cal_r5_3194_parity"
+	mustExec := func(sql string, args ...any) {
+		t.Helper()
+		if _, err := fx.env.pool.Exec(ctx, sql, args...); err != nil {
+			t.Fatalf("exec %q: %v", sql, err)
+		}
+	}
+
+	// Provision a third human member (Carol) who departed and then REJOINED the
+	// active parent room with a fresh membership_epoch_id + rejoin event floor.
+	const (
+		carolAccountID = "account_carol_r5"
+		carolActorID   = "actor_acme_carol_r5"
+		carolEmail     = "carol_r5@example.com"
+		carolPass      = "carol-r5-pass-1234"
+	)
+	mustExec(`INSERT INTO accounts(id, email, password_hash) VALUES ($1, $2, $3)`,
+		carolAccountID, carolEmail, lowCostIntegrationPasswordHash(carolEmail, carolPass))
+	mustExec(`INSERT INTO actors(id, tenant_id, kind, display_name, account_id) VALUES ($1, $2, 'human', 'Carol R5', $3)`,
+		carolActorID, acmeTenant, carolAccountID)
+	carol := fx.env.login(carolEmail, carolPass)
+
+	// Assign Bob as created_by on capParentID in the group room to prove created_by
+	// NEVER bypasses departure checks on non-personal rooms, and link all 5 #3194
+	// captures into seriesID with distinctive titles & structured action items.
+	now := time.Now().UTC()
+	mustExec(`
+		UPDATE capture_sessions
+		SET calendar_series_id = $2,
+		    created_by_actor_id = $3,
+		    created_at = $4,
+		    quick_notes = '{"title":"SECRET_DEPARTED_PARENT_TITLE","sections":[{"key":"action_items","heading":"Actions","bullets":["SECRET_DEPARTED_PARENT_ACTION"]}]}'::jsonb
+		WHERE id = $1
+	`, fx.capParentID, seriesID, fx.bobActorID, now.Add(-6*time.Hour))
+	mustExec(`
+		UPDATE capture_sessions
+		SET calendar_series_id = $2,
+		    created_at = $3,
+		    quick_notes = '{"title":"SECRET_DEPARTED_THREAD_TITLE","sections":[{"key":"action_items","heading":"Actions","bullets":["SECRET_DEPARTED_THREAD_ACTION"]}]}'::jsonb
+		WHERE id = $1
+	`, fx.capThreadID, seriesID, now.Add(-5*time.Hour))
+	mustExec(`
+		UPDATE capture_sessions
+		SET calendar_series_id = $2,
+		    created_at = $3,
+		    quick_notes = '{"title":"SECRET_DELETING_ROOM_TITLE","sections":[{"key":"action_items","heading":"Actions","bullets":["SECRET_DELETING_ROOM_ACTION"]}]}'::jsonb
+		WHERE id = $1
+	`, fx.capDeletingID, seriesID, now.Add(-4*time.Hour))
+	mustExec(`
+		UPDATE capture_sessions
+		SET calendar_series_id = $2,
+		    created_at = $3,
+		    quick_notes = '{"title":"SECRET_DEL_PARENT_THREAD_TITLE","sections":[{"key":"action_items","heading":"Actions","bullets":["SECRET_DEL_PARENT_THREAD_ACTION"]}]}'::jsonb
+		WHERE id = $1
+	`, fx.capThreadUnderDelID, seriesID, now.Add(-3*time.Hour))
+	mustExec(`
+		UPDATE capture_sessions
+		SET calendar_series_id = $2,
+		    created_at = $3,
+		    quick_notes = '{"title":"SECRET_GONE_PARENT_THREAD_TITLE","sections":[{"key":"action_items","heading":"Actions","bullets":["SECRET_GONE_PARENT_THREAD_ACTION"]}]}'::jsonb
+		WHERE id = $1
+	`, fx.capThreadUnderGone, seriesID, now.Add(-2*time.Hour))
+
+	// Record Carol's prior departure and subsequent rejoin on fx.parentRoomID at now - 90m.
+	rejoinAt := now.Add(-90 * time.Minute)
+	mustExec(`
+		INSERT INTO room_member_states (room_id, actor_id, left_at, left_room_seq, participation_epoch_id)
+		VALUES ($1, $2, $3, 10, 'ep_carol_old_r5')
+	`, fx.parentRoomID, carolActorID, now.Add(-120*time.Minute))
+	mustExec(`
+		INSERT INTO room_members (room_id, tenant_id, actor_id, role, added_by_actor_id, joined_at, membership_epoch_id)
+		VALUES ($1, $2, $3, 'member', $4, $5, 'ep_carol_rejoin_r5')
+	`, fx.parentRoomID, acmeTenant, carolActorID, fx.aliceActorID, rejoinAt)
+	mustExec(`
+		INSERT INTO room_membership_event_floors (membership_epoch_id, room_id, floor_room_seq)
+		VALUES ('ep_carol_rejoin_r5', $1, 12)
+		ON CONFLICT (membership_epoch_id, room_id) DO UPDATE SET floor_room_seq = EXCLUDED.floor_room_seq
+	`, fx.parentRoomID)
+
+	// Seed ONE post-rejoin meeting in fx.parentRoomID (older than a newer deleting-room
+	// meeting so LIMIT=1 proves exclusion happens strictly BEFORE pagination!).
+	capPostRejoinID := "cap_r5_post_rejoin"
+	mustExec(`
+		INSERT INTO voice_sessions (id, tenant_id, room_id, created_by_actor_id, status, purpose, provider_room_name, participant_identity, closed_at)
+		VALUES ('vs_r5_post_rejoin', $1, $2, $3, 'closed', 'hardware_control', 'vr-r5-post', 'vp-r5-post', $4)
+	`, acmeTenant, fx.parentRoomID, fx.aliceActorID, now.Add(-30*time.Minute))
+	mustExec(`
+		INSERT INTO capture_sessions (
+			id, tenant_id, room_id, created_by_actor_id, status, voice_session_id,
+			requested_transcript_start_offset_ms, transcript_start_offset_ms, transcript_end_offset_ms,
+			calendar_series_id, quick_notes_state, quick_notes, created_at, updated_at
+		) VALUES (
+			$1, $2, $3, $4, 'finalized', 'vs_r5_post_rejoin',
+			0, 0, 30000,
+			$5, 'ready',
+			'{"title":"ALLOWED_POST_REJOIN_TITLE","sections":[{"key":"action_items","heading":"Actions","bullets":["ALLOWED_POST_REJOIN_ACTION"]}]}'::jsonb,
+			$6, $6
+		)
+	`, capPostRejoinID, acmeTenant, fx.parentRoomID, fx.aliceActorID, seriesID, now.Add(-30*time.Minute))
+
+	// Also make fx.capDeletingID NEWER than capPostRejoinID to prove LIMIT=1 skips
+	// excluded meetings BEFORE pagination rather than starving authorized items!
+	mustExec(`UPDATE capture_sessions SET created_at = $2 WHERE id = $1`, fx.capDeletingID, now.Add(-10*time.Minute))
+
+	// 1. Departed Bob (even as created_by of capParentID!) MUST see 0 series items
+	// and a skipped/no-history pre-brief with zero leaked secret strings.
+	status, _, bobSeriesBody := fx.env.request(fx.bob, http.MethodGet, "/v0/tenants/"+acmeTenant+"/meetings/series/"+seriesID+"?limit=10", nil, "")
+	var bobSeries httpapi.MeetingSeriesHistoryResponse
+	if status != http.StatusOK || json.Unmarshal(bobSeriesBody, &bobSeries) != nil || len(bobSeries.Items) != 0 {
+		t.Fatalf("P1-1 VIOLATION: departed Bob should see 0 series items, got status=%d body=%s", status, bobSeriesBody)
+	}
+	status, _, bobBriefBody := fx.env.request(fx.bob, http.MethodPost, "/v0/tenants/"+acmeTenant+"/meetings/pre-brief", map[string]any{
+		"calendar_series_id": seriesID,
+		"meeting_title":      "Next Sync",
+	}, "r5-p1-1-bob-brief")
+	if status != http.StatusOK || strings.Contains(string(bobBriefBody), "SECRET_") || strings.Contains(string(bobBriefBody), "ALLOWED_POST_REJOIN") {
+		t.Fatalf("P1-1 VIOLATION: departed Bob pre-brief leaked excluded meeting data: status=%d body=%s", status, bobBriefBody)
+	}
+
+	// 2. Rejoined Carol with limit=1 MUST see ONLY capPostRejoinID (proving exclusion
+	// precedes LIMIT=1 over the newer deleting-room capture!) and ZERO pre-rejoin leaks.
+	status, _, carolSeriesBody := fx.env.request(carol, http.MethodGet, "/v0/tenants/"+acmeTenant+"/meetings/series/"+seriesID+"?limit=1", nil, "")
+	var carolSeries httpapi.MeetingSeriesHistoryResponse
+	if status != http.StatusOK || json.Unmarshal(carolSeriesBody, &carolSeries) != nil {
+		t.Fatalf("Carol series request failed: status=%d body=%s", status, carolSeriesBody)
+	}
+	if len(carolSeries.Items) != 1 || carolSeries.Items[0].MeetingId != capPostRejoinID || carolSeries.NextCursor != nil {
+		t.Fatalf("P1-1 VIOLATION: rejoined Carol limit=1 expected solely %s with no next_cursor, got %+v", capPostRejoinID, carolSeries)
+	}
+	if strings.Contains(string(carolSeriesBody), "SECRET_") {
+		t.Fatalf("P1-1 VIOLATION: rejoined Carol series response leaked pre-rejoin/deleting meeting: %s", carolSeriesBody)
+	}
+
+	status, _, carolBriefBody := fx.env.request(carol, http.MethodPost, "/v0/tenants/"+acmeTenant+"/meetings/pre-brief", map[string]any{
+		"calendar_series_id": seriesID,
+		"meeting_title":      "Next Sync",
+	}, "r5-p1-1-carol-brief")
+	if status != http.StatusOK {
+		t.Fatalf("Carol pre-brief failed: status=%d body=%s", status, carolBriefBody)
+	}
+	if strings.Contains(string(carolBriefBody), "SECRET_") || !strings.Contains(string(carolBriefBody), "ALLOWED_POST_REJOIN_ACTION") {
+		t.Fatalf("P1-1 VIOLATION: rejoined Carol pre-brief leaked secret or missed post-rejoin action: %s", carolBriefBody)
+	}
+
+	// 3. Even creator Alice MUST NOT see any deleting room or thread under deleting/deleted parent
+	// in EITHER series history OR pre-brief!
+	status, _, aliceSeriesBody := fx.env.request(fx.alice, http.MethodGet, "/v0/tenants/"+acmeTenant+"/meetings/series/"+seriesID+"?limit=10", nil, "")
+	var aliceSeries httpapi.MeetingSeriesHistoryResponse
+	if status != http.StatusOK || json.Unmarshal(aliceSeriesBody, &aliceSeries) != nil {
+		t.Fatalf("Alice series request failed: status=%d body=%s", status, aliceSeriesBody)
+	}
+	if len(aliceSeries.Items) != 3 {
+		t.Fatalf("P1-1 expected Alice to see only 3 active meetings (post-rejoin, parent, thread), got %d: %s", len(aliceSeries.Items), aliceSeriesBody)
+	}
+	for _, forbidden := range []string{"SECRET_DELETING_ROOM", "SECRET_DEL_PARENT_THREAD", "SECRET_GONE_PARENT_THREAD"} {
+		if strings.Contains(string(aliceSeriesBody), forbidden) {
+			t.Fatalf("P1-1 VIOLATION: Alice series history leaked deleting/deleted-parent meeting %s: %s", forbidden, aliceSeriesBody)
+		}
+	}
+	status, _, aliceBriefBody := fx.env.request(fx.alice, http.MethodPost, "/v0/tenants/"+acmeTenant+"/meetings/pre-brief", map[string]any{
+		"calendar_series_id": seriesID,
+		"meeting_title":      "Next Sync",
+	}, "r5-p1-1-alice-brief")
+	if status != http.StatusOK {
+		t.Fatalf("Alice pre-brief failed: status=%d body=%s", status, aliceBriefBody)
+	}
+	for _, forbidden := range []string{"SECRET_DELETING_ROOM", "SECRET_DEL_PARENT_THREAD", "SECRET_GONE_PARENT_THREAD"} {
+		if strings.Contains(string(aliceBriefBody), forbidden) {
+			t.Fatalf("P1-1 VIOLATION: Alice pre-brief leaked deleting/deleted-parent meeting %s: %s", forbidden, aliceBriefBody)
+		}
+	}
+}

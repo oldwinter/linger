@@ -69,6 +69,67 @@ RETURNING account_id, tenant_id, speech_provider, local_computer_id, local_model
           custom_vocabulary, spoken_languages, summary_output_language,
           audio_retention_policy;
 
+-- name: UpsertVoiceSettingsPreservingRetention :one
+-- Upserts workspace-imported voice settings without ever overwriting an
+-- existing audio_retention_policy (defaults new rows strictly to 'forever').
+INSERT INTO voice_settings(
+  account_id, tenant_id, speech_provider, local_computer_id, local_model_id,
+  language, silence_timeout_seconds, use_gpu, keep_loaded_seconds, updated_at,
+  tts_show_read_button, tts_auto_read_reply, tts_engine, tts_model_id,
+  tts_voice, tts_speed, tts_volume, tts_coexist_policy,
+  custom_vocabulary, spoken_languages, summary_output_language,
+  audio_retention_policy
+) VALUES (
+  sqlc.arg(account_id)::text,
+  sqlc.arg(tenant_id)::text,
+  sqlc.arg(speech_provider)::text,
+  sqlc.narg(local_computer_id)::text,
+  sqlc.narg(local_model_id)::text,
+  sqlc.arg(language)::text,
+  sqlc.arg(silence_timeout_seconds)::integer,
+  sqlc.arg(use_gpu)::boolean,
+  sqlc.arg(keep_loaded_seconds)::integer,
+  clock_timestamp(),
+  sqlc.arg(tts_show_read_button)::boolean,
+  sqlc.arg(tts_auto_read_reply)::boolean,
+  sqlc.arg(tts_engine)::text,
+  sqlc.narg(tts_model_id)::text,
+  sqlc.narg(tts_voice)::text,
+  sqlc.arg(tts_speed)::double precision,
+  sqlc.arg(tts_volume)::integer,
+  sqlc.arg(tts_coexist_policy)::text,
+  sqlc.arg(custom_vocabulary)::jsonb,
+  sqlc.arg(spoken_languages)::jsonb,
+  sqlc.narg(summary_output_language)::text,
+  'forever'
+)
+ON CONFLICT (account_id, tenant_id) DO UPDATE
+SET speech_provider = EXCLUDED.speech_provider,
+    local_computer_id = EXCLUDED.local_computer_id,
+    local_model_id = EXCLUDED.local_model_id,
+    language = EXCLUDED.language,
+    silence_timeout_seconds = EXCLUDED.silence_timeout_seconds,
+    use_gpu = EXCLUDED.use_gpu,
+    keep_loaded_seconds = EXCLUDED.keep_loaded_seconds,
+    updated_at = EXCLUDED.updated_at,
+    tts_show_read_button = EXCLUDED.tts_show_read_button,
+    tts_auto_read_reply = EXCLUDED.tts_auto_read_reply,
+    tts_engine = EXCLUDED.tts_engine,
+    tts_model_id = EXCLUDED.tts_model_id,
+    tts_voice = EXCLUDED.tts_voice,
+    tts_speed = EXCLUDED.tts_speed,
+    tts_volume = EXCLUDED.tts_volume,
+    tts_coexist_policy = EXCLUDED.tts_coexist_policy,
+    custom_vocabulary = EXCLUDED.custom_vocabulary,
+    spoken_languages = EXCLUDED.spoken_languages,
+    summary_output_language = EXCLUDED.summary_output_language
+RETURNING account_id, tenant_id, speech_provider, local_computer_id, local_model_id,
+          language, silence_timeout_seconds, use_gpu, keep_loaded_seconds, updated_at,
+          tts_show_read_button, tts_auto_read_reply, tts_engine, tts_model_id,
+          tts_voice, tts_speed, tts_volume, tts_coexist_policy,
+          custom_vocabulary, spoken_languages, summary_output_language,
+          audio_retention_policy;
+
 -- name: ListOwnedLocalSpeechComputers :many
 SELECT computer.computer_id, computer.display_name, computer.status, computer.last_seen_at,
        speech.snapshot AS speech_snapshot

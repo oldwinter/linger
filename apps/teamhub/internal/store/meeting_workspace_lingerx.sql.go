@@ -35,6 +35,8 @@ SELECT
     capture.quick_notes,
     capture.quick_notes_memo_fused,
     capture.calendar_series_id,
+    capture.calendar_series_version,
+    capture.calendar_series_updated_at,
     capture.base_timeline_duration_ms,
     capture.hidden_at,
     capture.audio_deleted_at,
@@ -229,6 +231,8 @@ type AuthorizeMeetingWorkspaceCaptureRow struct {
 	QuickNotes                       []byte             `json:"quick_notes"`
 	QuickNotesMemoFused              bool               `json:"quick_notes_memo_fused"`
 	CalendarSeriesID                 pgtype.Text        `json:"calendar_series_id"`
+	CalendarSeriesVersion            int64              `json:"calendar_series_version"`
+	CalendarSeriesUpdatedAt          pgtype.Timestamptz `json:"calendar_series_updated_at"`
 	BaseTimelineDurationMs           pgtype.Int8        `json:"base_timeline_duration_ms"`
 	HiddenAt                         pgtype.Timestamptz `json:"hidden_at"`
 	AudioDeletedAt                   pgtype.Timestamptz `json:"audio_deleted_at"`
@@ -273,6 +277,8 @@ func (q *Queries) AuthorizeMeetingWorkspaceCapture(ctx context.Context, arg Auth
 		&i.QuickNotes,
 		&i.QuickNotesMemoFused,
 		&i.CalendarSeriesID,
+		&i.CalendarSeriesVersion,
+		&i.CalendarSeriesUpdatedAt,
 		&i.BaseTimelineDurationMs,
 		&i.HiddenAt,
 		&i.AudioDeletedAt,

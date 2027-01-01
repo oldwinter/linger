@@ -165,5 +165,35 @@ describe("TeamHub content access", () => {
         "actor_owner",
       ),
     ).rejects.toThrow("integrity check failed");
+
+    // Reject missing X-Content-SHA256 header fail-closed.
+    access.fetch = vi.fn(async () => new Response(payload, { status: 200 }));
+    await expect(
+      fetchTeamHubEffectiveMeetingTranscriptContent(
+        access,
+        "tenant_a",
+        "cap_123",
+        "actor_owner",
+      ),
+    ).rejects.toThrow("integrity header is missing or malformed");
+
+    // Reject malformed (non-64-hex) X-Content-SHA256 header fail-closed.
+    for (const badHeader of ["", "not-a-sha", "abc123", "z".repeat(64)]) {
+      access.fetch = vi.fn(
+        async () =>
+          new Response(payload, {
+            status: 200,
+            headers: { "X-Content-SHA256": badHeader },
+          }),
+      );
+      await expect(
+        fetchTeamHubEffectiveMeetingTranscriptContent(
+          access,
+          "tenant_a",
+          "cap_123",
+          "actor_owner",
+        ),
+      ).rejects.toThrow("integrity header is missing or malformed");
+    }
   });
 });

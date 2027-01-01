@@ -174,11 +174,13 @@ func (s *Service) sweepSingleAudioRetentionCandidate(
 		policyForLog         = cand.AudioRetentionPolicy
 		priorAttempts        = int(cand.AudioDeletionAttempts)
 		allDeletedKeys       []string
+		newlyDeletedKeys     []string
 		fullyDeletedSegIDs   []string
 		needsDetachedPersist bool
 	)
 
 	txErr := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		newlyDeletedKeys = nil
 		q := s.queries.WithTx(tx)
 
 		// Lock order: (1) per-(tenant, account) voice policy advisory lock
@@ -286,6 +288,7 @@ func (s *Service) sweepSingleAudioRetentionCandidate(
 					break
 				}
 				deletedSet[key] = struct{}{}
+				newlyDeletedKeys = append(newlyDeletedKeys, key)
 			}
 		}
 
@@ -378,6 +381,26 @@ func (s *Service) sweepSingleAudioRetentionCandidate(
 		return nil
 	})
 
+	if txErr != nil && deleteErr == nil && len(newlyDeletedKeys) > 0 {
+		// All pending external audio objects were confirmed deleted, then DB
+		// commit failed or the caller context canceled. Reconcile durably in a
+		// bounded detached transaction so externally deleted raw audio is never
+		// left stranded as retained in PostgreSQL.
+		reconciled, reconcileErr := s.reconcileAudioDeletionCommittedDetached(ctx, cand.ID, now, priorAttempts+1, txErr, allDeletedKeys)
+		if reconciled == sweepOutcomeDeleted && reconcileErr == nil {
+			return sweepOutcomeDeleted, nil
+		}
+		combinedErr := errors.Join(txErr, reconcileErr)
+		if s.logger != nil {
+			s.logger.Warn("meeting_audio_retention.reconcile_after_delete_failed",
+				"capture_session_id", cand.ID,
+				"policy", policyForLog,
+				"attempts", priorAttempts+1,
+				"error", sanitizeAudioDeletionError(combinedErr),
+			)
+		}
+		return sweepOutcomeFailed, combinedErr
+	}
 	if needsDetachedPersist || (txErr != nil && deleteErr != nil) {
 		outcome = sweepOutcomeFailed
 		if persistErr := s.persistAudioDeletionFailureDetached(ctx, cand.ID, now, priorAttempts+1, deleteErr, allDeletedKeys, fullyDeletedSegIDs); persistErr != nil {
@@ -410,6 +433,131 @@ func (s *Service) sweepSingleAudioRetentionCandidate(
 	return outcome, nil
 }
 
+func (s *Service) reconcileAudioDeletionCommittedDetached(
+	parent context.Context,
+	captureID string,
+	now time.Time,
+	nextAttempt int,
+	commitErr error,
+	deletedKeys []string,
+) (sweepOutcome, error) {
+	if parent == nil {
+		parent = context.Background()
+	}
+	persistCtx, cancel := context.WithTimeout(context.WithoutCancel(parent), audioRetentionDetachedPersistTimeout)
+	defer cancel()
+
+	var resultOutcome = sweepOutcomeFailed
+	ts := pgtype.Timestamptz{Time: now.UTC(), Valid: true}
+	nextRetry := now.UTC().Add(AudioRetentionRetryBackoff(nextAttempt))
+	err := pgx.BeginFunc(persistCtx, s.pool, func(tx pgx.Tx) error {
+		q := s.queries.WithTx(tx)
+		target, err := q.GetAudioRetentionTargetForUpdate(persistCtx, captureID)
+		if errors.Is(err, pgx.ErrNoRows) || (err == nil && target.AudioDeletedAt.Valid) {
+			resultOutcome = sweepOutcomeDeleted
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		lockedSegments, err := q.ListMeetingCaptureSegmentsForUpdate(persistCtx, store.ListMeetingCaptureSegmentsForUpdateParams{
+			TenantID:                target.TenantID,
+			MeetingCaptureSessionID: target.ID,
+		})
+		if err != nil {
+			return err
+		}
+		verifiedTargets, err := q.ListVerifiedCaptureAudioDeletionTargets(persistCtx, target.ID)
+		if err != nil {
+			return err
+		}
+
+		mergedSet := deletedObjectKeySet(target.AudioDeletedObjectKeys)
+		for _, k := range deletedKeys {
+			if trimmed := strings.TrimSpace(k); trimmed != "" {
+				mergedSet[trimmed] = struct{}{}
+			}
+		}
+		mergedKeys := make([]string, 0, len(mergedSet))
+		for k := range mergedSet {
+			mergedKeys = append(mergedKeys, k)
+		}
+		slices.Sort(mergedKeys)
+		mergedKeysJSON, err := json.Marshal(mergedKeys)
+		if err != nil {
+			return err
+		}
+
+		segKeys := make(map[string][]string)
+		allTargetsGone := true
+		for _, vt := range verifiedTargets {
+			if vt.VtSegmentID != "" && !slices.Contains(segKeys[vt.VtSegmentID], vt.VtObjectKey) {
+				segKeys[vt.VtSegmentID] = append(segKeys[vt.VtSegmentID], vt.VtObjectKey)
+			}
+			if _, ok := mergedSet[vt.VtObjectKey]; !ok {
+				allTargetsGone = false
+			}
+		}
+
+		fullyDeletedSegIDs := make([]string, 0, len(lockedSegments))
+		for _, seg := range lockedSegments {
+			if seg.AudioDeletedAt.Valid {
+				continue
+			}
+			keysForSeg := segKeys[seg.ID]
+			if len(keysForSeg) == 0 {
+				if allTargetsGone {
+					fullyDeletedSegIDs = append(fullyDeletedSegIDs, seg.ID)
+				}
+				continue
+			}
+			segAllGone := true
+			for _, k := range keysForSeg {
+				if _, ok := mergedSet[k]; !ok {
+					segAllGone = false
+					break
+				}
+			}
+			if segAllGone {
+				fullyDeletedSegIDs = append(fullyDeletedSegIDs, seg.ID)
+			}
+		}
+
+		if len(fullyDeletedSegIDs) > 0 {
+			if err := q.MarkMeetingCaptureSegmentsAudioDeletedByIDs(persistCtx, store.MarkMeetingCaptureSegmentsAudioDeletedByIDsParams{
+				CaptureSessionID: target.ID,
+				DeletedAt:        ts,
+				SegmentIds:       fullyDeletedSegIDs,
+			}); err != nil {
+				return err
+			}
+		}
+		if allTargetsGone {
+			if err := q.MarkCaptureAudioDeleted(persistCtx, store.MarkCaptureAudioDeletedParams{
+				CaptureSessionID:  target.ID,
+				DeletedAt:         ts,
+				DeletedObjectKeys: mergedKeysJSON,
+			}); err != nil {
+				return err
+			}
+			resultOutcome = sweepOutcomeDeleted
+			return nil
+		}
+		resultOutcome = sweepOutcomeFailed
+		return q.RecordCaptureAudioDeletionFailure(persistCtx, store.RecordCaptureAudioDeletionFailureParams{
+			CaptureSessionID:  target.ID,
+			LastError:         sanitizeAudioDeletionError(commitErr),
+			FailedAt:          ts,
+			NextRetryAt:       pgtype.Timestamptz{Time: nextRetry, Valid: true},
+			DeletedObjectKeys: mergedKeysJSON,
+		})
+	})
+	if err != nil {
+		return sweepOutcomeFailed, fmt.Errorf("reconcile detached audio deletion for %s: %w", captureID, err)
+	}
+	return resultOutcome, nil
+}
+
 func (s *Service) persistAudioDeletionFailureDetached(
 	parent context.Context,
 	captureID string,
@@ -424,18 +572,27 @@ func (s *Service) persistAudioDeletionFailureDetached(
 	}
 	persistCtx, cancel := context.WithTimeout(context.WithoutCancel(parent), audioRetentionDetachedPersistTimeout)
 	defer cancel()
-	if deletedKeys == nil {
-		deletedKeys = []string{}
-	}
-	deletedKeysJSON, err := json.Marshal(deletedKeys)
-	if err != nil {
-		return err
-	}
 	ts := pgtype.Timestamptz{Time: now.UTC(), Valid: true}
 	nextRetry := now.UTC().Add(AudioRetentionRetryBackoff(nextAttempt))
 	return pgx.BeginFunc(persistCtx, s.pool, func(tx pgx.Tx) error {
 		q := s.queries.WithTx(tx)
-		if _, err := tx.Exec(persistCtx, "SELECT id FROM public.capture_sessions WHERE id=$1 FOR UPDATE", captureID); err != nil {
+		var existingRaw []byte
+		if err := tx.QueryRow(persistCtx, "SELECT audio_deleted_object_keys FROM public.capture_sessions WHERE id=$1 FOR UPDATE", captureID).Scan(&existingRaw); err != nil {
+			return err
+		}
+		mergedSet := deletedObjectKeySet(existingRaw)
+		for _, k := range deletedKeys {
+			if trimmed := strings.TrimSpace(k); trimmed != "" {
+				mergedSet[trimmed] = struct{}{}
+			}
+		}
+		mergedKeys := make([]string, 0, len(mergedSet))
+		for k := range mergedSet {
+			mergedKeys = append(mergedKeys, k)
+		}
+		slices.Sort(mergedKeys)
+		deletedKeysJSON, err := json.Marshal(mergedKeys)
+		if err != nil {
 			return err
 		}
 		if len(deletedSegmentIDs) > 0 {
@@ -467,25 +624,43 @@ func (s *Service) GetAudioRetentionStatus(
 	if err != nil {
 		return MeetingAudioRetentionStatus{}, err
 	}
+	// Evaluate policy strictly against the capture creator/owner — the exact
+	// cleanup subject used by SweepAudioRetention — and propagate DB errors.
+	policySubjectID := nonEmptyScopeID(capture.CreatedByActorID, ownerActorID)
 	policy, err := s.queries.GetActorAudioRetentionPolicy(ctx, store.GetActorAudioRetentionPolicyParams{
 		TenantID:     tenantID,
-		OwnerActorID: ownerActorID,
+		OwnerActorID: policySubjectID,
 	})
-	if errors.Is(err, pgx.ErrNoRows) || strings.TrimSpace(policy) == "" {
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			policy = AudioRetentionPolicyForever
+		} else {
+			return MeetingAudioRetentionStatus{}, fmt.Errorf("read audio retention policy: %w", err)
+		}
+	} else if strings.TrimSpace(policy) == "" {
 		policy = AudioRetentionPolicyForever
-	} else if err != nil {
-		return MeetingAudioRetentionStatus{}, fmt.Errorf("read audio retention policy: %w", err)
 	}
 
-	segments, err := s.listCaptureSegmentsSummaryTx(ctx, s.queries, capture)
+	segments, err := s.listCaptureSegmentsSummaryTx(ctx, s.queries, ownerActorID, capture)
 	if err != nil {
 		return MeetingAudioRetentionStatus{}, err
 	}
 	retainedCount := 0
-	for _, seg := range segments {
-		if seg.AudioRetained {
-			retainedCount++
+	for i := range segments {
+		if !segments[i].AudioRetained {
+			continue
 		}
+		if s.audioObjectExists != nil {
+			exists, checkErr := s.audioObjectExists(ctx, segments[i].AudioObjectKey)
+			if checkErr != nil {
+				return MeetingAudioRetentionStatus{}, fmt.Errorf("check retained audio object %s: %w", segments[i].AudioObjectKey, checkErr)
+			}
+			if !exists {
+				segments[i].AudioRetained = false
+				continue
+			}
+		}
+		retainedCount++
 	}
 
 	status := MeetingAudioRetentionStatus{

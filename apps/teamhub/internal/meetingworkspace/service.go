@@ -1701,7 +1701,7 @@ func (s *Service) buildTranscriptWorkspace(
 		baseOffsetMS = capture.TranscriptStartOffsetMs.Int64
 	}
 	generatedAt := capture.UpdatedAt.Time.UTC()
-	captureSegments, segErr := s.listCaptureSegmentsSummaryTx(ctx, q, capture)
+	captureSegments, segErr := s.listCaptureSegmentsSummaryTx(ctx, q, ownerActorID, capture)
 	if segErr != nil {
 		return TranscriptWorkspace{}, segErr
 	}

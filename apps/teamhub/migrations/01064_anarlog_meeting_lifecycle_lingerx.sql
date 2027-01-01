@@ -22,6 +22,8 @@ ALTER TABLE public.meeting_series_template_defaults
 
 ALTER TABLE public.capture_sessions
     ADD COLUMN calendar_series_id text NULL,
+    ADD COLUMN calendar_series_version bigint NOT NULL DEFAULT 0,
+    ADD COLUMN calendar_series_updated_at timestamp with time zone NULL,
     ADD COLUMN base_timeline_duration_ms bigint NULL,
     ADD COLUMN audio_deleted_at timestamp with time zone NULL,
     ADD COLUMN audio_deletion_last_error text NULL,
@@ -33,6 +35,8 @@ ALTER TABLE public.capture_sessions
     ADD COLUMN last_retranscribed_at timestamp with time zone NULL,
     ADD CONSTRAINT capture_sessions_calendar_series_id_check
         CHECK (calendar_series_id IS NULL OR (length(btrim(calendar_series_id)) > 0 AND length(calendar_series_id) <= 256)),
+    ADD CONSTRAINT capture_sessions_calendar_series_version_check
+        CHECK (calendar_series_version >= 0),
     ADD CONSTRAINT capture_sessions_base_timeline_duration_check
         CHECK (base_timeline_duration_ms IS NULL OR base_timeline_duration_ms >= 0),
     ADD CONSTRAINT capture_sessions_audio_deletion_attempts_check
@@ -373,6 +377,7 @@ ALTER TABLE public.capture_sessions
     DROP CONSTRAINT IF EXISTS capture_sessions_audio_deleted_object_keys_check,
     DROP CONSTRAINT IF EXISTS capture_sessions_audio_deletion_attempts_check,
     DROP CONSTRAINT IF EXISTS capture_sessions_base_timeline_duration_check,
+    DROP CONSTRAINT IF EXISTS capture_sessions_calendar_series_version_check,
     DROP CONSTRAINT IF EXISTS capture_sessions_calendar_series_id_check,
     DROP COLUMN IF EXISTS last_retranscribed_at,
     DROP COLUMN IF EXISTS retranscribe_count,
@@ -383,6 +388,8 @@ ALTER TABLE public.capture_sessions
     DROP COLUMN IF EXISTS audio_deletion_last_error,
     DROP COLUMN IF EXISTS audio_deleted_at,
     DROP COLUMN IF EXISTS base_timeline_duration_ms,
+    DROP COLUMN IF EXISTS calendar_series_updated_at,
+    DROP COLUMN IF EXISTS calendar_series_version,
     DROP COLUMN IF EXISTS calendar_series_id;
 
 ALTER TABLE public.meeting_series_template_defaults

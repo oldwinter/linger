@@ -635,6 +635,8 @@ type CaptureSession struct {
 	QuickNotes                       []byte             `json:"quick_notes"`
 	QuickNotesMemoFused              bool               `json:"quick_notes_memo_fused"`
 	CalendarSeriesID                 pgtype.Text        `json:"calendar_series_id"`
+	CalendarSeriesVersion            int64              `json:"calendar_series_version"`
+	CalendarSeriesUpdatedAt          pgtype.Timestamptz `json:"calendar_series_updated_at"`
 	BaseTimelineDurationMs           pgtype.Int8        `json:"base_timeline_duration_ms"`
 	AudioDeletedAt                   pgtype.Timestamptz `json:"audio_deleted_at"`
 	AudioDeletionLastError           pgtype.Text        `json:"audio_deletion_last_error"`

@@ -25,6 +25,8 @@ SELECT
     capture.quick_notes,
     capture.quick_notes_memo_fused,
     capture.calendar_series_id,
+    capture.calendar_series_version,
+    capture.calendar_series_updated_at,
     capture.base_timeline_duration_ms,
     capture.hidden_at,
     capture.audio_deleted_at,

@@ -267,3 +267,139 @@ func (q *Queries) UpsertVoiceSettings(ctx context.Context, arg UpsertVoiceSettin
 	)
 	return i, err
 }
+
+const upsertVoiceSettingsPreservingRetention = `-- name: UpsertVoiceSettingsPreservingRetention :one
+INSERT INTO voice_settings(
+  account_id, tenant_id, speech_provider, local_computer_id, local_model_id,
+  language, silence_timeout_seconds, use_gpu, keep_loaded_seconds, updated_at,
+  tts_show_read_button, tts_auto_read_reply, tts_engine, tts_model_id,
+  tts_voice, tts_speed, tts_volume, tts_coexist_policy,
+  custom_vocabulary, spoken_languages, summary_output_language,
+  audio_retention_policy
+) VALUES (
+  $1::text,
+  $2::text,
+  $3::text,
+  $4::text,
+  $5::text,
+  $6::text,
+  $7::integer,
+  $8::boolean,
+  $9::integer,
+  clock_timestamp(),
+  $10::boolean,
+  $11::boolean,
+  $12::text,
+  $13::text,
+  $14::text,
+  $15::double precision,
+  $16::integer,
+  $17::text,
+  $18::jsonb,
+  $19::jsonb,
+  $20::text,
+  'forever'
+)
+ON CONFLICT (account_id, tenant_id) DO UPDATE
+SET speech_provider = EXCLUDED.speech_provider,
+    local_computer_id = EXCLUDED.local_computer_id,
+    local_model_id = EXCLUDED.local_model_id,
+    language = EXCLUDED.language,
+    silence_timeout_seconds = EXCLUDED.silence_timeout_seconds,
+    use_gpu = EXCLUDED.use_gpu,
+    keep_loaded_seconds = EXCLUDED.keep_loaded_seconds,
+    updated_at = EXCLUDED.updated_at,
+    tts_show_read_button = EXCLUDED.tts_show_read_button,
+    tts_auto_read_reply = EXCLUDED.tts_auto_read_reply,
+    tts_engine = EXCLUDED.tts_engine,
+    tts_model_id = EXCLUDED.tts_model_id,
+    tts_voice = EXCLUDED.tts_voice,
+    tts_speed = EXCLUDED.tts_speed,
+    tts_volume = EXCLUDED.tts_volume,
+    tts_coexist_policy = EXCLUDED.tts_coexist_policy,
+    custom_vocabulary = EXCLUDED.custom_vocabulary,
+    spoken_languages = EXCLUDED.spoken_languages,
+    summary_output_language = EXCLUDED.summary_output_language
+RETURNING account_id, tenant_id, speech_provider, local_computer_id, local_model_id,
+          language, silence_timeout_seconds, use_gpu, keep_loaded_seconds, updated_at,
+          tts_show_read_button, tts_auto_read_reply, tts_engine, tts_model_id,
+          tts_voice, tts_speed, tts_volume, tts_coexist_policy,
+          custom_vocabulary, spoken_languages, summary_output_language,
+          audio_retention_policy
+`
+
+type UpsertVoiceSettingsPreservingRetentionParams struct {
+	AccountID             string      `json:"account_id"`
+	TenantID              string      `json:"tenant_id"`
+	SpeechProvider        string      `json:"speech_provider"`
+	LocalComputerID       pgtype.Text `json:"local_computer_id"`
+	LocalModelID          pgtype.Text `json:"local_model_id"`
+	Language              string      `json:"language"`
+	SilenceTimeoutSeconds int32       `json:"silence_timeout_seconds"`
+	UseGpu                bool        `json:"use_gpu"`
+	KeepLoadedSeconds     int32       `json:"keep_loaded_seconds"`
+	TtsShowReadButton     bool        `json:"tts_show_read_button"`
+	TtsAutoReadReply      bool        `json:"tts_auto_read_reply"`
+	TtsEngine             string      `json:"tts_engine"`
+	TtsModelID            pgtype.Text `json:"tts_model_id"`
+	TtsVoice              pgtype.Text `json:"tts_voice"`
+	TtsSpeed              float64     `json:"tts_speed"`
+	TtsVolume             int32       `json:"tts_volume"`
+	TtsCoexistPolicy      string      `json:"tts_coexist_policy"`
+	CustomVocabulary      []byte      `json:"custom_vocabulary"`
+	SpokenLanguages       []byte      `json:"spoken_languages"`
+	SummaryOutputLanguage pgtype.Text `json:"summary_output_language"`
+}
+
+// Upserts workspace-imported voice settings without ever overwriting an
+// existing audio_retention_policy (defaults new rows strictly to 'forever').
+func (q *Queries) UpsertVoiceSettingsPreservingRetention(ctx context.Context, arg UpsertVoiceSettingsPreservingRetentionParams) (VoiceSetting, error) {
+	row := q.db.QueryRow(ctx, upsertVoiceSettingsPreservingRetention,
+		arg.AccountID,
+		arg.TenantID,
+		arg.SpeechProvider,
+		arg.LocalComputerID,
+		arg.LocalModelID,
+		arg.Language,
+		arg.SilenceTimeoutSeconds,
+		arg.UseGpu,
+		arg.KeepLoadedSeconds,
+		arg.TtsShowReadButton,
+		arg.TtsAutoReadReply,
+		arg.TtsEngine,
+		arg.TtsModelID,
+		arg.TtsVoice,
+		arg.TtsSpeed,
+		arg.TtsVolume,
+		arg.TtsCoexistPolicy,
+		arg.CustomVocabulary,
+		arg.SpokenLanguages,
+		arg.SummaryOutputLanguage,
+	)
+	var i VoiceSetting
+	err := row.Scan(
+		&i.AccountID,
+		&i.TenantID,
+		&i.SpeechProvider,
+		&i.LocalComputerID,
+		&i.LocalModelID,
+		&i.Language,
+		&i.SilenceTimeoutSeconds,
+		&i.UseGpu,
+		&i.KeepLoadedSeconds,
+		&i.UpdatedAt,
+		&i.TtsShowReadButton,
+		&i.TtsAutoReadReply,
+		&i.TtsEngine,
+		&i.TtsModelID,
+		&i.TtsVoice,
+		&i.TtsSpeed,
+		&i.TtsVolume,
+		&i.TtsCoexistPolicy,
+		&i.CustomVocabulary,
+		&i.SpokenLanguages,
+		&i.SummaryOutputLanguage,
+		&i.AudioRetentionPolicy,
+	)
+	return i, err
+}
