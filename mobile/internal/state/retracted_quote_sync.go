@@ -591,6 +591,9 @@ func (s *AppStore) applyRetractionsPhase1And2Only(
 	connGen := s.connGen
 	offlineGen := s.offlineGen
 	afterPhase1Hook := s.testAfterRetractionPhase1
+	if cs != nil {
+		s.recordInFlightCacheScrubLocked(rid, ids)
+	}
 	s.mu.Unlock()
 
 	outboxUpdated := 0
@@ -607,6 +610,12 @@ func (s *AppStore) applyRetractionsPhase1And2Only(
 		}
 	}
 	s.outboxMu.Unlock()
+	if cs != nil {
+		// Write-ahead mirror before Phase 2 / afterPhase1Hook so concurrent
+		// StateExpired teardown between Phase 1 and Phase 2 never drops
+		// pending SQLite outbox/draft scrubs.
+		s.snapshotAndSyncPendingCacheScrubsFile(scope)
+	}
 	if afterPhase1Hook != nil {
 		afterPhase1Hook(rid)
 	}
@@ -647,20 +656,14 @@ func (s *AppStore) applyRetractionsPhase1And2Only(
 			}
 			nextDraft = liveDraft
 			nextMeta = liveMeta
-			if scrubErr != nil {
-				s.mu.Lock()
-				if s.sameWorkspaceCacheLocked(scope, tenantID, cs, gen) {
-					s.recordPendingCacheScrubLocked(rid, ids)
-				}
-				s.mu.Unlock()
-			}
 		} else {
 			phase2Aborted = true
 		}
+		s.mu.Lock()
+		s.completeInFlightCacheScrubLocked(scope, tenantID, cs, gen, rid, ids, phase2Aborted || scrubErr != nil)
+		s.mu.Unlock()
 		s.cacheWriteMu.Unlock()
-		if scrubErr != nil {
-			s.snapshotAndSyncPendingCacheScrubsFile(scope)
-		}
+		s.snapshotAndSyncPendingCacheScrubsFile(scope)
 
 		if !phase2Aborted {
 			s.mu.RLock()

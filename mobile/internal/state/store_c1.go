@@ -830,6 +830,10 @@ func (s *AppStore) drainMessageOutboxLocked(ctx context.Context, session OutboxS
 		if errors.As(sendErr, &preflightErr) {
 			return sendErr
 		}
+		var accountedErr outboxAttemptAccountedError
+		if errors.As(sendErr, &accountedErr) {
+			return sendErr
+		}
 		if isReplayAuthFailure(sendErr) {
 			cleanupSend()
 		}

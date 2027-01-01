@@ -478,6 +478,9 @@ func (s *AppStore) preflightOutboxQuotes(
 			if stopDrain || dCtx.Err() != nil || s.OutboxSession() != session {
 				return false, cache.ErrStopOutboxDrain
 			}
+			if exhausted, fenceErr := s.checkAndDropExhaustedOutboxItem(session.Cache, *item, onAck); exhausted || fenceErr != nil {
+				return false, fenceErr
+			}
 			continue
 		}
 		if authFailErr != nil {
@@ -681,8 +684,11 @@ func (s *AppStore) prepareOutboxWALBeforePost(
 		s.mu.RLock()
 		sameWS := s.sameWorkspaceCacheLocked(session.Scope, session.TenantID, session.Cache, session.Generation)
 		inMemCommitted := false
+		var fenceErr error
+		fenced := false
 		if sameWS {
 			_, inMemCommitted = s.committedOutboxItems[item.ID]
+			fenceErr, fenced = s.exhaustedOutboxItems[item.ID]
 		}
 		latestWithdrawn := s.retractedSetForRoomLocked(roomID)
 		s.mu.RUnlock()
@@ -693,6 +699,38 @@ func (s *AppStore) prepareOutboxWALBeforePost(
 		if pl.CommittedOnServer || inMemCommitted {
 			s.outboxMu.Unlock()
 			return true, nil
+		}
+		if fenced || liveItem.Attempts >= cache.MaxOutboxAttempts {
+			if fenceErr == nil && strings.TrimSpace(liveItem.LastError) != "" {
+				fenceErr = errors.New(liveItem.LastError)
+			}
+			ackErr := session.Cache.AckOutbox(s.closeContext(), item.ID)
+			if ackErr == nil {
+				s.mu.Lock()
+				if s.sameWorkspaceCacheLocked(session.Scope, session.TenantID, session.Cache, session.Generation) {
+					delete(s.pausedTargetOutbox, item.ID)
+					delete(s.committedOutboxItems, item.ID)
+					delete(s.exhaustedOutboxItems, item.ID)
+					if len(s.committedOutboxItems) == 0 {
+						s.committedOutboxOrder = nil
+					}
+					if len(s.exhaustedOutboxItems) == 0 {
+						s.exhaustedOutboxOrder = nil
+					}
+				}
+				s.mu.Unlock()
+				s.outboxMu.Unlock()
+				if fenceErr != nil {
+					return false, outboxAttemptAccountedError{err: fenceErr, continueNext: true}
+				}
+				return false, cache.ErrSkipOutboxItem
+			}
+			s.recordExhaustedOutboxItem(session.Cache, item.ID, fenceErr)
+			if liveItem.Attempts < cache.MaxOutboxAttempts {
+				s.persistExhaustedOutboxAttemptsLocked(s.closeContext(), session.Cache, item.ID, liveItem.Attempts, fenceErr)
+			}
+			s.outboxMu.Unlock()
+			return false, outboxAttemptAccountedError{err: ackErr, continueNext: false}
 		}
 
 		payloadModified := false
