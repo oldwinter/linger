@@ -17,10 +17,11 @@ import (
 // lost input, it still fails.
 func TestLiveKitCaptureWithoutAudioFinalizesFromLiveTranscript(t *testing.T) {
 	allowParallelIntegrationTest(t)
-	for _, name := range []string{"complete-transcript", "resume-transcript", "no-speech", "integrity-lost"} {
+	for _, name := range []string{"complete-transcript", "resume-transcript", "completion-failed", "no-speech", "integrity-lost"} {
 		t.Run(name, func(t *testing.T) {
 			queue := starting(app.JobQueue)
-			if name == "resume-transcript" {
+			// Inspect restart decisions before River can consume the jobs.
+			if name != "complete-transcript" {
 				queue = skipping(app.JobQueue)
 			}
 			env, alice, _ := newVoiceServiceEnv(t, nil, queue)
@@ -86,17 +87,32 @@ func TestLiveKitCaptureWithoutAudioFinalizesFromLiveTranscript(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if name != "complete-transcript" && name != "resume-transcript" {
+			if name == "no-speech" || name == "integrity-lost" {
 				if current.Status != "failed" {
 					t.Fatalf("Capture without audio or a whole transcript status=%s", current.Status)
 				}
+				assertNoTranscriptCompletionOnRestart(t, env, capture.ID)
 				return
 			}
 			if current.Status != "finalized" || current.DocumentVersionID.Valid || current.TranscriptEndOffsetMs.Int64 != inputEndMS {
 				t.Fatalf("Capture status=%s audio=%v transcript end=%v", current.Status, current.DocumentVersionID.Valid, current.TranscriptEndOffsetMs)
 			}
-			if name == "resume-transcript" {
+			switch name {
+			case "completion-failed":
+				failed, err := q.RetryLiveKitCaptureCompletion(ctx, store.RetryLiveKitCaptureCompletionParams{
+					ID: capture.ID, MaxAttempts: 1, FailureCode: "retry_exhausted",
+				})
+				if err != nil || !failed.VoiceCompletionFailedAt.Valid {
+					t.Fatalf("expected terminal completion failure, got %+v, err=%v", failed, err)
+				}
+				removeTranscriptCompletionJob(t, env, capture.ID)
+				assertNoTranscriptCompletionOnRestart(t, env, capture.ID)
+				return
+			case "resume-transcript":
 				resumeTranscriptCompletion(t, env, capture.ID)
+				// The manual completion step does not consume its River job.
+				removeTranscriptCompletionJob(t, env, capture.ID)
+				assertNoTranscriptCompletionOnRestart(t, env, capture.ID)
 			}
 			deadline := time.Now().Add(10 * time.Second)
 			for !current.TranscriptDocumentVersionID.Valid {
@@ -123,6 +139,28 @@ func TestLiveKitCaptureWithoutAudioFinalizesFromLiveTranscript(t *testing.T) {
 	}
 }
 
+const transcriptCompletionJobs = ` FROM river_job WHERE kind='voice_capture_completion' AND args->>'capture_session_id'=$1`
+
+func removeTranscriptCompletionJob(t *testing.T, env *testEnv, captureID string) {
+	t.Helper()
+	if tag, err := env.pool.Exec(t.Context(), "DELETE"+transcriptCompletionJobs, captureID); err != nil || tag.RowsAffected() != 1 {
+		t.Fatalf("expected one completion for %s, got %v, err=%v", captureID, tag, err)
+	}
+}
+
+func assertNoTranscriptCompletionOnRestart(t *testing.T, env *testEnv, captureID string) {
+	t.Helper()
+	if pendingLiveKitCapture(t, store.New(env.pool), captureID) {
+		t.Fatalf("settled Capture %s is still pending completion", captureID)
+	}
+	if err := voicemedia.ResumeJobs(t.Context(), env.pool); err != nil {
+		t.Fatal(err)
+	}
+	if got := countRows(t, env, "SELECT count(*)"+transcriptCompletionJobs, captureID); got != 0 {
+		t.Fatalf("restored %d completions for settled Capture %s, want 0", got, captureID)
+	}
+}
+
 func resumeTranscriptCompletion(t *testing.T, env *testEnv, captureID string) {
 	t.Helper()
 	ctx := t.Context()
@@ -135,16 +173,16 @@ func resumeTranscriptCompletion(t *testing.T, env *testEnv, captureID string) {
 	if err := q.MarkVoiceStagingDeleted(ctx, captureID); err != nil {
 		t.Fatal(err)
 	}
-	const jobs = ` FROM river_job WHERE kind='voice_capture_completion' AND args->>'capture_session_id'=$1`
-	if tag, err := env.pool.Exec(ctx, "DELETE"+jobs, captureID); err != nil || tag.RowsAffected() != 1 {
-		t.Fatalf("expected one completion at finalization, got %v, err=%v", tag, err)
-	}
+	removeTranscriptCompletionJob(t, env, captureID)
 	for range 2 {
 		if err := voicemedia.ResumeJobs(ctx, env.pool); err != nil {
 			t.Fatal(err)
 		}
-		if got := countRows(t, env, "SELECT count(*)"+jobs+" AND state='available'", captureID); got != 1 {
+		if got := countRows(t, env, "SELECT count(*)"+transcriptCompletionJobs+" AND state='available'", captureID); got != 1 {
 			t.Fatalf("restored %d available completions for %s, want 1", got, captureID)
+		}
+		if got := countRows(t, env, "SELECT count(*)"+transcriptCompletionJobs, captureID); got != 1 {
+			t.Fatalf("restored %d total completions for %s, want 1", got, captureID)
 		}
 	}
 	if next, err := env.application.CompleteCaptureForTest(ctx, captureID); err != nil || next != voicemedia.JobDone {
