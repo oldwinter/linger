@@ -2321,11 +2321,12 @@ func (s *AppStore) applyRealtimeState(ctx context.Context, gen uint64, st realti
 	if s.online && prevSSE == realtime.StateConnected && !s.recheckIdentity && (st == realtime.StateReconnecting || st == realtime.StatePaused || st == realtime.StateDisconnected) {
 		s.pauseWorkspaceLocked()
 	}
-	needHydrate := false
+	needHydrate, needDrain := false, false
 	switch st {
 	case realtime.StateConnected:
-		// Some older hosts omit stream.resync. Catch up once per reconnect here.
+		// Catch up once per reconnect; skip redundant drains on initial connect or duplicate StateConnected.
 		needHydrate = s.recheckIdentity || s.phase != PhaseConnected || (s.streamSeen && prevSSE != realtime.StateConnected)
+		needDrain = !needHydrate && (prevSSE == realtime.StatePaused || prevSSE == realtime.StateReconnecting || prevSSE == realtime.StateDisconnected)
 		s.streamSeen = true
 		s.phase = PhaseConnected
 		s.offlineViewingCache = false
@@ -2340,11 +2341,8 @@ func (s *AppStore) applyRealtimeState(ctx context.Context, gen uint64, st realti
 		s.expireWorkspaceLocked()
 		s.transientError = i18n.T("state.toast.session_expired")
 	}
-	changed := s.sseState != prevSSE ||
-		s.phase != prevPhase ||
-		s.offlineViewingCache != prevOffline ||
-		s.transientError != prevErr
-	if st == realtime.StateConnected {
+	changed := s.sseState != prevSSE || s.phase != prevPhase || s.offlineViewingCache != prevOffline || s.transientError != prevErr
+	if st == realtime.StateConnected && (needHydrate || needDrain) {
 		s.beginBackgroundDrainLocked()
 	}
 	s.mu.Unlock()
@@ -2352,7 +2350,7 @@ func (s *AppStore) applyRealtimeState(ctx context.Context, gen uint64, st realti
 		if needHydrate {
 			s.scheduleCoalescedRefresh(ctx, gen)
 			s.endBackgroundDrain()
-		} else {
+		} else if needDrain {
 			s.bgWG.Go(func() {
 				defer s.endBackgroundDrain()
 				s.drainOutboxes(ctx)
