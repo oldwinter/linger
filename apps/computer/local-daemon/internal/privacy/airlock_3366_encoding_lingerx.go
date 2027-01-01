@@ -142,6 +142,18 @@ func shouldTrustNarrowMultilineBinary3366(lines []string, decoded []byte) bool {
 	if allSingleCaseWordDigit {
 		return false
 	}
+	if allLowerOnly && len(decoded) < 64 {
+		hasShort := false
+		for _, ln := range lines {
+			if len(ln) <= 3 {
+				hasShort = true
+				break
+			}
+		}
+		if hasShort {
+			return false
+		}
+	}
 	if hasDigitOrSym && !hasStandaloneDigitsOnlyInNarrow3502(lines) {
 		return true
 	}
@@ -296,17 +308,33 @@ func isShortVersionSuffix3366(s string) bool {
 // and increment operator tokens containing '+' (such as C++98, C++23, g++,
 // ++idx, GTK+, or v2+) without word lists while rejecting mixed Base64 tokens.
 func isBenignPlusCodeToken3366(tok string) bool {
-	if len(tok) < 2 || len(tok) > 16 || strings.IndexByte(tok, '+') < 0 || strings.ContainsAny(tok, "/=-_") {
+	if len(tok) < 2 || len(tok) > 64 || strings.IndexByte(tok, '+') < 0 || strings.ContainsAny(tok, "/=-") {
 		return false
 	}
 	if before, after, ok := strings.Cut(tok, "++"); ok {
 		if strings.IndexByte(before, '+') >= 0 || strings.IndexByte(after, '+') >= 0 {
 			return false
 		}
-		if before == "" {
-			return isSingleCaseOrTitleAlpha3366(after)
+		isIncIdent := func(id string) bool {
+			return isSingleCaseOrTitleAlpha3366(id) ||
+				isCamelCaseCodeIdentifier(id) ||
+				isSimpleLowerWordDigitToken3378(id) ||
+				isSafeSnakeCaseCodeIdentifier3305(id) ||
+				isUpperSnakeCaseIdentifier(id)
 		}
-		return isSingleCaseOrTitleAlpha3366(before) && (after == "" || isShortVersionSuffix3366(after))
+		if before == "" {
+			return isIncIdent(after)
+		}
+		if after == "" {
+			return isIncIdent(before)
+		}
+		return len(tok) <= 16 && isSingleCaseOrTitleAlpha3366(before) && isShortVersionSuffix3366(after)
+	}
+	if isBenignTrailingPlusIdent3595(tok, 0) {
+		return true
+	}
+	if len(tok) > 16 || strings.IndexByte(tok, '_') >= 0 {
+		return false
 	}
 	if tok[len(tok)-1] == '+' {
 		prefix := tok[:len(tok)-1]
@@ -357,7 +385,7 @@ func isBenignPlusCodeRun3366(run []string) bool {
 			return false
 		}
 	}
-	return plusCount > 0 && plusCount*2+1 >= len(run)
+	return plusCount > 0 && (plusCount*2+1 >= len(run) || len(run) <= 8)
 }
 
 func isLikelyHorizontalNarrowBinaryProse3366(run []string) bool {
@@ -601,7 +629,7 @@ func shouldTrustSpaceSplitBinary3366(
 				nonBenign++
 			}
 		}
-		if nonBenign >= 8 && nonBenign*2 >= len(run) {
+		if (nonBenign >= 8 && nonBenign*2 >= len(run)) || (len(run) >= 64 && nonBenign >= 16) {
 			return true
 		}
 	}

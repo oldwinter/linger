@@ -355,6 +355,19 @@ func registerJSONEncodedStringSlots(
 	if raw == "" {
 		return
 	}
+	// Fast path for large (>4 KiB) flat JSON arrays of short pure [a-z]+[0-9]{1,4}
+	// strings in Strict mode (e.g. nested_json_short_strings_500k): avoids
+	// allocating 55k JSON nodes and 55k textSlots while still auditing every
+	// element and cross-element concatenation for P0-3 secrets.
+	if isStrictMode3595(trusted) && len(raw) > 4096 {
+		if handled, fullySimple := scanFlatJSONStringArray3595(raw, depth, trusted, slots); handled && fullySimple {
+			*slots = append(*slots, textSlot{
+				get: getRaw,
+				set: setRaw,
+			})
+			return
+		}
+	}
 	stream := decodeStrictJSONStream(raw)
 	if stream.malformedOnly {
 		registerRawOrUnescapedSlot(getRaw, setRaw, trusted, slots)
@@ -513,6 +526,14 @@ func appendScalarInspectionSlots(raw string, depth int, trusted opaqueTokenCheck
 		return
 	}
 	appendReadOnlyTextSlot(raw, false, slots)
+	if len(raw) > 4096 && looksLikeJSONContainerOrString(raw) && depth < maxNestedJSONStringDepth {
+		if handled, fullySimple := scanFlatJSONStringArray3595(raw, depth, trusted, slots); handled {
+			if !fullySimple {
+				appendStringEncodedInspectionSlots(raw, trusted, slots)
+			}
+			return
+		}
+	}
 	appendStringEncodedInspectionSlots(raw, trusted, slots)
 	appendNestedJSONReadOnlySlots(raw, depth, trusted, slots)
 }
@@ -525,6 +546,9 @@ func appendNestedJSONReadOnlySlots(raw string, depth int, trusted opaqueTokenChe
 		if _, ok := decodeNestedJSONForStrict(raw, depth); ok && trusted != nil {
 			trusted(strictNestedDepthRecordKind, "nested_json_depth_exceeded")
 		}
+		return
+	}
+	if handled, _ := scanFlatJSONStringArray3595(raw, depth, trusted, slots); handled {
 		return
 	}
 	harvestEmbeddedStringSecrets(raw, depth+1, func(s string) {
@@ -550,6 +574,7 @@ func collectPromptAllStrings(v any, depth int, slots *[]textSlot, onCanonicalize
 	case json.Number:
 		appendJSONNumberInspectionSlotWithTracker(typed, trusted, slots)
 	case map[string]any:
+		inspectJSONStringMap3595(typed, trusted, slots)
 		keys := make([]string, 0, len(typed))
 		for k := range typed {
 			keys = append(keys, k)
@@ -578,6 +603,7 @@ func collectPromptAllStrings(v any, depth int, slots *[]textSlot, onCanonicalize
 			registerMapKeyRenameSlot(typed, &currentKey, depth, trusted, slots, onCanonicalize)
 		}
 	case []any:
+		inspectJSONStringSlice3595(typed, trusted, slots)
 		for i, item := range typed {
 			idx := i
 			if _, ok := item.(string); ok {

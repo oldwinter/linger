@@ -276,14 +276,5 @@ func stripMultilineLineWrapper3386(trimmed string) string {
 }
 
 func isAllLowerHTMLCloseTag3386(tok string) bool {
-	if len(tok) < 2 || tok[0] != '/' {
-		return false
-	}
-	for i := 1; i < len(tok); i++ {
-		c := tok[i]
-		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-') {
-			return false
-		}
-	}
-	return tok[1] >= 'a' && tok[1] <= 'z'
+	return isBenignHTMLOrJSXCloseTag3595(tok)
 }

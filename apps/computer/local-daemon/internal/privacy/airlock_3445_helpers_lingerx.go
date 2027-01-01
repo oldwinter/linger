@@ -165,7 +165,7 @@ func isHyphenatedTitleCaseHeaderName3445(tok string) bool {
 			if pLen > longestTitle {
 				longestTitle = pLen
 			}
-		} else if pLen <= 5 && (isBenignAllUpperPathSeg3445(part) || isBenignAcronymVersionTag3338(part)) {
+		} else if pLen <= 5 && (isBenignAllUpperPathSeg3445(part) || isBenignAcronymVersionTag3338(part) || isShortUpperDigitBase64Chunk3595(part)) {
 			upperAcronyms++
 		} else if parts == 1 && pLen == 3 && isAllUpperASCIIWord(part) && part[0] > 'G' {
 			upperAcronyms++
@@ -384,4 +384,366 @@ func findPrefixAdvanceSpans3445(
 	nextByte byte,
 ) (spans [20]sliceSpan3386, count int) {
 	return findPrefixAdvanceSpans3464(full, fullLen, trimStart, trimStartExt, trimEnd, nextByte)
+}
+
+// skipBenignSlashOrHTMLDelim3595 accelerates scanUnifiedDelimitedRuns3432 when
+// spanLen==0 and no stream is active by fast-skipping two proven zero-flush
+// shapes in a single leaf pass:
+//  1. Pure lowercase Unix path lines ("/var/lib/.../item_0000.json\n").
+//  2. Simple HTML single-token tags ("<b>word0000</b>" or "<span class=x0000>word0000").
+func skipBenignSlashOrHTMLDelim3595(raw string, i int) (nextI int, isNewLine bool) {
+	n := len(raw)
+	c := raw[i]
+	if c == '/' {
+		pos := i
+		for pos+3 < n && raw[pos] == '/' && raw[pos+1] >= 'a' && raw[pos+1] <= 'z' {
+			lim := min(n, pos+256)
+			j := pos + 1
+			segStart := j
+			segCount := 0
+			dotPos := -1
+			ok := true
+			for j < lim {
+				ch := raw[j]
+				if ch == '\n' || ch == '\r' {
+					break
+				}
+				if dotPos < 0 {
+					if ch == '/' {
+						if j-segStart >= 20 {
+							ok = false
+							break
+						}
+						segCount++
+						segStart = j + 1
+					} else if ch == '.' {
+						if j-segStart >= 20 {
+							ok = false
+							break
+						}
+						segCount++
+						dotPos = j
+					} else if !((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '_' || ch == '-') {
+						ok = false
+						break
+					}
+				} else if !((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9')) || j-dotPos > 8 {
+					ok = false
+					break
+				}
+				j++
+			}
+			if !ok || j >= n || (raw[j] != '\n' && raw[j] != '\r') {
+				break
+			}
+			if dotPos < 0 {
+				if j-segStart >= 20 {
+					break
+				}
+				segCount++
+			} else if j == dotPos+1 {
+				break
+			}
+			if segCount < 2 {
+				break
+			}
+			if raw[j] == '\r' {
+				if j+1 < n && raw[j+1] == '\n' {
+					pos = j + 2
+					isNewLine = true
+				} else {
+					pos = j + 1
+				}
+			} else {
+				pos = j + 1
+				isNewLine = true
+			}
+		}
+		return pos, isNewLine
+	}
+	// c == '<': batch-skip consecutive "<tag>alnum</tag> " or "<tag attr=val>alnum ".
+	pos := i
+	for pos+6 < n {
+		p := pos
+		for p < n && raw[p] == ' ' {
+			p++
+		}
+		if p+6 >= n || raw[p] != '<' || raw[p+1] < 'a' || raw[p+1] > 'z' {
+			break
+		}
+		j := p + 2
+		for j < n && j-(p+1) <= 6 && raw[j] >= 'a' && raw[j] <= 'z' {
+			j++
+		}
+		tagLen := j - (p + 1)
+		if j >= n || tagLen > 6 {
+			break
+		}
+		if raw[j] == '>' {
+			tagName := raw[p+1 : j]
+			tStart := j + 1
+			tEnd := tStart
+			for tEnd < n && tEnd-tStart <= 16 {
+				ch := raw[tEnd]
+				if !((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9')) {
+					break
+				}
+				tEnd++
+			}
+			closeEnd := tEnd + 2 + tagLen + 1
+			if tEnd > tStart && tEnd-tStart <= 16 && closeEnd <= n &&
+				raw[tEnd] == '<' && raw[tEnd+1] == '/' &&
+				raw[tEnd+2:tEnd+2+tagLen] == tagName && raw[closeEnd-1] == '>' {
+				pos = closeEnd
+				continue
+			}
+			break
+		}
+		if raw[j] == ' ' {
+			aStart := j + 1
+			aEnd := aStart
+			for aEnd < n && aEnd-aStart <= 6 && raw[aEnd] >= 'a' && raw[aEnd] <= 'z' {
+				aEnd++
+			}
+			if aEnd == aStart || tagLen+(aEnd-aStart) >= 12 || aEnd+2 >= n || raw[aEnd] != '=' {
+				break
+			}
+			vStart := aEnd + 1
+			vEnd := vStart
+			for vEnd < n && vEnd-vStart <= 16 {
+				ch := raw[vEnd]
+				if !((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9')) {
+					break
+				}
+				vEnd++
+			}
+			if vEnd == vStart || vEnd >= n || raw[vEnd] != '>' {
+				break
+			}
+			wStart := vEnd + 1
+			wEnd := wStart
+			for wEnd < n && wEnd-wStart <= 16 {
+				ch := raw[wEnd]
+				if !((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9')) {
+					break
+				}
+				wEnd++
+			}
+			if wEnd > wStart && wEnd < n && raw[wEnd] == ' ' && wEnd+1 < n && raw[wEnd+1] == '<' {
+				pos = wEnd + 1
+				continue
+			}
+		}
+		break
+	}
+	return pos, false
+}
+
+// skipBenignLowerSlashLineMixed3595 proves in one tight batch loop that
+// consecutive '/'-led lowercase Unix path lines produce zero suspicious tokens
+// (nonBenign=0, classSwitch=0, singleChar=0, shortTok=0, hasPad=false), fail
+// valid-UTF8/magic decode at both tok[0] and the first non-prose-word token
+// (the only probe starts flushMixedAlnumWindow3502 evaluates for allLowerNoEq
+// benign runs), and terminate cleanly at '\n'.
+func skipBenignLowerSlashLineMixed3595(raw string, i int) int {
+	n := len(raw)
+	pos := i
+	for pos+3 < n && raw[pos] == '/' && raw[pos+1] >= 'g' && raw[pos+1] <= 'v' {
+		lim := min(n, pos+256)
+		j := pos + 1
+		tokCount := 0
+		tokKind := 0 // 0=sep, 1=lower, 2=digit, 3=lower+digit
+		tokLen := 0
+		digLen := 0
+		firstNonWord := -1
+		lineEnd := -1
+		for j < lim {
+			ch := raw[j]
+			if ch >= 'a' && ch <= 'z' {
+				if tokKind == 1 {
+					tokLen++
+					if tokLen > 16 {
+						break
+					}
+				} else if tokKind == 0 {
+					tokKind, tokLen = 1, 1
+				} else {
+					break
+				}
+				j++
+				continue
+			}
+			if ch >= '0' && ch <= '9' {
+				switch tokKind {
+				case 2:
+					tokLen++
+					if tokLen > 16 {
+						j = lim
+					}
+				case 0:
+					if firstNonWord < 0 {
+						firstNonWord = j
+					}
+					tokKind, tokLen = 2, 1
+				case 1:
+					if tokLen < 3 {
+						j = lim
+						break
+					}
+					if firstNonWord < 0 {
+						firstNonWord = j - tokLen
+					}
+					tokKind, digLen = 3, 1
+				default:
+					digLen++
+					if digLen > 4 {
+						j = lim
+					}
+				}
+				j++
+				continue
+			}
+			if ch == '/' || ch == '_' || ch == '-' || ch == '.' {
+				if tokKind != 0 {
+					if (tokKind == 1 && tokLen < 3) || (tokKind == 2 && tokLen < 2) {
+						break
+					}
+					tokCount++
+					tokKind = 0
+				}
+				j++
+				continue
+			}
+			if ch == '\n' {
+				if tokKind != 0 {
+					if (tokKind == 1 && tokLen < 3) || (tokKind == 2 && tokLen < 2) {
+						break
+					}
+					tokCount++
+				}
+				if tokCount >= 2 && tokCount <= 64 {
+					if j+1 >= n {
+						lineEnd = j + 1
+					} else {
+						nx := raw[j+1]
+						if nx == '/' || nx == '\n' || (nx >= 'a' && nx <= 'z') || (nx >= 'A' && nx <= 'Z') || (nx >= '0' && nx <= '9') {
+							lineEnd = j + 1
+						}
+					}
+				}
+				break
+			}
+			break
+		}
+		if lineEnd < 0 {
+			break
+		}
+		if firstNonWord >= 0 {
+			c0 := raw[firstNonWord]
+			if !(c0 >= 'g' && c0 <= 'v') {
+				c1 := raw[firstNonWord+1]
+				fastRej := c0 >= '0' && c0 <= '9' && c1 >= '0' && c1 <= '9' && !(c1 >= '4' && c1 <= '7')
+				if !fastRej {
+					var qPack uint32
+					got, quanta, needCont := 0, 0, 0
+					mayDecode := true
+					for k := firstNonWord; k < lineEnd-1 && quanta < 2; k++ {
+						ch := raw[k]
+						if ch == '/' || ch == '_' || ch == '-' || ch == '.' {
+							continue
+						}
+						v := b64ValConst3502[ch]
+						if v >= 64 {
+							mayDecode = false
+							break
+						}
+						qPack = (qPack << 6) | uint32(v)
+						got++
+						if got != 4 {
+							continue
+						}
+						got = 0
+						b0, b1, b2 := byte(qPack>>16), byte(qPack>>8), byte(qPack)
+						qPack = 0
+						if quanta == 0 && ((b0 == 0x89 && b1 == 'P') || (b0 == 0xff && b1 == 0xd8) ||
+							(b0 == 0xfe && b1 == 0xed) || (b0 == 0xfd && b1 == '7') ||
+							(b0 == 0xca && b1 == 0xfe) || ((b0 == 0xce || b0 == 0xcf) && b1 == 0xfa) ||
+							(b0 == 0x7f && b1 == 'E')) {
+							break
+						}
+						for bi := 0; bi < 3; bi++ {
+							var b byte
+							if bi == 0 {
+								b = b0
+							} else if bi == 1 {
+								b = b1
+							} else {
+								b = b2
+							}
+							if needCont > 0 {
+								if b < 0x80 || b > 0xbf {
+									mayDecode = false
+									break
+								}
+								needCont--
+							} else if b >= 0x80 {
+								if b < 0xc2 || b > 0xf4 {
+									mayDecode = false
+									break
+								}
+								if b <= 0xdf {
+									needCont = 1
+								} else if b <= 0xef {
+									needCont = 2
+								} else {
+									needCont = 3
+								}
+							}
+						}
+						if !mayDecode {
+							break
+						}
+						quanta++
+					}
+					if mayDecode {
+						break
+					}
+				}
+			}
+		}
+		pos = lineEnd
+	}
+	return pos
+}
+
+// checkEarlyAbortDelimRun3595 checks bounded 128-token and 1024-token prefixes
+// of long non-benign delimited runs for Strict fast-abort eligibility.
+func checkEarlyAbortDelimRun3595(
+	raw string,
+	extraSpans []uint64,
+	sameBytes int,
+	sameAllSimple bool,
+	trusted opaqueTokenChecker,
+	outScratch []string,
+) ([]string, bool) {
+	if len(extraSpans) == 128 && sameBytes >= 512 && len(raw) > 32768 {
+		outScratch = outScratch[:0]
+		for _, sp := range extraSpans {
+			outScratch = append(outScratch, raw[int(sp>>32):int(uint32(sp))])
+		}
+		if shouldEarlyAbortNonBenignBinary3502(outScratch, sameBytes, false) &&
+			recordStrictFastAbort3464(trusted, strictBinaryBase64RecordKind, "opaque_binary_base64", len(raw)) {
+			return outScratch, true
+		}
+	} else if len(extraSpans) == 1024 && sameBytes >= 4096 && len(raw) > 65536 && !sameAllSimple {
+		outScratch = outScratch[:0]
+		for _, sp := range extraSpans[:256] {
+			outScratch = append(outScratch, raw[int(sp>>32):int(uint32(sp))])
+		}
+		if shouldEarlyAbortLongNonBenignRun3595(outScratch) &&
+			recordStrictFastAbort3464(trusted, strictOversizedBase64RecordKind, "oversized_base64", len(raw)) {
+			return outScratch, true
+		}
+	}
+	return outScratch, false
 }

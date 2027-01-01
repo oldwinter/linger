@@ -94,9 +94,14 @@ func exceedsDoublePercentAmplification3338(raw string) bool {
 	return false
 }
 
-// isBenignAcronymVersionTag3338 structurally matches short uppercase technical
-// acronym/version tags such as UTF8, HTTP2, TLS13, SHA256, AES256, or V2.
+// isBenignAcronymVersionTag3338 structurally matches uppercase technical
+// acronym/version tags such as SHA256, AES256, or HTTP200 while rejecting
+// short [A-Z]{1,4}[0-9]+ Base64 chunks (e.g. NDE1, LTU1, LTY3, QTA0, E1)
+// in lockstep with isMixedChunkBenignToken3502.
 func isBenignAcronymVersionTag3338(tok string) bool {
+	if isShortUpperDigitBase64Chunk3595(tok) {
+		return false
+	}
 	n := len(tok)
 	if n < 2 || n > 12 || tok[0] < 'A' || tok[0] > 'Z' {
 		return false
@@ -153,6 +158,15 @@ func isBenignDataURITrailingWord3338(tok, unesc string) bool {
 		(isLowercaseBenignPathSlug(tok) && !hasEdgeOrConsecutiveSlugSep(tok)) ||
 		isUUIDShape(tok) || isPureHexString(tok) || allASCIIBase10(tok) {
 		return true
+	}
+	// Preserve short encoding/version tags like UTF8, UTF16, TLS13 as trailing
+	// words after a complete data: URI (when Base64-decoded bytes carry no
+	// NUL/control bytes) while keeping isBenignAcronymVersionTag3338 strict
+	// for space-split Base64 scanning (P0-2).
+	if len(tok) >= 4 && isShortUpperDigitBase64Chunk3595(tok) {
+		if dec, ok := decodeBoundedBase64(tok); ok && isValidAuditableTextBytes(dec) {
+			return true
+		}
 	}
 	if strings.IndexByte(unesc, '/') >= 0 && strings.IndexByte(unesc, '+') < 0 {
 		if isMediaTypeShape(unesc) || isAllLowerSlashPath(unesc) || looksLikeBenignSlashToken(unesc) {

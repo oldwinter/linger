@@ -9,8 +9,8 @@ const (
 	maxPlusAffixProbesPerString3464 = 1024
 	maxMultilineTableCols3464       = 64
 	maxMultilineKeyLen3464          = 128
-	prose4HistCap3464               = 256
-	prose4CacheCap3464              = 512
+	prose4HistCap3464               = 1024
+	prose4CacheCap3464              = 2048
 	benignRunCacheCap3464           = 16
 	largeFastAbortRawThresh3464     = 8192
 )
@@ -390,7 +390,13 @@ func findPrefixAdvanceSpans3464(
 		if count >= len(spans) {
 			break
 		}
-		if decodableFull && !hasPrefixPoisonToken3445(full[base]) {
+		baseIsPrefix := hasPrefixPoisonToken3445(full[base]) ||
+			isSimpleLowerWordDigitToken3378(full[base]) ||
+			isSpaceSplitBenignWordOrIdent3366(full[base]) ||
+			isBenignStructuredAlphaWord3386(full[base]) ||
+			isSimpleStructuredIdentToken3378(full[base]) ||
+			isBenignTwoWordTechPascal3464(full[base])
+		if decodableFull && !baseIsPrefix {
 			continue
 		}
 		// Unlimited contiguous poisoned-prefix advance in O(N).
@@ -419,9 +425,10 @@ func findPrefixAdvanceSpans3464(
 		if pascalSkip > base {
 			addStartVariants(pascalSkip)
 		}
-		// Unlimited contiguous mixed poison/benign-word advance in O(N).
+		// Unlimited contiguous mixed poison/benign-word advance in O(N),
+		// stopping before short [A-Z]{1,4}[0-9]+ Base64 secret chunks.
 		mSkip := pSkip
-		for mSkip < n-2 && (hasPrefixPoisonToken3445(full[mSkip]) ||
+		for mSkip < n-2 && !isShortUpperDigitBase64Chunk3595(full[mSkip]) && (hasPrefixPoisonToken3445(full[mSkip]) ||
 			isSpaceSplitBenignWordOrIdent3366(full[mSkip]) ||
 			isBenignStructuredAlphaWord3386(full[mSkip]) ||
 			isSimpleStructuredIdentToken3378(full[mSkip]) ||

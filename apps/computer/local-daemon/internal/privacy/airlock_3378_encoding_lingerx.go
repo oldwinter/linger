@@ -268,7 +268,7 @@ func isSimpleLowerWordDigitToken3378(tok string) bool {
 		i++
 	}
 	digits := n - i
-	return i >= 1 && i <= 16 && digits >= 1 && digits <= 4 && (i > 1 || digits <= 3) && allASCIIBase10(tok[i:])
+	return i >= 1 && i <= 16 && digits >= 1 && digits <= 4 && allASCIIBase10(tok[i:])
 }
 
 // isSingleCaseWordDigitToken3378 recognizes single-case alphanumeric IDs and
@@ -336,7 +336,7 @@ func isSimpleStructuredIdentToken3378(tok string) bool {
 // contractions/possessives zero-FP and incurring zero allocations when none of
 // those delimiters appear.
 func appendDelimitedOrQuotedBase64Slots3378(raw string, depth int, trusted opaqueTokenChecker, slots *[]textSlot) {
-	if len(raw) < 13 || (!containsAnyASCIIByteSIMD3432(raw, delimOrWrapPrefilter3502) && !strings.Contains(raw, "\u201c") && !strings.Contains(raw, "\u2018")) {
+	if len(raw) < 13 || (!containsAnyASCIIByteSIMD3432(raw, delimOrWrapPrefilter3502) && !hasNonASCIIWrapOrPunctByte3595(raw)) {
 		return
 	}
 	maxEncoded := base64.StdEncoding.EncodedLen(maxMultimodalBase64InspectBytes)
@@ -419,8 +419,7 @@ func appendDelimitedOrQuotedBase64Slots3378(raw string, depth int, trusted opaqu
 			if subLen < 4 || subLen%4 == 1 {
 				return
 			}
-			if !hasPadOrStdSym && !narrow && subLen <= 4096 &&
-				inspectSimpleLowerWordDigitB643502(sub, subLen, depth, slots) {
+			if !hasPadOrStdSym && inspectSimpleLowerWordDigitStream3595(sub, subLen, depth, slots) {
 				return
 			}
 		} else if !isDecodableBase64Slices3366(sub, subLen) {
@@ -538,6 +537,9 @@ func appendDelimitedOrQuotedBase64Slots3378(raw string, depth int, trusted opaqu
 				continue
 			}
 			allSimpleLower = false
+			if isShortUpperDigitBase64Chunk3595(tok) {
+				break
+			}
 			if isSpaceSplitBenignWordOrIdent3366(tok) ||
 				isBenignStructuredAlphaWord3378(tok) ||
 				isSimpleStructuredIdentToken3378(tok) {
@@ -654,8 +656,8 @@ func appendDelimitedOrQuotedBase64Slots3378(raw string, depth int, trusted opaqu
 		budgetExhausted = true
 		recordStrictFastAbort3464(trusted, strictEncodingDepthRecordKind, "encoding_depth_exceeded", len(raw))
 	}
-	scanUnifiedWrappedRuns3464(raw, &budgetExhausted, flushWithTrim, onWrapDepthExceeded)
+	scanUnifiedWrappedRuns3464(raw, &budgetExhausted, flushWithTrim, onWrapDepthExceeded, slots)
 	if !budgetExhausted && (trusted == nil || !trusted(strictDoSAbortedQueryKind, "")) {
-		scanUnifiedDelimitedRuns3464(raw, &budgetExhausted, trusted, flushWithTrim)
+		scanUnifiedDelimitedRuns3464(raw, &budgetExhausted, trusted, flushWithTrim, slots)
 	}
 }

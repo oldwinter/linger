@@ -38,7 +38,7 @@ const (
 	maxMixedDelimRunSpans3502     = 128
 	mixedDelimCarryoverSpans3502  = 64
 	maxMixedDelimRunBytes3502     = 4096
-	maxMixedDelimProbes3502       = 64
+	maxMixedDelimProbes3502       = 128
 	maxMixedDelimBenignProbes3502 = 32
 	maxMixedDelimDecodedBytes3502 = maxMultimodalBase64InspectBytes
 	maxMixedDelimSepRunBytes3502  = 24
@@ -63,6 +63,7 @@ func flushMixedAlnumWindow3502(
 	raw string,
 	spans []uint64,
 	nonBenignLo, nonBenignHi uint64,
+	highSuspicion bool,
 	hasUpper, hasEq bool,
 	hasB64Sep, hasPunctSep bool,
 	firstNS int,
@@ -96,12 +97,12 @@ func flushMixedAlnumWindow3502(
 	} else if nonBenignLo != 0 {
 		lastNonBenign = 63 - bits.LeadingZeros64(nonBenignLo)
 	}
-	if firstNonBenign < 0 && !hasEq && st.benignProbes >= maxMixedDelimBenignProbes3502 {
+	if firstNonBenign < 0 && !hasEq && !highSuspicion && st.benignProbes >= maxMixedDelimBenignProbes3502 {
 		return false
 	}
 	benignCount := nSpans - nonBenignCount
 	allLowerNoEq := !hasUpper && !hasEq
-	isBenignStructured := !hasEq && benignCount*4 >= nSpans*3
+	isBenignStructured := !hasEq && !highSuspicion && benignCount*4 >= nSpans*3
 
 	trimEnd := nSpans
 	if !hasEq {
@@ -258,6 +259,49 @@ func flushMixedAlnumWindow3502(
 	return hit || len(*slots) != slotsBefore || st.stopped
 }
 
+func maybeFlushMixedChecked3595(
+	raw string,
+	spanBuf *[maxMixedDelimRunSpans3502]uint64,
+	s0, s1, s2, s3 uint64,
+	halfBase, count, totalBytes int,
+	nonBenignLo, nonBenignHi uint64,
+	classSwitchLo, classSwitchHi uint64,
+	singleCharLo, singleCharHi uint64,
+	shortTokLo, shortTokHi uint64,
+	upperLo, upperHi uint64,
+	nonSpaceSepLo, nonSpaceSepHi uint64,
+	multiMixedLo, multiMixedHi uint64,
+	sepMaskLo, sepMaskHi uint32,
+	hasEq, benignBudgetDone bool,
+	depth int,
+	trusted opaqueTokenChecker,
+	slots *[]textSlot,
+	state **mixedDelimRunState3502,
+) (hit, stopped, budgetDone bool) {
+	budgetDone = benignBudgetDone
+	if count < 2 || totalBytes < 12 {
+		return false, false, budgetDone
+	}
+	sepMask := sepMaskLo | sepMaskHi
+	if (multiMixedLo|multiMixedHi) == 0 && (sepMask&(sepMask-1)) == 0 {
+		return false, false, budgetDone
+	}
+	hasNB, highSusp := isMixedWindowSuspicious3595(nonBenignLo, nonBenignHi, classSwitchLo, classSwitchHi, singleCharLo, singleCharHi, shortTokLo, shortTokHi)
+	if !hasEq && !hasNB && !highSusp && benignBudgetDone {
+		return false, false, budgetDone
+	}
+	hit, stopped = maybeFlushMixedWindow3502(
+		raw, spanBuf, s0, s1, s2, s3, halfBase, count, totalBytes,
+		nonBenignLo, nonBenignHi, highSusp, upperLo, upperHi,
+		nonSpaceSepLo, nonSpaceSepHi, multiMixedLo, multiMixedHi,
+		sepMaskLo, sepMaskHi, hasEq, depth, trusted, slots, state,
+	)
+	if *state != nil && (*state).benignProbes >= maxMixedDelimBenignProbes3502 {
+		budgetDone = true
+	}
+	return hit, stopped, budgetDone
+}
+
 // scanMixedAlnumShortChunkRuns3502 is a zero-closure, two-half 64+64-token
 // sliding-window O(N) structural scanner using compile-time 256-byte lookup
 // tables (0 allocations on benign no-flush streams). Every capacity flush
@@ -281,6 +325,10 @@ func scanMixedAlnumShortChunkRuns3502(raw string, depth int, trusted opaqueToken
 	var upperLo, upperHi uint64
 	var nonSpaceSepLo, nonSpaceSepHi uint64
 	var multiMixedLo, multiMixedHi uint64
+	var classSwitchLo, classSwitchHi uint64
+	var singleCharLo, singleCharHi uint64
+	var shortTokLo, shortTokHi uint64
+	var prevTokClass uint8
 	var sepMaskLo, sepMaskHi uint32
 	hasPendingSep := false
 	var pendingKindMask uint32
@@ -296,35 +344,31 @@ func scanMixedAlnumShortChunkRuns3502(raw string, depth int, trusted opaqueToken
 
 	for i := 0; i < n && !stopped; {
 		c := raw[i]
+		if count == 0 && c == '/' {
+			if nextI := skipBenignLowerSlashLineMixed3595(raw, i); nextI > i {
+				i, lineStart, lineDirty, noOpUnitStart, noOpResets = nextI, nextI, false, -1, 0
+				continue
+			}
+		}
 		if mixedChunkByteClass3502[c] != mcAlnum3502 {
-			if count >= 2 && bytesLo+bytesHi >= 12 {
-				sepMask := sepMaskLo | sepMaskHi
-				if (multiMixedLo|multiMixedHi) != 0 || (sepMask&(sepMask-1)) != 0 {
-					if (nonBenignLo|nonBenignHi) != 0 || !benignBudgetDone {
-						var hit bool
-						hit, stopped = maybeFlushMixedWindow3502(
-							raw, &spanBuf, s0, s1, s2, s3, halfBase, count, bytesLo+bytesHi,
-							nonBenignLo, nonBenignHi, upperLo, upperHi,
-							nonSpaceSepLo, nonSpaceSepHi, multiMixedLo, multiMixedHi,
-							sepMaskLo, sepMaskHi, false, depth, trusted, slots, &state,
-						)
-						if hit {
-							lineDirty = true
-						}
-						if state != nil && state.benignProbes >= maxMixedDelimBenignProbes3502 {
-							benignBudgetDone = true
-						}
+			if count > 0 {
+				if count >= 2 && bytesLo+bytesHi >= 12 &&
+					(!benignBudgetDone || (nonBenignLo|nonBenignHi|classSwitchLo|classSwitchHi|singleCharLo|singleCharHi|shortTokLo|shortTokHi) != 0) {
+					var hit bool
+					hit, stopped, benignBudgetDone = maybeFlushMixedChecked3595(
+						raw, &spanBuf, s0, s1, s2, s3, halfBase, count, bytesLo+bytesHi,
+						nonBenignLo, nonBenignHi, classSwitchLo, classSwitchHi, singleCharLo, singleCharHi, shortTokLo, shortTokHi,
+						upperLo, upperHi, nonSpaceSepLo, nonSpaceSepHi, multiMixedLo, multiMixedHi, sepMaskLo, sepMaskHi,
+						false, benignBudgetDone, depth, trusted, slots, &state,
+					)
+					if hit {
+						lineDirty = true
 					}
 				}
-			}
-			if count > 0 {
-				halfBase, count, bytesLo, bytesHi = 0, 0, 0, 0
-				nonBenignLo, nonBenignHi = 0, 0
-				upperLo, upperHi = 0, 0
-				nonSpaceSepLo, nonSpaceSepHi = 0, 0
-				multiMixedLo, multiMixedHi = 0, 0
-				sepMaskLo, sepMaskHi = 0, 0
-				hasPendingSep = false
+				halfBase, count, bytesLo, bytesHi, nonBenignLo, nonBenignHi = 0, 0, 0, 0, 0, 0
+				upperLo, upperHi, nonSpaceSepLo, nonSpaceSepHi, multiMixedLo, multiMixedHi = 0, 0, 0, 0, 0, 0
+				classSwitchLo, classSwitchHi, singleCharLo, singleCharHi, shortTokLo, shortTokHi = 0, 0, 0, 0, 0, 0
+				prevTokClass, sepMaskLo, sepMaskHi, hasPendingSep = 0, 0, 0, false
 			}
 			i++
 			if c == '\n' {
@@ -346,6 +390,7 @@ func scanMixedAlnumShortChunkRuns3502(raw string, depth int, trusted opaqueToken
 		start := i
 		tokHasUpper := false
 		tokBenign := false
+		var tokClass uint8
 		if c >= 'a' && c <= 'z' {
 			i++
 			for i < n && raw[i] >= 'a' && raw[i] <= 'z' {
@@ -353,6 +398,7 @@ func scanMixedAlnumShortChunkRuns3502(raw string, depth int, trusted opaqueToken
 			}
 			if i >= n || mixedChunkByteClass3502[raw[i]] != mcAlnum3502 {
 				tokBenign = i-start <= 64
+				tokClass = 1
 			} else if raw[i] >= '0' && raw[i] <= '9' {
 				alphaLen := i - start
 				dStart := i
@@ -361,8 +407,10 @@ func scanMixedAlnumShortChunkRuns3502(raw string, depth int, trusted opaqueToken
 				}
 				if i >= n || mixedChunkByteClass3502[raw[i]] != mcAlnum3502 {
 					digLen := i - dStart
-					tokBenign = alphaLen <= 16 && digLen <= 4 && (alphaLen > 1 || digLen <= 3)
+					tokBenign = alphaLen <= 16 && digLen <= 4
+					tokClass = 6
 				} else {
+					tokClass = 5
 					for i < n && mixedChunkByteClass3502[raw[i]] == mcAlnum3502 {
 						if raw[i] >= 'A' && raw[i] <= 'Z' {
 							tokHasUpper = true
@@ -371,6 +419,7 @@ func scanMixedAlnumShortChunkRuns3502(raw string, depth int, trusted opaqueToken
 					}
 				}
 			} else {
+				tokClass = 5
 				for i < n && mixedChunkByteClass3502[raw[i]] == mcAlnum3502 {
 					if raw[i] >= 'A' && raw[i] <= 'Z' {
 						tokHasUpper = true
@@ -388,6 +437,7 @@ func scanMixedAlnumShortChunkRuns3502(raw string, depth int, trusted opaqueToken
 				}
 				if i >= n || mixedChunkByteClass3502[raw[i]] != mcAlnum3502 {
 					tokBenign = i-start <= 64
+					tokClass = 2
 				} else if raw[i] >= '0' && raw[i] <= '9' {
 					alphaLen := i - start
 					dStart := i
@@ -396,12 +446,15 @@ func scanMixedAlnumShortChunkRuns3502(raw string, depth int, trusted opaqueToken
 					}
 					if i >= n || mixedChunkByteClass3502[raw[i]] != mcAlnum3502 {
 						tokBenign = alphaLen <= 16 && i-dStart <= 4
+						tokClass = 7
 					} else {
+						tokClass = 5
 						for i < n && mixedChunkByteClass3502[raw[i]] == mcAlnum3502 {
 							i++
 						}
 					}
 				} else {
+					tokClass = 5
 					for i < n && mixedChunkByteClass3502[raw[i]] == mcAlnum3502 {
 						i++
 					}
@@ -413,14 +466,18 @@ func scanMixedAlnumShortChunkRuns3502(raw string, depth int, trusted opaqueToken
 				}
 				if i >= n || mixedChunkByteClass3502[raw[i]] != mcAlnum3502 {
 					tokBenign = i-start <= 16
+					tokClass = 3
 				} else {
+					tokClass = 5
 					for i < n && mixedChunkByteClass3502[raw[i]] == mcAlnum3502 {
 						i++
 					}
 				}
 			} else if i >= n || mixedChunkByteClass3502[raw[i]] != mcAlnum3502 {
 				tokBenign = true
+				tokClass = 3
 			} else {
+				tokClass = 5
 				for i < n && mixedChunkByteClass3502[raw[i]] == mcAlnum3502 {
 					i++
 				}
@@ -432,12 +489,24 @@ func scanMixedAlnumShortChunkRuns3502(raw string, depth int, trusted opaqueToken
 			}
 			if i >= n || mixedChunkByteClass3502[raw[i]] != mcAlnum3502 {
 				tokBenign = i-start <= 64
+				tokClass = 4
 			} else {
+				tokClass = 5
 				for i < n && mixedChunkByteClass3502[raw[i]] == mcAlnum3502 {
 					if raw[i] >= 'A' && raw[i] <= 'Z' {
 						tokHasUpper = true
 					}
 					i++
+				}
+				// ISO-8601 day-hour ("30T10") and sec-Z ("00Z") stay in class 4
+				// so timestamped logs do not look like char-class-split Base64.
+				if tLen := i - start; (tLen == 5 && raw[start+2] == 'T' &&
+					raw[start] <= '3' && raw[start+1] >= '0' && raw[start+1] <= '9' &&
+					raw[start+3] >= '0' && raw[start+3] <= '2' && raw[start+4] >= '0' && raw[start+4] <= '9') ||
+					(tLen == 3 && (raw[start+2] == 'Z' || raw[start+2] == 'z') &&
+						raw[start] >= '0' && raw[start] <= '5' && raw[start+1] >= '0' && raw[start+1] <= '9') {
+					tokClass = 4
+					tokBenign = true
 				}
 			}
 		}
@@ -463,33 +532,23 @@ func scanMixedAlnumShortChunkRuns3502(raw string, depth int, trusted opaqueToken
 
 		tokLen := tokEnd - start
 		if tokLen > 64 {
-			if count >= 2 && bytesLo+bytesHi >= 12 {
-				sepMask := sepMaskLo | sepMaskHi
-				if (multiMixedLo|multiMixedHi) != 0 || (sepMask&(sepMask-1)) != 0 {
-					if (nonBenignLo|nonBenignHi) != 0 || !benignBudgetDone {
-						var hit bool
-						hit, stopped = maybeFlushMixedWindow3502(
-							raw, &spanBuf, s0, s1, s2, s3, halfBase, count, bytesLo+bytesHi,
-							nonBenignLo, nonBenignHi, upperLo, upperHi,
-							nonSpaceSepLo, nonSpaceSepHi, multiMixedLo, multiMixedHi,
-							sepMaskLo, sepMaskHi, false, depth, trusted, slots, &state,
-						)
-						if hit {
-							lineDirty = true
-						}
-						if state != nil && state.benignProbes >= maxMixedDelimBenignProbes3502 {
-							benignBudgetDone = true
-						}
-					}
+			if count >= 2 && bytesLo+bytesHi >= 12 &&
+				(!benignBudgetDone || (nonBenignLo|nonBenignHi|classSwitchLo|classSwitchHi|singleCharLo|singleCharHi|shortTokLo|shortTokHi) != 0) {
+				var hit bool
+				hit, stopped, benignBudgetDone = maybeFlushMixedChecked3595(
+					raw, &spanBuf, s0, s1, s2, s3, halfBase, count, bytesLo+bytesHi,
+					nonBenignLo, nonBenignHi, classSwitchLo, classSwitchHi, singleCharLo, singleCharHi, shortTokLo, shortTokHi,
+					upperLo, upperHi, nonSpaceSepLo, nonSpaceSepHi, multiMixedLo, multiMixedHi, sepMaskLo, sepMaskHi,
+					false, benignBudgetDone, depth, trusted, slots, &state,
+				)
+				if hit {
+					lineDirty = true
 				}
 			}
-			halfBase, count, bytesLo, bytesHi = 0, 0, 0, 0
-			nonBenignLo, nonBenignHi = 0, 0
-			upperLo, upperHi = 0, 0
-			nonSpaceSepLo, nonSpaceSepHi = 0, 0
-			multiMixedLo, multiMixedHi = 0, 0
-			sepMaskLo, sepMaskHi = 0, 0
-			hasPendingSep = false
+			halfBase, count, bytesLo, bytesHi, nonBenignLo, nonBenignHi = 0, 0, 0, 0, 0, 0
+			upperLo, upperHi, nonSpaceSepLo, nonSpaceSepHi, multiMixedLo, multiMixedHi = 0, 0, 0, 0, 0, 0
+			classSwitchLo, classSwitchHi, singleCharLo, singleCharHi, shortTokLo, shortTokHi = 0, 0, 0, 0, 0, 0
+			prevTokClass, sepMaskLo, sepMaskHi, hasPendingSep = 0, 0, 0, false
 			continue
 		}
 
@@ -497,29 +556,21 @@ func scanMixedAlnumShortChunkRuns3502(raw string, depth int, trusted opaqueToken
 		// in O(1) after benignProbes exhaustion) and carry over the trailing
 		// 64 tokens via zero-copy half toggle.
 		if count >= maxMixedDelimRunSpans3502 || bytesLo+bytesHi+tokLen > maxMixedDelimRunBytes3502 {
-			hasNonBenign := (nonBenignLo | nonBenignHi) != 0
-			flushedHit := false
-			if hasNonBenign || !benignBudgetDone {
-				sepMask := sepMaskLo | sepMaskHi
-				if (multiMixedLo|multiMixedHi) != 0 || (sepMask&(sepMask-1)) != 0 {
-					flushedHit, stopped = maybeFlushMixedWindow3502(
-						raw, &spanBuf, s0, s1, s2, s3, halfBase, count, bytesLo+bytesHi,
-						nonBenignLo, nonBenignHi, upperLo, upperHi,
-						nonSpaceSepLo, nonSpaceSepHi, multiMixedLo, multiMixedHi,
-						sepMaskLo, sepMaskHi, false, depth, trusted, slots, &state,
-					)
-					if flushedHit {
-						lineDirty = true
-					}
-					if state != nil && state.benignProbes >= maxMixedDelimBenignProbes3502 {
-						benignBudgetDone = true
-					}
-					if stopped {
-						break
-					}
-				}
+			hasNB, highSusp := isMixedWindowSuspicious3595(nonBenignLo, nonBenignHi, classSwitchLo, classSwitchHi, singleCharLo, singleCharHi, shortTokLo, shortTokHi)
+			var flushedHit bool
+			flushedHit, stopped, benignBudgetDone = maybeFlushMixedChecked3595(
+				raw, &spanBuf, s0, s1, s2, s3, halfBase, count, bytesLo+bytesHi,
+				nonBenignLo, nonBenignHi, classSwitchLo, classSwitchHi, singleCharLo, singleCharHi, shortTokLo, shortTokHi,
+				upperLo, upperHi, nonSpaceSepLo, nonSpaceSepHi, multiMixedLo, multiMixedHi, sepMaskLo, sepMaskHi,
+				false, benignBudgetDone, depth, trusted, slots, &state,
+			)
+			if flushedHit {
+				lineDirty = true
 			}
-			if !flushedHit && !hasNonBenign {
+			if stopped {
+				break
+			}
+			if !flushedHit && !hasNB && !highSusp {
 				capFlushes++
 				if capFlushes <= 64 && (capFlushes&(capFlushes-1)) == 0 {
 					savedStart := int(s0 >> 32)
@@ -528,12 +579,10 @@ func scanMixedAlnumShortChunkRuns3502(raw string, depth int, trusted opaqueToken
 					}
 					if nextSkip := skipRepeatedMixedRun3502(raw, savedStart, start); nextSkip > start {
 						halfBase, count, bytesLo, bytesHi = 0, 0, 0, 0
-						nonBenignLo, nonBenignHi = 0, 0
-						upperLo, upperHi = 0, 0
-						nonSpaceSepLo, nonSpaceSepHi = 0, 0
-						multiMixedLo, multiMixedHi = 0, 0
-						sepMaskLo, sepMaskHi = 0, 0
-						hasPendingSep = false
+						nonBenignLo, nonBenignHi, upperLo, upperHi = 0, 0, 0, 0
+						nonSpaceSepLo, nonSpaceSepHi, multiMixedLo, multiMixedHi = 0, 0, 0, 0
+						classSwitchLo, classSwitchHi, singleCharLo, singleCharHi, shortTokLo, shortTokHi = 0, 0, 0, 0, 0, 0
+						prevTokClass, sepMaskLo, sepMaskHi, hasPendingSep = 0, 0, 0, false
 						i = nextSkip
 						continue
 					}
@@ -547,6 +596,9 @@ func scanMixedAlnumShortChunkRuns3502(raw string, depth int, trusted opaqueToken
 				upperLo, upperHi = upperHi, 0
 				nonSpaceSepLo, nonSpaceSepHi = nonSpaceSepHi, 0
 				multiMixedLo, multiMixedHi = multiMixedHi, 0
+				classSwitchLo, classSwitchHi = classSwitchHi, 0
+				singleCharLo, singleCharHi = singleCharHi, 0
+				shortTokLo, shortTokHi = shortTokHi, 0
 				sepMaskLo, sepMaskHi = sepMaskHi, 0
 			} else {
 				if halfBase == 0 && count <= 4 {
@@ -578,12 +630,10 @@ func scanMixedAlnumShortChunkRuns3502(raw string, depth int, trusted opaqueToken
 				keep := len(active) - drop
 				if keep <= 0 {
 					halfBase, count, bytesLo, bytesHi = 0, 0, 0, 0
-					nonBenignLo, nonBenignHi = 0, 0
-					upperLo, upperHi = 0, 0
-					nonSpaceSepLo, nonSpaceSepHi = 0, 0
-					multiMixedLo, multiMixedHi = 0, 0
-					sepMaskLo, sepMaskHi = 0, 0
-					hasPendingSep = false
+					nonBenignLo, nonBenignHi, upperLo, upperHi = 0, 0, 0, 0
+					nonSpaceSepLo, nonSpaceSepHi, multiMixedLo, multiMixedHi = 0, 0, 0, 0
+					classSwitchLo, classSwitchHi, singleCharLo, singleCharHi, shortTokLo, shortTokHi = 0, 0, 0, 0, 0, 0
+					prevTokClass, sepMaskLo, sepMaskHi, hasPendingSep = 0, 0, 0, false
 				} else {
 					copy(spanBuf[:keep], spanBuf[drop:count])
 					if keep <= 4 {
@@ -594,6 +644,9 @@ func scanMixedAlnumShortChunkRuns3502(raw string, depth int, trusted opaqueToken
 					upperLo, upperHi = shiftRight128(upperLo, upperHi, d)
 					nonSpaceSepLo, nonSpaceSepHi = shiftRight128(nonSpaceSepLo, nonSpaceSepHi, d)
 					multiMixedLo, multiMixedHi = shiftRight128(multiMixedLo, multiMixedHi, d)
+					classSwitchLo, classSwitchHi = shiftRight128(classSwitchLo, classSwitchHi, d)
+					singleCharLo, singleCharHi = shiftRight128(singleCharLo, singleCharHi, d)
+					shortTokLo, shortTokHi = shiftRight128(shortTokLo, shortTokHi, d)
 					count = keep
 					bytesLo, bytesHi = remBytes, 0
 					sepMaskLo, sepMaskHi = recomputeMixedSepKindMask3502(raw, spanBuf[:keep]), 0
@@ -648,6 +701,12 @@ func scanMixedAlnumShortChunkRuns3502(raw string, depth int, trusted opaqueToken
 		} else {
 			spanBuf[(halfBase+count)&(maxMixedDelimRunSpans3502-1)] = packed
 		}
+		isClassSwitch := count > 0 && tokClass != prevTokClass &&
+			tokClass >= 1 && tokClass <= 4 && prevTokClass >= 1 && prevTokClass <= 4 &&
+			(tokClass == 3 || prevTokClass == 3)
+		prevTokClass = tokClass
+		isSingleChar := tokLen == 1
+		isShortTok := tokLen <= 2 && tokClass != 4
 		if count < 64 {
 			bit := uint64(1) << uint(count)
 			bytesLo += tokLen
@@ -656,6 +715,15 @@ func scanMixedAlnumShortChunkRuns3502(raw string, depth int, trusted opaqueToken
 			}
 			if tokHasUpper {
 				upperLo |= bit
+			}
+			if isClassSwitch {
+				classSwitchLo |= bit
+			}
+			if isSingleChar {
+				singleCharLo |= bit
+			}
+			if isShortTok {
+				shortTokLo |= bit
 			}
 		} else {
 			bit := uint64(1) << uint(count-64)
@@ -666,34 +734,34 @@ func scanMixedAlnumShortChunkRuns3502(raw string, depth int, trusted opaqueToken
 			if tokHasUpper {
 				upperHi |= bit
 			}
+			if isClassSwitch {
+				classSwitchHi |= bit
+			}
+			if isSingleChar {
+				singleCharHi |= bit
+			}
+			if isShortTok {
+				shortTokHi |= bit
+			}
 		}
 		count++
 
 		if tokHasPad {
-			if count >= 2 && bytesLo+bytesHi >= 12 {
-				sepMask := sepMaskLo | sepMaskHi
-				if (multiMixedLo|multiMixedHi) != 0 || (sepMask&(sepMask-1)) != 0 {
-					var hit bool
-					hit, stopped = maybeFlushMixedWindow3502(
-						raw, &spanBuf, s0, s1, s2, s3, halfBase, count, bytesLo+bytesHi,
-						nonBenignLo, nonBenignHi, upperLo, upperHi,
-						nonSpaceSepLo, nonSpaceSepHi, multiMixedLo, multiMixedHi,
-						sepMaskLo, sepMaskHi, true, depth, trusted, slots, &state,
-					)
-					if hit {
-						lineDirty = true
-						noOpUnitStart = -1
-						noOpResets = 0
-					}
-				}
+			var hit bool
+			hit, stopped, benignBudgetDone = maybeFlushMixedChecked3595(
+				raw, &spanBuf, s0, s1, s2, s3, halfBase, count, bytesLo+bytesHi,
+				nonBenignLo, nonBenignHi, classSwitchLo, classSwitchHi, singleCharLo, singleCharHi, shortTokLo, shortTokHi,
+				upperLo, upperHi, nonSpaceSepLo, nonSpaceSepHi, multiMixedLo, multiMixedHi, sepMaskLo, sepMaskHi,
+				true, benignBudgetDone, depth, trusted, slots, &state,
+			)
+			if hit {
+				lineDirty = true
+				noOpUnitStart, noOpResets = -1, 0
 			}
-			halfBase, count, bytesLo, bytesHi = 0, 0, 0, 0
-			nonBenignLo, nonBenignHi = 0, 0
-			upperLo, upperHi = 0, 0
-			nonSpaceSepLo, nonSpaceSepHi = 0, 0
-			multiMixedLo, multiMixedHi = 0, 0
-			sepMaskLo, sepMaskHi = 0, 0
-			hasPendingSep = false
+			halfBase, count, bytesLo, bytesHi, nonBenignLo, nonBenignHi = 0, 0, 0, 0, 0, 0
+			upperLo, upperHi, nonSpaceSepLo, nonSpaceSepHi, multiMixedLo, multiMixedHi = 0, 0, 0, 0, 0, 0
+			classSwitchLo, classSwitchHi, singleCharLo, singleCharHi, shortTokLo, shortTokHi = 0, 0, 0, 0, 0, 0
+			prevTokClass, sepMaskLo, sepMaskHi, hasPendingSep = 0, 0, 0, false
 			continue
 		}
 
@@ -713,33 +781,23 @@ func scanMixedAlnumShortChunkRuns3502(raw string, depth int, trusted opaqueToken
 						continue
 					}
 				} else if mixedChunkByteClass3502[raw[i+1]] == mcAlnum3502 {
-					if count >= 2 && bytesLo+bytesHi >= 12 {
-						sepMask := sepMaskLo | sepMaskHi
-						if (multiMixedLo|multiMixedHi) != 0 || (sepMask&(sepMask-1)) != 0 {
-							if (nonBenignLo|nonBenignHi) != 0 || !benignBudgetDone {
-								var hit bool
-								hit, stopped = maybeFlushMixedWindow3502(
-									raw, &spanBuf, s0, s1, s2, s3, halfBase, count, bytesLo+bytesHi,
-									nonBenignLo, nonBenignHi, upperLo, upperHi,
-									nonSpaceSepLo, nonSpaceSepHi, multiMixedLo, multiMixedHi,
-									sepMaskLo, sepMaskHi, false, depth, trusted, slots, &state,
-								)
-								if hit {
-									lineDirty = true
-								}
-								if state != nil && state.benignProbes >= maxMixedDelimBenignProbes3502 {
-									benignBudgetDone = true
-								}
-							}
+					if count >= 2 && bytesLo+bytesHi >= 12 &&
+						(!benignBudgetDone || (nonBenignLo|nonBenignHi|classSwitchLo|classSwitchHi|singleCharLo|singleCharHi|shortTokLo|shortTokHi) != 0) {
+						var hit bool
+						hit, stopped, benignBudgetDone = maybeFlushMixedChecked3595(
+							raw, &spanBuf, s0, s1, s2, s3, halfBase, count, bytesLo+bytesHi,
+							nonBenignLo, nonBenignHi, classSwitchLo, classSwitchHi, singleCharLo, singleCharHi, shortTokLo, shortTokHi,
+							upperLo, upperHi, nonSpaceSepLo, nonSpaceSepHi, multiMixedLo, multiMixedHi, sepMaskLo, sepMaskHi,
+							false, benignBudgetDone, depth, trusted, slots, &state,
+						)
+						if hit {
+							lineDirty = true
 						}
 					}
-					halfBase, count, bytesLo, bytesHi = 0, 0, 0, 0
-					nonBenignLo, nonBenignHi = 0, 0
-					upperLo, upperHi = 0, 0
-					nonSpaceSepLo, nonSpaceSepHi = 0, 0
-					multiMixedLo, multiMixedHi = 0, 0
-					sepMaskLo, sepMaskHi = 0, 0
-					hasPendingSep = false
+					halfBase, count, bytesLo, bytesHi, nonBenignLo, nonBenignHi = 0, 0, 0, 0, 0, 0
+					upperLo, upperHi, nonSpaceSepLo, nonSpaceSepHi, multiMixedLo, multiMixedHi = 0, 0, 0, 0, 0, 0
+					classSwitchLo, classSwitchHi, singleCharLo, singleCharHi, shortTokLo, shortTokHi = 0, 0, 0, 0, 0, 0
+					prevTokClass, sepMaskLo, sepMaskHi, hasPendingSep = 0, 0, 0, false
 					i++
 					if !stopped && !lineDirty && raw[lineStart] == raw[i] {
 						if nextI := skipRepeatedNoOpUnit3464(raw, lineStart, i); nextI > i {
@@ -764,33 +822,23 @@ func scanMixedAlnumShortChunkRuns3502(raw string, depth int, trusted opaqueToken
 				}
 			} else if sc0 == ' ' && i+3 < n && raw[i+1] == '=' && raw[i+2] == ' ' &&
 				mixedChunkByteClass3502[raw[i+3]] == mcAlnum3502 {
-				if count >= 2 && bytesLo+bytesHi >= 12 {
-					sepMask := sepMaskLo | sepMaskHi
-					if (multiMixedLo|multiMixedHi) != 0 || (sepMask&(sepMask-1)) != 0 {
-						if (nonBenignLo|nonBenignHi) != 0 || !benignBudgetDone {
-							var hit bool
-							hit, stopped = maybeFlushMixedWindow3502(
-								raw, &spanBuf, s0, s1, s2, s3, halfBase, count, bytesLo+bytesHi,
-								nonBenignLo, nonBenignHi, upperLo, upperHi,
-								nonSpaceSepLo, nonSpaceSepHi, multiMixedLo, multiMixedHi,
-								sepMaskLo, sepMaskHi, false, depth, trusted, slots, &state,
-							)
-							if hit {
-								lineDirty = true
-							}
-							if state != nil && state.benignProbes >= maxMixedDelimBenignProbes3502 {
-								benignBudgetDone = true
-							}
-						}
+				if count >= 2 && bytesLo+bytesHi >= 12 &&
+					(!benignBudgetDone || (nonBenignLo|nonBenignHi|classSwitchLo|classSwitchHi|singleCharLo|singleCharHi|shortTokLo|shortTokHi) != 0) {
+					var hit bool
+					hit, stopped, benignBudgetDone = maybeFlushMixedChecked3595(
+						raw, &spanBuf, s0, s1, s2, s3, halfBase, count, bytesLo+bytesHi,
+						nonBenignLo, nonBenignHi, classSwitchLo, classSwitchHi, singleCharLo, singleCharHi, shortTokLo, shortTokHi,
+						upperLo, upperHi, nonSpaceSepLo, nonSpaceSepHi, multiMixedLo, multiMixedHi, sepMaskLo, sepMaskHi,
+						false, benignBudgetDone, depth, trusted, slots, &state,
+					)
+					if hit {
+						lineDirty = true
 					}
 				}
-				halfBase, count, bytesLo, bytesHi = 0, 0, 0, 0
-				nonBenignLo, nonBenignHi = 0, 0
-				upperLo, upperHi = 0, 0
-				nonSpaceSepLo, nonSpaceSepHi = 0, 0
-				multiMixedLo, multiMixedHi = 0, 0
-				sepMaskLo, sepMaskHi = 0, 0
-				hasPendingSep = false
+				halfBase, count, bytesLo, bytesHi, nonBenignLo, nonBenignHi = 0, 0, 0, 0, 0, 0
+				upperLo, upperHi, nonSpaceSepLo, nonSpaceSepHi, multiMixedLo, multiMixedHi = 0, 0, 0, 0, 0, 0
+				classSwitchLo, classSwitchHi, singleCharLo, singleCharHi, shortTokLo, shortTokHi = 0, 0, 0, 0, 0, 0
+				prevTokClass, sepMaskLo, sepMaskHi, hasPendingSep = 0, 0, 0, false
 				i += 3
 				continue
 			} else {
@@ -805,32 +853,22 @@ func scanMixedAlnumShortChunkRuns3502(raw string, depth int, trusted opaqueToken
 				}
 				if cls0 == mcOther3502 {
 					flushedHit := false
-					if count >= 2 && bytesLo+bytesHi >= 12 {
-						sepMask := sepMaskLo | sepMaskHi
-						if (multiMixedLo|multiMixedHi) != 0 || (sepMask&(sepMask-1)) != 0 {
-							if (nonBenignLo|nonBenignHi) != 0 || !benignBudgetDone {
-								flushedHit, stopped = maybeFlushMixedWindow3502(
-									raw, &spanBuf, s0, s1, s2, s3, halfBase, count, bytesLo+bytesHi,
-									nonBenignLo, nonBenignHi, upperLo, upperHi,
-									nonSpaceSepLo, nonSpaceSepHi, multiMixedLo, multiMixedHi,
-									sepMaskLo, sepMaskHi, false, depth, trusted, slots, &state,
-								)
-								if flushedHit {
-									lineDirty = true
-								}
-								if state != nil && state.benignProbes >= maxMixedDelimBenignProbes3502 {
-									benignBudgetDone = true
-								}
-							}
+					if count >= 2 && bytesLo+bytesHi >= 12 &&
+						(!benignBudgetDone || (nonBenignLo|nonBenignHi|classSwitchLo|classSwitchHi|singleCharLo|singleCharHi|shortTokLo|shortTokHi) != 0) {
+						flushedHit, stopped, benignBudgetDone = maybeFlushMixedChecked3595(
+							raw, &spanBuf, s0, s1, s2, s3, halfBase, count, bytesLo+bytesHi,
+							nonBenignLo, nonBenignHi, classSwitchLo, classSwitchHi, singleCharLo, singleCharHi, shortTokLo, shortTokHi,
+							upperLo, upperHi, nonSpaceSepLo, nonSpaceSepHi, multiMixedLo, multiMixedHi, sepMaskLo, sepMaskHi,
+							false, benignBudgetDone, depth, trusted, slots, &state,
+						)
+						if flushedHit {
+							lineDirty = true
 						}
 					}
-					halfBase, count, bytesLo, bytesHi = 0, 0, 0, 0
-					nonBenignLo, nonBenignHi = 0, 0
-					upperLo, upperHi = 0, 0
-					nonSpaceSepLo, nonSpaceSepHi = 0, 0
-					multiMixedLo, multiMixedHi = 0, 0
-					sepMaskLo, sepMaskHi = 0, 0
-					hasPendingSep = false
+					halfBase, count, bytesLo, bytesHi, nonBenignLo, nonBenignHi = 0, 0, 0, 0, 0, 0
+					upperLo, upperHi, nonSpaceSepLo, nonSpaceSepHi, multiMixedLo, multiMixedHi = 0, 0, 0, 0, 0, 0
+					classSwitchLo, classSwitchHi, singleCharLo, singleCharHi, shortTokLo, shortTokHi = 0, 0, 0, 0, 0, 0
+					prevTokClass, sepMaskLo, sepMaskHi, hasPendingSep = 0, 0, 0, false
 					i++
 					if flushedHit || stopped {
 						noOpUnitStart, noOpResets = -1, 0
@@ -907,32 +945,22 @@ func scanMixedAlnumShortChunkRuns3502(raw string, depth int, trusted opaqueToken
 		if !sepValid || sepLen == 0 || sepEnd >= n || mixedChunkByteClass3502[raw[sepEnd]] != mcAlnum3502 ||
 			(lineBreaks > 0 && (localClassMask&((1<<mcB64Sep3502)|(1<<mcPunctSep3502))) == 0) {
 			flushedHit := false
-			if count >= 2 && bytesLo+bytesHi >= 12 {
-				sepMask := sepMaskLo | sepMaskHi
-				if (multiMixedLo|multiMixedHi) != 0 || (sepMask&(sepMask-1)) != 0 {
-					if (nonBenignLo|nonBenignHi) != 0 || !benignBudgetDone {
-						flushedHit, stopped = maybeFlushMixedWindow3502(
-							raw, &spanBuf, s0, s1, s2, s3, halfBase, count, bytesLo+bytesHi,
-							nonBenignLo, nonBenignHi, upperLo, upperHi,
-							nonSpaceSepLo, nonSpaceSepHi, multiMixedLo, multiMixedHi,
-							sepMaskLo, sepMaskHi, false, depth, trusted, slots, &state,
-						)
-						if flushedHit {
-							lineDirty = true
-						}
-						if state != nil && state.benignProbes >= maxMixedDelimBenignProbes3502 {
-							benignBudgetDone = true
-						}
-					}
+			if count >= 2 && bytesLo+bytesHi >= 12 &&
+				(!benignBudgetDone || (nonBenignLo|nonBenignHi|classSwitchLo|classSwitchHi|singleCharLo|singleCharHi|shortTokLo|shortTokHi) != 0) {
+				flushedHit, stopped, benignBudgetDone = maybeFlushMixedChecked3595(
+					raw, &spanBuf, s0, s1, s2, s3, halfBase, count, bytesLo+bytesHi,
+					nonBenignLo, nonBenignHi, classSwitchLo, classSwitchHi, singleCharLo, singleCharHi, shortTokLo, shortTokHi,
+					upperLo, upperHi, nonSpaceSepLo, nonSpaceSepHi, multiMixedLo, multiMixedHi, sepMaskLo, sepMaskHi,
+					false, benignBudgetDone, depth, trusted, slots, &state,
+				)
+				if flushedHit {
+					lineDirty = true
 				}
 			}
-			halfBase, count, bytesLo, bytesHi = 0, 0, 0, 0
-			nonBenignLo, nonBenignHi = 0, 0
-			upperLo, upperHi = 0, 0
-			nonSpaceSepLo, nonSpaceSepHi = 0, 0
-			multiMixedLo, multiMixedHi = 0, 0
-			sepMaskLo, sepMaskHi = 0, 0
-			hasPendingSep = false
+			halfBase, count, bytesLo, bytesHi, nonBenignLo, nonBenignHi = 0, 0, 0, 0, 0, 0
+			upperLo, upperHi, nonSpaceSepLo, nonSpaceSepHi, multiMixedLo, multiMixedHi = 0, 0, 0, 0, 0, 0
+			classSwitchLo, classSwitchHi, singleCharLo, singleCharHi, shortTokLo, shortTokHi = 0, 0, 0, 0, 0, 0
+			prevTokClass, sepMaskLo, sepMaskHi, hasPendingSep = 0, 0, 0, false
 			if i < n && raw[i] != '\n' {
 				i++
 				if flushedHit || stopped {
@@ -960,9 +988,10 @@ func scanMixedAlnumShortChunkRuns3502(raw string, depth int, trusted opaqueToken
 		i = sepEnd
 	}
 	if !stopped && count >= 2 {
+		_, highSusp := isMixedWindowSuspicious3595(nonBenignLo, nonBenignHi, classSwitchLo, classSwitchHi, singleCharLo, singleCharHi, shortTokLo, shortTokHi)
 		_, _ = maybeFlushMixedWindow3502(
 			raw, &spanBuf, s0, s1, s2, s3, halfBase, count, bytesLo+bytesHi,
-			nonBenignLo, nonBenignHi, upperLo, upperHi,
+			nonBenignLo, nonBenignHi, highSusp, upperLo, upperHi,
 			nonSpaceSepLo, nonSpaceSepHi, multiMixedLo, multiMixedHi,
 			sepMaskLo, sepMaskHi, false, depth, trusted, slots, &state,
 		)

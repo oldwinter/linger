@@ -502,6 +502,9 @@ func (p *fastStrictJSONParser3338) parseString() (string, error) {
 }
 
 func validateUnescapedJSONString3338(rawSpan []byte) (string, error) {
+	if s, ok, err := validateUnescapedJSONStringFast3595(rawSpan); ok {
+		return s, err
+	}
 	var b bytes.Buffer
 	copied := 0
 	for i := 0; i < len(rawSpan); {

@@ -20,6 +20,7 @@ func appendSpaceSplitBase64Slots3464(raw string, depth int, trusted opaqueTokenC
 	noPlusScratch := noPlusBacking[:0]
 	var benignCache benignRunCache3464
 	var pCollapse *periodicCollapse3502
+	var simpleStream *simpleLowerWordDigitStream3595
 	var rawScratch []byte
 	var decodeScratch []byte
 	runBytes := 0
@@ -28,6 +29,7 @@ func appendSpaceSplitBase64Slots3464(raw string, depth int, trusted opaqueTokenC
 	runNextByte := byte(0)
 	runHasPlus := false
 	runHasSepTok := false
+	runAllSimple := true
 	runsChecked := 0
 	totalDecoded := 0
 	budgetExhausted := false
@@ -285,6 +287,7 @@ func appendSpaceSplitBase64Slots3464(raw string, depth int, trusted opaqueTokenC
 		}
 		trimStartExt := trimStart
 		for trimStartExt < len(full) &&
+			!isShortUpperDigitBase64Chunk3595(full[trimStartExt]) &&
 			(isSpaceSplitBenignWordOrIdent3366(full[trimStartExt]) ||
 				isBenignStructuredAlphaWord3378(full[trimStartExt]) ||
 				isSimpleStructuredIdentToken3378(full[trimStartExt])) &&
@@ -436,14 +439,28 @@ func appendSpaceSplitBase64Slots3464(raw string, depth int, trusted opaqueTokenC
 		if pCollapse != nil {
 			pCollapse.reset()
 		}
+		if simpleStream != nil && simpleStream.active {
+			simpleStream.finish(slots)
+			run = run[:0]
+			runBytes = 0
+			runNextByte = 0
+			runHasPlus = false
+			runHasSepTok = false
+			runAllSimple = true
+			runStartPos = -1
+			runEndPos = 0
+			return
+		}
 		nextByte := runNextByte
 		hasPlus := runHasPlus
 		hasSepTok := runHasSepTok
+		allSimple := runAllSimple
 		rStart := runStartPos
 		rEnd := runEndPos
 		runNextByte = 0
 		runHasPlus = false
 		runHasSepTok = false
+		runAllSimple = true
 		runStartPos = -1
 		runEndPos = 0
 		if len(run) < 2 || runBytes < 12 {
@@ -455,6 +472,11 @@ func appendSpaceSplitBase64Slots3464(raw string, depth int, trusted opaqueTokenC
 		fullLen := runBytes
 		run = run[:0]
 		runBytes = 0
+		if allSimple && !hasPlus && !hasSepTok && nextByte == 0 && fullLen <= 4096 {
+			if inspectSimpleLowerWordDigitSliceFast3595(full, fullLen, slots) {
+				return
+			}
+		}
 		var rawRun string
 		if rStart >= 0 && rEnd > rStart && rEnd <= len(raw) {
 			rawRun = raw[rStart:rEnd]
@@ -544,6 +566,7 @@ func appendSpaceSplitBase64Slots3464(raw string, depth int, trusted opaqueTokenC
 	pendingStart := -1
 	pendingEnd := 0
 	pendingHasPlus := false
+	pendingSimple := false
 	n := len(raw)
 	for i := 0; i < n && !localExhausted; {
 		c := raw[i]
@@ -555,7 +578,9 @@ func appendSpaceSplitBase64Slots3464(raw string, depth int, trusted opaqueTokenC
 		if c == '\n' || c == '\r' || cCls == ebOther3502 || cCls == ebEq3502 {
 			hasPendingTok = false
 			pendingTok = ""
-			if len(run) >= 2 && runBytes >= 12 {
+			if simpleStream != nil && simpleStream.active {
+				flushRun()
+			} else if len(run) >= 2 && runBytes >= 12 {
 				slotsPre := len(*slots)
 				runsPre := runsChecked
 				decPre := totalDecoded
@@ -565,7 +590,7 @@ func appendSpaceSplitBase64Slots3464(raw string, depth int, trusted opaqueTokenC
 					lineDirty = true
 				}
 			} else if len(run) > 0 {
-				run, runBytes, runNextByte, runHasPlus, runHasSepTok, runStartPos, runEndPos = run[:0], 0, 0, false, false, -1, 0
+				run, runBytes, runNextByte, runHasPlus, runHasSepTok, runAllSimple, runStartPos, runEndPos = run[:0], 0, 0, false, false, true, -1, 0
 			}
 			i++
 			if c == '\n' {
@@ -583,29 +608,51 @@ func appendSpaceSplitBase64Slots3464(raw string, depth int, trusted opaqueTokenC
 		hasSlash := cCls == ebSlash3502
 		eqCount := 0
 		badEq := false
+		tokSimple := c >= 'a' && c <= 'z'
+		tokDigits := 0
 		i++
 		for i < n {
-			cls := embB64Class3502[raw[i]]
+			ch := raw[i]
+			cls := embB64Class3502[ch]
 			if cls == ebOther3502 {
 				break
 			}
 			if cls == ebSlash3502 {
 				hasSlash = true
-			}
-			if cls == ebEq3502 {
+				tokSimple = false
+			} else if cls == ebEq3502 {
 				eqCount++
-			} else if eqCount > 0 {
-				badEq = true
+				tokSimple = false
+			} else {
+				if eqCount > 0 {
+					badEq = true
+				}
+				if tokSimple {
+					if ch >= 'a' && ch <= 'z' {
+						if tokDigits > 0 {
+							tokSimple = false
+						}
+					} else if ch >= '0' && ch <= '9' {
+						tokDigits++
+					} else {
+						tokSimple = false
+					}
+				}
 			}
 			i++
 		}
 		tok := raw[start:i]
+		tokSimple = tokSimple && tokDigits >= 1 && tokDigits <= 4 && len(tok)-tokDigits <= 16
 		var afterCh byte
 		if i < n {
 			afterCh = raw[i]
 		}
 		if i < n && afterCh != ' ' && afterCh != '\t' && afterCh != '\n' && afterCh != '\r' {
 			if eqCount > 0 && eqCount <= 2 && !badEq && len(tok) > eqCount {
+				if simpleStream != nil && simpleStream.active {
+					simpleStream.finish(slots)
+					run, runBytes = simpleStream.copyTail4(run[:0])
+				}
 				if hasPendingTok {
 					runStartPos = pendingStart
 					run = append(run, pendingTok)
@@ -621,7 +668,9 @@ func appendSpaceSplitBase64Slots3464(raw string, depth int, trusted opaqueTokenC
 			}
 			hasPendingTok = false
 			pendingTok = ""
-			if len(run) >= 2 && runBytes >= 12 {
+			if simpleStream != nil && simpleStream.active {
+				flushRun()
+			} else if len(run) >= 2 && runBytes >= 12 {
 				slotsPre := len(*slots)
 				runsPre := runsChecked
 				decPre := totalDecoded
@@ -631,17 +680,19 @@ func appendSpaceSplitBase64Slots3464(raw string, depth int, trusted opaqueTokenC
 					lineDirty = true
 				}
 			} else if len(run) > 0 {
-				run, runBytes, runNextByte, runHasPlus, runHasSepTok, runStartPos, runEndPos = run[:0], 0, 0, false, false, -1, 0
+				run, runBytes, runNextByte, runHasPlus, runHasSepTok, runAllSimple, runStartPos, runEndPos = run[:0], 0, 0, false, false, true, -1, 0
 			}
 			continue
 		}
-		inRun := hasPendingTok || len(run) > 0
+		inRun := hasPendingTok || len(run) > 0 || (simpleStream != nil && simpleStream.active)
 		isPureSep := inRun && isPureB64SepToken3502(tok)
 		if !isPureSep && (badEq || eqCount > 2 || (!isAlphaNum(tok[0]) && (isMultilineRuleSeparator3366(tok) || isCodeCommentOrOperatorToken3366(tok))) ||
 			(hasSlash && (isFastLowerSlashPath3502(tok) || isBenignSlashMediaType3502(tok) || looksLikeBenignSlashToken(tok)))) {
 			hasPendingTok = false
 			pendingTok = ""
-			if len(run) >= 2 && runBytes >= 12 {
+			if simpleStream != nil && simpleStream.active {
+				flushRun()
+			} else if len(run) >= 2 && runBytes >= 12 {
 				slotsPre := len(*slots)
 				runsPre := runsChecked
 				decPre := totalDecoded
@@ -651,9 +702,18 @@ func appendSpaceSplitBase64Slots3464(raw string, depth int, trusted opaqueTokenC
 					lineDirty = true
 				}
 			} else if len(run) > 0 {
-				run, runBytes, runNextByte, runHasPlus, runHasSepTok, runStartPos, runEndPos = run[:0], 0, 0, false, false, -1, 0
+				run, runBytes, runNextByte, runHasPlus, runHasSepTok, runAllSimple, runStartPos, runEndPos = run[:0], 0, 0, false, false, true, -1, 0
 			}
 			continue
+		}
+		if simpleStream != nil && simpleStream.active {
+			if tokSimple {
+				simpleStream.feed(tok, slots)
+				continue
+			}
+			simpleStream.finish(slots)
+			run, runBytes = simpleStream.copyTail4(run[:0])
+			runStartPos = -1
 		}
 		if !hasPendingTok && len(run) == 0 {
 			if eqCount > 0 {
@@ -664,6 +724,7 @@ func appendSpaceSplitBase64Slots3464(raw string, depth int, trusted opaqueTokenC
 			pendingStart = start
 			pendingEnd = i
 			pendingHasPlus = tok == "+"
+			pendingSimple = tokSimple
 			continue
 		}
 		if hasPendingTok {
@@ -672,13 +733,18 @@ func appendSpaceSplitBase64Slots3464(raw string, depth int, trusted opaqueTokenC
 			run = append(run, pendingTok)
 			runBytes = len(pendingTok)
 			runHasPlus = pendingHasPlus
+			runAllSimple = pendingSimple
 			hasPendingTok = false
 			pendingTok = ""
 		}
 		if tok == "+" {
 			runHasPlus = true
+			runAllSimple = false
 		} else if isPureSep {
 			runHasSepTok = true
+			runAllSimple = false
+		} else if runAllSimple && !tokSimple {
+			runAllSimple = false
 		}
 		runEndPos = i
 		run = append(run, tok)
@@ -694,7 +760,7 @@ func appendSpaceSplitBase64Slots3464(raw string, depth int, trusted opaqueTokenC
 					lineDirty = true
 				}
 			} else if len(run) > 0 {
-				run, runBytes, runNextByte, runHasPlus, runHasSepTok, runStartPos, runEndPos = run[:0], 0, 0, false, false, -1, 0
+				run, runBytes, runNextByte, runHasPlus, runHasSepTok, runAllSimple, runStartPos, runEndPos = run[:0], 0, 0, false, false, true, -1, 0
 			}
 		} else if len(run) == 16 && len(tok) <= 64 && run[0] == tok && (afterCh == ' ' || afterCh == '\t') {
 			allSame := true
@@ -741,6 +807,25 @@ func appendSpaceSplitBase64Slots3464(raw string, depth int, trusted opaqueTokenC
 					}
 				}
 			}
+		} else if len(run) == 128 && runAllSimple && !runHasPlus && !runHasSepTok {
+			if simpleStream == nil {
+				simpleStream = &simpleLowerWordDigitStream3595{}
+			}
+			if simpleStream.enter(run, slots) {
+				run = run[:0]
+				runBytes = 0
+				runAllSimple = true
+				runStartPos = -1
+				if pCollapse != nil {
+					pCollapse.reset()
+				}
+				continue
+			}
+			runAllSimple = false
+			if pCollapse == nil {
+				pCollapse = &periodicCollapse3502{}
+			}
+			pCollapse.record(start, tok)
 		} else if len(run) == 128 && runBytes >= 512 && n > 32768 && !runHasPlus && !runHasSepTok &&
 			trusted != nil && trusted(strictFastAbortEligibleQueryKind, "") {
 			// Early peek at 128 tokens for large (>32 KiB) heavily non-benign
@@ -756,7 +841,7 @@ func appendSpaceSplitBase64Slots3464(raw string, depth int, trusted opaqueTokenC
 				pCollapse = &periodicCollapse3502{}
 			}
 			pCollapse.record(start, tok)
-		} else if len(run) >= 32 && (afterCh == ' ' || afterCh == '\t') {
+		} else if !runAllSimple && len(run) >= 32 && (afterCh == ' ' || afterCh == '\t') {
 			if pCollapse == nil {
 				pCollapse = &periodicCollapse3502{}
 			}
@@ -779,7 +864,7 @@ func appendSpaceSplitBase64Slots3464(raw string, depth int, trusted opaqueTokenC
 			pCollapse.record(start, tok)
 		}
 	}
-	if len(run) >= 2 && runBytes >= 12 && !budgetExhausted {
+	if (len(run) >= 2 && runBytes >= 12 || (simpleStream != nil && simpleStream.active)) && !budgetExhausted {
 		flushRun()
 	}
 }
