@@ -538,15 +538,9 @@ func (s *Service) deleteRoomMemberTx(ctx context.Context, tx pgx.Tx, accountID, 
 	if err != nil {
 		return 0, err
 	}
-	btwPlan, err := loadBtwSideChatCleanupPlan(ctx, queries, roomID, targetActorID)
+	btwPlan, childLockIDs, err := lockAndRefreshBtwSideChatCleanupPlan(ctx, queries, roomID, targetActorID, sideChatIDs)
 	if err != nil {
 		return 0, err
-	}
-	childLockIDs := slices.Compact(slices.Sorted(slices.Values(append(slices.Clone(sideChatIDs), btwPlan.allIDs()...))))
-	if len(childLockIDs) > 0 {
-		if err := roomcreation.LockMemberships(ctx, queries, childLockIDs...); err != nil {
-			return 0, err
-		}
 	}
 	authority, err := queries.GetRoomOwnerAuthority(ctx, store.GetRoomOwnerAuthorityParams{
 		ID: roomID, AccountID: textValue(accountID),

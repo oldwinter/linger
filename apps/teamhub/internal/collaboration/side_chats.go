@@ -387,33 +387,6 @@ func buildSideChatRecapBody(sideChat store.Room, customSummary string, recentDes
 	return appendLink(truncateRunes(strings.Join(lines, "\n"), sideChatRecapAutoMaxRunes)), nil
 }
 
-func isDirectParentRoom(room store.Room) bool {
-	return room.DirectHumanActorID.Valid && room.DirectAgentActorID.Valid &&
-		!room.ParentRoomID.Valid && !room.SideChatOfRoomID.Valid
-}
-
-func authorizeSideChatParentRoom(ctx context.Context, queries *store.Queries, accountID, roomID string) (store.Room, store.Actor, bool, error) {
-	parent, err := queries.GetRoomForAccount(ctx, store.GetRoomForAccountParams{
-		ID: roomID, AccountID: textValue(accountID),
-	})
-	if err != nil {
-		return store.Room{}, store.Actor{}, false, err
-	}
-	if parent.DeletionStartedAt.Valid {
-		return store.Room{}, store.Actor{}, false, pgx.ErrNoRows
-	}
-	if parent.ParentRoomID.Valid || parent.SideChatOfRoomID.Valid {
-		return store.Room{}, store.Actor{}, false, ErrSideChatParentNotDirect
-	}
-	human, err := queries.GetHumanActor(ctx, store.GetHumanActorParams{
-		TenantID: parent.TenantID, AccountID: textValue(accountID),
-	})
-	if err != nil {
-		return store.Room{}, store.Actor{}, false, internal("load Side Chat caller", err)
-	}
-	return parent, human, isDirectParentRoom(parent), nil
-}
-
 func resolveBtwTargetAgent(
 	ctx context.Context,
 	queries *store.Queries,
@@ -677,6 +650,14 @@ func (s *Service) createSideChat(ctx context.Context, accountID, creatorAgentAct
 	} else if found {
 		return replayed, nil
 	}
+	if branch {
+		if err := idempotency.Lock(ctx, tx, key); err != nil {
+			return httpapi.SideChatSummary{}, err
+		}
+	}
+	if err := lockSideChatParentRoom(ctx, queries, roomID); err != nil {
+		return httpapi.SideChatSummary{}, err
+	}
 
 	var (
 		parent         store.Room
@@ -717,14 +698,6 @@ func (s *Service) createSideChat(ctx context.Context, accountID, creatorAgentAct
 				return httpapi.SideChatSummary{}, ErrSideChatParentNotDirect
 			}
 			isGroupStd = true
-			if err := roomcreation.LockMembership(ctx, queries, parent.ID); err != nil {
-				return httpapi.SideChatSummary{}, err
-			}
-			// Re-verify parent visibility, participation, and archive state under the membership lock.
-			parent, human, _, err = authorizeSideChatParentRoom(ctx, queries, accountID, roomID)
-			if err != nil {
-				return httpapi.SideChatSummary{}, err
-			}
 			if !roomParticipationAllowed(ctx, queries, accountID, parent.ID) {
 				return httpapi.SideChatSummary{}, ErrRoomParticipationLeft
 			}
@@ -770,9 +743,6 @@ func (s *Service) createSideChat(ctx context.Context, accountID, creatorAgentAct
 	}
 
 	if branch {
-		if err := idempotency.Lock(ctx, tx, key); err != nil {
-			return httpapi.SideChatSummary{}, err
-		}
 		if !roomParticipationAllowed(ctx, queries, accountID, parent.ID) || parent.ArchivedAt.Valid {
 			return httpapi.SideChatSummary{}, pgx.ErrNoRows
 		}
@@ -826,7 +796,7 @@ func (s *Service) createSideChat(ctx context.Context, accountID, creatorAgentAct
 	}
 	roomCreator := human
 	excludeCreatorFromMembers := false
-	lockAgentIDs := append([]string(nil), agentIDs...)
+	lockAgentIDs := append(slices.Clone(agentIDs), memberActorIDs...)
 	if trimmedCreatorAgentID := strings.TrimSpace(creatorAgentActorID); trimmedCreatorAgentID != "" {
 		creatorActor, creatorErr := queries.GetActor(ctx, store.GetActorParams{
 			ID:       trimmedCreatorAgentID,
@@ -1112,6 +1082,9 @@ func (s *Service) updateSideChat(ctx context.Context, accountID, roomID, sideCha
 		return summary, nil
 	}
 
+	if err := lockSideChatParentAndChildRooms(ctx, queries, roomID, sideChatID); err != nil {
+		return httpapi.SideChatSummary{}, err
+	}
 	parent, human, _, err := authorizeSideChatParentRoom(ctx, queries, accountID, roomID)
 	if err != nil {
 		return httpapi.SideChatSummary{}, err
@@ -1139,9 +1112,6 @@ func (s *Service) updateSideChat(ctx context.Context, accountID, roomID, sideCha
 		return httpapi.SideChatSummary{}, ErrRoomArchived
 	}
 
-	if err := roomcreation.LockMembership(ctx, queries, sideChatID); err != nil {
-		return httpapi.SideChatSummary{}, err
-	}
 	if archiveIfIdle {
 		if err := requireIdleSideChat(ctx, queries, accountID, parent.TenantID, parent.ID, sideChatID); err != nil {
 			return httpapi.SideChatSummary{}, err
@@ -1218,6 +1188,9 @@ func (s *Service) deleteSideChat(ctx context.Context, accountID, roomID, sideCha
 		return nil
 	}
 
+	if err := lockSideChatParentAndChildRooms(ctx, queries, roomID, sideChatID); err != nil {
+		return err
+	}
 	sideChat, err := queries.GetRoomForAccount(ctx, store.GetRoomForAccountParams{
 		ID: sideChatID, AccountID: textValue(accountID),
 	})
@@ -1338,6 +1311,19 @@ func (s *Service) recapSideChat(ctx context.Context, accountID, roomID, sideChat
 		}
 	}
 
+	// Check parent membership before locking rooms rows so room_members row
+	// locks always precede rooms row locks.
+	peerInParent := isDirect
+	if !isGroupStd && (isBtw || wantSteer) && !isDirect && peer.Active {
+		if _, memberErr := queries.GetRoomActorMember(ctx, store.GetRoomActorMemberParams{
+			RoomID: parent.ID, ActorID: agent.ID,
+		}); memberErr == nil {
+			peerInParent = true
+		} else if !errors.Is(memberErr, pgx.ErrNoRows) {
+			return httpapi.SideChatRecapResult{}, internal("check target Agent parent membership", memberErr)
+		}
+	}
+
 	// Lock both rooms in canonical ID order before writing any events.
 	if err := queries.LockTenantDeliveryRooms(ctx, store.LockTenantDeliveryRoomsParams{
 		TenantID: parent.TenantID, RoomIds: []string{parent.ID, sideChat.ID},
@@ -1406,16 +1392,6 @@ func (s *Service) recapSideChat(ctx context.Context, accountID, roomID, sideChat
 		mentionedAgentIDs := []string{}
 		segments := []messagecreation.Segment{{Type: "text", Content: recapBody}}
 
-		peerInParent := isDirect
-		if !isDirect && peer.Active {
-			if _, memberErr := queries.GetRoomActorMember(ctx, store.GetRoomActorMemberParams{
-				RoomID: parent.ID, ActorID: agent.ID,
-			}); memberErr == nil {
-				peerInParent = true
-			} else if !errors.Is(memberErr, pgx.ErrNoRows) {
-				return httpapi.SideChatRecapResult{}, internal("check target Agent parent membership", memberErr)
-			}
-		}
 		if !isDirect && peerInParent && wantSteer {
 			mentions = []store.Actor{agent}
 			mentionedAgentIDs = []string{agent.ID}
