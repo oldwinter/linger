@@ -16,7 +16,6 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentcredential"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 )
 
@@ -292,23 +291,27 @@ func confirmCommentCommitAuthority(
 		}
 		return nil
 	case "agent":
+		// Re-validate credential/registration rows already held FOR SHARE by
+		// this transaction (zero new row locks) and Enterprise membership
+		// before reading thread visibility so suspended owners return 403.
+		if err := revalidateAgentCommentAuthority(ctx, tx, check.TenantID, check.AgentManagementID); err != nil {
+			return err
+		}
 		thread, err := queries.GetRoomDocumentCommentThreadForAgent(ctx, store.GetRoomDocumentCommentThreadForAgentParams{
 			AgentManagementID: check.AgentManagementID, ThreadID: check.ThreadID,
 		})
 		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				if entErr := revalidateAgentCommentAuthority(ctx, tx, check.TenantID, check.AgentManagementID); entErr != nil {
+					return entErr
+				}
+			}
 			return err
 		}
 		if thread.DocumentID != check.DocumentID || thread.CreatorTenantID != check.TenantID {
 			return pgx.ErrNoRows
 		}
-		if p, ok := agentcredential.PrincipalFromContext(ctx); ok {
-			// RevalidateInTx re-validates credential/registration rows already
-			// held FOR SHARE by this transaction (zero new row locks).
-			if p.AgentID != check.AgentManagementID || agentcredential.RevalidateInTx(ctx, tx, p) != nil {
-				return ErrCommentForbidden
-			}
-		}
-		return requireActiveAgentEnterpriseMembership(ctx, tx, check.TenantID, check.AgentManagementID)
+		return nil
 	default:
 		return ErrCommentForbidden
 	}
@@ -418,59 +421,6 @@ func requireActiveHumanEnterpriseMembership(
 	}
 	if blocked {
 		return pgx.ErrNoRows
-	}
-	return nil
-}
-
-// requireActiveAgentEnterpriseMembership performs an independent READ COMMITTED
-// check mirroring agentcredential's Enterprise membership predicate so both
-// credential-bound and direct Agent comment replies stop on suspended owners.
-func requireActiveAgentEnterpriseMembership(
-	ctx context.Context,
-	tx pgx.Tx,
-	tenantID, agentManagementID string,
-) error {
-	var blocked bool
-	if err := tx.QueryRow(ctx, `SELECT EXISTS (
-		SELECT 1 FROM agent_registrations registration
-		WHERE registration.tenant_id = $1
-		  AND registration.agent_management_id = $2
-		  AND (
-		      EXISTS (
-		          SELECT 1 FROM enterprise_memberships em
-		          LEFT JOIN actors owner_actor
-		            ON owner_actor.tenant_id = em.tenant_id
-		           AND owner_actor.account_id = em.account_id
-		          WHERE em.tenant_id = registration.tenant_id
-		            AND em.status <> 'active'
-		            AND (
-		                em.actor_id IN (
-		                    registration.created_by_actor_id,
-		                    registration.represented_human_actor_id,
-		                    registration.user_artifact_owner_actor_id
-		                )
-		                OR owner_actor.id IN (
-		                    registration.created_by_actor_id,
-		                    registration.represented_human_actor_id,
-		                    registration.user_artifact_owner_actor_id
-		                )
-		            )
-		      )
-		      OR EXISTS (
-		          SELECT 1 FROM local_computers lc
-		          JOIN enterprise_memberships em
-		            ON em.tenant_id = lc.owner_tenant_id
-		           AND em.actor_id = lc.owner_actor_id
-		          WHERE lc.computer_id = registration.computer_id
-		            AND lc.owner_tenant_id = registration.tenant_id
-		            AND em.status <> 'active'
-		      )
-		  )
-	)`, tenantID, agentManagementID).Scan(&blocked); err != nil {
-		return err
-	}
-	if blocked {
-		return ErrCommentForbidden
 	}
 	return nil
 }
