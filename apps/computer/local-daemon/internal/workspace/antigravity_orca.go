@@ -401,17 +401,32 @@ func splitOrcaPathList(goos, pathEnv string) []string {
 // isolated unit tests with temporary HOMEs from shelling out to a developer's
 // installed Orca desktop app.
 func ResolveAntigravityOrcaExecutable(goos string, env map[string]string, allowHostFallback bool) string {
+	lookup := orcaExecutableLookup{
+		isAbs:        isAbsoluteOrcaPath,
+		isExecutable: isOrcaExecutableFile,
+		lookPath:     exec.LookPath,
+	}
+	return lookup.resolve(goos, env, allowHostFallback)
+}
+
+type orcaExecutableLookup struct {
+	isAbs        func(goos, path string) bool
+	isExecutable func(path string) bool
+	lookPath     func(name string) (string, error)
+}
+
+func (l orcaExecutableLookup) resolve(goos string, env map[string]string, allowHostFallback bool) string {
 	pathVal := EnvLookup(env, "PATH")
 	if explicit := strings.TrimSpace(EnvLookup(env, "ORCA_CLI_COMMAND")); explicit != "" {
 		if strings.ContainsAny(explicit, `/\`) {
-			if isAbsoluteOrcaPath(goos, explicit) && isOrcaExecutableFile(explicit) {
+			if l.isAbs(goos, explicit) && l.isExecutable(explicit) {
 				return filepath.Clean(explicit)
 			}
 			if !allowHostFallback {
 				return ""
 			}
 		} else {
-			if found := lookPathOrcaInEnv(goos, explicit, pathVal, allowHostFallback); found != "" {
+			if found := l.lookPathInEnv(goos, explicit, pathVal, allowHostFallback); found != "" {
 				return found
 			}
 			if !allowHostFallback {
@@ -425,27 +440,27 @@ func ResolveAntigravityOrcaExecutable(goos string, env map[string]string, allowH
 
 	switch goos {
 	case "linux":
-		return lookPathOrcaInEnv(goos, "orca-ide", pathVal, allowHostFallback)
+		return l.lookPathInEnv(goos, "orca-ide", pathVal, allowHostFallback)
 	case "darwin":
-		if found := lookPathOrcaInEnv(goos, "orca", pathVal, allowHostFallback); found != "" {
+		if found := l.lookPathInEnv(goos, "orca", pathVal, allowHostFallback); found != "" {
 			return found
 		}
 		candidates := []string{"/Applications/Orca.app/Contents/Resources/bin/orca"}
-		if home := strings.TrimSpace(EnvLookup(env, "HOME")); isAbsoluteOrcaPath(goos, home) {
+		if home := strings.TrimSpace(EnvLookup(env, "HOME")); l.isAbs(goos, home) {
 			candidates = append(candidates, filepath.Join(home, "Applications", "Orca.app", "Contents", "Resources", "bin", "orca"))
 		}
 		for _, candidate := range candidates {
-			if isAbsoluteOrcaPath(goos, candidate) && isOrcaExecutableFile(candidate) {
+			if l.isAbs(goos, candidate) && l.isExecutable(candidate) {
 				return filepath.Clean(candidate)
 			}
 		}
 		return ""
 	default:
-		return lookPathOrcaInEnv(goos, "orca", pathVal, allowHostFallback)
+		return l.lookPathInEnv(goos, "orca", pathVal, allowHostFallback)
 	}
 }
 
-func lookPathOrcaInEnv(goos, name, pathEnv string, allowProcessPathFallback bool) string {
+func (l orcaExecutableLookup) lookPathInEnv(goos, name, pathEnv string, allowProcessPathFallback bool) string {
 	if strings.TrimSpace(name) == "" || strings.ContainsAny(name, `/\`) {
 		return ""
 	}
@@ -456,16 +471,16 @@ func lookPathOrcaInEnv(goos, name, pathEnv string, allowProcessPathFallback bool
 			if goos == "windows" {
 				dir = strings.Trim(dir, `"`)
 			}
-			if !isAbsoluteOrcaPath(goos, dir) {
+			if !l.isAbs(goos, dir) {
 				continue
 			}
 			candidate := filepath.Join(dir, name)
-			if isAbsoluteOrcaPath(goos, candidate) && isOrcaExecutableFile(candidate) {
+			if l.isAbs(goos, candidate) && l.isExecutable(candidate) {
 				return filepath.Clean(candidate)
 			}
 			if (goos == "windows" || runtime.GOOS == "windows") && !strings.HasSuffix(strings.ToLower(name), ".exe") {
 				exeCandidate := candidate + ".exe"
-				if isAbsoluteOrcaPath(goos, exeCandidate) && isOrcaExecutableFile(exeCandidate) {
+				if l.isAbs(goos, exeCandidate) && l.isExecutable(exeCandidate) {
 					return filepath.Clean(exeCandidate)
 				}
 			}
@@ -474,7 +489,7 @@ func lookPathOrcaInEnv(goos, name, pathEnv string, allowProcessPathFallback bool
 			return ""
 		}
 	}
-	if found, err := exec.LookPath(name); err == nil && isAbsoluteOrcaPath(goos, found) && isOrcaExecutableFile(found) {
+	if found, err := l.lookPath(name); err == nil && l.isAbs(goos, found) && l.isExecutable(found) {
 		return filepath.Clean(found)
 	}
 	return ""
