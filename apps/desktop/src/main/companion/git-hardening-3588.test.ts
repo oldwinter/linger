@@ -981,13 +981,303 @@ describe("Issue #3588 4xP1: loose objects fan-out, reftable dual defect, single-
     ).toMatchObject({ ok: false });
     expect(sepSession.probeSpawns).toBe(0);
 
-    // Benign controls: multiline non-comment continuation, escaped quotes/backslashes/tabs, and CRLF
+    // Differential parity against real `git config --no-includes --get-all -z` for continuation
+    // and empty-quote whitespace flushing across LF, CRLF, comments, trailing spaces, and EOF.
+    const parityDir = path.join(baseDir, "lexer-parity");
+    mkdirSync(parityDir, { recursive: true });
+    const gitGetAll = (cfgText: string, key: string): readonly string[] => {
+      const cfgPath = path.join(parityDir, "sample.cfg");
+      writeFileSync(cfgPath, cfgText, "utf8");
+      const raw = runSetupGit(parityDir, [
+        "config",
+        "--no-includes",
+        "--file",
+        cfgPath,
+        "--get-all",
+        "-z",
+        key,
+      ]);
+      const parts = raw.split("\0");
+      if (parts.length > 0 && parts[parts.length - 1] === "") parts.pop();
+      return parts;
+    };
+
+    const includeParityVectors: readonly {
+      readonly label: string;
+      readonly cfg: string;
+      readonly expected: readonly string[];
+    }[] = [
+      {
+        label: "lf_space_bs_hash",
+        cfg: "[include]\n\tpath = ./safe.cfg \\\n# comment\n",
+        expected: ["./safe.cfg "],
+      },
+      {
+        label: "lf_space_bs_semi",
+        cfg: "[include]\n\tpath = ./safe.cfg \\\n; comment\n",
+        expected: ["./safe.cfg "],
+      },
+      {
+        label: "lf_space_bs_blank",
+        cfg: "[include]\n\tpath = ./safe.cfg \\\n\n",
+        expected: ["./safe.cfg "],
+      },
+      {
+        label: "lf_space_bs_eof",
+        cfg: "[include]\n\tpath = ./safe.cfg \\\n",
+        expected: ["./safe.cfg "],
+      },
+      {
+        label: "lf_space_bs_next_spaces_lf",
+        cfg: "[include]\n\tpath = ./safe.cfg \\\n   \n",
+        expected: ["./safe.cfg "],
+      },
+      {
+        label: "lf_space_bs_next_spaces_hash",
+        cfg: "[include]\n\tpath = ./safe.cfg \\\n   # comment\n",
+        expected: ["./safe.cfg "],
+      },
+      {
+        label: "lf_space_bs_next_spaces_eof",
+        cfg: "[include]\n\tpath = ./safe.cfg \\\n   ",
+        expected: ["./safe.cfg "],
+      },
+      {
+        label: "lf_space_bs_text",
+        cfg: "[include]\n\tpath = ./safe.cfg \\\nfoo\n",
+        expected: ["./safe.cfg foo"],
+      },
+      {
+        label: "lf_space_bs_spaces_text",
+        cfg: "[include]\n\tpath = ./safe.cfg \\\n   foo\n",
+        expected: ["./safe.cfg    foo"],
+      },
+      {
+        label: "lf_double_continuation_spaces",
+        cfg: "[include]\n\tpath = ./safe.cfg \\\n  \\\n# comment\n",
+        expected: ["./safe.cfg   "],
+      },
+      {
+        label: "crlf_space_bs_hash",
+        cfg: "[include]\r\n\tpath = ./safe.cfg \\\r\n# comment\r\n",
+        expected: ["./safe.cfg "],
+      },
+      {
+        label: "crlf_space_bs_next_spaces",
+        cfg: "[include]\r\n\tpath = ./safe.cfg \\\r\n   \r\n",
+        expected: ["./safe.cfg "],
+      },
+      {
+        label: "crlf_space_bs_text",
+        cfg: "[include]\r\n\tpath = ./safe.cfg \\\r\nfoo\r\n",
+        expected: ["./safe.cfg foo"],
+      },
+      {
+        label: "crlf_space_bs_spaces_text",
+        cfg: "[include]\r\n\tpath = ./safe.cfg \\\r\n   foo\r\n",
+        expected: ["./safe.cfg    foo"],
+      },
+      {
+        label: "space_before_empty_quote",
+        cfg: '[include]\n\tpath = ./safe.cfg ""\n',
+        expected: ["./safe.cfg "],
+      },
+      {
+        label: "space_before_empty_quote_trailing_ws",
+        cfg: '[include]\n\tpath = ./safe.cfg ""   \n',
+        expected: ["./safe.cfg "],
+      },
+      {
+        label: "empty_quote_before_leading_space",
+        cfg: '[include]\n\tpath = "" ./safe.cfg \n',
+        expected: ["./safe.cfg"],
+      },
+      {
+        label: "leading_spaces_across_continuation",
+        cfg: "[include]\n\tpath =   \\\n   ./safe.cfg\n",
+        expected: ["./safe.cfg"],
+      },
+      {
+        label: "no_space_before_bs_trailing_spaces_after",
+        cfg: "[include]\n\tpath = ./safe.cfg\\\n   \n",
+        expected: ["./safe.cfg"],
+      },
+      {
+        label: "no_space_before_first_bs_spaces_before_second_bs",
+        cfg: "[include]\n\tpath = ./safe.cfg\\\n   \\\n# comment\n",
+        expected: ["./safe.cfg   "],
+      },
+      {
+        label: "quoted_space_then_unquoted_spaces_before_bs",
+        cfg: '[include]\n\tpath = " "  \\\n# comment\n',
+        expected: ["   "],
+      },
+    ];
+
+    for (const vec of includeParityVectors) {
+      const realGitVals = gitGetAll(vec.cfg, "include.path");
+      expect(realGitVals, `${vec.label}: real git`).toEqual(vec.expected);
+      expect(
+        parseRepoLocalIncludesFromConfigText(vec.cfg),
+        `${vec.label}: pure-FS include parser`,
+      ).toEqual({ ok: true, includePaths: realGitVals });
+
+      const wtCfg = vec.cfg
+        .replace("[include]", "[core]")
+        .replace("path =", "worktree =");
+      const realWtVals = gitGetAll(wtCfg, "core.worktree");
+      expect(realWtVals, `${vec.label}: real git core.worktree`).toEqual(
+        vec.expected,
+      );
+      expect(
+        parseCoreWorktreeValuesFromConfigText(wtCfg),
+        `${vec.label}: pure-FS worktree parser`,
+      ).toEqual({ ok: true, values: realWtVals });
+    }
+
+    // Tab flushed before backslash-newline is rejected fail-closed by CONTROL_CHAR_RE.
+    const tabContinuationCfg = "[include]\n\tpath = ./safe.cfg \t \\\n# c\n";
+    expect(gitGetAll(tabContinuationCfg, "include.path")).toEqual([
+      "./safe.cfg \t ",
+    ]);
+    expect(parseRepoLocalIncludesFromConfigText(tabContinuationCfg)).toEqual({
+      ok: false,
+      reason: UNTRUSTED_GIT_CONFIG_REJECTED_MESSAGE,
+    });
+
+    // End-to-end R2 continuation/empty-quote whitespace smuggling vectors (POSIX):
+    // `.git/safe.cfg` is benign while `.git/safe.cfg ` (trailing space) includes an outside
+    // secret or FIFO; every vector must fail closed BEFORE spawning `git config --includes`.
+    if (process.platform !== "win32") {
+      const prepareTrailingSpaceSmuggle =
+        (outsideTarget: string) => (repoDir: string) => {
+          writeFileSync(
+            path.join(repoDir, ".git", "safe.cfg"),
+            "[user]\n\tname = benign\n",
+          );
+          writeFileSync(
+            path.join(repoDir, ".git", "safe.cfg "),
+            `[include]\n\tpath = ${outsideTarget}\n`,
+          );
+        };
+
+      const continuationAttacks: readonly {
+        readonly label: string;
+        readonly snippet: string;
+        readonly prepare: (repoDir: string) => void;
+      }[] = [
+        {
+          label: "r2_cont_ws_hash_comment_secret",
+          snippet: "\n[include]\n\tpath = ./safe.cfg \\\n# comment\n",
+          prepare: prepareTrailingSpaceSmuggle(outsideConfig),
+        },
+        {
+          label: "r2_cont_ws_crlf_hash_comment_secret",
+          snippet: "\r\n[include]\r\n\tpath = ./safe.cfg \\\r\n# comment\r\n",
+          prepare: prepareTrailingSpaceSmuggle(outsideConfig),
+        },
+        {
+          label: "r2_cont_ws_nextline_spaces_secret",
+          snippet: "\n[include]\n\tpath = ./safe.cfg \\\n   \n",
+          prepare: prepareTrailingSpaceSmuggle(outsideConfig),
+        },
+        {
+          label: "r2_empty_quote_trailing_ws_secret",
+          snippet: '\n[include]\n\tpath = ./safe.cfg ""\n',
+          prepare: prepareTrailingSpaceSmuggle(outsideConfig),
+        },
+        {
+          label: "r2_empty_quote_leading_ws_secret",
+          snippet: '\n[include]\n\tpath = "" safe.cfg\n',
+          prepare: (repoDir: string) => {
+            writeFileSync(
+              path.join(repoDir, ".git", " safe.cfg"),
+              "[user]\n\tname = benign\n",
+            );
+            writeFileSync(
+              path.join(repoDir, ".git", "safe.cfg"),
+              `[include]\n\tpath = ${outsideConfig}\n`,
+            );
+          },
+        },
+        {
+          label: "r2_cont_ws_missing_trailing_space_file",
+          snippet: "\n[include]\n\tpath = ./safe.cfg \\\n# comment\n",
+          prepare: (repoDir: string) => {
+            writeFileSync(
+              path.join(repoDir, ".git", "safe.cfg"),
+              "[user]\n\tname = benign\n",
+            );
+          },
+        },
+        ...(hasFifo
+          ? [
+              {
+                label: "r2_cont_ws_hash_comment_fifo",
+                snippet: "\n[include]\n\tpath = ./safe.cfg \\\n# comment\n",
+                prepare: prepareTrailingSpaceSmuggle(outsideFifo),
+              },
+            ]
+          : []),
+      ];
+
+      for (const attack of continuationAttacks) {
+        const repoDir = initRepo(baseDir, `cfg-${attack.label}`, {
+          "README.md": "# test\n",
+        });
+        attack.prepare(repoDir);
+        writeFileSync(path.join(repoDir, ".git", "config"), attack.snippet, {
+          flag: "a",
+        });
+
+        const t0 = Date.now();
+        const session = createGitHardeningSession();
+        const probe = await probeDynamicGitConfigOverrides(repoDir, {
+          probeSession: session,
+        });
+        expect(probe, `${attack.label}: probe`).toEqual({
+          ok: false,
+          reason: UNTRUSTED_GIT_CONFIG_REJECTED_MESSAGE,
+        });
+        expect(session.probeSpawns, `${attack.label}: 0 spawns`).toBe(0);
+        expect(Date.now() - t0, `${attack.label}: fast fail`).toBeLessThan(
+          2_000,
+        );
+
+        const gw = await startCompanion(baseDir, repoDir);
+        const gwResp = await gw.getGit();
+        const gwText = await gwResp.text();
+        expect(gwResp.status, `${attack.label}: Companion 403`).toBe(403);
+        expect(gwText).toContain(UNTRUSTED_GIT_CONFIG_REJECTED_MESSAGE);
+        expect(gwText).not.toContain("OUTSIDE_SECRET_3588");
+        companionBodies.add(gwText);
+
+        const herdrResp = await fetch(
+          `http://127.0.0.1:${port}/herdr-core/worktrees/status?path=${encodeURIComponent(repoDir)}&include_pr=false`,
+          { headers: { authorization: `Bearer ${bridge.token()}` } },
+        );
+        const herdrText = await herdrResp.text();
+        expect(herdrResp.status, `${attack.label}: Herdr 403`).toBe(403);
+        expect(herdrText).toContain(UNTRUSTED_GIT_CONFIG_REJECTED_MESSAGE);
+        herdrBodies.add(herdrText);
+      }
+
+      expect(companionBodies.size).toBe(1);
+      expect(herdrBodies.size).toBe(1);
+    }
+
+    // Benign controls: multiline non-comment continuation (with and without space before `\`),
+    // escaped quotes/backslashes/tabs, and CRLF.
     const benignCfgRepo = initRepo(baseDir, "cfg-benign-multiline", {
       "app.ts": "export const ok = 1;\n",
     });
     writeFileSync(
       path.join(benignCfgRepo, ".git", "local-inc.gitconfig"),
       '[user]\r\n\tname = "Alice \\"Dev\\" \\\\ Ops"\r\n',
+    );
+    writeFileSync(
+      path.join(benignCfgRepo, ".git", "local spaced.gitconfig"),
+      "[user]\n\temail = alice@linger.dev\n",
     );
     writeFileSync(
       path.join(benignCfgRepo, ".git", "config"),
@@ -1002,6 +1292,8 @@ describe("Issue #3588 4xP1: loose objects fan-out, reftable dual defect, single-
         "[include]",
         "\tpath = ./local-\\",
         "inc.gitconfig # valid inline comment",
+        "\tpath = ./local \\",
+        "spaced.gitconfig",
         "",
       ].join("\n"),
       { flag: "a" },
@@ -1018,7 +1310,7 @@ describe("Issue #3588 4xP1: loose objects fan-out, reftable dual defect, single-
     if (benignInsp.ok) expect(benignInsp.data.diff).toContain("ok = 2");
   });
 
-  it("Group 4 (P1-4): neutralizes diff.orderFile, core.excludesFile, and log.mailmap/mailmap.file/mailmap.blob host oracles and FIFO hangs without exit-128 regression", async () => {
+  it("Group 4 (P1-4): neutralizes diff.orderFile, core.excludesFile, core.attributesFile, and log.mailmap/mailmap.file/mailmap.blob host oracles and FIFO hangs without exit-128 regression", async () => {
     // 4a. Static hardening pairs & prefix args check across POSIX and Windows
     for (const [plat, devNull] of [
       ["darwin", "/dev/null"],
@@ -1045,6 +1337,8 @@ describe("Issue #3588 4xP1: loose objects fan-out, reftable dual defect, single-
     writeFileSync(extOrderFile, "b.txt\na.txt\n");
     const extExcludesFile = path.join(baseDir, "ext-excludes.txt");
     writeFileSync(extExcludesFile, "oracle-probe.txt\n");
+    const extAttributesFile = path.join(baseDir, "ext-attributes.txt");
+    writeFileSync(extAttributesFile, "a.txt binary\n");
     const extMailmapFile = path.join(baseDir, "ext-mailmap.txt");
     writeFileSync(
       extMailmapFile,
@@ -1077,6 +1371,7 @@ describe("Issue #3588 4xP1: loose objects fan-out, reftable dual defect, single-
     const repoExt = buildOracleRepo("p14-ext-files", {
       "diff.orderFile": extOrderFile,
       "core.excludesFile": extExcludesFile,
+      "core.attributesFile": extAttributesFile,
       "log.mailmap": "true",
       "mailmap.file": extMailmapFile,
       "mailmap.blob": "HEAD:a.txt",
@@ -1084,12 +1379,14 @@ describe("Issue #3588 4xP1: loose objects fan-out, reftable dual defect, single-
     const repoMissing = buildOracleRepo("p14-missing-files", {
       "diff.orderFile": missingPath,
       "core.excludesFile": missingPath,
+      "core.attributesFile": missingPath,
       "log.mailmap": "true",
       "mailmap.file": missingPath,
     });
     const repoTilde = buildOracleRepo("p14-tilde-paths", {
       "diff.orderFile": "~/nonexistent-order-3588",
       "core.excludesFile": "~/nonexistent-excludes-3588",
+      "core.attributesFile": "~/nonexistent-attributes-3588",
       "log.mailmap": "true",
       "mailmap.file": "~/nonexistent-mailmap-3588",
     });
@@ -1115,6 +1412,7 @@ describe("Issue #3588 4xP1: loose objects fan-out, reftable dual defect, single-
         expect(vals).toContain(
           `core.excludesFile=${process.platform === "win32" ? "NUL" : "/dev/null"}`,
         );
+        expect(vals).toContain("core.attributesFile=");
         expect(vals).toContain("log.mailmap=false");
         expect(vals).toContain("mailmap.file=");
         expect(vals).toContain("mailmap.blob=");
@@ -1126,11 +1424,18 @@ describe("Issue #3588 4xP1: loose objects fan-out, reftable dual defect, single-
       );
       expect(insp.ok, `${label}: inspectWorkspaceGit ok`).toBe(true);
       if (!insp.ok) continue;
-      // diff.orderFile neutralized: a.txt appears before b.txt (no reorder, no exit-128!)
+      // diff.orderFile and core.attributesFile neutralized: a.txt appears before b.txt
+      // with full text diff (never marked binary by external attributesFile, no exit-128!).
       const idxA = insp.data.diff.indexOf("diff --git a/a.txt b/a.txt");
       const idxB = insp.data.diff.indexOf("diff --git a/b.txt b/b.txt");
       expect(idxA, `${label}: a.txt diff present`).toBeGreaterThanOrEqual(0);
       expect(idxB, `${label}: b.txt diff present`).toBeGreaterThan(idxA);
+      expect(insp.data.diff, `${label}: a.txt text diff preserved`).toContain(
+        "+a2",
+      );
+      expect(insp.data.diff, `${label}: not binary`).not.toContain(
+        "Binary files",
+      );
 
       // core.excludesFile neutralized: untracked oracle-probe.txt stays visible; repo .gitignore still hides ignored-by-repo.log
       const paths = insp.data.files.map((f) => f.path);
@@ -1172,18 +1477,22 @@ describe("Issue #3588 4xP1: loose objects fan-out, reftable dual defect, single-
     }
     expect(new Set(observedOrderAndFiles).size).toBe(1);
 
-    // 4c. POSIX FIFOs in diff.orderFile, core.excludesFile, and mailmap.file must NOT hang
+    // 4c. POSIX FIFOs in diff.orderFile, core.excludesFile, core.attributesFile (direct + included),
+    // and mailmap.file must NOT hang.
     if (process.platform !== "win32") {
       const fifoOrder = path.join(baseDir, "order.fifo");
       const fifoExcludes = path.join(baseDir, "excludes.fifo");
+      const fifoAttributes = path.join(baseDir, "attributes.fifo");
       const fifoMailmap = path.join(baseDir, "mailmap.fifo");
       expect(tryMkfifo(fifoOrder)).toBe(true);
       expect(tryMkfifo(fifoExcludes)).toBe(true);
+      expect(tryMkfifo(fifoAttributes)).toBe(true);
       expect(tryMkfifo(fifoMailmap)).toBe(true);
 
       const repoFifo = buildOracleRepo("p14-fifos", {
         "diff.orderFile": fifoOrder,
         "core.excludesFile": fifoExcludes,
+        "core.attributesFile": fifoAttributes,
         "log.mailmap": "true",
         "mailmap.file": fifoMailmap,
       });
@@ -1199,6 +1508,7 @@ describe("Issue #3588 4xP1: loose objects fan-out, reftable dual defect, single-
       if (insp.ok) {
         expect(insp.data.commits[0]?.author).toBe("Alice");
         expect(insp.data.diff).toContain("diff --git a/a.txt b/a.txt");
+        expect(insp.data.diff).toContain("+a2");
         expect(insp.data.files.map((f) => f.path)).toContain(
           "oracle-probe.txt",
         );
@@ -1207,6 +1517,29 @@ describe("Issue #3588 4xP1: loose objects fan-out, reftable dual defect, single-
         await service.inspectStatus(repoFifo, { includePr: false }),
       ).toMatchObject({ ok: true, data: { is_git: true } });
       expect(Date.now() - t0).toBeLessThan(2_000);
+
+      // Repo-local [include] setting core.attributesFile to a FIFO is also neutralized dynamically.
+      const repoIncAttrFifo = buildOracleRepo("p14-inc-attr-fifo", {});
+      writeFileSync(
+        path.join(repoIncAttrFifo, ".git", "local-attrs.cfg"),
+        `[core]\n\tattributesFile = ${fifoAttributes}\n`,
+      );
+      runSetupGit(repoIncAttrFifo, [
+        "config",
+        "include.path",
+        "./local-attrs.cfg",
+      ]);
+      const t1 = Date.now();
+      const incProbe = await probeDynamicGitConfigOverrides(repoIncAttrFifo);
+      expect(incProbe.ok).toBe(true);
+      if (incProbe.ok) expect(incProbe.args).toContain("core.attributesFile=");
+      const incInsp = await inspectWorkspaceGit(
+        makeWs(repoIncAttrFifo, "ws_p14_inc_attr_fifo"),
+        {},
+      );
+      expect(incInsp.ok).toBe(true);
+      if (incInsp.ok) expect(incInsp.data.diff).toContain("+a2");
+      expect(Date.now() - t1).toBeLessThan(2_000);
     }
   });
 });

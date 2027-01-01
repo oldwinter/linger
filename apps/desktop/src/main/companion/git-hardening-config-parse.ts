@@ -45,7 +45,10 @@ function isSectionHeaderChar(code: number): boolean {
  * - `#` and `;` outside double quotes start a comment that ends strictly at
  *   raw `\n` (never continued by a trailing `\`).
  * - Backslash escapes (`\"`, `\\`, `\n`, `\t`, `\b`) and `\`+`\n` line
- *   continuations are handled identically both inside and outside double quotes.
+ *   continuations are handled identically both inside and outside double quotes;
+ *   pending unquoted whitespace after at least one emitted value character is
+ *   flushed before any non-whitespace token (including `\`+`\n` and `"`), and
+ *   discarded only at an unquoted `#`/`;` comment or EOL/EOF.
  * - Fails closed on bare `\r`, NUL bytes, unknown escape sequences, dangling
  *   `\` at EOF, unclosed double quotes, and malformed section/key syntax.
  */
@@ -177,9 +180,8 @@ function lexGitConfig(rawConfig: string): LexGitConfigResult {
     i += 1;
 
     let inQuotes = false;
-    let started = false;
     const chars: string[] = [];
-    let nonTrimLen = 0;
+    const pendingWs: string[] = [];
 
     while (i < len) {
       const vc = text[i]!;
@@ -193,9 +195,17 @@ function lexGitConfig(rawConfig: string): LexGitConfigResult {
         if (i < len && text[i] === "\n") i += 1;
         break;
       }
+      if (!inQuotes && (vc === " " || vc === "\t")) {
+        if (chars.length > 0) pendingWs.push(vc);
+        i += 1;
+        continue;
+      }
+      if (pendingWs.length > 0) {
+        for (const ws of pendingWs) chars.push(ws);
+        pendingWs.length = 0;
+      }
       if (vc === '"') {
         inQuotes = !inQuotes;
-        started = true;
         i += 1;
         continue;
       }
@@ -205,23 +215,14 @@ function lexGitConfig(rawConfig: string): LexGitConfigResult {
         const esc = text[i]!;
         i += 1;
         if (esc === "\n") continue;
-        started = true;
         if (esc === "\\" || esc === '"') chars.push(esc);
         else if (esc === "n") chars.push("\n");
         else if (esc === "t") chars.push("\t");
         else if (esc === "b") chars.push("\b");
         else return reject();
-        nonTrimLen = chars.length;
         continue;
       }
-      if (!inQuotes && (vc === " " || vc === "\t")) {
-        if (started) chars.push(vc);
-        i += 1;
-        continue;
-      }
-      started = true;
       chars.push(vc);
-      nonTrimLen = chars.length;
       i += 1;
     }
 
@@ -231,7 +232,7 @@ function lexGitConfig(rawConfig: string): LexGitConfigResult {
       hasSubsection: currentHasSubsection,
       key,
       hasValue: true,
-      value: chars.slice(0, nonTrimLen).join(""),
+      value: chars.join(""),
     });
   }
 
