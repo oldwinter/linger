@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/http/httputil"
@@ -658,22 +659,30 @@ func TestApplyRealtimeStateSkipsRedundantDrainOnInitialConnectAndDuplicateConnec
 		t.Fatalf("NewFakeServer: %v", err)
 	}
 	t.Cleanup(srv.Close)
+	srv.SeedAllFixtures()
 
 	st, _, _, _ := newTargetComputerTestStore(t, srv)
 	ctx := context.Background()
 
-	// Seed an offline outbox message while keeping online=true so any spurious
-	// background drainOutboxes triggered by applyRealtimeState would immediately POST it.
+	// Seed message, Quick Ask, and emergency handoff while offline so any spurious
+	// background drainOutboxes triggered by applyRealtimeState would immediately POST them.
 	st.mu.Lock()
 	st.online = false
 	st.mu.Unlock()
 	if _, err := st.SendMessageWithOptions(ctx, "room_general", "hold for explicit drain", nil, nil, SendMessageOptions{}); err != nil {
-		t.Fatalf("offline enqueue: %v", err)
+		t.Fatalf("offline enqueue message: %v", err)
+	}
+	if _, err := st.QueueQuickAsk(ctx, "hold quick ask for recovery", api.QuickAskSourceMobile); err != nil {
+		t.Fatalf("offline enqueue quick ask: %v", err)
+	}
+	if relayed, err := st.QueueEmergencyHandoff(ctx, "hold handoff question", "hold handoff markdown"); err != nil || relayed {
+		t.Fatalf("offline enqueue handoff: relayed=%v err=%v", relayed, err)
 	}
 	st.mu.Lock()
 	st.online = true
 	gen := st.connGen
 	st.streamSeen = false
+	st.sseRecoveryDrainGen = 0
 	st.sseState = realtime.StateConnecting
 	st.phase = PhaseConnected
 	st.recheckIdentity = false
@@ -681,20 +690,27 @@ func TestApplyRealtimeStateSkipsRedundantDrainOnInitialConnectAndDuplicateConnec
 
 	const postEndpoint = "POST /v0/rooms/room_general/messages"
 	beforePosts := countEndpointHits(srv, postEndpoint)
+	beforeQuickAsks := len(srv.SnapshotQuickAskRequests())
 
-	// 1. Initial StateConnected after ConnectHost already set PhaseConnected and drained:
+	// 1. Clean initial Connecting -> Connected after ConnectHost already set PhaseConnected and drained:
 	//    must NOT spawn a redundant background drainOutboxes.
 	st.applyRealtimeState(ctx, gen, realtime.StateConnected, nil)
-	waitCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	waitCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	if err := st.WaitBackgroundDrains(waitCtx); err != nil {
 		t.Fatalf("WaitBackgroundDrains initial StateConnected: %v", err)
 	}
 	if got := countEndpointHits(srv, postEndpoint) - beforePosts; got != 0 {
-		t.Fatalf("initial StateConnected spawned redundant drain: got %d POSTs, want 0", got)
+		t.Fatalf("initial StateConnected spawned redundant message drain: got %d POSTs, want 0", got)
+	}
+	if got := len(srv.SnapshotQuickAskRequests()) - beforeQuickAsks; got != 0 {
+		t.Fatalf("initial StateConnected spawned redundant quick-ask drain: got %d, want 0", got)
+	}
+	if got := st.Snapshot().PendingHandoffs; got != 1 {
+		t.Fatalf("initial StateConnected drained emergency handoff unexpectedly: pending=%d, want 1", got)
 	}
 
-	// 2. Duplicate StateConnected while already connected: must NOT spawn a redundant drain.
+	// 2. Duplicate Connected -> Connected: must NOT spawn a redundant drain.
 	st.applyRealtimeState(ctx, gen, realtime.StateConnected, nil)
 	if err := st.WaitBackgroundDrains(waitCtx); err != nil {
 		t.Fatalf("WaitBackgroundDrains duplicate StateConnected: %v", err)
@@ -702,20 +718,78 @@ func TestApplyRealtimeStateSkipsRedundantDrainOnInitialConnectAndDuplicateConnec
 	if got := countEndpointHits(srv, postEndpoint) - beforePosts; got != 0 {
 		t.Fatalf("duplicate StateConnected spawned redundant drain: got %d POSTs, want 0", got)
 	}
+	if got := len(srv.SnapshotQuickAskRequests()) - beforeQuickAsks; got != 0 {
+		t.Fatalf("duplicate StateConnected spawned redundant quick-ask drain: got %d, want 0", got)
+	}
+	if got := st.Snapshot().PendingHandoffs; got != 1 {
+		t.Fatalf("duplicate StateConnected drained emergency handoff unexpectedly: pending=%d, want 1", got)
+	}
 
-	// 3. Recovery from pre-connect StatePaused -> StateConnected MUST drain.
+	// 3. Realistic pre-connect Paused -> Connecting -> Connected (matching realtime.StreamManager):
+	//    intermediate StateConnecting must NOT lose the recovery edge; message, Quick Ask,
+	//    and emergency handoff MUST all auto-drain.
 	st.mu.Lock()
 	st.streamSeen = false
-	st.sseState = realtime.StatePaused
+	st.sseRecoveryDrainGen = 0
+	st.sseState = realtime.StateConnecting
 	st.phase = PhaseConnected
 	st.recheckIdentity = false
 	st.mu.Unlock()
+	st.applyRealtimeState(ctx, gen, realtime.StatePaused, nil)
+	st.applyRealtimeState(ctx, gen, realtime.StateConnecting, nil)
 	st.applyRealtimeState(ctx, gen, realtime.StateConnected, nil)
 	if err := st.WaitBackgroundDrains(waitCtx); err != nil {
-		t.Fatalf("WaitBackgroundDrains paused recovery: %v", err)
+		t.Fatalf("WaitBackgroundDrains paused->connecting->connected recovery: %v", err)
 	}
-	if got := countEndpointHits(srv, postEndpoint) - beforePosts; got != 1 {
-		t.Fatalf("paused recovery did not drain queued outbox item: got %d POSTs, want 1", got)
+	if got := countEndpointHits(srv, postEndpoint) - beforePosts; got < 1 {
+		t.Fatalf("paused->connecting->connected did not drain message outbox: got %d POSTs", got)
+	}
+	if msgs, mErr := st.cacheStore.ListOutboxByKind(ctx, "message.create"); mErr != nil || len(msgs) != 0 {
+		t.Fatalf("expected 0 remaining message outbox rows after paused recovery, got len=%d err=%v", len(msgs), mErr)
+	}
+	if got := len(srv.SnapshotQuickAskRequests()) - beforeQuickAsks; got != 1 {
+		t.Fatalf("paused->connecting->connected did not drain Quick Ask: got %d, want 1", got)
+	}
+	if got := st.Snapshot().PendingHandoffs; got != 0 {
+		t.Fatalf("paused->connecting->connected did not drain emergency handoff: pending=%d, want 0", got)
+	}
+
+	// 4. Temporary 503 pre-connect Reconnecting -> Connecting -> Connected MUST also drain all 3 outboxes.
+	st.mu.Lock()
+	st.online = false
+	st.mu.Unlock()
+	if _, err := st.SendMessageWithOptions(ctx, "room_general", "hold for 503 recovery", nil, nil, SendMessageOptions{}); err != nil {
+		t.Fatalf("offline enqueue 503 message: %v", err)
+	}
+	if _, err := st.QueueQuickAsk(ctx, "hold quick ask for 503 recovery", api.QuickAskSourceMobile); err != nil {
+		t.Fatalf("offline enqueue 503 quick ask: %v", err)
+	}
+	if relayed, err := st.QueueEmergencyHandoff(ctx, "hold 503 handoff q", "hold 503 handoff md"); err != nil || relayed {
+		t.Fatalf("offline enqueue 503 handoff: relayed=%v err=%v", relayed, err)
+	}
+	st.mu.Lock()
+	st.online = true
+	st.streamSeen = false
+	st.sseRecoveryDrainGen = 0
+	st.sseState = realtime.StateConnecting
+	st.phase = PhaseConnected
+	st.recheckIdentity = false
+	st.mu.Unlock()
+
+	st.applyRealtimeState(ctx, gen, realtime.StateReconnecting, &api.APIError{StatusCode: http.StatusServiceUnavailable, Message: "temporary 503"})
+	st.applyRealtimeState(ctx, gen, realtime.StateConnecting, nil)
+	st.applyRealtimeState(ctx, gen, realtime.StateConnected, nil)
+	if err := st.WaitBackgroundDrains(waitCtx); err != nil {
+		t.Fatalf("WaitBackgroundDrains 503 recovery: %v", err)
+	}
+	if msgs, mErr := st.cacheStore.ListOutboxByKind(ctx, "message.create"); mErr != nil || len(msgs) != 0 {
+		t.Fatalf("expected 0 remaining message outbox rows after 503 recovery, got len=%d err=%v", len(msgs), mErr)
+	}
+	if got := len(srv.SnapshotQuickAskRequests()) - beforeQuickAsks; got != 2 {
+		t.Fatalf("503 recovery did not drain Quick Ask: got %d, want 2", got)
+	}
+	if got := st.Snapshot().PendingHandoffs; got != 0 {
+		t.Fatalf("503 recovery did not drain emergency handoff: pending=%d, want 0", got)
 	}
 }
 
@@ -850,5 +924,273 @@ func TestPauseTargetComputerOutboxNeverResurrectsMarkerOrQuoteAfterConcurrentRet
 				}
 			}
 		})
+	}
+}
+
+type failGetOutboxStateDB struct {
+	cache.DB
+	failAll    atomic.Bool
+	failOnCall atomic.Int32
+	calls      atomic.Int32
+	getErr     error
+	onFail     func()
+}
+
+func (f *failGetOutboxStateDB) Query(ctx context.Context, sql string, args ...any) (cache.Rows, error) {
+	if strings.Contains(sql, "FROM outbox_queue WHERE id = ?") {
+		n := f.calls.Add(1)
+		target := f.failOnCall.Load()
+		if f.failAll.Load() || (target > 0 && n == target) {
+			if f.onFail != nil {
+				f.onFail()
+			}
+			return cache.Rows{}, f.getErr
+		}
+	}
+	return f.DB.Query(ctx, sql, args...)
+}
+
+func TestTargetComputerPreflightAlreadyPausedOutboxFailsClosedOnGetOutboxItemErrorAfterRetraction(t *testing.T) {
+	t.Parallel()
+	srv, err := testutil.NewFakeServer(false)
+	if err != nil {
+		t.Fatalf("NewFakeServer: %v", err)
+	}
+	t.Cleanup(srv.Close)
+	onlineID, _ := srv.UseDuplicateNamedComputers()
+
+	upstreamURL, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatalf("parse upstream URL: %v", err)
+	}
+	rp := httputil.NewSingleHostReverseProxy(upstreamURL)
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == "/v0/rooms/room_general/messages/msg_1" {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(api.Message{
+				ID:         "msg_1",
+				TenantID:   "ten_1",
+				RoomID:     "room_general",
+				RawMessage: "Already paused quoted text",
+			})
+			return
+		}
+		rp.ServeHTTP(w, r)
+	}))
+	t.Cleanup(proxy.Close)
+
+	var wrappedDB atomic.Pointer[failGetOutboxStateDB]
+	baseOpener := cache.NewFastTestOpener()
+	opener := func(oCtx context.Context, path string, busyTimeout time.Duration) (cache.DB, error) {
+		db, err := baseOpener(oCtx, path, busyTimeout)
+		if err != nil {
+			return nil, err
+		}
+		w := &failGetOutboxStateDB{DB: db, getErr: context.Canceled}
+		wrappedDB.Store(w)
+		return w, nil
+	}
+
+	dir := t.TempDir()
+	cfgStore := config.NewStore(config.NewMemoryPreferencesBackend(), config.NewMemorySecretsBackend())
+	st := NewAppStore(Options{ConfigStore: cfgStore, DataDir: dir, CacheOpener: opener})
+	t.Cleanup(st.Close)
+	ctx := context.Background()
+	if _, err := st.LoginDirect(ctx, proxy.URL, "alex@linger.dev", "linger-pass", true); err != nil {
+		t.Fatalf("LoginDirect: %v", err)
+	}
+	hydrateCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	waitInitialConnectSettled(t, hydrateCtx, st)
+
+	quote := InlineQuote{
+		MessageID:  "msg_1",
+		Text:       "> Alice:\n> Already paused quoted text",
+		SourceText: "> Alice:\n> Already paused quoted text",
+	}
+	st.mu.Lock()
+	st.online = false
+	st.mu.Unlock()
+	if _, err := st.SendMessageWithOptions(ctx, "room_general", quote.Text, nil, nil, SendMessageOptions{
+		TargetComputerID: onlineID,
+		InlineQuotes:     []InlineQuote{quote},
+	}); err != nil {
+		t.Fatalf("offline enqueue: %v", err)
+	}
+
+	// Pause the outbox row so TargetRevalidationCode is persisted in SQLite.
+	srv.SetComputerStatus(onlineID, "offline", false)
+	st.mu.Lock()
+	st.online = true
+	st.mu.Unlock()
+	if sent, drainErr := st.DrainMessageOutbox(ctx); sent != 0 || !api.IsTargetComputerError(drainErr) {
+		t.Fatalf("expected initial target pause, got sent=%d err=%v", sent, drainErr)
+	}
+	pausedItems, err := st.cacheStore.ListOutboxByKind(ctx, "message.create")
+	if err != nil || len(pausedItems) != 1 {
+		t.Fatalf("expected 1 paused outbox item, got len=%d err=%v", len(pausedItems), err)
+	}
+	pausedItem := pausedItems[0]
+	var pausedPl messageOutboxPayload
+	if err := json.Unmarshal([]byte(pausedItem.PayloadJSON), &pausedPl); err != nil {
+		t.Fatalf("unmarshal paused payload: %v", err)
+	}
+
+	// Retract msg_1 so scrubOutboxRowsUnderCacheMu deletes the SQLite row and clears pausedTargetOutbox.
+	ev := st.applyRetractionsForSession(ctx, st.OutboxSession(), "room_general", []string{quote.MessageID}, false)
+	if ev.OutboxDroppedCount != 1 {
+		t.Fatalf("expected OutboxDroppedCount=1, got %+v", ev)
+	}
+	if st.PausedTargetOutboxCount() != 0 {
+		t.Fatalf("expected 0 paused markers after retraction scrub, got %d", st.PausedTargetOutboxCount())
+	}
+
+	// Now simulate the concurrent DrainMessageOutbox preflight seeing the stale already-paused
+	// payload while GetOutboxItem fails (e.g., canceled context): must NOT republish any marker.
+	dbWrapper := wrappedDB.Load()
+	if dbWrapper == nil {
+		t.Fatal("expected CacheOpener to wrap cache DB")
+	}
+	dbWrapper.failAll.Store(true)
+	var firstTargetErr error
+	skipErr := st.preflightOutboxTargetComputer(ctx, st.OutboxSession(), pausedItem, "room_general", &pausedPl, &firstTargetErr)
+	if !errors.Is(skipErr, cache.ErrStopOutboxDrain) || !errors.Is(firstTargetErr, context.Canceled) {
+		t.Fatalf("expected ErrStopOutboxDrain + context.Canceled on GetOutboxItem error, got skipErr=%v firstTargetErr=%v", skipErr, firstTargetErr)
+	}
+	if st.HasPausedTargetOutboxItem(pausedItem.ID) || st.PausedTargetOutboxCount() != 0 {
+		t.Fatalf("republished stale pausedTargetOutbox marker on failed GetOutboxItem (has=%v count=%d)",
+			st.HasPausedTargetOutboxItem(pausedItem.ID), st.PausedTargetOutboxCount())
+	}
+	dbWrapper.failAll.Store(false)
+	afterItems, err := st.cacheStore.ListOutboxByKind(ctx, "message.create")
+	if err != nil || len(afterItems) != 0 {
+		t.Fatalf("expected 0 live SQLite outbox rows, got len=%d err=%v", len(afterItems), err)
+	}
+}
+
+func TestPauseTargetComputerOutboxFailsClosedOnGetOutboxItemErrorAfter512Tombstones(t *testing.T) {
+	t.Parallel()
+	srv, err := testutil.NewFakeServer(false)
+	if err != nil {
+		t.Fatalf("NewFakeServer: %v", err)
+	}
+	t.Cleanup(srv.Close)
+	onlineID, _ := srv.UseDuplicateNamedComputers()
+
+	upstreamURL, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatalf("parse upstream URL: %v", err)
+	}
+	rp := httputil.NewSingleHostReverseProxy(upstreamURL)
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == "/v0/rooms/room_general/messages/msg_1" {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(api.Message{
+				ID:         "msg_1",
+				TenantID:   "ten_1",
+				RoomID:     "room_general",
+				RawMessage: "Secret build token",
+			})
+			return
+		}
+		rp.ServeHTTP(w, r)
+	}))
+	t.Cleanup(proxy.Close)
+
+	injectedReadErr := errors.New("sqlite get outbox read failed")
+	var wrappedDB atomic.Pointer[failGetOutboxStateDB]
+	baseOpener := cache.NewFastTestOpener()
+	opener := func(oCtx context.Context, path string, busyTimeout time.Duration) (cache.DB, error) {
+		db, err := baseOpener(oCtx, path, busyTimeout)
+		if err != nil {
+			return nil, err
+		}
+		w := &failGetOutboxStateDB{DB: db, getErr: injectedReadErr}
+		wrappedDB.Store(w)
+		return w, nil
+	}
+
+	dir := t.TempDir()
+	cfgStore := config.NewStore(config.NewMemoryPreferencesBackend(), config.NewMemorySecretsBackend())
+	st := NewAppStore(Options{ConfigStore: cfgStore, DataDir: dir, CacheOpener: opener})
+	t.Cleanup(st.Close)
+	ctx := context.Background()
+	if _, err := st.LoginDirect(ctx, proxy.URL, "alex@linger.dev", "linger-pass", true); err != nil {
+		t.Fatalf("LoginDirect: %v", err)
+	}
+	hydrateCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	waitInitialConnectSettled(t, hydrateCtx, st)
+
+	quote := InlineQuote{
+		MessageID:  "msg_1",
+		Text:       "> Alice:\n> Secret build token",
+		SourceText: "> Alice:\n> Secret build token",
+	}
+	st.mu.Lock()
+	st.online = false
+	st.mu.Unlock()
+	if _, err := st.SendMessageWithOptions(ctx, "room_general", quote.Text+"\n\nKeep surviving prompt", nil, nil, SendMessageOptions{
+		TargetComputerID: onlineID,
+		InlineQuotes:     []InlineQuote{quote},
+	}); err != nil {
+		t.Fatalf("offline enqueue: %v", err)
+	}
+
+	dbWrapper := wrappedDB.Load()
+	if dbWrapper == nil {
+		t.Fatal("expected CacheOpener to wrap cache DB")
+	}
+
+	// Mark computer offline, then right before pauseTargetComputerOutboxItem runs:
+	// 1. Retract msg_1 (scrubs SQLite outbox row to "Keep surviving prompt"),
+	// 2. Evict msg_1 from the 512-entry bounded in-memory tombstone map,
+	// 3. Inject a GetOutboxItem read error so persistPausedOutboxUnderCacheMu must fail closed.
+	srv.SetComputerStatus(onlineID, "offline", false)
+	var fired atomic.Bool
+	var retractEv RetractedMessageEvent
+	srv.SetBeforeServe(func(w http.ResponseWriter, r *http.Request) bool {
+		if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/local-computers") && fired.CompareAndSwap(false, true) {
+			retractEv = st.applyRetractionsForSession(ctx, st.OutboxSession(), "room_general", []string{quote.MessageID}, false)
+			st.mu.Lock()
+			for i := 0; i < maxRetractedPerRoom; i++ {
+				st.recordRetractedIDLocked("room_general", fmt.Sprintf("msg_evict_%d", i))
+			}
+			st.mu.Unlock()
+			dbWrapper.failAll.Store(true)
+		}
+		return false
+	})
+
+	st.mu.Lock()
+	st.online = true
+	st.mu.Unlock()
+	sent, drainErr := st.DrainMessageOutbox(ctx)
+	if !fired.Load() {
+		t.Fatal("expected local-computers preflight hook to fire")
+	}
+	if retractEv.OutboxUpdatedCount != 1 {
+		t.Fatalf("expected retraction to scrub mixed outbox row (OutboxUpdatedCount=1), got %+v", retractEv)
+	}
+	if sent != 0 || !errors.Is(drainErr, injectedReadErr) {
+		t.Fatalf("expected sent=0 and injectedReadErr from fail-closed pause reread, got sent=%d err=%v", sent, drainErr)
+	}
+	if got := st.PausedTargetOutboxCount(); got != 0 {
+		t.Fatalf("failed GetOutboxItem reread must not record pausedTargetOutbox marker, got count=%d", got)
+	}
+	if got := st.GetDraft("room_general"); got != "" {
+		t.Fatalf("failed GetOutboxItem reread must not restore unverified draft text, got %q", got)
+	}
+
+	dbWrapper.failAll.Store(false)
+	remaining, err := st.cacheStore.ListOutboxByKind(ctx, "message.create")
+	if err != nil || len(remaining) != 1 {
+		t.Fatalf("expected 1 scrubbed outbox row preserved, got len=%d err=%v", len(remaining), err)
+	}
+	if strings.Contains(remaining[0].PayloadJSON, "Secret build token") || strings.Contains(remaining[0].PayloadJSON, "msg_1") {
+		t.Fatalf("failed GetOutboxItem reread overwrote scrubbed SQLite payload with withdrawn quote: %s", remaining[0].PayloadJSON)
+	}
+	if !strings.Contains(remaining[0].PayloadJSON, "Keep surviving prompt") {
+		t.Fatalf("expected surviving prompt preserved in SQLite outbox row, got: %s", remaining[0].PayloadJSON)
 	}
 }

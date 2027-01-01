@@ -206,6 +206,7 @@ type AppStore struct {
 	pendingRoutines             routineRooms
 	routineSession              *routineSession
 	streamSeen                  bool
+	sseRecoveryDrainGen         uint64
 	uiPending                   []func()
 	activeTab                   int
 	phase                       ConnectionPhase
@@ -1562,7 +1563,7 @@ func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPai
 	prevCache := s.cacheStore
 	s.cacheStore = nil
 	s.pendingRoutines = nil
-	s.streamSeen = false
+	s.streamSeen, s.sseRecoveryDrainGen = false, 0
 	s.refreshRunning = false
 	s.refreshPending = false
 	s.phase = PhaseConnecting
@@ -1971,8 +1972,7 @@ func (s *AppStore) recordRefreshedConnection(ctx context.Context, gen uint64, pr
 // disconnectLocked consumes the lock and closes detached resources outside it.
 func (s *AppStore) disconnectLocked() {
 	s.connGen++
-	s.observedAccountID = ""
-	s.observedIdentitySeq = 0
+	s.observedAccountID, s.observedIdentitySeq, s.sseRecoveryDrainGen = "", 0, 0
 	orgCancels := s.resetRoomOrgSyncLocked()
 	s.identityHostID = ""
 	connectCancel := s.connectCancel
@@ -2289,8 +2289,7 @@ func (s *AppStore) startRealtime(client *api.Client, gen uint64) {
 		mgr.SetRoomCursor(id, s.roomBodies.applied[id])
 	}
 	online := s.online
-	s.stream = mgr
-	s.streamCancel = cancel
+	s.stream, s.streamCancel, s.sseRecoveryDrainGen = mgr, cancel, 0
 	s.suspendSeq++
 	s.mu.Unlock()
 	if prevCancel != nil {
@@ -2313,20 +2312,21 @@ func (s *AppStore) applyRealtimeState(ctx context.Context, gen uint64, st realti
 		s.mu.Unlock()
 		return false
 	}
-	prevSSE := s.sseState
-	prevPhase := s.phase
-	prevOffline := s.offlineViewingCache
-	prevErr := s.transientError
+	prevSSE, prevPhase, prevOffline, prevErr := s.sseState, s.phase, s.offlineViewingCache, s.transientError
 	s.sseState = st
 	if s.online && prevSSE == realtime.StateConnected && !s.recheckIdentity && (st == realtime.StateReconnecting || st == realtime.StatePaused || st == realtime.StateDisconnected) {
 		s.pauseWorkspaceLocked()
+	}
+	if st == realtime.StatePaused || st == realtime.StateReconnecting || st == realtime.StateDisconnected {
+		s.sseRecoveryDrainGen = gen + 1
 	}
 	needHydrate, needDrain := false, false
 	switch st {
 	case realtime.StateConnected:
 		// Catch up once per reconnect; skip redundant drains on initial connect or duplicate StateConnected.
 		needHydrate = s.recheckIdentity || s.phase != PhaseConnected || (s.streamSeen && prevSSE != realtime.StateConnected)
-		needDrain = !needHydrate && (prevSSE == realtime.StatePaused || prevSSE == realtime.StateReconnecting || prevSSE == realtime.StateDisconnected)
+		needDrain = !needHydrate && (s.sseRecoveryDrainGen == gen+1 || prevSSE == realtime.StatePaused || prevSSE == realtime.StateReconnecting || prevSSE == realtime.StateDisconnected)
+		s.sseRecoveryDrainGen = 0
 		s.streamSeen = true
 		s.phase = PhaseConnected
 		s.offlineViewingCache = false
@@ -2337,25 +2337,24 @@ func (s *AppStore) applyRealtimeState(ctx context.Context, gen uint64, st realti
 			s.transientError = i18n.Tf("state.toast.reconnecting_stream", map[string]any{"err": api.PresentError(err)})
 		}
 	case realtime.StateExpired:
+		s.sseRecoveryDrainGen = 0
 		s.invalidateRefreshLocked()
 		s.expireWorkspaceLocked()
 		s.transientError = i18n.T("state.toast.session_expired")
 	}
 	changed := s.sseState != prevSSE || s.phase != prevPhase || s.offlineViewingCache != prevOffline || s.transientError != prevErr
-	if st == realtime.StateConnected && (needHydrate || needDrain) {
+	if needHydrate || needDrain {
 		s.beginBackgroundDrainLocked()
 	}
 	s.mu.Unlock()
-	if st == realtime.StateConnected {
-		if needHydrate {
-			s.scheduleCoalescedRefresh(ctx, gen)
-			s.endBackgroundDrain()
-		} else if needDrain {
-			s.bgWG.Go(func() {
-				defer s.endBackgroundDrain()
-				s.drainOutboxes(ctx)
-			})
-		}
+	if needHydrate {
+		s.scheduleCoalescedRefresh(ctx, gen)
+		s.endBackgroundDrain()
+	} else if needDrain {
+		s.bgWG.Go(func() {
+			defer s.endBackgroundDrain()
+			s.drainOutboxes(ctx)
+		})
 	}
 	if changed {
 		s.notify()
