@@ -123,6 +123,26 @@
     "wardrobe": "为所有分身选择同一造型",
     "nextApproval": "下一项待审批",
     "loadingModels": "正在加载角色 · {loaded}/{total}",
-    "moreAgents": "另有 {count} 位"
+    "moreAgents": "另有 {count} 位",
+    "characterMode": "角色风格",
+    "modeBots": "办公角色",
+    "modeMinis": "音乐小人",
+    "modeBotsFull": "办公角色",
+    "modeMinisFull": "音乐小人（81）",
+    "gallery81": "81 图鉴",
+    "gallery81Label": "打开 81 款音乐小人图鉴",
+    "tabMinis": "音乐小人（81）",
+    "tabOutfits": "办公角色",
+    "figureSearch": "按名称或编号搜索 81 款角色",
+    "clearSearch": "清除搜索",
+    "figureFamilies": "角色系列",
+    "familyAll": "全部",
+    "familyBand": "乐器",
+    "familyBeat": "节拍",
+    "familyNote": "音符",
+    "figureNoMatches": "没有找到匹配的角色",
+    "figureReset": "恢复默认",
+    "figureBotsHint": "已即时更新桌面摆件",
+    "switchToMinis": "切换小人模式"
   }
 }

@@ -11,10 +11,11 @@ import type {
 import type { useRoomActivity } from "../rooms/use-room-activity";
 import {
   agentAvatarAppearance,
+  figureKey,
   resolveAgentAvatarKey,
 } from "../rooms/members/agent-avatar";
 import { uniform } from "./wardrobe";
-import type { Clothes } from "./preferences";
+import type { Clothes, FigureOverrides } from "./preferences";
 import type { Signal, Room, Input, Person } from "./plan";
 
 interface Source {
@@ -29,6 +30,7 @@ interface Source {
   >;
   inbox: TeamHubNeedsYouInbox;
   clothes: Clothes;
+  figures?: FigureOverrides;
   simple: boolean;
   home: string;
   fallback: string;
@@ -124,17 +126,25 @@ export function adapt(src: Source): Input {
   ) {
     if (!id || people.has(id) || removed.has(id)) return;
     const lead = id === src.lead;
-    const avatarKey = resolveAgentAvatarKey({
-      actorId: id,
-      name,
-      avatarKey: rosterKey,
-      storedKey: snapshotKeys.get(id),
-    });
+    const overrideFigure =
+      src.figures && Object.hasOwn(src.figures, id)
+        ? src.figures[id]
+        : undefined;
+    const avatarKey = overrideFigure
+      ? figureKey(overrideFigure)
+      : resolveAgentAvatarKey({
+          actorId: id,
+          name,
+          avatarKey: rosterKey,
+          storedKey: snapshotKeys.get(id),
+        });
     const appearance = agentAvatarAppearance(avatarKey);
     people.set(id, {
       id,
       avatarKey,
-      figure: appearance.kind === "figure" ? appearance.figure : undefined,
+      figure:
+        overrideFigure ??
+        (appearance.kind === "figure" ? appearance.figure : undefined),
       name: safeTitle(name || "", src.fallback, src.simple),
       engine,
       direct: lead ? src.leadRoom : direct,

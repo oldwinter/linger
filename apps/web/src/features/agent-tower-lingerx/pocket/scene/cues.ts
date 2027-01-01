@@ -195,6 +195,7 @@ export class DeskCues {
       if (person?.group.visible) {
         const nod = 0.32 * Math.sin(Math.PI * u) ** 2;
         person.body?.pivot.getObjectByName("Head")?.rotateX(nod);
+        if (person.figurePivot) person.figurePivot.rotation.x += nod;
         person.fallback.rotation.x = nod;
         this.fallbacks.add(person.fallback);
       }
