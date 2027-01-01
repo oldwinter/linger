@@ -156,11 +156,7 @@ func verifyConfinedGitControlFiles(
 	if resolvedRoot == "" {
 		return "", nil, false
 	}
-	effectiveDir := workDir
-	for _, cDir := range inv.globalCDirs {
-		effectiveDir = filepath.Join(effectiveDir, cDir)
-	}
-	resolvedEff, err := resolveDirectoryInsideRoot(resolvedRoot, effectiveDir)
+	resolvedEff, err := resolveConfinedGitEffectiveDir(resolvedRoot, workDir, inv.globalCDirs)
 	if err != nil {
 		return "", nil, false
 	}
@@ -181,11 +177,13 @@ func verifyConfinedGitControlFiles(
 		return verifyConfinedGitAncestorControlDirs(topLevel, filepath.ToSlash(rel), checkedDirs)
 	}
 	auditOperandPath := func(raw string) bool {
-		trimmed := strings.TrimSpace(raw)
-		if trimmed == "" {
+		if raw == "" {
 			return true
 		}
-		slashed := strings.ReplaceAll(trimmed, `\`, "/")
+		if raw != strings.TrimSpace(raw) {
+			return false
+		}
+		slashed := strings.ReplaceAll(raw, `\`, "/")
 		if strings.HasPrefix(slashed, "/") || strings.ContainsRune(slashed, '\x00') {
 			return true
 		}
@@ -685,14 +683,16 @@ func resolveConfinedGitOutsideSymlinkOperandSHAs(
 	requireRev bool,
 	checkedCands map[string]struct{},
 ) (shas []string, ok, timedOut, canceled bool) {
-	trimmed := strings.TrimSpace(arg)
-	if trimmed == "" || strings.HasPrefix(trimmed, "-") || strings.ContainsRune(trimmed, '\x00') || hasGitUnsafeOutsideSymlinkRevSyntax(trimmed) {
+	if arg == "" || arg != strings.TrimSpace(arg) || strings.HasPrefix(arg, "-") || strings.ContainsRune(arg, '\x00') || hasGitUnsafeOutsideSymlinkRevSyntax(arg) {
 		return nil, false, false, false
 	}
-	checkedCands[trimmed] = struct{}{}
-	if rev, _, isIndexStage, isRevPath := splitGitRevPathSpec(trimmed); isRevPath {
+	checkedCands[arg] = struct{}{}
+	if rev, _, isIndexStage, isRevPath := splitGitRevPathSpec(arg); isRevPath {
 		if isIndexStage {
 			return nil, true, false, false
+		}
+		if rev == "" || rev != strings.TrimSpace(rev) {
+			return nil, false, false, false
 		}
 		sha, valid, _, to, canc := resolveGitSingleCommitSHA(runCtx, parentCtx, execPath, topLevel, env, rev)
 		if to || canc {
@@ -701,19 +701,18 @@ func resolveConfinedGitOutsideSymlinkOperandSHAs(
 		if !valid {
 			return nil, false, false, false
 		}
-		checkedCands[strings.TrimSpace(rev)] = struct{}{}
+		checkedCands[rev] = struct{}{}
 		return []string{sha}, true, false, false
 	}
-	if left, right, isRange := splitGitDotRange(trimmed); isRange {
+	if left, right, isRange := splitGitDotRange(arg); isRange {
 		if left == "" && right == "" {
 			return nil, false, false, false
 		}
 		for _, side := range []string{left, right} {
-			side = strings.TrimSpace(side)
 			if side == "" {
 				continue
 			}
-			if strings.HasPrefix(side, "-") || strings.HasPrefix(side, "^") || strings.HasPrefix(side, ".") || strings.Contains(side, "..") || hasUnbracketedGitColon(side) {
+			if side != strings.TrimSpace(side) || strings.HasPrefix(side, "-") || strings.HasPrefix(side, "^") || strings.HasPrefix(side, ".") || strings.Contains(side, "..") || hasUnbracketedGitColon(side) {
 				return nil, false, false, false
 			}
 			sha, valid, _, to, canc := resolveGitSingleCommitSHA(runCtx, parentCtx, execPath, topLevel, env, side)
@@ -728,9 +727,9 @@ func resolveConfinedGitOutsideSymlinkOperandSHAs(
 		}
 		return shas, true, false, false
 	}
-	if strings.HasPrefix(trimmed, "^") {
-		inner := trimmed[1:]
-		if inner == "" || strings.HasPrefix(inner, "^") || strings.HasPrefix(inner, "-") {
+	if strings.HasPrefix(arg, "^") {
+		inner := arg[1:]
+		if inner == "" || inner != strings.TrimSpace(inner) || strings.HasPrefix(inner, "^") || strings.HasPrefix(inner, "-") {
 			return nil, false, false, false
 		}
 		sha, valid, _, to, canc := resolveGitSingleCommitSHA(runCtx, parentCtx, execPath, topLevel, env, inner)
@@ -744,7 +743,7 @@ func resolveConfinedGitOutsideSymlinkOperandSHAs(
 		return []string{sha}, true, false, false
 	}
 
-	oids, probeOK, to, canc := runGitRevsOnlyProbe(runCtx, parentCtx, execPath, topLevel, env, trimmed)
+	oids, probeOK, to, canc := runGitRevsOnlyProbe(runCtx, parentCtx, execPath, topLevel, env, arg)
 	if to || canc {
 		return nil, false, to, canc
 	}
@@ -752,7 +751,7 @@ func resolveConfinedGitOutsideSymlinkOperandSHAs(
 		return nil, false, false, false
 	}
 	if len(oids) == 0 {
-		if requireRev || isGitRevLikeOperand(trimmed) {
+		if requireRev || isGitRevLikeOperand(arg) {
 			return nil, false, false, false
 		}
 		return nil, true, false, false

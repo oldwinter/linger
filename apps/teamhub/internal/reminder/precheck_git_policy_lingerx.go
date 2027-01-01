@@ -324,9 +324,9 @@ func isBannedReadOnlyGitFlag(subcommand, arg string) bool {
 			return true
 		}
 	case "shortlog":
-		if hasBundledShortFlag(arg, 'O', "SGILCMUln") ||
-			hasBundledShortFlag(arg, 'g', "SGILCMBUlnO") ||
-			hasBundledShortFlag(arg, '-', "SGILCMBUlnOw") {
+		if hasBundledShortFlag(arg, 'O', "SGILCMUl") ||
+			hasBundledShortFlag(arg, 'g', "SGILCMBUlO") ||
+			hasBundledShortFlag(arg, '-', "SGILCMBUlOw") {
 			return true
 		}
 	case "blame":
@@ -369,11 +369,10 @@ func hasBundledShortFlag(arg string, target byte, valueTakingFlags string) bool 
 }
 
 func isUnsafeGitPathOperand(arg string) bool {
-	trimmed := strings.TrimSpace(arg)
-	if trimmed == "" || strings.ContainsRune(trimmed, '\x00') {
+	if arg == "" || arg != strings.TrimSpace(arg) || strings.ContainsRune(arg, '\x00') {
 		return true
 	}
-	normalized := strings.ReplaceAll(trimmed, "\\", "/")
+	normalized := strings.ReplaceAll(arg, "\\", "/")
 	if strings.HasPrefix(normalized, "/") || strings.HasPrefix(normalized, "~") || strings.HasPrefix(normalized, "-") {
 		return true
 	}
