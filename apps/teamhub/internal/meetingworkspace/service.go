@@ -68,6 +68,8 @@ var (
 	ErrTemplateSlugConflict = errors.New("summary template slug already exists")
 	// ErrMeetingNotEligible reports a capture that is not finalized or not eligible for regeneration.
 	ErrMeetingNotEligible = errors.New("meeting summary cannot be regenerated for this recording")
+	// ErrMeetingArchived reports an operation rejected because the meeting is hidden or archived.
+	ErrMeetingArchived = errors.New("meeting is archived or hidden")
 )
 
 // RoomMessagePublisher publishes a formatted meeting summary into an authorized Room.
@@ -76,13 +78,15 @@ type RoomMessagePublisher func(ctx context.Context, accountID, roomID, markdown 
 // SummaryLoader loads the AI-generated summary markdown for one capture when available.
 type SummaryLoader func(ctx context.Context, tenantID, ownerActorID, captureSessionID string) (title string, summaryMarkdown string, err error)
 
-// Service implements all Anarlog Wave 1 meeting workspace operations.
+// Service implements Anarlog Wave 1 & Wave 2 meeting workspace and lifecycle operations.
 type Service struct {
 	pool              *pgxpool.Pool
 	queries           *store.Queries
 	logger            *slog.Logger
 	publishToRoom     RoomMessagePublisher
 	loadMemorySummary SummaryLoader
+	audioObjectExists AudioObjectChecker
+	confirmLockHook   func(stage string)
 	beginTx           func(ctx context.Context, fn func(pgx.Tx) error) error
 }
 
@@ -103,6 +107,7 @@ type Config struct {
 	Logger            *slog.Logger
 	PublishToRoom     RoomMessagePublisher
 	LoadMemorySummary SummaryLoader
+	AudioObjectExists AudioObjectChecker
 }
 
 // New constructs a meetingworkspace Service backed by PostgreSQL.
@@ -121,6 +126,7 @@ func New(cfg Config) *Service {
 		logger:            logger,
 		publishToRoom:     cfg.PublishToRoom,
 		loadMemorySummary: cfg.LoadMemorySummary,
+		audioObjectExists: cfg.AudioObjectExists,
 	}
 }
 
@@ -168,21 +174,23 @@ type TranscriptWorkspace struct {
 
 // WorkspacePreferences holds per-owner meeting workspace settings.
 type WorkspacePreferences struct {
-	AutoSummarizeMeetings  bool
-	DefaultTemplateID      string
-	DefaultLengthMode      LengthMode
-	AutoFormatInstructions string
-	AutoFormatVariables    []string
-	FavoriteTemplateIDs    []string
-	SelfSpeakerProfile     *SelfSpeakerProfile
-	UpdatedAt              *time.Time
+	AutoSummarizeMeetings    bool
+	AutoPrepareMeetingBriefs bool
+	DefaultTemplateID        string
+	DefaultLengthMode        LengthMode
+	AutoFormatInstructions   string
+	AutoFormatVariables      []string
+	FavoriteTemplateIDs      []string
+	SelfSpeakerProfile       *SelfSpeakerProfile
+	UpdatedAt                *time.Time
 }
 
-// SeriesTemplateDefault maps a recurring calendar series to a default template.
+// SeriesTemplateDefault maps a recurring calendar series to a default template and optional folder.
 type SeriesTemplateDefault struct {
 	CalendarSeriesID string
 	TemplateID       string
 	LengthMode       LengthMode
+	DefaultFolderID  string
 	UpdatedAt        time.Time
 }
 
@@ -824,14 +832,15 @@ func (s *Service) GetPreferences(ctx context.Context, tenantID, ownerActorID str
 
 // UpdatePreferencesInput carries partial updates for WorkspacePreferences.
 type UpdatePreferencesInput struct {
-	AutoSummarizeMeetings *bool
-	DefaultTemplateID     *string
-	DefaultLengthMode     *string
-	AutoFormatSet         bool
-	AutoFormatInstruction string
-	AutoFormatVariables   []string
-	SelfSpeakerProfileSet bool
-	SelfSpeakerProfile    *SelfSpeakerProfile
+	AutoSummarizeMeetings    *bool
+	AutoPrepareMeetingBriefs *bool `json:",omitempty"`
+	DefaultTemplateID        *string
+	DefaultLengthMode        *string
+	AutoFormatSet            bool
+	AutoFormatInstruction    string
+	AutoFormatVariables      []string
+	SelfSpeakerProfileSet    bool
+	SelfSpeakerProfile       *SelfSpeakerProfile
 }
 
 // UpdatePreferences validates and persists owner meeting workspace preferences.
@@ -862,6 +871,9 @@ func (s *Service) updatePreferencesTx(ctx context.Context, q *store.Queries, ten
 	}
 	if input.AutoSummarizeMeetings != nil {
 		current.AutoSummarizeMeetings = *input.AutoSummarizeMeetings
+	}
+	if input.AutoPrepareMeetingBriefs != nil {
+		current.AutoPrepareMeetingBriefs = *input.AutoPrepareMeetingBriefs
 	}
 	if input.DefaultTemplateID != nil {
 		tplID := strings.TrimSpace(*input.DefaultTemplateID)
@@ -964,6 +976,7 @@ func (s *Service) ListTemplates(ctx context.Context, tenantID, ownerActorID stri
 			CalendarSeriesID: row.CalendarSeriesID,
 			TemplateID:       row.TemplateID,
 			LengthMode:       LengthMode(row.LengthMode),
+			DefaultFolderID:  row.DefaultFolderID.String,
 			UpdatedAt:        row.UpdatedAt.Time.UTC(),
 		})
 	}
@@ -1287,15 +1300,23 @@ func (s *Service) SetTemplateFavorite(ctx context.Context, tenantID, ownerActorI
 	})
 }
 
-// PutSeriesDefault persists the default template and length mode for a recurring calendar series.
-func (s *Service) PutSeriesDefault(ctx context.Context, tenantID, ownerActorID, seriesID, templateID, lengthMode string) (SeriesTemplateDefault, error) {
+// PutSeriesDefault persists the default template, length mode, and optional
+// default folder for a recurring calendar series.
+func (s *Service) PutSeriesDefault(ctx context.Context, tenantID, ownerActorID, seriesID, templateID, lengthMode string, defaultFolderID ...string) (SeriesTemplateDefault, error) {
 	seriesID = strings.TrimSpace(seriesID)
 	templateID = strings.TrimSpace(templateID)
+	folderID := ""
+	if len(defaultFolderID) > 0 {
+		folderID = strings.TrimSpace(defaultFolderID[0])
+	}
 	if seriesID == "" || utf8.RuneCountInString(seriesID) > MaxCalendarSeriesIDRunes || templateID == "" || utf8.RuneCountInString(templateID) > 128 {
 		return SeriesTemplateDefault{}, fmt.Errorf("%w: invalid calendar_series_id or template_id", ErrInvalidInput)
 	}
+	if folderID != "" && !openAPIIDPattern.MatchString(folderID) {
+		return SeriesTemplateDefault{}, fmt.Errorf("%w: invalid default_folder_id", ErrInvalidInput)
+	}
 	if !s.canBeginTx() {
-		return s.putSeriesDefaultTx(ctx, s.queries, false, tenantID, ownerActorID, seriesID, templateID, lengthMode)
+		return s.putSeriesDefaultTx(ctx, s.queries, false, tenantID, ownerActorID, seriesID, templateID, lengthMode, folderID)
 	}
 	var saved SeriesTemplateDefault
 	if err := s.runTx(ctx, func(tx pgx.Tx) error {
@@ -1304,7 +1325,7 @@ func (s *Service) PutSeriesDefault(ctx context.Context, tenantID, ownerActorID, 
 			return err
 		}
 		var txErr error
-		saved, txErr = s.putSeriesDefaultTx(ctx, q, true, tenantID, ownerActorID, seriesID, templateID, lengthMode)
+		saved, txErr = s.putSeriesDefaultTx(ctx, q, true, tenantID, ownerActorID, seriesID, templateID, lengthMode, folderID)
 		return txErr
 	}); err != nil {
 		return SeriesTemplateDefault{}, err
@@ -1364,6 +1385,8 @@ func (s *Service) ResolveQuickNotesContext(ctx context.Context, tenantID, ownerA
 	if err != nil {
 		return SummaryGenerationContext{}, err
 	}
+	capture, authErr := s.authorizeCapture(ctx, tenantID, ownerActorID, captureID)
+
 	templateID := prefs.DefaultTemplateID
 	lengthMode := prefs.DefaultLengthMode
 	cfgRow, cfgErr := s.queries.GetMeetingSummaryConfig(ctx, store.GetMeetingSummaryConfigParams{
@@ -1371,29 +1394,38 @@ func (s *Service) ResolveQuickNotesContext(ctx context.Context, tenantID, ownerA
 		OwnerActorID:     ownerActorID,
 		CaptureSessionID: captureID,
 	})
-	if cfgErr == nil {
-		if cfgRow.CalendarSeriesID.Valid && strings.TrimSpace(cfgRow.CalendarSeriesID.String) != "" {
-			if seriesRow, sErr := s.queries.GetMeetingSeriesTemplateDefault(ctx, store.GetMeetingSeriesTemplateDefaultParams{
-				TenantID:         tenantID,
-				OwnerActorID:     ownerActorID,
-				CalendarSeriesID: strings.TrimSpace(cfgRow.CalendarSeriesID.String),
-			}); sErr == nil {
-				if seriesRow.TemplateID != "" {
-					templateID = seriesRow.TemplateID
-				}
-				if ValidLengthMode(seriesRow.LengthMode) {
-					lengthMode = LengthMode(seriesRow.LengthMode)
-				}
+	if cfgErr != nil && !errors.Is(cfgErr, pgx.ErrNoRows) {
+		return SummaryGenerationContext{}, cfgErr
+	}
+
+	effectiveSeriesID := ""
+	if cfgErr == nil && cfgRow.CalendarSeriesID.Valid {
+		effectiveSeriesID = strings.TrimSpace(cfgRow.CalendarSeriesID.String)
+	}
+	if effectiveSeriesID == "" && authErr == nil && capture.CalendarSeriesID.Valid {
+		effectiveSeriesID = strings.TrimSpace(capture.CalendarSeriesID.String)
+	}
+	if effectiveSeriesID != "" {
+		if seriesRow, sErr := s.queries.GetMeetingSeriesTemplateDefault(ctx, store.GetMeetingSeriesTemplateDefaultParams{
+			TenantID:         tenantID,
+			OwnerActorID:     ownerActorID,
+			CalendarSeriesID: effectiveSeriesID,
+		}); sErr == nil {
+			if seriesRow.TemplateID != "" {
+				templateID = seriesRow.TemplateID
+			}
+			if ValidLengthMode(seriesRow.LengthMode) {
+				lengthMode = LengthMode(seriesRow.LengthMode)
 			}
 		}
+	}
+	if cfgErr == nil {
 		if cfgRow.TemplateID.Valid && strings.TrimSpace(cfgRow.TemplateID.String) != "" {
 			templateID = strings.TrimSpace(cfgRow.TemplateID.String)
 		}
 		if cfgRow.LengthMode.Valid && ValidLengthMode(cfgRow.LengthMode.String) {
 			lengthMode = LengthMode(cfgRow.LengthMode.String)
 		}
-	} else if !errors.Is(cfgErr, pgx.ErrNoRows) {
-		return SummaryGenerationContext{}, cfgErr
 	}
 
 	tpl, err := s.resolveTemplateTx(ctx, s.queries, tenantID, ownerActorID, templateID, prefs.FavoriteTemplateIDs)
@@ -1414,7 +1446,7 @@ func (s *Service) ResolveQuickNotesContext(ctx context.Context, tenantID, ownerA
 	meetingTitle := ""
 	durationLabel := ""
 	var attendees []string
-	if capture, authErr := s.authorizeCapture(ctx, tenantID, ownerActorID, captureID); authErr == nil {
+	if authErr == nil {
 		if qnTitle, _ := quickNotesFallbackSummary(capture.QuickNotes); qnTitle != "" {
 			meetingTitle = qnTitle
 		} else if rn := strings.TrimSpace(capture.RoomName); rn != "" {
@@ -1766,11 +1798,12 @@ func (s *Service) readPreferencesTx(ctx context.Context, q *store.Queries, tenan
 	})
 	if errors.Is(err, pgx.ErrNoRows) {
 		return WorkspacePreferences{
-			AutoSummarizeMeetings: true,
-			DefaultTemplateID:     "auto",
-			DefaultLengthMode:     LengthModeStandard,
-			AutoFormatVariables:   []string{},
-			FavoriteTemplateIDs:   []string{},
+			AutoSummarizeMeetings:    true,
+			AutoPrepareMeetingBriefs: true,
+			DefaultTemplateID:        "auto",
+			DefaultLengthMode:        LengthModeStandard,
+			AutoFormatVariables:      []string{},
+			FavoriteTemplateIDs:      []string{},
 		}, nil
 	}
 	if err != nil {
@@ -1798,6 +1831,7 @@ func (s *Service) savePreferencesTx(ctx context.Context, q *store.Queries, tenan
 		TenantID:                    tenantID,
 		OwnerActorID:                ownerActorID,
 		AutoSummarizeMeetings:       prefs.AutoSummarizeMeetings,
+		AutoPrepareMeetingBriefs:    prefs.AutoPrepareMeetingBriefs,
 		DefaultTemplateID:           prefs.DefaultTemplateID,
 		DefaultLengthMode:           string(prefs.DefaultLengthMode),
 		AutoFormatInstructions:      prefs.AutoFormatInstructions,
@@ -1856,12 +1890,13 @@ func preferencesFromRow(row store.MeetingWorkspacePreference) WorkspacePreferenc
 	var favs []string
 	_ = json.Unmarshal(row.FavoriteTemplateIds, &favs)
 	prefs := WorkspacePreferences{
-		AutoSummarizeMeetings:  row.AutoSummarizeMeetings,
-		DefaultTemplateID:      row.DefaultTemplateID,
-		DefaultLengthMode:      LengthMode(row.DefaultLengthMode),
-		AutoFormatInstructions: row.AutoFormatInstructions,
-		AutoFormatVariables:    normalizeStringSlice(vars),
-		FavoriteTemplateIDs:    normalizeStringSlice(favs),
+		AutoSummarizeMeetings:    row.AutoSummarizeMeetings,
+		AutoPrepareMeetingBriefs: row.AutoPrepareMeetingBriefs,
+		DefaultTemplateID:        row.DefaultTemplateID,
+		DefaultLengthMode:        LengthMode(row.DefaultLengthMode),
+		AutoFormatInstructions:   row.AutoFormatInstructions,
+		AutoFormatVariables:      normalizeStringSlice(vars),
+		FavoriteTemplateIDs:      normalizeStringSlice(favs),
 	}
 	if row.SelfSpeakerDisplayName.Valid || row.SelfSpeakerDefaultSpeakerID.Valid || row.SelfSpeakerWikiContactID.Valid {
 		prefs.SelfSpeakerProfile = &SelfSpeakerProfile{
@@ -1923,56 +1958,6 @@ func templateFromRow(row store.MeetingSummaryTemplate) (Template, error) {
 		tpl.UpdatedAt = &ts
 	}
 	return tpl, nil
-}
-
-func quickNotesFallbackSummary(raw []byte) (title string, summary string) {
-	if len(raw) == 0 {
-		return "", ""
-	}
-	var notes struct {
-		Title    string `json:"title"`
-		Sections []struct {
-			Heading string   `json:"heading"`
-			Bullets []string `json:"bullets"`
-		} `json:"sections"`
-	}
-	if err := json.Unmarshal(raw, &notes); err != nil {
-		return "", ""
-	}
-	var out strings.Builder
-	for _, sec := range notes.Sections {
-		if strings.TrimSpace(sec.Heading) == "" || len(sec.Bullets) == 0 {
-			continue
-		}
-		if out.Len() > 0 {
-			out.WriteString("\n\n")
-		}
-		out.WriteString("## ")
-		out.WriteString(strings.TrimSpace(sec.Heading))
-		out.WriteString("\n")
-		for _, b := range sec.Bullets {
-			if trimmed := strings.TrimSpace(b); trimmed != "" {
-				out.WriteString("- ")
-				out.WriteString(trimmed)
-				out.WriteString("\n")
-			}
-		}
-	}
-	return strings.TrimSpace(notes.Title), strings.TrimSpace(out.String())
-}
-
-func formatDurationLabel(durationMS int64) string {
-	if durationMS <= 0 {
-		return ""
-	}
-	totalSeconds := durationMS / 1000
-	hours := totalSeconds / 3600
-	minutes := (totalSeconds % 3600) / 60
-	seconds := totalSeconds % 60
-	if hours > 0 {
-		return fmt.Sprintf("%dh %02dm %02ds", hours, minutes, seconds)
-	}
-	return fmt.Sprintf("%dm %02ds", minutes, seconds)
 }
 
 func optionalText(v string) pgtype.Text {

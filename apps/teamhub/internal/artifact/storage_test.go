@@ -604,3 +604,70 @@ func TestLocalStoreDeleteHandlesGlobMetacharactersInRootWithoutTouchingSiblings(
 		t.Fatal("DeleteDetachedWithTimeout accepted nil store")
 	}
 }
+
+func TestLocalStoreExistsUsesMetadataWithoutReadingObjectBytes(t *testing.T) {
+	root := t.TempDir()
+	store, err := NewLocalStore(root, 4<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var checker ExistenceObjectStore = store
+
+	// Missing object returns (false, nil).
+	missingKey := "object_0123456789abcdef0123456789abcdef"
+	exists, err := checker.Exists(t.Context(), missingKey)
+	if err != nil || exists {
+		t.Fatalf("Exists(missing) = (%v, %v), want (false, nil)", exists, err)
+	}
+
+	// Invalid key returns ErrInvalidObjectKey.
+	if _, err := checker.Exists(t.Context(), "../escape"); !errors.Is(err, ErrInvalidObjectKey) {
+		t.Fatalf("Exists(invalid) err = %v, want ErrInvalidObjectKey", err)
+	}
+
+	// Directory at object path returns ErrInvalidObjectKey.
+	dirKey := "object_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	if err := os.Mkdir(filepath.Join(root, dirKey), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := checker.Exists(t.Context(), dirKey); !errors.Is(err, ErrInvalidObjectKey) {
+		t.Fatalf("Exists(dir) err = %v, want ErrInvalidObjectKey", err)
+	}
+
+	// Regular object returns (true, nil); chmod 0000 proves Exists never opens
+	// or reads file body bytes (unlike Head which must read and SHA-256 hash).
+	payload := bytes.Repeat([]byte("A"), 256<<10)
+	obj, err := store.Put(t.Context(), bytes.NewReader(payload))
+	if err != nil {
+		t.Fatal(err)
+	}
+	objPath := filepath.Join(root, obj.Key)
+	if os.Geteuid() != 0 {
+		if err := os.Chmod(objPath, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(objPath, 0o600) })
+		if _, headErr := store.Head(t.Context(), obj.Key); headErr == nil {
+			t.Fatal("Head succeeded on chmod 0000 object; expected open permission error")
+		}
+	}
+	exists, err = checker.Exists(t.Context(), obj.Key)
+	if err != nil || !exists {
+		t.Fatalf("Exists(present regular file) = (%v, %v), want (true, nil)", exists, err)
+	}
+
+	// Symlink at object path is rejected without following.
+	symKey := "object_cccccccccccccccccccccccccccccccc"
+	if err := os.Symlink(objPath, filepath.Join(root, symKey)); err == nil {
+		if _, err := checker.Exists(t.Context(), symKey); !errors.Is(err, ErrInvalidObjectKey) {
+			t.Fatalf("Exists(symlink) err = %v, want ErrInvalidObjectKey", err)
+		}
+	}
+
+	// Canceled context propagates error verbatim.
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := checker.Exists(canceled, obj.Key); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Exists(canceled) err = %v, want context.Canceled", err)
+	}
+}

@@ -3,7 +3,8 @@ SELECT account_id, tenant_id, speech_provider, local_computer_id, local_model_id
        language, silence_timeout_seconds, use_gpu, keep_loaded_seconds, updated_at,
        tts_show_read_button, tts_auto_read_reply, tts_engine, tts_model_id,
        tts_voice, tts_speed, tts_volume, tts_coexist_policy,
-       custom_vocabulary, spoken_languages, summary_output_language
+       custom_vocabulary, spoken_languages, summary_output_language,
+       audio_retention_policy
 FROM voice_settings
 WHERE account_id = sqlc.arg(account_id)::text
   AND tenant_id = sqlc.arg(tenant_id)::text;
@@ -62,7 +63,8 @@ RETURNING account_id, tenant_id, speech_provider, local_computer_id, local_model
           language, silence_timeout_seconds, use_gpu, keep_loaded_seconds, updated_at,
           tts_show_read_button, tts_auto_read_reply, tts_engine, tts_model_id,
           tts_voice, tts_speed, tts_volume, tts_coexist_policy,
-          custom_vocabulary, spoken_languages, summary_output_language;
+          custom_vocabulary, spoken_languages, summary_output_language,
+          audio_retention_policy;
 
 -- name: ListOwnedLocalSpeechComputers :many
 SELECT computer.computer_id, computer.display_name, computer.status, computer.last_seen_at,

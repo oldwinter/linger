@@ -67,6 +67,12 @@ type RangeObjectStore interface {
 	OpenRange(ctx context.Context, key string, offset, length int64) (io.ReadCloser, error)
 }
 
+// ExistenceObjectStore checks whether an immutable object currently exists via
+// cheap metadata inspection without opening, reading, or hashing file bytes.
+type ExistenceObjectStore interface {
+	Exists(ctx context.Context, key string) (bool, error)
+}
+
 const detachedDeleteTimeout = 30 * time.Second
 
 // DeleteDetached performs compensating object cleanup after the database has
@@ -97,7 +103,10 @@ type LocalStore struct {
 	maxBytes int64
 }
 
-var _ ObjectStore = (*LocalStore)(nil)
+var (
+	_ ObjectStore          = (*LocalStore)(nil)
+	_ ExistenceObjectStore = (*LocalStore)(nil)
+)
 
 // NewLocalStore creates a local object store and ensures the root directory exists.
 func NewLocalStore(root string, maxBytes int64) (*LocalStore, error) {
@@ -294,6 +303,31 @@ func (s *LocalStore) replayPutIfAbsent(
 		return Object{}, false, ErrObjectConflict
 	}
 	return existing, true, nil
+}
+
+// Exists reports whether key currently refers to a regular immutable object
+// using os.Lstat metadata only (zero file reads, zero SHA-256 hashing).
+// Genuine absence returns (false, nil); non-regular entries return
+// ErrInvalidObjectKey; operational filesystem errors are propagated verbatim.
+func (s *LocalStore) Exists(ctx context.Context, key string) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	path, err := s.objectPath(key)
+	if err != nil {
+		return false, err
+	}
+	info, err := os.Lstat(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	if !info.Mode().IsRegular() {
+		return false, ErrInvalidObjectKey
+	}
+	return true, nil
 }
 
 // Head returns immutable object evidence. The local adapter computes SHA-256

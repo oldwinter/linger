@@ -32842,9 +32842,74 @@ type MeetingSelfSpeakerProfile struct {
 	WikiContactId    *string `json:"wiki_contact_id,omitempty"`
 }
 
+// MeetingSeriesHistoryItem defines model for MeetingSeriesHistoryItem.
+type MeetingSeriesHistoryItem struct {
+	// AudioDeletedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	AudioDeletedAt        *Timestamp `json:"audio_deleted_at,omitempty"`
+	AudioDeletionAttempts int        `json:"audio_deletion_attempts"`
+
+	// AudioDeletionFailedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	AudioDeletionFailedAt  *Timestamp `json:"audio_deletion_failed_at,omitempty"`
+	AudioDeletionLastError *string    `json:"audio_deletion_last_error,omitempty"`
+	CalendarSeriesId       string     `json:"calendar_series_id"`
+	CaptureSegmentCount    int        `json:"capture_segment_count"`
+
+	// CreatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	CreatedAt        Timestamp `json:"created_at"`
+	DurationMs       int64     `json:"duration_ms"`
+	HasAudioRetained bool      `json:"has_audio_retained"`
+
+	// LastRetranscribedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	LastRetranscribedAt *Timestamp `json:"last_retranscribed_at,omitempty"`
+
+	// MeetingId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	MeetingId         Id  `json:"meeting_id"`
+	RetranscribeCount int `json:"retranscribe_count"`
+
+	// RoomId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	RoomId           Id      `json:"room_id"`
+	RoomName         string  `json:"room_name"`
+	Status           string  `json:"status"`
+	SummaryAvailable bool    `json:"summary_available"`
+	SummaryExcerpt   *string `json:"summary_excerpt,omitempty"`
+	Title            string  `json:"title"`
+
+	// UpdatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	UpdatedAt Timestamp `json:"updated_at"`
+}
+
+// MeetingSeriesHistoryResponse defines model for MeetingSeriesHistoryResponse.
+type MeetingSeriesHistoryResponse struct {
+	CalendarSeriesId string                        `json:"calendar_series_id"`
+	Items            []MeetingSeriesHistoryItem    `json:"items"`
+	NextCursor       *string                       `json:"next_cursor,omitempty"`
+	SeriesDefaults   *MeetingSeriesTemplateDefault `json:"series_defaults,omitempty"`
+}
+
+// MeetingSeriesLinkResult defines model for MeetingSeriesLinkResult.
+type MeetingSeriesLinkResult struct {
+	CalendarSeriesId string `json:"calendar_series_id"`
+
+	// MeetingId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	MeetingId Id `json:"meeting_id"`
+
+	// SeriesDefaultFolderId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	SeriesDefaultFolderId *Id `json:"series_default_folder_id,omitempty"`
+
+	// SeriesDefaultLengthMode Output detail density for generated meeting summaries and quick notes.
+	SeriesDefaultLengthMode *MeetingSummaryLengthMode `json:"series_default_length_mode,omitempty"`
+	SeriesDefaultTemplateId *string                   `json:"series_default_template_id,omitempty"`
+
+	// UpdatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	UpdatedAt Timestamp `json:"updated_at"`
+}
+
 // MeetingSeriesTemplateDefault defines model for MeetingSeriesTemplateDefault.
 type MeetingSeriesTemplateDefault struct {
 	CalendarSeriesId string `json:"calendar_series_id"`
+
+	// DefaultFolderId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	DefaultFolderId *Id `json:"default_folder_id,omitempty"`
 
 	// LengthMode Output detail density for generated meeting summaries and quick notes.
 	LengthMode MeetingSummaryLengthMode `json:"length_mode"`
@@ -33028,7 +33093,10 @@ type MeetingTranscriptWorkspace struct {
 type MeetingWorkspacePreferences struct {
 	AllowedTemplateVariables []string                    `json:"allowed_template_variables"`
 	AutoFormatPreference     MeetingAutoFormatPreference `json:"auto_format_preference"`
-	AutoSummarizeMeetings    bool                        `json:"auto_summarize_meetings"`
+
+	// AutoPrepareMeetingBriefs Whether scheduled pre-meeting brief preparation is enabled (defaults to true).
+	AutoPrepareMeetingBriefs *bool `json:"auto_prepare_meeting_briefs,omitempty"`
+	AutoSummarizeMeetings    bool  `json:"auto_summarize_meetings"`
 
 	// DefaultLengthMode Output detail density for generated meeting summaries and quick notes.
 	DefaultLengthMode  MeetingSummaryLengthMode   `json:"default_length_mode"`
@@ -36494,6 +36562,9 @@ type PublishTeamBotRequest struct {
 
 // PutMeetingSeriesTemplateDefaultRequest defines model for PutMeetingSeriesTemplateDefaultRequest.
 type PutMeetingSeriesTemplateDefaultRequest struct {
+	// DefaultFolderId Optional owner Library folder ID inherited by meetings in this recurring series.
+	DefaultFolderId *string `json:"default_folder_id,omitempty"`
+
 	// LengthMode Output detail density for generated meeting summaries and quick notes.
 	LengthMode *MeetingSummaryLengthMode `json:"length_mode,omitempty"`
 	TemplateId string                    `json:"template_id"`
@@ -38594,6 +38665,12 @@ type SetExternalConnectionDefaultWritePolicyRequest struct {
 
 	// DefaultWritePolicy Controls whether non-destructive workspace writes on this delegated connection ask on a card, run automatically, or always prompt.
 	DefaultWritePolicy ExternalConnectionWritePolicy `json:"default_write_policy"`
+}
+
+// SetMeetingSeriesRequest defines model for SetMeetingSeriesRequest.
+type SetMeetingSeriesRequest struct {
+	// CalendarSeriesId Recurring calendar series identifier to associate with this meeting; null or empty string clears the association.
+	CalendarSeriesId *string `json:"calendar_series_id,omitempty"`
 }
 
 // SetMeetingSummaryTemplateFavoriteRequest defines model for SetMeetingSummaryTemplateFavoriteRequest.
@@ -40999,8 +41076,11 @@ type UpdateMeetingSummaryTemplateRequest struct {
 
 // UpdateMeetingWorkspacePreferencesRequest defines model for UpdateMeetingWorkspacePreferencesRequest.
 type UpdateMeetingWorkspacePreferencesRequest struct {
-	AutoFormatPreference  *MeetingAutoFormatPreference `json:"auto_format_preference,omitempty"`
-	AutoSummarizeMeetings *bool                        `json:"auto_summarize_meetings,omitempty"`
+	AutoFormatPreference *MeetingAutoFormatPreference `json:"auto_format_preference,omitempty"`
+
+	// AutoPrepareMeetingBriefs Toggle scheduled automatic pre-meeting brief generation (defaults to true).
+	AutoPrepareMeetingBriefs *bool `json:"auto_prepare_meeting_briefs,omitempty"`
+	AutoSummarizeMeetings    *bool `json:"auto_summarize_meetings,omitempty"`
 
 	// DefaultLengthMode Output detail density for generated meeting summaries and quick notes.
 	DefaultLengthMode  *MeetingSummaryLengthMode  `json:"default_length_mode,omitempty"`
@@ -44461,6 +44541,12 @@ type DeleteMySharedDocumentFolderParams struct {
 // DeleteMySharedDocumentFolderParamsMode defines parameters for DeleteMySharedDocumentFolder.
 type DeleteMySharedDocumentFolderParamsMode string
 
+// GetMeetingSeriesHistoryParams defines parameters for GetMeetingSeriesHistory.
+type GetMeetingSeriesHistoryParams struct {
+	Cursor *string `form:"cursor,omitempty" json:"cursor,omitempty"`
+	Limit  *int    `form:"limit,omitempty" json:"limit,omitempty"`
+}
+
 // ListPersonalMemoryEntriesParams defines parameters for ListPersonalMemoryEntries.
 type ListPersonalMemoryEntriesParams struct {
 	Cursor *Cursor          `form:"cursor,omitempty" json:"cursor,omitempty"`
@@ -45738,6 +45824,9 @@ type UpdateMySharedDocumentFolderJSONRequestBody = DocumentPlacementUpdateReques
 
 // MoveMySharedDocumentJSONRequestBody defines body for MoveMySharedDocument for application/json ContentType.
 type MoveMySharedDocumentJSONRequestBody = SharedDocumentMoveRequest
+
+// SetMeetingSeriesJSONRequestBody defines body for SetMeetingSeries for application/json ContentType.
+type SetMeetingSeriesJSONRequestBody = SetMeetingSeriesRequest
 
 // ForgetTenantMemoryJSONRequestBody defines body for ForgetTenantMemory for application/json ContentType.
 type ForgetTenantMemoryJSONRequestBody = ForgetMemoryRequest

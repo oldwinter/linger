@@ -419,6 +419,8 @@ func (a *App) publicRoutes() []contractRoute {
 		route(http.MethodPut, "/v0/tenants/:tenantId/me/meetings/templates/:templateId/favorite", nil, session, a.setMeetingSummaryTemplateFavorite),
 		route(http.MethodPut, "/v0/tenants/:tenantId/me/meetings/series-defaults/:calendarSeriesId", nil, session, a.putMeetingSeriesTemplateDefault),
 		route(http.MethodDelete, "/v0/tenants/:tenantId/me/meetings/series-defaults/:calendarSeriesId", nil, session, a.deleteMeetingSeriesTemplateDefault),
+		route(http.MethodGet, "/v0/tenants/:tenantId/meetings/series/:seriesId", httpapi.GetMeetingSeriesHistoryParams{}, session, a.getMeetingSeriesHistory),
+		route(http.MethodPut, "/v0/tenants/:tenantId/meetings/:meetingId/series", nil, a.rejectJSONNUL(1<<20), session, a.setMeetingSeries),
 		route(http.MethodDelete, "/v0/tenants/:tenantId/me/meetings/:captureSessionId", nil, session, a.hideMeeting),
 		route(http.MethodGet, "/v0/tenants/:tenantId/me/meetings/:captureSessionId/memo", nil, session, a.getMeetingMemo),
 		route(http.MethodPut, "/v0/tenants/:tenantId/me/meetings/:captureSessionId/memo", nil, a.rejectJSONNUL(1<<20), session, a.putMeetingMemo),

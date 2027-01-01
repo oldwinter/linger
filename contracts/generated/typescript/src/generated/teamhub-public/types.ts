@@ -7987,6 +7987,46 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v0/tenants/{tenantId}/meetings/series/{seriesId}": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        seriesId: string;
+      };
+      cookie?: never;
+    };
+    /** List past meetings in a recurring calendar series ordered reverse-chronologically with inherited defaults. */
+    get: operations["getMeetingSeriesHistory"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/meetings/{meetingId}/series": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        meetingId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    /** Associate or clear calendar_series_id on a meeting and return inherited series defaults. */
+    put: operations["setMeetingSeries"];
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v0/tenants/{tenantId}/me/meetings/{captureSessionId}": {
     parameters: {
       query?: never;
@@ -26859,6 +26899,8 @@ export interface components {
     };
     MeetingWorkspacePreferences: {
       auto_summarize_meetings: boolean;
+      /** @description Whether scheduled pre-meeting brief preparation is enabled (defaults to true). */
+      auto_prepare_meeting_briefs?: boolean;
       default_template_id: string;
       default_length_mode: components["schemas"]["MeetingSummaryLengthMode"];
       auto_format_preference: components["schemas"]["MeetingAutoFormatPreference"];
@@ -26868,6 +26910,8 @@ export interface components {
     };
     UpdateMeetingWorkspacePreferencesRequest: {
       auto_summarize_meetings?: boolean;
+      /** @description Toggle scheduled automatic pre-meeting brief generation (defaults to true). */
+      auto_prepare_meeting_briefs?: boolean;
       default_template_id?: string;
       default_length_mode?: components["schemas"]["MeetingSummaryLengthMode"];
       auto_format_preference?: components["schemas"]["MeetingAutoFormatPreference"];
@@ -26901,6 +26945,7 @@ export interface components {
       calendar_series_id: string;
       template_id: string;
       length_mode: components["schemas"]["MeetingSummaryLengthMode"];
+      default_folder_id?: components["schemas"]["Id"];
       updated_at: components["schemas"]["Timestamp"];
     };
     MeetingSummaryTemplateListResponse: {
@@ -26937,6 +26982,48 @@ export interface components {
     PutMeetingSeriesTemplateDefaultRequest: {
       template_id: string;
       length_mode?: components["schemas"]["MeetingSummaryLengthMode"];
+      /** @description Optional owner Library folder ID inherited by meetings in this recurring series. */
+      default_folder_id?: string | null;
+    };
+    MeetingSeriesHistoryItem: {
+      meeting_id: components["schemas"]["Id"];
+      room_id: components["schemas"]["Id"];
+      room_name: string;
+      status: string;
+      calendar_series_id: string;
+      title: string;
+      summary_available: boolean;
+      summary_excerpt?: string;
+      /** Format: int64 */
+      duration_ms: number;
+      has_audio_retained: boolean;
+      audio_deleted_at?: components["schemas"]["Timestamp"];
+      audio_deletion_last_error?: string;
+      audio_deletion_failed_at?: components["schemas"]["Timestamp"];
+      audio_deletion_attempts: number;
+      capture_segment_count: number;
+      retranscribe_count: number;
+      last_retranscribed_at?: components["schemas"]["Timestamp"];
+      created_at: components["schemas"]["Timestamp"];
+      updated_at: components["schemas"]["Timestamp"];
+    };
+    MeetingSeriesHistoryResponse: {
+      calendar_series_id: string;
+      items: components["schemas"]["MeetingSeriesHistoryItem"][];
+      next_cursor?: string;
+      series_defaults?: components["schemas"]["MeetingSeriesTemplateDefault"];
+    };
+    SetMeetingSeriesRequest: {
+      /** @description Recurring calendar series identifier to associate with this meeting; null or empty string clears the association. */
+      calendar_series_id?: string | null;
+    };
+    MeetingSeriesLinkResult: {
+      meeting_id: components["schemas"]["Id"];
+      calendar_series_id: string;
+      series_default_template_id?: string;
+      series_default_length_mode?: components["schemas"]["MeetingSummaryLengthMode"];
+      series_default_folder_id?: components["schemas"]["Id"];
+      updated_at: components["schemas"]["Timestamp"];
     };
     MeetingMemo: {
       capture_session_id: components["schemas"]["Id"];
@@ -48366,6 +48453,66 @@ export interface operations {
       400: components["responses"]["BadRequest"];
       401: components["responses"]["Unauthenticated"];
       404: components["responses"]["NotFound"];
+    };
+  };
+  getMeetingSeriesHistory: {
+    parameters: {
+      query?: {
+        cursor?: string;
+        limit?: number;
+      };
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        seriesId: string;
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Reverse-chronological series meeting history and inherited series defaults. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["MeetingSeriesHistoryResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  setMeetingSeries: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        meetingId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["SetMeetingSeriesRequest"];
+      };
+    };
+    responses: {
+      /** @description Updated series linkage and inherited defaults. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["MeetingSeriesLinkResult"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
     };
   };
   hideMeeting: {
