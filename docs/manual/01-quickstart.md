@@ -34,7 +34,7 @@
 | **Windows (x64)** | `LingerX-<version>-windows-x64-setup.exe` / `LingerX-<version>-windows-x64-portable.zip`  | 个人安装版无需管理员权限；便携版解压即用。关闭主窗口默认退到托盘，彻底退出请右键托盘 **Quit LingerX** |
 | **Linux (x64)**   | `LingerX-<version>-linux-x64.tar.gz`                                                      | 解压即用（需 glibc 2.35+）                                                                            |
 
-- **一行命令快速安装与官方下载页（`https://lingerx.oldwinter.top`）**：除直接前往 GitHub Releases 手动下载外，也可访问 Cloudflare 托管的官方下载页（自动识别操作系统与架构，支持中英文及浅色/深色切换，由边缘节点在返回下载清单前强制执行 **Ed25519 签名验证与 `SHA256SUMS.txt` 交叉校验**，且直接 302 指向 GitHub 发行包不经代理中转），或直接运行一行命令安装（校验 SHA-256 与压缩包路径穿越后原子替换，完整保留 `~/.lingerx` / `%USERPROFILE%\.lingerx` 用户数据）：
+- **一行命令快速安装与官方下载页（`https://lingerx.oldwinter.top`）**：除直接前往 GitHub Releases 手动下载外，也可访问 Cloudflare 托管的官方主页与下载页（融合电影级多场景视觉展示与交互式房间体验预览，自动识别操作系统与架构，支持中英文及浅色/深色切换，由边缘节点在返回下载清单前强制执行 **Ed25519 签名验证与 `SHA256SUMS.txt` 交叉校验**，且直接 302 指向 GitHub 发行包不经代理中转），或直接运行一行命令安装（校验 SHA-256 与压缩包路径穿越后原子替换，完整保留 `~/.lingerx` / `%USERPROFILE%\.lingerx` 用户数据）：
 
 ```bash
 # macOS (Apple Silicon / Rosetta 2) & Linux (x86_64，零 sudo)
@@ -65,9 +65,9 @@ Android 版 LingerX（应用包名 `dev.oldwinter.lingerx.mobile`）在每个 Re
 
 安装后打开 App，既可免连电脑直接离线使用，也可在 15 秒内配对电脑端：
 
-1. **免连电脑先试手机本机离线对话**：在连接页可直接点击 **先在手机本机离线对话**（或在已配对后的会话列表顶部 / **More › 本机端侧模型** 进入），在端侧模型中心按需从 **ModelScope / HF-Mirror / Hugging Face** 三源容灾下载 `.litertlm`（LiteRT-LM）或 `.gguf`（LingerFast `linger-infer v0.3.0`，按需一键安装独立签名 Split APK `infer_pack_base_arm64`，高通骁龙机型可额外安装 `infer_pack_hexagon_arm64` 启用 Hexagon HTP 加速，Android 10+/API 29）端侧模型，或导入手机本地模型文件，断网与电脑休眠时也能纯本地零出网对话，并与已配对电脑完全共存（详见 [05 · Android 原生端侧模型与手机 Pi 助手](./05-terminal-and-power-features.md#android-原生端侧模型与手机-pi-助手)）。
+1. **免连电脑先试手机本机离线对话**：在连接页可直接点击 **先在手机本机离线对话**（或在已配对后的会话列表顶部 / **More › 本机端侧模型** 进入），在端侧模型中心按需从 **ModelScope / HF-Mirror / Hugging Face** 三源容灾下载 `.litertlm`（LiteRT-LM）或 `.gguf`（LingerFast `linger-infer v0.3.0`，加载前会先校验已就绪的独立签名 Split APK `infer_pack_base_arm64` 并同步对齐硬件就绪徽章，高通骁龙机型可额外安装 `infer_pack_hexagon_arm64` 启用 Hexagon HTP 加速，Android 10+/API 29）端侧模型，或导入手机本地模型文件，断网与电脑休眠时也能纯本地零出网对话，并与已配对电脑完全共存（详见 [05 · Android 原生端侧模型与手机 Pi 助手](./05-terminal-and-power-features.md#android-原生端侧模型与手机-pi-助手)）。
 2. **局域网自动发现与 3 秒破冰提示**：连接页会自动通过 mDNS 发现同局域网内的电脑；若超过 3 秒仍未发现附近电脑，会温和浮现破冰卡片，提示在电脑端按 `⌘K` 搜索「配对手机」或点击菜单栏托盘中的 **Pair Phone…** 出示二维码，同时提供 **手机本机离线对话**、**先体验离线演示** 与调用系统分享面板的 **分享桌面端安装指引**。
-3. **统一单二维码扫码配对、四层透明路由与双模式主界面**：扫描桌面端出示的单个配对二维码（或输入 6 位 PIN 码 / 粘贴 `lingerx://pair?d=...` 链接，现已完成 Web / Android / iOS 三端 100 用例配对 URI/QR 严格一致校验），App 会按 **LAN 直连 → Tailscale 直连 → 虚拟局域网直连（EasyTier / ZeroTier / WireGuard 等）→ 端到端加密 Relay** 顺序自动择优连接，并在顶部实时展示当前路由与延迟角标（断网离线时展示与 iOS 对齐的离线工作区横幅，桌面端 **Settings › Phones** 也会清晰区分中继自动重试与飞行模式暂停状态）。配对后主界面以 **Bot、待你处理请求与会话**为核心聚合呈现，支持与桌面端对齐的 **日常模式（Everyday Mode）/ 工程模式（Engineering Mode）** 零重启切换、在 **More › 今日简报** 查看 Personal Pulse v2 今日重点，并按已验证的工作区严格隔离离线缓存与附件（详见 [05 · Android 伴侣 App 与配对](./05-terminal-and-power-features.md#android-伴侣-app-与配对)）。
+3. **统一单二维码扫码配对、四层透明路由与双模式主界面**：扫描桌面端出示的单个配对二维码（或输入 6 位 PIN 码 / 粘贴 `lingerx://pair?d=...` 链接，现已完成 Web / Android / iOS 三端 100 用例配对 URI/QR 严格一致校验），App 会按 **LAN 直连 → Tailscale 直连 → 虚拟局域网直连（EasyTier / ZeroTier / WireGuard 等）→ 端到端加密 Relay** 顺序自动择优连接，并在顶部实时展示当前路由与延迟角标（断网离线时展示与 iOS 对齐的离线工作区横幅，桌面端 **Settings › Phones** 也会清晰区分中继自动重试与飞行模式暂停状态）。配对后主界面以 **Bot、待你处理请求与会话**为核心聚合呈现，支持与桌面端对齐的 **日常模式（Everyday Mode）/ 工程模式（Engineering Mode）** 零重启切换、在 **More › 今日简报** 查看 Personal Pulse v2 今日重点，并支持**房间附件断点续传下载、后台进度通知与跨电脑来源透明标识**（即使当前执行电脑离线，已同步附件仍可随时下载与打开，离线缓存按已验证工作区严格隔离，详见 [05 · Android 伴侣 App 与配对](./05-terminal-and-power-features.md#android-伴侣-app-与配对)）。
 4. **配对后按需通知授权（Android 13+）**：完成真实主机配对后，系统会弹出轻量卡片询问是否开启通知权限（**开启待办与完成通知**，仅推送审批与任务结果；点击 **稍后** 后可随时在 **More › 设置 › 推送通知** 开启）。
 5. **空房间 3 张移动端首聊起步卡**：首次进入空对话时，直接提供 **语音速记一件事**（复用 QuickTalk 语音速记或预填输入框）、**看看电脑上正在跑什么**（一键查询电脑端运行任务与待办）与 **随便问个问题** 三张一键起步卡；若已连接的电脑尚无可用模型，顶部会给出明确提示引导前往电脑端启用本地模型或已登录工具。
 
