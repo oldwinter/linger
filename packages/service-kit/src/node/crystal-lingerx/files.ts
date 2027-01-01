@@ -73,11 +73,13 @@ function atomic(file: string, text: string) {
     rmSync(tmp, { force: true });
   }
 }
-// Fixed on-disk byte budgets per scope to keep local ledgers bounded.
+// Fixed on-disk row and byte budgets per scope to keep local ledgers bounded.
+export const MAX_TERMS_ROWS = 5_000;
 export const MAX_TERMS_BYTES = 4 * 1024 * 1024;
 export const MAX_MATERIALS_BYTES = 8 * 1024 * 1024;
 
 export interface CrystalStoreLimits {
+  readonly maxTermsRows?: number;
   readonly maxTermsBytes?: number;
   readonly maxMaterialsBytes?: number;
 }
@@ -215,9 +217,221 @@ function compact(file: string, values: unknown[]) {
   atomic(file, values.map((v) => JSON.stringify(v) + "\n").join(""));
 }
 
-function clampByteBudget(override: number | undefined, ceiling: number) {
+function clampBudget(override: number | undefined, ceiling: number, floor = 1) {
   if (override === undefined || !Number.isFinite(override)) return ceiling;
-  return Math.max(1, Math.min(ceiling, Math.trunc(override)));
+  return Math.max(floor, Math.min(ceiling, Math.trunc(override)));
+}
+
+function compareText(a: string, b: string) {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+function jsonBytes(value: unknown) {
+  return Buffer.byteLength(JSON.stringify(value), "utf8");
+}
+
+function fitTermToBudget(term: Term, maxBytes: number): Term | undefined {
+  // Reserve 2 bytes for the enclosing JSON array brackets `[]`.
+  const maxItemBytes = maxBytes - 2;
+  if (maxItemBytes <= 0) return undefined;
+  if (jsonBytes(term) <= maxItemBytes) return term;
+  const occurrences = Array.isArray(term.occurrences) ? term.occurrences : [];
+  const bare: Term = { ...term, occurrences: [] };
+  if (jsonBytes(bare) > maxItemBytes) return undefined;
+  if (!occurrences.length) return bare;
+  let lo = 0;
+  let hi = occurrences.length;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    const candidate: Term = { ...term, occurrences: occurrences.slice(-mid) };
+    if (jsonBytes(candidate) <= maxItemBytes) lo = mid;
+    else hi = mid - 1;
+  }
+  return { ...term, occurrences: lo ? occurrences.slice(-lo) : [] };
+}
+
+function termArrayBytes(entries: { bytes: number }[]) {
+  if (!entries.length) return 2;
+  let total = 1;
+  for (const entry of entries) total += entry.bytes + 1;
+  return total;
+}
+
+export interface ReducedTerms {
+  kept: Term[];
+  evictedCrystalIds: Set<string>;
+}
+
+// Deterministically reduce terms to satisfy both `maxRows` and `maxBytes`.
+// Eviction order:
+// 1. Standalone rows that cannot fit within `maxBytes` even with empty occurrences
+//    (oversized occurrence histories are trimmed to their newest fitting suffix first).
+// 2. Coldest non-nucleus rows (latent 1-hit < latent repeated < contour).
+// 3. Coldest nucleus rows not backed by a protected active (non-dormant) crystal.
+// 4. Trimming oldest occurrences from remaining active nuclei (byte pressure).
+// 5. Coldest remaining active nucleus rows deterministically until <= budget.
+export function reduceTerms(
+  terms: readonly Term[],
+  crystals: readonly Crystal[],
+  maxRows: number,
+  maxBytes: number,
+  unprotectedNames?: ReadonlySet<string>,
+): ReducedTerms {
+  const rowCap = Math.max(1, Math.trunc(maxRows));
+  const byteCap = Math.max(2, Math.trunc(maxBytes));
+  const activeCrystalIds = new Set(
+    crystals.filter((c) => !c.dormant).map((c) => c.id),
+  );
+  const crystalUpdatedAt = new Map(crystals.map((c) => [c.id, c.updatedAt]));
+
+  interface Entry {
+    term: Term;
+    bytes: number;
+    bucket: 0 | 1 | 2;
+    evicted: boolean;
+  }
+
+  const evictedCrystalIds = new Set<string>();
+  const entries: Entry[] = [];
+  for (const raw of terms) {
+    const fitted = fitTermToBudget(raw, byteCap);
+    if (!fitted) {
+      if (raw.stage === "nucleus" && raw.crystalId)
+        evictedCrystalIds.add(raw.crystalId);
+      continue;
+    }
+    const isProtected =
+      fitted.stage === "nucleus" &&
+      Boolean(fitted.crystalId && activeCrystalIds.has(fitted.crystalId)) &&
+      !unprotectedNames?.has(fitted.name);
+    const bucket: 0 | 1 | 2 =
+      fitted.stage !== "nucleus" ? 0 : isProtected ? 2 : 1;
+    entries.push({
+      term: fitted,
+      bytes: jsonBytes(fitted),
+      bucket,
+      evicted: false,
+    });
+  }
+
+  const rankOf = (t: Term) =>
+    t.stage === "contour" ? 2 : Number(t.occurrences.length > 1);
+  const firstSeen = (t: Term) => t.occurrences[0]?.at ?? 0;
+  const lastSeen = (t: Term) => t.occurrences.at(-1)?.at ?? 0;
+  const lastActivity = (t: Term) =>
+    Math.max(
+      lastSeen(t),
+      t.crystalId ? (crystalUpdatedAt.get(t.crystalId) ?? 0) : 0,
+    );
+
+  const nonNucleus = entries
+    .filter((e) => e.bucket === 0)
+    .sort(
+      (a, b) =>
+        rankOf(a.term) - rankOf(b.term) ||
+        lastSeen(a.term) - lastSeen(b.term) ||
+        firstSeen(a.term) - firstSeen(b.term) ||
+        compareText(a.term.name, b.term.name),
+    );
+  const evictableNucleus = entries
+    .filter((e) => e.bucket === 1)
+    .sort(
+      (a, b) =>
+        lastActivity(a.term) - lastActivity(b.term) ||
+        firstSeen(a.term) - firstSeen(b.term) ||
+        compareText(a.term.name, b.term.name),
+    );
+  const protectedNucleus = entries
+    .filter((e) => e.bucket === 2)
+    .sort(
+      (a, b) =>
+        lastActivity(a.term) - lastActivity(b.term) ||
+        firstSeen(a.term) - firstSeen(b.term) ||
+        compareText(a.term.name, b.term.name),
+    );
+
+  let remainingCount = entries.length;
+  let totalBytes = termArrayBytes(entries);
+  const evict = (entry: Entry) => {
+    if (entry.evicted) return;
+    entry.evicted = true;
+    remainingCount--;
+    totalBytes = remainingCount === 0 ? 2 : totalBytes - (entry.bytes + 1);
+    if (entry.term.stage === "nucleus" && entry.term.crystalId)
+      evictedCrystalIds.add(entry.term.crystalId);
+  };
+
+  let nonIdx = 0;
+  let nucIdx = 0;
+  let proIdx = 0;
+  while (remainingCount > rowCap && nonIdx < nonNucleus.length)
+    evict(nonNucleus[nonIdx++]!);
+  while (remainingCount > rowCap && nucIdx < evictableNucleus.length)
+    evict(evictableNucleus[nucIdx++]!);
+  while (remainingCount > rowCap && proIdx < protectedNucleus.length)
+    evict(protectedNucleus[proIdx++]!);
+
+  while (totalBytes > byteCap && nonIdx < nonNucleus.length)
+    evict(nonNucleus[nonIdx++]!);
+  while (totalBytes > byteCap && nucIdx < evictableNucleus.length)
+    evict(evictableNucleus[nucIdx++]!);
+
+  if (remainingCount > 0 && totalBytes > byteCap) {
+    const survivors = entries
+      .filter((e) => !e.evicted && e.term.occurrences.length > 0)
+      .sort(
+        (a, b) =>
+          b.term.occurrences.length - a.term.occurrences.length ||
+          lastActivity(a.term) - lastActivity(b.term) ||
+          compareText(a.term.name, b.term.name),
+      );
+    for (const entry of survivors) {
+      if (totalBytes <= byteCap) break;
+      let occ = entry.term.occurrences;
+      let bytes = entry.bytes;
+      while (occ.length > 0 && totalBytes > byteCap) {
+        const drop = Math.max(1, Math.ceil(occ.length / 2));
+        occ = occ.slice(drop);
+        const nextTerm: Term = { ...entry.term, occurrences: occ };
+        const after = jsonBytes(nextTerm);
+        totalBytes -= bytes - after;
+        bytes = after;
+        entry.term = nextTerm;
+        entry.bytes = after;
+      }
+    }
+  }
+
+  while (totalBytes > byteCap && proIdx < protectedNucleus.length)
+    evict(protectedNucleus[proIdx++]!);
+
+  const kept = entries.filter((e) => !e.evicted).map((e) => e.term);
+  return { kept, evictedCrystalIds };
+}
+
+function fitNewestMaterials(
+  rows: readonly Material[],
+  maxBytes: number,
+): { kept: Material[]; totalBytes: number; dropped: boolean } {
+  const keptReversed: Material[] = [];
+  let totalBytes = 0;
+  let dropped = false;
+  for (let i = rows.length - 1; i >= 0; i--) {
+    const row = rows[i]!;
+    const lineBytes = Buffer.byteLength(JSON.stringify(row) + "\n", "utf8");
+    if (lineBytes > maxBytes) {
+      dropped = true;
+      continue;
+    }
+    if (totalBytes + lineBytes > maxBytes) {
+      dropped = true;
+      break;
+    }
+    keptReversed.push(row);
+    totalBytes += lineBytes;
+  }
+  keptReversed.reverse();
+  return { kept: keptReversed, totalBytes, dropped };
 }
 
 const key = (m: Material) => m.crystalId + "/" + materialTag(m);
@@ -271,15 +485,14 @@ function recoverAbandonedLock(lock: string) {
 // owner record atomically. Never await a model, network or UI under the lock.
 export class CrystalStore {
   readonly dir: string;
+  readonly maxTermsRows: number;
   readonly maxTermsBytes: number;
   readonly maxMaterialsBytes: number;
   constructor(root: string, scope: Scope, limits?: CrystalStoreLimits) {
     this.dir = crystalDirectory(root, scope);
-    this.maxTermsBytes = clampByteBudget(
-      limits?.maxTermsBytes,
-      MAX_TERMS_BYTES,
-    );
-    this.maxMaterialsBytes = clampByteBudget(
+    this.maxTermsRows = clampBudget(limits?.maxTermsRows, MAX_TERMS_ROWS);
+    this.maxTermsBytes = clampBudget(limits?.maxTermsBytes, MAX_TERMS_BYTES, 2);
+    this.maxMaterialsBytes = clampBudget(
       limits?.maxMaterialsBytes,
       MAX_MATERIALS_BYTES,
     );
@@ -301,13 +514,31 @@ export class CrystalStore {
     return this.read<Bundle[]>("bundles", []);
   }
   save(file: "terms" | "config" | "crystals" | "bundles", value: unknown) {
-    const text = JSON.stringify(value);
-    if (
-      file === "terms" &&
-      Buffer.byteLength(text, "utf8") > this.maxTermsBytes
-    )
+    if (file === "terms" && Array.isArray(value)) {
+      const terms = value as Term[];
+      let text = JSON.stringify(terms);
+      if (
+        terms.length > this.maxTermsRows ||
+        Buffer.byteLength(text, "utf8") > this.maxTermsBytes
+      ) {
+        let crystals: Crystal[];
+        try {
+          crystals = this.crystals();
+        } catch {
+          crystals = [];
+        }
+        const { kept } = reduceTerms(
+          terms,
+          crystals,
+          this.maxTermsRows,
+          this.maxTermsBytes,
+        );
+        text = JSON.stringify(kept);
+      }
+      atomic(join(this.dir, "terms.json"), text);
       return;
-    atomic(join(this.dir, file + ".json"), text);
+    }
+    atomic(join(this.dir, file + ".json"), JSON.stringify(value));
   }
   async locked<T>(operation: () => T | Promise<T>): Promise<T> {
     mkdirSync(this.dir, { recursive: true, mode: 0o700 });
@@ -379,7 +610,6 @@ export class CrystalStore {
     return [...this.readMaterialsState().live.values()];
   }
   addMaterials(rows: Material[]) {
-    if (!rows.length) return;
     const { file, live, rawCount, needsRepair, rawBytes } =
       this.readMaterialsState();
     const existingLive = [...live.values()];
@@ -391,37 +621,63 @@ export class CrystalStore {
     for (const rawRow of rows) {
       const row = parseMaterial(rawRow);
       if (!row) continue;
+      const lineBytes = Buffer.byteLength(JSON.stringify(row) + "\n", "utf8");
+      if (lineBytes > this.maxMaterialsBytes) continue;
       const rowKey = key(row);
       if (live.has(rowKey)) continue;
-      const lineBytes = Buffer.byteLength(JSON.stringify(row) + "\n", "utf8");
-      if (liveBytes + addedBytes + lineBytes > this.maxMaterialsBytes) continue;
       live.set(rowKey, row);
       accepted.push(row);
       addedBytes += lineBytes;
     }
-    const shouldCompact =
-      needsRepair ||
-      rawCount - existingLive.length >= 64 ||
+    const overBudget =
+      rawBytes > this.maxMaterialsBytes ||
+      liveBytes > this.maxMaterialsBytes ||
+      liveBytes + addedBytes > this.maxMaterialsBytes ||
       rawBytes + addedBytes > this.maxMaterialsBytes;
+    const shouldCompact =
+      overBudget || needsRepair || rawCount - existingLive.length >= 64;
     if (shouldCompact) {
-      if (
-        accepted.length ||
-        needsRepair ||
-        rawCount - existingLive.length >= 64 ||
-        (rawBytes > this.maxMaterialsBytes &&
-          liveBytes <= this.maxMaterialsBytes)
-      )
-        compact(file, [...live.values()]);
+      const { kept } = fitNewestMaterials(
+        [...live.values()],
+        this.maxMaterialsBytes,
+      );
+      compact(file, kept);
       return;
     }
     for (const row of accepted) append(file, row);
   }
-  removeMaterials(rows: Material[]) {
-    if (!rows.length) return;
-    const { file, live } = this.readMaterialsState();
-    for (const m of rows) live.delete(key(m));
-    // Atomically compact so erased excerpts are removed from disk in one rename.
-    compact(file, [...live.values()]);
+  removeMaterials(rows: readonly (Material | string)[]) {
+    const { file, live, needsRepair, rawBytes } = this.readMaterialsState();
+    const existingLive = [...live.values()];
+    let liveBytes = 0;
+    for (const item of existingLive)
+      liveBytes += Buffer.byteLength(JSON.stringify(item) + "\n", "utf8");
+    let removedAny = false;
+    for (const target of rows) {
+      if (typeof target === "string") {
+        if (live.delete(target)) {
+          removedAny = true;
+          continue;
+        }
+        for (const [entryKey, item] of live) {
+          if (item.crystalId === target || materialTag(item) === target) {
+            live.delete(entryKey);
+            removedAny = true;
+          }
+        }
+      } else if (live.delete(key(target))) {
+        removedAny = true;
+      }
+    }
+    const overBudget =
+      rawBytes > this.maxMaterialsBytes || liveBytes > this.maxMaterialsBytes;
+    if (!removedAny && !overBudget && !needsRepair) return;
+    // Atomically compact so erased excerpts and over-budget rows leave disk in one rename.
+    const { kept } = fitNewestMaterials(
+      [...live.values()],
+      this.maxMaterialsBytes,
+    );
+    compact(file, kept);
   }
   relatedCrystals(id: string, materials = this.materials()) {
     const tags = new Set(

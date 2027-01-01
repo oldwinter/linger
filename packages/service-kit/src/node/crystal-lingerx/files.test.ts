@@ -218,10 +218,177 @@ it("enforces the fixed on-disk byte budget on materials.jsonl", async () => {
   );
 
   await bounded.locked(() => bounded.addMaterials([first, second, third]));
-  expect(bounded.materials()).toEqual([first, second]);
+  expect(bounded.materials()).toEqual([second, third]);
   expect(
     statSync(join(bounded.dir, "materials.jsonl")).size,
   ).toBeLessThanOrEqual(bounded.maxMaterialsBytes);
+});
+
+it("enforces the hard 5,000-row cap deterministically in CrystalStore.save('terms')", async () => {
+  await store.locked(() => {
+    const active = newCandidate("activekeep", "nucleus", 10);
+    store.save("crystals", [active]);
+    const rows = [
+      {
+        name: "activekeep",
+        stage: "nucleus" as const,
+        crystalId: active.id,
+        occurrences: [{ roomId: "r", anchorId: "a0", at: 10, excerpt: "keep" }],
+      },
+      ...Array.from({ length: 5 }, (_, i) => ({
+        name: "coldlatent" + i,
+        stage: "latent" as const,
+        occurrences: [
+          { roomId: "r", anchorId: "lat" + i, at: i + 1, excerpt: "cold" },
+        ],
+      })),
+      ...Array.from({ length: 4999 }, (_, i) => ({
+        name: "nuc" + i,
+        stage: "nucleus" as const,
+        crystalId: "cry_" + i,
+        occurrences: [
+          { roomId: "r", anchorId: "n" + i, at: 100 + i, excerpt: "n" },
+        ],
+      })),
+    ];
+    expect(rows).toHaveLength(5005);
+
+    store.save("terms", rows);
+    const persisted = store.terms();
+    expect(persisted).toHaveLength(5000);
+    const names = new Set(persisted.map((t) => t.name));
+    expect(names.has("activekeep")).toBe(true);
+    for (let i = 0; i < 5; i++) expect(names.has("coldlatent" + i)).toBe(false);
+  });
+});
+
+it("reduces and atomically writes oversized terms.json payloads within maxTermsBytes without infinite loops", async () => {
+  const budget = 800;
+  const bounded = new CrystalStore(
+    root,
+    { tenantId: "t", accountId: "terms-budget" },
+    { maxTermsBytes: budget },
+  );
+  await bounded.locked(() => {
+    // Seed an existing stale file to prove save("terms") overwrites instead of silently skipping.
+    bounded.save("terms", [
+      {
+        name: "stale",
+        stage: "latent",
+        occurrences: [
+          { roomId: "r", anchorId: "old", at: 1, excerpt: "stale" },
+        ],
+      },
+    ]);
+
+    const oversizedPayload = Array.from({ length: 20 }, (_, i) => ({
+      name: "term" + i,
+      stage: "latent" as const,
+      occurrences: [
+        {
+          roomId: "r",
+          anchorId: "a" + i,
+          at: 100 + i,
+          excerpt: "payload-" + i + "-" + "x".repeat(120),
+        },
+      ],
+    }));
+    bounded.save("terms", oversizedPayload);
+
+    const filePath = join(bounded.dir, "terms.json");
+    expect(statSync(filePath).size).toBeLessThanOrEqual(budget);
+    const kept = bounded.terms();
+    expect(kept.length).toBeGreaterThan(0);
+    expect(kept.some((t) => t.name === "stale")).toBe(false);
+
+    // A single row larger than maxTermsBytes must terminate cleanly and keep fitting rows.
+    const giantPlusValid = [
+      {
+        name: "g".repeat(budget + 200),
+        stage: "latent" as const,
+        occurrences: [],
+      },
+      {
+        name: "smallsurvivor",
+        stage: "latent" as const,
+        occurrences: [{ roomId: "r", anchorId: "s1", at: 999, excerpt: "ok" }],
+      },
+    ];
+    bounded.save("terms", giantPlusValid);
+    expect(statSync(filePath).size).toBeLessThanOrEqual(budget);
+    expect(bounded.terms().map((t) => t.name)).toEqual(["smallsurvivor"]);
+
+    // When every row individually exceeds maxTermsBytes, write valid empty array `[]`.
+    bounded.save("terms", [
+      {
+        name: "h".repeat(budget + 200),
+        stage: "latent",
+        occurrences: [],
+      },
+    ]);
+    expect(statSync(filePath).size).toBeLessThanOrEqual(budget);
+    expect(bounded.terms()).toEqual([]);
+  });
+});
+
+it("always compacts pre-seeded over-budget materials.jsonl on addMaterials and removeMaterials and rejects oversized single rows", async () => {
+  const budget = 300;
+  const seedOverBudget = (accountId: string) => {
+    const bounded = new CrystalStore(
+      root,
+      { tenantId: "t", accountId },
+      { maxMaterialsBytes: budget },
+    );
+    const seeded = Array.from({ length: 12 }, (_, i) =>
+      sampleMaterial("cry_1", "ref" + i, "m" + i + "-" + "z".repeat(40)),
+    );
+    return { bounded, seeded };
+  };
+
+  // Probe A: removeMaterials with a non-existent ID still compacts pre-seeded over-budget ledger.
+  const probeRemove = seedOverBudget("over-remove");
+  await probeRemove.bounded.locked(() => {
+    const ledger = join(probeRemove.bounded.dir, "materials.jsonl");
+    const raw =
+      probeRemove.seeded.map((m) => JSON.stringify(m)).join("\n") + "\n";
+    writeFileSync(ledger, raw, { mode: 0o600 });
+    expect(statSync(ledger).size).toBeGreaterThan(1500);
+
+    probeRemove.bounded.removeMaterials(["non-existent-id"]);
+
+    expect(statSync(ledger).size).toBeLessThanOrEqual(budget);
+    const remaining = probeRemove.bounded.materials();
+    expect(remaining.length).toBeGreaterThan(0);
+    expect(remaining.at(-1)).toEqual(probeRemove.seeded.at(-1));
+
+    // Re-seed over budget and confirm removeMaterials([]) also shrinks to <= budget.
+    writeFileSync(ledger, raw, { mode: 0o600 });
+    probeRemove.bounded.removeMaterials([]);
+    expect(statSync(ledger).size).toBeLessThanOrEqual(budget);
+    expect(probeRemove.bounded.materials().at(-1)).toEqual(
+      probeRemove.seeded.at(-1),
+    );
+  });
+
+  // Probe B: addMaterials on pre-seeded over-budget ledger compacts to newest fitting rows
+  // and rejects a single row larger than maxMaterialsBytes.
+  const probeAdd = seedOverBudget("over-add");
+  await probeAdd.bounded.locked(() => {
+    const ledger = join(probeAdd.bounded.dir, "materials.jsonl");
+    const raw = probeAdd.seeded.map((m) => JSON.stringify(m)).join("\n") + "\n";
+    writeFileSync(ledger, raw, { mode: 0o600 });
+    expect(statSync(ledger).size).toBeGreaterThan(1500);
+
+    const fresh = sampleMaterial("cry_1", "ref-fresh", "newest");
+    const giant = sampleMaterial("cry_1", "ref-giant", "g".repeat(budget + 50));
+    probeAdd.bounded.addMaterials([fresh, giant]);
+
+    expect(statSync(ledger).size).toBeLessThanOrEqual(budget);
+    const remaining = probeAdd.bounded.materials();
+    expect(remaining.length).toBeGreaterThan(0);
+    expect(remaining.at(-1)).toEqual(fresh);
+    expect(remaining.some((m) => m.refHash === "ref-giant")).toBe(false);
+  });
 });
 
 it("truncates manual note excerpts to 160 chars and caps bundle messageIds at 32", async () => {

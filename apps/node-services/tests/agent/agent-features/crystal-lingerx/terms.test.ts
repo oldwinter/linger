@@ -1,6 +1,6 @@
 // Inspired by yetone/alma (MIT License, Copyright (c) 2025-2026 yetone), baseline b2511c5411ecae7a0f8262b4f86868805a6c8c7c.
 
-import { mkdtempSync, rmSync, statSync } from "node:fs";
+import { mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, it } from "vitest";
@@ -171,7 +171,11 @@ it("bounds total term rows including nucleus terms and drops evicted nucleus mat
     ];
 
     store.save("crystals", [activeCrystal, dormantCrystal]);
-    store.save("terms", seededTerms);
+    // Write legacy pre-cap 5,002-row file directly to verify recordTermOccurrences
+    // bounds preexisting oversized nucleus ledgers and drops evicted materials in-lock.
+    writeFileSync(join(store.dir, "terms.json"), JSON.stringify(seededTerms), {
+      mode: 0o600,
+    });
     store.addMaterials([
       turnMaterial(activeCrystal.id, turn(1), "historical"),
       turnMaterial(orphanCrystalId, turn(2), "historical"),
@@ -270,5 +274,56 @@ it("enforces the on-disk terms.json byte budget inside the locked transaction", 
     ).toBeLessThanOrEqual(1200);
     expect(activeOnly.terms()[0]?.name).toBe("aurora");
     expect(activeOnly.terms()[0]!.occurrences.length).toBeLessThan(13);
+  });
+});
+
+it("refuses dormant-nucleus resurrection when 5,000 protected active nuclei already fill the cap", async () => {
+  await store.locked(() => {
+    const now = Date.now();
+    const activeCrystals = Array.from({ length: 5000 }, (_, i) =>
+      newCandidate("active" + i, "nucleus", now - 5000 + i),
+    );
+    const dormantCrystal = {
+      ...newCandidate("dormantphoenix", "nucleus", now - 20_000),
+      dormant: true,
+    };
+    const activeTerms = activeCrystals.map((c, i) => ({
+      name: c.name,
+      stage: "nucleus" as const,
+      crystalId: c.id,
+      occurrences: [
+        {
+          roomId: "room" + (i % 2),
+          anchorId: "seed-" + i,
+          at: now - 5000 + i,
+          excerpt: c.name,
+        },
+      ],
+    }));
+
+    store.save("crystals", [...activeCrystals, dormantCrystal]);
+    store.save("terms", activeTerms);
+
+    recordTermOccurrences(
+      store,
+      {
+        roomId: "room1",
+        anchorId: "turn-resurrect-attempt",
+        at: now + 1000,
+        excerpt: "dormantphoenix resurfaced",
+      },
+      ["dormantphoenix"],
+    );
+
+    const persistedTerms = store.terms();
+    expect(persistedTerms).toHaveLength(5000);
+    expect(persistedTerms.some((t) => t.name === "dormantphoenix")).toBe(false);
+    const reloadedDormant = store
+      .crystals()
+      .find((c) => c.id === dormantCrystal.id);
+    expect(reloadedDormant?.dormant).toBe(true);
+    expect(
+      store.materials().filter((m) => m.crystalId === dormantCrystal.id),
+    ).toHaveLength(0);
   });
 });
