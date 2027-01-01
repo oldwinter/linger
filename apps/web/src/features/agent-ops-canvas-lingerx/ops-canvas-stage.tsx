@@ -70,6 +70,7 @@ export type {
 
 export const OpsCanvasStage = memo(function OpsCanvasStage({
   activeZones,
+  agentFigures,
   cancellingRuleId,
   edges,
   expandedRoomNodeId,
@@ -83,6 +84,7 @@ export const OpsCanvasStage = memo(function OpsCanvasStage({
   onCompleteWire,
   onDeleteEmptyGroup,
   onDragStateChange,
+  onInspectFigure,
   onInspectNodeContext,
   onKeyboardResizeGroup,
   onMoveGroup,
@@ -918,6 +920,7 @@ export const OpsCanvasStage = memo(function OpsCanvasStage({
                 : "dimmed";
           return (
             <OpsCanvasNodeCard
+              agentFigure={agentFigures?.get(nodeId)}
               cancellingRuleId={cancellingRuleId}
               compact={compact}
               geometry={geometry}
@@ -928,6 +931,7 @@ export const OpsCanvasStage = memo(function OpsCanvasStage({
               onCancelQueueRule={onCancelQueueRule}
               onDragPointerDown={handleNodePointerDown}
               onHoverChange={handleNodeHoverChange}
+              onInspectFigure={onInspectFigure}
               onInspectZoneContext={onInspectNodeContext}
               onOpenApproval={onOpenApproval}
               onPortPointerDown={handlePortPointerDown}

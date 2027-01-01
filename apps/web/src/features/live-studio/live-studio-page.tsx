@@ -169,13 +169,23 @@ export function LiveStudioPage() {
   );
   const [roomsRevision, setRoomsRevision] = useState(0);
 
-  // Entering plain #canvas (click or browser history) always clears committed
-  // selection so returning to #tower or 2D never resurrects an old selection.
+  // Entering plain #canvas (without URL selection params or an explicit
+  // in-app studio tab handoff) clears committed selection so returning to
+  // #tower or 2D never resurrects an unrelated old selection.
   useEffect(() => {
-    if (hashView === "#canvas") {
+    if (
+      hashView === "#canvas" &&
+      !hasHashSelection &&
+      !historyState.studioPreserveSelection
+    ) {
       selectionStore.set({ actorId: null, roomId: null });
     }
-  }, [hashView, selectionStore]);
+  }, [
+    hasHashSelection,
+    hashView,
+    historyState.studioPreserveSelection,
+    selectionStore,
+  ]);
 
   // Clear shared selection whenever an authoritative live snapshot confirms
   // the selected actor has been removed, or cached tenant rooms confirm the
@@ -282,11 +292,40 @@ export function LiveStudioPage() {
     [selectionStore],
   );
 
+  const canvasInitialSelection = useMemo<StudioSelectionHandoff>(() => {
+    if (hashView === "#canvas" && hasHashSelection) {
+      return {
+        actorId: hashSelection.actorId ?? null,
+        roomId: hashSelection.roomId ?? null,
+      };
+    }
+    if (hashView === "#canvas" && historyState.studioPreserveSelection) {
+      return {
+        actorId: sharedSelection.actorId ?? null,
+        roomId: sharedSelection.roomId ?? null,
+      };
+    }
+    return { actorId: null, roomId: null };
+  }, [
+    hasHashSelection,
+    hashSelection.actorId,
+    hashSelection.roomId,
+    hashView,
+    historyState.studioPreserveSelection,
+    sharedSelection.actorId,
+    sharedSelection.roomId,
+  ]);
+
   if (hashView === "#canvas") {
     return (
       <main className="relative flex min-h-0 min-w-0 flex-1 overflow-hidden bg-app-canvas text-app-ink">
         <Suspense fallback={<Link to={buildStudioUrl(location, "")}>2D</Link>}>
-          <OpsCanvas StudioApprovalDrawer={StudioApprovalDrawer} />
+          <OpsCanvas
+            StudioApprovalDrawer={StudioApprovalDrawer}
+            initialSelection={canvasInitialSelection}
+            onSelectionChange={handleSelectionChange}
+            selectionStore={selectionStore}
+          />
         </Suspense>
       </main>
     );
@@ -528,8 +567,14 @@ function StudioCards({
             className="ml-auto rounded-full border border-border bg-app-surface px-4 py-2 text-sm font-medium hover:bg-app-hover"
             onClick={(event) => {
               if (isUnmodifiedPrimaryClick(event)) {
-                selectionStore.set({ actorId: null, roomId: null });
+                onSelectionChange(viewHandoff);
               }
+            }}
+            state={{
+              studioGen: selectionStore.currentGen(),
+              studioPreserveSelection: Boolean(
+                viewHandoff.actorId || viewHandoff.roomId,
+              ),
             }}
             to={buildStudioUrl(location, "#canvas")}
           >

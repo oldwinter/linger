@@ -5,6 +5,7 @@ import {
 } from "@hugeicons/core-free-icons";
 import { useQueryClient } from "@tanstack/react-query";
 import {
+  lazy,
   useCallback,
   useEffect,
   useEffectEvent,
@@ -14,8 +15,9 @@ import {
   useState,
   useSyncExternalStore,
 } from "react";
-import { useParams } from "react-router";
+import { useLocation, useParams } from "react-router";
 
+import { withLocalPreloadRetry } from "@/app/vite-preload-recovery";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { Icon } from "@/components/ui/icon";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -24,6 +26,10 @@ import {
   usePrefersReducedMotion,
 } from "@/features/live-studio/queries";
 import type { StudioApprovalDrawer as ApprovalDrawerComponent } from "@/features/live-studio/studio-approval-drawer";
+import type {
+  StudioSelectionHandoff,
+  StudioSelectionStore,
+} from "@/features/live-studio/studio-hash";
 import {
   needsYouInboxQueryKey,
   useNeedsYouInbox,
@@ -35,6 +41,11 @@ import {
 } from "@/features/teamhub/teamhub-runtime";
 import { useT } from "@/i18n/use-translation";
 
+import {
+  selectionHandoffForCanvasNode,
+  useCanvasFigureController,
+} from "./canvas-figure-sync";
+import { CanvasTurntableBoundary } from "./canvas-turntable-shell";
 import { OpsCanvasConflictBar } from "./ops-canvas-conflict-bar";
 import { OpsCanvasHandoffApprovalCard } from "./ops-canvas-handoff-approval-card";
 import { OpsCanvasHandoffConfigPopover } from "./ops-canvas-handoff-config-popover";
@@ -154,10 +165,17 @@ import {
   useIsMobileViewport,
 } from "./ops-canvas-view-state";
 
+const LazyCanvasTurntablePopover = lazy(() =>
+  withLocalPreloadRetry(() => import("./canvas-turntable-popover")),
+);
+
 export interface OpsCanvasViewProps {
   readonly StudioApprovalDrawer: typeof ApprovalDrawerComponent;
   readonly handoffWireExtension?: OpsCanvasHandoffWireExtension;
   readonly groupContextExtension?: OpsCanvasGroupContextExtension;
+  readonly initialSelection?: StudioSelectionHandoff;
+  readonly onSelectionChange?: (selection: StudioSelectionHandoff) => void;
+  readonly selectionStore?: StudioSelectionStore;
 }
 
 /**
@@ -182,13 +200,17 @@ function OpsCanvasWorkspace({
   StudioApprovalDrawer,
   groupContextExtension,
   handoffWireExtension,
+  initialSelection,
+  onSelectionChange,
   runtime,
+  selectionStore,
   tenantId,
 }: OpsCanvasViewProps & {
   readonly runtime: TeamHubRuntime;
   readonly tenantId: string;
 }) {
   const t = useT();
+  const location = useLocation();
   const queryClient = useQueryClient();
   const visible = useDocumentVisibility();
   const reducedMotion = usePrefersReducedMotion();
@@ -582,6 +604,31 @@ function OpsCanvasWorkspace({
     }
     return map;
   }, [projectedNodes]);
+
+  const closeFigureInspector = useCallback(
+    () => dispatchOverlay({ type: "close_figure_inspector" }),
+    [],
+  );
+  const figureCtrl = useCanvasFigureController({
+    client: runtime.client,
+    flyViewportTo,
+    geometries,
+    initialSelection,
+    inspectingNodeId: overlay.inspectingFigureNodeId,
+    location,
+    nodes,
+    onCloseFigureInspector: closeFigureInspector,
+    onSelectionChange,
+    projectedById,
+    selectedNodeId,
+    selectionStore,
+    setSelectedNodeId,
+    stageSizeRef,
+    tenantId,
+    viewportRef,
+    visible,
+  });
+  const inspectingFigureNodeId = figureCtrl.inspectingTarget?.nodeId ?? null;
 
   const needsYouNodes = useMemo(
     () => projectedNodes.filter((entry) => isNodeNeedingAttention(entry.node)),
@@ -2366,6 +2413,7 @@ function OpsCanvasWorkspace({
       expandedRoomNodeId,
       handoffApprovalSession,
       handoffDraft,
+      inspectingFigureNodeId,
       inspectingWireId,
       inspectingZoneId,
       onCenterZoom: handleCenterZoom,
@@ -2477,12 +2525,29 @@ function OpsCanvasWorkspace({
     ],
   );
 
-  const handleSelectNodeStable = useCallback((id: string | null) => {
-    setSelectedNodeId(id);
-    if (id === null) {
-      setExpandedRoomNodeId(null);
-    }
-  }, []);
+  const handleSelectNodeStable = useCallback(
+    (id: string | null) => {
+      setSelectedNodeId(id);
+      if (id === null) {
+        setExpandedRoomNodeId(null);
+        dispatchOverlay({ type: "close_figure_inspector" });
+      }
+      onSelectionChange?.(
+        selectionHandoffForCanvasNode(id ? projectedById.get(id)?.node : null),
+      );
+    },
+    [onSelectionChange, projectedById],
+  );
+
+  const handleInspectFigure = useCallback(
+    (nodeId: string) => {
+      setSelectedNodeId(nodeId);
+      const node = projectedById.get(nodeId)?.node;
+      if (node) onSelectionChange?.(selectionHandoffForCanvasNode(node));
+      dispatchOverlay({ nodeId, type: "open_figure_inspector" });
+    },
+    [onSelectionChange, projectedById],
+  );
 
   const handleToggleRoomPreviewStable = useCallback((id: string) => {
     setExpandedRoomNodeId((current) => (current === id ? null : id));
@@ -2643,6 +2708,7 @@ function OpsCanvasWorkspace({
         <div className="relative hidden min-h-0 flex-1 overflow-hidden md:flex">
           <OpsCanvasStage
             activeZones={activeZones}
+            agentFigures={figureCtrl.figureByNodeId}
             cancellingRuleId={cancellingRuleId}
             edges={edges}
             expandedRoomNodeId={expandedRoomNodeId}
@@ -2656,6 +2722,7 @@ function OpsCanvasWorkspace({
             onCompleteWire={handleCompleteWire}
             onDeleteEmptyGroup={handleDeleteEmptyGroup}
             onDragStateChange={handleDragStateChange}
+            onInspectFigure={handleInspectFigure}
             onInspectNodeContext={handleInspectNodeContext}
             onKeyboardResizeGroup={handleKeyboardResizeGroup}
             onMoveGroup={handleMoveGroup}
@@ -2686,8 +2753,10 @@ function OpsCanvasWorkspace({
             isExporting={isExporting}
             isRefreshing={snapshotQuery.isFetching}
             lens={lens}
+            listHref={figureCtrl.hudListHref}
             needsYouCount={needsYouNodes.length}
             onAutoArrange={handleAutoArrangeClick}
+            onBeforeNavigateStudio={figureCtrl.handleBeforeNavigateStudio}
             onCenterZoom={handleCenterZoom}
             onCreateGroup={handleCreateGroup}
             onCreateZone={handleOpenZoneCreate}
@@ -2700,6 +2769,8 @@ function OpsCanvasWorkspace({
             onZoomOut={handleZoomOutClick}
             readOnly={readOnly}
             simple={simple}
+            towerHref={figureCtrl.hudTowerHref}
+            towerState={figureCtrl.hudTowerState}
             zoom={viewport.zoom}
           />
 
@@ -2708,6 +2779,7 @@ function OpsCanvasWorkspace({
             approvalDrawerOpen={Boolean(
               approvalTarget ||
               handoffApprovalSession ||
+              inspectingFigureNodeId ||
               inspectingWire ||
               inspectingZone ||
               contextInspectTarget,
@@ -2890,6 +2962,47 @@ function OpsCanvasWorkspace({
             tenantId={tenantId}
           />
         </div>
+      ) : null}
+
+      {figureCtrl.inspectingTarget &&
+      !handoffApprovalSession &&
+      !approvalTarget ? (
+        <CanvasTurntableBoundary
+          actorId={figureCtrl.inspectingTarget.actorId}
+          agentTitle={figureCtrl.inspectingTarget.agentTitle}
+          figureInfo={figureCtrl.inspectingTarget.figureInfo}
+          nodeId={figureCtrl.inspectingTarget.nodeId}
+          onBeforeOpenTower={() => {
+            closeFigureInspector();
+            onSelectionChange?.(figureCtrl.inspectingTarget!.handoff);
+          }}
+          onClose={closeFigureInspector}
+          roomHref={figureCtrl.inspectingTarget.roomHref}
+          towerHref={figureCtrl.inspectingTarget.towerHref}
+          towerState={figureCtrl.hudTowerState}
+        >
+          <LazyCanvasTurntablePopover
+            actorId={figureCtrl.inspectingTarget.actorId}
+            agentTitle={figureCtrl.inspectingTarget.agentTitle}
+            figureInfo={figureCtrl.inspectingTarget.figureInfo}
+            manageFocusRestore={false}
+            nodeId={figureCtrl.inspectingTarget.nodeId}
+            onBeforeOpenTower={() => {
+              closeFigureInspector();
+              onSelectionChange?.(figureCtrl.inspectingTarget!.handoff);
+            }}
+            onClose={closeFigureInspector}
+            onResetFigure={(actorId) => figureCtrl.updateAgentFigure(actorId)}
+            onSelectFigure={(actorId, figureId) =>
+              figureCtrl.updateAgentFigure(actorId, figureId)
+            }
+            reducedMotion={reducedMotion}
+            roomHref={figureCtrl.inspectingTarget.roomHref}
+            towerHref={figureCtrl.inspectingTarget.towerHref}
+            towerState={figureCtrl.hudTowerState}
+            visible={visible}
+          />
+        </CanvasTurntableBoundary>
       ) : null}
 
       {zoneCreateOpen ? (

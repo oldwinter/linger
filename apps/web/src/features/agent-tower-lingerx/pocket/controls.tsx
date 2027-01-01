@@ -3,6 +3,7 @@ import {
   ArrowLeft02Icon,
   Coffee01Icon,
   Desk01Icon,
+  LayoutGridIcon,
   MusicNote03Icon,
   Package01Icon,
   ZoomInIcon,
@@ -81,6 +82,7 @@ export function DeskButtons({
   closeup,
   stowed,
   zoomDisabled,
+  onOpenCanvas,
   toggle,
   zoom,
   visit,
@@ -88,6 +90,7 @@ export function DeskButtons({
   closeup: boolean;
   stowed?: boolean;
   zoomDisabled?: boolean;
+  onOpenCanvas?: () => void;
   toggle: () => void;
   zoom: () => void;
   visit: () => void;
@@ -136,6 +139,18 @@ export function DeskButtons({
         <Icon icon={MusicNote03Icon} size={16} />
         {t(m.downstairs)}
       </button>
+      {!closeup && onOpenCanvas && (
+        <button
+          type="button"
+          className={quiet}
+          data-testid="tower-open-in-canvas"
+          data-voice-readonly=""
+          onClick={onOpenCanvas}
+        >
+          <Icon icon={LayoutGridIcon} size={16} />
+          {t(m.openInCanvas)}
+        </button>
+      )}
     </div>
   );
 }

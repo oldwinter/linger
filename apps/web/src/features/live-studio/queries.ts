@@ -173,10 +173,14 @@ export function isNotImplementedStudioError(error: unknown): boolean {
  * TeamHub SSE and query-cache invalidations (zero new connections), and
  * pauses all refreshes while `document.visibilityState === "hidden"`.
  */
-export function useLiveStudioSnapshot(tenantId: string, visible: boolean) {
+export function useLiveStudioSnapshot(
+  tenantId: string,
+  visible: boolean,
+  active = true,
+) {
   const runtime = useOptionalTeamHubRuntime();
   const queryClient = useQueryClient();
-  const enabled = Boolean(runtime && tenantId);
+  const enabled = Boolean(runtime && tenantId && active);
   const queryKey = liveStudioSnapshotQueryKey(tenantId);
 
   const query = useQuery<LiveStudioSnapshotResponse>({
