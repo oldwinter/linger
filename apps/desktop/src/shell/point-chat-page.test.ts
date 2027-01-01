@@ -1923,7 +1923,7 @@ describe("point-chat-card.html composer, chat stage, privacy badges, safe Markdo
     expect(cancelRun).toHaveBeenCalledOnce();
     expect(close).not.toHaveBeenCalled();
 
-    // P1-7: Cmd+O surfaces promote failure in the guard banner instead of discarding it silently.
+    // P1-7: Cmd+O surfaces sanitized promote failure in the guard banner instead of discarding it silently or leaking raw details.
     openInMain.mockResolvedValueOnce({
       ok: false,
       error: "Promote failed (503)",
@@ -1935,7 +1935,10 @@ describe("point-chat-card.html composer, chat stage, privacy badges, safe Markdo
     await Promise.resolve();
     expect(openInMain).toHaveBeenCalledOnce();
     expect(document.getElementById("guard-banner")?.hidden).toBe(false);
-    expect(document.getElementById("guard-banner")?.textContent).toContain(
+    expect(document.getElementById("guard-banner")?.textContent).toBe(
+      "Couldn't open conversation in LingerX.",
+    );
+    expect(document.getElementById("guard-banner")?.textContent).not.toContain(
       "Promote failed (503)",
     );
 
@@ -2294,7 +2297,7 @@ describe("point-chat-card.html composer, chat stage, privacy badges, safe Markdo
     });
     expect(banner.hidden).toBe(true);
 
-    // 2b. Session switch after explicit submit error clears stale localError.
+    // 2b. Session switch after explicit submit error clears stale localError (and sanitizes unmapped raw errors).
     submit.mockResolvedValueOnce({
       ok: false,
       error: "BACKEND_500_GATEWAY_TIMEOUT",
@@ -2303,7 +2306,8 @@ describe("point-chat-card.html composer, chat stage, privacy badges, safe Markdo
     await Promise.resolve();
     await Promise.resolve();
     expect(banner.hidden).toBe(false);
-    expect(banner.textContent).toContain("BACKEND_500_GATEWAY_TIMEOUT");
+    expect(banner.textContent).toBe("Couldn't send message. Try again.");
+    expect(banner.textContent).not.toContain("BACKEND_500_GATEWAY_TIMEOUT");
 
     stateCb?.({
       ...composerState,
@@ -2591,7 +2595,7 @@ describe("point-chat-card.html composer, chat stage, privacy badges, safe Markdo
     expect(runLocalAction).toHaveBeenCalledWith({ kind: "local_copy" });
     expect(document.getElementById("toast-pill")?.hidden).toBe(false);
 
-    // Zero-token local_note surfaces real error instead of faking success
+    // Zero-token local_note surfaces sanitized localized error instead of faking success or leaking raw strings.
     stateCb?.({ ...baseState, connected: true, airgapEnabled: false });
     runLocalAction.mockResolvedValueOnce({
       ok: false,
@@ -2606,7 +2610,10 @@ describe("point-chat-card.html composer, chat stage, privacy badges, safe Markdo
     await Promise.resolve();
     expect(runLocalAction).toHaveBeenCalledWith({ kind: "local_note" });
     expect(document.getElementById("guard-banner")?.hidden).toBe(false);
-    expect(document.getElementById("guard-banner")?.textContent).toContain(
+    expect(document.getElementById("guard-banner")?.textContent).toBe(
+      zhCN.pointChat.localActionFailed,
+    );
+    expect(document.getElementById("guard-banner")?.textContent).not.toContain(
       "Quick Note storage unavailable",
     );
 
@@ -3611,4 +3618,362 @@ describe("point-chat-card.html composer, chat stage, privacy badges, safe Markdo
       process.off("unhandledRejection", onUnhandled);
     }
   });
+
+  it.each(["en", "zh-CN"] as const)(
+    "#3544 (%s): sanitizes INTERNAL_ERROR, unmapped codes, and raw IPC/action errors while preserving known safe localized error codes",
+    async (language) => {
+      const SYNTHETIC_LEAK =
+        "ENOENT: no such file or directory, open '/var/folders/xx/synthetic-sandbox/daemon.sock' at connectLocalSocket (/app/internal/ipc.js:142:11)";
+      const LEAK_TOKENS = [
+        "/var/folders",
+        "daemon.sock",
+        "ENOENT",
+        "/app/internal/",
+        "connectLocalSocket",
+        "ipc.js:142",
+      ];
+      const expected =
+        language === "zh-CN"
+          ? {
+              submitFailed: zhCN.pointChat.submitFailed,
+              localActionFailed: zhCN.pointChat.localActionFailed,
+              openInMainFailed: zhCN.pointChat.openInMainFailed,
+              privacyExclusionBlockedBanner:
+                zhCN.pointChat.privacyExclusionBlockedBanner,
+              airgapBlockedBanner: zhCN.pointChat.airgapBlockedBanner,
+              draftTargetAgentUnavailable:
+                zhCN.pointChat.draftTargetAgentUnavailable,
+              localActionNoCapture: zhCN.pointChat.localActionNoCapture,
+              localActionCopyFailed: zhCN.pointChat.localActionCopyFailed,
+              localActionPrivacyBlocked:
+                zhCN.pointChat.localActionPrivacyBlocked,
+              localActionNoteUnavailable:
+                zhCN.pointChat.localActionNoteUnavailable,
+            }
+          : {
+              submitFailed: String(pointChatMessages.submitFailed.source),
+              localActionFailed: String(
+                pointChatMessages.localActionFailed.source,
+              ),
+              openInMainFailed: String(
+                pointChatMessages.openInMainFailed.source,
+              ),
+              privacyExclusionBlockedBanner: String(
+                pointChatMessages.privacyExclusionBlockedBanner.source,
+              ),
+              airgapBlockedBanner: String(
+                pointChatMessages.airgapBlockedBanner.source,
+              ),
+              draftTargetAgentUnavailable: String(
+                pointChatMessages.draftTargetAgentUnavailable.source,
+              ),
+              localActionNoCapture: String(
+                pointChatMessages.localActionNoCapture.source,
+              ),
+              localActionCopyFailed: String(
+                pointChatMessages.localActionCopyFailed.source,
+              ),
+              localActionPrivacyBlocked: String(
+                pointChatMessages.localActionPrivacyBlocked.source,
+              ),
+              localActionNoteUnavailable: String(
+                pointChatMessages.localActionNoteUnavailable.source,
+              ),
+            };
+
+      const submit = vi.fn<
+        (input: {
+          prompt: string;
+        }) => Promise<{ ok: boolean; code?: string; error?: unknown }>
+      >(async () => ({ ok: true }));
+      const runLocalAction = vi.fn<
+        (input: { kind: string }) => Promise<{
+          ok: boolean;
+          errorCode?: string;
+          error?: unknown;
+        }>
+      >(async () => ({ ok: true }));
+      const openInMain = vi.fn<
+        () => Promise<{ ok: boolean; code?: string; error?: unknown }>
+      >(async () => ({ ok: true }));
+
+      let stateCb: ((s: Record<string, unknown>) => void) | undefined;
+      const baseState: Record<string, unknown> = {
+        stage: "composer",
+        theme: "light",
+        platform: "darwin",
+        surface: "solid",
+        shadowInset: 0,
+        connected: true,
+        signedIn: true,
+        airgapEnabled: false,
+        accessibilityGranted: true,
+        screenRecordingGranted: true,
+        screenRecordingRelaunchRequired: false,
+        voiceAvailable: false,
+        compactMode: false,
+        pinned: true,
+        opacity: 1,
+        opaqueOnHover: true,
+        opacitySupported: true,
+        reasoningEffort: "low",
+        quickActions: [
+          {
+            id: "copy_capture",
+            kind: "local_copy",
+            label: "",
+            icon: "copy",
+            enabled: true,
+            builtIn: true,
+          },
+          {
+            id: "save_note",
+            kind: "local_note",
+            label: "",
+            icon: "note",
+            enabled: true,
+            builtIn: true,
+          },
+        ],
+        smartActionOrdering: false,
+        capture: {
+          captureId: "cap-3544",
+          capturedAt: "2026-12-31T00:00:00Z",
+          mode: "element",
+          bounds: { x: 0, y: 0, width: 200, height: 80 },
+          displayId: "d1",
+          displayBounds: { x: 0, y: 0, width: 1440, height: 900 },
+          appName: "Sandbox Editor",
+          windowTitle: "notes.md",
+          role: "AXTextArea",
+          label: "Document editor",
+          text: "Sample",
+          scopeDepth: 1,
+          maxScopeDepth: 1,
+          isSecure: false,
+          redactedFieldCount: 0,
+          secretPatternsRedacted: 0,
+        },
+        includeScreenshot: true,
+        includeSurrounding: true,
+        agents: [
+          {
+            actorId: "agent-local",
+            displayName: "Another Me",
+            isAnotherMe: true,
+            modelLabel: "Local Model",
+            isLocal: true,
+            supportsVision: true,
+            blockedByAirgap: false,
+          },
+        ],
+        agentsLoaded: true,
+        selectedAgentActorId: "agent-local",
+        sideChatId: null,
+        messages: [],
+        activeRun: null,
+        error: null,
+      };
+
+      const consoleErrorSpy = vi
+        .spyOn(console, "error")
+        .mockImplementation(() => undefined);
+
+      Object.defineProperty(window, "lingerPointChatCard", {
+        configurable: true,
+        value: {
+          regionLabels,
+          platform: "darwin",
+          surface: "solid",
+          shadowInset: 0,
+          getState: vi.fn(async () => baseState),
+          onState: vi.fn((cb: (s: Record<string, unknown>) => void) => {
+            stateCb = cb;
+            return () => undefined;
+          }),
+          onLanguageChanged: vi.fn(() => () => undefined),
+          onQueryInteractionState: vi.fn(() => () => undefined),
+          selectAgent: vi.fn(async () => undefined),
+          toggleOption: vi.fn(async () => undefined),
+          setPinned: vi.fn(async () => undefined),
+          setInteractionState: vi.fn(),
+          submit,
+          runLocalAction,
+          cancelRun: vi.fn(async () => undefined),
+          recaptureRegion: vi.fn(async () => undefined),
+          discardRecapture: vi.fn(async () => undefined),
+          repoint: vi.fn(async () => undefined),
+          openInMain,
+          openSettings: vi.fn(),
+          signIn: vi.fn(),
+          openPermission: vi.fn(async () => undefined),
+          armDictation: vi.fn(async () => false),
+          openExternalUrl: vi.fn(async () => true),
+          transcribeWav: vi.fn(async () => ({
+            ok: false,
+            error: SYNTHETIC_LEAK,
+          })),
+          resize: vi.fn(),
+          close: vi.fn(),
+        },
+      });
+
+      mountShellHtml(rawCard, language);
+      await Promise.resolve();
+      await Promise.resolve();
+
+      const banner = document.getElementById("guard-banner")!;
+      const assertNoLeak = () => {
+        expect(banner.hidden).toBe(false);
+        const text = banner.textContent ?? "";
+        for (const token of LEAK_TOKENS) {
+          expect(text).not.toContain(token);
+        }
+      };
+
+      // Benign initial render stays clean with no banner.
+      expect(banner.hidden).toBe(true);
+
+      // 1. cardState.error with INTERNAL_ERROR, unmapped code, missing code, prototype key, and raw string.
+      for (const badError of [
+        { code: "INTERNAL_ERROR", message: SYNTHETIC_LEAK },
+        { code: "UNKNOWN_IPC_FAULT", message: SYNTHETIC_LEAK },
+        { message: SYNTHETIC_LEAK },
+        { code: "__proto__", message: SYNTHETIC_LEAK },
+        { code: "constructor", message: SYNTHETIC_LEAK },
+        SYNTHETIC_LEAK,
+      ]) {
+        stateCb?.({ ...baseState, error: badError });
+        assertNoLeak();
+        expect(banner.textContent).toBe(expected.submitFailed);
+      }
+
+      // 2. Known safe cardState.error codes still map to their exact localized messages.
+      for (const [code, expectedText] of [
+        ["PRIVACY_EXCLUSION_BLOCKED", expected.privacyExclusionBlockedBanner],
+        ["AIRGAP_CLOUD_BLOCKED", expected.airgapBlockedBanner],
+        ["AGENT_UNAVAILABLE", expected.draftTargetAgentUnavailable],
+        ["NO_CAPTURE", expected.localActionNoCapture],
+      ] as const) {
+        stateCb?.({
+          ...baseState,
+          error: { code, message: SYNTHETIC_LEAK },
+        });
+        assertNoLeak();
+        expect(banner.textContent).toBe(expectedText);
+      }
+
+      // Clear state error before testing action results.
+      stateCb?.({ ...baseState, error: null });
+      expect(banner.hidden).toBe(true);
+
+      // 3. submit() returning INTERNAL_ERROR / unmapped error object / raw string / throwing Error.
+      const input = document.getElementById(
+        "prompt-input",
+      ) as HTMLTextAreaElement;
+      const sendBtn = document.getElementById("btn-send") as HTMLButtonElement;
+      input.value = "Inspect this";
+      input.dispatchEvent(new Event("input"));
+
+      for (const res of [
+        { ok: false, code: "INTERNAL_ERROR", error: SYNTHETIC_LEAK },
+        {
+          ok: false,
+          error: { code: "UNKNOWN_IPC_FAULT", message: SYNTHETIC_LEAK },
+        },
+        { ok: false, error: SYNTHETIC_LEAK },
+      ]) {
+        submit.mockResolvedValueOnce(res);
+        sendBtn.click();
+        await Promise.resolve();
+        await Promise.resolve();
+        assertNoLeak();
+        expect(banner.textContent).toBe(expected.submitFailed);
+      }
+
+      submit.mockRejectedValueOnce(new Error(SYNTHETIC_LEAK));
+      sendBtn.click();
+      await Promise.resolve();
+      await Promise.resolve();
+      assertNoLeak();
+      expect(banner.textContent).toBe(expected.submitFailed);
+
+      // Known safe submit() code still maps cleanly.
+      submit.mockResolvedValueOnce({
+        ok: false,
+        code: "AIRGAP_CLOUD_BLOCKED",
+        error: SYNTHETIC_LEAK,
+      });
+      sendBtn.click();
+      await Promise.resolve();
+      await Promise.resolve();
+      assertNoLeak();
+      expect(banner.textContent).toBe(expected.airgapBlockedBanner);
+
+      // 4. runLocalAction() unmapped / INTERNAL_ERROR vs known safe error codes.
+      const copyChip = document.querySelector<HTMLButtonElement>(
+        '.quick-chip[data-action-id="copy_capture"]',
+      )!;
+      runLocalAction.mockResolvedValueOnce({
+        ok: false,
+        errorCode: "INTERNAL_ERROR",
+        error: SYNTHETIC_LEAK,
+      });
+      copyChip.click();
+      await Promise.resolve();
+      await Promise.resolve();
+      assertNoLeak();
+      expect(banner.textContent).toBe(expected.localActionFailed);
+
+      runLocalAction.mockResolvedValueOnce({
+        ok: false,
+        errorCode: "COPY_FAILED",
+        error: SYNTHETIC_LEAK,
+      });
+      copyChip.click();
+      await Promise.resolve();
+      await Promise.resolve();
+      assertNoLeak();
+      expect(banner.textContent).toBe(expected.localActionCopyFailed);
+
+      const noteChip = document.querySelector<HTMLButtonElement>(
+        '.quick-chip[data-action-id="save_note"]',
+      )!;
+      runLocalAction.mockResolvedValueOnce({
+        ok: false,
+        errorCode: "NOTE_UNAVAILABLE",
+        error: SYNTHETIC_LEAK,
+      });
+      noteChip.click();
+      await Promise.resolve();
+      await Promise.resolve();
+      assertNoLeak();
+      expect(banner.textContent).toBe(expected.localActionNoteUnavailable);
+
+      runLocalAction.mockResolvedValueOnce({
+        ok: false,
+        errorCode: "PRIVACY_BLOCKED",
+        error: SYNTHETIC_LEAK,
+      });
+      copyChip.click();
+      await Promise.resolve();
+      await Promise.resolve();
+      assertNoLeak();
+      expect(banner.textContent).toBe(expected.localActionPrivacyBlocked);
+
+      // 5. openInMain() failure never leaks raw error string.
+      openInMain.mockResolvedValueOnce({
+        ok: false,
+        code: "INTERNAL_ERROR",
+        error: SYNTHETIC_LEAK,
+      });
+      document.getElementById("btn-open-main")!.click();
+      await Promise.resolve();
+      await Promise.resolve();
+      assertNoLeak();
+      expect(banner.textContent).toBe(expected.openInMainFailed);
+
+      expect(consoleErrorSpy).not.toHaveBeenCalled();
+    },
+  );
 });
