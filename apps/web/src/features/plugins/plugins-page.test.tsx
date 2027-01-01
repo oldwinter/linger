@@ -1465,6 +1465,120 @@ describe("PluginsPage hardening (P1-05, P1-06, P1-07)", () => {
     );
   });
 
+  it("keeps the lock through chained mutations after the first request settles", async () => {
+    const fixture = createTestTeamHubRuntime();
+    const { items } =
+      await fixture.client.listTenantLocalComputers("tenant-northstar");
+    const computerId = items[0]!.computer_id;
+    let plugin: TeamHubLocalComputerPlugin = {
+      ...readyDshHarness,
+      enabled: false,
+      allowed_env: [],
+      configured_env_keys: [],
+      capabilities: ["connector"],
+      connectors: [
+        {
+          id: "chat",
+          name: "Chat",
+          transport: "stdio",
+          status: "disabled",
+          authorization: "required",
+          tool_count: 0,
+        },
+      ],
+    };
+    const calls: Record<string, unknown>[] = [];
+    let releaseSecondRequest: (() => void) | undefined;
+    fixture.server.on("GET", "/v0/tenants/{tenantId}/local-computers", () => ({
+      items: [
+        {
+          ...items[0]!,
+          computer_id: computerId,
+          status: "online",
+          local_plugins: [plugin],
+        },
+      ],
+    }));
+    fixture.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/local-computers/{computerId}/local-plugins/{pluginId}",
+      async ({ request }) => {
+        const body = (await request.json()) as Record<string, unknown>;
+        calls.push(body);
+        if (body.enabled === true) {
+          plugin = {
+            ...plugin,
+            enabled: true,
+            status: "ready",
+            connectors: [
+              {
+                id: "chat",
+                name: "Chat",
+                transport: "stdio",
+                status: "authentication_required",
+                authorization: "required",
+                tool_count: 0,
+              },
+            ],
+          };
+          return {
+            computer_id: computerId,
+            viewer_is_owner: true,
+            online: true,
+            plugin,
+          };
+        }
+        if (body.authorize_connector === "chat") {
+          await new Promise<void>((resolve) => {
+            releaseSecondRequest = resolve;
+          });
+          plugin = {
+            ...plugin,
+            connectors: [
+              {
+                id: "chat",
+                name: "Chat",
+                transport: "stdio",
+                status: "ready",
+                authorization: "ready",
+                tool_count: 1,
+              },
+            ],
+          };
+        } else {
+          plugin = { ...plugin, enabled: false };
+        }
+        return {
+          computer_id: computerId,
+          viewer_is_owner: true,
+          online: true,
+          plugin,
+        };
+      },
+    );
+
+    renderPlugins(fixture);
+    const toggle = await screen.findByRole("switch", {
+      name: "Enable DeepSeek Harness",
+    });
+    fireEvent.click(toggle);
+
+    // The first request settled and triggered the chained authorization request.
+    await waitFor(() => expect(calls).toHaveLength(2));
+    fireEvent.click(toggle);
+    expect(calls).toHaveLength(2);
+
+    releaseSecondRequest?.();
+    await waitFor(() => expect(toggle).toBeEnabled());
+    fireEvent.click(toggle);
+    await waitFor(() => expect(calls).toHaveLength(3));
+    expect(calls).toEqual([
+      { enabled: true, fingerprint: readyDshHarness.fingerprint },
+      { authorize_connector: "chat", fingerprint: readyDshHarness.fingerprint },
+      { enabled: false, fingerprint: readyDshHarness.fingerprint },
+    ]);
+  });
+
   it("sanitizes 502 raw Unix socket errors and handles malformed 200 OK {} without V8 TypeError (P1-07)", async () => {
     const fixture = createTestTeamHubRuntime();
     const { items } =

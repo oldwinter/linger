@@ -157,7 +157,7 @@ export function PluginsPage() {
     null,
   );
   const [bannerError, setBannerError] = useState<string | null>(null);
-  const mutationInFlightRef = useRef(false);
+  const inFlightMutationTokensRef = useRef(new Set<symbol>());
 
   const invalidateInventory = async () => {
     await queryClient.invalidateQueries({
@@ -170,11 +170,7 @@ export function PluginsPage() {
     onError: (error: unknown) =>
       setBannerError(pluginImportErrorText(error, t)),
     onSettled: async () => {
-      try {
-        await invalidateInventory();
-      } finally {
-        mutationInFlightRef.current = false;
-      }
+      await invalidateInventory();
     },
     mutationFn: async () => {
       if (!selectedComputer) {
@@ -230,52 +226,48 @@ export function PluginsPage() {
     onError: (error: unknown) =>
       setBannerError(pluginConfigureErrorText(error, t)),
     onSettled: async (result) => {
-      try {
-        if (!result || typeof result !== "object") {
-          await invalidateInventory();
-          return;
-        }
-        const normalizedPlugin = normalizeLocalPlugin(result.plugin);
-        if (!normalizedPlugin && result.allow_unverified === undefined) {
-          await invalidateInventory();
-          return;
-        }
-        // The Computer answers before its inventory event. An immediate GET
-        // can undo the confirmed switch until the event arrives.
-        const { queryKey } = localComputersQueryOptions(client, tenantId);
-        await queryClient.cancelQueries({ queryKey });
-        queryClient.setQueryData(queryKey, (page) => {
-          if (!page || !Array.isArray(page.items)) return page;
-          const { allow_unverified } = result;
-          const items = page.items.map((item) => {
-            if (!item || typeof item !== "object") return item;
-            if (item.computer_id !== result.computer_id) return item;
-            const computer =
-              allow_unverified === undefined
-                ? item
-                : { ...item, allow_unverified_plugins: allow_unverified };
-            const plugins = normalizeLocalPlugins(computer.local_plugins);
-            if (!plugins || !normalizedPlugin) return computer;
-            const changed = plugins.find(
-              (entry) =>
-                entry.id === normalizedPlugin.id &&
-                entry.fingerprint === normalizedPlugin.fingerprint,
-            );
-            if (!changed || changed.enabled === normalizedPlugin.enabled)
-              return computer;
-            return {
-              ...computer,
-              local_plugins: plugins.map((entry) =>
-                entry === changed ? normalizedPlugin : entry,
-              ),
-            };
-          });
-          return { ...page, items };
-        });
-        await queryClient.invalidateQueries({ queryKey, refetchType: "none" });
-      } finally {
-        mutationInFlightRef.current = false;
+      if (!result || typeof result !== "object") {
+        await invalidateInventory();
+        return;
       }
+      const normalizedPlugin = normalizeLocalPlugin(result.plugin);
+      if (!normalizedPlugin && result.allow_unverified === undefined) {
+        await invalidateInventory();
+        return;
+      }
+      // The Computer answers before its inventory event. An immediate GET
+      // can undo the confirmed switch until the event arrives.
+      const { queryKey } = localComputersQueryOptions(client, tenantId);
+      await queryClient.cancelQueries({ queryKey });
+      queryClient.setQueryData(queryKey, (page) => {
+        if (!page || !Array.isArray(page.items)) return page;
+        const { allow_unverified } = result;
+        const items = page.items.map((item) => {
+          if (!item || typeof item !== "object") return item;
+          if (item.computer_id !== result.computer_id) return item;
+          const computer =
+            allow_unverified === undefined
+              ? item
+              : { ...item, allow_unverified_plugins: allow_unverified };
+          const plugins = normalizeLocalPlugins(computer.local_plugins);
+          if (!plugins || !normalizedPlugin) return computer;
+          const changed = plugins.find(
+            (entry) =>
+              entry.id === normalizedPlugin.id &&
+              entry.fingerprint === normalizedPlugin.fingerprint,
+          );
+          if (!changed || changed.enabled === normalizedPlugin.enabled)
+            return computer;
+          return {
+            ...computer,
+            local_plugins: plugins.map((entry) =>
+              entry === changed ? normalizedPlugin : entry,
+            ),
+          };
+        });
+        return { ...page, items };
+      });
+      await queryClient.invalidateQueries({ queryKey, refetchType: "none" });
     },
     mutationFn: async ({
       plugin,
@@ -351,31 +343,48 @@ export function PluginsPage() {
     },
   });
 
+  function acquireMutationToken(): symbol | undefined {
+    if (
+      inFlightMutationTokensRef.current.size > 0 ||
+      configureMutation.isPending ||
+      importMutation.isPending
+    ) {
+      return undefined;
+    }
+    const token = Symbol();
+    inFlightMutationTokensRef.current.add(token);
+    return token;
+  }
+
   function runConfigure(
     variables: Parameters<typeof configureMutation.mutate>[0],
     options?: Parameters<typeof configureMutation.mutate>[1],
   ) {
-    if (
-      mutationInFlightRef.current ||
-      configureMutation.isPending ||
-      importMutation.isPending
-    ) {
-      return;
-    }
-    mutationInFlightRef.current = true;
-    configureMutation.mutate(variables, options);
+    const token = acquireMutationToken();
+    if (!token) return;
+    void (async () => {
+      try {
+        await configureMutation.mutateAsync(variables, options);
+      } catch {
+        // The mutation's onError callback presents the failure to the owner.
+      } finally {
+        inFlightMutationTokensRef.current.delete(token);
+      }
+    })();
   }
 
   function runImport() {
-    if (
-      mutationInFlightRef.current ||
-      configureMutation.isPending ||
-      importMutation.isPending
-    ) {
-      return;
-    }
-    mutationInFlightRef.current = true;
-    importMutation.mutate();
+    const token = acquireMutationToken();
+    if (!token) return;
+    void (async () => {
+      try {
+        await importMutation.mutateAsync();
+      } catch {
+        // The mutation's onError callback presents the failure to the owner.
+      } finally {
+        inFlightMutationTokensRef.current.delete(token);
+      }
+    })();
   }
 
   if (!selectedComputer) {
