@@ -16,21 +16,14 @@ import type {
   TeamHubDocumentPlacementNode,
 } from "@/features/teamhub/teamhub-types";
 import { translate } from "@/i18n/language";
-import { hasUnsafeErrorDetail } from "@/lib/safe-error-detail";
+import { formatSafeUiError } from "@/lib/safe-error-detail";
 
 import { documentPageMessages as m } from "./document-page.messages";
 
 import { documentDownloadContent } from "./document-download-content";
 
-const RUNTIME_ERROR_NAME_RE =
-  /^(?:Type|Reference|Syntax|Range|URI|Eval|Aggregate)Error$/;
-
 function safeDocumentActionError(error: unknown, fallback: string): string {
-  if (error instanceof Error && RUNTIME_ERROR_NAME_RE.test(error.name)) {
-    return fallback;
-  }
-  const message = error instanceof Error ? error.message.trim() : "";
-  return message && !hasUnsafeErrorDetail(message) ? message : fallback;
+  return formatSafeUiError(error, fallback);
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {

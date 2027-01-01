@@ -37,7 +37,6 @@ import {
 import { AttentionPopoverView } from "./action-center/popover-lingerx/views/attention-view";
 import { RoutinePopoverView } from "./action-center/popover-lingerx/views/routine-view";
 import { WorkItemPopoverView } from "./action-center/popover-lingerx/views/work-item-view";
-import { setWorkItemTransitionFailureForTest } from "@/features/work-items/work-item-queries";
 import { RoomMessageCard } from "./cards/room-message-card";
 import type { DecisionMessageCard } from "./cards/room-message-card-contract";
 import { RoomCreator } from "./room-creator";
@@ -121,7 +120,6 @@ afterEach(() => {
   clearBtwCabinSession(BTW_SCOPE);
   resetActivityPopoverDraftsForTest();
   resetLanguageForTest();
-  setWorkItemTransitionFailureForTest(undefined);
   vi.restoreAllMocks();
 });
 
@@ -810,8 +808,8 @@ describe("Synchronous useRef double-submit locks across /btw, Action Center, sid
         items: [],
         page: { has_more: false },
       }));
-    setWorkItemTransitionFailureForTest(() =>
-      Promise.reject(new TypeError("Failed to fetch")),
+    vi.spyOn(runtime.client.api, "POST").mockRejectedValueOnce(
+      new TypeError("Failed to fetch"),
     );
     const roomsById = new Map<string, TeamHubRoomListItem>(
       runtime.seed.rooms.map((room) => [room.id, room]),
@@ -847,6 +845,92 @@ describe("Synchronous useRef double-submit locks across /btw, Action Center, sid
       await screen.findByText("Could not update work item."),
     ).toBeVisible();
     expect(screen.queryByText("Failed to fetch")).toBeNull();
+  });
+
+  it("redacts parsed and directly constructed TeamHubError transition failures", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+    const item = makeWorkItem(tenantId);
+    const parsed = await readTeamHubError(
+      teamHubErrorResponse(502, "UPSTREAM_UNAVAILABLE", LEAKED_SOCKET_STACK),
+    );
+    const constructed = new TeamHubError({
+      code: "INTERNAL_ERROR",
+      message: "ENOENT: open '/etc/shadow'",
+      status: 500,
+    });
+    runtime.server
+      .on("GET", "/v0/work-items/{workItemId}", () => item)
+      .on("GET", "/v0/work-items/{workItemId}/timeline", () => ({
+        items: [],
+        page: { has_more: false },
+      }));
+    const post = vi.spyOn(runtime.client.api, "POST");
+    post.mockRejectedValueOnce(parsed);
+    const roomsById = new Map<string, TeamHubRoomListItem>(
+      runtime.seed.rooms.map((room) => [room.id, room]),
+    );
+    const view = render(
+      <QueryClientProvider client={makeQueryClient()}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter>
+            <WorkItemPopoverView
+              currentActorId="actor-jenny"
+              decisions={[]}
+              fallbackItem={item}
+              itemKey={`work_item:${item.id}`}
+              nowMs={Date.parse("2026-12-30T10:00:00Z")}
+              onJumpToRoom={vi.fn()}
+              onOpenWorkItem={vi.fn()}
+              roomsById={roomsById}
+              tenantId={tenantId}
+              workItemId={item.id}
+            />
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    fireEvent.click(screen.getByTestId("activity-popover-status-trigger"));
+    fireEvent.click(
+      await screen.findByRole("menuitemradio", { name: "In progress" }),
+    );
+    expect(
+      await screen.findByText(
+        "The server is temporarily unavailable. Try again shortly.",
+      ),
+    ).toBeVisible();
+    expect(screen.queryByText(/daemon\.sock|ENOENT/)).toBeNull();
+
+    post.mockRejectedValueOnce(constructed);
+    view.rerender(
+      <QueryClientProvider client={makeQueryClient()}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter>
+            <WorkItemPopoverView
+              currentActorId="actor-jenny"
+              decisions={[]}
+              fallbackItem={{ ...item, id: "wi-constructed" }}
+              itemKey="work_item:wi-constructed"
+              nowMs={Date.parse("2026-12-30T10:00:00Z")}
+              onJumpToRoom={vi.fn()}
+              onOpenWorkItem={vi.fn()}
+              roomsById={roomsById}
+              tenantId={tenantId}
+              workItemId="wi-constructed"
+            />
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+    fireEvent.click(screen.getByTestId("activity-popover-status-trigger"));
+    fireEvent.click(
+      await screen.findByRole("menuitemradio", { name: "In progress" }),
+    );
+    expect(
+      await screen.findByText("Something went wrong on the server. Try again."),
+    ).toBeVisible();
+    expect(screen.queryByText(/ENOENT|\/etc\/shadow/)).toBeNull();
   });
 
   it("deduplicates same-tick AttentionPopoverView Retry Run and redacts 502 error details", async () => {

@@ -33,7 +33,7 @@ import {
   ExternalLinkChips,
   formatWakeSource,
 } from "@/features/work-items/work-item-external-links";
-import { updateFailureMessage } from "@/features/work-items/work-item-failure";
+import { workItemActionError } from "@/features/work-items/work-item-failure";
 import {
   tenantWorkItemTargetQueryOptions,
   tenantWorkItemTimelineQueryOptions,
@@ -417,10 +417,7 @@ export function WorkItemPopoverView({
       }
       setActionErrorState({
         kind: "message",
-        text:
-          err instanceof TeamHubError
-            ? updateFailureMessage(err, t)
-            : formatSafeUiError(err, t(sm.mutationFailed)),
+        text: workItemActionError(err, t(sm.mutationFailed), t),
       });
     } finally {
       transitionInFlightRef.current.delete(targetId);

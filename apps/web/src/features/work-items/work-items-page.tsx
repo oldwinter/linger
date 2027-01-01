@@ -105,7 +105,7 @@ import { WorkItemSpecialistBadge } from "./work-item-delegated-specialist";
 import { WorkItemCreateDialog } from "./work-item-create-dialog";
 import { workItemDuplicateDraft } from "./work-item-duplicate";
 import { WorkItemExecutionBadge } from "./work-item-execution-badge";
-import { updateFailureMessage } from "./work-item-failure";
+import { workItemActionError } from "./work-item-failure";
 import {
   workItemPriorityBadgeClassName,
   workItemPriorityLabel,
@@ -2038,9 +2038,7 @@ function WorkItemBoard({
             return;
           }
           onSetDragError(
-            cause instanceof TeamHubError
-              ? updateFailureMessage(cause, t)
-              : formatSafeUiError(cause, t(vm.dragTransitionFailed)),
+            workItemActionError(cause, t(vm.dragTransitionFailed), t),
           );
         },
       },

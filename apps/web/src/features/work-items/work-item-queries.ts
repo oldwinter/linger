@@ -225,19 +225,6 @@ export function useCreateWorkItemComment(tenantId: string, workItemId: string) {
   });
 }
 
-let workItemTransitionFailureForTest: (() => Promise<never>) | undefined;
-
-/** Test-only seam so a transition catch can observe a native TypeError. */
-export function setWorkItemTransitionFailureForTest(
-  failure: (() => Promise<never>) | undefined,
-) {
-  workItemTransitionFailureForTest = failure;
-}
-
-function readWorkItemTransitionFailureForTest() {
-  return workItemTransitionFailureForTest?.();
-}
-
 interface WorkItemTransitionInput {
   expectedVersion: number;
   force?: boolean;
@@ -257,7 +244,6 @@ export function useWorkItemTransition(tenantId: string, workItemId: string) {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: (input: WorkItemTransitionInput) =>
-      readWorkItemTransitionFailureForTest() ??
       teamHubData(
         client.api.POST("/v0/work-items/{workItemId}/transitions", {
           body: {

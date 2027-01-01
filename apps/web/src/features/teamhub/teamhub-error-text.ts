@@ -1,9 +1,6 @@
 import type { Translate } from "@/i18n/language";
 import type { Message } from "@/i18n/messages";
-import {
-  formatSafeUiError,
-  hasUnsafeErrorDetail,
-} from "@/lib/safe-error-detail";
+import { formatSafeUiError } from "@/lib/safe-error-detail";
 
 import { teamHubErrorMessages as m } from "./teamhub-error.messages";
 
@@ -50,25 +47,6 @@ export function teamHubErrorText(
     error instanceof Error ? error : { message: error.message },
     fallback,
   );
-}
-
-/**
- * Text stored on `TeamHubError.message` by `readTeamHubError`.
- * Unsafe bodies stay raw so a caller with its own domain fallback can replace
- * them. UI callers pass the Error to `formatSafeUiError`, which also reads
- * `serverMessage` and redacts.
- */
-export function teamHubStoredErrorMessage(
-  error: {
-    readonly code: string;
-    readonly message?: string;
-    readonly status: number;
-  },
-  t: Translate,
-): string {
-  const raw = error.message?.trim() ?? "";
-  if (raw && hasUnsafeErrorDetail(raw)) return raw;
-  return teamHubErrorText(error, t);
 }
 
 // Only the status class is meaningful without a TeamHub error body.

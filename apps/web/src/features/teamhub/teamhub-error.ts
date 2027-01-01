@@ -1,7 +1,7 @@
 import { translate } from "@/i18n/language";
 
 import { teamHubErrorMessages } from "./teamhub-error.messages";
-import { teamHubStoredErrorMessage } from "./teamhub-error-text";
+import { teamHubErrorText } from "./teamhub-error-text";
 import type { TeamHubErrorResponse } from "./teamhub-types";
 
 export class TeamHubError extends Error {
@@ -88,7 +88,7 @@ export async function readTeamHubError(response: Response) {
     driftedKeys,
     message: blockedPayload?.message
       ? blockedPayload.message
-      : teamHubStoredErrorMessage(
+      : teamHubErrorText(
           { code, message: serverMessage, status: response.status },
           translate,
         ),

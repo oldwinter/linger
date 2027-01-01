@@ -3,6 +3,8 @@ import { afterEach, describe, expect, it } from "vitest";
 import { resetLanguageForTest, setLanguage, translate } from "@/i18n/language";
 import zhCN from "@/i18n/locales/zh-CN.json";
 
+import { formatSafeUiError } from "@/lib/safe-error-detail";
+
 import { readTeamHubError, TeamHubTransportError } from "./teamhub-error";
 import { teamHubErrorText } from "./teamhub-error-text";
 
@@ -131,14 +133,12 @@ describe("teamHubErrorText 5xx and unsafe detail redaction", () => {
         const error = await readTeamHubError(
           teamHubResponse(code, message, status),
         );
-        expect(teamHubErrorText(error, translate)).toBe(
+        expect(error.message).toBe(
           "The server is temporarily unavailable. Try again shortly.",
         );
-        expect(teamHubErrorText(error, translate)).not.toContain("daemon.sock");
-        expect(teamHubErrorText(error, translate)).not.toContain("ipc.js");
-        expect(teamHubErrorText(error, translate)).not.toContain(
-          "raw backend detail",
-        );
+        expect(error.message).not.toContain("daemon.sock");
+        expect(error.message).not.toContain("ipc.js");
+        expect(error.message).not.toContain("raw backend detail");
         expect(error.serverMessage).toBe(message);
       }
 
@@ -146,9 +146,7 @@ describe("teamHubErrorText 5xx and unsafe detail redaction", () => {
       const zhError = await readTeamHubError(
         teamHubResponse(code, leakedDetail, status),
       );
-      expect(teamHubErrorText(zhError, translate)).toBe(
-        zhCN.teamHubErrors.unavailable,
-      );
+      expect(zhError.message).toBe(zhCN.teamHubErrors.unavailable);
     },
   );
 
@@ -164,7 +162,7 @@ describe("teamHubErrorText 5xx and unsafe detail redaction", () => {
       const serverErr = await readTeamHubError(
         teamHubResponse("SERVICE_UNAVAILABLE", sample, 503),
       );
-      expect(teamHubErrorText(serverErr, translate)).toBe(
+      expect(serverErr.message).toBe(
         "The server is temporarily unavailable. Try again shortly.",
       );
       expect(serverErr.serverMessage).toBe(sample);
@@ -172,7 +170,7 @@ describe("teamHubErrorText 5xx and unsafe detail redaction", () => {
       const clientErr = await readTeamHubError(
         teamHubResponse("INVALID_REQUEST", sample, 400),
       );
-      expect(teamHubErrorText(clientErr, translate)).toBe(
+      expect(clientErr.message).toBe(
         "The server could not complete this request (400). Try again.",
       );
       expect(clientErr.serverMessage).toBe(sample);
@@ -201,16 +199,52 @@ describe("teamHubErrorText 5xx and unsafe detail redaction", () => {
       ),
     ).toBe("The server could not complete this request (400). Try again.");
 
+    const internalErr = await readTeamHubError(
+      teamHubResponse("INTERNAL_ERROR", "ENOENT: open '/etc/shadow'", 500),
+    );
+    expect(internalErr.message).toBe(
+      "Something went wrong on the server. Try again.",
+    );
+    expect(internalErr.message).not.toContain("ENOENT");
+    await setLanguage("zh-CN");
+    const zhInternal = await readTeamHubError(
+      teamHubResponse("INTERNAL_ERROR", "ENOENT: open '/etc/shadow'", 500),
+    );
+    expect(zhInternal.message).toBe(zhCN.teamHubErrors.internal);
+    await setLanguage("en");
+
+    const unauthenticated = await readTeamHubError(
+      teamHubResponse("UNAUTHENTICATED", "EACCES: open '/etc/shadow'", 401),
+    );
+    expect(unauthenticated.message).toBe(
+      "Your sign-in has expired. Sign in again.",
+    );
+    expect(unauthenticated.message).not.toContain("EACCES");
+
+    const searchErr = await readTeamHubError(
+      teamHubResponse("SEARCH_BACKEND_UNAVAILABLE", leakedDetail, 502),
+    );
+    expect(searchErr.message).toBe(
+      "The server is temporarily unavailable. Try again shortly.",
+    );
+    const daemonErr = await readTeamHubError(
+      teamHubResponse("DAEMON_UNAVAILABLE", leakedDetail, 502),
+    );
+    expect(daemonErr.message).toBe(
+      "The server is temporarily unavailable. Try again shortly.",
+    );
+
     const storageErr = await readTeamHubError(
       teamHubResponse("STORAGE_UNAVAILABLE", leakedDetail, 500),
     );
-    expect(teamHubErrorText(storageErr, translate)).toBe(
+    expect(storageErr.message).toBe(
       "The server is temporarily unavailable. Try again shortly.",
     );
-    expect(teamHubErrorText(storageErr, translate)).not.toContain(
-      "daemon.sock",
-    );
+    expect(storageErr.message).not.toContain("daemon.sock");
     expect(storageErr.serverMessage).toBe(leakedDetail);
+    expect(formatSafeUiError(storageErr, "Domain fallback")).toBe(
+      "Domain fallback",
+    );
 
     const conflictErr = await readTeamHubError(
       teamHubResponse(
@@ -219,10 +253,10 @@ describe("teamHubErrorText 5xx and unsafe detail redaction", () => {
         409,
       ),
     );
-    expect(teamHubErrorText(conflictErr, translate)).toBe(
+    expect(conflictErr.message).toBe(
       "The server could not complete this request (409). Try again.",
     );
-    expect(teamHubErrorText(conflictErr, translate)).not.toContain("SQLSTATE");
+    expect(conflictErr.message).not.toContain("SQLSTATE");
     expect(conflictErr.serverMessage).toContain("SQLSTATE 42P01");
   });
 
