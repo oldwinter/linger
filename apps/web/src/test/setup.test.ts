@@ -283,6 +283,117 @@ describe("Motion frame loop continuity across tests", () => {
       MotionGlobalConfig.skipAnimations = true;
     }
   });
+
+  it("drains DocumentProjectionNode resize delay without deadlocking motion-dom across afterEach", async () => {
+    const { motion } = await import("motion/react");
+    render(createElement(motion.div, { layout: true }, "Layout box"));
+    for (const width of [1_280, 1_440]) {
+      defineGlobalProperty(window, "innerWidth", {
+        configurable: true,
+        value: width,
+        writable: true,
+      });
+      window.dispatchEvent(new Event("resize"));
+    }
+  });
+
+  it("keeps non-reduced-motion animations and performance.now intact after a resize-triggered Motion delay", async () => {
+    const performanceProto: unknown = Object.getPrototypeOf(performance);
+    expect(Object.getOwnPropertyDescriptor(performance, "now")).toBeUndefined();
+    expect(
+      typeof performanceProto === "object" && performanceProto !== null
+        ? Object.getOwnPropertyDescriptor(performanceProto, "now")?.value
+        : undefined,
+    ).toBe(performance.now);
+
+    const { frameData, motion, MotionGlobalConfig } =
+      await import("motion/react");
+    expect(frameData.timestamp).toBeLessThanOrEqual(performance.now());
+
+    MotionGlobalConfig.skipAnimations = false;
+    try {
+      render(
+        createElement(
+          motion.div,
+          {
+            animate: { opacity: 1, x: 0 },
+            initial: { opacity: 0, x: 20 },
+            transition: { duration: 0.05 },
+          },
+          "Resize recovery reveal",
+        ),
+      );
+      const element = screen.getByText("Resize recovery reveal");
+      await vi.waitFor(
+        () => {
+          expect(element.style.transform).toMatch(
+            /^(none|translateX\(0px\)(?: .*)?)$/u,
+          );
+          expect(element.style.opacity).toBe("1");
+        },
+        { timeout: 1_000 },
+      );
+    } finally {
+      MotionGlobalConfig.skipAnimations = true;
+    }
+  });
+
+  it("drains a resize-triggered Motion delay left pending under advanced fake timers", async () => {
+    const { motion } = await import("motion/react");
+    render(createElement(motion.div, { layout: true }, "Fake timer box"));
+    vi.useFakeTimers();
+    vi.advanceTimersByTime(10_000);
+    for (const width of [1_366, 1_520]) {
+      defineGlobalProperty(window, "innerWidth", {
+        configurable: true,
+        value: width,
+        writable: true,
+      });
+      window.dispatchEvent(new Event("resize"));
+    }
+  });
+
+  it("runs real-time animations and keeps performance.now restored after fake-timer resize cleanup", async () => {
+    expect(vi.isFakeTimers()).toBe(false);
+    const performanceProto: unknown = Object.getPrototypeOf(performance);
+    expect(Object.getOwnPropertyDescriptor(performance, "now")).toBeUndefined();
+    expect(
+      typeof performanceProto === "object" && performanceProto !== null
+        ? Object.getOwnPropertyDescriptor(performanceProto, "now")?.value
+        : undefined,
+    ).toBe(performance.now);
+
+    const { frameData, motion, MotionGlobalConfig } =
+      await import("motion/react");
+    expect(frameData.timestamp).toBeLessThanOrEqual(performance.now());
+
+    MotionGlobalConfig.skipAnimations = false;
+    try {
+      render(
+        createElement(
+          motion.div,
+          {
+            animate: { opacity: 1, x: 0 },
+            initial: { opacity: 0, x: 20 },
+            transition: { duration: 0.05 },
+          },
+          "Fake timer recovery reveal",
+        ),
+      );
+      const element = screen.getByText("Fake timer recovery reveal");
+      await vi.waitFor(
+        () => {
+          expect(element.style.transform).toMatch(
+            /^(none|translateX\(0px\)(?: .*)?)$/u,
+          );
+          expect(element.style.opacity).toBe("1");
+        },
+        { timeout: 1_000 },
+      );
+    } finally {
+      MotionGlobalConfig.skipAnimations = true;
+    }
+  });
 });
 
 describe("shared jsdom clipboard and execCommand descriptor isolation", () => {

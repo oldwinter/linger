@@ -835,6 +835,118 @@ function isMotionFrameLoop(callback: FrameRequestCallback): boolean {
 }
 
 const MAX_MOTION_FRAME_DRAIN_PASSES = 4;
+// Monotonic increments (ms) used only when synchronous real-time passes leave
+// motion-dom's `processBatch` pending (for example, DocumentProjectionNode's
+// `delay(resizeUnblockUpdate, 250)` keepAlive callback waiting on
+// `performance.now()`, or a delay captured while fake timers had jumped ahead
+// of wall-clock time). Short initial steps settle the 250 ms resize unblock
+// delay plus its empty follow-up frame; larger steps handle longer finite
+// delays and fake-timer jumps while remaining bounded against infinite loops.
+const MOTION_TIME_ADVANCE_STEP_MS = [
+  50, 50, 50, 50, 50, 50, 100, 200, 500, 1_000, 5_000, 60_000, 3_600_000,
+  86_400_000, 50,
+] as const;
+
+function hasPendingMotionFrameLoop(tracker: AnimationFrameTracker): boolean {
+  for (const callback of tracker.pending.values()) {
+    if (isMotionFrameLoop(callback)) return true;
+  }
+  return false;
+}
+
+function drainAnimationFramePass(
+  tracker: AnimationFrameTracker,
+  timestamp: number,
+): Set<FrameRequestCallback> {
+  const motionCallbacks = new Set<FrameRequestCallback>();
+  for (const [handle, callback] of [...tracker.pending.entries()]) {
+    tracker.pending.delete(handle);
+    tracker.rawCancel(handle);
+    if (isMotionFrameLoop(callback)) {
+      motionCallbacks.add(callback);
+    }
+  }
+  for (const callback of motionCallbacks) {
+    callback(timestamp);
+  }
+  return motionCallbacks;
+}
+
+function drainMotionLoopWithSimulatedTime(
+  tracker: AnimationFrameTracker,
+): void {
+  if (
+    typeof performance === "undefined" ||
+    typeof performance.now !== "function"
+  ) {
+    return;
+  }
+  const priorNowDescriptor = Object.getOwnPropertyDescriptor(
+    performance,
+    "now",
+  );
+  const canDefineNow =
+    priorNowDescriptor === undefined
+      ? Object.isExtensible(performance)
+      : priorNowDescriptor.configurable !== false;
+  const canAssignNow =
+    !canDefineNow &&
+    priorNowDescriptor !== undefined &&
+    priorNowDescriptor.writable === true;
+  if (!canDefineNow && !canAssignNow) return;
+
+  const priorNow = canAssignNow ? performance.now : undefined;
+  const baseRealNow = performance.now();
+  let simulatedOffsetMs = 0;
+  const syntheticNow = () => baseRealNow + simulatedOffsetMs;
+  const advancedMotionCallbacks = new Set<FrameRequestCallback>();
+
+  try {
+    if (canDefineNow) {
+      Object.defineProperty(performance, "now", {
+        configurable: true,
+        enumerable: priorNowDescriptor?.enumerable ?? false,
+        value: syntheticNow,
+        writable: true,
+      });
+    } else {
+      performance.now = syntheticNow;
+    }
+
+    for (const stepMs of MOTION_TIME_ADVANCE_STEP_MS) {
+      if (!hasPendingMotionFrameLoop(tracker)) break;
+      simulatedOffsetMs += stepMs;
+      const invoked = drainAnimationFramePass(
+        tracker,
+        baseRealNow + simulatedOffsetMs,
+      );
+      for (const callback of invoked) {
+        advancedMotionCallbacks.add(callback);
+      }
+    }
+  } finally {
+    if (canDefineNow) {
+      if (priorNowDescriptor !== undefined) {
+        Object.defineProperty(performance, "now", priorNowDescriptor);
+      } else {
+        Reflect.deleteProperty(performance, "now");
+      }
+    } else if (priorNow !== undefined) {
+      performance.now = priorNow;
+    }
+  }
+
+  // Once the keepAlive loop has drained naturally (`runNextFrame === false` and
+  // all step queues are empty), run one empty pass on the restored real clock
+  // so motion-dom's `frameData.timestamp` resyncs to real `performance.now()`
+  // instead of remaining at the synthetic future timestamp.
+  if (advancedMotionCallbacks.size > 0 && !hasPendingMotionFrameLoop(tracker)) {
+    const realNow = performance.now();
+    for (const callback of advancedMotionCallbacks) {
+      callback(realNow);
+    }
+  }
+}
 
 function cancelPendingAnimationFrames() {
   const tracker = globalRegistry[ANIMATION_FRAME_TRACKER];
@@ -848,18 +960,17 @@ function cancelPendingAnimationFrames() {
   // in a strictly bounded loop until no follow-up `processBatch` remains.
   for (let pass = 0; pass < MAX_MOTION_FRAME_DRAIN_PASSES; pass += 1) {
     if (tracker.pending.size === 0) return;
-    const motionCallbacks = new Set<FrameRequestCallback>();
-    for (const [handle, callback] of [...tracker.pending.entries()]) {
-      tracker.pending.delete(handle);
-      tracker.rawCancel(handle);
-      if (isMotionFrameLoop(callback)) {
-        motionCallbacks.add(callback);
-      }
-    }
-    if (motionCallbacks.size === 0) return;
-    for (const callback of motionCallbacks) {
-      callback(performance.now());
-    }
+    const invoked = drainAnimationFramePass(tracker, performance.now());
+    if (invoked.size === 0) return;
+  }
+  // A keepAlive Motion callback waiting on wall-clock `performance.now()` (such
+  // as DocumentProjectionNode's `delay(resizeUnblockUpdate, 250)` triggered by
+  // window resize events) stays pending across synchronous real-time passes.
+  // Advance simulated `performance.now()` in bounded steps so it settles and
+  // clears `runNextFrame = false` naturally before falling back to cancelling
+  // any remaining handles.
+  if (hasPendingMotionFrameLoop(tracker)) {
+    drainMotionLoopWithSimulatedTime(tracker);
   }
   for (const handle of [...tracker.pending.keys()]) {
     tracker.pending.delete(handle);
