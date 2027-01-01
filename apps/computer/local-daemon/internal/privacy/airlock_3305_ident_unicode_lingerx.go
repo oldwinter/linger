@@ -184,17 +184,8 @@ func shouldTrustMultilineWrappedBinary3305(
 	if hasPadOrStdSym || hasBinaryFileMagic(decoded) {
 		return true
 	}
-	if hasExplicitControlHeavyBinary3265(decoded) {
-		if !(allWordOrSnake && !hasPadOrStdSym && !isNarrowBase64Stack3386(lines, sumTokenLens3432(lines)) &&
-			isBenignAllWordOrIdentControlExemption3502(lines, decoded)) {
-			return true
-		}
-	}
 	if len(lines) < 2 {
-		return false
-	}
-	if shouldTrustNarrowMultilineBinary3338(lines, decoded) {
-		return true
+		return hasExplicitControlHeavyBinary3265(decoded)
 	}
 	firstLen := len(lines[0])
 	uniformAll := firstLen >= 1
@@ -208,7 +199,17 @@ func shouldTrustMultilineWrappedBinary3305(
 			break
 		}
 	}
-	if allWordOrSnake || allOrdinaryProse {
+	benignList := allWordOrSnake || (!uniformAll && !hasPadOrStdSym && len(lines) >= 4 && isBenignMixedAlphaIdentList3595(lines))
+	if hasExplicitControlHeavyBinary3265(decoded) {
+		if !(benignList && !hasPadOrStdSym && !isNarrowBase64Stack3386(lines, sumTokenLens3432(lines)) &&
+			isBenignAllWordOrIdentControlExemption3502(lines, decoded)) {
+			return true
+		}
+	}
+	if shouldTrustNarrowMultilineBinary3338(lines, decoded) {
+		return true
+	}
+	if benignList || allOrdinaryProse {
 		return false
 	}
 	if len(decoded) >= midShortRawURLBinaryAutoBlockBytes {
@@ -232,6 +233,12 @@ func hasProviderIDExplicitBinarySuffix3305(compact string) bool {
 func isZeroWidthFormatRune3305(r rune) bool {
 	if r < 0x80 {
 		return false
+	}
+	if (r >= 0x200B && r <= 0x200F) ||
+		(r >= 0x202A && r <= 0x202E) ||
+		(r >= 0x2060 && r <= 0x206F) ||
+		r == 0xFEFF {
+		return true
 	}
 	if isInvisibleC1ControlRune3338(r) {
 		return true
@@ -308,6 +315,13 @@ func needsInvisibleOrFullwidthNormalizeSlow3305(full string, start int) bool {
 			i++
 			continue
 		}
+		if full[i] == 0xe2 && i+2 < n && full[i+1] == 0x80 &&
+			((full[i+2] >= 0x8b && full[i+2] <= 0x8f) || (full[i+2] >= 0xaa && full[i+2] <= 0xae)) {
+			return true
+		}
+		if full[i] == 0xef && i+2 < n && full[i+1] == 0xbb && full[i+2] == 0xbf {
+			return true
+		}
 		r, size := utf8.DecodeRuneInString(full[i:])
 		if isZeroWidthFormatRune3305(r) {
 			return true
@@ -342,6 +356,16 @@ func needsInvisibleOrFullwidthNormalizeSlow3305(full string, start int) bool {
 // strips invisible/combining runes plus ASCII-adjacent unicode.Mc runs in one
 // fast linear pass without allocating position-mapping slices.
 func normalizeInvisibleAndFullwidth3305(s string) string {
+	out, _ := normalizeInvisibleAndFullwidthTracked3595(s)
+	return out
+}
+
+// normalizeInvisibleAndFullwidthTracked3595 performs the exact same single-pass
+// bulk-copy normalization as normalizeInvisibleAndFullwidth3305 while also
+// reporting whether every stripped rune was a pure zero-width format rune
+// adjacent to ASCII whitespace (or string boundaries), in which case raw and
+// stripped have identical ASCII token boundaries for encoded-payload scanners.
+func normalizeInvisibleAndFullwidthTracked3595(s string) (string, bool) {
 	firstSpecial := -1
 	for i := 0; i < len(s); i++ {
 		if s[i] >= 0x80 || isNonWhitespaceASCIICtrl3338(s[i]) {
@@ -350,18 +374,20 @@ func normalizeInvisibleAndFullwidth3305(s string) string {
 		}
 	}
 	if firstSpecial < 0 {
-		return s
+		return s, false
 	}
 	if s[firstSpecial] >= 0x80 && !needsInvisibleOrFullwidthNormalizeSlow3305(s, firstSpecial) {
-		return s
+		return s, false
 	}
 	var b strings.Builder
 	b.Grow(len(s))
 	n := len(s)
 	b.WriteString(s[:firstSpecial])
+	allZWAdjacentWS := true
 	for i := firstSpecial; i < n; {
 		if s[i] < 0x80 {
 			if isNonWhitespaceASCIICtrl3338(s[i]) {
+				allZWAdjacentWS = false
 				i++
 				continue
 			}
@@ -373,11 +399,42 @@ func normalizeInvisibleAndFullwidth3305(s string) string {
 			b.WriteString(s[asciiStart:i])
 			continue
 		}
+		if s[i] == 0xe2 && i+2 < n && s[i+1] == 0x80 &&
+			((s[i+2] >= 0x8b && s[i+2] <= 0x8f) || (s[i+2] >= 0xaa && s[i+2] <= 0xae)) {
+			if allZWAdjacentWS {
+				prevWS := i == 0 || isASCIIWhitespace(s[i-1])
+				nextWS := i+3 >= n || isASCIIWhitespace(s[i+3])
+				if !prevWS && !nextWS {
+					allZWAdjacentWS = false
+				}
+			}
+			i += 3
+			continue
+		}
+		if s[i] == 0xef && i+2 < n && s[i+1] == 0xbb && s[i+2] == 0xbf {
+			if allZWAdjacentWS {
+				prevWS := i == 0 || isASCIIWhitespace(s[i-1])
+				nextWS := i+3 >= n || isASCIIWhitespace(s[i+3])
+				if !prevWS && !nextWS {
+					allZWAdjacentWS = false
+				}
+			}
+			i += 3
+			continue
+		}
 		r, size := utf8.DecodeRuneInString(s[i:])
 		if isZeroWidthFormatRune3305(r) {
+			if allZWAdjacentWS {
+				prevWS := i == 0 || isASCIIWhitespace(s[i-1])
+				nextWS := i+size >= n || isASCIIWhitespace(s[i+size])
+				if !prevWS && !nextWS {
+					allZWAdjacentWS = false
+				}
+			}
 			i += size
 			continue
 		}
+		allZWAdjacentWS = false
 		if mapped, ok := normalizeConfusableASCIIRune3305(r); ok {
 			b.WriteByte(byte(mapped))
 			i += size
@@ -406,7 +463,7 @@ func normalizeInvisibleAndFullwidth3305(s string) string {
 		b.WriteString(s[i : i+size])
 		i += size
 	}
-	return b.String()
+	return b.String(), allZWAdjacentWS
 }
 
 // normalizeInvisibleAndFullwidthWithMap3305 mirrors
@@ -428,6 +485,15 @@ func normalizeInvisibleAndFullwidthWithMap3305(s string) (normalized string, ori
 			origStart = append(origStart, i)
 			origEnd = append(origEnd, i+1)
 			i++
+			continue
+		}
+		if s[i] == 0xe2 && i+2 < n && s[i+1] == 0x80 &&
+			((s[i+2] >= 0x8b && s[i+2] <= 0x8f) || (s[i+2] >= 0xaa && s[i+2] <= 0xae)) {
+			i += 3
+			continue
+		}
+		if s[i] == 0xef && i+2 < n && s[i+1] == 0xbb && s[i+2] == 0xbf {
+			i += 3
 			continue
 		}
 		r, size := utf8.DecodeRuneInString(s[i:])
@@ -500,6 +566,15 @@ func normalizeUnicodeLineSeparatorsToNewline3305(s string) (string, bool) {
 				i++
 			}
 			b.WriteString(s[asciiStart:i])
+			continue
+		}
+		if s[i] == 0xe2 && i+2 < n && s[i+1] == 0x80 &&
+			((s[i+2] >= 0x8b && s[i+2] <= 0x8f) || (s[i+2] >= 0xaa && s[i+2] <= 0xae)) {
+			i += 3
+			continue
+		}
+		if s[i] == 0xef && i+2 < n && s[i+1] == 0xbb && s[i+2] == 0xbf {
+			i += 3
 			continue
 		}
 		r, size := utf8.DecodeRuneInString(s[i:])

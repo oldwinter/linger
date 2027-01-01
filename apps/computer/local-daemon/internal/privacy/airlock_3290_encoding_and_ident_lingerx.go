@@ -330,6 +330,11 @@ func isCamelCaseCodeIdentifier3290(s string) bool {
 				if consecShort1Lower > maxConsecShort1Lower {
 					maxConsecShort1Lower = consecShort1Lower
 				}
+				if wlen == 2 && prevKind == 'U' && prevLen == 1 &&
+					(isASCIIVowelOrY3290(s[run.start-1]) || isASCIIVowelOrY3290(s[run.start])) {
+					word2Count++
+					word2Chars += wlen
+				}
 				if idx == 0 && (nextKind == 'D' || (nextKind == 'U' && nextLen >= 2)) {
 					return false
 				}
@@ -357,8 +362,12 @@ func isCamelCaseCodeIdentifier3290(s string) bool {
 			}
 			if prevKind == 'L' {
 				lowerToDigit++
+				prevWordLen := prevLen
+				if idx >= 2 && runs[idx-2].kind == 'U' {
+					prevWordLen++
+				}
 				allowIPVersion := prevLen == 1 && idx >= 2 && runs[idx-2].kind == 'U' && runs[idx-2].n >= 2 && run.n == 1
-				if prevLen < 3 && !allowIPVersion {
+				if prevWordLen < 3 && !allowIPVersion {
 					return false
 				}
 			}
@@ -371,8 +380,16 @@ func isCamelCaseCodeIdentifier3290(s string) bool {
 	if maxConsecShort1Lower >= 3 || short1Lower > 2 || short1Lower > word2Count {
 		return false
 	}
-	if upperMultiToShortLower > 2 || digitTotal*10 > n*3 {
+	if upperMultiToShortLower > 2 {
 		return false
+	}
+	if digitTotal*10 > n*3 {
+		allowVersionedIdent := digitTotal*100 <= n*35 &&
+			wordsChecked >= 2 && wordsWithVowel == wordsChecked &&
+			maxDigitRun <= 4 && lowerToDigit <= 1 && shannonEntropy(s) < 4.55
+		if !allowVersionedIdent {
+			return false
+		}
 	}
 
 	// Phonotactic vowel/block structure guards (zero word lists): reject
@@ -380,7 +397,12 @@ func isCamelCaseCodeIdentifier3290(s string) bool {
 	// disguises while preserving real technical identifiers (including occasional
 	// vowelless tech abbreviations like Http/Grpc/Sync).
 	if wordsChecked >= 2 && wordsWithVowel*4 < wordsChecked*3 {
-		return false
+		allowThreeWordTechAcronym := wordsChecked == 3 && wordsWithVowel == 2 &&
+			digitTotal == 0 && wordsLenGE5 >= 2 &&
+			lowerCharsInWords >= 10 && lowerVowelsInWords*4 >= lowerCharsInWords
+		if !allowThreeWordTechAcronym {
+			return false
+		}
 	}
 	if wordsChecked >= 4 && wordsWithLowerVowel*2 < wordsChecked {
 		return false
@@ -430,8 +452,10 @@ func isCamelCaseCodeIdentifier3290(s string) bool {
 	}
 	if word3Count < 2 {
 		shortSingleWordOK := word3Count == 1 &&
-			((maxLowerRun >= 4 && word2Count >= 2) || maxLowerRun >= 7 || (n <= 12 && word2Count >= 3)) &&
-			n <= 24 && word2Chars*2 >= n
+			((maxLowerRun >= 4 && word2Count >= 2 && n <= 24) ||
+				(maxLowerRun >= 7 && n <= 28) ||
+				(n <= 12 && word2Count >= 3)) &&
+			word2Chars*2 >= n
 		if !shortSingleWordOK {
 			return false
 		}
@@ -446,7 +470,11 @@ func isCamelCaseCodeIdentifier3290(s string) bool {
 		if word3Chars*20 < n*7 || short1Lower > 1 || upperMultiToShortLower > 1 || lowerToDigit > 1 {
 			return false
 		}
-		return lowerRunCount > 0 && lowerTotal*2 >= lowerRunCount*7
+		if lowerRunCount > 0 && lowerTotal*2 >= lowerRunCount*7 {
+			return true
+		}
+		return lowerRunCount > 0 && word3Count >= 3 && wordsWithVowel == wordsChecked &&
+			lowerTotal*2 >= lowerRunCount*6 && shannonEntropy(s) < 4.55
 	}
 	if upperMultiCount >= 3 && digitTotal > 0 && word3Chars*5 < n*3 {
 		return false

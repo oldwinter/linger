@@ -165,7 +165,7 @@ func isHyphenatedTitleCaseHeaderName3445(tok string) bool {
 			if pLen > longestTitle {
 				longestTitle = pLen
 			}
-		} else if pLen <= 5 && (isBenignAllUpperPathSeg3445(part) || isBenignAcronymVersionTag3338(part)) {
+		} else if pLen <= 5 && (isBenignAllUpperPathSeg3445(part) || isBenignAcronymVersionTag3338(part) || isShortUpperDigitBase64Chunk3595(part)) {
 			upperAcronyms++
 		} else if parts == 1 && pLen == 3 && isAllUpperASCIIWord(part) && part[0] > 'G' {
 			upperAcronyms++

@@ -3,9 +3,9 @@ package privacy
 import "strings"
 
 const (
-	periodicHistCap3502  = 256
-	periodicHashCap3502  = 512
-	periodicMaxChunk3502 = 4096
+	periodicHistCap3502  = 1024
+	periodicHashCap3502  = 2048
+	periodicMaxChunk3502 = 16384
 )
 
 // periodicCollapse3502 detects repeating token periods 1..256 in O(1) per token
@@ -50,7 +50,7 @@ func periodicTokKey3502(tok string) uint64 {
 }
 
 func periodicHashSlot3502(key uint64) int {
-	return int(((key * 11400714819323198485) >> 55) & (periodicHashCap3502 - 1))
+	return int(((key * 11400714819323198485) >> 53) & (periodicHashCap3502 - 1))
 }
 
 func (p *periodicCollapse3502) record(startPos int, tok string) {

@@ -36,6 +36,14 @@ func collectPromptSlots(doc map[string]any, proto WireProtocol, trusted opaqueTo
 				appendReadOnlyTextSlot(unescaped, false, &slots)
 				appendStringEncodedInspectionSlots(unescaped, trusted, &slots)
 			}
+			if len(raw) > 4096 && looksLikeJSONContainerOrString(raw) {
+				if handled, fullySimple := scanFlatJSONStringArray3595(raw, 0, trusted, &slots); handled {
+					if !fullySimple {
+						appendStringEncodedInspectionSlots(raw, trusted, &slots)
+					}
+					return
+				}
+			}
 			appendStringEncodedInspectionSlots(raw, trusted, &slots)
 			appendNestedJSONReadOnlySlots(raw, 0, trusted, &slots)
 		}
@@ -87,6 +95,7 @@ func collectPromptSlots(doc map[string]any, proto WireProtocol, trusted opaqueTo
 	}
 
 	walkContentSlice = func(items []any) {
+		inspectJSONContentSlice3595(items, trusted, &slots)
 		for i, elem := range items {
 			idx := i
 			switch typed := elem.(type) {

@@ -19,7 +19,10 @@ const (
 )
 
 const (
-	unifiedDelimPrefilter3502    = ",;|.':\\=&!@#$?^<>~*%\t"
+	// Pure-tab horizontal lines are already scanned identically by
+	// appendSpaceSplitBase64Slots3464, so scanUnifiedDelimitedRuns3464 only
+	// needs to run when at least one non-tab punctuation delimiter is present.
+	unifiedDelimPrefilter3502    = ",;|.':\\=&!@#$?^<>~*%"
 	delimOrWrapPrefilter3502     = ",;|.`\"':\\=([<*{~&!@#$?^>%\t"
 	maxHTMLTagNameLen3502        = 24
 	maxHTMLTagOpenLen3502        = 128
@@ -284,6 +287,37 @@ func matchUnifiedDelim3502(raw string, pos int) (kind uint8, nextPos int, ok boo
 		return delimMultiPunct3502, next, true
 	}
 
+	if d == '<' {
+		if tagEnd, isSelf := matchSelfClosingHTMLTag3595(raw, look); isSelf {
+			if next, valid := skipAfter(tagEnd); valid {
+				return delimHTMLSep3595, next, true
+			}
+		}
+	}
+
+	if d >= 0x80 {
+		if sz, isUPunct := matchUnicodeDelimPunct3595(raw, look); isUPunct {
+			runEnd := look + sz
+			for runEnd < n {
+				ws := runEnd
+				for ws < n && (raw[ws] == ' ' || raw[ws] == '\t') {
+					ws++
+				}
+				if ws < n && raw[ws] >= 0x80 {
+					if sz2, ok2 := matchUnicodeDelimPunct3595(raw, ws); ok2 {
+						runEnd = ws + sz2
+						continue
+					}
+				}
+				break
+			}
+			if next, valid := skipAfter(runEnd); valid {
+				return delimUnicodePunct3595, next, true
+			}
+		}
+		return delimNone3432, look, false
+	}
+
 	if !isUnifiedDelimPunct3502(d) {
 		return delimNone3432, look, false
 	}
@@ -313,6 +347,9 @@ func matchUnifiedDelim3502(raw string, pos int) (kind uint8, nextPos int, ok boo
 					k++
 				}
 				if k > runEnd+1 && k < n && raw[k] == '>' {
+					if runEnd == look+1 {
+						return delimNone3432, look, false
+					}
 					break
 				}
 			}
@@ -598,32 +635,36 @@ func splitMultilineTSVCells3502(rawLine string, cells *[maxMultilineTableCols346
 		return 0, false, false
 	}
 	rest := rawLine[lo:hi]
-	if strings.IndexByte(rest, '\t') < 0 {
+	firstTab := strings.IndexByte(rest, '\t')
+	if firstTab < 0 {
 		return 0, false, false
 	}
-	for {
-		tab := strings.IndexByte(rest, '\t')
-		var seg string
-		if tab < 0 {
-			seg = rest
-		} else {
-			seg = rest[:tab]
+	rn := len(rest)
+	for segStart, pos := 0, firstTab; ; {
+		s, e := segStart, pos
+		if s < e && (rest[s] == ' ' || rest[e-1] == ' ') {
+			for s < e && rest[s] == ' ' {
+				s++
+			}
+			for e > s && rest[e-1] == ' ' {
+				e--
+			}
 		}
-		cell := strings.Trim(seg, " ")
+		cell := rest[s:e]
 		if count < maxMultilineTableCols3464 {
 			cells[count] = cell
 			count++
 		} else if cell != "" && !isTableAlignmentCell3445(cell) {
-			unwrapped := stripMultilineLineWrapperFast3432(cell)
-			if !isMultilineRuleSeparator3366(unwrapped) && isCompactBase64Token(unwrapped) &&
-				!(strings.IndexByte(unwrapped, '/') >= 0 && (isMediaTypeShape(unwrapped) || looksLikeBenignSlashToken(unwrapped))) {
+			if u := stripMultilineLineWrapperFast3432(cell); !isMultilineRuleSeparator3366(u) && isCompactBase64Token(u) &&
+				!(strings.IndexByte(u, '/') >= 0 && (isMediaTypeShape(u) || looksLikeBenignSlashToken(u))) {
 				overflowHasB64 = true
 			}
 		}
-		if tab < 0 {
+		if pos >= rn {
 			break
 		}
-		rest = rest[tab+1:]
+		for segStart, pos = pos+1, pos+1; pos < rn && rest[pos] != '\t'; pos++ {
+		}
 	}
 	return count, count >= 2, overflowHasB64
 }

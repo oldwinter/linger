@@ -49,6 +49,9 @@ func matchWrapOpen3432(s string, pos int) (kind uint8, size int) {
 			}
 		}
 	}
+	if s[pos] >= 0x80 {
+		return matchNonASCIIWrapOpen3595(s, pos)
+	}
 	return wrapNone3432, 0
 }
 
@@ -83,7 +86,7 @@ func matchWrapClose3432(s string, pos int, kind uint8) (size int, ok bool) {
 	case wrapCurlySQuote3432:
 		return 3, pos+2 < n && s[pos] == 0xe2 && s[pos+1] == 0x80 && s[pos+2] == 0x99
 	default:
-		return 0, false
+		return matchNonASCIIWrapClose3595(s, pos, kind)
 	}
 }
 

@@ -132,7 +132,9 @@ func isHighEntropyCandidate3187(input string, start, end int, minLen int, minEnt
 	}
 	if isUUIDShape(token) || isGitSHAShape(token) || isHexDigestToken(token) ||
 		isUpperSnakeCaseIdentifier(token) || isCamelCaseCodeIdentifier(token) ||
-		isSafeSnakeCaseCodeIdentifier3305(token) || isBenignDottedCodeIdent3502(token) {
+		isSafeSnakeCaseCodeIdentifier3305(token) || isBenignDottedCodeIdent3502(token) ||
+		isBenignTemplateKebabAffix3595(token, 0) || isBenignLeadingDashIdent3595(token) ||
+		isBenignSRISpanInInput3595(input, start, end) {
 		return false
 	}
 	if isBenignURLOrPathComponent(input, start, end, token) {
@@ -232,6 +234,13 @@ func looksLikeBenignSlashToken(tok string) bool {
 
 func hasBinaryFileMagic(b []byte) bool {
 	if len(b) < 3 {
+		return false
+	}
+	// O(1) first-byte prefilter eliminates 20+ bytes.HasPrefix TSAN range reads
+	// on every non-magic buffer under Go -race.
+	switch b[0] {
+	case '%', 0x89, 0xff, 'G', 'P', 0x1f, 0x7f, 'M', 0xfe, 0xce, 0xcf, 0xca, 'S', 0xfd, '(', '7', 'R', 'B':
+	default:
 		return false
 	}
 	switch {
@@ -351,7 +360,7 @@ func isStrictOpaqueBinaryBase64(tok string, decoded []byte) bool {
 	hasExplicitCtrl := hasExplicitControlHeavyBinary3265(decoded)
 	if isOrdinaryProseWord(compact) || isUUIDShape(compact) || isGitSHAShape(compact) ||
 		(!hasMagic && (isHexDigestToken(compact) || isPureHexString(compact) || isCamelCaseCodeIdentifier(compact))) ||
-		(!hasMagic && !hasExplicitCtrl && (isHyphenatedTitleCaseHeaderName3445(compact) || isBenignPlusGluedToken3445(compact) || isBenignLowerKebabBEMSlug3502(compact) || isBenignCLIFlagToken3366(compact))) ||
+		(!hasMagic && !hasExplicitCtrl && (isHyphenatedTitleCaseHeaderName3445(compact) || isBenignPlusGluedToken3445(compact) || isBenignLowerKebabBEMSlug3502(compact) || isBenignCLIFlagToken3366(compact) || isBenignMixedCaseHyphenIdent3595(compact))) ||
 		isBenignModelPathSegment(compact) || isDatedProtocolTag(compact) {
 		return false
 	}
@@ -480,9 +489,6 @@ func (d *HybridDetector) detectZeroWidthStripped(
 	minLen int,
 	minEntropy float64,
 ) []Finding {
-	if !hasZeroWidthFormatRune(text) {
-		return nil
-	}
 	stripped := stripZeroWidthFormatRunes(text)
 	if stripped == "" || stripped == text {
 		return nil

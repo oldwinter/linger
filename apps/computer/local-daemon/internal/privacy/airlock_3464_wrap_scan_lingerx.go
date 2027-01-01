@@ -6,25 +6,36 @@ import "strings"
 // prose4Stream3464 (16+64 token windows, O(1) period 1..32 SIMD repeat),
 // fast-skip of non-opener ASCII bytes, and SIMD skip of consecutive identical
 // no-op lines and break-delimited 1-token units (such as repeated "a[b]").
-func scanUnifiedWrappedRuns3464(raw string, stop *bool, flushWithTrim func([]string, int) bool, onDepthExceeded func()) {
+func scanUnifiedWrappedRuns3464(raw string, stop *bool, flushWithTrim func([]string, int) bool, onDepthExceeded func(), slots ...*[]textSlot) {
 	if *stop {
 		return
 	}
 	if !containsAnyASCIIByteSIMD3432(raw, "([<{`\"'*~") &&
 		!strings.Contains(raw, `\"`) && !strings.Contains(raw, `\'`) &&
-		!strings.Contains(raw, "\u201c") && !strings.Contains(raw, "\u2018") {
+		!hasNonASCIIWrapOrPunctByte3595(raw) {
 		return
+	}
+	var outSlots *[]textSlot
+	if len(slots) > 0 {
+		outSlots = slots[0]
 	}
 	var runBacking [64]string
 	run := runBacking[:0]
 	runBytes := 0
 	var stream *prose4Stream3464
+	var simpleStream *simpleLowerWordDigitStream3595
 	var pCollapse *periodicCollapse3502
 	lineDirty := false
 
 	flushRun := func() {
 		if pCollapse != nil {
 			pCollapse.reset()
+		}
+		if simpleStream != nil && simpleStream.active {
+			simpleStream.finish(outSlots)
+			run = run[:0]
+			runBytes = 0
+			return
 		}
 		if stream != nil && stream.active {
 			if stream.hasViolation() {
@@ -49,6 +60,13 @@ func scanUnifiedWrappedRuns3464(raw string, stop *bool, flushWithTrim func([]str
 		run = run[:0]
 		runBytes = 0
 	}
+	leaveSimpleStreamWithTail := func() {
+		if simpleStream == nil || !simpleStream.active {
+			return
+		}
+		simpleStream.finish(outSlots)
+		run, runBytes = simpleStream.copyTail4(run[:0])
+	}
 	leaveStreamWithTail := func() {
 		if stream == nil || !stream.active {
 			return
@@ -68,6 +86,9 @@ func scanUnifiedWrappedRuns3464(raw string, stop *bool, flushWithTrim func([]str
 
 	lineStart := 0
 	noOpUnitStart := -1
+	hasLt := strings.IndexByte(raw, '<') >= 0
+	hasSlash := hasLt && strings.IndexByte(raw, '/') >= 0
+	hasHTMLClose := hasSlash && strings.Contains(raw, "</")
 	n := len(raw)
 	for i := 0; i < n && !*stop; {
 		c := raw[i]
@@ -76,7 +97,7 @@ func scanUnifiedWrappedRuns3464(raw string, stop *bool, flushWithTrim func([]str
 			continue
 		}
 		if c == '\n' || c == '\r' {
-			if len(run) > 0 || (stream != nil && stream.active) {
+			if len(run) > 0 || (stream != nil && stream.active) || (simpleStream != nil && simpleStream.active) {
 				flushRun()
 			}
 			i++
@@ -99,37 +120,130 @@ func scanUnifiedWrappedRuns3464(raw string, stop *bool, flushWithTrim func([]str
 			}
 		}
 		if c == '<' {
-			if htmlTok, htmlNext, htmlSlash, htmlOK := parseHTMLTagWrappedToken3502(raw, i); htmlOK {
-				c0 := htmlTok[0]
-				alnum0 := (c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z') || (c0 >= '0' && c0 <= '9')
-				if (alnum0 || (!isMultilineRuleSeparator3366(htmlTok) && !isCodeCommentOrOperatorToken3366(htmlTok))) &&
-					!(htmlSlash && (isBenignSlashMediaType3502(htmlTok) || looksLikeBenignSlashToken(htmlTok))) {
-					if stream != nil && stream.active {
-						leaveStreamWithTail()
-					}
-					tokStartPos := i
-					i = htmlNext
-					run = append(run, htmlTok)
-					runBytes += len(htmlTok)
-					if htmlTok[len(htmlTok)-1] == '=' {
-						flushRun()
-					} else if len(run) >= 32 {
-						if pCollapse == nil {
-							pCollapse = &periodicCollapse3502{}
+			// Ultra-fast inline path for simple single-level HTML tags when
+			// streaming non-repeating lowercase+digit tokens (e.g. <b>word0000</b>).
+			if hasHTMLClose && simpleStream != nil && simpleStream.active && i+8 < n && raw[i+1] >= 'a' && raw[i+1] <= 'z' {
+				gt := i + 2
+				for gt < n && gt-(i+1) <= 10 && raw[gt] >= 'a' && raw[gt] <= 'z' {
+					gt++
+				}
+				if gt < n && raw[gt] == '>' {
+					tagName := raw[i+1 : gt]
+					tStart := gt + 1
+					if tStart < n && raw[tStart] >= 'a' && raw[tStart] <= 'z' {
+						tEnd := tStart + 1
+						for tEnd < n && raw[tEnd] >= 'a' && raw[tEnd] <= 'z' {
+							tEnd++
 						}
-						if nextSkip, pStart, pLen, keepReps, skippedBytes, collapsed := pCollapse.tryCollapse(raw, tokStartPos, htmlTok); collapsed {
-							if runBytes+skippedBytes <= maxMultimodalBase64InspectBytes*2 || pCollapse.periodAllBenignWordOrIdent(pStart, pLen) {
-								run = run[:len(run)-1]
-								runBytes -= len(htmlTok)
-								var added int
-								run, added = pCollapse.appendKeptTokens(run, pStart, pLen, keepReps)
-								runBytes += added
-								pCollapse.reset()
-								i = nextSkip
+						dStart := tEnd
+						for tEnd < n && raw[tEnd] >= '0' && raw[tEnd] <= '9' {
+							tEnd++
+						}
+						closeEnd := tEnd + 2 + len(tagName) + 1
+						if tEnd > dStart && tEnd-dStart <= 4 && dStart-tStart <= 16 &&
+							closeEnd <= n && raw[tEnd] == '<' && raw[tEnd+1] == '/' &&
+							raw[tEnd+2:tEnd+2+len(tagName)] == tagName && raw[closeEnd-1] == '>' {
+							simpleStream.feed(raw[tStart:tEnd], outSlots)
+							i = closeEnd
+							continue
+						}
+					}
+				}
+			}
+			if i+3 < n && raw[i+1] != '/' && raw[i+2] != '>' &&
+				(hasSlash || raw[i+1] == 'b' || raw[i+1] == 'B' || raw[i+1] == 'h' || raw[i+1] == 'H' || raw[i+1] == 'w' || raw[i+1] == 'W') {
+				if tagEnd, isSelf := matchSelfClosingHTMLTag3595(raw, i); isSelf {
+					i = tagEnd
+					continue
+				}
+			}
+			if hasHTMLClose {
+				if htmlTok, htmlNext, htmlSlash, htmlOK := parseHTMLTagWrappedToken3502(raw, i); htmlOK {
+					c0 := htmlTok[0]
+					alnum0 := (c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z') || (c0 >= '0' && c0 <= '9')
+					if (alnum0 || (!isMultilineRuleSeparator3366(htmlTok) && !isCodeCommentOrOperatorToken3366(htmlTok))) &&
+						!(htmlSlash && (isBenignSlashMediaType3502(htmlTok) || looksLikeBenignSlashToken(htmlTok))) {
+						if stream != nil && stream.active {
+							leaveStreamWithTail()
+						}
+						tokStartPos := i
+						i = htmlNext
+						if simpleStream != nil && simpleStream.active {
+							if htmlTok[len(htmlTok)-1] != '=' && isSimpleLowerWordDigitToken3378(htmlTok) {
+								simpleStream.feed(htmlTok, outSlots)
 								continue
 							}
+							leaveSimpleStreamWithTail()
 						}
-						pCollapse.record(tokStartPos, htmlTok)
+						run = append(run, htmlTok)
+						runBytes += len(htmlTok)
+						if htmlTok[len(htmlTok)-1] == '=' {
+							flushRun()
+						} else if len(run) == 64 && outSlots != nil {
+							if simpleStream == nil {
+								simpleStream = &simpleLowerWordDigitStream3595{}
+							}
+							if simpleStream.enter(run, outSlots) {
+								run = run[:0]
+								runBytes = 0
+								continue
+							}
+							if pCollapse == nil {
+								pCollapse = &periodicCollapse3502{}
+							}
+							pCollapse.record(tokStartPos, htmlTok)
+						} else if len(run) >= 32 {
+							if pCollapse == nil {
+								pCollapse = &periodicCollapse3502{}
+							}
+							if nextSkip, pStart, pLen, keepReps, skippedBytes, collapsed := pCollapse.tryCollapse(raw, tokStartPos, htmlTok); collapsed {
+								if runBytes+skippedBytes <= maxMultimodalBase64InspectBytes*2 || pCollapse.periodAllBenignWordOrIdent(pStart, pLen) {
+									run = run[:len(run)-1]
+									runBytes -= len(htmlTok)
+									var added int
+									run, added = pCollapse.appendKeptTokens(run, pStart, pLen, keepReps)
+									runBytes += added
+									pCollapse.reset()
+									i = nextSkip
+									continue
+								}
+							}
+							pCollapse.record(tokStartPos, htmlTok)
+						}
+						continue
+					}
+				}
+			}
+			if i+2 < n && ((raw[i+1] >= 'a' && raw[i+1] <= 'z') || (raw[i+1] >= 'A' && raw[i+1] <= 'Z')) {
+				// Avoid 3x rescanning unclosed HTML open tags with attributes
+				// (e.g. "<span class=x0000>word0000 "): advance past ">" when
+				// attributes carry no quote/bracket/non-ASCII wrap openers,
+				// otherwise advance past "<tagName " so quoted attributes stay inspectable.
+				nameEnd := i + 2
+				for nameEnd < n && nameEnd-(i+1) < maxHTMLTagNameLen3502 && isHTMLTagNameByte3502(raw[nameEnd]) {
+					nameEnd++
+				}
+				if nameEnd < n && (raw[nameEnd] == ' ' || raw[nameEnd] == '\t') {
+					if len(run) > 0 || (stream != nil && stream.active) || (simpleStream != nil && simpleStream.active) {
+						flushRun()
+					}
+					noOpUnitStart = -1
+					gtLim := min(n, i+maxHTMLTagOpenLen3502)
+					gt := nameEnd + 1
+					plainAttr := true
+					for gt < gtLim && raw[gt] != '>' {
+						ch := raw[gt]
+						if ch == '<' || ch == '\n' || ch == '\r' || ch == '"' || ch == '\'' || ch == '`' ||
+							ch == '(' || ch == '[' || ch == '{' || ch == '*' || ch == '~' || ch >= 0x80 {
+							plainAttr = false
+							break
+						}
+						gt++
+					}
+					if plainAttr && gt < gtLim && raw[gt] == '>' {
+						i = gt + 1
+					} else {
+						i = nameEnd + 1
 					}
 					continue
 				}
@@ -137,6 +251,24 @@ func scanUnifiedWrappedRuns3464(raw string, stop *bool, flushWithTrim func([]str
 		}
 		if closeCh := simpleWrapClose3432(c); closeCh != 0 && i+2 < n {
 			isBrktOpen := isBracketOpen3502(c)
+			// Fast inline path when streaming pure lowercase+digit wrapped
+			// tokens (e.g. (word0000] [item0000} or JSON "w000").
+			if simpleStream != nil && simpleStream.active && raw[i+1] >= 'a' && raw[i+1] <= 'z' {
+				j := i + 2
+				for j < n && raw[j] >= 'a' && raw[j] <= 'z' {
+					j++
+				}
+				dStart := j
+				for j < n && raw[j] >= '0' && raw[j] <= '9' {
+					j++
+				}
+				if j > dStart && j-dStart <= 4 && dStart-(i+1) <= 16 && j < n &&
+					(raw[j] == closeCh || (isBrktOpen && isBracketClose3502(raw[j]))) {
+					simpleStream.feed(raw[i+1:j], outSlots)
+					i = j + 1
+					continue
+				}
+			}
 			if isDelimTokByte3432(raw[i+1]) {
 				if stream != nil && stream.active && i+5 < n &&
 					(raw[i+5] == closeCh || (isBrktOpen && isBracketClose3502(raw[i+5]))) {
@@ -182,6 +314,13 @@ func scanUnifiedWrappedRuns3464(raw string, stop *bool, flushWithTrim func([]str
 						tokStartPos := i
 						wrapSlice := raw[i : j+1]
 						i = j + 1
+						if simpleStream != nil && simpleStream.active {
+							if eqCount == 0 && isSimpleLowerWordDigitToken3378(tok) {
+								simpleStream.feed(tok, outSlots)
+								continue
+							}
+							leaveSimpleStreamWithTail()
+						}
 						if stream != nil && stream.active {
 							if eqCount == 0 {
 								if iv, np, vw, midNP, ok := classifyProse4Tok3445(tok); ok && midNP && !(iv == 0 && stream.prevZeroInv) {
@@ -231,6 +370,16 @@ func scanUnifiedWrappedRuns3464(raw string, stop *bool, flushWithTrim func([]str
 								stream = &prose4Stream3464{}
 							}
 							if !stream.enter(run) {
+								if outSlots != nil {
+									if simpleStream == nil {
+										simpleStream = &simpleLowerWordDigitStream3595{}
+									}
+									if simpleStream.enter(run, outSlots) {
+										run = run[:0]
+										runBytes = 0
+										continue
+									}
+								}
 								if pCollapse == nil {
 									pCollapse = &periodicCollapse3502{}
 								}
@@ -256,7 +405,7 @@ func scanUnifiedWrappedRuns3464(raw string, stop *bool, flushWithTrim func([]str
 						}
 						continue
 					}
-					if len(run) > 0 || (stream != nil && stream.active) {
+					if len(run) > 0 || (stream != nil && stream.active) || (simpleStream != nil && simpleStream.active) {
 						flushRun()
 					}
 					noOpUnitStart = -1
@@ -283,6 +432,9 @@ func scanUnifiedWrappedRuns3464(raw string, stop *bool, flushWithTrim func([]str
 					if stream != nil && stream.active {
 						leaveStreamWithTail()
 					}
+					if simpleStream != nil && simpleStream.active {
+						leaveSimpleStreamWithTail()
+					}
 					run = append(run, tok)
 					runBytes += len(tok)
 					if tok[len(tok)-1] == '=' {
@@ -307,7 +459,7 @@ func scanUnifiedWrappedRuns3464(raw string, stop *bool, flushWithTrim func([]str
 					}
 					continue
 				}
-				if len(run) > 0 || (stream != nil && stream.active) {
+				if len(run) > 0 || (stream != nil && stream.active) || (simpleStream != nil && simpleStream.active) {
 					flushRun()
 				}
 				noOpUnitStart = -1
@@ -315,8 +467,8 @@ func scanUnifiedWrappedRuns3464(raw string, stop *bool, flushWithTrim func([]str
 				continue
 			}
 		}
-		wasLen1 := len(run) == 1 && (stream == nil || !stream.active)
-		if len(run) > 0 || (stream != nil && stream.active) {
+		wasLen1 := len(run) == 1 && (stream == nil || !stream.active) && (simpleStream == nil || !simpleStream.active)
+		if len(run) > 0 || (stream != nil && stream.active) || (simpleStream != nil && simpleStream.active) {
 			flushRun()
 		}
 		if wasLen1 && noOpUnitStart >= 0 && !lineDirty && !*stop {
@@ -331,7 +483,7 @@ func scanUnifiedWrappedRuns3464(raw string, stop *bool, flushWithTrim func([]str
 		}
 		i++
 	}
-	if (len(run) > 0 || (stream != nil && stream.active)) && !*stop {
+	if (len(run) > 0 || (stream != nil && stream.active) || (simpleStream != nil && simpleStream.active)) && !*stop {
 		flushRun()
 	}
 }
@@ -501,7 +653,8 @@ func inspectTokenAndAssignmentAtom3464(
 		if (len(atom) == 6 && strings.EqualFold(atom, "Bearer")) || (len(atom) == 5 && strings.EqualFold(atom, "Basic")) {
 			at := skipHorizontalSpace(input, i)
 			end := scanValueEnd(input, at)
-			if at > i && end-at >= 8 && !strings.HasPrefix(input[at:end], "{{") {
+			if at > i && end-at >= 8 && !strings.HasPrefix(input[at:end], "{{") &&
+				!isBenignAuthProseWord3595(input, start, input[at:end]) {
 				findings = append(findings, Finding{
 					Start:      at,
 					End:        end,

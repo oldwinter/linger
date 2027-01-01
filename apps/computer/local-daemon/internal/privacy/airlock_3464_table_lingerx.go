@@ -78,15 +78,27 @@ type multilineTableTracker3464 struct {
 	colBytes        [maxMultilineTableCols3464]int
 	colPeeked       [maxMultilineTableCols3464]bool
 	colHasNonBenign [maxMultilineTableCols3464]bool
+	colAllSimple    [maxMultilineTableCols3464]bool
+	colStreams      *[maxMultilineTableCols3464]simpleLowerWordDigitStream3595
+	outSlots        *[]textSlot
 	usedCols        int
 	overflowRows    int
 	active          bool
-	mode            uint8 // 0=none, 1=pipe, 2=tsv
+	mode            uint8 // 0=none, 1=pipe, 2=tsv, 3=csv, 4=semi, 5=space, 6=box
 	lastRow         string
 	sameRowStreak   int
 }
 
 func (t *multilineTableTracker3464) flushCol(idx int, flushFn func([]string, int)) {
+	if t.colStreams != nil && t.colStreams[idx].active {
+		t.colStreams[idx].finish(t.outSlots)
+		t.cols[idx] = t.cols[idx][:0]
+		t.colBytes[idx] = 0
+		t.colPeeked[idx] = false
+		t.colHasNonBenign[idx] = false
+		t.colAllSimple[idx] = false
+		return
+	}
 	if len(t.cols[idx]) >= 2 && t.colBytes[idx] >= 12 {
 		lines := t.cols[idx]
 		total := t.colBytes[idx]
@@ -94,6 +106,7 @@ func (t *multilineTableTracker3464) flushCol(idx int, flushFn func([]string, int
 		t.colBytes[idx] = 0
 		t.colPeeked[idx] = false
 		t.colHasNonBenign[idx] = false
+		t.colAllSimple[idx] = false
 		flushFn(lines, total)
 		return
 	}
@@ -101,6 +114,7 @@ func (t *multilineTableTracker3464) flushCol(idx int, flushFn func([]string, int
 	t.colBytes[idx] = 0
 	t.colPeeked[idx] = false
 	t.colHasNonBenign[idx] = false
+	t.colAllSimple[idx] = false
 }
 
 func (t *multilineTableTracker3464) flushAll(stop *bool, flushFn func([]string, int)) {
@@ -111,7 +125,7 @@ func (t *multilineTableTracker3464) flushAll(stop *bool, flushFn func([]string, 
 		if stop != nil && *stop {
 			break
 		}
-		if len(t.cols[c]) > 0 {
+		if len(t.cols[c]) > 0 || (t.colStreams != nil && t.colStreams[c].active) {
 			t.flushCol(c, flushFn)
 		}
 	}
@@ -154,7 +168,7 @@ func (t *multilineTableTracker3464) feedRow(
 		if stop != nil && *stop {
 			return
 		}
-		if len(t.cols[c]) > 0 {
+		if len(t.cols[c]) > 0 || (t.colStreams != nil && t.colStreams[c].active) {
 			t.flushCol(c, flushFn)
 		}
 	}
@@ -168,6 +182,147 @@ func (t *multilineTableTracker3464) feedRow(
 				t.flushCol(c, flushFn)
 			}
 			continue
+		}
+		// Ultra-fast O(1)-memory streaming path for pure lowercase+digit table
+		// columns (e.g. tsv_64col_500k) once 32 simple rows are observed.
+		if t.colStreams != nil && t.colStreams[c].active {
+			cn := len(cell)
+			if cn >= 2 && cn <= 20 && cell[0] >= 'a' && cell[0] <= 'z' {
+				k := 1
+				for k < cn && cell[k] >= 'a' && cell[k] <= 'z' {
+					k++
+				}
+				dStart := k
+				for k < cn && cell[k] >= '0' && cell[k] <= '9' {
+					k++
+				}
+				if k == cn && k > dStart && k-dStart <= 4 && dStart <= 16 {
+					s := &t.colStreams[c]
+					if s.headLen >= len(s.headDec) && !s.utf8Ok && s.tailCount == 4 && s.printLen < 6 {
+						s.tail4[s.tailPos] = cell
+						s.tailPos = (s.tailPos + 1) & 3
+						qPack, qLen, pLen, pSmall := s.qPack, s.qLen, s.printLen, s.printSmall
+						fellBack := false
+						for j := 0; j < cn; j++ {
+							qPack = (qPack << 6) | uint32(b64ValConst3502[cell[j]])
+							qLen++
+							if qLen != 4 {
+								continue
+							}
+							qLen = 0
+							b0, b1, b2 := byte(qPack>>16), byte(qPack>>8), byte(qPack)
+							qPack = 0
+							if b0 <= 0x7e && b0 >= 0x20 {
+								if pLen < 6 {
+									pSmall |= uint64(b0) << uint(pLen*8)
+									pLen++
+								} else {
+									s.qPack, s.qLen, s.printLen, s.printSmall = 0, 0, pLen, pSmall
+									s.feedDecodedByte(b0, t.outSlots)
+									s.feedDecodedByte(b1, t.outSlots)
+									s.feedDecodedByte(b2, t.outSlots)
+									for j2 := j + 1; j2 < cn; j2++ {
+										s.qPack = (s.qPack << 6) | uint32(b64ValConst3502[cell[j2]])
+										s.qLen++
+										if s.qLen == 4 {
+											p := s.qPack
+											s.qPack, s.qLen = 0, 0
+											s.feedDecodedByte(byte(p>>16), t.outSlots)
+											s.feedDecodedByte(byte(p>>8), t.outSlots)
+											s.feedDecodedByte(byte(p), t.outSlots)
+										}
+									}
+									fellBack = true
+									break
+								}
+							} else if pLen > 0 {
+								if pLen == 6 {
+									s.printLen, s.printSmall = pLen, pSmall
+									s.emitPrintable(t.outSlots)
+								}
+								pLen, pSmall = 0, 0
+							}
+							if (b1 >= 0x20 && b1 <= 0x7e) || b1 == '\t' || b1 == '\n' || b1 == '\r' {
+								if pLen < 6 {
+									pSmall |= uint64(b1) << uint(pLen*8)
+									pLen++
+								} else {
+									s.qPack, s.qLen, s.printLen, s.printSmall = 0, 0, pLen, pSmall
+									s.feedDecodedByte(b1, t.outSlots)
+									s.feedDecodedByte(b2, t.outSlots)
+									for j2 := j + 1; j2 < cn; j2++ {
+										s.qPack = (s.qPack << 6) | uint32(b64ValConst3502[cell[j2]])
+										s.qLen++
+										if s.qLen == 4 {
+											p := s.qPack
+											s.qPack, s.qLen = 0, 0
+											s.feedDecodedByte(byte(p>>16), t.outSlots)
+											s.feedDecodedByte(byte(p>>8), t.outSlots)
+											s.feedDecodedByte(byte(p), t.outSlots)
+										}
+									}
+									fellBack = true
+									break
+								}
+							} else if pLen > 0 {
+								if pLen == 6 {
+									s.printLen, s.printSmall = pLen, pSmall
+									s.emitPrintable(t.outSlots)
+								}
+								pLen, pSmall = 0, 0
+							}
+							if b2 <= 0x7e && b2 >= 0x20 {
+								if pLen < 6 {
+									pSmall |= uint64(b2) << uint(pLen*8)
+									pLen++
+								} else {
+									s.qPack, s.qLen, s.printLen, s.printSmall = 0, 0, pLen, pSmall
+									s.feedDecodedByte(b2, t.outSlots)
+									for j2 := j + 1; j2 < cn; j2++ {
+										s.qPack = (s.qPack << 6) | uint32(b64ValConst3502[cell[j2]])
+										s.qLen++
+										if s.qLen == 4 {
+											p := s.qPack
+											s.qPack, s.qLen = 0, 0
+											s.feedDecodedByte(byte(p>>16), t.outSlots)
+											s.feedDecodedByte(byte(p>>8), t.outSlots)
+											s.feedDecodedByte(byte(p), t.outSlots)
+										}
+									}
+									fellBack = true
+									break
+								}
+							} else if pLen > 0 {
+								if pLen == 6 {
+									s.printLen, s.printSmall = pLen, pSmall
+									s.emitPrintable(t.outSlots)
+								}
+								pLen, pSmall = 0, 0
+							}
+						}
+						if !fellBack {
+							if s.qPack != qPack {
+								s.qPack = qPack
+							}
+							if s.qLen != qLen {
+								s.qLen = qLen
+							}
+							if s.printLen != pLen {
+								s.printLen = pLen
+							}
+							if s.printSmall != pSmall {
+								s.printSmall = pSmall
+							}
+						}
+						continue
+					}
+					s.feed(cell, t.outSlots)
+					continue
+				}
+			}
+			t.colStreams[c].finish(t.outSlots)
+			t.cols[c], t.colBytes[c] = t.colStreams[c].copyTail4(t.cols[c][:0])
+			t.colAllSimple[c] = false
 		}
 		if isTableAlignmentCell3445(cell) {
 			t.flushCol(c, flushFn)
@@ -186,12 +341,29 @@ func (t *multilineTableTracker3464) feedRow(
 				continue
 			}
 		}
-		if !t.colHasNonBenign[c] && !isSimpleLowerWordDigitToken3378(unwrapped) && !isOrdinaryProseWord(unwrapped) && !allASCIIBase10(unwrapped) &&
+		isSimple := isSimpleLowerWordDigitToken3378(unwrapped)
+		if len(t.cols[c]) == 0 {
+			t.colAllSimple[c] = isSimple
+		} else if !isSimple {
+			t.colAllSimple[c] = false
+		}
+		if !isSimple && !t.colHasNonBenign[c] && !isOrdinaryProseWord(unwrapped) && !allASCIIBase10(unwrapped) &&
 			!isSimpleStructuredIdentToken3378(unwrapped) && !isSafeSnakeCaseCodeIdentifier3305(unwrapped) {
 			t.colHasNonBenign[c] = true
 		}
 		t.cols[c] = append(t.cols[c], unwrapped)
 		t.colBytes[c] += len(unwrapped)
+		if t.colAllSimple[c] && len(t.cols[c]) == 32 && t.outSlots != nil {
+			if t.colStreams == nil {
+				t.colStreams = new([maxMultilineTableCols3464]simpleLowerWordDigitStream3595)
+			}
+			if t.colStreams[c].enter(t.cols[c], t.outSlots) {
+				t.cols[c] = t.cols[c][:0]
+				t.colBytes[c] = 0
+				continue
+			}
+			t.colAllSimple[c] = false
+		}
 		if maxEncoded > 0 && t.colBytes[c] > maxEncoded {
 			t.flushCol(c, flushFn)
 			continue

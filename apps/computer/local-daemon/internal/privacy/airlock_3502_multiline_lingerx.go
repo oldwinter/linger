@@ -38,6 +38,7 @@ func (c *multilinePassCtx3502) inspectLines(lines []string, totalLen int, hadBla
 			allOrdinaryProse = false
 		}
 		wordOrSnake := isOrdinaryProseWord(ln) || isAllUpperASCIIWord(ln) ||
+			isBenignAcronymVersionTag3338(ln) ||
 			(allASCIIBase10(ln) && len(ln) <= 10) ||
 			isUpperSnakeCaseIdentifier(ln) ||
 			isSafeSnakeCaseCodeIdentifier3305(ln) ||
@@ -68,14 +69,14 @@ func (c *multilinePassCtx3502) inspectLines(lines []string, totalLen int, hadBla
 		if totalLen < 4 || totalLen%4 == 1 {
 			return
 		}
-		if !hasPadOrStdSym && !narrow && totalLen <= 4096 &&
-			inspectSimpleLowerWordDigitB643502(lines, totalLen, c.depth, c.slots) {
+		if !hasPadOrStdSym && inspectSimpleLowerWordDigitStream3595(lines, totalLen, c.depth, c.slots) {
 			return
 		}
 	} else if !isDecodableBase64Slices3366(lines, totalLen) {
 		return
 	}
-	precheckBenign := (allWordOrSnake || allBenignStructured) && !hasPadOrStdSym
+	benignPlusRun := hasPadOrStdSym && isBenignPlusCodeRun3366(lines)
+	precheckBenign := ((allWordOrSnake || allBenignStructured) && !hasPadOrStdSym) || benignPlusRun
 	if !precheckBenign {
 		if c.runsChecked >= 64 {
 			recordStrictFastAbort3464(c.trusted, strictOversizedBase64RecordKind, "oversized_base64", len(c.raw))
@@ -102,6 +103,8 @@ func (c *multilinePassCtx3502) inspectLines(lines []string, totalLen int, hadBla
 	if !isAuditable && !isUTF16 && !isUTF32 {
 		if allSimpleLowerWordDigit && !hasPadOrStdSym && !narrow {
 			trustBin = hasBinaryFileMagic(decoded)
+		} else if benignPlusRun {
+			trustBin = hasBinaryFileMagic(decoded) || hasSevereControlOrNullBinary3386(decoded)
 		} else {
 			trustBin = !(hadBlank && len(lines) == 2 && !hasPadOrStdSym && isOrdinaryProseWord(lines[1])) &&
 				shouldTrustMultilineWrappedBinary3290(lines, decoded, hasPadOrStdSym, allWordOrSnake || allBenignStructured, allOrdinaryProse)
@@ -201,6 +204,7 @@ func scanMultilineWrappedBase64Pass3502(raw string, allowBlankLines bool, depth 
 	stopped := false
 
 	var tableTracker multilineTableTracker3464
+	tableTracker.outSlots = slots
 	var tableCells [maxMultilineTableCols3464]string
 	var flushTableCol func([]string, int)
 	var onTableOverflow func()
@@ -209,11 +213,40 @@ func scanMultilineWrappedBase64Pass3502(raw string, allowBlankLines bool, depth 
 	hasCR := strings.IndexByte(raw, '\r') >= 0
 	hasPipe := strings.IndexByte(raw, '|') >= 0
 	hasTab := strings.IndexByte(raw, '\t') >= 0
+	hasBoxDrawing := strings.IndexByte(raw, 0xe2) >= 0 && (strings.Contains(raw, "\xe2\x94") || strings.Contains(raw, "\xe2\x95"))
+	hasComma := strings.IndexByte(raw, ',') >= 0
+	hasSemi := strings.IndexByte(raw, ';') >= 0
+	hasDoubleSpace := strings.IndexByte(raw, ' ') >= 0 && strings.Contains(raw, "  ")
 	sameUnwrapped := ""
 	sameUnwrappedStreak := 0
 	sameUnwrappedSkipped := 0
 	lastKVKeyPfx := ""
 	lastKVKeyLen := 0
+	var kvStream *simpleLowerWordDigitStream3595
+	kvUniqueStreak := 0
+
+	flushSameUnwrapped := func() {
+		if sameUnwrappedSkipped > 0 {
+			keepExtra := sameUnwrappedSkipped & 3
+			for k := 0; k < keepExtra; k++ {
+				run = append(run, sameUnwrapped)
+				runBytes += len(sameUnwrapped)
+			}
+			sameUnwrappedSkipped = 0
+		}
+		sameUnwrapped, sameUnwrappedStreak, kvUniqueStreak = "", 0, 0
+	}
+	flushPendingRun := func() {
+		flushSameUnwrapped()
+		if len(run) >= 2 {
+			if ctx == nil {
+				ctx = &multilinePassCtx3502{raw: raw, maxEncoded: maxEncoded, depth: depth, trusted: trusted, slots: slots}
+			}
+			ctx.flushLines(run, runBytes, bridgedBlank)
+			stopped = ctx.stopped
+		}
+		run, runBytes, bridgedBlank = run[:0], 0, false
+	}
 
 	rawLen := len(raw)
 	start := 0
@@ -269,18 +302,20 @@ func scanMultilineWrappedBase64Pass3502(raw string, allowBlankLines bool, depth 
 			}
 			continue
 		}
+		// Streaming O(1)-memory fast path for unique benign lower_snake KV RHS
+		// streams (e.g. multiline_kv_unique_rhs_500k: key_00001 = val_00001).
+		if kvStream != nil && kvStream.active && !tableTracker.active {
+			if kvVal, okKV := parseFastUniqueYAMLKVLine3595(line); okKV {
+				kvStream.feed(kvVal, slots)
+				continue
+			}
+			kvStream.finish(slots)
+			run, runBytes = kvStream.copyTail4(run[:0])
+			kvUniqueStreak = 0
+		}
 
 		if !tableTracker.active && isPlainShortAlnumLine3502(line, allowBlankLines) {
-			if sameUnwrappedSkipped > 0 {
-				keepExtra := sameUnwrappedSkipped & 3
-				for k := 0; k < keepExtra; k++ {
-					run = append(run, sameUnwrapped)
-					runBytes += len(sameUnwrapped)
-				}
-				sameUnwrappedSkipped = 0
-			}
-			sameUnwrapped = ""
-			sameUnwrappedStreak = 0
+			flushSameUnwrapped()
 			if runHasPrefix && len(run) > 0 {
 				if len(run) >= 2 {
 					if ctx == nil {
@@ -336,28 +371,7 @@ func scanMultilineWrappedBase64Pass3502(raw string, allowBlankLines bool, depth 
 			case '.', ':', '|', ',', ';', '=', '!', '?', '<', '>', '~', '@', '$', '&', '^', '\\':
 				hasPendingPlain = false
 				pendingPlain = ""
-				if sameUnwrappedSkipped > 0 {
-					keepExtra := sameUnwrappedSkipped & 3
-					for k := 0; k < keepExtra; k++ {
-						run = append(run, sameUnwrapped)
-						runBytes += len(sameUnwrapped)
-					}
-					sameUnwrappedSkipped = 0
-				}
-				sameUnwrapped = ""
-				sameUnwrappedStreak = 0
-				if len(run) >= 2 {
-					if ctx == nil {
-						ctx = &multilinePassCtx3502{raw: raw, maxEncoded: maxEncoded, depth: depth, trusted: trusted, slots: slots}
-					}
-					ctx.flushLines(run, runBytes, bridgedBlank)
-					stopped = ctx.stopped
-				}
-				if len(run) > 0 {
-					run = run[:0]
-					runBytes = 0
-					bridgedBlank = false
-				}
+				flushPendingRun()
 				continue
 			}
 		}
@@ -373,7 +387,10 @@ func scanMultilineWrappedBase64Pass3502(raw string, allowBlankLines bool, depth 
 		if tableTracker.active && tableTracker.mode == 1 && isASCIIGridBorderLine3502(line) {
 			continue
 		}
-		if (hasPipe || hasTab) && flushTableCol == nil {
+		if tableTracker.active && tableTracker.mode == 6 && isUnicodeBoxBorderLine3595(line) {
+			continue
+		}
+		if (hasPipe || hasTab || hasBoxDrawing || hasComma || hasSemi || hasDoubleSpace) && flushTableCol == nil {
 			if ctx == nil {
 				ctx = &multilinePassCtx3502{raw: raw, maxEncoded: maxEncoded, depth: depth, trusted: trusted, slots: slots}
 			}
@@ -389,77 +406,60 @@ func scanMultilineWrappedBase64Pass3502(raw string, allowBlankLines bool, depth 
 					(allowBlankLines && (isKnownProviderIDPrefixToken(tok) || isSafeSnakeCaseCodeIdentifier3305(tok) || isCamelCaseCodeIdentifier(tok)))
 			}
 		}
+		var tblMode uint8
+		var nCells int
+		var ovfB64 bool
 		if hasPipe && !isASCIIGridBorderLine3502(line) {
-			if nCells, isTable, ovfB64 := splitMultilineTableCells3464(line, &tableCells); isTable {
-				if sameUnwrappedSkipped > 0 {
-					keepExtra := sameUnwrappedSkipped & 3
-					for k := 0; k < keepExtra; k++ {
-						run = append(run, sameUnwrapped)
-						runBytes += len(sameUnwrapped)
-					}
-					sameUnwrappedSkipped = 0
-				}
-				sameUnwrapped, sameUnwrappedStreak = "", 0
-				if len(run) >= 2 {
-					ctx.flushLines(run, runBytes, bridgedBlank)
-				}
-				run, runBytes, bridgedBlank = run[:0], 0, false
-				if tableTracker.active && tableTracker.mode != 1 {
-					tableTracker.flushAll(&ctx.stopped, flushTableCol)
-				}
-				tableTracker.mode = 1
-				tableTracker.feedRow(&tableCells, nCells, ovfB64, allowBlankLines, maxEncoded, &ctx.stopped, skipTableTok, flushTableCol, onTableOverflow)
-				if !ctx.stopped && start <= rawLen {
-					rowPat := raw[lineStart:start]
-					if rowPat == tableTracker.lastRow {
-						tableTracker.sameRowStreak++
-						if tableTracker.sameRowStreak == 16 {
-							start = tableTracker.collapseRepeatingTableRow3464(raw, rowPat, start, maxEncoded, &ctx.stopped, onTableOverflow)
-						}
-					} else {
-						tableTracker.lastRow = rowPat
-						tableTracker.sameRowStreak = 1
-					}
-				}
-				stopped = ctx.stopped
-				continue
+			if nc, ok, ovf := splitMultilineTableCells3464(line, &tableCells); ok {
+				tblMode, nCells, ovfB64 = 1, nc, ovf
 			}
 		}
-		if hasTab {
-			if nCells, isTable, ovfB64 := splitMultilineTSVCells3502(line, &tableCells); isTable {
-				if sameUnwrappedSkipped > 0 {
-					keepExtra := sameUnwrappedSkipped & 3
-					for k := 0; k < keepExtra; k++ {
-						run = append(run, sameUnwrapped)
-						runBytes += len(sameUnwrapped)
-					}
-					sameUnwrappedSkipped = 0
-				}
-				sameUnwrapped, sameUnwrappedStreak = "", 0
-				if len(run) >= 2 {
-					ctx.flushLines(run, runBytes, bridgedBlank)
-				}
-				run, runBytes, bridgedBlank = run[:0], 0, false
-				if tableTracker.active && tableTracker.mode != 2 {
-					tableTracker.flushAll(&ctx.stopped, flushTableCol)
-				}
-				tableTracker.mode = 2
-				tableTracker.feedRow(&tableCells, nCells, ovfB64, allowBlankLines, maxEncoded, &ctx.stopped, skipTableTok, flushTableCol, onTableOverflow)
-				if !ctx.stopped && start <= rawLen {
-					rowPat := raw[lineStart:start]
-					if rowPat == tableTracker.lastRow {
-						tableTracker.sameRowStreak++
-						if tableTracker.sameRowStreak == 16 {
-							start = tableTracker.collapseRepeatingTableRow3464(raw, rowPat, start, maxEncoded, &ctx.stopped, onTableOverflow)
-						}
-					} else {
-						tableTracker.lastRow = rowPat
-						tableTracker.sameRowStreak = 1
-					}
-				}
-				stopped = ctx.stopped
-				continue
+		if tblMode == 0 && hasBoxDrawing && !isUnicodeBoxBorderLine3595(line) {
+			if nc, ok, ovf := splitMultilineUnicodeBoxCells3595(line, &tableCells); ok {
+				tblMode, nCells, ovfB64 = 6, nc, ovf
 			}
+		}
+		if tblMode == 0 && hasTab {
+			if nc, ok, ovf := splitMultilineTSVCells3502(line, &tableCells); ok {
+				tblMode, nCells, ovfB64 = 2, nc, ovf
+			}
+		}
+		if tblMode == 0 && hasComma {
+			if nc, ok, ovf := splitMultilineDelimTableCells3595(line, ',', &tableCells); ok {
+				tblMode, nCells, ovfB64 = 3, nc, ovf
+			}
+		}
+		if tblMode == 0 && hasSemi {
+			if nc, ok, ovf := splitMultilineDelimTableCells3595(line, ';', &tableCells); ok {
+				tblMode, nCells, ovfB64 = 4, nc, ovf
+			}
+		}
+		if tblMode == 0 && hasDoubleSpace {
+			if nc, ok, ovf := splitMultilineSpaceAlignedCells3595(line, &tableCells); ok {
+				tblMode, nCells, ovfB64 = 5, nc, ovf
+			}
+		}
+		if tblMode != 0 {
+			flushPendingRun()
+			if tableTracker.active && tableTracker.mode != tblMode {
+				tableTracker.flushAll(&ctx.stopped, flushTableCol)
+			}
+			tableTracker.mode = tblMode
+			tableTracker.feedRow(&tableCells, nCells, ovfB64, allowBlankLines, maxEncoded, &ctx.stopped, skipTableTok, flushTableCol, onTableOverflow)
+			if !ctx.stopped && start <= rawLen {
+				rowPat := raw[lineStart:start]
+				if rowPat == tableTracker.lastRow {
+					tableTracker.sameRowStreak++
+					if tableTracker.sameRowStreak == 16 {
+						start = tableTracker.collapseRepeatingTableRow3464(raw, rowPat, start, maxEncoded, &ctx.stopped, onTableOverflow)
+					}
+				} else {
+					tableTracker.lastRow = rowPat
+					tableTracker.sameRowStreak = 1
+				}
+			}
+			stopped = ctx.stopped
+			continue
 		}
 		if tableTracker.active {
 			if strings.Trim(line, " \t\r") == "" {
@@ -480,43 +480,11 @@ func scanMultilineWrappedBase64Pass3502(raw string, allowBlankLines bool, depth 
 				bridgedBlank = true
 				continue
 			}
-			if sameUnwrappedSkipped > 0 {
-				keepExtra := sameUnwrappedSkipped & 3
-				for k := 0; k < keepExtra; k++ {
-					run = append(run, sameUnwrapped)
-					runBytes += len(sameUnwrapped)
-				}
-				sameUnwrappedSkipped = 0
-			}
-			sameUnwrapped, sameUnwrappedStreak = "", 0
-			if len(run) >= 2 {
-				if ctx == nil {
-					ctx = &multilinePassCtx3502{raw: raw, maxEncoded: maxEncoded, depth: depth, trusted: trusted, slots: slots}
-				}
-				ctx.flushLines(run, runBytes, bridgedBlank)
-				stopped = ctx.stopped
-			}
-			run, runBytes, bridgedBlank = run[:0], 0, false
+			flushPendingRun()
 			continue
 		}
 		if len(run) > 0 && lineHasPrefix != runHasPrefix {
-			if sameUnwrappedSkipped > 0 {
-				keepExtra := sameUnwrappedSkipped & 3
-				for k := 0; k < keepExtra; k++ {
-					run = append(run, sameUnwrapped)
-					runBytes += len(sameUnwrapped)
-				}
-				sameUnwrappedSkipped = 0
-			}
-			sameUnwrapped, sameUnwrappedStreak = "", 0
-			if len(run) >= 2 {
-				if ctx == nil {
-					ctx = &multilinePassCtx3502{raw: raw, maxEncoded: maxEncoded, depth: depth, trusted: trusted, slots: slots}
-				}
-				ctx.flushLines(run, runBytes, bridgedBlank)
-				stopped = ctx.stopped
-			}
-			run, runBytes, bridgedBlank = run[:0], 0, false
+			flushPendingRun()
 		}
 		unwrapped := stripMultilineLineWrapperFast3432(trimmed)
 		if sameUnwrappedStreak > 64 && unwrapped == sameUnwrapped && !strings.HasSuffix(unwrapped, "=") {
@@ -528,67 +496,19 @@ func scanMultilineWrappedBase64Pass3502(raw string, allowBlankLines bool, depth 
 			continue
 		}
 		if isMultilineRuleSeparator3366(unwrapped) || !isCompactBase64Token(unwrapped) {
-			if sameUnwrappedSkipped > 0 {
-				keepExtra := sameUnwrappedSkipped & 3
-				for k := 0; k < keepExtra; k++ {
-					run = append(run, sameUnwrapped)
-					runBytes += len(sameUnwrapped)
-				}
-				sameUnwrappedSkipped = 0
-			}
-			sameUnwrapped, sameUnwrappedStreak = "", 0
-			if len(run) >= 2 {
-				if ctx == nil {
-					ctx = &multilinePassCtx3502{raw: raw, maxEncoded: maxEncoded, depth: depth, trusted: trusted, slots: slots}
-				}
-				ctx.flushLines(run, runBytes, bridgedBlank)
-				stopped = ctx.stopped
-			}
-			run, runBytes, bridgedBlank = run[:0], 0, false
+			flushPendingRun()
 			if !stopped && start <= rawLen {
 				start = skipRepeatedNoOpUnit3464(raw, lineStart, start)
 			}
 			continue
 		}
 		if strings.IndexByte(unwrapped, '/') >= 0 && (isFastLowerSlashPath3502(unwrapped) || isMediaTypeShape(unwrapped) || looksLikeBenignSlashToken(unwrapped)) {
-			if sameUnwrappedSkipped > 0 {
-				keepExtra := sameUnwrappedSkipped & 3
-				for k := 0; k < keepExtra; k++ {
-					run = append(run, sameUnwrapped)
-					runBytes += len(sameUnwrapped)
-				}
-				sameUnwrappedSkipped = 0
-			}
-			sameUnwrapped, sameUnwrappedStreak = "", 0
-			if len(run) >= 2 {
-				if ctx == nil {
-					ctx = &multilinePassCtx3502{raw: raw, maxEncoded: maxEncoded, depth: depth, trusted: trusted, slots: slots}
-				}
-				ctx.flushLines(run, runBytes, bridgedBlank)
-				stopped = ctx.stopped
-			}
-			run, runBytes, bridgedBlank = run[:0], 0, false
+			flushPendingRun()
 			continue
 		}
 		if isUUIDShapeStrict(unwrapped) || isGitSHAShape(unwrapped) || isPureHexString(unwrapped) || isDatedProtocolTag(unwrapped) ||
 			(allowBlankLines && (isKnownProviderIDPrefixToken(unwrapped) || isSafeSnakeCaseCodeIdentifier3305(unwrapped) || isCamelCaseCodeIdentifier(unwrapped))) {
-			if sameUnwrappedSkipped > 0 {
-				keepExtra := sameUnwrappedSkipped & 3
-				for k := 0; k < keepExtra; k++ {
-					run = append(run, sameUnwrapped)
-					runBytes += len(sameUnwrapped)
-				}
-				sameUnwrappedSkipped = 0
-			}
-			sameUnwrapped, sameUnwrappedStreak = "", 0
-			if len(run) >= 2 {
-				if ctx == nil {
-					ctx = &multilinePassCtx3502{raw: raw, maxEncoded: maxEncoded, depth: depth, trusted: trusted, slots: slots}
-				}
-				ctx.flushLines(run, runBytes, bridgedBlank)
-				stopped = ctx.stopped
-			}
-			run, runBytes, bridgedBlank = run[:0], 0, false
+			flushPendingRun()
 			continue
 		}
 		if len(run) == 0 {
@@ -618,27 +538,38 @@ func scanMultilineWrappedBase64Pass3502(raw string, allowBlankLines bool, depth 
 		}
 		run = append(run, unwrapped)
 		runBytes += len(unwrapped)
+		if runHasPrefix && isBenignLowerKVValueFast3595(unwrapped) {
+			kvUniqueStreak++
+			if kvUniqueStreak == 64 && len(run) == 64 {
+				if kvStream == nil {
+					kvStream = &simpleLowerWordDigitStream3595{}
+				}
+				if kvStream.enterWithMode(run, true, slots) {
+					run = run[:0]
+					runBytes = 0
+					kvUniqueStreak = 0
+					continue
+				}
+			}
+		} else {
+			kvUniqueStreak = 0
+		}
+		if len(run) == 128 && runBytes >= 256 && rawLen > 32768 && !strings.HasSuffix(unwrapped, "=") &&
+			trusted != nil && trusted(strictFastAbortEligibleQueryKind, "") {
+			if shouldEarlyAbortMultilineBinary3595(run, runBytes) &&
+				recordStrictFastAbort3464(trusted, strictBinaryBase64RecordKind, "opaque_binary_base64", rawLen) {
+				stopped = true
+				break
+			}
+		}
 		if strings.HasSuffix(unwrapped, "=") {
-			if sameUnwrappedSkipped > 0 {
-				keepExtra := sameUnwrappedSkipped & 3
-				for k := 0; k < keepExtra; k++ {
-					run = append(run, sameUnwrapped)
-					runBytes += len(sameUnwrapped)
-				}
-				sameUnwrappedSkipped = 0
-			}
-			sameUnwrapped, sameUnwrappedStreak = "", 0
-			if len(run) >= 2 {
-				if ctx == nil {
-					ctx = &multilinePassCtx3502{raw: raw, maxEncoded: maxEncoded, depth: depth, trusted: trusted, slots: slots}
-				}
-				ctx.flushLines(run, runBytes, bridgedBlank)
-				stopped = ctx.stopped
-			}
-			run, runBytes, bridgedBlank = run[:0], 0, false
+			flushPendingRun()
 		}
 	}
 	if !stopped {
+		if kvStream != nil && kvStream.active {
+			kvStream.finish(slots)
+		}
 		if sameUnwrappedSkipped > 0 {
 			keepExtra := sameUnwrappedSkipped & 3
 			for k := 0; k < keepExtra; k++ {

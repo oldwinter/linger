@@ -386,6 +386,7 @@ func collectDeepPromptStrings(v any, depth int, trusted opaqueTokenChecker, slot
 	case json.Number:
 		appendJSONNumberInspectionSlotWithTracker(typed, trusted, slots)
 	case map[string]any:
+		inspectJSONStringMap3595(typed, trusted, slots)
 		keys := make([]string, 0, len(typed))
 		for k := range typed {
 			keys = append(keys, k)
@@ -396,6 +397,7 @@ func collectDeepPromptStrings(v any, depth int, trusted opaqueTokenChecker, slot
 			collectDeepMapEntry(typed, &currentKey, depth, trusted, slots)
 		}
 	case []any:
+		inspectJSONContentSlice3595(typed, trusted, slots)
 		for i, item := range typed {
 			idx := i
 			if _, ok := item.(string); ok {

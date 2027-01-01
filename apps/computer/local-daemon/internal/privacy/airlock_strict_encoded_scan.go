@@ -30,9 +30,17 @@ func appendStringEncodedInspectionSlotsDepth(raw string, depth int, trusted opaq
 		return
 	}
 	if depth <= maxBase64DecodeDepth && hasZeroWidthFormatRune(raw) {
-		if stripped := stripZeroWidthFormatRunes(raw); stripped != "" && stripped != raw {
+		stripped, allZWAdjWS := normalizeInvisibleAndFullwidthTracked3595(raw)
+		if stripped != "" && stripped != raw {
 			appendStringEncodedInspectionSlotsNormalized(stripped, depth, trusted, slots)
 			if trusted != nil && trusted(strictDoSAbortedQueryKind, "") {
+				return
+			}
+			if allZWAdjWS {
+				// Every removed rune was a pure zero-width format rune adjacent
+				// to ASCII whitespace or boundaries, so stripped has identical
+				// ASCII token boundaries to raw and re-running all 6 scanners
+				// on raw is provably redundant (CPU-1).
 				return
 			}
 		}
@@ -358,10 +366,15 @@ func appendEmbeddedBase64InspectionSlots(raw string, depth int, trusted opaqueTo
 		if !ok {
 			return false
 		}
+		effTrusted := candTrusted
 		if benignSlash {
-			if !isValidAuditableTextBytes(decoded) && !hasBinaryFileMagic(decoded) &&
-				!hasExplicitControlHeavyBinary3265(decoded) && !hasPrintableTextRun3366(decoded) {
+			isAud := isValidAuditableTextBytes(decoded)
+			hasBin := hasBinaryFileMagic(decoded) || hasExplicitControlHeavyBinary3265(decoded)
+			if !isAud && !hasBin && !hasPrintableTextRun3366(decoded) {
 				return false
+			}
+			if !isAud && !hasBin {
+				effTrusted = nil
 			}
 			candidates++
 			if candidates > maxEmbeddedBase64Candidates {
@@ -376,7 +389,7 @@ func appendEmbeddedBase64InspectionSlots(raw string, depth int, trusted opaqueTo
 			recordStrictFastAbort3464(trusted, strictOversizedBase64RecordKind, "oversized_base64", len(raw))
 			return false
 		}
-		inspectDecodedBase64Bytes(cand, decoded, depth, candTrusted, slots)
+		inspectDecodedBase64Bytes(cand, decoded, depth, effTrusted, slots)
 		return true
 	}
 	tryCandidate := func(cand string) bool {
@@ -459,6 +472,20 @@ func appendEmbeddedBase64InspectionSlots(raw string, depth int, trusted opaqueTo
 		if len(tok) < 12 {
 			continue
 		}
+		// FP-1: skip pure Markdown/ASCII horizontal rule separators ("---...", "___...").
+		if (dashCnt == len(tok) || underCnt == len(tok)) && len(tok) <= 4096 {
+			continue
+		}
+		// FP-3: skip benign HTML/React JSX closing tags wrapped in <...>.
+		if hasSlash && start > 0 && raw[start-1] == '<' && i < n && raw[i] == '>' && isBenignHTMLOrJSXCloseTag3595(tok) {
+			continue
+		}
+		// Skip verified W3C SRI / npm integrity digests (sha256-/sha384-/sha512-)
+		// after decoding confirms no auditable text, magic, or printable secrets.
+		if hasDash && (len(tok) == 51 || len(tok) == 71 || len(tok) == 95) &&
+			(start == 0 || raw[start-1] != '=') && isBenignSRIDigestToken3595(tok) {
+			continue
+		}
 		if len(tok) > maxEncoded {
 			recordStrictFastAbort3464(trusted, strictOversizedBase64RecordKind, "oversized_base64", len(raw))
 			lineDirty = true
@@ -534,7 +561,15 @@ func appendEmbeddedBase64InspectionSlots(raw string, depth int, trusted opaqueTo
 		plusBefore := plusBudget
 		wholeDecoded := false
 		if !mixedBase64Alphabet && len(tok) != len(raw) {
-			wholeDecoded = tryEmbeddedBase64Token3386(tok, nextByte, tryCandidate)
+			if isBenignTrailingPlusIdent3595(tok, nextByte) || isBenignTemplateKebabAffix3595(tok, nextByte) || isBenignLeadingDashIdent3595(tok) {
+				if isSyntacticallyDecodableBase643378(tok) {
+					if dec, ok := decodeBoundedBase64(tok); ok && (isValidAuditableTextBytes(dec) || hasBinaryFileMagic(dec) || hasExplicitControlHeavyBinary3265(dec)) {
+						wholeDecoded = tryCandidate(tok)
+					}
+				}
+			} else {
+				wholeDecoded = tryEmbeddedBase64Token3386(tok, nextByte, tryCandidate)
+			}
 		}
 		if !hasSlash && (hasDash || hasUnder) && isKnownProviderIDPrefixToken(tok) && !isKnownPureHexProviderID3290(tok) {
 			suffixTrusted := trusted
@@ -596,7 +631,7 @@ func findStrictOpaqueStringTree(v any, structDepth, encodedJSONDepth int) (strin
 		if exceedsStandaloneBase64InspectBudget(typed) {
 			return "oversized_base64", true
 		}
-		if looksLikeJSONContainerOrString(typed) {
+		if looksLikeJSONContainerOrString(typed) && !isBenignFlatJSONStringArrayForOpaqueTree3595(typed) {
 			if stream, ok := decodeNestedJSONForStrict(typed, encodedJSONDepth); ok {
 				if encodedJSONDepth >= maxNestedJSONStringDepth {
 					return "nested_json_depth_exceeded", true
