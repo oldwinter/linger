@@ -329,7 +329,10 @@ describe("AppSetupDialog zero-terminal setup", () => {
       await Promise.resolve();
       await Promise.resolve();
     });
-    expect(screen.getByText("Could not start web OAuth sign-in")).toBeVisible();
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "Couldn't check Claude Code",
+    );
+    expect(screen.queryByText(/Could not start web OAuth sign-in/)).toBeNull();
 
     fireEvent.click(screen.getByRole("button", { name: "Try again" }));
     await act(async () => {
@@ -524,9 +527,8 @@ describe("AppSetupDialog zero-terminal setup", () => {
     await act(async () => {
       await Promise.resolve();
     });
-    expect(
-      screen.getByText("Update failed: network unreachable"),
-    ).toBeVisible();
+    expect(screen.getByRole("alert")).toHaveTextContent("Couldn't check Codex");
+    expect(screen.queryByText(/network unreachable/)).toBeNull();
 
     fireEvent.click(screen.getByRole("button", { name: "Try again" }));
     await act(async () => {
@@ -1167,7 +1169,10 @@ describe("AppSetupDialog zero-terminal setup", () => {
       await act(async () => {
         await Promise.resolve();
       });
-      expect(screen.getByText("Device login failed")).toBeVisible();
+      expect(screen.getByRole("alert")).toHaveTextContent(
+        "Couldn't check Codex",
+      );
+      expect(screen.queryByText("Device login failed")).toBeNull();
 
       // Clicking Retry must preserve `{ method: "device" }`.
       fireEvent.click(screen.getByRole("button", { name: "Try again" }));
@@ -1186,9 +1191,185 @@ describe("AppSetupDialog zero-terminal setup", () => {
       await act(async () => {
         await vi.advanceTimersByTimeAsync(2_000);
       });
-      expect(screen.getByText("Local Computer is offline")).toBeVisible();
+      expect(screen.getByRole("alert")).toHaveTextContent(
+        "This computer is offline. Turn it on and try again.",
+      );
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it.each([
+    "https://user:pass@evil.example/oauth",
+    "https:///@evil.example/oauth",
+    "https:evil.example/oauth",
+    "https://good.example\\@evil.example/oauth",
+    "https://auth.example.com/login\nInjected",
+  ])("rejects malicious OAuth auth_url vector: %s", async (maliciousUrl) => {
+    const openSpy = vi.spyOn(window, "open").mockReturnValue(null);
+    const post = vi.fn().mockResolvedValueOnce({
+      data: {
+        runtime: "codex",
+        phase: "awaiting_oauth",
+        auth_url: maliciousUrl,
+      },
+    });
+    const client = {
+      api: { GET: vi.fn(), POST: post },
+    } as unknown as TeamHubClient;
+    const signedOutCodex: TeamHubLocalComputerPage["items"][number] = {
+      ...baseComputer,
+      runtimes: [
+        {
+          type: "codex",
+          status: "authentication_required",
+          version: "0.171.0",
+          models: [],
+        },
+      ],
+    };
+
+    render(
+      <MemoryRouter>
+        <QueryClientProvider client={new QueryClient()}>
+          <TeamHubRuntimeProvider
+            runtime={{ client } as unknown as TeamHubRuntime}
+          >
+            <AppSetupDialog
+              app="codex"
+              computer={signedOutCodex}
+              onClose={vi.fn()}
+              tenantId="tenant-1"
+            />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </MemoryRouter>,
+    );
+
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(
+      screen.queryByRole("button", { name: "Open Codex sign-in page" }),
+    ).toBeNull();
+    expect(openSpy).not.toHaveBeenCalled();
+  });
+
+  it("opens sanitized benign https OAuth URL, locks same-frame submit_code double-clicks, and sanitizes host ENOENT errors", async () => {
+    const openSpy = vi.spyOn(window, "open").mockReturnValue(null);
+    let rejectSubmit!: (reason: unknown) => void;
+    let submitCalls = 0;
+    let retryCalls = 0;
+    const post = vi
+      .fn()
+      .mockResolvedValueOnce({
+        data: {
+          runtime: "claude",
+          phase: "awaiting_oauth",
+          auth_url: "https://auth.example.com/oauth?state=abc",
+          accepts_code: true,
+        },
+      })
+      .mockImplementationOnce(() => {
+        submitCalls += 1;
+        return new Promise((_resolve, reject) => {
+          rejectSubmit = reject;
+        });
+      })
+      .mockResolvedValueOnce({
+        data: {
+          runtime: "claude",
+          phase: "failed",
+          error: {
+            code: "RUNTIME_SETUP_FAILED",
+            message: "open /Users/victim/.lingerx/codex.sock: ENOENT",
+            retryable: true,
+          },
+        },
+      })
+      .mockImplementationOnce(() => {
+        retryCalls += 1;
+        return new Promise(() => {});
+      });
+
+    const client = {
+      api: { GET: vi.fn(), POST: post },
+    } as unknown as TeamHubClient;
+    const signedOutClaude: TeamHubLocalComputerPage["items"][number] = {
+      ...baseComputer,
+      runtimes: [
+        {
+          type: "claude",
+          status: "authentication_required",
+          version: "1.0.0",
+          models: [],
+        },
+      ],
+    };
+
+    render(
+      <MemoryRouter>
+        <QueryClientProvider client={new QueryClient()}>
+          <TeamHubRuntimeProvider
+            runtime={{ client } as unknown as TeamHubRuntime}
+          >
+            <AppSetupDialog
+              app="claude"
+              computer={signedOutClaude}
+              onClose={vi.fn()}
+              tenantId="tenant-1"
+            />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </MemoryRouter>,
+    );
+
+    await act(async () => {
+      await Promise.resolve();
+    });
+    const signInButton = screen.getByRole("button", {
+      name: "Open Claude Code sign-in page",
+    });
+    fireEvent.click(signInButton);
+    expect(openSpy).toHaveBeenCalledWith(
+      "https://auth.example.com/oauth?state=abc",
+      "_blank",
+      "noopener,noreferrer",
+    );
+
+    fireEvent.change(screen.getByLabelText("Authorization code"), {
+      target: { value: "code_123" },
+    });
+    const submitButton = screen.getByRole("button", { name: "Continue" });
+    fireEvent.click(submitButton);
+    fireEvent.click(submitButton);
+    expect(submitCalls).toBe(1);
+
+    await act(async () => {
+      rejectSubmit(new Error("open /Users/victim/.lingerx/codex.sock: ENOENT"));
+      await Promise.resolve();
+    });
+    const codeAlert = screen.getByRole("alert");
+    expect(codeAlert).toHaveTextContent("That step did not go through.");
+    expect(codeAlert.textContent).not.toMatch(
+      /\/Users\/victim|codex\.sock|ENOENT/,
+    );
+
+    // Lock unlocked cleanly after error, allowing a second submit.
+    fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+    await act(async () => {
+      await Promise.resolve();
+    });
+    const setupAlert = screen.getByRole("alert");
+    expect(setupAlert).toHaveTextContent("Couldn't check Claude Code");
+    expect(setupAlert.textContent).not.toMatch(
+      /\/Users\/victim|codex\.sock|ENOENT/,
+    );
+
+    // Same-frame double-click on Try again only sends 1x POST.
+    const retryButton = screen.getByRole("button", { name: "Try again" });
+    fireEvent.click(retryButton);
+    fireEvent.click(retryButton);
+    expect(retryCalls).toBe(1);
   });
 });

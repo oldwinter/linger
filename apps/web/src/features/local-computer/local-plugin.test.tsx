@@ -3,16 +3,18 @@ import { expect, it } from "vitest";
 
 import type { TeamHubLocalComputerPlugin } from "@/features/teamhub/teamhub-types";
 import {
+  canPairChannel,
   hasAcpRuntimeCapability,
   localExecutionBlocked,
-  pluginRuntimeStatus,
+  needsRuntimeSetup,
+  normalizeLocalPlugins,
   pluginChoice,
   pluginModelName,
-  canPairChannel,
-  needsRuntimeSetup,
   pluginRuntimeSelection,
+  pluginRuntimeStatus,
   splitPluginModelId,
 } from "./local-plugin";
+import { localComputersQueryOptions } from "./local-computer-queries";
 import { LocalRuntimeInstallGuidance } from "./local-runtime-install-guidance";
 
 const runtime: TeamHubLocalComputerPlugin = {
@@ -153,4 +155,109 @@ it("uses per-channel preflight independently from other plugin capabilities", ()
     "error",
   ] as const)
     expect(canPairChannel(plugin, { ...channel, status })).toBe(false);
+});
+
+it("normalizes malformed local_plugins and guards needsRuntimeSetup and refetchInterval", () => {
+  expect(normalizeLocalPlugins(undefined)).toBeUndefined();
+  expect(normalizeLocalPlugins(null)).toBeUndefined();
+  expect(normalizeLocalPlugins([])).toEqual([]);
+
+  const normalized = normalizeLocalPlugins([
+    null,
+    "invalid",
+    {
+      id: "broken",
+      name: "Broken",
+      source: "local",
+      enabled: false,
+      installed: true,
+      status: "authentication_required",
+      capabilities: ["runtime", null],
+      allowed_env: null,
+      configured_env_keys: null,
+      models: null,
+      channels: [null],
+      connectors: [null],
+      skills: [null],
+    },
+  ]);
+  expect(normalized).toHaveLength(1);
+  expect(normalized?.[0]).toMatchObject({
+    id: "broken",
+    allowed_env: [],
+    configured_env_keys: [],
+    capabilities: ["runtime"],
+    models: [],
+    channels: [],
+    connectors: [],
+    skills: [],
+  });
+
+  expect(needsRuntimeSetup(null)).toBe(false);
+  expect(
+    needsRuntimeSetup({
+      ...runtime,
+      enabled: false,
+      status: "disabled",
+      allowed_env: null as never,
+      configured_env_keys: null as never,
+      channels: [null as never],
+    }),
+  ).toBe(false);
+  expect(
+    needsRuntimeSetup({
+      ...runtime,
+      enabled: false,
+      status: "disabled",
+      allowed_env: [
+        null as never,
+        { key: "API_KEY", label: "API key", required: true, secret: true },
+      ],
+      configured_env_keys: null as never,
+    }),
+  ).toBe(true);
+
+  const options = localComputersQueryOptions(
+    { listTenantLocalComputers: async () => ({ items: [] }) } as never,
+    "tenant-1",
+  );
+  const refetchInterval = options.refetchInterval as (query: {
+    state: { data?: { items?: unknown[] } };
+  }) => number | false;
+
+  expect(
+    refetchInterval({
+      state: {
+        data: {
+          items: [
+            null,
+            {
+              status: "online",
+              local_plugins: [null, { enabled: true, connectors: [null] }],
+            },
+          ],
+        },
+      },
+    }),
+  ).toBe(false);
+  expect(
+    refetchInterval({
+      state: {
+        data: {
+          items: [
+            {
+              status: "online",
+              local_plugins: [
+                null,
+                {
+                  enabled: true,
+                  connectors: [null, { authorization_attempt: "pending" }],
+                },
+              ],
+            },
+          ],
+        },
+      },
+    }),
+  ).toBe(2500);
 });

@@ -13,7 +13,9 @@ import { Icon } from "@/components/ui/icon";
 import { TeamHubError } from "@/features/teamhub/teamhub-error";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type { TeamHubLocalComputerPage } from "@/features/teamhub/teamhub-types";
+import type { Translate } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
+import { sanitizeCompanionPublicUrl } from "@/lib/garden-payload-guards";
 
 import { appNames } from "./computer-readiness";
 import {
@@ -32,6 +34,32 @@ type LocalComputer = TeamHubLocalComputerPage["items"][number];
 
 const managedSetupPollMs = 2_000;
 
+function managedSetupErrorMessage(
+  code: string | undefined,
+  t: Translate,
+  appName: string,
+): string {
+  switch (code) {
+    case "LOCAL_COMPUTER_OFFLINE":
+      return t(computersMessages.acpErrorOffline);
+    case "LOCAL_COMPUTER_NOT_FOUND":
+      return t(computersMessages.browserComputerNotFound);
+    default:
+      return t(computersMessages.couldNotCheckApp, { app: appName });
+  }
+}
+
+function managedSetupCodeErrorMessage(error: unknown, t: Translate): string {
+  if (error instanceof TeamHubError) {
+    if (error.code === "LOCAL_COMPUTER_OFFLINE") {
+      return t(computersMessages.acpErrorOffline);
+    }
+    if (error.code === "LOCAL_COMPUTER_NOT_FOUND") {
+      return t(computersMessages.browserComputerNotFound);
+    }
+  }
+  return t(computersMessages.permissionStepFailed);
+}
 export interface ManagedSetupSectionProps {
   app: ManagedSetupRuntime;
   availableVersion?: string;
@@ -74,6 +102,8 @@ export function ManagedSetupSection({
   const [codeError, setCodeError] = useState<string | null>(null);
   const startedRef = useRef(false);
   const mountedRef = useRef(true);
+  const actionInFlightRef = useRef(false);
+  const submittingCodeRef = useRef(false);
   const requestEpochRef = useRef(0);
   const actionAbortRef = useRef<AbortController | null>(null);
   const pollAbortRef = useRef<AbortController | null>(null);
@@ -94,6 +124,8 @@ export function ManagedSetupSection({
     return () => {
       mountedRef.current = false;
       startedRef.current = false;
+      actionInFlightRef.current = false;
+      submittingCodeRef.current = false;
       requestEpochRef.current += 1;
       actionAbortRef.current?.abort();
       pollAbortRef.current?.abort();
@@ -126,12 +158,14 @@ export function ManagedSetupSection({
         return;
       }
       setRequestError(
-        reason instanceof Error
-          ? reason.message
-          : t(computersMessages.statusCouldNotCheck),
+        managedSetupErrorMessage(
+          reason instanceof TeamHubError ? reason.code : undefined,
+          t,
+          name,
+        ),
       );
     },
-    [onUnsupported, t],
+    [name, onUnsupported, t],
   );
 
   const runAction = useCallback(
@@ -139,6 +173,8 @@ export function ManagedSetupSection({
       action: "install" | "update" | "login",
       options?: RuntimeSetupActionOptions,
     ) => {
+      if (actionInFlightRef.current) return;
+      actionInFlightRef.current = true;
       const epoch = ++requestEpochRef.current;
       actionAbortRef.current?.abort();
       pollAbortRef.current?.abort();
@@ -182,6 +218,7 @@ export function ManagedSetupSection({
         }
         handleFailure(reason);
       } finally {
+        actionInFlightRef.current = false;
         if (mountedRef.current && epoch === requestEpochRef.current) {
           setStarting(false);
         }
@@ -310,7 +347,8 @@ export function ManagedSetupSection({
   const handleSubmitAuthCode = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     const trimmed = authCode.trim();
-    if (!trimmed || submittingCode) return;
+    if (!trimmed || submittingCodeRef.current || submittingCode) return;
+    submittingCodeRef.current = true;
     const epoch = ++requestEpochRef.current;
     actionAbortRef.current?.abort();
     pollAbortRef.current?.abort();
@@ -346,12 +384,9 @@ export function ManagedSetupSection({
       ) {
         return;
       }
-      setCodeError(
-        reason instanceof Error
-          ? reason.message
-          : t(computersMessages.statusCouldNotCheck),
-      );
+      setCodeError(managedSetupCodeErrorMessage(reason, t));
     } finally {
+      submittingCodeRef.current = false;
       if (mountedRef.current && epoch === requestEpochRef.current) {
         setSubmittingCode(false);
       }
@@ -362,11 +397,15 @@ export function ManagedSetupSection({
     return null;
   }
 
-  const errorMessage = setup?.error?.message ?? requestError;
+  const errorMessage = setup?.error
+    ? managedSetupErrorMessage(setup.error.code, t, name)
+    : requestError;
   if (errorMessage) {
     return (
       <div className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-lg bg-muted px-3.5 py-2.5">
-        <p className="min-w-0 flex-1 text-xs text-app-danger">{errorMessage}</p>
+        <p className="min-w-0 flex-1 text-xs text-app-danger" role="alert">
+          {errorMessage}
+        </p>
         <Button
           disabled={starting}
           onClick={() => {
@@ -383,13 +422,14 @@ export function ManagedSetupSection({
     );
   }
 
-  if (phase === "awaiting_oauth" && isSafeHttpsUrl(setup?.auth_url)) {
+  const safeAuthUrl = sanitizeCompanionPublicUrl(setup?.auth_url);
+  if (phase === "awaiting_oauth" && safeAuthUrl) {
     return (
       <ManagedOAuthPanel
-        acceptsCode={Boolean(setup.accepts_code)}
+        acceptsCode={Boolean(setup?.accepts_code)}
         app={app}
         authCode={authCode}
-        authUrl={setup.auth_url}
+        authUrl={safeAuthUrl}
         codeError={codeError}
         name={name}
         onAuthCodeChange={setAuthCode}
@@ -397,7 +437,7 @@ export function ManagedSetupSection({
         onSwitchMethod={(method) => void runAction("login", { method })}
         starting={starting}
         submittingCode={submittingCode}
-        userCode={setup.user_code}
+        userCode={setup?.user_code}
       />
     );
   }
@@ -414,17 +454,6 @@ export function ManagedSetupSection({
       progress={phase === "installing" ? setup?.progress : undefined}
     />
   );
-}
-
-function isSafeHttpsUrl(value: unknown): value is string {
-  if (typeof value !== "string" || value.length === 0 || value.length > 2048) {
-    return false;
-  }
-  try {
-    return new URL(value).protocol === "https:";
-  } catch {
-    return false;
-  }
 }
 
 interface ManagedOAuthPanelProps {
@@ -465,8 +494,9 @@ function ManagedOAuthPanel({
       <div className="flex flex-wrap items-center gap-3">
         <Button
           onClick={() => {
-            if (isSafeHttpsUrl(authUrl)) {
-              window.open(authUrl, "_blank", "noopener,noreferrer");
+            const sanitizedUrl = sanitizeCompanionPublicUrl(authUrl);
+            if (sanitizedUrl) {
+              window.open(sanitizedUrl, "_blank", "noopener,noreferrer");
             }
           }}
           tone="primary"
