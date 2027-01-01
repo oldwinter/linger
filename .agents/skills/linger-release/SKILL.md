@@ -1,6 +1,6 @@
 ---
 name: linger-release
-description: Plan and execute a unified Linger release (vX.Y.Z on oldwinter/linger, desktop-vX.Y.Z on simplexai-labs/linger), determine whether existing clients require a full Desktop Shell upgrade or take a 2+1 incremental hot-update, compute which 2+1 bundles rebuild, pick the next conflict-free patch version, and print exact release commands. Use before cutting any Linger release, when teammates ask how to upgrade or package main, or before updating docs/changelog/releases.json and pushing a release tag.
+description: "Plan and cut a unified Linger release (vX.Y.Z / desktop-vX.Y.Z): full shell vs 2+1 hot-update decision, patch version, changelog, and release commands."
 ---
 
 # Linger Release Decision & Execution

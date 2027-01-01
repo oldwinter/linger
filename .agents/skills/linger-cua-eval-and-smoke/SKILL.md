@@ -1,14 +1,6 @@
 ---
 name: linger-cua-eval-and-smoke
-description: >-
-  Run Linger's V5 Computer-Use and Browser-Use evaluation suite (E0-E5 across
-  macOS, Windows 11, and Linux, Codex vs Linger A/B, Inkling 2 Mini local
-  vision evaluation, and Trace-Diff analysis) and the 5-10 minute real-machine
-  macOS core-path smoke runbook (Accessibility pre-flight, app/window
-  approvals, ScreenCaptureKit native menubar indicator and tray Stop, Chrome
-  Extension Native Messaging pairing and Stop, and zero-CDP anti-bot channel).
-  Use when debugging, optimizing, benchmarking, or verifying Computer-Use,
-  Browser-Use, QuickJS ui_exec, cua-driver, or Chrome extension changes.
+description: "Run Linger V5 Computer-Use/Browser-Use E0-E5 eval suite, Trace-Diff, and macOS real-machine smoke runbook for cua-driver, ui_exec, or Chrome extension."
 ---
 
 # Linger Computer-Use & Browser-Use Eval and Real-Machine Smoke

@@ -18,6 +18,11 @@
             "type": "command",
             "command": "node \"$(git rev-parse --show-toplevel)/scripts/verification/hook.mjs\"",
             "timeout": 20
+          },
+          {
+            "type": "command",
+            "command": "node \"$(git rev-parse --show-toplevel)/scripts/verification/context-reminder-hook.mjs\"",
+            "timeout": 10
           }
         ],
         "matcher": "^(Edit|Write|MultiEdit)$"

@@ -1,6 +1,6 @@
 ---
 name: run-communication-safety
-description: "Formal TLA+ model check for Local Daemon native Run Communication safety (runcommunication/client.go + codex_communication.go + permission/reviewer.go). Use when editing client.go, codex_communication.go, codex_events.go, or reviewer.go, or when changing denied latches, uncertain-write receipt guards, SHA-256 digest receipt checks, turn-gate TOCTOU checks, token renewals, or NeedsApproval retryability."
+description: "TLA+ gate for Local Daemon Run Communication latches, receipt digests, TOCTOU, and token renewal safety. Path triggers in .claude/rules/formal-verification.md."
 ---
 
 # Run Communication Safety Verification

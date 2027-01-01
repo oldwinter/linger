@@ -1,6 +1,6 @@
 ---
 name: linger-perf-audit
-description: Audit, optimize, and prevent performance, resource-leak, startup, bundle, database, and CI bottlenecks across oldwinter/linger with functionally lossless changes. Use before optimizing Go/PostgreSQL, Local Daemon, Node Services, Voice Runtime, Web, Desktop, Mobile, or GitHub Actions workflows, when triaging slow CI runs or flaky tests, or before merging high-risk hot-path PRs.
+description: "Audit and optimize performance, leaks, startup, bundle, DB, and CI bottlenecks across Linger with baseline measurements and lossless regression guards."
 ---
 
 # Linger Performance Audit & Optimization

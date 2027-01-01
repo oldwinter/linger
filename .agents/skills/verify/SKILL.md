@@ -1,6 +1,6 @@
 ---
 name: verify
-description: Verify Linger web, TeamHub, Document Runtime, and Local Computer features end-to-end against an isolated local stack. Use whenever proving UI flows, API/database side effects, runtime execution, regressions, or capturing screenshot and accessibility evidence.
+description: "Verify Web, TeamHub, Document Runtime, and Local Computer flows end-to-end against an isolated local stack with screenshot/a11y evidence."
 ---
 
 # Verify Linger

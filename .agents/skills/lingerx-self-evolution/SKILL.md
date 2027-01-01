@@ -1,6 +1,6 @@
 ---
 name: lingerx-self-evolution
-description: "Closed-loop self-evolution playbook for LingerX specialist agents and Rooms. Use when sensing regressions or dogfooding friction, emitting structured findings to the intake bus, planning WIP-capped dispatches, evaluating candidate PRs against the 4-pillar Fitness Scorecard and Keep/Revert Ratchet, guarding protected evaluators, running Canary self-upgrades, or coordinating specialist Rooms."
+description: "LingerX self-evolution playbook: intake bus findings, WIP-capped dispatches, 4-pillar Fitness Scorecard, Keep/Revert Ratchet, and Canary upgrades."
 ---
 
 # LingerX Self-Evolution Playbook
