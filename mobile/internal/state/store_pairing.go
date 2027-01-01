@@ -358,6 +358,7 @@ func (s *AppStore) saveAndActivateHost(ctx context.Context, profile config.HostP
 	} else {
 		if err == nil {
 			s.setPersistedSecretLocked(profile.ID, profile.AddedAt, secret)
+			s.retireReplacedHostSecretsLocked(profile.ID, makeHostSecretKey(profile.ID, profile.AddedAt).addedAt)
 		}
 		if active, ok := s.cfg.ActiveHost(); ok && active.ID == profile.ID &&
 			(s.client != nil || s.connectCancel != nil) && !s.profileAddedAt.Equal(active.AddedAt) {
@@ -636,11 +637,20 @@ func (s *AppStore) RotateActiveToken(ctx context.Context) error {
 		return context.Canceled
 	}
 	if err == nil {
+		prevKey := s.workspaceKey
 		s.workspaceKey = config.BindCredentials(resp.Token, noise)
 		s.setPersistedSecretLocked(ah.ID, ah.AddedAt, resp.Token)
 		s.cfg.RememberWorkspaceInMemory(active, s.workspaceKey)
-		if s.verifiedLifetimeGen != 0 && !s.isVerifiedGenRevokedForHostLocked(makeHostSecretKey(ah.ID, ah.AddedAt), s.verifiedLifetimeGen) {
-			s.setVerifiedProofKeyLocked(s.verifiedLifetimeGen, s.workspaceKey, resp.Token)
+		hk := makeHostSecretKey(ah.ID, ah.AddedAt)
+		s.setPersistedProofKeyLocked(hk, s.workspaceKey)
+		if s.verifiedLifetimeGen != 0 && !s.isVerifiedGenRevokedForHostLocked(hk, s.verifiedLifetimeGen) {
+			s.onProofAdvancedLocked(hk, pendingSecretOp{
+				hostID:      ah.ID,
+				addedAt:     ah.AddedAt,
+				connGen:     s.connGen,
+				verifiedGen: s.verifiedLifetimeGen,
+				secret:      resp.Token,
+			}, prevKey, s.workspaceKey)
 		}
 	} else {
 		s.transientError = api.PresentError(err)
@@ -720,11 +730,6 @@ func (s *AppStore) UnpairHost(ctx context.Context, hostID string) error {
 		superseded = true
 		s.mu.Unlock()
 	} else {
-		if err == nil {
-			delete(s.hostProbes, hostID)
-			s.deletePersistedSecretForHostLocked(host.ID, host.AddedAt)
-			s.revokeHostKeyVerifiedLifetimeLocked(makeHostSecretKey(host.ID, host.AddedAt))
-		}
 		liveActive, hasLiveActive := s.cfg.ActiveHost()
 		stillLiveHost := s.identityHostID == hostID ||
 			(hasLiveActive && liveActive.ID == hostID) ||
@@ -735,6 +740,10 @@ func (s *AppStore) UnpairHost(ctx context.Context, hostID string) error {
 			s.revokeActiveVerifiedLifetimeLocked(s.connGen)
 			cleanup = s.detachDisconnectLocked()
 			needDisconnect = true
+		}
+		if err == nil {
+			delete(s.hostProbes, hostID)
+			s.purgeAllHostSecretsLocked(hostID)
 		}
 		s.mu.Unlock()
 	}

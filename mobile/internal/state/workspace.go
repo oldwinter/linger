@@ -364,6 +364,7 @@ func (s *AppStore) bindWorkspaceSessionUnderLock(
 		})
 	}
 	var boundTok string
+	hk := makeHostSecretKey(h.ID, h.AddedAt)
 	if me != nil {
 		persistedTok := s.persistedSecretForHostLocked(h.ID, h.AddedAt)
 		liveTok := ""
@@ -385,16 +386,25 @@ func (s *AppStore) bindWorkspaceSessionUnderLock(
 				s.workspaceKey = boundKey
 			}
 		}
+		if existingProof := s.persistedProofKeyForHostLocked(hk); existingProof != (config.CredentialBinding{}) &&
+			s.cfg.HasEmbeddedWorkspaceProof(h, existingProof) &&
+			(s.workspaceKey == (config.CredentialBinding{}) || !s.cfg.HasEmbeddedWorkspaceProof(h, s.workspaceKey)) {
+			s.workspaceKey = existingProof
+		}
 		if !s.cfg.HasEmbeddedWorkspaceProof(h, s.workspaceKey) {
 			s.cfg.RememberWorkspaceInMemory(h, s.workspaceKey)
 			needPrefsFlush = true
 		}
+		if s.workspaceKey != (config.CredentialBinding{}) {
+			s.setPersistedProofKeyLocked(hk, s.workspaceKey)
+		}
+	} else if s.workspaceKey != (config.CredentialBinding{}) && s.persistedProofKeyForHostLocked(hk) == (config.CredentialBinding{}) {
+		s.setPersistedProofKeyLocked(hk, s.workspaceKey)
 	}
 	boundSession := s.outboxSessionLocked()
 	if me != nil && boundSession.Verified {
 		newVGen, mintedNew := s.beginVerifiedLifetimeLocked(gen, h, s.workspaceKey, boundTok, changed)
 		if mintedNew && client != nil {
-			hk := makeHostSecretKey(h.ID, h.AddedAt)
 			prevEpoch := client.AuthEpoch()
 			newEpoch := client.BumpAuthEpochAndSetTokenSilent(s.minValidAuthEpochForHostLocked(hk)+1, "", false)
 			s.advanceMinValidAuthEpochForHostLocked(hk, newEpoch)
@@ -734,14 +744,18 @@ func (s *AppStore) expireWorkspaceDeferredLocked() (uint64, workspaceTeardown) {
 // messageDrainMu) so pending SQLite scrubs flush before closing oldCache and
 // host preference bridges never re-enter under locks.
 func (s *AppStore) clearWorkspaceDeferredLocked() workspaceTeardown {
+	hostID := s.identityHostID
+	addedAt := s.profileAddedAt
+	persistedProofKey := s.persistedProofKeyForHostLocked(makeHostSecretKey(hostID, addedAt))
 	s.revokeActiveVerifiedLifetimeLocked(s.connGen)
 	invokeCancelFuncs(s.resetRoomOrgSyncLocked())
 	td := s.takeWorkspaceCacheTeardownLocked()
-	hostID := s.identityHostID
-	addedAt := s.profileAddedAt
 	key := s.workspaceKey
 	s.resetWorkspaceLocked()
 	td.needsPrefsFlush = s.forgetWorkspaceProofInMemoryLocked(hostID, addedAt, key)
+	if !td.needsPrefsFlush && persistedProofKey != (config.CredentialBinding{}) && persistedProofKey != key {
+		td.needsPrefsFlush = s.forgetWorkspaceProofInMemoryLocked(hostID, addedAt, persistedProofKey)
+	}
 	return td
 }
 

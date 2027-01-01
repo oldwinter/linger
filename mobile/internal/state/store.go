@@ -220,6 +220,10 @@ type AppStore struct {
 	lastVerifiedGenByHost           map[hostSecretKey]uint64
 	connHostByGen                   map[uint64]hostSecretKey
 	persistedSecretByHost           map[hostSecretKey]string
+	persistedProofKeyByHost         map[hostSecretKey]config.CredentialBinding
+	secretWriteSeqByHost            map[hostSecretKey]uint64
+	pendingSecretRepairs            map[hostSecretKey]struct{}
+	secretRepairInFlight            map[hostSecretKey]int
 	workspaceNoisePriv              []byte
 	drainDepth                      int
 	deferHostIODepth                int
@@ -1575,6 +1579,8 @@ func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPai
 	if !ok {
 		return errors.New(i18n.Tf("state.err.host_not_found", map[string]any{"id": hostID}))
 	}
+	s.flushPendingSecretRepairsIfNeeded()
+	startSecretSeq := s.snapshotSecretWriteSeq(profile.ID, profile.AddedAt)
 	token, tokenErr := s.cfg.LoadSecret(hostID)
 	noisePriv, noiseErr := s.cfg.LoadNoisePrivateKey(hostID)
 	if profile.Mode == config.HostModeRelay {
@@ -1616,11 +1622,11 @@ func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPai
 	prevTD := s.takeWorkspaceCacheTeardownLocked()
 	orgCancels := s.resetRoomOrgSyncLocked()
 	s.resetWorkspaceLocked()
-	s.workspaceKey = config.BindCredentials(token, noisePriv)
 	hostKey := makeHostSecretKey(profile.ID, profile.AddedAt)
+	token = s.reconcileConnectHostSecretLocked(profile.ID, profile.AddedAt, token, startSecretSeq)
+	s.workspaceKey = config.BindCredentials(token, noisePriv)
 	s.recordConnHostLocked(myGen, hostKey)
 	seedAuthEpoch := s.reserveNextAuthEpochForHostLocked(hostKey)
-	s.setPersistedSecretLocked(profile.ID, profile.AddedAt, token)
 	s.workspaceNoisePriv = append([]byte(nil), noisePriv...)
 	s.identityHostID = profile.ID
 	s.profileAddedAt = profile.AddedAt

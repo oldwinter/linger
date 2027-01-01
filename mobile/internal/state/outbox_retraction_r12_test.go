@@ -172,6 +172,7 @@ func TestV2R12_1SuspendedHostASaveAcrossExpiryAndConnectHostBNeverWritesBSecretI
 					t.Fatalf("NewFakeServer B: %v", err)
 				}
 				t.Cleanup(srvB.Close)
+				srvB.ValidCookie = fmt.Sprintf("session_cookie_hostB_%s_%d", expireMode, iter)
 
 				staleCookieA := fmt.Sprintf("stale_A_r12_1_%s_%d", expireMode, iter)
 				ctrlA := &r12ProxyControls{routinesTok: staleCookieA}
@@ -478,6 +479,7 @@ func TestV2R12_3HostBExpiryNeverInvalidatesHostAQueuedRenewalAcrossBenignDisconn
 					t.Fatalf("NewFakeServer B: %v", err)
 				}
 				t.Cleanup(srvB.Close)
+				srvB.ValidCookie = fmt.Sprintf("session_cookie_hostB_%s_%d", expireMode, iter)
 
 				renewedA := fmt.Sprintf("renewed_A_r12_3_%s_%d", expireMode, iter)
 				headersDoneA := make(chan struct{})
