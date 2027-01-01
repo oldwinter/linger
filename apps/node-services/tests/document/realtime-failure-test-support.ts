@@ -2,7 +2,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { HocuspocusProvider } from "@hocuspocus/provider";
-import { expect } from "vitest";
+import type { ExpectStatic } from "vitest";
 import * as Y from "yjs";
 
 import {
@@ -84,11 +84,14 @@ export async function failedSaveHarness(
     clients.push(client.document);
     return { ...client, events };
   };
-  const fail = async (client: Awaited<ReturnType<typeof open>>) => {
+  const fail = async (
+    client: Awaited<ReturnType<typeof open>>,
+    testExpect: ExpectStatic,
+  ) => {
     appendToFirstText(client.document, " unsaved client content");
     await saveStarted.promise;
     rejectSave.resolve();
-    await expect
+    await testExpect
       .poll(() =>
         client.events.some((event) => event.type === "durability_failure"),
       )
