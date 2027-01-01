@@ -7,6 +7,7 @@ import { defineMessages } from "@/i18n/messages";
 export const workItemsViewMessages = defineMessages("workItemsView", {
   viewMode: "View mode",
   viewBoard: "Board",
+  viewFactory: "Factory",
   viewList: "List",
   workItemsList: "Work Items list",
   columnId: "ID",

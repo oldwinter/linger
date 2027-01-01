@@ -32,7 +32,7 @@ LingerX 通过本地守护进程桥接 **Herdr Core（`hc`）**，在聊天旁�
 
 - 自动从指定基准引用（如 `HEAD` 或 `main`）创建独立的 `linger/*` 分支与隔离工作树（支持自定义 Branch slug），避免多个并发助手互相覆盖代码。
 - 切换到终端面板的 **Changes（Diff 视图）** 或 **Files（文件树预览）**：
-  - 查看 `All changes / Unstaged / Staged` 统一差异（单次 Diff 预览上限 256 KiB，超出可单选文件查看）。
+  - 查看 `All changes / Unstaged / Staged` 统一差异（单次 Diff 预览上限 256 KiB，超出可单选文件查看；大文件行级读取支持流式有界分页，断连自动取消）。
   - 点击任意代码行的 `+` 按钮写下行内评审批注（未发送草稿会自动保留），并一键 **Send to terminal（直接发给终端内的 Agent）**、**Send to Room chat（插入房间对话）** 或 **Copy note**。
   - 通过 **Open in…** 菜单一键在 **VS Code / Cursor / Finder / Explorer / Files** 中打开该工作树目录或复制路径。
   - 审查完毕后可直接移除 Worktree（有未提交变更时需强制移除二次确认，并可勾选同步删除 `linger/*` 分支）。
@@ -82,6 +82,7 @@ LingerX 通过本地守护进程桥接 **Herdr Core（`hc`）**，在聊天旁�
 同样在 **Settings › Computers** 下，可查看本机与 Tailscale 节点组成的 **Compute Mesh** 实时聚合显存视图（展示各节点健康度、空闲/总 VRAM、延迟、并发槽位、热节流状态与故障切换目标），并可开启 **Game Mode Auto-Yield**：
 
 - 当系统检测到全屏游戏或重型创意软件占用前台焦点/高 GPU 负载时，自动执行让渡策略：暂停后台任务、将推理重路由至其他空闲 Mesh 节点，或在必要时卸载本机模型释放显存；退出后经过冷却期自动恢复。
+- **可信局域网节点单跳卸载（LAN Peer Offload，Unified Gateway + Compute Mesh）**：当本机 `UnifiedGateway` 遭遇 **ExclusiveLease**（如本地独占大型模型/多模态任务）或本机并发饱和返回 `503` 时，守护进程可将聊天补全（OpenAI Chat / Responses / Anthropic Messages 协议）与嵌入请求**单跳卸载**至局域网（RFC1918 / ULA）或 Tailscale Mesh 中已验证的健康 LingerX 节点（按模型预热状态、RTT、空闲内存与活跃负载自动择优打分，响应头标记 `X-Linger-Compute-Route: mesh-peer`）。内置严格安全边界：通过 `X-Linger-Mesh-Offload-Hop` 强制单跳上限（`MaxMeshOffloadHops = 1`）防止多机循环卸载，并严格拒绝环回地址、本机自身网卡 IP（2 秒 TTL 本地 NIC 缓存覆盖 mDNS `.local` 与 Tailscale MagicDNS）、公网/链路本地/元数据地址、前导零非法端口及含空白字符的端点，彻底封堵 SSRF。
 - **安装 / 升级 / 切换后运行时健康探针**：在 **Settings › Computers** 中点开任意电脑详情，系统会在安装、升级或切换运行时后自动汇报 **5 维运行时健康探针**结果——**Model（模型）、Communication（通信）、Execution（执行）、Files（文件边界）与 Permissions（权限隔离）**，异常时直接给出建议下一步（如重新登录运行时、核查 TeamHub 通道或检查权限策略），并支持手动点击 **Re-check health** 即时复检。
 
 ### Android 伴侣 App 与配对
@@ -94,16 +95,16 @@ LingerX Mobile（Android 原生 Jetpack Compose + 共享 Go 核心 `liblingercor
 2. **一行胶囊切换三种方式**：二维码下方支持一键切换 **LAN Direct（Same Wi-Fi，推荐）**、**Encrypted Relay（离开 Wi-Fi 也能连）** 与 **6-Digit Code（6 位 PIN 码 + 桌面地址与 TLS 指纹）**。桌面端自动生成 ECDSA P-256 证书，并在二维码中嵌入 **SHA-256 SPKI 指纹**；配对窗口有效 5 分钟，连续失败 5 次自动锁定（`PAIRING_LOCKED`）。若通过 Relay 配对，弹层内可直接核对 6 位确认码并原地点击 **Approve phone** 完成授权（已完成确认码流转修复，防止手机扫码后卡在确认码界面）；桌面端 **Settings › Phones** 的中继区域也会明确区分 **未连接，将自动重试（请检查网络与 DNS）** 与 **飞行模式下已暂停** 两种状态，避免误判。
 3. **四层透明路由角标与 Companion 状态**：Android 端每次连接均严格校验 TLS 1.3 SPKI 或 Noise_XK 密钥锁定，并在连接页与 **More** 首页实时展示透明路由角标——**`1. 局域网直连` → `2. Tailscale 直连` → `3. 虚拟局域网直连（EasyTier / ZeroTier / WireGuard 等）` → `4. 经中继连接（E2EE Relay）`**（附实时往返延迟 `ms`、端到端加密锁图标、中继域名及静态公钥/SPKI 锁定标识）；当前走中继时还提供一键尝试升级回局域网直连按钮。前往 **More › Companion 同步与权益** 可只读查看当前方案、部署模式、端到端保险库解锁状态、云端快照数与保留期（修改同步与恢复短语需在桌面端操作）。已配对设备随时可在桌面端 **Settings › Phones**（支持在「局域网伴侣」与「远程中继」标签直接查看各自已配对设备数及每地址独立复制按钮）或 **Settings › Companion** 中轮换或撤销访问令牌。
 
-Android 与 iOS Mobile App 现均已完成与 Web 端声明式策略对齐的 **日常模式（Everyday Mode）与工程模式（Engineering Mode）双模式体系**：新安装默认进入 **日常模式**（保留对话、资料库、自动化与简化审批卡，折叠原始 Diff 与 CLI 追踪，隐藏终端、工作区浏览、硬件/上下文遥测、复杂筛选与 Labs）；随时可在 **界面布局** 设置中一键切至 **工程模式** 立即生效、零重启且保留全部草稿与运行中任务。Android 采用统一的 Graphite 工作区布局，并将 **Bot、待你处理请求与会话**置于导航与首页体验中心：顶部保留搜索与已保存设备/本机端侧切换，底部依次提供 **Feed（首页）、Bots（Bot）、Sessions（会话）、Activity（动态）、More（更多）**（按 Bot 聚合会话、待审批请求、任务、文件、自动化与模型权限，并在切换主机或生物识别锁定时严格按已验证工作区隔离离线缓存、附件与草稿）；从 **More** 可进入「运行与待确认」「任务与自动化」「资料库」，也可查看连接状态、管理助手或搜索设置。待处理请求可直接回到原消息，聊天区同步支持 **8 秒停止重试反馈与上下文压缩期保留停止按钮**。连接器草稿支持 **Edit draft › Review changes**，送出前核对收件人和正文，收件人缺失或送达状态未知时会禁用或提示重查。聊天或附件菜单也可以 **Draft automation**，从当前对话建立空白自动化草稿，不会带入消息内容和附件，手机端此入口需要连接电脑后才能创建。
+Android 与 iOS Mobile App 现均已完成与 Web 端声明式策略对齐的 **日常模式（Everyday Mode）与工程模式（Engineering Mode）双模式体系**：新安装默认进入 **日常模式**（保留对话、资料库、自动化与简化审批卡，折叠原始 Diff 与 CLI 追踪，隐藏终端、工作区浏览、硬件/上下文遥测、复杂筛选与 Labs）；随时可在 **界面布局** 设置中一键切至 **工程模式** 立即生效、零重启且保留全部草稿与运行中任务。Android 采用统一的 Graphite 工作区布局，并将 **Bot、待你处理请求与会话**置于导航与首页体验中心：顶部保留搜索与已保存设备/本机端侧切换，底部依次提供 **Feed（首页）、Bots（Bot）、Sessions（会话）、Activity（动态）、More（更多）**（按 Bot 聚合会话、待审批请求、任务、文件、自动化与模型权限，并在切换主机或生物识别锁定时严格按已验证工作区隔离离线缓存、附件与草稿；网络离线时展示与 iOS 一致的离线工作区横幅）；从 **More** 可进入 **今日简报（Personal Pulse v2，支持晨/午/晚/夜简报、5 类筛选、30 天少推静默与撤销、偏好设置与速记灵感）**、**专属词库与多语言（最多 200 条常用词、从个人 Wiki 按分类只读导入候选词条，以及独立配置最多 8 种会中常说语言与纪要输出语言）**、「运行与待确认」「任务与自动化」「资料库」，也可查看连接状态、管理助手或搜索设置。待处理请求可直接回到原消息，聊天区同步支持 **目标电脑选择器与离线草稿保留**（多电脑间显式指定目标并显示在线/离线/需升级状态，目标不可用时暂停发送并保留草稿，带本机绑定项改选电脑前二次确认，Outbox 发送前重验目标在线态）、**撤回消息全链路零泄漏清理**（原消息撤回时自动清除草稿与待发队列引用、取消纯引用待发项与在途请求，并原子清理本地 SQLite 缓存、FTS 索引、向量与房间预览，服务端同步从搜索/预览/未读/画廊/附件排除已撤回队列消息），以及 **8 秒停止重试反馈与上下文压缩期保留停止按钮**。在 **设置 › 端侧 AI（Edge AI）** 中同步新增 **离线应急问答** 流式卡片：支持按缓存来源（全部 / 记忆 / 知识库 / 例程 / 笔记）检索本地缓存，通过本机环回 SSE 实时逐字流式生成回答（内置 Qwen ChatML、Gemma、Llama 3、Phi 等原生模型族对话模板，桥接不可达时平滑回退内置离线引擎）并展示引用来源与耗时统计，随时可点击 **停止** 立即中断并保留已输出内容。Android 原生体验同步完成了 **4 阶段平台打磨**：内置 **触觉反馈引擎与省电/温控动效守卫**、**实时语音通话前台保活与距离传感器适配**、**锁屏通知隐私脱敏 / 通知栏直接回复与快捷审批 / 系统快捷开关磁贴（Quick Settings Tile）**，以及 **预测性返回手势（Predictive Back）、输入法嵌套滚动、安全系统分享目标、纯黑 OLED 主题、折叠屏自适应布局与后台简报播报服务**。连接器草稿支持 **Edit draft › Review changes**，送出前核对收件人和正文，收件人缺失或送达状态未知时会禁用或提示重查。聊天或附件菜单也可以 **Draft automation**，从当前对话建立空白自动化草稿，不会带入消息内容和附件，手机端此入口需要连接电脑后才能创建。
 
 ### Android 原生端侧模型与手机 Pi 助手
 
-除连接桌面主机外，Android 版 LingerX 现已升级为 **多引擎 SPI v2 端侧模型中心**，并与已配对的电脑主机完全共存：
+除连接桌面主机外，Android 版 LingerX 现已升级为 **多引擎 SPI v2 端侧模型中心（`linger-infer v0.3.0` / ABI v3）**，并与已配对的电脑主机完全共存：
 
-- **双原生推理引擎 SPI v2 与全局单模型互斥保护**：通过全局互斥路由器确保任意时刻手机内存**最多仅加载 1 个端侧模型**（切换前自动卸载旧引擎防 OOM），同时原生支持：
+- **双原生推理引擎 SPI v2、高通 Hexagon HTP 与全局单模型互斥保护**：通过全局互斥路由器确保任意时刻手机内存**最多仅加载 1 个端侧模型**（切换前自动卸载旧引擎防 OOM），同时原生支持：
   1. **`LiteRT-LM`**：运行 `.litertlm` / `.task` 模型（内置 5 款精选目录：`Qwen3-4B-Instruct-2507`、`Qwen3-1.7B`、`Qwen3-0.6B`、`Gemma 4 E2B`、`Gemma 4 E4B`）；
-  2. **`LingerFast`（GGML / Vulkan 原生引擎，`linger-infer v0.2.0`）**：运行单文件、分片、多模态（`weights + mmproj`）及 **FlashMoE 流式专家模型**（`.gguf`）。已就绪 `Spark-X2.6-4B Q4_K_M`（思考+工具）、`MiniCPM-V 4.7 1B Q4_K_M`（多模态看图/OCR），并集成 **FlashMoE 目录**——`MiniCPM5-15B-A2.5B Q4_K_M`、`Qwen4-35B-A3B UD-Q4_K_M`（2 分片 + `dflash` 推测解码草稿）与省空间档 `Qwen4-35B-A3B Q3_K (Storage Saver)`（严守质量下限不静默降级至 Q2），支持 `AUTO / NGRAM / DRAFT / MTP / DFLASH2` 推测解码与后台内存压力下的**弹性专家内存回收（Elastic Expert Slab Parking）**。
-- **按需签名 Split APK（`infer_pack_base_arm64`）与更新保护**：基础 APK 保持轻量化零预置权重；在 **本机硬件状态** 卡点击 **启用手机加速引擎** 即可按需下载安装独立签名的 `infer_pack_base_arm64` Split APK（引擎版本 `v0.2.0`，约 69 MB，需 `arm64-v8a` 与 **Android 10+ / API 29**，严格校验包名、签名证书一致、SHA-256 及 Android 15+ 16 KiB ELF 页对齐；Phase 2 高通 Hexagon HTP 包 `infer_pack_hexagon_arm64` 预留中）。基础 APK 自更新已自动排除 `infer_pack` 分包并对缺失签名或降级执行失败关闭保护。
+  2. **`LingerFast`（GGML / Vulkan + 高通 Hexagon HTP 原生引擎，`linger-infer v0.3.0`，ABI v3）**：运行单文件、分片、多模态（`weights + mmproj`）及 **FlashMoE 流式专家模型**（`.gguf`）。已就绪 `Spark-X2.6-4B Q4_K_M`（思考+工具）、`MiniCPM-V 4.7 1B Q4_K_M`（多模态看图/OCR），并集成 **FlashMoE 目录**——`MiniCPM5-15B-A2.5B Q4_K_M`、`Qwen4-35B-A3B UD-Q4_K_M`（2 分片 + `dflash` 推测解码草稿）与省空间档 `Qwen4-35B-A3B Q3_K (Storage Saver)`（严守质量下限不静默降级至 Q2），支持 `AUTO / NGRAM / DRAFT / MTP / DFLASH2` 推测解码、原生 **`IQ4_NL` Engram UFS 闪存卸载** 与后台内存压力下的**弹性专家内存回收（Elastic Expert Slab Parking）**。
+- **按需双签名 Split APK（`infer_pack_base_arm64` + `infer_pack_hexagon_arm64`）、安全模式自愈与更新保护**：基础 APK 保持轻量化零预置权重；在 **本机硬件状态** 卡点击 **启用手机加速引擎** 即可按需下载安装独立签名的基础包 `infer_pack_base_arm64`（引擎版本 `v0.3.0`，需 `arm64-v8a` 与 **Android 10+ / API 29**）；**高通骁龙机型**另可一键安装专属 **`infer_pack_hexagon_arm64`（Hexagon HTP 加速包）**，内置签名校验的 QDSP6 骨架（`v73 / v75 / v79 / v81 / v85`）与 **HTP Safe Mode 安全模式自动恢复**（遇到 HTP 异常自动回退安全后端并提示恢复）。两类 Split APK 均严格校验包名、签名证书一致、SHA-256 及 Android 15+ 16 KiB ELF 页对齐；基础 APK 自更新已自动排除 `infer_pack` 分包并对缺失签名或降级执行失败关闭保护。
 - **断点续传下载器 v2、三源自动容灾与下载前检查**：基于前台服务与 WorkManager，支持多文件原子提交、强制 64 位流式 SHA-256 校验（含 HTTP 416 断点续传）、`ETag`/`If-Range` 一致性与 **ModelScope / HF-Mirror / Hugging Face 三源自动容灾**（亦支持本机 SAF 文件或目录导入）。下载前弹出三段式 **下载前检查（存储余量、UFS 顺序读速度分级 `UFS 3 >= 1200 MB/s` / `UFS 4 >= 2500 MB/s`、网络类型与电量温度）**，并提供 3 项 **下载保护规则**：**仅在 Wi-Fi 下下载（默认关）**、**低电量 < 15% 自动暂停（默认开）** 与 **机身过热自动暂停（默认开）**。
 - **端侧模型中心、本机硬件健康卡、实时性能 HUD 与 VLM/思考体验**：
   - **本机硬件状态卡**：日常模式呈现友好设备档位（`旗舰性能就绪 / 大内存就绪 / 均衡机型 / 轻量机型`）与加速引擎开关；工程模式展示 4 格 **硬件遥测详情**——SoC 与加速指令集（骁龙/Hexagon、天玑旗舰、`sme2`/`i8mm`/`asimddp`/`bf16` 及 Vulkan 黑名单安全回退提示）、可用/总内存、存储与可重测的 **64 MB 顺序读 UFS 测速（MB/s）** 及引擎包状态。
@@ -116,7 +117,7 @@ Android 与 iOS Mobile App 现均已完成与 Web 端声明式策略对齐的 **
 
 仓库 `mobile/ios/` 现已合入完整的原生 **Swift 6 / SwiftUI iOS 客户端**（支持 **iOS 17.0+** 的 iPhone 与 iPad，Bundle ID `dev.oldwinter.lingerx.ios` 及小组件扩展 `dev.oldwinter.lingerx.ios.widgets`，复用同一套 Go `LingerCore.xcframework` 核心）：
 
-- **已完成 Waves 1–9、Bot 中心主界面与日常/工程双模式对齐**：覆盖 Graphite 视觉、以 **Bot、待处理请求与会话为中心**的导航与会话详情、与 Web/Android 一致的 **日常模式 / 工程模式** 声明式双模式布局与双语词条同步（注：原生手机端侧大模型推理当前仍为 Android 专属）、多主机配对与工作区附件/截图严格隔离、Face ID / Touch ID 应用锁、房间流式 Markdown 与附件、8 秒停止重试与压缩期保留停止按钮、14+1 类决策卡片与外发草稿核对、Live Ops 运行观察与算力遥测、Work Center / Automations 编辑与历史 / My Helpers 管理、Library / 文档 / 个人 Wiki / 全局搜索 / Herdr 终端与工作区 Diff、LiveKit 实时语音 / QuickTalk / 通勤简报 / World Radio / 置顶卡片、深度设置与搜索，以及 WidgetKit 桌面小组件、Live Activities 实时活动、App Intents、Share Intake 与 APNs 推送桥接。
+- **已完成 Waves 1–9、Bot 中心主界面、Personal Pulse v2 今日简报与日常/工程双模式对齐**：覆盖 Graphite 视觉、以 **Bot、待处理请求与会话为中心**的导航与会话详情、**Personal Pulse v2 今日简报**（支持刷新、筛选、静默与撤销、速记灵感与偏好设置）、**More › 专属词库与多语言**（个人常用词、只读 Wiki 导入与口语/纪要语言解耦）、与 Web/Android 一致的 **日常模式 / 工程模式** 声明式双模式布局与双语词条同步（注：原生手机端侧大模型权重推理当前仍为 Android 专属，但 iOS 端已同步接入 **设置 › 端侧 AI › 离线应急问答** 环回 SSE 流式输出、停止取消与内置离线回退）、三端统一配对 URI/QR 校验、多主机配对与工作区附件/截图严格隔离、Face ID / Touch ID 应用锁、房间流式 Markdown 与附件、**目标电脑选择器与离线草稿保留**、**撤回消息草稿/Outbox/SQLite 零泄漏清理**、8 秒停止重试与压缩期保留停止按钮、14+1 类决策卡片与外发草稿核对、Live Ops 运行观察与算力遥测、Work Center / Automations 编辑与历史 / My Helpers 管理、Library / 文档 / 个人 Wiki / 全局搜索 / Herdr 终端与工作区 Diff、LiveKit 实时语音 / QuickTalk / 通勤简报 / World Radio / 置顶卡片、深度设置与搜索，以及 WidgetKit 桌面小组件、Live Activities 实时活动、App Intents、Share Intake 与经加固的 APNs 推送桥接。
 - **当前分发定位**：上述全部能力均已在 `main` 分支源码落地并通过模拟器验证闭环；由于 Apple Developer 团队签名与中继 APNs `.p8` 凭据属于外部发版配置，GitHub Releases 暂未提供预签名 IPA 或公开 TestFlight，目前需在 macOS（Xcode 16+）上通过 `mobile/ios/Makefile`（`make core && make gen`）从源码自行签名构建。
 
 ### 外部个人 IM 渠道（9 大通道，融入 Another Me 旁聊树）
@@ -139,19 +140,21 @@ Android 与 iOS Mobile App 现均已完成与 Web 端声明式策略对齐的 **
 
 ### Chrome 浏览器扩展、电脑操控防打扰、语音通话与 Bean 语音硬件
 
-- **Chrome 扩展、助手标签页分组与隔离浏览切换（`apps/chrome-extension`）**：通过 `linger-computer` 内置的 Native Messaging Host 桥接你日常已登录的 Chrome 浏览器，两步引导即可完成连接（在 Chrome 启用 LingerX 扩展 + 核对 4 位确认码）。助手在 Chrome 打开的标签页会自动归入独立标签组方便整理——界面会如实说明**标签分组只负责整理页面，不会隔离你在个人 Chrome 中的登录账号、Cookie 或网站权限**；如需与个人账号彻底隔离，可随时一键切换为**内置隔离浏览器**（无需扩展、不共享个人登录态）。可在 **Settings › 扩展 › 工具 › 浏览器** 或 **Settings › Computers** 中连接与管理。
-- **电脑操控（CUA）人类接管自动暂停（仅桌面端本机）**：在 **Settings › 扩展 › 工具 › 电脑操作** 中开启 **动鼠键自动暂停电脑操作** 后，助手操控桌面期间，检测到你接管键鼠就会暂停。默认在你停止操作 **3 秒**后自动恢复。也可将等待时间改为 **2、5 或 10 秒**，或选择**仅手动恢复**。该监听仅在本机感知活动状态，**绝不记录任何按键或输入内容**。
-- **语音设置、Standard Live 超时优化与 Bean 可穿戴麦克风**：前往 **Settings › Voice**（`/t/:tenantId/settings/voice`）配置本地 STT/TTS、会议录制与朗读语音（Read aloud）；支持连接 Linger 专用可穿戴麦克风 **Bean** 将实时语音流送至 Mobile App。Standard Live 语音模式的单轮模型等待超时已放宽至 **45 秒**以保护较慢回复不被误断，并按识别出的主要语音语种时长自动选用对应语言的超时提示。
+- **Chrome 扩展、助手标签页分组与隔离浏览切换（`apps/chrome-extension`）**：通过 `linger-computer` 内置的 Native Messaging Host 桥接你日常已登录的 Chrome 浏览器，两步引导即可完成连接（在 Chrome 启用 LingerX 扩展 + 核对 4 位确认码）。助手在 Chrome 打开的标签页会自动归入独立标签组方便整理——界面会如实说明**标签分组只负责整理页面，不会隔离你在个人 Chrome 中的登录账号、Cookie 或网站权限**；如需与个人账号彻底隔离，可随时一键切换为**内置隔离浏览器**（无需扩展、不共享个人登录态）。可在 **Settings › 电脑 › 浏览器**（`/settings/computers?tab=browser`，旧 `/settings/tools/browser` 自动跳转）中连接与管理。
+- **电脑操控（CUA）人类接管自动暂停与「禁止助手访问的应用」隐私黑名单（仅桌面端本机）**：前往 **Settings › 电脑 › 电脑操作**（`/settings/computers?tab=computer-use`，旧 `/settings/tools/computer-use` 自动跳转）：
+  - **动鼠键自动暂停电脑操作**：开启后，助手操控桌面期间检测到你接管键鼠就会暂停。默认在你停止操作 **3 秒**后自动恢复。也可将等待时间改为 **2、5 或 10 秒**，或选择**仅手动恢复**。该监听仅在本机感知活动状态，**绝不记录任何按键或输入内容**。
+  - **禁止助手访问的应用（User-Blocked Apps Privacy List，跨 macOS / Windows / Linux）**：被屏蔽的应用不会被助手截屏、读取内容或点击操作，且**优先级高于已允许应用记录**（系统内置的密码与安全关键应用始终受保护不可取消；Windows 端同步封堵 System32 间接启动器与嵌套 PowerShell 子表达式绕过）。每台电脑最多可配置 **200** 项自定义屏蔽应用，支持 **一键屏蔽常见隐私应用预设**、**从正在运行的应用中选择**（仅读取展示应用名，绝不读取或上传任何窗口标题）、**从隐私护盾一键导入**，以及手动输入应用名 / Bundle ID / `.exe` / 窗口类名，并提供 **预览拦截提示**；采用**失败关闭守卫**——若本机黑名单文件损坏或无法读取，桌面访问会自动暂停直至保存有效清单。
+- **语音设置、Standard Live 超时优化与 Bean 可穿戴麦克风**：前往 **Settings › Voice**（`/t/:tenantId/settings/voice`）配置本地 STT/TTS、会议录制、个人词库与口语/纪要独立语言及朗读语音（Read aloud）；支持连接 Linger 专用可穿戴麦克风 **Bean** 将实时语音流送至 Mobile App。Standard Live 语音模式的单轮模型等待超时已放宽至 **45 秒**以保护较慢回复不被误断，并按识别出的主要语音语种时长自动选用对应语言的超时提示。
 
 ### Open Kitchen 浏览器协作与人工接管
 
 当助手需要在隔离浏览器中操作网页时，房间运行区会显示 **Open Kitchen** 实时视口。你可以看到经过脱敏的域名、页面标题、光标和当前步骤，并在遇到登录、二维码、验证码、Passkey 或双重验证时点击 **Take Over**，在隔离窗口中完成这一步后点击 **Hand Back** 让助手继续：
 
 - **平静计时器与交接备注**：等待与接管期间显示低调的耗时指示（`Waiting · {elapsed}` / `Your turn · {elapsed}`）与累计接管次数徽章；归还控制权前可点 **Add a quick note** 附带简短说明（**Hand back with note**）告知助手你刚完成的操作。
-- **隐私边界、多环境颜色隔离容器与手动单域名 Cookie 粘贴**：Open Kitchen 不会绕过验证，也不会把 Cookie 或完整 URL 展示给房间。若隔离浏览器意外中断，界面会给出明确恢复卡（**Check again** / **Dismiss**）；**Stop** 会取消当前操作并关闭隔离标签页。前往 **Settings › Computers** 或 **Settings › 扩展 › 工具 › 浏览器**，除受保护的 **默认环境** 外，最多可新建 **16 个带 8 色标签的自定义隔离浏览器环境**（如「工作号 / 个人号 / 测试号」，登录态与 Cookie 彼此完全隔离，支持编辑、清空环境登录态、删除环境，并在链接预览栏或任务中按环境名称切换）；每个环境还支持 **手动粘贴单域名 Cookie（JSON / Netscape `cookies.txt` / `name=value;`）**——强制先预览并校验目标单域名匹配（单次上限 64 KB / 200 条），自动拦截跨域名或通配符 Cookie 注入，绝不读取系统浏览器或钥匙串。打开 Air-Gapped Mode 后，外部浏览会被阻断并记录为 0 B。
-- **桌面悬浮观战小窗（Floating Watch PiP，仅桌面端，非 Labs）**：在 Open Kitchen 视口点击 **悬浮观战（Watch in PiP）** 或放大弹窗点击 **最小化到悬浮小窗**（设置项位于 **Settings › 电脑** 与 **Settings › 扩展 › 工具 › 电脑操作**）即可在不抢焦点的独立小窗（默认 `380×250`，支持多会话切换、记住位置、右键菜单与手动关闭 10 分钟静默冷却）中持续观战并随时点选 **接管 / 在 LingerX 打开 / 停止**。提供 4 项偏好开关：**助手操作浏览器时自动弹出（默认开）、始终置顶（默认开）、其他应用全屏时自动隐藏（默认关）、防录屏/防共享隐私保护（默认开）**，并具备登录/2FA/验证码/密码填充自动隐私遮罩、锁屏 150 ms 清帧隐藏及飞行模式自动暂停关闭保护；主视口与悬浮小窗独立持有监听租约，来回切换不中断画面。
+- **隐私边界、多环境颜色隔离容器与手动单域名 Cookie 粘贴**：Open Kitchen 不会绕过验证，也不会把 Cookie 或完整 URL 展示给房间。若隔离浏览器意外中断，界面会给出明确恢复卡（**Check again** / **Dismiss**）；**Stop** 会取消当前操作并关闭隔离标签页。前往 **Settings › 电脑 › 浏览器**（`/settings/computers?tab=browser`），除受保护的 **默认环境** 外，最多可新建 **16 个带 8 色标签的自定义隔离浏览器环境**（如「工作号 / 个人号 / 测试号」，登录态与 Cookie 彼此完全隔离，支持编辑、清空环境登录态、删除环境，并在链接预览栏或任务中按环境名称切换）；每个环境还支持 **手动粘贴单域名 Cookie（JSON / Netscape `cookies.txt` / `name=value;`）**——强制先预览并校验目标单域名匹配（单次上限 64 KB / 200 条），自动拦截跨域名或通配符 Cookie 注入，绝不读取系统浏览器或钥匙串。打开 Air-Gapped Mode 后，外部浏览会被阻断并记录为 0 B。
+- **桌面悬浮观战小窗（Floating Watch PiP，仅桌面端，非 Labs）**：在 Open Kitchen 视口点击 **悬浮观战（Watch in PiP）** 或放大弹窗点击 **最小化到悬浮小窗**（设置项位于 **Settings › 电脑 › 电脑操作** `/settings/computers?tab=computer-use`）即可在不抢焦点的独立小窗（默认 `380×250`，支持多会话切换、记住位置、右键菜单与手动关闭 10 分钟静默冷却）中持续观战并随时点选 **接管 / 在 LingerX 打开 / 停止**。提供 4 项偏好开关：**助手操作浏览器时自动弹出（默认开）、始终置顶（默认开）、其他应用全屏时自动隐藏（默认关）、防录屏/防共享隐私保护（默认开）**，并具备登录/2FA/验证码/密码填充自动隐私遮罩、锁屏 150 ms 清帧隐藏及飞行模式自动暂停关闭保护；主视口与悬浮小窗独立持有监听租约，来回切换不中断画面。
 - **跨平台 CUA PiP 统一策略与锁屏恢复**：桌面端将上述 4 项开关、隐私遮罩、锁屏/飞行模式策略及防重叠避让（14 px 间距）统一同步至本机守护进程——**macOS 14.0+** 由原生 ScreenCaptureKit `FloatingPIP` 呈现桌面操控预览卡堆；**Windows、Linux 与 macOS < 14** 则通过桌面端跨平台悬浮小窗承接限频 CUA 预览流（最高 3 fps、执行点击/输入期间短暂让渡 1.2 秒显示 `Paused briefly for input…`、4 秒无新帧显示 `Preview delayed`）。系统锁屏解锁后自动恢复 CUA PiP 预览，并在切换目标应用/窗口时主动淘汰旧窗口残帧。
-- **接管演示胶囊与硬隐私熔断（仅桌面端）**：当你人工接管电脑操控（CUA）救场后，守护进程仅采集接管前后的只读无障碍边界摘要（最多 20 个界面元素、**0 击键录制 / 零原文 / 零剪贴板**），在聊天区浮现一行低干扰 **接管绕法记忆建议（Suggested takeover workaround）** 微条（内存态 90 秒过期，提示 `仅在你确认后本地保存 · 0 击键录制`）。只有你主动点击 **记住此绕法（Remember this workaround）** 才会将 ≤ 40 字窗口级绕法写入工作区本地 `.linger-cua-hints.json`（每个工作区上限 50 条；点 **不记住** 则立即丢弃），并可随时前往 **Settings › 扩展 › 工具 › 电脑操作** 展开 **管理已记住的绕法（Manage remembered workarounds）** 查看复用次数、单条删除或 **全部清空**。内置**失败关闭硬隐私熔断**——遇到密码管理器/钥匙串/加密货币钱包、无痕窗、密码框、OTP/2FA/网银结账、常见密钥正则、隐私护盾排除项、锁屏或飞行模式一律立即熔断丢弃且前端零渲染。
+- **接管演示胶囊与硬隐私熔断（仅桌面端）**：当你人工接管电脑操控（CUA）救场后，守护进程仅采集接管前后的只读无障碍边界摘要（最多 20 个界面元素、**0 击键录制 / 零原文 / 零剪贴板**），在聊天区浮现一行低干扰 **接管绕法记忆建议（Suggested takeover workaround）** 微条（内存态 90 秒过期，提示 `仅在你确认后本地保存 · 0 击键录制`）。只有你主动点击 **记住此绕法（Remember this workaround）** 才会将 ≤ 40 字窗口级绕法写入工作区本地 `.linger-cua-hints.json`（每个工作区上限 50 条；点 **不记住** 则立即丢弃），并可随时前往 **Settings › 电脑 › 电脑操作** 展开 **管理已记住的绕法（Manage remembered workarounds）** 查看复用次数、单条删除或 **全部清空**。内置**失败关闭硬隐私熔断**——遇到密码管理器/钥匙串/加密货币钱包、无痕窗、密码框、OTP/2FA/网银结账、常见密钥正则、隐私护盾排除项、锁屏或飞行模式一律立即熔断丢弃且前端零渲染。
 
 ## LingerXCompanion零知识同步与远程接入
 
@@ -244,11 +247,11 @@ LingerX Desktop 同时注册了 `lingerx://` 与 `linger://` 深度链接协议�
 
 ## EvolutionAtlas进化星图
 
-在 **Settings › About** 点击 **Evolution Atlas**、从托盘菜单打开，或直接访问 `/t/:tenantId/evolution`，即可查看 **LingerX Evolution Atlas** 轨道演进星图（现已同步至 **`v0.14.0`**）：
+在 **Settings › About** 点击 **Evolution Atlas**、从托盘菜单打开，或直接访问 `/t/:tenantId/evolution`，即可查看 **LingerX Evolution Atlas** 轨道演进星图（现已同步至 **`v0.16.6`**）：
 
 - 以 5 个演进纪元（`Genesis / Silicon / Airlock / Craft / Horizon`）与 6 条能力谱系（`Sovereignty / Craft / Orchestration / Workbench / Knowledge / Horizon`，支持数字键 `1`–`6` 快捷聚焦）直观呈现 LingerX 从分叉起点至今的全部真实里程碑，并严格区分已发布版本（`released`）、当前 `main` 已合入（`on_main`）与开发中方向（`horizon`）。
 - 点击任意节点可查看关联的 PR/提交因果脉络，并可直接点击按钮跳转到对应真实功能页面或实验室设置。
-- **次版本演示视频影院（Release Film Theater）与 R2 按需代理网关**：演进主轴刻度与版本详情抽屉现已完整上线 **`v0.1.0` 至 `v0.13.0` 共 13 个次版本**正式演示影片元数据、封面与 SHA-256 校验（`v0.14.0` 里程碑节点已入图并刷新最新双语更新日志，绝不借用旧版本影片），点击即可在影院弹窗中观看。在桌面端，影片由本机 `local-daemon` 内置的 **R2 按需代理网关**（仅绑定 `127.0.0.1`，单影片上限 64 MiB，强化同源 HTTPS 校验、重定向次数上限与逐跳飞行模式检查，支持环境变量 `LINGERX_ATLAS_VIDEO_BASE_URL` 覆盖源址）按需拉取并持久缓存到本地以供离线回放；清理本地缓存后即使后续状态刷新失败也会保留清理结果快照，每次按需拉取均会记入 **Network Activity**，开启 **Air-Gapped Mode** 时仅播放已缓存影片、未缓存影片保持零出站阻断。
+- **次版本演示视频影院（Release Film Theater）与 R2 按需代理网关**：演进主轴刻度与版本详情抽屉现已完整上线 **`v0.1.0` 至 `v0.16.0` 共 16 个次版本**正式演示影片元数据、封面与 SHA-256 校验（`v0.16.1`–`v0.16.6` 补丁里程碑节点已入图并同步最新双语更新日志，默认聚焦最新 `v0.16.6` 独立纯网关主题与飞行模式命名统一节点，绝不借用旧版本影片），点击即可在影院弹窗中观看。在桌面端，影片由本机 `local-daemon` 内置的 **R2 按需代理网关**（仅绑定 `127.0.0.1`，单影片上限 64 MiB，强化同源 HTTPS 校验、重定向次数上限、代理/拨号防空 Host 守卫与逐跳飞行模式检查，支持环境变量 `LINGERX_ATLAS_VIDEO_BASE_URL` 覆盖源址）按需拉取并持久缓存到本地以供离线回放；清理本地缓存后即使后续状态刷新失败也会保留清理结果快照，每次按需拉取均会记入 **Network Activity**，开启 **Air-Gapped Mode** 时仅播放已缓存影片、未缓存影片保持零出站阻断。
 
 ## 核心模块生命周期开关CoreModules
 
@@ -285,23 +288,23 @@ LingerX Desktop 同时注册了 `lingerx://` 与 `linger://` 深度链接协议�
 - **全部默认关闭**，开启或关闭后**立即生效无需重启**；
 - **关闭绝不删除你已创建的数据**；
 - 顶部提供 **Disable all（一键全部关闭，支持撤销）**；
-- **日常模式静默保护（两项视觉/声景预览已放开）**：在日常模式（Everyday Mode）下，除 **`live-studio`（微缩工作室 / Ops Canvas / 3D Agent 大厦）** 与 **`voice-companion-bot-fm`（声景与远方电波）** 开启后会在 `More` 折叠菜单与搜索/跳转中可见外，其余 5 项实验开关的聊天区与侧栏入口仍保持静默隐藏，直到切换至工程模式（直接访问对应路由链接时可临时预览）。
+- **日常模式严格隔离（全部 7 项 `allowInSimpleMode: false`）**：在日常模式（Everyday Mode）下，全部 **7 项** Labs 实验开关均被严格隔离隐藏（不出现在导航栏、全局搜索、`⌘J` 快速跳转与聊天区）；直接访问对应 Labs 路由链接（含 `/library/pinned-cards`、`/studio`、`/briefing`、`/radio`、`/library/life-alchemy`）会触发路由门禁并提示切回工程模式或开启对应开关。
 
-当前 `main` 分支包含的全部 **7 项 Labs 开关**（均已按源码精确核验）：
+当前 `main` 分支包含的全部 **7 项 Labs 开关**（均已按源码精确核验，全部仅工程模式生效）：
 
-| 功能 ID                  | 名称                                              | 阶段       | 支持平台              | 路由（如有）                       | 说明                                                                                                                                                                |
-| ------------------------ | ------------------------------------------------- | ---------- | --------------------- | ---------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `living-ui`              | **Sidebar layout compare**                        | Preview    | Web, Desktop          | —                                  | 在房间列表顶部对比切换两套本地 Agent 侧栏布局（支持 Option/Alt 预览）；关闭后恢复默认分组（仅工程模式）                                                             |
-| `life-alchemy`           | **Monthly receipts & Sunday Zine**                | Preview    | Web, Desktop          | `/library/life-alchemy`            | 在 Library 与 Wiki 中启用月度打孔票根、慢回放、14 天潜流笔记与周日折页小志（仅工程模式）                                                                            |
-| `tear-off-pinned-cards`  | **Commute briefing tear-off & Pinned live cards** | Preview    | Web, Desktop, Android | `/library/pinned-cards`            | 将聊天消息撕下为通勤简报卡片，或将实时 HTML 小组件钉选到 Library 卡片墙（桌面托盘同步提供 Pinned Cards Wall，仅工程模式）                                           |
-| `live-studio`            | **Live Studio & Supervisor Whip**                 | Preview    | Web, Desktop          | `/studio`（含 `#canvas`/`#tower`） | **支持日常/工程双模式**：集成 **2D 微缩工作室**、**2D 任务/协作态势画布（Ops Canvas）** 与 **3D Agent 大厦（`⌘⇧O` 切换）**，支持语义缩放、就地审批与 `.canvas` 导出 |
-| `local-jury`             | **Local Jury (`/jury`)**                          | Preview    | Web, Desktop, Android | —                                  | 在聊天输入框通过 `/jury` 或 Privacy Shield 启动多角色本地合议庭（对应 CLI `teamhub jury`，仅工程模式）；关闭后保留历史裁决卡片                                      |
-| `voice-companion-bot-fm` | **Soundscape & World Radio (Bot FM)**             | Preview    | Web, Desktop, Android | `/briefing`、`/radio`              | **支持日常/工程双模式**：实时 3D 地球 **World Radio** 远方电波与短波调频、Bot FM 音频条、离线每日通勤播客简报与私密实时会议教练侧栏；关闭立即停止播放               |
-| `instant-replay`         | **Instant Replay diagnostics**                    | Diagnostic | Web, Desktop, Android | —                                  | 在自己发送的消息下显示内部重连去重回放控制项，用于移动端消息投递排障（仅工程模式）                                                                                  |
+| 功能 ID                  | 名称                                              | 阶段       | 支持平台              | 路由（如有）                       | 说明                                                                                                                                                                          |
+| ------------------------ | ------------------------------------------------- | ---------- | --------------------- | ---------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `living-ui`              | **Sidebar layout compare**                        | Preview    | Web, Desktop          | —                                  | 在房间列表顶部对比切换两套本地 Agent 侧栏布局（支持 Option/Alt 预览）；关闭后恢复默认分组（仅工程模式）                                                                       |
+| `life-alchemy`           | **Monthly receipts & Sunday Zine**                | Preview    | Web, Desktop          | `/library/life-alchemy`            | 在 Library 与 Wiki 中启用月度打孔票根、慢回放、14 天潜流笔记与周日折页小志（仅工程模式）                                                                                      |
+| `tear-off-pinned-cards`  | **Commute briefing tear-off & Pinned live cards** | Preview    | Web, Desktop, Android | `/library/pinned-cards`            | 将聊天消息撕下为通勤简报卡片，或将实时 HTML 小组件钉选到 Library 卡片墙（桌面托盘同步提供 Pinned Cards Wall；路由受 Labs 严格门禁，仅工程模式）                               |
+| `live-studio`            | **Live Studio & Supervisor Whip**                 | Preview    | Web, Desktop          | `/studio`（含 `#canvas`/`#tower`） | **仅工程模式**：集成 **2D 微缩工作室**、**2D Ops Canvas（实时交接连线、项目上下文结界、冲突雷达与 `.canvas` 导出）** 与 **3D Agent 大厦（`⌘⇧O` 切换，含口袋合奏音乐盒剧场）** |
+| `local-jury`             | **Local Jury (`/jury`)**                          | Preview    | Web, Desktop, Android | —                                  | 在聊天输入框通过 `/jury` 或 Privacy Shield 启动多角色本地合议庭（对应 CLI `teamhub jury`，仅工程模式）；关闭后保留历史裁决卡片                                                |
+| `voice-companion-bot-fm` | **Soundscape & World Radio (Bot FM)**             | Preview    | Web, Desktop, Android | `/briefing`、`/radio`              | **仅工程模式**：实时 3D 地球 **World Radio** 远方电波与短波调频、Bot FM 音频条、离线每日通勤播客简报与私密实时会议教练侧栏；关闭立即停止播放                                  |
+| `instant-replay`         | **Instant Replay diagnostics**                    | Diagnostic | Web, Desktop, Android | —                                  | 在自己发送的消息下显示内部重连去重回放控制项，用于移动端消息投递排障（仅工程模式）                                                                                            |
 
 ### 声景与远方电波WorldRadio
 
-启用 Labs 开关 **`voice-companion-bot-fm`（Soundscape & World Radio (Bot FM)，默认关闭，支持日常/工程双模式）** 后，即可在 Web、Desktop（`/t/:tenantId/radio` 或按 `⌘J` 搜 `World Radio` / `远方电波`）与 Android（**More › 世界电台**）体验完整的声景、全球电台与 Bot FM 协同工作台：
+启用 Labs 开关 **`voice-companion-bot-fm`（Soundscape & World Radio (Bot FM)，默认关闭，仅工程模式）** 后，即可在 Web、Desktop（`/t/:tenantId/radio` 或按 `⌘J` 搜 `World Radio` / `远方电波`）与 Android（**More › 世界电台**）体验完整的声景、全球电台与 Bot FM 协同工作台：
 
 - **3D 正射地球微休息舞台（Break Stage）**：内置 `Nocturne Brass`、`Dotscape Glass`、`Porcelain Ink` 三套主题、离线计算的太阳晨昏线与城市当地时间、短波游标调频表盘、收藏与探索护照统计、旅行明信片高分 PNG 导出（横/竖版，按 Unicode 字素安全截断文本并在关闭弹窗时保活下载）、可按需开启的实时本地天气（默认关闭，开启后请求 Open-Meteo），以及休息倒计时与 **Call me back when Agent finishes**（当运行中的助手完成或需要审批时自动横幅召回房间）；桌面 HUD 现按整分钟边界准时刷新，短电台流也会提前订阅 ICY 曲目标题防丢歌名。
 - **离线电台目录、BYO 歌单与 0 B 本地环境音**：内置来自 `radio-browser.info`（Public Domain）的离线压缩电台快照（`catalog.v1.json.gz`）及 24 国 HTTPS 种子台；支持按地区锁定、语言过滤（默认 `Skip known` 跳过熟语避免分心 / `Learn` 学习白名单 / `All`）与自动定时漫游；支持粘贴 M3U / OPML 导入自定义 HTTPS 电台。处于离线或 **Air-Gapped Mode** 时自动切换为纯端侧合成环境音（`Local Ambient · 0 B`）。
@@ -317,9 +320,10 @@ LingerX Desktop 同时注册了 `lingerx://` 与 `linger://` 深度链接协议�
 面向需要内网离线部署、统一身份认证、防泄密策略锁与合规审计证明的组织，LingerX 内置完整的 **Enterprise On-Premises Team Edition** 控制台（架构选型、部署清单与容灾演练详见 [docs/enterprise-onprem-runbook.md](../enterprise-onprem-runbook.md)）：
 
 - **按需懒加载控制台与角色门禁**：个人部署下完全零开销隐藏；仅当 TeamHub 启用企业模式且当前账号具备 **Owner / Admin / Security Admin / Auditor** 角色时，设置页才会显示 **Organization › Enterprise**（`/t/:tenantId/settings/enterprise`）。其中 **Auditor** 角色拥有全部治理配置的只读视图与完整审计核验/导出权限，普通 **Member** 无法进入管理台。
-- **五大治理标签页**：
+- **六大治理标签页**：
   1. **License & Overview（离线 Ed25519 许可证）**：支持拖放 `.lingerx-license` 文件或粘贴 `lingerx.license/v1` JSON 信封完全离线激活与热生效（零互联网访问），展示版本（`Community / Team / Enterprise / Airgap Enterprise`）、已占席位与推理节点配额、宽限期与系统时钟回拨告警；许可证到期后自动进入安全只读模式，历史查阅、策略锁、合规审计导出与离线续期永久可用。
   2. **SSO & Members（OIDC 单点登录与 RBAC）**：登录页动态展示企业 OIDC PKCE 登录按钮（内置 `Keycloak`、`Okta`、`Azure AD / Entra ID`、`Feishu / Lark`、`WeCom`、`Authing` 与自定义 OIDC 预设，支持内网离线 **Static JWKS JSON** 验签、强制 SSO-only、首次登录 JIT 建号与组到角色映射）；支持 5 级 RBAC、一次性邀请链接以及一键 **Offboard** 离职回收席位并立即吊销该成员的全部浏览器会话与共享推理池令牌。
   3. **Security Policy Lock（策略底线锁与组织 RE2 脱敏）**：支持一键应用 **Strict Airgap Preset**；集中锁定出站网络边界（`Strict Airgap` 零互联网出站 / `LAN + Allowlist` 域名与 CIDR 白名单 / `Unrestricted`）、强制成员端 **Privacy Airlock** 最低防护等级（`Off / Permissive / Standard / Strict`，成员只能调强绝不能弱化）与禁止云端强行放行、下发不可删除的组织术语表与线性时间 Go **RE2 自定义敏感正则脱敏规则**（自带实时验证器，禁用回溯与前后瞻以防 ReDoS），并统一管控 MCP 白名单、允许的模型来源（`Any / Local & Shared Pool only / Shared Inference Pool only`）、外连应用/通道/联网搜索/本地 Vault 挂载、最大会话时长与审计保留天数。
   4. **Compliance Audit（防篡改 SHA-256 审计账本）**：只追加 SHA-256 哈希链记录全量治理与推理事件，一键校验哈希链完整性并输出合规裁决（`ZERO_EXFILTRATION_VERIFIED` / `CONTROLLED_EGRESS_COMPLIANT` / `CHAIN_INTEGRITY_VIOLATION`），支持按分类/结果/网络边界筛选，一键导出 **JSON / CSV / Signed HTML** 报告并复制 `lingerx-license-tool verify-audit` 离线验真命令。
   5. **Inference Pool（内网共享推理池）**：登记并健康巡检局域网私有 GPU / Apple Silicon 推理节点（`oMLX`、`Ollama`、`vLLM`、`SGLang / PolyStrata`、`OpenAI Compatible`、`Custom`），配置路由权重、并发上限与自动故障切换，按组织 / 角色 / 成员三层配置日/月 Token 与请求配额，并签发带模型范围与有效期的 `lxpool_` OpenAI 兼容访问令牌。
+  6. **Team Bots（团队机器人，`?tab=team-bots`）**：原个人设置中的团队机器人管理已收归企业控制台统一治理（旧 `/t/:tenantId/settings/team-bots` 书签自动跳转至此页签）。
