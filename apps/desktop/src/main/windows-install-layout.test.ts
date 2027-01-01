@@ -1,8 +1,11 @@
 import { describe, expect, it, vi } from "vitest";
 
 import {
+  WINDOWS_CLI_CMD_WRAPPER_CONTENT,
+  compareWindowsAppVersionDirs,
   createDesktopLoginItemAdapter,
   isWindowsLegacyFlatRootCleanupCandidate,
+  isWindowsLegacyResourcesAppCleanupCandidate,
   parseCurrentPointer,
   parseWindowsInstallLayout,
 } from "./windows-install-layout.js";
@@ -72,8 +75,12 @@ describe("parseCurrentPointer", () => {
 });
 
 describe("isWindowsLegacyFlatRootCleanupCandidate", () => {
-  it("sweeps only known legacy flat runtime files and displaced executables", () => {
+  it("sweeps only explicitly allowlisted legacy flat runtime files and displaced executables while preserving unknown files of any extension", () => {
     expect(isWindowsLegacyFlatRootCleanupCandidate("ffmpeg.dll")).toBe(true);
+    expect(isWindowsLegacyFlatRootCleanupCandidate("dxcompiler.dll")).toBe(
+      true,
+    );
+    expect(isWindowsLegacyFlatRootCleanupCandidate("dxil.dll")).toBe(true);
     expect(isWindowsLegacyFlatRootCleanupCandidate("locales")).toBe(true);
     expect(isWindowsLegacyFlatRootCleanupCandidate("swiftshader")).toBe(true);
     expect(
@@ -93,6 +100,87 @@ describe("isWindowsLegacyFlatRootCleanupCandidate", () => {
     expect(isWindowsLegacyFlatRootCleanupCandidate("current.json")).toBe(false);
     expect(isWindowsLegacyFlatRootCleanupCandidate("app-0.2.9")).toBe(false);
     expect(isWindowsLegacyFlatRootCleanupCandidate("resources")).toBe(false);
+    expect(isWindowsLegacyFlatRootCleanupCandidate("bin")).toBe(false);
+    // Unknown user files MUST be preserved even if they share Electron extensions.
+    expect(isWindowsLegacyFlatRootCleanupCandidate("custom.dll")).toBe(false);
+    expect(isWindowsLegacyFlatRootCleanupCandidate("user-theme.pak")).toBe(
+      false,
+    );
+    expect(isWindowsLegacyFlatRootCleanupCandidate("user-model.bin")).toBe(
+      false,
+    );
+    expect(isWindowsLegacyFlatRootCleanupCandidate("user-data.dat")).toBe(
+      false,
+    );
+    expect(isWindowsLegacyFlatRootCleanupCandidate("user-notes.txt")).toBe(
+      false,
+    );
+    expect(isWindowsLegacyFlatRootCleanupCandidate("custom-folder")).toBe(
+      false,
+    );
+  });
+});
+
+describe("isWindowsLegacyResourcesAppCleanupCandidate", () => {
+  it("allowlists confirmed legacy resources/app entries and preserves unknown user files", () => {
+    expect(isWindowsLegacyResourcesAppCleanupCandidate(0, "package.json")).toBe(
+      true,
+    );
+    expect(isWindowsLegacyResourcesAppCleanupCandidate(0, "node_modules")).toBe(
+      true,
+    );
+    expect(isWindowsLegacyResourcesAppCleanupCandidate(0, "user.txt")).toBe(
+      false,
+    );
+    expect(isWindowsLegacyResourcesAppCleanupCandidate(1, "main")).toBe(true);
+    expect(isWindowsLegacyResourcesAppCleanupCandidate(1, "teamhub-cli")).toBe(
+      true,
+    );
+    expect(isWindowsLegacyResourcesAppCleanupCandidate(1, "custom-dir")).toBe(
+      false,
+    );
+    expect(isWindowsLegacyResourcesAppCleanupCandidate(2, "native")).toBe(true);
+    expect(
+      isWindowsLegacyResourcesAppCleanupCandidate(
+        2,
+        "bundled-localmodels-0.2.9.tgz",
+      ),
+    ).toBe(true);
+    expect(
+      isWindowsLegacyResourcesAppCleanupCandidate(2, "user-backup.dat"),
+    ).toBe(false);
+  });
+});
+
+describe("compareWindowsAppVersionDirs and CLI wrapper", () => {
+  it("orders app-* directories by SemVer so rollback retention picks the newest prior release", () => {
+    const dirs = [
+      "app-0.2.8",
+      "app-0.2.10",
+      "app-0.2.9-canary.2",
+      "app-0.2.9-canary.13",
+      "app-0.2.9",
+    ];
+    dirs.sort(compareWindowsAppVersionDirs);
+    expect(dirs).toEqual([
+      "app-0.2.8",
+      "app-0.2.9-canary.2",
+      "app-0.2.9-canary.13",
+      "app-0.2.9",
+      "app-0.2.10",
+    ]);
+  });
+
+  it("emits pure 7-bit ASCII DisableDelayedExpansion wrapper resolving current.json without $INSTDIR", () => {
+    expect(WINDOWS_CLI_CMD_WRAPPER_CONTENT).toContain(
+      "setlocal DisableDelayedExpansion\r\n",
+    );
+    expect(WINDOWS_CLI_CMD_WRAPPER_CONTENT).toContain(
+      'set "LINGER_ROOT=%~dp0.."',
+    );
+    expect(WINDOWS_CLI_CMD_WRAPPER_CONTENT).toContain("current.json");
+    expect(WINDOWS_CLI_CMD_WRAPPER_CONTENT).not.toContain("$INSTDIR");
+    expect(WINDOWS_CLI_CMD_WRAPPER_CONTENT).not.toMatch(/\bcall\s+"/i);
   });
 });
 

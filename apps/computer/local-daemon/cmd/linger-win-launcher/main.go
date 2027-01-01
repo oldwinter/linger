@@ -171,21 +171,15 @@ func lookupEnvCaseInsensitive(environ []string, getenv envLookup, key string) (s
 	return "", false
 }
 
-func buildLaunchPlan(
-	executable string,
+func buildVersionedLaunchPlan(
+	installDir string,
+	versionDir string,
 	args []string,
 	environ []string,
 	getenv envLookup,
-	readPointer func(string) ([]byte, error),
-	validateVersionTarget func(versionDir, exePath string) bool,
 	isRegular func(string) bool,
 	isDir func(string) bool,
 ) (launchPlan, error) {
-	installDir := filepath.Dir(filepath.Clean(executable))
-	versionDir, _, err := winupdate.ResolveActiveVersionDir(installDir, readPointer, validateVersionTarget)
-	if err != nil {
-		return launchPlan{}, err
-	}
 	targetExe := filepath.Join(versionDir, "LingerX.exe")
 	forwardedArgs := append([]string(nil), args...)
 
@@ -249,8 +243,141 @@ func buildLaunchPlan(
 	}, nil
 }
 
+func buildLaunchPlans(
+	executable string,
+	args []string,
+	environ []string,
+	getenv envLookup,
+	readPointer func(string) ([]byte, error),
+	validateVersionTarget func(versionDir, exePath string) bool,
+	isRegular func(string) bool,
+	isDir func(string) bool,
+) ([]launchPlan, error) {
+	installDir := filepath.Dir(filepath.Clean(executable))
+	candidates, candErr := winupdate.ResolveVersionDirCandidates(installDir, readPointer, validateVersionTarget)
+
+	var plans []launchPlan
+	var firstErr error
+	for _, cand := range candidates {
+		plan, err := buildVersionedLaunchPlan(installDir, cand.DirPath, args, environ, getenv, isRegular, isDir)
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		plans = append(plans, plan)
+	}
+
+	// On a first-hop flat-to-versioned upgrade (before post-boot verified GC
+	// sweeps legacy flat files), append the preserved displaced flat binary
+	// (.LingerX-legacy-exe-*) as a final rollback fallback so a broken new
+	// version cannot strand the user.
+	runAsNode := isElectronRunAsNode(getenv)
+	isLegacyStop := runAsNode && len(args) > 0 && isLegacyRootInstallerScript(installDir, args[0])
+	if !isLegacyStop {
+		if displaced := winupdate.FindDisplacedLegacyFlatExe(installDir, isRegular); displaced != "" {
+			mode := modeDetachedGUI
+			workDir := chooseSafeWorkingDir(installDir, getenv, isDir)
+			if runAsNode || hasQuitFlag(args) {
+				mode = modeSyncPassthrough
+				workDir = ""
+			}
+			plans = append(plans, launchPlan{
+				program: displaced,
+				args:    append([]string(nil), args...),
+				env:     environ,
+				workDir: workDir,
+				mode:    mode,
+			})
+		}
+	}
+
+	if len(plans) == 0 {
+		if firstErr != nil {
+			return nil, firstErr
+		}
+		if candErr != nil {
+			return nil, candErr
+		}
+		return nil, fmt.Errorf("no runnable LingerX installation found in %s", installDir)
+	}
+	return plans, nil
+}
+
+func buildLaunchPlan(
+	executable string,
+	args []string,
+	environ []string,
+	getenv envLookup,
+	readPointer func(string) ([]byte, error),
+	validateVersionTarget func(versionDir, exePath string) bool,
+	isRegular func(string) bool,
+	isDir func(string) bool,
+) (launchPlan, error) {
+	plans, err := buildLaunchPlans(
+		executable,
+		args,
+		environ,
+		getenv,
+		readPointer,
+		validateVersionTarget,
+		isRegular,
+		isDir,
+	)
+	if err != nil {
+		return launchPlan{}, err
+	}
+	return plans[0], nil
+}
+
+func runLauncherWithExec(
+	executable string,
+	args []string,
+	environ []string,
+	getenv envLookup,
+	readPointer func(string) ([]byte, error),
+	validateVersionTarget func(versionDir, exePath string) bool,
+	isRegular func(string) bool,
+	isDir func(string) bool,
+	execFn func(launchPlan, io.Reader, io.Writer, io.Writer) error,
+	stdin io.Reader,
+	stdout, stderr io.Writer,
+) error {
+	plans, err := buildLaunchPlans(
+		executable,
+		args,
+		environ,
+		getenv,
+		readPointer,
+		validateVersionTarget,
+		isRegular,
+		isDir,
+	)
+	if err != nil {
+		return err
+	}
+	var firstErr error
+	for _, plan := range plans {
+		err := execFn(plan, stdin, stdout, stderr)
+		if err == nil {
+			return nil
+		}
+		// If a synchronous target started and exited with a non-zero exit code,
+		// propagate that exit code rather than falling back to an older version.
+		var exitErr *exec.ExitError
+		if plan.mode == modeSyncPassthrough && errors.As(err, &exitErr) {
+			return err
+		}
+		if firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
+}
+
 func runLauncher(executable string, args []string, stdin io.Reader, stdout, stderr io.Writer) error {
-	plan, err := buildLaunchPlan(
+	return runLauncherWithExec(
 		executable,
 		args,
 		os.Environ(),
@@ -259,11 +386,11 @@ func runLauncher(executable string, args []string, stdin io.Reader, stdout, stde
 		validateVersionedTargetNoReparse,
 		isRegularFileNoReparse,
 		isDirectoryNoReparse,
+		executeLaunchPlan,
+		stdin,
+		stdout,
+		stderr,
 	)
-	if err != nil {
-		return err
-	}
-	return executeLaunchPlan(plan, stdin, stdout, stderr)
 }
 
 func main() {

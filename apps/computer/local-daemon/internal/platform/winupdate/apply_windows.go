@@ -146,8 +146,9 @@ func applyConfigFile(ctx context.Context, configPath string, deps applyDeps) err
 // Apply waits for ParentPID to exit, promotes StagedDir into
 // InstallDir\app-<version>, atomically writes current.json, syncs the outer
 // thin launcher (deferring if locked during flat->versioned first hop),
-// updates HKCU DisplayVersion, sweeps legacy flat files best-effort once the
-// outer launcher is confirmed replaced, and relaunches the new version.
+// updates HKCU DisplayVersion, and relaunches the new version. Legacy flat
+// files and displaced executables remain untouched until the promoted version
+// verifies healthy startup and runs post-boot GC.
 func Apply(ctx context.Context, req Request) error {
 	return apply(ctx, req, defaultApplyDeps())
 }
@@ -585,21 +586,15 @@ func relaunchOrRollback(
 }
 
 func cleanupAfterApply(ctx context.Context, validated validatedRequest, launcherSync launcherSyncResult, deps applyDeps, logger *applyLogger) {
+	// Never delete the displaced legacy executable or any legacy flat runtime
+	// files during apply: the newly promoted app-<version>\LingerX.exe has not
+	// yet proven healthy startup. Post-boot startup GC sweeps only explicitly
+	// allowlisted legacy files after the new version starts cleanly, preserving
+	// rollback capability and unknown user files until then.
 	if launcherSync.displacedExe != "" {
-		if err := os.Remove(launcherSync.displacedExe); err != nil && !isNotExist(err) {
-			logger.printf("remove displaced legacy exe %s deferred to startup GC: %v", filepath.Base(launcherSync.displacedExe), err)
-		}
+		logger.printf("preserving displaced legacy exe %s until post-boot startup verification completes", filepath.Base(launcherSync.displacedExe))
 	}
-	// Never sweep legacy flat DLLs/PAKs/resources until outer LingerX.exe is
-	// positively confirmed to be the thin launcher: if the swap was deferred
-	// or sourceLauncher verification/hashing failed transiently, outer
-	// LingerX.exe may still be the legacy flat Electron binary, which would
-	// crash with STATUS_DLL_NOT_FOUND without its flat runtime files.
-	if !launcherSync.outerConfirmed {
-		logger.printf("deferring legacy flat file cleanup until outer thin launcher is confirmed replaced")
-	} else {
-		sweepLegacyFlatFiles(validated.installDir, logger)
-	}
+	logger.printf("deferring legacy flat cleanup until new version confirms healthy startup")
 	// Best-effort removal of the retained archive.zip and now-empty
 	// .LingerX-update-* wrapper strictly after promote and relaunch succeed
 	// (never before swap or on rollback, where archive.zip must stay intact
@@ -776,36 +771,6 @@ func ensureLegacyUninstallerCompat(installDir string, logger *applyLogger) {
 			}
 		}
 	}
-}
-
-func sweepLegacyFlatFiles(installDir string, logger *applyLogger) {
-	entries, err := os.ReadDir(installDir)
-	if err != nil {
-		return
-	}
-	for _, entry := range entries {
-		name := entry.Name()
-		if !IsLegacyFlatRootCleanupCandidate(name) {
-			continue
-		}
-		target := filepath.Join(installDir, name)
-		if rmErr := removeTreeNoReparse(target); rmErr != nil && !isNotExist(rmErr) {
-			logger.printf("legacy cleanup %s deferred: %v", name, rmErr)
-		}
-	}
-	resourcesDir := filepath.Join(installDir, "resources")
-	if err := verifyDirNoReparse(resourcesDir); err != nil {
-		return
-	}
-	for _, sub := range LegacyFlatResourceSubdirs {
-		target := filepath.Join(resourcesDir, sub)
-		if rmErr := removeTreeNoReparse(target); rmErr != nil && !isNotExist(rmErr) {
-			logger.printf("legacy cleanup resources/%s deferred: %v", sub, rmErr)
-		}
-	}
-	SweepLegacyResourcesApp(installDir, verifyDirNoReparse, func(relPath string, rmErr error) {
-		logger.printf("legacy cleanup %s deferred: %v", relPath, rmErr)
-	})
 }
 
 type validatedRequest struct {

@@ -167,7 +167,9 @@ func TestApplyHappyPathSingleHopFlatToVersionedAndRegistryUpdate(t *testing.T) {
 		t.Fatalf("unexpected current.json: %+v (err=%v)", ptr, err)
 	}
 
-	// Legacy uninstaller & compatibility markers preserved.
+	// Legacy uninstaller & compatibility markers preserved; flat installer.js
+	// and legacy flat runtime files MUST stay untouched pre-boot until the new
+	// version confirms healthy startup and runs post-boot GC.
 	gotUninstaller, err := os.ReadFile(filepath.Join(installDir, UninstallerFileName))
 	if err != nil || string(gotUninstaller) != "nsis-uninstaller" {
 		t.Fatalf("uninstaller not preserved: %q (err=%v)", string(gotUninstaller), err)
@@ -175,19 +177,27 @@ func TestApplyHappyPathSingleHopFlatToVersionedAndRegistryUpdate(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(installDir, StopMarkerRelPath)); err != nil {
 		t.Fatalf("stop marker missing: %v", err)
 	}
-	if gotStub, err := os.ReadFile(filepath.Join(append([]string{installDir}, LegacyInstallerScriptRelParts...)...)); err != nil || string(gotStub) != LegacyInstallerStubContent {
-		t.Fatalf("expected compat installer stub rewritten, got %q (err=%v)", string(gotStub), err)
+	if gotInstaller, err := os.ReadFile(filepath.Join(append([]string{installDir}, LegacyInstallerScriptRelParts...)...)); err != nil || !strings.Contains(string(gotInstaller), "old multi-line flat installer.js") {
+		t.Fatalf("expected existing flat installer.js preserved pre-boot for rollback, got %q (err=%v)", string(gotInstaller), err)
 	}
 
 	if _, err := os.Lstat(archivePath); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected retained archive %s to be removed, err=%v", archivePath, err)
 	}
-	// Unlocked legacy flat DLLs and resources/app payload bloat were swept best-effort.
-	if _, err := os.Lstat(filepath.Join(installDir, "ffmpeg.dll")); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("expected legacy ffmpeg.dll to be swept, err=%v", err)
+	// Legacy flat DLLs, resources/app payloads, and displaced flat LingerX.exe
+	// MUST remain intact until post-boot startup verification completes.
+	if _, err := os.Stat(filepath.Join(installDir, "ffmpeg.dll")); err != nil {
+		t.Fatalf("expected legacy ffmpeg.dll preserved pre-boot until startup verification, err=%v", err)
 	}
-	if _, err := os.Lstat(filepath.Join(installDir, "resources", "app", "dist", "installer", "native", "postgres.tar.zst")); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("expected legacy resources/app/dist/installer/native payload to be swept, err=%v", err)
+	if _, err := os.Stat(filepath.Join(installDir, "resources", "app", "dist", "installer", "native", "postgres.tar.zst")); err != nil {
+		t.Fatalf("expected legacy resources/app payload preserved pre-boot until startup verification, err=%v", err)
+	}
+	displacedFlat := FindDisplacedLegacyFlatExe(installDir, nil)
+	if displacedFlat == "" {
+		t.Fatal("expected displaced flat LingerX.exe backup preserved pre-boot for rollback")
+	}
+	if gotDisplaced, err := os.ReadFile(displacedFlat); err != nil || string(gotDisplaced) != "old-flat-linger" {
+		t.Fatalf("displaced flat LingerX.exe = %q (err=%v), want old-flat-linger", string(gotDisplaced), err)
 	}
 
 	// Empty wrapper cleared.
@@ -1665,5 +1675,61 @@ func TestApplyCleanupWrapperRefusesReparseArchiveTarget(t *testing.T) {
 	}
 	if _, statErr := os.Lstat(archiveJunction); statErr != nil {
 		t.Fatalf("expected reparse archive.zip entry not to be removed: %v", statErr)
+	}
+}
+
+func TestApplyPreservesUnknownFilesAndRollbackStatePreBoot(t *testing.T) {
+	_, installDir, _, stagedDir := setupDirs(t, true)
+	unknownFiles := []string{
+		filepath.Join(installDir, "custom.dll"),
+		filepath.Join(installDir, "user-theme.pak"),
+		filepath.Join(installDir, "user-model.bin"),
+		filepath.Join(installDir, "user-data.dat"),
+		filepath.Join(installDir, "user-notes.txt"),
+		filepath.Join(installDir, "custom-user-dir", "plugin.dll"),
+		filepath.Join(installDir, "resources", "user-extra.txt"),
+		filepath.Join(installDir, "resources", "app", "user-plugin.txt"),
+	}
+	for _, p := range unknownFiles {
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte("keep-unknown-user-file"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	deps := defaultApplyDeps()
+	deps.relaunchFn = func(_, _ string) error { return nil }
+
+	if err := apply(context.Background(), Request{
+		InstallDir:   installDir,
+		StagedDir:    stagedDir,
+		Version:      "0.17.0",
+		SkipRegistry: true,
+	}, deps); err != nil {
+		t.Fatalf("apply failed: %v", err)
+	}
+
+	// All unknown user files must stay 100% intact.
+	for _, p := range unknownFiles {
+		got, err := os.ReadFile(p)
+		if err != nil || string(got) != "keep-unknown-user-file" {
+			t.Fatalf("unknown user file %s was altered or removed: got %q (err=%v)", p, string(got), err)
+		}
+	}
+	// Pre-boot rollback state (displaced flat LingerX.exe + legacy flat runtime)
+	// must also stay intact until the new version verifies healthy startup.
+	if displaced := FindDisplacedLegacyFlatExe(installDir, nil); displaced == "" {
+		t.Fatal("displaced legacy flat LingerX.exe must stay intact pre-boot")
+	}
+	for _, keepPreBoot := range []string{
+		filepath.Join(installDir, "ffmpeg.dll"),
+		filepath.Join(installDir, "resources", "cli"),
+		filepath.Join(installDir, "resources", "app", "dist", "installer", "native", "postgres.tar.zst"),
+	} {
+		if _, err := os.Stat(keepPreBoot); err != nil {
+			t.Fatalf("legacy flat file %s was deleted pre-boot before startup verification: %v", keepPreBoot, err)
+		}
 	}
 }

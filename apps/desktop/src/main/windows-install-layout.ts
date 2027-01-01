@@ -18,7 +18,44 @@ export const WINDOWS_LEGACY_INSTALLER_SCRIPT_REL_PARTS = [
 export const WINDOWS_LEGACY_INSTALLER_STUB_CONTENT =
   "// Forwarded by LingerX thin launcher to the active app-<version> installer.\n";
 
+/**
+ * Pure 7-bit ASCII, encoding-independent cmd.exe CLI wrapper for
+ * `bin\linger.cmd` and `bin\lingerx.cmd`. Resolves `current.json` (validating
+ * `"schema":1` and matching only real `app-*` subdirectories on disk) to
+ * `<installDir>\app-<version>\resources\computer\linger-computer-daemon.exe`,
+ * with safe fallback to legacy flat `<installDir>\resources\computer\...` or
+ * existing `app-*` directories. Preserves `setlocal DisableDelayedExpansion`
+ * and `%~dp0`-relative resolution with zero `$INSTDIR` embedding (#2827, #3031).
+ */
+export const WINDOWS_CLI_CMD_WRAPPER_LINES = [
+  "@echo off",
+  "setlocal DisableDelayedExpansion",
+  'set "LINGER_ROOT=%~dp0.."',
+  'set "LINGER_CLI_DAEMON="',
+  'if not exist "%LINGER_ROOT%\\current.json" goto :linger_flat_or_scan',
+  "if not defined SystemRoot goto :linger_scan_fallback",
+  '"%SystemRoot%\\System32\\findstr.exe" /r /c:"\\"schema\\"[ ]*:[ ]*1[,} ]" /c:"\\"schema\\"[ ]*:[ ]*1$" <"%LINGER_ROOT%\\current.json" >nul 2>nul || goto :linger_scan_fallback',
+  'for /d %%D in ("%LINGER_ROOT%\\app-*") do if not defined LINGER_CLI_DAEMON if exist "%%~fD\\resources\\computer\\linger-computer-daemon.exe" "%SystemRoot%\\System32\\findstr.exe" /l /c:"\\"dir\\":\\"%%~nxD\\"" /c:"\\"dir\\": \\"%%~nxD\\"" <"%LINGER_ROOT%\\current.json" >nul 2>nul && set "LINGER_CLI_DAEMON=%%~fD\\resources\\computer\\linger-computer-daemon.exe"',
+  "if defined LINGER_CLI_DAEMON goto :linger_run",
+  ":linger_scan_fallback",
+  'for /d %%D in ("%LINGER_ROOT%\\app-*") do if exist "%%~fD\\resources\\computer\\linger-computer-daemon.exe" set "LINGER_CLI_DAEMON=%%~fD\\resources\\computer\\linger-computer-daemon.exe"',
+  "if defined LINGER_CLI_DAEMON goto :linger_run",
+  ":linger_flat_or_scan",
+  'if exist "%LINGER_ROOT%\\resources\\computer\\linger-computer-daemon.exe" set "LINGER_CLI_DAEMON=%LINGER_ROOT%\\resources\\computer\\linger-computer-daemon.exe"',
+  "if defined LINGER_CLI_DAEMON goto :linger_run",
+  'for /d %%D in ("%LINGER_ROOT%\\app-*") do if exist "%%~fD\\resources\\computer\\linger-computer-daemon.exe" set "LINGER_CLI_DAEMON=%%~fD\\resources\\computer\\linger-computer-daemon.exe"',
+  'if not defined LINGER_CLI_DAEMON set "LINGER_CLI_DAEMON=%LINGER_ROOT%\\resources\\computer\\linger-computer-daemon.exe"',
+  ":linger_run",
+  '"%LINGER_CLI_DAEMON%" cli %*',
+] as const;
+
+export const WINDOWS_CLI_CMD_WRAPPER_CONTENT = `${WINDOWS_CLI_CMD_WRAPPER_LINES.join("\r\n")}\r\n`;
+
 const APP_VERSION_DIR_PATTERN = /^app-[0-9A-Za-z][0-9A-Za-z._-]*$/;
+const APP_DIR_SEMVER_PATTERN =
+  /^app-(\d+\.\d+\.\d+(?:-[0-9A-Za-z]+(?:[.-][0-9A-Za-z]+)*)?)$/;
+const APP_DIR_SUFFIXED_SEMVER_PATTERN =
+  /^app-(\d+\.\d+\.\d+(?:-[0-9A-Za-z]+(?:[.-][0-9A-Za-z]+)*)?)-(\d{10,})(?:-\d+)?$/;
 
 export type WindowsInstallLayout =
   | {
@@ -112,6 +149,8 @@ const LEGACY_FLAT_ROOT_ENTRIES = new Set([
   "chrome_100_percent.pak",
   "chrome_200_percent.pak",
   "d3dcompiler_47.dll",
+  "dxcompiler.dll",
+  "dxil.dll",
   "ffmpeg.dll",
   "icudtl.dat",
   "libegl.dll",
@@ -135,19 +174,157 @@ export const WINDOWS_LEGACY_FLAT_RESOURCE_SUBDIRS = [
   "linger.ico",
 ] as const;
 
+const LEGACY_RESOURCES_APP_ROOT_ENTRIES = new Set([
+  "package.json",
+  "node_modules",
+  "app.asar",
+  "app.asar.unpacked",
+]);
+
+const LEGACY_RESOURCES_APP_DIST_ENTRIES = new Set([
+  "main",
+  "preload",
+  "renderer",
+  "web",
+  "seed",
+  "teamhub-cli",
+  "computer",
+  "computer-tools",
+  "optional-packs",
+  "optional-packs-staging",
+  "source",
+]);
+
+const LEGACY_RESOURCES_APP_INSTALLER_ENTRIES = new Set([
+  "native",
+  "source",
+  "distribution.json",
+  "manifest.json",
+  "seed-manifest.json",
+  "installer.js.map",
+]);
+
+const LEGACY_RESOURCES_APP_INSTALLER_PREFIXES = [
+  "bundled-localmodels-",
+  "teamhub-",
+  "runtime-",
+] as const;
+
+export function extractVersionFromWindowsAppDir(
+  name: string,
+): string | undefined {
+  if (!isWindowsAppVersionDirName(name)) return undefined;
+  const suffixed = APP_DIR_SUFFIXED_SEMVER_PATTERN.exec(name);
+  if (suffixed?.[1]) return suffixed[1];
+  const exact = APP_DIR_SEMVER_PATTERN.exec(name);
+  if (exact?.[1]) return exact[1];
+  return undefined;
+}
+
+interface ParsedSemver {
+  readonly major: number;
+  readonly minor: number;
+  readonly patch: number;
+  readonly pre: readonly string[];
+}
+
+function parseSemverLoose(raw: string): ParsedSemver | undefined {
+  const trimmed = raw.trim().split("+", 1)[0] ?? "";
+  const dashIdx = trimmed.indexOf("-");
+  const core = dashIdx >= 0 ? trimmed.slice(0, dashIdx) : trimmed;
+  const prePart = dashIdx >= 0 ? trimmed.slice(dashIdx + 1) : "";
+  const pre = prePart ? prePart.split(".") : [];
+  if (dashIdx >= 0 && (pre.length === 0 || pre.some((p) => !p))) {
+    return undefined;
+  }
+  const parts = core.split(".");
+  if (parts.length !== 3 || parts.some((p) => !/^\d+$/.test(p))) {
+    return undefined;
+  }
+  return {
+    major: Number.parseInt(parts[0]!, 10),
+    minor: Number.parseInt(parts[1]!, 10),
+    patch: Number.parseInt(parts[2]!, 10),
+    pre,
+  };
+}
+
+export function compareWindowsAppVersionDirs(a: string, b: string): number {
+  const verA = extractVersionFromWindowsAppDir(a);
+  const verB = extractVersionFromWindowsAppDir(b);
+  const pa = verA ? parseSemverLoose(verA) : undefined;
+  const pb = verB ? parseSemverLoose(verB) : undefined;
+  if (pa && pb) {
+    if (pa.major !== pb.major) return pa.major - pb.major;
+    if (pa.minor !== pb.minor) return pa.minor - pb.minor;
+    if (pa.patch !== pb.patch) return pa.patch - pb.patch;
+    if (pa.pre.length === 0 && pb.pre.length === 0) {
+      return a < b ? -1 : a > b ? 1 : 0;
+    }
+    if (pa.pre.length === 0) return 1;
+    if (pb.pre.length === 0) return -1;
+    const len = Math.min(pa.pre.length, pb.pre.length);
+    for (let i = 0; i < len; i++) {
+      const lhs = pa.pre[i]!;
+      const rhs = pb.pre[i]!;
+      if (lhs === rhs) continue;
+      const lhsNum = /^\d+$/.test(lhs);
+      const rhsNum = /^\d+$/.test(rhs);
+      if (lhsNum && rhsNum) {
+        return Number.parseInt(lhs, 10) - Number.parseInt(rhs, 10);
+      }
+      if (lhsNum) return -1;
+      if (rhsNum) return 1;
+      return lhs < rhs ? -1 : 1;
+    }
+    if (pa.pre.length !== pb.pre.length) return pa.pre.length - pb.pre.length;
+  } else if (pa) {
+    return 1;
+  } else if (pb) {
+    return -1;
+  }
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+/**
+ * Explicit allowlist of confirmed Electron/Chromium/LingerX legacy flat root
+ * entries safe to sweep ONLY after a versioned `app-<version>` install has
+ * verified healthy startup. Never uses wildcard extension matching so unknown
+ * user files (including unknown `.dll`, `.pak`, `.bin`, `.dat`) are preserved.
+ */
 export function isWindowsLegacyFlatRootCleanupCandidate(name: string): boolean {
   const lower = name.toLowerCase();
   if (
     lower.startsWith(WINDOWS_LEGACY_EXE_PREFIX) ||
     lower.startsWith(".linger-legacy-exe-")
-  )
+  ) {
     return true;
-  if (LEGACY_FLAT_ROOT_ENTRIES.has(lower)) return true;
-  return (
-    lower.endsWith(".dll") ||
-    lower.endsWith(".pak") ||
-    lower.endsWith(".bin") ||
-    lower.endsWith(".dat")
+  }
+  return LEGACY_FLAT_ROOT_ENTRIES.has(lower);
+}
+
+/**
+ * Explicit allowlist of confirmed LingerX-owned entries along legacy flat
+ * `resources/app` (depth 0), `resources/app/dist` (depth 1), and
+ * `resources/app/dist/installer` (depth 2). Unknown user files at any level
+ * are preserved.
+ */
+export function isWindowsLegacyResourcesAppCleanupCandidate(
+  depth: 0 | 1 | 2,
+  name: string,
+): boolean {
+  const lower = name.toLowerCase();
+  if (depth === 0) {
+    return LEGACY_RESOURCES_APP_ROOT_ENTRIES.has(lower);
+  }
+  if (depth === 1) {
+    return LEGACY_RESOURCES_APP_DIST_ENTRIES.has(lower);
+  }
+  if (LEGACY_RESOURCES_APP_INSTALLER_ENTRIES.has(lower)) {
+    return true;
+  }
+  return LEGACY_RESOURCES_APP_INSTALLER_PREFIXES.some((prefix) =>
+    lower.startsWith(prefix),
   );
 }
 

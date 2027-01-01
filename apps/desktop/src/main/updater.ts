@@ -6534,15 +6534,20 @@ export class UpdaterModule implements Module {
       versionedInstall.installDir &&
       versionedInstall.versionDir
     ) {
-      await cleanupVersionedWindowsInstall({
-        installDir: versionedInstall.installDir,
-        runningVersionDir: versionedInstall.versionDir,
-        ...(this.#rollbackProtectedWindowsDir
-          ? { protectedDirs: new Set([this.#rollbackProtectedWindowsDir]) }
-          : {}),
-        platform: "win32",
-        ...(this.#ctx?.log ? { log: this.#ctx.log } : {}),
-      });
+      if (!this.#canCleanupReplacedBundlesNow()) {
+        this.#deferredReplacedCleanup = true;
+      } else {
+        await cleanupVersionedWindowsInstall({
+          installDir: versionedInstall.installDir,
+          runningVersionDir: versionedInstall.versionDir,
+          startupVerified: true,
+          ...(this.#rollbackProtectedWindowsDir
+            ? { protectedDirs: new Set([this.#rollbackProtectedWindowsDir]) }
+            : {}),
+          platform: "win32",
+          ...(this.#ctx?.log ? { log: this.#ctx.log } : {}),
+        });
+      }
     }
   }
 

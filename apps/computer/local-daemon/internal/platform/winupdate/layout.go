@@ -270,6 +270,131 @@ func compareInt(a, b int) int {
 	return 0
 }
 
+// VersionDirCandidate describes one validated versioned app-* payload directory
+// under installDir in launch fallback priority order.
+type VersionDirCandidate struct {
+	DirPath string
+	Version string
+}
+
+// ResolveVersionDirCandidates returns all validated versioned payload
+// directories under installDir ordered with current.json's target first (when
+// valid), followed by remaining valid semver app-* directories in descending
+// semver order so launchers can cleanly fall back to a preserved prior healthy
+// version if the active version fails to start.
+func ResolveVersionDirCandidates(
+	installDir string,
+	readPointer func(path string) ([]byte, error),
+	validateTarget func(versionDir, exePath string) bool,
+) ([]VersionDirCandidate, error) {
+	if readPointer == nil {
+		readPointer = os.ReadFile
+	}
+	var ordered []VersionDirCandidate
+	seen := make(map[string]struct{})
+	pointerPath := filepath.Join(installDir, CurrentPointerFileName)
+	if data, readErr := readPointer(pointerPath); readErr == nil {
+		if ptr, parseErr := ParseCurrentPointer(data); parseErr == nil {
+			candidateDir := filepath.Join(installDir, ptr.Dir)
+			candidateExe := filepath.Join(candidateDir, "LingerX.exe")
+			if validateTarget(candidateDir, candidateExe) {
+				ordered = append(ordered, VersionDirCandidate{
+					DirPath: candidateDir,
+					Version: ptr.Version,
+				})
+				seen[strings.ToLower(filepath.Clean(candidateDir))] = struct{}{}
+			}
+		}
+	}
+
+	entries, readDirErr := os.ReadDir(installDir)
+	if readDirErr != nil {
+		if len(ordered) > 0 {
+			return ordered, nil
+		}
+		return nil, fmt.Errorf("scan install directory %s: %w", installDir, readDirErr)
+	}
+	type candidate struct {
+		dirName string
+		dirPath string
+		version string
+	}
+	var scanned []candidate
+	for _, entry := range entries {
+		name := entry.Name()
+		ver, ok := ExtractVersionFromAppDir(name)
+		if !ok {
+			continue
+		}
+		dirPath := filepath.Join(installDir, name)
+		if _, dup := seen[strings.ToLower(filepath.Clean(dirPath))]; dup {
+			continue
+		}
+		exePath := filepath.Join(dirPath, "LingerX.exe")
+		if !validateTarget(dirPath, exePath) {
+			continue
+		}
+		scanned = append(scanned, candidate{
+			dirName: name,
+			dirPath: dirPath,
+			version: ver,
+		})
+	}
+	sort.Slice(scanned, func(i, j int) bool {
+		if cmp := CompareSemver(scanned[i].version, scanned[j].version); cmp != 0 {
+			return cmp > 0
+		}
+		return scanned[i].dirName > scanned[j].dirName
+	})
+	for _, item := range scanned {
+		ordered = append(ordered, VersionDirCandidate{
+			DirPath: item.dirPath,
+			Version: item.version,
+		})
+	}
+	if len(ordered) == 0 {
+		return nil, fmt.Errorf("no valid app-* installation found in %s", installDir)
+	}
+	return ordered, nil
+}
+
+// FindDisplacedLegacyFlatExe returns the newest valid displaced flat
+// LingerX.exe backup (`.LingerX-legacy-exe-*` or `.Linger-legacy-exe-*`) inside
+// installDir for rollback fallback during a first-hop flat-to-versioned
+// upgrade before post-boot startup GC has swept legacy flat files.
+func FindDisplacedLegacyFlatExe(installDir string, isRegular func(string) bool) string {
+	if isRegular == nil {
+		isRegular = func(p string) bool {
+			info, err := os.Lstat(p)
+			return err == nil && info.Mode().IsRegular() && info.Mode()&os.ModeSymlink == 0
+		}
+	}
+	entries, err := os.ReadDir(installDir)
+	if err != nil {
+		return ""
+	}
+	var matches []string
+	for _, entry := range entries {
+		name := entry.Name()
+		lower := strings.ToLower(name)
+		if !strings.HasPrefix(lower, strings.ToLower(LegacyExePrefix)) &&
+			!strings.HasPrefix(lower, ".linger-legacy-exe-") {
+			continue
+		}
+		full := filepath.Join(installDir, name)
+		if isRegular(full) {
+			matches = append(matches, full)
+		}
+	}
+	if len(matches) == 0 {
+		return ""
+	}
+	sort.Slice(matches, func(i, j int) bool {
+		return strings.ToLower(filepath.Base(matches[i])) > strings.ToLower(filepath.Base(matches[j]))
+	})
+	return matches[0]
+}
+
 // ResolveActiveVersionDir resolves the active versioned payload directory under
 // installDir by reading current.json first and falling back to the highest
 // valid semver app-* directory containing a valid LingerX.exe.
@@ -281,58 +406,11 @@ func ResolveActiveVersionDir(
 	readPointer func(path string) ([]byte, error),
 	validateTarget func(versionDir, exePath string) bool,
 ) (versionDir string, version string, err error) {
-	if readPointer == nil {
-		readPointer = os.ReadFile
+	candidates, err := ResolveVersionDirCandidates(installDir, readPointer, validateTarget)
+	if err != nil {
+		return "", "", err
 	}
-	pointerPath := filepath.Join(installDir, CurrentPointerFileName)
-	if data, readErr := readPointer(pointerPath); readErr == nil {
-		if ptr, parseErr := ParseCurrentPointer(data); parseErr == nil {
-			candidateDir := filepath.Join(installDir, ptr.Dir)
-			candidateExe := filepath.Join(candidateDir, "LingerX.exe")
-			if validateTarget(candidateDir, candidateExe) {
-				return candidateDir, ptr.Version, nil
-			}
-		}
-	}
-
-	entries, readDirErr := os.ReadDir(installDir)
-	if readDirErr != nil {
-		return "", "", fmt.Errorf("scan install directory %s: %w", installDir, readDirErr)
-	}
-	type candidate struct {
-		dirName string
-		dirPath string
-		version string
-	}
-	var candidates []candidate
-	for _, entry := range entries {
-		name := entry.Name()
-		ver, ok := ExtractVersionFromAppDir(name)
-		if !ok {
-			continue
-		}
-		dirPath := filepath.Join(installDir, name)
-		exePath := filepath.Join(dirPath, "LingerX.exe")
-		if !validateTarget(dirPath, exePath) {
-			continue
-		}
-		candidates = append(candidates, candidate{
-			dirName: name,
-			dirPath: dirPath,
-			version: ver,
-		})
-	}
-	if len(candidates) == 0 {
-		return "", "", fmt.Errorf("no valid app-* installation found in %s", installDir)
-	}
-	sort.Slice(candidates, func(i, j int) bool {
-		if cmp := CompareSemver(candidates[i].version, candidates[j].version); cmp != 0 {
-			return cmp > 0
-		}
-		return candidates[i].dirName > candidates[j].dirName
-	})
-	best := candidates[0]
-	return best.dirPath, best.version, nil
+	return candidates[0].DirPath, candidates[0].Version, nil
 }
 
 // ChooseTargetAppDir selects a fresh app-<version> directory name under
@@ -644,13 +722,16 @@ func computeStagedTreeSHA256Workers(
 }
 
 // IsLegacyFlatRootCleanupCandidate reports whether a root entry in installDir
-// belongs to a pre-versioned (<= 0.2.8) flat Electron installation and is safe
-// to sweep best-effort once outer LingerX.exe is confirmed to be the thin
-// launcher. It intentionally excludes LingerX.exe, Uninstall LingerX.exe,
-// current.json, app-*, and resources/.
+// belongs to a confirmed pre-versioned flat Electron installation and is safe
+// to sweep ONLY after the promoted versioned app-<version> has verified
+// healthy startup. It uses an explicit allowlist with zero wildcard extension
+// matching so unknown user files (including unknown .dll/.pak/.bin/.dat) are
+// always preserved alongside LingerX.exe, Uninstall LingerX.exe, current.json,
+// app-*, bin/, and resources/.
 func IsLegacyFlatRootCleanupCandidate(name string) bool {
 	lower := strings.ToLower(name)
-	if strings.HasPrefix(lower, strings.ToLower(LegacyExePrefix)) {
+	if strings.HasPrefix(lower, strings.ToLower(LegacyExePrefix)) ||
+		strings.HasPrefix(lower, ".linger-legacy-exe-") {
 		return true
 	}
 	switch lower {
@@ -659,6 +740,8 @@ func IsLegacyFlatRootCleanupCandidate(name string) bool {
 		"chrome_100_percent.pak",
 		"chrome_200_percent.pak",
 		"d3dcompiler_47.dll",
+		"dxcompiler.dll",
+		"dxil.dll",
 		"ffmpeg.dll",
 		"icudtl.dat",
 		"libegl.dll",
@@ -674,10 +757,37 @@ func IsLegacyFlatRootCleanupCandidate(name string) bool {
 		"vulkan-1.dll":
 		return true
 	}
-	return strings.HasSuffix(lower, ".dll") ||
-		strings.HasSuffix(lower, ".pak") ||
-		strings.HasSuffix(lower, ".bin") ||
-		strings.HasSuffix(lower, ".dat")
+	return false
+}
+
+// IsLegacyResourcesAppCleanupCandidate reports whether an entry inside legacy
+// flat resources/app (depth 0), resources/app/dist (depth 1), or
+// resources/app/dist/installer (depth 2) is a confirmed LingerX-owned payload
+// entry safe to sweep during post-boot GC while preserving unknown user files.
+func IsLegacyResourcesAppCleanupCandidate(depth int, name string) bool {
+	lower := strings.ToLower(name)
+	switch depth {
+	case 0:
+		switch lower {
+		case "package.json", "node_modules", "app.asar", "app.asar.unpacked":
+			return true
+		}
+	case 1:
+		switch lower {
+		case "main", "preload", "renderer", "web", "seed", "teamhub-cli",
+			"computer", "computer-tools", "optional-packs", "optional-packs-staging", "source":
+			return true
+		}
+	case 2:
+		switch lower {
+		case "native", "source", "distribution.json", "manifest.json", "seed-manifest.json", "installer.js.map":
+			return true
+		}
+		return strings.HasPrefix(lower, "bundled-localmodels-") ||
+			strings.HasPrefix(lower, "teamhub-") ||
+			strings.HasPrefix(lower, "runtime-")
+	}
+	return false
 }
 
 // LegacyFlatResourceSubdirs lists subdirectories and files inside legacy flat
@@ -807,11 +917,12 @@ func SweepLegacyResourcesApp(
 		return
 	}
 
-	// Phase 2: sweep non-stub children along resources/app -> dist -> installer.
+	// Phase 2: sweep only confirmed LingerX-owned non-stub children along
+	// resources/app -> dist -> installer while preserving unknown user files.
 	keepChain := LegacyInstallerScriptRelParts[2:] // dist, installer, installer.js
 	cursor := filepath.Join(installDir, "resources", "app")
 	expectedCursorReal := filepath.Join(realInstallDir, "resources", "app")
-	for _, keepSegment := range keepChain {
+	for depth, keepSegment := range keepChain {
 		exists, ok := checkDir(cursor, expectedCursorReal)
 		if !ok {
 			return
@@ -825,6 +936,9 @@ func SweepLegacyResourcesApp(
 		}
 		for _, entry := range entries {
 			if strings.EqualFold(entry.Name(), keepSegment) {
+				continue
+			}
+			if !IsLegacyResourcesAppCleanupCandidate(depth, entry.Name()) {
 				continue
 			}
 			target := filepath.Join(cursor, entry.Name())

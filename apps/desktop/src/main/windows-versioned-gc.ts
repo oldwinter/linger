@@ -14,13 +14,16 @@ import { renameRetrying } from "@linger/local-installation/fs-retry";
 import { sha256Hex } from "@linger/service-kit/node";
 
 import {
+  WINDOWS_CLI_CMD_WRAPPER_CONTENT,
   WINDOWS_CURRENT_POINTER_FILE,
   WINDOWS_LAUNCHER_REL_PARTS,
   WINDOWS_LEGACY_FLAT_RESOURCE_SUBDIRS,
   WINDOWS_LEGACY_INSTALLER_SCRIPT_REL_PARTS,
   WINDOWS_LEGACY_INSTALLER_STUB_CONTENT,
+  compareWindowsAppVersionDirs,
   isWindowsAppVersionDirName,
   isWindowsLegacyFlatRootCleanupCandidate,
+  isWindowsLegacyResourcesAppCleanupCandidate,
   parseCurrentPointer,
 } from "./windows-install-layout.js";
 
@@ -32,6 +35,17 @@ export interface WindowsVersionedGcLogger {
 export interface WindowsVersionedGcOptions {
   readonly installDir: string;
   readonly runningVersionDir?: string;
+  /**
+   * Must be explicitly `true` (after the promoted `app-<version>` process has
+   * launched and confirmed healthy startup) before any legacy flat files or
+   * superseded version directories may be deleted.
+   */
+  readonly startupVerified?: boolean;
+  /**
+   * Number of most-recent prior healthy `app-*` directories to preserve for
+   * rollback safety alongside the active version directory. Defaults to `1`.
+   */
+  readonly retainPreviousCount?: number;
   readonly protectedDirs?: ReadonlySet<string>;
   readonly platform?: NodeJS.Platform;
   readonly renameFn?: (from: string, to: string) => Promise<void>;
@@ -236,12 +250,14 @@ async function sweepLegacyResourcesApp(
     return false;
   }
 
-  // Phase 2: sweep every child along resources/app -> dist -> installer except
+  // Phase 2: sweep only confirmed LingerX-owned entries along
+  // resources/app -> dist -> installer while preserving unknown user files and
   // the 1-line uninstaller compatibility stub path.
   const keepChain = WINDOWS_LEGACY_INSTALLER_SCRIPT_REL_PARTS.slice(2);
   let cursor = path.join(installDir, "resources", "app");
   let expectedCursorReal = path.join(realInstallDir, "resources", "app");
-  for (const keepSegment of keepChain) {
+  for (let depth = 0; depth < keepChain.length; depth++) {
+    const keepSegment = keepChain[depth]!;
     const status = await inspectSafeDirSegment(
       cursor,
       expectedCursorReal,
@@ -252,6 +268,11 @@ async function sweepLegacyResourcesApp(
     const children = await readdir(cursor).catch(() => [] as string[]);
     for (const child of children) {
       if (child.toLowerCase() === keepSegment.toLowerCase()) continue;
+      if (
+        !isWindowsLegacyResourcesAppCleanupCandidate(depth as 0 | 1 | 2, child)
+      ) {
+        continue;
+      }
       const target = path.join(cursor, child);
       await rm(target, rmOptions(true)).catch((error) => {
         if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
@@ -444,20 +465,77 @@ export async function syncOuterWindowsLauncher(options: {
   return { confirmed: true, swapped: true };
 }
 
+async function syncVersionedCliCmdWrappers(options: {
+  readonly installDir: string;
+  readonly realInstallDir: string;
+  readonly platform: NodeJS.Platform;
+  readonly log?: WindowsVersionedGcLogger;
+}): Promise<boolean> {
+  const binDir = path.join(options.installDir, "bin");
+  const expectedBinReal = path.join(options.realInstallDir, "bin");
+  const binStatus = await inspectSafeDirSegment(
+    binDir,
+    expectedBinReal,
+    options.platform,
+  );
+  if (binStatus === "missing") return true;
+  if (binStatus === "unsafe") {
+    options.log?.warn("update.cleanup_skipped_unsafe_path", { path: "bin" });
+    return false;
+  }
+
+  for (const wrapperName of ["linger.cmd", "lingerx.cmd"] as const) {
+    const wrapperPath = path.join(binDir, wrapperName);
+    const stat = await lstat(wrapperPath).catch(() => undefined);
+    if (!stat) continue;
+    if (
+      !(await isSafeRegularOrMissingFile(
+        wrapperPath,
+        expectedBinReal,
+        options.platform,
+      ))
+    ) {
+      options.log?.warn("update.cleanup_skipped_unsafe_path", {
+        path: `bin/${wrapperName}`,
+      });
+      return false;
+    }
+    const current = await readFile(wrapperPath, "utf8").catch(() => undefined);
+    if (current === WINDOWS_CLI_CMD_WRAPPER_CONTENT) continue;
+    try {
+      await writeFile(wrapperPath, WINDOWS_CLI_CMD_WRAPPER_CONTENT, {
+        encoding: "ascii",
+        mode: 0o600,
+      });
+    } catch (error) {
+      options.log?.warn("update.cli_wrapper_sync_failed", {
+        path: `bin/${wrapperName}`,
+        error: String(error),
+      });
+      return false;
+    }
+  }
+  return true;
+}
+
 /**
- * Performs idle startup garbage collection for Windows versioned
+ * Performs post-boot startup garbage collection for Windows versioned
  * (`app-<version>`) installations:
- * 1. Validates `current.json` and confirms the active version directory exists
- *    on disk (aborting GC if absent or corrupt so nothing is swept blindly).
- * 2. Directly verifies outer `Linger.exe` against the active version's bundled
+ * 1. Requires explicit `startupVerified: true` and verifies that the currently
+ *    running process lives inside the exact `app-<version>` directory referenced
+ *    by `current.json` so no legacy flat files or prior rollback versions are
+ *    ever deleted before the new version boots healthy.
+ * 2. Directly verifies outer `LingerX.exe` against the active version's bundled
  *    thin launcher by SHA-256 and swaps it if outdated or still legacy flat.
- * 3. Sweeps superseded `app-*` folders (always preserving the active pointer
- *    directory, the currently running directory, and any caller-protected dirs).
- * 4. Sweeps legacy flat root files, `resources/{cli,computer,runtime,
- *    launcher,linger.ico}`, and pre-versioned `resources/app` payloads (keeping
- *    only the 1-line `resources/app/dist/installer/installer.js` compat stub)
- *    ONLY after outer `Linger.exe` is positively confirmed to match the active
- *    thin launcher.
+ * 3. Sweeps superseded `app-*` folders while preserving the active directory,
+ *    caller-protected directories, and the `retainPreviousCount` (default `1`)
+ *    most-recent prior healthy `app-*` directories for rollback safety.
+ * 4. Refreshes existing `bin/{linger,lingerx}.cmd` wrappers for the versioned
+ *    layout, then sweeps ONLY explicitly allowlisted legacy flat root files,
+ *    `resources/{cli,computer,runtime,launcher,linger.ico}`, and confirmed
+ *    pre-versioned `resources/app` entries (keeping unknown user files intact
+ *    and preserving the 1-line `resources/app/dist/installer/installer.js`
+ *    compat stub) ONLY after outer `LingerX.exe` is positively confirmed.
  */
 export async function cleanupVersionedWindowsInstall(
   options: WindowsVersionedGcOptions,
@@ -466,9 +544,13 @@ export async function cleanupVersionedWindowsInstall(
   readonly outerConfirmed: boolean;
   readonly sweptLegacyFlat: boolean;
 }> {
+  if (options.startupVerified !== true) {
+    return { ran: false, outerConfirmed: false, sweptLegacyFlat: false };
+  }
+
   const platform = options.platform ?? process.platform;
   // Guard installDir itself BEFORE reading current.json, syncing outer
-  // Linger.exe, or running any readdir/rm so a symlinked/junctioned installDir
+  // LingerX.exe, or running any readdir/rm so a symlinked/junctioned installDir
   // can never redirect writes or deletions outside the real install root.
   const realInstallDir = await verifyInstallDirRoot(
     options.installDir,
@@ -512,15 +594,62 @@ export async function cleanupVersionedWindowsInstall(
     return { ran: false, outerConfirmed: false, sweptLegacyFlat: false };
   }
 
+  // Require proof that the currently running version IS the active version
+  // pointed to by current.json. If an older version is running (for example
+  // after a failed upgrade rollback or before the new version has booted),
+  // refuse to sweep legacy flat files or rollback versions.
+  if (
+    !options.runningVersionDir ||
+    normalizePath(options.runningVersionDir, platform) !==
+      normalizePath(activeDirPath, platform)
+  ) {
+    return { ran: false, outerConfirmed: false, sweptLegacyFlat: false };
+  }
+
   const protectedDirs = new Set<string>([
     normalizePath(activeDirPath, platform),
   ]);
-  if (options.runningVersionDir) {
-    protectedDirs.add(normalizePath(options.runningVersionDir, platform));
-  }
   if (options.protectedDirs) {
     for (const dir of options.protectedDirs) {
       protectedDirs.add(normalizePath(dir, platform));
+    }
+  }
+
+  const entries = await readdir(options.installDir).catch(() => [] as string[]);
+  const retainPreviousCount = Math.max(
+    0,
+    Math.floor(options.retainPreviousCount ?? 1),
+  );
+  if (retainPreviousCount > 0) {
+    const priorHealthyDirs: Array<{
+      readonly name: string;
+      readonly full: string;
+    }> = [];
+    for (const name of entries) {
+      if (!isWindowsAppVersionDirName(name)) continue;
+      const full = path.join(options.installDir, name);
+      if (
+        normalizePath(full, platform) === normalizePath(activeDirPath, platform)
+      ) {
+        continue;
+      }
+      const dirStatus = await inspectSafeDirSegment(
+        full,
+        path.join(realInstallDir, name),
+        platform,
+      );
+      if (dirStatus !== "ok") continue;
+      const candidateExe = await lstat(path.join(full, "LingerX.exe")).catch(
+        () => undefined,
+      );
+      if (!candidateExe?.isFile() || candidateExe.isSymbolicLink()) continue;
+      priorHealthyDirs.push({ name, full });
+    }
+    priorHealthyDirs.sort((a, b) =>
+      compareWindowsAppVersionDirs(b.name, a.name),
+    );
+    for (const kept of priorHealthyDirs.slice(0, retainPreviousCount)) {
+      protectedDirs.add(normalizePath(kept.full, platform));
     }
   }
 
@@ -533,7 +662,6 @@ export async function cleanupVersionedWindowsInstall(
     ...(options.log ? { log: options.log } : {}),
   });
 
-  const entries = await readdir(options.installDir).catch(() => [] as string[]);
   for (const name of entries) {
     const full = path.join(options.installDir, name);
     const normalized = normalizePath(full, platform);
@@ -564,6 +692,13 @@ export async function cleanupVersionedWindowsInstall(
     return { ran: true, outerConfirmed: false, sweptLegacyFlat: false };
   }
 
+  const cliWrappersReady = await syncVersionedCliCmdWrappers({
+    installDir: options.installDir,
+    realInstallDir,
+    platform,
+    ...(options.log ? { log: options.log } : {}),
+  });
+
   const legacyResources = path.join(options.installDir, "resources");
   const resourcesStatus = await inspectSafeDirSegment(
     legacyResources,
@@ -580,6 +715,11 @@ export async function cleanupVersionedWindowsInstall(
   }
 
   for (const sub of WINDOWS_LEGACY_FLAT_RESOURCE_SUBDIRS) {
+    if (sub === "computer" && !cliWrappersReady) {
+      // Keep legacy resources/computer intact if bin/{linger,lingerx}.cmd
+      // could not be safely migrated to resolve app-<version>.
+      continue;
+    }
     const target = path.join(legacyResources, sub);
     await rm(target, rmOptions(true)).catch((error) => {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") {

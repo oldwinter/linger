@@ -215,6 +215,19 @@ func TestSweepLegacyResourcesApp(t *testing.T) {
 	if err := os.WriteFile(pkgFile, []byte(`{"name":"legacy"}`), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	// Unknown user files inside resources/app must be preserved.
+	unknownAppFile := filepath.Join(installDir, "resources", "app", "user-plugin.txt")
+	if err := os.WriteFile(unknownAppFile, []byte("keep-user-plugin"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	unknownDistFile := filepath.Join(installDir, "resources", "app", "dist", "custom-user-data.dat")
+	if err := os.WriteFile(unknownDistFile, []byte("keep-user-dist"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	unknownInstallerFile := filepath.Join(installDir, "resources", "app", "dist", "installer", "user-note.bin")
+	if err := os.WriteFile(unknownInstallerFile, []byte("keep-user-installer"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	stubPath := filepath.Join(append([]string{installDir}, LegacyInstallerScriptRelParts...)...)
 	if err := os.WriteFile(stubPath, []byte("// large legacy installer script\n// line 2\n"), 0o644); err != nil {
 		t.Fatal(err)
@@ -227,6 +240,11 @@ func TestSweepLegacyResourcesApp(t *testing.T) {
 	}
 	if _, err := os.Lstat(pkgFile); !os.IsNotExist(err) {
 		t.Fatalf("expected legacy package.json removed, err=%v", err)
+	}
+	for _, keep := range []string{unknownAppFile, unknownDistFile, unknownInstallerFile} {
+		if _, err := os.Stat(keep); err != nil {
+			t.Fatalf("unknown user file %s was unexpectedly deleted: %v", keep, err)
+		}
 	}
 	gotStub, err := os.ReadFile(stubPath)
 	if err != nil || string(gotStub) != LegacyInstallerStubContent {
@@ -288,12 +306,16 @@ func TestLegacyFlatRootCleanupAllowlist(t *testing.T) {
 		"swiftshader",
 		"ffmpeg.dll",
 		"d3dcompiler_47.dll",
+		"dxcompiler.dll",
+		"dxil.dll",
 		"resources.pak",
 		"icudtl.dat",
 		"v8_context_snapshot.bin",
 		"LICENSES.chromium.html",
 		"version",
 		".LingerX-legacy-exe-1700000000000",
+		".LingerX-legacy-exe-nsis.exe",
+		".Linger-legacy-exe-1700000000000",
 	}
 	for _, name := range shouldClean {
 		if !IsLegacyFlatRootCleanupCandidate(name) {
@@ -309,13 +331,71 @@ func TestLegacyFlatRootCleanupAllowlist(t *testing.T) {
 		"current.json",
 		"app-0.2.9",
 		"resources",
+		"bin",
 		"user-notes.txt",
 		"custom-folder",
+		// Unknown user files with Electron extensions must NEVER be matched by globs.
+		"custom.dll",
+		"my-theme.pak",
+		"user-model.bin",
+		"user-data.dat",
 	}
 	for _, name := range mustPreserve {
 		if IsLegacyFlatRootCleanupCandidate(name) {
 			t.Errorf("must NOT clean %q", name)
 		}
+	}
+}
+
+func TestResolveVersionDirCandidatesAndFindDisplacedLegacyFlatExe(t *testing.T) {
+	installDir := t.TempDir()
+	mkVersion := func(dirName string) string {
+		dir := filepath.Join(installDir, dirName)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "LingerX.exe"), []byte("MZ"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return dir
+	}
+	v8 := mkVersion("app-0.2.8")
+	v9 := mkVersion("app-0.2.9")
+	v7 := mkVersion("app-0.2.7")
+
+	ptrBytes, err := MarshalCurrentPointer("0.2.9", "app-0.2.9")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(installDir, CurrentPointerFileName), ptrBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	validate := func(_, exe string) bool {
+		info, err := os.Stat(exe)
+		return err == nil && info.Mode().IsRegular()
+	}
+	cands, err := ResolveVersionDirCandidates(installDir, nil, validate)
+	if err != nil {
+		t.Fatalf("ResolveVersionDirCandidates failed: %v", err)
+	}
+	if len(cands) != 3 || cands[0].DirPath != v9 || cands[1].DirPath != v8 || cands[2].DirPath != v7 {
+		t.Fatalf("unexpected candidate order: %+v", cands)
+	}
+
+	if got := FindDisplacedLegacyFlatExe(installDir, nil); got != "" {
+		t.Fatalf("expected empty displaced legacy exe when absent, got %q", got)
+	}
+	oldBackup := filepath.Join(installDir, ".LingerX-legacy-exe-1700000000001")
+	newBackup := filepath.Join(installDir, ".LingerX-legacy-exe-1700000000009")
+	if err := os.WriteFile(oldBackup, []byte("old"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(newBackup, []byte("new"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := FindDisplacedLegacyFlatExe(installDir, nil); got != newBackup {
+		t.Fatalf("FindDisplacedLegacyFlatExe = %q, want newest %q", got, newBackup)
 	}
 }
 

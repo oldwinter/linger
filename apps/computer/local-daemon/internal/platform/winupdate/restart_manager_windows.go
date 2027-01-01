@@ -76,9 +76,9 @@ func FindLockingProcesses(filePaths []string) ([]LockingProcess, error) {
 		sessionKey    [cchRmSessionKey + 1]uint16
 	)
 	r1, _, _ := procRmStartSession.Call(
-		uintptr(unsafe.Pointer(&sessionHandle)),
+		uintptr(unsafe.Pointer(&sessionHandle)), //nolint:gosec // G103: Win32 RmStartSession out parameter requires raw pointer to sessionHandle.
 		0,
-		uintptr(unsafe.Pointer(&sessionKey[0])),
+		uintptr(unsafe.Pointer(&sessionKey[0])), //nolint:gosec // G103: Win32 RmStartSession writes UTF-16 session key into fixed-size array.
 	)
 	if r1 != 0 {
 		return nil, fmt.Errorf("RmStartSession failed: %w", windows.Errno(r1))
@@ -88,7 +88,7 @@ func FindLockingProcesses(filePaths []string) ([]LockingProcess, error) {
 	r1, _, _ = procRmRegisterResources.Call(
 		uintptr(sessionHandle),
 		uintptr(len(utf16Ptrs)),
-		uintptr(unsafe.Pointer(&utf16Ptrs[0])),
+		uintptr(unsafe.Pointer(&utf16Ptrs[0])), //nolint:gosec // G103: Win32 RmRegisterResources takes LPCWSTR* array backed by pinned Go slice.
 		0,
 		0,
 		0,
@@ -107,15 +107,15 @@ func FindLockingProcesses(filePaths []string) ([]LockingProcess, error) {
 	for attempt := 0; attempt < rmMaxListAttempts; attempt++ {
 		var listPtr uintptr
 		if len(entries) > 0 {
-			listPtr = uintptr(unsafe.Pointer(&entries[0]))
+			listPtr = uintptr(unsafe.Pointer(&entries[0])) //nolint:gosec // G103: Win32 RmGetList writes into caller-allocated RM_PROCESS_INFO buffer.
 		}
 		procInfo = uint32(len(entries))
 		r1, _, _ = procRmGetList.Call(
 			uintptr(sessionHandle),
-			uintptr(unsafe.Pointer(&procInfoNeeded)),
-			uintptr(unsafe.Pointer(&procInfo)),
+			uintptr(unsafe.Pointer(&procInfoNeeded)), //nolint:gosec // G103: Win32 RmGetList out parameter for required entry count.
+			uintptr(unsafe.Pointer(&procInfo)),       //nolint:gosec // G103: Win32 RmGetList in/out parameter for buffer entry count.
 			listPtr,
-			uintptr(unsafe.Pointer(&rebootReasons)),
+			uintptr(unsafe.Pointer(&rebootReasons)), //nolint:gosec // G103: Win32 RmGetList out parameter for reboot reason bitmask.
 		)
 		if r1 == 0 {
 			return normalizeRmProcesses(entries[:procInfo]), nil

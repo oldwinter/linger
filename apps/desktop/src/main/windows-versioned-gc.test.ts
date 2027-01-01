@@ -13,6 +13,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
+  WINDOWS_CLI_CMD_WRAPPER_CONTENT,
   WINDOWS_CURRENT_POINTER_FILE,
   WINDOWS_LAUNCHER_REL_PARTS,
   WINDOWS_LEGACY_INSTALLER_SCRIPT_REL_PARTS,
@@ -103,16 +104,107 @@ afterEach(() => {
 });
 
 describe("cleanupVersionedWindowsInstall", () => {
-  it("sweeps superseded app-* folders and legacy flat files when outer LingerX.exe already matches active thin launcher", async () => {
+  it("refuses to delete any legacy flat files or old versions before startupVerified is true", async () => {
     const installDir = mkInstallDir();
     const thinBytes = Buffer.from("thin-launcher-0.2.9");
     const activeDir = seedVersion(installDir, "app-0.2.9", {
       launcherBytes: thinBytes,
     });
-    const oldDir = seedVersion(installDir, "app-0.2.8", {
+    const prevDir = seedVersion(installDir, "app-0.2.8", {
       launcherBytes: Buffer.from("thin-launcher-0.2.8"),
     });
+    const oldestDir = seedVersion(installDir, "app-0.2.7", {
+      launcherBytes: Buffer.from("thin-launcher-0.2.7"),
+    });
     seedLegacyFlatFiles(installDir);
+    const displacedExe = path.join(installDir, ".LingerX-legacy-exe-nsis.exe");
+    writeFileSync(displacedExe, "legacy-flat-exe");
+    writeFileSync(path.join(installDir, "LingerX.exe"), thinBytes);
+    writeFileSync(
+      path.join(installDir, WINDOWS_CURRENT_POINTER_FILE),
+      JSON.stringify({ schema: 1, version: "0.2.9", dir: "app-0.2.9" }),
+    );
+
+    const omitted = await cleanupVersionedWindowsInstall({
+      installDir,
+      runningVersionDir: activeDir,
+    });
+    const unverified = await cleanupVersionedWindowsInstall({
+      installDir,
+      runningVersionDir: activeDir,
+      startupVerified: false,
+    });
+    expect(omitted).toEqual({
+      ran: false,
+      outerConfirmed: false,
+      sweptLegacyFlat: false,
+    });
+    expect(unverified).toEqual({
+      ran: false,
+      outerConfirmed: false,
+      sweptLegacyFlat: false,
+    });
+    expect(existsSync(activeDir)).toBe(true);
+    expect(existsSync(prevDir)).toBe(true);
+    expect(existsSync(oldestDir)).toBe(true);
+    expect(existsSync(displacedExe)).toBe(true);
+    expect(existsSync(path.join(installDir, "ffmpeg.dll"))).toBe(true);
+    expect(existsSync(path.join(installDir, "resources", "computer"))).toBe(
+      true,
+    );
+  });
+
+  it("sweeps only confirmed legacy flat files and 2+ generation old app-* folders after startupVerified, preserving unknown files of any extension and 1 prior rollback version", async () => {
+    const installDir = mkInstallDir();
+    const thinBytes = Buffer.from("thin-launcher-0.2.9");
+    const activeDir = seedVersion(installDir, "app-0.2.9", {
+      launcherBytes: thinBytes,
+    });
+    const prevHealthyDir = seedVersion(installDir, "app-0.2.8", {
+      launcherBytes: Buffer.from("thin-launcher-0.2.8"),
+    });
+    const oldestDir = seedVersion(installDir, "app-0.2.7", {
+      launcherBytes: Buffer.from("thin-launcher-0.2.7"),
+    });
+    seedLegacyFlatFiles(installDir);
+    const displacedExe = path.join(installDir, ".LingerX-legacy-exe-nsis.exe");
+    writeFileSync(displacedExe, "legacy-flat-exe");
+    // Seed unknown user files sharing Electron extensions + custom subdirectories.
+    const unknownPaths = [
+      path.join(installDir, "custom.dll"),
+      path.join(installDir, "my-theme.pak"),
+      path.join(installDir, "user-model.bin"),
+      path.join(installDir, "user-data.dat"),
+      path.join(installDir, "user-notes.txt"),
+      path.join(installDir, "custom-user-dir", "plugin.dll"),
+      path.join(installDir, "resources", "user-extra.txt"),
+      path.join(installDir, "resources", "app", "user-plugin.txt"),
+      path.join(installDir, "resources", "app", "dist", "custom-dir", "x.dat"),
+      path.join(
+        installDir,
+        "resources",
+        "app",
+        "dist",
+        "installer",
+        "user-keep.bin",
+      ),
+    ];
+    for (const unknownPath of unknownPaths) {
+      mkdirSync(path.dirname(unknownPath), { recursive: true });
+      writeFileSync(unknownPath, "preserve-me");
+    }
+    // Seed legacy flat CLI wrappers that must migrate before resources/computer is swept.
+    mkdirSync(path.join(installDir, "bin"), { recursive: true });
+    writeFileSync(
+      path.join(installDir, "bin", "linger.cmd"),
+      '@echo off\r\n"%~dp0..\\resources\\computer\\linger-computer-daemon.exe" cli %*\r\n',
+      "ascii",
+    );
+    writeFileSync(
+      path.join(installDir, "bin", "lingerx.cmd"),
+      '@echo off\r\n"%~dp0..\\resources\\computer\\linger-computer-daemon.exe" cli %*\r\n',
+      "ascii",
+    );
     writeFileSync(path.join(installDir, "LingerX.exe"), thinBytes);
     writeFileSync(
       path.join(installDir, WINDOWS_CURRENT_POINTER_FILE),
@@ -122,6 +214,7 @@ describe("cleanupVersionedWindowsInstall", () => {
     const result = await cleanupVersionedWindowsInstall({
       installDir,
       runningVersionDir: activeDir,
+      startupVerified: true,
     });
 
     expect(result).toEqual({
@@ -130,7 +223,10 @@ describe("cleanupVersionedWindowsInstall", () => {
       sweptLegacyFlat: true,
     });
     expect(existsSync(activeDir)).toBe(true);
-    expect(existsSync(oldDir)).toBe(false);
+    // Most-recent prior healthy version is retained for rollback safety; 2+ older is swept.
+    expect(existsSync(prevHealthyDir)).toBe(true);
+    expect(existsSync(oldestDir)).toBe(false);
+    expect(existsSync(displacedExe)).toBe(false);
     expect(existsSync(path.join(installDir, "ffmpeg.dll"))).toBe(false);
     expect(existsSync(path.join(installDir, "locales"))).toBe(false);
     expect(existsSync(path.join(installDir, "swiftshader"))).toBe(false);
@@ -164,6 +260,18 @@ describe("cleanupVersionedWindowsInstall", () => {
     expect(
       existsSync(path.join(installDir, "resources", "app", "package.json")),
     ).toBe(false);
+    // CLI wrappers migrated to versioned-layout resolver.
+    expect(
+      readFileSync(path.join(installDir, "bin", "linger.cmd"), "utf8"),
+    ).toBe(WINDOWS_CLI_CMD_WRAPPER_CONTENT);
+    expect(
+      readFileSync(path.join(installDir, "bin", "lingerx.cmd"), "utf8"),
+    ).toBe(WINDOWS_CLI_CMD_WRAPPER_CONTENT);
+    // Every unknown user file/directory stayed 100% intact.
+    for (const unknownPath of unknownPaths) {
+      expect(existsSync(unknownPath), `unknown path ${unknownPath}`).toBe(true);
+      expect(readFileSync(unknownPath, "utf8")).toBe("preserve-me");
+    }
     // Preserved invariants.
     expect(existsSync(path.join(installDir, "LingerX.exe"))).toBe(true);
     expect(existsSync(path.join(installDir, "Uninstall LingerX.exe"))).toBe(
@@ -202,6 +310,7 @@ describe("cleanupVersionedWindowsInstall", () => {
     const result = await cleanupVersionedWindowsInstall({
       installDir,
       runningVersionDir: activeDir,
+      startupVerified: true,
       log: { info, warn: vi.fn() },
     });
 
@@ -226,8 +335,11 @@ describe("cleanupVersionedWindowsInstall", () => {
     const activeDir = seedVersion(installDir, "app-0.2.9", {
       launcherBytes: thinBytes,
     });
-    const oldDir = seedVersion(installDir, "app-0.2.8", {
+    const prevDir = seedVersion(installDir, "app-0.2.8", {
       launcherBytes: Buffer.from("thin-launcher-0.2.8"),
+    });
+    const oldestDir = seedVersion(installDir, "app-0.2.7", {
+      launcherBytes: Buffer.from("thin-launcher-0.2.7"),
     });
     seedLegacyFlatFiles(installDir);
     const outerExe = path.join(installDir, "LingerX.exe");
@@ -244,6 +356,7 @@ describe("cleanupVersionedWindowsInstall", () => {
     const result = await cleanupVersionedWindowsInstall({
       installDir,
       runningVersionDir: activeDir,
+      startupVerified: true,
       renameFn: async (from, to) => {
         calls += 1;
         if (calls === 2) {
@@ -281,8 +394,9 @@ describe("cleanupVersionedWindowsInstall", () => {
         ),
       ),
     ).toBe(true);
-    // Superseded app-* folder can still be safely removed.
-    expect(existsSync(oldDir)).toBe(false);
+    // Most-recent prior version stays for rollback; 2+ older folder is swept.
+    expect(existsSync(prevDir)).toBe(true);
+    expect(existsSync(oldestDir)).toBe(false);
   });
 
   it("refuses to sweep legacy flat files when bundled thin launcher is missing or a symlink", async () => {
@@ -298,6 +412,7 @@ describe("cleanupVersionedWindowsInstall", () => {
     const missingResult = await cleanupVersionedWindowsInstall({
       installDir,
       runningVersionDir: activeDir,
+      startupVerified: true,
     });
     expect(missingResult).toEqual({
       ran: true,
@@ -319,19 +434,20 @@ describe("cleanupVersionedWindowsInstall", () => {
     const symlinkResult = await cleanupVersionedWindowsInstall({
       installDir,
       runningVersionDir: activeDir,
+      startupVerified: true,
     });
     expect(symlinkResult.outerConfirmed).toBe(false);
     expect(symlinkResult.sweptLegacyFlat).toBe(false);
     expect(existsSync(path.join(installDir, "ffmpeg.dll"))).toBe(true);
   });
 
-  it("preserves caller-protected and running version directories and skips GC when current.json is corrupt", async () => {
+  it("refuses GC when runningVersionDir does not match current.json, preserves protected and rollback dirs, and skips GC when current.json is corrupt", async () => {
     const installDir = mkInstallDir();
     const thinBytes = Buffer.from("thin-launcher-0.2.9");
     const activeDir = seedVersion(installDir, "app-0.2.9", {
       launcherBytes: thinBytes,
     });
-    const runningDir = seedVersion(installDir, "app-0.2.8", {
+    const priorDir = seedVersion(installDir, "app-0.2.8", {
       launcherBytes: thinBytes,
     });
     const protectedDir = seedVersion(installDir, "app-0.2.10", {
@@ -340,6 +456,7 @@ describe("cleanupVersionedWindowsInstall", () => {
     const staleDir = seedVersion(installDir, "app-0.2.7", {
       launcherBytes: thinBytes,
     });
+    seedLegacyFlatFiles(installDir);
     writeFileSync(path.join(installDir, "LingerX.exe"), thinBytes);
 
     // Corrupt current.json aborts GC without touching anything.
@@ -349,7 +466,8 @@ describe("cleanupVersionedWindowsInstall", () => {
     );
     const skipped = await cleanupVersionedWindowsInstall({
       installDir,
-      runningVersionDir: runningDir,
+      runningVersionDir: activeDir,
+      startupVerified: true,
     });
     expect(skipped).toEqual({
       ran: false,
@@ -358,23 +476,43 @@ describe("cleanupVersionedWindowsInstall", () => {
     });
     expect(existsSync(staleDir)).toBe(true);
 
-    // Valid current.json sweeps only staleDir while preserving active, running, and protected dirs.
+    // Valid current.json pointing to app-0.2.9 while running app-0.2.8 MUST abort GC
+    // (proving unbooted active version never cleans prior install or flat files).
     writeFileSync(
       path.join(installDir, WINDOWS_CURRENT_POINTER_FILE),
       JSON.stringify({ schema: 1, version: "0.2.9", dir: "app-0.2.9" }),
     );
+    const mismatched = await cleanupVersionedWindowsInstall({
+      installDir,
+      runningVersionDir: priorDir,
+      startupVerified: true,
+    });
+    expect(mismatched).toEqual({
+      ran: false,
+      outerConfirmed: false,
+      sweptLegacyFlat: false,
+    });
+    expect(existsSync(staleDir)).toBe(true);
+    expect(existsSync(path.join(installDir, "ffmpeg.dll"))).toBe(true);
+
+    // Once activeDir itself boots healthy, sweeps only staleDir while preserving
+    // activeDir, protectedDir (and top rollback dir), and sweeps confirmed legacy flat files.
     const ran = await cleanupVersionedWindowsInstall({
       installDir,
-      runningVersionDir: runningDir,
+      runningVersionDir: activeDir,
+      startupVerified: true,
       protectedDirs: new Set([protectedDir]),
+      retainPreviousCount: 1,
     });
     expect(ran.ran).toBe(true);
     expect(ran.outerConfirmed).toBe(true);
-    expect(ran.sweptLegacyFlat).toBe(false);
+    expect(ran.sweptLegacyFlat).toBe(true);
     expect(existsSync(activeDir)).toBe(true);
-    expect(existsSync(runningDir)).toBe(true);
     expect(existsSync(protectedDir)).toBe(true);
     expect(existsSync(staleDir)).toBe(false);
+    // Because protectedDir (app-0.2.10) is the highest other semver dir, retainPreviousCount=1
+    // keeps app-0.2.10 while older app-0.2.8 and app-0.2.7 are swept unless explicitly protected.
+    expect(existsSync(priorDir)).toBe(false);
   });
 
   it("aborts GC completely when installDir itself is a symlink or junction, leaving outside launcher, DLLs, and resources untouched", async () => {
@@ -418,6 +556,7 @@ describe("cleanupVersionedWindowsInstall", () => {
       const result = await cleanupVersionedWindowsInstall({
         installDir: installLink,
         runningVersionDir: activeDir,
+        startupVerified: true,
         log: { info: vi.fn(), warn },
       });
 
@@ -455,7 +594,7 @@ describe("cleanupVersionedWindowsInstall", () => {
     }
   });
 
-  it("refuses to sweep or write compat stub through a symlink or junction at resources, dist, installer, or installer.js", async () => {
+  it("refuses to sweep or write compat stub through a symlink or junction at resources, dist, installer, installer.js, or bin", async () => {
     const setupVersioned = () => {
       const installDir = mkInstallDir();
       const thinBytes = Buffer.from("thin-launcher-0.2.9");
@@ -509,6 +648,7 @@ describe("cleanupVersionedWindowsInstall", () => {
       const res = await cleanupVersionedWindowsInstall({
         installDir,
         runningVersionDir: activeDir,
+        startupVerified: true,
         log: { info: vi.fn(), warn: vi.fn() },
       });
 
@@ -537,6 +677,7 @@ describe("cleanupVersionedWindowsInstall", () => {
       const res = await cleanupVersionedWindowsInstall({
         installDir,
         runningVersionDir: activeDir,
+        startupVerified: true,
       });
 
       expect(res.sweptLegacyFlat).toBe(false);
@@ -568,6 +709,7 @@ describe("cleanupVersionedWindowsInstall", () => {
         const res = await cleanupVersionedWindowsInstall({
           installDir,
           runningVersionDir: activeDir,
+          startupVerified: true,
         });
 
         expect(res.sweptLegacyFlat).toBe(false);
@@ -592,6 +734,7 @@ describe("cleanupVersionedWindowsInstall", () => {
       const res = await cleanupVersionedWindowsInstall({
         installDir,
         runningVersionDir: activeDir,
+        startupVerified: true,
       });
 
       expect(res).toEqual({
@@ -602,6 +745,29 @@ describe("cleanupVersionedWindowsInstall", () => {
       expect(
         readFileSync(path.join(outsideResources, "cli", "tool.exe"), "utf8"),
       ).toBe("keep");
+    }
+
+    // 5. bin as a junction/symlink pointing outside installDir must preserve legacy resources/computer.
+    {
+      const { installDir, activeDir } = setupVersioned();
+      seedLegacyFlatFiles(installDir);
+      const outsideBin = mkInstallDir();
+      writeFileSync(path.join(outsideBin, "linger.cmd"), "DO-NOT-OVERWRITE");
+      symlinkSync(outsideBin, path.join(installDir, "bin"), "junction");
+
+      const res = await cleanupVersionedWindowsInstall({
+        installDir,
+        runningVersionDir: activeDir,
+        startupVerified: true,
+      });
+
+      expect(res.outerConfirmed).toBe(true);
+      expect(readFileSync(path.join(outsideBin, "linger.cmd"), "utf8")).toBe(
+        "DO-NOT-OVERWRITE",
+      );
+      expect(existsSync(path.join(installDir, "resources", "computer"))).toBe(
+        true,
+      );
     }
   });
 });

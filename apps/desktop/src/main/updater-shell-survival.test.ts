@@ -333,6 +333,98 @@ describe("UpdaterModule zero-interrupt Shell update survival & cleanup hold", ()
     }
   });
 
+  it("defers Windows versioned legacy flat cleanup until canCleanupReplacedBundles allows post-boot GC and preserves unknown user files and rollback dir", async () => {
+    const feed = signedRelease("0.23.0");
+    let allowCleanup = false;
+    const root = tempDirectory();
+    const installDir = path.join(root, "LingerX");
+    const activeDir = path.join(installDir, "app-0.22.0");
+    const prevDir = path.join(installDir, "app-0.21.0");
+    const oldestDir = path.join(installDir, "app-0.20.0");
+    const downloads = path.join(root, "updates");
+    const thinBytes = Buffer.from("thin-launcher-0.22.0");
+    mkdirSync(path.join(activeDir, "resources", "launcher"), {
+      recursive: true,
+    });
+    mkdirSync(prevDir, { recursive: true });
+    mkdirSync(oldestDir, { recursive: true });
+    writeFileSync(path.join(activeDir, "LingerX.exe"), "electron-0.22.0");
+    writeFileSync(
+      path.join(activeDir, "resources", "launcher", "LingerX.exe"),
+      thinBytes,
+    );
+    writeFileSync(path.join(prevDir, "LingerX.exe"), "electron-0.21.0");
+    writeFileSync(path.join(oldestDir, "LingerX.exe"), "electron-0.20.0");
+    writeFileSync(path.join(installDir, "LingerX.exe"), thinBytes);
+    writeFileSync(
+      path.join(installDir, "current.json"),
+      JSON.stringify({ schema: 1, version: "0.22.0", dir: "app-0.22.0" }),
+    );
+    writeFileSync(path.join(installDir, "ffmpeg.dll"), "legacy-dll");
+    writeFileSync(path.join(installDir, "custom.dll"), "user-dll");
+    writeFileSync(
+      path.join(installDir, ".LingerX-legacy-exe-nsis.exe"),
+      "legacy-flat-exe",
+    );
+
+    const runtime = {
+      ...stubModule("ComputerDaemon"),
+      running: () => 0,
+      modelInvokes: () => 0,
+    } as unknown as ComputerDaemonModule;
+    const updater = new UpdaterModule({
+      version: "0.22.0",
+      platform: "win32",
+      arch: "x64",
+      install: {
+        kind: "windows-setup",
+        layout: "versioned",
+        installDir,
+        versionDir: activeDir,
+      },
+      downloadDirectory: downloads,
+      logDirectory: path.join(root, "logs"),
+      restart: async () => {},
+      quit: async () => {},
+      openExternal: async () => {},
+      announce: () => {},
+      fetch: feed.fetch,
+      publicKey: feed.publicKey,
+      checkDelayMs: 60 * 60_000,
+      cleanupDelayMs: 0,
+      canCleanupReplacedBundles: () => allowCleanup,
+    });
+    const host = testHost([stubModule("Config"), runtime, updater], {
+      autoInstallUpdatesWhenIdle: false,
+    });
+    await host.start();
+    try {
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      // Before startup readiness clears canCleanupReplacedBundles, nothing is swept.
+      expect(existsSync(path.join(installDir, "ffmpeg.dll"))).toBe(true);
+      expect(
+        existsSync(path.join(installDir, ".LingerX-legacy-exe-nsis.exe")),
+      ).toBe(true);
+      expect(existsSync(oldestDir)).toBe(true);
+
+      // Once startup verifies healthy, only confirmed legacy files & 2+ older dirs are swept.
+      allowCleanup = true;
+      updater.requestDeferredCleanup();
+      await vi.waitFor(() => {
+        expect(existsSync(path.join(installDir, "ffmpeg.dll"))).toBe(false);
+        expect(
+          existsSync(path.join(installDir, ".LingerX-legacy-exe-nsis.exe")),
+        ).toBe(false);
+        expect(existsSync(oldestDir)).toBe(false);
+      });
+      expect(existsSync(path.join(installDir, "custom.dll"))).toBe(true);
+      expect(existsSync(prevDir)).toBe(true);
+      expect(existsSync(activeDir)).toBe(true);
+    } finally {
+      await host.stop("quit");
+    }
+  });
+
   it("passes cleanRestart: true to restart() when requiresCleanRestart or survival check declines even after tasks become idle (P1-3)", async () => {
     const feed = signedRelease("0.24.0", { requiresCleanRestart: true });
     const { updater, host, setRunning, restartCalls } = await setup(feed, {

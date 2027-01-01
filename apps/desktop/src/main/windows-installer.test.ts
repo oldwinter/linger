@@ -21,6 +21,10 @@ import {
   normalizeSafeRelativePath,
 } from "../../packaging/win/extract-payload.mjs";
 import { runPython3 } from "./test-python-helper.js";
+import {
+  WINDOWS_CLI_CMD_WRAPPER_CONTENT,
+  WINDOWS_CLI_CMD_WRAPPER_LINES,
+} from "./windows-install-layout.js";
 
 // makensis runs only in the Windows packaging; these check how its script
 // stops Linger before files are replaced or removed.
@@ -92,9 +96,12 @@ it("stops an earlier release before an install replaces its files", () => {
     "SetCompress auto",
     'nsExec::ExecToLog \'"${VERSION_DIR}\\resources\\runtime\\bin\\node.exe" "$PLUGINSDIR\\extract-payload.mjs"\'',
     'Delete "$PLUGINSDIR\\payload.tar.zst"',
+    "StrCpy $Replacing 1",
     'SetOutPath "$INSTDIR"',
+    'Rename "$INSTDIR\\LingerX.exe" "$INSTDIR\\.LingerX-legacy-exe-nsis.exe"',
     'CopyFiles /SILENT /FILESONLY "${VERSION_DIR}\\resources\\launcher\\LingerX.exe" "$INSTDIR\\LingerX.exe"',
     'FileOpen $0 "${CURRENT_POINTER}" w',
+    'IfFileExists "${STOP_MARKER}" stop_marker_done',
     'FileOpen $0 "${STOP_MARKER}" w',
   );
   expect(script).not.toContain("Programs\\Simplex");
@@ -336,8 +343,11 @@ it("starts the earlier app after a failed update only if no file was replaced", 
   order(
     block('Section "LingerX"', "SectionEnd"),
     "Call CloseLinger",
+    'IfFileExists "${VERSION_DIR}\\LingerX.exe" 0 remove_stale_version_dir',
     "StrCpy $Replacing 1",
     'RMDir /r "${VERSION_DIR}"',
+    "payload_extracted:",
+    "StrCpy $Replacing 1",
   );
   const failed = block("Function .onInstFailed", "FunctionEnd");
   order(
@@ -354,12 +364,13 @@ it("starts the earlier app after a failed update only if no file was replaced", 
   );
 });
 
-it("skips --stop during /update after --quit and jumps straight to waiting for LingerX.exe", () => {
+it("skips --stop during /update after --quit and probes LingerX.exe non-destructively without deleting it", () => {
   expect(script).toContain("Var ForceFullStop");
   const stopInstall = expandUn(
     block("Function ${UN}StopLinger", "FunctionEnd"),
     "",
   );
+  expect(stopInstall).not.toContain('Delete "$INSTDIR\\LingerX.exe"');
   order(
     stopInstall,
     "StrCpy $2 0",
@@ -377,7 +388,9 @@ it("skips --stop during /update after --quit and jumps straight to waiting for L
     "wait_start:",
     "StrCpy $1 0",
     "wait:",
-    'Delete "$INSTDIR\\LingerX.exe"',
+    'FileOpen $3 "$INSTDIR\\LingerX.exe" a',
+    "IfErrors wait_locked",
+    "FileClose $3",
   );
 });
 
@@ -391,7 +404,7 @@ it("falls back once to --stop if LingerX.exe stays locked after /update waits", 
     waitSection,
     "wait_start:",
     "wait:",
-    'Delete "$INSTDIR\\LingerX.exe"',
+    'FileOpen $3 "$INSTDIR\\LingerX.exe" a',
     "IntCmp $1 20 wait_expired",
     "Sleep 500",
     "Goto wait",
@@ -422,25 +435,48 @@ it("forces a full --stop on Retry in CloseLinger for installs only", () => {
   order(closeUninstall, "again:", "Call un.StopLinger", "Goto retry");
 });
 
-it("probes bundled computer helpers across every versioned app-* folder and flat $INSTDIR before deleting LingerX.exe", () => {
-  const close = block("Function ${UN}CloseLinger", "FunctionEnd");
-  expect(close).not.toContain("ResolveActiveVersionDir");
+it("probes bundled computer helpers across every versioned app-* folder and flat $INSTDIR non-destructively during install (and before deleting on uninstall)", () => {
+  const closeInstall = expandUn(
+    block("Function ${UN}CloseLinger", "FunctionEnd"),
+    "",
+  );
+  expect(closeInstall).not.toContain("ResolveActiveVersionDir");
+  expect(closeInstall).not.toContain('Delete "$INSTDIR\\LingerX.exe"');
   order(
-    close,
-    "Call ${UN}ProbeAppLocks",
+    closeInstall,
+    "Call ProbeAppLocks",
+    "Pop $3",
+    'StrCmp $3 "1" locked',
+    'FileOpen $3 "$INSTDIR\\LingerX.exe" a',
+    "IfErrors locked",
+    "FileClose $3",
+  );
+  const closeUninstall = expandUn(
+    block("Function ${UN}CloseLinger", "FunctionEnd"),
+    "un.",
+  );
+  order(
+    closeUninstall,
+    "Call un.ProbeAppLocks",
     "Pop $3",
     'StrCmp $3 "1" locked',
     'Delete "$INSTDIR\\LingerX.exe"',
   );
-  const stop = block("Function ${UN}StopLinger", "FunctionEnd");
-  expect(stop).not.toContain("ResolveActiveVersionDir");
-  const stopWait = block("wait:", "IntOp $1 $1 + 1");
+  const stopInstall = expandUn(
+    block("Function ${UN}StopLinger", "FunctionEnd"),
+    "",
+  );
+  expect(stopInstall).not.toContain("ResolveActiveVersionDir");
+  const stopWait = stopInstall.slice(
+    stopInstall.indexOf("wait:"),
+    stopInstall.indexOf("IntOp $1 $1 + 1"),
+  );
   order(
     stopWait,
-    "Call ${UN}ProbeAppLocks",
+    "Call ProbeAppLocks",
     "Pop $3",
     'StrCmp $3 "1" wait_locked',
-    'Delete "$INSTDIR\\LingerX.exe"',
+    'FileOpen $3 "$INSTDIR\\LingerX.exe" a',
   );
 
   expect(script).toContain('!include "versioned-layout.nsh"');
@@ -749,27 +785,36 @@ it("keeps versioned-layout.nsh minimal: validates schema:1 and safe app-* dir in
   ).toBe("C:\\Linger");
 });
 
-it("aborts if outer launcher copy or current.json write fails, then sweeps aligned legacy flat files including resources\\app before writing compat markers", () => {
+it("preserves prior outer LingerX.exe and current.json with rollback on failure, performs zero wildcard or pre-boot legacy flat deletions, and never clobbers an existing flat installer.js", () => {
   const section = block('Section "LingerX"', "SectionEnd");
   order(
     section,
-    "ClearErrors",
+    'Rename "$INSTDIR\\LingerX.exe" "$INSTDIR\\.LingerX-legacy-exe-nsis.exe"',
     'CopyFiles /SILENT /FILESONLY "${VERSION_DIR}\\resources\\launcher\\LingerX.exe" "$INSTDIR\\LingerX.exe"',
     "IfErrors launcher_copy_failed",
     'IfFileExists "$INSTDIR\\LingerX.exe" launcher_copy_ok',
+    'Rename "$INSTDIR\\.LingerX-legacy-exe-nsis.exe" "$INSTDIR\\LingerX.exe"',
     'Abort "Failed to install LingerX launcher."',
-    "ClearErrors",
+    'Rename "${CURRENT_POINTER}" "$INSTDIR\\.current.json.bak"',
     'FileOpen $0 "${CURRENT_POINTER}" w',
     'FileWrite $0 \'{"schema":1,"version":"${VERSION}","dir":"${APP_DIR_NAME}"}$\\n\'',
     "IfErrors pointer_write_failed",
     'IfFileExists "${CURRENT_POINTER}" pointer_write_ok',
+    'Rename "$INSTDIR\\.current.json.bak" "${CURRENT_POINTER}"',
+    'Rename "$INSTDIR\\.LingerX-legacy-exe-nsis.exe" "$INSTDIR\\LingerX.exe"',
     'Abort "Failed to write LingerX version pointer."',
-    'RMDir /r "$INSTDIR\\resources\\app"',
+    'IfFileExists "${STOP_MARKER}" stop_marker_done',
     'FileOpen $0 "${STOP_MARKER}" w',
+    'IfFileExists "${INSTALLER_SCRIPT}" compat_stub_done',
     'CreateDirectory "$INSTDIR\\resources\\app\\dist\\installer"',
     'FileOpen $0 "${INSTALLER_SCRIPT}" w',
   );
-  for (const expected of [
+  // ZERO wildcard extension deletions and ZERO pre-boot legacy flat sweeps in setup!
+  for (const forbidden of [
+    'Delete "$INSTDIR\\*.dll"',
+    'Delete "$INSTDIR\\*.pak"',
+    'Delete "$INSTDIR\\*.bin"',
+    'Delete "$INSTDIR\\*.dat"',
     'RMDir /r "$INSTDIR\\resources\\app"',
     'RMDir /r "$INSTDIR\\locales"',
     'RMDir /r "$INSTDIR\\swiftshader"',
@@ -781,7 +826,10 @@ it("aborts if outer launcher copy or current.json write fails, then sweeps align
     'Delete "$INSTDIR\\LICENSES.chromium.html"',
     'Delete "$INSTDIR\\version"',
   ]) {
-    expect(section).toContain(expected);
+    expect(
+      section,
+      `must not contain pre-boot cleanup ${forbidden}`,
+    ).not.toContain(forbidden);
   }
 });
 
@@ -996,8 +1044,7 @@ it("registers and cleans up $INSTDIR\\bin in HKCU user PATH as REG_EXPAND_SZ wit
 const NSIS_MAX_STRLEN = 1024;
 const NSIS_MAX_STRING_CHARS = NSIS_MAX_STRLEN - 1;
 const NSIS_FILEWRITE_MAX_BYTES = NSIS_MAX_STRLEN - 1;
-const EXPECTED_CLI_CMD_WRAPPER =
-  '@echo off\r\nsetlocal DisableDelayedExpansion\r\n"%~dp0..\\resources\\computer\\linger-computer-daemon.exe" cli %*\r\n';
+const EXPECTED_CLI_CMD_WRAPPER = WINDOWS_CLI_CMD_WRAPPER_CONTENT;
 
 const truncateNsisString = (value: string): string =>
   value.slice(0, NSIS_MAX_STRING_CHARS);
@@ -1641,6 +1688,45 @@ const expandCmdBatchLine = (
   return out;
 };
 
+interface CmdWrapperVirtualFs {
+  readonly currentJson?: string;
+  readonly appDirs?: readonly string[];
+  readonly appDirsWithDaemon?: ReadonlySet<string>;
+  readonly hasFlatDaemon?: boolean;
+}
+
+const normalizeWinSimPath = (raw: string): string => {
+  const parts = raw.replace(/\//g, "\\").split("\\");
+  const out: string[] = [];
+  for (const part of parts) {
+    if (!part || part === ".") continue;
+    if (part === ".." && out.length > 1) {
+      out.pop();
+    } else {
+      out.push(part);
+    }
+  }
+  return out.join("\\");
+};
+
+const simulateFindstr = (
+  mode: "r" | "l",
+  patterns: readonly string[],
+  input: string,
+): boolean => {
+  const lines = input.split(/\r?\n/);
+  for (const pat of patterns) {
+    const unescaped = pat.replace(/\\"/g, '"');
+    if (mode === "l") {
+      if (lines.some((line) => line.includes(unescaped))) return true;
+    } else {
+      const re = new RegExp(unescaped);
+      if (lines.some((line) => re.test(line))) return true;
+    }
+  }
+  return false;
+};
+
 const simulateCmdBatchWrapper = (
   content: string,
   options: {
@@ -1651,20 +1737,103 @@ const simulateCmdBatchWrapper = (
       readonly all: string;
       readonly positional: readonly string[];
     };
+    readonly vfs?: CmdWrapperVirtualFs;
   },
 ): {
   readonly commandLine: string;
   readonly delayedExpansionAtInvocation: boolean;
 } => {
   expect(content.endsWith("\r\n")).toBe(true);
-  const lines = content.split("\r\n").filter((line) => line.trim().length > 0);
+  const rawLines = content
+    .split("\r\n")
+    .filter((line) => line.trim().length > 0);
+  const labels = new Map<string, number>();
+  for (let i = 0; i < rawLines.length; i++) {
+    const trimmed = rawLines[i]!.trim();
+    if (trimmed.startsWith(":")) {
+      labels.set(trimmed.slice(1).toLowerCase(), i);
+    }
+  }
+
+  const envState: Record<string, string> = {
+    SystemRoot: "C:\\Windows",
+    ...options.env,
+  };
+  const getEnv = (name: string): string | undefined => {
+    const upper = name.toUpperCase();
+    for (const [k, v] of Object.entries(envState)) {
+      if (k.toUpperCase() === upper) return v;
+    }
+    return undefined;
+  };
+  const setEnv = (name: string, value: string): void => {
+    const upper = name.toUpperCase();
+    for (const k of Object.keys(envState)) {
+      if (k.toUpperCase() === upper) delete envState[k];
+    }
+    if (value !== "") envState[name] = value;
+  };
+
+  const rootNorm = normalizeWinSimPath(`${options.wrapperDir}..`).toLowerCase();
+  const vfs: CmdWrapperVirtualFs = options.vfs ?? { hasFlatDaemon: true };
+  const existsInVfs = (targetPath: string): boolean => {
+    const norm = normalizeWinSimPath(targetPath).toLowerCase();
+    if (norm === `${rootNorm}\\current.json`) {
+      return vfs.currentJson !== undefined;
+    }
+    if (
+      norm === `${rootNorm}\\resources\\computer\\linger-computer-daemon.exe`
+    ) {
+      return vfs.hasFlatDaemon === true;
+    }
+    for (const dirName of vfs.appDirs ?? []) {
+      if (
+        norm ===
+        `${rootNorm}\\${dirName.toLowerCase()}\\resources\\computer\\linger-computer-daemon.exe`
+      ) {
+        return vfs.appDirsWithDaemon
+          ? vfs.appDirsWithDaemon.has(dirName)
+          : true;
+      }
+    }
+    return false;
+  };
+
+  const extractFindstrSpecs = (
+    stmt: string,
+  ): { readonly mode: "r" | "l"; readonly patterns: readonly string[] } => {
+    const mode: "r" | "l" = /findstr\.exe"\s+\/l\b/i.test(stmt) ? "l" : "r";
+    const patterns: string[] = [];
+    const re = /\/c:"((?:\\"|[^"])*)"/g;
+    for (const m of stmt.matchAll(re)) {
+      patterns.push(m[1]!);
+    }
+    return { mode, patterns };
+  };
+
   let delayedExpansion = options.delayedExpansionInitiallyOn;
   let commandLine: string | null = null;
   let delayedExpansionAtInvocation = delayedExpansion;
+  let pc = 0;
 
-  for (const rawLine of lines) {
-    const trimmed = rawLine.trim();
-    if (/^@?echo\s+off$/i.test(trimmed)) continue;
+  for (let steps = 0; pc < rawLines.length && steps < 500; steps++) {
+    const rawLine = rawLines[pc]!;
+    const trimmedRaw = rawLine.trim();
+    if (trimmedRaw.startsWith(":")) {
+      pc += 1;
+      continue;
+    }
+    const expanded = expandCmdBatchLine(
+      rawLine,
+      envState,
+      { ...options.args, wrapperDir: options.wrapperDir },
+      delayedExpansion,
+    );
+    const trimmed = expanded.trim();
+    if (/^@?echo\s+off$/i.test(trimmed)) {
+      pc += 1;
+      continue;
+    }
     const setlocalMatch = /^setlocal(?:\s+([A-Za-z]+))?$/i.exec(trimmed);
     if (setlocalMatch) {
       const mode = setlocalMatch[1]?.toLowerCase();
@@ -1673,18 +1842,128 @@ const simulateCmdBatchWrapper = (
       } else if (mode === "enabledelayedexpansion") {
         delayedExpansion = true;
       }
+      pc += 1;
       continue;
     }
-    expect(commandLine, "expected exactly one command line in wrapper").toBe(
+    const setMatch = /^set\s+"([^"=]+)=(.*)"$/i.exec(trimmed);
+    if (setMatch) {
+      setEnv(setMatch[1]!, setMatch[2]!);
+      pc += 1;
+      continue;
+    }
+    const ifNotExistGoto =
+      /^if\s+not\s+exist\s+"([^"]+)"\s+goto\s+:?([A-Za-z0-9_]+)$/i.exec(
+        trimmed,
+      );
+    if (ifNotExistGoto) {
+      pc = !existsInVfs(ifNotExistGoto[1]!)
+        ? labels.get(ifNotExistGoto[2]!.toLowerCase())!
+        : pc + 1;
+      continue;
+    }
+    const ifNotDefinedGoto =
+      /^if\s+not\s+defined\s+([A-Za-z0-9_]+)\s+goto\s+:?([A-Za-z0-9_]+)$/i.exec(
+        trimmed,
+      );
+    if (ifNotDefinedGoto) {
+      pc =
+        getEnv(ifNotDefinedGoto[1]!) === undefined
+          ? labels.get(ifNotDefinedGoto[2]!.toLowerCase())!
+          : pc + 1;
+      continue;
+    }
+    const ifDefinedGoto =
+      /^if\s+defined\s+([A-Za-z0-9_]+)\s+goto\s+:?([A-Za-z0-9_]+)$/i.exec(
+        trimmed,
+      );
+    if (ifDefinedGoto) {
+      pc =
+        getEnv(ifDefinedGoto[1]!) !== undefined
+          ? labels.get(ifDefinedGoto[2]!.toLowerCase())!
+          : pc + 1;
+      continue;
+    }
+    const ifExistSet = /^if\s+exist\s+"([^"]+)"\s+set\s+"([^"=]+)=(.*)"$/i.exec(
+      trimmed,
+    );
+    if (ifExistSet) {
+      if (existsInVfs(ifExistSet[1]!)) {
+        setEnv(ifExistSet[2]!, ifExistSet[3]!);
+      }
+      pc += 1;
+      continue;
+    }
+    const ifNotDefinedSet =
+      /^if\s+not\s+defined\s+([A-Za-z0-9_]+)\s+set\s+"([^"=]+)=(.*)"$/i.exec(
+        trimmed,
+      );
+    if (ifNotDefinedSet) {
+      if (getEnv(ifNotDefinedSet[1]!) === undefined) {
+        setEnv(ifNotDefinedSet[2]!, ifNotDefinedSet[3]!);
+      }
+      pc += 1;
+      continue;
+    }
+    const findstrOrGoto =
+      /^"[^"]*findstr\.exe"\s+.*\|\|\s+goto\s+:?([A-Za-z0-9_]+)$/i.exec(
+        trimmed,
+      );
+    if (findstrOrGoto) {
+      const { mode, patterns } = extractFindstrSpecs(trimmed);
+      const matched =
+        vfs.currentJson !== undefined &&
+        simulateFindstr(mode, patterns, vfs.currentJson);
+      pc = matched ? pc + 1 : labels.get(findstrOrGoto[1]!.toLowerCase())!;
+      continue;
+    }
+    const forDirMatch =
+      /^for\s+\/d\s+%D\s+in\s+\("([^"]+)"\)\s+do\s+(.*)$/i.exec(trimmed);
+    if (forDirMatch) {
+      const body = forDirMatch[2]!;
+      const rootPrefix = `${options.wrapperDir.replace(/\\+$/, "")}\\..`;
+      const resolvedRoot = normalizeWinSimPath(rootPrefix);
+      for (const dirName of vfs.appDirs ?? []) {
+        const fullDir = `${resolvedRoot}\\${dirName}`;
+        const instantiated = body
+          .replace(/%~fD/g, fullDir)
+          .replace(/%~nxD/g, dirName);
+        if (/^if\s+not\s+defined\s+LINGER_CLI_DAEMON\s+/i.test(instantiated)) {
+          if (getEnv("LINGER_CLI_DAEMON") !== undefined) continue;
+          const rest = instantiated.replace(
+            /^if\s+not\s+defined\s+LINGER_CLI_DAEMON\s+/i,
+            "",
+          );
+          const existMatch = /^if\s+exist\s+"([^"]+)"\s+(.*)$/i.exec(rest);
+          if (!existMatch || !existsInVfs(existMatch[1]!)) continue;
+          const [findPart, setPart] = existMatch[2]!.split(" && ");
+          const { mode, patterns } = extractFindstrSpecs(findPart!);
+          if (
+            vfs.currentJson !== undefined &&
+            simulateFindstr(mode, patterns, vfs.currentJson)
+          ) {
+            const setSub = /^set\s+"([^"=]+)=(.*)"$/i.exec(setPart!.trim());
+            if (setSub) setEnv(setSub[1]!, setSub[2]!);
+          }
+        } else {
+          const existSet =
+            /^if\s+exist\s+"([^"]+)"\s+set\s+"([^"=]+)=(.*)"$/i.exec(
+              instantiated,
+            );
+          if (existSet && existsInVfs(existSet[1]!)) {
+            setEnv(existSet[2]!, existSet[3]!);
+          }
+        }
+      }
+      pc += 1;
+      continue;
+    }
+
+    expect(commandLine, "expected exactly one invocation command line").toBe(
       null,
     );
     delayedExpansionAtInvocation = delayedExpansion;
-    commandLine = expandCmdBatchLine(
-      rawLine,
-      options.env,
-      { ...options.args, wrapperDir: options.wrapperDir },
-      delayedExpansion,
-    );
+    commandLine = expanded;
+    break;
   }
   expect(commandLine).not.toBeNull();
   return {
@@ -1693,7 +1972,7 @@ const simulateCmdBatchWrapper = (
   };
 };
 
-it("emits pure-ASCII DisableDelayedExpansion %~dp0 wrappers via WriteCliCmdWrapper with zero orphaned NSIS functions (#2827, #3031)", () => {
+it("emits pure-ASCII DisableDelayedExpansion %~dp0 versioned-aware wrappers via WriteCliCmdWrapper with zero orphaned NSIS functions (#2827, #3031)", () => {
   expect(script.indexOf("Function WriteCliCmdWrapper")).toBeGreaterThanOrEqual(
     0,
   );
@@ -1719,7 +1998,11 @@ it("emits pure-ASCII DisableDelayedExpansion %~dp0 wrappers via WriteCliCmdWrapp
     wrapperFn,
     '"@echo off$\\r$\\n"',
     '"setlocal DisableDelayedExpansion$\\r$\\n"',
-    "'\"%~dp0..\\resources\\computer\\linger-computer-daemon.exe\" cli %*$\\r$\\n'",
+    "'set \"LINGER_ROOT=%~dp0..\"$\\r$\\n'",
+    "current.json",
+    "findstr.exe",
+    "app-*",
+    '"%LINGER_CLI_DAEMON%" cli %*',
   );
 
   // Every batch FileWrite in installer.nsi lives inside WriteCliCmdWrapper so
@@ -1730,7 +2013,7 @@ it("emits pure-ASCII DisableDelayedExpansion %~dp0 wrappers via WriteCliCmdWrapp
   const wrapperFileWrites = getActiveNsisLines(wrapperFn).filter((line) =>
     /^FileWrite\b/.test(line),
   );
-  expect(wrapperFileWrites.length).toBe(3);
+  expect(wrapperFileWrites.length).toBe(WINDOWS_CLI_CMD_WRAPPER_LINES.length);
   const nonWrapperFileWrites = allFileWrites.filter(
     (line) => !wrapperFileWrites.includes(line),
   );
@@ -1786,7 +2069,7 @@ it("emits pure-ASCII DisableDelayedExpansion %~dp0 wrappers via WriteCliCmdWrapp
   }
 });
 
-it("executes the real installer.nsi CLI wrapper caller block and emits encoding-independent DisableDelayedExpansion wrappers across adversarial paths (#2827, #3031)", () => {
+it("executes the real installer.nsi CLI wrapper caller block and emits encoding-independent DisableDelayedExpansion wrappers resolving versioned app-* and legacy flat layouts across adversarial paths (#2827, #3031)", () => {
   const functions = parseNsisFunctions(script);
   const wrapperFn = functions.get("WriteCliCmdWrapper");
   expect(wrapperFn).toBeDefined();
@@ -1940,24 +2223,96 @@ it("executes the real installer.nsi CLI wrapper caller block and emits encoding-
         expect(isPurePrintableAsciiCrlf(chunk)).toBe(true);
         const encoded = encodeCp936ChunkWithLimit(chunk);
         expect(encoded.truncated).toBe(false);
-        expect(encoded.encodedBytes).toBeLessThanOrEqual(128);
+        expect(encoded.encodedBytes).toBeLessThanOrEqual(
+          NSIS_FILEWRITE_MAX_BYTES,
+        );
       }
 
-      const sim = simulateCmdBatchWrapper(actualContent, {
+      // 1. Versioned layout: current.json selects app-0.2.9 even when app-0.2.10 exists.
+      const versionedSim = simulateCmdBatchWrapper(actualContent, {
         delayedExpansionInitiallyOn: true,
         wrapperDir: `${expectedBinDir}\\`,
         env,
         args,
+        vfs: {
+          currentJson: '{"schema":1,"version":"0.2.9","dir":"app-0.2.9"}\n',
+          appDirs: ["app-0.2.8", "app-0.2.9", "app-0.2.10"],
+        },
       });
-      expect(sim.delayedExpansionAtInvocation).toBe(false);
+      expect(versionedSim.delayedExpansionAtInvocation).toBe(false);
       expect(
-        sim.commandLine,
-        `${testCase.label} cmd.exe expansion (${wrapperPath})`,
+        versionedSim.commandLine,
+        `${testCase.label} versioned expansion (${wrapperPath})`,
+      ).toBe(
+        `"${testCase.instDir}\\app-0.2.9\\resources\\computer\\linger-computer-daemon.exe" cli --msg "!HIJACK_VAR!" --env "%TEMP%"`,
+      );
+
+      // 2. Legacy flat install (or post-rollback flat state without current.json):
+      //    falls back cleanly to flat resources\computer\linger-computer-daemon.exe.
+      const flatSim = simulateCmdBatchWrapper(actualContent, {
+        delayedExpansionInitiallyOn: true,
+        wrapperDir: `${expectedBinDir}\\`,
+        env,
+        args,
+        vfs: {
+          hasFlatDaemon: true,
+          appDirs: ["app-0.2.9"],
+        },
+      });
+      expect(flatSim.delayedExpansionAtInvocation).toBe(false);
+      expect(
+        flatSim.commandLine,
+        `${testCase.label} legacy flat fallback (${wrapperPath})`,
       ).toBe(
         `"${expectedBinDir}\\..\\resources\\computer\\linger-computer-daemon.exe" cli --msg "!HIJACK_VAR!" --env "%TEMP%"`,
       );
     }
   }
+
+  // Verify schema:10, traversal, and missing current.json fallback behavior.
+  const plainBin = "C:\\Users\\Alice\\LingerX\\bin\\";
+  expect(
+    simulateCmdBatchWrapper(EXPECTED_CLI_CMD_WRAPPER, {
+      delayedExpansionInitiallyOn: true,
+      wrapperDir: plainBin,
+      env,
+      args,
+      vfs: {
+        currentJson: '{"schema":10,"version":"0.2.8","dir":"app-0.2.8"}\n',
+        appDirs: ["app-0.2.8", "app-0.2.9"],
+      },
+    }).commandLine,
+  ).toBe(
+    '"C:\\Users\\Alice\\LingerX\\app-0.2.9\\resources\\computer\\linger-computer-daemon.exe" cli --msg "!HIJACK_VAR!" --env "%TEMP%"',
+  );
+  expect(
+    simulateCmdBatchWrapper(EXPECTED_CLI_CMD_WRAPPER, {
+      delayedExpansionInitiallyOn: true,
+      wrapperDir: plainBin,
+      env,
+      args,
+      vfs: {
+        currentJson: '{"schema":1,"version":"0.2.9","dir":"../evil"}\n',
+        appDirs: ["app-0.2.8", "app-0.2.9"],
+      },
+    }).commandLine,
+  ).toBe(
+    '"C:\\Users\\Alice\\LingerX\\app-0.2.9\\resources\\computer\\linger-computer-daemon.exe" cli --msg "!HIJACK_VAR!" --env "%TEMP%"',
+  );
+  expect(
+    simulateCmdBatchWrapper(EXPECTED_CLI_CMD_WRAPPER, {
+      delayedExpansionInitiallyOn: true,
+      wrapperDir: plainBin,
+      env,
+      args,
+      vfs: {
+        hasFlatDaemon: false,
+        appDirs: ["app-0.2.8", "app-0.2.9"],
+      },
+    }).commandLine,
+  ).toBe(
+    '"C:\\Users\\Alice\\LingerX\\app-0.2.9\\resources\\computer\\linger-computer-daemon.exe" cli --msg "!HIJACK_VAR!" --env "%TEMP%"',
+  );
 });
 
 it("cleans up partial CLI wrappers and sets the NSIS error flag on FileOpen or mid-stream FileWrite failures (#2827, #3031)", () => {
@@ -1974,7 +2329,9 @@ it("cleans up partial CLI wrappers and sets the NSIS error flag on FileOpen or m
     instDir,
   });
   expect(baseline.errorFlag).toBe(false);
-  expect(baseline.fileWriteCallCount).toBe(6);
+  expect(baseline.fileWriteCallCount).toBe(
+    WINDOWS_CLI_CMD_WRAPPER_LINES.length * 2,
+  );
   const writesPerWrapper = baseline.fileWriteCallCount / 2;
 
   // 1. Simulated FileOpen failure on linger.cmd: no partial linger.cmd, lingerx.cmd intact, errorFlag set.
@@ -2168,14 +2525,14 @@ describe("real Windows cmd.exe CLI wrapper execution (#3031)", () => {
     expect(lingerCmdContent).toBe(EXPECTED_CLI_CMD_WRAPPER);
     expect(lingerxCmdContent).toBe(EXPECTED_CLI_CMD_WRAPPER);
 
-    const installAt = (dirName: string) => {
+    const installAt = (
+      dirName: string,
+      opts: { readonly layout?: "versioned" | "flat" } = {},
+    ) => {
+      const layout = opts.layout ?? "versioned";
       const instDir = path.join(work, dirName);
       const binDir = path.join(instDir, "bin");
-      const daemonDir = path.join(instDir, "resources", "computer");
       mkdirSync(binDir, { recursive: true });
-      mkdirSync(daemonDir, { recursive: true });
-      const daemonExe = path.join(daemonDir, "linger-computer-daemon.exe");
-      stageFakeDaemonExe(daemonExe);
       writeFileSync(
         path.join(binDir, "linger.cmd"),
         lingerCmdContent ?? "",
@@ -2185,6 +2542,41 @@ describe("real Windows cmd.exe CLI wrapper execution (#3031)", () => {
         path.join(binDir, "lingerx.cmd"),
         lingerxCmdContent ?? "",
         "ascii",
+      );
+      if (layout === "flat") {
+        const daemonDir = path.join(instDir, "resources", "computer");
+        mkdirSync(daemonDir, { recursive: true });
+        const daemonExe = path.join(daemonDir, "linger-computer-daemon.exe");
+        stageFakeDaemonExe(daemonExe);
+        return { instDir, binDir, daemonExe };
+      }
+      // Versioned layout: seed active app-0.2.9 plus prior rollback app-0.2.8.
+      const prevDaemonDir = path.join(
+        instDir,
+        "app-0.2.8",
+        "resources",
+        "computer",
+      );
+      const activeDaemonDir = path.join(
+        instDir,
+        "app-0.2.9",
+        "resources",
+        "computer",
+      );
+      mkdirSync(prevDaemonDir, { recursive: true });
+      mkdirSync(activeDaemonDir, { recursive: true });
+      stageFakeDaemonExe(
+        path.join(prevDaemonDir, "linger-computer-daemon.exe"),
+      );
+      const daemonExe = path.join(
+        activeDaemonDir,
+        "linger-computer-daemon.exe",
+      );
+      stageFakeDaemonExe(daemonExe);
+      writeFileSync(
+        path.join(instDir, "current.json"),
+        '{"schema":1,"version":"0.2.9","dir":"app-0.2.9"}\n',
+        "utf8",
       );
       return { instDir, binDir, daemonExe };
     };
@@ -2557,6 +2949,39 @@ describe("real Windows cmd.exe CLI wrapper execution (#3031)", () => {
           );
           expect(probe.argv).toEqual(["--version", "--mode", label]);
         }
+      } finally {
+        ws.cleanup();
+      }
+    },
+  );
+
+  it.runIf(process.platform === "win32")(
+    "falls back to legacy flat daemon when current.json is absent and preserves safety across flat-to-versioned upgrades",
+    () => {
+      const ws = createProbeWorkspace();
+      try {
+        const flatInst = ws.installAt("dir_flat_!HIJACK_VAR!", {
+          layout: "flat",
+        });
+        const env = mergeWinEnv({
+          HIJACK_VAR: "PWNED",
+          LINGER_TEST_PROBE_OUT: ws.probeOut,
+          PATH: `${flatInst.binDir};${getCurrentPath()}`,
+          PATHEXT: ".COM;.EXE;.BAT;.CMD",
+        });
+
+        ws.clearProbe();
+        const res = ws.runCmdLine("linger --version --layout flat", {
+          env,
+          delayedExpansion: true,
+        });
+        expect(res.error).toBeUndefined();
+        expect(res.status, `flat stderr: ${res.stderr}`).toBe(0);
+        const probe = ws.readProbe();
+        expect(normalizeWinPath(probe.execPath)).toBe(
+          normalizeWinPath(flatInst.daemonExe),
+        );
+        expect(probe.argv).toEqual(["--version", "--layout", "flat"]);
       } finally {
         ws.cleanup();
       }

@@ -226,8 +226,17 @@ Function ${UN}CloseLinger
   StrCmp $3 "1" locked
   ClearErrors
   IfFileExists "$INSTDIR\LingerX.exe" 0 done
+!if "${UN}" == ""
+  ; Probe outer LingerX.exe non-destructively during install/upgrade so the
+  ; prior binary stays intact for rollback until the new payload is extracted.
+  FileOpen $3 "$INSTDIR\LingerX.exe" a
+  IfErrors locked
+  FileClose $3
+  Goto done
+!else
   Delete "$INSTDIR\LingerX.exe"
   IfErrors 0 done
+!endif
   locked:
   MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "LingerX is running. Quit it from its icon in the notification area, then select Retry." IDRETRY again
   Abort
@@ -309,8 +318,16 @@ Function ${UN}StopLinger
   Pop $3
   StrCmp $3 "1" wait_locked
   ClearErrors
+!if "${UN}" == ""
+  IfFileExists "$INSTDIR\LingerX.exe" 0 done
+  FileOpen $3 "$INSTDIR\LingerX.exe" a
+  IfErrors wait_locked
+  FileClose $3
+  Goto done
+!else
   Delete "$INSTDIR\LingerX.exe"
   IfErrors 0 done
+!endif
   wait_locked:
   IntOp $1 $1 + 1
 !if "${UN}" == ""
@@ -363,10 +380,14 @@ FunctionEnd
 ; open file handle. `setlocal DisableDelayedExpansion` prevents !VAR!
 ; expansion in both the resolved install path (%~dp0) and caller arguments
 ; (%*) under cmd.exe /v:on or parent batch scripts with EnableDelayedExpansion.
-; Resolving the daemon relative to %~dp0 avoids embedding ANSI-encoded $INSTDIR
-; bytes (which break under UTF-8 chcp 65001 on CJK/non-ASCII install paths),
-; avoids %VAR% expansion on literal "%" characters, and avoids NSIS_MAX_STRLEN
-; path truncation. Sets the NSIS error flag if any FileWrite fails.
+; Resolving `current.json` -> `app-<version>\resources\computer\linger-computer-daemon.exe`
+; (matching only real `app-*` subdirectories on disk via `%~dp0`, with safe
+; fallback to legacy flat `..\resources\computer\linger-computer-daemon.exe`)
+; avoids embedding ANSI-encoded $INSTDIR bytes (which break under UTF-8 chcp
+; 65001 on CJK/non-ASCII install paths), avoids %VAR% expansion on literal "%"
+; characters, avoids CWD hijacking via %SystemRoot%\System32\findstr.exe, and
+; avoids NSIS_MAX_STRLEN path truncation. Sets the NSIS error flag if any
+; FileWrite fails.
 ; Usage:
 ;   Push $0  ; open file handle
 ;   Call WriteCliCmdWrapper
@@ -377,7 +398,39 @@ Function WriteCliCmdWrapper
   IfErrors write_error
   FileWrite $0 "setlocal DisableDelayedExpansion$\r$\n"
   IfErrors write_error
-  FileWrite $0 '"%~dp0..\resources\computer\linger-computer-daemon.exe" cli %*$\r$\n'
+  FileWrite $0 'set "LINGER_ROOT=%~dp0.."$\r$\n'
+  IfErrors write_error
+  FileWrite $0 'set "LINGER_CLI_DAEMON="$\r$\n'
+  IfErrors write_error
+  FileWrite $0 'if not exist "%LINGER_ROOT%\current.json" goto :linger_flat_or_scan$\r$\n'
+  IfErrors write_error
+  FileWrite $0 'if not defined SystemRoot goto :linger_scan_fallback$\r$\n'
+  IfErrors write_error
+  FileWrite $0 '"%SystemRoot%\System32\findstr.exe" /r /c:"\"schema\"[ ]*:[ ]*1[,} ]" /c:"\"schema\"[ ]*:[ ]*1$$" <"%LINGER_ROOT%\current.json" >nul 2>nul || goto :linger_scan_fallback$\r$\n'
+  IfErrors write_error
+  FileWrite $0 'for /d %%D in ("%LINGER_ROOT%\app-*") do if not defined LINGER_CLI_DAEMON if exist "%%~fD\resources\computer\linger-computer-daemon.exe" "%SystemRoot%\System32\findstr.exe" /l /c:"\"dir\":\"%%~nxD\"" /c:"\"dir\": \"%%~nxD\"" <"%LINGER_ROOT%\current.json" >nul 2>nul && set "LINGER_CLI_DAEMON=%%~fD\resources\computer\linger-computer-daemon.exe"$\r$\n'
+  IfErrors write_error
+  FileWrite $0 "if defined LINGER_CLI_DAEMON goto :linger_run$\r$\n"
+  IfErrors write_error
+  FileWrite $0 ":linger_scan_fallback$\r$\n"
+  IfErrors write_error
+  FileWrite $0 'for /d %%D in ("%LINGER_ROOT%\app-*") do if exist "%%~fD\resources\computer\linger-computer-daemon.exe" set "LINGER_CLI_DAEMON=%%~fD\resources\computer\linger-computer-daemon.exe"$\r$\n'
+  IfErrors write_error
+  FileWrite $0 "if defined LINGER_CLI_DAEMON goto :linger_run$\r$\n"
+  IfErrors write_error
+  FileWrite $0 ":linger_flat_or_scan$\r$\n"
+  IfErrors write_error
+  FileWrite $0 'if exist "%LINGER_ROOT%\resources\computer\linger-computer-daemon.exe" set "LINGER_CLI_DAEMON=%LINGER_ROOT%\resources\computer\linger-computer-daemon.exe"$\r$\n'
+  IfErrors write_error
+  FileWrite $0 "if defined LINGER_CLI_DAEMON goto :linger_run$\r$\n"
+  IfErrors write_error
+  FileWrite $0 'for /d %%D in ("%LINGER_ROOT%\app-*") do if exist "%%~fD\resources\computer\linger-computer-daemon.exe" set "LINGER_CLI_DAEMON=%%~fD\resources\computer\linger-computer-daemon.exe"$\r$\n'
+  IfErrors write_error
+  FileWrite $0 'if not defined LINGER_CLI_DAEMON set "LINGER_CLI_DAEMON=%LINGER_ROOT%\resources\computer\linger-computer-daemon.exe"$\r$\n'
+  IfErrors write_error
+  FileWrite $0 ":linger_run$\r$\n"
+  IfErrors write_error
+  FileWrite $0 '"%LINGER_CLI_DAEMON%" cli %*$\r$\n'
   IfErrors write_error
   Pop $0
   ClearErrors
@@ -393,8 +446,13 @@ Section "LingerX"
   Call StopEarlierLinger
   Call CloseLinger
   ; Install into a versioned app-<version> folder so open handles inside older
-  ; versions or legacy flat directories never block upgrades.
+  ; versions or legacy flat directories never block upgrades and any prior
+  ; installation remains intact if payload extraction fails.
+  StrCpy $R3 "0"
+  IfFileExists "${VERSION_DIR}\LingerX.exe" 0 remove_stale_version_dir
+  StrCpy $R3 "1"
   StrCpy $Replacing 1
+  remove_stale_version_dir:
   RMDir /r "${VERSION_DIR}"
   ; Extract the bundled Node.js runtime (with native libzstd) to its final
   ; destination inside app-${VERSION}, then stream-extract the pre-compressed
@@ -421,15 +479,49 @@ Section "LingerX"
   SetErrorLevel 1
   Abort
   payload_extracted:
-  ; Place the outer thin launcher and point current.json at app-${VERSION}.
+  ; Preserve any existing outer LingerX.exe before placing the thin launcher
+  ; and pointing current.json at app-${VERSION}. Restore previous outer files
+  ; on failure so rollback stays intact. Legacy flat runtime files are NEVER
+  ; deleted by setup before app-${VERSION}\LingerX.exe verifies healthy
+  ; startup; post-boot GC sweeps only explicitly allowlisted files afterward.
+  StrCpy $Replacing 1
   SetOutPath "$INSTDIR"
+  StrCpy $R1 "0"
+  IfFileExists "$INSTDIR\LingerX.exe" 0 copy_thin_launcher
+  ClearErrors
+  Delete "$INSTDIR\.LingerX-legacy-exe-nsis.exe"
+  ClearErrors
+  Rename "$INSTDIR\LingerX.exe" "$INSTDIR\.LingerX-legacy-exe-nsis.exe"
+  IfErrors launcher_displace_failed
+  StrCpy $R1 "1"
+  Goto copy_thin_launcher
+  launcher_displace_failed:
+  StrCmp $R3 "1" +2
+  StrCpy $Replacing 0
+  Abort "Failed to preserve previous LingerX executable."
+  copy_thin_launcher:
   ClearErrors
   CopyFiles /SILENT /FILESONLY "${VERSION_DIR}\resources\launcher\LingerX.exe" "$INSTDIR\LingerX.exe"
   IfErrors launcher_copy_failed
   IfFileExists "$INSTDIR\LingerX.exe" launcher_copy_ok
   launcher_copy_failed:
+  StrCmp $R1 "1" 0 launcher_copy_abort
+  ClearErrors
+  Rename "$INSTDIR\.LingerX-legacy-exe-nsis.exe" "$INSTDIR\LingerX.exe"
+  launcher_copy_abort:
+  StrCmp $R3 "1" +2
+  StrCpy $Replacing 0
   Abort "Failed to install LingerX launcher."
   launcher_copy_ok:
+  StrCpy $R2 "0"
+  IfFileExists "${CURRENT_POINTER}" 0 write_current_pointer
+  ClearErrors
+  Delete "$INSTDIR\.current.json.bak"
+  ClearErrors
+  Rename "${CURRENT_POINTER}" "$INSTDIR\.current.json.bak"
+  IfErrors write_current_pointer
+  StrCpy $R2 "1"
+  write_current_pointer:
   ClearErrors
   FileOpen $0 "${CURRENT_POINTER}" w
   IfErrors pointer_write_failed
@@ -438,38 +530,38 @@ Section "LingerX"
   IfErrors pointer_write_failed
   IfFileExists "${CURRENT_POINTER}" pointer_write_ok
   pointer_write_failed:
+  Delete "${CURRENT_POINTER}"
+  StrCmp $R2 "1" 0 pointer_restore_launcher
+  ClearErrors
+  Rename "$INSTDIR\.current.json.bak" "${CURRENT_POINTER}"
+  pointer_restore_launcher:
+  StrCmp $R1 "1" 0 pointer_write_abort
+  Delete "$INSTDIR\LingerX.exe"
+  ClearErrors
+  Rename "$INSTDIR\.LingerX-legacy-exe-nsis.exe" "$INSTDIR\LingerX.exe"
+  pointer_write_abort:
+  StrCmp $R3 "1" +2
+  StrCpy $Replacing 0
   Abort "Failed to write LingerX version pointer."
   pointer_write_ok:
-  ; Best-effort sweep of legacy flat runtime leftovers (including pre-versioned
-  ; resources\app payloads) now that outer LingerX.exe and current.json are
-  ; verified; locked files stay for idle startup GC without aborting install.
-  ; Keep in sync with IsLegacyFlatRootCleanupCandidate /
-  ; LegacyFlatResourceSubdirs.
-  RMDir /r "$INSTDIR\resources\app"
-  RMDir /r "$INSTDIR\locales"
-  RMDir /r "$INSTDIR\swiftshader"
-  RMDir /r "$INSTDIR\resources\cli"
-  RMDir /r "$INSTDIR\resources\computer"
-  RMDir /r "$INSTDIR\resources\runtime"
-  RMDir /r "$INSTDIR\resources\launcher"
-  Delete "$INSTDIR\resources\linger.ico"
-  Delete "$INSTDIR\*.dll"
-  Delete "$INSTDIR\*.pak"
-  Delete "$INSTDIR\*.bin"
-  Delete "$INSTDIR\*.dat"
-  Delete "$INSTDIR\vk_swiftshader_icd.json"
-  Delete "$INSTDIR\LICENSE"
-  Delete "$INSTDIR\LICENSES.chromium.html"
-  Delete "$INSTDIR\version"
+  StrCmp $R2 "1" 0 pointer_backup_done
+  Delete "$INSTDIR\.current.json.bak"
+  pointer_backup_done:
   ClearErrors
-  ; Preserve root compatibility markers for legacy uninstallers and --quit probing.
+  ; Preserve root compatibility markers for legacy uninstallers and --quit
+  ; probing without overwriting an existing flat installer.js before post-boot
+  ; startup verification completes.
   CreateDirectory "$INSTDIR\resources"
+  IfFileExists "${STOP_MARKER}" stop_marker_done
   FileOpen $0 "${STOP_MARKER}" w
   FileClose $0
+  stop_marker_done:
+  IfFileExists "${INSTALLER_SCRIPT}" compat_stub_done
   CreateDirectory "$INSTDIR\resources\app\dist\installer"
   FileOpen $0 "${INSTALLER_SCRIPT}" w
   FileWrite $0 '// Forwarded by LingerX thin launcher to active app-<version>.$\n'
   FileClose $0
+  compat_stub_done:
   ClearErrors
   WriteUninstaller "$INSTDIR\Uninstall LingerX.exe"
   ; The app writes its notification id into this shortcut (index.ts).

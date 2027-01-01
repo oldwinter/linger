@@ -1,7 +1,10 @@
 package main
 
 import (
+	"errors"
+	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"testing"
@@ -323,4 +326,111 @@ func TestBuildLaunchPlanFallsBackToHighestSemverWhenPointerMissing(t *testing.T)
 	if plan.program != wantExe {
 		t.Fatalf("fallback program = %q, want %q", plan.program, wantExe)
 	}
+}
+
+func TestRunLauncherFallsBackToPriorHealthyVersionOrDisplacedFlatExeOnLaunchFailure(t *testing.T) {
+	t.Run("falls back to preserved prior app-* when primary version fails to launch", func(t *testing.T) {
+		installDir, launcherExe := setupFakeVersionedInstall(t, []string{"0.2.8", "0.2.9"}, "0.2.9")
+		environ, getenv := makeMapEnv(map[string]string{})
+		primaryExe := filepath.Join(installDir, "app-0.2.9", "LingerX.exe")
+		priorExe := filepath.Join(installDir, "app-0.2.8", "LingerX.exe")
+
+		var attempted []string
+		err := runLauncherWithExec(
+			launcherExe,
+			[]string{"--background"},
+			environ,
+			getenv,
+			readPointerNoReparse,
+			validateVersionedTargetNoReparse,
+			isRegularFileNoReparse,
+			isDirectoryNoReparse,
+			func(plan launchPlan, _ io.Reader, _, _ io.Writer) error {
+				attempted = append(attempted, plan.program)
+				if plan.program == primaryExe {
+					return errors.New("bad executable format")
+				}
+				return nil
+			},
+			nil,
+			io.Discard,
+			io.Discard,
+		)
+		if err != nil {
+			t.Fatalf("expected fallback to prior healthy version, got error: %v", err)
+		}
+		if !slices.Equal(attempted, []string{primaryExe, priorExe}) {
+			t.Fatalf("attempted = %v, want [%s, %s]", attempted, primaryExe, priorExe)
+		}
+	})
+
+	t.Run("first-hop falls back to displaced flat LingerX.exe when new version fails to launch", func(t *testing.T) {
+		installDir, launcherExe := setupFakeVersionedInstall(t, []string{"0.2.9"}, "0.2.9")
+		displacedFlat := filepath.Join(installDir, ".LingerX-legacy-exe-1700000000123")
+		if err := os.WriteFile(displacedFlat, []byte("MZ-flat-0.2.8"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		environ, getenv := makeMapEnv(map[string]string{})
+		primaryExe := filepath.Join(installDir, "app-0.2.9", "LingerX.exe")
+
+		var attempted []string
+		err := runLauncherWithExec(
+			launcherExe,
+			nil,
+			environ,
+			getenv,
+			readPointerNoReparse,
+			validateVersionedTargetNoReparse,
+			isRegularFileNoReparse,
+			isDirectoryNoReparse,
+			func(plan launchPlan, _ io.Reader, _, _ io.Writer) error {
+				attempted = append(attempted, plan.program)
+				if plan.program == primaryExe {
+					return errors.New("failed to start new version")
+				}
+				return nil
+			},
+			nil,
+			io.Discard,
+			io.Discard,
+		)
+		if err != nil {
+			t.Fatalf("expected fallback to displaced flat exe, got error: %v", err)
+		}
+		if !slices.Equal(attempted, []string{primaryExe, displacedFlat}) {
+			t.Fatalf("attempted = %v, want [%s, %s]", attempted, primaryExe, displacedFlat)
+		}
+	})
+
+	t.Run("does not fall back on non-zero exit code from a started sync --quit target", func(t *testing.T) {
+		installDir, launcherExe := setupFakeVersionedInstall(t, []string{"0.2.8", "0.2.9"}, "0.2.9")
+		environ, getenv := makeMapEnv(map[string]string{})
+		primaryExe := filepath.Join(installDir, "app-0.2.9", "LingerX.exe")
+
+		var attempted []string
+		syncExitErr := &exec.ExitError{}
+		err := runLauncherWithExec(
+			launcherExe,
+			[]string{"--quit"},
+			environ,
+			getenv,
+			readPointerNoReparse,
+			validateVersionedTargetNoReparse,
+			isRegularFileNoReparse,
+			isDirectoryNoReparse,
+			func(plan launchPlan, _ io.Reader, _, _ io.Writer) error {
+				attempted = append(attempted, plan.program)
+				return syncExitErr
+			},
+			nil,
+			io.Discard,
+			io.Discard,
+		)
+		if !errors.Is(err, syncExitErr) {
+			t.Fatalf("expected sync ExitError propagated, got %v", err)
+		}
+		if !slices.Equal(attempted, []string{primaryExe}) {
+			t.Fatalf("must not fall back after started sync command exits non-zero; attempted=%v", attempted)
+		}
+	})
 }
