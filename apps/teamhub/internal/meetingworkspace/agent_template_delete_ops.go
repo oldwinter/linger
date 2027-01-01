@@ -536,8 +536,19 @@ func (s *Service) putSeriesDefaultTx(
 	ctx context.Context,
 	q *store.Queries,
 	inTx bool,
-	tenantID, ownerActorID, seriesID, templateID, lengthMode string,
+	tenantID, ownerActorID, seriesID, templateID, lengthMode, folderID string,
 ) (SeriesTemplateDefault, error) {
+	if folderID != "" {
+		if _, err := q.VerifyOwnerDocumentFolder(ctx, store.VerifyOwnerDocumentFolderParams{
+			FolderID:     folderID,
+			TenantID:     tenantID,
+			OwnerActorID: ownerActorID,
+		}); errors.Is(err, pgx.ErrNoRows) {
+			return SeriesTemplateDefault{}, ErrNotFound
+		} else if err != nil {
+			return SeriesTemplateDefault{}, fmt.Errorf("verify series default folder: %w", err)
+		}
+	}
 	if inTx {
 		if err := lockCustomTemplateForShareTx(ctx, q, tenantID, ownerActorID, templateID); err != nil {
 			return SeriesTemplateDefault{}, err
@@ -564,6 +575,7 @@ func (s *Service) putSeriesDefaultTx(
 		CalendarSeriesID: seriesID,
 		TemplateID:       tpl.ID,
 		LengthMode:       mode,
+		DefaultFolderID:  optionalText(folderID),
 	})
 	if err != nil {
 		return SeriesTemplateDefault{}, fmt.Errorf("upsert series default: %w", err)
@@ -572,6 +584,7 @@ func (s *Service) putSeriesDefaultTx(
 		CalendarSeriesID: row.CalendarSeriesID,
 		TemplateID:       row.TemplateID,
 		LengthMode:       LengthMode(row.LengthMode),
+		DefaultFolderID:  row.DefaultFolderID.String,
 		UpdatedAt:        row.UpdatedAt.Time.UTC(),
 	}, nil
 }

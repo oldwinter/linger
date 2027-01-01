@@ -11489,6 +11489,45 @@ func (e McpToolsBaselineApprovalConfirmationViewStatus) Valid() bool {
 	}
 }
 
+// Defines values for MeetingPreBriefGenerationMode.
+const (
+	MeetingPreBriefGenerationModeDeterministic MeetingPreBriefGenerationMode = "deterministic"
+	MeetingPreBriefGenerationModeLocalLlm      MeetingPreBriefGenerationMode = "local_llm"
+	MeetingPreBriefGenerationModeRuntimeLlm    MeetingPreBriefGenerationMode = "runtime_llm"
+)
+
+// Valid indicates whether the value is a known member of the MeetingPreBriefGenerationMode enum.
+func (e MeetingPreBriefGenerationMode) Valid() bool {
+	switch e {
+	case MeetingPreBriefGenerationModeDeterministic:
+		return true
+	case MeetingPreBriefGenerationModeLocalLlm:
+		return true
+	case MeetingPreBriefGenerationModeRuntimeLlm:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for MeetingPreBriefTriggerKind.
+const (
+	MeetingPreBriefTriggerKindOnDemand  MeetingPreBriefTriggerKind = "on_demand"
+	MeetingPreBriefTriggerKindScheduled MeetingPreBriefTriggerKind = "scheduled"
+)
+
+// Valid indicates whether the value is a known member of the MeetingPreBriefTriggerKind enum.
+func (e MeetingPreBriefTriggerKind) Valid() bool {
+	switch e {
+	case MeetingPreBriefTriggerKindOnDemand:
+		return true
+	case MeetingPreBriefTriggerKindScheduled:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for MeetingShareFormat.
 const (
 	MeetingShareFormatJson     MeetingShareFormat = "json"
@@ -26557,6 +26596,25 @@ type GenerateLivePanelRequest struct {
 // GenerateLivePanelRequestTemplateKind defines model for GenerateLivePanelRequest.TemplateKind.
 type GenerateLivePanelRequestTemplateKind string
 
+// GenerateMeetingPreBriefRequest defines model for GenerateMeetingPreBriefRequest.
+type GenerateMeetingPreBriefRequest struct {
+	Attendees        *[]string `json:"attendees,omitempty"`
+	CalendarSeriesId string    `json:"calendar_series_id"`
+	ForceRegenerate  *bool     `json:"force_regenerate,omitempty"`
+	IdempotencyKey   *string   `json:"idempotency_key,omitempty"`
+	LocalOnly        *bool     `json:"local_only,omitempty"`
+	MaxPriorMeetings *int      `json:"max_prior_meetings,omitempty"`
+	MeetingTitle     *string   `json:"meeting_title,omitempty"`
+	OutputLanguage   *string   `json:"output_language,omitempty"`
+
+	// ScheduledFor UTC timestamp in RFC 3339 format with an explicit offset.
+	ScheduledFor *Timestamp `json:"scheduled_for,omitempty"`
+
+	// TargetMeetingId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	TargetMeetingId *Id                         `json:"target_meeting_id,omitempty"`
+	TriggerKind     *MeetingPreBriefTriggerKind `json:"trigger_kind,omitempty"`
+}
+
 // GenerationLanguageRequest defines model for GenerationLanguageRequest.
 type GenerationLanguageRequest struct {
 	Language GenerationLanguageRequestLanguage `json:"language"`
@@ -32834,6 +32892,67 @@ type MeetingOriginalTranscriptSegment struct {
 	Text          string  `json:"text"`
 }
 
+// MeetingPreBriefActionItem defines model for MeetingPreBriefActionItem.
+type MeetingPreBriefActionItem struct {
+	Content string  `json:"content"`
+	DueText *string `json:"due_text,omitempty"`
+	Id      *string `json:"id,omitempty"`
+	Source  string  `json:"source"`
+
+	// SourceMeetingId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	SourceMeetingId *Id `json:"source_meeting_id,omitempty"`
+}
+
+// MeetingPreBriefAttendeeContext defines model for MeetingPreBriefAttendeeContext.
+type MeetingPreBriefAttendeeContext struct {
+	DisplayName string `json:"display_name"`
+
+	// DocumentId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	DocumentId Id     `json:"document_id"`
+	Excerpt    string `json:"excerpt"`
+	PageKey    string `json:"page_key"`
+}
+
+// MeetingPreBriefGenerationMode defines model for MeetingPreBriefGenerationMode.
+type MeetingPreBriefGenerationMode string
+
+// MeetingPreBriefResult defines model for MeetingPreBriefResult.
+type MeetingPreBriefResult struct {
+	AttendeeContext  []MeetingPreBriefAttendeeContext `json:"attendee_context"`
+	BriefMarkdown    string                           `json:"brief_markdown"`
+	CalendarSeriesId string                           `json:"calendar_series_id"`
+
+	// CreatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	CreatedAt       Timestamp                     `json:"created_at"`
+	GenerationMode  MeetingPreBriefGenerationMode `json:"generation_mode"`
+	Headline        string                        `json:"headline"`
+	Id              string                        `json:"id"`
+	ModelName       *string                       `json:"model_name,omitempty"`
+	OfflineEnforced bool                          `json:"offline_enforced"`
+	OpenActionItems []MeetingPreBriefActionItem   `json:"open_action_items"`
+
+	// ScheduledFor UTC timestamp in RFC 3339 format with an explicit offset.
+	ScheduledFor     *Timestamp               `json:"scheduled_for,omitempty"`
+	Sections         []MeetingPreBriefSection `json:"sections"`
+	SkipReason       *string                  `json:"skip_reason,omitempty"`
+	Skipped          bool                     `json:"skipped"`
+	SourceMeetingIds []Id                     `json:"source_meeting_ids"`
+	SuggestedAgenda  []string                 `json:"suggested_agenda"`
+
+	// TargetMeetingId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	TargetMeetingId *Id                        `json:"target_meeting_id,omitempty"`
+	TriggerKind     MeetingPreBriefTriggerKind `json:"trigger_kind"`
+}
+
+// MeetingPreBriefSection defines model for MeetingPreBriefSection.
+type MeetingPreBriefSection struct {
+	Bullets []string `json:"bullets"`
+	Heading string   `json:"heading"`
+}
+
+// MeetingPreBriefTriggerKind defines model for MeetingPreBriefTriggerKind.
+type MeetingPreBriefTriggerKind string
+
 // MeetingSelfSpeakerProfile defines model for MeetingSelfSpeakerProfile.
 type MeetingSelfSpeakerProfile struct {
 	DefaultSpeakerId *string `json:"default_speaker_id,omitempty"`
@@ -32841,9 +32960,74 @@ type MeetingSelfSpeakerProfile struct {
 	WikiContactId    *string `json:"wiki_contact_id,omitempty"`
 }
 
+// MeetingSeriesHistoryItem defines model for MeetingSeriesHistoryItem.
+type MeetingSeriesHistoryItem struct {
+	// AudioDeletedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	AudioDeletedAt        *Timestamp `json:"audio_deleted_at,omitempty"`
+	AudioDeletionAttempts int        `json:"audio_deletion_attempts"`
+
+	// AudioDeletionFailedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	AudioDeletionFailedAt  *Timestamp `json:"audio_deletion_failed_at,omitempty"`
+	AudioDeletionLastError *string    `json:"audio_deletion_last_error,omitempty"`
+	CalendarSeriesId       string     `json:"calendar_series_id"`
+	CaptureSegmentCount    int        `json:"capture_segment_count"`
+
+	// CreatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	CreatedAt        Timestamp `json:"created_at"`
+	DurationMs       int64     `json:"duration_ms"`
+	HasAudioRetained bool      `json:"has_audio_retained"`
+
+	// LastRetranscribedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	LastRetranscribedAt *Timestamp `json:"last_retranscribed_at,omitempty"`
+
+	// MeetingId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	MeetingId         Id  `json:"meeting_id"`
+	RetranscribeCount int `json:"retranscribe_count"`
+
+	// RoomId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	RoomId           Id      `json:"room_id"`
+	RoomName         string  `json:"room_name"`
+	Status           string  `json:"status"`
+	SummaryAvailable bool    `json:"summary_available"`
+	SummaryExcerpt   *string `json:"summary_excerpt,omitempty"`
+	Title            string  `json:"title"`
+
+	// UpdatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	UpdatedAt Timestamp `json:"updated_at"`
+}
+
+// MeetingSeriesHistoryResponse defines model for MeetingSeriesHistoryResponse.
+type MeetingSeriesHistoryResponse struct {
+	CalendarSeriesId string                        `json:"calendar_series_id"`
+	Items            []MeetingSeriesHistoryItem    `json:"items"`
+	NextCursor       *string                       `json:"next_cursor,omitempty"`
+	SeriesDefaults   *MeetingSeriesTemplateDefault `json:"series_defaults,omitempty"`
+}
+
+// MeetingSeriesLinkResult defines model for MeetingSeriesLinkResult.
+type MeetingSeriesLinkResult struct {
+	CalendarSeriesId string `json:"calendar_series_id"`
+
+	// MeetingId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	MeetingId Id `json:"meeting_id"`
+
+	// SeriesDefaultFolderId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	SeriesDefaultFolderId *Id `json:"series_default_folder_id,omitempty"`
+
+	// SeriesDefaultLengthMode Output detail density for generated meeting summaries and quick notes.
+	SeriesDefaultLengthMode *MeetingSummaryLengthMode `json:"series_default_length_mode,omitempty"`
+	SeriesDefaultTemplateId *string                   `json:"series_default_template_id,omitempty"`
+
+	// UpdatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	UpdatedAt Timestamp `json:"updated_at"`
+}
+
 // MeetingSeriesTemplateDefault defines model for MeetingSeriesTemplateDefault.
 type MeetingSeriesTemplateDefault struct {
 	CalendarSeriesId string `json:"calendar_series_id"`
+
+	// DefaultFolderId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	DefaultFolderId *Id `json:"default_folder_id,omitempty"`
 
 	// LengthMode Output detail density for generated meeting summaries and quick notes.
 	LengthMode MeetingSummaryLengthMode `json:"length_mode"`
@@ -33027,7 +33211,10 @@ type MeetingTranscriptWorkspace struct {
 type MeetingWorkspacePreferences struct {
 	AllowedTemplateVariables []string                    `json:"allowed_template_variables"`
 	AutoFormatPreference     MeetingAutoFormatPreference `json:"auto_format_preference"`
-	AutoSummarizeMeetings    bool                        `json:"auto_summarize_meetings"`
+
+	// AutoPrepareMeetingBriefs Whether scheduled pre-meeting brief preparation is enabled (defaults to true).
+	AutoPrepareMeetingBriefs *bool `json:"auto_prepare_meeting_briefs,omitempty"`
+	AutoSummarizeMeetings    bool  `json:"auto_summarize_meetings"`
 
 	// DefaultLengthMode Output detail density for generated meeting summaries and quick notes.
 	DefaultLengthMode  MeetingSummaryLengthMode   `json:"default_length_mode"`
@@ -36493,6 +36680,9 @@ type PublishTeamBotRequest struct {
 
 // PutMeetingSeriesTemplateDefaultRequest defines model for PutMeetingSeriesTemplateDefaultRequest.
 type PutMeetingSeriesTemplateDefaultRequest struct {
+	// DefaultFolderId Optional owner Library folder ID inherited by meetings in this recurring series.
+	DefaultFolderId *string `json:"default_folder_id,omitempty"`
+
 	// LengthMode Output detail density for generated meeting summaries and quick notes.
 	LengthMode *MeetingSummaryLengthMode `json:"length_mode,omitempty"`
 	TemplateId string                    `json:"template_id"`
@@ -38593,6 +38783,12 @@ type SetExternalConnectionDefaultWritePolicyRequest struct {
 
 	// DefaultWritePolicy Controls whether non-destructive workspace writes on this delegated connection ask on a card, run automatically, or always prompt.
 	DefaultWritePolicy ExternalConnectionWritePolicy `json:"default_write_policy"`
+}
+
+// SetMeetingSeriesRequest defines model for SetMeetingSeriesRequest.
+type SetMeetingSeriesRequest struct {
+	// CalendarSeriesId Recurring calendar series identifier to associate with this meeting; null or empty string clears the association.
+	CalendarSeriesId *string `json:"calendar_series_id,omitempty"`
 }
 
 // SetMeetingSummaryTemplateFavoriteRequest defines model for SetMeetingSummaryTemplateFavoriteRequest.
@@ -40998,8 +41194,11 @@ type UpdateMeetingSummaryTemplateRequest struct {
 
 // UpdateMeetingWorkspacePreferencesRequest defines model for UpdateMeetingWorkspacePreferencesRequest.
 type UpdateMeetingWorkspacePreferencesRequest struct {
-	AutoFormatPreference  *MeetingAutoFormatPreference `json:"auto_format_preference,omitempty"`
-	AutoSummarizeMeetings *bool                        `json:"auto_summarize_meetings,omitempty"`
+	AutoFormatPreference *MeetingAutoFormatPreference `json:"auto_format_preference,omitempty"`
+
+	// AutoPrepareMeetingBriefs Toggle scheduled automatic pre-meeting brief generation (defaults to true).
+	AutoPrepareMeetingBriefs *bool `json:"auto_prepare_meeting_briefs,omitempty"`
+	AutoSummarizeMeetings    *bool `json:"auto_summarize_meetings,omitempty"`
 
 	// DefaultLengthMode Output detail density for generated meeting summaries and quick notes.
 	DefaultLengthMode  *MeetingSummaryLengthMode  `json:"default_length_mode,omitempty"`
@@ -44460,6 +44659,17 @@ type DeleteMySharedDocumentFolderParams struct {
 // DeleteMySharedDocumentFolderParamsMode defines parameters for DeleteMySharedDocumentFolder.
 type DeleteMySharedDocumentFolderParamsMode string
 
+// GenerateMeetingPreBriefParams defines parameters for GenerateMeetingPreBrief.
+type GenerateMeetingPreBriefParams struct {
+	IdempotencyKey *string `json:"Idempotency-Key,omitempty"`
+}
+
+// GetMeetingSeriesHistoryParams defines parameters for GetMeetingSeriesHistory.
+type GetMeetingSeriesHistoryParams struct {
+	Cursor *string `form:"cursor,omitempty" json:"cursor,omitempty"`
+	Limit  *int    `form:"limit,omitempty" json:"limit,omitempty"`
+}
+
 // ListPersonalMemoryEntriesParams defines parameters for ListPersonalMemoryEntries.
 type ListPersonalMemoryEntriesParams struct {
 	Cursor *Cursor          `form:"cursor,omitempty" json:"cursor,omitempty"`
@@ -45737,6 +45947,12 @@ type UpdateMySharedDocumentFolderJSONRequestBody = DocumentPlacementUpdateReques
 
 // MoveMySharedDocumentJSONRequestBody defines body for MoveMySharedDocument for application/json ContentType.
 type MoveMySharedDocumentJSONRequestBody = SharedDocumentMoveRequest
+
+// GenerateMeetingPreBriefJSONRequestBody defines body for GenerateMeetingPreBrief for application/json ContentType.
+type GenerateMeetingPreBriefJSONRequestBody = GenerateMeetingPreBriefRequest
+
+// SetMeetingSeriesJSONRequestBody defines body for SetMeetingSeries for application/json ContentType.
+type SetMeetingSeriesJSONRequestBody = SetMeetingSeriesRequest
 
 // ForgetTenantMemoryJSONRequestBody defines body for ForgetTenantMemory for application/json ContentType.
 type ForgetTenantMemoryJSONRequestBody = ForgetMemoryRequest

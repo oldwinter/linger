@@ -17,13 +17,15 @@ import (
 // template metadata, and current memo-fusion status ready to bind on Memory
 // enqueue and confirm in PostgreSQL only after Memory returns pending.
 type PreparedWebSummaryRegenerate struct {
-	Template           Template
-	TemplateID         string
-	LengthMode         LengthMode
-	ExplicitTemplateID string
-	ExplicitLengthMode string
-	CalendarSeriesID   string
-	MemoFused          bool
+	Template                Template
+	TemplateID              string
+	LengthMode              LengthMode
+	ExplicitTemplateID      string
+	ExplicitLengthMode      string
+	CalendarSeriesID        string
+	CaptureSeriesVersion    int64
+	HasCaptureSeriesVersion bool
+	MemoFused               bool
 }
 
 // PrepareWebSummaryRegenerateOptions validates capture authorization, finalized
@@ -33,7 +35,8 @@ type PreparedWebSummaryRegenerate struct {
 func (s *Service) PrepareWebSummaryRegenerateOptions(
 	ctx context.Context, tenantID, ownerActorID, captureID, templateID, lengthMode, calendarSeriesID string,
 ) (PreparedWebSummaryRegenerate, error) {
-	if err := s.authorizeRegenerateCapture(ctx, tenantID, ownerActorID, captureID); err != nil {
+	capture, err := s.authorizeRegenerateCapture(ctx, tenantID, ownerActorID, captureID)
+	if err != nil {
 		return PreparedWebSummaryRegenerate{}, err
 	}
 	prefs, err := s.readPreferencesTx(ctx, s.queries, tenantID, ownerActorID)
@@ -102,13 +105,15 @@ func (s *Service) PrepareWebSummaryRegenerateOptions(
 		canonicalExplicitTemplate = tpl.ID
 	}
 	return PreparedWebSummaryRegenerate{
-		Template:           tpl,
-		TemplateID:         tpl.ID,
-		LengthMode:         LengthMode(resolvedLengthMode),
-		ExplicitTemplateID: canonicalExplicitTemplate,
-		ExplicitLengthMode: explicitLengthMode,
-		CalendarSeriesID:   seriesID,
-		MemoFused:          memoFused,
+		Template:                tpl,
+		TemplateID:              tpl.ID,
+		LengthMode:              LengthMode(resolvedLengthMode),
+		ExplicitTemplateID:      canonicalExplicitTemplate,
+		ExplicitLengthMode:      explicitLengthMode,
+		CalendarSeriesID:        seriesID,
+		CaptureSeriesVersion:    capture.CalendarSeriesVersion,
+		HasCaptureSeriesVersion: true,
+		MemoFused:               memoFused,
 	}, nil
 }
 
@@ -118,24 +123,24 @@ func (s *Service) PrepareWebSummaryRegenerateOptions(
 func (s *Service) PrepareAgentSummaryRegenerate(
 	ctx context.Context, tenantID, ownerActorID, captureID string,
 ) (bool, error) {
-	if err := s.authorizeRegenerateCapture(ctx, tenantID, ownerActorID, captureID); err != nil {
+	if _, err := s.authorizeRegenerateCapture(ctx, tenantID, ownerActorID, captureID); err != nil {
 		return false, err
 	}
 	return s.readMemoFused(ctx, tenantID, ownerActorID, captureID)
 }
 
-func (s *Service) authorizeRegenerateCapture(ctx context.Context, tenantID, ownerActorID, captureID string) error {
+func (s *Service) authorizeRegenerateCapture(ctx context.Context, tenantID, ownerActorID, captureID string) (store.AuthorizeMeetingWorkspaceCaptureRow, error) {
 	capture, err := s.authorizeCapture(ctx, tenantID, ownerActorID, captureID)
 	if err != nil {
-		return err
+		return store.AuthorizeMeetingWorkspaceCaptureRow{}, err
 	}
-	if capture.IsHidden {
-		return ErrNotFound
+	if capture.IsHidden || capture.HiddenAt.Valid {
+		return store.AuthorizeMeetingWorkspaceCaptureRow{}, ErrNotFound
 	}
 	if capture.Status != "finalized" {
-		return ErrMeetingNotEligible
+		return store.AuthorizeMeetingWorkspaceCaptureRow{}, ErrMeetingNotEligible
 	}
-	return nil
+	return capture, nil
 }
 
 func optionalTimestamp(ts *time.Time) pgtype.Timestamptz {
@@ -170,12 +175,15 @@ func (s *Service) ConfirmWebSummaryConfig(
 ) (store.MeetingSummaryConfig, error) {
 	explicitTpl := strings.TrimSpace(prepared.ExplicitTemplateID)
 	isBuiltin := explicitTpl == "" || IsBuiltinTemplate(explicitTpl)
+	preparedSeriesID := strings.TrimSpace(prepared.CalendarSeriesID)
 
 	var saved store.MeetingSummaryConfig
 	err := s.runTx(ctx, func(tx pgx.Tx) error {
 		q := s.queries.WithTx(tx)
-		// Canonical lock order matching DeleteTemplate:
-		// meeting_summary_templates (FOR SHARE) -> LockMeetingSummaryConfig -> meeting_summary_configs.
+		// Canonical acyclic lock order matching DeleteTemplate, SetMeetingSeries,
+		// and ConfirmAgentSummaryConfig:
+		// meeting_summary_templates (FOR SHARE) -> capture_sessions (FOR NO KEY UPDATE) ->
+		// LockMeetingSummaryConfig -> meeting_summary_configs.
 		if !isBuiltin {
 			if err := q.LockMeetingSummaryTemplateForShare(ctx, store.LockMeetingSummaryTemplateForShareParams{
 				TenantID:     tenantID,
@@ -185,6 +193,19 @@ func (s *Service) ConfirmWebSummaryConfig(
 				return fmt.Errorf("lock summary template for share: %w", err)
 			}
 		}
+		capState, capErr := q.LockCaptureSeriesStateForUpdate(ctx, store.LockCaptureSeriesStateForUpdateParams{
+			CaptureSessionID: captureID,
+			TenantID:         tenantID,
+		})
+		if errors.Is(capErr, pgx.ErrNoRows) {
+			return ErrNotFound
+		}
+		if capErr != nil {
+			return fmt.Errorf("lock capture series state: %w", capErr)
+		}
+		if s.confirmLockHook != nil {
+			s.confirmLockHook("web_after_capture_lock")
+		}
 		if err := q.LockMeetingSummaryConfig(ctx, store.LockMeetingSummaryConfigParams{
 			TenantID:         tenantID,
 			OwnerActorID:     ownerActorID,
@@ -192,6 +213,23 @@ func (s *Service) ConfirmWebSummaryConfig(
 		}); err != nil {
 			return fmt.Errorf("lock meeting summary config: %w", err)
 		}
+
+		seriesStale := false
+		if preparedSeriesID != "" {
+			if prepared.HasCaptureSeriesVersion && capState.CalendarSeriesVersion != prepared.CaptureSeriesVersion {
+				seriesStale = true
+			}
+			if acceptedAt != nil && !acceptedAt.IsZero() && capState.CalendarSeriesUpdatedAt.Valid && !acceptedAt.UTC().After(capState.CalendarSeriesUpdatedAt.Time.UTC()) {
+				seriesStale = true
+			}
+		}
+		confirmSeriesID := optionalText(preparedSeriesID)
+		if seriesStale {
+			// Preserve the capture's newer series assignment (including NULL if
+			// cleared) even on first confirm when no summary config row existed yet.
+			confirmSeriesID = capState.CalendarSeriesID
+		}
+
 		row, err := q.ConfirmWebMeetingSummaryConfig(ctx, store.ConfirmWebMeetingSummaryConfigParams{
 			TemplateID:           optionalText(explicitTpl),
 			TemplateIsBuiltin:    isBuiltin,
@@ -200,11 +238,23 @@ func (s *Service) ConfirmWebSummaryConfig(
 			AcceptedAt:           optionalTimestamp(acceptedAt),
 			CaptureSessionID:     captureID,
 			LengthMode:           optionalText(prepared.ExplicitLengthMode),
-			CalendarSeriesID:     optionalText(prepared.CalendarSeriesID),
+			CalendarSeriesID:     confirmSeriesID,
 			LastSummaryMemoFused: prepared.MemoFused,
 		})
 		if err != nil {
 			return fmt.Errorf("confirm web meeting summary config: %w", err)
+		}
+		if !seriesStale && preparedSeriesID != "" && row.CalendarSeriesID.Valid && strings.TrimSpace(row.CalendarSeriesID.String) == preparedSeriesID {
+			if err := q.SyncCaptureCalendarSeriesFromConfirm(ctx, store.SyncCaptureCalendarSeriesFromConfirmParams{
+				CalendarSeriesID:      optionalText(preparedSeriesID),
+				AcceptedAt:            optionalTimestamp(acceptedAt),
+				CaptureSessionID:      captureID,
+				TenantID:              tenantID,
+				CheckSeriesVersion:    prepared.HasCaptureSeriesVersion,
+				ExpectedSeriesVersion: prepared.CaptureSeriesVersion,
+			}); err != nil {
+				return fmt.Errorf("sync capture calendar_series_id: %w", err)
+			}
 		}
 		saved = row
 		return nil
@@ -222,6 +272,22 @@ func (s *Service) ConfirmAgentSummaryConfig(
 	var saved store.MeetingSummaryConfig
 	err := s.runTx(ctx, func(tx pgx.Tx) error {
 		q := s.queries.WithTx(tx)
+		// Strict canonical lock order matching SetMeetingSeries and
+		// ConfirmWebSummaryConfig: capture_sessions (FOR NO KEY UPDATE) ->
+		// LockMeetingSummaryConfig -> meeting_summary_configs. Acquiring the
+		// capture_sessions row lock before the advisory lock eliminates the
+		// AB/BA FK deadlock cycle on first confirm when no config row exists yet.
+		if _, capErr := q.LockCaptureSeriesStateForUpdate(ctx, store.LockCaptureSeriesStateForUpdateParams{
+			CaptureSessionID: captureID,
+			TenantID:         tenantID,
+		}); errors.Is(capErr, pgx.ErrNoRows) {
+			return ErrNotFound
+		} else if capErr != nil {
+			return fmt.Errorf("lock capture series state: %w", capErr)
+		}
+		if s.confirmLockHook != nil {
+			s.confirmLockHook("agent_after_capture_lock")
+		}
 		if err := q.LockMeetingSummaryConfig(ctx, store.LockMeetingSummaryConfigParams{
 			TenantID:         tenantID,
 			OwnerActorID:     ownerActorID,

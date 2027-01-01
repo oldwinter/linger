@@ -118,7 +118,7 @@ func (db *voiceSettingsBatchFakeDB) QueryRow(_ context.Context, sql string, _ ..
 			"acc_1", "ten_1", SpeechProviderAuto, pgtype.Text{}, pgtype.Text{},
 			"auto", int32(defaultVoiceSettings().SilenceTimeoutSeconds), true, int32(DefaultVoiceKeepLoadedSeconds),
 			pgtype.Timestamptz{}, true, false, engine, pgtype.Text{}, pgtype.Text{},
-			1.0, int32(100), "yield_to_llm", []byte("[]"), []byte("[]"), pgtype.Text{},
+			1.0, int32(100), "yield_to_llm", []byte("[]"), []byte("[]"), pgtype.Text{}, "forever",
 		}}
 	default:
 		return voiceFakeRow{err: fmt.Errorf("unexpected QueryRow %q", name)}

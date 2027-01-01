@@ -219,6 +219,7 @@ func (tx *fakeMeetingWorkspaceTx) Query(_ context.Context, sql string, _ ...any)
 				pgtype.Text{String: spk, Valid: spk != ""},
 				int64(i + 1),
 				pgtype.Timestamptz{},
+				pgtype.Text{},
 			})
 		}
 		return &fakeAgentOpsRows{rows: rows}, nil
@@ -236,7 +237,9 @@ func (tx *fakeMeetingWorkspaceTx) QueryRow(_ context.Context, sql string, args .
 		tx.events = append(tx.events, "authorize_capture")
 		return fakeAgentOpsRow{values: []any{
 			"cap_1", "tenant_1", "room_1", "Weekly Sync", "actor_1", "finalized",
-			pgtype.Int8{}, pgtype.Int8{}, int64(0), pgtype.Text{String: "none", Valid: true}, []byte(nil), false, ts, ts, tx.isHidden,
+			pgtype.Int8{}, pgtype.Int8{}, int64(0), pgtype.Text{String: "none", Valid: true}, []byte(nil), false,
+			pgtype.Text{}, int64(0), pgtype.Timestamptz{}, pgtype.Timestamptz{},
+			ts, ts, tx.isHidden,
 		}}
 	case strings.Contains(sql, "-- name: GetMeetingMemo "):
 		if tx.memoVersion == 0 {
@@ -301,20 +304,21 @@ func (tx *fakeMeetingWorkspaceTx) QueryRow(_ context.Context, sql string, args .
 			pgtype.Text{String: tx.selfDisplayName, Valid: tx.selfDisplayName != ""},
 			pgtype.Text{String: tx.selfDefaultSpeaker, Valid: tx.selfDefaultSpeaker != ""},
 			pgtype.Text{String: tx.selfWikiContact, Valid: tx.selfWikiContact != ""},
-			ts,
+			ts, true,
 		}}
 	case strings.Contains(sql, "-- name: UpsertMeetingWorkspacePreferences "):
 		tx.events = append(tx.events, "save_prefs")
 		tx.autoSummarize = args[2].(bool)
-		tx.defaultTemplateID = args[3].(string)
-		tx.defaultLengthMode = args[4].(string)
-		tx.selfDisplayName = args[8].(pgtype.Text).String
-		tx.selfDefaultSpeaker = args[9].(pgtype.Text).String
-		tx.selfWikiContact = args[10].(pgtype.Text).String
+		autoPrepare := args[3].(bool)
+		tx.defaultTemplateID = args[4].(string)
+		tx.defaultLengthMode = args[5].(string)
+		tx.selfDisplayName = args[9].(pgtype.Text).String
+		tx.selfDefaultSpeaker = args[10].(pgtype.Text).String
+		tx.selfWikiContact = args[11].(pgtype.Text).String
 		return fakeAgentOpsRow{values: []any{
 			"tenant_1", "actor_1", tx.autoSummarize, tx.defaultTemplateID, tx.defaultLengthMode,
 			"", []byte("[]"), []byte("[]"),
-			args[8].(pgtype.Text), args[9].(pgtype.Text), args[10].(pgtype.Text), ts,
+			args[9].(pgtype.Text), args[10].(pgtype.Text), args[11].(pgtype.Text), ts, autoPrepare,
 		}}
 	default:
 		return fakeAgentOpsRow{err: fmt.Errorf("unexpected QueryRow SQL: %s", sql)}

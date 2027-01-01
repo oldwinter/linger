@@ -634,6 +634,18 @@ type CaptureSession struct {
 	QuickNotesState                  pgtype.Text        `json:"quick_notes_state"`
 	QuickNotes                       []byte             `json:"quick_notes"`
 	QuickNotesMemoFused              bool               `json:"quick_notes_memo_fused"`
+	CalendarSeriesID                 pgtype.Text        `json:"calendar_series_id"`
+	CalendarSeriesVersion            int64              `json:"calendar_series_version"`
+	CalendarSeriesUpdatedAt          pgtype.Timestamptz `json:"calendar_series_updated_at"`
+	BaseTimelineDurationMs           pgtype.Int8        `json:"base_timeline_duration_ms"`
+	AudioDeletedAt                   pgtype.Timestamptz `json:"audio_deleted_at"`
+	AudioDeletionLastError           pgtype.Text        `json:"audio_deletion_last_error"`
+	AudioDeletionFailedAt            pgtype.Timestamptz `json:"audio_deletion_failed_at"`
+	AudioDeletionNextRetryAt         pgtype.Timestamptz `json:"audio_deletion_next_retry_at"`
+	AudioDeletionAttempts            int32              `json:"audio_deletion_attempts"`
+	AudioDeletedObjectKeys           []byte             `json:"audio_deleted_object_keys"`
+	RetranscribeCount                int32              `json:"retranscribe_count"`
+	LastRetranscribedAt              pgtype.Timestamptz `json:"last_retranscribed_at"`
 }
 
 type CaptureTranscriptCoverage struct {
@@ -2058,12 +2070,61 @@ type ManagedOauthWebhookProvision struct {
 	UpdatedAt            pgtype.Timestamptz `json:"updated_at"`
 }
 
+type MeetingCaptureSegment struct {
+	ID                           string             `json:"id"`
+	TenantID                     string             `json:"tenant_id"`
+	OwnerActorID                 string             `json:"owner_actor_id"`
+	MeetingCaptureSessionID      string             `json:"meeting_capture_session_id"`
+	ContinuationCaptureSessionID pgtype.Text        `json:"continuation_capture_session_id"`
+	SegmentIndex                 int32              `json:"segment_index"`
+	Status                       string             `json:"status"`
+	TimelineOffsetMs             int64              `json:"timeline_offset_ms"`
+	DurationMs                   int64              `json:"duration_ms"`
+	AudioObjectKey               pgtype.Text        `json:"audio_object_key"`
+	AudioDocumentID              pgtype.Text        `json:"audio_document_id"`
+	AudioDocumentVersionID       pgtype.Text        `json:"audio_document_version_id"`
+	AudioFilename                pgtype.Text        `json:"audio_filename"`
+	AudioMediaType               pgtype.Text        `json:"audio_media_type"`
+	AudioSizeBytes               pgtype.Int8        `json:"audio_size_bytes"`
+	AudioSha256                  pgtype.Text        `json:"audio_sha256"`
+	AudioDeletedAt               pgtype.Timestamptz `json:"audio_deleted_at"`
+	TranscriptSegments           []byte             `json:"transcript_segments"`
+	StartedAt                    pgtype.Timestamptz `json:"started_at"`
+	EndedAt                      pgtype.Timestamptz `json:"ended_at"`
+	CreatedAt                    pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt                    pgtype.Timestamptz `json:"updated_at"`
+}
+
 type MeetingMemo struct {
 	TenantID         string             `json:"tenant_id"`
 	OwnerActorID     string             `json:"owner_actor_id"`
 	CaptureSessionID string             `json:"capture_session_id"`
 	MemoMarkdown     string             `json:"memo_markdown"`
 	Version          int32              `json:"version"`
+	CreatedAt        pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt        pgtype.Timestamptz `json:"updated_at"`
+}
+
+type MeetingPreBrief struct {
+	ID               string             `json:"id"`
+	TenantID         string             `json:"tenant_id"`
+	OwnerActorID     string             `json:"owner_actor_id"`
+	CalendarSeriesID string             `json:"calendar_series_id"`
+	TargetMeetingID  pgtype.Text        `json:"target_meeting_id"`
+	ScheduledFor     pgtype.Timestamptz `json:"scheduled_for"`
+	Headline         string             `json:"headline"`
+	BriefMarkdown    string             `json:"brief_markdown"`
+	Sections         []byte             `json:"sections"`
+	SuggestedAgenda  []byte             `json:"suggested_agenda"`
+	OpenActionItems  []byte             `json:"open_action_items"`
+	AttendeeContext  []byte             `json:"attendee_context"`
+	SourceCaptureIds []byte             `json:"source_capture_ids"`
+	GenerationMode   string             `json:"generation_mode"`
+	ModelName        string             `json:"model_name"`
+	TriggerKind      string             `json:"trigger_kind"`
+	Skipped          bool               `json:"skipped"`
+	SkipReason       string             `json:"skip_reason"`
+	RequestHash      string             `json:"request_hash"`
 	CreatedAt        pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt        pgtype.Timestamptz `json:"updated_at"`
 }
@@ -2075,6 +2136,7 @@ type MeetingSeriesTemplateDefault struct {
 	TemplateID       string             `json:"template_id"`
 	LengthMode       string             `json:"length_mode"`
 	UpdatedAt        pgtype.Timestamptz `json:"updated_at"`
+	DefaultFolderID  pgtype.Text        `json:"default_folder_id"`
 }
 
 type MeetingSpeakerBinding struct {
@@ -2143,6 +2205,7 @@ type MeetingWorkspacePreference struct {
 	SelfSpeakerDefaultSpeakerID pgtype.Text        `json:"self_speaker_default_speaker_id"`
 	SelfSpeakerWikiContactID    pgtype.Text        `json:"self_speaker_wiki_contact_id"`
 	UpdatedAt                   pgtype.Timestamptz `json:"updated_at"`
+	AutoPrepareMeetingBriefs    bool               `json:"auto_prepare_meeting_briefs"`
 }
 
 type MemoryIndexChunk struct {
@@ -2358,6 +2421,10 @@ type MemorySourceMeetingSummaryInput struct {
 	SummaryAttendees                  interface{}        `json:"summary_attendees"`
 	CustomVocabulary                  []byte             `json:"custom_vocabulary"`
 	SummaryOutputLanguage             pgtype.Text        `json:"summary_output_language"`
+	TranscriptRevisionVersion         int32              `json:"transcript_revision_version"`
+	CaptureRetranscribeCount          int32              `json:"capture_retranscribe_count"`
+	ContinuationSegmentCount          int32              `json:"continuation_segment_count"`
+	EffectiveTranscriptUpdatedAt      bool               `json:"effective_transcript_updated_at"`
 }
 
 type MemorySourceMessageAttachment struct {
@@ -3993,6 +4060,7 @@ type VoiceSetting struct {
 	CustomVocabulary      []byte             `json:"custom_vocabulary"`
 	SpokenLanguages       []byte             `json:"spoken_languages"`
 	SummaryOutputLanguage pgtype.Text        `json:"summary_output_language"`
+	AudioRetentionPolicy  string             `json:"audio_retention_policy"`
 }
 
 type VoiceTranscriptSegment struct {
@@ -4011,6 +4079,7 @@ type VoiceTranscriptSegment struct {
 	SpeakerID        pgtype.Text        `json:"speaker_id"`
 	Seq              int64              `json:"seq"`
 	SupersededAt     pgtype.Timestamptz `json:"superseded_at"`
+	CaptureSegmentID pgtype.Text        `json:"capture_segment_id"`
 }
 
 type VoiceTranscriptUncertainty struct {
