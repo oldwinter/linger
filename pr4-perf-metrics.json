@@ -1,0 +1,38 @@
+{
+  "capturedAt": "2027-01-01T10:59:10.813Z",
+  "viewport": "1440x900",
+  "canvasPanFrameTimingMs": {
+    "measuredFrames": 99,
+    "p50Ms": 16.7,
+    "p95Ms": 16.8
+  },
+  "webglContexts": {
+    "beforePopoverOpen": 0,
+    "activeBeforePopoverOpen": 0,
+    "createdWhilePopoverOpen": 1,
+    "activeWhilePopoverOpen": 1,
+    "createdAfterSecondAgentSwap": 1,
+    "activeAfterSecondAgentSwap": 1,
+    "activeAfterEscapeClose": 0,
+    "lostCleanlyAfterEscapeClose": 1,
+    "unitForcedGcLeakCheck": "0/8"
+  },
+  "storageIsolation": {
+    "tenantFigures": "{\"agent-lyra\":\"band_01\"}",
+    "legacyAvatarKeys": null
+  },
+  "handoffHash": "#tower?actor=agent-lyra&room=room-design",
+  "narrowViewport900x720": {
+    "viewportWidth": 900,
+    "viewportHeight": 720,
+    "horizontalOverflowPx": 0,
+    "popoverRight": 884,
+    "popoverBottom": 652,
+    "clipped": false
+  },
+  "videoDurationSec": 12.9,
+  "errors": {
+    "consoleErrors": [],
+    "pageErrors": []
+  }
+}
