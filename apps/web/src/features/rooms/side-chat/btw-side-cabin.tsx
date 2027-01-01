@@ -347,7 +347,7 @@ export function BtwSideCabin({
       setFeedback({
         text:
           cause instanceof TeamHubError
-            ? formatSafeUiError(cause, teamHubErrorText(cause, t))
+            ? teamHubErrorText(cause, t)
             : formatSafeUiError(cause, t(m.sendFailed)),
         tone: "danger",
       });
@@ -396,7 +396,7 @@ export function BtwSideCabin({
       setFeedback({
         text:
           cause instanceof TeamHubError
-            ? formatSafeUiError(cause, teamHubErrorText(cause, t))
+            ? teamHubErrorText(cause, t)
             : formatSafeUiError(cause, t(m.recapFailed)),
         tone: "danger",
       });

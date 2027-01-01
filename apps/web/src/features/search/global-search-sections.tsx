@@ -324,7 +324,7 @@ export function GlobalSearchResultList({
           <EmptyState
             detail={
               error instanceof TeamHubError
-                ? formatSafeUiError(error, teamHubErrorText(error, t))
+                ? teamHubErrorText(error, t)
                 : formatSafeUiError(error, t(m.unavailable))
             }
             title={t(m.failed)}

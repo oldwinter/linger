@@ -114,7 +114,12 @@ function resolveSecureFormDecisionError(cause: unknown): SecureFormErrorState {
       };
     }
     const trimmed = cause.message.trim();
-    if (trimmed && !hasUnsafeVaultErrorDetail(trimmed)) {
+    const serverDetail = cause.serverMessage?.trim() ?? "";
+    if (
+      trimmed &&
+      !hasUnsafeVaultErrorDetail(trimmed) &&
+      !hasUnsafeVaultErrorDetail(serverDetail)
+    ) {
       return { kind: "text", text: trimmed };
     }
   }

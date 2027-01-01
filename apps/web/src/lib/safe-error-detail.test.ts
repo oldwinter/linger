@@ -134,4 +134,31 @@ describe("formatSafeUiError", () => {
       expect(formatSafeUiError({ message }, fallback)).toBe(message);
     }
   });
+
+  it("redacts an unsafe serverMessage even when TeamHubError.message looks clean, and keeps a clean serverMessage", () => {
+    expect(
+      formatSafeUiError(
+        new TeamHubError({
+          code: "STORAGE_UNAVAILABLE",
+          message: "The server is temporarily unavailable. Try again shortly.",
+          serverMessage:
+            "ENOENT: open '/var/folders/xx/synthetic-sandbox/daemon.sock'",
+          status: 500,
+        }),
+        fallback,
+      ),
+    ).toBe(fallback);
+
+    expect(
+      formatSafeUiError(
+        new TeamHubError({
+          code: "CONFLICT",
+          message: "This email was already sent.",
+          serverMessage: "This email was already sent.",
+          status: 409,
+        }),
+        fallback,
+      ),
+    ).toBe("This email was already sent.");
+  });
 });

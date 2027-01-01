@@ -124,6 +124,16 @@ export function formatSafeUiError(error: unknown, fallback: string): string {
   ) {
     raw = (error as { message: string }).message;
   }
+  const serverMessage =
+    error !== null &&
+    typeof error === "object" &&
+    "serverMessage" in error &&
+    typeof (error as { serverMessage?: unknown }).serverMessage === "string"
+      ? (error as { serverMessage: string }).serverMessage
+      : "";
+  if (serverMessage && hasUnsafeErrorDetail(serverMessage)) {
+    return fallback;
+  }
   const message = raw.trim();
   if (!message || hasUnsafeErrorDetail(message)) {
     return fallback;

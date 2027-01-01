@@ -81,7 +81,6 @@ import {
   clearPendingSuggestionNoteRetry,
   usePendingSuggestionNoteRetry,
 } from "../activity-popover-drafts";
-import { formatPopoverError } from "../activity-popover-types";
 import { activityPopoverMessages as pm } from "../activity-popover.messages";
 import { PopoverMessageTimeline } from "../popover-message-timeline";
 import {
@@ -206,17 +205,10 @@ export function WorkItemPopoverView({
         : isSimpleMode
           ? actionErrorState.fallback
           : actionErrorState.error instanceof TeamHubError
-            ? formatSafeUiError(
-                actionErrorState.error,
-                teamHubErrorText(actionErrorState.error, t),
-              )
+            ? teamHubErrorText(actionErrorState.error, t)
             : formatSafeUiError(
                 actionErrorState.error,
-                formatPopoverError(
-                  actionErrorState.error,
-                  actionErrorState.fallback,
-                  true,
-                ),
+                actionErrorState.fallback,
               );
 
   const detailQuery = useQuery({
@@ -425,10 +417,10 @@ export function WorkItemPopoverView({
       }
       setActionErrorState({
         kind: "message",
-        text: formatSafeUiError(
-          { message: updateFailureMessage(err, t) },
-          t(sm.mutationFailed),
-        ),
+        text:
+          err instanceof TeamHubError
+            ? updateFailureMessage(err, t)
+            : formatSafeUiError(err, t(sm.mutationFailed)),
       });
     } finally {
       transitionInFlightRef.current.delete(targetId);

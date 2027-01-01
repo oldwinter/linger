@@ -131,12 +131,14 @@ describe("teamHubErrorText 5xx and unsafe detail redaction", () => {
         const error = await readTeamHubError(
           teamHubResponse(code, message, status),
         );
-        expect(error.message).toBe(
+        expect(teamHubErrorText(error, translate)).toBe(
           "The server is temporarily unavailable. Try again shortly.",
         );
-        expect(error.message).not.toContain("daemon.sock");
-        expect(error.message).not.toContain("ipc.js");
-        expect(error.message).not.toContain("raw backend detail");
+        expect(teamHubErrorText(error, translate)).not.toContain("daemon.sock");
+        expect(teamHubErrorText(error, translate)).not.toContain("ipc.js");
+        expect(teamHubErrorText(error, translate)).not.toContain(
+          "raw backend detail",
+        );
         expect(error.serverMessage).toBe(message);
       }
 
@@ -144,7 +146,9 @@ describe("teamHubErrorText 5xx and unsafe detail redaction", () => {
       const zhError = await readTeamHubError(
         teamHubResponse(code, leakedDetail, status),
       );
-      expect(zhError.message).toBe(zhCN.teamHubErrors.unavailable);
+      expect(teamHubErrorText(zhError, translate)).toBe(
+        zhCN.teamHubErrors.unavailable,
+      );
     },
   );
 
@@ -173,6 +177,53 @@ describe("teamHubErrorText 5xx and unsafe detail redaction", () => {
       );
       expect(clientErr.serverMessage).toBe(sample);
     }
+  });
+
+  it("redacts unsafe detail on plain objects and on TeamHubError.message for non-worded codes", async () => {
+    const leakedDetail =
+      "ENOENT: no such file or directory, open '/var/folders/xx/synthetic-sandbox/daemon.sock' at connectLocalSocket (/app/internal/ipc.js:142:11)";
+
+    expect(
+      teamHubErrorText(
+        { code: "SERVICE_UNAVAILABLE", message: leakedDetail, status: 503 },
+        translate,
+      ),
+    ).toBe("The server is temporarily unavailable. Try again shortly.");
+
+    expect(
+      teamHubErrorText(
+        {
+          code: "INVALID_REQUEST",
+          message: "EACCES: open '/etc/shadow'",
+          status: 400,
+        },
+        translate,
+      ),
+    ).toBe("The server could not complete this request (400). Try again.");
+
+    const storageErr = await readTeamHubError(
+      teamHubResponse("STORAGE_UNAVAILABLE", leakedDetail, 500),
+    );
+    expect(teamHubErrorText(storageErr, translate)).toBe(
+      "The server is temporarily unavailable. Try again shortly.",
+    );
+    expect(teamHubErrorText(storageErr, translate)).not.toContain(
+      "daemon.sock",
+    );
+    expect(storageErr.serverMessage).toBe(leakedDetail);
+
+    const conflictErr = await readTeamHubError(
+      teamHubResponse(
+        "CONFLICT",
+        'pq: relation "work_items" does not exist (SQLSTATE 42P01)',
+        409,
+      ),
+    );
+    expect(teamHubErrorText(conflictErr, translate)).toBe(
+      "The server could not complete this request (409). Try again.",
+    );
+    expect(teamHubErrorText(conflictErr, translate)).not.toContain("SQLSTATE");
+    expect(conflictErr.serverMessage).toContain("SQLSTATE 42P01");
   });
 
   it("masks LOCAL_COMPUTER_OFFLINE and preserves clean 4xx/5xx domain guidance", () => {

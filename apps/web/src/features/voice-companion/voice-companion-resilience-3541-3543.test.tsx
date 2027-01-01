@@ -433,4 +433,51 @@ describe("Meeting Coach synchronous useRef double-submit locks", () => {
       expect(onTogglePinCard).toHaveBeenCalledTimes(3);
     });
   });
+
+  it("releases MeetingCoachSidebar locks after a rejected reset, quiet toggle, or pin without an unhandled rejection", async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      const onReset = vi.fn(() => Promise.reject(new Error("reset failed")));
+      const onToggleQuietMode = vi.fn(() =>
+        Promise.reject(new Error("quiet failed")),
+      );
+      const onTogglePinCard = vi.fn(() =>
+        Promise.reject(new Error("pin failed")),
+      );
+
+      render(
+        <MeetingCoachSidebar
+          onReset={onReset}
+          onTogglePinCard={onTogglePinCard}
+          onToggleQuietMode={onToggleQuietMode}
+          state={makeCoachState()}
+        />,
+      );
+
+      fireEvent.click(
+        screen.getByRole("button", { name: "Clear meeting coach cards" }),
+      );
+      fireEvent.click(screen.getByRole("button", { name: "Active" }));
+      fireEvent.click(screen.getByRole("button", { name: "Pin NRR to notes" }));
+
+      await waitFor(() => {
+        fireEvent.click(
+          screen.getByRole("button", { name: "Clear meeting coach cards" }),
+        );
+        expect(onReset).toHaveBeenCalledTimes(2);
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Active" }));
+      fireEvent.click(screen.getByRole("button", { name: "Pin NRR to notes" }));
+      expect(onToggleQuietMode).toHaveBeenCalledTimes(2);
+      expect(onTogglePinCard).toHaveBeenCalledTimes(2);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+  });
 });

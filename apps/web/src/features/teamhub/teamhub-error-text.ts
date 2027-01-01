@@ -40,23 +40,35 @@ export function teamHubErrorText(
   },
   t: Translate,
 ): string {
-  const message = Object.hasOwn(worded, error.code)
+  const wordedMessage = Object.hasOwn(worded, error.code)
     ? worded[error.code]
     : undefined;
-  if (message) return t(message);
+  if (wordedMessage) return t(wordedMessage);
   const fallback = statusText(error.status, t);
   if (error.code === `HTTP_${error.status}`) return fallback;
-  const raw = error.message?.trim() ?? "";
-  // readTeamHubError stores this result on TeamHubError.message. Callers that
-  // pass a domain fallback to formatSafeUiError must still see the raw detail
-  // so they can substitute that fallback. Direct rendering redacts below.
-  if (!(error instanceof Error) && raw && hasUnsafeErrorDetail(raw)) {
-    return raw;
-  }
   return formatSafeUiError(
     error instanceof Error ? error : { message: error.message },
     fallback,
   );
+}
+
+/**
+ * Text stored on `TeamHubError.message` by `readTeamHubError`.
+ * Unsafe bodies stay raw so a caller with its own domain fallback can replace
+ * them. UI callers pass the Error to `formatSafeUiError`, which also reads
+ * `serverMessage` and redacts.
+ */
+export function teamHubStoredErrorMessage(
+  error: {
+    readonly code: string;
+    readonly message?: string;
+    readonly status: number;
+  },
+  t: Translate,
+): string {
+  const raw = error.message?.trim() ?? "";
+  if (raw && hasUnsafeErrorDetail(raw)) return raw;
+  return teamHubErrorText(error, t);
 }
 
 // Only the status class is meaningful without a TeamHub error body.

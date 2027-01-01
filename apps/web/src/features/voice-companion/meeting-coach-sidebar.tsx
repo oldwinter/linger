@@ -119,9 +119,11 @@ function runWithBooleanLock(
     throw error;
   }
   if (result && typeof result.then === "function") {
-    void Promise.resolve(result).finally(() => {
-      lockRef.current = false;
-    });
+    void Promise.resolve(result)
+      .catch(() => undefined)
+      .finally(() => {
+        lockRef.current = false;
+      });
   } else {
     lockRef.current = false;
   }
@@ -154,9 +156,11 @@ export function MeetingCoachSidebar({
       throw error;
     }
     if (result && typeof result.then === "function") {
-      void Promise.resolve(result).finally(() => {
-        pinInFlightRef.current.delete(cardId);
-      });
+      void Promise.resolve(result)
+        .catch(() => undefined)
+        .finally(() => {
+          pinInFlightRef.current.delete(cardId);
+        });
     } else {
       pinInFlightRef.current.delete(cardId);
     }

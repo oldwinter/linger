@@ -13,7 +13,10 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { clearToasts, getToastsSnapshot } from "@/components/ui/toast-store";
 import { GlobalSearchResultList } from "@/features/search/global-search-sections";
-import { TeamHubError } from "@/features/teamhub/teamhub-error";
+import {
+  readTeamHubError,
+  TeamHubError,
+} from "@/features/teamhub/teamhub-error";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import type {
   TeamHubRoomListItem,
@@ -22,7 +25,8 @@ import type {
   TeamHubWorkItem,
 } from "@/features/teamhub/teamhub-types";
 import { WebSearchKeyForm } from "@/features/web-search/web-search-key-form";
-import { resetLanguageForTest } from "@/i18n/language";
+import { resetLanguageForTest, setLanguage } from "@/i18n/language";
+import zhCN from "@/i18n/locales/zh-CN.json";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 import { teamHubErrorResponse } from "@/test/teamhub-test-server";
 
@@ -33,6 +37,7 @@ import {
 import { AttentionPopoverView } from "./action-center/popover-lingerx/views/attention-view";
 import { RoutinePopoverView } from "./action-center/popover-lingerx/views/routine-view";
 import { WorkItemPopoverView } from "./action-center/popover-lingerx/views/work-item-view";
+import { setWorkItemTransitionFailureForTest } from "@/features/work-items/work-item-queries";
 import { RoomMessageCard } from "./cards/room-message-card";
 import type { DecisionMessageCard } from "./cards/room-message-card-contract";
 import { RoomCreator } from "./room-creator";
@@ -116,6 +121,7 @@ afterEach(() => {
   clearBtwCabinSession(BTW_SCOPE);
   resetActivityPopoverDraftsForTest();
   resetLanguageForTest();
+  setWorkItemTransitionFailureForTest(undefined);
   vi.restoreAllMocks();
 });
 
@@ -169,6 +175,55 @@ describe("Direct UI error consumer redaction", () => {
     );
     expect(screen.getByText("Search is unavailable.")).toBeVisible();
     expect(screen.queryByText(/Cannot read properties/)).toBeNull();
+  });
+
+  it("masks a direct TeamHubError with a benign message and switches en to zh-CN after readTeamHubError", async () => {
+    const parsed = await readTeamHubError(
+      teamHubErrorResponse(
+        502,
+        "SEARCH_BACKEND_UNAVAILABLE",
+        "raw backend detail",
+      ),
+    );
+    const baseProps = {
+      activeIndex: 0,
+      debouncedQuery: "daemon",
+      debouncedRaw: "daemon",
+      enterScope: vi.fn(),
+      highlightShown: false,
+      hoverRow: vi.fn(),
+      indicatorRef: createRef<HTMLDivElement>(),
+      inputRef: createRef<HTMLInputElement>(),
+      listRef: createRef<HTMLDivElement>(),
+      onListLeave: vi.fn(),
+      onListScroll: vi.fn(),
+      onRemoveRecent: vi.fn(),
+      openResult: vi.fn(async () => undefined),
+      roomScoped: false,
+      scope: undefined,
+      sections: [],
+      tab: "all" as const,
+      targetContext: {
+        directRoomIdByPeer: new Map<string, string>(),
+        roomNames: new Map<string, string>(),
+        tenantId: "tenant-northstar",
+      },
+    };
+
+    const { rerender } = render(
+      <GlobalSearchResultList {...baseProps} error={parsed} />,
+    );
+    expect(
+      screen.getByText(
+        "The server is temporarily unavailable. Try again shortly.",
+      ),
+    ).toBeVisible();
+    expect(screen.queryByText("raw backend detail")).toBeNull();
+
+    await setLanguage("zh-CN");
+    rerender(<GlobalSearchResultList {...baseProps} error={parsed} />);
+    expect(screen.getByText(zhCN.teamHubErrors.unavailable)).toBeVisible();
+    expect(screen.queryByText("raw backend detail")).toBeNull();
   });
 
   it("redacts 502 socket/stack errors in WebSearchKeyForm and preserves WEB_SEARCH_KEY_REJECTED", async () => {
@@ -743,6 +798,55 @@ describe("Synchronous useRef double-submit locks across /btw, Action Center, sid
     fireEvent.click(inProgressOpt);
     await waitFor(() => expect(transitionCalls).toBe(1));
     releaseTransition({ ...idleItem, state: "in_progress", version: 4 });
+  });
+
+  it("renders the localized fallback when WorkItemPopoverView transition rejects with TypeError", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+    const item = makeWorkItem(tenantId);
+    runtime.server
+      .on("GET", "/v0/work-items/{workItemId}", () => item)
+      .on("GET", "/v0/work-items/{workItemId}/timeline", () => ({
+        items: [],
+        page: { has_more: false },
+      }));
+    setWorkItemTransitionFailureForTest(() =>
+      Promise.reject(new TypeError("Failed to fetch")),
+    );
+    const roomsById = new Map<string, TeamHubRoomListItem>(
+      runtime.seed.rooms.map((room) => [room.id, room]),
+    );
+
+    render(
+      <QueryClientProvider client={makeQueryClient()}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter>
+            <WorkItemPopoverView
+              currentActorId="actor-jenny"
+              decisions={[]}
+              fallbackItem={item}
+              itemKey={`work_item:${item.id}`}
+              nowMs={Date.parse("2026-12-30T10:00:00Z")}
+              onJumpToRoom={vi.fn()}
+              onOpenWorkItem={vi.fn()}
+              roomsById={roomsById}
+              tenantId={tenantId}
+              workItemId={item.id}
+            />
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    fireEvent.click(screen.getByTestId("activity-popover-status-trigger"));
+    fireEvent.click(
+      await screen.findByRole("menuitemradio", { name: "In progress" }),
+    );
+
+    expect(
+      await screen.findByText("Could not update work item."),
+    ).toBeVisible();
+    expect(screen.queryByText("Failed to fetch")).toBeNull();
   });
 
   it("deduplicates same-tick AttentionPopoverView Retry Run and redacts 502 error details", async () => {

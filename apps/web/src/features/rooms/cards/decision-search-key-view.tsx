@@ -50,7 +50,7 @@ function describeSearchKeyError(
             site: webSearchKeySite(backend.key_url),
           })
         : t(webSearchMessages.keyRejected, { backend: backend.name });
-    return formatSafeUiError(error, teamHubErrorText(error, t));
+    return teamHubErrorText(error, t);
   }
   return formatSafeUiError(error, t(teamHubErrorMessages.unavailable));
 }

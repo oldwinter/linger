@@ -173,7 +173,7 @@ export function AttentionPopoverView({
         nonResumable || isSimpleMode
           ? t(pm.failedNonResumableHint)
           : error instanceof TeamHubError
-            ? formatSafeUiError(error, teamHubErrorText(error, t))
+            ? teamHubErrorText(error, t)
             : formatSafeUiError(error, t(pm.failedNonResumableHint)),
       );
     } finally {
