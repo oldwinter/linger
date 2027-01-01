@@ -125,12 +125,13 @@ final class BotHubContractTests: XCTestCase {
         return store
     }
 
-    /// Exercise the shipped Go ABI and its own cache migrations. Port zero cannot serve a peer.
+    private enum CachePeer { case priming, offline, recovered }
+
+    /// Exercise the shipped Go ABI and its own cache migrations with a cold offline restart.
     func testNativeOfflineCacheHasHelpersButNoVerifiedDecisionViewer() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        let cache = root.appendingPathComponent("cache")
         defer { try? FileManager.default.removeItem(at: root) }
-        let (runtime, store) = try await offlineStore(at: root, port: 0)
+        let (runtime, store, database) = try await offlineStore(at: root, peer: OSAllocatedUnfairLock(initialState: .priming))
         XCTAssertFalse(store.core.demoMode)
         guard !store.core.online else { return XCTFail("Synthetic cache must remain offline") }
         XCTAssertEqual(store.core.phase, "reconnecting")
@@ -139,6 +140,7 @@ final class BotHubContractTests: XCTestCase {
         await store.helpersController.loadHelpers()
         XCTAssertEqual(store.hub.bots.map(\.id), ["helper:atlas"])
         await store.openRoom("shared")
+        XCTAssertEqual(store.roomDetail(for: "shared").messages.map(\.id), ["source"])
         await store.refreshAllScopes()
         XCTAssertEqual(store.roomsScope.pendingDecisions.map(\.card.decisionOwner.id), ["other"])
         XCTAssertTrue(store.hub.pending.isEmpty)
@@ -154,7 +156,7 @@ final class BotHubContractTests: XCTestCase {
         XCTAssertEqual(receipt.data?.objectValue?["message"]?.objectValue?["id"]?.stringValue, "")
         var db: OpaquePointer?
         defer { sqlite3_close(db) }
-        XCTAssertEqual(sqlite3_open_v2(cache.appendingPathComponent("offline.sqlite").path, &db, SQLITE_OPEN_READONLY, nil), SQLITE_OK)
+        XCTAssertEqual(sqlite3_open_v2(database.path, &db, SQLITE_OPEN_READONLY, nil), SQLITE_OK)
         var statement: OpaquePointer?
         defer { sqlite3_finalize(statement) }
         let count = "SELECT count(*) FROM outbox_queue WHERE kind = 'message.create' AND target_id = 'shared'"
@@ -163,7 +165,14 @@ final class BotHubContractTests: XCTestCase {
         XCTAssertEqual(sqlite3_column_int(statement, 0), 1)
     }
 
-    private func offlineStore(at root: URL, port: UInt16) async throws -> (CoreBridgeRuntime, LingerAppStore) {
+    private func offlineStore(
+        at root: URL, peer: OSAllocatedUnfairLock<CachePeer>
+    ) async throws -> (CoreBridgeRuntime, LingerAppStore, URL) {
+        let listener = try cacheListener(peer: peer)
+        listener.start(queue: .main)
+        addTeardownBlock { listener.cancel() }
+        for _ in 0..<200 where (listener.port?.rawValue ?? 0) == 0 { try await Task.sleep(for: .milliseconds(10)) }
+        let port = try XCTUnwrap(listener.port.flatMap { $0 == .any ? nil : $0 }).rawValue
         let cache = root.appendingPathComponent("cache")
         try FileManager.default.createDirectory(at: cache, withIntermediateDirectories: true)
         let prefs = """
@@ -180,9 +189,17 @@ final class BotHubContractTests: XCTestCase {
                                     autoConnect: false, startDiscovery: false, useHostPrefs: false, demoMode: false)
         let connect = JSONValue.object(["host_id": .string("offline")])
         try await runtime.start(config: config)
-        _ = await runtime.dispatch(type: "host.connect", payload: connect)
+        // Only an online identity check can establish a resumable workspace.
+        let connected = await runtime.dispatch(type: "host.connect", payload: connect)
+        let snapshot = await runtime.snapshot(scopes: ["core"])
         _ = await runtime.stop()
-        try seedOfflineCache(at: cache.appendingPathComponent("offline.sqlite"))
+        XCTAssertTrue(connected.ok)
+        let owner = try XCTUnwrap(snapshot.decodeScope(CoreScopeDTO.self, forKey: "core"))
+        XCTAssertEqual(owner.workspaceVerified, true)
+        let scope = try XCTUnwrap(owner.workspaceScope)
+        let database = cache.appendingPathComponent("workspaces-v1").appendingPathComponent("\(scope).sqlite")
+        try seedOfflineCache(at: database)
+        peer.withLock { $0 = .offline }
         try await runtime.start(config: config)
         _ = await runtime.dispatch(type: "lifecycle.setOnline", payload: .object(["online": .bool(false)]))
         let result = await runtime.dispatch(type: "host.connect", payload: connect)
@@ -193,7 +210,9 @@ final class BotHubContractTests: XCTestCase {
             lockStorage: InMemoryKeyValueStorage(), draftsSecretStore: InMemorySecretStore()
         )
         await store.refreshAllScopes()
-        return (runtime, store)
+        XCTAssertEqual(store.core.workspaceScope, scope)
+        XCTAssertEqual(store.core.workspaceVerified, false)
+        return (runtime, store, database)
     }
 
     private func seedOfflineCache(at url: URL) throws {
@@ -217,9 +236,7 @@ final class BotHubContractTests: XCTestCase {
         XCTAssertEqual(sqlite3_exec(db, seed, nil, nil, nil), SQLITE_OK)
     }
 
-    /// Bind only to loopback. Let the real Go client recover from HTTP 503 and project its own helpers.
-    func testNativeReconnectReplacesCachedHelpersAndPublishesTopLevelDirty() async throws {
-        let online = OSAllocatedUnfairLock(initialState: false)
+    private func cacheListener(peer: OSAllocatedUnfairLock<CachePeer>) throws -> NWListener {
         let parameters = NWParameters.tcp
         parameters.requiredInterfaceType = .loopback
         let listener = try NWListener(using: parameters)
@@ -228,7 +245,8 @@ final class BotHubContractTests: XCTestCase {
             connection.receive(minimumIncompleteLength: 1, maximumLength: 8192) { data, _, _, _ in
                 let path = String(decoding: data ?? Data(), as: UTF8.self).split(separator: " ").dropFirst().first?
                     .split(separator: "?").first
-                let available = online.withLock { $0 }
+                let state = peer.withLock { $0 }
+                let available = state != .offline
                 if available && path == "/v0/events" {
                     // Keep the real SSE client connected until the bridge closes its stream.
                     let stream = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: keep-alive\r\n\r\n: ready\n\n"
@@ -247,7 +265,7 @@ final class BotHubContractTests: XCTestCase {
                     body = #"{"account":{"id":"synthetic"},"actors":[{"id":"viewer","tenant_id":"lab","kind":"human"}]}"#
                 case "/v0/tenants":
                     body = #"{"items":[{"id":"lab"}]}"#
-                case "/v0/tenants/lab/agents":
+                case "/v0/tenants/lab/agents" where state == .recovered:
                     body = #"{"items":[{"actor":{"id":"agent","tenant_id":"lab","kind":"agent","display_name":"Beacon"}}]}"#
                 default:
                     body = #"{"items":[]}"#
@@ -256,13 +274,15 @@ final class BotHubContractTests: XCTestCase {
                 connection.send(content: Data(response.utf8), completion: .contentProcessed { _ in connection.cancel() })
             }
         }
-        listener.start(queue: .main)
-        defer { listener.cancel() }
-        for _ in 0..<200 where (listener.port?.rawValue ?? 0) == 0 { try await Task.sleep(for: .milliseconds(10)) }
-        let port = try XCTUnwrap(listener.port.flatMap { $0 == .any ? nil : $0 })
+        return listener
+    }
+
+    /// Bind only to loopback. Let the real Go client recover from HTTP 503 and project its own helpers.
+    func testNativeReconnectReplacesCachedHelpersAndPublishesTopLevelDirty() async throws {
+        let peer = OSAllocatedUnfairLock(initialState: CachePeer.priming)
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
-        let (runtime, store) = try await offlineStore(at: root, port: port.rawValue)
+        let (runtime, store, _) = try await offlineStore(at: root, peer: peer)
         await store.helpersController.loadHelpers()
         XCTAssertEqual(store.helpersController.helpers.map(\.name), ["Atlas"])
         XCTAssertTrue(store.helpersController.offline)
@@ -275,7 +295,7 @@ final class BotHubContractTests: XCTestCase {
             }
         }
         defer { watcher.cancel() }
-        online.withLock { $0 = true }
+        peer.withLock { $0 = .recovered }
         _ = await runtime.dispatch(type: "lifecycle.setOnline", payload: .object(["online": .bool(true)]))
         await store.reconnectActiveHost()
         for _ in 0..<200 where dirty.withLock({ $0 == nil }) { try await Task.sleep(for: .milliseconds(10)) }

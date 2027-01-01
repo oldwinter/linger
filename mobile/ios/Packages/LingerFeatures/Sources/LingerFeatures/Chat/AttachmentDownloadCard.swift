@@ -11,7 +11,7 @@ struct AttachmentSourceLabel: View {
     let ink: Color
     let onSwitch: () -> Void
 
-    private var execution: String {
+    private func execution(language: AppLanguagePreference) -> String {
         guard let target, !target.isEmpty else {
             return TownL10n.string("attachment_transfer_automatic", language: language)
         }
@@ -21,12 +21,22 @@ struct AttachmentSourceLabel: View {
         return TargetComputerGuard.shortId(target, computers: computers)
     }
 
+    func labels(language: AppLanguagePreference) -> (execution: String, source: String, fallback: String?) {
+        let offline = problem == .offline || problem == .unavailable
+        return (
+            TownL10n.format("attachment_transfer_execution", language: language, execution(language: language)),
+            TownL10n.string("attachment_transfer_source", language: language),
+            offline ? TownL10n.string("attachment_transfer_fallback", language: language) : nil
+        )
+    }
+
     var body: some View {
+        let copy = labels(language: language)
         VStack(alignment: .leading, spacing: 2) {
-            Text(TownL10n.format("attachment_transfer_execution", language: language, execution))
-            Text(TownL10n.string("attachment_transfer_source", language: language))
-            if problem == .offline || problem == .unavailable {
-                Text(TownL10n.string("attachment_transfer_fallback", language: language))
+            Text(copy.execution)
+            Text(copy.source)
+            if let fallback = copy.fallback {
+                Text(fallback)
                     .font(TownTypography.meta)
                 Button(action: onSwitch) {
                     Text(TownL10n.string("chat_target_computer_switch_action", language: language))

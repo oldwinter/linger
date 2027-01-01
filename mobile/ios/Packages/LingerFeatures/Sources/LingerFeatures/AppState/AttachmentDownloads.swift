@@ -75,6 +75,14 @@ struct AttachmentTransfer: Sendable {
         return TownL10n.format("attachment_transfer_progress", language: language, bytes, formatAttachmentSize(total), Int64(percent))
     }
 
+    func notificationContent(language: AppLanguagePreference) -> UNNotificationContent {
+        let content = UNMutableNotificationContent()
+        content.title = TownL10n.string("attachment_transfer_channel", language: language)
+        content.body = detail(language)
+        content.interruptionLevel = .passive
+        return content
+    }
+
     func verifiedURL(cache: String, scope: String) -> URL? {
         guard phase == .cached, !cache.isEmpty, !scope.isEmpty, let path else { return nil }
         func digest(_ text: String) -> String {
@@ -99,7 +107,7 @@ final class AttachmentDownloads {
     private(set) var revoked: Set<String> = []
     private var background: UUID?
     private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
-    private var lastPosted: [UUID: TimeInterval] = [:]
+    private(set) var lastPosted: [UUID: TimeInterval] = [:]
     private let noticePrefix = "linger.attachment.\(UUID())."
 
     // The OS can retain local notifications after terminating a background transfer.
@@ -283,11 +291,9 @@ final class AttachmentDownloads {
             let settings = await center.notificationSettings()
             guard lastPosted[row.attempt] == now,
                   settings.authorizationStatus == .authorized || settings.authorizationStatus == .provisional else { return }
-            let content = UNMutableNotificationContent()
-            content.title = TownL10n.string("attachment_transfer_channel", language: language)
-            content.body = row.detail(language)
-            content.interruptionLevel = .passive
-            let request = UNNotificationRequest(identifier: identifier, content: content, trigger: nil)
+            let request = UNNotificationRequest(
+                identifier: identifier, content: row.notificationContent(language: language), trigger: nil
+            )
             try? await center.add(request)
             if lastPosted[row.attempt] == nil { removeNotice(identifier) }
         }

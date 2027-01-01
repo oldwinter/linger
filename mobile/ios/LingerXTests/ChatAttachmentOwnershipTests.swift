@@ -1,8 +1,11 @@
 import Foundation
 import LingerCoreBridge
+import LingerDesignSystem
 import LingerDomain
 @testable import LingerFeatures
+import SwiftUI
 import UniformTypeIdentifiers
+import UserNotifications
 import XCTest
 
 /// No network or device credentials. All owners deliberately reuse the same room,
@@ -1776,5 +1779,125 @@ final class ChatAttachmentOwnershipTests: XCTestCase {
         XCTAssertFalse(lockedCopied)
         XCTAssertEqual(copiedTexts, ["hello-one"])
         XCTAssertNil(store.toastMessage)
+    }
+}
+
+@MainActor
+final class AttachmentDownloadsTests: XCTestCase {
+    private let file = MessageAttachmentDTO(
+        documentVersionId: "v1", filename: "review.pdf", sizeBytes: 100,
+        sha256: String(repeating: "a", count: 64), available: true
+    )
+    // Same scope, document version, checksum and size as the Android cache fixture.
+    private let path = "media/attachments-v1-8ed3f6ad685b959ead7022518e1af76cd816f8e8ec7ccdda1ed4018e8f2223f8/"
+        + "049e73d9cc97d056d5bd46f027b18613acffa1c8700b30c1b2b33c3042851ccf"
+
+    private func startDownload() throws -> (LingerAppStore, WorkspaceLease) {
+        let store = LingerAppStore(
+            bridge: MockCoreBridge(), launchConfig: LaunchConfiguration(demoMode: false),
+            modeStorage: InMemoryKeyValueStorage(), hadPriorCoreDataDirectory: false,
+            lockStorage: InMemoryKeyValueStorage(), draftsSecretStore: InMemorySecretStore()
+        )
+        var core = CoreScopeDTO(
+            activeHost: HostProfileDTO(id: "studio", accountId: "user", tenantId: "team"),
+            phase: "connected", online: true, tenantId: "team",
+            identity: CurrentIdentityDTO(account: AccountRefDTO(id: "user"))
+        )
+        core.workspaceScope = "alpha"
+        core.workspaceGeneration = 7
+        core.workspaceVerified = true
+        store.core = core
+        store.workspaceLease = core.makeWorkspace()
+        let workspace = try XCTUnwrap(store.attachmentWorkspace)
+        store.attachmentDownloads.send(.download, file: file, workspace: workspace, store: store)
+        return (store, workspace)
+    }
+
+    private func event(
+        _ state: String, id: UInt64 = 1, bytes: Int64 = 42, path: String? = nil, code: String? = nil
+    ) -> AttachmentProgress {
+        AttachmentProgress(
+            scope: "alpha", generation: 7, id: id, version: "v1", state: state,
+            downloaded: bytes, total: 100, percent: Int(bytes), cacheHit: false, path: path, code: code
+        )
+    }
+
+    func testResumeRejectsPreviousWriterAndRequiresVerifiedLocalFile() throws {
+        let (store, workspace) = try startDownload()
+        let downloads = store.attachmentDownloads
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        store.coreCacheDirPath = root.path
+        let url = root.appendingPathComponent(path)
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data(repeating: 0, count: 100).write(to: url)
+
+        let first = try XCTUnwrap(downloads.transfers["v1"])
+        XCTAssertEqual(first.phase, .queued)
+        downloads.accept(event("downloading"), store: store)
+        XCTAssertEqual(downloads.transfers["v1"]?.phase, .downloading)
+        downloads.send(.pause, file: file, workspace: workspace, store: store)
+        downloads.accept(event("paused"), store: store)
+        XCTAssertEqual(downloads.transfers["v1"]?.phase, .paused)
+        XCTAssertEqual(downloads.transfers["v1"]?.downloaded, 42)
+        downloads.send(.resume, file: file, workspace: workspace, store: store)
+        XCTAssertNotEqual(downloads.transfers["v1"]?.attempt, first.attempt)
+        downloads.accept(event("completed", bytes: 100, path: path), store: store)
+        XCTAssertEqual(downloads.transfers["v1"]?.phase, .queued)
+        downloads.accept(event("downloading", id: 2, bytes: 64), store: store)
+        XCTAssertEqual(downloads.transfers["v1"]?.percent, 64)
+        downloads.accept(event("verifying", id: 2, bytes: 100), store: store)
+        XCTAssertEqual(downloads.transfers["v1"]?.phase, .verifying)
+        downloads.accept(event("completed", id: 2, bytes: 100, path: path), store: store)
+        let cached = try XCTUnwrap(downloads.transfers["v1"])
+        XCTAssertEqual(cached.phase, .cached)
+        XCTAssertEqual(cached.verifiedURL(cache: root.path, scope: "alpha")?.path, url.resolvingSymlinksInPath().path)
+        XCTAssertNil(cached.verifiedURL(cache: root.path, scope: "other"))
+        try Data([1]).write(to: url)
+        XCTAssertNil(cached.verifiedURL(cache: root.path, scope: "alpha"))
+    }
+
+    func testBackgroundProgressIsThrottledAndClearedOnAuthLoss() throws {
+        let (store, _) = try startDownload()
+        let downloads = store.attachmentDownloads
+        downloads.accept(event("downloading"), store: store)
+        let row = try XCTUnwrap(downloads.transfers["v1"])
+        let notice = row.notificationContent(language: .en)
+        XCTAssertEqual(notice.title, "Attachment downloads")
+        XCTAssertEqual(notice.body, "42 B / 100 B · 42%")
+        XCTAssertEqual(notice.interruptionLevel, .passive)
+        downloads.enterBackground(store: store)
+        let posted = try XCTUnwrap(downloads.lastPosted[row.attempt])
+        downloads.accept(event("downloading", bytes: 43), store: store)
+        XCTAssertEqual(downloads.lastPosted[row.attempt], posted)
+        downloads.accept(event("failed", code: "UNAUTHORIZED"), store: store)
+        XCTAssertTrue(downloads.transfers.isEmpty)
+        XCTAssertTrue(downloads.revoked.isEmpty)
+        XCTAssertTrue(downloads.lastPosted.isEmpty)
+        downloads.accept(event("downloading", bytes: 80), store: store)
+        XCTAssertTrue(downloads.transfers.isEmpty)
+    }
+
+    func testSourceLabelsSeparateExecutionFromTeamHubStorage() {
+        let computers = [
+            TargetComputerOptionDTO(computerId: "studio", displayName: "Studio", status: "online"),
+            TargetComputerOptionDTO(computerId: "linux", displayName: "Workstation", status: "offline"),
+        ]
+        func label(_ target: String?) -> AttachmentSourceLabel {
+            let problem = TargetComputerGuard.evaluateTargetProblem(
+                targetComputerId: target, computers: computers, computersLoaded: true
+            )
+            return AttachmentSourceLabel(target: target, computers: computers, problem: problem, ink: .primary, onSwitch: {})
+        }
+        let studio = label("studio").labels(language: .en)
+        let offline = label("linux").labels(language: .en)
+        XCTAssertEqual(studio.execution, "Execution computer · Studio")
+        XCTAssertNil(studio.fallback)
+        XCTAssertEqual(offline.execution, "Execution computer · Workstation")
+        XCTAssertEqual(offline.source, studio.source)
+        XCTAssertEqual(offline.source, "Files upload to and download from the shared TeamHub space.")
+        XCTAssertEqual(offline.fallback, "This computer is offline or unavailable. Your files stay accessible in TeamHub.")
+        XCTAssertEqual(label(nil).labels(language: .en).execution, "Execution computer · Agent default")
+        XCTAssertNotNil(label("removed").labels(language: .en).fallback)
     }
 }
