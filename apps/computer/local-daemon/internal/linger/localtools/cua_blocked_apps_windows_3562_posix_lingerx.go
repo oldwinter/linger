@@ -396,6 +396,9 @@ func expandPosixEnvArgsWithBindings(args []string) (cmdArgv []string, bindings [
 }
 
 func isHighRiskPosixRuntimeEnvVar(name string) bool {
+	if isPosixBashFuncEnvName(name) {
+		return true
+	}
 	switch name {
 	case "BASH_ENV", "ENV", "ZDOTDIR", "PERL5OPT", "RUBYOPT", "NODE_OPTIONS",
 		"PYTHONSTARTUP", "LD_PRELOAD", "LD_LIBRARY_PATH", "LD_AUDIT", "LD_DYNAMIC_WEAK",
@@ -454,6 +457,10 @@ func inspectPosixRuntimeEnvBindings(bindings []posixEnvBinding, targetExe string
 		}
 		if strings.HasPrefix(b.name, "GIT_") {
 			gitBindings = append(gitBindings, b)
+		}
+		if isPosixBashFuncEnvName(b.name) {
+			out = append(out, windowsFailClosedBlockedAppDesktop("POSIX exported bash function env var "+b.name))
+			continue
 		}
 		switch b.name {
 		case "BASH_ENV", "ENV", "ZDOTDIR", "PYTHONSTARTUP":
@@ -534,6 +541,7 @@ func isPosixExecConsumerCommand(head string) bool {
 		isPosixScriptInterpreter(head) ||
 		isPosixExternalWrapper(head) ||
 		isPosixGitCommand(head) ||
+		isPosixExecTool3603(head) ||
 		isWindowsCmdLauncher(head) ||
 		isWindowsPowerShellLauncher(head) ||
 		isWindowsWSLWrapper(head) ||

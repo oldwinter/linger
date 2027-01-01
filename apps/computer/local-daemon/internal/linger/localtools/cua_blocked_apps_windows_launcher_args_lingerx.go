@@ -569,8 +569,8 @@ func analyzeWindowsCommandInvocationWithFallback(exe string, args []string, quot
 			}
 			return append(exeCands, cands...), true
 		}
-		if isPosixGitCommand(exe) {
-			cands, ok := analyzePosixGitArgsWithFallback(args, depth, allowTailFallback)
+		if isPosixGitCommand(exe) || isPosixExecTool3603(exe) {
+			cands, ok := analyzePosixExecToolWithFallback(exe, args, depth, allowTailFallback)
 			if !ok {
 				return nil, false
 			}

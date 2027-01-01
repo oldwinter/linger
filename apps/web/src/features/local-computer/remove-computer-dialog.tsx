@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { ModalDialog } from "@/components/ui/modal-dialog";
@@ -24,6 +24,7 @@ import {
 } from "./remove-computer-agent-row";
 import {
   type AgentMovePlan,
+  removeComputerErrorMessage,
   useMoveAgentsThenRemove,
 } from "./use-move-agents-then-remove";
 
@@ -67,6 +68,7 @@ export function RemoveComputerDialog({
     ),
   );
   const move = useMoveAgentsThenRemove({ client, tenantId });
+  const confirmingRef = useRef(false);
   const busy = move.running || pending;
   const plans = rows.map((row) => {
     const agent = agents.find((item) => item.actor.id === row.actor.id) ?? row;
@@ -120,15 +122,20 @@ export function RemoveComputerDialog({
             : t(computersMessages.moveAndRemove, { count: moves });
 
   async function confirm() {
-    if (!ready || busy) return;
-    const complete = await move.run(
-      plans.flatMap(({ plan }) => (plan ? [plan] : [])),
-    );
-    if (complete) onConfirm();
+    if (!ready || busy || confirmingRef.current) return;
+    confirmingRef.current = true;
+    try {
+      const complete = await move.run(
+        plans.flatMap(({ plan }) => (plan ? [plan] : [])),
+      );
+      if (complete) onConfirm();
+    } finally {
+      confirmingRef.current = false;
+    }
   }
 
   function requestClose() {
-    if (!busy) onClose();
+    if (!busy && !confirmingRef.current) onClose();
   }
 
   return (
@@ -204,7 +211,7 @@ export function RemoveComputerDialog({
         ) : null}
         {error ? (
           <p className="text-sm text-app-danger" role="alert">
-            {error.message}
+            {removeComputerErrorMessage(error, t)}
           </p>
         ) : null}
       </div>

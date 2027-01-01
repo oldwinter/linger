@@ -33,6 +33,8 @@ func analyzePosixPerlCode(code string, depth int, allowTailFallback bool) []*per
 		braceMatches = computeSimpleBraceMatches(trimmed)
 	}
 	perlRegexAllowed := true
+	prevSigilOrSubscript := false
+	var braceIsBlock []bool
 	inQuote := byte(0)
 	for i := 0; i < n; i++ {
 		ch := trimmed[i]
@@ -44,6 +46,7 @@ func analyzePosixPerlCode(code string, depth int, allowTailFallback bool) []*per
 			if ch == inQuote {
 				inQuote = 0
 				perlRegexAllowed = false
+				prevSigilOrSubscript = false
 			}
 			continue
 		}
@@ -54,13 +57,19 @@ func analyzePosixPerlCode(code string, depth int, allowTailFallback bool) []*per
 			continue
 		}
 		if ch == '/' && perlRegexAllowed {
-			body, afterFlags, _ := skipPerlBareRegex(trimmed, i)
-			if body != "" {
-				out = append(out, inspectPerlRegexCodeAssertions(body, depth, allowTailFallback)...)
-				out = append(out, inspectPerlInterpolatedString(body, depth, allowTailFallback)...)
+			body, afterFlags, closed := skipPerlBareRegex(trimmed, i)
+			if closed {
+				if body != "" {
+					out = append(out, inspectPerlRegexCodeAssertions(body, depth, allowTailFallback)...)
+					out = append(out, inspectPerlInterpolatedString(body, depth, allowTailFallback)...)
+				}
+				perlRegexAllowed = false
+				prevSigilOrSubscript = false
+				i = afterFlags - 1
+				continue
 			}
-			perlRegexAllowed = false
-			i = afterFlags - 1
+			perlRegexAllowed = true
+			prevSigilOrSubscript = false
 			continue
 		}
 		if ch == '\'' {
@@ -298,13 +307,32 @@ func analyzePosixPerlCode(code string, depth int, allowTailFallback bool) []*per
 				}
 			}
 			perlRegexAllowed = isDirectWord && isPerlRegexTriggerKeyword(word)
+			prevSigilOrSubscript = prevSig == '$' || prevSig == '@'
 			i = end - 1
+			continue
+		}
+		if ch == '{' {
+			braceIsBlock = append(braceIsBlock, !prevSigilOrSubscript)
+			perlRegexAllowed = true
+			prevSigilOrSubscript = false
+			continue
+		}
+		if ch == '}' {
+			isBlock := true
+			if len(braceIsBlock) > 0 {
+				isBlock = braceIsBlock[len(braceIsBlock)-1]
+				braceIsBlock = braceIsBlock[:len(braceIsBlock)-1]
+			}
+			perlRegexAllowed = isBlock
+			prevSigilOrSubscript = !isBlock
 			continue
 		}
 		if ch == '\n' {
 			perlRegexAllowed = true
+			prevSigilOrSubscript = false
 		} else if ch != ' ' && ch != '\t' && ch != '\r' {
-			perlRegexAllowed = strings.IndexByte("=([{,;?:!~&|^+-*%<>./", ch) >= 0
+			perlRegexAllowed = strings.IndexByte("=([,;?:!~&|^+-*%<>./", ch) >= 0
+			prevSigilOrSubscript = ch == ']' || (ch == '>' && i > 0 && trimmed[i-1] == '-')
 		}
 	}
 	return out
@@ -515,7 +543,22 @@ func analyzePosixSedScript(script string, depth int, allowTailFallback bool) []*
 			}
 			delim := script[i]
 			i++
-			i = skipSedRegexAddress(script, i, delim)
+			if cmd == 's' {
+				i = skipSedRegexAddress(script, i, delim)
+			} else {
+				// `y/src/dst/` uses literal character sets, never `[...]` regex classes.
+				for i < n {
+					if script[i] == '\\' && i+1 < n {
+						i += 2
+						continue
+					}
+					if script[i] == delim {
+						i++
+						break
+					}
+					i++
+				}
+			}
 			replStart := i
 			for i < n {
 				if script[i] == '\\' && i+1 < n {
@@ -531,6 +574,9 @@ func analyzePosixSedScript(script string, depth int, allowTailFallback bool) []*
 			if i < n && script[i] == delim {
 				i++
 			}
+			if cmd == 'y' {
+				break
+			}
 			flagStart := i
 			flagEnd := i
 			for i < n && isASCIIIdentChar(script[i]) {
@@ -543,7 +589,7 @@ func analyzePosixSedScript(script string, depth int, allowTailFallback bool) []*
 				i++
 				flagEnd = i
 			}
-			if cmd == 's' && strings.ContainsRune(script[flagStart:flagEnd], 'e') {
+			if strings.ContainsRune(script[flagStart:flagEnd], 'e') {
 				if strings.TrimSpace(repl) != "" {
 					out = append(out, analyzePosixEmbeddedCommand(repl, depth, allowTailFallback)...)
 				}

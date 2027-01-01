@@ -109,17 +109,77 @@ func (s *AppStore) SetTestUpdateOutboxPayloadHook(fn func(ctx context.Context, c
 	s.mu.Unlock()
 }
 
-func (s *AppStore) updateOutboxPayload(ctx context.Context, cs *cache.Store, id int64, payload any) error {
+type pausedOutboxPersistResult struct {
+	payload    messageOutboxPayload
+	rowMissing bool
+	shouldDrop bool
+	readErr    error
+	persistErr error
+}
+
+func (s *AppStore) persistPausedOutboxUnderCacheMu(
+	ctx context.Context,
+	session OutboxSession,
+	itemID int64,
+	roomID string,
+	pl messageOutboxPayload,
+	code string,
+	requireExistingMarker bool,
+) pausedOutboxPersistResult {
 	s.mu.RLock()
 	hook := s.testUpdateOutboxPayloadHook
 	s.mu.RUnlock()
 
 	s.cacheWriteMu.Lock()
 	defer s.cacheWriteMu.Unlock()
-	if hook != nil {
-		return hook(ctx, cs, id, payload)
+
+	if requireExistingMarker {
+		if _, stillPaused := s.lookupPausedTargetOutbox(session, itemID); !stillPaused {
+			return pausedOutboxPersistResult{payload: pl, rowMissing: true}
+		}
 	}
-	return cs.UpdateOutboxPayload(ctx, id, payload)
+	if session.Cache != nil {
+		liveItem, exists, getErr := session.Cache.GetOutboxItem(ctx, itemID)
+		if getErr != nil {
+			// Fail closed: never fall back to an unverified caller payload snapshot
+			// that could overwrite a scrubbed SQLite row or resurrect a withdrawn draft.
+			return pausedOutboxPersistResult{payload: pl, readErr: getErr}
+		}
+		if !exists {
+			s.clearPausedTargetOutboxItem(itemID)
+			return pausedOutboxPersistResult{payload: pl, rowMissing: true}
+		}
+		var reloaded messageOutboxPayload
+		if uErr := json.Unmarshal([]byte(liveItem.PayloadJSON), &reloaded); uErr != nil {
+			return pausedOutboxPersistResult{payload: pl, readErr: uErr}
+		}
+		pl = reloaded
+	}
+	if strings.TrimSpace(roomID) != "" {
+		if withdrawn := s.retractedSetForRoom(roomID); len(withdrawn) > 0 {
+			if cleaned, changed, shouldDrop := CleanOutboxPayloadForRetracted(pl, withdrawn); changed {
+				if shouldDrop {
+					return pausedOutboxPersistResult{payload: pl, shouldDrop: true}
+				}
+				pl = cleaned
+			}
+		}
+	}
+	pl.TargetRevalidationCode = code
+	var persistErr error
+	if hook != nil {
+		persistErr = hook(ctx, session.Cache, itemID, pl)
+	} else if session.Cache != nil {
+		persistErr = session.Cache.UpdateOutboxPayload(ctx, itemID, pl)
+	}
+	s.recordPausedTargetOutbox(session, itemID, pausedOutboxMarker{
+		roomID:           roomID,
+		targetComputerID: strings.TrimSpace(pl.TargetComputerID),
+		code:             code,
+		persisted:        (session.Cache != nil || hook != nil) && persistErr == nil,
+		persistErr:       persistErr,
+	})
+	return pausedOutboxPersistResult{payload: pl, persistErr: persistErr}
 }
 
 func (s *AppStore) recordPausedTargetOutbox(session OutboxSession, itemID int64, marker pausedOutboxMarker) {
@@ -422,12 +482,48 @@ func (s *AppStore) preflightOutboxTargetComputer(
 	// Already paused awaiting explicit user revalidation: never blindly retry
 	// or strip target_computer_id on subsequent automatic drains.
 	if code := strings.TrimSpace(pl.TargetRevalidationCode); code != "" {
-		s.recordPausedTargetOutbox(session, item.ID, pausedOutboxMarker{
-			roomID:           roomID,
-			targetComputerID: targetID,
-			code:             code,
-			persisted:        true,
-		})
+		if session.Cache != nil {
+			s.cacheWriteMu.Lock()
+			liveItem, exists, getErr := session.Cache.GetOutboxItem(dCtx, item.ID)
+			if getErr != nil {
+				s.cacheWriteMu.Unlock()
+				if *firstTargetErr == nil {
+					*firstTargetErr = getErr
+				}
+				return cache.ErrStopOutboxDrain
+			}
+			if !exists {
+				s.clearPausedTargetOutboxItem(item.ID)
+				s.cacheWriteMu.Unlock()
+				return cache.ErrSkipOutboxItem
+			}
+			var reloaded messageOutboxPayload
+			if uErr := json.Unmarshal([]byte(liveItem.PayloadJSON), &reloaded); uErr != nil {
+				s.cacheWriteMu.Unlock()
+				if *firstTargetErr == nil {
+					*firstTargetErr = uErr
+				}
+				return cache.ErrStopOutboxDrain
+			}
+			if strings.TrimSpace(reloaded.TargetRevalidationCode) == "" {
+				s.cacheWriteMu.Unlock()
+				return cache.ErrSkipOutboxItem
+			}
+			s.recordPausedTargetOutbox(session, item.ID, pausedOutboxMarker{
+				roomID:           roomID,
+				targetComputerID: targetID,
+				code:             code,
+				persisted:        true,
+			})
+			s.cacheWriteMu.Unlock()
+		} else {
+			s.recordPausedTargetOutbox(session, item.ID, pausedOutboxMarker{
+				roomID:           roomID,
+				targetComputerID: targetID,
+				code:             code,
+				persisted:        true,
+			})
+		}
 		if *firstTargetErr == nil {
 			*firstTargetErr = &TargetComputerError{Code: code, ComputerID: targetID}
 		}
@@ -436,17 +532,22 @@ func (s *AppStore) preflightOutboxTargetComputer(
 	if marker, paused := s.lookupPausedTargetOutbox(session, item.ID); paused {
 		persistErr := marker.persistErr
 		if !marker.persisted && session.Cache != nil {
-			plCopy := *pl
-			plCopy.TargetRevalidationCode = marker.code
-			if retryErr := s.updateOutboxPayload(dCtx, session.Cache, item.ID, plCopy); retryErr == nil {
-				marker.persisted = true
-				marker.persistErr = nil
-				persistErr = nil
-			} else {
-				marker.persistErr = retryErr
-				persistErr = retryErr
+			res := s.persistPausedOutboxUnderCacheMu(dCtx, session, item.ID, roomID, *pl, marker.code, true)
+			if res.readErr != nil {
+				if *firstTargetErr == nil {
+					*firstTargetErr = res.readErr
+				}
+				return cache.ErrStopOutboxDrain
 			}
-			s.recordPausedTargetOutbox(session, item.ID, marker)
+			if res.rowMissing {
+				return cache.ErrSkipOutboxItem
+			}
+			if res.shouldDrop {
+				s.setStatusMessageForSession(session, i18n.T("state.toast.retracted_outbox_dropped"))
+				return cache.PermanentOutboxError(ErrQuotedMessageWithdrawn)
+			}
+			*pl = res.payload
+			persistErr = res.persistErr
 		}
 		if *firstTargetErr == nil {
 			*firstTargetErr = &TargetComputerError{
@@ -505,22 +606,23 @@ func (s *AppStore) pauseTargetComputerOutboxItem(
 	origErr error,
 	firstTargetErr *error,
 ) error {
+	res := s.persistPausedOutboxUnderCacheMu(dCtx, session, item.ID, roomID, pl, code, false)
+	if res.readErr != nil {
+		if *firstTargetErr == nil {
+			*firstTargetErr = res.readErr
+		}
+		return cache.ErrStopOutboxDrain
+	}
+	if res.rowMissing {
+		return cache.ErrSkipOutboxItem
+	}
+	if res.shouldDrop {
+		s.setStatusMessageForSession(session, i18n.T("state.toast.retracted_outbox_dropped"))
+		return cache.PermanentOutboxError(ErrQuotedMessageWithdrawn)
+	}
+	pl = res.payload
+	persistErr := res.persistErr
 	targetID := strings.TrimSpace(pl.TargetComputerID)
-	s.recordPausedTargetOutbox(session, item.ID, pausedOutboxMarker{
-		roomID:           roomID,
-		targetComputerID: targetID,
-		code:             code,
-		persisted:        false,
-	})
-	pl.TargetRevalidationCode = code
-	persistErr := s.updateOutboxPayload(dCtx, session.Cache, item.ID, pl)
-	s.recordPausedTargetOutbox(session, item.ID, pausedOutboxMarker{
-		roomID:           roomID,
-		targetComputerID: targetID,
-		code:             code,
-		persisted:        persistErr == nil,
-		persistErr:       persistErr,
-	})
 
 	// Restore draft text + pinned target_computer_id into the room composer when
 	// the user has not typed a newer draft, ensuring zero lost text on relaunch.
@@ -531,29 +633,35 @@ func (s *AppStore) pauseTargetComputerOutboxItem(
 		s.mu.Lock()
 		if s.sameWorkspaceSessionLocked(session) {
 			if strings.TrimSpace(s.roomDrafts[roomID]) == "" {
-				if s.roomDrafts == nil {
-					s.roomDrafts = map[string]string{}
+				candText := pl.RawMessage
+				candMeta := s.roomDraftMeta[roomID]
+				candMeta.TargetComputerID = targetID
+				if len(pl.ContextMessageIDs) > 0 && candMeta.ReplyToID == "" {
+					candMeta.ReplyToID = strings.TrimSpace(pl.ContextMessageIDs[0])
 				}
-				if s.roomDraftMeta == nil {
-					s.roomDraftMeta = map[string]RoomDraftMeta{}
+				if len(pl.InlineQuotes) > 0 && len(candMeta.InlineQuotes) == 0 {
+					candMeta.InlineQuotes = append([]InlineQuote(nil), pl.InlineQuotes...)
 				}
-				s.roomDrafts[roomID] = pl.RawMessage
-				meta := s.roomDraftMeta[roomID]
-				meta.TargetComputerID = targetID
-				if len(pl.ContextMessageIDs) > 0 && meta.ReplyToID == "" {
-					meta.ReplyToID = strings.TrimSpace(pl.ContextMessageIDs[0])
+				if tombstones := s.retractedSetForRoomLocked(roomID); len(tombstones) > 0 {
+					candText, candMeta, _, _ = CleanDraftForRetracted(candText, candMeta, tombstones)
 				}
-				if len(pl.InlineQuotes) > 0 && len(meta.InlineQuotes) == 0 {
-					meta.InlineQuotes = append([]InlineQuote(nil), pl.InlineQuotes...)
-				}
-				s.roomDraftMeta[roomID] = meta
-				s.roomDraftSeq[roomID]++
-				restored = true
-				restoredText = pl.RawMessage
-				restoredMeta = RoomDraftMeta{
-					ReplyToID:        meta.ReplyToID,
-					InlineQuotes:     append([]InlineQuote(nil), meta.InlineQuotes...),
-					TargetComputerID: meta.TargetComputerID,
+				if strings.TrimSpace(candText) != "" || strings.TrimSpace(pl.RawMessage) == "" {
+					if s.roomDrafts == nil {
+						s.roomDrafts = map[string]string{}
+					}
+					if s.roomDraftMeta == nil {
+						s.roomDraftMeta = map[string]RoomDraftMeta{}
+					}
+					s.roomDrafts[roomID] = candText
+					s.roomDraftMeta[roomID] = candMeta
+					s.roomDraftSeq[roomID]++
+					restored = true
+					restoredText = candText
+					restoredMeta = RoomDraftMeta{
+						ReplyToID:        candMeta.ReplyToID,
+						InlineQuotes:     append([]InlineQuote(nil), candMeta.InlineQuotes...),
+						TargetComputerID: candMeta.TargetComputerID,
+					}
 				}
 			}
 		}
@@ -612,19 +720,27 @@ func (s *AppStore) revalidatePausedTargetOutbox(
 	rid := strings.TrimSpace(roomID)
 	matchTarget := strings.TrimSpace(matchTargetComputerID)
 
-	s.mu.RLock()
-	hook := s.testUpdateOutboxPayloadHook
-	pausedInMem := make(map[int64]pausedOutboxMarker, len(s.pausedTargetOutbox))
-	for id, m := range s.pausedTargetOutbox {
-		pausedInMem[id] = m
-	}
-	s.mu.RUnlock()
-
-	var revalidatedIDs []int64
 	var firstRejectErr error
 	updated, updateErr := func() (int, error) {
 		s.cacheWriteMu.Lock()
 		defer s.cacheWriteMu.Unlock()
+		s.mu.RLock()
+		hook := s.testUpdateOutboxPayloadHook
+		pausedInMem := make(map[int64]pausedOutboxMarker, len(s.pausedTargetOutbox))
+		for id, m := range s.pausedTargetOutbox {
+			pausedInMem[id] = m
+		}
+		s.mu.RUnlock()
+		var revalidatedIDs []int64
+		defer func() {
+			if len(revalidatedIDs) > 0 {
+				s.mu.Lock()
+				for _, id := range revalidatedIDs {
+					delete(s.pausedTargetOutbox, id)
+				}
+				s.mu.Unlock()
+			}
+		}()
 		items, err := cs.ListOutboxByKind(ctx, "message.create")
 		if err != nil {
 			return 0, err
@@ -692,14 +808,6 @@ func (s *AppStore) revalidatePausedTargetOutbox(
 		}
 		return count, nil
 	}()
-
-	if len(revalidatedIDs) > 0 {
-		s.mu.Lock()
-		for _, id := range revalidatedIDs {
-			delete(s.pausedTargetOutbox, id)
-		}
-		s.mu.Unlock()
-	}
 	if updateErr != nil {
 		return updated, updateErr
 	}

@@ -49,6 +49,12 @@ func analyzePosixHereStringsForCommandWithForce(argv []string, hereStrings []str
 			out = append(out, analyzePosixGdbCommand(trimmed, depth+1, allowTailFallback)...)
 		case "make", "gmake":
 			out = append(out, analyzePosixMakeEval(trimmed, depth+1, allowTailFallback)...)
+		case "sqlite3":
+			out = append(out, analyzePosixSqlite3Script(trimmed, depth+1, allowTailFallback)...)
+		case "m4", "gm4":
+			out = append(out, analyzePosixM4Script(trimmed, depth+1, allowTailFallback)...)
+		case "ed":
+			out = append(out, analyzePosixEdScript(trimmed, depth+1, allowTailFallback)...)
 		default:
 			if strings.HasPrefix(base, "python3.") || strings.HasPrefix(base, "python2.") {
 				out = append(out, analyzePosixPythonCode(trimmed)...)
@@ -193,6 +199,9 @@ const (
 	posixScriptInterpTclsh
 	posixScriptInterpGdb
 	posixScriptInterpMake
+	posixScriptInterpSqlite3
+	posixScriptInterpM4
+	posixScriptInterpEd
 )
 
 func posixScriptInterpreterKindForExe(exe string) posixScriptInterpreterKind {
@@ -220,6 +229,12 @@ func posixScriptInterpreterKindForExe(exe string) posixScriptInterpreterKind {
 		return posixScriptInterpGdb
 	case "make", "gmake":
 		return posixScriptInterpMake
+	case "sqlite3":
+		return posixScriptInterpSqlite3
+	case "m4", "gm4":
+		return posixScriptInterpM4
+	case "ed":
+		return posixScriptInterpEd
 	default:
 		if strings.HasPrefix(base, "python3.") || strings.HasPrefix(base, "python2.") {
 			return posixScriptInterpPython
@@ -508,7 +523,7 @@ func analyzePosixAwkProgram(prog string, depth int, allowTailFallback bool) []*p
 		if ch == '\n' {
 			awkRegexAllowed = true
 		} else if ch != ' ' && ch != '\t' && ch != '\r' {
-			awkRegexAllowed = strings.IndexByte(",;({[!~&=|?:+-*%", ch) >= 0
+			awkRegexAllowed = strings.IndexByte(",;({}[!~&=|?:+-*%}", ch) >= 0
 		}
 	}
 	return out
@@ -632,6 +647,12 @@ func analyzePosixScriptInterpreterWithFallback(exe string, args []string, depth 
 		return analyzePosixGdbArgs(args, depth, allowTailFallback), true
 	case posixScriptInterpMake:
 		return analyzePosixMakeArgs(args, depth, allowTailFallback), true
+	case posixScriptInterpSqlite3:
+		return analyzePosixSqlite3Args(args, depth, allowTailFallback), true
+	case posixScriptInterpM4:
+		return analyzePosixM4Args(args, depth, allowTailFallback), true
+	case posixScriptInterpEd:
+		return analyzePosixEdArgs(args, depth, allowTailFallback), true
 	default:
 		return nil, false
 	}

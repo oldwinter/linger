@@ -269,8 +269,16 @@ func TestPropertyOperationSandboxPolicyConstruction_e769aeea6(t *testing.T) {
 
 		if workIsAbs {
 			cliDir := filepath.Join(workDir, ".teamhub", "cli")
-			if slices.Contains(policy.ReadOnlyPaths, cliDir) != hasTeamHubCLI {
-				rt.Fatalf(".teamhub/cli in ReadOnlyPaths = %v, want %v", slices.Contains(policy.ReadOnlyPaths, cliDir), hasTeamHubCLI)
+			wantCLISealed := hasTeamHubCLI && (readOnlySweep || runtime.GOOS != "linux")
+			if slices.Contains(policy.ReadOnlyPaths, cliDir) != wantCLISealed {
+				rt.Fatalf(".teamhub/cli in ReadOnlyPaths = %v, want %v (goos=%s readOnlySweep=%v hasTeamHubCLI=%v)", slices.Contains(policy.ReadOnlyPaths, cliDir), wantCLISealed, runtime.GOOS, readOnlySweep, hasTeamHubCLI)
+			}
+			for _, goos := range []string{"darwin", "windows", "linux"} {
+				gotRO := appendContextWorkspaceReadOnlyPathsForOS(nil, goos, spec, readOnlySweep)
+				wantOSCLISealed := hasTeamHubCLI && (readOnlySweep || goos != "linux")
+				if slices.Contains(gotRO, cliDir) != wantOSCLISealed {
+					rt.Fatalf("appendContextWorkspaceReadOnlyPathsForOS(%s, readOnlySweep=%v) .teamhub/cli = %v, want %v", goos, readOnlySweep, slices.Contains(gotRO, cliDir), wantOSCLISealed)
+				}
 			}
 		}
 		if homeIsAbs && native.IsBYORACPRuntime(prov) {

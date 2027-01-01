@@ -4,13 +4,14 @@
 
 ## 本地模型与模型库
 
-前往 **Settings › Models**（`/t/:tenantId/settings/models`），选择顶部目标 **Local Computer**（支持按名称搜索及 `All / Online / Offline` 状态筛选），即可统一管理该电脑上的本地模型、BYOK 端点与订阅制运行时。
+前往 **Settings › Models**（`/t/:tenantId/settings/models`，工程模式下顶部分段标签整合了 **模型 `?tab=models` / 后台模型 `?tab=routing` / 统一网关 `?tab=gateway`**），选择顶部目标 **Local Computer**（支持按名称搜索及 `All / Online / Offline` 状态筛选），即可统一管理该电脑上的本地模型、自托管/BYOK 端点与订阅制运行时。
 
 ### 本地推理引擎与硬件适配
 
 - **PolyStrata / llama.cpp / oMLX 引擎**：
   - 在消费级 NVIDIA 显卡与 Apple Silicon Mac 上，**PolyStrata** 支持 MoE 专家分层缓存（高频专家常驻显存，其余位于系统内存或 SSD）与 **BasinKV** 稀疏长上下文 KV 卸载，支持 **Qwen4-35B-A3B**（原生视觉 `mmproj-BF16`、内嵌 MTP 推测解码与零思考 `none` 模式）、**Inkling 2 Mini**、**Qwen3.8-Flash-Next** 等模型在消费级设备上稳定运行 64K–256K 上下文。
-  - 在 Apple Silicon Mac 上同时支持 **oMLX** 本地原生引擎（具备 Hot RAM Cache、Paged SSD Cache、ANE Prefill 与 Memory Guard 内存保护）。
+  - 在 Apple Silicon Mac 上同时支持 **oMLX** 本地原生引擎（具备 Hot RAM Cache、Paged SSD Cache、ANE Prefill、Apple Silicon M5+ 原生 INT8/NAX A8 预填充门控与 Memory Guard 内存保护），支持**实时预填充进度上报**、**跨 Pi/网关/多模态 Worker 的端到端单请求中止（不卸载已加载模型）**、**按模型族推荐采样与纯钩子思考档位对齐**、**超过 64K 上下文的平滑本地压缩**，以及临时对话/冷探针的 `X-oMLX-Cache: off` 缓存隔离。
+  - _注（oMLX Wave 2 契约冻结与 Wave 2.5 守护进程进度）_：仅限 Apple Silicon macOS（`darwin/arm64`），Local Daemon 与 Desktop IPC 协议层现已完整合入并冻结 **oMLX Wave 2（`PR-OM3` + `PR-OM4`）** 与 **Wave 2.5 Slice A2** 能力——涵盖 Apple Silicon 智能模型推荐、MoE 卸载适配评估、按文件列表选择性下载、代次绑定的热内存/SSD 前缀缓存清理、零提示词落盘的三态 Cache X-Ray 探针、DFlash/MTP 推测解码预设（与 LoRA / MoE SSD 卸载双向互斥护栏）、结构化 HTTP 503 Metal OOM 降档诊断与 `brew install --cask omlx` 升级提示，以及新增的 **一键本机微基准测试 SSE 流**（`/omlx/bench/start|cancel`，默认 `prompt_tokens=512`、`output_tokens=128`、`runs=3`，两层前台对话独占排斥锁确保压测绝不抢占或阻塞活跃聊天）、**只读用量历史透传**（`/omlx/usage`，支持 `1h`/`6h`/`24h`/`7d`/`30d`/`all` 窗口，仅汇总计数与速率且绝不接触提示词正文）、**零重载单请求 LoRA 切换**（受控本地环回透传 `lora_adapter`，与 `dflash`/`mtp` 互斥并在旧版 422 时结构化降级）、**语义模型别名**（`additional_aliases`，最多 16 个，支持按别名直接加载/卸载）、**只读多模态嵌入能力探测**（识别 Jina v5 omni、EmbeddingGemma 2 等文本/图像/音频模态与维度）以及**按角色（对话/嵌入/辅助）隔离的 oMLX 辅助模型钉住与 1 秒有界重试预算**；外部只读附着实例自动禁用写操作，对应 Web 设置页交互面板待后续合入（技术契约见 [docs/omlx-wave2-contract.md](../omlx-wave2-contract.md)）。
 - **Model Autopilot 与模型市场**：
   - **My Models / Model Market** 会自动识别当前电脑的统一内存或独立显存、系统内存与剩余磁盘空间，标注 **Recommended / Fits right now / Best for this Mac (computer)**，并将超出硬件承载能力的模型归入 **Not available on this computer**。资格判断现会合理估算系统保留内存与可回收统一内存上限，避免误报 64 GB 内存需求或按静态总内存误拒可用设备；当硬件确不满足条件时会直接禁用选择器。
   - 每个模型卡片清晰展示参数量、内存占用、磁盘占用、下载体积与上下文长度，并支持 **Download / Pause / Resume / Start / Stop / Remove**；磁盘紧张时可使用 **Clean up unused models** 一键清理空闲或加载失败的模型文件。
@@ -21,13 +22,15 @@
   - **Settings › Models** 顶部提供 **8 个能力分类标签**——**全部**、**对话与视觉**（支持一键筛出视觉多模态 VLM 模型）、**语音识别 (ASR)**、**语音合成 (TTS)**、**向量与重排**、**文字识别 (OCR)**、**图像与视频** 与 **自定义**，并新增 **VAD（语音活动检测）卡片**与统一内存池用量拆解；**ASR / TTS** 与 **Settings › 语音** 双向实时同步；多模态引擎按宿主机平台如实标注支持状态（如 Apple Silicon MLX 的 `oMLX`、`mflux`、`mlx-video` 仅支持 `darwin/arm64`）。
   - **跨平台 ONNX 向量、重排与 PP-OCRv6 离线文字识别（已正式上线）**：内置跨平台 ONNX 引擎，原生支持 **`Qwen3-Embedding-0.6B`** 向量嵌入、**`Qwen3-Reranker`** 结果重排与 **`PP-OCRv6`** 离线文字识别（支持 PNG / JPEG / WebP / BMP / TIFF；自动接入本地检索并在加速异常时回退 CPU）。在 **文字识别 (OCR)** 标签页内置 ≤ 2.5 MB 图片实时试测区（展示识别耗时、逐行结果与置信度），同步提供 `teamhub ocr <image>` CLI 离线识图。
   - **全维本地语音引擎**：原生接入跨平台 **Sherpa-ONNX** 引擎的 **FunASR Nano（ASR）** 与 **Kokoro v1.1（中英文混读 TTS，含 8 款中英音色与中英混读试听）**，以及 Apple Silicon 专属 **MLX Audio 8-bit** 引擎的 **Qwen3-ASR 1.7B** 与 **Qwen3-TTS CustomVoice（含中/英/日/韩及方言音色）**；下载前自动检查保存位置磁盘空间并随模型补齐缺失语音组件。
-  - **开放式自定义本地模型（Hugging Face / ModelScope 与本机目录）**：在 **自定义** 标签页可按标准 `作者/模型名` 先探测任意 Hugging Face / ModelScope 仓库（识别权重格式、推荐引擎与体积）再一键下载安装；也可**安全只读引用**本机已有权重目录（不复制移动、禁止软链接、取消登记绝不删除原目录；飞行模式下仍支持导入本机目录），能力与 `teamhub models custom` CLI 完全对齐。
-  - **免加载运行参数预设与单模型 oMLX 内存/KV 缓存上限（仅 LingerX Desktop，非 Labs）**：在 **Settings › Models** 展开任意模型详情时，可在 **运行参数预设（日常模式默认折叠于「默认运行设置 › 展开调整」）** 中按**目录模型 ID 严格隔离**地预配运行参数（离线与飞行模式可用，同系列不同量化版本互不串用；已加载会话自动冻结当前快照，修改「下次加载生效」不会干扰正在进行的对话）：
-    - **受托管引擎通用参数**（oMLX / llama.cpp / PolyStrata / Strata / MLX）：**上下文长度**（`512–262,144`，快捷档 `8K / 16K / 32K / 64K`，按模型原生上限自动封顶）、**温度（Temperature）**（`0.0–2.0`，快捷档 `0.2 / 0.7 / 1.0`）、**最大输出长度**（`64–131,072`，快捷档 `2048 / 4096 / 8192`）。
+  - **开放式自定义本地模型（Hugging Face / ModelScope 与本机只读目录复用）**：在 **自定义** 标签页可按标准 `作者/模型名` 先探测任意 Hugging Face / ModelScope 仓库（识别权重格式、推荐引擎与体积）再一键下载安装；同时，桌面端 **Settings › 模型 › 本地模型** 页面新增 **复用电脑上已有的模型目录（只读）** 面板，可直接添加电脑上已有的外部权重目录进行只读扫描（支持 `.gguf` / Ollama `sha256-*` 与带 `config.json` 的基础 `.safetensors` 权重，不复制不修改、跳过托管目录重叠路径并自动隐藏重复模型；点击 **移除引用（保留原文件）** 仅解绑索引，绝不删除磁盘原文件；飞行模式下同样可用），与 `teamhub models custom` CLI 能力对齐。
+  - **VLM 视觉加载失败时的本机纯文字安全恢复（仅桌面端托管本地模型）**：当托管本地多模态视觉模型因内存/显存不足（`vision_memory`）或视觉投影器/编码器启动失败（`vision_projector`）而未能加载时，Daemon 会先彻底排空并释放失败加载占用的内存，随后在模型页展示 5 分钟有效的授权提示卡——你可以点击 **改用纯文字继续**（仅在本机以 `skip_vision_encoder` 重新加载同一模型处理文字，**绝不静默改用云端**，原输入与图片完整保留）或点击 **取消**。
+  - **免加载运行参数预设、分模型空闲 TTL、JIT LRU 上限与单模型 oMLX 内存/KV 缓存上限（仅 LingerX Desktop，非 Labs）**：在 **Settings › Models** 展开任意模型详情时，可在 **运行参数预设（日常模式默认折叠于「默认运行设置 › 展开调整」）** 中按**目录模型 ID 严格隔离**地预配运行参数（离线与飞行模式可用，同系列不同量化版本互不串用；已加载会话自动冻结当前快照，修改「下次加载生效」不会干扰正在进行的对话）：
+    - **受托管引擎通用参数**（oMLX / llama.cpp / PolyStrata / Strata / MLX）：**上下文长度**（`512–262,144`，快捷档 `8K / 16K / 32K / 64K`，按模型原生上限自动封顶）、**温度（Temperature）**（`0.0–2.0`，快捷档 `0.2 / 0.7 / 1.0`）、**最大输出长度**（`64–131,072`，快捷档 `2048 / 4096 / 8192`），以及底层预设支持的 **分模型空闲卸载时间（`idle_ttl_seconds`，范围 `1–86,400` 秒）**（优先级高于全局默认空闲卸载时间；自动 JIT 加载的模型默认空闲卸载时间为 **60 秒**，并在内存需要腾挪时按 **LRU 最久未用** 自动替换最旧的空闲自动加载模型，同时严格保护手动加载、已钉住、正在服务租约或正在运行基准测试的模型不被误卸载）。
     - **Apple Silicon 受托管 oMLX 专属内存与 KV 缓存上限**：**内存上限保护（GB）**（`2–192 GB`，按主机物理内存动态封顶；自适应默认 ≤24 GiB 为 `15 GB`、≤48 GiB 为 `24 GB`）、**内存 KV 缓存上限**（`128 MB–32,768 MB`，快捷档 `512MB / 1GB / 2GB / 4GB`，自适应默认 `1GB / 2GB / 4GB`）与 **SSD KV 缓存上限**（`1–256 GB`，快捷档 `8GB / 16GB / 32GB / 64GB`，自适应默认 `32GB / 48GB / 64GB`）。
     - 支持 **保存预设**（未加载时）、**下次加载生效**、**立即应用并重载** 与 **恢复默认**；对于非托管外部引擎（Ollama / LM Studio / vLLM / 非托管 oMLX），界面明确标为 **只读外部引擎** 绝不越权修改，并提供一键 **复制参考配置**。
   - **硬件适配筛选、行内量化、0 Hz 静态指标、单次请求拆解、运行日志、崩溃自愈与一键搬迁**：支持一键筛选 **适合我的电脑** 模型、在卡片行内直接切换量化版本、展示实测或静态预估流畅度徽章（`丝滑 / 流畅 / 可运行 / 较慢 / 吃力`）。展开模型详情的 **性能表现（Performance）** 严格采用 **0 Hz 零后台轮询**（仅在打开页面或手动复检/启停模型后按需读取），以 2×2 卡片呈现 **生成速度（tok/s）、首字响应（s）、上下文读取（tok/s）与显存占用（GB，≥85% 预警）** 及近期火花趋势，并在聊天区由受托管本地库 Pi 模型生成的每条完整回复旁提供按需点击的 **单次请求数值（Request metrics）** 弹层（前缀缓存全命中时在上下文读取项诚实标示 **缓存命中**）；云端与代理模型指标现与同名本地目录模型彻底隔离，避免指标串用。桌面端支持本机只读查看**引擎运行日志**（自动遮蔽常见邮箱与用户主目录路径）；删除模型默认安全移入系统回收站（可勾选永久删除），并支持在桌面端**一键搬迁本地模型目录至其他磁盘**（先复制并校验文件后再切换，搬迁中断或取消后的恢复提示留在打开的卡片内且不将原始路径持久化至浏览器）；底层本地推理引擎配备**有界崩溃自动重启与熔断器**，自动从异常崩溃中恢复而不陷入死循环。
   - 顶部新增 **硬件加速（Hardware acceleration）** 统一开关：默认针对本地语音（ASR / TTS）及跨平台 ONNX / 扩展引擎优先启用 GPU 与神经引擎加速（按设备展示 `Metal / CoreML / CUDA / DirectML / CPU`），也可一键切至 CPU 模式释放显存/内存（Apple Silicon 原生 MLX 媒体引擎保持 Metal 调度）；该开关与 **语音设置** 及 `teamhub models accel` 双向实时同步。
+- **上下文感知 Computer MCP 按需暴露、有界工具输出落盘与本地工具调用修复**：对上下文窗口 `<= 64K` 的本地托管 Pi 模型，在非 UI 意图的首轮对话中守护进程会自动将 `computer` GUI 自动化工具延迟至 `tool_search` 按需加载（降低小窗口 Token 占用；出现 UI/浏览器意图、多轮续聊或云端/BYOK 模型时自动直出，亦可通过环境变量 `LINGER_PI_DEFER_EXTERNAL_MCP=0` 关闭），并采用确定性 O(n) 白名单解析器安全修复本地模型偶发的原始 `tool_call` 标签而不误触发 Markdown 代码块示例。同时，当本地工具或 MCP 代理返回超长结果时，会按上下文窗口动态截断并写入单次操作隔离的私有落盘文件（单文件上限 `4 MiB`），在输出末尾提供 `spill_id` 与续读偏移游标供 Agent 通过本机受控 RPC `tools/read_spill` 分片续读（严格绑定操作归属、防路径穿越与符号链接逃逸，操作结束后自动清理）。
 - **Layer-2 冷房间输入意图前缀预热**：当你打开一个单助手冷房间并在聊天输入框开始输入时，Web 端会发送带独立节流的 `compose` 意图心跳，由本机守护进程提前预热该房间的模型上下文前缀（多助手群聊自动降级为普通浏览心跳），在你按下发送前缩短首字延迟（TTFT）。
 
 ### 下载源切换（Hugging Face / ModelScope）
@@ -52,9 +55,13 @@ LingerX 支持在同一台电脑上同时使用多种模型来源，并可按每
 
 批量切换时可选择遇到正在运行助手的处理策略：**Busy: switch after turn（本轮结束后切换）**、**Busy: keep current（跳过忙碌助手）** 或 **Busy: stop and switch now（立即停止并切换）**。
 
-### 2. 手动 BYOK（Model API Key / 复用本地模型服务）
+### 2. 手动 BYOK（Model API Key）与自托管本地/局域网端点自动发现
 
-支持为托管的 **Pi** 运行时配置自定义云端 API Key（内置 Zhipu GLM、Volcano Engine Ark 及任意 OpenAI/Anthropic 兼容端点预设），或直接接入本机/局域网已运行的 Ollama、LM Studio、vLLM、oMLX 服务。支持为自定义模型设置易记的**模型别名（最多 64 字，仅用于界面展示，请求远端 API 时始终发送真实模型 ID）**，配置时支持拉取模型清单（**List models**）与发送真实连通性测试（**Test**），所有 Key 仅存储在本机。
+支持为托管的 **Pi** 运行时配置自定义云端 API Key（内置 Zhipu GLM、Volcano Engine Ark 及任意 OpenAI/Anthropic 兼容端点预设），也支持在 **Settings › Models** 中直接**发现并连接自托管（Self-hosted）模型端点**（如本机或局域网已运行的 Ollama、LM Studio、vLLM、oMLX 及普通兼容服务）：
+
+- 界面清晰区分 **下载托管本地模型**、**导入本地模型** 与 **自托管端点（`Self-hosted`）**，并在多源切换、重启与保存失败时保持隔离不串用；
+- 自托管端点与云端 BYOK 通道独立排队互不阻塞，且当通过代理访问局域网 HTTP 端点时强制避免泄露密钥；
+- 支持为自定义模型设置易记的**模型别名（最多 64 字，仅用于界面展示，请求远端 API 时始终发送真实模型 ID）**，配置时支持拉取模型清单（**List models**）与发送真实连通性测试（**Test**），所有 Key 仅存储在本机。
 
 ### 3. Magpie 本地多订阅网关
 
@@ -81,7 +88,7 @@ TEAMHUB_MAX_RUNNING_TASKS=30
 
 ## 统一网关UnifiedGateway
 
-前往 **Settings › 统一网关（Unified Gateway）**（`/t/:tenantId/settings/gateway`，仅 LingerX Desktop 本机守护进程可用），你可以将本机已安装的本地模型通过一套统一的本地 HTTP API 暴露给外部编码与聊天客户端（全程零云端外联），并支持切换至低内存 **网关模式（Gateway Mode）**：
+前往 **Settings › 模型 › 统一网关（Unified Gateway）**（`/t/:tenantId/settings/models?tab=gateway`，旧 `/t/:tenantId/settings/gateway` 书签自动跳转；仅 LingerX Desktop 本机守护进程可用），你可以将本机已安装的本地模型通过一套统一的本地 HTTP API 暴露给外部编码与聊天客户端（全程零云端外联），并支持切换至低内存 **网关模式（Gateway Mode）**：
 
 - **监听地址与 9 大兼容协议端点（含多轮 Responses 续接、本地生图、本地 OCR 与 ASR 分段时间戳）**：默认关闭，按需在设置页点击 **启动 / 停止**；默认监听本机回环 **`http://127.0.0.1:23333`**（端口可在 `1024–65535` 间自定义），一套端口同时兼容：
   - **OpenAI Chat Completions**：`POST /v1/chat/completions`
@@ -94,9 +101,9 @@ TEAMHUB_MAX_RUNNING_TASKS=30
   - **本地离线文字识别（OCR）**：`POST /v1/ocr`（本机受托管 ONNX **PP-OCRv6**，默认模型 `pp-ocrv6-medium`，同时在 `GET /v1/models` 中标注 `capabilities.ocr: true`；支持 `multipart/form-data`、`application/json` 的 `image_base64`（JSON 上限 18 MiB）及原始图片二进制，解码图上限 **12 MiB** 并做 PNG/JPEG/WebP/BMP/TIFF 魔数校验，返回全文 + 逐行坐标与置信度或纯文本；严格遵守飞行模式，缺权重返回 `409 airgap_blocked`，ONNX worker 空闲 5 分钟自动回收）
   - **模型列表与健康探针**：`GET /v1/models`、`GET /v1/models/:id` 与 `GET /health`（仅本机回环免鉴权存活探针）
   - _注：当前 **Settings › 统一网关** 网页内的 API 文档抽屉与 7 套客户端预设已覆盖 `/v1/images/generations` 与 Responses `previous_response_id` 示例，尚未补充 `/v1/ocr` 与 `verbose_json` 示例（本机网关 HTTP API 与 `GET /v1/models` 均已可直接调用）。_
-- **24 GiB 统一内存仲裁与多模态稳态保护**：守护进程内置 **MemoryArbiter**（24 GiB Apple Silicon 默认安全上限 `15.5 GiB`、预留约 `1.3 GiB` 常驻嵌入/重排模型，自动在 `coexist` 共存、`soft_yield` 卸载非固定 LLM 并保留 oMLX SSD KV 缓存、以及视频生成 `exclusive_lease` 间仲裁）与 ONNX worker 优雅排空机制，避免多模态并发触发 OOM。
+- **集中式 24 GiB 本地内存仲裁器、Worker 完成栅栏与统一网关租约准入**：守护进程升级为集中式 **MemoryArbiter**，统一协调主对话 LLM、多模态音频/ONNX/生图/视频 Worker 以及 **Unified Gateway 外部请求租约准入**（24 GiB Apple Silicon 默认安全上限 `15.5 GiB`、预留常驻嵌入/重排模型，自动在 `coexist` 共存、`soft_yield` 卸载非固定 LLM 并保留 oMLX SSD KV 缓存、以及视频生成 `exclusive_lease` 间仲裁），并为多模态推理 Worker 增加活跃请求完成栅栏与端到端中止传播，避免并发调用触发 OOM 或抢占冲突。
 - **低内存「网关模式（Gateway Mode）」、零数据库冷启动与无损升满血版（仅桌面端）**：
-  - **零数据库独立冷启动（Standalone Gateway）**：首次安装启动时可直接选择 **Start as Local Model Gateway（无需数据库与账号）**，秒级进入轻量独立网关控制台，支持直接浏览目录并安装/取消/卸载本地模型（飞行模式下暂停下载）；日后随时可点击 **Set up full LingerX** 无损升级为完整版 LingerX，自动保留全部已下载本地模型、统一网关端口与 `0600` API 密钥。
+  - **零数据库独立冷启动（Standalone Gateway）**：首次安装启动时可直接选择 **Start as Local Model Gateway（复用应用内置运行环境，无需数据库、账号或另装 Node.js）**，先核验运行态与纯本地模式后再呈现适配操作，秒级进入轻量独立网关控制台——支持**原地即时切换中英文语言（不离开当前页、不丢搜索与焦点）**、**独立于完整版记住外观主题（浅色/深色/纯黑）**、直接浏览目录并安装/取消/卸载本地模型（飞行模式下暂停下载）；日后随时可点击 **Set up full LingerX** 无损升级为完整版 LingerX，自动保留全部已下载本地模型、统一网关端口与 `0600` API 密钥。
   - **完整版热切换至网关模式**：从桌面托盘或模式设置一键切换至 **网关模式** 后，桌面端会暂停完整 TeamHub / Node / PostgreSQL 服务以显著释放内存，**同时保持已加载的本地模型与统一网关持续运行无需重载**。此时托盘切换为精简网关菜单，独立轻量控制台集中提供网关启停、活跃进程与延迟遥测、**模型空闲自动卸载（`从不 / 5 / 15 / 30 / 60 分钟`）**、进入时自动启动网关、飞行模式、运行期智能防休眠守卫与导出脱敏资源快照，随时一键返回完整模式。
 - **模型按需暴露与待机冷启动**：可在 **模型** 列表中逐个开关哪些已安装本地模型对外可见（展示加载状态、能力标签与并发槽数），并可开启 **按需自动加载待机模型**，当外部客户端请求待机模型时自动冷启动加载。
 - **内置 API 文档与 7 套客户端预设**：点击 **API 文档** 即可按当前端口与示例模型 ID 一键复制 **Claude Code、Codex CLI、Cursor、Cherry Studio、OpenAI SDK、Anthropic SDK** 与 **`curl (All 7)`** 的即用配置（支持切换占位密钥或填入真实 API 密钥）。
@@ -107,7 +114,7 @@ TEAMHUB_MAX_RUNNING_TASKS=30
 
 ## 后台任务模型路由与省流预设
 
-前往 **Settings › Background models**（`/t/:tenantId/settings/system-models`），可以单独控制 **10 类内置后台系统任务** 使用哪台电脑、哪个运行时和哪个模型，避免后台任务挤占主对话配额或队列：
+前往 **Settings › 模型 › 后台模型（Background models）**（`/t/:tenantId/settings/models?tab=routing`，旧 `/t/:tenantId/settings/system-models` 书签自动跳转），可以单独控制 **10 类内置后台系统任务** 使用哪台电脑、哪个运行时和哪个模型，避免后台任务挤占主对话配额或队列：
 
 - `Wiki compiler`（个人 Wiki 夜间/手动编译）
 - `Wiki nightly lint`（Wiki 矛盾与无依据声明巡检）
@@ -123,23 +130,29 @@ TEAMHUB_MAX_RUNNING_TASKS=30
 **按模型族推荐采样温度、快慢双队列与能力分级省流预设**：
 
 - **按模型族控温与思考预算**：为不同本地模型族自动匹配推荐的后台采样温度与自定义微调（如 Spark-X2.6 推荐 `0.2` 并关闭思考、Qwen3/Qwen4 思考模型推荐 `0.4` 防复读、DeepSeek-R1 推荐 `0.5` 防坍缩），并支持关闭或调低后台思考预算；对固定采样温度的推理模型、不支持覆盖的运行时与只读 `Look Around` 会自动禁用手工温度覆盖以免请求失败。
-- **快慢双通道队列与待机唤醒**：后台任务按快/慢双队列调度避免耗时编译阻塞轻量巡检，并支持按需唤醒已下载的待机本地模型。
+- **快慢双通道队列、按任务分级本地路由与 `<100ms` 内存仲裁让路切换**：后台任务按快/慢双队列调度避免耗时编译阻塞轻量巡检，并支持按需唤醒已下载的待机本地模型。Node Services 混合路由器（`hybrid-router`）现按 **三级任务分类** 动态调度本地与云端——**`trivial_background`**（标题生成、摘要压缩、分类、打标、心跳摘要与巡视等）、**`standard_background`**（记忆整理、个人洞察、Wiki 刷新/Lint、日常例程等）与 **`interactive_reasoning`**（主对话、深度编码、会议纪要、工具审批与任务委派），并通过事件驱动的 `memoryArbiterYielded` 推送在 **`<100ms`** 内感知本机内存仲裁让路：常规模式下本机让路时后台任务自动平滑切换至云端不卡死；而在 **Air-Gapped 飞行模式**、**Privacy Airlock Strict** 或**私有任务**边界下严格 fail-closed 阻断（并强制单调安全姿态下限），绝不静默外发云端。
 - **一键省流预设（Token-saving preset）**：按模型能力分级推荐，点击 **Apply to 9 background workloads** 可将除 `Voice & meeting notes` 外的全部 9 项后台任务一键路由到更经济的云端模型或本地模型（oMLX / Ollama / LM Studio），同时保持 Another Me 主对话继续使用你的主力模型；页面底部实时联动 **SavingsLedger** 展示每月节省的云端费用估算与本地卸载比例。
 
 ## 上下文占用与运行态监控
 
-### 聊天输入框上下文环形表（Context Occupancy Gauge）
+### 聊天输入框上下文环形表（Context Occupancy Gauge）与压缩韧性
 
 在聊天输入框模型切换按钮旁，LingerX 提供了一个安静的 **16px 环形上下文占用指示器**：
 
 - 占用率在日常模式下低于 **75%**（工程模式下低于 **60%**）时保持低调静默，不干扰阅读。
-- 点击或悬停可展开结构化上下文分布明细（展示当前运行时、Token 占用占比及估算来源拆解）。
-- **空闲手动压缩与自动压缩阈值调优**：在支持压缩的会话空闲期间（回复结束后），直接点击用量环内的 **立即压缩上下文** 即可主动腾出空间（若压缩期间收到新消息会自动安全中止）；对支持的模型或会话，还可按需设置**自动压缩阈值**百分比（或保持自动）。
+- 点击或悬停可展开结构化上下文分布明细（展示当前运行时、Token 占用占比及估算来源拆解），并新增 **诚实提示词缓存有效期倒计时（Prompt cache window）**——明确区分 **Exact（精确）** 与 **Estimated（估算）** 缓存窗口，提醒即将过期时若续发可复用的缓存 Token 数与潜在重读成本。
+- **空闲手动压缩、自动压缩阈值与压缩韧性保护**：
+  - 在支持压缩的会话空闲期间（回复结束后），直接点击用量环内的 **立即压缩上下文** 即可主动腾出空间（若压缩期间收到新消息会自动安全中止）；对支持的模型或会话，还可按需设置**自动压缩阈值**百分比（或保持自动）。
+  - 多次压缩期间系统会自动**保留当前活跃的用户硬约束**并将大体积工具原始输出保持遮罩不灌入压缩历史；若压缩遇到上游 HTTP `429` 或限流/额度错误（`rate_limit*` / `quota_exceeded`），运行时会在**严格遵守当前隐私边界**的前提下尝试安全回退——处于本地模型、BYOK、飞行模式、严格 Airlock、无记忆会话或未知隐私边界时（受 `LINGER_PI_COMPACTION_PRIVACY` 控制，fail-closed）**仅允许回退至已托管本地模型**，普通云端会话仅允许回退至同一云供应商的已配置模型，绝不跨供应商或跨隐私边界外泄；回退完成后时间线会提示“主模型暂时繁忙，已使用 {model} 完成长对话整理”。若自动压缩仍失败，则会进入**失败冷却暂挂**提示（不中断你继续聊天），并就地提供 **立即重试压缩（Retry compaction now）** 按钮供手动恢复。
 - 当上下文接近上限时，界面会温和提示“上下文接近已满，早期消息可能会被自动总结”。
 
-### System Monitor、资源与进程及统一存储管理
+### System Monitor、资源与进程、用量洞察及统一存储管理
 
-前往 **Settings › System**（`/t/:tenantId/settings/system`），顶部提供 **5 个一体化系统管理标签页**：**硬件监控（`hardware`）**、**资源与进程（`resources`）**、**网络活动（`network`）**、**用量与上下文（`usage`）** 与 **存储与文件（`storage`）**。
+前往 **Settings › System**（`/t/:tenantId/settings/system`），顶部提供 **5 个一体化系统管理标签页**：**硬件监控（`hardware`）**、**资源与进程（`resources`）**、**网络活动（`network`）**、**用量与上下文（`usage`）** 与 **存储与文件（`storage`）**。其中 **用量与上下文（`?tab=usage`）** 现提供三项可视化洞察能力：
+
+- **53 周每日用量热力图（53-Week Activity Heatmap）**：按 UTC 日历直观展示近 53 周的每日 Token 总量、完成运行次数与估算云端开销，悬停或键盘聚焦任意日期格即可检视当日明细；
+- **五维 Token 构成与缓存节省卡（Token Composition & Cache Savings）**：将时间窗内的用量拆解为 **Uncached Input / Output / Reasoning / Cache Read / Cache Write** 五项，并基于目录定价估算提示词缓存节省的云端费用；
+- **可选侧栏轻量用量角标（Sidebar Usage Indicator，默认关闭）**：可按需开启在设置侧栏「系统」条目尾部显示紧凑实时指标——支持 **关闭（默认）/ 今日 Token / 今日估算云端费用 / 最紧订阅配额窗口** 四档。
 
 #### 1. 硬件与本地推理遥测（`?tab=hardware`）
 
@@ -219,19 +232,19 @@ TEAMHUB_MAX_RUNNING_TASKS=30
 
 ### 四档防护策略与热模型语义识别
 
-| 策略模式                 | 行为说明                                                                                                         |
-| ------------------------ | ---------------------------------------------------------------------------------------------------------------- |
-| **Standard（推荐默认）** | 自动对个人隐私信息（PII）和常见密钥做可逆假名化；检测到私钥（Private Keys）等极高风险项时暂停请求等待确认        |
-| **Strict（严格）**       | 只要出现 API Key、证件号、银行卡或私钥，均暂停请求并要求人工决策                                                 |
-| **Permissive（宽松）**   | 自动对全部检测到的敏感项做假名化处理，不暂停请求（从更高安全级别降级时需二次确认）                               |
-| **Off（关闭）**          | 暂停脱敏与拦截，内容原样直发（顶部与聊天护盾徽章明确标注 **已暂停 Paused**，界面显示显眼警示横幅及一键恢复按钮） |
+| 策略模式                 | 行为说明                                                                                                                                                                                                               |
+| ------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Standard（推荐默认）** | 自动对个人隐私信息（PII）和常见密钥做可逆假名化；检测到私钥（Private Keys）等极高风险项时暂停请求等待确认                                                                                                              |
+| **Strict（严格）**       | 只要出现 API Key、证件号、银行卡或私钥，均暂停请求并要求人工决策（已完成跨 HTTP/1.1、HTTP/2 及全部 5 层传输边界的残留绕过封堵、fail-closed 扫描上限与快速中止 CPU 预算加固，并配套 TLA+ 形式化模型校验）               |
+| **Permissive（宽松）**   | 自动对全部检测到的敏感项做假名化处理，不暂停请求（从更高安全级别降级时需二次确认）                                                                                                                                     |
+| **Off（关闭）**          | 暂停脱敏与拦截，内容原样直发（顶部、聊天护盾与热本地语义检测徽章统一明确标注 **已暂停 / 保护已暂停**，易失内存提示同步说明新请求将按原文直发且本轮已有映射仅留存于易失内存不落盘，界面显示显眼警示横幅及一键恢复按钮） |
 
-请求因高风险暂停时，你可以针对单次请求做出三种决定：**Pseudonymize & send（脱敏后发送）**、**Fallback to local（回退至本地模型）** 或 **Abort（中止发送）**（决策保存后可在 5 分钟内重试该请求）。待决暂停横幅严格按**发起房间隔离**，绝不会泄漏至其他房间或群聊；批准后自动续跑采用 4 项失败关闭校验（须携带结构化 `auto_resume_allowed` 决策回执并验真 `room_id` / `run_id` / `session_id`），来源无法确认时界面仅提供 **仅批准脱敏放行（Mask & allow）** 并引导回到原会话手动继续。
+请求因高风险暂停时，你可以针对单次请求做出三种决定：**Pseudonymize & send（脱敏后发送）**、**Fallback to local（回退至本地模型）** 或 **Abort（中止发送）**（决策保存后可在 5 分钟内重试该请求）。当选择 **Fallback to local** 时，本地代理会直接将请求实时转向已校验的本机环回（`127.0.0.1` / `::1` / `localhost`）活跃对话模型并彻底剥离入站云端凭据（响应头标记 `X-Linger-Airlock-Fallback: local`）；若本机无可用对话模型，或请求负载携带可能触发外联的非环回远程媒体 URL，则严格 **fail-closed** 拒发（`failed_closed` / `PRIVACY_AIRLOCK_FALLBACK_LOCAL_UNAVAILABLE` / `PRIVACY_AIRLOCK_REMOTE_MEDIA_BLOCKED`），确保 **0 字节云端外泄**。待决暂停横幅严格按**发起房间隔离**，绝不会泄漏至其他房间或群聊；批准后自动续跑采用 4 项失败关闭校验（须携带结构化 `auto_resume_allowed` 决策回执并验真 `room_id` / `run_id` / `session_id`），来源无法确认时界面仅提供 **仅批准脱敏放行（Mask & allow）** 并引导回到原会话手动继续。
 
 其他核心能力：
 
 - **检测实体类别**：覆盖 API Keys、Private Keys、JWT Tokens、Bearer Tokens、内网 IP、邮箱、手机号、银行卡、身份证/SSN、通用 Secrets、人名、公司名、自定义术语、源代码与合同条款。
-- **热本地模型语义检测（Hot local model semantic check）**：开启后仅复用**当前已经常驻内存的本地模型**补充识别人名、公司与合同语境，**绝不会额外冷加载新模型**；无热模型时自动平滑回落至确定性 L1 规则 + 术语表。控制开关配有明确语义标签，且当防护策略设为 `Off`（已暂停）时自动联动禁用。
+- **热本地模型语义检测（Hot local model semantic check）**：开启后仅复用**当前已经常驻内存的本地模型**补充识别人名、公司与合同语境，**绝不会额外冷加载新模型**；无热模型时自动平滑回落至确定性 L1 规则 + 术语表。控制开关配有明确语义标签，且当防护策略设为 `Off`（已暂停）时自动联动禁用并显示 **保护已暂停** 徽标。
 - **自定义保护术语表（Custom protected glossary）**：添加内部项目代号、客户名称或公司名（支持按分类添加与撤销删除），在发往云端前自动替换。
 - **内存级试运行测试器（Live redaction tester）**：提供 3 组示例文本或粘贴自定义提示词，在内存中实时预览“云端模型最终会收到什么文本”，测试内容绝不落盘、不写入会话库。
 - **Local Model Savings 看板**：按月展示本机总 Token 的本地卸载比例、按工作负载拆分的本地/云端调用数，以及按所选参考云端模型单价估算的节省金额。
@@ -287,7 +300,7 @@ TEAMHUB_MAX_RUNNING_TASKS=30
   - 记录仅保留在**本机内存**中（每个采集器保留最近 **15 分钟或 2,000 条样本**），不持久化上传。
   - **只有内置联网搜索支持逐次拦截审批**，其余路径为只读观测；审批开关状态在 TeamHub 重启后重置。
   - **观测盲区**：第三方独立子进程、直接调用的第三方 SDK 以及代理之后的下游中转连接不在应用层采集器的可视范围内（界面中会如实标出 **Not observed / Blind spots**）。
-- **连接器熔断与凭据边界加固**：TeamHub 的 **OutboundGuard** 针对每个租户、连接器与操作类型（`read / search / write`）独立隔离熔断桶并在触发熔断时返回标准 HTTP `429 Too Many Requests`（带 `Retry-After`）；本机 **Credential Vault** 与 **Hybrid-Router** 同步强化了域名/TOTP 严格解析与路径/密钥脱敏边界。
+- **连接器与本地自动访问熔断告警、本地 `Retry-After` 透传与凭据边界加固**：TeamHub 的 **OutboundGuard** 与本机 **Auto-review** 熔断器针对每个租户、连接器、站点与操作类型独立隔离熔断桶，触发熔断时返回标准 HTTP `429 Too Many Requests` 并安全透传无符号 `Retry-After` 等待时间（同时严格锚定结构化错误码，避免被网页/浏览器正文误报触发）。当出现活动中的出站受限时，**Settings › Privacy Airlock** 内的自动审核控制台顶部会自动浮现 **自动访问需要你的注意** 告警条（健康态零占位），清晰区分三类状态：**明确拒绝已暂停**（401/403，后台停止重试）、**连续暂时异常已暂停**（可点击 **恢复访问** 或 **恢复全部访问** 手动恢复）以及 **冷却等待中**（实时倒计时展示预计恢复时间）；本机 **Credential Vault** 与 **Hybrid-Router** 同步强化了域名/TOTP 严格解析、离线安全保险库报错本地化（不泄露底层 IPC 路径）与路径/密钥脱敏边界。
 
 ## OS内核只读SandboxPassport与运行足迹倒后镜
 
@@ -297,7 +310,7 @@ TEAMHUB_MAX_RUNNING_TASKS=30
 
 在任意托管于在线本地电脑的助手房间中，点击顶栏 **生效护栏（Active Guardrails）** 弹层第 4 区块，或展开助手回复下方的 **消息动作回执（Action Receipt）** 卡片底部印章，即可查看 **当前运行时沙箱（Current runtime sandbox）** 只读护照：
 
-- **按操作系统如实汇报沙箱引擎**：macOS 显示 **Seatbelt**（`sandbox-exec` SBPL）、Linux 显示 **Landlock** 或 **Bubblewrap**、Windows 显示 **Windows DACL**（受保护只读 DACL + 受限令牌 + Job Object）；无沙箱时显示 **无（None）**。
+- **按操作系统如实汇报沙箱引擎**：macOS 显示 **Seatbelt**（`sandbox-exec` SBPL）、Linux 显示 **Landlock**（防符号链接循环与逃逸加固）或 **Bubblewrap**、Windows 显示 **Windows DACL**（受保护只读 DACL + 父目录防删除锁定 + 受限令牌 + Job Object）；同时在 OS 沙箱内封锁 Claude `.claude/settings.json` 及其父目录防未授权篡改；无沙箱时显示 **无（None）**。
 - **失败关闭诚实原则**：只要底层引擎为 `none` 或存在任一降级原因（未验证、缺失辅助组件、嵌套沙箱、内核或系统不支持），即强制标注 **未生效（已降级）** 或 **沙箱生效状态未验证** 并给出具体原因，绝不渲染误导性绿标。
 - **零本机路径的符号边界**：仅展示符号化标签，绝不暴露宿主机绝对路径——包括网络边界（`已断网 Air-Gap` / `仅限本机回环` / `允许联网`）、只读巡检标识、可写范围（工作区 / 临时目录 / 临时工作区 / 运行时主目录）、拒绝访问的凭据类别（SSH 密钥、GPG 密钥、系统钥匙串、云/容器凭证、密钥与令牌、桌面桥接通道、浏览器配置）及受控 Git 仓库白名单（`owner/repo`）。
 - **诚实范围与步骤结果细化**：护照反映的是所分配本地运行时当前的沙箱能力快照（非事后内核逐指令证明）；当多步任务中存在未成功步骤时，展开后的动作回执同时新增 **步骤结果（Step results）** 明确区分 `失败 / 被拒绝 / 未确认 / 成功` 数量，并将读写标签如实改为 **尝试读取 / 尝试写入或发送**。

@@ -14,7 +14,7 @@ LingerX 的外部 IM 通道用于让 Another Me 通过个人账号与主人进�
 | Matrix      | Client-Server API `/sync` 长轮询 | Homeserver URL 和 Access Token                    |
 | Mattermost  | API v4 + WebSocket               | Server URL 和 Bot Access Token                    |
 
-进入 **Settings › 设备与渠道 › 渠道（Channels）**（`/t/:tenantId/settings/channels`），打开对应通道的 3 步配置向导。连接测试只使用本地 Mock 或用户明确提供的服务器地址，不会把凭据写入浏览器持久化状态。凭据在 TeamHub 由 secretbox 加密保存，保存后不再明文回显。
+进入 **Settings › 设备与渠道 › 渠道（Channels）**（`/t/:tenantId/settings/channels`），打开对应通道的 3 步配置向导。连接测试只使用本地 Mock 或用户明确提供的服务器地址，不会把凭据写入浏览器持久化状态。凭据在 TeamHub 由 secretbox 加密保存，保存后不再明文回显。（通过本地插件扩展的额外通道也可在桌面端 **Settings › 扩展 › Plugins** 中统一启停管理。）
 
 > [!NOTE]
 > **左侧栏集成位置**：左侧栏不再单列独立的「渠道」大分区。完成配对后，全部 9 个外部渠道都会统一呈现在 **Another Me** 节点下的旁聊树中，以离线品牌微标区分并与普通旁聊按最近活跃度混排（子项超过 4 项时，已断开且零未读的历史渠道会自动折叠为「历史渠道」）；进入渠道对话后，顶栏展示返回 Another Me 主对话的面包屑与 **渠道设置** 快捷入口。
@@ -30,9 +30,9 @@ LingerX 的外部 IM 通道用于让 Another Me 通过个人账号与主人进�
 完成单人认主后，拥有者可以直接在已配对的外部 IM 私聊中发送内建控制指令，随时远程查询、查看帮助或中止 Another Me 在当前渠道房间内的任务。指令权限严格绑定到当前配对的拥有者账号与渠道专属隔离房间，无法跨账号、跨房间或由未认主发送者触发；引用回复与媒体/附件消息不会误触发指令。
 
 - **7 种纯出站通道与微信（Node Services 通道）**：
-  - **支持指令**：`/status`、`/stop` 与 `/help`（输出指令说明及快捷审批提示 `👍`/`👎` 或 `1`/`2`），并自动兼容中文/全角键盘输入（`／status`、`／stop`、`／help`、`＠` 与全角空格均可识别）。
+  - **支持指令**：`/status`、`/stop` 与 `/help`（输出指令说明及快捷审批提示 `👍`/`👎` 或 `1`/`2`），并自动兼容中文/全角键盘输入（`／status`、`／stop`、`／help`、`＠` 与全角空格均可识别）；IM 展示名称按完整 UTF-8 字符边界安全截断，不拆坏多字节中文或 Emoji。
   - **`/status`**：显示当前渠道房间内活跃任务（最多 8 条，超出附 `+ N more`）的阶段（排队中、启动中、运行中或后台执行中）与已用时间；若存在未决的审批或提问卡（即使当前没有运行中任务），也会一并附带待处理提示行。为保持手机消息简洁直观，**不输出 Token 消耗数或事件序号**。
-  - **`/stop`**：在当前渠道房间中按 1 秒精度比对消息发送时间（缺失服务端时间戳的渠道回退为接收时间），从符合条件的活跃任务中选取优先级最高的一项（`running > starting > queued > background`）发送幂等停止请求并回传结果。延迟送达的指令可能停止较新的任务，重试前请先用 `/status` 确认。
+  - **`/stop`**：在当前渠道房间中按 1 秒精度比对消息发送时间（写入游标前先校验时间戳边界，缺失服务端时间戳的渠道回退为接收时间），从符合条件的活跃任务中选取优先级最高的一项（`running > starting > queued > background`）发送幂等停止请求并回传结果。延迟送达的指令可能停止较新的任务，重试前请先用 `/status` 确认。
 - **macOS iMessage（独立隔离房间）**：
   - **支持指令**：仅支持 `/status` 与 `/stop`（不支持 `/help` 及全角 `／` 归一化）。
   - **`/status`**：显示活跃任务阶段与已用时间，并在有数据时附带事件序号（`event <N>`）与已消耗的 Token 数（`<N> tokens`）；不附加待处理审批/提问提示行。
@@ -55,7 +55,7 @@ LingerX 的外部 IM 通道用于让 Another Me 通过个人账号与主人进�
 
 ## 纯本地飞行模式和网络透明度
 
-打开 **Air-Gapped Mode** 后，所有外部 IM 连接都会被硬阻断，包括 Matrix 同步、Mattermost WebSocket、REST 调用和媒体传输。在途请求会被取消，Mattermost WebSocket 会关闭，内存中的身份缓存会清空。恢复联网后，通道按瞬时错误策略重新连接。
+打开 **Air-Gapped Mode** 后，所有外部 IM 连接都会被硬阻断，包括微信 iLink、Matrix 同步、Mattermost WebSocket、REST 调用和媒体传输（Node Services 全局 Undici 层同步实施失败关闭拦截）。在途请求会被取消，Mattermost WebSocket 会关闭，内存中的身份缓存会清空。恢复联网后，通道按瞬时错误策略重新连接。
 
 **Network Activity** 只展示脱敏后的主机、路径、状态和字节数，不记录 query token、Authorization header 或原始凭据。只有物理网络请求真正启动后，发送字节数才会计入审计记录。
 
@@ -65,4 +65,4 @@ LingerX 的外部 IM 通道用于让 Another Me 通过个人账号与主人进�
 2. 确认机器人具备私聊读取和发送权限。
 3. 重新生成配对码并在一对一私聊中发送。
 4. 查看 **Settings › System › Network Activity** 和脱敏诊断包。
-5. 遇到 401 或 403 时更新 Token。408、429、5xx 和 WebSocket 握手超时采用带 ±25% 随机抖动的指数退避自动重试（防多绑定同步重连风暴；非鉴权类永久 4xx 快速失败不死循环；飞书长连接遵循 `Retry-After`；钉钉 Stream 建连后断线重置退避；Slack 文件上传触发 429 时同步限流冷却并解除 WAL 意图；Matrix 在瞬时故障时保留 `/sync` 游标不丢事件；Mattermost 断连前优先校验 Token 有效性），发送状态不明确时会暂停自动重发以避免重复消息。
+5. 遇到 401 或 403 时更新 Token。408、429、5xx 和 WebSocket 握手超时采用带 ±25% 随机抖动的指数退避自动重试（防多绑定同步重连风暴；非鉴权类永久 4xx 快速失败不死循环；飞书长连接遵循 `Retry-After`；钉钉 Stream 具备健康驻留期退避重置；Slack 文件上传触发 429 时同步限流冷却并解除 WAL 意图；Matrix 具备有界去重/重试表且在瞬时故障时保留 `/sync` 游标不丢事件；Mattermost 加固 WebSocket 生命周期与重试上限并在断连前优先校验 Token 有效性），发送状态不明确时会暂停自动重发以避免重复消息。

@@ -1,7 +1,7 @@
 import { LinkSquare02Icon } from "@hugeicons/core-free-icons";
 import { Icon } from "@/components/ui/icon";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { type ReactNode, useEffect, useReducer } from "react";
+import { type ReactNode, useEffect, useReducer, useRef } from "react";
 import { Link, useInRouterContext } from "react-router";
 
 import { Button } from "@/components/ui/button";
@@ -189,6 +189,7 @@ export function BrowserConnectionDialog({
     staleTime: 0,
   });
   useRefreshMissingExtensionOnFocus(queryClient, tenantId, computerId, online);
+  const inFlightRef = useRef(false);
   function selectComputer(computerId: string) {
     dispatch({ computerId, type: "select_computer" });
   }
@@ -197,7 +198,8 @@ export function BrowserConnectionDialog({
     action: Exclude<PendingAction, null>,
     send: () => Promise<TeamHubBrowserConnectionStatus | void>,
   ) {
-    if (!computer) return;
+    if (!computer || inFlightRef.current) return;
+    inFlightRef.current = true;
     const computerId = computer.computer_id;
     const queryKey = browserConnectionQueryKey(tenantId, computerId);
     dispatch({ action, type: "start_request" });
@@ -223,11 +225,13 @@ export function BrowserConnectionDialog({
       if (action === "isolate")
         void queryClient.invalidateQueries({ queryKey });
       dispatch({ error, type: "request_failed" });
+    } finally {
+      inFlightRef.current = false;
     }
   }
 
   function requestClose() {
-    if (pending) return;
+    if (pending || inFlightRef.current) return;
     onClose();
   }
 

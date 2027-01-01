@@ -325,6 +325,54 @@ func (m *MemoryRepository) GetMembershipByAccount(_ context.Context, accountID s
 	return matched[0], nil
 }
 
+// ListMembershipsByAccount loads all enterprise memberships for accountID in
+// deterministic order.
+func (m *MemoryRepository) ListMembershipsByAccount(_ context.Context, accountID string) ([]Member, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var out []Member
+	for _, mem := range m.members {
+		if mem.AccountID == accountID {
+			out = append(out, mem)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].TenantID != out[j].TenantID {
+			return out[i].TenantID < out[j].TenantID
+		}
+		return out[i].ID < out[j].ID
+	})
+	return out, nil
+}
+
+func (m *MemoryRepository) clampSSOSessionExpiryLocked(accountID, tenantID string, now, expiresAt time.Time, maxLife time.Duration) time.Time {
+	effective := expiresAt.UTC()
+	if maxLife > 0 {
+		if capAt := now.Add(maxLife); capAt.Before(effective) {
+			effective = capAt
+		}
+	}
+	applyTenant := func(tid string) {
+		if tid == "" {
+			return
+		}
+		for _, pol := range m.policies {
+			if pol.TenantID == tid && pol.MaxSessionTTLHours > 0 {
+				if capAt := now.Add(time.Duration(pol.MaxSessionTTLHours) * time.Hour); capAt.Before(effective) {
+					effective = capAt
+				}
+			}
+		}
+	}
+	applyTenant(tenantID)
+	for _, mem := range m.members {
+		if mem.AccountID == accountID && mem.Status == MemberStatusActive {
+			applyTenant(mem.TenantID)
+		}
+	}
+	return effective
+}
+
 // GetMembershipByID loads a membership by orgID and memberID.
 func (m *MemoryRepository) GetMembershipByID(_ context.Context, orgID, memberID string) (Member, error) {
 	m.mu.Lock()

@@ -50,17 +50,27 @@ export interface ParseByokUrlOptions {
 
 /** Trims surrounding whitespace and trailing slashes from a full BYOK URL. */
 export function normalizeByokFullUrl(value: string): string {
-  return value.trim().replace(/\/+$/u, "");
+  return typeof value === "string" ? value.trim().replace(/\/+$/u, "") : "";
 }
 
 /** Joins a saved BYOK base URL, path, and endpoint into one full URL string. */
 export function formatByokFullUrl(
-  saved: Pick<ModelSourceStatus["byok"], "base_url" | "endpoint" | "path">,
+  saved:
+    | Pick<ModelSourceStatus["byok"], "base_url" | "endpoint" | "path">
+    | null
+    | undefined,
 ): string {
-  const base = normalizeByokBaseUrl(saved.base_url ?? "");
+  if (!saved || typeof saved !== "object") return "";
+  const base = normalizeByokBaseUrl(
+    typeof saved.base_url === "string" ? saved.base_url : "",
+  );
   if (!base) return "";
-  const path = normalizeByokPath(saved.path ?? "");
-  const endpoint = normalizeByokPath(saved.endpoint ?? "");
+  const path = normalizeByokPath(
+    typeof saved.path === "string" ? saved.path : "",
+  );
+  const endpoint = normalizeByokPath(
+    typeof saved.endpoint === "string" ? saved.endpoint : "",
+  );
   return `${base}${path}${endpoint}`;
 }
 
@@ -214,12 +224,11 @@ export function savedEndpoint(
   status: ModelSourceStatus,
   hosted: boolean,
 ): ModelSourceStatus["byok"] {
-  if (!hosted) {
-    return status.byok ?? { configured: false, key_saved: false };
+  const candidate = hosted ? status.self_hosted?.endpoint : status.byok;
+  if (candidate && typeof candidate === "object" && !Array.isArray(candidate)) {
+    return candidate;
   }
-  return (
-    status.self_hosted?.endpoint ?? { configured: false, key_saved: false }
-  );
+  return { configured: false, key_saved: false };
 }
 
 export function initialByokDraft(
@@ -227,9 +236,18 @@ export function initialByokDraft(
   hosted = false,
 ): ByokDraftState {
   const saved = savedEndpoint(status, hosted);
-  const initialUrl = hosted ? (saved.base_url ?? "") : formatByokFullUrl(saved);
-  const initialModelId = saved.model_id ?? "";
-  const initialDisplayName = hosted ? "" : (saved.display_name ?? "");
+  const initialUrl = hosted
+    ? typeof saved.base_url === "string"
+      ? saved.base_url
+      : ""
+    : formatByokFullUrl(saved);
+  const initialModelId =
+    typeof saved.model_id === "string" ? saved.model_id : "";
+  const initialDisplayName = hosted
+    ? ""
+    : typeof saved.display_name === "string"
+      ? saved.display_name
+      : "";
   const hasSavedConfig = Boolean(
     saved.configured && initialUrl && initialModelId,
   );

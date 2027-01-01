@@ -96,6 +96,9 @@ func (r *Runtime) dispatchChatAction(ctx context.Context, actionType string, pay
 			return nil, "INVALID_PAYLOAD", true, err
 		}
 		return run, "", true, nil
+	case "attachments.download", "attachments.resume", "attachments.pause", "attachments.cancel":
+		data, code, err := r.handleAttachmentDownload(ctx, actionType, payload)
+		return data, code, true, err
 	case "rooms.uploadAttachment":
 		data, code, err := r.handleUploadAttachment(ctx, payload)
 		return data, code, true, err

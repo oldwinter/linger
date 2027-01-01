@@ -598,4 +598,58 @@ describe("BrowserConnectionDialog", () => {
       ),
     ).toBeVisible();
   });
+
+  it("synchronously locks same-frame double-clicks on Connect Chrome and unlocks on settle", async () => {
+    let pairingCalls = 0;
+    let rejectPairing!: (err: unknown) => void;
+    setup(async (method, _body, suffix) => {
+      if (method === "POST" && suffix === "/pairing") {
+        pairingCalls += 1;
+        if (pairingCalls === 1) {
+          return new Promise<TeamHubBrowserConnectionStatus>(
+            (_resolve, reject) => {
+              rejectPairing = reject;
+            },
+          );
+        }
+        return {
+          ...isolatedPairingReady,
+          pairing: {
+            code: "4829",
+            request_id: "pair-2",
+            state: "pending",
+          },
+        };
+      }
+      return isolatedPairingReady;
+    });
+
+    const connectBtn = await screen.findByRole("button", {
+      name: "Connect Chrome",
+    });
+    fireEvent.click(connectBtn);
+    fireEvent.click(connectBtn);
+    await waitFor(() => expect(pairingCalls).toBe(1));
+
+    await act(async () => {
+      rejectPairing(
+        new TeamHubError({
+          code: "BROWSER_CONNECTION_FAILED",
+          message: "failed",
+          status: 502,
+        }),
+      );
+      await Promise.resolve();
+    });
+    expect(
+      await screen.findByText(
+        "This Computer couldn't connect to your browser. Try again later.",
+      ),
+    ).toBeVisible();
+
+    // Unlocks cleanly so the user can retry after failure.
+    fireEvent.click(screen.getByRole("button", { name: "Connect Chrome" }));
+    expect(await screen.findByText("4829")).toBeVisible();
+    expect(pairingCalls).toBe(2);
+  });
 });

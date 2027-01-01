@@ -125,29 +125,18 @@ func prepareAntigravityLaunchEnv(ctx context.Context, profile Profile, spec RunS
 		if err != nil {
 			return antigravityLaunchEnv{}, err
 		}
-		cloned := *profile.SandboxPolicy
-		readOnlyPaths := slices.Clone(cloned.ReadOnlyPaths)
-		if hookDir != "" && filepath.IsAbs(hookDir) {
-			readOnlyPaths = appendUniqueAbsPath(readOnlyPaths, hookDir)
-		}
-		if cleanHome != "" {
-			settingsPath := filepath.Join(antigravityAppDataDir(cleanHome, profile.Env), "settings.json")
-			if filepath.IsAbs(settingsPath) {
-				if _, statErr := os.Lstat(settingsPath); statErr == nil {
-					readOnlyPaths = appendUniqueAbsPath(readOnlyPaths, settingsPath)
-				}
-			}
-			logPath := daemonws.AntigravityACPLogPath(cleanHome)
-			if filepath.IsAbs(logPath) {
-				cloned.WritablePaths = appendUniqueAbsPath(slices.Clone(cloned.WritablePaths), logPath)
-			}
-		}
-		cloned.ReadOnlyPaths = readOnlyPaths
+		policy := buildAntigravityNormalPolicyForOS(
+			runtime.GOOS,
+			*profile.SandboxPolicy,
+			cleanHome,
+			hookDir,
+			profile.Env,
+		)
 		return antigravityLaunchEnv{
 			runtimeHome:         cleanHome,
 			storeRoot:           antigravityAppDataDir(cleanHome, profile.Env),
 			launchArgs:          launchArgs,
-			sandboxPolicy:       &cloned,
+			sandboxPolicy:       &policy,
 			forceFileTokenStore: cleanHome != "" && daemonws.AntigravityRuntimeHomeKeychainProjected(cleanHome),
 		}, nil
 	}
@@ -197,6 +186,55 @@ func prepareAntigravityLaunchEnv(ctx context.Context, profile Profile, spec RunS
 		forceFileTokenStore: keychainProjected,
 		cleanup:             cleanup,
 	}, nil
+}
+
+// buildAntigravityNormalPolicyForOS constructs the OS sandbox Policy for a
+// standard (non-read_only_sweep) `agy acp` process targeting goos.
+//
+// Security invariants across platforms:
+//   - hookDir (holding managed .agents/hooks.json in a private temp root
+//     outside RuntimeHome and WorkingDirectory) is always locked in
+//     ReadOnlyPaths on every platform.
+//   - On macOS Seatbelt and Windows NTFS DACL, an existing projected
+//     <runtimeHome>/gemini/antigravity-cli/settings.json is additionally locked
+//     in ReadOnlyPaths while keeping <runtimeHome>, <runtimeHome>/gemini, and
+//     <runtimeHome>/gemini/antigravity-cli writable for acp.log, sessions, and
+//     installation_id.
+//   - On Linux Landlock, per-file settings.json sealing inside writable
+//     RuntimeHome is omitted in normal mode because Landlock's addAllowedTree
+//     omits every strict ancestor of any excluded ReadOnlyPaths entry, which
+//     strips writeDir | readDir from <runtimeHome>, <runtimeHome>/gemini, and
+//     <runtimeHome>/gemini/antigravity-cli. Read-only sweeps continue to seal
+//     the entire realRuntimeHome.
+func buildAntigravityNormalPolicyForOS(
+	goos string,
+	base procsandbox.Policy,
+	cleanHome, hookDir string,
+	env map[string]string,
+) procsandbox.Policy {
+	cloned := base
+	readOnlyPaths := slices.Clone(base.ReadOnlyPaths)
+	writablePaths := slices.Clone(base.WritablePaths)
+	if hookDir != "" && filepath.IsAbs(hookDir) {
+		readOnlyPaths = appendUniqueAbsPath(readOnlyPaths, hookDir)
+	}
+	if cleanHome != "" {
+		if goos != "linux" {
+			settingsPath := filepath.Join(antigravityAppDataDir(cleanHome, env), daemonws.AntigravitySettingsFile)
+			if filepath.IsAbs(settingsPath) {
+				if _, statErr := os.Lstat(settingsPath); statErr == nil {
+					readOnlyPaths = appendUniqueAbsPath(readOnlyPaths, settingsPath)
+				}
+			}
+		}
+		logPath := daemonws.AntigravityACPLogPath(cleanHome)
+		if filepath.IsAbs(logPath) {
+			writablePaths = appendUniqueAbsPath(writablePaths, logPath)
+		}
+	}
+	cloned.ReadOnlyPaths = readOnlyPaths
+	cloned.WritablePaths = writablePaths
+	return cloned
 }
 
 // buildAntigravityReadOnlySweepPolicyForOS constructs the OS sandbox Policy for

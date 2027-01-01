@@ -75,9 +75,10 @@ import { DshExtensionSettingsCard } from "./dsh-extension-settings-card";
 import { pluginsMessages } from "@/features/plugins/plugins.messages";
 import { PluginLogo } from "./local-plugin-brand";
 import {
-  pluginRuntimeStatus,
   hasAcpRuntimeCapability,
   needsRuntimeSetup,
+  normalizeLocalPlugins,
+  pluginRuntimeStatus,
 } from "./local-plugin";
 import { ComputerPluginSetupDialog } from "./local-plugin-setup-dialog";
 import type { BuiltinRuntime } from "./local-runtime-commands";
@@ -177,11 +178,10 @@ export function ComputerDetail({
   );
   const navigate = useNavigate();
   const [pluginId, setPluginId] = useState<string | null>(null);
-  const runtimePlugins =
-    computer.local_plugins?.filter(hasAcpRuntimeCapability) ?? [];
-  const selectedPlugin = runtimePlugins.find(
-    (plugin) => plugin.id === pluginId,
-  );
+  const runtimePlugins = (
+    normalizeLocalPlugins(computer.local_plugins) ?? []
+  ).filter(hasAcpRuntimeCapability);
+  const selectedPlugin = runtimePlugins.find((p) => p.id === pluginId);
   const [setup, setSetup] = useState<AppSetup | null>(null);
   const [updateOpen, setUpdateOpen] = useState(false);
   const [organizerOpen, setOrganizerOpen] = useState(false);

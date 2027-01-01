@@ -79,8 +79,9 @@ func TestProviderPrepareColdCLI(t *testing.T) {
 				t.Fatal("expected sandbox policies for prepare and run.start")
 			}
 			pre, run := profiles[0].SandboxPolicy, profiles[1].SandboxPolicy
-			if !slices.Contains(pre.ReadOnlyPaths, cli) || !slices.Equal(pre.ReadOnlyPaths, run.ReadOnlyPaths) {
-				t.Fatalf("CLI seal mismatch: prepare=%v run=%v", pre.ReadOnlyPaths, run.ReadOnlyPaths)
+			wantCLISealed := runtime.GOOS != "linux"
+			if slices.Contains(pre.ReadOnlyPaths, cli) != wantCLISealed || !slices.Equal(pre.ReadOnlyPaths, run.ReadOnlyPaths) {
+				t.Fatalf("CLI seal mismatch (goos=%s wantSealed=%v): prepare=%v run=%v", runtime.GOOS, wantCLISealed, pre.ReadOnlyPaths, run.ReadOnlyPaths)
 			}
 			if runtime.GOOS == "darwin" {
 				// Apply the prestart policy to the now-populated directory. Confirm

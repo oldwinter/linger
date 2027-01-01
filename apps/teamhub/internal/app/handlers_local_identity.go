@@ -85,8 +85,27 @@ func (a *App) createLocalSession(c *gin.Context) {
 		a.internalError(c, "generate session token", err)
 		return
 	}
-	expiresAt := now.Add(a.cfg.EffectiveSessionTTL())
-	session, err := a.sessions.CreateLocalOwnerSession(c.Request.Context(), tokenDigest(token), expiresAt)
+	ctx := c.Request.Context()
+	sessionTTL := a.cfg.EffectiveSessionTTL()
+	maxLifetime := a.cfg.EffectiveSessionMaxLifetime()
+	if a.cfg.Enterprise.Mode && a.enterprise != nil {
+		ownerID, err := a.sessions.OwnerAccountID(ctx)
+		if errors.Is(err, pgx.ErrNoRows) {
+			a.writeError(c, http.StatusNotFound, "NOT_FOUND", "owner account is not provisioned")
+			return
+		}
+		if err != nil {
+			a.internalError(c, "load owner account", err)
+			return
+		}
+		sessionTTL, maxLifetime, err = a.resolveSessionLifetimes(ctx, ownerID, "")
+		if err != nil {
+			a.internalError(c, "resolve session lifetime", err)
+			return
+		}
+	}
+	expiresAt := now.Add(sessionTTL)
+	session, err := a.sessions.CreateLocalOwnerSessionWithMaxLifetime(ctx, tokenDigest(token), expiresAt, maxLifetime)
 	if errors.Is(err, pgx.ErrNoRows) {
 		a.writeError(c, http.StatusNotFound, "NOT_FOUND", "owner account is not provisioned")
 		return

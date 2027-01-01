@@ -766,7 +766,9 @@ describe("Chaos QA #3554: web/local-models & settings P1-1..P1-4, P1-6, P1-7", (
       runtime.server.on("GET", MODEL_SOURCE_PATH, () => ({
         agents: malformedAgents,
         computer_id: COMP_A,
+        online: true,
         status,
+        viewer_is_owner: true,
       }));
 
       const queryClient = createQueryClient();

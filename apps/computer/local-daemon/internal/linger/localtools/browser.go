@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"log/slog"
 	"net/url"
-	"os"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -1153,18 +1152,14 @@ func inlineSnapshot(result json.RawMessage, workspace, output string) json.RawMe
 		}
 		if hasLink {
 			text = snapshotLink.ReplaceAllStringFunc(text, func(link string) string {
-				path := filepath.Join(workspace, filepath.FromSlash(snapshotLink.FindStringSubmatch(link)[1]))
-				if filepath.Dir(path) != filepath.Clean(output) {
+				match := snapshotLink.FindStringSubmatch(link)
+				if len(match) < 2 {
 					return link
 				}
-				if info, err := os.Lstat(path); err != nil || !info.Mode().IsRegular() {
-					return link
-				}
-				data, err := os.ReadFile(path)
+				data, err := readAndRemoveConfinedBrowserOutputFile(workspace, output, match[1], ".yml", maxInlineSnapshotBytes)
 				if err != nil {
 					return link
 				}
-				_ = os.Remove(path)
 				return "### Snapshot\n```yaml\n" + strings.TrimRight(string(data), "\n") + "\n```"
 			})
 		}

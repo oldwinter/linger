@@ -106,6 +106,7 @@ func analyzePosixGitArgsWithFallback(args []string, depth int, allowTailFallback
 		}
 	}
 	var out []*permission.Desktop
+	subCmdIdx := -1
 	for i := 0; i < len(args); i++ {
 		tok := strings.TrimSpace(args[i])
 		if tok == "" {
@@ -115,6 +116,7 @@ func analyzePosixGitArgsWithFallback(args []string, depth int, allowTailFallback
 			break
 		}
 		if !strings.HasPrefix(tok, "-") || tok == "-" {
+			subCmdIdx = i
 			break
 		}
 		switch {
@@ -145,6 +147,9 @@ func analyzePosixGitArgsWithFallback(args []string, depth int, allowTailFallback
 				i++
 			}
 		}
+	}
+	if subCmdIdx >= 0 && subCmdIdx+1 < len(args) {
+		out = append(out, analyzePosixGitSubcommandArgs(asciiLowerString(strings.TrimSpace(args[subCmdIdx])), args[subCmdIdx+1:], depth, allowTailFallback)...)
 	}
 	return out, true
 }
@@ -280,6 +285,7 @@ func analyzePosixShellCommandStringWithFallback(raw string, depth int, allowTail
 	caseDepth := 0
 	funcBraceDepth := 0
 	subshellDepth := 0
+	subshellOverflowed := false
 	var (
 		seenStaticSeg map[posixSegDedupKey]struct{}
 		seenVarSeg    map[posixSegDedupKey]struct{}
@@ -346,18 +352,30 @@ func analyzePosixShellCommandStringWithFallback(raw string, depth int, allowTail
 		segHasDollar := strings.ContainsRune(seg.rawText, '$')
 
 		var subOpens, subCloses int
-		if strings.ContainsAny(seg.rawText, "()") {
-			subOpens, subCloses = countPosixSubshellParenDelta(seg.rawText, caseDepth > 0)
-			for range subOpens {
-				subshellStack = append(subshellStack, posixSubshellSnapshot{
-					vars:        cloneVarsMap(vars),
-					homeMutated: homeMutated,
-					ifsTainted:  ifsTainted,
-				})
-				subshellDepth++
+		if !subshellOverflowed && strings.ContainsAny(seg.rawText, "()") {
+			var overflow bool
+			subOpens, subCloses, overflow = countPosixSubshellParenDelta(seg.rawText, caseDepth > 0, subshellDepth)
+			if overflow || subshellDepth+subOpens > maxPosixSubshellDepth {
+				subshellOverflowed = true
+				subshellStack = nil
+				subshellDepth = 0
+				subCloses = 0
+				taintAllVars()
+			} else {
+				for range subOpens {
+					subshellStack = append(subshellStack, posixSubshellSnapshot{
+						vars:        cloneVarsMap(vars),
+						homeMutated: homeMutated,
+						ifsTainted:  ifsTainted,
+					})
+					subshellDepth++
+				}
 			}
 		}
 		defer func() {
+			if subshellOverflowed {
+				return
+			}
 			for range subCloses {
 				if subshellDepth > 0 {
 					subshellDepth--
@@ -482,7 +500,7 @@ func analyzePosixShellCommandStringWithFallback(raw string, depth int, allowTail
 				funcBraceDepth++
 			}
 		}
-		isConditional := seg.conditional || ctrlInfo.wasConditional || condDepth > 0 || caseDepth > 0 || funcBraceDepth > 0 || curPrevPipedOut
+		isConditional := seg.conditional || ctrlInfo.wasConditional || ctrlInfo.definedFunc != "" || condDepth > 0 || caseDepth > 0 || funcBraceDepth > 0 || curPrevPipedOut || subshellOverflowed
 		for _, loopVar := range ctrlInfo.forLoopVars {
 			taintVar(loopVar)
 		}

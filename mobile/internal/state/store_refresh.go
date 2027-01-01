@@ -226,6 +226,9 @@ func (s *AppStore) refreshHost(ctx context.Context, targets routineRooms, rechec
 			if recheck != nil {
 				s.rechecking = recheck
 			}
+		} else if identityChanged {
+			// The previous owner's files may outlive the saved offline proof.
+			_ = s.attachments.purge(s.attachmentScopeLocked())
 		}
 		s.observedIdentitySeq = myRefreshSeq
 		s.observedAccountID = accountID

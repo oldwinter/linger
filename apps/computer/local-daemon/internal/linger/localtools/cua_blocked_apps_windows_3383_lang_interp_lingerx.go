@@ -32,7 +32,8 @@ func isPosixGeneralInterpStdinExec(base string, args []string) bool {
 				}
 			case strings.HasPrefix(tok, "--eval=") || strings.HasPrefix(tok, "--print="):
 				hasInline = true
-			case tok == "-r" || tok == "--require" || tok == "--import":
+			case tok == "-r" || tok == "--require" || tok == "--import" ||
+				tok == "--loader" || tok == "--experimental-loader":
 				if i+1 < len(args) {
 					i++
 				}
@@ -179,8 +180,11 @@ func analyzePosixPythonArgs(args []string) []*permission.Desktop {
 					mod = args[i+1]
 				}
 				lowMod := asciiLowerString(strings.TrimSpace(mod))
-				switch lowMod {
-				case "subprocess", "pty", "webbrowser", "code", "pdb", "cmd", "idlelib", "timeit":
+				rootMod, _, _ := strings.Cut(lowMod, ".")
+				switch rootMod {
+				case "subprocess", "pty", "webbrowser", "code", "pdb", "bdb", "cmd",
+					"idlelib", "timeit", "pydoc", "cprofile", "profile", "trace",
+					"doctest", "runpy", "_posixsubprocess":
 					out = append(out, windowsFailClosedBlockedAppDesktop("POSIX python dangerous module execution"))
 				}
 				return out
@@ -223,6 +227,16 @@ func analyzePosixNodeArgs(args []string) []*permission.Desktop {
 			}
 			break
 		}
+		inspectNodePreload := func(modSpec string) {
+			trimmedMod := strings.TrimSpace(modSpec)
+			modLow := asciiLowerString(trimmedMod)
+			if strings.HasPrefix(modLow, "data:") || isPosixFDOrStdinDevicePath(trimmedMod) ||
+				hasPosixDollarRef(trimmedMod) || isNodeDangerousModuleName(trimmedMod) {
+				out = append(out, windowsFailClosedBlockedAppDesktop("POSIX node dangerous preload module"))
+				return
+			}
+			out = append(out, windowsDesktopCandidatesFromString(trimmedMod, true)...)
+		}
 		switch {
 		case tok == "-e" || tok == "--eval" || tok == "-p" || tok == "--print":
 			if i+1 < len(args) {
@@ -233,11 +247,20 @@ func analyzePosixNodeArgs(args []string) []*permission.Desktop {
 			scripts = append(scripts, strings.TrimPrefix(tok, "--eval="))
 		case strings.HasPrefix(tok, "--print="):
 			scripts = append(scripts, strings.TrimPrefix(tok, "--print="))
-		case tok == "-r" || tok == "--require" || tok == "--import":
+		case tok == "-r" || tok == "--require" || tok == "--import" ||
+			tok == "--loader" || tok == "--experimental-loader":
 			if i+1 < len(args) {
 				i++
-				out = append(out, windowsDesktopCandidatesFromString(args[i], true)...)
+				inspectNodePreload(args[i])
 			}
+		case strings.HasPrefix(tok, "--require="):
+			inspectNodePreload(strings.TrimPrefix(tok, "--require="))
+		case strings.HasPrefix(tok, "--import="):
+			inspectNodePreload(strings.TrimPrefix(tok, "--import="))
+		case strings.HasPrefix(tok, "--loader="):
+			inspectNodePreload(strings.TrimPrefix(tok, "--loader="))
+		case strings.HasPrefix(tok, "--experimental-loader="):
+			inspectNodePreload(strings.TrimPrefix(tok, "--experimental-loader="))
 		}
 	}
 	for _, s := range scripts {
@@ -287,7 +310,20 @@ func analyzePosixRubyArgs(args []string) []*permission.Desktop {
 					scripts = append(scripts, args[i])
 				}
 				j = len(tok)
-			case 'r', 'I', 'F', 'C':
+			case 'r':
+				var req string
+				if j+1 < len(tok) {
+					req = tok[j+1:]
+				} else if i+1 < len(args) {
+					i++
+					req = args[i]
+				}
+				switch asciiLowerString(strings.TrimSpace(req)) {
+				case "erb", "open3", "pty", "fiddle", "win32ole":
+					out = append(out, windowsFailClosedBlockedAppDesktop("POSIX ruby dangerous -r require "+req))
+				}
+				j = len(tok)
+			case 'I', 'F', 'C':
 				if j+1 >= len(tok) && i+1 < len(args) {
 					i++
 				}

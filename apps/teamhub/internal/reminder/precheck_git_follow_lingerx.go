@@ -545,7 +545,7 @@ func collectGitFollowProbeFlags(subcommand string, subArgs []string) []string {
 			continue
 		}
 		if isGitFollowCommitFilterSeparateValueFlag(arg) {
-			if i+1 < len(subArgs) {
+			if i+1 < len(subArgs) && !strings.HasPrefix(subArgs[i+1], "-") {
 				flags = append(flags, arg, subArgs[i+1])
 				if arg == "--exclude" || arg == "--exclude-hidden" {
 					addedAll = false
@@ -560,7 +560,9 @@ func collectGitFollowProbeFlags(subcommand string, subArgs []string) []string {
 				flags = append(flags, "--all")
 				addedAll = true
 			}
-			i++
+			if i+1 < len(subArgs) && !strings.HasPrefix(subArgs[i+1], "-") {
+				i++
+			}
 			continue
 		}
 		name, _, hasEq := strings.Cut(arg, "=")

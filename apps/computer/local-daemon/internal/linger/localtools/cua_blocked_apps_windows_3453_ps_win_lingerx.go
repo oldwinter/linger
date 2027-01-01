@@ -361,6 +361,12 @@ func analyzePowerShellExtraDotNet3453(low string) ([]*permission.Desktop, bool) 
 		"declaredconstructors",
 		"getruntimemethod",
 		"createdelegate",
+		"parseinput",
+		"parsefile",
+		"getscriptblock",
+		"microsoft.management.infrastructure.cimsession",
+		"[cimsession]",
+		"cimmethodparameter",
 	} {
 		if strings.Contains(low, marker) {
 			return []*permission.Desktop{windowsFailClosedBlockedAppDesktop("PowerShell .NET runspace/CodeDom/reflection primitive " + marker)}, true
@@ -484,8 +490,27 @@ func analyzePowerShellProviderItemRaw(rawSegment string, depth int, allowTailFal
 		}
 		positionals = append(positionals, tok)
 	}
+	headLow := asciiLowerString(stripWindowsPairedInlineQuotes(unwrapMatchingQuotes(strings.TrimSpace(head))))
+	if idx := strings.LastIndexByte(headLow, '\\'); idx >= 0 {
+		headLow = headLow[idx+1:]
+	}
+	isSetOrNewItem := headLow == "new-item" || headLow == "ni" || headLow == "set-item" || headLow == "si"
 	if providerDrive == "" {
-		if hasDynamicPath || hasPowerShellSplatToken(toks) {
+		hasScriptBlockVal := strings.HasPrefix(strings.TrimSpace(valExpr), "{")
+		if !hasScriptBlockVal {
+			for _, pos := range positionals[min(1, len(positionals)):] {
+				if strings.HasPrefix(strings.TrimSpace(pos), "{") {
+					hasScriptBlockVal = true
+					break
+				}
+			}
+		}
+		if hasScriptBlockVal || hasPowerShellSplatToken(toks) {
+			out := windowsDesktopCandidatesFromResolvedPath(head, true)
+			out = append(out, windowsFailClosedBlockedAppDesktop("dynamic PowerShell PSProvider item mutation"))
+			return out, true
+		}
+		if isSetOrNewItem && hasDynamicPath {
 			safeFileOnly := false
 			if itemTypeExpr != "" {
 				if foldedType, staticType := foldPowerShellStringExpr(itemTypeExpr); staticType && isPowerShellSafeStaticFileItemType(foldedType) {
@@ -508,10 +533,6 @@ func analyzePowerShellProviderItemRaw(rawSegment string, depth int, allowTailFal
 	if hasPowerShellSplatToken(toks) {
 		out = append(out, windowsFailClosedBlockedAppDesktop("dynamic PowerShell PSProvider splatting mutation"))
 		return out, true
-	}
-	headLow := asciiLowerString(stripWindowsPairedInlineQuotes(unwrapMatchingQuotes(strings.TrimSpace(head))))
-	if idx := strings.LastIndexByte(headLow, '\\'); idx >= 0 {
-		headLow = headLow[idx+1:]
 	}
 	isCopyOrMove := headLow == "copy-item" || headLow == "cpi" || headLow == "cp" || headLow == "copy" ||
 		headLow == "move-item" || headLow == "mi" || headLow == "mv" || headLow == "move"
@@ -631,6 +652,10 @@ func analyzeWindowsMshtaScriptPayload(script string, depth int, allowTailFallbac
 			break
 		}
 	}
+	var parenMatches []int
+	if strings.ContainsRune(trimmed, '(') {
+		parenMatches = computeSimpleParenMatches(trimmed)
+	}
 	for _, meth := range []string{".run", ".exec", ".shellexecute"} {
 		for pos := 0; pos < len(low); {
 			idx := strings.Index(low[pos:], meth)
@@ -642,10 +667,13 @@ func analyzeWindowsMshtaScriptPayload(script string, depth int, allowTailFallbac
 			if after >= len(trimmed) || trimmed[after] != '(' {
 				continue
 			}
-			closeIdx := findBalancedParensSimple(trimmed, after)
+			closeIdx := -1
+			if after < len(parenMatches) {
+				closeIdx = parenMatches[after]
+			}
 			if closeIdx <= after {
 				out = append(out, windowsFailClosedBlockedAppDesktop("unbalanced Windows mshta script call"))
-				continue
+				break
 			}
 			args := splitTopLevelCommasSimple(trimmed[after+1 : closeIdx])
 			if len(args) > 0 {
@@ -811,9 +839,9 @@ func resolveStructuredWindowsLaunchPayloadCandidatesWithFallback(items []string,
 			out = append(out, cands...)
 			continue
 		}
-		if isPosixGitCommand(ref) {
+		if isPosixGitCommand(ref) || isPosixExecTool3603(ref) {
 			recognizedCount++
-			cands, ok := analyzePosixGitArgsWithFallback(items, 0, allowTailFallback)
+			cands, ok := analyzePosixExecToolWithFallback(ref, items, 0, allowTailFallback)
 			if !ok {
 				allHandled = false
 			}

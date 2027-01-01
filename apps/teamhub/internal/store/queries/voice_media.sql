@@ -981,7 +981,8 @@ WITH jobs AS (
         materialize_requested_at IS NOT NULL AS needs_materialize,
         transcript_recovered_at IS NULL AND transcript_recovery_status IN ('pending','running') AS needs_recovery,
         transcript_document_version_id IS NULL AND voice_completion_failed_at IS NULL AS can_complete,
-        document_version_id IS NOT NULL AS has_document,
+        -- Transcript-only finalization freezes the end without an audio Document.
+        document_version_id IS NOT NULL OR transcript_end_offset_ms IS NOT NULL AS has_completion_input,
         quick_notes_state IS NULL AS quick_notes_missing,
         staging_deleted_at IS NULL AND voice_session_id IS NOT NULL AS needs_cleanup
     FROM capture_sessions
@@ -999,13 +1000,13 @@ SELECT unnest(CASE status
         CASE WHEN needs_materialize THEN ARRAY['materialize'] END
     WHEN 'finalized' THEN
         CASE WHEN needs_cleanup THEN ARRAY['staging_cleanup'] END ||
-        CASE WHEN can_complete AND has_document THEN ARRAY['completion'] END
+        CASE WHEN can_complete AND has_completion_input THEN ARRAY['completion'] END
     WHEN 'failed' THEN CASE WHEN needs_cleanup THEN ARRAY['staging_cleanup'] END
     WHEN 'starting' THEN CASE WHEN has_voice THEN ARRAY['capture'] END
     WHEN 'recording' THEN CASE WHEN has_voice THEN ARRAY['capture'] END
 END) AS kind,id
 FROM jobs
-WHERE (needs_cleanup OR (can_complete AND has_document AND status='finalized')
+WHERE (needs_cleanup OR (can_complete AND has_completion_input AND status='finalized')
        OR status NOT IN ('finalized','failed'))
   AND (status<>'recovering' OR needs_materialize OR needs_recovery
        OR (quick_notes_missing AND can_complete));
