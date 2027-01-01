@@ -327,6 +327,9 @@ func decodeUTF16TextIfLikely(b []byte) (string, bool) {
 	}
 	pairs := len(payload) / 2
 	if !hasBOM {
+		if len(payload) >= 256 && bytes.Count(payload, []byte{0})*4 < len(payload) {
+			return "", false
+		}
 		evenZero, oddZero := 0, 0
 		for i := 0; i < len(payload); i += 2 {
 			if payload[i] == 0 {

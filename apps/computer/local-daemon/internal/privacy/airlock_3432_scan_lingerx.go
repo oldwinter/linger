@@ -121,13 +121,13 @@ func emitUnifiedDelimSpans3432(
 // non-escaping stack span buffer, avoiding closures so hot loop variables stay
 // off the heap and incur zero TSAN instrumentation under Go -race.
 func scanUnifiedDelimitedRuns3432(raw string, stop *bool, flushWithTrim func([]string, int)) {
-	scanUnifiedDelimitedRuns3464(raw, stop, func(full []string, fullLen int) bool {
+	scanUnifiedDelimitedRuns3464(raw, stop, nil, func(full []string, fullLen int) bool {
 		flushWithTrim(full, fullLen)
 		return false
 	})
 }
 
-func scanUnifiedDelimitedRuns3464(raw string, stop *bool, flushWithTrim func([]string, int) bool) {
+func scanUnifiedDelimitedRuns3464(raw string, stop *bool, trusted opaqueTokenChecker, flushWithTrim func([]string, int) bool) {
 	if *stop || !containsAnyASCIIByteSIMD3432(raw, unifiedDelimPrefilter3502) {
 		return
 	}
@@ -829,6 +829,23 @@ func scanUnifiedDelimitedRuns3464(raw string, stop *bool, flushWithTrim func([]s
 			}
 		}
 		if !stopped && extraSpans != nil && (dStream == nil || !dStream.active) {
+			// Early peek at 128 tokens for large (>32 KiB) heavily non-benign
+			// delimited runs (e.g. random_b64ish_words_64k_semi) so Strict
+			// opaque_binary_base64 fast-aborts at ~1 KiB instead of buffering
+			// and decoding 64 KiB first.
+			if len(extraSpans) == 128 && sameStart == 0 && sameBytes >= 512 && n > 32768 && !sameAllProse &&
+				trusted != nil && trusted(strictFastAbortEligibleQueryKind, "") {
+				outScratch = outScratch[:0]
+				for _, sp := range extraSpans {
+					outScratch = append(outScratch, raw[int(sp>>32):int(uint32(sp))])
+				}
+				if shouldEarlyAbortNonBenignBinary3502(outScratch, sameBytes, false) &&
+					recordStrictFastAbort3464(trusted, strictBinaryBase64RecordKind, "opaque_binary_base64", n) {
+					*stop = true
+					stopped = true
+					break
+				}
+			}
 			tok := raw[start:tokEnd]
 			if pCollapse == nil {
 				pCollapse = &periodicCollapse3502{}

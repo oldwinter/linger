@@ -1145,3 +1145,73 @@ func TestAirlockIssue3502LookupTablesParity(t *testing.T) {
 		}
 	}
 }
+
+func TestAirlockIssue3502R5HotspotOptimizationSoundness(t *testing.T) {
+	t.Parallel()
+	aws := test3236SyntheticAWSKey()
+	hdr := http.Header{"Content-Type": []string{"application/json"}}
+
+	// 1. Ensure the non-JSON `[...]` dedup, large closed-delim data URI scan,
+	//    and intra-line repeated no-op skip never drop trailing plain, \uXXXX-escaped,
+	//    or mixed-delim Base64 secrets after repeated bracket units.
+	bracketPrefix := "[data:text/plain," + strings.Repeat("a[b]", 12500)
+	b64Mixed := strings.Join(splitBase64Chunks3502(base64.StdEncoding.EncodeToString([]byte(aws)), 4), "\n.\n")
+	var awsUnicode strings.Builder
+	for i := 0; i < len(aws); i++ {
+		fmt.Fprintf(&awsUnicode, `\u%04x`, aws[i])
+	}
+	bracketCases := []struct {
+		name    string
+		content string
+	}{
+		{name: "sqbrackets_trailing_plain_aws", content: bracketPrefix + " " + aws + "]"},
+		{name: "sqbrackets_trailing_unicode_escape_aws", content: bracketPrefix + " " + awsUnicode.String() + "]"},
+		{name: "sqbrackets_trailing_mixed_b64_aws", content: bracketPrefix + " " + b64Mixed + "]"},
+	}
+	for _, tc := range bracketCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			raw, err := encodeCanonicalJSON(chatMessagesBody(map[string]any{"role": "user", "content": tc.content}))
+			if err != nil {
+				t.Fatalf("encode %s: %v", tc.name, err)
+			}
+			assert3236RawStatusH1H2RT(t, PolicyModeStrict, http.MethodPost, "/v1/chat/completions", hdr, raw, http.StatusForbidden, 0, aws)
+		})
+	}
+
+	// 2. Ensure the 128-token early non-benign binary peek never false-positives
+	//    on >32 KiB valid multibyte UTF-8 Base64 runs (with 3-byte and 4-byte UTF-8
+	//    runes straddling the 1152-byte decode boundary) AND still blocks a secret
+	//    appended after the 128-token prefix in both space- and semicolon-split runs.
+	multibyteUnit := "alpha-\xe4\xb8\xad\xe6\x96\x87-\xf0\x9f\x9a\x80-ok "
+	benignUTF8Plain := strings.Repeat(multibyteUnit, 2200)
+	benignB64 := base64.StdEncoding.EncodeToString([]byte(benignUTF8Plain))
+	secretUTF8Plain := benignUTF8Plain + " aws=" + aws + " end"
+	secretB64 := base64.StdEncoding.EncodeToString([]byte(secretUTF8Plain))
+	for _, sep := range []struct {
+		name string
+		s    string
+	}{
+		{name: "space", s: " "},
+		{name: "semi", s: ";"},
+	} {
+		t.Run("large_valid_utf8_b64_benign_"+sep.name, func(t *testing.T) {
+			t.Parallel()
+			content := strings.Join(splitBase64Chunks3502(benignB64, 7), sep.s)
+			raw, err := encodeCanonicalJSON(chatMessagesBody(map[string]any{"role": "user", "content": content}))
+			if err != nil {
+				t.Fatalf("encode benign %s: %v", sep.name, err)
+			}
+			assert3236RawStatusH1H2RT(t, PolicyModeStrict, http.MethodPost, "/v1/chat/completions", hdr, raw, http.StatusOK, 1, "")
+		})
+		t.Run("large_valid_utf8_b64_trailing_secret_"+sep.name, func(t *testing.T) {
+			t.Parallel()
+			content := strings.Join(splitBase64Chunks3502(secretB64, 7), sep.s)
+			raw, err := encodeCanonicalJSON(chatMessagesBody(map[string]any{"role": "user", "content": content}))
+			if err != nil {
+				t.Fatalf("encode secret %s: %v", sep.name, err)
+			}
+			assert3236RawStatusH1H2RT(t, PolicyModeStrict, http.MethodPost, "/v1/chat/completions", hdr, raw, http.StatusForbidden, 0, aws)
+		})
+	}
+}

@@ -703,7 +703,11 @@ func findInspectionDataURICandidates(s string) []inspectionDataURICandidate {
 		if closeDelim != 0 {
 			var commaIdx int
 			var seenComma bool
-			j, commaIdx, seenComma, strictWrap = scanClosedDelimDataURI3464(s, j, n, prev, closeDelim)
+			if n-j > 4096 {
+				j, commaIdx, seenComma, strictWrap = scanClosedDelimDataURILarge3502(s, j, n, prev, closeDelim)
+			} else {
+				j, commaIdx, seenComma, strictWrap = scanClosedDelimDataURI3464(s, j, n, prev, closeDelim)
+			}
 			if !seenComma && j < n && (s[j] == ' ' || s[j] == '\t') {
 				if hdrComma, ok := findDataURIHeaderCommaWithOWS3432(s, i+5); ok && hdrComma > j &&
 					shouldInspectOWSDataURIHeader3432(s, i+5, hdrComma) {

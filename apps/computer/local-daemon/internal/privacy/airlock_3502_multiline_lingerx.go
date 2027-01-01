@@ -68,6 +68,10 @@ func (c *multilinePassCtx3502) inspectLines(lines []string, totalLen int, hadBla
 		if totalLen < 4 || totalLen%4 == 1 {
 			return
 		}
+		if !hasPadOrStdSym && !narrow && totalLen <= 4096 &&
+			inspectSimpleLowerWordDigitB643502(lines, totalLen, c.depth, c.slots) {
+			return
+		}
 	} else if !isDecodableBase64Slices3366(lines, totalLen) {
 		return
 	}

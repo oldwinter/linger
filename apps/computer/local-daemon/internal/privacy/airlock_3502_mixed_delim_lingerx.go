@@ -258,71 +258,6 @@ func flushMixedAlnumWindow3502(
 	return hit || len(*slots) != slotsBefore || st.stopped
 }
 
-func maybeFlushMixedWindow3502(
-	raw string,
-	spanBuf *[maxMixedDelimRunSpans3502]uint64,
-	s0, s1, s2, s3 uint64,
-	halfBase, count, totalBytes int,
-	nonBenignLo, nonBenignHi uint64,
-	upperLo, upperHi uint64,
-	nonSpaceSepLo, nonSpaceSepHi uint64,
-	multiMixedLo, multiMixedHi uint64,
-	sepMaskLo, sepMaskHi uint32,
-	hasEq bool,
-	depth int,
-	trusted opaqueTokenChecker,
-	slots *[]textSlot,
-	state **mixedDelimRunState3502,
-) (hit bool, stopped bool) {
-	if count < 2 || totalBytes < 12 {
-		return false, false
-	}
-	sepMask := sepMaskLo | sepMaskHi
-	if (multiMixedLo|multiMixedHi) == 0 && (sepMask&(sepMask-1)) == 0 {
-		return false, false
-	}
-	hasNonBenign := (nonBenignLo | nonBenignHi) != 0
-	if !hasNonBenign && !hasEq && *state != nil && (*state).benignProbes >= maxMixedDelimBenignProbes3502 {
-		return false, false
-	}
-	if halfBase == 0 && count <= 4 {
-		spanBuf[0], spanBuf[1], spanBuf[2], spanBuf[3] = s0, s1, s2, s3
-	}
-	runStart := int(spanBuf[halfBase] >> 32)
-	runEnd := int(uint32(spanBuf[(halfBase+count-1)&(maxMixedDelimRunSpans3502-1)]))
-	hasUpper := (upperLo | upperHi) != 0
-	if !hasUpper && !hasEq && !mixedLowerRunCanDecodeFast3502(raw, runStart, runEnd) {
-		return false, false
-	}
-	if *state == nil {
-		*state = &mixedDelimRunState3502{}
-	}
-	st := *state
-	var spans []uint64
-	if halfBase == 0 {
-		spans = spanBuf[:count]
-	} else {
-		n0 := min(count, mixedDelimCarryoverSpans3502)
-		copy(st.linSpans[:n0], spanBuf[halfBase:halfBase+n0])
-		if count > mixedDelimCarryoverSpans3502 {
-			copy(st.linSpans[mixedDelimCarryoverSpans3502:count], spanBuf[:count-mixedDelimCarryoverSpans3502])
-		}
-		spans = st.linSpans[:count]
-	}
-	firstNS := -1
-	if nonSpaceSepLo != 0 {
-		firstNS = bits.TrailingZeros64(nonSpaceSepLo)
-	} else if nonSpaceSepHi != 0 {
-		firstNS = 64 + bits.TrailingZeros64(nonSpaceSepHi)
-	}
-	hit = flushMixedAlnumWindow3502(
-		raw, spans, nonBenignLo, nonBenignHi, hasUpper, hasEq,
-		(sepMask&mixedB64SepKindMask3502) != 0, (sepMask&mixedPunctSepKindMask3502) != 0,
-		firstNS, depth, trusted, slots, st,
-	)
-	return hit, st.stopped
-}
-
 // scanMixedAlnumShortChunkRuns3502 is a zero-closure, two-half 64+64-token
 // sliding-window O(N) structural scanner using compile-time 256-byte lookup
 // tables (0 allocations on benign no-flush streams). Every capacity flush
@@ -355,6 +290,8 @@ func scanMixedAlnumShortChunkRuns3502(raw string, depth int, trusted opaqueToken
 	capFlushes := 0
 	lineStart := 0
 	lineDirty := false
+	noOpUnitStart := -1
+	noOpResets := 0
 	n := len(raw)
 
 	for i := 0; i < n && !stopped; {
@@ -398,6 +335,7 @@ func scanMixedAlnumShortChunkRuns3502(raw string, depth int, trusted opaqueToken
 				}
 				lineStart = i
 				lineDirty = false
+				noOpUnitStart, noOpResets = -1, 0
 			}
 			continue
 		}
@@ -744,6 +682,8 @@ func scanMixedAlnumShortChunkRuns3502(raw string, depth int, trusted opaqueToken
 					)
 					if hit {
 						lineDirty = true
+						noOpUnitStart = -1
+						noOpResets = 0
 					}
 				}
 			}
@@ -863,6 +803,51 @@ func scanMixedAlnumShortChunkRuns3502(raw string, depth int, trusted opaqueToken
 					i++
 					continue
 				}
+				if cls0 == mcOther3502 {
+					flushedHit := false
+					if count >= 2 && bytesLo+bytesHi >= 12 {
+						sepMask := sepMaskLo | sepMaskHi
+						if (multiMixedLo|multiMixedHi) != 0 || (sepMask&(sepMask-1)) != 0 {
+							if (nonBenignLo|nonBenignHi) != 0 || !benignBudgetDone {
+								flushedHit, stopped = maybeFlushMixedWindow3502(
+									raw, &spanBuf, s0, s1, s2, s3, halfBase, count, bytesLo+bytesHi,
+									nonBenignLo, nonBenignHi, upperLo, upperHi,
+									nonSpaceSepLo, nonSpaceSepHi, multiMixedLo, multiMixedHi,
+									sepMaskLo, sepMaskHi, false, depth, trusted, slots, &state,
+								)
+								if flushedHit {
+									lineDirty = true
+								}
+								if state != nil && state.benignProbes >= maxMixedDelimBenignProbes3502 {
+									benignBudgetDone = true
+								}
+							}
+						}
+					}
+					halfBase, count, bytesLo, bytesHi = 0, 0, 0, 0
+					nonBenignLo, nonBenignHi = 0, 0
+					upperLo, upperHi = 0, 0
+					nonSpaceSepLo, nonSpaceSepHi = 0, 0
+					multiMixedLo, multiMixedHi = 0, 0
+					sepMaskLo, sepMaskHi = 0, 0
+					hasPendingSep = false
+					i++
+					if flushedHit || stopped {
+						noOpUnitStart, noOpResets = -1, 0
+					} else if noOpUnitStart >= 0 && i-noOpUnitStart <= 64 && i < n && raw[noOpUnitStart] == raw[i] {
+						if nextI := skipRepeatedNoOpUnit3464(raw, noOpUnitStart, i); nextI > i {
+							i = nextI
+							noOpUnitStart, noOpResets = i, 0
+						} else if noOpResets++; noOpResets >= 3 {
+							noOpUnitStart, noOpResets = i, 0
+						}
+					} else if noOpUnitStart < 0 || noOpResets >= 3 || i-noOpUnitStart > 64 {
+						noOpUnitStart, noOpResets = i, 0
+					} else {
+						noOpResets++
+					}
+					continue
+				}
 			}
 		}
 
@@ -921,18 +906,18 @@ func scanMixedAlnumShortChunkRuns3502(raw string, depth int, trusted opaqueToken
 		sepLen := sepEnd - sepStart
 		if !sepValid || sepLen == 0 || sepEnd >= n || mixedChunkByteClass3502[raw[sepEnd]] != mcAlnum3502 ||
 			(lineBreaks > 0 && (localClassMask&((1<<mcB64Sep3502)|(1<<mcPunctSep3502))) == 0) {
+			flushedHit := false
 			if count >= 2 && bytesLo+bytesHi >= 12 {
 				sepMask := sepMaskLo | sepMaskHi
 				if (multiMixedLo|multiMixedHi) != 0 || (sepMask&(sepMask-1)) != 0 {
 					if (nonBenignLo|nonBenignHi) != 0 || !benignBudgetDone {
-						var hit bool
-						hit, stopped = maybeFlushMixedWindow3502(
+						flushedHit, stopped = maybeFlushMixedWindow3502(
 							raw, &spanBuf, s0, s1, s2, s3, halfBase, count, bytesLo+bytesHi,
 							nonBenignLo, nonBenignHi, upperLo, upperHi,
 							nonSpaceSepLo, nonSpaceSepHi, multiMixedLo, multiMixedHi,
 							sepMaskLo, sepMaskHi, false, depth, trusted, slots, &state,
 						)
-						if hit {
+						if flushedHit {
 							lineDirty = true
 						}
 						if state != nil && state.benignProbes >= maxMixedDelimBenignProbes3502 {
@@ -948,9 +933,27 @@ func scanMixedAlnumShortChunkRuns3502(raw string, depth int, trusted opaqueToken
 			multiMixedLo, multiMixedHi = 0, 0
 			sepMaskLo, sepMaskHi = 0, 0
 			hasPendingSep = false
+			if i < n && raw[i] != '\n' {
+				i++
+				if flushedHit || stopped {
+					noOpUnitStart, noOpResets = -1, 0
+				} else if noOpUnitStart >= 0 && i-noOpUnitStart <= 64 && i < n && raw[noOpUnitStart] == raw[i] {
+					if nextI := skipRepeatedNoOpUnit3464(raw, noOpUnitStart, i); nextI > i {
+						i = nextI
+						noOpUnitStart, noOpResets = i, 0
+					} else {
+						noOpUnitStart, noOpResets = i, 0
+					}
+				} else {
+					noOpUnitStart, noOpResets = i, 0
+				}
+			}
 			continue
 		}
 
+		if lineBreaks > 0 {
+			noOpUnitStart, noOpResets = -1, 0
+		}
 		hasPendingSep = true
 		pendingKindMask = localKindMask
 		pendingMultiMixed = sepLen >= 2 && (localClassMask&(localClassMask-1)) != 0

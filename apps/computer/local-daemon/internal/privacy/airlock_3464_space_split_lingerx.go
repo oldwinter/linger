@@ -51,19 +51,43 @@ func appendSpaceSplitBase64Slots3464(raw string, depth int, trusted opaqueTokenC
 		var prevTok string
 		var prevOrd, prevWord, prevPad, prevStruct, prevSingle, prevSimple bool
 		for idx, tok := range sub {
+			needClassify := allOrdinaryProse || allWordOrIdent || allWordOrIdentAfterLeadBullet ||
+				allSingleCaseOrBenign || allBenignOrSimpleIdent
+			if !needClassify {
+				if !hasPadOrStdSym || (idx > 0 && !hasPadOrStdSymAfterLeadBullet) {
+					if hasBase64PadOrStdSym3502(tok) {
+						hasPadOrStdSym = true
+						if idx > 0 || !leadBullet {
+							hasPadOrStdSymAfterLeadBullet = true
+						}
+					}
+				}
+				if hasPadOrStdSym && (!leadBullet || hasPadOrStdSymAfterLeadBullet) {
+					break
+				}
+				continue
+			}
 			var ord, wordOrIdent, tokHasPadOrStd, structAlpha, singleCase, simpleIdent bool
 			if idx > 1 && tok == prevTok {
 				ord, wordOrIdent, tokHasPadOrStd = prevOrd, prevWord, prevPad
 				structAlpha, singleCase, simpleIdent = prevStruct, prevSingle, prevSimple
 			} else {
-				ord = isOrdinaryProseWord(tok)
+				if allOrdinaryProse {
+					ord = isOrdinaryProseWord(tok)
+				}
 				wordOrIdent = isSpaceSplitBenignWordOrIdent3366(tok)
-				tokHasPadOrStd = strings.ContainsAny(tok, "+/=")
+				tokHasPadOrStd = hasBase64PadOrStdSym3502(tok)
 				if !wordOrIdent {
-					structAlpha = isBenignStructuredAlphaWord3386(tok)
+					if allBenignOrSimpleIdent {
+						structAlpha = isBenignStructuredAlphaWord3386(tok)
+					}
 					if !structAlpha {
-						singleCase = isSingleCaseWordDigitToken3378(tok)
-						simpleIdent = isSimpleStructuredIdentToken3378(tok) || isBenignStructuredCSVToken3502(tok)
+						if allSingleCaseOrBenign {
+							singleCase = isSingleCaseWordDigitToken3378(tok)
+						}
+						if allBenignOrSimpleIdent {
+							simpleIdent = isSimpleStructuredIdentToken3378(tok) || isBenignStructuredCSVToken3502(tok)
+						}
 					}
 				}
 				prevTok = tok
@@ -717,6 +741,21 @@ func appendSpaceSplitBase64Slots3464(raw string, depth int, trusted opaqueTokenC
 					}
 				}
 			}
+		} else if len(run) == 128 && runBytes >= 512 && n > 32768 && !runHasPlus && !runHasSepTok &&
+			trusted != nil && trusted(strictFastAbortEligibleQueryKind, "") {
+			// Early peek at 128 tokens for large (>32 KiB) heavily non-benign
+			// space-split streams (e.g. random_b64ish_words_64k_space) so Strict
+			// opaque_binary_base64 fast-aborts at ~1 KiB instead of buffering
+			// and decoding 64 KiB first.
+			if shouldEarlyAbortNonBenignBinary3502(run, runBytes, true) &&
+				recordStrictFastAbort3464(trusted, strictBinaryBase64RecordKind, "opaque_binary_base64", n) {
+				budgetExhausted = true
+				break
+			}
+			if pCollapse == nil {
+				pCollapse = &periodicCollapse3502{}
+			}
+			pCollapse.record(start, tok)
 		} else if len(run) >= 32 && (afterCh == ' ' || afterCh == '\t') {
 			if pCollapse == nil {
 				pCollapse = &periodicCollapse3502{}

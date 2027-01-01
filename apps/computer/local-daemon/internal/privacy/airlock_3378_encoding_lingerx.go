@@ -369,21 +369,31 @@ func appendDelimitedOrQuotedBase64Slots3378(raw string, depth int, trusted opaqu
 				allWordOrIdent = false
 				continue
 			}
-			if !isOrdinaryProseWord(tok) {
+			needClassify := allOrdinaryProse || allWordOrIdent || allSingleCaseOrBenign || allBenignOrSimpleIdent
+			if !needClassify {
+				if !hasPadOrStdSym && hasBase64PadOrStdSym3502(tok) {
+					hasPadOrStdSym = true
+				}
+				if hasPadOrStdSym {
+					break
+				}
+				continue
+			}
+			if allOrdinaryProse && !isOrdinaryProseWord(tok) {
 				allOrdinaryProse = false
 			}
 			wordOrIdent := isSpaceSplitBenignWordOrIdent3366(tok)
 			if wordOrIdent {
 				wordOrIdentCount++
-			} else if isBenignStructuredAlphaWord3378(tok) {
+			} else if allBenignOrSimpleIdent && isBenignStructuredAlphaWord3378(tok) {
 				allWordOrIdent = false
 				wordOrIdentCount++
 			} else {
 				allWordOrIdent = false
-				if !isSingleCaseWordDigitToken3378(tok) {
+				if allSingleCaseOrBenign && !isSingleCaseWordDigitToken3378(tok) {
 					allSingleCaseOrBenign = false
 				}
-				if !isSimpleStructuredIdentToken3378(tok) && !isBenignStructuredCSVToken3502(tok) {
+				if allBenignOrSimpleIdent && !isSimpleStructuredIdentToken3378(tok) && !isBenignStructuredCSVToken3502(tok) {
 					allBenignOrSimpleIdent = false
 				}
 			}
@@ -407,6 +417,10 @@ func appendDelimitedOrQuotedBase64Slots3378(raw string, depth int, trusted opaqu
 		}
 		if allSimpleLowerWordDigit {
 			if subLen < 4 || subLen%4 == 1 {
+				return
+			}
+			if !hasPadOrStdSym && !narrow && subLen <= 4096 &&
+				inspectSimpleLowerWordDigitB643502(sub, subLen, depth, slots) {
 				return
 			}
 		} else if !isDecodableBase64Slices3366(sub, subLen) {
@@ -516,16 +530,27 @@ func appendDelimitedOrQuotedBase64Slots3378(raw string, depth int, trusted opaqu
 			trimStart++
 		}
 		trimStartExt := trimStart
-		for trimStartExt < len(full) &&
-			!hasBase64PadOrStdSym3502(full[trimStartExt]) &&
-			(isSimpleLowerWordDigitToken3378(full[trimStartExt]) ||
-				isSpaceSplitBenignWordOrIdent3366(full[trimStartExt]) ||
-				isBenignStructuredAlphaWord3378(full[trimStartExt]) ||
-				isSimpleStructuredIdentToken3378(full[trimStartExt])) {
-			trimStartExt++
+		allSimpleLower := trimStart == 0
+		for trimStartExt < len(full) && !hasBase64PadOrStdSym3502(full[trimStartExt]) {
+			tok := full[trimStartExt]
+			if isSimpleLowerWordDigitToken3378(tok) {
+				trimStartExt++
+				continue
+			}
+			allSimpleLower = false
+			if isSpaceSplitBenignWordOrIdent3366(tok) ||
+				isBenignStructuredAlphaWord3378(tok) ||
+				isSimpleStructuredIdentToken3378(tok) {
+				trimStartExt++
+				continue
+			}
+			break
 		}
 		if trimStartExt == len(full) {
 			inspectRun(full, fullLen, false)
+			if allSimpleLower {
+				return !budgetExhausted && len(*slots) == slotsBefore && runsChecked == runsBefore && totalDecoded == decBefore
+			}
 			hasUpperFirst := false
 			for _, tok := range full {
 				if len(tok) > 0 && tok[0] >= 'A' && tok[0] <= 'Z' {
@@ -631,6 +656,6 @@ func appendDelimitedOrQuotedBase64Slots3378(raw string, depth int, trusted opaqu
 	}
 	scanUnifiedWrappedRuns3464(raw, &budgetExhausted, flushWithTrim, onWrapDepthExceeded)
 	if !budgetExhausted && (trusted == nil || !trusted(strictDoSAbortedQueryKind, "")) {
-		scanUnifiedDelimitedRuns3464(raw, &budgetExhausted, flushWithTrim)
+		scanUnifiedDelimitedRuns3464(raw, &budgetExhausted, trusted, flushWithTrim)
 	}
 }

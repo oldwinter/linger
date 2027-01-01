@@ -286,7 +286,7 @@ func harvestEmbeddedStringSecrets(s string, jsonDepth int, emit func(string)) {
 		}
 		harvestAllJSONStrings(seg.value, jsonDepth, emit)
 	}
-	if stream.tail != "" {
+	if stream.tail != "" && !(len(stream.segments) == 0 && stream.tail == s) {
 		emit(stream.tail)
 		if unescaped, changed := unescapeJSONUnicodeEscapes(stream.tail); changed {
 			emit(unescaped)
