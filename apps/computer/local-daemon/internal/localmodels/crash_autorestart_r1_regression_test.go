@@ -354,6 +354,11 @@ func runFakeOMLXServer(args []string) int {
 		}
 		_ = os.WriteFile(bindStatusFile, data, 0o600)
 	}
+	if preListenMS := strings.TrimSpace(os.Getenv("LINGER_FAKE_OMLX_PRELISTEN_DELAY_MS")); preListenMS != "" {
+		if ms, err := strconv.Atoi(preListenMS); err == nil && ms > 0 {
+			time.Sleep(time.Duration(ms) * time.Millisecond)
+		}
+	}
 	addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
@@ -514,11 +519,19 @@ func waitFakeManagedOMLXReady(
 	bindStatusFile string,
 	timeout time.Duration,
 	probeTimeout time.Duration,
+	postBindFaultWindow time.Duration,
 ) (ready bool, collision bool, running bool, cause string) {
 	if probeTimeout <= 0 {
 		probeTimeout = 500 * time.Millisecond
 	}
 	deadline := time.Now().Add(timeout)
+	var faultDeadline time.Time
+	activeDeadline := func() time.Time {
+		if !faultDeadline.IsZero() && faultDeadline.Before(deadline) {
+			return faultDeadline
+		}
+		return deadline
+	}
 	lastProbeCause := ""
 	for {
 		if !backend.Running() {
@@ -549,7 +562,7 @@ func waitFakeManagedOMLXReady(
 		}
 
 		ownListening := bindStatus == fmt.Sprintf("listening:%d", expectedPID)
-		remaining := time.Until(deadline)
+		remaining := time.Until(activeDeadline())
 		if remaining <= 0 {
 			return false, false, backend.Running(), fmt.Sprintf(
 				"readiness_timeout last_probe=%q bind_status=%q",
@@ -592,7 +605,7 @@ func waitFakeManagedOMLXReady(
 					probe.statusCode, probe.pid, expectedPID, currentBindStatus,
 				)
 			}
-			healthTimeout := min(time.Second, max(time.Until(deadline), 50*time.Millisecond))
+			healthTimeout := min(time.Second, max(time.Until(activeDeadline()), 50*time.Millisecond))
 			healthCtx, healthCancel := context.WithTimeout(context.Background(), healthTimeout)
 			healthy := backend.Healthy(healthCtx)
 			healthCancel()
@@ -617,7 +630,14 @@ func waitFakeManagedOMLXReady(
 			}
 		}
 
-		if time.Now().After(deadline) {
+		// When a short fault-observation window is configured, start it only
+		// after our own bound child has served its first HTTP response so slow
+		// process startup under load never times out with connection refused.
+		if postBindFaultWindow > 0 && faultDeadline.IsZero() && ownListening && probe.statusCode != 0 {
+			faultDeadline = time.Now().Add(postBindFaultWindow)
+		}
+
+		if time.Now().After(activeDeadline()) {
 			return false, false, backend.Running(), fmt.Sprintf(
 				"readiness_timeout last_probe=%q bind_status=%q",
 				lastProbeCause, readFakeOMLXBindStatus(bindStatusFile),
@@ -628,12 +648,13 @@ func waitFakeManagedOMLXReady(
 }
 
 type fakeManagedOMLXStartOptions struct {
-	extraEnv         map[string]string
-	nextPort         func() (int, func())
-	readinessTimeout time.Duration
-	probeTimeout     time.Duration
-	statusDir        string
-	onRetry          func(attempt int, port int, cause string)
+	extraEnv            map[string]string
+	nextPort            func() (int, func())
+	readinessTimeout    time.Duration
+	probeTimeout        time.Duration
+	postBindFaultWindow time.Duration
+	statusDir           string
+	onRetry             func(attempt int, port int, cause string)
 }
 
 func startFakeManagedOMLXBackendEnv(t *testing.T, extraEnv map[string]string) *OMLXBackend {
@@ -728,7 +749,7 @@ func tryStartFakeManagedOMLXBackendEnvWithOptions(t *testing.T, opts fakeManaged
 			expectedPID = cmd.Process.Pid
 		}
 		backend.mu.Unlock()
-		ready, collision, running, cause := waitFakeManagedOMLXReady(backend, cmd, expectedPID, apiKey, bindStatusFile, readinessTimeout, probeTimeout)
+		ready, collision, running, cause := waitFakeManagedOMLXReady(backend, cmd, expectedPID, apiKey, bindStatusFile, readinessTimeout, probeTimeout, opts.postBindFaultWindow)
 		if ready {
 			t.Cleanup(func() {
 				_ = backend.Close(context.Background())
@@ -965,7 +986,7 @@ func TestFreeLoopbackPortAndFakeOMLXInstanceIsolation(t *testing.T) {
 					"LINGER_FAKE_OMLX_SETTINGS_MODE": "transient_503_once",
 					"GORACE":                         "atexit_sleep_ms=0",
 				},
-				readinessTimeout: 5 * time.Second,
+				readinessTimeout: 20 * time.Second,
 				probeTimeout:     300 * time.Millisecond,
 				nextPort: func() (int, func()) {
 					calls.Add(1)
@@ -984,17 +1005,20 @@ func TestFreeLoopbackPortAndFakeOMLXInstanceIsolation(t *testing.T) {
 		})
 
 		for _, tc := range []struct {
-			name             string
-			mode             string
-			missingStatusDir bool
-			readinessTimeout time.Duration
-			wantSubstrs      []string
+			name                string
+			mode                string
+			preListenDelayMS    string
+			missingStatusDir    bool
+			postBindFaultWindow time.Duration
+			wantSubstrs         []string
 		}{
 			{
-				name: "http_503",
-				mode: "status_503",
+				name:                "http_503",
+				mode:                "status_503",
+				postBindFaultWindow: 400 * time.Millisecond,
 				wantSubstrs: []string{
 					"attempt=1",
+					"running=true",
 					"collision=false",
 					"cause=readiness_timeout",
 					`last_probe="http_status=503"`,
@@ -1002,10 +1026,26 @@ func TestFreeLoopbackPortAndFakeOMLXInstanceIsolation(t *testing.T) {
 				},
 			},
 			{
-				name: "malformed_json",
-				mode: "malformed_json",
+				name:                "delayed_startup_http_503",
+				mode:                "status_503",
+				preListenDelayMS:    "1600",
+				postBindFaultWindow: 400 * time.Millisecond,
 				wantSubstrs: []string{
 					"attempt=1",
+					"running=true",
+					"collision=false",
+					"cause=readiness_timeout",
+					`last_probe="http_status=503"`,
+					`bind_status="listening:`,
+				},
+			},
+			{
+				name:                "malformed_json",
+				mode:                "malformed_json",
+				postBindFaultWindow: 400 * time.Millisecond,
+				wantSubstrs: []string{
+					"attempt=1",
+					"running=true",
 					"collision=false",
 					"cause=readiness_timeout",
 					"decode_json status=200:",
@@ -1013,13 +1053,16 @@ func TestFreeLoopbackPortAndFakeOMLXInstanceIsolation(t *testing.T) {
 				},
 			},
 			{
-				name: "flushed_200_delayed_body",
-				mode: "delayed_body_200",
+				name:                "flushed_200_delayed_body",
+				mode:                "delayed_body_200",
+				postBindFaultWindow: 400 * time.Millisecond,
 				wantSubstrs: []string{
 					"attempt=1",
+					"running=true",
 					"collision=false",
 					"cause=readiness_timeout",
 					"decode_json status=200:",
+					"context deadline exceeded",
 					`bind_status="listening:`,
 				},
 			},
@@ -1028,6 +1071,7 @@ func TestFreeLoopbackPortAndFakeOMLXInstanceIsolation(t *testing.T) {
 				mode: "wrong_key",
 				wantSubstrs: []string{
 					"attempt=1",
+					"running=true",
 					"collision=false",
 					"cause=identity_key_mismatch",
 					"got_pid=",
@@ -1040,9 +1084,9 @@ func TestFreeLoopbackPortAndFakeOMLXInstanceIsolation(t *testing.T) {
 				name:             "missing_status_dir_matching_key_bogus_pid",
 				mode:             "bogus_pid_matching_key",
 				missingStatusDir: true,
-				readinessTimeout: 5 * time.Second,
 				wantSubstrs: []string{
 					"attempt=1",
+					"running=true",
 					"collision=false",
 					"cause=identity_pid_mismatch",
 					"got_pid=2147483647",
@@ -1058,20 +1102,21 @@ func TestFreeLoopbackPortAndFakeOMLXInstanceIsolation(t *testing.T) {
 				if tc.missingStatusDir {
 					statusDir = filepath.Join(statusDir, "missing-parent", "unwritable-child")
 				}
-				readinessTimeout := tc.readinessTimeout
-				if readinessTimeout <= 0 {
-					readinessTimeout = 1500 * time.Millisecond
+				extraEnv := map[string]string{
+					"LINGER_FAKE_OMLX_SETTINGS_MODE": tc.mode,
+					"GORACE":                         "atexit_sleep_ms=0",
+				}
+				if tc.preListenDelayMS != "" {
+					extraEnv["LINGER_FAKE_OMLX_PRELISTEN_DELAY_MS"] = tc.preListenDelayMS
 				}
 				var calls atomic.Int32
 				var triedPort int
 				b, err := tryStartFakeManagedOMLXBackendEnvWithOptions(t, fakeManagedOMLXStartOptions{
-					extraEnv: map[string]string{
-						"LINGER_FAKE_OMLX_SETTINGS_MODE": tc.mode,
-						"GORACE":                         "atexit_sleep_ms=0",
-					},
-					readinessTimeout: readinessTimeout,
-					probeTimeout:     200 * time.Millisecond,
-					statusDir:        statusDir,
+					extraEnv:            extraEnv,
+					readinessTimeout:    20 * time.Second,
+					probeTimeout:        300 * time.Millisecond,
+					postBindFaultWindow: tc.postBindFaultWindow,
+					statusDir:           statusDir,
 					nextPort: func() (int, func()) {
 						calls.Add(1)
 						p, release := reserveLoopbackPort(t)
@@ -1143,7 +1188,7 @@ func TestFreeLoopbackPortAndFakeOMLXInstanceIsolation(t *testing.T) {
 		b.mu.Lock()
 		b.running = true
 		b.mu.Unlock()
-		ready, collision, running, cause := waitFakeManagedOMLXReady(b, nil, 0, "k", filepath.Join(t.TempDir(), "missing.txt"), time.Second, 200*time.Millisecond)
+		ready, collision, running, cause := waitFakeManagedOMLXReady(b, nil, 0, "k", filepath.Join(t.TempDir(), "missing.txt"), time.Second, 200*time.Millisecond, 0)
 		if ready || collision || !running || !strings.Contains(cause, "missing_child_pid") {
 			t.Fatalf("missing PID result = (ready=%t collision=%t running=%t cause=%q), want (false, false, true, missing_child_pid)",
 				ready, collision, running, cause)
@@ -1152,7 +1197,7 @@ func TestFreeLoopbackPortAndFakeOMLXInstanceIsolation(t *testing.T) {
 		b.mu.Lock()
 		b.running = false
 		b.mu.Unlock()
-		ready, collision, running, cause = waitFakeManagedOMLXReady(b, nil, 12345, "k", filepath.Join(t.TempDir(), "empty.txt"), time.Second, 200*time.Millisecond)
+		ready, collision, running, cause = waitFakeManagedOMLXReady(b, nil, 12345, "k", filepath.Join(t.TempDir(), "empty.txt"), time.Second, 200*time.Millisecond, 0)
 		if ready || collision || running || !strings.Contains(cause, "child_exited") {
 			t.Fatalf("exited without addr_in_use result = (ready=%t collision=%t running=%t cause=%q), want (false, false, false, child_exited)",
 				ready, collision, running, cause)
