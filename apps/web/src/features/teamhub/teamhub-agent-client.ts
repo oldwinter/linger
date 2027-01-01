@@ -99,7 +99,31 @@ function normalizeTemperatureField(value: unknown): number | null | undefined {
 }
 
 type LocalComputerRuntime = TeamHubLocalComputer["runtimes"][number];
+type LocalComputerRuntimeStatus = LocalComputerRuntime["status"];
 type LocalComputerRuntimeModel = LocalComputerRuntime["models"][number];
+
+const VALID_LOCAL_RUNTIME_STATUSES: ReadonlySet<string> =
+  new Set<LocalComputerRuntimeStatus>([
+    "not_installed",
+    "authentication_required",
+    "ready",
+    "incompatible",
+    "error",
+    "unknown",
+  ]);
+
+function isLocalRuntimeStatus(
+  value: string,
+): value is LocalComputerRuntimeStatus {
+  return VALID_LOCAL_RUNTIME_STATUSES.has(value);
+}
+
+function normalizeLocalRuntimeStatus(
+  value: unknown,
+): LocalComputerRuntimeStatus {
+  const trimmed = optionalTrimmedString(value);
+  return trimmed && isLocalRuntimeStatus(trimmed) ? trimmed : "unknown";
+}
 
 function normalizeRuntimeModels(
   rawModels: unknown,
@@ -171,8 +195,14 @@ function normalizeLocalComputerRuntimes(
       continue;
     }
     const normalized: Record<string, unknown> = { ...raw, type: raw.type };
+    if (Object.hasOwn(raw, "status")) {
+      if (raw.status === undefined) {
+        delete normalized.status;
+      } else {
+        normalized.status = normalizeLocalRuntimeStatus(raw.status);
+      }
+    }
     for (const key of [
-      "status",
       "name",
       "version",
       "available_version",

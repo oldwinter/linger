@@ -136,6 +136,51 @@ describe("Chaos QA #3589 Part 1 (P1-2 & P1-3): local-computers runtime.models no
         },
       ]);
     });
+
+    it("keeps runtimes with object-typed or unknown status as unknown without dropping or promoting to ready", async () => {
+      const runtime = createTestTeamHubRuntime();
+      runtime.server.on(
+        "GET",
+        "/v0/tenants/{tenantId}/local-computers",
+        () => ({
+          items: [
+            {
+              active_operations: 0,
+              computer_id: COMP_A,
+              display_name: "Mac mini QA",
+              runtimes: [
+                { models: [], status: { id: "ready" }, type: "claude" },
+                { models: [], status: "upgrading_v2", type: "codex" },
+                { models: [], status: "constructor", type: "cursor" },
+                { models: [], status: null, type: "opencode" },
+                { models: [], status: "   ", type: "hermes" },
+                { models: [], status: "authentication_required", type: "dsh" },
+                { models: [], type: "gemini" },
+              ],
+              status: "online",
+              upgrade_required: false,
+              workspace_grants: [],
+            },
+          ],
+        }),
+      );
+
+      const queryClient = createQueryClient();
+      const page = await queryClient.fetchQuery(
+        localComputersQueryOptions(runtime.client, TENANT_A),
+      );
+      const runtimes = page.items[0]?.runtimes ?? [];
+      expect(runtimes).toEqual([
+        { models: [], status: "unknown", type: "claude" },
+        { models: [], status: "unknown", type: "codex" },
+        { models: [], status: "unknown", type: "cursor" },
+        { models: [], status: "unknown", type: "opencode" },
+        { models: [], status: "unknown", type: "hermes" },
+        { models: [], status: "authentication_required", type: "dsh" },
+        { models: [], type: "gemini" },
+      ]);
+      expect(Object.hasOwn(runtimes[6] ?? {}, "status")).toBe(false);
+    });
   });
 
   describe("P1-3: MagpieInstallDialog synchronous useScopedActionLock", () => {
