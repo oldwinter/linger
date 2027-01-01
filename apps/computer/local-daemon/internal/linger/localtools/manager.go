@@ -1372,7 +1372,7 @@ func (m *Manager) startPlaywright(ctx context.Context, launch playwrightLaunch) 
 	if !m.hasConfiguredManagedBrowserPaths() {
 		return nil, ErrManagedBrowserToolsNotInstalled
 	}
-	if err := privatefs.EnsureDir(launch.output); err != nil {
+	if err := ensureConfinedBrowserOutputDir(launch.cwd, launch.output); err != nil {
 		return nil, err
 	}
 	launch.config["capabilities"] = []string{"vision"}

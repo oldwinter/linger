@@ -280,6 +280,7 @@ func analyzePowerShellJobCmdletRaw(rawSegment string, depth int, allowTailFallba
 	}
 	var (
 		scriptBlockExpr string
+		initScriptExpr  string
 		filePathExpr    string
 		positionals     []string
 	)
@@ -306,11 +307,12 @@ func analyzePowerShellJobCmdletRaw(rawSegment string, depth int, allowTailFallba
 			switch {
 			case isUnambiguousOptionPrefix(lowFlag, "scriptblock", 2), lowFlag == "sb":
 				scriptBlockExpr = consumeVal()
+			case isUnambiguousOptionPrefix(lowFlag, "initializationscript", 2):
+				initScriptExpr = consumeVal()
 			case isUnambiguousOptionPrefix(lowFlag, "filepath", 2):
 				filePathExpr = consumeVal()
 			case isUnambiguousOptionPrefix(lowFlag, "name", 1),
 				isUnambiguousOptionPrefix(lowFlag, "argumentlist", 2),
-				isUnambiguousOptionPrefix(lowFlag, "initializationscript", 2),
 				isUnambiguousOptionPrefix(lowFlag, "workingdirectory", 2),
 				isUnambiguousOptionPrefix(lowFlag, "credential", 2),
 				lowFlag == "ea", isUnambiguousOptionPrefix(lowFlag, "erroraction", 6),
@@ -332,22 +334,26 @@ func analyzePowerShellJobCmdletRaw(rawSegment string, depth int, allowTailFallba
 		}
 		out = append(out, windowsDesktopCandidatesFromString(folded, true)...)
 	}
-	sb := strings.TrimSpace(scriptBlockExpr)
-	if sb == "" {
-		return out, true
-	}
-	if strings.HasPrefix(sb, "{") && isBalancedPowerShellOuterPair(sb, '{', '}') {
-		inner := strings.TrimSpace(sb[1 : len(sb)-1])
-		if inner != "" {
-			if blockCands, handled := resolveStructuredWindowsShellStringWithFallback(inner, winShellDialectPowerShell, depth+1, allowTailFallback); handled {
-				out = append(out, blockCands...)
-			} else {
-				out = append(out, extractWindowsCommandArgCandidatesPlainWithFallback(inner, true, 0, allowTailFallback)...)
-			}
+	inspectBlock := func(expr, label string) {
+		sb := strings.TrimSpace(expr)
+		if sb == "" {
+			return
 		}
-		return out, true
+		if strings.HasPrefix(sb, "{") && isBalancedPowerShellOuterPair(sb, '{', '}') {
+			inner := strings.TrimSpace(sb[1 : len(sb)-1])
+			if inner != "" {
+				if blockCands, handled := resolveStructuredWindowsShellStringWithFallback(inner, winShellDialectPowerShell, depth+1, allowTailFallback); handled {
+					out = append(out, blockCands...)
+				} else {
+					out = append(out, extractWindowsCommandArgCandidatesPlainWithFallback(inner, true, 0, allowTailFallback)...)
+				}
+			}
+			return
+		}
+		out = append(out, windowsFailClosedBlockedAppDesktop("dynamic PowerShell Start-Job "+label+" target"))
 	}
-	out = append(out, windowsFailClosedBlockedAppDesktop("dynamic PowerShell Start-Job ScriptBlock target"))
+	inspectBlock(initScriptExpr, "InitializationScript")
+	inspectBlock(scriptBlockExpr, "ScriptBlock")
 	return out, true
 }
 
@@ -362,7 +368,9 @@ func isPowerShellReflectionSensitiveType(typeLow string) bool {
 		typeLow == "managementclass" ||
 		typeLow == "system.reflection.assembly" ||
 		typeLow == "reflection.assembly" ||
-		typeLow == "assembly"
+		typeLow == "assembly" ||
+		isPowerShellParserType(typeLow) ||
+		isPowerShellCimSessionType(typeLow)
 }
 
 // analyzePowerShellDotNetReflection fails closed on .NET reflection lookup or
@@ -416,8 +424,11 @@ func analyzePowerShellDotNetReflection(s, low string, dotIdx *psDotMethodIndex) 
 // extractAllWindowsCmdForFSubcommands extracts every `for /f ... in ('...')`
 // or backtick-delimited subcommand in a raw cmd.exe command string before
 // `&`/`|` splitting so caret-escaped `^&`/`^|` inside the subcommand are
-// preserved intact.
+// preserved intact, in a single O(N) advancing cursor scan.
 func extractAllWindowsCmdForFSubcommands(raw string) []string {
+	if !strings.ContainsAny(raw, "fF") {
+		return nil
+	}
 	s := strings.TrimLeft(strings.TrimSpace(unescapeWindowsCmdCarets(raw)), "@(,;=")
 	low := asciiLowerString(s)
 	if !strings.Contains(low, "for") {
@@ -425,8 +436,9 @@ func extractAllWindowsCmdForFSubcommands(raw string) []string {
 	}
 	var subs []string
 	searchFrom := 0
+	inDQ := false
 	for searchFrom < len(s) {
-		sub, nextPos, ok := extractNextWindowsCmdForFSubcommand(s, low, searchFrom)
+		sub, nextPos, nextDQ, ok := extractNextWindowsCmdForFSubcommand(s, low, searchFrom, inDQ)
 		if !ok {
 			break
 		}
@@ -437,19 +449,19 @@ func extractAllWindowsCmdForFSubcommands(raw string) []string {
 			break
 		}
 		searchFrom = nextPos
+		inDQ = nextDQ
 	}
 	return subs
 }
 
-func extractNextWindowsCmdForFSubcommand(s, low string, startFrom int) (sub string, nextPos int, ok bool) {
+func extractNextWindowsCmdForFSubcommand(s, low string, startFrom int, inDQ bool) (sub string, nextPos int, outDQ bool, ok bool) {
 	forStart := -1
-	inDQ := false
-	for i := 0; i < len(low); i++ {
+	for i := startFrom; i < len(low); i++ {
 		if s[i] == '"' {
 			inDQ = !inDQ
 			continue
 		}
-		if inDQ || i < startFrom {
+		if inDQ {
 			continue
 		}
 		if i+5 <= len(low) && low[i:i+3] == "for" {
@@ -457,9 +469,11 @@ func extractNextWindowsCmdForFSubcommand(s, low string, startFrom int) (sub stri
 			after := low[i+3]
 			nextOK := strings.IndexByte(" \t/,=;", after) >= 0
 			if prevOK && nextOK {
-				candRest := strings.TrimLeft(s[i+3:], " \t,=;")
-				candLow := asciiLowerString(candRest)
-				if strings.HasPrefix(candLow, "/f") && (len(candLow) == 2 || !isASCIIIdentChar(candLow[2])) {
+				j := i + 3
+				for j < len(low) && strings.IndexByte(" \t,=;", low[j]) >= 0 {
+					j++
+				}
+				if j+2 <= len(low) && low[j] == '/' && low[j+1] == 'f' && (j+2 == len(low) || !isASCIIIdentChar(low[j+2])) {
 					forStart = i
 					break
 				}
@@ -467,26 +481,25 @@ func extractNextWindowsCmdForFSubcommand(s, low string, startFrom int) (sub stri
 		}
 	}
 	if forStart < 0 {
-		return "", len(s), false
+		return "", len(s), inDQ, false
 	}
 	restStart := forStart + 3
 	for restStart < len(s) && strings.IndexByte(" \t,=;", s[restStart]) >= 0 {
 		restStart++
 	}
-	rest := s[restStart:]
 	inQuote := false
 	inPos := -1
-	for i := 2; i < len(rest); i++ {
-		if rest[i] == '"' {
+	for i := restStart + 2; i < len(s); i++ {
+		if s[i] == '"' {
 			inQuote = !inQuote
 			continue
 		}
 		if inQuote {
 			continue
 		}
-		if i+2 <= len(rest) && asciiLowerString(rest[i:i+2]) == "in" {
-			prevOK := i == 0 || strings.IndexByte(" \t,=;", rest[i-1]) >= 0
-			nextOK := i+2 < len(rest) && strings.IndexByte(" \t(,=;", rest[i+2]) >= 0
+		if i+2 <= len(low) && low[i] == 'i' && low[i+1] == 'n' {
+			prevOK := i == restStart || strings.IndexByte(" \t,=;", s[i-1]) >= 0
+			nextOK := i+2 < len(s) && strings.IndexByte(" \t(,=;", s[i+2]) >= 0
 			if prevOK && nextOK {
 				inPos = i + 2
 				break
@@ -494,20 +507,20 @@ func extractNextWindowsCmdForFSubcommand(s, low string, startFrom int) (sub stri
 		}
 	}
 	if inPos < 0 {
-		return "", restStart + 2, false
+		return "", restStart + 2, inDQ, false
 	}
 	parenStart := inPos
-	for parenStart < len(rest) && strings.IndexByte(" \t,=;", rest[parenStart]) >= 0 {
+	for parenStart < len(s) && strings.IndexByte(" \t,=;", s[parenStart]) >= 0 {
 		parenStart++
 	}
-	if parenStart >= len(rest) || rest[parenStart] != '(' {
-		return "", restStart + inPos, false
+	if parenStart >= len(s) || s[parenStart] != '(' {
+		return "", inPos, inDQ, false
 	}
 	depth := 0
 	innerQuote := byte(0)
 	parenEnd := -1
-	for i := parenStart; i < len(rest); i++ {
-		ch := rest[i]
+	for i := parenStart; i < len(s); i++ {
+		ch := s[i]
 		if innerQuote != 0 {
 			if ch == innerQuote {
 				innerQuote = 0
@@ -530,13 +543,13 @@ func extractNextWindowsCmdForFSubcommand(s, low string, startFrom int) (sub stri
 		}
 	}
 	if parenEnd <= parenStart+1 {
-		return "", restStart + parenStart + 1, false
+		return "", parenStart + 1, inDQ, false
 	}
-	inner := strings.TrimSpace(rest[parenStart+1 : parenEnd])
+	inner := strings.TrimSpace(s[parenStart+1 : parenEnd])
 	if len(inner) >= 2 && ((inner[0] == '\'' && inner[len(inner)-1] == '\'') || (inner[0] == '`' && inner[len(inner)-1] == '`')) {
-		return strings.TrimSpace(inner[1 : len(inner)-1]), restStart + parenEnd + 1, true
+		return strings.TrimSpace(inner[1 : len(inner)-1]), parenEnd + 1, false, true
 	}
-	return "", restStart + parenEnd + 1, true
+	return "", parenEnd + 1, false, true
 }
 
 func isPowerShellExplicitNonStdinInvocation(args []string) bool {
@@ -581,7 +594,7 @@ func isStdinExecutingCommand(argv []string) bool {
 		}
 	}
 	switch base {
-	case "sh", "bash", "dash", "zsh", "ash", "ksh", "mksh", "git-bash", "gitbash":
+	case "sh", "bash", "rbash", "dash", "zsh", "ash", "ksh", "mksh", "git-bash", "gitbash":
 		posixCmd, directExe, _, ok := unwrapWindowsPosixShellTarget(cur[1:])
 		if !ok {
 			return true
@@ -619,6 +632,20 @@ func isStdinExecutingCommand(argv []string) bool {
 		return isPosixSedStdinScript(cur[1:])
 	case "python", "python2", "python3", "py", "pythonw", "node", "nodejs", "ruby", "php":
 		return isPosixGeneralInterpStdinExec(base, cur[1:])
+	case "expect":
+		return isPosixExpectStdinExec(cur[1:])
+	case "tclsh":
+		return isPosixTclshStdinExec(cur[1:])
+	case "gdb":
+		return isPosixGdbStdinExec(cur[1:])
+	case "make", "gmake":
+		return isPosixMakeStdinExec(cur[1:])
+	case "sqlite3":
+		return isPosixSqlite3StdinExec(cur[1:])
+	case "m4", "gm4":
+		return isPosixM4StdinExec(cur[1:])
+	case "ed":
+		return isPosixEdStdinExec(cur[1:])
 	default:
 		if strings.HasPrefix(base, "python3.") || strings.HasPrefix(base, "python2.") {
 			return isPosixGeneralInterpStdinExec(base, cur[1:])

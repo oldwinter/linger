@@ -320,6 +320,22 @@ func (s *AppStore) saveAndActivateHost(ctx context.Context, profile config.HostP
 		s.mu.Unlock()
 		return context.Canceled
 	}
+	// SavePairing replaces the saved owner even if the credential write fails.
+	prevActiveScope := s.attachmentScopeLocked()
+	replaced, hadReplaced := s.cfg.Host(profile.ID)
+	replacedScope := config.WorkspaceScope(replaced, replaced.AccountID, replaced.TenantID)
+	if prevActiveScope != "" && (s.workspaceScope == "" || s.identityHostID == profile.ID || prevActiveScope == replacedScope) {
+		if err := s.attachments.purge(prevActiveScope); err != nil {
+			s.mu.Unlock()
+			return err
+		}
+	}
+	if hadReplaced && replacedScope != prevActiveScope {
+		if err := s.attachments.removeScope(replacedScope); err != nil {
+			s.mu.Unlock()
+			return err
+		}
+	}
 	err := s.cfg.SavePairing(profile, func() error {
 		if profile.HasRelayConfig() {
 			if _, err := s.cfg.LoadNoisePrivateKey(profile.ID); err != nil {
@@ -335,7 +351,6 @@ func (s *AppStore) saveAndActivateHost(ctx context.Context, profile config.HostP
 		return s.cfg.SaveSecret(profile.ID, secret)
 	})
 	// Retire the old session before publishing a new pairing for its ID.
-	// SavePairing can replace the profile even if the credential write fails.
 	if active, ok := s.cfg.ActiveHost(); ok && active.ID == profile.ID &&
 		(s.client != nil || s.connectCancel != nil) && !s.profileAddedAt.Equal(active.AddedAt) {
 		s.disconnectLocked() // consumes s.mu

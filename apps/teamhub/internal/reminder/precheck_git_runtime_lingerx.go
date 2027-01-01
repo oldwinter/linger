@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -143,48 +142,6 @@ func verifyConfinedGitWorkingTree(
 		return true, false, false
 	}
 	return verifyConfinedGitGitlinks(runCtx, parentCtx, execPath, topLevel, gitlinks, env, resolvedRoot)
-}
-
-func readBoundedNulRecord(reader *bufio.Reader, scratch []byte, maxBytes int) (rec, nextScratch []byte, eof, ok bool) {
-	chunk, err := reader.ReadSlice(0)
-	if err == nil {
-		if len(chunk) == 0 || len(chunk)-1 > maxBytes {
-			return nil, scratch[:0], false, false
-		}
-		return chunk[:len(chunk)-1], scratch[:0], false, true
-	}
-	if errors.Is(err, io.EOF) {
-		if len(chunk) == 0 {
-			return nil, scratch[:0], true, true
-		}
-		return nil, scratch[:0], false, false
-	}
-	if !errors.Is(err, bufio.ErrBufferFull) {
-		return nil, scratch[:0], false, false
-	}
-
-	scratch = append(scratch[:0], chunk...)
-	for {
-		if len(scratch) > maxBytes {
-			return nil, scratch[:0], false, false
-		}
-		part, partErr := reader.ReadSlice(0)
-		if partErr == nil {
-			if len(part) == 0 || len(scratch)+len(part)-1 > maxBytes {
-				return nil, scratch[:0], false, false
-			}
-			scratch = append(scratch, part[:len(part)-1]...)
-			return scratch, scratch, false, true
-		}
-		if errors.Is(partErr, bufio.ErrBufferFull) {
-			if len(scratch)+len(part) > maxBytes {
-				return nil, scratch[:0], false, false
-			}
-			scratch = append(scratch, part...)
-			continue
-		}
-		return nil, scratch[:0], false, false
-	}
 }
 
 func inspectGitTrackedWorkingTreeEntries(
@@ -751,6 +708,9 @@ func verifyConfinedGitObjectOperands(
 			if isRevPath {
 				if revOK, to, canc := verifyRevPathPrefix(rev, pathPart, isIndexStage); !revOK || to || canc {
 					return false, false, to, canc
+				}
+				if allConfirmedBlobs && gitOperandHasWorkspaceDiskCollision(resolvedRoot, topLevel, workDir, inv.globalCDirs, arg) {
+					allConfirmedBlobs = false
 				}
 				objType, found, to, canc := probeType(arg)
 				if to || canc {

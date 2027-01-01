@@ -1647,27 +1647,46 @@ func (b *OMLXBackend) startInternalWithConfig(ctx context.Context, baseEnv map[s
 		b.mu.Unlock()
 		return err
 	}
-	cmd, err := launchCfg.BuildServeCommand(context.Background(), baseEnv)
-	if err != nil {
-		b.mu.Unlock()
-		return err
-	}
 	if ctx.Err() != nil {
 		b.mu.Unlock()
 		return ctx.Err()
+	}
+	// Validate the launch before creating the log file. A bad binary path or
+	// serve args must fail with that error and leave no omlx.log behind.
+	var cmd *exec.Cmd
+	firstCmd, err := launchCfg.BuildServeCommand(context.Background(), baseEnv)
+	if err != nil {
+		b.mu.Unlock()
+		return err
 	}
 	var logWriter *boundedRotatingLogWriter
 	if logPath := b.managedLogFilePath(); logPath != "" {
 		if w, openErr := newBoundedRotatingLogWriter(logPath, omlxMaxLogFileBytes); openErr == nil {
 			logWriter = w
-			cmd.Stdout = w
-			cmd.Stderr = w
-			if cmd.WaitDelay == 0 {
-				cmd.WaitDelay = 2 * time.Second
-			}
 		}
 	}
-	if err := process.Start(cmd); err != nil {
+	// Each ETXTBSY attempt needs a new exec.Cmd. The log writer stays open
+	// across those attempts because Start does not close it.
+	cmd, err = process.StartWithETXTBSYRetry(ctx, func() (*exec.Cmd, error) {
+		built := firstCmd
+		if built == nil {
+			var buildErr error
+			built, buildErr = launchCfg.BuildServeCommand(context.Background(), baseEnv)
+			if buildErr != nil {
+				return nil, buildErr
+			}
+		}
+		firstCmd = nil
+		if logWriter != nil {
+			built.Stdout = logWriter
+			built.Stderr = logWriter
+			if built.WaitDelay == 0 {
+				built.WaitDelay = 2 * time.Second
+			}
+		}
+		return built, nil
+	})
+	if err != nil {
 		if logWriter != nil {
 			_ = logWriter.Close()
 		}

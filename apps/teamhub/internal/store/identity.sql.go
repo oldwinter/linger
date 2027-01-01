@@ -431,9 +431,17 @@ UPDATE auth_sessions
 SET expires_at = LEAST(clock_timestamp() + $1::interval, created_at + $2::interval)
 WHERE token_hash = $3
   AND revoked_at IS NULL AND expires_at > clock_timestamp()
-  AND created_at + $2::interval > clock_timestamp()
-  AND expires_at < created_at + $2::interval
-  AND expires_at <= clock_timestamp() + $1::interval - $4::interval
+  AND (
+    (
+      created_at + $2::interval > clock_timestamp()
+      AND expires_at < created_at + $2::interval
+      AND expires_at <= clock_timestamp() + $1::interval - $4::interval
+    )
+    OR (
+      expires_at > LEAST(clock_timestamp() + $1::interval, created_at + $2::interval)
+      AND LEAST(clock_timestamp() + $1::interval, created_at + $2::interval) > created_at
+    )
+  )
 RETURNING expires_at
 `
 

@@ -683,7 +683,10 @@ func (s *Service) CompleteOIDCCallback(ctx context.Context, in CompleteOIDCCallb
 		return AuthSessionResult{}, err
 	}
 	sessDigest := sha256.Sum256(rawSessionToken)
-	ttl := s.EffectiveSessionTTL(ctx, org.TenantID, s.cfg.SessionTTL)
+	ttl, maxLifetime, err := s.EffectiveSessionLifetimes(ctx, "", []string{org.TenantID}, s.cfg.SessionTTL, s.cfg.SessionMaxLifetime)
+	if err != nil {
+		return AuthSessionResult{}, err
+	}
 
 	res, err := s.repo.ProvisionSSOSessionTx(ctx, ProvisionSSOSessionTxParams{
 		OrgID:                  org.ID,
@@ -700,7 +703,7 @@ func (s *Service) CompleteOIDCCallback(ctx context.Context, in CompleteOIDCCallb
 		PasswordHash:           passwordHash,
 		SessionTokenHash:       sessDigest[:],
 		SessionExpiresAt:       s.now().UTC().Add(ttl),
-		SessionMaxLifetime:     s.cfg.SessionMaxLifetime,
+		SessionMaxLifetime:     maxLifetime,
 		Audit: AppendAuditInput{
 			Category: "auth",
 			Action:   "auth.sso_login",

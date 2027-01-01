@@ -13,9 +13,29 @@ import {
 } from "@/features/rooms/room-queries";
 import { teamHubData, teamHubDone } from "@/features/teamhub/teamhub-api";
 import { type TeamHubClient } from "@/features/teamhub/teamhub-client";
+import { TeamHubError } from "@/features/teamhub/teamhub-error";
 import type { TeamHubTenantAgent } from "@/features/teamhub/teamhub-types";
+import { translate, type Translate } from "@/i18n/language";
 
+import { computersMessages } from "./computers.messages";
 import { localComputersQueryKey } from "./local-computer-queries";
+
+export function removeComputerErrorMessage(
+  error: unknown,
+  t: Translate = translate,
+): string {
+  if (error instanceof TeamHubError) {
+    switch (error.code) {
+      case "LOCAL_COMPUTER_OFFLINE":
+        return t(computersMessages.acpErrorOffline);
+      case "LOCAL_COMPUTER_NOT_FOUND":
+        return t(computersMessages.browserComputerNotFound);
+      case "LOCAL_PLUGIN_UNCONFIRMED":
+        return t(computersMessages.acpErrorTimeout);
+    }
+  }
+  return t(computersMessages.permissionStepFailed);
+}
 
 export type AgentMovePlan =
   | { action: "delete"; agent: TeamHubTenantAgent }
@@ -62,6 +82,7 @@ export function useMoveAgentsThenRemove({
     ReadonlyMap<string, AgentMoveProgress>
   >(() => new Map());
   const [running, setRunning] = useState(false);
+  const runningRef = useRef(false);
   const finished = useRef(new Set<string>());
 
   function report(actorId: string, next: AgentMoveProgress) {
@@ -82,6 +103,8 @@ export function useMoveAgentsThenRemove({
 
   /** Returns true once every planned Agent is moved or deleted. */
   async function run(plans: readonly AgentMovePlan[]) {
+    if (runningRef.current) return false;
+    runningRef.current = true;
     setRunning(true);
     try {
       for (const plan of plans) {
@@ -103,7 +126,7 @@ export function useMoveAgentsThenRemove({
         } catch (error) {
           report(actorId, {
             state: "failed",
-            message: error instanceof Error ? error.message : String(error),
+            message: removeComputerErrorMessage(error),
           });
           await refresh();
           return false;
@@ -116,6 +139,7 @@ export function useMoveAgentsThenRemove({
       }
       return true;
     } finally {
+      runningRef.current = false;
       setRunning(false);
     }
   }

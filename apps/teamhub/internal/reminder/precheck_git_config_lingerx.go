@@ -343,10 +343,13 @@ func gitRevListIsPureMetadata(inv parsedReadOnlyGitInvocation) bool {
 	if inv.subcommand != "rev-list" {
 		return false
 	}
+	if hasPreDoubleDashBannedReadOnlyGitFlag(inv.subcommand, inv.subArgs) {
+		return false
+	}
 	skipNext := false
 	for _, arg := range inv.subArgs {
 		if skipNext {
-			if arg == "--" {
+			if strings.ContainsRune(arg, '\x00') || strings.HasPrefix(arg, "-") {
 				return false
 			}
 			skipNext = false
@@ -440,10 +443,13 @@ func gitShortlogIsPureMetadata(inv parsedReadOnlyGitInvocation) bool {
 	if inv.subcommand != "shortlog" {
 		return false
 	}
+	if hasPreDoubleDashBannedReadOnlyGitFlag(inv.subcommand, inv.subArgs) {
+		return false
+	}
 	skipNext := false
 	for _, arg := range inv.subArgs {
 		if skipNext {
-			if arg == "--" {
+			if strings.ContainsRune(arg, '\x00') || strings.HasPrefix(arg, "-") {
 				return false
 			}
 			skipNext = false
@@ -562,11 +568,18 @@ func isValidGitShortlogWidthSpec(spec string) bool {
 }
 
 func gitHistoryFlagsArePureMetadata(subArgs []string, requireExplicitNoPatch bool) bool {
+	subcommand := "log"
+	if requireExplicitNoPatch {
+		subcommand = "show"
+	}
+	if hasPreDoubleDashBannedReadOnlyGitFlag(subcommand, subArgs) {
+		return false
+	}
 	seenNoPatch := false
 	skipNext := false
 	for _, arg := range subArgs {
 		if skipNext {
-			if arg == "--" {
+			if strings.ContainsRune(arg, '\x00') || strings.HasPrefix(arg, "-") {
 				return false
 			}
 			skipNext = false
@@ -652,6 +665,9 @@ func gitLogFollowPathspec(inv parsedReadOnlyGitInvocation) (hasFollow bool, lead
 	for _, arg := range inv.subArgs {
 		if skipNext {
 			skipNext = false
+			if strings.HasPrefix(arg, "-") {
+				return true, nil, "", false
+			}
 			continue
 		}
 		if arg == "--" {

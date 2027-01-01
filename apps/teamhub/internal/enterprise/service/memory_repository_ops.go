@@ -281,7 +281,7 @@ func (m *MemoryRepository) ProvisionSSOSessionTx(_ context.Context, params Provi
 		HumanDisplayName: displayName,
 		TokenHash:        bytes.Clone(params.SessionTokenHash),
 		CreatedAt:        now,
-		ExpiresAt:        params.SessionExpiresAt.UTC(),
+		ExpiresAt:        m.clampSSOSessionExpiryLocked(member.AccountID, params.TenantID, now, params.SessionExpiresAt, params.SessionMaxLifetime),
 	}
 	m.sessions[hex.EncodeToString(params.SessionTokenHash)] = sessRec
 

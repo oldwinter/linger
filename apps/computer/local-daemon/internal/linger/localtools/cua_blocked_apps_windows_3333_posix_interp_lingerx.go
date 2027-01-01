@@ -24,6 +24,17 @@ func analyzePosixPerlCode(code string, depth int, allowTailFallback bool) []*per
 		out = append(out, windowsFailClosedBlockedAppDesktop("POSIX perl process/COM/IPC execution module"))
 	}
 
+	var parenMatches []int
+	if strings.ContainsRune(trimmed, '(') {
+		parenMatches = computeSimpleParenMatches(trimmed)
+	}
+	var braceMatches []int
+	if strings.Contains(trimmed, "(?") && strings.ContainsRune(trimmed, '{') {
+		braceMatches = computeSimpleBraceMatches(trimmed)
+	}
+	perlRegexAllowed := true
+	prevSigilOrSubscript := false
+	var braceIsBlock []bool
 	inQuote := byte(0)
 	for i := 0; i < n; i++ {
 		ch := trimmed[i]
@@ -34,6 +45,8 @@ func analyzePosixPerlCode(code string, depth int, allowTailFallback bool) []*per
 			}
 			if ch == inQuote {
 				inQuote = 0
+				perlRegexAllowed = false
+				prevSigilOrSubscript = false
 			}
 			continue
 		}
@@ -41,6 +54,22 @@ func analyzePosixPerlCode(code string, depth int, allowTailFallback bool) []*per
 			for i < n && trimmed[i] != '\n' {
 				i++
 			}
+			continue
+		}
+		if ch == '/' && perlRegexAllowed {
+			body, afterFlags, closed := skipPerlBareRegex(trimmed, i)
+			if closed {
+				if body != "" {
+					out = append(out, inspectPerlRegexCodeAssertions(body, depth, allowTailFallback)...)
+					out = append(out, inspectPerlInterpolatedString(body, depth, allowTailFallback)...)
+				}
+				perlRegexAllowed = false
+				prevSigilOrSubscript = false
+				i = afterFlags - 1
+				continue
+			}
+			perlRegexAllowed = true
+			prevSigilOrSubscript = false
 			continue
 		}
 		if ch == '\'' {
@@ -61,6 +90,7 @@ func analyzePosixPerlCode(code string, depth int, allowTailFallback bool) []*per
 			}
 			bodyEnd := min(endQ, n)
 			out = append(out, inspectPerlInterpolatedString(trimmed[i+1:bodyEnd], depth, allowTailFallback)...)
+			perlRegexAllowed = false
 			i = endQ
 			continue
 		}
@@ -72,7 +102,10 @@ func analyzePosixPerlCode(code string, depth int, allowTailFallback bool) []*per
 				braceIdx = i + 3
 			}
 			if braceIdx > 0 {
-				closeBrace := findBalancedPerlBlock(trimmed, braceIdx, '{', '}')
+				closeBrace := -1
+				if braceIdx < len(braceMatches) {
+					closeBrace = braceMatches[braceIdx]
+				}
 				if closeBrace <= braceIdx {
 					out = append(out, windowsFailClosedBlockedAppDesktop("unbalanced POSIX perl regex code assertion"))
 					break
@@ -80,6 +113,7 @@ func analyzePosixPerlCode(code string, depth int, allowTailFallback bool) []*per
 				if code := strings.TrimSpace(trimmed[braceIdx+1 : closeBrace]); code != "" {
 					out = append(out, analyzePosixPerlCode(code, depth+1, allowTailFallback)...)
 				}
+				perlRegexAllowed = false
 				i = closeBrace
 				continue
 			}
@@ -106,6 +140,7 @@ func analyzePosixPerlCode(code string, depth int, allowTailFallback bool) []*per
 			} else {
 				out = append(out, analyzePosixEmbeddedCommand(inner, depth, allowTailFallback)...)
 			}
+			perlRegexAllowed = false
 			i = end
 			continue
 		}
@@ -135,6 +170,7 @@ func analyzePosixPerlCode(code string, depth int, allowTailFallback bool) []*per
 							if word == "qr" {
 								out = append(out, inspectPerlRegexCodeAssertions(inner, depth, allowTailFallback)...)
 							}
+							perlRegexAllowed = false
 							i = afterClose - 1
 							continue
 						}
@@ -150,6 +186,7 @@ func analyzePosixPerlCode(code string, depth int, allowTailFallback bool) []*per
 							for afterClose < n && ((trimmed[afterClose] >= 'a' && trimmed[afterClose] <= 'z') || (trimmed[afterClose] >= 'A' && trimmed[afterClose] <= 'Z')) {
 								afterClose++
 							}
+							perlRegexAllowed = false
 							i = afterClose - 1
 							continue
 						}
@@ -168,6 +205,7 @@ func analyzePosixPerlCode(code string, depth int, allowTailFallback bool) []*per
 									out = append(out, inspectPerlInterpolatedString(substSlice, depth, allowTailFallback)...)
 								}
 							}
+							perlRegexAllowed = false
 							i = afterFlags - 1
 							continue
 						}
@@ -175,19 +213,28 @@ func analyzePosixPerlCode(code string, depth int, allowTailFallback bool) []*per
 				case "system", "exec", "readpipe":
 					argStart, sawGap := skipPerlCallGap(trimmed, end)
 					if argStart+1 < n && trimmed[argStart] == '=' && trimmed[argStart+1] == '>' {
+						perlRegexAllowed = false
 						i = end - 1
 						continue
 					}
 					if argStart < n && trimmed[argStart] == '(' {
-						closeIdx := findBalancedParensSimple(trimmed, argStart)
+						closeIdx := -1
+						if argStart < len(parenMatches) {
+							closeIdx = parenMatches[argStart]
+						}
 						if closeIdx <= argStart {
 							out = append(out, windowsFailClosedBlockedAppDesktop("unbalanced POSIX perl "+word+" call"))
-						} else if folded, ok := foldSimpleQuotedConcat(trimmed[argStart+1:closeIdx], true); ok {
+							i = argStart
+							perlRegexAllowed = true
+							continue
+						}
+						if folded, ok := foldSimpleQuotedConcat(trimmed[argStart+1:closeIdx], true); ok {
 							out = append(out, analyzePosixEmbeddedCommand(folded, depth, allowTailFallback)...)
 						} else {
 							out = append(out, windowsFailClosedBlockedAppDesktop("dynamic POSIX perl "+word+" command"))
 						}
-						i = max(i, closeIdx)
+						perlRegexAllowed = false
+						i = closeIdx
 						continue
 					}
 					noSpaceArg := argStart == end && argStart < n && strings.IndexByte(`"'$@`, trimmed[argStart]) >= 0
@@ -223,6 +270,7 @@ func analyzePosixPerlCode(code string, depth int, allowTailFallback bool) []*per
 						} else {
 							out = append(out, windowsFailClosedBlockedAppDesktop("dynamic POSIX perl "+word+" command"))
 						}
+						perlRegexAllowed = true
 						i = max(i, stmtEnd-1)
 						continue
 					}
@@ -243,6 +291,7 @@ func analyzePosixPerlCode(code string, depth int, allowTailFallback bool) []*per
 							}
 							i = afterClose - 1
 						}
+						perlRegexAllowed = false
 						continue
 					}
 				case "eval":
@@ -250,13 +299,40 @@ func analyzePosixPerlCode(code string, depth int, allowTailFallback bool) []*per
 				case "open":
 					argStart, _ := skipPerlCallGap(trimmed, end)
 					if argStart+1 < n && trimmed[argStart] == '=' && trimmed[argStart+1] == '>' {
+						perlRegexAllowed = false
 						i = end - 1
 						continue
 					}
-					out = append(out, analyzePosixPerlOpenCall(trimmed[argStart:], depth, allowTailFallback)...)
+					out = append(out, analyzePosixPerlOpenCallAt(trimmed, argStart, parenMatches, depth, allowTailFallback)...)
 				}
 			}
+			perlRegexAllowed = isDirectWord && isPerlRegexTriggerKeyword(word)
+			prevSigilOrSubscript = prevSig == '$' || prevSig == '@'
 			i = end - 1
+			continue
+		}
+		if ch == '{' {
+			braceIsBlock = append(braceIsBlock, !prevSigilOrSubscript)
+			perlRegexAllowed = true
+			prevSigilOrSubscript = false
+			continue
+		}
+		if ch == '}' {
+			isBlock := true
+			if len(braceIsBlock) > 0 {
+				isBlock = braceIsBlock[len(braceIsBlock)-1]
+				braceIsBlock = braceIsBlock[:len(braceIsBlock)-1]
+			}
+			perlRegexAllowed = isBlock
+			prevSigilOrSubscript = !isBlock
+			continue
+		}
+		if ch == '\n' {
+			perlRegexAllowed = true
+			prevSigilOrSubscript = false
+		} else if ch != ' ' && ch != '\t' && ch != '\r' {
+			perlRegexAllowed = strings.IndexByte("=([,;?:!~&|^+-*%<>./", ch) >= 0
+			prevSigilOrSubscript = ch == ']' || (ch == '>' && i > 0 && trimmed[i-1] == '-')
 		}
 	}
 	return out
@@ -349,17 +425,11 @@ func skipSedRegexAddress(s string, start int, delim byte) int {
 					i += 2
 					continue
 				}
-				if s[i] == '[' && i+1 < len(s) && (s[i+1] == ':' || s[i+1] == '=' || s[i+1] == '.') {
-					classDelim := s[i+1]
-					i += 2
-					for i+1 < len(s) && !(s[i] == classDelim && s[i+1] == ']') {
-						i++
-					}
-					if i+1 < len(s) {
-						i += 2
+				if s[i] == '[' {
+					if endIdx, matched := probePosixBracketSubclass(s, i, delim); matched {
+						i = endIdx + 1
 						continue
 					}
-					break
 				}
 				i++
 			}
@@ -473,7 +543,22 @@ func analyzePosixSedScript(script string, depth int, allowTailFallback bool) []*
 			}
 			delim := script[i]
 			i++
-			i = skipSedRegexAddress(script, i, delim)
+			if cmd == 's' {
+				i = skipSedRegexAddress(script, i, delim)
+			} else {
+				// `y/src/dst/` uses literal character sets, never `[...]` regex classes.
+				for i < n {
+					if script[i] == '\\' && i+1 < n {
+						i += 2
+						continue
+					}
+					if script[i] == delim {
+						i++
+						break
+					}
+					i++
+				}
+			}
 			replStart := i
 			for i < n {
 				if script[i] == '\\' && i+1 < n {
@@ -489,7 +574,11 @@ func analyzePosixSedScript(script string, depth int, allowTailFallback bool) []*
 			if i < n && script[i] == delim {
 				i++
 			}
+			if cmd == 'y' {
+				break
+			}
 			flagStart := i
+			flagEnd := i
 			for i < n && isASCIIIdentChar(script[i]) {
 				if script[i] == 'w' || script[i] == 'W' {
 					for i < n && script[i] != '\n' {
@@ -498,19 +587,24 @@ func analyzePosixSedScript(script string, depth int, allowTailFallback bool) []*
 					break
 				}
 				i++
+				flagEnd = i
 			}
-			if cmd == 's' && strings.ContainsRune(script[flagStart:i], 'e') {
+			if strings.ContainsRune(script[flagStart:flagEnd], 'e') {
 				if strings.TrimSpace(repl) != "" {
 					out = append(out, analyzePosixEmbeddedCommand(repl, depth, allowTailFallback)...)
 				}
 				out = append(out, windowsFailClosedBlockedAppDesktop("dynamic POSIX sed s///e command execution"))
 			}
-		case 'a', 'i', 'c', 'r', 'R', 'w', 'W':
+		case 'a', 'i', 'c':
 			for i < n && script[i] != '\n' {
 				if script[i] == '\\' && i+1 < n {
 					i += 2
 					continue
 				}
+				i++
+			}
+		case 'r', 'R', 'w', 'W':
+			for i < n && script[i] != '\n' {
 				i++
 			}
 		case 'b', 't', 'T', ':':

@@ -7,6 +7,7 @@ import type {
   TeamHubWebSearchKeyBackend,
   TeamHubWebSearchSearchBackend,
 } from "@/features/teamhub/teamhub-types";
+import { sanitizeCompanionPublicUrl } from "@/lib/garden-payload-guards";
 
 /** Every web search query; a saved key or default refreshes all of them. */
 export const webSearchQueryKey = ["teamhub", "web-search"] as const;
@@ -157,14 +158,38 @@ export function detectWebSearchBackendFromKey(
 export function isWebSearchKeyBackend<T extends { id: string }>(
   backend: T,
 ): backend is T & { id: TeamHubWebSearchKeyBackend } {
-  return activeKeyBackends.has(backend.id);
+  return (
+    backend != null &&
+    typeof backend === "object" &&
+    typeof backend.id === "string" &&
+    activeKeyBackends.has(backend.id)
+  );
 }
 
-/** The key page as a short label: host and path without `www.`. */
-export function webSearchKeySite(keyURL: string): string {
-  const url = new URL(keyURL);
-  const path = url.pathname.replace(/\/$/, "");
-  return `${url.host.replace(/^www\./, "")}${path}`;
+/**
+ * Strictly sanitizes a provider's `key_url` before rendering it in an anchor
+ * `href` or parsing its hostname. Accepts only credential-free explicit
+ * `https://` URLs with no control characters or backslashes, returning the
+ * canonicalized URL string or `null` when invalid or omitted.
+ */
+export function sanitizeWebSearchKeyUrl(rawUrl: unknown): string | null {
+  return sanitizeCompanionPublicUrl(rawUrl);
+}
+
+/**
+ * The key page as a short label: host and path without `www.`. Returns `""`
+ * without throwing when `keyURL` is omitted, invalid, or rejected.
+ */
+export function webSearchKeySite(keyURL: unknown): string {
+  const safeUrl = sanitizeWebSearchKeyUrl(keyURL);
+  if (!safeUrl) return "";
+  try {
+    const url = new URL(safeUrl);
+    const path = url.pathname.replace(/\/$/, "");
+    return `${url.host.replace(/^www\./, "")}${path}`;
+  } catch {
+    return "";
+  }
 }
 
 /** A backend that searches, the ones Connectors shows. */
@@ -179,8 +204,13 @@ export type ShownWebSearchBackend = TeamHubWebSearchBackend & {
 export function shownWebSearchBackends(
   backends: readonly TeamHubWebSearchBackend[],
 ) {
-  return backends.filter((backend): backend is ShownWebSearchBackend =>
-    activeKeyBackends.has(backend.id),
+  if (!Array.isArray(backends)) return [];
+  return backends.filter(
+    (backend): backend is ShownWebSearchBackend =>
+      backend != null &&
+      typeof backend === "object" &&
+      typeof backend.id === "string" &&
+      activeKeyBackends.has(backend.id),
   );
 }
 

@@ -110,7 +110,7 @@ describe("useMoveAgentsThenRemove", () => {
     expect(result.current.progress.get("actor-a")).toEqual({ state: "moved" });
     expect(result.current.progress.get("actor-b")).toEqual({
       state: "failed",
-      message: "Agent has an active Run",
+      message: "That step did not go through.",
     });
     expect(result.current.progress.get("actor-c")).toBeUndefined();
     expect(result.current.failed).toBe(true);
@@ -132,6 +132,53 @@ describe("useMoveAgentsThenRemove", () => {
     });
     expect(result.current.failed).toBe(false);
     expect(result.current.isFinished("actor-a")).toBe(true);
+  });
+
+  it("blocks concurrent same-frame run() calls and sanitizes raw ENOENT errors", async () => {
+    let deleteCalls = 0;
+    let finishDelete!: () => void;
+    const { client } = fakeClient({
+      deleteTenantAgent: () => {
+        deleteCalls += 1;
+        return new Promise<Response>((resolve) => {
+          finishDelete = () =>
+            resolve(
+              teamHubErrorResponse(
+                502,
+                "LOCAL_DAEMON_ERROR",
+                "unlink /Users/victim/.lingerx/daemon.sock: ENOENT",
+              ),
+            );
+        });
+      },
+    });
+    const { result } = renderHook(
+      () => useMoveAgentsThenRemove({ client, tenantId: "tenant-northstar" }),
+      { wrapper },
+    );
+    const plans: AgentMovePlan[] = [
+      { action: "delete", agent: agent("actor-z") },
+    ];
+
+    let firstPromise!: Promise<boolean>;
+    let secondResult: boolean | undefined;
+    await act(async () => {
+      firstPromise = result.current.run(plans);
+      secondResult = await result.current.run(plans);
+    });
+    expect(secondResult).toBe(false);
+    expect(deleteCalls).toBe(1);
+
+    await act(async () => {
+      finishDelete();
+      expect(await firstPromise).toBe(false);
+    });
+    const failed = result.current.progress.get("actor-z");
+    expect(failed).toEqual({
+      state: "failed",
+      message: "That step did not go through.",
+    });
+    expect(JSON.stringify(failed)).not.toMatch(/\/Users\/victim|ENOENT/);
   });
 });
 

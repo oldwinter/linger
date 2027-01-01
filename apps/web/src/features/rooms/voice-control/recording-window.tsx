@@ -10,6 +10,7 @@ import {
 import { createPortal } from "react-dom";
 
 import type { VoiceCompanionClient } from "@/features/voice-companion/api";
+import { RecordingCallAutoStopNotice } from "@/features/voice-settings/dictation-call-capture-lingerx/meeting-call-countdown-banner";
 import { useT } from "@/i18n/use-translation";
 
 import {
@@ -318,6 +319,16 @@ export default function RecordingWindow({
               : undefined
       }
     >
+      {status === "recording" || status === "starting" ? (
+        <RecordingCallAutoStopNotice
+          onEndRecording={() => {
+            const latestVoice = voiceRef.current;
+            if (latestVoice?.captureState.status === "recording") {
+              void endRecording(latestVoice).catch(() => undefined);
+            }
+          }}
+        />
+      ) : null}
       <RecordingPanel
         autoStart={windowState.autoStart}
         coachClient={coachClient}

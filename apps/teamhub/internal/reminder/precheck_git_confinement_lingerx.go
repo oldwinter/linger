@@ -76,11 +76,16 @@ func parseReadOnlyGitInvocation(args []string) (parsedReadOnlyGitInvocation, boo
 	inv.subcommand = subcommand
 	inv.subArgs = args[idx+1:]
 
+	if hasPreDoubleDashBannedReadOnlyGitFlag(subcommand, inv.subArgs) {
+		return parsedReadOnlyGitInvocation{}, false
+	}
+
 	afterOptions := false
 	afterDoubleDash := false
 	expectPathVal := false
 	expectLineRangeVal := false
 	expectNonPathVal := false
+	expectGrepPatternVal := false
 	isLineLogSubcmd := subcommand == "log" || subcommand == "show"
 	grepHasExplicitPattern := false
 	grepSeenPositionalPattern := false
@@ -99,16 +104,24 @@ func parseReadOnlyGitInvocation(args []string) (parsedReadOnlyGitInvocation, boo
 		if expectLineRangeVal {
 			expectLineRangeVal = false
 			prevBareFlag = ""
-			if !validateGitLineRangeSpecLexical(arg) {
+			if strings.HasPrefix(arg, "-") || !validateGitLineRangeSpecLexical(arg) {
 				return parsedReadOnlyGitInvocation{}, false
 			}
 			inv.lineRangeSpecs = append(inv.lineRangeSpecs, arg)
 			continue
 		}
+		if expectGrepPatternVal {
+			expectGrepPatternVal = false
+			prevBareFlag = ""
+			if strings.ContainsRune(arg, '\x00') || strings.HasPrefix(arg, "--") {
+				return parsedReadOnlyGitInvocation{}, false
+			}
+			continue
+		}
 		if expectNonPathVal {
 			expectNonPathVal = false
 			prevBareFlag = ""
-			if strings.ContainsRune(arg, '\x00') || arg == "--" {
+			if strings.ContainsRune(arg, '\x00') || strings.HasPrefix(arg, "-") {
 				return parsedReadOnlyGitInvocation{}, false
 			}
 			continue
@@ -190,7 +203,11 @@ func parseReadOnlyGitInvocation(args []string) (parsedReadOnlyGitInvocation, boo
 				}
 				if needsNext {
 					prevBareFlag = ""
-					expectNonPathVal = true
+					if hasPattern && !strings.HasPrefix(arg, "--") {
+						expectGrepPatternVal = true
+					} else {
+						expectNonPathVal = true
+					}
 				} else {
 					prevBareFlag = arg
 				}
@@ -224,7 +241,7 @@ func parseReadOnlyGitInvocation(args []string) (parsedReadOnlyGitInvocation, boo
 		inv.positionalArgs = append(inv.positionalArgs, arg)
 	}
 
-	if expectPathVal || expectLineRangeVal || expectNonPathVal {
+	if expectPathVal || expectLineRangeVal || expectNonPathVal || expectGrepPatternVal {
 		return parsedReadOnlyGitInvocation{}, false
 	}
 	if subcommand == "grep" && !grepHasExplicitPattern && !grepSeenPositionalPattern {
@@ -239,55 +256,6 @@ func parseReadOnlyGitInvocation(args []string) (parsedReadOnlyGitInvocation, boo
 		}
 	}
 	return inv, true
-}
-
-func hasGitPathspecMagic(arg string) bool {
-	return strings.HasPrefix(arg, ":(") || strings.HasPrefix(arg, ":!") || strings.HasPrefix(arg, ":^")
-}
-
-func validateGitPathOperandLexical(raw string) bool {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" || hasGitPathspecMagic(trimmed) || isUnsafeGitPathOperand(trimmed) {
-		return false
-	}
-	return !isProtectedPrecheckPath(trimmed)
-}
-
-func validateGitLineRangeSpecLexical(spec string) bool {
-	filePath, ok := extractGitLineRangeFilePath(spec)
-	if !ok {
-		return false
-	}
-	trimmed := strings.TrimSpace(filePath)
-	if trimmed == "." || trimmed == "./" ||
-		strings.HasSuffix(trimmed, "/") || strings.HasSuffix(trimmed, `\`) {
-		return false
-	}
-	return validateGitPathOperandLexical(trimmed)
-}
-
-func validateGitPositionalArgLexical(arg string) bool {
-	trimmed := strings.TrimSpace(arg)
-	if trimmed == "" || strings.ContainsRune(trimmed, '\x00') {
-		return false
-	}
-	if hasGitPathspecMagic(trimmed) || isUnsafeGitPathOperand(trimmed) || isProtectedPrecheckPath(trimmed) {
-		return false
-	}
-	for rest := trimmed; ; {
-		_, pathPart, ok := strings.Cut(rest, ":")
-		if !ok {
-			break
-		}
-		if pathPart == "" {
-			return false
-		}
-		if hasGitPathspecMagic(pathPart) || isUnsafeGitPathOperand(pathPart) || isProtectedPrecheckPath(pathPart) {
-			return false
-		}
-		rest = pathPart
-	}
-	return true
 }
 
 func validateServerFallbackGitClause(args []string, resolvedRoot string) error {

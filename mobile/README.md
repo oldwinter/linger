@@ -56,6 +56,24 @@ For the wire-protocol specification and migration record, see [docs/ARCHITECTURE
 
 ---
 
+## Resumable attachment downloads
+
+CoreBridge accepts these workspace-scoped actions in a verified online session. Send the current `workspace_scope` and `workspace_generation` in the action envelope. Subscribe to `attachment.progress` before dispatch.
+
+| Action                                       | Payload                                                                                                                              | Result                                                                                          |
+| -------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------- |
+| `attachments.download`, `attachments.resume` | TeamHub attachment metadata with `document_version_id`, lowercase `sha256`, `size_bytes`, `available: true`, and optional `filename` | A verified `cache_hit`, the current progress of an identical request, or a new `queued` attempt |
+| `attachments.pause`                          | `document_version_id`                                                                                                                | Requests a stop and preserves the partial file. Wait for `paused` before resuming.              |
+| `attachments.cancel`                         | `document_version_id`                                                                                                                | Stops the active or paused attempt and removes its partial file.                                |
+
+The action result and event data share `workspace_scope`, `workspace_generation`, `download_id`, `document_version_id`, `state`, `downloaded_bytes`, `total_bytes`, `percent`, `resumed`, and `cache_hit`. Ignore events for another workspace, generation, or attempt. A transfer emits `queued`, `downloading`, and `verifying`. Only `completed` and `cache_hit` include a verified `relative_path` under the app's `cache_dir`. A `failed` event includes a safe `code`. A transport interruption preserves the prefix for another attempt. `INTEGRITY_MISMATCH` discards it. A successful cancel emits `canceled`.
+
+Downloads accept files up to 512 MiB. The Go core streams from TeamHub's immutable version endpoint and resumes with a strong `If-Range`. It verifies size and SHA-256 before atomic publication and again on every local hit. Each workspace has a private `0700` directory with `0600` files. Filenames and computer routing IDs never select destinations.
+
+Clean shutdown and same-host reconnect stop transfers and retain verified files and `.part` prefixes. After TeamHub verifies the same account and tenant, a local hit needs no content request and a resume requests only the remaining bytes. Cancel takes precedence over a pending pause. A caller timing out does not stop a transfer shared with other callers.
+
+Logout, `host.disconnect`, unpair, `cache.clear`, and switching hosts, accounts, or tenants stop transfers and purge the previous workspace's files. HTTP 401 and Relay phone revocation (4403) purge the files and expire the session. TeamHub can hide loss of document access behind HTTP 404. Both 403 and 404 stop all transfers and purge the workspace's files while keeping the session signed in. HTTP 503 preserves the prefix for retry. These cleanup rules also cover files left on disk if the app was killed before the next sign-in.
+
 ## Development & Building
 
 ### Prerequisites

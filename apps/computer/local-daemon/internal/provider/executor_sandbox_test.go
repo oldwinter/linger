@@ -933,3 +933,95 @@ func TestDSHReadOnlyStageOutsideOperationTempAndCleanup(t *testing.T) {
 		}
 	})
 }
+
+func TestAppendContextWorkspaceReadOnlyPathsCrossOSMatrix(t *testing.T) {
+	root := t.TempDir()
+	workDir := filepath.Join(root, "workspace")
+	cliWorkDir := filepath.Join(root, "context-workspace")
+	externalRO := filepath.Join(root, "external-ro")
+	for _, dir := range []string{
+		filepath.Join(workDir, ".teamhub", "cli"),
+		filepath.Join(cliWorkDir, ".teamhub", "cli"),
+		externalRO,
+	} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	layouts := []struct {
+		name           string
+		spec           OperationSpec
+		wantContextDir string
+		wantCLIDir     string
+	}{
+		{
+			name: "standard_workspace",
+			spec: OperationSpec{
+				OperationKind:    "run.start",
+				Provider:         "codex",
+				WorkingDirectory: workDir,
+			},
+			wantContextDir: workDir,
+			wantCLIDir:     filepath.Join(workDir, ".teamhub", "cli"),
+		},
+		{
+			name: "split_worktree_context_workspace",
+			spec: OperationSpec{
+				OperationKind:         "run.start",
+				Provider:              "codex",
+				WorkingDirectory:      workDir,
+				CLIWorkspaceDirectory: cliWorkDir,
+			},
+			wantContextDir: cliWorkDir,
+			wantCLIDir:     filepath.Join(cliWorkDir, ".teamhub", "cli"),
+		},
+	}
+
+	for _, layout := range layouts {
+		t.Run(layout.name, func(t *testing.T) {
+			for _, goos := range []string{"darwin", "windows", "linux"} {
+				t.Run(goos+"_normal_mode", func(t *testing.T) {
+					base := []string{externalRO}
+					got := appendContextWorkspaceReadOnlyPathsForOS(base, goos, layout.spec, false)
+					if !slices.Contains(got, externalRO) {
+						t.Fatalf("goos=%s dropped base ReadOnlyPaths entry %q: %v", goos, externalRO, got)
+					}
+					if slices.Contains(got, workDir) || slices.Contains(got, layout.wantContextDir) {
+						t.Fatalf("goos=%s normal mode must not seal workspace root: %v", goos, got)
+					}
+					wantCLISealed := goos != "linux"
+					if slices.Contains(got, layout.wantCLIDir) != wantCLISealed {
+						t.Fatalf("goos=%s normal mode .teamhub/cli sealed = %v, want %v (paths=%v)", goos, slices.Contains(got, layout.wantCLIDir), wantCLISealed, got)
+					}
+					if goos == "linux" && !slices.Equal(got, base) {
+						t.Fatalf("goos=linux normal mode unexpectedly modified ReadOnlyPaths: got %v, want %v", got, base)
+					}
+				})
+
+				t.Run(goos+"_read_only_sweep", func(t *testing.T) {
+					got := appendContextWorkspaceReadOnlyPathsForOS([]string{externalRO}, goos, layout.spec, true)
+					for _, want := range []string{externalRO, workDir, layout.wantContextDir, layout.wantCLIDir} {
+						if !slices.Contains(got, want) {
+							t.Fatalf("goos=%s read_only_sweep ReadOnlyPaths missing %q: %v", goos, want, got)
+						}
+					}
+				})
+			}
+		})
+	}
+
+	t.Run("missing_teamhub_cli_is_not_added", func(t *testing.T) {
+		cleanWork := filepath.Join(root, "clean-workspace")
+		if err := os.MkdirAll(cleanWork, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		spec := OperationSpec{OperationKind: "run.start", Provider: "codex", WorkingDirectory: cleanWork}
+		for _, goos := range []string{"darwin", "windows", "linux"} {
+			got := appendContextWorkspaceReadOnlyPathsForOS(nil, goos, spec, false)
+			if len(got) != 0 {
+				t.Fatalf("goos=%s normal mode without .teamhub/cli returned %v, want empty", goos, got)
+			}
+		}
+	})
+}

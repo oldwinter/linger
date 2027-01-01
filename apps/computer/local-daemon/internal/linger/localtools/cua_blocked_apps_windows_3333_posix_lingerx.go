@@ -6,12 +6,11 @@ import (
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/permission"
 )
 
-// analyzePosixHereStringsForCommand inspects here-string payloads fed into
-// stdin-reading shells (`bash`, `sh`, `dash`, `zsh`, `cmd`, `powershell`,
-// `pwsh`), failing closed on unresolved variables while keeping benign
-// non-executing consumers (`grep`, `cat`) unaffected.
-func analyzePosixHereStringsForCommand(argv []string, hereStrings []string, homeMutated bool, depth int, allowTailFallback bool) []*permission.Desktop {
-	if len(argv) == 0 || len(hereStrings) == 0 || !isPosixStdinReadingShell(argv) {
+// analyzePosixHereStringsForCommandWithForce inspects here-string payloads fed
+// into stdin-reading shells (or forced via an FD device path reference),
+// failing closed on unresolved variables while keeping benign consumers intact.
+func analyzePosixHereStringsForCommandWithForce(argv []string, hereStrings []string, homeMutated bool, forceFD bool, depth int, allowTailFallback bool) []*permission.Desktop {
+	if len(argv) == 0 || len(hereStrings) == 0 || (!forceFD && !isPosixStdinReadingShell(argv)) {
 		return nil
 	}
 	base := normalizeWindowsLauncherBase(argv[0])
@@ -44,6 +43,18 @@ func analyzePosixHereStringsForCommand(argv []string, hereStrings []string, home
 			out = append(out, analyzePosixRubyCode(trimmed)...)
 		case "php":
 			out = append(out, analyzePosixPHPCode(trimmed)...)
+		case "tclsh", "expect":
+			out = append(out, analyzePosixTclExpectCode(trimmed, depth+1, allowTailFallback)...)
+		case "gdb":
+			out = append(out, analyzePosixGdbCommand(trimmed, depth+1, allowTailFallback)...)
+		case "make", "gmake":
+			out = append(out, analyzePosixMakeEval(trimmed, depth+1, allowTailFallback)...)
+		case "sqlite3":
+			out = append(out, analyzePosixSqlite3Script(trimmed, depth+1, allowTailFallback)...)
+		case "m4", "gm4":
+			out = append(out, analyzePosixM4Script(trimmed, depth+1, allowTailFallback)...)
+		case "ed":
+			out = append(out, analyzePosixEdScript(trimmed, depth+1, allowTailFallback)...)
 		default:
 			if strings.HasPrefix(base, "python3.") || strings.HasPrefix(base, "python2.") {
 				out = append(out, analyzePosixPythonCode(trimmed)...)
@@ -184,6 +195,13 @@ const (
 	posixScriptInterpNode
 	posixScriptInterpRuby
 	posixScriptInterpPHP
+	posixScriptInterpExpect
+	posixScriptInterpTclsh
+	posixScriptInterpGdb
+	posixScriptInterpMake
+	posixScriptInterpSqlite3
+	posixScriptInterpM4
+	posixScriptInterpEd
 )
 
 func posixScriptInterpreterKindForExe(exe string) posixScriptInterpreterKind {
@@ -203,6 +221,20 @@ func posixScriptInterpreterKindForExe(exe string) posixScriptInterpreterKind {
 		return posixScriptInterpRuby
 	case "php":
 		return posixScriptInterpPHP
+	case "expect":
+		return posixScriptInterpExpect
+	case "tclsh":
+		return posixScriptInterpTclsh
+	case "gdb":
+		return posixScriptInterpGdb
+	case "make", "gmake":
+		return posixScriptInterpMake
+	case "sqlite3":
+		return posixScriptInterpSqlite3
+	case "m4", "gm4":
+		return posixScriptInterpM4
+	case "ed":
+		return posixScriptInterpEd
 	default:
 		if strings.HasPrefix(base, "python3.") || strings.HasPrefix(base, "python2.") {
 			return posixScriptInterpPython
@@ -345,10 +377,14 @@ func analyzePosixAwkProgram(prog string, depth int, allowTailFallback bool) []*p
 	var out []*permission.Desktop
 	low := asciiLowerString(trimmed)
 	n := len(trimmed)
+	var parenMatches []int
+	if strings.Contains(low, "system") && strings.ContainsRune(trimmed, '(') {
+		parenMatches = computeSimpleParenMatches(trimmed)
+	}
 	inDQ := false
 	inRegex := false
 	inRegexClass := false
-	prevNonWS := byte(0)
+	awkRegexAllowed := true
 
 	for i := 0; i < n; i++ {
 		ch := trimmed[i]
@@ -359,7 +395,7 @@ func analyzePosixAwkProgram(prog string, depth int, allowTailFallback bool) []*p
 			}
 			if ch == '"' {
 				inDQ = false
-				prevNonWS = '"'
+				awkRegexAllowed = false
 			}
 			continue
 		}
@@ -369,16 +405,11 @@ func analyzePosixAwkProgram(prog string, depth int, allowTailFallback bool) []*p
 				continue
 			}
 			if inRegexClass {
-				if ch == '[' && i+1 < n && (trimmed[i+1] == ':' || trimmed[i+1] == '.' || trimmed[i+1] == '=') {
-					delim := trimmed[i+1]
-					i += 2
-					for i+1 < n && !(trimmed[i] == delim && trimmed[i+1] == ']') {
-						i++
+				if ch == '[' {
+					if endIdx, matched := probePosixBracketSubclass(trimmed, i, '/'); matched {
+						i = endIdx
+						continue
 					}
-					if i+1 < n {
-						i++
-					}
-					continue
 				}
 				if ch == ']' {
 					inRegexClass = false
@@ -398,7 +429,7 @@ func analyzePosixAwkProgram(prog string, depth int, allowTailFallback bool) []*p
 			if ch == '/' {
 				inRegex = false
 				// Closing regex is a value expression; a following `/` is division.
-				prevNonWS = '"'
+				awkRegexAllowed = false
 			}
 			continue
 		}
@@ -413,15 +444,17 @@ func analyzePosixAwkProgram(prog string, depth int, allowTailFallback bool) []*p
 			continue
 		}
 		if ch == '/' {
-			if prevNonWS == 0 || strings.IndexByte(",;({[!~&=|?:+-*/%", prevNonWS) >= 0 {
+			if awkRegexAllowed {
 				inRegex = true
 				continue
 			}
+			awkRegexAllowed = true
+			continue
 		}
 		if ch == '|' {
 			if i+1 < n && trimmed[i+1] == '|' {
 				i++
-				prevNonWS = '|'
+				awkRegexAllowed = true
 				continue
 			}
 			// Unquoted single `|` or `|&` outside regexes in awk is a shell command pipe.
@@ -440,40 +473,57 @@ func analyzePosixAwkProgram(prog string, depth int, allowTailFallback bool) []*p
 					out = append(out, windowsFailClosedBlockedAppDesktop("dynamic POSIX awk getline pipe command execution"))
 				}
 				i = max(i, rhsEnd-1)
-				prevNonWS = '|'
+				awkRegexAllowed = true
 				continue
 			}
 			if folded, ok := foldSimpleQuotedConcat(rhsExpr, false); ok {
 				out = append(out, analyzePosixEmbeddedCommand(folded, depth, allowTailFallback)...)
 				i = max(i, rhsEnd-1)
-				prevNonWS = '|'
+				awkRegexAllowed = true
 				continue
 			}
 			out = append(out, windowsFailClosedBlockedAppDesktop("dynamic POSIX awk pipe command execution"))
 			i = max(i, rhsEnd-1)
-			prevNonWS = '|'
+			awkRegexAllowed = true
 			continue
 		}
-		if i+6 <= n && low[i:i+6] == "system" &&
-			(i == 0 || !isASCIIIdentChar(low[i-1])) &&
-			(i+6 == n || !isASCIIIdentChar(low[i+6])) {
-			openIdx := skipASCIIHorizSpace(trimmed, i+6)
-			if openIdx < n && trimmed[openIdx] == '(' {
-				closeIdx := findBalancedParensSimple(trimmed, openIdx)
-				if closeIdx <= openIdx {
-					out = append(out, windowsFailClosedBlockedAppDesktop("unbalanced POSIX awk system() call"))
-				} else if folded, ok := foldSimpleQuotedConcat(trimmed[openIdx+1:closeIdx], false); ok {
-					out = append(out, analyzePosixEmbeddedCommand(folded, depth, allowTailFallback)...)
-				} else {
-					out = append(out, windowsFailClosedBlockedAppDesktop("dynamic POSIX awk system() command"))
-				}
-				i = max(i, closeIdx)
-				prevNonWS = ')'
-				continue
+		if isASCIIIdentChar(ch) && (i == 0 || !isASCIIIdentChar(low[i-1])) {
+			end := i + 1
+			for end < n && isASCIIIdentChar(low[end]) {
+				end++
 			}
+			word := low[i:end]
+			if word == "system" {
+				openIdx := skipASCIIHorizSpace(trimmed, end)
+				if openIdx < n && trimmed[openIdx] == '(' {
+					closeIdx := -1
+					if openIdx < len(parenMatches) {
+						closeIdx = parenMatches[openIdx]
+					}
+					if closeIdx <= openIdx {
+						out = append(out, windowsFailClosedBlockedAppDesktop("unbalanced POSIX awk system() call"))
+						i = openIdx
+						awkRegexAllowed = false
+						continue
+					}
+					if folded, ok := foldSimpleQuotedConcat(trimmed[openIdx+1:closeIdx], false); ok {
+						out = append(out, analyzePosixEmbeddedCommand(folded, depth, allowTailFallback)...)
+					} else {
+						out = append(out, windowsFailClosedBlockedAppDesktop("dynamic POSIX awk system() command"))
+					}
+					i = closeIdx
+					awkRegexAllowed = false
+					continue
+				}
+			}
+			awkRegexAllowed = isAwkRegexTriggerKeyword(word)
+			i = end - 1
+			continue
 		}
-		if ch != ' ' && ch != '\t' && ch != '\r' && ch != '\n' {
-			prevNonWS = ch
+		if ch == '\n' {
+			awkRegexAllowed = true
+		} else if ch != ' ' && ch != '\t' && ch != '\r' {
+			awkRegexAllowed = strings.IndexByte(",;({}[!~&=|?:+-*%}", ch) >= 0
 		}
 	}
 	return out
@@ -589,6 +639,20 @@ func analyzePosixScriptInterpreterWithFallback(exe string, args []string, depth 
 		return analyzePosixRubyArgs(args), true
 	case posixScriptInterpPHP:
 		return analyzePosixPHPArgs(args), true
+	case posixScriptInterpExpect:
+		return analyzePosixExpectArgs(args, depth, allowTailFallback), true
+	case posixScriptInterpTclsh:
+		return analyzePosixTclshArgs(args), true
+	case posixScriptInterpGdb:
+		return analyzePosixGdbArgs(args, depth, allowTailFallback), true
+	case posixScriptInterpMake:
+		return analyzePosixMakeArgs(args, depth, allowTailFallback), true
+	case posixScriptInterpSqlite3:
+		return analyzePosixSqlite3Args(args, depth, allowTailFallback), true
+	case posixScriptInterpM4:
+		return analyzePosixM4Args(args, depth, allowTailFallback), true
+	case posixScriptInterpEd:
+		return analyzePosixEdArgs(args, depth, allowTailFallback), true
 	default:
 		return nil, false
 	}

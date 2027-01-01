@@ -8,7 +8,7 @@ import {
   useQueryClient,
   useSuspenseQuery,
 } from "@tanstack/react-query";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { Link, useParams, useSearchParams } from "react-router";
 
 import { Button } from "@/components/ui/button";
@@ -25,6 +25,8 @@ import { Icon } from "@/components/ui/icon";
 import { configureLocalComputerPlugin } from "@/features/local-computer/local-plugin-api";
 import { Hint } from "@/features/local-computer/computer-hint";
 import {
+  normalizeLocalPlugin,
+  normalizeLocalPlugins,
   resolvePluginCapabilities,
   runtimeBlockedByPolicy,
 } from "@/features/local-computer/local-plugin";
@@ -40,6 +42,7 @@ import {
   localComputersQueryOptions,
 } from "@/features/local-computer/local-computer-queries";
 import { requireRoomRouteParam } from "@/features/rooms/room-route-params";
+import { TeamHubError } from "@/features/teamhub/teamhub-error";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type {
   TeamHubLocalComputerPlugin,
@@ -47,6 +50,7 @@ import type {
   TeamHubPluginConfigureRequest,
 } from "@/features/teamhub/teamhub-types";
 import { commonMessages } from "@/i18n/common.messages";
+import type { Translate } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
 
 import {
@@ -84,6 +88,49 @@ function desktopPluginsApi(): DesktopPluginsApi | undefined {
 
 const LOCAL_POLICY_PLUGIN_ID = "local-policy";
 
+class LocalizedPluginActionError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "LocalizedPluginActionError";
+  }
+}
+
+function pluginConfigureErrorText(error: unknown, t: Translate): string {
+  if (error instanceof LocalizedPluginActionError) return error.message;
+  if (error instanceof TeamHubError) {
+    switch (error.code) {
+      case "LOCAL_PLUGIN_FORBIDDEN":
+        return t(computersMessages.acpErrorForbidden);
+      case "LOCAL_COMPUTER_OFFLINE":
+        return t(computersMessages.acpErrorOffline);
+      case "LOCAL_PLUGIN_AUTH_FAILED":
+        return t(computersMessages.acpErrorAuthFailed);
+      case "LOCAL_PLUGIN_INVALID_CONFIG":
+        return t(computersMessages.acpErrorInvalidConfig);
+      case "LOCAL_PLUGIN_PROBE_FAILED":
+        return t(computersMessages.acpErrorProbeFailed);
+      case "LOCAL_PLUGIN_UNAVAILABLE":
+        return t(computersMessages.acpErrorUnavailable);
+      case "LOCAL_PLUGIN_UNCONFIRMED":
+        return t(computersMessages.acpErrorTimeout);
+    }
+  }
+  return t(computersMessages.acpErrorGeneric);
+}
+
+function pluginImportErrorText(error: unknown, t: Translate): string {
+  if (error instanceof LocalizedPluginActionError) return error.message;
+  if (error instanceof TeamHubError) {
+    if (error.code === "LOCAL_COMPUTER_OFFLINE") {
+      return t(computersMessages.acpErrorOffline);
+    }
+    if (error.code === "LOCAL_PLUGIN_FORBIDDEN") {
+      return t(computersMessages.acpErrorForbidden);
+    }
+  }
+  return t(pluginsMessages.importFailedFallback);
+}
+
 const filters = ["all", "runtime", "connector", "skill", "channel"] as const;
 type PluginFilter = "all" | "markets" | TeamHubPluginCapability;
 
@@ -102,7 +149,12 @@ export function PluginsPage() {
   const { data: inventory } = useSuspenseQuery(
     localComputersQueryOptions(client, tenantId),
   );
-  const computers = inventory.items;
+  const computers = Array.isArray(inventory?.items)
+    ? inventory.items.filter(
+        (computer): computer is NonNullable<typeof computer> =>
+          Boolean(computer) && typeof computer === "object",
+      )
+    : [];
   const requestedComputerId = searchParams.get("computer");
   const selectedComputer =
     (requestedComputerId
@@ -118,6 +170,7 @@ export function PluginsPage() {
     null,
   );
   const [bannerError, setBannerError] = useState<string | null>(null);
+  const inFlightMutationTokensRef = useRef(new Set<symbol>());
 
   const invalidateInventory = async () => {
     await queryClient.invalidateQueries({
@@ -128,11 +181,7 @@ export function PluginsPage() {
   const mutationOptions = {
     onMutate: () => setBannerError(null),
     onError: (error: unknown) =>
-      setBannerError(
-        error instanceof Error
-          ? error.message
-          : t(pluginsMessages.importFailedFallback),
-      ),
+      setBannerError(pluginConfigureErrorText(error, t)),
   };
 
   const api = desktopPluginsApi();
@@ -180,13 +229,17 @@ export function PluginsPage() {
   };
   const importMutation = useMutation({
     ...mutationOptions,
+    onError: (error: unknown) =>
+      setBannerError(pluginImportErrorText(error, t)),
     onSettled: invalidateInventory,
     mutationFn: async () => {
       if (!selectedComputer) {
-        throw new Error(t(pluginsMessages.noComputersDescription));
+        throw new LocalizedPluginActionError(
+          t(pluginsMessages.noComputersDescription),
+        );
       }
       if (!api || !local) {
-        throw new Error(
+        throw new LocalizedPluginActionError(
           t(pluginsMessages.desktopOnlyHint, {
             computer: selectedComputer.display_name,
           }),
@@ -195,8 +248,8 @@ export function PluginsPage() {
       const imported = await api.importZip(selectedComputer.computer_id);
       if (!imported.ok) {
         if (imported.canceled) return null;
-        throw new Error(
-          imported.message || t(pluginsMessages.importFailedFallback),
+        throw new LocalizedPluginActionError(
+          t(pluginsMessages.importFailedFallback),
         );
       }
       if (imported.pluginId) await installed(imported.pluginId);
@@ -206,6 +259,8 @@ export function PluginsPage() {
 
   const configureMutation = useMutation({
     ...mutationOptions,
+    onError: (error: unknown) =>
+      setBannerError(pluginConfigureErrorText(error, t)),
     onSettled: async (result, _error, variables) => {
       if (
         typeof variables.action === "object" &&
@@ -215,7 +270,16 @@ export function PluginsPage() {
         await queryClient.invalidateQueries({
           queryKey: ["plugin-marketplaces", thisComputerId],
         });
-      if (!result) return invalidateInventory();
+      if (
+        !result ||
+        typeof result !== "object" ||
+        typeof result.computer_id !== "string" ||
+        !result.plugin ||
+        typeof result.plugin !== "object"
+      ) {
+        await invalidateInventory();
+        return;
+      }
       await applyPluginConfigureView(queryClient, client, tenantId, result);
     },
     mutationFn: async ({
@@ -243,8 +307,12 @@ export function PluginsPage() {
       if (action === "retryCredentials") {
         // A fingerprint-only refresh cannot enable a plugin or start sign-in.
         const result = await configure({});
-        if (result.plugin.error_code === "PLUGIN_CREDENTIALS_LOCKED")
-          throw new Error(t(pluginsMessages.unlockHint));
+        const refreshed =
+          result && typeof result === "object"
+            ? normalizeLocalPlugin(result.plugin)
+            : null;
+        if (refreshed?.error_code === "PLUGIN_CREDENTIALS_LOCKED")
+          throw new LocalizedPluginActionError(t(pluginsMessages.unlockHint));
         // The same key protects other plugins. Refresh the Computer, even if this switch did not change.
         return;
       }
@@ -253,14 +321,16 @@ export function PluginsPage() {
       if (
         "enabled" in action &&
         action.enabled &&
-        result.plugin.enabled &&
+        result.plugin?.enabled &&
         plugin.fingerprint &&
         result.plugin.fingerprint === plugin.fingerprint
       ) {
-        const needed = result.plugin.connectors?.filter(
+        const resultPlugin = normalizeLocalPlugin(result.plugin);
+        const needed = resultPlugin?.connectors?.filter(
           (c) =>
             c.transport === "stdio" &&
-            connectorState(result.online, result.plugin, c) === "required",
+            connectorState(Boolean(result.online), resultPlugin, c) ===
+              "required",
         );
         if (needed?.length === 1) {
           await configure({ authorize_connector: needed[0]!.id });
@@ -272,6 +342,50 @@ export function PluginsPage() {
         : undefined;
     },
   });
+
+  function acquireMutationToken(): symbol | undefined {
+    if (
+      inFlightMutationTokensRef.current.size > 0 ||
+      configureMutation.isPending ||
+      importMutation.isPending
+    ) {
+      return undefined;
+    }
+    const token = Symbol();
+    inFlightMutationTokensRef.current.add(token);
+    return token;
+  }
+
+  function runConfigure(
+    variables: Parameters<typeof configureMutation.mutate>[0],
+    options?: Parameters<typeof configureMutation.mutate>[1],
+  ) {
+    const token = acquireMutationToken();
+    if (!token) return;
+    void (async () => {
+      try {
+        await configureMutation.mutateAsync(variables, options);
+      } catch {
+        // The mutation callback presents the failure to the owner.
+      } finally {
+        inFlightMutationTokensRef.current.delete(token);
+      }
+    })();
+  }
+
+  function runImport() {
+    const token = acquireMutationToken();
+    if (!token) return;
+    void (async () => {
+      try {
+        await importMutation.mutateAsync();
+      } catch {
+        // The mutation callback presents the failure to the owner.
+      } finally {
+        inFlightMutationTokensRef.current.delete(token);
+      }
+    })();
+  }
 
   if (!selectedComputer) {
     return (
@@ -298,7 +412,7 @@ export function PluginsPage() {
 
   const online =
     selectedComputer.status === "online" && !selectedComputer.upgrade_required;
-  const plugins = selectedComputer.local_plugins;
+  const plugins = normalizeLocalPlugins(selectedComputer.local_plugins);
   const configureTarget: TeamHubLocalComputerPlugin | null = configurePluginId
     ? (plugins?.find((item) => item.id === configurePluginId) ?? null)
     : null;
@@ -309,7 +423,7 @@ export function PluginsPage() {
       ? plugins?.find((item) => item.id === selectedId)
       : undefined;
   const retryCredentials = (plugin: TeamHubLocalComputerPlugin) =>
-    configureMutation.mutate({ plugin, action: "retryCredentials" });
+    runConfigure({ plugin, action: "retryCredentials" });
   const busy =
     configureMutation.isPending ||
     importMutation.isPending ||
@@ -388,13 +502,13 @@ export function PluginsPage() {
             }
             disabled={!online || busy}
             onAuthorize={(id) =>
-              configureMutation.mutate({
+              runConfigure({
                 plugin: detail,
                 action: { authorize_connector: id },
               })
             }
             onDisconnect={(id) =>
-              configureMutation.mutate({
+              runConfigure({
                 plugin: detail,
                 action: { disconnect_connector: id },
               })
@@ -402,7 +516,7 @@ export function PluginsPage() {
             onRetryCredentials={retryCredentials}
             onConfigure={() => setConfigurePluginId(detail.id)}
             onUninstall={() =>
-              configureMutation.mutate(
+              runConfigure(
                 { plugin: detail, action: { uninstall: true } },
                 {
                   onSuccess: () =>
@@ -499,7 +613,7 @@ export function PluginsPage() {
                   }
                 }}
                 disabled={!online || !plugins || busy}
-                onImport={() => importMutation.mutate()}
+                onImport={runImport}
               />
             ) : (
               <Hint
@@ -517,7 +631,7 @@ export function PluginsPage() {
                 <Button
                   disabled={!online || !local || !plugins || busy}
                   loading={importMutation.isPending}
-                  onClick={() => importMutation.mutate()}
+                  onClick={runImport}
                   size="compact"
                   tone="primary"
                 >
@@ -700,7 +814,7 @@ export function PluginsPage() {
                   onRetryCredentials={retryCredentials}
                   onConfigure={() => setConfigurePluginId(plugin.id)}
                   onAuthorize={(id) =>
-                    configureMutation.mutate({
+                    runConfigure({
                       plugin,
                       action: { authorize_connector: id },
                     })
@@ -713,7 +827,7 @@ export function PluginsPage() {
                       setBannerError(t(computersMessages.acpExecutionBlocked));
                       return;
                     }
-                    configureMutation.mutate({ plugin, action: { enabled } });
+                    runConfigure({ plugin, action: { enabled } });
                   }}
                 />
               );
@@ -737,7 +851,7 @@ export function PluginsPage() {
                 className="agent-connector-switch mt-0.5 shrink-0"
                 disabled={!online || busy}
                 onChange={(event) =>
-                  configureMutation.mutate({
+                  runConfigure({
                     plugin: { id: LOCAL_POLICY_PLUGIN_ID },
                     action: { allow_unverified: event.target.checked },
                   })

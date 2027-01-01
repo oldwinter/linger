@@ -507,10 +507,10 @@ func stripPosixGroupingTokensWithFlags(argv []string, quoted []bool, flags []uin
 	return outArgv, outQuoted, outFlags
 }
 
-// substitutePosixSegmentVarsWithFlags expands previously bound `VAR=VAL`
-// values into segment tokens while preserving per-token flags and marking
-// unquoted variable expansions so subsequent glob/brace checks catch them.
-func substitutePosixSegmentVarsWithFlags(argv []string, quoted []bool, flags []uint8, vars map[string]string) ([]string, []uint8, bool) {
+// substitutePosixSegmentVarsWithIFS expands previously bound `VAR=VAL`
+// values into segment tokens while preserving per-token flags, IFS word
+// splitting, and marking unquoted variable expansions so subsequent checks catch them.
+func substitutePosixSegmentVarsWithIFS(argv []string, quoted []bool, flags []uint8, vars map[string]string, ifsVal string, hasCustomIFS bool) ([]string, []uint8, bool) {
 	if len(vars) == 0 || len(argv) == 0 {
 		return argv, flags, false
 	}
@@ -542,23 +542,24 @@ func substitutePosixSegmentVarsWithFlags(argv []string, quoted []bool, flags []u
 		}
 		anyChanged = true
 		isQuoted := i < len(quoted) && quoted[i]
-		if !isQuoted && strings.ContainsAny(sub, " \t") {
-			parts := strings.Fields(sub)
-			out = append(out, parts...)
-			if outFlags != nil {
-				for range parts {
-					outFlags = append(outFlags, posixTokFromUnquotedVar)
+		if !isQuoted {
+			if parts := splitPosixByIFS(sub, ifsVal, hasCustomIFS); len(parts) > 0 {
+				out = append(out, parts...)
+				if outFlags != nil {
+					for range parts {
+						outFlags = append(outFlags, posixTokFromUnquotedVar)
+					}
 				}
+				continue
 			}
-		} else {
-			out = append(out, sub)
-			if outFlags != nil {
-				nf := f
-				if !isQuoted {
-					nf |= posixTokFromUnquotedVar
-				}
-				outFlags = append(outFlags, nf)
+		}
+		out = append(out, sub)
+		if outFlags != nil {
+			nf := f
+			if !isQuoted {
+				nf |= posixTokFromUnquotedVar
 			}
+			outFlags = append(outFlags, nf)
 		}
 	}
 	if !anyChanged {
