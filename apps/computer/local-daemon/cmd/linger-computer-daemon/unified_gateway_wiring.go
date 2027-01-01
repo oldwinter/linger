@@ -1332,6 +1332,15 @@ type imageGatewayAdapter struct {
 	media *daemon.LocalMediaService
 }
 
+func isImagePresetSecurityBlocked(st multimodal.MFluxStatus, presetID string) bool {
+	if st.Capabilities != nil {
+		if pc, ok := st.Capabilities.PresetCapabilities[presetID]; ok {
+			return pc.SecurityFloorOK != nil && !*pc.SecurityFloorOK
+		}
+	}
+	return st.SecurityFloorOK != nil && !*st.SecurityFloorOK
+}
+
 func (a *imageGatewayAdapter) ListImageModels(_ context.Context) []unifiedgateway.ModelInfo {
 	if a == nil || a.media == nil {
 		return nil
@@ -1345,7 +1354,9 @@ func (a *imageGatewayAdapter) ListImageModels(_ context.Context) []unifiedgatewa
 		}
 		state := "idle"
 		var vram uint64
-		if st.Running && (st.ActiveModel == preset.ID || st.Attached) {
+		if isImagePresetSecurityBlocked(st, preset.ID) {
+			state = "failed"
+		} else if st.Running && (st.ActiveModel == preset.ID || st.Attached) {
 			state = "loaded"
 			vram = preset.EstimatedPeakBytes
 		}
@@ -1421,6 +1432,12 @@ func mapImageGatewayErr(err error) error {
 	case errors.Is(err, multimodal.ErrMFluxNotInstalled):
 		return &unifiedgateway.GatewayError{
 			Code:    "image_engine_not_installed",
+			Message: err.Error(),
+			Status:  http.StatusServiceUnavailable,
+		}
+	case errors.Is(err, multimodal.ErrMFluxSecurityFloorBlocked):
+		return &unifiedgateway.GatewayError{
+			Code:    multimodal.CodeImageSecurityFloorBlocked,
 			Message: err.Error(),
 			Status:  http.StatusServiceUnavailable,
 		}

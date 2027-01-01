@@ -118,19 +118,20 @@ func (e *MFluxNotInstalledError) Unwrap() error {
 
 // ImagePreset describes one vetted Apache-2.0 local MLX image generation model.
 type ImagePreset struct {
-	ID                 string `json:"id"`
-	Name               string `json:"name"`
-	UpstreamModel      string `json:"upstream_model"`
-	License            string `json:"license"`
-	Quantization       string `json:"quantization"`
-	EstimatedDiskBytes uint64 `json:"estimated_disk_bytes"`
-	EstimatedPeakBytes uint64 `json:"estimated_peak_bytes"`
-	DefaultWidth       int    `json:"default_width"`
-	DefaultHeight      int    `json:"default_height"`
-	DefaultSteps       int    `json:"default_steps"`
-	SupportsEdit       bool   `json:"supports_edit"`
-	Default            bool   `json:"default"`
-	Description        string `json:"description"`
+	ID                     string `json:"id"`
+	Name                   string `json:"name"`
+	UpstreamModel          string `json:"upstream_model"`
+	License                string `json:"license"`
+	Quantization           string `json:"quantization"`
+	EstimatedDiskBytes     uint64 `json:"estimated_disk_bytes"`
+	EstimatedPeakBytes     uint64 `json:"estimated_peak_bytes"`
+	EstimatedEditPeakBytes uint64 `json:"estimated_edit_peak_bytes,omitempty"`
+	DefaultWidth           int    `json:"default_width"`
+	DefaultHeight          int    `json:"default_height"`
+	DefaultSteps           int    `json:"default_steps"`
+	SupportsEdit           bool   `json:"supports_edit"`
+	Default                bool   `json:"default"`
+	Description            string `json:"description"`
 }
 
 // BuiltinImagePresets returns the curated Apache-2.0 4-bit MLX image presets
@@ -138,19 +139,20 @@ type ImagePreset struct {
 func BuiltinImagePresets() []ImagePreset {
 	return []ImagePreset{
 		{
-			ID:                 PresetFlux2Klein4BID,
-			Name:               "FLUX.2 Klein 4B (4-bit MLX)",
-			UpstreamModel:      "flux2-klein-4b",
-			License:            "Apache-2.0",
-			Quantization:       "4-bit",
-			EstimatedDiskBytes: 4617089843,               // ~4.3 GiB
-			EstimatedPeakBytes: (10 << 30) + (512 << 20), // 10.5 GiB peak (soft-yields 20B LLM on 24 GiB)
-			DefaultWidth:       1024,
-			DefaultHeight:      1024,
-			DefaultSteps:       4,
-			SupportsEdit:       true,
-			Default:            true,
-			Description:        "Fast 4-bit MLX default for 24 GB Apple Silicon (~15-16s for 1024x1024). Supports text-to-image and instruction-based image editing.",
+			ID:                     PresetFlux2Klein4BID,
+			Name:                   "FLUX.2 Klein 4B (4-bit MLX)",
+			UpstreamModel:          "flux2-klein-4b",
+			License:                "Apache-2.0",
+			Quantization:           "4-bit",
+			EstimatedDiskBytes:     4617089843,               // ~4.3 GiB
+			EstimatedPeakBytes:     (10 << 30) + (512 << 20), // 10.5 GiB peak (soft-yields 20B LLM on 24 GiB)
+			EstimatedEditPeakBytes: 11 << 30,                 // 10.5 GiB + 0.5 GiB edit reference latent overhead
+			DefaultWidth:           1024,
+			DefaultHeight:          1024,
+			DefaultSteps:           4,
+			SupportsEdit:           true,
+			Default:                true,
+			Description:            "Fast 4-bit MLX default for 24 GB Apple Silicon (~15-16s for 1024x1024). Supports text-to-image and instruction-based image editing.",
 		},
 		{
 			ID:                 PresetZImageTurboID,
@@ -228,6 +230,15 @@ type MFluxConfig struct {
 	// Env optionally appends validated KEY=VALUE environment entries to the
 	// isolated CLI environment (never inheriting ambient host secrets).
 	Env []string
+	// RuntimeProbe optionally overrides local mflux/Python/Pillow runtime
+	// inspection (tests). When nil, local binaries are probed via managed
+	// .installed.json manifests and bounded isolated Python subprocess checks.
+	RuntimeProbe func(ctx context.Context, binaryPath string) (MFluxRuntimeProbe, error)
+	// ProbeTimeout bounds local runtime version probing (defaults to 2s).
+	ProbeTimeout time.Duration
+	// RequireVerifiedSecurityFloor enforces fail-closed verification of Python >= 3.11
+	// and Pillow >= 13.0.0 (GHSA-5x8w-8jj5-q52h) for local mflux executions.
+	RequireVerifiedSecurityFloor bool
 	// Now overrides time.Now (tests).
 	Now func() time.Time
 }
@@ -298,17 +309,27 @@ type ImageGenerateResult struct {
 
 // MFluxStatus summarizes local image runtime availability and per-preset readiness.
 type MFluxStatus struct {
-	Installed          bool            `json:"installed"`
-	InstallHint        string          `json:"install_hint,omitempty"`
-	Running            bool            `json:"running"`
-	Attached           bool            `json:"attached"`
-	ActiveModel        string          `json:"active_model,omitempty"`
-	IdleTTLSeconds     int             `json:"idle_ttl_seconds"`
-	PresetAvailability map[string]bool `json:"preset_availability,omitempty"`
-	Presets            []ImagePreset   `json:"presets"`
+	Installed           bool                      `json:"installed"`
+	InstallHint         string                    `json:"install_hint,omitempty"`
+	Running             bool                      `json:"running"`
+	Attached            bool                      `json:"attached"`
+	ActiveModel         string                    `json:"active_model,omitempty"`
+	IdleTTLSeconds      int                       `json:"idle_ttl_seconds"`
+	PresetAvailability  map[string]bool           `json:"preset_availability,omitempty"`
+	Presets             []ImagePreset             `json:"presets"`
+	MFluxVersion        string                    `json:"mflux_version,omitempty"`
+	PythonVersion       string                    `json:"python_version,omitempty"`
+	PillowVersion       string                    `json:"pillow_version,omitempty"`
+	MFluxV025Capable    *bool                     `json:"mflux_v025_capable,omitempty"`
+	PillowVulnerable    *bool                     `json:"pillow_vulnerable,omitempty"`
+	SecurityFloorOK     *bool                     `json:"security_floor_ok,omitempty"`
+	SecurityFloorReason string                    `json:"security_floor_reason,omitempty"`
+	SecurityAdvisories  []MFluxSecurityAdvisory   `json:"security_advisories,omitempty"`
+	SecurityRemediation string                    `json:"security_remediation,omitempty"`
+	Capabilities        *MFluxRuntimeCapabilities `json:"capabilities,omitempty"`
 }
 
-// MFluxAdapter runs upstream filipstrand/mflux v0.24.0 one-shot CLIs under
+// MFluxAdapter runs upstream filipstrand/mflux one-shot CLIs under
 // 24 GiB MemoryArbiter coordination (or relays to an attached loopback HTTP
 // server when BaseURL is configured).
 type MFluxAdapter struct {
@@ -324,6 +345,9 @@ type MFluxAdapter struct {
 	now                  func() time.Time
 	testPrepareTracker   func(*exec.Cmd, *managedCommandTracker)
 	testAfterWaiterStart func(<-chan struct{})
+
+	probeMu    sync.Mutex
+	probeCache map[string]cachedMFluxProbe
 
 	closeCtx    context.Context
 	closeCancel context.CancelFunc
@@ -414,62 +438,37 @@ func (a *MFluxAdapter) Installed() bool {
 func (a *MFluxAdapter) Status() MFluxStatus {
 	presets := BuiltinImagePresets()
 	if a == nil {
-		avail := make(map[string]bool, len(presets)+1)
-		for _, p := range presets {
-			avail[p.ID] = false
-			if p.SupportsEdit {
-				avail[p.ID+":edit"] = false
-			}
+		st := MFluxStatus{
+			Installed:      false,
+			InstallHint:    MFluxInstallHint,
+			IdleTTLSeconds: int(DefaultMFluxIdleTTL.Seconds()),
+			Presets:        presets,
 		}
-		return MFluxStatus{
-			Installed:          false,
-			InstallHint:        MFluxInstallHint,
-			IdleTTLSeconds:     int(DefaultMFluxIdleTTL.Seconds()),
-			PresetAvailability: avail,
-			Presets:            presets,
-		}
+		_, avail := a.populateStatusFromProbes(&st, presets)
+		st.PresetAvailability = avail
+		return st
 	}
 
-	presetAvail := make(map[string]bool, len(presets)+1)
-	installed := a.attachedBaseURL != ""
-	for _, p := range presets {
-		if a.attachedBaseURL != "" {
-			presetAvail[p.ID] = true
-			if p.SupportsEdit {
-				presetAvail[p.ID+":edit"] = true
-			}
-			continue
-		}
-		_, genErr := a.ResolveBinaryForPreset(p.ID, false)
-		presetAvail[p.ID] = genErr == nil
-		if genErr == nil {
-			installed = true
-		}
-		if p.SupportsEdit {
-			_, editErr := a.ResolveBinaryForPreset(p.ID, true)
-			presetAvail[p.ID+":edit"] = editErr == nil
-		}
+	st := MFluxStatus{
+		Attached:       a.attachedBaseURL != "",
+		IdleTTLSeconds: max(1, int(a.idleTTL.Seconds())),
+		Presets:        presets,
 	}
+	installed, presetAvail := a.populateStatusFromProbes(&st, presets)
 
 	a.mu.Lock()
 	running := a.cmd != nil || (!a.closed && a.attachedBaseURL != "")
 	activeModel := a.activeModel
 	a.mu.Unlock()
 
-	hint := ""
+	st.Installed = installed
 	if !installed {
-		hint = MFluxInstallHint
+		st.InstallHint = MFluxInstallHint
 	}
-	return MFluxStatus{
-		Installed:          installed,
-		InstallHint:        hint,
-		Running:            running,
-		Attached:           a.attachedBaseURL != "",
-		ActiveModel:        activeModel,
-		IdleTTLSeconds:     max(1, int(a.idleTTL.Seconds())),
-		PresetAvailability: presetAvail,
-		Presets:            presets,
-	}
+	st.Running = running
+	st.ActiveModel = activeModel
+	st.PresetAvailability = presetAvail
+	return st
 }
 
 // Running reports whether a managed mflux CLI subprocess is currently active.
@@ -524,14 +523,17 @@ func (a *MFluxAdapter) Generate(ctx context.Context, req ImageGenerateRequest) (
 	}
 	isEdit := len(normalized.ReferenceImageBytes) > 0
 
-	// Verify mflux executable and airgap local-weight availability BEFORE asking
-	// MemoryArbiter to soft-yield any resident LLM so preflight failures never
-	// evict the user's loaded model.
+	// Verify mflux executable, local Python/Pillow security floor, and airgap
+	// local-weight availability BEFORE asking MemoryArbiter to soft-yield any
+	// resident LLM so preflight failures never evict the user's loaded model.
 	var resolvedBin string
 	var localModelPath string
 	if a.attachedBaseURL == "" {
 		resolvedBin, err = a.ResolveBinaryForPreset(preset.ID, isEdit)
 		if err != nil {
+			return ImageGenerateResult{}, err
+		}
+		if err := a.checkLocalSecurityFloor(ctx, resolvedBin); err != nil {
 			return ImageGenerateResult{}, err
 		}
 		localModelPath = a.resolveLocalModelPath(preset)

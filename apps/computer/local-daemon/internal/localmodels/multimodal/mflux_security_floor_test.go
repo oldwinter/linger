@@ -1,0 +1,764 @@
+package multimodal
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestMFluxSecurityVersionParsingAndComparison(t *testing.T) {
+	t.Parallel()
+
+	valid := []struct {
+		raw       string
+		wantMaj   int
+		wantMin   int
+		wantPatch int
+	}{
+		{"0.25.0", 0, 25, 0},
+		{"v0.25.0", 0, 25, 0},
+		{"v.0.25.0", 0, 25, 0},
+		{"3.11", 3, 11, 0},
+		{"3.11.0", 3, 11, 0},
+		{"13.0.0", 13, 0, 0},
+		{"13.0.0.post1", 13, 0, 0},
+		{"13.0.0rc1", 13, 0, 0},
+		{"0.25.0.dev1", 0, 25, 0},
+		{"12.1.1+local.1", 12, 1, 1},
+	}
+	for _, tc := range valid {
+		v, ok := ParseMFluxVersion(tc.raw)
+		if !ok {
+			t.Fatalf("ParseMFluxVersion(%q) = false, want true", tc.raw)
+		}
+		if v.Major != tc.wantMaj || v.Minor != tc.wantMin || v.Patch != tc.wantPatch {
+			t.Fatalf("ParseMFluxVersion(%q) = %+v, want %d.%d.%d", tc.raw, v, tc.wantMaj, tc.wantMin, tc.wantPatch)
+		}
+	}
+
+	invalid := []string{
+		"",
+		"   ",
+		"abc",
+		"/Users/alice/secret/path",
+		"13.0.0\n",
+		"13.0.0\x00",
+		"13..0",
+		"13.0.0+bad/meta",
+		"13.0.0 weird",
+		strings.Repeat("1", 130),
+	}
+	for _, raw := range invalid {
+		if _, ok := ParseMFluxVersion(raw); ok {
+			t.Fatalf("ParseMFluxVersion(%q) = true, want false", raw)
+		}
+	}
+
+	// Ordering invariants: dev < prerelease < final < post.
+	ordered := []struct {
+		lower  string
+		higher string
+	}{
+		{"0.24.0", "0.25.0.dev1"},
+		{"0.25.0.dev1", "0.25.0rc1"},
+		{"0.25.0rc1", "0.25.0"},
+		{"12.1.1", "13.0.0.dev0"},
+		{"13.0.0.dev0", "13.0.0a1"},
+		{"13.0.0a1", "13.0.0b1"},
+		{"13.0.0b1", "13.0.0rc1"},
+		{"13.0.0rc1", "13.0.0"},
+		{"13.0.0", "13.0.0.post1"},
+		{"3.10.14", "3.11.0rc1"},
+		{"3.11.0rc1", "3.11.0"},
+	}
+	for _, pair := range ordered {
+		a, okA := ParseMFluxVersion(pair.lower)
+		b, okB := ParseMFluxVersion(pair.higher)
+		if !okA || !okB {
+			t.Fatalf("failed parsing pair (%q, %q)", pair.lower, pair.higher)
+		}
+		if a.Compare(b) >= 0 {
+			t.Fatalf("expected %q < %q, got Compare=%d", pair.lower, pair.higher, a.Compare(b))
+		}
+		if b.Compare(a) <= 0 {
+			t.Fatalf("expected %q > %q, got Compare=%d", pair.higher, pair.lower, b.Compare(a))
+		}
+	}
+
+	if ok, parsed := VersionAtLeast("3.11", MinMFluxPythonVersion); !parsed || !ok {
+		t.Fatalf("VersionAtLeast(3.11, %s) = (%v, %v), want (true, true)", MinMFluxPythonVersion, ok, parsed)
+	}
+	if ok, parsed := VersionAtLeast("13.0.0rc1", MinMFluxPillowVersion); !parsed || ok {
+		t.Fatalf("VersionAtLeast(13.0.0rc1, %s) = (%v, %v), want (false, true)", MinMFluxPillowVersion, ok, parsed)
+	}
+}
+
+func TestMFluxPillowAndPythonSecurityFloorEvaluation(t *testing.T) {
+	t.Parallel()
+
+	t.Run("pillow_12_1_1_blocked_for_ghsa", func(t *testing.T) {
+		t.Parallel()
+		st := EvaluateMFluxSecurityFloor(MFluxRuntimeProbe{
+			MFluxVersion:  "0.25.0",
+			PythonVersion: "3.12.8",
+			PillowVersion: "12.1.1",
+			Source:        "injected",
+		}, true)
+		if st.OK || !st.PillowVulnerable || st.PillowFloorOK || !st.PythonFloorOK || !st.MFluxV025Capable {
+			t.Fatalf("unexpected pillow 12.1.1 floor status: %+v", st)
+		}
+		if st.Reason != ReasonMFluxPillowVulnerable {
+			t.Fatalf("reason = %q, want %q", st.Reason, ReasonMFluxPillowVulnerable)
+		}
+		err := st.SecurityFloorError()
+		if !errors.Is(err, ErrMFluxSecurityFloorBlocked) || !errors.Is(err, ErrMFluxPillowVulnerable) {
+			t.Fatalf("unexpected floor error: %v", err)
+		}
+		var floorErr *MFluxSecurityFloorError
+		if !errors.As(err, &floorErr) || floorErr.Code != CodeImageSecurityFloorBlocked || floorErr.AdvisoryID != MFluxPillowAdvisoryID {
+			t.Fatalf("unexpected structured error: %+v", floorErr)
+		}
+	})
+
+	t.Run("pillow_prerelease_13_0_0rc1_fails_closed", func(t *testing.T) {
+		t.Parallel()
+		st := EvaluateMFluxSecurityFloor(MFluxRuntimeProbe{
+			MFluxVersion:  "0.25.0",
+			PythonVersion: "3.12.8",
+			PillowVersion: "13.0.0rc1",
+		}, true)
+		if st.OK || !st.PillowVulnerable || st.Reason != ReasonMFluxPillowVulnerable {
+			t.Fatalf("expected prerelease Pillow 13.0.0rc1 blocked, got %+v", st)
+		}
+	})
+
+	t.Run("python_3_10_14_blocked", func(t *testing.T) {
+		t.Parallel()
+		st := EvaluateMFluxSecurityFloor(MFluxRuntimeProbe{
+			MFluxVersion:  "0.25.0",
+			PythonVersion: "3.10.14",
+			PillowVersion: "13.0.0",
+		}, true)
+		if st.OK || st.PythonFloorOK || !st.PillowFloorOK || st.PillowVulnerable {
+			t.Fatalf("unexpected python 3.10.14 floor status: %+v", st)
+		}
+		if st.Reason != ReasonMFluxPythonTooOld {
+			t.Fatalf("reason = %q, want %q", st.Reason, ReasonMFluxPythonTooOld)
+		}
+		err := st.SecurityFloorError()
+		if !errors.Is(err, ErrMFluxSecurityFloorBlocked) || !errors.Is(err, ErrMFluxPythonTooOld) {
+			t.Fatalf("unexpected python floor error: %v", err)
+		}
+	})
+
+	t.Run("compliant_runtime_passes_and_detects_v025", func(t *testing.T) {
+		t.Parallel()
+		st := EvaluateMFluxSecurityFloor(MFluxRuntimeProbe{
+			MFluxVersion:  "0.25.0",
+			PythonVersion: "3.11.0",
+			PillowVersion: "13.0.0",
+		}, true)
+		if !st.OK || !st.Verified || !st.PythonFloorOK || !st.PillowFloorOK || st.PillowVulnerable || !st.MFluxV025Capable || st.Reason != "" {
+			t.Fatalf("expected compliant floor status, got %+v", st)
+		}
+		if err := st.SecurityFloorError(); err != nil {
+			t.Fatalf("expected nil SecurityFloorError, got %v", err)
+		}
+	})
+
+	t.Run("mflux_0_24_0_with_compliant_python_and_pillow_passes_floor_not_v025", func(t *testing.T) {
+		t.Parallel()
+		st := EvaluateMFluxSecurityFloor(MFluxRuntimeProbe{
+			MFluxVersion:  "0.24.0",
+			PythonVersion: "3.12.8",
+			PillowVersion: "13.0.0",
+		}, true)
+		if !st.OK || st.MFluxV025Capable {
+			t.Fatalf("expected OK=true and MFluxV025Capable=false for mflux 0.24.0, got %+v", st)
+		}
+	})
+
+	t.Run("unverified_and_partial_probes_fail_closed_in_strict_mode", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			name  string
+			probe MFluxRuntimeProbe
+		}{
+			{"empty", MFluxRuntimeProbe{}},
+			{"mflux_only", MFluxRuntimeProbe{MFluxVersion: "0.25.0"}},
+			{"python_only", MFluxRuntimeProbe{PythonVersion: "3.12.8"}},
+			{"pillow_only", MFluxRuntimeProbe{PillowVersion: "13.0.0"}},
+		} {
+			st := EvaluateMFluxSecurityFloor(tc.probe, true)
+			if st.OK || st.Reason != ReasonMFluxRuntimeUnverified {
+				t.Fatalf("%s: expected fail-closed runtime_unverified, got %+v", tc.name, st)
+			}
+			if !errors.Is(st.SecurityFloorError(), ErrMFluxSecurityFloorBlocked) {
+				t.Fatalf("%s: expected ErrMFluxSecurityFloorBlocked, got %v", tc.name, st.SecurityFloorError())
+			}
+		}
+	})
+
+	t.Run("malformed_version_fails_closed_without_echoing_paths", func(t *testing.T) {
+		t.Parallel()
+		secretPath := "/Users/alice/private/secret.txt"
+		st := EvaluateMFluxSecurityFloor(MFluxRuntimeProbe{
+			MFluxVersion:  secretPath,
+			PythonVersion: "3.12.8",
+			PillowVersion: secretPath,
+		}, false)
+		if st.OK || st.Reason != ReasonMFluxRuntimeUnverified {
+			t.Fatalf("expected malformed pillow version to fail closed, got %+v", st)
+		}
+		errMsg := st.SecurityFloorError().Error()
+		if strings.Contains(errMsg, secretPath) || strings.Contains(st.PillowVersion, secretPath) || strings.Contains(st.MFluxVersion, secretPath) {
+			t.Fatalf("malformed probe leaked raw path: status=%+v err=%q", st, errMsg)
+		}
+	})
+
+	t.Run("conservative_pillow_version_picks_lower", func(t *testing.T) {
+		t.Parallel()
+		if got := selectConservativePillowVersion("12.1.1", "13.0.0"); got != "12.1.1" {
+			t.Fatalf("selectConservativePillowVersion(12.1.1, 13.0.0) = %q, want 12.1.1", got)
+		}
+		if got := selectConservativePillowVersion("13.1.0", "12.1.0"); got != "12.1.0" {
+			t.Fatalf("selectConservativePillowVersion(13.1.0, 12.1.0) = %q, want 12.1.0", got)
+		}
+		if got := selectConservativePillowVersion("13.0.0", ""); got != "13.0.0" {
+			t.Fatalf("selectConservativePillowVersion(13.0.0, empty) = %q, want 13.0.0", got)
+		}
+		if got := selectConservativePillowVersion("", "13.0.0"); got != "13.0.0" {
+			t.Fatalf("selectConservativePillowVersion(empty, 13.0.0) = %q, want 13.0.0", got)
+		}
+	})
+}
+
+func TestMFluxSecurityFloorRefusesBeforeArbiterAcquireNoLLMEviction(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name         string
+		probe        MFluxRuntimeProbe
+		probeErr     error
+		wantSentinel error
+	}{
+		{
+			name: "pillow_12_1_1_vulnerable",
+			probe: MFluxRuntimeProbe{
+				MFluxVersion:  "0.25.0",
+				PythonVersion: "3.12.8",
+				PillowVersion: "12.1.1",
+				Source:        "injected",
+			},
+			wantSentinel: ErrMFluxPillowVulnerable,
+		},
+		{
+			name: "pillow_13_0_0rc1_prerelease",
+			probe: MFluxRuntimeProbe{
+				MFluxVersion:  "0.25.0",
+				PythonVersion: "3.12.8",
+				PillowVersion: "13.0.0rc1",
+				Source:        "injected",
+			},
+			wantSentinel: ErrMFluxPillowVulnerable,
+		},
+		{
+			name: "python_3_10_14_too_old",
+			probe: MFluxRuntimeProbe{
+				MFluxVersion:  "0.25.0",
+				PythonVersion: "3.10.14",
+				PillowVersion: "13.0.0",
+				Source:        "injected",
+			},
+			wantSentinel: ErrMFluxPythonTooOld,
+		},
+		{
+			name:         "unverified_empty_probe",
+			probe:        MFluxRuntimeProbe{Source: "unknown"},
+			wantSentinel: ErrMFluxSecurityFloorBlocked,
+		},
+		{
+			name:         "probe_error_fail_closed",
+			probeErr:     errors.New("probe subprocess failed"),
+			wantSentinel: ErrMFluxSecurityFloorBlocked,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			markerFile := filepath.Join(t.TempDir(), "should_never_run")
+			stubBin := filepath.Join(t.TempDir(), MFluxFlux2CLI)
+			script := "#!/bin/sh\ntouch " + markerFile + "\nexit 0\n"
+			if runtime.GOOS == "windows" {
+				stubBin += ".cmd"
+				script = "@echo off\r\nexit /b 0\r\n"
+			}
+			if err := os.WriteFile(stubBin, []byte(script), 0o700); err != nil {
+				t.Fatalf("write stub binary: %v", err)
+			}
+
+			llm := &fakeLLMController{
+				models: []LoadedModelInfo{
+					{ID: "resident-20b-llm", Engine: "omlx", MemoryBytes: 14 << 30, State: "loaded"},
+				},
+			}
+			arb := NewMemoryArbiter(ArbiterConfig{
+				HostTotalMemoryBytes: 24 << 30,
+				PinnedBytes:          DefaultPinnedReserveBytes,
+				LLM:                  llm,
+			})
+			defer arb.Close()
+
+			adapter, err := NewMFluxAdapter(MFluxConfig{
+				BinaryPath:                   stubBin,
+				Arbiter:                      arb,
+				RequireVerifiedSecurityFloor: true,
+				RuntimeProbe: func(context.Context, string) (MFluxRuntimeProbe, error) {
+					return tc.probe, tc.probeErr
+				},
+			})
+			if err != nil {
+				t.Fatalf("NewMFluxAdapter: %v", err)
+			}
+			defer func() { _ = adapter.Close(context.Background()) }()
+
+			// 1. Text-to-image generation MUST fail closed before Acquire().
+			_, genErr := adapter.Generate(t.Context(), ImageGenerateRequest{
+				Model:  PresetFlux2Klein4BID,
+				Prompt: "blocked generation must not evict resident LLM",
+			})
+			if !errors.Is(genErr, ErrMFluxSecurityFloorBlocked) || !errors.Is(genErr, tc.wantSentinel) {
+				t.Fatalf("Generate err = %v, want ErrMFluxSecurityFloorBlocked + %v", genErr, tc.wantSentinel)
+			}
+
+			// 2. Image edit MUST ALSO fail closed before Acquire().
+			_, editErr := adapter.Generate(t.Context(), ImageGenerateRequest{
+				Model:               PresetFlux2Klein4BID,
+				Prompt:              "blocked edit must not evict resident LLM",
+				ReferenceImageBytes: tinyPNG,
+			})
+			if !errors.Is(editErr, ErrMFluxSecurityFloorBlocked) || !errors.Is(editErr, tc.wantSentinel) {
+				t.Fatalf("Generate(edit) err = %v, want ErrMFluxSecurityFloorBlocked + %v", editErr, tc.wantSentinel)
+			}
+
+			if unloaded := llm.unloadedIDs(); len(unloaded) != 0 {
+				t.Fatalf("security floor refusal evicted resident LLM(s) %v, want 0 evictions", unloaded)
+			}
+			if _, statErr := os.Stat(markerFile); statErr == nil {
+				t.Fatalf("blocked stub binary executed unexpectedly")
+			}
+		})
+	}
+}
+
+func TestMFluxV025CompliantStatusAndEditOverheadParity(t *testing.T) {
+	t.Parallel()
+
+	presets := BuiltinImagePresets()
+	if len(presets) != 2 {
+		t.Fatalf("BuiltinImagePresets len = %d, want 2 (no new F2b models in F2-sec)", len(presets))
+	}
+	flux2, ok := LookupImagePreset(PresetFlux2Klein4BID)
+	if !ok {
+		t.Fatal("missing flux2-klein-4b preset")
+	}
+	const wantBasePeak = uint64((10 << 30) + (512 << 20)) // 10.5 GiB
+	const wantEditPeak = uint64(11 << 30)                 // 11.0 GiB (+0.5 GiB)
+	if flux2.EstimatedPeakBytes != wantBasePeak || flux2.EstimatedEditPeakBytes != wantEditPeak {
+		t.Fatalf("flux2 peak = (%d, edit=%d), want (%d, %d)",
+			flux2.EstimatedPeakBytes, flux2.EstimatedEditPeakBytes, wantBasePeak, wantEditPeak)
+	}
+	gotGenEst, err := EstimateImagePeakBytes(flux2, ImageGenerateRequest{
+		Width: flux2.DefaultWidth, Height: flux2.DefaultHeight, Steps: flux2.DefaultSteps,
+	})
+	if err != nil || gotGenEst != wantBasePeak {
+		t.Fatalf("EstimateImagePeakBytes(gen) = (%d, %v), want %d", gotGenEst, err, wantBasePeak)
+	}
+	gotEditEst, err := EstimateImagePeakBytes(flux2, ImageGenerateRequest{
+		Width: flux2.DefaultWidth, Height: flux2.DefaultHeight, Steps: flux2.DefaultSteps,
+		ReferenceImageBytes: tinyPNG,
+	})
+	if err != nil || gotEditEst != wantEditPeak {
+		t.Fatalf("EstimateImagePeakBytes(edit) = (%d, %v), want %d", gotEditEst, err, wantEditPeak)
+	}
+
+	binDir := t.TempDir()
+	bins := map[string]string{
+		MFluxFlux2CLI:       filepath.Join(binDir, MFluxFlux2CLI),
+		MFluxFlux2EditCLI:   filepath.Join(binDir, MFluxFlux2EditCLI),
+		MFluxZImageTurboCLI: filepath.Join(binDir, MFluxZImageTurboCLI),
+	}
+	for _, p := range bins {
+		if err := os.WriteFile(p, []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
+			t.Fatalf("write stub %s: %v", p, err)
+		}
+	}
+
+	adapter, err := NewMFluxAdapter(MFluxConfig{
+		LookPath: func(file string) (string, error) {
+			if p, found := bins[file]; found {
+				return p, nil
+			}
+			return "", errors.New("not found")
+		},
+		RequireVerifiedSecurityFloor: true,
+		RuntimeProbe: func(context.Context, string) (MFluxRuntimeProbe, error) {
+			return MFluxRuntimeProbe{
+				MFluxVersion:  "0.25.0",
+				PythonVersion: "3.12.8",
+				PillowVersion: "13.0.0",
+				Source:        "injected",
+			}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewMFluxAdapter: %v", err)
+	}
+	defer func() { _ = adapter.Close(context.Background()) }()
+
+	st := adapter.Status()
+	if !st.Installed || st.SecurityFloorOK == nil || !*st.SecurityFloorOK || st.SecurityFloorReason != "" {
+		t.Fatalf("unexpected compliant status: %+v", st)
+	}
+	if st.PythonVersion != "3.12.8" || st.PillowVersion != "13.0.0" || st.MFluxVersion != "0.25.0" {
+		t.Fatalf("unexpected probed versions: py=%q pil=%q mflux=%q", st.PythonVersion, st.PillowVersion, st.MFluxVersion)
+	}
+	if st.MFluxV025Capable == nil || !*st.MFluxV025Capable {
+		t.Fatalf("expected mflux_v025_capable=true, got %v", st.MFluxV025Capable)
+	}
+	if st.PillowVulnerable == nil || *st.PillowVulnerable {
+		t.Fatalf("expected pillow_vulnerable=false, got %v", st.PillowVulnerable)
+	}
+	if st.Capabilities == nil {
+		t.Fatal("expected non-nil capabilities")
+	}
+	genCap := st.Capabilities.PresetCapabilities[PresetFlux2Klein4BID]
+	editCap := st.Capabilities.PresetCapabilities[PresetFlux2Klein4BID+":edit"]
+	if genCap.EstimatedPeakBytes != wantBasePeak || editCap.EstimatedPeakBytes != wantEditPeak {
+		t.Fatalf("status peak parity mismatch: gen=%d edit=%d, want (%d, %d)",
+			genCap.EstimatedPeakBytes, editCap.EstimatedPeakBytes, wantBasePeak, wantEditPeak)
+	}
+
+	// Verify mixed-version entrypoints omit ambiguous aggregate versions and fail closed.
+	mixed, err := NewMFluxAdapter(MFluxConfig{
+		LookPath: func(file string) (string, error) {
+			if p, found := bins[file]; found {
+				return p, nil
+			}
+			return "", errors.New("not found")
+		},
+		RequireVerifiedSecurityFloor: true,
+		RuntimeProbe: func(_ context.Context, bin string) (MFluxRuntimeProbe, error) {
+			if strings.HasSuffix(bin, MFluxZImageTurboCLI) {
+				return MFluxRuntimeProbe{
+					MFluxVersion:  "0.24.0",
+					PythonVersion: "3.12.8",
+					PillowVersion: "12.1.1",
+				}, nil
+			}
+			return MFluxRuntimeProbe{
+				MFluxVersion:  "0.25.0",
+				PythonVersion: "3.12.8",
+				PillowVersion: "13.0.0",
+			}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewMFluxAdapter mixed: %v", err)
+	}
+	defer func() { _ = mixed.Close(context.Background()) }()
+
+	mixedSt := mixed.Status()
+	if mixedSt.SecurityFloorOK == nil || *mixedSt.SecurityFloorOK {
+		t.Fatalf("expected mixed status security_floor_ok=false, got %+v", mixedSt)
+	}
+	if mixedSt.SecurityFloorReason != ReasonMFluxPillowVulnerable {
+		t.Fatalf("mixed security_floor_reason = %q, want %q", mixedSt.SecurityFloorReason, ReasonMFluxPillowVulnerable)
+	}
+	if mixedSt.MFluxVersion != "" || mixedSt.MFluxV025Capable != nil {
+		t.Fatalf("expected ambiguous mixed aggregate mflux_version/mflux_v025_capable omitted, got ver=%q v025=%v",
+			mixedSt.MFluxVersion, mixedSt.MFluxV025Capable)
+	}
+	fluxCap := mixedSt.Capabilities.PresetCapabilities[PresetFlux2Klein4BID]
+	zCap := mixedSt.Capabilities.PresetCapabilities[PresetZImageTurboID]
+	if fluxCap.SecurityFloorOK == nil || !*fluxCap.SecurityFloorOK || fluxCap.MFluxV025Capable == nil || !*fluxCap.MFluxV025Capable {
+		t.Fatalf("expected flux2 preset compliant + v025 capable, got %+v", fluxCap)
+	}
+	if zCap.SecurityFloorOK == nil || *zCap.SecurityFloorOK || zCap.MFluxV025Capable == nil || *zCap.MFluxV025Capable {
+		t.Fatalf("expected z-image preset blocked + not v025 capable, got %+v", zCap)
+	}
+}
+
+func TestMFluxSecurityAttachedPeerUnaffectedAndOmitsLocalFloor(t *testing.T) {
+	t.Parallel()
+
+	var observedActiveBytes []uint64
+	var arb *MemoryArbiter
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if arb != nil {
+			observedActiveBytes = append(observedActiveBytes, arb.Status().ActiveMultimodalBytes)
+		}
+		w.Header().Set("Content-Type", "image/png")
+		_, _ = w.Write(tinyPNG)
+	}))
+	defer srv.Close()
+
+	arb = NewMemoryArbiter(ArbiterConfig{
+		HostTotalMemoryBytes: 24 << 30,
+		PinnedBytes:          DefaultPinnedReserveBytes,
+	})
+	defer arb.Close()
+
+	// Even with RequireVerifiedSecurityFloor=true and NO local Python/RuntimeProbe,
+	// an attached remote BaseURL peer works normally and preserves full memory reservation.
+	adapter, err := NewMFluxAdapter(MFluxConfig{
+		BaseURL:                      srv.URL,
+		HTTPClient:                   srv.Client(),
+		Arbiter:                      arb,
+		RequireVerifiedSecurityFloor: true,
+	})
+	if err != nil {
+		t.Fatalf("NewMFluxAdapter attached: %v", err)
+	}
+	defer func() { _ = adapter.Close(context.Background()) }()
+
+	st := adapter.Status()
+	if !st.Installed || !st.Attached {
+		t.Fatalf("expected attached status installed=true attached=true, got %+v", st)
+	}
+	if st.SecurityFloorOK != nil || st.SecurityFloorReason != "" || st.MFluxV025Capable != nil || st.PillowVulnerable != nil {
+		t.Fatalf("attached peer without local subprocess must omit local floor fields, got %+v", st)
+	}
+	if st.Capabilities == nil || st.Capabilities.PresetCapabilities[PresetFlux2Klein4BID+":edit"].EstimatedPeakBytes != 11<<30 {
+		t.Fatalf("attached status missing +0.5 GiB edit estimate parity: %+v", st.Capabilities)
+	}
+
+	if _, err := adapter.Generate(t.Context(), ImageGenerateRequest{
+		Model:  PresetFlux2Klein4BID,
+		Prompt: "attached generation",
+	}); err != nil {
+		t.Fatalf("attached Generate failed: %v", err)
+	}
+	if _, err := adapter.Generate(t.Context(), ImageGenerateRequest{
+		Model:               PresetFlux2Klein4BID,
+		Prompt:              "attached edit",
+		ReferenceImageBytes: tinyPNG,
+	}); err != nil {
+		t.Fatalf("attached Edit failed: %v", err)
+	}
+	if len(observedActiveBytes) != 2 ||
+		observedActiveBytes[0] != (10<<30)+(512<<20) ||
+		observedActiveBytes[1] != 11<<30 {
+		t.Fatalf("attached peer memory reservations = %v, want [%d, %d] (no attached discounting)",
+			observedActiveBytes, uint64((10<<30)+(512<<20)), uint64(11<<30))
+	}
+}
+
+func TestMFluxSecurityRealSubprocessProbeManifestCacheAndTimeout(t *testing.T) {
+	t.Parallel()
+
+	t.Run("managed_manifest_fast_path_and_invalidation", func(t *testing.T) {
+		t.Parallel()
+		engineRoot := filepath.Join(t.TempDir(), "multimodal", "mflux")
+		binDir := filepath.Join(engineRoot, "venv", "bin")
+		if err := os.MkdirAll(binDir, 0o700); err != nil {
+			t.Fatalf("mkdir binDir: %v", err)
+		}
+		binPath := filepath.Join(binDir, MFluxFlux2CLI)
+		if err := os.WriteFile(binPath, []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
+			t.Fatalf("write stub binary: %v", err)
+		}
+		manifestPath := filepath.Join(engineRoot, ".installed.json")
+		writeManifest := func(pillowVer string) {
+			raw, _ := json.Marshal(map[string]any{
+				"engine_id":      "mflux",
+				"version":        "0.25.0",
+				"python_version": "3.12.8",
+				"pillow_version": pillowVer,
+			})
+			if err := os.WriteFile(manifestPath, raw, 0o600); err != nil {
+				t.Fatalf("write manifest: %v", err)
+			}
+		}
+		writeManifest("12.1.1")
+
+		adapter, err := NewMFluxAdapter(MFluxConfig{
+			BinaryPath:                   binPath,
+			RequireVerifiedSecurityFloor: true,
+		})
+		if err != nil {
+			t.Fatalf("NewMFluxAdapter: %v", err)
+		}
+		defer func() { _ = adapter.Close(context.Background()) }()
+
+		st1 := adapter.Status()
+		if st1.SecurityFloorOK == nil || *st1.SecurityFloorOK || st1.PillowVersion != "12.1.1" {
+			t.Fatalf("initial manifest status = %+v, want blocked pillow=12.1.1", st1)
+		}
+
+		// Updating .installed.json must invalidate the probe cache immediately
+		// even when the binary mtime/size is unchanged.
+		writeManifest("13.0.0")
+		st2 := adapter.Status()
+		if st2.SecurityFloorOK == nil || !*st2.SecurityFloorOK || st2.PillowVersion != "13.0.0" {
+			t.Fatalf("refreshed manifest status = %+v, want ok pillow=13.0.0", st2)
+		}
+	})
+
+	if runtime.GOOS == "windows" {
+		return
+	}
+
+	t.Run("symlinked_script_shebang_uses_isolated_flag_and_conservative_pillow", func(t *testing.T) {
+		t.Parallel()
+		tmp := t.TempDir()
+		argsLog := filepath.Join(tmp, "py_args.txt")
+		fakePy := filepath.Join(tmp, "python3")
+		fakePyScript := "#!/bin/sh\n" +
+			"printf '%s\\n' \"$@\" > \"" + argsLog + "\"\n" +
+			"printf '{\"python\":\"3.10.14\",\"mflux\":\"0.25.0\",\"pillow_attr\":\"12.1.1\",\"pillow_meta\":\"13.0.0\"}\\n'\n"
+		if err := os.WriteFile(fakePy, []byte(fakePyScript), 0o700); err != nil {
+			t.Fatalf("write fake python3: %v", err)
+		}
+		toolDir := filepath.Join(tmp, "tools", "mflux", "bin")
+		if err := os.MkdirAll(toolDir, 0o700); err != nil {
+			t.Fatalf("mkdir toolDir: %v", err)
+		}
+		realCLI := filepath.Join(toolDir, MFluxFlux2CLI)
+		if err := os.WriteFile(realCLI, []byte("#!"+fakePy+"\nprint('ok')\n"), 0o700); err != nil {
+			t.Fatalf("write real CLI: %v", err)
+		}
+		linkBinDir := filepath.Join(tmp, "userbin")
+		if err := os.MkdirAll(linkBinDir, 0o700); err != nil {
+			t.Fatalf("mkdir linkBinDir: %v", err)
+		}
+		symlinkCLI := filepath.Join(linkBinDir, MFluxFlux2CLI)
+		if err := os.Symlink(realCLI, symlinkCLI); err != nil {
+			t.Fatalf("symlink CLI: %v", err)
+		}
+
+		adapter, err := NewMFluxAdapter(MFluxConfig{
+			BinaryPath:                   symlinkCLI,
+			RequireVerifiedSecurityFloor: true,
+		})
+		if err != nil {
+			t.Fatalf("NewMFluxAdapter: %v", err)
+		}
+		defer func() { _ = adapter.Close(context.Background()) }()
+
+		st := adapter.Status()
+		if st.SecurityFloorOK == nil || *st.SecurityFloorOK {
+			t.Fatalf("expected symlinked vulnerable script blocked, got %+v", st)
+		}
+		if st.PythonVersion != "3.10.14" || st.PillowVersion != "12.1.1" || st.MFluxVersion != "0.25.0" {
+			t.Fatalf("expected conservative versions (py=3.10.14, pil=12.1.1, mflux=0.25.0), got py=%q pil=%q mflux=%q",
+				st.PythonVersion, st.PillowVersion, st.MFluxVersion)
+		}
+		if st.SecurityFloorReason != ReasonMFluxPillowVulnerable {
+			t.Fatalf("reason = %q, want %q", st.SecurityFloorReason, ReasonMFluxPillowVulnerable)
+		}
+		argsRaw, err := os.ReadFile(argsLog)
+		if err != nil {
+			t.Fatalf("read python args log: %v", err)
+		}
+		if !bytes.Contains(argsRaw, []byte("-I\n")) || bytes.Contains(argsRaw, []byte("-P\n")) {
+			t.Fatalf("expected -I isolation flag (compatible with Python 3.10) without -P, got %q", string(argsRaw))
+		}
+	})
+
+	t.Run("probe_timeout_fails_closed_without_poisoning_cache", func(t *testing.T) {
+		t.Parallel()
+		tmp := t.TempDir()
+		hangFlag := filepath.Join(tmp, "hang")
+		if err := os.WriteFile(hangFlag, []byte("1"), 0o600); err != nil {
+			t.Fatalf("write hangFlag: %v", err)
+		}
+		fakePy := filepath.Join(tmp, "python3")
+		fakePyScript := "#!/bin/sh\n" +
+			"if [ -f \"" + hangFlag + "\" ]; then sleep 5; exit 0; fi\n" +
+			"printf '{\"python\":\"3.12.8\",\"mflux\":\"0.25.0\",\"pillow_attr\":\"13.0.0\",\"pillow_meta\":\"13.0.0\"}\\n'\n"
+		if err := os.WriteFile(fakePy, []byte(fakePyScript), 0o700); err != nil {
+			t.Fatalf("write fake python3: %v", err)
+		}
+		cliPath := filepath.Join(tmp, MFluxFlux2CLI)
+		if err := os.WriteFile(cliPath, []byte("#!"+fakePy+"\n"), 0o700); err != nil {
+			t.Fatalf("write cliPath: %v", err)
+		}
+
+		adapter, err := NewMFluxAdapter(MFluxConfig{
+			BinaryPath:                   cliPath,
+			ProbeTimeout:                 200 * time.Millisecond,
+			RequireVerifiedSecurityFloor: true,
+		})
+		if err != nil {
+			t.Fatalf("NewMFluxAdapter: %v", err)
+		}
+		defer func() { _ = adapter.Close(context.Background()) }()
+
+		start := time.Now()
+		_, genErr := adapter.Generate(t.Context(), ImageGenerateRequest{
+			Model:  PresetFlux2Klein4BID,
+			Prompt: "timed out probe",
+		})
+		if !errors.Is(genErr, ErrMFluxSecurityFloorBlocked) {
+			t.Fatalf("hanging probe err = %v, want ErrMFluxSecurityFloorBlocked", genErr)
+		}
+		if elapsed := time.Since(start); elapsed > 3*time.Second {
+			t.Fatalf("hanging probe took %v, want bounded timeout", elapsed)
+		}
+
+		// After the transient hang resolves, probe MUST NOT be stuck in cache.
+		if err := os.Remove(hangFlag); err != nil {
+			t.Fatalf("remove hangFlag: %v", err)
+		}
+		st := adapter.Status()
+		if st.SecurityFloorOK == nil || !*st.SecurityFloorOK || st.PillowVersion != "13.0.0" {
+			t.Fatalf("expected recovery after transient probe timeout, got %+v", st)
+		}
+	})
+
+	t.Run("symlinked_manifest_is_ignored", func(t *testing.T) {
+		t.Parallel()
+		tmp := t.TempDir()
+		engineRoot := filepath.Join(tmp, "multimodal", "mflux")
+		binDir := filepath.Join(engineRoot, "venv", "bin")
+		if err := os.MkdirAll(binDir, 0o700); err != nil {
+			t.Fatalf("mkdir binDir: %v", err)
+		}
+		binPath := filepath.Join(binDir, MFluxFlux2CLI)
+		if err := os.WriteFile(binPath, []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
+			t.Fatalf("write stub: %v", err)
+		}
+		outsideManifest := filepath.Join(tmp, "outside.json")
+		if err := os.WriteFile(outsideManifest, []byte(`{"version":"0.25.0","python_version":"3.12.8","pillow_version":"13.0.0"}`), 0o600); err != nil {
+			t.Fatalf("write outsideManifest: %v", err)
+		}
+		if err := os.Symlink(outsideManifest, filepath.Join(engineRoot, ".installed.json")); err != nil {
+			t.Fatalf("symlink manifest: %v", err)
+		}
+
+		adapter, err := NewMFluxAdapter(MFluxConfig{
+			BinaryPath:                   binPath,
+			RequireVerifiedSecurityFloor: true,
+		})
+		if err != nil {
+			t.Fatalf("NewMFluxAdapter: %v", err)
+		}
+		defer func() { _ = adapter.Close(context.Background()) }()
+
+		st := adapter.Status()
+		if st.SecurityFloorOK == nil || *st.SecurityFloorOK || st.SecurityFloorReason != ReasonMFluxRuntimeUnverified {
+			t.Fatalf("symlinked manifest must be rejected fail-closed, got %+v", st)
+		}
+	})
+}

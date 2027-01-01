@@ -847,3 +847,237 @@ func minimalValidTestPNG(t *testing.T) []byte {
 	}
 	return buf.Bytes()
 }
+
+func TestUnifiedGatewayImageSecurityFloorBlockedReturns503PreservesExposure(t *testing.T) {
+	tmp := t.TempDir()
+	fixturePNG := filepath.Join(tmp, "fixture.png")
+	if err := os.WriteFile(fixturePNG, minimalValidTestPNG(t), 0o600); err != nil {
+		t.Fatalf("write fixture png: %v", err)
+	}
+	stubBin := filepath.Join(tmp, multimodal.MFluxFlux2CLI)
+	stubScript := "#!/bin/sh\n" +
+		"out=\"\"\n" +
+		"while [ \"$#\" -gt 0 ]; do\n" +
+		"  if [ \"$1\" = \"--output\" ]; then out=\"$2\"; shift 2; continue; fi\n" +
+		"  shift\n" +
+		"done\n" +
+		"cp \"" + fixturePNG + "\" \"$out\"\n"
+	if err := os.WriteFile(stubBin, []byte(stubScript), 0o700); err != nil {
+		t.Fatalf("write stub binary: %v", err)
+	}
+
+	var probeState atomic.Value
+	probeState.Store(multimodal.MFluxRuntimeProbe{
+		MFluxVersion:  "0.25.0",
+		PythonVersion: "3.12.8",
+		PillowVersion: "12.1.1",
+		Source:        "injected",
+	})
+
+	var unloadCount atomic.Int32
+	var llmLoaded atomic.Bool
+	llmLoaded.Store(true)
+	var llmPinned atomic.Bool
+	llmCtrl := multimodal.NewSnapshotLLMController(
+		func() *wire.LocalModelsSnapshot {
+			if !llmLoaded.Load() {
+				return &wire.LocalModelsSnapshot{Available: true}
+			}
+			return &wire.LocalModelsSnapshot{
+				Available: true,
+				Models: []wire.LocalModel{
+					{ID: "resident-20b-llm", Engine: localmodels.EngineOMLX, State: "loaded", MemoryBytes: 14 << 30},
+				},
+			}
+		},
+		func(context.Context, string) error {
+			unloadCount.Add(1)
+			llmLoaded.Store(false)
+			return nil
+		},
+	)
+	llmCtrl.WithPinnedCheck(func(string) bool {
+		return llmPinned.Load()
+	})
+	arbiter := multimodal.NewMemoryArbiter(multimodal.ArbiterConfig{
+		HostTotalMemoryBytes: 24 << 30,
+		SafeBudgetBytes:      14 << 30,
+		PinnedBytes:          1 << 30,
+		LLM:                  llmCtrl,
+	})
+	defer arbiter.Close()
+
+	mfluxAdapter, err := multimodal.NewMFluxAdapter(multimodal.MFluxConfig{
+		BinaryPath:                   stubBin,
+		Arbiter:                      arbiter,
+		RequireVerifiedSecurityFloor: true,
+		RuntimeProbe: func(context.Context, string) (multimodal.MFluxRuntimeProbe, error) {
+			p, _ := probeState.Load().(multimodal.MFluxRuntimeProbe)
+			return p, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewMFluxAdapter: %v", err)
+	}
+	mediaSvc, err := daemon.NewLocalMediaService(daemon.LocalMediaOptions{
+		Arbiter:        arbiter,
+		MFlux:          mfluxAdapter,
+		StateDirectory: t.TempDir(),
+	})
+	if err != nil {
+		t.Fatalf("NewLocalMediaService: %v", err)
+	}
+	defer func() { _ = mediaSvc.Close(context.Background()) }()
+
+	gwStateDir := t.TempDir()
+	gwSvc, _ := newDaemonUnifiedGateway(gwStateDir, nil, nil, "", nil, nil, mediaSvc)
+	if gwSvc == nil {
+		t.Fatal("newDaemonUnifiedGateway returned nil")
+	}
+	defer gwSvc.Close(context.Background())
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("allocate port: %v", err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	_ = ln.Close()
+
+	if _, err := gwSvc.UpdateConfig(context.Background(), unifiedgateway.ConfigPatch{
+		Port: &port,
+		ModelExposure: map[string]bool{
+			multimodal.PresetFlux2Klein4BID: true,
+		},
+	}); err != nil {
+		t.Fatalf("UpdateConfig expose flux2: %v", err)
+	}
+	snap, err := gwSvc.Start()
+	if err != nil {
+		t.Fatalf("gwSvc.Start: %v", err)
+	}
+	apiKey, _ := gwSvc.SecretAPIKey()
+	if apiKey == "" {
+		t.Fatal("SecretAPIKey returned empty key")
+	}
+
+	postImage := func(modelID string) (int, string) {
+		body := `{"model":"` + modelID + `","prompt":"gateway security floor check","response_format":"b64_json"}`
+		req, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, snap.Endpoints.ImagesGenerations, strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+apiKey)
+		req.Header.Set("Content-Type", "application/json")
+		resp, doErr := http.DefaultClient.Do(req)
+		if doErr != nil {
+			t.Fatalf("POST /v1/images/generations: %v", doErr)
+		}
+		raw, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		var errDoc struct {
+			Error struct {
+				Code string `json:"code"`
+			} `json:"error"`
+		}
+		_ = json.Unmarshal(raw, &errDoc)
+		return resp.StatusCode, errDoc.Error.Code
+	}
+
+	getModelsBody := func() (int, string) {
+		modelsReq, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, snap.BaseURL+"/models", nil)
+		modelsReq.Header.Set("Authorization", "Bearer "+apiKey)
+		modelsResp, modelsErr := http.DefaultClient.Do(modelsReq)
+		if modelsErr != nil {
+			t.Fatalf("GET /v1/models: %v", modelsErr)
+		}
+		modelsRaw, _ := io.ReadAll(modelsResp.Body)
+		_ = modelsResp.Body.Close()
+		return modelsResp.StatusCode, string(modelsRaw)
+	}
+
+	// 1. Exposed + Pillow 12.1.1 blocked surfaces state="failed" on GET /v1/models
+	//    and returns HTTP 503 image_security_floor_blocked without evicting the LLM.
+	modelsStatus, modelsBody := getModelsBody()
+	if modelsStatus != http.StatusOK || !strings.Contains(modelsBody, `"id":"flux2-klein-4b"`) || !strings.Contains(modelsBody, `"state":"failed"`) {
+		t.Fatalf("GET /v1/models blocked exposed = %d body=%s", modelsStatus, modelsBody)
+	}
+	statusBlocked, codeBlocked := postImage(multimodal.PresetFlux2Klein4BID)
+	if statusBlocked != http.StatusServiceUnavailable || codeBlocked != multimodal.CodeImageSecurityFloorBlocked {
+		t.Fatalf("exposed Pillow 12.1.1 blocked = (%d, %q), want (503, %s)", statusBlocked, codeBlocked, multimodal.CodeImageSecurityFloorBlocked)
+	}
+
+	// 2. Exposed + Python 3.10.14 blocked returns HTTP 503 image_security_floor_blocked.
+	probeState.Store(multimodal.MFluxRuntimeProbe{
+		MFluxVersion:  "0.25.0",
+		PythonVersion: "3.10.14",
+		PillowVersion: "13.0.0",
+		Source:        "injected",
+	})
+	statusOldPy, codeOldPy := postImage(multimodal.PresetFlux2Klein4BID)
+	if statusOldPy != http.StatusServiceUnavailable || codeOldPy != multimodal.CodeImageSecurityFloorBlocked {
+		t.Fatalf("exposed Python 3.10.14 blocked = (%d, %q), want (503, %s)", statusOldPy, codeOldPy, multimodal.CodeImageSecurityFloorBlocked)
+	}
+
+	// 3. Exposed + unverified probe returns HTTP 503 image_security_floor_blocked.
+	probeState.Store(multimodal.MFluxRuntimeProbe{Source: "unknown"})
+	statusUnver, codeUnver := postImage(multimodal.PresetFlux2Klein4BID)
+	if statusUnver != http.StatusServiceUnavailable || codeUnver != multimodal.CodeImageSecurityFloorBlocked {
+		t.Fatalf("exposed unverified probe = (%d, %q), want (503, %s)", statusUnver, codeUnver, multimodal.CodeImageSecurityFloorBlocked)
+	}
+	if unloadCount.Load() != 0 {
+		t.Fatalf("security floor refusals evicted resident LLM %d times, want 0", unloadCount.Load())
+	}
+
+	// 4. Unexposed + blocked preserves exposure check (404 model_not_exposed).
+	if _, err := gwSvc.UpdateConfig(context.Background(), unifiedgateway.ConfigPatch{
+		ModelExposure: map[string]bool{
+			multimodal.PresetFlux2Klein4BID: false,
+		},
+	}); err != nil {
+		t.Fatalf("UpdateConfig unexpose flux2: %v", err)
+	}
+	statusUnexposed, codeUnexposed := postImage(multimodal.PresetFlux2Klein4BID)
+	if statusUnexposed != http.StatusNotFound || codeUnexposed != "model_not_exposed" {
+		t.Fatalf("unexposed blocked runtime = (%d, %q), want (404, model_not_exposed)", statusUnexposed, codeUnexposed)
+	}
+
+	// 5. Re-expose + compliant runtime (Python 3.12.8, Pillow 13.0.0, mflux 0.25.0)
+	//    restores state="idle" in /v1/models and passes security floor to execution.
+	if _, err := gwSvc.UpdateConfig(context.Background(), unifiedgateway.ConfigPatch{
+		ModelExposure: map[string]bool{
+			multimodal.PresetFlux2Klein4BID: true,
+		},
+	}); err != nil {
+		t.Fatalf("UpdateConfig re-expose flux2: %v", err)
+	}
+	probeState.Store(multimodal.MFluxRuntimeProbe{
+		MFluxVersion:  "0.25.0",
+		PythonVersion: "3.12.8",
+		PillowVersion: "13.0.0",
+		Source:        "injected",
+	})
+	healthyStatus, healthyBody := getModelsBody()
+	if healthyStatus != http.StatusOK || !strings.Contains(healthyBody, `"id":"flux2-klein-4b"`) || !strings.Contains(healthyBody, `"state":"idle"`) {
+		t.Fatalf("GET /v1/models compliant exposed = %d body=%s", healthyStatus, healthyBody)
+	}
+	statusOK, codeOK := postImage(multimodal.PresetFlux2Klein4BID)
+	if statusOK != http.StatusOK || codeOK != "" {
+		t.Fatalf("exposed compliant generation = (%d, %q), want (200, \"\")", statusOK, codeOK)
+	}
+	if unloadCount.Load() != 1 {
+		t.Fatalf("compliant generation should soft-yield resident LLM once, got %d", unloadCount.Load())
+	}
+
+	// 5b. Existing MemoryArbiter 503 budget refusal is preserved when compliant
+	//     runtime cannot fit alongside a pinned resident LLM.
+	llmLoaded.Store(true)
+	llmPinned.Store(true)
+	statusBudget, codeBudget := postImage(multimodal.PresetFlux2Klein4BID)
+	if statusBudget != http.StatusServiceUnavailable || codeBudget != strings.ToLower(localmodels.CodeMemoryArbiterInsufficientHeadroom) {
+		t.Fatalf("exposed compliant pinned-LLM budget refusal = (%d, %q), want (503, %s)",
+			statusBudget, codeBudget, strings.ToLower(localmodels.CodeMemoryArbiterInsufficientHeadroom))
+	}
+
+	// 6. Truly absent preset returns 404 model_not_found.
+	statusMissing, codeMissing := postImage("nonexistent-image-model")
+	if statusMissing != http.StatusNotFound || codeMissing != "model_not_found" {
+		t.Fatalf("absent model = (%d, %q), want (404, model_not_found)", statusMissing, codeMissing)
+	}
+}

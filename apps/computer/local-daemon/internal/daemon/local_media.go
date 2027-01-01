@@ -225,10 +225,11 @@ func NewLocalMediaService(opts LocalMediaOptions) (*LocalMediaService, error) {
 	if mflux == nil {
 		var err error
 		mflux, err = multimodal.NewMFluxAdapter(multimodal.MFluxConfig{
-			BinaryPath:    strings.TrimSpace(os.Getenv("LINGER_LOCAL_MEDIA_MFLUX_BIN")),
-			ExtraPathDirs: extraPathDirs,
-			ModelBaseDir:  modelBaseDir,
-			Arbiter:       arbiter,
+			BinaryPath:                   strings.TrimSpace(os.Getenv("LINGER_LOCAL_MEDIA_MFLUX_BIN")),
+			ExtraPathDirs:                extraPathDirs,
+			ModelBaseDir:                 modelBaseDir,
+			Arbiter:                      arbiter,
+			RequireVerifiedSecurityFloor: true,
 		})
 		if err != nil {
 			return nil, err
@@ -953,6 +954,7 @@ func (s *LocalMediaService) statusPayloadWithManagerStatus(ctx context.Context, 
 		},
 		"video_models": wv.Presets,
 	}
+	applyMFluxSecurityStatusToPayload(payload, mf)
 	if resolvedMgrStatus != nil {
 		payload["management_available"] = true
 		payload["platform_supported"] = resolvedMgrStatus.Platform.Supported
@@ -2114,6 +2116,9 @@ func classifyLocalMediaError(err error) (int, string) {
 	}
 	if arbCode, _, isArb := multimodal.ArbiterErrorCode(err); isArb {
 		return http.StatusServiceUnavailable, arbCode
+	}
+	if status, code, ok := classifyMFluxSecurityError(err); ok {
+		return status, code
 	}
 	switch {
 	case errors.Is(err, multimodal.ErrONNXAirgapBlocked):

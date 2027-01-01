@@ -274,6 +274,53 @@ def _probe_installed_package_version(venv_python: Path, package_name: str, env: 
     return ""
 
 
+def _probe_venv_python_version(venv_python: Path, env: Dict[str, str]) -> str:
+    try:
+        proc = subprocess.run(
+            [
+                str(venv_python),
+                "-c",
+                "import platform; print(platform.python_version())",
+            ],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        if proc.returncode == 0:
+            return (proc.stdout or "").strip()
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return ""
+
+
+def _probe_pillow_version(venv_python: Path, env: Dict[str, str]) -> str:
+    meta_ver = _probe_installed_package_version(venv_python, "pillow", env)
+    if meta_ver:
+        return meta_ver
+    try:
+        proc = subprocess.run(
+            [
+                str(venv_python),
+                "-c",
+                "import PIL; print(getattr(PIL, '__version__', ''))",
+            ],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        if proc.returncode == 0:
+            return (proc.stdout or "").strip()
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return ""
+
+
 def _python_fits_version_bounds(
     python_exe: str,
     min_ver: Optional[Tuple[int, int]],
@@ -627,15 +674,23 @@ def install_engine(
 
         version_target = install_packages[0] if install_packages else pkg_spec
         version = _probe_installed_package_version(venv_python, version_target, env)
+        manifest_doc: Dict[str, Any] = {
+            "engine_id": spec.id,
+            "package_spec": pkg_spec,
+            "version": version,
+            "installer": "uv" if uv_path else "pip",
+            "installed_at": utc_now_iso(),
+        }
+        if spec.id == "mflux" and not package_override:
+            py_ver = _probe_venv_python_version(venv_python, env)
+            pil_ver = _probe_pillow_version(venv_python, env)
+            if py_ver:
+                manifest_doc["python_version"] = py_ver
+            if pil_ver:
+                manifest_doc["pillow_version"] = pil_ver
         atomic_write_json(
             staging_root / ".installed.json",
-            {
-                "engine_id": spec.id,
-                "package_spec": pkg_spec,
-                "version": version,
-                "installer": "uv" if uv_path else "pip",
-                "installed_at": utc_now_iso(),
-            },
+            manifest_doc,
             trusted_root=paths.tools_dir,
         )
 
