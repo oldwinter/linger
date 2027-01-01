@@ -198,6 +198,7 @@ func StartWithOptions(cfgJSON []byte, host HostBridge, opts StartOptions) (*Runt
 	}
 	rt.store = state.NewAppStore(state.Options{
 		ConfigStore:             cfgStore,
+		AttachmentCacheDir:      cacheDir,
 		DataDir:                 dataDir,
 		DeviceName:              strings.TrimSpace(cfg.DeviceName),
 		CacheOpener:             opts.CacheOpener,
@@ -262,9 +263,7 @@ func StartWithOptions(cfgJSON []byte, host HostBridge, opts StartOptions) (*Runt
 			Data:  toRetractedMessageEventDTO(ev),
 		})
 	})
-	rt.store.SetOnEdgeStreamEvent(func(ev state.EdgeStreamEvent) {
-		rt.emitEdgeStreamEvent(ev)
-	})
+	rt.store.SetOnEdgeStreamEvent(rt.emitEdgeStreamEvent)
 
 	if cfg.StartDiscovery && !cfg.DemoMode {
 		rt.store.StartDiscovery(baseCtx)

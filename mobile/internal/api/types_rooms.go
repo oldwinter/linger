@@ -105,11 +105,14 @@ type RoomMemberPage struct {
 
 // MessageAttachment references an immutable Document Version attached to a Message.
 type MessageAttachment struct {
-	DocumentID        string `json:"document_id"`
-	DocumentVersionID string `json:"document_version_id"`
-	Filename          string `json:"filename"`
-	MediaType         string `json:"media_type"`
-	SizeBytes         int64  `json:"size_bytes"`
+	DocumentID        string     `json:"document_id"`
+	DocumentVersionID string     `json:"document_version_id"`
+	Filename          string     `json:"filename"`
+	MediaType         string     `json:"media_type"`
+	SizeBytes         int64      `json:"size_bytes"`
+	SHA256            string     `json:"sha256,omitempty"`
+	Available         bool       `json:"available"`
+	CreatedAt         *time.Time `json:"created_at,omitempty"`
 }
 
 // MessageSegment is one structured text, mention, or inline html_fragment segment of a Message.
