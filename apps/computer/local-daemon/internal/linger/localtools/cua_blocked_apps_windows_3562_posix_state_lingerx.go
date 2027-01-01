@@ -81,6 +81,7 @@ func countPosixSubshellParenDelta(rawSeg string, inCase bool, activeSubshells in
 	if inCase {
 		return 0, 0, false
 	}
+	rawSeg = stripPosixLineContinuationsOutsideSingleQuotes(rawSeg)
 	inQuote := byte(0)
 	cmdSubDepth := 0
 	nonSubParenDepth := 0

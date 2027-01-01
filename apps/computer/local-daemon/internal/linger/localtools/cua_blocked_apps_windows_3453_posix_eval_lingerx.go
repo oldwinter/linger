@@ -253,7 +253,7 @@ func analyzePosixShellCommandStringWithFallback(raw string, depth int, allowTail
 	}
 	var out []*permission.Desktop
 	segs := splitPosixShellSegments(raw)
-	cmdSubSource := stripPosixHereDocBodiesFromRaw(raw, segs)
+	cmdSubSource := stripPosixLineContinuationsOutsideSingleQuotes(stripPosixHereDocBodiesFromRaw(raw, segs))
 	for _, sub := range extractPosixCommandSubstitutions(cmdSubSource) {
 		if subCands, ok := analyzePosixShellCommandStringWithFallback(sub, depth+1, allowTailFallback); ok {
 			out = append(out, subCands...)
@@ -281,6 +281,7 @@ func analyzePosixShellCommandStringWithFallback(raw string, depth int, allowTail
 	var subshellStack []posixSubshellSnapshot
 	homeMutated := false
 	ifsTainted := false
+	shellStdinRedirected := false
 	prevPipedOut := false
 	condDepth := 0
 	caseDepth := 0
@@ -395,7 +396,7 @@ func analyzePosixShellCommandStringWithFallback(raw string, depth int, allowTail
 		}()
 
 		var dedupKey posixSegDedupKey
-		if seenStaticSeg != nil && seg.rawText != "" && len(seg.hereDocs) == 0 && condDepth == 0 && caseDepth == 0 && funcBraceDepth == 0 && subshellDepth == 0 && len(aliases) == 0 && len(activeEnvVars) == 0 {
+		if seenStaticSeg != nil && seg.rawText != "" && len(seg.hereDocs) == 0 && !shellStdinRedirected && condDepth == 0 && caseDepth == 0 && funcBraceDepth == 0 && subshellDepth == 0 && len(aliases) == 0 && len(activeEnvVars) == 0 {
 			var flags uint8
 			if curPrevPipedOut {
 				flags |= 1
@@ -422,7 +423,7 @@ func analyzePosixShellCommandStringWithFallback(raw string, depth int, allowTail
 			}
 		}
 		segMutatedVars := false
-		if segHasDollar || strings.Contains(seg.rawText, "((") {
+		if segHasDollar || strings.Contains(seg.rawText, "((") || strings.Contains(seg.rawText, "(\\\n") || strings.Contains(seg.rawText, "(\\\r\n") {
 			mutVars, mutAll := extractPosixEmbeddedMutations(seg.rawText)
 			if mutAll {
 				segMutatedVars = true
@@ -716,6 +717,9 @@ func analyzePosixShellCommandStringWithFallback(raw string, depth int, allowTail
 			varExpanded = varExpanded || inlineExpanded
 		}
 		if len(argv) == 0 {
+			if (hasHereDoc || len(hereStrings) > 0 || hadInputRedir) && hasPosixExecRedirPrefix(segArgv) {
+				shellStdinRedirected = true
+			}
 			if len(segEnvBindings) > 0 {
 				envCands, _ := inspectPosixRuntimeEnvBindings(segEnvBindings, "", depth, allowTailFallback)
 				out = append(out, envCands...)
@@ -808,10 +812,10 @@ func analyzePosixShellCommandStringWithFallback(raw string, depth int, allowTail
 			return
 		}
 		if isPosixXargsCommand(argv[0]) {
-			out = append(out, analyzePosixXargsSegment(argv, curPrevPipedOut || len(hereStrings) > 0 || hasHereDoc, depth, allowTailFallback)...)
+			out = append(out, analyzePosixXargsSegment(argv, curPrevPipedOut || len(hereStrings) > 0 || hasHereDoc || shellStdinRedirected, depth, allowTailFallback)...)
 			return
 		}
-		if srcCands := analyzePosixSourceOrProcSub(argv, seg.rawText, curPrevPipedOut, hasHereDoc, len(hereStrings) > 0, hadInputRedir); len(srcCands) > 0 {
+		if srcCands := analyzePosixSourceOrProcSub(argv, seg.rawText, curPrevPipedOut, hasHereDoc, len(hereStrings) > 0, hadInputRedir || shellStdinRedirected); len(srcCands) > 0 {
 			out = append(out, srcCands...)
 		}
 		if len(hereStrings) > 0 {
@@ -864,6 +868,11 @@ func analyzePosixShellCommandStringWithFallback(raw string, depth int, allowTail
 					out = append(out, windowsFailClosedBlockedAppDesktop("unresolved POSIX variable or brace expansion in launcher argument"))
 					break
 				}
+			}
+		}
+		if len(argv) == 1 && !exeUnsafe && seenPlainExe != nil {
+			if _, dup := seenPlainExe[argv[0]]; dup {
+				return
 			}
 		}
 		if subCands, handled := analyzeWindowsCommandInvocationWithFallback(argv[0], argv[1:], nil, depth+1, allowTailFallback); handled {

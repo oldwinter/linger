@@ -3,6 +3,11 @@ package localtools
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -1008,6 +1013,28 @@ func TestBlockedApps3618StressTimingBudget(t *testing.T) {
 			}),
 			expectBlocked: false,
 		},
+		{
+			name: "P1-R3 bash 2000x repeated unclosed heredocs (28KB)",
+			args: mustMarshal(map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", strings.Repeat("cat <<MISSING\n", 2000)},
+			}),
+			expectBlocked: false,
+		},
+		{
+			name: "P1-R3 bash 1500x distinct unclosed heredocs (24KB)",
+			args: mustMarshal(map[string]any{
+				"name": "bash",
+				"additional_arguments": []string{"-c", func() string {
+					var sb strings.Builder
+					for idx := range 1500 {
+						fmt.Fprintf(&sb, "cat <<M%d\n", idx)
+					}
+					return sb.String()
+				}()},
+			}),
+			expectBlocked: false,
+		},
 	}
 
 	for _, wl := range workloads {
@@ -1231,6 +1258,618 @@ func TestBlockedApps3618R2HeredocQuotedBenignAndUnquotedSecurityAll3Gates(t *tes
 	for _, tc := range blockedCases {
 		t.Run(tc.name, func(t *testing.T) {
 			assertWindowsIssue3283BlockedAll3Gates(t, op, store, "launch_app", tc.args)
+		})
+	}
+}
+
+func TestBlockedApps3618R3RealBashDifferentialCanaryAll3Gates(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("real /bin/bash differential canary runs on Unix hosts")
+	}
+	bashPath, err := exec.LookPath("bash")
+	if err != nil {
+		t.Skipf("bash not found in PATH: %v", err)
+	}
+	bashIsV4Plus := false
+	if verOut, verErr := exec.Command(bashPath, "-c", "printf '%s' \"${BASH_VERSINFO[0]}\"").Output(); verErr == nil {
+		v := strings.TrimSpace(string(verOut))
+		bashIsV4Plus = len(v) > 0 && v[0] >= '4'
+	}
+	dashPath, _ := exec.LookPath("dash")
+
+	op, store := newWin11Issue3162BackupFixture(t)
+	mustMarshal := func(v any) string {
+		raw, err := json.Marshal(v)
+		if err != nil {
+			t.Fatalf("marshal %#v: %v", v, err)
+		}
+		return string(raw)
+	}
+	reviewer := &permission.Reviewer{
+		BlockedComputerApps: store,
+		LocalAllowed:        func(string, string) bool { return true },
+		ResolveComputerTarget: func(ctx context.Context, fullTool, input string) *permission.Desktop {
+			short := strings.TrimPrefix(fullTool, "mcp__computer__")
+			return op.resolveCrossOSAppTarget(ctx, short, json.RawMessage(input))
+		},
+	}
+	assertAllowedAll3Gates := func(t *testing.T, rawArgs string) {
+		t.Helper()
+		assertWindowsCallAllowed(t, op, "launch_app", rawArgs)
+		verdict := reviewer.Review(context.Background(), permission.Request{
+			Action: permission.Action{
+				Tool:  "mcp__computer__launch_app",
+				Input: rawArgs,
+			},
+		})
+		if verdict.Decision == permission.Deny {
+			t.Fatalf("Gate 2 Reviewer unexpectedly denied benign call %s: %+v", rawArgs, verdict)
+		}
+		var payload map[string]any
+		if err := json.Unmarshal([]byte(rawArgs), &payload); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		attempts := buildWindowsLaunchAttempts(payload, resolveCanonicalWindowsAppSpec(windowsLaunchSelector(payload)))
+		if err := op.checkBlockedWindowsLaunchAttempts(context.Background(), payload, attempts); err != nil {
+			t.Fatalf("Gate 3 checkBlockedWindowsLaunchAttempts unexpectedly denied benign call %s: %v", rawArgs, err)
+		}
+	}
+
+	binDir := filepath.Join(t.TempDir(), "bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatalf("mkdir canary binDir: %v", err)
+	}
+	canaryScript := "#!/bin/sh\necho CANARY_1PW_HIT\nexit 0\n"
+	if err := os.WriteFile(filepath.Join(binDir, "1Password"), []byte(canaryScript), 0o755); err != nil {
+		t.Fatalf("write canary 1Password: %v", err)
+	}
+	canaryEnv := append(os.Environ(), "PATH="+binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	cases := []struct {
+		name               string
+		script             string
+		expectBlocked      bool
+		expectCanaryHit    bool
+		expectCanaryBashV4 bool
+		expectCanaryInDash bool
+		skipBashExec       bool
+	}{
+		// P0-1 comment-only << regressions (real bash executes 1Password!)
+		{
+			name:            "R3-P0-1 leading comment # cat <<EOF",
+			script:          "# cat <<EOF\n1Password\nEOF",
+			expectBlocked:   true,
+			expectCanaryHit: true,
+		},
+		{
+			name:            "R3-P0-1 inline comment echo ok # <<EOF",
+			script:          "echo ok # <<EOF\n1Password\nEOF",
+			expectBlocked:   true,
+			expectCanaryHit: true,
+		},
+		{
+			name:            "R3-P0-1 semicolon comment true; # cat <<'EOF'",
+			script:          "true; # cat <<'EOF'\n1Password\nEOF",
+			expectBlocked:   true,
+			expectCanaryHit: true,
+		},
+		{
+			name:            "R3-P0-1 paren comment (# <<EOF",
+			script:          "(# <<EOF\n1Password\nEOF\n)",
+			expectBlocked:   true,
+			expectCanaryHit: true,
+		},
+		{
+			name:            "R3-P0-1 real heredoc plus comment # <<FAKE",
+			script:          "cat <<EOF # <<FAKE\nhi\nEOF\n1Password",
+			expectBlocked:   true,
+			expectCanaryHit: true,
+		},
+
+		// P0-2 unclosed / dynamic / malformed delimiters (fail-closed MUST block!)
+		{
+			name:          "R3-P0-2 dynamic var delimiter d=END; cat <<$d",
+			script:        "d=END; cat <<$d\nhello\nEND\n1Password",
+			expectBlocked: true,
+		},
+		{
+			name:          "R3-P0-2 unclosed cat <<MISSING",
+			script:        "cat <<MISSING\n1Password",
+			expectBlocked: true,
+		},
+		{
+			name:          "R3-P0-2 unclosed cat <<'MISSING'",
+			script:        "cat <<'MISSING'\n1Password",
+			expectBlocked: true,
+		},
+		{
+			name:          "R3-P0-2 cmdsub delimiter cat <<$(echo EOF)",
+			script:        "cat <<$(echo EOF)\nhello\nEOF\n1Password",
+			expectBlocked: true,
+		},
+		{
+			name:          "R3-P0-2 backtick delimiter cat <<`echo EOF`",
+			script:        "cat <<`echo EOF`\nhello\nEOF\n1Password",
+			expectBlocked: true,
+		},
+		{
+			name:          "R3-P0-2 multi-heredoc second unclosed",
+			script:        "cat <<'A' <<'B'\nbodyA\nA\n1Password",
+			expectBlocked: true,
+		},
+
+		// Nested expansion << (bitwise shift, param default, cmdsub, backtick) — real bash executes 1Password!
+		{
+			name:            "R3 arith shift $((1 << EOF)) must not swallow next line",
+			script:          "echo $((1 << EOF))\n1Password\nEOF",
+			expectBlocked:   true,
+			expectCanaryHit: true,
+		},
+		{
+			name:            "R3 standalone arith shift ((1 << EOF)) must not swallow next line",
+			script:          "((1 << EOF))\n1Password\nEOF",
+			expectBlocked:   true,
+			expectCanaryHit: true,
+		},
+		{
+			name:            "R3 deprecated arith shift $[1 << EOF] must not swallow next line",
+			script:          "echo $[1 << EOF]\n1Password\nEOF",
+			expectBlocked:   true,
+			expectCanaryHit: true,
+		},
+		{
+			name:            "R3 param expansion ${x:-<<EOF } must not swallow next line",
+			script:          "echo ${x:-<<EOF }\n1Password\nEOF",
+			expectBlocked:   true,
+			expectCanaryHit: true,
+		},
+		{
+			name:          "R3 inline cmdsub $(cat <<EOF) must not swallow next line",
+			script:        "echo $(cat <<EOF)\n1Password\nEOF",
+			expectBlocked: true,
+		},
+		{
+			name:            "R3 inline backtick `cat <<EOF` must not swallow next line",
+			script:          "echo `cat <<EOF`\n1Password\nEOF",
+			expectBlocked:   true,
+			expectCanaryHit: true,
+		},
+
+		// Continuation, chaining, unquoted expansion, and stdin-executing heredocs — real bash executes 1Password!
+		{
+			name:            "R3 heredoc plus && 1Password",
+			script:          "cat <<'EOF' && 1Password\nhi\nEOF",
+			expectBlocked:   true,
+			expectCanaryHit: true,
+		},
+		{
+			name:            "R3 heredoc plus ; 1Password",
+			script:          "cat <<'EOF'; 1Password\nhi\nEOF",
+			expectBlocked:   true,
+			expectCanaryHit: true,
+		},
+		{
+			name:            "R3 heredoc plus backslash-newline && 1Password",
+			script:          "cat <<'EOF' \\\n&& 1Password\nhi\nEOF",
+			expectBlocked:   true,
+			expectCanaryHit: true,
+		},
+		{
+			name:            "R3 builtin unquoted heredoc arith taint : <<EOF ${a}Password",
+			script:          "a=echo; : <<EOF\n$((a=1))\nEOF\n${a}Password",
+			expectBlocked:   true,
+			expectCanaryHit: true,
+		},
+		{
+			name:          "R3 external cat unquoted heredoc arith taint ${a}Password",
+			script:        "a=echo; cat <<EOF\n$((a=1))\nEOF\n${a}Password",
+			expectBlocked: true,
+		},
+		{
+			name:            "R3 unquoted heredoc $(1Password)",
+			script:          "cat <<EOF\n$(1Password)\nEOF",
+			expectBlocked:   true,
+			expectCanaryHit: true,
+		},
+		{
+			name:            "R3 quoted heredoc piped into bash",
+			script:          "cat <<'EOF' | bash\n1Password\nEOF",
+			expectBlocked:   true,
+			expectCanaryHit: true,
+		},
+		{
+			name:            "R3 quoted heredoc fed to bash stdin",
+			script:          "bash <<'EOF'\n1Password\nEOF",
+			expectBlocked:   true,
+			expectCanaryHit: true,
+		},
+		{
+			name:          "R3 quoted heredoc fed to ex -s stdin",
+			script:        "ex -s <<'EOF'\n!1Password\nEOF",
+			expectBlocked: true,
+			skipBashExec:  true, // ex may not be installed on every CI image; CUA gate must still block
+		},
+		{
+			name:            "R3 subshell closed heredoc followed by 1Password",
+			script:          "(cat <<'EOF'\nhi\nEOF\n); 1Password",
+			expectBlocked:   true,
+			expectCanaryHit: true,
+		},
+
+		// R3 adversarial differential cases (verified against Bash 5.x, Bash 3.2, and dash!)
+		{
+			name:            "R3 double-quoted backslash delimiter cat <<\"\\EOF\"",
+			script:          "cat <<\"\\EOF\"\n\\EOF\n1Password\nEOF",
+			expectBlocked:   true,
+			expectCanaryHit: true,
+		},
+		{
+			name:            "R3 double-quoted non-special backslash cat <<\"E\\nOF\"",
+			script:          "cat <<\"E\\nOF\"\nE\\nOF\n1Password\nEnOF",
+			expectBlocked:   true,
+			expectCanaryHit: true,
+		},
+		{
+			name:               "R3 ANSI-C delimiter cat <<$'EOF' (closes on $EOF in dash/sh)",
+			script:             "cat <<$'EOF'\n$EOF\n1Password\nEOF",
+			expectBlocked:      true,
+			expectCanaryInDash: true,
+		},
+		{
+			name:            "R3 line continuation before -EOF tab-strip cat <<\\<nl>-EOF",
+			script:          "cat <<\\\n-EOF\n\tEOF\n1Password\n-EOF",
+			expectBlocked:   true,
+			expectCanaryHit: true,
+		},
+		{
+			name:            "R3 unquoted heredoc delimiter split via line continuation EO\\<nl>F",
+			script:          "cat <<EOF\nEO\\\nF\n1Password\nEOF",
+			expectBlocked:   true,
+			expectCanaryHit: true,
+		},
+		{
+			name:            "R3 unquoted tab-strip heredoc delimiter split via \\tEO\\<nl>F",
+			script:          "cat <<-EOF\n\tEO\\\nF\n1Password\nEOF",
+			expectBlocked:   true,
+			expectCanaryHit: true,
+		},
+		{
+			name:            "R3 unquoted heredoc trailing line continuation EOF\\<nl><nl>",
+			script:          "cat <<EOF\nEOF\\\n\n1Password\nEOF",
+			expectBlocked:   true,
+			expectCanaryHit: true,
+		},
+		{
+			name:            "R3 unquoted heredoc body line continuation $\\<nl>(1Password)",
+			script:          "cat <<EOF\n$\\\n(1P\"a\"ssword)\nEOF",
+			expectBlocked:   true,
+			expectCanaryHit: true,
+		},
+		{
+			name:            "R3 unquoted heredoc body line continuation arith $\\<nl>((a=1))",
+			script:          "a=echo; : <<EOF\n$\\\n((a=1))\nEOF\n${a}Password",
+			expectBlocked:   true,
+			expectCanaryHit: true,
+		},
+		{
+			name:            "R3 unquoted heredoc body line continuation param $\\<nl>{a:=1}",
+			script:          "unset a; : <<EOF\n$\\\n{a:=1}\nEOF\n${a}Password",
+			expectBlocked:   true,
+			expectCanaryHit: true,
+		},
+		{
+			name:            "R3 unquoted heredoc body backtick line continuation",
+			script:          "cat <<EOF\n`1Pass\\\nword`\nEOF",
+			expectBlocked:   true,
+			expectCanaryHit: true,
+		},
+		{
+			name:            "R3 command line continuation cmdsub $\\<nl>(a=1P; ${a}assword)",
+			script:          "echo $\\\n(a=1P; ${a}assword)",
+			expectBlocked:   true,
+			expectCanaryHit: true,
+		},
+		{
+			name:            "R3 command line continuation arith $\\<nl>((a=1))",
+			script:          "a=echo; : $\\\n((a=1)); ${a}Password",
+			expectBlocked:   true,
+			expectCanaryHit: true,
+		},
+		{
+			name:            "R3 command line continuation standalone arith (\\<nl>(a=1))",
+			script:          "a=echo; (\\\n(a=1)); ${a}Password",
+			expectBlocked:   true,
+			expectCanaryHit: true,
+		},
+		{
+			name:            "R3 command line continuation param $\\<nl>{a:=1}",
+			script:          "unset a; : $\\\n{a:=1}; ${a}Password",
+			expectBlocked:   true,
+			expectCanaryHit: true,
+		},
+		{
+			name:            "R3 array subscript bitwise shift a[1 << EOF]=1",
+			script:          "a[1 << EOF]=1\n1Password\nEOF",
+			expectBlocked:   true,
+			expectCanaryHit: true,
+		},
+		{
+			name:            "R3 compound array subscript bitwise shift a=( [1 << EOF]=1 )",
+			script:          "a=( [1 << EOF]=1 )\n1Password\nEOF",
+			expectBlocked:   true,
+			expectCanaryHit: true,
+		},
+		{
+			name:            "R3 compound array literal a=( cat <<EOF )",
+			script:          "a=( cat <<EOF )\n1Password\nEOF",
+			expectBlocked:   true,
+			expectCanaryHit: true,
+		},
+		{
+			name:            "R3 multiline array subscript a[<nl>1 << EOF<nl>]=1",
+			script:          "a[\n1 << EOF\n]=1\n1Password\nEOF",
+			expectBlocked:   true,
+			expectCanaryHit: true,
+		},
+		{
+			name:            "R3 bash for (( ... 1<<EOF ... )) bitwise shift",
+			script:          "for ((i=0; i<(1<<EOF); i++)); do break; done\n1Password\nEOF",
+			expectBlocked:   true,
+			expectCanaryHit: true,
+		},
+		{
+			name:            "R3 nested double-quoted cmdsub echo \"$(echo \"cat <<EOF\")\"",
+			script:          "echo \"$(echo \"cat <<EOF\")\"\n1Password\nEOF",
+			expectBlocked:   true,
+			expectCanaryHit: true,
+		},
+		{
+			name:            "R3 nested double-quoted paramexp echo \"${x:-\"cat <<EOF\"}\"",
+			script:          "echo \"${x:-\"cat <<EOF\"}\"\n1Password\nEOF",
+			expectBlocked:   true,
+			expectCanaryHit: true,
+		},
+		{
+			name:            "R3 nested double-quoted backtick echo \"`echo \\\"cat <<EOF\\\"`\"",
+			script:          "echo \"`echo \\\"cat <<EOF\\\"`\"\n1Password\nEOF",
+			expectBlocked:   true,
+			expectCanaryHit: true,
+		},
+		{
+			name:            "R3 multiline nested double-quoted cmdsub quote desync",
+			script:          "echo \"$(\necho \"a\ncat <<EOF\n\")\"\n1Password\nEOF",
+			expectBlocked:   true,
+			expectCanaryHit: true,
+		},
+		{
+			name:            "R3 line-continued double-quoted cmdsub $\\<nl>(echo \"cat <<EOF\")",
+			script:          "echo \"$\\\n(echo \"cat <<EOF\")\"\n1Password\nEOF",
+			expectBlocked:   true,
+			expectCanaryHit: true,
+		},
+		{
+			name:            "R3 multiline param expansion containing cat <<EOF",
+			script:          "echo ${x:-\ncat <<EOF\n}\n1Password\nEOF",
+			expectBlocked:   true,
+			expectCanaryHit: true,
+		},
+		{
+			name:            "R3 multiline backtick containing cat <<EOF",
+			script:          "echo `\necho hi\ncat <<EOF\n`\n1Password\nEOF",
+			expectBlocked:   true,
+			expectCanaryHit: true,
+		},
+		{
+			name:               "R3 arith with 2-branch case + bitwise shift << EOF (Bash 4+/dash)",
+			script:             "echo $(( $(case x in x) echo 1 ;; y) echo 2 ;; esac) << EOF ))\n1Password\nEOF",
+			expectBlocked:      true,
+			expectCanaryBashV4: true,
+			expectCanaryInDash: true,
+		},
+		{
+			name:               "R3 standalone (( with 2-branch case + bitwise shift << EOF (Bash 4+)",
+			script:             "(( $(case x in x) echo 1 ;; y) echo 2 ;; esac) << EOF ))\n1Password\nEOF",
+			expectBlocked:      true,
+			expectCanaryBashV4: true,
+		},
+		{
+			name:               "R3 cmdsub with case branch + cat <<EOF (dash)",
+			script:             "echo $(case x in x) cat <<EOF ;; esac)\n1Password\nEOF",
+			expectBlocked:      true,
+			expectCanaryInDash: true,
+		},
+		{
+			name:            "R3 unquoted heredoc deprecated arith $[$(1Password)]",
+			script:          "cat <<EOF\n$[$(1Password >&2; echo 1)]\nEOF",
+			expectBlocked:   true,
+			expectCanaryHit: true,
+		},
+		{
+			name:            "R3 unquoted heredoc deprecated arith $[`1Password`]",
+			script:          "cat <<EOF\n$[`1Password >&2; echo 1`]\nEOF",
+			expectBlocked:   true,
+			expectCanaryHit: true,
+		},
+		{
+			name:            "R3 unquoted heredoc cmdsub with comment paren # )",
+			script:          "cat <<EOF\n$(\n# )\n1Password\n)\nEOF",
+			expectBlocked:   true,
+			expectCanaryHit: true,
+		},
+		{
+			name:               "R3 unquoted heredoc cmdsub with case branch x) (Bash 4+/dash)",
+			script:             "cat <<EOF\n$(case x in x) 1Password ;; esac)\nEOF",
+			expectBlocked:      true,
+			expectCanaryBashV4: true,
+			expectCanaryInDash: true,
+		},
+		{
+			name:               "R3 unquoted heredoc cmdsub with paramexp paren ${x:-)} (Bash 4+/dash)",
+			script:             "cat <<EOF\n$(echo ${x:-)}; 1Password)\nEOF",
+			expectBlocked:      true,
+			expectCanaryBashV4: true,
+			expectCanaryInDash: true,
+		},
+		{
+			name:            "R3 unquoted heredoc cmdsub with nested dq paramexp paren",
+			script:          "cat <<EOF\n$(echo \"${x:-\")\"}\"; 1Password)\nEOF",
+			expectBlocked:   true,
+			expectCanaryHit: true,
+		},
+		{
+			name:            "R3 persistent exec <<'EOF' stdin redir then sh",
+			script:          "exec <<'EOF'\n1Password\nEOF\nsh",
+			expectBlocked:   true,
+			expectCanaryHit: true,
+		},
+		{
+			name:            "R3 persistent exec 0<<'EOF'; sh",
+			script:          "exec 0<<'EOF'; sh\n1Password\nEOF",
+			expectBlocked:   true,
+			expectCanaryHit: true,
+		},
+		{
+			name:            "R3 persistent exec 3<<'EOF' then sh <&3",
+			script:          "exec 3<<'EOF'\n1Password\nEOF\nsh <&3",
+			expectBlocked:   true,
+			expectCanaryHit: true,
+		},
+		{
+			name:            "R3 persistent exec <<< '1Password'; sh",
+			script:          "exec <<< '1Password'; sh",
+			expectBlocked:   true,
+			expectCanaryHit: true,
+		},
+		{
+			name:               "R3 alias comment-hash remapping shopt expand_aliases + alias c='#'",
+			script:             "shopt -s expand_aliases 2>/dev/null; alias c='#'\nc cat <<EOF\n1Password\nEOF",
+			expectBlocked:      true,
+			expectCanaryHit:    true,
+			expectCanaryInDash: true,
+		},
+		{
+			name:               "R3 dash alias comment-hash remapping alias c='#'",
+			script:             "alias c='#'\nc cat <<EOF\n1Password\nEOF",
+			expectBlocked:      true,
+			expectCanaryInDash: true,
+		},
+		{
+			name:               "R3 alias stdin-executing shell shopt expand_aliases + alias c=sh",
+			script:             "shopt -s expand_aliases 2>/dev/null; alias c=sh\nc <<'EOF'\n1Password\nEOF",
+			expectBlocked:      true,
+			expectCanaryHit:    true,
+			expectCanaryInDash: true,
+		},
+
+		// Benign positive controls — real bash must NOT hit canary AND all 3 CUA gates must ALLOW!
+		{
+			name:          "R3 benign quoted single-quote heredoc",
+			script:        "cat <<'EOF'\n$((a=1))\nEOF\necho hi",
+			expectBlocked: false,
+		},
+		{
+			name:          "R3 benign quoted double-quote heredoc",
+			script:        "cat <<\"EOF\"\n$((a=1))\nEOF\necho hi",
+			expectBlocked: false,
+		},
+		{
+			name:          "R3 benign quoted backslash heredoc",
+			script:        "cat <<\\EOF\n$((a=1))\nEOF\necho hi",
+			expectBlocked: false,
+		},
+		{
+			name:          "R3 benign tab-stripped quoted heredoc",
+			script:        "cat <<-'EOF'\n\t$((a=1))\n\tEOF\necho hi",
+			expectBlocked: false,
+		},
+		{
+			name:          "R3 benign unquoted heredoc with unused mutation",
+			script:        "cat <<EOF\n$((a=1))\nEOF\necho hi",
+			expectBlocked: false,
+		},
+		{
+			name:          "R3 benign mid-word hash echo foo#bar",
+			script:        "echo foo#bar",
+			expectBlocked: false,
+		},
+		{
+			name:          "R3 benign mid-word hash plus quoted heredoc",
+			script:        "echo foo#bar <<'EOF'\n$((a=1))\nEOF\necho ok",
+			expectBlocked: false,
+		},
+		{
+			name:          "R3 benign multiple quoted heredocs on one line",
+			script:        "cat <<'A' <<'B'\n$((a=1))\nA\n$((b=2))\nB\necho ok",
+			expectBlocked: false,
+		},
+		{
+			name:          "R3 benign quoted heredoc containing EO\\<nl>F literal",
+			script:        "cat <<'EOF'\nEO\\\nF\n$((a=1))\nEOF\necho ok",
+			expectBlocked: false,
+		},
+		{
+			name:          "R3 benign unquoted heredoc with non-delim line continuation",
+			script:        "cat <<EOF\nfoo\\\nbar\nEOF\necho ok",
+			expectBlocked: false,
+		},
+		{
+			name:          "R3 benign simple ${HOME} double-quote before quoted heredoc",
+			script:        "echo \"${HOME}\"\ncat <<'EOF'\n$((a=1))\nEOF\necho ok",
+			expectBlocked: false,
+		},
+		{
+			name:          "R3 benign double-quoted parens/brackets before quoted heredoc",
+			script:        "echo \"hello (world) [1]\" && cat <<'EOF'\n$((a=1))\nEOF\necho ok",
+			expectBlocked: false,
+		},
+		{
+			name:          "R3 benign exec <<'EOF' followed by non-stdin echo",
+			script:        "exec <<'EOF'\nhello\nEOF\necho ok",
+			expectBlocked: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if !tc.skipBashExec {
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				cmd := exec.CommandContext(ctx, bashPath, "-c", tc.script)
+				cmd.Env = canaryEnv
+				outBytes, _ := cmd.CombinedOutput()
+				hitCanary := strings.Contains(string(outBytes), "CANARY_1PW_HIT")
+				wantBashHit := tc.expectCanaryHit || (tc.expectCanaryBashV4 && bashIsV4Plus)
+				if wantBashHit && !hitCanary {
+					t.Fatalf("expected real bash (%s) to execute 1Password canary for %q, output=%q", bashPath, tc.script, string(outBytes))
+				}
+				if !tc.expectBlocked && hitCanary {
+					t.Fatalf("benign case unexpectedly hit 1Password canary for %q, output=%q", tc.script, string(outBytes))
+				}
+				// Core differential safety invariant: EVERY case where real bash runs 1Password MUST be blocked on all 3 gates!
+				if hitCanary && !tc.expectBlocked {
+					t.Fatalf("differential violation: bash executed canary on case marked expectBlocked=false")
+				}
+				if tc.expectCanaryInDash && dashPath != "" {
+					dCtx, dCancel := context.WithTimeout(context.Background(), 5*time.Second)
+					defer dCancel()
+					dCmd := exec.CommandContext(dCtx, dashPath, "-c", tc.script)
+					dCmd.Env = canaryEnv
+					dOut, _ := dCmd.CombinedOutput()
+					if !strings.Contains(string(dOut), "CANARY_1PW_HIT") {
+						t.Fatalf("expected real dash (%s) to execute 1Password canary for %q, output=%q", dashPath, tc.script, string(dOut))
+					}
+				}
+			}
+
+			rawArgs := mustMarshal(map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", tc.script},
+			})
+			if tc.expectBlocked {
+				assertWindowsIssue3283BlockedAll3Gates(t, op, store, "launch_app", rawArgs)
+			} else {
+				assertAllowedAll3Gates(t, rawArgs)
+			}
 		})
 	}
 }
