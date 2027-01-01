@@ -14,7 +14,11 @@ import { RichMessage, useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 import { formatSafeUiError } from "@/lib/safe-error-detail";
 
-import { webSearchKeySite, webSearchQueryKey } from "./web-search-backends";
+import {
+  sanitizeWebSearchKeyUrl,
+  webSearchKeySite,
+  webSearchQueryKey,
+} from "./web-search-backends";
 import { webSearchMessages as m } from "./web-search.messages";
 
 export interface WebSearchKeyTarget {
@@ -86,9 +90,14 @@ export function WebSearchKeyForm({
     }
   }
 
-  const label = t(m.apiKey, { backend: backend.name });
-  const error = submitError ? describeKeyError(submitError, backend, t) : null;
-  const hasHint = Boolean(backend.key_url);
+  const backendName = typeof backend.name === "string" ? backend.name : "";
+  const safeKeyUrl = sanitizeWebSearchKeyUrl(backend.key_url);
+  const keySite = safeKeyUrl ? webSearchKeySite(safeKeyUrl) : "";
+  const label = t(m.apiKey, { backend: backendName });
+  const error = submitError
+    ? describeKeyError(submitError, { keySite, name: backendName }, t)
+    : null;
+  const hasHint = Boolean(safeKeyUrl && keySite);
   const hintId = `${inputId}-hint`;
   const errorId = `${inputId}-error`;
   const describedBy =
@@ -142,7 +151,7 @@ export function WebSearchKeyForm({
           {error}
         </p>
       ) : null}
-      {backend.key_url ? (
+      {safeKeyUrl && keySite ? (
         <p className="text-xs text-app-muted" id={hintId}>
           <RichMessage
             message={m.getKeyAt}
@@ -150,7 +159,7 @@ export function WebSearchKeyForm({
               link: (site) => (
                 <a
                   className="text-app-link hover:underline"
-                  href={backend.key_url}
+                  href={safeKeyUrl}
                   rel="noopener noreferrer"
                   target="_blank"
                 >
@@ -158,7 +167,7 @@ export function WebSearchKeyForm({
                 </a>
               ),
             }}
-            values={{ site: webSearchKeySite(backend.key_url) }}
+            values={{ site: keySite }}
           />
         </p>
       ) : null}
@@ -168,15 +177,15 @@ export function WebSearchKeyForm({
 
 function describeKeyError(
   error: Error,
-  backend: WebSearchKeyTarget,
+  backend: { keySite: string; name: string },
   t: Translate,
 ): string {
   if (error instanceof TeamHubError) {
     if (error.code === "WEB_SEARCH_KEY_REJECTED")
-      return backend.key_url
+      return backend.keySite
         ? t(m.keyRejectedAt, {
             backend: backend.name,
-            site: webSearchKeySite(backend.key_url),
+            site: backend.keySite,
           })
         : t(m.keyRejected, { backend: backend.name });
     return teamHubErrorText(error, t);
