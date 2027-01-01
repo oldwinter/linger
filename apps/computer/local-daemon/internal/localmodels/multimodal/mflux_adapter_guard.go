@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"hash/crc32"
@@ -20,6 +21,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -636,4 +638,211 @@ func isCompleteValidWebP(data []byte) bool {
 	default:
 		return false
 	}
+}
+
+const (
+	maxHFShardIndexBytes         = 1 << 20
+	maxSafetensorsPerComponent   = 4
+	maxSafetensorsInspectEntries = 16
+)
+
+func readSafetensorsQuantFromRoot(root *os.Root, rel string) (tier string, unsupported bool) {
+	f, err := root.Open(filepath.FromSlash(rel))
+	if err != nil {
+		return "", false
+	}
+	defer func() { _ = f.Close() }()
+
+	var lenBuf [8]byte
+	if _, err := io.ReadFull(f, lenBuf[:]); err != nil {
+		return "", false
+	}
+	hdrLen := binary.LittleEndian.Uint64(lenBuf[:])
+	if hdrLen == 0 || hdrLen > maxSafetensorsHeaderBytes {
+		return "", false
+	}
+	hdrBytes := make([]byte, hdrLen)
+	if _, err := io.ReadFull(f, hdrBytes); err != nil {
+		return "", false
+	}
+	var parsed struct {
+		Metadata map[string]any `json:"__metadata__"`
+	}
+	if json.Unmarshal(hdrBytes, &parsed) != nil || parsed.Metadata == nil {
+		return "", false
+	}
+	rawVal, hasQuant := parsed.Metadata["quantization_level"]
+	if hasQuant && rawVal != nil {
+		var strVal string
+		switch v := rawVal.(type) {
+		case string:
+			strVal = strings.TrimSpace(v)
+		case float64:
+			strVal = strconv.FormatInt(int64(v), 10)
+		default:
+			strVal = strings.TrimSpace(fmt.Sprint(v))
+		}
+		if strVal != "" {
+			return classifySafetensorsQuantLevel(strVal)
+		}
+	}
+	// An mflux-saved checkpoint with mflux_version metadata and null/empty
+	// quantization_level explicitly denotes unquantized bf16 weights.
+	if rawVer, hasVer := parsed.Metadata["mflux_version"]; hasVer && rawVer != nil {
+		if strings.TrimSpace(fmt.Sprint(rawVer)) != "" {
+			return MFluxQuantTierBF16, false
+		}
+	}
+	return "", false
+}
+
+func readIndexedShardsFromRoot(root *os.Root, dirRel, indexName string) ([]string, bool) {
+	rel := indexName
+	if dirRel != "" {
+		rel = dirRel + "/" + indexName
+	}
+	f, err := root.Open(filepath.FromSlash(rel))
+	if err != nil {
+		return nil, false
+	}
+	raw, rerr := io.ReadAll(io.LimitReader(f, maxHFShardIndexBytes+1))
+	_ = f.Close()
+	if rerr != nil || len(raw) == 0 || len(raw) > maxHFShardIndexBytes {
+		return nil, false
+	}
+	var idxDoc struct {
+		WeightMap map[string]any `json:"weight_map"`
+	}
+	if json.Unmarshal(raw, &idxDoc) != nil || len(idxDoc.WeightMap) == 0 {
+		return nil, false
+	}
+	shards := make([]string, 0, len(idxDoc.WeightMap))
+	seen := make(map[string]struct{}, 8)
+	for _, rawName := range idxDoc.WeightMap {
+		name, ok := rawName.(string)
+		if !ok || name == "" || strings.ContainsAny(name, "/\\\x00") || name == "." || name == ".." {
+			return nil, false
+		}
+		if _, dup := seen[name]; dup {
+			continue
+		}
+		seen[name] = struct{}{}
+		shards = append(shards, name)
+	}
+	slices.Sort(shards)
+	return shards, true
+}
+
+func collectSafetensorsCandidates(root *os.Root, prefix string) []string {
+	seen := make(map[string]struct{}, maxSafetensorsInspectEntries)
+	out := make([]string, 0, maxSafetensorsInspectEntries)
+	addRel := func(rel string) bool {
+		if len(out) >= maxSafetensorsInspectEntries {
+			return false
+		}
+		clean := strings.TrimPrefix(strings.TrimSpace(rel), "./")
+		if prefix != "" {
+			clean = prefix + "/" + clean
+		}
+		if !isSafeRelModelPath(clean) {
+			return false
+		}
+		if _, dup := seen[clean]; dup {
+			return false
+		}
+		seen[clean] = struct{}{}
+		out = append(out, clean)
+		return true
+	}
+
+	scanComponent := func(sub string) {
+		added := 0
+		dirRel := sub
+		if prefix != "" {
+			if dirRel == "" {
+				dirRel = prefix
+			} else {
+				dirRel = prefix + "/" + dirRel
+			}
+		}
+		openTarget := "."
+		if dirRel != "" {
+			openTarget = filepath.FromSlash(dirRel)
+		}
+		d, err := root.Open(openTarget)
+		if err != nil {
+			return
+		}
+		entries, err := d.ReadDir(128)
+		_ = d.Close()
+		if err != nil {
+			return
+		}
+		var indexFiles []string
+		var stFiles []string
+		for _, entry := range entries {
+			if entry.IsDir() {
+				continue
+			}
+			name := entry.Name()
+			lower := strings.ToLower(name)
+			if strings.HasSuffix(lower, ".safetensors.index.json") {
+				indexFiles = append(indexFiles, name)
+			} else if strings.HasSuffix(lower, ".safetensors") {
+				stFiles = append(stFiles, name)
+			}
+		}
+		slices.Sort(indexFiles)
+		slices.Sort(stFiles)
+		joinSub := func(name string) string {
+			if sub == "" {
+				return name
+			}
+			return sub + "/" + name
+		}
+		for _, idxName := range indexFiles {
+			if shards, ok := readIndexedShardsFromRoot(root, dirRel, idxName); ok {
+				for _, shard := range shards {
+					if added >= maxSafetensorsPerComponent {
+						return
+					}
+					if strings.HasSuffix(strings.ToLower(shard), ".safetensors") && addRel(joinSub(shard)) {
+						added++
+					}
+				}
+			}
+		}
+		for _, name := range stFiles {
+			if added >= maxSafetensorsPerComponent {
+				return
+			}
+			if addRel(joinSub(name)) {
+				added++
+			}
+		}
+	}
+
+	for _, sub := range []string{"vae", "transformer", "text_encoder", ""} {
+		scanComponent(sub)
+	}
+	return out
+}
+
+func inspectSafetensorsQuantInRoot(root *os.Root, prefix string) (tier string, unsupported bool) {
+	candidates := collectSafetensorsCandidates(root, prefix)
+	detected := ""
+	for _, rel := range candidates {
+		t, bad := readSafetensorsQuantFromRoot(root, rel)
+		if bad {
+			return "", true
+		}
+		if t == "" {
+			continue
+		}
+		if detected != "" && detected != t {
+			return "", true
+		}
+		detected = t
+	}
+	return detected, false
 }

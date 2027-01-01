@@ -847,3 +847,146 @@ func minimalValidTestPNG(t *testing.T) []byte {
 	}
 	return buf.Bytes()
 }
+
+// TestUnifiedGatewayImageSecurityFloorBlockedReturns503PreservesExposure
+// reproduces R1 Finding 7 (P2) through the real Unified Gateway HTTP handler.
+func TestUnifiedGatewayImageSecurityFloorBlockedReturns503PreservesExposure(t *testing.T) {
+	stubBin := filepath.Join(t.TempDir(), multimodal.MFluxFlux2CLI)
+	if err := os.WriteFile(stubBin, []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
+		t.Fatalf("write stub binary: %v", err)
+	}
+	emptyHF := t.TempDir()
+	emptyModels := t.TempDir()
+
+	var pillowVer atomic.Value
+	pillowVer.Store("12.1.0")
+
+	mfluxAdapter, err := multimodal.NewMFluxAdapter(multimodal.MFluxConfig{
+		BinaryPath:   stubBin,
+		ModelBaseDir: emptyModels,
+		Env:          []string{"HF_HUB_CACHE=" + emptyHF},
+		RuntimeProbe: func(context.Context, string) (multimodal.MFluxRuntimeProbe, error) {
+			pv, _ := pillowVer.Load().(string)
+			return multimodal.MFluxRuntimeProbe{
+				MFluxVersion:  "0.25.0",
+				PythonVersion: "3.12.8",
+				PillowVersion: pv,
+				Source:        "injected",
+			}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewMFluxAdapter: %v", err)
+	}
+	mediaSvc, err := daemon.NewLocalMediaService(daemon.LocalMediaOptions{
+		MFlux:          mfluxAdapter,
+		StateDirectory: t.TempDir(),
+	})
+	if err != nil {
+		t.Fatalf("NewLocalMediaService: %v", err)
+	}
+	defer func() { _ = mediaSvc.Close(context.Background()) }()
+
+	gwStateDir := t.TempDir()
+	gwSvc, _ := newDaemonUnifiedGateway(gwStateDir, nil, nil, "", nil, nil, mediaSvc)
+	if gwSvc == nil {
+		t.Fatal("newDaemonUnifiedGateway returned nil")
+	}
+	defer gwSvc.Close(context.Background())
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("allocate port: %v", err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	_ = ln.Close()
+
+	if _, err := gwSvc.UpdateConfig(context.Background(), unifiedgateway.ConfigPatch{
+		Port: &port,
+		ModelExposure: map[string]bool{
+			multimodal.PresetFlux2Klein4BID: true,
+		},
+	}); err != nil {
+		t.Fatalf("UpdateConfig expose flux2: %v", err)
+	}
+	snap, err := gwSvc.Start()
+	if err != nil {
+		t.Fatalf("gwSvc.Start: %v", err)
+	}
+	apiKey, _ := gwSvc.SecretAPIKey()
+	if apiKey == "" {
+		t.Fatal("SecretAPIKey returned empty key")
+	}
+
+	postImage := func(modelID string) (int, string) {
+		body := `{"model":"` + modelID + `","prompt":"gateway security floor check","response_format":"b64_json"}`
+		req, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, snap.Endpoints.ImagesGenerations, strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+apiKey)
+		req.Header.Set("Content-Type", "application/json")
+		resp, doErr := http.DefaultClient.Do(req)
+		if doErr != nil {
+			t.Fatalf("POST /v1/images/generations: %v", doErr)
+		}
+		raw, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		var errDoc struct {
+			Error struct {
+				Code string `json:"code"`
+			} `json:"error"`
+		}
+		_ = json.Unmarshal(raw, &errDoc)
+		return resp.StatusCode, errDoc.Error.Code
+	}
+
+	// 1. Exposed + Pillow 12.1.0 blocked MUST return HTTP 503 image_security_floor_blocked (not 404 model_not_found),
+	//    and GET /v1/models surfaces the installed blocked model with state "failed".
+	modelsReq, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, snap.BaseURL+"/models", nil)
+	modelsReq.Header.Set("Authorization", "Bearer "+apiKey)
+	modelsResp, modelsErr := http.DefaultClient.Do(modelsReq)
+	if modelsErr != nil {
+		t.Fatalf("GET /v1/models: %v", modelsErr)
+	}
+	modelsRaw, _ := io.ReadAll(modelsResp.Body)
+	_ = modelsResp.Body.Close()
+	if modelsResp.StatusCode != http.StatusOK || !strings.Contains(string(modelsRaw), `"id":"flux2-klein-4b"`) || !strings.Contains(string(modelsRaw), `"state":"failed"`) {
+		t.Fatalf("GET /v1/models blocked exposed = %d body=%s", modelsResp.StatusCode, string(modelsRaw))
+	}
+
+	statusBlocked, codeBlocked := postImage(multimodal.PresetFlux2Klein4BID)
+	if statusBlocked != http.StatusServiceUnavailable || codeBlocked != "image_security_floor_blocked" {
+		t.Fatalf("exposed blocked runtime = (%d, %q), want (503, image_security_floor_blocked)", statusBlocked, codeBlocked)
+	}
+
+	// 2. Unexposed + Pillow 12.1.0 blocked MUST preserve exposure check (404 model_not_exposed).
+	if _, err := gwSvc.UpdateConfig(context.Background(), unifiedgateway.ConfigPatch{
+		ModelExposure: map[string]bool{
+			multimodal.PresetFlux2Klein4BID: false,
+		},
+	}); err != nil {
+		t.Fatalf("UpdateConfig unexpose flux2: %v", err)
+	}
+	statusUnexposed, codeUnexposed := postImage(multimodal.PresetFlux2Klein4BID)
+	if statusUnexposed != http.StatusNotFound || codeUnexposed != "model_not_exposed" {
+		t.Fatalf("unexposed blocked runtime = (%d, %q), want (404, model_not_exposed)", statusUnexposed, codeUnexposed)
+	}
+
+	// 3. Re-expose + upgrade Pillow to 13.0.0 with empty cache -> HTTP 503 image_local_weights_unavailable.
+	if _, err := gwSvc.UpdateConfig(context.Background(), unifiedgateway.ConfigPatch{
+		ModelExposure: map[string]bool{
+			multimodal.PresetFlux2Klein4BID: true,
+		},
+	}); err != nil {
+		t.Fatalf("UpdateConfig re-expose flux2: %v", err)
+	}
+	pillowVer.Store("13.0.0")
+	statusHealthy, codeHealthy := postImage(multimodal.PresetFlux2Klein4BID)
+	if statusHealthy != http.StatusServiceUnavailable || codeHealthy != "image_local_weights_unavailable" {
+		t.Fatalf("exposed healthy empty-cache = (%d, %q), want (503, image_local_weights_unavailable)", statusHealthy, codeHealthy)
+	}
+
+	// 4. Truly absent preset (non-installed engine) returns 404 model_not_found.
+	statusMissing, codeMissing := postImage("nonexistent-image-model")
+	if statusMissing != http.StatusNotFound || codeMissing != "model_not_found" {
+		t.Fatalf("absent model = (%d, %q), want (404, model_not_found)", statusMissing, codeMissing)
+	}
+}

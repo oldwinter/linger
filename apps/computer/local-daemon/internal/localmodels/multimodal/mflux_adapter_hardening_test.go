@@ -370,6 +370,13 @@ func TestMFluxHardening_HighResAndEditScaleArbiterPeakBytes(t *testing.T) {
 		BaseURL:    captureSrv.URL,
 		HTTPClient: captureSrv.Client(),
 		Arbiter:    arbiter,
+		RuntimeProbe: func(context.Context, string) (MFluxRuntimeProbe, error) {
+			return MFluxRuntimeProbe{
+				Source:                       "attached",
+				ConfirmedQuantTier:           MFluxQuantTierQ4,
+				SupportsPrequantizedFastPath: true,
+			}, nil
+		},
 	})
 	if err != nil {
 		t.Fatalf("NewMFluxAdapter: %v", err)

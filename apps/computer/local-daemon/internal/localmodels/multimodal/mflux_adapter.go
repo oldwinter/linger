@@ -242,8 +242,10 @@ type MFluxConfig struct {
 	RuntimeProbe func(ctx context.Context, binaryPath string) (MFluxRuntimeProbe, error)
 	// ProbeTimeout bounds default Python/Pillow runtime version probing.
 	ProbeTimeout time.Duration
-	// RequireVerifiedSecurityFloor fails closed when Python/Pillow versions
-	// cannot be probed (off by default so mock test binaries keep working).
+	// RequireVerifiedSecurityFloor fails closed unless both Python >= 3.11 and
+	// Pillow >= 13.0.0 are verified. Production LocalMediaService enables this
+	// by default; unit tests using compiled Go mock binaries leave it false
+	// via explicit fixture configuration.
 	RequireVerifiedSecurityFloor bool
 	// Now overrides time.Now (tests).
 	Now func() time.Time
@@ -532,10 +534,11 @@ func (a *MFluxAdapter) Generate(ctx context.Context, req ImageGenerateRequest) (
 	// Verify mflux executable, security/runtime floor, preset version floor, and
 	// offline local-weight availability BEFORE asking MemoryArbiter to
 	// soft-yield any resident LLM so preflight failures never evict loaded LLMs.
-	resolvedBin, localModelPath, plan, err := a.preflightGeneratePlan(ctx, preset, normalized, isEdit)
+	execPlan, err := a.preflightGeneratePlan(ctx, preset, normalized, isEdit)
 	if err != nil {
 		return ImageGenerateResult{}, err
 	}
+	plan := execPlan.plan
 
 	finishInFlight, closeCtx, err := a.beginInFlight(preset.ID, a.attachedBaseURL != "")
 	if err != nil {
@@ -585,7 +588,7 @@ func (a *MFluxAdapter) Generate(ctx context.Context, req ImageGenerateRequest) (
 	if a.attachedBaseURL != "" {
 		imgBytes, contentType, peerMeta, err = a.invokeSidecar(execCtx, a.attachedBaseURL, preset, normalized, plan)
 	} else {
-		imgBytes, contentType, cleanupSup, err = a.runOneShotCLISupervisedWithPlan(execCtx, resolvedBin, preset, normalized, plan, localModelPath)
+		imgBytes, contentType, cleanupSup, err = a.runOneShotCLISupervisedWithPlan(execCtx, execPlan.binaryPath, preset, normalized, plan, execPlan.localModelPath, execPlan.hfHubCache, true)
 	}
 	leaseTransferred, err = a.cleanup.handOff(lease, ErrMFluxSidecarFailed, cleanupSup, err)
 	if err != nil {
@@ -726,7 +729,7 @@ func (a *MFluxAdapter) runOneShotCLISupervised(
 		QuantBits:            MFluxQuantBitsQ4,
 		PrequantizedFastPath: strings.TrimSpace(localModelPath) != "",
 	}
-	return a.runOneShotCLISupervisedWithPlan(ctx, bin, preset, req, plan, localModelPath)
+	return a.runOneShotCLISupervisedWithPlan(ctx, bin, preset, req, plan, localModelPath, "", false)
 }
 
 func (a *MFluxAdapter) runOneShotCLISupervisedWithPlan(
@@ -736,6 +739,8 @@ func (a *MFluxAdapter) runOneShotCLISupervisedWithPlan(
 	req ImageGenerateRequest,
 	plan MFluxExecutionPlan,
 	localModelPath string,
+	hfHubCache string,
+	preflightBound bool,
 ) ([]byte, string, *unconfirmedCommandCleanup, error) {
 	a.launchMu.Lock()
 	defer a.launchMu.Unlock()
@@ -744,7 +749,7 @@ func (a *MFluxAdapter) runOneShotCLISupervisedWithPlan(
 		return nil, "", nil, err
 	}
 
-	if strings.TrimSpace(localModelPath) == "" {
+	if !preflightBound && strings.TrimSpace(localModelPath) == "" {
 		localModelPath = a.resolveLocalModelPathForQuant(preset, plan.QuantTier)
 	}
 	if airgap.Enabled() && strings.TrimSpace(localModelPath) == "" {
@@ -776,7 +781,7 @@ func (a *MFluxAdapter) runOneShotCLISupervisedWithPlan(
 	args := buildMFluxCLIArgsWithPlan(preset, req, outputPath, refImagePath, localModelPath, plan, a.cfg.ExtraArgs)
 	outputBuf := newBoundedOutputBuffer(maxCapturedCLIOutputBytes)
 	cmd := exec.Command(bin, args...)
-	cmd.Env = buildTrackedMultimodalCLIEnv(os.Environ(), a.cfg.Env, bin, a.extraPathDirs)
+	cmd.Env = withPinnedHFHubCacheEnv(buildTrackedMultimodalCLIEnv(os.Environ(), a.cfg.Env, bin, a.extraPathDirs), hfHubCache)
 	cmd.WaitDelay = defaultMultimodalPipeWaitDelay
 	cmd.Stdout = outputBuf
 	cmd.Stderr = outputBuf
@@ -855,16 +860,28 @@ type attachedSidecarMeta struct {
 }
 
 func applyAttachedPeerMeta(res *ImageGenerateResult, meta *attachedSidecarMeta, plan MFluxExecutionPlan) {
-	if res == nil || meta == nil {
+	if res == nil {
+		return
+	}
+	if plan.QuantClamped {
+		res.QuantizationClamped = true
+		res.QuantizationWarning = plan.QuantWarning
+	}
+	if meta == nil {
 		return
 	}
 	if q, err := ParseMFluxQuantTier(meta.Quantization); err == nil && q != "" {
 		res.Quantization = q
-		if plan.ForwardQuantToPeer && plan.QuantTier != "" && q != plan.QuantTier {
-			res.QuantizationWarning = fmt.Sprintf(
-				"attached peer reported quantization %s instead of requested %s",
-				q, plan.QuantTier,
-			)
+		if plan.QuantTier != "" && q != plan.QuantTier && (plan.ForwardQuantToPeer || quantTierRank(q) > quantTierRank(plan.QuantTier)) {
+			mismatch := fmt.Sprintf("attached peer reported quantization %s instead of planned %s", q, plan.QuantTier)
+			if plan.ForwardQuantToPeer {
+				mismatch = fmt.Sprintf("attached peer reported quantization %s instead of requested %s", q, plan.QuantTier)
+			}
+			if res.QuantizationWarning != "" {
+				res.QuantizationWarning += "; " + mismatch
+			} else {
+				res.QuantizationWarning = mismatch
+			}
 		}
 	}
 	if meta.PrequantizedFastPath != nil {

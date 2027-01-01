@@ -9,7 +9,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strings"
 	"time"
@@ -145,29 +144,43 @@ func (a *MFluxAdapter) populateStatusFromProbes(st *MFluxStatus, presets []Image
 			avail := floor.OK && presetSupportedByVersion(p, floor)
 			presetAvail[p.ID] = avail
 			policy := MFluxPolicyContext{
-				HostTotalMemoryBytes:   hostMem,
-				SafeBudgetBytes:        safeBudget,
-				PinnedBaselineBytes:    pinnedBytes,
-				MFluxVersion:           floor.MFluxVersion,
-				MFluxV025Supported:     floor.MFluxV025Supported,
-				AttachedMode:           true,
-				AttachedQuantSupported: probe.SupportsRequestQuantization,
-				AttachedPrequantized:   probe.SupportsPrequantizedFastPath,
+				HostTotalMemoryBytes:       hostMem,
+				SafeBudgetBytes:            safeBudget,
+				PinnedBaselineBytes:        pinnedBytes,
+				MFluxVersion:               floor.MFluxVersion,
+				MFluxV025Supported:         floor.MFluxV025Supported,
+				AttachedMode:               true,
+				AttachedQuantSupported:     probe.SupportsRequestQuantization,
+				AttachedPrequantized:       probe.SupportsPrequantizedFastPath,
+				AttachedConfirmedQuantTier: probe.ConfirmedQuantTier,
 			}
-			effTier := ""
-			if plan, err := ResolveMFluxExecutionPlan(p, ImageGenerateRequest{
-				Model:  p.ID,
-				Prompt: "status",
-				Width:  p.DefaultWidth,
-				Height: p.DefaultHeight,
-				Steps:  p.DefaultSteps,
-			}, policy); err == nil {
-				effTier = plan.QuantTier
+			availBudget, hasBudget := effectiveAvailableImageBudget(policy)
+			computeAttachedTier := func(isEdit bool) string {
+				req := ImageGenerateRequest{
+					Model:  p.ID,
+					Prompt: "status",
+					Width:  p.DefaultWidth,
+					Height: p.DefaultHeight,
+					Steps:  p.DefaultSteps,
+				}
+				if isEdit {
+					req.ReferenceImageBytes = []byte{1}
+				}
+				plan, err := ResolveMFluxExecutionPlan(p, req, policy)
+				if err != nil {
+					return ""
+				}
+				if hasBudget && plan.EstimatedPeakBytes > availBudget {
+					return ""
+				}
+				return plan.QuantTier
 			}
-			presetCaps[p.ID] = buildPresetCapability(floor, effTier, nil)
+			effTier := computeAttachedTier(false)
+			presetCaps[p.ID] = buildPresetCapability(floor, true, avail && effTier != "", effTier, nil)
 			if p.SupportsEdit {
 				presetAvail[p.ID+":edit"] = avail
-				presetCaps[p.ID+":edit"] = buildPresetCapability(floor, effTier, nil)
+				editEffTier := computeAttachedTier(true)
+				presetCaps[p.ID+":edit"] = buildPresetCapability(floor, true, avail && editEffTier != "", editEffTier, nil)
 			}
 		}
 	} else {
@@ -178,21 +191,24 @@ func (a *MFluxAdapter) populateStatusFromProbes(st *MFluxStatus, presets []Image
 				probe, _ := a.probeRuntimeForBinary(context.Background(), genBin)
 				pFloor := EvaluateMFluxSecurityFloor(probe, a.cfg.RequireVerifiedSecurityFloor)
 				tracker.add(pFloor)
-				presetAvail[p.ID] = pFloor.OK && presetSupportedByVersion(p, pFloor)
-				effTier, availTiers := a.effectiveStatusQuantForPreset(p, genBin, pFloor, hostMem, safeBudget, pinnedBytes)
-				presetCaps[p.ID] = buildPresetCapability(pFloor, effTier, availTiers)
+				avail := pFloor.OK && presetSupportedByVersion(p, pFloor)
+				presetAvail[p.ID] = avail
+				effTier, availTiers := a.effectiveStatusQuantForPreset(p, genBin, pFloor, hostMem, safeBudget, pinnedBytes, false)
+				presetCaps[p.ID] = buildPresetCapability(pFloor, true, avail && effTier != "", effTier, availTiers)
 			} else {
 				presetAvail[p.ID] = false
 			}
 			if p.SupportsEdit {
 				editBin, editErr := a.ResolveBinaryForPreset(p.ID, true)
 				if editErr == nil && strings.TrimSpace(editBin) != "" {
+					installed = true
 					probe, _ := a.probeRuntimeForBinary(context.Background(), editBin)
 					eFloor := EvaluateMFluxSecurityFloor(probe, a.cfg.RequireVerifiedSecurityFloor)
 					tracker.add(eFloor)
-					presetAvail[p.ID+":edit"] = eFloor.OK && presetSupportedByVersion(p, eFloor)
-					effTier, availTiers := a.effectiveStatusQuantForPreset(p, editBin, eFloor, hostMem, safeBudget, pinnedBytes)
-					presetCaps[p.ID+":edit"] = buildPresetCapability(eFloor, effTier, availTiers)
+					avail := eFloor.OK && presetSupportedByVersion(p, eFloor)
+					presetAvail[p.ID+":edit"] = avail
+					effTier, availTiers := a.effectiveStatusQuantForPreset(p, editBin, eFloor, hostMem, safeBudget, pinnedBytes, true)
+					presetCaps[p.ID+":edit"] = buildPresetCapability(eFloor, true, avail && effTier != "", effTier, availTiers)
 				} else {
 					presetAvail[p.ID+":edit"] = false
 				}
@@ -209,8 +225,24 @@ func (a *MFluxAdapter) populateStatusFromProbes(st *MFluxStatus, presets []Image
 		MFluxV025Supported:   aggFloor.MFluxV025Supported,
 		AttachedMode:         a.attachedBaseURL != "",
 	}, prequantPtr, pillowVulnPtr, presetCaps)
+	if !installed {
+		caps.SecurityFloorOK = nil
+	}
 	applyCapsToMFluxStatus(st, caps)
 	return installed, presetAvail
+}
+
+func managedLocalWeightsMap(weights []localMFluxWeights) map[string]string {
+	if len(weights) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(weights))
+	for _, w := range weights {
+		if _, dup := out[w.QuantTier]; !dup {
+			out[w.QuantTier] = w.RepoID
+		}
+	}
+	return out
 }
 
 func (a *MFluxAdapter) effectiveStatusQuantForPreset(
@@ -218,13 +250,16 @@ func (a *MFluxAdapter) effectiveStatusQuantForPreset(
 	resolvedBin string,
 	floor MFluxSecurityFloorStatus,
 	hostMem, safeBudget, pinnedBytes uint64,
+	isEdit bool,
 ) (effectiveTier string, installedTiers []string) {
+	managed := a.resolveAllLocalModelWeights(preset)
 	basePolicy := MFluxPolicyContext{
 		HostTotalMemoryBytes: hostMem,
 		SafeBudgetBytes:      safeBudget,
 		PinnedBaselineBytes:  pinnedBytes,
 		MFluxVersion:         floor.MFluxVersion,
 		MFluxV025Supported:   floor.MFluxV025Supported,
+		ManagedLocalWeights:  managedLocalWeightsMap(managed),
 	}
 	sampleReq := ImageGenerateRequest{
 		Model:  preset.ID,
@@ -232,6 +267,9 @@ func (a *MFluxAdapter) effectiveStatusQuantForPreset(
 		Width:  preset.DefaultWidth,
 		Height: preset.DefaultHeight,
 		Steps:  preset.DefaultSteps,
+	}
+	if isEdit {
+		sampleReq.ReferenceImageBytes = []byte{1}
 	}
 	cliEnv := buildTrackedMultimodalCLIEnv(os.Environ(), a.cfg.Env, resolvedBin, a.extraPathDirs)
 	hfHubCache := resolveHFHubCacheDir(cliEnv)
@@ -250,6 +288,9 @@ func (a *MFluxAdapter) effectiveStatusQuantForPreset(
 	}
 	_, resolvedPlan, resolveErr := a.resolveOfflineArtifactForPlan(preset, sampleReq, basePolicy, plan, floor, hfHubCache)
 	if resolveErr != nil {
+		return "", installedTiers
+	}
+	if availBudget, hasBudget := effectiveAvailableImageBudget(basePolicy); hasBudget && resolvedPlan.EstimatedPeakBytes > availBudget {
 		return "", installedTiers
 	}
 	return resolvedPlan.QuantTier, installedTiers
@@ -273,6 +314,13 @@ type offlineMFluxArtifact struct {
 	QuantTier string
 	RepoID    string
 	IsManaged bool
+}
+
+type resolvedMFluxExecution struct {
+	binaryPath     string
+	localModelPath string
+	hfHubCache     string
+	plan           MFluxExecutionPlan
 }
 
 func (a *MFluxAdapter) discoverOfflineArtifacts(
@@ -302,7 +350,7 @@ func (a *MFluxAdapter) discoverOfflineArtifacts(
 			if repoID == "" {
 				continue
 			}
-			if hasCachedHFRepoSnapshot(hfHubCache, repoID) {
+			if _, ok := resolveCachedHFRepoSnapshot(hfHubCache, preset, repoID); ok {
 				out = append(out, offlineMFluxArtifact{
 					QuantTier: tier,
 					RepoID:    repoID,
@@ -382,13 +430,15 @@ func (a *MFluxAdapter) resolveOfflineArtifactForPlan(
 	}
 
 	// 2. Direct match in local Hugging Face Hub cache (when airgap is disabled).
-	if !airgapOn && plan.ResolvedRepoID != "" && hasCachedHFRepoSnapshot(hfHubCache, plan.ResolvedRepoID) {
-		return "", plan, nil
+	if !airgapOn && plan.ResolvedRepoID != "" {
+		if _, ok := resolveCachedHFRepoSnapshot(hfHubCache, preset, plan.ResolvedRepoID); ok {
+			return "", plan, nil
+		}
 	}
 
 	// One-shot mflux children always run with HF_HUB_OFFLINE=1. Enforce offline
 	// admission whenever managed weights, a verified mflux runtime, an explicit
-	// Hub cache path, or airgap is active; unverified non-Python mock test
+	// Hub/XDG cache path, or airgap is active; unverified non-Python mock test
 	// binaries with no ModelBaseDir/HF cache retain legacy test passthrough.
 	enforceOffline := airgapOn ||
 		strings.TrimSpace(a.cfg.ModelBaseDir) != "" ||
@@ -448,15 +498,27 @@ func (a *MFluxAdapter) resolveOfflineArtifactForPlan(
 	//    MemoryArbiter.Acquire so resident LLMs are never evicted.
 	if airgapOn {
 		airgap.RecordBlocked(&networkactivity.Device, networkactivity.Scope{}, networkactivity.SourceModel, "image_inference_weight_fetch", "huggingface.co")
+		if normalized.Quantization != "" && plan.QuantClamped && plan.QuantTier != normalized.Quantization {
+			return "", MFluxExecutionPlan{}, fmt.Errorf(
+				"%w: %s: requested %s weights (clamped to %s for safe memory budget) for %s are not installed locally",
+				ErrMFluxSidecarFailed, airgap.ErrorCodeBlocked, normalized.Quantization, plan.QuantTier, preset.ID,
+			)
+		}
 		return "", MFluxExecutionPlan{}, fmt.Errorf(
 			"%w: %s: local %s weights for %s are not installed locally",
 			ErrMFluxSidecarFailed, airgap.ErrorCodeBlocked, plan.QuantTier, preset.ID,
 		)
 	}
 	if normalized.Quantization != "" {
+		if plan.QuantClamped && plan.QuantTier != normalized.Quantization {
+			return "", MFluxExecutionPlan{}, fmt.Errorf(
+				"%w: requested %s weights (clamped to %s for safe memory budget) for %s are not installed or cached locally (one-shot mflux runs offline with HF_HUB_OFFLINE=1); install %s weights or retry with quantization=auto",
+				ErrMFluxLocalWeightsUnavailable, normalized.Quantization, plan.QuantTier, preset.ID, plan.QuantTier,
+			)
+		}
 		return "", MFluxExecutionPlan{}, fmt.Errorf(
 			"%w: requested %s weights for %s are not installed or cached locally (one-shot mflux runs offline with HF_HUB_OFFLINE=1); install %s weights or retry with quantization=auto",
-			ErrMFluxLocalWeightsUnavailable, plan.QuantTier, preset.ID, plan.QuantTier,
+			ErrMFluxLocalWeightsUnavailable, normalized.Quantization, preset.ID, normalized.Quantization,
 		)
 	}
 	return "", MFluxExecutionPlan{}, fmt.Errorf(
@@ -470,18 +532,20 @@ func (a *MFluxAdapter) preflightGeneratePlan(
 	preset ImagePreset,
 	normalized ImageGenerateRequest,
 	isEdit bool,
-) (resolvedBin string, localModelPath string, plan MFluxExecutionPlan, err error) {
+) (resolvedMFluxExecution, error) {
+	var resolvedBin string
 	var probe MFluxRuntimeProbe
 	var floor MFluxSecurityFloorStatus
 	if a.attachedBaseURL == "" {
+		var err error
 		resolvedBin, err = a.ResolveBinaryForPreset(preset.ID, isEdit)
 		if err != nil {
-			return "", "", MFluxExecutionPlan{}, err
+			return resolvedMFluxExecution{}, err
 		}
 		var probeErr error
 		probe, probeErr = a.probeRuntimeForBinary(ctx, resolvedBin)
 		if probeErr != nil && a.cfg.RequireVerifiedSecurityFloor {
-			return "", "", MFluxExecutionPlan{}, EvaluateMFluxSecurityFloor(MFluxRuntimeProbe{}, true).SecurityFloorError()
+			return resolvedMFluxExecution{}, EvaluateMFluxSecurityFloor(MFluxRuntimeProbe{}, true).SecurityFloorError()
 		}
 		floor = EvaluateMFluxSecurityFloor(probe, a.cfg.RequireVerifiedSecurityFloor)
 	} else {
@@ -490,16 +554,16 @@ func (a *MFluxAdapter) preflightGeneratePlan(
 			var probeErr error
 			probe, probeErr = a.probeRuntimeForBinary(ctx, a.attachedBaseURL)
 			if probeErr != nil && a.cfg.RequireVerifiedSecurityFloor {
-				return "", "", MFluxExecutionPlan{}, EvaluateMFluxSecurityFloor(MFluxRuntimeProbe{}, true).SecurityFloorError()
+				return resolvedMFluxExecution{}, EvaluateMFluxSecurityFloor(MFluxRuntimeProbe{}, true).SecurityFloorError()
 			}
 		}
 		floor = EvaluateMFluxSecurityFloor(probe, a.cfg.RequireVerifiedSecurityFloor)
 	}
 	if floorErr := floor.SecurityFloorError(); floorErr != nil {
-		return "", "", MFluxExecutionPlan{}, floorErr
+		return resolvedMFluxExecution{}, floorErr
 	}
 	if !presetSupportedByVersion(preset, floor) {
-		return "", "", MFluxExecutionPlan{}, fmt.Errorf(
+		return resolvedMFluxExecution{}, fmt.Errorf(
 			"%w: preset %s requires mflux >= %s (detected %s)",
 			ErrMFluxVersionUnsupported, preset.ID, preset.MinMFluxVersion, floor.MFluxVersion,
 		)
@@ -508,44 +572,54 @@ func (a *MFluxAdapter) preflightGeneratePlan(
 	hostMem := a.effectiveHostMemoryBytes()
 	safeBudget, pinnedBytes := a.effectiveSafeBudgetAndPinned()
 	basePolicy := MFluxPolicyContext{
-		HostTotalMemoryBytes:   hostMem,
-		SafeBudgetBytes:        safeBudget,
-		PinnedBaselineBytes:    pinnedBytes,
-		MFluxVersion:           floor.MFluxVersion,
-		MFluxV025Supported:     floor.MFluxV025Supported,
-		AttachedMode:           a.attachedBaseURL != "",
-		AttachedQuantSupported: a.attachedBaseURL != "" && probe.SupportsRequestQuantization,
-		AttachedPrequantized:   a.attachedBaseURL != "" && probe.SupportsPrequantizedFastPath,
+		HostTotalMemoryBytes:       hostMem,
+		SafeBudgetBytes:            safeBudget,
+		PinnedBaselineBytes:        pinnedBytes,
+		MFluxVersion:               floor.MFluxVersion,
+		MFluxV025Supported:         floor.MFluxV025Supported,
+		AttachedMode:               a.attachedBaseURL != "",
+		AttachedQuantSupported:     a.attachedBaseURL != "" && probe.SupportsRequestQuantization,
+		AttachedPrequantized:       a.attachedBaseURL != "" && probe.SupportsPrequantizedFastPath,
+		AttachedConfirmedQuantTier: probe.ConfirmedQuantTier,
 	}
-	plan, err = ResolveMFluxExecutionPlan(preset, normalized, basePolicy)
+	if a.attachedBaseURL == "" {
+		basePolicy.ManagedLocalWeights = managedLocalWeightsMap(a.resolveAllLocalModelWeights(preset))
+	}
+	plan, err := ResolveMFluxExecutionPlan(preset, normalized, basePolicy)
 	if err != nil {
-		return "", "", MFluxExecutionPlan{}, err
+		return resolvedMFluxExecution{}, err
 	}
 	if a.attachedBaseURL != "" {
-		return "", "", plan, nil
+		return resolvedMFluxExecution{plan: plan}, nil
 	}
 
 	cliEnv := buildTrackedMultimodalCLIEnv(os.Environ(), a.cfg.Env, resolvedBin, a.extraPathDirs)
 	hfHubCache := resolveHFHubCacheDir(cliEnv)
-	localModelPath, plan, err = a.resolveOfflineArtifactForPlan(preset, normalized, basePolicy, plan, floor, hfHubCache)
+	localModelPath, plan, err := a.resolveOfflineArtifactForPlan(preset, normalized, basePolicy, plan, floor, hfHubCache)
 	if err != nil {
-		return "", "", MFluxExecutionPlan{}, err
+		return resolvedMFluxExecution{}, err
 	}
-	return resolvedBin, localModelPath, plan, nil
+	return resolvedMFluxExecution{
+		binaryPath:     resolvedBin,
+		localModelPath: localModelPath,
+		hfHubCache:     hfHubCache,
+		plan:           plan,
+	}, nil
 }
 
 func envValueFromSlice(env []string, key string) string {
+	val := ""
 	for _, entry := range env {
 		k, v, ok := strings.Cut(entry, "=")
 		if ok && strings.EqualFold(strings.TrimSpace(k), key) {
-			return strings.TrimSpace(v)
+			val = strings.TrimSpace(v)
 		}
 	}
-	return ""
+	return val
 }
 
 func hasExplicitHFCacheEnv(env []string) bool {
-	for _, key := range []string{"HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE", "HF_HOME"} {
+	for _, key := range []string{"HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE", "HF_HOME", "XDG_CACHE_HOME"} {
 		if envValueFromSlice(env, key) != "" {
 			return true
 		}
@@ -553,97 +627,82 @@ func hasExplicitHFCacheEnv(env []string) bool {
 	return false
 }
 
+func expandEnvHomeTilde(raw, home string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || home == "" {
+		return trimmed
+	}
+	if trimmed == "~" {
+		return filepath.Clean(home)
+	}
+	if strings.HasPrefix(trimmed, "~/") || strings.HasPrefix(trimmed, `~\`) {
+		return filepath.Join(home, trimmed[2:])
+	}
+	return trimmed
+}
+
+// resolveHFHubCacheDir mirrors huggingface_hub constants.py precedence:
+// HF_HUB_CACHE > HUGGINGFACE_HUB_CACHE > HF_HOME/hub >
+// XDG_CACHE_HOME/huggingface/hub > HOME/.cache/huggingface/hub.
 func resolveHFHubCacheDir(cliEnv []string) string {
-	if v := envValueFromSlice(cliEnv, "HF_HUB_CACHE"); v != "" {
-		return v
-	}
-	if v := envValueFromSlice(cliEnv, "HUGGINGFACE_HUB_CACHE"); v != "" {
-		return v
-	}
-	if hfHome := envValueFromSlice(cliEnv, "HF_HOME"); hfHome != "" {
-		return filepath.Join(hfHome, "hub")
-	}
 	home := envValueFromSlice(cliEnv, "HOME")
 	if home == "" {
 		home = envValueFromSlice(cliEnv, "USERPROFILE")
 	}
+	if v := expandEnvHomeTilde(envValueFromSlice(cliEnv, "HF_HUB_CACHE"), home); v != "" {
+		return filepath.Clean(v)
+	}
+	if v := expandEnvHomeTilde(envValueFromSlice(cliEnv, "HUGGINGFACE_HUB_CACHE"), home); v != "" {
+		return filepath.Clean(v)
+	}
+	if hfHome := expandEnvHomeTilde(envValueFromSlice(cliEnv, "HF_HOME"), home); hfHome != "" {
+		return filepath.Join(filepath.Clean(hfHome), "hub")
+	}
+	if xdg := expandEnvHomeTilde(envValueFromSlice(cliEnv, "XDG_CACHE_HOME"), home); xdg != "" {
+		return filepath.Join(filepath.Clean(xdg), "huggingface", "hub")
+	}
 	if home != "" {
-		return filepath.Join(home, ".cache", "huggingface", "hub")
+		return filepath.Join(filepath.Clean(home), ".cache", "huggingface", "hub")
 	}
 	return ""
 }
 
-// hasCachedHFRepoSnapshot reports whether hfHubCacheDir contains a populated,
-// repo-confined Hugging Face Hub snapshot for repoID. Standard Hub snapshot
-// symlinks into ../../blobs/<sha> are permitted strictly inside the repository
-// cache root via *os.Root confinement; symlinks escaping the repository root
-// are rejected by os.Root.
-func hasCachedHFRepoSnapshot(hfHubCacheDir, repoID string) bool {
-	if strings.TrimSpace(hfHubCacheDir) == "" || !IsSafeHFRepoID(repoID) {
-		return false
+func withPinnedHFHubCacheEnv(env []string, hfHubCache string) []string {
+	cleanCache := strings.TrimSpace(hfHubCache)
+	if cleanCache == "" {
+		return env
 	}
-	owner, name, ok := strings.Cut(strings.TrimSpace(repoID), "/")
-	if !ok {
-		return false
-	}
-	repoDir := filepath.Join(filepath.Clean(hfHubCacheDir), "models--"+owner+"--"+name)
-	root, err := os.OpenRoot(repoDir)
-	if err != nil {
-		return false
-	}
-	defer func() { _ = root.Close() }()
-
-	if st, statErr := root.Stat("snapshots"); statErr != nil || !st.IsDir() {
-		return false
-	}
-
-	revisions := make([]string, 0, 8)
-	seen := make(map[string]struct{}, 8)
-	addRev := func(rev string) {
-		trimmed := strings.TrimSpace(rev)
-		if trimmed == "" || strings.ContainsAny(trimmed, "/\\\x00") || trimmed == "." || trimmed == ".." {
-			return
-		}
-		if _, dup := seen[trimmed]; dup {
-			return
-		}
-		seen[trimmed] = struct{}{}
-		revisions = append(revisions, trimmed)
-	}
-
-	if refFile, refErr := root.Open(filepath.FromSlash("refs/main")); refErr == nil {
-		rawRef, _ := io.ReadAll(io.LimitReader(refFile, 256))
-		_ = refFile.Close()
-		addRev(string(rawRef))
-	}
-	if snapDir, dirErr := root.Open("snapshots"); dirErr == nil {
-		entries, _ := snapDir.ReadDir(32)
-		_ = snapDir.Close()
-		names := make([]string, 0, len(entries))
-		for _, entry := range entries {
-			if entry.IsDir() {
-				names = append(names, entry.Name())
-			}
-		}
-		slices.Sort(names)
-		for i := len(names) - 1; i >= 0; i-- {
-			addRev(names[i])
-		}
-	}
-
-	for _, rev := range revisions {
-		snapPrefix := "snapshots/" + rev
-		if snapshotHasConfinedWeights(root, snapPrefix) {
-			if _, unsupported := inspectSafetensorsQuantInRoot(root, snapPrefix); unsupported {
+	cleanCache = filepath.Clean(cleanCache)
+	out := make([]string, 0, len(env)+1)
+	for _, entry := range env {
+		key, _, ok := strings.Cut(entry, "=")
+		if ok {
+			upper := strings.ToUpper(strings.TrimSpace(key))
+			if upper == "HF_HUB_CACHE" || upper == "HUGGINGFACE_HUB_CACHE" {
 				continue
 			}
-			return true
 		}
+		out = append(out, entry)
 	}
-	return false
+	return append(out, "HF_HUB_CACHE="+cleanCache)
 }
 
-func snapshotHasConfinedWeights(root *os.Root, snapPrefix string) bool {
+func pinnedMFluxModelRevision(repoID string) string {
+	switch strings.TrimSpace(repoID) {
+	case "black-forest-labs/FLUX.2-klein-4B":
+		return "e7b7dc27f91deacad38e78976d1f2b499d76a294"
+	case "Tongyi-MAI/Z-Image-Turbo":
+		return "f332072aa78be7aecdf3ee76d5c247082da564a6"
+	default:
+		return ""
+	}
+}
+
+func requiredMFluxComponentSubdirs(_ ImagePreset) []string {
+	return []string{"vae", "transformer", "text_encoder"}
+}
+
+func isCompleteHFHubSnapshot(root *os.Root, snapPrefix string, requiredSubdirs []string) bool {
 	snapFile, err := root.Open(filepath.FromSlash(snapPrefix))
 	if err != nil {
 		return false
@@ -653,54 +712,158 @@ func snapshotHasConfinedWeights(root *os.Root, snapPrefix string) bool {
 	if err != nil {
 		return false
 	}
-
-	checkWeightFile := func(rel string) bool {
-		info, statErr := root.Stat(filepath.FromSlash(rel))
-		return statErr == nil && info.Mode().IsRegular() && info.Size() > 0
-	}
-
-	subDirs := make([]string, 0, 8)
 	for _, entry := range topEntries {
-		name := entry.Name()
-		lower := strings.ToLower(name)
+		lower := strings.ToLower(entry.Name())
 		if strings.HasSuffix(lower, ".part") || strings.HasSuffix(lower, ".incomplete") {
 			return false
 		}
-		rel := snapPrefix + "/" + name
-		if entry.IsDir() {
-			if len(subDirs) < 8 {
-				subDirs = append(subDirs, rel)
-			}
-			continue
-		}
-		if hasLocalWeightExtension(lower) && checkWeightFile(rel) {
-			return true
-		}
 	}
-	for _, sub := range subDirs {
-		d, openErr := root.Open(filepath.FromSlash(sub))
-		if openErr != nil {
-			continue
+	isRegularNonEmpty := func(rel string) bool {
+		info, statErr := root.Stat(filepath.FromSlash(rel))
+		return statErr == nil && info.Mode().IsRegular() && info.Size() > 0
+	}
+	for _, sub := range requiredSubdirs {
+		subRel := snapPrefix + "/" + sub
+		st, statErr := root.Stat(filepath.FromSlash(subRel))
+		if statErr != nil || !st.IsDir() {
+			return false
 		}
-		entries, readErr := d.ReadDir(128)
+		d, openErr := root.Open(filepath.FromSlash(subRel))
+		if openErr != nil {
+			return false
+		}
+		entries, readErr := d.ReadDir(256)
 		_ = d.Close()
 		if readErr != nil {
-			continue
+			return false
 		}
+		hasSafetensors := false
+		var indexFiles []string
 		for _, entry := range entries {
 			if entry.IsDir() {
 				continue
 			}
-			lower := strings.ToLower(entry.Name())
+			name := entry.Name()
+			lower := strings.ToLower(name)
 			if strings.HasSuffix(lower, ".part") || strings.HasSuffix(lower, ".incomplete") {
 				return false
 			}
-			if hasLocalWeightExtension(lower) && checkWeightFile(sub+"/"+entry.Name()) {
-				return true
+			if strings.HasSuffix(lower, ".safetensors.index.json") {
+				indexFiles = append(indexFiles, name)
+				continue
+			}
+			if strings.HasSuffix(lower, ".safetensors") && isRegularNonEmpty(subRel+"/"+name) {
+				hasSafetensors = true
+			}
+		}
+		if !hasSafetensors {
+			return false
+		}
+		for _, idxName := range indexFiles {
+			shards, ok := readIndexedShardsFromRoot(root, subRel, idxName)
+			if !ok {
+				return false
+			}
+			for _, shard := range shards {
+				if !isRegularNonEmpty(subRel + "/" + shard) {
+					return false
+				}
 			}
 		}
 	}
-	return false
+	return true
+}
+
+// resolveCachedHFRepoSnapshot mirrors mflux PathResolution._find_complete_cached_snapshot
+// under *os.Root confinement: pinned repos require their exact pinned commit;
+// unpinned repos inspect snapshots newest-first and validate the first
+// structurally complete snapshot for components, indexed shards, and precision.
+func resolveCachedHFRepoSnapshot(hfHubCacheDir string, preset ImagePreset, repoID string) (string, bool) {
+	if strings.TrimSpace(hfHubCacheDir) == "" || !IsSafeHFRepoID(repoID) {
+		return "", false
+	}
+	expectedTier, repoUnsupported := classifyMFluxQuantTierFromRepoID(repoID, preset)
+	if repoUnsupported {
+		return "", false
+	}
+	owner, name, ok := strings.Cut(strings.TrimSpace(repoID), "/")
+	if !ok {
+		return "", false
+	}
+	repoDir := filepath.Join(filepath.Clean(hfHubCacheDir), "models--"+owner+"--"+name)
+	root, err := os.OpenRoot(repoDir)
+	if err != nil {
+		return "", false
+	}
+	defer func() { _ = root.Close() }()
+	if st, statErr := root.Stat("snapshots"); statErr != nil || !st.IsDir() {
+		return "", false
+	}
+	var revisions []string
+	if pinned := pinnedMFluxModelRevision(repoID); pinned != "" {
+		revisions = []string{pinned}
+	} else {
+		snapDir, dirErr := root.Open("snapshots")
+		if dirErr != nil {
+			return "", false
+		}
+		entries, _ := snapDir.ReadDir(64)
+		_ = snapDir.Close()
+		type datedRev struct {
+			name  string
+			mtime int64
+		}
+		dated := make([]datedRev, 0, len(entries))
+		for _, entry := range entries {
+			revName := strings.TrimSpace(entry.Name())
+			if revName == "" || strings.ContainsAny(revName, "/\\\x00") || revName == "." || revName == ".." {
+				continue
+			}
+			info, statErr := root.Stat("snapshots/" + revName)
+			if statErr != nil || !info.IsDir() {
+				continue
+			}
+			dated = append(dated, datedRev{name: revName, mtime: info.ModTime().UnixNano()})
+		}
+		slices.SortFunc(dated, func(a, b datedRev) int {
+			if a.mtime != b.mtime {
+				if a.mtime > b.mtime {
+					return -1
+				}
+				return 1
+			}
+			return strings.Compare(b.name, a.name)
+		})
+		revisions = make([]string, 0, len(dated))
+		for _, d := range dated {
+			revisions = append(revisions, d.name)
+		}
+	}
+	requiredSubdirs := requiredMFluxComponentSubdirs(preset)
+	for _, rev := range revisions {
+		snapPrefix := "snapshots/" + rev
+		if !isCompleteHFHubSnapshot(root, snapPrefix, requiredSubdirs) {
+			continue
+		}
+		stTier, stUnsupported := inspectSafetensorsQuantInRoot(root, snapPrefix)
+		if stUnsupported || (stTier != "" && expectedTier != "" && stTier != expectedTier) || (stTier == "" && expectedTier == "") {
+			return "", false
+		}
+		return filepath.Join(repoDir, "snapshots", rev), true
+	}
+	return "", false
+}
+
+func hasCachedHFRepoSnapshot(hfHubCacheDir, repoID string) bool {
+	preset, _ := LookupImagePreset(PresetFlux2Klein4BID)
+	for _, p := range BuiltinImagePresets() {
+		if strings.EqualFold(strings.TrimSpace(repoID), strings.TrimSpace(p.UpstreamRepoID)) {
+			preset = p
+			break
+		}
+	}
+	_, ok := resolveCachedHFRepoSnapshot(hfHubCacheDir, preset, repoID)
+	return ok
 }
 
 const mfluxRuntimeProbePythonSnippet = `import importlib.metadata as m, json, platform
@@ -713,16 +876,15 @@ print(json.dumps({"python": platform.python_version(), "mflux": ver("mflux"), "p
 
 func defaultProbeMFluxRuntime(ctx context.Context, binaryPath string, extraPathDirs []string) MFluxRuntimeProbe {
 	// 1. Fast path: inspect managed .installed.json via *os.Root confinement.
-	if manifestProbe, ok := readManagedMFluxManifestProbe(binaryPath); ok {
-		if manifestProbe.MFluxVersion != "" && manifestProbe.PythonVersion != "" && manifestProbe.PillowVersion != "" {
-			return manifestProbe
-		}
+	manifestProbe, hasManifest := readManagedMFluxManifestProbe(binaryPath)
+	if hasManifest && manifestProbe.MFluxVersion != "" && manifestProbe.PythonVersion != "" && manifestProbe.PillowVersion != "" {
+		return manifestProbe
 	}
 
 	// 2. Inspect script shebang (never executes compiled Go test binaries or /bin/sh stubs).
 	pythonExe := discoverPythonForMFluxScript(binaryPath, extraPathDirs)
 	if pythonExe == "" {
-		if manifestProbe, ok := readManagedMFluxManifestProbe(binaryPath); ok {
+		if hasManifest {
 			return manifestProbe
 		}
 		return MFluxRuntimeProbe{Source: "unknown"}
@@ -741,11 +903,17 @@ func defaultProbeMFluxRuntime(ctx context.Context, binaryPath string, extraPathD
 	cmd.Stderr = io.Discard
 	process.Prepare(cmd)
 	if err := process.Start(cmd); err != nil {
+		if hasManifest {
+			return manifestProbe
+		}
 		return MFluxRuntimeProbe{Source: "unknown"}
 	}
 	waitErr := process.Wait(cmd)
 	process.Release(cmd)
 	if waitErr != nil {
+		if hasManifest {
+			return manifestProbe
+		}
 		return MFluxRuntimeProbe{Source: "unknown"}
 	}
 
@@ -755,6 +923,9 @@ func defaultProbeMFluxRuntime(ctx context.Context, binaryPath string, extraPathD
 		Pillow string `json:"pillow"`
 	}
 	if err := json.Unmarshal(bytes.TrimSpace([]byte(outLimit.String())), &payload); err != nil {
+		if hasManifest {
+			return manifestProbe
+		}
 		return MFluxRuntimeProbe{Source: "unknown"}
 	}
 	return MFluxRuntimeProbe{
@@ -763,158 +934,4 @@ func defaultProbeMFluxRuntime(ctx context.Context, binaryPath string, extraPathD
 		PillowVersion: strings.TrimSpace(payload.Pillow),
 		Source:        "venv_python",
 	}
-}
-
-func readManagedMFluxManifestProbe(binaryPath string) (MFluxRuntimeProbe, bool) {
-	binDir := filepath.Dir(filepath.Clean(binaryPath))
-	binBase := strings.ToLower(filepath.Base(binDir))
-	if binBase != "bin" && binBase != "scripts" {
-		return MFluxRuntimeProbe{}, false
-	}
-	venvDir := filepath.Dir(binDir)
-	if strings.ToLower(filepath.Base(venvDir)) != "venv" {
-		return MFluxRuntimeProbe{}, false
-	}
-	engineRoot := filepath.Dir(venvDir)
-	root, err := os.OpenRoot(engineRoot)
-	if err != nil {
-		return MFluxRuntimeProbe{}, false
-	}
-	defer func() { _ = root.Close() }()
-
-	info, err := root.Lstat(".installed.json")
-	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > maxMFluxManifestBytes {
-		return MFluxRuntimeProbe{}, false
-	}
-	f, err := root.Open(".installed.json")
-	if err != nil {
-		return MFluxRuntimeProbe{}, false
-	}
-	defer func() { _ = f.Close() }()
-
-	raw, err := io.ReadAll(io.LimitReader(f, maxMFluxManifestBytes+1))
-	if err != nil || len(raw) == 0 || len(raw) > maxMFluxManifestBytes {
-		return MFluxRuntimeProbe{}, false
-	}
-	var doc struct {
-		Version       string `json:"version"`
-		PythonVersion string `json:"python_version"`
-		PillowVersion string `json:"pillow_version"`
-	}
-	if err := json.Unmarshal(raw, &doc); err != nil {
-		return MFluxRuntimeProbe{}, false
-	}
-	if strings.TrimSpace(doc.Version) == "" && strings.TrimSpace(doc.PythonVersion) == "" && strings.TrimSpace(doc.PillowVersion) == "" {
-		return MFluxRuntimeProbe{}, false
-	}
-	return MFluxRuntimeProbe{
-		MFluxVersion:  strings.TrimSpace(doc.Version),
-		PythonVersion: strings.TrimSpace(doc.PythonVersion),
-		PillowVersion: strings.TrimSpace(doc.PillowVersion),
-		Source:        "manifest",
-	}, true
-}
-
-func discoverPythonForMFluxScript(binaryPath string, extraPathDirs []string) string {
-	dir := filepath.Dir(filepath.Clean(binaryPath))
-	base := filepath.Base(filepath.Clean(binaryPath))
-	root, err := os.OpenRoot(dir)
-	if err != nil {
-		return ""
-	}
-	defer func() { _ = root.Close() }()
-
-	f, err := root.Open(base)
-	if err != nil {
-		return ""
-	}
-	buf := make([]byte, maxMFluxShebangReadBytes)
-	n, _ := io.ReadFull(f, buf)
-	_ = f.Close()
-	header := buf[:n]
-
-	// Only inspect #! scripts; compiled Mach-O/ELF/PE binaries fall back to
-	// sibling venv Python lookup only inside explicit venv/{bin,Scripts} dirs.
-	if len(header) < 3 || header[0] != '#' || header[1] != '!' {
-		return discoverVenvSiblingPython(dir)
-	}
-	line := string(header[2:])
-	if nl := strings.IndexAny(line, "\r\n"); nl >= 0 {
-		line = line[:nl]
-	}
-	fields := strings.Fields(strings.TrimSpace(line))
-	if len(fields) == 0 {
-		return ""
-	}
-
-	interp := fields[0]
-	if filepath.Base(interp) == "env" && len(fields) >= 2 {
-		target := fields[1]
-		if target == "-S" && len(fields) >= 3 {
-			target = fields[2]
-		}
-		if !isPythonExecutableName(target) || validateExecutableToken(target) != nil {
-			return ""
-		}
-		resolved, lookErr := LookPathWithFallback(target, extraPathDirs)
-		if lookErr != nil {
-			return ""
-		}
-		return resolved
-	}
-
-	if !filepath.IsAbs(interp) || validateExecutableToken(interp) != nil {
-		return ""
-	}
-	if !isPythonExecutableName(filepath.Base(interp)) {
-		return ""
-	}
-	if !isRegularExecutableBinary(interp) {
-		return ""
-	}
-	return interp
-}
-
-func discoverVenvSiblingPython(binDir string) string {
-	binBase := strings.ToLower(filepath.Base(binDir))
-	if binBase != "bin" && binBase != "scripts" {
-		return ""
-	}
-	if strings.ToLower(filepath.Base(filepath.Dir(binDir))) != "venv" {
-		return ""
-	}
-	candidates := []string{"python3", "python"}
-	if runtime.GOOS == "windows" {
-		candidates = []string{"python.exe"}
-	}
-	for _, name := range candidates {
-		cand := filepath.Join(binDir, name)
-		if isRegularExecutableBinary(cand) {
-			return cand
-		}
-	}
-	return ""
-}
-
-func isPythonExecutableName(name string) bool {
-	lower := strings.ToLower(strings.TrimSpace(name))
-	if runtime.GOOS == "windows" {
-		lower = strings.TrimSuffix(lower, ".exe")
-	}
-	if lower == "python" || lower == "python3" {
-		return true
-	}
-	if strings.HasPrefix(lower, "python3.") {
-		rest := lower[len("python3."):]
-		if rest == "" {
-			return false
-		}
-		for i := 0; i < len(rest); i++ {
-			if rest[i] < '0' || rest[i] > '9' {
-				return false
-			}
-		}
-		return true
-	}
-	return false
 }

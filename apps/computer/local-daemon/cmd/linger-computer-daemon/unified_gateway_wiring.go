@@ -1339,16 +1339,24 @@ func (a *imageGatewayAdapter) ListImageModels(_ context.Context) []unifiedgatewa
 	st := a.media.ImageStatus()
 	out := make([]unifiedgateway.ModelInfo, 0, len(st.Presets))
 	for _, preset := range st.Presets {
-		installed := st.PresetAvailability[preset.ID]
-		if st.PresetAvailability == nil {
-			installed = st.Attached
+		available := st.PresetAvailability[preset.ID]
+		runtimeInstalled := available
+		if !runtimeInstalled && st.Capabilities != nil {
+			if pc, ok := st.Capabilities.PresetCapabilities[preset.ID]; ok && pc.RuntimeInstalled != nil && *pc.RuntimeInstalled {
+				runtimeInstalled = true
+			}
 		}
-		if !installed {
+		if st.PresetAvailability == nil && !runtimeInstalled {
+			runtimeInstalled = st.Attached
+		}
+		if !runtimeInstalled {
 			continue
 		}
 		state := "idle"
 		var vram uint64
-		if st.Running && (st.ActiveModel == preset.ID || st.Attached) {
+		if !available {
+			state = "failed"
+		} else if st.Running && (st.ActiveModel == preset.ID || st.Attached) {
 			state = "loaded"
 			vram = preset.EstimatedPeakBytes
 		}

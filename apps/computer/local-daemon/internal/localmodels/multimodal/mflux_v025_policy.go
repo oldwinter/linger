@@ -1,14 +1,12 @@
 package multimodal
 
 import (
-	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"io"
 	"math/bits"
 	"os"
 	"path/filepath"
-	"slices"
 	"strconv"
 	"strings"
 )
@@ -42,8 +40,7 @@ const (
 	mfluxTier32GiBBytes uint64 = 32 * mfluxGiB
 	mfluxTier64GiBBytes uint64 = 64 * mfluxGiB
 
-	maxSafetensorsInspectFiles = 8
-	maxSafetensorsHeaderBytes  = 256 << 10
+	maxSafetensorsHeaderBytes = 256 << 10
 )
 
 type presetMemoryProfile struct {
@@ -206,16 +203,18 @@ func ResolvePreQuantizedRepoID(preset ImagePreset, quantTier string, mfluxV025 b
 // provenance, and attached-peer capability inputs used to construct an
 // MFluxExecutionPlan.
 type MFluxPolicyContext struct {
-	HostTotalMemoryBytes   uint64
-	SafeBudgetBytes        uint64
-	PinnedBaselineBytes    uint64
-	MFluxVersion           string
-	MFluxV025Supported     bool
-	HasLocalWeights        bool
-	LocalWeightsRepoID     string
-	AttachedMode           bool
-	AttachedQuantSupported bool
-	AttachedPrequantized   bool
+	HostTotalMemoryBytes       uint64
+	SafeBudgetBytes            uint64
+	PinnedBaselineBytes        uint64
+	MFluxVersion               string
+	MFluxV025Supported         bool
+	HasLocalWeights            bool
+	LocalWeightsRepoID         string
+	ManagedLocalWeights        map[string]string
+	AttachedMode               bool
+	AttachedQuantSupported     bool
+	AttachedPrequantized       bool
+	AttachedConfirmedQuantTier string
 }
 
 // MFluxExecutionPlan describes the deterministic quantization, repository,
@@ -286,8 +285,8 @@ func ResolveMFluxExecutionPlan(
 
 	// Attached HTTP peers do not automatically support per-request quantization
 	// overrides merely because a version string was probed. Reject explicit
-	// overrides before Acquire and refuse discounted q3 leases unless the peer
-	// explicitly advertises quantization-override support.
+	// overrides before Acquire, and require a confirmed effective configuration
+	// before discounting a reservation below the conservative bf16 bound.
 	if policy.AttachedMode && !policy.AttachedQuantSupported {
 		if explicitQuant != "" {
 			return MFluxExecutionPlan{}, fmt.Errorf(
@@ -295,16 +294,23 @@ func ResolveMFluxExecutionPlan(
 				ErrMFluxVersionUnsupported, explicitQuant,
 			)
 		}
-		tier := RecommendedMFluxQuantTier(policy.HostTotalMemoryBytes)
-		if quantTierRank(tier) < quantTierRank(MFluxQuantTierQ4) {
-			tier = MFluxQuantTierQ4
+		tier := MFluxQuantTierBF16
+		prequant := false
+		conversionSpike := false
+		if confirmed, parseErr := ParseMFluxQuantTier(policy.AttachedConfirmedQuantTier); parseErr == nil && confirmed != "" {
+			tier = confirmed
+			bitsVal := MFluxQuantBitsForTier(tier)
+			prequant = policy.AttachedPrequantized && bitsVal > 0
+			conversionSpike = !prequant && bitsVal > 0
 		}
 		cand := MFluxExecutionPlan{
-			PresetID:           preset.ID,
-			QuantTier:          tier,
-			QuantBits:          MFluxQuantBitsForTier(tier),
-			MFluxV025Supported: policy.MFluxV025Supported,
-			ForwardQuantToPeer: false,
+			PresetID:                preset.ID,
+			QuantTier:               tier,
+			QuantBits:               MFluxQuantBitsForTier(tier),
+			MFluxV025Supported:      policy.MFluxV025Supported,
+			PrequantizedFastPath:    prequant,
+			LegacyQuantSpikeApplies: conversionSpike,
+			ForwardQuantToPeer:      false,
 		}
 		peak, peakErr := EstimateImagePeakBytesForPlan(preset, req, cand)
 		if peakErr != nil {
@@ -326,6 +332,14 @@ func ResolveMFluxExecutionPlan(
 		var prequant bool
 		var conversionSpike bool
 		var forwardQuant bool
+		hasLocal := policy.HasLocalWeights
+		localRepoID := policy.LocalWeightsRepoID
+		if !hasLocal && len(policy.ManagedLocalWeights) > 0 {
+			if repo, ok := policy.ManagedLocalWeights[candidateTier]; ok {
+				hasLocal = true
+				localRepoID = repo
+			}
+		}
 		switch {
 		case policy.AttachedMode:
 			// Peer confirmed per-request quantization override support. Keep
@@ -335,12 +349,12 @@ func ResolveMFluxExecutionPlan(
 			prequant = policy.AttachedPrequantized && bitsVal > 0
 			conversionSpike = !prequant && bitsVal > 0
 			forwardQuant = true
-		case policy.HasLocalWeights:
+		case hasLocal:
 			prequant = bitsVal > 0
 			conversionSpike = false
 			// Retain unknown provenance when no repository was established.
-			if IsSafeHFRepoID(policy.LocalWeightsRepoID) {
-				repoID = strings.TrimSpace(policy.LocalWeightsRepoID)
+			if IsSafeHFRepoID(localRepoID) {
+				repoID = strings.TrimSpace(localRepoID)
 			}
 		default:
 			var repoPrequant bool
@@ -649,175 +663,6 @@ func classifySafetensorsQuantLevel(raw string) (tier string, unsupported bool) {
 	default:
 		return "", true
 	}
-}
-
-func readSafetensorsQuantFromRoot(root *os.Root, rel string) (tier string, unsupported bool) {
-	f, err := root.Open(filepath.FromSlash(rel))
-	if err != nil {
-		return "", false
-	}
-	defer func() { _ = f.Close() }()
-
-	var lenBuf [8]byte
-	if _, err := io.ReadFull(f, lenBuf[:]); err != nil {
-		return "", false
-	}
-	hdrLen := binary.LittleEndian.Uint64(lenBuf[:])
-	if hdrLen == 0 || hdrLen > maxSafetensorsHeaderBytes {
-		return "", false
-	}
-	hdrBytes := make([]byte, hdrLen)
-	if _, err := io.ReadFull(f, hdrBytes); err != nil {
-		return "", false
-	}
-	var parsed struct {
-		Metadata map[string]any `json:"__metadata__"`
-	}
-	if json.Unmarshal(hdrBytes, &parsed) != nil || parsed.Metadata == nil {
-		return "", false
-	}
-	rawVal, ok := parsed.Metadata["quantization_level"]
-	if !ok || rawVal == nil {
-		return "", false
-	}
-	var strVal string
-	switch v := rawVal.(type) {
-	case string:
-		strVal = strings.TrimSpace(v)
-	case float64:
-		strVal = strconv.FormatInt(int64(v), 10)
-	default:
-		strVal = strings.TrimSpace(fmt.Sprint(v))
-	}
-	if strVal == "" {
-		return "", false
-	}
-	return classifySafetensorsQuantLevel(strVal)
-}
-
-func collectSafetensorsCandidates(root *os.Root, prefix string) []string {
-	seen := make(map[string]struct{}, maxSafetensorsInspectFiles)
-	out := make([]string, 0, maxSafetensorsInspectFiles)
-	addRel := func(rel string) {
-		if len(out) >= maxSafetensorsInspectFiles {
-			return
-		}
-		clean := strings.TrimPrefix(strings.TrimSpace(rel), "./")
-		if prefix != "" {
-			clean = prefix + "/" + clean
-		}
-		if !isSafeRelModelPath(clean) {
-			return
-		}
-		if _, dup := seen[clean]; dup {
-			return
-		}
-		seen[clean] = struct{}{}
-		out = append(out, clean)
-	}
-
-	// Read sharded transformer index when present so multi-shard checkpoints
-	// such as diffusion_pytorch_model-00001-of-00002.safetensors are inspected.
-	indexRel := "transformer/model.safetensors.index.json"
-	if prefix != "" {
-		indexRel = prefix + "/" + indexRel
-	}
-	if f, err := root.Open(filepath.FromSlash(indexRel)); err == nil {
-		raw, rerr := io.ReadAll(io.LimitReader(f, maxSafetensorsHeaderBytes+1))
-		_ = f.Close()
-		if rerr == nil && len(raw) > 0 && len(raw) <= maxSafetensorsHeaderBytes {
-			var idxDoc struct {
-				WeightMap map[string]string `json:"weight_map"`
-			}
-			if json.Unmarshal(raw, &idxDoc) == nil && len(idxDoc.WeightMap) > 0 {
-				shards := make([]string, 0, len(idxDoc.WeightMap))
-				shardSeen := make(map[string]struct{}, 8)
-				for _, shard := range idxDoc.WeightMap {
-					trimmed := strings.TrimSpace(shard)
-					if trimmed == "" || !strings.HasSuffix(strings.ToLower(trimmed), ".safetensors") {
-						continue
-					}
-					if _, dup := shardSeen[trimmed]; dup {
-						continue
-					}
-					shardSeen[trimmed] = struct{}{}
-					shards = append(shards, trimmed)
-				}
-				slices.Sort(shards)
-				for _, shard := range shards {
-					addRel("transformer/" + shard)
-				}
-			}
-		}
-	}
-
-	for _, rel := range []string{
-		"transformer/0.safetensors",
-		"transformer/model.safetensors",
-		"model.safetensors",
-	} {
-		addRel(rel)
-	}
-
-	scanDir := func(sub string) {
-		dirRel := sub
-		if prefix != "" {
-			if dirRel == "" {
-				dirRel = prefix
-			} else {
-				dirRel = prefix + "/" + dirRel
-			}
-		}
-		openTarget := "."
-		if dirRel != "" {
-			openTarget = filepath.FromSlash(dirRel)
-		}
-		d, err := root.Open(openTarget)
-		if err != nil {
-			return
-		}
-		entries, err := d.ReadDir(64)
-		_ = d.Close()
-		if err != nil {
-			return
-		}
-		names := make([]string, 0, len(entries))
-		for _, entry := range entries {
-			if !entry.IsDir() && strings.HasSuffix(strings.ToLower(entry.Name()), ".safetensors") {
-				names = append(names, entry.Name())
-			}
-		}
-		slices.Sort(names)
-		for _, name := range names {
-			if sub == "" {
-				addRel(name)
-			} else {
-				addRel(sub + "/" + name)
-			}
-		}
-	}
-	scanDir("transformer")
-	scanDir("")
-	return out
-}
-
-func inspectSafetensorsQuantInRoot(root *os.Root, prefix string) (tier string, unsupported bool) {
-	candidates := collectSafetensorsCandidates(root, prefix)
-	detected := ""
-	for _, rel := range candidates {
-		t, bad := readSafetensorsQuantFromRoot(root, rel)
-		if bad {
-			return "", true
-		}
-		if t == "" {
-			continue
-		}
-		if detected != "" && detected != t {
-			return "", true
-		}
-		detected = t
-	}
-	return detected, false
 }
 
 func inspectLocalModelWeights(trustedRoot, candidateDir string, preset ImagePreset) (localMFluxWeights, bool) {

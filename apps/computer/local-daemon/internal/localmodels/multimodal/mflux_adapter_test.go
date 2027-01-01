@@ -104,6 +104,9 @@ func runMockMFluxHelperProcess(args []string) {
 			_ = os.WriteFile(argsFile, encoded, 0o600)
 		}
 	}
+	if cacheFile := os.Getenv("LINGER_TEST_HF_CACHE_PROBE_FILE"); cacheFile != "" {
+		_ = os.WriteFile(cacheFile, []byte(os.Getenv("HF_HUB_CACHE")), 0o600)
+	}
 	if probeFile := os.Getenv("LINGER_TEST_SECRET_PROBE_FILE"); probeFile != "" {
 		leaked := os.Getenv("LINGER_AUDIT_HOST_SECRET") != "" ||
 			os.Getenv("AWS_SECRET_ACCESS_KEY") != "" ||
@@ -594,6 +597,13 @@ func TestMFluxAttachedMockServerAndValidation(t *testing.T) {
 		BaseURL:    srv.URL,
 		HTTPClient: srv.Client(),
 		Arbiter:    arbiter,
+		RuntimeProbe: func(context.Context, string) (MFluxRuntimeProbe, error) {
+			return MFluxRuntimeProbe{
+				Source:                       "attached",
+				ConfirmedQuantTier:           MFluxQuantTierQ4,
+				SupportsPrequantizedFastPath: true,
+			}, nil
+		},
 	})
 	if err != nil {
 		t.Fatalf("NewMFluxAdapter attached: %v", err)

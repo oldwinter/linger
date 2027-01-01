@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels/multimodal"
+	wire "github.com/simplexai-labs/linger/contracts-go/runnergateway"
 )
 
 func TestLocalMediaMFluxV025StatusContractAndPillowSecurityFloor(t *testing.T) {
@@ -405,4 +406,163 @@ func TestLocalMediaMFluxV025StatusParityAndOffline503Classification(t *testing.T
 	if offErr.Error.Code != multimodal.CodeMFluxLocalWeightsUnavailable {
 		t.Fatalf("error.code = %q, want %q", offErr.Error.Code, multimodal.CodeMFluxLocalWeightsUnavailable)
 	}
+}
+
+// TestLocalMediaProductionConstructorRequiresVerifiedPythonAndPillow reproduces
+// R1 Finding 3 (P1): NewLocalMediaService must enforce verified Python >= 3.11
+// and Pillow >= 13.0.0 on its default one-shot MFluxAdapter so incomplete or
+// unverified runtimes fail closed before Acquire without evicting resident LLMs.
+func TestLocalMediaProductionConstructorRequiresVerifiedPythonAndPillow(t *testing.T) {
+	// Not parallel because subtests set LINGER_LOCAL_MEDIA_MFLUX_BIN.
+	incompleteCases := []struct {
+		name     string
+		manifest map[string]any
+	}{
+		{name: "unknown_runtime_no_manifest", manifest: nil},
+		{name: "mflux_0_25_0_alone", manifest: map[string]any{"engine_id": "mflux", "version": "0.25.0"}},
+		{name: "python_3_12_alone", manifest: map[string]any{"engine_id": "mflux", "python_version": "3.12.8"}},
+		{name: "pillow_13_0_0_alone", manifest: map[string]any{"engine_id": "mflux", "pillow_version": "13.0.0"}},
+	}
+
+	for _, tc := range incompleteCases {
+		t.Run(tc.name, func(t *testing.T) {
+			engineRoot := filepath.Join(t.TempDir(), "multimodal", "mflux")
+			binDir := filepath.Join(engineRoot, "venv", "bin")
+			if err := os.MkdirAll(binDir, 0o700); err != nil {
+				t.Fatalf("mkdir binDir: %v", err)
+			}
+			binPath := filepath.Join(binDir, multimodal.MFluxFlux2CLI)
+			if err := os.WriteFile(binPath, []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
+				t.Fatalf("write stub binary: %v", err)
+			}
+			if tc.manifest != nil {
+				raw, _ := json.Marshal(tc.manifest)
+				if err := os.WriteFile(filepath.Join(engineRoot, ".installed.json"), raw, 0o600); err != nil {
+					t.Fatalf("write manifest: %v", err)
+				}
+			}
+			t.Setenv("LINGER_LOCAL_MEDIA_MFLUX_BIN", binPath)
+
+			var unloadCount int
+			llmCtrl := multimodal.NewSnapshotLLMController(
+				func() *wire.LocalModelsSnapshot {
+					return &wire.LocalModelsSnapshot{
+						Available: true,
+						Models: []wire.LocalModel{
+							{ID: "gpt-oss-20b-MXFP4-Q8", Engine: "omlx", State: "loaded", MemoryBytes: 14 << 30},
+						},
+					}
+				},
+				func(context.Context, string) error {
+					unloadCount++
+					return nil
+				},
+			)
+			arb := multimodal.NewMemoryArbiter(multimodal.ArbiterConfig{
+				HostTotalMemoryBytes: 24 << 30,
+				PinnedBytes:          multimodal.DefaultPinnedReserveBytes,
+				LLM:                  llmCtrl,
+			})
+			defer arb.Close()
+
+			svc, err := NewLocalMediaService(LocalMediaOptions{
+				Arbiter:        arb,
+				StateDirectory: t.TempDir(),
+			})
+			if err != nil {
+				t.Fatalf("NewLocalMediaService: %v", err)
+			}
+			if err := svc.Start(); err != nil {
+				t.Fatalf("Start: %v", err)
+			}
+			defer func() {
+				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				defer cancel()
+				_ = svc.Close(ctx)
+			}()
+
+			st := svc.ImageStatus()
+			if st.SecurityFloorOK == nil || *st.SecurityFloorOK {
+				t.Fatalf("%s: expected security_floor_ok=false in production status, got %+v", tc.name, st)
+			}
+			if st.PresetAvailability[multimodal.PresetFlux2Klein4BID] {
+				t.Fatalf("%s: expected preset unavailable under incomplete floor", tc.name)
+			}
+
+			client := &http.Client{Timeout: 5 * time.Second}
+			req, _ := http.NewRequestWithContext(
+				t.Context(),
+				http.MethodPost,
+				svc.GatewayURL()+"/v1/local-media/images/generations",
+				bytes.NewReader([]byte(`{"model":"flux2-klein-4b","prompt":"must block unverified production floor"}`)),
+			)
+			req.Header.Set("Authorization", "Bearer "+svc.BearerToken())
+			req.Header.Set("Content-Type", "application/json")
+			resp, err := client.Do(req)
+			if err != nil {
+				t.Fatalf("POST generate: %v", err)
+			}
+			body, _ := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusServiceUnavailable {
+				t.Fatalf("%s: status = %d, want 503; body=%s", tc.name, resp.StatusCode, string(body))
+			}
+			var errEnv struct {
+				Error struct {
+					Code string `json:"code"`
+				} `json:"error"`
+			}
+			if err := json.Unmarshal(body, &errEnv); err != nil {
+				t.Fatalf("decode error JSON: %v", err)
+			}
+			if errEnv.Error.Code != multimodal.CodeMFluxSecurityFloorBlocked {
+				t.Fatalf("%s: error.code = %q, want %q", tc.name, errEnv.Error.Code, multimodal.CodeMFluxSecurityFloorBlocked)
+			}
+			if unloadCount != 0 {
+				t.Fatalf("%s: incomplete production floor evicted LLM %d times, want 0", tc.name, unloadCount)
+			}
+		})
+	}
+
+	t.Run("verified_python_3_11_and_pillow_13_passes_production_floor", func(t *testing.T) {
+		engineRoot := filepath.Join(t.TempDir(), "multimodal", "mflux")
+		binDir := filepath.Join(engineRoot, "venv", "bin")
+		if err := os.MkdirAll(binDir, 0o700); err != nil {
+			t.Fatalf("mkdir binDir: %v", err)
+		}
+		binPath := filepath.Join(binDir, multimodal.MFluxFlux2CLI)
+		if err := os.WriteFile(binPath, []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
+			t.Fatalf("write stub binary: %v", err)
+		}
+		raw, _ := json.Marshal(map[string]any{
+			"engine_id":      "mflux",
+			"version":        "0.25.0",
+			"python_version": "3.11.0",
+			"pillow_version": "13.0.0",
+		})
+		if err := os.WriteFile(filepath.Join(engineRoot, ".installed.json"), raw, 0o600); err != nil {
+			t.Fatalf("write verified manifest: %v", err)
+		}
+		t.Setenv("LINGER_LOCAL_MEDIA_MFLUX_BIN", binPath)
+
+		svc, err := NewLocalMediaService(LocalMediaOptions{
+			StateDirectory: t.TempDir(),
+		})
+		if err != nil {
+			t.Fatalf("NewLocalMediaService verified: %v", err)
+		}
+		defer func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			_ = svc.Close(ctx)
+		}()
+
+		st := svc.ImageStatus()
+		if st.SecurityFloorOK == nil || !*st.SecurityFloorOK {
+			t.Fatalf("expected security_floor_ok=true for verified manifest, got %+v", st)
+		}
+		if !st.PresetAvailability[multimodal.PresetFlux2Klein4BID] {
+			t.Fatalf("expected flux2 preset available for verified manifest, got %+v", st.PresetAvailability)
+		}
+	})
 }

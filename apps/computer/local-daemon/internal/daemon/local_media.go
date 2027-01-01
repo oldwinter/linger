@@ -230,10 +230,11 @@ func NewLocalMediaService(opts LocalMediaOptions) (*LocalMediaService, error) {
 	if mflux == nil {
 		var err error
 		mflux, err = multimodal.NewMFluxAdapter(multimodal.MFluxConfig{
-			BinaryPath:    strings.TrimSpace(os.Getenv("LINGER_LOCAL_MEDIA_MFLUX_BIN")),
-			ExtraPathDirs: extraPathDirs,
-			ModelBaseDir:  modelBaseDir,
-			Arbiter:       arbiter,
+			BinaryPath:                   strings.TrimSpace(os.Getenv("LINGER_LOCAL_MEDIA_MFLUX_BIN")),
+			ExtraPathDirs:                extraPathDirs,
+			ModelBaseDir:                 modelBaseDir,
+			Arbiter:                      arbiter,
+			RequireVerifiedSecurityFloor: true,
 		})
 		if err != nil {
 			return nil, err

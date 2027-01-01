@@ -77,6 +77,13 @@ func TestLocalMediaGatewayEndToEndWithMockMFlux(t *testing.T) {
 		BaseURL:    mockMFlux.URL,
 		HTTPClient: mockMFlux.Client(),
 		Arbiter:    arbiter,
+		RuntimeProbe: func(context.Context, string) (multimodal.MFluxRuntimeProbe, error) {
+			return multimodal.MFluxRuntimeProbe{
+				Source:                       "attached",
+				ConfirmedQuantTier:           multimodal.MFluxQuantTierQ4,
+				SupportsPrequantizedFastPath: true,
+			}, nil
+		},
 	})
 	if err != nil {
 		t.Fatalf("NewMFluxAdapter: %v", err)

@@ -1,8 +1,13 @@
 package multimodal
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -362,6 +367,7 @@ type MFluxRuntimeProbe struct {
 	PythonVersion                string `json:"python_version,omitempty"`
 	PillowVersion                string `json:"pillow_version,omitempty"`
 	Source                       string `json:"source,omitempty"`
+	ConfirmedQuantTier           string `json:"confirmed_quant_tier,omitempty"`
 	SupportsRequestQuantization  bool   `json:"supports_request_quantization,omitempty"`
 	SupportsPrequantizedFastPath bool   `json:"supports_prequantized_fast_path,omitempty"`
 }
@@ -401,7 +407,9 @@ type MFluxPresetCapability struct {
 	MFluxVersion          string   `json:"mflux_version,omitempty"`
 	PythonVersion         string   `json:"python_version,omitempty"`
 	PillowVersion         string   `json:"pillow_version,omitempty"`
+	RuntimeInstalled      *bool    `json:"runtime_installed,omitempty"`
 	SecurityFloorOK       *bool    `json:"security_floor_ok,omitempty"`
+	OfflineReady          *bool    `json:"offline_ready,omitempty"`
 	PrequantizedSupported *bool    `json:"prequantized_supported,omitempty"`
 	EffectiveQuantTier    string   `json:"effective_quant_tier,omitempty"`
 	InstalledQuantTiers   []string `json:"installed_quant_tiers,omitempty"`
@@ -699,9 +707,12 @@ func (tr *aggregateMFluxFloorTracker) add(candidate MFluxSecurityFloorStatus) {
 
 func (tr *aggregateMFluxFloorTracker) finalize(requireVerified bool) (floor MFluxSecurityFloorStatus, prequantPtr *bool, pillowVulnPtr *bool) {
 	if !tr.hasAny {
-		floor = EvaluateMFluxSecurityFloor(MFluxRuntimeProbe{}, requireVerified)
+		// When no mflux binary or attached peer is present, do not emit an
+		// unverified-runtime advisory for an absent engine.
+		floor = EvaluateMFluxSecurityFloor(MFluxRuntimeProbe{}, false)
 		return floor, nil, nil
 	}
+	_ = requireVerified
 	floor = tr.floor
 
 	// Omit ambiguous aggregate version or capability booleans when probed
@@ -736,6 +747,8 @@ func (tr *aggregateMFluxFloorTracker) finalize(requireVerified bool) (floor MFlu
 
 func buildPresetCapability(
 	floor MFluxSecurityFloorStatus,
+	runtimeInstalled bool,
+	offlineReady bool,
 	effectiveTier string,
 	installedTiers []string,
 ) MFluxPresetCapability {
@@ -743,7 +756,9 @@ func buildPresetCapability(
 		MFluxVersion:        floor.MFluxVersion,
 		PythonVersion:       floor.PythonVersion,
 		PillowVersion:       floor.PillowVersion,
+		RuntimeInstalled:    optionalBoolPtr(runtimeInstalled),
 		SecurityFloorOK:     optionalBoolPtr(floor.OK),
+		OfflineReady:        optionalBoolPtr(offlineReady),
 		EffectiveQuantTier:  effectiveTier,
 		InstalledQuantTiers: installedTiers,
 	}
@@ -751,4 +766,158 @@ func buildPresetCapability(
 		pc.PrequantizedSupported = optionalBoolPtr(floor.MFluxV025Supported)
 	}
 	return pc
+}
+
+func readManagedMFluxManifestProbe(binaryPath string) (MFluxRuntimeProbe, bool) {
+	binDir := filepath.Dir(filepath.Clean(binaryPath))
+	binBase := strings.ToLower(filepath.Base(binDir))
+	if binBase != "bin" && binBase != "scripts" {
+		return MFluxRuntimeProbe{}, false
+	}
+	venvDir := filepath.Dir(binDir)
+	if strings.ToLower(filepath.Base(venvDir)) != "venv" {
+		return MFluxRuntimeProbe{}, false
+	}
+	engineRoot := filepath.Dir(venvDir)
+	root, err := os.OpenRoot(engineRoot)
+	if err != nil {
+		return MFluxRuntimeProbe{}, false
+	}
+	defer func() { _ = root.Close() }()
+
+	info, err := root.Lstat(".installed.json")
+	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > maxMFluxManifestBytes {
+		return MFluxRuntimeProbe{}, false
+	}
+	f, err := root.Open(".installed.json")
+	if err != nil {
+		return MFluxRuntimeProbe{}, false
+	}
+	defer func() { _ = f.Close() }()
+
+	raw, err := io.ReadAll(io.LimitReader(f, maxMFluxManifestBytes+1))
+	if err != nil || len(raw) == 0 || len(raw) > maxMFluxManifestBytes {
+		return MFluxRuntimeProbe{}, false
+	}
+	var doc struct {
+		Version       string `json:"version"`
+		PythonVersion string `json:"python_version"`
+		PillowVersion string `json:"pillow_version"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return MFluxRuntimeProbe{}, false
+	}
+	if strings.TrimSpace(doc.Version) == "" && strings.TrimSpace(doc.PythonVersion) == "" && strings.TrimSpace(doc.PillowVersion) == "" {
+		return MFluxRuntimeProbe{}, false
+	}
+	return MFluxRuntimeProbe{
+		MFluxVersion:  strings.TrimSpace(doc.Version),
+		PythonVersion: strings.TrimSpace(doc.PythonVersion),
+		PillowVersion: strings.TrimSpace(doc.PillowVersion),
+		Source:        "manifest",
+	}, true
+}
+
+func discoverPythonForMFluxScript(binaryPath string, extraPathDirs []string) string {
+	dir := filepath.Dir(filepath.Clean(binaryPath))
+	base := filepath.Base(filepath.Clean(binaryPath))
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return ""
+	}
+	defer func() { _ = root.Close() }()
+
+	f, err := root.Open(base)
+	if err != nil {
+		return ""
+	}
+	buf := make([]byte, maxMFluxShebangReadBytes)
+	n, _ := io.ReadFull(f, buf)
+	_ = f.Close()
+	header := buf[:n]
+
+	// Only inspect #! scripts; compiled Mach-O/ELF/PE binaries fall back to
+	// sibling venv Python lookup only inside explicit venv/{bin,Scripts} dirs.
+	if len(header) < 3 || header[0] != '#' || header[1] != '!' {
+		return discoverVenvSiblingPython(dir)
+	}
+	line := string(header[2:])
+	if nl := strings.IndexAny(line, "\r\n"); nl >= 0 {
+		line = line[:nl]
+	}
+	fields := strings.Fields(strings.TrimSpace(line))
+	if len(fields) == 0 {
+		return ""
+	}
+
+	interp := fields[0]
+	if filepath.Base(interp) == "env" && len(fields) >= 2 {
+		target := fields[1]
+		if target == "-S" && len(fields) >= 3 {
+			target = fields[2]
+		}
+		if !isPythonExecutableName(target) || validateExecutableToken(target) != nil {
+			return ""
+		}
+		resolved, lookErr := LookPathWithFallback(target, extraPathDirs)
+		if lookErr != nil {
+			return ""
+		}
+		return resolved
+	}
+
+	if !filepath.IsAbs(interp) || validateExecutableToken(interp) != nil {
+		return ""
+	}
+	if !isPythonExecutableName(filepath.Base(interp)) {
+		return ""
+	}
+	if !isRegularExecutableBinary(interp) {
+		return ""
+	}
+	return interp
+}
+
+func discoverVenvSiblingPython(binDir string) string {
+	binBase := strings.ToLower(filepath.Base(binDir))
+	if binBase != "bin" && binBase != "scripts" {
+		return ""
+	}
+	if strings.ToLower(filepath.Base(filepath.Dir(binDir))) != "venv" {
+		return ""
+	}
+	candidates := []string{"python3", "python"}
+	if runtime.GOOS == "windows" {
+		candidates = []string{"python.exe"}
+	}
+	for _, name := range candidates {
+		cand := filepath.Join(binDir, name)
+		if isRegularExecutableBinary(cand) {
+			return cand
+		}
+	}
+	return ""
+}
+
+func isPythonExecutableName(name string) bool {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	if runtime.GOOS == "windows" {
+		lower = strings.TrimSuffix(lower, ".exe")
+	}
+	if lower == "python" || lower == "python3" {
+		return true
+	}
+	if strings.HasPrefix(lower, "python3.") {
+		rest := lower[len("python3."):]
+		if rest == "" {
+			return false
+		}
+		for i := 0; i < len(rest); i++ {
+			if rest[i] < '0' || rest[i] > '9' {
+				return false
+			}
+		}
+		return true
+	}
+	return false
 }
