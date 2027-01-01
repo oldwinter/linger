@@ -31,12 +31,8 @@
     "eaveDismissNotice": "关闭此提示",
     "shellDemotedEngineeringLabel": "可切换至完整视图",
     "shellDemotedEngineeringAction": "切换",
-    "shellDemotedMeetingLabel": "会议录音播放中",
-    "headerPinnedMessages": "置顶消息",
     "headerPinnedMessagesWithCount": "置顶消息（{count}）",
     "headerWorkingFolderSection": "工作区",
-    "headerWorkingFolder": "工作文件夹",
-    "headerNewSideChat": "新建旁聊",
-    "headerArchivedSideChats": "查看已归档旁聊"
+    "headerWorkingFolder": "工作文件夹"
   }
 }

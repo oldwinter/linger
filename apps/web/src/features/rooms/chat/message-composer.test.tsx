@@ -3507,6 +3507,37 @@ describe("MessageComposer history", () => {
     expect(groupLeftTools).not.toHaveClass("flex-1");
   });
 
+  it("resets pendingTemplatesOpen latch when the slash query is cleared before retyping /", () => {
+    render(
+      <MessageComposer
+        onSend={vi.fn()}
+        renderPlusMenu={(ctx) => (
+          <button
+            data-testid="trigger-templates-test"
+            onClick={ctx.onOpenTemplates}
+            type="button"
+          >
+            Templates
+          </button>
+        )}
+      />,
+    );
+
+    const editor = screen.getByRole("textbox");
+    fireEvent.click(screen.getByTestId("trigger-templates-test"));
+    expect(editor).toHaveValue("/");
+
+    // Clear the slash query completely; latch must reset so typing `/` later does
+    // not force the templates pane open automatically.
+    fireEvent.change(editor, {
+      target: { value: "", selectionStart: 0, selectionEnd: 0 },
+    });
+    fireEvent.change(editor, {
+      target: { value: "/", selectionStart: 1, selectionEnd: 1 },
+    });
+    expect(screen.queryByRole("dialog", { name: /Templates/i })).toBeNull();
+  });
+
   it("shows each Agent's host computer name in the @ mention picker when multiple computers are connected", () => {
     render(
       <MessageComposer

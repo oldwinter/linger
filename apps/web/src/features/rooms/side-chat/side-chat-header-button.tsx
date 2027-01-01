@@ -129,7 +129,11 @@ export function SideChatHeaderButton({
       </Button>
       <span aria-hidden="true" className="h-3.5 w-px shrink-0 bg-border/50" />
       <ActionMenu
-        buttonClassName="flex size-8 shrink-0 items-center justify-center rounded-l-none rounded-r-lg text-app-muted transition-colors hover:bg-app-hover hover:text-app-ink aria-expanded:bg-app-hover aria-expanded:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
+        buttonClassName={
+          compact
+            ? "flex h-8 w-5 shrink-0 items-center justify-center rounded-l-none rounded-r-lg text-app-muted transition-colors hover:bg-app-hover hover:text-app-ink aria-expanded:bg-app-hover aria-expanded:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
+            : "flex size-8 shrink-0 items-center justify-center rounded-l-none rounded-r-lg text-app-muted transition-colors hover:bg-app-hover hover:text-app-ink aria-expanded:bg-app-hover aria-expanded:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
+        }
         label={t(sideChatMessages.sideChatMenuAria)}
         menuClassName="app-popover-card fixed z-[100] w-[280px] p-1"
         placement="bottom-end"

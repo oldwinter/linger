@@ -679,14 +679,18 @@ describe("RoomSurface command availability", () => {
     );
   });
 
-  it("converges direct Agent overflow menu to non-duplicated sectioned items (including Side Chat), keeps Copy link before lifecycle, and enforces <= 4 header right controls", async () => {
+  it("converges direct Agent overflow menu to 3 non-duplicated sectioned items, keeps Copy link before lifecycle, and enforces <= 4 top-level header right controls", async () => {
     await renderRoomSurface("room-dm-codex");
     const rightControls = await screen.findByTestId(
       "room-header-right-controls",
     );
-    expect(
-      within(rightControls).getAllByRole("button").length,
-    ).toBeLessThanOrEqual(4);
+    const visibleTopLevelControls = Array.from(rightControls.children).filter(
+      (child) =>
+        child.tagName === "BUTTON" ||
+        child.getAttribute("data-testid") === "side-chat-split-button" ||
+        child.querySelector(":scope > button") !== null,
+    );
+    expect(visibleTopLevelControls.length).toBeLessThanOrEqual(4);
     fireEvent.click(
       await screen.findByRole("button", {
         name: translate(roomListMessages.moreActions, { name: "Codex" }),
@@ -702,10 +706,7 @@ describe("RoomSurface command availability", () => {
       within(menu).getByRole("group", { name: "Notifications & view" }),
     ).toBeVisible();
     expect(within(menu).queryByRole("group", { name: "Lifecycle" })).toBeNull();
-    expect(within(menu).getAllByRole("menuitem")).toHaveLength(4);
-    expect(
-      within(menu).getByRole("menuitem", { name: "New side chat" }),
-    ).toBeVisible();
+    expect(within(menu).getAllByRole("menuitem")).toHaveLength(3);
     expect(screen.queryByRole("link", { name: "Watch the work" })).toBeNull();
     expect(
       screen.queryByRole("menuitem", { name: /^Steer this run/ }),

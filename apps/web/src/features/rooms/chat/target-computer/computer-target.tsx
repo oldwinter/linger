@@ -133,7 +133,9 @@ export function useComputerTarget({
     id,
     selected,
     shortId: id ? shortId(id, computers) : "",
-    openPicker: () => setOpen(true),
+    noticeKey: text
+      ? `${id ?? ""}:${showReview ? "bound" : "problem"}:${text}`
+      : "",
     notice: text ? (
       <ChatComposerNotice
         tone="warning"

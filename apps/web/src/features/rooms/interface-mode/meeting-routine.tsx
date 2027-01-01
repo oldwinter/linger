@@ -1,5 +1,5 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { ArrowDown01Icon, Cancel01Icon } from "@hugeicons/core-free-icons";
 import { ActionMenu } from "@/components/ui/action-menu";
 import { Icon } from "@/components/ui/icon";
@@ -20,6 +20,13 @@ import {
   isScheduled,
   isEditableRoutine,
 } from "../task-sidebar/routine-cadence";
+import {
+  isMeetingRoutineVisible,
+  meetingRoutineDismissKey,
+  meetingRoutineStorageKey,
+  readMeetingRoutineDismissed,
+  readStoredMeetingRoutineId,
+} from "./meeting-routine-visibility";
 import { modeMessages as m } from "./mode.messages";
 
 export function MeetingRoutine({
@@ -29,10 +36,14 @@ export function MeetingRoutine({
   roomName,
   agent,
   onDismiss,
+  onEditingChange,
+  onSavedIdChange,
   suggest = true,
   busy = false,
 }: {
   onDismiss?: () => void;
+  onEditingChange?: (editing: boolean) => void;
+  onSavedIdChange?: (savedId: string | null) => void;
   suggest?: boolean;
   busy?: boolean;
   accountId: string;
@@ -45,37 +56,31 @@ export function MeetingRoutine({
   const { client } = useTeamHubRuntime();
   const cache = useQueryClient();
   // Only keep the link locally. The server owns the schedule and instructions.
-  const key =
-    "linger.meeting-routine.v1:" +
-    [accountId, tenantId, roomId].map(encodeURIComponent).join(":");
-  const dismissKey = key + ":dismissed";
-  const [dismissed, setDismissed] = useState(() => {
-    try {
-      return localStorage.getItem(dismissKey) === "1";
-    } catch {
-      return false;
-    }
-  });
+  const key = meetingRoutineStorageKey(accountId, tenantId, roomId);
+  const dismissKey = meetingRoutineDismissKey(accountId, tenantId, roomId);
+  const [dismissed, setDismissed] = useState(() =>
+    readMeetingRoutineDismissed(accountId, tenantId, roomId),
+  );
   function dismiss() {
     setDismissed(true);
-    onDismiss?.();
     try {
       localStorage.setItem(dismissKey, "1");
     } catch {
       // Keep the dismissal for this visit.
     }
+    onDismiss?.();
   }
   const [editing, setEditing] = useState<{
     meeting?: boolean;
     routine?: TeamHubScheduledRoutine;
   }>();
-  const [savedId, setSavedId] = useState(() => {
-    try {
-      return localStorage.getItem(key);
-    } catch {
-      return null;
-    }
-  });
+  const isEditingRoutine = Boolean(editing);
+  useEffect(() => {
+    onEditingChange?.(isEditingRoutine);
+  }, [isEditingRoutine, onEditingChange]);
+  const [savedId, setSavedId] = useState(() =>
+    readStoredMeetingRoutineId(accountId, tenantId, roomId),
+  );
   const query = useQuery({
     ...roomRoutinesQueryOptions(client, tenantId, roomId),
     enabled: Boolean(savedId),
@@ -90,10 +95,14 @@ export function MeetingRoutine({
       })
     : "";
   if (
-    !editing &&
-    (busy ||
-      (savedId && query.isLoading) ||
-      (!routine && (!suggest || dismissed)))
+    !isMeetingRoutineVisible({
+      busy,
+      dismissed,
+      editing: Boolean(editing),
+      hasSavedRoutine: Boolean(routine),
+      loadingSavedRoutine: Boolean(savedId && query.isLoading),
+      suggest,
+    })
   )
     return null;
   return (
@@ -169,6 +178,7 @@ export function MeetingRoutine({
             setEditing(undefined);
             if (next && isScheduled(next)) {
               setSavedId(next.id);
+              onSavedIdChange?.(next.id);
               try {
                 localStorage.setItem(key, next.id);
               } catch {

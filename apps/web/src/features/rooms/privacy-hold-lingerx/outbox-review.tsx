@@ -10,6 +10,32 @@ import {
   writeRoomComposerDraft,
 } from "../room-drafts";
 
+/**
+ * Shared predicate identifying an unconfirmed outbox item that requires
+ * explicit membership review (e.g. after `ROOM_MEMBERS_CHANGED` clears the
+ * composer draft while marking the queued outbox message `reviewRequired`).
+ */
+interface OutboxReviewItem {
+  readonly confirmedMessageId?: string;
+  readonly expectedMembership?: readonly unknown[];
+  readonly reviewRequired?: boolean;
+}
+
+export function findPendingOutboxReview<T extends OutboxReviewItem>(
+  outgoing: readonly T[] | undefined,
+  audience: readonly unknown[] | undefined,
+): T | undefined {
+  if (!audience) return undefined;
+  return outgoing?.find(
+    (item) =>
+      !item.confirmedMessageId &&
+      (item.reviewRequired ||
+        (item.expectedMembership &&
+          JSON.stringify(item.expectedMembership) !==
+            JSON.stringify(audience))),
+  );
+}
+
 export function OutboxReview({
   privacy,
   delivery,
@@ -22,16 +48,8 @@ export function OutboxReview({
   draftScope: RoomDraftScope;
 }) {
   const { audience } = privacy;
-  if (!audience) return null;
-  const pending = delivery.outgoing?.find(
-    (item) =>
-      !item.confirmedMessageId &&
-      (item.reviewRequired ||
-        (item.expectedMembership &&
-          JSON.stringify(item.expectedMembership) !==
-            JSON.stringify(audience))),
-  );
-  if (!pending) return null;
+  const pending = findPendingOutboxReview(delivery.outgoing, audience);
+  if (!audience || !pending) return null;
   const busy = pending.status === "sending";
   // This editor can restore text, mentions and files, but no reply target.
   const canEdit =

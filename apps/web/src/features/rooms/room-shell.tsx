@@ -45,16 +45,12 @@ import {
 } from "@/features/desktop-update/desktop-update-entry";
 import { SetupTelemetryEntry } from "@/features/setup-telemetry/setup-telemetry-entry";
 import { isTowerHash } from "@/features/live-studio/studio-hash";
-import { authMessages } from "@/features/auth/auth.messages";
 import { setCleanupScope } from "./safe-cleanup-lingerx/cleanup-session";
 import { useLogout } from "@/features/auth/use-logout";
 
 import { Button } from "@/components/ui/button";
 import { AirgapProvider } from "@/features/airgap/airgap-context";
-import {
-  CoreModulesProvider,
-  useCoreModuleEnabled,
-} from "@/features/core-modules/core-modules-context";
+import { CoreModulesProvider } from "@/features/core-modules/core-modules-context";
 import { DeveloperModeProvider } from "@/features/developer-mode/developer-mode-context";
 import { DeveloperDebugPanelHost } from "@/features/developer-mode/developer-mode-host";
 import { readExperimentalFeatures } from "@/features/labs/experimental-features-store";
@@ -94,8 +90,6 @@ import { pickLandingRoom, readLastRoom } from "./last-room";
 import { InterfaceContext } from "./interface-mode/workspace-context";
 import { useInterfacePreferences } from "./interface-mode/use-interface-preferences";
 import { useInterfaceReturnToChat } from "./interface-mode/use-return-to-chat";
-import { EngineeringRouteBanner } from "./interface-mode/engineering-route-banner";
-import { isEngineeringOnlyRoute } from "./interface-mode/layout-policy";
 import { ComposerTools } from "./interface-mode/mode-controls";
 import { useActionCenterShortcut } from "./action-center-shortcut";
 import {
@@ -122,18 +116,16 @@ import { shouldAutoCollapseRoomList } from "./task-sidebar/panel-width";
 import { RoomShellBridges } from "./room-shell-bridges";
 import { VoiceControlProvider } from "./voice-control/voice-backend-provider";
 
+import { VoiceModeSessionProvider } from "./chat/voice-mode/voice-mode-session";
 import {
-  useOptionalVoiceModeSession,
-  VoiceModeSessionProvider,
-} from "./chat/voice-mode/voice-mode-session";
-import { arbitrateShellBanners } from "./chat/composer-arbiter-lingerx/shell-banner-arbiter";
-import { composerArbiterMessages } from "./chat/composer-arbiter-lingerx/composer-arbiter-lingerx.messages";
+  ShellDemotedEngineeringChip,
+  ShellTopBannerHost,
+  useShellBannerArbitration,
+} from "./chat/composer-arbiter-lingerx/shell-banner-host";
 import { registerVoiceShell } from "./chat/voice-mode/voice-shell-registry";
 import { RoomNavigation } from "./room-navigation";
 import { navigationMessages } from "./room-navigation.messages";
 import { UnifiedSidebarToggleContext } from "./primary-navigation/shell-navigation-bridge";
-import { roomSurfaceMessages } from "./room-surface.messages";
-import { WrappedBanner } from "../wrapped-lingerx/wrapped-banner-slot";
 import {
   AuthenticatedRouteLoading,
   RoomNavigationLoading,
@@ -165,7 +157,6 @@ import {
   VoiceModeWindowHost,
   RecordingWindowHost,
 } from "./voice-control/room-voice-windows";
-import { VoiceCallCapsuleHost } from "./chat/voice-mode/voice-call-capsule-host";
 
 // Opened on demand, so these stay off the initial JavaScript graph.
 const PocketNoteHost = lazy(() =>
@@ -1216,27 +1207,16 @@ function RoomShellContent({
   const settingsOpen =
     location.pathname === `/t/${tenantId}/settings` ||
     location.pathname.startsWith(`/t/${tenantId}/settings/`);
-  const voiceTranscriptionEnabled = useCoreModuleEnabled("voice-transcription");
-  const activeVoiceSession = useOptionalVoiceModeSession()?.session;
-  const hasActiveVoiceCall = Boolean(
-    voiceTranscriptionEnabled &&
-    activeVoiceSession &&
-    !activeVoiceSession.closing,
-  );
-  const hasEngineeringRouteNotice = Boolean(
-    !settingsOpen &&
-    simpleMode &&
-    isEngineeringOnlyRoute(location.pathname, tenantId, location.search),
-  );
-  const shellBannerArbitration = arbitrateShellBanners([
-    { kind: "disconnect_read_only", active: Boolean(onConnectComputer) },
-    { kind: "logout_failure", active: Boolean(logout.error) },
-    { kind: "active_call", active: hasActiveVoiceCall },
-    { kind: "meeting_handoff", active: Boolean(carriedMeeting) },
-    { kind: "engineering_mode", active: hasEngineeringRouteNotice },
-    { kind: "wrapped_promo", active: false },
-  ]);
-  const activeShellBanner = shellBannerArbitration.activeBanner;
+  const shellBannerArbitration = useShellBannerArbitration({
+    carriedMeeting: Boolean(carriedMeeting),
+    hasConnectComputer: Boolean(onConnectComputer),
+    hasLogoutError: Boolean(logout.error),
+    pathname: location.pathname,
+    search: location.search,
+    settingsOpen,
+    simpleMode,
+    tenantId,
+  });
   const demotedEngineeringNotice =
     shellBannerArbitration.demotedBanners.includes("engineering_mode");
   const pendingPathname = navigation.location?.pathname;
@@ -1363,63 +1343,15 @@ function RoomShellContent({
                 ) : null}
                 <div className="contents" data-arrival-top-slot="" />
                 <div className="app-page-card flex min-h-0 min-w-0 flex-1 flex-col">
-                  {activeShellBanner &&
-                  activeShellBanner !== "meeting_handoff" ? (
-                    <div
-                      className="contents"
-                      data-active-shell-banner={activeShellBanner}
-                      data-testid="shell-top-banner-slot"
-                    >
-                      {activeShellBanner === "disconnect_read_only" &&
-                      onConnectComputer ? (
-                        <div
-                          className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--app-status-warning-border)] bg-[var(--app-status-warning-surface)] px-4 py-2 text-xs text-foreground"
-                          role="status"
-                        >
-                          <span>
-                            {t(roomSurfaceMessages.readOnlyModeBanner)}
-                          </span>
-                          <Button
-                            onClick={onConnectComputer}
-                            size="compact"
-                            tone="secondary"
-                          >
-                            {t(roomSurfaceMessages.connectComputer)}
-                          </Button>
-                        </div>
-                      ) : null}
-                      {activeShellBanner === "logout_failure" &&
-                      logout.error ? (
-                        <div
-                          className="flex shrink-0 items-center gap-3 px-4 py-3 text-sm text-app-danger"
-                          role="alert"
-                        >
-                          <span>{t(authMessages.logoutUnconfirmed)}</span>
-                          <Button
-                            data-voice-risk="never"
-                            loading={logout.isPending}
-                            onClick={logout.mutate}
-                            tone="ghost"
-                          >
-                            {logout.isPending
-                              ? t(roomSurfaceMessages.loggingOut)
-                              : t(roomSurfaceMessages.retryLogout)}
-                          </Button>
-                        </div>
-                      ) : null}
-                      {activeShellBanner === "active_call" ? (
-                        <VoiceCallCapsuleHost
-                          anotherMeActorId={anotherMeActorId}
-                        />
-                      ) : null}
-                      {activeShellBanner === "engineering_mode" ? (
-                        <EngineeringRouteBanner tenantId={tenantId} />
-                      ) : null}
-                      {activeShellBanner === "wrapped_promo" ? (
-                        <WrappedBanner />
-                      ) : null}
-                    </div>
-                  ) : null}
+                  <ShellTopBannerHost
+                    activeBanner={shellBannerArbitration.activeBanner}
+                    anotherMeActorId={anotherMeActorId}
+                    logoutError={Boolean(logout.error)}
+                    logoutPending={logout.isPending}
+                    onConnectComputer={onConnectComputer}
+                    onRetryLogout={logout.mutate}
+                    tenantId={tenantId}
+                  />
                   <DesktopBarSlot value={frameTitleSlot}>
                     {changingPage ? (
                       <AuthenticatedRouteLoading
@@ -1448,22 +1380,9 @@ function RoomShellContent({
                   </Suspense>
                 ) : null}
                 {demotedEngineeringNotice ? (
-                  <div
-                    className="pointer-events-auto fixed bottom-3 left-3 z-30 inline-flex items-center gap-2 rounded-full border border-app-border bg-app-surface px-3 py-1.5 text-xs text-app-muted shadow-sm"
-                    data-testid="shell-demoted-banner-chip"
-                    role="status"
-                  >
-                    <span>
-                      {t(composerArbiterMessages.shellDemotedEngineeringLabel)}
-                    </span>
-                    <button
-                      className="font-medium text-app-ink underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
-                      onClick={() => chooseInterfaceMode("expert")}
-                      type="button"
-                    >
-                      {t(composerArbiterMessages.shellDemotedEngineeringAction)}
-                    </button>
-                  </div>
+                  <ShellDemotedEngineeringChip
+                    onSwitchToEngineering={() => chooseInterfaceMode("expert")}
+                  />
                 ) : null}
                 <TearOffHost tenantId={tenantId} rooms={tearOffRooms} />
                 <BotFmMiniBar

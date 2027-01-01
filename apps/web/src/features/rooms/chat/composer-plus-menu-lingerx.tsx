@@ -285,9 +285,9 @@ export function ComposerPlusMenuLingerx({
 
   return (
     <ActionMenu
-      buttonClassName="composer-attach-button relative inline-flex size-8 shrink-0 items-center justify-center rounded-full text-app-muted transition-colors duration-150 hover:bg-[var(--composer-action-hover)] hover:text-app-ink aria-expanded:bg-[var(--composer-action-hover)] aria-expanded:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus motion-reduce:transition-none"
+      buttonClassName="composer-attach-button relative inline-flex size-8 shrink-0 items-center justify-center rounded-full text-app-muted transition-colors duration-150 hover:bg-app-hover hover:text-app-ink aria-expanded:bg-app-hover aria-expanded:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus motion-reduce:transition-none"
       label={t(m.plusMenuAria)}
-      menuClassName="app-popover-card fixed z-[100] w-[264px] p-1"
+      menuClassName="app-popover-card fixed z-[100] w-64 p-1"
       placement="top-start"
       sections={sections}
       trigger={<Icon icon={PlusSignIcon} size={16} />}
@@ -342,8 +342,8 @@ export function ComposerActiveSelectionChips({
           className={cn(
             "inline-flex h-6 max-w-full items-center gap-1 rounded-full border px-2 text-[11px] font-medium leading-none",
             targetComputer.blocked
-              ? "border-[var(--app-status-warning-border)] bg-[var(--app-status-warning-surface)] text-[var(--app-status-warning-text)]"
-              : "border-app-border/80 bg-app-surface-soft text-app-ink",
+              ? "border-(--app-status-warning-border) bg-(--app-status-warning-surface) text-(--app-status-warning-text)"
+              : "border-border bg-app-surface-soft text-app-ink",
           )}
           data-testid="composer-active-computer-chip"
           title={targetComputer.id}
@@ -359,6 +359,7 @@ export function ComposerActiveSelectionChips({
             aria-label={t(m.clearTargetComputer)}
             className="inline-flex size-4 shrink-0 items-center justify-center rounded-full text-app-muted transition-colors hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
             data-testid="composer-active-computer-chip-clear"
+            data-voice-risk="confirm"
             onClick={targetComputer.onClear}
             type="button"
           >
@@ -373,12 +374,12 @@ export function ComposerActiveSelectionChips({
           className={cn(
             "inline-flex h-6 max-w-full items-center gap-1 rounded-full border px-2 text-[11px] font-medium leading-none transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus",
             privacyChip.tone === "danger"
-              ? "border-[var(--app-status-danger-border)] bg-[var(--app-status-danger-surface)] text-[var(--app-status-danger-text)]"
+              ? "border-(--app-status-danger-border) bg-(--app-status-danger-surface) text-(--app-status-danger-text)"
               : privacyChip.tone === "warning"
-                ? "border-[var(--app-status-warning-border)] bg-[var(--app-status-warning-surface)] text-[var(--app-status-warning-text)]"
+                ? "border-(--app-status-warning-border) bg-(--app-status-warning-surface) text-(--app-status-warning-text)"
                 : privacyChip.tone === "success"
-                  ? "border-[var(--app-status-success-border)] bg-[var(--app-status-success-surface)] text-[var(--app-status-success-text)]"
-                  : "border-app-border/80 bg-app-surface-soft text-app-ink hover:bg-app-hover",
+                  ? "border-(--app-status-success-border) bg-(--app-status-success-surface) text-(--app-status-success-text)"
+                  : "border-border bg-app-surface-soft text-app-ink hover:bg-app-hover",
           )}
           data-testid="composer-active-privacy-chip"
           onClick={privacyChip.onOpen}
@@ -400,7 +401,7 @@ export function ComposerActiveSelectionChips({
       {promptOptimizeUndo ? (
         <button
           aria-label={t(m.plusMenuUndoOptimize)}
-          className="inline-flex h-6 shrink-0 items-center gap-1 rounded-full border border-app-border/80 bg-app-surface-soft px-2 text-[11px] font-medium leading-none text-app-muted transition-colors hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus disabled:pointer-events-none disabled:opacity-50"
+          className="inline-flex h-6 shrink-0 items-center gap-1 rounded-full border border-border bg-app-surface-soft px-2 text-[11px] font-medium leading-none text-app-muted transition-colors hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus disabled:pointer-events-none disabled:opacity-50"
           data-testid="composer-active-undo-optimize-chip"
           disabled={promptOptimizeUndo.disabled}
           onClick={promptOptimizeUndo.onUndo}

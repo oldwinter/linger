@@ -17,7 +17,6 @@ import {
   Clock01Icon,
   Delete02Icon,
   Folder01Icon,
-  GitBranchIcon,
   Login01Icon,
   Logout01Icon,
   Moon02Icon,
@@ -173,6 +172,7 @@ import { composerArbiterMessages } from "./chat/composer-arbiter-lingerx/compose
 import { roomSurfaceMessages } from "./room-surface.messages";
 import { roomWorkPath } from "./room-work";
 import { resolveSideChatDisplayTitle } from "./side-chat/clarity-lingerx/side-chat-title-model";
+import { SideChatHeaderButton } from "./side-chat/side-chat-header-button";
 import { SideChatStrip } from "./side-chat/side-chat-strip";
 import { sideChatMessages } from "./side-chat/side-chat.messages";
 import {
@@ -1469,36 +1469,6 @@ function RoomHeader({
           },
         ]
       : []),
-    ...(!simple && offerSideChat
-      ? [
-          {
-            disabled: creatingSideChat,
-            icon: <Icon icon={GitBranchIcon} size={14} />,
-            id: "room-new-side-chat",
-            label: t(composerArbiterMessages.headerNewSideChat),
-            onSelect: onCreateSideChat,
-          },
-          ...(archivedSideChatOptions.length > 0
-            ? [
-                {
-                  children: archivedSideChatOptions.map((item) => ({
-                    icon: <Icon icon={Clock01Icon} size={14} />,
-                    id: `room-archived-side-chat-${item.id}`,
-                    label: item.title,
-                    onSelect: () => {
-                      void navigate(
-                        `/t/${encodeURIComponent(tenantId)}/rooms/${encodeURIComponent(item.id)}/chat`,
-                      );
-                    },
-                  })),
-                  icon: <Icon icon={Clock01Icon} size={14} />,
-                  id: "room-archived-side-chats",
-                  label: t(composerArbiterMessages.headerArchivedSideChats),
-                },
-              ]
-            : []),
-        ]
-      : []),
     ...(!simple && isRoomRunning && !watchingWork
       ? [
           {
@@ -1834,12 +1804,26 @@ function RoomHeader({
         )}
       </div>
       <div
-        className="flex shrink-0 items-center justify-end gap-1"
+        className="flex shrink-0 items-center justify-end gap-0.5"
         data-desktop-no-drag=""
         data-testid="room-header-right-controls"
       >
         {/* Idle-hidden abnormal resource alert & background sync (zero footprint at rest). */}
         <RoomResourceCapsule compact={compact} tenantId={tenantId} />
+        {!simple && offerSideChat ? (
+          <SideChatHeaderButton
+            archivedSideChats={archivedSideChatOptions}
+            compact
+            creating={creatingSideChat}
+            menuOnly={compact}
+            onCreate={onCreateSideChat}
+            onOpenArchivedSideChat={(sideChatId) => {
+              void navigate(
+                `/t/${encodeURIComponent(tenantId)}/rooms/${encodeURIComponent(sideChatId)}/chat`,
+              );
+            }}
+          />
+        ) : null}
         <Suspense fallback={null}>
           <Await resolve={pendingBootstrap ?? { initialRoomSeq }}>
             {(ready: { initialRoomSeq: number }) =>

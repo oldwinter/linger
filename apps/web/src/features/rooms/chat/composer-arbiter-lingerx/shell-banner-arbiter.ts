@@ -3,10 +3,12 @@
  *
  * Enforces a strict single-slot ceiling above workspace content:
  *   Disconnect/Read-only > Logout failure > Active call > Meeting handoff
- *   > Engineering mode notice > Wrapped promo
+ *   > Engineering mode notice
  *
  * Lower-priority active notices are returned in `demotedBanners` so the shell
  * can surface a quiet non-blocking recovery affordance without stacking bars.
+ * Active voice calls keep their live mic/hangup capsule persistently visible
+ * even when a higher-priority disconnect or logout banner renders above them.
  */
 
 export type ShellBannerKind =
@@ -14,8 +16,7 @@ export type ShellBannerKind =
   | "logout_failure"
   | "active_call"
   | "meeting_handoff"
-  | "engineering_mode"
-  | "wrapped_promo";
+  | "engineering_mode";
 
 export const SHELL_BANNER_PRIORITY: readonly ShellBannerKind[] = [
   "disconnect_read_only",
@@ -23,7 +24,6 @@ export const SHELL_BANNER_PRIORITY: readonly ShellBannerKind[] = [
   "active_call",
   "meeting_handoff",
   "engineering_mode",
-  "wrapped_promo",
 ] as const;
 
 const SHELL_BANNER_RANK: Readonly<Record<ShellBannerKind, number>> = {
@@ -32,7 +32,6 @@ const SHELL_BANNER_RANK: Readonly<Record<ShellBannerKind, number>> = {
   active_call: 2,
   meeting_handoff: 3,
   engineering_mode: 4,
-  wrapped_promo: 5,
 };
 
 export interface ShellBannerCandidate {

@@ -94,17 +94,13 @@ import {
   type VolatileAirlockMessageRecord,
 } from "./volatile-airlock-store";
 
-export interface ComposerPrivacyShieldStatus {
-  readonly available: boolean;
-  readonly attention: boolean;
-  readonly hasDanger: boolean;
-  readonly hasDirectDraftWarning: boolean;
-  readonly isDirect: boolean;
-  readonly isLocal: boolean;
-  readonly isPaused: boolean;
-  readonly isStrict: boolean;
-  readonly labelText: string | null;
-}
+import {
+  computeComposerPrivacyShieldStatus,
+  computePrivacyPopoverPosition,
+  type ComposerPrivacyShieldStatus,
+} from "./composer-privacy-shield-status";
+
+export type { ComposerPrivacyShieldStatus };
 
 export interface ComposerPrivacyShieldProps {
   readonly tenantId: string;
@@ -617,6 +613,7 @@ export function ComposerPrivacyShield({
   const containerRef = useRef<HTMLDivElement>(null);
   const popoverRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
+  const previousFocusRef = useRef<HTMLElement | null>(null);
 
   const [open, setOpen] = useState(false);
   const lastExternalOpenNonceRef = useRef(externalOpenNonce);
@@ -626,7 +623,12 @@ export function ComposerPrivacyShield({
       externalOpenNonce !== lastExternalOpenNonceRef.current
     ) {
       lastExternalOpenNonceRef.current = externalOpenNonce;
-      setOpen((current) => !current);
+      setOpen((current) => {
+        if (!current && document.activeElement instanceof HTMLElement) {
+          previousFocusRef.current = document.activeElement;
+        }
+        return !current;
+      });
     }
   }, [externalOpenNonce]);
   const [popoverStyle, setPopoverStyle] = useState<CSSProperties | undefined>(
@@ -799,53 +801,14 @@ export function ComposerPrivacyShield({
 
   useEffect(() => {
     if (!onStatusSync) return;
-    if (!overview) {
-      onStatusSync({
-        available: false,
-        attention: false,
-        hasDanger: false,
-        hasDirectDraftWarning: false,
-        isDirect: channel.kind === "direct",
-        isLocal: channel.kind === "local",
-        isPaused: false,
-        isStrict: false,
-        labelText: null,
-      });
-      return;
-    }
-    const mode = overview.policy?.mode ?? "standard";
-    const pendingTotal = Array.isArray(overview.pending_decisions)
-      ? overview.pending_decisions.length
-      : 0;
-    const off = mode === "off";
-    const direct = channel.kind === "direct";
-    const local = channel.kind === "local";
-    const danger =
-      pendingTotal > 0 ||
-      (!local && !direct && !off && draftPreview.blockedCount > 0);
-    const directWarning = direct && draftPreview.totalMasked > 0;
-    const paused = !local && !direct && off;
-    const strict = !local && !direct && mode === "strict";
-    const labelText = danger
-      ? pendingTotal > 0
-        ? t(m.shieldTriggerPending, { count: pendingTotal })
-        : t(m.shieldDraftBlocked, { count: draftPreview.blockedCount })
-      : directWarning
-        ? t(m.shieldTriggerDirectWarn, { count: draftPreview.totalMasked })
-        : paused
-          ? t(m.shieldTriggerOff)
-          : null;
-    onStatusSync({
-      available: true,
-      attention: danger || directWarning,
-      hasDanger: danger,
-      hasDirectDraftWarning: directWarning,
-      isDirect: direct,
-      isLocal: local,
-      isPaused: paused,
-      isStrict: strict,
-      labelText,
-    });
+    onStatusSync(
+      computeComposerPrivacyShieldStatus({
+        channel,
+        draftPreview,
+        overview,
+        t,
+      }),
+    );
   }, [channel, draftPreview, onStatusSync, overview, t]);
 
   useEffect(() => {
@@ -857,7 +820,16 @@ export function ComposerPrivacyShield({
       if (event.key === "Escape" && !event.defaultPrevented) {
         event.preventDefault();
         setOpen(false);
-        triggerRef.current?.focus();
+        const focusTarget =
+          triggerRef.current ??
+          (previousFocusRef.current?.isConnected
+            ? previousFocusRef.current
+            : containerRef.current
+                ?.closest(".message-composer-box")
+                ?.querySelector<HTMLElement>(
+                  "[data-testid='composer-plus-menu-trigger']",
+                ));
+        focusTarget?.focus();
       }
     }
 
@@ -868,7 +840,11 @@ export function ComposerPrivacyShield({
         target instanceof Node &&
         containerRef.current &&
         !containerRef.current.contains(target) &&
-        !(target instanceof Element && target.closest("[data-select-portal]"))
+        !(
+          target instanceof Element &&
+          (target.closest("[data-select-portal]") ||
+            target.closest("[data-testid='composer-active-privacy-chip']"))
+        )
       ) {
         setOpen(false);
       }
@@ -889,42 +865,9 @@ export function ComposerPrivacyShield({
     }
 
     function updatePosition() {
-      if (typeof window === "undefined" || window.innerWidth < 640) {
-        setPopoverStyle(undefined);
-        return;
-      }
       const container = containerRef.current;
-      const popover = popoverRef.current;
-      if (!container || !popover) return;
-      const containerRect = container.getBoundingClientRect();
-      if (containerRect.width === 0 && containerRect.height === 0) {
-        return;
-      }
-      const viewportMargin = 16;
-      const boundaryEl = container.closest<HTMLElement>(
-        ".message-composer-box, .room-chat-column",
-      );
-      const boundaryRect = boundaryEl?.getBoundingClientRect();
-      const activeBoundary =
-        boundaryRect && boundaryRect.width > 0 ? boundaryRect : undefined;
-      const minLeft = activeBoundary
-        ? Math.max(viewportMargin, activeBoundary.left)
-        : viewportMargin;
-      const maxRight = activeBoundary
-        ? Math.min(window.innerWidth - viewportMargin, activeBoundary.right)
-        : window.innerWidth - viewportMargin;
-      const availableWidth = Math.max(240, maxRight - minLeft);
-      const targetWidth = Math.min(368, availableWidth);
-      const clampedLeft = Math.max(
-        minLeft,
-        Math.min(containerRect.left, maxRight - targetWidth),
-      );
-      const offsetLeft = Math.round(clampedLeft - containerRect.left);
-      setPopoverStyle({
-        left: `${String(offsetLeft)}px`,
-        width: `${String(Math.round(targetWidth))}px`,
-        maxWidth: `${String(Math.round(availableWidth))}px`,
-      });
+      if (!container || !popoverRef.current) return;
+      setPopoverStyle(computePrivacyPopoverPosition(container, hideTrigger));
     }
 
     updatePosition();
@@ -932,7 +875,7 @@ export function ComposerPrivacyShield({
     return () => {
       window.removeEventListener("resize", updatePosition);
     };
-  }, [open]);
+  }, [hideTrigger, open]);
 
   if (!computerId || !overview) {
     return null;

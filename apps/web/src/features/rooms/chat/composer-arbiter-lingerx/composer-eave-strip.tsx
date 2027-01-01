@@ -8,35 +8,81 @@ import { cn } from "@/lib/cn";
 import type { ComposerEaveWinner } from "./composer-eave-arbiter";
 import { composerArbiterMessages as m } from "./composer-arbiter-lingerx.messages";
 
-export interface ComposerEaveStripProps {
+export interface ComposerEaveQueueControlsProps {
   readonly activeEave: ComposerEaveWinner;
-  readonly children: ReactNode;
+  readonly onCycleNext?: () => void;
   readonly onDeferCurrent?: (winner: ComposerEaveWinner) => void;
   readonly queuedCount: number;
+}
+
+export function ComposerEaveQueueControls({
+  activeEave,
+  onCycleNext,
+  onDeferCurrent,
+  queuedCount,
+}: ComposerEaveQueueControlsProps) {
+  const t = useT();
+  const canCycle =
+    queuedCount > 0 && activeEave.deferrable && Boolean(onCycleNext);
+  const canDismiss =
+    queuedCount > 0 && activeEave.deferrable && Boolean(onDeferCurrent);
+  if (!canCycle && !canDismiss) return null;
+
+  return (
+    <div className="flex shrink-0 items-center gap-1 self-start pt-0.5">
+      {canCycle ? (
+        <button
+          aria-label={t(m.eaveShowNextNotice)}
+          className="inline-flex h-6 shrink-0 items-center gap-1 rounded-md px-1.5 text-[11px] font-medium tabular-nums text-app-muted transition-colors duration-150 hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus motion-reduce:transition-none"
+          data-testid="composer-eave-next"
+          onClick={onCycleNext}
+          title={t(m.eaveShowNextNotice)}
+          type="button"
+        >
+          <span>{t(m.eaveQueuedCount, { count: queuedCount })}</span>
+          <Icon icon={ArrowRight01Icon} size={12} />
+        </button>
+      ) : null}
+      {canDismiss ? (
+        <button
+          aria-label={t(m.eaveDismissNotice)}
+          className="inline-flex size-6 shrink-0 items-center justify-center rounded-md text-app-muted transition-colors duration-150 hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus motion-reduce:transition-none"
+          data-testid="composer-eave-defer"
+          data-voice-close=""
+          onClick={() => onDeferCurrent?.(activeEave)}
+          title={t(m.eaveDismissNotice)}
+          type="button"
+        >
+          <Icon icon={Cancel01Icon} size={12} />
+        </button>
+      ) : null}
+    </div>
+  );
+}
+
+export interface ComposerEaveStripProps extends ComposerEaveQueueControlsProps {
+  readonly children: ReactNode;
 }
 
 /**
  * Indented single-slot eave docked along the top edge of the composer box.
  * Hosts strictly one prioritized notice at a time with a subtle warm-neutral
- * tint and smooth queue progression when additional notices wait behind it.
+ * tint and separate cycle (`+N more`) vs dismiss (`×`) controls.
  */
 export function ComposerEaveStrip({
   activeEave,
   children,
+  onCycleNext,
   onDeferCurrent,
   queuedCount,
 }: ComposerEaveStripProps) {
   const t = useT();
-  const showQueueControl =
-    queuedCount > 0 && activeEave.deferrable && Boolean(onDeferCurrent);
   const isPrivacyTier = activeEave.tier === "privacy_airlock";
 
   return (
     <div
       aria-label={t(m.eaveRegionLabel)}
-      className={cn(
-        "room-readable relative z-[1] mb-1.5 transition-opacity duration-150 motion-reduce:transition-none",
-      )}
+      className="room-readable relative mb-1.5 transition-opacity duration-150 motion-reduce:transition-none"
       data-composer-eave-kind={activeEave.kind}
       data-composer-eave-tier={activeEave.tier}
       data-composer-eave-queued-count={queuedCount}
@@ -44,39 +90,20 @@ export function ComposerEaveStrip({
     >
       <div
         className={cn(
-          "mx-2.5 flex flex-col gap-1 rounded-t-[14px] rounded-b-[10px] border px-2.5 py-1.5 text-xs transition-colors duration-150 motion-reduce:transition-none",
+          "mx-2.5 flex flex-col gap-1 rounded-xl border px-2.5 py-1.5 text-xs transition-colors duration-150 motion-reduce:transition-none",
           isPrivacyTier
-            ? "border-[var(--app-status-warning-border)] bg-[var(--app-status-warning-surface)]"
-            : "border-app-border/75 bg-app-surface-soft/90",
+            ? "border-(--app-status-warning-border) bg-(--app-status-warning-surface)"
+            : "border-border bg-app-surface-soft",
         )}
       >
         <div className="flex min-h-6 min-w-0 items-center justify-between gap-2">
-          <div className="min-w-0 flex-1 [&>*]:mb-0">{children}</div>
-          {showQueueControl ? (
-            <div className="flex shrink-0 items-center gap-1 self-start pt-0.5">
-              <button
-                aria-label={t(m.eaveShowNextNotice)}
-                className="inline-flex h-6 shrink-0 items-center gap-1 rounded-md px-1.5 text-[11px] font-medium tabular-nums text-app-muted transition-colors duration-150 hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus motion-reduce:transition-none"
-                data-testid="composer-eave-next"
-                onClick={() => onDeferCurrent?.(activeEave)}
-                title={t(m.eaveShowNextNotice)}
-                type="button"
-              >
-                <span>{t(m.eaveQueuedCount, { count: queuedCount })}</span>
-                <Icon icon={ArrowRight01Icon} size={12} />
-              </button>
-              <button
-                aria-label={t(m.eaveDismissNotice)}
-                className="inline-flex size-6 shrink-0 items-center justify-center rounded-md text-app-muted transition-colors duration-150 hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus motion-reduce:transition-none"
-                data-testid="composer-eave-defer"
-                onClick={() => onDeferCurrent?.(activeEave)}
-                title={t(m.eaveDismissNotice)}
-                type="button"
-              >
-                <Icon icon={Cancel01Icon} size={12} />
-              </button>
-            </div>
-          ) : null}
+          <div className="min-w-0 flex-1">{children}</div>
+          <ComposerEaveQueueControls
+            activeEave={activeEave}
+            onCycleNext={onCycleNext}
+            onDeferCurrent={onDeferCurrent}
+            queuedCount={queuedCount}
+          />
         </div>
       </div>
     </div>

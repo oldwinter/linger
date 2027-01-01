@@ -5,14 +5,14 @@
  * composer at any instant, ordered deterministically by urgency tier:
  *
  *   Tier 1 (High-risk Privacy / Airlock):
- *     high_risk_send_guard > airlock_decision > privacy_hold > live_airlock_bar
- *     > high_risk_send_notice > airlock_manual_continue
+ *     high_risk_send_guard > airlock_manual_continue > airlock_decision
+ *     > outbox_review > privacy_hold > live_airlock_bar > high_risk_send_notice
  *   Tier 2 (Queued Messages):
  *     queued_messages
  *   Tier 3 (Active Goal):
  *     active_goal
  *   Tier 4 (Model / Draft Recovery & Operational):
- *     model_recovery > recovered_edit_draft > target_computer_notice
+ *     recovered_edit_draft > model_recovery > target_computer_notice
  *     > runtime_slash_notice > quote_expired > shareable_documents_error
  *     > agent_directory_error > model_setup
  *   Tier 5 (Suggestion Cards):
@@ -28,15 +28,16 @@ export type ComposerEaveTier =
 
 export type ComposerEaveKind =
   | "high_risk_send_guard"
+  | "airlock_manual_continue"
   | "airlock_decision"
+  | "outbox_review"
   | "privacy_hold"
   | "live_airlock_bar"
   | "high_risk_send_notice"
-  | "airlock_manual_continue"
   | "queued_messages"
   | "active_goal"
-  | "model_recovery"
   | "recovered_edit_draft"
+  | "model_recovery"
   | "target_computer_notice"
   | "runtime_slash_notice"
   | "quote_expired"
@@ -66,9 +67,21 @@ export const COMPOSER_EAVE_CATALOG: Readonly<
     tier: "privacy_airlock",
     deferrable: false,
   },
+  airlock_manual_continue: {
+    kind: "airlock_manual_continue",
+    priority: 105,
+    tier: "privacy_airlock",
+    deferrable: false,
+  },
   airlock_decision: {
     kind: "airlock_decision",
     priority: 110,
+    tier: "privacy_airlock",
+    deferrable: false,
+  },
+  outbox_review: {
+    kind: "outbox_review",
+    priority: 115,
     tier: "privacy_airlock",
     deferrable: false,
   },
@@ -90,12 +103,6 @@ export const COMPOSER_EAVE_CATALOG: Readonly<
     tier: "privacy_airlock",
     deferrable: true,
   },
-  airlock_manual_continue: {
-    kind: "airlock_manual_continue",
-    priority: 150,
-    tier: "privacy_airlock",
-    deferrable: true,
-  },
 
   // Tier 2: Queued Messages
   queued_messages: {
@@ -114,15 +121,15 @@ export const COMPOSER_EAVE_CATALOG: Readonly<
   },
 
   // Tier 4: Model / Draft recovery & operational notices
-  model_recovery: {
-    kind: "model_recovery",
-    priority: 400,
+  recovered_edit_draft: {
+    kind: "recovered_edit_draft",
+    priority: 390,
     tier: "recovery",
     deferrable: true,
   },
-  recovered_edit_draft: {
-    kind: "recovered_edit_draft",
-    priority: 410,
+  model_recovery: {
+    kind: "model_recovery",
+    priority: 400,
     tier: "recovery",
     deferrable: true,
   },
@@ -200,6 +207,8 @@ export interface ComposerEaveCandidate {
 export interface ComposerEaveArbitrationOptions {
   /** Candidate tokens explicitly dismissed/deferred by the user in this room visit. */
   readonly dismissedTokens?: ReadonlySet<string>;
+  /** Optional 0-based inspection offset cycled via `+N more` without dismissing notices. */
+  readonly cycleOffset?: number;
 }
 
 export interface ComposerEaveWinner {
@@ -261,6 +270,21 @@ export function arbitrateComposerEave(
       COMPOSER_EAVE_CATALOG[left.kind].priority -
       COMPOSER_EAVE_CATALOG[right.kind].priority,
   );
+  const rawOffset = options?.cycleOffset ?? 0;
+  const top = ordered[0];
+  if (top && top.deferrable && ordered.length > 1 && rawOffset > 0) {
+    const startIndex = rawOffset % ordered.length;
+    const rotated = [
+      ...ordered.slice(startIndex),
+      ...ordered.slice(0, startIndex),
+    ];
+    const [activeEave, ...queuedEaves] = rotated;
+    return {
+      activeEave: activeEave ?? null,
+      queuedEaves,
+      queuedCount: queuedEaves.length,
+    };
+  }
   const [activeEave, ...queuedEaves] = ordered;
 
   return {

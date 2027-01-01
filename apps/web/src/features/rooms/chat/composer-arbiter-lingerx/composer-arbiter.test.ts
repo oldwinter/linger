@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
 
+import { isMeetingRoutineVisible } from "../../interface-mode/meeting-routine-visibility";
+import { findPendingOutboxReview } from "../../privacy-hold-lingerx/outbox-review";
 import {
   arbitrateComposerEave,
   COMPOSER_EAVE_CATALOG,
@@ -23,7 +25,7 @@ describe("arbitrateShellBanners", () => {
     expect(result).toEqual({ activeBanner: null, demotedBanners: [] });
   });
 
-  it("enforces strict priority order across all 6 global banners simultaneously", () => {
+  it("enforces strict priority order across all global banners simultaneously", () => {
     const allActive = [...SHELL_BANNER_PRIORITY]
       .reverse()
       .map((kind) => ({ kind, active: true }));
@@ -35,7 +37,6 @@ describe("arbitrateShellBanners", () => {
       "active_call",
       "meeting_handoff",
       "engineering_mode",
-      "wrapped_promo",
     ]);
   });
 
@@ -96,15 +97,15 @@ describe("arbitrateComposerEave", () => {
     expect(result.queuedEaves.map((item) => item.kind)).toEqual([
       "queued_messages",
       "active_goal",
-      "model_recovery",
       "recovered_edit_draft",
+      "model_recovery",
       "correction_rule",
       "meeting_routine",
       "room_sharing",
     ]);
   });
 
-  it("renders strictly 1 eave when queued messages, model recovery, draft recovery, and suggestions fire together", () => {
+  it("renders strictly 1 eave when queued messages, draft recovery, model recovery, and suggestions fire together", () => {
     const candidates: ComposerEaveCandidate[] = [
       { kind: "correction_rule", active: true },
       { kind: "recovered_edit_draft", active: true, token: "rec-1" },
@@ -125,23 +126,23 @@ describe("arbitrateComposerEave", () => {
     expect(second.activeEave?.kind).toBe("active_goal");
     expect(second.queuedCount).toBe(3);
 
-    // Deferring active_goal promotes model_recovery next.
+    // Deferring active_goal promotes recovered_edit_draft ahead of model_recovery.
     dismissed.add(second.activeEave!.token);
     const third = arbitrateComposerEave(candidates, {
       dismissedTokens: dismissed,
     });
-    expect(third.activeEave?.kind).toBe("model_recovery");
+    expect(third.activeEave?.kind).toBe("recovered_edit_draft");
     expect(third.queuedCount).toBe(2);
 
-    // Deferring model_recovery promotes recovered_edit_draft next.
+    // Deferring recovered_edit_draft promotes model_recovery next.
     dismissed.add(third.activeEave!.token);
     const fourth = arbitrateComposerEave(candidates, {
       dismissedTokens: dismissed,
     });
-    expect(fourth.activeEave?.kind).toBe("recovered_edit_draft");
+    expect(fourth.activeEave?.kind).toBe("model_recovery");
     expect(fourth.queuedCount).toBe(1);
 
-    // Deferring recovered_edit_draft promotes correction_rule last.
+    // Deferring model_recovery promotes correction_rule last.
     dismissed.add(fourth.activeEave!.token);
     const fifth = arbitrateComposerEave(candidates, {
       dismissedTokens: dismissed,
@@ -150,10 +151,12 @@ describe("arbitrateComposerEave", () => {
     expect(fifth.queuedCount).toBe(0);
   });
 
-  it("never allows deferring non-deferrable blocking privacy guards", () => {
+  it("never allows deferring or cycling past non-deferrable blocking privacy guards", () => {
     const blockingKinds: ComposerEaveKind[] = [
       "high_risk_send_guard",
+      "airlock_manual_continue",
       "airlock_decision",
+      "outbox_review",
       "privacy_hold",
     ];
     for (const kind of blockingKinds) {
@@ -164,10 +167,46 @@ describe("arbitrateComposerEave", () => {
           { kind, active: true, token: "evt-1" },
           { kind: "queued_messages", active: true },
         ],
-        { dismissedTokens: new Set([token]) },
+        { cycleOffset: 1, dismissedTokens: new Set([token]) },
       );
       expect(result.activeEave?.kind).toBe(kind);
     }
+  });
+
+  it("surfaces airlock_manual_continue immediately ahead of stale airlock_decision and promotes outbox_review independently of privacy_hold", () => {
+    const manualContinue = arbitrateComposerEave([
+      { kind: "airlock_decision", active: true, token: "dec-1" },
+      { kind: "airlock_manual_continue", active: true },
+    ]);
+    expect(manualContinue.activeEave?.kind).toBe("airlock_manual_continue");
+
+    const outboxOnly = arbitrateComposerEave([
+      { kind: "outbox_review", active: true, token: "client-1" },
+      { kind: "privacy_hold", active: false },
+      { kind: "queued_messages", active: true },
+    ]);
+    expect(outboxOnly.activeEave?.kind).toBe("outbox_review");
+  });
+
+  it("cycles across deferrable notices via cycleOffset without dismissing them", () => {
+    const candidates: ComposerEaveCandidate[] = [
+      { kind: "queued_messages", active: true, token: "q-1" },
+      { kind: "active_goal", active: true, token: "g-1" },
+      { kind: "meeting_routine", active: true, token: "m-1" },
+    ];
+    expect(
+      arbitrateComposerEave(candidates, { cycleOffset: 0 }).activeEave?.kind,
+    ).toBe("queued_messages");
+    expect(
+      arbitrateComposerEave(candidates, { cycleOffset: 1 }).activeEave?.kind,
+    ).toBe("active_goal");
+    expect(
+      arbitrateComposerEave(candidates, { cycleOffset: 2 }).activeEave?.kind,
+    ).toBe("meeting_routine");
+    // Wraps cleanly back to the highest-priority notice without losing it.
+    expect(
+      arbitrateComposerEave(candidates, { cycleOffset: 3 }).activeEave?.kind,
+    ).toBe("queued_messages");
   });
 
   it("resurfaces a deferrable notice when its occurrence token changes", () => {
@@ -209,5 +248,68 @@ describe("arbitrateComposerEave", () => {
     ]);
     expect(result.activeEave?.kind).toBe("correction_rule");
     expect(result.queuedCount).toBe(1);
+  });
+});
+
+describe("shared eave visibility predicates", () => {
+  it("matches pending outbox review items even when the composer draft is empty", () => {
+    const pending = findPendingOutboxReview(
+      [
+        {
+          clientId: "msg-1",
+          confirmedMessageId: undefined,
+          reviewRequired: true,
+        },
+      ],
+      ["actor-a", "actor-b"],
+    );
+    expect(pending?.clientId).toBe("msg-1");
+    expect(findPendingOutboxReview([], ["actor-a"])).toBeUndefined();
+    expect(
+      findPendingOutboxReview([{ reviewRequired: true }], undefined),
+    ).toBeUndefined();
+  });
+
+  it("keeps saved meeting routines visible when suggest=false and hides dismissed/loading/busy states", () => {
+    expect(
+      isMeetingRoutineVisible({
+        busy: false,
+        dismissed: true,
+        editing: false,
+        hasSavedRoutine: true,
+        loadingSavedRoutine: false,
+        suggest: false,
+      }),
+    ).toBe(true);
+    expect(
+      isMeetingRoutineVisible({
+        busy: false,
+        dismissed: true,
+        editing: false,
+        hasSavedRoutine: false,
+        loadingSavedRoutine: false,
+        suggest: true,
+      }),
+    ).toBe(false);
+    expect(
+      isMeetingRoutineVisible({
+        busy: true,
+        dismissed: false,
+        editing: false,
+        hasSavedRoutine: true,
+        loadingSavedRoutine: false,
+        suggest: true,
+      }),
+    ).toBe(false);
+    expect(
+      isMeetingRoutineVisible({
+        busy: true,
+        dismissed: true,
+        editing: true,
+        hasSavedRoutine: false,
+        loadingSavedRoutine: false,
+        suggest: false,
+      }),
+    ).toBe(true);
   });
 });

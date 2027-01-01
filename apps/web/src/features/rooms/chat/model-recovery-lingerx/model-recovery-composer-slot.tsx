@@ -1,6 +1,6 @@
 import type { usePrivacyHold } from "../../privacy-hold-lingerx/use-privacy-hold";
 import { useQuery } from "@tanstack/react-query";
-import { type MutableRefObject, useMemo } from "react";
+import { type MutableRefObject, useEffect, useMemo, useState } from "react";
 
 import { showToast } from "@/components/ui/toast-store";
 import { localModelsQueryOptions } from "@/features/local-models/local-models-queries";
@@ -119,6 +119,10 @@ export interface ModelRecoveryComposerSlotProps {
   readonly data: RoomChatData;
   readonly enqueueRef: MutableRefObject<LocalQueueEnqueueFn | null>;
   readonly onHasLocalQueueItemsChange: (hasItems: boolean) => void;
+  readonly onVisibilityChange?: (state: {
+    readonly hasPrivacyReview: boolean;
+    readonly hasVisibleContent: boolean;
+  }) => void;
   readonly onNavigate?: (href: string) => void;
   readonly onOpenModelSwitcher?: () => void;
   readonly onSendGuardedMessage: (
@@ -149,6 +153,7 @@ export function ModelRecoveryComposerSlot({
   data,
   enqueueRef,
   onHasLocalQueueItemsChange,
+  onVisibilityChange,
   onNavigate,
   onOpenModelSwitcher,
   onSendGuardedMessage,
@@ -205,6 +210,24 @@ export function ModelRecoveryComposerSlot({
     ? `${directAgentRegistration.actor.id}:${directAgentRegistration.configuration_revision}:${runtimeType ?? "remote"}:${configuredModel}`
     : "";
 
+  const [queueVisibility, setQueueVisibility] = useState({
+    hasPrivacyReview: false,
+    hasVisibleContent: false,
+  });
+  const [stripVisible, setStripVisible] = useState(false);
+
+  useEffect(() => {
+    onVisibilityChange?.({
+      hasPrivacyReview: queueVisibility.hasPrivacyReview,
+      hasVisibleContent: queueVisibility.hasVisibleContent || stripVisible,
+    });
+  }, [
+    onVisibilityChange,
+    queueVisibility.hasPrivacyReview,
+    queueVisibility.hasVisibleContent,
+    stripVisible,
+  ]);
+
   return (
     <>
       <LocalQueueBar
@@ -216,6 +239,7 @@ export function ModelRecoveryComposerSlot({
         enqueueRef={enqueueRef}
         eventsByRunStatusId={dock.runtimePresentationEventsByRunStatusId}
         onHasItemsChange={onHasLocalQueueItemsChange}
+        onVisibilityChange={setQueueVisibility}
         onSendMessage={(composition, options) =>
           onSendGuardedMessage(composition, {
             bypassLocalQueueRouting: true,
@@ -242,6 +266,7 @@ export function ModelRecoveryComposerSlot({
         directPeerDeleted={directPeerState.deleted}
         directPeerUnavailable={directPeerState.directoryUnavailable}
         eventsByRunStatusId={dock.runtimePresentationEventsByRunStatusId}
+        onHasVisibleContentChange={setStripVisible}
         onOpenLocalModels={(targetComputerId) => {
           const href = buildLocalModelsCenterHref(tenantId, targetComputerId);
           if (onNavigate) {

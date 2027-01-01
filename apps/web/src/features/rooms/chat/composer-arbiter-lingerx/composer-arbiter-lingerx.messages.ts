@@ -52,14 +52,10 @@ export const composerArbiterMessages = defineMessages(
     // Global shell demoted notice chip
     shellDemotedEngineeringLabel: "Engineering view available",
     shellDemotedEngineeringAction: "Switch",
-    shellDemotedMeetingLabel: "Meeting recording active",
 
     // Room header overflow additions
-    headerPinnedMessages: "Pinned messages",
     headerPinnedMessagesWithCount: "Pinned messages ({count})",
     headerWorkingFolderSection: "Workspace",
     headerWorkingFolder: "Working folder",
-    headerNewSideChat: "New side chat",
-    headerArchivedSideChats: "Archived side chats",
   },
 );

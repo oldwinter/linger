@@ -111,6 +111,10 @@ export interface LocalQueueBarProps {
     Record<string, readonly TeamHubRuntimePresentationEventRecord[]>
   >;
   readonly onHasItemsChange?: (hasItems: boolean) => void;
+  readonly onVisibilityChange?: (state: {
+    readonly hasPrivacyReview: boolean;
+    readonly hasVisibleContent: boolean;
+  }) => void;
   readonly onSendMessage: (
     composition: MessageComposition & {
       readonly validateQueuedSend: () => boolean;
@@ -1119,6 +1123,7 @@ export function LocalQueueBar({
   enqueueRef,
   eventsByRunStatusId,
   onHasItemsChange,
+  onVisibilityChange,
   onSendMessage,
   privacy,
   outgoingInFlightKeys,
@@ -2750,7 +2755,15 @@ export function LocalQueueBar({
       ? queueError.message
       : null;
 
-  if (items.length === 0 && !visibleError) {
+  const hasVisibleContent = items.length > 0 || Boolean(visibleError);
+  const hasPrivacyReview = Boolean(
+    items[0] && needsReview(items[0]) && !isEditing,
+  );
+  useEffect(() => {
+    onVisibilityChange?.({ hasPrivacyReview, hasVisibleContent });
+  }, [hasPrivacyReview, hasVisibleContent, onVisibilityChange]);
+
+  if (!hasVisibleContent) {
     return null;
   }
 

@@ -65,6 +65,7 @@ function RoomPins({
   const [open, setOpen] = useState(false);
   const rootRef = useRef<HTMLDivElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
+  const previousFocusRef = useRef<HTMLElement | null>(null);
   const { data, isError, isPending, refetch } = useQuery(
     roomPinsQueryOptions(client, tenantId, roomId),
   );
@@ -99,6 +100,10 @@ function RoomPins({
       externalOpenNonce !== lastExternalOpenNonceRef.current
     ) {
       lastExternalOpenNonceRef.current = externalOpenNonce;
+      previousFocusRef.current =
+        document.activeElement instanceof HTMLElement
+          ? document.activeElement
+          : null;
       setOpened(true);
       setQuery("");
       scrollRef.current = 0;
@@ -139,7 +144,15 @@ function RoomPins({
     const panel = panelRef.current;
     function positionPanel() {
       const gap = 8;
-      const anchorBounds = anchor.getBoundingClientRect();
+      const rawBounds = anchor.getBoundingClientRect();
+      const fallbackAnchor =
+        hideTrigger && rawBounds.height === 0
+          ? (anchor.closest("[data-testid='room-header-right-controls']") ??
+            anchor.closest("header"))
+          : null;
+      const anchorBounds = fallbackAnchor
+        ? fallbackAnchor.getBoundingClientRect()
+        : rawBounds;
       const spaceBelow = window.innerHeight - anchorBounds.bottom - gap * 2;
       const spaceAbove = anchorBounds.top - gap * 2;
       panel.style.maxWidth = `${Math.max(0, window.innerWidth - gap * 2)}px`;
@@ -170,7 +183,7 @@ function RoomPins({
       window.removeEventListener("resize", positionPanel);
       window.removeEventListener("scroll", positionPanel, true);
     };
-  }, [open]);
+  }, [hideTrigger, open]);
 
   useEffect(() => {
     if (!open) return;
@@ -209,8 +222,20 @@ function RoomPins({
     setQuery("");
     scrollRef.current = 0;
     restoreScroll.current = false;
+    const directTrigger =
+      rootRef.current?.querySelector<HTMLButtonElement>(":scope > button");
+    if (directTrigger) {
+      directTrigger.focus();
+      return;
+    }
+    const previous = previousFocusRef.current;
+    if (previous?.isConnected) {
+      previous.focus();
+      return;
+    }
     rootRef.current
-      ?.querySelector<HTMLButtonElement>(":scope > button")
+      ?.closest("header")
+      ?.querySelector<HTMLElement>("[aria-haspopup='menu']")
       ?.focus();
   }
   function changeQuery(next: string) {
