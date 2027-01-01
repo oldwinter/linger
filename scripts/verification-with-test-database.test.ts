@@ -134,6 +134,7 @@ async function createFakePgFixture(options?: {
     | "succeed"
     | "fail-with-secrets"
     | "fail-multi-and-backslash"
+    | "fail-userinfo-subdelims"
     | "fail-missing-log"
     | "fail-empty-log";
 }): Promise<FakePgFixture> {
@@ -244,6 +245,27 @@ mkdir -p "$data_dir"
       printf 'LOG: %s postgres://tail:tail_uri_secret@127.0.0.1:5432/db\\n' "$pad"
       printf '2027-01-01 14:21:17.811 CST [77333] FATAL:  postmaster became multithreaded during startup\\n'
     } > "$log_file"
+    printf 'pg_ctl: could not start server\\nExamine the log output.\\n' >&2
+    exit 1
+  `;
+  } else if (mode === "fail-userinfo-subdelims") {
+    pgCtlStartBehavior = `
+    pg_root=$(dirname "$log_file")
+    printf 'PG_ROOT=%s\\n' "$pg_root" > ${JSON.stringify(secretsFile)}
+    cat <<'EOFLOG' > "$log_file"
+LOG: replica=https://unit:demo,value@example.test/path
+LOG: replica=https://unit:demo;value@example.test/path
+LOG: replica=https://unit:demo)value@example.test/path
+LOG: replica=https://unit:demo(value@example.test/path
+LOG: (https://u:p,1@host/p), https://u2:p2;x@host2
+LOG: (https://example.test/no-auth), https://u2:p2)x@host2
+LOG: (https://example.test), https://u2:p2)x@host2
+LOG: https://user:p@ss@example.test/path
+LOG: 'https://noauth.example','https://u:p@host'
+LOG: 'https://noauth.example',email='a@b'
+LOG: https://u1:p1@host1,https://u2:p2@host2
+LOG: https://@ https://[redacted]@
+EOFLOG
     printf 'pg_ctl: could not start server\\nExamine the log output.\\n' >&2
     exit 1
   `;
@@ -686,6 +708,68 @@ exit 1
     expect(tailLines.length).toBeLessThanOrEqual(12);
     for (const line of tailLines) {
       expect(line.length).toBeLessThanOrEqual(300);
+    }
+  });
+
+  it("redacts RFC 3986 userinfo sub-delims while preserving outer punctuation and non-credentialed URIs", async () => {
+    const fixture = await createFakePgFixture({
+      pgCtlStartMode: "fail-userinfo-subdelims",
+    });
+    const port = await allocatePort();
+
+    const result = spawnSync("bash", [scriptPath, fixture.childScript], {
+      cwd: repoRoot,
+      encoding: "utf8",
+      env: {
+        PATH: process.env.PATH ?? "/usr/bin:/bin",
+        HOME: fixture.fakeHome,
+        TMPDIR: fixture.fakeTmp,
+        E2E_REAL_PG_BIN: fixture.pgBin,
+        TEAMHUB_TEST_POSTGRES_PORT: String(port),
+      },
+    });
+
+    expect(result.status).toBe(1);
+
+    const secrets = parseEnvDump(await readFile(fixture.secretsFile, "utf8"));
+    expect(secrets.PG_ROOT).toBeTruthy();
+    expect(existsSync(secrets.PG_ROOT!)).toBe(false);
+
+    const header =
+      "with-test-database.sh: temporary PostgreSQL startup log (sanitized tail):";
+    const tailSection = result.stderr.split(`${header}\n`)[1] ?? "";
+    const tailLines = tailSection.trimEnd().split("\n");
+
+    expect(tailLines).toEqual([
+      "LOG: replica=https://[redacted]@example.test/path",
+      "LOG: replica=https://[redacted]@example.test/path",
+      "LOG: replica=https://[redacted]@example.test/path",
+      "LOG: replica=https://[redacted]@example.test/path",
+      "LOG: (https://[redacted]@host/p), https://[redacted]@host2",
+      "LOG: (https://example.test/no-auth), https://[redacted]@host2",
+      "LOG: (https://example.test), https://[redacted]@host2",
+      "LOG: https://[redacted]@example.test/path",
+      "LOG: 'https://noauth.example','https://[redacted]@host'",
+      "LOG: 'https://noauth.example',email='a@b'",
+      "LOG: https://[redacted]@host1,https://[redacted]@host2",
+      "LOG: https://[redacted]@ https://[redacted]@",
+    ]);
+
+    const combined = `${result.stdout}\n${result.stderr}`;
+    for (const forbidden of [
+      "unit:demo",
+      "demo,value",
+      "demo;value",
+      "demo)value",
+      "demo(value",
+      "u:p,1",
+      "u2:p2",
+      "user:p@ss",
+      "p@ss",
+      "u:p@host",
+      "u1:p1",
+    ]) {
+      expect(combined).not.toContain(forbidden);
     }
   });
 

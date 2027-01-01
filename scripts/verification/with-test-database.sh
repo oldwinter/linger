@@ -88,7 +88,7 @@ print_sanitized_pg_log() {
                 ch = substr(str, i, 1)
                 if (ch == "@") {
                   at_pos = i
-                } else if (ch ~ /[ \t\r\n"\047\/?#,;)>]/) {
+                } else if (ch ~ /[ \t\r\n"\047\/?#<>]/) {
                   sep_pos = i
                   break
                 }
