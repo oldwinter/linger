@@ -2235,32 +2235,40 @@ func (q *Queries) ListCaptureMediaRangesForCapture(ctx context.Context, captureS
 
 const listUnfinishedVoiceWork = `-- name: ListUnfinishedVoiceWork :many
 WITH jobs AS (
-    SELECT id,status,quick_notes_state,
-        CASE WHEN voice_session_id IS NOT NULL THEN ARRAY['capture'] END AS capture,
-        CASE WHEN stop_requested_at IS NOT NULL THEN ARRAY['stop'] END AS stop,
-        CASE WHEN materialize_requested_at IS NOT NULL THEN ARRAY['materialize'] END AS materialize,
-        CASE WHEN transcript_recovered_at IS NULL AND transcript_recovery_status IN ('pending','running')
-             THEN ARRAY['transcript_recovery'] END AS recovery,
-        CASE WHEN transcript_document_version_id IS NULL AND voice_completion_failed_at IS NULL
-                  AND (document_version_id IS NOT NULL OR status='recovering')
-             THEN ARRAY['completion'] END AS completion,
-        CASE WHEN staging_deleted_at IS NULL AND voice_session_id IS NOT NULL
-             THEN ARRAY['staging_cleanup'] END AS cleanup
+    SELECT id,status,
+        voice_session_id IS NOT NULL AS has_voice,
+        stop_requested_at IS NOT NULL AS needs_stop,
+        materialize_requested_at IS NOT NULL AS needs_materialize,
+        transcript_recovered_at IS NULL AND transcript_recovery_status IN ('pending','running') AS needs_recovery,
+        transcript_document_version_id IS NULL AND voice_completion_failed_at IS NULL AS can_complete,
+        document_version_id IS NOT NULL AS has_document,
+        quick_notes_state IS NULL AS quick_notes_missing,
+        staging_deleted_at IS NULL AND voice_session_id IS NOT NULL AS needs_cleanup
     FROM capture_sessions
 )
 SELECT 'session'::text AS kind,id FROM voice_sessions WHERE status<>'closed'
 UNION ALL
 SELECT unnest(CASE status
-    WHEN 'recovering' THEN materialize || recovery || CASE WHEN quick_notes_state IS NULL THEN completion END
-    WHEN 'finalizing' THEN capture || stop || materialize
-    WHEN 'finalized' THEN cleanup || completion
-    WHEN 'failed' THEN cleanup
-    WHEN 'starting' THEN capture
-    WHEN 'recording' THEN capture
+    WHEN 'recovering' THEN
+        CASE WHEN needs_materialize THEN ARRAY['materialize'] END ||
+        CASE WHEN needs_recovery THEN ARRAY['transcript_recovery'] END ||
+        CASE WHEN can_complete AND quick_notes_missing THEN ARRAY['completion'] END
+    WHEN 'finalizing' THEN
+        CASE WHEN has_voice THEN ARRAY['capture'] END ||
+        CASE WHEN needs_stop THEN ARRAY['stop'] END ||
+        CASE WHEN needs_materialize THEN ARRAY['materialize'] END
+    WHEN 'finalized' THEN
+        CASE WHEN needs_cleanup THEN ARRAY['staging_cleanup'] END ||
+        CASE WHEN can_complete AND has_document THEN ARRAY['completion'] END
+    WHEN 'failed' THEN CASE WHEN needs_cleanup THEN ARRAY['staging_cleanup'] END
+    WHEN 'starting' THEN CASE WHEN has_voice THEN ARRAY['capture'] END
+    WHEN 'recording' THEN CASE WHEN has_voice THEN ARRAY['capture'] END
 END) AS kind,id
 FROM jobs
-WHERE cleanup IS NOT NULL OR completion IS NOT NULL
-   OR (status<>'finalized' AND status<>'failed')
+WHERE (needs_cleanup OR (can_complete AND has_document AND status='finalized')
+       OR status NOT IN ('finalized','failed'))
+  AND (status<>'recovering' OR needs_materialize OR needs_recovery
+       OR (quick_notes_missing AND can_complete))
 `
 
 type ListUnfinishedVoiceWorkRow struct {
@@ -2268,9 +2276,9 @@ type ListUnfinishedVoiceWorkRow struct {
 	ID   string `json:"id"`
 }
 
-// Each eligible job contributes a singleton array. Concatenating a NULL
-// array adds nothing, so overlapping jobs survive and no match emits no row.
-// Skip settled terminal history before expanding job kinds.
+// Filter on scalar predicates so PostgreSQL can use column statistics.
+// Expand only the applicable jobs for each status. Concatenating NULL
+// arrays adds no elements and preserves captures with overlapping jobs.
 func (q *Queries) ListUnfinishedVoiceWork(ctx context.Context) ([]ListUnfinishedVoiceWorkRow, error) {
 	rows, err := q.db.Query(ctx, listUnfinishedVoiceWork)
 	if err != nil {
