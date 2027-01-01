@@ -7,7 +7,7 @@ export function formatSubscriptionNotice(
   runtime: string | undefined,
   t: Translate,
 ): string {
-  const trimmed = runtime?.trim();
+  const trimmed = typeof runtime === "string" ? runtime.trim() : "";
   if (!trimmed) {
     return t(m.subscriptionNoticeGeneric);
   }

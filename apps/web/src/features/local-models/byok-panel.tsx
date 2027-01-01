@@ -34,6 +34,7 @@ import { commonMessages } from "@/i18n/common.messages";
 import type { Language, Translate } from "@/i18n/language";
 import { useTranslation } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
+import { useScopedActionLock } from "@/lib/use-scoped-action-lock";
 
 import { ByokCombobox } from "./byok-combobox";
 import {
@@ -46,13 +47,17 @@ import {
   parseByokFullUrl,
   parseHostedUrl,
 } from "./byok-endpoint";
+import {
+  backendDisplayLabel,
+  formatExpiryCompact,
+  hasNativeMetadata,
+} from "./byok-native-spec";
 import { byokFailureCopy, byokProtocolLabels } from "./local-models-copy";
 import { localModelsMessages as m } from "./local-models.messages";
 import { magpieGatewayMessages } from "./magpie-gateway.messages";
 import { invalidateOfflineComputer } from "./local-models-queries";
 import type { ModelSourceSwitcher } from "./model-source-panel";
 import {
-  type ByokDetectedBackend,
   type ByokEndpointInput,
   type ByokInput,
   type ByokModel,
@@ -87,56 +92,6 @@ const LazyExternalCheckupStrip = lazy(async () => ({
   default: (await import("./health-checkup/checkup-strip"))
     .LocalModelCheckupStrip,
 }));
-
-function backendDisplayLabel(
-  backend: ByokDetectedBackend | undefined,
-  t: Translate,
-): string | null {
-  switch (backend) {
-    case "ollama":
-      return t(m.byokBackendOllama);
-    case "lmstudio":
-      return t(m.byokBackendLmStudio);
-    case "llamacpp":
-      return t(m.byokBackendLlamaCpp);
-    default:
-      return null;
-  }
-}
-
-function hasNativeMetadata(model: ByokModel | undefined): model is ByokModel {
-  if (!model) return false;
-  return Boolean(
-    model.detected_backend ||
-    model.state ||
-    model.vram_bytes ||
-    model.size_bytes ||
-    model.quantization ||
-    model.architecture ||
-    model.parameter_size ||
-    model.publisher ||
-    model.loaded_context_window ||
-    model.max_context_window ||
-    (Array.isArray(model.capabilities) && model.capabilities.length > 0) ||
-    model.expires_at ||
-    model.build_info,
-  );
-}
-
-function formatExpiryCompact(raw: string, language: Language): string {
-  const date = new Date(raw);
-  if (Number.isNaN(date.getTime())) return raw;
-  const diffSec = Math.round((date.getTime() - Date.now()) / 1000);
-  if (diffSec > 0 && diffSec < 3600) {
-    const mins = Math.floor(diffSec / 60);
-    const secs = diffSec % 60;
-    return mins > 0 ? `${mins}m ${secs}s` : `${secs}s`;
-  }
-  return new Intl.DateTimeFormat(language === "zh-CN" ? "zh-CN" : "en-US", {
-    hour: "2-digit",
-    minute: "2-digit",
-  }).format(date);
-}
 
 function sameEndpointOrigin(
   savedUrl: string | undefined,
@@ -374,14 +329,24 @@ export function ByokPanel({
 
   const modelsAbortRef = useRef<AbortController | null>(null);
   const testAbortRef = useRef<AbortController | null>(null);
+  const probeLock = useScopedActionLock(tenantId, computerId);
+  const modelsLockSeqRef = useRef<number | undefined>(undefined);
+  const testLockSeqRef = useRef<number | undefined>(undefined);
 
-  useEffect(
-    () => () => {
+  useEffect(() => {
+    modelsLockSeqRef.current = undefined;
+    testLockSeqRef.current = undefined;
+    return () => {
       abortController(modelsAbortRef);
       abortController(testAbortRef);
-    },
-    [],
-  );
+    };
+  }, [computerId, tenantId]);
+
+  function releaseProbeLock(key: "models" | "test") {
+    const ref = key === "models" ? modelsLockSeqRef : testLockSeqRef;
+    probeLock.release(ref.current, key);
+    ref.current = undefined;
+  }
 
   function syncOfflineIfNeeded(error: unknown) {
     if (
@@ -393,7 +358,13 @@ export function ByokPanel({
   }
 
   const models = useMutation({
-    mutationFn: async (body: ByokEndpointInput) => {
+    mutationFn: async ({
+      body,
+    }: {
+      readonly body: ByokEndpointInput;
+      readonly openMenu?: boolean;
+      readonly seq: number;
+    }) => {
       abortController(modelsAbortRef);
       const controller = new AbortController();
       modelsAbortRef.current = controller;
@@ -409,14 +380,26 @@ export function ByokPanel({
         if (!controller.signal.aborted) syncOfflineIfNeeded(error);
         throw error;
       } finally {
-        if (modelsAbortRef.current === controller) {
+        if (modelsAbortRef.current === controller)
           modelsAbortRef.current = null;
-        }
       }
+    },
+    onSettled: (_data, _error, vars) => {
+      if (modelsLockSeqRef.current === vars.seq)
+        modelsLockSeqRef.current = undefined;
+      probeLock.release(vars.seq, "models");
+    },
+    onSuccess: (_data, vars) => {
+      if (vars.openMenu) setMenuOpen(true);
     },
   });
   const test = useMutation({
-    mutationFn: async (body: ByokTestRequest) => {
+    mutationFn: async ({
+      body,
+    }: {
+      readonly body: ByokTestRequest;
+      readonly seq: number;
+    }) => {
       abortController(testAbortRef);
       const controller = new AbortController();
       testAbortRef.current = controller;
@@ -432,13 +415,24 @@ export function ByokPanel({
         if (!controller.signal.aborted) syncOfflineIfNeeded(error);
         throw error;
       } finally {
-        if (testAbortRef.current === controller) {
-          testAbortRef.current = null;
-        }
+        if (testAbortRef.current === controller) testAbortRef.current = null;
       }
     },
+    onSettled: (_data, _error, vars) => {
+      if (testLockSeqRef.current === vars.seq)
+        testLockSeqRef.current = undefined;
+      probeLock.release(vars.seq, "test");
+    },
   });
-  const listed = models.data?.models ?? [];
+  const listed = Array.isArray(models.data?.models)
+    ? models.data.models.filter(
+        (item): item is ByokModel =>
+          Boolean(item) &&
+          typeof item === "object" &&
+          typeof item.id === "string" &&
+          item.id.trim().length > 0,
+      )
+    : [];
   const unchanged = hasSavedConfig && urlValue === initialUrl && apiKey === "";
   const kit = hosted
     ? (models.data?.kit ??
@@ -459,9 +453,12 @@ export function ByokPanel({
           ? listed.some((item) => item.id === trimmedModelId)
           : unchanged && modelId === initialModelId))),
   );
+  const successfulTestData =
+    test.isSuccess && test.data.ok === true ? test.data : undefined;
+  const testFailed = test.isError || (test.isSuccess && test.data.ok !== true);
   const detectedBackend = hosted
     ? undefined
-    : (test.data?.detected_backend ?? models.data?.detected_backend);
+    : (successfulTestData?.detected_backend ?? models.data?.detected_backend);
   const detectedBackendLabel = backendDisplayLabel(detectedBackend, t);
   const loadedNativeModels = hosted
     ? []
@@ -469,10 +466,11 @@ export function ByokPanel({
   const matchedListedModel = trimmedModelId
     ? listed.find((model) => model.id === trimmedModelId)
     : undefined;
+  const testedModelInfo = successfulTestData?.model_info;
   const inspectedModel: ByokModel | undefined = hosted
     ? undefined
-    : hasNativeMetadata(test.data?.model_info)
-      ? test.data?.model_info
+    : hasNativeMetadata(testedModelInfo)
+      ? testedModelInfo
       : hasNativeMetadata(matchedListedModel)
         ? matchedListedModel
         : undefined;
@@ -515,18 +513,22 @@ export function ByokPanel({
 
   function resetTest() {
     abortController(testAbortRef);
+    releaseProbeLock("test");
     test.reset();
   }
   function resetAll() {
     abortController(modelsAbortRef);
+    releaseProbeLock("models");
     models.reset();
     setMenuOpen(false);
     resetTest();
   }
   const abortHiddenProbes = useEffectEvent(() => {
     abortController(modelsAbortRef);
+    releaseProbeLock("models");
     if (models.isPending) models.reset();
     abortController(testAbortRef);
+    releaseProbeLock("test");
     if (test.isPending) test.reset();
   });
   useEffect(() => {
@@ -538,8 +540,10 @@ export function ByokPanel({
       return;
     }
     abortController(modelsAbortRef);
+    releaseProbeLock("models");
     if (models.isPending) models.reset();
     abortController(testAbortRef);
+    releaseProbeLock("test");
     if (test.isPending) test.reset();
     if (hosted) {
       switcher.request({
@@ -574,13 +578,35 @@ export function ByokPanel({
     submitByok();
   }
 
+  function runListModels(openMenu: boolean) {
+    if (disabled || !address) return;
+    const token = probeLock.tryAcquire(tenantId, computerId, "models");
+    if (!token) return;
+    modelsLockSeqRef.current = token.seq;
+    try {
+      models.mutate({ body: address, openMenu, seq: token.seq });
+    } catch (error) {
+      releaseProbeLock("models");
+      throw error;
+    }
+  }
+
   function runTest() {
+    if (disabled) return;
     if (hosted) {
-      if (address) models.mutate(address);
+      runListModels(false);
       return;
     }
     if (!input) return;
-    test.mutate({ byok: input });
+    const token = probeLock.tryAcquire(tenantId, computerId, "test");
+    if (!token) return;
+    testLockSeqRef.current = token.seq;
+    try {
+      test.mutate({ body: { byok: input }, seq: token.seq });
+    } catch (error) {
+      releaseProbeLock("test");
+      throw error;
+    }
   }
 
   function cancelEditing() {
@@ -590,7 +616,7 @@ export function ByokPanel({
   }
 
   // The last test answers in place until the input it describes changes.
-  const testResultNode = test.isSuccess ? (
+  const testResultNode = successfulTestData ? (
     <p
       className="flex items-center gap-1.5 truncate text-xs text-muted-foreground"
       role="status"
@@ -602,7 +628,7 @@ export function ByokPanel({
         </span>
       ) : null}
     </p>
-  ) : test.isError ? (
+  ) : testFailed ? (
     <p
       className="text-xs text-app-danger [overflow-wrap:anywhere]"
       role="alert"
@@ -777,12 +803,7 @@ export function ByokPanel({
                   aria-busy={models.isPending || undefined}
                   aria-label={t(m.listModels)}
                   disabled={disabled || !address || models.isPending}
-                  onClick={() => {
-                    if (!address) return;
-                    models.mutate(address, {
-                      onSuccess: () => setMenuOpen(true),
-                    });
-                  }}
+                  onClick={() => runListModels(true)}
                   className="size-7!"
                   size="compactIcon"
                   title={t(m.listModels)}
@@ -1017,7 +1038,12 @@ export function ByokPanel({
             </ModalDialog>
           ) : null}
           <Button
-            disabled={disabled || (hosted ? !address : !complete)}
+            disabled={
+              disabled ||
+              (hosted
+                ? !address || models.isPending
+                : !complete || test.isPending)
+            }
             loading={hosted ? models.isPending : test.isPending}
             onClick={runTest}
             size="compact"
@@ -1156,11 +1182,21 @@ function ByokNativeSpecDetail({
     model.parameter_size,
     model.quantization,
     model.publisher,
-  ].filter(Boolean);
+  ].filter(
+    (part): part is string =>
+      typeof part === "string" && part.trim().length > 0,
+  );
 
   const capabilities = Array.isArray(model.capabilities)
-    ? model.capabilities.filter(Boolean)
+    ? model.capabilities.filter(
+        (cap): cap is string =>
+          typeof cap === "string" && cap.trim().length > 0,
+      )
     : [];
+  const expiresAt =
+    typeof model.expires_at === "string" ? model.expires_at.trim() : "";
+  const buildInfo =
+    typeof model.build_info === "string" ? model.build_info.trim() : "";
 
   return (
     <div
@@ -1221,7 +1257,7 @@ function ByokNativeSpecDetail({
         ) : null}
       </div>
 
-      {capabilities.length > 0 || model.expires_at || model.build_info ? (
+      {capabilities.length > 0 || expiresAt || buildInfo ? (
         <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-muted-foreground">
           <div className="flex flex-wrap items-center gap-1.5">
             {capabilities.map((cap) => (
@@ -1231,17 +1267,17 @@ function ByokNativeSpecDetail({
             ))}
           </div>
           <div className="flex flex-wrap items-center gap-2 font-mono">
-            {model.expires_at ? (
+            {expiresAt ? (
               <span>
                 {t(m.byokNativeExpiresLabel)}{" "}
                 <strong className="text-foreground">
-                  {formatExpiryCompact(model.expires_at, language)}
+                  {formatExpiryCompact(expiresAt, language)}
                 </strong>
               </span>
             ) : null}
-            {model.build_info ? (
+            {buildInfo ? (
               <span className="truncate">
-                {t(m.byokNativeBuildLabel)}: {model.build_info}
+                {t(m.byokNativeBuildLabel)}: {buildInfo}
               </span>
             ) : null}
           </div>
