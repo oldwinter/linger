@@ -12,9 +12,14 @@
       navDownloads: "Downloads",
       navFaq: "FAQ",
       navDocs: "Docs",
+      ariaBrandHome: "LingerX Home",
+      ariaGithubRepo: "LingerX on GitHub",
       ariaLanguage: "Language",
       ariaPrimaryNav: "Primary navigation",
       ariaMenuToggle: "Toggle navigation menu",
+      ariaShowcaseSection: "Product showcase",
+      ariaShowcaseTabs: "Product views",
+      ariaBenchTabs: "Benchmark view",
       ariaInstallTabs: "Installer platform",
       ariaCopyCmd: "Copy install command",
       ariaSceneControls: "Hero landscape scene",
@@ -23,6 +28,7 @@
       ariaExplore: "Scroll to room collaboration demo",
       ariaBackTop: "Back to top",
       langZhLabel: "\u4e2d\u6587",
+      latestFallback: "Latest",
       heroBadgeSuffix: "Ed25519 Signed Desktop Release",
       heroHeadline: "Your private AI team, on your computer.",
       heroSubtitle:
@@ -97,6 +103,16 @@
         "Desktop apps, browser actions, and shell commands stay on your own machine behind rule-based and model approval guardrails.",
       showcaseCapVoice:
         "Live speaker-by-speaker meeting transcripts, mid-call questions, and automatic handoff of action items into Another Me and your Wiki.",
+      showcaseAltAgents:
+        "LingerX multi-agent room collaborating across desktop apps and signed-in Chrome.",
+      showcaseAltAutopilot:
+        "LingerX Model Autopilot matching hardware tiers to local models.",
+      showcaseAltWiki:
+        "LingerX plaintext Markdown memory wiki graph and structured entity pages.",
+      showcaseAltComputer:
+        "LingerX privacy airlock architecture with local approval guardrails.",
+      showcaseAltVoice:
+        "LingerX live voice meeting transcription and automatic follow-up handoff.",
       featuresEyebrow: "Built for local autonomy",
       featuresTitle: "One desktop app. Full local AI stack.",
       pillar1Tag: "PolyStrata + BasinKV",
@@ -127,6 +143,11 @@
       thQuant: "Quant & config",
       thContext: "Context",
       thDecode: "Decode (tok/s)",
+      benchHw8gCap: "8 GB NVIDIA VRAM cap (CUDA 13)",
+      benchHw5060: "Laptop RTX 5060 8 GB (Windows)",
+      benchQuant5060: "UD-IQ2_XS \u00b7 BasinKV (6.1 GiB peak)",
+      benchPass: "PASS",
+      benchPass5of5: "5/5 PASS",
       benchFootnoteTiers:
         "Source: LingerX README hardware tiers (64K+ context). Full methodology at",
       benchFootnoteQwen4:
@@ -140,6 +161,9 @@
       copyBtn: "Copy",
       copiedBtn: "Copied",
       closeBtn: "Close",
+      previewLoadingInitial: "Loading...",
+      previewLoadingPath: "Loading {path} ...",
+      previewErrorPath: "Unable to preview inline. Open {path} directly.",
       installNoteUnix:
         "Zero sudo \u00b7 Mandatory SHA-256 verification \u00b7 Preserves ~/.lingerx on upgrade",
       installNoteWin:
@@ -160,6 +184,7 @@
         "Ubuntu 22.04+, Debian 12+, Fedora & Arch (glibc 2.35+). Zero-sudo desktop integration.",
       dlLinuxTar: "Desktop Archive (.tar.gz)",
       dlDocker: "Docker Compose (Self-Host)",
+      dlMetaDocs: "docs",
       dlMobileTitle: "Mobile",
       dlMobileDesc:
         "Pairs over Wi-Fi or encrypted Relay for chat, approvals, and live voice.",
@@ -176,6 +201,8 @@
       trust3Title: "Dry-run inspection & HTTPS mirrors",
       trust3Body:
         "Set LINGERX_DRY_RUN=1 to preview version, URL, size, SHA-256, and destination with zero writes. Optional LINGERX_MIRROR_URL strictly requires HTTPS.",
+      ledgerTitle: "Ed25519 Release Verification",
+      ledgerFailClosed: "Fail-Closed",
       ledgerPubKey: "Pinned Ed25519 Public Key (SPKI)",
       ledgerFingerprint: "Key Fingerprint (SHA-256)",
       ledgerDryRun: "Preview before installing",
@@ -216,9 +243,14 @@
       navDownloads: "\u5b89\u88c5\u4e0b\u8f7d",
       navFaq: "\u5e38\u89c1\u95ee\u9898",
       navDocs: "\u6587\u6863",
+      ariaBrandHome: "LingerX \u9996\u9875",
+      ariaGithubRepo: "LingerX GitHub \u4ed3\u5e93",
       ariaLanguage: "\u8bed\u8a00\u5207\u6362",
       ariaPrimaryNav: "\u4e3b\u5bfc\u822a",
       ariaMenuToggle: "\u5c55\u5f00\u6216\u6536\u8d77\u83dc\u5355",
+      ariaShowcaseSection: "\u4ea7\u54c1\u754c\u9762\u5c55\u793a",
+      ariaShowcaseTabs: "\u4ea7\u54c1\u89c6\u56fe\u5207\u6362",
+      ariaBenchTabs: "\u57fa\u51c6\u6d4b\u8bd5\u89c6\u56fe",
       ariaInstallTabs: "\u9009\u62e9\u5b89\u88c5\u5e73\u53f0",
       ariaCopyCmd: "\u590d\u5236\u5b89\u88c5\u547d\u4ee4",
       ariaSceneControls: "\u5207\u6362\u80cc\u666f\u98ce\u666f",
@@ -228,6 +260,7 @@
         "\u5411\u4e0b\u67e5\u770b\u623f\u95f4\u534f\u4f5c\u6f14\u793a",
       ariaBackTop: "\u56de\u5230\u9876\u90e8",
       langZhLabel: "\u4e2d\u6587",
+      latestFallback: "\u6700\u65b0\u7248",
       heroBadgeSuffix: "Ed25519 \u7b7e\u540d\u684c\u9762\u6b63\u5f0f\u7248",
       heroHeadline:
         "\u4f4f\u5728\u4f60\u7535\u8111\u91cc\u7684\u79c1\u4eba AI \u56e2\u961f\u3002",
@@ -255,7 +288,7 @@
       roomTab1Short: "\u534f\u4f5c",
       roomTab2Short: "\u8bb0\u5fc6",
       roomTab3Short: "\u624b\u673a\u7aef",
-      roomStep1Title: "\u5728\u540c\u4e00\u4e2a Room \u91cc\u5206\u5de5",
+      roomStep1Title: "\u5728\u540c\u4e00\u4e2a\u623f\u95f4\u91cc\u5206\u5de5",
       roomStep1Body:
         "\u628a\u64c5\u957f\u4e0d\u540c\u5de5\u4f5c\u7684\u52a9\u624b\u62c9\u8fdb\u4e00\u6b21\u5bf9\u8bdd\u3002\u5b83\u4eec\u5404\u81ea\u9886\u4efb\u52a1\uff0c\u4e5f\u80fd\u5b9e\u65f6\u770b\u5230\u5f7c\u6b64\u7684\u8fdb\u5c55\u3002",
       roomStep2Title:
@@ -311,6 +344,16 @@
         "\u6240\u6709\u684c\u9762\u3001\u6d4f\u89c8\u5668\u4e0e\u547d\u4ee4\u884c\u64cd\u4f5c\u90fd\u5728\u672c\u673a\u5b8c\u6210\uff0c\u4e0d\u5411\u4e91\u7aef\u6c99\u7bb1\u4e0a\u4f20\u8d26\u53f7\u51ed\u636e\uff1b\u6bcf\u6b21\u9ad8\u98ce\u9669\u5199\u64cd\u4f5c\u5747\u7ecf\u8fc7\u89c4\u5219\u4e0e\u6a21\u578b\u53cc\u91cd\u62a4\u680f\u5ba1\u6279\u3002",
       showcaseCapVoice:
         "\u5b9e\u65f6\u8f6c\u5199\u4f1a\u8bae\u5185\u5bb9\u3001\u4f1a\u4e2d\u968f\u65f6\u63d0\u95ee\uff0c\u7ed3\u675f\u540e\u81ea\u52a8\u628a\u5f85\u529e\u4e0e\u7eaa\u8981\u4ea4\u63a5\u7ed9 Another Me \u5e76\u6c89\u6dc0\u81f3\u4e2a\u4eba Wiki\u3002",
+      showcaseAltAgents:
+        "LingerX \u591a\u52a9\u624b\u623f\u95f4\u5728\u684c\u9762\u5e94\u7528\u4e0e\u5df2\u767b\u5f55 Chrome \u4e2d\u534f\u540c\u5de5\u4f5c\u7684\u754c\u9762\u3002",
+      showcaseAltAutopilot:
+        "LingerX \u6a21\u578b\u81ea\u52a8\u9a7e\u9a76\u6839\u636e\u786c\u4ef6\u6863\u4f4d\u5339\u914d\u672c\u5730\u6a21\u578b\u7684\u754c\u9762\u3002",
+      showcaseAltWiki:
+        "LingerX \u660e\u6587 Markdown \u8bb0\u5fc6 Wiki \u56fe\u8c31\u4e0e\u7ed3\u6784\u5316\u8bcd\u6761\u9875\u9762\u3002",
+      showcaseAltComputer:
+        "LingerX \u9690\u79c1\u6c14\u95f8\u67b6\u6784\u4e0e\u672c\u5730\u5ba1\u6279\u62a4\u680f\u754c\u9762\u3002",
+      showcaseAltVoice:
+        "LingerX \u5b9e\u65f6\u8bed\u97f3\u4f1a\u8bae\u8f6c\u5199\u4e0e\u81ea\u52a8\u5f85\u529e\u4ea4\u63a5\u754c\u9762\u3002",
       featuresEyebrow: "\u4e3a\u672c\u5730\u81ea\u4e3b\u800c\u9020",
       featuresTitle:
         "\u4e00\u4e2a\u684c\u9762\u5e94\u7528\uff0c\u6574\u5957\u672c\u5730 AI \u5de5\u4f5c\u53f0\u3002",
@@ -318,7 +361,7 @@
       pillar1Title:
         "\u6d88\u8d39\u7ea7\u786c\u4ef6\u8dd1\u51fa Claude \u7ea7\u672c\u5730\u6a21\u578b",
       pillar1Body:
-        "PolyStrata \u5c06\u9ad8\u9891 MoE \u4e13\u5bb6\u9a7b\u7559\u663e\u5b58\u3001\u51b7\u4e13\u5bb6\u653e\u5165\u5185\u5b58\uff0c\u5728 12 GB \u663e\u5361\u5373\u53ef\u6d41\u7545\u8fd0\u884c 125B \u6a21\u578b\uff1bBasinKV \u7a00\u758f offload \u8ba9 Qwen4-35B-A3B \u5728\u65e5\u5e38\u663e\u5b58\u5185\u8dd1\u901a 128K\u2013256K \u957f\u4e0a\u4e0b\u6587\uff0c\u5f7b\u5e95\u544a\u522b\u4e91\u7aef Token \u8d26\u5355\u3002",
+        "PolyStrata \u5c06\u9ad8\u9891 MoE \u4e13\u5bb6\u9a7b\u7559\u663e\u5b58\u3001\u51b7\u4e13\u5bb6\u653e\u5165\u5185\u5b58\uff0c\u5728 12 GB \u663e\u5361\u5373\u53ef\u6d41\u7545\u8fd0\u884c 125B \u6a21\u578b\uff1bBasinKV \u7a00\u758f\u5378\u8f7d\u8ba9 Qwen4-35B-A3B \u5728\u65e5\u5e38\u663e\u5b58\u5185\u8dd1\u901a 128K\u2013256K \u957f\u4e0a\u4e0b\u6587\uff0c\u5f7b\u5e95\u544a\u522b\u4e91\u7aef Token \u8d26\u5355\u3002",
       pillar2Tag: "LoCoMo 95%",
       pillar2Title:
         "\u591a\u52a9\u624b\u623f\u95f4\u4e0e\u660e\u6587\u8bb0\u5fc6 Wiki",
@@ -347,6 +390,11 @@
       thQuant: "\u91cf\u5316\u4e0e\u914d\u7f6e",
       thContext: "\u4e0a\u4e0b\u6587\u957f\u5ea6",
       thDecode: "\u89e3\u7801\u901f\u5ea6 (tok/s)",
+      benchHw8gCap: "8 GB NVIDIA \u663e\u5b58\u4e0a\u9650 (CUDA 13)",
+      benchHw5060: "\u7b14\u8bb0\u672c RTX 5060 8 GB (Windows)",
+      benchQuant5060: "UD-IQ2_XS \u00b7 BasinKV (\u5cf0\u503c 6.1 GiB)",
+      benchPass: "\u901a\u8fc7",
+      benchPass5of5: "5/5 \u901a\u8fc7",
       benchFootnoteTiers:
         "\u6570\u636e\u6765\u6e90\uff1aLingerX README \u5b9e\u6d4b\u786c\u4ef6\u6863\u4f4d\u8868\uff08\u5747\u4fdd\u6301 64K+ \u4e0a\u4e0b\u6587\uff09\uff0c\u5b8c\u6574\u8bc4\u6d4b\u65b9\u6cd5\u89c1",
       benchFootnoteQwen4:
@@ -361,6 +409,10 @@
       copyBtn: "\u590d\u5236",
       copiedBtn: "\u5df2\u590d\u5236",
       closeBtn: "\u6536\u8d77",
+      previewLoadingInitial: "\u52a0\u8f7d\u4e2d...",
+      previewLoadingPath: "\u6b63\u5728\u52a0\u8f7d {path} ...",
+      previewErrorPath:
+        "\u65e0\u6cd5\u5728\u9875\u9762\u5185\u9884\u89c8\uff0c\u8bf7\u76f4\u63a5\u6253\u5f00 {path}\u3002",
       installNoteUnix:
         "\u65e0\u9700 sudo \u00b7 \u5f3a\u5236 SHA-256 \u6821\u9a8c \u00b7 \u5347\u7ea7\u4fdd\u7559 ~/.lingerx \u7528\u6237\u6570\u636e",
       installNoteWin:
@@ -368,7 +420,7 @@
       detectedMac: "\u5df2\u8bc6\u522b\uff1amacOS",
       detectedWin: "\u5df2\u8bc6\u522b\uff1aWindows",
       detectedLinux: "\u5df2\u8bc6\u522b\uff1aLinux",
-      dryRunLabel: "\u96f6\u5199\u5165\u5e72\u8dd1\u9884\u89c8",
+      dryRunLabel: "\u96f6\u5199\u5165\u9884\u89c8",
       dlMacDesc:
         "\u652f\u6301 macOS 14.0+ Apple Silicon\uff08M1\u2013M5\uff09\u3002Intel Mac \u53ef\u901a\u8fc7 Docker Compose \u8fd0\u884c\u3002",
       dlMacDmg: "\u78c1\u76d8\u955c\u50cf (.dmg)",
@@ -381,6 +433,7 @@
         "\u652f\u6301 Ubuntu 22.04+\u3001Debian 12+\u3001Fedora \u4e0e Arch\uff08glibc 2.35+\uff09\uff0c\u514d sudo \u684c\u9762\u96c6\u6210\u3002",
       dlLinuxTar: "\u684c\u9762\u5f52\u6863 (.tar.gz)",
       dlDocker: "Docker Compose \u81ea\u6258\u7ba1\u6307\u5357",
+      dlMetaDocs: "\u6587\u6863",
       dlMobileTitle: "\u79fb\u52a8\u7aef\u4f34\u4fa3",
       dlMobileDesc:
         "\u76f4\u8fde\u672c\u673a\u6216\u7ecf\u7aef\u5230\u7aef\u52a0\u5bc6 Relay\uff0c\u968f\u65f6\u6536\u53d1\u6d88\u606f\u3001\u4e00\u952e\u5ba1\u6279\u4e0e\u8bed\u97f3\u901a\u8bdd\u3002",
@@ -397,12 +450,15 @@
       trust2Body:
         "install.sh \u4e0e install.ps1 \u5728\u89e3\u538b\u524d\u5f3a\u5236\u6821\u9a8c\u5f52\u6863 SHA-256 \u54c8\u5e0c\u5e76\u62e6\u622a\u5f02\u5e38\u8def\u5f84\uff0c\u968f\u540e\u539f\u5b50\u66ff\u6362\u7a0b\u5e8f\u76ee\u5f55\uff0c\u5168\u7a0b\u4e0d\u89e6\u78b0 ~/.lingerx \u7528\u6237\u6570\u636e\u3002",
       trust3Title:
-        "\u5e72\u8dd1\u9884\u89c8\u4e0e HTTPS \u955c\u50cf\u52a0\u901f",
+        "\u96f6\u5199\u5165\u9884\u89c8\u4e0e HTTPS \u955c\u50cf\u52a0\u901f",
       trust3Body:
         "\u8bbe\u7f6e LINGERX_DRY_RUN=1 \u5373\u53ef\u5728\u96f6\u5199\u5165\u524d\u63d0\u4e0b\u9884\u89c8\u7248\u672c\u3001\u4e0b\u8f7d\u5730\u5740\u3001\u4f53\u79ef\u3001SHA-256 \u4e0e\u5b89\u88c5\u8def\u5f84\uff1b\u53ef\u9009 LINGERX_MIRROR_URL \u4e25\u683c\u9650\u5b9a HTTPS \u534f\u8bae\u3002",
+      ledgerTitle: "Ed25519 \u53d1\u5e03\u7b7e\u540d\u6821\u9a8c",
+      ledgerFailClosed: "\u6821\u9a8c\u5931\u8d25\u5373\u4e2d\u6b62",
       ledgerPubKey: "\u5185\u7f6e Ed25519 \u516c\u94a5 (SPKI)",
       ledgerFingerprint: "\u516c\u94a5\u6307\u7eb9 (SHA-256)",
-      ledgerDryRun: "\u5b89\u88c5\u524d\u5e72\u8dd1\u9884\u89c8\u547d\u4ee4",
+      ledgerDryRun:
+        "\u5b89\u88c5\u524d\u96f6\u5199\u5165\u9884\u89c8\u547d\u4ee4",
       faqEyebrow: "\u5feb\u901f\u7b54\u7591",
       faqTitle: "\u5e38\u89c1\u95ee\u9898",
       faqSubtitle:
@@ -421,7 +477,7 @@
       faq4Q:
         "\u6bcf\u6b21\u5b89\u88c5\u662f\u5982\u4f55\u9a8c\u8bc1\u5b89\u5168\u6027\u7684\uff1f",
       faq4A:
-        "\u53d1\u5e03\u7aef\u70b9\u5728\u8fd4\u56de /latest.json \u6216\u4e0b\u8f7d\u8df3\u8f6c\u524d\u4f1a\u5148\u5b8c\u6210 Ed25519 \u7b7e\u540d\u9a8c\u8bc1\uff1binstall.sh \u4e0e install.ps1 \u4f1a\u5f3a\u5236\u6821\u9a8c SHA-256 \u54c8\u5e0c\uff0c\u652f\u6301\u96f6\u5199\u5165 LINGERX_DRY_RUN=1 \u5e72\u8dd1\u9884\u89c8\uff0c\u4e14\u5347\u7ea7\u5168\u7a0b\u4fdd\u7559 ~/.lingerx \u7528\u6237\u6570\u636e\u3002",
+        "\u53d1\u5e03\u7aef\u70b9\u5728\u8fd4\u56de /latest.json \u6216\u4e0b\u8f7d\u8df3\u8f6c\u524d\u4f1a\u5148\u5b8c\u6210 Ed25519 \u7b7e\u540d\u9a8c\u8bc1\uff1binstall.sh \u4e0e install.ps1 \u4f1a\u5f3a\u5236\u6821\u9a8c SHA-256 \u54c8\u5e0c\uff0c\u652f\u6301 LINGERX_DRY_RUN=1 \u96f6\u5199\u5165\u9884\u89c8\uff0c\u4e14\u5347\u7ea7\u5168\u7a0b\u4fdd\u7559 ~/.lingerx \u7528\u6237\u6570\u636e\u3002",
       faq5Q:
         "\u53ef\u4ee5\u67e5\u770b\u6e90\u7801\u6216\u81ea\u884c\u90e8\u7f72\u5417\uff1f",
       faq5A:
@@ -446,6 +502,8 @@
     unix: {
       prompt: "$",
       command: "curl -fsSL https://lingerx.oldwinter.top/install.sh | sh",
+      dryRunCommand:
+        "curl -fsSL https://lingerx.oldwinter.top/install.sh | LINGERX_DRY_RUN=1 sh",
       scriptPath: "/install.sh",
       noteKey: "installNoteUnix",
       viewLinkKey: "viewScriptLinkUnix",
@@ -454,6 +512,8 @@
       prompt: "PS>",
       command:
         'powershell -c "irm https://lingerx.oldwinter.top/install.ps1 | iex"',
+      dryRunCommand:
+        "$env:LINGERX_DRY_RUN='1'; irm https://lingerx.oldwinter.top/install.ps1 | iex",
       scriptPath: "/install.ps1",
       noteKey: "installNoteWin",
       viewLinkKey: "viewScriptLinkWin",
@@ -464,27 +524,27 @@
     agents: {
       src: "/assets/showcase-agents.webp",
       captionKey: "showcaseCapAgents",
-      alt: "LingerX multi-agent room collaborating across desktop apps and signed-in Chrome.",
+      altKey: "showcaseAltAgents",
     },
     autopilot: {
       src: "/assets/showcase-autopilot.webp",
       captionKey: "showcaseCapAutopilot",
-      alt: "LingerX Model Autopilot matching hardware tiers to local models.",
+      altKey: "showcaseAltAutopilot",
     },
     wiki: {
       src: "/assets/showcase-wiki.webp",
       captionKey: "showcaseCapWiki",
-      alt: "LingerX plaintext Markdown memory wiki graph and structured entity pages.",
+      altKey: "showcaseAltWiki",
     },
     computer: {
       src: "/assets/showcase-computer.webp",
       captionKey: "showcaseCapComputer",
-      alt: "LingerX privacy airlock architecture with local approval guardrails.",
+      altKey: "showcaseAltComputer",
     },
     voice: {
       src: "/assets/showcase-voice.webp",
       captionKey: "showcaseCapVoice",
-      alt: "LingerX live voice meeting transcription and automatic follow-up handoff.",
+      altKey: "showcaseAltVoice",
     },
   };
 
@@ -501,9 +561,12 @@
     showcase: "agents",
     version: "",
     tag: "",
+    isCopied: false,
     copyTimer: null,
     copyRequest: 0,
     previewRequest: 0,
+    previewStatus: "idle",
+    previewPath: "",
     scriptCache: {},
   };
 
@@ -826,16 +889,62 @@
     }
   }
 
-  function applyOsTab(tab) {
-    if (tab !== state.osTab) {
-      state.copyRequest++;
-      if (state.copyTimer) clearTimeout(state.copyTimer);
-      var copyBtn = document.getElementById("copy-cmd-btn");
-      var label = document.getElementById("copy-cmd-label");
-      if (copyBtn) copyBtn.classList.remove("is-copied");
-      if (label) label.textContent = t("copyBtn");
+  function syncVersionUi() {
+    var versionLabel = state.tag || t("latestFallback");
+    var pillVer = document.getElementById("release-pill-version");
+    var primaryVer = document.getElementById("primary-download-ver");
+    var matrixVer = document.getElementById("matrix-version");
+    if (pillVer) pillVer.textContent = versionLabel;
+    if (primaryVer) primaryVer.textContent = versionLabel;
+    if (matrixVer) matrixVer.textContent = versionLabel;
+  }
+
+  function syncCopyButtonUi() {
+    var copyBtn = document.getElementById("copy-cmd-btn");
+    var label = document.getElementById("copy-cmd-label");
+    if (copyBtn) {
+      copyBtn.classList.toggle("is-copied", state.isCopied);
+      copyBtn.setAttribute(
+        "aria-label",
+        t(state.isCopied ? "copiedBtn" : "ariaCopyCmd"),
+      );
     }
-    state.osTab = tab === "windows" ? "windows" : "unix";
+    if (label) {
+      label.textContent = t(state.isCopied ? "copiedBtn" : "copyBtn");
+    }
+  }
+
+  function syncScriptPreviewUi() {
+    var codeEl = document.getElementById("script-preview-code");
+    if (!codeEl) return;
+    if (state.previewStatus === "idle") {
+      codeEl.textContent = t("previewLoadingInitial");
+    } else if (state.previewStatus === "loading") {
+      codeEl.textContent = t("previewLoadingPath").replace(
+        "{path}",
+        state.previewPath,
+      );
+    } else if (state.previewStatus === "error") {
+      codeEl.textContent = t("previewErrorPath").replace(
+        "{path}",
+        state.previewPath,
+      );
+    }
+  }
+
+  function applyOsTab(tab) {
+    var nextTab = tab === "windows" ? "windows" : "unix";
+    var tabChanged = nextTab !== state.osTab;
+    if (tabChanged) {
+      state.copyRequest++;
+      if (state.copyTimer) {
+        clearTimeout(state.copyTimer);
+        state.copyTimer = null;
+      }
+      state.isCopied = false;
+      syncCopyButtonUi();
+    }
+    state.osTab = nextTab;
     var cfg = INSTALL_COMMANDS[state.osTab];
     var tabButtons = document.querySelectorAll("[data-os-tab]");
     tabButtons.forEach(function (btn) {
@@ -846,12 +955,14 @@
 
     var promptEl = document.getElementById("install-prompt");
     var cmdEl = document.getElementById("install-command");
+    var dryRunEl = document.getElementById("ledger-dry-run-cmd");
     var noteEl = document.getElementById("install-meta-note");
     var viewLink = document.getElementById("view-script-link");
     var cmdBox = document.getElementById("install-cmd-box");
 
     if (promptEl) promptEl.textContent = cfg.prompt;
     if (cmdEl) cmdEl.textContent = cfg.command;
+    if (dryRunEl) dryRunEl.textContent = cfg.dryRunCommand;
     if (noteEl) noteEl.textContent = t(cfg.noteKey);
     if (cmdBox) {
       cmdBox.setAttribute(
@@ -866,7 +977,7 @@
     }
 
     var drawer = document.getElementById("script-preview-drawer");
-    if (drawer && !drawer.hidden) {
+    if (tabChanged && drawer && !drawer.hidden) {
       loadScriptPreview(cfg.scriptPath);
     }
   }
@@ -883,7 +994,7 @@
     var cap = document.getElementById("showcase-caption");
     if (img) {
       img.setAttribute("src", view.src);
-      img.setAttribute("alt", view.alt);
+      img.setAttribute("alt", t(view.altKey));
     }
     if (cap) cap.textContent = t(view.captionKey);
   }
@@ -918,6 +1029,9 @@
     applyOsTab(state.osTab);
     applyPlatformCta();
     applyShowcase(state.showcase);
+    syncVersionUi();
+    syncCopyButtonUi();
+    syncScriptPreviewUi();
     safeStorageSet("lingerx-lang", state.lang);
   }
 
@@ -929,12 +1043,14 @@
 
     function showCopied() {
       if (request !== state.copyRequest || !btn || !label) return;
-      btn.classList.add("is-copied");
-      label.textContent = t("copiedBtn");
+      state.isCopied = true;
+      syncCopyButtonUi();
       if (state.copyTimer) clearTimeout(state.copyTimer);
       state.copyTimer = setTimeout(function () {
-        btn.classList.remove("is-copied");
-        label.textContent = t("copyBtn");
+        if (request !== state.copyRequest) return;
+        state.copyTimer = null;
+        state.isCopied = false;
+        syncCopyButtonUi();
       }, 2000);
     }
 
@@ -949,8 +1065,7 @@
       var area = document.createElement("textarea");
       area.value = cmd;
       area.setAttribute("readonly", "");
-      area.style.position = "fixed";
-      area.style.opacity = "0";
+      area.className = "copy-fallback";
       document.body.appendChild(area);
       area.select();
       try {
@@ -965,16 +1080,19 @@
 
   function loadScriptPreview(scriptPath) {
     var request = ++state.previewRequest;
+    state.previewPath = scriptPath;
     var titleEl = document.getElementById("script-preview-title");
     var codeEl = document.getElementById("script-preview-code");
     if (titleEl) titleEl.textContent = scriptPath;
     if (!codeEl) return;
 
     if (state.scriptCache[scriptPath]) {
+      state.previewStatus = "loaded";
       codeEl.textContent = state.scriptCache[scriptPath];
       return;
     }
-    codeEl.textContent = "Loading " + scriptPath + " ...";
+    state.previewStatus = "loading";
+    syncScriptPreviewUi();
     fetch(scriptPath, { headers: { Accept: "text/plain" } })
       .then(function (res) {
         if (!res.ok) throw new Error("HTTP " + res.status);
@@ -983,12 +1101,13 @@
       .then(function (text) {
         if (request !== state.previewRequest) return;
         state.scriptCache[scriptPath] = text;
+        state.previewStatus = "loaded";
         codeEl.textContent = text;
       })
       .catch(function () {
         if (request !== state.previewRequest) return;
-        codeEl.textContent =
-          "Unable to preview inline. Open " + scriptPath + " directly.";
+        state.previewStatus = "error";
+        syncScriptPreviewUi();
       });
   }
 
@@ -1003,15 +1122,10 @@
         state.tag = data.tag;
         state.version = data.version || data.tag.replace(/^v/, "");
 
-        var pillVer = document.getElementById("release-pill-version");
-        var primaryVer = document.getElementById("primary-download-ver");
-        var matrixVer = document.getElementById("matrix-version");
+        syncVersionUi();
         var notesLink = document.getElementById("hero-release-notes-link");
         var fpEl = document.getElementById("ledger-key-fp");
 
-        if (pillVer) pillVer.textContent = state.tag;
-        if (primaryVer) primaryVer.textContent = state.tag;
-        if (matrixVer) matrixVer.textContent = state.tag;
         if (notesLink && typeof data.release_url === "string") {
           notesLink.setAttribute("href", data.release_url);
         }

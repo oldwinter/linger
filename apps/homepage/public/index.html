@@ -31,7 +31,12 @@
 
     <header class="site-header" id="site-header">
       <div class="container header-inner">
-        <a class="brand" href="#overview" aria-label="LingerX Home">
+        <a
+          class="brand"
+          href="#overview"
+          aria-label="LingerX Home"
+          data-i18n-aria="ariaBrandHome"
+        >
           <img
             class="brand-mark"
             src="/assets/linger-mark.svg"
@@ -94,6 +99,7 @@
             target="_blank"
             rel="noopener noreferrer"
             aria-label="LingerX on GitHub"
+            data-i18n-aria="ariaGithubRepo"
             title="GitHub"
           >
             <svg
@@ -895,7 +901,11 @@
       </section>
 
       <!-- Real Product Workspace Showcase -->
-      <section class="section showcase-section" aria-label="Product showcase">
+      <section
+        class="section showcase-section"
+        aria-label="Product showcase"
+        data-i18n-aria="ariaShowcaseSection"
+      >
         <div class="container">
           <div class="section-head">
             <p class="section-eyebrow" data-i18n="showcaseEyebrow">
@@ -911,6 +921,7 @@
               class="showcase-tabs"
               role="tablist"
               aria-label="Product views"
+              data-i18n-aria="ariaShowcaseTabs"
             >
               <button
                 type="button"
@@ -1004,6 +1015,7 @@
               class="segmented-control bench-switch"
               role="tablist"
               aria-label="Benchmark view"
+              data-i18n-aria="ariaBenchTabs"
             >
               <button
                 type="button"
@@ -1115,28 +1127,38 @@
                 </thead>
                 <tbody>
                   <tr>
-                    <td>8 GB NVIDIA VRAM cap (CUDA 13)</td>
+                    <td data-i18n="benchHw8gCap">
+                      8 GB NVIDIA VRAM cap (CUDA 13)
+                    </td>
                     <td class="mono">UD-Q3_K_XL &middot; BasinKV + MTP</td>
                     <td class="num mono">8K &rarr; 128K</td>
                     <td class="num mono">82&ndash;94</td>
                     <td class="num">
                       <span class="town-badge"
-                        ><span class="status-dot status-dot-success"></span
-                        >PASS</span
+                        ><span
+                          class="status-dot status-dot-success"
+                          aria-hidden="true"
+                        ></span
+                        ><span data-i18n="benchPass">PASS</span></span
                       >
                     </td>
                   </tr>
                   <tr>
-                    <td>Laptop RTX 5060 8 GB (Windows)</td>
-                    <td class="mono">
+                    <td data-i18n="benchHw5060">
+                      Laptop RTX 5060 8 GB (Windows)
+                    </td>
+                    <td class="mono" data-i18n="benchQuant5060">
                       UD-IQ2_XS &middot; BasinKV (6.1 GiB peak)
                     </td>
                     <td class="num mono">8K &rarr; 256K</td>
                     <td class="num mono">50.0 &rarr; 33.6</td>
                     <td class="num">
                       <span class="town-badge"
-                        ><span class="status-dot status-dot-success"></span>5/5
-                        PASS</span
+                        ><span
+                          class="status-dot status-dot-success"
+                          aria-hidden="true"
+                        ></span
+                        ><span data-i18n="benchPass5of5">5/5 PASS</span></span
                       >
                     </td>
                   </tr>
@@ -1147,8 +1169,11 @@
                     <td class="num mono">131&ndash;191</td>
                     <td class="num">
                       <span class="town-badge"
-                        ><span class="status-dot status-dot-success"></span
-                        >PASS</span
+                        ><span
+                          class="status-dot status-dot-success"
+                          aria-hidden="true"
+                        ></span
+                        ><span data-i18n="benchPass">PASS</span></span
                       >
                     </td>
                   </tr>
@@ -1161,8 +1186,11 @@
                     <td class="num mono">121 &rarr; 105</td>
                     <td class="num">
                       <span class="town-badge"
-                        ><span class="status-dot status-dot-success"></span>5/5
-                        PASS</span
+                        ><span
+                          class="status-dot status-dot-success"
+                          aria-hidden="true"
+                        ></span
+                        ><span data-i18n="benchPass5of5">5/5 PASS</span></span
                       >
                     </td>
                   </tr>
@@ -1338,7 +1366,9 @@
                 >
                   <path d="M20 6 9 17l-5-5" />
                 </svg>
-                <span id="copy-cmd-label" data-i18n="copyBtn">Copy</span>
+                <span id="copy-cmd-label" data-i18n="copyBtn" aria-live="polite"
+                  >Copy</span
+                >
               </button>
             </div>
 
@@ -1478,7 +1508,9 @@ Loading...</pre
                   <span class="dl-item-name" data-i18n="dlDocker"
                     >Docker Compose (Self-Host)</span
                   >
-                  <span class="dl-item-meta mono">docs &#8599;</span>
+                  <span class="dl-item-meta mono"
+                    ><span data-i18n="dlMetaDocs">docs</span> &#8599;</span
+                  >
                 </a>
               </div>
             </article>
@@ -1575,13 +1607,15 @@ Loading...</pre
 
               <div class="trust-ledger">
                 <div class="ledger-head">
-                  <span class="mono">Ed25519 Release Verification</span>
+                  <span class="mono" data-i18n="ledgerTitle"
+                    >Ed25519 Release Verification</span
+                  >
                   <span class="town-badge">
                     <span
                       class="status-dot status-dot-success"
                       aria-hidden="true"
                     ></span>
-                    <span>Fail-Closed</span>
+                    <span data-i18n="ledgerFailClosed">Fail-Closed</span>
                   </span>
                 </div>
 
@@ -1607,8 +1641,10 @@ Loading...</pre
                   <div>
                     <dt data-i18n="ledgerDryRun">Preview before installing</dt>
                     <dd class="mono ledger-cmd">
-                      LINGERX_DRY_RUN=1 curl -fsSL
-                      https://lingerx.oldwinter.top/install.sh | sh
+                      <code class="mono" id="ledger-dry-run-cmd"
+                        >curl -fsSL https://lingerx.oldwinter.top/install.sh |
+                        LINGERX_DRY_RUN=1 sh</code
+                      >
                     </dd>
                   </div>
                 </dl>

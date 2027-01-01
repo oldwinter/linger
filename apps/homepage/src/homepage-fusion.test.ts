@@ -10,6 +10,9 @@ const script = readFileSync("public/app.js", "utf8");
 
 interface MountOptions {
   latestPayload?: Record<string, unknown>;
+  latestResponse?: () => Promise<Response>;
+  scriptResponse?: (url: string) => Promise<Response>;
+  clipboardWriteText?: (text: string) => Promise<void>;
   audioContextCtor?: unknown;
   search?: string;
 }
@@ -50,17 +53,28 @@ function mountHomepage(opts: MountOptions = {}) {
     });
   }
 
+  const nav: {
+    platform: string;
+    language: string;
+    clipboard?: { writeText: (text: string) => Promise<void> };
+  } = { platform: "MacIntel", language: "en-US" };
+  if (opts.clipboardWriteText) {
+    nav.clipboard = { writeText: opts.clipboardWriteText };
+  }
+
   runInNewContext(script, {
     window,
     document,
     URLSearchParams,
     setTimeout,
     clearTimeout,
-    navigator: { platform: "MacIntel", language: "en-US" },
+    navigator: nav,
     fetch: (url: string) => {
       if (url === "/latest.json") {
+        if (opts.latestResponse) return opts.latestResponse();
         return Promise.resolve(Response.json(opts.latestPayload ?? {}));
       }
+      if (opts.scriptResponse) return opts.scriptResponse(url);
       return Promise.resolve(new Response("ok"));
     },
   });
@@ -368,6 +382,337 @@ describe("homepage cinematic fusion interactions", () => {
       expect(html).not.toContain(legacyPrototypeVersion);
       expect(styles).not.toContain(legacyPrototypeVersion);
       expect(script).not.toContain(legacyPrototypeVersion);
+
+      // Resolved concrete version stays intact across EN <-> ZH switches.
+      document
+        .querySelector<HTMLButtonElement>('[data-lang-btn="zh"]')!
+        .click();
+      expect(document.getElementById("release-pill-version")!.textContent).toBe(
+        "v0.18.0",
+      );
+      expect(document.getElementById("primary-download-ver")!.textContent).toBe(
+        "v0.18.0",
+      );
+      expect(document.getElementById("matrix-version")!.textContent).toBe(
+        "v0.18.0",
+      );
+    } finally {
+      mounted.restore();
+    }
+  });
+
+  it("binds LINGERX_DRY_RUN=1 to sh in the ledger and syncs with the OS tab", () => {
+    const normalizedHtml = html.replace(/\s+/g, " ");
+    expect(normalizedHtml).toContain(
+      "curl -fsSL https://lingerx.oldwinter.top/install.sh | LINGERX_DRY_RUN=1 sh",
+    );
+    expect(normalizedHtml).not.toContain("LINGERX_DRY_RUN=1 curl");
+
+    const mounted = mountHomepage();
+    try {
+      const dryRunEl = document.getElementById("ledger-dry-run-cmd")!;
+      expect(dryRunEl.textContent).toBe(
+        "curl -fsSL https://lingerx.oldwinter.top/install.sh | LINGERX_DRY_RUN=1 sh",
+      );
+      expect(dryRunEl.textContent).not.toContain("LINGERX_DRY_RUN=1 curl");
+
+      document.getElementById("tab-windows")!.click();
+      expect(dryRunEl.textContent).toBe(
+        "$env:LINGERX_DRY_RUN='1'; irm https://lingerx.oldwinter.top/install.ps1 | iex",
+      );
+
+      document.getElementById("tab-unix")!.click();
+      expect(dryRunEl.textContent).toBe(
+        "curl -fsSL https://lingerx.oldwinter.top/install.sh | LINGERX_DRY_RUN=1 sh",
+      );
+    } finally {
+      mounted.restore();
+    }
+  });
+
+  it("preserves horizontal container padding on mobile .hero-body at max-width 720px", () => {
+    const mobileMatch = styles.match(
+      /@media\s*\(\s*max-width:\s*720px\s*\)\s*\{([\s\S]*?)\n\}/,
+    );
+    expect(mobileMatch).toBeTruthy();
+    const mobileBlock = mobileMatch![1]!;
+    expect(mobileBlock).toMatch(/\.container\s*\{[^}]*padding:\s*0\s+18px\s*;/);
+    const heroBodyMatch = mobileBlock.match(/\.hero-body\s*\{([^}]*)\}/);
+    expect(heroBodyMatch).toBeTruthy();
+    const heroBodyRule = heroBodyMatch![1]!;
+    expect(heroBodyRule).toMatch(/padding-block:\s*14px\s+20px\s*;/);
+    expect(heroBodyRule).not.toMatch(/(?:^|[\s;])padding\s*:/);
+  });
+
+  it.each([
+    [
+      "HTTP 500",
+      () =>
+        Promise.resolve(
+          new Response("server error", {
+            status: 500,
+          }),
+        ),
+    ],
+    ["network rejection", () => Promise.reject(new Error("offline"))],
+  ])(
+    "retains localized Latest fallback without throwing when /latest.json fails (%s)",
+    async (_label, latestResponse) => {
+      const mounted = mountHomepage({ latestResponse });
+      try {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        expect(
+          document.getElementById("release-pill-version")!.textContent,
+        ).toBe("Latest");
+        expect(
+          document.getElementById("primary-download-ver")!.textContent,
+        ).toBe("Latest");
+        expect(document.getElementById("matrix-version")!.textContent).toBe(
+          "Latest",
+        );
+
+        document
+          .querySelector<HTMLButtonElement>('[data-lang-btn="zh"]')!
+          .click();
+        expect(
+          document.getElementById("release-pill-version")!.textContent,
+        ).toBe("\u6700\u65b0\u7248");
+        expect(
+          document.getElementById("primary-download-ver")!.textContent,
+        ).toBe("\u6700\u65b0\u7248");
+        expect(document.getElementById("matrix-version")!.textContent).toBe(
+          "\u6700\u65b0\u7248",
+        );
+
+        document
+          .querySelector<HTMLButtonElement>('[data-lang-btn="en"]')!
+          .click();
+        expect(
+          document.getElementById("release-pill-version")!.textContent,
+        ).toBe("Latest");
+      } finally {
+        mounted.restore();
+      }
+    },
+  );
+
+  it("syncs copy button aria-label across copy, language switch, timer reset, and OS tab switch", async () => {
+    vi.useFakeTimers();
+    const mounted = mountHomepage({
+      clipboardWriteText: () => Promise.resolve(),
+    });
+    try {
+      const btn = document.getElementById("copy-cmd-btn")!;
+      const label = document.getElementById("copy-cmd-label")!;
+      expect(btn.getAttribute("aria-label")).toBe("Copy install command");
+      expect(label.getAttribute("aria-live")).toBe("polite");
+
+      btn.click();
+      await Promise.resolve();
+      expect(btn.classList.contains("is-copied")).toBe(true);
+      expect(label.textContent).toBe("Copied");
+      expect(btn.getAttribute("aria-label")).toBe("Copied");
+
+      // Switching language while copied keeps copied aria-label in ZH.
+      document
+        .querySelector<HTMLButtonElement>('[data-lang-btn="zh"]')!
+        .click();
+      expect(label.textContent).toBe("\u5df2\u590d\u5236");
+      expect(btn.getAttribute("aria-label")).toBe("\u5df2\u590d\u5236");
+
+      // After 2s timeout, resets to localized idle label + aria-label.
+      vi.advanceTimersByTime(2000);
+      expect(btn.classList.contains("is-copied")).toBe(false);
+      expect(label.textContent).toBe("\u590d\u5236");
+      expect(btn.getAttribute("aria-label")).toBe(
+        "\u590d\u5236\u5b89\u88c5\u547d\u4ee4",
+      );
+
+      // Copy again in EN, then switch OS tab before timeout expires.
+      document
+        .querySelector<HTMLButtonElement>('[data-lang-btn="en"]')!
+        .click();
+      btn.click();
+      await Promise.resolve();
+      expect(btn.getAttribute("aria-label")).toBe("Copied");
+
+      document.getElementById("tab-windows")!.click();
+      expect(btn.classList.contains("is-copied")).toBe(false);
+      expect(label.textContent).toBe("Copy");
+      expect(btn.getAttribute("aria-label")).toBe("Copy install command");
+
+      // Advancing timer after tab switch keeps idle state cleanly.
+      vi.advanceTimersByTime(2500);
+      expect(btn.getAttribute("aria-label")).toBe("Copy install command");
+    } finally {
+      vi.useRealTimers();
+      mounted.restore();
+    }
+  });
+
+  it("uses .copy-fallback CSS class without inline style mutations for strict CSP", () => {
+    expect(styles).toMatch(
+      /\.copy-fallback\s*\{[^}]*position:\s*fixed;[^}]*opacity:\s*0;[^}]*pointer-events:\s*none;/,
+    );
+    expect(script).not.toMatch(/\.style\./);
+
+    const mounted = mountHomepage();
+    const seenClasses: string[] = [];
+    const seenInlineStyles: string[] = [];
+    const execCopy = vi.fn(() => {
+      const area = document.querySelector("textarea");
+      if (area) {
+        seenClasses.push(area.className);
+        seenInlineStyles.push(area.getAttribute("style") ?? "");
+      }
+      return true;
+    });
+    Object.defineProperty(document, "execCommand", {
+      configurable: true,
+      value: execCopy,
+    });
+    try {
+      document.getElementById("copy-cmd-btn")!.click();
+      expect(execCopy).toHaveBeenCalledWith("copy");
+      expect(seenClasses).toEqual(["copy-fallback"]);
+      expect(seenInlineStyles).toEqual([""]);
+      expect(document.querySelector("textarea")).toBeNull();
+    } finally {
+      Reflect.deleteProperty(document, "execCommand");
+      mounted.restore();
+    }
+  });
+
+  it("localizes ledger, preview drawer, showcase alts, region aria-labels, benchmark PASS badges, and ZH copy", async () => {
+    let resolveScript!: (res: Response) => void;
+    const mounted = mountHomepage({
+      scriptResponse: (url) => {
+        if (url === "/install.sh") {
+          return new Promise<Response>((resolve) => {
+            resolveScript = resolve;
+          });
+        }
+        return Promise.resolve(new Response("boom", { status: 500 }));
+      },
+    });
+    try {
+      const zhBtn = document.querySelector<HTMLButtonElement>(
+        '[data-lang-btn="zh"]',
+      )!;
+      const enBtn = document.querySelector<HTMLButtonElement>(
+        '[data-lang-btn="en"]',
+      )!;
+      zhBtn.click();
+
+      // Ledger headings and fail-closed badge.
+      expect(
+        document.querySelector('[data-i18n="ledgerTitle"]')!.textContent,
+      ).toBe("Ed25519 \u53d1\u5e03\u7b7e\u540d\u6821\u9a8c");
+      expect(
+        document.querySelector('[data-i18n="ledgerFailClosed"]')!.textContent,
+      ).toBe("\u6821\u9a8c\u5931\u8d25\u5373\u4e2d\u6b62");
+
+      // Initial preview loading text before opening drawer.
+      const codeEl = document.getElementById("script-preview-code")!;
+      expect(codeEl.textContent).toBe("\u52a0\u8f7d\u4e2d...");
+
+      // Open drawer in loading state and verify EN <-> ZH re-render without refetching.
+      document.getElementById("preview-script-btn")!.click();
+      expect(codeEl.textContent).toBe(
+        "\u6b63\u5728\u52a0\u8f7d /install.sh ...",
+      );
+      enBtn.click();
+      expect(codeEl.textContent).toBe("Loading /install.sh ...");
+      zhBtn.click();
+      expect(codeEl.textContent).toBe(
+        "\u6b63\u5728\u52a0\u8f7d /install.sh ...",
+      );
+
+      // Loaded script stays preserved across language switches.
+      resolveScript(new Response("#!/bin/sh\necho ok\n"));
+      await vi.waitFor(() => {
+        expect(codeEl.textContent).toBe("#!/bin/sh\necho ok\n");
+      });
+      enBtn.click();
+      expect(codeEl.textContent).toBe("#!/bin/sh\necho ok\n");
+      zhBtn.click();
+      expect(codeEl.textContent).toBe("#!/bin/sh\necho ok\n");
+
+      // Switch to Windows tab whose mock returns HTTP 500 -> localized error re-renders on language switch.
+      document.getElementById("tab-windows")!.click();
+      await vi.waitFor(() => {
+        expect(codeEl.textContent).toBe(
+          "\u65e0\u6cd5\u5728\u9875\u9762\u5185\u9884\u89c8\uff0c\u8bf7\u76f4\u63a5\u6253\u5f00 /install.ps1\u3002",
+        );
+      });
+      enBtn.click();
+      expect(codeEl.textContent).toBe(
+        "Unable to preview inline. Open /install.ps1 directly.",
+      );
+      zhBtn.click();
+      expect(codeEl.textContent).toBe(
+        "\u65e0\u6cd5\u5728\u9875\u9762\u5185\u9884\u89c8\uff0c\u8bf7\u76f4\u63a5\u6253\u5f00 /install.ps1\u3002",
+      );
+
+      // All 5 showcase views update localized alt on view click and language switch.
+      const showcaseKeys = ["agents", "autopilot", "wiki", "computer", "voice"];
+      const showcaseImg = document.getElementById("showcase-img")!;
+      for (const key of showcaseKeys) {
+        document
+          .querySelector<HTMLButtonElement>(`[data-showcase="${key}"]`)!
+          .click();
+        const zhAlt = showcaseImg.getAttribute("alt") ?? "";
+        expect(zhAlt).toMatch(/[\u4e00-\u9fff]/);
+        enBtn.click();
+        const enAlt = showcaseImg.getAttribute("alt") ?? "";
+        expect(enAlt).not.toBe(zhAlt);
+        expect(enAlt).not.toMatch(/[\u4e00-\u9fff]/);
+        zhBtn.click();
+        expect(showcaseImg.getAttribute("alt")).toBe(zhAlt);
+      }
+
+      // Showcase & benchmark aria-labels localize cleanly in ZH.
+      expect(
+        document.querySelector(".showcase-section")!.getAttribute("aria-label"),
+      ).toBe("\u4ea7\u54c1\u754c\u9762\u5c55\u793a");
+      expect(
+        document.querySelector(".showcase-tabs")!.getAttribute("aria-label"),
+      ).toBe("\u4ea7\u54c1\u89c6\u56fe\u5207\u6362");
+      expect(
+        document.querySelector(".bench-switch")!.getAttribute("aria-label"),
+      ).toBe("\u57fa\u51c6\u6d4b\u8bd5\u89c6\u56fe");
+      expect(document.querySelector(".brand")!.getAttribute("aria-label")).toBe(
+        "LingerX \u9996\u9875",
+      );
+      expect(
+        document.querySelector(".github-pill")!.getAttribute("aria-label"),
+      ).toBe("LingerX GitHub \u4ed3\u5e93");
+
+      // Benchmark PASS / 5/5 PASS badges localize in ZH.
+      const passBadges = Array.from(
+        document.querySelectorAll("#bench-panel-qwen4 .town-badge"),
+      ).map((el) => el.textContent!.trim());
+      expect(passBadges).toEqual([
+        "\u901a\u8fc7",
+        "5/5 \u901a\u8fc7",
+        "\u901a\u8fc7",
+        "5/5 \u901a\u8fc7",
+      ]);
+
+      // Polished ZH copy: room heading + zero jargon ("ganpao" replaced with zero-write preview).
+      expect(
+        document.querySelector('[data-i18n="roomStep1Title"]')!.textContent,
+      ).toBe("\u5728\u540c\u4e00\u4e2a\u623f\u95f4\u91cc\u5206\u5de5");
+      expect(
+        document.querySelector('[data-i18n="trust3Title"]')!.textContent,
+      ).toContain("\u96f6\u5199\u5165\u9884\u89c8");
+      expect(
+        document.querySelector('[data-i18n="ledgerDryRun"]')!.textContent,
+      ).toContain("\u96f6\u5199\u5165\u9884\u89c8");
+      expect(document.body.textContent).not.toContain("\u5e72\u8dd1");
+      expect(document.body.textContent).not.toContain(
+        "Room \u91cc\u5206\u5de5",
+      );
     } finally {
       mounted.restore();
     }

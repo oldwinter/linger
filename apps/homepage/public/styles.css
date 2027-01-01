@@ -127,6 +127,12 @@ button {
   white-space: nowrap;
 }
 
+.copy-fallback {
+  position: fixed;
+  opacity: 0;
+  pointer-events: none;
+}
+
 .mono {
   font-family: var(--font-mono);
   font-feature-settings: "tnum";
@@ -1098,6 +1104,10 @@ html[lang="zh-CN"] .editorial-title {
 }
 
 /* Pillars Grid */
+#features {
+  padding-bottom: 48px;
+}
+
 .pillars-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -1212,6 +1222,7 @@ html[lang="zh-CN"] .editorial-title {
   border-radius: var(--radius-lg);
   border: 1px solid var(--border);
   background: var(--bg-rail);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.36);
 }
 
 .showcase-caption {
@@ -2035,7 +2046,7 @@ html[lang="zh-CN"] .editorial-title {
 
   .hero {
     min-height: 100svh;
-    grid-template-rows: minmax(250px, 38svh) auto auto;
+    grid-template-rows: minmax(220px, 34svh) auto auto;
     padding-top: 60px;
   }
 
@@ -2060,7 +2071,7 @@ html[lang="zh-CN"] .editorial-title {
 
   .hero-body {
     grid-row: 2 / 3;
-    padding: 14px 0 20px;
+    padding-block: 14px 20px;
   }
 
   .hero-content {
