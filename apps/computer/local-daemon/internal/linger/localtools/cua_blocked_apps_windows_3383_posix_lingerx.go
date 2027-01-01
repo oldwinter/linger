@@ -111,119 +111,6 @@ func splitPosixEnvSplitString(raw string) (tokens []string, hasDynamic bool) {
 	return tokens, hasDynamic
 }
 
-// expandPosixEnvArgs parses POSIX/GNU `env` options (including `-S` /
-// `--split-string=`, `-u`, `-C`, `-i`, `VAR=VAL`, and `--`) and returns the
-// unwrapped command argv along with whether dynamic `-S` interpolation was seen.
-func expandPosixEnvArgs(args []string) (cmdArgv []string, hasDynamic bool) {
-	cur := append([]string(nil), args...)
-	for steps := 0; steps < 8 && len(cur) > 0; steps++ {
-		idx := 0
-		expanded := false
-		for idx < len(cur) {
-			t := strings.TrimSpace(cur[idx])
-			if t == "" {
-				idx++
-				continue
-			}
-			if t == "--" {
-				idx++
-				return cur[idx:], hasDynamic
-			}
-			if t == "-" {
-				idx++
-				continue
-			}
-			if isPosixEnvAssignment(t) {
-				idx++
-				continue
-			}
-			if !strings.HasPrefix(t, "-") {
-				return cur[idx:], hasDynamic
-			}
-			if strings.HasPrefix(t, "--") {
-				switch {
-				case t == "--split-string":
-					if idx+1 >= len(cur) {
-						return nil, true
-					}
-					splitToks, dyn := splitPosixEnvSplitString(cur[idx+1])
-					hasDynamic = hasDynamic || dyn
-					next := make([]string, 0, len(splitToks)+len(cur)-idx-2)
-					next = append(next, splitToks...)
-					next = append(next, cur[idx+2:]...)
-					cur = next
-					expanded = true
-				case strings.HasPrefix(t, "--split-string="):
-					splitToks, dyn := splitPosixEnvSplitString(strings.TrimPrefix(t, "--split-string="))
-					hasDynamic = hasDynamic || dyn
-					next := make([]string, 0, len(splitToks)+len(cur)-idx-1)
-					next = append(next, splitToks...)
-					next = append(next, cur[idx+1:]...)
-					cur = next
-					expanded = true
-				case t == "--unset" || t == "--chdir" || t == "--argv0" ||
-					t == "--block-signal" || t == "--default-signal" || t == "--ignore-signal":
-					if idx+1 < len(cur) {
-						idx += 2
-					} else {
-						idx++
-					}
-					continue
-				default:
-					idx++
-					continue
-				}
-				if expanded {
-					break
-				}
-				continue
-			}
-			j := 1
-			for j < len(t) {
-				switch t[j] {
-				case 'i', '0', 'v':
-					j++
-				case 'u', 'C', 'a':
-					if j+1 >= len(t) && idx+1 < len(cur) {
-						idx++
-					}
-					j = len(t)
-				case 'S':
-					var payload string
-					var restAfter []string
-					if j+1 < len(t) {
-						payload = t[j+1:]
-						restAfter = cur[idx+1:]
-					} else if idx+1 < len(cur) {
-						payload = cur[idx+1]
-						restAfter = cur[idx+2:]
-					} else {
-						return nil, true
-					}
-					splitToks, dyn := splitPosixEnvSplitString(payload)
-					hasDynamic = hasDynamic || dyn
-					next := make([]string, 0, len(splitToks)+len(restAfter))
-					next = append(next, splitToks...)
-					next = append(next, restAfter...)
-					cur = next
-					expanded = true
-					j = len(t)
-				default:
-					j++
-				}
-			}
-			if expanded {
-				break
-			}
-			idx++
-		}
-		if !expanded {
-			return nil, hasDynamic
-		}
-	}
-	return cur, hasDynamic
-}
-
 // skipPosixExecPrefix skips POSIX/bash `exec` options including attached
 // `-a<name>` and combined flag clusters (`-cl`, `-cafoo`, `-la foo`, `--`).
 func skipPosixExecPrefix(argv []string, idx int) int {
@@ -291,6 +178,9 @@ const (
 	posixExtWrapUnshare
 	posixExtWrapNsenter
 	posixExtWrapRlwrap
+	posixExtWrapDoas
+	posixExtWrapPkexec
+	posixExtWrapChroot
 )
 
 func posixExternalWrapperKindForExe(exe string) posixExternalWrapperKind {
@@ -343,6 +233,12 @@ func posixExternalWrapperKindForExe(exe string) posixExternalWrapperKind {
 		return posixExtWrapNsenter
 	case "rlwrap":
 		return posixExtWrapRlwrap
+	case "doas":
+		return posixExtWrapDoas
+	case "pkexec":
+		return posixExtWrapPkexec
+	case "chroot":
+		return posixExtWrapChroot
 	default:
 		return posixExtWrapNone
 	}
@@ -356,20 +252,31 @@ func analyzePosixSubcommandArgv(subArgv []string, depth int, allowTailFallback b
 	if depth > maxWindowsCommandInspectDepth || len(subArgv) == 0 {
 		return nil
 	}
-	stripped := stripPosixEnvAndPrefixes(subArgv)
+	stripRes := stripPosixEnvAndPrefixesDetailed(subArgv, nil, depth, allowTailFallback, true)
+	stripped := stripRes.argv
+	var out []*permission.Desktop
+	out = append(out, stripRes.extraCands...)
+	targetExe := ""
+	if len(stripped) > 0 {
+		targetExe = stripped[0]
+	}
+	if len(stripRes.envBindings) > 0 {
+		envCands, _ := inspectPosixRuntimeEnvBindings(stripRes.envBindings, targetExe, depth, allowTailFallback)
+		out = append(out, envCands...)
+	}
 	if len(stripped) == 0 {
-		return nil
+		return out
 	}
 	if strings.ContainsRune(stripped[0], '$') || tokenHasPosixCommandGlob(stripped[0]) || tokenHasBraceExpansionSyntax(stripped[0]) {
-		return []*permission.Desktop{windowsFailClosedBlockedAppDesktop("dynamic POSIX wrapped subcommand target")}
+		return append(out, windowsFailClosedBlockedAppDesktop("dynamic POSIX wrapped subcommand target"))
 	}
 	if isPosixXargsCommand(stripped[0]) {
-		return analyzePosixXargsSegment(stripped, false, depth+1, allowTailFallback)
+		return append(out, analyzePosixXargsSegment(stripped, false, depth+1, allowTailFallback)...)
 	}
 	if subCands, handled := analyzeWindowsCommandInvocationWithFallback(stripped[0], stripped[1:], nil, depth+1, allowTailFallback); handled {
-		return subCands
+		return append(out, subCands...)
 	}
-	out := windowsDesktopCandidatesFromString(stripped[0], true)
+	out = append(out, windowsDesktopCandidatesFromString(stripped[0], true)...)
 	if isWindowsIndirectLauncher(stripped[0]) && len(stripped) > 1 {
 		out = append(out, windowsDesktopCandidatesFromLaunchPayloadWithFallback(map[string]any{"arguments": stripped[1:]}, []string{stripped[0]}, allowTailFallback)...)
 	} else {
@@ -695,23 +602,10 @@ func analyzePosixExternalWrapperWithFallback(exe string, args []string, depth in
 		return out, true
 	case posixExtWrapNohup, posixExtWrapTimeout, posixExtWrapNice, posixExtWrapStdbuf, posixExtWrapSetsid,
 		posixExtWrapIonice, posixExtWrapTaskset, posixExtWrapPrlimit, posixExtWrapSetarch, posixExtWrapTime, posixExtWrapUnbuffer, posixExtWrapChrt,
-		posixExtWrapStrace, posixExtWrapLtrace, posixExtWrapFakeroot, posixExtWrapUnshare, posixExtWrapNsenter, posixExtWrapRlwrap:
+		posixExtWrapStrace, posixExtWrapLtrace, posixExtWrapFakeroot, posixExtWrapUnshare, posixExtWrapNsenter, posixExtWrapRlwrap,
+		posixExtWrapDoas, posixExtWrapPkexec, posixExtWrapChroot:
 		full := append([]string{exe}, args...)
-		nextIdx, matched := skipPosixExternalWrapperPrefix(full, 0)
-		var out []*permission.Desktop
-		targetExe := ""
-		if matched && nextIdx < len(full) {
-			targetExe = full[nextIdx]
-		}
-		if kind == posixExtWrapStrace {
-			out = append(out, analyzePosixStraceExtra(args, targetExe, depth, allowTailFallback)...)
-		} else if kind == posixExtWrapRlwrap {
-			out = append(out, analyzePosixRlwrapExtra(args, depth, allowTailFallback)...)
-		}
-		if !matched || nextIdx >= len(full) {
-			return out, true
-		}
-		return append(out, analyzePosixSubcommandArgv(full[nextIdx:], depth+1, allowTailFallback)...), true
+		return analyzePosixSubcommandArgv(full, depth, allowTailFallback), true
 	case posixExtWrapFind:
 		return analyzePosixFindArgs(args, depth, allowTailFallback), true
 	case posixExtWrapScript:

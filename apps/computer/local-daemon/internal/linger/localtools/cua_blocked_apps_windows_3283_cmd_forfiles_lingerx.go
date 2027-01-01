@@ -379,27 +379,33 @@ func isPosixStdinReadingShell(argv []string) bool {
 	return isStdinExecutingCommand(argv)
 }
 
-func stripPosixXargsExecWrappers(cmdArgv []string) (remaining []string, sawDynamicExec bool) {
-	cur := stripPosixEnvAndPrefixes(cmdArgv)
+func stripPosixXargsExecWrappers(cmdArgv []string, depth int, allowTailFallback bool) (remaining []string, envBindings []posixEnvBinding, extraCands []*permission.Desktop, sawDynamicExec bool) {
+	stripRes := stripPosixEnvAndPrefixesDetailed(cmdArgv, nil, depth, allowTailFallback, true)
+	cur := stripRes.argv
+	envBindings = append(envBindings, stripRes.envBindings...)
+	extraCands = append(extraCands, stripRes.extraCands...)
 	for len(cur) > 0 {
 		low := asciiLowerString(normalizeWindowsLauncherBase(cur[0]))
 		switch low {
 		case "eval":
-			return nil, true
+			return nil, envBindings, extraCands, true
 		case "busybox":
 			cur = cur[1:]
 			if len(cur) > 0 && strings.TrimSpace(cur[0]) == "--" {
 				cur = cur[1:]
 			}
 			if len(cur) == 0 {
-				return nil, true
+				return nil, envBindings, extraCands, true
 			}
 		default:
-			return cur, false
+			return cur, envBindings, extraCands, false
 		}
-		cur = stripPosixEnvAndPrefixes(cur)
+		stripRes = stripPosixEnvAndPrefixesDetailed(cur, nil, depth, allowTailFallback, true)
+		cur = stripRes.argv
+		envBindings = append(envBindings, stripRes.envBindings...)
+		extraCands = append(extraCands, stripRes.extraCands...)
 	}
-	return nil, true
+	return nil, envBindings, extraCands, true
 }
 
 // analyzePosixXargsSegment classifies POSIX `xargs` pipelines so stdin-derived
@@ -503,14 +509,22 @@ func analyzePosixXargsSegment(argv []string, prevPipedOut bool, depth int, allow
 	}
 
 	cmdArgv := argv[cmdIdx:]
-	stripped, sawDynamicExec := stripPosixXargsExecWrappers(cmdArgv)
+	stripped, wrapEnv, wrapCands, sawDynamicExec := stripPosixXargsExecWrappers(cmdArgv, depth, allowTailFallback)
+	out = append(out, wrapCands...)
+	targetExe := ""
+	if len(stripped) > 0 {
+		targetExe = stripped[0]
+	}
+	if len(wrapEnv) > 0 {
+		envCands, _ := inspectPosixRuntimeEnvBindings(wrapEnv, targetExe, depth, allowTailFallback)
+		out = append(out, envCands...)
+	}
 	if sawDynamicExec || len(stripped) == 0 {
 		if hasInput || sawDynamicExec {
 			out = append(out, windowsFailClosedBlockedAppDesktop("dynamic POSIX xargs launcher target"))
 		}
 		return out
 	}
-	targetExe := stripped[0]
 	if strings.ContainsRune(targetExe, '$') || tokenHasPosixCommandGlob(targetExe) || (replaceStr != "" && strings.Contains(targetExe, replaceStr)) {
 		out = append(out, windowsFailClosedBlockedAppDesktop("dynamic POSIX xargs target executable"))
 		return out

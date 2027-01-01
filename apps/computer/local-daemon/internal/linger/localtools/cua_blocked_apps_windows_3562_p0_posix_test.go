@@ -1,9 +1,12 @@
 package localtools
 
 import (
+	"context"
 	"encoding/json"
 	"strings"
 	"testing"
+
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/permission"
 )
 
 func TestWindowsBlockedAppsIssue3562All3P0BypassesAll3Gates(t *testing.T) {
@@ -740,6 +743,514 @@ func TestWindowsBlockedAppsIssue3562P11AndP12PosixBypassesAll3Gates(t *testing.T
 	for _, tc := range blockedCases {
 		t.Run(tc.name, func(t *testing.T) {
 			assertWindowsIssue3283BlockedAll3Gates(t, op, store, tc.tool, tc.args)
+		})
+	}
+}
+
+func TestWindowsBlockedAppsIssue3562R1WrapperEnvInjectionAll3Gates(t *testing.T) {
+	op, store := newWin11Issue3162BackupFixture(t)
+
+	mustMarshal := func(v any) string {
+		raw, err := json.Marshal(v)
+		if err != nil {
+			t.Fatalf("marshal %#v: %v", v, err)
+		}
+		return string(raw)
+	}
+
+	blockedCases := []struct {
+		name string
+		args string
+	}{
+		// Exact Grok R1 strace/ltrace vectors (nested inside bash/sh -c AND direct launch_app).
+		{
+			name: "R1 nested strace -E BASH_ENV=/tmp/evil.sh bash -c :",
+			args: mustMarshal(map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", `strace -E BASH_ENV=/tmp/evil.sh bash -c :`},
+			}),
+		},
+		{
+			name: "R1 direct strace -E BASH_ENV=/tmp/evil.sh bash -c :",
+			args: mustMarshal(map[string]any{
+				"name":                 "strace",
+				"additional_arguments": []string{"-E", "BASH_ENV=/tmp/evil.sh", "bash", "-c", ":"},
+			}),
+		},
+		{
+			name: "R1 nested strace --env=BASH_ENV=/tmp/evil.sh bash -c :",
+			args: mustMarshal(map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", `strace --env=BASH_ENV=/tmp/evil.sh bash -c :`},
+			}),
+		},
+		{
+			name: "R1 direct strace --env=BASH_ENV=/tmp/evil.sh bash -c :",
+			args: mustMarshal(map[string]any{
+				"name":                 "strace",
+				"additional_arguments": []string{"--env=BASH_ENV=/tmp/evil.sh", "bash", "-c", ":"},
+			}),
+		},
+		{
+			name: "R1 nested strace --env BASH_ENV=/tmp/evil.sh bash -c :",
+			args: mustMarshal(map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", `strace --env BASH_ENV=/tmp/evil.sh bash -c :`},
+			}),
+		},
+		{
+			name: "R1 direct strace --env BASH_ENV=/tmp/evil.sh bash -c :",
+			args: mustMarshal(map[string]any{
+				"name":                 "strace",
+				"additional_arguments": []string{"--env", "BASH_ENV=/tmp/evil.sh", "bash", "-c", ":"},
+			}),
+		},
+		{
+			name: "R1 nested strace -E'BASH_ENV=/tmp/evil.sh' bash -c :",
+			args: mustMarshal(map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", `strace -E'BASH_ENV=/tmp/evil.sh' bash -c :`},
+			}),
+		},
+		{
+			name: "R1 direct strace -E'BASH_ENV=/tmp/evil.sh' bash -c :",
+			args: mustMarshal(map[string]any{
+				"name":                 "strace",
+				"additional_arguments": []string{"-E'BASH_ENV=/tmp/evil.sh'", "bash", "-c", ":"},
+			}),
+		},
+		{
+			name: "R1 nested strace -EBASH_ENV=/tmp/evil.sh bash -c :",
+			args: mustMarshal(map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", `strace -EBASH_ENV=/tmp/evil.sh bash -c :`},
+			}),
+		},
+		{
+			name: "R1 direct strace -EBASH_ENV=/tmp/evil.sh bash -c :",
+			args: mustMarshal(map[string]any{
+				"name":                 "strace",
+				"additional_arguments": []string{"-EBASH_ENV=/tmp/evil.sh", "bash", "-c", ":"},
+			}),
+		},
+		{
+			name: "R1 nested strace -E LD_PRELOAD=/tmp/evil.so true",
+			args: mustMarshal(map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", `strace -E LD_PRELOAD=/tmp/evil.so true`},
+			}),
+		},
+		{
+			name: "R1 direct strace -E LD_PRELOAD=/tmp/evil.so true",
+			args: mustMarshal(map[string]any{
+				"name":                 "strace",
+				"additional_arguments": []string{"-E", "LD_PRELOAD=/tmp/evil.so", "true"},
+			}),
+		},
+		{
+			name: "R1 nested strace after value-taking -o flag with -E BASH_ENV",
+			args: mustMarshal(map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", `strace -o /tmp/trace.log -E BASH_ENV=/tmp/evil.sh bash -c :`},
+			}),
+		},
+		{
+			name: "R1 nested strace combined short flag -fEBASH_ENV",
+			args: mustMarshal(map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", `strace -fEBASH_ENV=/tmp/evil.sh bash -c :`},
+			}),
+		},
+		{
+			name: "R1 nested strace -E LD_LIBRARY_PATH=/tmp/lib true",
+			args: mustMarshal(map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", `strace -E LD_LIBRARY_PATH=/tmp/lib true`},
+			}),
+		},
+		{
+			name: "R1 nested strace -E DYLD_INSERT_LIBRARIES=/tmp/evil.dylib true",
+			args: mustMarshal(map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", `strace -E DYLD_INSERT_LIBRARIES=/tmp/evil.dylib true`},
+			}),
+		},
+		{
+			name: "R1 nested strace -E GIT_SSH_COMMAND=1Password git fetch",
+			args: mustMarshal(map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", `strace -E GIT_SSH_COMMAND=1Password git fetch`},
+			}),
+		},
+		{
+			name: "R1 nested strace -E BASH_ENV=/dev/fd/3 with 3<<<",
+			args: mustMarshal(map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", `strace -E BASH_ENV=/dev/fd/3 bash -c : 3<<< '1P"a"ssword'`},
+			}),
+		},
+		{
+			name: "R1 nested ltrace -e BASH_ENV=/tmp/evil.sh true",
+			args: mustMarshal(map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", `ltrace -e BASH_ENV=/tmp/evil.sh true`},
+			}),
+		},
+		{
+			name: "R1 direct ltrace -e BASH_ENV=/tmp/evil.sh true",
+			args: mustMarshal(map[string]any{
+				"name":                 "ltrace",
+				"additional_arguments": []string{"-e", "BASH_ENV=/tmp/evil.sh", "true"},
+			}),
+		},
+		{
+			name: "R1 nested ltrace -e'BASH_ENV=/tmp/evil.sh' true",
+			args: mustMarshal(map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", `ltrace -e'BASH_ENV=/tmp/evil.sh' true`},
+			}),
+		},
+		{
+			name: "R1 nested ltrace -e LD_PRELOAD=/tmp/evil.so true",
+			args: mustMarshal(map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", `ltrace -e LD_PRELOAD=/tmp/evil.so true`},
+			}),
+		},
+		{
+			name: "R1 nested ltrace -E BASH_ENV=/tmp/evil.sh bash -c :",
+			args: mustMarshal(map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", `ltrace -E BASH_ENV=/tmp/evil.sh bash -c :`},
+			}),
+		},
+		{
+			name: "R1 direct ltrace --env=BASH_ENV=/tmp/evil.sh bash -c :",
+			args: mustMarshal(map[string]any{
+				"name":                 "ltrace",
+				"additional_arguments": []string{"--env=BASH_ENV=/tmp/evil.sh", "bash", "-c", ":"},
+			}),
+		},
+		// Sibling wrappers and chained wrapper env/filter injections.
+		{
+			name: "R1 chained timeout + strace -E BASH_ENV",
+			args: mustMarshal(map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", `timeout 5 strace -E BASH_ENV=/tmp/evil.sh bash -c :`},
+			}),
+		},
+		{
+			name: "R1 chained timeout + env BASH_ENV",
+			args: mustMarshal(map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", `timeout 5 env BASH_ENV=/tmp/evil.sh bash -c :`},
+			}),
+		},
+		{
+			name: "R1 chained nice + env LD_PRELOAD",
+			args: mustMarshal(map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", `nice env LD_PRELOAD=/tmp/evil.so true`},
+			}),
+		},
+		{
+			name: "R1 nested sudo BASH_ENV=/tmp/evil.sh bash -c :",
+			args: mustMarshal(map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", `sudo BASH_ENV=/tmp/evil.sh bash -c :`},
+			}),
+		},
+		{
+			name: "R1 direct sudo -E BASH_ENV=/tmp/evil.sh bash -c :",
+			args: mustMarshal(map[string]any{
+				"name":                 "sudo",
+				"additional_arguments": []string{"-E", "BASH_ENV=/tmp/evil.sh", "bash", "-c", ":"},
+			}),
+		},
+		{
+			name: "R1 nested sudo -u root LD_LIBRARY_PATH=/tmp/lib true",
+			args: mustMarshal(map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", `sudo -u root LD_LIBRARY_PATH=/tmp/lib true`},
+			}),
+		},
+		{
+			name: "R1 nested sudo strace -E BASH_ENV=/tmp/evil.sh bash -c :",
+			args: mustMarshal(map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", `sudo strace -E BASH_ENV=/tmp/evil.sh bash -c :`},
+			}),
+		},
+		{
+			name: "R1 nested doas BASH_ENV=/tmp/evil.sh bash -c :",
+			args: mustMarshal(map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", `doas BASH_ENV=/tmp/evil.sh bash -c :`},
+			}),
+		},
+		{
+			name: "R1 nested pkexec env BASH_ENV=/tmp/evil.sh bash -c :",
+			args: mustMarshal(map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", `pkexec env BASH_ENV=/tmp/evil.sh bash -c :`},
+			}),
+		},
+		{
+			name: "R1 nested chroot /tmp/root env BASH_ENV=/tmp/evil.sh bash -c :",
+			args: mustMarshal(map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", `chroot /tmp/root env BASH_ENV=/tmp/evil.sh bash -c :`},
+			}),
+		},
+		{
+			name: "R1 nested fakeroot env LD_PRELOAD=/tmp/evil.so true",
+			args: mustMarshal(map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", `fakeroot env LD_PRELOAD=/tmp/evil.so true`},
+			}),
+		},
+		{
+			name: "R1 nested fakeroot -l /tmp/evil.so true",
+			args: mustMarshal(map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", `fakeroot -l /tmp/evil.so true`},
+			}),
+		},
+		{
+			name: "R1 nested unshare -r env BASH_ENV=/tmp/evil.sh bash -c :",
+			args: mustMarshal(map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", `unshare -r env BASH_ENV=/tmp/evil.sh bash -c :`},
+			}),
+		},
+		{
+			name: "R1 nested unshare --load-interp=/tmp/evil true",
+			args: mustMarshal(map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", `unshare --load-interp=/tmp/evil true`},
+			}),
+		},
+		{
+			name: "R1 nested nsenter -t 1 env BASH_ENV=/tmp/evil.sh bash -c :",
+			args: mustMarshal(map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", `nsenter -t 1 env BASH_ENV=/tmp/evil.sh bash -c :`},
+			}),
+		},
+		{
+			name: "R1 nested rlwrap -H /tmp/hist -z 1Password true",
+			args: mustMarshal(map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", `rlwrap -H /tmp/hist -z '1P"a"ssword' true`},
+			}),
+		},
+		{
+			name: "R1 nested make BASH_ENV=/tmp/evil.sh test",
+			args: mustMarshal(map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", `make BASH_ENV=/tmp/evil.sh test`},
+			}),
+		},
+		{
+			name: "R1 find -exec strace -E BASH_ENV=/tmp/evil.sh gofmt -l {} +",
+			args: mustMarshal(map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", `find . -exec strace -E BASH_ENV=/tmp/evil.sh gofmt -l {} +`},
+			}),
+		},
+		{
+			name: "R1 strace boolean -v before -o and -E BASH_ENV",
+			args: mustMarshal(map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", `strace -v -o /tmp/log -E BASH_ENV=/tmp/evil.sh bash -c :`},
+			}),
+		},
+		{
+			name: "R1 strace combined boolean -vE BASH_ENV",
+			args: mustMarshal(map[string]any{
+				"name":                 "strace",
+				"additional_arguments": []string{"-vE", "BASH_ENV=/tmp/evil.sh", "bash", "-c", ":"},
+			}),
+		},
+		{
+			name: "R1 strace --seccomp-bpf before -E BASH_ENV",
+			args: mustMarshal(map[string]any{
+				"name":                 "strace",
+				"additional_arguments": []string{"--seccomp-bpf", "-E", "BASH_ENV=/tmp/evil.sh", "bash", "-c", ":"},
+			}),
+		},
+		{
+			name: "R1 ltrace -D 77 before -e BASH_ENV",
+			args: mustMarshal(map[string]any{
+				"name":                 "ltrace",
+				"additional_arguments": []string{"-D", "77", "-e", "BASH_ENV=/tmp/evil.sh", "true"},
+			}),
+		},
+		{
+			name: "R1 rlwrap optional -m before -z 1Password",
+			args: mustMarshal(map[string]any{
+				"name":                 "rlwrap",
+				"additional_arguments": []string{"-m", "-z", "1Password", "true"},
+			}),
+		},
+		{
+			name: "R1 unshare -w /tmp env BASH_ENV",
+			args: mustMarshal(map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", `unshare -w /tmp env BASH_ENV=/tmp/evil.sh bash -c :`},
+			}),
+		},
+		{
+			name: "R1 xargs strace -E BASH_ENV=/tmp/evil.sh echo",
+			args: mustMarshal(map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", `echo hi | xargs strace -E BASH_ENV=/tmp/evil.sh echo`},
+			}),
+		},
+		{
+			name: "R1 xargs env LD_PRELOAD=/tmp/evil.so echo",
+			args: mustMarshal(map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", `echo hi | xargs env LD_PRELOAD=/tmp/evil.so echo`},
+			}),
+		},
+		{
+			name: "R1 strace -E GIT_SSH_COMMAND=1Password sudo -E git fetch",
+			args: mustMarshal(map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", `strace -E GIT_SSH_COMMAND=1Password sudo -E git fetch`},
+			}),
+		},
+	}
+
+	for _, tc := range blockedCases {
+		t.Run(tc.name, func(t *testing.T) {
+			assertWindowsIssue3283BlockedAll3Gates(t, op, store, "launch_app", tc.args)
+		})
+	}
+
+	reviewer := &permission.Reviewer{
+		BlockedComputerApps: store,
+		LocalAllowed:        func(string, string) bool { return true },
+		ResolveComputerTarget: func(ctx context.Context, fullTool, input string) *permission.Desktop {
+			short := strings.TrimPrefix(fullTool, "mcp__computer__")
+			return op.resolveCrossOSAppTarget(ctx, short, json.RawMessage(input))
+		},
+	}
+	assertAllowedAll3 := func(t *testing.T, rawArgs string) {
+		t.Helper()
+		if err := op.checkBlockedComputerCall(context.Background(), "launch_app", json.RawMessage(rawArgs)); err != nil {
+			t.Fatalf("Gate 1 unexpected block: %v", err)
+		}
+		verdict := reviewer.Review(context.Background(), permission.Request{
+			Action: permission.Action{Tool: "mcp__computer__launch_app", Input: rawArgs},
+		})
+		if verdict.Decision == permission.Deny {
+			t.Fatalf("Gate 2 unexpected Deny: %+v", verdict)
+		}
+		var payload map[string]any
+		if err := json.Unmarshal([]byte(rawArgs), &payload); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		attempts := buildWindowsLaunchAttempts(payload, resolveCanonicalWindowsAppSpec(windowsLaunchSelector(payload)))
+		if err := op.checkBlockedWindowsLaunchAttempts(context.Background(), payload, attempts); err != nil {
+			t.Fatalf("Gate 3 unexpected block: %v", err)
+		}
+	}
+
+	benignControls := []struct {
+		name string
+		args string
+	}{
+		{
+			name: "R1 benign nested strace -e trace=open ls",
+			args: mustMarshal(map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", `strace -e trace=open ls`},
+			}),
+		},
+		{
+			name: "R1 benign direct strace -e trace=open ls",
+			args: mustMarshal(map[string]any{
+				"name":                 "strace",
+				"additional_arguments": []string{"-e", "trace=open", "ls"},
+			}),
+		},
+		{
+			name: "R1 benign strace -f -o /dev/null -e trace=execve,openat ls",
+			args: mustMarshal(map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", `strace -f -o /dev/null -e trace=execve,openat ls`},
+			}),
+		},
+		{
+			name: "R1 benign strace -E FOO=bar ls",
+			args: mustMarshal(map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", `strace -E FOO=bar ls`},
+			}),
+		},
+		{
+			name: "R1 benign strace -E BASH_ENV unset without =",
+			args: mustMarshal(map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", `strace -E BASH_ENV bash -c :`},
+			}),
+		},
+		{
+			name: "R1 benign strace -E GIT_PAGER=cat git log",
+			args: mustMarshal(map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", `strace -E GIT_PAGER=cat git log`},
+			}),
+		},
+		{
+			name: "R1 benign nested ltrace -e malloc ls",
+			args: mustMarshal(map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", `ltrace -e malloc ls`},
+			}),
+		},
+		{
+			name: "R1 benign direct ltrace -e malloc ls",
+			args: mustMarshal(map[string]any{
+				"name":                 "ltrace",
+				"additional_arguments": []string{"-e", "malloc", "ls"},
+			}),
+		},
+		{
+			name: "R1 benign ltrace -e *@libc.so* ls",
+			args: mustMarshal(map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", `ltrace -e '*@libc.so*' ls`},
+			}),
+		},
+		{
+			name: "R1 benign sudo FOO=bar ls",
+			args: mustMarshal(map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", `sudo FOO=bar ls`},
+			}),
+		},
+		{
+			name: "R1 benign fakeroot make test",
+			args: mustMarshal(map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", `fakeroot make test`},
+			}),
+		},
+		{
+			name: "R1 benign rlwrap ls",
+			args: mustMarshal(map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", `rlwrap ls`},
+			}),
+		},
+	}
+
+	for _, tc := range benignControls {
+		t.Run(tc.name, func(t *testing.T) {
+			assertAllowedAll3(t, tc.args)
 		})
 	}
 }

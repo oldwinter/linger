@@ -428,6 +428,9 @@ func analyzePosixMakeArgs(args []string, depth int, allowTailFallback bool) []*p
 			if name, val, ok := extractPosixAssignmentBinding(args[i]); ok {
 				if name == "SHELL" && strings.TrimSpace(val) != "" {
 					out = append(out, analyzePosixEmbeddedCommand(val, depth, allowTailFallback)...)
+				} else if isHighRiskPosixRuntimeEnvVar(name) || strings.HasPrefix(name, "GIT_") || isPosixFDOrStdinDevicePath(val) {
+					envCands, _ := inspectPosixRuntimeEnvBindings([]posixEnvBinding{{name: name, val: val}}, "", depth, allowTailFallback)
+					out = append(out, envCands...)
 				}
 			}
 		}

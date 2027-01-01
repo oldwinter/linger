@@ -398,7 +398,9 @@ func expandPosixEnvArgsWithBindings(args []string) (cmdArgv []string, bindings [
 func isHighRiskPosixRuntimeEnvVar(name string) bool {
 	switch name {
 	case "BASH_ENV", "ENV", "ZDOTDIR", "PERL5OPT", "RUBYOPT", "NODE_OPTIONS",
-		"PYTHONSTARTUP", "LD_PRELOAD", "DYLD_INSERT_LIBRARIES", "PROMPT_COMMAND", "PS4":
+		"PYTHONSTARTUP", "LD_PRELOAD", "LD_LIBRARY_PATH", "LD_AUDIT", "LD_DYNAMIC_WEAK",
+		"DYLD_INSERT_LIBRARIES", "DYLD_LIBRARY_PATH", "DYLD_FRAMEWORK_PATH", "DYLD_FALLBACK_LIBRARY_PATH",
+		"PROMPT_COMMAND", "PS4":
 		return true
 	default:
 		return false
@@ -458,7 +460,8 @@ func inspectPosixRuntimeEnvBindings(bindings []posixEnvBinding, targetExe string
 			if val != "" && canonicalizePosixDevicePath(val) != "/dev/null" {
 				out = append(out, windowsFailClosedBlockedAppDesktop("POSIX runtime startup env var "+b.name))
 			}
-		case "LD_PRELOAD", "DYLD_INSERT_LIBRARIES":
+		case "LD_PRELOAD", "LD_LIBRARY_PATH", "LD_AUDIT", "LD_DYNAMIC_WEAK",
+			"DYLD_INSERT_LIBRARIES", "DYLD_LIBRARY_PATH", "DYLD_FRAMEWORK_PATH", "DYLD_FALLBACK_LIBRARY_PATH":
 			if val != "" {
 				out = append(out, windowsFailClosedBlockedAppDesktop("POSIX dynamic library preload env var "+b.name))
 			}
@@ -514,7 +517,11 @@ func inspectPosixRuntimeEnvBindings(bindings []posixEnvBinding, targetExe string
 			}
 		}
 	}
-	if len(gitBindings) > 0 && (targetExe == "" || isPosixGitCommand(targetExe) || isWindowsPosixShellWrapper(targetExe) || isPosixExternalWrapper(targetExe)) {
+	if len(gitBindings) > 0 && (targetExe == "" ||
+		isPosixGitCommand(targetExe) ||
+		isPosixExecConsumerCommand(targetExe) ||
+		windowsStructuredLauncherKindForExe(targetExe) != winStructuredLauncherNone ||
+		isPosixXargsCommand(targetExe)) {
 		out = append(out, inspectPosixGitEnvBindings(gitBindings, depth, allowTailFallback)...)
 	}
 	return out, hasFDRef

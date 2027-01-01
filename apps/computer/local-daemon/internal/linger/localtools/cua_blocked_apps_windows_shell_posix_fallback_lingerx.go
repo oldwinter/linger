@@ -700,12 +700,31 @@ func isPosixEnvAssignment(tok string) bool {
 	return true
 }
 
+type posixPrefixStripResult struct {
+	argv        []string
+	flags       []uint8
+	envBindings []posixEnvBinding
+	extraCands  []*permission.Desktop
+}
+
 func stripPosixEnvAndPrefixes(argv []string) []string {
-	out, _ := stripPosixEnvAndPrefixesWithFlags(argv, nil)
-	return out
+	res := stripPosixEnvAndPrefixesDetailed(argv, nil, 0, false, false)
+	return res.argv
 }
 
 func stripPosixEnvAndPrefixesWithFlags(argv []string, flags []uint8) ([]string, []uint8) {
+	res := stripPosixEnvAndPrefixesDetailed(argv, flags, 0, false, false)
+	return res.argv, res.flags
+}
+
+// stripPosixEnvAndPrefixesDetailed unwraps leading redirections, inline
+// `VAR=VAL` assignments, `env` (including `-S`), shell control prefixes, and
+// transparent POSIX wrappers (`timeout`, `nice`, `nohup`, `strace`, `ltrace`,
+// `rlwrap`, `fakeroot`, `unshare`, `nsenter`, `doas`, `pkexec`, `chroot`, etc.)
+// while collecting every stripped `VAR=VAL` binding and wrapper extra-execution
+// candidate so chained wrappers can never silently drop env injections.
+func stripPosixEnvAndPrefixesDetailed(argv []string, flags []uint8, depth int, allowTailFallback, inspectExtras bool) posixPrefixStripResult {
+	var res posixPrefixStripResult
 	idx := 0
 	for idx < len(argv) {
 		tok := strings.TrimSpace(argv[idx])
@@ -723,15 +742,27 @@ func stripPosixEnvAndPrefixesWithFlags(argv []string, flags []uint8) ([]string, 
 			}
 		}
 		if isPosixEnvAssignment(tok) {
+			if inspectExtras {
+				if name, val, ok := extractPosixAssignmentBinding(argv[idx]); ok {
+					res.envBindings = append(res.envBindings, posixEnvBinding{name: name, val: val})
+				}
+			}
 			idx++
 			continue
 		}
 		low := asciiLowerString(tok)
 		base := normalizeWindowsLauncherBase(tok)
 		if base == "env" {
-			expanded, dyn := expandPosixEnvArgs(argv[idx+1:])
+			expanded, envPairs, dyn := expandPosixEnvArgsWithBindings(argv[idx+1:])
+			if inspectExtras && len(envPairs) > 0 {
+				res.envBindings = append(res.envBindings, envPairs...)
+			}
 			if dyn {
-				return append([]string{"$env_split_dynamic"}, expanded...), nil
+				res.argv = append([]string{"$env_split_dynamic"}, expanded...)
+				if inspectExtras {
+					res.extraCands = append(res.extraCands, windowsFailClosedBlockedAppDesktop("dynamic POSIX env -S command expansion"))
+				}
+				return res
 			}
 			if len(flags) == len(argv) && len(expanded) <= len(argv[idx+1:]) && !hasEnvSplitStringFlag(argv[idx+1:]) {
 				flags = flags[len(flags)-len(expanded):]
@@ -777,7 +808,7 @@ func stripPosixEnvAndPrefixesWithFlags(argv []string, flags []uint8) ([]string, 
 				idx = doIdx + 1
 				continue
 			}
-			return nil, nil
+			return res
 		case "command":
 			idx++
 			for idx < len(argv) {
@@ -803,6 +834,18 @@ func stripPosixEnvAndPrefixesWithFlags(argv []string, flags []uint8) ([]string, 
 			}
 			continue
 		}
+		if nextIdx, wrapEnv, wrapCands, matched := parsePosix3562WrapperPrefix(argv, idx, depth, allowTailFallback, inspectExtras); matched {
+			if inspectExtras {
+				if len(wrapEnv) > 0 {
+					res.envBindings = append(res.envBindings, wrapEnv...)
+				}
+				if len(wrapCands) > 0 {
+					res.extraCands = append(res.extraCands, wrapCands...)
+				}
+			}
+			idx = nextIdx
+			continue
+		}
 		if nextIdx, matched := skipPosixExternalWrapperPrefix(argv, idx); matched {
 			idx = nextIdx
 			continue
@@ -810,13 +853,13 @@ func stripPosixEnvAndPrefixesWithFlags(argv []string, flags []uint8) ([]string, 
 		break
 	}
 	if idx >= len(argv) {
-		return nil, nil
+		return res
 	}
-	var outFlags []uint8
+	res.argv = argv[idx:]
 	if idx < len(flags) {
-		outFlags = flags[idx:]
+		res.flags = flags[idx:]
 	}
-	return argv[idx:], outFlags
+	return res
 }
 
 func hasEnvSplitStringFlag(args []string) bool {

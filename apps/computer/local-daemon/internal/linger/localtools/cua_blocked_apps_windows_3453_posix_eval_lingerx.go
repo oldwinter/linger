@@ -633,19 +633,14 @@ func analyzePosixShellCommandStringWithFallback(raw string, depth int, allowTail
 				break
 			}
 		}
-		// Collect any env-passed `VAR=VAL` bindings before stripPosixEnvAndPrefixesWithFlags
-		// discards them during `env` unwrapping.
-		for idxScan := 0; idxScan < len(segArgv); idxScan++ {
-			if isPosixEnvAssignment(segArgv[idxScan]) {
-				continue
-			}
-			if normalizeWindowsLauncherBase(segArgv[idxScan]) == "env" {
-				_, envPairs, _ := expandPosixEnvArgsWithBindings(segArgv[idxScan+1:])
-				segEnvBindings = append(segEnvBindings, envPairs...)
-			}
-			break
+		stripRes := stripPosixEnvAndPrefixesDetailed(segArgv, segFlags, depth, allowTailFallback, true)
+		argv, argvFlags := stripRes.argv, stripRes.flags
+		if len(stripRes.envBindings) > 0 {
+			segEnvBindings = append(segEnvBindings, stripRes.envBindings...)
 		}
-		argv, argvFlags := stripPosixEnvAndPrefixesWithFlags(segArgv, segFlags)
+		if len(stripRes.extraCands) > 0 {
+			out = append(out, stripRes.extraCands...)
+		}
 		if hasInlineBind && len(argv) > 0 {
 			inlineIFS, hasInlineIFS := segVars["IFS"]
 			var inlineExpanded bool
