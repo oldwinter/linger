@@ -111,6 +111,7 @@ func (s *AppStore) resetWorkspaceLocked() {
 	s.pendingCacheScrubConfirmed = nil
 	s.inFlightCacheScrubs = nil
 	s.inFlightCacheScrubConfirmed = nil
+	s.draftHydrationDeferred = false
 	s.cancelAttemptSeq = map[string]uint64{}
 	s.runMutationSeq = map[string]uint64{}
 	s.recentTerminalRuns = map[string]terminalRunWatermark{}

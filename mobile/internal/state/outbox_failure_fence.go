@@ -20,9 +20,10 @@ type pendingScrubEmbed struct {
 }
 
 type pendingScrubEffects struct {
-	needsNotify bool
-	surviving   []api.Message
-	scrubCtx    context.Context
+	needsNotify  bool
+	cacheMutated bool
+	surviving    []api.Message
+	scrubCtx     context.Context
 }
 
 // outboxRuntimeState groups workspace-scoped outbox exhaustion fences,
@@ -44,6 +45,7 @@ type outboxRuntimeState struct {
 	inFlightCacheScrubConfirmed    map[string]map[string]int
 	workspacePendingCacheScrubs    map[string]map[string]map[string]bool
 	workspacePendingScrubConfirmed map[string]map[string]map[string]bool
+	draftHydrationDeferred         bool
 	testBeforeHydrateReconcile     func()
 }
 
@@ -499,4 +501,303 @@ func (s *AppStore) recordOutboxItemFailure(
 		return false, markErr
 	}
 	return false, sendErr
+}
+
+func (s *AppStore) flushPendingCacheScrubsUnderCacheMu(ctx context.Context, session OutboxSession, cs *cache.Store) ([]api.Message, context.Context, bool, bool, error) {
+	if cs == nil {
+		return nil, nil, false, false, nil
+	}
+	type scrubJob struct {
+		roomID  string
+		ids     []string
+		confIDs []string
+		liveIDs []string
+		room    *api.RoomListItem
+		tenant  string
+		withSet map[string]bool
+	}
+	s.mu.RLock()
+	if !s.sameWorkspaceCacheLocked(session.Scope, session.TenantID, cs, session.Generation) || len(s.pendingCacheScrubs) == 0 {
+		s.mu.RUnlock()
+		return nil, nil, false, false, nil
+	}
+	scope := s.workspaceScope
+	gen := s.workspaceGen
+	tenantID := session.TenantID
+	if tenantID == "" {
+		tenantID = s.tenantID
+	}
+	jobs := make([]scrubJob, 0, len(s.pendingCacheScrubs))
+	for rid, idSet := range s.pendingCacheScrubs {
+		ids := sortedIDsFromSet(idSet)
+		confSet := s.pendingCacheScrubConfirmed[rid]
+		var confIDs []string
+		for _, id := range ids {
+			if confSet != nil && confSet[id] {
+				confIDs = append(confIDs, id)
+			}
+		}
+		withSet := mergeRetractedSets(s.retractedSetForRoomLocked(rid), idSet)
+		jobs = append(jobs, scrubJob{
+			roomID:  rid,
+			ids:     ids,
+			confIDs: confIDs,
+			liveIDs: sortedIDsFromSet(withSet),
+			room:    s.liveScrubbedRoomCopyLocked(rid, withSet),
+			tenant:  tenantID,
+			withSet: withSet,
+		})
+	}
+	s.mu.RUnlock()
+
+	scrubCtx, ok := s.storeScrubContext(scope, tenantID, cs, gen)
+	if !ok {
+		return nil, nil, false, false, nil
+	}
+
+	var (
+		firstErr     error
+		surviving    []api.Message
+		reconciled   bool
+		cacheMutated bool
+	)
+	for _, job := range jobs {
+		s.mu.Lock()
+		if s.scrubPendingJobLiveRoomStateLocked(scope, tenantID, cs, gen, job.roomID, job.ids) {
+			reconciled = true
+		}
+		s.mu.Unlock()
+		if len(job.confIDs) > 0 {
+			_ = cs.RecordRetractedMessages(scrubCtx, job.roomID, job.confIDs)
+		}
+		jobFailed := false
+		roomSurviving, err := cs.ScrubRetractedRoomDataWithoutEmbedding(scrubCtx, job.roomID, job.liveIDs, job.room)
+		if err != nil {
+			jobFailed = true
+			if firstErr == nil {
+				firstErr = err
+			}
+		} else {
+			cacheMutated = true
+			surviving = append(surviving, roomSurviving...)
+			s.mu.Lock()
+			if s.sameWorkspaceCacheLocked(scope, tenantID, cs, gen) {
+				for i := range s.rooms {
+					if s.rooms[i].ID == job.roomID && s.rooms[i].LatestMessage != nil &&
+						(isRetractedMessageKind(s.rooms[i].LatestMessage.MessageKind) || job.withSet[strings.TrimSpace(s.rooms[i].LatestMessage.ID)]) {
+						s.rooms[i].LatestMessage = s.latestCleanRoomMessageSummaryLocked(job.roomID, job.withSet)
+					}
+				}
+				reconciled = true
+			}
+			s.mu.Unlock()
+		}
+		if bodyCh, replyCh, _, _, draftErr := s.syncRoomDraftToCacheUnderCacheMu(scrubCtx, cs, scope, tenantID, gen, job.roomID, job.withSet); draftErr != nil {
+			jobFailed = true
+			if firstErr == nil {
+				firstErr = draftErr
+			}
+		} else if bodyCh || replyCh {
+			reconciled = true
+			cacheMutated = true
+		}
+		s.outboxMu.Lock()
+		outboxUpdated, outboxDropped, outboxErr := s.scrubOutboxRowsUnderOutboxMu(scrubCtx, scope, job.tenant, cs, gen, job.roomID, job.withSet)
+		s.outboxMu.Unlock()
+		if outboxUpdated > 0 || outboxDropped > 0 {
+			reconciled = true
+			cacheMutated = true
+		}
+		if outboxErr != nil {
+			jobFailed = true
+			if firstErr == nil {
+				firstErr = outboxErr
+			}
+		}
+		if jobFailed {
+			continue
+		}
+		if len(job.confIDs) > 0 {
+			if delErr := cs.DeleteRetractedMessages(scrubCtx, job.roomID, job.confIDs); delErr != nil {
+				if firstErr == nil {
+					firstErr = delErr
+				}
+				continue
+			}
+		}
+		s.mu.Lock()
+		if s.sameWorkspaceCacheLocked(scope, tenantID, cs, gen) {
+			if s.scrubPendingJobLiveRoomStateLocked(scope, tenantID, cs, gen, job.roomID, job.ids) {
+				reconciled = true
+			}
+			if cur := s.pendingCacheScrubs[job.roomID]; cur != nil {
+				for _, id := range job.ids {
+					delete(cur, id)
+				}
+				if len(cur) == 0 {
+					delete(s.pendingCacheScrubs, job.roomID)
+				}
+			}
+			if curConf := s.pendingCacheScrubConfirmed[job.roomID]; curConf != nil {
+				for _, id := range job.ids {
+					delete(curConf, id)
+				}
+				if len(curConf) == 0 {
+					delete(s.pendingCacheScrubConfirmed, job.roomID)
+				}
+				s.enforceRetractedTombstoneCapsLocked(job.roomID)
+			}
+		}
+		s.mu.Unlock()
+	}
+	return surviving, scrubCtx, reconciled, cacheMutated, firstErr
+}
+
+func (s *AppStore) runPendingScrubEffects(session OutboxSession, eff pendingScrubEffects) {
+	if eff.needsNotify {
+		s.notify()
+	}
+	if len(eff.surviving) > 0 && session.Cache != nil {
+		s.refreshScrubbedMessageEmbeddings(eff.scrubCtx, session.Scope, session.TenantID, session.Cache, session.Generation, eff.surviving)
+	}
+}
+
+func (s *AppStore) needsTombstoneReconcile() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.draftHydrationDeferred || len(s.pendingCacheScrubs) > 0
+}
+
+// reconcilePendingCacheScrubsCore loads confirmed pending tombstones from
+// SQLite retracted_messages, scrubs live RAM drafts/messages/pins, flushes
+// pure-SQLite scrubs under cacheWriteMu, and completes any draft hydration
+// deferred by an earlier tombstone read fault without invoking s.notify() or
+// embedding callbacks while any caller lock (including messageDrainMu) is held.
+func (s *AppStore) reconcilePendingCacheScrubsCore(ctx context.Context, session OutboxSession, cs *cache.Store) (pendingScrubEffects, error) {
+	if cs == nil || session.Scope == "" {
+		return pendingScrubEffects{}, nil
+	}
+	if !s.sameWorkspaceCache(session.Scope, session.TenantID, cs, session.Generation) {
+		return pendingScrubEffects{}, nil
+	}
+	opCtx := s.closeContext()
+	sqliteRetracted, listErr := cs.ListRetractedMessageIDs(opCtx)
+	if listErr != nil {
+		return pendingScrubEffects{}, listErr
+	}
+
+	ramChanged := false
+	hasPending := false
+	s.mu.Lock()
+	if !s.sameWorkspaceCacheLocked(session.Scope, session.TenantID, cs, session.Generation) {
+		s.mu.Unlock()
+		return pendingScrubEffects{}, nil
+	}
+	for rid, ids := range sqliteRetracted {
+		if len(ids) == 0 {
+			continue
+		}
+		// Skip IDs currently executing Phase 1/2 in-flight on this store so
+		// concurrent outbox drains serialize cleanly on outboxMu without
+		// stealing or double-deleting an active retraction's write-ahead row.
+		inFlight := s.inFlightCacheScrubs[rid]
+		var orphaned []string
+		for _, id := range ids {
+			if inFlight != nil && inFlight[id] > 0 {
+				continue
+			}
+			orphaned = append(orphaned, id)
+		}
+		if len(orphaned) == 0 {
+			continue
+		}
+		s.recordPendingCacheScrubWithModeLocked(rid, orphaned, true)
+		for _, id := range orphaned {
+			s.recordRetractedIDLocked(rid, id)
+		}
+		if s.scrubLiveRoomStateForPendingIDsLocked(rid, orphaned, true) {
+			ramChanged = true
+		}
+	}
+	for rid, idSet := range s.pendingCacheScrubs {
+		if s.scrubPendingJobLiveRoomStateLocked(session.Scope, session.TenantID, cs, session.Generation, rid, sortedIDsFromSet(idSet)) {
+			ramChanged = true
+		}
+	}
+	hasPending = len(s.pendingCacheScrubs) > 0
+	s.mu.Unlock()
+
+	var (
+		surviving    []api.Message
+		scrubCtx     context.Context
+		reconciled   bool
+		cacheMutated bool
+	)
+	if hasPending {
+		s.cacheWriteMu.Lock()
+		surviving, scrubCtx, reconciled, cacheMutated, _ = s.flushPendingCacheScrubsUnderCacheMu(opCtx, session, cs)
+		s.cacheWriteMu.Unlock()
+	}
+
+	s.mu.RLock()
+	needDeferredDrafts := s.draftHydrationDeferred && s.sameWorkspaceCacheLocked(session.Scope, session.TenantID, cs, session.Generation)
+	s.mu.RUnlock()
+	if needDeferredDrafts {
+		s.cacheWriteMu.RLock()
+		persistedDraftMeta, draftErr := cs.ListRoomDraftMeta(opCtx)
+		s.mu.Lock()
+		if draftErr == nil && s.sameWorkspaceCacheLocked(session.Scope, session.TenantID, cs, session.Generation) && s.draftHydrationDeferred {
+			s.draftHydrationDeferred = false
+			s.restorePersistedRoomDraftsLocked(persistedDraftMeta)
+			ramChanged = true
+		}
+		s.mu.Unlock()
+		s.cacheWriteMu.RUnlock()
+	}
+
+	return pendingScrubEffects{
+		needsNotify:  ramChanged || reconciled,
+		cacheMutated: cacheMutated,
+		surviving:    surviving,
+		scrubCtx:     scrubCtx,
+	}, nil
+}
+
+func (s *AppStore) reconcilePendingCacheScrubsOnMount(ctx context.Context, session OutboxSession, cs *cache.Store) (int, error) {
+	eff, err := s.reconcilePendingCacheScrubsCore(ctx, session, cs)
+	if eff.cacheMutated && cs != nil {
+		s.RefreshCacheStats(s.closeContext(), session)
+	}
+	s.runPendingScrubEffects(session, eff)
+	if eff.needsNotify {
+		return 1, err
+	}
+	return 0, err
+}
+
+// ensurePendingSQLiteScrubsCore reconciles any durable SQLite retracted_messages
+// or in-RAM pending scrubs before DrainMessageOutbox reads outbox_queue (for
+// example if SetOnline(true) races ahead of hydrateFromCache). Returns deferred
+// notifier and embedding effects so callers holding messageDrainMu execute them
+// strictly after unlocking messageDrainMu.
+func (s *AppStore) ensurePendingSQLiteScrubsCore(ctx context.Context, session OutboxSession) (pendingScrubEffects, error) {
+	if session.Cache == nil || strings.TrimSpace(session.Scope) == "" {
+		return pendingScrubEffects{}, nil
+	}
+	if !s.sameWorkspaceCache(session.Scope, session.TenantID, session.Cache, session.Generation) {
+		return pendingScrubEffects{}, cache.ErrStopOutboxDrain
+	}
+	return s.reconcilePendingCacheScrubsCore(s.closeContext(), session, session.Cache)
+}
+
+// flushPendingCacheScrubsBeforeExpiry performs a bounded synchronous SQLite
+// retry of any failed retraction scrubs before 401 auth expiry closes the
+// workspace cache. Caller must obey messageDrainMu -> cacheWriteMu -> outboxMu -> s.mu.
+func (s *AppStore) flushPendingCacheScrubsBeforeExpiry(session OutboxSession) {
+	if session.Cache == nil || s.PendingCacheScrubCount() == 0 {
+		return
+	}
+	s.cacheWriteMu.Lock()
+	_, _, _, _, _ = s.flushPendingCacheScrubsUnderCacheMu(s.closeContext(), session, session.Cache)
+	s.cacheWriteMu.Unlock()
 }

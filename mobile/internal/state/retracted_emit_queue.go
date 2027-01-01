@@ -23,22 +23,176 @@ type outboxRetractionTestHooks struct {
 	testBetweenScrubOutboxRows      func(roomID string, itemID int64)
 }
 
-func (s *AppStore) retractedSetForRoomLocked(roomID string) map[string]bool {
+func (s *AppStore) isPinnedConfirmedRetractedLocked(roomID, messageID string) bool {
+	if s.pendingCacheScrubConfirmed[roomID][messageID] {
+		return true
+	}
+	if inFlight := s.inFlightCacheScrubConfirmed[roomID]; inFlight != nil && inFlight[messageID] > 0 {
+		return true
+	}
+	return false
+}
+
+func (s *AppStore) isConfirmedRetractedLocked(roomID, messageID string) bool {
+	return s.retractedMessages[roomID][messageID] || s.isPinnedConfirmedRetractedLocked(roomID, messageID)
+}
+
+func (s *AppStore) confirmedRetractedSetForRoomLocked(roomID string) map[string]bool {
 	confirmed := s.retractedMessages[roomID]
-	inferred := s.inferredRetractedSeq[roomID]
-	if len(confirmed) == 0 && len(inferred) == 0 {
+	pendingConf := s.pendingCacheScrubConfirmed[roomID]
+	inFlightConf := s.inFlightCacheScrubConfirmed[roomID]
+	if len(confirmed) == 0 && len(pendingConf) == 0 && len(inFlightConf) == 0 {
 		return nil
 	}
-	out := make(map[string]bool, len(confirmed)+len(inferred))
+	out := make(map[string]bool, len(confirmed)+len(pendingConf)+len(inFlightConf))
 	for id, v := range confirmed {
 		if v {
 			out[id] = true
 		}
 	}
+	for id, v := range pendingConf {
+		if v {
+			out[id] = true
+		}
+	}
+	for id, n := range inFlightConf {
+		if n > 0 && id != "" {
+			out[id] = true
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func (s *AppStore) retractedSetForRoomLocked(roomID string) map[string]bool {
+	out := s.confirmedRetractedSetForRoomLocked(roomID)
+	inferred := s.inferredRetractedSeq[roomID]
+	if len(inferred) == 0 {
+		return out
+	}
+	if out == nil {
+		out = make(map[string]bool, len(inferred))
+	}
 	for id := range inferred {
 		out[id] = true
 	}
 	return out
+}
+
+// recordRetractedIDLocked inserts (roomID, messageID) into the confirmed
+// tombstone set with per-room (512) and per-workspace (4096) FIFO bounds while
+// never evicting confirmed IDs still pending or in-flight for SQLite scrubbing.
+func (s *AppStore) recordRetractedIDLocked(roomID, messageID string) {
+	if roomID == "" || messageID == "" {
+		return
+	}
+	if s.retractedMessages == nil {
+		s.retractedMessages = map[string]map[string]bool{}
+	}
+	if s.retractedMessages[roomID] == nil {
+		s.retractedMessages[roomID] = map[string]bool{}
+	}
+	if inferred := s.inferredRetractedSeq[roomID]; inferred != nil {
+		delete(inferred, messageID)
+	}
+	if s.retractedMessages[roomID][messageID] {
+		return
+	}
+	s.retractedMessages[roomID][messageID] = true
+	s.retractedTotal++
+	if s.retractedRoomOrder == nil {
+		s.retractedRoomOrder = map[string][]string{}
+	}
+	s.retractedRoomOrder[roomID] = append(s.retractedRoomOrder[roomID], messageID)
+	s.retractedOrder = append(s.retractedOrder, retractedTombstoneEntry{roomID: roomID, messageID: messageID})
+	s.enforceRetractedTombstoneCapsLocked(roomID)
+}
+
+func (s *AppStore) enforceRetractedTombstoneCapsLocked(roomID string) {
+	if roomID != "" && len(s.retractedMessages[roomID]) > maxRetractedPerRoom {
+		order := s.retractedRoomOrder[roomID]
+		kept := order[:0]
+		for _, id := range order {
+			if !s.retractedMessages[roomID][id] {
+				continue
+			}
+			if len(s.retractedMessages[roomID]) > maxRetractedPerRoom && !s.isPinnedConfirmedRetractedLocked(roomID, id) {
+				delete(s.retractedMessages[roomID], id)
+				s.retractedTotal--
+				continue
+			}
+			kept = append(kept, id)
+		}
+		if len(kept) == 0 {
+			delete(s.retractedRoomOrder, roomID)
+		} else {
+			s.retractedRoomOrder[roomID] = kept
+		}
+	}
+	if s.retractedTotal > maxRetractedPerWorkspace {
+		kept := s.retractedOrder[:0]
+		for _, entry := range s.retractedOrder {
+			rm := s.retractedMessages[entry.roomID]
+			if rm == nil || !rm[entry.messageID] {
+				continue
+			}
+			if s.retractedTotal > maxRetractedPerWorkspace && !s.isPinnedConfirmedRetractedLocked(entry.roomID, entry.messageID) {
+				delete(rm, entry.messageID)
+				s.retractedTotal--
+				if len(rm) == 0 {
+					delete(s.retractedMessages, entry.roomID)
+					delete(s.retractedRoomOrder, entry.roomID)
+				}
+				continue
+			}
+			kept = append(kept, entry)
+		}
+		s.retractedOrder = kept
+	}
+	if len(s.retractedOrder) > maxRetractedPerWorkspace*2 {
+		live := make([]retractedTombstoneEntry, 0, s.retractedTotal)
+		for _, entry := range s.retractedOrder {
+			if s.retractedMessages[entry.roomID][entry.messageID] {
+				live = append(live, entry)
+			}
+		}
+		s.retractedOrder = live
+	}
+}
+
+func (s *AppStore) recordInferredRetractedIDLocked(roomID, messageID string, snapshotSeq int64) {
+	if roomID == "" || messageID == "" {
+		return
+	}
+	if s.isConfirmedRetractedLocked(roomID, messageID) {
+		return
+	}
+	if s.inferredRetractedSeq == nil {
+		s.inferredRetractedSeq = map[string]map[string]int64{}
+	}
+	if s.inferredRetractedSeq[roomID] == nil {
+		s.inferredRetractedSeq[roomID] = map[string]int64{}
+	}
+	if prev, ok := s.inferredRetractedSeq[roomID][messageID]; !ok || snapshotSeq > prev {
+		s.inferredRetractedSeq[roomID][messageID] = snapshotSeq
+	}
+	if len(s.inferredRetractedSeq[roomID]) > maxRetractedPerRoom {
+		var oldestID string
+		var oldestSeq int64
+		first := true
+		for id, seq := range s.inferredRetractedSeq[roomID] {
+			if first || seq < oldestSeq {
+				oldestID = id
+				oldestSeq = seq
+				first = false
+			}
+		}
+		if oldestID != "" {
+			delete(s.inferredRetractedSeq[roomID], oldestID)
+		}
+	}
 }
 
 func (s *AppStore) retractedSetForRoom(roomID string) map[string]bool {
@@ -469,6 +623,9 @@ func (s *AppStore) completeInFlightCacheScrubLocked(
 		}
 	}
 	if !persistPending {
+		if confirmed && s.sameWorkspaceCacheLocked(scope, tenantID, cs, gen) {
+			s.enforceRetractedTombstoneCapsLocked(roomID)
+		}
 		return
 	}
 	if s.sameWorkspaceCacheLocked(scope, tenantID, cs, gen) {
@@ -685,259 +842,4 @@ func (s *AppStore) scrubPendingJobLiveRoomStateLocked(
 		changed = true
 	}
 	return changed
-}
-
-func (s *AppStore) flushPendingCacheScrubsUnderCacheMu(ctx context.Context, session OutboxSession, cs *cache.Store) ([]api.Message, context.Context, bool, error) {
-	if cs == nil {
-		return nil, nil, false, nil
-	}
-	type scrubJob struct {
-		roomID  string
-		ids     []string
-		confIDs []string
-		liveIDs []string
-		room    *api.RoomListItem
-		tenant  string
-		withSet map[string]bool
-	}
-	s.mu.RLock()
-	if !s.sameWorkspaceCacheLocked(session.Scope, session.TenantID, cs, session.Generation) || len(s.pendingCacheScrubs) == 0 {
-		s.mu.RUnlock()
-		return nil, nil, false, nil
-	}
-	scope := s.workspaceScope
-	gen := s.workspaceGen
-	tenantID := session.TenantID
-	if tenantID == "" {
-		tenantID = s.tenantID
-	}
-	jobs := make([]scrubJob, 0, len(s.pendingCacheScrubs))
-	for rid, idSet := range s.pendingCacheScrubs {
-		ids := sortedIDsFromSet(idSet)
-		confSet := s.pendingCacheScrubConfirmed[rid]
-		var confIDs []string
-		for _, id := range ids {
-			if confSet != nil && confSet[id] {
-				confIDs = append(confIDs, id)
-			}
-		}
-		withSet := mergeRetractedSets(s.retractedSetForRoomLocked(rid), idSet)
-		jobs = append(jobs, scrubJob{
-			roomID:  rid,
-			ids:     ids,
-			confIDs: confIDs,
-			liveIDs: sortedIDsFromSet(withSet),
-			room:    s.liveScrubbedRoomCopyLocked(rid, withSet),
-			tenant:  tenantID,
-			withSet: withSet,
-		})
-	}
-	s.mu.RUnlock()
-
-	scrubCtx, ok := s.storeScrubContext(scope, tenantID, cs, gen)
-	if !ok {
-		return nil, nil, false, nil
-	}
-
-	var (
-		firstErr   error
-		surviving  []api.Message
-		reconciled bool
-	)
-	for _, job := range jobs {
-		s.mu.Lock()
-		if s.scrubPendingJobLiveRoomStateLocked(scope, tenantID, cs, gen, job.roomID, job.ids) {
-			reconciled = true
-		}
-		s.mu.Unlock()
-		if len(job.confIDs) > 0 {
-			_ = cs.RecordRetractedMessages(scrubCtx, job.roomID, job.confIDs)
-		}
-		roomSurviving, err := cs.ScrubRetractedRoomDataWithoutEmbedding(scrubCtx, job.roomID, job.liveIDs, job.room)
-		if err != nil {
-			if firstErr == nil {
-				firstErr = err
-			}
-			continue
-		}
-		surviving = append(surviving, roomSurviving...)
-		s.mu.Lock()
-		if s.sameWorkspaceCacheLocked(scope, tenantID, cs, gen) {
-			for i := range s.rooms {
-				if s.rooms[i].ID == job.roomID && s.rooms[i].LatestMessage != nil &&
-					(isRetractedMessageKind(s.rooms[i].LatestMessage.MessageKind) || job.withSet[strings.TrimSpace(s.rooms[i].LatestMessage.ID)]) {
-					s.rooms[i].LatestMessage = s.latestCleanRoomMessageSummaryLocked(job.roomID, job.withSet)
-				}
-			}
-			reconciled = true
-		}
-		s.mu.Unlock()
-		if _, _, _, _, draftErr := s.syncRoomDraftToCacheUnderCacheMu(scrubCtx, cs, scope, tenantID, gen, job.roomID, job.withSet); draftErr != nil {
-			if firstErr == nil {
-				firstErr = draftErr
-			}
-			continue
-		}
-		s.outboxMu.Lock()
-		_, _, outboxErr := s.scrubOutboxRowsUnderOutboxMu(scrubCtx, scope, job.tenant, cs, gen, job.roomID, job.withSet)
-		s.outboxMu.Unlock()
-		if outboxErr != nil {
-			if firstErr == nil {
-				firstErr = outboxErr
-			}
-			continue
-		}
-		if len(job.confIDs) > 0 {
-			if delErr := cs.DeleteRetractedMessages(scrubCtx, job.roomID, job.confIDs); delErr != nil {
-				if firstErr == nil {
-					firstErr = delErr
-				}
-				continue
-			}
-		}
-		s.mu.Lock()
-		if s.sameWorkspaceCacheLocked(scope, tenantID, cs, gen) {
-			if s.scrubPendingJobLiveRoomStateLocked(scope, tenantID, cs, gen, job.roomID, job.ids) {
-				reconciled = true
-			}
-			if cur := s.pendingCacheScrubs[job.roomID]; cur != nil {
-				for _, id := range job.ids {
-					delete(cur, id)
-				}
-				if len(cur) == 0 {
-					delete(s.pendingCacheScrubs, job.roomID)
-				}
-			}
-			if curConf := s.pendingCacheScrubConfirmed[job.roomID]; curConf != nil {
-				for _, id := range job.ids {
-					delete(curConf, id)
-				}
-				if len(curConf) == 0 {
-					delete(s.pendingCacheScrubConfirmed, job.roomID)
-				}
-			}
-		}
-		s.mu.Unlock()
-	}
-	return surviving, scrubCtx, reconciled, firstErr
-}
-
-func (s *AppStore) runPendingScrubEffects(session OutboxSession, eff pendingScrubEffects) {
-	if eff.needsNotify {
-		s.notify()
-	}
-	if len(eff.surviving) > 0 && session.Cache != nil {
-		s.refreshScrubbedMessageEmbeddings(eff.scrubCtx, session.Scope, session.TenantID, session.Cache, session.Generation, eff.surviving)
-	}
-}
-
-// reconcilePendingCacheScrubsCore loads confirmed pending tombstones from
-// SQLite retracted_messages, scrubs live RAM drafts/messages/pins, and flushes
-// pure-SQLite scrubs under cacheWriteMu without invoking s.notify() or
-// embedding callbacks while any caller lock (including messageDrainMu) is held.
-func (s *AppStore) reconcilePendingCacheScrubsCore(ctx context.Context, session OutboxSession, cs *cache.Store) (pendingScrubEffects, error) {
-	if cs == nil || session.Scope == "" {
-		return pendingScrubEffects{}, nil
-	}
-	if !s.sameWorkspaceCache(session.Scope, session.TenantID, cs, session.Generation) {
-		return pendingScrubEffects{}, nil
-	}
-	opCtx := s.closeContext()
-	sqliteRetracted, listErr := cs.ListRetractedMessageIDs(opCtx)
-	if listErr != nil {
-		return pendingScrubEffects{}, listErr
-	}
-
-	ramChanged := false
-	hasPending := false
-	s.mu.Lock()
-	if !s.sameWorkspaceCacheLocked(session.Scope, session.TenantID, cs, session.Generation) {
-		s.mu.Unlock()
-		return pendingScrubEffects{}, nil
-	}
-	for rid, ids := range sqliteRetracted {
-		if len(ids) == 0 {
-			continue
-		}
-		// Skip IDs currently executing Phase 1/2 in-flight on this store so
-		// concurrent outbox drains serialize cleanly on outboxMu without
-		// stealing or double-deleting an active retraction's write-ahead row.
-		inFlight := s.inFlightCacheScrubs[rid]
-		var orphaned []string
-		for _, id := range ids {
-			if inFlight != nil && inFlight[id] > 0 {
-				continue
-			}
-			orphaned = append(orphaned, id)
-		}
-		if len(orphaned) == 0 {
-			continue
-		}
-		s.recordPendingCacheScrubWithModeLocked(rid, orphaned, true)
-		for _, id := range orphaned {
-			s.recordRetractedIDLocked(rid, id)
-		}
-		if s.scrubLiveRoomStateForPendingIDsLocked(rid, orphaned, true) {
-			ramChanged = true
-		}
-	}
-	for rid, idSet := range s.pendingCacheScrubs {
-		if s.scrubPendingJobLiveRoomStateLocked(session.Scope, session.TenantID, cs, session.Generation, rid, sortedIDsFromSet(idSet)) {
-			ramChanged = true
-		}
-	}
-	hasPending = len(s.pendingCacheScrubs) > 0
-	s.mu.Unlock()
-
-	var (
-		surviving  []api.Message
-		scrubCtx   context.Context
-		reconciled bool
-	)
-	if hasPending {
-		s.cacheWriteMu.Lock()
-		surviving, scrubCtx, reconciled, _ = s.flushPendingCacheScrubsUnderCacheMu(opCtx, session, cs)
-		s.cacheWriteMu.Unlock()
-	}
-	return pendingScrubEffects{
-		needsNotify: ramChanged || reconciled,
-		surviving:   surviving,
-		scrubCtx:    scrubCtx,
-	}, nil
-}
-
-func (s *AppStore) reconcilePendingCacheScrubsOnMount(ctx context.Context, session OutboxSession, cs *cache.Store) (int, error) {
-	eff, err := s.reconcilePendingCacheScrubsCore(ctx, session, cs)
-	s.runPendingScrubEffects(session, eff)
-	if eff.needsNotify {
-		return 1, err
-	}
-	return 0, err
-}
-
-// ensurePendingSQLiteScrubsCore reconciles any durable SQLite retracted_messages
-// or in-RAM pending scrubs before DrainMessageOutbox reads outbox_queue (for
-// example if SetOnline(true) races ahead of hydrateFromCache). Returns deferred
-// notifier and embedding effects so callers holding messageDrainMu execute them
-// strictly after unlocking messageDrainMu.
-func (s *AppStore) ensurePendingSQLiteScrubsCore(ctx context.Context, session OutboxSession) (pendingScrubEffects, error) {
-	if session.Cache == nil || strings.TrimSpace(session.Scope) == "" {
-		return pendingScrubEffects{}, nil
-	}
-	if !s.sameWorkspaceCache(session.Scope, session.TenantID, session.Cache, session.Generation) {
-		return pendingScrubEffects{}, cache.ErrStopOutboxDrain
-	}
-	return s.reconcilePendingCacheScrubsCore(s.closeContext(), session, session.Cache)
-}
-
-// flushPendingCacheScrubsBeforeExpiry performs a bounded synchronous SQLite
-// retry of any failed retraction scrubs before 401 auth expiry closes the
-// workspace cache. Caller must obey messageDrainMu -> cacheWriteMu -> outboxMu -> s.mu.
-func (s *AppStore) flushPendingCacheScrubsBeforeExpiry(session OutboxSession) {
-	if session.Cache == nil || s.PendingCacheScrubCount() == 0 {
-		return
-	}
-	s.cacheWriteMu.Lock()
-	_, _, _, _ = s.flushPendingCacheScrubsUnderCacheMu(s.closeContext(), session, session.Cache)
-	s.cacheWriteMu.Unlock()
 }

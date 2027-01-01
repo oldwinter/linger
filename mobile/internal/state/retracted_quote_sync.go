@@ -164,11 +164,10 @@ func (s *AppStore) filterPageMessagesLocked(roomID string, page api.MessagePage)
 	if len(page.Items) == 0 {
 		return nil
 	}
-	confirmed := s.retractedMessages[roomID]
 	inferred := s.inferredRetractedSeq[roomID]
 	if len(inferred) > 0 && page.SnapshotRoomSeq > 0 {
 		for _, m := range page.Items {
-			if m.ID == "" || m.IsRetracted() || confirmed[m.ID] {
+			if m.ID == "" || m.IsRetracted() || s.isConfirmedRetractedLocked(roomID, m.ID) {
 				continue
 			}
 			if infSeq, ok := inferred[m.ID]; ok && page.SnapshotRoomSeq > infSeq {
@@ -254,16 +253,32 @@ func (s *AppStore) retryPendingCacheScrubs(ctx context.Context) error {
 	if cs == nil {
 		return nil
 	}
-	s.cacheWriteMu.Lock()
-	surviving, scrubCtx, reconciled, err := s.flushPendingCacheScrubsUnderCacheMu(ctx, session, cs)
-	s.cacheWriteMu.Unlock()
-	if reconciled {
-		s.notify()
+	eff, listErr := s.reconcilePendingCacheScrubsCore(ctx, session, cs)
+	if listErr != nil {
+		return listErr
 	}
-	if len(surviving) > 0 {
-		s.refreshScrubbedMessageEmbeddings(scrubCtx, session.Scope, session.TenantID, cs, session.Generation, surviving)
+	var flushErr error
+	if s.PendingCacheScrubCount() > 0 {
+		s.cacheWriteMu.Lock()
+		surviving, scrubCtx, reconciled, cacheMutated, err := s.flushPendingCacheScrubsUnderCacheMu(ctx, session, cs)
+		s.cacheWriteMu.Unlock()
+		flushErr = err
+		if reconciled {
+			eff.needsNotify = true
+		}
+		if cacheMutated {
+			eff.cacheMutated = true
+		}
+		if len(surviving) > 0 {
+			eff.surviving = append(eff.surviving, surviving...)
+			eff.scrubCtx = scrubCtx
+		}
 	}
-	return err
+	if eff.cacheMutated {
+		s.RefreshCacheStats(s.closeContext(), session)
+	}
+	s.runPendingScrubEffects(session, eff)
+	return flushErr
 }
 
 func (s *AppStore) maybeFlushPendingCacheScrubs(ctx context.Context, session OutboxSession, cs *cache.Store) {
@@ -271,8 +286,11 @@ func (s *AppStore) maybeFlushPendingCacheScrubs(ctx context.Context, session Out
 		return
 	}
 	s.cacheWriteMu.Lock()
-	surviving, scrubCtx, reconciled, _ := s.flushPendingCacheScrubsUnderCacheMu(ctx, session, cs)
+	surviving, scrubCtx, reconciled, cacheMutated, _ := s.flushPendingCacheScrubsUnderCacheMu(ctx, session, cs)
 	s.cacheWriteMu.Unlock()
+	if cacheMutated {
+		s.RefreshCacheStats(s.closeContext(), session)
+	}
 	if reconciled {
 		s.notify()
 	}
@@ -368,6 +386,16 @@ func (s *AppStore) applyRetractionsPhase1And2Only(
 			return retractionPostLockEffects{}
 		}
 	}
+	cs := session.Cache
+	if cs == nil {
+		cs = s.cacheStore
+	}
+	// Pin active in-flight confirmed IDs BEFORE recordRetractedIDLocked so large
+	// batches (> maxRetractedPerRoom == 512) never evict earlier batch IDs while
+	// SQLite outbox/draft/message scrubs are still in flight.
+	if cs != nil {
+		s.recordInFlightCacheScrubLocked(rid, ids, confirmed)
+	}
 	for _, id := range ids {
 		if confirmed {
 			s.recordRetractedIDLocked(rid, id)
@@ -461,10 +489,6 @@ func (s *AppStore) applyRetractionsPhase1And2Only(
 		s.roomDraftSeq[rid]++
 	}
 
-	cs := session.Cache
-	if cs == nil {
-		cs = s.cacheStore
-	}
 	tenantID := session.TenantID
 	if tenantID == "" {
 		tenantID = s.tenantID
@@ -474,9 +498,6 @@ func (s *AppStore) applyRetractionsPhase1And2Only(
 	connGen := s.connGen
 	offlineGen := s.offlineGen
 	afterPhase1Hook := s.testAfterRetractionPhase1
-	if cs != nil {
-		s.recordInFlightCacheScrubLocked(rid, ids, confirmed)
-	}
 	s.mu.Unlock()
 
 	outboxUpdated := 0
@@ -517,7 +538,7 @@ func (s *AppStore) applyRetractionsPhase1And2Only(
 		s.cacheWriteMu.Lock()
 		if scrubCtx, ok := s.storeScrubContext(scope, tenantID, cs, gen); ok {
 			phase2ScrubCtx = scrubCtx
-			flushedSurviving, _, _, _ := s.flushPendingCacheScrubsUnderCacheMu(scrubCtx, session, cs)
+			flushedSurviving, _, _, _, _ := s.flushPendingCacheScrubsUnderCacheMu(scrubCtx, session, cs)
 			s.mu.RLock()
 			liveWithdrawn := mergeRetractedSets(s.retractedSetForRoomLocked(rid), withdrawn)
 			liveIDs := sortedIDsFromSet(liveWithdrawn)

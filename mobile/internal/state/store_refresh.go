@@ -158,7 +158,10 @@ func (s *AppStore) preserveUnloadedHelperSlicesLocked(
 // RefreshActiveHost fetches identity, companion status, rooms, work items,
 // routines, pocket notes, documents, computers, and updates SQLite cache.
 func (s *AppStore) RefreshActiveHost(ctx context.Context) error {
-	_, err := s.refreshHost(ctx, nil, nil, false)
+	session, err := s.refreshHost(ctx, nil, nil, false)
+	if err == nil && session.Cache != nil && s.needsTombstoneReconcile() {
+		_, _ = s.reconcilePendingCacheScrubsOnMount(ctx, session, session.Cache)
+	}
 	return err
 }
 

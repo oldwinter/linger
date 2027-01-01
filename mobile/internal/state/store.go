@@ -2316,7 +2316,14 @@ func (s *AppStore) hydrateFromCache(ctx context.Context, cs *cache.Store, tenant
 	if beforeReconcile != nil {
 		beforeReconcile()
 	}
-	_, _ = s.reconcilePendingCacheScrubsOnMount(ctx, session, cs)
+	_, tombstoneErr := s.reconcilePendingCacheScrubsOnMount(ctx, session, cs)
+	if tombstoneErr != nil {
+		s.mu.Lock()
+		if s.sameWorkspaceCacheLocked(session.Scope, session.TenantID, cs, session.Generation) {
+			s.draftHydrationDeferred = true
+		}
+		s.mu.Unlock()
+	}
 	rooms, _ := cs.ListRooms(ctx, tenantID)
 	wis, _ := cs.ListWorkItems(ctx, tenantID)
 	docs, _ := cs.ListDocuments(ctx, tenantID)
@@ -2345,9 +2352,14 @@ func (s *AppStore) hydrateFromCache(ctx context.Context, cs *cache.Store, tenant
 
 	// Hold cacheWriteMu.RLock across SQLite draft read + RAM publish so a
 	// concurrent retraction recovery scrub under cacheWriteMu.Lock can never be
-	// overwritten by a stale pre-scrub SQLite draft snapshot.
+	// overwritten by a stale pre-scrub SQLite draft snapshot. If reading durable
+	// tombstones from SQLite failed above, fail closed by withholding persisted
+	// drafts until tombstone reconciliation succeeds.
 	s.cacheWriteMu.RLock()
-	persistedDraftMeta, _ := cs.ListRoomDraftMeta(ctx)
+	var persistedDraftMeta map[string]string
+	if tombstoneErr == nil {
+		persistedDraftMeta, _ = cs.ListRoomDraftMeta(ctx)
+	}
 
 	s.mu.Lock()
 	if s.cacheStore != cs || s.workspaceGen != session.Generation || s.biometricLocked || ctx.Err() != nil {
@@ -2355,7 +2367,10 @@ func (s *AppStore) hydrateFromCache(ctx context.Context, cs *cache.Store, tenant
 		s.cacheWriteMu.RUnlock()
 		return
 	}
-	s.restorePersistedRoomDraftsLocked(persistedDraftMeta)
+	if tombstoneErr == nil {
+		s.draftHydrationDeferred = false
+		s.restorePersistedRoomDraftsLocked(persistedDraftMeta)
+	}
 	if len(rooms) > 0 && len(s.rooms) == 0 {
 		s.rooms = s.scrubRoomsForCacheLocked(rooms)
 	}

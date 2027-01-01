@@ -673,14 +673,14 @@ func (s *AppStore) writeRoomDraftToCache(ctx context.Context, session OutboxSess
 		var confIDs []string
 		s.mu.Lock()
 		if s.sameWorkspaceCacheLocked(session.Scope, session.TenantID, cs, session.Generation) {
-			if conf := s.retractedMessages[roomID]; len(conf) > 0 {
+			if conf := s.confirmedRetractedSetForRoomLocked(roomID); len(conf) > 0 {
 				confIDs = sortedIDsFromSet(conf)
 				s.recordPendingCacheScrubWithModeLocked(roomID, confIDs, true)
 			}
 			if inf := s.inferredRetractedSeq[roomID]; len(inf) > 0 {
 				infIDs := make([]string, 0, len(inf))
 				for id := range inf {
-					if !s.retractedMessages[roomID][id] {
+					if !s.isConfirmedRetractedLocked(roomID, id) {
 						infIDs = append(infIDs, id)
 					}
 				}
@@ -749,7 +749,7 @@ func (s *AppStore) writeRoomMessagesStep1PureSQLite(
 
 	if s.PendingCacheScrubCount() > 0 {
 		s.cacheWriteMu.Lock()
-		scrubbedSurviving, scrubCtx, reconciled, _ = s.flushPendingCacheScrubsUnderCacheMu(ctx, session, cs)
+		scrubbedSurviving, scrubCtx, reconciled, _, _ = s.flushPendingCacheScrubsUnderCacheMu(ctx, session, cs)
 		s.cacheWriteMu.Unlock()
 	}
 

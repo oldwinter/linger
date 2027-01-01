@@ -2,7 +2,11 @@ package state
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
+	"net/http"
 	"slices"
 	"strings"
 	"sync"
@@ -25,12 +29,19 @@ type v3r8FaultDB struct {
 
 	failDraftWriteRemaining atomic.Int32
 	failAllScrubWrites      atomic.Bool
+	failRetractedRead       atomic.Bool
+	failOutboxUpdate        atomic.Bool
 	scrubTxFailures         atomic.Int32
 	draftWriteErr           error
 	scrubWriteErr           error
+	retractedReadErr        error
+	outboxUpdateErr         error
 }
 
 func (d *v3r8FaultDB) Query(ctx context.Context, sql string, args ...any) (cache.Rows, error) {
+	if d.failRetractedRead.Load() && strings.Contains(sql, "FROM retracted_messages") {
+		return cache.Rows{}, d.retractedReadErr
+	}
 	rows, err := d.DB.Query(ctx, sql, args...)
 	if err == nil && d.armDraftReadPause.Load() && strings.Contains(sql, "FROM room_draft_meta") {
 		d.draftReadPauseOnce.Do(func() {
@@ -49,6 +60,9 @@ func (d *v3r8FaultDB) Query(ctx context.Context, sql string, args ...any) (cache
 }
 
 func (d *v3r8FaultDB) Execute(ctx context.Context, sql string, args ...any) error {
+	if d.failOutboxUpdate.Load() && strings.Contains(sql, "UPDATE outbox_queue SET payload_json") {
+		return d.outboxUpdateErr
+	}
 	if d.failAllScrubWrites.Load() {
 		upper := strings.ToUpper(sql)
 		if strings.Contains(upper, "DELETE FROM MESSAGES") ||
@@ -904,4 +918,465 @@ func TestV3R9_2HydrateFromCacheHonorsConcurrentClearDraftIfSeq(t *testing.T) {
 	if raw := draftsAfter["room_general"]; raw != "" {
 		t.Fatalf("V3-R9-F2 regression: hydrateFromCache caused cleared draft to be re-persisted to SQLite: %s", raw)
 	}
+}
+
+func TestV4R2_1HydrateFromCacheFailsClosedOnTombstoneReadError(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name           string
+		seedDraft      string
+		wantCleanDraft string
+	}{
+		{
+			name:           "mixed-draft-recovers-surviving-text-on-same-store",
+			seedDraft:      "> Alice:\n> SECRET_V4R2_1\n\nkeep clean draft v4r2_1",
+			wantCleanDraft: "keep clean draft v4r2_1",
+		},
+		{
+			name:           "quote-only-draft-stays-empty-after-recovery",
+			seedDraft:      "> Alice:\n> SECRET_V4R2_1",
+			wantCleanDraft: "",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			srv, err := testutil.NewFakeServer(false)
+			if err != nil {
+				t.Fatalf("NewFakeServer: %v", err)
+			}
+			t.Cleanup(srv.Close)
+
+			baseOpener := cache.NewFastTestOpener()
+			dataDir := t.TempDir()
+			prefsBackend := config.NewMemoryPreferencesBackend()
+			secretsBackend := config.NewMemorySecretsBackend()
+
+			cfg1 := config.NewStore(prefsBackend, secretsBackend)
+			st1 := NewAppStore(Options{ConfigStore: cfg1, DataDir: dataDir, CacheOpener: baseOpener})
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			if _, err := st1.LoginDirect(ctx, srv.URL, "alex@linger.dev", "linger-pass", true); err != nil {
+				t.Fatalf("LoginDirect st1: %v", err)
+			}
+			waitInitialConnectSettled(t, ctx, st1)
+
+			q := InlineQuote{
+				MessageID:  "msg_v4r2_1",
+				Text:       "> Alice:\n> SECRET_V4R2_1",
+				SourceText: "> Alice:\n> SECRET_V4R2_1",
+			}
+			st1.SetDraftWithMetaFor(ctx, "room_general", tc.seedDraft, "msg_v4r2_1", []InlineQuote{q})
+			if err := st1.Cache().RecordRetractedMessages(ctx, "room_general", []string{"msg_v4r2_1"}); err != nil {
+				t.Fatalf("RecordRetractedMessages st1: %v", err)
+			}
+			st1.Close()
+			assertNoFlatJSONFilesInCacheDir(t, dataDir)
+
+			// Cold store 2 injects a transient SELECT ... FROM retracted_messages error during hydrateFromCache.
+			readErr := errors.New("sqlite transient retracted_messages read failure")
+			var wrappedDB2 atomic.Pointer[v3r8FaultDB]
+			opener2 := func(oCtx context.Context, path string, busyTimeout time.Duration) (cache.DB, error) {
+				db, oErr := baseOpener(oCtx, path, busyTimeout)
+				if oErr != nil {
+					return nil, oErr
+				}
+				w := &v3r8FaultDB{DB: db, retractedReadErr: readErr}
+				w.failRetractedRead.Store(true)
+				wrappedDB2.Store(w)
+				return w, nil
+			}
+
+			cfg2 := config.NewStore(prefsBackend, secretsBackend)
+			st2 := NewAppStore(Options{ConfigStore: cfg2, DataDir: dataDir, CacheOpener: opener2})
+			t.Cleanup(st2.Close)
+			if _, err := st2.LoginDirect(ctx, srv.URL, "alex@linger.dev", "linger-pass", true); err != nil {
+				t.Fatalf("LoginDirect st2: %v", err)
+			}
+			waitInitialConnectSettled(t, ctx, st2)
+
+			// While retracted_messages read failed, hydrateFromCache MUST fail closed and NOT expose withdrawn draft text or metadata.
+			if got := st2.GetDraft("room_general"); got != "" {
+				t.Fatalf("V4-R2-F1 regression: hydrateFromCache leaked unscrubbed draft into RAM on tombstone read error: %q", got)
+			}
+			if got := st2.GetDraftMeta("room_general"); got.ReplyToID != "" || len(got.InlineQuotes) != 0 {
+				t.Fatalf("V4-R2-F1 regression: hydrateFromCache leaked unscrubbed draftMeta into RAM on tombstone read error: %+v", got)
+			}
+
+			// Clear read error on the SAME store and trigger recovery via RefreshActiveHost.
+			db2 := wrappedDB2.Load()
+			if db2 == nil {
+				t.Fatal("expected wrapped DB 2")
+			}
+			db2.failRetractedRead.Store(false)
+			if err := st2.RefreshActiveHost(ctx); err != nil {
+				t.Fatalf("RefreshActiveHost after tombstone readability restored: %v", err)
+			}
+
+			gotDraft := st2.GetDraft("room_general")
+			if strings.Contains(gotDraft, "SECRET_V4R2_1") {
+				t.Fatalf("V4-R2-F1 regression: recovered RAM draft still contains withdrawn quote: %q", gotDraft)
+			}
+			if gotDraft != tc.wantCleanDraft {
+				t.Fatalf("recovered RAM draft = %q, want %q", gotDraft, tc.wantCleanDraft)
+			}
+			if gotMeta := st2.GetDraftMeta("room_general"); gotMeta.ReplyToID != "" || len(gotMeta.InlineQuotes) != 0 {
+				t.Fatalf("expected clean recovered RAM draftMeta, got %+v", gotMeta)
+			}
+			draftsSQLite, err := st2.Cache().ListRoomDraftMeta(ctx)
+			if err != nil {
+				t.Fatalf("ListRoomDraftMeta after recovery: %v", err)
+			}
+			if strings.Contains(draftsSQLite["room_general"], "SECRET_V4R2_1") || strings.Contains(draftsSQLite["room_general"], "msg_v4r2_1") {
+				t.Fatalf("SQLite room_draft_meta retained withdrawn reference after recovery: %s", draftsSQLite["room_general"])
+			}
+			if rem, rErr := st2.Cache().ListRetractedMessageIDs(ctx); rErr != nil || len(rem) != 0 {
+				t.Fatalf("expected SQLite retracted_messages drained to 0 after recovery, got (%+v, %v)", rem, rErr)
+			}
+			assertNoFlatJSONFilesInCacheDir(t, dataDir)
+		})
+	}
+}
+
+func TestV4R2_2LargeBatch513ConfirmedPendingIDsNeverLeakIntoOutboxPost(t *testing.T) {
+	t.Parallel()
+
+	t.Run("same-store-513-pending-ids-under-update-and-tx-faults", func(t *testing.T) {
+		t.Parallel()
+
+		srv, err := testutil.NewFakeServer(false)
+		if err != nil {
+			t.Fatalf("NewFakeServer: %v", err)
+		}
+		t.Cleanup(srv.Close)
+
+		var (
+			postedMu   sync.Mutex
+			postedReqs []api.CreateMessageRequest
+		)
+		origHandler := srv.Server.Config.Handler
+		srv.Server.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPost && r.URL.Path == "/v0/rooms/room_general/messages" {
+				if raw, rErr := io.ReadAll(r.Body); rErr == nil {
+					var req api.CreateMessageRequest
+					_ = json.Unmarshal(raw, &req)
+					postedMu.Lock()
+					postedReqs = append(postedReqs, req)
+					postedMu.Unlock()
+					r.Body = io.NopCloser(strings.NewReader(string(raw)))
+				}
+			}
+			origHandler.ServeHTTP(w, r)
+		})
+
+		updateErr := errors.New("sqlite outbox payload update failed")
+		scrubErr := errors.New("sqlite scrub transaction failed")
+		var wrappedDB atomic.Pointer[v3r8FaultDB]
+		baseOpener := cache.NewFastTestOpener()
+		opener := func(oCtx context.Context, path string, busyTimeout time.Duration) (cache.DB, error) {
+			db, oErr := baseOpener(oCtx, path, busyTimeout)
+			if oErr != nil {
+				return nil, oErr
+			}
+			w := &v3r8FaultDB{DB: db, outboxUpdateErr: updateErr, scrubWriteErr: scrubErr}
+			wrappedDB.Store(w)
+			return w, nil
+		}
+
+		dataDir := t.TempDir()
+		cfg := config.NewStore(config.NewMemoryPreferencesBackend(), config.NewMemorySecretsBackend())
+		st := NewAppStore(Options{ConfigStore: cfg, DataDir: dataDir, CacheOpener: opener})
+		t.Cleanup(st.Close)
+
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+		if _, err := st.LoginDirect(ctx, srv.URL, "alex@linger.dev", "linger-pass", true); err != nil {
+			t.Fatalf("LoginDirect: %v", err)
+		}
+		waitInitialConnectSettled(t, ctx, st)
+
+		const totalIDs = maxRetractedPerRoom + 1
+		batch := make([]string, totalIDs)
+		for i := range totalIDs {
+			batch[i] = fmt.Sprintf("msg_v4r2_batch_%04d", i+1)
+		}
+		headID := batch[0] // Earliest ID that a naive 512 FIFO would evict!
+
+		// Queue offline message referencing confirmed withdrawn context ID #1 (no inline quotes, so no preflight GET).
+		st.mu.Lock()
+		st.online = false
+		st.mu.Unlock()
+		if _, err := st.SendMessageWithOptions(ctx, "room_general", "reply referencing earliest batch context", &headID, nil, SendMessageOptions{}); err != nil {
+			t.Fatalf("offline SendMessageWithOptions: %v", err)
+		}
+
+		db := wrappedDB.Load()
+		if db == nil {
+			t.Fatal("expected wrapped DB")
+		}
+		// Fail BOTH outbox payload UPDATE and scrub Transaction!
+		db.failOutboxUpdate.Store(true)
+		db.failAllScrubWrites.Store(true)
+
+		ev := st.RetractRoomMessages(ctx, "room_general", batch)
+		if ev.CacheScrubError == "" {
+			t.Fatal("expected CacheScrubError when both UPDATE and Transaction fail")
+		}
+		if got := st.PendingCacheScrubCount(); got != totalIDs {
+			t.Fatalf("expected %d pending scrubs retained, got %d", totalIDs, got)
+		}
+
+		// Online drain while BOTH faults persist MUST fail closed with 0 POSTs (never leaking headID!).
+		st.mu.Lock()
+		st.online = true
+		st.mu.Unlock()
+		sent1, err1 := st.DrainMessageOutbox(ctx)
+		if sent1 != 0 || err1 == nil {
+			t.Fatalf("V4-R2-F2 regression: drain under failed UPDATE+Transaction did not fail closed: sent=%d err=%v", sent1, err1)
+		}
+		postedMu.Lock()
+		postCountWhileFaulted := len(postedReqs)
+		postedMu.Unlock()
+		if postCountWhileFaulted != 0 {
+			t.Fatalf("V4-R2-F2 regression: 513-ID FIFO eviction allowed wire POST carrying confirmed withdrawn context ID %q: posts=%+v", headID, postedReqs)
+		}
+
+		// Clear ALL SQLite faults and drain: context ID #1 MUST be stripped before POST and all 513 tombstones drained cleanly.
+		db.failOutboxUpdate.Store(false)
+		db.failAllScrubWrites.Store(false)
+		sent2, err2 := st.DrainMessageOutbox(ctx)
+		if sent2 != 1 || err2 != nil {
+			t.Fatalf("expected clean post-recovery drain (sent=1, err=nil), got sent=%d err=%v", sent2, err2)
+		}
+		postedMu.Lock()
+		finalPosts := append([]api.CreateMessageRequest(nil), postedReqs...)
+		postedMu.Unlock()
+		if len(finalPosts) != 1 {
+			t.Fatalf("expected 1 sanitized POST after recovery, got %d (%+v)", len(finalPosts), finalPosts)
+		}
+		if slices.Contains(finalPosts[0].ContextMessageIDs, headID) {
+			t.Fatalf("V4-R2-F2 regression: post-recovery wire POST still contained withdrawn context ID %q: %+v", headID, finalPosts[0])
+		}
+		if got := st.PendingCacheScrubCount(); got != 0 {
+			t.Fatalf("expected 0 pending scrubs after recovery, got %d", got)
+		}
+		if rem, rErr := st.Cache().ListRetractedMessageIDs(ctx); rErr != nil || len(rem) != 0 {
+			t.Fatalf("expected SQLite retracted_messages drained to 0 after recovery, got (%+v, %v)", rem, rErr)
+		}
+		assertNoFlatJSONFilesInCacheDir(t, dataDir)
+	})
+
+	t.Run("restart-513-sqlite-tombstones-under-tx-and-update-faults", func(t *testing.T) {
+		t.Parallel()
+
+		srv, err := testutil.NewFakeServer(false)
+		if err != nil {
+			t.Fatalf("NewFakeServer: %v", err)
+		}
+		t.Cleanup(srv.Close)
+
+		var (
+			postedMu   sync.Mutex
+			postedReqs []api.CreateMessageRequest
+		)
+		origHandler := srv.Server.Config.Handler
+		srv.Server.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPost && r.URL.Path == "/v0/rooms/room_general/messages" {
+				if raw, rErr := io.ReadAll(r.Body); rErr == nil {
+					var req api.CreateMessageRequest
+					_ = json.Unmarshal(raw, &req)
+					postedMu.Lock()
+					postedReqs = append(postedReqs, req)
+					postedMu.Unlock()
+					r.Body = io.NopCloser(strings.NewReader(string(raw)))
+				}
+			}
+			origHandler.ServeHTTP(w, r)
+		})
+
+		baseOpener := cache.NewFastTestOpener()
+		dataDir := t.TempDir()
+		prefsBackend := config.NewMemoryPreferencesBackend()
+		secretsBackend := config.NewMemorySecretsBackend()
+
+		cfg1 := config.NewStore(prefsBackend, secretsBackend)
+		st1 := NewAppStore(Options{ConfigStore: cfg1, DataDir: dataDir, CacheOpener: baseOpener})
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+		if _, err := st1.LoginDirect(ctx, srv.URL, "alex@linger.dev", "linger-pass", true); err != nil {
+			t.Fatalf("LoginDirect st1: %v", err)
+		}
+		waitInitialConnectSettled(t, ctx, st1)
+
+		const totalIDs = maxRetractedPerRoom + 1
+		batch := make([]string, totalIDs)
+		for i := range totalIDs {
+			batch[i] = fmt.Sprintf("msg_v4r2_restart_%04d", i+1)
+		}
+		headID := batch[0]
+
+		st1.mu.Lock()
+		st1.online = false
+		st1.mu.Unlock()
+		if _, err := st1.SendMessageWithOptions(ctx, "room_general", "restart reply referencing earliest context", &headID, nil, SendMessageOptions{}); err != nil {
+			t.Fatalf("offline SendMessageWithOptions st1: %v", err)
+		}
+		if err := st1.Cache().RecordRetractedMessages(ctx, "room_general", batch); err != nil {
+			t.Fatalf("RecordRetractedMessages 513 IDs: %v", err)
+		}
+		st1.Close()
+
+		// Cold store 2 starts with BOTH Transaction and outbox UPDATE failing.
+		updateErr := errors.New("sqlite outbox update failed on restart")
+		scrubErr := errors.New("sqlite scrub transaction failed on restart")
+		var wrappedDB2 atomic.Pointer[v3r8FaultDB]
+		opener2 := func(oCtx context.Context, path string, busyTimeout time.Duration) (cache.DB, error) {
+			db, oErr := baseOpener(oCtx, path, busyTimeout)
+			if oErr != nil {
+				return nil, oErr
+			}
+			w := &v3r8FaultDB{DB: db, outboxUpdateErr: updateErr, scrubWriteErr: scrubErr}
+			w.failOutboxUpdate.Store(true)
+			w.failAllScrubWrites.Store(true)
+			wrappedDB2.Store(w)
+			return w, nil
+		}
+
+		cfg2 := config.NewStore(prefsBackend, secretsBackend)
+		st2 := NewAppStore(Options{ConfigStore: cfg2, DataDir: dataDir, CacheOpener: opener2})
+		t.Cleanup(st2.Close)
+		if _, err := st2.LoginDirect(ctx, srv.URL, "alex@linger.dev", "linger-pass", true); err != nil {
+			t.Fatalf("LoginDirect st2: %v", err)
+		}
+		waitInitialConnectSettled(t, ctx, st2)
+
+		sent1, err1 := st2.DrainMessageOutbox(ctx)
+		if sent1 != 0 || err1 == nil {
+			t.Fatalf("V4-R2-F2 restart regression: drain did not fail closed under UPDATE+Transaction faults: sent=%d err=%v", sent1, err1)
+		}
+		postedMu.Lock()
+		postsWhileFaulted := len(postedReqs)
+		postedMu.Unlock()
+		if postsWhileFaulted != 0 {
+			t.Fatalf("V4-R2-F2 restart regression: wire POST leaked withdrawn context ID %q: %+v", headID, postedReqs)
+		}
+
+		// Clear faults: context ID #1 is stripped before POST and all 513 SQLite tombstones clean up.
+		db2 := wrappedDB2.Load()
+		if db2 == nil {
+			t.Fatal("expected wrapped DB 2")
+		}
+		db2.failOutboxUpdate.Store(false)
+		db2.failAllScrubWrites.Store(false)
+		sent2, err2 := st2.DrainMessageOutbox(ctx)
+		if sent2 != 1 || err2 != nil {
+			t.Fatalf("expected clean post-recovery restart drain, got sent=%d err=%v", sent2, err2)
+		}
+		postedMu.Lock()
+		finalPosts := append([]api.CreateMessageRequest(nil), postedReqs...)
+		postedMu.Unlock()
+		if len(finalPosts) != 1 || slices.Contains(finalPosts[0].ContextMessageIDs, headID) {
+			t.Fatalf("V4-R2-F2 restart regression: unexpected POSTs after recovery: %+v", finalPosts)
+		}
+		if rem, rErr := st2.Cache().ListRetractedMessageIDs(ctx); rErr != nil || len(rem) != 0 {
+			t.Fatalf("expected SQLite retracted_messages drained to 0 after restart recovery, got (%+v, %v)", rem, rErr)
+		}
+		assertNoFlatJSONFilesInCacheDir(t, dataDir)
+	})
+}
+
+func TestV4R2_3RecoveryOnlyTombstoneAckUpdatesCacheStatsOutboxToZero(t *testing.T) {
+	t.Parallel()
+
+	srv, err := testutil.NewFakeServer(false)
+	if err != nil {
+		t.Fatalf("NewFakeServer: %v", err)
+	}
+	t.Cleanup(srv.Close)
+
+	var postCount atomic.Int32
+	origHandler := srv.Server.Config.Handler
+	srv.Server.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Path == "/v0/rooms/room_general/messages" {
+			postCount.Add(1)
+		}
+		origHandler.ServeHTTP(w, r)
+	})
+
+	dataDir := t.TempDir()
+	cfg := config.NewStore(config.NewMemoryPreferencesBackend(), config.NewMemorySecretsBackend())
+	st := NewAppStore(Options{ConfigStore: cfg, DataDir: dataDir, CacheOpener: cache.NewFastTestOpener()})
+	t.Cleanup(st.Close)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	if _, err := st.LoginDirect(ctx, srv.URL, "alex@linger.dev", "linger-pass", true); err != nil {
+		t.Fatalf("LoginDirect: %v", err)
+	}
+	waitInitialConnectSettled(t, ctx, st)
+
+	// Enqueue a quote-only offline message referencing msg_v4r2_3 -> CacheStats.Outbox == 1.
+	q := InlineQuote{
+		MessageID:  "msg_v4r2_3",
+		Text:       "> Alice:\n> SECRET_V4R2_3",
+		SourceText: "> Alice:\n> SECRET_V4R2_3",
+	}
+	st.mu.Lock()
+	st.online = false
+	st.mu.Unlock()
+	if _, err := st.SendMessageWithOptions(ctx, "room_general", q.Text, nil, nil, SendMessageOptions{
+		InlineQuotes: []InlineQuote{q},
+	}); err != nil {
+		t.Fatalf("offline SendMessageWithOptions: %v", err)
+	}
+	if got := st.Snapshot().CacheStats.Outbox; got != 1 {
+		t.Fatalf("expected pre-recovery CacheStats.Outbox=1, got %d", got)
+	}
+
+	// Seed durable tombstone directly in SQLite retracted_messages so recovery inside
+	// DrainMessageOutbox ACK-deletes the quote-only outbox row BEFORE the send loop!
+	if err := st.Cache().RecordRetractedMessages(ctx, "room_general", []string{"msg_v4r2_3"}); err != nil {
+		t.Fatalf("RecordRetractedMessages: %v", err)
+	}
+
+	var (
+		notifyCount      atomic.Int32
+		notifierLockFree atomic.Bool
+	)
+	st.SetNotifier(func() {
+		notifyCount.Add(1)
+		if st.messageDrainMu.TryLock() {
+			st.messageDrainMu.Unlock()
+			notifierLockFree.Store(true)
+		}
+	})
+
+	st.mu.Lock()
+	st.online = true
+	st.mu.Unlock()
+
+	sent, drainErr := st.DrainMessageOutbox(ctx)
+	if sent != 0 || drainErr != nil {
+		t.Fatalf("expected recovery-only drain (sent=0, err=nil), got sent=%d err=%v", sent, drainErr)
+	}
+	if got := postCount.Load(); got != 0 {
+		t.Fatalf("expected 0 wire POSTs for quote-only withdrawn row, got %d", got)
+	}
+	rowsAfter, err := st.Cache().ListOutboxByKind(ctx, "message.create")
+	if err != nil || len(rowsAfter) != 0 {
+		t.Fatalf("expected 0 SQLite outbox rows after recovery-only drop, got rows=%+v err=%v", rowsAfter, err)
+	}
+	if rem, rErr := st.Cache().ListRetractedMessageIDs(ctx); rErr != nil || len(rem) != 0 {
+		t.Fatalf("expected SQLite retracted_messages drained to 0, got (%+v, %v)", rem, rErr)
+	}
+	if got := st.Snapshot().CacheStats.Outbox; got != 0 {
+		t.Fatalf("V4-R2-F3 regression: recovery-only tombstone ACK left CacheStats.Outbox=%d with 0 SQLite rows, want 0", got)
+	}
+	if notifyCount.Load() < 1 || !notifierLockFree.Load() {
+		t.Fatalf("expected unlocked notification after recovery-only ACK (count=%d lockFree=%v)", notifyCount.Load(), notifierLockFree.Load())
+	}
+	assertNoFlatJSONFilesInCacheDir(t, dataDir)
 }

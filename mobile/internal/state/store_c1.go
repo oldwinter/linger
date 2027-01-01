@@ -885,7 +885,7 @@ func (s *AppStore) drainMessageOutboxLocked(ctx context.Context, session OutboxS
 	if err == nil && firstTargetErr != nil {
 		err = firstTargetErr
 	}
-	if sent > 0 || acked > 0 || err != nil {
+	if sent > 0 || acked > 0 || scrubEff.cacheMutated || err != nil {
 		s.RefreshCacheStats(ctx, session)
 	}
 	// Release messageDrainMu strictly BEFORE running host callbacks (s.notify /
