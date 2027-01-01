@@ -143,8 +143,13 @@ func TestWarmupPiPrefix(t *testing.T) {
 				if record.MCPConfig != string(tc.mcpConfig) {
 					t.Fatalf("written MCP config = %q, want %q", record.MCPConfig, tc.mcpConfig)
 				}
-				if record.MCPConfigMode != 0o600 {
-					t.Fatalf("MCP config mode = %#o, want 0o600", record.MCPConfigMode)
+				wantMode := uint32(0o600)
+				if runtime.GOOS == "windows" {
+					// Go reports writable regular files as 0666 on Windows.
+					wantMode = 0o666
+				}
+				if record.MCPConfigMode != wantMode {
+					t.Fatalf("MCP config mode = %#o, want %#o", record.MCPConfigMode, wantMode)
 				}
 				if _, err := os.Stat(wantPath); !os.IsNotExist(err) {
 					t.Fatalf("expected MCP config %s to be cleaned up, stat err = %v", wantPath, err)

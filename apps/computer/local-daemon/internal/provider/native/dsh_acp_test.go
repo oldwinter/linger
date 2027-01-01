@@ -174,10 +174,10 @@ func TestDSHSanitizeEnvCandidatesPatchAndVersion(t *testing.T) {
 
 	macCandidates := DSHAppBundleCandidates("darwin", "/", "/Users/alice", nil)
 	wantMac := []string{
-		"/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh",
-		"/Users/alice/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh",
-		"/Users/alice/.local/bin/dsh",
-		"/usr/local/bin/dsh",
+		filepath.FromSlash("/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh"),
+		filepath.FromSlash("/Users/alice/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh"),
+		filepath.FromSlash("/Users/alice/.local/bin/dsh"),
+		filepath.FromSlash("/usr/local/bin/dsh"),
 	}
 	if !slices.Equal(macCandidates, wantMac) {
 		t.Fatalf("mac candidates = %v, want %v", macCandidates, wantMac)
