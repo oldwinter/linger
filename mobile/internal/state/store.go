@@ -207,6 +207,7 @@ type AppStore struct {
 	closedWhileVerifiedKey          config.CredentialBinding
 	closedWhileVerifiedToken        string
 	secretFlushActive               bool
+	secretFlushDone                 chan struct{}
 	inFlightSecretOp                *pendingSecretOp
 	nextVerifiedLifetimeGen         uint64
 	verifiedLifetimeGen             uint64
@@ -1579,7 +1580,7 @@ func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPai
 	if !ok {
 		return errors.New(i18n.Tf("state.err.host_not_found", map[string]any{"id": hostID}))
 	}
-	s.flushPendingSecretRepairsIfNeeded()
+	s.flushPendingSecretRepairsSync(ctx)
 	startSecretSeq := s.snapshotSecretWriteSeq(profile.ID, profile.AddedAt)
 	token, tokenErr := s.cfg.LoadSecret(hostID)
 	noisePriv, noiseErr := s.cfg.LoadNoisePrivateKey(hostID)

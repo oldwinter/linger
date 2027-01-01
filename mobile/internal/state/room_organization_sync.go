@@ -546,6 +546,7 @@ func (s *AppStore) Close() {
 	s.orgSyncWG.Wait()
 	s.bgWG.Wait()
 	s.flushPostDrainEffectsForClose()
+	s.flushPendingSecretRepairsSync(context.Background())
 	if s.cfg != nil {
 		_ = s.cfg.FlushPrefs()
 	}

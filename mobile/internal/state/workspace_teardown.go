@@ -447,9 +447,10 @@ func (s *AppStore) applyRenewedSecretProofLocked(op pendingSecretOp, nextKey con
 			if s.phase == PhaseExpired || op.verifiedGen == 0 {
 				// Re-verifying or initial GET /v0/me renewed the session cookie
 				// before bindWorkspaceSession verified the workspace: keep
-				// workspaceKey aligned with the newly persisted secret without
-				// writing proof until bindWorkspaceSession verifies.
-				s.workspaceKey = nextKey
+				// s.workspaceKey aligned with the existing published proof until
+				// bindWorkspaceSession verifies (so a denied /tenants 403 still
+				// matches and forgets the prior offline proof, while an accepted
+				// bind publishes proof for the newly persisted secret).
 				return false
 			}
 			s.workspaceKey = nextKey
@@ -505,7 +506,7 @@ func (s *AppStore) popPendingSecretOpOrClearActive() (pendingSecretOp, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.deferHostIOActiveLocked() || len(s.pendingPostDrainSecrets) == 0 {
-		s.secretFlushActive = false
+		s.clearSecretFlushActiveLocked()
 		s.inFlightSecretOp = nil
 		return pendingSecretOp{}, false
 	}
@@ -610,39 +611,10 @@ func (s *AppStore) drainPendingSecretOps() {
 		return
 	}
 	s.secretFlushActive = true
+	s.secretFlushDone = make(chan struct{})
 	s.mu.Unlock()
 
-	active := true
-	defer func() {
-		if active {
-			s.mu.Lock()
-			s.secretFlushActive = false
-			s.mu.Unlock()
-		}
-	}()
-	defer func() {
-		if !active {
-			return
-		}
-		for {
-			op, ok := s.popPendingSecretOpOrClearActive()
-			if !ok {
-				active = false
-				return
-			}
-			s.executePendingSecretOpSafe(op)
-		}
-	}()
-
-	s.flushPendingSecretRepairsOnce()
-	for {
-		op, ok := s.popPendingSecretOpOrClearActive()
-		if !ok {
-			active = false
-			return
-		}
-		s.executePendingSecretOp(op)
-	}
+	s.runDrainerBody()
 }
 
 func (s *AppStore) flushPostDrainEffects() {

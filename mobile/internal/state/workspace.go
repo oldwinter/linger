@@ -386,11 +386,6 @@ func (s *AppStore) bindWorkspaceSessionUnderLock(
 				s.workspaceKey = boundKey
 			}
 		}
-		if existingProof := s.persistedProofKeyForHostLocked(hk); existingProof != (config.CredentialBinding{}) &&
-			s.cfg.HasEmbeddedWorkspaceProof(h, existingProof) &&
-			(s.workspaceKey == (config.CredentialBinding{}) || !s.cfg.HasEmbeddedWorkspaceProof(h, s.workspaceKey)) {
-			s.workspaceKey = existingProof
-		}
 		if !s.cfg.HasEmbeddedWorkspaceProof(h, s.workspaceKey) {
 			s.cfg.RememberWorkspaceInMemory(h, s.workspaceKey)
 			needPrefsFlush = true
@@ -730,7 +725,6 @@ func (s *AppStore) refreshCacheStatsForCache(ctx context.Context, cs *cache.Stor
 
 func (s *AppStore) expireWorkspaceDeferredLocked() (uint64, workspaceTeardown) {
 	prevGen := s.workspaceGen
-	s.revokeActiveVerifiedLifetimeLocked(s.connGen)
 	s.phase = PhaseExpired
 	s.observedAccountID = ""
 	td := s.clearWorkspaceDeferredLocked()

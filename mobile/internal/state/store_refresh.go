@@ -272,7 +272,7 @@ func (s *AppStore) refreshHost(ctx context.Context, targets routineRooms, rechec
 			shouldClear bool
 		)
 		if clearTenant && hostID != "" {
-			oldProof, shouldClear = s.cfg.WorkspaceProofFor(hostID, addedAt, key)
+			oldProof, shouldClear = s.workspaceProofForExpireLocked(hostID, addedAt, key)
 		}
 		s.appliedRefreshSeq = myRefreshSeq
 		_, td := s.expireWorkspaceDeferredLocked()

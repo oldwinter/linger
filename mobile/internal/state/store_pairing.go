@@ -328,6 +328,7 @@ func (s *AppStore) saveAndActivateHost(ctx context.Context, profile config.HostP
 
 	// Run SavePairingIfOpGen strictly outside pairingMu, s.mu, and config.Store.mu
 	// so host preference/secret bridges can re-enter Snapshot/ReplaySession/etc.
+	var secretSaved bool
 	err := s.cfg.SavePairingIfOpGen(profile, opGen, func() error {
 		if profile.HasRelayConfig() {
 			if _, err := s.cfg.LoadNoisePrivateKey(profile.ID); err != nil {
@@ -340,7 +341,11 @@ func (s *AppStore) saveAndActivateHost(ctx context.Context, profile config.HostP
 				}
 			}
 		}
-		return s.cfg.SaveSecretIfOpGen(profile.ID, opGen, secret)
+		if saveErr := s.cfg.SaveSecretIfOpGen(profile.ID, opGen, secret); saveErr != nil {
+			return saveErr
+		}
+		secretSaved = true
+		return nil
 	})
 	// Retire the old session before publishing a new pairing for its ID, only if
 	// this pairing operation is still the latest lifecycle op for profile.ID.
@@ -356,8 +361,10 @@ func (s *AppStore) saveAndActivateHost(ctx context.Context, profile config.HostP
 		superseded = true
 		s.mu.Unlock()
 	} else {
-		if err == nil {
+		if secretSaved || err == nil {
 			s.setPersistedSecretLocked(profile.ID, profile.AddedAt, secret)
+		}
+		if err == nil {
 			s.retireReplacedHostSecretsLocked(profile.ID, makeHostSecretKey(profile.ID, profile.AddedAt).addedAt)
 		}
 		if active, ok := s.cfg.ActiveHost(); ok && active.ID == profile.ID &&
@@ -416,6 +423,9 @@ func (s *AppStore) saveRelayPairingProfile(
 	s.pairingMu.Lock()
 	s.mu.Lock()
 	var err error
+	if s.cfg.HostOpGen(profile.ID) == opGen {
+		s.retireReplacedHostSecretsLocked(profile.ID, makeHostSecretKey(profile.ID, profile.AddedAt).addedAt)
+	}
 	if s.connGen != myGen || !s.selectionCurrentLocked(connCtx) || s.cfg.HostOpGen(profile.ID) != opGen {
 		err = context.Canceled
 	} else if tr := client.RelayTransport(); tr != nil {
@@ -625,23 +635,49 @@ func (s *AppStore) RotateActiveToken(ctx context.Context) error {
 	if !eligible {
 		return context.Canceled
 	}
-	err = s.cfg.SaveSecret(ah.ID, resp.Token)
-	var noise []byte
+	err = s.cfg.SaveSecretIfAddedAt(ah.ID, ah.AddedAt, resp.Token)
+	var (
+		noise                []byte
+		needInterruptedFlush bool
+	)
 	if err == nil {
 		noise, _ = s.cfg.LoadNoisePrivateKey(ah.ID)
 	}
 	s.mu.Lock()
+	hk := makeHostSecretKey(ah.ID, ah.AddedAt)
+	if err == nil && s.hostMatchesKeyLocked(hk) {
+		// Secret backend already holds resp.Token for (ah.ID, ah.AddedAt):
+		// always record it in persistedSecretByHost and bump secretWriteSeqByHost
+		// even if Disconnect() or ctx cancel raced after SaveSecret succeeded.
+		s.setPersistedSecretLocked(ah.ID, ah.AddedAt, resp.Token)
+		delete(s.pendingSecretRepairs, hk)
+	}
 	active, activeOK = s.cfg.ActiveHost()
 	if !s.sameWorkspaceSessionLocked(session) || !activeOK || active.ID != ah.ID || !active.AddedAt.Equal(ah.AddedAt) || ctx.Err() != nil {
+		if err == nil && s.hostMatchesKeyLocked(hk) {
+			nextKey := config.BindCredentials(resp.Token, noise)
+			prevKey := s.persistedProofKeyForHostLocked(hk)
+			if saved, ok := s.cfg.Host(ah.ID); ok && nextKey != (config.CredentialBinding{}) && prevKey != (config.CredentialBinding{}) {
+				if s.cfg.RememberWorkspaceIfPreviousMatches(saved, prevKey, nextKey) {
+					s.onProofAdvancedLocked(hk, pendingSecretOp{
+						hostID:  ah.ID,
+						addedAt: ah.AddedAt,
+						secret:  resp.Token,
+					}, prevKey, nextKey)
+					needInterruptedFlush = true
+				}
+			}
+		}
 		s.mu.Unlock()
+		if needInterruptedFlush {
+			_ = s.cfg.FlushPrefs()
+		}
 		return context.Canceled
 	}
 	if err == nil {
 		prevKey := s.workspaceKey
 		s.workspaceKey = config.BindCredentials(resp.Token, noise)
-		s.setPersistedSecretLocked(ah.ID, ah.AddedAt, resp.Token)
 		s.cfg.RememberWorkspaceInMemory(active, s.workspaceKey)
-		hk := makeHostSecretKey(ah.ID, ah.AddedAt)
 		s.setPersistedProofKeyLocked(hk, s.workspaceKey)
 		if s.verifiedLifetimeGen != 0 && !s.isVerifiedGenRevokedForHostLocked(hk, s.verifiedLifetimeGen) {
 			s.onProofAdvancedLocked(hk, pendingSecretOp{
