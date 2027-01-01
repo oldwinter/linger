@@ -18,6 +18,7 @@ import (
 	"github.com/oldwinter/linger/mobile/internal/cache"
 	"github.com/oldwinter/linger/mobile/internal/config"
 	"github.com/oldwinter/linger/mobile/internal/relaytransport"
+	"github.com/oldwinter/linger/mobile/internal/testutil"
 )
 
 func attachmentTestStore(t *testing.T, serve http.HandlerFunc, bind bool) (*AppStore, config.HostProfile) {
@@ -68,6 +69,170 @@ func seedAttachment(t *testing.T, s *AppStore, h config.HostProfile) (api.Messag
 		t.Fatal(err)
 	}
 	return a, files, path
+}
+
+func requireAttachmentRemoved(t *testing.T, path string) {
+	t.Helper()
+	for _, name := range []string{path, path + ".part"} {
+		if _, err := os.Stat(name); !errors.Is(err, os.ErrNotExist) {
+			t.Error("previous owner's attachment survived replacement")
+		}
+	}
+}
+
+type unavailableAttachmentSecrets struct{ config.SecretsBackend }
+
+func (unavailableAttachmentSecrets) Set(string, []byte) error { return os.ErrPermission }
+
+func TestAttachmentRePairBeforeBind(t *testing.T) {
+	srv, err := testutil.NewFakeServer(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	for _, mode := range []string{"same host", "failed credential", "inactive replacement"} {
+		t.Run(mode, func(t *testing.T) {
+			var secrets config.SecretsBackend = config.NewMemorySecretsBackend()
+			if mode != "same host" {
+				secrets = unavailableAttachmentSecrets{secrets}
+			}
+			cfg := config.NewStore(config.NewMemoryPreferencesBackend(), secrets)
+			s := NewAppStore(Options{ConfigStore: cfg, DataDir: t.TempDir()})
+			defer s.Close()
+			h := config.HostProfile{ID: "preview_host", Mode: config.HostModeCompanion, PrimaryURL: srv.URL, AccountID: "previous", TenantID: srv.TenantID}
+			if err := cfg.UpsertHost(h); err != nil {
+				t.Fatal(err)
+			}
+			_, _, path := seedAttachment(t, s, h)
+			if mode == "inactive replacement" {
+				h.ID = "other"
+				if err := cfg.UpsertHost(h); err != nil {
+					t.Fatal(err)
+				}
+				_, _, activePath := seedAttachment(t, s, h)
+				defer requireAttachmentRemoved(t, activePath)
+			}
+			if err := cfg.SetActiveHost(h.ID); err != nil {
+				t.Fatal(err)
+			}
+			err := s.ConfigurePreviewHost(t.Context(), srv.URL, srv.ValidToken, "", true)
+			if mode == "same host" {
+				saved, ok := cfg.ActiveHost()
+				if err != nil || !ok || saved.AccountID != srv.Identity.Account.ID {
+					t.Fatalf("replacement account did not bind: %v", err)
+				}
+			} else if !errors.Is(err, os.ErrPermission) {
+				t.Fatalf("expected credential write failure, got %v", err)
+			}
+			requireAttachmentRemoved(t, path)
+		})
+	}
+}
+
+func TestAttachmentStopRejectsSupersededWriter(t *testing.T) {
+	s, _ := attachmentTestStore(t, func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, "data")
+	}, true)
+	a := api.MessageAttachment{DocumentVersionID: "unwinding", Available: true, SizeBytes: 4, SHA256: fmt.Sprintf("%x", sha256.Sum256([]byte("data")))}
+	done := make(chan struct{})
+	emit := func(p AttachmentProgress) {
+		if p.State != "downloading" || p.Downloaded != 0 {
+			return
+		}
+		// Hold the old writer in this callback while the same owner rebinds.
+		s.mu.Lock()
+		s.advanceWorkspaceLocked()
+		s.advanceWorkspaceLocked()
+		s.mu.Unlock()
+		for _, pause := range []bool{true, false} {
+			got, err := s.StopAttachment(t.Context(), p.DocumentVersionID, pause, func(AttachmentProgress) {})
+			if err == nil || err.Error() != "WORKSPACE_CHANGED" || got != (AttachmentProgress{}) {
+				t.Errorf("pause=%t returned stale generation %d and error %v", pause, got.WorkspaceGeneration, err)
+			}
+		}
+		close(done)
+	}
+	if _, err := s.DownloadAttachment(t.Context(), a, emit); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("old writer never reached progress callback")
+	}
+}
+
+func TestAttachmentRelayKeyReplacementBeforeBind(t *testing.T) {
+	for _, active := range []bool{true, false} {
+		t.Run(fmt.Sprintf("active=%t", active), func(t *testing.T) {
+			s := newTestAppStore(t, nil)
+			key := make([]byte, 32)
+			key[0] = 1
+			h := config.HostProfile{
+				ID: "relay", Mode: config.HostModeRelay, PrimaryURL: "https://example.test",
+				HostPublicKey: relaytransport.EncodeKey(key), AccountID: "owner", TenantID: "tenant",
+			}
+			if err := s.cfg.UpsertHost(h); err != nil {
+				t.Fatal(err)
+			}
+			if active {
+				if err := s.cfg.SetActiveHost(h.ID); err != nil {
+					t.Fatal(err)
+				}
+			}
+			_, _, path := seedAttachment(t, s, h)
+			update := func(value string) error {
+				return s.UpdateSavedHostRelay(h.ID, config.HostRelayUpdate{HostPublicKey: &value})
+			}
+			if err := update(fmt.Sprintf("%x", key)); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := os.Stat(path); err != nil {
+				t.Fatal("equivalent key removed the saved download")
+			}
+			key[0] = 2
+			if err := update(relaytransport.EncodeKey(key)); err != nil {
+				t.Fatal(err)
+			}
+			requireAttachmentRemoved(t, path)
+		})
+	}
+}
+
+func TestAttachmentRelayKeyReplacementStopsTransfer(t *testing.T) {
+	started, stopped := make(chan struct{}), make(chan struct{})
+	s, h := attachmentTestStore(t, func(w http.ResponseWriter, r *http.Request) {
+		close(started)
+		<-r.Context().Done()
+		close(stopped)
+	}, false)
+	h.Mode, h.HostPublicKey = config.HostModeRelay, "previous-key"
+	if err := s.cfg.UpsertHost(h); err != nil {
+		t.Fatal(err)
+	}
+	me := &api.CurrentIdentity{Account: api.Account{ID: h.AccountID}}
+	if err := s.bindWorkspace(t.Context(), s.client, s.connGen, 1, me, h.TenantID); err != nil {
+		t.Fatal(err)
+	}
+	a, _, path := seedAttachment(t, s, h)
+	a.DocumentVersionID = "active"
+	if _, err := s.DownloadAttachment(t.Context(), a, func(AttachmentProgress) {}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("transfer never started")
+	}
+	if err := s.UpdateSavedHostRelay(h.ID, config.HostRelayUpdate{HostPublicKey: new("")}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-stopped:
+	case <-time.After(5 * time.Second):
+		t.Fatal("transfer survived key replacement")
+	}
+	requireAttachmentRemoved(t, path)
 }
 
 func TestAttachmentPreBindPurge(t *testing.T) {

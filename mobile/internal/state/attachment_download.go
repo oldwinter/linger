@@ -168,6 +168,9 @@ func (s *AppStore) StopAttachment(ctx context.Context, id string, pause bool, em
 	}
 	if job.progress.State == "paused" {
 		job.progress.WorkspaceGeneration = session.Generation
+	} else if job.progress.WorkspaceGeneration != session.Generation {
+		s.mu.Unlock()
+		return AttachmentProgress{}, errors.New("WORKSPACE_CHANGED")
 	}
 	p := job.progress
 	if pause {

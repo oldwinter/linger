@@ -914,8 +914,7 @@ func (s *AppStore) mergeRelayWelcomeWithSecurity(
 	return nil
 }
 
-// UpdateSavedHostRelay applies a partial native form and ensures a Noise
-// phone keypair exists when a computer public key is supplied.
+// UpdateSavedHostRelay applies a partial form and ensures a Noise phone key when needed.
 func (s *AppStore) UpdateSavedHostRelay(hostID string, update config.HostRelayUpdate) error {
 	if update.RelayURL != nil {
 		if url := strings.TrimRight(strings.TrimSpace(*update.RelayURL), "/"); url != "" {
@@ -925,8 +924,7 @@ func (s *AppStore) UpdateSavedHostRelay(hostID string, update config.HostRelayUp
 			}
 		}
 	}
-	// Route configuration belongs to the connection, even when /me is
-	// pending. Do not give the caller a workspace session for this operation.
+	// Route configuration belongs to the connection even while /me is pending.
 	s.mu.Lock()
 	before, exists := s.cfg.Host(hostID)
 	if !exists {
@@ -944,9 +942,11 @@ func (s *AppStore) UpdateSavedHostRelay(hostID string, update config.HostRelayUp
 	}
 	s.transientError = ""
 	s.statusMessage = i18n.T("state.toast.host_updated")
+	if after, ok := s.cfg.Host(hostID); ok && before.Mode == config.HostModeRelay && before.HostPublicKey != after.HostPublicKey {
+		_ = s.attachments.removeScope(config.WorkspaceScope(before, before.AccountID, before.TenantID))
+	}
 	h, active := s.cfg.ActiveHost()
-	// A pending pairing can expire before identityHostID is set. Its
-	// connection still belongs to this version of the active profile.
+	// A pending connection belongs to this profile even before identityHostID is set.
 	pending := s.identityHostID == "" && (s.client != nil || s.connectCancel != nil)
 	if !active || h.ID != hostID || !s.profileAddedAt.Equal(before.AddedAt) || (!pending && s.identityHostID != hostID) {
 		s.mu.Unlock()
