@@ -68,6 +68,13 @@ func (s *Sessions) AccountByEmail(ctx context.Context, email string) (store.GetA
 // verified. It locks the Account row and reports ErrStaleCredentials when the
 // hash changed since the unlocked read.
 func (s *Sessions) Create(ctx context.Context, accountID, verifiedHash string, digest []byte, expiresAt time.Time) (store.CreateSessionRow, error) {
+	return s.CreateWithMaxLifetime(ctx, accountID, verifiedHash, digest, expiresAt, 0)
+}
+
+// CreateWithMaxLifetime starts a Session for an Account whose password hash
+// the caller verified, capping the Session's maximum lifetime by maxLifetime
+// when positive and stricter than the store's default maximum lifetime.
+func (s *Sessions) CreateWithMaxLifetime(ctx context.Context, accountID, verifiedHash string, digest []byte, expiresAt time.Time, maxLifetime time.Duration) (store.CreateSessionRow, error) {
 	if s == nil || s.pool == nil {
 		return store.CreateSessionRow{}, errors.New("session store is not configured")
 	}
@@ -90,7 +97,7 @@ func (s *Sessions) Create(ctx context.Context, accountID, verifiedHash string, d
 	created, err := queries.CreateSession(ctx, store.CreateSessionParams{
 		ID: idgen.New("session"), AccountID: accountID, TokenHash: digest,
 		ExpiresAt:   pgtype.Timestamptz{Time: expiresAt, Valid: true},
-		MaxLifetime: s.maxLifetime,
+		MaxLifetime: s.effectiveMaxLifetime(maxLifetime),
 	})
 	if err != nil {
 		return store.CreateSessionRow{}, fmt.Errorf("create session: %w", err)
@@ -105,6 +112,14 @@ func (s *Sessions) Create(ctx context.Context, accountID, verifiedHash string, d
 // Account without requiring a password. It reports pgx.ErrNoRows when no owner
 // Account has been provisioned yet.
 func (s *Sessions) CreateLocalOwnerSession(ctx context.Context, digest []byte, expiresAt time.Time) (store.GetActiveSessionRow, error) {
+	return s.CreateLocalOwnerSessionWithMaxLifetime(ctx, digest, expiresAt, 0)
+}
+
+// CreateLocalOwnerSessionWithMaxLifetime starts a Session for the local
+// installation's owner Account without requiring a password, capping the
+// Session's maximum lifetime by maxLifetime when positive and stricter than
+// the store's default maximum lifetime.
+func (s *Sessions) CreateLocalOwnerSessionWithMaxLifetime(ctx context.Context, digest []byte, expiresAt time.Time, maxLifetime time.Duration) (store.GetActiveSessionRow, error) {
 	if s == nil || s.pool == nil {
 		return store.GetActiveSessionRow{}, errors.New("session store is not configured")
 	}
@@ -127,7 +142,7 @@ func (s *Sessions) CreateLocalOwnerSession(ctx context.Context, digest []byte, e
 	created, err := queries.CreateSession(ctx, store.CreateSessionParams{
 		ID: idgen.New("session"), AccountID: owner.ID, TokenHash: digest,
 		ExpiresAt:   pgtype.Timestamptz{Time: expiresAt, Valid: true},
-		MaxLifetime: s.maxLifetime,
+		MaxLifetime: s.effectiveMaxLifetime(maxLifetime),
 	})
 	if err != nil {
 		return store.GetActiveSessionRow{}, fmt.Errorf("create local session: %w", err)
@@ -172,17 +187,32 @@ func (s *Sessions) Revoke(ctx context.Context, digest []byte) error {
 // rereads it, because a logout or password reset may have raced the update.
 // It reports pgx.ErrNoRows when the Session is no longer live.
 func (s *Sessions) Renew(ctx context.Context, digest []byte, ttl time.Duration) (store.GetActiveSessionRow, error) {
+	return s.RenewWithMaxLifetime(ctx, digest, ttl, 0)
+}
+
+// RenewWithMaxLifetime extends an idle Session by ttl at most once per renewal
+// interval while enforcing an absolute maximum lifetime from created_at capped
+// by maxLifetime when positive and stricter than the store's default. When a
+// stricter policy lowers the effective cap below the Session's stored expiry,
+// the stored expiry is clamped down before rereading; if the Session has
+// already passed that cap, pgx.ErrNoRows is returned.
+func (s *Sessions) RenewWithMaxLifetime(ctx context.Context, digest []byte, ttl, maxLifetime time.Duration) (store.GetActiveSessionRow, error) {
 	if s == nil || s.queries == nil {
 		return store.GetActiveSessionRow{}, errors.New("session store is not configured")
 	}
 	if len(digest) == 0 || ttl <= 0 {
 		return store.GetActiveSessionRow{}, pgx.ErrNoRows
 	}
+	effectiveMax := s.effectiveMaxLifetime(maxLifetime)
+	effectiveTTL := ttl
+	if effectiveMax.Microseconds > 0 && effectiveTTL.Microseconds() > effectiveMax.Microseconds {
+		effectiveTTL = time.Duration(effectiveMax.Microseconds) * time.Microsecond
+	}
 	_, err := s.queries.RenewSession(ctx, store.RenewSessionParams{
 		TokenHash:       digest,
-		IdleTtl:         pgtype.Interval{Microseconds: ttl.Microseconds(), Valid: true},
-		RenewalInterval: pgtype.Interval{Microseconds: min(5*time.Minute, ttl/10).Microseconds(), Valid: true},
-		MaxLifetime:     s.maxLifetime,
+		IdleTtl:         pgtype.Interval{Microseconds: effectiveTTL.Microseconds(), Valid: true},
+		RenewalInterval: pgtype.Interval{Microseconds: min(5*time.Minute, effectiveTTL/10).Microseconds(), Valid: true},
+		MaxLifetime:     effectiveMax,
 	})
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return store.GetActiveSessionRow{}, fmt.Errorf("renew session: %w", err)
@@ -192,6 +222,17 @@ func (s *Sessions) Renew(ctx context.Context, digest []byte, ttl time.Duration) 
 		return store.GetActiveSessionRow{}, fmt.Errorf("load renewed session: %w", err)
 	}
 	return session, err
+}
+
+func (s *Sessions) effectiveMaxLifetime(override time.Duration) pgtype.Interval {
+	limit := s.maxLifetime
+	if limit.Microseconds <= 0 {
+		limit = pgtype.Interval{Microseconds: config.SessionMaxLifetime.Microseconds(), Valid: true}
+	}
+	if override > 0 && override.Microseconds() < limit.Microseconds {
+		return pgtype.Interval{Microseconds: override.Microseconds(), Valid: true}
+	}
+	return limit
 }
 
 // Actors lists the Actors of an Account.
