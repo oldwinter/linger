@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/privatefs"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/redact"
@@ -22,6 +23,7 @@ type localDiagnosticHandler struct {
 	secrets []string
 	attrs   []slog.Attr
 	sweep   bool
+	closed  *atomic.Bool
 }
 
 var diagnosticSecretKey = regexp.MustCompile(`(?i)token|secret|password|authorization|api.?key`)
@@ -30,7 +32,7 @@ var diagnosticBearer = regexp.MustCompile(`(?i)\b(Bearer|Basic)\s+[^\s"',;]+`)
 var diagnosticCredential = regexp.MustCompile(`(?i)((?:token|api[_-]?key|password|secret|authorization)["']?\s*[:=]\s*["']?)[^\s"',;}]+`)
 
 func localDiagnosticLogger(directory string, spec OperationSpec, environment map[string]string) *slog.Logger {
-	handler := &localDiagnosticHandler{mu: &sync.Mutex{}}
+	handler := &localDiagnosticHandler{mu: &sync.Mutex{}, closed: &atomic.Bool{}}
 	if runtime.GOOS == "darwin" && spec.Provider == "codex" {
 		if scope := workspace.CodexSweepScopePath(directory, spec.AgentID, spec.ScopeID); scope != "" {
 			directory = scope
@@ -81,7 +83,20 @@ func (h *localDiagnosticHandler) redact(value string) string {
 	return strings.ToValidUTF8(value, "")
 }
 
+// CloseDiagnostic stops this handler from creating or appending its log.
+// A stop that has already returned can still emit one more lifecycle record;
+// opening the log then races removal of the Runtime home.
+func (h *localDiagnosticHandler) CloseDiagnostic() {
+	if h == nil {
+		return
+	}
+	h.closed.Store(true)
+}
+
 func (h *localDiagnosticHandler) Handle(_ context.Context, record slog.Record) error {
+	if h.closed.Load() {
+		return nil
+	}
 	row := map[string]any{"time": record.Time, "level": record.Level.String(), "event": h.redact(record.Message)}
 	add := func(attr slog.Attr) bool {
 		switch attr.Key {
@@ -108,6 +123,9 @@ func (h *localDiagnosticHandler) Handle(_ context.Context, record slog.Record) e
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if h.closed.Load() {
+		return nil
+	}
 	file, err := privatefs.OpenLog(h.path)
 	if err != nil {
 		return nil

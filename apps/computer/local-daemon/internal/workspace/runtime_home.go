@@ -196,6 +196,14 @@ func claimRuntimeHome(root string, identity RuntimeHomeIdentity) (*RuntimeHome, 
 	return claimRuntimeHomePathWithCreate(homePath, true)
 }
 
+func touchRuntimeHome(homePath string) {
+	if homePath == "" {
+		return
+	}
+	now := time.Now()
+	_ = os.Chtimes(homePath, now, now)
+}
+
 func acquireVerifiedHomeLock(homePath, lockFileName string) (*os.File, error) {
 	lockPath := filepath.Join(homePath, lockFileName)
 	file, acquired, err := privatefs.AcquireLock(lockPath)

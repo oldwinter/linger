@@ -640,55 +640,45 @@ func startCodexModelServer(ctx context.Context, runtime CodexModelRuntime) (*cod
 	procCtx, cancel := context.WithCancel(context.Background())
 	inv := profileInvocation(runtime.Executable, nil, runtime.Environment)
 	args := CodexAppServerArgs(runtime.Args...)
-	// Each ETXTBSY attempt needs a fresh command and pipes. StdinPipe binds
-	// the command it was created on, so a failed start cannot be reused.
-	var stdin io.WriteCloser
-	var stdoutR, stdoutW *os.File
+	// Each ETXTBSY attempt needs a fresh command and pipes. The retry context
+	// is the caller's so a cancel stops the backoff; the child stays bound to
+	// procCtx, which outlives the call.
+	var stdinR, stdinW, stdoutR, stdoutW *os.File
+	closePipes := func(files ...*os.File) {
+		for _, file := range files {
+			if file != nil {
+				_ = file.Close()
+			}
+		}
+	}
 	stderr := newErrorTail(nil, defaultStderrTail)
-	cmd, err := process.StartWithETXTBSYRetry(procCtx, func() (*exec.Cmd, error) {
-		if stdin != nil {
-			_ = stdin.Close()
-			stdin = nil
-		}
-		if stdoutR != nil {
-			_ = stdoutR.Close()
-			stdoutR = nil
-		}
-		if stdoutW != nil {
-			_ = stdoutW.Close()
-			stdoutW = nil
-		}
-		built := ownedCommand(procCtx, inv, args...)
-		built.Dir = runtime.Dir
-		built.WaitDelay = codexPipeDrainGrace
+	cmd, err := process.StartWithETXTBSYRetry(ctx, func() (*exec.Cmd, error) {
+		closePipes(stdinR, stdinW, stdoutR, stdoutW)
+		stdinR, stdinW, stdoutR, stdoutW = nil, nil, nil, nil
 		var pipeErr error
-		stdin, pipeErr = built.StdinPipe()
+		stdinR, stdinW, pipeErr = os.Pipe()
 		if pipeErr != nil {
 			return nil, pipeErr
 		}
 		stdoutR, stdoutW, pipeErr = os.Pipe()
 		if pipeErr != nil {
-			_ = stdin.Close()
-			stdin = nil
+			closePipes(stdinR, stdinW)
+			stdinR, stdinW = nil, nil
 			return nil, pipeErr
 		}
-		built.Stdout, built.Stderr = stdoutW, stderr
+		built := codexOwnedCommand(procCtx, inv, args...)
+		built.Dir = runtime.Dir
+		built.WaitDelay = codexPipeDrainGrace
+		built.Stdin, built.Stdout, built.Stderr = stdinR, stdoutW, stderr
 		return built, nil
 	})
-	if stdoutW != nil {
-		_ = stdoutW.Close()
-	}
+	closePipes(stdinR, stdoutW)
 	if err != nil {
 		cancel()
-		if stdin != nil {
-			_ = stdin.Close()
-		}
-		if stdoutR != nil {
-			_ = stdoutR.Close()
-		}
+		closePipes(stdinW, stdoutR)
 		return nil, fmt.Errorf("start Codex: %w", ExplainExecError(err))
 	}
-	server := newCodexModelServer(newCodexTransport(stdin), cancel, stderr)
+	server := newCodexModelServer(newCodexTransport(stdinW), cancel, stderr)
 	server.cmd = cmd
 	go server.serve(func() error { return process.Wait(cmd) }, stdoutR)
 	if err := server.initialize(ctx); err != nil {

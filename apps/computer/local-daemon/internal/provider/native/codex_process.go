@@ -19,9 +19,17 @@ import (
 
 const codexPipeDrainGrace = 10 * time.Second
 
-// codexOwnedCommand builds one app-server command. Tests replace it to inject
-// a start error before the kernel sees the command.
-var codexOwnedCommand = ownedCommand
+// codexCommandHook builds one app-server command. Tests replace it to inject
+// a start error before the kernel sees the command. The pointer keeps a
+// replacement visible to a parallel test without a data race on the variable.
+var codexCommandHook atomic.Pointer[func(context.Context, Invocation, ...string) *exec.Cmd]
+
+func codexOwnedCommand(ctx context.Context, inv Invocation, args ...string) *exec.Cmd {
+	if hook := codexCommandHook.Load(); hook != nil {
+		return (*hook)(ctx, inv, args...)
+	}
+	return ownedCommand(ctx, inv, args...)
+}
 
 var (
 	// codexStopGrace bounds each step of stopping a process; tests lower it.
@@ -152,6 +160,9 @@ func codexLaunch(profile Profile, spec RunSpec, executable, home, key string, at
 		}
 	}
 	cmd, startErr := process.StartWithETXTBSYRetry(procCtx, func() (*exec.Cmd, error) {
+		// A failed attempt's pipes must close before the next build overwrites them.
+		closePipes(stdinR, stdinW, stdoutR, stdoutW, stderrR, stderrW)
+		stdinR, stdinW, stdoutR, stdoutW, stderrR, stderrW = nil, nil, nil, nil, nil, nil
 		var pipeErr error
 		stdinR, stdinW, pipeErr = os.Pipe()
 		if pipeErr != nil {
@@ -425,6 +436,11 @@ func (p *codexProcess) confirmIf(confirmed bool, logger *slog.Logger) bool {
 		}
 	}
 	codexActiveLaunches.Add(-1)
+	// Drain records already queued, then seal. Handle refuses the file open
+	// once sealed, so a record still in the worker cannot create
+	// runner-diagnostics.log after this returns.
+	FlushTimings()
+	closeDiagnosticLogger(logger)
 	return true
 }
 
