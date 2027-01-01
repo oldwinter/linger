@@ -31,6 +31,7 @@ import { hasOpenModalDialog } from "@/lib/modal-presence";
 import { useInterfaceMode } from "../rooms/interface-mode/workspace-context";
 import type { StudioApprovalDrawer as ApprovalDrawer } from "../live-studio/studio-approval-drawer";
 import {
+  buildCanvasHash,
   buildStudioUrl,
   buildTowerHash,
   isUnmodifiedPrimaryClick,
@@ -63,6 +64,7 @@ import {
   saveOutfits,
   readStowed,
   saveStowed,
+  subscribeFigureOverrides,
   type CharacterMode,
 } from "./preferences";
 import { TowerAppearancePanel } from "./appearance-panel";
@@ -203,6 +205,13 @@ function Headquarters({
   );
   const [figureOverrides, setFigureOverrides] = useState(() =>
     readFigureOverrides(tenant),
+  );
+  useEffect(
+    () =>
+      subscribeFigureOverrides(() =>
+        setFigureOverrides(readFigureOverrides(tenant)),
+      ),
+    [tenant],
   );
   const [appearanceTab, setAppearanceTab] = useState<"minis" | "outfits">(() =>
     readCharacterMode(tenant) === "minis" ? "minis" : "outfits",
@@ -1467,11 +1476,27 @@ function Headquarters({
   const metric = metrics?.inference;
   const activeCard =
     actor && !closeDesk && !approveOpen && (!panel || panel === "outfit");
+  const activeTowerSelection: StudioSelectionHandoff = owner
+    ? { actorId: owner.id, roomId: owner.room }
+    : activeDesk && !actorMissingFromSnapshot
+      ? { actorId: activeDesk.id, roomId: activeDesk.room }
+      : explicitRoomSelection.current && current.room
+        ? { actorId: null, roomId: current.room }
+        : { actorId: null, roomId: null };
   const deskButtons = (
     <DeskButtons
       closeup={closeDesk}
       stowed={physical ? !figure : undefined}
       zoomDisabled={!closeDesk && isSuspendedDesk}
+      onOpenCanvas={
+        actor
+          ? () => {
+              const handoff = { actorId: actor.id, roomId: actor.room };
+              syncSelection(handoff);
+              void navigate(buildStudioUrl(location, buildCanvasHash(handoff)));
+            }
+          : undefined
+      }
       zoom={() => (closeDesk ? exitCloseDesk() : travel("desk"))}
       toggle={toggleStowed}
       visit={() => travel("cafe")}
@@ -1544,20 +1569,7 @@ function Headquarters({
             <span className={choice(true)}>3D</span>
             <Link
               className={pill}
-              onClick={() => {
-                // Only publish active selection (live actor, route-owned
-                // validated desk preserved through a temporary activity
-                // failure, or explicitly chosen room) — never republish
-                // retained camera focus or a disowned desk after navigation.
-                const nextSelection: StudioSelectionHandoff = owner
-                  ? { actorId: owner.id, roomId: owner.room }
-                  : activeDesk && !actorMissingFromSnapshot
-                    ? { actorId: activeDesk.id, roomId: activeDesk.room }
-                    : explicitRoomSelection.current && current.room
-                      ? { actorId: null, roomId: current.room }
-                      : { actorId: null, roomId: null };
-                syncSelection(nextSelection);
-              }}
+              onClick={() => syncSelection(activeTowerSelection)}
               to={buildStudioUrl(location, "")}
             >
               2D
@@ -1565,9 +1577,14 @@ function Headquarters({
             <Link
               className={pill}
               onClick={(event) => {
-                if (isUnmodifiedPrimaryClick(event)) {
-                  selectionStore?.set({ actorId: null, roomId: null });
-                }
+                if (isUnmodifiedPrimaryClick(event))
+                  syncSelection(activeTowerSelection);
+              }}
+              state={{
+                studioGen: selectionStore?.currentGen() ?? 0,
+                studioPreserveSelection: Boolean(
+                  activeTowerSelection.actorId || activeTowerSelection.roomId,
+                ),
               }}
               to={buildStudioUrl(location, "#canvas")}
             >

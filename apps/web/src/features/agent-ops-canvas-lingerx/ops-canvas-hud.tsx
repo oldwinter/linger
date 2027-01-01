@@ -12,6 +12,10 @@ import { memo } from "react";
 import { Link, useLocation } from "react-router";
 
 import { Icon } from "@/components/ui/icon";
+import {
+  buildStudioUrl,
+  type StudioHistoryState,
+} from "@/features/live-studio/studio-hash";
 import { CalmStatusDot } from "@/features/rooms/calm-status-lingerx/calm-status-dot";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
@@ -35,6 +39,10 @@ export interface OpsCanvasHudProps {
   readonly readOnly: boolean;
   readonly isExporting: boolean;
   readonly isRefreshing: boolean;
+  readonly listHref?: string;
+  readonly towerHref?: string;
+  readonly towerState?: StudioHistoryState;
+  readonly onBeforeNavigateStudio?: () => void;
   readonly onLensChange: (lens: OpsCanvasLens) => void;
   readonly onAutoArrange: () => void;
   readonly onCreateGroup: () => void;
@@ -59,8 +67,10 @@ export const OpsCanvasHud = memo(function OpsCanvasHud({
   isExporting,
   isRefreshing,
   lens,
+  listHref,
   needsYouCount,
   onAutoArrange,
+  onBeforeNavigateStudio,
   onCenterZoom,
   onCreateGroup,
   onCreateZone,
@@ -73,6 +83,8 @@ export const OpsCanvasHud = memo(function OpsCanvasHud({
   onZoomOut,
   readOnly,
   simple,
+  towerHref,
+  towerState,
   zoom,
 }: OpsCanvasHudProps) {
   const t = useT();
@@ -88,13 +100,22 @@ export const OpsCanvasHud = memo(function OpsCanvasHud({
             className={SURFACE_BAR}
             data-testid="ops-canvas-view-switcher"
           >
-            <Link className={PILL_IDLE} to={location.pathname}>
+            <Link
+              className={PILL_IDLE}
+              onClick={onBeforeNavigateStudio}
+              to={listHref ?? buildStudioUrl(location, "")}
+            >
               {t(m.view2d)}
             </Link>
             <span aria-current="page" className={PILL_ACTIVE}>
               {t(cm.canvasViewTab)}
             </span>
-            <Link className={PILL_IDLE} to="#tower">
+            <Link
+              className={PILL_IDLE}
+              onClick={onBeforeNavigateStudio}
+              state={towerState}
+              to={towerHref ?? buildStudioUrl(location, "#tower")}
+            >
               {t(m.view3d)}
             </Link>
           </nav>

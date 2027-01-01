@@ -1,3 +1,9 @@
+import {
+  notifyPreferenceChange,
+  registerAccountPreferenceCleaner,
+  removePreferenceKeys,
+  subscribePreferenceChange,
+} from "@/lib/local-preference-keys";
 import { outfits, type Outfit } from "./wardrobe";
 
 export type Clothes = Record<string, Outfit>;
@@ -5,6 +11,12 @@ export type CharacterMode = "bots" | "minis";
 export type FigureOverrides = Record<string, string>;
 
 const FIGURE_ID_RE = /^(?:band|beat|note)_(?:0[1-9]|1[0-9]|2[0-7])$/;
+const FIGURE_OVERRIDES_CHANGE_EVENT = "lingerx:tower-figures-changed";
+
+registerAccountPreferenceCleaner(() => {
+  removePreferenceKeys(["lingerx:tower:outfits:"]);
+  notifyPreferenceChange(FIGURE_OVERRIDES_CHANGE_EVENT);
+});
 
 function key(tenant: string) {
   return "lingerx:tower:outfits:" + tenant;
@@ -92,6 +104,34 @@ export function saveFigureOverrides(tenant: string, values: FigureOverrides) {
   } catch {
     /* Keep the session selection. */
   }
+  notifyPreferenceChange(FIGURE_OVERRIDES_CHANGE_EVENT);
+}
+
+export function setFigureOverride(
+  tenant: string,
+  actorId: string,
+  figureId?: string,
+): FigureOverrides {
+  const next = readFigureOverrides(tenant);
+  if (
+    !actorId ||
+    actorId === "__proto__" ||
+    actorId === "constructor" ||
+    actorId === "prototype"
+  ) {
+    return next;
+  }
+  if (figureId && FIGURE_ID_RE.test(figureId)) {
+    next[actorId] = figureId;
+  } else {
+    delete next[actorId];
+  }
+  saveFigureOverrides(tenant, next);
+  return next;
+}
+
+export function subscribeFigureOverrides(listener: () => void): () => void {
+  return subscribePreferenceChange(FIGURE_OVERRIDES_CHANGE_EVENT, listener);
 }
 
 function stowedKey(tenant: string) {

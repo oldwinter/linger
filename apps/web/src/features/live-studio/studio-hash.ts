@@ -12,6 +12,7 @@ export interface StudioSelectionHandoff {
 export interface StudioHistoryState {
   studioGen?: number;
   studioCleared?: boolean;
+  studioPreserveSelection?: boolean;
 }
 
 export type StudioViewHash = "" | "#tower" | "#canvas";
@@ -53,6 +54,14 @@ export function buildTowerHash(selection: StudioSelectionHandoff): string {
   return query ? `#tower?${query}` : "#tower";
 }
 
+export function buildCanvasHash(selection: StudioSelectionHandoff): string {
+  const params = new URLSearchParams();
+  if (selection.actorId) params.set("actor", selection.actorId);
+  if (selection.roomId) params.set("room", selection.roomId);
+  const query = params.toString();
+  return query ? `#canvas?${query}` : "#canvas";
+}
+
 export function buildStudioUrl(
   location: { pathname: string; search: string },
   hash: string,
@@ -68,6 +77,9 @@ export function readStudioHistoryState(state: unknown): StudioHistoryState {
       ? { studioGen: record.studioGen }
       : {}),
     ...(record.studioCleared === true ? { studioCleared: true } : {}),
+    ...(record.studioPreserveSelection === true
+      ? { studioPreserveSelection: true }
+      : {}),
   };
 }
 

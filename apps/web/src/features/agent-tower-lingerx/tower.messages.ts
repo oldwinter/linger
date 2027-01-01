@@ -142,4 +142,5 @@ export const m = defineMessages("agentTower", {
   figureReset: "Default",
   figureBotsHint: "Updates desk figurine now",
   switchToMinis: "Use Minis",
+  openInCanvas: "View on Canvas",
 });

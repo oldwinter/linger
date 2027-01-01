@@ -328,6 +328,18 @@
     "errZoneArchived": "该项目上下文结界已归档，无法继续修改。",
     "errZonePaused": "该项目上下文结界处于暂停状态，请先恢复结界再批准接力。",
     "errZoneLimitExceeded": "当前工作区的项目上下文结界数量已达上限。",
-    "errWikiRefNotFound": "所选的某项 Wiki 引用不存在或已失效。"
+    "errWikiRefNotFound": "所选的某项 Wiki 引用不存在或已失效。",
+    "figureBadgeInspectAria": "在 3D 中查看「{title}」（{figure}）",
+    "figureInspect3dAction": "3D",
+    "figureInspect3dAria": "打开「{title}」的 3D 角色检查器",
+    "turntableTitle": "3D 角色检查器",
+    "turntableCloseAria": "关闭 3D 角色检查器",
+    "turntableLoading": "正在加载 3D 角色…",
+    "turntableDragHint": "拖动旋转",
+    "turntableResetAngle": "重置视角",
+    "turntableStillPreview": "平面预览",
+    "turntableRotateAria": "使用左右方向键旋转「{name}」",
+    "turntableViewInTower": "在 3D 大厦中查看",
+    "turntablePickerHeading": "音乐小人（81）"
   }
 }
