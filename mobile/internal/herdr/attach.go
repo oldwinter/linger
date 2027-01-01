@@ -144,12 +144,22 @@ func (a *AttachClient) Connect(ctx context.Context) error {
 	if a.client == nil || a.address == "" {
 		return ErrNotConnected
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
 	a.mu.Lock()
 	opts := a.opts
 	if a.closed {
 		a.mu.Unlock()
 		return errors.New("herdr: attach client already closed")
+	}
+	if a.done != nil {
+		a.mu.Unlock()
+		return errors.New("herdr: attach client already connecting or connected")
 	}
 	a.mu.Unlock()
 
@@ -166,9 +176,27 @@ func (a *AttachClient) Connect(ctx context.Context) error {
 		cancel()
 		return errors.New("herdr: attach client already closed")
 	}
+	if a.done != nil {
+		a.mu.Unlock()
+		cancel()
+		return errors.New("herdr: attach client already connecting or connected")
+	}
 	a.cancel = cancel
 	a.done = done
 	a.mu.Unlock()
+
+	abortConnect := func() {
+		a.mu.Lock()
+		if a.done == done {
+			a.cancel = nil
+			if !a.closed {
+				a.done = nil
+			}
+		}
+		a.mu.Unlock()
+		cancel()
+		close(done)
+	}
 
 	dialCtx, dialCancel := context.WithTimeout(runCtx, 10*time.Second)
 	stopParent := context.AfterFunc(ctx, dialCancel)
@@ -184,6 +212,12 @@ func (a *AttachClient) Connect(ctx context.Context) error {
 			cancel()
 			close(done)
 			return nil
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			a.mu.Unlock()
+			_ = ws.Close()
+			abortConnect()
+			return ctxErr
 		}
 		a.ws = ws
 		a.mode = AttachModeWebSocket
@@ -203,22 +237,19 @@ func (a *AttachClient) Connect(ctx context.Context) error {
 	}
 	a.mu.Unlock()
 
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		abortConnect()
+		return ctxErr
+	}
+
 	// Only hard-fail on explicit auth or plain-HTTP policy rejections; fall back to read polling otherwise.
 	var upErr *wsUpgradeError
 	if errors.As(dialErr, &upErr) && upErr.StatusCode == 401 {
-		a.mu.Lock()
-		a.cancel = nil
-		a.mu.Unlock()
-		cancel()
-		close(done)
+		abortConnect()
 		return &ClientError{StatusCode: 401, Sentinel: ErrUnauthorized, Message: upErr.Error(), Cause: dialErr}
 	}
 	if errors.Is(dialErr, ErrUnauthorized) {
-		a.mu.Lock()
-		a.cancel = nil
-		a.mu.Unlock()
-		cancel()
-		close(done)
+		abortConnect()
 		return dialErr
 	}
 

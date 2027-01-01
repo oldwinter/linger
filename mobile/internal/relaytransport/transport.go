@@ -1613,10 +1613,16 @@ func (t *Transport) cloneWelcomeSecuritySnapshotLocked() WelcomeSecuritySnapshot
 // automatically if a stale cached session drops on an idempotent/replayable request.
 func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if req == nil || req.URL == nil {
+		if req != nil && req.Body != nil {
+			_ = req.Body.Close()
+		}
 		return nil, errors.New("request or URL is nil")
 	}
 	sess, err := t.EnsureConnected(req.Context())
 	if err != nil {
+		if req.Body != nil {
+			_ = req.Body.Close()
+		}
 		return nil, err
 	}
 	resp, err := sess.RoundTrip(req)

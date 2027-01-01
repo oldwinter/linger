@@ -4,14 +4,26 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/base64"
 	"errors"
+	"fmt"
 	"io"
+	"math/big"
 	"net"
 	"net/http"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/oldwinter/linger/mobile/internal/api"
 )
 
 func TestDialWebSocketSkipsRelayMobileInvalid(t *testing.T) {
@@ -372,4 +384,323 @@ func TestWSConnWriteFrameClearsWriteDeadlineAfterSuccess(t *testing.T) {
 	if err := <-keyUpdateRead; err != nil {
 		t.Fatalf("peer read failed: %v", err)
 	}
+}
+
+func newSelfSignedTestCert(t *testing.T) tls.Certificate {
+	t.Helper()
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: "127.0.0.1"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
+		DNSNames:     []string{"localhost"},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
+	if err != nil {
+		t.Fatalf("CreateCertificate: %v", err)
+	}
+	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: priv}
+}
+
+func newTestTLSPipePair(t *testing.T) (clientTLS *tls.Conn, serverTLS *tls.Conn, clientPipe net.Conn, serverPipe net.Conn) {
+	t.Helper()
+	cert := newSelfSignedTestCert(t)
+	p1, p2 := net.Pipe()
+	srvTLS := tls.Server(p2, &tls.Config{
+		Certificates:           []tls.Certificate{cert},
+		MinVersion:             tls.VersionTLS13,
+		SessionTicketsDisabled: true,
+	})
+	cliTLS := tls.Client(p1, &tls.Config{
+		ServerName:         "localhost",
+		InsecureSkipVerify: true, //nolint:gosec // self-signed test certificate over in-memory net.Pipe
+		MinVersion:         tls.VersionTLS13,
+	})
+
+	hsErr := make(chan error, 1)
+	go func() {
+		hsErr <- srvTLS.Handshake()
+	}()
+	if err := cliTLS.Handshake(); err != nil {
+		_ = p1.Close()
+		_ = p2.Close()
+		t.Fatalf("client TLS Handshake: %v", err)
+	}
+	if err := <-hsErr; err != nil {
+		_ = p1.Close()
+		_ = p2.Close()
+		t.Fatalf("server TLS Handshake: %v", err)
+	}
+	return cliTLS, srvTLS, p1, p2
+}
+
+func TestWSConnCloseStalledTLSPeer(t *testing.T) {
+	t.Parallel()
+
+	t.Run("idle_stalled_tls_peer", func(t *testing.T) {
+		t.Parallel()
+		cliTLS, _, p1, p2 := newTestTLSPipePair(t)
+		defer func() {
+			_ = p1.Close()
+			_ = p2.Close()
+		}()
+		ws := &wsConn{raw: cliTLS, br: bufio.NewReader(cliTLS), writeTimeout: 2 * time.Second}
+
+		start := time.Now()
+		_ = ws.Close()
+		elapsed := time.Since(start)
+		if elapsed > 250*time.Millisecond {
+			t.Fatalf("wsConn.Close() blocked for %v on stalled TLS peer (want <250ms)", elapsed)
+		}
+	})
+
+	t.Run("stalled_after_ws_close_frame_before_tls_close_notify", func(t *testing.T) {
+		t.Parallel()
+		cliTLS, srvTLS, p1, p2 := newTestTLSPipePair(t)
+		defer func() {
+			_ = p1.Close()
+			_ = p2.Close()
+		}()
+		ws := &wsConn{raw: cliTLS, br: bufio.NewReader(cliTLS), writeTimeout: 2 * time.Second}
+
+		// Peer reads ONLY the 6-byte WS Close frame and then stalls before reading TLS closeNotify.
+		wsCloseRead := make(chan struct{})
+		go func() {
+			var closeFrame [6]byte
+			_, _ = io.ReadFull(srvTLS, closeFrame[:])
+			close(wsCloseRead)
+		}()
+
+		start := time.Now()
+		_ = ws.Close()
+		elapsed := time.Since(start)
+		<-wsCloseRead
+		if elapsed > 250*time.Millisecond {
+			t.Fatalf("wsConn.Close() blocked for %v when TLS peer stalled after WS Close frame (want <250ms)", elapsed)
+		}
+	})
+
+	t.Run("concurrent_blocked_write_and_read_on_stalled_tls_peer", func(t *testing.T) {
+		t.Parallel()
+		cliTLS, _, p1, p2 := newTestTLSPipePair(t)
+		defer func() {
+			_ = p1.Close()
+			_ = p2.Close()
+		}()
+		ws := &wsConn{raw: cliTLS, br: bufio.NewReader(cliTLS), writeTimeout: 10 * time.Second}
+
+		writeDone := make(chan error, 1)
+		readDone := make(chan error, 1)
+		go func() {
+			writeDone <- ws.WriteText([]byte("blocked-tls-write"))
+		}()
+		go func() {
+			_, _, err := ws.ReadMessage()
+			readDone <- err
+		}()
+		time.Sleep(25 * time.Millisecond)
+
+		start := time.Now()
+		_ = ws.Close()
+		elapsed := time.Since(start)
+		if elapsed > 250*time.Millisecond {
+			t.Fatalf("wsConn.Close() with concurrent blocked Write/Read took %v (want <250ms)", elapsed)
+		}
+		select {
+		case err := <-writeDone:
+			if err == nil {
+				t.Fatal("expected blocked WriteText to fail after Close")
+			}
+		case <-time.After(1 * time.Second):
+			t.Fatal("blocked WriteText did not unblock promptly after Close")
+		}
+		select {
+		case err := <-readDone:
+			if err == nil {
+				t.Fatal("expected blocked ReadMessage to fail after Close")
+			}
+		case <-time.After(1 * time.Second):
+			t.Fatal("blocked ReadMessage did not unblock promptly after Close")
+		}
+	})
+
+	t.Run("write_frame_timeout_on_stalled_tls_peer", func(t *testing.T) {
+		t.Parallel()
+		cliTLS, _, p1, p2 := newTestTLSPipePair(t)
+		defer func() {
+			_ = p1.Close()
+			_ = p2.Close()
+		}()
+		ws := &wsConn{raw: cliTLS, br: bufio.NewReader(cliTLS), writeTimeout: 40 * time.Millisecond}
+
+		start := time.Now()
+		err := ws.WriteText([]byte("stalled-tls-frame"))
+		elapsed := time.Since(start)
+		var netErr net.Error
+		if !errors.As(err, &netErr) || !netErr.Timeout() {
+			t.Fatalf("expected timeout net.Error on stalled TLS write, got %v", err)
+		}
+		if elapsed > 300*time.Millisecond {
+			t.Fatalf("WriteFrame timeout teardown blocked for %v on stalled TLS peer (want <300ms)", elapsed)
+		}
+	})
+
+	t.Run("clean_tls_close_delivers_ws_close_and_tls_close_notify", func(t *testing.T) {
+		t.Parallel()
+		cliTLS, srvTLS, p1, p2 := newTestTLSPipePair(t)
+		defer func() {
+			_ = p1.Close()
+			_ = p2.Close()
+		}()
+		ws := &wsConn{raw: cliTLS, br: bufio.NewReader(cliTLS), writeTimeout: 2 * time.Second}
+		peerReader := &wsConn{raw: srvTLS, br: bufio.NewReader(srvTLS)}
+
+		peerErr := make(chan error, 1)
+		go func() {
+			op, _, err := peerReader.ReadMessage()
+			if op != wsOpClose || !errors.Is(err, io.EOF) {
+				peerErr <- fmt.Errorf("expected wsOpClose + io.EOF, got op=0x%x err=%v", op, err)
+				return
+			}
+			// Subsequent TLS read must observe clean TLS closeNotify (io.EOF), not unexpected EOF.
+			var buf [1]byte
+			_, err = srvTLS.Read(buf[:])
+			if !errors.Is(err, io.EOF) {
+				peerErr <- fmt.Errorf("expected clean TLS closeNotify io.EOF, got %v", err)
+				return
+			}
+			peerErr <- nil
+		}()
+
+		if err := ws.Close(); err != nil {
+			t.Fatalf("clean wsConn.Close() err = %v, want nil", err)
+		}
+		select {
+		case err := <-peerErr:
+			if err != nil {
+				t.Fatalf("peer clean close check failed: %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for peer clean WS+TLS close")
+		}
+	})
+
+	t.Run("dial_websocket_cancel_on_stalled_tls_upgrade", func(t *testing.T) {
+		t.Parallel()
+		cert := newSelfSignedTestCert(t)
+		leaf, err := x509.ParseCertificate(cert.Certificate[0])
+		if err != nil {
+			t.Fatalf("ParseCertificate: %v", err)
+		}
+		fp := computeTestSPKIFingerprint(leaf.RawSubjectPublicKeyInfo)
+
+		ln, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{
+			Certificates:           []tls.Certificate{cert},
+			MinVersion:             tls.VersionTLS13,
+			SessionTicketsDisabled: true,
+		})
+		if err != nil {
+			t.Fatalf("tls.Listen: %v", err)
+		}
+		defer ln.Close()
+
+		reqRead := make(chan struct{}, 1)
+		stopSrv := make(chan struct{})
+		defer close(stopSrv)
+		go func() {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			defer c.Close()
+			buf := make([]byte, 4096)
+			_, _ = c.Read(buf)
+			select {
+			case reqRead <- struct{}{}:
+			default:
+			}
+			// Stop reading completely so any client TLS closeNotify alert stalls.
+			<-stopSrv
+		}()
+
+		ac, err := api.NewClient(api.ClientConfig{
+			BaseURL:        "https://" + ln.Addr().String(),
+			Mode:           api.AuthModeCompanion,
+			Token:          "tok",
+			TLSFingerprint: fp,
+		})
+		if err != nil {
+			t.Fatalf("api.NewClient: %v", err)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		dialDone := make(chan error, 1)
+		go func() {
+			ws, err := dialWebSocket(ctx, "wss://"+ln.Addr().String()+"/companion/v1/herdr-core/attach?address=t1", ac)
+			if ws != nil {
+				_ = ws.Close()
+			}
+			dialDone <- err
+		}()
+
+		select {
+		case <-reqRead:
+		case <-time.After(2 * time.Second):
+			cancel()
+			t.Fatal("timed out waiting for TLS upgrade request")
+		}
+
+		start := time.Now()
+		cancel()
+		select {
+		case err := <-dialDone:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("dialWebSocket err = %v, want context.Canceled", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("dialWebSocket did not unblock after ctx cancel on stalled TLS server")
+		}
+		if elapsed := time.Since(start); elapsed > 300*time.Millisecond {
+			t.Fatalf("dialWebSocket cancel took %v on stalled TLS peer (want <300ms)", elapsed)
+		}
+	})
+
+	t.Run("concurrent_tls_write_read_and_close_race", func(t *testing.T) {
+		t.Parallel()
+		for range 10 {
+			cliTLS, _, p1, p2 := newTestTLSPipePair(t)
+			ws := &wsConn{raw: cliTLS, br: bufio.NewReader(cliTLS), writeTimeout: 200 * time.Millisecond}
+
+			var wg sync.WaitGroup
+			wg.Add(3)
+			go func() {
+				defer wg.Done()
+				_ = ws.WriteText([]byte("concurrent-tls-write"))
+			}()
+			go func() {
+				defer wg.Done()
+				_, _, _ = ws.ReadMessage()
+			}()
+			go func() {
+				defer wg.Done()
+				_ = ws.Close()
+			}()
+			wg.Wait()
+			_ = p1.Close()
+			_ = p2.Close()
+		}
+	})
+}
+
+func computeTestSPKIFingerprint(spki []byte) string {
+	// Match api.VerifySPKIPin / discovery.ComputeSPKIFingerprint.
+	h := sha256.Sum256(spki)
+	return base64.RawURLEncoding.EncodeToString(h[:])
 }

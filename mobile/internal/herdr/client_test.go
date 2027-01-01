@@ -1580,6 +1580,229 @@ func TestAttachClientSetModeReconnectHonorsServerObserveWithoutPermanentLatch(t 
 	}
 }
 
+func TestAttachClientConnectRespectsContextCancelAndPreventsDuplicateConnect(t *testing.T) {
+	t.Parallel()
+
+	t.Run("pre_canceled_context_never_spawns_polling_loop", func(t *testing.T) {
+		t.Parallel()
+		var readPolls int
+		var mu sync.Mutex
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.Contains(r.URL.Path, "/terminal/read") {
+				mu.Lock()
+				readPolls++
+				mu.Unlock()
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"text":"polled","complete":true}`))
+		}))
+		defer srv.Close()
+
+		cl, err := herdr.NewClient(herdr.ClientConfig{
+			BaseURL:        srv.URL,
+			Mode:           api.AuthModeCompanion,
+			Token:          "tok",
+			AllowPlainHTTP: true,
+			ComputerID:     "comp_1",
+		})
+		if err != nil {
+			t.Fatalf("NewClient: %v", err)
+		}
+		att := cl.NewAttachClient("t1", herdr.AttachOptions{
+			Cols:         80,
+			Rows:         24,
+			PollInterval: 20 * time.Millisecond,
+		}, herdr.AttachCallbacks{})
+
+		canceledCtx, cancel := context.WithCancel(context.Background())
+		cancel()
+		err = att.Connect(canceledCtx)
+		if !errors.Is(err, context.Canceled) {
+			_ = att.Close()
+			t.Fatalf("Connect(canceledCtx) err = %v, want context.Canceled", err)
+		}
+		if mode := att.Mode(); mode != herdr.AttachModeDisconnected {
+			_ = att.Close()
+			t.Fatalf("Mode() after canceled Connect = %s, want disconnected", mode)
+		}
+		time.Sleep(60 * time.Millisecond)
+		mu.Lock()
+		polls := readPolls
+		mu.Unlock()
+		if polls != 0 {
+			_ = att.Close()
+			t.Fatalf("canceled Connect leaked polling loop (%d /terminal/read calls)", polls)
+		}
+		if err := att.Close(); err != nil {
+			t.Fatalf("Close after canceled Connect: %v", err)
+		}
+	})
+
+	t.Run("canceled_during_stalled_upgrade_never_falls_back_to_polling", func(t *testing.T) {
+		t.Parallel()
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("net.Listen: %v", err)
+		}
+		defer ln.Close()
+
+		upgradeArrived := make(chan struct{}, 1)
+		var pollHits int
+		var mu sync.Mutex
+		var conns []net.Conn
+		defer func() {
+			mu.Lock()
+			for _, c := range conns {
+				_ = c.Close()
+			}
+			mu.Unlock()
+		}()
+		go func() {
+			for {
+				c, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				mu.Lock()
+				conns = append(conns, c)
+				mu.Unlock()
+				go func(conn net.Conn) {
+					br := bufio.NewReader(conn)
+					line, _ := br.ReadString('\n')
+					if strings.Contains(line, "/terminal/read") {
+						mu.Lock()
+						pollHits++
+						mu.Unlock()
+						_, _ = io.WriteString(conn, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+						_ = conn.Close()
+						return
+					}
+					select {
+					case upgradeArrived <- struct{}{}:
+					default:
+					}
+					_, _ = io.Copy(io.Discard, br)
+				}(c)
+			}
+		}()
+
+		cl, err := herdr.NewClient(herdr.ClientConfig{
+			BaseURL:        "http://" + ln.Addr().String(),
+			Mode:           api.AuthModeCompanion,
+			Token:          "tok",
+			AllowPlainHTTP: true,
+			ComputerID:     "comp_1",
+		})
+		if err != nil {
+			t.Fatalf("NewClient: %v", err)
+		}
+		att := cl.NewAttachClient("t1", herdr.AttachOptions{
+			Cols:         80,
+			Rows:         24,
+			PollInterval: 20 * time.Millisecond,
+		}, herdr.AttachCallbacks{})
+
+		ctx, cancel := context.WithCancel(context.Background())
+		connectErr := make(chan error, 1)
+		go func() {
+			connectErr <- att.Connect(ctx)
+		}()
+
+		select {
+		case <-upgradeArrived:
+		case <-time.After(2 * time.Second):
+			cancel()
+			t.Fatal("timed out waiting for stalled WS upgrade request")
+		}
+		cancel()
+
+		select {
+		case err := <-connectErr:
+			if !errors.Is(err, context.Canceled) {
+				_ = att.Close()
+				t.Fatalf("Connect err = %v, want context.Canceled", err)
+			}
+		case <-time.After(1 * time.Second):
+			t.Fatal("Connect did not exit promptly on ctx cancel")
+		}
+
+		time.Sleep(60 * time.Millisecond)
+		mu.Lock()
+		hits := pollHits
+		mu.Unlock()
+		if hits != 0 {
+			_ = att.Close()
+			t.Fatalf("canceled Connect fell back to polling (%d /terminal/read hits)", hits)
+		}
+		if mode := att.Mode(); mode != herdr.AttachModeDisconnected {
+			_ = att.Close()
+			t.Fatalf("Mode() = %s, want disconnected", mode)
+		}
+		if err := att.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+	})
+
+	t.Run("duplicate_connect_rejected_without_leaking_session", func(t *testing.T) {
+		t.Parallel()
+		var upgrades int
+		var mu sync.Mutex
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			upgrades++
+			mu.Unlock()
+			key := r.Header.Get("Sec-WebSocket-Key")
+			h := sha1.New() //nolint:gosec // RFC 6455 test server handshake
+			_, _ = io.WriteString(h, key+"258EAFA5-E914-47DA-95CA-C5AB0DC85B11")
+			accept := base64.StdEncoding.EncodeToString(h.Sum(nil))
+			hj, ok := w.(http.Hijacker)
+			if !ok {
+				return
+			}
+			conn, rw, err := hj.Hijack()
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+			_, _ = rw.WriteString("HTTP/1.1 101 Switching Protocols\r\n" +
+				"Upgrade: websocket\r\n" +
+				"Connection: Upgrade\r\n" +
+				"Sec-WebSocket-Accept: " + accept + "\r\n\r\n")
+			_ = rw.Flush()
+			writeServerWSFrame(rw, 0x1, []byte(`{"type":"attached","cols":80,"rows":24,"observe":false}`))
+			_ = rw.Flush()
+			_, _ = io.Copy(io.Discard, rw)
+		}))
+		defer srv.Close()
+
+		cl, err := herdr.NewClient(herdr.ClientConfig{
+			BaseURL:        srv.URL,
+			Mode:           api.AuthModeCompanion,
+			Token:          "tok",
+			AllowPlainHTTP: true,
+			ComputerID:     "comp_1",
+		})
+		if err != nil {
+			t.Fatalf("NewClient: %v", err)
+		}
+		att := cl.NewAttachClient("t1", herdr.AttachOptions{Cols: 80, Rows: 24}, herdr.AttachCallbacks{})
+		if err := att.Connect(context.Background()); err != nil {
+			t.Fatalf("first Connect: %v", err)
+		}
+		defer func() { _ = att.Close() }()
+
+		if err := att.Connect(context.Background()); err == nil {
+			t.Fatal("expected second Connect on already-connected AttachClient to fail")
+		}
+		mu.Lock()
+		gotUpgrades := upgrades
+		mu.Unlock()
+		if gotUpgrades != 1 {
+			t.Fatalf("expected exactly 1 WS upgrade, got %d (duplicate Connect leaked session)", gotUpgrades)
+		}
+	})
+}
+
 func writeServerWSFrame(w io.Writer, opcode byte, payload []byte) {
 	var hdr [4]byte
 	hdr[0] = 0x80 | opcode

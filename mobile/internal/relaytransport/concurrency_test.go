@@ -1,13 +1,24 @@
 package relaytransport
 
 import (
+	"bufio"
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/sha1" //nolint:gosec // RFC 6455 test server handshake
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"math"
+	"math/big"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -1529,4 +1540,820 @@ func TestStreamBodyReaderCloseAfterContextCancelReturnsContextCause(t *testing.T
 	if _, err := reader.Read(buf[:]); !errors.Is(err, io.EOF) {
 		t.Fatalf("Read after Close without ctx cancel = %v, want io.EOF", err)
 	}
+}
+
+type blockingUploadBody struct {
+	readEntered chan struct{}
+	readExited  chan struct{}
+	closed      chan struct{}
+	enterOnce   sync.Once
+	exitOnce    sync.Once
+	closeOnce   sync.Once
+	closeCount  atomic.Int32
+}
+
+func newBlockingUploadBody() *blockingUploadBody {
+	return &blockingUploadBody{
+		readEntered: make(chan struct{}),
+		readExited:  make(chan struct{}),
+		closed:      make(chan struct{}),
+	}
+}
+
+func (b *blockingUploadBody) Read(_ []byte) (int, error) {
+	b.enterOnce.Do(func() { close(b.readEntered) })
+	defer b.exitOnce.Do(func() { close(b.readExited) })
+	<-b.closed
+	return 0, io.ErrClosedPipe
+}
+
+func (b *blockingUploadBody) Close() error {
+	b.closeCount.Add(1)
+	b.closeOnce.Do(func() { close(b.closed) })
+	return nil
+}
+
+type failingWriteWire struct {
+	Wire
+	failWrites *atomic.Bool
+}
+
+func (f *failingWriteWire) Write(ctx context.Context, message []byte) error {
+	if f.failWrites.Load() {
+		return errors.New("simulated wire write failure")
+	}
+	return f.Wire.Write(ctx, message)
+}
+
+type countCloseReadCloser struct {
+	r          io.Reader
+	closeCount atomic.Int32
+	closed     chan struct{}
+	once       sync.Once
+}
+
+func (c *countCloseReadCloser) Read(p []byte) (int, error) {
+	return c.r.Read(p)
+}
+
+func (c *countCloseReadCloser) Close() error {
+	c.closeCount.Add(1)
+	c.once.Do(func() {
+		if c.closed != nil {
+			close(c.closed)
+		}
+	})
+	return nil
+}
+
+// TestSessionBlockedUploadBodyUnblocksOnEarlyTermination verifies that a
+// blocking req.Body.Read inside sendRequestBody is always unblocked by closing
+// req.Body strictly once whenever the stream terminates early (peer FrameReset,
+// recv buffer overflow, resp.Body.Close, Session.Close, or req.Context cancel),
+// while preserving normal upload, nil/http.NoBody, and concurrent Close safety.
+func TestSessionBlockedUploadBodyUnblocksOnEarlyTermination(t *testing.T) {
+	t.Parallel()
+
+	sendServerFrame := func(srvWire *inMemoryWire, srvSend *noise.CipherState, kind FrameType, stream uint32, payload []byte) error {
+		encoded, err := EncodeFrame(kind, stream, payload)
+		if err != nil {
+			return err
+		}
+		ct, err := srvSend.Encrypt(nil, nil, encoded)
+		if err != nil {
+			return err
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		return srvWire.Write(ctx, ct)
+	}
+
+	readServerRequestStream := func(t *testing.T, srvWire *inMemoryWire, srvRecv *noise.CipherState) uint32 {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		for {
+			ct, err := srvWire.Read(ctx)
+			if err != nil {
+				t.Fatalf("server Read: %v", err)
+			}
+			plain, err := srvRecv.Decrypt(nil, nil, ct)
+			if err != nil {
+				t.Fatalf("server Decrypt: %v", err)
+			}
+			f, err := DecodeFrame(plain)
+			if err != nil {
+				t.Fatalf("server DecodeFrame: %v", err)
+			}
+			if f.Kind == FrameRequest {
+				return f.Stream
+			}
+		}
+	}
+
+	waitBlockedUploadExit := func(t *testing.T, body *blockingUploadBody) {
+		t.Helper()
+		select {
+		case <-body.readExited:
+		case <-time.After(1 * time.Second):
+			t.Fatal("blocked req.Body.Read did not unblock promptly (upload goroutine leaked)")
+		}
+		// Give any deferred close path a brief window to settle before asserting single-close.
+		time.Sleep(15 * time.Millisecond)
+		if got := body.closeCount.Load(); got != 1 {
+			t.Fatalf("req.Body.Close count = %d, want 1", got)
+		}
+	}
+
+	t.Run("peer_reset", func(t *testing.T) {
+		t.Parallel()
+		sess, srvWire, srvRecv, srvSend := handshakeInMemoryPair(t)
+		body := newBlockingUploadBody()
+		req, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, "http://mobile.invalid/upload", body)
+
+		rtDone := make(chan error, 1)
+		go func() {
+			_, err := sess.RoundTrip(req)
+			rtDone <- err
+		}()
+
+		streamID := readServerRequestStream(t, srvWire, srvRecv)
+		select {
+		case <-body.readEntered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for sendRequestBody to enter body.Read")
+		}
+
+		resetPayload, _ := json.Marshal(ResetPayload{Code: "ABORTED"})
+		if err := sendServerFrame(srvWire, srvSend, FrameReset, streamID, resetPayload); err != nil {
+			t.Fatalf("send FrameReset: %v", err)
+		}
+
+		select {
+		case err := <-rtDone:
+			var resetErr *StreamResetError
+			if !errors.As(err, &resetErr) || resetErr.Code != "ABORTED" {
+				t.Fatalf("RoundTrip err = %v, want StreamResetError(ABORTED)", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("RoundTrip did not return after peer FrameReset")
+		}
+		waitBlockedUploadExit(t, body)
+	})
+
+	t.Run("recv_buffer_overflow", func(t *testing.T) {
+		t.Parallel()
+		sess, srvWire, srvRecv, srvSend := handshakeInMemoryPairWithConfig(t, func(cfg *DialConfig) {
+			cfg.MaxStreamRecvBuffer = 64
+		})
+		body := newBlockingUploadBody()
+		req, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, "http://mobile.invalid/upload-overflow", body)
+
+		type rtRes struct {
+			resp *http.Response
+			err  error
+		}
+		rtDone := make(chan rtRes, 1)
+		go func() {
+			resp, err := sess.RoundTrip(req)
+			rtDone <- rtRes{resp, err}
+		}()
+
+		streamID := readServerRequestStream(t, srvWire, srvRecv)
+		select {
+		case <-body.readEntered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for sendRequestBody to enter body.Read")
+		}
+
+		respHead, _ := json.Marshal(ResponseHead{Status: http.StatusOK})
+		if err := sendServerFrame(srvWire, srvSend, FrameResponse, streamID, respHead); err != nil {
+			t.Fatalf("send FrameResponse: %v", err)
+		}
+		res := <-rtDone
+		if res.err != nil {
+			t.Fatalf("RoundTrip: %v", res.err)
+		}
+		defer func() { _ = res.resp.Body.Close() }()
+
+		// Exceed MaxStreamRecvBuffer (64 bytes) while req.Body.Read is blocked.
+		if err := sendServerFrame(srvWire, srvSend, FrameData, streamID, bytes.Repeat([]byte("Z"), 128)); err != nil {
+			t.Fatalf("send overflowing FrameData: %v", err)
+		}
+
+		waitBlockedUploadExit(t, body)
+		if _, err := io.ReadAll(res.resp.Body); !errors.Is(err, ErrStreamRecvBufferExceeded) {
+			t.Fatalf("resp.Body.Read err = %v, want ErrStreamRecvBufferExceeded", err)
+		}
+	})
+
+	t.Run("resp_body_close", func(t *testing.T) {
+		t.Parallel()
+		sess, srvWire, srvRecv, srvSend := handshakeInMemoryPair(t)
+		body := newBlockingUploadBody()
+		req, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, "http://mobile.invalid/upload-close-resp", body)
+
+		type rtRes struct {
+			resp *http.Response
+			err  error
+		}
+		rtDone := make(chan rtRes, 1)
+		go func() {
+			resp, err := sess.RoundTrip(req)
+			rtDone <- rtRes{resp, err}
+		}()
+
+		streamID := readServerRequestStream(t, srvWire, srvRecv)
+		select {
+		case <-body.readEntered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for sendRequestBody to enter body.Read")
+		}
+
+		respHead, _ := json.Marshal(ResponseHead{Status: http.StatusOK})
+		if err := sendServerFrame(srvWire, srvSend, FrameResponse, streamID, respHead); err != nil {
+			t.Fatalf("send FrameResponse: %v", err)
+		}
+		res := <-rtDone
+		if res.err != nil {
+			t.Fatalf("RoundTrip: %v", res.err)
+		}
+
+		if err := res.resp.Body.Close(); err != nil {
+			t.Fatalf("resp.Body.Close: %v", err)
+		}
+		waitBlockedUploadExit(t, body)
+	})
+
+	t.Run("session_close", func(t *testing.T) {
+		t.Parallel()
+		sess, srvWire, srvRecv, _ := handshakeInMemoryPair(t)
+		body := newBlockingUploadBody()
+		req, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, "http://mobile.invalid/upload-session-close", body)
+
+		rtDone := make(chan error, 1)
+		go func() {
+			_, err := sess.RoundTrip(req)
+			rtDone <- err
+		}()
+
+		_ = readServerRequestStream(t, srvWire, srvRecv)
+		select {
+		case <-body.readEntered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for sendRequestBody to enter body.Read")
+		}
+
+		if err := sess.Close(); err != nil {
+			t.Fatalf("Session.Close: %v", err)
+		}
+		select {
+		case err := <-rtDone:
+			if err == nil {
+				t.Fatal("expected RoundTrip error after Session.Close")
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("RoundTrip did not return after Session.Close")
+		}
+		waitBlockedUploadExit(t, body)
+	})
+
+	t.Run("req_ctx_cancel_before_and_after_response", func(t *testing.T) {
+		t.Parallel()
+		// 1) Cancel while awaiting response headers.
+		sess, srvWire, srvRecv, srvSend := handshakeInMemoryPair(t)
+		reqCtx, cancel := context.WithCancel(context.Background())
+		body1 := newBlockingUploadBody()
+		req1, _ := http.NewRequestWithContext(reqCtx, http.MethodPost, "http://mobile.invalid/upload-cancel-pre", body1)
+
+		rtDone := make(chan error, 1)
+		go func() {
+			_, err := sess.RoundTrip(req1)
+			rtDone <- err
+		}()
+		_ = readServerRequestStream(t, srvWire, srvRecv)
+		select {
+		case <-body1.readEntered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for body1.Read")
+		}
+		cancel()
+		select {
+		case err := <-rtDone:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("RoundTrip err = %v, want context.Canceled", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("RoundTrip did not return on reqCtx cancel")
+		}
+		waitBlockedUploadExit(t, body1)
+
+		// 2) Cancel after response headers arrived while upload body is still blocked.
+		reqCtx2, cancel2 := context.WithCancel(context.Background())
+		body2 := newBlockingUploadBody()
+		req2, _ := http.NewRequestWithContext(reqCtx2, http.MethodPost, "http://mobile.invalid/upload-cancel-post", body2)
+		type rtRes struct {
+			resp *http.Response
+			err  error
+		}
+		rtDone2 := make(chan rtRes, 1)
+		go func() {
+			resp, err := sess.RoundTrip(req2)
+			rtDone2 <- rtRes{resp, err}
+		}()
+		streamID2 := readServerRequestStream(t, srvWire, srvRecv)
+		select {
+		case <-body2.readEntered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for body2.Read")
+		}
+		respHead, _ := json.Marshal(ResponseHead{Status: http.StatusOK})
+		if err := sendServerFrame(srvWire, srvSend, FrameResponse, streamID2, respHead); err != nil {
+			t.Fatalf("send FrameResponse: %v", err)
+		}
+		res2 := <-rtDone2
+		if res2.err != nil {
+			t.Fatalf("RoundTrip 2: %v", res2.err)
+		}
+		defer func() { _ = res2.resp.Body.Close() }()
+
+		cancel2()
+		waitBlockedUploadExit(t, body2)
+	})
+
+	t.Run("normal_upload_and_nobody_single_close", func(t *testing.T) {
+		t.Parallel()
+		hostKey, _ := GenerateKeyPair()
+		phoneKey, _ := GenerateKeyPair()
+		mux := http.NewServeMux()
+		mux.HandleFunc("POST /echo", func(w http.ResponseWriter, r *http.Request) {
+			data, err := io.ReadAll(r.Body)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+			_, _ = w.Write(data)
+		})
+		gw := &mockGatewayServer{key: hostKey, handler: mux}
+		srv := gw.start(t)
+
+		sess, err := Dial(context.Background(), DialConfig{
+			EndpointURL:       srv.URL,
+			HostPublicKey:     hostKey.Public,
+			PhoneKey:          phoneKey,
+			KeepaliveInterval: -1,
+		})
+		if err != nil {
+			t.Fatalf("Dial: %v", err)
+		}
+		defer func() { _ = sess.Close() }()
+
+		want := "streaming-upload-payload"
+		body := &countCloseReadCloser{r: strings.NewReader(want), closed: make(chan struct{})}
+		req, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, "http://mobile.invalid/echo", body)
+		resp, err := sess.RoundTrip(req)
+		if err != nil {
+			t.Fatalf("RoundTrip echo: %v", err)
+		}
+		got, err := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if err != nil || string(got) != want {
+			t.Fatalf("echo got=%q err=%v, want %q", got, err, want)
+		}
+		select {
+		case <-body.closed:
+		case <-time.After(2 * time.Second):
+			t.Fatal("normal upload req.Body was not closed")
+		}
+		if gotClose := body.closeCount.Load(); gotClose != 1 {
+			t.Fatalf("normal upload close count = %d, want 1", gotClose)
+		}
+
+		// http.NoBody and nil body must continue working cleanly.
+		for _, emptyBody := range []io.ReadCloser{nil, http.NoBody} {
+			reqEmpty, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, "http://mobile.invalid/echo", emptyBody)
+			respEmpty, err := sess.RoundTrip(reqEmpty)
+			if err != nil {
+				t.Fatalf("RoundTrip empty body: %v", err)
+			}
+			_, _ = io.ReadAll(respEmpty.Body)
+			_ = respEmpty.Body.Close()
+		}
+	})
+
+	t.Run("wire_write_failure_unblocks_upload", func(t *testing.T) {
+		t.Parallel()
+		hostKey, _ := GenerateKeyPair()
+		phoneKey, _ := GenerateKeyPair()
+		baseClientWire, srvWire := newInMemoryWirePair()
+		var failWrites atomic.Bool
+		clientWire := &failingWriteWire{Wire: baseClientWire, failWrites: &failWrites}
+
+		type srvCiphers struct {
+			recv *noise.CipherState
+			err  error
+		}
+		srvDone := make(chan srvCiphers, 1)
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			hs, err := noise.NewHandshakeState(noise.Config{
+				CipherSuite: CipherSuite,
+				Pattern:     noise.HandshakeXK,
+				Initiator:   false,
+				Prologue:    Prologue(hostKey.Public),
+				StaticKeypair: noise.DHKey{
+					Private: hostKey.Private,
+					Public:  hostKey.Public,
+				},
+			})
+			if err != nil {
+				srvDone <- srvCiphers{err: err}
+				return
+			}
+			first, err := srvWire.Read(ctx)
+			if err != nil {
+				srvDone <- srvCiphers{err: err}
+				return
+			}
+			if _, _, _, err := hs.ReadMessage(nil, first); err != nil {
+				srvDone <- srvCiphers{err: err}
+				return
+			}
+			second, _, _, err := hs.WriteMessage(nil, nil)
+			if err != nil || srvWire.Write(ctx, second) != nil {
+				srvDone <- srvCiphers{err: errors.New("write second failed")}
+				return
+			}
+			third, err := srvWire.Read(ctx)
+			if err != nil {
+				srvDone <- srvCiphers{err: err}
+				return
+			}
+			_, recvC, sendC, err := hs.ReadMessage(nil, third)
+			if err != nil {
+				srvDone <- srvCiphers{err: err}
+				return
+			}
+			welcomeBytes, _ := json.Marshal(WelcomePayload{Type: "welcome", PhoneID: "phone_write_fail"})
+			ct, err := sendC.Encrypt(nil, nil, welcomeBytes)
+			if err != nil || srvWire.Write(ctx, ct) != nil {
+				srvDone <- srvCiphers{err: errors.New("write welcome failed")}
+				return
+			}
+			srvDone <- srvCiphers{recv: recvC}
+		}()
+
+		sess, err := Dial(context.Background(), DialConfig{
+			Wire:              clientWire,
+			HostPublicKey:     hostKey.Public,
+			PhoneKey:          phoneKey,
+			KeepaliveInterval: -1,
+		})
+		if err != nil {
+			t.Fatalf("Dial: %v", err)
+		}
+		defer func() { _ = sess.Close() }()
+		srvRes := <-srvDone
+		if srvRes.err != nil {
+			t.Fatalf("server handshake: %v", srvRes.err)
+		}
+
+		body := newBlockingUploadBody()
+		req, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, "http://mobile.invalid/upload-wire-fail", body)
+
+		rtDone := make(chan error, 1)
+		go func() {
+			_, err := sess.RoundTrip(req)
+			rtDone <- err
+		}()
+		_ = readServerRequestStream(t, srvWire, srvRes.recv)
+		select {
+		case <-body.readEntered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for body.Read")
+		}
+
+		// Trigger a wire write failure inside writeLoop via Ping.
+		failWrites.Store(true)
+		_ = sess.Ping(context.Background())
+
+		select {
+		case err := <-rtDone:
+			if err == nil {
+				t.Fatal("expected RoundTrip error on wire write failure")
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("RoundTrip did not fail after wire write error")
+		}
+		waitBlockedUploadExit(t, body)
+	})
+
+	t.Run("concurrent_close_and_cancel_single_close", func(t *testing.T) {
+		t.Parallel()
+		for range 15 {
+			sess, srvWire, srvRecv, srvSend := handshakeInMemoryPair(t)
+			reqCtx, cancel := context.WithCancel(context.Background())
+			body := newBlockingUploadBody()
+			req, _ := http.NewRequestWithContext(reqCtx, http.MethodPost, "http://mobile.invalid/upload-race", body)
+
+			type rtRes struct {
+				resp *http.Response
+				err  error
+			}
+			rtDone := make(chan rtRes, 1)
+			go func() {
+				resp, err := sess.RoundTrip(req)
+				rtDone <- rtRes{resp, err}
+			}()
+			streamID := readServerRequestStream(t, srvWire, srvRecv)
+			select {
+			case <-body.readEntered:
+			case <-time.After(2 * time.Second):
+				cancel()
+				t.Fatal("timed out waiting for body.Read")
+			}
+			respHead, _ := json.Marshal(ResponseHead{Status: http.StatusOK})
+			if err := sendServerFrame(srvWire, srvSend, FrameResponse, streamID, respHead); err != nil {
+				cancel()
+				t.Fatalf("send FrameResponse: %v", err)
+			}
+			res := <-rtDone
+			if res.err != nil {
+				cancel()
+				t.Fatalf("RoundTrip: %v", res.err)
+			}
+
+			var wg sync.WaitGroup
+			wg.Add(3)
+			go func() {
+				defer wg.Done()
+				_ = res.resp.Body.Close()
+			}()
+			go func() {
+				defer wg.Done()
+				cancel()
+			}()
+			go func() {
+				defer wg.Done()
+				_ = sess.Close()
+			}()
+			wg.Wait()
+			waitBlockedUploadExit(t, body)
+		}
+	})
+}
+
+// TestTransportRoundTripClosesBodyOnEnsureConnectedError verifies that
+// Transport.RoundTrip honors http.RoundTripper's body-close contract even when
+// EnsureConnected fails before reaching Session.RoundTrip.
+func TestTransportRoundTripClosesBodyOnEnsureConnectedError(t *testing.T) {
+	t.Parallel()
+	hostKey, _ := GenerateKeyPair()
+	phoneKey, _ := GenerateKeyPair()
+	tr, err := NewTransport(TransportConfig{
+		HostPublicKey: hostKey.Public,
+		PhoneKey:      phoneKey,
+	})
+	if err != nil {
+		t.Fatalf("NewTransport: %v", err)
+	}
+	defer func() { _ = tr.Close() }()
+
+	body := &countCloseReadCloser{r: strings.NewReader("payload"), closed: make(chan struct{})}
+	req, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, "http://mobile.invalid/fail-connect", body)
+	if _, err := tr.RoundTrip(req); err == nil {
+		t.Fatal("expected Transport.RoundTrip error when no endpoints are configured")
+	}
+	if got := body.closeCount.Load(); got != 1 {
+		t.Fatalf("req.Body.Close count = %d, want 1 on EnsureConnected error", got)
+	}
+}
+
+func newTestTLSPipePair(t *testing.T) (clientTLS *tls.Conn, serverTLS *tls.Conn, clientPipe net.Conn, serverPipe net.Conn) {
+	t.Helper()
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: "relay.test"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		DNSNames:     []string{"relay.test"},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
+	if err != nil {
+		t.Fatalf("CreateCertificate: %v", err)
+	}
+	cert := tls.Certificate{Certificate: [][]byte{der}, PrivateKey: priv}
+
+	p1, p2 := net.Pipe()
+	srvTLS := tls.Server(p2, &tls.Config{
+		Certificates:           []tls.Certificate{cert},
+		MinVersion:             tls.VersionTLS13,
+		SessionTicketsDisabled: true,
+	})
+	cliTLS := tls.Client(p1, &tls.Config{
+		ServerName:         "relay.test",
+		InsecureSkipVerify: true, //nolint:gosec // self-signed test certificate over in-memory net.Pipe
+		MinVersion:         tls.VersionTLS13,
+	})
+
+	hsErr := make(chan error, 1)
+	go func() {
+		hsErr <- srvTLS.Handshake()
+	}()
+	if err := cliTLS.Handshake(); err != nil {
+		_ = p1.Close()
+		_ = p2.Close()
+		t.Fatalf("client TLS Handshake: %v", err)
+	}
+	if err := <-hsErr; err != nil {
+		_ = p1.Close()
+		_ = p2.Close()
+		t.Fatalf("server TLS Handshake: %v", err)
+	}
+	return cliTLS, srvTLS, p1, p2
+}
+
+func dialTestWSWireOverTLSConn(t *testing.T, cliTLS, srvTLS *tls.Conn) (*WSWire, *bufio.Reader) {
+	t.Helper()
+	srvBR := bufio.NewReader(srvTLS)
+	upgradeErr := make(chan error, 1)
+	go func() {
+		req, err := http.ReadRequest(srvBR)
+		if err != nil {
+			upgradeErr <- err
+			return
+		}
+		key := req.Header.Get("Sec-WebSocket-Key")
+		h := sha1.New() //nolint:gosec // RFC 6455 test server handshake
+		_, _ = io.WriteString(h, key+"258EAFA5-E914-47DA-95CA-C5AB0DC85B11")
+		accept := base64.StdEncoding.EncodeToString(h.Sum(nil))
+		_, err = io.WriteString(srvTLS,
+			"HTTP/1.1 101 Switching Protocols\r\n"+
+				"Upgrade: websocket\r\n"+
+				"Connection: Upgrade\r\n"+
+				"Sec-WebSocket-Accept: "+accept+"\r\n\r\n")
+		upgradeErr <- err
+	}()
+
+	d := websocket.Dialer{
+		NetDialTLSContext: func(_ context.Context, _, _ string) (net.Conn, error) {
+			return cliTLS, nil
+		},
+	}
+	conn, resp, err := d.DialContext(context.Background(), "wss://relay.test/v1/connect/host", nil)
+	if resp != nil && resp.Body != nil {
+		_ = resp.Body.Close()
+	}
+	if err != nil {
+		t.Fatalf("DialContext over TLS pipe: %v", err)
+	}
+	if err := <-upgradeErr; err != nil {
+		_ = conn.Close()
+		t.Fatalf("server WS upgrade: %v", err)
+	}
+	return NewWSWire(conn), srvBR
+}
+
+// TestWSWireStalledTLSPeerCloseAndDeadlineClear verifies that WSWire.Close
+// returns promptly against a stalled TLS peer (instead of blocking ~6s across
+// WriteControl + tls.Conn.closeNotify) and that WSWire.Write clears per-write
+// deadlines after success so idle TLS 1.3 KeyUpdate writes never hit stale timeouts.
+func TestWSWireStalledTLSPeerCloseAndDeadlineClear(t *testing.T) {
+	t.Parallel()
+
+	t.Run("close_stalled_tls_peer_idle", func(t *testing.T) {
+		t.Parallel()
+		cliTLS, srvTLS, p1, p2 := newTestTLSPipePair(t)
+		defer func() {
+			_ = p1.Close()
+			_ = p2.Close()
+		}()
+		wire, _ := dialTestWSWireOverTLSConn(t, cliTLS, srvTLS)
+
+		// Peer stops reading completely after WS upgrade.
+		start := time.Now()
+		wire.Close(CloseNormal, "bye")
+		elapsed := time.Since(start)
+		if elapsed > 300*time.Millisecond {
+			t.Fatalf("WSWire.Close blocked for %v on stalled TLS peer (want <300ms)", elapsed)
+		}
+	})
+
+	t.Run("close_stalled_tls_peer_with_blocked_write", func(t *testing.T) {
+		t.Parallel()
+		cliTLS, srvTLS, p1, p2 := newTestTLSPipePair(t)
+		defer func() {
+			_ = p1.Close()
+			_ = p2.Close()
+		}()
+		wire, _ := dialTestWSWireOverTLSConn(t, cliTLS, srvTLS)
+
+		writeDone := make(chan error, 1)
+		go func() {
+			writeDone <- wire.Write(context.Background(), bytes.Repeat([]byte("X"), 1024))
+		}()
+		time.Sleep(25 * time.Millisecond)
+
+		start := time.Now()
+		wire.Close(CloseHostSilent, "keepalive timeout")
+		elapsed := time.Since(start)
+		if elapsed > 300*time.Millisecond {
+			t.Fatalf("WSWire.Close with blocked Write stalled for %v (want <300ms)", elapsed)
+		}
+		select {
+		case err := <-writeDone:
+			if err == nil {
+				t.Fatal("expected blocked WSWire.Write to fail after Close")
+			}
+		case <-time.After(1 * time.Second):
+			t.Fatal("blocked WSWire.Write did not unblock after Close")
+		}
+	})
+
+	t.Run("close_healthy_tls_peer_clean_close_and_eof", func(t *testing.T) {
+		t.Parallel()
+		cliTLS, srvTLS, p1, p2 := newTestTLSPipePair(t)
+		defer func() {
+			_ = p1.Close()
+			_ = p2.Close()
+		}()
+		wire, srvBR := dialTestWSWireOverTLSConn(t, cliTLS, srvTLS)
+
+		serverResult := make(chan error, 1)
+		go func() {
+			// Read raw WebSocket close frame header + payload, then expect clean TLS EOF.
+			var hdr [2]byte
+			if _, err := io.ReadFull(srvBR, hdr[:]); err != nil {
+				serverResult <- fmt.Errorf("read close hdr: %w", err)
+				return
+			}
+			if op := hdr[0] & 0x0f; op != 0x8 {
+				serverResult <- fmt.Errorf("got opcode 0x%x, want 0x8 (close)", op)
+				return
+			}
+			n := int(hdr[1] & 0x7f)
+			rest := make([]byte, 4+n) // 4-byte client mask + payload
+			if _, err := io.ReadFull(srvBR, rest); err != nil {
+				serverResult <- fmt.Errorf("read close payload: %w", err)
+				return
+			}
+			var eofBuf [1]byte
+			_, err := srvBR.Read(eofBuf[:])
+			if !errors.Is(err, io.EOF) {
+				serverResult <- fmt.Errorf("post-close TLS read err = %v, want io.EOF", err)
+				return
+			}
+			serverResult <- nil
+		}()
+
+		wire.Close(CloseNormal, "bye")
+		select {
+		case err := <-serverResult:
+			if err != nil {
+				t.Fatalf("healthy TLS close verification failed: %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for healthy TLS peer to observe close frame and EOF")
+		}
+	})
+
+	t.Run("write_clears_deadline_for_idle_tls_control_writes", func(t *testing.T) {
+		t.Parallel()
+		cliTLS, srvTLS, p1, p2 := newTestTLSPipePair(t)
+		defer func() {
+			_ = p1.Close()
+			_ = p2.Close()
+		}()
+		wire, srvBR := dialTestWSWireOverTLSConn(t, cliTLS, srvTLS)
+		defer wire.Close(CloseNormal, "")
+
+		// Drain the peer continuously so both the WS frame and the later TLS write succeed.
+		readDone := make(chan struct{})
+		go func() {
+			defer close(readDone)
+			_, _ = io.Copy(io.Discard, srvBR)
+		}()
+
+		shortCtx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+		defer cancel()
+		if err := wire.Write(shortCtx, []byte("keepalive-ping")); err != nil {
+			t.Fatalf("wire.Write: %v", err)
+		}
+
+		// Idle past the 30ms write deadline, then perform a direct write on cliTLS
+		// (modeling a TLS 1.3 KeyUpdate reply triggered inside tls.Conn.Read).
+		time.Sleep(70 * time.Millisecond)
+		if _, err := cliTLS.Write([]byte("post-idle-tls-control-write")); err != nil {
+			t.Fatalf("post-idle TLS write failed (stale write deadline still armed): %v", err)
+		}
+		wire.Close(CloseNormal, "")
+		<-readDone
+	})
 }
