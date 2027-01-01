@@ -1,0 +1,525 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { fireEvent, render, screen } from "@testing-library/react";
+import { MemoryRouter } from "react-router";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
+import type {
+  TeamHubActorRef,
+  TeamHubMessage,
+  TeamHubRunStatus,
+  TeamHubRuntimePresentationEventRecord,
+} from "@/features/teamhub/teamhub-types";
+import { resetLanguageForTest, setLanguage } from "@/i18n/language";
+import readingFlowZhCnShard from "@/i18n/locales/lingerx/reading-flow-lingerx.zh-CN.json";
+import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
+
+import { ActivityThoughtBlock } from "../../runtime-status/activity-thought-block";
+import { RuntimeActivityEntries } from "../../runtime-status/runtime-activity-entries";
+import { RuntimeActivityPath } from "../../runtime-status/runtime-activity-path-view";
+import { TaskActivityBlock } from "../../runtime-status/task-activity-block";
+import { AgentActivityGroup } from "../activity-group/agent-activity-group";
+import type { ActivityEntry } from "../activity-group/activity-group-model";
+import { RoomExecutionDock } from "../agent-streaming-status-dock";
+import { MessageRow } from "../message-row";
+import { CollapsibleUserPrompt } from "./collapsible-user-prompt";
+import {
+  isDockNarrationDuplicatedByThread,
+  makeLiveNarrationRoomKey,
+  resetLiveNarrationSyncForTest,
+  setThreadTailNarration,
+} from "./live-narration-sync";
+import {
+  resolveMessageReadingMode,
+  shouldFoldUserPromptByText,
+} from "./reading-flow-mode";
+import { readingFlowMessages } from "./reading-flow.messages";
+
+const TENANT_ID = "tenant-pkg-c";
+const ROOM_ID = "room-pkg-c";
+
+const HUMAN = {
+  display_name: "Alex",
+  id: "actor-human-1",
+  kind: "human" as const,
+  tenant_id: TENANT_ID,
+} satisfies TeamHubActorRef;
+
+const AGENT = {
+  display_name: "Nova",
+  id: "actor-agent-1",
+  kind: "agent" as const,
+  tenant_id: TENANT_ID,
+} satisfies TeamHubActorRef;
+
+const SECOND_AGENT = {
+  display_name: "Atlas",
+  id: "actor-agent-2",
+  kind: "agent" as const,
+  tenant_id: TENANT_ID,
+} satisfies TeamHubActorRef;
+
+function makeMessage(
+  overrides: Partial<TeamHubMessage> & { id: string; raw_message: string },
+): TeamHubMessage {
+  return {
+    attachments: [],
+    author: AGENT,
+    created_at: "2026-12-20T10:00:00Z",
+    message_kind: "conversation",
+    room_id: ROOM_ID,
+    segments: [{ content: overrides.raw_message, type: "text" }],
+    tenant_id: TENANT_ID,
+    ...overrides,
+  };
+}
+
+function renderMessageRow(
+  message: TeamHubMessage,
+  options?: { directAgentPeer?: TeamHubActorRef },
+) {
+  const queryClient = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+  return render(
+    <MemoryRouter>
+      <QueryClientProvider client={queryClient}>
+        <MessageRow
+          actorDisplayNames={{
+            [AGENT.id]: AGENT.display_name,
+            [HUMAN.id]: HUMAN.display_name,
+            [SECOND_AGENT.id]: SECOND_AGENT.display_name,
+          }}
+          currentActorId={HUMAN.id}
+          directAgentPeer={options?.directAgentPeer}
+          documentMetadata={{}}
+          documentTitles={{}}
+          message={message}
+          onCardDecision={vi.fn()}
+          onOpenArtifact={vi.fn()}
+          onOpenMessageFile={vi.fn()}
+          onOpenProfile={vi.fn()}
+          tenantId={TENANT_ID}
+          workspaceAgentIds={new Set([AGENT.id, SECOND_AGENT.id])}
+        />
+      </QueryClientProvider>
+    </MemoryRouter>,
+  );
+}
+
+afterEach(() => {
+  resetLanguageForTest();
+  resetLiveNarrationSyncForTest();
+});
+
+describe("Package C: 1:1 Direct Room borderless vs Group Room bubble reading mode", () => {
+  it("resolves direct-borderless strictly for 1:1 direct assistant prose replies", () => {
+    expect(
+      resolveMessageReadingMode({
+        authorKind: "agent",
+        directAgentPeer: AGENT,
+        hasCard: false,
+        isOwn: false,
+      }),
+    ).toBe("direct-borderless");
+
+    // Multi-participant group rooms preserve distinct speaker bubbles.
+    expect(
+      resolveMessageReadingMode({
+        authorKind: "agent",
+        directAgentPeer: undefined,
+        hasCard: false,
+        isOwn: false,
+      }),
+    ).toBe("group-bubble");
+
+    // Own messages and cards keep their dedicated bubble/card containers.
+    expect(
+      resolveMessageReadingMode({
+        authorKind: "human",
+        directAgentPeer: AGENT,
+        hasCard: false,
+        isOwn: true,
+      }),
+    ).toBe("group-bubble");
+    expect(
+      resolveMessageReadingMode({
+        authorKind: "agent",
+        directAgentPeer: AGENT,
+        hasCard: true,
+        isOwn: false,
+      }),
+    ).toBe("group-bubble");
+  });
+
+  it("renders borderless AI replies in a 1:1 Direct Room and keeps speaker bubbles in a Group Room", () => {
+    const aiMessage = makeMessage({
+      author: AGENT,
+      id: "msg-ai-1",
+      raw_message: "Here is a clean structured summary for your release.",
+    });
+
+    const directRender = renderMessageRow(aiMessage, {
+      directAgentPeer: AGENT,
+    });
+    const directRow = directRender.container.querySelector(
+      "article.room-message-card",
+    );
+    const directBubble = directRender.container.querySelector(
+      ".room-message-bubble",
+    );
+    expect(directRow).toHaveAttribute("data-reading-mode", "direct-borderless");
+    expect(directBubble).toHaveAttribute("data-borderless", "true");
+    directRender.unmount();
+
+    const groupRender = renderMessageRow(aiMessage, {
+      directAgentPeer: undefined,
+    });
+    const groupRow = groupRender.container.querySelector(
+      "article.room-message-card",
+    );
+    const groupBubble = groupRender.container.querySelector(
+      ".room-message-bubble",
+    );
+    expect(groupRow).toHaveAttribute("data-reading-mode", "group-bubble");
+    expect(groupBubble).not.toHaveAttribute("data-borderless");
+  });
+});
+
+describe("Package C: Long user prompt auto-fold", () => {
+  const LONG_PROMPT = [
+    "Line 1: Please audit the entire chat reading flow across desktop and mobile.",
+    "Line 2: Remove the 142px permanent action gutter that squeezes long Markdown tables.",
+    "Line 3: Render 1:1 direct assistant prose borderless directly on var(--app-canvas).",
+    "Line 4: Keep Group Room bubbles crisp so multiple speakers stay easy to distinguish.",
+    "Line 5: Unify collapsed thinking and tool activity into a single 13px quiet row.",
+    "Line 6: Connect expanded thought, tool call, and task nodes along a 1px vertical rail.",
+    "Line 7: Dock a single actionable approval card above the composer with Enter/Esc/Space hints.",
+    "Line 8: Verify EN and zh-CN parity and keep initial bundle closure clean.",
+  ].join("\n");
+
+  it("detects long prompts exceeding 6 lines while keeping short prompts unfolded", () => {
+    expect(shouldFoldUserPromptByText("Short question?")).toBe(false);
+    expect(shouldFoldUserPromptByText(LONG_PROMPT)).toBe(true);
+  });
+
+  it("folds long user messages by default and toggles Show more / Show less in EN and zh-CN", () => {
+    const shortMsg = makeMessage({
+      author: HUMAN,
+      id: "msg-user-short",
+      raw_message: "Summarize today's commits.",
+    });
+    const shortView = renderMessageRow(shortMsg, { directAgentPeer: AGENT });
+    expect(
+      shortView.container.querySelector('[data-prompt-fold-toggle="true"]'),
+    ).toBeNull();
+    shortView.unmount();
+
+    const longMsg = makeMessage({
+      author: HUMAN,
+      id: "msg-user-long",
+      raw_message: LONG_PROMPT,
+    });
+    const { container } = renderMessageRow(longMsg, { directAgentPeer: AGENT });
+    const toggle = container.querySelector(
+      '[data-prompt-fold-toggle="true"]',
+    ) as HTMLButtonElement;
+    expect(toggle).not.toBeNull();
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    expect(toggle).toHaveTextContent("Show more");
+    expect(
+      container.querySelector(
+        '.reading-flow-prompt-viewport[data-clamped="true"]',
+      ),
+    ).not.toBeNull();
+    expect(container.querySelector(".reading-flow-prompt-fade")).not.toBeNull();
+
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
+    expect(toggle).toHaveTextContent("Show less");
+    expect(
+      container.querySelector(
+        '.reading-flow-prompt-viewport[data-clamped="false"]',
+      ),
+    ).not.toBeNull();
+    expect(container.querySelector(".reading-flow-prompt-fade")).toBeNull();
+
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    expect(toggle).toHaveTextContent("Show more");
+  });
+
+  it("renders Chinese Show more / Show less labels when zh-CN locale is active", async () => {
+    await setLanguage("zh-CN");
+    render(
+      <CollapsibleUserPrompt plainText={LONG_PROMPT}>
+        <div className="message-row-body">{LONG_PROMPT}</div>
+      </CollapsibleUserPrompt>,
+    );
+    const toggle = screen.getByRole("button", {
+      name: readingFlowZhCnShard.readingFlowLingerx.expandPromptAria,
+    });
+    expect(toggle).toHaveTextContent(
+      readingFlowZhCnShard.readingFlowLingerx.showMore,
+    );
+    fireEvent.click(toggle);
+    expect(toggle).toHaveTextContent(
+      readingFlowZhCnShard.readingFlowLingerx.showLess,
+    );
+    expect(toggle).toHaveAttribute(
+      "aria-label",
+      readingFlowZhCnShard.readingFlowLingerx.collapsePromptAria,
+    );
+  });
+});
+
+describe("Package C: Unified 1px continuous activity timeline & narration sync", () => {
+  it("renders unified collapsed quiet row, calm progress ring (no animate-pulse), and 1px expanded rail", () => {
+    const entries: ActivityEntry[] = [
+      {
+        clickable: true,
+        createdAt: "2026-12-20T10:00:01Z",
+        id: "entry-1",
+        kind: "agent_progress",
+        message: makeMessage({
+          author: AGENT,
+          id: "msg-prog-1",
+          raw_message: "Reading workspace layout",
+        }),
+        messageIndex: 0,
+        recipients: [],
+        sender: AGENT,
+        subject: "Reading workspace layout",
+      },
+      {
+        clickable: true,
+        createdAt: "2026-12-20T10:00:03Z",
+        id: "entry-2",
+        kind: "agent_progress",
+        message: makeMessage({
+          author: AGENT,
+          id: "msg-prog-2",
+          raw_message: "Inspecting styles",
+        }),
+        messageIndex: 1,
+        recipients: [],
+        sender: AGENT,
+        subject: "Inspecting styles",
+      },
+    ];
+
+    const { container } = render(
+      <AgentActivityGroup
+        actorDisplayNames={{ [AGENT.id]: AGENT.display_name }}
+        currentActorId={HUMAN.id}
+        entries={entries}
+        groupKey="grp-1"
+        onInspectEntry={vi.fn()}
+        onOpenProfile={vi.fn()}
+        roomId={ROOM_ID}
+        settled={false}
+        tenantId={TENANT_ID}
+      />,
+    );
+
+    expect(
+      container.querySelector('[data-unified-timeline="true"]'),
+    ).not.toBeNull();
+    expect(
+      container.querySelector('[data-calm-progress-ring="true"]'),
+    ).not.toBeNull();
+    expect(container.innerHTML).not.toContain("animate-pulse");
+
+    const toggle = container.querySelector(
+      '[data-activity-group-toggle="true"]',
+    ) as HTMLButtonElement;
+    fireEvent.click(toggle);
+
+    const rail = container.querySelector(
+      '[data-activity-group-timeline="true"][data-unified-rail="true"]',
+    );
+    expect(rail).not.toBeNull();
+    expect(rail).toHaveClass("reading-flow-activity-rail");
+  });
+
+  it("unifies Thought, Tool Call, and Task nodes along one continuous rail with payload cards strictly for structured output", () => {
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const runtime = createTestTeamHubRuntime();
+    const records: TeamHubRuntimePresentationEventRecord[] = [
+      {
+        created_at: "2026-12-20T10:00:00Z",
+        event: {
+          status: "thinking",
+          title: "Evaluating column width and timeline alignment.",
+          type: "status.changed",
+        },
+        event_ordinal: "1",
+        segment_id: "seg-1",
+      },
+      {
+        created_at: "2026-12-20T10:00:02Z",
+        event: {
+          activity_id: "tool-1",
+          kind: "command",
+          title: "pnpm --filter @linger/web typecheck",
+          type: "activity.started",
+        },
+        event_ordinal: "2",
+        segment_id: "seg-1",
+      },
+      {
+        created_at: "2026-12-20T10:00:04Z",
+        event: {
+          activity_id: "tool-1",
+          outcome: "succeeded",
+          type: "activity.finished",
+        },
+        event_ordinal: "3",
+        segment_id: "seg-1",
+      },
+    ];
+
+    const { container } = render(
+      <TeamHubRuntimeProvider runtime={runtime}>
+        <QueryClientProvider client={queryClient}>
+          <div>
+            <RuntimeActivityPath embedded lifecycle="ended" records={records} />
+            <ol
+              className="reading-flow-timeline-list"
+              data-unified-activity-rail="true"
+            >
+              <ActivityThoughtBlock text="Checking typography contrast" />
+              <TaskActivityBlock
+                command={{ name: "Run web verification", operation: "create" }}
+              />
+            </ol>
+            <RuntimeActivityEntries
+              entries={[
+                {
+                  block: {
+                    content: "- old line\n+ new line",
+                    format: "code",
+                  },
+                  type: "content",
+                },
+              ]}
+              kind="file_change"
+              title="Patch stylesheet"
+              tool="edit"
+            />
+          </div>
+        </QueryClientProvider>
+      </TeamHubRuntimeProvider>,
+    );
+
+    expect(
+      container.querySelector('[data-unified-activity-rail="true"]'),
+    ).not.toBeNull();
+    expect(
+      container.querySelectorAll('[data-timeline-node="thought"]').length,
+    ).toBeGreaterThanOrEqual(2);
+    expect(
+      container.querySelectorAll('[data-timeline-node="tool"]').length,
+    ).toBeGreaterThanOrEqual(1);
+    const taskNode = container.querySelector('[data-timeline-node="task"]');
+    expect(taskNode).not.toBeNull();
+    // Simple task row without subtitle must stay borderless (no outer card).
+    expect(
+      taskNode!.querySelector('[data-timeline-payload-card="true"]'),
+    ).toBeNull();
+    // Structured diff payload uses lightweight 10px payload card.
+    expect(
+      container.querySelector('[data-timeline-payload-card="true"]'),
+    ).not.toBeNull();
+    expect(container.innerHTML).not.toContain("animate-pulse");
+  });
+
+  it("deduplicates live streaming status text in RoomExecutionDock when thread tail already narrates it", () => {
+    expect(
+      isDockNarrationDuplicatedByThread("Nova · Thinking", "Thinking"),
+    ).toBe(true);
+    expect(
+      isDockNarrationDuplicatedByThread("Running tests", "Inspecting diff"),
+    ).toBe(false);
+
+    const runtime = createTestTeamHubRuntime();
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const activeRun: TeamHubRunStatus = {
+      agent: AGENT,
+      created_at: "2026-12-20T10:00:00Z",
+      id: "rs-live-1",
+      replied: false,
+      revision: 1,
+      room_id: ROOM_ID,
+      run_id: "run-live-1",
+      status: "active",
+      updated_at: "2026-12-20T10:00:01Z",
+    };
+    const thinkingEvents: TeamHubRuntimePresentationEventRecord[] = [
+      {
+        created_at: "2026-12-20T10:00:00Z",
+        event: {
+          status: "thinking",
+          type: "status.changed",
+        },
+        event_ordinal: "1",
+        segment_id: "seg-live-1",
+      },
+    ];
+
+    const key = makeLiveNarrationRoomKey(TENANT_ID, ROOM_ID);
+    setThreadTailNarration(key, "Thinking");
+
+    const { container } = render(
+      <TeamHubRuntimeProvider runtime={runtime}>
+        <QueryClientProvider client={queryClient}>
+          <RoomExecutionDock
+            liveRunControls={{
+              client: runtime.client,
+              onSendSteer: vi.fn(),
+              roomId: ROOM_ID,
+              roomKind: "direct",
+              tenantId: TENANT_ID,
+            }}
+            runStatuses={[activeRun]}
+            runtimePresentationEventsByRunStatusId={{
+              [activeRun.id]: thinkingEvents,
+            }}
+          />
+        </QueryClientProvider>
+      </TeamHubRuntimeProvider>,
+    );
+
+    expect(
+      container.querySelector('[data-narration-deduplicated="true"]'),
+    ).not.toBeNull();
+    expect(screen.getByTestId("dock-compact-agent-label")).toHaveTextContent(
+      AGENT.display_name,
+    );
+  });
+});
+
+describe("Package C: EN + zh-CN i18n shard parity", () => {
+  it("provides non-empty zh-CN translations for every readingFlowMessages key", () => {
+    const zhNamespace = readingFlowZhCnShard.readingFlowLingerx as Record<
+      string,
+      unknown
+    >;
+    for (const [key, entry] of Object.entries(readingFlowMessages)) {
+      expect(
+        zhNamespace[key],
+        `Missing zh-CN translation for ${key}`,
+      ).toBeDefined();
+      if (typeof entry.source === "string") {
+        expect(typeof zhNamespace[key]).toBe("string");
+        expect((zhNamespace[key] as string).trim().length).toBeGreaterThan(0);
+      } else {
+        expect(typeof zhNamespace[key]).toBe("object");
+      }
+    }
+  });
+});

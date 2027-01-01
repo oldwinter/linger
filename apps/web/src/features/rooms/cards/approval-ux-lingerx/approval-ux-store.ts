@@ -37,6 +37,7 @@ export interface RegisteredApprovalCard {
   readonly denyReasonComposing: boolean;
   readonly draftEditing: boolean;
   readonly actions: readonly ApprovalShortcutAction[];
+  readonly triggerExpand?: () => void;
 }
 
 export interface RoomComposerApprovalState {
@@ -226,6 +227,10 @@ export function getActiveApprovalCard(
   scopeKey: string,
 ): RegisteredApprovalCard | null {
   return activeTargetCardByScope.get(scopeKey) ?? null;
+}
+
+export function getPendingApprovalCardCount(scopeKey: string): number {
+  return pendingCardsByScope.get(scopeKey)?.size ?? 0;
 }
 
 export function setRoomComposerApprovalState(

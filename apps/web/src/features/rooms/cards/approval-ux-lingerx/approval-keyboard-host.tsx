@@ -141,6 +141,9 @@ function isFocusAllowedForApprovalShortcut(
   if (card.element && card.element.contains(activeEl)) {
     return true;
   }
+  if (activeEl.closest('[data-docked-approval-card="true"]') !== null) {
+    return true;
+  }
   return false;
 }
 

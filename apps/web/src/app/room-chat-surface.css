@@ -3325,8 +3325,8 @@ button.question-choice:focus-visible {
 }
 
 .room-message-card {
-  /* Four 32px targets, three 2px gaps, 4px padding and a 4px bubble gap. */
-  --message-actions-room: 142px;
+  /* Actions sit below the message rather than reserving a 142px side gutter. */
+  --message-actions-room: 0px;
   position: relative;
   display: grid;
   grid-template-columns: var(--chat-avatar-size) minmax(0, 1fr);
@@ -3551,7 +3551,7 @@ button.question-choice:focus-visible {
   flex-direction: column;
   align-items: flex-start;
   gap: 2px;
-  max-width: calc(var(--message-actions-room) - 4px);
+  max-width: 100%;
   margin: 0 0 0 4px;
   transform: translateY(-50%);
   pointer-events: none;

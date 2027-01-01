@@ -44,7 +44,7 @@ export {
   type ApprovalUxRoomScope,
 };
 
-const APPROVAL_CARD_KINDS = new Set<DecisionMessageCard["kind"]>([
+export const APPROVAL_CARD_KINDS = new Set<DecisionMessageCard["kind"]>([
   "agent_change",
   "cli_action_confirmation",
   "connector_write",
@@ -53,10 +53,11 @@ const APPROVAL_CARD_KINDS = new Set<DecisionMessageCard["kind"]>([
   "runtime_permission",
 ]);
 
-function isPendingDecidableApprovalCard(
+export function isPendingDecidableApprovalCard(
   card: DecisionMessageCard,
   currentActorId?: string,
   roomMemberDecisionAllowed?: boolean,
+  now: number = Date.now(),
 ): boolean {
   if (!APPROVAL_CARD_KINDS.has(card.kind)) return false;
   if (card.status !== "pending") return false;
@@ -76,7 +77,7 @@ function isPendingDecidableApprovalCard(
   if (!authorized) return false;
   if (card.expires_at) {
     const parsed = Date.parse(card.expires_at);
-    if (Number.isFinite(parsed) && parsed <= Date.now()) {
+    if (Number.isFinite(parsed) && parsed <= now) {
       return false;
     }
   }
@@ -134,6 +135,7 @@ function useApprovalCardRegistration({
   requiresExpandBeforeApprove,
   scopeKey,
   secondConfirmOpen,
+  triggerExpand,
 }: {
   readonly actionsRef: RefObject<readonly ApprovalShortcutAction[]>;
   readonly actionsSignature: string;
@@ -147,6 +149,7 @@ function useApprovalCardRegistration({
   readonly requiresExpandBeforeApprove: boolean;
   readonly scopeKey: string;
   readonly secondConfirmOpen: boolean;
+  readonly triggerExpand?: () => void;
 }) {
   // Dedicated lifecycle effect: remove card ONLY on unmount, scope change, or !guardEnabled.
   useEffect(() => {
@@ -184,6 +187,7 @@ function useApprovalCardRegistration({
       requiresExpandBeforeApprove,
       scopeKey,
       secondConfirmOpen,
+      triggerExpand,
       version: cardVersion,
     });
   }, [
@@ -199,6 +203,7 @@ function useApprovalCardRegistration({
     requiresExpandBeforeApprove,
     scopeKey,
     secondConfirmOpen,
+    triggerExpand,
   ]);
 }
 
@@ -434,6 +439,7 @@ export function ApprovalUxCardProvider({
     requiresExpandBeforeApprove,
     scopeKey,
     secondConfirmOpen,
+    triggerExpand,
   });
 
   const isKeyboardTarget =

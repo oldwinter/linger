@@ -1,3 +1,9 @@
+import "../reading-flow-lingerx/reading-flow-lingerx.css";
+import { CalmProgressRing } from "../reading-flow-lingerx/calm-progress-ring";
+import {
+  makeLiveNarrationRoomKey,
+  setThreadTailNarration,
+} from "../reading-flow-lingerx/live-narration-sync";
 import {
   AiBrain02Icon,
   ArrowRight01Icon,
@@ -62,6 +68,7 @@ interface AgentActivityGroupProps extends AgentActivityGroupCallbacks {
   readonly groupKey: string;
   readonly roomId?: string;
   readonly settled?: boolean;
+  readonly tenantId?: string;
 }
 
 function entryMessageId(entry: ActivityEntry): string | undefined {
@@ -100,6 +107,7 @@ export const AgentActivityGroup = memo(function AgentActivityGroup({
   onOpenProfile,
   roomId,
   settled,
+  tenantId,
 }: AgentActivityGroupProps) {
   const translation = useTranslation();
   const { t } = translation;
@@ -156,6 +164,19 @@ export const AgentActivityGroup = memo(function AgentActivityGroup({
     ? t(m.groupAriaLabel, { count: countLabel, preview: displaySummary })
     : countLabel;
 
+  const isLiveGroup = settled === false;
+  const narrationRoomKey = useMemo(
+    () => makeLiveNarrationRoomKey(tenantId, roomId),
+    [roomId, tenantId],
+  );
+  useEffect(() => {
+    if (!narrationRoomKey || !isLiveGroup || !displaySummary) return;
+    setThreadTailNarration(narrationRoomKey, displaySummary);
+    return () => {
+      setThreadTailNarration(narrationRoomKey, null);
+    };
+  }, [displaySummary, isLiveGroup, narrationRoomKey]);
+
   const handleToggle = () => {
     if (expanded) {
       setUserExpanded(false);
@@ -176,20 +197,30 @@ export const AgentActivityGroup = memo(function AgentActivityGroup({
       data-activity-group-count={entries.length}
       data-activity-group-expanded={expanded ? "true" : "false"}
       data-activity-group-key={groupKey}
+      data-unified-timeline="true"
     >
       <button
         aria-controls={timelineId}
         aria-expanded={expanded}
         aria-label={headerAriaLabel}
-        className="group/activity-header flex min-h-7 w-full min-w-0 cursor-pointer items-center gap-2 rounded-md px-1.5 py-1 text-left text-[13.5px] leading-5 transition-colors hover:bg-app-activity-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-app-focus"
+        className="group/activity-header flex min-h-7 w-full min-w-0 cursor-pointer items-center gap-2 rounded-md py-1 pr-1.5 pl-1 text-left text-[13px] leading-5 text-app-muted transition-colors hover:bg-app-activity-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-app-focus"
         data-activity-group-toggle="true"
         onClick={handleToggle}
         type="button"
       >
+        {isLiveGroup ? (
+          <span
+            aria-hidden="true"
+            className="flex size-4 shrink-0 items-center justify-center text-app-muted"
+            data-timeline-node-icon="true"
+          >
+            <CalmProgressRing size={14} />
+          </span>
+        ) : null}
         <ActivityIconStack marks={headerMarks} />
         <span
           aria-hidden="true"
-          className="shrink-0 whitespace-nowrap font-medium text-foreground tabular-nums"
+          className="shrink-0 whitespace-nowrap font-medium text-app-ink tabular-nums"
           data-activity-group-count-label="true"
         >
           {countLabel}
@@ -198,13 +229,13 @@ export const AgentActivityGroup = memo(function AgentActivityGroup({
           <>
             <span
               aria-hidden="true"
-              className="shrink-0 select-none text-app-activity-muted/70"
+              className="shrink-0 select-none text-app-muted/70"
             >
               ·
             </span>
             <span
               aria-hidden="true"
-              className="min-w-0 flex-1 truncate text-app-activity-muted opacity-100 starting:opacity-0 transition-opacity duration-200 motion-reduce:transition-none"
+              className="min-w-0 flex-1 truncate text-app-muted opacity-100 starting:opacity-0 transition-opacity duration-200 motion-reduce:transition-none"
               data-activity-group-preview="true"
               data-activity-group-summary-source={
                 aiSummary.text ? "ai" : "fallback"
@@ -225,8 +256,8 @@ export const AgentActivityGroup = memo(function AgentActivityGroup({
           className={cn(
             "flex size-4 shrink-0 items-center justify-center text-app-activity-chevron transition-[opacity,transform] duration-150 motion-reduce:transition-none",
             expanded
-              ? "rotate-90 opacity-85"
-              : "opacity-0 group-hover/activity-header:opacity-100 group-focus-visible/activity-header:opacity-100",
+              ? "rotate-90 opacity-90"
+              : "opacity-60 group-hover/activity-header:opacity-100 group-focus-visible/activity-header:opacity-100",
           )}
         >
           <Icon icon={ArrowRight01Icon} size={13} />
@@ -236,8 +267,9 @@ export const AgentActivityGroup = memo(function AgentActivityGroup({
       {expanded ? (
         <div
           aria-label={t(m.timelineAriaLabel)}
-          className="ml-3 mt-1 flex min-w-0 flex-col gap-0.5 border-l border-app-activity-hairline pl-3"
+          className="reading-flow-activity-rail mt-1 flex min-w-0 flex-col gap-0.5"
           data-activity-group-timeline="true"
+          data-unified-rail="true"
           id={timelineId}
           role="list"
         >
@@ -481,7 +513,7 @@ function AgentActivityRow({
       {entry.clickable ? (
         <button
           aria-label={accessibleLabel}
-          className="group/activity-row flex min-h-7 w-full min-w-0 cursor-pointer items-center gap-2 rounded-md px-1.5 py-0.5 text-left text-[13.5px] leading-5 transition-colors hover:bg-app-activity-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-app-focus"
+          className="group/activity-row flex min-h-7 w-full min-w-0 cursor-pointer items-center gap-2 rounded-md px-1.5 py-0.5 text-left text-[13px] leading-5 transition-colors hover:bg-app-activity-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-app-focus"
           data-activity-row-interactive="true"
           onClick={handleActivate}
           type="button"
@@ -490,7 +522,7 @@ function AgentActivityRow({
         </button>
       ) : (
         <div
-          className="flex min-h-7 w-full min-w-0 cursor-default items-center gap-2 rounded-md px-1.5 py-0.5 text-[13.5px] leading-5"
+          className="flex min-h-7 w-full min-w-0 cursor-default items-center gap-2 rounded-md px-1.5 py-0.5 text-[13px] leading-5"
           data-activity-row-interactive="false"
         >
           {rowContent}

@@ -1,0 +1,567 @@
+/* ==========================================================================
+   LingerX Package C: Editorial 1:1 Reading Flow, Unified 1px Activity
+   Timeline, Long Prompt Auto-Fold, and Docked Keyboard-First Approval Card.
+   Consumes semantic tokens only so Package A theme updates flow through.
+   ========================================================================== */
+
+/* 1. Reclaim full message width after removing the 142px right dead zone. */
+.room-message-card[data-current-actor="false"] > .room-message-content {
+  max-width: calc(100% - 44px);
+}
+
+.room-message-card[data-current-actor="true"] > .room-message-content {
+  max-width: min(85%, calc(100% - 44px));
+}
+
+/* 2. 1:1 Direct Room borderless AI responses directly on var(--app-canvas)
+      across a 720px prose column (tables & code breathe up to 768px). */
+.room-message-card[data-reading-mode="direct-borderless"] {
+  display: block;
+  padding: 10px 0;
+}
+
+.room-message-card[data-reading-mode="direct-borderless"][data-group-start="true"]
+  > .room-message-avatar {
+  position: absolute;
+  top: 10px;
+  left: 0;
+  width: 24px;
+  height: 24px;
+  padding-top: 0;
+}
+
+.room-message-card[data-reading-mode="direct-borderless"][data-group-start="true"]
+  > .room-message-avatar
+  :is(button, [role="img"], img, svg) {
+  width: 24px;
+  height: 24px;
+}
+
+.room-message-card[data-reading-mode="direct-borderless"][data-group-start="false"]
+  > .room-message-avatar {
+  display: none;
+}
+
+.room-message-card[data-reading-mode="direct-borderless"]
+  > .room-message-content {
+  width: 100%;
+  max-width: 100%;
+  padding-inline: 0;
+}
+
+.room-message-card[data-reading-mode="direct-borderless"][data-group-start="true"]
+  .room-message-header {
+  min-height: 24px;
+  margin-bottom: 8px;
+  padding-left: 32px;
+}
+
+.room-message-card[data-reading-mode="direct-borderless"]
+  .room-message-body-line,
+.room-message-card[data-reading-mode="direct-borderless"]
+  .room-message-body-main {
+  width: 100%;
+  max-width: 100%;
+}
+
+.room-message-card[data-reading-mode="direct-borderless"]
+  .room-message-bubble[data-borderless="true"] {
+  --room-bubble-background: transparent;
+  width: 100%;
+  max-width: 100%;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  padding: 0;
+}
+
+.room-message-card[data-reading-mode="direct-borderless"]
+  .room-message-bubble[data-borderless="true"]:has(> .message-row-meta) {
+  margin-bottom: 0;
+}
+
+.room-message-card[data-reading-mode="direct-borderless"]
+  .room-message-bubble[data-borderless="true"]
+  .message-row-body
+  > .message-markdown {
+  max-width: 100%;
+}
+
+.room-message-card[data-reading-mode="direct-borderless"]
+  .room-message-bubble[data-borderless="true"]
+  .message-markdown
+  > :not(pre):not(table):not(figure):not(.agent-status-card):not(
+    .tiptap-table-scroll-wrapper
+  ):not(.message-code-block) {
+  max-width: min(100%, 720px);
+}
+
+.room-message-card[data-reading-mode="direct-borderless"]
+  .room-message-bubble[data-borderless="true"]
+  .message-markdown
+  > :is(pre, table, figure, .tiptap-table-scroll-wrapper, .message-code-block) {
+  width: 100%;
+  max-width: min(100%, var(--room-readable-width, 768px));
+}
+
+.room-message-card[data-reading-mode="direct-borderless"]
+  .room-message-bubble[data-borderless="true"]
+  .message-markdown
+  :is(.message-code-block, :not(pre) > code) {
+  background: var(--app-surface-soft);
+}
+
+.room-message-card[data-reading-mode="direct-borderless"]
+  .room-message-bubble[data-borderless="true"][data-has-reactions="true"] {
+  padding-bottom: 0;
+}
+
+.room-message-card[data-reading-mode="direct-borderless"]
+  .room-message-bubble[data-borderless="true"]
+  + .message-reactions {
+  margin-top: 6px;
+  padding-left: 0;
+}
+
+/* 3. Group Room bubbles keep distinct subtle agent surfaces while reclaiming
+      more comfortable reading width without the 142px right dead zone. */
+.room-message-card[data-reading-mode="group-bubble"][data-author-kind="agent"]
+  .room-message-bubble {
+  --room-bubble-background: var(--chat-agent-bubble-bg, var(--chat-bubble-bg));
+}
+
+.room-message-card[data-reading-mode="group-bubble"]
+  .room-message-bubble
+  .message-row-body
+  > :not(pre):not(table):not(figure):not(.agent-status-card):not(
+    .tiptap-table-scroll-wrapper
+  ):not(.message-code-block) {
+  max-width: min(100%, 640px);
+}
+
+/* 4. Relocated message actions:
+      - Borderless 1:1 AI responses: quiet static footer bar below prose
+      - Bubbled messages (own & Group Room): crisp hover/focus micro-capsule
+        underneath the bubble (right-aligned under own messages)
+      - Non-bubbled cards/files: clean inline footer row beneath the card */
+.room-message-card[data-reading-mode="direct-borderless"]
+  .room-message-bubble[data-borderless="true"]
+  > .message-row-meta {
+  position: static;
+  top: auto;
+  right: auto;
+  left: auto;
+  z-index: 10;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  margin: 6px 0 0;
+  transform: none;
+  pointer-events: auto;
+}
+
+.room-message-card[data-reading-mode="direct-borderless"]
+  .room-message-bubble[data-borderless="true"]
+  > .message-row-meta
+  > .message-row-actions {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  box-shadow: none;
+}
+
+/* Group Room agent/other bubbles float their hover micro-capsule in the
+   header lane above the top-right rim so it never obscures the next speaker. */
+.room-message-card:not(
+    [data-reading-mode="direct-borderless"]
+  )[data-current-actor="false"]
+  .room-message-bubble
+  > .message-row-meta {
+  position: absolute;
+  top: -16px;
+  right: 6px;
+  left: auto;
+  z-index: 20;
+  display: inline-flex;
+  flex-direction: row-reverse;
+  align-items: center;
+  gap: 6px;
+  max-width: calc(100vw - 56px);
+  margin: 0;
+  transform: none;
+}
+
+.room-message-card:not(
+    [data-reading-mode="direct-borderless"]
+  )[data-current-actor="false"][data-group-start="true"]
+  .room-message-bubble
+  > .message-row-meta {
+  top: -32px;
+  right: 0;
+}
+
+/* Own messages right-align their hover micro-capsule neatly beneath the bubble. */
+.room-message-card[data-current-actor="true"]
+  .room-message-bubble
+  > .message-row-meta {
+  position: absolute;
+  top: calc(100% + 4px);
+  right: 0;
+  left: auto;
+  z-index: 20;
+  display: inline-flex;
+  flex-direction: row-reverse;
+  align-items: center;
+  gap: 6px;
+  max-width: calc(100vw - 56px);
+  margin: 0;
+  transform: none;
+}
+
+.room-message-card:not([data-reading-mode="direct-borderless"])
+  .room-message-bubble
+  > .message-row-meta
+  > .message-row-actions {
+  border: 1px solid var(--app-border);
+  border-radius: 10px;
+  background: var(--app-surface);
+  box-shadow: var(--town-shadow-sm);
+  padding: 2px;
+}
+
+.room-message-card .room-message-body-line:has(> .message-row-meta) {
+  flex-direction: column;
+  align-items: flex-start;
+  width: 100%;
+}
+
+.room-message-card[data-current-actor="true"]
+  .room-message-body-line:has(> .message-row-meta) {
+  align-items: flex-end;
+}
+
+.room-message-card .room-message-body-line > .message-row-meta {
+  position: static;
+  top: auto;
+  right: auto;
+  left: auto;
+  flex-direction: row;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  margin: 4px 0 0;
+  transform: none;
+}
+
+.room-message-card[data-current-actor="true"]
+  .room-message-body-line
+  > .message-row-meta {
+  flex-direction: row-reverse;
+  margin: 4px 0 0;
+}
+
+.room-message-card
+  .room-message-body-line
+  > .message-row-meta
+  > .message-row-actions {
+  background: transparent;
+  padding: 0;
+}
+
+/* Smooth 120ms opacity + translateY(2px -> 0) reveal for message actions. */
+.message-row-actions {
+  transform: translateY(2px);
+  transition:
+    opacity 120ms ease,
+    transform 120ms ease;
+}
+
+.message-row:hover .message-row-actions,
+.message-row:focus-within .message-row-actions,
+.message-row-actions[data-metrics-popover-open],
+.message-row-actions[data-reaction-picker-open],
+.message-row-actions[data-pocket-note-status],
+.message-row-actions[data-text-copy-status] {
+  opacity: 1;
+  transform: translateY(0);
+  pointer-events: auto;
+}
+
+@media (pointer: coarse), (max-width: 47.999rem) {
+  .room-message-card[data-reading-mode="direct-borderless"][data-group-start="true"]
+    > .room-message-avatar {
+    top: 20px;
+  }
+
+  .room-message-card[data-reading-mode="direct-borderless"][data-group-start="true"]
+    .room-message-header {
+    margin-bottom: 4px;
+  }
+}
+
+@media (pointer: coarse) {
+  .room-message-card[data-reading-mode="direct-borderless"]
+    .room-message-bubble[data-borderless="true"]
+    > .message-row-meta
+    > .message-row-actions {
+    opacity: 0.78;
+    transform: none;
+    pointer-events: auto;
+  }
+
+  .room-message-card:not([data-reading-mode="direct-borderless"])
+    .room-message-bubble:has(> .message-row-meta) {
+    margin-bottom: 36px;
+  }
+
+  .room-message-card:not([data-reading-mode="direct-borderless"])
+    .room-message-bubble
+    > .message-row-meta
+    > .message-row-actions {
+    border: 0;
+    background: transparent;
+    box-shadow: none;
+    padding: 0;
+    opacity: 0.78;
+    transform: none;
+    pointer-events: auto;
+  }
+}
+
+/* 5. Long user prompt auto-fold (Perplexity-inspired fade & toggle). */
+.reading-flow-prompt-viewport {
+  position: relative;
+}
+
+.reading-flow-prompt-viewport[data-clamped="true"] {
+  overflow: hidden;
+}
+
+.reading-flow-prompt-fade {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  height: 44px;
+  pointer-events: none;
+  background: linear-gradient(
+    to bottom,
+    transparent 0%,
+    var(--room-bubble-background, var(--chat-own-bubble-bg)) 92%
+  );
+}
+
+.reading-flow-prompt-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-top: 4px;
+  margin-left: -4px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  padding: 2px 6px;
+  color: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 18px;
+  opacity: 0.8;
+  cursor: pointer;
+  transition: opacity 120ms ease;
+}
+
+.reading-flow-prompt-toggle:hover {
+  opacity: 1;
+}
+
+.reading-flow-prompt-toggle:focus-visible {
+  opacity: 1;
+  outline: 2px solid var(--app-focus);
+  outline-offset: 1px;
+}
+
+.reading-flow-prompt-toggle-chevron {
+  transition: transform 150ms ease;
+}
+
+/* 6. Unified 1px continuous activity timeline rail (0px misalignment).
+      Every leading node icon occupies a 16px box starting at x=0 (center 8px).
+      The continuous 1px rail sits at left: 7.5px (spanning 7.5px..8.5px). */
+.reading-flow-activity-rail {
+  margin-left: 11.5px;
+  border-left: 1px solid var(--app-border);
+  padding-left: 14px;
+}
+
+.reading-flow-timeline-list > li[data-timeline-node] {
+  position: relative;
+}
+
+.reading-flow-timeline-list > li[data-timeline-node]:not(:last-child)::before {
+  position: absolute;
+  top: 24px;
+  bottom: -10px;
+  left: 7.5px;
+  width: 1px;
+  background: var(--app-border);
+  content: "";
+  pointer-events: none;
+}
+
+.reading-flow-timeline-subrail {
+  margin-left: 7.5px;
+  border-left: 1px solid var(--app-border);
+  padding-left: 16px;
+}
+
+@keyframes reading-flow-calm-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.reading-flow-calm-ring {
+  animation: reading-flow-calm-spin 1.2s linear infinite;
+}
+
+/* 7. Docked keyboard-first approval card above the composer slot. */
+.docked-approval-slot {
+  margin-bottom: 8px;
+}
+
+.docked-approval-card {
+  border: 1px solid var(--app-border);
+  border-radius: 14px;
+  background: var(--app-surface);
+  box-shadow: var(--town-shadow-md);
+  transition:
+    border-color 140ms ease,
+    box-shadow 140ms ease;
+}
+
+.docked-approval-btn-primary {
+  display: inline-flex;
+  height: 32px;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid transparent;
+  border-radius: 9px;
+  background: var(--app-action);
+  color: var(--app-action-foreground);
+  padding: 0 13px;
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 1;
+  cursor: pointer;
+  transition:
+    opacity 120ms ease,
+    filter 120ms ease;
+}
+
+.docked-approval-btn-primary:hover:not(:disabled) {
+  filter: brightness(0.94);
+}
+
+.docked-approval-btn-primary:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.docked-approval-btn-primary:focus-visible {
+  outline: 2px solid var(--app-focus);
+  outline-offset: 2px;
+}
+
+.docked-approval-btn-secondary {
+  display: inline-flex;
+  height: 32px;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid var(--app-border);
+  border-radius: 9px;
+  background: var(--app-surface-soft);
+  color: var(--app-ink);
+  padding: 0 12px;
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 1;
+  cursor: pointer;
+  transition:
+    background-color 120ms ease,
+    border-color 120ms ease;
+}
+
+.docked-approval-btn-secondary:hover:not(:disabled) {
+  background: var(--app-hover);
+}
+
+.docked-approval-btn-secondary:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.docked-approval-btn-secondary:focus-visible {
+  outline: 2px solid var(--app-focus);
+  outline-offset: 2px;
+}
+
+.docked-approval-shortcut-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  margin-top: 6px;
+  color: var(--app-muted);
+  font-size: 11px;
+  line-height: 16px;
+}
+
+.docked-approval-kbd {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 17px;
+  padding: 0 4px;
+  border: 1px solid var(--app-border);
+  border-radius: 4px;
+  background: var(--app-surface-soft);
+  color: var(--app-ink);
+  font-family: var(--app-font-mono);
+  font-size: 10px;
+  font-weight: 500;
+  line-height: 1;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .message-row-actions,
+  .reading-flow-prompt-toggle,
+  .reading-flow-prompt-toggle-chevron,
+  .docked-approval-card,
+  .docked-approval-btn-primary,
+  .docked-approval-btn-secondary {
+    transition: none;
+    transform: none;
+  }
+
+  .reading-flow-calm-ring {
+    animation: none;
+  }
+}
+
+[data-power-saving="on"] .message-row-actions,
+[data-power-saving="on"] .reading-flow-prompt-toggle,
+[data-power-saving="on"] .reading-flow-prompt-toggle-chevron,
+[data-power-saving="on"] .docked-approval-card,
+[data-power-saving="on"] .docked-approval-btn-primary,
+[data-power-saving="on"] .docked-approval-btn-secondary {
+  transition: none;
+  transform: none;
+}
+
+[data-power-saving="on"] .reading-flow-calm-ring {
+  animation: none;
+}

@@ -11,12 +11,14 @@ import {
   lazy,
   Suspense,
   type ReactNode,
+  useCallback,
   useContext,
   useEffect,
   useId,
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
 } from "react";
 
 import { ActionMenu, type ActionMenuItem } from "@/components/ui/action-menu";
@@ -122,6 +124,12 @@ import {
   useLocalPrefillProgress,
 } from "./local-prefill-progress-lingerx/local-prefill-progress-pill";
 import { TerminalRunNoticeRows } from "./terminal-run-notice-rows";
+import {
+  getThreadTailNarration,
+  isDockNarrationDuplicatedByThread,
+  makeLiveNarrationRoomKey,
+  subscribeThreadTailNarration,
+} from "./reading-flow-lingerx/live-narration-sync";
 
 const LiveRunDetailsPanel = lazy(async () => ({
   default: (await import("./live-run-capsule")).LiveRunDetailsPanel,
@@ -2165,6 +2173,38 @@ function ForegroundExecutionSection({
       onViewActivity?.(shownActivity.runStatusId, shownEntry.agent);
     }
   };
+  const narrationRoomKey = useMemo(
+    () =>
+      makeLiveNarrationRoomKey(
+        liveRunControls?.tenantId,
+        liveRunControls?.roomId,
+      ),
+    [liveRunControls?.roomId, liveRunControls?.tenantId],
+  );
+  const subscribeNarration = useCallback(
+    (listener: () => void) =>
+      subscribeThreadTailNarration(narrationRoomKey, listener),
+    [narrationRoomKey],
+  );
+  const getNarrationSnapshot = useCallback(
+    () => getThreadTailNarration(narrationRoomKey),
+    [narrationRoomKey],
+  );
+  const threadTailNarration = useSyncExternalStore(
+    subscribeNarration,
+    getNarrationSnapshot,
+    getNarrationSnapshot,
+  );
+  const currentDockNarration = displayLineCurrent
+    ? statusLineText(displayLineCurrent.content, t)
+    : "";
+  const narrationDuplicatedByThread = Boolean(
+    !shownWaitingStale &&
+    isDockNarrationDuplicatedByThread(
+      threadTailNarration,
+      currentDockNarration,
+    ),
+  );
   const statusButtonTitle = (() => {
     if (!shownEntry || !displayLineCurrent) return undefined;
     const baseText = statusLineText(displayLineCurrent.content, t);
@@ -2226,6 +2266,9 @@ function ForegroundExecutionSection({
           shownWaitingStale &&
             "rounded-lg border border-(--app-status-warning-border)/60 bg-(--app-status-warning-surface) px-2 py-1 text-(--app-status-warning-text) @min-[540px]:py-0.5",
         )}
+        data-narration-deduplicated={
+          narrationDuplicatedByThread ? "true" : undefined
+        }
         data-testid={
           shownWaitingStale ? "room-execution-waiting-bg-stale" : undefined
         }
@@ -2234,7 +2277,7 @@ function ForegroundExecutionSection({
         <button
           aria-label={openActivityLabel}
           className={cn(
-            "flex min-h-7 flex-1 items-center gap-2 rounded-md px-1 text-left text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:hover:bg-transparent",
+            "flex min-h-7 flex-1 items-center gap-2 rounded-md px-1 text-left text-[13px] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:hover:bg-transparent",
             shownWaitingStale
               ? "min-w-[260px] text-(--app-status-warning-text) hover:brightness-95"
               : "min-w-[140px] text-app-muted hover:bg-app-hover",
@@ -2269,13 +2312,22 @@ function ForegroundExecutionSection({
               size="compact"
             />
           ) : null}
-          <StatusLineTextRoll
-            className="h-[21px] min-w-0 flex-1"
-            current={displayLineCurrent}
-            hideLeadingIcon={Boolean(shownLiveActivityRingKind)}
-            live
-            previous={line.previous}
-          />
+          {narrationDuplicatedByThread && shownEntry ? (
+            <span
+              className="min-w-0 flex-1 truncate text-[13px] leading-5 text-app-muted"
+              data-testid="dock-compact-agent-label"
+            >
+              {shownEntry.agent.display_name}
+            </span>
+          ) : (
+            <StatusLineTextRoll
+              className="h-[21px] min-w-0 flex-1"
+              current={displayLineCurrent}
+              hideLeadingIcon={Boolean(shownLiveActivityRingKind)}
+              live
+              previous={line.previous}
+            />
+          )}
         </button>
         <div
           className={cn(

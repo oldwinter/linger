@@ -26,6 +26,7 @@ const ALLOWED_CSS_FILES = [
   "features/rooms/agent-creation-progress.module.css",
   "features/rooms/chat/direct-agent-model-switch.css",
   "features/rooms/chat/message-markdown.css",
+  "features/rooms/chat/reading-flow-lingerx/reading-flow-lingerx.css",
   "features/rooms/chat/voice-mode/voice-mode.module.css",
   "features/rooms/documents/room-document-blocknote.css",
   "features/rooms/documents/room-document-mermaid-code-block.css",

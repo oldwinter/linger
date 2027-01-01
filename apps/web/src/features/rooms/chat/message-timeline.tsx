@@ -942,6 +942,7 @@ export function MessageTimeline({
                     leadingSupplemental.entries,
                     false,
                   )}
+                  tenantId={tenantId}
                 />
               ) : null;
               const activityBlock = activityGroupLayout.starts.get(index);
@@ -975,6 +976,7 @@ export function MessageTimeline({
                           activityBlock.entries,
                           isLatestTimelineBlock && roomWorking,
                         )}
+                        tenantId={tenantId}
                       />
                     ) : (
                       <AgentActivitySingleRow
@@ -1114,6 +1116,7 @@ export function MessageTimeline({
                   activityGroupLayout.trailing.entries,
                   roomWorking,
                 )}
+                tenantId={tenantId}
               />
             ) : null}
             {safePendingMessages.map((message, index) => {
