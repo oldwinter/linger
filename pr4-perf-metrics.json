@@ -1,0 +1,75 @@
+{
+  "capturedAt": "2027-01-01T12:29:46.803Z",
+  "viewport": "1440x900",
+  "canvasPanFrameTimingMs": {
+    "measuredFrames": 99,
+    "p50Ms": 16.7,
+    "p95Ms": 16.8
+  },
+  "webglContexts": {
+    "beforePopoverOpen": 0,
+    "activeBeforePopoverOpen": 0,
+    "createdWhilePopoverOpen": 1,
+    "activeWhilePopoverOpen": 1,
+    "createdAfterSecondAgentSwap": 1,
+    "activeAfterSecondAgentSwap": 1,
+    "activeAfterEscapeClose": 0,
+    "lostCleanlyAfterEscapeClose": 1,
+    "unitForcedGcLeakCheck": "0/8"
+  },
+  "storageIsolation": {
+    "tenantFigures": "{\"agent-lyra\":\"band_01\"}",
+    "legacyAvatarKeys": null
+  },
+  "handoffHash": "#tower?actor=agent-lyra&room=room-design",
+  "narrowViewport900x720": {
+    "viewportWidth": 900,
+    "viewportHeight": 720,
+    "horizontalOverflowPx": 0,
+    "popoverRight": 884,
+    "popoverBottom": 652,
+    "clipped": false,
+    "headingVisibleOnOpen": true,
+    "summaryVisibleOnOpen": true,
+    "searchVisibleOnOpen": true,
+    "filtersVisibleOnOpen": true,
+    "footerVisibleOnOpen": true,
+    "visibleGridTiles": 15,
+    "outerPickerScrollTop": 0
+  },
+  "videoDurationSec": 12.9,
+  "errors": {
+    "consoleErrors": [],
+    "pageErrors": []
+  },
+  "turntableOpenVisibility1440x900Dark": {
+    "viewportWidth": 1440,
+    "viewportHeight": 900,
+    "horizontalOverflowPx": 0,
+    "popoverRight": 1424,
+    "popoverBottom": 832,
+    "clipped": false,
+    "headingVisibleOnOpen": true,
+    "summaryVisibleOnOpen": true,
+    "searchVisibleOnOpen": true,
+    "filtersVisibleOnOpen": true,
+    "footerVisibleOnOpen": true,
+    "visibleGridTiles": 20,
+    "outerPickerScrollTop": 0
+  },
+  "turntableOpenVisibility1440x900Light": {
+    "viewportWidth": 1440,
+    "viewportHeight": 900,
+    "horizontalOverflowPx": 0,
+    "popoverRight": 1424,
+    "popoverBottom": 832,
+    "clipped": false,
+    "headingVisibleOnOpen": true,
+    "summaryVisibleOnOpen": true,
+    "searchVisibleOnOpen": true,
+    "filtersVisibleOnOpen": true,
+    "footerVisibleOnOpen": true,
+    "visibleGridTiles": 20,
+    "outerPickerScrollTop": 0
+  }
+}
