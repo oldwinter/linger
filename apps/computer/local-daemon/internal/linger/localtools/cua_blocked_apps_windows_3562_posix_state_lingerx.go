@@ -59,12 +59,32 @@ func matchPosixFuncDefHeader(argv []string, idx int) (funcName string, nextIdx i
 	return "", idx, false, false
 }
 
-// countPosixSubshellParenDelta computes the net unquoted subshell `(` minus `)`
-// balance of a raw POSIX segment, skipping quotes, `$(...)`, `<(...)`, `>(...)`,
-// and `name()` function-header parens.
-func countPosixSubshellParenDelta(rawSeg string, inCase bool) (opens int, closes int) {
+const maxPosixSubshellDepth = 64
+
+func isPosixSubshellHeadPrefixKeyword(word string) bool {
+	switch word {
+	case "!", "if", "then", "elif", "else", "while", "until", "do", "coproc", "time":
+		return true
+	default:
+		return false
+	}
+}
+
+// countPosixSubshellParenDelta computes genuine unquoted subshell `(` opens
+// and `)` closes in rawSeg. Only `(` in command-head position (segment start
+// or immediately after control-flow head keywords / `{` / `(`) opens a
+// subshell; parens inside `case` headers/branches, array assignments
+// (`a=(...)`, `a+=(...)`), arithmetic `((...))`, extglobs, `$(...)`/`<(...)`/
+// `>(...)`, and `name()` function headers are never treated as subshells.
+// Returns overflow=true if activeSubshells+opens exceeds maxPosixSubshellDepth.
+func countPosixSubshellParenDelta(rawSeg string, inCase bool, activeSubshells int) (opens int, closes int, overflow bool) {
+	if inCase {
+		return 0, 0, false
+	}
 	inQuote := byte(0)
 	cmdSubDepth := 0
+	nonSubParenDepth := 0
+	atCmdHead := true
 	n := len(rawSeg)
 	for i := 0; i < n; i++ {
 		ch := rawSeg[i]
@@ -85,12 +105,21 @@ func countPosixSubshellParenDelta(rawSeg string, inCase bool) (opens int, closes
 			continue
 		}
 		if ch == '\\' && i+1 < n {
+			atCmdHead = false
 			i++
 			continue
 		}
 		switch ch {
+		case ' ', '\t', '\r', '\n':
+			continue
 		case '\'', '"':
+			atCmdHead = false
 			inQuote = ch
+		case '{':
+			if atCmdHead && (i+1 >= n || rawSeg[i+1] == ' ' || rawSeg[i+1] == '\t' || rawSeg[i+1] == '\r' || rawSeg[i+1] == '\n' || rawSeg[i+1] == '(' || rawSeg[i+1] == '{') {
+				continue
+			}
+			atCmdHead = false
 		case '(':
 			if i > 0 && (rawSeg[i-1] == '$' || rawSeg[i-1] == '<' || rawSeg[i-1] == '>') {
 				cmdSubDepth++
@@ -98,6 +127,7 @@ func countPosixSubshellParenDelta(rawSeg string, inCase bool) (opens int, closes
 			}
 			if i+1 < n && rawSeg[i+1] == ')' {
 				// Function header `f()` or empty `()`, not a multi-segment subshell.
+				atCmdHead = false
 				i++
 				continue
 			}
@@ -105,19 +135,55 @@ func countPosixSubshellParenDelta(rawSeg string, inCase bool) (opens int, closes
 				cmdSubDepth++
 				continue
 			}
-			opens++
+			if atCmdHead {
+				if i+1 < n && rawSeg[i+1] == '(' {
+					// Arithmetic command `(( ... ))` runs in the current shell.
+					atCmdHead = false
+					nonSubParenDepth += 2
+					i++
+					continue
+				}
+				opens++
+				if activeSubshells+opens > maxPosixSubshellDepth {
+					return opens, closes, true
+				}
+				continue
+			}
+			nonSubParenDepth++
 		case ')':
 			if cmdSubDepth > 0 {
 				cmdSubDepth--
 				continue
 			}
-			if inCase && opens == 0 {
+			if nonSubParenDepth > 0 {
+				nonSubParenDepth--
 				continue
 			}
-			closes++
+			if activeSubshells+opens > closes {
+				closes++
+			}
+		default:
+			if atCmdHead {
+				end := i
+				for end < n {
+					c := rawSeg[end]
+					if c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '(' || c == ')' || c == '\'' || c == '"' || c == '\\' {
+						break
+					}
+					end++
+				}
+				word := rawSeg[i:end]
+				if word == "case" {
+					return 0, 0, false
+				}
+				if !isPosixSubshellHeadPrefixKeyword(word) {
+					atCmdHead = false
+				}
+				i = end - 1
+			}
 		}
 	}
-	return opens, closes
+	return opens, closes, false
 }
 
 // splitPosixByIFS performs POSIX IFS word-splitting on an unquoted variable
@@ -275,6 +341,14 @@ func stripPosixCaseBranchPrefix(argv []string, quoted []bool, flags []uint8, inC
 			if tok == "esac" {
 				idx++
 				inCase = false
+			} else if tok == "(" {
+				for j := idx + 1; j < len(argv); j++ {
+					jt := strings.TrimSpace(argv[j])
+					if !isPosixRedirTokenQuoted(flags, j) && strings.HasSuffix(jt, ")") && !strings.HasSuffix(jt, "()") {
+						idx = j + 1
+						break
+					}
+				}
 			} else if strings.HasSuffix(tok, ")") && !strings.HasSuffix(tok, "()") {
 				idx++
 			} else if idx+1 < len(argv) && !isPosixRedirTokenQuoted(flags, idx+1) && strings.TrimSpace(argv[idx+1]) == ")" {

@@ -316,46 +316,147 @@ func lexNodeJSCodeTokens(code string) []nodeJSToken {
 	return toks
 }
 
-func nodeJSFindMatchingParen(toks []nodeJSToken, openIdx int) int {
-	if openIdx < 0 || openIdx >= len(toks) || toks[openIdx].kind != nodeJSTokPunct || toks[openIdx].val != "(" {
-		return -1
+func nodeJSPrecomputeDelims(toks []nodeJSToken) (parenClose []int, parenOpen []int, brackClose []int) {
+	n := len(toks)
+	parenClose = make([]int, n)
+	parenOpen = make([]int, n)
+	brackClose = make([]int, n)
+	for i := range n {
+		parenClose[i] = -1
+		parenOpen[i] = -1
+		brackClose[i] = -1
 	}
-	depth := 0
-	for i := openIdx; i < len(toks); i++ {
-		if toks[i].kind != nodeJSTokPunct {
+	var pStack, bStack []int
+	for i, tk := range toks {
+		if tk.kind != nodeJSTokPunct {
 			continue
 		}
-		if toks[i].val == "(" {
-			depth++
-		} else if toks[i].val == ")" {
-			depth--
-			if depth == 0 {
-				return i
+		switch tk.val {
+		case "(":
+			pStack = append(pStack, i)
+		case ")":
+			if len(pStack) > 0 {
+				o := pStack[len(pStack)-1]
+				pStack = pStack[:len(pStack)-1]
+				parenClose[o] = i
+				parenOpen[i] = o
+			}
+		case "[":
+			bStack = append(bStack, i)
+		case "]":
+			if len(bStack) > 0 {
+				o := bStack[len(bStack)-1]
+				bStack = bStack[:len(bStack)-1]
+				brackClose[o] = i
 			}
 		}
 	}
-	return -1
+	return parenClose, parenOpen, brackClose
 }
 
-func nodeJSFindMatchingBracket(toks []nodeJSToken, openIdx int) int {
-	if openIdx < 0 || openIdx >= len(toks) || toks[openIdx].kind != nodeJSTokPunct || toks[openIdx].val != "[" {
-		return -1
+func isNodeJSDangerousPropName(nameLow string) bool {
+	switch nameLow {
+	case "constructor", "__proto__", "prototype",
+		"getbuiltinmodule", "_linkedbinding", "dlopen", "mainmodule", "_load", "binding",
+		"execsync", "execfile", "execfilesync", "spawnsync", "createrequire",
+		"child_process", "worker_threads", "runinthiscontext", "runinnewcontext", "runincontext",
+		"eval", "function", "require":
+		return true
+	default:
+		return false
 	}
-	depth := 0
-	for i := openIdx; i < len(toks); i++ {
-		if toks[i].kind != nodeJSTokPunct {
-			continue
+}
+
+func isNodeJSPropAccessBracket(toks []nodeJSToken, brIdx int) bool {
+	if brIdx == 0 {
+		return false
+	}
+	prev := toks[brIdx-1]
+	if prev.kind == nodeJSTokPunct {
+		return prev.val == ")" || prev.val == "]" || prev.val == "?."
+	}
+	if prev.kind == nodeJSTokIdent {
+		switch prev.val {
+		case "return", "throw", "case", "in", "of", "typeof", "void", "delete",
+			"new", "yield", "await", "do", "else", "const", "let", "var", "instanceof":
+			return false
+		default:
+			return true
 		}
-		if toks[i].val == "[" {
-			depth++
-		} else if toks[i].val == "]" {
-			depth--
-			if depth == 0 {
-				return i
+	}
+	return false
+}
+
+func isNodeJSBenignFunctionRef(toks []nodeJSToken, i int) bool {
+	n := len(toks)
+	hasNext := i+1 < n
+	next := nodeJSToken{}
+	if hasNext {
+		next = toks[i+1]
+	}
+	nextIsAccessOrCall := hasNext && next.kind == nodeJSTokPunct && (next.val == "(" || next.val == "[" || next.val == "." || next.val == "?.")
+	if i > 0 && toks[i-1].kind == nodeJSTokIdent && (toks[i-1].val == "instanceof" || toks[i-1].val == "typeof") {
+		return !nextIsAccessOrCall
+	}
+	if hasNext && next.kind == nodeJSTokPunct && next.val == "." && i+2 < n && toks[i+2].kind == nodeJSTokIdent {
+		prop := toks[i+2].val
+		afterProp := i + 3
+		afterIsAccessOrCall := afterProp < n && toks[afterProp].kind == nodeJSTokPunct &&
+			(toks[afterProp].val == "(" || toks[afterProp].val == "[" || toks[afterProp].val == "." || toks[afterProp].val == "?.")
+		if (prop == "prototype" || prop == "length" || prop == "name") && !afterIsAccessOrCall {
+			return true
+		}
+	}
+	return false
+}
+
+func isNodeJSSensitiveGlobalValueEscape(toks []nodeJSToken, i int) bool {
+	n := len(toks)
+	hasNext := i+1 < n
+	next := nodeJSToken{}
+	if hasNext {
+		next = toks[i+1]
+	}
+	// Static member access (`process.env`, `globalThis?.foo`) is handled separately.
+	if hasNext && next.kind == nodeJSTokPunct && (next.val == "." || next.val == "?.") {
+		return false
+	}
+	// `typeof process` is safe.
+	if i > 0 && toks[i-1].kind == nodeJSTokIdent && toks[i-1].val == "typeof" {
+		return false
+	}
+	// Direct alias `const p = process` and object destructuring `const { env } = process`
+	// are explicitly tracked / validated below.
+	if i >= 2 && toks[i-1].kind == nodeJSTokPunct && toks[i-1].val == "=" {
+		if toks[i-2].kind == nodeJSTokIdent || (toks[i-2].kind == nodeJSTokPunct && toks[i-2].val == "}") {
+			if !hasNext || (next.kind == nodeJSTokPunct && (next.val == ";" || next.val == "," || next.val == ")")) {
+				return false
 			}
 		}
 	}
-	return -1
+	// Boolean / equality guards (`if (process)`, `process && process.version`, `process !== undefined`).
+	if hasNext && next.kind == nodeJSTokPunct && (next.val == "&" || next.val == "|" || next.val == "=" || next.val == "!" || next.val == "?") {
+		return false
+	}
+	if i > 0 && toks[i-1].kind == nodeJSTokPunct && toks[i-1].val == "(" &&
+		hasNext && next.kind == nodeJSTokPunct && next.val == ")" {
+		if i >= 2 && toks[i-2].kind == nodeJSTokIdent && (toks[i-2].val == "if" || toks[i-2].val == "while" || toks[i-2].val == "Boolean") {
+			return false
+		}
+		// Function call / IIFE argument `((p)=>...)(process)`, `fn(process)`.
+		return true
+	}
+	// Array literal `[process]`, object literal `{p: process}`, arrow/return `=> process` / `return process`, multi-arg `fn(a, process)`.
+	if i > 0 {
+		prev := toks[i-1]
+		if prev.kind == nodeJSTokPunct && (prev.val == "[" || prev.val == "," || prev.val == ":" || prev.val == "(" || prev.val == "=>") {
+			return true
+		}
+		if prev.kind == nodeJSTokIdent && prev.val == "return" {
+			return true
+		}
+	}
+	return false
 }
 
 func nodeJSFoldStaticStringTokens(toks []nodeJSToken) (string, bool) {
@@ -431,6 +532,7 @@ func analyzePosixNodeCode3562(code string) []*permission.Desktop {
 	if len(toks) == 0 {
 		return nil
 	}
+	parenClose, parenOpen, brackClose := nodeJSPrecomputeDelims(toks)
 	sensitiveObjs := map[string]string{
 		"process":    "process",
 		"global":     "global",
@@ -440,6 +542,41 @@ func analyzePosixNodeCode3562(code string) []*permission.Desktop {
 	n := len(toks)
 	for i := 0; i < n; i++ {
 		tk := toks[i]
+		// Inspect computed property brackets (`expr[key]`) on any receiver for
+		// folded dangerous keys (e.g. `(()=>{})["construc"+"tor"]`) or dynamic
+		// keys on function expressions / curried double calls.
+		if tk.kind == nodeJSTokPunct && tk.val == "[" && isNodeJSPropAccessBracket(toks, i) {
+			brClose := brackClose[i]
+			if brClose > i+1 {
+				if folded, ok := nodeJSFoldStaticStringTokens(toks[i+1 : brClose]); ok {
+					if isNodeJSDangerousPropName(asciiLowerString(folded)) {
+						return []*permission.Desktop{windowsFailClosedBlockedAppDesktop("POSIX node computed dangerous property [" + folded + "]")}
+					}
+				} else {
+					recvIdx := i - 1
+					if recvIdx > 0 && toks[recvIdx].kind == nodeJSTokPunct && toks[recvIdx].val == "?." {
+						recvIdx--
+					}
+					if recvIdx >= 0 && toks[recvIdx].kind == nodeJSTokPunct && toks[recvIdx].val == ")" {
+						if openP := parenOpen[recvIdx]; openP >= 0 {
+							for k := openP + 1; k < recvIdx; k++ {
+								if (toks[k].kind == nodeJSTokPunct && toks[k].val == "=>") ||
+									(toks[k].kind == nodeJSTokIdent && toks[k].val == "function") {
+									return []*permission.Desktop{windowsFailClosedBlockedAppDesktop("POSIX node dynamic computed property on function expression")}
+								}
+							}
+						}
+					}
+					if brClose+1 < n && toks[brClose+1].kind == nodeJSTokPunct && toks[brClose+1].val == "(" {
+						if callClose := parenClose[brClose+1]; callClose > brClose+1 && callClose+1 < n &&
+							toks[callClose+1].kind == nodeJSTokPunct && toks[callClose+1].val == "(" {
+							return []*permission.Desktop{windowsFailClosedBlockedAppDesktop("POSIX node dynamic curried computed call")}
+						}
+					}
+				}
+			}
+			continue
+		}
 		if tk.kind != nodeJSTokIdent {
 			continue
 		}
@@ -501,8 +638,12 @@ func analyzePosixNodeCode3562(code string) []*permission.Desktop {
 		}
 
 		// Case-sensitive `Function` (catches `Function(...)`, `new Function`,
-		// `const F = Function`, `\u0046unction`, while keeping lowercase `function`).
+		// `const F = Function`, `\u0046unction`, while allowing `fn instanceof Function`,
+		// `typeof Function`, and non-call `Function.prototype`/`length`/`name` checks).
 		if word == "Function" {
+			if isNodeJSBenignFunctionRef(toks, i) {
+				continue
+			}
 			return []*permission.Desktop{windowsFailClosedBlockedAppDesktop("POSIX node dynamic Function reference")}
 		}
 		// Standalone `eval` (catches `eval(...)`, `const e = eval`, `(0, eval)(...)`, `ev\u0061l`).
@@ -519,7 +660,7 @@ func analyzePosixNodeCode3562(code string) []*permission.Desktop {
 		// dynamic modules, dangerous modules, and unsafe computed access.
 		if word == "require" {
 			if hasNext && next.kind == nodeJSTokPunct && next.val == "(" {
-				closeIdx := nodeJSFindMatchingParen(toks, i+1)
+				closeIdx := parenClose[i+1]
 				if closeIdx <= i+1 {
 					return []*permission.Desktop{windowsFailClosedBlockedAppDesktop("unbalanced POSIX node require() call")}
 				}
@@ -531,7 +672,7 @@ func analyzePosixNodeCode3562(code string) []*permission.Desktop {
 					return []*permission.Desktop{windowsFailClosedBlockedAppDesktop("POSIX node dangerous module " + folded)}
 				}
 				if brIdx, isBr := nodeJSNextIsComputedBracket(toks, closeIdx+1); isBr {
-					brClose := nodeJSFindMatchingBracket(toks, brIdx)
+					brClose := brackClose[brIdx]
 					isSafeJSONProp := false
 					if strings.HasSuffix(asciiLowerString(folded), ".json") && brClose == brIdx+2 {
 						inner := toks[brIdx+1]
@@ -561,7 +702,7 @@ func analyzePosixNodeCode3562(code string) []*permission.Desktop {
 		}
 		if word == "import" {
 			if hasNext && next.kind == nodeJSTokPunct && next.val == "(" {
-				closeIdx := nodeJSFindMatchingParen(toks, i+1)
+				closeIdx := parenClose[i+1]
 				if closeIdx <= i+1 {
 					return []*permission.Desktop{windowsFailClosedBlockedAppDesktop("unbalanced POSIX node import() call")}
 				}
@@ -569,21 +710,22 @@ func analyzePosixNodeCode3562(code string) []*permission.Desktop {
 				if !ok {
 					return []*permission.Desktop{windowsFailClosedBlockedAppDesktop("dynamic POSIX node import() module")}
 				}
-				if isNodeDangerousModuleName(folded) {
+				if isNodeDangerousModuleName(folded) || strings.HasPrefix(asciiLowerString(strings.TrimSpace(folded)), "data:") {
 					return []*permission.Desktop{windowsFailClosedBlockedAppDesktop("POSIX node dangerous module " + folded)}
 				}
 			}
 			continue
 		}
 		if word == "from" && hasNext && next.kind == nodeJSTokString {
-			if isNodeDangerousModuleName(next.val) {
+			if isNodeDangerousModuleName(next.val) || strings.HasPrefix(asciiLowerString(strings.TrimSpace(next.val)), "data:") {
 				return []*permission.Desktop{windowsFailClosedBlockedAppDesktop("POSIX node static ES import of dangerous module")}
 			}
 			continue
 		}
 
 		// Track sensitive globals (`process`, `global`, `globalThis`, `module`)
-		// and their variable aliases (`const p = process; p["binding"]`).
+		// and their variable aliases (`const p = process; p["binding"]`), while
+		// blocking bare value escapes (`((p)=>...)(process)`, `const [p]=[process]`).
 		if origSens, isSens := sensitiveObjs[word]; isSens {
 			if _, isBr := nodeJSNextIsComputedBracket(toks, i+1); isBr {
 				return []*permission.Desktop{windowsFailClosedBlockedAppDesktop("POSIX node computed property access on " + origSens)}
@@ -594,6 +736,9 @@ func analyzePosixNodeCode3562(code string) []*permission.Desktop {
 				if _, isBr := nodeJSNextIsComputedBracket(toks, i+2); isBr {
 					return []*permission.Desktop{windowsFailClosedBlockedAppDesktop("POSIX node computed property access on " + origSens)}
 				}
+			}
+			if isNodeJSSensitiveGlobalValueEscape(toks, i) {
+				return []*permission.Desktop{windowsFailClosedBlockedAppDesktop("POSIX node bare value escape of " + origSens)}
 			}
 			// Direct alias assignment: `const p = process` / `p = process`.
 			isPlainRef := !hasNext || (next.kind == nodeJSTokPunct && next.val != "." && next.val != "?.")

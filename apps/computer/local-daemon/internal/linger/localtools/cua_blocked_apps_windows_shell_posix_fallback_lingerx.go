@@ -646,6 +646,9 @@ func splitPosixShellSegments(raw string) []posixShellSegment {
 			if ch == '{' && (i == 0 || raw[i-1] != '$') {
 				tokFlagBits |= posixTokUnquotedBrace
 			}
+			if ch == '(' && i > 0 && (raw[i-1] == '@' || raw[i-1] == '+' || raw[i-1] == '*' || raw[i-1] == '?' || raw[i-1] == '!') {
+				tokFlagBits |= posixTokUnquotedGlob
+			}
 			if useBuilder {
 				cur.WriteByte(ch)
 			} else if !hasTok {
@@ -685,10 +688,20 @@ func extractPosixCommandSubstitutions(raw string) []string {
 	return extractPosixCommandSubstitutionsLinear(raw)
 }
 
+func isPosixBashFuncEnvName(name string) bool {
+	if !strings.HasPrefix(name, "BASH_FUNC_") || !strings.HasSuffix(name, "%%") || len(name) <= len("BASH_FUNC_%%") {
+		return false
+	}
+	return !strings.ContainsAny(name, " \t\r\n=")
+}
+
 func isPosixEnvAssignment(tok string) bool {
 	eq := strings.IndexByte(tok, '=')
 	if eq <= 0 {
 		return false
+	}
+	if isPosixBashFuncEnvName(tok[:eq]) {
+		return true
 	}
 	for i := 0; i < eq; i++ {
 		c := tok[i]

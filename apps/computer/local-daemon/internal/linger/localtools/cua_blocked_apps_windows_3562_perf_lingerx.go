@@ -5,7 +5,6 @@ import (
 	"strings"
 	"sync"
 	"unicode/utf16"
-	"unicode/utf8"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/permission"
 )
@@ -35,28 +34,21 @@ func decodePowerShellEncodedCommandStrict(raw string) (string, bool) {
 	if len(decoded) == 0 || len(decoded) > maxPowerShellEncodedDecodedBytes {
 		return "", false
 	}
-	if len(decoded)%2 == 0 {
-		units := make([]uint16, len(decoded)/2)
-		for i := range units {
-			units[i] = uint16(decoded[i*2]) | uint16(decoded[i*2+1])<<8
-		}
-		if len(units) > 0 && units[0] == 0xFEFF {
-			units = units[1:]
-		}
-		text := strings.TrimSpace(strings.TrimLeft(string(utf16.Decode(units)), "\uFEFF"))
-		if text == "" {
-			return "", false
-		}
-		return text, true
+	if len(decoded)%2 != 0 {
+		return "", false
 	}
-	if utf8.Valid(decoded) {
-		text := strings.TrimSpace(strings.TrimLeft(string(decoded), "\uFEFF"))
-		if text == "" {
-			return "", false
-		}
-		return text, true
+	units := make([]uint16, len(decoded)/2)
+	for i := range units {
+		units[i] = uint16(decoded[i*2]) | uint16(decoded[i*2+1])<<8
 	}
-	return "", false
+	if len(units) > 0 && units[0] == 0xFEFF {
+		units = units[1:]
+	}
+	text := strings.TrimSpace(strings.TrimLeft(string(utf16.Decode(units)), "\uFEFF"))
+	if text == "" {
+		return "", false
+	}
+	return text, true
 }
 
 // extractWindowsPowerShellEncodedCommandArgs inspects PowerShell CLI arguments

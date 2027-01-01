@@ -6,10 +6,59 @@ import (
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/permission"
 )
 
+func hasTclDynamicCommandHead(code string) bool {
+	inBraceDepth := 0
+	atCmdHead := true
+	n := len(code)
+	for i := 0; i < n; i++ {
+		ch := code[i]
+		if ch == '\\' && i+1 < n {
+			if inBraceDepth == 0 {
+				atCmdHead = false
+			}
+			i++
+			continue
+		}
+		if inBraceDepth > 0 {
+			switch ch {
+			case '{':
+				inBraceDepth++
+			case '}':
+				inBraceDepth--
+			}
+			continue
+		}
+		switch ch {
+		case ' ', '\t', '\r':
+			continue
+		case ';', '\n':
+			atCmdHead = true
+		case '[':
+			if atCmdHead {
+				return true
+			}
+			atCmdHead = true
+		case '$':
+			if atCmdHead {
+				return true
+			}
+		case '{':
+			inBraceDepth++
+			atCmdHead = false
+		default:
+			atCmdHead = false
+		}
+	}
+	return false
+}
+
 func analyzePosixTclExpectCode(code string, depth int, allowTailFallback bool) []*permission.Desktop {
 	trimmed := strings.TrimSpace(code)
 	if trimmed == "" {
 		return nil
+	}
+	if hasTclDynamicCommandHead(trimmed) {
+		return []*permission.Desktop{windowsFailClosedBlockedAppDesktop("dynamic POSIX tcl/expect command-head substitution")}
 	}
 	low := asciiLowerString(trimmed)
 	for _, kw := range []string{"exec", "spawn", "eval", "uplevel", "source", "load", "interp", "auto_execok"} {
@@ -179,6 +228,10 @@ func analyzePosixGdbCommand(cmd string, depth int, allowTailFallback bool) []*pe
 			}
 			continue
 		}
+		if strings.HasPrefix(s, "|") {
+			out = append(out, windowsFailClosedBlockedAppDesktop("POSIX gdb pipe shell command execution"))
+			continue
+		}
 		fields := strings.Fields(s)
 		if len(fields) == 0 {
 			continue
@@ -186,21 +239,22 @@ func analyzePosixGdbCommand(cmd string, depth int, allowTailFallback bool) []*pe
 		head := asciiLowerString(fields[0])
 		rest := strings.TrimSpace(s[len(fields[0]):])
 		switch {
-		case head == "shell" || head == "sh":
+		case isUnambiguousOptionPrefix(head, "shell", 2):
 			if rest == "" {
 				out = append(out, windowsFailClosedBlockedAppDesktop("POSIX gdb interactive shell invocation"))
 			} else {
 				out = append(out, analyzePosixEmbeddedCommand(rest, depth, allowTailFallback)...)
 			}
-		case head == "python" || head == "py" || head == "python-interactive" || head == "pi":
+		case isUnambiguousOptionPrefix(head, "python", 2) || isUnambiguousOptionPrefix(head, "python-interactive", 7) || head == "pi":
 			if rest == "" {
 				out = append(out, windowsFailClosedBlockedAppDesktop("POSIX gdb embedded python block"))
 			} else {
 				out = append(out, analyzePosixPythonCode(rest)...)
 			}
-		case head == "guile" || head == "gu" || head == "pipe" || head == "eval" || head == "source" || head == "so":
+		case isUnambiguousOptionPrefix(head, "guile", 2) || isUnambiguousOptionPrefix(head, "pipe", 3) ||
+			isUnambiguousOptionPrefix(head, "eval", 2) || isUnambiguousOptionPrefix(head, "source", 2):
 			out = append(out, windowsFailClosedBlockedAppDesktop("POSIX gdb command execution "+head))
-		case head == "set" && strings.Contains(asciiLowerString(rest), "exec-wrapper"):
+		case (head == "set" || head == "se") && strings.Contains(asciiLowerString(rest), "exec-wrapper"):
 			out = append(out, windowsFailClosedBlockedAppDesktop("POSIX gdb set exec-wrapper"))
 		case head == "call" || head == "print" || head == "p":
 			if strings.Contains(asciiLowerString(rest), "system") || strings.Contains(asciiLowerString(rest), "exec") || strings.Contains(asciiLowerString(rest), "popen") {
@@ -359,6 +413,9 @@ func analyzePosixMakeEval(expr string, depth int, allowTailFallback bool) []*per
 			pos = j
 		}
 	}
+	if strings.Contains(low, ".recipeprefix") {
+		out = append(out, windowsFailClosedBlockedAppDesktop("POSIX make .RECIPEPREFIX custom recipe prefix"))
+	}
 	if strings.Contains(low, "$(eval") || strings.Contains(low, "${eval") ||
 		strings.Contains(low, "$(call") || strings.Contains(low, "${call") ||
 		strings.Contains(low, "!=") {
@@ -425,6 +482,10 @@ func analyzePosixMakeArgs(args []string, depth int, allowTailFallback bool) []*p
 				i++
 			}
 		default:
+			if strings.HasPrefix(asciiLowerString(tok), ".recipeprefix") {
+				out = append(out, windowsFailClosedBlockedAppDesktop("POSIX make .RECIPEPREFIX custom recipe prefix"))
+				continue
+			}
 			if name, val, ok := extractPosixAssignmentBinding(args[i]); ok {
 				if name == "SHELL" && strings.TrimSpace(val) != "" {
 					out = append(out, analyzePosixEmbeddedCommand(val, depth, allowTailFallback)...)

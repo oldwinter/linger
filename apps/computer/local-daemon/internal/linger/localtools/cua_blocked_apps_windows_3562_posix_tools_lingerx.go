@@ -24,7 +24,7 @@ func parsePosixEnvOptionValue(raw string, highRiskOnly bool) (binding posixEnvBi
 	if eq := strings.IndexByte(cleaned, '='); eq > 0 {
 		lhs := unwrapMatchingQuotes(strings.TrimSpace(cleaned[:eq]))
 		rhs := unwrapMatchingQuotes(strings.TrimSpace(cleaned[eq+1:]))
-		if isValidPosixVarName(lhs) {
+		if isValidPosixVarName(lhs) || isPosixBashFuncEnvName(lhs) {
 			if highRiskOnly && !isHighRiskPosixRuntimeEnvVar(lhs) && !strings.HasPrefix(lhs, "GIT_") && !isPosixFDOrStdinDevicePath(rhs) {
 				return posixEnvBinding{}, false, false
 			}
