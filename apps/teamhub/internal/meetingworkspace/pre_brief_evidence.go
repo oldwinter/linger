@@ -1,23 +1,17 @@
 package meetingworkspace
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/http"
 	"regexp"
-	"slices"
 	"strings"
 	"time"
 	"unicode"
 	"unicode/utf8"
 
-	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
-	"github.com/simplexai-labs/linger/apps/teamhub/internal/idempotency"
-	idgen "github.com/simplexai-labs/linger/apps/teamhub/internal/ids"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 )
 
@@ -40,12 +34,6 @@ const (
 	MaxPreBriefWikiExcerptRunes = 600
 	// MaxPreBriefSummaryExcerptRunes caps each prior published summary excerpt.
 	MaxPreBriefSummaryExcerptRunes = 2_400
-
-	idempotencyDetachedTimeout     = 5 * time.Second
-	idempotencyInitialPollWait     = 20 * time.Millisecond
-	idempotencyMaxPollWait         = 100 * time.Millisecond
-	defaultPreBriefIdemWaitTimeout = 5 * time.Second
-	defaultPreBriefIdemStaleTTL    = 60 * time.Second
 )
 
 var canonicalRecordingSourceRefPattern = regexp.MustCompile(`^evidence/[0-9]{4}-[0-9]{2}-[0-9]{2}/sessions/recordings/([A-Za-z0-9][A-Za-z0-9_-]{0,63})\.md$`)
@@ -248,26 +236,30 @@ func (s *Service) collectSeriesOpenActionItems(
 	return items, nil
 }
 
+type explicitSpeakerWikiBinding struct {
+	displayName string
+	docID       string
+	pageKey     string // exact lower(wiki_contact_id), matching VerifyOwnerWikiContact
+}
+
+type unboundAttendeeCandidate struct {
+	displayName string
+	token       string
+}
+
 func (s *Service) collectPersonalWikiAttendeeContext(
 	ctx context.Context,
 	tenantID, ownerActorID string,
 	sourceCaptureIDs []string,
 	requestedAttendees []string,
 ) ([]PreBriefAttendeeContext, error) {
-	targetNames := make([]string, 0, len(requestedAttendees)+8)
-	targetPageKeys := make(map[string]struct{})
-	targetDocIDs := make(map[string]struct{})
-	addName := func(raw string) {
-		n := strings.TrimSpace(raw)
-		if n != "" && !slices.ContainsFunc(targetNames, func(existing string) bool {
-			return strings.EqualFold(existing, n)
-		}) {
-			targetNames = append(targetNames, n)
-		}
-	}
-	for _, a := range requestedAttendees {
-		addName(a)
-	}
+	var explicitBindings []explicitSpeakerWikiBinding
+	explicitDocIDs := make([]string, 0, 8)
+	explicitPageKeys := make([]string, 0, 8)
+	seenDocIDs := make(map[string]struct{})
+	seenPageKeys := make(map[string]struct{})
+	explicitlyBoundNames := make(map[string]struct{})
+	unboundSpeakerNames := make([]string, 0, 8)
 
 	if len(sourceCaptureIDs) > 0 {
 		bindings, err := s.queries.ListSeriesSpeakerBindingsForOwner(ctx, store.ListSeriesSpeakerBindingsForOwnerParams{
@@ -282,32 +274,186 @@ func (s *Service) collectPersonalWikiAttendeeContext(
 			if b.IsSelf {
 				continue
 			}
-			addName(b.DisplayName)
-			if b.WikiContactID.Valid {
-				if canonical := canonicalWikiPageKey(b.WikiContactID.String); canonical != "" {
-					targetPageKeys[canonical] = struct{}{}
-				}
+			displayName := strings.TrimSpace(b.DisplayName)
+			docID := ""
+			if b.ContactDocumentID.Valid {
+				docID = strings.TrimSpace(b.ContactDocumentID.String)
 			}
-			if b.ContactDocumentID.Valid && strings.TrimSpace(b.ContactDocumentID.String) != "" {
-				targetDocIDs[strings.TrimSpace(b.ContactDocumentID.String)] = struct{}{}
+			pageKey := ""
+			if b.WikiContactID.Valid {
+				pageKey = strings.ToLower(strings.TrimSpace(b.WikiContactID.String))
+			}
+			if docID != "" || pageKey != "" {
+				// Preserve strict per-speaker binding association and EXCLUDE
+				// this speaker's name from Phase-2 fallback name matching so an
+				// explicit binding never leaks into or falls back to unrelated
+				// pages with the same bare name.
+				explicitBindings = append(explicitBindings, explicitSpeakerWikiBinding{
+					displayName: displayName,
+					docID:       docID,
+					pageKey:     pageKey,
+				})
+				if norm := normalizeAttendeeToken(displayName); norm != "" {
+					explicitlyBoundNames[norm] = struct{}{}
+				}
+				if docID != "" {
+					if _, dup := seenDocIDs[docID]; !dup {
+						seenDocIDs[docID] = struct{}{}
+						explicitDocIDs = append(explicitDocIDs, docID)
+					}
+				}
+				if pageKey != "" {
+					if _, dup := seenPageKeys[pageKey]; !dup {
+						seenPageKeys[pageKey] = struct{}{}
+						explicitPageKeys = append(explicitPageKeys, pageKey)
+					}
+				}
+				continue
+			}
+			if displayName != "" {
+				unboundSpeakerNames = append(unboundSpeakerNames, displayName)
 			}
 		}
 	}
 
-	if len(targetNames) == 0 && len(targetPageKeys) == 0 && len(targetDocIDs) == 0 {
+	// Build genuinely unbound fallback candidates (excluding any name that has
+	// an explicit speaker binding in this series).
+	unboundCandidates := make([]unboundAttendeeCandidate, 0, len(requestedAttendees)+len(unboundSpeakerNames))
+	seenUnboundTokens := make(map[string]struct{})
+	addUnbound := func(raw string) {
+		name := strings.TrimSpace(raw)
+		token := normalizeAttendeeToken(name)
+		if token == "" {
+			return
+		}
+		if _, bound := explicitlyBoundNames[token]; bound {
+			return
+		}
+		if _, dup := seenUnboundTokens[token]; dup {
+			return
+		}
+		seenUnboundTokens[token] = struct{}{}
+		unboundCandidates = append(unboundCandidates, unboundAttendeeCandidate{
+			displayName: name,
+			token:       token,
+		})
+	}
+	for _, a := range requestedAttendees {
+		addUnbound(a)
+	}
+	for _, name := range unboundSpeakerNames {
+		addUnbound(name)
+	}
+
+	if len(explicitBindings) == 0 && len(unboundCandidates) == 0 {
 		return []PreBriefAttendeeContext{}, nil
 	}
 
-	wikiRows, err := s.queries.ListOwnerPersonalWikiAttendeePages(ctx, store.ListOwnerPersonalWikiAttendeePagesParams{
-		TenantID:     tenantID,
-		OwnerActorID: ownerActorID,
-		LimitRows:    200,
-	})
-	if err != nil {
-		return nil, fmt.Errorf("list owner Personal Wiki attendee pages: %w", err)
+	out := make([]PreBriefAttendeeContext, 0, MaxPreBriefAttendeeContext)
+	addedDocs := make(map[string]struct{}, MaxPreBriefAttendeeContext)
+	appendPage := func(docID, pageKey, title, markdown, displayName string) {
+		if len(out) >= MaxPreBriefAttendeeContext {
+			return
+		}
+		if _, dup := addedDocs[docID]; dup {
+			return
+		}
+		addedDocs[docID] = struct{}{}
+		excerpt := summarizeWikiPageForBrief(title, markdown)
+		if excerpt == "" {
+			excerpt = strings.TrimSpace(title)
+		}
+		out = append(out, PreBriefAttendeeContext{
+			DisplayName: displayName,
+			PageKey:     pageKey,
+			DocumentID:  docID,
+			Excerpt:     clipMeetingRunes(excerpt, MaxPreBriefWikiExcerptRunes),
+		})
 	}
 
-	return selectAttendeeWikiContext(wikiRows, targetNames, targetPageKeys, targetDocIDs), nil
+	// Phase 1: Resolve explicit speaker bindings directly via exact document_id
+	// and exact lower(page_key) (aligned with VerifyOwnerWikiContact, no 200-row
+	// cap). Deleted, unavailable, or inconsistent bindings fail closed.
+	if len(explicitDocIDs) > 0 || len(explicitPageKeys) > 0 {
+		boundRows, err := s.queries.ListOwnerBoundPersonalWikiPages(ctx, store.ListOwnerBoundPersonalWikiPagesParams{
+			TenantID:     tenantID,
+			OwnerActorID: ownerActorID,
+			DocumentIds:  explicitDocIDs,
+			PageKeys:     explicitPageKeys,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("list bound Personal Wiki attendee pages: %w", err)
+		}
+		byDocID := make(map[string]store.ListOwnerBoundPersonalWikiPagesRow, len(boundRows))
+		byPageKey := make(map[string]store.ListOwnerBoundPersonalWikiPagesRow, len(boundRows))
+		for _, row := range boundRows {
+			byDocID[row.DocumentID] = row
+			byPageKey[strings.ToLower(row.PageKey)] = row
+		}
+		for _, b := range explicitBindings {
+			if len(out) >= MaxPreBriefAttendeeContext {
+				break
+			}
+			var resolved store.ListOwnerBoundPersonalWikiPagesRow
+			var ok bool
+			switch {
+			case b.docID != "" && b.pageKey != "":
+				resolved, ok = byDocID[b.docID]
+				if ok && strings.ToLower(resolved.PageKey) != b.pageKey {
+					// Inconsistent binding (docID and wiki_contact_id disagree): fail closed.
+					ok = false
+				}
+			case b.docID != "":
+				resolved, ok = byDocID[b.docID]
+			case b.pageKey != "":
+				resolved, ok = byPageKey[b.pageKey]
+			}
+			if !ok {
+				continue
+			}
+			label := strings.TrimSpace(resolved.Title)
+			if label == "" {
+				label = b.displayName
+			}
+			if label == "" {
+				label = resolved.PageKey
+			}
+			appendPage(resolved.DocumentID, resolved.PageKey, resolved.Title, resolved.Markdown, label)
+		}
+	}
+
+	// Phase 2: Match genuinely unbound names across the FULL owner contacts/clients
+	// corpus in SQL, accepting only unambiguous corpus-wide unique matches.
+	if len(out) < MaxPreBriefAttendeeContext && len(unboundCandidates) > 0 {
+		tokens := make([]string, len(unboundCandidates))
+		for i, cand := range unboundCandidates {
+			tokens[i] = cand.token
+		}
+		matchedRows, err := s.queries.ListOwnerUnambiguousPersonalWikiAttendeePages(ctx, store.ListOwnerUnambiguousPersonalWikiAttendeePagesParams{
+			NormalizedNames: tokens,
+			TenantID:        tenantID,
+			OwnerActorID:    ownerActorID,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("list unambiguous Personal Wiki attendee pages: %w", err)
+		}
+		byToken := make(map[string]store.ListOwnerUnambiguousPersonalWikiAttendeePagesRow, len(matchedRows))
+		for _, row := range matchedRows {
+			byToken[row.CandidateToken] = row
+		}
+		for _, cand := range unboundCandidates {
+			if len(out) >= MaxPreBriefAttendeeContext {
+				break
+			}
+			row, ok := byToken[cand.token]
+			if !ok {
+				continue
+			}
+			appendPage(row.DocumentID, row.PageKey, row.Title, row.Markdown, cand.displayName)
+		}
+	}
+
+	return out, nil
 }
 
 func matchCanonicalTrackingSourceCapture(sourceRef string, captureSet map[string]struct{}) string {
@@ -444,12 +590,6 @@ func extractStructuredActionItemsFromQuickNotes(meetingID string, raw []byte) []
 	return out
 }
 
-func canonicalWikiPageKey(raw string) string {
-	k := strings.Trim(strings.ToLower(strings.TrimSpace(raw)), "/")
-	k = strings.TrimSuffix(k, ".md")
-	return strings.Trim(k, "/")
-}
-
 func normalizeAttendeeToken(raw string) string {
 	var b strings.Builder
 	prevSpace := true
@@ -465,98 +605,6 @@ func normalizeAttendeeToken(raw string) string {
 		prevSpace = false
 	}
 	return strings.TrimSpace(b.String())
-}
-
-func extractFinalWikiSlugToken(pageKey string) string {
-	canonical := canonicalWikiPageKey(pageKey)
-	if canonical == "" {
-		return ""
-	}
-	if idx := strings.LastIndexByte(canonical, '/'); idx >= 0 {
-		canonical = canonical[idx+1:]
-	}
-	return normalizeAttendeeToken(canonical)
-}
-
-// selectAttendeeWikiContext matches explicit speaker bindings (document ID or
-// canonical page key) FIRST, then falls back ONLY to unambiguous normalized
-// exact page titles or exact final slug segments (excluding directory prefixes
-// like "clients/" and skipping ambiguous duplicate display names).
-func selectAttendeeWikiContext(
-	wikiRows []store.ListOwnerPersonalWikiAttendeePagesRow,
-	targetNames []string,
-	targetPageKeys map[string]struct{},
-	targetDocIDs map[string]struct{},
-) []PreBriefAttendeeContext {
-	out := make([]PreBriefAttendeeContext, 0, min(len(wikiRows), MaxPreBriefAttendeeContext))
-	addedDocs := make(map[string]struct{}, MaxPreBriefAttendeeContext)
-	appendPage := func(page store.ListOwnerPersonalWikiAttendeePagesRow, displayName string) {
-		if len(out) >= MaxPreBriefAttendeeContext {
-			return
-		}
-		if _, dup := addedDocs[page.DocumentID]; dup {
-			return
-		}
-		addedDocs[page.DocumentID] = struct{}{}
-		excerpt := summarizeWikiPageForBrief(page.Title, page.Markdown)
-		if excerpt == "" {
-			excerpt = strings.TrimSpace(page.Title)
-		}
-		out = append(out, PreBriefAttendeeContext{
-			DisplayName: displayName,
-			PageKey:     page.PageKey,
-			DocumentID:  page.DocumentID,
-			Excerpt:     clipMeetingRunes(excerpt, MaxPreBriefWikiExcerptRunes),
-		})
-	}
-
-	// Phase 1: explicit bindings always win and are never crowded out.
-	for _, page := range wikiRows {
-		_, byKey := targetPageKeys[canonicalWikiPageKey(page.PageKey)]
-		_, byDoc := targetDocIDs[page.DocumentID]
-		if !byKey && !byDoc {
-			continue
-		}
-		label := strings.TrimSpace(page.Title)
-		if label == "" {
-			label = page.PageKey
-		}
-		appendPage(page, label)
-	}
-
-	// Phase 2: unambiguous exact normalized title or final slug segment only.
-	if len(out) >= MaxPreBriefAttendeeContext || len(targetNames) == 0 {
-		return out
-	}
-	normTitles := make([]string, len(wikiRows))
-	finalSlugs := make([]string, len(wikiRows))
-	for i, page := range wikiRows {
-		normTitles[i] = normalizeAttendeeToken(page.Title)
-		finalSlugs[i] = extractFinalWikiSlugToken(page.PageKey)
-	}
-	for _, name := range targetNames {
-		if len(out) >= MaxPreBriefAttendeeContext {
-			break
-		}
-		normName := normalizeAttendeeToken(name)
-		if normName == "" {
-			continue
-		}
-		matchIdx := -1
-		matchCount := 0
-		for i := range wikiRows {
-			if (normTitles[i] != "" && normTitles[i] == normName) ||
-				(finalSlugs[i] != "" && finalSlugs[i] == normName) {
-				matchIdx = i
-				matchCount++
-			}
-		}
-		// Require a single unambiguous page when not explicitly bound.
-		if matchCount == 1 {
-			appendPage(wikiRows[matchIdx], name)
-		}
-	}
-	return out
 }
 
 func summarizeWikiPageForBrief(title, markdown string) string {
@@ -581,188 +629,6 @@ func summarizeWikiPageForBrief(title, markdown string) string {
 		return strings.TrimSpace(title)
 	}
 	return strings.Join(lines, " ")
-}
-
-type idempotencyAcquisition struct {
-	Replayed   bool
-	Body       []byte
-	Reserved   bool
-	OwnerToken string
-}
-
-func (s *Service) preBriefIdemWaitTimeout() time.Duration {
-	if s.idemWaitTimeout > 0 {
-		return s.idemWaitTimeout
-	}
-	return defaultPreBriefIdemWaitTimeout
-}
-
-func (s *Service) preBriefIdemStaleTTL() time.Duration {
-	if s.idemStaleTTL > 0 {
-		return s.idemStaleTTL
-	}
-	return defaultPreBriefIdemStaleTTL
-}
-
-// acquireOrWaitIdempotency atomically reserves key with a unique ownership token
-// before any external model call runs. Concurrent retries wait up to a bounded
-// deadline (returning ErrIdempotencyInProgress rather than polling infinitely),
-// while abandoned reservations older than preBriefIdemStaleTTL are atomically
-// taken over via CAS without ever interrupting live owners.
-func (s *Service) acquireOrWaitIdempotency(
-	ctx context.Context,
-	key idempotency.Key,
-	reqHash []byte,
-) (idempotencyAcquisition, error) {
-	if key.Key == "" || s.pool == nil {
-		return idempotencyAcquisition{}, nil
-	}
-	deadline := time.Now().Add(s.preBriefIdemWaitTimeout())
-	staleTTLSecs := s.preBriefIdemStaleTTL().Seconds()
-	pollDelay := idempotencyInitialPollWait
-	for {
-		var acq idempotencyAcquisition
-		var inProgress bool
-		err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
-			if lockErr := idempotency.Lock(ctx, tx, key); lockErr != nil {
-				return lockErr
-			}
-			q := s.queries.WithTx(tx)
-			row, lookErr := q.GetPreBriefCommandReplay(ctx, store.GetPreBriefCommandReplayParams{
-				StaleTtlSecs: staleTTLSecs,
-				Scope:        key.Scope,
-				Operation:    key.Operation,
-				Key:          key.Key,
-			})
-			if lookErr != nil && !errors.Is(lookErr, pgx.ErrNoRows) {
-				return lookErr
-			}
-			if lookErr == nil {
-				if !bytes.Equal(row.RequestHash, reqHash) {
-					return ErrIdempotencyConflict
-				}
-				if row.State == "completed" && len(row.ResponseBody) > 0 {
-					acq = idempotencyAcquisition{Replayed: true, Body: row.ResponseBody}
-					return nil
-				}
-				if row.State == "reserved" {
-					if row.IsStale {
-						ownerToken := idgen.New("mpb_res")
-						changed, takeErr := q.TakeOverStalePreBriefCommandReplay(ctx, store.TakeOverStalePreBriefCommandReplayParams{
-							NewOwnerToken:      ownerToken,
-							Scope:              key.Scope,
-							Operation:          key.Operation,
-							Key:                key.Key,
-							ExpectedOwnerToken: row.ResourceID,
-							ExpectedCreatedAt:  row.CreatedAt,
-						})
-						if takeErr != nil {
-							return fmt.Errorf("take over stale pre-brief reservation: %w", takeErr)
-						}
-						if changed == 1 {
-							acq = idempotencyAcquisition{Reserved: true, OwnerToken: ownerToken}
-							return nil
-						}
-					}
-					inProgress = true
-					return nil
-				}
-			}
-			ownerToken := idgen.New("mpb_res")
-			if resErr := idempotency.Reserve(ctx, tx, key, reqHash, idempotency.Record{
-				ResourceID: ownerToken,
-				Status:     http.StatusAccepted,
-			}); resErr != nil {
-				return fmt.Errorf("reserve idempotency key: %w", resErr)
-			}
-			acq = idempotencyAcquisition{Reserved: true, OwnerToken: ownerToken}
-			return nil
-		})
-		if err != nil {
-			return idempotencyAcquisition{}, err
-		}
-		if !inProgress {
-			return acq, nil
-		}
-		if s.idemWaitHook != nil {
-			s.idemWaitHook()
-		}
-		remaining := time.Until(deadline)
-		if remaining <= 0 {
-			return idempotencyAcquisition{}, ErrIdempotencyInProgress
-		}
-		waitFor := min(pollDelay, remaining)
-		timer := time.NewTimer(waitFor)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return idempotencyAcquisition{}, ctx.Err()
-		case <-timer.C:
-		}
-		if pollDelay < idempotencyMaxPollWait {
-			pollDelay = min(pollDelay*2, idempotencyMaxPollWait)
-		}
-	}
-}
-
-func (s *Service) completeIdempotencyDetached(
-	parent context.Context,
-	key idempotency.Key,
-	ownerToken string,
-	rec idempotency.Record,
-) error {
-	if key.Key == "" || s.pool == nil {
-		return nil
-	}
-	if parent == nil {
-		parent = context.Background()
-	}
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), idempotencyDetachedTimeout)
-	defer cancel()
-	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
-		if err := idempotency.Lock(ctx, tx, key); err != nil {
-			return err
-		}
-		changed, err := s.queries.WithTx(tx).CompleteOwnedPreBriefCommandReplay(ctx, store.CompleteOwnedPreBriefCommandReplayParams{
-			BriefID:        rec.ResourceID,
-			ResponseStatus: int32(rec.Status),
-			ResponseBody:   rec.Body,
-			Scope:          key.Scope,
-			Operation:      key.Operation,
-			Key:            key.Key,
-			OwnerToken:     ownerToken,
-		})
-		if err != nil {
-			return err
-		}
-		if changed != 1 {
-			return ErrIdempotencyInProgress
-		}
-		return nil
-	})
-}
-
-func (s *Service) releaseIdempotencyReservationDetached(parent context.Context, key idempotency.Key, ownerToken string) {
-	if key.Key == "" || s.pool == nil || ownerToken == "" {
-		return
-	}
-	if parent == nil {
-		parent = context.Background()
-	}
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), idempotencyDetachedTimeout)
-	defer cancel()
-	_ = pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
-		if err := idempotency.Lock(ctx, tx, key); err != nil {
-			return err
-		}
-		_, err := s.queries.WithTx(tx).DeleteOwnedReservedPreBriefCommandReplay(ctx, store.DeleteOwnedReservedPreBriefCommandReplayParams{
-			Scope:      key.Scope,
-			Operation:  key.Operation,
-			Key:        key.Key,
-			OwnerToken: ownerToken,
-		})
-		return err
-	})
 }
 
 func parsePreBriefJSON(raw []byte) (PreBriefSynthesisOutput, error) {

@@ -169,18 +169,32 @@ func (a *App) generateMeetingPreBrief(c *gin.Context) {
 }
 
 func (a *App) resolveOptionalIdempotencyKey(c *gin.Context, headerKey, bodyKey *string, required bool) (string, bool) {
+	rawHeaderVals := c.Request.Header.Values("Idempotency-Key")
+	if len(rawHeaderVals) > 1 {
+		a.writeError(c, http.StatusBadRequest, "INVALID_IDEMPOTENCY_KEY", "Multiple Idempotency-Key headers are not allowed")
+		return "", false
+	}
+	headerPresent := headerKey != nil || len(rawHeaderVals) > 0
 	hk := ""
 	if headerKey != nil {
 		hk = strings.TrimSpace(*headerKey)
+	} else if len(rawHeaderVals) == 1 {
+		hk = strings.TrimSpace(rawHeaderVals[0])
 	}
-	if hk == "" {
-		hk = strings.TrimSpace(c.GetHeader("Idempotency-Key"))
-	}
+	bodyPresent := bodyKey != nil
 	bk := ""
 	if bodyKey != nil {
 		bk = strings.TrimSpace(*bodyKey)
 	}
-	if hk != "" && bk != "" && hk != bk {
+	if headerPresent && hk == "" {
+		a.writeError(c, http.StatusBadRequest, "INVALID_IDEMPOTENCY_KEY", "Idempotency-Key header cannot be empty")
+		return "", false
+	}
+	if bodyPresent && bk == "" {
+		a.writeError(c, http.StatusBadRequest, "INVALID_IDEMPOTENCY_KEY", "idempotency_key cannot be empty")
+		return "", false
+	}
+	if headerPresent && bodyPresent && hk != bk {
 		a.writeError(c, http.StatusBadRequest, "INVALID_IDEMPOTENCY_KEY", "Header and body idempotency keys must match")
 		return "", false
 	}

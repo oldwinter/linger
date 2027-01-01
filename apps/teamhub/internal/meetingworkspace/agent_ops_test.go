@@ -593,6 +593,11 @@ func TestPreferencesSetIdempotencyHashPreservesPreUpgradePayloadWhenAutoPrepareO
 	tplID := "decisions_actions"
 	mode := "detailed"
 
+	const validStateVersion = "mpref1:0123456789abcdef"
+	if !ValidPreferencesStateVersion(validStateVersion) {
+		t.Fatalf("test fixture version %q must pass ValidPreferencesStateVersion", validStateVersion)
+	}
+
 	preUpgradePayload := struct {
 		Action               string                           `json:"action"`
 		TenantID             string                           `json:"tenant_id"`
@@ -611,7 +616,7 @@ func TestPreferencesSetIdempotencyHashPreservesPreUpgradePayloadWhenAutoPrepareO
 			AutoFormatInstruction: "Use {{meeting_title}}",
 			AutoFormatVariables:   []string{"meeting_title"},
 		},
-		ExpectedStateVersion: "mpref1:1",
+		ExpectedStateVersion: validStateVersion,
 	}
 
 	postUpgradeNilPayload := struct {
@@ -632,7 +637,7 @@ func TestPreferencesSetIdempotencyHashPreservesPreUpgradePayloadWhenAutoPrepareO
 			AutoFormatInstruction: "Use {{meeting_title}}",
 			AutoFormatVariables:   []string{"meeting_title"},
 		},
-		ExpectedStateVersion: "mpref1:1",
+		ExpectedStateVersion: validStateVersion,
 	}
 
 	preJSON, err := json.Marshal(preUpgradePayload)
@@ -663,5 +668,183 @@ func TestPreferencesSetIdempotencyHashPreservesPreUpgradePayloadWhenAutoPrepareO
 	postFalseHash := idempotency.HashRequest(postFalsePayload)
 	if bytes.Equal(preHash, postTrueHash) || bytes.Equal(preHash, postFalseHash) || bytes.Equal(postTrueHash, postFalseHash) {
 		t.Fatalf("explicit AutoPrepareMeetingBriefs true/false must produce distinct hashes")
+	}
+}
+
+// TestUpdatePreferencesAgentPreUpgradeStoredReceiptReplayPostgres proves P3-04:
+// seeding a real completed pre-upgrade command_replays receipt (computed from
+// the 8-field pre-upgrade preferences_set envelope without AutoPrepareMeetingBriefs)
+// and invoking production UpdatePreferencesAgent replays the stored response
+// cleanly with 0 extra DB writes (for both valid 16-hex and omitted versions),
+// while setting AutoPrepareMeetingBriefs on the same operation_id triggers
+// ErrIdempotencyConflict.
+func TestUpdatePreferencesAgentPreUpgradeStoredReceiptReplayPostgres(t *testing.T) {
+	t.Parallel()
+	pool := meetingWorkspacePostgresSuite.Pool(t)
+	ctx := t.Context()
+
+	const (
+		tenantID = "ten_r3_p304"
+		accID    = "acc_r3_p304"
+		actID    = "act_r3_p304"
+		roomID   = "rm_r3_p304"
+	)
+	seedSlice1ActorRoom(t, pool, tenantID, accID, actID, "Alice", roomID)
+
+	initialUpdatedAt := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO meeting_workspace_preferences(
+			tenant_id, owner_actor_id, auto_summarize_meetings,
+			auto_prepare_meeting_briefs, default_template_id, default_length_mode,
+			auto_format_instructions, auto_format_variables, favorite_template_ids, updated_at
+		) VALUES (
+			$1, $2, false, false, 'auto', 'standard', 'live-db-unchanged', '[]'::jsonb, '[]'::jsonb, $3
+		)
+	`, tenantID, actID, initialUpdatedAt); err != nil {
+		t.Fatalf("seed initial preferences: %v", err)
+	}
+
+	type preUpgradeUpdatePreferencesInput struct {
+		AutoSummarizeMeetings *bool
+		DefaultTemplateID     *string
+		DefaultLengthMode     *string
+		AutoFormatSet         bool
+		AutoFormatInstruction string
+		AutoFormatVariables   []string
+		SelfSpeakerProfileSet bool
+		SelfSpeakerProfile    *SelfSpeakerProfile
+	}
+
+	svc := New(Config{Pool: pool})
+	autoSum := true
+	tplID := "decisions_actions"
+	mode := "detailed"
+	receiptTS := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
+
+	for _, tc := range []struct {
+		name                 string
+		operationID          string
+		expectedStateVersion string
+		markerInstruction    string
+	}{
+		{
+			name:                 "valid_16hex_expected_state_version",
+			operationID:          "op_r3_p304_preupgrade_ver",
+			expectedStateVersion: "mpref1:0123456789abcdef",
+			markerInstruction:    "STORED-PRE-UPGRADE-RECEIPT-WITH-VERSION",
+		},
+		{
+			name:                 "omitted_expected_state_version",
+			operationID:          "op_r3_p304_preupgrade_nov",
+			expectedStateVersion: "",
+			markerInstruction:    "STORED-PRE-UPGRADE-RECEIPT-NO-VERSION",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.expectedStateVersion != "" && !ValidPreferencesStateVersion(tc.expectedStateVersion) {
+				t.Fatalf("invalid expected_state_version fixture %q", tc.expectedStateVersion)
+			}
+			preEnvelope := struct {
+				Action               string                           `json:"action"`
+				TenantID             string                           `json:"tenant_id"`
+				OwnerActorID         string                           `json:"owner_actor_id"`
+				Update               preUpgradeUpdatePreferencesInput `json:"update"`
+				ExpectedStateVersion string                           `json:"expected_state_version,omitempty"`
+			}{
+				Action:       "preferences_set",
+				TenantID:     tenantID,
+				OwnerActorID: actID,
+				Update: preUpgradeUpdatePreferencesInput{
+					AutoSummarizeMeetings: &autoSum,
+					DefaultTemplateID:     &tplID,
+					DefaultLengthMode:     &mode,
+					AutoFormatSet:         true,
+					AutoFormatInstruction: "Use {{meeting_title}}",
+					AutoFormatVariables:   []string{"meeting_title"},
+				},
+				ExpectedStateVersion: tc.expectedStateVersion,
+			}
+			preHash := idempotency.HashRequest(preEnvelope)
+
+			storedResp := WorkspacePreferences{
+				AutoSummarizeMeetings:    true,
+				AutoPrepareMeetingBriefs: true,
+				DefaultTemplateID:        tplID,
+				DefaultLengthMode:        LengthModeDetailed,
+				AutoFormatInstructions:   tc.markerInstruction,
+				AutoFormatVariables:      []string{"meeting_title"},
+				UpdatedAt:                &receiptTS,
+			}
+			storedBody, err := json.Marshal(storedResp)
+			if err != nil {
+				t.Fatalf("marshal stored receipt: %v", err)
+			}
+			idemKey := idempotency.AccountKey(accID, MeetingWorkspaceAgentIdempotencyOperation(tenantID), tc.operationID)
+			if _, err := pool.Exec(ctx, `
+				INSERT INTO command_replays(scope, operation, key, request_hash, state, resource_id, response_status, response_body)
+				VALUES ($1, $2, $3, $4, 'completed', $5, 200, $6)
+			`, idemKey.Scope, idemKey.Operation, idemKey.Key, preHash, tenantID+":"+actID, storedBody); err != nil {
+				t.Fatalf("seed pre-upgrade command_replays receipt: %v", err)
+			}
+
+			got, err := svc.UpdatePreferencesAgent(ctx, UpdatePreferencesAgentInput{
+				OwnerAccountID:       accID,
+				TenantID:             tenantID,
+				OwnerActorID:         actID,
+				OperationID:          tc.operationID,
+				ExpectedStateVersion: tc.expectedStateVersion,
+				Update: UpdatePreferencesInput{
+					AutoSummarizeMeetings: &autoSum,
+					DefaultTemplateID:     &tplID,
+					DefaultLengthMode:     &mode,
+					AutoFormatSet:         true,
+					AutoFormatInstruction: "Use {{meeting_title}}",
+					AutoFormatVariables:   []string{"meeting_title"},
+				},
+			})
+			if err != nil {
+				t.Fatalf("P3-04 VIOLATION: production UpdatePreferencesAgent failed to replay pre-upgrade receipt: %v", err)
+			}
+			if got.AutoFormatInstructions != tc.markerInstruction || got.DefaultTemplateID != tplID || got.DefaultLengthMode != LengthModeDetailed {
+				t.Fatalf("P3-04 VIOLATION: replayed preferences mismatch: got=%+v wantInstruction=%q", got, tc.markerInstruction)
+			}
+
+			// Verify 0 extra DB writes occurred on meeting_workspace_preferences.
+			var dbAutoSum, dbAutoPrep bool
+			var dbTpl, dbInstr string
+			var dbUpdatedAt time.Time
+			if err := pool.QueryRow(ctx, `
+				SELECT auto_summarize_meetings, auto_prepare_meeting_briefs, default_template_id, auto_format_instructions, updated_at
+				FROM meeting_workspace_preferences
+				WHERE tenant_id = $1 AND owner_actor_id = $2
+			`, tenantID, actID).Scan(&dbAutoSum, &dbAutoPrep, &dbTpl, &dbInstr, &dbUpdatedAt); err != nil {
+				t.Fatalf("verify preferences row unchanged: %v", err)
+			}
+			if dbAutoSum || dbAutoPrep || dbTpl != "auto" || dbInstr != "live-db-unchanged" || !dbUpdatedAt.UTC().Equal(initialUpdatedAt) {
+				t.Fatalf("P3-04 VIOLATION: replay mutated meeting_workspace_preferences: sum=%v prep=%v tpl=%q instr=%q updated=%v",
+					dbAutoSum, dbAutoPrep, dbTpl, dbInstr, dbUpdatedAt)
+			}
+
+			// Explicitly setting AutoPrepareMeetingBriefs on the same OperationID MUST conflict.
+			autoPrepTrue := true
+			if _, err := svc.UpdatePreferencesAgent(ctx, UpdatePreferencesAgentInput{
+				OwnerAccountID:       accID,
+				TenantID:             tenantID,
+				OwnerActorID:         actID,
+				OperationID:          tc.operationID,
+				ExpectedStateVersion: tc.expectedStateVersion,
+				Update: UpdatePreferencesInput{
+					AutoSummarizeMeetings:    &autoSum,
+					AutoPrepareMeetingBriefs: &autoPrepTrue,
+					DefaultTemplateID:        &tplID,
+					DefaultLengthMode:        &mode,
+					AutoFormatSet:            true,
+					AutoFormatInstruction:    "Use {{meeting_title}}",
+					AutoFormatVariables:      []string{"meeting_title"},
+				},
+			}); !errors.Is(err, ErrIdempotencyConflict) {
+				t.Fatalf("expected ErrIdempotencyConflict when AutoPrepareMeetingBriefs is explicitly set, got %v", err)
+			}
+		})
 	}
 }

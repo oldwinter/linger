@@ -19,11 +19,75 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/idempotency"
 )
 
-func waitForPGBlockedCaptureLock(t *testing.T, pool *pgxpool.Pool, label string) {
+type idempotentRelease struct {
+	ch   chan struct{}
+	once sync.Once
+}
+
+func newIdempotentRelease() *idempotentRelease {
+	return &idempotentRelease{ch: make(chan struct{})}
+}
+
+func (r *idempotentRelease) Release() {
+	r.once.Do(func() { close(r.ch) })
+}
+
+func (r *idempotentRelease) Wait(ctx context.Context) {
+	select {
+	case <-r.ch:
+	case <-ctx.Done():
+	}
+}
+
+func waitForStageOrWorker(t *testing.T, label string, stage <-chan struct{}, workerDone <-chan error, timeout time.Duration) {
+	t.Helper()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-stage:
+		return
+	case err := <-workerDone:
+		t.Fatalf("%s: worker exited early before reaching stage (err=%v)", label, err)
+	case <-t.Context().Done():
+		t.Fatalf("%s: test context cancelled before reaching stage: %v", label, t.Context().Err())
+	case <-timer.C:
+		t.Fatalf("%s: timed out after %v waiting for stage", label, timeout)
+	}
+}
+
+func waitForWorkerErr(t *testing.T, label string, done <-chan error, timeout time.Duration) error {
+	t.Helper()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case err := <-done:
+		return err
+	case <-t.Context().Done():
+		t.Fatalf("%s: test context cancelled waiting for worker: %v", label, t.Context().Err())
+		return nil
+	case <-timer.C:
+		t.Fatalf("%s: timed out after %v waiting for worker completion", label, timeout)
+		return nil
+	}
+}
+
+func waitForPGBlockedCaptureLock(t *testing.T, pool *pgxpool.Pool, label string, earlyExit ...<-chan error) {
 	t.Helper()
 	ctx := t.Context()
 	deadline := time.Now().Add(5 * time.Second)
+	ticker := time.NewTicker(15 * time.Millisecond)
+	defer ticker.Stop()
 	for time.Now().Before(deadline) {
+		for idx, ch := range earlyExit {
+			if ch == nil {
+				continue
+			}
+			select {
+			case err := <-ch:
+				t.Fatalf("%s: worker %d exited early before PostgreSQL lock wait was observed (err=%v)", label, idx, err)
+			default:
+			}
+		}
 		var blocked int
 		err := pool.QueryRow(ctx, `
 			SELECT count(*)
@@ -38,7 +102,11 @@ func waitForPGBlockedCaptureLock(t *testing.T, pool *pgxpool.Pool, label string)
 		if err == nil && blocked > 0 {
 			return
 		}
-		time.Sleep(15 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			t.Fatalf("%s: context cancelled waiting for PostgreSQL lock wait: %v", label, ctx.Err())
+		case <-ticker.C:
+		}
 	}
 	t.Fatalf("%s: timed out waiting for real PostgreSQL LockCaptureSeriesStateForUpdate waiter in pg_locks/pg_stat_activity", label)
 }
@@ -699,20 +767,23 @@ func TestSlice1F5ConfirmWebAgentSeriesZeroDeadlockPostgres(t *testing.T) {
 		f := seedConfirmFixture(t, "f5_det_web_first")
 
 		webHeld := make(chan struct{})
-		releaseWeb := make(chan struct{})
+		var webHeldOnce sync.Once
+		releaseWeb := newIdempotentRelease()
+		defer releaseWeb.Release()
 		agentEnteredAfterCapture := make(chan struct{})
+		var agentEnteredOnce sync.Once
 
 		svcWeb := New(Config{Pool: f.pool})
 		svcWeb.confirmLockHook = func(stage string) {
 			if stage == "web_after_capture_lock" {
-				close(webHeld)
-				<-releaseWeb
+				webHeldOnce.Do(func() { close(webHeld) })
+				releaseWeb.Wait(ctx)
 			}
 		}
 		svcAgent := New(Config{Pool: f.pool})
 		svcAgent.confirmLockHook = func(stage string) {
 			if stage == "agent_after_capture_lock" {
-				close(agentEnteredAfterCapture)
+				agentEnteredOnce.Do(func() { close(agentEnteredAfterCapture) })
 			}
 		}
 
@@ -723,29 +794,29 @@ func TestSlice1F5ConfirmWebAgentSeriesZeroDeadlockPostgres(t *testing.T) {
 		tWeb := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
 		tAgent := tWeb.Add(time.Second)
 
-		var wg sync.WaitGroup
-		var webErr, agentErr error
-		wg.Add(2)
+		webDone := make(chan error, 1)
+		agentDone := make(chan error, 1)
 		go func() {
-			defer wg.Done()
-			_, webErr = svcWeb.ConfirmWebSummaryConfig(ctx, f.tenantID, f.ownerActorID, f.captureID, prep, &tWeb)
+			_, err := svcWeb.ConfirmWebSummaryConfig(ctx, f.tenantID, f.ownerActorID, f.captureID, prep, &tWeb)
+			webDone <- err
 		}()
-		<-webHeld
+		waitForStageOrWorker(t, "web_after_capture_lock", webHeld, webDone, 5*time.Second)
 		go func() {
-			defer wg.Done()
-			_, agentErr = svcAgent.ConfirmAgentSummaryConfig(ctx, f.tenantID, f.ownerActorID, f.captureID, true, &tAgent)
+			_, err := svcAgent.ConfirmAgentSummaryConfig(ctx, f.tenantID, f.ownerActorID, f.captureID, true, &tAgent)
+			agentDone <- err
 		}()
 
 		// Agent MUST be observed actually waiting on PostgreSQL capture_sessions
 		// lock in pg_locks/pg_stat_activity BEFORE LockMeetingSummaryConfig (zero AB/BA cycle!).
-		waitForPGBlockedCaptureLock(t, f.pool, "web_holds_capture_agent_waits")
+		waitForPGBlockedCaptureLock(t, f.pool, "web_holds_capture_agent_waits", webDone, agentDone)
 		select {
 		case <-agentEnteredAfterCapture:
 			t.Fatal("F5 VIOLATION: Agent acquired capture lock while Web still held it")
 		default:
 		}
-		close(releaseWeb)
-		wg.Wait()
+		releaseWeb.Release()
+		webErr := waitForWorkerErr(t, "web_first_confirm", webDone, 5*time.Second)
+		agentErr := waitForWorkerErr(t, "agent_second_confirm", agentDone, 5*time.Second)
 
 		if webErr != nil {
 			t.Fatalf("Web first-confirm failed (possible 40P01 deadlock): %v", webErr)
@@ -764,20 +835,23 @@ func TestSlice1F5ConfirmWebAgentSeriesZeroDeadlockPostgres(t *testing.T) {
 		f := seedConfirmFixture(t, "f5_det_agent_first")
 
 		agentHeld := make(chan struct{})
-		releaseAgent := make(chan struct{})
+		var agentHeldOnce sync.Once
+		releaseAgent := newIdempotentRelease()
+		defer releaseAgent.Release()
 		webEnteredAfterCapture := make(chan struct{})
+		var webEnteredOnce sync.Once
 
 		svcAgent := New(Config{Pool: f.pool})
 		svcAgent.confirmLockHook = func(stage string) {
 			if stage == "agent_after_capture_lock" {
-				close(agentHeld)
-				<-releaseAgent
+				agentHeldOnce.Do(func() { close(agentHeld) })
+				releaseAgent.Wait(ctx)
 			}
 		}
 		svcWeb := New(Config{Pool: f.pool})
 		svcWeb.confirmLockHook = func(stage string) {
 			if stage == "web_after_capture_lock" {
-				close(webEnteredAfterCapture)
+				webEnteredOnce.Do(func() { close(webEnteredAfterCapture) })
 			}
 		}
 
@@ -788,27 +862,27 @@ func TestSlice1F5ConfirmWebAgentSeriesZeroDeadlockPostgres(t *testing.T) {
 		tWeb := time.Date(2026, 12, 29, 12, 5, 0, 0, time.UTC)
 		tAgent := tWeb.Add(time.Second)
 
-		var wg sync.WaitGroup
-		var webErr, agentErr error
-		wg.Add(2)
+		agentDone := make(chan error, 1)
+		webDone := make(chan error, 1)
 		go func() {
-			defer wg.Done()
-			_, agentErr = svcAgent.ConfirmAgentSummaryConfig(ctx, f.tenantID, f.ownerActorID, f.captureID, false, &tAgent)
+			_, err := svcAgent.ConfirmAgentSummaryConfig(ctx, f.tenantID, f.ownerActorID, f.captureID, false, &tAgent)
+			agentDone <- err
 		}()
-		<-agentHeld
+		waitForStageOrWorker(t, "agent_after_capture_lock", agentHeld, agentDone, 5*time.Second)
 		go func() {
-			defer wg.Done()
-			_, webErr = svcWeb.ConfirmWebSummaryConfig(ctx, f.tenantID, f.ownerActorID, f.captureID, prep, &tWeb)
+			_, err := svcWeb.ConfirmWebSummaryConfig(ctx, f.tenantID, f.ownerActorID, f.captureID, prep, &tWeb)
+			webDone <- err
 		}()
 
-		waitForPGBlockedCaptureLock(t, f.pool, "agent_holds_capture_web_waits")
+		waitForPGBlockedCaptureLock(t, f.pool, "agent_holds_capture_web_waits", agentDone, webDone)
 		select {
 		case <-webEnteredAfterCapture:
 			t.Fatal("F5 VIOLATION: Web acquired capture lock while Agent still held it")
 		default:
 		}
-		close(releaseAgent)
-		wg.Wait()
+		releaseAgent.Release()
+		agentErr := waitForWorkerErr(t, "agent_first_confirm", agentDone, 5*time.Second)
+		webErr := waitForWorkerErr(t, "web_second_confirm", webDone, 5*time.Second)
 
 		if agentErr != nil {
 			t.Fatalf("Agent first-confirm failed (possible 40P01 deadlock): %v", agentErr)
@@ -846,27 +920,30 @@ func TestSlice1F5ConfirmWebAgentSeriesZeroDeadlockPostgres(t *testing.T) {
 			tsWeb := time.Now().UTC().Add(-time.Second)
 			tsAgent := time.Now().UTC()
 
-			start := make(chan struct{})
-			var wg sync.WaitGroup
-			var errWeb, errAgent, errSeries error
-			wg.Add(3)
+			start := newIdempotentRelease()
+			defer start.Release()
+			webDone := make(chan error, 1)
+			agentDone := make(chan error, 1)
+			seriesDone := make(chan error, 1)
 			go func() {
-				defer wg.Done()
-				<-start
-				_, errWeb = svcA.ConfirmWebSummaryConfig(ctx, tenantID, aliceAct, capID, prep, &tsWeb)
+				start.Wait(ctx)
+				_, err := svcA.ConfirmWebSummaryConfig(ctx, tenantID, aliceAct, capID, prep, &tsWeb)
+				webDone <- err
 			}()
 			go func() {
-				defer wg.Done()
-				<-start
-				_, errAgent = svcB.ConfirmAgentSummaryConfig(ctx, tenantID, aliceAct, capID, true, &tsAgent)
+				start.Wait(ctx)
+				_, err := svcB.ConfirmAgentSummaryConfig(ctx, tenantID, aliceAct, capID, true, &tsAgent)
+				agentDone <- err
 			}()
 			go func() {
-				defer wg.Done()
-				<-start
-				_, errSeries = svcC.SetMeetingSeries(ctx, tenantID, aliceAct, capID, "cal_series_winner")
+				start.Wait(ctx)
+				_, err := svcC.SetMeetingSeries(ctx, tenantID, aliceAct, capID, "cal_series_winner")
+				seriesDone <- err
 			}()
-			close(start)
-			wg.Wait()
+			start.Release()
+			errWeb := waitForWorkerErr(t, fmt.Sprintf("round_%d_web", round), webDone, 5*time.Second)
+			errAgent := waitForWorkerErr(t, fmt.Sprintf("round_%d_agent", round), agentDone, 5*time.Second)
+			errSeries := waitForWorkerErr(t, fmt.Sprintf("round_%d_series", round), seriesDone, 5*time.Second)
 
 			if errWeb != nil || errAgent != nil || errSeries != nil {
 				t.Fatalf("round %d F5 deadlock/failure: web=%v agent=%v series=%v", round, errWeb, errAgent, errSeries)
@@ -1452,11 +1529,14 @@ func TestSlice1R2P209AndP301IdempotencyStaleTakeoverBoundedWaitAndWaiterRevocati
 	// (b) Slow live winner vs concurrent waiter: bounded ErrIdempotencyInProgress, strictly 1 synthesis call.
 	t.Run("slow_live_winner_bounded_pending_single_synthesis", func(t *testing.T) {
 		synthEntered := make(chan struct{})
-		releaseSynth := make(chan struct{})
+		var synthEnteredOnce sync.Once
+		releaseSynth := newIdempotentRelease()
+		defer releaseSynth.Release()
+
 		synth := &stubPreBriefSynthesizer{
-			fn: func(_ context.Context, _ PreBriefSynthesisRequest) (PreBriefSynthesisOutput, error) {
-				close(synthEntered)
-				<-releaseSynth
+			fn: func(callCtx context.Context, _ PreBriefSynthesisRequest) (PreBriefSynthesisOutput, error) {
+				synthEnteredOnce.Do(func() { close(synthEntered) })
+				releaseSynth.Wait(callCtx)
 				return PreBriefSynthesisOutput{
 					Headline:        "Slow Live Winner",
 					Sections:        []PreBriefSection{{Heading: "Status", Bullets: []string{"Done"}}},
@@ -1483,30 +1563,26 @@ func TestSlice1R2P209AndP301IdempotencyStaleTakeoverBoundedWaitAndWaiterRevocati
 			IdempotencyKey:   "p209-slow-winner-001",
 		}
 		var winnerRes PreMeetingBriefResult
-		var winnerErr error
-		done := make(chan struct{})
+		winnerDone := make(chan error, 1)
 		go func() {
-			defer close(done)
-			winnerRes, winnerErr = svcWinner.GeneratePreMeetingBrief(ctx, req)
+			var err error
+			winnerRes, err = svcWinner.GeneratePreMeetingBrief(ctx, req)
+			winnerDone <- err
 		}()
-		<-synthEntered
+		waitForStageOrWorker(t, "slow_winner_synth_entered", synthEntered, winnerDone, 5*time.Second)
 
 		start := time.Now()
 		_, waitErr := svcWaiter.GeneratePreMeetingBrief(ctx, req)
 		elapsed := time.Since(start)
+		releaseSynth.Release()
+		winnerErr := waitForWorkerErr(t, "slow_live_winner", winnerDone, 5*time.Second)
+
 		if !errors.Is(waitErr, ErrIdempotencyInProgress) {
-			close(releaseSynth)
-			<-done
 			t.Fatalf("P2-09 VIOLATION: expected bounded ErrIdempotencyInProgress, got %v", waitErr)
 		}
 		if elapsed > 2*time.Second {
-			close(releaseSynth)
-			<-done
 			t.Fatalf("P2-09 VIOLATION: waiter did not bound wait (elapsed=%v)", elapsed)
 		}
-
-		close(releaseSynth)
-		<-done
 		if winnerErr != nil || winnerRes.Headline != "Slow Live Winner" {
 			t.Fatalf("live winner failed: res=%+v err=%v", winnerRes, winnerErr)
 		}
@@ -1520,14 +1596,16 @@ func TestSlice1R2P209AndP301IdempotencyStaleTakeoverBoundedWaitAndWaiterRevocati
 	// room access is revoked BEFORE Caller 1 finishes -> Caller 2 rejects fail-closed.
 	t.Run("p301_f1_waiter_revoked_mid_flight_rejects_after_winner_completes", func(t *testing.T) {
 		synthEntered := make(chan struct{})
-		releaseSynth := make(chan struct{})
+		var synthEnteredOnce sync.Once
+		releaseSynth := newIdempotentRelease()
+		defer releaseSynth.Release()
 		waiterObserved := make(chan struct{})
 		var observedOnce sync.Once
 
 		synth := &stubPreBriefSynthesizer{
-			fn: func(_ context.Context, _ PreBriefSynthesisRequest) (PreBriefSynthesisOutput, error) {
-				close(synthEntered)
-				<-releaseSynth
+			fn: func(callCtx context.Context, _ PreBriefSynthesisRequest) (PreBriefSynthesisOutput, error) {
+				synthEnteredOnce.Do(func() { close(synthEntered) })
+				releaseSynth.Wait(callCtx)
 				return PreBriefSynthesisOutput{
 					Headline:        "Mid-Flight Secret Brief",
 					Sections:        []PreBriefSection{{Heading: "Carryover", Bullets: []string{"SECRET-MIDFLIGHT-991"}}},
@@ -1551,31 +1629,31 @@ func TestSlice1R2P209AndP301IdempotencyStaleTakeoverBoundedWaitAndWaiterRevocati
 			LocalOnly:        true,
 			IdempotencyKey:   "p301-f1-midflight-001",
 		}
-		var err1, err2 error
+		done1 := make(chan error, 1)
+		done2 := make(chan error, 1)
 		var res2 PreMeetingBriefResult
-		var wg sync.WaitGroup
-		wg.Add(2)
 		go func() {
-			defer wg.Done()
-			_, err1 = svc1.GeneratePreMeetingBrief(ctx, req)
+			_, err := svc1.GeneratePreMeetingBrief(ctx, req)
+			done1 <- err
 		}()
-		<-synthEntered
+		waitForStageOrWorker(t, "midflight_caller1_synth_entered", synthEntered, done1, 5*time.Second)
 		go func() {
-			defer wg.Done()
-			res2, err2 = svc2.GeneratePreMeetingBrief(ctx, req)
+			var err error
+			res2, err = svc2.GeneratePreMeetingBrief(ctx, req)
+			done2 <- err
 		}()
-		<-waiterObserved
+		waitForStageOrWorker(t, "midflight_caller2_waiter_observed", waiterObserved, done2, 5*time.Second)
 
 		// Revoke Bob's access while Caller 2 is actively waiting on the reserved key.
 		if _, err := pool.Exec(ctx, `
 			INSERT INTO room_member_states(room_id, actor_id, left_at, left_room_seq, participation_epoch_id)
 			VALUES ($1, $2, now() - interval '10 minutes', 9, 'ep_p209_bob')
 		`, roomID, bobAct); err != nil {
-			close(releaseSynth)
 			t.Fatal(err)
 		}
-		close(releaseSynth)
-		wg.Wait()
+		releaseSynth.Release()
+		err1 := waitForWorkerErr(t, "midflight_caller1", done1, 5*time.Second)
+		err2 := waitForWorkerErr(t, "midflight_caller2", done2, 5*time.Second)
 
 		if err1 != nil {
 			t.Fatalf("caller 1 (authorized before revocation) failed: %v", err1)
@@ -1739,4 +1817,590 @@ func TestSlice1R2P303ForcedLocalFailureNeverFallsBackToCloudRuntimePostgres(t *t
 			}
 		})
 	}
+}
+
+// TestSlice1R3P202PerSpeakerBindingPrecedenceUnboundedCorpusAndFailClosedPostgres
+// proves R3 P2-02 closure across three mandatory PG17 regression scenarios:
+//  1. Speaker "Li" bound to doc A ("Li Chen", contacts/li-chen.md) with an
+//     unrelated bare-name lookalike doc B ("Li", contacts/li-wang.md) and NO
+//     request attendees -> ONLY doc A reaches prompt & context (never doc B).
+//  2. >200 unrelated earlier pages (clients/a000.md..a204.md): a bound page at
+//     position >200 resolves via exact lower(page_key), an unambiguous unbound
+//     page at >200 resolves, and a duplicate "Sam" at >200 rejects ambiguity.
+//  3. Deleted/unavailable AND inconsistent (docID != pageKey) explicit bindings
+//     fail closed instead of falling back to an unrelated bare-name page.
+func TestSlice1R3P202PerSpeakerBindingPrecedenceUnboundedCorpusAndFailClosedPostgres(t *testing.T) {
+	t.Parallel()
+	pool := meetingWorkspacePostgresSuite.Pool(t)
+	ctx := t.Context()
+
+	seedOwnerWiki := func(t *testing.T, tenantID, accID, actID, roomID, wikiID string) func(docID, pageKey, title, md, status string) {
+		t.Helper()
+		seedSlice1ActorRoom(t, pool, tenantID, accID, actID, "Alice", roomID)
+		if _, err := pool.Exec(ctx, `
+			INSERT INTO personal_wikis(id, tenant_id, owner_actor_id)
+			VALUES ($1, $2, $3)
+		`, wikiID, tenantID, actID); err != nil {
+			t.Fatal(err)
+		}
+		return func(docID, pageKey, title, md, status string) {
+			t.Helper()
+			if _, err := pool.Exec(ctx, `
+				INSERT INTO documents(id, tenant_id, title, format, owner_actor_id, owner_actor_kind, creator_actor_id, creator_actor_kind, status)
+				VALUES ($1, $2, $3, 'markdown', $4, 'human', $4, 'human', $5)
+			`, docID, tenantID, title, actID, status); err != nil {
+				t.Fatalf("seed doc %s: %v", docID, err)
+			}
+			if _, err := pool.Exec(ctx, `
+				INSERT INTO document_texts(document_id, tenant_id, source_kind, source_id, status, search_text, markdown, markdown_sha256)
+				VALUES ($1, $2, 'native_body', 'seq:1', 'ready', $3, $3, repeat('a', 64))
+			`, docID, tenantID, md); err != nil {
+				t.Fatalf("seed text %s: %v", docID, err)
+			}
+			if _, err := pool.Exec(ctx, `
+				INSERT INTO document_context_bindings(id, tenant_id, document_id, binding_kind, wiki_id, status, role)
+				VALUES ('bind_' || $1, $2, $1, 'wiki_page', $3, 'active', 'viewer')
+			`, docID, tenantID, wikiID); err != nil {
+				t.Fatalf("seed binding %s: %v", docID, err)
+			}
+			if _, err := pool.Exec(ctx, `
+				INSERT INTO document_wiki_pages(wiki_id, tenant_id, page_key, document_id)
+				VALUES ($1, $2, $3, $4)
+			`, wikiID, tenantID, pageKey, docID); err != nil {
+				t.Fatalf("seed wiki page %s: %v", pageKey, err)
+			}
+		}
+	}
+
+	t.Run("bound_speaker_different_title_excludes_bare_name_lookalike", func(t *testing.T) {
+		t.Parallel()
+		const (
+			tenantID = "ten_r3_p202_prec"
+			accID    = "acc_r3_p202_prec"
+			actID    = "act_r3_p202_prec"
+			roomID   = "rm_r3_p202_prec"
+			wikiID   = "pwiki_r3_p202_prec"
+			seriesID = "cal_r3_p202_prec"
+			capID    = "cap_r3_p202_prec"
+		)
+		seedPage := seedOwnerWiki(t, tenantID, accID, actID, roomID, wikiID)
+		seedSlice1Capture(t, pool, tenantID, roomID, actID, capID, "vs_r3_p202_prec", seriesID,
+			`{"title":"Sync","sections":[{"heading":"Notes","bullets":["Checked status"]}]}`,
+			time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC), false)
+
+		seedPage("doc_r3_li_a", "contacts/li-chen.md", "Li Chen", "MARKER-A-BOUND-LI-CHEN-301", "active")
+		seedPage("doc_r3_li_b", "contacts/li-wang.md", "Li", "MARKER-B-UNRELATED-BARE-LI-302", "active")
+
+		if _, err := pool.Exec(ctx, `
+			INSERT INTO meeting_speaker_bindings(tenant_id, owner_actor_id, capture_session_id, speaker_id, display_name, contact_document_id, is_self)
+			VALUES ($1, $2, $3, 'spk_li', 'Li', 'doc_r3_li_a', false)
+		`, tenantID, actID, capID); err != nil {
+			t.Fatal(err)
+		}
+
+		for _, tc := range []struct {
+			name      string
+			attendees []string
+		}{
+			{"no_request_attendees", nil},
+			{"request_attendee_repeats_bound_name", []string{"Li"}},
+		} {
+			var capturedPrompt string
+			synth := &stubPreBriefSynthesizer{
+				fn: func(_ context.Context, req PreBriefSynthesisRequest) (PreBriefSynthesisOutput, error) {
+					capturedPrompt = req.Input
+					return PreBriefSynthesisOutput{
+						Headline:        "Precedence Brief",
+						Sections:        []PreBriefSection{{Heading: "Context", Bullets: []string{"OK"}}},
+						SuggestedAgenda: []string{"Agenda"},
+						ModelName:       "local-test",
+					}, nil
+				},
+			}
+			svc := New(Config{Pool: pool, PreBriefLocalSynthesizer: synth})
+			res, err := svc.GeneratePreMeetingBrief(ctx, GeneratePreBriefInput{
+				AccountID:        accID,
+				TenantID:         tenantID,
+				OwnerActorID:     actID,
+				CalendarSeriesID: seriesID,
+				Attendees:        tc.attendees,
+				ForceRegenerate:  true,
+				LocalOnly:        true,
+			})
+			if err != nil {
+				t.Fatalf("%s: GeneratePreMeetingBrief: %v", tc.name, err)
+			}
+			if !strings.Contains(capturedPrompt, "MARKER-A-BOUND-LI-CHEN-301") {
+				t.Fatalf("%s: bound doc A missing from prompt:\n%s", tc.name, capturedPrompt)
+			}
+			if strings.Contains(capturedPrompt, "MARKER-B-UNRELATED-BARE-LI-302") {
+				t.Fatalf("P2-02 VIOLATION (%s): bare-name lookalike doc B leaked into prompt:\n%s", tc.name, capturedPrompt)
+			}
+			if len(res.AttendeeContext) != 1 || res.AttendeeContext[0].DocumentID != "doc_r3_li_a" {
+				t.Fatalf("P2-02 VIOLATION (%s): expected only doc_r3_li_a in AttendeeContext, got %+v", tc.name, res.AttendeeContext)
+			}
+		}
+	})
+
+	t.Run("over_200_pages_resolves_late_bound_page_and_detects_late_duplicate_ambiguity", func(t *testing.T) {
+		t.Parallel()
+		const (
+			tenantID = "ten_r3_p202_200"
+			accID    = "acc_r3_p202_200"
+			actID    = "act_r3_p202_200"
+			roomID   = "rm_r3_p202_200"
+			wikiID   = "pwiki_r3_p202_200"
+			seriesID = "cal_r3_p202_200"
+			capID    = "cap_r3_p202_200"
+		)
+		seedPage := seedOwnerWiki(t, tenantID, accID, actID, roomID, wikiID)
+		seedSlice1Capture(t, pool, tenantID, roomID, actID, capID, "vs_r3_p202_200", seriesID,
+			`{"title":"Large Wiki Sync","sections":[{"heading":"Notes","bullets":["Scale test"]}]}`,
+			time.Date(2026, 12, 24, 11, 0, 0, 0, time.UTC), false)
+
+		// Seed 205 earlier pages (clients/a000..a204) PLUS first duplicate "Sam" at position 0.
+		seedPage("doc_r3_sam_early", "clients/a000-sam-early.md", "Sam", "MARKER-SAM-EARLY-304", "active")
+		for i := range 205 {
+			seedPage(
+				fmt.Sprintf("doc_r3_pad_%03d", i),
+				fmt.Sprintf("clients/a%03d-filler.md", i+1),
+				fmt.Sprintf("Filler Client %03d", i+1),
+				fmt.Sprintf("Filler body %03d", i+1),
+				"active",
+			)
+		}
+		// Pages strictly past position 205 in page_key order:
+		seedPage("doc_r3_zara_bound", "contacts/z-bound-over-200.md", "Zara Bound", "MARKER-ZARA-OVER-200-303", "active")
+		seedPage("doc_r3_sam_late", "contacts/z-sam-late.md", "Sam", "MARKER-SAM-LATE-305", "active")
+		seedPage("doc_r3_zoe_unique", "contacts/z-unique-over-200.md", "Zoe Unique", "MARKER-ZOE-OVER-200-306", "active")
+
+		// Bind speaker "Zara" via exact wiki_contact_id (testing case-insensitive lower(page_key) parity).
+		if _, err := pool.Exec(ctx, `
+			INSERT INTO meeting_speaker_bindings(tenant_id, owner_actor_id, capture_session_id, speaker_id, display_name, wiki_contact_id, is_self)
+			VALUES ($1, $2, $3, 'spk_zara', 'Zara', 'Contacts/Z-Bound-Over-200.md', false)
+		`, tenantID, actID, capID); err != nil {
+			t.Fatal(err)
+		}
+
+		var capturedPrompt string
+		synth := &stubPreBriefSynthesizer{
+			fn: func(_ context.Context, req PreBriefSynthesisRequest) (PreBriefSynthesisOutput, error) {
+				capturedPrompt = req.Input
+				return PreBriefSynthesisOutput{
+					Headline:        "Unbounded Corpus Brief",
+					Sections:        []PreBriefSection{{Heading: "Context", Bullets: []string{"OK"}}},
+					SuggestedAgenda: []string{"Agenda"},
+					ModelName:       "local-test",
+				}, nil
+			},
+		}
+		svc := New(Config{Pool: pool, PreBriefLocalSynthesizer: synth})
+		res, err := svc.GeneratePreMeetingBrief(ctx, GeneratePreBriefInput{
+			AccountID:        accID,
+			TenantID:         tenantID,
+			OwnerActorID:     actID,
+			CalendarSeriesID: seriesID,
+			Attendees:        []string{"Sam", "Zoe Unique"},
+			LocalOnly:        true,
+		})
+		if err != nil {
+			t.Fatalf("GeneratePreMeetingBrief: %v", err)
+		}
+		if !strings.Contains(capturedPrompt, "MARKER-ZARA-OVER-200-303") {
+			t.Fatalf("P2-02 VIOLATION: bound page past 200 rows missing from prompt:\n%s", capturedPrompt)
+		}
+		if !strings.Contains(capturedPrompt, "MARKER-ZOE-OVER-200-306") {
+			t.Fatalf("P2-02 VIOLATION: unique unbound page past 200 rows missing from prompt:\n%s", capturedPrompt)
+		}
+		for _, forbidden := range []string{"MARKER-SAM-EARLY-304", "MARKER-SAM-LATE-305"} {
+			if strings.Contains(capturedPrompt, forbidden) {
+				t.Fatalf("P2-02 VIOLATION: duplicate Sam across >200 boundary falsely matched %q:\n%s", forbidden, capturedPrompt)
+			}
+		}
+		if len(res.AttendeeContext) != 2 {
+			t.Fatalf("expected exactly 2 attendee contexts (Zara bound + Zoe unique), got %+v", res.AttendeeContext)
+		}
+	})
+
+	t.Run("deleted_and_inconsistent_explicit_bindings_fail_closed", func(t *testing.T) {
+		t.Parallel()
+		const (
+			tenantID = "ten_r3_p202_closed"
+			accID    = "acc_r3_p202_closed"
+			actID    = "act_r3_p202_closed"
+			roomID   = "rm_r3_p202_closed"
+			wikiID   = "pwiki_r3_p202_closed"
+			seriesID = "cal_r3_p202_closed"
+			capID    = "cap_r3_p202_closed"
+		)
+		seedPage := seedOwnerWiki(t, tenantID, accID, actID, roomID, wikiID)
+		seedSlice1Capture(t, pool, tenantID, roomID, actID, capID, "vs_r3_p202_closed", seriesID,
+			`{"title":"Fail Closed Sync","sections":[{"heading":"Notes","bullets":["Check"]}]}`,
+			time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC), false)
+
+		// Pat's bound doc is trashed after creation, while an unrelated bare-name "Pat" page is active.
+		seedPage("doc_r3_pat_deleted", "contacts/pat-real.md", "Pat Real", "MARKER-PAT-TRASHED-307", "active")
+		if _, err := pool.Exec(ctx, `
+			UPDATE documents SET status = 'trashed', trashed_at = now(), updated_at = now() WHERE id = 'doc_r3_pat_deleted'
+		`); err != nil {
+			t.Fatal(err)
+		}
+		seedPage("doc_r3_pat_lookalike", "contacts/pat-other.md", "Pat", "MARKER-PAT-LOOKALIKE-308", "active")
+
+		// Morgan's explicit binding references a nonexistent wiki_contact_id while an unrelated bare-name "Morgan" page is active.
+		seedPage("doc_r3_morgan_lookalike", "contacts/morgan-other.md", "Morgan", "MARKER-MORGAN-LOOKALIKE-312", "active")
+
+		// Quinn's explicit binding has inconsistent docID (quinn-a) vs pageKey (quinn-b), plus a bare-name lookalike.
+		seedPage("doc_r3_quinn_a", "contacts/quinn-a.md", "Quinn A", "MARKER-QUINN-A-309", "active")
+		seedPage("doc_r3_quinn_b", "contacts/quinn-b.md", "Quinn B", "MARKER-QUINN-B-310", "active")
+		seedPage("doc_r3_quinn_c", "contacts/quinn-c.md", "Quinn", "MARKER-QUINN-LOOKALIKE-311", "active")
+
+		if _, err := pool.Exec(ctx, `
+			INSERT INTO meeting_speaker_bindings(tenant_id, owner_actor_id, capture_session_id, speaker_id, display_name, contact_document_id, wiki_contact_id, is_self)
+			VALUES ($1, $2, $3, 'spk_pat', 'Pat', 'doc_r3_pat_deleted', NULL, false),
+			       ($1, $2, $3, 'spk_morgan', 'Morgan', NULL, 'contacts/morgan-missing.md', false),
+			       ($1, $2, $3, 'spk_quinn', 'Quinn', 'doc_r3_quinn_a', 'contacts/quinn-b.md', false)
+		`, tenantID, actID, capID); err != nil {
+			t.Fatal(err)
+		}
+
+		var capturedPrompt string
+		synth := &stubPreBriefSynthesizer{
+			fn: func(_ context.Context, req PreBriefSynthesisRequest) (PreBriefSynthesisOutput, error) {
+				capturedPrompt = req.Input
+				return PreBriefSynthesisOutput{
+					Headline:        "Fail Closed Brief",
+					Sections:        []PreBriefSection{{Heading: "Context", Bullets: []string{"OK"}}},
+					SuggestedAgenda: []string{"Agenda"},
+					ModelName:       "local-test",
+				}, nil
+			},
+		}
+		svc := New(Config{Pool: pool, PreBriefLocalSynthesizer: synth})
+		res, err := svc.GeneratePreMeetingBrief(ctx, GeneratePreBriefInput{
+			AccountID:        accID,
+			TenantID:         tenantID,
+			OwnerActorID:     actID,
+			CalendarSeriesID: seriesID,
+			Attendees:        []string{"Pat", "Morgan", "Quinn"},
+			LocalOnly:        true,
+		})
+		if err != nil {
+			t.Fatalf("GeneratePreMeetingBrief: %v", err)
+		}
+		for _, forbidden := range []string{
+			"MARKER-PAT-TRASHED-307",
+			"MARKER-PAT-LOOKALIKE-308",
+			"MARKER-MORGAN-LOOKALIKE-312",
+			"MARKER-QUINN-A-309",
+			"MARKER-QUINN-B-310",
+			"MARKER-QUINN-LOOKALIKE-311",
+		} {
+			if strings.Contains(capturedPrompt, forbidden) {
+				t.Fatalf("P2-02 FAIL-CLOSED VIOLATION: forbidden marker %q leaked into prompt:\n%s", forbidden, capturedPrompt)
+			}
+		}
+		if len(res.AttendeeContext) != 0 {
+			t.Fatalf("P2-02 FAIL-CLOSED VIOLATION: expected 0 attendee contexts, got %+v", res.AttendeeContext)
+		}
+	})
+}
+
+// TestSlice1R3P209LiveLeaseRenewalOldOwnerRaceAndAdvisoryLockBudgetPostgres
+// proves R3 P2-09 closure across all three mandatory PG17 regression scenarios:
+//  1. Live winner outlasting >2.5*TTL via token-fenced lease heartbeat renewal:
+//     waiter retrying at 1.5*TTL NEVER steals lease or triggers double synthesis
+//     (strictly 1 synthesis call and 1 persisted brief).
+//  2. Abandoned reservation taken over by replacement B while old owner A runs
+//     releaseIdempotencyReservationDetached WHILE B is STILL in state='reserved':
+//     0 rows deleted and B completes cleanly.
+//  3. Advisory lock held in a separate tx longer than waiter budget: waiter
+//     returns ErrIdempotencyInProgress strictly within budget (before lock release).
+func TestSlice1R3P209LiveLeaseRenewalOldOwnerRaceAndAdvisoryLockBudgetPostgres(t *testing.T) {
+	t.Parallel()
+	pool := meetingWorkspacePostgresSuite.Pool(t)
+	ctx := t.Context()
+
+	const (
+		tenantID = "ten_r3_p209"
+		aliceAcc = "acc_r3_p209"
+		aliceAct = "act_r3_p209"
+		roomID   = "rm_r3_p209"
+		seriesID = "cal_r3_p209"
+		srcCapID = "cap_r3_p209_src"
+	)
+	seedSlice1ActorRoom(t, pool, tenantID, aliceAcc, aliceAct, "Alice", roomID)
+	seedSlice1Capture(t, pool, tenantID, roomID, aliceAct, srcCapID, "vs_r3_p209", seriesID,
+		`{"title":"Lease Renewal Sync","sections":[{"heading":"Decisions","bullets":["Keep single synthesis"]}]}`,
+		time.Now().UTC().Add(-2*time.Hour), false)
+
+	t.Run("live_winner_outlasts_short_ttl_with_heartbeat_strictly_one_synthesis", func(t *testing.T) {
+		synthEntered := make(chan struct{})
+		var synthEnteredOnce sync.Once
+		releaseSynth := newIdempotentRelease()
+		defer releaseSynth.Release()
+
+		synth := &stubPreBriefSynthesizer{
+			fn: func(callCtx context.Context, _ PreBriefSynthesisRequest) (PreBriefSynthesisOutput, error) {
+				synthEnteredOnce.Do(func() { close(synthEntered) })
+				releaseSynth.Wait(callCtx)
+				return PreBriefSynthesisOutput{
+					Headline:        "Renewed Live Winner Brief",
+					Sections:        []PreBriefSection{{Heading: "Status", Bullets: []string{"Single synthesis"}}},
+					SuggestedAgenda: []string{"Review"},
+					ModelName:       "local-renewed",
+				}, nil
+			},
+		}
+
+		const (
+			shortTTL      = 300 * time.Millisecond
+			renewInterval = 70 * time.Millisecond
+		)
+		svcWinner := New(Config{Pool: pool, PreBriefLocalSynthesizer: synth})
+		svcWinner.idemStaleTTL = shortTTL
+		svcWinner.idemRenewInterval = renewInterval
+		svcWinner.idemWaitTimeout = 2 * time.Second
+
+		svcWaiterBounded := New(Config{Pool: pool, PreBriefLocalSynthesizer: synth})
+		svcWaiterBounded.idemStaleTTL = shortTTL
+		svcWaiterBounded.idemRenewInterval = renewInterval
+		svcWaiterBounded.idemWaitTimeout = 150 * time.Millisecond
+
+		svcWaiterReplay := New(Config{Pool: pool, PreBriefLocalSynthesizer: synth})
+		svcWaiterReplay.idemStaleTTL = shortTTL
+		svcWaiterReplay.idemRenewInterval = renewInterval
+		svcWaiterReplay.idemWaitTimeout = 2 * time.Second
+
+		req := GeneratePreBriefInput{
+			AccountID:        aliceAcc,
+			TenantID:         tenantID,
+			OwnerActorID:     aliceAct,
+			CalendarSeriesID: seriesID,
+			MeetingTitle:     "Live Heartbeat Outlast TTL",
+			LocalOnly:        true,
+			IdempotencyKey:   "r3-p209-heartbeat-live-001",
+		}
+		var winnerRes PreMeetingBriefResult
+		winnerDone := make(chan error, 1)
+		go func() {
+			var err error
+			winnerRes, err = svcWinner.GeneratePreMeetingBrief(ctx, req)
+			winnerDone <- err
+		}()
+		waitForStageOrWorker(t, "heartbeat_winner_synth_entered", synthEntered, winnerDone, 5*time.Second)
+
+		// Hold winner well past 1.5*TTL before waiters arrive (renewal keeps lease alive).
+		time.Sleep(480 * time.Millisecond)
+
+		// Waiter 1 arrives at ~1.6*TTL with short wait budget -> MUST get ErrIdempotencyInProgress, NEVER steal!
+		_, errBounded := svcWaiterBounded.GeneratePreMeetingBrief(ctx, req)
+		if !errors.Is(errBounded, ErrIdempotencyInProgress) {
+			t.Fatalf("P2-09 VIOLATION: waiter after 1.6*TTL expected ErrIdempotencyInProgress, got %v (calls=%d)", errBounded, synth.calls.Load())
+		}
+
+		// Launch Waiter 2 and hold winner until >2.6*TTL total (~850ms) before releasing.
+		var replayRes PreMeetingBriefResult
+		replayDone := make(chan error, 1)
+		go func() {
+			var err error
+			replayRes, err = svcWaiterReplay.GeneratePreMeetingBrief(ctx, req)
+			replayDone <- err
+		}()
+		time.Sleep(250 * time.Millisecond)
+		releaseSynth.Release()
+
+		winnerErr := waitForWorkerErr(t, "heartbeat_winner", winnerDone, 5*time.Second)
+		replayErr := waitForWorkerErr(t, "heartbeat_waiter_replay", replayDone, 5*time.Second)
+		if winnerErr != nil || winnerRes.ID == "" {
+			t.Fatalf("heartbeat winner failed: res=%+v err=%v", winnerRes, winnerErr)
+		}
+		if replayErr != nil || replayRes.ID != winnerRes.ID {
+			t.Fatalf("heartbeat replay waiter failed: res=%+v wantID=%s err=%v", replayRes, winnerRes.ID, replayErr)
+		}
+		if synth.calls.Load() != 1 {
+			t.Fatalf("P2-09 VIOLATION: expected strictly 1 synthesis call across live lease renewal, got %d", synth.calls.Load())
+		}
+		var briefCount int
+		if err := pool.QueryRow(ctx, `
+			SELECT count(*) FROM meeting_pre_briefs
+			WHERE tenant_id = $1 AND owner_actor_id = $2 AND calendar_series_id = $3 AND headline = 'Renewed Live Winner Brief'
+		`, tenantID, aliceAct, seriesID).Scan(&briefCount); err != nil {
+			t.Fatal(err)
+		}
+		if briefCount != 1 {
+			t.Fatalf("expected strictly 1 persisted brief row, got %d", briefCount)
+		}
+	})
+
+	t.Run("old_owner_release_while_replacement_still_reserved_deletes_zero_rows", func(t *testing.T) {
+		synthEntered := make(chan struct{})
+		var synthEnteredOnce sync.Once
+		releaseSynth := newIdempotentRelease()
+		defer releaseSynth.Release()
+
+		synth := &stubPreBriefSynthesizer{
+			fn: func(callCtx context.Context, _ PreBriefSynthesisRequest) (PreBriefSynthesisOutput, error) {
+				synthEnteredOnce.Do(func() { close(synthEntered) })
+				releaseSynth.Wait(callCtx)
+				return PreBriefSynthesisOutput{
+					Headline:        "Replacement Winner Brief",
+					Sections:        []PreBriefSection{{Heading: "Status", Bullets: []string{"Recovered"}}},
+					SuggestedAgenda: []string{"Review"},
+					ModelName:       "local-replace",
+				}, nil
+			},
+		}
+		svcNew := New(Config{Pool: pool, PreBriefLocalSynthesizer: synth})
+		svcNew.idemStaleTTL = 2 * time.Second
+		svcNew.idemRenewInterval = 500 * time.Millisecond
+		svcOld := New(Config{Pool: pool})
+
+		req := GeneratePreBriefInput{
+			AccountID:        aliceAcc,
+			TenantID:         tenantID,
+			OwnerActorID:     aliceAct,
+			CalendarSeriesID: seriesID,
+			MeetingTitle:     "Old Owner Race While Reserved",
+			LocalOnly:        true,
+			IdempotencyKey:   "r3-p209-old-owner-race-001",
+		}
+		idemKey := idempotency.ActorKey(aliceAct, "generatePreMeetingBrief:"+seriesID, req.IdempotencyKey)
+		reqHash := idempotency.HashRequest(struct {
+			TenantID         string   `json:"tenant_id"`
+			CalendarSeriesID string   `json:"calendar_series_id"`
+			TargetMeetingID  string   `json:"target_meeting_id"`
+			MeetingTitle     string   `json:"meeting_title"`
+			Attendees        []string `json:"attendees"`
+			ScheduledFor     string   `json:"scheduled_for"`
+			OutputLanguage   string   `json:"output_language"`
+			MaxPriorMeetings int      `json:"max_prior_meetings"`
+			TriggerKind      string   `json:"trigger_kind"`
+			ForceRegenerate  bool     `json:"force_regenerate"`
+			LocalOnly        bool     `json:"local_only"`
+		}{
+			TenantID:         tenantID,
+			CalendarSeriesID: seriesID,
+			MeetingTitle:     "Old Owner Race While Reserved",
+			Attendees:        []string{},
+			MaxPriorMeetings: MaxPreBriefPriorMeetings,
+			TriggerKind:      "on_demand",
+			LocalOnly:        true,
+		})
+		const oldToken = "mpb_res_expired_old_owner"
+		if _, err := pool.Exec(ctx, `
+			INSERT INTO command_replays(scope, operation, key, request_hash, state, resource_id, response_status, created_at)
+			VALUES ($1, $2, $3, $4, 'reserved', $5, 202, clock_timestamp() - interval '10 seconds')
+		`, idemKey.Scope, idemKey.Operation, idemKey.Key, reqHash, oldToken); err != nil {
+			t.Fatal(err)
+		}
+
+		var newRes PreMeetingBriefResult
+		newDone := make(chan error, 1)
+		go func() {
+			var err error
+			newRes, err = svcNew.GeneratePreMeetingBrief(ctx, req)
+			newDone <- err
+		}()
+		waitForStageOrWorker(t, "replacement_synth_entered", synthEntered, newDone, 5*time.Second)
+
+		// Verify replacement B currently owns the row in state='reserved'.
+		var stateBefore, tokenBefore string
+		if err := pool.QueryRow(ctx, `
+			SELECT state, resource_id FROM command_replays
+			WHERE scope = $1 AND operation = $2 AND key = $3
+		`, idemKey.Scope, idemKey.Operation, idemKey.Key).Scan(&stateBefore, &tokenBefore); err != nil {
+			t.Fatal(err)
+		}
+		if stateBefore != "reserved" || tokenBefore == "" || tokenBefore == oldToken {
+			t.Fatalf("expected replacement reservation with fresh token, got state=%q token=%q", stateBefore, tokenBefore)
+		}
+
+		// Old owner A runs cleanup release WHILE replacement B is STILL reserved!
+		svcOld.releaseIdempotencyReservationDetached(ctx, idemKey, oldToken)
+
+		// Replacement row MUST still exist untouched in state='reserved' with B's token!
+		var stateAfter, tokenAfter string
+		if err := pool.QueryRow(ctx, `
+			SELECT state, resource_id FROM command_replays
+			WHERE scope = $1 AND operation = $2 AND key = $3
+		`, idemKey.Scope, idemKey.Operation, idemKey.Key).Scan(&stateAfter, &tokenAfter); err != nil {
+			t.Fatalf("P2-09 VIOLATION: old owner release deleted replacement's active reservation: %v", err)
+		}
+		if stateAfter != "reserved" || tokenAfter != tokenBefore {
+			t.Fatalf("P2-09 VIOLATION: replacement reservation disturbed: state=%q token=%q want %q", stateAfter, tokenAfter, tokenBefore)
+		}
+
+		releaseSynth.Release()
+		newErr := waitForWorkerErr(t, "replacement_winner", newDone, 5*time.Second)
+		if newErr != nil || newRes.Headline != "Replacement Winner Brief" {
+			t.Fatalf("replacement winner failed to complete: res=%+v err=%v", newRes, newErr)
+		}
+		replayed, err := svcNew.GeneratePreMeetingBrief(ctx, req)
+		if err != nil || replayed.ID != newRes.ID || synth.calls.Load() != 1 {
+			t.Fatalf("post-recovery replay mismatch: id=%s want=%s calls=%d err=%v", replayed.ID, newRes.ID, synth.calls.Load(), err)
+		}
+	})
+
+	t.Run("advisory_lock_held_longer_than_waiter_budget_returns_in_progress_within_budget", func(t *testing.T) {
+		synth := &stubPreBriefSynthesizer{}
+		svcWaiter := New(Config{Pool: pool, PreBriefLocalSynthesizer: synth})
+		svcWaiter.idemWaitTimeout = 220 * time.Millisecond
+
+		req := GeneratePreBriefInput{
+			AccountID:        aliceAcc,
+			TenantID:         tenantID,
+			OwnerActorID:     aliceAct,
+			CalendarSeriesID: seriesID,
+			MeetingTitle:     "Advisory Lock Budget Guard",
+			LocalOnly:        true,
+			IdempotencyKey:   "r3-p209-advisory-budget-001",
+		}
+		idemKey := idempotency.ActorKey(aliceAct, "generatePreMeetingBrief:"+seriesID, req.IdempotencyKey)
+
+		lockHeld := make(chan struct{})
+		releaseLock := newIdempotentRelease()
+		defer releaseLock.Release()
+		holderDone := make(chan error, 1)
+
+		go func() {
+			tx, err := pool.Begin(ctx)
+			if err != nil {
+				holderDone <- err
+				return
+			}
+			defer func() { _ = tx.Rollback(context.Background()) }()
+			if err := idempotency.Lock(ctx, tx, idemKey); err != nil {
+				holderDone <- err
+				return
+			}
+			close(lockHeld)
+			// Hold advisory lock for 900ms (or until test releases early).
+			holdTimer := time.NewTimer(900 * time.Millisecond)
+			defer holdTimer.Stop()
+			select {
+			case <-releaseLock.ch:
+			case <-ctx.Done():
+			case <-holdTimer.C:
+			}
+			holderDone <- tx.Rollback(ctx)
+		}()
+		waitForStageOrWorker(t, "advisory_lock_held", lockHeld, holderDone, 5*time.Second)
+
+		start := time.Now()
+		_, waitErr := svcWaiter.GeneratePreMeetingBrief(ctx, req)
+		elapsed := time.Since(start)
+		releaseLock.Release()
+		_ = waitForWorkerErr(t, "advisory_lock_holder", holderDone, 5*time.Second)
+
+		if !errors.Is(waitErr, ErrIdempotencyInProgress) {
+			t.Fatalf("P2-09 VIOLATION: expected ErrIdempotencyInProgress when advisory lock exceeds budget, got %v", waitErr)
+		}
+		if elapsed >= 750*time.Millisecond {
+			t.Fatalf("P2-09 VIOLATION: waiter blocked past advertised budget while advisory lock was held (elapsed=%v, budget=%v)", elapsed, svcWaiter.idemWaitTimeout)
+		}
+		if synth.calls.Load() != 0 {
+			t.Fatalf("expected 0 synthesis calls when waiter timed out on advisory lock, got %d", synth.calls.Load())
+		}
+	})
 }

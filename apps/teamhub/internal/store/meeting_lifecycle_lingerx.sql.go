@@ -835,6 +835,80 @@ func (q *Queries) ListMeetingSeriesHistory(ctx context.Context, arg ListMeetingS
 	return items, nil
 }
 
+const listOwnerBoundPersonalWikiPages = `-- name: ListOwnerBoundPersonalWikiPages :many
+SELECT
+    page.page_key,
+    page.document_id,
+    COALESCE(doc.title, '')::text AS title,
+    left(COALESCE(dt.markdown, ''), 4000)::text AS markdown
+FROM public.personal_wikis wiki
+JOIN public.document_wiki_pages page
+  ON page.wiki_id = wiki.id
+ AND page.tenant_id = wiki.tenant_id
+JOIN public.documents doc
+  ON doc.id = page.document_id
+ AND doc.tenant_id = page.tenant_id
+ AND doc.status = 'active'
+LEFT JOIN public.document_texts dt
+  ON dt.document_id = doc.id
+ AND dt.tenant_id = doc.tenant_id
+WHERE wiki.tenant_id = $1::text
+  AND wiki.owner_actor_id = $2::text
+  AND wiki.deleted_at IS NULL
+  AND (
+      page.document_id = ANY($3::text[])
+      OR lower(page.page_key) = ANY($4::text[])
+  )
+ORDER BY page.page_key COLLATE "C"
+`
+
+type ListOwnerBoundPersonalWikiPagesParams struct {
+	TenantID     string   `json:"tenant_id"`
+	OwnerActorID string   `json:"owner_actor_id"`
+	DocumentIds  []string `json:"document_ids"`
+	PageKeys     []string `json:"page_keys"`
+}
+
+type ListOwnerBoundPersonalWikiPagesRow struct {
+	PageKey    string `json:"page_key"`
+	DocumentID string `json:"document_id"`
+	Title      string `json:"title"`
+	Markdown   string `json:"markdown"`
+}
+
+// Resolves explicitly bound Personal Wiki pages strictly scoped to the
+// authenticated Human owner inside tenant_id by exact document_id or exact
+// lower(page_key) (aligned with VerifyOwnerWikiContact), with no 200-row cap.
+func (q *Queries) ListOwnerBoundPersonalWikiPages(ctx context.Context, arg ListOwnerBoundPersonalWikiPagesParams) ([]ListOwnerBoundPersonalWikiPagesRow, error) {
+	rows, err := q.db.Query(ctx, listOwnerBoundPersonalWikiPages,
+		arg.TenantID,
+		arg.OwnerActorID,
+		arg.DocumentIds,
+		arg.PageKeys,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListOwnerBoundPersonalWikiPagesRow{}
+	for rows.Next() {
+		var i ListOwnerBoundPersonalWikiPagesRow
+		if err := rows.Scan(
+			&i.PageKey,
+			&i.DocumentID,
+			&i.Title,
+			&i.Markdown,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listOwnerOpenTrackingItemsForMeetings = `-- name: ListOwnerOpenTrackingItemsForMeetings :many
 SELECT
     ti.id,
@@ -918,56 +992,96 @@ func (q *Queries) ListOwnerOpenTrackingItemsForMeetings(ctx context.Context, arg
 	return items, nil
 }
 
-const listOwnerPersonalWikiAttendeePages = `-- name: ListOwnerPersonalWikiAttendeePages :many
+const listOwnerUnambiguousPersonalWikiAttendeePages = `-- name: ListOwnerUnambiguousPersonalWikiAttendeePages :many
+WITH candidates AS (
+    SELECT DISTINCT unnest($1::text[]) AS candidate_token
+),
+eligible_pages AS (
+    SELECT
+        page.page_key,
+        page.document_id,
+        COALESCE(doc.title, '')::text AS title,
+        left(COALESCE(dt.markdown, ''), 4000)::text AS markdown,
+        btrim(regexp_replace(lower(COALESCE(doc.title, '')), '[[:space:]_-]+', ' ', 'g')) AS norm_title,
+        btrim(regexp_replace(
+            regexp_replace(
+                regexp_replace(lower(page.page_key), '^.*/', ''),
+                '\.md$',
+                ''
+            ),
+            '[[:space:]_-]+',
+            ' ',
+            'g'
+        )) AS final_slug
+    FROM public.personal_wikis wiki
+    JOIN public.document_wiki_pages page
+      ON page.wiki_id = wiki.id
+     AND page.tenant_id = wiki.tenant_id
+    JOIN public.documents doc
+      ON doc.id = page.document_id
+     AND doc.tenant_id = page.tenant_id
+     AND doc.status = 'active'
+    LEFT JOIN public.document_texts dt
+      ON dt.document_id = doc.id
+     AND dt.tenant_id = doc.tenant_id
+    WHERE wiki.tenant_id = $2::text
+      AND wiki.owner_actor_id = $3::text
+      AND wiki.deleted_at IS NULL
+      AND page.page_key ~* '^/?(contacts|clients)/'
+),
+matched AS (
+    SELECT
+        c.candidate_token,
+        ep.page_key,
+        ep.document_id,
+        ep.title,
+        ep.markdown,
+        COUNT(*) OVER (PARTITION BY c.candidate_token)::integer AS match_count
+    FROM candidates c
+    JOIN eligible_pages ep
+      ON (ep.norm_title <> '' AND ep.norm_title = c.candidate_token)
+      OR (ep.final_slug <> '' AND ep.final_slug = c.candidate_token)
+)
 SELECT
-    page.page_key,
-    page.document_id,
-    COALESCE(doc.title, '')::text AS title,
-    left(COALESCE(dt.markdown, ''), 4000)::text AS markdown
-FROM public.personal_wikis wiki
-JOIN public.document_wiki_pages page
-  ON page.wiki_id = wiki.id
- AND page.tenant_id = wiki.tenant_id
-JOIN public.documents doc
-  ON doc.id = page.document_id
- AND doc.tenant_id = page.tenant_id
- AND doc.status = 'active'
-LEFT JOIN public.document_texts dt
-  ON dt.document_id = doc.id
- AND dt.tenant_id = doc.tenant_id
-WHERE wiki.tenant_id = $1::text
-  AND wiki.owner_actor_id = $2::text
-  AND wiki.deleted_at IS NULL
-  AND page.page_key ~* '^/?(contacts|clients)/'
-ORDER BY page.page_key COLLATE "C"
-LIMIT $3::integer
+    candidate_token::text AS candidate_token,
+    page_key,
+    document_id,
+    title,
+    markdown
+FROM matched
+WHERE match_count = 1
+ORDER BY candidate_token COLLATE "C", page_key COLLATE "C"
 `
 
-type ListOwnerPersonalWikiAttendeePagesParams struct {
-	TenantID     string `json:"tenant_id"`
-	OwnerActorID string `json:"owner_actor_id"`
-	LimitRows    int32  `json:"limit_rows"`
+type ListOwnerUnambiguousPersonalWikiAttendeePagesParams struct {
+	NormalizedNames []string `json:"normalized_names"`
+	TenantID        string   `json:"tenant_id"`
+	OwnerActorID    string   `json:"owner_actor_id"`
 }
 
-type ListOwnerPersonalWikiAttendeePagesRow struct {
-	PageKey    string `json:"page_key"`
-	DocumentID string `json:"document_id"`
-	Title      string `json:"title"`
-	Markdown   string `json:"markdown"`
+type ListOwnerUnambiguousPersonalWikiAttendeePagesRow struct {
+	CandidateToken string `json:"candidate_token"`
+	PageKey        string `json:"page_key"`
+	DocumentID     string `json:"document_id"`
+	Title          string `json:"title"`
+	Markdown       string `json:"markdown"`
 }
 
-// Strictly read-only lookup of the authenticated Human's own Personal Wiki
-// contact/client entity pages inside tenant_id for pre-meeting attendee context.
-func (q *Queries) ListOwnerPersonalWikiAttendeePages(ctx context.Context, arg ListOwnerPersonalWikiAttendeePagesParams) ([]ListOwnerPersonalWikiAttendeePagesRow, error) {
-	rows, err := q.db.Query(ctx, listOwnerPersonalWikiAttendeePages, arg.TenantID, arg.OwnerActorID, arg.LimitRows)
+// Matches genuinely UNBOUND attendee candidate tokens against the FULL owner
+// Personal Wiki contacts/clients corpus (no 200-row pre-cap) by exact
+// normalized title OR exact normalized final slug segment (excluding directory
+// prefixes), returning ONLY unambiguous corpus-wide unique matches (match_count = 1).
+func (q *Queries) ListOwnerUnambiguousPersonalWikiAttendeePages(ctx context.Context, arg ListOwnerUnambiguousPersonalWikiAttendeePagesParams) ([]ListOwnerUnambiguousPersonalWikiAttendeePagesRow, error) {
+	rows, err := q.db.Query(ctx, listOwnerUnambiguousPersonalWikiAttendeePages, arg.NormalizedNames, arg.TenantID, arg.OwnerActorID)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	items := []ListOwnerPersonalWikiAttendeePagesRow{}
+	items := []ListOwnerUnambiguousPersonalWikiAttendeePagesRow{}
 	for rows.Next() {
-		var i ListOwnerPersonalWikiAttendeePagesRow
+		var i ListOwnerUnambiguousPersonalWikiAttendeePagesRow
 		if err := rows.Scan(
+			&i.CandidateToken,
 			&i.PageKey,
 			&i.DocumentID,
 			&i.Title,
@@ -1506,6 +1620,38 @@ func (q *Queries) LockCaptureSeriesStateForUpdate(ctx context.Context, arg LockC
 		&i.CalendarSeriesUpdatedAt,
 	)
 	return i, err
+}
+
+const renewOwnedPreBriefCommandReplay = `-- name: RenewOwnedPreBriefCommandReplay :execrows
+UPDATE public.command_replays
+SET created_at = clock_timestamp()
+WHERE scope = $1::text
+  AND operation = $2::text
+  AND key = $3::text
+  AND state = 'reserved'
+  AND resource_id = $4::text
+`
+
+type RenewOwnedPreBriefCommandReplayParams struct {
+	Scope      string `json:"scope"`
+	Operation  string `json:"operation"`
+	Key        string `json:"key"`
+	OwnerToken string `json:"owner_token"`
+}
+
+// Extends an active pre-brief reservation lease ONLY if the caller still holds
+// the exact reservation ownership token in resource_id while state='reserved'.
+func (q *Queries) RenewOwnedPreBriefCommandReplay(ctx context.Context, arg RenewOwnedPreBriefCommandReplayParams) (int64, error) {
+	result, err := q.db.Exec(ctx, renewOwnedPreBriefCommandReplay,
+		arg.Scope,
+		arg.Operation,
+		arg.Key,
+		arg.OwnerToken,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const setCaptureCalendarSeriesID = `-- name: SetCaptureCalendarSeriesID :one

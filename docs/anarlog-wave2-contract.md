@@ -56,7 +56,7 @@ Backward-compatible optional fields extended on existing Wave 1 / Voice endpoint
 
 - **Slice 1**:
   - `GET/PUT /v0/tenants/{tenantId}/me/meetings/preferences`: `auto_prepare_meeting_briefs` (`boolean`, default `true`).
-  - `GET/POST /v0/tenants/{tenantId}/me/meetings/templates` (returning `series_defaults` including `default_folder_id`) & `PUT /v0/tenants/{tenantId}/me/meetings/series-defaults/{calendarSeriesId}`: `default_folder_id` (`Id | null`).
+  - `GET /v0/tenants/{tenantId}/me/meetings/templates`: returns the template list plus `series_defaults[]` (each carrying optional `default_folder_id`); `POST /v0/tenants/{tenantId}/me/meetings/templates` (`201`): creates and returns a single custom template; `PUT /v0/tenants/{tenantId}/me/meetings/series-defaults/{calendarSeriesId}`: sets optional `default_folder_id` (`Id | null`).
 - **Slice 2**:
   - `GET/PUT/PATCH /v0/tenants/{tenantId}/voice-settings`: `audio_retention_policy` (`"dont_save" | "1d" | "3d" | "7d" | "30d" | "forever"`, default `"forever"`).
   - `GET /v0/tenants/{tenantId}/me/meetings/{captureSessionId}/transcript`: `capture_segment_index` on each `MeetingTranscriptSegment` and `capture_segments[]` on `MeetingTranscriptWorkspace`.

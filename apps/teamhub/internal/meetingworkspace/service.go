@@ -100,6 +100,7 @@ type Service struct {
 	idemWaitHook               func()
 	idemWaitTimeout            time.Duration
 	idemStaleTTL               time.Duration
+	idemRenewInterval          time.Duration
 	beginTx                    func(ctx context.Context, fn func(pgx.Tx) error) error
 }
 

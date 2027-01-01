@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -267,20 +268,56 @@ func TestMeetingLifecycleSlice1HTTPAndPostgres(t *testing.T) {
 		}
 	}
 
-	// P3-02 HTTP verification: BOTH malformed and mismatched Idempotency-Key return 400 INVALID_IDEMPOTENCY_KEY.
-	status, _, body = env.request(alice, http.MethodPost, "/v0/tenants/"+acmeTenant+"/meetings/pre-brief", map[string]any{
-		"calendar_series_id": seriesID,
-		"idempotency_key":    "bad",
-	}, "")
-	if status != http.StatusBadRequest || !strings.Contains(string(body), `"INVALID_IDEMPOTENCY_KEY"`) {
-		t.Fatalf("P3-02 malformed idempotency_key expected 400 INVALID_IDEMPOTENCY_KEY, got status=%d body=%s", status, body)
+	// P3-02 HTTP verification: malformed, mismatched, multi-header, and
+	// present-but-empty/whitespace Idempotency-Key (header or JSON body,
+	// including valid header + blank body) ALL return 400 INVALID_IDEMPOTENCY_KEY,
+	// while true omission (neither header nor body field) succeeds cleanly.
+	postRawPreBrief := func(client *http.Client, rawJSON string, headerVals []string) (int, []byte) {
+		t.Helper()
+		req, err := http.NewRequest(http.MethodPost, env.server.URL+"/v0/tenants/"+acmeTenant+"/meetings/pre-brief", strings.NewReader(rawJSON))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		for _, v := range headerVals {
+			req.Header.Add("Idempotency-Key", v)
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		b, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp.StatusCode, b
 	}
-	status, _, body = env.request(alice, http.MethodPost, "/v0/tenants/"+acmeTenant+"/meetings/pre-brief", map[string]any{
-		"calendar_series_id": seriesID,
-		"idempotency_key":    "http-mismatch-body-001",
-	}, "http-mismatch-hdr-001")
-	if status != http.StatusBadRequest || !strings.Contains(string(body), `"INVALID_IDEMPOTENCY_KEY"`) {
-		t.Fatalf("P3-02 mismatched idempotency_key expected 400 INVALID_IDEMPOTENCY_KEY, got status=%d body=%s", status, body)
+	for _, tc := range []struct {
+		name       string
+		rawJSON    string
+		headerVals []string
+	}{
+		{"malformed_body", fmt.Sprintf(`{"calendar_series_id":%q,"idempotency_key":"bad"}`, seriesID), nil},
+		{"mismatched_header_and_body", fmt.Sprintf(`{"calendar_series_id":%q,"idempotency_key":"http-mismatch-body-001"}`, seriesID), []string{"http-mismatch-hdr-001"}},
+		{"blank_header", fmt.Sprintf(`{"calendar_series_id":%q}`, seriesID), []string{""}},
+		{"whitespace_header", fmt.Sprintf(`{"calendar_series_id":%q}`, seriesID), []string{"   "}},
+		{"multiple_headers", fmt.Sprintf(`{"calendar_series_id":%q}`, seriesID), []string{"http-multi-hdr-001", "http-multi-hdr-002"}},
+		{"blank_body", fmt.Sprintf(`{"calendar_series_id":%q,"idempotency_key":""}`, seriesID), nil},
+		{"whitespace_body", fmt.Sprintf(`{"calendar_series_id":%q,"idempotency_key":"   "}`, seriesID), nil},
+		{"valid_header_and_blank_body", fmt.Sprintf(`{"calendar_series_id":%q,"idempotency_key":""}`, seriesID), []string{"http-valid-hdr-001"}},
+		{"blank_header_and_valid_body", fmt.Sprintf(`{"calendar_series_id":%q,"idempotency_key":"http-valid-body-001"}`, seriesID), []string{""}},
+	} {
+		st, respBody := postRawPreBrief(alice, tc.rawJSON, tc.headerVals)
+		if st != http.StatusBadRequest || !strings.Contains(string(respBody), `"INVALID_IDEMPOTENCY_KEY"`) {
+			t.Fatalf("P3-02 (%s) expected 400 INVALID_IDEMPOTENCY_KEY, got status=%d body=%s", tc.name, st, respBody)
+		}
+	}
+	// True omission (neither header nor JSON idempotency_key) remains legal.
+	omittedCallsBefore := llmCalls.Load()
+	stOmit, bodyOmit := postRawPreBrief(alice, `{"calendar_series_id":"cal_s1_http_omit_ok","local_only":true}`, nil)
+	if stOmit != http.StatusOK || llmCalls.Load() != omittedCallsBefore {
+		t.Fatalf("P3-02 true omission expected 200 OK (no-history), got status=%d body=%s", stOmit, bodyOmit)
 	}
 
 	// 5. F1 HTTP verification: Bob generates pre-brief WITH and WITHOUT target_meeting_id.

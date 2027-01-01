@@ -846,9 +846,10 @@ WHERE tenant_id = sqlc.arg(tenant_id)::text
   AND capture_session_id = ANY(sqlc.arg(capture_session_ids)::text[])
 ORDER BY is_self DESC, display_name ASC, speaker_id ASC;
 
--- name: ListOwnerPersonalWikiAttendeePages :many
--- Strictly read-only lookup of the authenticated Human's own Personal Wiki
--- contact/client entity pages inside tenant_id for pre-meeting attendee context.
+-- name: ListOwnerBoundPersonalWikiPages :many
+-- Resolves explicitly bound Personal Wiki pages strictly scoped to the
+-- authenticated Human owner inside tenant_id by exact document_id or exact
+-- lower(page_key) (aligned with VerifyOwnerWikiContact), with no 200-row cap.
 SELECT
     page.page_key,
     page.document_id,
@@ -868,9 +869,75 @@ LEFT JOIN public.document_texts dt
 WHERE wiki.tenant_id = sqlc.arg(tenant_id)::text
   AND wiki.owner_actor_id = sqlc.arg(owner_actor_id)::text
   AND wiki.deleted_at IS NULL
-  AND page.page_key ~* '^/?(contacts|clients)/'
-ORDER BY page.page_key COLLATE "C"
-LIMIT sqlc.arg(limit_rows)::integer;
+  AND (
+      page.document_id = ANY(sqlc.arg(document_ids)::text[])
+      OR lower(page.page_key) = ANY(sqlc.arg(page_keys)::text[])
+  )
+ORDER BY page.page_key COLLATE "C";
+
+-- name: ListOwnerUnambiguousPersonalWikiAttendeePages :many
+-- Matches genuinely UNBOUND attendee candidate tokens against the FULL owner
+-- Personal Wiki contacts/clients corpus (no 200-row pre-cap) by exact
+-- normalized title OR exact normalized final slug segment (excluding directory
+-- prefixes), returning ONLY unambiguous corpus-wide unique matches (match_count = 1).
+WITH candidates AS (
+    SELECT DISTINCT unnest(sqlc.arg(normalized_names)::text[]) AS candidate_token
+),
+eligible_pages AS (
+    SELECT
+        page.page_key,
+        page.document_id,
+        COALESCE(doc.title, '')::text AS title,
+        left(COALESCE(dt.markdown, ''), 4000)::text AS markdown,
+        btrim(regexp_replace(lower(COALESCE(doc.title, '')), '[[:space:]_-]+', ' ', 'g')) AS norm_title,
+        btrim(regexp_replace(
+            regexp_replace(
+                regexp_replace(lower(page.page_key), '^.*/', ''),
+                '\.md$',
+                ''
+            ),
+            '[[:space:]_-]+',
+            ' ',
+            'g'
+        )) AS final_slug
+    FROM public.personal_wikis wiki
+    JOIN public.document_wiki_pages page
+      ON page.wiki_id = wiki.id
+     AND page.tenant_id = wiki.tenant_id
+    JOIN public.documents doc
+      ON doc.id = page.document_id
+     AND doc.tenant_id = page.tenant_id
+     AND doc.status = 'active'
+    LEFT JOIN public.document_texts dt
+      ON dt.document_id = doc.id
+     AND dt.tenant_id = doc.tenant_id
+    WHERE wiki.tenant_id = sqlc.arg(tenant_id)::text
+      AND wiki.owner_actor_id = sqlc.arg(owner_actor_id)::text
+      AND wiki.deleted_at IS NULL
+      AND page.page_key ~* '^/?(contacts|clients)/'
+),
+matched AS (
+    SELECT
+        c.candidate_token,
+        ep.page_key,
+        ep.document_id,
+        ep.title,
+        ep.markdown,
+        COUNT(*) OVER (PARTITION BY c.candidate_token)::integer AS match_count
+    FROM candidates c
+    JOIN eligible_pages ep
+      ON (ep.norm_title <> '' AND ep.norm_title = c.candidate_token)
+      OR (ep.final_slug <> '' AND ep.final_slug = c.candidate_token)
+)
+SELECT
+    candidate_token::text AS candidate_token,
+    page_key,
+    document_id,
+    title,
+    markdown
+FROM matched
+WHERE match_count = 1
+ORDER BY candidate_token COLLATE "C", page_key COLLATE "C";
 
 -- name: InsertMeetingPreBrief :one
 INSERT INTO public.meeting_pre_briefs (
@@ -966,6 +1033,17 @@ SET resource_id = sqlc.arg(brief_id)::text,
     response_status = sqlc.arg(response_status)::int,
     response_body = sqlc.arg(response_body)::bytea,
     state = 'completed'
+WHERE scope = sqlc.arg(scope)::text
+  AND operation = sqlc.arg(operation)::text
+  AND key = sqlc.arg(key)::text
+  AND state = 'reserved'
+  AND resource_id = sqlc.arg(owner_token)::text;
+
+-- name: RenewOwnedPreBriefCommandReplay :execrows
+-- Extends an active pre-brief reservation lease ONLY if the caller still holds
+-- the exact reservation ownership token in resource_id while state='reserved'.
+UPDATE public.command_replays
+SET created_at = clock_timestamp()
 WHERE scope = sqlc.arg(scope)::text
   AND operation = sqlc.arg(operation)::text
   AND key = sqlc.arg(key)::text

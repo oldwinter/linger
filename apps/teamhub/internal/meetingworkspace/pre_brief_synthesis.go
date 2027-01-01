@@ -347,8 +347,13 @@ func (s *Service) GeneratePreMeetingBrief(ctx context.Context, input GeneratePre
 		reservedKey = acq.Reserved
 		ownerToken = acq.OwnerToken
 	}
+	stopLeaseRenew := func() {}
+	if reservedKey {
+		stopLeaseRenew = s.startPreBriefLeaseRenewer(ctx, idemKey, ownerToken)
+	}
 	committedIdem := false
 	defer func() {
+		stopLeaseRenew()
 		if reservedKey && !committedIdem {
 			s.releaseIdempotencyReservationDetached(ctx, idemKey, ownerToken)
 		}
@@ -375,6 +380,7 @@ func (s *Service) GeneratePreMeetingBrief(ctx context.Context, input GeneratePre
 					return PreMeetingBriefResult{}, authErr
 				}
 				if reservedKey {
+					stopLeaseRenew()
 					encoded, encErr := json.Marshal(cachedRes)
 					if encErr != nil {
 						return PreMeetingBriefResult{}, encErr
@@ -413,6 +419,7 @@ func (s *Service) GeneratePreMeetingBrief(ctx context.Context, input GeneratePre
 			SkipReason:       "auto_prepare_disabled",
 			CreatedAt:        time.Now().UTC(),
 		})
+		stopLeaseRenew()
 		persisted, persistErr := s.persistPreBriefResult(ctx, input.TenantID, input.OwnerActorID, targetMeetingID, cacheHashHex, skippedResult, reservedKey, idemKey, ownerToken, reqHash)
 		if persistErr != nil {
 			return PreMeetingBriefResult{}, persistErr
@@ -458,6 +465,7 @@ func (s *Service) GeneratePreMeetingBrief(ctx context.Context, input GeneratePre
 					return PreMeetingBriefResult{}, authErr
 				}
 				if reservedKey {
+					stopLeaseRenew()
 					encoded, encErr := json.Marshal(cachedRes)
 					if encErr != nil {
 						return PreMeetingBriefResult{}, encErr
@@ -555,6 +563,7 @@ func (s *Service) GeneratePreMeetingBrief(ctx context.Context, input GeneratePre
 		CreatedAt:        time.Now().UTC(),
 	})
 
+	stopLeaseRenew()
 	persisted, persistErr := s.persistPreBriefResult(ctx, input.TenantID, input.OwnerActorID, targetMeetingID, cacheHashHex, result, reservedKey, idemKey, ownerToken, reqHash)
 	if persistErr != nil {
 		return PreMeetingBriefResult{}, persistErr
