@@ -158,6 +158,7 @@ const getMyTreeSQL = `
 		ORDER BY coalesce(placement.parent_id,''),placement.sort_key,placement.id
 	`
 
+// GetMyTree returns the caller's personal document tree, excluding inaccessible capture documents.
 func (s *Service) GetMyTree(ctx context.Context, accountID, tenantID string) ([]Placement, error) {
 	if accountID == "" || tenantID == "" || invalidDocumentText(accountID) || invalidDocumentText(tenantID) {
 		return nil, ErrInvalidInput
