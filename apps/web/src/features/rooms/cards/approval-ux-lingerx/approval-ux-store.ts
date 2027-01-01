@@ -83,6 +83,7 @@ const activeTargetCardByScope = new Map<
 >();
 const composerStateByScope = new Map<string, RoomComposerApprovalState>();
 const keyboardEligibleByScope = new Map<string, boolean>();
+const dockedDecisionByScope = new Map<string, string>();
 const rejectionHintByScope = new Map<string, ApprovalRejectionHint>();
 const listenersByScope = new Map<string, Set<Listener>>();
 
@@ -285,6 +286,24 @@ export function isRoomKeyboardShortcutsEligible(scopeKey: string): boolean {
   return keyboardEligibleByScope.get(scopeKey) ?? false;
 }
 
+export function setDockedApprovalDecision(
+  scopeKey: string,
+  decisionId: string | null,
+): void {
+  const prev = dockedDecisionByScope.get(scopeKey) ?? null;
+  if (prev === decisionId) return;
+  if (decisionId === null) {
+    dockedDecisionByScope.delete(scopeKey);
+  } else {
+    dockedDecisionByScope.set(scopeKey, decisionId);
+  }
+  notifyScope(scopeKey);
+}
+
+export function getDockedApprovalDecision(scopeKey: string): string | null {
+  return dockedDecisionByScope.get(scopeKey) ?? null;
+}
+
 export function recordApprovalRejectionHint(
   scopeKey: string,
   decisionId: string,
@@ -317,6 +336,7 @@ export function resetApprovalUxStoreForTest(): void {
   activeTargetCardByScope.clear();
   composerStateByScope.clear();
   keyboardEligibleByScope.clear();
+  dockedDecisionByScope.clear();
   rejectionHintByScope.clear();
   for (const scopeKey of [...listenersByScope.keys()]) {
     notifyScope(scopeKey);

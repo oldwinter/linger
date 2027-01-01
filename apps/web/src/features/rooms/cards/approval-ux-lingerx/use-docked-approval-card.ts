@@ -7,12 +7,14 @@ import {
 } from "react";
 
 import type { TeamHubMessage } from "@/features/teamhub/teamhub-types";
+import type { Translate } from "@/i18n/language";
 
 import { useEffectiveDecisionCard } from "../card-lifecycle";
 import {
   knownRoomMessageCard,
   type DecisionMessageCard,
 } from "../room-message-card-contract";
+import { approvalUxMessages as m } from "./approval-ux.messages";
 import { isPendingDecidableApprovalCard } from "./approval-ux-card-context";
 import {
   getActiveApprovalCard,
@@ -21,6 +23,15 @@ import {
   subscribeApprovalUxScope,
   type RegisteredApprovalCard,
 } from "./approval-ux-store";
+
+const MAX_TIMEOUT_MS = 2_147_483_647;
+const PRIMARY_COMMAND_KEYS = [
+  "command",
+  "cmd",
+  "path",
+  "url",
+  "query",
+] as const;
 
 export interface DockedApprovalCandidate {
   readonly card: DecisionMessageCard;
@@ -38,53 +49,74 @@ export interface DockedApprovalSummary {
   readonly toolName?: string;
 }
 
-function parseInlineCommand(rawInput: string | undefined): string | undefined {
-  if (!rawInput) return undefined;
+function formatStructuredInput(rawInput: string | undefined): {
+  readonly detailText?: string;
+  readonly preview?: string;
+} {
+  if (!rawInput) return {};
   const trimmed = rawInput.trim();
-  if (!trimmed || trimmed === "{}") return undefined;
+  if (!trimmed || trimmed === "{}") return {};
+
   try {
     const parsed: unknown = JSON.parse(trimmed);
     if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
       const record = parsed as Record<string, unknown>;
-      for (const key of ["command", "cmd", "path", "url", "query"]) {
-        if (typeof record[key] === "string" && record[key].trim()) {
-          return record[key].trim();
+      const entries = Object.entries(record).filter(
+        ([, value]) => value !== undefined && value !== null && value !== "",
+      );
+      let primaryValue: string | undefined;
+      for (const key of PRIMARY_COMMAND_KEYS) {
+        const value = record[key];
+        if (typeof value === "string" && value.trim()) {
+          primaryValue = value.trim();
+          break;
         }
       }
+      if (primaryValue && entries.length === 1) {
+        return { detailText: primaryValue, preview: primaryValue };
+      }
+      const formattedLines = entries.map(([key, value]) =>
+        typeof value === "string"
+          ? `${key}: ${value}`
+          : `${key}: ${JSON.stringify(value)}`,
+      );
+      const detailText =
+        formattedLines.length > 0 ? formattedLines.join("\n") : trimmed;
+      return {
+        detailText,
+        preview: primaryValue ?? formattedLines[0] ?? trimmed,
+      };
     }
   } catch {
     // Non-JSON payload: display verbatim below.
   }
-  return trimmed;
+  return { detailText: trimmed, preview: trimmed };
 }
 
 /**
- * Extracts concise header and expandable structured payload details for any
+ * Extracts localized header and expandable structured payload details for any
  * actionable pending approval card kind.
  */
 export function extractDockedApprovalSummary(
   card: DecisionMessageCard,
+  t: Translate,
 ): DockedApprovalSummary {
   switch (card.kind) {
     case "runtime_permission": {
       const perm = card.runtime_permission;
-      const commandPreview =
-        perm?.script?.body?.trim() ||
-        parseInlineCommand(perm?.input) ||
-        perm?.page?.url?.trim();
-      const detailText =
-        perm?.script?.body?.trim() ||
-        (perm?.input && perm.input.trim() !== "{}"
-          ? perm.input.trim()
-          : undefined) ||
-        perm?.page?.url?.trim();
+      const parsedInput = formatStructuredInput(perm?.input);
+      const scriptBody = perm?.script?.body?.trim();
+      const pageUrl = perm?.page?.url?.trim();
+      const commandPreview = scriptBody || parsedInput.preview || pageUrl;
+      const detailText = scriptBody || parsedInput.detailText || pageUrl;
       return {
         commandPreview,
         detailText,
         diffText: perm?.patch?.trim() || undefined,
         rationale: perm?.rationale?.trim() || undefined,
         subtitle: perm?.tool?.trim() || undefined,
-        title: perm?.title?.trim() || card.title || "Approval requested",
+        title:
+          perm?.title?.trim() || card.title || t(m.dockedFallbackApprovalTitle),
         toolName: perm?.tool?.trim() || undefined,
       };
     }
@@ -111,7 +143,7 @@ export function extractDockedApprovalSummary(
         diffText,
         rationale: cli?.agent_rationale?.trim() || undefined,
         subtitle: cli?.domain?.trim() || undefined,
-        title: card.title || "Action confirmation",
+        title: card.title || t(m.dockedFallbackActionConfirmationTitle),
         toolName: cli?.domain?.trim() || undefined,
       };
     }
@@ -127,9 +159,11 @@ export function extractDockedApprovalSummary(
       const messageSummary =
         msg && typeof msg === "object"
           ? [
-              msg.subject ? `Subject: ${msg.subject}` : "",
+              msg.subject
+                ? t(m.dockedMessageSubject, { subject: msg.subject })
+                : "",
               Array.isArray(msg.to) && msg.to.length
-                ? `To: ${msg.to.join(", ")}`
+                ? t(m.dockedMessageTo, { recipients: msg.to.join(", ") })
                 : "",
               typeof msg.body === "string" && msg.body.trim()
                 ? msg.body.trim()
@@ -138,21 +172,21 @@ export function extractDockedApprovalSummary(
               .filter(Boolean)
               .join("\n")
           : undefined;
+      const parsedInput = formatStructuredInput(write?.input);
       const preview =
         msg?.subject?.trim() ||
         write?.account?.trim() ||
-        fieldsText?.split("\n")[0];
+        fieldsText?.split("\n")[0] ||
+        parsedInput.preview;
       return {
         commandPreview: preview || undefined,
-        detailText:
-          messageSummary ||
-          fieldsText ||
-          (write?.input && write.input.trim() !== "{}"
-            ? write.input.trim()
-            : undefined),
+        detailText: messageSummary || fieldsText || parsedInput.detailText,
         rationale: write?.account?.trim() || undefined,
         subtitle: write?.app?.trim() || undefined,
-        title: write?.title?.trim() || card.title || "Connector action",
+        title:
+          write?.title?.trim() ||
+          card.title ||
+          t(m.dockedFallbackConnectorActionTitle),
         toolName: write?.app?.trim() || undefined,
       };
     }
@@ -164,7 +198,7 @@ export function extractDockedApprovalSummary(
           ext?.message_preview?.trim() || ext?.prompt?.trim() || undefined,
         rationale: ext?.prompt?.trim() || undefined,
         subtitle: ext?.workspace_name?.trim() || ext?.provider || undefined,
-        title: card.title || "External access request",
+        title: card.title || t(m.dockedFallbackExternalAccessTitle),
         toolName: ext?.provider || undefined,
       };
     }
@@ -180,7 +214,7 @@ export function extractDockedApprovalSummary(
       return {
         detailText: detailLines,
         subtitle: change?.agent_name?.trim() || undefined,
-        title: card.title || "Agent update",
+        title: card.title || t(m.dockedFallbackAgentUpdateTitle),
       };
     }
     case "room_creation": {
@@ -188,12 +222,12 @@ export function extractDockedApprovalSummary(
       return {
         detailText: creation?.description?.trim() || undefined,
         subtitle: creation?.name?.trim() || undefined,
-        title: card.title || "Create room",
+        title: card.title || t(m.dockedFallbackCreateRoomTitle),
       };
     }
     default:
       return {
-        title: card.title || "Approval requested",
+        title: card.title || t(m.dockedFallbackApprovalTitle),
       };
   }
 }
@@ -279,16 +313,37 @@ export function useDockedApprovalCard({
     () => makeApprovalUxScopeKey(tenantId, roomId),
     [roomId, tenantId],
   );
+  const [expiryTick, setExpiryTick] = useState(0);
+  const effectiveNow = now ?? (expiryTick >= 0 ? Date.now() : Date.now());
+
   const rawCandidate = useMemo(
     () =>
       selectSinglePendingApprovalCard({
         currentActorId,
         messages,
-        now,
+        now: effectiveNow,
         workspaceAgentIds,
       }),
-    [currentActorId, messages, now, workspaceAgentIds],
+    [currentActorId, effectiveNow, messages, workspaceAgentIds],
   );
+
+  // Schedule a single wake-up when the active pending card's `expires_at`
+  // arrives so expired approvals automatically leave the dock without waiting
+  // for another room event.
+  const expiresAt = rawCandidate?.card.expires_at;
+  useEffect(() => {
+    if (now !== undefined || !expiresAt || typeof window === "undefined") {
+      return;
+    }
+    const expiresMs = Date.parse(expiresAt);
+    if (!Number.isFinite(expiresMs)) return;
+    const delayMs = expiresMs - Date.now();
+    if (delayMs <= 0 || delayMs > MAX_TIMEOUT_MS) return;
+    const timer = window.setTimeout(() => {
+      setExpiryTick((value) => value + 1);
+    }, delayMs + 16);
+    return () => window.clearTimeout(timer);
+  }, [expiresAt, now]);
 
   // Sync with optimistic local decision settlement so approving/denying removes
   // the docked card on the same tick before the server round-trip finishes.

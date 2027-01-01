@@ -1,4 +1,4 @@
-import "../chat/reading-flow-lingerx/reading-flow-lingerx.css";
+import "@/app/reading-flow-lingerx.css";
 import { SparklesIcon } from "@hugeicons/core-free-icons";
 
 import { CollapsibleSpoiler } from "@/components/ui/collapsible-spoiler";
@@ -35,7 +35,7 @@ export function ActivityThoughtBlock({
     >
       <span
         aria-hidden="true"
-        className="mt-0.5 inline-flex size-4 shrink-0 items-center justify-center bg-card text-app-muted"
+        className="mt-0.5 inline-flex size-4 shrink-0 items-center justify-center text-app-muted"
         data-timeline-node-icon="true"
       >
         {active ? (

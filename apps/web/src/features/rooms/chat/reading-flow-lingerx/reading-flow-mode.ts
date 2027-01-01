@@ -5,8 +5,16 @@ export type MessageReadingMode = "direct-borderless" | "group-bubble";
 /** Line threshold above which outgoing user prompts auto-fold with a gradient fade. */
 export const USER_PROMPT_FOLD_LINE_THRESHOLD = 6;
 
-/** Collapsed height budget matching roughly six lines of 15px / 22px prose. */
-export const USER_PROMPT_FOLD_MAX_HEIGHT_PX = 144;
+/** Default line-height in pixels matching `.message-markdown` (22px). */
+const DEFAULT_LINE_HEIGHT_PX = 22;
+
+/** Vertical breathing room added above the exact line count before clamping. */
+const FOLD_VERTICAL_BUFFER_PX = 12;
+
+/** Default collapsed height budget matching six lines of 22px prose plus buffer. */
+export const USER_PROMPT_FOLD_MAX_HEIGHT_PX =
+  USER_PROMPT_FOLD_LINE_THRESHOLD * DEFAULT_LINE_HEIGHT_PX +
+  FOLD_VERTICAL_BUFFER_PX;
 
 /** Conservative single-line width estimate used when DOM layout metrics are absent (e.g. jsdom). */
 export const USER_PROMPT_FOLD_ESTIMATED_CHARS_PER_LINE = 72;
@@ -18,16 +26,21 @@ const FAST_PATH_SHORT_NEWLINES = 5;
 /**
  * Determines whether a message uses the 1:1 Direct Room borderless prose column
  * or preserves a distinct speaker bubble (multi-participant Group Rooms, own
- * messages, human peers, and typed decision/delivery cards).
+ * messages, secondary/mentioned agents in a direct room, human peers, and
+ * typed decision/delivery cards).
  */
 export function resolveMessageReadingMode(input: {
+  readonly authorId?: string;
   readonly authorKind: "agent" | "human";
   readonly directAgentPeer?: Pick<TeamHubActorRef, "id" | "kind">;
   readonly hasCard: boolean;
   readonly isOwn: boolean;
 }): MessageReadingMode {
-  if (
+  const matchesDirectPeer =
     input.directAgentPeer?.kind === "agent" &&
+    (!input.authorId || input.authorId === input.directAgentPeer.id);
+  if (
+    matchesDirectPeer &&
     input.authorKind === "agent" &&
     !input.isOwn &&
     !input.hasCard
@@ -35,6 +48,33 @@ export function resolveMessageReadingMode(input: {
     return "direct-borderless";
   }
   return "group-bubble";
+}
+
+/**
+ * Scales the collapsed prompt height threshold from the element's actual
+ * computed `line-height` / `font-size` so larger accessibility text scales
+ * still fold cleanly at ~6 rendered lines rather than cutting off mid-line.
+ */
+export function resolvePromptFoldHeightPx(
+  node: HTMLElement,
+  lineThreshold: number = USER_PROMPT_FOLD_LINE_THRESHOLD,
+): number {
+  if (
+    typeof window === "undefined" ||
+    typeof window.getComputedStyle !== "function"
+  ) {
+    return lineThreshold * DEFAULT_LINE_HEIGHT_PX + FOLD_VERTICAL_BUFFER_PX;
+  }
+  const style = window.getComputedStyle(node);
+  const parsedLineHeight = Number.parseFloat(style.lineHeight);
+  const parsedFontSize = Number.parseFloat(style.fontSize);
+  const lineHeightPx =
+    Number.isFinite(parsedLineHeight) && parsedLineHeight > 0
+      ? parsedLineHeight
+      : Number.isFinite(parsedFontSize) && parsedFontSize > 0
+        ? parsedFontSize * 1.5
+        : DEFAULT_LINE_HEIGHT_PX;
+  return Math.round(lineHeightPx * lineThreshold + FOLD_VERTICAL_BUFFER_PX);
 }
 
 /**

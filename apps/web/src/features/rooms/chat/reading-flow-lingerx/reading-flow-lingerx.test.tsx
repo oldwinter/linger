@@ -1,7 +1,7 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { fireEvent, render, screen } from "@testing-library/react";
 import { MemoryRouter } from "react-router";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import type {
@@ -23,14 +23,21 @@ import type { ActivityEntry } from "../activity-group/activity-group-model";
 import { RoomExecutionDock } from "../agent-streaming-status-dock";
 import { MessageRow } from "../message-row";
 import { CollapsibleUserPrompt } from "./collapsible-user-prompt";
+
+beforeAll(async () => {
+  // Pre-warm lazy fold chunk so Suspense resolves synchronously inside jsdom tests.
+  await import("./collapsible-user-prompt-body");
+});
 import {
-  isDockNarrationDuplicatedByThread,
+  getThreadTailActivitySnapshot,
+  isDockRunRepresentedInThread,
   makeLiveNarrationRoomKey,
   resetLiveNarrationSyncForTest,
-  setThreadTailNarration,
+  setThreadTailActivityGroup,
 } from "./live-narration-sync";
 import {
   resolveMessageReadingMode,
+  resolvePromptFoldHeightPx,
   shouldFoldUserPromptByText,
 } from "./reading-flow-mode";
 import { readingFlowMessages } from "./reading-flow.messages";
@@ -113,9 +120,10 @@ afterEach(() => {
 });
 
 describe("Package C: 1:1 Direct Room borderless vs Group Room bubble reading mode", () => {
-  it("resolves direct-borderless strictly for 1:1 direct assistant prose replies", () => {
+  it("resolves direct-borderless strictly for the 1:1 direct assistant peer's prose replies", () => {
     expect(
       resolveMessageReadingMode({
+        authorId: AGENT.id,
         authorKind: "agent",
         directAgentPeer: AGENT,
         hasCard: false,
@@ -123,9 +131,21 @@ describe("Package C: 1:1 Direct Room borderless vs Group Room bubble reading mod
       }),
     ).toBe("direct-borderless");
 
+    // Secondary/mentioned agents in a direct room keep distinct speaker bubbles.
+    expect(
+      resolveMessageReadingMode({
+        authorId: SECOND_AGENT.id,
+        authorKind: "agent",
+        directAgentPeer: AGENT,
+        hasCard: false,
+        isOwn: false,
+      }),
+    ).toBe("group-bubble");
+
     // Multi-participant group rooms preserve distinct speaker bubbles.
     expect(
       resolveMessageReadingMode({
+        authorId: AGENT.id,
         authorKind: "agent",
         directAgentPeer: undefined,
         hasCard: false,
@@ -203,7 +223,7 @@ describe("Package C: Long user prompt auto-fold", () => {
     expect(shouldFoldUserPromptByText(LONG_PROMPT)).toBe(true);
   });
 
-  it("folds long user messages by default and toggles Show more / Show less in EN and zh-CN", () => {
+  it("folds long user messages by default and toggles Show more / Show less in EN and zh-CN", async () => {
     const shortMsg = makeMessage({
       author: HUMAN,
       id: "msg-user-short",
@@ -221,28 +241,34 @@ describe("Package C: Long user prompt auto-fold", () => {
       raw_message: LONG_PROMPT,
     });
     const { container } = renderMessageRow(longMsg, { directAgentPeer: AGENT });
-    const toggle = container.querySelector(
-      '[data-prompt-fold-toggle="true"]',
-    ) as HTMLButtonElement;
+    const toggle = await screen.findByRole("button", {
+      name: "Expand full message",
+    });
     expect(toggle).not.toBeNull();
     expect(toggle).toHaveAttribute("aria-expanded", "false");
     expect(toggle).toHaveTextContent("Show more");
-    expect(
-      container.querySelector(
-        '.reading-flow-prompt-viewport[data-clamped="true"]',
-      ),
-    ).not.toBeNull();
+    const clampedViewport = container.querySelector(
+      '.reading-flow-prompt-viewport[data-clamped="true"]',
+    );
+    expect(clampedViewport).not.toBeNull();
+    expect(clampedViewport).toHaveAttribute("inert");
     expect(container.querySelector(".reading-flow-prompt-fade")).not.toBeNull();
 
     fireEvent.click(toggle);
     expect(toggle).toHaveAttribute("aria-expanded", "true");
     expect(toggle).toHaveTextContent("Show less");
-    expect(
-      container.querySelector(
-        '.reading-flow-prompt-viewport[data-clamped="false"]',
-      ),
-    ).not.toBeNull();
+    const expandedViewport = container.querySelector(
+      '.reading-flow-prompt-viewport[data-clamped="false"]',
+    );
+    expect(expandedViewport).not.toBeNull();
+    expect(expandedViewport).not.toHaveAttribute("inert");
     expect(container.querySelector(".reading-flow-prompt-fade")).toBeNull();
+
+    const scaledNode = document.createElement("div");
+    scaledNode.style.lineHeight = "30px";
+    document.body.append(scaledNode);
+    expect(resolvePromptFoldHeightPx(scaledNode, 6)).toBe(192);
+    scaledNode.remove();
 
     fireEvent.click(toggle);
     expect(toggle).toHaveAttribute("aria-expanded", "false");
@@ -256,7 +282,7 @@ describe("Package C: Long user prompt auto-fold", () => {
         <div className="message-row-body">{LONG_PROMPT}</div>
       </CollapsibleUserPrompt>,
     );
-    const toggle = screen.getByRole("button", {
+    const toggle = await screen.findByRole("button", {
       name: readingFlowZhCnShard.readingFlowLingerx.expandPromptAria,
     });
     expect(toggle).toHaveTextContent(
@@ -385,7 +411,13 @@ describe("Package C: Unified 1px continuous activity timeline & narration sync",
       <TeamHubRuntimeProvider runtime={runtime}>
         <QueryClientProvider client={queryClient}>
           <div>
-            <RuntimeActivityPath embedded lifecycle="ended" records={records} />
+            <RuntimeActivityPath
+              embedded
+              lifecycle="ended"
+              records={records}
+              startedAt="2026-12-20T10:00:00Z"
+              updatedAt="2026-12-20T10:00:04Z"
+            />
             <ol
               className="reading-flow-timeline-list"
               data-unified-activity-rail="true"
@@ -429,6 +461,10 @@ describe("Package C: Unified 1px continuous activity timeline & narration sync",
     expect(
       taskNode!.querySelector('[data-timeline-payload-card="true"]'),
     ).toBeNull();
+    // Elapsed summary includes settled tool call count.
+    expect(screen.getByTestId("activity-elapsed-bar")).toHaveTextContent(
+      "1 tool call",
+    );
     // Structured diff payload uses lightweight 10px payload card.
     expect(
       container.querySelector('[data-timeline-payload-card="true"]'),
@@ -436,12 +472,45 @@ describe("Package C: Unified 1px continuous activity timeline & narration sync",
     expect(container.innerHTML).not.toContain("animate-pulse");
   });
 
-  it("deduplicates live streaming status text in RoomExecutionDock when thread tail already narrates it", () => {
+  it("deduplicates live streaming status in RoomExecutionDock by structured agent/run ID without overwriting sibling group agents", () => {
+    const key = makeLiveNarrationRoomKey(TENANT_ID, ROOM_ID);
+    setThreadTailActivityGroup(key, "group-nova", {
+      agentIds: [AGENT.id],
+      runIds: ["run-live-1"],
+    });
+    setThreadTailActivityGroup(key, "group-atlas", {
+      agentIds: [SECOND_AGENT.id],
+      runIds: ["run-live-2"],
+    });
+
+    const both = getThreadTailActivitySnapshot(key);
     expect(
-      isDockNarrationDuplicatedByThread("Nova · Thinking", "Thinking"),
+      isDockRunRepresentedInThread(both, {
+        agentId: AGENT.id,
+        runId: "run-live-1",
+      }),
     ).toBe(true);
     expect(
-      isDockNarrationDuplicatedByThread("Running tests", "Inspecting diff"),
+      isDockRunRepresentedInThread(both, {
+        agentId: SECOND_AGENT.id,
+        runId: "run-live-2",
+      }),
+    ).toBe(true);
+
+    // Clearing group-atlas must NOT clear group-nova in multi-agent Group Rooms.
+    setThreadTailActivityGroup(key, "group-atlas", null);
+    const afterAtlasSettled = getThreadTailActivitySnapshot(key);
+    expect(
+      isDockRunRepresentedInThread(afterAtlasSettled, {
+        agentId: AGENT.id,
+        runId: "run-live-1",
+      }),
+    ).toBe(true);
+    expect(
+      isDockRunRepresentedInThread(afterAtlasSettled, {
+        agentId: SECOND_AGENT.id,
+        runId: "run-live-2",
+      }),
     ).toBe(false);
 
     const runtime = createTestTeamHubRuntime();
@@ -470,9 +539,6 @@ describe("Package C: Unified 1px continuous activity timeline & narration sync",
         segment_id: "seg-live-1",
       },
     ];
-
-    const key = makeLiveNarrationRoomKey(TENANT_ID, ROOM_ID);
-    setThreadTailNarration(key, "Thinking");
 
     const { container } = render(
       <TeamHubRuntimeProvider runtime={runtime}>
@@ -519,6 +585,9 @@ describe("Package C: EN + zh-CN i18n shard parity", () => {
         expect((zhNamespace[key] as string).trim().length).toBeGreaterThan(0);
       } else {
         expect(typeof zhNamespace[key]).toBe("object");
+        expect(
+          Object.keys(zhNamespace[key] as Record<string, unknown>),
+        ).toEqual(["other"]);
       }
     }
   });

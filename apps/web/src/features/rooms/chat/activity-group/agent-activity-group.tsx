@@ -1,8 +1,9 @@
-import "../reading-flow-lingerx/reading-flow-lingerx.css";
+import "@/app/reading-flow-lingerx.css";
 import { CalmProgressRing } from "../reading-flow-lingerx/calm-progress-ring";
 import {
+  extractActivityGroupSubjectIds,
   makeLiveNarrationRoomKey,
-  setThreadTailNarration,
+  setThreadTailActivityGroup,
 } from "../reading-flow-lingerx/live-narration-sync";
 import {
   AiBrain02Icon,
@@ -169,13 +170,17 @@ export const AgentActivityGroup = memo(function AgentActivityGroup({
     () => makeLiveNarrationRoomKey(tenantId, roomId),
     [roomId, tenantId],
   );
+  const subjectIds = useMemo(
+    () => (isLiveGroup ? extractActivityGroupSubjectIds(entries) : null),
+    [entries, isLiveGroup],
+  );
   useEffect(() => {
-    if (!narrationRoomKey || !isLiveGroup || !displaySummary) return;
-    setThreadTailNarration(narrationRoomKey, displaySummary);
+    if (!narrationRoomKey || !isLiveGroup || !subjectIds) return;
+    setThreadTailActivityGroup(narrationRoomKey, groupKey, subjectIds);
     return () => {
-      setThreadTailNarration(narrationRoomKey, null);
+      setThreadTailActivityGroup(narrationRoomKey, groupKey, null);
     };
-  }, [displaySummary, isLiveGroup, narrationRoomKey]);
+  }, [groupKey, isLiveGroup, narrationRoomKey, subjectIds]);
 
   const handleToggle = () => {
     if (expanded) {

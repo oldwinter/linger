@@ -9,6 +9,10 @@ const navigationStyles = [
     resolve(import.meta.dirname, "../../app/room-chat-surface.css"),
     "utf8",
   ),
+  readFileSync(
+    resolve(import.meta.dirname, "../../app/reading-flow-lingerx.css"),
+    "utf8",
+  ),
 ]
   .join("\n")
   .replace(/^@import .*;$/gm, "");
@@ -57,7 +61,7 @@ describe("collapsed navigation hover targets", () => {
     },
   );
 
-  it("centers 44px mobile rail targets and allocates desktop and touch message action slots", () => {
+  it("centers 44px mobile rail targets and removes the 142px message action gutter across desktop and touch", () => {
     const rules = Array.from(stylesheet.sheet!.cssRules);
     const mobileRailMedia = rules.find(
       (rule): rule is CSSMediaRule =>
@@ -81,7 +85,21 @@ describe("collapsed navigation hover targets", () => {
     );
     expect(
       desktopMessageRule?.style.getPropertyValue("--message-actions-room"),
-    ).toBe("142px");
+    ).toBe("0px");
+
+    const desktopFloatingPillRule = rules
+      .filter(
+        (rule): rule is CSSMediaRule =>
+          rule instanceof CSSMediaRule &&
+          rule.conditionText.includes("hover: hover") &&
+          rule.conditionText.includes("pointer: fine"),
+      )
+      .flatMap((rule) => styleRules(rule.cssRules))
+      .find((rule) => rule.selectorText.includes(".message-row-actions"));
+    expect(desktopFloatingPillRule).toBeDefined();
+    expect(
+      desktopFloatingPillRule?.style.getPropertyValue("border-radius"),
+    ).toBe("10px");
 
     const coarseCardRule = rules
       .filter(

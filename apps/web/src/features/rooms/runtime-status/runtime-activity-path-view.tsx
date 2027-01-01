@@ -1,4 +1,5 @@
-import "../chat/reading-flow-lingerx/reading-flow-lingerx.css";
+import "@/app/reading-flow-lingerx.css";
+import { readingFlowMessages as rfm } from "../chat/reading-flow-lingerx/reading-flow.messages";
 import {
   Alert02Icon,
   ArrowDown01Icon,
@@ -472,11 +473,12 @@ export function RuntimeActivityPath({
         <ActivityElapsedBar
           isRunActive={isRunActive}
           startedAt={startedAt}
+          toolCallCount={countToolCallSteps(fullBlocks)}
           updatedAt={updatedAt}
         />
       ) : null}
       {earlierCount > 0 || showEarlier ? (
-        <li className="mb-3">
+        <li className="mb-3" data-timeline-earlier-toggle="true">
           <button
             className="inline-flex min-h-7 cursor-pointer items-center rounded-md px-1 text-[12px] font-normal text-app-activity-muted transition-colors hover:bg-app-activity-hover hover:text-app-activity-muted-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-app-focus"
             onClick={() => {
@@ -577,13 +579,27 @@ function countDisplayEntries(blocks: readonly RuntimeActivityDisplayBlock[]) {
   return count;
 }
 
+function countToolCallSteps(
+  blocks: readonly RuntimeActivityDisplayBlock[],
+): number {
+  let count = 0;
+  for (const block of blocks) {
+    if (block.kind === "action_cluster") {
+      count += block.steps.length;
+    }
+  }
+  return count;
+}
+
 function ActivityElapsedBar({
   isRunActive,
   startedAt,
+  toolCallCount = 0,
   updatedAt,
 }: {
   isRunActive: boolean;
   startedAt: string;
+  toolCallCount?: number;
   updatedAt?: string;
 }) {
   const t = useT();
@@ -614,6 +630,11 @@ function ActivityElapsedBar({
           ? t(m.elapsedWorking, { seconds })
           : t(m.elapsedWorked, { seconds })}
       </span>
+      {!isRunActive && toolCallCount > 0 ? (
+        <span className="ml-1.5 text-app-muted">
+          · {t(rfm.toolCallsCount, { count: toolCallCount })}
+        </span>
+      ) : null}
     </li>
   );
 }
@@ -1109,7 +1130,7 @@ function ActionClusterRow({
         type="button"
       >
         <span
-          className="inline-flex size-4 shrink-0 items-center justify-center bg-card text-app-muted transition-colors duration-150 group-hover:text-app-ink"
+          className="inline-flex size-4 shrink-0 items-center justify-center text-app-muted transition-colors duration-150 group-hover:text-app-ink"
           data-timeline-node-icon="true"
         >
           <Icon icon={groupGlyph} size={14} />
@@ -1217,7 +1238,7 @@ function SettledStepRow({
         >
           <span
             aria-label={presentation.label}
-            className="inline-flex size-4 shrink-0 items-center justify-center bg-card"
+            className="inline-flex size-4 shrink-0 items-center justify-center"
             data-timeline-node-icon="true"
             role="img"
           >
@@ -1256,7 +1277,7 @@ function SettledStepRow({
       >
         <span
           aria-label={presentation.label}
-          className="inline-flex size-4 shrink-0 items-center justify-center bg-card"
+          className="inline-flex size-4 shrink-0 items-center justify-center"
           data-timeline-node-icon="true"
           role="img"
         >

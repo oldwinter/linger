@@ -11,14 +11,12 @@ import {
   lazy,
   Suspense,
   type ReactNode,
-  useCallback,
   useContext,
   useEffect,
   useId,
   useMemo,
   useRef,
   useState,
-  useSyncExternalStore,
 } from "react";
 
 import { ActionMenu, type ActionMenuItem } from "@/components/ui/action-menu";
@@ -124,12 +122,7 @@ import {
   useLocalPrefillProgress,
 } from "./local-prefill-progress-lingerx/local-prefill-progress-pill";
 import { TerminalRunNoticeRows } from "./terminal-run-notice-rows";
-import {
-  getThreadTailNarration,
-  isDockNarrationDuplicatedByThread,
-  makeLiveNarrationRoomKey,
-  subscribeThreadTailNarration,
-} from "./reading-flow-lingerx/live-narration-sync";
+import { useLiveNarrationDedupe } from "./reading-flow-lingerx/live-narration-sync";
 
 const LiveRunDetailsPanel = lazy(async () => ({
   default: (await import("./live-run-capsule")).LiveRunDetailsPanel,
@@ -2173,38 +2166,14 @@ function ForegroundExecutionSection({
       onViewActivity?.(shownActivity.runStatusId, shownEntry.agent);
     }
   };
-  const narrationRoomKey = useMemo(
-    () =>
-      makeLiveNarrationRoomKey(
-        liveRunControls?.tenantId,
-        liveRunControls?.roomId,
-      ),
-    [liveRunControls?.roomId, liveRunControls?.tenantId],
-  );
-  const subscribeNarration = useCallback(
-    (listener: () => void) =>
-      subscribeThreadTailNarration(narrationRoomKey, listener),
-    [narrationRoomKey],
-  );
-  const getNarrationSnapshot = useCallback(
-    () => getThreadTailNarration(narrationRoomKey),
-    [narrationRoomKey],
-  );
-  const threadTailNarration = useSyncExternalStore(
-    subscribeNarration,
-    getNarrationSnapshot,
-    getNarrationSnapshot,
-  );
-  const currentDockNarration = displayLineCurrent
-    ? statusLineText(displayLineCurrent.content, t)
-    : "";
-  const narrationDuplicatedByThread = Boolean(
-    !shownWaitingStale &&
-    isDockNarrationDuplicatedByThread(
-      threadTailNarration,
-      currentDockNarration,
-    ),
-  );
+  const narrationDuplicatedByThread = useLiveNarrationDedupe({
+    agentId: shownEntry?.agent.id,
+    disabled: shownWaitingStale,
+    roomId: liveRunControls?.roomId,
+    runId: shownActivity?.runId,
+    runStatusId: shownActivity?.runStatusId,
+    tenantId: liveRunControls?.tenantId,
+  });
   const statusButtonTitle = (() => {
     if (!shownEntry || !displayLineCurrent) return undefined;
     const baseText = statusLineText(displayLineCurrent.content, t);

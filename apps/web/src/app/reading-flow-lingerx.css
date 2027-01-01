@@ -24,7 +24,7 @@
   > .room-message-avatar {
   position: absolute;
   top: 10px;
-  left: 0;
+  inset-inline-start: 0;
   width: 24px;
   height: 24px;
   padding-top: 0;
@@ -53,7 +53,7 @@
   .room-message-header {
   min-height: 24px;
   margin-bottom: 8px;
-  padding-left: 32px;
+  padding-inline-start: 32px;
 }
 
 .room-message-card[data-reading-mode="direct-borderless"]
@@ -107,6 +107,23 @@
 .room-message-card[data-reading-mode="direct-borderless"]
   .room-message-bubble[data-borderless="true"]
   .message-markdown
+  .tiptap-table-scroll-viewport {
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+}
+
+.room-message-card[data-reading-mode="direct-borderless"]
+  .room-message-bubble[data-borderless="true"]
+  .message-markdown
+  > table {
+  display: block;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+}
+
+.room-message-card[data-reading-mode="direct-borderless"]
+  .room-message-bubble[data-borderless="true"]
+  .message-markdown
   :is(.message-code-block, :not(pre) > code) {
   background: var(--app-surface-soft);
 }
@@ -120,7 +137,7 @@
   .room-message-bubble[data-borderless="true"]
   + .message-reactions {
   margin-top: 6px;
-  padding-left: 0;
+  padding-inline-start: 0;
 }
 
 /* 3. Group Room bubbles keep distinct subtle agent surfaces while reclaiming
@@ -141,8 +158,11 @@
 
 /* 4. Relocated message actions:
       - Borderless 1:1 AI responses: quiet static footer bar below prose
-      - Bubbled messages (own & Group Room): crisp hover/focus micro-capsule
-        underneath the bubble (right-aligned under own messages)
+      - Non-own Group Room bubbles (desktop): anchored to the far-end lane of
+        .room-message-card so short bubbles ("ok") never overlap the author
+        header, avatar, or adjacent bubbles
+      - Own bubbles (desktop): anchored above the top-end rim of the bubble so
+        subsequent "N updates" activity rows below are never obscured
       - Non-bubbled cards/files: clean inline footer row beneath the card */
 .room-message-card[data-reading-mode="direct-borderless"]
   .room-message-bubble[data-borderless="true"]
@@ -172,63 +192,64 @@
   box-shadow: none;
 }
 
-/* Group Room agent/other bubbles float their hover micro-capsule in the
-   header lane above the top-right rim so it never obscures the next speaker. */
-.room-message-card:not(
-    [data-reading-mode="direct-borderless"]
-  )[data-current-actor="false"]
-  .room-message-bubble
-  > .message-row-meta {
-  position: absolute;
-  top: -16px;
-  right: 6px;
-  left: auto;
-  z-index: 20;
-  display: inline-flex;
-  flex-direction: row-reverse;
-  align-items: center;
-  gap: 6px;
-  max-width: calc(100vw - 56px);
-  margin: 0;
-  transform: none;
-}
+@media (hover: hover) and (pointer: fine) and (min-width: 48rem) {
+  .room-message-card:not(
+      [data-reading-mode="direct-borderless"]
+    )[data-current-actor="false"]:not(.has-typed-card)
+    .room-message-body-line,
+  .room-message-card:not(
+      [data-reading-mode="direct-borderless"]
+    )[data-current-actor="false"]:not(.has-typed-card)
+    .room-message-bubble {
+    position: static;
+  }
 
-.room-message-card:not(
-    [data-reading-mode="direct-borderless"]
-  )[data-current-actor="false"][data-group-start="true"]
-  .room-message-bubble
-  > .message-row-meta {
-  top: -32px;
-  right: 0;
-}
+  .room-message-card:not(
+      [data-reading-mode="direct-borderless"]
+    )[data-current-actor="false"]
+    .room-message-bubble
+    > .message-row-meta {
+    position: absolute;
+    top: 2px;
+    inset-inline-end: 0;
+    inset-inline-start: auto;
+    z-index: 20;
+    display: inline-flex;
+    flex-direction: row-reverse;
+    align-items: center;
+    gap: 6px;
+    max-width: calc(100% - 44px);
+    margin: 0;
+    transform: none;
+  }
 
-/* Own messages right-align their hover micro-capsule neatly beneath the bubble. */
-.room-message-card[data-current-actor="true"]
-  .room-message-bubble
-  > .message-row-meta {
-  position: absolute;
-  top: calc(100% + 4px);
-  right: 0;
-  left: auto;
-  z-index: 20;
-  display: inline-flex;
-  flex-direction: row-reverse;
-  align-items: center;
-  gap: 6px;
-  max-width: calc(100vw - 56px);
-  margin: 0;
-  transform: none;
-}
+  .room-message-card[data-current-actor="true"]
+    .room-message-bubble
+    > .message-row-meta {
+    position: absolute;
+    top: -14px;
+    inset-inline-end: 4px;
+    inset-inline-start: auto;
+    z-index: 20;
+    display: inline-flex;
+    flex-direction: row-reverse;
+    align-items: center;
+    gap: 6px;
+    max-width: calc(100vw - 56px);
+    margin: 0;
+    transform: none;
+  }
 
-.room-message-card:not([data-reading-mode="direct-borderless"])
-  .room-message-bubble
-  > .message-row-meta
-  > .message-row-actions {
-  border: 1px solid var(--app-border);
-  border-radius: 10px;
-  background: var(--app-surface);
-  box-shadow: var(--town-shadow-sm);
-  padding: 2px;
+  .room-message-card:not([data-reading-mode="direct-borderless"])
+    .room-message-bubble
+    > .message-row-meta
+    > .message-row-actions {
+    border: 1px solid var(--app-border);
+    border-radius: 10px;
+    background: var(--app-surface);
+    box-shadow: var(--town-shadow-sm);
+    padding: 2px;
+  }
 }
 
 .room-message-card .room-message-body-line:has(> .message-row-meta) {
@@ -266,27 +287,68 @@
   .room-message-body-line
   > .message-row-meta
   > .message-row-actions {
+  border: 0;
   background: transparent;
+  box-shadow: none;
   padding: 0;
 }
 
-/* Smooth 120ms opacity + translateY(2px -> 0) reveal for message actions. */
-.message-row-actions {
+/* Smooth 120ms opacity + translateY(2px -> 0) reveal scoped to message rows. */
+.room-message-card .message-row-actions {
   transform: translateY(2px);
   transition:
     opacity 120ms ease,
     transform 120ms ease;
 }
 
-.message-row:hover .message-row-actions,
-.message-row:focus-within .message-row-actions,
-.message-row-actions[data-metrics-popover-open],
-.message-row-actions[data-reaction-picker-open],
-.message-row-actions[data-pocket-note-status],
-.message-row-actions[data-text-copy-status] {
+.room-message-card.message-row:hover .message-row-actions,
+.room-message-card.message-row:focus-within .message-row-actions,
+.room-message-card .message-row-actions[data-metrics-popover-open],
+.room-message-card .message-row-actions[data-reaction-picker-open],
+.room-message-card .message-row-actions[data-pocket-note-status],
+.room-message-card .message-row-actions[data-text-copy-status] {
   opacity: 1;
   transform: translateY(0);
   pointer-events: auto;
+}
+
+/* Narrow containers and narrow desktop widths (<48rem) keep actions clean and
+   borderless below bubbles without sticking a bordered pill. */
+@container (max-width: 560px) {
+  .room-message-card:not([data-reading-mode="direct-borderless"])
+    .room-message-body-line,
+  .room-message-card:not([data-reading-mode="direct-borderless"])
+    .room-message-bubble {
+    position: relative;
+  }
+
+  .room-message-card:not([data-reading-mode="direct-borderless"])
+    .room-message-bubble
+    > .message-row-meta {
+    top: calc(100% + 2px);
+    inset-inline-start: 0;
+    inset-inline-end: auto;
+    flex-direction: row;
+  }
+
+  .room-message-card[data-current-actor="true"]
+    .room-message-bubble
+    > .message-row-meta {
+    top: calc(100% + 2px);
+    inset-inline-end: 0;
+    inset-inline-start: auto;
+    flex-direction: row-reverse;
+  }
+
+  .room-message-card:not([data-reading-mode="direct-borderless"])
+    .room-message-bubble
+    > .message-row-meta
+    > .message-row-actions {
+    border: 0;
+    background: transparent;
+    box-shadow: none;
+    padding: 0;
+  }
 }
 
 @media (pointer: coarse), (max-width: 47.999rem) {
@@ -298,6 +360,16 @@
   .room-message-card[data-reading-mode="direct-borderless"][data-group-start="true"]
     .room-message-header {
     margin-bottom: 4px;
+  }
+
+  .room-message-card:not([data-reading-mode="direct-borderless"])
+    .room-message-bubble
+    > .message-row-meta
+    > .message-row-actions {
+    border: 0;
+    background: transparent;
+    box-shadow: none;
+    padding: 0;
   }
 }
 
@@ -320,10 +392,6 @@
     .room-message-bubble
     > .message-row-meta
     > .message-row-actions {
-    border: 0;
-    background: transparent;
-    box-shadow: none;
-    padding: 0;
     opacity: 0.78;
     transform: none;
     pointer-events: auto;
@@ -341,9 +409,8 @@
 
 .reading-flow-prompt-fade {
   position: absolute;
-  right: 0;
+  inset-inline: 0;
   bottom: 0;
-  left: 0;
   height: 44px;
   pointer-events: none;
   background: linear-gradient(
@@ -358,7 +425,7 @@
   align-items: center;
   gap: 4px;
   margin-top: 4px;
-  margin-left: -4px;
+  margin-inline-start: -4px;
   border: 0;
   border-radius: 6px;
   background: transparent;
@@ -387,23 +454,30 @@
 }
 
 /* 6. Unified 1px continuous activity timeline rail (0px misalignment).
-      Every leading node icon occupies a 16px box starting at x=0 (center 8px).
-      The continuous 1px rail sits at left: 7.5px (spanning 7.5px..8.5px). */
+      Every leading node icon occupies a 16px box starting at inline-start 0
+      (center 8px). The continuous 1px rail sits at inset-inline-start: 7.5px
+      connecting all consecutive timeline rows cleanly in LTR & RTL. */
 .reading-flow-activity-rail {
-  margin-left: 11.5px;
-  border-left: 1px solid var(--app-border);
-  padding-left: 14px;
+  margin-inline-start: 11.5px;
+  border-inline-start: 1px solid var(--app-border);
+  padding-inline-start: 14px;
 }
 
-.reading-flow-timeline-list > li[data-timeline-node] {
+.reading-flow-timeline-list
+  > li:not([data-testid="activity-elapsed-bar"]):not(
+    [data-timeline-earlier-toggle="true"]
+  ) {
   position: relative;
 }
 
-.reading-flow-timeline-list > li[data-timeline-node]:not(:last-child)::before {
+.reading-flow-timeline-list
+  > li:not([data-testid="activity-elapsed-bar"]):not(
+    [data-timeline-earlier-toggle="true"]
+  ):not(:last-child)::before {
   position: absolute;
-  top: 24px;
-  bottom: -10px;
-  left: 7.5px;
+  top: 22px;
+  bottom: -14px;
+  inset-inline-start: 7.5px;
   width: 1px;
   background: var(--app-border);
   content: "";
@@ -411,9 +485,9 @@
 }
 
 .reading-flow-timeline-subrail {
-  margin-left: 7.5px;
-  border-left: 1px solid var(--app-border);
-  padding-left: 16px;
+  margin-inline-start: 7.5px;
+  border-inline-start: 1px solid var(--app-border);
+  padding-inline-start: 16px;
 }
 
 @keyframes reading-flow-calm-spin {
@@ -537,7 +611,7 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .message-row-actions,
+  .room-message-card .message-row-actions,
   .reading-flow-prompt-toggle,
   .reading-flow-prompt-toggle-chevron,
   .docked-approval-card,
@@ -552,7 +626,7 @@
   }
 }
 
-[data-power-saving="on"] .message-row-actions,
+[data-power-saving="on"] .room-message-card .message-row-actions,
 [data-power-saving="on"] .reading-flow-prompt-toggle,
 [data-power-saving="on"] .reading-flow-prompt-toggle-chevron,
 [data-power-saving="on"] .docked-approval-card,

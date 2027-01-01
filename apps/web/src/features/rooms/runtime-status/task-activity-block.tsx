@@ -1,4 +1,4 @@
-import "../chat/reading-flow-lingerx/reading-flow-lingerx.css";
+import "@/app/reading-flow-lingerx.css";
 import {
   SentIcon,
   TaskAdd01Icon,
@@ -137,7 +137,7 @@ export function TaskActivityBlock({
       <div className="flex min-w-0 items-center gap-2">
         <span
           aria-hidden="true"
-          className="inline-flex size-4 shrink-0 items-center justify-center bg-card text-app-muted"
+          className="inline-flex size-4 shrink-0 items-center justify-center text-app-muted"
           data-timeline-node-icon="true"
         >
           {isRunningState ? (

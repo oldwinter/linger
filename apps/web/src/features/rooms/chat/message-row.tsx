@@ -1,7 +1,7 @@
 import { ComputerLabel } from "./target-computer/computer-label";
 /* oxlint-disable react-doctor/no-giant-component -- ConversationMessageRow still owns card, attachment, Thread, and runtime presentation; splitting that ownership is a separate refactor. */
 import "@/app/room-chat-surface.css";
-import "./reading-flow-lingerx/reading-flow-lingerx.css";
+import "@/app/reading-flow-lingerx.css";
 import { CollapsibleUserPrompt } from "./reading-flow-lingerx/collapsible-user-prompt";
 import { resolveMessageReadingMode } from "./reading-flow-lingerx/reading-flow-mode";
 import {
@@ -557,6 +557,7 @@ function ConversationMessageRow({
   const isAgent = message.author.kind === "agent";
   const isOwn = message.author.id === currentActorId;
   const readingMode = resolveMessageReadingMode({
+    authorId: message.author.id,
     authorKind: message.author.kind,
     directAgentPeer,
     hasCard: Boolean(message.card || message.card_title),

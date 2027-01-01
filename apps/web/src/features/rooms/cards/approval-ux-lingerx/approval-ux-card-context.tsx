@@ -21,6 +21,7 @@ import type { DecisionMessageCard } from "../room-message-card-contract";
 import { approvalUxMessages } from "./approval-ux.messages";
 import {
   getActiveApprovalCard,
+  getDockedApprovalDecision,
   isApprovalUxHostActive,
   isRoomKeyboardShortcutsEligible,
   makeApprovalUxScopeKey,
@@ -252,6 +253,10 @@ export function ApprovalUxCardProvider({
     () => isRoomKeyboardShortcutsEligible(scopeKey),
     [scopeKey],
   );
+  const getDockedCardId = useCallback(
+    () => getDockedApprovalDecision(scopeKey),
+    [scopeKey],
+  );
 
   const hostActive = useSyncExternalStore(
     subscribe,
@@ -267,6 +272,11 @@ export function ApprovalUxCardProvider({
     subscribe,
     getKeyboardEligible,
     getKeyboardEligible,
+  );
+  const dockedCardId = useSyncExternalStore(
+    subscribe,
+    getDockedCardId,
+    getDockedCardId,
   );
 
   const active = forceActive || hostActive;
@@ -447,6 +457,7 @@ export function ApprovalUxCardProvider({
     hostActive &&
     keyboardEligible &&
     activeCardId === card.decision_id &&
+    dockedCardId !== card.decision_id &&
     !cooldownActive &&
     !requiresExpandBeforeApprove &&
     !secondConfirmOpen &&
