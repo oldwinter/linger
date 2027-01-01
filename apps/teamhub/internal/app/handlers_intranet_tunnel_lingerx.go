@@ -46,6 +46,7 @@ func (a *App) intranetTunnelOwner(ctx context.Context, phone mobilegateway.Phone
 func (a *App) registerIntranetTunnelControl(engine *gin.Engine) {
 	engine.GET(mobilegateway.TunnelControlPath, a.intranetTunnelControl)
 	engine.PUT(mobilegateway.TunnelControlPath, a.intranetTunnelControl)
+	a.registerRelayChainControl(engine)
 }
 
 func (a *App) intranetTunnelControl(c *gin.Context) {

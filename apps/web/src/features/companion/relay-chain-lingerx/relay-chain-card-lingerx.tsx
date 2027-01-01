@@ -404,7 +404,7 @@ export function RelayChainCard({
                     className={cn(
                       "min-w-0 rounded-xl border bg-muted/30 p-3",
                       entry.active
-                        ? "border-[var(--app-status-success-border,var(--border))]"
+                        ? "border-[var(--app-status-success-border)]"
                         : "border-border",
                     )}
                     data-relay-id={entry.id}
@@ -427,13 +427,7 @@ export function RelayChainCard({
                             {entry.label}
                           </span>
                           <StatusPill
-                            tone={
-                              entry.active
-                                ? "success"
-                                : entry.enabled
-                                  ? "neutral"
-                                  : "neutral"
-                            }
+                            tone={entry.active ? "success" : "neutral"}
                           >
                             {entry.active
                               ? t(m.activeBadge)

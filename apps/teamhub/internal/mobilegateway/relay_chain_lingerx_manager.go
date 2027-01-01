@@ -18,6 +18,7 @@ import (
 // relay chain entry.
 type RelayHealthState string
 
+// Relay health states reported by host probes and connection checks.
 const (
 	RelayHealthUnknown     RelayHealthState = "unknown"
 	RelayHealthHealthy     RelayHealthState = "healthy"

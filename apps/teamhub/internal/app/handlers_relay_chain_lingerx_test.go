@@ -31,7 +31,7 @@ func TestRelayChainLocalControlAuthLimitsAndInPlaceUpdate(t *testing.T) {
 	application := &App{mobileGateway: newGateway()}
 	application.cfg.TeamHubInternalToken = "relay-chain-host-token"
 	router := gin.New()
-	application.registerRelayChainControl(router)
+	application.registerIntranetTunnelControl(router)
 
 	invoke := func(method, path, body string, alter func(*http.Request)) *httptest.ResponseRecorder {
 		req := httptest.NewRequest(method, "http://127.0.0.1:8080"+path, strings.NewReader(body))
