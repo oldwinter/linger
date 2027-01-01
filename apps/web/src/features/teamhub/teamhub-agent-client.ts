@@ -6,8 +6,13 @@ import type {
   TeamHubApplySystemModelRoutePresetResponse,
   TeamHubLocalComputer,
   TeamHubLocalComputerPage,
+  TeamHubLocalRuntimeType,
+  TeamHubSystemModelReasoningEffort,
+  TeamHubSystemModelRouteAnotherMeSummary,
+  TeamHubSystemModelRouteEffective,
   TeamHubSystemModelRouteItem,
   TeamHubSystemModelRouteList,
+  TeamHubSystemModelRouteOverride,
   TeamHubSystemWorkloadKind,
   TeamHubUpdateSystemModelRouteRequest,
 } from "./teamhub-types";
@@ -28,6 +33,26 @@ export interface TeamHubAgentClient {
     input: TeamHubApplySystemModelRoutePresetRequest,
   ): Promise<TeamHubApplySystemModelRoutePresetResponse>;
 }
+
+const VALID_LOCAL_RUNTIME_TYPES = new Set<string>([
+  "codex",
+  "claude",
+  "pi",
+  "antigravity",
+  "gemini",
+  "cursor",
+  "opencode",
+  "hermes",
+  "dsh",
+  "acp",
+]);
+
+const VALID_REASONING_EFFORTS = new Set<string>([
+  "none",
+  "low",
+  "medium",
+  "high",
+]);
 
 export function normalizeComputerTargets<
   T extends Pick<
@@ -57,6 +82,249 @@ function optionalString<T extends string>(value: T | undefined) {
   return typeof value === "string" ? value : undefined;
 }
 
+function optionalTrimmedString(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function normalizeTemperatureField(value: unknown): number | null | undefined {
+  if (value === null) return null;
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  return undefined;
+}
+
+type LocalComputerRuntime = TeamHubLocalComputer["runtimes"][number];
+type LocalComputerRuntimeModel = LocalComputerRuntime["models"][number];
+
+function normalizeRuntimeModels(
+  rawModels: unknown,
+): LocalComputerRuntimeModel[] {
+  if (!Array.isArray(rawModels)) return [];
+  const models: LocalComputerRuntimeModel[] = [];
+  for (const raw of rawModels) {
+    if (!isRecord(raw)) continue;
+    const id = optionalTrimmedString(raw.id);
+    if (!id) continue;
+    const normalized: Record<string, unknown> = { ...raw, id };
+    const label = optionalTrimmedString(raw.label);
+    if (label !== undefined) {
+      normalized.label = label;
+    } else if ("label" in raw) {
+      normalized.label = id;
+    }
+    if ("is_default" in raw) {
+      normalized.is_default = raw.is_default === true;
+    }
+    if ("link" in raw) {
+      const link = optionalTrimmedString(raw.link);
+      if (link !== undefined) normalized.link = link;
+      else delete normalized.link;
+    }
+    if ("default_reasoning_effort" in raw) {
+      const effort = optionalTrimmedString(raw.default_reasoning_effort);
+      if (effort !== undefined) normalized.default_reasoning_effort = effort;
+      else delete normalized.default_reasoning_effort;
+    }
+    if ("allowed_reasoning_effort" in raw) {
+      if (Array.isArray(raw.allowed_reasoning_effort)) {
+        normalized.allowed_reasoning_effort =
+          raw.allowed_reasoning_effort.filter(
+            (entry): entry is string =>
+              typeof entry === "string" && entry.trim().length > 0,
+          );
+      } else {
+        delete normalized.allowed_reasoning_effort;
+      }
+    }
+    if ("context_window" in raw) {
+      if (
+        typeof raw.context_window === "number" &&
+        Number.isFinite(raw.context_window) &&
+        raw.context_window >= 0
+      ) {
+        normalized.context_window = raw.context_window;
+      } else {
+        delete normalized.context_window;
+      }
+    }
+    models.push(normalized as unknown as LocalComputerRuntimeModel);
+  }
+  return models;
+}
+
+function normalizeLocalComputerRuntimes(
+  rawRuntimes: unknown,
+): LocalComputerRuntime[] {
+  if (!Array.isArray(rawRuntimes)) return [];
+  const runtimes: LocalComputerRuntime[] = [];
+  for (const raw of rawRuntimes) {
+    if (!isRecord(raw)) continue;
+    if (
+      typeof raw.type !== "string" ||
+      !VALID_LOCAL_RUNTIME_TYPES.has(raw.type)
+    ) {
+      continue;
+    }
+    const normalized: Record<string, unknown> = { ...raw, type: raw.type };
+    for (const key of [
+      "status",
+      "name",
+      "version",
+      "available_version",
+      "account_email",
+      "executable_override",
+      "executable_override_source",
+      "error_code",
+      "message",
+    ]) {
+      if (key in raw) {
+        const value = optionalTrimmedString(raw[key]);
+        if (value !== undefined) normalized[key] = value;
+        else delete normalized[key];
+      }
+    }
+    if ("models" in raw) {
+      normalized.models = normalizeRuntimeModels(raw.models);
+    }
+    runtimes.push(normalized as unknown as LocalComputerRuntime);
+  }
+  return runtimes;
+}
+
+function normalizeReasoningEffort(
+  value: unknown,
+): TeamHubSystemModelReasoningEffort | undefined {
+  const trimmed = optionalTrimmedString(value);
+  return trimmed && VALID_REASONING_EFFORTS.has(trimmed)
+    ? (trimmed as TeamHubSystemModelReasoningEffort)
+    : undefined;
+}
+
+function normalizeRouteOverride(
+  raw: unknown,
+): TeamHubSystemModelRouteOverride | undefined {
+  if (!isRecord(raw)) return undefined;
+  const computerId = optionalTrimmedString(raw.computer_id) ?? "";
+  const runtimeType = optionalTrimmedString(raw.local_runtime_type) ?? "";
+  const runtimeModel = optionalTrimmedString(raw.runtime_model);
+  const effort = normalizeReasoningEffort(raw.runtime_reasoning_effort);
+  const temperature = normalizeTemperatureField(raw.runtime_temperature);
+  return {
+    computer_id: computerId,
+    local_runtime_type: runtimeType as TeamHubLocalRuntimeType,
+    ...(runtimeModel !== undefined ? { runtime_model: runtimeModel } : {}),
+    ...(effort !== undefined ? { runtime_reasoning_effort: effort } : {}),
+    ...(temperature !== undefined ? { runtime_temperature: temperature } : {}),
+  };
+}
+
+function normalizeRouteEffective(
+  raw: unknown,
+): TeamHubSystemModelRouteEffective | undefined {
+  if (!isRecord(raw)) return undefined;
+  const computerId = optionalTrimmedString(raw.computer_id) ?? "";
+  const computerName = optionalTrimmedString(raw.computer_name);
+  const runtimeType = optionalTrimmedString(raw.local_runtime_type) ?? "";
+  const runtimeModel = optionalTrimmedString(raw.runtime_model);
+  const effort = normalizeReasoningEffort(raw.runtime_reasoning_effort);
+  const temperature = normalizeTemperatureField(raw.runtime_temperature);
+  const source = optionalTrimmedString(raw.source) ?? "another_me";
+  const fallbackReason = optionalTrimmedString(raw.fallback_reason);
+  return {
+    computer_id: computerId,
+    ...(computerName !== undefined ? { computer_name: computerName } : {}),
+    local_runtime_type: runtimeType as TeamHubLocalRuntimeType,
+    ...(runtimeModel !== undefined ? { runtime_model: runtimeModel } : {}),
+    ...(effort !== undefined ? { runtime_reasoning_effort: effort } : {}),
+    ...(temperature !== undefined ? { runtime_temperature: temperature } : {}),
+    source: source as TeamHubSystemModelRouteEffective["source"],
+    ...(fallbackReason !== undefined
+      ? {
+          fallback_reason:
+            fallbackReason as TeamHubSystemModelRouteEffective["fallback_reason"],
+        }
+      : {}),
+  };
+}
+
+function normalizeAnotherMeSummary(
+  raw: unknown,
+): TeamHubSystemModelRouteAnotherMeSummary | undefined {
+  if (!isRecord(raw)) return undefined;
+  const agentActorId = optionalTrimmedString(raw.agent_actor_id);
+  const computerId = optionalTrimmedString(raw.computer_id) ?? "";
+  const computerName = optionalTrimmedString(raw.computer_name);
+  const runtimeType = optionalTrimmedString(raw.local_runtime_type) ?? "";
+  const runtimeModel = optionalTrimmedString(raw.runtime_model);
+  const effort = normalizeReasoningEffort(raw.runtime_reasoning_effort);
+  return {
+    ...(agentActorId !== undefined ? { agent_actor_id: agentActorId } : {}),
+    computer_id: computerId,
+    ...(computerName !== undefined ? { computer_name: computerName } : {}),
+    local_runtime_type: runtimeType as TeamHubLocalRuntimeType,
+    ...(runtimeModel !== undefined ? { runtime_model: runtimeModel } : {}),
+    ...(effort !== undefined ? { runtime_reasoning_effort: effort } : {}),
+  };
+}
+
+export function normalizeSystemModelRouteItem(
+  raw: unknown,
+): TeamHubSystemModelRouteItem | undefined {
+  if (!isRecord(raw)) return undefined;
+  const workloadKind = optionalTrimmedString(raw.workload_kind);
+  if (!workloadKind) return undefined;
+  const mode: TeamHubSystemModelRouteItem["mode"] =
+    raw.mode === "custom" ? "custom" : "follow_another_me";
+  const configured = normalizeRouteOverride(raw.configured);
+  const effective = normalizeRouteEffective(raw.effective);
+  const updatedAt = optionalTrimmedString(raw.updated_at);
+  return {
+    ...(configured !== undefined ? { configured } : {}),
+    ...(effective !== undefined ? { effective } : {}),
+    mode,
+    ...(updatedAt !== undefined ? { updated_at: updatedAt } : {}),
+    workload_kind: workloadKind as TeamHubSystemWorkloadKind,
+  };
+}
+
+export function normalizeSystemModelRouteList(
+  raw: unknown,
+): TeamHubSystemModelRouteList {
+  if (!isRecord(raw)) {
+    return { items: [] };
+  }
+  const anotherMe = normalizeAnotherMeSummary(raw.another_me);
+  const items: TeamHubSystemModelRouteItem[] = [];
+  if (Array.isArray(raw.items)) {
+    for (const entry of raw.items) {
+      const normalized = normalizeSystemModelRouteItem(entry);
+      if (normalized) items.push(normalized);
+    }
+  }
+  return {
+    ...(anotherMe !== undefined ? { another_me: anotherMe } : {}),
+    items,
+  };
+}
+
+export function normalizeSystemModelRoutePresetResponse(
+  raw: TeamHubApplySystemModelRoutePresetResponse,
+): TeamHubApplySystemModelRoutePresetResponse {
+  if (!isRecord(raw)) return raw;
+  const updatedWorkloads = Array.isArray(raw.updated_workloads)
+    ? raw.updated_workloads.filter(
+        (kind): kind is TeamHubSystemWorkloadKind =>
+          typeof kind === "string" && kind.trim().length > 0,
+      )
+    : [];
+  return {
+    ...raw,
+    routes: normalizeSystemModelRouteList(raw.routes),
+    updated_workloads: updatedWorkloads,
+  };
+}
+
 export function createTeamHubAgentClient(api: TeamHubApi): TeamHubAgentClient {
   return {
     listTenantLocalComputers: async (tenantId, options) => {
@@ -80,56 +348,40 @@ export function createTeamHubAgentClient(api: TeamHubApi): TeamHubAgentClient {
                   Boolean(grant) && typeof grant === "object",
               )
             : [],
-          runtimes: (Array.isArray(computer.runtimes)
-            ? computer.runtimes
-            : []
-          ).filter(
-            (runtime): runtime is NonNullable<typeof runtime> =>
-              Boolean(runtime) &&
-              typeof runtime === "object" &&
-              (runtime.type === "codex" ||
-                runtime.type === "claude" ||
-                runtime.type === "pi" ||
-                runtime.type === "antigravity" ||
-                runtime.type === "gemini" ||
-                runtime.type === "cursor" ||
-                runtime.type === "opencode" ||
-                runtime.type === "hermes" ||
-                runtime.type === "dsh" ||
-                runtime.type === "acp"),
-          ),
+          runtimes: normalizeLocalComputerRuntimes(computer.runtimes),
         })),
       };
     },
-    listSystemModelRoutes: async (tenantId) => {
-      const result = await teamHubData(
-        api.GET("/v0/tenants/{tenantId}/system-model-routes", {
-          params: { path: { tenantId } },
-        }),
-      );
-      return {
-        ...result,
-        items: Array.isArray(result?.items)
-          ? result.items.filter(
-              (item): item is NonNullable<typeof item> =>
-                Boolean(item) && typeof item === "object",
-            )
-          : [],
-      };
-    },
-    putSystemModelRoute: async (tenantId, workloadKind, input) =>
-      teamHubData(
+    listSystemModelRoutes: async (tenantId) =>
+      normalizeSystemModelRouteList(
+        await teamHubData(
+          api.GET("/v0/tenants/{tenantId}/system-model-routes", {
+            params: { path: { tenantId } },
+          }),
+        ),
+      ),
+    putSystemModelRoute: async (tenantId, workloadKind, input) => {
+      const updated = await teamHubData(
         api.PUT("/v0/tenants/{tenantId}/system-model-routes/{workloadKind}", {
           body: input,
           params: { path: { tenantId, workloadKind } },
         }),
-      ),
+      );
+      return (
+        normalizeSystemModelRouteItem(updated) ?? {
+          mode: input.mode,
+          workload_kind: workloadKind,
+        }
+      );
+    },
     applySystemModelRoutePreset: async (tenantId, input) =>
-      teamHubData(
-        api.POST("/v0/tenants/{tenantId}/system-model-routes/preset", {
-          body: input,
-          params: { path: { tenantId } },
-        }),
+      normalizeSystemModelRoutePresetResponse(
+        await teamHubData(
+          api.POST("/v0/tenants/{tenantId}/system-model-routes/preset", {
+            body: input,
+            params: { path: { tenantId } },
+          }),
+        ),
       ),
   };
 }

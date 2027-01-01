@@ -8,9 +8,11 @@ import {
   isLocalModelTarget,
   isTrustedLocalModelTarget,
   MEDIUM_LOCAL_TIER_WORKLOADS,
+  normalizeAllowedReasoningEfforts,
   normalizeTemperature,
   parseModelParameterBillions,
   recommendedEffortForWorkload,
+  resolveCloudTemperatureMax,
   resolveEffectiveTemperature,
   resolveLocalBackgroundMaxTokens,
   resolveModelSamplingCapabilities,
@@ -413,5 +415,43 @@ describe("local-model-sampling", () => {
     expect(resolveLocalBackgroundMaxTokens("memory")).toBe(3072);
     expect(resolveLocalBackgroundMaxTokens("wiki")).toBe(4096);
     expect(resolveLocalBackgroundMaxTokens("voice_live")).toBeUndefined();
+  });
+
+  it("defensively guards non-string modelId, modelLabel, and allowedEfforts inputs (#3589 P1-1)", () => {
+    const badObj = { bad: 1 } as unknown as string;
+    expect(isTrustedLocalModelTarget("pi", badObj)).toBe(false);
+    expect(isTrustedLocalModelTarget("pi", null as unknown as string)).toBe(
+      false,
+    );
+    expect(isLocalModelTarget("pi", badObj)).toBe(false);
+    expect(isFixedTemperatureReasoningModel(badObj)).toBe(false);
+    expect(resolveCloudTemperatureMax(badObj)).toBeUndefined();
+    expect(
+      normalizeAllowedReasoningEfforts([
+        null as unknown as string,
+        badObj,
+        "low",
+      ]),
+    ).toEqual(["low"]);
+    expect(
+      normalizeAllowedReasoningEfforts(badObj as unknown as readonly string[]),
+    ).toBeUndefined();
+
+    const caps = resolveModelSamplingCapabilities({
+      allowedEfforts: [null as unknown as string, badObj],
+      modelId: badObj,
+      modelLabel: badObj,
+      runtimeType: "pi",
+      workloadKind: "wiki",
+    });
+    expect(caps.isLocalModel).toBe(false);
+    expect(caps.supportsTemperature).toBe(false);
+
+    const temp = resolveEffectiveTemperature({
+      modelId: badObj,
+      modelLabel: badObj,
+      workloadKind: "wiki",
+    });
+    expect(temp.source).toBe("generic_default");
   });
 });

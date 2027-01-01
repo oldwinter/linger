@@ -125,8 +125,11 @@ function initialDraft(
       (computer) => computer.computer_id === preferredComputerId,
     ) ?? fallbackComputer;
   const selectedRuntimes = Array.isArray(selectedComputer?.runtimes)
-    ? selectedComputer.runtimes.filter((runtime) =>
-        supportsSystemModelInvoke(runtime.type),
+    ? selectedComputer.runtimes.filter(
+        (r) =>
+          Boolean(r) &&
+          typeof r === "object" &&
+          supportsSystemModelInvoke(r.type),
       )
     : [];
   const configuredRuntime = item.configured?.local_runtime_type;
@@ -148,9 +151,15 @@ function initialDraft(
     customTemperature:
       normalizeTemperature(item.configured?.runtime_temperature) ?? null,
     effort:
-      item.configured?.runtime_reasoning_effort ?? TASK_DEFAULT_EFFORT_SENTINEL,
+      typeof item.configured?.runtime_reasoning_effort === "string"
+        ? item.configured.runtime_reasoning_effort
+        : TASK_DEFAULT_EFFORT_SENTINEL,
     mode: item.mode,
-    model: item.configured?.runtime_model ?? RUNTIME_DEFAULT_SENTINEL,
+    model:
+      typeof item.configured?.runtime_model === "string" &&
+      item.configured.runtime_model.trim()
+        ? item.configured.runtime_model
+        : RUNTIME_DEFAULT_SENTINEL,
     runtimeType: preferredRuntime,
   };
 }
@@ -221,7 +230,13 @@ function SystemModelsPageBody({ tenantId }: { tenantId: string }) {
     { includeComputer: true },
   );
   const workloadItems = Array.isArray(routes.data?.items)
-    ? routes.data.items
+    ? routes.data.items.filter(
+        (item): item is TeamHubSystemModelRouteItem =>
+          Boolean(item) &&
+          typeof item === "object" &&
+          typeof item.workload_kind === "string" &&
+          item.workload_kind.trim().length > 0,
+      )
     : [];
   const customCount = workloadItems.filter(
     (item) => item.mode === "custom",
@@ -548,7 +563,9 @@ function WorkloadRouteCard({
     (computer) => computer.computer_id === effectiveComputerId,
   );
   const computerRuntimes = Array.isArray(selectedComputer?.runtimes)
-    ? selectedComputer.runtimes
+    ? selectedComputer.runtimes.filter(
+        (r) => Boolean(r) && typeof r === "object",
+      )
     : [];
   const effectiveRuntimeOptions = resolveRuntimeSelectOptions(
     selectedComputer,
@@ -560,7 +577,13 @@ function WorkloadRouteCard({
     (runtime) => runtime.type === draft.runtimeType,
   );
   const discoveredModels = Array.isArray(selectedRuntime?.models)
-    ? selectedRuntime.models
+    ? selectedRuntime.models.filter(
+        (m) =>
+          Boolean(m) &&
+          typeof m === "object" &&
+          typeof m.id === "string" &&
+          m.id.trim().length > 0,
+      )
     : [];
   const hasSelectedModel =
     draft.model === RUNTIME_DEFAULT_SENTINEL ||
@@ -577,8 +600,12 @@ function WorkloadRouteCard({
     draft.model !== RUNTIME_DEFAULT_SENTINEL
       ? draft.model
       : selectedModelMeta?.id;
+  const selectedModelLabel =
+    typeof selectedModelMeta?.label === "string"
+      ? selectedModelMeta.label.trim()
+      : "";
   const draftModelLabel =
-    selectedModelMeta?.label?.trim() || draftModelId || defaultModelLabel;
+    selectedModelLabel || draftModelId || defaultModelLabel;
 
   const baseDraftCapabilities = resolveModelSamplingCapabilities({
     allowedEfforts: selectedModelMeta?.allowed_reasoning_effort,
@@ -629,15 +656,24 @@ function WorkloadRouteCard({
       : undefined,
     workloadKind: item.workload_kind,
   });
-  const activeEffectiveModelId = item.effective?.runtime_model;
+  const activeEffectiveModelId =
+    typeof item.effective?.runtime_model === "string"
+      ? item.effective.runtime_model
+      : undefined;
   const activeEffectiveRuntime = computers
     .find((computer) => computer.computer_id === item.effective?.computer_id)
     ?.runtimes?.find(
-      (runtime) => runtime.type === item.effective?.local_runtime_type,
+      (r) =>
+        Boolean(r) &&
+        typeof r === "object" &&
+        r.type === item.effective?.local_runtime_type,
     );
   const activeEffectiveModelMeta = activeEffectiveModelId
     ? activeEffectiveRuntime?.models?.find(
-        (entry) => entry.id === activeEffectiveModelId,
+        (e) =>
+          Boolean(e) &&
+          typeof e === "object" &&
+          e.id === activeEffectiveModelId,
       )
     : undefined;
   const activeCapabilities = resolveModelSamplingCapabilities({
@@ -649,13 +685,15 @@ function WorkloadRouteCard({
     runtimeType: item.effective?.local_runtime_type,
     workloadKind: item.workload_kind,
   });
+  const effectiveRuntimeTemp = normalizeTemperature(
+    item.effective?.runtime_temperature,
+    activeCapabilities.maxTemperature,
+  );
   const activeTemperatureResolution = resolveEffectiveTemperature({
     configuredTemperature:
       activeCapabilities.supportsTemperature &&
-      item.effective?.runtime_temperature !== undefined &&
-      item.effective?.runtime_temperature !== null &&
-      item.effective.runtime_temperature <= activeCapabilities.maxTemperature
-        ? item.effective.runtime_temperature
+      effectiveRuntimeTemp !== undefined
+        ? effectiveRuntimeTemp
         : null,
     modelId: activeEffectiveModelId,
     modelLabel: activeCapabilities.isLocalModel
@@ -949,7 +987,8 @@ function WorkloadRouteCard({
               </SelectItem>
               {discoveredModels.map((model) => (
                 <SelectItem key={model.id} value={model.id}>
-                  {model.label || model.id}
+                  {(typeof model.label === "string" && model.label.trim()) ||
+                    model.id}
                 </SelectItem>
               ))}
               {!hasSelectedModel ? (
