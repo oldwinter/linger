@@ -88,6 +88,7 @@ func (s *AppStore) resetWorkspaceLocked() {
 	s.exhaustedOutboxItems = nil
 	s.exhaustedOutboxOrder = nil
 	s.outboxMinAttempts = nil
+	s.outboxLaggingMinAttempts = nil
 	s.localModels = nil
 	s.offlineViewingCache = false
 	s.actors = nil

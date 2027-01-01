@@ -390,7 +390,7 @@ func (s *AppStore) drainMessageOutboxItems(
 				}
 			} else {
 				s.recordExhaustedOutboxItem(cs, item.ID, exhaustedErr)
-				s.recordOutboxMinAttempts(cs, item.ID, cache.MaxOutboxAttempts)
+				s.recordOutboxLaggingMinAttempts(cs, item.ID, cache.MaxOutboxAttempts)
 				if item.Attempts < cache.MaxOutboxAttempts {
 					s.persistExhaustedOutboxAttemptsLocked(s.closeContext(), cs, item.ID, item.Attempts, exhaustedErr)
 				}

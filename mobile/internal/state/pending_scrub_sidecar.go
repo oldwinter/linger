@@ -9,8 +9,20 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/oldwinter/linger/mobile/internal/api"
 	"github.com/oldwinter/linger/mobile/internal/cache"
 )
+
+type pendingScrubEmbed struct {
+	scrubCtx context.Context
+	msgs     []api.Message
+}
+
+type sidecarReconcileEffects struct {
+	needsNotify bool
+	surviving   []api.Message
+	scrubCtx    context.Context
+}
 
 type pendingMetaSidecar struct {
 	InferredScrubs     map[string][]string `json:"inferred_scrubs,omitempty"`
@@ -269,14 +281,14 @@ func (s *AppStore) preservePendingScrubsForScopeLocked(scope string) bool {
 			s.workspaceExhaustedOutboxIDs[scope][id] = true
 		}
 	}
-	if len(s.outboxMinAttempts) > 0 {
+	if len(s.outboxLaggingMinAttempts) > 0 {
 		if s.workspaceOutboxMinAttempts == nil {
 			s.workspaceOutboxMinAttempts = make(map[string]map[int64]int)
 		}
 		if s.workspaceOutboxMinAttempts[scope] == nil {
-			s.workspaceOutboxMinAttempts[scope] = make(map[int64]int, len(s.outboxMinAttempts))
+			s.workspaceOutboxMinAttempts[scope] = make(map[int64]int, len(s.outboxLaggingMinAttempts))
 		}
-		for id, att := range s.outboxMinAttempts {
+		for id, att := range s.outboxLaggingMinAttempts {
 			if att > s.workspaceOutboxMinAttempts[scope][id] {
 				s.workspaceOutboxMinAttempts[scope][id] = att
 			}
@@ -352,7 +364,7 @@ func (s *AppStore) restorePendingScrubsForScopeLocked(scope string) {
 	if savedMin := s.workspaceOutboxMinAttempts[scope]; len(savedMin) > 0 {
 		delete(s.workspaceOutboxMinAttempts, scope)
 		for id, att := range savedMin {
-			s.recordOutboxMinAttemptsLocked(id, att)
+			s.recordOutboxLaggingMinAttemptsLocked(id, att)
 		}
 	}
 }
@@ -392,9 +404,6 @@ func (s *AppStore) readPendingConfirmedFile(path string) (map[string][]string, e
 		}
 		return nil, err
 	}
-	if len(raw) == 0 {
-		return nil, nil
-	}
 	var loaded map[string][]string
 	if err := json.Unmarshal(raw, &loaded); err != nil {
 		return nil, err
@@ -412,9 +421,6 @@ func (s *AppStore) readPendingMetaFile(path string) (pendingMetaSidecar, error) 
 			return pendingMetaSidecar{}, nil
 		}
 		return pendingMetaSidecar{}, err
-	}
-	if len(raw) == 0 {
-		return pendingMetaSidecar{}, nil
 	}
 	var loaded pendingMetaSidecar
 	if err := json.Unmarshal(raw, &loaded); err != nil {
@@ -535,7 +541,7 @@ func (s *AppStore) snapshotAndSyncPendingCacheScrubsFile(scope string) {
 			}
 			exhaustedSnap[id] = true
 		}
-		for id, att := range s.outboxMinAttempts {
+		for id, att := range s.outboxLaggingMinAttempts {
 			if minAttSnap == nil {
 				minAttSnap = map[int64]int{}
 			}
@@ -640,16 +646,109 @@ func (s *AppStore) snapshotAndSyncPendingCacheScrubsFile(scope string) {
 	}
 }
 
-func (s *AppStore) reconcilePendingCacheScrubsOnMount(ctx context.Context, session OutboxSession, cs *cache.Store) (int, error) {
+func (s *AppStore) scrubLiveRoomStateForPendingIDsLocked(roomID string, ids []string, confirmed bool) bool {
+	if roomID == "" || len(ids) == 0 {
+		return false
+	}
+	idSet := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		if id != "" {
+			idSet[id] = true
+		}
+	}
+	if len(idSet) == 0 {
+		return false
+	}
+	changed := false
+	allWithdrawn := mergeRetractedSets(s.retractedSetForRoomLocked(roomID), idSet)
+	curDraft := s.roomDrafts[roomID]
+	curMeta := s.roomDraftMeta[roomID]
+	if curDraft != "" || curMeta.ReplyToID != "" || len(curMeta.InlineQuotes) > 0 || curMeta.TargetComputerID != "" {
+		nextDraft, nextMeta, bodyCh, replyCh := CleanDraftForRetracted(curDraft, curMeta, allWithdrawn)
+		if bodyCh || replyCh {
+			if nextDraft == "" {
+				delete(s.roomDrafts, roomID)
+			} else {
+				s.roomDrafts[roomID] = nextDraft
+			}
+			if nextMeta.ReplyToID == "" && len(nextMeta.InlineQuotes) == 0 && nextMeta.TargetComputerID == "" {
+				delete(s.roomDraftMeta, roomID)
+			} else {
+				if s.roomDraftMeta == nil {
+					s.roomDraftMeta = map[string]RoomDraftMeta{}
+				}
+				s.roomDraftMeta[roomID] = nextMeta
+			}
+			s.roomDraftSeq[roomID]++
+			changed = true
+		}
+	}
+	if !confirmed {
+		return changed
+	}
+	if existing := s.roomMessages[roomID]; len(existing) > 0 {
+		kept := make([]api.Message, 0, len(existing))
+		for _, m := range existing {
+			if allWithdrawn[m.ID] {
+				changed = true
+				continue
+			}
+			scrubbed := scrubMessageQuoteRefs(m, allWithdrawn)
+			if len(scrubbed.ContextMessages) != len(m.ContextMessages) || scrubbed.RawMessage != m.RawMessage {
+				changed = true
+			}
+			kept = append(kept, scrubbed)
+		}
+		s.roomMessages[roomID] = kept
+	}
+	if pins := s.roomPins[roomID]; len(pins) > 0 {
+		keptPins := make([]api.Message, 0, len(pins))
+		for _, p := range pins {
+			if allWithdrawn[p.ID] {
+				changed = true
+				continue
+			}
+			keptPins = append(keptPins, scrubMessageQuoteRefs(p, allWithdrawn))
+		}
+		s.roomPins[roomID] = keptPins
+	}
+	for i := range s.rooms {
+		if s.rooms[i].ID == roomID && s.rooms[i].LatestMessage != nil &&
+			(isRetractedMessageKind(s.rooms[i].LatestMessage.MessageKind) || allWithdrawn[strings.TrimSpace(s.rooms[i].LatestMessage.ID)]) {
+			s.rooms[i].LatestMessage = s.latestCleanRoomMessageSummaryLocked(roomID, allWithdrawn)
+			changed = true
+		}
+	}
+	return changed
+}
+
+func (s *AppStore) runSidecarReconcileEffects(session OutboxSession, eff sidecarReconcileEffects) {
+	if eff.needsNotify {
+		s.notify()
+	}
+	if len(eff.surviving) > 0 && session.Cache != nil {
+		s.refreshScrubbedMessageEmbeddings(eff.scrubCtx, session.Scope, session.TenantID, session.Cache, session.Generation, eff.surviving)
+	}
+}
+
+// reconcilePendingCacheScrubsCore loads disk sidecars, scrubs live RAM drafts
+// (and confirmed room messages/pins), flushes pure-SQLite scrubs under
+// cacheWriteMu, and ACK-deletes exhausted outbox rows without invoking
+// s.notify() or embedding refresh while any caller lock (including
+// messageDrainMu) may be held.
+func (s *AppStore) reconcilePendingCacheScrubsCore(ctx context.Context, session OutboxSession, cs *cache.Store) (sidecarReconcileEffects, error) {
 	if cs == nil || session.Scope == "" {
-		return 0, nil
+		return sidecarReconcileEffects{}, nil
 	}
 	s.pendingScrubFileMu.Lock()
 	diskConfirmed, scrubErr := s.readPendingConfirmedFile(s.pendingCacheScrubsFilePath(session.Scope))
 	diskMeta, metaErr := s.readPendingMetaFile(s.pendingMetaFilePath(session.Scope))
 	s.pendingScrubFileMu.Unlock()
 
-	var exhaustedToAck []int64
+	var (
+		exhaustedToAck []int64
+		ramChanged     bool
+	)
 	s.mu.Lock()
 	if s.sameWorkspaceCacheLocked(session.Scope, session.TenantID, cs, session.Generation) {
 		if scrubErr == nil {
@@ -665,6 +764,9 @@ func (s *AppStore) reconcilePendingCacheScrubsOnMount(ctx context.Context, sessi
 				for _, id := range ids {
 					s.recordRetractedIDLocked(rid, id)
 				}
+				if s.scrubLiveRoomStateForPendingIDsLocked(rid, ids, true) {
+					ramChanged = true
+				}
 			}
 		}
 		if metaErr == nil {
@@ -677,12 +779,15 @@ func (s *AppStore) reconcilePendingCacheScrubsOnMount(ctx context.Context, sessi
 					continue
 				}
 				s.recordPendingCacheScrubWithModeLocked(rid, ids, false)
+				if s.scrubLiveRoomStateForPendingIDsLocked(rid, ids, false) {
+					ramChanged = true
+				}
 			}
 			for _, id := range diskMeta.ExhaustedOutboxIDs {
 				s.recordExhaustedOutboxItemLocked(id, nil)
 			}
 			for id, att := range diskMeta.OutboxMinAttempts {
-				s.recordOutboxMinAttemptsLocked(id, att)
+				s.recordOutboxLaggingMinAttemptsLocked(id, att)
 			}
 		}
 		for id := range s.exhaustedOutboxItems {
@@ -698,8 +803,15 @@ func (s *AppStore) reconcilePendingCacheScrubsOnMount(ctx context.Context, sessi
 	}
 	s.mu.Unlock()
 
+	var (
+		surviving  []api.Message
+		scrubCtx   context.Context
+		reconciled bool
+	)
 	if s.PendingCacheScrubCount() > 0 {
-		s.maybeFlushPendingCacheScrubs(s.closeContext(), session, cs)
+		s.cacheWriteMu.Lock()
+		surviving, scrubCtx, reconciled, _ = s.flushPendingCacheScrubsUnderCacheMu(s.closeContext(), session, cs)
+		s.cacheWriteMu.Unlock()
 	}
 	ackedExhausted := 0
 	if len(exhaustedToAck) > 0 {
@@ -727,35 +839,55 @@ func (s *AppStore) reconcilePendingCacheScrubsOnMount(ctx context.Context, sessi
 			s.mu.Unlock()
 		}
 	}
-	if metaErr != nil {
-		return ackedExhausted, metaErr
+	eff := sidecarReconcileEffects{
+		needsNotify: ramChanged || reconciled || ackedExhausted > 0,
+		surviving:   surviving,
+		scrubCtx:    scrubCtx,
 	}
-	return ackedExhausted, scrubErr
+	if metaErr != nil {
+		return eff, metaErr
+	}
+	return eff, scrubErr
 }
 
-// ensurePendingSidecarsLoadedForSession gates outbox replay on sidecar
-// readiness when SetOnline(true) or DrainMessageOutbox races ahead of
-// hydrateFromCache. Fails closed on non-ErrNotExist sidecar read errors so
-// replay never sends past MaxOutboxAttempts or leaks withdrawn quotes.
-func (s *AppStore) ensurePendingSidecarsLoadedForSession(ctx context.Context, session OutboxSession) (bool, error) {
+func (s *AppStore) reconcilePendingCacheScrubsOnMount(ctx context.Context, session OutboxSession, cs *cache.Store) (int, error) {
+	eff, err := s.reconcilePendingCacheScrubsCore(ctx, session, cs)
+	s.runSidecarReconcileEffects(session, eff)
+	if eff.needsNotify {
+		return 1, err
+	}
+	return 0, err
+}
+
+// ensurePendingSidecarsLoadedCore gates outbox replay on sidecar readiness when
+// SetOnline(true) or DrainMessageOutbox races ahead of hydrateFromCache.
+// Returns deferred notifier and embedding effects so callers holding
+// messageDrainMu execute them strictly after unlocking messageDrainMu.
+func (s *AppStore) ensurePendingSidecarsLoadedCore(ctx context.Context, session OutboxSession) (sidecarReconcileEffects, error) {
 	if session.Cache == nil || strings.TrimSpace(session.Scope) == "" {
-		return false, nil
+		return sidecarReconcileEffects{}, nil
 	}
 	s.mu.RLock()
 	sameWS := s.sameWorkspaceCacheLocked(session.Scope, session.TenantID, session.Cache, session.Generation)
 	loaded := sameWS && s.pendingScrubsLoadedScopes[session.Scope] && s.pendingMetaLoadedScopes[session.Scope]
 	s.mu.RUnlock()
 	if !sameWS {
-		return false, cache.ErrStopOutboxDrain
+		return sidecarReconcileEffects{}, cache.ErrStopOutboxDrain
 	}
 	if !loaded {
-		acked, err := s.reconcilePendingCacheScrubsOnMount(s.closeContext(), session, session.Cache)
-		return acked > 0, err
+		return s.reconcilePendingCacheScrubsCore(s.closeContext(), session, session.Cache)
 	}
 	if s.PendingCacheScrubCount() > 0 {
-		s.maybeFlushPendingCacheScrubs(s.closeContext(), session, session.Cache)
+		s.cacheWriteMu.Lock()
+		surviving, scrubCtx, reconciled, _ := s.flushPendingCacheScrubsUnderCacheMu(s.closeContext(), session, session.Cache)
+		s.cacheWriteMu.Unlock()
+		return sidecarReconcileEffects{
+			needsNotify: reconciled,
+			surviving:   surviving,
+			scrubCtx:    scrubCtx,
+		}, nil
 	}
-	return false, nil
+	return sidecarReconcileEffects{}, nil
 }
 
 // flushPendingCacheScrubsBeforeExpiry performs a bounded synchronous retry of

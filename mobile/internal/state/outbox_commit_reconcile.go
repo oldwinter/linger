@@ -244,6 +244,7 @@ func (s *AppStore) scrubOutboxRowsUnderOutboxMu(
 					delete(s.committedOutboxItems, item.ID)
 					delete(s.exhaustedOutboxItems, item.ID)
 					delete(s.outboxMinAttempts, item.ID)
+					delete(s.outboxLaggingMinAttempts, item.ID)
 					if len(s.committedOutboxItems) == 0 {
 						s.committedOutboxOrder = nil
 					}
@@ -252,6 +253,9 @@ func (s *AppStore) scrubOutboxRowsUnderOutboxMu(
 					}
 					if len(s.outboxMinAttempts) == 0 {
 						s.outboxMinAttempts = nil
+					}
+					if len(s.outboxLaggingMinAttempts) == 0 {
+						s.outboxLaggingMinAttempts = nil
 					}
 				}
 				s.mu.Unlock()
@@ -711,6 +715,7 @@ func (s *AppStore) prepareOutboxWALBeforePost(
 					delete(s.committedOutboxItems, item.ID)
 					delete(s.exhaustedOutboxItems, item.ID)
 					delete(s.outboxMinAttempts, item.ID)
+					delete(s.outboxLaggingMinAttempts, item.ID)
 					if len(s.committedOutboxItems) == 0 {
 						s.committedOutboxOrder = nil
 					}
@@ -719,6 +724,9 @@ func (s *AppStore) prepareOutboxWALBeforePost(
 					}
 					if len(s.outboxMinAttempts) == 0 {
 						s.outboxMinAttempts = nil
+					}
+					if len(s.outboxLaggingMinAttempts) == 0 {
+						s.outboxLaggingMinAttempts = nil
 					}
 				}
 				s.mu.Unlock()
@@ -735,7 +743,7 @@ func (s *AppStore) prepareOutboxWALBeforePost(
 				return false, cache.ErrSkipOutboxItem
 			}
 			s.recordExhaustedOutboxItem(session.Cache, item.ID, fenceErr)
-			s.recordOutboxMinAttempts(session.Cache, item.ID, cache.MaxOutboxAttempts)
+			s.recordOutboxLaggingMinAttempts(session.Cache, item.ID, cache.MaxOutboxAttempts)
 			if liveItem.Attempts < cache.MaxOutboxAttempts {
 				s.persistExhaustedOutboxAttemptsLocked(s.closeContext(), session.Cache, item.ID, liveItem.Attempts, fenceErr)
 			}

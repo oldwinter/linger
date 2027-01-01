@@ -26,6 +26,7 @@ type outboxRuntimeState struct {
 	exhaustedOutboxItems           map[int64]error
 	exhaustedOutboxOrder           []int64
 	outboxMinAttempts              map[int64]int
+	outboxLaggingMinAttempts       map[int64]int
 	workspaceExhaustedOutboxIDs    map[string]map[int64]bool
 	workspaceOutboxMinAttempts     map[string]map[int64]int
 	cacheStatsTicketGen            atomic.Uint64
@@ -281,18 +282,60 @@ func (s *AppStore) outboxMinAttemptsFor(cs *cache.Store, itemID int64) int {
 	return s.outboxMinAttempts[itemID]
 }
 
+func (s *AppStore) recordOutboxLaggingMinAttemptsLocked(itemID int64, attempts int) {
+	if itemID <= 0 || attempts <= 0 {
+		return
+	}
+	s.recordOutboxMinAttemptsLocked(itemID, attempts)
+	if s.outboxLaggingMinAttempts == nil {
+		s.outboxLaggingMinAttempts = map[int64]int{}
+	}
+	if attempts > s.outboxLaggingMinAttempts[itemID] {
+		s.outboxLaggingMinAttempts[itemID] = attempts
+	}
+}
+
+func (s *AppStore) recordOutboxLaggingMinAttempts(cs *cache.Store, itemID int64, attempts int) {
+	if itemID <= 0 || attempts <= 0 {
+		return
+	}
+	s.mu.Lock()
+	if cs == nil || s.cacheStore == cs {
+		s.recordOutboxLaggingMinAttemptsLocked(itemID, attempts)
+	}
+	s.mu.Unlock()
+}
+
+func (s *AppStore) clearOutboxLaggingMinAttempts(itemID int64) bool {
+	if itemID <= 0 {
+		return false
+	}
+	s.mu.Lock()
+	_, existed := s.outboxLaggingMinAttempts[itemID]
+	delete(s.outboxLaggingMinAttempts, itemID)
+	if len(s.outboxLaggingMinAttempts) == 0 {
+		s.outboxLaggingMinAttempts = nil
+	}
+	s.mu.Unlock()
+	return existed
+}
+
 func (s *AppStore) clearOutboxMinAttempts(itemID int64) bool {
 	if itemID <= 0 {
 		return false
 	}
 	s.mu.Lock()
-	_, existed := s.outboxMinAttempts[itemID]
+	_, hadLagging := s.outboxLaggingMinAttempts[itemID]
 	delete(s.outboxMinAttempts, itemID)
 	if len(s.outboxMinAttempts) == 0 {
 		s.outboxMinAttempts = nil
 	}
+	delete(s.outboxLaggingMinAttempts, itemID)
+	if len(s.outboxLaggingMinAttempts) == 0 {
+		s.outboxLaggingMinAttempts = nil
+	}
 	s.mu.Unlock()
-	return existed
+	return hadLagging
 }
 
 func (s *AppStore) workspaceScopeForCache(cs *cache.Store) string {
@@ -464,7 +507,7 @@ func (s *AppStore) recordOutboxItemFailure(
 				}
 			} else {
 				s.recordExhaustedOutboxItem(cs, item.ID, sendErr)
-				s.recordOutboxMinAttempts(cs, item.ID, cache.MaxOutboxAttempts)
+				s.recordOutboxLaggingMinAttempts(cs, item.ID, cache.MaxOutboxAttempts)
 				s.persistExhaustedOutboxAttemptsLocked(opCtx, cs, item.ID, item.Attempts, sendErr)
 				needSyncSidecar = true
 			}
@@ -486,13 +529,16 @@ func (s *AppStore) recordOutboxItemFailure(
 				sqliteBase := min(item.Attempts, knownAttempts)
 				if !s.persistExhaustedOutboxAttemptsLocked(opCtx, cs, item.ID, sqliteBase, sendErr) {
 					s.recordExhaustedOutboxItem(cs, item.ID, sendErr)
+					s.recordOutboxLaggingMinAttempts(cs, item.ID, nextAttempts)
 					needSyncSidecar = true
 				} else if item.Attempts < knownAttempts {
+					s.recordOutboxLaggingMinAttempts(cs, item.ID, nextAttempts)
 					needSyncSidecar = true
 				}
 			} else if markErr := cs.MarkOutboxAttempt(opCtx, item.ID, errMsg); markErr != nil || item.Attempts+1 < nextAttempts {
-				// Earlier attempt (1..MaxOutboxAttempts-1): keep attempt floor
+				// Earlier attempt (1..MaxOutboxAttempts-1): keep lagging floor
 				// in RAM + sidecar whenever UPDATE failed or SQLite lags RAM.
+				s.recordOutboxLaggingMinAttempts(cs, item.ID, nextAttempts)
 				needSyncSidecar = true
 			}
 			s.outboxMu.Unlock()
@@ -525,6 +571,7 @@ func (s *AppStore) recordOutboxItemFailure(
 				}
 			} else {
 				s.recordExhaustedOutboxItem(cs, item.ID, sendErr)
+				s.recordOutboxLaggingMinAttempts(cs, item.ID, nextAttempts)
 				s.persistExhaustedOutboxAttemptsLocked(opCtx, cs, item.ID, liveItem.Attempts, sendErr)
 				needSyncSidecar = true
 			}
@@ -536,16 +583,15 @@ func (s *AppStore) recordOutboxItemFailure(
 		}
 		markErr := cs.MarkOutboxAttempt(opCtx, item.ID, errMsg)
 		if markErr != nil || liveItem.Attempts+1 < nextAttempts {
-			// Persist floor whenever UPDATE failed OR SQLite still lags behind
-			// RAM's monotonic outboxMinAttempts after an earlier failed UPDATE.
+			// Persist lagging floor whenever UPDATE failed OR SQLite still lags
+			// behind RAM's monotonic outboxMinAttempts after an earlier fault.
+			s.recordOutboxLaggingMinAttempts(cs, item.ID, nextAttempts)
 			needSyncSidecar = true
-		} else {
+		} else if s.clearOutboxLaggingMinAttempts(item.ID) {
 			// SQLite caught up cleanly (liveItem.Attempts+1 >= nextAttempts):
-			// prune RAM floor and remove any stale sidecar floor entry.
-			s.clearOutboxMinAttempts(item.ID)
-			if priorFloor > 0 {
-				needSyncSidecar = true
-			}
+			// prune only the disk sidecar lagging floor while preserving the
+			// monotonic RAM outboxMinAttempts[item.ID] until AckOutbox deletes it.
+			needSyncSidecar = true
 		}
 		s.outboxMu.Unlock()
 		if markErr != nil {

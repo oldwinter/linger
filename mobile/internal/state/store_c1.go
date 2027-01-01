@@ -659,12 +659,10 @@ func (s *AppStore) drainMessageOutboxLocked(ctx context.Context, session OutboxS
 	callerCtx := ctx
 	ctx, release := session.Bind(ctx)
 	defer release()
-	sidecarAcked, sidecarErr := s.ensurePendingSidecarsLoadedForSession(ctx, session)
+	sidecarEff, sidecarErr := s.ensurePendingSidecarsLoadedCore(ctx, session)
 	if sidecarErr != nil {
-		if sidecarAcked {
-			unlockDrain()
-			s.notify()
-		}
+		unlockDrain()
+		s.runSidecarReconcileEffects(session, sidecarEff)
 		return 0, sidecarErr
 	}
 	matchTenant := func(item cache.OutboxItem) bool {
@@ -682,16 +680,15 @@ func (s *AppStore) drainMessageOutboxLocked(ctx context.Context, session OutboxS
 		roomID string
 		msgs   []api.Message
 	}
-	type pendingScrubEmbed struct {
-		scrubCtx context.Context
-		msgs     []api.Message
-	}
 	var (
 		firstTargetErr     error
-		pendingNotify      = sidecarAcked
+		pendingNotify      = sidecarEff.needsNotify
 		pendingMsgEmbeds   []pendingMsgEmbed
 		pendingScrubEmbeds []pendingScrubEmbed
 	)
+	if len(sidecarEff.surviving) > 0 {
+		pendingScrubEmbeds = append(pendingScrubEmbeds, pendingScrubEmbed{scrubCtx: sidecarEff.scrubCtx, msgs: sidecarEff.surviving})
+	}
 	acceptReplayUnlocked := func(replayErr error) bool {
 		if !isReplayAuthFailure(replayErr) {
 			accepted, _ := s.acceptReplayResultNoNotify(session, replayErr)
