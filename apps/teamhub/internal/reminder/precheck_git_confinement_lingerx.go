@@ -266,6 +266,9 @@ func validateServerFallbackGitClause(args []string, resolvedRoot string) error {
 
 	effectiveDir := resolvedRoot
 	for _, dir := range inv.globalCDirs {
+		if dir == "" || dir != strings.TrimSpace(dir) || !validateGitPathOperandLexical(dir) {
+			return fmt.Errorf("git -C path %q rejected: invalid path", dir)
+		}
 		relEffective, err := filepath.Rel(resolvedRoot, effectiveDir)
 		if err != nil || !isWithinPrecheckRel(relEffective) {
 			return errors.New("git -C directory escapes confined workspace")
@@ -275,11 +278,11 @@ func validateServerFallbackGitClause(args []string, resolvedRoot string) error {
 		if err != nil {
 			return fmt.Errorf("git -C path %q rejected: %w", dir, err)
 		}
-		info, err := os.Stat(confinedDir)
-		if err != nil || !info.IsDir() {
-			return fmt.Errorf("git -C path %q is not an accessible directory", dir)
+		resolvedDir, err := resolveNonProtectedDirectoryInsideRoot(resolvedRoot, confinedDir)
+		if err != nil {
+			return fmt.Errorf("git -C path %q rejected: %w", dir, err)
 		}
-		effectiveDir = confinedDir
+		effectiveDir = resolvedDir
 	}
 
 	if err := verifyConfinedGitRepository(resolvedRoot, effectiveDir); err != nil {
@@ -775,6 +778,40 @@ func resolveDirectoryInsideRoot(resolvedRoot, target string) (string, error) {
 		return "", errors.New("target is not a directory")
 	}
 	return resolved, nil
+}
+
+func resolveNonProtectedDirectoryInsideRoot(resolvedRoot, target string) (string, error) {
+	resolved, err := resolveDirectoryInsideRoot(resolvedRoot, target)
+	if err != nil {
+		return "", err
+	}
+	rel, err := filepath.Rel(resolvedRoot, resolved)
+	if err != nil || !isWithinPrecheckRel(rel) {
+		return "", errors.New("target escapes confined workspace")
+	}
+	if rel != "." && isProtectedPrecheckPath(rel) {
+		return "", errors.New("target enters protected workspace directory")
+	}
+	return resolved, nil
+}
+
+func resolveConfinedGitEffectiveDir(resolvedRoot, workDir string, globalCDirs []string) (string, error) {
+	effectiveDir, err := resolveNonProtectedDirectoryInsideRoot(resolvedRoot, workDir)
+	if err != nil {
+		return "", err
+	}
+	for _, cDir := range globalCDirs {
+		if cDir == "" || cDir != strings.TrimSpace(cDir) || strings.HasPrefix(cDir, "-") || !validateGitPathOperandLexical(cDir) {
+			return "", errors.New("git -C path rejected")
+		}
+		stepDir := filepath.Join(effectiveDir, filepath.FromSlash(cDir))
+		resolvedStep, stepErr := resolveNonProtectedDirectoryInsideRoot(resolvedRoot, stepDir)
+		if stepErr != nil {
+			return "", stepErr
+		}
+		effectiveDir = resolvedStep
+	}
+	return effectiveDir, nil
 }
 
 func readBoundedFile(filePath string, maxBytes int64) ([]byte, error) {

@@ -30,26 +30,29 @@ func verifyConfinedGitLocalConfigFilesNoIncludes(
 	if err != nil {
 		return false
 	}
-	effectiveDir := resolvedRoot
-	for i := 0; i < len(globalArgs); i++ {
-		switch globalArgs[i] {
+	var globalCDirs []string
+	expectCDir := false
+	for _, arg := range globalArgs {
+		if expectCDir {
+			globalCDirs = append(globalCDirs, arg)
+			expectCDir = false
+			continue
+		}
+		switch arg {
 		case "--no-pager":
 			continue
 		case "-C":
-			if i+1 >= len(globalArgs) {
-				return false
-			}
-			cDir := globalArgs[i+1]
-			i++
-			effectiveDir = filepath.Join(effectiveDir, cDir)
-			resolvedStep, stepErr := resolveDirectoryInsideRoot(resolvedRoot, effectiveDir)
-			if stepErr != nil {
-				return false
-			}
-			effectiveDir = resolvedStep
+			expectCDir = true
 		default:
 			return false
 		}
+	}
+	if expectCDir {
+		return false
+	}
+	effectiveDir, err := resolveConfinedGitEffectiveDir(resolvedRoot, resolvedRoot, globalCDirs)
+	if err != nil {
+		return false
 	}
 	_, gitDir, err := findConfinedGitRepoRoot(resolvedRoot, effectiveDir)
 	if err != nil {

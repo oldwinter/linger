@@ -529,8 +529,8 @@ func verifyConfinedSubmoduleWorktree(
 		return false, false, false
 	}
 	for _, entry := range bytes.Split(raw[:len(raw)-1], []byte{0}) {
-		target := strings.TrimSpace(string(entry))
-		if target == "" || strings.ContainsRune(target, '\x00') {
+		target := string(entry)
+		if target == "" || target != strings.TrimSpace(target) || strings.ContainsRune(target, '\x00') {
 			return false, false, false
 		}
 		if !filepath.IsAbs(target) {
@@ -590,18 +590,17 @@ func verifyConfinedGitObjectOperands(
 		return peeled, false, false
 	}
 	verifyCommit := func(obj string, allowMissing bool) (ok, to, canc bool) {
-		trimmed := strings.TrimSpace(obj)
-		if trimmed == "" || strings.HasPrefix(trimmed, "-") {
+		if obj == "" || obj != strings.TrimSpace(obj) || strings.HasPrefix(obj, "-") {
 			return false, false, false
 		}
-		objType, found, to, canc := probeType(trimmed)
+		objType, found, to, canc := probeType(obj)
 		if to || canc {
 			return false, to, canc
 		}
 		if !found {
 			return allowMissing, false, false
 		}
-		resolvedType, to, canc := resolveTagTarget(trimmed, objType)
+		resolvedType, to, canc := resolveTagTarget(obj, objType)
 		if to || canc {
 			return false, to, canc
 		}
@@ -614,7 +613,13 @@ func verifyConfinedGitObjectOperands(
 		return verifyCommit(obj, false)
 	}
 	verifyCommitOperand := func(raw string) (ok, to, canc bool) {
-		trimmed, neg := strings.CutPrefix(strings.TrimSpace(raw), "^")
+		if raw == "" || raw != strings.TrimSpace(raw) {
+			return false, false, false
+		}
+		trimmed, neg := strings.CutPrefix(raw, "^")
+		if trimmed == "" || trimmed != strings.TrimSpace(trimmed) {
+			return false, false, false
+		}
 		if base, hasCaretRange := stripGitCaretRangeSuffix(trimmed); hasCaretRange {
 			return verifyRequiredCommit(base)
 		}
@@ -641,11 +646,10 @@ func verifyConfinedGitObjectOperands(
 		}
 		validRange := true
 		for _, side := range []string{left, right} {
-			side = strings.TrimSpace(side)
 			if side == "" {
 				continue
 			}
-			if strings.HasPrefix(side, ".") || strings.Contains(side, "..") || hasUnbracketedGitColon(side) {
+			if side != strings.TrimSpace(side) || strings.HasPrefix(side, ".") || strings.Contains(side, "..") || hasUnbracketedGitColon(side) {
 				validRange = false
 				break
 			}
@@ -770,8 +774,8 @@ func verifyConfinedGitObjectOperands(
 		if len(inv.preDoubleDashArgs) == 0 {
 			return false, false, false, false
 		}
-		treeIsh := strings.TrimSpace(inv.preDoubleDashArgs[0])
-		if treeIsh == "" || strings.HasPrefix(treeIsh, "-") {
+		treeIsh := inv.preDoubleDashArgs[0]
+		if treeIsh == "" || treeIsh != strings.TrimSpace(treeIsh) || strings.HasPrefix(treeIsh, "-") {
 			return false, false, false, false
 		}
 		if _, hasCaretRange := stripGitCaretRangeSuffix(strings.TrimPrefix(treeIsh, "^")); hasCaretRange {
@@ -808,11 +812,7 @@ func isConfinedExistingGitWorktreePath(resolvedRoot, topLevel, workDir string, g
 	if resolvedRoot == "" || topLevel == "" || arg != strings.TrimSpace(arg) || !validateGitPathOperandLexical(arg) {
 		return false
 	}
-	effectiveDir := workDir
-	for _, cDir := range globalCDirs {
-		effectiveDir = filepath.Join(effectiveDir, cDir)
-	}
-	resolvedEff, err := resolveDirectoryInsideRoot(resolvedRoot, effectiveDir)
+	resolvedEff, err := resolveConfinedGitEffectiveDir(resolvedRoot, workDir, globalCDirs)
 	if err != nil {
 		return false
 	}

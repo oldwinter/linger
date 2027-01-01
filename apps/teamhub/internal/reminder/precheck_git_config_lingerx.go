@@ -702,14 +702,13 @@ func gitLogFollowPathspec(inv parsedReadOnlyGitInvocation) (hasFollow bool, lead
 		leadRevs = inv.preDoubleDashArgs[:len(inv.preDoubleDashArgs)-1]
 		pathspec = inv.preDoubleDashArgs[len(inv.preDoubleDashArgs)-1]
 	}
-	trimmed := strings.TrimSpace(pathspec)
-	if trimmed == "" || trimmed == "." || trimmed == "./" ||
-		strings.HasSuffix(trimmed, "/") || strings.HasSuffix(trimmed, `\`) ||
-		strings.ContainsAny(trimmed, `*?[]\`) || strings.ContainsRune(trimmed, ':') ||
-		!validateGitPathOperandLexical(trimmed) {
+	if pathspec == "" || pathspec != strings.TrimSpace(pathspec) || pathspec == "." || pathspec == "./" ||
+		strings.HasSuffix(pathspec, "/") || strings.HasSuffix(pathspec, `\`) ||
+		strings.ContainsAny(pathspec, `*?[]\`) || strings.ContainsRune(pathspec, ':') ||
+		!validateGitPathOperandLexical(pathspec) {
 		return true, nil, "", false
 	}
-	return true, leadRevs, trimmed, true
+	return true, leadRevs, pathspec, true
 }
 
 func gitBlameTarget(inv parsedReadOnlyGitInvocation) (leadRevs []string, pathspec string, valid bool) {
@@ -729,14 +728,13 @@ func gitBlameTarget(inv parsedReadOnlyGitInvocation) (leadRevs []string, pathspe
 		leadRevs = inv.preDoubleDashArgs[:len(inv.preDoubleDashArgs)-1]
 		pathspec = inv.preDoubleDashArgs[len(inv.preDoubleDashArgs)-1]
 	}
-	trimmed := strings.TrimSpace(pathspec)
-	if trimmed == "" || trimmed == "." || trimmed == "./" ||
-		strings.HasSuffix(trimmed, "/") || strings.HasSuffix(trimmed, `\`) ||
-		strings.ContainsAny(trimmed, `*?[]\`) || strings.ContainsRune(trimmed, ':') ||
-		!validateGitPathOperandLexical(trimmed) {
+	if pathspec == "" || pathspec != strings.TrimSpace(pathspec) || pathspec == "." || pathspec == "./" ||
+		strings.HasSuffix(pathspec, "/") || strings.HasSuffix(pathspec, `\`) ||
+		strings.ContainsAny(pathspec, `*?[]\`) || strings.ContainsRune(pathspec, ':') ||
+		!validateGitPathOperandLexical(pathspec) {
 		return nil, "", false
 	}
-	return leadRevs, trimmed, true
+	return leadRevs, pathspec, true
 }
 
 func isBannedGitShowOrBlameLongFlag(subcommand, flagName string) bool {

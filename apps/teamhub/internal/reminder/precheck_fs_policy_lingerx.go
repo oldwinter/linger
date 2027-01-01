@@ -120,11 +120,10 @@ func hasProtectedPrecheckSegment(slashed string, checkRootDir bool) bool {
 }
 
 func isSafeRelativePrecheckPath(raw string) bool {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" || trimmed == "-" || isUnsafeGitPathOperand(trimmed) {
+	if raw == "" || raw != strings.TrimSpace(raw) || raw == "-" || isUnsafeGitPathOperand(raw) {
 		return false
 	}
-	return !isProtectedPrecheckPath(trimmed)
+	return !isProtectedPrecheckPath(raw)
 }
 
 func validateReadOnlyLSArgs(args []string) bool {
@@ -413,21 +412,20 @@ func resolveConfinedPrecheckRoot(root string) (string, error) {
 }
 
 func confineServerPrecheckPath(resolvedRoot, rawPath string) (string, error) {
-	trimmed := strings.TrimSpace(rawPath)
-	if trimmed == "" || trimmed == "-" {
+	if rawPath == "" || rawPath != strings.TrimSpace(rawPath) || rawPath == "-" {
 		return "", errors.New("invalid path")
 	}
-	if strings.ContainsRune(trimmed, '\x00') {
+	if strings.ContainsRune(rawPath, '\x00') {
 		return "", errors.New("null byte in path")
 	}
-	if strings.HasPrefix(trimmed, "~") || isUnsafeGitPathOperand(trimmed) {
+	if strings.HasPrefix(rawPath, "~") || isUnsafeGitPathOperand(rawPath) {
 		return "", errors.New("path escapes confined workspace")
 	}
-	if isProtectedPrecheckPath(trimmed) {
+	if isProtectedPrecheckPath(rawPath) {
 		return "", errors.New("access to protected workspace path is forbidden")
 	}
 
-	candidate := filepath.Clean(filepath.Join(resolvedRoot, trimmed))
+	candidate := filepath.Clean(filepath.Join(resolvedRoot, rawPath))
 	rel, err := filepath.Rel(resolvedRoot, candidate)
 	if err != nil || !isWithinPrecheckRel(rel) {
 		return "", errors.New("path escapes confined workspace")

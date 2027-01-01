@@ -831,15 +831,15 @@ func collectGitOutsideSymlinkOperandSpecs(inv parsedReadOnlyGitInvocation) (oper
 }
 
 func isInvalidGitDotRangeEnds(arg, left, right string) bool {
-	trimmedArg := strings.TrimSpace(arg)
-	trimmedLeft := strings.TrimSpace(left)
-	trimmedRight := strings.TrimSpace(right)
-	return (trimmedLeft == "" && trimmedRight == "") ||
-		strings.HasPrefix(trimmedArg, "-") ||
-		strings.HasPrefix(trimmedLeft, "-") ||
-		strings.HasPrefix(trimmedRight, "-") ||
-		strings.HasPrefix(strings.TrimPrefix(trimmedLeft, "^"), "-") ||
-		strings.HasPrefix(strings.TrimPrefix(trimmedRight, "^"), "-")
+	if arg != strings.TrimSpace(arg) || left != strings.TrimSpace(left) || right != strings.TrimSpace(right) {
+		return true
+	}
+	return (left == "" && right == "") ||
+		strings.HasPrefix(arg, "-") ||
+		strings.HasPrefix(left, "-") ||
+		strings.HasPrefix(right, "-") ||
+		strings.HasPrefix(strings.TrimPrefix(left, "^"), "-") ||
+		strings.HasPrefix(strings.TrimPrefix(right, "^"), "-")
 }
 
 func gitCatFileObjectOperand(inv parsedReadOnlyGitInvocation) (string, bool) {
