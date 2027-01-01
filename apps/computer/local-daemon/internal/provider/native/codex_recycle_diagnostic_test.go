@@ -31,11 +31,11 @@ func assertRecycleDiagnostic(t *testing.T, log string) {
 
 func runCodexRecycleDiagnostic(t *testing.T, contextKey string, withoutWeb, kill bool) string {
 	t.Helper()
+	directory := filepath.Join(t.TempDir(), "runtime-homes", "codex", "recycle-home")
 	t.Cleanup(func() {
 		_, _ = StopParkedResidentsForContext(contextKey)
 		FlushTimings()
 	})
-	directory := filepath.Join(t.TempDir(), "runtime-homes", "codex", "recycle-home")
 	if err := os.MkdirAll(directory, 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -51,13 +51,19 @@ func runCodexRecycleDiagnostic(t *testing.T, contextKey string, withoutWeb, kill
 		t.Fatalf("park status = %s error = %s", out.Status, out.Error)
 	}
 	if kill {
-		pid := parkedResidentPID(t, contextKey)
-		if err := syscall.Kill(pid, syscall.SIGKILL); err != nil {
+		proc, _, ok := residentEntryOf(codexResidents, directory)
+		if !ok || proc == nil {
+			t.Fatal("no parked Codex process")
+		}
+		if err := syscall.Kill(proc.pid, syscall.SIGKILL); err != nil {
 			t.Fatal(err)
 		}
 		deadline := time.Now().Add(5 * time.Second)
-		for syscall.Kill(pid, 0) == nil && time.Now().Before(deadline) {
+		for time.Now().Before(deadline) && (ContextHasParkedResident(contextKey) || !proc.isReaped()) {
 			time.Sleep(20 * time.Millisecond)
+		}
+		if ContextHasParkedResident(contextKey) || !proc.isReaped() {
+			t.Fatal("reap has not observed the killed resident")
 		}
 	}
 	second := slog.New(&codexSealHandler{path: logPath})
@@ -71,6 +77,9 @@ func runCodexRecycleDiagnostic(t *testing.T, contextKey string, withoutWeb, kill
 	if out.Status != statusCompleted {
 		t.Fatalf("recycle status = %s error = %s", out.Status, out.Error)
 	}
+	if fake.launchCount() != 2 {
+		t.Fatalf("launches = %d, want 2 after recycle", fake.launchCount())
+	}
 	second.Info("runtime launch")
 	second.Info("runtime.readiness")
 	second.Info("runtime.operation.finished")
@@ -79,15 +88,4 @@ func runCodexRecycleDiagnostic(t *testing.T, contextKey string, withoutWeb, kill
 		t.Fatal(err)
 	}
 	return string(data)
-}
-
-func parkedResidentPID(t *testing.T, contextKey string) int {
-	t.Helper()
-	for _, snap := range LiveResidentSnapshots() {
-		if snap.Provider == "codex" && snap.ContextKey == contextKey && snap.Parked && snap.PID > 1 {
-			return snap.PID
-		}
-	}
-	t.Fatalf("no parked Codex resident for %s", contextKey)
-	return 0
 }
