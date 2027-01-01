@@ -156,6 +156,7 @@ export function IntranetTunnelCard({
                 {entry}
               </span>
               <Button
+                data-voice-risk="never"
                 size="compact"
                 tone="ghost"
                 disabled={disabled}
