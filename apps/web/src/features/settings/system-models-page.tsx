@@ -264,12 +264,12 @@ function SystemModelsPageBody({ tenantId }: { tenantId: string }) {
   async function saveWorkload(
     workloadKind: TeamHubSystemWorkloadKind,
     input: TeamHubUpdateSystemModelRouteRequest,
-  ): Promise<boolean> {
+  ): Promise<void> {
     if (
       inFlightWorkloadsRef.current.has(workloadKind) ||
       bulkPendingWorkloadsRef.current.has(workloadKind)
     ) {
-      return false;
+      return;
     }
     inFlightWorkloadsRef.current.add(workloadKind);
     setInFlightWorkloads(new Set(inFlightWorkloadsRef.current));
@@ -286,7 +286,6 @@ function SystemModelsPageBody({ tenantId }: { tenantId: string }) {
           text: t(m.savedNotice, { workload: workloadTitle }),
         },
       }));
-      return true;
     } catch {
       setFeedbackByWorkload((previous) => ({
         ...previous,
@@ -295,7 +294,6 @@ function SystemModelsPageBody({ tenantId }: { tenantId: string }) {
           text: t(m.saveFailed),
         },
       }));
-      return false;
     } finally {
       inFlightWorkloadsRef.current.delete(workloadKind);
       setInFlightWorkloads(new Set(inFlightWorkloadsRef.current));
@@ -342,7 +340,7 @@ function SystemModelsPageBody({ tenantId }: { tenantId: string }) {
           <Skeleton className="h-32 w-full rounded-2xl" />
           <Skeleton className="h-32 w-full rounded-2xl" />
         </div>
-      ) : routes.isError ? (
+      ) : routes.isLoadingError ? (
         <section className="flex items-center justify-between gap-4 rounded-2xl border border-destructive/30 bg-destructive/5 p-5">
           <p className="text-sm text-foreground">{t(m.loadError)}</p>
           <Button
@@ -513,7 +511,7 @@ function WorkloadRouteCard({
   computers: readonly LocalComputer[];
   feedback?: { error?: boolean; text: string };
   item: TeamHubSystemModelRouteItem;
-  onSave: (input: TeamHubUpdateSystemModelRouteRequest) => Promise<boolean>;
+  onSave: (input: TeamHubUpdateSystemModelRouteRequest) => Promise<void>;
   saving: boolean;
 }) {
   const t = useT();
@@ -767,13 +765,7 @@ function WorkloadRouteCard({
     actionInFlightRef.current = true;
     setPendingAction("reset");
     try {
-      const ok = await onSave({ mode: "follow_another_me" });
-      if (!ok) {
-        setDraftState({
-          draft: initialDraft(item, computers),
-          signature: serverSignature,
-        });
-      }
+      await onSave({ mode: "follow_another_me" });
     } finally {
       actionInFlightRef.current = false;
       setPendingAction(null);

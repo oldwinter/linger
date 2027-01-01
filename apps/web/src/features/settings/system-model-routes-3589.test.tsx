@@ -1,14 +1,26 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, render, waitFor } from "@testing-library/react";
+import {
+  cleanup,
+  fireEvent,
+  render,
+  renderHook,
+  waitFor,
+} from "@testing-library/react";
 import { Component, type ReactNode } from "react";
 import { MemoryRouter, Route, Routes } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { LocalComputer } from "@/features/rooms/members/agent-move-target";
+import { TeamHubError } from "@/features/teamhub/teamhub-error";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
+import type { TeamHubSystemModelRouteItem } from "@/features/teamhub/teamhub-types";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 
-import { systemModelRoutesQueryOptions } from "./system-model-routes-queries";
+import {
+  systemModelRoutesQueryOptions,
+  systemModelRoutesQueryKey,
+  useUpdateSystemModelRoute,
+} from "./system-model-routes-queries";
 import { SystemModelsPage } from "./system-models-page";
 import { TokenSavingPresetCard } from "./token-saving-preset-card";
 
@@ -291,4 +303,271 @@ describe("Chaos QA #3589 P1-1 & P1-2: SystemModelsPage routing and TokenSavingPr
     expect(container.querySelector("[data-test-error-boundary]")).toBeNull();
     expect(container.textContent ?? "").not.toContain("[object Object]");
   });
+});
+
+const wikiTarget = {
+  computer_id: COMP_ID,
+  local_runtime_type: "pi",
+  runtime_model: "ollama/qwen",
+} as const;
+
+function wikiRoute(temperature: number) {
+  const configured = { ...wikiTarget, runtime_temperature: temperature };
+  return {
+    configured,
+    effective: { ...configured, computer_name: "Test Mac", source: "custom" },
+    mode: "custom",
+    workload_kind: "wiki",
+  } as const;
+}
+
+const previous = { items: [wikiRoute(0.42)] };
+const saved = wikiRoute(0.65);
+const update = {
+  input: { ...saved.configured, mode: "custom" },
+  workloadKind: "wiki",
+} as const;
+const routesPath = "/v0/tenants/{tenantId}/system-model-routes";
+const putPath = `${routesPath}/{workloadKind}`;
+const queryKey = systemModelRoutesQueryKey(TENANT_ID);
+const malformed = [
+  ["empty object", {}],
+  ["null", null],
+  ["wrong workload", { ...saved, workload_kind: "memory" }],
+  ["wrong mode", { mode: "follow_another_me", workload_kind: "wiki" }],
+] as const;
+
+describe("System model route PUT confirmation (#3589)", () => {
+  it.each([
+    ["array", [saved]],
+    ["primitive", "ok"],
+    ["missing workload", { ...saved, workload_kind: undefined }],
+    ["missing mode", { ...saved, mode: undefined }],
+    ["invalid mode", { ...saved, mode: "preset" }],
+    ["missing override", { ...saved, configured: undefined }],
+    ["empty override", { ...saved, configured: {} }],
+    [
+      "wrong computer",
+      { ...saved, configured: { ...saved.configured, computer_id: "other" } },
+    ],
+    [
+      "wrong runtime",
+      {
+        ...saved,
+        configured: { ...saved.configured, local_runtime_type: "codex" },
+      },
+    ],
+    [
+      "wrong model",
+      { ...saved, configured: { ...saved.configured, runtime_model: "other" } },
+    ],
+    ["unconfirmed temperature", wikiRoute(0.42)],
+    ["missing source", { ...saved, effective: wikiTarget }],
+    [
+      "bad source",
+      { ...saved, effective: { ...saved.effective, source: "unknown" } },
+    ],
+    [
+      "bad name",
+      { ...saved, effective: { ...saved.effective, computer_name: {} } },
+    ],
+    [
+      "bad temperature",
+      {
+        ...saved,
+        effective: { ...saved.effective, runtime_temperature: "hot" },
+      },
+    ],
+  ])("rejects a successful HTTP response with %s", async (_, response) => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on("PUT", putPath, () => response);
+    await expect(
+      runtime.client.putSystemModelRoute(TENANT_ID, "wiki", update.input),
+    ).rejects.toMatchObject({
+      code: "INVALID_SYSTEM_MODEL_ROUTE_RESPONSE",
+      status: 502,
+    });
+  });
+
+  it.each([
+    { mode: "follow_another_me", workload_kind: "wiki" },
+    {
+      mode: "follow_another_me",
+      workload_kind: "wiki",
+      effective: { ...wikiTarget, source: "another_me" },
+    },
+    { ...saved, effective: undefined },
+    {
+      ...saved,
+      effective: {
+        computer_id: "other",
+        local_runtime_type: "claude",
+        source: "another_me_fallback",
+        fallback_reason: "computer_removed",
+      },
+    },
+  ] as const)("accepts the TeamHub projection %#", async (response) => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on("PUT", putPath, () => response);
+    const input =
+      response.mode === "custom" ? update.input : { mode: response.mode };
+    await expect(
+      runtime.client.putSystemModelRoute(TENANT_ID, "wiki", input),
+    ).resolves.toEqual(response);
+  });
+
+  it.each([
+    ...malformed.map(([name, response]) => ({
+      name,
+      response,
+      failGet: false,
+      reset: false,
+    })),
+    {
+      name: "a failed recovery GET",
+      response: {},
+      failGet: true,
+      reset: false,
+    },
+    { name: "an unconfirmed reset", response: {}, failGet: false, reset: true },
+  ])(
+    "keeps the Wiki draft after $name and retries",
+    async ({ response, failGet, reset }) => {
+      const runtime = createTestTeamHubRuntime();
+      const queryClient = createQueryClient();
+      const get = vi
+        .fn()
+        .mockReturnValueOnce(previous)
+        .mockReturnValue(
+          failGet ? new Response(null, { status: 503 }) : previous,
+        );
+      const put = vi.fn().mockReturnValueOnce(response).mockReturnValue(saved);
+      runtime.server
+        .on("GET", "/v0/tenants/{tenantId}/local-computers", () => ({
+          items: [
+            {
+              computer_id: COMP_ID,
+              display_name: "Test Mac",
+              runtimes: [
+                {
+                  models: [
+                    {
+                      id: wikiTarget.runtime_model,
+                      label: "Qwen",
+                      is_default: true,
+                    },
+                  ],
+                  status: "ready",
+                  type: "pi",
+                },
+              ],
+              status: "online",
+              workspace_grants: [],
+            },
+          ],
+        }))
+        .on(
+          "GET",
+          "/v0/tenants/{tenantId}/local-computers/{computerId}/privacy-router",
+          () => ({
+            airlock_active: false,
+            computer_id: COMP_ID,
+            online: true,
+            supported: false,
+          }),
+        )
+        .on("GET", routesPath, get)
+        .on("PUT", putPath, ({ body }) => put(body));
+
+      const page = render(
+        <MemoryRouter
+          initialEntries={[`/t/${TENANT_ID}/settings/models?tab=routing`]}
+        >
+          <QueryClientProvider client={queryClient}>
+            <TeamHubRuntimeProvider runtime={runtime}>
+              <Routes>
+                <Route
+                  element={<SystemModelsPage />}
+                  path="/t/:tenantId/settings/models"
+                />
+              </Routes>
+            </TeamHubRuntimeProvider>
+          </QueryClientProvider>
+        </MemoryRouter>,
+      );
+      const temperature = await page.findByRole("spinbutton", {
+        name: "Sampling temperature for Wiki compiler",
+      });
+      const save = page.getByRole("button", {
+        name: "Save route for Wiki compiler",
+      });
+      expect(temperature).toHaveValue(0.42);
+      fireEvent.change(temperature, { target: { value: "0.65" } });
+      fireEvent.click(
+        reset
+          ? page.getByRole("button", {
+              name: "Restore Wiki compiler to Follow Another Me",
+            })
+          : save,
+      );
+      await waitFor(() =>
+        expect(put).toHaveBeenCalledWith(
+          reset ? { mode: "follow_another_me" } : update.input,
+        ),
+      );
+      expect(await page.findByRole("alert")).toHaveTextContent(
+        "Couldn't save route",
+      );
+      expect(save).toBeEnabled();
+      expect(page.queryByText(/Saved route/)).toBeNull();
+      expect(page.getByText(/Test Mac.*Pi.*ollama\/qwen/)).toBeVisible();
+      expect(page.queryByText("Not placed yet")).toBeNull();
+      expect(temperature).toHaveValue(0.65);
+      expect(get).toHaveBeenCalledTimes(2);
+      expect(queryClient.getQueryData(queryKey)).toEqual(previous);
+
+      fireEvent.click(save);
+      expect(
+        await page.findByText("Saved route for Wiki compiler."),
+      ).toBeVisible();
+      expect(page.queryByRole("alert")).toBeNull();
+      expect(put).toHaveBeenNthCalledWith(2, update.input);
+      expect(queryClient.getQueryData(queryKey)).toEqual({ items: [saved] });
+      expect(temperature).toHaveValue(0.65);
+      expect(get).toHaveBeenCalledTimes(2);
+    },
+  );
+
+  it.each(malformed)(
+    "invalidates the intact cache on %s from a client",
+    async (_, response) => {
+      const runtime = createTestTeamHubRuntime();
+      const queryClient = createQueryClient();
+      queryClient.setQueryData(queryKey, previous);
+      vi.spyOn(runtime.client, "putSystemModelRoute")
+        .mockResolvedValueOnce(
+          response as unknown as TeamHubSystemModelRouteItem,
+        )
+        .mockResolvedValueOnce(saved);
+      const { result } = renderHook(
+        () => useUpdateSystemModelRoute(TENANT_ID),
+        {
+          wrapper: ({ children }) => (
+            <QueryClientProvider client={queryClient}>
+              <TeamHubRuntimeProvider runtime={runtime}>
+                {children}
+              </TeamHubRuntimeProvider>
+            </QueryClientProvider>
+          ),
+        },
+      );
+      await expect(result.current.mutateAsync(update)).rejects.toBeInstanceOf(
+        TeamHubError,
+      );
+      expect(queryClient.getQueryData(queryKey)).toEqual(previous);
+      expect(queryClient.getQueryState(queryKey)?.isInvalidated).toBe(true);
+      await expect(result.current.mutateAsync(update)).resolves.toEqual(saved);
+      expect(queryClient.getQueryData(queryKey)).toEqual({ items: [saved] });
+    },
+  );
 });

@@ -8,7 +8,7 @@ import {
 
 import { runtimeLabels } from "@/features/rooms/members/agent-move-target";
 import {
-  normalizeSystemModelRouteItem,
+  confirmSystemModelRoute,
   normalizeSystemModelRouteList,
   normalizeSystemModelRoutePresetResponse,
 } from "@/features/teamhub/teamhub-agent-client";
@@ -149,16 +149,19 @@ export function useUpdateSystemModelRoute(tenantId: string) {
         variables.workloadKind,
         variables.input,
       );
-      return (
-        normalizeSystemModelRouteItem(updated) ?? {
-          mode: variables.input.mode,
-          workload_kind: variables.workloadKind,
-        }
+      return confirmSystemModelRoute(
+        updated,
+        variables.workloadKind,
+        variables.input,
       );
     },
     onMutate: (variables) => ({
       seq: advanceRouteSeq(queryClient, tenantId, variables.workloadKind),
     }),
+    onError: () =>
+      queryClient.invalidateQueries({
+        queryKey: systemModelRoutesQueryKey(tenantId),
+      }),
     onSuccess: (updated: TeamHubSystemModelRouteItem, _variables, context) => {
       if (
         context &&
