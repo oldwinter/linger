@@ -85,41 +85,69 @@ function checkAirlockEntryControlFlow(
     );
   }
 
-  // Every nextCall before guardHTTPBoundary must sit inside a PolicyModeOff branch.
+  // Every nextCall before guardHTTPBoundary must sit inside a balanced
+  // PolicyModeOff block that exits via return.
   const offIfMatches = [
-    ...code.matchAll(/\bif\s+[^\n{]*==\s*PolicyModeOff\s*\{/g),
+    ...code.matchAll(
+      /\bif\s+[A-Za-z_]\w*(?:\.[A-Za-z_]\w*(?:\(\s*\))?)*\s*==\s*PolicyModeOff\s*\{/g,
+    ),
   ];
   const offRanges = offIfMatches
     .map((m) => {
+      if (m.index >= guardIdx) return null;
       const open = m.index + m[0].length - 1;
       const close = findBalanced(code, open, "{", "}");
-      return close > open ? [open, close] : null;
+      if (close <= open || close >= guardIdx) return null;
+      if (!/\breturn\b/.test(code.slice(open + 1, close))) return null;
+      return [open, close];
     })
     .filter(Boolean);
 
-  for (const callIdx of nextCalls) {
-    if (callIdx < guardIdx) {
-      const insideOff = offRanges.some(([a, b]) => callIdx > a && callIdx < b);
-      if (!insideOff) {
-        fail(
-          file.relPath,
-          `${fnName}() invokes ${nextCall}() before guardHTTPBoundary() outside PolicyModeOff (${tag}).`,
-        );
-      }
-    }
-  }
-
-  // Unknown-protocol branch must gate passthrough on isSafeReadOnlyMethod and
-  // call rejectUnsupportedProtocol for non-read-only methods.
-  const betweenProtoAndInspect = code.slice(protoIdx, inspectIdx);
-  if (
-    !/\bisSafeReadOnlyMethod\s*\(/.test(betweenProtoAndInspect) ||
-    !/\brejectUnsupportedProtocol\s*\(/.test(betweenProtoAndInspect)
-  ) {
+  // Unknown-protocol branch between resolveWireProtocol and
+  // inspectAndRewriteRequest must gate read-only passthrough strictly inside
+  // `if isSafeReadOnlyMethod(...) { ... return }` and fail closed outside that
+  // read-only block via rejectUnsupportedProtocol() + return.
+  const unknownBlock = findBalancedBlockAfter(
+    code,
+    /\bif\s+[A-Za-z_]\w*\s*==\s*ProtocolUnknown\s*\{/g,
+    protoIdx,
+    inspectIdx,
+  );
+  const readOnlyRanges = [];
+  if (!unknownBlock) {
     fail(
       file.relPath,
-      `${fnName}() must gate unknown-protocol passthrough with isSafeReadOnlyMethod() and fail closed via rejectUnsupportedProtocol() (${tag}).`,
+      `${fnName}() missing balanced unknown-protocol guard between resolveWireProtocol() and inspectAndRewriteRequest() (${tag}).`,
     );
+  } else {
+    let unknownOutsideReadOnly = unknownBlock.body;
+    const roRe = /\bif\s+isSafeReadOnlyMethod\s*\([^)]*\)\s*\{/g;
+    for (const m of unknownBlock.body.matchAll(roRe)) {
+      const relOpen = m.index + m[0].length - 1;
+      const relClose = findBalanced(unknownBlock.body, relOpen, "{", "}");
+      if (relClose <= relOpen) continue;
+      const roBody = unknownBlock.body.slice(relOpen + 1, relClose);
+      if (/\breturn\b/.test(roBody)) {
+        readOnlyRanges.push([
+          unknownBlock.open + 1 + relOpen,
+          unknownBlock.open + 1 + relClose,
+        ]);
+      }
+      unknownOutsideReadOnly =
+        unknownOutsideReadOnly.slice(0, relOpen + 1) +
+        " ".repeat(relClose - relOpen - 1) +
+        unknownOutsideReadOnly.slice(relClose);
+    }
+    if (
+      readOnlyRanges.length === 0 ||
+      !/\brejectUnsupportedProtocol\s*\(/.test(unknownOutsideReadOnly) ||
+      !/\breturn\b/.test(unknownOutsideReadOnly)
+    ) {
+      fail(
+        file.relPath,
+        `${fnName}() must gate unknown-protocol passthrough with isSafeReadOnlyMethod() + return and fail closed via rejectUnsupportedProtocol() + return (${tag}).`,
+      );
+    }
   }
 
   // After inspectAndRewriteRequest and before cloneRewrittenRequest:
@@ -150,8 +178,36 @@ function checkAirlockEntryControlFlow(
     );
   }
 
-  // The final nextCall must execute after cloneRewrittenRequest.
-  if (nextCalls[nextCalls.length - 1] < cloneIdx) {
+  // Constrain EVERY nextCall: each call must be inside PolicyModeOff (before
+  // guardHTTPBoundary), inside ProtocolUnknown -> isSafeReadOnlyMethod (between
+  // resolveWireProtocol and inspectAndRewriteRequest), or strictly after
+  // cloneRewrittenRequest (which itself follows rej != nil and ActionBlock).
+  let hasPostCloneNextCall = false;
+  for (const callIdx of nextCalls) {
+    if (callIdx < guardIdx) {
+      const insideOff = offRanges.some(([a, b]) => callIdx > a && callIdx < b);
+      if (!insideOff) {
+        fail(
+          file.relPath,
+          `${fnName}() invokes ${nextCall}() before guardHTTPBoundary() outside PolicyModeOff (${tag}).`,
+        );
+      }
+    } else if (callIdx < cloneIdx) {
+      const insideReadOnlyUnknown = readOnlyRanges.some(
+        ([a, b]) => callIdx > a && callIdx < b,
+      );
+      if (!insideReadOnlyUnknown) {
+        fail(
+          file.relPath,
+          `${fnName}() invokes ${nextCall}() inside [guardHTTPBoundary, cloneRewrittenRequest) outside unknown-protocol isSafeReadOnlyMethod() (${tag}).`,
+        );
+      }
+    } else {
+      hasPostCloneNextCall = true;
+    }
+  }
+
+  if (!hasPostCloneNextCall) {
     fail(
       file.relPath,
       `${fnName}() must forward rewritten request via ${nextCall}() after cloneRewrittenRequest() (${tag}).`,

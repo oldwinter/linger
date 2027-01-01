@@ -363,10 +363,133 @@ export function parseGoImports(rawSource) {
   return specs;
 }
 
+const REGEX_PKG_PATH_RE = /(?:^|\/)regexp2?(?:\/|$)/;
+const REGEX_MEMBER_NAMES =
+  "Compile|CompilePOSIX|MustCompile|MustCompilePOSIX|Match|MatchString|MatchReader|QuoteMeta|Escape|Regexp";
+
 /**
- * Scans a Go production file in Privacy Airlock for any `regexp` import or
- * live `regexp.*` / aliased regex invocation so hot-path scanners stay strictly
- * O(N) hand-written state machines without regex compilation or backtracking.
+ * Splits a masked Go argument list on top-level commas (outside nested
+ * parentheses, braces, and brackets).
+ */
+export function splitTopLevelArgs(argList) {
+  const args = [];
+  let depth = 0;
+  let start = 0;
+  for (let i = 0; i < argList.length; i += 1) {
+    const ch = argList[i];
+    if (ch === "(" || ch === "{" || ch === "[") {
+      depth += 1;
+    } else if ((ch === ")" || ch === "}" || ch === "]") && depth > 0) {
+      depth -= 1;
+    } else if (depth === 0 && ch === ",") {
+      args.push(argList.slice(start, i).trim());
+      start = i + 1;
+    }
+  }
+  const tail = argList.slice(start).trim();
+  if (tail || args.length > 0) args.push(tail);
+  return args;
+}
+
+/**
+ * Finds all live Go call sites matching `callRe` (whose match MUST end with `(`)
+ * inside masked Go code and extracts each call's balanced argument list.
+ */
+export function findLiveGoCallsWithArgs(code, callRe) {
+  const flags = callRe.flags.includes("g") ? callRe.flags : `${callRe.flags}g`;
+  const out = [];
+  for (const m of code.matchAll(new RegExp(callRe.source, flags))) {
+    const openParen = m.index + m[0].length - 1;
+    if (code[openParen] !== "(") continue;
+    const closeParen = findBalanced(code, openParen, "(", ")");
+    if (closeParen < 0) continue;
+    const rawCall = m[0].slice(0, -1).trim();
+    const callStart = m.index + m[0].indexOf(rawCall);
+    out.push({
+      idx: callStart,
+      match: m,
+      callText: rawCall,
+      openParen,
+      closeParen,
+      args: splitTopLevelArgs(code.slice(openParen + 1, closeParen)),
+    });
+  }
+  return out;
+}
+
+/**
+ * Finds top-level `<fieldName>:` keys inside the masked interior of a Go
+ * composite literal (ignoring keys inside nested struct/func literals).
+ */
+export function findTopLevelCompositeField(literalBody, fieldName) {
+  const keyRe = new RegExp(`^${escapeRegex(fieldName)}\\s*:(?!=)`);
+  const matches = [];
+  let depth = 0;
+  for (let i = 0; i < literalBody.length; i += 1) {
+    const ch = literalBody[i];
+    if (ch === "{" || ch === "(" || ch === "[") {
+      depth += 1;
+      continue;
+    }
+    if ((ch === "}" || ch === ")" || ch === "]") && depth > 0) {
+      depth -= 1;
+      continue;
+    }
+    if (depth !== 0) continue;
+    const prev = i === 0 ? "" : literalBody[i - 1];
+    if (prev && /[A-Za-z0-9_.]/.test(prev)) continue;
+    const m = keyRe.exec(literalBody.slice(i));
+    if (m) {
+      matches.push({ idx: i, valueStart: i + m[0].length });
+      i += m[0].length - 1;
+    }
+  }
+  return matches;
+}
+
+/**
+ * Returns the final non-empty top-level statement inside a masked Go block body.
+ */
+export function lastTopLevelGoStatement(blockBody) {
+  let depth = 0;
+  let stmtStart = 0;
+  let last = "";
+  for (let i = 0; i < blockBody.length; i += 1) {
+    const ch = blockBody[i];
+    if (ch === "{" || ch === "(" || ch === "[") {
+      depth += 1;
+    } else if ((ch === "}" || ch === ")" || ch === "]") && depth > 0) {
+      depth -= 1;
+    } else if (depth === 0 && (ch === "\n" || ch === ";")) {
+      const stmt = blockBody.slice(stmtStart, i).trim();
+      if (stmt) last = stmt;
+      stmtStart = i + 1;
+    }
+  }
+  const tail = blockBody.slice(stmtStart).trim();
+  if (tail) last = tail;
+  return last;
+}
+
+/**
+ * Counts direct assignments (`:=` or `=`, including multi-value LHS) to `ident`
+ * inside masked Go code (ignoring field accesses `x.ident` and `==` / `!=`).
+ */
+export function countGoWrites(code, ident) {
+  const ei = escapeRegex(ident);
+  const re = new RegExp(
+    `(?<![.\\w])${ei}\\b(?:\\s*,\\s*[A-Za-z_]\\w*)*\\s*(?::=|[+\\-*/%&|^]?=(?!=))`,
+    "g",
+  );
+  return [...code.matchAll(re)].length;
+}
+
+/**
+ * Scans a Go production file in Privacy Airlock for any `regexp` / `regexp2`
+ * import (stdlib or third-party) or live `regexp.*` / `regexp2.*` / aliased
+ * regex invocation or `*regexp.Regexp` type reference so hot-path scanners stay
+ * strictly O(N) hand-written state machines without regex compilation or
+ * backtracking.
  */
 export function scanGoAirlockRegexUsage(rawSource) {
   const stripped = stripGoComments(rawSource);
@@ -375,39 +498,56 @@ export function scanGoAirlockRegexUsage(rawSource) {
   const imports = parseGoImports(rawSource);
 
   const hits = [];
-  const aliases = new Set(["regexp"]);
+  const importedAliases = new Set();
   let dotImported = false;
 
   for (const imp of imports) {
-    if (imp.pkgPath === "regexp") {
+    if (REGEX_PKG_PATH_RE.test(imp.pkgPath)) {
       hits.push({ line: imp.line, detail: `import "${imp.pkgPath}"` });
       if (imp.isDot) {
         dotImported = true;
       } else if (!imp.isBlank && imp.alias) {
-        aliases.add(imp.alias);
+        importedAliases.add(imp.alias);
       }
     }
   }
 
-  for (const alias of aliases) {
+  for (const alias of importedAliases) {
     const re = new RegExp(
-      `(?:^|[^A-Za-z0-9_.])${escapeRegex(alias)}\\.(?:Compile|CompilePOSIX|MustCompile|MustCompilePOSIX|Match|MatchString|MatchReader)\\s*\\(`,
+      `(?<![A-Za-z0-9_.])${escapeRegex(alias)}\\.([A-Za-z_]\\w*)`,
       "g",
     );
     for (const m of liveMasked.matchAll(re)) {
       hits.push({
         line: lineAt(liveMasked, m.index),
-        detail: `${alias}.${m[0].split(".")[1].replace(/\s*\($/, "")}()`,
+        detail: `${alias}.${m[1]}`,
       });
     }
   }
+
+  for (const pkg of ["regexp", "regexp2"]) {
+    if (importedAliases.has(pkg)) continue;
+    const re = new RegExp(
+      `(?<![A-Za-z0-9_.])${pkg}\\.(${REGEX_MEMBER_NAMES})\\b`,
+      "g",
+    );
+    for (const m of liveMasked.matchAll(re)) {
+      hits.push({
+        line: lineAt(liveMasked, m.index),
+        detail: `${pkg}.${m[1]}`,
+      });
+    }
+  }
+
   if (dotImported) {
-    const dotRe =
-      /(?:^|[^A-Za-z0-9_.])(?:Compile|CompilePOSIX|MustCompile|MustCompilePOSIX|Match|MatchString|MatchReader)\s*\(/g;
+    const dotRe = new RegExp(
+      `(?<![A-Za-z0-9_.])(${REGEX_MEMBER_NAMES})\\b`,
+      "g",
+    );
     for (const m of liveMasked.matchAll(dotRe)) {
       hits.push({
         line: lineAt(liveMasked, m.index),
-        detail: `dot-imported regexp call ${m[0].trim()}`,
+        detail: `dot-imported regexp symbol ${m[1]}`,
       });
     }
   }
@@ -460,24 +600,70 @@ export function scanGoMeshOffloadNetworkBoundary(
     return Boolean(allowedSet && allowedSet.has(`${relPath}:${fnName}`));
   };
 
+  const isFuncDeclHeader = (idx) => {
+    const lineStart = liveMasked.lastIndexOf("\n", idx - 1) + 1;
+    return /^\s*func(?:\s*\([^)]*\))?\s+$/.test(
+      liveMasked.slice(lineStart, idx),
+    );
+  };
+
+  const varBlocks = [];
+  for (const m of liveMasked.matchAll(/\bvar\s*\(/g)) {
+    const open = m.index + m[0].length - 1;
+    const close = findBalanced(liveMasked, open, "(", ")");
+    if (close > open) {
+      varBlocks.push({
+        start: open + 1,
+        body: liveMasked.slice(open + 1, close),
+      });
+    }
+  }
+
   const hits = [];
+  const pushHit = (kind, idx, detail) => {
+    const fnName = enclosingFnAt(idx);
+    if (isAllowed(kind, fnName)) return;
+    hits.push({
+      kind,
+      fnName,
+      line: lineAt(liveMasked, idx),
+      detail,
+    });
+  };
+
   const recordIfDisallowed = (
     kind,
     re,
     labelFn,
-    { skipFnBodyOpen = false } = {},
+    { skipFnBodyOpen = false, skipFuncDeclHeader = false } = {},
   ) => {
     for (const m of liveMasked.matchAll(re)) {
       const endIdx = m.index + m[0].length - 1;
       if (skipFnBodyOpen && fnBodyOpens.has(endIdx)) continue;
-      const fnName = enclosingFnAt(m.index);
-      if (isAllowed(kind, fnName)) continue;
-      hits.push({
-        kind,
-        fnName,
-        line: lineAt(liveMasked, m.index),
-        detail: labelFn(m),
-      });
+      if (skipFuncDeclHeader && isFuncDeclHeader(m.index)) continue;
+      pushHit(kind, m.index, labelFn(m));
+    }
+  };
+
+  const recordVarOrNewType = (kind, typePattern, prefix = "") => {
+    const inlineRe = new RegExp(
+      `(?:\\bvar\\s+[A-Za-z_]\\w*(?:\\s*,\\s*[A-Za-z_]\\w*)*\\s+${typePattern}\\b|\\bnew\\s*\\(\\s*${typePattern}\\s*\\))`,
+      "g",
+    );
+    recordIfDisallowed(kind, inlineRe, (m) =>
+      prefix ? `${prefix} ${m[0].trim()}` : m[0].trim(),
+    );
+    const blockLineRe = new RegExp(
+      `^[ \\t]*[A-Za-z_]\\w*(?:\\s*,\\s*[A-Za-z_]\\w*)*[ \\t]+${typePattern}\\b`,
+      "gm",
+    );
+    for (const blk of varBlocks) {
+      for (const m of blk.body.matchAll(blockLineRe)) {
+        const detail = prefix
+          ? `${prefix} var (${m[0].trim()})`
+          : `var (${m[0].trim()})`;
+        pushHit(kind, blk.start + m.index, detail);
+      }
     }
   };
 
@@ -486,7 +672,7 @@ export function scanGoMeshOffloadNetworkBoundary(
     recordIfDisallowed(
       "default-http",
       new RegExp(
-        `(?:^|[^A-Za-z0-9_.])${eh}\\.(?:DefaultClient|DefaultTransport)\\b`,
+        `(?<![A-Za-z0-9_.])${eh}\\.(?:DefaultClient|DefaultTransport)\\b`,
         "g",
       ),
       (m) => m[0].trim(),
@@ -494,43 +680,29 @@ export function scanGoMeshOffloadNetworkBoundary(
     recordIfDisallowed(
       "direct-http-helper",
       new RegExp(
-        `(?:^|[^A-Za-z0-9_.])${eh}\\.(?:Get|Post|Head|PostForm)\\s*\\(`,
+        `(?<![A-Za-z0-9_.])${eh}\\.(?:Get|Post|Head|PostForm)\\s*\\(`,
         "g",
       ),
       (m) => `${m[0].trim()})`,
     );
     recordIfDisallowed(
       "raw-http-client",
-      new RegExp(`(?:^|[^A-Za-z0-9_.*])${eh}\\.Client\\s*\\{`, "g"),
+      new RegExp(`(?<![A-Za-z0-9_.*])${eh}\\.Client\\s*\\{`, "g"),
       () => `${ha}.Client{}`,
       { skipFnBodyOpen: true },
     );
-    recordIfDisallowed(
-      "raw-http-client",
-      new RegExp(
-        `(?:\\bvar\\s+[A-Za-z_]\\w*\\s+${eh}\\.Client\\b|\\bnew\\s*\\(\\s*${eh}\\.Client\\s*\\))`,
-        "g",
-      ),
-      (m) => m[0].trim(),
-    );
+    recordVarOrNewType("raw-http-client", `${eh}\\.Client`);
     recordIfDisallowed(
       "raw-http-transport",
-      new RegExp(`(?:^|[^A-Za-z0-9_.*])${eh}\\.Transport\\s*\\{`, "g"),
+      new RegExp(`(?<![A-Za-z0-9_.*])${eh}\\.Transport\\s*\\{`, "g"),
       () => `${ha}.Transport{}`,
       { skipFnBodyOpen: true },
     );
-    recordIfDisallowed(
-      "raw-http-transport",
-      new RegExp(
-        `(?:\\bvar\\s+[A-Za-z_]\\w*\\s+${eh}\\.Transport\\b|\\bnew\\s*\\(\\s*${eh}\\.Transport\\s*\\))`,
-        "g",
-      ),
-      (m) => m[0].trim(),
-    );
+    recordVarOrNewType("raw-http-transport", `${eh}\\.Transport`);
     recordIfDisallowed(
       "outbound-http-request",
       new RegExp(
-        `(?:^|[^A-Za-z0-9_.])${eh}\\.(?:NewRequest|NewRequestWithContext)\\s*\\(`,
+        `(?<![A-Za-z0-9_.])${eh}\\.(?:NewRequest|NewRequestWithContext)\\s*\\(`,
         "g",
       ),
       (m) => `${m[0].trim()})`,
@@ -539,19 +711,34 @@ export function scanGoMeshOffloadNetworkBoundary(
   if (httpDot) {
     recordIfDisallowed(
       "default-http",
-      /(?:^|[^A-Za-z0-9_.])(?:DefaultClient|DefaultTransport)\b/g,
+      /(?<![A-Za-z0-9_.])(?:DefaultClient|DefaultTransport)\b/g,
       (m) => `dot-http ${m[0].trim()}`,
     );
     recordIfDisallowed(
+      "direct-http-helper",
+      /(?<![A-Za-z0-9_.])(?:Get|Post|Head|PostForm)\s*\(/g,
+      (m) => `dot-http ${m[0].trim()})`,
+      { skipFuncDeclHeader: true },
+    );
+    recordIfDisallowed(
       "raw-http-client",
-      /(?:^|[^A-Za-z0-9_.*])Client\s*\{/g,
+      /(?<![A-Za-z0-9_.*])Client\s*\{/g,
       () => "dot-http Client{}",
       { skipFnBodyOpen: true },
     );
+    recordVarOrNewType("raw-http-client", "Client", "dot-http");
+    recordIfDisallowed(
+      "raw-http-transport",
+      /(?<![A-Za-z0-9_.*])Transport\s*\{/g,
+      () => "dot-http Transport{}",
+      { skipFnBodyOpen: true },
+    );
+    recordVarOrNewType("raw-http-transport", "Transport", "dot-http");
     recordIfDisallowed(
       "outbound-http-request",
-      /(?:^|[^A-Za-z0-9_.])(?:NewRequest|NewRequestWithContext)\s*\(/g,
+      /(?<![A-Za-z0-9_.])(?:NewRequest|NewRequestWithContext)\s*\(/g,
       (m) => `dot-http ${m[0].trim()})`,
+      { skipFuncDeclHeader: true },
     );
   }
 
@@ -560,38 +747,33 @@ export function scanGoMeshOffloadNetworkBoundary(
     recordIfDisallowed(
       "raw-net-dial",
       new RegExp(
-        `(?:^|[^A-Za-z0-9_.])${en}\\.(?:Dial|DialTimeout|DialTCP|DialIP|DialUDP)\\s*\\(`,
+        `(?<![A-Za-z0-9_.])${en}\\.(?:Dial|DialTimeout|DialTCP|DialIP|DialUDP)\\s*\\(`,
         "g",
       ),
       (m) => `${m[0].trim()})`,
     );
     recordIfDisallowed(
       "raw-net-dialer",
-      new RegExp(`(?:^|[^A-Za-z0-9_.*])${en}\\.Dialer\\s*\\{`, "g"),
+      new RegExp(`(?<![A-Za-z0-9_.*])${en}\\.Dialer\\s*\\{`, "g"),
       () => `${na}.Dialer{}`,
       { skipFnBodyOpen: true },
     );
-    recordIfDisallowed(
-      "raw-net-dialer",
-      new RegExp(
-        `(?:\\bvar\\s+[A-Za-z_]\\w*\\s+${en}\\.Dialer\\b|\\bnew\\s*\\(\\s*${en}\\.Dialer\\s*\\))`,
-        "g",
-      ),
-      (m) => m[0].trim(),
-    );
+    recordVarOrNewType("raw-net-dialer", `${en}\\.Dialer`);
   }
   if (netDot) {
     recordIfDisallowed(
       "raw-net-dial",
-      /(?:^|[^A-Za-z0-9_.])(?:Dial|DialTimeout|DialTCP|DialIP|DialUDP)\s*\(/g,
+      /(?<![A-Za-z0-9_.])(?:Dial|DialTimeout|DialTCP|DialIP|DialUDP)\s*\(/g,
       (m) => `dot-net ${m[0].trim()})`,
+      { skipFuncDeclHeader: true },
     );
     recordIfDisallowed(
       "raw-net-dialer",
-      /(?:^|[^A-Za-z0-9_.*])Dialer\s*\{/g,
+      /(?<![A-Za-z0-9_.*])Dialer\s*\{/g,
       () => "dot-net Dialer{}",
       { skipFnBodyOpen: true },
     );
+    recordVarOrNewType("raw-net-dialer", "Dialer", "dot-net");
   }
 
   return hits.sort((a, b) => a.line - b.line);

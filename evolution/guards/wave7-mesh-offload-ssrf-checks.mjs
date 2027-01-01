@@ -9,14 +9,20 @@
 
 import fs from "node:fs";
 
+import { escapeRegex } from "./wave4-static-analysis-helpers.mjs";
 import { findGoFn } from "./wave6-git-rce-skills-confinement-go-helpers.mjs";
 import { findBalanced } from "./wave6-web-voice-logout-glossary-helpers.mjs";
 import {
+  countGoWrites,
+  findBalancedBlockAfter,
   findLiveGoCallIndices,
-  firstLiveMatchIndex,
+  findLiveGoCallsWithArgs,
+  findTopLevelCompositeField,
+  lastTopLevelGoStatement,
   listProdGoFiles,
   runGoFileSpecs,
   scanGoMeshOffloadNetworkBoundary,
+  splitTopLevelArgs,
 } from "./wave7-strict-airlock-offload-ssrf-helpers.mjs";
 
 const CM = "apps/computer/local-daemon/internal/computemesh";
@@ -34,48 +40,159 @@ const AUTHORIZED_MESH_NETWORK_FNS = Object.freeze({
   ]),
 });
 
+const REQUIRED_DIALER_CONTROL_GUARDS = [
+  [/\bairgap\.Enabled\s*\(/, "airgap.Enabled()"],
+  [/\bairgap\.ErrBlocked\b/, "airgap.ErrBlocked"],
+  [/\bnetip\.ParseAddrPort\s*\(/, "netip.ParseAddrPort()"],
+  [/\bcheckRemotePeerIP\s*\(/, "checkRemotePeerIP()"],
+  [/\bcomputemesh\.IsSelfEndpoint\s*\(/, "computemesh.IsSelfEndpoint()"],
+];
+
 /**
- * Verifies that newMeshOffloadDialContextWithOptions enforces airgap, port,
- * host syntax, host-NIC, and self-endpoint validation strictly BEFORE every
- * dialer.DialContext() call, AND enforces airgap + checkRemotePeerIP +
- * IsSelfEndpoint inside dialer.Control.
+ * Verifies every net.Dialer composite literal inside
+ * newMeshOffloadDialContextWithOptions binds a top-level Control hook with all
+ * 5 required guards (no decoy structs, no unguarded second literal, no later
+ * dialer or dialer.Control reassignment).
+ */
+function checkDialerControlLiteralBinding(file, code, fail) {
+  const dialerLiterals = [
+    ...code.matchAll(/(?<![A-Za-z0-9_.])(?:&\s*)?net\.Dialer\s*\{/g),
+  ];
+  const assignedDialerRe =
+    /\bdialer\s*(?::=|=(?!=))\s*(?:&\s*)?net\.Dialer\s*\{/;
+  if (dialerLiterals.length === 0 || !assignedDialerRe.test(code)) {
+    fail(
+      file.relPath,
+      "newMeshOffloadDialContextWithOptions() must construct dialer from a &net.Dialer{...} literal (#3315/#3387).",
+    );
+    return;
+  }
+  if (
+    countGoWrites(code, "dialer") !== 1 ||
+    /(?<![.\w])dialer\.Control\s*=(?!=)/.test(code) ||
+    /\(\s*\*\s*dialer\s*\)\.Control\s*=(?!=)/.test(code) ||
+    /&\s*dialer\.Control\b/.test(code)
+  ) {
+    fail(
+      file.relPath,
+      "newMeshOffloadDialContextWithOptions() must not reassign dialer or mutate dialer.Control after literal construction (#3315/#3387).",
+    );
+  }
+
+  for (const m of dialerLiterals) {
+    const litOpen = m.index + m[0].length - 1;
+    const litClose = findBalanced(code, litOpen, "{", "}");
+    if (litClose <= litOpen) {
+      fail(
+        file.relPath,
+        "newMeshOffloadDialContextWithOptions() has unbalanced net.Dialer composite literal (#3315/#3387).",
+      );
+      continue;
+    }
+    const litBody = code.slice(litOpen + 1, litClose);
+    const controlFields = findTopLevelCompositeField(litBody, "Control");
+    if (controlFields.length !== 1) {
+      fail(
+        file.relPath,
+        "newMeshOffloadDialContextWithOptions() net.Dialer literal must define exactly one top-level Control hook (#3315/#3387).",
+      );
+      continue;
+    }
+    const afterColon = litBody.slice(controlFields[0].valueStart);
+    const fnMatch = /^\s*func\s*\([^)]*\)\s*error\s*\{/.exec(afterColon);
+    if (!fnMatch) {
+      fail(
+        file.relPath,
+        "newMeshOffloadDialContextWithOptions() net.Dialer Control field must be an inline fail-closed func(...) error hook (#3315/#3387).",
+      );
+      continue;
+    }
+    const ctrlOpen =
+      controlFields[0].valueStart + fnMatch.index + fnMatch[0].length - 1;
+    const ctrlClose = findBalanced(litBody, ctrlOpen, "{", "}");
+    const controlBody =
+      ctrlClose > ctrlOpen ? litBody.slice(ctrlOpen + 1, ctrlClose) : "";
+    let maxGuardIdx = -1;
+    for (const [re, label] of REQUIRED_DIALER_CONTROL_GUARDS) {
+      const gm = re.exec(controlBody);
+      if (!gm) {
+        fail(
+          file.relPath,
+          `newMeshOffloadDialContextWithOptions() net.Dialer dialer.Control missing ${label} (#3315/#3387).`,
+        );
+      } else if (gm.index > maxGuardIdx) {
+        maxGuardIdx = gm.index;
+      }
+    }
+    const retNil = /\breturn\s+nil\b/.exec(controlBody);
+    if (retNil && maxGuardIdx >= 0 && retNil.index < maxGuardIdx) {
+      fail(
+        file.relPath,
+        "newMeshOffloadDialContextWithOptions() net.Dialer Control hook must not return nil before all guards execute (#3315/#3387).",
+      );
+    }
+  }
+}
+
+/**
+ * Verifies that newMeshOffloadDialContextWithOptions binds dialer.Control to
+ * the actual &net.Dialer literal, enforces pre-dial guards before every
+ * dialer.DialContext(), enforces IP-literal guards and unconditional return on
+ * the IP arm, enforces all 5 DNS guards before every DNS-arm dialer.DialContext(),
+ * and bans dialing the raw unvalidated address parameter.
  */
 function checkDialContextOrderingAndControl(file, fail) {
   const fn = findGoFn(file.fns, "newMeshOffloadDialContextWithOptions");
   if (!fn) return;
   const code = fn.liveCodeBody;
 
-  const controlMatch = /\bControl\s*:\s*func\s*\([^)]*\)\s*error\s*\{/.exec(
-    code,
-  );
-  if (!controlMatch) {
+  checkDialerControlLiteralBinding(file, code, fail);
+
+  const closureRe =
+    /\breturn\s+func\s*\(([^)]*)\)\s*\(\s*net\.Conn\s*,\s*error\s*\)\s*\{/;
+  const closureMatch = closureRe.exec(code);
+  if (!closureMatch) {
     fail(
       file.relPath,
-      "newMeshOffloadDialContextWithOptions() must install dialer.Control hook (#3315/#3387).",
+      "newMeshOffloadDialContextWithOptions() must return a DialContext closure (#3315/#3387).",
     );
-  } else {
-    const open = controlMatch.index + controlMatch[0].length - 1;
-    const close = findBalanced(code, open, "{", "}");
-    const controlBody = close > open ? code.slice(open, close + 1) : "";
-    const reqControl = [
-      [/\bairgap\.Enabled\s*\(/, "airgap.Enabled()"],
-      [/\bairgap\.ErrBlocked\b/, "airgap.ErrBlocked"],
-      [/\bnetip\.ParseAddrPort\s*\(/, "netip.ParseAddrPort()"],
-      [/\bcheckRemotePeerIP\s*\(/, "checkRemotePeerIP()"],
-      [/\bcomputemesh\.IsSelfEndpoint\s*\(/, "computemesh.IsSelfEndpoint()"],
-    ];
-    for (const [re, label] of reqControl) {
-      if (!re.test(controlBody)) {
-        fail(
-          file.relPath,
-          `newMeshOffloadDialContextWithOptions() dialer.Control missing ${label} (#3315/#3387).`,
-        );
-      }
-    }
+    return;
+  }
+  const closureOpen = closureMatch.index + closureMatch[0].length - 1;
+  const closureClose = findBalanced(code, closureOpen, "{", "}");
+  if (closureClose <= closureOpen) {
+    fail(
+      file.relPath,
+      "newMeshOffloadDialContextWithOptions() has unbalanced DialContext closure (#3315/#3387).",
+    );
+    return;
   }
 
-  const dialCalls = findLiveGoCallIndices(fn, "dialer.DialContext");
-  if (dialCalls.length < 2) {
+  const params = splitTopLevelArgs(closureMatch[1]);
+  const addrParam =
+    params.length >= 3
+      ? params[2].trim().split(/\s+/)[0] || "address"
+      : "address";
+
+  // Ban any DialContext call outside the returned closure.
+  const outerBefore = code.slice(0, closureOpen);
+  const outerAfter = code.slice(closureClose + 1);
+  if (
+    /(?<![A-Za-z0-9_.])[A-Za-z_]\w*\.DialContext\s*\(/.test(outerBefore) ||
+    /(?<![A-Za-z0-9_.])[A-Za-z_]\w*\.DialContext\s*\(/.test(outerAfter)
+  ) {
+    fail(
+      file.relPath,
+      "newMeshOffloadDialContextWithOptions() must not call DialContext outside the guarded closure (#3387).",
+    );
+  }
+
+  const closureBody = code.slice(closureOpen + 1, closureClose);
+  const allDialCalls = findLiveGoCallsWithArgs(
+    closureBody,
+    /(?<![A-Za-z0-9_.])([A-Za-z_]\w*)\.DialContext\s*\(/g,
+  );
+  if (allDialCalls.length < 2) {
     fail(
       file.relPath,
       "newMeshOffloadDialContextWithOptions() expected guarded IP-literal and DNS-resolved dialer.DialContext() paths (#3315/#3387).",
@@ -83,88 +200,360 @@ function checkDialContextOrderingAndControl(file, fail) {
     return;
   }
 
-  const firstDial = dialCalls[0];
-  const lastDial = dialCalls[dialCalls.length - 1];
-  const preFirstDialGuards = [
-    ["computemesh.IsValidPort", "computemesh.IsValidPort()"],
-    ["netaddr.ValidateHostSyntax", "netaddr.ValidateHostSyntax()"],
-    ["checkRemotePeerIP", "checkRemotePeerIP()"],
-    ["computemesh.IsSelfEndpoint", "computemesh.IsSelfEndpoint()"],
-  ];
-  for (const [sym, label] of preFirstDialGuards) {
-    const idx = firstLiveMatchIndex(fn, sym);
-    if (idx < 0 || idx >= firstDial) {
+  // Ban any DialContext on a non-`dialer` receiver or dialing raw/aliased `address`.
+  const rawAddrIds = new Set([addrParam]);
+  const aliasRe = new RegExp(
+    `(?<![.\\w])([A-Za-z_]\\w*)\\s*(?::=|=(?!=))\\s*${escapeRegex(addrParam)}(?:$|[^A-Za-z0-9_.])`,
+    "g",
+  );
+  for (const am of closureBody.matchAll(aliasRe)) {
+    rawAddrIds.add(am[1]);
+  }
+  for (const call of allDialCalls) {
+    if (call.match[1] !== "dialer") {
       fail(
         file.relPath,
-        `newMeshOffloadDialContextWithOptions() must invoke ${label} before IP-literal dialer.DialContext() (#3387).`,
+        `newMeshOffloadDialContextWithOptions() must dial only through guarded dialer, not ${call.match[1]}.DialContext() (#3387).`,
+      );
+    }
+    const targetArg = (call.args[2] ?? "").trim();
+    if (
+      call.args.length < 3 ||
+      rawAddrIds.has(targetArg) ||
+      targetArg === '""' ||
+      targetArg === "``"
+    ) {
+      fail(
+        file.relPath,
+        `newMeshOffloadDialContextWithOptions() must not pass raw/literal address (${targetArg || "missing"}) to dialer.DialContext() (#3387).`,
       );
     }
   }
 
-  const dnsRegion = code.slice(firstDial, lastDial);
-  const dnsGuards = [
-    [
-      /\bcomputemesh\.IsAllowedOffloadPeerHost\s*\(/,
-      "computemesh.IsAllowedOffloadPeerHost()",
-    ],
-    [
-      /\bisMeshOffloadImmediateRejectIP\s*\(/,
-      "isMeshOffloadImmediateRejectIP()",
-    ],
-    [/\bisLocalIP\s*\(/, "isLocalIP()"],
-    [/\bcomputemesh\.IsSelfEndpoint\s*\(/, "computemesh.IsSelfEndpoint()"],
-    [
-      /\bcomputemesh\.IsAllowedOffloadPeerIP\s*\(/,
-      "computemesh.IsAllowedOffloadPeerIP()",
-    ],
+  // Split closure cleanly at the IP-literal `if ip, err := netip.ParseAddr(...); err == nil { ... }` branch.
+  const ipBranchRe =
+    /\bif\s+[A-Za-z_]\w*\s*,\s*[A-Za-z_]\w*\s*:=\s*netip\.ParseAddr\s*\([^)]*\)\s*;\s*[A-Za-z_]\w*\s*==\s*nil\s*\{/;
+  const ipBranchMatch = ipBranchRe.exec(closureBody);
+  if (!ipBranchMatch) {
+    fail(
+      file.relPath,
+      "newMeshOffloadDialContextWithOptions() missing netip.ParseAddr() IP-literal branch (#3315/#3387).",
+    );
+    return;
+  }
+  const ipIfStart = ipBranchMatch.index;
+  const ipOpen = ipBranchMatch.index + ipBranchMatch[0].length - 1;
+  const ipClose = findBalanced(closureBody, ipOpen, "{", "}");
+  if (ipClose <= ipOpen) {
+    fail(
+      file.relPath,
+      "newMeshOffloadDialContextWithOptions() has unbalanced IP-literal branch (#3315/#3387).",
+    );
+    return;
+  }
+
+  // Zero dialer.DialContext calls may precede the IP-literal branch.
+  const minAllDial = Math.min(...allDialCalls.map((c) => c.idx));
+  if (minAllDial < ipOpen) {
+    fail(
+      file.relPath,
+      "newMeshOffloadDialContextWithOptions() must not invoke dialer.DialContext() before IP-literal/DNS validation branches (#3387).",
+    );
+  }
+
+  // Pre-dial guards must strictly precede EVERY dialer.DialContext and the IP branch.
+  const preDialLimit = Math.min(ipIfStart, minAllDial);
+  const preDialGuards = [
+    [/\bairgap\.Enabled\s*\(/, "airgap.Enabled()"],
+    [/\bnet\.SplitHostPort\s*\(/, "net.SplitHostPort()"],
+    [/\bcomputemesh\.IsValidPort\s*\(/, "computemesh.IsValidPort()"],
+    [/\bnetaddr\.ValidateHostSyntax\s*\(/, "netaddr.ValidateHostSyntax()"],
   ];
-  for (const [re, label] of dnsGuards) {
-    if (!re.test(dnsRegion)) {
+  for (const [re, label] of preDialGuards) {
+    const gm = re.exec(closureBody);
+    if (!gm || gm.index >= preDialLimit) {
       fail(
         file.relPath,
-        `newMeshOffloadDialContextWithOptions() DNS resolution path missing ${label} before dialer.DialContext() (#3315/#3387).`,
+        `newMeshOffloadDialContextWithOptions() must invoke ${label} before every dialer.DialContext() (#3387).`,
       );
+    }
+  }
+
+  // IP-literal arm: all IP guards must strictly precede EVERY dialer.DialContext
+  // in the IP arm, and the arm must unconditionally return before DNS.
+  const ipBody = closureBody.slice(ipOpen + 1, ipClose);
+  const ipDials = findLiveGoCallsWithArgs(
+    ipBody,
+    /(?<![A-Za-z0-9_.])dialer\.DialContext\s*\(/g,
+  );
+  if (ipDials.length === 0) {
+    fail(
+      file.relPath,
+      "newMeshOffloadDialContextWithOptions() IP-literal branch missing dialer.DialContext() (#3387).",
+    );
+  } else {
+    const minIpDial = Math.min(...ipDials.map((c) => c.idx));
+    const ipGuards = [
+      [/\.Is4In6\s*\(/, "ip.Is4In6()"],
+      [/\bcheckRemotePeerIP\s*\(/, "checkRemotePeerIP()"],
+      [/\bcomputemesh\.IsSelfEndpoint\s*\(/, "computemesh.IsSelfEndpoint()"],
+    ];
+    for (const [re, label] of ipGuards) {
+      const gm = re.exec(ipBody);
+      if (!gm || gm.index >= minIpDial) {
+        fail(
+          file.relPath,
+          `newMeshOffloadDialContextWithOptions() IP-literal branch must invoke ${label} before every dialer.DialContext() (#3387).`,
+        );
+      }
+    }
+    if (!/^return\b/.test(lastTopLevelGoStatement(ipBody))) {
+      fail(
+        file.relPath,
+        "newMeshOffloadDialContextWithOptions() IP-literal branch must unconditionally return before DNS resolution (#3387).",
+      );
+    }
+  }
+
+  // DNS arm: all 5 DNS guards must strictly precede EVERY dialer.DialContext
+  // in the DNS arm (maxGuardIdx < minDnsDial).
+  const dnsBody = closureBody.slice(ipClose + 1);
+  const dnsDials = findLiveGoCallsWithArgs(
+    dnsBody,
+    /(?<![A-Za-z0-9_.])dialer\.DialContext\s*\(/g,
+  );
+  if (dnsDials.length === 0) {
+    fail(
+      file.relPath,
+      "newMeshOffloadDialContextWithOptions() DNS resolution branch missing dialer.DialContext() (#3315/#3387).",
+    );
+  } else {
+    const minDnsDial = Math.min(...dnsDials.map((c) => c.idx));
+    const dnsGuards = [
+      [
+        /\bcomputemesh\.IsAllowedOffloadPeerHost\s*\(/,
+        "computemesh.IsAllowedOffloadPeerHost()",
+      ],
+      [
+        /\bisMeshOffloadImmediateRejectIP\s*\(/,
+        "isMeshOffloadImmediateRejectIP()",
+      ],
+      [/\bisLocalIP\s*\(/, "isLocalIP()"],
+      [/\bcomputemesh\.IsSelfEndpoint\s*\(/, "computemesh.IsSelfEndpoint()"],
+      [
+        /\bcomputemesh\.IsAllowedOffloadPeerIP\s*\(/,
+        "computemesh.IsAllowedOffloadPeerIP()",
+      ],
+    ];
+    for (const [re, label] of dnsGuards) {
+      const gm = re.exec(dnsBody);
+      if (!gm || gm.index >= minDnsDial) {
+        fail(
+          file.relPath,
+          `newMeshOffloadDialContextWithOptions() DNS resolution path must invoke ${label} strictly before every dialer.DialContext() (#3315/#3387).`,
+        );
+      }
     }
   }
 }
 
 /**
- * Verifies dispatchMeshPeerAttempts validates every attempt URL via
- * peerTargetEndpointURL() with error skip strictly before http.NewRequestWithContext()
- * and client.Do(), enforces airgap cancellation, stamps HeaderMeshOffloadHop,
- * and rejects non-2xx / 3xx redirects.
+ * Verifies dispatchMeshPeerAttempts binds every http.NewRequest* call strictly
+ * to the validated peerTargetEndpointURL() output variable (after checking its
+ * error via continue/return) and binds every client.Do() call strictly to such
+ * a validated request variable on the effectiveMeshHTTPClient() receiver.
  */
 function checkDispatchMeshPeerAttemptsOrder(file, fail) {
   const fn = findGoFn(file.fns, "dispatchMeshPeerAttempts");
   if (!fn) return;
   const code = fn.liveCodeBody;
 
-  const clientIdx = firstLiveMatchIndex(fn, "s.effectiveMeshHTTPClient");
-  const urlIdx = firstLiveMatchIndex(fn, "peerTargetEndpointURL");
-  const reqIdx = firstLiveMatchIndex(fn, "http.NewRequestWithContext");
-  const doCalls = findLiveGoCallIndices(fn, "client.Do");
-
-  if (clientIdx < 0 || urlIdx < 0 || reqIdx < 0 || doCalls.length === 0) {
+  const clientAssign =
+    /(?<![.\w])([A-Za-z_]\w*)\s*(?::=|=(?!=))\s*s\.effectiveMeshHTTPClient\s*\(/.exec(
+      code,
+    );
+  if (!clientAssign || clientAssign[1] === "_") {
     fail(
       file.relPath,
-      "dispatchMeshPeerAttempts() missing effectiveMeshHTTPClient/peerTargetEndpointURL/http.NewRequestWithContext/client.Do pipeline (#3315/#3387).",
+      "dispatchMeshPeerAttempts() must assign client from s.effectiveMeshHTTPClient() (#3315/#3387).",
     );
     return;
   }
-  if (!(clientIdx < urlIdx && urlIdx < reqIdx && reqIdx < doCalls[0])) {
-    fail(
-      file.relPath,
-      "dispatchMeshPeerAttempts() must resolve effectiveMeshHTTPClient() and validate peerTargetEndpointURL() before http.NewRequestWithContext() and client.Do() (#3315/#3387).",
-    );
-  }
-  const betweenUrlAndReq = code.slice(urlIdx, reqIdx);
+  const clientVar = clientAssign[1];
+  const clientIdx = clientAssign.index;
   if (
-    !/\bif\s+urlErr\s*!=\s*nil\s*\{[\s\S]*?\bcontinue\b/.test(betweenUrlAndReq)
+    countGoWrites(code, clientVar) !== 1 ||
+    new RegExp(`&\\s*${escapeRegex(clientVar)}\\b`).test(code)
   ) {
     fail(
       file.relPath,
-      "dispatchMeshPeerAttempts() must abort/skip attempt on peerTargetEndpointURL() error before constructing HTTP request (#3315/#3387).",
+      `dispatchMeshPeerAttempts() must not reassign ${clientVar} after s.effectiveMeshHTTPClient() (#3315/#3387).`,
     );
+  }
+
+  const urlAssignRe =
+    /(?<![.\w])([A-Za-z_]\w*)\s*,\s*([A-Za-z_]\w*)\s*(?::=|=(?!=))\s*peerTargetEndpointURL\s*\(/g;
+  const urlAssigns = [...code.matchAll(urlAssignRe)];
+  const rawUrlCalls = findLiveGoCallIndices(fn, "peerTargetEndpointURL");
+  if (urlAssigns.length === 0 || urlAssigns.length !== rawUrlCalls.length) {
+    fail(
+      file.relPath,
+      "dispatchMeshPeerAttempts() must capture (url, err) from every peerTargetEndpointURL() call (#3315/#3387).",
+    );
+    return;
+  }
+
+  const validatedUrls = new Map();
+  let earliestUrlIdx = Infinity;
+  for (const m of urlAssigns) {
+    const urlVar = m[1];
+    const errVar = m[2];
+    if (m.index < earliestUrlIdx) earliestUrlIdx = m.index;
+    if (urlVar === "_" || errVar === "_") {
+      fail(
+        file.relPath,
+        "dispatchMeshPeerAttempts() must not discard peerTargetEndpointURL() URL or error (#3315/#3387).",
+      );
+      continue;
+    }
+    if (
+      countGoWrites(code, urlVar) !== 1 ||
+      new RegExp(`&\\s*${escapeRegex(urlVar)}\\b`).test(code)
+    ) {
+      fail(
+        file.relPath,
+        `dispatchMeshPeerAttempts() must not reassign ${urlVar} after peerTargetEndpointURL() (#3315/#3387).`,
+      );
+      continue;
+    }
+    const errGuard = findBalancedBlockAfter(
+      code,
+      new RegExp(`\\bif\\s+${escapeRegex(errVar)}\\s*!=\\s*nil\\s*\\{`, "g"),
+      m.index,
+      code.length,
+    );
+    if (!errGuard || !/\b(?:continue|return)\b/.test(errGuard.body)) {
+      fail(
+        file.relPath,
+        `dispatchMeshPeerAttempts() must abort/skip attempt on ${errVar} != nil after peerTargetEndpointURL() (#3315/#3387).`,
+      );
+      continue;
+    }
+    validatedUrls.set(urlVar, {
+      urlIdx: m.index,
+      guardClose: errGuard.close,
+    });
+  }
+
+  if (clientIdx >= earliestUrlIdx) {
+    fail(
+      file.relPath,
+      "dispatchMeshPeerAttempts() must resolve effectiveMeshHTTPClient() before peerTargetEndpointURL() (#3315/#3387).",
+    );
+  }
+
+  const reqCalls = findLiveGoCallsWithArgs(
+    code,
+    /(?<![A-Za-z0-9_.])(?:[A-Za-z_]\w*\.)?(NewRequestWithContext|NewRequest)\s*\(/g,
+  );
+  if (reqCalls.length === 0) {
+    fail(
+      file.relPath,
+      "dispatchMeshPeerAttempts() missing http.NewRequestWithContext() call (#3315/#3387).",
+    );
+    return;
+  }
+
+  const validatedReqs = new Map();
+  for (const call of reqCalls) {
+    const isWithCtx = call.match[1] === "NewRequestWithContext";
+    const urlArgIdx = isWithCtx ? 2 : 1;
+    const urlArg = (call.args[urlArgIdx] ?? "").trim();
+    const urlMeta = validatedUrls.get(urlArg);
+    if (!urlMeta || call.idx <= urlMeta.guardClose) {
+      fail(
+        file.relPath,
+        `dispatchMeshPeerAttempts() ${call.callText}() must pass only a validated peerTargetEndpointURL() variable after its error guard (got ${urlArg || "missing"}) (#3315/#3387).`,
+      );
+      continue;
+    }
+    const lineStart = code.lastIndexOf("\n", call.idx - 1) + 1;
+    const lhs = code.slice(lineStart, call.idx);
+    const lhsMatch =
+      /(?<![.\w])([A-Za-z_]\w*)\s*,\s*([A-Za-z_]\w*)\s*(?::=|=(?!=))\s*$/.exec(
+        lhs,
+      );
+    if (!lhsMatch || lhsMatch[1] === "_" || lhsMatch[2] === "_") {
+      fail(
+        file.relPath,
+        `dispatchMeshPeerAttempts() must assign and check both (req, err) from ${call.callText}() (#3315/#3387).`,
+      );
+      continue;
+    }
+    const reqVar = lhsMatch[1];
+    const reqErrVar = lhsMatch[2];
+    if (
+      countGoWrites(code, reqVar) !== 1 ||
+      new RegExp(`&\\s*${escapeRegex(reqVar)}\\b`).test(code) ||
+      new RegExp(
+        `\\b${escapeRegex(reqVar)}\\.(?:URL|Host)\\b[^\\n=]*=(?!=)`,
+      ).test(code)
+    ) {
+      fail(
+        file.relPath,
+        `dispatchMeshPeerAttempts() must not reassign ${reqVar} or mutate ${reqVar}.URL/.Host after ${call.callText}() (#3315/#3387).`,
+      );
+      continue;
+    }
+    const reqGuard = findBalancedBlockAfter(
+      code,
+      new RegExp(`\\bif\\s+${escapeRegex(reqErrVar)}\\s*!=\\s*nil\\s*\\{`, "g"),
+      call.closeParen,
+      code.length,
+    );
+    if (!reqGuard || !/\b(?:continue|return)\b/.test(reqGuard.body)) {
+      fail(
+        file.relPath,
+        `dispatchMeshPeerAttempts() must abort/skip attempt on ${reqErrVar} != nil after ${call.callText}() (#3315/#3387).`,
+      );
+      continue;
+    }
+    validatedReqs.set(reqVar, {
+      reqIdx: call.idx,
+      guardClose: reqGuard.close,
+    });
+  }
+
+  const doCalls = findLiveGoCallsWithArgs(
+    code,
+    /(?<![A-Za-z0-9_.])([A-Za-z_]\w*)\.Do\s*\(/g,
+  );
+  if (doCalls.length === 0) {
+    fail(
+      file.relPath,
+      "dispatchMeshPeerAttempts() missing client.Do() call (#3315/#3387).",
+    );
+    return;
+  }
+  for (const doCall of doCalls) {
+    if (doCall.match[1] !== clientVar) {
+      fail(
+        file.relPath,
+        `dispatchMeshPeerAttempts() must dispatch only via ${clientVar}.Do(), not ${doCall.match[1]}.Do() (#3315/#3387).`,
+      );
+    }
+    const reqArg = (doCall.args[0] ?? "").trim();
+    const reqMeta = validatedReqs.get(reqArg);
+    if (
+      doCall.args.length !== 1 ||
+      !reqMeta ||
+      doCall.idx <= reqMeta.guardClose
+    ) {
+      fail(
+        file.relPath,
+        `dispatchMeshPeerAttempts() ${doCall.callText}() must pass only a peerTargetEndpointURL-validated request after its error guard (got ${reqArg || "missing"}) (#3315/#3387).`,
+      );
+    }
   }
 }
 
