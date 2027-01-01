@@ -181,8 +181,9 @@ func (m *Manager) discover(ctx context.Context, baseEnv map[string]string, mode 
 			previous = m.active
 		}
 		checks := m.readChecks()
+		policy := m.readStoreVerifyPolicy()
 		m.writeMu.Unlock()
-		specs, scanErr := scanLocalManifests(m.pluginsDir, "", previous, checks)
+		specs, scanErr := scanLocalManifests(m.pluginsDir, "", previous, checks, policy)
 		m.writeMu.Lock()
 		m.recordChecks(checks, specs...)
 		if start != m.mutationSeq {

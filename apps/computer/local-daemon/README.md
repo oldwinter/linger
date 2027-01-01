@@ -116,17 +116,22 @@ or stopping the daemon cancels the install. A repeated request joins it. Flat
 manifests have no package folder and show their `install_hint` instead.
 
 The full package hash binds consent to the manifest, Skills, binaries,
-lockfiles, dependency contents and npm links. An install reads every byte. Later
-checks still read the package's own files and npm launchers, but compare only the
-name, size and modification time of each dependency with the last full read.
-Reading tens of thousands of dependencies can take minutes on Windows. Any
-difference reads the full package again. An edit that restores both the size and
-the modification time of a dependency stays unnoticed. Startup, explicit
-discovery, owner actions and new processes all check this way. The owner-only
-`<StateDirectory>/plugin-checks.json` keeps the last result across restarts.
-Losing it costs one full read. The one-minute monitor checks only package files
-and npm launchers, and dependencies every 15 minutes. Deep dependency edits may
-take that long to surface.
+lockfiles, dependency contents and npm links. An install reads every byte and,
+for official marketplace packages, binds the installed `runtime/` fingerprint in
+`<StateDirectory>/local-plugins.json`. Routine non-security discovery of
+un-granted, non-official packages still reads the package's own files and npm
+launchers while comparing the name, size and modification time of each
+dependency against `<StateDirectory>/plugin-checks.json` so tens of thousands of
+unchanged dependencies are not re-read unnecessarily on Windows; losing
+`plugin-checks.json` costs one full read. Security-critical boundaries—owner
+configuration, consent carry-forward on explicit discovery and restart, official
+marketplace exception verification, process launches and restarts, and browser
+sign-in—always hash the actual dependency bytes rather than relying on cached
+file metadata, so any byte edit (even with unchanged size and modification time)
+changes the fingerprint, revokes prior consent and revokes any official
+marketplace exception. The one-minute monitor checks package files and npm
+launchers between full 15-minute dependency checks, while every new process
+launch still rehashes the full package.
 Dependency caches are included in the reviewed bytes.
 Bundled commands cannot resolve into these caches. Keep mutable application
 data outside the package. Owner actions notify the monitor without scanning

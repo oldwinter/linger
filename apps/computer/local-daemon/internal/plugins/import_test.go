@@ -165,19 +165,26 @@ func TestMonitorRechecksAllDependencyContentOnLaunch(t *testing.T) {
 }
 
 // Installed programs hold tens of thousands of files, which Windows can take
-// minutes to read. Different bytes under the same size and time show whether a
-// check read them again.
+// minutes to read. Non-security discovery of un-granted, non-official packages
+// reuses a cached dependency stamp, while consent carry-forward, owner
+// configuration, official marketplace verification, restarts, process launch,
+// and browser sign-in always verify actual dependency bytes even when file
+// size and modification time are preserved.
 func TestUnchangedDependenciesAreReadOnce(t *testing.T) {
 	opts := Options{StateDirectory: t.TempDir(), PluginsDirectory: t.TempDir()}
 	root := filepath.Join(opts.PluginsDirectory, "notes")
 	entry := filepath.Join(root, dependencies, "demo", "entry.js")
 	settled := time.Now().Add(-time.Hour)
-	write := func(contents string, modified time.Time) {
+	writeAt := func(path, contents string, modified time.Time) {
 		t.Helper()
-		writePublicationFile(t, entry, contents)
-		if err := os.Chtimes(entry, modified, modified); err != nil {
+		writePublicationFile(t, path, contents)
+		if err := os.Chtimes(path, modified, modified); err != nil {
 			t.Fatal(err)
 		}
+	}
+	write := func(contents string, modified time.Time) {
+		t.Helper()
+		writeAt(entry, contents, modified)
 	}
 	writePublicationFile(t, filepath.Join(root, "manifest.json"), `{"id":"notes","name":"Notes","allowed_env":[{"key":"TOKEN","label":"Key","secret":true}]}`)
 	writePublicationFile(t, filepath.Join(root, "skills", "notes", "SKILL.md"), "---\nname: notes\ndescription: Test notes\n---\nTest.")
@@ -203,28 +210,73 @@ func TestUnchangedDependenciesAreReadOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// Non-security discovery of an un-granted, non-official package reuses the
+	// cached stamp without re-reading unchanged dependencies.
 	write("other", settled)
 	if got := m.Discover(t.Context(), nil).Plugins[0].Fingerprint; got != fp {
-		t.Fatal("discovery after an install read every dependency again")
+		t.Fatal("non-security discovery after an install read every dependency again")
 	}
+	coldUnconfigured := NewManager(opts)
+	defer coldUnconfigured.Close()
+	coldUnconfigured.StartupSnapshot(t.Context())
+	if got := coldUnconfigured.active["notes"].spec.fingerprint; got != fp {
+		t.Fatal("non-security startup discovery read every dependency again")
+	}
+
+	// Security-critical owner Configure MUST hash actual bytes and reject
+	// tampered dependencies even when size and mtime match.
 	save := ConfigureInput{PluginID: "notes", Fingerprint: fp, Enabled: new(true), EnvEntries: []wire.PluginEnvEntry{{Key: "TOKEN", Value: "test"}}}
+	if _, err := m.Configure(t.Context(), save); err == nil {
+		t.Fatal("Configure accepted tampered dependency bytes with unchanged size and mtime")
+	}
+
+	// Restore genuine bytes, grant consent, and verify unchanged bytes carry
+	// forward cleanly across launch checks and daemon restarts.
+	write("first", settled)
 	if diag, err := m.Configure(t.Context(), save); err != nil || !diag.Enabled {
-		t.Fatalf("saving a key read every dependency again: %v", err)
+		t.Fatalf("saving a key on unchanged dependencies failed: %v", err)
 	}
 	if !m.active["notes"].spec.matchesFingerprint() {
-		t.Fatal("starting a process read every dependency again")
+		t.Fatal("unchanged dependencies failed launch verification")
 	}
 	restarted := NewManager(opts)
 	defer restarted.Close()
 	restarted.StartupSnapshot(t.Context())
-	if spec := restarted.active["notes"].spec; spec.fingerprint != fp || !spec.matchesFingerprint() {
-		t.Fatal("a restart read every dependency again")
+	if spec := restarted.active["notes"].spec; spec.fingerprint != fp || !restarted.active["notes"].diagnostic.Enabled || !spec.matchesFingerprint() {
+		t.Fatal("unchanged granted package failed restart verification")
 	}
 
-	// A save can read the package and then fail. A monitor sweep that overlaps or
-	// follows it must keep that result, or a retry would read everything again.
+	// Tamper dependency bytes while keeping identical size and mtime: launch
+	// check, explicit discovery, restart, and Configure must all catch it and
+	// revoke prior consent.
+	write("other", settled)
+	if m.active["notes"].spec.matchesFingerprint() {
+		t.Fatal("launch verification missed tampered dependency with same size and mtime")
+	}
+	if restarted.active["notes"].spec.matchesFingerprint() {
+		t.Fatal("restarted launch verification missed tampered dependency with same size and mtime")
+	}
+	tamperedRestart := NewManager(opts)
+	defer tamperedRestart.Close()
+	tamperedRestart.StartupSnapshot(t.Context())
+	if spec := tamperedRestart.active["notes"].spec; spec.fingerprint == fp || tamperedRestart.active["notes"].diagnostic.Enabled {
+		t.Fatal("restart carried forward consent for tampered dependency with same size and mtime")
+	}
+	if got := m.Discover(t.Context(), nil).Plugins[0]; got.Fingerprint == fp || got.Enabled {
+		t.Fatalf("discovery carried forward consent for tampered dependency: %+v", got)
+	}
+	if _, err := m.Configure(t.Context(), save); err == nil {
+		t.Fatal("Configure carried forward consent for tampered dependency with same size and mtime")
+	}
+
+	// Restore genuine bytes to verify overlapping monitor sweep race handling
+	// and resilience when plugin-checks.json is lost or damaged.
+	write("first", settled)
+	if got := m.Discover(t.Context(), nil).Plugins[0]; got.Fingerprint != fp || !got.Enabled {
+		t.Fatalf("restored unchanged package did not regain grant: %+v", got)
+	}
 	seen := m.readChecks()
-	overlapping, err := scanLocalManifests(m.pluginsDir, "", nil, nil)
+	overlapping, err := scanLocalManifests(m.pluginsDir, "", nil, nil, storeVerifyPolicy{forceFull: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -236,8 +288,7 @@ func TestUnchangedDependenciesAreReadOnce(t *testing.T) {
 	m.recordChecks(seen, overlapping...)
 	m.lastScan = time.Time{}
 	m.MonitorSnapshot(t.Context())
-	write("other", touched)
-	if !m.active["notes"].spec.matchesFingerprint() || m.readChecks()["notes"].Stamp != m.active["notes"].spec.stamp {
+	if m.readChecks()["notes"].Stamp != m.active["notes"].spec.stamp {
 		t.Fatal("a monitor sweep discarded a newer check")
 	}
 
@@ -262,6 +313,113 @@ func TestUnchangedDependenciesAreReadOnce(t *testing.T) {
 		if got := m.Discover(t.Context(), nil).Plugins[0]; got.Fingerprint != fp || !got.Enabled {
 			t.Fatalf("lost the grant of an unchanged package: %+v", got)
 		}
+	}
+
+	// Official marketplace package with installed runtime dependencies and
+	// AllowUnverified off: same-size, same-mtime dependency tampering must
+	// invalidate launch checks, revoke consent, revoke the official exception,
+	// and block execution and browser sign-in.
+	officialOpts := Options{StateDirectory: t.TempDir(), PluginsDirectory: t.TempDir()}
+	officialRoot := filepath.Join(officialOpts.PluginsDirectory, "official")
+	officialEntry := filepath.Join(officialRoot, dependencies, "demo", "entry.js")
+	writePublicationFile(t, filepath.Join(officialRoot, "manifest.json"), `{"id":"official","name":"Official","channels":[{"id":"chat","name":"Chat","command":"chat","transport":"stdio"}],"skills":[]}`)
+	writePublicationFile(t, filepath.Join(officialRoot, "skills", "notes", "SKILL.md"), "---\nname: notes\ndescription: Official notes\n---\nTest.")
+	writePublicationFile(t, filepath.Join(officialRoot, "skills", "notes", "scripts", "run.sh"), "fixture")
+	writePublicationFile(t, filepath.Join(officialRoot, "bin", "chat"), "fixture")
+	if err := os.Chmod(filepath.Join(officialRoot, "bin", "chat"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	writeReceipt(t, officialRoot, officialMarketplace)
+	om := NewManager(officialOpts)
+	defer om.Close()
+	om.Discover(t.Context(), nil)
+	officialReviewed, err := hashTree(officialRoot, installationContents)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeAt(officialEntry, "first", settled)
+	officialSpec := om.active["official"].spec
+	state, err := om.loadGrants()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := om.acceptRuntime(state, officialSpec, officialReviewed); err != nil {
+		t.Fatal(err)
+	}
+	officialDiag := om.Discover(t.Context(), nil).Plugins[0]
+	if officialDiag.AllowUnverified == nil || !*officialDiag.AllowUnverified {
+		t.Fatalf("official package lost exception after genuine runtime install: %+v", officialDiag)
+	}
+	officialFP := officialDiag.Fingerprint
+	if diag, err := om.Configure(t.Context(), ConfigureInput{PluginID: "official", Fingerprint: officialFP, Enabled: new(true)}); err != nil || !diag.Enabled || diag.Status != "ready" || diag.AllowUnverified == nil {
+		t.Fatalf("official package failed to enable with switch off: %+v err=%v", diag, err)
+	}
+	grant := om.active["official"].localGrant
+	if grant == 0 || !om.canLaunch("official", grant) {
+		t.Fatal("unchanged official package could not launch")
+	}
+
+	// Tamper runtime dependency keeping exact 5-byte size and settled mtime.
+	writeAt(officialEntry, "other", settled)
+	if om.canLaunch("official", grant) {
+		t.Fatal("canLaunch allowed tampered official dependency with same size and mtime")
+	}
+	officialRestart := NewManager(officialOpts)
+	defer officialRestart.Close()
+	officialRestart.StartupSnapshot(t.Context())
+	if got := officialRestart.active["official"]; got.spec.fingerprint == officialFP || got.diagnostic.Enabled || got.spec.official || got.localGrant != 0 {
+		t.Fatalf("restart kept approval or official exception for tampered dependency: %+v", got)
+	}
+	tamperedDiag := om.Discover(t.Context(), nil).Plugins[0]
+	if tamperedDiag.Fingerprint == officialFP || tamperedDiag.Enabled || tamperedDiag.AllowUnverified != nil {
+		t.Fatalf("discovery kept approval or official exception for tampered dependency: %+v", tamperedDiag)
+	}
+	// Re-enabling the tampered package while AllowUnverified is off must stay blocked.
+	if diag, err := om.Configure(t.Context(), ConfigureInput{PluginID: "official", Fingerprint: tamperedDiag.Fingerprint, Enabled: new(true)}); err != nil || diag.Status != "error" || diag.AllowUnverified != nil || om.active["official"].localGrant != 0 {
+		t.Fatalf("tampered official package retained execution with switch off: %+v err=%v", diag, err)
+	}
+
+	// Browser sign-in for an official runtime package must also reject
+	// same-size, same-mtime tampered dependencies with AllowUnverified off.
+	loginOpts := Options{StateDirectory: t.TempDir(), PluginsDirectory: t.TempDir()}
+	loginRoot := filepath.Join(loginOpts.PluginsDirectory, "official-login")
+	loginEntry := filepath.Join(loginRoot, dependencies, "demo", "entry.js")
+	writePublicationFile(t, filepath.Join(loginRoot, "manifest.json"), `{"id":"official-login","name":"Official Login","command":"demo","login_args":["login"]}`)
+	writePublicationFile(t, filepath.Join(loginRoot, "bin", "demo"), "fixture")
+	if err := os.Chmod(filepath.Join(loginRoot, "bin", "demo"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	writeReceipt(t, loginRoot, officialMarketplace)
+	lm := NewManager(loginOpts)
+	defer lm.Close()
+	lm.Discover(t.Context(), nil)
+	loginReviewed, err := hashTree(loginRoot, installationContents)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeAt(loginEntry, "first", settled)
+	loginSpec := lm.active["official-login"].spec
+	loginState, err := lm.loadGrants()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := lm.acceptRuntime(loginState, loginSpec, loginReviewed); err != nil {
+		t.Fatal(err)
+	}
+	loginDiag := lm.Discover(t.Context(), nil).Plugins[0]
+	if loginDiag.AllowUnverified == nil || !*loginDiag.AllowUnverified {
+		t.Fatalf("official login package lost exception after genuine runtime install: %+v", loginDiag)
+	}
+	writeAt(loginEntry, "other", settled)
+	if _, err := lm.Configure(t.Context(), ConfigureInput{PluginID: "official-login", Fingerprint: loginDiag.Fingerprint, Enabled: new(true), SignIn: new(true)}); err == nil {
+		t.Fatal("SignIn accepted stale fingerprint after same-size, same-mtime tamper")
+	}
+	tamperedLogin := lm.Discover(t.Context(), nil).Plugins[0]
+	if tamperedLogin.AllowUnverified != nil {
+		t.Fatalf("tampered official login package retained official exception: %+v", tamperedLogin)
+	}
+	if _, err := lm.Configure(t.Context(), ConfigureInput{PluginID: "official-login", Fingerprint: tamperedLogin.Fingerprint, Enabled: new(true), SignIn: new(true)}); err == nil || !strings.Contains(err.Error(), localExecutionDisabled) {
+		t.Fatalf("tampered official login package allowed browser sign-in with switch off: err=%v", err)
 	}
 }
 

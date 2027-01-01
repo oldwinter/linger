@@ -29,7 +29,7 @@ import (
 
 func boolPtrForTest(v bool) *bool { return &v }
 func loadLocalManifests(dir, targetID string) []Spec {
-	specs, _ := scanLocalManifests(dir, targetID, nil, nil)
+	specs, _ := scanLocalManifests(dir, targetID, nil, nil, storeVerifyPolicy{forceFull: true})
 	return specs
 }
 func consent(t *testing.T, m *Manager, id string) string {
@@ -2119,7 +2119,7 @@ func TestPackageRejectsUntrackedLinkTargets(t *testing.T) {
 			}
 			t.Fatal(err)
 		}
-		if err := (&Spec{sourcePath: pkg}).verifyPackage(Spec{}, packageCheck{}); err == nil {
+		if err := (&Spec{sourcePath: pkg}).verifyPackage(Spec{}, packageCheck{}, false); err == nil {
 			t.Errorf("accepted link to %q", target)
 		}
 		if err := os.Remove(link); err != nil {

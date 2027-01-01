@@ -951,4 +951,193 @@ describe("PluginSetupDialog", () => {
     await waitFor(() => expect(onClose).toHaveBeenCalledOnce());
     expect(onSave).toHaveBeenCalledTimes(2);
   });
+
+  it("blocks browser sign-in for a locally blocked composite plugin while keeping non-executing config editable", async () => {
+    const composite: TeamHubLocalComputerPlugin = {
+      ...dshHarness,
+      capabilities: ["runtime", "skill"],
+      source: "local",
+      enabled: false,
+      installed: true,
+      status: "disabled",
+      fingerprint: "reviewed",
+      sign_in: "available",
+    };
+    const onSave = vi.fn().mockResolvedValue({
+      plugin: { ...composite, enabled: true, status: "ready" },
+    });
+    const onClose = vi.fn();
+    render(
+      <PluginSetupDialog
+        computer={{
+          ...sampleComputer([composite]),
+          allow_unverified_plugins: false,
+        }}
+        plugin={composite}
+        onSave={onSave}
+        onClose={onClose}
+      />,
+    );
+
+    const signInButton = screen.getByRole("button", {
+      name: "Sign in with browser",
+    });
+    expect(signInButton).toBeDisabled();
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      /Allow unverified local plugins/,
+    );
+    fireEvent.click(signInButton);
+    expect(onSave).not.toHaveBeenCalled();
+
+    // Static Skill / non-executing configuration stays editable and saveable.
+    fireEvent.change(screen.getByLabelText("DeepSeek API key"), {
+      target: { value: "typed-key" },
+    });
+    const saveButton = screen.getByRole("button", { name: "Save & enable" });
+    expect(saveButton).toBeEnabled();
+    fireEvent.click(saveButton);
+    await waitFor(() => expect(onClose).toHaveBeenCalledOnce());
+    expect(onSave).toHaveBeenCalledExactlyOnceWith({
+      enabled: true,
+      env: { DEEPSEEK_API_KEY: "typed-key" },
+      fingerprint: "reviewed",
+    });
+  });
+
+  it.each([
+    [
+      "official marketplace exception",
+      { allow_unverified_plugins: false },
+      { allow_unverified: true },
+    ],
+    ["unverified execution enabled", { allow_unverified_plugins: true }, {}],
+  ])(
+    "allows browser sign-in for a composite plugin when %s",
+    async (_label, computerOverride, pluginOverride) => {
+      const composite: TeamHubLocalComputerPlugin = {
+        ...dshHarness,
+        capabilities: ["runtime", "skill"],
+        source: "local",
+        enabled: false,
+        installed: true,
+        status: "disabled",
+        fingerprint: "reviewed",
+        sign_in: "available",
+        ...pluginOverride,
+      };
+      const onSave = vi.fn().mockResolvedValue({ plugin: composite });
+      render(
+        <PluginSetupDialog
+          computer={{ ...sampleComputer([composite]), ...computerOverride }}
+          plugin={composite}
+          onSave={onSave}
+          onClose={vi.fn()}
+        />,
+      );
+
+      expect(screen.queryByRole("alert")).toBeNull();
+      const signInButton = screen.getByRole("button", {
+        name: "Sign in with browser",
+      });
+      expect(signInButton).toBeEnabled();
+      fireEvent.click(signInButton);
+      await waitFor(() =>
+        expect(onSave).toHaveBeenCalledExactlyOnceWith({
+          enabled: true,
+          fingerprint: "reviewed",
+          sign_in: true,
+        }),
+      );
+    },
+  );
+
+  it("keeps cancelling an active browser sign-in available when local execution is off", async () => {
+    const composite: TeamHubLocalComputerPlugin = {
+      ...dshHarness,
+      capabilities: ["runtime", "skill"],
+      source: "local",
+      enabled: false,
+      installed: true,
+      status: "disabled",
+      fingerprint: "reviewed",
+      sign_in: "pending",
+    };
+    const onSave = vi.fn().mockResolvedValue({
+      plugin: { ...composite, sign_in: "available" },
+    });
+    render(
+      <PluginSetupDialog
+        computer={{
+          ...sampleComputer([composite]),
+          allow_unverified_plugins: false,
+        }}
+        plugin={composite}
+        onSave={onSave}
+        onClose={vi.fn()}
+      />,
+    );
+
+    const cancelButton = screen.getByRole("button", { name: "Cancel sign-in" });
+    expect(cancelButton).toBeEnabled();
+    fireEvent.click(cancelButton);
+    await waitFor(() =>
+      expect(onSave).toHaveBeenCalledExactlyOnceWith({
+        fingerprint: "reviewed",
+        sign_in: false,
+      }),
+    );
+  });
+
+  it("replaces a stale LOCAL_PLUGIN_INVALID_CONFIG sign-in refusal with the execution policy alert once refreshed", async () => {
+    const composite: TeamHubLocalComputerPlugin = {
+      ...dshHarness,
+      capabilities: ["runtime", "skill"],
+      source: "local",
+      enabled: false,
+      installed: true,
+      status: "disabled",
+      fingerprint: "reviewed",
+      sign_in: "available",
+    };
+    const onSave = vi.fn().mockRejectedValue(
+      new TeamHubError({
+        code: "LOCAL_PLUGIN_INVALID_CONFIG",
+        message: "Local execution is disabled on this Computer.",
+        status: 400,
+      }),
+    );
+    const view = render(
+      <PluginSetupDialog
+        computer={{
+          ...sampleComputer([composite]),
+          allow_unverified_plugins: true,
+        }}
+        plugin={composite}
+        onSave={onSave}
+        onClose={vi.fn()}
+      />,
+    );
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Sign in with browser" }),
+    );
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "The computer rejected this configuration.",
+    );
+
+    view.rerender(
+      <PluginSetupDialog
+        computer={{
+          ...sampleComputer([composite]),
+          allow_unverified_plugins: false,
+        }}
+        plugin={composite}
+        onSave={onSave}
+        onClose={vi.fn()}
+      />,
+    );
+    const alerts = screen.getAllByRole("alert");
+    expect(alerts).toHaveLength(1);
+    expect(alerts[0]).toHaveTextContent(/Allow unverified local plugins/);
+  });
 });

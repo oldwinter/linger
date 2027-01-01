@@ -88,11 +88,12 @@ type storedState struct {
 }
 
 type storedPluginEntry struct {
-	locked       []byte
-	OAuth        map[string]oauthGrant  `json:"oauth,omitempty"`
-	AccessIssues map[string]accessIssue `json:"access_issues,omitempty"`
-	Fingerprint  string                 `json:"fingerprint,omitempty"`
-	Enabled      *bool                  `json:"enabled,omitempty"`
+	locked                     []byte
+	OAuth                      map[string]oauthGrant  `json:"oauth,omitempty"`
+	AccessIssues               map[string]accessIssue `json:"access_issues,omitempty"`
+	Fingerprint                string                 `json:"fingerprint,omitempty"`
+	OfficialRuntimeFingerprint string                 `json:"official_runtime_fingerprint,omitempty"`
+	Enabled                    *bool                  `json:"enabled,omitempty"`
 	// SignedIn records a completed browser sign-in. The CLI keeps the account.
 	SignedIn bool              `json:"signed_in,omitempty"`
 	Env      map[string]string `json:"env,omitempty"`
@@ -105,7 +106,11 @@ func (entry storedPluginEntry) enabled() bool {
 // A different package version cannot inherit credentials or consent.
 func (entry storedPluginEntry) forSpec(spec Spec) storedPluginEntry {
 	if entry.Fingerprint != spec.fingerprint {
-		return storedPluginEntry{Fingerprint: spec.fingerprint}
+		next := storedPluginEntry{Fingerprint: spec.fingerprint}
+		if entry.OfficialRuntimeFingerprint != "" && entry.OfficialRuntimeFingerprint == spec.fingerprint {
+			next.OfficialRuntimeFingerprint = entry.OfficialRuntimeFingerprint
+		}
+		return next
 	}
 	return entry
 }
@@ -313,7 +318,9 @@ func (m *Manager) readStore() (storedState, error) {
 
 func (m *Manager) lookupSpecForConfigure(pluginID string) (*Spec, error) {
 	checks := m.readChecks()
-	specs, err := scanLocalManifests(m.pluginsDir, pluginID, nil, checks)
+	policy := m.readStoreVerifyPolicy()
+	policy.forceFull = true
+	specs, err := scanLocalManifests(m.pluginsDir, pluginID, nil, checks, policy)
 	if err != nil {
 		return nil, &PluginError{Code: CodeProbeFailed, Message: "Cannot read the plugins folder on this Computer. Check its permissions and retry.", Retryable: true}
 	}

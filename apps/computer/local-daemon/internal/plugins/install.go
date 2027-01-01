@@ -203,14 +203,30 @@ func (m *Manager) adoptRuntime(spec Spec, stage string) error {
 // stored grant to these contents. The rest must still be what the owner reviewed.
 func (m *Manager) acceptRuntime(state storedState, spec Spec, reviewed string) error {
 	installed := Spec{ID: spec.ID, sourcePath: spec.sourcePath}
-	if err := installed.verifyPackage(Spec{}, packageCheck{}); err != nil {
+	if err := installed.verifyPackage(Spec{}, packageCheck{}, false); err != nil {
 		return errors.New(unverifiablePackageMessage)
 	}
 	if current, err := hashTree(spec.sourcePath, installationContents); err != nil || current != reviewed {
 		return errors.New(changedPackageMessage)
 	}
-	if entry := state.Plugins[spec.ID]; entry.Fingerprint == spec.fingerprint {
+	official := officialPackage(spec.sourcePath)
+	entry, hasEntry := state.Plugins[spec.ID]
+	storeUpdated := false
+	if spec.fingerprint != "" && entry.Fingerprint == spec.fingerprint {
 		entry.Fingerprint = installed.fingerprint
+		storeUpdated = true
+	}
+	if official {
+		entry.OfficialRuntimeFingerprint = installed.fingerprint
+		storeUpdated = true
+	} else if hasEntry && entry.OfficialRuntimeFingerprint != "" {
+		entry.OfficialRuntimeFingerprint = ""
+		storeUpdated = true
+	}
+	if storeUpdated {
+		if state.Plugins == nil {
+			state.Plugins = map[string]storedPluginEntry{}
+		}
 		state.Plugins[spec.ID] = entry
 		if err := m.writeStore(state); err != nil {
 			return err

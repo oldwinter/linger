@@ -303,7 +303,10 @@ export function PluginSetupDialog({
   const [busy, setBusy] = useState<"save" | "setup" | null>(null);
   const saving = busy !== null;
   const savingRef = useRef(false);
-  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [errorState, setErrorState] = useState<{
+    message: string;
+    code?: string;
+  } | null>(null);
 
   useEffect(() => {
     savingRef.current = false;
@@ -338,9 +341,18 @@ export function PluginSetupDialog({
     isStandaloneRuntime(normalizedPlugin);
   // Some parts of a package can work before its programs are installed.
   const configurable = !install || usableWithoutInstall(normalizedPlugin);
+  const executionBlocked = localExecutionBlocked(computer, normalizedPlugin);
   const blocked = runtimeBlockedByPolicy(computer, normalizedPlugin);
-  const installBlocked =
-    Boolean(install) && localExecutionBlocked(computer, normalizedPlugin);
+  const installBlocked = Boolean(install) && executionBlocked;
+  const signInBlocked = Boolean(browserSignIn) && executionBlocked;
+  const errorMessage =
+    errorState &&
+    !(
+      errorState.code === "LOCAL_PLUGIN_INVALID_CONFIG" &&
+      (signInBlocked || installBlocked)
+    )
+      ? errorState.message
+      : null;
   // The owner consents to the contents this dialog opened with.
   const [reviewed, setReviewed] = useState(plugin.fingerprint);
   const [wasInstalling, setWasInstalling] = useState(installing);
@@ -356,7 +368,7 @@ export function PluginSetupDialog({
     if (savingRef.current || saving || locked || (blocked && request.enabled))
       return;
     savingRef.current = true;
-    setErrorMessage(null);
+    setErrorState(null);
     // A CLI may already be signed in locally. Let its probe decide first.
     const missing = allowedEnv.find(
       (spec) =>
@@ -379,12 +391,15 @@ export function PluginSetupDialog({
         isStandaloneRuntime(normalizedPlugin) &&
         view?.plugin?.status === "authentication_required"
       ) {
-        setErrorMessage(authError);
+        setErrorState({ message: authError });
         return;
       }
       onClose();
     } catch (error) {
-      setErrorMessage(localPluginErrorText(error, t, authError));
+      setErrorState({
+        message: localPluginErrorText(error, t, authError),
+        ...(error instanceof TeamHubError ? { code: error.code } : {}),
+      });
     } finally {
       savingRef.current = false;
       setBusy(null);
@@ -393,9 +408,16 @@ export function PluginSetupDialog({
 
   // The Computer continues in the background and reports its progress.
   async function runSetup(request: TeamHubPluginConfigureRequest) {
-    if (savingRef.current || saving || locked) return;
+    if (
+      savingRef.current ||
+      saving ||
+      locked ||
+      (executionBlocked &&
+        (request.install === true || request.sign_in === true))
+    )
+      return;
     savingRef.current = true;
-    setErrorMessage(null);
+    setErrorState(null);
     setBusy("setup");
     try {
       await onSave({
@@ -403,9 +425,14 @@ export function PluginSetupDialog({
         ...(reviewed ? { fingerprint: reviewed } : {}),
       });
     } catch (error) {
-      setErrorMessage(
-        localPluginErrorText(error, t, t(computersMessages.acpErrorAuthFailed)),
-      );
+      setErrorState({
+        message: localPluginErrorText(
+          error,
+          t,
+          t(computersMessages.acpErrorAuthFailed),
+        ),
+        ...(error instanceof TeamHubError ? { code: error.code } : {}),
+      });
     } finally {
       savingRef.current = false;
       setBusy(null);
@@ -413,6 +440,7 @@ export function PluginSetupDialog({
   }
 
   function signIn() {
+    if (signInBlocked) return;
     // The account replaces the key, so only the other settings go along.
     const settings = Object.fromEntries(
       allowedEnv.flatMap(({ key, secret }) =>
@@ -473,7 +501,7 @@ export function PluginSetupDialog({
         }
         onChange={(event) => {
           const value = event.target.value;
-          setErrorMessage(null);
+          setErrorState(null);
           setDrafts((current) => ({ ...current, [spec.key]: value }));
           if (!value && isVisible)
             setVisibleKeys((current) => ({ ...current, [spec.key]: false }));
@@ -750,7 +778,7 @@ export function PluginSetupDialog({
             <div className="space-y-2 rounded-xl bg-muted p-4">
               <div className="flex flex-wrap items-center gap-3">
                 <Button
-                  disabled={saving || locked || blocked}
+                  disabled={saving || locked || signInBlocked}
                   loading={signingIn || busy === "setup"}
                   onClick={signIn}
                   tone={
@@ -773,6 +801,11 @@ export function PluginSetupDialog({
                 ) : null}
                 {planLink}
               </div>
+              {signInBlocked ? (
+                <p className="text-xs text-app-danger" role="alert">
+                  {t(computersMessages.acpExecutionBlocked)}
+                </p>
+              ) : null}
               <p
                 className={cn(
                   "text-xs",
@@ -807,7 +840,9 @@ export function PluginSetupDialog({
             </div>
           ) : null}
 
-          {replaced || (blocked && !install) || errorMessage ? (
+          {replaced ||
+          (blocked && !install && !browserSignIn) ||
+          errorMessage ? (
             <p
               className="rounded-xl border border-[var(--app-status-danger-border)] bg-[var(--app-status-danger-surface)] px-3.5 py-2.5 text-xs text-app-danger"
               role="alert"

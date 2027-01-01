@@ -140,10 +140,12 @@ func stampPackage(root, surface string) (string, error) {
 	return hex.EncodeToString(h.Sum(nil)), err
 }
 
-// The full fingerprint is the only grant identity. A package keeps it while its
-// stamp matches the last full read. A monitor sweep may also reuse a recent
-// verification while the package surface still matches.
-func (spec *Spec) verifyPackage(previous Spec, last packageCheck) error {
+// The full fingerprint is the only grant identity. Non-security discovery for
+// un-granted, non-official packages may reuse a cached dependency stamp when
+// allowCachedCheck is true. Consent carry-forward, official marketplace
+// verification, owner configuration, and process launch always verify actual
+// dependency bytes.
+func (spec *Spec) verifyPackage(previous Spec, last packageCheck, allowCachedCheck bool) error {
 	root := spec.sourcePath
 	if info, err := os.Lstat(filepath.Join(root, dependencies)); err == nil && info.IsDir() {
 		digest, err := spec.hashTree(packageSurface)
@@ -154,7 +156,7 @@ func (spec *Spec) verifyPackage(previous Spec, last packageCheck) error {
 		if previous.sourcePath == root && previous.surfaceDigest == digest && time.Since(previous.verifiedAt) < dependencyCheckInterval {
 			spec.fingerprint, spec.stamp, spec.verifiedAt = previous.fingerprint, previous.stamp, previous.verifiedAt
 			// An owner action may have read these contents after that sweep.
-			if last.Fingerprint == previous.fingerprint {
+			if last.Stamp != "" && last.Fingerprint == previous.fingerprint {
 				spec.stamp = last.Stamp
 			}
 			return nil
@@ -163,7 +165,7 @@ func (spec *Spec) verifyPackage(previous Spec, last packageCheck) error {
 		if spec.stamp, err = stampPackage(root, digest); err != nil {
 			return err
 		}
-		if spec.stamp == last.Stamp {
+		if allowCachedCheck && last.Stamp != "" && spec.stamp == last.Stamp {
 			spec.fingerprint, spec.verifiedAt = last.Fingerprint, time.Now()
 			return nil
 		}
@@ -325,19 +327,13 @@ func (m *Manager) grantActive(id string, grant uint64) bool {
 	return grant != 0 && m.active[id].localGrant == grant
 }
 
+// matchesFingerprint always verifies actual package bytes so changed
+// dependencies cannot reuse a prior grant or launch even when size and mtime
+// are preserved.
 func (spec Spec) matchesFingerprint() bool {
 	if spec.verifiedAt.IsZero() {
 		data, err := privatefs.ReadFile(spec.sourcePath, maxManifestBytes)
 		return err == nil && fmt.Sprintf("%x", sha256.Sum256(data)) == spec.fingerprint
-	}
-	if spec.stamp != "" {
-		surface, err := hashTree(spec.sourcePath, packageSurface)
-		if err != nil {
-			return false
-		}
-		if stamp, err := stampPackage(spec.sourcePath, surface); err == nil && stamp == spec.stamp {
-			return true
-		}
 	}
 	digest, err := hashTree(spec.sourcePath, packageContents)
 	return err == nil && digest == spec.fingerprint
