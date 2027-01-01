@@ -467,12 +467,15 @@ const EMPTY_MESSAGE_MENTIONS: TeamHubActorRef[] = [];
 const EMPTY_ATTACHMENTS: TeamHubPresentedAttachment[] = [];
 const EMPTY_SEGMENTS: TeamHubMessageSegment[] = [];
 const EMPTY_CONTEXT_MESSAGES: TeamHubMessage[] = [];
+const EMPTY_COMMITTED_CONTEXT_MESSAGES: NonNullable<
+  TeamHubMessage["context_messages"]
+> = [];
 
 function compactItems<T>(
-  items: readonly T[] | undefined,
-  empty: readonly T[],
+  items: T[] | undefined,
+  empty: T[],
   keep: (item: T) => boolean = Boolean,
-): readonly T[] {
+): T[] {
   if (!Array.isArray(items)) return empty;
   return items.every(keep) ? items : items.filter(keep);
 }
@@ -546,7 +549,7 @@ function ConversationMessageRow({
   );
   const safeContextMessages = compactItems(
     message.context_messages,
-    EMPTY_CONTEXT_MESSAGES,
+    EMPTY_COMMITTED_CONTEXT_MESSAGES,
   );
   const isAgent = message.author.kind === "agent";
   const isOwn = message.author.id === currentActorId;
