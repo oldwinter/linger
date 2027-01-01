@@ -3346,6 +3346,27 @@ func TestReloadAndWaitLoadedRejectsDuringActiveOrDeferredEngineUpgrade(t *testin
 	})
 }
 
+func formatLocalModelSlotDiag(row *wire.LocalModel) string {
+	if row == nil {
+		return "<nil>"
+	}
+	concurrency := "<nil>"
+	if row.Concurrency != nil {
+		concurrency = fmt.Sprintf("%d", *row.Concurrency)
+	}
+	probing := "<nil>"
+	if row.ConcurrencyProbing != nil {
+		probing = fmt.Sprintf("%t", *row.ConcurrencyProbing)
+	}
+	engineUpdate := "<nil>"
+	if row.EngineUpdate != nil {
+		engineUpdate = fmt.Sprintf("{Available:%t Upgradeable:%t UpgradeState:%q}",
+			row.EngineUpdate.Available, row.EngineUpdate.Upgradeable, row.EngineUpdate.UpgradeState)
+	}
+	return fmt.Sprintf("{ID:%q State:%q Engine:%q EngineLabel:%q Concurrency:%s ConcurrencyProbing:%s EngineUpdate:%s}",
+		row.ID, row.State, row.Engine, row.EngineLabel, concurrency, probing, engineUpdate)
+}
+
 func TestPostUpgradeAndPostReloadPublishLiveServingSlotsBeforeLeaseRelease(t *testing.T) {
 	for _, mode := range []string{"forced_upgrade", "supervised_reload"} {
 		t.Run(mode, func(t *testing.T) {
@@ -3420,7 +3441,7 @@ func TestPostUpgradeAndPostReloadPublishLiveServingSlotsBeforeLeaseRelease(t *te
 				t.Fatal(err)
 			}
 			if row := modelState(initial, modelID); row == nil || row.Concurrency == nil || *row.Concurrency != 4 {
-				t.Fatalf("initial row concurrency = %+v, want 4", row)
+				t.Fatalf("initial row concurrency = %s, want 4", formatLocalModelSlotDiag(row))
 			}
 
 			reloadErrCh := make(chan error, 1)
@@ -3502,8 +3523,35 @@ func TestPostUpgradeAndPostReloadPublishLiveServingSlotsBeforeLeaseRelease(t *te
 				t.Fatalf("%s timed out waiting for post-transition lease", mode)
 			}
 
+			// forced_upgrade intentionally clears its swap lease barrier under l.mu
+			// right before publishSafely runs outside l.mu, so the spinning lease
+			// waiter can wake before Publish delivers the post-transition snapshot.
+			waitFor(t, mode+" post-transition snapshot published", func() bool {
+				row := modelState(record.last(), modelID)
+				return row != nil && row.State == "loaded" && row.EngineUpdate != nil && !row.EngineUpdate.Available
+			})
+
 			if row := modelState(record.last(), modelID); row == nil || row.Concurrency == nil || *row.Concurrency != 1 {
-				t.Fatalf("%s published snapshot row = %+v, want Concurrency=1", mode, row)
+				t.Fatalf("%s published snapshot row = %s, want Concurrency=1", mode, formatLocalModelSlotDiag(row))
+			}
+
+			record.mu.Lock()
+			publishedSnapshots := append([]wire.LocalModelsSnapshot(nil), record.snapshots...)
+			record.mu.Unlock()
+			postTransitionCount := 0
+			for idx, snap := range publishedSnapshots {
+				row := modelState(snap, modelID)
+				if row == nil || row.State != "loaded" || row.EngineUpdate == nil || row.EngineUpdate.Available {
+					continue
+				}
+				postTransitionCount++
+				if row.Concurrency == nil || *row.Concurrency != 1 {
+					t.Fatalf("%s published post-transition snapshot[%d] row = %s, want Concurrency=1 (must never publish stale 4)",
+						mode, idx, formatLocalModelSlotDiag(row))
+				}
+			}
+			if postTransitionCount == 0 {
+				t.Fatalf("%s recorded no post-transition published snapshot", mode)
 			}
 		})
 	}

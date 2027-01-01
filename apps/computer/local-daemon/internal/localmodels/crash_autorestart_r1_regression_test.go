@@ -2,6 +2,8 @@ package localmodels
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"math"
@@ -13,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -33,13 +36,36 @@ func withFakeGoRaceSlice(env []string) []string {
 // loopback API on --port for backend snapshot/load/unload/health flows.
 func runFakeOMLXServer(args []string) int {
 	port := 0
+	argAPIKey := ""
 	for i, arg := range args {
 		if arg == "--port" && i+1 < len(args) {
 			port, _ = strconv.Atoi(args[i+1])
 		}
+		if arg == "--api-key" && i+1 < len(args) {
+			argAPIKey = strings.TrimSpace(args[i+1])
+		}
 	}
 	if port <= 0 {
 		return 2
+	}
+	expectedAPIKey := strings.TrimSpace(os.Getenv("LINGER_FAKE_OMLX_API_KEY"))
+	if expectedAPIKey == "" {
+		expectedAPIKey = argAPIKey
+	}
+	checkAuth := func(w http.ResponseWriter, r *http.Request, allowEmpty bool) bool {
+		if expectedAPIKey == "" {
+			return true
+		}
+		got := strings.TrimSpace(r.Header.Get("Authorization"))
+		if got == "" && allowEmpty {
+			return true
+		}
+		if got != "Bearer "+expectedAPIKey {
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"detail":"unauthorized"}`))
+			return false
+		}
+		return true
 	}
 	type fakeModel struct {
 		loaded  bool
@@ -72,6 +98,9 @@ func runFakeOMLXServer(args []string) int {
 	var settingsPuts []map[string]any
 	mux := http.NewServeMux()
 	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
+		if !checkAuth(w, r, true) {
+			return
+		}
 		mu.Lock()
 		unhealthy := health503 || time.Since(startedAt) < healthDelay
 		mu.Unlock()
@@ -102,6 +131,7 @@ func runFakeOMLXServer(args []string) int {
 		mu.Unlock()
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"pid":           os.Getpid(),
+			"instance_key":  expectedAPIKey,
 			"settings_gets": gets,
 			"settings_puts": putsCopy,
 		})
@@ -117,9 +147,15 @@ func runFakeOMLXServer(args []string) int {
 		_, _ = w.Write([]byte(`{}`))
 	})
 	mux.HandleFunc("/admin/api/activity", func(w http.ResponseWriter, r *http.Request) {
+		if !checkAuth(w, r, true) {
+			return
+		}
 		_, _ = w.Write([]byte(`{"waiting":0,"prefilling":0,"generating":0,"active_requests":0,"completed_requests":0,"total_generated_tokens":0}`))
 	})
 	mux.HandleFunc("/v1/models/status", func(w http.ResponseWriter, r *http.Request) {
+		if !checkAuth(w, r, true) {
+			return
+		}
 		mu.Lock()
 		var sb strings.Builder
 		sb.WriteString(`{"models":[`)
@@ -141,6 +177,9 @@ func runFakeOMLXServer(args []string) int {
 		_, _ = w.Write([]byte(body))
 	})
 	mux.HandleFunc("/v1/models", func(w http.ResponseWriter, r *http.Request) {
+		if !checkAuth(w, r, false) {
+			return
+		}
 		var sb strings.Builder
 		sb.WriteString(`{"data":[`)
 		for i, id := range modelIDs {
@@ -153,6 +192,9 @@ func runFakeOMLXServer(args []string) int {
 		_, _ = w.Write([]byte(sb.String()))
 	})
 	mux.HandleFunc("/admin/api/models/", func(w http.ResponseWriter, r *http.Request) {
+		if !checkAuth(w, r, false) {
+			return
+		}
 		if strings.HasSuffix(r.URL.Path, "/settings") {
 			w.Header().Set("Content-Type", "application/json")
 			if r.Method == http.MethodGet {
@@ -244,56 +286,269 @@ func runFakeOMLXServer(args []string) int {
 	return 0
 }
 
+var (
+	activeLoopbackPortsMu sync.Mutex
+	activeLoopbackPorts   = make(map[int]struct{})
+	fakeOMLXKeySeq        atomic.Uint64
+)
+
+func newFakeOMLXAPIKey() string {
+	var buf [16]byte
+	if _, err := rand.Read(buf[:]); err == nil {
+		return "fake-omlx-" + hex.EncodeToString(buf[:])
+	}
+	return fmt.Sprintf("fake-omlx-%d-%d-%d", os.Getpid(), fakeOMLXKeySeq.Add(1), time.Now().UnixNano())
+}
+
 func freeLoopbackPort(t *testing.T) int {
 	t.Helper()
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen free port: %v", err)
+	var rejected []net.Listener
+	defer func() {
+		for _, ln := range rejected {
+			_ = ln.Close()
+		}
+	}()
+	const maxAttempts = 64
+	for range maxAttempts {
+		listener, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen free port: %v", err)
+		}
+		port := listener.Addr().(*net.TCPAddr).Port
+		activeLoopbackPortsMu.Lock()
+		_, inUse := activeLoopbackPorts[port]
+		if !inUse {
+			activeLoopbackPorts[port] = struct{}{}
+			activeLoopbackPortsMu.Unlock()
+			_ = listener.Close()
+			t.Cleanup(func() {
+				activeLoopbackPortsMu.Lock()
+				delete(activeLoopbackPorts, port)
+				activeLoopbackPortsMu.Unlock()
+			})
+			return port
+		}
+		activeLoopbackPortsMu.Unlock()
+		// Keep duplicate listeners bound until retry finishes so the kernel
+		// assigns a distinct ephemeral port on the next Listen call.
+		rejected = append(rejected, listener)
 	}
-	port := listener.Addr().(*net.TCPAddr).Port
-	_ = listener.Close()
-	return port
+	t.Fatalf("allocate unique free loopback port after %d attempts", maxAttempts)
+	return 0
+}
+
+func fakeOMLXSettingsIdentity(ctx context.Context, baseURL string) (pid int, instanceKey string, ok bool) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/__control__/settings", nil)
+	if err != nil {
+		return 0, "", false
+	}
+	tr := &http.Transport{
+		Proxy:             nil,
+		DisableKeepAlives: true,
+	}
+	defer tr.CloseIdleConnections()
+	client := &http.Client{
+		Timeout:   time.Second,
+		Transport: tr,
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return 0, "", false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return 0, "", false
+	}
+	var payload struct {
+		PID         int    `json:"pid"`
+		InstanceKey string `json:"instance_key"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+		return 0, "", false
+	}
+	return payload.PID, payload.InstanceKey, true
+}
+
+func waitFakeManagedOMLXReady(backend *OMLXBackend, expectedPID int, expectedKey string, timeout time.Duration) (ready bool, collision bool) {
+	deadline := time.Now().Add(timeout)
+	for {
+		if !backend.Running() || expectedPID <= 0 {
+			return false, true
+		}
+		probeCtx, cancel := context.WithTimeout(context.Background(), time.Second)
+		pid, key, ctrlOK := fakeOMLXSettingsIdentity(probeCtx, backend.BaseURL())
+		healthy := false
+		if ctrlOK {
+			if pid != expectedPID || (expectedKey != "" && key != expectedKey) {
+				cancel()
+				return false, true
+			}
+			healthy = backend.Healthy(probeCtx)
+		}
+		cancel()
+		if ctrlOK && healthy {
+			if !backend.Running() {
+				return false, true
+			}
+			return true, false
+		}
+		if time.Now().After(deadline) {
+			return false, false
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 }
 
 func startFakeManagedOMLXBackendEnv(t *testing.T, extraEnv map[string]string) *OMLXBackend {
+	t.Helper()
+	return startFakeManagedOMLXBackendEnvWithPorts(t, extraEnv, func() int {
+		return freeLoopbackPort(t)
+	})
+}
+
+func startFakeManagedOMLXBackendEnvWithPorts(t *testing.T, extraEnv map[string]string, nextPort func() int) *OMLXBackend {
 	t.Helper()
 	exe, err := os.Executable()
 	if err != nil {
 		t.Fatalf("os.Executable: %v", err)
 	}
-	backend, err := NewOMLXBackend(OMLXConfig{
-		BinaryPath:       exe,
-		BasePath:         t.TempDir(),
-		ModelDir:         t.TempDir(),
-		Host:             "127.0.0.1",
-		Port:             freeLoopbackPort(t),
-		NoHFCache:        true,
-		TotalMemoryBytes: 24 << 30,
-	})
-	if err != nil {
-		t.Fatalf("NewOMLXBackend: %v", err)
+	apiKey := newFakeOMLXAPIKey()
+	if v, ok := extraEnv["LINGER_FAKE_OMLX_API_KEY"]; ok {
+		apiKey = strings.TrimSpace(v)
 	}
-	backend.readyPollInterval = 10 * time.Millisecond
-	backend.loadPollInterval = 20 * time.Millisecond
-	env := map[string]string{"LINGER_FAKE_OMLX_SERVER": "1", "PATH": os.Getenv("PATH")}
-	for k, v := range extraEnv {
-		env[k] = v
+	const maxStartAttempts = 3
+	for attempt := 1; attempt <= maxStartAttempts; attempt++ {
+		port := nextPort()
+		backend, err := NewOMLXBackend(OMLXConfig{
+			BinaryPath:       exe,
+			BasePath:         t.TempDir(),
+			ModelDir:         t.TempDir(),
+			Host:             "127.0.0.1",
+			Port:             port,
+			APIKey:           apiKey,
+			NoHFCache:        true,
+			TotalMemoryBytes: 24 << 30,
+		})
+		if err != nil {
+			t.Fatalf("NewOMLXBackend: %v", err)
+		}
+		backend.readyPollInterval = 10 * time.Millisecond
+		backend.loadPollInterval = 20 * time.Millisecond
+		env := map[string]string{"LINGER_FAKE_OMLX_SERVER": "1", "PATH": os.Getenv("PATH")}
+		if apiKey != "" {
+			env["LINGER_FAKE_OMLX_API_KEY"] = apiKey
+		}
+		for k, v := range extraEnv {
+			env[k] = v
+		}
+		if err := backend.Start(context.Background(), withFakeGoRace(env)); err != nil {
+			_ = backend.Close(context.Background())
+			t.Fatalf("backend.Start: %v", err)
+		}
+		backend.mu.Lock()
+		expectedPID := 0
+		if backend.cmd != nil && backend.cmd.Process != nil {
+			expectedPID = backend.cmd.Process.Pid
+		}
+		backend.mu.Unlock()
+		ready, collision := waitFakeManagedOMLXReady(backend, expectedPID, apiKey, 20*time.Second)
+		if ready {
+			t.Cleanup(func() { _ = backend.Close(context.Background()) })
+			return backend
+		}
+		_ = backend.Close(context.Background())
+		if !collision || attempt == maxStartAttempts {
+			t.Fatalf("fake managed omlx failed readiness on port %d after %d attempt(s) (collision=%v)", port, attempt, collision)
+		}
 	}
-	if err := backend.Start(context.Background(), withFakeGoRace(env)); err != nil {
-		t.Fatalf("backend.Start: %v", err)
-	}
-	t.Cleanup(func() { _ = backend.Close(context.Background()) })
-	waitFor(t, "fake managed omlx healthy", func() bool {
-		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-		defer cancel()
-		return backend.Healthy(ctx)
-	})
-	return backend
+	t.Fatal("unreachable fake managed omlx start loop")
+	return nil
 }
 
 func startFakeManagedOMLXBackend(t *testing.T) *OMLXBackend {
 	t.Helper()
 	return startFakeManagedOMLXBackendEnv(t, nil)
+}
+
+func TestFreeLoopbackPortAndFakeOMLXInstanceIsolation(t *testing.T) {
+	t.Parallel()
+	t.Run("freeLoopbackPort_reserves_unique_ports_until_cleanup", func(t *testing.T) {
+		seen := make(map[int]struct{}, 32)
+		for range 32 {
+			p := freeLoopbackPort(t)
+			if _, dup := seen[p]; dup {
+				t.Fatalf("freeLoopbackPort returned duplicate active port %d", p)
+			}
+			seen[p] = struct{}{}
+			activeLoopbackPortsMu.Lock()
+			_, tracked := activeLoopbackPorts[p]
+			activeLoopbackPortsMu.Unlock()
+			if !tracked {
+				t.Fatalf("port %d missing from activeLoopbackPorts", p)
+			}
+		}
+	})
+
+	t.Run("startFakeManagedOMLXBackendEnv_retries_past_foreign_listener_and_enforces_token", func(t *testing.T) {
+		peer := startFakeManagedOMLXBackendEnv(t, map[string]string{"GORACE": "atexit_sleep_ms=0"})
+		peerPort := peer.Config().Port
+
+		var calls atomic.Int32
+		b := startFakeManagedOMLXBackendEnvWithPorts(t, map[string]string{"GORACE": "atexit_sleep_ms=0"}, func() int {
+			if calls.Add(1) == 1 {
+				return peerPort
+			}
+			return freeLoopbackPort(t)
+		})
+		if got := calls.Load(); got != 2 {
+			t.Fatalf("startup port allocation attempts = %d, want 2 (retry past colliding peer)", got)
+		}
+		if b.Config().Port == peerPort {
+			t.Fatalf("backend kept colliding peer port %d", peerPort)
+		}
+		b.mu.Lock()
+		ownPID := 0
+		if b.cmd != nil && b.cmd.Process != nil {
+			ownPID = b.cmd.Process.Pid
+		}
+		ownKey := b.apiKey
+		b.mu.Unlock()
+		if ownPID <= 0 || ownKey == "" {
+			t.Fatalf("unexpected backend identity: pid=%d key=%q", ownPID, ownKey)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		gotPID, gotKey, ok := fakeOMLXSettingsIdentity(ctx, b.BaseURL())
+		if !ok || gotPID != ownPID || gotKey != ownKey {
+			t.Fatalf("settings identity = (pid=%d key=%q ok=%v), want (pid=%d key=%q ok=true)",
+				gotPID, gotKey, ok, ownPID, ownKey)
+		}
+
+		// A mismatched bearer token must be rejected with HTTP 401 so a colliding
+		// backend instance cannot mistake this server for its own.
+		tr := &http.Transport{Proxy: nil, DisableKeepAlives: true}
+		defer tr.CloseIdleConnections()
+		client := &http.Client{Timeout: 2 * time.Second, Transport: tr}
+		for _, path := range []string{"/health", "/admin/api/activity", "/v1/models/status", "/v1/models", "/admin/api/models/fake%2FModel-Q4/unload"} {
+			method := http.MethodGet
+			if strings.HasSuffix(path, "/unload") {
+				method = http.MethodPost
+			}
+			req, err := http.NewRequestWithContext(ctx, method, b.BaseURL()+path, nil)
+			if err != nil {
+				t.Fatalf("build request %s: %v", path, err)
+			}
+			req.Header.Set("Authorization", "Bearer wrong-instance-key")
+			resp, err := client.Do(req)
+			if err != nil {
+				t.Fatalf("request %s: %v", path, err)
+			}
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusUnauthorized {
+				t.Fatalf("%s %s with wrong bearer token status = %d, want 401", method, path, resp.StatusCode)
+			}
+		}
+	})
 }
 
 // P2-2: duration + jitter saturates instead of wrapping negative.
