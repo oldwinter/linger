@@ -13,6 +13,7 @@ import http from "node:http";
 import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 
 import { afterEach, describe, expect, it } from "vitest";
 
@@ -800,7 +801,7 @@ describe("Issue #3461 P1-1 & P1-2: .git gitdir/symlink/hardlink and .git/commond
       "protocol.file.allow=always",
       "submodule",
       "add",
-      leafSrc,
+      pathToFileURL(leafSrc).href,
       "leaf",
     ]);
     runSetupGit(midSrc, ["commit", "-m", "add leaf submodule"]);
@@ -813,7 +814,7 @@ describe("Issue #3461 P1-1 & P1-2: .git gitdir/symlink/hardlink and .git/commond
       "protocol.file.allow=always",
       "submodule",
       "add",
-      midSrc,
+      pathToFileURL(midSrc).href,
       "mid",
     ]);
     runSetupGit(superRepo, [

@@ -12,6 +12,7 @@ import http from "node:http";
 import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 
 import { afterEach, describe, expect, it } from "vitest";
 
@@ -685,7 +686,7 @@ describe("Issue #3438 P1: core.worktree host read and resolveGitTopLevel root es
       "protocol.file.allow=always",
       "submodule",
       "add",
-      subSource,
+      pathToFileURL(subSource).href,
       "sub",
     ]);
     runSetupGit(superRepo, ["commit", "-m", "chore: add submodule"]);
