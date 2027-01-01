@@ -72,6 +72,11 @@ func (s *Service) handleImagesGenerations(w http.ResponseWriter, r *http.Request
 	started := s.now()
 	cw := newCountingResponseWriter(w, s.clientWriteTimeout, nil)
 
+	if r.Context().Err() != nil {
+		s.recordRequestMetric(started, "image_generation", "cancelled", boundary, 499, 0, 0, 0, 0, cw.written, "cancelled")
+		return
+	}
+
 	if s.images == nil {
 		writeProtocolError(cw, protoOpenAIChat, http.StatusServiceUnavailable, "service_unavailable", "image_generation_unavailable", "Local image generation engine is unavailable on this computer.")
 		s.recordRequestMetric(started, "image_generation", "unavailable", boundary, http.StatusServiceUnavailable, 0, 0, 0, 0, cw.written, "failed")

@@ -4,6 +4,8 @@ import (
 	"context"
 	"slices"
 	"strings"
+
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels/multimodal"
 )
 
 // Canonical model capability identifiers surfaced on /v1/models and control.sock.
@@ -28,31 +30,47 @@ const (
 	ModelKindOCR                = "ocr"
 )
 
+// ImageSecurityFloorInfo carries additive Track B security-floor telemetry for
+// local mflux image presets (Python >= 3.11, Pillow >= 13.0.0, mflux >= 0.25.0).
+// Nil for non-image models and attached remote HTTP peers.
+type ImageSecurityFloorInfo struct {
+	SecurityFloorOK     *bool                              `json:"security_floor_ok,omitempty"`
+	SecurityFloorReason string                             `json:"security_floor_reason,omitempty"`
+	MFluxVersion        string                             `json:"mflux_version,omitempty"`
+	MFluxV025Capable    *bool                              `json:"mflux_v025_capable,omitempty"`
+	PythonVersion       string                             `json:"python_version,omitempty"`
+	PillowVersion       string                             `json:"pillow_version,omitempty"`
+	PillowVulnerable    *bool                              `json:"pillow_vulnerable,omitempty"`
+	SecurityAdvisories  []multimodal.MFluxSecurityAdvisory `json:"security_advisories,omitempty"`
+	SecurityRemediation string                             `json:"security_remediation,omitempty"`
+}
+
 // ModelInfo describes one locally installed model surfaced by the Daemon's
 // localmodels library, pluggable backends (such as oMLX), or speech/TTS libraries.
 type ModelInfo struct {
-	ID              string   `json:"id"`
-	Name            string   `json:"name"`
-	Kind            string   `json:"kind,omitempty"`
-	Capabilities    []string `json:"capabilities,omitempty"`
-	PiModel         string   `json:"pi_model"`
-	State           string   `json:"state"` // loaded, idle, loading, downloading, failed, absent
-	Engine          string   `json:"engine,omitempty"`
-	BaseURL         string   `json:"-"`
-	ServedModel     string   `json:"-"`
-	APIKey          string   `json:"-"`
-	ContextTokens   uint64   `json:"context_tokens,omitempty"`
-	SizeBytes       uint64   `json:"size_bytes,omitempty"`
-	VRAMBytes       uint64   `json:"vram_bytes,omitempty"`
-	Vision          bool     `json:"vision"`
-	Reasoning       bool     `json:"reasoning"`
-	Efforts         []string `json:"efforts,omitempty"`
-	DefaultEffort   string   `json:"default_effort,omitempty"`
-	ThinkingControl string   `json:"-"`
-	Voices          []string `json:"voices,omitempty"`
-	DefaultVoice    string   `json:"default_voice,omitempty"`
-	MaxConcurrency  int      `json:"max_concurrency"`
-	Installed       bool     `json:"installed"`
+	ID                 string                  `json:"id"`
+	Name               string                  `json:"name"`
+	Kind               string                  `json:"kind,omitempty"`
+	Capabilities       []string                `json:"capabilities,omitempty"`
+	PiModel            string                  `json:"pi_model"`
+	State              string                  `json:"state"` // loaded, idle, loading, downloading, failed, absent
+	Engine             string                  `json:"engine,omitempty"`
+	BaseURL            string                  `json:"-"`
+	ServedModel        string                  `json:"-"`
+	APIKey             string                  `json:"-"`
+	ContextTokens      uint64                  `json:"context_tokens,omitempty"`
+	SizeBytes          uint64                  `json:"size_bytes,omitempty"`
+	VRAMBytes          uint64                  `json:"vram_bytes,omitempty"`
+	Vision             bool                    `json:"vision"`
+	Reasoning          bool                    `json:"reasoning"`
+	Efforts            []string                `json:"efforts,omitempty"`
+	DefaultEffort      string                  `json:"default_effort,omitempty"`
+	ThinkingControl    string                  `json:"-"`
+	Voices             []string                `json:"voices,omitempty"`
+	DefaultVoice       string                  `json:"default_voice,omitempty"`
+	MaxConcurrency     int                     `json:"max_concurrency"`
+	Installed          bool                    `json:"installed"`
+	ImageSecurityFloor *ImageSecurityFloorInfo `json:"image_security_floor,omitempty"`
 }
 
 // EffectiveKind returns the normalized model kind, defaulting to llm for
@@ -287,6 +305,14 @@ type ImageProvider interface {
 	GenerateImages(ctx context.Context, req ImageGenerateInput) (ImageGenerateOutput, error)
 }
 
+// ImageModelResolver is an optional extension of ImageProvider allowing
+// Unified Gateway to resolve image preset availability without launching live
+// runtime probes on routing paths, or to probe only a single requested preset
+// on GET /v1/models/{id}.
+type ImageModelResolver interface {
+	ResolveImageModels(ctx context.Context, requestedID string, includeStatus bool) []ModelInfo
+}
+
 // CatalogModelDownload reports live download progress for a catalog model.
 type CatalogModelDownload struct {
 	Step           string  `json:"step"`
@@ -306,29 +332,30 @@ type CatalogModelError struct {
 // (installed, downloading, or available to download) for zero-DB standalone
 // Gateway Console management.
 type CatalogModelEntry struct {
-	ID            string                `json:"id"`
-	Name          string                `json:"name"`
-	Description   string                `json:"description,omitempty"`
-	Kind          string                `json:"kind,omitempty"`
-	Capabilities  []string              `json:"capabilities,omitempty"`
-	State         string                `json:"state"` // absent, downloading, idle, loading, loaded, failed
-	Installed     bool                  `json:"installed"`
-	Engine        string                `json:"engine,omitempty"`
-	Quant         string                `json:"quant,omitempty"`
-	QuantFidelity string                `json:"quant_fidelity,omitempty"`
-	ContextTokens uint64                `json:"context_tokens,omitempty"`
-	DownloadBytes uint64                `json:"download_bytes,omitempty"`
-	MemoryBytes   uint64                `json:"memory_bytes,omitempty"`
-	VRAMBytes     uint64                `json:"vram_bytes,omitempty"`
-	Fit           string                `json:"fit,omitempty"`
-	Downloadable  bool                  `json:"downloadable"`
-	Recommended   bool                  `json:"recommended,omitempty"`
-	BestForHost   bool                  `json:"best_for_host,omitempty"`
-	Vision        bool                  `json:"vision,omitempty"`
-	Reasoning     bool                  `json:"reasoning,omitempty"`
-	Exposed       bool                  `json:"exposed"`
-	Download      *CatalogModelDownload `json:"download,omitempty"`
-	Error         *CatalogModelError    `json:"error,omitempty"`
+	ID                 string                  `json:"id"`
+	Name               string                  `json:"name"`
+	Description        string                  `json:"description,omitempty"`
+	Kind               string                  `json:"kind,omitempty"`
+	Capabilities       []string                `json:"capabilities,omitempty"`
+	State              string                  `json:"state"` // absent, downloading, idle, loading, loaded, failed
+	Installed          bool                    `json:"installed"`
+	Engine             string                  `json:"engine,omitempty"`
+	Quant              string                  `json:"quant,omitempty"`
+	QuantFidelity      string                  `json:"quant_fidelity,omitempty"`
+	ContextTokens      uint64                  `json:"context_tokens,omitempty"`
+	DownloadBytes      uint64                  `json:"download_bytes,omitempty"`
+	MemoryBytes        uint64                  `json:"memory_bytes,omitempty"`
+	VRAMBytes          uint64                  `json:"vram_bytes,omitempty"`
+	Fit                string                  `json:"fit,omitempty"`
+	Downloadable       bool                    `json:"downloadable"`
+	Recommended        bool                    `json:"recommended,omitempty"`
+	BestForHost        bool                    `json:"best_for_host,omitempty"`
+	Vision             bool                    `json:"vision,omitempty"`
+	Reasoning          bool                    `json:"reasoning,omitempty"`
+	Exposed            bool                    `json:"exposed"`
+	Download           *CatalogModelDownload   `json:"download,omitempty"`
+	Error              *CatalogModelError      `json:"error,omitempty"`
+	ImageSecurityFloor *ImageSecurityFloorInfo `json:"image_security_floor,omitempty"`
 }
 
 // CatalogSnapshot summarizes the full local model catalog available to the
