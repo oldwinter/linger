@@ -1795,7 +1795,7 @@ func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPai
 					if s.connGen == myGen {
 						s.invalidateRefreshLocked()
 						s.expireWorkspaceLocked()
-						s.sseState = realtime.StateExpired
+						s.sseState, s.sseRecoveryDrainGen = realtime.StateExpired, 0
 						if relaytransport.IsPhoneRevokedError(err) {
 							s.transientError = api.PresentError(err)
 						} else {
@@ -1864,7 +1864,7 @@ func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPai
 			if s.connGen == myGen {
 				s.invalidateRefreshLocked()
 				s.expireWorkspaceLocked()
-				s.sseState = realtime.StateExpired
+				s.sseState, s.sseRecoveryDrainGen = realtime.StateExpired, 0
 				if relaytransport.IsPhoneRevokedError(err) {
 					s.transientError = api.PresentError(err)
 				} else {
@@ -2264,7 +2264,7 @@ func (s *AppStore) startRealtime(client *api.Client, gen uint64) {
 			}
 			s.invalidateRefreshLocked()
 			s.expireWorkspaceLocked()
-			s.sseState = realtime.StateExpired
+			s.sseState, s.sseRecoveryDrainGen = realtime.StateExpired, 0
 			s.transientError = i18n.Tf("state.toast.session_expired_err", map[string]any{"err": message})
 			s.mu.Unlock()
 			s.notify()

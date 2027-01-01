@@ -149,13 +149,11 @@ func (s *AppStore) persistPausedOutboxUnderCacheMu(
 			s.clearPausedTargetOutboxItem(itemID)
 			return pausedOutboxPersistResult{payload: pl, rowMissing: true}
 		}
-		if liveItem.PayloadJSON != "" {
-			var reloaded messageOutboxPayload
-			if uErr := json.Unmarshal([]byte(liveItem.PayloadJSON), &reloaded); uErr != nil {
-				return pausedOutboxPersistResult{payload: pl, readErr: uErr}
-			}
-			pl = reloaded
+		var reloaded messageOutboxPayload
+		if uErr := json.Unmarshal([]byte(liveItem.PayloadJSON), &reloaded); uErr != nil {
+			return pausedOutboxPersistResult{payload: pl, readErr: uErr}
 		}
+		pl = reloaded
 	}
 	if strings.TrimSpace(roomID) != "" {
 		if withdrawn := s.retractedSetForRoom(roomID); len(withdrawn) > 0 {
@@ -499,19 +497,17 @@ func (s *AppStore) preflightOutboxTargetComputer(
 				s.cacheWriteMu.Unlock()
 				return cache.ErrSkipOutboxItem
 			}
-			if liveItem.PayloadJSON != "" {
-				var reloaded messageOutboxPayload
-				if uErr := json.Unmarshal([]byte(liveItem.PayloadJSON), &reloaded); uErr != nil {
-					s.cacheWriteMu.Unlock()
-					if *firstTargetErr == nil {
-						*firstTargetErr = uErr
-					}
-					return cache.ErrStopOutboxDrain
+			var reloaded messageOutboxPayload
+			if uErr := json.Unmarshal([]byte(liveItem.PayloadJSON), &reloaded); uErr != nil {
+				s.cacheWriteMu.Unlock()
+				if *firstTargetErr == nil {
+					*firstTargetErr = uErr
 				}
-				if strings.TrimSpace(reloaded.TargetRevalidationCode) == "" {
-					s.cacheWriteMu.Unlock()
-					return cache.ErrSkipOutboxItem
-				}
+				return cache.ErrStopOutboxDrain
+			}
+			if strings.TrimSpace(reloaded.TargetRevalidationCode) == "" {
+				s.cacheWriteMu.Unlock()
+				return cache.ErrSkipOutboxItem
 			}
 			s.recordPausedTargetOutbox(session, item.ID, pausedOutboxMarker{
 				roomID:           roomID,
