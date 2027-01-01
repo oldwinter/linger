@@ -444,6 +444,8 @@ components:
           maxLength: 128
         length_mode:
           $ref: "./meeting-workspace-lingerx.yaml#/components/schemas/MeetingSummaryLengthMode"
+        default_folder_id:
+          $ref: "./common.yaml#/components/schemas/Id"
         updated_at:
           $ref: "./common.yaml#/components/schemas/Timestamp"
 
@@ -557,6 +559,11 @@ components:
           maxLength: 128
         length_mode:
           $ref: "./meeting-workspace-lingerx.yaml#/components/schemas/MeetingSummaryLengthMode"
+        default_folder_id:
+          type: string
+          maxLength: 64
+          nullable: true
+          description: Optional owner Library folder ID inherited by meetings in this recurring series.
 
     MeetingAutoFormatPreference:
       type: object
@@ -585,6 +592,9 @@ components:
       properties:
         auto_summarize_meetings:
           type: boolean
+        auto_prepare_meeting_briefs:
+          type: boolean
+          description: Whether scheduled pre-meeting brief preparation is enabled (defaults to true).
         default_template_id:
           type: string
         default_length_mode:
@@ -606,6 +616,9 @@ components:
       properties:
         auto_summarize_meetings:
           type: boolean
+        auto_prepare_meeting_briefs:
+          type: boolean
+          description: Toggle scheduled automatic pre-meeting brief generation (defaults to true).
         default_template_id:
           type: string
           maxLength: 128
@@ -630,3 +643,116 @@ components:
           maxLength: 256
         force:
           type: boolean
+
+    SetMeetingSeriesRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        calendar_series_id:
+          type: string
+          maxLength: 256
+          nullable: true
+          description: Recurring calendar series identifier to associate with this meeting; null or empty string clears the association.
+
+    MeetingSeriesLinkResult:
+      type: object
+      additionalProperties: false
+      required: [meeting_id, calendar_series_id, updated_at]
+      properties:
+        meeting_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        calendar_series_id:
+          type: string
+          maxLength: 256
+        series_default_template_id:
+          type: string
+          maxLength: 128
+        series_default_length_mode:
+          $ref: "./meeting-workspace-lingerx.yaml#/components/schemas/MeetingSummaryLengthMode"
+        series_default_folder_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        updated_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+
+    MeetingSeriesHistoryItem:
+      type: object
+      additionalProperties: false
+      required:
+        [
+          meeting_id,
+          room_id,
+          room_name,
+          status,
+          calendar_series_id,
+          title,
+          summary_available,
+          duration_ms,
+          has_audio_retained,
+          audio_deletion_attempts,
+          capture_segment_count,
+          retranscribe_count,
+          created_at,
+          updated_at,
+        ]
+      properties:
+        meeting_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        room_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        room_name:
+          type: string
+        status:
+          type: string
+        calendar_series_id:
+          type: string
+          maxLength: 256
+        title:
+          type: string
+        summary_available:
+          type: boolean
+        summary_excerpt:
+          type: string
+        duration_ms:
+          type: integer
+          format: int64
+          minimum: 0
+        has_audio_retained:
+          type: boolean
+        audio_deleted_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        audio_deletion_last_error:
+          type: string
+        audio_deletion_failed_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        audio_deletion_attempts:
+          type: integer
+          minimum: 0
+        capture_segment_count:
+          type: integer
+          minimum: 1
+        retranscribe_count:
+          type: integer
+          minimum: 0
+        last_retranscribed_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        created_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        updated_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+
+    MeetingSeriesHistoryResponse:
+      type: object
+      additionalProperties: false
+      required: [calendar_series_id, items]
+      properties:
+        calendar_series_id:
+          type: string
+          maxLength: 256
+        items:
+          type: array
+          items:
+            $ref: "./meeting-workspace-lingerx.yaml#/components/schemas/MeetingSeriesHistoryItem"
+        next_cursor:
+          type: string
+        series_defaults:
+          $ref: "./meeting-workspace-lingerx.yaml#/components/schemas/MeetingSeriesTemplateDefault"

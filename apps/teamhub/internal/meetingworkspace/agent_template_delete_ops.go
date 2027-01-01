@@ -20,6 +20,7 @@ import (
 type TemplateDeleteSeriesRef struct {
 	CalendarSeriesID string     `json:"s"`
 	LengthMode       LengthMode `json:"l"`
+	DefaultFolderID  string     `json:"f,omitempty"`
 }
 
 // TemplateInspection summarizes one template and its exact cascading workspace
@@ -61,7 +62,10 @@ func TemplateDeleteCascadeDigest(
 		if c := strings.Compare(a.CalendarSeriesID, b.CalendarSeriesID); c != 0 {
 			return c
 		}
-		return strings.Compare(string(a.LengthMode), string(b.LengthMode))
+		if c := strings.Compare(string(a.LengthMode), string(b.LengthMode)); c != 0 {
+			return c
+		}
+		return strings.Compare(a.DefaultFolderID, b.DefaultFolderID)
 	})
 	normSummaries := make([]string, len(summaryConfigIDs))
 	copy(normSummaries, summaryConfigIDs)
@@ -147,7 +151,7 @@ WHERE tenant_id = $1
   AND owner_actor_id = $2
   AND default_template_id = $3`
 
-	listSeriesRefsForTemplateForUpdateSQL = `SELECT calendar_series_id, length_mode
+	listSeriesRefsForTemplateForUpdateSQL = `SELECT calendar_series_id, length_mode, COALESCE(default_folder_id, '')
 FROM public.meeting_series_template_defaults
 WHERE tenant_id = $1
   AND owner_actor_id = $2
@@ -159,7 +163,9 @@ FOR UPDATE`
 WHERE tenant_id = $1
   AND owner_actor_id = $2
   AND template_id = $3
-  AND calendar_series_id = ANY($4::text[])`
+  AND (calendar_series_id, length_mode, COALESCE(default_folder_id, '')) IN (
+      SELECT unnest($4::text[]), unnest($5::text[]), unnest($6::text[])
+  )`
 
 	countRemainingSeriesDefaultsForTemplateSQL = `SELECT count(*)
 FROM public.meeting_series_template_defaults
@@ -208,13 +214,14 @@ func listSeriesRefsForTemplateForUpdate(
 
 	refs := make([]TemplateDeleteSeriesRef, 0)
 	for rows.Next() {
-		var seriesID, mode string
-		if err := rows.Scan(&seriesID, &mode); err != nil {
+		var seriesID, mode, folderID string
+		if err := rows.Scan(&seriesID, &mode, &folderID); err != nil {
 			return nil, fmt.Errorf("scan locked series default: %w", err)
 		}
 		refs = append(refs, TemplateDeleteSeriesRef{
 			CalendarSeriesID: seriesID,
 			LengthMode:       LengthMode(mode),
+			DefaultFolderID:  strings.TrimSpace(folderID),
 		})
 	}
 	if err := rows.Err(); err != nil {
@@ -263,6 +270,7 @@ func filterSeriesRefsForTemplate(rows []store.MeetingSeriesTemplateDefault, temp
 			refs = append(refs, TemplateDeleteSeriesRef{
 				CalendarSeriesID: row.CalendarSeriesID,
 				LengthMode:       LengthMode(row.LengthMode),
+				DefaultFolderID:  strings.TrimSpace(row.DefaultFolderID.String),
 			})
 		}
 	}
@@ -477,14 +485,19 @@ func (s *Service) DeleteTemplateAgent(
 			return &VersionConflictError{CurrentStateVersion: liveVersion}
 		}
 
-		// Belt-and-suspenders: delete ONLY the exact locked series default IDs
-		// and assert zero remaining references to templateID before commit.
+		// Belt-and-suspenders: delete ONLY the exact locked series default tuples
+		// (calendar_series_id, length_mode, default_folder_id) and assert zero
+		// remaining references to templateID before commit.
 		if len(seriesRefs) > 0 {
 			seriesIDs := make([]string, len(seriesRefs))
+			seriesModes := make([]string, len(seriesRefs))
+			seriesFolders := make([]string, len(seriesRefs))
 			for i, ref := range seriesRefs {
 				seriesIDs[i] = ref.CalendarSeriesID
+				seriesModes[i] = string(ref.LengthMode)
+				seriesFolders[i] = ref.DefaultFolderID
 			}
-			tag, err := tx.Exec(ctx, deleteExactSeriesDefaultsForTemplateSQL, tenantID, ownerActorID, templateID, seriesIDs)
+			tag, err := tx.Exec(ctx, deleteExactSeriesDefaultsForTemplateSQL, tenantID, ownerActorID, templateID, seriesIDs, seriesModes, seriesFolders)
 			if err != nil {
 				return fmt.Errorf("clean exact locked series defaults: %w", err)
 			}
@@ -536,8 +549,19 @@ func (s *Service) putSeriesDefaultTx(
 	ctx context.Context,
 	q *store.Queries,
 	inTx bool,
-	tenantID, ownerActorID, seriesID, templateID, lengthMode string,
+	tenantID, ownerActorID, seriesID, templateID, lengthMode, folderID string,
 ) (SeriesTemplateDefault, error) {
+	if folderID != "" {
+		if _, err := q.VerifyOwnerDocumentFolder(ctx, store.VerifyOwnerDocumentFolderParams{
+			FolderID:     folderID,
+			TenantID:     tenantID,
+			OwnerActorID: ownerActorID,
+		}); errors.Is(err, pgx.ErrNoRows) {
+			return SeriesTemplateDefault{}, ErrNotFound
+		} else if err != nil {
+			return SeriesTemplateDefault{}, fmt.Errorf("verify series default folder: %w", err)
+		}
+	}
 	if inTx {
 		if err := lockCustomTemplateForShareTx(ctx, q, tenantID, ownerActorID, templateID); err != nil {
 			return SeriesTemplateDefault{}, err
@@ -564,6 +588,7 @@ func (s *Service) putSeriesDefaultTx(
 		CalendarSeriesID: seriesID,
 		TemplateID:       tpl.ID,
 		LengthMode:       mode,
+		DefaultFolderID:  optionalText(folderID),
 	})
 	if err != nil {
 		return SeriesTemplateDefault{}, fmt.Errorf("upsert series default: %w", err)
@@ -572,6 +597,7 @@ func (s *Service) putSeriesDefaultTx(
 		CalendarSeriesID: row.CalendarSeriesID,
 		TemplateID:       row.TemplateID,
 		LengthMode:       LengthMode(row.LengthMode),
+		DefaultFolderID:  row.DefaultFolderID.String,
 		UpdatedAt:        row.UpdatedAt.Time.UTC(),
 	}, nil
 }

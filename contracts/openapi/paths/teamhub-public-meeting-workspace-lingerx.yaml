@@ -489,3 +489,92 @@ meetingSeriesTemplateDefault:
         }
       "404":
         { $ref: "../components/common.yaml#/components/responses/NotFound" }
+
+meetingSeriesHistory:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: seriesId
+      in: path
+      required: true
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 256
+  get:
+    tags: [Personal Wiki]
+    operationId: getMeetingSeriesHistory
+    summary: List past meetings in a recurring calendar series ordered reverse-chronologically with inherited defaults.
+    parameters:
+      - name: cursor
+        in: query
+        required: false
+        schema:
+          type: string
+          maxLength: 512
+      - name: limit
+        in: query
+        required: false
+        schema:
+          type: integer
+          minimum: 1
+          maximum: 100
+          default: 20
+    responses:
+      "200":
+        description: Reverse-chronological series meeting history and inherited series defaults.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/meeting-workspace-lingerx.yaml#/components/schemas/MeetingSeriesHistoryResponse"
+      "400":
+        { $ref: "../components/common.yaml#/components/responses/BadRequest" }
+      "401":
+        {
+          $ref: "../components/common.yaml#/components/responses/Unauthenticated",
+        }
+      "404":
+        { $ref: "../components/common.yaml#/components/responses/NotFound" }
+
+meetingSeriesLink:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: meetingId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  put:
+    tags: [Personal Wiki]
+    operationId: setMeetingSeries
+    summary: Associate or clear calendar_series_id on a meeting and return inherited series defaults.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/meeting-workspace-lingerx.yaml#/components/schemas/SetMeetingSeriesRequest"
+    responses:
+      "200":
+        description: Updated series linkage and inherited defaults.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/meeting-workspace-lingerx.yaml#/components/schemas/MeetingSeriesLinkResult"
+      "400":
+        { $ref: "../components/common.yaml#/components/responses/BadRequest" }
+      "401":
+        {
+          $ref: "../components/common.yaml#/components/responses/Unauthenticated",
+        }
+      "404":
+        { $ref: "../components/common.yaml#/components/responses/NotFound" }
+      "409":
+        { $ref: "../components/common.yaml#/components/responses/Conflict" }

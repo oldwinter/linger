@@ -262,8 +262,9 @@ func (a *App) updateMeetingWorkspacePreferences(c *gin.Context) {
 		return
 	}
 	input := meetingworkspace.UpdatePreferencesInput{
-		AutoSummarizeMeetings: req.AutoSummarizeMeetings,
-		DefaultTemplateID:     req.DefaultTemplateId,
+		AutoSummarizeMeetings:    req.AutoSummarizeMeetings,
+		AutoPrepareMeetingBriefs: req.AutoPrepareMeetingBriefs,
+		DefaultTemplateID:        req.DefaultTemplateId,
 	}
 	if req.DefaultLengthMode != nil {
 		v := string(*req.DefaultLengthMode)
@@ -311,12 +312,7 @@ func (a *App) listMeetingSummaryTemplates(c *gin.Context) {
 	}
 	defaults := make([]httpapi.MeetingSeriesTemplateDefault, 0, len(seriesDefaults))
 	for _, d := range seriesDefaults {
-		defaults = append(defaults, httpapi.MeetingSeriesTemplateDefault{
-			CalendarSeriesId: d.CalendarSeriesID,
-			TemplateId:       d.TemplateID,
-			LengthMode:       httpapi.MeetingSummaryLengthMode(d.LengthMode),
-			UpdatedAt:        d.UpdatedAt,
-		})
+		defaults = append(defaults, meetingSeriesTemplateDefaultModel(d))
 	}
 	c.Header("Cache-Control", "private, no-store")
 	c.JSON(http.StatusOK, httpapi.MeetingSummaryTemplateListResponse{
@@ -448,16 +444,15 @@ func (a *App) putMeetingSeriesTemplateDefault(c *gin.Context) {
 	if req.LengthMode != nil {
 		lengthMode = string(*req.LengthMode)
 	}
-	saved, err := a.meetingWorkspace.PutSeriesDefault(c.Request.Context(), tenantID, ownerActorID, c.Param("calendarSeriesId"), req.TemplateId, lengthMode)
+	defaultFolderID := ""
+	if req.DefaultFolderId != nil {
+		defaultFolderID = strings.TrimSpace(*req.DefaultFolderId)
+	}
+	saved, err := a.meetingWorkspace.PutSeriesDefault(c.Request.Context(), tenantID, ownerActorID, c.Param("calendarSeriesId"), req.TemplateId, lengthMode, defaultFolderID)
 	if a.writeMeetingWorkspaceError(c, "set series default template", err) {
 		return
 	}
-	c.JSON(http.StatusOK, httpapi.MeetingSeriesTemplateDefault{
-		CalendarSeriesId: saved.CalendarSeriesID,
-		TemplateId:       saved.TemplateID,
-		LengthMode:       httpapi.MeetingSummaryLengthMode(saved.LengthMode),
-		UpdatedAt:        saved.UpdatedAt,
-	})
+	c.JSON(http.StatusOK, meetingSeriesTemplateDefaultModel(saved))
 }
 
 func (a *App) deleteMeetingSeriesTemplateDefault(c *gin.Context) {
@@ -500,6 +495,8 @@ func (a *App) writeMeetingWorkspaceError(c *gin.Context, action string, err erro
 		a.writeError(c, http.StatusConflict, "TEMPLATE_SLUG_CONFLICT", "A summary template with this slug already exists")
 	case errors.Is(err, meetingworkspace.ErrMeetingNotEligible):
 		a.writeError(c, http.StatusConflict, "MEETING_SUMMARY_REGENERATION_UNAVAILABLE", "Meeting summary cannot be regenerated for this recording")
+	case errors.Is(err, meetingworkspace.ErrMeetingArchived):
+		a.writeError(c, http.StatusConflict, "MEETING_ARCHIVED", "Meeting is archived or hidden and cannot be modified")
 	case errors.Is(err, meetingworkspace.ErrBuiltinTemplateImmutable):
 		a.writeError(c, http.StatusForbidden, "BUILTIN_TEMPLATE_IMMUTABLE", "Built-in summary templates cannot be modified or deleted")
 	case errors.Is(err, meetingworkspace.ErrInvalidTemplateVariable):
@@ -641,10 +638,12 @@ func meetingWorkspacePreferencesModel(prefs meetingworkspace.WorkspacePreference
 	if vars == nil {
 		vars = []string{}
 	}
+	autoPrepare := prefs.AutoPrepareMeetingBriefs
 	return httpapi.MeetingWorkspacePreferences{
-		AutoSummarizeMeetings: prefs.AutoSummarizeMeetings,
-		DefaultTemplateId:     prefs.DefaultTemplateID,
-		DefaultLengthMode:     httpapi.MeetingSummaryLengthMode(prefs.DefaultLengthMode),
+		AutoSummarizeMeetings:    prefs.AutoSummarizeMeetings,
+		AutoPrepareMeetingBriefs: &autoPrepare,
+		DefaultTemplateId:        prefs.DefaultTemplateID,
+		DefaultLengthMode:        httpapi.MeetingSummaryLengthMode(prefs.DefaultLengthMode),
 		AutoFormatPreference: httpapi.MeetingAutoFormatPreference{
 			Instructions: prefs.AutoFormatInstructions,
 			Variables:    vars,

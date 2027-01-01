@@ -7,8 +7,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/artifact"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/collaboration"
 	idgen "github.com/simplexai-labs/linger/apps/teamhub/internal/ids"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/meetingworkspace"
@@ -16,11 +18,30 @@ import (
 )
 
 func (a *App) registerMeetingWorkspace() {
+	var audioExists meetingworkspace.AudioObjectChecker
+	if a.artifacts != nil {
+		if checker, ok := a.artifacts.(artifact.ExistenceObjectStore); ok {
+			audioExists = checker.Exists
+		} else {
+			audioExists = func(ctx context.Context, objectKey string) (bool, error) {
+				_, err := a.artifacts.Head(ctx, objectKey)
+				if errors.Is(err, os.ErrNotExist) || errors.Is(err, artifact.ErrNotFound) {
+					return false, nil
+				}
+				if err != nil {
+					return false, err
+				}
+				return true, nil
+			}
+		}
+	}
+
 	a.meetingWorkspace = meetingworkspace.New(meetingworkspace.Config{
 		Pool:              a.pool,
 		Logger:            a.logger,
 		PublishToRoom:     a.publishMeetingSummaryToRoom,
 		LoadMemorySummary: a.loadMeetingSummaryFromMemory,
+		AudioObjectExists: audioExists,
 	})
 }
 

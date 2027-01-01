@@ -25,6 +25,10 @@ SELECT
     capture.quick_notes_state,
     capture.quick_notes,
     capture.quick_notes_memo_fused,
+    capture.calendar_series_id,
+    capture.calendar_series_version,
+    capture.calendar_series_updated_at,
+    capture.hidden_at,
     capture.created_at,
     capture.updated_at,
     EXISTS (
@@ -199,6 +203,10 @@ type AuthorizeMeetingWorkspaceCaptureRow struct {
 	QuickNotesState                  pgtype.Text        `json:"quick_notes_state"`
 	QuickNotes                       []byte             `json:"quick_notes"`
 	QuickNotesMemoFused              bool               `json:"quick_notes_memo_fused"`
+	CalendarSeriesID                 pgtype.Text        `json:"calendar_series_id"`
+	CalendarSeriesVersion            int64              `json:"calendar_series_version"`
+	CalendarSeriesUpdatedAt          pgtype.Timestamptz `json:"calendar_series_updated_at"`
+	HiddenAt                         pgtype.Timestamptz `json:"hidden_at"`
 	CreatedAt                        pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt                        pgtype.Timestamptz `json:"updated_at"`
 	IsHidden                         bool               `json:"is_hidden"`
@@ -223,6 +231,10 @@ func (q *Queries) AuthorizeMeetingWorkspaceCapture(ctx context.Context, arg Auth
 		&i.QuickNotesState,
 		&i.QuickNotes,
 		&i.QuickNotesMemoFused,
+		&i.CalendarSeriesID,
+		&i.CalendarSeriesVersion,
+		&i.CalendarSeriesUpdatedAt,
+		&i.HiddenAt,
 		&i.CreatedAt,
 		&i.UpdatedAt,
 		&i.IsHidden,
@@ -830,7 +842,7 @@ func (q *Queries) GetMeetingMemo(ctx context.Context, arg GetMeetingMemoParams) 
 }
 
 const getMeetingSeriesTemplateDefault = `-- name: GetMeetingSeriesTemplateDefault :one
-SELECT tenant_id, owner_actor_id, calendar_series_id, template_id, length_mode, updated_at
+SELECT tenant_id, owner_actor_id, calendar_series_id, template_id, length_mode, updated_at, default_folder_id
 FROM public.meeting_series_template_defaults
 WHERE tenant_id = $1::text
   AND owner_actor_id = $2::text
@@ -853,6 +865,7 @@ func (q *Queries) GetMeetingSeriesTemplateDefault(ctx context.Context, arg GetMe
 		&i.TemplateID,
 		&i.LengthMode,
 		&i.UpdatedAt,
+		&i.DefaultFolderID,
 	)
 	return i, err
 }
@@ -956,7 +969,7 @@ func (q *Queries) GetMeetingTranscriptRevision(ctx context.Context, arg GetMeeti
 }
 
 const getMeetingWorkspacePreferences = `-- name: GetMeetingWorkspacePreferences :one
-SELECT tenant_id, owner_actor_id, auto_summarize_meetings, default_template_id, default_length_mode, auto_format_instructions, auto_format_variables, favorite_template_ids, self_speaker_display_name, self_speaker_default_speaker_id, self_speaker_wiki_contact_id, updated_at
+SELECT tenant_id, owner_actor_id, auto_summarize_meetings, default_template_id, default_length_mode, auto_format_instructions, auto_format_variables, favorite_template_ids, self_speaker_display_name, self_speaker_default_speaker_id, self_speaker_wiki_contact_id, updated_at, auto_prepare_meeting_briefs
 FROM public.meeting_workspace_preferences
 WHERE tenant_id = $1::text
   AND owner_actor_id = $2::text
@@ -983,6 +996,7 @@ func (q *Queries) GetMeetingWorkspacePreferences(ctx context.Context, arg GetMee
 		&i.SelfSpeakerDefaultSpeakerID,
 		&i.SelfSpeakerWikiContactID,
 		&i.UpdatedAt,
+		&i.AutoPrepareMeetingBriefs,
 	)
 	return i, err
 }
@@ -1083,7 +1097,7 @@ func (q *Queries) InsertMeetingTranscriptRevisionInitial(ctx context.Context, ar
 }
 
 const listMeetingOriginalTranscriptSegments = `-- name: ListMeetingOriginalTranscriptSegments :many
-SELECT segment.id, segment.event_id, segment.voice_session_id, segment.capture_session_id, segment.media_epoch, segment.lane, segment.start_offset_ms, segment.end_offset_ms, segment.text, segment.normalized_text, segment.kind, segment.accepted_at, segment.speaker_id, segment.seq, segment.superseded_at
+SELECT segment.id, segment.event_id, segment.voice_session_id, segment.capture_session_id, segment.media_epoch, segment.lane, segment.start_offset_ms, segment.end_offset_ms, segment.text, segment.normalized_text, segment.kind, segment.accepted_at, segment.speaker_id, segment.seq, segment.superseded_at, segment.capture_segment_id
 FROM public.voice_transcript_segments segment
 JOIN public.capture_sessions session
   ON session.id = segment.capture_session_id
@@ -1124,6 +1138,7 @@ func (q *Queries) ListMeetingOriginalTranscriptSegments(ctx context.Context, cap
 			&i.SpeakerID,
 			&i.Seq,
 			&i.SupersededAt,
+			&i.CaptureSegmentID,
 		); err != nil {
 			return nil, err
 		}
@@ -1136,7 +1151,7 @@ func (q *Queries) ListMeetingOriginalTranscriptSegments(ctx context.Context, cap
 }
 
 const listMeetingSeriesTemplateDefaults = `-- name: ListMeetingSeriesTemplateDefaults :many
-SELECT tenant_id, owner_actor_id, calendar_series_id, template_id, length_mode, updated_at
+SELECT tenant_id, owner_actor_id, calendar_series_id, template_id, length_mode, updated_at, default_folder_id
 FROM public.meeting_series_template_defaults
 WHERE tenant_id = $1::text
   AND owner_actor_id = $2::text
@@ -1164,6 +1179,7 @@ func (q *Queries) ListMeetingSeriesTemplateDefaults(ctx context.Context, arg Lis
 			&i.TemplateID,
 			&i.LengthMode,
 			&i.UpdatedAt,
+			&i.DefaultFolderID,
 		); err != nil {
 			return nil, err
 		}
@@ -1595,6 +1611,7 @@ INSERT INTO public.meeting_series_template_defaults (
     calendar_series_id,
     template_id,
     length_mode,
+    default_folder_id,
     updated_at
 ) VALUES (
     $1::text,
@@ -1602,21 +1619,24 @@ INSERT INTO public.meeting_series_template_defaults (
     $3::text,
     $4::text,
     $5::text,
+    $6::text,
     clock_timestamp()
 )
 ON CONFLICT (tenant_id, owner_actor_id, calendar_series_id) DO UPDATE
 SET template_id = EXCLUDED.template_id,
     length_mode = EXCLUDED.length_mode,
+    default_folder_id = EXCLUDED.default_folder_id,
     updated_at = clock_timestamp()
-RETURNING tenant_id, owner_actor_id, calendar_series_id, template_id, length_mode, updated_at
+RETURNING tenant_id, owner_actor_id, calendar_series_id, template_id, length_mode, updated_at, default_folder_id
 `
 
 type UpsertMeetingSeriesTemplateDefaultParams struct {
-	TenantID         string `json:"tenant_id"`
-	OwnerActorID     string `json:"owner_actor_id"`
-	CalendarSeriesID string `json:"calendar_series_id"`
-	TemplateID       string `json:"template_id"`
-	LengthMode       string `json:"length_mode"`
+	TenantID         string      `json:"tenant_id"`
+	OwnerActorID     string      `json:"owner_actor_id"`
+	CalendarSeriesID string      `json:"calendar_series_id"`
+	TemplateID       string      `json:"template_id"`
+	LengthMode       string      `json:"length_mode"`
+	DefaultFolderID  pgtype.Text `json:"default_folder_id"`
 }
 
 func (q *Queries) UpsertMeetingSeriesTemplateDefault(ctx context.Context, arg UpsertMeetingSeriesTemplateDefaultParams) (MeetingSeriesTemplateDefault, error) {
@@ -1626,6 +1646,7 @@ func (q *Queries) UpsertMeetingSeriesTemplateDefault(ctx context.Context, arg Up
 		arg.CalendarSeriesID,
 		arg.TemplateID,
 		arg.LengthMode,
+		arg.DefaultFolderID,
 	)
 	var i MeetingSeriesTemplateDefault
 	err := row.Scan(
@@ -1635,6 +1656,7 @@ func (q *Queries) UpsertMeetingSeriesTemplateDefault(ctx context.Context, arg Up
 		&i.TemplateID,
 		&i.LengthMode,
 		&i.UpdatedAt,
+		&i.DefaultFolderID,
 	)
 	return i, err
 }
@@ -1712,6 +1734,7 @@ INSERT INTO public.meeting_workspace_preferences (
     tenant_id,
     owner_actor_id,
     auto_summarize_meetings,
+    auto_prepare_meeting_briefs,
     default_template_id,
     default_length_mode,
     auto_format_instructions,
@@ -1725,18 +1748,20 @@ INSERT INTO public.meeting_workspace_preferences (
     $1::text,
     $2::text,
     $3::boolean,
-    $4::text,
+    $4::boolean,
     $5::text,
     $6::text,
-    $7::jsonb,
+    $7::text,
     $8::jsonb,
-    $9::text,
+    $9::jsonb,
     $10::text,
     $11::text,
+    $12::text,
     clock_timestamp()
 )
 ON CONFLICT (tenant_id, owner_actor_id) DO UPDATE
 SET auto_summarize_meetings = EXCLUDED.auto_summarize_meetings,
+    auto_prepare_meeting_briefs = EXCLUDED.auto_prepare_meeting_briefs,
     default_template_id = EXCLUDED.default_template_id,
     default_length_mode = EXCLUDED.default_length_mode,
     auto_format_instructions = EXCLUDED.auto_format_instructions,
@@ -1746,13 +1771,14 @@ SET auto_summarize_meetings = EXCLUDED.auto_summarize_meetings,
     self_speaker_default_speaker_id = EXCLUDED.self_speaker_default_speaker_id,
     self_speaker_wiki_contact_id = EXCLUDED.self_speaker_wiki_contact_id,
     updated_at = clock_timestamp()
-RETURNING tenant_id, owner_actor_id, auto_summarize_meetings, default_template_id, default_length_mode, auto_format_instructions, auto_format_variables, favorite_template_ids, self_speaker_display_name, self_speaker_default_speaker_id, self_speaker_wiki_contact_id, updated_at
+RETURNING tenant_id, owner_actor_id, auto_summarize_meetings, default_template_id, default_length_mode, auto_format_instructions, auto_format_variables, favorite_template_ids, self_speaker_display_name, self_speaker_default_speaker_id, self_speaker_wiki_contact_id, updated_at, auto_prepare_meeting_briefs
 `
 
 type UpsertMeetingWorkspacePreferencesParams struct {
 	TenantID                    string      `json:"tenant_id"`
 	OwnerActorID                string      `json:"owner_actor_id"`
 	AutoSummarizeMeetings       bool        `json:"auto_summarize_meetings"`
+	AutoPrepareMeetingBriefs    bool        `json:"auto_prepare_meeting_briefs"`
 	DefaultTemplateID           string      `json:"default_template_id"`
 	DefaultLengthMode           string      `json:"default_length_mode"`
 	AutoFormatInstructions      string      `json:"auto_format_instructions"`
@@ -1768,6 +1794,7 @@ func (q *Queries) UpsertMeetingWorkspacePreferences(ctx context.Context, arg Ups
 		arg.TenantID,
 		arg.OwnerActorID,
 		arg.AutoSummarizeMeetings,
+		arg.AutoPrepareMeetingBriefs,
 		arg.DefaultTemplateID,
 		arg.DefaultLengthMode,
 		arg.AutoFormatInstructions,
@@ -1791,6 +1818,7 @@ func (q *Queries) UpsertMeetingWorkspacePreferences(ctx context.Context, arg Ups
 		&i.SelfSpeakerDefaultSpeakerID,
 		&i.SelfSpeakerWikiContactID,
 		&i.UpdatedAt,
+		&i.AutoPrepareMeetingBriefs,
 	)
 	return i, err
 }
