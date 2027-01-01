@@ -164,7 +164,10 @@ function useGlobalDictationController(bridge: DesktopGlobalDictationBridge) {
       patch: GlobalDictationSettingsPatch,
       options?: { readonly rethrow?: boolean },
     ) => {
-      if (settingsLockRef.current) return;
+      if (settingsLockRef.current) {
+        if (options?.rethrow) throw new Error("DICTATION_SETTINGS_BUSY");
+        return;
+      }
       settingsLockRef.current = true;
       setSaving(true);
       setSaveError(false);

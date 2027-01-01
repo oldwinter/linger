@@ -10,6 +10,7 @@ import {
 import { createPortal } from "react-dom";
 
 import type { VoiceCompanionClient } from "@/features/voice-companion/api";
+import { RecordingCallAutoStopNotice } from "@/features/voice-settings/dictation-call-capture-lingerx/meeting-call-countdown-banner";
 import { useT } from "@/i18n/use-translation";
 
 import {
@@ -51,20 +52,6 @@ const LazyRecordingMemoPanel = lazy(async () => {
     await import("@/features/memory/meeting-workspace-lingerx/recording-memo-panel");
   return { default: RecordingMemoPanel };
 });
-
-const LazyRecordingCallAutoStopNotice = lazy(async () => {
-  const { RecordingCallAutoStopNotice } =
-    await import("@/features/voice-settings/dictation-call-capture-lingerx/dictation-call-capture-section");
-  return { default: RecordingCallAutoStopNotice };
-});
-
-function hasDesktopCallDetector(): boolean {
-  if (typeof window === "undefined") return false;
-  const candidate = (
-    window as { lingerDesktop?: { meetingCallDetector?: unknown } }
-  ).lingerDesktop?.meetingCallDetector;
-  return typeof candidate === "object" && candidate !== null;
-}
 
 // Inner height that keeps the docked title bar and recording controls visible.
 const collapsedPipHeight = 104;
@@ -332,17 +319,15 @@ export default function RecordingWindow({
               : undefined
       }
     >
-      {status === "recording" && hasDesktopCallDetector() ? (
-        <Suspense fallback={null}>
-          <LazyRecordingCallAutoStopNotice
-            onEndRecording={() => {
-              const latestVoice = voiceRef.current;
-              if (latestVoice) {
-                void endRecording(latestVoice).catch(() => undefined);
-              }
-            }}
-          />
-        </Suspense>
+      {status === "recording" || status === "starting" ? (
+        <RecordingCallAutoStopNotice
+          onEndRecording={() => {
+            const latestVoice = voiceRef.current;
+            if (latestVoice?.captureState.status === "recording") {
+              void endRecording(latestVoice).catch(() => undefined);
+            }
+          }}
+        />
       ) : null}
       <RecordingPanel
         autoStart={windowState.autoStart}

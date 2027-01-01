@@ -531,6 +531,73 @@ describe("GlobalDictationSection under React.StrictMode", () => {
     );
   });
 
+  it.each(["disabled", "same tick"])(
+    "keeps a shortcut retryable during a pending settings write (%s)",
+    async (race) => {
+      const { bridge, spies, getSnapshot } = createMockDictationBridge();
+      const chord = () =>
+        window.dispatchEvent(
+          new KeyboardEvent("keydown", {
+            key: "k",
+            code: "KeyK",
+            metaKey: true,
+            altKey: true,
+            shiftKey: true,
+            bubbles: true,
+            cancelable: true,
+          }),
+        );
+      let finish!: (settings: GlobalDictationSettings) => void;
+      spies.updateSettings.mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            finish = resolve;
+            if (race === "same tick") chord();
+          }),
+      );
+      render(
+        <StrictMode>
+          <GlobalDictationSection bridge={bridge} />
+        </StrictMode>,
+      );
+      const change = await screen.findByTestId(
+        "global-dictation-shortcut-change",
+      );
+      fireEvent.click(change);
+      fireEvent.click(screen.getByTestId("global-dictation-preview-switch"));
+      expect(change).toBeDisabled();
+      if (race === "disabled") {
+        act(() => {
+          expect(chord()).toBe(true);
+        });
+        expect(
+          screen.getByTestId("global-dictation-shortcut-prompt"),
+        ).toBeVisible();
+      } else {
+        expect(await screen.findByRole("alert")).toHaveTextContent(
+          "Could not save the shortcut. Try again.",
+        );
+      }
+      expect(spies.updateSettings).toHaveBeenCalledTimes(1);
+      await act(async () =>
+        finish({ ...getSnapshot(), livePreviewEnabled: false }),
+      );
+      if (race === "same tick") fireEvent.click(change);
+      await act(async () => {
+        chord();
+      });
+      expect(spies.updateSettings).toHaveBeenLastCalledWith({
+        shortcut: "CommandOrControl+Alt+Shift+K",
+      });
+      expect(
+        screen.queryByTestId("global-dictation-shortcut-error"),
+      ).toBeNull();
+      expect(
+        screen.getByTestId("global-dictation-shortcut-reset"),
+      ).toBeVisible();
+    },
+  );
+
   it("handles shortcut recording, Escape-only cancel, IME safety, reserved rejection, and reset-to-default", async () => {
     const harness = createMockDictationBridge({
       enabled: true,

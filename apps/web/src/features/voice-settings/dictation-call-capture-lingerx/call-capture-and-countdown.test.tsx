@@ -90,43 +90,13 @@ function makeCallState(
   };
 }
 
-interface MockCallDetectorHarness {
-  readonly bridge: DesktopMeetingCallDetectorBridge;
-  readonly emitState: (next: MeetingCallDetectorStateSnapshot) => void;
-  readonly emitEvent: (event: MeetingCallDetectorEvent) => void;
-  readonly spies: {
-    readonly updateSettings: ReturnType<
-      typeof vi.fn<
-        (
-          patch: MeetingCallDetectorSettingsPatch,
-        ) => Promise<MeetingCallDetectorSettings>
-      >
-    >;
-    readonly reportMeetingNoteContext: ReturnType<
-      typeof vi.fn<
-        (
-          ctx: MeetingNoteContextInput,
-        ) => Promise<MeetingCallDetectorStateSnapshot>
-      >
-    >;
-    readonly startNow: ReturnType<
-      typeof vi.fn<
-        (countdownId: string) => Promise<MeetingCallDetectorActionResult>
-      >
-    >;
-    readonly skipCurrentCall: ReturnType<
-      typeof vi.fn<
-        (countdownId: string) => Promise<MeetingCallDetectorActionResult>
-      >
-    >;
-  };
-}
+type MockCallDetectorHarness = ReturnType<typeof createMockCallDetectorBridge>;
 
 function createMockCallDetectorBridge(options?: {
   capability?: MeetingCallDetectorPlatformCapability;
   settings?: MeetingCallDetectorSettings;
   state?: Partial<MeetingCallDetectorStateSnapshot>;
-}): MockCallDetectorHarness {
+}) {
   const capability: MeetingCallDetectorPlatformCapability =
     options?.capability ?? {
       supported: true,
@@ -194,13 +164,8 @@ function createMockCallDetectorBridge(options?: {
       current = { ...current, state: "suppressed", countdown: null };
       if (cd && cd.countdownId === countdownId) {
         emitEvent({
+          ...cd,
           kind: "auto_capture_triggered",
-          countdownId,
-          sessionId: cd.sessionId,
-          meetingId: cd.meetingId,
-          detected_app: cd.detected_app,
-          transcription_destination: cd.transcription_destination,
-          providerLabel: cd.providerLabel,
           reason: "user_started_now",
           timestampMs: Date.now(),
         });
@@ -538,15 +503,16 @@ describe("MeetingCallCountdownBanner under React.StrictMode", () => {
     const harness = createMockCallDetectorBridge();
     renderBanner({ harness, speechProvider: "local" });
 
-    // Start local 5s countdown, tick down to 3s.
+    const local = makeCountdown({ countdownId: "cd-local-1" });
+    const cloud = makeCountdown({
+      countdownId: "cd-cloud-2",
+      transcription_destination: "cloud",
+      providerLabel: "Soniox Cloud",
+    });
     act(() => {
       harness.emitEvent({
         kind: "countdown_started",
-        countdown: makeCountdown({
-          countdownId: "cd-local-1",
-          countdown_seconds: 5,
-          transcription_destination: "local",
-        }),
+        countdown: local,
         timestampMs: 1_000,
       });
     });
@@ -558,11 +524,7 @@ describe("MeetingCallCountdownBanner under React.StrictMode", () => {
     act(() => {
       harness.emitEvent({
         kind: "countdown_tick",
-        countdown: makeCountdown({
-          countdownId: "cd-local-1",
-          countdown_seconds: 3,
-          transcription_destination: "local",
-        }),
+        countdown: { ...local, countdown_seconds: 3 },
         timestampMs: 3_000,
       });
     });
@@ -576,23 +538,14 @@ describe("MeetingCallCountdownBanner under React.StrictMode", () => {
     // Mid-countdown local -> cloud switch: old countdown cancelled, fresh 5s cloud countdown starts.
     act(() => {
       harness.emitEvent({
+        ...local,
         kind: "countdown_cancelled",
-        countdownId: "cd-local-1",
-        sessionId: "sess-1",
-        meetingId: "meeting-unrecorded-1",
-        detected_app: { id: "zoom", name: "Zoom" },
         transcription_destination: "cloud",
-        reason: "active_call_detected",
         timestampMs: 3_100,
       });
       harness.emitEvent({
         kind: "countdown_started",
-        countdown: makeCountdown({
-          countdownId: "cd-cloud-2",
-          countdown_seconds: 5,
-          transcription_destination: "cloud",
-          providerLabel: "Soniox Cloud",
-        }),
+        countdown: cloud,
         timestampMs: 3_101,
       });
     });
@@ -616,13 +569,8 @@ describe("MeetingCallCountdownBanner under React.StrictMode", () => {
     // Duplicate auto_capture_triggered events with same countdownId open recording strictly ONCE.
     act(() => {
       const trigger: MeetingCallDetectorEvent = {
+        ...cloud,
         kind: "auto_capture_triggered",
-        countdownId: "cd-cloud-2",
-        sessionId: "sess-1",
-        meetingId: "meeting-unrecorded-1",
-        detected_app: { id: "zoom", name: "Zoom" },
-        transcription_destination: "cloud",
-        providerLabel: "Soniox Cloud",
         reason: "countdown_completed",
         timestampMs: 8_100,
       };
@@ -673,19 +621,95 @@ describe("MeetingCallCountdownBanner under React.StrictMode", () => {
     expect(screen.queryByTestId("meeting-call-countdown-banner")).toBeNull();
     act(() => {
       harness.emitEvent({
+        ...countdown,
         kind: "auto_capture_triggered",
-        countdownId: countdown.countdownId,
-        sessionId: countdown.sessionId,
-        meetingId: countdown.meetingId,
-        detected_app: countdown.detected_app,
-        transcription_destination: countdown.transcription_destination,
-        providerLabel: countdown.providerLabel,
         reason: "countdown_completed",
         timestampMs: 6_000,
       });
     });
     expect(openSpy).not.toHaveBeenCalled();
   });
+
+  it.each(["resolve", "reject", "cancel"])(
+    "suppresses late events and snapshots for only the skipped or cancelled call (%s)",
+    async (outcome) => {
+      const harness = createMockCallDetectorBridge();
+      const { emitEvent, emitState, spies } = harness;
+      const open = vi.fn();
+      setOpenRecordingWindowForTest(open);
+      const cd = makeCountdown({ transcription_destination: "cloud" });
+      const next = makeCountdown({ countdownId: "cd-2" });
+      const stale = makeCallState({ state: "countdown", countdown: cd });
+      let settle!: () => void;
+      spies.skipCurrentCall.mockImplementationOnce(
+        () =>
+          new Promise((resolve, reject) => {
+            settle = () =>
+              outcome === "reject"
+                ? reject(new Error("offline"))
+                : resolve({ ok: true, state: makeCallState() });
+          }),
+      );
+      const banner = () =>
+        screen.queryByTestId("meeting-call-countdown-banner");
+      const emit = (event: MeetingCallDetectorEvent) =>
+        act(() => emitEvent(event));
+      const start = (countdown: MeetingCallCountdownPayload) =>
+        emit({ kind: "countdown_started", countdown, timestampMs: 1 });
+      const trigger = (countdown: MeetingCallCountdownPayload) =>
+        emit({
+          ...countdown,
+          kind: "auto_capture_triggered",
+          reason: "countdown_completed",
+          timestampMs: 2,
+        });
+      const replay = () => {
+        trigger(cd);
+        expect(open).not.toHaveBeenCalled();
+        start(cd);
+        expect(banner()).toBeNull();
+        emit({ kind: "countdown_tick", countdown: cd, timestampMs: 3 });
+        expect(banner()).toBeNull();
+        act(() => emitState(stale));
+        expect(banner()).toBeNull();
+      };
+      const { unmount } = renderBanner({ harness });
+      start(cd);
+      if (outcome === "cancel") {
+        emit({
+          ...cd,
+          kind: "countdown_cancelled",
+          reason: "user_skipped",
+          timestampMs: 2,
+        });
+      } else {
+        fireEvent.click(screen.getByTestId("meeting-call-countdown-skip"));
+        expect(spies.skipCurrentCall).toHaveBeenCalledExactlyOnceWith(
+          cd.countdownId,
+        );
+        expect(banner()).toBeNull();
+        replay();
+        await act(async () => settle());
+      }
+      replay();
+      unmount();
+      await act(async () => {
+        renderBanner({ harness });
+      });
+      expect(banner()).toBeNull();
+      trigger(cd);
+      expect(open).not.toHaveBeenCalled();
+      start(next);
+      act(() => emitState(stale));
+      expect(
+        screen.getByTestId("meeting-call-countdown-banner"),
+      ).toHaveAttribute("data-countdown-destination", "local");
+      trigger(next);
+      expect(open).toHaveBeenCalledExactlyOnceWith({ autoStart: true });
+      start(next);
+      expect(banner()).toBeNull();
+    },
+  );
 
   it("blocks same-tick double clicks on Start now and supports Skip this call", async () => {
     let resolveStart!: (value: MeetingCallDetectorActionResult) => void;
@@ -738,7 +762,7 @@ describe("MeetingCallCountdownBanner under React.StrictMode", () => {
 });
 
 describe("RecordingWindow call-end auto-stop integration under React.StrictMode", () => {
-  it("shows grace notice on auto_stop_pending, clears on auto_stop_cancelled, and calls endRecording once per sessionId", async () => {
+  function renderRecording(meetingId?: string) {
     const harness = createMockCallDetectorBridge();
     defineGlobalProperty(window, "lingerDesktop", {
       configurable: true,
@@ -795,18 +819,89 @@ describe("RecordingWindow call-end auto-stop integration under React.StrictMode"
 
     const subscribeSpy = vi.spyOn(harness.bridge, "subscribeEvents");
 
-    render(
+    const tree = (id?: string, recording = true) => (
       <StrictMode>
         <QueryClientProvider client={queryClient}>
           <TeamHubRuntimeProvider runtime={runtime}>
-            <VoiceControlContext value={voice}>
+            <VoiceControlContext
+              value={
+                recording
+                  ? voice
+                  : { ...voice, captureState: { status: "idle" } }
+              }
+            >
+              {id && (
+                <MeetingCallCountdownBanner
+                  isUnrecordedNote
+                  meetingId={id}
+                  tenantId="tenant-northstar"
+                />
+              )}
               <RecordingWindow />
             </VoiceControlContext>
           </TeamHubRuntimeProvider>
         </QueryClientProvider>
-      </StrictMode>,
+      </StrictMode>
     );
+    const view = render(tree(meetingId));
+    return {
+      harness,
+      leavePage,
+      subscribeSpy,
+      unmount: view.unmount,
+      update: (id?: string, recording = true) =>
+        view.rerender(tree(id, recording)),
+    };
+  }
 
+  it.each(["stop", "close", "return"])(
+    "preserves recording across note switches and detachment until %s",
+    async (end) => {
+      const { harness, update, unmount } = renderRecording("m1");
+      const report = harness.spies.reportMeetingNoteContext;
+      const context = (meetingId: string | null, isRecording: boolean) => ({
+        meetingId,
+        isRecording,
+        isUnrecordedNote: !!meetingId && !isRecording,
+      });
+      const expectNote = (id: string, recording = true) =>
+        waitFor(() =>
+          expect(report).toHaveBeenLastCalledWith(context(id, recording)),
+        );
+      await expectNote("m1");
+      expect(report).toHaveBeenCalledTimes(1);
+      update("m1", false);
+      await expectNote("m1", false);
+      report.mockClear();
+      update("m1");
+      await expectNote("m1");
+      update("m2");
+      await expectNote("m2");
+      update();
+      expect(report.mock.calls).toEqual([
+        [context("m1", true)],
+        [context(null, true)],
+        [context("m2", true)],
+        [context(null, true)],
+      ]);
+      report.mockClear();
+      if (end === "return") {
+        update("m3");
+        await expectNote("m3");
+      }
+      if (end === "close") unmount();
+      else update(end === "return" ? "m3" : undefined, false);
+      await waitFor(() =>
+        expect(report).toHaveBeenLastCalledWith(
+          context(end === "return" ? "m3" : null, false),
+        ),
+      );
+      expect(report).toHaveBeenCalledTimes(end === "return" ? 2 : 1);
+    },
+  );
+
+  it("shows grace notice on auto_stop_pending, clears on auto_stop_cancelled, and calls endRecording once per sessionId", async () => {
+    const { harness, subscribeSpy, leavePage } = renderRecording();
     await waitFor(() => expect(subscribeSpy).toHaveBeenCalled());
 
     act(() => {

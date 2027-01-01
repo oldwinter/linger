@@ -1,6 +1,12 @@
 import { Alert02Icon, Mic01Icon } from "@hugeicons/core-free-icons";
 import { useQuery } from "@tanstack/react-query";
-import { useEffect, useEffectEvent, useRef, useState } from "react";
+import {
+  useEffect,
+  useEffectEvent,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
@@ -23,6 +29,66 @@ import {
   dictationCallCaptureMessages as m,
   useDictationT,
 } from "./dictation-call-capture-copy";
+
+// A note owns the meeting identity. The recording window can outlive that note.
+// Keep consent decisions with the Desktop bridge across route remounts.
+interface CallSession {
+  note: MeetingNoteContextInput | null;
+  reported: MeetingNoteContextInput | null;
+  windowRecording: boolean;
+  suppressed: Set<string>;
+}
+
+const sessions = new WeakMap<DesktopMeetingCallDetectorBridge, CallSession>();
+
+function sessionFor(bridge: DesktopMeetingCallDetectorBridge): CallSession {
+  let session = sessions.get(bridge);
+  if (!session) {
+    session = {
+      note: null,
+      reported: null,
+      windowRecording: false,
+      suppressed: new Set(),
+    };
+    sessions.set(bridge, session);
+  }
+  return session;
+}
+
+function reportContext(
+  bridge: DesktopMeetingCallDetectorBridge,
+  recording?: boolean,
+) {
+  const session = sessionFor(bridge);
+  const { note, reported } = session;
+  const isRecording = recording ?? session.windowRecording;
+  const payload = note ?? {
+    meetingId: null,
+    isRecording,
+    isUnrecordedNote: false,
+  };
+  if (reported === payload) return;
+  if (!note && !reported?.meetingId && reported?.isRecording === isRecording)
+    return;
+  session.reported = payload;
+  void bridge.reportMeetingNoteContext(payload).catch(() => {
+    if (session.reported === payload) session.reported = null;
+  });
+}
+
+function suppressCountdown(
+  bridge: DesktopMeetingCallDetectorBridge,
+  id: string,
+) {
+  const { suppressed } = sessionFor(bridge);
+  if (suppressed.has(id)) return false;
+  suppressed.add(id);
+  if (suppressed.size > 64) {
+    const oldest = suppressed.values().next();
+    if (!oldest.done) suppressed.delete(oldest.value);
+  }
+  return true;
+}
 
 export interface MeetingCallCountdownBannerProps {
   readonly isUnrecordedNote: boolean;
@@ -83,14 +149,14 @@ function MeetingCallCountdownBannerActive({
 
   const [countdown, setCountdown] =
     useState<MeetingCallCountdownPayload | null>(null);
-  const [actionPending, setActionPending] = useState<"start" | "skip" | null>(
-    null,
-  );
-  const [actionError, setActionError] = useState(false);
-
+  const [startingId, setStartingId] = useState<string | null>(null);
+  const [failedId, setFailedId] = useState<string | null>(null);
   const mountedRef = useRef(true);
-  const actionLockRef = useRef(false);
-  const handledCountdownIdsRef = useRef(new Set<string>());
+  const startingRef = useRef<string | null>(null);
+  const isRecordingRef = useRef(isRecording);
+  useLayoutEffect(() => {
+    isRecordingRef.current = isRecording;
+  }, [isRecording]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -99,47 +165,55 @@ function MeetingCallCountdownBannerActive({
     };
   }, []);
 
+  const canCapture = isUnrecordedNote && !isRecording;
   useEffect(() => {
-    const payload: MeetingNoteContextInput = {
+    const session = sessionFor(bridge);
+    const note = {
       meetingId,
       isRecording,
-      isUnrecordedNote,
+      isUnrecordedNote: canCapture,
       ...(transcriptionDestination ? { transcriptionDestination } : {}),
       ...(providerLabel ? { providerLabel } : {}),
     };
-    void bridge.reportMeetingNoteContext(payload).catch(() => undefined);
+    session.note = note;
+    // Let portal and note effects settle before publishing a new owner.
+    queueMicrotask(() => {
+      if (session.note === note) reportContext(bridge);
+    });
   }, [
     bridge,
+    canCapture,
     isRecording,
-    isUnrecordedNote,
     meetingId,
     providerLabel,
     transcriptionDestination,
   ]);
 
-  // A route change must cancel the countdown without waiting for the next poll.
   useEffect(() => {
     return () => {
-      void bridge
-        .reportMeetingNoteContext({
-          meetingId: null,
-          isRecording: false,
-          isUnrecordedNote: false,
-        })
-        .catch(() => undefined);
+      const session = sessionFor(bridge);
+      if (session.note?.meetingId !== meetingId) return;
+      session.note = null;
+      if (session.reported?.meetingId === meetingId) {
+        reportContext(bridge, isRecordingRef.current);
+      }
     };
   }, [bridge, meetingId]);
 
-  // The note can gain a recording while a Desktop event is in flight.
-  const canCapture = isUnrecordedNote && !isRecording;
-  const startCapture = useEffectEvent((countdownId: string) => {
-    if (handledCountdownIdsRef.current.has(countdownId)) return;
-    handledCountdownIdsRef.current.add(countdownId);
+  const startCapture = useEffectEvent(() => {
     if (canCapture) openRecordingWindow({ autoStart: true });
   });
 
   useEffect(() => {
     let ignoreInitialState = false;
+    const { suppressed } = sessionFor(bridge);
+    function applySnapshot(
+      next: MeetingCallCountdownPayload | null | undefined,
+    ) {
+      if (next && suppressed.has(next.countdownId)) return;
+      ignoreInitialState = true;
+      setCountdown(next?.meetingId === meetingId ? next : null);
+    }
 
     const offEvents = bridge.subscribeEvents((event) => {
       if (!mountedRef.current) return;
@@ -148,42 +222,37 @@ function MeetingCallCountdownBannerActive({
         event.kind === "countdown_tick"
       ) {
         if (event.countdown.meetingId !== meetingId) return;
-        ignoreInitialState = true;
-        setActionError(false);
-        setCountdown(event.countdown);
+        applySnapshot(event.countdown);
         return;
       }
       if (
         event.kind === "countdown_cancelled" ||
         event.kind === "auto_capture_triggered"
       ) {
-        if (event.meetingId !== null && event.meetingId !== meetingId) return;
-        ignoreInitialState = true;
+        if (
+          event.kind === "auto_capture_triggered" &&
+          event.meetingId !== meetingId
+        )
+          return;
+        if (!suppressCountdown(bridge, event.countdownId)) return;
         setCountdown((current) =>
           current?.countdownId === event.countdownId ? null : current,
         );
-        if (event.kind === "auto_capture_triggered")
-          startCapture(event.countdownId);
+        if (event.kind === "auto_capture_triggered") startCapture();
       }
     });
 
     const offState = bridge.subscribeState((rawState) => {
       const normalized = normalizeCallDetectorState(rawState);
       if (!mountedRef.current || !normalized) return;
-      ignoreInitialState = true;
-      setCountdown(
-        normalized.countdown?.meetingId === meetingId
-          ? normalized.countdown
-          : null,
-      );
+      applySnapshot(normalized.countdown);
     });
 
     void bridge
       .getState()
       .then((rawInitial) => {
         if (ignoreInitialState) return;
-        const initial = normalizeCallDetectorState(rawInitial)?.countdown;
-        setCountdown(initial?.meetingId === meetingId ? initial : null);
+        applySnapshot(normalizeCallDetectorState(rawInitial)?.countdown);
       })
       .catch(() => undefined);
 
@@ -195,61 +264,51 @@ function MeetingCallCountdownBannerActive({
   }, [bridge, meetingId]);
 
   if (!canCapture || countdown?.meetingId !== meetingId) return null;
-  const currentCountdown = countdown;
+  const { countdownId } = countdown;
 
   async function handleStartNow() {
-    if (actionLockRef.current) return;
-    actionLockRef.current = true;
-    setActionPending("start");
-    setActionError(false);
+    if (
+      startingRef.current === countdownId ||
+      sessionFor(bridge).suppressed.has(countdownId)
+    )
+      return;
+    startingRef.current = countdownId;
+    setStartingId(countdownId);
+    setFailedId(null);
     try {
-      const result = await bridge.startNow(currentCountdown.countdownId);
-      if (!mountedRef.current) return;
+      const result = await bridge.startNow(countdownId);
       if (
         !result.ok &&
-        result.state?.countdown?.countdownId === currentCountdown.countdownId
+        result.state?.countdown?.countdownId === countdownId &&
+        mountedRef.current
       ) {
-        setActionError(true);
+        setFailedId(countdownId);
       }
     } catch {
-      if (mountedRef.current) setActionError(true);
+      if (mountedRef.current) setFailedId(countdownId);
     } finally {
-      actionLockRef.current = false;
-      setActionPending(null);
+      if (startingRef.current === countdownId) {
+        startingRef.current = null;
+        if (mountedRef.current) setStartingId(null);
+      }
     }
   }
 
-  async function handleSkipCall() {
-    if (actionLockRef.current) return;
-    actionLockRef.current = true;
-    setActionPending("skip");
-    setActionError(false);
-    try {
-      const result = await bridge.skipCurrentCall(currentCountdown.countdownId);
-      if (!mountedRef.current) return;
-      if (result.ok) {
-        setCountdown((current) =>
-          current && current.countdownId === currentCountdown.countdownId
-            ? null
-            : current,
-        );
-      } else {
-        setActionError(true);
-      }
-    } catch {
-      if (mountedRef.current) setActionError(true);
-    } finally {
-      actionLockRef.current = false;
-      setActionPending(null);
-    }
+  function handleSkipCall() {
+    if (!suppressCountdown(bridge, countdownId)) return;
+    setCountdown((current) =>
+      current?.countdownId === countdownId ? null : current,
+    );
+    // A failed IPC request cannot revoke the user's decision to skip this call.
+    void bridge.skipCurrentCall(countdownId).catch(() => undefined);
   }
 
   return (
     <CountdownBannerCard
-      actionError={actionError}
-      actionPending={actionPending}
-      countdown={currentCountdown}
-      onSkipCall={() => void handleSkipCall()}
+      actionError={failedId === countdownId}
+      starting={startingId === countdownId}
+      countdown={countdown}
+      onSkipCall={handleSkipCall}
       onStartNow={() => void handleStartNow()}
     />
   );
@@ -257,13 +316,13 @@ function MeetingCallCountdownBannerActive({
 
 function CountdownBannerCard({
   actionError,
-  actionPending,
+  starting,
   countdown,
   onSkipCall,
   onStartNow,
 }: {
   readonly actionError: boolean;
-  readonly actionPending: "start" | "skip" | null;
+  readonly starting: boolean;
   readonly countdown: MeetingCallCountdownPayload;
   readonly onSkipCall: () => void;
   readonly onStartNow: () => void;
@@ -345,8 +404,8 @@ function CountdownBannerCard({
           <div className="flex shrink-0 flex-wrap items-center gap-2">
             <Button
               data-testid="meeting-call-countdown-start-now"
-              disabled={actionPending !== null}
-              loading={actionPending === "start"}
+              disabled={starting}
+              loading={starting}
               onClick={onStartNow}
               size="compact"
               tone="primary"
@@ -356,8 +415,7 @@ function CountdownBannerCard({
             <Button
               data-testid="meeting-call-countdown-skip"
               data-voice-risk="never"
-              disabled={actionPending !== null}
-              loading={actionPending === "skip"}
+              disabled={starting}
               onClick={onSkipCall}
               size="compact"
               tone="secondary"
@@ -406,6 +464,18 @@ export function RecordingCallAutoStopNotice({
   } | null>(null);
   const handledSessionsRef = useRef(new Set<string>());
   const endRecording = useEffectEvent(onEndRecording);
+
+  useEffect(() => {
+    if (!bridge) return;
+    const session = sessionFor(bridge);
+    session.windowRecording = true;
+    queueMicrotask(() => reportContext(bridge));
+    return () => {
+      session.windowRecording = false;
+      // The note may also change or detach in this commit, or StrictMode may remount us.
+      queueMicrotask(() => reportContext(bridge));
+    };
+  }, [bridge]);
 
   useEffect(() => {
     if (!bridge) return;

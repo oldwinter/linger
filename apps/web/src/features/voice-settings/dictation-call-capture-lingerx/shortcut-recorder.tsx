@@ -48,7 +48,7 @@ export function ShortcutRecorder({
   }, []);
 
   useEffect(() => {
-    if (!recording) return;
+    if (!recording || disabled) return;
     function onKeyDown(event: KeyboardEvent) {
       const captured = captureDictationShortcutEvent(event, platform);
       if (captured.kind === "ignored") return;
@@ -84,7 +84,7 @@ export function ShortcutRecorder({
 
     window.addEventListener("keydown", onKeyDown, true);
     return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [onSaveShortcut, platform, recording]);
+  }, [disabled, onSaveShortcut, platform, recording]);
 
   const display = formatDictationShortcutDisplay(shortcut, platform);
   const isCustom =
