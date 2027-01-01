@@ -42,6 +42,7 @@ import { isPlainRecord, safeString } from "@/lib/payload-records";
 
 import { companionMessages as m } from "./companion.messages";
 import { formatCompanionError } from "./companion-error";
+import { IntranetTunnelCard } from "./intranet-tunnel-card-lingerx";
 import {
   formatCompanionBytes,
   invalidateCompanionQueries,
@@ -250,6 +251,13 @@ export function CompanionRemoteSection({
       description={t(vl.remoteSectionDescription)}
       title={t(m.remoteSectionTitle)}
     >
+      <IntranetTunnelCard
+        key={tenantId}
+        tenantId={tenantId}
+        localClient={localClient}
+        enabled={status.intranet_tunnel_enabled === true}
+        airGapped={status.air_gapped}
+      />
       <CompanionCard>
         <div className="space-y-2.5 px-4 py-3">
           <p className="text-xs font-medium text-muted-foreground">

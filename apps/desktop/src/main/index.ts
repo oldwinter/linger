@@ -1637,6 +1637,11 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
       piPrewarmer,
       mobileCompanion,
       tailscaleMesh,
+      tunnelControlToken: () =>
+        resolveTeamHubLocalControlToken(
+          localServer.home?.trim() || home,
+          process.env,
+        ),
       syncManualVirtualNetHosts: (hosts, syncRequest) =>
         syncManualVirtualNetHostsToTeamHub({
           serverUrl: config.get().serverUrl,

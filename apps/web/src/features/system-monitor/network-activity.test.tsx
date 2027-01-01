@@ -14,9 +14,13 @@ import {
   observeBrowser,
   type ActivityEvent,
 } from "@/features/teamhub/network-observation";
+import { resetLanguageForTest, setLanguage } from "@/i18n/language";
+import zhTunnel from "@/i18n/locales/lingerx/intranet-tunnel.zh-CN.json";
+import { useT } from "@/i18n/use-translation";
 import { createHttpTeamHubClient } from "@/features/teamhub/teamhub-client";
 import { activityWindow, byteLabel, requests } from "./network-activity";
 import NetworkActivityPanel from "./network-activity-panel";
+import { label } from "./network-activity-shared";
 
 const base: ActivityEvent = {
   id: "one",
@@ -548,4 +552,36 @@ it("bounds concurrent paths and paginates without losing distinct turns or same-
   expect(document.querySelectorAll(".network-detail")).toHaveLength(40);
   fireEvent.click(screen.getByRole("button", { name: /More requests/ }));
   expect(document.querySelectorAll(".network-detail")).toHaveLength(50);
+});
+
+it("renders the tunnel name and combines active and terminal updates once", async () => {
+  function Kind() {
+    const t = useT();
+    return <span>{t(label("intranet_tunnel"))}</span>;
+  }
+  await setLanguage("zh-CN");
+  try {
+    render(<Kind />);
+    expect(screen.getByText(zhTunnel.intranetTunnel.title)).toBeVisible();
+    const active = {
+      ...base,
+      source: "relay",
+      kind: "intranet_tunnel",
+      state: "active",
+      sent: 0,
+      received: 0,
+    };
+    for (const state of ["complete", "cancelled"]) {
+      const ended = {
+        ...active,
+        state,
+        at: active.at + 1,
+        sent: 18,
+        received: 42,
+      };
+      expect(requests([active, ended])).toEqual([ended]);
+    }
+  } finally {
+    resetLanguageForTest();
+  }
 });

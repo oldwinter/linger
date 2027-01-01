@@ -182,6 +182,10 @@ func (st *stream) grantSendWindow(increment uint32) {
 // next blocks until the phone sends a message, ends its input (io.EOF), or
 // the stream is abandoned.
 func (st *stream) next() (inbound, error) {
+	return st.nextWithContext(st.ctx)
+}
+
+func (st *stream) nextWithContext(ctx context.Context) (inbound, error) {
 	st.mu.Lock()
 	for len(st.queue) == 0 && !st.inputDone && !st.inputClosed && st.err == nil {
 		st.cond.Wait()
@@ -219,7 +223,7 @@ func (st *stream) next() (inbound, error) {
 	}
 	st.mu.Unlock()
 	if increment > 0 {
-		_ = st.session.emitUrgent(st.ctx, frameWindow, st.id, windowPayload(uint32(increment)))
+		_ = st.session.emitUrgent(ctx, frameWindow, st.id, windowPayload(uint32(increment)))
 	}
 	return item, nil
 }

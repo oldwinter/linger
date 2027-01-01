@@ -1,5 +1,6 @@
 import { useRef } from "react";
 import { Button } from "@/components/ui/button";
+import { intranetTunnelMessages } from "@/features/companion/intranet-tunnel.messages";
 import { citationsLingerxMessages } from "@/features/helpers/citations-lingerx/citations-lingerx.messages";
 import { cliToolsNetworkSourceMessages } from "@/features/settings/tools-lingerx/cli-tools-lingerx/cli-tools-network-source.messages";
 import { unifiedGatewayMessages } from "@/features/unified-gateway/unified-gateway.messages";
@@ -23,6 +24,7 @@ const names = {
   stream: m.stream,
   sync: m.sync,
   relay: m.relay,
+  intranet_tunnel: intranetTunnelMessages.title,
   trust_a2a: m.trustA2A,
   garden: m.garden,
   companion: m.companion,

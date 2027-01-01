@@ -68,6 +68,10 @@ func (s *session) dispatchRequest(st *stream, raw []byte) {
 	}
 	method := strings.ToUpper(head.Method)
 	writer := &responseWriter{session: s, stream: st, header: http.Header{}}
+	if target.Path == TunnelControlPath || target.Path == tunnelPath {
+		s.rejectTunnelRequest(writer, target.Path)
+		return
+	}
 	if hasUnsafeGatewayPath(rawPathPart) || !allowed(method, target.Path) || strings.Contains(rawQueryPart, "%00") {
 		writer.Header().Set("Content-Type", "application/json")
 		writer.WriteHeader(http.StatusNotFound)

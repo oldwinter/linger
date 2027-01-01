@@ -32653,6 +32653,7 @@ export interface components {
       vault_unlocked: boolean;
       sync_enabled: boolean;
       relay_enabled: boolean;
+      intranet_tunnel_enabled?: boolean;
       air_gapped: boolean;
       air_gapped_by_env: boolean;
       custom_entitlement_public_key: string;

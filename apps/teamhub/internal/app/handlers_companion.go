@@ -570,7 +570,9 @@ func (a *App) toCompanionStatusResponseForRequest(r *http.Request, s companioncl
 	for _, g := range s.Gardens {
 		gardens = append(gardens, toCompanionGardenDeployment(g))
 	}
+	enabled := a.mobileGateway != nil && a.mobileGateway.IntranetTunnel().Enabled
 	return httpapi.CompanionStatusResponse{
+		IntranetTunnelEnabled:      &enabled,
 		Mode:                       httpapi.CompanionMode(s.Mode),
 		EndpointUrl:                s.EndpointURL,
 		VaultId:                    s.VaultID,

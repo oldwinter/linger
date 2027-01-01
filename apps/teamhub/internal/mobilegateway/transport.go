@@ -456,6 +456,8 @@ func (g *Gateway) ServeLAN(ctx context.Context, listener net.Listener) {
 	)
 	mux := http.NewServeMux()
 	limits := newLANLimits()
+	// There is no direct tunnel upgrade, even for local callers.
+	mux.HandleFunc(tunnelPath, g.rejectDirectTunnel)
 	mux.HandleFunc("GET /v1/connect/{host}", func(w http.ResponseWriter, r *http.Request) {
 		if r.PathValue("host") != g.HostID() {
 			http.NotFound(w, r)
@@ -490,7 +492,10 @@ func (g *Gateway) ServeLAN(ctx context.Context, listener net.Listener) {
 			networkactivity.SourceRelay,
 			"lan",
 		)
-		g.serve(serveCtx, newWSWireWithSocket(conn, sock), "lan")
+		// Browser-originated sessions may still use the existing Web client.
+		// Never let a socket head erase the actual HTTP upgrade's Origin.
+		parent := context.WithValue(serveCtx, tunnelOriginKey{}, len(r.Header.Values("Origin")) > 0)
+		g.serve(parent, newWSWireWithSocket(conn, sock), "lan")
 	})
 	server := &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
 	afterDone := make(chan struct{})
