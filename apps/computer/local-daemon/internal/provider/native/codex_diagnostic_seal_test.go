@@ -74,6 +74,9 @@ func reusedCodexDiagnosticSizes(t *testing.T, logDir string, logger1, logger2 *s
 	if out.Status != statusCompleted {
 		t.Fatalf("second status = %s error = %s", out.Status, out.Error)
 	}
+	if fake.launchCount() != 1 {
+		t.Fatalf("launches = %d, want 1 reused resident", fake.launchCount())
+	}
 	if _, err := StopParkedResidentsForContext("context-reused"); err != nil {
 		t.Fatal(err)
 	}

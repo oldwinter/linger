@@ -168,13 +168,17 @@ type residency struct {
 	mu sync.Mutex
 	// prestart marks a process a provider prepare parked that no Run has
 	// taken yet. Only adoption and the idle reclaim treat it differently.
-	prestart          bool
-	parked            bool
-	pid               int
-	provider          string
-	consumerOpID      string
-	aliveFn           func() bool
-	owner             *slog.Logger
+	prestart     bool
+	parked       bool
+	pid          int
+	provider     string
+	consumerOpID string
+	aliveFn      func() bool
+	owner        *slog.Logger
+	// parkedOwner is the logger of the Operation that parked this resident.
+	// take must not replace it with the incoming Operation's logger: a recycle
+	// seals parkedOwner, and sealing the incoming logger drops that Operation.
+	parkedOwner       *slog.Logger
 	lineageRegistered bool
 
 	homeLeaseMu sync.Mutex
@@ -634,6 +638,19 @@ func (r *residency) setOwner(logger *slog.Logger) {
 	r.mu.Unlock()
 }
 
+func (r *residency) setParkedOwner(logger *slog.Logger) {
+	r.mu.Lock()
+	r.parkedOwner = logger
+	r.mu.Unlock()
+}
+
+// parkedLogger is the logger of the Operation that parked this resident.
+func (r *residency) parkedLogger() *slog.Logger {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.parkedOwner
+}
+
 // loggerOr is the owner logger, else fallback (which may be nil).
 func (r *residency) loggerOr(fallback *slog.Logger) *slog.Logger {
 	r.mu.Lock()
@@ -1036,6 +1053,7 @@ func (t *residentTable[P]) park(p P, fence releaseFence, prestart bool, logger *
 	t.mu.Unlock()
 
 	parked = true
+	res.setParkedOwner(logger)
 	t.note(res.loggerOr(logger), p, "parked", "turn_completed", nil, false)
 	// Cap victims are other Contexts' processes; their recycle is not work
 	// this Operation did to get its own.

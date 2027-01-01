@@ -447,7 +447,7 @@ func (p *codexProcess) confirmIf(confirmed bool, logger *slog.Logger) bool {
 	// last writer of its Runtime home.
 	if detached {
 		closeDiagnosticLogger(baseLog)
-		closeDiagnosticLogger(p.res.loggerOr(nil))
+		closeDiagnosticLogger(p.res.parkedLogger())
 	}
 	return true
 }
