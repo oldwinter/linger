@@ -336,6 +336,7 @@ export interface AgentManagerApplicationOptions {
   /** Optional mutable workspace MEMORY.md store reconciled on each run terminal. */
   readonly agentMemoryFileStore?: AgentMemoryFileStore;
   /** Independent sidecar soul-growth service; off when absent. */
+  readonly crystal?: BuiltinFeatureServices["crystal"];
   readonly soulGrowth?: BuiltinFeatureServices["soulGrowth"];
   /** Local zero-privacy Rearview trail ledger directory; off when absent. */
   readonly rearviewDir?: string;
@@ -721,6 +722,7 @@ export const createAgentManagerApplication = (
       ...(agentMemoryServices
         ? { agentMemory: agentMemoryServices.featureDeps }
         : {}),
+      ...(options.crystal ? { crystal: options.crystal } : {}),
       ...(options.soulGrowth ? { soulGrowth: options.soulGrowth } : {}),
       // Manual actions and user-selected thresholds are opt-in. Preserve the
       // extraction prerequisite for unsolicited periodic compaction.

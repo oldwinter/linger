@@ -2,6 +2,7 @@
 import * as agentMemory from "./agent-memory/feature.js";
 import * as contextInstructions from "./context-instructions/feature.js";
 import * as contextRestart from "./context-restart/feature.js";
+import * as crystalLingerx from "./crystal-lingerx/feature.js";
 import * as emojiReaction from "./emoji-reaction/feature.js";
 import * as flashback from "./flashback/feature.js";
 import * as inboxSource from "./inbox-source/feature.js";
@@ -28,6 +29,7 @@ export const AGENT_FEATURE_MODULES = {
   "agent-memory": agentMemory,
   "context-instructions": contextInstructions,
   "context-restart": contextRestart,
+  "crystal-lingerx": crystalLingerx,
   "emoji-reaction": emojiReaction,
   flashback: flashback,
   "inbox-source": inboxSource,
