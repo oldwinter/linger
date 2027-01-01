@@ -43,9 +43,10 @@ func saturatingAddOMLXBytes(a, b uint64) uint64 {
 //     DetectHostUnifiedMemory is consulted and its Metal working-set ceiling
 //     (including live iogpu.wired_limit_mb caps on Darwin) is adopted whenever
 //     the live host physical memory matches cfg.TotalMemoryBytes.
-//  3. When both TotalMemoryBytes and DetectUnifiedMemory are unset (for example
-//     non-Apple-Silicon hosts or unconfigured test fixtures), zeros are
-//     returned so safeBudget == 0 graceful behavior is preserved.
+//  3. When the resolved physical total is 0 (for example non-Apple-Silicon
+//     hosts, unconfigured test fixtures, or partial zero-RAM samples), zeros
+//     are returned so safeBudget == 0 graceful behavior is preserved and
+//     unpaired Metal limits are never adopted.
 func resolveOMLXUnifiedMemory(cfg OMLXConfig) (totalBytes, metalWorkingSetBytes uint64) {
 	totalBytes = cfg.TotalMemoryBytes
 	metalWorkingSetBytes = cfg.MetalWorkingSetBytes
@@ -55,11 +56,17 @@ func resolveOMLXUnifiedMemory(cfg OMLXConfig) (totalBytes, metalWorkingSetBytes 
 			totalBytes = detTotal
 		}
 		if metalWorkingSetBytes == 0 {
-			metalWorkingSetBytes = detMetal
+			metalWorkingSetBytes = liveHostMetalForTotal(totalBytes, detTotal, detMetal)
+		}
+		if totalBytes == 0 {
+			return 0, 0
 		}
 		return totalBytes, metalWorkingSetBytes
 	}
-	if totalBytes > 0 && metalWorkingSetBytes == 0 {
+	if totalBytes == 0 {
+		return 0, 0
+	}
+	if metalWorkingSetBytes == 0 {
 		detTotal, detMetal := detectLiveHostUnifiedMemory()
 		if liveMetal := liveHostMetalForTotal(totalBytes, detTotal, detMetal); liveMetal > 0 {
 			metalWorkingSetBytes = liveMetal
@@ -99,7 +106,9 @@ func resolveOMLXBackendsUnifiedMemory(backends []*OMLXBackend) omlxBackendsUnifi
 		cfg := b.Config()
 		allInjected = allInjected && cfg.DetectUnifiedMemory != nil
 		bTotal, bMetal := resolveOMLXUnifiedMemory(cfg)
-		res.totalBytes, res.metalWorkingSetBytes = tightenPositiveUint64(res.totalBytes, bTotal), tightenPositiveUint64(res.metalWorkingSetBytes, bMetal)
+		if bTotal > 0 {
+			res.totalBytes, res.metalWorkingSetBytes = tightenPositiveUint64(res.totalBytes, bTotal), tightenPositiveUint64(res.metalWorkingSetBytes, bMetal)
+		}
 		cfg.TotalMemoryBytes = bTotal
 		candGuard, candSafe := cfg.EffectiveMemoryGuard(), computeOMLXSafeBudgetBytes(bTotal, bMetal)
 		if !res.hasGuard || omlxGuardPrecedes(candSafe, candGuard, res.safeBudgetBytes, res.guard) {

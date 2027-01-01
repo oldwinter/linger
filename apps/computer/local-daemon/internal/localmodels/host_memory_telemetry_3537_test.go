@@ -11,8 +11,6 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
-
-	wire "github.com/simplexai-labs/linger/contracts-go/runnergateway"
 )
 
 func newTestOMLXBackendFor3537(t *testing.T, cfg OMLXConfig) *OMLXBackend {
@@ -380,265 +378,6 @@ func TestIssue3537SyntheticDetectorIsolationAndMismatchedHostGuard(t *testing.T)
 	})
 }
 
-func TestIssue3537ConcurrencyProbeUnifiedMetalParity(t *testing.T) {
-	t.Parallel()
-
-	t.Run("tighter_backend_metal_caps_mlx_and_omlx_without_relaxing_stricter_caps", func(t *testing.T) {
-		t.Parallel()
-		b12 := newTestOMLXBackendFor3537(t, OMLXConfig{
-			TotalMemoryBytes:     24 << 30,
-			MetalWorkingSetBytes: 12 << 30,
-		})
-		lib := New(Options{
-			Backends:                 []LocalModelBackend{b12},
-			HostTotalMemoryBytes:     24 << 30,
-			HostMetalWorkingSetBytes: 16 << 30, // looser than backend's 12 GiB
-		})
-		t.Cleanup(lib.Close)
-
-		// Under 24 GiB / 12 GiB Metal: SafeCeiling = 10.20 GiB, reserve = 3 GiB,
-		// so headroom threshold for concurrency=2 is 7.20 GiB.
-		snap := wire.LocalModelsSnapshot{
-			Available: true,
-			Pools:     []wire.LocalModelPool{{ID: "unified", Kind: "unified", TotalBytes: 24 << 30}},
-			Models: []wire.LocalModel{
-				{ID: "heavy-mlx", Engine: EngineMLX, Pool: "unified", State: "loaded", MemoryBytes: 9 << 30, Concurrency: uint64Ptr(4)},
-				{ID: "mid-omlx", Engine: EngineOMLX, Pool: "unified", State: "loaded", MemoryBytes: 6 << 30, Concurrency: uint64Ptr(4)},
-				{ID: "pre-capped", Engine: EngineOMLX, Pool: "unified", State: "loaded", MemoryBytes: 4 << 30, Concurrency: uint64Ptr(1)},
-			},
-		}
-		lib.reconcileProbes(context.Background(), &snap, nil)
-
-		if got := modelState(snap, "heavy-mlx"); got == nil || got.Concurrency == nil || *got.Concurrency != 1 {
-			t.Fatalf("heavy-mlx (9 GiB under 12 GiB Metal) concurrency = %+v, want 1", got)
-		}
-		if got := modelState(snap, "mid-omlx"); got == nil || got.Concurrency == nil || *got.Concurrency != 2 {
-			t.Fatalf("mid-omlx (6 GiB under 12 GiB Metal) concurrency = %+v, want 2", got)
-		}
-		if got := modelState(snap, "pre-capped"); got == nil || got.Concurrency == nil || *got.Concurrency != 1 {
-			t.Fatalf("pre-capped (existing cap 1) was relaxed: %+v", got)
-		}
-	})
-
-	t.Run("tighter_backend_total_caps_looser_library_total", func(t *testing.T) {
-		t.Parallel()
-		b16 := newTestOMLXBackendFor3537(t, OMLXConfig{
-			TotalMemoryBytes:     16 << 30,
-			MetalWorkingSetBytes: 12 << 30,
-		})
-		lib := New(Options{
-			Backends:             []LocalModelBackend{b16},
-			HostTotalMemoryBytes: 24 << 30,
-		})
-		t.Cleanup(lib.Close)
-
-		snap := wire.LocalModelsSnapshot{
-			Available: true,
-			Models: []wire.LocalModel{
-				{ID: "small-omlx", Engine: EngineOMLX, Pool: "unified", State: "loaded", MemoryBytes: 4 << 30, Concurrency: uint64Ptr(2)},
-			},
-		}
-		lib.reconcileProbes(context.Background(), &snap, nil)
-		if got := modelState(snap, "small-omlx"); got == nil || got.Concurrency == nil || *got.Concurrency != 1 {
-			t.Fatalf("16 GiB backend did not tighten 24 GiB library total to concurrency=1: %+v", got)
-		}
-	})
-
-	t.Run("synthetic_detector_isolation_and_mismatched_pool_total_guard", func(t *testing.T) {
-		t.Parallel()
-		bSyn := newTestOMLXBackendFor3537(t, OMLXConfig{
-			DetectUnifiedMemory: func() (uint64, uint64) { return 24 << 30, 0 },
-		})
-		libSyn := New(Options{
-			Backends:             []LocalModelBackend{bSyn},
-			HostTotalMemoryBytes: 24 << 30,
-		})
-		t.Cleanup(libSyn.Close)
-
-		// Under synthetic (24 GiB, 0): SafeCeiling = 15 GiB, 15 - 3 = 12 GiB >= 9 GiB -> allows 2.
-		snapSyn := wire.LocalModelsSnapshot{
-			Available: true,
-			Models: []wire.LocalModel{
-				{ID: "mid-9gib", Engine: EngineOMLX, Pool: "unified", State: "loaded", MemoryBytes: 9 << 30, Concurrency: uint64Ptr(4)},
-			},
-		}
-		libSyn.reconcileProbes(context.Background(), &snapSyn, nil)
-		if got := modelState(snapSyn, "mid-9gib"); got == nil || got.Concurrency == nil || *got.Concurrency != 2 {
-			t.Fatalf("synthetic (24 GiB, 0) concurrency = %+v, want 2", got)
-		}
-
-		// Mismatched synthetic 37 GiB pool with HostTotalMemoryBytes == 0 must not inherit live 24 GiB Metal.
-		libPool := New(Options{})
-		t.Cleanup(libPool.Close)
-		snapPool := wire.LocalModelsSnapshot{
-			Available: true,
-			Pools:     []wire.LocalModelPool{{ID: "unified", Kind: "unified", TotalBytes: 37 << 30}},
-			Models: []wire.LocalModel{
-				{ID: "big-37gib", Engine: EngineOMLX, Pool: "unified", State: "loaded", MemoryBytes: 20 << 30, Concurrency: uint64Ptr(4)},
-			},
-		}
-		libPool.reconcileProbes(context.Background(), &snapPool, nil)
-		if got := modelState(snapPool, "big-37gib"); got == nil || got.Concurrency == nil || *got.Concurrency != 4 {
-			t.Fatalf("synthetic 37 GiB pool inherited mismatched live host Metal: %+v", got)
-		}
-	})
-
-	t.Run("detect_unified_memory_runs_outside_library_mu_and_only_for_mlx_rows", func(t *testing.T) {
-		t.Parallel()
-		var detectCalls atomic.Int32
-		var lib *Library
-		b := newTestOMLXBackendFor3537(t, OMLXConfig{
-			DetectUnifiedMemory: func() (uint64, uint64) {
-				detectCalls.Add(1)
-				// Acquiring lib.mu here deadlocks immediately if reconcileProbes holds lib.mu.
-				lib.mu.Lock()
-				closed := lib.closed
-				lib.mu.Unlock()
-				if closed {
-					t.Error("library unexpectedly closed during reconcileProbes")
-				}
-				return 24 << 30, 12 << 30
-			},
-		})
-		lib = New(Options{Backends: []LocalModelBackend{b}})
-		t.Cleanup(lib.Close)
-
-		llamaSnap := wire.LocalModelsSnapshot{
-			Available: true,
-			Models: []wire.LocalModel{
-				{ID: "llama-only", Engine: "llama.cpp", Pool: "system", State: "loaded", MemoryBytes: 8 << 30, Concurrency: uint64Ptr(2)},
-			},
-		}
-		lib.reconcileProbes(context.Background(), &llamaSnap, nil)
-		if got := detectCalls.Load(); got != 0 {
-			t.Fatalf("non-MLX snapshot invoked DetectUnifiedMemory %d times, want 0", got)
-		}
-
-		mlxSnap := wire.LocalModelsSnapshot{
-			Available: true,
-			Models: []wire.LocalModel{
-				{ID: "omlx-row", Engine: EngineOMLX, Pool: "unified", State: "loaded", MemoryBytes: 9 << 30, Concurrency: uint64Ptr(4)},
-			},
-		}
-		lib.reconcileProbes(context.Background(), &mlxSnap, nil)
-		if got := detectCalls.Load(); got != 1 {
-			t.Fatalf("MLX snapshot invoked DetectUnifiedMemory %d times, want 1", got)
-		}
-		if row := modelState(mlxSnap, "omlx-row"); row == nil || row.Concurrency == nil || *row.Concurrency != 1 {
-			t.Fatalf("omlx-row not capped via outside-mu detector: %+v", row)
-		}
-	})
-}
-
-func TestIssue3537FailedBackendDoesNotWidenKitSafetyCap(t *testing.T) {
-	t.Parallel()
-
-	failingSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		http.Error(w, "service unavailable", http.StatusServiceUnavailable)
-	}))
-	t.Cleanup(failingSrv.Close)
-
-	makeKitStatus := func(poolTotal uint64, concurrency int) map[string]any {
-		row := model(testModel, "loaded")
-		row["engine"] = EngineMLX
-		row["pool"] = "unified"
-		row["fit"] = "unified"
-		row["memory_bytes"] = uint64(8 << 30)
-		row["concurrency"] = concurrency
-		runtimeRow := servingFixture(row)
-		runtimeRow["engine_family"] = EngineMLX
-		row["model_runtime"] = map[string]any{
-			"schema":      "localmodels.model-runtime/v1",
-			"model_id":    testModel,
-			"instance_id": testLoadID,
-			"revision":    "f5cd3f8f801762a4",
-			"state":       "loaded",
-			"resources": map[string]any{
-				"effective_context_window": 32768,
-				"degraded":                 false,
-				"effective_concurrency":    concurrency,
-			},
-			"inference": map[string]any{
-				"protocol":          "openai-chat",
-				"reasoning_efforts": []string{"low", "medium", "high"},
-				"vision":            false,
-				"json_schema":       "supported_streaming",
-			},
-			"optimizations": map[string]any{
-				"prefix_warmup":      false,
-				"room_warmup":        false,
-				"conversation_cache": true,
-				"prefill_progress":   false,
-			},
-		}
-		doc := status(row)
-		doc["host"].(map[string]any)["ram_total_bytes"] = poolTotal
-		doc["pools"] = []any{
-			map[string]any{
-				"id":          "unified",
-				"kind":        "unified",
-				"total_bytes": poolTotal,
-				"used_bytes":  uint64(8 << 30),
-				"holders":     []any{},
-			},
-		}
-		return doc
-	}
-
-	runCase := func(t *testing.T, withFailingBackend bool, configuredConc int) (*wire.LocalModel, PiModelBinding) {
-		t.Helper()
-		fake := newFakeTool(t)
-		fake.write("status.json", makeKitStatus(16<<30, configuredConc))
-
-		var backends []LocalModelBackend
-		if withFailingBackend {
-			backends = append(backends, newTestOMLXBackendFor3537(t, OMLXConfig{
-				BaseURL:              failingSrv.URL,
-				TotalMemoryBytes:     36 << 30,
-				MetalWorkingSetBytes: 28 << 30,
-			}))
-		}
-		lib := New(Options{
-			Tool:     &fake.tool,
-			Backends: backends,
-			Environment: map[string]string{
-				"LOCALMODELS_FAKE_TOOL": "1",
-				"GORACE":                "atexit_sleep_ms=0",
-				"PYTHONHOME":            "/elsewhere",
-				"PATH":                  os.Getenv("PATH"),
-			},
-			JobDirectory:     filepath.Join(t.TempDir(), "jobs"),
-			ProgressInterval: time.Second,
-		})
-		t.Cleanup(lib.Close)
-
-		snap := lib.Refresh(t.Context())
-		return modelState(snap, testModel), lib.ResolvePiModel(testPiModel)
-	}
-
-	controlRow, controlBinding := runCase(t, false, 4)
-	if controlRow == nil || controlRow.Concurrency == nil || *controlRow.Concurrency != 1 || controlBinding.Concurrency != 1 {
-		t.Fatalf("control 16 GiB Kit cap failed: row=%+v binding=%+v", controlRow, controlBinding)
-	}
-
-	failedRow, failedBinding := runCase(t, true, 4)
-	if failedRow == nil || failedRow.Concurrency == nil || *failedRow.Concurrency != 1 {
-		var got uint64
-		if failedRow != nil && failedRow.Concurrency != nil {
-			got = *failedRow.Concurrency
-		}
-		t.Fatalf("failed 36 GiB backend widened published 16 GiB Kit row concurrency = %d (row=%+v), want 1", got, failedRow)
-	}
-	if failedBinding.Concurrency != 1 {
-		t.Fatalf("failed 36 GiB backend widened ResolvePiModel concurrency = %d, want 1", failedBinding.Concurrency)
-	}
-
-	explicitOneRow, explicitOneBinding := runCase(t, true, 1)
-	if explicitOneRow == nil || explicitOneRow.Concurrency == nil || *explicitOneRow.Concurrency != 1 || explicitOneBinding.Concurrency != 1 {
-		t.Fatalf("explicit concurrency=1 altered with failing backend: row=%+v binding=%+v", explicitOneRow, explicitOneBinding)
-	}
-}
-
 func TestIssue3537DuplicateEndpointScrapeOrderInvariance(t *testing.T) {
 	t.Parallel()
 
@@ -859,7 +598,6 @@ func TestIssue3537UnknownLiveRAMDoesNotAdoptLiveMetal(t *testing.T) {
 		total24GiB  uint64 = 24 << 30
 		total37GiB  uint64 = 37 << 30
 		metal12GiB  uint64 = 12 << 30
-		model9GiB   uint64 = 9 << 30
 		model115GiB uint64 = (23 << 30) / 2 // 11.5 GiB: fits 15.5 GiB redline, rejected by 10.8 GiB redline
 		wantRedline uint64 = 11_596_411_699
 	)
@@ -896,7 +634,6 @@ func TestIssue3537UnknownLiveRAMDoesNotAdoptLiveMetal(t *testing.T) {
 		liveMetal   uint64
 		wantMetal   uint64
 		wantRedline uint64
-		wantCap     uint64
 		wantFitsNow bool
 	}{
 		{
@@ -905,7 +642,6 @@ func TestIssue3537UnknownLiveRAMDoesNotAdoptLiveMetal(t *testing.T) {
 			liveMetal:   metal12GiB,
 			wantMetal:   metal12GiB,
 			wantRedline: wantRedline,
-			wantCap:     1,
 			wantFitsNow: false,
 		},
 		{
@@ -914,7 +650,6 @@ func TestIssue3537UnknownLiveRAMDoesNotAdoptLiveMetal(t *testing.T) {
 			liveMetal:   metal12GiB,
 			wantMetal:   0,
 			wantRedline: UnifiedMemory24GiBSafeRedlineBytes,
-			wantCap:     2,
 			wantFitsNow: true,
 		},
 		{
@@ -923,7 +658,6 @@ func TestIssue3537UnknownLiveRAMDoesNotAdoptLiveMetal(t *testing.T) {
 			liveMetal:   metal12GiB,
 			wantMetal:   0,
 			wantRedline: UnifiedMemory24GiBSafeRedlineBytes,
-			wantCap:     2,
 			wantFitsNow: true,
 		},
 	}
@@ -959,35 +693,184 @@ func TestIssue3537UnknownLiveRAMDoesNotAdoptLiveMetal(t *testing.T) {
 					t.Fatalf("collectHostMemoryTelemetry(%s) = %+v, want metal=%d redline=%d", label, hm, tc.wantMetal, tc.wantRedline)
 				}
 			}
-
-			// 3. Explicit-host concurrency probe path.
-			libExplicit := New(Options{HostTotalMemoryBytes: total24GiB})
-			t.Cleanup(libExplicit.Close)
-			snapExplicit := wire.LocalModelsSnapshot{
-				Available: true,
-				Models: []wire.LocalModel{
-					{ID: "mlx-9gib", Engine: EngineMLX, Pool: "unified", State: "loaded", MemoryBytes: model9GiB, Concurrency: uint64Ptr(4)},
-				},
-			}
-			libExplicit.reconcileProbes(context.Background(), &snapExplicit, nil)
-			if row := modelState(snapExplicit, "mlx-9gib"); row == nil || row.Concurrency == nil || *row.Concurrency != tc.wantCap {
-				t.Fatalf("explicit-host reconcileProbes concurrency = %+v, want %d", row, tc.wantCap)
-			}
-
-			// 4. Pool-only concurrency probe path.
-			libPool := New(Options{})
-			t.Cleanup(libPool.Close)
-			snapPool := wire.LocalModelsSnapshot{
-				Available: true,
-				Pools:     []wire.LocalModelPool{{ID: "unified", Kind: "unified", TotalBytes: total24GiB}},
-				Models: []wire.LocalModel{
-					{ID: "mlx-9gib-pool", Engine: EngineMLX, Pool: "unified", State: "loaded", MemoryBytes: model9GiB, Concurrency: uint64Ptr(4)},
-				},
-			}
-			libPool.reconcileProbes(context.Background(), &snapPool, nil)
-			if row := modelState(snapPool, "mlx-9gib-pool"); row == nil || row.Concurrency == nil || *row.Concurrency != tc.wantCap {
-				t.Fatalf("pool-only reconcileProbes concurrency = %+v, want %d", row, tc.wantCap)
-			}
 		})
 	}
+}
+
+func TestIssue3537PartialZeroRAMStartupOptionsRejectUnpairedMetal(t *testing.T) {
+	// Sequential test: swaps the atomic live-host detector override cleanly.
+	const (
+		total24GiB  uint64 = 24 << 30
+		metal12GiB  uint64 = 12 << 30
+		loaded8GiB  uint64 = 8 << 30
+		wantTight   uint64 = 11_596_411_699 // floor(12 GiB * 90 / 100)
+		wantCeiling uint64 = 10_952_166_604 // floor(12 GiB * 85 / 100)
+	)
+
+	makeKitStatus := func(poolTotal uint64) map[string]any {
+		row := model(testModel, "loaded")
+		row["engine"] = EngineMLX
+		row["pool"] = "unified"
+		row["fit"] = "unified"
+		row["memory_bytes"] = loaded8GiB
+		row["concurrency"] = 2
+		servingFixture(row)["engine_family"] = EngineMLX
+		doc := status(row)
+		doc["host"].(map[string]any)["ram_total_bytes"] = poolTotal
+		doc["pools"] = []any{
+			map[string]any{
+				"id":          "unified",
+				"kind":        "unified",
+				"total_bytes": poolTotal,
+				"used_bytes":  loaded8GiB,
+				"holders":     []any{},
+			},
+		}
+		return doc
+	}
+
+	prev := detectHostUnifiedMemoryOverride.Load()
+	t.Cleanup(func() { detectHostUnifiedMemoryOverride.Store(prev) })
+
+	runStartupCase := func(
+		t *testing.T,
+		startupTotal, startupMetal uint64,
+		liveTotal, liveMetal uint64,
+		backends []LocalModelBackend,
+	) *EngineHostMemoryTelemetry {
+		t.Helper()
+		fn := func() (uint64, uint64) { return liveTotal, liveMetal }
+		detectHostUnifiedMemoryOverride.Store(&fn)
+
+		fake := newFakeTool(t)
+		fake.write("status.json", makeKitStatus(total24GiB))
+		lib := New(Options{
+			Tool:                     &fake.tool,
+			Backends:                 backends,
+			HostTotalMemoryBytes:     startupTotal,
+			HostMetalWorkingSetBytes: startupMetal,
+			Environment: map[string]string{
+				"LOCALMODELS_FAKE_TOOL": "1",
+				"GORACE":                "atexit_sleep_ms=0",
+				"PYTHONHOME":            "/elsewhere",
+				"PATH":                  os.Getenv("PATH"),
+			},
+			JobDirectory:     filepath.Join(t.TempDir(), "jobs"),
+			ProgressInterval: time.Second,
+		})
+		t.Cleanup(lib.Close)
+
+		_ = lib.Refresh(t.Context())
+		telemetry, err := lib.ScrapeEngineTelemetry(context.Background())
+		if err != nil {
+			t.Fatalf("ScrapeEngineTelemetry: %v", err)
+		}
+		if telemetry.HostMemory == nil {
+			t.Fatal("HostMemory is nil")
+		}
+		return telemetry.HostMemory
+	}
+
+	t.Run("zero_ram_startup_metal_matches_zero_control_over_24gib_kit_pool", func(t *testing.T) {
+		ctrl := runStartupCase(t, 0, 0, 0, 0, nil)
+		partial := runStartupCase(t, 0, metal12GiB, 0, metal12GiB, nil)
+
+		wantAvail := UnifiedMemory24GiBSafeRedlineBytes - loaded8GiB
+		for label, hm := range map[string]*EngineHostMemoryTelemetry{
+			"control_(0,0)":     ctrl,
+			"partial_(0,12GiB)": partial,
+		} {
+			if hm.TotalBytes != total24GiB {
+				t.Fatalf("%s TotalBytes = %d, want %d", label, hm.TotalBytes, total24GiB)
+			}
+			if hm.MetalWorkingSetBytes != 0 {
+				t.Fatalf("%s MetalWorkingSetBytes = %d, want 0 (unpaired startup Metal must be ignored)", label, hm.MetalWorkingSetBytes)
+			}
+			if hm.SafeCeilingBytes != UnifiedMemory24GiBSafeCeilingBytes {
+				t.Fatalf("%s SafeCeilingBytes = %d, want %d", label, hm.SafeCeilingBytes, UnifiedMemory24GiBSafeCeilingBytes)
+			}
+			if hm.SafeRedlineBytes != UnifiedMemory24GiBSafeRedlineBytes {
+				t.Fatalf("%s SafeRedlineBytes = %d, want %d", label, hm.SafeRedlineBytes, UnifiedMemory24GiBSafeRedlineBytes)
+			}
+			if hm.AvailableEstimateBytes != wantAvail {
+				t.Fatalf("%s AvailableEstimateBytes = %d, want %d", label, hm.AvailableEstimateBytes, wantAvail)
+			}
+		}
+	})
+
+	t.Run("zero_ram_startup_recovers_when_later_live_ram_matches_pool", func(t *testing.T) {
+		hm := runStartupCase(t, 0, metal12GiB, total24GiB, metal12GiB, nil)
+		if hm.TotalBytes != total24GiB || hm.MetalWorkingSetBytes != metal12GiB || hm.SafeCeilingBytes != wantCeiling || hm.SafeRedlineBytes != wantTight {
+			t.Fatalf("recovered live RAM HostMemory = %+v, want total=%d metal=%d ceiling=%d redline=%d", hm, total24GiB, metal12GiB, wantCeiling, wantTight)
+		}
+	})
+
+	t.Run("explicit_full_host_pair_preserved_without_live_probe", func(t *testing.T) {
+		hm := runStartupCase(t, total24GiB, metal12GiB, 0, 0, nil)
+		if hm.TotalBytes != total24GiB || hm.MetalWorkingSetBytes != metal12GiB || hm.SafeCeilingBytes != wantCeiling || hm.SafeRedlineBytes != wantTight {
+			t.Fatalf("explicit (24 GiB, 12 GiB) HostMemory = %+v, want total=%d metal=%d ceiling=%d redline=%d", hm, total24GiB, metal12GiB, wantCeiling, wantTight)
+		}
+	})
+
+	t.Run("explicit_backend_limits_preserved_alongside_zero_ram_startup_sample", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/health":
+				_, _ = w.Write([]byte(`{"status":"ok"}`))
+			case "/v1/models/status":
+				_, _ = w.Write([]byte(`{"models":[]}`))
+			case "/admin/api/activity":
+				_, _ = w.Write([]byte(`{"waiting":0,"prefilling":0,"generating":0,"active_requests":0}`))
+			case "/admin/api/stats":
+				_, _ = w.Write([]byte(`{"loaded_models":0}`))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		t.Cleanup(srv.Close)
+
+		bExplicit := newTestOMLXBackendFor3537(t, OMLXConfig{
+			BaseURL:              srv.URL,
+			TotalMemoryBytes:     total24GiB,
+			MetalWorkingSetBytes: metal12GiB,
+		})
+		hm := runStartupCase(t, 0, metal12GiB, 0, metal12GiB, []LocalModelBackend{bExplicit})
+		if hm.TotalBytes != total24GiB || hm.MetalWorkingSetBytes != metal12GiB || hm.SafeCeilingBytes != wantCeiling || hm.SafeRedlineBytes != wantTight {
+			t.Fatalf("explicit backend HostMemory = %+v, want total=%d metal=%d ceiling=%d redline=%d", hm, total24GiB, metal12GiB, wantCeiling, wantTight)
+		}
+	})
+
+	t.Run("zero_ram_omlx_backend_never_leaks_unpaired_metal", func(t *testing.T) {
+		fn := func() (uint64, uint64) { return 0, metal12GiB }
+		detectHostUnifiedMemoryOverride.Store(&fn)
+
+		if gotTotal, gotMetal := resolveOMLXUnifiedMemory(OMLXConfig{MetalWorkingSetBytes: metal12GiB}); gotTotal != 0 || gotMetal != 0 {
+			t.Fatalf("resolveOMLXUnifiedMemory(0, 12 GiB) = (%d, %d), want (0, 0)", gotTotal, gotMetal)
+		}
+		if gotTotal, gotMetal := resolveOMLXUnifiedMemory(OMLXConfig{
+			TotalMemoryBytes:    total24GiB,
+			DetectUnifiedMemory: func() (uint64, uint64) { return 0, metal12GiB },
+		}); gotTotal != total24GiB || gotMetal != 0 {
+			t.Fatalf("resolveOMLXUnifiedMemory(24 GiB + zero-RAM detector 12 GiB) = (%d, %d), want (%d, 0)", gotTotal, gotMetal, total24GiB)
+		}
+		bPartialCfg := newTestOMLXBackendFor3537(t, OMLXConfig{
+			BaseURL:              "http://127.0.0.1:18191",
+			MetalWorkingSetBytes: metal12GiB,
+		})
+		bPartialDet := newTestOMLXBackendFor3537(t, OMLXConfig{
+			BaseURL:             "http://127.0.0.1:18192",
+			DetectUnifiedMemory: func() (uint64, uint64) { return 0, metal12GiB },
+		})
+		lib := &Library{hostTotalMemoryBytes: total24GiB}
+		for label, backend := range map[string]*OMLXBackend{
+			"cfg_zero_ram":      bPartialCfg,
+			"detector_zero_ram": bPartialDet,
+		} {
+			hm := lib.collectHostMemoryTelemetry([]*OMLXBackend{backend}, nil)
+			if hm == nil || hm.TotalBytes != total24GiB || hm.MetalWorkingSetBytes != 0 || hm.SafeRedlineBytes != UnifiedMemory24GiBSafeRedlineBytes {
+				t.Fatalf("%s leaked unpaired Metal into 24 GiB Library: %+v", label, hm)
+			}
+		}
+	})
 }

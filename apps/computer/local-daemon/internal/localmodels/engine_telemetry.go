@@ -966,7 +966,7 @@ func (l *Library) collectHostMemoryTelemetry(omlxBackends []*OMLXBackend, models
 	resolved := resolveOMLXBackendsUnifiedMemory(omlxBackends)
 	totalBytes := resolved.totalBytes
 	metalBytes := resolved.metalWorkingSetBytes
-	if l != nil {
+	if l != nil && l.hostTotalMemoryBytes > 0 {
 		totalBytes = tightenPositiveUint64(totalBytes, l.hostTotalMemoryBytes)
 		metalBytes = tightenPositiveUint64(metalBytes, l.hostMetalWorkingSetBytes)
 	}
