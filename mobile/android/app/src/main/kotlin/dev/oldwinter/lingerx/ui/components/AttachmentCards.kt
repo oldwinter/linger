@@ -74,6 +74,9 @@ internal fun AttachmentSourceLabel(
     }
 }
 
+internal val MessageAttachmentDto.usePreviewControls: Boolean
+    get() = (sha256.isEmpty() && available != true) || (isImage && available == true && contentPath != null)
+
 internal class AttachmentCards(
     private val session: AttachmentDownloadSession?,
     private val computers: List<TargetComputerOptionDto>,
@@ -93,7 +96,7 @@ internal class AttachmentCards(
         val problem = TargetComputerGuard.evaluateTargetProblem(target, computers, loaded)
         AttachmentSourceLabel(attachmentSource(target, computers, problem), muted, onSwitch)
         attachments.forEach { file ->
-            if (file.available == null && file.sha256.isEmpty()) {
+            if (file.usePreviewControls) {
                 MessageAttachments(
                     listOf(file), ink, muted, tileBackground,
                     onShareAttachment = onShare, sharingAttachmentIds = sharing,
@@ -167,8 +170,16 @@ private fun TransferControls(row: AttachmentTransfer, ink: Color, muted: Color, 
         else -> Unit
     }
     if (!paused) {
-        if (row.total > 0) LinearProgressIndicator(progress = { row.percent / 100f }, modifier = Modifier.fillMaxWidth(), color = ink)
-        else LinearProgressIndicator(modifier = Modifier.fillMaxWidth(), color = ink)
+        val track = ink.copy(alpha = 0.16f)
+        if (row.total > 0) {
+            LinearProgressIndicator(
+                progress = { row.percent / 100f }, modifier = Modifier.fillMaxWidth(),
+                color = ink, trackColor = track, drawStopIndicator = {},
+            )
+        } else {
+            // Material 3's indeterminate overload has no stop marker.
+            LinearProgressIndicator(modifier = Modifier.fillMaxWidth(), color = ink, trackColor = track)
+        }
     }
     val bytes = formatAttachmentSize(row.downloaded)
     val detail = if (row.total > 0) {

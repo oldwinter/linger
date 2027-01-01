@@ -54,7 +54,17 @@ struct AttachmentSourceLabel: View {
 
 struct AttachmentDownloadCard: View {
     @Environment(\.townLanguage) private var language
-    @State private var sharing = false
+    struct ShareItem: Identifiable {
+        let id = UUID()
+        let url: URL
+
+        init?(_ transfer: AttachmentTransfer, cache: String, scope: String) {
+            guard let verified = transfer.verifiedURL(cache: cache, scope: scope) else { return nil }
+            url = verified
+        }
+    }
+
+    @State private var shareItem: ShareItem?
     let store: LingerAppStore
     let workspace: WorkspaceLease
     let file: MessageAttachmentDTO
@@ -104,12 +114,10 @@ struct AttachmentDownloadCard: View {
         .onTapGesture {
             if available, let row, row.phase == .cached { open(row) }
         }
-        .sheet(isPresented: $sharing) {
-            if available, let row, let url = row.verifiedURL(cache: store.coreCacheDirPath, scope: workspace.scope ?? "") {
-                ActivityShareSheet(file: file, url: url, workspace: workspace)
-            }
+        .sheet(item: $shareItem) { item in
+            ActivityShareSheet(file: file, url: item.url, workspace: workspace)
         }
-        .onChange(of: row?.attempt) { _, _ in sharing = false }
+        .onChange(of: row?.attempt) { _, _ in shareItem = nil }
     }
 
     @ViewBuilder
@@ -160,11 +168,11 @@ struct AttachmentDownloadCard: View {
 
     private func open(_ transfer: AttachmentTransfer) {
         guard available, row?.attempt == transfer.attempt else { return }
-        guard transfer.verifiedURL(cache: store.coreCacheDirPath, scope: workspace.scope ?? "") != nil else {
+        guard let item = ShareItem(transfer, cache: store.coreCacheDirPath, scope: workspace.scope ?? "") else {
             store.attachmentDownloads.fail(transfer, code: nil)
             store.showToast(TownL10n.string("attachment_transfer_open_failed", language: language), isError: true)
             return
         }
-        sharing = true
+        shareItem = item
     }
 }

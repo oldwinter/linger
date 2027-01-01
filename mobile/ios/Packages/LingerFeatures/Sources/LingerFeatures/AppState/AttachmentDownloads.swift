@@ -40,7 +40,19 @@ struct AttachmentProgress: Decodable, Sendable {
     }
 }
 
+enum AttachmentPresentation {
+    case inlineImage, legacyFile, download
+}
+
 extension MessageAttachmentDTO {
+    var presentation: AttachmentPresentation {
+        let legacy = sha256.isEmpty && available != true
+        if isImage && (legacy || available == true) && (localPreviewPath != nil || contentPath != nil) {
+            return .inlineImage
+        }
+        return legacy ? .legacyFile : .download
+    }
+
     var downloadable: Bool {
         available == true && !documentVersionId.isEmpty && (0 ... 512 * 1024 * 1024).contains(sizeBytes)
             && sha256.utf8.count == 64 && sha256.utf8.allSatisfy { (48 ... 57).contains($0) || (97 ... 102).contains($0) }
@@ -100,13 +112,31 @@ struct AttachmentTransfer: Sendable {
     }
 }
 
+// UIKit retains the expiration closure independently of the store. The handle
+// belongs to one background interval and may be ended only once.
+@MainActor
+private final class AttachmentBackgroundTask {
+    var id: UIBackgroundTaskIdentifier = .invalid
+    var pending: Set<UUID>?
+    let endTask: @MainActor (UIBackgroundTaskIdentifier) -> Void
+
+    init(end: @escaping @MainActor (UIBackgroundTaskIdentifier) -> Void) {
+        endTask = end
+    }
+
+    func end() {
+        let token = id
+        id = .invalid
+        if token != .invalid { endTask(token) }
+    }
+}
+
 @MainActor
 @Observable
 final class AttachmentDownloads {
     private(set) var transfers: [String: AttachmentTransfer] = [:]
     private(set) var revoked: Set<String> = []
-    private var background: UUID?
-    private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
+    private var background: AttachmentBackgroundTask?
     private(set) var lastPosted: [UUID: TimeInterval] = [:]
     private let noticePrefix = "linger.attachment.\(UUID())."
 
@@ -133,19 +163,22 @@ final class AttachmentDownloads {
         endBackgroundTask()
     }
 
-    func send(_ command: AttachmentCommand, file: MessageAttachmentDTO, workspace: WorkspaceLease, store: LingerAppStore) {
+    @discardableResult
+    func send(
+        _ command: AttachmentCommand, file: MessageAttachmentDTO, workspace: WorkspaceLease, store: LingerAppStore
+    ) -> Task<Void, Never>? {
         let key = file.documentVersionId
         guard workspace === store.attachmentWorkspace, workspace.scope != nil,
-              store.core.workspaceVerified == true, file.downloadable, !revoked.contains(key) else { return }
+              store.core.workspaceVerified == true, file.downloadable, !revoked.contains(key) else { return nil }
         let old = transfers[key]
-        guard old?.matches(file) != false else { return }
+        guard old?.matches(file) != false else { return nil }
         var payload: [String: JSONValue] = ["document_version_id": .string(key)]
         switch command {
         case .download, .resume:
             if command == .resume {
-                guard old?.phase == .paused else { return }
+                guard old?.phase == .paused else { return nil }
             } else if let old, old.phase != .failed && old.phase != .canceled {
-                return
+                return nil
             }
             payload["sha256"] = .string(file.sha256)
             payload["available"] = .bool(true)
@@ -154,19 +187,30 @@ final class AttachmentDownloads {
                 file: file, previousID: max(old?.previousID ?? 0, old?.id ?? 0), total: file.sizeBytes
             )
         case .pause, .cancel:
-            guard let old, old.phase.active || (command == .cancel && old.phase == .paused) else { return }
+            guard let old, old.phase.active || (command == .cancel && old.phase == .paused) else { return nil }
             if old.id == 0 {
                 if old.pendingStop != .cancel { transfers[key]?.pendingStop = command }
-                return
+                return nil
             }
         }
-        guard let attempt = transfers[key]?.attempt else { return }
-        Task { [weak store] in
+        guard let attempt = transfers[key]?.attempt else { return nil }
+        let isStop = command == .pause || command == .cancel
+        let expiration = isStop && background?.pending != nil ? background : nil
+        return Task { [weak store] in
+            defer {
+                if let expiration, expiration === background,
+                   expiration.pending?.remove(attempt) != nil, expiration.pending?.isEmpty == true {
+                    endBackgroundTask()
+                }
+            }
             guard let store, workspace === store.attachmentWorkspace, transfers[key]?.attempt == attempt else { return }
             let response = await store.dispatchWorkspace(type: command.rawValue, payload: .object(payload), workspace: workspace)
             guard workspace === store.attachmentWorkspace, let current = transfers[key], current.attempt == attempt else { return }
             if response.ok, let progress = try? response.data?.decode(AttachmentProgress.self) {
                 accept(progress, store: store)
+            } else if !response.ok, response.code == "DOWNLOAD_NOT_FOUND", isStop {
+                // Go removed the writer before the terminal progress event reached the UI.
+                return
             } else if current.phase.active || current.phase == .paused && command == .cancel {
                 fail(current, code: response.code)
             }
@@ -210,7 +254,7 @@ final class AttachmentDownloads {
         transfers[progress.version] = row
         if next.active {
             if let pending { send(pending, file: row.file, workspace: workspace, store: store) }
-            if background != nil { post(row, language: store.languagePreference) }
+            if let background, background.pending == nil { post(row, language: store.languagePreference) }
         } else {
             finish(row)
         }
@@ -237,36 +281,46 @@ final class AttachmentDownloads {
 
     private func finish(_ row: AttachmentTransfer) {
         dismiss(row)
-        if !transfers.values.contains(where: { $0.phase.active }) { endBackgroundTask() }
+        if background?.pending == nil, !transfers.values.contains(where: { $0.phase.active }) { endBackgroundTask() }
     }
 
-    func enterBackground(store: LingerAppStore) {
+    func enterBackground(
+        store: LingerAppStore,
+        begin: (@escaping @MainActor @Sendable () -> Void) -> UIBackgroundTaskIdentifier = {
+            UIApplication.shared.beginBackgroundTask(withName: "attachments", expirationHandler: $0)
+        },
+        end: @escaping @MainActor (UIBackgroundTaskIdentifier) -> Void = { UIApplication.shared.endBackgroundTask($0) }
+    ) {
         let active = transfers.values.filter { $0.phase.active }
-        guard !active.isEmpty, backgroundTask == .invalid, let workspace = store.attachmentWorkspace else { return }
-        let period = UUID()
-        background = period
-        backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "attachments") { [weak self, weak store] in
-            Task { @MainActor in
-                guard let self, self.background == period else { return }
-                if let store, workspace === store.attachmentWorkspace {
-                    self.expire(workspace: workspace, store: store)
-                } else {
-                    self.enterForeground()
-                }
-            }
+        guard !active.isEmpty, background == nil, let workspace = store.attachmentWorkspace else { return }
+        let task = AttachmentBackgroundTask(end: end)
+        background = task
+        let expire: @MainActor @Sendable () -> Void = { [weak self, weak store] in
+            guard let self, self.background === task else { task.end(); return }
+            guard let store, workspace === store.attachmentWorkspace else { self.enterForeground(); return }
+            self.expire(task, workspace: workspace, store: store)
         }
-        if backgroundTask == .invalid {
-            expire(workspace: workspace, store: store)
-            return
-        }
+        task.id = begin(expire)
+        guard task.id != .invalid else { expire(); return }
         for row in active { post(row, language: store.languagePreference) }
     }
 
-    private func expire(workspace: WorkspaceLease, store: LingerAppStore) {
-        for row in transfers.values where row.phase.active {
+    private func expire(_ task: AttachmentBackgroundTask, workspace: WorkspaceLease, store: LingerAppStore) {
+        guard task.pending == nil else { return }
+        for row in transfers.values { dismiss(row) }
+        let active = transfers.values.filter { $0.phase.active }
+        guard !active.isEmpty else { endBackgroundTask(); return }
+        // Each stop removes its attempt only after the awaited RPC returns, including
+        // queued writers that receive their ID during expiration. Bound even a stuck bridge.
+        task.pending = Set(active.map(\.attempt))
+        for row in active {
             send(.pause, file: row.file, workspace: workspace, store: store)
         }
-        enterForeground()
+        Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(1500))
+            if self?.background === task { self?.endBackgroundTask() }
+            else { task.end() }
+        }
     }
 
     func enterForeground() {
@@ -275,10 +329,9 @@ final class AttachmentDownloads {
     }
 
     private func endBackgroundTask() {
+        let task = background
         background = nil
-        guard backgroundTask != .invalid else { return }
-        UIApplication.shared.endBackgroundTask(backgroundTask)
-        backgroundTask = .invalid
+        task?.end()
     }
 
     private func post(_ row: AttachmentTransfer, language: AppLanguagePreference) {
@@ -286,10 +339,10 @@ final class AttachmentDownloads {
         if let last = lastPosted[row.attempt], now - last < 5 { return }
         lastPosted[row.attempt] = now
         let identifier = noticePrefix + row.attempt.uuidString
-        Task {
+        Task { [weak self] in
             let center = UNUserNotificationCenter.current()
             let settings = await center.notificationSettings()
-            guard lastPosted[row.attempt] == now,
+            guard let self, lastPosted[row.attempt] == now,
                   settings.authorizationStatus == .authorized || settings.authorizationStatus == .provisional else { return }
             let request = UNNotificationRequest(
                 identifier: identifier, content: row.notificationContent(language: language), trigger: nil

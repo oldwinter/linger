@@ -55,13 +55,14 @@ struct MessageAttachmentsView: View {
             )
             ForEach(attachments.indices, id: \.self) { index in
                 let att = attachments[index]
-                if att.available != nil || !att.sha256.isEmpty {
+                switch att.presentation {
+                case .download:
                     AttachmentDownloadCard(
                         store: store, workspace: workspace, file: att,
                         ink: ink, muted: muted, background: tileBackground
                     )
                     .id(att)
-                } else if att.isImage && (att.localPreviewPath != nil || att.contentPath != nil) {
+                case .inlineImage:
                     AttachmentImageThumbnailView(
                         attachment: att,
                         ink: ink,
@@ -72,7 +73,7 @@ struct MessageAttachmentsView: View {
                         onOpen: onOpenLightbox
                     )
                     .id(att)
-                } else {
+                case .legacyFile:
                     AttachmentFileCardView(
                         attachment: att,
                         ink: ink,

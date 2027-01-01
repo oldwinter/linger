@@ -1,5 +1,6 @@
 package dev.oldwinter.lingerx.core
 
+import android.content.ClipData
 import android.content.Context
 import android.content.Intent
 import androidx.core.content.FileProvider
@@ -8,8 +9,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerialName
@@ -38,7 +37,12 @@ internal data class AttachmentProgress(
 
 internal enum class AttachmentCommand(val action: String) {
     DOWNLOAD("attachments.download"), RESUME("attachments.resume"),
-    PAUSE("attachments.pause"), CANCEL("attachments.cancel"),
+    PAUSE("attachments.pause"), CANCEL("attachments.cancel");
+
+    val isStop get() = this == PAUSE || this == CANCEL
+
+    fun canStop(phase: TransferPhase) =
+        isStop && (phase.active || this == CANCEL && phase == TransferPhase.PAUSED)
 }
 
 internal enum class TransferPhase {
@@ -94,6 +98,12 @@ internal class AttachmentBook(
         publish(rows.values)
     }
 
+    fun deferStop(file: MessageAttachmentDto, command: AttachmentCommand) {
+        val row = state.value.transfers[file.documentVersionId] ?: return
+        if (!row.matches(file) || !command.canStop(row.phase)) return
+        if (row.pendingStop != AttachmentCommand.CANCEL && row.pendingStop != command) put(row.copy(pendingStop = command))
+    }
+
     fun begin(file: MessageAttachmentDto, command: AttachmentCommand): AttachmentTransfer? {
         val key = file.documentVersionId
         if (!file.downloadable || key in state.value.revoked) return null
@@ -101,13 +111,13 @@ internal class AttachmentBook(
         if (old != null && !old.matches(file)) return null
         when (command) {
             AttachmentCommand.PAUSE, AttachmentCommand.CANCEL -> {
-                if (old == null || !old.phase.active &&
-                    !(command == AttachmentCommand.CANCEL && old.phase == TransferPhase.PAUSED)
-                ) return null
-                if (old.id != 0uL) return old
-                // Go has not acknowledged a writer yet. Cancel wins over pause.
-                if (old.pendingStop != AttachmentCommand.CANCEL) put(old.copy(pendingStop = command))
-                return null
+                if (old == null || !command.canStop(old.phase)) return null
+                if (old.id == 0uL) {
+                    deferStop(file, command)
+                    return null
+                }
+                if (old.pendingStop == AttachmentCommand.CANCEL && command == AttachmentCommand.PAUSE) return null
+                return if (old.pendingStop == null) old else old.copy(pendingStop = null).also(::put)
             }
             AttachmentCommand.RESUME -> if (old?.phase != TransferPhase.PAUSED) return null
             AttachmentCommand.DOWNLOAD -> if (old != null &&
@@ -149,7 +159,8 @@ internal class AttachmentBook(
         put(row.copy(
             id = p.id, phase = phase, downloaded = p.downloaded.coerceAtLeast(0),
             total = p.total, percent = p.percent.coerceIn(0, 100),
-            path = p.path.takeIf { phase == TransferPhase.CACHED }, pendingStop = null,
+            path = p.path.takeIf { phase == TransferPhase.CACHED },
+            pendingStop = row.pendingStop?.takeIf { it.canStop(phase) },
         ))
     }
 }
@@ -183,7 +194,13 @@ internal class AttachmentDownloads(
 
     init {
         scope.launch {
-            ui.map { it.downloadOwner() }.distinctUntilChanged().collect { owner ->
+            ui.collect { state ->
+                val owner = state.downloadOwner()
+                val session = current.value
+                if (owner == session?.book?.owner) {
+                    if (!state.core.suspended) session?.replayDeferredStops()
+                    return@collect
+                }
                 current.value?.book?.clear()
                 current.value = owner?.let {
                     val book = AttachmentBook(it, publish)
@@ -215,18 +232,38 @@ class AttachmentDownloadSession internal constructor(
     private val scope: CoroutineScope,
     private val isCurrent: () -> Boolean,
 ) {
+    private var deferred: WorkspaceVisit? = null
+
+    internal fun replayDeferredStops() {
+        val visit = deferred ?: return
+        if (!isCurrent() || !CoreBridge.canSettleVisit(visit)) return
+        deferred = null
+        for (row in book.snapshot.value.transfers.values) {
+            if (row.id != 0uL) row.pendingStop?.let { send(row.file, it) }
+        }
+    }
+
     internal fun receive(progress: AttachmentProgress) {
-        val key = progress.version
-        val pending = book.snapshot.value.transfers[key]?.pendingStop
         book.accept(progress)
-        if (pending == null) return
-        val row = book.snapshot.value.transfers[key] ?: return
-        if (row.id != 0uL && row.phase.active) send(row.file, pending)
+        val row = book.snapshot.value.transfers[progress.version] ?: return
+        if (row.id != 0uL && deferred == null) row.pendingStop?.let { send(row.file, it) }
+    }
+
+    private fun deferStop(file: MessageAttachmentDto, command: AttachmentCommand, visit: WorkspaceVisit) {
+        // Only plain suspension permits replay. Lock or owner change retires the whole book.
+        if (!command.isStop || visit.owner != book.owner || !CoreBridge.canSettleVisit(visit)) return
+        book.deferStop(file, command)
+        deferred = visit
     }
 
     internal fun send(file: MessageAttachmentDto, command: AttachmentCommand) {
         if (!isCurrent()) return
-        val visit = CoreBridge.capture(command.action)?.takeIf { it.owner == book.owner } ?: return
+        val visit = queuedVisit.get() ?: CoreBridge.visit() ?: return
+        if (visit.owner != book.owner) return
+        if (!CoreBridge.current(visit, command.action)) {
+            deferStop(file, command, visit)
+            return
+        }
         val row = book.begin(file, command) ?: return
         val payload = buildJsonObject {
             put("document_version_id", file.documentVersionId)
@@ -244,6 +281,13 @@ class AttachmentDownloadSession internal constructor(
             val response = if (result.settlementAllowed || result.settlementResponse.code == "WORKSPACE_CHANGED") {
                 result.settlementResponse
             } else result.uiResponse
+            if (command.isStop && !result.dispatchedToNative && response.code == "STALE_SCOPE") {
+                deferStop(file, command, visit)
+                // Resume may already have raced the rejected IO dispatch.
+                if (CoreBridge.current(visit, command.action)) replayDeferredStops()
+                return@launch
+            }
+            if (command.isStop && !response.ok && response.code == "DOWNLOAD_NOT_FOUND") return@launch
             val progress = response.data.progress()
             if (response.ok && progress != null && progress.version == file.documentVersionId) receive(progress)
             else book.failure(row, response.code)
@@ -260,14 +304,37 @@ class AttachmentDownloadSession internal constructor(
             return false
         }
         return runCatching {
-            val name = file.filename.substringAfterLast('/').substringAfterLast('\\').take(180)
-            val uri = FileProvider.getUriForFile(context, ApkInstaller.authority(context), local, name)
-            val intent = Intent(Intent.ACTION_VIEW).apply {
-                setDataAndType(uri, file.mediaType.ifBlank { "application/octet-stream" })
+            val share = attachmentShare(
+                file,
+                uriForName = { FileProvider.getUriForFile(context, ApkInstaller.authority(context), local, it) },
+                rawClip = ClipData::newRawUri,
+            )
+            val send = Intent(share.action).apply {
+                type = share.mimeType
+                putExtra(Intent.EXTRA_STREAM, share.uri)
+                putExtra(Intent.EXTRA_SUBJECT, share.name)
+                clipData = share.clip
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
             if (!isCurrent()) return false
-            context.startActivity(intent)
+            context.startActivity(Intent.createChooser(send, null))
         }.isSuccess
     }
+}
+
+// A verified cache entry is still untrusted content. Share a read grant only,
+// never a view/install intent inferred from a sender-controlled MIME type.
+internal class AttachmentShare<Uri, Clip>(val name: String, val uri: Uri, val clip: Clip) {
+    val action = Intent.ACTION_SEND
+    val mimeType = "application/octet-stream"
+}
+
+internal fun <Uri, Clip> attachmentShare(
+    file: MessageAttachmentDto,
+    uriForName: (String) -> Uri,
+    rawClip: (String, Uri) -> Clip,
+): AttachmentShare<Uri, Clip> {
+    val name = sanitizeAttachmentFilename(file.filename)
+    val uri = uriForName(name)
+    return AttachmentShare(name, uri, rawClip(name, uri))
 }

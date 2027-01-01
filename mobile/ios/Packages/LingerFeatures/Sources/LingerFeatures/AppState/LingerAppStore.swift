@@ -2194,6 +2194,7 @@ public final class LingerAppStore {
     }
 
     public func triggerLockNow() async {
+        revokeAttachmentAccess()
         helpersController.invalidateReads()
         lockController.lockNow()
         core.prefs.biometricLock = true
@@ -2211,6 +2212,7 @@ public final class LingerAppStore {
     public func handleScenePhase(_ phase: ScenePhase) async {
         let shouldAutoUnlock = lockController.handleScenePhase(phase)
         if lockController.isLocked {
+            revokeAttachmentAccess()
             helpersController.invalidateReads()
             core.biometricLocked = true
         }

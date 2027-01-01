@@ -4,6 +4,7 @@ import LingerDesignSystem
 import LingerDomain
 @testable import LingerFeatures
 import SwiftUI
+import UIKit
 import UniformTypeIdentifiers
 import UserNotifications
 import XCTest
@@ -22,6 +23,9 @@ private actor AttachmentBridge: CoreBridgeClient {
     var rejectSnapshot = false
     var failSnapshot = false
     var failControlSnapshot = false
+    private var stopFailure: String?
+    func replyToStops(with code: String) { stopFailure = code }
+
     var rejectDispatch = false
     var rejectDispatchType: String?
     private(set) var snapshots: [SnapshotRequestDTO] = []
@@ -229,6 +233,18 @@ private actor AttachmentBridge: CoreBridgeClient {
         if paused {
             paused = false
             await withCheckedContinuation { held.append($0) }
+        }
+        if let stopFailure {
+            if type == "attachments.pause" || type == "attachments.cancel" {
+                return ActionResponseDTO(ok: false, code: stopFailure)
+            }
+            if type == "attachments.download" {
+                return ActionResponseDTO(ok: true, data: .object([
+                    "workspace_scope": .string("alpha"), "workspace_generation": .integer(7), "download_id": .integer(1),
+                    "document_version_id": .string("v1"), "state": .string("queued"), "downloaded_bytes": .integer(0),
+                    "total_bytes": .integer(100), "percent": .integer(0), "cache_hit": .bool(false),
+                ]))
+            }
         }
         return dispatchSuccessResponse(type: type, payload: payload)
     }
@@ -1792,9 +1808,11 @@ final class AttachmentDownloadsTests: XCTestCase {
     private let path = "media/attachments-v1-8ed3f6ad685b959ead7022518e1af76cd816f8e8ec7ccdda1ed4018e8f2223f8/"
         + "049e73d9cc97d056d5bd46f027b18613acffa1c8700b30c1b2b33c3042851ccf"
 
-    private func startDownload() throws -> (LingerAppStore, WorkspaceLease) {
+    private func startDownload(
+        bridge: any CoreBridgeClient = MockCoreBridge(), enqueue: Bool = true
+    ) throws -> (LingerAppStore, WorkspaceLease) {
         let store = LingerAppStore(
-            bridge: MockCoreBridge(), launchConfig: LaunchConfiguration(demoMode: false),
+            bridge: bridge, launchConfig: LaunchConfiguration(demoMode: false),
             modeStorage: InMemoryKeyValueStorage(), hadPriorCoreDataDirectory: false,
             lockStorage: InMemoryKeyValueStorage(), draftsSecretStore: InMemorySecretStore()
         )
@@ -1809,7 +1827,7 @@ final class AttachmentDownloadsTests: XCTestCase {
         store.core = core
         store.workspaceLease = core.makeWorkspace()
         let workspace = try XCTUnwrap(store.attachmentWorkspace)
-        store.attachmentDownloads.send(.download, file: file, workspace: workspace, store: store)
+        if enqueue { store.attachmentDownloads.send(.download, file: file, workspace: workspace, store: store) }
         return (store, workspace)
     }
 
@@ -1876,6 +1894,184 @@ final class AttachmentDownloadsTests: XCTestCase {
         XCTAssertTrue(downloads.lastPosted.isEmpty)
         downloads.accept(event("downloading", bytes: 80), store: store)
         XCTAssertTrue(downloads.transfers.isEmpty)
+    }
+
+    func testGoWireLegacyFilesAndLiveImagePresentation() throws {
+        func decode(_ json: String) throws -> MessageAttachmentDTO {
+            try JSONDecoder().decode(MessageAttachmentDTO.self, from: Data(json.utf8))
+        }
+        for wire in [
+            #"{"available":false,"filename":"legacy.pdf","size_bytes":1024}"#,
+            #"{"available":false,"sha256":"","filename":"legacy.pdf","size_bytes":1024}"#,
+            #"{"filename":"legacy.pdf","size_bytes":1024}"#,
+        ] {
+            XCTAssertEqual(try decode(wire).presentation, .legacyFile)
+        }
+        let photo = try decode("""
+            {"available":true,"document_id":"photo","document_version_id":"v1","media_type":"image/png",
+             "filename":"design.png","sha256":"\(file.sha256)","size_bytes":1024}
+            """)
+        XCTAssertTrue(photo.downloadable)
+        XCTAssertEqual(photo.presentation, .inlineImage)
+        XCTAssertNotNil(photo.contentPath)
+        XCTAssertEqual(file.presentation, .download)
+        let removed = try decode(#"{"available":false,"document_id":"photo","media_type":"image/png","sha256":"abc"}"#)
+        XCTAssertEqual(removed.presentation, .download)
+        XCTAssertFalse(removed.downloadable)
+    }
+
+    private func activeTransfer(_ bridge: AttachmentBridge, failure: String = "DOWNLOAD_NOT_FOUND") async throws
+        -> (LingerAppStore, WorkspaceLease) {
+        let (store, workspace) = try startDownload(bridge: bridge, enqueue: false)
+        await bridge.replyToStops(with: failure)
+        let request = try XCTUnwrap(store.attachmentDownloads.send(.download, file: file, workspace: workspace, store: store))
+        await request.value
+        store.attachmentDownloads.accept(event("downloading"), store: store)
+        XCTAssertEqual(store.attachmentDownloads.transfers["v1"]?.phase, .downloading)
+        return (store, workspace)
+    }
+
+    func testMissingWriterOnPauseOrCancelDefersToTerminalProgress() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let local = root.appendingPathComponent(path)
+        try FileManager.default.createDirectory(at: local.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data(repeating: 0, count: 100).write(to: local)
+        for command in [AttachmentCommand.pause, .cancel] {
+            for terminal in ["completed", "canceled"] {
+                let bridge = AttachmentBridge()
+                let (store, workspace) = try await activeTransfer(bridge)
+                store.coreCacheDirPath = root.path
+                let downloads = store.attachmentDownloads
+                let stop = try XCTUnwrap(downloads.send(command, file: file, workspace: workspace, store: store))
+                await stop.value
+                let request = await bridge.requests.last
+                XCTAssertEqual(request?.type, command.rawValue)
+                XCTAssertEqual(downloads.transfers["v1"]?.phase, .downloading)
+                downloads.accept(event(terminal, bytes: 100, path: terminal == "completed" ? path : nil), store: store)
+                XCTAssertEqual(downloads.transfers["v1"]?.phase, terminal == "completed" ? .cached : .canceled)
+            }
+        }
+    }
+
+    func testStopFailureStillRevokesAccessOrFails() async throws {
+        for code in ["UNAUTHORIZED", "WORKSPACE_CHANGED", "401", "4403", "FORBIDDEN", "NOT_FOUND", "403", "404", "IO"] {
+            let (store, workspace) = try await activeTransfer(AttachmentBridge(), failure: code)
+            let downloads = store.attachmentDownloads
+            let stop = try XCTUnwrap(downloads.send(.pause, file: file, workspace: workspace, store: store))
+            await stop.value
+            if code == "IO" { XCTAssertEqual(downloads.transfers["v1"]?.phase, .failed) }
+            else { XCTAssertTrue(downloads.transfers.isEmpty, code) }
+            XCTAssertEqual(downloads.revoked.contains("v1"), ["FORBIDDEN", "NOT_FOUND", "403", "404"].contains(code))
+        }
+    }
+
+    @MainActor
+    private final class BackgroundProbe {
+        var expiration: (@MainActor @Sendable () -> Void)?
+        var ended: [UIBackgroundTaskIdentifier] = []
+        let token = UIBackgroundTaskIdentifier(rawValue: 17)
+
+        func start(_ downloads: AttachmentDownloads, store: LingerAppStore) {
+            downloads.enterBackground(store: store, begin: { callback in
+                self.expiration = callback
+                return self.token
+            }, end: { self.ended.append($0) })
+        }
+    }
+
+    func testExpirationDismissesImmediatelyAndAwaitsPauseBeforeEnding() async throws {
+        let bridge = AttachmentBridge()
+        let (store, _) = try await activeTransfer(bridge)
+        let downloads = store.attachmentDownloads
+        let probe = BackgroundProbe()
+        probe.start(downloads, store: store)
+        XCTAssertEqual(downloads.lastPosted.count, 1)
+        await bridge.pause()
+        let expire = try XCTUnwrap(probe.expiration)
+        expire()
+        XCTAssertTrue(downloads.lastPosted.isEmpty)
+        try await bridge.waitForRequest()
+        let request = await bridge.requests.last
+        XCTAssertEqual(request?.type, "attachments.pause")
+        XCTAssertTrue(probe.ended.isEmpty)
+        downloads.accept(event("downloading", bytes: 62), store: store)
+        XCTAssertTrue(downloads.lastPosted.isEmpty)
+        await bridge.resume()
+        for _ in 0..<100 where probe.ended.isEmpty { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertEqual(probe.ended, [probe.token])
+        expire()
+        XCTAssertEqual(probe.ended.count, 1)
+    }
+
+    func testExpirationBoundsAnUnresponsivePauseAndIgnoresLateReply() async throws {
+        let bridge = AttachmentBridge()
+        let (store, _) = try await activeTransfer(bridge)
+        let probe = BackgroundProbe()
+        probe.start(store.attachmentDownloads, store: store)
+        await bridge.pause()
+        try XCTUnwrap(probe.expiration)()
+        try await bridge.waitForRequest()
+        XCTAssertTrue(probe.ended.isEmpty)
+        for _ in 0..<300 where probe.ended.isEmpty { try await Task.sleep(for: .milliseconds(10)) }
+        await bridge.resume()
+        XCTAssertEqual(probe.ended, [probe.token])
+        store.attachmentDownloads.enterForeground()
+        XCTAssertEqual(probe.ended.count, 1)
+    }
+
+    func testExpirationEndsOnceAfterDownloadOwnerIsReleased() async throws {
+        var downloads: AttachmentDownloads? = AttachmentDownloads()
+        let observer = { [weak downloads] in downloads }
+        let probe = BackgroundProbe()
+        let bridge = AttachmentBridge()
+        let (active, lease) = try await activeTransfer(bridge)
+        let request = try XCTUnwrap(downloads?.send(.download, file: file, workspace: lease, store: active))
+        await request.value
+        probe.start(try XCTUnwrap(downloads), store: active)
+        downloads = nil
+        XCTAssertNil(observer())
+        let expire = try XCTUnwrap(probe.expiration)
+        expire()
+        expire()
+        XCTAssertEqual(probe.ended, [probe.token])
+    }
+
+    func testManualAndImmediateBackgroundLockRevokeTransfersAndLease() async throws {
+        for manual in [true, false] {
+            let (store, workspace) = try await activeTransfer(AttachmentBridge())
+            let probe = BackgroundProbe()
+            probe.start(store.attachmentDownloads, store: store)
+            if manual {
+                await store.triggerLockNow()
+            } else {
+                store.lockController.isEnabled = true
+                store.lockController.timeout = .immediate
+                await store.handleScenePhase(.background)
+            }
+            XCTAssertTrue(store.core.biometricLocked)
+            XCTAssertFalse(workspace.isCurrent)
+            XCTAssertNil(store.workspaceLease)
+            XCTAssertTrue(store.attachmentDownloads.transfers.isEmpty)
+            XCTAssertTrue(store.attachmentDownloads.lastPosted.isEmpty)
+            XCTAssertEqual(probe.ended, [probe.token])
+            store.attachmentDownloads.accept(event("downloading"), store: store)
+            XCTAssertTrue(store.attachmentDownloads.transfers.isEmpty)
+        }
+    }
+
+    func testShareItemKeepsVerifiedURLAcrossCacheEviction() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let local = root.appendingPathComponent(path)
+        try FileManager.default.createDirectory(at: local.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data(repeating: 0, count: 100).write(to: local)
+        let transfer = AttachmentTransfer(file: file, previousID: 0, phase: .cached, total: 100, path: path)
+        let item = try XCTUnwrap(AttachmentDownloadCard.ShareItem(transfer, cache: root.path, scope: "alpha"))
+        let canonical = local.resolvingSymlinksInPath()
+        try FileManager.default.removeItem(at: local)
+        XCTAssertEqual(item.url, canonical)
+        XCTAssertNil(AttachmentDownloadCard.ShareItem(transfer, cache: root.path, scope: "alpha"))
     }
 
     func testSourceLabelsSeparateExecutionFromTeamHubStorage() {
