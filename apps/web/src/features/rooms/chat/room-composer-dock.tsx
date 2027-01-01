@@ -9,7 +9,7 @@ import {
   pluginRuntimeStatus,
   splitPluginModelId,
 } from "@/features/local-computer/local-plugin";
-import { pluginsMessages } from "@/features/plugins/plugins.messages";
+import { pluginDockMessages } from "@/features/plugins/plugin-dock.messages";
 import { formatLocale } from "@/i18n/language";
 import { useT, useTranslation } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
@@ -171,11 +171,11 @@ function DirectPeerAvailability({
           tone="neutral"
           action={
             <Link className="shrink-0 underline" to={state.blockedPlugin}>
-              {t(pluginsMessages.manage)}
+              {t(pluginDockMessages.manage)}
             </Link>
           }
         >
-          {t(pluginsMessages.unavailable)}
+          {t(pluginDockMessages.unavailable)}
         </ChatComposerNotice>
       ) : !dismissed && state.runtimeStatusUnavailable ? (
         <ChatComposerNotice

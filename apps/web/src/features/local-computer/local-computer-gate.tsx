@@ -10,7 +10,7 @@ import { ModalDialog } from "@/components/ui/modal-dialog";
 import { readDiscovery } from "@/features/rooms/interface-mode/discovery";
 import { ModelSetup } from "@/features/rooms/interface-mode/model-setup";
 import { Spinner } from "@/components/ui/spinner";
-import { pluginsMessages } from "@/features/plugins/plugins.messages";
+import { pluginDockMessages } from "@/features/plugins/plugin-dock.messages";
 import { anotherMeQueryOptions } from "@/features/rooms/room-queries";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type {
@@ -406,7 +406,7 @@ function AppSetup({
         className="inline-block text-xs font-medium underline underline-offset-2"
         to={`/t/${encodeURIComponent(tenantId)}/settings/plugins?computer=${encodeURIComponent(computer.computer_id)}`}
       >
-        {t(pluginsMessages.manage)}
+        {t(pluginDockMessages.manage)}
       </Link>
       {signIn.map((app) => (
         <div className="text-xs" key={app} role="status">
