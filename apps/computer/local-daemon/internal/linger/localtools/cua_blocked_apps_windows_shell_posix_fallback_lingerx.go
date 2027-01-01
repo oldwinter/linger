@@ -712,11 +712,6 @@ func stripPosixEnvAndPrefixes(argv []string) []string {
 	return res.argv
 }
 
-func stripPosixEnvAndPrefixesWithFlags(argv []string, flags []uint8) ([]string, []uint8) {
-	res := stripPosixEnvAndPrefixesDetailed(argv, flags, 0, false, false)
-	return res.argv, res.flags
-}
-
 // stripPosixEnvAndPrefixesDetailed unwraps leading redirections, inline
 // `VAR=VAL` assignments, `env` (including `-S`), shell control prefixes, and
 // transparent POSIX wrappers (`timeout`, `nice`, `nohup`, `strace`, `ltrace`,
