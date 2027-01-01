@@ -87,10 +87,12 @@ func (h *localDiagnosticHandler) redact(value string) string {
 // A stop that has already returned can still emit one more lifecycle record;
 // opening the log then races removal of the Runtime home.
 func (h *localDiagnosticHandler) CloseDiagnostic() {
-	if h == nil {
+	if h == nil || h.mu == nil || h.closed == nil {
 		return
 	}
+	h.mu.Lock()
 	h.closed.Store(true)
+	h.mu.Unlock()
 }
 
 func (h *localDiagnosticHandler) Handle(_ context.Context, record slog.Record) error {

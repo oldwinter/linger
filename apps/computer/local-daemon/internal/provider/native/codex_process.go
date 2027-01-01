@@ -20,8 +20,9 @@ import (
 const codexPipeDrainGrace = 10 * time.Second
 
 // codexCommandHook builds one app-server command. Tests replace it to inject
-// a start error before the kernel sees the command. The pointer keeps a
-// replacement visible to a parallel test without a data race on the variable.
+// a start error before the kernel sees the command. A test that stores a
+// hook must not call t.Parallel: one process-wide pointer is shared by every
+// Codex launch in the package.
 var codexCommandHook atomic.Pointer[func(context.Context, Invocation, ...string) *exec.Cmd]
 
 func codexOwnedCommand(ctx context.Context, inv Invocation, args ...string) *exec.Cmd {
@@ -365,6 +366,9 @@ func codexCleanupExcused(cleanupErr error) bool {
 
 func (p *codexProcess) reapWithGrace() {
 	if p.isReaped() {
+		// reaped is set before waitDone closes. Wait so the exit log has
+		// finished before the caller seals or returns.
+		<-p.waitDone
 		return
 	}
 	select {
@@ -406,6 +410,8 @@ func (p *codexProcess) confirmIf(confirmed bool, logger *slog.Logger) bool {
 	p.mu.Lock()
 	reaped, waitErr := p.reaped, p.waitErr
 	first := confirmed && !p.confirmed
+	detached := p.op == nil
+	baseLog := p.baseLog
 	if confirmed {
 		p.confirmed = true
 	}
@@ -436,11 +442,13 @@ func (p *codexProcess) confirmIf(confirmed bool, logger *slog.Logger) bool {
 		}
 	}
 	codexActiveLaunches.Add(-1)
-	// Drain records already queued, then seal. Handle refuses the file open
-	// once sealed, so a record still in the worker cannot create
-	// runner-diagnostics.log after this returns.
-	FlushTimings()
-	closeDiagnosticLogger(logger)
+	// An attached Operation still writes cleanup and failure diagnostics
+	// through this logger. Seal only a parked resident, whose stop is the
+	// last writer of its Runtime home.
+	if detached {
+		closeDiagnosticLogger(baseLog)
+		closeDiagnosticLogger(p.res.loggerOr(nil))
+	}
 	return true
 }
 
