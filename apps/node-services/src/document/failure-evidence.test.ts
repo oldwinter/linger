@@ -1,22 +1,39 @@
 import { execFileSync } from "node:child_process";
-import fs, {
+import {
+  closeSync,
+  constants as fsConstants,
+  existsSync,
   linkSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
+  openSync,
   readdirSync,
   readFileSync,
+  readlinkSync,
+  realpathSync,
   rmSync,
   symlinkSync,
+  unlinkSync,
   writeFileSync,
 } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { Worker } from "node:worker_threads";
 
+import { isNodeError } from "@linger/service-kit";
 import { afterEach, describe, expect, it } from "vitest";
 
 import { DocumentFailureEvidenceStore } from "./failure-evidence.js";
+
+interface OwnedFdEntry {
+  readonly fd: string;
+  readonly target: string;
+}
+
+const DELETED_FD_SUFFIX = " (deleted)";
+const MACOS_LSOF_BIN = "/usr/sbin/lsof";
+const LSOF_MAX_BUFFER_BYTES = 8 * 1024 * 1024;
 
 const tempDirs: string[] = [];
 
@@ -26,9 +43,185 @@ function makeTempDir(prefix = "linger-failure-evidence-"): string {
   return dir;
 }
 
-function countOpenFds(): number {
-  const fdDir = process.platform === "linux" ? "/proc/self/fd" : "/dev/fd";
-  return fs.readdirSync(fdDir).length;
+function canonicalizeFdRoots(...roots: readonly string[]): readonly string[] {
+  const seen = new Set<string>();
+  const add = (candidate: string): void => {
+    if (candidate.length === 0) return;
+    seen.add(path.resolve(candidate));
+  };
+  for (const root of roots) {
+    add(root);
+    try {
+      add(realpathSync(root));
+    } catch {
+      // Ignore non-existent roots in synthetic path-matching tests.
+    }
+  }
+  return [...seen];
+}
+
+function isTargetWithinRoots(
+  target: string,
+  roots: readonly string[],
+): boolean {
+  if (target.length === 0) return false;
+  const trimmed = target.endsWith(DELETED_FD_SUFFIX)
+    ? target.slice(0, -DELETED_FD_SUFFIX.length)
+    : target;
+  if (!path.isAbsolute(trimmed)) return false;
+  const clean = path.resolve(trimmed);
+  for (const root of roots) {
+    if (clean === root) return true;
+    if (root === path.sep) {
+      if (clean.startsWith(path.sep)) return true;
+      continue;
+    }
+    if (clean.startsWith(`${root}${path.sep}`)) return true;
+  }
+  return false;
+}
+
+function scanOwnedFdsInProcDir(
+  fdDir: string,
+  roots: readonly string[],
+): OwnedFdEntry[] {
+  const entries = readdirSync(fdDir)
+    .filter((fd) => /^\d+$/.test(fd))
+    .sort((left, right) => Number(left) - Number(right));
+  const owned: OwnedFdEntry[] = [];
+  for (const fd of entries) {
+    let target: string;
+    try {
+      target = readlinkSync(path.join(fdDir, fd));
+    } catch (error) {
+      // Ignore descriptors closed concurrently, including readdirSync's own FD
+      // and unrelated FDs closed by sibling tests sharing the worker process.
+      if (isNodeError(error, "ENOENT")) continue;
+      throw error;
+    }
+    if (isTargetWithinRoots(target, roots)) {
+      owned.push({ fd, target });
+    }
+  }
+  return owned;
+}
+
+function parseLsofFdOutput(
+  output: string,
+  roots: readonly string[],
+): OwnedFdEntry[] {
+  const owned: OwnedFdEntry[] = [];
+  for (const record of output.split("\n")) {
+    if (record.length === 0) continue;
+    let fd: string | undefined;
+    let target: string | undefined;
+    for (const field of record.split("\0")) {
+      if (field.length === 0) continue;
+      const tag = field[0];
+      const value = field.slice(1);
+      if (tag === "f") {
+        fd = value;
+      } else if (tag === "n") {
+        target = value;
+      }
+    }
+    if (
+      fd !== undefined &&
+      /^\d+$/.test(fd) &&
+      target !== undefined &&
+      isTargetWithinRoots(target, roots)
+    ) {
+      owned.push({ fd, target });
+    }
+  }
+  return owned;
+}
+
+function listOwnedOpenFdsMacOs(roots: readonly string[]): OwnedFdEntry[] {
+  const lsofBin = existsSync(MACOS_LSOF_BIN) ? MACOS_LSOF_BIN : "lsof";
+  const output = execFileSync(
+    lsofBin,
+    [
+      "-n",
+      "-P",
+      "-l",
+      "-a",
+      "-p",
+      String(process.pid),
+      "-d",
+      "0-2147483647",
+      "-F",
+      "fn0",
+    ],
+    {
+      encoding: "utf8",
+      maxBuffer: LSOF_MAX_BUFFER_BYTES,
+      windowsHide: true,
+    },
+  );
+  return parseLsofFdOutput(output, roots);
+}
+
+function listOwnedOpenFds(roots: readonly string[]): OwnedFdEntry[] {
+  if (process.platform === "linux") {
+    return scanOwnedFdsInProcDir("/proc/self/fd", roots);
+  }
+  if (process.platform === "darwin") {
+    return listOwnedOpenFdsMacOs(roots);
+  }
+  if (existsSync("/proc/self/fd")) {
+    return scanOwnedFdsInProcDir("/proc/self/fd", roots);
+  }
+  return listOwnedOpenFdsMacOs(roots);
+}
+
+function findLeakedOwnedFds(
+  before: readonly OwnedFdEntry[],
+  after: readonly OwnedFdEntry[],
+): OwnedFdEntry[] {
+  const exactBefore = new Map<string, number>();
+  const targetBefore = new Map<string, number>();
+  for (const entry of before) {
+    const exactKey = `${entry.fd}\0${entry.target}`;
+    exactBefore.set(exactKey, (exactBefore.get(exactKey) ?? 0) + 1);
+    targetBefore.set(entry.target, (targetBefore.get(entry.target) ?? 0) + 1);
+  }
+  const unmatchedAfter: OwnedFdEntry[] = [];
+  for (const entry of after) {
+    const exactKey = `${entry.fd}\0${entry.target}`;
+    const exactCount = exactBefore.get(exactKey) ?? 0;
+    if (exactCount > 0) {
+      exactBefore.set(exactKey, exactCount - 1);
+      targetBefore.set(entry.target, (targetBefore.get(entry.target) ?? 1) - 1);
+      continue;
+    }
+    unmatchedAfter.push(entry);
+  }
+  const leaked: OwnedFdEntry[] = [];
+  for (const entry of unmatchedAfter) {
+    const count = targetBefore.get(entry.target) ?? 0;
+    if (count > 0) {
+      targetBefore.set(entry.target, count - 1);
+      continue;
+    }
+    leaked.push(entry);
+  }
+  return leaked;
+}
+
+function assertNoOwnedFdLeaks(
+  before: readonly OwnedFdEntry[],
+  after: readonly OwnedFdEntry[],
+): void {
+  const leaked = findLeakedOwnedFds(before, after);
+  if (leaked.length > 0) {
+    const details = leaked
+      .map((entry) => `fd=${entry.fd}->${JSON.stringify(entry.target)}`)
+      .join(", ");
+    throw new Error(
+      `FD leak detected in test-owned tempDir (${String(leaked.length)} leaked): ${details}`,
+    );
+  }
 }
 
 function sampleEvidence(overrides?: {
@@ -118,6 +311,9 @@ describe.skipIf(process.platform === "win32")(
       );
       execFileSync("mkfifo", [fifoTarget], { windowsHide: true });
 
+      const ownedRoots = canonicalizeFdRoots(baseDir);
+      const ownedFdsBefore = listOwnedOpenFds(ownedRoots);
+
       // Safety unblocker fires only if an unpatched sync openSync hangs the main thread.
       const unblocker = new Worker(
         `
@@ -132,6 +328,12 @@ describe.skipIf(process.platform === "win32")(
       `,
         { eval: true, workerData: { fifoPath: fifoTarget } },
       );
+      let unblockerTerminated = false;
+      const terminateUnblocker = async (): Promise<void> => {
+        if (unblockerTerminated) return;
+        unblockerTerminated = true;
+        await unblocker.terminate();
+      };
 
       let heartbeats = 0;
       const timer = setInterval(() => {
@@ -142,20 +344,25 @@ describe.skipIf(process.platform === "win32")(
           directory: evidenceDir,
           runtimeInstanceId: "doc_runtime_fifo",
         });
-        const fdsBefore = countOpenFds();
         const start = performance.now();
         store.record(evidence);
         const elapsedMs = performance.now() - start;
 
         expect(elapsedMs).toBeLessThan(50);
         expect(lstatSync(fifoTarget).isFIFO()).toBe(true);
-        expect(countOpenFds() - fdsBefore).toBe(0);
+
+        // Terminate the safety unblocker before scanning FDs so its 300ms
+        // fallback cannot transiently open fifoTarget during slow-CI scans.
+        await terminateUnblocker();
 
         await new Promise((resolve) => setTimeout(resolve, 25));
         expect(heartbeats).toBeGreaterThanOrEqual(2);
+        clearInterval(timer);
+
+        assertNoOwnedFdLeaks(ownedFdsBefore, listOwnedOpenFds(ownedRoots));
       } finally {
         clearInterval(timer);
-        await unblocker.terminate();
+        await terminateUnblocker();
       }
     });
 
@@ -175,6 +382,9 @@ describe.skipIf(process.platform === "win32")(
         `${symEvidence.document_id}-${symEvidence.failure_at.replaceAll(":", "-")}.json`,
       );
       symlinkSync(victimPath, symTarget);
+
+      const ownedRoots = canonicalizeFdRoots(baseDir);
+      const ownedFdsBefore = listOwnedOpenFds(ownedRoots);
 
       const store = new DocumentFailureEvidenceStore({
         directory: evidenceDir,
@@ -206,11 +416,10 @@ describe.skipIf(process.platform === "win32")(
         `${benign.document_id}-${benign.failure_at.replaceAll(":", "-")}.json`,
       );
       store.record(benign);
-      const fdsBefore = countOpenFds();
       for (let i = 0; i < 20; i += 1) {
         store.record(benign);
       }
-      expect(countOpenFds() - fdsBefore).toBe(0);
+      assertNoOwnedFdLeaks(ownedFdsBefore, listOwnedOpenFds(ownedRoots));
       expect(lstatSync(benignPath).mode & 0o777).toBe(0o600);
       const parsed = JSON.parse(readFileSync(benignPath, "utf8")) as {
         document_id: string;
@@ -218,6 +427,188 @@ describe.skipIf(process.platform === "win32")(
       };
       expect(parsed.document_id).toBe("doc_clean_ok");
       expect(parsed.runtime_instance_id).toBe("doc_runtime_benign");
+    });
+
+    it("scopes FD leak checks to test-owned tempDir without false positives or missed leaks", () => {
+      const ownedDir = makeTempDir("linger-failure-evidence-scope-");
+      const siblingDir = makeTempDir("linger-failure-evidence-other-");
+      const lookalikeDir = mkdtempSync(`${ownedDir}-sibling-`);
+      tempDirs.push(lookalikeDir);
+
+      const roots = canonicalizeFdRoots(ownedDir);
+      const realOwnedDir = realpathSync(ownedDir);
+      const realSiblingDir = realpathSync(siblingDir);
+
+      // Path matching enforces exact root and separator boundaries, handles
+      // Linux " (deleted)" suffixes, and rejects prefix lookalikes and sockets.
+      expect(isTargetWithinRoots(ownedDir, roots)).toBe(true);
+      expect(isTargetWithinRoots(realOwnedDir, roots)).toBe(true);
+      expect(
+        isTargetWithinRoots(
+          path.join(realOwnedDir, "evidence", "doc.json"),
+          roots,
+        ),
+      ).toBe(true);
+      expect(
+        isTargetWithinRoots(
+          `${path.join(realOwnedDir, "evidence", ".doc.tmp")} (deleted)`,
+          roots,
+        ),
+      ).toBe(true);
+      expect(
+        isTargetWithinRoots(path.join(lookalikeDir, "escape.json"), roots),
+      ).toBe(false);
+      expect(
+        isTargetWithinRoots(path.join(realSiblingDir, "other.json"), roots),
+      ).toBe(false);
+      expect(isTargetWithinRoots("socket:[12345]", roots)).toBe(false);
+      expect(isTargetWithinRoots("->0x750c869502a23ebe", roots)).toBe(false);
+
+      // Synthetic /proc/self/fd directory scanning isolates owned targets and
+      // detects duplicate FD leaks even while unrelated FDs open or close.
+      const syntheticFdDir = makeTempDir("linger-failure-evidence-procfd-");
+      const syntheticOwnedFile = path.join(realOwnedDir, "proc-owned.json");
+      const syntheticUnlinkedFile = `${path.join(realOwnedDir, ".proc.tmp")} (deleted)`;
+      const syntheticSiblingFile = path.join(realSiblingDir, "proc-other.json");
+      symlinkSync(syntheticOwnedFile, path.join(syntheticFdDir, "8"));
+      symlinkSync(syntheticSiblingFile, path.join(syntheticFdDir, "9"));
+      symlinkSync("socket:[99999]", path.join(syntheticFdDir, "10"));
+      const procBefore = scanOwnedFdsInProcDir(syntheticFdDir, roots);
+      expect(procBefore).toEqual([{ fd: "8", target: syntheticOwnedFile }]);
+
+      // Unrelated FD closes produce zero leaks.
+      unlinkSync(path.join(syntheticFdDir, "9"));
+      expect(
+        findLeakedOwnedFds(
+          procBefore,
+          scanOwnedFdsInProcDir(syntheticFdDir, roots),
+        ),
+      ).toEqual([]);
+
+      // Unlinked target and duplicate FD on an already-open path are both caught.
+      symlinkSync(syntheticUnlinkedFile, path.join(syntheticFdDir, "11"));
+      symlinkSync(syntheticOwnedFile, path.join(syntheticFdDir, "12"));
+      const procLeaked = findLeakedOwnedFds(
+        procBefore,
+        scanOwnedFdsInProcDir(syntheticFdDir, roots),
+      );
+      expect(procLeaked).toEqual(
+        expect.arrayContaining([
+          { fd: "11", target: syntheticUnlinkedFile },
+          { fd: "12", target: syntheticOwnedFile },
+        ]),
+      );
+      expect(procLeaked).toHaveLength(2);
+
+      // macOS lsof -F fn0 parser handles numeric FDs, ignores non-numeric rows
+      // (cwd/txt) and unrelated paths, and matches owned files and FIFOs.
+      const lsofSample = [
+        `p${String(process.pid)}\0`,
+        `fcwd\0n${realOwnedDir}\0`,
+        "f3\0n->0x750c869502a23ebe\0",
+        `f11\0n${path.join(realSiblingDir, "other.txt")}\0`,
+        `f12\0n${path.join(realOwnedDir, "evidence", "doc.json")}\0`,
+        `f13\0n${path.join(realOwnedDir, "evidence", "trap.fifo")}\0`,
+        "",
+      ].join("\n");
+      expect(parseLsofFdOutput(lsofSample, roots)).toEqual([
+        { fd: "12", target: path.join(realOwnedDir, "evidence", "doc.json") },
+        { fd: "13", target: path.join(realOwnedDir, "evidence", "trap.fifo") },
+      ]);
+
+      // Live OS-level controls: concurrent unrelated FDs outside tempDir must
+      // not false-positive, while real leaked file, unlinked file, directory,
+      // and FIFO FDs inside tempDir must fail deterministically.
+      const baseline = listOwnedOpenFds(roots);
+      expect(baseline).toEqual([]);
+
+      const openFds: number[] = [];
+      const openTracked = (
+        targetPath: string,
+        flags: string | number,
+      ): number => {
+        const fd = openSync(targetPath, flags);
+        openFds.push(fd);
+        return fd;
+      };
+      const closeTracked = (fd: number): void => {
+        const idx = openFds.indexOf(fd);
+        if (idx >= 0) openFds.splice(idx, 1);
+        closeSync(fd);
+      };
+
+      try {
+        // Positive concurrency control: open FDs in unrelated sibling and
+        // prefix-lookalike directories produce 0 false positives.
+        openTracked(path.join(siblingDir, "unrelated.txt"), "w");
+        openTracked(path.join(lookalikeDir, "lookalike.txt"), "w");
+        expect(findLeakedOwnedFds(baseline, listOwnedOpenFds(roots))).toEqual(
+          [],
+        );
+
+        // Negative control 1: leaked regular file inside tempDir.
+        const leakFile = path.join(ownedDir, "leak.txt");
+        const leakFileFd = openTracked(leakFile, "w");
+        expect(() =>
+          assertNoOwnedFdLeaks(baseline, listOwnedOpenFds(roots)),
+        ).toThrow(
+          /FD leak detected in test-owned tempDir \(1 leaked\): fd=\d+->.*leak\.txt/,
+        );
+        closeTracked(leakFileFd);
+
+        // Negative control 2: leaked unlinked temp file inside tempDir.
+        const unlinkedFile = path.join(ownedDir, ".leak.tmp");
+        const unlinkedFd = openTracked(unlinkedFile, "w");
+        unlinkSync(unlinkedFile);
+        expect(() =>
+          assertNoOwnedFdLeaks(baseline, listOwnedOpenFds(roots)),
+        ).toThrow(
+          /FD leak detected in test-owned tempDir \(1 leaked\): fd=\d+->.*\.leak\.tmp/,
+        );
+        closeTracked(unlinkedFd);
+
+        // Negative control 3: leaked directory FD inside tempDir.
+        const subDir = path.join(ownedDir, "sub");
+        mkdirSync(subDir, { mode: 0o700 });
+        const dirFd = openTracked(subDir, fsConstants.O_RDONLY);
+        expect(() =>
+          assertNoOwnedFdLeaks(baseline, listOwnedOpenFds(roots)),
+        ).toThrow(
+          /FD leak detected in test-owned tempDir \(1 leaked\): fd=\d+->.*\/sub/,
+        );
+        closeTracked(dirFd);
+
+        // Negative control 4: leaked FIFO FD inside tempDir.
+        const fifoPath = path.join(ownedDir, "leak.fifo");
+        execFileSync("mkfifo", [fifoPath], { windowsHide: true });
+        const fifoFd = openTracked(
+          fifoPath,
+          fsConstants.O_RDONLY | (fsConstants.O_NONBLOCK ?? 0),
+        );
+        expect(() =>
+          assertNoOwnedFdLeaks(baseline, listOwnedOpenFds(roots)),
+        ).toThrow(
+          /FD leak detected in test-owned tempDir \(1 leaked\): fd=\d+->.*leak\.fifo/,
+        );
+        closeTracked(fifoFd);
+
+        // After closing owned leaks (while unrelated sibling FDs remain open),
+        // zero leaks are reported.
+        expect(findLeakedOwnedFds(baseline, listOwnedOpenFds(roots))).toEqual(
+          [],
+        );
+      } finally {
+        while (openFds.length > 0) {
+          const fd = openFds.pop();
+          if (fd !== undefined) {
+            try {
+              closeSync(fd);
+            } catch {
+              // Ignore already-closed descriptors during cleanup.
+            }
+          }
+        }
+      }
     });
   },
 );
