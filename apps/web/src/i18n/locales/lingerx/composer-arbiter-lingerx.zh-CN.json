@@ -1,0 +1,42 @@
+{
+  "composerArbiterLingerx": {
+    "plusMenuAria": "添加附件或写作工具",
+    "plusMenuInsertSection": "插入内容",
+    "plusMenuControlsSection": "控制与写作",
+    "plusMenuUploadFiles": "上传文件或图片",
+    "plusMenuReferenceDoc": "引用文档",
+    "plusMenuTemplates": "插入模板",
+    "plusMenuTargetComputer": "目标电脑",
+    "plusMenuPrivacyShield": "隐私护盾与脱敏闸门",
+    "plusMenuPrivacyActiveHint": "已开启",
+    "plusMenuPrivacyPausedHint": "已暂停",
+    "plusMenuPrivacyAttentionHint": "待确认",
+    "plusMenuLocalJury": "发起本地评审团",
+    "plusMenuExpandWriting": "展开专注写作",
+    "plusMenuOptimizePrompt": "优化表达",
+    "plusMenuUndoOptimize": "撤销表达优化",
+    "activeSelectionsRegion": "当前消息选项",
+    "clearTargetComputer": "恢复自动选择电脑",
+    "openPrivacyShieldChip": "打开隐私护盾设置",
+    "privacyChipStrict": "隐私：严格",
+    "privacyChipPaused": "隐私：已暂停",
+    "privacyChipReview": "隐私待确认",
+    "privacyChipDirect": "直连云端",
+    "modelPopoverContextUsage": "上下文用量",
+    "eaveRegionLabel": "输入框提示",
+    "eaveQueuedCount": {
+      "other": "另有 {count} 条"
+    },
+    "eaveShowNextNotice": "查看下一条提示",
+    "eaveDismissNotice": "关闭此提示",
+    "shellDemotedEngineeringLabel": "可切换至完整视图",
+    "shellDemotedEngineeringAction": "切换",
+    "shellDemotedMeetingLabel": "会议录音播放中",
+    "headerPinnedMessages": "置顶消息",
+    "headerPinnedMessagesWithCount": "置顶消息（{count}）",
+    "headerWorkingFolderSection": "工作区",
+    "headerWorkingFolder": "工作文件夹",
+    "headerNewSideChat": "新建旁聊",
+    "headerArchivedSideChats": "查看已归档旁聊"
+  }
+}

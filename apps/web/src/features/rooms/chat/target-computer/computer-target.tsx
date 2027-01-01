@@ -126,7 +126,14 @@ export function useComputerTarget({
   const check = <Icon icon={Tick02Icon} size={15} />;
   return {
     blocked: Boolean(problem),
+    choose,
     commandError: copy.command,
+    computers: computers ?? [],
+    copy,
+    id,
+    selected,
+    shortId: id ? shortId(id, computers) : "",
+    openPicker: () => setOpen(true),
     notice: text ? (
       <ChatComposerNotice
         tone="warning"

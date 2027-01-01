@@ -26,6 +26,7 @@ import {
   type AirlockManualContinueNotice,
 } from "@/features/local-jury/airlock-decision-scope";
 import { localJuryEntryMessages } from "@/features/local-jury/local-jury-entry.messages";
+import type { ComposerPrivacyShieldStatus } from "@/features/local-jury/composer-privacy-shield";
 import type { PrivacyChannelStatus } from "@/features/local-jury/privacy-channel";
 import type { AirlockRedactionPreview } from "@/features/local-jury/redaction-preview";
 import { useRoomAirlockReceiptAttribution } from "@/features/local-jury/use-room-airlock-receipts";
@@ -51,7 +52,6 @@ import { useCoreModuleEnabled } from "@/features/core-modules";
 import { useOptionalOnboardingLx } from "@/features/onboarding-lx/bridge";
 import { useRoomTeachTask } from "@/features/teach-task/teach-task-context-value";
 import { useInterfaceMode } from "../interface-mode/workspace-context";
-import { resolveLayoutPolicyFromContext } from "../interface-mode/layout-policy";
 import { ReplyRhythmToggle } from "../interface-mode/reply-rhythm-toggle";
 import { useExperimentalFeature } from "@/features/labs/use-labs";
 import { modeMessages as m } from "../interface-mode/mode.messages";
@@ -100,6 +100,16 @@ import {
   subscribePendingVerificationFollowUp,
 } from "../verification-rollup-lingerx/verification-rollup-followup-store";
 import { ChatComposerNotice, ChatNoticeRetryButton } from "./chat-notice-bar";
+import {
+  arbitrateComposerEave,
+  type ComposerEaveWinner,
+} from "./composer-arbiter-lingerx/composer-eave-arbiter";
+import { ComposerEaveStrip } from "./composer-arbiter-lingerx/composer-eave-strip";
+import { composerArbiterMessages } from "./composer-arbiter-lingerx/composer-arbiter-lingerx.messages";
+import {
+  ComposerActiveSelectionChips,
+  ComposerPlusMenuLingerx,
+} from "./composer-plus-menu-lingerx";
 import { MessageComposer, type MessageComposition } from "./message-composer";
 import {
   skillOptionRecentKey,
@@ -297,7 +307,6 @@ export function RoomChatComposerSection({
 }: RoomChatComposerSectionProps) {
   const t = useT();
   const mode = useInterfaceMode();
-  const layoutPolicy = resolveLayoutPolicyFromContext(mode);
   const completed = mode?.completed;
   const routinesEnabled = useCoreModuleEnabled("routines-proactive");
   const [hasFiles, setHasFiles] = useState(false);
@@ -801,6 +810,45 @@ export function RoomChatComposerSection({
         />
       </Suspense>
     ) : null;
+  const [privacyOpenNonce, setPrivacyOpenNonce] = useState(0);
+  const [privacyShieldStatus, setPrivacyShieldStatus] =
+    useState<ComposerPrivacyShieldStatus>({
+      available: false,
+      attention: false,
+      hasDanger: false,
+      hasDirectDraftWarning: false,
+      isDirect: false,
+      isLocal: false,
+      isPaused: false,
+      isStrict: false,
+      labelText: null,
+    });
+  const [dismissedEaveState, setDismissedEaveState] = useState<{
+    readonly scopeKey: string;
+    readonly tokens: readonly string[];
+  }>(() => ({ scopeKey: localQueueScopeKey, tokens: [] }));
+  const dismissedEaveTokens = useMemo(
+    () =>
+      dismissedEaveState.scopeKey === localQueueScopeKey
+        ? new Set(dismissedEaveState.tokens)
+        : new Set<string>(),
+    [dismissedEaveState, localQueueScopeKey],
+  );
+  const handleDeferCurrentEave = useCallback(
+    (winner: ComposerEaveWinner) => {
+      if (!winner.deferrable) return;
+      setDismissedEaveState((current) => {
+        const base =
+          current.scopeKey === localQueueScopeKey ? current.tokens : [];
+        if (base.includes(winner.token)) return current;
+        return {
+          scopeKey: localQueueScopeKey,
+          tokens: [...base, winner.token],
+        };
+      });
+    },
+    [localQueueScopeKey],
+  );
   const [airlockOverview, setAirlockOverview] = useState<
     PrivacyRouterOverview | undefined
   >(undefined);
@@ -1033,7 +1081,19 @@ export function RoomChatComposerSection({
     privacyChannel.kind !== "local" &&
     (privacyChannel.kind === "direct" ||
       airlockOverview.policy?.mode !== "off") &&
-    deferredDraftBody.length > 0,
+    deferredDraftBody.length > 0 &&
+    (privacyShieldStatus.hasDanger ||
+      privacyShieldStatus.hasDirectDraftWarning ||
+      Boolean(
+        draftCheckerRef.current &&
+        (() => {
+          const preview = draftCheckerRef.current(
+            deferredDraftBody,
+            privacyChannel,
+          );
+          return preview.blockedCount > 0 || preview.totalMasked > 0;
+        })(),
+      )),
   );
   const commitSend = useCallback(
     (composition: MessageComposition) => {
@@ -1577,66 +1637,206 @@ export function RoomChatComposerSection({
     !busy && !initialChat && !offerRoutine && orderedMessages.length > 0;
   const suggestionBusy =
     !allowOtherSuggestions || offerMode || last?.author.id === currentActorId;
-  return (
-    <>
-      {!canComposeInRoom && recoveredEditBanner ? (
-        <div className="room-composer-dock shrink-0 px-3 pt-2">
-          {recoveredEditBanner}
-        </div>
-      ) : null}
-      <RoomComposerDock
-        onRetry={() =>
-          Promise.all([agentDirectory.refetch(), agentAvailability.refetch()])
-        }
-        outboxError={delivery.outboxError}
-        state={directPeerState}
-      >
-        {showShareableDocumentsError ? (
-          <ChatComposerNotice
-            action={
-              <ChatNoticeRetryButton
-                onClick={() => void shareableDocuments.refetch()}
-              />
-            }
-            onDismiss={() =>
-              setDismissedDocsErrorKey(shareableDocuments.errorUpdatedAt)
-            }
-            role="alert"
-            tone="danger"
-          >
-            {t(composerMessages.documentsOutsideRoomFailed)}
-          </ChatComposerNotice>
-        ) : null}
-        <RoomChatComposerNotices
-          agentDirectoryError={agentDirectory.isError}
-          errorKey={agentDirectory.errorUpdatedAt}
-          onRetryAgents={() =>
-            void Promise.all([
-              agentDirectory.refetch(),
-              agentAvailability.refetch(),
-            ])
-          }
-        />
-        {reserveDockSlot ? (
-          // Keep the status-dock slot steady while dictation runs so starting and
-          // finishing Agent Runs do not shift the timeline/composer boundary.
-          <div className="min-h-8">{statusDock}</div>
-        ) : (
-          statusDock
-        )}
-        <QueuedMessagesBar
-          actionError={queuedMessages.actionError}
-          actorDisplayNames={actorDisplayNames}
-          canManageAll={room.kind === "direct" || isRoomOwner}
-          currentActorId={currentActorId}
-          items={queuedMessages.visibleItems}
-          onCancel={queuedMessages.cancelMessage}
-          onDismissError={queuedMessages.dismissError}
-          onSteer={queuedMessages.steerMessage}
-          pendingActionByMessageId={queuedMessages.pendingActionByMessageId}
-          showTargetAgents={room.kind !== "direct"}
-        />
-        {shouldMountRecovery ? (
+
+  const hasHighRiskSendGuard = Boolean(
+    pendingHighRiskSend &&
+    (!privacy.held || pendingHighRiskSend.composition.validateQueuedSend),
+  );
+  const hasAirlockDecision = Boolean(
+    airlockOverview &&
+    airlockOverview.computer_id &&
+    pendingAirlockDecisions.length > 0,
+  );
+  const hasPrivacyHold = Boolean(privacy.held);
+  const hasQueuedMessages = Boolean(
+    queuedMessages.visibleItems.length > 0 || queuedMessages.actionError,
+  );
+  const hasModelSetup = Boolean(
+    mode?.simple &&
+    issue &&
+    needsModel &&
+    directAgentRegistration?.created_by?.id === currentActorId,
+  );
+  const hasCorrectionRule = Boolean(
+    directAgentPeer &&
+    orderedMessages.length >= 2 &&
+    allowOtherSuggestions &&
+    !offerMode &&
+    last?.author.id === currentActorId,
+  );
+  const hasMeetingRoutine = Boolean(
+    directAgentPeer && routinesEnabled && mode && offerRoutine,
+  );
+
+  const eaveArbitration = arbitrateComposerEave(
+    [
+      { kind: "high_risk_send_guard", active: hasHighRiskSendGuard },
+      {
+        kind: "airlock_decision",
+        active: hasAirlockDecision,
+        token: pendingAirlockDecisions[0]?.decision_id,
+      },
+      { kind: "privacy_hold", active: hasPrivacyHold },
+      { kind: "live_airlock_bar", active: showLiveAirlockBar },
+      { kind: "high_risk_send_notice", active: Boolean(highRiskSend.message) },
+      {
+        kind: "airlock_manual_continue",
+        active: Boolean(manualContinueNotice),
+      },
+      {
+        kind: "queued_messages",
+        active: hasQueuedMessages,
+        token: `${queuedMessages.visibleItems.map((item) => item.message_id).join(",")}:${queuedMessages.actionError ?? ""}`,
+      },
+      {
+        kind: "active_goal",
+        active: showActiveGoalBar,
+        token: `${activeGoalState.activeGoal?.runId ?? ""}:${activeGoalState.activeGoal?.status ?? ""}:${activeGoalState.errorNotice ?? ""}`,
+      },
+      { kind: "model_recovery", active: shouldMountRecovery },
+      {
+        kind: "recovered_edit_draft",
+        active: Boolean(
+          canComposeInRoom &&
+          recoveredEditEntry &&
+          recoveredEditEntry.status !== "pending",
+        ),
+        token: recoveredEditEntry?.id,
+      },
+      { kind: "target_computer_notice", active: Boolean(computer.notice) },
+      {
+        kind: "runtime_slash_notice",
+        active: Boolean(canComposeInRoom && runtimeSlash.notice),
+      },
+      { kind: "quote_expired", active: Boolean(delivery.quoteExpired) },
+      {
+        kind: "shareable_documents_error",
+        active: showShareableDocumentsError,
+        token: String(shareableDocuments.errorUpdatedAt),
+      },
+      {
+        kind: "agent_directory_error",
+        active: agentDirectory.isError,
+        token: String(agentDirectory.errorUpdatedAt),
+      },
+      { kind: "model_setup", active: hasModelSetup },
+      { kind: "meeting_routine", active: hasMeetingRoutine },
+    ],
+    { dismissedTokens: dismissedEaveTokens },
+  );
+  const activeEave = eaveArbitration.activeEave;
+
+  const renderActiveEaveContent = () => {
+    if (!activeEave) return null;
+    switch (activeEave.kind) {
+      case "high_risk_send_guard":
+        return pendingHighRiskSend ? (
+          <Suspense fallback={null}>
+            <ComposerHighRiskSendGuard
+              channel={pendingHighRiskSend.channel}
+              onEditDraft={() => {
+                setPendingHighRiskSend(null);
+                interactions.composerRef.current?.focus();
+              }}
+              onMaskAndSend={() => {
+                void confirmHighRiskSend(true);
+              }}
+              onSendOriginal={() => {
+                void confirmHighRiskSend(false);
+              }}
+              preview={pendingHighRiskSend.preview}
+            />
+          </Suspense>
+        ) : null;
+      case "airlock_decision":
+        return airlockOverview?.computer_id ? (
+          <Suspense fallback={null}>
+            <RoomAirlockDecisionBanner
+              computerId={airlockOverview.computer_id}
+              currentRoomId={roomId}
+              decisions={pendingAirlockDecisions}
+              onAutoResume={handleAutoResumeAfterDecision}
+              onManualContinueRequired={handleManualContinueRequired}
+              tenantId={tenantId}
+            />
+          </Suspense>
+        ) : null;
+      case "privacy_hold":
+        return (
+          <>
+            <OutboxReview
+              privacy={privacy}
+              delivery={delivery}
+              composer={interactions.composerRef}
+              draftScope={draftScope}
+            />
+            {privacy.banner}
+          </>
+        );
+      case "live_airlock_bar":
+        return airlockOverview ? (
+          <Suspense fallback={null}>
+            <ComposerLiveAirlockBar
+              channel={privacyChannel}
+              draftBody={deferredDraftBody}
+              onMaskInDraft={handleReplaceDraftBody}
+              overview={airlockOverview}
+            />
+          </Suspense>
+        ) : null;
+      case "high_risk_send_notice":
+        return highRiskSend.notice;
+      case "airlock_manual_continue":
+        return manualContinueNotice ? (
+          <Suspense fallback={null}>
+            <AirlockManualContinueBanner
+              onDismiss={() => setManualContinueNotice(null)}
+              onNavigateToOriginRoom={
+                manualContinueOriginRoomId && manualContinueOriginRoomName
+                  ? () => {
+                      setManualContinueNotice(null);
+                      void navigate(
+                        `/t/${encodeURIComponent(tenantId)}/rooms/${encodeURIComponent(manualContinueOriginRoomId)}/chat`,
+                      );
+                    }
+                  : undefined
+              }
+              originRoomName={manualContinueOriginRoomName}
+            />
+          </Suspense>
+        ) : null;
+      case "queued_messages":
+        return (
+          <QueuedMessagesBar
+            actionError={queuedMessages.actionError}
+            actorDisplayNames={actorDisplayNames}
+            canManageAll={room.kind === "direct" || isRoomOwner}
+            currentActorId={currentActorId}
+            items={queuedMessages.visibleItems}
+            onCancel={queuedMessages.cancelMessage}
+            onDismissError={queuedMessages.dismissError}
+            onSteer={queuedMessages.steerMessage}
+            pendingActionByMessageId={queuedMessages.pendingActionByMessageId}
+            showTargetAgents={room.kind !== "direct"}
+          />
+        );
+      case "active_goal":
+        return (
+          <ActiveGoalBar
+            activeGoal={activeGoalState.activeGoal}
+            errorNotice={activeGoalState.errorNotice}
+            forceStopEscalated={activeGoalState.forceStopEscalated}
+            forceStopPending={activeGoalState.forceStopPending}
+            onDismissError={activeGoalState.dismissErrorNotice}
+            onDismissTerminal={activeGoalState.dismissTerminalState}
+            onForceStop={activeGoalState.requestForceStop}
+            onSoftCancel={activeGoalState.requestSoftCancel}
+            showForceStop={activeGoalState.showForceStop}
+            softCancelPending={activeGoalState.softCancelPending}
+          />
+        );
+      case "model_recovery":
+        return (
           <Suspense fallback={null}>
             <ModelRecoveryComposerSlot
               actions={actions}
@@ -1657,110 +1857,63 @@ export function RoomChatComposerSection({
               state={state}
             />
           </Suspense>
-        ) : null}
-        {airlockOverview &&
-        airlockOverview.computer_id &&
-        pendingAirlockDecisions.length > 0 ? (
-          <Suspense fallback={null}>
-            <RoomAirlockDecisionBanner
-              computerId={airlockOverview.computer_id}
-              currentRoomId={roomId}
-              decisions={pendingAirlockDecisions}
-              onAutoResume={handleAutoResumeAfterDecision}
-              onManualContinueRequired={handleManualContinueRequired}
-              tenantId={tenantId}
-            />
-          </Suspense>
-        ) : null}
-        {manualContinueNotice ? (
-          <Suspense fallback={null}>
-            <AirlockManualContinueBanner
-              onDismiss={() => setManualContinueNotice(null)}
-              onNavigateToOriginRoom={
-                manualContinueOriginRoomId && manualContinueOriginRoomName
-                  ? () => {
-                      setManualContinueNotice(null);
-                      void navigate(
-                        `/t/${encodeURIComponent(tenantId)}/rooms/${encodeURIComponent(manualContinueOriginRoomId)}/chat`,
-                      );
-                    }
-                  : undefined
-              }
-              originRoomName={manualContinueOriginRoomName}
-            />
-          </Suspense>
-        ) : null}
-        {pendingHighRiskSend &&
-        (!privacy.held ||
-          pendingHighRiskSend.composition.validateQueuedSend) ? (
-          <Suspense fallback={null}>
-            <ComposerHighRiskSendGuard
-              channel={pendingHighRiskSend.channel}
-              onEditDraft={() => {
-                setPendingHighRiskSend(null);
-                interactions.composerRef.current?.focus();
-              }}
-              onMaskAndSend={() => {
-                void confirmHighRiskSend(true);
-              }}
-              onSendOriginal={() => {
-                void confirmHighRiskSend(false);
-              }}
-              preview={pendingHighRiskSend.preview}
-            />
-          </Suspense>
-        ) : null}
-        {!mode?.simple && mode?.renderCrewProactiveCard?.(suggestionBusy)}
-        {mode?.simple && (
-          <>
-            <Suspense fallback={null}>
-              <SimpleModeCheckupNotice
-                busy={suggestionBusy}
-                renderSuggestion={mode.renderCrewProactiveCard}
-                tenantId={tenantId}
+        );
+      case "recovered_edit_draft":
+        return recoveredEditBanner;
+      case "target_computer_notice":
+        return computer.notice;
+      case "runtime_slash_notice":
+        return runtimeSlash.notice ? (
+          <RuntimeSlashNoticeBanner
+            notice={runtimeSlash.notice}
+            onConfirmFreshChat={runtimeSlash.confirmFreshChat}
+            onDismiss={runtimeSlash.dismissNotice}
+          />
+        ) : null;
+      case "quote_expired":
+        return <QuoteExpiredNotice onDismiss={delivery.dismissQuoteNotice} />;
+      case "shareable_documents_error":
+        return (
+          <ChatComposerNotice
+            action={
+              <ChatNoticeRetryButton
+                onClick={() => void shareableDocuments.refetch()}
               />
-            </Suspense>
-            {initialChat && (
-              <div className="mb-6 flex flex-col items-center gap-4">
-                <BrandMark
-                  decorative
-                  className="size-11 rounded-xl shadow-sm"
-                />
-                <h2 className="text-center text-2xl font-medium tracking-tight">
-                  {t(m.start)}
-                </h2>
-              </div>
-            )}
-            {issue &&
-              needsModel &&
-              directAgentRegistration?.created_by?.id === currentActorId && (
-                <Suspense fallback={null}>
-                  <ModelSetup
-                    computerId={issue.computer_id}
-                    computer={issue.display_name}
-                    tenantId={tenantId}
-                  />
-                </Suspense>
-              )}
-          </>
-        )}
-        {directAgentPeer && orderedMessages.length >= 2 && (
+            }
+            onDismiss={() =>
+              setDismissedDocsErrorKey(shareableDocuments.errorUpdatedAt)
+            }
+            role="alert"
+            tone="danger"
+          >
+            {t(composerMessages.documentsOutsideRoomFailed)}
+          </ChatComposerNotice>
+        );
+      case "agent_directory_error":
+        return (
+          <RoomChatComposerNotices
+            agentDirectoryError={agentDirectory.isError}
+            errorKey={agentDirectory.errorUpdatedAt}
+            onRetryAgents={() =>
+              void Promise.all([
+                agentDirectory.refetch(),
+                agentAvailability.refetch(),
+              ])
+            }
+          />
+        );
+      case "model_setup":
+        return issue ? (
           <Suspense fallback={null}>
-            <CorrectionRuleCard
-              currentActorId={currentActorId}
-              directAgent={directAgentRegistration}
-              hidden={
-                !allowOtherSuggestions ||
-                offerMode ||
-                last?.author.id !== currentActorId
-              }
-              messages={orderedMessages}
-              roomId={roomId}
+            <ModelSetup
+              computerId={issue.computer_id}
+              computer={issue.display_name}
               tenantId={tenantId}
             />
           </Suspense>
-        )}
-        {directAgentPeer && routinesEnabled && mode && (
+        ) : null;
+      case "meeting_routine":
+        return directAgentPeer && mode ? (
           <Suspense fallback={null}>
             <MeetingRoutine
               key={JSON.stringify([draftScope.accountId, tenantId, roomId])}
@@ -1774,47 +1927,161 @@ export function RoomChatComposerSection({
               agent={directAgentPeer}
             />
           </Suspense>
+        ) : null;
+      default:
+        return null;
+    }
+  };
+
+  const activePrivacyChip = privacyShieldStatus.hasDanger
+    ? {
+        label:
+          privacyShieldStatus.labelText ??
+          t(composerArbiterMessages.privacyChipReview),
+        onOpen: () => setPrivacyOpenNonce((n) => n + 1),
+        tone: "danger" as const,
+      }
+    : privacyShieldStatus.hasDirectDraftWarning
+      ? {
+          label:
+            privacyShieldStatus.labelText ??
+            t(composerArbiterMessages.privacyChipDirect),
+          onOpen: () => setPrivacyOpenNonce((n) => n + 1),
+          tone: "warning" as const,
+        }
+      : privacyShieldStatus.isPaused
+        ? {
+            label: t(composerArbiterMessages.privacyChipPaused),
+            onOpen: () => setPrivacyOpenNonce((n) => n + 1),
+            tone: "warning" as const,
+          }
+        : privacyShieldStatus.isStrict
+          ? {
+              label: t(composerArbiterMessages.privacyChipStrict),
+              onOpen: () => setPrivacyOpenNonce((n) => n + 1),
+              tone: "success" as const,
+            }
+          : undefined;
+
+  const activeTargetComputerChip = computer.id
+    ? {
+        blocked: computer.blocked,
+        id: computer.id,
+        label: computer.selected?.display_name ?? computer.copy.computer,
+        onClear: () => computer.choose(undefined),
+        shortId: computer.shortId || undefined,
+      }
+    : undefined;
+
+  return (
+    <>
+      {!canComposeInRoom && recoveredEditBanner ? (
+        <div className="room-composer-dock shrink-0 px-3 pt-2">
+          {recoveredEditBanner}
+        </div>
+      ) : null}
+      <RoomComposerDock
+        onRetry={() =>
+          Promise.all([agentDirectory.refetch(), agentAvailability.refetch()])
+        }
+        outboxError={delivery.outboxError}
+        state={directPeerState}
+      >
+        {reserveDockSlot ? (
+          // Keep the status-dock slot steady while dictation runs so starting and
+          // finishing Agent Runs do not shift the timeline/composer boundary.
+          <div className="min-h-8">{statusDock}</div>
+        ) : (
+          statusDock
         )}
-        {room.supports_chat_sharing &&
-        !room.archived_at &&
-        !room.direct_peer_archived &&
-        !privacy.held ? (
-          <Suspense fallback={null}>
-            <RoomSharing
-              key={localQueueScopeKey}
-              client={client}
-              accountId={draftScope.accountId}
-              tenantId={tenantId}
-              roomId={roomId}
-              text={
-                liveDraftBody.trim() ||
-                (last?.author.kind === "agent" && !last.card
-                  ? last.raw_message
-                  : "")
-              }
-            />
-          </Suspense>
+        {mode?.simple && initialChat ? (
+          <div className="mb-6 flex flex-col items-center gap-4">
+            <BrandMark decorative className="size-11 rounded-xl shadow-sm" />
+            <h2 className="text-center text-2xl font-medium tracking-tight">
+              {t(m.start)}
+            </h2>
+          </div>
         ) : null}
-        <OutboxReview
-          privacy={privacy}
-          delivery={delivery}
-          composer={interactions.composerRef}
-          draftScope={draftScope}
-        />
-        {privacy.banner}
-        {canComposeInRoom ? recoveredEditBanner : null}
-        {canComposeInRoom && runtimeSlash.notice ? (
-          <RuntimeSlashNoticeBanner
-            notice={runtimeSlash.notice}
-            onConfirmFreshChat={runtimeSlash.confirmFreshChat}
-            onDismiss={runtimeSlash.dismissNotice}
-          />
+        {/* Keep LocalQueueBar mounted invisibly when a higher-priority eave wins so queued prompt flushes remain live. */}
+        {shouldMountRecovery && activeEave?.kind !== "model_recovery" ? (
+          <div aria-hidden="true" className="hidden">
+            <Suspense fallback={null}>
+              <ModelRecoveryComposerSlot
+                actions={actions}
+                agentWorking={agentWorking}
+                computers={localComputers.data?.items}
+                data={data}
+                enqueueRef={localQueueEnqueueRef}
+                onHasLocalQueueItemsChange={handleHasLocalQueueItemsChange}
+                onNavigate={(href) => void navigate(href)}
+                onOpenModelSwitcher={() =>
+                  setModelSwitcherOpenNonce((n) => n + 1)
+                }
+                onSendGuardedMessage={sendGuardedMessage}
+                queueScope={localQueueScope}
+                privacy={privacy}
+                roomStatus={status}
+                sharedUpdateInFlightRef={sharedModelSwitchInFlightRef}
+                state={state}
+              />
+            </Suspense>
+          </div>
         ) : null}
-        {delivery.quoteExpired && (
-          <QuoteExpiredNotice onDismiss={delivery.dismissQuoteNotice} />
+        {activeEave ? (
+          <ComposerEaveStrip
+            activeEave={activeEave}
+            onDeferCurrent={handleDeferCurrentEave}
+            queuedCount={eaveArbitration.queuedCount}
+          >
+            {renderActiveEaveContent()}
+          </ComposerEaveStrip>
+        ) : (
+          /* Tier 5 self-gating suggestions mount only when no higher-priority eave is active. */
+          <>
+            {!mode?.simple && mode?.renderCrewProactiveCard?.(suggestionBusy)}
+            {mode?.simple ? (
+              <Suspense fallback={null}>
+                <SimpleModeCheckupNotice
+                  busy={suggestionBusy}
+                  renderSuggestion={mode.renderCrewProactiveCard}
+                  tenantId={tenantId}
+                />
+              </Suspense>
+            ) : null}
+            {hasCorrectionRule && directAgentPeer ? (
+              <Suspense fallback={null}>
+                <CorrectionRuleCard
+                  currentActorId={currentActorId}
+                  directAgent={directAgentRegistration}
+                  hidden={false}
+                  messages={orderedMessages}
+                  roomId={roomId}
+                  tenantId={tenantId}
+                />
+              </Suspense>
+            ) : null}
+            {room.supports_chat_sharing &&
+            !room.archived_at &&
+            !room.direct_peer_archived &&
+            !privacy.held ? (
+              <Suspense fallback={null}>
+                <RoomSharing
+                  key={localQueueScopeKey}
+                  client={client}
+                  accountId={draftScope.accountId}
+                  tenantId={tenantId}
+                  roomId={roomId}
+                  text={
+                    liveDraftBody.trim() ||
+                    (last?.author.kind === "agent" && !last.card
+                      ? last.raw_message
+                      : "")
+                  }
+                />
+              </Suspense>
+            ) : null}
+          </>
         )}
-        {computer.notice}
-        {highRiskSend.notice}
         <MessageComposer
           admittableAgentIds={admittableAgentIds}
           agentPeek={agentPeek}
@@ -1890,59 +2157,83 @@ export function RoomChatComposerSection({
               voiceMaterials: stored.voiceMaterials,
             });
           }}
-          composerHeaderAddon={
-            showActiveGoalBar || showLiveAirlockBar ? (
-              <>
-                {showActiveGoalBar ? (
-                  <ActiveGoalBar
-                    activeGoal={activeGoalState.activeGoal}
-                    errorNotice={activeGoalState.errorNotice}
-                    forceStopEscalated={activeGoalState.forceStopEscalated}
-                    forceStopPending={activeGoalState.forceStopPending}
-                    onDismissError={activeGoalState.dismissErrorNotice}
-                    onDismissTerminal={activeGoalState.dismissTerminalState}
-                    onForceStop={activeGoalState.requestForceStop}
-                    onSoftCancel={activeGoalState.requestSoftCancel}
-                    showForceStop={activeGoalState.showForceStop}
-                    softCancelPending={activeGoalState.softCancelPending}
-                  />
-                ) : null}
-                {showLiveAirlockBar && airlockOverview ? (
-                  <Suspense fallback={null}>
-                    <ComposerLiveAirlockBar
-                      channel={privacyChannel}
-                      draftBody={deferredDraftBody}
-                      onMaskInDraft={handleReplaceDraftBody}
-                      overview={airlockOverview}
-                    />
-                  </Suspense>
-                ) : null}
-              </>
+          composerActiveChips={
+            activeTargetComputerChip || activePrivacyChip ? (
+              <ComposerActiveSelectionChips
+                privacyChip={activePrivacyChip}
+                targetComputer={activeTargetComputerChip}
+              />
             ) : undefined
           }
+          renderPlusMenu={(plusCtx) => (
+            <ComposerPlusMenuLingerx
+              computer={
+                computer.id || computer.computers.length > 0
+                  ? {
+                      automaticLabel: computer.copy.automatic,
+                      items: computer.computers.map((item) => ({
+                        id: item.computer_id,
+                        label: item.display_name,
+                        onSelect: () => computer.choose(item.computer_id),
+                        online:
+                          item.status === "online" && !item.upgrade_required,
+                        selected: item.computer_id === computer.id,
+                        shortId: item.computer_id.slice(-8),
+                      })),
+                      offlineLabel: computer.copy.offline,
+                      onSelectAutomatic: () => computer.choose(undefined),
+                      onlineLabel: computer.copy.online,
+                      selectedId: computer.id,
+                      selectedLabel: computer.selected?.display_name,
+                    }
+                  : undefined
+              }
+              disabled={plusCtx.disabled}
+              expandWritingDisabled={!plusCtx.expandWritingAvailable}
+              onAttachFiles={plusCtx.onAttachFiles}
+              onExpandWriting={
+                plusCtx.expandWritingAvailable
+                  ? plusCtx.onExpandWriting
+                  : undefined
+              }
+              onOpenJury={localJuryEnabled ? openJuryDialog : undefined}
+              onOpenTemplates={plusCtx.onOpenTemplates}
+              onReferenceDocument={plusCtx.onReferenceDocument}
+              privacy={{
+                attention: privacyShieldStatus.attention,
+                available:
+                  privacyShieldStatus.available || Boolean(airlockOverview),
+                isDirect: privacyShieldStatus.isDirect,
+                isPaused: privacyShieldStatus.isPaused,
+                isStrict: privacyShieldStatus.isStrict,
+                onOpen: () => setPrivacyOpenNonce((n) => n + 1),
+              }}
+              promptOptimize={plusCtx.promptOptimize}
+            />
+          )}
           onHasFilesChange={setHasFiles}
           commandHints={!mode?.simple && !busy}
           slashCommands={slashCommands}
           slashSectionLabel={t(localJuryEntryMessages.slashSectionRoomActions)}
           toolbarAddon={
-            <>
-              {computer.picker}
-              <Suspense fallback={null}>
-                <ComposerPrivacyShield
-                  agentWorking={agentWorking}
-                  directAgentRuntime={directAgentRegistration?.runtime}
-                  draftBody={deferredDraftBody}
-                  onChannelSync={handleChannelSync}
-                  onDraftCheckerSync={handleDraftCheckerSync}
-                  onOpenJury={localJuryEnabled ? openJuryDialog : undefined}
-                  onOverviewSync={handleOverviewSync}
-                  onReplaceDraftBody={handleReplaceDraftBody}
-                  roomId={roomId}
-                  teamHubClient={client}
-                  tenantId={tenantId}
-                />
-              </Suspense>
-            </>
+            <Suspense fallback={null}>
+              <ComposerPrivacyShield
+                agentWorking={agentWorking}
+                directAgentRuntime={directAgentRegistration?.runtime}
+                draftBody={deferredDraftBody}
+                externalOpenNonce={privacyOpenNonce}
+                hideTrigger
+                onChannelSync={handleChannelSync}
+                onDraftCheckerSync={handleDraftCheckerSync}
+                onOpenJury={localJuryEnabled ? openJuryDialog : undefined}
+                onOverviewSync={handleOverviewSync}
+                onReplaceDraftBody={handleReplaceDraftBody}
+                onStatusSync={setPrivacyShieldStatus}
+                roomId={roomId}
+                teamHubClient={client}
+                tenantId={tenantId}
+              />
+            </Suspense>
           }
           onVoiceModePresentation={updateVoiceLiveDraft}
           onCancelAttachment={delivery.cancelAttachment}
@@ -1955,7 +2246,7 @@ export function RoomChatComposerSection({
             (!room.archived_at &&
               !room.channel &&
               members.items.some((member) => member.actor.kind === "agent")) ? (
-              <div className="flex min-w-0 max-w-full flex-wrap items-center gap-x-1 gap-y-1">
+              <div className="flex min-w-0 max-w-full flex-nowrap items-center gap-1">
                 <Suspense fallback={null}>
                   <ComposerContextGauge
                     agentActorId={directAgentRegistration?.actor.id}
@@ -1972,7 +2263,7 @@ export function RoomChatComposerSection({
                 </Suspense>
                 <Suspense fallback={null}>
                   <ComposerNetwork
-                    hideWhenIdle={!layoutPolicy.showIdleComposerNetworkPill}
+                    hideWhenIdle
                     localInference={privacyChannel.kind === "local"}
                     model={directAgentRegistration?.runtime?.model ?? undefined}
                     client={client}

@@ -151,7 +151,7 @@ function ReadonlyRuntimeSummaryPill({
     <div className="agent-model-switch gap-1.5">
       <div
         aria-label={ariaLabel}
-        className="agent-model-switch-readonly inline-flex h-7 min-w-0 items-center rounded-full bg-[var(--composer-action-surface)] px-2.5 text-[12.5px] leading-none text-app-ink opacity-90"
+        className="agent-model-switch-readonly inline-flex h-7 min-w-0 items-center rounded-lg px-2 text-[12.5px] leading-none text-app-ink opacity-90"
         data-readonly="true"
         data-testid="agent-model-readonly-pill"
         role="group"
@@ -426,7 +426,7 @@ function RuntimeSettingsEntry({
     <div className="agent-model-switch gap-1.5">
       {hasQuickEffort ? (
         <div
-          className="agent-model-switch-capsule inline-flex h-7 min-w-0 items-center overflow-hidden rounded-full bg-[var(--composer-action-surface)] text-app-ink"
+          className="agent-model-switch-capsule inline-flex h-7 min-w-0 items-center overflow-hidden rounded-lg text-app-ink transition-colors duration-150 motion-reduce:transition-none"
           data-testid="agent-model-switch-capsule"
         >
           <button

@@ -199,7 +199,7 @@ const ENGINEERING_POLICY: InterfaceLayoutPolicy = {
   showSystemEngineeringTabs: true,
   showComposerTerminalAction: true,
   showIdleComposerNetworkPill: false,
-  contextGaugeThresholdPercent: 60,
+  contextGaugeThresholdPercent: 70,
   defaultNaturalReading: false,
   showTurnCodeDiffDrawer: true,
   showLiveRunCliDetails: true,

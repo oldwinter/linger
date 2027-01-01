@@ -604,7 +604,7 @@ describe("Phase 1B: Everyday conversation & interaction geek noise zero-out", ()
     });
     expect(screen.queryByTestId("composer-context-gauge")).toBeNull();
 
-    // Engineering Mode shows the gauge at 68% (>=60%).
+    // Engineering Mode stays silent below 70% (68%) and shows the gauge at >=70% (72%).
     rerender(
       <QueryClientProvider client={queryClient}>
         <MemoryRouter>
@@ -619,9 +619,29 @@ describe("Phase 1B: Everyday conversation & interaction geek noise zero-out", ()
         </MemoryRouter>
       </QueryClientProvider>,
     );
-    expect(screen.getByTestId("composer-context-gauge-pct")).toHaveTextContent(
-      "68%",
+    expect(screen.queryByTestId("composer-context-gauge")).toBeNull();
+
+    occupancyPct = 72;
+    await queryClient.invalidateQueries();
+    rerender(
+      <QueryClientProvider client={queryClient}>
+        <MemoryRouter>
+          <InterfaceContext value={makeModeValue({ simple: false })}>
+            <ComposerContextGauge
+              agentActorId="actor-agent"
+              client={runtime.client}
+              roomId="room-1"
+              tenantId="tenant-northstar"
+            />
+          </InterfaceContext>
+        </MemoryRouter>
+      </QueryClientProvider>,
     );
+    await waitFor(() => {
+      expect(
+        screen.getByTestId("composer-context-gauge-pct"),
+      ).toHaveTextContent("72%");
+    });
 
     // Everyday Mode reveals the gauge with a plain-language hint at 78% (>=75%).
     occupancyPct = 78;

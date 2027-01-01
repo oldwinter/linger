@@ -35,7 +35,10 @@ import { useMessagePinToggle } from "./use-message-pin-toggle";
 type MessagePin = TeamHubMessagePinList["items"][number];
 
 interface PinnedMessagesControlProps {
+  externalOpenNonce?: number;
+  hideTrigger?: boolean;
   onJump: (messageId: string) => void;
+  onPinnedCountChange?: (count: number) => void;
   roomId: string;
   roomName: string;
   tenantId: string;
@@ -47,7 +50,10 @@ export function PinnedMessagesControl(props: PinnedMessagesControlProps) {
 }
 
 function RoomPins({
+  externalOpenNonce = 0,
+  hideTrigger = false,
   onJump,
+  onPinnedCountChange,
   roomId,
   roomName,
   tenantId,
@@ -83,6 +89,23 @@ function RoomPins({
   const pins = Array.isArray(data?.items)
     ? data.items.filter((pin): pin is MessagePin => Boolean(pin?.message?.id))
     : [];
+  const lastExternalOpenNonceRef = useRef(externalOpenNonce);
+  useEffect(() => {
+    onPinnedCountChange?.(pins.length);
+  }, [onPinnedCountChange, pins.length]);
+  useEffect(() => {
+    if (
+      externalOpenNonce > 0 &&
+      externalOpenNonce !== lastExternalOpenNonceRef.current
+    ) {
+      lastExternalOpenNonceRef.current = externalOpenNonce;
+      setOpened(true);
+      setQuery("");
+      scrollRef.current = 0;
+      restoreScroll.current = false;
+      setOpen(true);
+    }
+  }, [externalOpenNonce]);
   const [query, setQuery] = useState("");
   const listRef = useRef<HTMLDivElement>(null);
   const scrollRef = useRef(0);
@@ -199,40 +222,51 @@ function RoomPins({
     if (!filtering) scrollRef.current = event.currentTarget.scrollTop;
   }
   const pinnedCount = pins.length;
+  if (hideTrigger && !open) {
+    return (
+      <div
+        aria-hidden="true"
+        className="pointer-events-none size-0 overflow-hidden"
+        ref={rootRef}
+      />
+    );
+  }
   if (!open && !opened && !isPending && !isError && !pins.length) return null;
   return (
-    <div className="relative" ref={rootRef}>
-      <Button
-        aria-expanded={open}
-        aria-haspopup="dialog"
-        aria-label={t(m.pinnedMessages)}
-        className="!rounded-lg border-0 text-app-muted"
-        onClick={() => {
-          setOpened(true);
-          setQuery("");
-          scrollRef.current = 0;
-          restoreScroll.current = false;
-          setOpen((current) => !current);
-        }}
-        size="compactIcon"
-        title={
-          pinnedCount > 0
-            ? t(m.pinnedMessagesCount, { count: pinnedCount })
-            : t(m.pinnedMessages)
-        }
-        tone="ghost"
-      >
-        <Icon icon={PinIcon} size={16} />
-        {pinnedCount > 0 ? (
-          <span
-            aria-hidden="true"
-            className="pointer-events-none absolute -top-0.5 -right-0.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-muted px-1 text-[10px] leading-none font-medium text-foreground ring-1 ring-app-surface tabular-nums"
-            data-testid="pinned-messages-count"
-          >
-            {pinnedCount > 99 ? "99+" : pinnedCount}
-          </span>
-        ) : null}
-      </Button>
+    <div className={hideTrigger ? "relative size-0" : "relative"} ref={rootRef}>
+      {!hideTrigger ? (
+        <Button
+          aria-expanded={open}
+          aria-haspopup="dialog"
+          aria-label={t(m.pinnedMessages)}
+          className="!rounded-lg border-0 text-app-muted"
+          onClick={() => {
+            setOpened(true);
+            setQuery("");
+            scrollRef.current = 0;
+            restoreScroll.current = false;
+            setOpen((current) => !current);
+          }}
+          size="compactIcon"
+          title={
+            pinnedCount > 0
+              ? t(m.pinnedMessagesCount, { count: pinnedCount })
+              : t(m.pinnedMessages)
+          }
+          tone="ghost"
+        >
+          <Icon icon={PinIcon} size={16} />
+          {pinnedCount > 0 ? (
+            <span
+              aria-hidden="true"
+              className="pointer-events-none absolute -top-0.5 -right-0.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-muted px-1 text-[10px] leading-none font-medium text-foreground ring-1 ring-app-surface tabular-nums"
+              data-testid="pinned-messages-count"
+            >
+              {pinnedCount > 99 ? "99+" : pinnedCount}
+            </span>
+          ) : null}
+        </Button>
+      ) : null}
       {open
         ? createPortal(
             <div

@@ -259,7 +259,7 @@ describe("RoomSurface command availability", () => {
     }
   });
 
-  it("keeps Watch visible beside compact actions while the Room is working", async () => {
+  it("houses Watch and Steer inside the overflow menu on compact headers while enforcing the 3+1 right control cap", async () => {
     const geometry = mockRoomHeaderWidth(320);
     try {
       const runtime = surfaceRuntime();
@@ -269,9 +269,13 @@ describe("RoomSurface command availability", () => {
       }));
       await renderRoomSurface("room-all", "", runtime);
       const header = await screen.findByRole("banner");
+      await screen.findByTestId("room-header-task-sidebar-toggle");
+      const rightControls = within(header).getByTestId(
+        "room-header-right-controls",
+      );
       expect(
-        await within(header).findByRole("link", { name: "Watch the work" }),
-      ).toHaveAttribute("href", "/t/tenant-northstar/rooms/room-all/working");
+        within(rightControls).getAllByRole("button").length,
+      ).toBeLessThanOrEqual(4);
       expect(
         within(header).queryByRole("button", { name: "Search this Room" }),
       ).not.toBeInTheDocument();
@@ -280,6 +284,9 @@ describe("RoomSurface command availability", () => {
           name: translate(roomListMessages.moreActions, { name: "all" }),
         }),
       );
+      expect(
+        screen.getByRole("menuitem", { name: "Watch the work" }),
+      ).toBeEnabled();
       expect(
         screen.getByRole("menuitem", { name: /^Steer this run/ }),
       ).toBeEnabled();
@@ -641,24 +648,23 @@ describe("RoomSurface command availability", () => {
     expect(more).toHaveFocus();
   });
 
-  it("keeps Watch visible and offers Steer in the menu only while this Room is working", async () => {
+  it("offers Watch and Steer inside the overflow menu only while this Room is working", async () => {
     const runtime = surfaceRuntime();
     runtime.server.on("GET", "/v0/tenants/{tenantId}/room-activity", () => ({
       failed_room_ids: [],
       running_room_ids: ["room-all"],
     }));
     const router = await renderRoomSurface("room-all", "", runtime);
-    const watch = await screen.findByRole("link", { name: "Watch the work" });
-    expect(watch).toHaveAttribute(
-      "href",
-      "/t/tenant-northstar/rooms/room-all/working",
-    );
-    expect(watch).toHaveAttribute("title", "Watch the work");
+    await screen.findByTestId("room-header-task-sidebar-toggle");
+    expect(screen.queryByRole("link", { name: "Watch the work" })).toBeNull();
     fireEvent.click(
       screen.getByRole("button", {
         name: translate(roomListMessages.moreActions, { name: "all" }),
       }),
     );
+    expect(
+      await screen.findByRole("menuitem", { name: "Watch the work" }),
+    ).toBeEnabled();
     const steerItem = await screen.findByRole("menuitem", {
       name: /^Steer this run/,
     });
@@ -673,8 +679,14 @@ describe("RoomSurface command availability", () => {
     );
   });
 
-  it("converges direct Agent overflow menu to 3 non-duplicated sectioned items, keeps Copy link before lifecycle, and routes Agent actions to the identity capsule", async () => {
+  it("converges direct Agent overflow menu to non-duplicated sectioned items (including Side Chat), keeps Copy link before lifecycle, and enforces <= 4 header right controls", async () => {
     await renderRoomSurface("room-dm-codex");
+    const rightControls = await screen.findByTestId(
+      "room-header-right-controls",
+    );
+    expect(
+      within(rightControls).getAllByRole("button").length,
+    ).toBeLessThanOrEqual(4);
     fireEvent.click(
       await screen.findByRole("button", {
         name: translate(roomListMessages.moreActions, { name: "Codex" }),
@@ -690,7 +702,10 @@ describe("RoomSurface command availability", () => {
       within(menu).getByRole("group", { name: "Notifications & view" }),
     ).toBeVisible();
     expect(within(menu).queryByRole("group", { name: "Lifecycle" })).toBeNull();
-    expect(within(menu).getAllByRole("menuitem")).toHaveLength(3);
+    expect(within(menu).getAllByRole("menuitem")).toHaveLength(4);
+    expect(
+      within(menu).getByRole("menuitem", { name: "New side chat" }),
+    ).toBeVisible();
     expect(screen.queryByRole("link", { name: "Watch the work" })).toBeNull();
     expect(
       screen.queryByRole("menuitem", { name: /^Steer this run/ }),
@@ -974,7 +989,7 @@ describe("RoomSurface command availability", () => {
       await screen.findByRole("heading", { name: "Renamed Codex" }),
     ).toBeVisible();
 
-    expect(screen.getByRole("button", { name: "Archive Room" })).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Archive Room" })).toBeNull();
     fireEvent.click(
       screen.getByRole("button", {
         name: translate(roomListMessages.moreActions, {
@@ -982,6 +997,9 @@ describe("RoomSurface command availability", () => {
         }),
       }),
     );
+    expect(
+      screen.getByRole("menuitem", { name: /^Archive this Room/ }),
+    ).toBeVisible();
     fireEvent.click(
       screen.getByRole("menuitem", { name: "Delete this Room…" }),
     );

@@ -94,6 +94,18 @@ import {
   type VolatileAirlockMessageRecord,
 } from "./volatile-airlock-store";
 
+export interface ComposerPrivacyShieldStatus {
+  readonly available: boolean;
+  readonly attention: boolean;
+  readonly hasDanger: boolean;
+  readonly hasDirectDraftWarning: boolean;
+  readonly isDirect: boolean;
+  readonly isLocal: boolean;
+  readonly isPaused: boolean;
+  readonly isStrict: boolean;
+  readonly labelText: string | null;
+}
+
 export interface ComposerPrivacyShieldProps {
   readonly tenantId: string;
   readonly roomId: string;
@@ -101,6 +113,8 @@ export interface ComposerPrivacyShieldProps {
   readonly agentWorking?: boolean;
   readonly directAgentRuntime?: TeamHubTenantAgent["runtime"];
   readonly teamHubClient?: TeamHubClient;
+  readonly hideTrigger?: boolean;
+  readonly externalOpenNonce?: number;
   readonly onReplaceDraftBody?: (nextBody: string) => void;
   readonly onOpenJury?: (seedTopic?: string) => void;
   readonly onOverviewSync?: (
@@ -115,6 +129,7 @@ export interface ComposerPrivacyShieldProps {
         ) => AirlockRedactionPreview)
       | null,
   ) => void;
+  readonly onStatusSync?: (status: ComposerPrivacyShieldStatus) => void;
   /** Optional injected client, computer ID, or channel override for tests. */
   readonly client?: PrivacyRouterClient;
   readonly computerId?: string;
@@ -586,10 +601,13 @@ export function ComposerPrivacyShield({
   computerId: computerIdProp,
   directAgentRuntime,
   draftBody,
+  externalOpenNonce = 0,
+  hideTrigger = false,
   onChannelSync,
   onDraftCheckerSync,
   onOverviewSync,
   onReplaceDraftBody,
+  onStatusSync,
   roomId,
   teamHubClient,
   tenantId,
@@ -601,6 +619,16 @@ export function ComposerPrivacyShield({
   const triggerRef = useRef<HTMLButtonElement>(null);
 
   const [open, setOpen] = useState(false);
+  const lastExternalOpenNonceRef = useRef(externalOpenNonce);
+  useEffect(() => {
+    if (
+      externalOpenNonce > 0 &&
+      externalOpenNonce !== lastExternalOpenNonceRef.current
+    ) {
+      lastExternalOpenNonceRef.current = externalOpenNonce;
+      setOpen((current) => !current);
+    }
+  }, [externalOpenNonce]);
   const [popoverStyle, setPopoverStyle] = useState<CSSProperties | undefined>(
     undefined,
   );
@@ -770,6 +798,57 @@ export function ComposerPrivacyShield({
   );
 
   useEffect(() => {
+    if (!onStatusSync) return;
+    if (!overview) {
+      onStatusSync({
+        available: false,
+        attention: false,
+        hasDanger: false,
+        hasDirectDraftWarning: false,
+        isDirect: channel.kind === "direct",
+        isLocal: channel.kind === "local",
+        isPaused: false,
+        isStrict: false,
+        labelText: null,
+      });
+      return;
+    }
+    const mode = overview.policy?.mode ?? "standard";
+    const pendingTotal = Array.isArray(overview.pending_decisions)
+      ? overview.pending_decisions.length
+      : 0;
+    const off = mode === "off";
+    const direct = channel.kind === "direct";
+    const local = channel.kind === "local";
+    const danger =
+      pendingTotal > 0 ||
+      (!local && !direct && !off && draftPreview.blockedCount > 0);
+    const directWarning = direct && draftPreview.totalMasked > 0;
+    const paused = !local && !direct && off;
+    const strict = !local && !direct && mode === "strict";
+    const labelText = danger
+      ? pendingTotal > 0
+        ? t(m.shieldTriggerPending, { count: pendingTotal })
+        : t(m.shieldDraftBlocked, { count: draftPreview.blockedCount })
+      : directWarning
+        ? t(m.shieldTriggerDirectWarn, { count: draftPreview.totalMasked })
+        : paused
+          ? t(m.shieldTriggerOff)
+          : null;
+    onStatusSync({
+      available: true,
+      attention: danger || directWarning,
+      hasDanger: danger,
+      hasDirectDraftWarning: directWarning,
+      isDirect: direct,
+      isLocal: local,
+      isPaused: paused,
+      isStrict: strict,
+      labelText,
+    });
+  }, [channel, draftPreview, onStatusSync, overview, t]);
+
+  useEffect(() => {
     if (!open) return;
 
     function handleKeyDown(event: KeyboardEvent) {
@@ -895,7 +974,7 @@ export function ComposerPrivacyShield({
     hasDanger || hasDirectDraftWarning || hasProtectedDraftMatch;
   const isExpanded = hasActiveSignal || isPausedOnProtected;
 
-  if (!open && !hasActiveSignal) {
+  if (!open && (hideTrigger || !hasActiveSignal)) {
     return null;
   }
 
@@ -1144,51 +1223,56 @@ export function ComposerPrivacyShield({
 
   return (
     <div
-      className="relative inline-flex max-w-full shrink-0"
+      className={cn(
+        "relative inline-flex max-w-full shrink-0",
+        hideTrigger && "size-0",
+      )}
       ref={containerRef}
     >
-      <button
-        aria-controls={open ? dialogId : undefined}
-        aria-expanded={open}
-        aria-haspopup="dialog"
-        aria-label={t(m.shieldTriggerAria)}
-        className={cn(
-          "inline-flex h-7 max-w-full items-center justify-center rounded-full text-[11px] font-medium whitespace-nowrap transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-          isExpanded
-            ? cn(
-                "gap-1.5 border px-2",
-                hasDanger
-                  ? "border-(--app-status-danger-border) bg-(--app-status-danger-surface) text-(--app-status-danger-text)"
-                  : hasDirectDraftWarning
-                    ? "border-(--app-status-warning-border) bg-(--app-status-warning-surface) text-(--app-status-warning-text)"
-                    : isPausedOnProtected
-                      ? "border-border bg-muted/60 text-app-muted hover:text-app-ink"
-                      : "border-(--app-status-success-border) bg-(--app-status-success-surface) text-(--app-status-success-text)",
-              )
-            : cn(
-                "w-7 border-0 bg-transparent hover:bg-muted/70",
-                open && "bg-muted/80",
-                isDirect
-                  ? "text-app-muted/75 hover:text-app-ink"
-                  : isLocal
-                    ? "text-app-muted/85 hover:text-app-ink"
-                    : "text-(--app-status-success-text)/80 hover:text-(--app-status-success-text)",
-              ),
-        )}
-        data-composer-privacy-shield-state={
-          isExpanded ? "active" : isDirect ? "ambient-direct" : "ambient"
-        }
-        data-composer-privacy-shield-trigger="true"
-        onClick={() => setOpen((current) => !current)}
-        ref={triggerRef}
-        title={triggerTooltip}
-        type="button"
-      >
-        <Icon className="shrink-0" icon={triggerIcon} size={14} />
-        {triggerLabelText ? (
-          <span className="truncate tabular-nums">{triggerLabelText}</span>
-        ) : null}
-      </button>
+      {!hideTrigger ? (
+        <button
+          aria-controls={open ? dialogId : undefined}
+          aria-expanded={open}
+          aria-haspopup="dialog"
+          aria-label={t(m.shieldTriggerAria)}
+          className={cn(
+            "inline-flex h-7 max-w-full items-center justify-center rounded-full text-[11px] font-medium whitespace-nowrap transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+            isExpanded
+              ? cn(
+                  "gap-1.5 border px-2",
+                  hasDanger
+                    ? "border-(--app-status-danger-border) bg-(--app-status-danger-surface) text-(--app-status-danger-text)"
+                    : hasDirectDraftWarning
+                      ? "border-(--app-status-warning-border) bg-(--app-status-warning-surface) text-(--app-status-warning-text)"
+                      : isPausedOnProtected
+                        ? "border-border bg-muted/60 text-app-muted hover:text-app-ink"
+                        : "border-(--app-status-success-border) bg-(--app-status-success-surface) text-(--app-status-success-text)",
+                )
+              : cn(
+                  "w-7 border-0 bg-transparent hover:bg-muted/70",
+                  open && "bg-muted/80",
+                  isDirect
+                    ? "text-app-muted/75 hover:text-app-ink"
+                    : isLocal
+                      ? "text-app-muted/85 hover:text-app-ink"
+                      : "text-(--app-status-success-text)/80 hover:text-(--app-status-success-text)",
+                ),
+          )}
+          data-composer-privacy-shield-state={
+            isExpanded ? "active" : isDirect ? "ambient-direct" : "ambient"
+          }
+          data-composer-privacy-shield-trigger="true"
+          onClick={() => setOpen((current) => !current)}
+          ref={triggerRef}
+          title={triggerTooltip}
+          type="button"
+        >
+          <Icon className="shrink-0" icon={triggerIcon} size={14} />
+          {triggerLabelText ? (
+            <span className="truncate tabular-nums">{triggerLabelText}</span>
+          ) : null}
+        </button>
+      ) : null}
 
       {open ? (
         <div

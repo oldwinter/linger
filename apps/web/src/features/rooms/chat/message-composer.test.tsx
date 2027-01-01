@@ -3471,21 +3471,18 @@ describe("MessageComposer history", () => {
     const toolbar = leftTools?.parentElement;
     const deliveryToggle = screen.getByTestId("composer-delivery-mode-toggle");
 
-    expect(toolbar).toHaveClass("flex-wrap");
+    expect(toolbar).toHaveClass("h-9", "min-h-9", "flex-nowrap");
+    expect(toolbar).toHaveAttribute("data-single-row", "true");
     expect(attachButton).toHaveClass("shrink-0");
-    expect(leftTools).toHaveClass(
-      "min-w-0",
-      "flex-1",
-      "sm:min-w-[min(100%,14rem)]",
-    );
+    expect(leftTools).toHaveClass("min-w-0", "flex-1", "flex-nowrap");
     expect(deliveryToggle).toHaveClass("shrink-0", "whitespace-nowrap");
     expect(screen.getByTestId("composer-send-button")).toHaveAttribute(
       "data-delivery-mode",
       "steer",
     );
 
-    // Group room without a direct model switch keeps natural intrinsic basis so
-    // narrow viewports wrap cleanly instead of clipping shrink-0 pills.
+    // Group room without a direct model switch keeps the same locked single-row
+    // 36px toolbar without flex-wrap double-row overflow.
     rerender(
       <MessageComposer
         agentWorking
@@ -3506,7 +3503,7 @@ describe("MessageComposer history", () => {
     const groupLeftTools = screen
       .getByRole("button", { name: "Attach file" })
       .closest(".message-composer-toolbar-left");
-    expect(groupLeftTools).toHaveClass("min-w-0", "max-w-full");
+    expect(groupLeftTools).toHaveClass("min-w-0", "max-w-full", "flex-nowrap");
     expect(groupLeftTools).not.toHaveClass("flex-1");
   });
 

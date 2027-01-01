@@ -202,6 +202,24 @@ export interface MessageComposerHandle {
   confirmBlockQuote?: () => boolean;
 }
 
+export interface ComposerPlusMenuRenderContext {
+  readonly disabled: boolean;
+  readonly expandWritingAvailable: boolean;
+  readonly onAttachFiles: () => void;
+  readonly onExpandWriting: () => void;
+  readonly onOpenTemplates: () => void;
+  readonly onReferenceDocument: () => void;
+  readonly promptOptimize: {
+    readonly available: boolean;
+    readonly canUndo: boolean;
+    readonly disabled: boolean;
+    readonly hasDraft: boolean;
+    readonly optimizing: boolean;
+    readonly onOptimize: () => void;
+    readonly onUndo: () => void;
+  };
+}
+
 export interface MessageComposerProps {
   blockQuotes?: BlockQuoteOptions;
   voiceModeTarget?: VoiceModeTarget;
@@ -309,6 +327,10 @@ export interface MessageComposerProps {
   slashSectionLabel?: string;
   /** Compact inline strip rendered directly above the composer box (e.g. Airlock draft view). */
   composerHeaderAddon?: ReactNode;
+  /** Compact removable chips rendered along the top strip inside the composer box. */
+  composerActiveChips?: ReactNode;
+  /** Optional unified `+` composer menu replacing the bare attach button and housing secondary controls. */
+  renderPlusMenu?: (context: ComposerPlusMenuRenderContext) => ReactNode;
   /** Extra lightweight toolbar control placed next to the attach/model controls. */
   toolbarAddon?: ReactNode;
   /** Optional prompt-optimization runner override for isolated tests and visual proofs. */
@@ -353,10 +375,12 @@ const MessageComposerContent = forwardRef<
   return (
     <MessageComposerView
       agentPeek={props.agentPeek}
+      composerActiveChips={props.composerActiveChips}
       composerHeaderAddon={props.composerHeaderAddon}
       controller={useMessageComposer(props, ref)}
       hasAgentMembers={props.hasAgentMembers}
       modelSwitch={props.modelSwitch}
+      renderPlusMenu={props.renderPlusMenu}
       slashSectionLabel={props.slashSectionLabel}
       toolbarAddon={props.toolbarAddon}
     />
@@ -708,6 +732,10 @@ function useMessageComposer(
     : "";
   const slashQuery = picker.skillQuery ?? picker.slashCommandQuery;
   const [templateQuery, setTemplateQuery] = useState<typeof slashQuery>(null);
+  const [pendingTemplatesOpen, setPendingTemplatesOpen] = useState(false);
+  const templateOpen = Boolean(
+    slashQuery && (templateQuery === slashQuery || pendingTemplatesOpen),
+  );
   const templateTarget =
     chatComposer &&
     !submitLabel &&
@@ -718,9 +746,11 @@ function useMessageComposer(
     !picker.skillQuery?.explicitAgent
       ? {
           query: slashQuery,
-          open: templateQuery === slashQuery,
-          setOpen: (open: boolean) =>
-            setTemplateQuery(open ? slashQuery : null),
+          open: templateOpen,
+          setOpen: (open: boolean) => {
+            setPendingTemplatesOpen(false);
+            setTemplateQuery(open ? slashQuery : null);
+          },
           remaining:
             TEAMHUB_MESSAGE_MAX_LENGTH -
             draft.body.length +
@@ -730,7 +760,11 @@ function useMessageComposer(
           textareaRef: draft.textareaRef,
           isComposing: draft.isComposing,
           editBody: draft.editBody,
-          close: picker.closePicker,
+          close: () => {
+            setPendingTemplatesOpen(false);
+            setTemplateQuery(null);
+            picker.closePicker();
+          },
         }
       : null;
   const slashPickerOpen = picker.slashPickerOpen || Boolean(templateTarget);
@@ -836,6 +870,39 @@ function useMessageComposer(
     draft.pendingCaretRef.current = prefix.length;
     draft.updateBody(prefix);
     updateMentionQuery(prefix, prefix.length);
+    draft.textareaRef.current?.focus();
+  }
+  function triggerDocumentReference() {
+    if (disabled || draft.submitting || voice.voiceMode.entered) return;
+    const current = draft.bodyRef.current;
+    const needsSpace = current.length > 0 && !/\s$/u.test(current);
+    const nextBody = `${current}${needsSpace ? " " : ""}@`;
+    const nextCaret = nextBody.length;
+    draft.pendingCaretRef.current = nextCaret;
+    draft.updateBody(nextBody);
+    updateMentionQuery(nextBody, nextCaret);
+    if (picker.availableMentionTabs.includes("docs")) {
+      picker.setMentionTab("docs");
+      picker.setMentionSelection(0);
+    }
+    draft.textareaRef.current?.focus();
+  }
+  function triggerTemplatesMenu() {
+    if (disabled || draft.submitting || voice.voiceMode.entered) return;
+    if (!draft.bodyRef.current.trim()) {
+      draft.pendingCaretRef.current = 1;
+      draft.updateBody("/");
+      updateMentionQuery("/", 1);
+    } else {
+      const current = draft.bodyRef.current;
+      const needsSpace = !/\s$/u.test(current);
+      const nextBody = `${current}${needsSpace ? " " : ""}/`;
+      const nextCaret = nextBody.length;
+      draft.pendingCaretRef.current = nextCaret;
+      draft.updateBody(nextBody);
+      updateMentionQuery(nextBody, nextCaret);
+    }
+    setPendingTemplatesOpen(true);
     draft.textareaRef.current?.focus();
   }
   const { handleKeyDown } = useComposerKeyDown({
@@ -1006,6 +1073,8 @@ function useMessageComposer(
     submitting: draft.submitting,
     textareaRef: draft.textareaRef,
     triggerCommandPrefix,
+    triggerDocumentReference,
+    triggerTemplatesMenu,
     editBody: handleEditBody,
     updateMentionQuery,
     voiceMode: voice.voiceMode,
@@ -1018,18 +1087,22 @@ type MessageComposerController = ReturnType<typeof useMessageComposer>;
 
 function MessageComposerView({
   agentPeek,
+  composerActiveChips,
   composerHeaderAddon,
   hasAgentMembers,
   modelSwitch,
+  renderPlusMenu,
   slashSectionLabel,
   toolbarAddon,
   controller,
 }: {
   agentPeek?: MessageComposerProps["agentPeek"];
+  composerActiveChips?: ReactNode;
   composerHeaderAddon?: ReactNode;
   controller: MessageComposerController;
   hasAgentMembers?: boolean;
   modelSwitch?: ReactNode;
+  renderPlusMenu?: MessageComposerProps["renderPlusMenu"];
   slashSectionLabel?: string;
   toolbarAddon?: ReactNode;
 }) {
@@ -1083,6 +1156,7 @@ function MessageComposerView({
   const effectiveAttachmentError =
     attachmentError ?? failedUploadMessage(selectedFiles, t);
   const compact =
+    !composerActiveChips &&
     !controller.blockQuote.quote &&
     documentContexts.length === 0 &&
     !rearview &&
@@ -1189,6 +1263,7 @@ function MessageComposerView({
             </Button>
           </div>
         ))}
+        {!voiceMode.entered ? composerActiveChips : null}
         <DocumentContextChips
           contexts={documentContexts}
           onOpen={onOpenDocumentContext}
@@ -1273,6 +1348,7 @@ function MessageComposerView({
         <ComposerSendControls
           controller={controller}
           modelSwitch={modelSwitch}
+          renderPlusMenu={renderPlusMenu}
           toolbarAddon={toolbarAddon}
         />
       </div>
@@ -1747,6 +1823,8 @@ function ComposerSendControls({
     setDeliveryMode,
     submitLabel,
     submitting,
+    triggerDocumentReference,
+    triggerTemplatesMenu,
     voiceHasMaterials,
     voiceMode,
     voiceModeEmpty,
@@ -1755,10 +1833,12 @@ function ComposerSendControls({
     voiceSessionActiveHere,
   },
   modelSwitch,
+  renderPlusMenu,
   toolbarAddon,
 }: {
   controller: MessageComposerController;
   modelSwitch?: ReactNode;
+  renderPlusMenu?: MessageComposerProps["renderPlusMenu"];
   toolbarAddon?: ReactNode;
 }) {
   const voicePolicy = useVoiceMediaPolicy(
@@ -1792,23 +1872,49 @@ function ComposerSendControls({
   const showDeliveryToggle = Boolean(
     deliveryMode !== undefined && hasDraftPayload,
   );
+  const toolbarDisabled = disabled || submitting || voiceMode.entered;
+  const usesUnifiedPlusMenu = Boolean(
+    renderPlusMenu && !submitLabel && !voiceMode.entered,
+  );
   const showExpandWritingButton = Boolean(
+    !usesUnifiedPlusMenu &&
     focusSheetEnabled &&
     (focusSheetState !== null ||
       body.includes("\n") ||
       body.length >= COMPOSER_EXPAND_WRITING_MIN_CHARS),
   );
   const showPromptOptimizeControls = Boolean(
+    !usesUnifiedPlusMenu &&
     promptOptimize.available &&
     (body.trim().length > 0 ||
       promptOptimize.optimizing ||
       promptOptimize.canUndo),
   );
+  const unifiedPlusMenu =
+    usesUnifiedPlusMenu && renderPlusMenu
+      ? renderPlusMenu({
+          disabled: toolbarDisabled,
+          expandWritingAvailable: Boolean(focusSheetEnabled),
+          onAttachFiles: () => fileInputRef.current?.click(),
+          onExpandWriting: openFocusSheet,
+          onOpenTemplates: triggerTemplatesMenu,
+          onReferenceDocument: triggerDocumentReference,
+          promptOptimize: {
+            available: promptOptimize.available,
+            canUndo: promptOptimize.canUndo,
+            disabled: promptOptimize.disabled,
+            hasDraft: promptOptimize.hasDraft,
+            onOptimize: promptOptimize.optimize,
+            onUndo: promptOptimize.undo,
+            optimizing: promptOptimize.optimizing,
+          },
+        })
+      : undefined;
   return (
     <ComposerToolbar
       attachmentEnabled={attachmentEnabled}
       deliveryMode={deliveryMode}
-      disabled={disabled || submitting || voiceMode.entered}
+      disabled={toolbarDisabled}
       fileInputRef={fileInputRef}
       focusSheetEnabled={showExpandWritingButton}
       onDeliveryModeChange={setDeliveryMode}
@@ -1823,6 +1929,7 @@ function ComposerSendControls({
           );
         void send(queueClick ? "queue" : undefined);
       }}
+      plusMenu={unifiedPlusMenu}
       promptOptimizeControls={
         showPromptOptimizeControls ? (
           <PromptOptimizeControls
@@ -2327,6 +2434,7 @@ function ComposerToolbar({
   onExpandWriting,
   onFilesChange,
   modelSwitch,
+  plusMenu,
   toolbarAddon,
   onSend,
   promptOptimizeControls,
@@ -2348,6 +2456,7 @@ function ComposerToolbar({
   onExpandWriting?: () => void;
   onFilesChange: (event: ChangeEvent<HTMLInputElement>) => void;
   modelSwitch?: ReactNode;
+  plusMenu?: ReactNode;
   toolbarAddon?: ReactNode;
   onSend: (event?: MouseEvent<HTMLButtonElement>) => void;
   promptOptimizeControls?: ReactNode;
@@ -2363,29 +2472,31 @@ function ComposerToolbar({
   const showAttach = attachmentEnabled && !voiceModeEntered;
   const showTools =
     !submitLabel && !voiceModeEntered && Boolean(modelSwitch || toolbarAddon);
-  const hasLeftTools = showAttach || showTools;
-  const leftToolbarFlexClass =
-    showTools && modelSwitch && toolbarAddon
-      ? "min-w-0 flex-1 basis-[min(100%,14rem)] sm:basis-auto sm:min-w-[min(100%,14rem)]"
-      : showTools && modelSwitch
-        ? "min-w-0 flex-1 basis-[min(100%,9.5rem)] sm:basis-auto sm:min-w-[min(100%,9.5rem)]"
-        : "min-w-0 max-w-full";
+  const hasLeftTools = showAttach || showTools || Boolean(plusMenu);
   return (
-    <div className="message-composer-toolbar mt-1.5 flex min-h-7 flex-wrap items-center justify-between gap-x-2 gap-y-2">
+    <div
+      className={cn(
+        "message-composer-toolbar mt-1.5 flex items-center justify-between gap-2",
+        voiceModeEntered ? "min-h-9 flex-wrap" : "h-9 min-h-9 flex-nowrap",
+      )}
+      data-single-row={!voiceModeEntered ? "true" : undefined}
+    >
       {hasLeftTools ? (
         <div
           className={cn(
-            "message-composer-toolbar-left flex flex-wrap items-center gap-x-1.5 gap-y-2 sm:gap-x-2",
-            leftToolbarFlexClass,
+            "message-composer-toolbar-left flex min-w-0 flex-nowrap items-center gap-1.5",
+            showTools && modelSwitch ? "flex-1" : "max-w-full",
           )}
         >
           {showAttach ? (
             <>
-              <ComposerAttachButton
-                attach={() => fileInputRef.current?.click()}
-                disabled={disabled}
-                tools={Boolean(toolbarAddon)}
-              />
+              {plusMenu ?? (
+                <ComposerAttachButton
+                  attach={() => fileInputRef.current?.click()}
+                  disabled={disabled}
+                  tools={Boolean(toolbarAddon)}
+                />
+              )}
               <input
                 aria-hidden="true"
                 aria-label={t(composerMessages.chooseAttachments)}
@@ -2398,13 +2509,18 @@ function ComposerToolbar({
                 type="file"
               />
             </>
-          ) : null}
+          ) : (
+            plusMenu
+          )}
           {showTools ? modelSwitch : null}
           {showTools ? toolbarAddon : null}
         </div>
       ) : null}
       <div
-        className={`message-composer-toolbar-right ml-auto flex max-w-full flex-wrap items-center justify-end gap-1.5 ${voiceModeEntered ? "min-w-0 flex-1" : "shrink-0"}`}
+        className={cn(
+          "message-composer-toolbar-right ml-auto flex max-w-full flex-nowrap items-center justify-end gap-1.5",
+          voiceModeEntered ? "min-w-0 flex-1" : "shrink-0",
+        )}
       >
         {submitLabel ? (
           <>

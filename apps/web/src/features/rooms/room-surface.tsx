@@ -7,6 +7,7 @@ import {
   useSuspenseQuery,
 } from "@tanstack/react-query";
 import {
+  Activity01Icon,
   AlarmClockIcon,
   Archive02Icon,
   ArchiveRestoreIcon,
@@ -15,9 +16,12 @@ import {
   CheckListIcon,
   Clock01Icon,
   Delete02Icon,
+  Folder01Icon,
+  GitBranchIcon,
   Login01Icon,
   Logout01Icon,
   Moon02Icon,
+  PinIcon,
   Search01Icon,
   Share08Icon,
   SidebarRightIcon,
@@ -55,7 +59,7 @@ import {
   useRoomHelperSurface,
 } from "@/features/helpers/room-helper-host";
 import { resolveLayoutPolicyFromContext } from "./interface-mode/layout-policy";
-import { EverydayWorkingFolderHeaderPill } from "./interface-mode/working-folder-entry";
+import { useEverydayWorkingFolderMenuAction } from "./interface-mode/working-folder-entry";
 import { useInterfaceMode } from "./interface-mode/workspace-context";
 import { useCloseDepartedProfile } from "./close-departed-profile";
 import { RouteContentBoundary } from "@/features/rooms/route-content-boundary";
@@ -165,10 +169,10 @@ import { PANEL_SIDEBAR_OVERLAY_BREAKPOINT } from "./task-sidebar/panel-width";
 import { AuthenticatedRouteLoading } from "./route-loading-surface";
 import { RoomPresentationBoundary } from "./room-presentation-boundary";
 import { MobileNavigationButton } from "./mobile-navigation";
+import { composerArbiterMessages } from "./chat/composer-arbiter-lingerx/composer-arbiter-lingerx.messages";
 import { roomSurfaceMessages } from "./room-surface.messages";
-import { RoomWatchLink } from "./room-watch-link";
+import { roomWorkPath } from "./room-work";
 import { resolveSideChatDisplayTitle } from "./side-chat/clarity-lingerx/side-chat-title-model";
-import { SideChatHeaderButton } from "./side-chat/side-chat-header-button";
 import { SideChatStrip } from "./side-chat/side-chat-strip";
 import { sideChatMessages } from "./side-chat/side-chat.messages";
 import {
@@ -538,11 +542,6 @@ function RoomSurfaceContent({
   const currentActorIsOwner = memberItems.some(
     (member) => member.actor.id === currentActorId && member.role === "owner",
   );
-  const canDeleteDeletedAgentRoom =
-    isMainDirectRoom &&
-    room.direct_peer_active === false &&
-    !room.direct_peer_archived &&
-    currentActorIsOwner;
 
   useEffect(() => {
     rememberLastRoom(
@@ -957,7 +956,6 @@ function RoomSurfaceContent({
                 canCreateSideChat={canCreateSideChat}
                 creatingSideChat={createSideChatMutation.isPending}
                 onCreateSideChat={handleCreateSideChat}
-                canDeleteDeletedAgentRoom={canDeleteDeletedAgentRoom}
                 activePanelTabId={activePanelTabId}
                 panelOpen={panelOpen}
                 taskPanelOpen={taskPanelOpen}
@@ -1216,7 +1214,6 @@ function RoomHeader({
   activePanelTabId,
   anotherMeActor,
   canCreateSideChat,
-  canDeleteDeletedAgentRoom,
   creatingSideChat,
   currentActorId,
   currentActorIsOwner,
@@ -1257,7 +1254,6 @@ function RoomHeader({
   activePanelTabId: string | null;
   anotherMeActor?: TeamHubActorRef;
   canCreateSideChat: boolean;
-  canDeleteDeletedAgentRoom: boolean;
   creatingSideChat: boolean;
   currentActorId?: string;
   currentActorIsOwner: boolean;
@@ -1367,7 +1363,18 @@ function RoomHeader({
     directAgent.created_by?.id === currentActorId,
   );
   const canDeleteAgent = canDeleteTenantAgent(directAgent, currentActorId);
-  const agentMenuSections =
+  const workingFolderMenu = useEverydayWorkingFolderMenuAction({
+    agentManagementId: directAgent?.agent_management_id,
+    displayName: room.name,
+    enabled: Boolean(
+      layoutPolicy.showWorkingFolderHeaderEntry &&
+      isDirectRoom &&
+      !isDeletedDirectAgent &&
+      directAgent?.agent_management_id,
+    ),
+    tenantId,
+  });
+  const baseAgentMenuSections =
     headerPeer && !isDeletedDirectAgent
       ? buildAgentIdentityMenuSections({
           canDeleteAgent,
@@ -1388,6 +1395,29 @@ function RoomHeader({
           t,
         })
       : undefined;
+  const agentMenuSections =
+    baseAgentMenuSections && workingFolderMenu.available
+      ? [
+          ...baseAgentMenuSections,
+          {
+            items: [
+              {
+                children: workingFolderMenu.items,
+                description: workingFolderMenu.friendlyPath,
+                icon: <Icon icon={Folder01Icon} size={14} />,
+                id: "agent-working-folder",
+                label: t(composerArbiterMessages.headerWorkingFolder),
+              },
+            ],
+            label: t(composerArbiterMessages.headerWorkingFolderSection),
+          },
+        ]
+      : baseAgentMenuSections;
+
+  const [pinnedCount, setPinnedCount] = useState(0);
+  const [pinsOpenNonce, setPinsOpenNonce] = useState(0);
+  const watchingWork = useMatch("/t/:tenantId/rooms/:roomId/working");
+  const isRoomRunning = runningRoomIds.includes(roomId);
 
   const headerRef = useRef<HTMLElement>(null);
   const [compact, setCompact] = useState(false);
@@ -1427,7 +1457,59 @@ function RoomHeader({
           },
         ]
       : []),
-    ...(runningRoomIds.includes(roomId) && steerPath !== pathname
+    ...(!simple && pinnedCount > 0
+      ? [
+          {
+            icon: <Icon icon={PinIcon} size={14} />,
+            id: "room-pinned-messages",
+            label: t(composerArbiterMessages.headerPinnedMessagesWithCount, {
+              count: pinnedCount,
+            }),
+            onSelect: () => setPinsOpenNonce((current) => current + 1),
+          },
+        ]
+      : []),
+    ...(!simple && offerSideChat
+      ? [
+          {
+            disabled: creatingSideChat,
+            icon: <Icon icon={GitBranchIcon} size={14} />,
+            id: "room-new-side-chat",
+            label: t(composerArbiterMessages.headerNewSideChat),
+            onSelect: onCreateSideChat,
+          },
+          ...(archivedSideChatOptions.length > 0
+            ? [
+                {
+                  children: archivedSideChatOptions.map((item) => ({
+                    icon: <Icon icon={Clock01Icon} size={14} />,
+                    id: `room-archived-side-chat-${item.id}`,
+                    label: item.title,
+                    onSelect: () => {
+                      void navigate(
+                        `/t/${encodeURIComponent(tenantId)}/rooms/${encodeURIComponent(item.id)}/chat`,
+                      );
+                    },
+                  })),
+                  icon: <Icon icon={Clock01Icon} size={14} />,
+                  id: "room-archived-side-chats",
+                  label: t(composerArbiterMessages.headerArchivedSideChats),
+                },
+              ]
+            : []),
+        ]
+      : []),
+    ...(!simple && isRoomRunning && !watchingWork
+      ? [
+          {
+            icon: <Icon icon={Activity01Icon} size={14} />,
+            id: "room-watch-work",
+            label: t(roomSurfaceMessages.watchWork),
+            onSelect: () => void navigate(roomWorkPath(tenantId, roomId)),
+          },
+        ]
+      : []),
+    ...(isRoomRunning && steerPath !== pathname
       ? [
           {
             icon: <Icon icon={StopIcon} size={14} />,
@@ -1735,55 +1817,29 @@ function RoomHeader({
               onTogglePanel={onTogglePanel}
               roomName={room.name}
             />
-            {layoutPolicy.showWorkingFolderHeaderEntry &&
-            isDirectRoom &&
-            !isDeletedDirectAgent &&
-            directAgent?.agent_management_id ? (
-              <EverydayWorkingFolderHeaderPill
-                agentManagementId={directAgent.agent_management_id}
-                displayName={room.name}
-                tenantId={tenantId}
-              />
-            ) : null}
             {isDeletedDirectAgent ? (
-              <span className="shrink-0 rounded-full bg-muted px-2 py-0.5 text-2xs font-medium text-muted-foreground">
-                {t(roomSurfaceMessages.roomDeleted)}
+              <span className="shrink-0 text-xs font-normal text-app-muted">
+                · {t(roomSurfaceMessages.roomDeleted)}
               </span>
             ) : null}
             {isArchived ? (
               <span
-                className="shrink-0 rounded-full bg-muted px-2 py-0.5 text-2xs font-medium text-muted-foreground"
+                className="shrink-0 text-xs font-normal text-app-muted"
                 data-testid="room-header-archived-badge"
               >
-                {t(roomSurfaceMessages.roomArchived)}
+                · {t(roomSurfaceMessages.roomArchived)}
               </span>
             ) : null}
           </>
         )}
       </div>
       <div
-        className={cn(
-          "flex shrink-0 items-center justify-end",
-          compact ? "gap-1" : "gap-2",
-        )}
+        className="flex shrink-0 items-center justify-end gap-1"
+        data-desktop-no-drag=""
+        data-testid="room-header-right-controls"
       >
+        {/* Idle-hidden abnormal resource alert & background sync (zero footprint at rest). */}
         <RoomResourceCapsule compact={compact} tenantId={tenantId} />
-        {!simple && offerSideChat ? (
-          <SideChatHeaderButton
-            archivedSideChats={archivedSideChatOptions}
-            compact={compact}
-            creating={creatingSideChat}
-            menuOnly={compact}
-            onCreate={onCreateSideChat}
-            onOpenArchivedSideChat={(sideChatId) => {
-              void navigate(
-                `/t/${encodeURIComponent(tenantId)}/rooms/${encodeURIComponent(sideChatId)}/chat`,
-              );
-            }}
-          />
-        ) : null}
-        {!simple && <RoomWatchLink roomId={roomId} tenantId={tenantId} />}
-        {/* Bootstrap sync is background work; the header shows nothing for it. */}
         <Suspense fallback={null}>
           <Await resolve={pendingBootstrap ?? { initialRoomSeq }}>
             {(ready: { initialRoomSeq: number }) =>
@@ -1813,6 +1869,21 @@ function RoomHeader({
             />
           </Suspense>
         ) : null}
+        {!simple ? (
+          <PinnedMessagesControl
+            externalOpenNonce={pinsOpenNonce}
+            hideTrigger
+            onJump={onJumpToPinnedMessage}
+            onPinnedCountChange={setPinnedCount}
+            roomId={roomId}
+            roomName={room.name}
+            tenantId={tenantId}
+          />
+        ) : null}
+        {!simple && !compact ? (
+          <span className="contents" data-history-rail-header-slot="" />
+        ) : null}
+        {/* 3+1 Control Budget: at most 4 icon buttons at rest (<= 160px total width). */}
         {!simple && !compact ? (
           <Button
             aria-label={t(roomSurfaceMessages.searchThisRoom)}
@@ -1825,77 +1896,38 @@ function RoomHeader({
             <Icon icon={Search01Icon} size={16} />
           </Button>
         ) : null}
-        {!simple && (
-          <>
-            <PinnedMessagesControl
-              onJump={onJumpToPinnedMessage}
-              roomId={roomId}
-              roomName={room.name}
-              tenantId={tenantId}
-            />
-            {showTaskShortcut && (
-              <Button
-                aria-label={t(
-                  taskPanelOpen
-                    ? roomSurfaceMessages.hideTaskPanel
-                    : roomSurfaceMessages.showTaskPanel,
-                )}
-                aria-pressed={taskPanelOpen}
-                className={cn(
-                  "!rounded-lg border-0",
-                  taskPanelOpen
-                    ? "bg-accent text-foreground"
-                    : "text-app-muted",
-                )}
-                data-testid="room-header-task-sidebar-toggle"
-                data-voice-close={taskPanelOpen ? "true" : undefined}
-                onClick={onToggleTaskPanel}
-                size="compactIcon"
-                title={t(
-                  taskPanelOpen
-                    ? roomSurfaceMessages.hideTaskPanel
-                    : roomSurfaceMessages.showTaskPanel,
-                )}
-                tone="ghost"
-              >
-                <Icon className="shrink-0" icon={CheckListIcon} size={16} />
-              </Button>
-            )}
-          </>
-        )}
-        {!simple && !compact && canDeleteDeletedAgentRoom ? (
+        {!simple && showTaskShortcut ? (
           <Button
-            data-voice-risk="never"
             aria-label={t(
-              isArchived
-                ? roomSurfaceMessages.restoreRoom
-                : roomSurfaceMessages.archiveRoom,
+              taskPanelOpen
+                ? roomSurfaceMessages.hideTaskPanel
+                : roomSurfaceMessages.showTaskPanel,
             )}
-            className="!rounded-lg border-0 text-app-muted"
-            disabled={archiveRoom.isPending}
-            onClick={() =>
-              archiveRoom.mutate({
-                archived: !isArchived,
-                roomId,
-                roomName: room.name,
-              })
-            }
+            aria-pressed={taskPanelOpen}
+            className={cn(
+              "relative !rounded-lg border-0",
+              taskPanelOpen ? "bg-accent text-foreground" : "text-app-muted",
+            )}
+            data-testid="room-header-task-sidebar-toggle"
+            data-voice-close={taskPanelOpen ? "true" : undefined}
+            onClick={onToggleTaskPanel}
             size="compactIcon"
             title={t(
-              isArchived
-                ? roomSurfaceMessages.restoreRoom
-                : roomSurfaceMessages.archiveRoom,
+              taskPanelOpen
+                ? roomSurfaceMessages.hideTaskPanel
+                : roomSurfaceMessages.showTaskPanel,
             )}
             tone="ghost"
           >
-            <Icon
-              icon={isArchived ? ArchiveRestoreIcon : Archive02Icon}
-              size={16}
-            />
+            <Icon className="shrink-0" icon={CheckListIcon} size={16} />
+            {isRoomRunning && !taskPanelOpen ? (
+              <span
+                aria-hidden="true"
+                className="pointer-events-none absolute top-1.5 right-1.5 size-1.5 rounded-full bg-app-success ring-1 ring-app-surface"
+                data-testid="room-header-task-active-dot"
+              />
+            ) : null}
           </Button>
-        ) : null}
-        {!simple ? (
-          <span className="contents" data-history-rail-header-slot="" />
         ) : null}
         <RoomHeaderMenu
           conversationActions={conversationActions}
