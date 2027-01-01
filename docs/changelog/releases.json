@@ -2,6 +2,316 @@
   "schema": 1,
   "releases": [
     {
+      "version": "0.17.0",
+      "publishedAt": "2026-12-31",
+      "zh": {
+        "headline": "本地模型与算力协同升级、本地插件生态、移动端今日简报与端侧流式对话、桌面指聊与快捷面板焕新",
+        "summary": "本次版本围绕本地智能算力调度、开放扩展生态与跨端日常连贯体验带来全面跃升。桌面端新增自托管模型自动发现、24 GB 本地内存统一仲裁、已验证局域网算力节点协同卸载与隐私气闸本地回环兜底，并上线本地插件架构、屏幕指聊区域重截对比、多屏快捷面板定位、提示词缓存倒计时及资料库与会议工作区命令行全量对齐。Android 与 iOS 同步迎来个人脉搏今日简报、个人词库、只读个人知识库导入、语音识别与总结语种解耦，以及端侧本地模型逐字实时流式输出，全端同步强化多电脑草稿隔离、撤回消息零残留清理与隐私安全边界。",
+        "highlights": [
+          {
+            "icon": "cpu",
+            "module": "models",
+            "actionPath": "settings/models",
+            "title": "自托管模型发现、Apple 芯片 oMLX 全面增强、24 GB 内存仲裁与局域网算力协同",
+            "summary": "在「设置 › 模型」中自动发现并直连自托管模型服务，支持直接复用只读本地模型目录免重复拷贝，并在视觉模型加载受限时安全回退至纯文本模式；Apple 芯片 macOS 上的 oMLX 运行时全面升级，带来分模型家族采样预设、思考深度切换与超 64K 长上下文平滑压缩，以及智能模型选择、缓存探测与维护、推测解码护栏、Metal 内存不足自动恢复、实时流式测速、按请求加载 LoRA、模型别名、多模态向量与按模型空闲自动卸载。内置 24 GB 本地内存统一仲裁器协同调度对话、语音与多模态任务并支持低延迟任务分级切换，本机算力繁忙时可将请求卸载至已验证的局域网算力节点，隐私气闸亦支持本机回环无缝兜底。"
+          },
+          {
+            "icon": "plug",
+            "module": "rooms",
+            "actionPath": "rooms",
+            "title": "本地插件生态、桌面指聊重截与多屏快捷面板、用量洞察及工作区命令行全量对齐",
+            "summary": "新增本地插件架构，支持在桌面端导入插件压缩包并经所有者确认后扩展本地智能体运行时、支持所有者发起 OAuth 的 MCP 连接器、命令行技能与私密消息渠道，凭据全程留在本地；MCP 扩展工具同步引入工具清单基线校验，首次启用或检测到高风险变更时需所有者审批确认。桌面端屏幕指聊（Point & Chat）支持一键重截同一区域或重选区域并在内存中对比原截图与新截图，快捷面板（Quick Panel）支持跟随鼠标、跟随焦点窗口或固定显示器定位且断屏自动平滑回退，切换不中断草稿。用量面板新增提示词缓存剩余时间倒计时、53 周活动热力图与可选侧栏额度提示；资料库（搜索、存储概览、回收站）与会议工作区（备忘、转写修订、发言人、隐藏及按需重生成失败纪要）实现命令行全量对齐；本地资料库区分按文件名与按内容检索并明示索引状态，定时自动化新增前置依赖预检与本地停用草稿保存。"
+          },
+          {
+            "icon": "sparkles",
+            "module": "briefing",
+            "actionPath": "briefing",
+            "title": "移动端个人脉搏今日简报、端侧逐字流式推理、个人词库与跨端草稿连续性",
+            "summary": "Android 与 iOS 移动客户端同步上线个人脉搏「今日简报」，支持交互式策展与撤销保护，并新增个人词库管理、只读个人知识库导入以及语音识别与总结语种独立配置。移动端端侧模型升级为本机回环逐字实时流式输出，配备灵敏取消体验与原生模型家族对话模板，离线对话反馈更跟手。Web、桌面端、Android 与 iOS 全端补齐多电脑目标消歧与离线草稿保留——绑定多台电脑时可为消息与草稿锁定指定目标电脑，离线草稿在重连后准确投递；撤回消息时自动彻底清理引用上下文、输入草稿、待发队列与本地缓存，Android 同步补齐离线工作区横幅提示并进一步提升 iOS 简报与推送通知稳定性。"
+          }
+        ],
+        "fixes": [
+          "桌面端与快捷面板：文档 HTML 预览启用独立隔离 HTTP 源，原生网页预览补齐本地化报错与重试、加载进度条、桌面版浏览器标识与标签标题同步；暂存桌面壳更新支持跨重启保留并在显式退出（含 macOS Cmd+Q 确认）时自动应用，静默后台检查网络错误并忽略远程模式过期本地包；修复快捷面板显示菜单重叠、重截并发锁、网关主题与设置响应及密钥轮换剪贴板写入，并加固 Windows 更新校验、安装目录文件占用与 macOS 镜像打包稳定性",
+          "聊天与界面体验：Another Me 新消息到达提醒默认改为右上角卡片并支持在设置中切换显示位置，置顶对话标题完成本地化并提升侧栏可读性；大幅优化 Live Studio 协作画布 2D 视口渲染、触控板缩放平移手势与局部实时同步，并精简首屏脚本加载体积；修复 390px 窄屏自动化与标签栏重叠，稳定聊天高频交互路径，完善信任网络、实时中心、年度回顾浮层、本地安全金库离线提示、隐私气闸暂停徽章、本地模型展示、异常列表容错与退出登录无障碍标签",
+          "本地模型与多模态：多端同步升级内置本地模型运行时，改进后台自动修复、离线安装恢复与空闲休眠隔离；自托管端点切换、降级与重启期间保持路由隔离，避免在普通局域网代理响应中暴露凭据，并区分导入模型与下载模型及独立排队；强化 macOS 统一内存与芯片型号探测及 24 GB 预算保护，优化 oMLX 本机探测以防止重复拉起并兼容 Windows 本机网络回环环境，收紧多模态生图、视频与识字及语音子进程回收，并隔离本地向量检索模型与对话和语音调用",
+          "长对话与智能体工具：长上下文自动压缩现会保留当前用户核心约束并屏蔽冗长工具输出，连续失败后自动进入冷却并支持手动重试，遇到速率限制时可走隐私安全兜底；新增上下文感知的本机电脑 MCP 工具按需暴露与更高效的本地模型工具调用自动修复，大文件支持流式行范围读取，本地长视频任务超时后保留恢复查询，并收敛重复的可选工具探测超时；外部访问熔断在收到明确拒绝时立即暂停并展示清晰提醒与重试倒计时，补齐已审批空操作回执与更新回滚后的房间预热恢复",
+          "隐私气闸与安全加固：跨全部本地代理与传输链路持续加固隐私气闸严格模式边界，同时减少对普通代码标识符的误判并限定复杂规则扫描耗时；收紧冷启动纯本地飞行模式隔离、多机路由安全等级校验与已验证局域网卸载目标核验，全面强化工作区、本地资料库、技能发现、Git 仓库操作及 Windows 电脑操控应用黑名单的路径与权限防护；加固 MCP 工具基线校验、GitHub 敏感路径写入防护、文档预览跨源与请求来源校验，以及命令行建议命令在 Windows 下的参数安全校验",
+          "移动端与跨端协同：跨 Android、iOS 与桌面伴侣端统一配对链接与二维码严格校验，消除工作区刷新与启动加载时的并发异常；Android 与 iOS 撤回消息后彻底同步清理本地缓存中的历史引用与空房间数据，严格执行指定配对电脑目标投递与离线草稿保留；加固移动端端侧对话文本清洗与流式读取空闲超时控制，提升离线工作区横幅、iOS 简报播放与推送体验",
+          "房间、资料库与性能：房间附件下载新增强缓存校验与分段断点续传支持，撤回的排队消息在搜索、房间预览、未读数、画廊、附件、静默唤醒、表情回应与子话题中保持一致隐藏；跨收件箱、房间列表、文档绑定、全文检索、画廊、目录树、会议、个人脉搏、外部渠道与实时语音统一所有者与成员可见性边界，阻止已离开成员或删除中房间的陈旧访问；加速多文档权限查询、跨房间与单房间消息搜索、个人脉搏历史扫描及核心热查询并隔离后台任务池，完整保留导出包中的智能体与技能快照，修复单字符日周报、不可用会议纪要无限轮询、多字节 IM 昵称截断乱码与本地资料库元数据分页问题",
+          "语音、日历与电脑操控：实时语音新增会话内单份日历草稿修订与时间及参会人数校验，支持在助手运行期间通过语音纠偏，区分本地 Qwen3 实时语音预览与最终转写结果，并在空闲时预热稳定的语音提示词前缀；不可访问房间的定时任务在派发前自动挂起，支持已启用的只读追踪附带目标回执自动暂停，并避免初始诊断未就绪时触发过长的后台反思冷却；提速 macOS 电脑操控窗口查询并预热智能体浏览器，改进 Windows 按标题与标识选取窗口、遮挡后画面刷新节奏、账号登录状态检测及主机断连中继回收"
+        ]
+      },
+      "en": {
+        "headline": "Local AI & LAN Offload Upgrades, Local Plugin Ecosystem, Mobile Today's Brief & Edge Streaming, and Desktop Point & Chat",
+        "summary": "This release delivers a major leap across local AI orchestration, extensibility, and cross-device continuity. On Desktop, LingerX adds self-hosted model endpoint discovery, centralized 24 GB local memory arbitration, verified LAN peer offload, local-loopback fallback for Privacy Airlock, a local plugin architecture, Point & Chat region recapture, multi-display Quick Panel placement, prompt-cache expiry countdowns, and full CLI parity for Library and Meeting Workspace. Android and iOS gain Personal Pulse Today's Brief, Personal Vocabulary, read-only Personal Wiki import, decoupled voice recognition and summary languages, and live token-by-token on-device streaming, alongside cross-device paired-computer draft pinning, clean message-withdrawal scrubbing, and broad privacy and security hardening.",
+        "highlights": [
+          {
+            "icon": "cpu",
+            "module": "models",
+            "actionPath": "settings/models",
+            "title": "Self-hosted model discovery, upgraded Apple silicon oMLX, 24 GB memory arbitration & LAN peer offload",
+            "summary": "Discover and connect self-hosted model endpoints directly from Settings › Models, reuse existing read-only local model folders without copying files, and recover safely to text-only mode if vision loading fails. On Apple silicon macOS, the oMLX runtime gains model-family sampling profiles, thinking-depth controls, smooth >64K local compaction, smarter model selection, cache probing and maintenance, speculative decoding guardrails, Metal out-of-memory recovery, live streaming benchmarks, per-request LoRA, model aliases, multimodal embeddings, and per-model idle unloading with capacity caps. A centralized 24 GB local memory arbiter coordinates chat, voice, and multimodal workloads with fast task-tier failover, while verified LAN ComputeMesh peers can offload busy local compute and Privacy Airlock supports live local-loopback fallback."
+          },
+          {
+            "icon": "plug",
+            "module": "rooms",
+            "actionPath": "rooms",
+            "title": "Local plugin ecosystem, Desktop Point & Chat recapture & multi-display Quick Panel, Usage insights & workspace CLI parity",
+            "summary": "Adds a local plugin architecture for importing owner-approved packages (local agent runtimes, owner-OAuth MCP connectors, CLI skills, and private messaging channels) while keeping credentials local; MCP baseline verification requires owner approval for unexpected or high-risk changes. Point & Chat adds one-click region recapture and reselection with in-memory Before/After comparison; Quick Panel adds multi-display placement (follow-cursor, focused-window, or fixed display with disconnect fallback) without interrupting drafts. Usage adds a prompt-cache expiry countdown, 53-week heatmap, and opt-in sidebar quota strip. Library (search, storage, trash) and Meeting Workspace (memos, transcript edits, speakers, hide, on-demand summary regeneration) gain full CLI parity, Local Vault distinguishes filename vs. indexed content search with index status, and automations add preflight checks and local disabled drafts."
+          },
+          {
+            "icon": "sparkles",
+            "module": "briefing",
+            "actionPath": "briefing",
+            "title": "Mobile Personal Pulse Today's Brief, on-device live streaming, Personal Vocabulary & cross-device continuity",
+            "summary": "Android and iOS launch Personal Pulse Today's Brief with interactive curation and undo protection, alongside Personal Vocabulary management, read-only Personal Wiki import, and decoupled voice recognition and summary languages. On-device mobile AI upgrades to live token-by-token streaming with responsive cancellation and native model-family chat templates across Android and iOS. Across Web, Desktop, Android, and iOS, paired-computer target disambiguation lets you pin messages and retained offline drafts to a specific computer when multiple devices are linked, message withdrawal automatically scrubs retracted quotes from drafts, queued sends, and local caches, and mobile gains Android offline workspace banners alongside stronger iOS Briefing and push notification reliability."
+          }
+        ],
+        "fixes": [
+          "Desktop & Quick Panel: Isolated HTML previews on a dedicated HTTP origin and upgraded web previews (localized errors, retry, loading bar, desktop User-Agent, synced titles); persisted staged shell updates across restarts to apply on quit (macOS Cmd+Q prompt), silenced background errors, and ignored stale local bundles in remote mode; fixed Quick Panel overlap, recapture locks, gateway themes, and clipboard writes; hardened Windows update checks/locks and macOS packaging",
+          "Chat & Web Experience: Defaulted Another Me notices to a configurable top-right card and localized pinned titles with clearer sidebar text; sped up Live Studio 2D rendering, trackpad gestures, and scoped live sync while cutting initial bundle size; fixed 390px automation/tab overlaps and chat hot paths; polished Trust Network, Live Center, Wrapped, offline Vault notices, paused Airlock badges, local models, list resilience, and sign-out accessibility",
+          "Local Models & Multimodal: Updated bundled runtime with smoother background repair, offline install recovery, and idle isolation; isolated self-hosted routes across switches/restarts, stripped credentials from plain LAN proxy replies, split self-hosted/BYOK queues, and distinguished imported vs. downloaded models; hardened macOS memory/CPU detection, 24 GB budget guards, oMLX probes (dedup & Windows loopback), subprocess cleanup, and retrieval isolation",
+          "Long-Chat & Agent Tools: Long-context compaction keeps active constraints, masks bulky tool outputs, cools down after repeated failures with manual retry, and adds privacy-safe rate-limit fallback; added context-aware local MCP exposure, faster tool repair, streamed large-file reads, local video timeout recovery, and discovery cooldowns; surfaced outbound pause alerts and retry timers on denials; added approved no-op receipts and improved post-rollback room warm-up recovery",
+          "Privacy Airlock & Security: Hardened strict mode across local proxy/transport layers, cut code-identifier false positives, and capped pattern scans; tightened cold-start Air-Gapped isolation, fallback security checks, and verified LAN offload targets; reinforced path/permission confinement for workspaces, Local Vault, skills, Git, and Windows app blocklists; hardened MCP baselines, GitHub write guards, preview origin checks, and Windows CLI safety",
+          "Mobile & Companion: Unified pairing link and QR code validation across Android, iOS, and desktop companion while eliminating concurrency issues during workspace refresh and startup state loading; ensured Android and iOS thoroughly clear withdrawn message quotes and cached room data alongside paired-computer target delivery and offline draft retention; and hardened on-device chat text sanitization, stream idle timeouts, offline workspace banners, and iOS Briefing and push notification reliability",
+          "Rooms & Library Backend: Added attachment cache validation and resumable range downloads, hiding withdrawn queued messages across search, previews, unreads, galleries, reactions, and threads; unified visibility across rooms, docs, search, meetings, Personal Pulse, channels, and live voice; sped up access, search, Pulse, and room queries with isolated pools; preserved export snapshots; fixed truncated reports, summary polling, IM names, and Vault paging",
+          "Voice & Computer Use: Added live-voice calendar draft revision with time/attendee checks, kept mid-run steering, split Qwen3 previews from final transcripts, and stabilized idle voice prompt prefills; suspended inaccessible routines before dispatch, added goal-receipt watch auto-pause, and deferred reflection cooldowns; sped up macOS window queries with pre-warmed Agent Chrome and refined Windows targeting, post-occlusion capture, sign-in checks, and relay cleanup"
+        ]
+      }
+    },
+    {
+      "version": "0.16.6",
+      "publishedAt": "2026-12-29",
+      "zh": {
+        "headline": "重新打开网关时，标题栏和页面保持同一主题",
+        "summary": "网关和完整版分别记住你选的主题。在快捷设置里切换外观会立即生效，键盘焦点留在选中的按钮上。",
+        "highlights": [],
+        "fixes": [
+          "系统使用深色外观时，选择纯黑会显示真正的黑色背景。连续切换时，若最后一次保存失败，会恢复上一次选择。",
+          "顶栏和快捷设置使用相同的纯本地飞行模式名称。移除了侧栏中始终显示的“仅本地”提示。"
+        ]
+      },
+      "en": {
+        "headline": "The title bar matches your gateway theme on restart",
+        "summary": "The gateway and full LingerX keep separate themes. Switch appearance in Quick Settings and the change takes effect immediately, with keyboard focus still on your selection.",
+        "highlights": [],
+        "fixes": [
+          "Pure Black stays black when your system uses Dark Mode. If a rapid change fails to save, the previous choice is restored.",
+          "The toolbar and Quick Settings use the same name for Air-Gapped Mode. The sidebar no longer says Local Only when the mode is off."
+        ]
+      }
+    },
+    {
+      "version": "0.16.5",
+      "publishedAt": "2026-12-29",
+      "zh": {
+        "headline": "网关切换语言后，当前页面立即更新",
+        "summary": "在快捷设置里切换简体中文和英语，网关会留在当前页面，保留搜索内容，继续处理请求。",
+        "highlights": [],
+        "fixes": [
+          "语言按钮跟随界面实际显示的语言。用键盘切换时，焦点留在原处。"
+        ]
+      },
+      "en": {
+        "headline": "Gateway language changes take effect in place",
+        "summary": "Switch between English and Simplified Chinese in Quick Settings without leaving the current page, losing your search or interrupting gateway requests.",
+        "highlights": [],
+        "fixes": [
+          "The selected language matches the text on screen. Keyboard focus stays where you left it."
+        ]
+      }
+    },
+    {
+      "version": "0.16.4",
+      "publishedAt": "2026-12-29",
+      "zh": {
+        "headline": "打开网关时，直接看到适合当前模式的操作",
+        "summary": "独立网关会在确认运行模式后显示“设置完整版 LingerX”，不再先闪过“返回完整版”。",
+        "highlights": [],
+        "fixes": [
+          "网关确认纯本地模式的开关状态后，才允许切换。读取失败时会自动重试。",
+          "内存用量和模式信息更新时，顶栏按钮保持在原位。"
+        ]
+      },
+      "en": {
+        "headline": "Gateway controls now wait for your settings",
+        "summary": "The standalone gateway shows “Set up full LingerX” once it confirms your mode. It no longer briefly offers to return to a workspace you haven't set up.",
+        "highlights": [],
+        "fixes": [
+          "The Air-Gapped switch becomes available once the gateway knows its current state. If the check fails, the gateway retries automatically.",
+          "Toolbar buttons stay in place as memory usage and mode information load."
+        ]
+      }
+    },
+    {
+      "version": "0.16.3",
+      "publishedAt": "2026-12-29",
+      "zh": {
+        "headline": "修复首次设置时本地模型网关启动失败的问题",
+        "summary": "如果之前在首次设置时遇到启动错误，更新后可以直接重试“仅启动本地模型网关”。",
+        "highlights": [],
+        "fixes": [
+          "网关会自动使用应用自带的运行环境，无需先创建工作区或另装 Node.js。",
+          "打开网关时会先检查运行状态。暂时失去连接时，仍能看到上次确认的共享设置。"
+        ]
+      },
+      "en": {
+        "headline": "Fixed local model gateway startup during setup",
+        "summary": "If the gateway failed to open during setup, update LingerX and select “Start the local model gateway only” again.",
+        "highlights": [],
+        "fixes": [
+          "The gateway uses the runtime included with LingerX. You can start it without creating a workspace or installing Node.js separately.",
+          "The gateway checks its status before offering Start or Stop. If the connection drops, your last confirmed sharing settings stay visible."
+        ]
+      }
+    },
+    {
+      "version": "0.16.2",
+      "publishedAt": "2026-12-29",
+      "zh": {
+        "headline": "给撤销多留一点时间，让跳转跟着你的习惯走",
+        "summary": "把文档移入回收站后，即使有新通知进来，也能更从容地撤销。使用键盘、触屏或开启减少动态效果时，操作反馈也更一致。",
+        "highlights": [
+          {
+            "icon": "layout",
+            "module": "rooms",
+            "actionPath": "library",
+            "title": "撤销时不用抢时间",
+            "summary": "鼠标悬停或键盘焦点留在通知上时，倒计时会暂停。一批通知同时出现时，会优先保留带操作的通知。"
+          },
+          {
+            "icon": "message",
+            "module": "rooms",
+            "actionPath": "rooms",
+            "title": "跳转和展开更轻快",
+            "summary": "文档定位、任务跳转和聊天导航会考虑系统减少动态效果与省电设置。筛选技能时会展开匹配项，清空筛选后恢复原来的展开状态。"
+          },
+          {
+            "icon": "cpu",
+            "module": "models",
+            "actionPath": "settings/models",
+            "title": "下载时仍能随时取消",
+            "summary": "桌面网关刷新下载进度时，取消按钮会保留键盘焦点。进度条平滑更新，开启减少动态效果后直接显示最新进度。"
+          }
+        ],
+        "fixes": [
+          "删除、移动和恢复等操作进行中，暂时不能用的关闭按钮会明确变灰。",
+          "修复 Windows 上部分安装路径含特殊字符时命令行工具无法启动的问题。",
+          "减少空闲对话中的后台查询。"
+        ]
+      },
+      "en": {
+        "headline": "More time to undo and calmer navigation",
+        "summary": "Moving a document to Trash is easier to undo, even as new notifications arrive. Keyboard, touch and reduced-motion feedback is more consistent across the app.",
+        "highlights": [
+          {
+            "icon": "layout",
+            "module": "rooms",
+            "actionPath": "library",
+            "title": "Keep Undo within reach",
+            "summary": "Notification timers pause while you hover or keep keyboard focus inside. When notifications stack up, actions take priority over passive updates."
+          },
+          {
+            "icon": "message",
+            "module": "rooms",
+            "actionPath": "rooms",
+            "title": "Navigate with less motion",
+            "summary": "Document links, task jumps and chat navigation respect reduced motion and power saving. Filtering Skills shows matching items and clearing the filter restores your previous view."
+          },
+          {
+            "icon": "cpu",
+            "module": "models",
+            "actionPath": "settings/models",
+            "title": "Keep control of downloads",
+            "summary": "In the Desktop gateway, Cancel keeps keyboard focus as download progress updates. The bar moves smoothly or shows the latest value immediately with reduced motion."
+          }
+        ],
+        "fixes": [
+          "Unavailable close buttons are visibly disabled during operations such as deletion, moves and restores.",
+          "Fixed Windows command-line startup for installation paths containing certain special characters.",
+          "Reduced background checks in idle chats."
+        ]
+      }
+    },
+    {
+      "version": "0.16.1",
+      "publishedAt": "2026-12-28",
+      "zh": {
+        "headline": "Windows 11 运行权限关键修复、HTML 预览工作台、日常模式与模型路由整合、会议来电检测与 Android 升级",
+        "summary": "本次更新优先修复 Windows 11 沙箱封装剥离执行权限导致本地智能体运行时、命令行工具与桌面任务启动报「拒绝访问」的关键问题，并补齐 Windows .cmd/.bat 编辑器打开与多项系统安全加固。同时带来交互式 HTML 产物预览工作台、日常模式设置与「模型与路由」中心整合、命令与 Python 运行状态环、个人脉搏 v2、协作画布声明式工作流模板与分级对比、零录音跨平台会议来电自动检测与防抢焦点悬浮语音窗，以及 Android 锁屏隐私、通知直接回复审批、安全分享预填、OLED 纯黑主题与折叠屏适配，全端同步增强本地模型全链路中止、oMLX 稳定性与飞行模式隔离。",
+        "highlights": [
+          {
+            "icon": "shield",
+            "module": "computers",
+            "actionPath": "settings/computers",
+            "title": "Windows 11 运行权限关键修复、安全加固与跨平台会议来电检测",
+            "summary": "修复 Windows 11 沙箱封装阶段缺失执行权限与访问控制继承的问题，让本地智能体运行时、命令行工具与桌面任务在 Windows 11 上稳定启动而不再报「拒绝访问」，并补齐失败回滚与失闭校验；同步支持通过「在应用中打开」安全启动 Windows .cmd/.bat 编辑器包装脚本，加固助手导入硬链接与补丁路径校验、电脑操控应用黑名单串行落盘及全目标核验。桌面端新增仅读取麦克风占用与进程元数据的跨平台会议来电检测（绝不录音，遵循勿扰与排除列表），支持 5 秒自动记录倒计时与不抢占焦点的悬浮语音窗口保护。"
+          },
+          {
+            "icon": "sparkles",
+            "module": "rooms",
+            "actionPath": "rooms",
+            "title": "HTML 产物预览工作台、日常模式与模型路由整合及活动状态环",
+            "summary": "HTML 产物预览升级为交互式工作台，提供自适应、桌面、平板、手机视口预设、实时运行错误捕获与一键「让助手修复」，以及查看 / 批注双模式（单页支持最多 30 条定位批注并可合并追加至回复草稿），同时加固内容安全策略注入、下载完整性、探针隔离与批注边界裁剪。日常模式同步完成空间减负：整合「设置 › 工具」并推出统一「模型与路由」中心（模型、路由、统一网关），严格隔离日常模式实验功能，在日常模式开放「数据与迁移」入口，隐藏日常导航中的脉搏入口并精简年度回顾顶部横幅与复习卡；侧栏与聊天状态栏新增动态活动状态环，实时呈现命令与 Python 脚本运行状态。"
+          },
+          {
+            "icon": "cpu",
+            "module": "models",
+            "actionPath": "settings/models",
+            "title": "Android 隐私与原生交互升级、协作画布工作流、个人脉搏 v2 与本地模型全链路中止",
+            "summary": "Android 客户端新增锁屏通知隐私保护（解锁前隐藏发送人、房间与审批详情）、通知栏直接回复与带认证审批、快捷设置语音磁贴、动态应用快捷方式、预测性返回手势、输入法联动滚动、仅预填不自动发送的安全系统分享面板、OLED 纯黑深色主题、折叠屏分屏布局及通勤简报后台播放与锁屏控制。协作画布新增声明式工作流模板（.linger-workflow.yaml）、节点级人工审核与退回次数熔断保护及分级风险对比接口；个人脉搏升级 v2 异步合成引擎与定制策展排期。本地模型实现跨内置 Pi、网关代理、oMLX 与语音/识字工作进程的全链路中止传播，并优化 oMLX 假卡死误判、回合切换、异步加载超时与延迟引擎升级交接。"
+          }
+        ],
+        "fixes": [
+          "Windows 运行与安全：在 Windows 11 沙箱封装中完整保留执行权限与访问控制继承并加入失闭回滚保护，支持安全调用 .cmd/.bat 编辑器包装脚本；拦截助手导入中的 NTFS 多重硬链接、重解析点与备用数据流，禁止补丁路径越界及 Windows 保留设备名，串行化电脑操控应用黑名单写入以消除并发覆盖，并统一黑名单目标校验与 CLI 文件重试逻辑",
+          "本地模型与运行时：中止操作全链路穿透至 Pi 运行时、网关代理、oMLX 请求与语音/识字工作进程；区分 oMLX 总运行时间与执行空闲时长以避免长生成误判卡死，加固回合切换、异步加载超时、就绪探测与取消卸载屏障，消除延迟引擎升级交接、关闭串行化与前缀预热卸载竞态；按运行时隔离启动诊断屏障并对齐 Antigravity 探测重试与本地模型工具链更新",
+          "预览工作台与日常界面：加固 HTML 预览工作台的内容安全策略注入、下载完整性校验、探针隔离与批注防裁切；完善「数据与迁移」导入清单元数据缺失容错，保护运行时模型、标签、推理强度、表情回应、审批卡片、个人脉搏防重复提交、快捷键绑定与窄屏（390px）电脑操控接管提示，并加固应用授权、产物对比导出与个人 Wiki 版本回滚的空值及防连点保护",
+          "协作画布与会议工作区：修补协作画布交接竞态、审批防调包、跨账号越权与已撤销来源泄露，加固区域上下文浮层、移动端数量展示与侧栏对比操作停靠；隔离会议工作区模板提示词并强制校验允许变量、限制拆分范围、校验合并时间戳与恢复原文上限，跨服务统一锚定定时自动化 24 小时审批暂停上限，并保留个人脉搏的疲劳静默抑制状态",
+          "离线隔离、浏览器与更新：在 OpenAI 实时语音会话强制执行飞行模式离线拦截并清理定时器与连接泄漏，加固统一网关飞行模式缓存隔离与独立网关向完整桌面服务的升级交接；按公共后缀列表、RFC 6265bis 安全前缀与 Set-Cookie 解析加固隔离浏览器 Cookie 写入、失败回滚与生命周期锁；强化桌面更新通道顺序、回滚提示与 IPC 防并发锁",
+          "桌面生命周期与内存恢复：停止集成终端会话时立即关闭活跃事件流并限制并发对话流数量，为记忆存储新增崩溃安全的原子 JSON 恢复并修复听写与预览窗口生命周期，加固电脑操控人类接管隐私熔断与胶囊持久化，并提升本地标准实时语音提示词前缀稳定性与空闲预填充体验",
+          "命令行、MCP、渠道与性能：加固命令行 MCP 能力调用参数解析、预演与审批回执、--read-only 只读限制与离线技能预检失闭校验，收紧本机任务桥接自动放行权限；并行化连接应用工具搜索并缓存最新工具模式，提速 Webhook 密钥脱敏与房间运行状态查询，优化 VaultMirror 关闭与批量快照、自动同步关闭竞态及 Matrix、Mattermost 与钉钉渠道连接与重试限界",
+          "移动端与进化星图：对齐 Android 与移动端核心的房间深链解析和锁屏冷启动鉴权延迟，加固 Android 系统分享的预览附件上限与草稿溢出处理；进化星图新增 v0.16.0 版本演进里程碑与数据统计"
+        ]
+      },
+      "en": {
+        "headline": "Windows 11 Execution Fix, HTML Preview Workbench, Everyday Mode & Models Hub, OS Meeting Call Detection & Android Native UX Upgrades",
+        "summary": "This release leads with a critical Windows 11 fix that preserves execute permissions and access-control inheritance during sandbox sealing so local agent runtimes, CLI tools, and desktop tasks launch cleanly without Access is denied, alongside safe Windows .cmd/.bat editor launching and security hardening. It also delivers an interactive HTML Artifact Preview Workbench, refined Everyday Mode settings with a unified Models & Routing hub, an Agent Activity Loading Ring for shell and Python runs, Personal Pulse v2, declarative OpsCanvas workflow templates with risk-tiered diffs, privacy-first OS meeting call detection with a 5-second countdown and focus-safe voice window, flagship Android UX upgrades, end-to-end local model aborts, oMLX stability, and Air-Gap hardening.",
+        "highlights": [
+          {
+            "icon": "shield",
+            "module": "computers",
+            "actionPath": "settings/computers",
+            "title": "Critical Windows 11 execution fix, security hardening & OS meeting call auto-detection",
+            "summary": "Preserves Windows execute permissions and access-control inheritance during sandbox sealing so local agent runtimes, CLI tools, and desktop tasks launch cleanly on Windows 11 without Access is denied errors, backed by fail-closed checks and rollback protection. Adds safe Windows .cmd/.bat editor wrapper launching from Open in App, hardens Windows assistant imports and patch path validation, serializes Computer Use blocked-app saves, and enforces unified blocked-app target checks. Desktop also adds metadata-only OS meeting call detection across macOS, Windows, and Linux (never capturing audio, honoring Do Not Disturb and excluded apps) with a 5-second auto-capture countdown and non-focus-stealing floating voice window protection."
+          },
+          {
+            "icon": "sparkles",
+            "module": "rooms",
+            "actionPath": "rooms",
+            "title": "HTML Artifact Preview Workbench, Everyday Mode & Models Hub refinement & Activity Loading Ring",
+            "summary": "Upgrades HTML artifact previews into an interactive workbench featuring responsive viewport presets (Auto, Desktop, Tablet, Mobile), View and Annotate modes (up to 30 location-aware pins merged to your reply draft or clipboard), live runtime error capture with one-click Ask assistant to fix, and CSP, download-integrity, probe-isolation, and pin-clipping hardening. Refines Everyday Mode with consolidated Settings & Tools, a unified Models & Routing hub (Models, Routing, Unified Gateway), strict Everyday Labs isolation, Data & Migration access, and calmer navigation (hiding Pulse in Everyday nav while retiring global Wrapped banners and Review Cards), plus a dynamic Agent Activity Loading Ring for active shell and Python runs."
+          },
+          {
+            "icon": "cpu",
+            "module": "models",
+            "actionPath": "settings/models",
+            "title": "Android native UX & privacy, OpsCanvas workflow templates, Personal Pulse v2 & end-to-end local aborts",
+            "summary": "Android adds lock-screen notification privacy redaction, direct reply and authenticated notification approvals, a Quick Settings voice tile, adaptive app shortcuts, predictive back navigation, smooth IME nested scrolling, a preview-first Share Target sheet (never auto-sending), OLED true-black theme, foldable split layouts, and background Briefing playback with lock-screen controls. OpsCanvas gains declarative .linger-workflow.yaml workflow templates, node-level review and send-back loops with a circuit breaker, and risk-tiered workflow diffs, alongside the Personal Pulse v2 async synthesis engine and curation schedules. Local models propagate cancellation end-to-end across Pi, gateway proxies, oMLX, and multimodal workers while separating oMLX wall-clock duration from stall idle time and hardening turn rollovers, async load timeouts, and deferred engine upgrades."
+          }
+        ],
+        "fixes": [
+          "Windows Execution & Security: Preserved Windows execute rights and ACL inheritance with fail-closed rollback during sandbox sealing, enabled safe .cmd/.bat editor launching, blocked unsafe NTFS hardlinks, reparse points, alternate data streams, and reserved Windows device names, serialized Computer Use blocked-app saves against NTFS rename races, unified blocked-app target checks, and hardened Windows file-replace retries and wildcard checks",
+          "Local Models & Runtimes: Propagated inference aborts end-to-end across Pi, gateway proxies, oMLX, and speech/ONNX workers; separated oMLX wall-clock age from stall idle time to stop false stalls and hardened turn rollovers, async load timeouts, readiness checks, and cancel-unload fencing; serialized deferred engine upgrades, close transitions, and warmup unload races; and scoped startup diagnostics per runtime with aligned Antigravity probe retries",
+          "Workbench & Everyday UI: Hardened HTML workbench CSP injection, download integrity, probe isolation, and pin clipping; guarded Data & Migration null-manifest import previews, null runtime models, labels, reasoning efforts, and reactions, approval payloads, Personal Pulse double-submits, shortcut bindings, narrow 390px Computer Use takeover hints, and concurrent writes across grants, diff/export, and Personal Wiki version rollback",
+          "OpsCanvas & Meetings: Closed OpsCanvas handoff races, approval swaps, cross-account hops, and revoked-source leaks while hardening zone context popovers, mobile zone counts, and docked sidebar diff actions; isolated Meeting Workspace template prompts, enforced allowed variables, bounded transcript splits, validated merge timestamps, and capped resets; anchored the 24-hour approval pause ceiling; and preserved Personal Pulse fatigue mutes",
+          "Air-Gap & Desktop Updates: Enforced Air-Gap offline isolation in OpenAI Live voice sessions and closed timer and WebSocket leaks across voice workers; hardened Unified Gateway Air-Gap cache isolation and standalone-to-full Desktop daemon upgrades; hardened Browser Environment public-suffix checks, __Host-/__Secure- prefixes, Set-Cookie parsing, rollback, and lifecycle locking; and tightened Desktop update IPC locks, channel ordering, and rollback alerts",
+          "Desktop Lifecycle & Recovery: Closed active integrated-terminal SSE streams on stop and capped concurrent conversation streams; added crash-safe atomic JSON recovery for Memory storage alongside dictation and preview lifecycle fixes; hardened Computer Use takeover privacy fuses and capsule persistence; and stabilized cascaded local Standard Live voice prompt prefixes with idle voice prefill",
+          "CLI & Backend Reliability: Hardened MCP capability argument parsing, dry-run and approval receipts, --read-only enforcement, and fail-closed skills preflight; enforced fail-closed auto-allow checks on local run bridges; parallelized connected-app tool search with schema caching; sped up webhook redaction and visible room run-status queries; improved VaultMirror shutdown and batched snapshots; and hardened auto-sync disable races plus Matrix, Mattermost, and DingTalk retries",
+          "Mobile & Evolution Atlas: Aligned lingerx://rooms deep-link parsing and locked cold-start auth deferral across Android and mobile core, enforced attachment caps and draft overflow safeguards in Android Share Target, and added v0.16.0 Evolution Atlas milestones and telemetry"
+        ]
+      }
+    },
+    {
       "version": "0.16.0",
       "publishedAt": "2026-12-27",
       "zh": {

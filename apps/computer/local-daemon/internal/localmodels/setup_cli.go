@@ -18,6 +18,8 @@ import (
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/privatefs"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/redact"
+	"github.com/simplexai-labs/linger/secguard-go/airgap"
+	"github.com/simplexai-labs/linger/secguard-go/networkactivity"
 )
 
 // urlQueryCredential matches a URL whose query may carry a signed download
@@ -580,12 +582,7 @@ func setupFailure(stderr []byte, fallback string) *SetupCLIError {
 
 func redactSetupText(text string) string {
 	text = urlQueryCredential.ReplaceAllString(text, "$1?[REDACTED]")
-	text = strings.Map(func(r rune) rune {
-		if r == 0x7f || (r < 0x20 && r != '\t' && r != '\n' && r != '\r') {
-			return -1
-		}
-		return r
-	}, text)
+	text = stripANSIEscapesAndControls(text)
 	return redact.Text(text)
 }
 
@@ -845,6 +842,10 @@ func loadAndFinish(ctx context.Context, session *Library, modelID string, opts P
 }
 
 func downloadAndFinish(ctx context.Context, session *Library, modelID string, opts PrepareOptions, w io.Writer) error {
+	if airgap.Enabled() {
+		airgap.RecordBlocked(&networkactivity.Device, networkactivity.Scope{}, networkactivity.SourceModel, "model_download", modelID)
+		return writePrepareError(w, "NETWORK_UNAVAILABLE", "Air-Gapped Mode is active: model downloads are blocked.", nil)
+	}
 	result, err := streamLibraryAction(ctx, session, Action{Name: ActionDownload, Model: modelID}, w)
 	if err != nil {
 		return err

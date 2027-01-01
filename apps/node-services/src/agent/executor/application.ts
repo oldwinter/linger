@@ -1004,6 +1004,7 @@ export const createAgentManagerApplication = (
           }
           return isLocalRuntimeExecutionReady(runtime, options.runnerGateway);
         }, readyScopeKeys);
+        agentMemoryServices?.notifyRuntimeReady(computerId, readyRuntimeTypes);
       },
     );
   runWakes?.start();

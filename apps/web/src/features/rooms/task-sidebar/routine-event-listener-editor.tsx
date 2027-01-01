@@ -5,7 +5,6 @@ import {
   Delete02Icon,
   InformationCircleIcon,
 } from "@hugeicons/core-free-icons";
-import { useQuery } from "@tanstack/react-query";
 import { useState } from "react";
 
 import { Button } from "@/components/ui/button";
@@ -13,8 +12,6 @@ import { Icon } from "@/components/ui/icon";
 import { Select, SelectItem } from "@/components/ui/select";
 import { StatusPill } from "@/components/ui/status-pill";
 import { useAirgap } from "@/features/airgap/airgap-context";
-import { teamHubData } from "@/features/teamhub/teamhub-api";
-import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 import type {
   TeamHubExternalConnection,
   TeamHubRoutineEventRule,
@@ -43,20 +40,15 @@ import {
   transitionEventRule,
 } from "./routine-event-rules";
 import { routineP2Messages as pm } from "./routine-p2.messages";
+import type { WebhookOption } from "./routine-preflight";
 import { routinesMessages as m } from "./routines.messages";
 
 const ANY_WEBHOOK_OPTION = "__any_webhook__";
 const KEPT_WEBHOOK_OPTION = "__kept_webhook__";
 const WEBHOOK_INDEX_PREFIX = "wh_idx:";
 
-interface WebhookOption {
-  readonly id: string;
-  readonly safeName: string | null;
-  readonly adapter: string;
-}
-
 export interface RoutineEventListenerEditorProps {
-  readonly client: TeamHubClient;
+  readonly connections: readonly TeamHubExternalConnection[];
   readonly disabled: boolean;
   readonly initialRedactedLocked?: boolean;
   readonly isEditing: boolean;
@@ -64,7 +56,7 @@ export interface RoutineEventListenerEditorProps {
   readonly provisioning?: readonly TeamHubRoutineWebhookProvisioningSummary[];
   readonly rules: readonly TeamHubRoutineEventRule[];
   readonly rulesChanged?: boolean;
-  readonly tenantId?: string;
+  readonly webhooks: readonly WebhookOption[];
 }
 
 function countRuleFilters(rule: TeamHubRoutineEventRule): number {
@@ -97,7 +89,7 @@ function provisioningStatusLabel(
 }
 
 export function RoutineEventListenerEditor({
-  client,
+  connections,
   disabled,
   initialRedactedLocked = false,
   isEditing,
@@ -105,7 +97,7 @@ export function RoutineEventListenerEditor({
   provisioning,
   rules,
   rulesChanged = true,
-  tenantId,
+  webhooks,
 }: RoutineEventListenerEditorProps) {
   const t = useT();
   const airgap = useAirgap();
@@ -122,64 +114,6 @@ export function RoutineEventListenerEditor({
   const [listTextOverrides, setListTextOverrides] = useState<
     Readonly<Record<string, string>>
   >({});
-
-  const hasWebhookRule = rules.some((rule) => rule.source === "webhook");
-
-  const connectionsQuery = useQuery({
-    enabled:
-      !redactedLocked && typeof client.listExternalConnections === "function",
-    queryFn: async () => {
-      try {
-        const res = await client.listExternalConnections();
-        return Array.isArray(res?.connections) ? res.connections : [];
-      } catch {
-        return [] as TeamHubExternalConnection[];
-      }
-    },
-    queryKey: ["teamhub", "external-connections", "routine-trigger-options"],
-    retry: false,
-    staleTime: 30_000,
-  });
-
-  const webhooksQuery = useQuery({
-    enabled:
-      !redactedLocked &&
-      Boolean(tenantId) &&
-      hasWebhookRule &&
-      typeof client.api?.GET === "function",
-    queryFn: async () => {
-      try {
-        const res = await teamHubData(
-          client.api.GET("/v0/tenants/{tenantId}/webhooks", {
-            params: {
-              path: { tenantId: tenantId! },
-              query: { limit: 100 },
-            },
-          }),
-        );
-        return (Array.isArray(res?.items) ? res.items : []).map(
-          (item): WebhookOption => ({
-            id: item.id,
-            safeName: sanitizeWebhookDisplayName(item.name),
-            adapter: item.adapter,
-          }),
-        );
-      } catch {
-        return [] as WebhookOption[];
-      }
-    },
-    queryKey: [
-      "teamhub",
-      tenantId ?? "",
-      "webhooks",
-      "routine-trigger-options",
-    ],
-    retry: false,
-    staleTime: 30_000,
-  });
-
-  const connections = connectionsQuery.data ?? [];
-  const webhooks = webhooksQuery.data ?? [];
 
   if (redactedLocked) {
     return (

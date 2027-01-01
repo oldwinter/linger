@@ -142,6 +142,7 @@ type ComputerAgentModelStatus struct {
 	RuntimeType             string
 	Model                   string
 	ReasoningEffort         string
+	ConfigurationRevision   int64
 	FollowsAnotherMeRuntime bool
 	Busy                    bool
 	PendingSwitch           *PendingRuntimeTarget
@@ -238,6 +239,7 @@ func (s *Service) ListComputerAgentModelStatuses(ctx context.Context, tenantID, 
 			RuntimeType:             row.LocalRuntimeType,
 			Model:                   row.RuntimeModel,
 			ReasoningEffort:         row.RuntimeReasoningEffort.String,
+			ConfigurationRevision:   row.ConfigurationRevision,
 			FollowsAnotherMeRuntime: row.FollowsAnotherMeRuntime,
 			Busy:                    row.Busy,
 		}
@@ -275,7 +277,8 @@ func (s *Service) BusyComputerAgentsInScope(
 	}
 	var busy []BusyComputerAgent
 	for _, placement := range placements {
-		if placement.TenantID != tenantID || placement.CreatedByActorID != ownerActorID {
+		if placement.TenantID != tenantID ||
+			EffectiveRegistrationOwner(placement.UserArtifactOwnerActorID, placement.RepresentedHumanActorID, placement.CreatedByActorID) != ownerActorID {
 			continue
 		}
 		if !matchesModelSourceSwitchScope(onlyRuntimeType, placement.LocalRuntimeType, placement.RuntimeModel) {
@@ -313,7 +316,8 @@ func (s *Service) BusyComputerModelAgents(ctx context.Context, tenantID, ownerAc
 	}
 	var busy []BusyComputerAgent
 	for _, placement := range placements {
-		if placement.TenantID != tenantID || placement.CreatedByActorID != ownerActorID {
+		if placement.TenantID != tenantID ||
+			EffectiveRegistrationOwner(placement.UserArtifactOwnerActorID, placement.RepresentedHumanActorID, placement.CreatedByActorID) != ownerActorID {
 			continue
 		}
 		if !matchesLocalModelTarget(placement.LocalRuntimeType, placement.RuntimeModel, targetPiModel, includeLegacySentinel) {
@@ -355,7 +359,8 @@ func (s *Service) TerminateComputerModelWork(ctx context.Context, tenantID, owne
 	sortPlacementsForUpdateLocks(placements)
 	var terminated []agentruntimestate.TerminatedLocalRun
 	for _, placement := range placements {
-		if placement.TenantID != tenantID || placement.CreatedByActorID != ownerActorID {
+		if placement.TenantID != tenantID ||
+			EffectiveRegistrationOwner(placement.UserArtifactOwnerActorID, placement.RepresentedHumanActorID, placement.CreatedByActorID) != ownerActorID {
 			continue
 		}
 		if !matchesLocalModelTarget(placement.LocalRuntimeType, placement.RuntimeModel, targetPiModel, includeLegacySentinel) {
@@ -389,6 +394,10 @@ func (s *Service) TerminateComputerModelWork(ctx context.Context, tenantID, owne
 	return terminated, nil
 }
 
+// maxRuntimeModelSelectorLen matches agent_registrations.runtime_model and
+// pending_runtime_model CHECK (length(...) <= 120).
+const maxRuntimeModelSelectorLen = 120
+
 // SwitchComputerRuntime applies a model-source switch to the targeted Agents on
 // the Computer in one transaction: each keeps its Computer and workspace grant,
 // and a new Runtime type starts a new Runtime Assignment. Busy Agents follow
@@ -396,7 +405,7 @@ func (s *Service) TerminateComputerModelWork(ctx context.Context, tenantID, owne
 // active work drains; skip leaves busy Agents untouched; terminate ends active
 // Runs and switches immediately; legacy reject reports busy Agents for 409.
 func (s *Service) SwitchComputerRuntime(ctx context.Context, input ComputerRuntimeSwitch) (ComputerRuntimeSwitchResult, error) {
-	if input.TenantID == "" || input.OwnerActorID == "" || input.ComputerID == "" || input.RuntimeType == "" || input.Model == "" {
+	if input.TenantID == "" || input.OwnerActorID == "" || input.ComputerID == "" || input.RuntimeType == "" || input.Model == "" || len(input.Model) > maxRuntimeModelSelectorLen {
 		return ComputerRuntimeSwitchResult{}, errors.New("invalid Computer Runtime switch")
 	}
 	policy := input.effectiveBusyPolicy()
@@ -431,7 +440,8 @@ func (s *Service) SwitchComputerRuntime(ctx context.Context, input ComputerRunti
 		noticeScope = "agent"
 	}
 	for _, placement := range placements {
-		if placement.TenantID != input.TenantID || placement.CreatedByActorID != input.OwnerActorID {
+		if placement.TenantID != input.TenantID ||
+			EffectiveRegistrationOwner(placement.UserArtifactOwnerActorID, placement.RepresentedHumanActorID, placement.CreatedByActorID) != input.OwnerActorID {
 			continue
 		}
 		if !matchesModelSourceSwitchScope(input.OnlyRuntimeType, placement.LocalRuntimeType, placement.RuntimeModel) {
@@ -716,7 +726,8 @@ func (s *Service) ApplyPendingRuntimeSwitchIfIdle(ctx context.Context, tenantID,
 		if changed != 1 {
 			return ErrAgentConfigurationConflict
 		}
-		if sponsorActor, err := queries.GetActor(ctx, store.GetActorParams{ID: row.CreatedByActorID, TenantID: tenantID}); err == nil {
+		effectiveOwnerID := EffectiveRegistrationOwner(row.UserArtifactOwnerActorID, row.RepresentedHumanActorID, row.CreatedByActorID)
+		if sponsorActor, err := queries.GetActor(ctx, store.GetActorParams{ID: effectiveOwnerID, TenantID: tenantID}); err == nil {
 			diag := lookupComputerDiagnosticsTx(ctx, queries, row.ComputerID.String)
 			if err := postRuntimeSwitchedNoticeTx(ctx, queries, runtimeSwitchedNoticeParams{
 				TenantID:     tenantID,
@@ -768,11 +779,12 @@ func (s *Service) ApplyPendingRuntimeSwitchIfIdle(ctx context.Context, tenantID,
 	}
 
 	if row.AgentType == "anotherme" {
+		effectiveOwnerID := EffectiveRegistrationOwner(row.UserArtifactOwnerActorID, row.RepresentedHumanActorID, row.CreatedByActorID)
 		syncedFollowers, err := syncAnotherMeDeferredFollowersTx(
 			ctx,
 			queries,
 			tenantID,
-			row.CreatedByActorID,
+			effectiveOwnerID,
 			row.ComputerID.String,
 			row.WorkspaceGrantID.String,
 			targetRuntime,
@@ -837,7 +849,7 @@ func syncAnotherMeDeferredFollowersTx(
 			return nil, err
 		}
 		if follower.Status != "active" || follower.AgentType != "general" ||
-			follower.CreatedByActorID != sponsorActorID || !follower.FollowsAnotherMeRuntime ||
+			EffectiveRegistrationOwner(follower.UserArtifactOwnerActorID, follower.RepresentedHumanActorID, follower.CreatedByActorID) != sponsorActorID || !follower.FollowsAnotherMeRuntime ||
 			follower.ComputerID.String != computerID || follower.WorkspaceGrantID.String != workspaceGrantID {
 			continue
 		}

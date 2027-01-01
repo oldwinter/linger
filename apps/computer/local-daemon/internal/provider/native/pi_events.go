@@ -53,11 +53,8 @@ type piAssistantUpdate struct {
 }
 
 type piWireDiagnostic struct {
-	Type  string `json:"type"`
-	Error *struct {
-		Code json.RawMessage `json:"code"`
-		Type string          `json:"type"`
-	} `json:"error"`
+	Type    string                     `json:"type"`
+	Error   json.RawMessage            `json:"error"`
 	Details map[string]json.RawMessage `json:"details"`
 }
 
@@ -113,6 +110,25 @@ func piDiagnosticIsRecoveredFallback(entry piWireDiagnostic) bool {
 	return ok && json.Unmarshal(raw, &fallback) == nil && strings.TrimSpace(fallback) != ""
 }
 
+// collectAllDiagnosticHTTPStatuses scans EVERY non-recovered diagnostic entry
+// (not only the last one) and collects EVERY explicit HTTP error status
+// (400..599) across all status keys (matched case-insensitively) on
+// entry.Details and entry.Error.
+func collectAllDiagnosticHTTPStatuses(entries []piWireDiagnostic) []int {
+	var statuses []int
+	for _, entry := range entries {
+		if piDiagnosticIsRecoveredFallback(entry) {
+			continue
+		}
+		statuses = append(statuses, collectAllStructuredHTTPStatusesFromFields(entry.Details, false)...)
+		statuses = append(statuses, collectNestedErrorFieldStatuses(entry.Details)...)
+		if errPayload, ok := parseAPIErrorPayload(entry.Error); ok {
+			statuses = append(statuses, apiErrorPayloadAllHTTPStatuses(errPayload)...)
+		}
+	}
+	return statuses
+}
+
 // piStructuredErrorFromDiagnostics extracts only structured HTTP error status
 // and error codes from Pi's assistant message diagnostics. It skips recovered
 // transport fallbacks and non-error diagnostics, and keeps the last coherent
@@ -126,18 +142,16 @@ func piStructuredErrorFromDiagnostics(entries []piWireDiagnostic) (StructuredAPI
 		}
 		var candidate StructuredAPIError
 		candidate.StatusCode = structuredHTTPErrorStatus(entry.Details)
-		if candidate.StatusCode == nil && entry.Error != nil {
-			if n, ok := integralNumber(entry.Error.Code); ok && isHTTPErrorStatus(n) {
-				candidate.StatusCode = intPointer(int(n))
+		if errPayload, ok := parseAPIErrorPayload(entry.Error); ok {
+			if candidate.StatusCode == nil {
+				candidate.StatusCode = apiErrorPayloadHTTPStatus(errPayload)
 			}
-		}
-		if entry.Error != nil {
-			candidate.Code = structuredDiagnosticCode(entry.Error.Code)
-			candidate.Type = strings.TrimSpace(entry.Error.Type)
+			candidate.Code = structuredDiagnosticCode(errPayload.Code)
+			candidate.Type = strings.TrimSpace(errPayload.Type)
 		}
 		if candidate.Code == "" {
 			for _, key := range piDiagnosticCodeKeys {
-				raw, ok := entry.Details[key]
+				raw, ok := lookupJSONFieldCI(entry.Details, key)
 				if !ok {
 					continue
 				}
@@ -162,26 +176,25 @@ func piStructuredErrorFromDiagnostics(entries []piWireDiagnostic) (StructuredAPI
 // entries for any structured context-overflow token or HTTP 413 status,
 // matching pi-mcp.mjs collectDiagnosticsStructuredFields parity.
 func piDiagnosticsIndicateContextOverflow(entries []piWireDiagnostic) bool {
+	for _, st := range collectAllDiagnosticHTTPStatuses(entries) {
+		if st == 413 {
+			return true
+		}
+	}
 	for _, entry := range entries {
 		if piDiagnosticIsRecoveredFallback(entry) {
 			continue
 		}
-		if structuredFieldsHasHTTPStatus(entry.Details, 413) {
-			return true
-		}
-		if entry.Error != nil {
-			if n, ok := integralNumber(entry.Error.Code); ok && n == 413 {
-				return true
-			}
+		if errPayload, ok := parseAPIErrorPayload(entry.Error); ok {
 			if code, _ := ClassifyStructuredAPIError(StructuredAPIError{
-				Code: structuredDiagnosticCode(entry.Error.Code),
-				Type: strings.TrimSpace(entry.Error.Type),
+				Code: structuredDiagnosticCode(errPayload.Code),
+				Type: strings.TrimSpace(errPayload.Type),
 			}); code == "context_too_long" {
 				return true
 			}
 		}
 		for _, key := range piDiagnosticCodeKeys {
-			raw, ok := entry.Details[key]
+			raw, ok := lookupJSONFieldCI(entry.Details, key)
 			if !ok {
 				continue
 			}
@@ -225,6 +238,8 @@ func (t *piTurn) apply(event piEventFrame, observed time.Time) {
 			t.assistantStopReason = ""
 			t.lengthTruncated = false
 			t.truncatedReason = ""
+			t.invalidToolCall = false
+			t.rawToolCallLeak = false
 			t.aborted = false
 			t.compactionAbortRequested = false
 		}
@@ -362,24 +377,7 @@ func (t *piTurn) apply(event piEventFrame, observed time.Time) {
 		t.prefillActive = false
 		t.mu.Unlock()
 		t.abandonCompositions("canceled")
-		diagnostic, ok := piStructuredErrorFromDiagnostics(event.Diagnostics)
-		if !ok {
-			diagnostic, _ = decodeAPIErrorData(event.Error)
-			if diagnostic.Code == "" {
-				diagnostic.Code = structuredDiagnosticCode(event.Error)
-			}
-		}
-		if diagnostic.Code == "" && diagnostic.StatusCode == nil {
-			// Pi 1.5 carries structured provider errors inside errorMessage.
-			if nested, ok := decodeAPIErrorData(json.RawMessage(event.ErrorMessage)); ok {
-				diagnostic = nested
-			} else if nested, ok := ParseStructuredAPIError(event.ErrorMessage); ok {
-				diagnostic = nested
-			}
-		}
-		if diagnostic.StatusCode == nil {
-			diagnostic.StatusCode = event.StatusCode
-		}
+		diagnostic := resolveAutoRetryDiagnostic(event)
 		t.emit(Event{Kind: EventRetry, Diagnostics: retryDiagnostics(diagnostic), ObservedAt: observed})
 	case "auto_retry_end":
 		outcome := "succeeded"
@@ -407,15 +405,26 @@ func (t *piTurn) apply(event piEventFrame, observed time.Time) {
 		case event.ErrorMessage != "" || result == "" || result == "null":
 			outcome = "failed"
 		}
-		t.emit(Event{Kind: EventCompaction, Status: outcome, ObservedAt: observed})
+		var parsed struct {
+			TokensBefore *int64 `json:"tokensBefore"`
+			TokensAfter  *int64 `json:"tokensAfter"`
+			PostTokens   *int64 `json:"postTokens"`
+			Details      struct {
+				FallbackModel string `json:"fallbackModel"`
+			} `json:"details"`
+			FallbackModel string `json:"fallbackModel"`
+		}
+		fallbackModel := ""
 		if !event.Aborted && result != "" && result != "null" {
-			var parsed struct {
-				TokensBefore *int64 `json:"tokensBefore"`
-				TokensAfter  *int64 `json:"tokensAfter"`
-				PostTokens   *int64 `json:"postTokens"`
-			}
 			_ = json.Unmarshal([]byte(result), &parsed)
+			fallbackModel = strings.TrimSpace(parsed.Details.FallbackModel)
+			if fallbackModel == "" {
+				fallbackModel = strings.TrimSpace(parsed.FallbackModel)
+			}
 			t.mu.Lock()
+			if fallbackModel != "" {
+				t.compactionFallbackModel = fallbackModel
+			}
 			t.compactions++
 			switch {
 			case parsed.TokensBefore != nil && *parsed.TokensBefore > 0:
@@ -434,7 +443,9 @@ func (t *piTurn) apply(event piEventFrame, observed time.Time) {
 				t.compactionPostTokens = &post
 			}
 			t.mu.Unlock()
-		} else if !event.Aborted && (result == "" || result == "null") && event.Reason == "overflow" && !event.WillRetry {
+		}
+		t.emit(Event{Kind: EventCompaction, Status: outcome, ObservedAt: observed, CompactionFallbackModel: fallbackModel})
+		if !event.Aborted && (result == "" || result == "null") && event.Reason == "overflow" && !event.WillRetry {
 			// Pi emits message_end before _checkCompaction emits compaction_end,
 			// so an unretried overflow failure upgrades a preceding turn error (or a
 			// turn with no assistant reply) while leaving completed replies and
@@ -467,6 +478,124 @@ func (t *piTurn) apply(event piEventFrame, observed time.Time) {
 	}
 }
 
+// resolveAutoRetryDiagnostic gathers ALL structured error/status sources on an
+// auto_retry_start frame (event.statusCode, event.error, event.errorMessage,
+// and event.diagnostics) upfront without short-circuiting, then resolves HTTP
+// status precedence and metal_oom consistency once before classification.
+func resolveAutoRetryDiagnostic(event piEventFrame) StructuredAPIError {
+	diagErr, hasDiag := piStructuredErrorFromDiagnostics(event.Diagnostics)
+
+	errObj, hasErrObj := decodeAPIErrorData(event.Error)
+	if !hasErrObj {
+		var rawErrStr string
+		if len(event.Error) > 0 && json.Unmarshal(event.Error, &rawErrStr) == nil && strings.TrimSpace(rawErrStr) != "" {
+			if parsed, ok := ParseStructuredAPIError(rawErrStr); ok {
+				errObj = parsed
+				hasErrObj = true
+			}
+		}
+	}
+	if errObj.Code == "" {
+		if code := structuredDiagnosticCode(event.Error); code != "" {
+			errObj.Code = code
+			hasErrObj = true
+		}
+	}
+
+	var (
+		msgErr    StructuredAPIError
+		hasMsgErr bool
+	)
+	if strings.TrimSpace(event.ErrorMessage) != "" {
+		if nested, ok := decodeAPIErrorData(json.RawMessage(event.ErrorMessage)); ok {
+			msgErr = nested
+			hasMsgErr = true
+		} else if nested, ok := ParseStructuredAPIError(event.ErrorMessage); ok {
+			msgErr = nested
+			hasMsgErr = true
+		}
+	}
+
+	validStatus := func(p *int) *int {
+		if p != nil && isHTTPErrorStatus(int64(*p)) {
+			return intPointer(*p)
+		}
+		return nil
+	}
+	eventStatus := validStatus(event.StatusCode)
+	errStatus := validStatus(errObj.StatusCode)
+	msgStatus := validStatus(msgErr.StatusCode)
+	diagStatus := validStatus(diagErr.StatusCode)
+
+	// Start from highest-precedence error identity (diagnostics -> error -> errorMessage)
+	// while still inspecting every source for status evidence.
+	var merged StructuredAPIError
+	switch {
+	case hasDiag:
+		merged = diagErr
+	case hasErrObj:
+		merged = errObj
+	case hasMsgErr:
+		merged = msgErr
+	}
+	if merged.Code == "" {
+		if errObj.Code != "" {
+			merged.Code = errObj.Code
+		} else if msgErr.Code != "" {
+			merged.Code = msgErr.Code
+		}
+	}
+	if merged.Type == "" {
+		if errObj.Type != "" {
+			merged.Type = errObj.Type
+		} else if msgErr.Type != "" {
+			merged.Type = msgErr.Type
+		}
+	}
+
+	// Collect ALL explicit HTTP error statuses across EVERY source (event.statusCode,
+	// all keys of event.error, all prefix/outer/nested keys of event.errorMessage,
+	// and all status keys of ALL unrecovered diagnostic entries) before applying
+	// ONE unified precedence rule (413 -> non-503 veto -> consistent 503).
+	var allStatuses []int
+	if eventStatus != nil {
+		allStatuses = append(allStatuses, *eventStatus)
+	}
+	if errStatuses := extractAllAPIErrorDataStatuses(event.Error); len(errStatuses) > 0 {
+		allStatuses = append(allStatuses, errStatuses...)
+	} else if len(event.Error) > 0 {
+		var rawErrStr string
+		if json.Unmarshal(event.Error, &rawErrStr) == nil && strings.TrimSpace(rawErrStr) != "" {
+			allStatuses = append(allStatuses, extractAllStructuredHTTPStatuses(rawErrStr)...)
+		} else if errStatus != nil {
+			allStatuses = append(allStatuses, *errStatus)
+		}
+	}
+	allStatuses = append(allStatuses, extractAllStructuredHTTPStatuses(event.ErrorMessage)...)
+	allStatuses = append(allStatuses, collectAllDiagnosticHTTPStatuses(event.Diagnostics)...)
+
+	if resolved, decided := resolveContradictoryOr413HTTPStatus(allStatuses); decided {
+		merged.StatusCode = resolved
+		if *resolved == 503 && allowlistedOMLXMetalOOMCode(merged.Code, merged.Type) == "" {
+			for _, src := range []StructuredAPIError{diagErr, errObj, msgErr} {
+				if oomCode := allowlistedOMLXMetalOOMCode(src.Code, src.Type); oomCode != "" {
+					merged.Code = oomCode
+					break
+				}
+			}
+		}
+	} else {
+		// Consistent non-503/non-413 status resolution preserving diagnostics -> error -> errorMessage -> event.statusCode.
+		for _, st := range []*int{diagStatus, errStatus, msgStatus, eventStatus} {
+			if st != nil {
+				merged.StatusCode = intPointer(*st)
+				break
+			}
+		}
+	}
+	return merged
+}
+
 func (t *piTurn) noteFailure(message string) {
 	if message == "" {
 		message = "Pi reported an error"
@@ -484,6 +613,7 @@ func (t *piTurn) noteFailure(message string) {
 	t.lengthTruncated = false
 	t.truncatedReason = ""
 	t.invalidToolCall = false
+	t.rawToolCallLeak = false
 	t.failureCode = failureCode
 	t.diagnostics = diagnostics
 	t.mu.Unlock()
@@ -576,13 +706,28 @@ func (t *piTurn) applyMessageEnd(message piWireMessage, observed time.Time) {
 	var errorDiagnostics RuntimeFailureDiagnostics
 	invalidToolCall := false
 	if message.StopReason == "error" {
-		if apiErr, ok := ParseStructuredAPIError(message.ErrorMessage); ok {
+		apiErr, hasAPIErr := ParseStructuredAPIError(message.ErrorMessage)
+		diagErr, hasDiagErr := piStructuredErrorFromDiagnostics(message.Diagnostics)
+		allStatuses := append(
+			extractAllStructuredHTTPStatuses(message.ErrorMessage),
+			collectAllDiagnosticHTTPStatuses(message.Diagnostics)...,
+		)
+		unifiedStatus, unifiedDecided := resolveContradictoryOr413HTTPStatus(allStatuses)
+		if unifiedDecided {
+			if hasAPIErr {
+				apiErr.StatusCode = intPointer(*unifiedStatus)
+			}
+			if hasDiagErr {
+				diagErr.StatusCode = intPointer(*unifiedStatus)
+			}
+		}
+		if hasAPIErr {
 			errorFailureCode, errorDiagnostics = ClassifyStructuredAPIError(apiErr)
 			if piIsInvalidToolCallToken(apiErr.Code) || piIsInvalidToolCallToken(apiErr.Type) {
 				invalidToolCall = true
 			}
 		}
-		if diagErr, ok := piStructuredErrorFromDiagnostics(message.Diagnostics); ok {
+		if hasDiagErr {
 			if piIsInvalidToolCallToken(diagErr.Code) || piIsInvalidToolCallToken(diagErr.Type) {
 				invalidToolCall = true
 			}
@@ -591,12 +736,26 @@ func (t *piTurn) applyMessageEnd(message piWireMessage, observed time.Time) {
 				if errorDiagnostics.StatusCode == nil && diagDiag.StatusCode != nil {
 					errorDiagnostics.StatusCode = intPointer(*diagDiag.StatusCode)
 				}
+				if unifiedDecided && *unifiedStatus == 413 {
+					errorFailureCode = "context_too_long"
+					errorDiagnostics = RuntimeFailureDiagnostics{Code: "contextWindowExceeded", StatusCode: intPointer(413)}
+				} else if errorFailureCode == "model_service_error" &&
+					errorDiagnostics.StatusCode != nil && *errorDiagnostics.StatusCode == 503 &&
+					canonicalAllowlistedOMLXMetalOOMCode(errorDiagnostics.Code) == "" &&
+					(!unifiedDecided || *unifiedStatus == 503) {
+					if oomCode := allowlistedOMLXMetalOOMCode(diagErr.Code, diagErr.Type); oomCode != "" {
+						errorDiagnostics.Code = oomCode
+					}
+				}
 			} else {
-				if diagErr.StatusCode == nil && errorDiagnostics.StatusCode != nil {
+				if errorDiagnostics.StatusCode != nil && diagErr.StatusCode == nil {
 					diagErr.StatusCode = intPointer(*errorDiagnostics.StatusCode)
 				}
 				errorFailureCode, errorDiagnostics = ClassifyStructuredAPIError(diagErr)
 			}
+		} else if unifiedDecided && *unifiedStatus == 413 && errorFailureCode == "" {
+			errorFailureCode = "context_too_long"
+			errorDiagnostics = RuntimeFailureDiagnostics{Code: "contextWindowExceeded", StatusCode: intPointer(413)}
 		}
 		if !invalidToolCall && piMessageIndicatesInvalidToolCall(message.ErrorMessage) {
 			invalidToolCall = true
@@ -611,6 +770,7 @@ func (t *piTurn) applyMessageEnd(message piWireMessage, observed time.Time) {
 		fallbackModel = t.proc.modelID()
 		endpoints = t.proc.providerEndpoints
 	}
+	pinnedModel := t.pinnedModel()
 	t.mu.Lock()
 	requestMaxTokens := t.requestMaxTokens
 	t.requestMaxTokens = 0
@@ -646,6 +806,7 @@ func (t *piTurn) applyMessageEnd(message piWireMessage, observed time.Time) {
 		t.lengthTruncated = false
 		t.truncatedReason = ""
 		t.invalidToolCall = false
+		t.rawToolCallLeak = false
 		t.aborted = message.StopReason == "aborted"
 		switch {
 		case message.StopReason == "error":
@@ -661,6 +822,15 @@ func (t *piTurn) applyMessageEnd(message piWireMessage, observed time.Time) {
 			if t.failure == "" {
 				t.failure = "Pi assistant message stopped: " + message.StopReason
 			}
+		case message.StopReason == "stop" &&
+			!t.oneShot &&
+			!hadOpenCompositions &&
+			!piMessageHasToolCall(message.Content) &&
+			piIsLocalRawToolCallModel(t.localEngine, pinnedModel, message.Provider, message.Model) &&
+			piHasUnrecoveredRawToolCall(rawText):
+			t.rawToolCallLeak = true
+			t.failure = piRawToolCallFailureText
+			t.diagnostics.Code = "invalid_tool_call"
 		case message.StopReason == "length" && !t.prefillOnly:
 			t.lengthTruncated = true
 			isOverflow := piLengthIndicatesContextOverflow(message, t.contextWindow, t.maxTokens, requestMaxTokens)

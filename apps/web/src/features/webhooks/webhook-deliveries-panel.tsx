@@ -16,6 +16,8 @@ import { formatUpdatedAt } from "@/lib/date-format";
 import {
   deliveryErrorHint,
   deliveryStatusPresentation,
+  formatWebhookError,
+  normalizeWebhookDeliveries,
   webhookDeliveriesQueryOptions,
   type WebhookDelivery,
 } from "./webhook-queries";
@@ -39,9 +41,7 @@ export function WebhookDeliveriesPanel({
   const deliveriesQuery = useQuery(
     webhookDeliveriesQueryOptions(api, tenantId, hookId),
   );
-  const items = Array.isArray(deliveriesQuery.data?.items)
-    ? deliveriesQuery.data.items
-    : [];
+  const items = normalizeWebhookDeliveries(deliveriesQuery.data?.items);
 
   return (
     <div
@@ -86,9 +86,7 @@ export function WebhookDeliveriesPanel({
           role="alert"
         >
           <span className="min-w-0 flex-1 break-words">
-            {deliveriesQuery.error instanceof Error
-              ? deliveriesQuery.error.message
-              : t(m.deliveriesError)}
+            {formatWebhookError(deliveriesQuery.error, t, t(m.deliveriesError))}
           </span>
           <Button
             onClick={() => void deliveriesQuery.refetch()}
@@ -123,6 +121,16 @@ export function WebhookDeliveriesPanel({
   );
 }
 
+function formatPayloadSummaryJson(
+  payloadSummary: Readonly<Record<string, unknown>>,
+): string {
+  try {
+    return JSON.stringify(payloadSummary, null, 2);
+  } catch {
+    return "{}";
+  }
+}
+
 function DeliveryRow({
   delivery,
   expanded,
@@ -135,14 +143,40 @@ function DeliveryRow({
   const translation = useTranslation();
   const { t } = translation;
   const statusInfo = deliveryStatusPresentation(delivery.status);
-  const errorHintMessage = deliveryErrorHint(delivery.error_code);
+  const errorCode =
+    typeof delivery.error_code === "string" &&
+    delivery.error_code.trim().length > 0
+      ? delivery.error_code
+      : undefined;
+  const errorHintMessage = deliveryErrorHint(errorCode);
+  const payloadSummary =
+    delivery.payload_summary &&
+    typeof delivery.payload_summary === "object" &&
+    !Array.isArray(delivery.payload_summary)
+      ? delivery.payload_summary
+      : null;
   const hasPayloadSummary =
-    Object.keys(delivery.payload_summary ?? {}).length > 0;
-  const eventLabel = delivery.event_type || t(m.deliveryEventFallback);
+    payloadSummary !== null && Object.keys(payloadSummary).length > 0;
+  const eventType =
+    typeof delivery.event_type === "string" &&
+    delivery.event_type.trim().length > 0
+      ? delivery.event_type
+      : "";
+  const subjectKey =
+    typeof delivery.subject_key === "string" &&
+    delivery.subject_key.trim().length > 0
+      ? delivery.subject_key
+      : "";
+  const httpStatus =
+    typeof delivery.http_status === "number" &&
+    Number.isFinite(delivery.http_status)
+      ? delivery.http_status
+      : null;
+  const receivedAt =
+    typeof delivery.received_at === "string" ? delivery.received_at : "";
+  const eventLabel = eventType || t(m.deliveryEventFallback);
   const deliveryTarget = compactAriaTarget(
-    delivery.subject_key
-      ? `${eventLabel} (${delivery.subject_key})`
-      : eventLabel,
+    subjectKey ? `${eventLabel} (${subjectKey})` : eventLabel,
   );
   const payloadToggleLabel = expanded
     ? t(m.deliveryHidePayload)
@@ -155,24 +189,26 @@ function DeliveryRow({
           <StatusPill tone={statusInfo.tone}>
             {statusInfo.rawLabel ?? t(statusInfo.label)}
           </StatusPill>
-          <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] font-medium text-muted-foreground tabular-nums">
-            HTTP {delivery.http_status}
-          </span>
+          {httpStatus !== null ? (
+            <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] font-medium text-muted-foreground tabular-nums">
+              HTTP {httpStatus}
+            </span>
+          ) : null}
           <span className="truncate font-mono text-[11px] font-medium text-foreground">
-            {delivery.event_type || t(m.deliveryEventFallback)}
+            {eventLabel}
           </span>
-          {delivery.subject_key ? (
+          {subjectKey ? (
             <span className="truncate text-[11px] text-muted-foreground">
-              {t(m.deliverySubject, { subject: delivery.subject_key })}
+              {t(m.deliverySubject, { subject: subjectKey })}
             </span>
           ) : null}
         </div>
         <div className="flex shrink-0 items-center gap-2">
           <time
             className="text-[11px] text-muted-foreground tabular-nums"
-            dateTime={delivery.received_at}
+            dateTime={receivedAt || undefined}
           >
-            {formatUpdatedAt(delivery.received_at, undefined, translation)}
+            {formatUpdatedAt(receivedAt, undefined, translation)}
           </time>
           {hasPayloadSummary ? (
             <Button
@@ -197,10 +233,10 @@ function DeliveryRow({
         </div>
       </div>
 
-      {delivery.error_code ? (
+      {errorCode ? (
         <div className="mt-1.5 flex flex-col gap-0.5 rounded-md border border-[var(--app-status-danger-border)] bg-[var(--app-status-danger-surface)] px-2 py-1 text-[11px] text-[var(--app-status-danger-text)]">
           <span className="font-mono font-medium">
-            {t(m.deliveryErrorCode, { code: delivery.error_code })}
+            {t(m.deliveryErrorCode, { code: errorCode })}
           </span>
           {errorHintMessage ? <span>{t(errorHintMessage)}</span> : null}
         </div>
@@ -208,7 +244,7 @@ function DeliveryRow({
 
       {expanded && hasPayloadSummary ? (
         <pre className="workspace-scrollbar mt-2 max-h-48 overflow-auto rounded-md border border-border bg-muted/40 p-2 font-mono text-[11px] text-foreground">
-          {JSON.stringify(delivery.payload_summary, null, 2)}
+          {formatPayloadSummaryJson(payloadSummary)}
         </pre>
       ) : null}
     </li>

@@ -628,3 +628,288 @@ func TestExternalGatewayProxyTokenlessURLWithBearerCapabilityToken(t *testing.T)
 		t.Fatalf("expected 401 after lease.Revoke(), got %d", revokedResp.StatusCode)
 	}
 }
+
+func TestExternalGatewayProxyNodeUndiciFetchAllowedAndBrowserCSRFBlocked(t *testing.T) {
+	t.Parallel()
+
+	var (
+		upstreamHits atomic.Int32
+		mu           sync.Mutex
+		lastHeaders  http.Header
+		lastPath     string
+	)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamHits.Add(1)
+		mu.Lock()
+		lastHeaders = r.Header.Clone()
+		lastPath = r.URL.Path
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"chatcmpl-dsh","choices":[{"message":{"role":"assistant","content":"ok"}}]}`))
+	}))
+	defer upstream.Close()
+
+	proxy, err := StartExternalGatewayProxy(ExternalGatewayProxyOptions{
+		UpstreamPort: serverPort(t, upstream),
+	})
+	if err != nil {
+		t.Fatalf("StartExternalGatewayProxy: %v", err)
+	}
+	defer proxy.Close()
+
+	lease, err := proxy.RegisterOperation(ExternalGatewayOperationSpec{
+		ShortAgentID:          "dsh-agent",
+		ConversationSessionID: "conv-dsh-undici",
+	})
+	if err != nil {
+		t.Fatalf("RegisterOperation: %v", err)
+	}
+	defer lease.Revoke()
+
+	client := &http.Client{}
+
+	// 1. Exact dsh 0.4.0-rc.1 / Node.js undici fetch() wire signature succeeds
+	// on tokenless /v1/chat/completions with Bearer capability token, and
+	// Sec-Fetch-Mode is stripped before forwarding upstream.
+	dshReq, err := http.NewRequest(
+		http.MethodPost,
+		lease.TokenlessOpenAIBaseURL()+"/chat/completions",
+		strings.NewReader(`{"model":"deepseek-chat","messages":[{"role":"user","content":"hi"}]}`),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dshReq.Header.Set("Accept", "application/json")
+	dshReq.Header.Set("Accept-Language", "*")
+	dshReq.Header.Set("Content-Type", "application/json")
+	dshReq.Header.Set("Authorization", "Bearer "+lease.CapabilityToken())
+	dshReq.Header.Set("Sec-Fetch-Mode", "cors")
+	dshReq.Header.Set("User-Agent", "deepseek-harness/0.4.0-rc.1 (+https://github.com/deepseek-ai/deepseek-harness) dsh-profile/acp")
+	dshReq.Header.Set("X-Stainless-Runtime", "node")
+	dshReq.Header.Set("X-Stainless-Runtime-Version", "v24.19.0")
+	resp, err := client.Do(dshReq)
+	if err != nil {
+		t.Fatalf("dsh undici request: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("dsh undici request status=%d body=%s, want 200", resp.StatusCode, body)
+	}
+	mu.Lock()
+	if lastPath != "/v1/chat/completions" ||
+		lastHeaders.Get("Authorization") != "Bearer magpie-lingerx-dsh-agent" ||
+		lastHeaders.Get(ExternalGatewayHeaderSession) != lease.MagpieSessionID() ||
+		lastHeaders.Get("Sec-Fetch-Mode") != "" {
+		mu.Unlock()
+		t.Fatalf("unexpected upstream headers/path: path=%q auth=%q session=%q sec-fetch-mode=%q",
+			lastPath, lastHeaders.Get("Authorization"), lastHeaders.Get(ExternalGatewayHeaderSession), lastHeaders.Get("Sec-Fetch-Mode"))
+	}
+	mu.Unlock()
+
+	// 2. Capability-path endpoints (/p/<token>/v1/responses and /v1/messages) also
+	// accept lone Node.js undici Sec-Fetch-Mode: cors (case-insensitive).
+	for _, tc := range []struct {
+		url      string
+		wantPath string
+	}{
+		{lease.OpenAIBaseURL() + "/responses", "/v1/responses"},
+		{lease.AnthropicBaseURL() + "/v1/messages", "/v1/messages"},
+	} {
+		req, _ := http.NewRequest(http.MethodPost, tc.url, strings.NewReader(`{}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Sec-Fetch-Mode", "CORS")
+		r, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("POST %s: %v", tc.url, err)
+		}
+		_ = r.Body.Close()
+		if r.StatusCode != http.StatusOK {
+			t.Fatalf("POST %s status=%d, want 200", tc.url, r.StatusCode)
+		}
+		mu.Lock()
+		if lastPath != tc.wantPath || lastHeaders.Get("Sec-Fetch-Mode") != "" {
+			mu.Unlock()
+			t.Fatalf("POST %s upstream path=%q sec-fetch-mode=%q", tc.url, lastPath, lastHeaders.Get("Sec-Fetch-Mode"))
+		}
+		mu.Unlock()
+	}
+
+	// 3. Lone Sec-Fetch-Mode: cors without a valid capability token still fails 401.
+	unauthReq, _ := http.NewRequest(http.MethodPost, lease.TokenlessOpenAIBaseURL()+"/chat/completions", strings.NewReader(`{}`))
+	unauthReq.Header.Set("Sec-Fetch-Mode", "cors")
+	unauthResp, err := client.Do(unauthReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = unauthResp.Body.Close()
+	if unauthResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated undici request status=%d, want 401", unauthResp.StatusCode)
+	}
+
+	hitsBeforeAttacks := upstreamHits.Load()
+
+	// 4. Exhaustive browser CSRF, fetch metadata, preflight, WebSocket, and
+	// DNS-rebinding attack vectors must all be rejected with 403 EXTGW_ENDPOINT_FORBIDDEN
+	// and zero upstream hits, even when carrying a valid capability token.
+	attackCases := []struct {
+		name   string
+		method string
+		mutate func(*http.Request)
+	}{
+		{"origin-cross-site", http.MethodPost, func(r *http.Request) {
+			r.Header.Set("Origin", "https://evil.example")
+		}},
+		{"origin-null-sandboxed-iframe", http.MethodPost, func(r *http.Request) {
+			r.Header.Set("Origin", "null")
+			r.Header.Set("Sec-Fetch-Mode", "cors")
+		}},
+		{"origin-empty-header", http.MethodPost, func(r *http.Request) {
+			r.Header["Origin"] = []string{""}
+			r.Header.Set("Sec-Fetch-Mode", "cors")
+		}},
+		{"referer-cross-site", http.MethodPost, func(r *http.Request) {
+			r.Header.Set("Referer", "https://evil.example/page")
+			r.Header.Set("Sec-Fetch-Mode", "cors")
+		}},
+		{"sec-fetch-site-cross-site", http.MethodPost, func(r *http.Request) {
+			r.Header.Set("Sec-Fetch-Site", "cross-site")
+			r.Header.Set("Sec-Fetch-Mode", "cors")
+		}},
+		{"sec-fetch-site-same-site", http.MethodPost, func(r *http.Request) {
+			r.Header.Set("Sec-Fetch-Site", "same-site")
+			r.Header.Set("Sec-Fetch-Mode", "cors")
+		}},
+		{"sec-fetch-site-same-origin", http.MethodPost, func(r *http.Request) {
+			r.Header.Set("Sec-Fetch-Site", "same-origin")
+			r.Header.Set("Sec-Fetch-Mode", "cors")
+		}},
+		{"sec-fetch-site-none", http.MethodPost, func(r *http.Request) {
+			r.Header.Set("Sec-Fetch-Site", "none")
+			r.Header.Set("Sec-Fetch-Mode", "cors")
+		}},
+		{"sec-fetch-dest-empty", http.MethodPost, func(r *http.Request) {
+			r.Header.Set("Sec-Fetch-Dest", "empty")
+			r.Header.Set("Sec-Fetch-Mode", "cors")
+		}},
+		{"sec-fetch-dest-document", http.MethodGet, func(r *http.Request) {
+			r.Header.Set("Sec-Fetch-Dest", "document")
+		}},
+		{"sec-fetch-user", http.MethodGet, func(r *http.Request) {
+			r.Header.Set("Sec-Fetch-User", "?1")
+			r.Header.Set("Sec-Fetch-Mode", "cors")
+		}},
+		{"sec-fetch-mode-no-cors", http.MethodPost, func(r *http.Request) {
+			r.Header.Set("Sec-Fetch-Mode", "no-cors")
+		}},
+		{"sec-fetch-mode-navigate", http.MethodGet, func(r *http.Request) {
+			r.Header.Set("Sec-Fetch-Mode", "navigate")
+		}},
+		{"sec-fetch-mode-same-origin", http.MethodPost, func(r *http.Request) {
+			r.Header.Set("Sec-Fetch-Mode", "same-origin")
+		}},
+		{"sec-fetch-mode-websocket", http.MethodGet, func(r *http.Request) {
+			r.Header.Set("Sec-Fetch-Mode", "websocket")
+		}},
+		{"sec-fetch-mode-empty", http.MethodPost, func(r *http.Request) {
+			r.Header["Sec-Fetch-Mode"] = []string{""}
+		}},
+		{"sec-fetch-mode-multi-token", http.MethodPost, func(r *http.Request) {
+			r.Header.Set("Sec-Fetch-Mode", "cors, no-cors")
+		}},
+		{"sec-fetch-mode-duplicate-headers", http.MethodPost, func(r *http.Request) {
+			r.Header.Add("Sec-Fetch-Mode", "cors")
+			r.Header.Add("Sec-Fetch-Mode", "cors")
+		}},
+		{"preflight-options-acrm", http.MethodOptions, func(r *http.Request) {
+			r.Header.Set("Origin", "https://evil.example")
+			r.Header.Set("Access-Control-Request-Method", "POST")
+			r.Header.Set("Access-Control-Request-Headers", "authorization,content-type")
+			r.Header.Set("Sec-Fetch-Site", "cross-site")
+			r.Header.Set("Sec-Fetch-Mode", "cors")
+			r.Header.Set("Sec-Fetch-Dest", "empty")
+		}},
+		{"acrm-without-origin", http.MethodPost, func(r *http.Request) {
+			r.Header.Set("Access-Control-Request-Method", "POST")
+			r.Header.Set("Sec-Fetch-Mode", "cors")
+		}},
+		{"acrh-without-origin", http.MethodPost, func(r *http.Request) {
+			r.Header.Set("Access-Control-Request-Headers", "authorization")
+			r.Header.Set("Sec-Fetch-Mode", "cors")
+		}},
+		{"private-network-access-preflight", http.MethodOptions, func(r *http.Request) {
+			r.Header.Set("Access-Control-Request-Private-Network", "true")
+			r.Header.Set("Sec-Fetch-Mode", "cors")
+		}},
+		{"browser-full-cors-fetch", http.MethodPost, func(r *http.Request) {
+			r.Header.Set("Origin", "https://evil.example")
+			r.Header.Set("Sec-Fetch-Site", "cross-site")
+			r.Header.Set("Sec-Fetch-Mode", "cors")
+			r.Header.Set("Sec-Fetch-Dest", "empty")
+		}},
+		{"browser-full-no-cors-fetch", http.MethodPost, func(r *http.Request) {
+			r.Header.Set("Sec-Fetch-Site", "cross-site")
+			r.Header.Set("Sec-Fetch-Mode", "no-cors")
+			r.Header.Set("Sec-Fetch-Dest", "empty")
+		}},
+		{"browser-full-navigate", http.MethodGet, func(r *http.Request) {
+			r.Header.Set("Sec-Fetch-Site", "cross-site")
+			r.Header.Set("Sec-Fetch-Mode", "navigate")
+			r.Header.Set("Sec-Fetch-Dest", "document")
+			r.Header.Set("Sec-Fetch-User", "?1")
+		}},
+		{"browser-websocket-upgrade", http.MethodGet, func(r *http.Request) {
+			r.Header.Set("Origin", "https://evil.example")
+			r.Header.Set("Connection", "Upgrade")
+			r.Header.Set("Upgrade", "websocket")
+			r.Header.Set("Sec-Fetch-Site", "cross-site")
+			r.Header.Set("Sec-Fetch-Mode", "websocket")
+			r.Header.Set("Sec-Fetch-Dest", "websocket")
+		}},
+		{"dns-rebinding-host", http.MethodPost, func(r *http.Request) {
+			r.Host = "rebind.evil.example:80"
+			r.Header.Set("Sec-Fetch-Mode", "cors")
+		}},
+		{"dns-rebinding-wrong-loopback-port", http.MethodPost, func(r *http.Request) {
+			r.Host = "127.0.0.1:1"
+			r.Header.Set("Sec-Fetch-Mode", "cors")
+		}},
+	}
+
+	for _, tc := range attackCases {
+		for _, target := range []struct {
+			label string
+			url   string
+			auth  bool
+		}{
+			{"chat", lease.TokenlessOpenAIBaseURL() + "/chat/completions", true},
+			{"health", proxy.GatewayURL() + "/health", false},
+		} {
+			var bodyReader io.Reader
+			if tc.method == http.MethodPost {
+				bodyReader = strings.NewReader(`{"model":"deepseek-chat","messages":[{"role":"user","content":"hi"}]}`)
+			}
+			req, err := http.NewRequest(tc.method, target.url, bodyReader)
+			if err != nil {
+				t.Fatalf("%s/%s new req: %v", tc.name, target.label, err)
+			}
+			if target.auth {
+				req.Header.Set("Authorization", "Bearer "+lease.CapabilityToken())
+			}
+			tc.mutate(req)
+			r, err := client.Do(req)
+			if err != nil {
+				t.Fatalf("%s/%s do: %v", tc.name, target.label, err)
+			}
+			respBody, _ := io.ReadAll(r.Body)
+			_ = r.Body.Close()
+			if r.StatusCode != http.StatusForbidden || !strings.Contains(string(respBody), ExternalGatewayErrEndpointForbidden) {
+				t.Fatalf("%s/%s status=%d body=%s, want 403 EXTGW_ENDPOINT_FORBIDDEN", tc.name, target.label, r.StatusCode, respBody)
+			}
+		}
+	}
+
+	if got := upstreamHits.Load(); got != hitsBeforeAttacks {
+		t.Fatalf("browser CSRF / DNS-rebinding attack vectors reached upstream (%d new hits)", got-hitsBeforeAttacks)
+	}
+}

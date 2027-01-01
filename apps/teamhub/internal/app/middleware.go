@@ -76,6 +76,36 @@ var traceparentPattern = regexp.MustCompile(`^00-([0-9a-f]{32})-([0-9a-f]{16})-[
 // request logs and the login failure count both use it.
 const clientAddressKey = "client_address"
 
+const maxXForwardedForBytes = 8192
+
+// addrMatchesTrustedPrefix reports whether ip falls within prefix, matching
+// IPv4-mapped IPv6 addresses against both IPv6 and IPv4 trusted proxy CIDRs
+// and IPv4 addresses against IPv4-mapped IPv6 CIDRs.
+func addrMatchesTrustedPrefix(ip netip.Addr, prefix netip.Prefix) bool {
+	if !ip.IsValid() || ip.Zone() != "" {
+		return false
+	}
+	if prefix.Contains(ip) {
+		return true
+	}
+	if ip.Is4In6() {
+		return prefix.Contains(ip.Unmap())
+	}
+	if ip.Is4() && prefix.Bits() >= 96 && prefix.Addr().Is4In6() {
+		return prefix.Contains(netip.AddrFrom16(ip.As16()))
+	}
+	return false
+}
+
+func isTrustedProxyAddr(ip netip.Addr, trusted []netip.Prefix) bool {
+	for _, prefix := range trusted {
+		if addrMatchesTrustedPrefix(ip, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
 // clientAddress returns the connecting peer and the client the request came
 // from. X-Forwarded-For counts only when the peer is a trusted proxy, and the
 // client is the nearest untrusted address in the chain.
@@ -84,37 +114,40 @@ func clientAddress(r *http.Request, trusted []netip.Prefix) (peer, client string
 	if err != nil {
 		peer = r.RemoteAddr
 	}
-	peerIP, _ := netip.ParseAddr(peer)
+	peerIP, parseErr := netip.ParseAddr(strings.Trim(strings.TrimSpace(peer), "[]"))
+	if parseErr == nil {
+		peer = peerIP.Unmap().String()
+	}
 	client = peer
-	isTrusted := func(ip netip.Addr) bool {
-		for _, prefix := range trusted {
-			if prefix.Contains(ip) {
-				return true
-			}
-		}
-		return false
+	forwardedLines := r.Header.Values("X-Forwarded-For")
+	if !peerIP.IsValid() || !isTrustedProxyAddr(peerIP, trusted) || len(forwardedLines) == 0 {
+		return peer, client
 	}
-	forwarded := r.Header.Get("X-Forwarded-For")
-	if peerIP.IsValid() && isTrusted(peerIP) && len(forwarded) <= 8192 && forwarded != "" {
-		chain := strings.Split(forwarded, ",")
-		valid := true
-		for _, value := range chain {
-			if _, err := netip.ParseAddr(strings.TrimSpace(value)); err != nil {
-				valid = false
-				break
-			}
+	totalLen := 0
+	for i, line := range forwardedLines {
+		if i > 0 {
+			totalLen += 2
 		}
-		if valid {
-			for i := len(chain) - 1; i >= 0; i-- {
-				ip, _ := netip.ParseAddr(strings.TrimSpace(chain[i]))
-				client = ip.String()
-				if !isTrusted(ip) {
-					break
-				}
-			}
+		totalLen += len(line)
+		if totalLen > maxXForwardedForBytes {
+			return peer, peer
 		}
 	}
-	return peer, client
+	resolved := peer
+	for lineIdx := len(forwardedLines) - 1; lineIdx >= 0; lineIdx-- {
+		chain := strings.Split(forwardedLines[lineIdx], ",")
+		for hopIdx := len(chain) - 1; hopIdx >= 0; hopIdx-- {
+			hopIP, hopErr := netip.ParseAddr(strings.TrimSpace(chain[hopIdx]))
+			if hopErr != nil || hopIP.Zone() != "" {
+				return peer, peer
+			}
+			resolved = hopIP.Unmap().String()
+			if !isTrustedProxyAddr(hopIP, trusted) {
+				return peer, resolved
+			}
+		}
+	}
+	return peer, resolved
 }
 
 func requestOriginFields(r *http.Request, peer, client string) []any {
@@ -136,6 +169,25 @@ func requestOriginFields(r *http.Request, peer, client string) []any {
 	return []any{"user_agent", ua, "peer_ip", peer, "client_ip", client, "traceparent", trace}
 }
 
+const maxRequestIDLength = 128
+
+// isValidRequestID enforces the OpenAPI AgentApiError.request_id contract
+// (^[A-Za-z0-9._:-]{1,128}$), rejecting path separators, whitespace, control
+// characters, and oversized caller-supplied correlation IDs.
+func isValidRequestID(value string) bool {
+	if len(value) == 0 || len(value) > maxRequestIDLength {
+		return false
+	}
+	for i := 0; i < len(value); i++ {
+		b := value[i]
+		isAlphaNum := (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+		if !isAlphaNum && b != '.' && b != '_' && b != ':' && b != '-' {
+			return false
+		}
+	}
+	return true
+}
+
 func (a *App) requestContext() gin.HandlerFunc {
 	trusted := make([]netip.Prefix, 0, len(a.cfg.TrustedProxies))
 	for _, value := range a.cfg.TrustedProxies {
@@ -147,7 +199,7 @@ func (a *App) requestContext() gin.HandlerFunc {
 	}
 	return func(c *gin.Context) {
 		requestID := c.GetHeader("X-Request-ID")
-		if requestID == "" {
+		if !isValidRequestID(requestID) {
 			requestID = idgen.New("request")
 		}
 		c.Set("request_id", requestID)

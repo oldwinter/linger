@@ -1,6 +1,19 @@
 import { ArrowUpRight01Icon, Tick02Icon } from "@hugeicons/core-free-icons";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  hashKey,
+  useMutation,
+  useQuery,
+  useQueryClient,
+} from "@tanstack/react-query";
+import {
+  lazy,
+  Suspense,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { Link, useParams, useSearchParams } from "react-router";
 
 import { Button, buttonClassName } from "@/components/ui/button";
@@ -15,7 +28,10 @@ import {
   useProviderKeyForm,
 } from "@/features/apps/provider-key-form";
 import { useDesktopComputer } from "@/features/local-computer/desktop-computer";
-import { localComputersQueryOptions } from "@/features/local-computer/local-computer-queries";
+import {
+  localComputersQueryKey,
+  localComputersQueryOptions,
+} from "@/features/local-computer/local-computer-queries";
 import { useAutoDownloadSource } from "@/features/local-models/use-auto-download-source";
 import { requireRoomRouteParam } from "@/features/rooms/room-route-params";
 import {
@@ -47,6 +63,9 @@ import {
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type {
+  TeamHubLocalComputerPage,
+  TeamHubLocalSpeechView,
+  TeamHubLocalTtsView,
   TeamHubUpdateVoiceSettingsRequest,
   TeamHubVoiceMediaPolicy,
   TeamHubVoiceProvider,
@@ -66,14 +85,14 @@ import { voiceSettingsMessages as m } from "./voice-settings.messages";
 import {
   configureLocalComputerSpeech,
   DEFAULT_VOICE_SETTINGS,
+  enqueueVoiceSettingsMutation,
   isRemoteAudio,
   localSpeechQueryKey,
   localSpeechQueryOptions,
   localTtsQueryKey,
+  putVoiceSettings,
   refreshVoiceMediaPolicy,
   resolveSpeechComputer,
-  updateVoiceSettings,
-  voiceSettingsQueryKey,
   voiceSettingsQueryOptions,
 } from "./voice-settings-queries";
 import { configureLocalComputerTts } from "./voice-tts-queries";
@@ -81,6 +100,14 @@ import { speechLanguageOptions } from "./voice-speech-copy";
 import { type VoiceSource, VoiceSourceSwitch } from "./voice-settings-layout";
 
 const SYSTEM_DEFAULT_DEVICE_VALUE = "__system_default__";
+
+const VoiceVocabularyAndLanguagesSection = lazy(() =>
+  import("./vocabulary-languages-lingerx/voice-vocabulary-languages-section").then(
+    (module) => ({
+      default: module.VoiceVocabularyAndLanguagesSection,
+    }),
+  ),
+);
 
 const ENV_CODE_TAGS = {
   code: (text: string) => (
@@ -118,6 +145,56 @@ function resolveVoiceSource(
  * playback for Local. Language and microphone input sit together under the
  * active source.
  */
+interface VoiceInventoryEntry {
+  readonly available?: boolean;
+  readonly computer?: {
+    readonly computer_id: string;
+    readonly status: string;
+  };
+  readonly remote?: boolean;
+  readonly viewer_is_owner?: boolean;
+}
+
+interface InventorySnapshot {
+  readonly data: VoiceInventoryEntry;
+  readonly dataUpdatedAt: number;
+  readonly isInvalidated: boolean;
+}
+
+function snapshotInventoryState(
+  state:
+    | {
+        readonly data: unknown;
+        readonly dataUpdatedAt: number;
+        readonly isInvalidated: boolean;
+      }
+    | undefined,
+): InventorySnapshot | undefined {
+  if (typeof state?.data !== "object" || state.data === null) return undefined;
+  return {
+    data: state.data,
+    dataUpdatedAt: state.dataUpdatedAt,
+    isInvalidated: state.isInvalidated,
+  };
+}
+
+function recordInventoryState(
+  current: InventorySnapshot | undefined,
+  state: {
+    readonly data: unknown;
+    readonly dataUpdatedAt: number;
+    readonly isInvalidated: boolean;
+  },
+  isLiveQuery: boolean,
+): InventorySnapshot | undefined {
+  const next = snapshotInventoryState(state);
+  if (!next) return current;
+  if (!isLiveQuery && current && next.dataUpdatedAt < current.dataUpdatedAt) {
+    return current;
+  }
+  return next;
+}
+
 export function VoiceSettingsPage() {
   const t = useT();
   const { client } = useTeamHubRuntime();
@@ -205,80 +282,300 @@ export function VoiceSettingsPage() {
     tenantId,
   });
 
-  const [saveError, setSaveError] = useState<string | null>(null);
-  const settingsInFlightRef = useRef(false);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const [saveErrorByTenant, setSaveErrorByTenant] = useState<
+    Readonly<Record<string, string | null>>
+  >({});
+  const [pendingTenants, setPendingTenants] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
+  const inFlightTenantsRef = useRef<Set<string>>(new Set());
+  const saveError = saveErrorByTenant[tenantId] ?? null;
+  const savingCurrentTenant = pendingTenants.has(tenantId);
 
   const settingsMutation = useMutation({
     mutationFn: async ({
       forwardConfigure,
       forwardTtsConfigure,
       patch,
+      requestComputerId,
+      requestComputerOnline,
+      requestLocalSpeech,
+      requestTenantId,
     }: {
       forwardConfigure?: boolean;
       forwardTtsConfigure?: boolean;
       patch: TeamHubUpdateVoiceSettingsRequest;
+      requestComputerId?: string;
+      requestComputerOnline: boolean;
+      requestLocalSpeech: boolean;
+      requestTenantId: string;
     }) => {
-      const updated = await updateVoiceSettings(client, tenantId, patch);
-      const speechView =
-        forwardConfigure && localSpeech && computerId && computerOnline
-          ? (speechQuery.data ??
-            (await queryClient
-              .ensureQueryData(
-                localSpeechQueryOptions(client, tenantId, computerId),
-              )
-              .catch(() => undefined)))
+      const speechKey = requestComputerId
+        ? localSpeechQueryKey(requestTenantId, requestComputerId)
+        : undefined;
+      const ttsKey = requestComputerId
+        ? localTtsQueryKey(requestTenantId, requestComputerId)
+        : undefined;
+      const speechKeyHash = speechKey ? hashKey(speechKey) : undefined;
+      const ttsKeyHash = ttsKey ? hashKey(ttsKey) : undefined;
+      let latestSpeechState = speechKey
+        ? snapshotInventoryState(
+            queryClient.getQueryState<TeamHubLocalSpeechView>(speechKey),
+          )
+        : undefined;
+      let latestTtsState = ttsKey
+        ? snapshotInventoryState(
+            queryClient.getQueryState<TeamHubLocalTtsView>(ttsKey),
+          )
+        : undefined;
+      const queryCache = queryClient.getQueryCache();
+      const unsubscribeInventory =
+        speechKeyHash || ttsKeyHash
+          ? queryCache.subscribe((event) => {
+              if (
+                event.type !== "added" &&
+                event.type !== "updated" &&
+                event.type !== "removed"
+              ) {
+                return;
+              }
+              if (speechKeyHash && event.query.queryHash === speechKeyHash) {
+                latestSpeechState = recordInventoryState(
+                  latestSpeechState,
+                  event.query.state,
+                  queryCache.get(speechKeyHash) === event.query,
+                );
+              } else if (ttsKeyHash && event.query.queryHash === ttsKeyHash) {
+                latestTtsState = recordInventoryState(
+                  latestTtsState,
+                  event.query.state,
+                  queryCache.get(ttsKeyHash) === event.query,
+                );
+              }
+            })
           : undefined;
-      const shouldForward = Boolean(
-        forwardConfigure &&
-        localSpeech &&
-        computerId &&
-        computerOnline &&
-        speechView?.available &&
-        speechView.viewer_is_owner &&
-        !speechView.remote,
-      );
-      if (shouldForward && computerId) {
-        await configureLocalComputerSpeech(
-          client,
-          tenantId,
-          computerId,
-          updated,
+      try {
+        return await enqueueVoiceSettingsMutation(
+          queryClient,
+          requestTenantId,
+          async ({ publishSettings }) => {
+            const updated = await putVoiceSettings(
+              client,
+              requestTenantId,
+              patch,
+            );
+            await publishSettings(updated);
+            const getOnlineComputersState = () => {
+              if (!requestComputerId || !requestComputerOnline) {
+                return undefined;
+              }
+              const computersState =
+                queryClient.getQueryState<TeamHubLocalComputerPage>(
+                  localComputersQueryKey(requestTenantId),
+                );
+              const latestComputers = computersState?.data;
+              const listedOnline = Boolean(
+                latestComputers &&
+                Array.isArray(latestComputers.items) &&
+                latestComputers.items.some(
+                  (item) =>
+                    item.computer_id === requestComputerId &&
+                    item.status === "online",
+                ),
+              );
+              return listedOnline ? computersState : undefined;
+            };
+            const isCapturedComputerListedOnline = () =>
+              Boolean(getOnlineComputersState());
+            const isCapturedComputerConfirmedOnline = () => {
+              const computersState = getOnlineComputersState();
+              if (!computersState || !requestComputerId) return false;
+              const liveSpeechState = speechKey
+                ? snapshotInventoryState(
+                    queryClient.getQueryState<TeamHubLocalSpeechView>(
+                      speechKey,
+                    ),
+                  )
+                : undefined;
+              const liveTtsState = ttsKey
+                ? snapshotInventoryState(
+                    queryClient.getQueryState<TeamHubLocalTtsView>(ttsKey),
+                  )
+                : undefined;
+              const inventoryStates = [
+                liveSpeechState ?? latestSpeechState,
+                liveTtsState ?? latestTtsState,
+              ];
+              let latestOnlineAt = computersState.dataUpdatedAt;
+              for (const inv of inventoryStates) {
+                const computer = inv?.data.computer;
+                if (
+                  inv &&
+                  !inv.isInvalidated &&
+                  computer &&
+                  computer.computer_id === requestComputerId &&
+                  computer.status === "online" &&
+                  inv.dataUpdatedAt > latestOnlineAt
+                ) {
+                  latestOnlineAt = inv.dataUpdatedAt;
+                }
+              }
+              for (const inv of inventoryStates) {
+                const computer = inv?.data.computer;
+                const isNotOlderThanLatestOnline =
+                  inv !== undefined &&
+                  (inv.dataUpdatedAt > latestOnlineAt ||
+                    (inv.dataUpdatedAt === latestOnlineAt &&
+                      !inv.isInvalidated));
+                if (
+                  isNotOlderThanLatestOnline &&
+                  computer &&
+                  computer.computer_id === requestComputerId &&
+                  computer.status !== "online"
+                ) {
+                  return false;
+                }
+              }
+              return true;
+            };
+            const speechState = speechKey
+              ? queryClient.getQueryState<TeamHubLocalSpeechView>(speechKey)
+              : undefined;
+            const speechView =
+              forwardConfigure &&
+              requestLocalSpeech &&
+              requestComputerId &&
+              isCapturedComputerListedOnline()
+                ? speechState &&
+                  speechState.status === "success" &&
+                  !speechState.isInvalidated &&
+                  speechState.fetchStatus !== "fetching" &&
+                  speechState.data !== undefined
+                  ? speechState.data
+                  : await queryClient
+                      .fetchQuery(
+                        localSpeechQueryOptions(
+                          client,
+                          requestTenantId,
+                          requestComputerId,
+                        ),
+                      )
+                      .catch(() => undefined)
+                : undefined;
+            const latestSpeechView = speechView
+              ? ((speechKey
+                  ? queryClient.getQueryData<TeamHubLocalSpeechView>(speechKey)
+                  : undefined) ??
+                latestSpeechState?.data ??
+                speechView)
+              : undefined;
+            const shouldForward = Boolean(
+              forwardConfigure &&
+              requestLocalSpeech &&
+              requestComputerId &&
+              isCapturedComputerConfirmedOnline() &&
+              latestSpeechView?.available &&
+              latestSpeechView.viewer_is_owner &&
+              !latestSpeechView.remote,
+            );
+            if (shouldForward && requestComputerId) {
+              await configureLocalComputerSpeech(
+                client,
+                requestTenantId,
+                requestComputerId,
+                updated,
+              );
+            }
+            const isTtsRemote = Boolean(
+              ttsKey &&
+              (isRemoteAudio(queryClient, ttsKey) ||
+                (!queryClient.getQueryData(ttsKey) &&
+                  latestTtsState?.data.remote === true)),
+            );
+            const shouldForwardTts = Boolean(
+              forwardTtsConfigure &&
+              requestLocalSpeech &&
+              requestComputerId &&
+              isCapturedComputerConfirmedOnline() &&
+              !isTtsRemote,
+            );
+            if (shouldForwardTts && requestComputerId) {
+              await configureLocalComputerTts(
+                client,
+                requestTenantId,
+                requestComputerId,
+                updated,
+              );
+            }
+            return {
+              forwarded: shouldForward,
+              forwardedTts: shouldForwardTts,
+              requestComputerId,
+              requestTenantId,
+              updated,
+            };
+          },
         );
+      } finally {
+        unsubscribeInventory?.();
       }
-      const shouldForwardTts = Boolean(
-        forwardTtsConfigure &&
-        localSpeech &&
-        computerId &&
-        computerOnline &&
-        !isRemoteAudio(queryClient, localTtsQueryKey(tenantId, computerId)),
+    },
+    onError: (_error, { requestTenantId }) => {
+      if (!mountedRef.current) return;
+      setSaveErrorByTenant((current) => ({
+        ...current,
+        [requestTenantId]: t(m.errorSettingsSave),
+      }));
+    },
+    onMutate: ({ requestTenantId }) => {
+      if (!mountedRef.current) return;
+      setSaveErrorByTenant((current) =>
+        current[requestTenantId]
+          ? { ...current, [requestTenantId]: null }
+          : current,
       );
-      if (shouldForwardTts && computerId) {
-        await configureLocalComputerTts(client, tenantId, computerId, updated);
-      }
-      return {
-        forwarded: shouldForward,
-        forwardedTts: shouldForwardTts,
-        updated,
-      };
+      setPendingTenants((current) => {
+        if (current.has(requestTenantId)) return current;
+        const next = new Set(current);
+        next.add(requestTenantId);
+        return next;
+      });
     },
-    onError: () => setSaveError(t(m.errorSettingsSave)),
-    onMutate: () => setSaveError(null),
-    onSettled: () => {
-      settingsInFlightRef.current = false;
+    onSettled: (_data, _error, { requestTenantId }) => {
+      inFlightTenantsRef.current.delete(requestTenantId);
+      if (!mountedRef.current) return;
+      setPendingTenants((current) => {
+        if (!current.has(requestTenantId)) return current;
+        const next = new Set(current);
+        next.delete(requestTenantId);
+        return next;
+      });
     },
-    onSuccess: ({ forwarded, forwardedTts, updated }) => {
-      queryClient.setQueryData(voiceSettingsQueryKey(tenantId), updated);
-      if (forwarded && computerId) {
+    onSuccess: ({
+      forwarded,
+      forwardedTts,
+      requestComputerId,
+      requestTenantId,
+    }) => {
+      if (forwarded && requestComputerId) {
         void queryClient.invalidateQueries({
-          queryKey: localSpeechQueryKey(tenantId, computerId),
+          queryKey: localSpeechQueryKey(requestTenantId, requestComputerId),
         });
       }
-      if (forwardedTts && computerId) {
+      if (forwardedTts && requestComputerId) {
         void queryClient.invalidateQueries({
-          queryKey: localTtsQueryKey(tenantId, computerId),
+          queryKey: localTtsQueryKey(requestTenantId, requestComputerId),
         });
       }
-      void refreshVoiceMediaPolicy(client, tenantId);
+      void refreshVoiceMediaPolicy(client, requestTenantId);
     },
   });
 
@@ -287,9 +584,15 @@ export function VoiceSettingsPage() {
     forwardTtsConfigure?: boolean;
     patch: TeamHubUpdateVoiceSettingsRequest;
   }) {
-    if (settingsInFlightRef.current || settingsMutation.isPending) return;
-    settingsInFlightRef.current = true;
-    settingsMutation.mutate(variables);
+    if (inFlightTenantsRef.current.has(tenantId)) return;
+    inFlightTenantsRef.current.add(tenantId);
+    settingsMutation.mutate({
+      ...variables,
+      requestComputerId: computerId,
+      requestComputerOnline: computerOnline,
+      requestLocalSpeech: localSpeech,
+      requestTenantId: tenantId,
+    });
   }
 
   function switchToCloud() {
@@ -303,7 +606,7 @@ export function VoiceSettingsPage() {
       <SettingRow label={t(m.languageLabel)}>
         <div className="min-w-0 sm:max-w-64">
           <LanguageSelect
-            disabled={settingsMutation.isPending}
+            disabled={savingCurrentTenant}
             onChange={(language) =>
               submitVoiceSettings({
                 forwardConfigure: true,
@@ -412,7 +715,7 @@ export function VoiceSettingsPage() {
                 <div className="flex justify-end">
                   <Button
                     disabled={!cloudKeyConfigured}
-                    loading={settingsMutation.isPending}
+                    loading={savingCurrentTenant}
                     onClick={switchToCloud}
                     size="compact"
                     tone="primary"
@@ -432,6 +735,7 @@ export function VoiceSettingsPage() {
                   computerId={computerId}
                   computerName={resolvedComputer?.display_name}
                   computerOffline={resolvedComputer?.status === "offline"}
+                  key={tenantId}
                   localInUse={savedSource === "local"}
                   onSwitchToCloud={switchToCloud}
                   tenantId={tenantId}
@@ -464,7 +768,7 @@ export function VoiceSettingsPage() {
                       : patch,
                   });
                 }}
-                savingSettings={settingsMutation.isPending}
+                savingSettings={savingCurrentTenant}
                 settings={settings}
                 tenantId={tenantId}
               />
@@ -491,6 +795,20 @@ export function VoiceSettingsPage() {
               </SettingsSection>
             </div>
           )}
+          <Suspense fallback={null}>
+            <VoiceVocabularyAndLanguagesSection
+              key={tenantId}
+              legacyLanguage={settings.language}
+              onRetryLoadSettings={() => {
+                void settingsQuery.refetch();
+              }}
+              settings={settings}
+              settingsError={settingsQuery.isError && !settingsLoaded}
+              settingsLoaded={settingsLoaded}
+              settingsRetrying={settingsQuery.isFetching}
+              tenantId={tenantId}
+            />
+          </Suspense>
         </>
       )}
     </SettingsPage>

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"syscall"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/unix"
@@ -69,6 +70,89 @@ func darwinCommString[T ~int8 | ~uint8](comm [17]T) string {
 func snapshotLineageProcesses() ([]lineageProcessInfo, error) {
 	res, err := snapshotLineageProcessesWithStatus()
 	return res.processes, err
+}
+
+func snapshotLaunchLineageProcessesPlatform(_ string, _ int, _ string, deadline time.Time) ([]lineageProcessInfo, error) {
+	hasDeadline := !deadline.IsZero()
+	if hasDeadline && !time.Now().Before(deadline) {
+		return nil, errLineageSnapshotDeadline
+	}
+	basic, err := snapshotBasicProcessesPlatform()
+	if err != nil {
+		return nil, err
+	}
+	for i := range basic {
+		if hasDeadline && !time.Now().Before(deadline) {
+			return nil, errLineageSnapshotDeadline
+		}
+		enrichCandidateProcessPlatform(&basic[i])
+	}
+	return basic, nil
+}
+
+func snapshotGroupProcessesWithStatusPlatform(_, _ int) (lineageSnapshotResult, error) {
+	return snapshotLineageProcessesWithStatus()
+}
+
+// snapshotBasicProcessesPlatform collects only kernel-table process metadata
+// (PID, PPID, PGID, UID, StartToken, Name) in a single sysctl without per-PID
+// kern.procargs2 or PROC_PIDVNODEPATHINFO syscalls. Callers enrich only the
+// small candidate subset via enrichCandidateProcessPlatform.
+func snapshotBasicProcessesPlatform() ([]lineageProcessInfo, error) {
+	procs, err := unix.SysctlKinfoProcSlice("kern.proc.all")
+	if err != nil {
+		return nil, err
+	}
+	ownUID := uint32(os.Getuid())
+	out := make([]lineageProcessInfo, 0, len(procs))
+	for i := range procs {
+		kp := &procs[i]
+		pid := int(kp.Proc.P_pid)
+		if pid <= 1 || kp.Proc.P_stat == darwinProcZombie {
+			continue
+		}
+		uid := kp.Eproc.Ucred.Uid
+		if uid != ownUID {
+			continue
+		}
+		startToken, ok := formatDarwinStartToken(kp.Proc.P_starttime)
+		if !ok {
+			continue
+		}
+		out = append(out, lineageProcessInfo{
+			PID:           pid,
+			PPID:          int(kp.Eproc.Ppid),
+			PGID:          int(kp.Eproc.Pgid),
+			UID:           uid,
+			StartToken:    startToken,
+			Name:          darwinCommString(kp.Proc.P_comm),
+			EnvReadFailed: true,
+		})
+	}
+	return out, nil
+}
+
+// enrichCandidateProcessPlatform reads kern.procargs2 for a single candidate
+// process without reading CWD (unused by launch descendant tracking).
+func enrichCandidateProcessPlatform(info *lineageProcessInfo) {
+	if info == nil || info.PID <= 1 {
+		return
+	}
+	raw, envErr := unix.SysctlRaw("kern.procargs2", info.PID)
+	if envErr != nil || len(raw) < 4 {
+		info.ExecPath = ""
+		info.Args = nil
+		info.Env = nil
+		info.EnvReadFailed = true
+		info.EnvTagConflict = false
+		return
+	}
+	execPath, args, env, envOK, envConflict := parseDarwinProcArgs2(raw)
+	info.ExecPath = execPath
+	info.Args = args
+	info.Env = env
+	info.EnvReadFailed = !envOK
+	info.EnvTagConflict = envConflict
 }
 
 func snapshotLineageProcessesWithStatus() (lineageSnapshotResult, error) {
@@ -280,6 +364,28 @@ func lookupProcessStartTokenPlatform(pid int) string {
 	return tok
 }
 
+// lookupOwnedRootStartTokenPlatform captures the kernel birth token of a
+// newly started direct child before cmd.Wait() has reaped it, tolerating
+// already-exited zombie state so fast commands like /usr/bin/true never lose
+// their birth identity during start().
+func lookupOwnedRootStartTokenPlatform(pid int) string {
+	if pid <= 1 {
+		return ""
+	}
+	kp, err := unix.SysctlKinfoProc("kern.proc.pid", pid)
+	if err != nil || kp == nil || int(kp.Proc.P_pid) != pid {
+		return ""
+	}
+	if kp.Eproc.Ucred.Uid != uint32(os.Getuid()) {
+		return ""
+	}
+	tok, ok := formatDarwinStartToken(kp.Proc.P_starttime)
+	if !ok {
+		return ""
+	}
+	return tok
+}
+
 func verifyProcessIdentity(pid int, expectedStartToken string) bool {
 	if pid <= 1 || expectedStartToken == "" {
 		return false
@@ -292,19 +398,19 @@ func signalVerifiedLineageProcessAtomic(
 	pid int,
 	expectedStartToken string,
 	sig syscall.Signal,
-	runCritical func(send func() bool) bool,
-) bool {
+	runCritical func(send func() error) (bool, error),
+) (bool, error) {
 	if pid <= 1 || expectedStartToken == "" {
-		return false
+		return false, nil
 	}
 	if !verifyProcessIdentity(pid, expectedStartToken) {
-		return false
+		return false, nil
 	}
-	send := func() bool {
-		return syscall.Kill(pid, sig) == nil
+	send := func() error {
+		return syscall.Kill(pid, sig)
 	}
 	if runCritical != nil {
 		return runCritical(send)
 	}
-	return send()
+	return true, send()
 }

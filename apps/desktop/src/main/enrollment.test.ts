@@ -763,4 +763,31 @@ describe("EnrollmentModule", () => {
       "wss://mac-mini.tail1234.ts.net/v1/runner-gateway",
     );
   });
+
+  it("preserves appMode=gateway and standaloneGatewaySetup=true during standalone upgrade enrollment until GatewayModeController commits (P1-2)", async () => {
+    const { enrollment, host, credentials } = setupModule(
+      {},
+      "https://linger.example.com",
+      {
+        appMode: "gateway",
+        standaloneGatewaySetup: true,
+      },
+    );
+    await host.start();
+    try {
+      const enrolled = await enrollment.enroll();
+      expect(enrolled.computerId).toBe("computer_1");
+      expect(credentials.read()?.computerId).toBe("computer_1");
+      const cfg = host.ctx.config.get();
+      expect(cfg.computerId).toBe("computer_1");
+      expect(cfg.tenantId).toBe("tenant_acme");
+      expect(cfg.ownerActorId).toBe("actor_ann");
+      // Enrollment MUST NOT prematurely flip appMode or standaloneGatewaySetup;
+      // GatewayModeController.completeStandaloneUpgrade is the single commit point.
+      expect(cfg.appMode).toBe("gateway");
+      expect(cfg.standaloneGatewaySetup).toBe(true);
+    } finally {
+      await host.stop("quit");
+    }
+  });
 });

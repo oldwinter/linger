@@ -3371,6 +3371,7 @@ const stagePiComputerTools = async (root: string): Promise<void> => {
       "pi-mcp.mjs",
       "pi-ui-obs-meta.mjs",
       "pi-ui-compaction.mjs",
+      "pi-compaction-fallback.mjs",
       "pi-ui-masking.mjs",
       "pi-think-gears.mjs",
       "pi-incomplete-response.mjs",
@@ -3749,7 +3750,10 @@ const processCodexScript = (hang: string, mode: CodexMode): string => {
   );
 };
 
-const openProcessHarness = async (mode: CodexMode) => {
+const openProcessHarness = async (
+  mode: CodexMode,
+  enabledRuntimes?: readonly string[],
+) => {
   const root = await mkdtemp(path.join(os.tmpdir(), "operation-recovery-"));
   const binary = path.join(root, "daemon");
   const state = path.join(root, "state");
@@ -3867,14 +3871,15 @@ const openProcessHarness = async (mode: CodexMode) => {
   const waitOnline = async (target: RunnerGateway) => {
     await vi.waitFor(
       () => {
-        if (errors.length)
-          throw new Error(`${errors.map(String).join(",")}; ${daemonStderr}`);
+        if (errors.length) return;
         expect(connectedComputers(target, computerId)[0]?.status).toBe(
           "online",
         );
       },
       { timeout: 60_000 },
     );
+    if (errors.length)
+      throw new Error(`${errors.map(String).join(",")}; ${daemonStderr}`);
   };
   const startDaemonProcess = (): void => {
     child = startDaemon(binary, config, root, (value) => {
@@ -3932,6 +3937,7 @@ const openProcessHarness = async (mode: CodexMode) => {
   const h = {
     root,
     state,
+    placement,
     codex,
     hang,
     sent,
@@ -3997,6 +4003,7 @@ const openProcessHarness = async (mode: CodexMode) => {
         JSON.stringify({
           runner_id: computerId,
           display_name: "Recovery fixture",
+          enabled_runtimes: enabledRuntimes,
           gateway: {
             url: `ws://127.0.0.1:${(server.address() as AddressInfo).port}/v1/runner-gateway`,
             token_file: credential,
@@ -4060,8 +4067,13 @@ const openProcessHarness = async (mode: CodexMode) => {
     async restartDaemon(
       signal: "SIGTERM" | "SIGKILL" = "SIGTERM",
     ): Promise<void> {
+      const previousPeer = peer;
       await stopDaemon(signal);
       startDaemonProcess();
+      // The OS can report process exit before the Gateway sees socket close.
+      await vi.waitFor(() => expect(peer).not.toBe(previousPeer), {
+        timeout: 60_000,
+      });
       await waitOnline(gateway);
     },
     async close(): Promise<void> {
@@ -4080,8 +4092,9 @@ type ProcessHarness = Awaited<ReturnType<typeof openProcessHarness>>;
 const withProcessHarness = async (
   mode: CodexMode,
   body: (h: ProcessHarness) => Promise<void>,
+  enabledRuntimes?: readonly string[],
 ): Promise<void> => {
-  const h = await openProcessHarness(mode);
+  const h = await openProcessHarness(mode, enabledRuntimes);
   try {
     await h.boot();
     await body(h);
@@ -4089,6 +4102,109 @@ const withProcessHarness = async (
     await h.close();
   }
 };
+
+processTest(
+  "the Go Daemon publishes a Skill-only plugin and restores owner consent across restart",
+  async () => {
+    await withProcessHarness(
+      "fast",
+      async (h) => {
+        const { computerId, tenantId, ownerActorId } = h.placement;
+        const target = {
+          computerId,
+          tenantId,
+          ownerActorId,
+          pluginId: "notes",
+        };
+        const plugin = path.join(h.root, ".lingerx", "plugins", "notes");
+        const skill = path.join(plugin, "skills", "notes", "SKILL.md");
+        const mounted = path.join(
+          h.root,
+          "state",
+          "active-skills",
+          "notes",
+          "SKILL.md",
+        );
+        const contents =
+          "---\nname: notes\ndescription: Read project notes\n---\nRead local notes.";
+        await mkdir(path.dirname(skill), { recursive: true, mode: 0o700 });
+        await writeFile(skill, contents, { mode: 0o600 });
+        await writeFile(
+          path.join(plugin, "manifest.json"),
+          JSON.stringify({ id: "notes", name: "Notes", default_enabled: true }),
+          { mode: 0o600 },
+        );
+        const inventory = () =>
+          testRegistryOf(h.gateway).recorded(computerId)?.pluginInventory
+            ?.plugins;
+        await vi.waitFor(() => expect(inventory()).toBeDefined(), {
+          timeout: 10000,
+        });
+        const initial = await h.gateway.configurePlugin(target);
+        expect(initial.enabled).toBe(false);
+        expect(initial.fingerprint).toMatch(/^[0-9a-f]{64}$/);
+        await expect(readFile(mounted)).rejects.toMatchObject({
+          code: "ENOENT",
+        });
+        const approved = { ...target, fingerprint: initial.fingerprint };
+        const active = await h.gateway.configurePlugin({
+          ...approved,
+          enabled: true,
+        });
+        expect(active.skills?.map((skill) => skill.name)).toEqual(["notes"]);
+        await vi.waitFor(
+          () =>
+            expect(inventory()).toMatchObject([
+              { id: "notes", enabled: true, fingerprint: initial.fingerprint },
+            ]),
+          { timeout: 10000 },
+        );
+        await h.restartDaemon("SIGKILL");
+        await vi.waitFor(
+          () =>
+            expect(inventory()).toMatchObject([
+              {
+                id: "notes",
+                enabled: true,
+                fingerprint: initial.fingerprint,
+                skills: [{ name: "notes" }],
+              },
+            ]),
+          { timeout: 10000 },
+        );
+        expect(await readFile(mounted, "utf8")).toBe(contents);
+        expect((await h.gateway.configurePlugin(target)).enabled).toBe(true);
+        await writeFile(skill, contents + " Updated.");
+        await expect(
+          h.gateway.configurePlugin({ ...approved, enabled: true }),
+        ).rejects.toMatchObject({ code: "LOCAL_PLUGIN_INVALID_CONFIG" });
+        const changed = await h.gateway.configurePlugin(target);
+        expect(changed.fingerprint).not.toBe(initial.fingerprint);
+        expect(changed.enabled).toBe(false);
+        await expect(readFile(mounted)).rejects.toMatchObject({
+          code: "ENOENT",
+        });
+        await h.gateway.configurePlugin({
+          ...target,
+          fingerprint: changed.fingerprint,
+          uninstall: true,
+        });
+        await vi.waitFor(() => expect(inventory()).toEqual([]), {
+          timeout: 10000,
+        });
+        await expect(readFile(skill)).rejects.toMatchObject({ code: "ENOENT" });
+        expect(
+          testRegistryOf(h.gateway)
+            .recorded(computerId)
+            ?.runtimeDiagnostics.map((item) => item.type),
+        ).toEqual(["codex"]);
+        expect(h.errors).toEqual([]);
+      },
+      ["codex"],
+    );
+  },
+  120_000,
+);
 
 const seen = (
   events: ReturnType<typeof observeOperationEvents>,

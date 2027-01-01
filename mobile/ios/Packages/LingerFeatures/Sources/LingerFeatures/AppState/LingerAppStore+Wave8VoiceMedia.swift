@@ -202,6 +202,30 @@ extension LingerAppStore {
         Task { await companionSurfacesController.loadPinnedCards(refresh: true) }
     }
 
+    public func openPersonalPulse() {
+        syncWave8ControllersWithCurrentScope()
+        moreSubPage = .home
+        activeTab = .more
+        route = .main(.more)
+        if moreNavigationPath.last != .personalPulse {
+            moreNavigationPath.append(.personalPulse)
+        }
+        let workspace = currentWorkspace
+        Task { await personalPulseController.loadBrief(refresh: false, workspace: workspace) }
+    }
+
+    public func openVoiceVocabulary() {
+        syncWave8ControllersWithCurrentScope()
+        moreSubPage = .settings
+        activeTab = .more
+        route = .main(.more)
+        if moreNavigationPath.last != .voiceVocabulary {
+            moreNavigationPath.append(.voiceVocabulary)
+        }
+        let workspace = currentWorkspace
+        Task { await voiceVocabularyController.loadSettings(refresh: false, workspace: workspace) }
+    }
+
     /// Pins a chat message directly as a Graphite live card in the Pinned Cards wall (PR #543).
     public func pinMessageAsCard(roomId: String, message: MessageDTO) async {
         guard let workspace = currentWorkspace else { return }
@@ -262,6 +286,16 @@ extension LingerAppStore {
         }
     }
 
+    public func openRoomsListFromCompanionSurface() {
+        companionSurfacesController.dismissQuickTalk()
+        moreNavigationPath.removeAll()
+        chatNavigationPath.removeAll()
+        selectHome(.sessions)
+        if activeTab != .rooms || route != .main(.rooms) {
+            selectTab(.rooms)
+        }
+    }
+
     public func isCurrentlyOnWorldRadioScreen() -> Bool {
         activeTab == .more && moreNavigationPath.last == .worldRadio
     }
@@ -271,6 +305,8 @@ extension LingerAppStore {
     public func syncWave8ControllersWithCurrentScope() {
         let scopeKey = core.identityScopeKey(nativeCoreActive: diagnostics.isNativeActive)
         companionSurfacesController.syncScope(scopeKey)
+        personalPulseController.syncScope(scopeKey)
+        voiceVocabularyController.syncScope(scopeKey)
     }
 
     internal func retainActiveVoiceWorkspaceLease(
@@ -377,6 +413,8 @@ extension LingerAppStore {
             audioFocusCoordinator.reset()
         }
         companionSurfacesController.reset()
+        personalPulseController.reset()
+        voiceVocabularyController.reset()
         commuteCreationTarget = nil
         debugOpenPinnedCardEditor = false
         _ = worldRadioController.pauseForAudioFocus()

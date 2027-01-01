@@ -1022,6 +1022,7 @@ export async function handleNextQuestionStep(options: {
           sendAuth,
           armer.beforePhysicalSend,
           armer.disarmBeforeRetryWait,
+          ["question", card.decisionId, card.currentIndex, i].join(":"),
         );
         const armResult = armer.getResult();
         if (armResult?.status === "conflict") {
@@ -1210,6 +1211,7 @@ export async function handleNextQuestionStep(options: {
           sendAuth,
           armer.beforePhysicalSend,
           armer.disarmBeforeRetryWait,
+          ["question", card.decisionId, card.currentIndex, i].join(":"),
         );
         const armResult = armer.getResult();
         if (armResult?.status === "conflict") {

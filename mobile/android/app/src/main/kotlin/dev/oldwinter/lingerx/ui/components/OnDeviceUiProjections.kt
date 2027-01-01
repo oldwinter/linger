@@ -24,6 +24,7 @@ import dev.oldwinter.lingerx.ondevice.ModelArtifactFormat
 import dev.oldwinter.lingerx.ondevice.ModelArtifactRole
 import dev.oldwinter.lingerx.ondevice.ModelDownloadProgress
 import dev.oldwinter.lingerx.ondevice.OnDeviceEngineFamily
+import dev.oldwinter.lingerx.ondevice.OnDeviceEngineRouter
 import dev.oldwinter.lingerx.ondevice.OnDeviceModelCatalog
 import dev.oldwinter.lingerx.ondevice.OnDeviceModelSpec
 import dev.oldwinter.lingerx.ondevice.OnDeviceUiState
@@ -133,9 +134,93 @@ object OnDeviceUiProjections {
         UNSUPPORTED,
     }
 
+    enum class InferPackBannerMode {
+        BUNDLED_APP_UPDATE,
+        UPGRADE_EXISTING,
+        REMOVING_PACK,
+        MISSING_INSTALL,
+    }
+
+    fun resolveInferPackBannerMode(
+        guidance: InferPackGuidanceProjection,
+        packPhase: NativePackPhase? = null,
+        upgradeInFlight: Boolean = false,
+    ): InferPackBannerMode = when {
+        guidance.requiresAppPackageUpdate -> InferPackBannerMode.BUNDLED_APP_UPDATE
+        packPhase == NativePackPhase.REMOVING || guidance.isRemoving -> InferPackBannerMode.REMOVING_PACK
+        guidance.needsUpgrade -> InferPackBannerMode.UPGRADE_EXISTING
+        upgradeInFlight &&
+            guidance.status != InferPackUpgradeStatus.UP_TO_DATE &&
+            guidance.status != InferPackUpgradeStatus.UNSUPPORTED ->
+            InferPackBannerMode.UPGRADE_EXISTING
+        else -> InferPackBannerMode.MISSING_INSTALL
+    }
+
+    enum class InlineInferPackActionKind {
+        NONE,
+        START_INSTALL,
+        OPEN_INSTALL_PERMISSION,
+        INSTALL_STAGED,
+        RETRY_INSTALL,
+    }
+
+    fun resolveInlineInferPackAction(
+        pack: NativePackUiState,
+        guidance: InferPackGuidanceProjection,
+    ): InlineInferPackActionKind {
+        if (pack.isReady || pack.isBusy) return InlineInferPackActionKind.NONE
+        if (guidance.status == InferPackUpgradeStatus.UNSUPPORTED ||
+            guidance.requiresAppPackageUpdate
+        ) {
+            return InlineInferPackActionKind.NONE
+        }
+        return when (pack.phase) {
+            NativePackPhase.PERMISSION_REQUIRED -> InlineInferPackActionKind.OPEN_INSTALL_PERMISSION
+            NativePackPhase.READY_TO_INSTALL -> InlineInferPackActionKind.INSTALL_STAGED
+            NativePackPhase.ERROR -> InlineInferPackActionKind.RETRY_INSTALL
+            NativePackPhase.NOT_INSTALLED -> InlineInferPackActionKind.START_INSTALL
+            NativePackPhase.READY,
+            NativePackPhase.RESOLVING,
+            NativePackPhase.DOWNLOADING,
+            NativePackPhase.VERIFYING,
+            NativePackPhase.INSTALLING,
+            NativePackPhase.REMOVING,
+            NativePackPhase.UNSUPPORTED_DEVICE,
+            NativePackPhase.COMING_SOON,
+            -> InlineInferPackActionKind.NONE
+        }
+    }
+
+    enum class ModelRowPackCue {
+        NONE,
+        UNSUPPORTED_API,
+        NEEDS_PACK_INSTALL,
+    }
+
+    private fun isFastGgmlUnsupported(hardware: DeviceHardwareProfile?, pack: NativePackUiState?): Boolean =
+        pack?.phase == NativePackPhase.UNSUPPORTED_DEVICE ||
+            (hardware != null && hardware.androidApiLevel > 0 &&
+                (hardware.androidApiLevel < MIN_FAST_GGML_API || !hardware.supportsFastGgmlEngine))
+
+    fun resolveModelRowPackCue(
+        spec: OnDeviceModelSpec,
+        isDownloaded: Boolean,
+        isLoaded: Boolean,
+        hardware: DeviceHardwareProfile,
+        inferPack: NativePackUiState,
+    ): ModelRowPackCue {
+        if (!isDownloaded || isLoaded) return ModelRowPackCue.NONE
+        if (OnDeviceEngineRouter.resolveEngineFamily(spec) != OnDeviceEngineFamily.LINGER_FAST_GGML) {
+            return ModelRowPackCue.NONE
+        }
+        if (isFastGgmlUnsupported(hardware, inferPack)) return ModelRowPackCue.UNSUPPORTED_API
+        return if (!inferPack.isReady) ModelRowPackCue.NEEDS_PACK_INSTALL else ModelRowPackCue.NONE
+    }
+
     enum class InferPackUpgradeTriggerAction {
         NO_OP_BUNDLED_APP_UPDATE_REQUIRED,
         OPEN_INSTALL_PERMISSION,
+        INSTALL_STAGED,
         REMOVE_THEN_INSTALL,
         START_INSTALL_DIRECT,
     }
@@ -146,10 +231,16 @@ object OnDeviceUiProjections {
         CLEAR_ONLY,
     }
 
-    data class PendingPackUpgradeState(
-        val pendingAfterRemove: Boolean = false,
-        val observedRemoving: Boolean = false,
-    )
+    enum class PendingPackUpgradeState {
+        IDLE,
+        AWAITING_REMOVAL,
+        REMOVING,
+        INSTALLING_REPLACEMENT;
+
+        val pendingAfterRemove: Boolean get() = this == AWAITING_REMOVAL || this == REMOVING
+        val observedRemoving: Boolean get() = this == REMOVING
+        val upgradeInFlight: Boolean get() = this != IDLE
+    }
 
     data class InferPackGuidanceProjection(
         val status: InferPackUpgradeStatus,
@@ -162,6 +253,7 @@ object OnDeviceUiProjections {
         val signatureVerified: Boolean,
         val canReplaceSplitInPlace: Boolean,
         val requiresAppPackageUpdate: Boolean = false,
+        val isRemoving: Boolean = false,
     )
 
     /**
@@ -194,19 +286,29 @@ object OnDeviceUiProjections {
     fun beginInferPackUpgrade(
         guidance: InferPackGuidanceProjection,
         canRequestInstalls: Boolean,
+        packPhase: NativePackPhase? = null,
     ): Pair<PendingPackUpgradeState, InferPackUpgradeTriggerAction> {
+        if (packPhase == NativePackPhase.PERMISSION_REQUIRED ||
+            packPhase == NativePackPhase.READY_TO_INSTALL
+        ) {
+            return PendingPackUpgradeState.IDLE to if (canRequestInstalls) {
+                InferPackUpgradeTriggerAction.INSTALL_STAGED
+            } else {
+                InferPackUpgradeTriggerAction.OPEN_INSTALL_PERMISSION
+            }
+        }
         if (guidance.needsUpgrade && !guidance.canReplaceSplitInPlace) {
-            return PendingPackUpgradeState() to InferPackUpgradeTriggerAction.NO_OP_BUNDLED_APP_UPDATE_REQUIRED
+            return PendingPackUpgradeState.IDLE to InferPackUpgradeTriggerAction.NO_OP_BUNDLED_APP_UPDATE_REQUIRED
         }
         if (guidance.needsUpgrade && guidance.canReplaceSplitInPlace) {
             return if (!canRequestInstalls) {
-                PendingPackUpgradeState() to InferPackUpgradeTriggerAction.OPEN_INSTALL_PERMISSION
+                PendingPackUpgradeState.IDLE to InferPackUpgradeTriggerAction.OPEN_INSTALL_PERMISSION
             } else {
-                PendingPackUpgradeState(pendingAfterRemove = true, observedRemoving = false) to
+                PendingPackUpgradeState.AWAITING_REMOVAL to
                     InferPackUpgradeTriggerAction.REMOVE_THEN_INSTALL
             }
         }
-        return PendingPackUpgradeState() to InferPackUpgradeTriggerAction.START_INSTALL_DIRECT
+        return PendingPackUpgradeState.IDLE to InferPackUpgradeTriggerAction.START_INSTALL_DIRECT
     }
 
     /**
@@ -222,16 +324,18 @@ object OnDeviceUiProjections {
         phase: NativePackPhase,
     ): Pair<PendingPackUpgradeState, PendingPackUpgradeAction> {
         if (!state.pendingAfterRemove) {
-            return state to PendingPackUpgradeAction.NONE
+            val finished = phase == NativePackPhase.READY || phase == NativePackPhase.UNSUPPORTED_DEVICE ||
+                phase == NativePackPhase.COMING_SOON
+            return (if (finished) PendingPackUpgradeState.IDLE else state) to PendingPackUpgradeAction.NONE
         }
         return when (phase) {
             NativePackPhase.REMOVING ->
-                state.copy(observedRemoving = true) to PendingPackUpgradeAction.NONE
+                PendingPackUpgradeState.REMOVING to PendingPackUpgradeAction.NONE
             NativePackPhase.NOT_INSTALLED ->
-                PendingPackUpgradeState() to PendingPackUpgradeAction.START_INSTALL_AND_CLEAR
+                PendingPackUpgradeState.INSTALLING_REPLACEMENT to PendingPackUpgradeAction.START_INSTALL_AND_CLEAR
             NativePackPhase.READY ->
                 if (state.observedRemoving) {
-                    PendingPackUpgradeState() to PendingPackUpgradeAction.CLEAR_ONLY
+                    PendingPackUpgradeState.IDLE to PendingPackUpgradeAction.CLEAR_ONLY
                 } else {
                     state to PendingPackUpgradeAction.NONE
                 }
@@ -244,7 +348,7 @@ object OnDeviceUiProjections {
             NativePackPhase.DOWNLOADING,
             NativePackPhase.VERIFYING,
             NativePackPhase.INSTALLING,
-            -> PendingPackUpgradeState() to PendingPackUpgradeAction.CLEAR_ONLY
+            -> PendingPackUpgradeState.IDLE to PendingPackUpgradeAction.CLEAR_ONLY
         }
     }
 
@@ -814,10 +918,11 @@ object OnDeviceUiProjections {
         spec: OnDeviceModelSpec?,
         inferPack: NativePackUiState?,
         targetEngineVersion: String = INFER_PACK_BASE_PINNED_ENGINE_VERSION,
+        hardware: DeviceHardwareProfile? = null,
     ): EngramOffloadProjection {
         val rawTarget = targetEngineVersion.trim()
         val targetVer = stripSingleLeadingV(rawTarget)
-        if (!supportsNativeIq4NlEngramOffload(spec)) {
+        if (isFastGgmlUnsupported(hardware, inferPack) || !supportsNativeIq4NlEngramOffload(spec)) {
             return EngramOffloadProjection(
                 status = EngramOffloadUiStatus.NOT_APPLICABLE,
                 isApplicable = false,
@@ -992,15 +1097,13 @@ object OnDeviceUiProjections {
         inferPack: NativePackUiState,
         targetEngineVersion: String = INFER_PACK_BASE_PINNED_ENGINE_VERSION,
     ): InferPackGuidanceProjection {
-        val apiBelowMin = hardware.androidApiLevel in 1 until MIN_FAST_GGML_API ||
-            (!hardware.supportsFastGgmlEngine && hardware.androidApiLevel > 0)
         val rawInstalled = inferPack.engineVersion.trim()
         val rawTarget = targetEngineVersion.trim()
         val installedVer = stripSingleLeadingV(rawInstalled)
         val targetVer = stripSingleLeadingV(rawTarget)
 
         val status = when {
-            apiBelowMin || inferPack.phase == NativePackPhase.UNSUPPORTED_DEVICE ->
+            isFastGgmlUnsupported(hardware, inferPack) ->
                 InferPackUpgradeStatus.UNSUPPORTED
             inferPack.isBusy ->
                 InferPackUpgradeStatus.IN_PROGRESS
@@ -1038,6 +1141,7 @@ object OnDeviceUiProjections {
             signatureVerified = inferPack.isReady && !inferPack.installedSha256.isNullOrBlank(),
             canReplaceSplitInPlace = canReplace,
             requiresAppPackageUpdate = needsUpgrade && !canReplace,
+            isRemoving = inferPack.phase == NativePackPhase.REMOVING,
         )
     }
 
@@ -1108,7 +1212,8 @@ object OnDeviceUiProjections {
         val apiBelowMin = hardware.androidApiLevel in 1 until MIN_FAST_GGML_API ||
             (!hardware.supportsFastGgmlEngine && hardware.androidApiLevel > 0)
         val inferPackGuidance = projectInferPackGuidance(hardware, inferPack)
-        val inferPackReady = inferPack.isReady && !inferPackGuidance.needsUpgrade
+        val inferPackReady = inferPack.phase == NativePackPhase.READY &&
+            inferPackGuidance.status == InferPackUpgradeStatus.UP_TO_DATE
         val showSimpleCta = !apiBelowMin &&
             hardware.supportsFastGgmlEngine &&
             !inferPack.isReady &&
@@ -1129,7 +1234,7 @@ object OnDeviceUiProjections {
             activeBackend = activeBackend,
             engineFamily = engineFamily,
         )
-        val dimensityParallel = hardware.isMediaTek && !hardware.isQualcomm &&
+        val dimensityParallel = inferPackReady && hardware.isMediaTek && !hardware.isQualcomm &&
             ((hardware.vulkanSupported && !hardware.vulkanBlacklisted) || hardware.hasSme2 || hardware.hasI8mm || hardware.hasDotProd)
 
         return HardwareHealthProjection(
@@ -1308,6 +1413,8 @@ object OnDeviceUiProjections {
         val isElasticMoeCurrentlyLoaded: Boolean,
         val recommendedAlternativeModelId: String?,
         val engramOffload: EngramOffloadProjection = EngramOffloadProjection(),
+        val missingInferPackBase: Boolean = false,
+        val unsupportedApiForFastGgml: Boolean = false,
     )
 
     /**
@@ -1505,7 +1612,7 @@ object OnDeviceUiProjections {
             recommendedAlternativeModelId = recommendedAlt,
             requiredArtifactCount = reqCount,
             optionalArtifactCount = optCount,
-            engramOffload = projectEngramOffload(spec, inferPack),
+            engramOffload = projectEngramOffload(spec, inferPack, hardware = hardware),
         )
     }
 
@@ -1759,7 +1866,7 @@ object OnDeviceUiProjections {
             allowed = effectiveAllowed,
             blockReason = result.blockReason,
             blockKind = blockKind,
-            engramOffload = projectEngramOffload(spec, inferPack),
+            engramOffload = projectEngramOffload(spec, inferPack, hardware = hardware),
         )
     }
 
@@ -1789,14 +1896,19 @@ object OnDeviceUiProjections {
                 spec.estimatedRamMb > 0 &&
                 availRamMb < (spec.estimatedRamMb * 0.85).toLong()
             )
-        val packGuidance = if (spec.engineFamily == OnDeviceEngineFamily.LINGER_FAST_GGML) {
+        val isFastGgml = OnDeviceEngineRouter.resolveEngineFamily(spec) == OnDeviceEngineFamily.LINGER_FAST_GGML
+        val packGuidance = if (isFastGgml) {
             projectInferPackGuidance(hardware, inferPack)
         } else {
             null
         }
-        val needsPackUpgrade = packGuidance?.needsInstallOrUpgradeForPhase2Moe == true &&
+        val apiUnsupported = packGuidance?.status == InferPackUpgradeStatus.UNSUPPORTED
+        val missingInferPack = isFastGgml && !apiUnsupported && !inferPack.isReady
+        val needsPackUpgrade = packGuidance != null &&
+            inferPack.isReady &&
+            packGuidance.needsUpgrade &&
             isPhase2MoeFlagshipSpec(spec)
-        val allowed = !blockedBy8Gb && !blockedByQ2
+        val allowed = !blockedBy8Gb && !blockedByQ2 && !missingInferPack && !apiUnsupported
         val recAlt = when {
             blockedBy8Gb -> OnDeviceModelCatalog.SPARK_X2_6_4B_ID
             is35b -> OnDeviceModelCatalog.MINICPM5_15B_Q4_ID
@@ -1820,7 +1932,9 @@ object OnDeviceUiProjections {
             canFreeMemoryAction = loadedModelSpec != null,
             isElasticMoeCurrentlyLoaded = isElasticMoeCurrentlyLoaded,
             recommendedAlternativeModelId = recAlt,
-            engramOffload = projectEngramOffload(spec, inferPack),
+            engramOffload = projectEngramOffload(spec, inferPack, hardware = hardware),
+            missingInferPackBase = missingInferPack,
+            unsupportedApiForFastGgml = apiUnsupported,
         )
     }
 
@@ -2102,7 +2216,7 @@ object OnDeviceUiProjections {
             null
         }
         val loadedSpec = state.loadedModelId?.let { id -> state.allModels.firstOrNull { it.id == id } }
-        val engramOffload = projectEngramOffload(loadedSpec, state.inferPack)
+        val engramOffload = projectEngramOffload(loadedSpec, state.inferPack, hardware = state.hardware)
 
         val totalRamMb = (state.hardware.totalRamBytes / (1024L * 1024L))
             .coerceIn(1L, Int.MAX_VALUE.toLong())

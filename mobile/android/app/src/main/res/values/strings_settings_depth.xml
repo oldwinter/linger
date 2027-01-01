@@ -216,6 +216,36 @@
     <string name="sdepth_edge_toast_bridge_ready">Bridge connected (%1$s)</string>
     <string name="sdepth_edge_toast_bridge_fallback">Bridge unreachable; using built-in engine</string>
     <string name="sdepth_edge_toast_reindexed">Reindexed %1$d cached embeddings</string>
+    <string name="sdepth_edge_stream_title">Offline emergency assist</string>
+    <string name="sdepth_edge_stream_subtitle">Stream grounded answers locally with instant stop control.</string>
+    <string name="sdepth_edge_stream_prompt_label">Ask local cache</string>
+    <string name="sdepth_edge_stream_prompt_placeholder">Ask about cached notes, routines, memory, or wiki...</string>
+    <string name="sdepth_edge_stream_source_all">All</string>
+    <string name="sdepth_edge_stream_source_memory">Memory</string>
+    <string name="sdepth_edge_stream_source_wiki">Wiki</string>
+    <string name="sdepth_edge_stream_source_routine">Routines</string>
+    <string name="sdepth_edge_stream_source_note">Notes</string>
+    <string name="sdepth_edge_stream_ask_btn">Ask offline</string>
+    <string name="sdepth_edge_stream_stop_btn">Stop</string>
+    <string name="sdepth_edge_stream_retry_btn">Retry</string>
+    <string name="sdepth_edge_stream_clear_btn">Clear</string>
+    <string name="sdepth_edge_stream_status_starting">Starting local stream...</string>
+    <string name="sdepth_edge_stream_status_streaming">Streaming locally...</string>
+    <string name="sdepth_edge_stream_status_stopped">Stopped</string>
+    <string name="sdepth_edge_stream_status_completed">Completed</string>
+    <string name="sdepth_edge_stream_status_failed">Stream interrupted</string>
+    <string name="sdepth_edge_stream_stopped_note">Generation stopped early. Partial answer preserved.</string>
+    <string name="sdepth_edge_stream_engine_bridge">On-device model (%1$s)</string>
+    <string name="sdepth_edge_stream_engine_fallback">Built-in offline fallback</string>
+    <string name="sdepth_edge_stream_citations_title">Local cache sources (%1$d)</string>
+    <string name="sdepth_edge_stream_latency_meta">%1$d chars \u00B7 %2$d ms</string>
+    <string name="sdepth_edge_stream_disabled_hint">Turn on Offline emergency assist above to stream answers locally.</string>
+    <string name="sdepth_edge_stream_err_incomplete">Local model stream ended before completion.</string>
+    <string name="sdepth_edge_stream_err_line_too_large">Local model stream exceeded safety frame size limits.</string>
+    <string name="sdepth_edge_stream_err_timeout">Local model stream timed out while waiting for tokens.</string>
+    <string name="sdepth_edge_stream_err_aborted">Local model stream aborted with an error.</string>
+    <string name="sdepth_edge_stream_err_unavailable">Local inference runtime is unavailable.</string>
+    <string name="sdepth_edge_stream_err_generic">Offline streaming could not finish. Try again.</string>
 
     <!-- 5. Privacy Router -->
     <string name="sdepth_privacy_title">Privacy Router</string>

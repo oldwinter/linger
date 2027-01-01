@@ -1,5 +1,5 @@
 import { Scissor01Icon } from "@hugeicons/core-free-icons";
-import { useMemo } from "react";
+import { memo, useMemo } from "react";
 
 import { Icon } from "@/components/ui/icon";
 import { useDocumentVisibility } from "@/features/live-studio/queries";
@@ -12,6 +12,7 @@ import { cn } from "@/lib/cn";
 import {
   computeHandoffWireGeometry,
   deriveHandoffWireVisualState,
+  findClearWirePillPosition,
   resolveWireEndpointNodeId,
   safeWirePendingRuns,
   type HandoffWireVisualState,
@@ -19,12 +20,20 @@ import {
 import { truncateCodePoints } from "./ops-canvas-model";
 import { opsCanvasMessages as m } from "./ops-canvas.messages";
 import type {
+  OpsCanvasGroupGeometry,
   OpsCanvasHandoffRunReceipt,
   OpsCanvasHandoffWire,
   OpsCanvasNode,
   OpsCanvasNodeGeometry,
   OpsCanvasProjectedNode,
+  OpsCanvasWorldRect,
 } from "./ops-canvas-types";
+import {
+  OPS_CANVAS_RESIZE_HANDLE_INSET,
+  OPS_CANVAS_RESIZE_HANDLE_SIZE,
+} from "./ops-canvas-viewport";
+
+const HANDOFF_WIRE_FLOW_STYLE = `@keyframes ops-canvas-wire-dash{from{stroke-dashoffset:22}to{stroke-dashoffset:0}}.ops-canvas-wire-flow{animation:ops-canvas-wire-dash 1.4s linear infinite}[data-paused="true"] .ops-canvas-wire-flow{animation-play-state:paused}@media (prefers-reduced-motion:reduce){.ops-canvas-wire-flow{animation:none!important}}`;
 
 function visualStateStrokeToken(state: HandoffWireVisualState): string {
   switch (state) {
@@ -109,6 +118,11 @@ export interface OpsCanvasHandoffWireLayerProps {
   readonly nodes: readonly OpsCanvasNode[];
   readonly projectedById: ReadonlyMap<string, OpsCanvasProjectedNode>;
   readonly geometries: ReadonlyMap<string, OpsCanvasNodeGeometry>;
+  readonly groups?: readonly OpsCanvasGroupGeometry[];
+  readonly measuredHeights?: ReadonlyMap<string, number>;
+  readonly stageBounds?: OpsCanvasWorldRect;
+  readonly visibleBounds?: OpsCanvasWorldRect;
+  readonly spotlightNodeId?: string | null;
   readonly cardWidth: number;
   readonly cardHeight: number;
   readonly compact: boolean;
@@ -129,11 +143,27 @@ interface ResolvedWireItem {
   readonly toNodeId: string;
   readonly pairKey: string;
   readonly curve: ReturnType<typeof computeHandoffWireGeometry>;
+  readonly pillPosition: { readonly x: number; readonly y: number };
   readonly pendingApprovalRun: OpsCanvasHandoffRunReceipt | null;
   readonly visualState: HandoffWireVisualState;
 }
 
-function HandoffWirePillsOverlay({
+function curveIntersectsBounds(
+  curve: ReturnType<typeof computeHandoffWireGeometry>,
+  bounds: OpsCanvasWorldRect,
+): boolean {
+  // Convex hull of all four cubic Bezier control points plus pill clearance
+  // guarantees strictly conservative culling even with high parallel lane counts.
+  const pad = 120;
+  return (
+    curve.minX - pad <= bounds.maxX &&
+    curve.maxX + pad >= bounds.minX &&
+    curve.minY - pad <= bounds.maxY &&
+    curve.maxY + pad >= bounds.minY
+  );
+}
+
+const HandoffWirePillsOverlay = memo(function HandoffWirePillsOverlay({
   compact,
   onInspectWire,
   onOpenHandoffApproval,
@@ -142,12 +172,14 @@ function HandoffWirePillsOverlay({
   readOnly,
   resolvedItems,
   selectedWireId,
+  spotlightNodeId,
 }: {
   readonly resolvedItems: readonly ResolvedWireItem[];
   readonly projectedById: ReadonlyMap<string, OpsCanvasProjectedNode>;
   readonly compact: boolean;
   readonly readOnly: boolean;
   readonly selectedWireId: string | null;
+  readonly spotlightNodeId: string | null;
   readonly onInspectWire: (wireId: string) => void;
   readonly onOpenHandoffApproval: (
     wire: OpsCanvasHandoffWire,
@@ -159,19 +191,27 @@ function HandoffWirePillsOverlay({
   const t = useT();
   return (
     <div
-      className="pointer-events-none absolute left-0 top-0 z-[15]"
+      className="pointer-events-none absolute left-0 top-0"
       data-testid="ops-canvas-handoff-pills"
     >
       {resolvedItems.map(
         ({
-          curve,
           fromNodeId,
           pendingApprovalRun,
+          pillPosition,
           toNodeId,
           visualState,
           wire,
         }) => {
           const isSelected = selectedWireId === wire.wireId;
+          const isSpotlightConnected =
+            !spotlightNodeId ||
+            isSelected ||
+            fromNodeId === spotlightNodeId ||
+            toNodeId === spotlightNodeId;
+          const isActionableApproval =
+            visualState === "awaiting_approval" && Boolean(pendingApprovalRun);
+          const isDimmed = Boolean(spotlightNodeId) && !isSpotlightConnected;
           const sourceTitle = truncateCodePoints(
             projectedById.get(fromNodeId)?.title ?? wire.source.id,
             20,
@@ -181,6 +221,20 @@ function HandoffWirePillsOverlay({
             20,
           );
 
+          const pillTransformStyle = {
+            left: 0,
+            top: 0,
+            transform: `translate3d(${pillPosition.x}px, ${pillPosition.y}px, 0) translate(-50%, -50%)`,
+          };
+
+          const pillZIndex = isActionableApproval
+            ? 26
+            : isDimmed
+              ? 5
+              : isSelected || (Boolean(spotlightNodeId) && isSpotlightConnected)
+                ? 19
+                : 8;
+
           if (compact) {
             return (
               <button
@@ -189,11 +243,25 @@ function HandoffWirePillsOverlay({
                   target: targetTitle,
                 })}
                 className={cn(
-                  "pointer-events-auto absolute flex size-[18px] items-center justify-center rounded-full border shadow-sm transition-transform hover:scale-110 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                  "absolute flex size-[18px] items-center justify-center rounded-full border shadow-sm transition-opacity duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring motion-reduce:transition-none",
+                  isActionableApproval
+                    ? isDimmed
+                      ? "pointer-events-auto opacity-90"
+                      : "pointer-events-auto opacity-100"
+                    : isDimmed
+                      ? "pointer-events-none"
+                      : "pointer-events-auto opacity-100",
                   visualStateCompactSurface(visualState),
-                  isSelected ? "ring-2 ring-ring" : undefined,
+                  isSelected ? "ring-2" : undefined,
                 )}
                 data-ops-wire-id={wire.wireId}
+                data-ops-wire-spotlight={
+                  spotlightNodeId
+                    ? isSpotlightConnected
+                      ? "connected"
+                      : "dimmed"
+                    : "normal"
+                }
                 data-ops-wire-state={visualState}
                 data-testid={`ops-canvas-handoff-pill-${wire.wireId}`}
                 data-voice-readonly=""
@@ -207,9 +275,17 @@ function HandoffWirePillsOverlay({
                   }
                 }}
                 style={{
-                  left: `${curve.midX}px`,
-                  top: `${curve.midY}px`,
-                  transform: "translate(-50%, -50%)",
+                  ...pillTransformStyle,
+                  ...(isDimmed && !isActionableApproval
+                    ? { opacity: 0.25 }
+                    : {}),
+                  ...(isSelected
+                    ? {
+                        "--tw-ring-color":
+                          "color-mix(in oklab, var(--app-ink) 25%, transparent)",
+                      }
+                    : {}),
+                  zIndex: pillZIndex,
                 }}
                 type="button"
               >
@@ -227,23 +303,49 @@ function HandoffWirePillsOverlay({
               : visualState === "blocked" || visualState === "failed"
                 ? "border-(--app-status-danger-border) bg-app-surface"
                 : isSelected
-                  ? "border-app-border-interactive bg-app-surface ring-2 ring-ring"
-                  : "border-border bg-app-surface/95";
+                  ? "border-app-ink/60 bg-app-surface ring-2"
+                  : "border-border bg-app-surface";
+
+          const isSelectedDefaultPill =
+            isSelected &&
+            visualState !== "awaiting_approval" &&
+            visualState !== "blocked" &&
+            visualState !== "failed";
 
           return (
             <div
               className={cn(
-                "group pointer-events-auto absolute flex items-center gap-1 whitespace-nowrap rounded-full border px-2 py-0.5 text-2xs font-medium text-app-ink shadow-sm backdrop-blur-sm transition-shadow hover:shadow-md",
+                "group absolute flex items-center gap-1 whitespace-nowrap rounded-full border px-2 py-0.5 text-2xs font-medium text-app-ink shadow-sm transition-opacity duration-150 hover:shadow-md motion-reduce:transition-none",
+                isActionableApproval
+                  ? isDimmed
+                    ? "pointer-events-auto opacity-90"
+                    : "pointer-events-auto opacity-100"
+                  : isDimmed
+                    ? "pointer-events-none"
+                    : "pointer-events-auto opacity-100",
                 pillBorderClass,
               )}
               data-ops-wire-id={wire.wireId}
+              data-ops-wire-spotlight={
+                spotlightNodeId
+                  ? isSpotlightConnected
+                    ? "connected"
+                    : "dimmed"
+                  : "normal"
+              }
               data-ops-wire-state={visualState}
               data-testid={`ops-canvas-handoff-pill-${wire.wireId}`}
               key={wire.wireId}
               style={{
-                left: `${curve.midX}px`,
-                top: `${curve.midY}px`,
-                transform: "translate(-50%, -50%)",
+                ...pillTransformStyle,
+                ...(isDimmed && !isActionableApproval ? { opacity: 0.2 } : {}),
+                ...(isSelectedDefaultPill
+                  ? {
+                      "--tw-ring-color":
+                        "color-mix(in oklab, var(--app-ink) 20%, transparent)",
+                    }
+                  : {}),
+                zIndex: pillZIndex,
               }}
             >
               <button
@@ -251,7 +353,7 @@ function HandoffWirePillsOverlay({
                   source: sourceTitle,
                   target: targetTitle,
                 })}
-                className="inline-flex items-center gap-1.5 rounded-full py-0.5 text-2xs font-medium text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                className="inline-flex items-center gap-1.5 rounded-full py-0.5 text-2xs font-medium text-app-ink focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
                 data-testid={`ops-canvas-handoff-pill-body-${wire.wireId}`}
                 data-voice-readonly=""
                 onClick={(event) => {
@@ -313,226 +415,340 @@ function HandoffWirePillsOverlay({
       )}
     </div>
   );
-}
+});
 
 /**
  * Interactive SVG + midpoint pill overlay for persistent Track B2 live handoff wires.
- * Uses pure Town CSS variables and strictly gates SVG `<animate>` on tab visibility
- * and `prefers-reduced-motion: reduce`.
+ * Viewport-culled, positioned via `translate3d` without per-pill blur filter,
+ * and uses lightweight CSS dash motion gated on tab visibility and `prefers-reduced-motion`.
  */
-export function OpsCanvasHandoffWireLayer({
-  cardHeight,
-  cardWidth,
-  compact,
-  geometries,
-  nodes,
-  onInspectWire,
-  onOpenHandoffApproval,
-  onRequestCutWire,
-  projectedById,
-  readOnly,
-  selectedWireId,
-  wires,
-}: OpsCanvasHandoffWireLayerProps) {
-  const visible = useDocumentVisibility();
-  const reducedMotion = usePrefersReducedMotion();
+export const OpsCanvasHandoffWireLayer = memo(
+  function OpsCanvasHandoffWireLayer({
+    cardHeight,
+    cardWidth,
+    compact,
+    geometries,
+    groups,
+    measuredHeights,
+    nodes,
+    onInspectWire,
+    onOpenHandoffApproval,
+    onRequestCutWire,
+    projectedById,
+    readOnly,
+    selectedWireId,
+    spotlightNodeId = null,
+    stageBounds,
+    visibleBounds,
+    wires,
+  }: OpsCanvasHandoffWireLayerProps) {
+    const visible = useDocumentVisibility();
+    const reducedMotion = usePrefersReducedMotion();
 
-  const resolvedItems = useMemo(() => {
-    const resolved: {
-      readonly wire: OpsCanvasHandoffWire;
-      readonly fromNodeId: string;
-      readonly toNodeId: string;
-      readonly pairKey: string;
-    }[] = [];
+    const resolvedItems = useMemo(() => {
+      const resolved: {
+        readonly wire: OpsCanvasHandoffWire;
+        readonly fromNodeId: string;
+        readonly toNodeId: string;
+        readonly pairKey: string;
+      }[] = [];
 
-    for (const wire of wires) {
-      const fromNodeId = resolveWireEndpointNodeId(
-        wire.source,
-        geometries,
-        nodes,
-      );
-      const toNodeId = resolveWireEndpointNodeId(
-        wire.target,
-        geometries,
-        nodes,
-      );
-      if (!fromNodeId || !toNodeId || fromNodeId === toNodeId) continue;
-      const pairKey =
-        fromNodeId < toNodeId
-          ? `${fromNodeId}\0${toNodeId}`
-          : `${toNodeId}\0${fromNodeId}`;
-      resolved.push({ fromNodeId, pairKey, toNodeId, wire });
+      for (const wire of wires) {
+        const fromNodeId = resolveWireEndpointNodeId(
+          wire.source,
+          geometries,
+          nodes,
+        );
+        const toNodeId = resolveWireEndpointNodeId(
+          wire.target,
+          geometries,
+          nodes,
+        );
+        if (!fromNodeId || !toNodeId || fromNodeId === toNodeId) continue;
+        const pairKey =
+          fromNodeId < toNodeId
+            ? `${fromNodeId}\0${toNodeId}`
+            : `${toNodeId}\0${fromNodeId}`;
+        resolved.push({ fromNodeId, pairKey, toNodeId, wire });
+      }
+
+      const pairTotals = new Map<string, number>();
+      for (const item of resolved) {
+        pairTotals.set(item.pairKey, (pairTotals.get(item.pairKey) ?? 0) + 1);
+      }
+
+      const obstacleRects: {
+        readonly left: number;
+        readonly right: number;
+        readonly top: number;
+        readonly bottom: number;
+      }[] = [];
+      for (const [nodeId, geom] of geometries.entries()) {
+        const h = compact
+          ? cardHeight
+          : (measuredHeights?.get(nodeId) ?? cardHeight);
+        obstacleRects.push({
+          bottom: geom.y + h,
+          left: geom.x,
+          right: geom.x + cardWidth,
+          top: geom.y,
+        });
+      }
+      // P2-11 / R4-20: Avoid live 20x20 group/zone corner resize handles using
+      // the exact shared inset/size constants rendered by OpsCanvasGroupResizeOverlay.
+      if (!readOnly && Array.isArray(groups)) {
+        for (const group of groups) {
+          if (!group || typeof group !== "object") continue;
+          const handleLeft =
+            group.x + group.width - OPS_CANVAS_RESIZE_HANDLE_INSET;
+          const handleTop =
+            group.y + group.height - OPS_CANVAS_RESIZE_HANDLE_INSET;
+          obstacleRects.push({
+            bottom: handleTop + OPS_CANVAS_RESIZE_HANDLE_SIZE,
+            left: handleLeft,
+            right: handleLeft + OPS_CANVAS_RESIZE_HANDLE_SIZE,
+            top: handleTop,
+          });
+        }
+      }
+
+      const pairCursor = new Map<string, number>();
+      const out: ResolvedWireItem[] = [];
+      for (const item of resolved) {
+        const laneIndex = pairCursor.get(item.pairKey) ?? 0;
+        pairCursor.set(item.pairKey, laneIndex + 1);
+        const laneCount = pairTotals.get(item.pairKey) ?? 1;
+        const fromGeom = geometries.get(item.fromNodeId)!;
+        const toGeom = geometries.get(item.toNodeId)!;
+        const fromH = compact
+          ? cardHeight
+          : (measuredHeights?.get(item.fromNodeId) ?? cardHeight);
+        const toH = compact
+          ? cardHeight
+          : (measuredHeights?.get(item.toNodeId) ?? cardHeight);
+        const curve = computeHandoffWireGeometry(
+          item.wire,
+          fromGeom,
+          toGeom,
+          cardWidth,
+          fromH,
+          laneIndex,
+          laneCount,
+          toH,
+        );
+        if (
+          visibleBounds &&
+          selectedWireId !== item.wire.wireId &&
+          !curveIntersectsBounds(curve, visibleBounds)
+        ) {
+          continue;
+        }
+        const visualState = deriveHandoffWireVisualState(item.wire);
+        const pendingApprovalRun =
+          safeWirePendingRuns(item.wire).find(
+            (run) =>
+              run.status === "awaiting_approval" &&
+              Boolean(run.approvalRequestId),
+          ) ?? null;
+        const pillHalfW = compact
+          ? 12
+          : visualState === "awaiting_approval"
+            ? 78
+            : 54;
+        const pillHalfH = compact ? 12 : 16;
+        const pillPosition = findClearWirePillPosition(
+          curve,
+          obstacleRects,
+          pillHalfW,
+          pillHalfH,
+          stageBounds,
+        );
+        // Reserve placed pill rect so subsequent wire pills never stack atop it
+        obstacleRects.push({
+          bottom: pillPosition.y + pillHalfH,
+          left: pillPosition.x - pillHalfW,
+          right: pillPosition.x + pillHalfW,
+          top: pillPosition.y - pillHalfH,
+        });
+        out.push({
+          ...item,
+          curve,
+          pendingApprovalRun,
+          pillPosition,
+          visualState,
+        });
+      }
+      return out;
+    }, [
+      cardHeight,
+      cardWidth,
+      compact,
+      geometries,
+      groups,
+      measuredHeights,
+      nodes,
+      readOnly,
+      selectedWireId,
+      stageBounds,
+      visibleBounds,
+      wires,
+    ]);
+
+    if (resolvedItems.length === 0) {
+      return null;
     }
 
-    const pairTotals = new Map<string, number>();
-    for (const item of resolved) {
-      pairTotals.set(item.pairKey, (pairTotals.get(item.pairKey) ?? 0) + 1);
-    }
-
-    const pairCursor = new Map<string, number>();
-    return resolved.map((item) => {
-      const laneIndex = pairCursor.get(item.pairKey) ?? 0;
-      pairCursor.set(item.pairKey, laneIndex + 1);
-      const laneCount = pairTotals.get(item.pairKey) ?? 1;
-      const fromGeom = geometries.get(item.fromNodeId)!;
-      const toGeom = geometries.get(item.toNodeId)!;
-      const curve = computeHandoffWireGeometry(
-        item.wire,
-        fromGeom,
-        toGeom,
-        cardWidth,
-        cardHeight,
-        laneIndex,
-        laneCount,
-      );
-      const visualState = deriveHandoffWireVisualState(item.wire);
-      const pendingApprovalRun =
-        safeWirePendingRuns(item.wire).find(
-          (run) =>
-            run.status === "awaiting_approval" &&
-            Boolean(run.approvalRequestId),
-        ) ?? null;
-      return {
-        ...item,
-        curve,
-        pendingApprovalRun,
-        visualState,
-      };
-    });
-  }, [cardHeight, cardWidth, geometries, nodes, wires]);
-
-  if (resolvedItems.length === 0) {
-    return null;
-  }
-
-  return (
-    <>
-      <svg
-        aria-hidden="true"
-        className="pointer-events-none absolute left-0 top-0 overflow-visible"
-        data-testid="ops-canvas-handoff-wires-svg"
-        height="1"
-        width="1"
-      >
-        <defs>
-          <marker
-            id="ops-hw-arrow-info"
-            markerHeight="8"
-            markerWidth="8"
-            orient="auto"
-            refX="7"
-            refY="4"
-          >
-            <path d="M 0 1 L 7 4 L 0 7 z" fill="var(--app-info)" />
-          </marker>
-          <marker
-            id="ops-hw-arrow-warning"
-            markerHeight="8"
-            markerWidth="8"
-            orient="auto"
-            refX="7"
-            refY="4"
-          >
-            <path
-              d="M 0 1 L 7 4 L 0 7 z"
-              fill="var(--app-status-warning-text)"
-            />
-          </marker>
-          <marker
-            id="ops-hw-arrow-danger"
-            markerHeight="8"
-            markerWidth="8"
-            orient="auto"
-            refX="7"
-            refY="4"
-          >
-            <path d="M 0 1 L 7 4 L 0 7 z" fill="var(--app-danger)" />
-          </marker>
-          <marker
-            id="ops-hw-arrow-muted"
-            markerHeight="8"
-            markerWidth="8"
-            orient="auto"
-            refX="7"
-            refY="4"
-          >
-            <path d="M 0 1 L 7 4 L 0 7 z" fill="var(--app-border-strong)" />
-          </marker>
-        </defs>
-
-        {resolvedItems.map(({ curve, visualState, wire }) => {
-          const isSelected = selectedWireId === wire.wireId;
-          const stroke = visualStateStrokeToken(visualState);
-          const markerEnd = visualStateMarkerUrl(visualState);
-          const shouldAnimate =
-            (visualState === "active" || visualState === "dispatched") &&
-            visible &&
-            !reducedMotion;
-
-          const dashArray =
-            visualState === "blocked" || visualState === "failed"
-              ? "5 4"
-              : visualState === "paused"
-                ? "4 6"
-                : visualState === "active" || visualState === "dispatched"
-                  ? "6 5"
-                  : undefined;
-
-          const strokeWidth =
-            visualState === "awaiting_approval"
-              ? 2.4
-              : visualState === "paused"
-                ? 1.8
-                : isSelected
-                  ? 2.6
-                  : 2.2;
-
-          return (
-            <g
-              data-ops-handoff-wire-id={wire.wireId}
-              data-ops-handoff-wire-state={visualState}
-              key={wire.wireId}
+    return (
+      <>
+        <svg
+          aria-hidden="true"
+          className="pointer-events-none absolute left-0 top-0 overflow-visible"
+          data-testid="ops-canvas-handoff-wires-svg"
+          height="1"
+          width="1"
+        >
+          <defs>
+            <style>{HANDOFF_WIRE_FLOW_STYLE}</style>
+            <marker
+              id="ops-hw-arrow-info"
+              markerHeight="8"
+              markerWidth="8"
+              orient="auto"
+              refX="7"
+              refY="4"
+            >
+              <path d="M 0 1 L 7 4 L 0 7 z" fill="var(--app-info)" />
+            </marker>
+            <marker
+              id="ops-hw-arrow-warning"
+              markerHeight="8"
+              markerWidth="8"
+              orient="auto"
+              refX="7"
+              refY="4"
             >
               <path
-                d={curve.d}
-                fill="none"
-                opacity={isSelected ? 0.36 : 0.2}
-                stroke={stroke}
-                strokeWidth={strokeWidth + 2}
+                d="M 0 1 L 7 4 L 0 7 z"
+                fill="var(--app-status-warning-text)"
               />
-              <path
-                d={curve.d}
-                fill="none"
-                markerEnd={markerEnd}
-                stroke={stroke}
-                strokeDasharray={dashArray}
-                strokeWidth={strokeWidth}
-              >
-                {shouldAnimate ? (
-                  <animate
-                    attributeName="stroke-dashoffset"
-                    dur="1.4s"
-                    from="22"
-                    repeatCount="indefinite"
-                    to="0"
-                  />
-                ) : null}
-              </path>
-            </g>
-          );
-        })}
-      </svg>
+            </marker>
+            <marker
+              id="ops-hw-arrow-danger"
+              markerHeight="8"
+              markerWidth="8"
+              orient="auto"
+              refX="7"
+              refY="4"
+            >
+              <path d="M 0 1 L 7 4 L 0 7 z" fill="var(--app-danger)" />
+            </marker>
+            <marker
+              id="ops-hw-arrow-muted"
+              markerHeight="8"
+              markerWidth="8"
+              orient="auto"
+              refX="7"
+              refY="4"
+            >
+              <path d="M 0 1 L 7 4 L 0 7 z" fill="var(--app-border-strong)" />
+            </marker>
+          </defs>
 
-      <HandoffWirePillsOverlay
-        compact={compact}
-        onInspectWire={onInspectWire}
-        onOpenHandoffApproval={onOpenHandoffApproval}
-        onRequestCutWire={onRequestCutWire}
-        projectedById={projectedById}
-        readOnly={readOnly}
-        resolvedItems={resolvedItems}
-        selectedWireId={selectedWireId}
-      />
-    </>
-  );
-}
+          {resolvedItems.map(
+            ({ curve, fromNodeId, toNodeId, visualState, wire }) => {
+              const isSelected = selectedWireId === wire.wireId;
+              const isConnected =
+                !spotlightNodeId ||
+                isSelected ||
+                fromNodeId === spotlightNodeId ||
+                toNodeId === spotlightNodeId;
+              const isDimmed = Boolean(spotlightNodeId) && !isConnected;
+              const stroke = visualStateStrokeToken(visualState);
+              const markerEnd = visualStateMarkerUrl(visualState);
+              const shouldAnimate =
+                (visualState === "active" || visualState === "dispatched") &&
+                visible &&
+                !reducedMotion &&
+                !isDimmed;
+
+              const dashArray =
+                visualState === "blocked" || visualState === "failed"
+                  ? "5 4"
+                  : visualState === "paused"
+                    ? "4 6"
+                    : visualState === "active" || visualState === "dispatched"
+                      ? "6 5"
+                      : undefined;
+
+              const strokeWidth =
+                visualState === "awaiting_approval"
+                  ? 2.4
+                  : visualState === "paused"
+                    ? 1.8
+                    : isSelected || (Boolean(spotlightNodeId) && isConnected)
+                      ? 2.6
+                      : 2.2;
+
+              return (
+                <g
+                  className="transition-opacity duration-150 motion-reduce:transition-none"
+                  data-ops-handoff-wire-id={wire.wireId}
+                  data-ops-handoff-wire-spotlight={
+                    spotlightNodeId
+                      ? isConnected
+                        ? "connected"
+                        : "dimmed"
+                      : "normal"
+                  }
+                  data-ops-handoff-wire-state={visualState}
+                  key={wire.wireId}
+                  opacity={
+                    isDimmed
+                      ? visualState === "awaiting_approval"
+                        ? 0.55
+                        : 0.16
+                      : 1
+                  }
+                >
+                  {isSelected || visualState === "awaiting_approval" ? (
+                    <path
+                      d={curve.d}
+                      fill="none"
+                      opacity={isSelected ? 0.36 : 0.2}
+                      stroke={stroke}
+                      strokeWidth={strokeWidth + 2}
+                    />
+                  ) : null}
+                  <path
+                    className={
+                      shouldAnimate ? "ops-canvas-wire-flow" : undefined
+                    }
+                    d={curve.d}
+                    data-ops-wire-animated={shouldAnimate ? "true" : "false"}
+                    fill="none"
+                    markerEnd={markerEnd}
+                    stroke={stroke}
+                    strokeDasharray={dashArray}
+                    strokeWidth={strokeWidth}
+                  />
+                </g>
+              );
+            },
+          )}
+        </svg>
+
+        <HandoffWirePillsOverlay
+          compact={compact}
+          onInspectWire={onInspectWire}
+          onOpenHandoffApproval={onOpenHandoffApproval}
+          onRequestCutWire={onRequestCutWire}
+          projectedById={projectedById}
+          readOnly={readOnly}
+          resolvedItems={resolvedItems}
+          selectedWireId={selectedWireId}
+          spotlightNodeId={spotlightNodeId}
+        />
+      </>
+    );
+  },
+);

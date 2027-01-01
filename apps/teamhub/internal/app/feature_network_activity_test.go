@@ -46,9 +46,28 @@ func TestLocalDisplayExcludesRemoteAndCompanion(t *testing.T) {
 		if tc.companion != "" {
 			r.Header.Set("X-Linger-Companion-Platform", tc.companion)
 		}
-		r.Header.Set("Origin", tc.origin)
+		if tc.origin != "" {
+			r.Header.Set("Origin", tc.origin)
+		}
 		if got := localDisplay(r); got != tc.want {
 			t.Errorf("display access %+v: %v", tc, got)
+		}
+	}
+
+	// Blank and duplicate Origin headers must fail closed even on loopback peers.
+	for _, headers := range [][]string{
+		{""},
+		{"   "},
+		{"", "https://evil.example.org"},
+		{"http://localhost:3000", "https://evil.example.org"},
+		{"http://localhost.:3000"},
+		{"http://0177.0.0.1:3000"},
+	} {
+		r := httptest.NewRequest(http.MethodGet, "http://localhost:8080/", nil)
+		r.RemoteAddr = "127.0.0.1:80"
+		r.Header["Origin"] = headers
+		if localDisplay(r) {
+			t.Errorf("localDisplay accepted adversarial Origin headers %q", headers)
 		}
 	}
 }

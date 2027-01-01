@@ -69,6 +69,11 @@ type Options struct {
 	ResponsesTTL           time.Duration
 	ResponsesMaxChainDepth int
 	ImageGenerationTimeout time.Duration
+	MeshOffload            MeshOffloadRouter
+	MeshHTTPClient         *http.Client
+	MeshHeaderTimeout      time.Duration
+	GameMode               GameModeStatusProvider
+	LocalContentionCheck   func(ctx context.Context, modelID string) error
 	Now                    func() time.Time
 }
 
@@ -181,7 +186,7 @@ type boundServer struct {
 //
 // Strict global lock ordering (NEVER violate):
 //
-//	lifecycleMu -> mu -> airgapMu
+//	lifecycleMu -> mu -> airgapMu -> responsesStore.mu
 //
 // Neither mu nor airgapMu is EVER held across disk I/O (saveConfig/saveSecret),
 // network binds, or graceful drains, guaranteeing SetAirgapEnabled(true) and
@@ -258,6 +263,7 @@ type Service struct {
 	refreshWG      sync.WaitGroup
 	activeRequests atomic.Int64
 	activityHook   atomic.Pointer[func()]
+	meshOffload    meshOffloadState
 
 	metricsMu       sync.Mutex
 	totalRequests   int64
@@ -382,6 +388,7 @@ func NewService(opts Options) (*Service, error) {
 		airgapActive:           airgapFn(),
 		retiredAirgapEpochs:    make(map[string]struct{}),
 	}
+	s.initMeshOffload(opts)
 	s.handler = s.buildGatewayHandler()
 	if opts.AirgapEnabled == nil {
 		s.unsubAirgap = airgap.OnChange(func(enabled bool) {
@@ -443,10 +450,10 @@ func (s *Service) SecretAPIKeyWithVersion() (string, string, uint64) {
 	return s.secret.APIKey, s.secret.RotatedAt, s.keyVersion
 }
 
-func (s *Service) currentKeyVersion() uint64 {
+func (s *Service) configAndKeyVersion() (Config, uint64) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return s.keyVersion
+	return s.cfg.Clone(), s.keyVersion
 }
 
 func (s *Service) isAirgapActive() bool {
@@ -454,6 +461,30 @@ func (s *Service) isAirgapActive() bool {
 	active := s.airgapActive
 	s.airgapMu.RUnlock()
 	return s.airgapEnabled() || active
+}
+
+func (s *Service) isLANEffective() bool {
+	s.airgapMu.RLock()
+	eff := s.lanEffective && !s.effectiveAirgapUnderAirgapLock()
+	s.airgapMu.RUnlock()
+	return eff
+}
+
+// applyConfigSecurityTransitionsLocked enforces fail-closed response cache
+// isolation whenever authentication or LAN network boundaries change. Must be
+// called under s.mu.Lock() alongside committing s.cfg = next so no subsequent
+// request can observe the new config before stale sessions are invalidated.
+func (s *Service) applyConfigSecurityTransitionsLocked(prevCfg, next Config) {
+	authBoundaryChanged := prevCfg.AllowUnauthenticatedLocalhost != next.AllowUnauthenticatedLocalhost ||
+		prevCfg.EffectiveAuthRequired() != next.EffectiveAuthRequired()
+	if authBoundaryChanged {
+		s.keyVersion++
+		s.responsesStore.Clear()
+		return
+	}
+	if prevCfg.LANEnabled && !next.LANEnabled {
+		s.responsesStore.DeleteByBoundary(listenerBoundaryLAN)
+	}
 }
 
 func (s *Service) effectiveAirgapUnderAirgapLock() bool {
@@ -553,10 +584,10 @@ func (s *Service) revokeLANOnSecretFailure(err error) {
 	s.drainingLANServers = nil
 	s.lanBoundIPs = nil
 	s.lanEffective = false
+	s.responsesStore.Clear()
 	s.airgapMu.Unlock()
 
 	closeBoundServersImmediately(toKill)
-	s.responsesStore.Clear()
 	if err != nil {
 		s.setLastError(ErrCodeAuthRequiredForLAN, err.Error())
 	}
@@ -790,6 +821,7 @@ func (s *Service) Close(ctx context.Context) {
 	s.lanEffective = false
 	s.airgapMu.Unlock()
 	closeBoundServersImmediately(immediateLAN)
+	s.cancelActiveMeshOffloadsOnAirgap()
 
 	// 2. Mark closed and preempt any in-flight drain (UpdateConfig or Stop).
 	s.mu.Lock()
@@ -857,6 +889,7 @@ func (s *Service) GracefulClose(ctx context.Context) {
 	}
 	s.airgapMu.Unlock()
 	closeBoundServersImmediately(immediateLAN)
+	s.cancelActiveMeshOffloadsOnAirgap()
 
 	s.mu.Lock()
 	if s.closed {
@@ -1086,6 +1119,7 @@ func (s *Service) UpdateConfig(ctx context.Context, patch ConfigPatch) (snap Sta
 		s.airgapMu.Unlock()
 
 		s.cfg = next
+		s.applyConfigSecurityTransitionsLocked(prevCfg, next)
 		s.loopbackServer = loopback
 		s.running = true
 		s.boundPort = actualPort
@@ -1164,6 +1198,7 @@ func (s *Service) UpdateConfig(ctx context.Context, patch ConfigPatch) (snap Sta
 			s.airgapMu.Unlock()
 
 			s.cfg = next
+			s.applyConfigSecurityTransitionsLocked(prevCfg, next)
 			if len(lanSrvs) > 0 {
 				s.lastErrorCode = ""
 				s.lastError = ""
@@ -1200,6 +1235,7 @@ func (s *Service) UpdateConfig(ctx context.Context, patch ConfigPatch) (snap Sta
 		s.setLANServersUnderAirgapLock(nil, s.running, next.LANEnabled, s.effectiveAirgapUnderAirgapLock())
 		s.airgapMu.Unlock()
 		s.cfg = next
+		s.applyConfigSecurityTransitionsLocked(prevCfg, next)
 		s.mu.Unlock()
 
 		closeBoundServersImmediately(oldLAN)
@@ -1224,6 +1260,7 @@ func (s *Service) UpdateConfig(ctx context.Context, patch ConfigPatch) (snap Sta
 		return s.Status(ctx), finalErr
 	}
 	s.cfg = next
+	s.applyConfigSecurityTransitionsLocked(prevCfg, next)
 	s.mu.Unlock()
 	return s.Status(ctx), nil
 }
@@ -1316,8 +1353,8 @@ func (s *Service) RotateAPIKeyWithVersion() (string, string, uint64, error) {
 	s.secret = sec
 	s.keyVersion++
 	ver := s.keyVersion
-	s.mu.Unlock()
 	s.responsesStore.Clear()
+	s.mu.Unlock()
 	return sec.APIKey, sec.RotatedAt, ver, nil
 }
 
@@ -1344,6 +1381,7 @@ func (s *Service) SetAirgapEnabledVersioned(enabled bool, epoch string, version 
 			s.airgapMu.Unlock()
 			return
 		}
+		wasActive := s.airgapActive
 		s.airgapActive = true
 		toKill := make([]*boundServer, 0, len(s.lanServers)+len(s.drainingLANServers))
 		toKill = append(toKill, s.lanServers...)
@@ -1352,11 +1390,16 @@ func (s *Service) SetAirgapEnabledVersioned(enabled bool, epoch string, version 
 		s.drainingLANServers = nil
 		s.lanBoundIPs = nil
 		s.lanEffective = false
+		if !wasActive {
+			s.responsesStore.Clear()
+		} else {
+			s.responsesStore.DeleteByBoundary(listenerBoundaryLAN)
+		}
 		s.airgapMu.Unlock()
 
 		// Immediately cancel BaseContext and close all running + draining LAN sockets.
 		closeBoundServersImmediately(toKill)
-		s.responsesStore.Clear()
+		s.cancelActiveMeshOffloadsOnAirgap()
 		return
 	}
 
@@ -1836,23 +1879,43 @@ func shutdownBoundServers(ctx context.Context, servers []*boundServer, cancelImm
 	wg.Wait()
 }
 
+type requestSecuritySnapshot struct {
+	lanEffective bool
+	port         int
+	boundLANIPs  []string
+	cfg          Config
+	key          string
+	keyVersion   uint64
+	storeEpochs  responseCacheEpochs
+}
+
 // runtimeSecuritySnapshot returns an atomically consistent security snapshot
-// using the actual bound LAN IPs so Host/peer/auth checks never drift from the
-// active listener set.
-func (s *Service) runtimeSecuritySnapshot() (lanEffective bool, port int, boundLANIPs []string, cfg Config, key string) {
+// using the actual bound LAN IPs, keyVersion, and response cache epochs so
+// Host/peer/auth/session checks never drift across concurrent config or key transitions.
+func (s *Service) runtimeSecuritySnapshot() requestSecuritySnapshot {
 	s.mu.RLock()
-	port = s.boundPort
+	port := s.boundPort
 	if port == 0 {
 		port = s.cfg.Port
 	}
-	cfg = s.cfg.Clone()
-	key = s.secret.APIKey
+	cfg := s.cfg.Clone()
+	key := s.secret.APIKey
+	keyVersion := s.keyVersion
 	s.airgapMu.RLock()
-	lanEffective = s.lanEffective && !s.effectiveAirgapUnderAirgapLock()
-	boundLANIPs = slices.Clone(s.lanBoundIPs)
+	lanEffective := s.lanEffective && !s.effectiveAirgapUnderAirgapLock()
+	boundLANIPs := slices.Clone(s.lanBoundIPs)
+	storeEpochs := s.responsesStore.Epochs()
 	s.airgapMu.RUnlock()
 	s.mu.RUnlock()
-	return lanEffective, port, boundLANIPs, cfg, key
+	return requestSecuritySnapshot{
+		lanEffective: lanEffective,
+		port:         port,
+		boundLANIPs:  boundLANIPs,
+		cfg:          cfg,
+		key:          key,
+		keyVersion:   keyVersion,
+		storeEpochs:  storeEpochs,
+	}
 }
 
 // SetActivityHook registers a non-blocking callback invoked whenever in-flight

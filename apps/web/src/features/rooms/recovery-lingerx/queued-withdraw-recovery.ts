@@ -5,6 +5,7 @@
  */
 export type QueuedMessageCancelOutcome =
   | "canceled"
+  | "canceled_quote"
   | "already_claimed"
   | "not_queued"
   | "failed"

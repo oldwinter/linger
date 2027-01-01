@@ -7,6 +7,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/config"
+	teamhubagentapi "github.com/simplexai-labs/linger/contracts-go/teamhubagentapi"
 )
 
 func (a *App) cors() gin.HandlerFunc {
@@ -20,57 +21,52 @@ func (a *App) cors() gin.HandlerFunc {
 			allowed[origin] = struct{}{}
 		}
 	}
-	// Never grant credentialed CORS access to an isolated document preview
-	// origin, even if a local or custom allowlist contains it. Also block
-	// state-changing cross-origin or opaque-origin (`Origin: null`, emitted by
-	// same-site form POSTs under `Referrer-Policy: no-referrer` or sandboxed
-	// frames) requests carrying the session cookie.
-	isolatedPreviewOrigin := ""
-	if a.cfg.DocumentPreviewOriginIsIsolated() {
-		if previewOrigins, err := config.ParseCORSAllowedOrigins(a.cfg.DocumentPreviewPublicOrigin); err == nil && len(previewOrigins) == 1 {
-			isolatedPreviewOrigin = previewOrigins[0]
-			delete(allowed, isolatedPreviewOrigin)
+	// Never grant credentialed CORS access to a dedicated document preview
+	// origin, even if a local or custom allowlist contains it or the preview
+	// origin fails full cross-site isolation. Also block state-changing
+	// cross-origin, duplicate-Origin, blank-Origin, malformed-Origin, or
+	// opaque-origin (`Origin: null`) requests regardless of whether a session
+	// cookie is present (preventing cookie-less Login CSRF as well as
+	// authenticated CSRF).
+	blockedPreviewOrigin := ""
+	if a.cfg.HasDistinctDocumentPreviewOrigin() {
+		if previewOrigin, err := config.ParseOrigin(a.cfg.DocumentPreviewPublicOrigin); err == nil {
+			blockedPreviewOrigin = previewOrigin
+			delete(allowed, blockedPreviewOrigin)
 		}
 	}
 	trustedMutationOrigins := make(map[string]struct{}, len(allowed)+1)
 	for origin := range allowed {
 		trustedMutationOrigins[origin] = struct{}{}
 	}
-	if webOrigins, err := config.ParseCORSAllowedOrigins(a.cfg.PublicWebURL); err == nil && len(webOrigins) == 1 {
-		if webOrigins[0] != isolatedPreviewOrigin {
-			trustedMutationOrigins[webOrigins[0]] = struct{}{}
+	if webOrigin, err := config.ParseOrigin(a.cfg.PublicWebURL); err == nil {
+		if webOrigin != blockedPreviewOrigin {
+			trustedMutationOrigins[webOrigin] = struct{}{}
 		}
 	}
 	rejectCrossOriginMutation := func(c *gin.Context) {
+		if c.Request != nil && c.Request.URL != nil && isStrictAgentAPINoStorePath(c.Request.URL.Path) {
+			a.writeAgentAPIError(c, http.StatusForbidden, teamhubagentapi.AgentApiErrorCodeForbidden, "Cross-origin state-changing request is not allowed")
+			c.Abort()
+			return
+		}
 		a.writeError(c, http.StatusForbidden, "FORBIDDEN", "Cross-origin state-changing request is not allowed")
 		c.Abort()
 	}
 	return func(c *gin.Context) {
-		origin := strings.TrimSpace(c.GetHeader("Origin"))
-		if origin == "" {
-			c.Next()
-			return
-		}
 		isSafeMethod := c.Request.Method == http.MethodGet ||
 			c.Request.Method == http.MethodHead ||
 			c.Request.Method == http.MethodOptions
-		hasSessionCookie := false
-		if a.cfg.CookieName != "" {
-			if value, err := c.Cookie(a.cfg.CookieName); err == nil && value != "" {
-				hasSessionCookie = true
-			}
-		}
-		canonicalOrigins, err := config.ParseCORSAllowedOrigins(origin)
-		if err != nil || len(canonicalOrigins) != 1 {
-			if !isSafeMethod && hasSessionCookie {
+		rawOrigin, originPresent, multipleOrigins := extractSingleOrigin(c.Request.Header)
+		if !originPresent {
+			if !isSafeMethod && hasCrossSiteFetchMetadata(c.Request.Header) {
 				rejectCrossOriginMutation(c)
 				return
 			}
 			c.Next()
 			return
 		}
-		canonicalOrigin := canonicalOrigins[0]
-		if isolatedPreviewOrigin != "" && canonicalOrigin == isolatedPreviewOrigin {
+		if multipleOrigins {
 			if !isSafeMethod {
 				rejectCrossOriginMutation(c)
 				return
@@ -78,12 +74,36 @@ func (a *App) cors() gin.HandlerFunc {
 			c.Next()
 			return
 		}
-		if !isSafeMethod && hasSessionCookie {
-			_, trusted := trustedMutationOrigins[canonicalOrigin]
-			if !trusted && !originMatchesRequestAuthority(c.Request, canonicalOrigin) {
+		origin := strings.TrimSpace(rawOrigin)
+		canonicalOrigin, err := config.ParseOrigin(origin)
+		if err != nil {
+			if !isSafeMethod {
 				rejectCrossOriginMutation(c)
 				return
 			}
+			c.Next()
+			return
+		}
+		if blockedPreviewOrigin != "" && canonicalOrigin == blockedPreviewOrigin {
+			if !isSafeMethod {
+				rejectCrossOriginMutation(c)
+				return
+			}
+			c.Next()
+			return
+		}
+		hasTrailingDot := config.OriginHostHasTrailingDot(origin)
+		hasTrailingSlash := strings.HasSuffix(origin, "/")
+		if !isSafeMethod {
+			_, trusted := trustedMutationOrigins[canonicalOrigin]
+			if hasTrailingDot || hasTrailingSlash || (!trusted && !a.originMatchesRequestAuthority(c.Request, canonicalOrigin)) {
+				rejectCrossOriginMutation(c)
+				return
+			}
+		}
+		if hasTrailingDot || hasTrailingSlash {
+			c.Next()
+			return
 		}
 		if _, explicitlyAllowed := allowed[canonicalOrigin]; !explicitlyAllowed {
 			c.Next()
@@ -111,7 +131,11 @@ func (a *App) cors() gin.HandlerFunc {
 	}
 }
 
-func originMatchesRequestAuthority(r *http.Request, canonicalOrigin string) bool {
+func (a *App) originMatchesRequestAuthority(r *http.Request, canonicalOrigin string) bool {
+	return originMatchesRequestAuthority(r, canonicalOrigin, a.cfg.TrustedProxies)
+}
+
+func originMatchesRequestAuthority(r *http.Request, canonicalOrigin string, trustedProxies []string) bool {
 	if r == nil || !requestHostMatchesOrigin(r, canonicalOrigin) {
 		return false
 	}
@@ -120,7 +144,7 @@ func originMatchesRequestAuthority(r *http.Request, canonicalOrigin string) bool
 		return false
 	}
 	reqScheme := "http"
-	if r.TLS != nil || strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https") {
+	if r.TLS != nil || (isTrustedProxyRequest(r, trustedProxies) && strings.EqualFold(forwardedProtoTrustedHop(r), "https")) {
 		reqScheme = "https"
 	}
 	return strings.EqualFold(parsed.Scheme, reqScheme)

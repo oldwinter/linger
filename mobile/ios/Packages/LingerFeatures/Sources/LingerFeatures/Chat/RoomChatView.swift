@@ -24,6 +24,8 @@ public struct RoomChatView: View {
     @State private var hasInitialScrolled = false
     @State private var lastSeenMessageCount = 0
     @State private var replyTarget: MessageDTO?
+    @State private var showTargetComputerPicker = false
+    @State private var pendingTargetComputerSwitch: PendingTargetComputerSwitch?
     @State private var actionTarget: ScopedWorkspaceTarget<MessageDTO>?
     @State private var excerptTarget: ScopedWorkspaceTarget<MessageDTO>?
     @State private var forwardTarget: ScopedWorkspaceTarget<MessageDTO>?
@@ -222,13 +224,41 @@ public struct RoomChatView: View {
                     skills: store.libraryScope.skillManifests,
                     uploads: store.pendingUploads(for: roomId),
                     replyTarget: replyTarget,
+                    retractedNotice: store.retractedNoticesByRoom[roomId],
+                    targetComputers: store.targetComputers,
+                    selectedTargetComputerId: store.selectedTargetComputerId(for: roomId),
+                    targetComputerProblem: store.targetComputerProblem(for: roomId),
+                    targetComputerNoticeDismissed: store.targetComputerNoticeDismissedByRoom.contains(roomId),
                     isStreaming: store.isStreamingOrRunning(roomId: roomId),
                     draft: $draftText,
                     onDraftChange: {
                         guard let currentWorkspace, currentWorkspace === store.currentWorkspace else { return }
                         store.updateDraft(roomId: roomId, text: $0, workspace: currentWorkspace)
                     },
-                    onClearReply: { replyTarget = nil },
+                    onClearReply: {
+                        replyTarget = nil
+                        if let currentWorkspace, currentWorkspace === store.currentWorkspace {
+                            store.clearReplyQuote(roomId: roomId, workspace: currentWorkspace)
+                            draftText = store.draftText(for: roomId)
+                        }
+                    },
+                    onDismissRetractedNotice: {
+                        store.dismissRetractedQuoteNotice(roomId: roomId)
+                    },
+                    onOpenTargetComputerPicker: {
+                        if let currentWorkspace, currentWorkspace === store.currentWorkspace {
+                            Task { await store.refreshTargetComputers(workspace: currentWorkspace) }
+                        }
+                        showTargetComputerPicker = true
+                    },
+                    onDismissTargetComputerNotice: {
+                        store.dismissTargetComputerNotice(roomId: roomId)
+                    },
+                    onRetryTargetComputer: {
+                        if let currentWorkspace, currentWorkspace === store.currentWorkspace {
+                            Task { await store.revalidateTargetComputerOutbox(roomId: roomId, workspace: currentWorkspace) }
+                        }
+                    },
                     onOpenAttach: {
                         guard let currentWorkspace, currentWorkspace === store.currentWorkspace else { return }
                         pickerWorkspace = workspace
@@ -253,6 +283,10 @@ public struct RoomChatView: View {
                     },
                     onSend: {
                         guard let currentWorkspace, currentWorkspace === store.currentWorkspace else { return }
+                        if store.targetComputerProblem(for: roomId) != nil {
+                            Task { await store.refreshTargetComputers(workspace: currentWorkspace) }
+                            return
+                        }
                         let textToSend = draftText
                         let replyId = replyTarget?.id
                         draftText = ""
@@ -263,6 +297,7 @@ public struct RoomChatView: View {
                             await store.sendMessage(roomId: roomId, text: textToSend, replyToId: replyId, workspace: currentWorkspace)
                             guard currentWorkspace === store.currentWorkspace else { return }
                             draftText = store.draftText(for: roomId)
+                            replyTarget = store.draftReplies[roomId]
                         }
                     },
                     onStopGenerating: {
@@ -314,6 +349,14 @@ public struct RoomChatView: View {
                 store.draftReplies[roomId] = replyTarget
             }
         }
+        .targetComputerPresentations(
+            store: store,
+            roomId: roomId,
+            draftText: draftText,
+            replyTarget: replyTarget,
+            showPicker: $showTargetComputerPicker,
+            pendingSwitch: $pendingTargetComputerSwitch
+        )
         .onAppear {
             replyTarget = store.draftReplies[roomId]
             draftText = store.draftText(for: roomId)
@@ -330,6 +373,18 @@ public struct RoomChatView: View {
             if latest != draftText {
                 draftText = latest
             }
+            let latestReply = store.draftReplies[roomId]
+            if latestReply?.id != replyTarget?.id {
+                replyTarget = latestReply
+            }
+            let retracted = store.retractedMessageIdsByRoom[roomId] ?? []
+            if !retracted.isEmpty {
+                if let target = actionTarget, retracted.contains(target.value.id) { actionTarget = nil }
+                if let target = excerptTarget, retracted.contains(target.value.id) { excerptTarget = nil }
+                if let target = forwardTarget, retracted.contains(target.value.id) { forwardTarget = nil }
+                if let target = routineTarget, retracted.contains(target.value.id) { routineTarget = nil }
+                if let target = saveSnippetTarget, retracted.contains(target.value.id) { saveSnippetTarget = nil }
+            }
         }
         .task(id: RoomLoad(room: roomId, workspace: currentWorkspace?.id)) {
             draftText = store.draftText(for: roomId)
@@ -344,6 +399,8 @@ public struct RoomChatView: View {
             drawerOpen = false
             leaveConfirmTarget = nil
             replyTarget = nil
+            showTargetComputerPicker = false
+            pendingTargetComputerSwitch = nil
             actionTarget = nil
             excerptTarget = nil
             forwardTarget = nil
@@ -465,7 +522,9 @@ public struct RoomChatView: View {
                 },
                 onReplyQuote: {
                     guard sheetWorkspace === store.currentWorkspace else { return }
-                    replyTarget = msg
+                    store.stageReplyQuote(roomId: roomId, message: msg, workspace: sheetWorkspace)
+                    replyTarget = store.draftReplies[roomId]
+                    draftText = store.draftText(for: roomId)
                 },
                 onReplyInThread: {
                     guard sheetWorkspace === store.currentWorkspace else { return }
@@ -1374,6 +1433,12 @@ public struct RoomChatView: View {
         return HStack {
             Spacer(minLength: 44)
             VStack(alignment: .trailing, spacing: 4) {
+                if !message.targetComputerId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    MessageTargetComputerBadgeView(
+                        computerId: message.targetComputerId,
+                        computers: store.targetComputers
+                    )
+                }
                 VStack(alignment: .leading, spacing: 6) {
                     if let quoted {
                         quotedMessageBar(quoted, hub: hub, ink: bubbleInk, muted: bubbleInk.opacity(0.76), proxy: proxy)
@@ -1678,7 +1743,9 @@ public struct RoomChatView: View {
 
         Button {
             guard let workspace, workspace === store.currentWorkspace else { return }
-            replyTarget = message
+            store.stageReplyQuote(roomId: roomId, message: message, workspace: workspace)
+            replyTarget = store.draftReplies[roomId]
+            draftText = store.draftText(for: roomId)
         } label: {
             Label(TownL10n.string("ios_chat_reply_action", language: language), systemImage: "arrowshape.turn.up.left")
         }

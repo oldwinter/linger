@@ -27,27 +27,27 @@ type fakeRoomWorkItemsStore struct {
 	ownedChecks  int
 }
 
-func (f *fakeRoomWorkItemsStore) GetRoomForAccount(_ context.Context, arg store.GetRoomForAccountParams) (store.Room, error) {
+func (f *fakeRoomWorkItemsStore) GetParticipatingRoomForWorkItems(_ context.Context, arg store.GetParticipatingRoomForWorkItemsParams) (store.GetParticipatingRoomForWorkItemsRow, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	room, ok := f.rooms[arg.ID]
-	if !ok || !arg.AccountID.Valid || !f.roomMembers[arg.ID][arg.AccountID.String] {
-		return store.Room{}, pgx.ErrNoRows
+	room, ok := f.rooms[arg.RoomID]
+	if !ok || arg.AccountID == "" || !f.roomMembers[arg.RoomID][arg.AccountID] {
+		return store.GetParticipatingRoomForWorkItemsRow{}, pgx.ErrNoRows
 	}
-	return room, nil
-}
-
-func (f *fakeRoomWorkItemsStore) GetHumanActor(_ context.Context, arg store.GetHumanActorParams) (store.Actor, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if !arg.AccountID.Valid {
-		return store.Actor{}, pgx.ErrNoRows
+	if room.DeletedAt.Valid || room.DeletionStartedAt.Valid {
+		return store.GetParticipatingRoomForWorkItemsRow{}, pgx.ErrNoRows
 	}
-	actor, ok := f.humanActors[arg.TenantID+":"+arg.AccountID.String]
+	actor, ok := f.humanActors[room.TenantID+":"+arg.AccountID]
 	if !ok {
-		return store.Actor{}, pgx.ErrNoRows
+		return store.GetParticipatingRoomForWorkItemsRow{}, pgx.ErrNoRows
 	}
-	return actor, nil
+	return store.GetParticipatingRoomForWorkItemsRow{
+		ID:                 room.ID,
+		TenantID:           room.TenantID,
+		DirectHumanActorID: room.DirectHumanActorID,
+		DirectAgentActorID: room.DirectAgentActorID,
+		CallerActorID:      actor.ID,
+	}, nil
 }
 
 func (f *fakeRoomWorkItemsStore) GetOwnedActiveAgentForRoomWorkItems(_ context.Context, arg store.GetOwnedActiveAgentForRoomWorkItemsParams) (string, error) {

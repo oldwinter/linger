@@ -797,3 +797,20 @@ func jsonNumber(v int64) []byte {
 	b, _ := json.Marshal(v)
 	return b
 }
+
+func TestCalendarDateTimeAliasesRespectNativeFields(t *testing.T) {
+	for _, action := range []string{ActionCalendarCreateEvent, ActionCalendarUpdateEvent} {
+		args := map[string]any{
+			"start_datetime": "2027-01-02T16:00:00+08:00",
+			"end_datetime":   "2027-01-02T16:30:00+08:00",
+			"end":            map[string]any{"date": "2027-01-03"},
+		}
+		got := normalizeArgumentsForDaemonAction(action, args)
+		if got["start"].(map[string]any)["dateTime"] != args["start_datetime"] || got["end"].(map[string]any)["date"] != "2027-01-03" {
+			t.Fatalf("%s: %+v", action, got)
+		}
+		if _, changed := args["start"]; changed {
+			t.Fatal("normalization mutated the reviewed arguments")
+		}
+	}
+}

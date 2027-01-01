@@ -26,6 +26,12 @@ const (
 	ModelPresetKVCacheCompressionAffine8 = "affine8"
 	ModelPresetKVCacheCompressionAffine4 = "affine4"
 
+	ModelPresetSpeculativeDecodingOff    = "off"
+	ModelPresetSpeculativeDecodingDFlash = "dflash"
+	ModelPresetSpeculativeDecodingMTP    = "mtp"
+	MaxOMLXSpeculativeDrafterLen         = 160
+	MaxOMLXLoRAAdapterLen                = 160
+
 	ModelPresetMinGPUPowerLimitW         = 10
 	ModelPresetMaxGPUPowerLimitW         = 120
 	ModelPresetMinThinkingBudgetTokens   = 256
@@ -52,6 +58,20 @@ var (
 	// ErrOMLXUpdateCheckUnsupported indicates the loopback oMLX server does not
 	// expose GET /admin/api/update-check (older oMLX or admin auth disabled).
 	ErrOMLXUpdateCheckUnsupported = errors.New("omlx update-check endpoint is not supported")
+
+	// ErrSpeculativeLoRAConflict indicates DFlash/MTP speculative decoding
+	// cannot be enabled while an active LoRA adapter is configured on the model.
+	ErrSpeculativeLoRAConflict = errors.New("speculative decoding (dflash/mtp) cannot be enabled while a LoRA adapter is active")
+
+	// ErrSpeculativeMoEOffloadConflict indicates DFlash/MTP speculative
+	// decoding cannot be enabled while MoE SSD offload is enabled on the model.
+	ErrSpeculativeMoEOffloadConflict = errors.New("speculative decoding (dflash/mtp) cannot be enabled while MoE SSD offload is enabled")
+
+	// ErrMutuallyExclusivePrerequisiteRejected indicates an upstream oMLX
+	// server rejected or did not support a required disable prerequisite
+	// (such as turning off speculative decoding before enabling LoRA/MoE), so
+	// dependent mutually-exclusive enables were aborted fail-closed.
+	ErrMutuallyExclusivePrerequisiteRejected = errors.New("required mutually-exclusive disable prerequisite was rejected by oMLX; dependent settings aborted")
 )
 
 // ModelPresetFieldPresence records which configurable fields were explicitly
@@ -69,25 +89,39 @@ type ModelPresetFieldPresence struct {
 	SkipVisionEncoder    bool
 	GPUPowerLimitW       bool
 	ThinkingBudgetTokens bool
+	SpeculativeDecoding  bool
+	SpeculativeDrafter   bool
+	LoRAAdapter          bool
+	MoEOffloadEnabled    bool
+	IdleTTLSeconds       bool
+	AdditionalAliases    bool
 }
 
-// OMLXV2ExplicitClears records v0.8.9 preset fields that a caller explicitly
-// cleared (for example via JSON null or empty string) so PUT /admin/api/models/{id}/settings
-// receives the corresponding reset value even when no prior local preset existed.
+// OMLXV2ExplicitClears records v0.8.9/Wave-2 preset fields that a caller
+// explicitly cleared (for example via JSON null or empty string) so
+// PUT /admin/api/models/{id}/settings receives the corresponding reset value
+// even when no prior local preset existed.
 type OMLXV2ExplicitClears struct {
 	ClearKVCacheCompression   bool
 	ClearSkipVisionEncoder    bool
 	ClearGPUPowerLimitW       bool
 	ClearThinkingBudgetTokens bool
+	ClearSpeculativeDecoding  bool
+	ClearSpeculativeDrafter   bool
+	ClearLoRAAdapter          bool
+	ClearMoEOffloadEnabled    bool
+	ClearAdditionalAliases    bool
 }
 
 // OMLXSettingsFieldGroup binds one LingerX preset field name and capability
 // token to the exact upstream oMLX PUT /admin/api/models/{id}/settings keys it owns.
 type OMLXSettingsFieldGroup struct {
-	PresetField string
-	Capability  string
-	APIKeys     []string
-	Patch       map[string]any
+	PresetField     string
+	Capability      string
+	APIKeys         []string
+	OptionalKeys    []string
+	DependsOnGroups []string
+	Patch           map[string]any
 }
 
 // OMLXSettingsApplyReport summarizes the outcome of pushing managed oMLX v0.8.9
@@ -159,6 +193,15 @@ func (b *OMLXBackend) lifecycleSnapshot() omlxLifecycleSnapshot {
 		closed:            b.backendClosedLocked(),
 		processGeneration: b.processGeneration,
 	}
+}
+
+// CurrentProcessGeneration returns the backend's current managed
+// processGeneration token for binding live conflict probes and settings writes.
+func (b *OMLXBackend) CurrentProcessGeneration() uint64 {
+	if b == nil {
+		return 0
+	}
+	return b.lifecycleSnapshot().processGeneration
 }
 
 // IsExplicitlyStoppedOrClosed reports whether this oMLX backend was explicitly
@@ -299,17 +342,91 @@ func NormalizeKVCacheCompression(raw string) (string, error) {
 	}
 }
 
-// HasOMLXV2Settings reports whether preset configures any of the four managed
-// oMLX v0.8.9 preset extension fields.
+// NormalizeSpeculativeDecoding strictly validates speculative_decoding against
+// exact lowercase values "", "off", "dflash", or "mtp", failing closed on any
+// unknown spelling, uppercase letters, or leading/trailing whitespace.
+func NormalizeSpeculativeDecoding(raw string) (string, error) {
+	switch raw {
+	case "", ModelPresetSpeculativeDecodingOff, ModelPresetSpeculativeDecodingDFlash, ModelPresetSpeculativeDecodingMTP:
+		return raw, nil
+	default:
+		return "", fmt.Errorf("invalid speculative_decoding %q (expected exact lowercase \"\", \"off\", \"dflash\", or \"mtp\")", raw)
+	}
+}
+
+// ValidateSpeculativeDrafter strictly validates an optional speculative drafter
+// model identifier. Empty string clears the drafter; non-empty values must be
+// bounded safe ASCII identifiers (no whitespace, control characters, path
+// traversal "..", backslashes, percent-encoding, query/fragment, or leading "-").
+func ValidateSpeculativeDrafter(raw string) (string, error) {
+	if raw == "" {
+		return "", nil
+	}
+	if raw != strings.TrimSpace(raw) {
+		return "", errors.New("speculative_drafter must not contain leading or trailing whitespace")
+	}
+	if len(raw) > MaxOMLXSpeculativeDrafterLen {
+		return "", fmt.Errorf("speculative_drafter exceeds maximum length of %d bytes", MaxOMLXSpeculativeDrafterLen)
+	}
+	if strings.HasPrefix(raw, "/") || strings.HasSuffix(raw, "/") || strings.HasPrefix(raw, "-") ||
+		strings.Contains(raw, "..") || strings.Contains(raw, "//") {
+		return "", errors.New("speculative_drafter contains disallowed path traversal or prefix characters")
+	}
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		isAlphaNum := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+		isAllowedPunct := c == '.' || c == '_' || c == '-' || c == ':' || c == '/'
+		if !isAlphaNum && !isAllowedPunct {
+			return "", errors.New("speculative_drafter contains disallowed characters")
+		}
+	}
+	return raw, nil
+}
+
+// ValidateOMLXLoRAAdapter strictly validates an optional LoRA adapter
+// identifier without allowing path traversal, control characters, or shell
+// injection syntax.
+func ValidateOMLXLoRAAdapter(raw string) (string, error) {
+	if raw == "" {
+		return "", nil
+	}
+	if raw != strings.TrimSpace(raw) {
+		return "", errors.New("lora_adapter must not contain leading or trailing whitespace")
+	}
+	if len(raw) > MaxOMLXLoRAAdapterLen {
+		return "", fmt.Errorf("lora_adapter exceeds maximum length of %d bytes", MaxOMLXLoRAAdapterLen)
+	}
+	if strings.HasPrefix(raw, "/") || strings.HasSuffix(raw, "/") || strings.HasPrefix(raw, "-") ||
+		strings.Contains(raw, "..") || strings.Contains(raw, "//") {
+		return "", errors.New("lora_adapter contains disallowed path traversal or prefix characters")
+	}
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		isAlphaNum := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+		isAllowedPunct := c == '.' || c == '_' || c == '-' || c == ':' || c == '/'
+		if !isAlphaNum && !isAllowedPunct {
+			return "", errors.New("lora_adapter contains disallowed characters")
+		}
+	}
+	return raw, nil
+}
+
+// HasOMLXV2Settings reports whether preset configures any of the managed oMLX
+// v0.8.9 or Wave 2 preset extension fields.
 func (p ModelPreset) HasOMLXV2Settings() bool {
 	return p.KVCacheCompression != "" ||
 		p.SkipVisionEncoder != nil ||
 		p.GPUPowerLimitW != nil ||
-		p.ThinkingBudgetTokens != nil
+		p.ThinkingBudgetTokens != nil ||
+		p.SpeculativeDecoding != "" ||
+		p.SpeculativeDrafter != "" ||
+		p.LoRAAdapter != "" ||
+		p.MoEOffloadEnabled != nil ||
+		len(p.AdditionalAliases) > 0
 }
 
 // validateOMLXV2FieldPresence enforces strict managed-oMLX gating on ALL
-// presence bits for the four oMLX v0.8.9 preset fields (including explicit
+// presence bits for oMLX v0.8.9 and Wave 2 preset fields (including explicit
 // clear values "" and null) before any preset merge or persistence occurs.
 func validateOMLXV2FieldPresence(presence ModelPresetFieldPresence, caps ModelPresetCapabilities) error {
 	var presentV2 []string
@@ -324,6 +441,21 @@ func validateOMLXV2FieldPresence(presence ModelPresetFieldPresence, caps ModelPr
 	}
 	if presence.ThinkingBudgetTokens {
 		presentV2 = append(presentV2, "thinking_budget_tokens")
+	}
+	if presence.SpeculativeDecoding {
+		presentV2 = append(presentV2, "speculative_decoding")
+	}
+	if presence.SpeculativeDrafter {
+		presentV2 = append(presentV2, "speculative_drafter")
+	}
+	if presence.LoRAAdapter {
+		presentV2 = append(presentV2, "lora_adapter")
+	}
+	if presence.MoEOffloadEnabled {
+		presentV2 = append(presentV2, "moe_offload_enabled")
+	}
+	if presence.AdditionalAliases {
+		presentV2 = append(presentV2, "additional_aliases")
 	}
 	if len(presentV2) == 0 {
 		return nil
@@ -345,6 +477,9 @@ func validateOMLXV2FieldPresence(presence ModelPresetFieldPresence, caps ModelPr
 	}
 	if presence.ThinkingBudgetTokens && !caps.SupportsThinkingBudget {
 		return fmt.Errorf("%w: thinking_budget_tokens", ErrUnsupportedOMLXPresetField)
+	}
+	if (presence.SpeculativeDecoding || presence.SpeculativeDrafter) && !caps.SupportsSpeculativeDecoding {
+		return fmt.Errorf("%w: speculative_decoding", ErrUnsupportedOMLXPresetField)
 	}
 	return nil
 }
@@ -416,6 +551,37 @@ func mergeModelPresetPatch(existing ModelPreset, incoming ModelPreset, presence 
 			out.ThinkingBudgetTokens = nil
 		}
 	}
+	if presence.SpeculativeDecoding {
+		out.SpeculativeDecoding = incoming.SpeculativeDecoding
+		if (incoming.SpeculativeDecoding == "" || incoming.SpeculativeDecoding == ModelPresetSpeculativeDecodingOff) && !presence.SpeculativeDrafter {
+			out.SpeculativeDrafter = ""
+		}
+	}
+	if presence.SpeculativeDrafter {
+		out.SpeculativeDrafter = incoming.SpeculativeDrafter
+	}
+	if presence.LoRAAdapter {
+		out.LoRAAdapter = incoming.LoRAAdapter
+	}
+	if presence.MoEOffloadEnabled {
+		if incoming.MoEOffloadEnabled != nil {
+			v := *incoming.MoEOffloadEnabled
+			out.MoEOffloadEnabled = &v
+		} else {
+			out.MoEOffloadEnabled = nil
+		}
+	}
+	if presence.IdleTTLSeconds {
+		if incoming.IdleTTLSeconds != nil {
+			v := *incoming.IdleTTLSeconds
+			out.IdleTTLSeconds = &v
+		} else {
+			out.IdleTTLSeconds = nil
+		}
+	}
+	if presence.AdditionalAliases {
+		out.AdditionalAliases = cloneStringSlice(incoming.AdditionalAliases)
+	}
 	return out
 }
 
@@ -425,6 +591,51 @@ func ApplyModelVisionCapability(caps ModelPresetCapabilities, isVLM bool) ModelP
 	caps.IsVLM = isVLM
 	caps.SupportsSkipVisionEncoder = !caps.ReadOnly && caps.Managed && caps.Engine == EngineOMLX && isVLM
 	return caps
+}
+
+// ApplyModelOMLXConflictCapabilities records whether the target model has an
+// active LoRA adapter or MoE SSD offload enabled so DFlash/MTP speculative
+// decoding mutual-exclusion checks execute fail-closed.
+func ApplyModelOMLXConflictCapabilities(caps ModelPresetCapabilities, hasActiveLoRA, moeOffloadEnabled bool) ModelPresetCapabilities {
+	caps.HasActiveLoRA = caps.HasActiveLoRA || hasActiveLoRA
+	caps.MoEOffloadEnabled = caps.MoEOffloadEnabled || moeOffloadEnabled
+	return caps
+}
+
+// ApplyModelOMLXLiveConflictSnapshot applies a tri-state live oMLX settings
+// conflict probe onto caps so bidirectional mutual-exclusion enforcement
+// catches both LoRA/MoE -> speculative and speculative -> LoRA/MoE conflicts,
+// and fails closed when live settings could not be read reliably.
+func ApplyModelOMLXLiveConflictSnapshot(
+	caps ModelPresetCapabilities,
+	snap OMLXLiveConflictSnapshot,
+	failClosedOnUnknown bool,
+) ModelPresetCapabilities {
+	if snap.Readable {
+		if snap.ActiveLoRA == OMLXConflictStatusTrue {
+			caps.HasActiveLoRA = true
+		}
+		if snap.MoEOffload == OMLXConflictStatusTrue {
+			caps.MoEOffloadEnabled = true
+		}
+		if snap.ActiveSpeculative == OMLXConflictStatusTrue {
+			caps.HasActiveSpeculative = true
+		}
+		return caps
+	}
+	if failClosedOnUnknown {
+		caps.LiveConflictsUnknown = true
+		caps.LiveConflictsUnknownReason = snap.Reason
+	}
+	return caps
+}
+
+func presetEnablesMutuallyExclusiveFeature(p ModelPreset) bool {
+	return p.SpeculativeDecoding == ModelPresetSpeculativeDecodingDFlash ||
+		p.SpeculativeDecoding == ModelPresetSpeculativeDecodingMTP ||
+		p.SpeculativeDrafter != "" ||
+		p.LoRAAdapter != "" ||
+		(p.MoEOffloadEnabled != nil && *p.MoEOffloadEnabled)
 }
 
 // BuildOMLXModelSettingsPatch maps preset into the upstream oMLX
@@ -567,6 +778,130 @@ func BuildOMLXModelSettingsGroups(
 		})
 	}
 
+	targetSpec := ""
+	targetDrafter := ""
+	if target != nil {
+		targetSpec = target.SpeculativeDecoding
+		targetDrafter = target.SpeculativeDrafter
+	}
+	prevSpec := ""
+	prevDrafter := ""
+	if prev != nil {
+		prevSpec = prev.SpeculativeDecoding
+		prevDrafter = prev.SpeculativeDrafter
+	}
+	disablingSpec := false
+	enablingSpec := false
+	if targetSpec != "" || prevSpec != "" || targetDrafter != "" || prevDrafter != "" ||
+		clears.ClearSpeculativeDecoding || clears.ClearSpeculativeDrafter {
+		var patch map[string]any
+		var optionalKeys []string
+		keys := []string{"speculative_decoding", "speculative_enabled", "speculative_drafter"}
+		switch targetSpec {
+		case ModelPresetSpeculativeDecodingDFlash, ModelPresetSpeculativeDecodingMTP:
+			enablingSpec = true
+			patch = map[string]any{
+				"speculative_decoding": targetSpec,
+				"speculative_enabled":  true,
+			}
+			if targetDrafter != "" {
+				patch["speculative_drafter"] = targetDrafter
+			} else if prevDrafter != "" || clears.ClearSpeculativeDrafter {
+				patch["speculative_drafter"] = nil
+				optionalKeys = []string{"speculative_drafter"}
+			}
+		case ModelPresetSpeculativeDecodingOff, "":
+			disablingSpec = true
+			patch = map[string]any{
+				"speculative_decoding": ModelPresetSpeculativeDecodingOff,
+				"speculative_enabled":  false,
+				"speculative_drafter":  nil,
+			}
+			optionalKeys = []string{"speculative_drafter"}
+		}
+		if len(patch) > 0 {
+			groups = append(groups, OMLXSettingsFieldGroup{
+				PresetField:  "speculative_decoding",
+				Capability:   "speculative_decoding",
+				APIKeys:      keys,
+				OptionalKeys: optionalKeys,
+				Patch:        patch,
+			})
+		}
+	}
+
+	targetLoRA := ""
+	if target != nil {
+		targetLoRA = target.LoRAAdapter
+	}
+	prevLoRA := ""
+	if prev != nil {
+		prevLoRA = prev.LoRAAdapter
+	}
+	disablingLoRA := false
+	if targetLoRA != "" || prevLoRA != "" || clears.ClearLoRAAdapter {
+		var val any
+		var deps []string
+		if targetLoRA != "" {
+			val = targetLoRA
+			if disablingSpec {
+				deps = append(deps, "speculative_decoding")
+			}
+		} else {
+			disablingLoRA = true
+		}
+		groups = append(groups, OMLXSettingsFieldGroup{
+			PresetField:     "lora_adapter",
+			Capability:      "lora_adapter",
+			APIKeys:         []string{"lora_adapter"},
+			DependsOnGroups: deps,
+			Patch:           map[string]any{"lora_adapter": val},
+		})
+	}
+
+	var targetMoE *bool
+	if target != nil && target.MoEOffloadEnabled != nil {
+		v := *target.MoEOffloadEnabled
+		targetMoE = &v
+	}
+	prevMoE := prev != nil && prev.MoEOffloadEnabled != nil
+	disablingMoE := false
+	if targetMoE != nil || prevMoE || clears.ClearMoEOffloadEnabled {
+		val := false
+		var deps []string
+		if targetMoE != nil {
+			val = *targetMoE
+		}
+		if val {
+			if disablingSpec {
+				deps = append(deps, "speculative_decoding")
+			}
+		} else {
+			disablingMoE = true
+		}
+		groups = append(groups, OMLXSettingsFieldGroup{
+			PresetField:     "moe_offload_enabled",
+			Capability:      "moe_offload_enabled",
+			APIKeys:         []string{"moe_offload_enabled"},
+			DependsOnGroups: deps,
+			Patch:           map[string]any{"moe_offload_enabled": val},
+		})
+	}
+
+	if enablingSpec && (disablingLoRA || disablingMoE) {
+		for i := range groups {
+			if groups[i].PresetField == "speculative_decoding" {
+				if disablingLoRA {
+					groups[i].DependsOnGroups = appendUniqueSorted(groups[i].DependsOnGroups, "lora_adapter")
+				}
+				if disablingMoE {
+					groups[i].DependsOnGroups = appendUniqueSorted(groups[i].DependsOnGroups, "moe_offload_enabled")
+				}
+			}
+		}
+	}
+
+	groups = appendOMLXAdditionalAliasesGroup(groups, target, prev, clears)
 	return groups
 }
 
@@ -666,22 +1001,66 @@ func StripUnsupportedPresetFields(preset ModelPreset, fallback *ModelPreset, uns
 			} else {
 				out.ThinkingBudgetTokens = nil
 			}
+		case "speculative_decoding":
+			if fallback != nil {
+				out.SpeculativeDecoding = fallback.SpeculativeDecoding
+				out.SpeculativeDrafter = fallback.SpeculativeDrafter
+			} else {
+				out.SpeculativeDecoding = ""
+				out.SpeculativeDrafter = ""
+			}
+		case "speculative_drafter":
+			if fallback != nil {
+				out.SpeculativeDrafter = fallback.SpeculativeDrafter
+			} else {
+				out.SpeculativeDrafter = ""
+			}
+		case "lora_adapter":
+			if fallback != nil {
+				out.LoRAAdapter = fallback.LoRAAdapter
+			} else {
+				out.LoRAAdapter = ""
+			}
+		case "moe_offload_enabled":
+			if fallback != nil && fallback.MoEOffloadEnabled != nil {
+				v := *fallback.MoEOffloadEnabled
+				out.MoEOffloadEnabled = &v
+			} else {
+				out.MoEOffloadEnabled = nil
+			}
+		case "additional_aliases":
+			if fallback != nil {
+				out.AdditionalAliases = cloneStringSlice(fallback.AdditionalAliases)
+			} else {
+				out.AdditionalAliases = nil
+			}
 		}
 	}
 	return out
 }
 
-func (b *OMLXBackend) putModelSettingsRaw(ctx context.Context, servedID string, patch map[string]any) (int, []byte, error) {
+func (b *OMLXBackend) putModelSettingsRawForGeneration(
+	ctx context.Context,
+	servedID string,
+	patch map[string]any,
+	pinnedGen uint64,
+	hasPinnedGen bool,
+) (int, []byte, error) {
 	if b == nil {
 		return 0, nil, errors.New("omlx backend is nil")
-	}
-	if b.IsExplicitlyStoppedOrClosed() {
-		return 0, nil, errors.New("managed oMLX backend is stopped")
 	}
 	if !ValidOMLXServedModelPathSegment(servedID) {
 		return 0, nil, errors.New("invalid omlx served model path segment")
 	}
-	endpoint := b.baseURL + "/admin/api/models/" + url.PathEscape(servedID) + "/settings"
+	reqCtx, expectGen, exited, baseURL, done, err := b.beginCurrentManagedRequest(ctx)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer done()
+	if hasPinnedGen && expectGen != pinnedGen {
+		return 0, nil, errOMLXGenerationChanged
+	}
+	endpoint := strings.TrimRight(strings.TrimSpace(baseURL), "/") + "/admin/api/models/" + url.PathEscape(servedID) + "/settings"
 	if validatedLoopbackURL(endpoint) == "" {
 		return 0, nil, errors.New("refusing non-loopback omlx settings request")
 	}
@@ -689,7 +1068,7 @@ func (b *OMLXBackend) putModelSettingsRaw(ctx context.Context, servedID string, 
 	if err != nil {
 		return 0, nil, errors.New("encode omlx model settings")
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPut, endpoint, bytes.NewReader(encoded))
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPut, endpoint, bytes.NewReader(encoded))
 	if err != nil {
 		return 0, nil, errors.New("build omlx settings request")
 	}
@@ -700,12 +1079,18 @@ func (b *OMLXBackend) putModelSettingsRaw(ctx context.Context, servedID string, 
 	ApplyOMLXCacheStoreOffHeader(req.Header)
 	resp, err := doObserved(b.client, req, "probe", "metadata")
 	if err != nil {
+		if cause := b.terminationCauseForBaseURL(expectGen, exited, baseURL); cause != nil {
+			return 0, nil, cause
+		}
 		return 0, nil, errors.New("omlx settings request failed")
 	}
 	defer func() {
 		_ = resp.Body.Close()
 	}()
 	body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxOMLXSettings422BodyBytes+1))
+	if cause := b.terminationCauseForBaseURL(expectGen, exited, baseURL); cause != nil {
+		return 0, nil, cause
+	}
 	if readErr != nil {
 		return resp.StatusCode, nil, errors.New("failed reading omlx settings response")
 	}
@@ -737,14 +1122,114 @@ func appendUniqueSorted(dst []string, items ...string) []string {
 	return out
 }
 
+func stripOptionalKeysFromGroup(g OMLXSettingsFieldGroup, dropKeys map[string]struct{}) (OMLXSettingsFieldGroup, bool) {
+	if len(g.OptionalKeys) == 0 || len(dropKeys) == 0 {
+		return g, false
+	}
+	optSet := make(map[string]struct{}, len(g.OptionalKeys))
+	for _, k := range g.OptionalKeys {
+		optSet[k] = struct{}{}
+	}
+	strippedAny := false
+	nextPatch := make(map[string]any, len(g.Patch))
+	for k, v := range g.Patch {
+		if _, dropped := dropKeys[k]; dropped {
+			if _, isOpt := optSet[k]; !isOpt {
+				return g, false
+			}
+			strippedAny = true
+			continue
+		}
+		nextPatch[k] = v
+	}
+	if !strippedAny || len(nextPatch) == 0 {
+		return g, false
+	}
+	nextAPIKeys := make([]string, 0, len(g.APIKeys))
+	for _, k := range g.APIKeys {
+		if _, dropped := dropKeys[k]; dropped {
+			continue
+		}
+		nextAPIKeys = append(nextAPIKeys, k)
+	}
+	nextOptional := make([]string, 0, len(g.OptionalKeys))
+	for _, k := range g.OptionalKeys {
+		if _, dropped := dropKeys[k]; dropped {
+			continue
+		}
+		nextOptional = append(nextOptional, k)
+	}
+	out := g
+	out.Patch = nextPatch
+	out.APIKeys = nextAPIKeys
+	out.OptionalKeys = nextOptional
+	return out, true
+}
+
+func hasBlockedDependentGroup(groups []OMLXSettingsFieldGroup, rejectedGroups map[string]bool) bool {
+	for _, g := range groups {
+		for _, dep := range g.DependsOnGroups {
+			if rejectedGroups[dep] {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func orderGroupsPrerequisitesFirst(groups []OMLXSettingsFieldGroup) []OMLXSettingsFieldGroup {
+	if len(groups) <= 1 {
+		return slices.Clone(groups)
+	}
+	isPrereq := make(map[string]bool, len(groups))
+	for _, g := range groups {
+		for _, dep := range g.DependsOnGroups {
+			isPrereq[dep] = true
+		}
+	}
+	prereqs := make([]OMLXSettingsFieldGroup, 0, len(groups))
+	others := make([]OMLXSettingsFieldGroup, 0, len(groups))
+	dependents := make([]OMLXSettingsFieldGroup, 0, len(groups))
+	for _, g := range groups {
+		switch {
+		case isPrereq[g.PresetField] && len(g.DependsOnGroups) == 0:
+			prereqs = append(prereqs, g)
+		case len(g.DependsOnGroups) > 0:
+			dependents = append(dependents, g)
+		default:
+			others = append(others, g)
+		}
+	}
+	out := make([]OMLXSettingsFieldGroup, 0, len(groups))
+	out = append(out, prereqs...)
+	out = append(out, others...)
+	out = append(out, dependents...)
+	return out
+}
+
 // ConfigureModelSettingsWithDegradation sends grouped settings patches to
 // loopback PUT /admin/api/models/{id}/settings and gracefully degrades on
-// older oMLX HTTP 422 (extra_forbidden) or 404/501 responses by retrying the
-// supported subset without blocking model loads.
+// older oMLX HTTP 422 (extra_forbidden) or 404/405/501 responses while
+// enforcing strict mutual-exclusion prerequisite atomicity (never dropping a
+// disable prerequisite and applying a conflicting enable alone).
 func (b *OMLXBackend) ConfigureModelSettingsWithDegradation(
 	ctx context.Context,
 	modelID string,
 	groups []OMLXSettingsFieldGroup,
+) (OMLXSettingsApplyReport, error) {
+	return b.ConfigureModelSettingsWithDegradationForGeneration(ctx, modelID, groups, 0, false)
+}
+
+// ConfigureModelSettingsWithDegradationForGeneration sends grouped settings
+// patches pinned to an expected processGeneration (when hasPinnedGen is true)
+// so a mid-flight recovery or tuning restart aborts before PUT rather than
+// writing against an unvalidated new process generation.
+func (b *OMLXBackend) ConfigureModelSettingsWithDegradationForGeneration(
+	ctx context.Context,
+	modelID string,
+	groups []OMLXSettingsFieldGroup,
+	pinnedGen uint64,
+	hasPinnedGen bool,
 ) (OMLXSettingsApplyReport, error) {
 	var report OMLXSettingsApplyReport
 	if len(groups) == 0 {
@@ -762,10 +1247,11 @@ func (b *OMLXBackend) ConfigureModelSettingsWithDegradation(
 	}
 
 	remaining := slices.Clone(groups)
-	maxAttempts := len(groups) + 1
+	rejectedGroups := make(map[string]bool)
+	maxAttempts := len(groups)*2 + 2
 	for attempt := 0; attempt < maxAttempts && len(remaining) > 0; attempt++ {
 		patch := mergeOMLXSettingsGroups(remaining)
-		statusCode, body, err := b.putModelSettingsRaw(ctx, served, patch)
+		statusCode, body, err := b.putModelSettingsRawForGeneration(ctx, served, patch, pinnedGen, hasPinnedGen)
 		report.StatusCode = statusCode
 		if err != nil {
 			return report, err
@@ -778,10 +1264,14 @@ func (b *OMLXBackend) ConfigureModelSettingsWithDegradation(
 			report.Degraded = len(report.UnsupportedFields) > 0
 			return report, nil
 		}
-		if statusCode == http.StatusNotFound || statusCode == http.StatusNotImplemented {
+		if statusCode == http.StatusNotFound || statusCode == http.StatusMethodNotAllowed || statusCode == http.StatusNotImplemented {
 			for _, g := range remaining {
+				rejectedGroups[g.PresetField] = true
 				report.UnsupportedFields = appendUniqueSorted(report.UnsupportedFields, g.PresetField)
 				report.DegradedCapabilities = appendUniqueSorted(report.DegradedCapabilities, g.Capability)
+			}
+			if hasBlockedDependentGroup(remaining, rejectedGroups) {
+				return report, ErrMutuallyExclusivePrerequisiteRejected
 			}
 			report.Degraded = len(report.UnsupportedFields) > 0
 			return report, nil
@@ -798,48 +1288,99 @@ func (b *OMLXBackend) ConfigureModelSettingsWithDegradation(
 		var nextRemaining []OMLXSettingsFieldGroup
 		matchedAny := false
 		for _, g := range remaining {
-			rejected := false
+			hitKeys := make(map[string]struct{})
 			for _, apiKey := range g.APIKeys {
 				if _, hit := rejectedSet[apiKey]; hit {
-					rejected = true
-					break
+					hitKeys[apiKey] = struct{}{}
 				}
 			}
-			if rejected {
-				matchedAny = true
-				report.UnsupportedFields = appendUniqueSorted(report.UnsupportedFields, g.PresetField)
-				report.DegradedCapabilities = appendUniqueSorted(report.DegradedCapabilities, g.Capability)
+			if len(hitKeys) == 0 {
+				nextRemaining = append(nextRemaining, g)
 				continue
 			}
-			nextRemaining = append(nextRemaining, g)
+			matchedAny = true
+			// If ONLY auxiliary optional keys (such as speculative_drafter when
+			// disabling speculative decoding) were rejected, strip ONLY those
+			// optional keys and keep the primary disable setting intact!
+			if stripped, ok := stripOptionalKeysFromGroup(g, hitKeys); ok {
+				nextRemaining = append(nextRemaining, stripped)
+				continue
+			}
+			rejectedGroups[g.PresetField] = true
+			report.UnsupportedFields = appendUniqueSorted(report.UnsupportedFields, g.PresetField)
+			report.DegradedCapabilities = appendUniqueSorted(report.DegradedCapabilities, g.Capability)
 		}
 		if matchedAny {
+			if hasBlockedDependentGroup(nextRemaining, rejectedGroups) {
+				return report, ErrMutuallyExclusivePrerequisiteRejected
+			}
 			remaining = nextRemaining
 			continue
 		}
 
 		// Older or custom 422 response without parseable Pydantic extra_forbidden
-		// field locs: probe each remaining group individually so supported fields
-		// still succeed while rejected fields degrade cleanly.
+		// field locs: probe prerequisite disable groups FIRST and abort before
+		// applying any dependent enable group if its prerequisite fails.
 		if len(remaining) == 1 {
-			report.UnsupportedFields = appendUniqueSorted(report.UnsupportedFields, remaining[0].PresetField)
-			report.DegradedCapabilities = appendUniqueSorted(report.DegradedCapabilities, remaining[0].Capability)
+			g := remaining[0]
+			if len(g.OptionalKeys) > 0 {
+				dropAllOpt := make(map[string]struct{}, len(g.OptionalKeys))
+				for _, k := range g.OptionalKeys {
+					dropAllOpt[k] = struct{}{}
+				}
+				if stripped, ok := stripOptionalKeysFromGroup(g, dropAllOpt); ok {
+					remaining = []OMLXSettingsFieldGroup{stripped}
+					continue
+				}
+			}
+			report.UnsupportedFields = appendUniqueSorted(report.UnsupportedFields, g.PresetField)
+			report.DegradedCapabilities = appendUniqueSorted(report.DegradedCapabilities, g.Capability)
 			report.Degraded = len(report.UnsupportedFields) > 0
 			return report, nil
 		}
-		for _, g := range remaining {
-			subCode, _, subErr := b.putModelSettingsRaw(ctx, served, g.Patch)
+		ordered := orderGroupsPrerequisitesFirst(remaining)
+		appliedSet := make(map[string]bool, len(ordered))
+		for _, g := range ordered {
+			for _, dep := range g.DependsOnGroups {
+				if rejectedGroups[dep] || !appliedSet[dep] {
+					return report, ErrMutuallyExclusivePrerequisiteRejected
+				}
+			}
+			subCode, subBody, subErr := b.putModelSettingsRawForGeneration(ctx, served, g.Patch, pinnedGen, hasPinnedGen)
 			report.StatusCode = subCode
 			if subErr != nil {
 				return report, subErr
 			}
+			if subCode == http.StatusUnprocessableEntity && len(g.OptionalKeys) > 0 {
+				dropKeys := make(map[string]struct{}, len(g.OptionalKeys))
+				for _, k := range ParseOMLX422ExtraForbiddenKeys(subBody) {
+					dropKeys[k] = struct{}{}
+				}
+				if len(dropKeys) == 0 {
+					for _, k := range g.OptionalKeys {
+						dropKeys[k] = struct{}{}
+					}
+				}
+				if stripped, ok := stripOptionalKeysFromGroup(g, dropKeys); ok {
+					subCode, _, subErr = b.putModelSettingsRawForGeneration(ctx, served, stripped.Patch, pinnedGen, hasPinnedGen)
+					report.StatusCode = subCode
+					if subErr != nil {
+						return report, subErr
+					}
+				}
+			}
 			switch {
 			case subCode >= 200 && subCode < 300:
+				appliedSet[g.PresetField] = true
 				report.AppliedFields = appendUniqueSorted(report.AppliedFields, g.PresetField)
 				report.AppliedGroups = appendUniqueSorted(report.AppliedGroups, g.PresetField)
-			case subCode == http.StatusUnprocessableEntity || subCode == http.StatusNotFound || subCode == http.StatusNotImplemented:
+			case subCode == http.StatusUnprocessableEntity || subCode == http.StatusNotFound || subCode == http.StatusMethodNotAllowed || subCode == http.StatusNotImplemented:
+				rejectedGroups[g.PresetField] = true
 				report.UnsupportedFields = appendUniqueSorted(report.UnsupportedFields, g.PresetField)
 				report.DegradedCapabilities = appendUniqueSorted(report.DegradedCapabilities, g.Capability)
+				if hasBlockedDependentGroup(ordered, rejectedGroups) {
+					return report, ErrMutuallyExclusivePrerequisiteRejected
+				}
 			default:
 				return report, &omlxHTTPStatusError{op: "settings", statusCode: subCode}
 			}
@@ -891,6 +1432,36 @@ func BuildOMLXCompensationGroups(prev *ModelPreset, appliedGroups []string) []OM
 				filteredPrev.ThinkingBudgetTokens = &v
 			} else {
 				clears.ClearThinkingBudgetTokens = true
+			}
+		case "speculative_decoding":
+			if prev != nil && prev.SpeculativeDecoding != "" {
+				filteredPrev.SpeculativeDecoding = prev.SpeculativeDecoding
+				filteredPrev.SpeculativeDrafter = prev.SpeculativeDrafter
+				if prev.SpeculativeDrafter == "" {
+					clears.ClearSpeculativeDrafter = true
+				}
+			} else {
+				clears.ClearSpeculativeDecoding = true
+				clears.ClearSpeculativeDrafter = true
+			}
+		case "lora_adapter":
+			if prev != nil && prev.LoRAAdapter != "" {
+				filteredPrev.LoRAAdapter = prev.LoRAAdapter
+			} else {
+				clears.ClearLoRAAdapter = true
+			}
+		case "moe_offload_enabled":
+			if prev != nil && prev.MoEOffloadEnabled != nil {
+				v := *prev.MoEOffloadEnabled
+				filteredPrev.MoEOffloadEnabled = &v
+			} else {
+				clears.ClearMoEOffloadEnabled = true
+			}
+		case "additional_aliases":
+			if prev != nil && len(prev.AdditionalAliases) > 0 {
+				filteredPrev.AdditionalAliases = cloneStringSlice(prev.AdditionalAliases)
+			} else {
+				clears.ClearAdditionalAliases = true
 			}
 		}
 	}
@@ -950,6 +1521,33 @@ func (b *OMLXBackend) CompensateModelPresetV2Groups(
 			} else {
 				tracked.ThinkingBudgetTokens = nil
 			}
+		case "speculative_decoding":
+			if prev != nil {
+				tracked.SpeculativeDecoding = prev.SpeculativeDecoding
+				tracked.SpeculativeDrafter = prev.SpeculativeDrafter
+			} else {
+				tracked.SpeculativeDecoding = ""
+				tracked.SpeculativeDrafter = ""
+			}
+		case "lora_adapter":
+			if prev != nil {
+				tracked.LoRAAdapter = prev.LoRAAdapter
+			} else {
+				tracked.LoRAAdapter = ""
+			}
+		case "moe_offload_enabled":
+			if prev != nil && prev.MoEOffloadEnabled != nil {
+				v := *prev.MoEOffloadEnabled
+				tracked.MoEOffloadEnabled = &v
+			} else {
+				tracked.MoEOffloadEnabled = nil
+			}
+		case "additional_aliases":
+			if prev != nil {
+				tracked.AdditionalAliases = cloneStringSlice(prev.AdditionalAliases)
+			} else {
+				tracked.AdditionalAliases = nil
+			}
 		}
 	}
 	b.recordAppliedV2State(modelID, tracked, report.AppliedFields, nil)
@@ -968,6 +1566,22 @@ func (b *OMLXBackend) ApplyModelPresetV2SettingsWithDegradation(
 	prev *ModelPreset,
 	clears OMLXV2ExplicitClears,
 ) (OMLXSettingsApplyReport, error) {
+	return b.ApplyModelPresetV2SettingsForGeneration(ctx, modelID, target, prev, clears, 0, false)
+}
+
+// ApplyModelPresetV2SettingsForGeneration applies managed oMLX v0.8.9/Wave-2
+// preset settings pinned to pinnedGen (when hasPinnedGen is true) so an
+// intervening recovery or tuning restart aborts with errOMLXGenerationChanged
+// before issuing any HTTP PUT against an unvalidated new process generation.
+func (b *OMLXBackend) ApplyModelPresetV2SettingsForGeneration(
+	ctx context.Context,
+	modelID string,
+	target *ModelPreset,
+	prev *ModelPreset,
+	clears OMLXV2ExplicitClears,
+	pinnedGen uint64,
+	hasPinnedGen bool,
+) (OMLXSettingsApplyReport, error) {
 	if b == nil || !b.IsManaged() {
 		return OMLXSettingsApplyReport{}, nil
 	}
@@ -982,7 +1596,7 @@ func (b *OMLXBackend) ApplyModelPresetV2SettingsWithDegradation(
 	if len(groups) == 0 {
 		return OMLXSettingsApplyReport{}, nil
 	}
-	report, err := b.ConfigureModelSettingsWithDegradation(ctx, modelID, groups)
+	report, err := b.ConfigureModelSettingsWithDegradationForGeneration(ctx, modelID, groups, pinnedGen, hasPinnedGen)
 	if err != nil {
 		return report, err
 	}
@@ -1253,7 +1867,8 @@ func (b *OMLXBackend) RefreshOMLXRuntimeProbe(ctx context.Context) (OMLXRuntimeP
 	probeCtx, cancel := context.WithTimeout(ctx, defaultOMLXUpdateCheckTimeout)
 	defer cancel()
 
-	client := wrapDirectLoopbackHTTPClient(b.client, defaultOMLXUpdateCheckTimeout)
+	client := wrapOneShotDirectLoopbackHTTPClient(b.client, defaultOMLXUpdateCheckTimeout)
+	defer closeOwnedHTTPTransport(client)
 	statusBody, statusCode, err := getLoopbackJSON(probeCtx, client, baseURL+"/api/status", b.apiKey, maxOMLXAdminResponseBytes)
 	if err != nil {
 		b.InvalidateOMLXRuntimeProbe()
@@ -1272,7 +1887,7 @@ func (b *OMLXBackend) RefreshOMLXRuntimeProbe(ctx context.Context) (OMLXRuntimeP
 		return OMLXRuntimeProbeSnapshot{}, fmt.Errorf("omlx status probe returned HTTP %d", statusCode)
 	}
 
-	if updateSnap, updErr := FetchOMLXUpdateCheck(probeCtx, baseURL, b.apiKey, client, defaultOMLXUpdateCheckTimeout); updErr == nil {
+	if updateSnap, updErr := FetchOMLXUpdateCheck(probeCtx, omlxPublishedOpenAIBaseURL(baseURL), b.apiKey, client, defaultOMLXUpdateCheckTimeout); updErr == nil {
 		if snap.Version == "" && updateSnap.CurrentVersion != "" {
 			snap.Version = updateSnap.CurrentVersion
 		}
@@ -1462,7 +2077,7 @@ func (c *OMLXTelemetryClient) FetchUpdateCheck(ctx context.Context) (OMLXUpdateC
 	if c == nil {
 		return OMLXUpdateCheckSnapshot{}, errors.New("omlx telemetry client is nil")
 	}
-	return FetchOMLXUpdateCheck(ctx, c.baseURL, c.apiKey, c.client, defaultOMLXUpdateCheckTimeout)
+	return FetchOMLXUpdateCheck(ctx, omlxPublishedOpenAIBaseURL(c.baseURL), c.apiKey, c.client, defaultOMLXUpdateCheckTimeout)
 }
 
 // FetchOMLXUpdateCheck reads GET /admin/api/update-check from a validated
@@ -1487,7 +2102,8 @@ func FetchOMLXUpdateCheck(
 	if timeout > maxOMLXUpdateCheckTimeout {
 		timeout = maxOMLXUpdateCheckTimeout
 	}
-	client := wrapDirectLoopbackHTTPClient(httpClient, timeout)
+	client := wrapOneShotDirectLoopbackHTTPClient(httpClient, timeout)
+	defer closeOwnedHTTPTransport(client)
 	reqCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
@@ -1621,6 +2237,18 @@ func parsePutModelPresetPatch(raw []byte, req putModelPresetRequest) (ModelPrese
 	if isExplicitNull(nested, "kv_cache_compression") || isExplicitNull(top, "kv_cache_compression") {
 		return ModelPreset{}, ModelPresetFieldPresence{}, OMLXV2ExplicitClears{}, errors.New("kv_cache_compression must be a string (\"\", \"off\", \"affine8\", or \"affine4\") and cannot be null")
 	}
+	if isExplicitNull(nested, "speculative_decoding") || isExplicitNull(top, "speculative_decoding") {
+		return ModelPreset{}, ModelPresetFieldPresence{}, OMLXV2ExplicitClears{}, errors.New("speculative_decoding must be a string (\"\", \"off\", \"dflash\", or \"mtp\") and cannot be null")
+	}
+	if isExplicitNull(nested, "speculative_drafter") || isExplicitNull(top, "speculative_drafter") {
+		return ModelPreset{}, ModelPresetFieldPresence{}, OMLXV2ExplicitClears{}, errors.New("speculative_drafter must be a string and cannot be null")
+	}
+	if isExplicitNull(nested, "lora_adapter") || isExplicitNull(top, "lora_adapter") {
+		return ModelPreset{}, ModelPresetFieldPresence{}, OMLXV2ExplicitClears{}, errors.New("lora_adapter must be a string and cannot be null")
+	}
+	if isExplicitNull(nested, "moe_offload_enabled") || isExplicitNull(top, "moe_offload_enabled") {
+		return ModelPreset{}, ModelPresetFieldPresence{}, OMLXV2ExplicitClears{}, errors.New("moe_offload_enabled must be a boolean and cannot be null")
+	}
 
 	var (
 		incoming ModelPreset
@@ -1669,7 +2297,7 @@ func parsePutModelPresetPatch(raw []byte, req putModelPresetRequest) (ModelPrese
 			incoming.MaxTokens = &v
 		}
 	}
-
+	parseIdleTTLSecondsPatch(nested, top, req, &incoming, &presence)
 	if hasKey(nested, "memory_guard_gb") {
 		presence.MemoryGuardGB = true
 		if req.Preset != nil && req.Preset.MemoryGuardGB != nil {
@@ -1780,6 +2408,78 @@ func parsePutModelPresetPatch(raw []byte, req putModelPresetRequest) (ModelPrese
 			v := *req.ThinkingBudgetTokens
 			incoming.ThinkingBudgetTokens = &v
 		}
+	}
+
+	if hasKey(nested, "speculative_decoding") {
+		presence.SpeculativeDecoding = true
+		if req.Preset != nil {
+			incoming.SpeculativeDecoding = req.Preset.SpeculativeDecoding
+		}
+		if incoming.SpeculativeDecoding == "" || incoming.SpeculativeDecoding == ModelPresetSpeculativeDecodingOff {
+			clears.ClearSpeculativeDecoding = true
+		}
+	} else if hasKey(top, "speculative_decoding") {
+		presence.SpeculativeDecoding = true
+		incoming.SpeculativeDecoding = req.SpeculativeDecoding
+		if incoming.SpeculativeDecoding == "" || incoming.SpeculativeDecoding == ModelPresetSpeculativeDecodingOff {
+			clears.ClearSpeculativeDecoding = true
+		}
+	}
+
+	if hasKey(nested, "speculative_drafter") {
+		presence.SpeculativeDrafter = true
+		if req.Preset != nil {
+			incoming.SpeculativeDrafter = req.Preset.SpeculativeDrafter
+		}
+		if incoming.SpeculativeDrafter == "" {
+			clears.ClearSpeculativeDrafter = true
+		}
+	} else if hasKey(top, "speculative_drafter") {
+		presence.SpeculativeDrafter = true
+		incoming.SpeculativeDrafter = req.SpeculativeDrafter
+		if incoming.SpeculativeDrafter == "" {
+			clears.ClearSpeculativeDrafter = true
+		}
+	}
+
+	if hasKey(nested, "lora_adapter") {
+		presence.LoRAAdapter = true
+		if req.Preset != nil {
+			incoming.LoRAAdapter = req.Preset.LoRAAdapter
+		}
+		if incoming.LoRAAdapter == "" {
+			clears.ClearLoRAAdapter = true
+		}
+	} else if hasKey(top, "lora_adapter") {
+		presence.LoRAAdapter = true
+		incoming.LoRAAdapter = req.LoRAAdapter
+		if incoming.LoRAAdapter == "" {
+			clears.ClearLoRAAdapter = true
+		}
+	}
+
+	if hasKey(nested, "moe_offload_enabled") {
+		presence.MoEOffloadEnabled = true
+		if req.Preset != nil && req.Preset.MoEOffloadEnabled != nil {
+			v := *req.Preset.MoEOffloadEnabled
+			incoming.MoEOffloadEnabled = &v
+			if !v {
+				clears.ClearMoEOffloadEnabled = true
+			}
+		}
+	} else if hasKey(top, "moe_offload_enabled") {
+		presence.MoEOffloadEnabled = true
+		if req.MoEOffloadEnabled != nil {
+			v := *req.MoEOffloadEnabled
+			incoming.MoEOffloadEnabled = &v
+			if !v {
+				clears.ClearMoEOffloadEnabled = true
+			}
+		}
+	}
+
+	if err := parseOMLXAdditionalAliasesPatch(nested, top, req, &incoming, &presence, &clears); err != nil {
+		return ModelPreset{}, ModelPresetFieldPresence{}, OMLXV2ExplicitClears{}, err
 	}
 
 	return incoming, presence, clears, nil

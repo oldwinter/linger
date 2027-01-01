@@ -4,10 +4,12 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   DesktopIMessageCard,
   DesktopIMessageDetail,
+  iMessageStatusMeta,
 } from "./desktop-imessage-card";
 import {
   useDesktopIMessage,
   type DesktopIMessageApi,
+  type DesktopIMessageSetResult,
   type DesktopIMessageStatus,
 } from "./desktop-imessage";
 
@@ -31,10 +33,15 @@ function install(status: Partial<DesktopIMessageStatus> = {}) {
       push = callback;
       return () => {};
     }),
-    set: vi.fn(async (patch: { enabled?: boolean; handles?: string[] }) => ({
-      ok: true as const,
-      status: { ...current, ...patch },
-    })),
+    set: vi.fn(
+      async (patch: {
+        enabled?: boolean;
+        handles?: string[];
+      }): Promise<DesktopIMessageSetResult> => ({
+        ok: true,
+        status: { ...current, ...patch },
+      }),
+    ),
     act: vi.fn(async () => current),
   } satisfies DesktopIMessageApi;
   (window as { lingerDesktop?: unknown }).lingerDesktop = { imessage: api };
@@ -452,5 +459,256 @@ describe("DesktopIMessageCard", () => {
     await act(async () => {
       resolvePendingSet({ ok: true, status: await api.getStatus() });
     });
+  });
+
+  it("sends strictly one imessage.set on same-frame double-clicks for remove and add, and unlocks on resolve or error", async () => {
+    const current: DesktopIMessageStatus = {
+      ...STATUS,
+      enabled: true,
+      handles: ["me@icloud.com", "other@example.com"],
+      runtime: "ready",
+      fullDisk: "denied",
+      messagesAutomation: "granted",
+      iMessageSignedIn: "yes",
+      ready: false,
+      bridge: "stopped",
+    };
+    const { api } = install(current);
+    render(<DesktopIMessageCard />);
+
+    const removeBtn = await screen.findByRole("button", {
+      name: "Remove me@icloud.com",
+    });
+
+    let rejectRemove!: (err: Error) => void;
+    api.set.mockImplementationOnce(
+      () =>
+        new Promise((_, reject) => {
+          rejectRemove = reject;
+        }),
+    );
+
+    // Same-frame double-click on Remove must fire strictly 1x api.set.
+    act(() => {
+      removeBtn.click();
+      removeBtn.click();
+    });
+    expect(api.set).toHaveBeenCalledTimes(1);
+
+    // Rejecting unlocks cleanly so a follow-up remove works.
+    await act(async () => {
+      rejectRemove(new Error("transient"));
+      await Promise.resolve();
+    });
+
+    let resolveRemove!: (
+      value: Awaited<ReturnType<DesktopIMessageApi["set"]>>,
+    ) => void;
+    api.set.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveRemove = resolve;
+        }),
+    );
+    act(() => {
+      removeBtn.click();
+      removeBtn.click();
+    });
+    expect(api.set).toHaveBeenCalledTimes(2);
+    await act(async () => {
+      resolveRemove({
+        ok: true,
+        status: { ...current, handles: ["other@example.com"] },
+      });
+      await Promise.resolve();
+    });
+
+    // Same-frame double-click on Add dialog Submit must fire strictly 1x api.set.
+    fireEvent.click(screen.getByRole("button", { name: "Add sender" }));
+    const input = screen.getByRole("textbox", {
+      name: "Phone number or email",
+    });
+    fireEvent.change(input, { target: { value: "new@example.com" } });
+    const addBtn = screen.getByRole("button", { name: "Add" });
+
+    let resolveAdd!: (
+      value: Awaited<ReturnType<DesktopIMessageApi["set"]>>,
+    ) => void;
+    api.set.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveAdd = resolve;
+        }),
+    );
+    act(() => {
+      addBtn.click();
+      addBtn.click();
+    });
+    expect(api.set).toHaveBeenCalledTimes(3);
+
+    await act(async () => {
+      resolveAdd({
+        ok: false,
+        code: "invalid_handle",
+        message: "invalid",
+      });
+      await Promise.resolve();
+    });
+
+    // Unlocked after invalid_handle response -> follow-up submit works.
+    api.set.mockResolvedValueOnce({
+      ok: true,
+      status: {
+        ...current,
+        handles: ["other@example.com", "new@example.com"],
+      },
+    });
+    act(() => {
+      addBtn.click();
+      addBtn.click();
+    });
+    expect(api.set).toHaveBeenCalledTimes(4);
+  });
+
+  it("survives malformed IPC status payloads across getStatus, onStatus, set, and act", async () => {
+    const { api, push } = install();
+    api.getStatus.mockResolvedValueOnce({
+      enabled: true,
+      handles: [null, { bad: true }],
+      iMessageAccount: { bad: true },
+      bridge: "reconnecting",
+      runtime: "failed",
+      runtimeError: { bad: true },
+      fullDisk: "denied",
+      messagesAutomation: "unknown",
+      iMessageSignedIn: "unknown",
+      ready: false,
+    } as never);
+    render(<DesktopIMessageCard />);
+
+    expect(await screen.findByText("Setup needed")).toBeVisible();
+    expect(
+      screen.getByText("Download failed. Check your network and retry."),
+    ).toBeVisible();
+
+    // Non-object IPC updates from onStatus must not overwrite valid status or crash.
+    act(() => {
+      push(null as never);
+      push("corrupt" as never);
+    });
+    expect(screen.getByText("Setup needed")).toBeVisible();
+
+    // handles: null and prototype-key runtimeError from onStatus render safely.
+    act(() => {
+      push({
+        enabled: true,
+        handles: null,
+        runtime: "failed",
+        runtimeError: "toString",
+        bridge: "reconnecting",
+      } as never);
+    });
+    expect(
+      screen.getByText("Download failed. Check your network and retry."),
+    ).toBeVisible();
+
+    // Unknown or non-string error codes from api.act fall back cleanly to failed.
+    api.act.mockResolvedValueOnce({
+      ok: false,
+      code: "rate_limited",
+    } as never);
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(
+      await screen.findByText("Something went wrong. Try again."),
+    ).toBeVisible();
+  });
+
+  it("handles unknown, prototype-key, and non-string error codes from api.set without crashing", async () => {
+    const { api } = install({
+      enabled: true,
+      handles: ["me@icloud.com"],
+      runtime: "ready",
+      fullDisk: "denied",
+      messagesAutomation: "granted",
+      iMessageSignedIn: "yes",
+      ready: false,
+      bridge: "stopped",
+    });
+    render(<DesktopIMessageCard />);
+
+    expect(await screen.findByText("me@icloud.com")).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Add sender" }));
+    const input = screen.getByRole("textbox", {
+      name: "Phone number or email",
+    });
+
+    for (const badCode of [
+      "rate_limited",
+      "constructor",
+      "toString",
+      { bad: true },
+    ]) {
+      api.set.mockResolvedValueOnce({
+        ok: false,
+        code: badCode,
+        message: "error",
+      } as never);
+      fireEvent.change(input, { target: { value: "sender@example.com" } });
+      fireEvent.click(screen.getByRole("button", { name: "Add" }));
+      expect(await screen.findByRole("alert")).toHaveTextContent(
+        "Something went wrong. Try again.",
+      );
+    }
+  });
+
+  it("guards direct DesktopIMessageDetail and iMessageStatusMeta calls against malformed status and error props", () => {
+    const t = ((msg: { source?: string }) => msg.source ?? "") as Parameters<
+      typeof iMessageStatusMeta
+    >[1];
+    expect(
+      iMessageStatusMeta(
+        {
+          ...STATUS,
+          enabled: true,
+          handles: null as never,
+          bridge: "reconnecting" as never,
+        },
+        t,
+      ),
+    ).toEqual({
+      label: "Needs attention",
+      tone: "warning",
+    });
+
+    const malformedStatus = {
+      ...STATUS,
+      enabled: true,
+      handles: [null, { bad: true }, "+14155550100"] as never,
+      iMessageAccount: { bad: true } as never,
+      runtime: "failed" as const,
+      runtimeError: "constructor" as never,
+      bridge: "reconnecting" as never,
+    };
+    render(
+      <DesktopIMessageDetail
+        defaultOpen
+        imessage={{
+          status: malformedStatus,
+          error: "toString" as never,
+          pending: false,
+          set: vi.fn(async () => true),
+          act: vi.fn(async () => undefined),
+          clearError: vi.fn(),
+        }}
+        status={malformedStatus}
+      />,
+    );
+
+    expect(screen.getByText("Needs attention")).toBeVisible();
+    expect(screen.getByText("+14155550100")).toBeVisible();
+    expect(
+      screen.getByText("Download failed. Check your network and retry."),
+    ).toBeVisible();
+    expect(screen.getByText("Something went wrong. Try again.")).toBeVisible();
   });
 });

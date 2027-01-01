@@ -1399,4 +1399,53 @@ describe("RunTimeline turn metrics and Pi KV diagnostics", () => {
     expect(failedFinal?.truncatedReason).toBeUndefined();
     expect(failedFinal?.truncatedMessageId).toBeUndefined();
   });
+
+  it("propagates conservative estimated flag for mixed 5m+1h prompt cache TTL while keeping exact 1h unestimated", () => {
+    const { logger } = createTestLogger();
+
+    const mixed = new RunTimeline(logger, "run-cache-mixed", 1, {
+      midTurnThrottleMs: 0,
+      runtimeType: "claude",
+    });
+    mixed.observe({
+      type: "model.responded",
+      startedAtUnixMs: 1_000,
+      respondedAtUnixMs: 2_000,
+      granularity: "block",
+      model: "claude-sonnet-4-5",
+      engine: "claude",
+      promptCacheTtlSeconds: 300,
+      promptCacheEstimated: true,
+      usage: { input: 500, cacheRead: 4_000, cacheWrite: 16_000, output: 300 },
+    });
+    const mixedFinal = mixed.takeFinalUsageUpdate();
+    expect(mixedFinal).toMatchObject({
+      promptCacheTtlSeconds: 300,
+      promptCacheEstimated: true,
+      promptCacheTokens: 20_000,
+      promptCacheExpiresAt: new Date(302_000).toISOString(),
+    });
+
+    const exact1h = new RunTimeline(logger, "run-cache-1h", 1, {
+      midTurnThrottleMs: 0,
+      runtimeType: "claude",
+    });
+    exact1h.observe({
+      type: "model.responded",
+      startedAtUnixMs: 1_000,
+      respondedAtUnixMs: 2_000,
+      granularity: "block",
+      model: "claude-sonnet-4-5",
+      engine: "claude",
+      promptCacheTtlSeconds: 3600,
+      usage: { input: 500, cacheRead: 0, cacheWrite: 12_000, output: 300 },
+    });
+    const exactFinal = exact1h.takeFinalUsageUpdate();
+    expect(exactFinal).toMatchObject({
+      promptCacheTtlSeconds: 3600,
+      promptCacheEstimated: false,
+      promptCacheTokens: 12_000,
+      promptCacheExpiresAt: new Date(3_602_000).toISOString(),
+    });
+  });
 });

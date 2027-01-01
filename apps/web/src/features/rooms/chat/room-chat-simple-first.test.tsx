@@ -1,6 +1,7 @@
 import {
   act,
   fireEvent,
+  renderHook,
   screen,
   waitFor,
   within,
@@ -8,6 +9,7 @@ import {
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { TeamHubRunStatus } from "@/features/teamhub/teamhub-types";
 import { setActionHomeHostsForTest } from "@/features/action-home/action-home-hosts";
+import { useRoomPrivacyChannelStatus } from "@/features/local-jury/room-privacy-channel-store";
 import { setSimpleIdleDebounceMsForTest } from "@/features/local-models/health-checkup/checkup-global-surfaces";
 import {
   setInterfaceModeOverrideForTest,
@@ -84,6 +86,29 @@ describe("Simple first chat", () => {
       SimpleChatActionStrip: () => <div data-testid="action-strip" />,
     });
   });
+
+  it.each([true, false])(
+    "keeps direct runtime details available and uses a plain cloud label only in Everyday mode (simple=%s)",
+    async (simple) => {
+      if (!simple) setInterfaceModeOverrideForTest(null);
+      const { result } = renderHook(() =>
+        useRoomPrivacyChannelStatus("room-dm-codex"),
+      );
+      await openEmptyRoom("room-dm-codex");
+      await waitFor(() =>
+        expect(result.current).toEqual({
+          kind: "direct",
+          runtimeLabel: "Codex",
+        }),
+      );
+      if (simple) {
+        expect(await screen.findByText("Cloud model")).toBeVisible();
+      } else {
+        expect(screen.queryByText("Cloud model")).toBeNull();
+      }
+      expect(screen.queryByText("Codex · Cloud model")).toBeNull();
+    },
+  );
 
   function fileTurn() {
     const runtime = createTestTeamHubRuntime();

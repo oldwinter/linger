@@ -75,6 +75,17 @@ class RoomAdminController(
         _inspector.update { it.copy(createdShareUrl = null) }
     }
 
+    /** Synchronously removes retracted messages from the active Room Inspector pins list. */
+    fun scrubRetractedPins(roomId: String, withdrawnIds: Set<String>) {
+        if (roomId.isBlank() || withdrawnIds.isEmpty()) return
+        _inspector.update { prev ->
+            if (prev.roomId != roomId) return@update prev
+            val cur = prev.inspect ?: return@update prev
+            val cleaned = RetractedQuoteGuard.scrubRoomMessages(cur.pins, withdrawnIds)
+            if (cleaned == cur.pins) prev else prev.copy(inspect = cur.copy(pins = cleaned))
+        }
+    }
+
     // --- Room Inspector ---
 
     fun loadInspector(roomId: String, preserveCreatedShare: Boolean = false) {

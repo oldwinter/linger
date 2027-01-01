@@ -56,4 +56,39 @@ describe("roomAgreedMessage", () => {
     expect(roomAgreedMessage([notice], people)).toBeUndefined();
     expect(roomAgreedMessage([card], people)).toBeUndefined();
   });
+
+  it("ignores null reaction entries and non-array actor_ids without throwing (#2752)", () => {
+    const partial = {
+      ...message("partial", "Waiting for consensus"),
+      reactions: [
+        null,
+        { actor_ids: ["actor-owner"], emoji: "\u{1F44D}" },
+        { actor_ids: null, emoji: "\u{1F525}" },
+      ],
+    } as unknown as TeamHubMessage;
+    expect(
+      roomAgreedMessage([partial], ["actor-owner", "actor-peer"]),
+    ).toBeUndefined();
+
+    const agreed = {
+      ...message("agreed", "Everyone agreed"),
+      reactions: [
+        null,
+        { actor_ids: ["actor-owner", null, 42], emoji: "\u{1F44D}" },
+        { actor_ids: null, emoji: "\u{1F525}" },
+        { actor_ids: ["actor-peer"], reaction_id: "heart" },
+      ],
+    } as unknown as TeamHubMessage;
+    expect(
+      roomAgreedMessage([partial, agreed], ["actor-owner", "actor-peer"])?.id,
+    ).toBe("agreed");
+
+    const nonArrayReactions = {
+      ...message("bad-reactions", "Bad reactions shape"),
+      reactions: "invalid",
+    } as unknown as TeamHubMessage;
+    expect(
+      roomAgreedMessage([nonArrayReactions], ["actor-owner", "actor-peer"]),
+    ).toBeUndefined();
+  });
 });

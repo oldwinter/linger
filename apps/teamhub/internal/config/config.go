@@ -155,54 +155,6 @@ func (c Config) EffectiveSessionMaxLifetime() time.Duration {
 	return SessionMaxLifetime
 }
 
-// NormalizeHostname canonicalizes hostnames across preview isolation and Host
-// matching checks by lowercasing and stripping trailing DNS root dots.
-func NormalizeHostname(host string) string {
-	return strings.TrimRight(strings.ToLower(strings.TrimSpace(host)), ".")
-}
-
-// DocumentPreviewOriginIsIsolated reports whether DocumentPreviewPublicOrigin
-// is physically isolated from PublicWebURL so previewed documents cannot share
-// session cookies or same-origin API access with the main Linger application.
-func (c Config) DocumentPreviewOriginIsIsolated() bool {
-	preview, err := url.Parse(c.DocumentPreviewPublicOrigin)
-	if err != nil || preview.Host == "" || (preview.Scheme != "http" && preview.Scheme != "https") {
-		return false
-	}
-	web, err := url.Parse(c.PublicWebURL)
-	if err != nil || web.Host == "" || (web.Scheme != "http" && web.Scheme != "https") {
-		return false
-	}
-	previewHost := NormalizeHostname(preview.Hostname())
-	webHost := NormalizeHostname(web.Hostname())
-	if previewHost == "" || webHost == "" || previewHost == webHost {
-		// HTTP cookies are scoped by hostname rather than port, so sharing a
-		// hostname cannot isolate previewed documents from session cookies.
-		return false
-	}
-	if isLoopbackHostname(previewHost) && isLoopbackHostname(webHost) &&
-		effectiveURLPort(preview) == effectiveURLPort(web) {
-		// Local Web servers bind both IPv4 and IPv6 loopback on the same port,
-		// so matching loopback ports still reach the main Web app proxy.
-		return false
-	}
-	return true
-}
-
-func isLoopbackHostname(host string) bool {
-	return host == "localhost" || host == "127.0.0.1" || host == "::1"
-}
-
-func effectiveURLPort(parsed *url.URL) string {
-	if port := parsed.Port(); port != "" {
-		return port
-	}
-	if strings.EqualFold(parsed.Scheme, "https") {
-		return "443"
-	}
-	return "80"
-}
-
 // JobsConfig paces River and the sweeps and retries tests wait on.
 type JobsConfig struct {
 	// PollInterval is how often River fetches available jobs.
@@ -334,6 +286,11 @@ type LocalMediaConfig struct {
 	// GatewayToken is TEAMHUB_LOCAL_MEDIA_GATEWAY_TOKEN: Bearer token for
 	// GatewayURL.
 	GatewayToken string
+	// GatewayComputerID is TEAMHUB_LOCAL_MEDIA_GATEWAY_COMPUTER_ID: trusted
+	// Local Computer ID bound to the co-located local media gateway. Required
+	// whenever GatewayURL is configured so static loopback routing fails closed
+	// for any other computer placement.
+	GatewayComputerID string
 	// GatewayDescriptorFile is TEAMHUB_LOCAL_MEDIA_GATEWAY_FILE: path to the
 	// Daemon's private gateway.json descriptor for dynamic loopback discovery.
 	GatewayDescriptorFile string
@@ -608,6 +565,7 @@ func applyEnvironment(cfg *Config) {
 	applyRoomDocumentEnvironment(&cfg.RoomDocument)
 	setNonemptyEnvironment(&cfg.LocalMedia.GatewayURL, "TEAMHUB_LOCAL_MEDIA_GATEWAY_URL")
 	setNonemptyEnvironment(&cfg.LocalMedia.GatewayToken, "TEAMHUB_LOCAL_MEDIA_GATEWAY_TOKEN")
+	setNonemptyEnvironment(&cfg.LocalMedia.GatewayComputerID, "TEAMHUB_LOCAL_MEDIA_GATEWAY_COMPUTER_ID")
 	setNonemptyEnvironment(&cfg.LocalMedia.GatewayDescriptorFile, "TEAMHUB_LOCAL_MEDIA_GATEWAY_FILE")
 }
 
@@ -672,6 +630,7 @@ func validate(cfg *Config) error {
 		}
 		cfg.NodeServicesURL = strings.TrimRight(cfg.NodeServicesURL, "/")
 	}
+	cfg.LocalMedia.GatewayComputerID = strings.TrimSpace(cfg.LocalMedia.GatewayComputerID)
 	cfg.RunnerGatewayURL = strings.TrimSpace(cfg.RunnerGatewayURL)
 	if cfg.RunnerGatewayURL != "" {
 		if cfg.RunnerSigningKey == "" {
@@ -699,12 +658,12 @@ func validate(cfg *Config) error {
 			return errors.New("TEAMHUB_DOCUMENT_PREVIEW_HTTP_ADDRESS must differ from TEAMHUB_HTTP_ADDRESS")
 		}
 	}
-	previewOrigin, err := url.Parse(cfg.DocumentPreviewPublicOrigin)
-	if err != nil || previewOrigin.Scheme == "" || previewOrigin.Host == "" || previewOrigin.User != nil || previewOrigin.Path != "" || previewOrigin.RawQuery != "" || previewOrigin.Fragment != "" || (previewOrigin.Scheme != "http" && previewOrigin.Scheme != "https") {
+	previewOrigin, canonicalPreview, ok := parseOriginURL(cfg.DocumentPreviewPublicOrigin)
+	if !ok || previewOrigin.Path != "" {
 		return errors.New("TEAMHUB_DOCUMENT_PREVIEW_PUBLIC_ORIGIN must be an HTTP origin without credentials, path, query, or fragment")
 	}
-	cfg.DocumentPreviewPublicOrigin = canonicalOrigin(previewOrigin)
-	if cfg.DocumentPreviewOriginIsIsolated() {
+	cfg.DocumentPreviewPublicOrigin = canonicalPreview
+	if cfg.HasDistinctDocumentPreviewOrigin() {
 		cfg.CORSAllowedOrigins = slices.DeleteFunc(cfg.CORSAllowedOrigins, func(origin string) bool {
 			return origin == cfg.DocumentPreviewPublicOrigin
 		})
@@ -794,34 +753,18 @@ func validateMobileReviewInvite(review *MobileReviewInviteConfig) error {
 	return nil
 }
 
-func canonicalOrigin(parsed *url.URL) string {
-	scheme := strings.ToLower(parsed.Scheme)
-	host := strings.ToLower(parsed.Hostname())
-	port := parsed.Port()
-	if (scheme == "http" && port == "80") || (scheme == "https" && port == "443") {
-		port = ""
-	}
-	if port != "" {
-		return scheme + "://" + net.JoinHostPort(host, port)
-	}
-	if strings.Contains(host, ":") {
-		return scheme + "://[" + host + "]"
-	}
-	return scheme + "://" + host
-}
-
 // validatePublicURL canonicalizes WEB_PUBLIC_ORIGIN and derives the settings
 // that follow the product's external address.
 func validatePublicURL(cfg *Config) error {
-	parsed, err := url.Parse(cfg.PublicWebURL)
-	if err != nil || parsed.Host == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.User != nil || (parsed.Path != "" && parsed.Path != "/") || parsed.RawQuery != "" || parsed.Fragment != "" {
+	parsed, canonical, ok := parseOriginURL(cfg.PublicWebURL)
+	if !ok {
 		return errors.New("WEB_PUBLIC_ORIGIN must be an absolute HTTP origin without credentials, path, query, or fragment")
 	}
 	scheme := strings.ToLower(parsed.Scheme)
-	cfg.PublicWebURL = canonicalOrigin(parsed)
+	cfg.PublicWebURL = canonical
 	cfg.CookieSecure = scheme == "https"
 	cfg.CORSAllowedOrigins = []string{cfg.PublicWebURL}
-	switch strings.ToLower(parsed.Hostname()) {
+	switch NormalizeHostname(parsed.Hostname()) {
 	case "localhost", "127.0.0.1", "::1":
 		for _, host := range []string{"localhost", "127.0.0.1"} {
 			port := parsed.Port()
@@ -838,28 +781,6 @@ func validatePublicURL(cfg *Config) error {
 		}
 	}
 	return nil
-}
-
-// ParseCORSAllowedOrigins parses and normalizes the exact HTTP(S) origin allowlist.
-// TeamHub cross-origin requests can carry credentials, so wildcards, URL credentials, paths, queries, and fragments are rejected.
-func ParseCORSAllowedOrigins(value string) ([]string, error) {
-	parts := strings.Split(value, ",")
-	origins := make([]string, 0, len(parts))
-	seen := make(map[string]struct{}, len(parts))
-	for _, part := range parts {
-		origin := strings.TrimSpace(part)
-		parsed, err := url.Parse(origin)
-		if err != nil || parsed.Host == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.User != nil || (parsed.Path != "" && parsed.Path != "/") || parsed.RawQuery != "" || parsed.Fragment != "" {
-			return nil, fmt.Errorf("invalid CORS origin %q: must be an absolute http(s) origin without credentials, path, query, or fragment", origin)
-		}
-		canonical := canonicalOrigin(parsed)
-		if _, ok := seen[canonical]; ok {
-			continue
-		}
-		seen[canonical] = struct{}{}
-		origins = append(origins, canonical)
-	}
-	return origins, nil
 }
 
 // applyPermissionReview reads TEAMHUB_PERMISSION_REVIEW; unset or empty keeps

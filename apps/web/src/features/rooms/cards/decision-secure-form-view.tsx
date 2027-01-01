@@ -8,7 +8,6 @@ import {
   ViewIcon,
   ViewOffIcon,
 } from "@hugeicons/core-free-icons";
-import { errorMessage } from "@linger/service-kit";
 import { useEffect, useId, useRef, useState, type FormEvent } from "react";
 
 import { Button } from "@/components/ui/button";
@@ -18,6 +17,16 @@ import {
   type CredentialVaultEntrySummary,
   type DesktopCredentialVaultBridge,
 } from "@/features/credential-vault/desktop-bridge";
+import {
+  hasUnsafeVaultErrorDetail,
+  vaultErrorMessage,
+} from "@/features/credential-vault/vault-error";
+import {
+  TeamHubError,
+  TeamHubTransportError,
+} from "@/features/teamhub/teamhub-error";
+import { teamHubErrorMessages } from "@/features/teamhub/teamhub-error.messages";
+import type { Message } from "@/i18n/messages";
 import { useT } from "@/i18n/use-translation";
 
 import { decisionCardHeading } from "./card-prompts";
@@ -60,6 +69,64 @@ function htmlInputType(
   if (fieldType === "email") return "email";
   if (fieldType === "phone") return "tel";
   return "text";
+}
+
+type SecureFormErrorState =
+  | { readonly kind: "message"; readonly message: Message<string> }
+  | { readonly kind: "text"; readonly text: string };
+
+function isValidSecureFormStatus(
+  value: unknown,
+): value is "filled" | "page_changed_retry" {
+  return value === "filled" || value === "page_changed_retry";
+}
+
+const STRUCTURED_TEAMHUB_ERROR_MESSAGES: Readonly<
+  Record<string, Message<string>>
+> = {
+  INTERNAL_ERROR: teamHubErrorMessages.internal,
+  LOCAL_COMPUTER_OFFLINE: teamHubErrorMessages.computerOffline,
+  RATE_LIMITED: teamHubErrorMessages.rateLimited,
+  SERVICE_UNAVAILABLE: teamHubErrorMessages.unavailable,
+  UNAUTHENTICATED: teamHubErrorMessages.unauthenticated,
+  UNAVAILABLE: teamHubErrorMessages.unavailable,
+};
+
+function resolveSecureFormDecisionError(cause: unknown): SecureFormErrorState {
+  if (cause instanceof TeamHubTransportError) {
+    return {
+      kind: "message",
+      message: teamHubErrorMessages.unreachable,
+    };
+  }
+  if (cause instanceof TeamHubError) {
+    const code = typeof cause.code === "string" ? cause.code : "";
+    if (Object.hasOwn(STRUCTURED_TEAMHUB_ERROR_MESSAGES, code)) {
+      return {
+        kind: "message",
+        message: STRUCTURED_TEAMHUB_ERROR_MESSAGES[code]!,
+      };
+    }
+    if (typeof cause.status === "number" && cause.status >= 500) {
+      return {
+        kind: "message",
+        message: teamHubErrorMessages.unavailable,
+      };
+    }
+    const trimmed = cause.message.trim();
+    const serverDetail = cause.serverMessage?.trim() ?? "";
+    if (
+      trimmed &&
+      !hasUnsafeVaultErrorDetail(trimmed) &&
+      !hasUnsafeVaultErrorDetail(serverDetail)
+    ) {
+      return { kind: "text", text: trimmed };
+    }
+  }
+  return {
+    kind: "message",
+    message: vaultErrorMessage(cause, m.failedReceipt),
+  };
 }
 
 export interface SecureFormDecisionProps {
@@ -108,6 +175,7 @@ export function SecureFormDecision({
 
   const inputRefs = useRef<Record<string, HTMLInputElement | null>>({});
   const submittingRef = useRef(false);
+  const mountedRef = useRef(true);
   const [revealedFields, setRevealedFields] = useState<Record<string, boolean>>(
     {},
   );
@@ -117,7 +185,7 @@ export function SecureFormDecision({
     readonly CredentialVaultEntrySummary[]
   >([]);
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
+  const [error, setError] = useState<SecureFormErrorState | null>(null);
 
   const clearInputElements = () => {
     for (const el of Object.values(inputRefs.current)) {
@@ -128,8 +196,10 @@ export function SecureFormDecision({
 
   // Wipe DOM input values on unmount.
   useEffect(() => {
+    mountedRef.current = true;
     const refs = inputRefs.current;
     return () => {
+      mountedRef.current = false;
       for (const el of Object.values(refs)) {
         if (el) el.value = "";
       }
@@ -184,53 +254,94 @@ export function SecureFormDecision({
         for (const key of Object.keys(snapshotValues)) {
           snapshotValues[key] = "";
         }
-        setError(t(m.missingRequired));
+        setError({ kind: "message", message: m.missingRequired });
         return;
       }
     }
 
     submittingRef.current = true;
     setBusy(true);
-    setError("");
+    setError(null);
+    let fillResult: unknown;
     try {
-      const fillResult = await bridge.submitSecureForm({
-        decision_id: card.decision_id,
-        ...(view.agent_id ? { agent_id: view.agent_id } : {}),
-        target_domain: targetDomain,
-        ...(view.target_url_origin
-          ? { expected_page_url: view.target_url_origin }
-          : {}),
-        ...(existingVaultRef ? { existing_vault_ref: existingVaultRef } : {}),
-        fields: fields.map((field) => ({
-          id: field.id,
-          label: field.label,
-          field_type: field.field_type,
-          ...(field.browser_ref ? { browser_ref: field.browser_ref } : {}),
-          ...(field.vault_field ? { vault_field: field.vault_field } : {}),
-          value: existingVaultRef ? "" : (snapshotValues[field.id] ?? ""),
-        })),
-        save_to_vault: !existingVaultRef && allowSaveToVault && saveToVault,
-        ...(view.suggested_vault_title
-          ? { vault_title: view.suggested_vault_title }
-          : {}),
-        ...(view.vault_kind ? { vault_kind: view.vault_kind } : {}),
-      });
+      try {
+        fillResult = await bridge.submitSecureForm({
+          decision_id: card.decision_id,
+          ...(view.agent_id ? { agent_id: view.agent_id } : {}),
+          target_domain: targetDomain,
+          ...(view.target_url_origin
+            ? { expected_page_url: view.target_url_origin }
+            : {}),
+          ...(existingVaultRef ? { existing_vault_ref: existingVaultRef } : {}),
+          fields: fields.map((field) => ({
+            id: field.id,
+            label: field.label,
+            field_type: field.field_type,
+            ...(field.browser_ref ? { browser_ref: field.browser_ref } : {}),
+            ...(field.vault_field ? { vault_field: field.vault_field } : {}),
+            value: existingVaultRef ? "" : (snapshotValues[field.id] ?? ""),
+          })),
+          save_to_vault: !existingVaultRef && allowSaveToVault && saveToVault,
+          ...(view.suggested_vault_title
+            ? { vault_title: view.suggested_vault_title }
+            : {}),
+          ...(view.vault_kind ? { vault_kind: view.vault_kind } : {}),
+        });
+      } catch (bridgeCause) {
+        clearInputElements();
+        if (mountedRef.current) {
+          setError({
+            kind: "message",
+            message: vaultErrorMessage(bridgeCause, m.failedReceipt),
+          });
+        }
+        return;
+      }
 
       // Immediately clear typed DOM values before settling.
       clearInputElements();
 
+      const fillRecord =
+        fillResult &&
+        typeof fillResult === "object" &&
+        !Array.isArray(fillResult)
+          ? (fillResult as {
+              readonly status?: unknown;
+              readonly saved_vault_ref?: unknown;
+            })
+          : null;
+      if (!fillRecord || !isValidSecureFormStatus(fillRecord.status)) {
+        if (mountedRef.current) {
+          setError({
+            kind: "message",
+            message: vaultErrorMessage(
+              fillRecord ?? fillResult,
+              m.failedReceipt,
+            ),
+          });
+        }
+        return;
+      }
+
+      const savedVaultRef =
+        fillRecord.status === "filled" &&
+        typeof fillRecord.saved_vault_ref === "string" &&
+        fillRecord.saved_vault_ref.trim().length > 0
+          ? fillRecord.saved_vault_ref
+          : undefined;
+
       await onDecision({
-        decision: fillResult.status,
+        decision: fillRecord.status,
         expectedVersion: card.version,
         messageId,
         requestId: card.decision_id,
-        ...(fillResult.status === "filled" && fillResult.saved_vault_ref
-          ? { savedVaultRef: fillResult.saved_vault_ref }
-          : {}),
+        ...(savedVaultRef ? { savedVaultRef } : {}),
       });
     } catch (cause) {
       clearInputElements();
-      setError(errorMessage(cause));
+      if (mountedRef.current) {
+        setError(resolveSecureFormDecisionError(cause));
+      }
     } finally {
       for (const key of Object.keys(snapshotValues)) {
         snapshotValues[key] = "";
@@ -249,7 +360,7 @@ export function SecureFormDecision({
     if (submittingRef.current || busy) return;
     submittingRef.current = true;
     setBusy(true);
-    setError("");
+    setError(null);
     clearInputElements();
     try {
       await onDecision({
@@ -259,7 +370,9 @@ export function SecureFormDecision({
         requestId: card.decision_id,
       });
     } catch (cause) {
-      setError(errorMessage(cause));
+      if (mountedRef.current) {
+        setError(resolveSecureFormDecisionError(cause));
+      }
     } finally {
       submittingRef.current = false;
       setBusy(false);
@@ -506,7 +619,11 @@ export function SecureFormDecision({
         )
       ) : null}
 
-      {error ? <CardError>{error}</CardError> : null}
+      {error ? (
+        <CardError>
+          {error.kind === "message" ? t(error.message) : error.text}
+        </CardError>
+      ) : null}
     </CardBox>
   );
 }

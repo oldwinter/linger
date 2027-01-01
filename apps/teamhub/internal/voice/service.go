@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentconnectedapps"
@@ -94,6 +95,7 @@ type Service struct {
 	voiceMedia         voicemedia.Plane
 	maxRunningTasks    int64
 	logger             *slog.Logger
+	hideMeetingTx      func(ctx context.Context, fn func(pgx.Tx) error) error
 	// lifecycleMu guards closed, baseCtx, and baseCancel, and serializes
 	// bgWG.Add(1) against Close's bgWG.Wait().
 	// Lock order when nested: canvasDraftJobsMu -> lifecycleMu -> canvasDraftSyncsMu.
@@ -102,6 +104,9 @@ type Service struct {
 	baseCtx     context.Context
 	baseCancel  context.CancelFunc
 	bgWG        sync.WaitGroup
+	// lifecycleMu also protects in-session drafts and their expiry timers.
+	calendarDrafts    map[calendarScope]*calendarDraft
+	calendarConnector *liveCalendarConnector
 	// slackSelfDMsMu guards slackSelfDMs, a bounded TTL cache of each Slack
 	// connection's DM with its own user.
 	slackSelfDMsMu sync.Mutex
@@ -228,6 +233,9 @@ func (s *Service) Close() {
 	}
 	s.lifecycleMu.Lock()
 	s.closed = true
+	for scope := range s.calendarDrafts {
+		s.removeCalendarDraftLocked(scope)
+	}
 	cancel := s.baseCancel
 	s.canvasDraftSyncsMu.Lock()
 	for id, entry := range s.canvasDraftSyncs {

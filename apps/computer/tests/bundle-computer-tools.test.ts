@@ -75,7 +75,10 @@ it("prunes playwright test runner and vite UI assets while keeping @playwright/m
 
   try {
     const manifest = await stageComputerTools(workDir, { target: "linux-x64" });
-    await validatedComputerToolAssets(workDir, "linux-x64");
+    const validated = await validatedComputerToolAssets(workDir, "linux-x64");
+    expect(validated).toContain(
+      "cli/computer-tools/extensions/pi-compaction-fallback.mjs",
+    );
 
     const toolsRoot = path.join(workDir, "cli/computer-tools");
     const nodeModules = path.join(toolsRoot, "node_modules");
@@ -275,6 +278,9 @@ it("stages jiti in slim computer-tools core so bundled Pi loads TypeScript and M
     );
 
     const validated = await validatedComputerToolAssets(workDir, stageTarget);
+    expect(validated).toContain(
+      "cli/computer-tools/extensions/pi-compaction-fallback.mjs",
+    );
     expect(validated).toContain(
       "cli/computer-tools/node_modules/jiti/package.json",
     );

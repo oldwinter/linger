@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -24,6 +26,44 @@ import (
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider"
 	pinative "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/native"
 )
+
+type daemonFakeOMLXRoundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f daemonFakeOMLXRoundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+func daemonFreeLoopbackPort(t *testing.T) int {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen free loopback port: %v", err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	_ = ln.Close()
+	return port
+}
+
+func daemonForwardingHTTPClientForFakeOMLX(t *testing.T, srv *httptest.Server) *http.Client {
+	t.Helper()
+	target, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatalf("parse httptest url %q: %v", srv.URL, err)
+	}
+	base := srv.Client().Transport
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	return &http.Client{
+		Transport: daemonFakeOMLXRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+			cloned := r.Clone(r.Context())
+			cloned.URL.Scheme = target.Scheme
+			cloned.URL.Host = target.Host
+			cloned.Host = target.Host
+			return base.RoundTrip(cloned)
+		}),
+	}
+}
 
 type fakePresetResetLibrary struct {
 	fakeTunableLibrary
@@ -2905,6 +2945,9 @@ func TestR6P1_3_DaemonGlobalResetFailurePreservesNewerOwnerBProcessLimitsAcrossC
 			case r.URL.Path == "/health":
 				w.WriteHeader(http.StatusOK)
 				_, _ = w.Write([]byte(`{"status":"ok"}`))
+			case r.URL.Path == "/admin/api/activity":
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"active_requests":0}`))
 			case r.URL.Path == "/v1/models":
 				w.Header().Set("Content-Type", "application/json")
 				_, _ = w.Write([]byte(`{"data":[{"id":"model-a-8b"},{"id":"model-b-8b"}]}`))
@@ -2935,7 +2978,9 @@ func TestR6P1_3_DaemonGlobalResetFailurePreservesNewerOwnerBProcessLimitsAcrossC
 		}
 		backend, err := localmodels.NewOMLXBackend(localmodels.OMLXConfig{
 			BinaryPath:            fakeBin,
-			BaseURL:               srv.URL,
+			Host:                  "127.0.0.1",
+			Port:                  daemonFreeLoopbackPort(t),
+			HTTPClient:            daemonForwardingHTTPClientForFakeOMLX(t, srv),
 			TotalMemoryBytes:      24 << 30,
 			MemoryGuardGB:         15,
 			HotCacheMaxSize:       "1GB",

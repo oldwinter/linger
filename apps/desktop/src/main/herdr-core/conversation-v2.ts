@@ -1,5 +1,5 @@
 import { constants as fsConstants } from "node:fs";
-import { lstat, open } from "node:fs/promises";
+import fsp from "node:fs/promises";
 import type {
   IncomingMessage,
   OutgoingHttpHeaders,
@@ -8,7 +8,12 @@ import type {
 import { homedir } from "node:os";
 import path from "node:path";
 
+import {
+  isValidOpenedRegularFileIdentity,
+  isValidPreOpenRegularFileIdentity,
+} from "../companion/workspace-path-guard.js";
 import type { DaemonControlRequester } from "../local-vaults.js";
+import { isSseStreamClosed, MAX_ACTIVE_SSE_STREAMS } from "./events-sse.js";
 
 export const FEATURE_HERDR_CORE_CONVERSATION_V2 = "herdr_core_conversation_v2";
 
@@ -17,6 +22,7 @@ export const VALID_TOOL_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/u;
 
 const DEFAULT_STREAM_INTERVAL_MS = 350;
 const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
+const MAX_IMAGE_BYTES_BIG = BigInt(MAX_IMAGE_BYTES);
 
 export interface ConversationPageV2 {
   readonly supported: boolean;
@@ -126,8 +132,8 @@ export async function readLocalImageStoreFile(
     };
   }
   try {
-    const linfo = await lstat(fullPath);
-    if (!linfo.isFile() || linfo.isSymbolicLink()) {
+    const linfo = await fsp.lstat(fullPath, { bigint: true });
+    if (!isValidPreOpenRegularFileIdentity(linfo)) {
       return {
         ok: false,
         status: 404,
@@ -135,7 +141,7 @@ export async function readLocalImageStoreFile(
         message: "Image not found.",
       };
     }
-    if (linfo.size > MAX_IMAGE_BYTES) {
+    if (linfo.size > MAX_IMAGE_BYTES_BIG) {
       return {
         ok: false,
         status: 413,
@@ -149,14 +155,12 @@ export async function readLocalImageStoreFile(
         ? fsConstants.O_NOFOLLOW
         : 0) |
       (typeof fsConstants.O_NONBLOCK === "number" ? fsConstants.O_NONBLOCK : 0);
-    const handle = await open(fullPath, flags);
+    const handle = await fsp.open(fullPath, flags);
     try {
-      const finfo = await handle.stat();
+      const finfo = await handle.stat({ bigint: true });
       if (
-        !finfo.isFile() ||
-        finfo.ino !== linfo.ino ||
-        finfo.dev !== linfo.dev ||
-        finfo.size > MAX_IMAGE_BYTES
+        !isValidOpenedRegularFileIdentity(linfo, finfo) ||
+        finfo.size > MAX_IMAGE_BYTES_BIG
       ) {
         return {
           ok: false,
@@ -260,6 +264,33 @@ export interface HandleConversationStreamSseOptions {
   readonly sseStreams: Set<{ close(): void }>;
   readonly requestDaemon?: DaemonControlRequester;
   readonly pollIntervalMs?: number;
+  readonly writeError?: (
+    res: ServerResponse,
+    status: number,
+    code: string,
+    message: string,
+    extraHeaders?: OutgoingHttpHeaders,
+  ) => void;
+}
+
+function writeDefaultSseError(
+  res: ServerResponse,
+  status: number,
+  code: string,
+  message: string,
+  extraHeaders: OutgoingHttpHeaders = {},
+): void {
+  if (res.headersSent || res.destroyed || res.writableEnded) return;
+  const payload = JSON.stringify({ error: { code, message } });
+  res.writeHead(status, {
+    "content-type": "application/json; charset=utf-8",
+    "cache-control": "no-store",
+    "x-content-type-options": "nosniff",
+    "referrer-policy": "no-referrer",
+    "content-length": Buffer.byteLength(payload),
+    ...extraHeaders,
+  });
+  res.end(payload);
 }
 
 /**
@@ -272,37 +303,75 @@ export async function handleConversationStreamSse(
   options: HandleConversationStreamSseOptions,
 ): Promise<void> {
   const { req, res, address, fromOffset, extraHeaders, sseStreams } = options;
+  const writeError = options.writeError ?? writeDefaultSseError;
   const intervalMs = options.pollIntervalMs ?? DEFAULT_STREAM_INTERVAL_MS;
 
-  res.writeHead(200, {
-    ...extraHeaders,
-    "content-type": "text/event-stream; charset=utf-8",
-    "cache-control": "no-store, no-transform",
-    connection: "keep-alive",
-    "x-accel-buffering": "no",
-    "x-content-type-options": "nosniff",
-  });
-  res.flushHeaders?.();
+  if (isSseStreamClosed(req, res)) {
+    return;
+  }
+
+  if (sseStreams.size >= MAX_ACTIVE_SSE_STREAMS) {
+    writeError(
+      res,
+      503,
+      "TOO_MANY_STREAMS",
+      "Too many active herdr-core event streams.",
+      extraHeaders,
+    );
+    return;
+  }
+
+  req.setTimeout?.(0);
+  res.setTimeout?.(0);
+  req.socket?.setTimeout?.(0);
+
+  try {
+    res.writeHead(200, {
+      ...extraHeaders,
+      "content-type": "text/event-stream; charset=utf-8",
+      "cache-control": "no-store, no-transform",
+      connection: "keep-alive",
+      "x-accel-buffering": "no",
+      "x-content-type-options": "nosniff",
+    });
+    res.flushHeaders?.();
+  } catch {
+    return;
+  }
+
+  if (isSseStreamClosed(req, res)) {
+    if (!res.writableEnded && !res.destroyed) {
+      try {
+        res.end();
+      } catch {
+        // Ignore stream close errors.
+      }
+    }
+    return;
+  }
 
   let closed = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
   const abort = new AbortController();
 
-  const writeSse = (event: string, data: unknown): boolean => {
-    if (closed || res.destroyed || res.writableEnded) return false;
-    try {
-      res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
-      return true;
-    } catch {
-      teardown();
-      return false;
-    }
-  };
-
   const handle = {
     close: (): void => {
       teardown();
     },
+  };
+
+  const onReqClose = (): void => {
+    // Node 16+ emits req "close" once a bodyless GET finishes reading;
+    // only tear down when the underlying connection or response is closed.
+    if (
+      !req.complete ||
+      req.aborted ||
+      req.socket?.destroyed ||
+      res.destroyed ||
+      res.writableEnded
+    ) {
+      teardown();
+    }
   };
 
   const teardown = (): void => {
@@ -312,8 +381,16 @@ export async function handleConversationStreamSse(
       clearTimeout(timer);
       timer = undefined;
     }
-    abort.abort();
     sseStreams.delete(handle);
+    req.off?.("aborted", teardown);
+    req.off?.("close", onReqClose);
+    res.off?.("close", teardown);
+    res.off?.("error", teardown);
+    try {
+      abort.abort();
+    } catch {
+      // Ignore abort listener errors.
+    }
     if (!res.writableEnded && !res.destroyed) {
       try {
         res.end();
@@ -323,8 +400,24 @@ export async function handleConversationStreamSse(
     }
   };
 
+  const writeSse = (event: string, data: unknown): boolean => {
+    if (closed) return false;
+    if (res.destroyed || res.writableEnded) {
+      teardown();
+      return false;
+    }
+    try {
+      res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+      return true;
+    } catch {
+      teardown();
+      return false;
+    }
+  };
+
   sseStreams.add(handle);
-  req.once("close", teardown);
+  req.once("aborted", teardown);
+  req.once("close", onReqClose);
   res.once("close", teardown);
   res.once("error", teardown);
 
@@ -441,16 +534,21 @@ export async function handleConversationStreamSse(
   };
 
   // Initial catch-up strictly before incremental polling.
-  const initialPage = await fetchConversationV2FromDaemon(
-    {
-      address,
-      ...(fromOffset > 0 ? { since: fromOffset } : {}),
-      limit: 200,
-    },
-    options.requestDaemon,
-    abort.signal,
-  );
-  if (closed || !emitPageDiff(initialPage, true)) {
+  try {
+    const initialPage = await fetchConversationV2FromDaemon(
+      {
+        address,
+        ...(fromOffset > 0 ? { since: fromOffset } : {}),
+        limit: 200,
+      },
+      options.requestDaemon,
+      abort.signal,
+    );
+    if (closed || !emitPageDiff(initialPage, true)) {
+      teardown();
+      return;
+    }
+  } catch {
     teardown();
     return;
   }
@@ -466,21 +564,25 @@ export async function handleConversationStreamSse(
 
   const pollOnce = async (): Promise<void> => {
     if (closed) return;
-    const page = await fetchConversationV2FromDaemon(
-      {
-        address,
-        since: lastEnd,
-        limit: 200,
-      },
-      options.requestDaemon,
-      abort.signal,
-    );
-    if (closed) return;
-    if (!emitPageDiff(page, false)) {
+    try {
+      const page = await fetchConversationV2FromDaemon(
+        {
+          address,
+          since: lastEnd,
+          limit: 200,
+        },
+        options.requestDaemon,
+        abort.signal,
+      );
+      if (closed) return;
+      if (!emitPageDiff(page, false)) {
+        teardown();
+        return;
+      }
+      scheduleNext();
+    } catch {
       teardown();
-      return;
     }
-    scheduleNext();
   };
 
   scheduleNext();

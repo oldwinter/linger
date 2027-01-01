@@ -19,6 +19,7 @@ import (
 
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/document"
 	"github.com/simplexai-labs/linger/contracts-go/nodeservicesinternal"
+	"github.com/simplexai-labs/linger/secguard-go/airgap"
 )
 
 const maxDocumentRuntimeResponseBytes = 46 << 20
@@ -59,7 +60,7 @@ func NewHTTPRuntime(baseURL, token string, client *http.Client) (*HTTPRuntime, e
 	noRedirect := func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	var runtimeClient *http.Client
 	if client == nil {
-		tr := http.DefaultTransport.(*http.Transport).Clone()
+		tr := airgap.CloneDefaultTransport()
 		tr.MaxResponseHeaderBytes = 64 << 10
 		runtimeClient = &http.Client{
 			Transport:     tr,
@@ -68,6 +69,15 @@ func NewHTTPRuntime(baseURL, token string, client *http.Client) (*HTTPRuntime, e
 	} else {
 		cloned := *client
 		cloned.CheckRedirect = noRedirect
+		if cloned.Transport == nil {
+			tr := airgap.CloneDefaultTransport()
+			tr.MaxResponseHeaderBytes = 64 << 10
+			cloned.Transport = tr
+		} else if tr, ok := cloned.Transport.(*http.Transport); ok && tr != nil {
+			trCopy := tr.Clone()
+			airgap.GuardTransportInPlace(trCopy, nil, "sync", "unknown")
+			cloned.Transport = trCopy
+		}
 		runtimeClient = &cloned
 	}
 	generated, err := nodeservicesinternal.NewClient(strings.TrimRight(trimmedURL, "/"),

@@ -22,6 +22,7 @@ import {
   mergeReleaseHighlights,
   rankHighlightsForUser,
   recordModuleVisit,
+  selectGuardReportSummary,
 } from "./release-unbox-model";
 
 const desktopWindow = window as { lingerDesktop?: Record<string, unknown> };
@@ -503,5 +504,50 @@ describe("release-unbox highlight classification, ranking, and patch-watermark s
       "4-tier Resource Manager",
       "Defense-in-depth security and Plan A packaging",
     ]);
+  });
+
+  it("rejects unparseable, bare numeric, and calendar-rollover lastInstall timestamps in selectGuardReportSummary while accepting valid ISO dates", () => {
+    for (const invalidTimestamp of [
+      "not-a-valid-date",
+      "0",
+      "2026-02-31T08:00:00Z",
+      "2026-02-29T08:00:00Z",
+      "2026-13-01T08:00:00Z",
+      "2026-12-20",
+    ]) {
+      expect(
+        selectGuardReportSummary(
+          makeGuardReport({
+            lastInstall: {
+              version: "0.10.2",
+              previousVersion: "0.8.0",
+              installedAt: invalidTimestamp,
+              forced: false,
+              interruptedRuns: 0,
+            },
+          }),
+        ),
+      ).toEqual({ kind: "none" });
+    }
+
+    for (const validTimestamp of [
+      "2026-12-20T08:00:00Z",
+      "2024-02-29T08:00:00.123Z",
+      "2026-12-20T23:30:00-05:00",
+    ]) {
+      expect(
+        selectGuardReportSummary(
+          makeGuardReport({
+            lastInstall: {
+              version: "0.10.2",
+              previousVersion: "0.8.0",
+              installedAt: validTimestamp,
+              forced: false,
+              interruptedRuns: 0,
+            },
+          }),
+        ),
+      ).toEqual({ kind: "clean_upgrade" });
+    }
   });
 });

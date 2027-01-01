@@ -1306,4 +1306,992 @@ describe("MCP progressive discovery and governed invocation", () => {
       expect(budgetedBody).toBeTruthy();
     }
   });
+
+  it("parses option values and -- terminators accurately without forging dry_run or letting -- swallow MCP flags (#2796)", async () => {
+    const receivedBodies: Array<{
+      url: string;
+      body: Record<string, unknown>;
+    }> = [];
+    const { callTool, fetcher } = createConfiguredServer(async (url, init) => {
+      const urlText = requestUrlText(url);
+      const body = JSON.parse(
+        init?.body == null ? "{}" : requestBodyText(init.body),
+      ) as Record<string, unknown>;
+      receivedBodies.push({ url: urlText, body });
+
+      const bodyRoomId =
+        typeof body.room_id === "string" ? body.room_id : "room_one";
+      const bodyName = typeof body.name === "string" ? body.name : "";
+
+      if (urlText.endsWith("/api/agent/v1/rooms/update")) {
+        if (body.dry_run === true) {
+          return Response.json({
+            dry_run: true,
+            action: "room.update",
+            tier: "B",
+            requires_confirmation: false,
+            affected_count: 1,
+            expected_state_version: "roomupd1:dryplan123",
+            risk_flags: ["metadata_change"],
+            frozen_diff: {
+              resource_type: "room",
+              target_id: bodyRoomId,
+              summary: `Rename room to ${bodyName}`,
+              changes: [
+                {
+                  field: "name",
+                  before: "Old",
+                  after: bodyName,
+                },
+              ],
+            },
+          });
+        }
+        return Response.json({
+          id: bodyRoomId,
+          tenant_id: "tenant_1",
+          name: bodyName || "Unnamed",
+          kind: "room",
+          archived: false,
+          created_at: "2026-10-01T00:00:00Z",
+          updated_at: "2026-12-27T00:00:00Z",
+        });
+      }
+      if (urlText.endsWith("/api/agent/v1/rooms/delete")) {
+        if (body.dry_run === true) {
+          return Response.json({
+            dry_run: true,
+            action: "room.delete",
+            tier: "C",
+            requires_confirmation: true,
+            affected_count: 1,
+            expected_state_version: "roomv1:delplan456",
+            risk_flags: ["destructive", "irreversible"],
+            frozen_diff: {
+              resource_type: "room",
+              target_id: bodyRoomId,
+              summary: "Plan room deletion",
+              changes: [],
+            },
+          });
+        }
+        throw new Error("Expected dry_run: true for room delete dry-run test");
+      }
+      throw new Error(`Unexpected URL: ${urlText}`);
+    });
+
+    const getReceipt = (raw: JsonRpcResponse): Record<string, unknown> =>
+      (
+        raw as {
+          result: { action_receipt?: Record<string, unknown> };
+        }
+      ).result.action_receipt!;
+
+    // 1. Exact #2796 PoC: `--dry-run` as value of `--name` must NOT forge action_receipt.dry_run.
+    const spoofedDryRunValue = await callTool("invoke_capability", {
+      command: "room update",
+      args: ["room_one", "--name", "--dry-run"],
+    });
+    expect(spoofedDryRunValue.isError).toBe(false);
+    expect(spoofedDryRunValue.parsed.name).toBe("--dry-run");
+    expect(receivedBodies.at(-1)?.body).toMatchObject({
+      room_id: "room_one",
+      name: "--dry-run",
+    });
+    expect(receivedBodies.at(-1)?.body.dry_run).toBeUndefined();
+    expect(getReceipt(spoofedDryRunValue.raw)).toMatchObject({
+      command: "room update",
+      dry_run: false,
+      outcome: "succeeded",
+      exit_code: 0,
+    });
+
+    // 2. Explicit `dry_run: false` alongside `--name --dry-run` must NOT conflict.
+    const explicitFalseDryRun = await callTool("invoke_capability", {
+      command: "room update",
+      args: ["room_one", "--name", "--dry-run"],
+      dry_run: false,
+    });
+    expect(explicitFalseDryRun.isError).toBe(false);
+    expect(explicitFalseDryRun.parsed.name).toBe("--dry-run");
+    expect(getReceipt(explicitFalseDryRun.raw).dry_run).toBe(false);
+
+    // 3. Explicit `dry_run: true` alongside `--name --dry-run` MUST inject real `--dry-run`.
+    const realDryRunWithFlagName = await callTool("invoke_capability", {
+      command: "room update",
+      args: ["room_one", "--name", "--dry-run"],
+      dry_run: true,
+    });
+    expect(realDryRunWithFlagName.isError).toBe(false);
+    expect(realDryRunWithFlagName.parsed.dry_run).toBe(true);
+    expect(receivedBodies.at(-1)?.body).toMatchObject({
+      room_id: "room_one",
+      name: "--dry-run",
+      dry_run: true,
+    });
+    expect(getReceipt(realDryRunWithFlagName.raw).dry_run).toBe(true);
+
+    // 4. Genuine `--dry-run` flag in `args` sets `action_receipt.dry_run: true`.
+    const genuineFlagDryRun = await callTool("invoke_capability", {
+      command: "room update",
+      args: ["room_one", "--name", "Plan Name", "--dry-run"],
+    });
+    expect(genuineFlagDryRun.isError).toBe(false);
+    expect(genuineFlagDryRun.parsed.dry_run).toBe(true);
+    expect(getReceipt(genuineFlagDryRun.raw).dry_run).toBe(true);
+
+    // 5. `--dry-run` placed after `--` is a positional argument, NOT a dry-run flag.
+    const dryRunAfterTerminator = await callTool("invoke_capability", {
+      command: "room update",
+      args: ["--name", "After Dash", "--", "--dry-run"],
+    });
+    expect(dryRunAfterTerminator.isError).toBe(false);
+    expect(receivedBodies.at(-1)?.body).toMatchObject({
+      room_id: "--dry-run",
+      name: "After Dash",
+    });
+    expect(receivedBodies.at(-1)?.body.dry_run).toBeUndefined();
+    expect(getReceipt(dryRunAfterTerminator.raw).dry_run).toBe(false);
+
+    // 6. Option values `--json`, `--help`, and `--file=-` on `--name` are values, not flags.
+    for (const specialName of ["--json", "--help", "--file=-"]) {
+      const res = await callTool("invoke_capability", {
+        command: "room update",
+        args: ["room_one", "--name", specialName],
+      });
+      expect(res.isError, specialName).toBe(false);
+      expect(res.parsed.name, specialName).toBe(specialName);
+      expect(res.parsed.id, specialName).toBe("room_one");
+      expect(getReceipt(res.raw).dry_run, specialName).toBe(false);
+    }
+
+    // 7. MCP-managed flags (`--dry-run`, `--fields`, `--compact`, `--expected-version`, `--json`)
+    // are injected strictly BEFORE `--` terminator (including leading-dash positionals).
+    const deleteBeforeTerminator = await callTool("invoke_capability", {
+      command: "room delete",
+      args: ["--", "room_one"],
+      dry_run: true,
+    });
+    expect(deleteBeforeTerminator.isError).toBe(false);
+    expect(deleteBeforeTerminator.parsed.dry_run).toBe(true);
+    expect(receivedBodies.at(-1)?.body).toMatchObject({
+      room_id: "room_one",
+      dry_run: true,
+    });
+    expect(getReceipt(deleteBeforeTerminator.raw).dry_run).toBe(true);
+
+    const updateBeforeTerminator = await callTool("invoke_capability", {
+      command: "room update",
+      args: ["--name", "Renamed", "--", "-room-leading-dash"],
+      dry_run: true,
+      expected_version: "roomupd1:dryplan123",
+      fields: "action,expected_state_version",
+      compact: true,
+    });
+    expect(updateBeforeTerminator.isError).toBe(false);
+    expect(updateBeforeTerminator.parsed).toEqual({
+      action: "room.update",
+      expected_state_version: "roomupd1:dryplan123",
+    });
+    expect(receivedBodies.at(-1)?.body).toMatchObject({
+      room_id: "-room-leading-dash",
+      name: "Renamed",
+      dry_run: true,
+      expected_state_version: "roomupd1:dryplan123",
+    });
+    expect(getReceipt(updateBeforeTerminator.raw).dry_run).toBe(true);
+
+    // 8. `room update` with `args: ["--", "room_one"], dry_run: true` parses `--dry-run` & `--json`
+    // BEFORE `--`, so CLI sees 1 positional and returns structured JSON error for missing `--name`
+    // (NOT "got 3 positional arguments" in human text) with zero HTTP calls.
+    const callsBeforeValidationErrors = fetcher.mock.calls.length;
+    const missingUpdateField = await callTool("invoke_capability", {
+      command: "room update",
+      args: ["--", "room_one"],
+      dry_run: true,
+    });
+    expect(missingUpdateField.isError).toBe(true);
+    expect(missingUpdateField.parsed.code).toBe("invalid_input");
+    expect(String(missingUpdateField.parsed.message)).toContain("--name");
+    expect(getReceipt(missingUpdateField.raw)).toMatchObject({
+      dry_run: false,
+      outcome: "failed",
+      exit_code: 2,
+    });
+
+    // 9. Dangling `--name` with `dry_run: true` must fail cleanly without swallowing `--dry-run`.
+    const danglingOption = await callTool("invoke_capability", {
+      command: "room update",
+      args: ["room_one", "--name"],
+      dry_run: true,
+    });
+    expect(danglingOption.isError).toBe(true);
+    expect(danglingOption.parsed.code).toBe("usage");
+    expect(String(danglingOption.parsed.message)).toContain("--name");
+    expect(getReceipt(danglingOption.raw)).toMatchObject({
+      dry_run: false,
+      outcome: "failed",
+      exit_code: 2,
+    });
+
+    // 9b. Duplicate `--dry-run` (whether both in `args`, split across `args` + top-level `dry_run: true`,
+    // or all three) MUST behave identically: exit code 2, `action_receipt.dry_run: false`, zero POSTs (P2-1).
+    for (const dupCase of [
+      {
+        label: "two_in_args",
+        toolArgs: {
+          command: "room update",
+          args: ["room_one", "--name", "Y", "--dry-run", "--dry-run"],
+        },
+      },
+      {
+        label: "args_plus_top_level",
+        toolArgs: {
+          command: "room update",
+          args: ["room_one", "--name", "Y", "--dry-run"],
+          dry_run: true,
+        },
+      },
+      {
+        label: "two_in_args_plus_top_level",
+        toolArgs: {
+          command: "room update",
+          args: ["room_one", "--name", "Y", "--dry-run", "--dry-run"],
+          dry_run: true,
+        },
+      },
+    ]) {
+      const dupRes = await callTool("invoke_capability", dupCase.toolArgs);
+      expect(dupRes.isError, dupCase.label).toBe(true);
+      expect(dupRes.parsed.code, dupCase.label).toBe("usage");
+      expect(dupRes.parsed.exit_code, dupCase.label).toBe(2);
+      expect(getReceipt(dupRes.raw), dupCase.label).toMatchObject({
+        command: "room update",
+        tier: "B",
+        dry_run: false,
+        outcome: "failed",
+        exit_code: 2,
+      });
+    }
+
+    // 10. Unsupported `--dry-run` command must keep `action_receipt.dry_run: false`.
+    const unsupportedDryRunParam = await callTool("invoke_capability", {
+      command: "brief today",
+      dry_run: true,
+    });
+    expect(unsupportedDryRunParam.isError).toBe(true);
+    expect(getReceipt(unsupportedDryRunParam.raw).dry_run).toBe(false);
+
+    const unsupportedDryRunFlag = await callTool("invoke_capability", {
+      command: "brief today",
+      args: ["--dry-run"],
+    });
+    expect(unsupportedDryRunFlag.isError).toBe(true);
+    expect(getReceipt(unsupportedDryRunFlag.raw).dry_run).toBe(false);
+
+    // 11. `events tail` bounds placed after `--` must NOT bypass the MCP bound guard.
+    const eventsAfterTerminator = await callTool("invoke_capability", {
+      command: "events tail",
+      args: ["--", "--max-events", "5", "--timeout", "5s"],
+    });
+    expect(eventsAfterTerminator.isError).toBe(true);
+    expect(eventsAfterTerminator.parsed.code).toBe("invalid_input");
+
+    expect(fetcher).toHaveBeenCalledTimes(callsBeforeValidationErrors);
+  });
+
+  it("rejects conflicting or duplicate MCP-managed flags between args and top-level parameters (#2796)", async () => {
+    const { server, fetcher } = createConfiguredServer(async () => {
+      throw new Error("Conflicting flag calls must fail before network I/O");
+    });
+
+    const invalidCases: ReadonlyArray<Record<string, unknown>> = [
+      {
+        command: "room update",
+        args: ["room_one", "--name", "X", "--dry-run"],
+        dry_run: false,
+      },
+      {
+        command: "room update",
+        args: ["room_one", "--name", "X", "--compact"],
+        compact: false,
+      },
+      {
+        command: "room update",
+        args: ["room_one", "--name", "X", "--fields", "id"],
+        fields: "name",
+      },
+      {
+        command: "room update",
+        args: ["room_one", "--name", "X", "--max-tokens", "128"],
+        max_tokens: 256,
+      },
+      {
+        command: "room update",
+        args: ["room_one", "--name", "X", "--expected-version", "roomupd1:a"],
+        expected_version: "roomupd1:b",
+      },
+      {
+        command: "room update",
+        args: ["room_one", "--name", "X", "--json=false"],
+      },
+    ];
+
+    for (const toolArgs of invalidCases) {
+      const raw = (await server.handleRawJson(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 42,
+          method: "tools/call",
+          params: { name: "invoke_capability", arguments: toolArgs },
+        }),
+      )) as JsonRpcResponse;
+      expect("error" in raw, JSON.stringify(toolArgs)).toBe(true);
+      if ("error" in raw) {
+        expect(raw.error.code, JSON.stringify(toolArgs)).toBe(
+          JSONRPC_ERROR.INVALID_PARAMS,
+        );
+      }
+    }
+    expect(fetcher).not.toHaveBeenCalled();
+  });
+
+  it("preserves Tier C exit-6 approval_required request_id and suggested_tool when --json is an option value or fields/max_tokens trim stdout (#2796)", async () => {
+    const receivedBodies: Record<string, unknown>[] = [];
+    const longSummary =
+      "Permanently delete room_one and all associated room history metadata for quarterly compliance cleanup after sponsor confirmation.";
+    const { callTool } = createConfiguredServer(async (url, init) => {
+      expect(requestUrlText(url)).toBe(
+        "https://teamhub.test/api/agent/v1/rooms/delete",
+      );
+      receivedBodies.push(
+        JSON.parse(
+          init?.body == null ? "{}" : requestBodyText(init.body),
+        ) as Record<string, unknown>,
+      );
+      return Response.json({
+        status: "pending_confirmation",
+        approval_request_id: "dec_tierc_0123456789",
+        room_id: "room_one",
+        message_id: "msg_confirm_tierc_1",
+        expires_at: "2026-12-27T08:00:00Z",
+        action_code: "room.delete",
+        action_summary: longSummary,
+      });
+    });
+
+    const expectedApprovalPayload = {
+      status: "approval_required",
+      exit_code: 6,
+      request_id: "dec_tierc_0123456789",
+      action: "room.delete",
+      summary: longSummary,
+      next_action: "wait_for_approval",
+      suggested_tool: {
+        name: "invoke_capability",
+        arguments: {
+          command: "wait approval",
+          args: ["dec_tierc_0123456789", "--timeout", "10m"],
+        },
+      },
+    };
+
+    // 1. Exact #2796 PoC: `--rationale --json` must still inject real `--json` and emit full approval_required.
+    const jsonAsValue = await callTool("invoke_capability", {
+      command: "room delete",
+      args: ["room_one", "--rationale", "--json"],
+    });
+    expect(jsonAsValue.isError).toBe(false);
+    expect(jsonAsValue.parsed).toEqual(expectedApprovalPayload);
+    expect(receivedBodies.at(-1)).toMatchObject({
+      room_id: "room_one",
+      rationale: "--json",
+    });
+
+    // 2. Exact #2796 PoC: `fields: "status"` strips approval_request_id from stdout,
+    //    but MCP bridge must still extract request_id & suggested_tool from unprojected payload.
+    const withFieldsProjection = await callTool("invoke_capability", {
+      command: "room delete",
+      args: ["room_one"],
+      fields: "status",
+    });
+    expect(withFieldsProjection.isError).toBe(false);
+    expect(withFieldsProjection.parsed).toEqual(expectedApprovalPayload);
+
+    // 3. Exact #2796 PoC: tight `max_tokens: 64` trims stdout,
+    //    but MCP bridge must still extract full request_id & suggested_tool.
+    const withTightBudget = await callTool("invoke_capability", {
+      command: "room delete",
+      args: ["room_one"],
+      max_tokens: 64,
+    });
+    expect(withTightBudget.isError).toBe(false);
+    expect(withTightBudget.parsed).toEqual(expectedApprovalPayload);
+
+    // 4. Combined edge case: `--rationale --json` + `--fields status` in args + `compact: true` + `--` terminator.
+    const combined = await callTool("invoke_capability", {
+      command: "room delete",
+      args: ["--rationale", "--json", "--fields", "status", "--", "room_one"],
+      compact: true,
+    });
+    expect(combined.isError).toBe(false);
+    expect(combined.parsed).toEqual(expectedApprovalPayload);
+    expect(
+      (
+        combined.raw as {
+          result: { action_receipt?: Record<string, unknown> };
+        }
+      ).result.action_receipt,
+    ).toMatchObject({
+      command: "room delete",
+      tier: "C",
+      dry_run: false,
+      outcome: "approval_required",
+      exit_code: 6,
+    });
+  });
+
+  it("shares confirmation request_id validation with wait approval (accepts dec.v1:42, rejects _test) (P2-2)", async () => {
+    let requestIdToReturn = "dec.v1:42";
+    const { callTool } = createConfiguredServer(async (url) => {
+      const urlText = requestUrlText(url);
+      if (urlText.endsWith("/api/agent/v1/rooms/delete")) {
+        return Response.json({
+          status: "pending_confirmation",
+          approval_request_id: requestIdToReturn,
+          room_id: "room_one",
+          message_id: "msg_confirm_p22",
+          expires_at: "2026-12-27T08:00:00Z",
+          action_code: "room.delete",
+          action_summary: "Delete room_one",
+        });
+      }
+      if (urlText.includes("/api/agent/v1/confirmations/")) {
+        return Response.json({
+          request_id: "dec.v1:42",
+          action: "room.delete",
+          status: "approved",
+          created_at: "2026-12-27T07:55:00Z",
+          decided_at: "2026-12-27T07:56:00Z",
+          execution_status: "succeeded",
+        });
+      }
+      throw new Error(`Unexpected URL: ${urlText}`);
+    });
+
+    // 1. Valid wait-approval ID containing `.` and `:` (dec.v1:42) emits suggested_tool,
+    //    and executing that exact suggested_tool succeeds via wait approval.
+    const validRes = await callTool("invoke_capability", {
+      command: "room delete",
+      args: ["room_one"],
+    });
+    expect(validRes.isError).toBe(false);
+    expect(validRes.parsed.request_id).toBe("dec.v1:42");
+    expect(validRes.parsed.suggested_tool).toEqual({
+      name: "invoke_capability",
+      arguments: {
+        command: "wait approval",
+        args: ["dec.v1:42", "--timeout", "10m"],
+      },
+    });
+
+    const suggested = validRes.parsed.suggested_tool as {
+      name: string;
+      arguments: Record<string, unknown>;
+    };
+    const waited = await callTool(suggested.name, suggested.arguments);
+    expect(waited.isError).toBe(false);
+    expect(waited.parsed).toMatchObject({
+      request_id: "dec.v1:42",
+      status: "approved",
+      execution_status: "succeeded",
+    });
+
+    // 2. IDs rejected by `teamhub wait approval` (such as `_test` or leading `-`/`.`/`:`)
+    //    must NOT emit a suggested_tool from MCP.
+    for (const badId of [
+      "_test",
+      "-leading-dash",
+      ".dotstart",
+      ":colonstart",
+      " dec.v1:42 ",
+      "dec_1234; rm -rf /",
+      "../etc/passwd",
+      "a".repeat(129),
+    ]) {
+      requestIdToReturn = badId;
+      const res = await callTool("invoke_capability", {
+        command: "room delete",
+        args: ["room_one"],
+      });
+      expect(res.isError, badId).toBe(false);
+      expect(res.parsed.status, badId).toBe("approval_required");
+      expect(res.parsed.request_id, badId).toBeNull();
+      expect(res.parsed, badId).not.toHaveProperty("suggested_tool");
+    }
+
+    // Confirm `wait approval` itself rejects `_test` with exit code 2.
+    const waitBadRes = await callTool("invoke_capability", {
+      command: "wait approval",
+      args: ["_test", "--timeout", "10m"],
+    });
+    expect(waitBadRes.isError).toBe(true);
+    expect(waitBadRes.parsed.exit_code).toBe(2);
+  });
+
+  it("P2-10: honors schema maxItems up to 200 for meetings transcript edit segment_ids while keeping 64 cap for unrelated arrays", async () => {
+    const seenSegmentCounts: number[] = [];
+    const { server, callTool, fetcher } = createConfiguredServer(
+      async (input, init) => {
+        const urlText = requestUrlText(input);
+        if (urlText.endsWith("/api/agent/v1/meetings/transcript/edits")) {
+          const bodyText =
+            input instanceof Request
+              ? await input.clone().text()
+              : requestBodyText(init?.body);
+          const body = bodyText
+            ? (JSON.parse(bodyText) as { segment_ids?: string[] })
+            : {};
+          seenSegmentCounts.push(body.segment_ids?.length ?? 0);
+          return Response.json({
+            capture_id: "cap_01",
+            revision_version: 1,
+            updated_at: "2026-12-29T06:00:00Z",
+            base_offset_ms: 0,
+            has_edits: true,
+            state_version: "mtrans1:1:1766988000000000000",
+            segments: [],
+            speakers: [],
+            rendered_markdown: "merged",
+          });
+        }
+        throw new Error(`Unexpected URL: ${urlText}`);
+      },
+    );
+
+    const ids65 = Array.from({ length: 65 }, (_, i) => `seg_${i + 1}`);
+    const ids200 = Array.from({ length: 200 }, (_, i) => `seg_${i + 1}`);
+    const ids201 = Array.from({ length: 201 }, (_, i) => `seg_${i + 1}`);
+
+    const res65 = await callTool("invoke_capability", {
+      command: "meetings transcript edit",
+      args: {
+        capture_id: "cap_01",
+        operation: "merge_segments",
+        segment_ids: ids65,
+      },
+    });
+    expect(res65.isError).toBe(false);
+
+    const res200 = await callTool("invoke_capability", {
+      command: "meetings transcript edit",
+      args: {
+        capture_id: "cap_01",
+        operation: "merge_segments",
+        segment_ids: ids200,
+      },
+    });
+    expect(res200.isError).toBe(false);
+    expect(seenSegmentCounts).toEqual([65, 200]);
+
+    // 201 segment_ids must fail with JSON-RPC INVALID_PARAMS without hitting TeamHub.
+    const callsBefore201 = fetcher.mock.calls.length;
+    const raw201 = (await server.handleRawJson(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: {
+          name: "invoke_capability",
+          arguments: {
+            command: "meetings transcript edit",
+            args: {
+              capture_id: "cap_01",
+              operation: "merge_segments",
+              segment_ids: ids201,
+            },
+          },
+        },
+      }),
+    )) as { error?: { code: number; message: string } };
+    expect(raw201.error?.code).toBe(JSONRPC_ERROR.INVALID_PARAMS);
+    expect(raw201.error?.message).toMatch(
+      /exceeds maximum list length \(200\)/u,
+    );
+    expect(fetcher.mock.calls.length).toBe(callsBefore201);
+
+    // Unrelated array parameter (`skills preflight` `commands`) remains capped at 64.
+    const cmds65 = Array.from({ length: 65 }, (_, i) => `room list ${i}`);
+    const rawCmds65 = (await server.handleRawJson(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 3,
+        method: "tools/call",
+        params: {
+          name: "invoke_capability",
+          arguments: {
+            command: "skills preflight",
+            args: {
+              commands: cmds65,
+              offline: true,
+            },
+          },
+        },
+      }),
+    )) as { error?: { code: number; message: string } };
+    expect(rawCmds65.error?.code).toBe(JSONRPC_ERROR.INVALID_PARAMS);
+    expect(rawCmds65.error?.message).toMatch(
+      /exceeds maximum list length \(64\)/u,
+    );
+  });
+
+  it("P0-4: honors schema maxItems up to 200 for docs trash move/purge document_ids and rejects 201 before HTTP", async () => {
+    const seenCounts: Array<{ path: string; count: number }> = [];
+    const { server, callTool, fetcher } = createConfiguredServer(
+      async (input, init) => {
+        const urlText = requestUrlText(input);
+        const bodyText =
+          input instanceof Request
+            ? await input.clone().text()
+            : requestBodyText(init?.body);
+        const body = bodyText
+          ? (JSON.parse(bodyText) as { document_ids?: string[] })
+          : {};
+        if (urlText.endsWith("/api/agent/v1/library/trash/move")) {
+          seenCounts.push({
+            path: "move",
+            count: body.document_ids?.length ?? 0,
+          });
+          return Response.json({
+            succeeded: body.document_ids ?? [],
+            failed: [],
+            state_version: `ltrashv1:${"a".repeat(64)}`,
+          });
+        }
+        if (urlText.endsWith("/api/agent/v1/library/trash/purge")) {
+          seenCounts.push({
+            path: "purge",
+            count: body.document_ids?.length ?? 0,
+          });
+          return Response.json({
+            status: "pending_confirmation",
+            approval_request_id: "dec_mcp_purge_1",
+            room_id: "room_one",
+            message_id: "msg_mcp_purge_1",
+            expires_at: "2026-12-30T10:15:00Z",
+            action_code: "docs.trash.purge",
+            action_summary: "Permanently purge 200 eligible Document(s)",
+          });
+        }
+        throw new Error(`Unexpected URL: ${urlText}`);
+      },
+    );
+
+    const ids65 = Array.from({ length: 65 }, (_, i) => `doc_${i + 1}`);
+    const ids200 = Array.from({ length: 200 }, (_, i) => `doc_${i + 1}`);
+    const ids201 = Array.from({ length: 201 }, (_, i) => `doc_${i + 1}`);
+
+    const move65 = await callTool("invoke_capability", {
+      command: "docs trash move",
+      args: { document_ids: ids65 },
+    });
+    expect(move65.isError).toBe(false);
+
+    const purge200 = await callTool("invoke_capability", {
+      command: "docs trash purge",
+      args: { document_ids: ids200, rationale: "Bulk cleanup" },
+    });
+    expect(purge200.isError).toBe(false);
+    expect(seenCounts).toEqual([
+      { path: "move", count: 65 },
+      { path: "purge", count: 200 },
+    ]);
+
+    const callsBefore201 = fetcher.mock.calls.length;
+    const raw201 = (await server.handleRawJson(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 4,
+        method: "tools/call",
+        params: {
+          name: "invoke_capability",
+          arguments: {
+            command: "docs trash move",
+            args: { document_ids: ids201 },
+          },
+        },
+      }),
+    )) as { error?: { code: number; message: string } };
+    expect(raw201.error?.code).toBe(JSONRPC_ERROR.INVALID_PARAMS);
+    expect(raw201.error?.message).toMatch(
+      /exceeds maximum list length \(200\)/u,
+    );
+    expect(fetcher.mock.calls.length).toBe(callsBefore201);
+  });
+
+  it("P0-4 R2: rejects invalid docs trash purge selectors (all=false, empty, conflicting) before HTTP in MCP invoke_capability", async () => {
+    const receivedBodies: Array<Record<string, unknown>> = [];
+    const { server, callTool, fetcher } = createConfiguredServer(
+      async (input, init) => {
+        const urlText = requestUrlText(input);
+        const bodyText =
+          input instanceof Request
+            ? await input.clone().text()
+            : requestBodyText(init?.body);
+        const body = bodyText
+          ? (JSON.parse(bodyText) as Record<string, unknown>)
+          : {};
+        if (urlText.endsWith("/api/agent/v1/library/trash/purge")) {
+          receivedBodies.push(body);
+          return Response.json({
+            status: "pending_confirmation",
+            approval_request_id: "dec_mcp_purge_r2",
+            room_id: "room_one",
+            message_id: "msg_mcp_purge_r2",
+            expires_at: "2026-12-30T10:15:00Z",
+            action_code: "docs.trash.purge",
+            action_summary: "Permanently purge trashed Document(s)",
+          });
+        }
+        throw new Error(`Unexpected URL: ${urlText}`);
+      },
+    );
+
+    const invalidArgsList: Array<Record<string, unknown>> = [
+      { all: false, document_ids: ["doc_1"] },
+      { all: false },
+      {},
+      { all: true, document_ids: ["doc_1"] },
+      { "--all": false, "document-ids": ["doc_1"] },
+      { all: false, document_id: ["doc_1"] },
+      { all: true, document_id: ["doc_1"] },
+      { positionals: [], all: true, document_id: [] },
+      { _positionals: [], all: true, document_id: [] },
+      { positionals: [], all: false, document_ids: ["doc_1"] },
+      { document_id: [] },
+      { _positionals: ["extra"], all: true, document_id: [] },
+      { _positionals: ["extra"], all: true, document_ids: ["doc_1"] },
+    ];
+    for (let i = 0; i < invalidArgsList.length; i += 1) {
+      const invalidArgs = invalidArgsList[i]!;
+      const raw = (await server.handleRawJson(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 100 + i,
+          method: "tools/call",
+          params: {
+            name: "invoke_capability",
+            arguments: {
+              command: "docs trash purge",
+              args: invalidArgs,
+            },
+          },
+        }),
+      )) as { error?: { code: number; message: string } };
+      expect(raw.error?.code, JSON.stringify(invalidArgs)).toBe(
+        JSONRPC_ERROR.INVALID_PARAMS,
+      );
+    }
+    expect(fetcher).not.toHaveBeenCalled();
+
+    const validAll = await callTool("invoke_capability", {
+      command: "docs trash purge",
+      args: { all: true },
+    });
+    expect(validAll.isError).toBe(false);
+
+    const validAllDryFalse = await callTool("invoke_capability", {
+      command: "docs trash purge",
+      args: { all: true, dry_run: false },
+    });
+    expect(validAllDryFalse.isError).toBe(false);
+
+    const validIds = await callTool("invoke_capability", {
+      command: "docs trash purge",
+      args: { document_ids: ["doc_1"] },
+    });
+    expect(validIds.isError).toBe(false);
+
+    const validSingularId = await callTool("invoke_capability", {
+      command: "docs trash purge",
+      args: { document_id: ["doc_2"] },
+    });
+    expect(validSingularId.isError).toBe(false);
+
+    expect(receivedBodies).toEqual([
+      { purge_all: true, operation_id: expect.any(String) },
+      { purge_all: true, operation_id: expect.any(String) },
+      { document_ids: ["doc_1"], operation_id: expect.any(String) },
+      { document_ids: ["doc_2"], operation_id: expect.any(String) },
+    ]);
+  });
+
+  it("P0-5b: supports Meeting Workspace templates, preferences, and series-defaults via MCP object args and enforces input-schema-guard", async () => {
+    const received: Array<{
+      method: string;
+      url: string;
+      body: Record<string, unknown>;
+    }> = [];
+    const { server, callTool, fetcher } = createConfiguredServer(
+      async (input, init) => {
+        const urlText = requestUrlText(input);
+        const method =
+          input instanceof Request ? input.method : (init?.method ?? "GET");
+        const bodyText =
+          input instanceof Request
+            ? await input.clone().text()
+            : requestBodyText(init?.body);
+        const body = bodyText
+          ? (JSON.parse(bodyText) as Record<string, unknown>)
+          : {};
+        received.push({ method, url: urlText, body });
+        if (
+          urlText.endsWith("/api/agent/v1/meetings/templates") &&
+          method === "POST"
+        ) {
+          return Response.json(
+            {
+              id: "mstpl_mcp_1",
+              slug: body.slug,
+              is_builtin: false,
+              is_favorite: false,
+              name: { en: body.name_en, zh_cn: "" },
+              description: { en: "", zh_cn: "" },
+              sections: body.sections ?? [],
+              prompt_instructions: "",
+              allowed_variables: body.allowed_variables ?? [],
+              default_length_mode: "concise",
+              state_version: "mtpl1:mstpl_mcp_1:0123456789abcdef",
+            },
+            { status: 201 },
+          );
+        }
+        if (
+          urlText.endsWith(
+            "/api/agent/v1/meetings/templates/one_on_one/favorite",
+          )
+        ) {
+          return Response.json({
+            id: "one_on_one",
+            slug: "one_on_one",
+            is_builtin: true,
+            is_favorite: body.is_favorite === true,
+            name: { en: "1:1", zh_cn: "" },
+            description: { en: "", zh_cn: "" },
+            sections: [],
+            prompt_instructions: "",
+            allowed_variables: [],
+            default_length_mode: "standard",
+            state_version: "mtpl1:one_on_one:fedcba9876543210",
+          });
+        }
+        if (
+          urlText.endsWith("/api/agent/v1/meetings/templates/mstpl_mcp_1") &&
+          method === "DELETE"
+        ) {
+          return Response.json({
+            status: "pending_confirmation",
+            approval_request_id: "dec_mcp_tpl_del_1",
+            room_id: "room_one",
+            message_id: "msg_mcp_tpl_del_1",
+            expires_at: "2026-12-30T10:15:00Z",
+            action_code: "meetings.templates.delete",
+            action_summary: "Permanently delete custom template mstpl_mcp_1",
+          });
+        }
+        throw new Error(`Unexpected URL: ${method} ${urlText}`);
+      },
+    );
+
+    // 1. Guard rejects boolean=false and conflicting/missing favorite selectors before any HTTP call.
+    const invalidCalls: ReadonlyArray<{
+      command: string;
+      args: Record<string, unknown>;
+    }> = [
+      {
+        command: "meetings templates favorite",
+        args: { template_id: "one_on_one", favorite: false },
+      },
+      {
+        command: "meetings templates favorite",
+        args: { template_id: "one_on_one", no_favorite: false },
+      },
+      {
+        command: "meetings templates favorite",
+        args: { template_id: "one_on_one", favorite: true, no_favorite: true },
+      },
+      {
+        command: "meetings templates favorite",
+        args: { template_id: "one_on_one" },
+      },
+      {
+        command: "meetings preferences set",
+        args: { auto_summarize: false },
+      },
+      {
+        command: "meetings preferences set",
+        args: { clear_self_speaker_profile: false },
+      },
+    ];
+    for (let i = 0; i < invalidCalls.length; i += 1) {
+      const item = invalidCalls[i]!;
+      const raw = (await server.handleRawJson(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 500 + i,
+          method: "tools/call",
+          params: {
+            name: "invoke_capability",
+            arguments: item,
+          },
+        }),
+      )) as { error?: { code: number; message: string } };
+      expect(raw.error?.code, JSON.stringify(item)).toBe(
+        JSONRPC_ERROR.INVALID_PARAMS,
+      );
+    }
+    expect(fetcher).not.toHaveBeenCalled();
+
+    // 2. Object args with `sections_json` array of objects and `allowed_variables` array convert cleanly.
+    const created = await callTool("invoke_capability", {
+      command: "meetings templates create",
+      args: {
+        slug: "mcp_sync",
+        name_en: "MCP Sync",
+        sections_json: [{ key: "decisions", heading_en: "Decisions" }],
+        allowed_variables: ["meeting_title", "attendees"],
+        default_length: "concise",
+      },
+    });
+    expect(created.isError).toBe(false);
+    expect(received[0]?.body).toMatchObject({
+      slug: "mcp_sync",
+      name_en: "MCP Sync",
+      sections: [{ key: "decisions", heading_en: "Decisions" }],
+      allowed_variables: ["meeting_title", "attendees"],
+      default_length_mode: "concise",
+    });
+
+    // 3. Valid `meetings templates favorite` with `no_favorite: true` passes guard and sends `is_favorite: false`.
+    const unpinned = await callTool("invoke_capability", {
+      command: "meetings templates favorite",
+      args: { template_id: "one_on_one", no_favorite: true },
+    });
+    expect(unpinned.isError).toBe(false);
+    expect(received[1]?.body).toMatchObject({ is_favorite: false });
+
+    // 4. Tier C `meetings templates delete` maps exit-code 6 to MCP `approval_required` receipt.
+    const delCard = await callTool("invoke_capability", {
+      command: "meetings templates delete",
+      args: { template_id: "mstpl_mcp_1", rationale: "Retired" },
+    });
+    expect(delCard.isError).toBe(false);
+    expect(delCard.parsed).toMatchObject({
+      status: "approval_required",
+      exit_code: 6,
+      request_id: "dec_mcp_tpl_del_1",
+      action: "meetings.templates.delete",
+      next_action: "wait_for_approval",
+    });
+  });
 });

@@ -95,6 +95,11 @@ export const credentialVaultMessages = defineMessages("credentialVault", {
   savingAction: "Saving…",
   loading: "Loading Local Secure Vault…",
   loadError: "Unable to load Local Secure Vault.",
+  serviceUnavailable:
+    "Cannot reach the local service. Make sure it is running and try again.",
+  actionError: "Could not complete the vault action. Please try again.",
+  degraded:
+    "Some vault features are unavailable. Check your system keychain and local service.",
   retryAction: "Retry",
   showValueAria: "Show secret value",
   hideValueAria: "Hide secret value",

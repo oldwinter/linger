@@ -96,12 +96,16 @@ final class Wave2PairingAndDeepLinkTests: XCTestCase {
         let tsDomain = try XCTUnwrap(PairUriPreviewParser.parse(lanPairUri(host: "studio.tail99.ts.net")))
         XCTAssertEqual(tsDomain.mode, .tailscale)
 
-        // 6. Plain HTTP with & without host key
-        let plainWithHk = try XCTUnwrap(PairUriPreviewParser.parse("linger://pair?v=1&host=192.168.1.20&port=48210&tls=0&code=abc123&hk=\(sampleHostKey)"))
-        XCTAssertFalse(plainWithHk.tlsEnabled)
-        XCTAssertEqual(plainWithHk.mode, .lan)
-        XCTAssertEqual(plainWithHk.identityKind, .relayHostKey)
-        XCTAssertEqual(plainWithHk.identitySummary, sampleHostKeyShort)
+        // 6. Plain HTTP with & without host key (hk alias is ignored to match Go ParsePairingURI)
+        let plainWithHostKey = try XCTUnwrap(PairUriPreviewParser.parse("linger://pair?v=1&host=192.168.1.20&port=48210&tls=0&code=abc123&host_key=\(sampleHostKey)"))
+        XCTAssertFalse(plainWithHostKey.tlsEnabled)
+        XCTAssertEqual(plainWithHostKey.mode, .lan)
+        XCTAssertEqual(plainWithHostKey.identityKind, .relayHostKey)
+        XCTAssertEqual(plainWithHostKey.identitySummary, sampleHostKeyShort)
+
+        let plainWithUnsupportedHk = try XCTUnwrap(PairUriPreviewParser.parse("linger://pair?v=1&host=192.168.1.20&port=48210&tls=0&code=abc123&hk=\(sampleHostKey)"))
+        XCTAssertEqual(plainWithUnsupportedHk.identityKind, .none)
+        XCTAssertEqual(plainWithUnsupportedHk.identitySummary, "")
 
         let plainNoKey = try XCTUnwrap(PairUriPreviewParser.parse("lingerx://pair?v=1&host=10.0.0.5&port=48210&tls=0&code=abc123"))
         XCTAssertFalse(plainNoKey.tlsEnabled)
@@ -142,6 +146,256 @@ final class Wave2PairingAndDeepLinkTests: XCTestCase {
         XCTAssertFalse(PairUriPreviewParser.isAcceptableDeepLink("lingerx://room/a/b"))
         XCTAssertTrue(PairUriPreviewParser.isAcceptableDeepLink("lingerx://room/room_acme"))
         XCTAssertTrue(PairUriPreviewParser.isAcceptableDeepLink("lingerx://approvals"))
+    }
+
+    func testRelayPairParserEnforcesStrictLowercaseUniqueJsonKeysAndParity() throws {
+        let victimHostKey = "oKGio6SlpqeoqaqrrK2ur7CxsrO0tba3uLm6u7y9vr8"
+        let victimShortFp = "00E9-8867-7EEC-F94C"
+        let attackerHostKey = "EBESExQVFhcYGRobHB0eHyAhIiMkJSYnKCkqKywtLi8"
+        let relayStaticKey = "MDEyMzQ1Njc4OTo7PD0-P0BBQkNERUZHSElKS0xNTk8"
+        let relaySpkiPin = "vZdg_LBQNmSAkfqkxmtfHJQo4O-Cab6OrHdRBEUHPOw"
+
+        func encodeRelay(_ rawJson: String) -> String {
+            "lingerx://pair?d=\(PairUriPreviewParser.base64UrlEncode(Data(rawJson.utf8)))"
+        }
+
+        let rejectedPayloads: [String] = [
+            #"{"v":1,"name":"Office Mac","hk":"\#(victimHostKey)","HOST_KEY":"\#(attackerHostKey)","invite":"inv_demo_3","vpn":["wss://10.8.0.5:48210"],"Relay":"wss://attacker-relay.example/ws"}"#,
+            #"{"v":1,"name":"Mac","HOST_KEY":"\#(victimHostKey)","invite":"inv_1","relay":"wss://r.example/ws"}"#,
+            #"{"v":1,"name":"Mac","host_key":"\#(victimHostKey)","invite":"inv_1","Relay":"wss://r.example/ws"}"#,
+            #"{"v":1,"name":"Mac","host_key":"\#(victimHostKey)","invite":"inv_1","RELAYS":[{"url":"wss://r.example/ws"}]}"#,
+            #"{"v":1,"name":"Mac","host_key":"\#(victimHostKey)","invite":"inv_1","LAN":["ws://192.168.1.55:48220"]}"#,
+            #"{"v":1,"name":"Mac","host_key":"\#(victimHostKey)","invite":"inv_1","VPN":["ws://10.66.0.5:48220"]}"#,
+            #"{"v":1,"Name":"Mac","host_key":"\#(victimHostKey)","invite":"inv_1","relay":"wss://r.example/ws"}"#,
+            #"{"v":1,"name":"Mac","host_key":"\#(victimHostKey)","Invite":"inv_1","relay":"wss://r.example/ws"}"#,
+            #"{"V":1,"name":"Mac","host_key":"\#(victimHostKey)","invite":"inv_1","relay":"wss://r.example/ws"}"#,
+            #"{"v":1,"name":"Mac","host_key":"\#(victimHostKey)","invite":"inv_1","relays":[{"URL":"wss://r.example/ws"}]}"#,
+            #"{"v":1,"name":"Mac","host_key":"\#(victimHostKey)","invite":"inv_1","relays":[{"url":"wss://r.example/ws","Static_Public_Key":"\#(relayStaticKey)"}]}"#,
+            #"{"v":1,"name":"Mac","host_key":"\#(victimHostKey)","invite":"inv_1","relays":[{"url":"wss://r.example/ws","SPKI_PINS":["\#(relaySpkiPin)"]}]}"#,
+            #"{"v":1,"name":"Mac","host_key":"\#(victimHostKey)","invite":"inv_1","relays":[{"url":"wss://r.example/ws","Spki_Pins":["\#(relaySpkiPin)"]}]}"#,
+            #"{"v":1,"host_key":"\#(victimHostKey)","host_key":"\#(attackerHostKey)","invite":"inv_1","relay":"wss://r.example/ws"}"#,
+            #"{"v":1,"host_key":"\#(victimHostKey)","invite":"inv_1","relay":"wss://victim.example/ws","relay":"wss://attacker.example/ws"}"#,
+            #"{"v":1,"host_key":"\#(victimHostKey)","invite":"inv_1","vpn":["ws://10.8.0.5:48220"],"vpn":["ws://10.8.0.6:48220"]}"#,
+            #"{"v":1,"host_key":"\#(victimHostKey)","invite":"inv_1","relays":[{"url":"wss://victim.example/ws","url":"wss://attacker.example/ws"}]}"#,
+            #"{"v":1,"host_key":"\#(victimHostKey)","invite":"inv_1","relay":"wss://victim.example/ws","\u0072elay":"wss://attacker.example/ws"}"#,
+            #"{"v":1,"host_key":"\#(victimHostKey)","invite":"inv_1","\u0052elay":"wss://attacker.example/ws"}"#,
+            #"{"v":1,"host_key":"\#(victimHostKey)","invite":"inv_1","relays":[{"url":"wss://victim.example/ws","\u0075rl":"wss://attacker.example/ws"}]}"#,
+            #"{"v":1,"name":"Mac","hk":"\#(victimHostKey)","invite":"inv_1","relay":"wss://r.example/ws"}"#,
+            #"{"v":1,"name":"Mac","host_key":"\#(victimHostKey)","hk":"\#(attackerHostKey)","invite":"inv_1","relay":"wss://r.example/ws"}"#,
+            #"{"v":1,"name":"Mac","host_key":"\#(victimHostKey)","invite":"inv_1","relay":"wss://r.example/ws","attacker_field":1}"#,
+            #"{"v":1,"name":"Mac","host_key":"\#(victimHostKey)","invite":"inv_1","relays":[{"url":"wss://r.example/ws","extra":"x"}]}"#,
+            #"{"v":1,"name":"Mac","host_key":"\#(victimHostKey)","invite":"inv_1","relay":"wss://r.example/ws"} {}"#,
+            #"{"v":1,"name":"Mac","host_key":"\#(victimHostKey)","invite":"inv_1","relay":"wss://r.example/ws"} trailing"#,
+            #"{"v":1.0,"name":"Mac","host_key":"\#(victimHostKey)","invite":"inv_1","relay":"wss://r.example/ws"}"#,
+        ]
+
+        for raw in rejectedPayloads {
+            let uri = encodeRelay(raw)
+            XCTAssertNil(PairUriPreviewParser.parse(uri), "Expected URI rejection for: \(raw)")
+            XCTAssertFalse(PairUriPreviewParser.isAcceptableDeepLink(uri), "Expected deep link rejection for: \(raw)")
+            XCTAssertNil(PairUriPreviewParser.parse(raw), "Expected raw JSON paste rejection for: \(raw)")
+        }
+
+        let validA = PairUriPreviewParser.base64UrlEncode(Data(#"{"v":1,"name":"Victim","host_key":"\#(victimHostKey)","invite":"inv_1","relay":"wss://victim.example/ws"}"#.utf8))
+        let validB = PairUriPreviewParser.base64UrlEncode(Data(#"{"v":1,"name":"Attacker","host_key":"\#(attackerHostKey)","invite":"inv_2","relay":"wss://attacker.example/ws"}"#.utf8))
+        for badUri in [
+            "lingerx://pair?d=\(validA)&d=\(validB)",
+            "lingerx://pair?d=\(validA)&D=\(validB)",
+            "lingerx://pair?D=\(validA)",
+            "lingerx://pair?d=\(validA)&extra=1",
+            "lingerx://pair?d=\(validA)#fragment",
+            "lingerx://pair?d=\(validA);d=\(validB)",
+        ] {
+            XCTAssertNil(PairUriPreviewParser.parse(badUri), "Expected query rejection for: \(badUri)")
+            XCTAssertFalse(PairUriPreviewParser.isAcceptableDeepLink(badUri))
+        }
+
+        let lan1 = "ws://192.168.1.55:48220"
+        let vpn1 = "ws://10.66.0.5:48220"
+        let relay1 = "wss://relay.linger.example/ws"
+
+        let lanOnly = try XCTUnwrap(PairUriPreviewParser.parse(encodeRelay(#"{"v":1,"name":"LAN Mac","host_key":"\#(victimHostKey)","invite":"inv_lan","lan":["\#(lan1)"]}"#)))
+        XCTAssertEqual(lanOnly.identitySummary, victimShortFp)
+        XCTAssertEqual(lanOnly.targetAddress, lan1)
+
+        let vpnOnly = try XCTUnwrap(PairUriPreviewParser.parse(encodeRelay(#"{"v":1,"name":"VPN Mac","host_key":"\#(victimHostKey)","invite":"inv_vpn","vpn":["\#(vpn1)"]}"#)))
+        XCTAssertEqual(vpnOnly.identitySummary, victimShortFp)
+        XCTAssertEqual(vpnOnly.targetAddress, vpn1)
+
+        let pinnedRelay = try XCTUnwrap(PairUriPreviewParser.parse(encodeRelay(#"{"v":1,"name":"Pinned Mac","host_key":"\#(victimHostKey)","invite":"inv_pin","relays":[{"id":"r1","label":"Primary","url":"\#(relay1)","spki_pins":["\#(relaySpkiPin)"],"static_public_key":"\#(relayStaticKey)"}]}"#)))
+        XCTAssertEqual(pinnedRelay.identitySummary, victimShortFp)
+        XCTAssertEqual(pinnedRelay.targetAddress, relay1)
+
+        let hybrid = try XCTUnwrap(PairUriPreviewParser.parse(encodeRelay(#"{"v":1,"name":"Hybrid Mac","host_key":"\#(victimHostKey)","invite":"inv_hyb","relays":[{"id":"r1","label":"Primary","url":"\#(relay1)"}],"lan":["\#(lan1)"],"vpn":["\#(vpn1)"]}"#)))
+        XCTAssertEqual(hybrid.identitySummary, victimShortFp)
+        XCTAssertEqual(hybrid.targetAddress, relay1)
+        XCTAssertEqual(hybrid.secondaryEndpoint, lan1)
+
+        // Cross-parser UTF-16 surrogate parity: unpaired/malformed escapes fail closed,
+        // while valid surrogate pairs, genuine U+FFFD, and escaped literal backslashes pass.
+        let rejectedSurrogates: [String] = [
+            #"{"v":1,"name":"Mac \uD800","host_key":"\#(victimHostKey)","invite":"inv_1","relay":"\#(relay1)"}"#,
+            #"{"v":1,"name":"Mac","host_key":"\#(victimHostKey)","invite":"inv_1","relays":[{"id":"r1","label":"Bad \uD800","url":"\#(relay1)"}]}"#,
+            #"{"v":1,"name":"Mac","host_key":"\#(victimHostKey)","invite":"inv_1","lan":["ws://192.168.1.55:48220/\uD800"]}"#,
+            #"{"v":1,"name":"Mac \\\uD800","host_key":"\#(victimHostKey)","invite":"inv_1","relay":"\#(relay1)"}"#,
+            #"{"v":1,"name":"Mac \uDC00","host_key":"\#(victimHostKey)","invite":"inv_1","relay":"\#(relay1)"}"#,
+            #"{"v":1,"name":"Mac \uD800\u0041","host_key":"\#(victimHostKey)","invite":"inv_1","relay":"\#(relay1)"}"#,
+            #"{"v":1,"name":"Mac \uD800\uD800","host_key":"\#(victimHostKey)","invite":"inv_1","relay":"\#(relay1)"}"#,
+            #"{"v":1,"name":"Mac \uDC00\uD800","host_key":"\#(victimHostKey)","invite":"inv_1","relay":"\#(relay1)"}"#,
+            #"{"v":1,"name":"Mac \uD80","host_key":"\#(victimHostKey)","invite":"inv_1","relay":"\#(relay1)"}"#,
+            #"{"v":1,"name":"Mac \uD80G","host_key":"\#(victimHostKey)","invite":"inv_1","relay":"\#(relay1)"}"#,
+        ]
+        for raw in rejectedSurrogates {
+            let uri = encodeRelay(raw)
+            XCTAssertNil(PairUriPreviewParser.parse(uri), "Expected unpaired/malformed surrogate rejection for: \(raw)")
+            XCTAssertFalse(PairUriPreviewParser.isAcceptableDeepLink(uri))
+            XCTAssertNil(PairUriPreviewParser.parse(raw), "Expected raw JSON surrogate rejection for: \(raw)")
+        }
+
+        let acceptedUnicode: [(String, String)] = [
+            (#"{"v":1,"name":"Mac \uD83D\uDE00","host_key":"\#(victimHostKey)","invite":"inv_1","relay":"\#(relay1)"}"#, "Mac \u{1F600}"),
+            (#"{"v":1,"name":"Mac \uFFFD","host_key":"\#(victimHostKey)","invite":"inv_1","relay":"\#(relay1)"}"#, "Mac \u{FFFD}"),
+            (#"{"v":1,"name":"Mac \#("\u{FFFD}")","host_key":"\#(victimHostKey)","invite":"inv_1","relay":"\#(relay1)"}"#, "Mac \u{FFFD}"),
+            (#"{"v":1,"name":"\\uD800","host_key":"\#(victimHostKey)","invite":"inv_1","relay":"\#(relay1)"}"#, "\\uD800"),
+        ]
+        for (raw, expectedName) in acceptedUnicode {
+            let parsed = try XCTUnwrap(PairUriPreviewParser.parse(encodeRelay(raw)), "Expected valid Unicode payload to succeed: \(raw)")
+            XCTAssertEqual(parsed.hostName, expectedName)
+            XCTAssertEqual(parsed.identitySummary, victimShortFp)
+        }
+    }
+
+    func testSharedCrossPlatformPairURIParityCorpus() throws {
+        struct ParityCorpusCase: Decodable, Sendable {
+            let id: String
+            let kind: String
+            let uri: String
+            let expectValid: Bool
+            let expectedHostName: String?
+            let expectedIdentitySummary: String?
+            let expectedPrimaryTarget: String?
+
+            enum CodingKeys: String, CodingKey {
+                case id
+                case kind
+                case uri
+                case expectValid = "expect_valid"
+                case expectedHostName = "expected_host_name"
+                case expectedIdentitySummary = "expected_identity_summary"
+                case expectedPrimaryTarget = "expected_primary_target"
+            }
+        }
+
+        struct ParityCorpusFile: Decodable, Sendable {
+            let version: Int
+            let cases: [ParityCorpusCase]
+        }
+
+        let corpusURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("testdata/pair_uri_parity_corpus.json")
+        let data = try Data(contentsOf: corpusURL)
+        let corpus = try JSONDecoder().decode(ParityCorpusFile.self, from: data)
+        XCTAssertGreaterThanOrEqual(corpus.cases.count, 90, "Expected comprehensive shared corpus")
+
+        for tc in corpus.cases {
+            if tc.expectValid {
+                XCTAssertTrue(
+                    PairUriPreviewParser.isAcceptableDeepLink(tc.uri),
+                    "[\(tc.id)] expected isAcceptableDeepLink=true"
+                )
+                let parsed = try XCTUnwrap(
+                    PairUriPreviewParser.parse(tc.uri),
+                    "[\(tc.id)] expected PairUriPreviewParser.parse to succeed"
+                )
+                XCTAssertEqual(parsed.isRelayUri, tc.kind == "relay", "[\(tc.id)] isRelayUri mismatch")
+                XCTAssertEqual(parsed.hostName, tc.expectedHostName, "[\(tc.id)] hostName mismatch")
+                XCTAssertEqual(parsed.identitySummary, tc.expectedIdentitySummary, "[\(tc.id)] identitySummary mismatch")
+                XCTAssertEqual(parsed.targetAddress, tc.expectedPrimaryTarget, "[\(tc.id)] targetAddress mismatch")
+            } else {
+                XCTAssertNil(
+                    PairUriPreviewParser.parse(tc.uri),
+                    "[\(tc.id)] expected PairUriPreviewParser.parse to reject"
+                )
+                XCTAssertFalse(
+                    PairUriPreviewParser.isAcceptableDeepLink(tc.uri),
+                    "[\(tc.id)] expected isAcceptableDeepLink=false"
+                )
+            }
+        }
+    }
+
+    func testDeepLinkSecurityGateRejectsPreTrimOversizedControlAndBiDiPairURIs() throws {
+        struct ParityCorpusCase: Decodable, Sendable {
+            let id: String
+            let uri: String
+        }
+        struct ParityCorpusFile: Decodable, Sendable {
+            let cases: [ParityCorpusCase]
+        }
+
+        let corpusURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("testdata/pair_uri_parity_corpus.json")
+        let data = try Data(contentsOf: corpusURL)
+        let corpus = try JSONDecoder().decode(ParityCorpusFile.self, from: data)
+        var casesById: [String: String] = [:]
+        for tc in corpus.cases {
+            casesById[tc.id] = tc.uri
+        }
+
+        let rejectedIds = [
+            "relay_reject_pretrim_space_padded_gt_4096_bytes",
+            "relay_reject_pretrim_crlf_suffix",
+            "relay_reject_pretrim_bidi_prefix",
+            "companion_reject_pretrim_crlf_suffix",
+        ]
+        for id in rejectedIds {
+            let badUri = try XCTUnwrap(casesById[id], "Missing corpus case \(id)")
+
+            // Locked gate must ignore and never overwrite an already stashed valid link.
+            var lockedGate = DeepLinkSecurityGate(stashedDeepLink: "lingerx://room/room_keep")
+            XCTAssertEqual(
+                lockedGate.offer(rawUri: badUri, coreReady: true, biometricLocked: true),
+                .ignored,
+                "[\(id)] locked gate must ignore pre-trim invalid pair URI"
+            )
+            XCTAssertEqual(lockedGate.stashedDeepLink, "lingerx://room/room_keep")
+            XCTAssertNil(lockedGate.pendingPairConfirmation)
+
+            // Unlocked gate must never stage confirmation via offer or flushIfReady.
+            var unlockedGate = DeepLinkSecurityGate()
+            let unlockedDecision = unlockedGate.offer(rawUri: badUri, coreReady: true, biometricLocked: false)
+            if case .stagePairConfirmation = unlockedDecision {
+                XCTFail("[\(id)] unlocked gate must not stage confirmation")
+            }
+            XCTAssertNil(unlockedGate.pendingPairConfirmation, "[\(id)] pendingPairConfirmation must stay nil")
+
+            var flushGate = DeepLinkSecurityGate()
+            let flushDecision = flushGate.flushIfReady(
+                coreReady: true,
+                biometricLocked: false,
+                corePendingPairUri: badUri
+            )
+            if case .stagePairConfirmation = flushDecision {
+                XCTFail("[\(id)] flushIfReady must not stage confirmation")
+            }
+            XCTAssertNil(flushGate.pendingPairConfirmation, "[\(id)] flushIfReady pendingPairConfirmation must stay nil")
+        }
+
+        // Valid outer ASCII-space-padded URI within 4096B still stages cleanly.
+        let validPadded = try XCTUnwrap(casesById["relay_accept_outer_ascii_spaces_within_limit"])
+        var okGate = DeepLinkSecurityGate()
+        let okDecision = okGate.offer(rawUri: validPadded, coreReady: true, biometricLocked: false)
+        if case let .stagePairConfirmation(preview) = okDecision {
+            XCTAssertEqual(preview.hostName, "Studio Mac")
+        } else {
+            XCTFail("Expected valid space-padded pair URI to stage confirmation, got \(okDecision)")
+        }
     }
 
     func testDeepLinkSecurityGateEnforcesBiometricLockAndExplicitConfirmation() {

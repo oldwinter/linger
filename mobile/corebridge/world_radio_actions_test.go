@@ -54,16 +54,61 @@ func decodeWorldRadioPrefsField(t *testing.T, data any) WorldRadioPreferencesDTO
 	return env.Prefs
 }
 
-func TestWorldRadioActionsLifecycleAndExportImport(t *testing.T) {
-	t.Parallel()
-	dir := t.TempDir()
-	cfgJSON, _ := json.Marshal(StartConfig{
-		DataDir:        dir,
-		Platform:       "android",
+func marshalWorldRadioStartConfig(t *testing.T, dataDir string, platform string) []byte {
+	t.Helper()
+	cfgJSON, err := json.Marshal(StartConfig{
+		DataDir:        dataDir,
+		Platform:       platform,
 		AutoConnect:    false,
 		StartDiscovery: false,
 	})
-	rt, err := Start(cfgJSON, newFakeHostBridge())
+	if err != nil {
+		t.Fatalf("marshal StartConfig: %v", err)
+	}
+	return cfgJSON
+}
+
+func TestWorldRadioStartConfigJSONEscapesWindowsPaths(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name    string
+		dataDir string
+	}{
+		{
+			name:    "windows_temp_dir_backslash_U",
+			dataDir: `C:\Users\Administrator\AppData\Local\Temp\TestWorldRadio123`,
+		},
+		{
+			name:    "windows_nested_with_quotes_and_escapes",
+			dataDir: `C:\Users\name\nested\test "quoted"\tab\new`,
+		},
+	}
+
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			cfgJSON := marshalWorldRadioStartConfig(t, tc.dataDir, "")
+			if !json.Valid(cfgJSON) {
+				t.Fatalf("expected valid JSON for %q, got %s", tc.dataDir, string(cfgJSON))
+			}
+			var decoded StartConfig
+			if err := json.Unmarshal(cfgJSON, &decoded); err != nil {
+				t.Fatalf("unmarshal StartConfig for %q: %v (raw=%s)", tc.dataDir, err, string(cfgJSON))
+			}
+			if decoded.DataDir != tc.dataDir {
+				t.Fatalf("decoded DataDir = %q, want %q", decoded.DataDir, tc.dataDir)
+			}
+			if decoded.AutoConnect || decoded.StartDiscovery {
+				t.Fatalf("expected AutoConnect=false and StartDiscovery=false, got %+v", decoded)
+			}
+		})
+	}
+}
+
+func TestWorldRadioActionsLifecycleAndExportImport(t *testing.T) {
+	t.Parallel()
+	rt, err := Start(marshalWorldRadioStartConfig(t, t.TempDir(), "android"), newFakeHostBridge())
 	if err != nil {
 		t.Fatalf("Start: %v", err)
 	}
@@ -193,7 +238,7 @@ func TestWorldRadioActionsLifecycleAndExportImport(t *testing.T) {
 	}
 
 	// 7. Import into a brand-new Runtime and confirm full parity
-	rt2, err := Start([]byte(`{"data_dir":"`+t.TempDir()+`","auto_connect":false,"start_discovery":false}`), newFakeHostBridge())
+	rt2, err := Start(marshalWorldRadioStartConfig(t, t.TempDir(), ""), newFakeHostBridge())
 	if err != nil {
 		t.Fatalf("Start rt2: %v", err)
 	}
@@ -217,7 +262,7 @@ func TestWorldRadioActionsLifecycleAndExportImport(t *testing.T) {
 
 func TestWorldRadioActionsConcurrentDispatchRace(t *testing.T) {
 	t.Parallel()
-	rt, err := Start([]byte(`{"data_dir":"`+t.TempDir()+`","auto_connect":false,"start_discovery":false}`), newFakeHostBridge())
+	rt, err := Start(marshalWorldRadioStartConfig(t, t.TempDir(), ""), newFakeHostBridge())
 	if err != nil {
 		t.Fatalf("Start: %v", err)
 	}
@@ -263,7 +308,7 @@ func TestWorldRadioCrossPlatformImportMergesSafelyAndRejectsInvalidPayloads(t *t
 		t.Fatalf("unmarshal golden fixture: %v", err)
 	}
 
-	rt, err := Start([]byte(`{"data_dir":"`+t.TempDir()+`","auto_connect":false,"start_discovery":false}`), newFakeHostBridge())
+	rt, err := Start(marshalWorldRadioStartConfig(t, t.TempDir(), ""), newFakeHostBridge())
 	if err != nil {
 		t.Fatalf("Start: %v", err)
 	}
@@ -366,7 +411,7 @@ func TestWorldRadioCrossPlatformImportMergesSafelyAndRejectsInvalidPayloads(t *t
 
 func TestWorldRadioActionsRejectSSRFIMDSCredentialsAndOversizedURLs(t *testing.T) {
 	t.Parallel()
-	rt, err := Start([]byte(`{"data_dir":"`+t.TempDir()+`","auto_connect":false,"start_discovery":false}`), newFakeHostBridge())
+	rt, err := Start(marshalWorldRadioStartConfig(t, t.TempDir(), ""), newFakeHostBridge())
 	if err != nil {
 		t.Fatalf("Start: %v", err)
 	}

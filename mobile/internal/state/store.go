@@ -177,7 +177,12 @@ type AppStore struct {
 
 	platformFields
 
-	mu                          sync.RWMutex
+	mu sync.RWMutex
+	// cacheWriteMu serializes SQLite cache writes (RLock) against retraction
+	// scrubs (exclusive Lock) so concurrent UpsertRooms/UpsertMessages never
+	// block each other while stale writers can never resurrect withdrawn data.
+	// Lock ordering invariant: ALWAYS acquire cacheWriteMu BEFORE s.mu.
+	cacheWriteMu                sync.RWMutex
 	sessionTheme                *config.ThemePreference
 	sessionLang                 *config.LanguagePreference
 	connGen                     uint64
@@ -190,6 +195,7 @@ type AppStore struct {
 	workspaceCtx                context.Context
 	workspaceCancel             context.CancelFunc
 	workspaceDrafts             map[string]map[string]string
+	workspaceDraftMeta          map[string]map[string]RoomDraftMeta
 	connectCancel               context.CancelFunc
 	connSessionCtx              context.Context
 	connSessionCancel           context.CancelFunc
@@ -208,6 +214,10 @@ type AppStore struct {
 	offlineGen                  uint64
 	recheckIdentity             bool
 	rechecking                  chan struct{}
+	observedAccountID           string
+	observedIdentitySeq         uint64
+	drainActive                 int
+	drainIdleCh                 chan struct{}
 	suspended                   bool
 	suspendedAtomic             atomic.Bool
 	suspendSeq                  uint64
@@ -215,8 +225,16 @@ type AppStore struct {
 	resumeEpochAtomic           atomic.Uint64
 	suspendApplyMu              sync.Mutex
 	resumeCancel                context.CancelFunc
+	testBeforeResumeLANUpgrade  func(context.Context) func()
 	testBeforeLANRoutePublish   func()
 	testAfterRelayWithdraw      func()
+	testBeforeBindWorkspace     func()
+	testAfterBindWorkspace      func()
+	testBeforeSupersededErrLock func()
+	testBeforeCacheUpsert       func(roomID string)
+	testBeforeOnlineMessagePost func(roomID string)
+	testUpdateOutboxPayloadHook func(ctx context.Context, cs *cache.Store, id int64, payload any) error
+	roomCatchupRetryBaseDelay   time.Duration
 	biometricLocked             bool
 	notificationPrivacyEpoch    uint64
 	rttMs                       int
@@ -228,6 +246,8 @@ type AppStore struct {
 	relayPendingCode            string
 	routeDiag                   relaytransport.RouteDiagnostics
 	lastCommittedRouteSeq       uint64
+	lastWelcomeInstallSeq       uint64
+	welcomePersistMu            sync.Mutex
 	preferredRouteSaveSeqByHost map[string]uint64
 	companionCloudStatus        *companion.ReadOnlySummary
 	pushStatus                  pushbridge.Status
@@ -252,61 +272,83 @@ type AppStore struct {
 	edgeHandoffDrainMu          sync.Mutex
 	quickAskDrainMu             sync.Mutex
 
-	client               *api.Client
-	stream               *realtime.StreamManager
-	streamCancel         context.CancelFunc
-	presentation         *realtime.RunPresentationTracker
-	cacheStore           *cache.Store
-	browser              *discovery.Browser
-	browserCancel        context.CancelFunc
-	discoveryWanted      bool
-	discoveryParentCtx   context.Context
-	discovered           []discovery.DiscoveredHost
-	companionStatus      *api.CompanionStatus
-	identity             *api.CurrentIdentity
-	identityHostID       string
-	tenants              []api.Tenant
-	tenantID             string
-	rooms                []api.RoomListItem
-	activeRuns           []api.RoomRunStatus
-	runningTasks         []api.TenantRunningTask
-	runningTasksByRoom   map[string][]api.TenantRunningTask
-	workItems            []api.WorkItem
-	routines             []api.Routine
-	pocketNotes          []api.PocketNote
-	documents            []api.Document
-	computers            []api.LocalComputer
-	localModels          *api.LocalModelsView
-	cacheStats           cache.CacheStats
-	offlineViewingCache  bool
-	actors               []api.Actor
-	agents               []api.TenantAgent
-	allHelperAgents      []api.TenantAgent
-	agentAvailability    map[string]api.TenantAgentAvailabilitySnapshot
-	skillManifests       []api.SkillManifest
-	modelSource          *api.ModelSourceView
-	roomMessages         map[string][]api.Message
-	roomBodies           roomBodySync
-	roomHasMore          map[string]bool
-	roomNextCursor       map[string]string
-	roomDrafts           map[string]string
-	roomDraftSeq         map[string]uint64
-	nextCancelAttemptSeq uint64
-	cancelAttemptSeq     map[string]uint64
-	nextRunMutationSeq   uint64
-	runMutationSeq       map[string]uint64
-	recentTerminalRuns   map[string]terminalRunWatermark
-	runPresEvents        map[string][]api.RuntimePresentationEvent
-	pendingDecisions     []PendingDecisionItem
-	workingRoomIDs       map[string]bool
-	hostProbes           map[string]HostProbeResult
-	companionHealth      *api.CompanionHealth
-	companionDevices     []api.CompanionDevice
-	edgeModel            *edgemodel.EdgeModel
-	pendingHandoffs      int
-	memHandoffs          []edgeHandoffJob
-	updaterMgr           *updater.Manager
-	pushMgr              *pushbridge.Manager
+	client                *api.Client
+	stream                *realtime.StreamManager
+	streamCancel          context.CancelFunc
+	presentation          *realtime.RunPresentationTracker
+	cacheStore            *cache.Store
+	browser               *discovery.Browser
+	browserCancel         context.CancelFunc
+	discoveryWanted       bool
+	discoveryParentCtx    context.Context
+	discovered            []discovery.DiscoveredHost
+	companionStatus       *api.CompanionStatus
+	identity              *api.CurrentIdentity
+	identityHostID        string
+	tenants               []api.Tenant
+	tenantID              string
+	rooms                 []api.RoomListItem
+	activeRuns            []api.RoomRunStatus
+	runningTasks          []api.TenantRunningTask
+	runningTasksByRoom    map[string][]api.TenantRunningTask
+	workItems             []api.WorkItem
+	routines              []api.Routine
+	pocketNotes           []api.PocketNote
+	documents             []api.Document
+	computers             []api.LocalComputer
+	computersLoaded       bool
+	pausedTargetOutbox    map[int64]pausedOutboxMarker
+	localModels           *api.LocalModelsView
+	cacheStats            cache.CacheStats
+	offlineViewingCache   bool
+	actors                []api.Actor
+	agents                []api.TenantAgent
+	allHelperAgents       []api.TenantAgent
+	agentAvailability     map[string]api.TenantAgentAvailabilitySnapshot
+	skillManifests        []api.SkillManifest
+	modelSource           *api.ModelSourceView
+	roomMessages          map[string][]api.Message
+	roomBodies            roomBodySync
+	roomHasMore           map[string]bool
+	roomNextCursor        map[string]string
+	roomDrafts            map[string]string
+	roomDraftMeta         map[string]RoomDraftMeta
+	roomDraftSeq          map[string]uint64
+	roomPins              map[string][]api.Message
+	retractedMessages     map[string]map[string]bool
+	retractedRoomOrder    map[string][]string
+	retractedOrder        []retractedTombstoneEntry
+	retractedTotal        int
+	inferredRetractedSeq  map[string]map[string]int64
+	pendingCacheScrubs    map[string]map[string]bool
+	nextInFlightSendID    uint64
+	inFlightSends         map[uint64]*inFlightSend
+	onMessageRetracted    func(RetractedMessageEvent)
+	nextCancelAttemptSeq  uint64
+	cancelAttemptSeq      map[string]uint64
+	nextRunMutationSeq    uint64
+	runMutationSeq        map[string]uint64
+	recentTerminalRuns    map[string]terminalRunWatermark
+	runPresEvents         map[string][]api.RuntimePresentationEvent
+	pendingDecisions      []PendingDecisionItem
+	workingRoomIDs        map[string]bool
+	hostProbes            map[string]HostProbeResult
+	companionHealth       *api.CompanionHealth
+	companionDevices      []api.CompanionDevice
+	edgeModel             *edgemodel.EdgeModel
+	edgeFenceGen          atomic.Uint64
+	edgeStreamMu          sync.Mutex
+	edgeStreamClosed      bool
+	nextEdgeStreamNum     uint64
+	activeEdgeStream      *activeEdgeStream
+	onEdgeStreamEvent     func(EdgeStreamEvent)
+	edgePump              *edgeStreamPump
+	edgeProducersInFlight int
+	edgeStreamWG          sync.WaitGroup
+	pendingHandoffs       int
+	memHandoffs           []edgeHandoffJob
+	updaterMgr            *updater.Manager
+	pushMgr               *pushbridge.Manager
 
 	orgSyncDebounce      time.Duration
 	orgSyncGen           uint64
@@ -408,7 +450,14 @@ func NewAppStore(opts Options) *AppStore {
 		roomHasMore:           map[string]bool{},
 		roomNextCursor:        map[string]string{},
 		roomDrafts:            map[string]string{},
+		roomDraftMeta:         map[string]RoomDraftMeta{},
 		roomDraftSeq:          map[string]uint64{},
+		roomPins:              map[string][]api.Message{},
+		retractedMessages:     map[string]map[string]bool{},
+		retractedRoomOrder:    map[string][]string{},
+		inferredRetractedSeq:  map[string]map[string]int64{},
+		pendingCacheScrubs:    map[string]map[string]bool{},
+		inFlightSends:         map[uint64]*inFlightSend{},
 		runPresEvents:         map[string][]api.RuntimePresentationEvent{},
 		workingRoomIDs:        map[string]bool{},
 		hostProbes:            map[string]HostProbeResult{},
@@ -974,6 +1023,9 @@ func (s *AppStore) SetBiometricLocked(locked bool) {
 	s.setBiometricLockedLocked(locked)
 	resume := !locked && s.client != nil && s.online && s.identityHostID != ""
 	ctx := s.connSessionCtx
+	if resume && ctx != nil {
+		s.beginBackgroundDrainLocked()
+	}
 	var (
 		reconcileClient *api.Client
 		reconcileGen    uint64
@@ -1008,7 +1060,10 @@ func (s *AppStore) SetBiometricLocked(locked bool) {
 		)
 	}
 	if resume && ctx != nil {
-		s.bgWG.Go(func() { s.resumeWorkspace(ctx) })
+		s.bgWG.Go(func() {
+			defer s.endBackgroundDrain()
+			s.resumeWorkspace(ctx)
+		})
 	}
 	s.notify()
 }
@@ -1104,11 +1159,58 @@ func (s *AppStore) SetBiometricPreference(enabled bool) error {
 	return s.UpdatePreferences(p)
 }
 
+func (s *AppStore) beginBackgroundDrainLocked() {
+	s.drainActive++
+	if s.drainIdleCh == nil {
+		s.drainIdleCh = make(chan struct{})
+	}
+}
+
+func (s *AppStore) beginBackgroundDrain() {
+	s.mu.Lock()
+	s.beginBackgroundDrainLocked()
+	s.mu.Unlock()
+}
+
+func (s *AppStore) endBackgroundDrain() {
+	s.mu.Lock()
+	s.drainActive--
+	if s.drainActive == 0 && s.drainIdleCh != nil {
+		close(s.drainIdleCh)
+		s.drainIdleCh = nil
+	}
+	s.mu.Unlock()
+}
+
+// WaitBackgroundDrains blocks until all currently scheduled background outbox
+// drain tasks finish or ctx is canceled.
+func (s *AppStore) WaitBackgroundDrains(ctx context.Context) error {
+	for {
+		s.mu.RLock()
+		ch := s.drainIdleCh
+		s.mu.RUnlock()
+		if ch == nil {
+			return nil
+		}
+		select {
+		case <-ch:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+}
+
 func (s *AppStore) drainOutboxes(ctx context.Context) {
 	session := s.SessionFor(ctx)
+	s.drainOutboxesForSession(ctx, session)
+}
+
+func (s *AppStore) drainOutboxesForSession(ctx context.Context, session OutboxSession) {
 	if !session.Online || session.Client == nil {
 		return
 	}
+	s.beginBackgroundDrain()
+	defer s.endBackgroundDrain()
 	ctx, cancel := session.Bind(ctx)
 	defer cancel()
 	_, _ = s.DrainMessageOutbox(ctx)
@@ -1125,6 +1227,7 @@ func (s *AppStore) SetOnline(online bool) {
 	if s.online && !online {
 		s.offlineGen++
 		s.pauseWorkspaceLocked()
+		s.rechecking = nil
 	} else if !s.online && online {
 		// Even a successful refresh while offline is not a verification
 		// for the new transport. Fence attempts that started before this edge.
@@ -1145,6 +1248,9 @@ func (s *AppStore) SetOnline(online bool) {
 		ready = make(chan struct{})
 		s.rechecking = ready
 	}
+	if recover {
+		s.beginBackgroundDrainLocked()
+	}
 	s.mu.Unlock()
 	if stream != nil {
 		stream.SetOnline(online)
@@ -1154,9 +1260,10 @@ func (s *AppStore) SetOnline(online bool) {
 			ctx = s.closeContext()
 		}
 		s.bgWG.Go(func() {
+			defer s.endBackgroundDrain()
 			s.TryLANUpgrade(ctx)
 			if ready != nil {
-				err := s.refreshHost(ctx, nil, ready)
+				verifiedSession, err := s.refreshHost(ctx, nil, ready, true)
 				s.mu.Lock()
 				current := s.connGen == gen && s.rechecking == ready
 				if current {
@@ -1168,11 +1275,16 @@ func (s *AppStore) SetOnline(online bool) {
 					return
 				}
 				s.notify()
+				if verifiedSession.Verified {
+					s.onRoomOrgOnlineRecovered()
+					s.drainOutboxesForSession(ctx, verifiedSession)
+				}
+				return
 			}
 			if s.OutboxSession().Verified {
 				s.onRoomOrgOnlineRecovered()
 				s.drainOutboxes(ctx)
-			} else if ready == nil {
+			} else {
 				s.resumeWorkspace(ctx)
 			}
 		})
@@ -1298,6 +1410,7 @@ func (s *AppStore) SetSuspended(suspended bool) {
 		needsReconcileLAN := stillActive &&
 			!locked && s.phase != PhaseExpired && s.relayPendingCode == "" &&
 			s.activeRouteTier != "" && s.activeRouteTier != relaytransport.RouteLAN
+		beforeUpgrade := s.testBeforeResumeLANUpgrade
 		connGen := s.connGen
 		s.mu.RUnlock()
 		if needsReconcileLAN {
@@ -1309,6 +1422,10 @@ func (s *AppStore) SetSuspended(suspended bool) {
 			s.onRoomOrgOnlineRecovered()
 			if !locked {
 				go func() {
+					if beforeUpgrade != nil {
+						done := beforeUpgrade(resumeCtx)
+						defer done()
+					}
 					if resumeCtx.Err() != nil {
 						return
 					}
@@ -1424,6 +1541,8 @@ func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPai
 	}
 	s.connGen++
 	s.appliedRefreshSeq = 0
+	s.observedAccountID = ""
+	s.observedIdentitySeq = 0
 	myGen := s.connGen
 	orgCancels := s.resetRoomOrgSyncLocked()
 	s.resetWorkspaceLocked()
@@ -1452,6 +1571,7 @@ func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPai
 	s.relayPendingCode = ""
 	s.routeDiag = relaytransport.RouteDiagnostics{}
 	s.lastCommittedRouteSeq = 0
+	s.lastWelcomeInstallSeq = 0
 	s.mu.Unlock()
 
 	invokeCancelFuncs(orgCancels)
@@ -1486,6 +1606,7 @@ func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPai
 	case config.HostModeRelay:
 		mode = api.AuthModeRelay
 	}
+	var clientPtr atomic.Pointer[api.Client]
 	client, err := api.NewClient(api.ClientConfig{
 		BaseURL:               profile.PrimaryURL,
 		FallbackURL:           profile.TailscaleURL,
@@ -1521,8 +1642,8 @@ func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPai
 		OnRTTUpdated: func(rtt time.Duration) {
 			s.handleRTTUpdated(myGen, rtt)
 		},
-		OnRelayWelcome: func(w relaytransport.WelcomePayload) {
-			s.mergeRelayWelcome(hostID, myGen, profile.AddedAt, w)
+		OnRelayWelcomeSeq: func(w relaytransport.WelcomePayload, installSeq uint64, sec relaytransport.WelcomeSecuritySnapshot) {
+			_ = s.mergeRelayWelcomeWithSecurity(hostID, myGen, profile.AddedAt, installSeq, clientPtr.Load(), w, sec)
 		},
 		OnRelayRevoked: func(err error) {
 			s.handleRelayRevokedForPairing(hostID, myGen, profile.HostPublicKey, profile.AddedAt, err)
@@ -1544,6 +1665,7 @@ func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPai
 		}
 		return err
 	}
+	clientPtr.Store(client)
 
 	// Probe 3-tier failover (LAN -> Tailscale -> Noise_XK E2EE Relay) whenever
 	// Tailscale, Relay, or pure Noise_XK Relay mode is configured.
@@ -1646,11 +1768,20 @@ func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPai
 		}
 		s.syncClientRouteLocked(client)
 		s.transientError = ""
+		s.beginBackgroundDrainLocked()
 		s.mu.Unlock()
 		s.notify()
 
 		refreshDone := make(chan struct{})
 		s.bgWG.Go(func() {
+			ended := false
+			finishDrain := func() {
+				if !ended {
+					ended = true
+					s.endBackgroundDrain()
+				}
+			}
+			defer finishDrain()
 			defer close(refreshDone)
 			bgCtx, prof := sessCtx, profile
 			if err := s.RefreshActiveHost(bgCtx); err != nil {
@@ -1689,6 +1820,7 @@ func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPai
 				return
 			}
 			s.drainOutboxes(bgCtx)
+			finishDrain()
 			if prof.PushEnabled {
 				_, _ = s.SyncPushGrant(bgCtx)
 			}
@@ -1772,6 +1904,7 @@ func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPai
 	}
 	s.syncClientRouteLocked(client)
 	s.transientError = ""
+	s.beginBackgroundDrainLocked()
 	s.mu.Unlock()
 	s.notify()
 
@@ -1780,7 +1913,10 @@ func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPai
 	// then drain any queued offline messages & edge handoffs.
 	s.startRealtime(client, myGen)
 	s.bgWG.Go(func() {
-		s.drainOutboxes(sessCtx)
+		func() {
+			defer s.endBackgroundDrain()
+			s.drainOutboxes(sessCtx)
+		}()
 		if profile.PushEnabled {
 			_, _ = s.SyncPushGrant(sessCtx)
 		}
@@ -1835,6 +1971,8 @@ func (s *AppStore) recordRefreshedConnection(ctx context.Context, gen uint64, pr
 // disconnectLocked consumes the lock and closes detached resources outside it.
 func (s *AppStore) disconnectLocked() {
 	s.connGen++
+	s.observedAccountID = ""
+	s.observedIdentitySeq = 0
 	orgCancels := s.resetRoomOrgSyncLocked()
 	s.identityHostID = ""
 	connectCancel := s.connectCancel
@@ -1860,6 +1998,7 @@ func (s *AppStore) disconnectLocked() {
 	s.activeVia, s.activeRouteTier, s.activeEndpoint = "", "", ""
 	s.routeDiag = relaytransport.RouteDiagnostics{}
 	s.lastCommittedRouteSeq = 0
+	s.lastWelcomeInstallSeq = 0
 	s.relayEncrypted = false
 	s.relayPendingCode = ""
 	s.mu.Unlock()
@@ -2091,11 +2230,16 @@ func (s *AppStore) startRealtime(client *api.Client, gen uint64) {
 			targets := routineRooms{}
 			if inv.Resource == "room" && inv.ID != "" {
 				s.catchUpCurrentRoom(ctx, gen, inv)
+				s.verifyRoomQuoteTargetsAsync(ctx, gen, inv.ID)
 				if s.matchesRoutineTenant(inv.TenantID) {
 					targets[inv.ID] = true
 				}
 			} else if inv.Resource == "room-run-status" {
 				s.refreshRoomRunStatusesAsync(ctx, gen, inv.ID)
+				if inv.ID != "" {
+					s.catchUpCurrentRoom(ctx, gen, realtime.ResourceInvalidation{Resource: "room", ID: inv.ID, TenantID: inv.TenantID})
+					s.verifyRoomQuoteTargetsAsync(ctx, gen, inv.ID)
+				}
 			}
 			s.scheduleRefresh(ctx, gen, targets)
 		},
@@ -2200,12 +2344,19 @@ func (s *AppStore) applyRealtimeState(ctx context.Context, gen uint64, st realti
 		s.phase != prevPhase ||
 		s.offlineViewingCache != prevOffline ||
 		s.transientError != prevErr
+	if st == realtime.StateConnected {
+		s.beginBackgroundDrainLocked()
+	}
 	s.mu.Unlock()
 	if st == realtime.StateConnected {
 		if needHydrate {
 			s.scheduleCoalescedRefresh(ctx, gen)
+			s.endBackgroundDrain()
 		} else {
-			s.bgWG.Go(func() { s.drainOutboxes(ctx) })
+			s.bgWG.Go(func() {
+				defer s.endBackgroundDrain()
+				s.drainOutboxes(ctx)
+			})
 		}
 	}
 	if changed {
@@ -2265,12 +2416,14 @@ func (s *AppStore) hydrateFromCache(ctx context.Context, cs *cache.Store, tenant
 	stats, _ := cs.Stats(ctx)
 	handoffs, _ := cs.ListOutboxByKind(ctx, OutboxKindEdgeHandoff)
 	quickAsks, _ := cs.ListOutboxByKind(ctx, OutboxKindQuickAsk)
+	persistedDraftMeta, _ := cs.ListRoomDraftMeta(ctx)
 
 	s.mu.Lock()
 	if s.cacheStore != cs || s.workspaceGen != session.Generation || s.biometricLocked || ctx.Err() != nil {
 		s.mu.Unlock()
 		return
 	}
+	s.restorePersistedRoomDraftsLocked(persistedDraftMeta)
 	if len(rooms) > 0 && len(s.rooms) == 0 {
 		s.rooms = rooms
 	}

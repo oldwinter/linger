@@ -49,6 +49,9 @@ func createPiProbeTempDir(tempBase string) (string, error) {
 }
 
 func probePiRuntime(ctx context.Context, executable string, environment map[string]string, timeout time.Duration, options probeOptions) runtimeProbeOutcome {
+	if timeout <= 0 {
+		timeout = discoveryStageBudget
+	}
 	probeCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	prepared, cleanup, envErr := preparePiProbeEnvironment(environment, options.tempBase)
@@ -86,7 +89,8 @@ func probePiRuntime(ctx context.Context, executable string, environment map[stri
 }
 
 func probePiAuthentication(ctx context.Context, executable string, environment map[string]string, timeout time.Duration, options probeOptions) runtimeProbeOutcome {
-	probeCtx, cancel := context.WithTimeout(ctx, timeout)
+	effectiveTimeout := boundedAuthTimeout(timeout)
+	probeCtx, cancel := context.WithTimeout(ctx, effectiveTimeout)
 	defer cancel()
 	failure := runtimeProbeOutcome{Status: "error", Code: "RUNTIME_DIAGNOSTIC_FAILED", Message: "Pi authentication could not be verified"}
 	prepared, cleanup, err := preparePiProbeEnvironment(environment, options.tempBase)
@@ -105,7 +109,7 @@ func probePiAuthentication(ctx context.Context, executable string, environment m
 		}
 		return failure
 	}
-	return checkPiModelAuthentication(probeCtx, executable, prepared, catalog, timeout)
+	return checkPiModelAuthentication(probeCtx, executable, prepared, catalog, effectiveTimeout)
 }
 
 func checkPiModelAuthentication(ctx context.Context, executable string, prepared map[string]string, catalog native.ModelList, timeout time.Duration) runtimeProbeOutcome {
@@ -125,6 +129,9 @@ func checkPiModelAuthentication(ctx context.Context, executable string, prepared
 			model = candidate.ID
 			break
 		}
+	}
+	if timeout <= 0 {
+		timeout = boundedAuthTimeout(timeout)
 	}
 	stdout, _, runErr := runBoundedProbe(ctx, executable, []string{"auth", "check", "--model", model, "--json"}, prepared, "", timeout)
 	if errors.Is(runErr, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {

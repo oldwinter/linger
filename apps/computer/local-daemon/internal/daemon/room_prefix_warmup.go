@@ -161,11 +161,20 @@ func (d *Daemon) effectiveRoomWarmupTimeout() time.Duration {
 	return defaultRoomWarmupTimeout
 }
 
+func isNonLocalWarmupTarget(model string) bool {
+	trimmed := strings.TrimSpace(model)
+	return localmodels.IsRemoteKitModel(trimmed) || localmodels.IsByokRuntimeModel(trimmed)
+}
+
 // hasActiveRoomWarmupBlocker checks whether draining, active Operations, a
-// locally stopped Agent, active session compactions, or active model
-// invocations should block Layer-2 Room warm-up. Callers must not hold
-// d.roomWarmupMu so d.roomWarmupMu stays strictly a leaf lock.
+// locally stopped Agent, active session compactions, active model invocations,
+// or local memory arbiter contention should block Layer-2 Room warm-up. Callers
+// must not hold d.roomWarmupMu so d.roomWarmupMu stays strictly a leaf lock.
 func (d *Daemon) hasActiveRoomWarmupBlocker(agentID string) bool {
+	return d.hasActiveRoomWarmupBlockerForModel(agentID, "")
+}
+
+func (d *Daemon) hasActiveRoomWarmupBlockerForModel(agentID, model string) bool {
 	d.admissionMu.Lock()
 	draining := d.draining
 	d.admissionMu.Unlock()
@@ -188,7 +197,37 @@ func (d *Daemon) hasActiveRoomWarmupBlocker(agentID string) bool {
 	d.modelInvokeMu.Lock()
 	activeInvokes := len(d.modelInvokes)
 	d.modelInvokeMu.Unlock()
-	return activeInvokes > 0
+	if activeInvokes > 0 {
+		return true
+	}
+	return d.hasArbiterWarmupContentionForModel(model)
+}
+
+func (d *Daemon) hasArbiterWarmupContention() bool {
+	return d.hasArbiterWarmupContentionForModel("")
+}
+
+func (d *Daemon) hasArbiterWarmupContentionForModel(model string) bool {
+	if d == nil || d.localMedia == nil || isNonLocalWarmupTarget(model) {
+		return false
+	}
+	if arb := d.localMedia.Arbiter(); arb != nil {
+		return !arb.AllowSpeculativeWarmup()
+	}
+	return false
+}
+
+func (d *Daemon) roomWarmupBlockedLocked() bool {
+	return d.roomWarmupClosed || d.roomWarmupSuspended
+}
+
+func (d *Daemon) activeRoomWarmupCount() int {
+	if d == nil {
+		return 0
+	}
+	d.roomWarmupMu.Lock()
+	defer d.roomWarmupMu.Unlock()
+	return d.roomWarmupRunning
 }
 
 // clearRoomWarmupSlotLocked clears the active Layer-2 warm-up slot and returns
@@ -335,7 +374,7 @@ func (d *Daemon) probeRoomWarmupCapabilities(ctx context.Context, model string) 
 
 	cacheAt := d.roomWarmupNow()
 	d.roomWarmupMu.Lock()
-	if !d.roomWarmupClosed && d.roomWarmupCapGen == capGen {
+	if !d.roomWarmupBlockedLocked() && d.roomWarmupCapGen == capGen {
 		putBoundedTTLMap(&d.roomWarmupCapCache, model, roomWarmupCapEntry{caps: caps, probedAt: cacheAt}, cacheAt, roomWarmupCapCacheTTL, maxRoomWarmupCapCache, roomWarmupCapTimestamp)
 	}
 	d.roomWarmupMu.Unlock()
@@ -346,7 +385,7 @@ func (d *Daemon) roomWarmupStillEligible(roomID, contextKey string, gen, expecte
 	now := d.roomWarmupNow()
 	d.roomWarmupMu.Lock()
 	defer d.roomWarmupMu.Unlock()
-	if d.roomWarmupClosed || d.roomWarmupGen != gen {
+	if d.roomWarmupBlockedLocked() || d.roomWarmupGen != gen {
 		return false
 	}
 	if !d.roomContextRuntimeEligibleLocked(contextKey, expectedEpoch, now) {
@@ -442,7 +481,7 @@ func (d *Daemon) prepareRoomPrefixWarmupTarget(command protocol.Command, spec pr
 	if strings.TrimSpace(effectivePrompt) == "" {
 		return roomPrefixWarmupTarget{}, false
 	}
-	if d.hasActiveRoomWarmupBlocker(agentID) {
+	if d.hasActiveRoomWarmupBlockerForModel(agentID, model) {
 		return roomPrefixWarmupTarget{}, false
 	}
 
@@ -470,7 +509,7 @@ func (d *Daemon) scheduleRoomPrefixWarmupSlot(target roomPrefixWarmupTarget, exp
 	timeout := d.effectiveRoomWarmupTimeout()
 
 	d.roomWarmupMu.Lock()
-	if d.roomWarmupClosed {
+	if d.roomWarmupBlockedLocked() {
 		d.roomWarmupMu.Unlock()
 		return nil, nil, 0, false
 	}
@@ -508,6 +547,7 @@ func (d *Daemon) scheduleRoomPrefixWarmupSlot(target roomPrefixWarmupTarget, exp
 		contextKey:   target.contextKey,
 		contextEpoch: expectedEpoch,
 	}
+	d.roomWarmupRunning++
 	d.roomWarmupWG.Add(1)
 	d.roomWarmupMu.Unlock()
 	return warmCtx, cancel, myGen, true
@@ -521,7 +561,14 @@ func (d *Daemon) runRoomPrefixWarmup(
 	target roomPrefixWarmupTarget,
 	warmupFn func(context.Context, RoomPrefixWarmupRequest) (int, error),
 ) {
-	defer d.roomWarmupWG.Done()
+	defer func() {
+		d.roomWarmupMu.Lock()
+		if d.roomWarmupRunning > 0 {
+			d.roomWarmupRunning--
+		}
+		d.roomWarmupMu.Unlock()
+		d.roomWarmupWG.Done()
+	}()
 	defer cancel()
 	defer d.clearRoomWarmupSlot(gen)
 
@@ -538,7 +585,17 @@ func (d *Daemon) runRoomPrefixWarmup(
 	case <-timer.C:
 	}
 
-	if d.hasActiveRoomWarmupBlocker(target.agentID) || !d.roomWarmupStillEligible(target.roomID, target.contextKey, gen, expectedEpoch) {
+	if d.hasArbiterWarmupContentionForModel(target.req.Model) {
+		slog.Debug("local_models.room_prefix_warmup_skipped",
+			"agent_id", target.agentID,
+			"room_id", target.roomID,
+			"model", target.req.Model,
+			"engine", target.req.Engine,
+			"reason", "arbiter_contention",
+		)
+		return
+	}
+	if d.hasActiveRoomWarmupBlockerForModel(target.agentID, target.req.Model) || !d.roomWarmupStillEligible(target.roomID, target.contextKey, gen, expectedEpoch) {
 		return
 	}
 
@@ -569,12 +626,27 @@ func (d *Daemon) runRoomPrefixWarmup(
 		)
 		return
 	}
-	if d.hasActiveRoomWarmupBlocker(target.agentID) || !d.roomWarmupStillEligible(target.roomID, target.contextKey, gen, expectedEpoch) {
+	if d.hasArbiterWarmupContentionForModel(target.req.Model) {
+		slog.Debug("local_models.room_prefix_warmup_skipped",
+			"agent_id", target.agentID,
+			"room_id", target.roomID,
+			"model", target.req.Model,
+			"engine", target.req.Engine,
+			"reason", "arbiter_contention",
+		)
+		return
+	}
+	if d.hasActiveRoomWarmupBlockerForModel(target.agentID, target.req.Model) || !d.roomWarmupStillEligible(target.roomID, target.contextKey, gen, expectedEpoch) {
 		return
 	}
 
+	var leaseRejected bool
 	warmedTokens, err := func() (int, error) {
-		releaseUse := d.acquireLocalModelUse("pi", target.req.Model)
+		releaseUse, acquired := d.acquireLocalModelUseChecked("pi", target.req.Model)
+		if !acquired {
+			leaseRejected = true
+			return 0, errLocalModelLeaseUnavailable
+		}
 		defer releaseUse()
 		if err := warmCtx.Err(); err != nil {
 			return 0, err
@@ -582,7 +654,7 @@ func (d *Daemon) runRoomPrefixWarmup(
 		// The engine can evict the previous prefix even if this prefill fails
 		// or is canceled. Only the current generation may retire it.
 		d.roomWarmupMu.Lock()
-		if d.roomWarmupGen != gen {
+		if d.roomWarmupBlockedLocked() || d.roomWarmupGen != gen {
 			d.roomWarmupMu.Unlock()
 			return 0, context.Canceled
 		}
@@ -590,12 +662,22 @@ func (d *Daemon) runRoomPrefixWarmup(
 		d.roomWarmupMu.Unlock()
 		return warmupFn(warmCtx, target.req)
 	}()
+	if leaseRejected {
+		slog.Info("local_models.room_prefix_warmup_skipped",
+			"agent_id", target.agentID,
+			"room_id", target.roomID,
+			"model", target.req.Model,
+			"engine", target.req.Engine,
+			"reason", "lease_unavailable",
+		)
+		return
+	}
 
 	recorded := false
 	d.roomWarmupMu.Lock()
 	if d.roomWarmupGen == gen {
 		d.clearRoomWarmupSlotLocked()
-		if err == nil && warmCtx.Err() == nil && warmedTokens > 0 && !d.roomWarmupClosed {
+		if err == nil && warmCtx.Err() == nil && warmedTokens > 0 && !d.roomWarmupBlockedLocked() {
 			now := d.roomWarmupNow()
 			putBoundedTTLMap(&d.roomWarmupWarmed, target.req.Model, roomWarmupWarmedEntry{
 				fingerprint: target.fingerprint,
@@ -686,8 +768,58 @@ func (d *Daemon) cancelRoomPrefixWarmupForAgent(agentID string) {
 	}
 }
 
-// closeRoomPrefixWarmup cancels any pending or in-flight Layer-2 Room warm-up
-// and prevents new ones from starting while the Daemon shuts down.
+// fenceRoomComposeSeqLocked advances the compose sequence fence past every
+// already-reserved compose so queued pre-fence composes cannot schedule a
+// warm-up after suspension or rollback while subsequent fresh composes reserve
+// strictly higher sequences. Caller must hold d.roomWarmupMu.
+func (d *Daemon) fenceRoomComposeSeqLocked() {
+	d.roomComposeSeq++
+	d.roomWarmupLatestSeq = max(d.roomWarmupLatestSeq, d.roomComposeSeq)
+}
+
+// suspendRoomPrefixWarmup cancels any pending or in-flight Layer-2 Room
+// warm-up, invalidates outstanding Room prepare epochs and pre-reserved
+// compose sequences, and suspends new warm-ups during a reversible update
+// drain without permanently closing warm-up for the Daemon lifetime.
+func (d *Daemon) suspendRoomPrefixWarmup() {
+	if d == nil {
+		return
+	}
+	d.roomWarmupMu.Lock()
+	d.roomWarmupSuspended = true
+	d.roomWarmupGen++
+	d.roomWarmupCapGen++
+	d.roomContextRuntimeEpoch++
+	d.fenceRoomComposeSeqLocked()
+	cancel := d.clearRoomWarmupSlotLocked()
+	clear(d.roomContextRuntimes)
+	d.roomWarmupMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+// resumeRoomPrefixWarmup lifts reversible update-drain warm-up suspension and
+// advances the compose sequence fence past any compose queued while suspended.
+// Terminal closeRoomPrefixWarmup state is permanent and is never cleared.
+func (d *Daemon) resumeRoomPrefixWarmup() {
+	if d == nil {
+		return
+	}
+	d.roomWarmupMu.Lock()
+	if !d.roomWarmupClosed {
+		if d.roomWarmupSuspended {
+			d.fenceRoomComposeSeqLocked()
+		}
+		d.roomWarmupSuspended = false
+	}
+	d.roomWarmupMu.Unlock()
+}
+
+// closeRoomPrefixWarmup cancels any pending or in-flight Layer-2 Room warm-up,
+// invalidates outstanding Room prepare epochs and pre-reserved compose
+// sequences, and permanently prevents new ones from starting while the Daemon
+// shuts down.
 func (d *Daemon) closeRoomPrefixWarmup() {
 	if d == nil {
 		return
@@ -696,7 +828,10 @@ func (d *Daemon) closeRoomPrefixWarmup() {
 	d.roomWarmupClosed = true
 	d.roomWarmupGen++
 	d.roomWarmupCapGen++
+	d.roomContextRuntimeEpoch++
+	d.fenceRoomComposeSeqLocked()
 	cancel := d.clearRoomWarmupSlotLocked()
+	clear(d.roomContextRuntimes)
 	d.roomWarmupMu.Unlock()
 	if cancel != nil {
 		cancel()

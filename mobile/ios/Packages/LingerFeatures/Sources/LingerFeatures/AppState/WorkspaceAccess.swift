@@ -75,6 +75,14 @@ extension LingerAppStore {
         isRefreshing = false
         isLoadingEarlierByRoom.removeAll()
         uploadsByRoom.removeAll()
+        inlineQuotesByRoom.removeAll()
+        retractedNoticesByRoom.removeAll()
+        retractedMessageIdsByRoom.removeAll()
+        targetComputers.removeAll()
+        targetComputersLoaded = false
+        targetComputerByRoom.removeAll()
+        targetComputerErrorByRoom.removeAll()
+        targetComputerNoticeDismissedByRoom.removeAll()
         runWatchEventsByRunId.removeAll()
         runWatchSyncingByRunId.removeAll()
         runWatchErrorByRunId.removeAll()
@@ -89,6 +97,11 @@ extension LingerAppStore {
         clearRoomCreateSheet()
         clearRoomOrganizeSheet()
         clearHelpersCreateSheet()
+        clearPulseQuickIdeaSheet()
+        clearPulsePreferencesSheet()
+        personalPulseController.reset()
+        voiceVocabularyController.reset()
+        edgeStreamController.resetForScopeChange()
         closeMailCanvas()
     }
 
@@ -134,6 +147,38 @@ extension LingerAppStore {
     func clearHelpersCreateSheet() {
         helpersShowCreateSheet = false
         helpersCreateSheetWorkspace = nil
+    }
+
+    func stagePulseQuickIdeaSheet(workspace: WorkspaceLease?) {
+        guard let workspace, workspace === currentWorkspace else {
+            clearPulseQuickIdeaSheet()
+            return
+        }
+        personalPulseController.ideaErrorMessage = nil
+        pulseQuickIdeaSheetWorkspace = workspace
+        pulseShowQuickIdeaSheet = true
+    }
+
+    func clearPulseQuickIdeaSheet() {
+        pulseShowQuickIdeaSheet = false
+        pulseQuickIdeaSheetWorkspace = nil
+        personalPulseController.ideaErrorMessage = nil
+    }
+
+    func stagePulsePreferencesSheet(workspace: WorkspaceLease?) {
+        guard let workspace, workspace === currentWorkspace else {
+            clearPulsePreferencesSheet()
+            return
+        }
+        personalPulseController.prefsErrorMessage = nil
+        pulsePreferencesSheetWorkspace = workspace
+        pulseShowPreferencesSheet = true
+    }
+
+    func clearPulsePreferencesSheet() {
+        pulseShowPreferencesSheet = false
+        pulsePreferencesSheetWorkspace = nil
+        personalPulseController.prefsErrorMessage = nil
     }
 
     func stageLiveSnoozeTarget(_ item: PendingDecisionDTO, workspace: WorkspaceLease?) {

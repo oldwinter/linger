@@ -134,7 +134,18 @@ components:
     LocalRuntimeType:
       type: string
       enum:
-        [codex, claude, pi, antigravity, gemini, cursor, opencode, hermes, dsh]
+        [
+          codex,
+          claude,
+          pi,
+          antigravity,
+          gemini,
+          cursor,
+          opencode,
+          hermes,
+          dsh,
+          acp,
+        ]
       x-enum-varnames:
         [
           LocalRuntimeTypeCodex,
@@ -146,6 +157,7 @@ components:
           LocalRuntimeTypeOpencode,
           LocalRuntimeTypeHermes,
           LocalRuntimeTypeDsh,
+          LocalRuntimeTypeAcp,
         ]
     AgentRuntimePlacement:
       type: object
@@ -585,10 +597,19 @@ components:
           description: Active Operations the Computer reported at its last heartbeat; 0 while it is offline.
         runtimes:
           type: array
-          maxItems: 9
+          maxItems: 10
           description: Runtimes and models as the Computer last reported them, kept while it is offline so an Agent can be placed there.
           items:
             $ref: "#/components/schemas/LocalComputerRuntime"
+        local_plugins:
+          type: array
+          maxItems: 32
+          description: Redacted Computer plugin inventory. An empty list means no plugins are installed. Omitted until the Computer reports its inventory.
+          items:
+            $ref: "./local-plugin.yaml#/components/schemas/LocalComputerPlugin"
+        allow_unverified_plugins:
+          type: boolean
+          description: Whether the owner enabled execution of unverified community local plugins on this Computer.
         workspace_grants:
           type: array
           maxItems: 100
@@ -1184,18 +1205,7 @@ components:
       enum: [room, direct, thread]
     RoomChannel:
       type: string
-      enum:
-        [
-          imessage,
-          wechat,
-          telegram,
-          discord,
-          feishu,
-          slack,
-          dingtalk,
-          matrix,
-          mattermost,
-        ]
+      pattern: '^([a-z0-9][a-z0-9_-]{0,31}|plugin\.[a-z0-9][a-z0-9_-]{0,31}\.[a-z0-9][a-z0-9_-]{0,31})$'
       description: External messaging channel bridged to this Room.
     RoomParticipationStatus:
       type: string

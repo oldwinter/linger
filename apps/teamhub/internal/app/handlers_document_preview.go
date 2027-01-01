@@ -5,11 +5,13 @@ import (
 	"mime"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"path"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/gin-gonic/gin"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/config"
@@ -26,7 +28,65 @@ func previewLinkTTL(cfg config.Config) time.Duration {
 
 const documentPreviewCSP = "sandbox allow-scripts; default-src 'none'; script-src 'self' 'unsafe-inline' https: data: blob:; style-src 'self' 'unsafe-inline' https:; img-src 'self' data: blob: https:; font-src 'self' data: https:; media-src 'self' blob: https:; connect-src 'self'; worker-src 'self' blob:; object-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'"
 
-const documentPreviewPermissionsPolicy = "camera=(), microphone=(), geolocation=(), display-capture=(), payment=(), usb=()"
+const isolatedDocumentPreviewCSPPrefix = "object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors "
+
+const documentPreviewPermissionsPolicy = "camera=(), microphone=(), geolocation=(), display-capture=(), payment=(), usb=(), bluetooth=(), interest-cohort=()"
+
+func documentPreviewFrameAncestors(cfg config.Config, isolated bool) string {
+	blockedPreviewOrigin := ""
+	if cfg.HasDistinctDocumentPreviewOrigin() {
+		if parsed, err := config.ParseOrigin(cfg.DocumentPreviewPublicOrigin); err == nil {
+			blockedPreviewOrigin = parsed
+		}
+	}
+	seen := make(map[string]struct{}, 2+len(cfg.CORSAllowedOrigins))
+	ancestors := make([]string, 0, 2+len(cfg.CORSAllowedOrigins))
+	if !isolated {
+		// Non-isolated previews run inside `sandbox allow-scripts` (opaque
+		// origin, no allow-same-origin) on TeamHub's main listener or behind a
+		// same-origin reverse proxy. Including 'self' allows same-origin web
+		// framing even when PublicWebURL/CORSAllowedOrigins are unset or
+		// reached via a local proxy host, while still blocking third-party
+		// clickjacking and sandboxed-to-sandboxed framing. Isolated preview
+		// origins host unsandboxed documents across rooms/tenants and MUST
+		// NEVER include 'self'.
+		ancestors = append(ancestors, "'self'")
+	}
+	add := func(origin string) {
+		if origin == "" || origin == blockedPreviewOrigin {
+			return
+		}
+		if _, exists := seen[origin]; exists {
+			return
+		}
+		seen[origin] = struct{}{}
+		ancestors = append(ancestors, origin)
+	}
+	if webOrigin, err := config.ParseOrigin(cfg.PublicWebURL); err == nil {
+		add(webOrigin)
+	}
+	for _, rawEntry := range cfg.CORSAllowedOrigins {
+		parsedOrigins, err := config.ParseCORSAllowedOrigins(rawEntry)
+		if err != nil {
+			continue
+		}
+		for _, origin := range parsedOrigins {
+			add(origin)
+		}
+	}
+	if len(ancestors) == 0 {
+		return "'none'"
+	}
+	return strings.Join(ancestors, " ")
+}
+
+func documentPreviewCSPForConfig(cfg config.Config, isolated bool) string {
+	frameAncestors := documentPreviewFrameAncestors(cfg, isolated)
+	if isolated {
+		return isolatedDocumentPreviewCSPPrefix + frameAncestors
+	}
+	return documentPreviewCSP + "; frame-ancestors " + frameAncestors
+}
 
 func (a *App) createDocumentPreviewSession(c *gin.Context) {
 	principal := currentPrincipal(c)
@@ -78,9 +138,9 @@ func (a *App) serveDocumentPreviewWithIsolation(c *gin.Context, isolated bool) {
 		}
 		return
 	}
-	headerWriter := writeDocumentPreviewHeaders
+	headerWriter := a.writeDocumentPreviewHeaders
 	if isolated {
-		headerWriter = writeIsolatedDocumentPreviewHeaders
+		headerWriter = a.writeIsolatedDocumentPreviewHeaders
 	}
 	a.writeImmutableObjectContentWithHeaders(c, immutableObjectContent{
 		filename: file.Filename, mediaType: file.MediaType, objectKey: file.ObjectKey,
@@ -96,7 +156,7 @@ func (a *App) headDocumentPreviewWithIsolation(c *gin.Context, isolated bool) {
 		}
 		return
 	}
-	writeDocumentPreviewHeadersForMode(c, immutableObjectContent{
+	a.writeDocumentPreviewHeadersForMode(c, immutableObjectContent{
 		filename: file.Filename, mediaType: file.MediaType, objectKey: file.ObjectKey,
 		sha256: file.SHA256, sizeBytes: file.SizeBytes,
 	}, isolated)
@@ -117,14 +177,23 @@ func (a *App) dedicatedListenerServesIsolatedPreview(r *http.Request) bool {
 }
 
 func requestHostMatchesOrigin(r *http.Request, origin string) bool {
-	if r == nil || strings.TrimSpace(r.Host) == "" {
+	if r == nil || r.Host == "" {
 		return false
 	}
 	parsedOrigin, err := url.Parse(origin)
 	if err != nil || parsedOrigin.Host == "" {
 		return false
 	}
-	reqHost, reqPort, hasPort := splitRequestHostPort(r.Host)
+	reqHost, reqPort, hasPort, ok := splitRequestHostPort(r.Host)
+	if !ok {
+		return false
+	}
+	// Reject trailing DNS root dots on incoming Host headers so the dedicated
+	// preview listener never relaxes sandbox CSP for trailing-dot host aliases
+	// and same-origin Host matching stays fail-closed.
+	if strings.HasSuffix(reqHost, ".") {
+		return false
+	}
 	originHost := config.NormalizeHostname(parsedOrigin.Hostname())
 	reqHost = config.NormalizeHostname(reqHost)
 	if reqHost == "" || originHost == "" || reqHost != originHost {
@@ -135,7 +204,13 @@ func requestHostMatchesOrigin(r *http.Request, origin string) bool {
 		defaultPort = "443"
 	}
 	effectiveOriginPort := parsedOrigin.Port()
-	if effectiveOriginPort == "" {
+	if effectiveOriginPort != "" {
+		strictOriginPort, portOK := config.ParseStrictPort(effectiveOriginPort)
+		if !portOK {
+			return false
+		}
+		effectiveOriginPort = strictOriginPort
+	} else {
 		effectiveOriginPort = defaultPort
 	}
 	effectiveReqPort := defaultPort
@@ -145,33 +220,73 @@ func requestHostMatchesOrigin(r *http.Request, origin string) bool {
 	return effectiveReqPort == effectiveOriginPort
 }
 
-func splitRequestHostPort(rawHost string) (host, port string, hasPort bool) {
-	trimmed := strings.TrimSpace(rawHost)
-	if trimmed == "" {
-		return "", "", false
+func splitRequestHostPort(rawHost string) (host, port string, hasPort, ok bool) {
+	if rawHost == "" || strings.ContainsFunc(rawHost, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) {
+		return "", "", false, false
 	}
-	if h, p, err := net.SplitHostPort(trimmed); err == nil {
-		return strings.Trim(h, "[]"), p, true
+	if h, p, err := net.SplitHostPort(rawHost); err == nil {
+		strictPort, portOK := config.ParseStrictPort(p)
+		if !portOK {
+			return "", "", false, false
+		}
+		if strings.HasPrefix(rawHost, "[") {
+			if strings.ContainsAny(h, "[]") {
+				return "", "", false, false
+			}
+			addr, addrErr := netip.ParseAddr(h)
+			if addrErr != nil || !addr.Is6() || addr.Zone() != "" || addr.Is4In6() {
+				return "", "", false, false
+			}
+		}
+		return h, strictPort, true, true
 	}
-	if strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]") {
-		return trimmed[1 : len(trimmed)-1], "", false
+	if strings.HasPrefix(rawHost, "[") || strings.HasSuffix(rawHost, "]") {
+		if !strings.HasPrefix(rawHost, "[") || !strings.HasSuffix(rawHost, "]") {
+			return "", "", false, false
+		}
+		inner := rawHost[1 : len(rawHost)-1]
+		addr, addrErr := netip.ParseAddr(inner)
+		if addrErr != nil || !addr.Is6() || addr.Zone() != "" || addr.Is4In6() {
+			return "", "", false, false
+		}
+		return inner, "", false, true
 	}
-	if strings.Contains(trimmed, ":") {
+	if strings.Contains(rawHost, ":") {
 		// Unbracketed colon that failed SplitHostPort is malformed.
-		return "", "", false
+		return "", "", false, false
 	}
-	return trimmed, "", false
+	return rawHost, "", false, true
+}
+
+func (a *App) writeDocumentPreviewHeaders(c *gin.Context, content immutableObjectContent) {
+	a.writeDocumentPreviewHeadersForMode(c, content, false)
+}
+
+func (a *App) writeIsolatedDocumentPreviewHeaders(c *gin.Context, content immutableObjectContent) {
+	a.writeDocumentPreviewHeadersForMode(c, content, true)
+}
+
+func (a *App) writeDocumentPreviewHeadersForMode(c *gin.Context, content immutableObjectContent, isolated bool) {
+	var cfg config.Config
+	if a != nil {
+		cfg = a.cfg
+	}
+	writeDocumentPreviewHeadersWithConfig(c, content, cfg, isolated)
 }
 
 func writeDocumentPreviewHeaders(c *gin.Context, content immutableObjectContent) {
-	writeDocumentPreviewHeadersForMode(c, content, false)
+	writeDocumentPreviewHeadersWithConfig(c, content, config.Config{}, false)
 }
 
 func writeIsolatedDocumentPreviewHeaders(c *gin.Context, content immutableObjectContent) {
-	writeDocumentPreviewHeadersForMode(c, content, true)
+	writeDocumentPreviewHeadersWithConfig(c, content, config.Config{}, true)
 }
 
 func writeDocumentPreviewHeadersForMode(c *gin.Context, content immutableObjectContent, isolated bool) {
+	writeDocumentPreviewHeadersWithConfig(c, content, config.Config{}, isolated)
+}
+
+func writeDocumentPreviewHeadersWithConfig(c *gin.Context, content immutableObjectContent, cfg config.Config, isolated bool) {
 	disposition := mime.FormatMediaType("inline", map[string]string{"filename": content.filename})
 	if disposition == "" {
 		disposition = "inline"
@@ -200,13 +315,16 @@ func writeDocumentPreviewHeadersForMode(c *gin.Context, content immutableObjectC
 	c.Header("Cache-Control", "private, no-store")
 	// Keep Access-Control-Allow-Origin: null (without credentials) so sandboxed
 	// iframe previews can load ES module siblings, and keep cross-origin CORP so
-	// Markdown previews on the main Web origin can embed sibling images.
+	// Markdown previews on the main Web origin can embed sibling images. Always
+	// enforce COOP, Referrer-Policy, nosniff, Permissions-Policy, and a
+	// defense-in-depth Content-Security-Policy (including frame-ancestors) even
+	// when serving from a dedicated isolated preview origin.
+	c.Writer.Header().Del("Access-Control-Allow-Credentials")
 	c.Header("Access-Control-Allow-Origin", "null")
+	c.Header("Cross-Origin-Opener-Policy", "same-origin")
 	c.Header("Cross-Origin-Resource-Policy", "cross-origin")
 	c.Header("Referrer-Policy", "no-referrer")
 	c.Header("X-Content-Type-Options", "nosniff")
-	if !isolated {
-		c.Header("Content-Security-Policy", documentPreviewCSP)
-		c.Header("Permissions-Policy", documentPreviewPermissionsPolicy)
-	}
+	c.Header("Permissions-Policy", documentPreviewPermissionsPolicy)
+	c.Header("Content-Security-Policy", documentPreviewCSPForConfig(cfg, isolated))
 }

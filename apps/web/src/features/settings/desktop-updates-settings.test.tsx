@@ -1,3 +1,4 @@
+import { StrictMode } from "react";
 import {
   act,
   fireEvent,
@@ -247,13 +248,21 @@ describe("DesktopUpdatesSettings", () => {
     );
   });
 
-  it("disables Version Rollback when rollbackSafe is false, shows manual recovery hint, and handles zh-CN copy cleanly", async () => {
-    await setLanguage("zh-CN");
-    const unsafeReport: DesktopUpdateGuardReport = {
-      currentVersion: "0.4.0",
-      shellVersion: "0.4.0",
+  async function showDisabledRollback(
+    rollback: DesktopUpdateGuardReport["rollback"],
+  ) {
+    const report: DesktopUpdateGuardReport = {
+      currentVersion: "0.15.0",
+      shellVersion: "0.15.0",
       channel: "stable",
-      upgradedFrom: "0.3.9",
+      upgradedFrom: "0.12.0",
+      lastInstall: {
+        version: "0.15.0",
+        previousVersion: "0.12.0",
+        installedAt: "2026-12-27T12:00:00Z",
+        forced: false,
+        interruptedRuns: 0,
+      },
       daemonTelemetry: {
         attached: false,
         detachedDaemonsKept: 0,
@@ -261,14 +270,7 @@ describe("DesktopUpdatesSettings", () => {
         pendingBinaryRotation: false,
         autoResumedTasks: 0,
       },
-      rollback: {
-        available: false,
-        rollbackSafe: false,
-        targetVersion: "0.3.9",
-        bundleVerified: true,
-        reason: "rollback_unsafe",
-        manualRecoveryHint: "Restore manually from an external backup.",
-      },
+      rollback,
       history: null as unknown as [],
     };
     const rollbackToPreviousVersion = vi.fn();
@@ -280,7 +282,7 @@ describe("DesktopUpdatesSettings", () => {
       },
       update: {
         getState: vi.fn(async () => ({ kind: "idle" })),
-        getGuardReport: vi.fn(async () => unsafeReport),
+        getGuardReport: async () => report,
         rollbackToPreviousVersion,
       },
     };
@@ -290,23 +292,118 @@ describe("DesktopUpdatesSettings", () => {
     const rollbackBtn = await screen.findByTestId(
       "desktop-updates-rollback-btn",
     );
-    expect(rollbackBtn).toBeDisabled();
-    expect(
-      screen.getByTestId("desktop-updates-rollback-badge"),
-    ).toHaveTextContent(zhCN.desktopUpdatesSettings.rollbackUnavailableBadge);
-    expect(
-      screen.getByTestId("desktop-updates-rollback-disabled-reason"),
-    ).toHaveTextContent(zhCN.desktopUpdatesSettings.rollbackReasonUnsafe);
-    // Must NEVER leak hardcoded English main-process manualRecoveryHint underneath zh-CN copy.
-    expect(
-      screen.getByTestId("desktop-updates-rollback-disabled-reason"),
-    ).not.toHaveTextContent("Restore manually from an external backup.");
-    expect(screen.getByTestId("desktop-updates-history")).toHaveTextContent(
-      zhCN.desktopUpdatesSettings.historyEmpty,
-    );
-    expect(rollbackToPreviousVersion).not.toHaveBeenCalled();
+    return { rollbackBtn, rollbackToPreviousVersion };
+  }
 
-    // Verify canonical glossary terms and zero exclamation marks in all settings copy.
+  describe.each(["en", "zh-CN"] as const)(
+    "disabled rollback in %s",
+    (language) => {
+      // Either release (or both) can fail the safety check before the epoch check.
+      // The bridge reports one reason, not the individual safety flags.
+      it.each([
+        ["rollback_unsafe", 1047, "0.8.0", false],
+        ["rollback_unsafe", 1047, "0.8.0", true],
+        ["rollback_unsafe", 1046, "0.8.0", false],
+        ["rollback_unsafe", 1047, undefined, false],
+        ["schema_incompatible", 1046, "0.8.0", false],
+        ["schema_incompatible", 1046, undefined, false],
+      ] as const)(
+        "explains %s with epoch %i, target %s and bundleVerified=%s",
+        async (reason, targetDbSchemaEpoch, targetVersion, bundleVerified) => {
+          await setLanguage(language);
+          const zh = language === "zh-CN";
+          const { rollbackBtn, rollbackToPreviousVersion } =
+            await showDisabledRollback({
+              available: false,
+              rollbackSafe: false,
+              ...(targetVersion ? { targetVersion } : {}),
+              currentDbSchemaEpoch: 1047,
+              targetDbSchemaEpoch,
+              bundleVerified,
+              reason,
+              manualRecoveryHint: "Restore manually from an external backup.",
+            });
+          expect(rollbackBtn).toBeDisabled();
+          expect(
+            screen.getByTestId("desktop-updates-rollback-badge"),
+          ).toHaveTextContent(
+            zh
+              ? zhCN.desktopUpdatesSettings.rollbackUnavailableBadge
+              : "Rollback unavailable",
+          );
+          const explanation = screen.getByTestId(
+            "desktop-updates-rollback-disabled-reason",
+          );
+          expect(explanation).toBeVisible();
+          expect(rollbackBtn).toHaveAccessibleDescription(
+            explanation.textContent,
+          );
+          expect(explanation).not.toHaveTextContent(
+            "Restore manually from an external backup.",
+          );
+          expect(
+            screen.getByTestId("desktop-update-time-machine"),
+          ).toHaveTextContent("0.12.0");
+          expect(
+            screen.getByTestId("desktop-updates-rollback-card"),
+          ).not.toHaveTextContent("0.12.0");
+          if (targetVersion) {
+            expect(rollbackBtn).toHaveAccessibleName(
+              zh ? "\u56de\u6eda\u81f3 0.8.0" : "Roll back to 0.8.0",
+            );
+            expect(explanation).toHaveTextContent(targetVersion);
+          } else {
+            expect(rollbackBtn).toHaveAccessibleName(
+              zh
+                ? zhCN.desktopUpdatesSettings.rollbackButton
+                : "Version Rollback",
+            );
+            if (zh && reason === "rollback_unsafe")
+              expect(explanation).toHaveTextContent(
+                zhCN.desktopUpdatesSettings.rollbackReasonUnsafe,
+              );
+            expect(explanation).not.toHaveTextContent(/\d+\.\d+\.\d+/);
+          }
+          if (reason === "rollback_unsafe") {
+            expect(explanation).toHaveTextContent(
+              zh
+                ? /\u5df2\u7981\u7528\u81ea\u52a8\u56de\u6eda/
+                : /Automatic rollback.*disabled/,
+            );
+            expect(explanation).not.toHaveTextContent(
+              /database|schema|\u6570\u636e\u5e93/i,
+            );
+            expect(explanation).toHaveTextContent(
+              zh
+                ? /\u65e0\u6cd5\u786e\u8ba4.*\u5b89\u5168/
+                : /can’t confirm it’s safe/,
+            );
+            expect(explanation).toHaveTextContent(
+              zh
+                ? /\u5f53\u524d\u7248\u672c.*\u5916\u90e8\u5907\u4efd\u6062\u590d/
+                : /Keep the current version or restore from an external backup/,
+            );
+          } else {
+            expect(explanation).toHaveTextContent(
+              zh
+                ? /\u6570\u636e\u5e93.*\u4e0d\u517c\u5bb9/
+                : /database is incompatible/,
+            );
+          }
+          expect(
+            screen.getByTestId("desktop-updates-history"),
+          ).toHaveTextContent(
+            zh
+              ? zhCN.desktopUpdatesSettings.historyEmpty
+              : "No automatic rollbacks recorded.",
+          );
+          expect(rollbackToPreviousVersion).not.toHaveBeenCalled();
+        },
+      );
+    },
+  );
+
+  it("uses canonical glossary terms and no exclamation marks in settings copy", () => {
     expect(desktopUpdatesSettingsMessages.rollbackTitle.source).toBe(
       "Version Rollback",
     );
@@ -422,7 +519,8 @@ describe("DesktopUpdatesSettings", () => {
     );
     expect(historyEl).not.toHaveTextContent("Automatic rollback recorded");
 
-    // Trigger rollback failure with a known code -> localized zh-CN copy wins over English result.message.
+    // Trigger rollback failure with a known code -> localized zh-CN copy wins over English result.message
+    // and renders strictly one role="alert" inside the open confirmation dialog.
     fireEvent.click(screen.getByTestId("desktop-updates-rollback-btn"));
     const dialog = await screen.findByRole("dialog");
     fireEvent.click(
@@ -432,14 +530,531 @@ describe("DesktopUpdatesSettings", () => {
       within(dialog).getByTestId("desktop-updates-rollback-confirm-submit"),
     );
 
-    const feedback = await screen.findByTestId(
-      "desktop-updates-rollback-feedback",
+    const dialogError = await within(dialog).findByTestId(
+      "desktop-updates-rollback-dialog-error",
     );
-    expect(feedback).toHaveTextContent(
+    expect(dialogError).toHaveTextContent(
       zhCN.desktopUpdatesSettings.rollbackReasonActiveOps,
     );
-    expect(feedback).not.toHaveTextContent(
+    expect(dialogError).not.toHaveTextContent(
       "Hardcoded English active ops error should not shadow zh-CN.",
+    );
+    const cardFeedback = screen.getByTestId(
+      "desktop-updates-rollback-feedback",
+    );
+    expect(cardFeedback).not.toBeVisible();
+    expect(cardFeedback).not.toHaveAttribute("role", "alert");
+    expect(cardFeedback).toHaveTextContent(
+      zhCN.desktopUpdatesSettings.rollbackReasonActiveOps,
+    );
+    expect(screen.getAllByRole("alert")).toHaveLength(1);
+    expect(document.querySelectorAll('[role="alert"]')).toHaveLength(1);
+  });
+
+  it("deduplicates same-tick double-clicks on rollback confirmation, keeps a single alert while dialog is open, and survives [null] history items", async () => {
+    let resolveRollback!: (result: {
+      readonly ok: false;
+      readonly code: "active_operations";
+      readonly message: string;
+    }) => void;
+    const rollbackToPreviousVersion = vi.fn(
+      () =>
+        new Promise<{
+          readonly ok: false;
+          readonly code: "active_operations";
+          readonly message: string;
+        }>((resolve) => {
+          resolveRollback = resolve;
+        }),
+    );
+
+    const reportWithNullHistory = {
+      currentVersion: "0.4.0",
+      shellVersion: "0.4.0",
+      channel: "stable",
+      upgradedFrom: "0.3.9",
+      daemonTelemetry: null,
+      rollback: {
+        available: true,
+        rollbackSafe: true,
+        targetVersion: "0.3.9",
+        bundleVerified: true,
+      },
+      history: [null, undefined],
+    } as unknown as DesktopUpdateGuardReport;
+
+    (window as { lingerDesktop?: unknown }).lingerDesktop = {
+      settings: {
+        get: vi.fn(async () => ({ autoInstallUpdatesWhenIdle: true })),
+        set: vi.fn(async () => ({ autoInstallUpdatesWhenIdle: true })),
+      },
+      update: {
+        getState: vi.fn(async () => ({ kind: "idle" })),
+        getGuardReport: vi.fn(async () => reportWithNullHistory),
+        rollbackToPreviousVersion,
+      },
+    };
+
+    render(<DesktopUpdatesSettings />);
+
+    // [null, undefined] history entries normalize cleanly without crashing.
+    expect(
+      await screen.findByTestId("desktop-updates-history"),
+    ).toHaveTextContent("No automatic rollbacks recorded.");
+
+    fireEvent.click(screen.getByTestId("desktop-updates-rollback-btn"));
+    const dialog = await screen.findByRole("dialog");
+    fireEvent.click(
+      within(dialog).getByTestId("desktop-updates-rollback-confirm-checkbox"),
+    );
+    const submitBtn = within(dialog).getByTestId(
+      "desktop-updates-rollback-confirm-submit",
+    );
+
+    // Same-tick double-click (before React paints disabled) must send strictly
+    // one rollback IPC via the synchronous ref lock.
+    act(() => {
+      submitBtn.click();
+      submitBtn.click();
+    });
+    expect(rollbackToPreviousVersion).toHaveBeenCalledTimes(1);
+    expect(submitBtn).toBeDisabled();
+
+    // Resolving with active_operations shows only the single dialog alert while open.
+    await act(async () => {
+      resolveRollback({
+        ok: false,
+        code: "active_operations",
+        message: "Active operations running",
+      });
+    });
+    expect(
+      await within(dialog).findByTestId(
+        "desktop-updates-rollback-dialog-error",
+      ),
+    ).toBeVisible();
+    const cardFeedbackWhileOpen = screen.getByTestId(
+      "desktop-updates-rollback-feedback",
+    );
+    expect(cardFeedbackWhileOpen).not.toBeVisible();
+    expect(cardFeedbackWhileOpen).not.toHaveAttribute("role", "alert");
+    expect(screen.getAllByRole("alert")).toHaveLength(1);
+    expect(document.querySelectorAll('[role="alert"]')).toHaveLength(1);
+
+    // Closing the dialog preserves a single visible card-level alert.
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    const cardFeedbackAfterClose = screen.getByTestId(
+      "desktop-updates-rollback-feedback",
+    );
+    expect(cardFeedbackAfterClose).toBeVisible();
+    expect(cardFeedbackAfterClose).toHaveAttribute("role", "alert");
+    expect(screen.getAllByRole("alert")).toHaveLength(1);
+    expect(document.querySelectorAll('[role="alert"]')).toHaveLength(1);
+  });
+
+  it("ignores out-of-order getGuardReport responses under StrictMode and resets rollback confirmation when target or eligibility changes (P2-6)", async () => {
+    let resolveFirstReport!: (report: DesktopUpdateGuardReport) => void;
+    let resolveSecondReport!: (report: DesktopUpdateGuardReport) => void;
+    let resolveRefreshReport!: (report: DesktopUpdateGuardReport) => void;
+    let callCount = 0;
+    const getGuardReport = vi.fn(() => {
+      callCount += 1;
+      if (callCount === 1) {
+        return new Promise<DesktopUpdateGuardReport>((resolve) => {
+          resolveFirstReport = resolve;
+        });
+      }
+      if (callCount === 2) {
+        return new Promise<DesktopUpdateGuardReport>((resolve) => {
+          resolveSecondReport = resolve;
+        });
+      }
+      return new Promise<DesktopUpdateGuardReport>((resolve) => {
+        resolveRefreshReport = resolve;
+      });
+    });
+
+    let pushState: ((next: { kind: string }) => void) | undefined;
+    const rollbackToPreviousVersion = vi.fn(async () => ({
+      ok: true as const,
+      fromVersion: "0.4.0",
+      toVersion: "0.3.9",
+      scope: "web" as const,
+    }));
+
+    (window as { lingerDesktop?: unknown }).lingerDesktop = {
+      settings: {
+        get: vi.fn(async () => ({ autoInstallUpdatesWhenIdle: true })),
+        set: vi.fn(async () => ({ autoInstallUpdatesWhenIdle: true })),
+      },
+      update: {
+        getState: vi.fn(async () => ({ kind: "idle" })),
+        onState: (cb: (next: { kind: string }) => void) => {
+          pushState = cb;
+          return () => {
+            pushState = undefined;
+          };
+        },
+        getGuardReport,
+        rollbackToPreviousVersion,
+      },
+    };
+
+    const makeReport = (
+      targetVersion: string,
+      available: boolean,
+      rollbackSafe: boolean,
+    ): DesktopUpdateGuardReport => ({
+      currentVersion: "0.4.0",
+      shellVersion: "0.4.0",
+      channel: "stable",
+      upgradedFrom: targetVersion,
+      daemonTelemetry: {
+        attached: false,
+        detachedDaemonsKept: 0,
+        keptActiveOperations: 0,
+        pendingBinaryRotation: false,
+        autoResumedTasks: 0,
+      },
+      rollback: {
+        available,
+        rollbackSafe,
+        targetVersion,
+        bundleVerified: true,
+        ...(available && rollbackSafe ? {} : { reason: "active_operations" }),
+      },
+      history: [],
+    });
+
+    render(
+      <StrictMode>
+        <DesktopUpdatesSettings />
+      </StrictMode>,
+    );
+
+    await waitFor(() => expect(getGuardReport).toHaveBeenCalledTimes(2));
+
+    // Newer report #2 resolves first with 0.3.9; stale report #1 resolves late with 0.3.7.
+    await act(async () => {
+      resolveSecondReport(makeReport("0.3.9", true, true));
+    });
+    expect(
+      await screen.findByTestId("desktop-updates-rollback-btn"),
+    ).toHaveTextContent("Roll back to 0.3.9");
+
+    await act(async () => {
+      resolveFirstReport(makeReport("0.3.7", true, true));
+    });
+    // Newer report must NOT be overwritten by stale report #1.
+    expect(
+      screen.getByTestId("desktop-updates-rollback-btn"),
+    ).toHaveTextContent("Roll back to 0.3.9");
+
+    // Open confirmation dialog and check the confirmation checkbox for 0.4.0 -> 0.3.9.
+    fireEvent.click(screen.getByTestId("desktop-updates-rollback-btn"));
+    const dialog = await screen.findByRole("dialog");
+    const checkbox = within(dialog).getByTestId(
+      "desktop-updates-rollback-confirm-checkbox",
+    );
+    const submitBtn = within(dialog).getByTestId(
+      "desktop-updates-rollback-confirm-submit",
+    );
+    fireEvent.click(checkbox);
+    expect(checkbox).toBeChecked();
+    expect(submitBtn).toBeEnabled();
+
+    // Trigger report refresh where targetVersion changes to 0.3.8 while still eligible -> confirmation resets.
+    act(() => {
+      pushState?.({ kind: "checking" });
+    });
+    await waitFor(() => expect(getGuardReport).toHaveBeenCalledTimes(3));
+    await act(async () => {
+      resolveRefreshReport(makeReport("0.3.8", true, true));
+    });
+    expect(checkbox).not.toBeChecked();
+    expect(submitBtn).toBeDisabled();
+
+    // Re-check for 0.3.8, then turn eligibility false while targetVersion stays 0.3.8 -> resets and blocks submit.
+    fireEvent.click(checkbox);
+    expect(checkbox).toBeChecked();
+    expect(submitBtn).toBeEnabled();
+
+    act(() => {
+      pushState?.({ kind: "idle" });
+    });
+    await waitFor(() => expect(getGuardReport).toHaveBeenCalledTimes(4));
+    await act(async () => {
+      resolveRefreshReport(makeReport("0.3.8", false, false));
+    });
+
+    expect(checkbox).not.toBeChecked();
+    expect(submitBtn).toBeDisabled();
+    fireEvent.click(submitBtn);
+    expect(rollbackToPreviousVersion).not.toHaveBeenCalled();
+  });
+
+  it("separates actionFailed from autoInstallFailed and tags waiting update controls with data-voice-risk='never' (P2-7, P3-2)", async () => {
+    const installNow = vi.fn(async () => {
+      throw new Error("IPC_INSTALL_FAILED");
+    });
+    const cancelWait = vi.fn(async () => {
+      throw new Error("IPC_CANCEL_FAILED");
+    });
+    const set = vi.fn(async () => {
+      throw new Error("IPC_PREF_FAILED");
+    });
+
+    (window as { lingerDesktop?: unknown }).lingerDesktop = {
+      settings: {
+        get: vi.fn(async () => ({ autoInstallUpdatesWhenIdle: true })),
+        set,
+      },
+      update: {
+        getState: vi.fn(async () => ({
+          kind: "waiting",
+          version: "0.4.0",
+        })),
+        installNow,
+        cancelWait,
+      },
+    };
+
+    render(<DesktopUpdatesSettings />);
+
+    const updateNowBtn = await screen.findByRole("button", {
+      name: "Update now",
+    });
+    const cancelWaitBtn = screen.getByRole("button", {
+      name: "Cancel waiting",
+    });
+    expect(updateNowBtn).toHaveAttribute("data-voice-risk", "never");
+    expect(cancelWaitBtn).toHaveAttribute("data-voice-risk", "never");
+
+    // Failed installNow displays actionFailed and NEVER autoInstallFailed.
+    fireEvent.click(updateNowBtn);
+    const actionErr = await screen.findByTestId("desktop-updates-action-error");
+    expect(actionErr).toHaveAttribute("role", "alert");
+    expect(actionErr).toHaveTextContent(
+      "Could not complete this update action. Please try again.",
+    );
+    expect(screen.queryByTestId("desktop-updates-pref-error")).toBeNull();
+    expect(
+      screen.queryByText(
+        desktopUpdatesSettingsMessages.autoInstallFailed.source,
+      ),
+    ).toBeNull();
+
+    // Failed settings toggle displays autoInstallFailed in its own alert.
+    fireEvent.click(
+      screen.getByRole("switch", { name: "Auto-install updates when idle" }),
+    );
+    const prefErr = await screen.findByTestId("desktop-updates-pref-error");
+    expect(prefErr).toHaveAttribute("role", "alert");
+    expect(prefErr).toHaveTextContent(
+      desktopUpdatesSettingsMessages.autoInstallFailed.source,
+    );
+  });
+
+  it("omits missing history stages instead of labeling them Health check and ignores malformed lastInstall in guard summary (P3-3)", async () => {
+    const malformedReport = {
+      currentVersion: "0.4.0",
+      shellVersion: "0.4.0",
+      channel: "stable",
+      lastInstall: "corrupted-string-payload",
+      daemonTelemetry: {
+        attached: false,
+        detachedDaemonsKept: 0,
+        keptActiveOperations: 0,
+        pendingBinaryRotation: false,
+        autoResumedTasks: 0,
+      },
+      rollback: {
+        available: false,
+        rollbackSafe: false,
+        bundleVerified: false,
+        reason: "no_previous_release",
+      },
+      history: [
+        {
+          timestamp: "2026-12-09T02:00:00Z",
+          failedVersion: "0.4.0",
+          restoredVersion: "0.3.9",
+          stage: undefined,
+          changedModules: [],
+          failedServices: [],
+          reason: "Unknown interruption",
+          rollbackSafe: true,
+          dbBackupAvailable: false,
+          dbRestored: false,
+          manualRecoveryRequired: false,
+          denylisted: false,
+        },
+      ],
+    } as unknown as DesktopUpdateGuardReport;
+
+    (window as { lingerDesktop?: unknown }).lingerDesktop = {
+      settings: {
+        get: vi.fn(async () => ({ autoInstallUpdatesWhenIdle: true })),
+        set: vi.fn(async () => ({ autoInstallUpdatesWhenIdle: true })),
+      },
+      update: {
+        getState: vi.fn(async () => ({ kind: "idle" })),
+        getGuardReport: vi.fn(async () => malformedReport),
+      },
+    };
+
+    render(<DesktopUpdatesSettings />);
+
+    const historyEl = await screen.findByTestId("desktop-updates-history");
+    expect(historyEl).toHaveTextContent("0.4.0 \u2192 0.3.9");
+    expect(historyEl).not.toHaveTextContent(
+      desktopUpdatesSettingsMessages.historyStageHealthcheck.source,
+    );
+    expect(screen.queryByTestId("desktop-updates-guard-report")).toBeNull();
+  });
+
+  it("blocks rollback confirmation while a getGuardReport refresh is pending or rejects under StrictMode until fresh eligibility resolves", async () => {
+    let callCount = 0;
+    let resolvePendingRefresh!: (report: DesktopUpdateGuardReport) => void;
+    let rejectFailedRefresh!: (err: Error) => void;
+    let resolveRecoveredRefresh!: (report: DesktopUpdateGuardReport) => void;
+
+    const eligibleReport: DesktopUpdateGuardReport = {
+      currentVersion: "0.4.0",
+      shellVersion: "0.4.0",
+      channel: "stable",
+      upgradedFrom: "0.3.9",
+      daemonTelemetry: {
+        attached: false,
+        detachedDaemonsKept: 0,
+        keptActiveOperations: 0,
+        pendingBinaryRotation: false,
+        autoResumedTasks: 0,
+      },
+      rollback: {
+        available: true,
+        rollbackSafe: true,
+        targetVersion: "0.3.9",
+        bundleVerified: true,
+      },
+      history: [],
+    };
+
+    const getGuardReport = vi.fn(() => {
+      callCount += 1;
+      if (callCount <= 2) {
+        return Promise.resolve(eligibleReport);
+      }
+      if (callCount === 3) {
+        return new Promise<DesktopUpdateGuardReport>((resolve) => {
+          resolvePendingRefresh = resolve;
+        });
+      }
+      if (callCount === 4) {
+        return new Promise<DesktopUpdateGuardReport>((_resolve, reject) => {
+          rejectFailedRefresh = reject;
+        });
+      }
+      return new Promise<DesktopUpdateGuardReport>((resolve) => {
+        resolveRecoveredRefresh = resolve;
+      });
+    });
+
+    let pushState: ((next: { kind: string }) => void) | undefined;
+    const rollbackToPreviousVersion = vi.fn(async () => ({
+      ok: true as const,
+      fromVersion: "0.4.0",
+      toVersion: "0.3.9",
+      scope: "web" as const,
+    }));
+
+    (window as { lingerDesktop?: unknown }).lingerDesktop = {
+      settings: {
+        get: vi.fn(async () => ({ autoInstallUpdatesWhenIdle: true })),
+        set: vi.fn(async () => ({ autoInstallUpdatesWhenIdle: true })),
+      },
+      update: {
+        getState: vi.fn(async () => ({ kind: "idle" })),
+        onState: (cb: (next: { kind: string }) => void) => {
+          pushState = cb;
+          return () => {
+            pushState = undefined;
+          };
+        },
+        getGuardReport,
+        rollbackToPreviousVersion,
+      },
+    };
+
+    render(
+      <StrictMode>
+        <DesktopUpdatesSettings />
+      </StrictMode>,
+    );
+
+    const openBtn = await screen.findByTestId("desktop-updates-rollback-btn");
+    fireEvent.click(openBtn);
+    const dialog = await screen.findByRole("dialog");
+    const checkbox = within(dialog).getByTestId(
+      "desktop-updates-rollback-confirm-checkbox",
+    );
+    const submitBtn = within(dialog).getByTestId(
+      "desktop-updates-rollback-confirm-submit",
+    );
+    fireEvent.click(checkbox);
+    expect(submitBtn).toBeEnabled();
+
+    // 1. Pending getGuardReport refresh immediately disables Confirm Rollback and refuses submission.
+    act(() => {
+      pushState?.({ kind: "checking" });
+    });
+    await waitFor(() => expect(getGuardReport).toHaveBeenCalledTimes(3));
+    expect(submitBtn).toBeDisabled();
+    act(() => {
+      submitBtn.click();
+    });
+    expect(rollbackToPreviousVersion).not.toHaveBeenCalled();
+
+    await act(async () => {
+      resolvePendingRefresh(eligibleReport);
+    });
+    expect(checkbox).toBeEnabled();
+
+    // Re-check, then trigger a refresh that rejects -> Confirm Rollback stays disabled and surfaces alert.
+    fireEvent.click(checkbox);
+    expect(submitBtn).toBeEnabled();
+    act(() => {
+      pushState?.({ kind: "downloading" });
+    });
+    await waitFor(() => expect(getGuardReport).toHaveBeenCalledTimes(4));
+    await act(async () => {
+      rejectFailedRefresh(new Error("GUARD_REPORT_IPC_FAILED"));
+    });
+    expect(submitBtn).toBeDisabled();
+    expect(
+      await within(dialog).findByTestId(
+        "desktop-updates-rollback-dialog-error",
+      ),
+    ).toHaveAttribute("role", "alert");
+    act(() => {
+      submitBtn.click();
+    });
+    expect(rollbackToPreviousVersion).not.toHaveBeenCalled();
+
+    // Once a subsequent fresh report resolves eligible, confirmation works again.
+    act(() => {
+      pushState?.({ kind: "idle" });
+    });
+    await waitFor(() => expect(getGuardReport).toHaveBeenCalledTimes(5));
+    await act(async () => {
+      resolveRecoveredRefresh(eligibleReport);
+    });
+    fireEvent.click(checkbox);
+    expect(submitBtn).toBeEnabled();
+    fireEvent.click(submitBtn);
+    await waitFor(() =>
+      expect(rollbackToPreviousVersion).toHaveBeenCalledOnce(),
     );
   });
 });

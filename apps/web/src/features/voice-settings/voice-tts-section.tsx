@@ -27,9 +27,11 @@ import type {
   TeamHubVoiceSettings,
 } from "@/features/teamhub/teamhub-types";
 import { useT } from "@/i18n/use-translation";
+import { useScopedActionLock } from "@/lib/use-scoped-action-lock";
 
 import {
   requestedVoiceModelSnapshot,
+  useVoiceDeleteConfirmLock,
   useVoiceModelActionState,
   useVoiceModelPrewarm,
   type RequestedVoiceModelSnapshot,
@@ -65,8 +67,11 @@ import {
 const MODEL_DEFAULT_VOICE = "__model_default__";
 
 interface LocalTtsActionVariables {
+  readonly cancelSeq?: number;
   readonly computerId: string | undefined;
+  readonly deleteSeq?: number;
   readonly request: TeamHubLocalTtsActionRequest;
+  readonly requestTenantId?: string;
 }
 
 interface LocalTtsActionContext {
@@ -120,23 +125,28 @@ function useLocalTtsLibrary({
   const [deleteTarget, setDeleteTarget] = useState<{
     readonly computerId: string;
     readonly model: TeamHubLocalTtsModel;
+    readonly tenantId: string;
   } | null>(null);
+  const deleteLock = useVoiceDeleteConfirmLock(tenantId, computerId);
+  const cancelLock = useScopedActionLock(tenantId, computerId);
 
   useEffect(
     () => () => {
       setDeleteTarget(null);
     },
-    [computerId],
+    [computerId, tenantId],
   );
 
   const activeDeleteTarget =
-    deleteTarget && deleteTarget.computerId === computerId
+    deleteTarget &&
+    deleteTarget.computerId === computerId &&
+    deleteTarget.tenantId === tenantId
       ? deleteTarget
       : null;
 
   function requestDeleteTarget(model: TeamHubLocalTtsModel) {
     if (!computerId) return;
-    setDeleteTarget({ computerId, model });
+    setDeleteTarget({ computerId, model, tenantId });
   }
   function setComputerActionError(
     targetComputerId: string | undefined,
@@ -229,9 +239,18 @@ function useLocalTtsLibrary({
     LocalTtsActionVariables,
     LocalTtsActionContext
   >({
-    mutationFn: async ({ computerId: targetComputerId, request }) => {
+    mutationFn: async ({
+      computerId: targetComputerId,
+      request,
+      requestTenantId,
+    }) => {
       if (!targetComputerId) throw new Error("No computer selected");
-      return actOnLocalComputerTts(client, tenantId, targetComputerId, request);
+      return actOnLocalComputerTts(
+        client,
+        requestTenantId ?? tenantId,
+        targetComputerId,
+        request,
+      );
     },
     mutationKey: localTtsActionMutationKey(tenantId, computerId ?? ""),
     onError: (error, { computerId: targetComputerId, request }, context) => {
@@ -307,9 +326,18 @@ function useLocalTtsLibrary({
     onSettled: (
       _data,
       _error,
-      { computerId: targetComputerId, request },
+      {
+        cancelSeq,
+        computerId: targetComputerId,
+        deleteSeq,
+        request,
+        requestTenantId,
+      },
       context,
     ) => {
+      deleteLock.releaseDelete(deleteSeq);
+      cancelLock.release(cancelSeq, request.model_id ?? "");
+      const actionTenantId = requestTenantId ?? tenantId;
       if (targetComputerId && request.model_id) {
         actionState.clearPending(
           targetComputerId,
@@ -320,7 +348,7 @@ function useLocalTtsLibrary({
       }
       if (targetComputerId) {
         void queryClient.invalidateQueries({
-          queryKey: localTtsQueryKey(tenantId, targetComputerId),
+          queryKey: localTtsQueryKey(actionTenantId, targetComputerId),
         });
       }
     },
@@ -340,29 +368,52 @@ function useLocalTtsLibrary({
   }
 
   function handleCancel(model: TeamHubLocalTtsModel) {
-    actionMutation.mutate({
-      computerId,
-      request: {
-        action: "cancel",
-        model_id: model.id,
-      },
-    });
+    if (!computerId) return;
+    const token = cancelLock.tryAcquire(tenantId, computerId, model.id);
+    if (!token) return;
+    try {
+      actionMutation.mutate({
+        cancelSeq: token.seq,
+        computerId: token.computerId,
+        request: {
+          action: "cancel",
+          model_id: model.id,
+        },
+        requestTenantId: token.tenantId,
+      });
+    } catch (error) {
+      cancelLock.release(token.seq, model.id);
+      throw error;
+    }
   }
 
   function handleConfirmDelete() {
-    if (!deleteTarget || deleteTarget.computerId !== computerId) {
-      setDeleteTarget(null);
+    if (!activeDeleteTarget) {
+      if (deleteTarget !== null) setDeleteTarget(null);
       return;
     }
-    const target = deleteTarget;
+    const target = activeDeleteTarget;
+    const token = deleteLock.tryAcquireDelete(
+      target.tenantId,
+      target.computerId,
+      target.model.id,
+    );
+    if (!token) return;
     setDeleteTarget(null);
-    actionMutation.mutate({
-      computerId: target.computerId,
-      request: {
-        action: "remove",
-        model_id: target.model.id,
-      },
-    });
+    try {
+      actionMutation.mutate({
+        computerId: target.computerId,
+        deleteSeq: token.seq,
+        request: {
+          action: "remove",
+          model_id: target.model.id,
+        },
+        requestTenantId: target.tenantId,
+      });
+    } catch (error) {
+      deleteLock.releaseDelete(token.seq);
+      throw error;
+    }
   }
 
   function handleSelectModel(nextModelId: string) {
@@ -632,7 +683,7 @@ export function VoiceTtsSection({
             playback.status !== "idle"
               ? playback.status === "synthesizing"
                 ? t(m.ttsPreviewLoading)
-                : playback.device
+                : typeof playback.device === "string" && playback.device
                   ? t(m.ttsPreviewPlayingDevice, {
                       device: playback.device.toUpperCase(),
                     })

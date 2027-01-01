@@ -2,6 +2,7 @@ import { isRecord, sleep as defaultSleep } from "@linger/service-kit";
 import type { components } from "@linger/wire-contracts/teamhub-agent-api/types";
 import type { CommandDefinition } from "./command-definition.js";
 import { assertPositionals, option } from "./command-input.js";
+import { isValidConfirmationRequestId } from "./confirmation-contract.js";
 import { displayText } from "./display-text.js";
 import { parseCliDurationMs } from "./duration.js";
 import { CliError } from "./errors.js";
@@ -18,8 +19,6 @@ const MAX_WAIT_TIMEOUT_MS = 30 * 60 * 1_000;
 const DEFAULT_WAIT_INTERVAL_MS = 2_000;
 const MIN_WAIT_INTERVAL_MS = 500;
 const MAX_WAIT_INTERVAL_MS = 30_000;
-
-const REQUEST_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/u;
 
 const VALID_CONFIRMATION_STATUSES = new Set([
   "pending",
@@ -269,7 +268,7 @@ export const waitCommandDefinitions: readonly CommandDefinition[] = [
     async normalize(args) {
       assertPositionals(args, 1);
       const requestId = args.positionals[0]!.trim();
-      if (!REQUEST_ID_RE.test(requestId)) {
+      if (!isValidConfirmationRequestId(requestId)) {
         throw invalidFlag(
           "request-id",
           "invalid_format",

@@ -100,6 +100,30 @@ describe("SettledCardReceipt", () => {
     );
   });
 
+  it("renders approved no-op as an amber receipt with its structured reason", () => {
+    render(
+      <SettledCardReceipt
+        card={baseCard({
+          outcome_code: "approved_no_op",
+          outcome_reason_code: "no_changes_needed",
+          status: "succeeded",
+        })}
+        currentActorId="alice"
+        messageId="msg-no-op"
+        onDecision={vi.fn()}
+        roomId="room-1"
+        tenantId="tenant-1"
+      />,
+    );
+    const receipt = screen.getByRole("button", {
+      name: /Approved - no changes made: Run full web checks/,
+    });
+    expect(receipt.querySelector(".card-receipt-badge")).toHaveClass(
+      "is-warning",
+    );
+    expect(receipt).toHaveTextContent("no changes were needed");
+  });
+
   it("uses the same expiry rule for collapsed receipts and expanded cards on timed, consumed, and always approvals", async () => {
     // 1. Timed once-approval past expires_at: BOTH collapsed and expanded show Expired.
     const { unmount: unmountExpired } = render(

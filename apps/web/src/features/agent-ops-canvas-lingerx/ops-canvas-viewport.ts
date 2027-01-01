@@ -17,6 +17,15 @@ export const OPS_CANVAS_API_ZOOM_MAX = 8;
 export const OPS_CANVAS_UI_ZOOM_MIN = 0.25;
 export const OPS_CANVAS_UI_ZOOM_MAX = 2.0;
 export const OPS_CANVAS_SEMANTIC_ZOOM_THRESHOLD = 0.65;
+export const OPS_CANVAS_COMPACT_ENTER_ZOOM = 0.6;
+export const OPS_CANVAS_COMPACT_EXIT_ZOOM = 0.68;
+
+export const OPS_CANVAS_ORDINARY_GROUP_MIN_WIDTH = 240;
+export const OPS_CANVAS_ORDINARY_GROUP_MIN_HEIGHT = 160;
+export const OPS_CANVAS_ZONE_MIN_RESIZE_WIDTH = 320;
+export const OPS_CANVAS_ZONE_MIN_RESIZE_HEIGHT = 220;
+export const OPS_CANVAS_RESIZE_HANDLE_INSET = 24;
+export const OPS_CANVAS_RESIZE_HANDLE_SIZE = 20;
 
 export const OPS_CANVAS_COMPACT_WIDTH = 220;
 export const OPS_CANVAS_COMPACT_HEIGHT = 56;
@@ -116,16 +125,37 @@ export function clampGroupGeometry(
 export function clampViewportForUi(
   viewport: Partial<OpsCanvasViewport> | null | undefined,
 ): OpsCanvasViewport {
+  // P2-08: Preserve full floating-point zoom & translation precision through
+  // hydration, state updates, and keyboard panning (round only for HUD % text).
+  return clampViewportLive(viewport);
+}
+
+/**
+ * Clamps a live gesture viewport without rounding fractional zoom steps away,
+ * so consecutive tiny pinch-to-zoom increments (e.g. `deltaY = -2` at 25%)
+ * accumulate smoothly instead of snapping back to the minimum floor.
+ */
+export function clampViewportLive(
+  viewport: Partial<OpsCanvasViewport> | null | undefined,
+): OpsCanvasViewport {
   return {
-    x: clampCoordinate(viewport?.x ?? OPS_CANVAS_DEFAULT_VIEWPORT.x, 0),
-    y: clampCoordinate(viewport?.y ?? OPS_CANVAS_DEFAULT_VIEWPORT.y, 0),
-    zoom: roundCoord(
-      clampFinite(
-        viewport?.zoom ?? OPS_CANVAS_DEFAULT_VIEWPORT.zoom,
-        OPS_CANVAS_UI_ZOOM_MIN,
-        OPS_CANVAS_UI_ZOOM_MAX,
-        1,
-      ),
+    x: clampFinite(
+      viewport?.x ?? OPS_CANVAS_DEFAULT_VIEWPORT.x,
+      OPS_CANVAS_COORD_MIN,
+      OPS_CANVAS_COORD_MAX,
+      0,
+    ),
+    y: clampFinite(
+      viewport?.y ?? OPS_CANVAS_DEFAULT_VIEWPORT.y,
+      OPS_CANVAS_COORD_MIN,
+      OPS_CANVAS_COORD_MAX,
+      0,
+    ),
+    zoom: clampFinite(
+      viewport?.zoom ?? OPS_CANVAS_DEFAULT_VIEWPORT.zoom,
+      OPS_CANVAS_UI_ZOOM_MIN,
+      OPS_CANVAS_UI_ZOOM_MAX,
+      1,
     ),
   };
 }
@@ -136,19 +166,110 @@ export function clampViewportForApi(
   return {
     x: clampCoordinate(viewport.x, 0),
     y: clampCoordinate(viewport.y, 0),
-    zoom: roundCoord(
-      clampFinite(
-        viewport.zoom,
-        OPS_CANVAS_API_ZOOM_MIN,
-        OPS_CANVAS_API_ZOOM_MAX,
-        1,
-      ),
-    ),
+    zoom:
+      Math.round(
+        clampFinite(
+          viewport.zoom,
+          OPS_CANVAS_API_ZOOM_MIN,
+          OPS_CANVAS_API_ZOOM_MAX,
+          1,
+        ) * 10_000,
+      ) / 10_000,
   };
+}
+
+/**
+ * R4-19 & F14: True ONLY when `incoming` matches the exact 4-decimal serialized
+ * form of a local viewport that we actually sent in a PUT, so distinct remote
+ * higher-precision viewports (e.g. `0.253955` vs serialized `0.254`) are NEVER
+ * suppressed.
+ */
+export function isExactSerializedViewportEcho(
+  localSent: OpsCanvasViewport | null | undefined,
+  incoming: OpsCanvasViewport | null | undefined,
+): boolean {
+  if (!localSent || !incoming) return false;
+  const serialized = clampViewportForApi(localSent);
+  return (
+    Math.abs(serialized.x - incoming.x) < 1e-6 &&
+    Math.abs(serialized.y - incoming.y) < 1e-6 &&
+    Math.abs(serialized.zoom - incoming.zoom) < 1e-9
+  );
 }
 
 export function isCompactZoom(zoom: number): boolean {
   return zoom < OPS_CANVAS_SEMANTIC_ZOOM_THRESHOLD;
+}
+
+/**
+ * Hysteresis-guarded semantic zoom tier resolver:
+ * - Enters compact mode below `0.60`
+ * - Returns to detail mode above `0.68`
+ * Prevents visual flicker and focus thrash while hovering near `0.65`.
+ */
+export function resolveSemanticZoomCompact(
+  zoom: number,
+  currentlyCompact: boolean,
+): boolean {
+  if (currentlyCompact) {
+    return zoom <= OPS_CANVAS_COMPACT_EXIT_ZOOM;
+  }
+  return zoom < OPS_CANVAS_COMPACT_ENTER_ZOOM;
+}
+
+export type OpsCanvasWheelGesture =
+  | { readonly kind: "zoom"; readonly factor: number }
+  | { readonly kind: "pan"; readonly dx: number; readonly dy: number };
+
+export interface WheelGestureInput {
+  readonly ctrlKey: boolean;
+  readonly metaKey: boolean;
+  readonly deltaMode: number;
+  readonly deltaX: number;
+  readonly deltaY: number;
+}
+
+/**
+ * Classifies pointer/trackpad wheel events into proportional zoom vs 2D pan:
+ * - `ctrlKey` / `metaKey` (macOS/browser pinch-to-zoom) -> smooth proportional zoom
+ * - `deltaMode !== 0` (line/page discrete mouse wheel) -> proportional zoom
+ * - Pixel deltas with `deltaX !== 0`, small/fractional magnitudes, or within an
+ *   active trackpad pan streak -> smooth 2D pan
+ * - Coarse vertical mouse wheel ticks (e.g. ±100/±120 px with `deltaX === 0`) -> proportional zoom
+ */
+export function classifyWheelGesture(
+  input: WheelGestureInput,
+  inTrackpadPanStreak = false,
+): OpsCanvasWheelGesture {
+  const dx = Number.isFinite(input.deltaX) ? input.deltaX : 0;
+  const dy = Number.isFinite(input.deltaY) ? input.deltaY : 0;
+
+  if (input.ctrlKey || input.metaKey) {
+    const clampedDy = clampFinite(dy, -120, 120, 0);
+    return { factor: Math.exp(-clampedDy * 0.008), kind: "zoom" };
+  }
+
+  if (input.deltaMode !== 0) {
+    const scale = input.deltaMode === 1 ? 0.045 : 0.14;
+    const clampedDy = clampFinite(dy, -20, 20, 0);
+    return { factor: Math.exp(-clampedDy * scale), kind: "zoom" };
+  }
+
+  const absX = Math.abs(dx);
+  const absY = Math.abs(dy);
+  const isDiscreteMouseTick =
+    !inTrackpadPanStreak &&
+    absX === 0 &&
+    absY >= 100 &&
+    Number.isInteger(absY) &&
+    (absY % 100 === 0 || absY % 120 === 0);
+
+  if (isDiscreteMouseTick) {
+    const clampedDy = clampFinite(dy, -360, 360, 0);
+    return { factor: Math.exp(-clampedDy * 0.0012), kind: "zoom" };
+  }
+
+  return { dx: -dx, dy: -dy, kind: "pan" };
 }
 
 export function screenToWorld(
@@ -168,7 +289,11 @@ export function screenToWorld(
   };
 }
 
-/** Zooms around a stage-local pointer anchor so the point under cursor stays pinned. */
+/**
+ * Zooms around a stage-local pointer anchor so the point under cursor stays pinned.
+ * Preserves full floating-point precision during consecutive micro-pinch events
+ * so fractional increments never round away at the 25% minimum zoom boundary.
+ */
 export function zoomViewportAroundPoint(
   viewport: OpsCanvasViewport,
   nextZoomRaw: number,
@@ -181,20 +306,18 @@ export function zoomViewportAroundPoint(
     OPS_CANVAS_UI_ZOOM_MAX,
     1,
   );
-  const nextZoom = roundCoord(
-    clampFinite(
-      nextZoomRaw,
-      OPS_CANVAS_UI_ZOOM_MIN,
-      OPS_CANVAS_UI_ZOOM_MAX,
-      currentZoom,
-    ),
+  const nextZoom = clampFinite(
+    nextZoomRaw,
+    OPS_CANVAS_UI_ZOOM_MIN,
+    OPS_CANVAS_UI_ZOOM_MAX,
+    currentZoom,
   );
-  if (nextZoom === currentZoom) {
+  if (Math.abs(nextZoom - currentZoom) < 1e-9) {
     return viewport;
   }
   const worldX = (anchorX - viewport.x) / currentZoom;
   const worldY = (anchorY - viewport.y) / currentZoom;
-  return clampViewportForUi({
+  return clampViewportLive({
     x: anchorX - worldX * nextZoom,
     y: anchorY - worldY * nextZoom,
     zoom: nextZoom,
@@ -295,6 +418,38 @@ export function geometryIntersectsWorldRect(
     geom.x + geom.width >= rect.minX &&
     geom.y <= rect.maxY &&
     geom.y + geom.height >= rect.minY
+  );
+}
+
+/**
+ * Conservative bounding-box intersection for a cubic Bezier curve between
+ * `(fromX, fromY)` and `(toX, toY)` with control handles extended along the
+ * dominant axis. Never culls a curve whose body crosses the visible viewport
+ * even when both endpoint cards lie off-screen.
+ */
+export function edgeCurveIntersectsWorldRect(
+  fromX: number,
+  fromY: number,
+  toX: number,
+  toY: number,
+  sameColumn: boolean,
+  rect: OpsCanvasWorldRect,
+): boolean {
+  const padX = sameColumn
+    ? 24
+    : Math.max(48, Math.abs(toX - fromX) * 0.45) + 16;
+  const padY = sameColumn
+    ? Math.max(40, Math.abs(toY - fromY) * 0.45) + 16
+    : 24;
+  const minX = Math.min(fromX, toX) - padX;
+  const maxX = Math.max(fromX, toX) + padX;
+  const minY = Math.min(fromY, toY) - padY;
+  const maxY = Math.max(fromY, toY) + padY;
+  return (
+    maxX >= rect.minX &&
+    minX <= rect.maxX &&
+    maxY >= rect.minY &&
+    minY <= rect.maxY
   );
 }
 

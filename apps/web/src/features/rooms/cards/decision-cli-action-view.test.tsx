@@ -408,10 +408,11 @@ describe("Tier C cli_action_confirmation DecisionCard", () => {
     expect(screen.getByText("Expired · Not executed")).toBeInTheDocument();
   });
 
-  it("covers all 13 canonical Tier C actions, excludes Hard DENY privacy.intercept.allow, and obeys length, risk_flags compatibility, and zh-CN copy rules", async () => {
+  it("covers all 14 canonical Tier C actions, excludes Hard DENY privacy.intercept.allow, and obeys length, risk_flags compatibility, and zh-CN copy rules", async () => {
     const keys = Object.keys(CLI_ACTION_CATALOG);
-    expect(keys).toHaveLength(13);
+    expect(keys).toHaveLength(14);
     expect("privacy.intercept.allow" in CLI_ACTION_CATALOG).toBe(false);
+    expect(lookupCliActionCatalog("mcp.tools_baseline.approve")).toBeDefined();
     expect(lookupCliActionCatalog("privacy.routing.downgrade")).toBeUndefined();
     expect(lookupCliActionCatalog("ambient.recall.enable")).toBeUndefined();
     expect(
@@ -440,6 +441,11 @@ describe("Tier C cli_action_confirmation DecisionCard", () => {
       "setting_key",
       "inference_source",
       "kit_version",
+      "mcp_server",
+      "added_tools",
+      "changed_tools",
+      "removed_tools",
+      "risk_summary",
     ];
     for (const field of canonicalDiffFields) {
       expect(localizeCliDiffField(field, translate)).not.toBe(field);

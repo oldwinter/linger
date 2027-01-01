@@ -24,7 +24,7 @@ var ErrSessionNotFound = errors.New("native session not found")
 var ErrProviderPrepareNotEligible = errors.New("provider prepare is not eligible")
 
 // Kinds lists the Runtime kinds this package can open.
-var Kinds = []string{"claude", "codex", "pi", "antigravity", "gemini", "cursor", "opencode", "hermes", "dsh"}
+var Kinds = []string{"claude", "codex", "pi", "antigravity", "acp", "gemini", "cursor", "opencode", "hermes", "dsh"}
 
 func Supports(kind string) bool {
 	for _, known := range Kinds {
@@ -49,6 +49,8 @@ func Open(kind string, profile Profile) (Runtime, error) {
 		return wrapRunCommunicationRuntime("pi", profile, newPiRuntime(profile)), nil
 	case "antigravity":
 		return wrapRunCommunicationRuntime("antigravity", profile, newAntigravityRuntime(profile)), nil
+	case "acp":
+		return newExternalACPRuntime(profile), nil
 	case "gemini", "cursor", "opencode", "hermes", "dsh":
 		rt, err := newBYORACPRuntime(kind, profile)
 		if err != nil {
@@ -80,6 +82,8 @@ type Run struct {
 
 // Profile is resolved by trusted Computer composition, never from wire paths.
 type Profile struct {
+	PluginSkillRoot        string
+	PluginSkillPrompt      string
 	AntigravityCredential  string `json:"-"`
 	AntigravityFileWrapper bool   `json:"-"`
 	// AntigravityUseHostKeychain is the storage decision already reconciled by
@@ -96,6 +100,10 @@ type Profile struct {
 	// (executablePath, runtimeVersion).
 	RuntimeVersion      string
 	Program             string
+	PluginID            string
+	PluginName          string
+	PluginArgs          []string
+	CheckPluginGrant    func(newProcess bool) bool `json:"-"`
 	Env                 map[string]string
 	Logger              *slog.Logger
 	ToolVersion         string
@@ -313,17 +321,18 @@ type Outcome struct {
 	ModelRejected bool
 	// OfferedModelsCount records the number of offered models observed by the
 	// Runtime when FailureCode is model_not_offered, if known.
-	OfferedModelsCount   *int
-	Usage                map[string]TokenCount
-	LastUsage            map[string]TokenCount
-	LastUsageUnavailable bool
-	CompactionCount      *int64
-	CompactionPreTokens  *int64
-	CompactionPostTokens *int64
-	NativeResume         *NativeResumeMeasurement
-	ExitConfirmed        bool
-	ExitUnconfirmed      bool
-	ResumeRefused        bool
+	OfferedModelsCount      *int
+	Usage                   map[string]TokenCount
+	LastUsage               map[string]TokenCount
+	LastUsageUnavailable    bool
+	CompactionCount         *int64
+	CompactionPreTokens     *int64
+	CompactionPostTokens    *int64
+	CompactionFallbackModel string
+	NativeResume            *NativeResumeMeasurement
+	ExitConfirmed           bool
+	ExitUnconfirmed         bool
+	ResumeRefused           bool
 	// StopReason is the runtime's structured stopReason on the final assistant
 	// message when reported (for example "stop", "length", "aborted", "error").
 	StopReason string

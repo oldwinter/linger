@@ -71,10 +71,23 @@ const githubDeleteReferenceTool = "GITHUB_DELETE_A_REFERENCE"
 const githubDeleteBranchTool = "GITHUB_DELETE_BRANCH"
 
 // githubCreateOrUpdateFileTool writes a single file through the GitHub
-// Contents API. Only writes targeting an explicit safe non-default branch
-// qualify as tierWorkspaceWrite; omitted or default branches fail closed to
-// tierConfirmStrict.
+// Contents API. Only writes to non-sensitive repository paths on an explicit
+// safe non-default branch qualify as tierWorkspaceWrite; sensitive, malformed,
+// omitted, or default-branch targets fail closed to tierConfirmStrict.
 const githubCreateOrUpdateFileTool = "GITHUB_CREATE_OR_UPDATE_FILE_CONTENTS"
+
+// githubCreateTreeTool constructs a Git tree object in a GitHub repository.
+// Tree mutations targeting sensitive paths, non-blob modes (symlinks, subtrees,
+// submodules), full tree replacements without base_tree, or unknown keys fail
+// closed to tierConfirmStrict.
+const githubCreateTreeTool = "GITHUB_CREATE_A_TREE"
+
+// githubSyncForkBranchTool merges upstream changes into a fork branch in a
+// GitHub repository. Only explicit, well-formed non-default branch names with
+// strictly whitelisted arguments qualify as tierWorkspaceWrite; default
+// branches (main, master, HEAD), ref-prefixed names, missing/empty/non-string
+// branches, and unknown keys fail closed to tierConfirmStrict.
+const githubSyncForkBranchTool = "GITHUB_SYNC_FORK_BRANCH_WITH_UPSTREAM"
 
 // classifyTool assigns a provider tool call to its risk tier using explicit
 // allowlists, Composio annotations/tags, and fail-closed destructive verb
@@ -112,7 +125,7 @@ func classifyTool(tool composio.Tool, arguments map[string]any) toolTier {
 	// destructiveHint because it can delete files or force-update branches;
 	// trust strict argument validation so safe non-default feature-branch
 	// commits qualify as tierWorkspaceWrite while default branches, force
-	// updates, sensitive deletions, or unknown keys fail closed.
+	// updates, sensitive paths, or unknown keys fail closed.
 	case slug == githubCommitMultipleFilesTool:
 		if githubCommitIsSafeWorkspaceWrite(arguments) {
 			return tierWorkspaceWrite
@@ -145,6 +158,16 @@ func classifyTool(tool composio.Tool, arguments map[string]any) toolTier {
 		return tierConfirmStrict
 	case slug == githubCreateOrUpdateFileTool:
 		if githubCreateOrUpdateFileIsSafe(arguments) {
+			return tierWorkspaceWrite
+		}
+		return tierConfirmStrict
+	case slug == githubCreateTreeTool:
+		if githubCreateTreeIsSafe(arguments) {
+			return tierWorkspaceWrite
+		}
+		return tierConfirmStrict
+	case slug == githubSyncForkBranchTool:
+		if githubSyncForkBranchIsSafe(arguments) {
 			return tierWorkspaceWrite
 		}
 		return tierConfirmStrict
@@ -496,69 +519,6 @@ func githubDeleteBranchIsSafe(arguments map[string]any) bool {
 	return isSafeNonDefaultBranchName(branch)
 }
 
-func isSafeGitHubRepoPath(raw string) bool {
-	if raw == "" || raw != strings.TrimSpace(raw) || !utf8.ValidString(raw) {
-		return false
-	}
-	if strings.HasPrefix(raw, "/") || strings.HasSuffix(raw, "/") || strings.Contains(raw, "\\") || strings.Contains(raw, "//") {
-		return false
-	}
-	if len(raw) >= 2 && ((raw[0] >= 'a' && raw[0] <= 'z') || (raw[0] >= 'A' && raw[0] <= 'Z')) && raw[1] == ':' {
-		return false
-	}
-	for _, r := range raw {
-		if r < 0x20 || r == 0x7f || unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
-			return false
-		}
-	}
-	for _, seg := range strings.Split(raw, "/") {
-		if seg == "" || seg == "." || seg == ".." {
-			return false
-		}
-		if strings.EqualFold(strings.TrimRight(seg, ". "), ".git") {
-			return false
-		}
-	}
-	return true
-}
-
-// isSensitiveGitHubDeletePath reports whether deleting raw from a repository
-// targets CI workflows, ownership/guard files, license/legal notices, security
-// policy files, git metadata, or any invalid path.
-func isSensitiveGitHubDeletePath(raw string) bool {
-	if !isSafeGitHubRepoPath(raw) {
-		return true
-	}
-	rawSegs := strings.Split(raw, "/")
-	normSegs := make([]string, 0, len(rawSegs))
-	for _, seg := range rawSegs {
-		segTrim := strings.TrimRight(strings.ToLower(seg), ". ")
-		if segTrim == "" || segTrim == ".git" {
-			return true
-		}
-		normSegs = append(normSegs, segTrim)
-	}
-	norm := strings.Join(normSegs, "/")
-	wrapped := "/" + norm + "/"
-	if strings.Contains(wrapped, "/.github/workflows/") ||
-		strings.Contains(wrapped, "/.github/actions/") {
-		return true
-	}
-	switch {
-	case norm == ".github/codeowners" || norm == "codeowners" || norm == "docs/codeowners":
-		return true
-	case norm == "evolution/guards" || strings.HasPrefix(norm, "evolution/guards/"):
-		return true
-	case norm == "license" || strings.HasPrefix(norm, "license.") || strings.HasPrefix(norm, "license-") || strings.HasPrefix(norm, "license_"):
-		return true
-	case norm == "notice" || strings.HasPrefix(norm, "notice.") || strings.HasPrefix(norm, "notice-") || strings.HasPrefix(norm, "notice_"):
-		return true
-	case norm == "security.md" || norm == ".github/security.md" || norm == "docs/security.md":
-		return true
-	}
-	return false
-}
-
 // parseGitHubCommitMaxRetries validates the optional Composio max_retries
 // integer field (0..10), failing closed on booleans, strings, fractions,
 // negatives, or oversized values.
@@ -611,7 +571,7 @@ func githubCreateOrUpdateFileIsSafe(arguments map[string]any) bool {
 		return false
 	}
 	path, ok := arguments["path"].(string)
-	if !ok || !isSafeGitHubRepoPath(path) {
+	if !ok || isSensitiveGitHubPath(path) {
 		return false
 	}
 	branch, ok := arguments["branch"].(string)
@@ -644,9 +604,10 @@ var githubCommitAllowedKeys = []string{
 
 // githubCommitIsSafeWorkspaceWrite reports whether GITHUB_COMMIT_MULTIPLE_FILES
 // targets a valid non-default branch with force omitted/false, recognized
-// arguments only, safe repository paths, and no deletions of sensitive repo
-// files. Any default branch, force flag, sensitive delete, traversal path,
-// empty mutation set, or unknown key fails closed to strict confirmation.
+// arguments only, safe non-sensitive repository paths for both upserts and
+// deletes, and standard file modes. Any default branch, force flag, sensitive
+// path, non-blob mode, traversal path, empty mutation set, or unknown key fails
+// closed to strict confirmation.
 func githubCommitIsSafeWorkspaceWrite(arguments map[string]any) bool {
 	if len(arguments) == 0 {
 		return false
@@ -712,7 +673,7 @@ func githubCommitIsSafeWorkspaceWrite(arguments map[string]any) bool {
 				return false
 			}
 			path, ok := item["path"].(string)
-			if !ok || !isSafeGitHubRepoPath(path) {
+			if !ok || isSensitiveGitHubPath(path) {
 				return false
 			}
 			content, hasContent := item["content"]
@@ -722,11 +683,15 @@ func githubCommitIsSafeWorkspaceWrite(arguments map[string]any) bool {
 			if _, isStr := content.(string); !isStr {
 				return false
 			}
-			for _, optKey := range []string{"encoding", "mode"} {
-				if rawOpt, exists := item[optKey]; exists && rawOpt != nil {
-					if _, isStr := rawOpt.(string); !isStr {
-						return false
-					}
+			if rawEnc, exists := item["encoding"]; exists && rawEnc != nil {
+				if _, isStr := rawEnc.(string); !isStr {
+					return false
+				}
+			}
+			if rawMode, exists := item["mode"]; exists && rawMode != nil {
+				mode, isStr := rawMode.(string)
+				if !isStr || !isSafeGitHubFileMode(mode) {
+					return false
 				}
 			}
 			mutationCount++
@@ -755,7 +720,7 @@ func githubCommitIsSafeWorkspaceWrite(arguments map[string]any) bool {
 			default:
 				return false
 			}
-			if !isSafeGitHubRepoPath(path) || isSensitiveGitHubDeletePath(path) {
+			if isSensitiveGitHubPath(path) {
 				return false
 			}
 			mutationCount++
@@ -915,12 +880,9 @@ var workspaceWriteTools = map[string]bool{
 	"GITHUB_CREATE_A_BLOB":                              true,
 	"GITHUB_CREATE_A_COMMIT":                            true,
 	"GITHUB_CREATE_A_PULL_REQUEST":                      true,
-	"GITHUB_CREATE_A_REFERENCE":                         true,
 	"GITHUB_CREATE_A_REVIEW_COMMENT_FOR_A_PULL_REQUEST": true,
-	"GITHUB_CREATE_A_TREE":                              true,
 	"GITHUB_CREATE_AN_ISSUE":                            true,
 	"GITHUB_CREATE_AN_ISSUE_COMMENT":                    true,
-	"GITHUB_SYNC_FORK_BRANCH_WITH_UPSTREAM":             true,
 	"GITHUB_UPDATE_A_PULL_REQUEST":                      true,
 	"GITHUB_UPDATE_AN_ISSUE":                            true,
 	"GITHUB_UPDATE_AN_ISSUE_COMMENT":                    true,

@@ -823,7 +823,7 @@ export function RoutinesPage() {
               </div>
             ) : null}
 
-            <div className="order-2 flex shrink-0 items-center gap-2 sm:order-3 sm:ml-auto">
+            <div className="order-2 flex min-w-0 flex-wrap items-center gap-2 sm:order-3 sm:ml-auto">
               <Button
                 aria-label={t(m.refreshRoutines)}
                 disabled={routinesQuery.isFetching}
@@ -876,11 +876,11 @@ export function RoutinesPage() {
             {t(m.subtitle)}
           </p>
         </header>
-
         <div data-testid="automations-section-tabs">
           <SegmentedTabs
             items={sectionTabs}
             label={t(m.sectionTabsLabel)}
+            layout="responsive"
             onChange={setSectionTab}
             value={sectionTab}
           />
@@ -1386,7 +1386,7 @@ function RoutineRoomGroupSection({
       data-testid={`routines-group-${group.roomId}`}
     >
       <div className="flex min-w-0 flex-wrap items-center justify-between gap-2 px-1">
-        <div className="flex min-w-0 max-w-full flex-1 items-center gap-2.5">
+        <div className="flex min-w-0 max-w-full items-center gap-2.5">
           {avatarRoom ? <RoutineRoomAvatar room={avatarRoom} /> : null}
           <div className="flex min-w-0 max-w-full flex-wrap items-center gap-x-2 gap-y-0.5">
             <h2

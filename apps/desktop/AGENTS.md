@@ -7,7 +7,9 @@ Gateway and runs Agents. The daemon exits with the app.
 
 ## Common Commands
 
-- `pnpm --filter @linger/desktop test`: unit tests (no Electron binary needed).
+- `make check-desktop` runs the Desktop checks without Go. `make check-computer-go`
+  runs the ZIP import suite against the real daemon parser. To run just that suite
+  use `pnpm --filter @linger/desktop test src/main/local-plugins.test.ts` with Go installed.
 - `pnpm --filter @linger/desktop typecheck`: typecheck the app.
 - `pnpm --filter @linger/desktop build`: bundle `dist/` with esbuild and
   build the Go daemon for this machine into `dist/computer/<platform>-<arch>/`
@@ -136,6 +138,67 @@ Gateway and runs Agents. The daemon exits with the app.
   `desktop.config_unreadable` with the file and reason and shows a dialog
   naming them, with Try Again (reads it again), Show File and Quit; the file
   is never written over.
+- `src/main/local-plugins.ts`: `window.lingerDesktop.plugins.importZip(computerId)` opens
+  a native `.zip` file picker in the main process. `plugin-archive.ts` validates
+  and extracts ZIP entries (16 MiB archive, 64 entries, 8 MiB per file,
+  24 MiB expanded). `plugin-manifest.ts` passes metadata to the active
+  Computer's `plugin-manifest` command before publishing it. Explicit platform
+  lists must include the current Computer. Only offline catalog inspection in an
+  isolated directory accepts other targets. This uses
+  discovery's manifest, SVG, YAML frontmatter and Skill size rules. A Skill
+  allows 4 MiB per file, 16 MiB total and 64 KiB for `SKILL.md`. If the
+  Computer lacks the command, update it before importing. A package cannot claim trust or read a host
+  credential file. Desktop accepts composite
+  `manifest.json` bundles (`runtime`, `connectors`, `skills/<name>/SKILL.md`) or
+  standalone `SKILL.md` archives (synthesizing `manifest.json` from frontmatter).
+  Require a version-aware Computer parser and check that each channel command
+  is bundled. Like the publisher's package check, ignore
+  loose documentation, `docs/`, `tests/` and hidden files beside a plugin,
+  without counting them against the ZIP limits. Reject any other file or
+  folder, since the plugin may need it. Importing only extracts bundled `bin/`
+  executables and `skills/` trees. It downloads and runs nothing, so the plugin
+  appears at once. The Computer installs its npm packages from Setup, described
+  in the daemon README. All npm declarations require an exact package
+  version, even when the command is already installed. Write owner-only
+  `~/.lingerx/plugins/<id>/manifest.json` (`0600` in a `0700` directory, plus
+  Windows private ACLs) without sending archive bytes or executable commands
+  over TeamHub. Check the selected Computer before and after file selection and
+  again before publishing. Stage the entire package in a hidden directory
+  on the same filesystem and rename it into place in one operation. Count flat
+  manifests, plugin directories and live staging reservations against the
+  32-plugin limit. Interrupted stages do not occupy IDs or slots, and the next
+  import removes those whose Desktop process has ended. Never remove
+  a pre-existing folder with no manifest. Ask the owner to move it aside.
+  Imported packages start disabled. Replacing a local ZIP requires explicit
+  uninstall followed by a fresh import and owner approval.
+- `src/main/plugin-marketplace.ts` owns GitHub subscriptions for this Desktop
+  profile. The main frame can select a repository and a reviewed release,
+  never a download URL or target path. Load the public latest `catalog.json`
+  without credentials, keeping the last valid catalog in
+  `<userData>/plugin-marketplaces.json` on refresh failure. Leave out entries
+  this Desktop cannot read and keep the rest of the catalog. Refresh also caches
+  listed icons that match their SHA-256, up to 2 MiB per source. A missing icon
+  never fails the refresh. No Git checkout or plugin code runs while browsing. Before
+  installing, recheck that the latest catalog still lists the reviewed entry,
+  download only its pinned ZIP from the same repository, verify size and SHA-256,
+  and refuse a staged package whose capabilities, programs, npm packages,
+  connector URLs or local code exceed that entry. The digest binds the
+  ZIP to a catalog, not to a verified author.
+  Store the reviewed capabilities, local code flag and dependencies with the
+  repository, ID, version, ZIP hash and installed content digest in
+  `.linger-source`. The digest leaves out `runtime/`, which the Computer installs later.
+  The Computer runs unmodified packages from the official repository without its
+  switch for unverified plugins. Require an unmodified installation and a newer release
+  from the same source for updates. Removing a source keeps installed packages.
+  Isolate an invalid cached catalog to its subscription. Preserve unreadable
+  cache files with an `.invalid` suffix before restoring the default source.
+- `src/main/local-plugins.ts` owns publication and recovery for both import
+  paths. Check flat IDs with Computer. During updates keep the previous package
+  in the hidden import stage until the new directory moves into place. At
+  startup restore the previous directory only if the new directory is still
+  staged and the destination is absent. A completed move commits installation
+  independently of cleanup and inventory refresh. A changed package
+  fingerprint requires fresh approval.
 - `src/main/local-server.ts`: LocalServer, the setup page's install
   path. Install preflight rejects a previously refused location, checks
   location writability, and on Windows checks both the install home and the
@@ -903,7 +966,7 @@ Gateway and runs Agents. The daemon exits with the app.
   stack run records (`runtime/localmodels/state/stacks/*.run.json` and `.progress`),
   local deployment records (`runtime/localmodels/state/deployments/local/*.json`),
   and deployment engine logs (`runtime/localmodels/models/deployments/*/server.log` and `engine.log`),
-  capped in count and byte size and excluding `byok.json`,
+  capped in count and byte size and excluding `byok.json`, `self-hosted.json`,
   `byok-credentials.json`, `api-key` (including speech/TTS sidecar keys), `*.key`, and model weights. `summary.json`
   and `local_server.install_failed` record the installer's own `stage` (such as
   `runtime` vs `services`) and structured `errorCode` / `errorCauseCode`
@@ -1158,6 +1221,13 @@ Gateway and runs Agents. The daemon exits with the app.
   per-app "Stop Using <App>" / "Stop All Computer Use" menu actions, which
   write `{"type":"computer_use.stop_app","bundle_id":"...","pid":...}` and
   `{"type":"computer_use.stop_all"}` to the daemon's stdin;
+  `desktop.foreground_lease` (`action: "acquire" | "renew" | "release" | "release_all"`,
+  `holder_id`, `owner_kind`, `mode: "drive"`, `ttl_ms`, `defer_local_unified_memory`)
+  coordinates an external TTL-bounded foreground physical desktop lease in FIFO
+  order (auto-released on stdin EOF), and the daemon reports active leases in
+  `status.foreground_lease`, surfaced by `ComputerDaemonModule.foregroundLease()`,
+  `acquireForegroundLease()`, `releaseForegroundLease()`, and the
+  `foreground_lease.changed` bus event (cleared on exit/terminate);
   `active_model_invokes` (omitted by older daemons, treated as `0`) emits
   `runtime.model_activity` for `PowerGuard` only, so background model calls
   (Memory, Wiki) hold `prevent-app-suspension` while running and through a

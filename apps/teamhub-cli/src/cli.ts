@@ -57,6 +57,8 @@ export interface CliDependencies {
   readonly lookupHost?: HostLookupFn;
   readonly sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
   readonly signal?: AbortSignal;
+  /** Invoked with the validated normalized input immediately before command execution begins. */
+  readonly onExecute?: (input: Record<string, unknown>) => void;
   /** Invoked with the projected structured payload before output-budget trimming. */
   readonly onResult?: (projected: Record<string, unknown>) => void;
 }
@@ -156,6 +158,19 @@ function unexpectedFailure(error: unknown, operationId?: string): CliError {
   );
 }
 
+/** Invokes an optional diagnostic observer without affecting execution or error state. */
+function notifyObserver<T>(
+  observer: ((value: T) => void) | undefined,
+  value: T,
+): void {
+  if (!observer) return;
+  try {
+    observer(value);
+  } catch {
+    // Observer callbacks are diagnostic-only and must never alter execution.
+  }
+}
+
 export async function runCli(
   args: readonly string[],
   dependencies: CliDependencies,
@@ -167,6 +182,7 @@ export async function runCli(
   let json = args.includes("--json");
   let selected = findCommand(args);
   let target: CommandTarget | undefined;
+  let normalizedInput: Record<string, unknown> | undefined;
   // The Operation ID of a write handed to its executor: from then on a
   // failure this CLI cannot explain may follow a completed write.
   let dispatched: string | undefined;
@@ -240,6 +256,7 @@ export async function runCli(
         );
       }
       const input = { ...(command.body.input as Record<string, unknown>) };
+      notifyObserver(dependencies.onExecute, input);
       const result = await selected.offlineExecute(input, {
         cwd: dependencies.cwd,
         env: dependencies.env,
@@ -258,7 +275,7 @@ export async function runCli(
       });
       if (selected.streaming) return 0;
       const projected = selected.project ? selected.project(result) : result;
-      dependencies.onResult?.(projected);
+      notifyObserver(dependencies.onResult, projected);
       const emitJson = json || hasOutputBudgetOptions(command.outputBudget);
       const output = emitJson
         ? formatJsonWithBudget(projected, command.outputBudget)
@@ -366,6 +383,7 @@ export async function runCli(
       normalized: NormalizedCommandInput & { operationId?: string },
     ): Promise<number> => {
       const { input, scope } = normalized;
+      normalizedInput = input;
       target = normalized.target;
       const config: TeamHubConfig = {
         ...withScope(configured, scope as TeamHubConfig["scope"]),
@@ -377,7 +395,7 @@ export async function runCli(
         const projected = selected!.project
           ? selected!.project(result)
           : result;
-        dependencies.onResult?.(projected);
+        notifyObserver(dependencies.onResult, projected);
         const pendingConfirmation =
           !selected!.readOnly && isPendingConfirmationResult(projected);
         const dryRunPlan = !selected!.readOnly && isDryRunPlanResult(projected);
@@ -397,6 +415,7 @@ export async function runCli(
       if (selected!.fileRoute) {
         const { executeFileCommand } = await import("./file-executor.js");
         let fileExitCode = 0;
+        notifyObserver(dependencies.onExecute, input);
         await executeFileCommand(
           { route: selected!.fileRoute, body: input },
           client,
@@ -475,11 +494,20 @@ export async function runCli(
         (selected!.allowUnknownReplay ?? toolName !== "execute_app_tool") ===
           false;
       let result: Record<string, unknown>;
+      notifyObserver(dependencies.onExecute, input);
       dispatched = operationId;
       try {
         result = await execute();
       } catch (error) {
         if (!externalWrite || isConnectedAppRejection(error)) throw error;
+        // Local video distinguishes an uncertain submit from a completed
+        // job's download failure. Preserve that decision and its resume ID.
+        if (
+          toolName === "connector_video_gen" &&
+          input.provider === "local" &&
+          (error instanceof CliError || fileSystemError(error))
+        )
+          throw error;
         throw externalOutcomeUnknown(error, operationId!);
       }
       if (selected!.streaming) return 0;
@@ -491,6 +519,7 @@ export async function runCli(
     const formatted = formatCommandError(failure, {
       command: selected?.command.join(" "),
       target,
+      ...(normalizedInput ? { input: normalizedInput } : {}),
       // A malformed command line shows how the command is written.
       ...(failure.code === "usage" && selected
         ? {

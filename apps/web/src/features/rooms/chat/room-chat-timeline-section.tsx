@@ -39,7 +39,7 @@ import {
   type MessageSkillReference,
 } from "./message-markdown";
 import { MessageTimeline } from "./message-timeline";
-import { resolveLocalModelMetricsTarget } from "./local-model-message-metrics";
+import { createLocalModelMetricsResolver } from "./local-model-message-metrics";
 import { MessageTimelineEmptyState } from "./message-timeline-placeholders";
 import { roomAgreedMessage } from "./room-agreed";
 import { RoomAgreedLine } from "./room-agreed-line";
@@ -55,6 +55,7 @@ import { ReplyTelemetryPersistedBaselineSync } from "./reply-telemetry-lingerx/r
 import { useRoomLiveTruncatedMessageIds } from "./reply-telemetry-lingerx/reply-telemetry-store";
 import { withDirectRoomWireBody } from "./direct-room-message";
 import type { MessageComposition } from "./message-composer";
+import { readRoomComposerDraft, writeRoomComposerDraft } from "../room-drafts";
 import type { ChatHistoryRailProps } from "./history-rail-lingerx/chat-history-rail";
 
 const LazyTruncationContinueRoomBridge = lazy(async () => ({
@@ -260,6 +261,7 @@ export function RoomChatTimelineSection({
     conversation,
     currentActorId,
     delivery,
+    draftScope,
     directRoomWorkItems,
     dock,
     documentMetadata,
@@ -379,6 +381,23 @@ export function RoomChatTimelineSection({
       : unreadDivider.kind === "beyond-page"
         ? 0
         : unreadDivider.index;
+  const peer = actions.directAgentRegistration;
+  const placement = peer?.runtime.placement;
+  const authorizationComputer =
+    room.kind === "direct" &&
+    !isChannelRoom &&
+    room.participation !== "left" &&
+    !actions.directPeerState.deleted &&
+    currentActorId &&
+    peer?.created_by.id === currentActorId &&
+    room.direct_peer?.id === peer.actor.id &&
+    placement?.type === "local"
+      ? localComputers.find(
+          (computer) =>
+            computer.computer_id === placement.computer_id &&
+            computer.status === "online",
+        )
+      : undefined;
   const terminalNotice =
     room.participation === "left"
       ? t(chatMessages.leftRoom)
@@ -584,6 +603,11 @@ export function RoomChatTimelineSection({
       if (!pending || !composerRef.current) return;
       await cancelMessage(clientId, () => {
         if (!composerRef.current) return false;
+        const currentDraft = readRoomComposerDraft(draftScope);
+        writeRoomComposerDraft(draftScope, {
+          ...currentDraft,
+          targetComputerId: pending.targetComputerId,
+        });
         composerRef.current.restoreDraft({
           body: pending.body,
           mentions: pending.mentions,
@@ -595,7 +619,13 @@ export function RoomChatTimelineSection({
         return true;
       });
     },
-    [cancelMessage, composerRef, conversation.pendingMessages, holdReply],
+    [
+      cancelMessage,
+      composerRef,
+      conversation.pendingMessages,
+      draftScope,
+      holdReply,
+    ],
   );
   const viewportOnScroll = useCallback(
     (event: Parameters<NonNullable<ComponentProps<"div">["onScroll"]>>[0]) => {
@@ -656,6 +686,15 @@ export function RoomChatTimelineSection({
     [actions.actorDisplayNames, onSaveHelperSnippet, room.name],
   );
   const onSaveToHelper = onSaveHelperSnippet ? handleSaveToHelper : undefined;
+  const resolveLocalModelMetricsTarget = useMemo(
+    () =>
+      createLocalModelMetricsResolver({
+        agents: agentDirectory.data?.items,
+        computers: localComputers,
+        currentActorId,
+      }),
+    [agentDirectory.data?.items, localComputers, currentActorId],
+  );
   const voiceCallSummaries = useRoomVoiceCallSummaries(tenantId, room.id);
 
   return (
@@ -676,15 +715,8 @@ export function RoomChatTimelineSection({
       <MessageSkillOpenProvider onOpenSkill={onOpenSkill}>
         <RoomTimelineViewport
           agentComputerByActorId={agentComputerByActorId}
-          resolveLocalModelMetricsTarget={(message, context) =>
-            resolveLocalModelMetricsTarget({
-              agents: agentDirectory.data?.items,
-              computers: localComputers,
-              currentActorId,
-              message,
-              ...context,
-            })
-          }
+          authorizationComputer={authorizationComputer}
+          resolveLocalModelMetricsTarget={resolveLocalModelMetricsTarget}
           roomCreatedAt={room.created_at}
           roomId={room.id}
           roomWorking={conversation.streamingRunStatuses.some(isRunWorking)}

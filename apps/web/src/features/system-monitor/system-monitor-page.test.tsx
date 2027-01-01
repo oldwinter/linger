@@ -1533,4 +1533,40 @@ describe("SystemMonitorPage (Magpie Cockpit)", () => {
     ).toBeVisible();
     expect(screen.queryByText(/Pinned Retrieval \(/)).toBeNull();
   });
+
+  it("handles non-string display_name safely on both GET and SSE telemetry views", async () => {
+    const sse = createFakeEventSourceHarness();
+    const runtime = setupRuntime(
+      {
+        mac: makeView("mac", "Mac", {
+          display_name: {} as unknown as string,
+        }),
+      },
+      [{ id: "mac", name: "Mac", status: "online" }],
+    );
+
+    renderSystemMonitor({
+      eventSourceFactory: sse.factory,
+      runtime,
+    });
+
+    expect(await screen.findByText("Unified Memory Pool")).toBeVisible();
+    expect(screen.getByText("Mac")).toBeVisible();
+
+    const stream = sse.created[0]!;
+    expect(stream).toBeDefined();
+    reactAct(() => {
+      stream.emit(
+        "telemetry",
+        JSON.stringify(
+          makeView("mac", "Mac", {
+            display_name: { broken: true } as unknown as string,
+          }),
+        ),
+      );
+    });
+
+    expect(screen.getByText("Unified Memory Pool")).toBeVisible();
+    expect(screen.getByText("Mac")).toBeVisible();
+  });
 });

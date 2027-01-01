@@ -125,6 +125,10 @@ func TestContextCompactedAndRuntimeSwitchedNotices(t *testing.T) {
 	if got := degraded.Text(nova); got != "Context compacted" {
 		t.Fatalf("degraded text = %q", got)
 	}
+	fallback := ContextCompactedWithFallbackModel(nova, "codex", "gpt-5.4", "gpt-5.4-mini", &before, &after, "auto")
+	if got := fallback.Text(nova); got != "Context compacted with fallback model gpt-5.4-mini · 195.1k → 51.3k tokens" {
+		t.Fatalf("fallback compaction text = %q", got)
+	}
 
 	switched := RuntimeSwitched(RuntimeSwitchedInput{
 		Agent:           nova,

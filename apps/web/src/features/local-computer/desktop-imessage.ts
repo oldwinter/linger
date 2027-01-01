@@ -83,6 +83,129 @@ export interface DesktopIMessage {
   clearError(): void;
 }
 
+const VALID_RUNTIMES = new Set<DesktopIMessageStatus["runtime"]>([
+  "missing",
+  "installing",
+  "ready",
+  "failed",
+]);
+
+const VALID_RUNTIME_ERRORS = new Set<
+  NonNullable<DesktopIMessageStatus["runtimeError"]>
+>([
+  "download_failed",
+  "checksum_mismatch",
+  "extract_failed",
+  "executable_missing",
+]);
+
+const VALID_FULL_DISK = new Set<DesktopIMessageStatus["fullDisk"]>([
+  "granted",
+  "denied",
+  "unknown",
+  "messagesNotSetUp",
+]);
+
+const VALID_MESSAGES_AUTOMATION = new Set<
+  DesktopIMessageStatus["messagesAutomation"]
+>(["granted", "denied", "unknown"]);
+
+const VALID_SIGNED_IN = new Set<DesktopIMessageStatus["iMessageSignedIn"]>([
+  "yes",
+  "no",
+  "unknown",
+]);
+
+const VALID_BRIDGES = new Set<DesktopIMessageStatus["bridge"]>([
+  "stopped",
+  "starting",
+  "running",
+  "signed_out",
+  "no_another_me",
+  "error",
+]);
+
+const VALID_ERRORS = new Set<DesktopIMessageError>([
+  "invalid_handle",
+  "too_many_handles",
+  "failed",
+]);
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function pickEnum<T extends string>(
+  value: unknown,
+  allowed: ReadonlySet<T>,
+  fallback: T,
+): T {
+  return typeof value === "string" && allowed.has(value as T)
+    ? (value as T)
+    : fallback;
+}
+
+function normalizePairing(
+  raw: unknown,
+): DesktopIMessageStatus["pairing"] | undefined {
+  if (!isPlainRecord(raw)) return undefined;
+  if (typeof raw.code !== "string" || raw.code.length === 0) return undefined;
+  const expiresAt = typeof raw.expiresAt === "string" ? raw.expiresAt : "";
+  return typeof raw.sameAppleId === "boolean"
+    ? { code: raw.code, expiresAt, sameAppleId: raw.sameAppleId }
+    : { code: raw.code, expiresAt };
+}
+
+export function normalizeDesktopIMessageError(
+  raw: unknown,
+): DesktopIMessageError {
+  return pickEnum(raw, VALID_ERRORS, "failed");
+}
+
+// Normalizes untrusted preload IPC payloads into a valid status shape so
+// malformed fields from older or newer desktop shells never crash rendering.
+export function normalizeDesktopIMessageStatus(
+  raw: unknown,
+): DesktopIMessageStatus | null {
+  if (!isPlainRecord(raw)) return null;
+  const handles = Array.isArray(raw.handles)
+    ? raw.handles.filter(
+        (handle): handle is string => typeof handle === "string",
+      )
+    : [];
+  const runtimeError =
+    typeof raw.runtimeError === "string" &&
+    VALID_RUNTIME_ERRORS.has(
+      raw.runtimeError as NonNullable<DesktopIMessageStatus["runtimeError"]>,
+    )
+      ? (raw.runtimeError as NonNullable<DesktopIMessageStatus["runtimeError"]>)
+      : undefined;
+  const iMessageAccount =
+    typeof raw.iMessageAccount === "string" ? raw.iMessageAccount : undefined;
+  const pairing = normalizePairing(raw.pairing);
+  return {
+    enabled: raw.enabled === true,
+    handles,
+    runtime: pickEnum(raw.runtime, VALID_RUNTIMES, "missing"),
+    ...(runtimeError !== undefined ? { runtimeError } : {}),
+    fullDisk: pickEnum(raw.fullDisk, VALID_FULL_DISK, "unknown"),
+    messagesAutomation: pickEnum(
+      raw.messagesAutomation,
+      VALID_MESSAGES_AUTOMATION,
+      "unknown",
+    ),
+    iMessageSignedIn: pickEnum(
+      raw.iMessageSignedIn,
+      VALID_SIGNED_IN,
+      "unknown",
+    ),
+    ...(iMessageAccount !== undefined ? { iMessageAccount } : {}),
+    ready: raw.ready === true,
+    ...(pairing !== undefined ? { pairing } : {}),
+    bridge: pickEnum(raw.bridge, VALID_BRIDGES, "stopped"),
+  };
+}
+
 // iMessage on this Mac, or undefined in a browser and off macOS. The main
 // process checks again on every status read, so the status refreshes on
 // mount and whenever the window regains focus (after System Settings).
@@ -92,7 +215,7 @@ export function useDesktopIMessage(): DesktopIMessage | undefined {
   const [error, setError] = useState<DesktopIMessageError>();
   const [pending, setPending] = useState(false);
   const mountedRef = useRef(true);
-  const pendingCountRef = useRef(0);
+  const setInFlightRef = useRef(false);
   const inFlightActions = useRef(
     new Map<DesktopIMessageAction, Promise<void>>(),
   );
@@ -101,24 +224,25 @@ export function useDesktopIMessage(): DesktopIMessage | undefined {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      setInFlightRef.current = false;
     };
   }, []);
 
   useEffect(() => {
     if (!api) return;
     let active = true;
+    const applyStatus = (next: unknown): void => {
+      const normalized = normalizeDesktopIMessageStatus(next);
+      if (active && normalized) setStatus(normalized);
+    };
     const refresh = (): void => {
       void api
         .getStatus()
-        .then((next) => {
-          if (active) setStatus(next);
-        })
+        .then(applyStatus)
         .catch(() => undefined);
     };
     refresh();
-    const off = api.onStatus((next) => {
-      if (active) setStatus(next);
-    });
+    const off = api.onStatus(applyStatus);
     window.addEventListener("focus", refresh);
     return () => {
       active = false;
@@ -133,26 +257,34 @@ export function useDesktopIMessage(): DesktopIMessage | undefined {
 
   const set = useCallback(
     async (patch: DesktopIMessagePatch): Promise<boolean> => {
-      if (!api) return false;
-      pendingCountRef.current += 1;
+      if (!api || setInFlightRef.current) return false;
+      setInFlightRef.current = true;
       if (mountedRef.current) {
         setPending(true);
         setError(undefined);
       }
       try {
-        const result = await api.set(patch);
-        if (!result.ok) {
-          if (mountedRef.current) setError(result.code);
+        const result: unknown = await api.set(patch);
+        if (!isPlainRecord(result) || result.ok !== true) {
+          const rawCode = isPlainRecord(result) ? result.code : undefined;
+          if (mountedRef.current) {
+            setError(normalizeDesktopIMessageError(rawCode));
+          }
           return false;
         }
-        if (mountedRef.current) setStatus(result.status);
+        const normalized = normalizeDesktopIMessageStatus(result.status);
+        if (!normalized) {
+          if (mountedRef.current) setError("failed");
+          return false;
+        }
+        if (mountedRef.current) setStatus(normalized);
         return true;
       } catch {
         if (mountedRef.current) setError("failed");
         return false;
       } finally {
-        pendingCountRef.current -= 1;
-        if (pendingCountRef.current === 0 && mountedRef.current) {
+        setInFlightRef.current = false;
+        if (mountedRef.current) {
           setPending(false);
         }
       }
@@ -168,8 +300,14 @@ export function useDesktopIMessage(): DesktopIMessage | undefined {
       if (mountedRef.current) setError(undefined);
       const promise = api
         .act(action)
-        .then((next) => {
-          if (mountedRef.current) setStatus(next);
+        .then((next: unknown) => {
+          if (!mountedRef.current) return;
+          if (isPlainRecord(next) && next.ok === false) {
+            setError(normalizeDesktopIMessageError(next.code));
+            return;
+          }
+          const normalized = normalizeDesktopIMessageStatus(next);
+          if (normalized) setStatus(normalized);
         })
         .catch(() => {
           if (mountedRef.current) setError("failed");

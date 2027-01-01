@@ -9,6 +9,7 @@ SELECT registration.actor_id,registration.tenant_id,registration.status,
        registration.computer_id,
        registration.local_runtime_type,registration.workspace_grant_id,
        registration.agent_type,registration.created_by_actor_id,
+       registration.represented_human_actor_id,registration.user_artifact_owner_actor_id,
        actor.display_name
 FROM agent_registrations registration
 JOIN actors actor
@@ -25,6 +26,7 @@ SELECT registration.actor_id,registration.tenant_id,registration.status,
        registration.computer_id,
        registration.local_runtime_type,registration.workspace_grant_id,
        registration.agent_type,registration.created_by_actor_id,
+       registration.represented_human_actor_id,registration.user_artifact_owner_actor_id,
        actor.display_name
 FROM agent_registrations registration
 JOIN actors actor
@@ -226,10 +228,13 @@ FROM agent_execution_contexts
 WHERE context_key=sqlc.arg(context_key)::text;
 
 -- name: ListRoomChannelsByIDs :many
-SELECT id, channel_kind::text AS channel_kind
-FROM rooms
-WHERE id = ANY(sqlc.arg(room_ids)::text[])
-  AND channel_kind IS NOT NULL;
+SELECT r.id, r.channel_kind::text AS channel_kind,
+  COALESCE(b.config_json->'capabilities', '[]'::jsonb)::jsonb AS channel_capabilities
+FROM rooms r
+LEFT JOIN im_channel_bindings b ON b.human_actor_id = r.channel_human_actor_id
+  AND b.provider = r.channel_kind AND b.tenant_id = r.tenant_id AND b.enabled
+WHERE r.id = ANY(sqlc.arg(room_ids)::text[])
+  AND r.channel_kind IS NOT NULL;
 
 -- name: LockMetaContextsForRoomMemberships :exec
 -- Meta Contexts are locked in context_key order before any membership write
@@ -1477,12 +1482,32 @@ WHERE thread.id=sqlc.arg(thread_id)::text
             AND root.room_id=thread.parent_room_id
             AND root.tenant_id=thread.tenant_id
             AND root.author_actor_id=membership.actor_id
+            AND NOT EXISTS (
+              SELECT 1 FROM agent_runtime_inputs withdrawn
+              WHERE withdrawn.source_kind='inbox' AND withdrawn.source_message_id=root.id
+                AND withdrawn.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb
+                AND NOT EXISTS (SELECT 1 FROM agent_runtime_inputs remaining WHERE remaining.source_kind='inbox' AND remaining.source_message_id=withdrawn.source_message_id AND (remaining.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb) IS NOT TRUE)
+            )
       ) OR EXISTS (
           SELECT 1
-          FROM thread_room_list_actors listed
-          WHERE listed.thread_room_id=thread.id
-            AND listed.actor_id=membership.actor_id
-            AND listed.tenant_id=thread.tenant_id
+          FROM room_member_states opened
+          WHERE opened.room_id=thread.id
+            AND opened.actor_id=membership.actor_id
+            AND opened.thread_opened_at IS NOT NULL
+      ) OR EXISTS (
+          SELECT 1
+          FROM messages thread_msg
+          WHERE thread_msg.room_id=thread.id
+            AND thread_msg.tenant_id=thread.tenant_id
+            AND thread_msg.message_kind='conversation'
+            AND thread_msg.room_seq IS NOT NULL
+            AND (thread_msg.author_actor_id=membership.actor_id OR (thread_msg.mentioned_actor_ids<>'{}' AND membership.actor_id=ANY(thread_msg.mentioned_actor_ids)))
+            AND NOT EXISTS (
+              SELECT 1 FROM agent_runtime_inputs withdrawn
+              WHERE withdrawn.source_kind='inbox' AND withdrawn.source_message_id=thread_msg.id
+                AND withdrawn.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb
+                AND NOT EXISTS (SELECT 1 FROM agent_runtime_inputs remaining WHERE remaining.source_kind='inbox' AND remaining.source_message_id=withdrawn.source_message_id AND (remaining.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb) IS NOT TRUE)
+            )
       )
   );
 
@@ -1532,6 +1557,7 @@ ORDER BY display_name,computer_id;
 -- The Agent Runners a Computer should hold: every active Agent its owner placed on it.
 SELECT COALESCE(registration.agent_management_id,'')::text AS agent_management_id,
        registration.actor_id,registration.tenant_id,registration.created_by_actor_id,
+       registration.represented_human_actor_id,registration.user_artifact_owner_actor_id,
        registration.agent_type,
        COALESCE(registration.local_runtime_type,'')::text AS local_runtime_type,
        registration.runtime_model,registration.runtime_reasoning_effort,
@@ -1541,7 +1567,7 @@ SELECT COALESCE(registration.agent_management_id,'')::text AS agent_management_i
 FROM agent_registrations registration
 JOIN local_computers computer ON computer.computer_id=registration.computer_id
   AND computer.owner_tenant_id=registration.tenant_id
-  AND computer.owner_actor_id=registration.created_by_actor_id
+  AND computer.owner_actor_id=COALESCE(registration.user_artifact_owner_actor_id, registration.represented_human_actor_id, registration.created_by_actor_id)
 WHERE registration.computer_id=sqlc.arg(computer_id)::text
   AND registration.status='active'
 ORDER BY registration.agent_management_id;
@@ -1591,6 +1617,7 @@ SET display_name=sqlc.arg(display_name)::text,
     platform=COALESCE(sqlc.narg(platform)::text,platform),
     runtime_inventory=sqlc.arg(runtime_inventory)::jsonb,
     runtime_diagnostics=sqlc.arg(runtime_diagnostics)::jsonb,
+    plugin_inventory=NULL,
     workspace_grants=sqlc.arg(workspace_grants)::jsonb,
     daemon_version=COALESCE(sqlc.narg(daemon_version)::text,daemon_version),
     recommended_version=COALESCE(sqlc.narg(recommended_version)::text,recommended_version),
@@ -1604,6 +1631,8 @@ UPDATE runtime_local_computers
 SET status=sqlc.arg(status)::text,
     runtime_inventory=COALESCE(sqlc.narg(runtime_inventory)::jsonb,runtime_inventory),
     runtime_diagnostics=COALESCE(sqlc.narg(runtime_diagnostics)::jsonb,runtime_diagnostics),
+    plugin_inventory=CASE WHEN sqlc.narg(runtime_diagnostics)::jsonb IS NULL
+        THEN plugin_inventory ELSE sqlc.narg(plugin_inventory)::jsonb END,
     daemon_version=COALESCE(sqlc.narg(daemon_version)::text,daemon_version),
     recommended_version=COALESCE(sqlc.narg(recommended_version)::text,recommended_version),
     active_operations=CASE WHEN sqlc.arg(status)::text='online'
@@ -1852,9 +1881,9 @@ SELECT item.id AS task_id,
        COALESCE(
            generation.coordinator_actor_id = participant.actor_id
            OR (
-               coordinator_reg.created_by_actor_id IS NOT NULL
-               AND participant_reg.created_by_actor_id IS NOT NULL
-               AND coordinator_reg.created_by_actor_id = participant_reg.created_by_actor_id
+               COALESCE(coordinator_reg.user_artifact_owner_actor_id, coordinator_reg.represented_human_actor_id, coordinator_reg.created_by_actor_id) IS NOT NULL
+               AND COALESCE(participant_reg.user_artifact_owner_actor_id, participant_reg.represented_human_actor_id, participant_reg.created_by_actor_id) IS NOT NULL
+               AND COALESCE(coordinator_reg.user_artifact_owner_actor_id, coordinator_reg.represented_human_actor_id, coordinator_reg.created_by_actor_id) = COALESCE(participant_reg.user_artifact_owner_actor_id, participant_reg.represented_human_actor_id, participant_reg.created_by_actor_id)
            ),
            false
        )::boolean AS same_sponsor
@@ -2271,64 +2300,277 @@ WHERE room.id=sqlc.arg(room_id)::text
 -- ones whose sources or published Messages are among the given Messages.
 -- With a Run ID, only that Run in any state (including early-failed Meta Runs
 -- without a status_room_id).
-WITH latest AS (
-  SELECT run.run_id,run.status,run.created_at,run.updated_at,run.finished_at,run.attempt_count,run.terminal,run.usage,
-         context.tenant_id,context.agent_actor_id,
-         COALESCE(CASE WHEN run.status='canceled' THEN left(run.terminal->>'reason',1000) END,'')::text AS stop_reason,
-         coalesce(agent_local_run_effective_visibility_kind(run.run_id,run.visibility_kind),'')::text AS visibility_kind,
-         coalesce(agent_local_run_queue_ahead(run.run_id),-1)::integer AS queue_ahead,
-         coalesce(run.visibility_title,'')::text AS visibility_title
+WITH caller_actor AS MATERIALIZED (
+  SELECT caller.id AS actor_id,
+         caller.tenant_id
+  FROM actors caller
+  WHERE caller.account_id = sqlc.arg(account_id)::text
+    AND caller.kind = 'human'
+),
+explicit_run AS (
+  SELECT run.run_id,
+         run.status,
+         run.created_at,
+         run.updated_at,
+         run.finished_at,
+         run.attempt_count,
+         run.terminal,
+         run.usage,
+         run.visibility_kind,
+         run.visibility_title,
+         run.status_room_id,
+         context.tenant_id,
+         context.agent_actor_id,
+         context.context_kind,
+         context.room_id AS context_room_id
+  FROM agent_local_runs run
+  JOIN agent_execution_contexts context
+    ON context.context_key = run.context_key
+  WHERE sqlc.arg(run_id)::text <> ''
+    AND run.run_id = sqlc.arg(run_id)::text
+),
+room_auth AS MATERIALIZED (
+  SELECT room.id AS room_id,
+         room.tenant_id
   FROM rooms room
-  JOIN actors caller ON caller.tenant_id=room.tenant_id
-   AND caller.account_id=sqlc.arg(account_id)::text AND caller.kind='human'
+  JOIN caller_actor caller
+    ON caller.tenant_id = room.tenant_id
   JOIN active_room_members membership
-    ON membership.room_id=collaboration_membership_room_id(room.id) AND membership.actor_id=caller.id
-   AND room_actor_participating(room.id,caller.id)
-  JOIN agent_execution_contexts context ON context.tenant_id=room.tenant_id
-  JOIN agent_local_runs run ON run.context_key=context.context_key
+    ON membership.room_id = collaboration_membership_room_id(room.id)
+   AND membership.actor_id = caller.actor_id
+   AND room_actor_participating(room.id, caller.actor_id)
+  WHERE room.id = sqlc.arg(room_id)::text
+),
+target_messages AS MATERIALIZED (
+  SELECT msg.id,
+         msg.tenant_id,
+         msg.room_id,
+         msg.author_actor_id,
+         msg.local_run_id
+  FROM room_auth ra
+  CROSS JOIN LATERAL (
+    SELECT DISTINCT req.id
+    FROM unnest(sqlc.arg(message_ids)::text[]) AS req(id)
+    WHERE req.id IS NOT NULL
+  ) requested
+  JOIN messages msg
+    ON msg.id = requested.id
+   AND msg.tenant_id = ra.tenant_id
+   AND msg.room_id = ra.room_id
+  WHERE sqlc.arg(run_id)::text = ''
+),
+target_message_ids AS (
+  SELECT source.room_id,
+         source.tenant_id,
+         array_agg(source.id) AS ids
+  FROM target_messages source
+  GROUP BY source.room_id, source.tenant_id
+),
+candidate_runs AS (
+  SELECT er.run_id,
+         er.status,
+         er.created_at,
+         er.updated_at,
+         er.finished_at,
+         er.attempt_count,
+         er.terminal,
+         er.usage,
+         er.visibility_kind,
+         er.visibility_title,
+         er.tenant_id,
+         er.agent_actor_id
+  FROM room_auth ra
+  JOIN explicit_run er
+    ON er.tenant_id = ra.tenant_id
    AND (
-     run.status_room_id=room.id
-     OR (sqlc.arg(run_id)::text<>'' AND run.status_room_id IS NULL AND context.context_kind='meta' AND context.room_id=room.id)
+     er.status_room_id = ra.room_id
+     OR (er.status_room_id IS NULL AND er.context_kind = 'meta' AND er.context_room_id = ra.room_id)
    )
-  WHERE room.id=sqlc.arg(room_id)::text
-    AND (sqlc.arg(run_id)::text='' OR run.run_id=sqlc.arg(run_id)::text)
-    AND (
-      sqlc.arg(run_id)::text<>''
-      OR run.status IN ('queued','running')
-      OR EXISTS (
-        SELECT 1 FROM agent_local_run_inputs relation
-        JOIN agent_runtime_inputs input
-          ON input.context_key=relation.context_key AND input.input_id=relation.input_id
-        JOIN messages source
-          ON (source.id=input.source_message_id
-              OR (input.source_kind='inbox' AND (input.payload->'invocationMessageIds') ? source.id))
-         AND source.room_id=room.id
-         AND source.tenant_id=room.tenant_id
-        WHERE relation.run_id=run.run_id
-          AND source.id=ANY(sqlc.arg(message_ids)::text[])
-      )
-      OR EXISTS (
-        SELECT 1
-        FROM messages message
-        WHERE message.local_run_id=run.run_id
-          AND message.tenant_id=room.tenant_id
-          AND message.room_id=room.id
-          AND message.author_actor_id=context.agent_actor_id
-          AND message.id=ANY(sqlc.arg(message_ids)::text[])
-      )
-    )
-  ORDER BY (run.status IN ('queued','running')) DESC,run.created_at DESC,run.run_id DESC
+  WHERE sqlc.arg(run_id)::text <> ''
+  UNION ALL
+  SELECT run.run_id,
+         run.status,
+         run.created_at,
+         run.updated_at,
+         run.finished_at,
+         run.attempt_count,
+         run.terminal,
+         run.usage,
+         run.visibility_kind,
+         run.visibility_title,
+         context.tenant_id,
+         context.agent_actor_id
+  FROM room_auth ra
+  JOIN agent_local_runs run
+    ON run.status = 'running'
+   AND run.status_room_id = ra.room_id
+   AND run.status_room_id IS NOT NULL
+  JOIN agent_execution_contexts context
+    ON context.context_key = run.context_key
+   AND context.tenant_id = ra.tenant_id
+  WHERE sqlc.arg(run_id)::text = ''
+  UNION ALL
+  SELECT run.run_id,
+         run.status,
+         run.created_at,
+         run.updated_at,
+         run.finished_at,
+         run.attempt_count,
+         run.terminal,
+         run.usage,
+         run.visibility_kind,
+         run.visibility_title,
+         context.tenant_id,
+         context.agent_actor_id
+  FROM room_auth ra
+  JOIN agent_local_runs run
+    ON run.status = 'queued'
+   AND run.status_room_id = ra.room_id
+   AND run.status_room_id IS NOT NULL
+  JOIN agent_execution_contexts context
+    ON context.context_key = run.context_key
+   AND context.tenant_id = ra.tenant_id
+  WHERE sqlc.arg(run_id)::text = ''
+  UNION ALL
+  SELECT run.run_id,
+         run.status,
+         run.created_at,
+         run.updated_at,
+         run.finished_at,
+         run.attempt_count,
+         run.terminal,
+         run.usage,
+         run.visibility_kind,
+         run.visibility_title,
+         context.tenant_id,
+         context.agent_actor_id
+  FROM target_messages source
+  JOIN agent_runtime_inputs input
+    ON input.source_message_id = source.id
+   AND input.source_message_id IS NOT NULL
+  JOIN agent_local_run_inputs relation
+    ON relation.context_key = input.context_key
+   AND relation.input_id = input.input_id
+  JOIN agent_local_runs run
+    ON run.run_id = relation.run_id
+   AND run.status_room_id = source.room_id
+   AND run.status_room_id IS NOT NULL
+  JOIN agent_execution_contexts context
+    ON context.context_key = run.context_key
+   AND context.tenant_id = source.tenant_id
+  WHERE sqlc.arg(run_id)::text = ''
+  UNION ALL
+  SELECT run.run_id,
+         run.status,
+         run.created_at,
+         run.updated_at,
+         run.finished_at,
+         run.attempt_count,
+         run.terminal,
+         run.usage,
+         run.visibility_kind,
+         run.visibility_title,
+         context.tenant_id,
+         context.agent_actor_id
+  FROM target_message_ids tm
+  JOIN agent_runtime_inputs input
+    ON input.source_kind = 'inbox'
+   AND jsonb_typeof(input.payload -> 'invocationMessageIds') = 'array'
+   AND (input.payload -> 'invocationMessageIds') ?| tm.ids
+  JOIN agent_local_run_inputs relation
+    ON relation.context_key = input.context_key
+   AND relation.input_id = input.input_id
+  JOIN agent_local_runs run
+    ON run.run_id = relation.run_id
+   AND run.status_room_id = tm.room_id
+   AND run.status_room_id IS NOT NULL
+  JOIN agent_execution_contexts context
+    ON context.context_key = run.context_key
+   AND context.tenant_id = tm.tenant_id
+  WHERE sqlc.arg(run_id)::text = ''
+  UNION ALL
+  SELECT run.run_id,
+         run.status,
+         run.created_at,
+         run.updated_at,
+         run.finished_at,
+         run.attempt_count,
+         run.terminal,
+         run.usage,
+         run.visibility_kind,
+         run.visibility_title,
+         context.tenant_id,
+         context.agent_actor_id
+  FROM target_messages message
+  JOIN agent_local_runs run
+    ON run.run_id = message.local_run_id
+   AND run.status_room_id = message.room_id
+   AND run.status_room_id IS NOT NULL
+  JOIN agent_execution_contexts context
+    ON context.context_key = run.context_key
+   AND context.tenant_id = message.tenant_id
+   AND context.agent_actor_id = message.author_actor_id
+  WHERE sqlc.arg(run_id)::text = ''
+    AND message.local_run_id IS NOT NULL
+),
+deduped AS (
+  SELECT DISTINCT ON (cand.run_id)
+         cand.run_id,
+         cand.status,
+         cand.created_at,
+         cand.updated_at,
+         cand.finished_at,
+         cand.attempt_count,
+         cand.terminal,
+         cand.usage,
+         cand.visibility_kind,
+         cand.visibility_title,
+         cand.tenant_id,
+         cand.agent_actor_id
+  FROM candidate_runs cand
+  ORDER BY cand.run_id
+),
+latest AS (
+  SELECT deduped.run_id,
+         deduped.status,
+         deduped.created_at,
+         deduped.updated_at,
+         deduped.finished_at,
+         deduped.attempt_count,
+         deduped.terminal,
+         deduped.usage,
+         deduped.visibility_kind,
+         deduped.visibility_title,
+         deduped.tenant_id,
+         deduped.agent_actor_id,
+         COALESCE(CASE WHEN deduped.status = 'canceled' THEN left(deduped.terminal ->> 'reason', 1000) END, '')::text AS stop_reason
+  FROM deduped
+  ORDER BY (deduped.status IN ('queued', 'running')) DESC, deduped.created_at DESC, deduped.run_id DESC
   LIMIT 100
 )
-SELECT latest.run_id,latest.status,latest.created_at,latest.updated_at,latest.finished_at,latest.attempt_count,latest.terminal,latest.usage,latest.agent_actor_id,latest.stop_reason,
-       actor.kind AS agent_kind,actor.display_name AS agent_display_name,
+SELECT latest.run_id,
+       latest.status,
+       latest.created_at,
+       latest.updated_at,
+       latest.finished_at,
+       latest.attempt_count,
+       latest.terminal,
+       latest.usage,
+       latest.agent_actor_id,
+       latest.stop_reason,
+       actor.kind AS agent_kind,
+       actor.display_name AS agent_display_name,
        coalesce((SELECT max(event.event_ordinal) FROM agent_runtime_status_events event
-                 WHERE event.local_run_id=latest.run_id),0)::bigint AS event_ordinal,
+                 WHERE event.local_run_id = latest.run_id), 0)::bigint AS event_ordinal,
        agent_local_run_replied(latest.run_id)::boolean AS replied,
-       latest.visibility_kind,latest.queue_ahead,latest.visibility_title
+       coalesce(agent_local_run_effective_visibility_kind(latest.run_id, latest.visibility_kind), '')::text AS visibility_kind,
+       coalesce(agent_local_run_queue_ahead(latest.run_id), -1)::integer AS queue_ahead,
+       coalesce(latest.visibility_title, '')::text AS visibility_title
 FROM latest
-JOIN actors actor ON actor.id=latest.agent_actor_id AND actor.tenant_id=latest.tenant_id
-ORDER BY latest.created_at,latest.run_id;
+JOIN actors actor
+  ON actor.id = latest.agent_actor_id
+ AND actor.tenant_id = latest.tenant_id
+ORDER BY latest.created_at, latest.run_id;
 
 -- name: GetAgentRunStatusForMessage :one
 SELECT run.run_id,run.context_key,context.tenant_id,context.agent_actor_id,context.task_id,
@@ -2359,6 +2601,12 @@ WHERE computer_id=sqlc.arg(computer_id)::text;
 SELECT snapshot,host
 FROM local_computer_model_snapshots
 WHERE computer_id=sqlc.arg(computer_id)::text;
+
+-- name: ListLocalComputerModelSnapshotsByComputerIDs :many
+SELECT computer_id,snapshot
+FROM local_computer_model_snapshots
+WHERE computer_id = ANY(sqlc.arg(computer_ids)::text[])
+ORDER BY computer_id;
 
 -- name: UpsertLocalComputerKitUpdateSnapshot :exec
 INSERT INTO local_computer_kit_update_snapshots(computer_id,snapshot,observed_at,updated_at)
@@ -2414,6 +2662,12 @@ SELECT snapshot
 FROM local_computer_tts_snapshots
 WHERE computer_id=sqlc.arg(computer_id)::text;
 
+-- name: ListLocalComputerTtsSnapshotsByComputerIDs :many
+SELECT computer_id,snapshot
+FROM local_computer_tts_snapshots
+WHERE computer_id = ANY(sqlc.arg(computer_ids)::text[])
+ORDER BY computer_id;
+
 -- name: ListLocalModelUsersOnComputer :many
 -- Active Agents on runtime pi placed on a Computer, limited to those the
 -- viewer sees in the Tenant Agent directory (ListTenantAgentsForAccount).
@@ -2428,7 +2682,7 @@ WHERE registration.tenant_id=sqlc.arg(tenant_id)::text
   AND registration.local_runtime_type='pi'
   AND (
     registration.visibility_scope='workspace' OR
-    registration.created_by_actor_id=sqlc.arg(viewer_actor_id)::text OR
+    COALESCE(registration.user_artifact_owner_actor_id, registration.represented_human_actor_id, registration.created_by_actor_id)=sqlc.arg(viewer_actor_id)::text OR
     EXISTS (
       SELECT 1
       FROM active_room_members viewer_membership
@@ -2455,7 +2709,7 @@ SELECT agent_actor.id AS agent_actor_id,
        context.session_updated_at,
        context.compaction_state,
        context.updated_at AS context_updated_at,
-       (coalesce(registration.created_by_actor_id = caller.id, false)
+       (coalesce(COALESCE(registration.user_artifact_owner_actor_id, registration.represented_human_actor_id, registration.created_by_actor_id) = caller.id, false)
          AND registration.agent_management_id IS NOT NULL
          AND room.archived_at IS NULL AND parent.archived_at IS NULL)::boolean AS can_manage_compaction
 FROM rooms room
@@ -2537,20 +2791,23 @@ LEFT JOIN room_reminders rr
   ON rr.id = m.fired_routine_id
  AND rr.tenant_id = m.tenant_id
 LEFT JOIN LATERAL (
-  SELECT rrun.results_to_mode
-  FROM routine_runs rrun
-  WHERE rrun.tenant_id = m.tenant_id
-    AND (
-      rrun.message_id = m.id
-      OR EXISTS (
-        SELECT 1
-        FROM routine_run_messages rrm
-        WHERE rrm.routine_run_id = rrun.id
-          AND rrm.tenant_id = rrun.tenant_id
-          AND rrm.message_id = m.id
-      )
-    )
-  ORDER BY rrun.started_at DESC, rrun.id DESC
+  SELECT cand.results_to_mode
+  FROM (
+    SELECT rrun.results_to_mode, rrun.started_at, rrun.id
+    FROM routine_runs rrun
+    WHERE rrun.tenant_id = m.tenant_id
+      AND rrun.message_id = m.id
+      AND rrun.message_id IS NOT NULL
+    UNION ALL
+    SELECT rrun.results_to_mode, rrun.started_at, rrun.id
+    FROM routine_run_messages rrm
+    JOIN routine_runs rrun
+      ON rrun.id = rrm.routine_run_id
+     AND rrun.tenant_id = rrm.tenant_id
+    WHERE rrm.tenant_id = m.tenant_id
+      AND rrm.message_id = m.id
+  ) cand
+  ORDER BY cand.started_at DESC, cand.id DESC
   LIMIT 1
 ) run_snap ON true
 WHERE m.tenant_id = sqlc.arg(tenant_id)::text
@@ -2856,8 +3113,7 @@ WHERE context.tenant_id = sqlc.arg(tenant_id)::text
   )
   AND (
       registration.visibility_scope = 'workspace'
-      OR registration.created_by_actor_id = caller.id
-      OR (registration.agent_type = 'anotherme' AND registration.represented_human_actor_id = caller.id)
+      OR COALESCE(registration.user_artifact_owner_actor_id, registration.represented_human_actor_id, registration.created_by_actor_id) = caller.id
       OR (
           coalesce(NULLIF(run.status_room_id, ''), NULLIF(context.room_id, ''), '') <> ''
           AND EXISTS (
@@ -2921,8 +3177,7 @@ WHERE bucket.tenant_id = sqlc.arg(tenant_id)::text
           AND sqlc.arg(room_id)::text = ''
       )
       OR registration.visibility_scope = 'workspace'
-      OR registration.created_by_actor_id = caller.id
-      OR (registration.agent_type = 'anotherme' AND registration.represented_human_actor_id = caller.id)
+      OR COALESCE(registration.user_artifact_owner_actor_id, registration.represented_human_actor_id, registration.created_by_actor_id) = caller.id
       OR (
           bucket.room_id <> ''
           AND EXISTS (
@@ -2934,6 +3189,240 @@ WHERE bucket.tenant_id = sqlc.arg(tenant_id)::text
       )
   )
 ORDER BY bucket.bucket_day ASC, bucket.agent_actor_id, bucket.provider, bucket.model;
+
+-- name: ListTenantUsageDailyBucketsFromRunsForAccount :many
+-- SQL-aggregated daily rollup directly from agent_local_runs over a bounded
+-- [since, until) UTC window with no 5000-row cap, used to backfill pre-bucket
+-- 53-week heatmap days (before the earliest agent_usage_buckets day) and to
+-- avoid truncating >5000-run histories on unbucketed tenants.
+WITH scoped_runs AS (
+    SELECT run.run_id,
+           ((run.created_at AT TIME ZONE 'UTC')::date) AS bucket_day,
+           context.agent_actor_id,
+           coalesce(agent_actor.display_name, '')::text AS agent_display_name,
+           coalesce(NULLIF(run.status_room_id, ''), NULLIF(context.room_id, ''), '')::text AS room_id,
+           CASE context.context_kind
+               WHEN 'meta' THEN 'chat'
+               WHEN 'alter_ego' THEN 'task'
+               WHEN 'document' THEN 'document'
+               ELSE 'run'
+           END::text AS workload_kind,
+           coalesce(NULLIF(btrim(registration.local_runtime_type), ''), 'unknown')::text AS runtime_type,
+           coalesce(NULLIF(btrim(registration.runtime_model), ''), 'unknown')::text AS runtime_model,
+           run.status,
+           run.usage
+    FROM agent_local_runs run
+    JOIN agent_execution_contexts context
+      ON context.context_key = run.context_key
+    JOIN actors caller
+      ON caller.tenant_id = context.tenant_id
+     AND caller.account_id = sqlc.arg(account_id)::text
+     AND caller.kind = 'human'
+    JOIN actors agent_actor
+      ON agent_actor.id = context.agent_actor_id
+     AND agent_actor.tenant_id = context.tenant_id
+    LEFT JOIN agent_registrations registration
+      ON registration.actor_id = context.agent_actor_id
+     AND registration.tenant_id = context.tenant_id
+     AND registration.status = 'active'
+    WHERE context.tenant_id = sqlc.arg(tenant_id)::text
+      AND run.created_at >= sqlc.arg(since)::timestamptz
+      AND run.created_at < sqlc.arg(until)::timestamptz
+      AND (sqlc.arg(agent_actor_id)::text = '' OR context.agent_actor_id = sqlc.arg(agent_actor_id)::text)
+      AND (
+          sqlc.arg(room_id)::text = ''
+          OR coalesce(NULLIF(run.status_room_id, ''), NULLIF(context.room_id, ''), '') = sqlc.arg(room_id)::text
+      )
+      AND (
+          registration.visibility_scope = 'workspace'
+          OR COALESCE(registration.user_artifact_owner_actor_id, registration.represented_human_actor_id, registration.created_by_actor_id) = caller.id
+          OR (
+              coalesce(NULLIF(run.status_room_id, ''), NULLIF(context.room_id, ''), '') <> ''
+              AND EXISTS (
+                  SELECT 1
+                  FROM active_room_members caller_member
+                  WHERE caller_member.room_id = collaboration_membership_room_id(
+                      coalesce(NULLIF(run.status_room_id, ''), NULLIF(context.room_id, ''))
+                  )
+                    AND caller_member.actor_id = caller.id
+              )
+          )
+      )
+),
+expanded_usage AS (
+    SELECT r.run_id,
+           r.bucket_day,
+           r.agent_actor_id,
+           r.agent_display_name,
+           r.room_id,
+           r.workload_kind,
+           r.status,
+           left(coalesce(NULLIF(btrim(entry->>'provider'), ''), r.runtime_type, 'unknown'), 64)::text AS provider,
+           left(coalesce(NULLIF(btrim(entry->>'model'), ''), r.runtime_model, 'unknown'), 128)::text AS model,
+           r.runtime_type,
+           r.runtime_model,
+           greatest(0, coalesce((CASE WHEN (entry->>'input') ~ '^[0-9]+$' THEN (entry->>'input')::bigint END), 0))::bigint AS input_tokens,
+           greatest(0, coalesce((CASE WHEN (entry->>'cache_read') ~ '^[0-9]+$' THEN (entry->>'cache_read')::bigint END), 0))::bigint AS cache_read_tokens,
+           greatest(0, coalesce((CASE WHEN (entry->>'cache_write') ~ '^[0-9]+$' THEN (entry->>'cache_write')::bigint END), 0))::bigint AS cache_write_tokens,
+           greatest(0, coalesce((CASE WHEN (entry->>'output') ~ '^[0-9]+$' THEN (entry->>'output')::bigint END), 0))::bigint AS output_tokens,
+           greatest(0, coalesce((CASE WHEN (entry->>'reasoning') ~ '^[0-9]+$' THEN (entry->>'reasoning')::bigint END), 0))::bigint AS reasoning_tokens,
+           greatest(0, coalesce((CASE WHEN (entry->>'compaction_count') ~ '^[0-9]+$' THEN (entry->>'compaction_count')::bigint END), 0))::bigint AS compaction_count,
+           row_number() OVER (PARTITION BY r.run_id ORDER BY op.key, ord) AS entry_rank
+    FROM scoped_runs r
+    CROSS JOIN LATERAL jsonb_each(r.usage) AS op(key, value)
+    CROSS JOIN LATERAL jsonb_array_elements(op.value) WITH ORDINALITY AS elem(entry, ord)
+    WHERE r.usage IS NOT NULL
+      AND jsonb_typeof(r.usage) = 'object'
+      AND jsonb_typeof(op.value) = 'array'
+      AND jsonb_typeof(entry) = 'object'
+),
+runs_without_usage AS (
+    SELECT r.run_id,
+           r.bucket_day,
+           r.agent_actor_id,
+           r.agent_display_name,
+           r.room_id,
+           r.workload_kind,
+           r.status,
+           left(CASE r.runtime_type
+               WHEN 'codex' THEN 'openai'
+               WHEN 'claude' THEN 'anthropic'
+               ELSE r.runtime_type
+           END, 64)::text AS provider,
+           left(r.runtime_model, 128)::text AS model,
+           r.runtime_type,
+           r.runtime_model,
+           0::bigint AS input_tokens,
+           0::bigint AS cache_read_tokens,
+           0::bigint AS cache_write_tokens,
+           0::bigint AS output_tokens,
+           0::bigint AS reasoning_tokens,
+           0::bigint AS compaction_count,
+           1::bigint AS entry_rank
+    FROM scoped_runs r
+    WHERE r.status IN ('succeeded', 'failed', 'canceled')
+      AND NOT EXISTS (SELECT 1 FROM expanded_usage eu WHERE eu.run_id = r.run_id)
+),
+combined AS (
+    SELECT * FROM expanded_usage
+    UNION ALL
+    SELECT * FROM runs_without_usage
+),
+classified_flags AS (
+    SELECT *,
+           (
+               btrim(lower(model)) IN ('pi-default', 'localmodels/localmodels-agent')
+               OR btrim(lower(model)) LIKE 'localmodels-lib-%'
+               OR btrim(lower(model)) LIKE 'localmodels-library/%'
+               OR btrim(lower(model)) LIKE 'local-llama/%'
+               OR btrim(lower(model)) LIKE 'omlx/%'
+               OR btrim(lower(model)) LIKE 'omlx-%'
+               OR btrim(lower(model)) LIKE 'o-mlx/%'
+               OR btrim(lower(model)) LIKE 'o-mlx-%'
+               OR btrim(lower(model)) LIKE 'mlx/%'
+               OR btrim(lower(model)) LIKE 'mlx-%'
+               OR btrim(lower(model)) LIKE 'extgw-magpie/omlx/%'
+               OR btrim(lower(model)) LIKE 'extgw-magpie/o-mlx/%'
+               OR btrim(lower(model)) LIKE 'extgw-magpie/omlx-server/%'
+               OR btrim(lower(model)) LIKE 'extgw-magpie/omlx-serve/%'
+               OR btrim(lower(model)) LIKE 'extgw-magpie/mlx/%'
+               OR btrim(lower(model)) LIKE 'extgw-magpie/mlx-lm/%'
+               OR btrim(lower(model)) LIKE 'extgw-magpie/mlx-serve/%'
+               OR btrim(lower(model)) LIKE 'extgw-magpie/ollama/%'
+               OR btrim(lower(model)) LIKE 'extgw-magpie/lmstudio/%'
+               OR btrim(lower(model)) LIKE 'extgw-magpie/lm-studio/%'
+               OR btrim(lower(model)) LIKE 'extgw-magpie/local-llama/%'
+               OR btrim(lower(model)) LIKE 'extgw-magpie/llama.cpp/%'
+               OR btrim(lower(model)) LIKE 'extgw-magpie/llamacpp/%'
+               OR (
+                   (
+                       btrim(lower(provider)) = 'pi'
+                       OR (btrim(lower(runtime_type)) = 'pi' AND btrim(lower(provider)) = 'unknown')
+                   )
+                   AND (
+                       btrim(lower(runtime_model)) IN ('pi-default', 'localmodels/localmodels-agent')
+                       OR btrim(lower(runtime_model)) LIKE 'localmodels-lib-%'
+                       OR btrim(lower(runtime_model)) LIKE 'localmodels-library/%'
+                       OR btrim(lower(runtime_model)) LIKE 'local-llama/%'
+                       OR btrim(lower(runtime_model)) LIKE 'omlx/%'
+                       OR btrim(lower(runtime_model)) LIKE 'omlx-%'
+                       OR btrim(lower(runtime_model)) LIKE 'o-mlx/%'
+                       OR btrim(lower(runtime_model)) LIKE 'o-mlx-%'
+                       OR btrim(lower(runtime_model)) LIKE 'mlx/%'
+                       OR btrim(lower(runtime_model)) LIKE 'mlx-%'
+                       OR btrim(lower(runtime_model)) LIKE 'extgw-magpie/omlx/%'
+                       OR btrim(lower(runtime_model)) LIKE 'extgw-magpie/o-mlx/%'
+                       OR btrim(lower(runtime_model)) LIKE 'extgw-magpie/omlx-server/%'
+                       OR btrim(lower(runtime_model)) LIKE 'extgw-magpie/omlx-serve/%'
+                       OR btrim(lower(runtime_model)) LIKE 'extgw-magpie/mlx/%'
+                       OR btrim(lower(runtime_model)) LIKE 'extgw-magpie/mlx-lm/%'
+                       OR btrim(lower(runtime_model)) LIKE 'extgw-magpie/mlx-serve/%'
+                       OR btrim(lower(runtime_model)) LIKE 'extgw-magpie/ollama/%'
+                       OR btrim(lower(runtime_model)) LIKE 'extgw-magpie/lmstudio/%'
+                       OR btrim(lower(runtime_model)) LIKE 'extgw-magpie/lm-studio/%'
+                       OR btrim(lower(runtime_model)) LIKE 'extgw-magpie/local-llama/%'
+                       OR btrim(lower(runtime_model)) LIKE 'extgw-magpie/llama.cpp/%'
+                       OR btrim(lower(runtime_model)) LIKE 'extgw-magpie/llamacpp/%'
+                   )
+               )
+           ) AS is_local
+    FROM combined
+),
+classified AS (
+    SELECT bucket_day,
+           agent_actor_id,
+           agent_display_name,
+           room_id,
+           workload_kind,
+           provider,
+           model,
+           runtime_type,
+           runtime_model,
+           input_tokens,
+           cache_read_tokens,
+           cache_write_tokens,
+           output_tokens,
+           reasoning_tokens,
+           CASE
+               WHEN is_local THEN (input_tokens + cache_read_tokens + cache_write_tokens + output_tokens)
+               ELSE 0::bigint
+           END AS local_tokens,
+           CASE
+               WHEN is_local THEN 0::bigint
+               ELSE (input_tokens + cache_read_tokens + cache_write_tokens + output_tokens)
+           END AS cloud_tokens,
+           CASE WHEN entry_rank = 1 AND status IN ('succeeded', 'failed', 'canceled') THEN 1::bigint ELSE 0::bigint END AS run_count,
+           CASE WHEN entry_rank = 1 AND status = 'succeeded' THEN 1::bigint ELSE 0::bigint END AS succeeded_count,
+           CASE WHEN entry_rank = 1 AND status = 'failed' THEN 1::bigint ELSE 0::bigint END AS failed_count,
+           CASE WHEN entry_rank = 1 AND status = 'canceled' THEN 1::bigint ELSE 0::bigint END AS canceled_count,
+           compaction_count
+    FROM classified_flags
+)
+SELECT bucket_day::date AS bucket_day,
+       agent_actor_id,
+       agent_display_name,
+       room_id,
+       workload_kind,
+       provider,
+       model,
+       runtime_type,
+       runtime_model,
+       coalesce(sum(input_tokens), 0)::bigint AS input_tokens,
+       coalesce(sum(cache_read_tokens), 0)::bigint AS cache_read_tokens,
+       coalesce(sum(cache_write_tokens), 0)::bigint AS cache_write_tokens,
+       coalesce(sum(output_tokens), 0)::bigint AS output_tokens,
+       coalesce(sum(reasoning_tokens), 0)::bigint AS reasoning_tokens,
+       coalesce(sum(local_tokens), 0)::bigint AS local_tokens,
+       coalesce(sum(cloud_tokens), 0)::bigint AS cloud_tokens,
+       coalesce(sum(run_count), 0)::bigint AS run_count,
+       coalesce(sum(succeeded_count), 0)::bigint AS succeeded_count,
+       coalesce(sum(failed_count), 0)::bigint AS failed_count,
+       coalesce(sum(canceled_count), 0)::bigint AS canceled_count,
+       coalesce(sum(compaction_count), 0)::bigint AS compaction_count,
+       0::bigint AS estimated_cost_microusd
+FROM classified
+GROUP BY bucket_day, agent_actor_id, agent_display_name, room_id, workload_kind, provider, model, runtime_type, runtime_model
+ORDER BY bucket_day ASC, agent_actor_id, provider, model;
 
 -- name: ListTenantUsageRecentRunsForAccount :many
 -- Latest 10 visible Agent Local Runs within the requested window for recent-run
@@ -2974,8 +3463,7 @@ WHERE context.tenant_id = sqlc.arg(tenant_id)::text
   )
   AND (
       registration.visibility_scope = 'workspace'
-      OR registration.created_by_actor_id = caller.id
-      OR (registration.agent_type = 'anotherme' AND registration.represented_human_actor_id = caller.id)
+      OR COALESCE(registration.user_artifact_owner_actor_id, registration.represented_human_actor_id, registration.created_by_actor_id) = caller.id
       OR (
           coalesce(NULLIF(run.status_room_id, ''), NULLIF(context.room_id, ''), '') <> ''
           AND EXISTS (
@@ -3016,8 +3504,7 @@ WHERE context.tenant_id = sqlc.arg(tenant_id)::text
   )
   AND (
       registration.visibility_scope = 'workspace'
-      OR registration.created_by_actor_id = caller.id
-      OR (registration.agent_type = 'anotherme' AND registration.represented_human_actor_id = caller.id)
+      OR COALESCE(registration.user_artifact_owner_actor_id, registration.represented_human_actor_id, registration.created_by_actor_id) = caller.id
       OR (
           coalesce(NULLIF(run.status_room_id, ''), NULLIF(context.room_id, ''), '') <> ''
           AND EXISTS (
@@ -3068,8 +3555,7 @@ WHERE context.tenant_id = sqlc.arg(tenant_id)::text
   )
   AND (
       registration.visibility_scope = 'workspace'
-      OR registration.created_by_actor_id = caller.id
-      OR (registration.agent_type = 'anotherme' AND registration.represented_human_actor_id = caller.id)
+      OR COALESCE(registration.user_artifact_owner_actor_id, registration.represented_human_actor_id, registration.created_by_actor_id) = caller.id
       OR (
           coalesce(NULLIF(run.status_room_id, ''), NULLIF(context.room_id, ''), '') <> ''
           AND EXISTS (

@@ -16,6 +16,7 @@ import {
   SegmentedTabs,
   type SegmentedTab,
 } from "@/components/ui/segmented-tabs";
+import { createTeamHubIdempotencyKey } from "@/features/teamhub/teamhub-client";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type {
   TeamHubAgentSkillBinding,
@@ -46,6 +47,11 @@ import {
   skillManifestContentQueryOptions,
   uploadAgentSkillPackage,
 } from "./skills-queries";
+import {
+  isPlainObject,
+  nonEmptyString,
+  safeSkillError,
+} from "./skills-settings-resilience";
 import { skillsMessages as m } from "./skills.messages";
 
 const SkillRehearsal = lazy(() => import("./rehearsal/skill-rehearsal"));
@@ -76,9 +82,14 @@ interface SkillContentViewerProps {
  * is provided (and the Skill is not a built-in platform default), users can edit
  * `SKILL.md` inline and publish a new immutable SemVer version.
  */
+interface SkillBanner {
+  readonly kind: "applied" | "published" | "restored";
+  readonly version: string;
+}
+
 export function SkillContentViewer(props: SkillContentViewerProps) {
   return (
-    <ScopedSkillContentViewer
+    <SkillScopedBannerHost
       key={JSON.stringify([
         props.tenantId,
         props.editableAgentId,
@@ -89,8 +100,62 @@ export function SkillContentViewer(props: SkillContentViewerProps) {
   );
 }
 
+function SkillScopedBannerHost(props: SkillContentViewerProps) {
+  const [banner, setBanner] = useState<SkillBanner | null>(null);
+  return (
+    <ScopedSkillContentViewer
+      key={props.manifestVersion}
+      banner={banner}
+      setBanner={setBanner}
+      {...props}
+    />
+  );
+}
+
+interface PublishRequest {
+  readonly assets?: Files;
+  readonly attemptId: number;
+  readonly draftGen: number;
+  readonly idempotencyKey: string;
+  readonly nextMarkdown: string;
+}
+
+interface PublishKeyState {
+  readonly assets?: Files;
+  readonly key: string;
+  readonly target: string;
+}
+
+function cloneAssetFiles(assets: Files | undefined): Files | undefined {
+  if (!assets) return undefined;
+  const copy = new Map<string, Uint8Array<ArrayBuffer>>();
+  for (const [path, bytes] of assets) {
+    const cloned = new Uint8Array(bytes.byteLength);
+    cloned.set(bytes);
+    copy.set(path, cloned);
+  }
+  return copy;
+}
+
+function sameAssetFiles(
+  left: Files | undefined,
+  right: Files | undefined,
+): boolean {
+  if (left === right) return true;
+  if (!left || !right || left.size !== right.size) return false;
+  for (const [path, leftBytes] of left) {
+    const rightBytes = right.get(path);
+    if (!rightBytes || leftBytes.length !== rightBytes.length) return false;
+    for (let i = 0; i < leftBytes.length; i += 1) {
+      if (leftBytes[i] !== rightBytes[i]) return false;
+    }
+  }
+  return true;
+}
+
 function ScopedSkillContentViewer({
   allowStandalonePublish = false,
+  banner,
   editDisabledReason,
   editRequestNonce,
   editTargetAgentName,
@@ -103,24 +168,44 @@ function ScopedSkillContentViewer({
   onManifestPublished,
   onPublished,
   onRequestEditTarget,
+  setBanner,
   skillId,
   tenantId,
-}: SkillContentViewerProps) {
+}: SkillContentViewerProps & {
+  readonly banner: SkillBanner | null;
+  readonly setBanner: (next: SkillBanner | null) => void;
+}) {
   const t = useT();
   const { client } = useTeamHubRuntime();
   const queryClient = useQueryClient();
   const [viewMode, setViewMode] = useState<ContentViewMode>("preview");
   const [rehearsing, setRehearsing] = useState(initialRehearsing);
-  const [appliedVersion, setAppliedVersion] = useState("");
   const [managing, setManaging] = useState(false);
-  const [restored, setRestored] = useState("");
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState("");
   const [copied, setCopied] = useState(false);
   const [editError, setEditError] = useState<string | null>(null);
-  const [publishedVersion, setPublishedVersion] = useState<string | null>(null);
   const initialEditAppliedRef = useRef(false);
   const lastEditRequestNonceRef = useRef(editRequestNonce ?? 0);
+  const mountedRef = useRef(false);
+  const attemptSeqRef = useRef(0);
+  const draftGenRef = useRef(0);
+  const activeAttemptRef = useRef<number | null>(null);
+  const publishKeyRef = useRef<PublishKeyState | null>(null);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    // Invalidate in-flight publish attempts across skill/version switches or unmount.
+    attemptSeqRef.current += 1;
+    activeAttemptRef.current = null;
+    publishKeyRef.current = null;
+    return () => {
+      mountedRef.current = false;
+      attemptSeqRef.current += 1;
+      activeAttemptRef.current = null;
+      publishKeyRef.current = null;
+    };
+  }, [tenantId, editableAgentId, skillId, manifestVersion]);
 
   const contentQuery = useQuery(
     skillManifestContentQueryOptions(
@@ -162,19 +247,23 @@ function ScopedSkillContentViewer({
       lastEditRequestNonceRef.current = editRequestNonce;
       setDraft(loadedSkillMd);
       setEditError(null);
-      setPublishedVersion(null);
+      setBanner(null);
       setEditing(true);
     }
-  }, [contentQuery.data, editRequestNonce, loadedCanEdit, loadedSkillMd]);
+  }, [
+    contentQuery.data,
+    editRequestNonce,
+    loadedCanEdit,
+    loadedSkillMd,
+    setBanner,
+  ]);
 
   const publishMutation = useMutation({
     mutationFn: async ({
-      nextMarkdown,
       assets,
-    }: {
-      nextMarkdown: string;
-      assets?: Files;
-    }) => {
+      idempotencyKey,
+      nextMarkdown,
+    }: PublishRequest) => {
       if (!editableAgentId && !allowStandalonePublish) {
         throw new Error(t(m.readOnlyAgentHint));
       }
@@ -217,39 +306,118 @@ function ScopedSkillContentViewer({
           tenantId,
           editableAgentId,
           file,
+          idempotencyKey,
         );
+        const version =
+          isPlainObject(binding) && isPlainObject(binding.skill)
+            ? nonEmptyString(binding.skill.manifest_version)
+            : undefined;
+        if (!version) {
+          throw new Error(t(m.bindingActionFailed));
+        }
         await invalidateSkillQueries(queryClient, tenantId);
         return {
           binding,
           manifest: undefined as TeamHubSkillManifest | undefined,
-          version: binding.skill.manifest_version,
+          version,
         };
       }
       const manifest = await publishSkillManifest(client, tenantId, file, {
+        idempotencyKey,
         skillId,
       });
+      const version = isPlainObject(manifest)
+        ? nonEmptyString(manifest.manifest_version)
+        : undefined;
+      if (!version) {
+        throw new Error(t(m.bindingActionFailed));
+      }
       await invalidateSkillQueries(queryClient, tenantId);
       return {
         binding: undefined as TeamHubAgentSkillBinding | undefined,
         manifest,
-        version: manifest.manifest_version,
+        version,
       };
     },
-    onSuccess: ({ binding, manifest, version }) => {
+    onSuccess: ({ binding, manifest, version }, variables) => {
+      if (publishKeyRef.current?.key === variables.idempotencyKey) {
+        publishKeyRef.current = null;
+      }
+      if (
+        !mountedRef.current ||
+        attemptSeqRef.current !== variables.attemptId ||
+        draftGenRef.current !== variables.draftGen
+      ) {
+        return;
+      }
       setEditing(false);
       setEditError(null);
       setManaging(false);
-      setRestored("");
-      setPublishedVersion(version);
+      setBanner({ kind: "published", version });
       if (binding) onPublished?.(binding);
       if (manifest) onManifestPublished?.(manifest);
     },
-    onError: (error) => {
-      setEditError(
-        error instanceof Error ? error.message : t(m.bindingActionFailed),
-      );
+    onError: (error, variables) => {
+      if (
+        !mountedRef.current ||
+        attemptSeqRef.current !== variables.attemptId ||
+        draftGenRef.current !== variables.draftGen
+      ) {
+        return;
+      }
+      setEditError(safeSkillError(error, t(m.bindingActionFailed)));
+    },
+    onSettled: (_data, _error, variables) => {
+      if (activeAttemptRef.current === variables.attemptId) {
+        activeAttemptRef.current = null;
+      }
     },
   });
+
+  function handlePublish(input: {
+    readonly assets?: Files;
+    readonly nextMarkdown: string;
+  }) {
+    if (activeAttemptRef.current !== null || publishMutation.isPending) {
+      return;
+    }
+    setEditError(null);
+    const clonedAssets = cloneAssetFiles(input.assets);
+    const target = JSON.stringify([
+      tenantId,
+      editableAgentId ?? "",
+      skillId,
+      manifestVersion,
+      input.nextMarkdown,
+    ]);
+    const idempotencyKey =
+      publishKeyRef.current?.target === target &&
+      sameAssetFiles(publishKeyRef.current.assets, clonedAssets)
+        ? publishKeyRef.current.key
+        : createTeamHubIdempotencyKey();
+    publishKeyRef.current = {
+      assets: cloneAssetFiles(clonedAssets),
+      key: idempotencyKey,
+      target,
+    };
+    const attemptId = ++attemptSeqRef.current;
+    const draftGen = draftGenRef.current;
+    activeAttemptRef.current = attemptId;
+    try {
+      publishMutation.mutate({
+        assets: clonedAssets,
+        attemptId,
+        draftGen,
+        idempotencyKey,
+        nextMarkdown: input.nextMarkdown,
+      });
+    } catch (error) {
+      if (activeAttemptRef.current === attemptId) {
+        activeAttemptRef.current = null;
+      }
+      throw error;
+    }
+  }
 
   async function handleCopy() {
     const text = contentQuery.data?.skill_md;
@@ -271,7 +439,7 @@ function ScopedSkillContentViewer({
     );
   }
 
-  if (contentQuery.isError || !contentQuery.data) {
+  if (contentQuery.isError || !isPlainObject(contentQuery.data)) {
     return (
       <div className="flex items-center justify-between gap-2 rounded-lg border border-app-danger-border bg-app-status-danger-surface px-3 py-2 text-xs text-app-danger">
         <span>{t(m.loadContentFailed)}</span>
@@ -288,6 +456,8 @@ function ScopedSkillContentViewer({
   }
 
   const content = contentQuery.data;
+  const shownManifestVersion =
+    nonEmptyString(content.manifest_version) ?? manifestVersion;
   const skillMd = typeof content.skill_md === "string" ? content.skill_md : "";
   const files = Array.isArray(content.files)
     ? content.files.filter((file): file is NonNullable<typeof file> =>
@@ -336,8 +506,10 @@ function ScopedSkillContentViewer({
             setRehearsing(false);
             setEditing(false);
             setDraft("");
-            setPublishedVersion(null);
-            setAppliedVersion(binding.skill.manifest_version);
+            setBanner({
+              kind: "applied",
+              version: binding.skill.manifest_version,
+            });
             onPublished?.(binding);
           }}
         />
@@ -374,7 +546,7 @@ function ScopedSkillContentViewer({
             <Icon className="text-app-muted" icon={FileCodeIcon} size={14} />
             <span>SKILL.md</span>
             <span className="font-mono text-[11px] font-normal tabular-nums text-app-muted">
-              v{content.manifest_version}
+              v{shownManifestVersion}
             </span>
           </div>
           {!editing ? (
@@ -414,9 +586,10 @@ function ScopedSkillContentViewer({
               {canEdit ? (
                 <Button
                   onClick={() => {
+                    draftGenRef.current += 1;
                     setDraft(skillMd);
                     setEditError(null);
-                    setPublishedVersion(null);
+                    setBanner(null);
                     setEditing(true);
                   }}
                   size="compact"
@@ -454,6 +627,8 @@ function ScopedSkillContentViewer({
               <Button
                 disabled={publishMutation.isPending}
                 onClick={() => {
+                  publishKeyRef.current = null;
+                  draftGenRef.current += 1;
                   setEditing(false);
                   setEditError(null);
                   onCancelEdit?.();
@@ -466,10 +641,7 @@ function ScopedSkillContentViewer({
               </Button>
               <Button
                 disabled={publishMutation.isPending}
-                onClick={() => {
-                  setEditError(null);
-                  publishMutation.mutate({ nextMarkdown: draft });
-                }}
+                onClick={() => handlePublish({ nextMarkdown: draft })}
                 size="compact"
                 tone="primary"
                 type="button"
@@ -483,14 +655,16 @@ function ScopedSkillContentViewer({
         </div>
       </div>
 
-      {appliedVersion && appliedVersion === manifestVersion && target ? (
+      {banner?.kind === "applied" &&
+      banner.version === manifestVersion &&
+      target ? (
         <p role="status" className="text-xs text-app-ink">
-          {t(r.applied, { version: appliedVersion, agent: target.agentName })}
+          {t(r.applied, { version: banner.version, agent: target.agentName })}
         </p>
       ) : null}
-      {publishedVersion ? (
+      {banner?.kind === "published" ? (
         <p className="text-xs text-app-ink" role="status">
-          {t(m.saveSucceeded, { version: publishedVersion })}
+          {t(m.saveSucceeded, { version: banner.version })}
         </p>
       ) : null}
 
@@ -543,8 +717,12 @@ function ScopedSkillContentViewer({
           </p>
           <textarea
             aria-label="SKILL.md"
-            className="min-h-72 w-full resize-y rounded-lg border border-app-border bg-background p-3 font-mono text-xs leading-5 text-app-ink outline-none placeholder:text-app-placeholder focus-visible:ring-2 focus-visible:ring-ring"
-            onChange={(event) => setDraft(event.target.value)}
+            className="min-h-72 w-full resize-y rounded-lg border border-app-border bg-background p-3 font-mono text-xs leading-5 text-app-ink outline-none placeholder:text-app-placeholder focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60"
+            disabled={publishMutation.isPending}
+            onChange={(event) => {
+              draftGenRef.current += 1;
+              setDraft(event.target.value);
+            }}
             rows={16}
             value={draft}
           />
@@ -565,9 +743,9 @@ function ScopedSkillContentViewer({
         </pre>
       )}
 
-      {restored === manifestVersion && (
+      {banner?.kind === "restored" && banner.version === manifestVersion && (
         <p role="status" className="text-xs text-app-ink">
-          {t(assetMessages.restored, { version: restored })}
+          {t(assetMessages.restored, { version: banner.version })}
         </p>
       )}
       {!editing &&
@@ -582,20 +760,28 @@ function ScopedSkillContentViewer({
             pending={publishMutation.isPending}
             managing={managing}
             setManaging={(value) => {
+              if (!value) {
+                publishKeyRef.current = null;
+                draftGenRef.current += 1;
+              }
               setManaging(value);
               setEditError(null);
-              setPublishedVersion(null);
-              setRestored("");
+              setBanner(null);
             }}
-            save={(assets) =>
-              publishMutation.mutate({ nextMarkdown: skillMd, assets })
-            }
+            save={(assets) => handlePublish({ assets, nextMarkdown: skillMd })}
             error={editError}
             restored={(manifest, binding) => {
-              setPublishedVersion(null);
-              setRestored(manifest.manifest_version);
+              const version = isPlainObject(manifest)
+                ? nonEmptyString(manifest.manifest_version)
+                : undefined;
+              if (version) {
+                setBanner({
+                  kind: "restored",
+                  version,
+                });
+              }
               if (binding) onPublished?.(binding);
-              else onManifestPublished?.(manifest);
+              else if (isPlainObject(manifest)) onManifestPublished?.(manifest);
             }}
           />
         )}

@@ -241,5 +241,14 @@ describe("Schema 3 update manifest & compatibility gates", () => {
         "bundles/../escape.tar.zst",
       ),
     ).toThrow(ManifestError);
+
+    for (const badVersion of ["2.0.0-rc..1", "2.0.0-", "2.0.0+.1"]) {
+      const badVerManifest = makeManifestV3({ appVersion: badVersion });
+      const badVerBytes = Buffer.from(JSON.stringify(badVerManifest));
+      const badVerSig = sign(null, badVerBytes, privateKey).toString("base64");
+      expect(() =>
+        verifyAppManifestV3(badVerBytes, badVerSig, publicPem),
+      ).toThrow(ManifestError);
+    }
   });
 });

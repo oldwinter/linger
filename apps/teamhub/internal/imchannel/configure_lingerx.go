@@ -1,6 +1,7 @@
 package imchannel
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -9,8 +10,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -312,6 +315,12 @@ func (s *Service) ConfigureProvider(
 		}
 	}
 
+	if hasInvalidIMString(testRes.BotID) {
+		return PairingChallengeResult{}, fmt.Errorf("%w: provider bot_id must be valid UTF-8 without NUL bytes", ErrInvalid)
+	}
+	if hasInvalidIMString(testRes.BotUsername) {
+		return PairingChallengeResult{}, fmt.Errorf("%w: provider bot_username must be valid UTF-8 without NUL bytes", ErrInvalid)
+	}
 	if testRes.BotID != "" {
 		normCfg["bot_id"] = testRes.BotID
 		if conflictErr := s.ensureBotNotActiveElsewhere(ctx, provider, testRes.BotID, tenantID, humanActorID); conflictErr != nil {
@@ -321,15 +330,11 @@ func (s *Service) ConfigureProvider(
 	if testRes.BotUsername != "" {
 		normCfg["bot_username"] = testRes.BotUsername
 	}
-	if label, _ := normCfg["display_label"].(string); strings.TrimSpace(label) == "" {
-		switch {
-		case testRes.DisplayLabel != "":
-			normCfg["display_label"] = testRes.DisplayLabel
-		case testRes.BotUsername != "":
-			normCfg["display_label"] = "@" + testRes.BotUsername
-		default:
-			normCfg["display_label"] = desc.DisplayName
-		}
+	rawDisplayLabel, _ := normCfg["display_label"].(string)
+	if label := resolveConfiguredDisplayLabel(rawDisplayLabel, testRes.DisplayLabel, testRes.BotUsername, desc.DisplayName); label != "" {
+		normCfg["display_label"] = label
+	} else {
+		delete(normCfg, "display_label")
 	}
 	// Never allow caller-supplied remote_user_id to bypass owner pairing-code claiming.
 	delete(normCfg, "remote_user_id")
@@ -348,7 +353,7 @@ func (s *Service) ConfigureProvider(
 		return PairingChallengeResult{}, err
 	}
 
-	roomID, latestSeq, err := s.resolveOutboundWatermark(ctx, tenantID, accountID, provider)
+	roomID, latestSeq, err := s.resolveOutboundWatermark(ctx, tenantID, accountID, provider, stringField(normCfg, "display_label"))
 	if err != nil {
 		return PairingChallengeResult{}, err
 	}
@@ -396,7 +401,7 @@ func (s *Service) ConfigureProvider(
 		s.invalidateWatchedRooms()
 	}
 	_, revokeErr := s.drainPendingRevokes(ctx, tenantID, humanActorID, provider, row.ID)
-	s.reconcileBestEffort(ctx)
+	s.reconcileBestEffort()
 	res := PairingChallengeResult{
 		Binding:          s.bindingFromRow(row),
 		PairingCode:      code,
@@ -406,6 +411,21 @@ func (s *Service) ConfigureProvider(
 		return res, revokeErr
 	}
 	return res, nil
+}
+
+func resolveConfiguredDisplayLabel(customLabel, nodeDisplayLabel, botUsername, providerDisplayName string) string {
+	if label := normalizeUTF8DisplayText(customLabel, imChannelDisplayLabelMaxBytes); label != "" {
+		return label
+	}
+	if label := normalizeUTF8DisplayText(nodeDisplayLabel, imChannelDisplayLabelMaxBytes); label != "" {
+		return label
+	}
+	if cleanUser := normalizeUTF8DisplayText(botUsername, imChannelDisplayLabelMaxBytes); cleanUser != "" {
+		if label := normalizeUTF8DisplayText("@"+cleanUser, imChannelDisplayLabelMaxBytes); label != "" {
+			return label
+		}
+	}
+	return normalizeUTF8DisplayText(providerDisplayName, imChannelDisplayLabelMaxBytes)
 }
 
 // preserveSelfHostedEdit keeps the encrypted token and non-secret endpoint
@@ -482,7 +502,7 @@ func (s *Service) RefreshPairingCode(
 		return PairingChallengeResult{}, err
 	}
 
-	roomID, latestSeq, err := s.resolveOutboundWatermark(ctx, tenantID, accountID, provider)
+	roomID, latestSeq, err := s.resolveOutboundWatermark(ctx, tenantID, accountID, provider, s.bindingFromRow(existing).DisplayLabel)
 	if err != nil {
 		return PairingChallengeResult{}, err
 	}
@@ -526,7 +546,7 @@ func (s *Service) RefreshPairingCode(
 		s.invalidateWatchedRooms()
 	}
 	_, revokeErr := s.drainPendingRevokes(ctx, tenantID, humanActorID, provider, row.ID)
-	s.reconcileBestEffort(ctx)
+	s.reconcileBestEffort()
 	res := PairingChallengeResult{
 		Binding:          s.bindingFromRow(row),
 		PairingCode:      code,
@@ -542,10 +562,26 @@ func (s *Service) RefreshPairingCode(
 // challenge, enforcing TTL, 5-attempt lockout, constant-time hash matching, and atomic
 // write-once remote_user_id locking.
 func (s *Service) ClaimPairingCode(ctx context.Context, bindingID string, input ClaimInput) (ClaimResult, error) {
+	if strings.TrimSpace(bindingID) == "" || hasInvalidIMString(bindingID) ||
+		hasInvalidIMString(input.SenderExternalID) || hasInvalidIMString(input.Code) {
+		return ClaimResult{}, ErrInvalid
+	}
 	sender := strings.TrimSpace(input.SenderExternalID)
 	normalizedCode := NormalizeOwnerPairingCode(input.Code)
-	if sender == "" || normalizedCode == "" || len(normalizedCode) > 32 {
+	if sender == "" || utf8.RuneCountInString(sender) > imChannelSenderExternalIDMaxRunes ||
+		normalizedCode == "" || utf8.RuneCountInString(normalizedCode) > 32 {
 		return ClaimResult{}, ErrInvalid
+	}
+	if hasInvalidIMJSONValue(input.AdapterStatePatch, 0) {
+		return ClaimResult{}, ErrInvalid
+	}
+	var patchBytes []byte
+	if sanitized := sanitizeAdapterStatePatch(input.AdapterStatePatch, true); len(sanitized) > 0 {
+		encoded, marshalErr := json.Marshal(sanitized)
+		if marshalErr != nil {
+			return ClaimResult{}, ErrInvalid
+		}
+		patchBytes = encoded
 	}
 
 	binding, err := s.loadEnabledBinding(ctx, bindingID)
@@ -589,19 +625,7 @@ func (s *Service) ClaimPairingCode(ctx context.Context, bindingID string, input 
 		return ClaimResult{Claimed: false, Reason: "invalid_code"}, nil
 	}
 
-	var patchBytes []byte
-	if sanitized := sanitizeAdapterStatePatch(input.AdapterStatePatch, true); len(sanitized) > 0 {
-		encoded, marshalErr := json.Marshal(sanitized)
-		if marshalErr != nil {
-			return ClaimResult{}, ErrInvalid
-		}
-		patchBytes = encoded
-	}
-
-	displayName := strings.TrimSpace(input.RemoteDisplayName)
-	if len(displayName) > 256 {
-		displayName = displayName[:256]
-	}
+	displayName := normalizeUTF8DisplayText(input.RemoteDisplayName, imChannelRemoteDisplayNameMaxBytes)
 
 	_, err = s.store.ClaimIMChannelPairingChallenge(ctx, store.ClaimIMChannelPairingChallengeParams{
 		RemoteUserID:      sender,
@@ -645,6 +669,192 @@ func (s *Service) classifyUnclaimedPairingState(ctx context.Context, bindingID s
 		return ClaimResult{Claimed: false, Reason: "expired"}, nil
 	}
 	return ClaimResult{Claimed: false, Reason: "invalid_code"}, nil
+}
+
+const maxIMJSONValidationDepth = 64
+
+// hasInvalidIMJSONValue recursively rejects NUL bytes, invalid UTF-8 strings,
+// malformed raw JSON, or excessive nesting inside values destined for JSONB.
+func hasInvalidIMJSONValue(value any, depth int) bool {
+	if depth > maxIMJSONValidationDepth {
+		return true
+	}
+	if value == nil {
+		return false
+	}
+	switch v := value.(type) {
+	case string:
+		return hasInvalidIMString(v)
+	case json.Number:
+		return hasInvalidIMString(string(v))
+	case json.RawMessage:
+		if !utf8.Valid(v) || bytes.IndexByte(v, 0) >= 0 || hasLoneJSONSurrogate(v) {
+			return true
+		}
+		var decoded any
+		if err := json.Unmarshal(v, &decoded); err != nil {
+			return true
+		}
+		return hasInvalidIMJSONValue(decoded, depth+1)
+	case map[string]any:
+		for k, elem := range v {
+			if hasInvalidIMString(k) || hasInvalidIMJSONValue(elem, depth+1) {
+				return true
+			}
+		}
+		return false
+	case map[string]string:
+		for k, elem := range v {
+			if hasInvalidIMString(k) || hasInvalidIMString(elem) {
+				return true
+			}
+		}
+		return false
+	case []any:
+		for _, elem := range v {
+			if hasInvalidIMJSONValue(elem, depth+1) {
+				return true
+			}
+		}
+		return false
+	case []string:
+		for _, elem := range v {
+			if hasInvalidIMString(elem) {
+				return true
+			}
+		}
+		return false
+	case []byte, bool, int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64, float32, float64:
+		return false
+	default:
+		return hasInvalidIMReflectValue(reflect.ValueOf(value), depth)
+	}
+}
+
+func hasInvalidIMReflectValue(rv reflect.Value, depth int) bool {
+	if !rv.IsValid() {
+		return false
+	}
+	if depth > maxIMJSONValidationDepth {
+		return true
+	}
+	switch rv.Kind() {
+	case reflect.String:
+		return hasInvalidIMString(rv.String())
+	case reflect.Pointer, reflect.Interface:
+		if rv.IsNil() {
+			return false
+		}
+		return hasInvalidIMJSONValue(rv.Elem().Interface(), depth+1)
+	case reflect.Map:
+		iter := rv.MapRange()
+		for iter.Next() {
+			if hasInvalidIMJSONValue(iter.Key().Interface(), depth+1) ||
+				hasInvalidIMJSONValue(iter.Value().Interface(), depth+1) {
+				return true
+			}
+		}
+		return false
+	case reflect.Slice, reflect.Array:
+		if rv.Kind() == reflect.Slice && rv.Type().Elem().Kind() == reflect.Uint8 {
+			return false
+		}
+		for i := range rv.Len() {
+			if hasInvalidIMJSONValue(rv.Index(i).Interface(), depth+1) {
+				return true
+			}
+		}
+		return false
+	case reflect.Struct:
+		rt := rv.Type()
+		for i := range rv.NumField() {
+			if !rt.Field(i).IsExported() {
+				continue
+			}
+			if hasInvalidIMJSONValue(rv.Field(i).Interface(), depth+1) {
+				return true
+			}
+		}
+		return false
+	default:
+		return false
+	}
+}
+
+func hasLoneJSONSurrogate(data []byte) bool {
+	if !bytes.Contains(data, []byte(`\u`)) {
+		return false
+	}
+	inString := false
+	for i := 0; i < len(data); {
+		b := data[i]
+		if !inString {
+			if b == '"' {
+				inString = true
+			}
+			i++
+			continue
+		}
+		if b == '"' {
+			inString = false
+			i++
+			continue
+		}
+		if b != '\\' {
+			i++
+			continue
+		}
+		if i+1 >= len(data) {
+			return false
+		}
+		if data[i+1] != 'u' {
+			i += 2
+			continue
+		}
+		code, ok := parseJSONHex4(data, i+2)
+		if !ok {
+			i += 2
+			continue
+		}
+		switch {
+		case code >= 0xDC00 && code <= 0xDFFF:
+			return true
+		case code >= 0xD800 && code <= 0xDBFF:
+			if i+12 <= len(data) && data[i+6] == '\\' && data[i+7] == 'u' {
+				if low, lowOK := parseJSONHex4(data, i+8); lowOK && low >= 0xDC00 && low <= 0xDFFF {
+					i += 12
+					continue
+				}
+			}
+			return true
+		default:
+			i += 6
+		}
+	}
+	return false
+}
+
+func parseJSONHex4(data []byte, offset int) (uint16, bool) {
+	if offset+4 > len(data) {
+		return 0, false
+	}
+	var out uint16
+	for j := range 4 {
+		c := data[offset+j]
+		var nibble uint16
+		switch {
+		case c >= '0' && c <= '9':
+			nibble = uint16(c - '0')
+		case c >= 'a' && c <= 'f':
+			nibble = uint16(c-'a') + 10
+		case c >= 'A' && c <= 'F':
+			nibble = uint16(c-'A') + 10
+		default:
+			return 0, false
+		}
+		out = (out << 4) | nibble
+	}
+	return out, true
 }
 
 func pairingObservability(

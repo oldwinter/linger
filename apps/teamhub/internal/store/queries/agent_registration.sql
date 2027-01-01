@@ -113,7 +113,7 @@ ORDER BY membership.room_id;
 -- name: GetActiveAgentRegistrationForAdmission :one
 SELECT actor_id,tenant_id,agent_management_id,status,description,avatar_key,configuration_revision,instructions,runtime_model,runtime_reasoning_effort,
        computer_id,local_runtime_type,workspace_grant_id,
-       created_by_actor_id,visibility_scope,agent_type,created_at,updated_at
+       created_by_actor_id,represented_human_actor_id,user_artifact_owner_actor_id,visibility_scope,agent_type,created_at,updated_at
 FROM agent_registrations
 WHERE actor_id=$1 AND tenant_id=$2 AND status='active'
 FOR SHARE;
@@ -175,8 +175,7 @@ SELECT EXISTS (
         AND registration.status='active'
         AND (
           registration.visibility_scope='workspace' OR
-          registration.created_by_actor_id=caller.id OR
-          (registration.agent_type='anotherme' AND registration.represented_human_actor_id=caller.id) OR
+          COALESCE(registration.user_artifact_owner_actor_id, registration.represented_human_actor_id, registration.created_by_actor_id)=caller.id OR
           EXISTS (
             SELECT 1
             FROM active_room_members caller_membership
@@ -190,7 +189,7 @@ SELECT EXISTS (
       OR (
         sqlc.arg(status_filter)::text='archived'
         AND registration.status='archived'
-        AND registration.created_by_actor_id=caller.id
+        AND COALESCE(registration.user_artifact_owner_actor_id, registration.represented_human_actor_id, registration.created_by_actor_id)=caller.id
       )
       OR (
         sqlc.arg(status_filter)::text='all'
@@ -199,8 +198,7 @@ SELECT EXISTS (
             registration.status='active'
             AND (
               registration.visibility_scope='workspace' OR
-              registration.created_by_actor_id=caller.id OR
-              (registration.agent_type='anotherme' AND registration.represented_human_actor_id=caller.id) OR
+              COALESCE(registration.user_artifact_owner_actor_id, registration.represented_human_actor_id, registration.created_by_actor_id)=caller.id OR
               EXISTS (
                 SELECT 1
                 FROM active_room_members caller_membership
@@ -213,7 +211,7 @@ SELECT EXISTS (
           )
           OR (
             registration.status='archived'
-            AND registration.created_by_actor_id=caller.id
+            AND COALESCE(registration.user_artifact_owner_actor_id, registration.represented_human_actor_id, registration.created_by_actor_id)=caller.id
           )
         )
       )
@@ -228,7 +226,7 @@ SELECT EXISTS (
       strpos(lower(registration.description), lower(sqlc.arg(search_query)::text))>0 OR
       strpos(lower(coalesce(agent.handle, '')), lower(sqlc.arg(search_query)::text))>0 OR
       (
-        registration.created_by_actor_id=caller.id AND (
+        COALESCE(registration.user_artifact_owner_actor_id, registration.represented_human_actor_id, registration.created_by_actor_id)=caller.id AND (
           strpos(
             lower(registration.helper_rule),
             lower(sqlc.arg(search_query)::text)
@@ -270,7 +268,7 @@ SELECT registration.actor_id,
        registration.archived_at,
        registration.helper_purpose,
        CASE
-         WHEN registration.created_by_actor_id=caller.id
+         WHEN COALESCE(registration.user_artifact_owner_actor_id, registration.represented_human_actor_id, registration.created_by_actor_id)=caller.id
          THEN registration.helper_rule
          ELSE ''
        END::text AS helper_rule,
@@ -318,8 +316,7 @@ WHERE registration.tenant_id=sqlc.arg(tenant_id)::text
       AND registration.status='active'
       AND (
         registration.visibility_scope='workspace' OR
-        registration.created_by_actor_id=caller.id OR
-        (registration.agent_type='anotherme' AND registration.represented_human_actor_id=caller.id) OR
+        COALESCE(registration.user_artifact_owner_actor_id, registration.represented_human_actor_id, registration.created_by_actor_id)=caller.id OR
         EXISTS (
           SELECT 1
           FROM active_room_members caller_membership
@@ -333,7 +330,7 @@ WHERE registration.tenant_id=sqlc.arg(tenant_id)::text
     OR (
       sqlc.arg(status_filter)::text='archived'
       AND registration.status='archived'
-      AND registration.created_by_actor_id=caller.id
+      AND COALESCE(registration.user_artifact_owner_actor_id, registration.represented_human_actor_id, registration.created_by_actor_id)=caller.id
     )
     OR (
       sqlc.arg(status_filter)::text='all'
@@ -342,7 +339,7 @@ WHERE registration.tenant_id=sqlc.arg(tenant_id)::text
           registration.status='active'
           AND (
             registration.visibility_scope='workspace' OR
-            registration.created_by_actor_id=caller.id OR
+            COALESCE(registration.user_artifact_owner_actor_id, registration.represented_human_actor_id, registration.created_by_actor_id)=caller.id OR
             EXISTS (
               SELECT 1
               FROM active_room_members caller_membership
@@ -355,7 +352,7 @@ WHERE registration.tenant_id=sqlc.arg(tenant_id)::text
         )
         OR (
           registration.status='archived'
-          AND registration.created_by_actor_id=caller.id
+          AND COALESCE(registration.user_artifact_owner_actor_id, registration.represented_human_actor_id, registration.created_by_actor_id)=caller.id
         )
       )
     )
@@ -370,7 +367,7 @@ WHERE registration.tenant_id=sqlc.arg(tenant_id)::text
     strpos(lower(registration.description), lower(sqlc.arg(search_query)::text))>0 OR
     strpos(lower(coalesce(agent.handle, '')), lower(sqlc.arg(search_query)::text))>0 OR
     (
-      registration.created_by_actor_id=caller.id AND (
+      COALESCE(registration.user_artifact_owner_actor_id, registration.represented_human_actor_id, registration.created_by_actor_id)=caller.id AND (
         strpos(
           lower(registration.helper_rule),
           lower(sqlc.arg(search_query)::text)
@@ -402,7 +399,7 @@ LIMIT sqlc.arg(page_limit)::int;
 -- name: GetAgentRegistrationForUpdate :one
 SELECT actor_id,tenant_id,agent_management_id,status,description,avatar_key,configuration_revision,instructions,runtime_model,runtime_reasoning_effort,
        computer_id,local_runtime_type,workspace_grant_id,
-       created_by_actor_id,visibility_scope,agent_type,created_at,updated_at,
+       created_by_actor_id,represented_human_actor_id,user_artifact_owner_actor_id,visibility_scope,agent_type,created_at,updated_at,
        runtime_configuration_revision,assignment_revision,follows_another_me_runtime,
        pending_runtime_type,pending_runtime_model,pending_runtime_reasoning_effort,
        archived_at,archived_by_actor_id,helper_purpose,helper_rule
@@ -441,7 +438,7 @@ SELECT EXISTS (
 SELECT count(*)::bigint
 FROM agent_registrations
 WHERE tenant_id=sqlc.arg(tenant_id)::text
-  AND created_by_actor_id=sqlc.arg(sponsor_actor_id)::text
+  AND COALESCE(user_artifact_owner_actor_id, represented_human_actor_id, created_by_actor_id)=sqlc.arg(sponsor_actor_id)::text
   AND agent_type='general'
   AND status='active';
 
@@ -452,7 +449,7 @@ WHERE tenant_id=sqlc.arg(tenant_id)::text
 SELECT actor_id
 FROM agent_registrations
 WHERE tenant_id=sqlc.arg(tenant_id)::text
-  AND created_by_actor_id=sqlc.arg(sponsor_actor_id)::text
+  AND COALESCE(user_artifact_owner_actor_id, represented_human_actor_id, created_by_actor_id)=sqlc.arg(sponsor_actor_id)::text
   AND agent_type='general'
   AND status='active'
   AND follows_another_me_runtime=true
@@ -589,6 +586,7 @@ SELECT COALESCE(registration.agent_management_id,'')::text AS agent_management_i
        COALESCE(registration.local_runtime_type,'')::text AS local_runtime_type,
        registration.runtime_model,
        registration.runtime_reasoning_effort,
+       registration.configuration_revision,
        registration.follows_another_me_runtime,
        registration.pending_runtime_type,
        registration.pending_runtime_model,
@@ -607,7 +605,7 @@ JOIN actors actor
   ON actor.id=registration.actor_id
  AND actor.tenant_id=registration.tenant_id
 WHERE registration.tenant_id=sqlc.arg(tenant_id)::text
-  AND registration.created_by_actor_id=sqlc.arg(owner_actor_id)::text
+  AND COALESCE(registration.user_artifact_owner_actor_id, registration.represented_human_actor_id, registration.created_by_actor_id)=sqlc.arg(owner_actor_id)::text
   AND registration.computer_id=sqlc.arg(computer_id)::text
   AND registration.status='active'
 ORDER BY CASE WHEN registration.agent_type='anotherme' THEN 0 ELSE 1 END,
@@ -659,8 +657,7 @@ WHERE registration.tenant_id=sqlc.arg(tenant_id)::text
       registration.status='active'
       AND (
         registration.visibility_scope='workspace' OR
-        registration.created_by_actor_id=caller.id OR
-        (registration.agent_type='anotherme' AND registration.represented_human_actor_id=caller.id) OR
+        COALESCE(registration.user_artifact_owner_actor_id, registration.represented_human_actor_id, registration.created_by_actor_id)=caller.id OR
         EXISTS (
           SELECT 1
           FROM active_room_members caller_membership
@@ -674,7 +671,7 @@ WHERE registration.tenant_id=sqlc.arg(tenant_id)::text
     OR (
       registration.status='archived'
       AND (
-        registration.created_by_actor_id=caller.id OR
+        COALESCE(registration.user_artifact_owner_actor_id, registration.represented_human_actor_id, registration.created_by_actor_id)=caller.id OR
         EXISTS (
           SELECT 1
           FROM active_room_members caller_membership
@@ -693,7 +690,7 @@ SELECT registration.actor_id, computer.computer_id, computer.display_name,
 FROM agent_registrations registration
 JOIN local_computers computer ON computer.computer_id=registration.computer_id
   AND computer.owner_tenant_id=registration.tenant_id
-  AND computer.owner_actor_id=registration.created_by_actor_id
+  AND computer.owner_actor_id=COALESCE(registration.user_artifact_owner_actor_id, registration.represented_human_actor_id, registration.created_by_actor_id)
 WHERE registration.tenant_id=sqlc.arg(tenant_id)::text
   AND registration.actor_id=ANY(sqlc.arg(actor_ids)::text[])
   AND computer.status<>'removed';
@@ -728,6 +725,6 @@ SELECT registration.computer_id::text AS computer_id, computer.owner_actor_id
 FROM agent_registrations registration
 JOIN local_computers computer
   ON computer.computer_id=registration.computer_id AND computer.removed_at IS NULL
- AND computer.owner_tenant_id=registration.tenant_id AND computer.owner_actor_id=registration.created_by_actor_id
+ AND computer.owner_tenant_id=registration.tenant_id AND computer.owner_actor_id=COALESCE(registration.user_artifact_owner_actor_id, registration.represented_human_actor_id, registration.created_by_actor_id)
 WHERE registration.actor_id=sqlc.arg(actor_id)::text AND registration.tenant_id=sqlc.arg(tenant_id)::text
   AND coalesce(registration.computer_id,'')<>'';

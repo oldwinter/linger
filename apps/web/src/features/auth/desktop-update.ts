@@ -278,7 +278,8 @@ export type DesktopUpdateWaitingReason =
   | "platform_unsupported"
   | "incompatible_protocol"
   | "incompatible_backend"
-  | "daemon_not_detachable";
+  | "daemon_not_detachable"
+  | "desktop_owned_runtime_proxy";
 
 export type DeferredBackgroundUpgradeMode = "natural_idle" | "draining";
 
@@ -397,8 +398,8 @@ export interface DesktopUpdate {
   check(): Promise<void> | void;
 }
 
-export function normalizeVersion(version: string): string {
-  return version.trim().replace(/^v/i, "");
+export function normalizeVersion(version: unknown): string {
+  return typeof version === "string" ? version.trim().replace(/^v/i, "") : "";
 }
 
 function desktopShellApi(): DesktopShellApi | undefined {

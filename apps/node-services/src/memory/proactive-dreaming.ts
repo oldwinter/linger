@@ -12,12 +12,12 @@ import { localDate, localTimeZone } from "./date.js";
 // wrote are never removed or rewritten here, and rules they deleted are not
 // written again without new feedback.
 import { randomBytes } from "node:crypto";
-import fs from "node:fs/promises";
 import path from "node:path";
 
 import type postgres from "postgres";
 
 import { memoryDatabase } from "./database.js";
+import { readSafeTextFile } from "./fs-utils.js";
 import { requestMemoryStructuredOutput } from "./llm.js";
 import { promptRoot } from "./paths.js";
 import { truncateUtf16 } from "../text-truncate.js";
@@ -114,10 +114,9 @@ export function parseDreamPrompt(text: string): {
 
 const loadDreamPrompt = async () =>
   parseDreamPrompt(
-    await fs.readFile(
-      path.join(promptRoot, "proactive", "dreaming.md"),
-      "utf8",
-    ),
+    await readSafeTextFile(path.join(promptRoot, "proactive", "dreaming.md"), {
+      rootDir: promptRoot,
+    }),
   );
 
 export function defaultGuideline(): Guideline {

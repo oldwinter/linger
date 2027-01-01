@@ -11,6 +11,8 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels"
 )
 
 const (
@@ -177,11 +179,16 @@ func (s *Service) handleImagesGenerations(w http.ResponseWriter, r *http.Request
 			s.recordRequestMetric(started, "image_generation", rErr.MetricTarget, boundary, rErr.Status, 0, 0, 0, reqBytes, cw.written, "failed")
 			return
 		}
+		if arbCode, _, isArb := localmodels.IsMemoryArbiterError(prepErr); isArb {
+			writeProtocolError(cw, protoOpenAIChat, http.StatusServiceUnavailable, "overloaded_error", strings.ToLower(arbCode), localmodels.MemoryArbiterSafeMessage(arbCode))
+			s.recordRequestMetric(started, "image_generation", "unknown", boundary, http.StatusServiceUnavailable, 0, 0, 0, reqBytes, cw.written, "failed")
+			return
+		}
 		if r.Context().Err() != nil {
 			s.recordRequestMetric(started, "image_generation", "cancelled", boundary, 499, 0, 0, 0, reqBytes, cw.written, "cancelled")
 			return
 		}
-		writeProtocolError(cw, protoOpenAIChat, http.StatusServiceUnavailable, "api_error", "model_unavailable", prepErr.Error())
+		writeProtocolError(cw, protoOpenAIChat, http.StatusServiceUnavailable, "api_error", "model_unavailable", "Local image generation model is temporarily unavailable.")
 		s.recordRequestMetric(started, "image_generation", "unknown", boundary, http.StatusServiceUnavailable, 0, 0, 0, reqBytes, cw.written, "failed")
 		return
 	}
@@ -214,8 +221,18 @@ func (s *Service) handleImagesGenerations(w http.ResponseWriter, r *http.Request
 			s.recordRequestMetric(started, "image_generation", model.ID, boundary, http.StatusGatewayTimeout, 0, 0, 0, reqBytes, cw.written, "failed")
 			return
 		}
+		if arbCode, _, isArb := localmodels.IsMemoryArbiterError(genErr); isArb {
+			writeProtocolError(cw, protoOpenAIChat, http.StatusServiceUnavailable, "overloaded_error", strings.ToLower(arbCode), localmodels.MemoryArbiterSafeMessage(arbCode))
+			s.recordRequestMetric(started, "image_generation", model.ID, boundary, http.StatusServiceUnavailable, 0, 0, 0, reqBytes, cw.written, "failed")
+			return
+		}
 		var gErr *GatewayError
 		if errors.As(genErr, &gErr) {
+			if localmodels.IsMemoryArbiterRefusalCode(gErr.Code) {
+				writeProtocolError(cw, protoOpenAIChat, http.StatusServiceUnavailable, "overloaded_error", strings.ToLower(strings.TrimSpace(gErr.Code)), localmodels.MemoryArbiterSafeMessage(gErr.Code))
+				s.recordRequestMetric(started, "image_generation", model.ID, boundary, http.StatusServiceUnavailable, 0, 0, 0, reqBytes, cw.written, "failed")
+				return
+			}
 			status := gErr.Status
 			if status < 400 || status > 599 {
 				status = http.StatusBadGateway

@@ -2,6 +2,7 @@ package localmodels
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"math"
 	"net"
@@ -48,6 +49,8 @@ func runFakeOMLXServer(args []string) int {
 	modelIDs := []string{"fake/Model-Q4"}
 	if os.Getenv("LINGER_FAKE_OMLX_TWO_MODELS") == "1" {
 		modelIDs = []string{"fake/Model-A", "fake/Model-B"}
+	} else if customID := strings.TrimSpace(os.Getenv("LINGER_FAKE_OMLX_MODEL_ID")); customID != "" {
+		modelIDs = []string{customID}
 	}
 	holdMode := os.Getenv("LINGER_FAKE_OMLX_HOLD_LOAD")
 	healthDelay := time.Duration(0)
@@ -65,6 +68,8 @@ func runFakeOMLXServer(args []string) int {
 	health503 := false
 	loadPosts := 0
 	unloadPosts := 0
+	settingsGets := 0
+	var settingsPuts []map[string]any
 	mux := http.NewServeMux()
 	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
@@ -88,6 +93,18 @@ func runFakeOMLXServer(args []string) int {
 		unloads := unloadPosts
 		mu.Unlock()
 		_, _ = fmt.Fprintf(w, `{"load_posts":%d,"unload_posts":%d}`, posts, unloads)
+	})
+	mux.HandleFunc("/__control__/settings", func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		gets := settingsGets
+		putsCopy := make([]map[string]any, len(settingsPuts))
+		copy(putsCopy, settingsPuts)
+		mu.Unlock()
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"pid":           os.Getpid(),
+			"settings_gets": gets,
+			"settings_puts": putsCopy,
+		})
 	})
 	mux.HandleFunc("/__control__/release-load", func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
@@ -136,6 +153,30 @@ func runFakeOMLXServer(args []string) int {
 		_, _ = w.Write([]byte(sb.String()))
 	})
 	mux.HandleFunc("/admin/api/models/", func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/settings") {
+			w.Header().Set("Content-Type", "application/json")
+			if r.Method == http.MethodGet {
+				mu.Lock()
+				settingsGets++
+				mu.Unlock()
+				_, _ = w.Write([]byte(`{"turboquant_kv_enabled":false}`))
+				return
+			}
+			if r.Method == http.MethodPut {
+				if os.Getenv("LINGER_FAKE_OMLX_SETTINGS_PUT_500") == "1" {
+					w.WriteHeader(http.StatusInternalServerError)
+					_, _ = w.Write([]byte(`{"detail":"settings put error"}`))
+					return
+				}
+				var patch map[string]any
+				_ = json.NewDecoder(r.Body).Decode(&patch)
+				mu.Lock()
+				settingsPuts = append(settingsPuts, patch)
+				mu.Unlock()
+				_, _ = w.Write([]byte(`{"ok":true}`))
+				return
+			}
+		}
 		served := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/admin/api/models/"), "/load")
 		served = strings.TrimSuffix(served, "/unload")
 		mu.Lock()
@@ -178,17 +219,24 @@ func runFakeOMLXServer(args []string) int {
 		}
 		_, _ = w.Write([]byte(`{}`))
 	})
+	var sigDelay time.Duration
 	if delayMS := os.Getenv("LINGER_FAKE_OMLX_SIGINT_DELAY_MS"); delayMS != "" {
 		if ms, err := strconv.Atoi(delayMS); err == nil && ms > 0 {
-			sigCh := make(chan os.Signal, 1)
-			signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
-			go func() {
-				<-sigCh
-				time.Sleep(time.Duration(ms) * time.Millisecond)
-				os.Exit(0)
-			}()
+			sigDelay = time.Duration(ms) * time.Millisecond
 		}
 	}
+	// Explicitly trap SIGINT/SIGTERM so runners inheriting SIG_IGN for SIGINT
+	// still exit promptly on graceful Stop/Close instead of waiting out the
+	// 10s shutdown grace window.
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	go func() {
+		<-sigCh
+		if sigDelay > 0 {
+			time.Sleep(sigDelay)
+		}
+		os.Exit(0)
+	}()
 	server := &http.Server{Addr: net.JoinHostPort("127.0.0.1", strconv.Itoa(port)), Handler: mux}
 	if err := server.ListenAndServe(); err != nil {
 		return 1
@@ -234,7 +282,7 @@ func startFakeManagedOMLXBackendEnv(t *testing.T, extraEnv map[string]string) *O
 	if err := backend.Start(context.Background(), withFakeGoRace(env)); err != nil {
 		t.Fatalf("backend.Start: %v", err)
 	}
-	t.Cleanup(func() { _ = backend.Stop(context.Background()) })
+	t.Cleanup(func() { _ = backend.Close(context.Background()) })
 	waitFor(t, "fake managed omlx healthy", func() bool {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 		defer cancel()

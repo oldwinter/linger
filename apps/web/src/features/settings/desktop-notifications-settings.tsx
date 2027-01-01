@@ -1,6 +1,12 @@
-import { useId, useState } from "react";
+import { type KeyboardEvent, useId, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
+import {
+  ARRIVAL_NOTIFICATION_POSITIONS,
+  type ArrivalNotificationPosition,
+  useArrivalNotificationPosition,
+  writeArrivalNotificationPosition,
+} from "@/features/rooms/arrival-notification-position";
 import {
   clearDesktopNotificationPause,
   desktopNotificationPauseUntil,
@@ -21,9 +27,18 @@ import { useTranslation } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
 import { accountSettingsMessages as m } from "./account-settings.messages";
+import { arrivalNotificationPositionMessages as pm } from "./arrival-notification-position.messages";
 import { useAccountNotificationPreferences } from "./notification-preferences";
 import { SettingRow } from "./settings-ui";
 import { subsessionNotificationsMessages as sm } from "./subsession-notifications.messages";
+
+const POSITION_OPTIONS = [
+  { value: "top-right", label: pm.topRight },
+  { value: "bottom", label: pm.bottomBanner },
+] as const satisfies ReadonlyArray<{
+  readonly value: ArrivalNotificationPosition;
+  readonly label: (typeof pm)[keyof typeof pm];
+}>;
 
 const statusCopy: Record<DesktopNotificationPermission, Message<string>> = {
   denied: m.notificationsDenied,
@@ -55,12 +70,16 @@ export function DesktopNotificationsSettings({
 }) {
   const { language, t } = useTranslation();
   const locale = formatLocale(language);
+  const positionLabelId = useId();
+  const positionDescId = useId();
+  const positionRadioRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const subsessionLabelId = useId();
   const subsessionDescId = useId();
   const [permission, setPermission] = useState<DesktopNotificationPermission>(
     desktopNotificationPermission,
   );
   const [requesting, setRequesting] = useState(false);
+  const arrivalPosition = useArrivalNotificationPosition(accountId);
   const pauseUntil = useDesktopNotificationPause(accountId);
   const pausedUntil =
     pauseUntil && isDesktopNotificationPaused(pauseUntil, new Date())
@@ -168,6 +187,97 @@ export function DesktopNotificationsSettings({
       )
     ) : null;
 
+  function handlePositionKeyDown(
+    event: KeyboardEvent<HTMLButtonElement>,
+    index: number,
+  ) {
+    let nextIndex: number | undefined;
+    if (event.key === "ArrowRight" || event.key === "ArrowDown") {
+      nextIndex = (index + 1) % POSITION_OPTIONS.length;
+    } else if (event.key === "ArrowLeft" || event.key === "ArrowUp") {
+      nextIndex =
+        (index - 1 + POSITION_OPTIONS.length) % POSITION_OPTIONS.length;
+    } else if (event.key === "Home") {
+      nextIndex = 0;
+    } else if (event.key === "End") {
+      nextIndex = POSITION_OPTIONS.length - 1;
+    }
+    if (nextIndex === undefined) return;
+    event.preventDefault();
+    const next = POSITION_OPTIONS[nextIndex];
+    if (!next) return;
+    writeArrivalNotificationPosition(accountId, next.value);
+    positionRadioRefs.current[nextIndex]?.focus();
+  }
+
+  const hasSelectedPosition =
+    ARRIVAL_NOTIFICATION_POSITIONS.includes(arrivalPosition);
+
+  const positionControl = (
+    <div
+      className={cn(
+        "flex flex-wrap items-start justify-between gap-x-4 gap-y-2.5 border-t border-border/60 pt-3",
+        embedded ? "mt-3" : "mt-4",
+      )}
+      data-testid="arrival-notification-position-row"
+    >
+      <div className="min-w-0 flex-1 basis-44">
+        <p
+          className={cn(
+            "font-medium text-foreground",
+            embedded ? "text-xs leading-5" : "text-sm leading-5",
+          )}
+          id={positionLabelId}
+        >
+          {t(pm.label)}
+        </p>
+        <p
+          className="mt-1 text-xs leading-5 text-muted-foreground [overflow-wrap:anywhere]"
+          id={positionDescId}
+        >
+          {t(pm.description)}
+        </p>
+      </div>
+      <div
+        aria-describedby={positionDescId}
+        aria-labelledby={positionLabelId}
+        className="inline-flex w-fit max-w-full shrink-0 flex-wrap items-center gap-0.5 self-start rounded-lg bg-muted p-[3px]"
+        data-testid="arrival-notification-position-group"
+        role="radiogroup"
+      >
+        {POSITION_OPTIONS.map((option, index) => {
+          const active = arrivalPosition === option.value;
+          const focusable = active || (!hasSelectedPosition && index === 0);
+          return (
+            <button
+              aria-checked={active}
+              className={cn(
+                "inline-flex min-h-7 shrink-0 items-center whitespace-nowrap rounded-md px-3 text-xs font-medium transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none",
+                active
+                  ? "bg-card text-foreground shadow-sm"
+                  : "text-muted-foreground hover:text-foreground",
+              )}
+              data-position-option={option.value}
+              key={option.value}
+              onClick={() =>
+                writeArrivalNotificationPosition(accountId, option.value)
+              }
+              onKeyDown={(event) => handlePositionKeyDown(event, index)}
+              ref={(node) => {
+                positionRadioRefs.current[index] = node;
+              }}
+              role="radio"
+              tabIndex={focusable ? 0 : -1}
+              type="button"
+            >
+              {t(option.label)}
+            </button>
+          );
+        })}
+      </div>
+    </div>
+  );
+
   const subsessionToggleControl = (
     <div
       className={cn(
@@ -245,6 +355,7 @@ export function DesktopNotificationsSettings({
             <p className="mt-2 text-xs text-muted-foreground">
               {t(m.desktopNotificationsFooter)}
             </p>
+            {positionControl}
             {subsessionToggleControl}
           </>
         }
@@ -268,6 +379,7 @@ export function DesktopNotificationsSettings({
       <p className="mt-2 text-xs text-muted-foreground">
         {t(m.desktopNotificationsFooter)}
       </p>
+      {positionControl}
       {subsessionToggleControl}
     </section>
   );

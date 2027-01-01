@@ -75,6 +75,8 @@ const reindexSchema = z
 const searchSchema = z
   .object({
     query: z.string().max(500),
+    tenantId: z.string().max(200).optional(),
+    mode: z.enum(["all", "filename", "content"]).optional(),
     vaultId: z.string().max(200).optional(),
     tags: z.array(z.string().min(1).max(100)).max(20).optional(),
     pathPrefix: z.string().max(400).optional(),
@@ -259,6 +261,8 @@ export function registerLocalVaultsIpcHandlers(
     handleMainFrame,
     rejectForbiddenKeys,
     host.localModelsUx,
+    sendToWindow,
+    getWebContents,
   );
   const disposeModelStorage = registerModelStorageIpcHandlers(
     handleMainFrame,

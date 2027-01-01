@@ -170,7 +170,7 @@ func (s *Service) OpenExternalAccessRequest(
 
 	// Hard security invariant: verify sponsorActorID is the Agent's actual Sponsor.
 	var actualSponsor string
-	err = tx.QueryRow(ctx, `SELECT created_by_actor_id FROM agent_registrations
+	err = tx.QueryRow(ctx, `SELECT COALESCE(user_artifact_owner_actor_id, represented_human_actor_id, created_by_actor_id) FROM agent_registrations
 		WHERE actor_id = $1 AND tenant_id = $2 AND status = 'active'`,
 		agentActorID, tenantID).Scan(&actualSponsor)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -309,7 +309,7 @@ func applyExternalAccessRequestDecision(
 	answer decisionAnswer,
 ) (string, error) {
 	var sponsorActorID string
-	err := tx.QueryRow(ctx, `SELECT created_by_actor_id FROM agent_registrations
+	err := tx.QueryRow(ctx, `SELECT COALESCE(user_artifact_owner_actor_id, represented_human_actor_id, created_by_actor_id) FROM agent_registrations
 		WHERE actor_id = $1 AND tenant_id = $2 AND status = 'active'`,
 		authority.RequestedByActorID, authority.TenantID).Scan(&sponsorActorID)
 	if errors.Is(err, pgx.ErrNoRows) {

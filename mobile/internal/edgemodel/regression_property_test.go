@@ -163,10 +163,12 @@ func TestProperty_TriageCallerDeadlinePolicyAndFloor_1c0adaca8(t *testing.T) {
 		callerBudgetMs := rapid.Int64Range(600, 3000).Draw(t, "callerBudgetMs")
 
 		var observedDeadline time.Time
+		var observedAt time.Time
 		var observedHasDeadline bool
 		bridge := &fakeBridgeEngine{
 			name: BackendLlamaCpp,
 			generateFn: func(ctx context.Context, _ TextRequest) (TextResponse, error) {
+				observedAt = time.Now()
 				observedDeadline, observedHasDeadline = ctx.Deadline()
 				if bridgeFails {
 					return TextResponse{}, errors.New("bridge error")
@@ -216,10 +218,16 @@ func TestProperty_TriageCallerDeadlinePolicyAndFloor_1c0adaca8(t *testing.T) {
 				t.Fatalf("explicit deadline not inherited: got %v, want %v", observedDeadline, wantDeadline)
 			}
 		} else {
-			// Without caller deadline, must clamp to ~350ms.
-			rem := observedDeadline.Sub(start)
-			if rem > 450*time.Millisecond || rem < 100*time.Millisecond {
-				t.Fatalf("default synchronous deadline=%v outside ~350ms clamp", rem)
+			// Without caller deadline, TriageDecisionCard sets context.WithTimeout(ctx, 350ms)
+			// at some monotonic instant tSet with start <= tSet <= observedAt, so:
+			//   observedDeadline - start      = (tSet - start) + 350ms >= 350ms
+			//   observedDeadline - observedAt = 350ms - (observedAt - tSet) <= 350ms
+			// Checking both inequalities is immune to -race CPU scheduling pauses
+			// before or after WithTimeout while strictly enforcing the 350ms policy.
+			fromStart := observedDeadline.Sub(start)
+			fromObserved := observedDeadline.Sub(observedAt)
+			if fromStart < 340*time.Millisecond || fromObserved > 360*time.Millisecond {
+				t.Fatalf("default synchronous deadline violated 350ms clamp: fromStart=%v fromObserved=%v", fromStart, fromObserved)
 			}
 		}
 

@@ -42,6 +42,7 @@ import {
 } from "./resource-manager-client";
 import { formatActionFeedback } from "./resource-manager-format";
 import { resourceManagerMessages as m } from "./resource-manager.messages";
+import { sanitizeAssistantDisplayLabel } from "./town-tokens-lingerx/resource-town-tokens";
 import { useResourceHealth } from "./use-resource-manager";
 
 const POPOVER_MAX_WIDTH = 340;
@@ -100,6 +101,9 @@ interface TopConsumer {
   readonly isOrphan?: boolean;
 }
 
+const assistantUuid =
+  /^(?:agent[-_])?[0-9a-f]{8}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{12}$/iu;
+
 function extractTopConsumers(
   snapshot: ResourceSnapshot | null,
   t: Translation["t"],
@@ -118,6 +122,7 @@ function extractTopConsumers(
     });
   }
   for (const task of snapshot.tasks) {
+    const name = typeof task.agentId === "string" ? task.agentId.trim() : "";
     items.push({
       iconKind: resolveProcessIcon({
         agentId: task.agentId,
@@ -126,7 +131,13 @@ function extractTopConsumers(
         runtimeType: task.runtimeType,
       }),
       id: `task-${task.operationId}`,
-      label: task.agentId || task.runtimeType || t(m.activeTaskHelperFallback),
+      label: sanitizeAssistantDisplayLabel(
+        assistantUuid.test(name) ||
+          name.toLowerCase() === task.runtimeType?.toLowerCase()
+          ? ""
+          : name,
+        t(m.activeTaskHelperFallback),
+      ),
       memoryBytes: task.subtreeMemoryBytes,
     });
   }

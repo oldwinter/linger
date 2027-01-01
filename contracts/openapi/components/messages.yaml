@@ -16,6 +16,9 @@ components:
           created_at,
         ]
       properties:
+        target_computer_id:
+          description: Explicit Local Computer required for this Message. Never substitute another Computer when unavailable. Omission keeps normal Agent delivery.
+          $ref: "./common.yaml#/components/schemas/Id"
         id:
           $ref: "./common.yaml#/components/schemas/Id"
         tenant_id:
@@ -389,6 +392,11 @@ components:
           type: string
           minLength: 1
           maxLength: 128
+        fallback_model:
+          type: string
+          minLength: 1
+          maxLength: 128
+          description: The explicitly selected fallback model used after the primary compaction model was rate limited.
         tokens_before:
           type: integer
           format: int64
@@ -784,6 +792,9 @@ components:
         raw_message and segments may be empty only when attachment_upload_ids or context_document_version_ids is
         non-empty.
       properties:
+        target_computer_id:
+          description: Explicit Local Computer required for this Message. Never substitute another Computer when unavailable. Omission keeps normal Agent delivery.
+          $ref: "./common.yaml#/components/schemas/Id"
         expected_membership:
           description: Optional reviewed group roster. A change before commit rejects the send with ROOM_MEMBERS_CHANGED.
           type: array

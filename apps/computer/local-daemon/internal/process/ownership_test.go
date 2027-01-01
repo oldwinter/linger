@@ -166,3 +166,22 @@ func TestOwnedCancellationDuringStart(t *testing.T) {
 		Release(cmd)
 	}
 }
+
+func TestRunOwnedBoundsInheritedPipeCleanupToContextDeadline(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 1500*time.Millisecond)
+	defer cancel()
+	cmd := fixture(t, "orphan")
+	marker := filepath.Join(t.TempDir(), "ready")
+	cmd.Env = append(cmd.Env, "LINGER_OWNERSHIP_READY="+marker)
+	var output bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &output, &output
+	start := time.Now()
+	err := Run(ctx, cmd, 200*time.Millisecond)
+	elapsed := time.Since(start)
+	if err != nil && !errors.Is(err, exec.ErrWaitDelay) {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("Run with inherited pipe exceeded deadline budget: %v", elapsed)
+	}
+}

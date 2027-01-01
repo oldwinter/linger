@@ -1,6 +1,7 @@
 package privacy
 
 import (
+	"context"
 	"net/http"
 	"net/url"
 	"path"
@@ -37,24 +38,37 @@ func isKnownInferenceRequest(r *http.Request) bool {
 	return r.URL != nil && isKnownInferencePath(r.URL.Path)
 }
 
-func (c *airlockCore) guardMethodAndQuery(r *http.Request) (*inspectedRequest, *airlockRejection) {
-	if r == nil {
-		return nil, nil
+func (c *airlockCore) evaluateReadOnlySlots(ctx context.Context, slots []textSlot) (PolicyDecision, bool, bool) {
+	orgLock := c.policy.orgLockSnapshot()
+	allFindings := make([]Finding, 0)
+	classifierUsed := false
+	classifierDegraded := false
+	for _, slot := range slots {
+		text := slot.get()
+		if text == "" {
+			continue
+		}
+		var findings []Finding
+		if slot.structuredOnly {
+			findings = c.detector.detectStructuredOnly(text)
+		} else {
+			res := c.detector.Detect(ctx, text)
+			if res.ClassifierUsed {
+				classifierUsed = true
+			}
+			if res.ClassifierDegraded {
+				classifierDegraded = true
+			}
+			findings = res.Findings
+		}
+		if orgLock != nil {
+			if orgFindings := detectOrgSlotFindings(orgLock, text); len(orgFindings) > 0 {
+				findings = mergeFindingsWithOrgPrecedence(findings, orgFindings, len(text))
+			}
+		}
+		allFindings = append(allFindings, findings...)
 	}
-	if r.Method != http.MethodPost && isKnownInferenceRequest(r) {
-		return c.buildGuardRejection(
-			r,
-			ProtocolUnknown,
-			http.StatusMethodNotAllowed,
-			"PRIVACY_AIRLOCK_METHOD_NOT_ALLOWED",
-			"Only POST requests are permitted on inference endpoints while Privacy Airlock is active.",
-			"inference_method_not_allowed",
-		)
-	}
-	if r.URL == nil || r.URL.RawQuery == "" {
-		return nil, nil
-	}
-	return c.inspectQueryString(r)
+	return c.policy.Evaluate(allFindings), classifierUsed, classifierDegraded
 }
 
 func (c *airlockCore) inspectQueryString(r *http.Request) (*inspectedRequest, *airlockRejection) {
@@ -71,7 +85,7 @@ func (c *airlockCore) inspectQueryString(r *http.Request) (*inspectedRequest, *a
 		)
 	}
 
-	candidates, ok := collectQueryInspectionCandidates(rawQuery)
+	candidates, depthExceeded, ok := collectQueryInspectionCandidates(rawQuery)
 	if !ok {
 		return c.buildGuardRejection(
 			r,
@@ -83,29 +97,26 @@ func (c *airlockCore) inspectQueryString(r *http.Request) (*inspectedRequest, *a
 		)
 	}
 
-	orgLock := c.policy.orgLockSnapshot()
-	allFindings := make([]Finding, 0)
-	classifierUsed := false
-	classifierDegraded := false
-	for _, candidate := range candidates {
-		res := c.detector.Detect(r.Context(), candidate)
-		if res.ClassifierUsed {
-			classifierUsed = true
-		}
-		if res.ClassifierDegraded {
-			classifierDegraded = true
-		}
-		findings := res.Findings
-		if orgLock != nil {
-			if orgFindings := detectOrgSlotFindings(orgLock, candidate); len(orgFindings) > 0 {
-				findings = mergeFindingsWithOrgPrecedence(findings, orgFindings, len(candidate))
-			}
-		}
-		allFindings = append(allFindings, findings...)
+	strictMode := c.policy.Config().Mode == PolicyModeStrict
+	strictOpaque := strictMode && depthExceeded
+	var strictTracker opaqueTokenChecker
+	if strictMode {
+		strictTracker = newStrictOpaqueTracker(&strictOpaque)
 	}
-
-	decision := c.policy.Evaluate(allFindings)
-	if decision.Action == ActionAllow {
+	slots := make([]textSlot, 0, len(candidates))
+	for _, candidate := range candidates {
+		if strictMode && (stringHasStrictOpaqueDataURI(candidate) ||
+			hasStrictMalformedQueryDataURI(candidate) ||
+			exceedsStandaloneBase64InspectBudget(candidate)) {
+			strictOpaque = true
+		}
+		text := candidate
+		slots = append(slots, textSlot{get: func() string { return text }})
+		appendCompactTokenSubScans(candidate, strictTracker, &slots)
+		appendStringEncodedInspectionSlots(candidate, strictTracker, &slots)
+	}
+	decision, classifierUsed, classifierDegraded := c.evaluateReadOnlySlots(r.Context(), slots)
+	if !strictOpaque && decision.Action == ActionAllow {
 		return nil, nil
 	}
 
@@ -123,22 +134,23 @@ func (c *airlockCore) inspectQueryString(r *http.Request) (*inspectedRequest, *a
 	return inspected, rej
 }
 
-func collectQueryInspectionCandidates(rawQuery string) ([]string, bool) {
+func collectQueryInspectionCandidates(rawQuery string) ([]string, bool, bool) {
 	values, err := url.ParseQuery(rawQuery)
 	if err != nil {
-		return nil, false
+		return nil, false, false
 	}
 	pathUnescaped, err := url.PathUnescape(rawQuery)
 	if err != nil {
-		return nil, false
+		return nil, false, false
 	}
 	queryUnescaped, err := url.QueryUnescape(rawQuery)
 	if err != nil {
-		return nil, false
+		return nil, false, false
 	}
 
 	seen := make(map[string]struct{}, 4+len(values)*2)
 	candidates := make([]string, 0, 4+len(values)*2)
+	depthExceeded := false
 	add := func(s string) {
 		if s == "" {
 			return
@@ -149,20 +161,57 @@ func collectQueryInspectionCandidates(rawQuery string) ([]string, bool) {
 		seen[s] = struct{}{}
 		candidates = append(candidates, s)
 	}
-	addWithNestedDecode := func(s string) {
-		add(s)
-		cur := s
-		for range 2 {
-			if !strings.Contains(cur, "%") {
-				break
-			}
-			next, decErr := url.QueryUnescape(cur)
-			if decErr != nil || next == cur {
-				break
-			}
-			add(next)
-			cur = next
+	var addEncoded func(s string, depth int)
+	addEncoded = func(s string, depth int) {
+		if s == "" {
+			return
 		}
+		if depth > maxBase64DecodeDepth {
+			depthExceeded = true
+			return
+		}
+		add(s)
+		if hasZeroWidthFormatRune(s) {
+			if stripped := stripZeroWidthFormatRunes(s); stripped != "" && stripped != s {
+				addEncoded(stripped, depth)
+			}
+		}
+		if unescaped, changed := unescapeJSONUnicodeEscapes(s); changed {
+			addEncoded(unescaped, depth+1)
+		}
+		if containsDataSchemeASCII(s) {
+			for _, cand := range findInspectionDataURICandidates(s) {
+				if _, dec, ok := decodeDataURI(cand.raw); ok && isValidAuditableTextBytes(dec) {
+					addEncoded(string(dec), depth+1)
+				}
+			}
+		}
+		if looksLikeStandaloneBase64(s) {
+			if decoded, ok := decodeBoundedBase64(s); ok {
+				if isValidAuditableTextBytes(decoded) {
+					addEncoded(string(decoded), depth+1)
+				} else {
+					if utf16Text, ok16 := decodeUTF16TextIfLikely(decoded); ok16 {
+						addEncoded(utf16Text, depth+1)
+					}
+					if utf32Text, ok32 := decodeUTF32TextIfLikely(decoded); ok32 {
+						addEncoded(utf32Text, depth+1)
+					}
+					for _, run := range extractPrintableTextRuns(decoded) {
+						addEncoded(run, depth+1)
+					}
+				}
+			}
+		}
+	}
+	addWithNestedDecode := func(s string) {
+		addEncoded(s, 0)
+		// Layer 1 occurred in url.ParseQuery/QueryUnescape/PathUnescape;
+		// lenient nested decoding covers layers 2 and 3 even with malformed
+		// %ZZ tails and sets depthExceeded if a 4th layer still decodes.
+		appendNestedQueryPercentDecodes(s, func(next string) {
+			addEncoded(next, 0)
+		}, &depthExceeded)
 	}
 
 	add(rawQuery)
@@ -180,7 +229,7 @@ func collectQueryInspectionCandidates(rawQuery string) ([]string, bool) {
 			addWithNestedDecode(v)
 		}
 	}
-	return candidates, true
+	return candidates, depthExceeded, true
 }
 
 func (c *airlockCore) buildGuardRejection(

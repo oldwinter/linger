@@ -361,14 +361,20 @@ func (e AgentChangeConfirmationChangeField) Valid() bool {
 
 // Defines values for AgentChangeDecisionViewAction.
 const (
-	AgentChangeConfirmationActionCreate AgentChangeDecisionViewAction = "create"
-	AgentChangeConfirmationActionUpdate AgentChangeDecisionViewAction = "update"
+	AgentChangeConfirmationActionCreate       AgentChangeDecisionViewAction = "create"
+	AgentChangeConfirmationActionSkillInstall AgentChangeDecisionViewAction = "skill_install"
+	AgentChangeConfirmationActionSkillPublish AgentChangeDecisionViewAction = "skill_publish"
+	AgentChangeConfirmationActionUpdate       AgentChangeDecisionViewAction = "update"
 )
 
 // Valid indicates whether the value is a known member of the AgentChangeDecisionViewAction enum.
 func (e AgentChangeDecisionViewAction) Valid() bool {
 	switch e {
 	case AgentChangeConfirmationActionCreate:
+		return true
+	case AgentChangeConfirmationActionSkillInstall:
+		return true
+	case AgentChangeConfirmationActionSkillPublish:
 		return true
 	case AgentChangeConfirmationActionUpdate:
 		return true
@@ -962,6 +968,24 @@ func (e AgentRuntimeActivityOutcome) Valid() bool {
 	}
 }
 
+// Defines values for AgentRuntimeActivityStartedEventToolActivityKind.
+const (
+	Python AgentRuntimeActivityStartedEventToolActivityKind = "python"
+	Shell  AgentRuntimeActivityStartedEventToolActivityKind = "shell"
+)
+
+// Valid indicates whether the value is a known member of the AgentRuntimeActivityStartedEventToolActivityKind enum.
+func (e AgentRuntimeActivityStartedEventToolActivityKind) Valid() bool {
+	switch e {
+	case Python:
+		return true
+	case Shell:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for AgentRuntimeCreatePlacementType.
 const (
 	AgentRuntimeCreatePlacementTypeLocal AgentRuntimeCreatePlacementType = "local"
@@ -1109,6 +1133,51 @@ func (e AgentRuntimeLastUsageSource) Valid() bool {
 	case AgentRuntimeLastUsageSourceNativeStep:
 		return true
 	case AgentRuntimeLastUsageSourceTranscriptStep:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AgentRuntimeMcpDiagnosisStatus.
+const (
+	AgentRuntimeMcpDiagnosisStatusDegraded AgentRuntimeMcpDiagnosisStatus = "degraded"
+	AgentRuntimeMcpDiagnosisStatusHealthy  AgentRuntimeMcpDiagnosisStatus = "healthy"
+)
+
+// Valid indicates whether the value is a known member of the AgentRuntimeMcpDiagnosisStatus enum.
+func (e AgentRuntimeMcpDiagnosisStatus) Valid() bool {
+	switch e {
+	case AgentRuntimeMcpDiagnosisStatusDegraded:
+		return true
+	case AgentRuntimeMcpDiagnosisStatusHealthy:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AgentRuntimeMcpFailureReason.
+const (
+	AgentRuntimeMcpFailureReasonCredentialsMissing AgentRuntimeMcpFailureReason = "credentials_missing"
+	AgentRuntimeMcpFailureReasonPolicyBlocked      AgentRuntimeMcpFailureReason = "policy_blocked"
+	AgentRuntimeMcpFailureReasonStartFailed        AgentRuntimeMcpFailureReason = "start_failed"
+	AgentRuntimeMcpFailureReasonTimeout            AgentRuntimeMcpFailureReason = "timeout"
+	AgentRuntimeMcpFailureReasonToolsChanged       AgentRuntimeMcpFailureReason = "tools_changed"
+)
+
+// Valid indicates whether the value is a known member of the AgentRuntimeMcpFailureReason enum.
+func (e AgentRuntimeMcpFailureReason) Valid() bool {
+	switch e {
+	case AgentRuntimeMcpFailureReasonCredentialsMissing:
+		return true
+	case AgentRuntimeMcpFailureReasonPolicyBlocked:
+		return true
+	case AgentRuntimeMcpFailureReasonStartFailed:
+		return true
+	case AgentRuntimeMcpFailureReasonTimeout:
+		return true
+	case AgentRuntimeMcpFailureReasonToolsChanged:
 		return true
 	default:
 		return false
@@ -1559,12 +1628,36 @@ func (e AntigravityStorageMode) Valid() bool {
 	}
 }
 
+// Defines values for AutoReviewBreakerAlertKind.
+const (
+	AutoReviewBreakerAlertKindExplicitDenial    AutoReviewBreakerAlertKind = "explicit_denial"
+	AutoReviewBreakerAlertKindRateLimitCooldown AutoReviewBreakerAlertKind = "rate_limit_cooldown"
+	AutoReviewBreakerAlertKindTransientHalt     AutoReviewBreakerAlertKind = "transient_halt"
+)
+
+// Valid indicates whether the value is a known member of the AutoReviewBreakerAlertKind enum.
+func (e AutoReviewBreakerAlertKind) Valid() bool {
+	switch e {
+	case AutoReviewBreakerAlertKindExplicitDenial:
+		return true
+	case AutoReviewBreakerAlertKindRateLimitCooldown:
+		return true
+	case AutoReviewBreakerAlertKindTransientHalt:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for AutoReviewBreakerAlertReason.
 const (
-	AutoReviewBreakerReasonConsecutiveHttp     AutoReviewBreakerAlertReason = "consecutive_429_403"
-	AutoReviewBreakerReasonHourQuota           AutoReviewBreakerAlertReason = "hour_quota_exceeded"
-	AutoReviewBreakerReasonMinuteQuota         AutoReviewBreakerAlertReason = "minute_quota_exceeded"
-	AutoReviewBreakerReasonUpstreamRateLimited AutoReviewBreakerAlertReason = "upstream_rate_limited"
+	AutoReviewBreakerReasonConsecutiveHttp          AutoReviewBreakerAlertReason = "consecutive_429_403"
+	AutoReviewBreakerReasonConsecutiveUpstreamError AutoReviewBreakerAlertReason = "consecutive_upstream_error"
+	AutoReviewBreakerReasonExplicitDenial           AutoReviewBreakerAlertReason = "explicit_denial"
+	AutoReviewBreakerReasonHourQuota                AutoReviewBreakerAlertReason = "hour_quota_exceeded"
+	AutoReviewBreakerReasonMinuteQuota              AutoReviewBreakerAlertReason = "minute_quota_exceeded"
+	AutoReviewBreakerReasonTransientLimit           AutoReviewBreakerAlertReason = "transient_limit"
+	AutoReviewBreakerReasonUpstreamRateLimited      AutoReviewBreakerAlertReason = "upstream_rate_limited"
 )
 
 // Valid indicates whether the value is a known member of the AutoReviewBreakerAlertReason enum.
@@ -1572,11 +1665,35 @@ func (e AutoReviewBreakerAlertReason) Valid() bool {
 	switch e {
 	case AutoReviewBreakerReasonConsecutiveHttp:
 		return true
+	case AutoReviewBreakerReasonConsecutiveUpstreamError:
+		return true
+	case AutoReviewBreakerReasonExplicitDenial:
+		return true
 	case AutoReviewBreakerReasonHourQuota:
 		return true
 	case AutoReviewBreakerReasonMinuteQuota:
 		return true
+	case AutoReviewBreakerReasonTransientLimit:
+		return true
 	case AutoReviewBreakerReasonUpstreamRateLimited:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AutoReviewBreakerAlertState.
+const (
+	AutoReviewBreakerAlertStateCooldown AutoReviewBreakerAlertState = "cooldown"
+	AutoReviewBreakerAlertStateHalted   AutoReviewBreakerAlertState = "halted"
+)
+
+// Valid indicates whether the value is a known member of the AutoReviewBreakerAlertState enum.
+func (e AutoReviewBreakerAlertState) Valid() bool {
+	switch e {
+	case AutoReviewBreakerAlertStateCooldown:
+		return true
+	case AutoReviewBreakerAlertStateHalted:
 		return true
 	default:
 		return false
@@ -6160,16 +6277,16 @@ func (e HerdrCoreTerminalStatusState) Valid() bool {
 
 // Defines values for HerdrCoreWorktreeTreeEntryKind.
 const (
-	Dir  HerdrCoreWorktreeTreeEntryKind = "dir"
-	File HerdrCoreWorktreeTreeEntryKind = "file"
+	HerdrCoreWorktreeTreeEntryKindDir  HerdrCoreWorktreeTreeEntryKind = "dir"
+	HerdrCoreWorktreeTreeEntryKindFile HerdrCoreWorktreeTreeEntryKind = "file"
 )
 
 // Valid indicates whether the value is a known member of the HerdrCoreWorktreeTreeEntryKind enum.
 func (e HerdrCoreWorktreeTreeEntryKind) Valid() bool {
 	switch e {
-	case Dir:
+	case HerdrCoreWorktreeTreeEntryKindDir:
 		return true
-	case File:
+	case HerdrCoreWorktreeTreeEntryKindFile:
 		return true
 	default:
 		return false
@@ -6218,18 +6335,90 @@ func (e HubSearchResultHub) Valid() bool {
 	}
 }
 
+// Defines values for IMChannelAuthChallengeType.
+const (
+	IMChannelAuthChallengeTypeCode IMChannelAuthChallengeType = "code"
+	IMChannelAuthChallengeTypeQr   IMChannelAuthChallengeType = "qr"
+	IMChannelAuthChallengeTypeUrl  IMChannelAuthChallengeType = "url"
+	IMChannelAuthChallengeTypeView IMChannelAuthChallengeType = "view"
+)
+
+// Valid indicates whether the value is a known member of the IMChannelAuthChallengeType enum.
+func (e IMChannelAuthChallengeType) Valid() bool {
+	switch e {
+	case IMChannelAuthChallengeTypeCode:
+		return true
+	case IMChannelAuthChallengeTypeQr:
+		return true
+	case IMChannelAuthChallengeTypeUrl:
+		return true
+	case IMChannelAuthChallengeTypeView:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for IMChannelBindingRegion.
 const (
-	IMChannelBindingRegionFeishu IMChannelBindingRegion = "feishu"
-	IMChannelBindingRegionLark   IMChannelBindingRegion = "lark"
+	Feishu IMChannelBindingRegion = "feishu"
+	Lark   IMChannelBindingRegion = "lark"
 )
 
 // Valid indicates whether the value is a known member of the IMChannelBindingRegion enum.
 func (e IMChannelBindingRegion) Valid() bool {
 	switch e {
-	case IMChannelBindingRegionFeishu:
+	case Feishu:
 		return true
-	case IMChannelBindingRegionLark:
+	case Lark:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for IMChannelPairingComponentTone.
+const (
+	IMChannelPairingComponentToneError IMChannelPairingComponentTone = "error"
+	IMChannelPairingComponentToneInfo  IMChannelPairingComponentTone = "info"
+)
+
+// Valid indicates whether the value is a known member of the IMChannelPairingComponentTone enum.
+func (e IMChannelPairingComponentTone) Valid() bool {
+	switch e {
+	case IMChannelPairingComponentToneError:
+		return true
+	case IMChannelPairingComponentToneInfo:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for IMChannelPairingComponentType.
+const (
+	Confirm IMChannelPairingComponentType = "confirm"
+	Input   IMChannelPairingComponentType = "input"
+	Link    IMChannelPairingComponentType = "link"
+	Notice  IMChannelPairingComponentType = "notice"
+	Qr      IMChannelPairingComponentType = "qr"
+	Select  IMChannelPairingComponentType = "select"
+)
+
+// Valid indicates whether the value is a known member of the IMChannelPairingComponentType enum.
+func (e IMChannelPairingComponentType) Valid() bool {
+	switch e {
+	case Confirm:
+		return true
+	case Input:
+		return true
+	case Link:
+		return true
+	case Notice:
+		return true
+	case Qr:
+		return true
+	case Select:
 		return true
 	default:
 		return false
@@ -6244,6 +6433,9 @@ const (
 	IMChannelPairingStatusNeedVerifyCode    IMChannelPairingStatus = "need_verify_code"
 	IMChannelPairingStatusScanned           IMChannelPairingStatus = "scanned"
 	IMChannelPairingStatusVerifyCodeBlocked IMChannelPairingStatus = "verify_code_blocked"
+	IMChannelPairingStatusWaiting           IMChannelPairingStatus = "waiting"
+	IMChannelPairingStatusWaitingAction     IMChannelPairingStatus = "waiting_action"
+	IMChannelPairingStatusWaitingBrowser    IMChannelPairingStatus = "waiting_browser"
 	IMChannelPairingStatusWaitingScan       IMChannelPairingStatus = "waiting_scan"
 )
 
@@ -6262,6 +6454,12 @@ func (e IMChannelPairingStatus) Valid() bool {
 		return true
 	case IMChannelPairingStatusVerifyCodeBlocked:
 		return true
+	case IMChannelPairingStatusWaiting:
+		return true
+	case IMChannelPairingStatusWaitingAction:
+		return true
+	case IMChannelPairingStatusWaitingBrowser:
+		return true
 	case IMChannelPairingStatusWaitingScan:
 		return true
 	default:
@@ -6269,36 +6467,39 @@ func (e IMChannelPairingStatus) Valid() bool {
 	}
 }
 
-// Defines values for IMChannelProvider.
+// Defines values for IMChannelPluginCapabilities.
 const (
-	IMChannelProviderDingtalk   IMChannelProvider = "dingtalk"
-	IMChannelProviderDiscord    IMChannelProvider = "discord"
-	IMChannelProviderFeishu     IMChannelProvider = "feishu"
-	IMChannelProviderMatrix     IMChannelProvider = "matrix"
-	IMChannelProviderMattermost IMChannelProvider = "mattermost"
-	IMChannelProviderSlack      IMChannelProvider = "slack"
-	IMChannelProviderTelegram   IMChannelProvider = "telegram"
-	IMChannelProviderWechat     IMChannelProvider = "wechat"
+	IMChannelPluginCapabilitiesFile   IMChannelPluginCapabilities = "file"
+	IMChannelPluginCapabilitiesImage  IMChannelPluginCapabilities = "image"
+	IMChannelPluginCapabilitiesText   IMChannelPluginCapabilities = "text"
+	IMChannelPluginCapabilitiesTyping IMChannelPluginCapabilities = "typing"
 )
 
-// Valid indicates whether the value is a known member of the IMChannelProvider enum.
-func (e IMChannelProvider) Valid() bool {
+// Valid indicates whether the value is a known member of the IMChannelPluginCapabilities enum.
+func (e IMChannelPluginCapabilities) Valid() bool {
 	switch e {
-	case IMChannelProviderDingtalk:
+	case IMChannelPluginCapabilitiesFile:
 		return true
-	case IMChannelProviderDiscord:
+	case IMChannelPluginCapabilitiesImage:
 		return true
-	case IMChannelProviderFeishu:
+	case IMChannelPluginCapabilitiesText:
 		return true
-	case IMChannelProviderMatrix:
+	case IMChannelPluginCapabilitiesTyping:
 		return true
-	case IMChannelProviderMattermost:
-		return true
-	case IMChannelProviderSlack:
-		return true
-	case IMChannelProviderTelegram:
-		return true
-	case IMChannelProviderWechat:
+	default:
+		return false
+	}
+}
+
+// Defines values for IMChannelPluginPairingHint.
+const (
+	Scan IMChannelPluginPairingHint = "scan"
+)
+
+// Valid indicates whether the value is a known member of the IMChannelPluginPairingHint enum.
+func (e IMChannelPluginPairingHint) Valid() bool {
+	switch e {
+	case Scan:
 		return true
 	default:
 		return false
@@ -7274,6 +7475,84 @@ func (e LocalComputerStatus) Valid() bool {
 	case LocalComputerStatusOffline:
 		return true
 	case LocalComputerStatusOnline:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for LocalComputerPluginChannelsCapabilities.
+const (
+	File   LocalComputerPluginChannelsCapabilities = "file"
+	Image  LocalComputerPluginChannelsCapabilities = "image"
+	Text   LocalComputerPluginChannelsCapabilities = "text"
+	Typing LocalComputerPluginChannelsCapabilities = "typing"
+)
+
+// Valid indicates whether the value is a known member of the LocalComputerPluginChannelsCapabilities enum.
+func (e LocalComputerPluginChannelsCapabilities) Valid() bool {
+	switch e {
+	case File:
+		return true
+	case Image:
+		return true
+	case Text:
+		return true
+	case Typing:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for LocalComputerPluginChannelsStatus.
+const (
+	LocalComputerPluginChannelsStatusAuthenticationRequired LocalComputerPluginChannelsStatus = "authentication_required"
+	LocalComputerPluginChannelsStatusBlocked                LocalComputerPluginChannelsStatus = "blocked"
+	LocalComputerPluginChannelsStatusDisabled               LocalComputerPluginChannelsStatus = "disabled"
+	LocalComputerPluginChannelsStatusError                  LocalComputerPluginChannelsStatus = "error"
+	LocalComputerPluginChannelsStatusNotInstalled           LocalComputerPluginChannelsStatus = "not_installed"
+	LocalComputerPluginChannelsStatusPairable               LocalComputerPluginChannelsStatus = "pairable"
+)
+
+// Valid indicates whether the value is a known member of the LocalComputerPluginChannelsStatus enum.
+func (e LocalComputerPluginChannelsStatus) Valid() bool {
+	switch e {
+	case LocalComputerPluginChannelsStatusAuthenticationRequired:
+		return true
+	case LocalComputerPluginChannelsStatusBlocked:
+		return true
+	case LocalComputerPluginChannelsStatusDisabled:
+		return true
+	case LocalComputerPluginChannelsStatusError:
+		return true
+	case LocalComputerPluginChannelsStatusNotInstalled:
+		return true
+	case LocalComputerPluginChannelsStatusPairable:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for LocalComputerPluginSignIn.
+const (
+	LocalComputerPluginSignInAvailable LocalComputerPluginSignIn = "available"
+	LocalComputerPluginSignInFailed    LocalComputerPluginSignIn = "failed"
+	LocalComputerPluginSignInPending   LocalComputerPluginSignIn = "pending"
+	LocalComputerPluginSignInSignedIn  LocalComputerPluginSignIn = "signed_in"
+)
+
+// Valid indicates whether the value is a known member of the LocalComputerPluginSignIn enum.
+func (e LocalComputerPluginSignIn) Valid() bool {
+	switch e {
+	case LocalComputerPluginSignInAvailable:
+		return true
+	case LocalComputerPluginSignInFailed:
+		return true
+	case LocalComputerPluginSignInPending:
+		return true
+	case LocalComputerPluginSignInSignedIn:
 		return true
 	default:
 		return false
@@ -9737,6 +10016,72 @@ func (e LocalPerfRollupResponseWindow) Valid() bool {
 	}
 }
 
+// Defines values for LocalPluginDiagnosticErrorCode.
+const (
+	PluginCredentialsLocked             LocalPluginDiagnosticErrorCode = "PLUGIN_CREDENTIALS_LOCKED"
+	PluginPackageUnverified             LocalPluginDiagnosticErrorCode = "PLUGIN_PACKAGE_UNVERIFIED"
+	PluginRuntimeAuthenticationRequired LocalPluginDiagnosticErrorCode = "RUNTIME_AUTHENTICATION_REQUIRED"
+	PluginRuntimeDiagnosticFailed       LocalPluginDiagnosticErrorCode = "RUNTIME_DIAGNOSTIC_FAILED"
+	PluginRuntimeIncompatible           LocalPluginDiagnosticErrorCode = "RUNTIME_INCOMPATIBLE"
+	PluginRuntimeNotInstalled           LocalPluginDiagnosticErrorCode = "RUNTIME_NOT_INSTALLED"
+)
+
+// Valid indicates whether the value is a known member of the LocalPluginDiagnosticErrorCode enum.
+func (e LocalPluginDiagnosticErrorCode) Valid() bool {
+	switch e {
+	case PluginCredentialsLocked:
+		return true
+	case PluginPackageUnverified:
+		return true
+	case PluginRuntimeAuthenticationRequired:
+		return true
+	case PluginRuntimeDiagnosticFailed:
+		return true
+	case PluginRuntimeIncompatible:
+		return true
+	case PluginRuntimeNotInstalled:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for LocalPluginStatus.
+const (
+	LocalPluginStatusAuthenticationRequired LocalPluginStatus = "authentication_required"
+	LocalPluginStatusDisabled               LocalPluginStatus = "disabled"
+	LocalPluginStatusDiscovered             LocalPluginStatus = "discovered"
+	LocalPluginStatusError                  LocalPluginStatus = "error"
+	LocalPluginStatusIncompatible           LocalPluginStatus = "incompatible"
+	LocalPluginStatusNotInstalled           LocalPluginStatus = "not_installed"
+	LocalPluginStatusReady                  LocalPluginStatus = "ready"
+	LocalPluginStatusUnknown                LocalPluginStatus = "unknown"
+)
+
+// Valid indicates whether the value is a known member of the LocalPluginStatus enum.
+func (e LocalPluginStatus) Valid() bool {
+	switch e {
+	case LocalPluginStatusAuthenticationRequired:
+		return true
+	case LocalPluginStatusDisabled:
+		return true
+	case LocalPluginStatusDiscovered:
+		return true
+	case LocalPluginStatusError:
+		return true
+	case LocalPluginStatusIncompatible:
+		return true
+	case LocalPluginStatusNotInstalled:
+		return true
+	case LocalPluginStatusReady:
+		return true
+	case LocalPluginStatusUnknown:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for LocalRuntimeDiagnosticErrorCode.
 const (
 	LocalRuntimeDiagnosticErrorCodeLOCALCOMPUTEROFFLINE          LocalRuntimeDiagnosticErrorCode = "LOCAL_COMPUTER_OFFLINE"
@@ -9844,76 +10189,76 @@ func (e LocalRuntimeHealthTrigger) Valid() bool {
 
 // Defines values for LocalRuntimeHealthObservationEvidence.
 const (
-	AmbiguousOperationEvidence   LocalRuntimeHealthObservationEvidence = "ambiguous_operation_evidence"
-	AuthenticationRequired       LocalRuntimeHealthObservationEvidence = "authentication_required"
-	CapabilityNotDefault         LocalRuntimeHealthObservationEvidence = "capability_not_default"
-	CatalogAvailable             LocalRuntimeHealthObservationEvidence = "catalog_available"
-	CatalogMissing               LocalRuntimeHealthObservationEvidence = "catalog_missing"
-	DefaultExecutionMarker       LocalRuntimeHealthObservationEvidence = "default_execution_marker"
-	Incompatible                 LocalRuntimeHealthObservationEvidence = "incompatible"
-	InsufficientTerminalEvidence LocalRuntimeHealthObservationEvidence = "insufficient_terminal_evidence"
-	IsolatedChannelOnly          LocalRuntimeHealthObservationEvidence = "isolated_channel_only"
-	IsolationUnverified          LocalRuntimeHealthObservationEvidence = "isolation_unverified"
-	NoIsolationResult            LocalRuntimeHealthObservationEvidence = "no_isolation_result"
-	NoScratchResult              LocalRuntimeHealthObservationEvidence = "no_scratch_result"
-	NotInstalled                 LocalRuntimeHealthObservationEvidence = "not_installed"
-	ReadOnlyDenial               LocalRuntimeHealthObservationEvidence = "read_only_denial"
-	ReadOnlyDenialMissing        LocalRuntimeHealthObservationEvidence = "read_only_denial_missing"
-	RuntimeError                 LocalRuntimeHealthObservationEvidence = "runtime_error"
-	ScratchReadFailed            LocalRuntimeHealthObservationEvidence = "scratch_read_failed"
-	ScratchRoundTrip             LocalRuntimeHealthObservationEvidence = "scratch_round_trip"
-	ScratchUnavailable           LocalRuntimeHealthObservationEvidence = "scratch_unavailable"
-	ScratchWriteFailed           LocalRuntimeHealthObservationEvidence = "scratch_write_failed"
-	StatusUnreported             LocalRuntimeHealthObservationEvidence = "status_unreported"
-	TerminalEvidence             LocalRuntimeHealthObservationEvidence = "terminal_evidence"
+	LocalRuntimeHealthObservationEvidenceAmbiguousOperationEvidence   LocalRuntimeHealthObservationEvidence = "ambiguous_operation_evidence"
+	LocalRuntimeHealthObservationEvidenceAuthenticationRequired       LocalRuntimeHealthObservationEvidence = "authentication_required"
+	LocalRuntimeHealthObservationEvidenceCapabilityNotDefault         LocalRuntimeHealthObservationEvidence = "capability_not_default"
+	LocalRuntimeHealthObservationEvidenceCatalogAvailable             LocalRuntimeHealthObservationEvidence = "catalog_available"
+	LocalRuntimeHealthObservationEvidenceCatalogMissing               LocalRuntimeHealthObservationEvidence = "catalog_missing"
+	LocalRuntimeHealthObservationEvidenceDefaultExecutionMarker       LocalRuntimeHealthObservationEvidence = "default_execution_marker"
+	LocalRuntimeHealthObservationEvidenceIncompatible                 LocalRuntimeHealthObservationEvidence = "incompatible"
+	LocalRuntimeHealthObservationEvidenceInsufficientTerminalEvidence LocalRuntimeHealthObservationEvidence = "insufficient_terminal_evidence"
+	LocalRuntimeHealthObservationEvidenceIsolatedChannelOnly          LocalRuntimeHealthObservationEvidence = "isolated_channel_only"
+	LocalRuntimeHealthObservationEvidenceIsolationUnverified          LocalRuntimeHealthObservationEvidence = "isolation_unverified"
+	LocalRuntimeHealthObservationEvidenceNoIsolationResult            LocalRuntimeHealthObservationEvidence = "no_isolation_result"
+	LocalRuntimeHealthObservationEvidenceNoScratchResult              LocalRuntimeHealthObservationEvidence = "no_scratch_result"
+	LocalRuntimeHealthObservationEvidenceNotInstalled                 LocalRuntimeHealthObservationEvidence = "not_installed"
+	LocalRuntimeHealthObservationEvidenceReadOnlyDenial               LocalRuntimeHealthObservationEvidence = "read_only_denial"
+	LocalRuntimeHealthObservationEvidenceReadOnlyDenialMissing        LocalRuntimeHealthObservationEvidence = "read_only_denial_missing"
+	LocalRuntimeHealthObservationEvidenceRuntimeError                 LocalRuntimeHealthObservationEvidence = "runtime_error"
+	LocalRuntimeHealthObservationEvidenceScratchReadFailed            LocalRuntimeHealthObservationEvidence = "scratch_read_failed"
+	LocalRuntimeHealthObservationEvidenceScratchRoundTrip             LocalRuntimeHealthObservationEvidence = "scratch_round_trip"
+	LocalRuntimeHealthObservationEvidenceScratchUnavailable           LocalRuntimeHealthObservationEvidence = "scratch_unavailable"
+	LocalRuntimeHealthObservationEvidenceScratchWriteFailed           LocalRuntimeHealthObservationEvidence = "scratch_write_failed"
+	LocalRuntimeHealthObservationEvidenceStatusUnreported             LocalRuntimeHealthObservationEvidence = "status_unreported"
+	LocalRuntimeHealthObservationEvidenceTerminalEvidence             LocalRuntimeHealthObservationEvidence = "terminal_evidence"
 )
 
 // Valid indicates whether the value is a known member of the LocalRuntimeHealthObservationEvidence enum.
 func (e LocalRuntimeHealthObservationEvidence) Valid() bool {
 	switch e {
-	case AmbiguousOperationEvidence:
+	case LocalRuntimeHealthObservationEvidenceAmbiguousOperationEvidence:
 		return true
-	case AuthenticationRequired:
+	case LocalRuntimeHealthObservationEvidenceAuthenticationRequired:
 		return true
-	case CapabilityNotDefault:
+	case LocalRuntimeHealthObservationEvidenceCapabilityNotDefault:
 		return true
-	case CatalogAvailable:
+	case LocalRuntimeHealthObservationEvidenceCatalogAvailable:
 		return true
-	case CatalogMissing:
+	case LocalRuntimeHealthObservationEvidenceCatalogMissing:
 		return true
-	case DefaultExecutionMarker:
+	case LocalRuntimeHealthObservationEvidenceDefaultExecutionMarker:
 		return true
-	case Incompatible:
+	case LocalRuntimeHealthObservationEvidenceIncompatible:
 		return true
-	case InsufficientTerminalEvidence:
+	case LocalRuntimeHealthObservationEvidenceInsufficientTerminalEvidence:
 		return true
-	case IsolatedChannelOnly:
+	case LocalRuntimeHealthObservationEvidenceIsolatedChannelOnly:
 		return true
-	case IsolationUnverified:
+	case LocalRuntimeHealthObservationEvidenceIsolationUnverified:
 		return true
-	case NoIsolationResult:
+	case LocalRuntimeHealthObservationEvidenceNoIsolationResult:
 		return true
-	case NoScratchResult:
+	case LocalRuntimeHealthObservationEvidenceNoScratchResult:
 		return true
-	case NotInstalled:
+	case LocalRuntimeHealthObservationEvidenceNotInstalled:
 		return true
-	case ReadOnlyDenial:
+	case LocalRuntimeHealthObservationEvidenceReadOnlyDenial:
 		return true
-	case ReadOnlyDenialMissing:
+	case LocalRuntimeHealthObservationEvidenceReadOnlyDenialMissing:
 		return true
-	case RuntimeError:
+	case LocalRuntimeHealthObservationEvidenceRuntimeError:
 		return true
-	case ScratchReadFailed:
+	case LocalRuntimeHealthObservationEvidenceScratchReadFailed:
 		return true
-	case ScratchRoundTrip:
+	case LocalRuntimeHealthObservationEvidenceScratchRoundTrip:
 		return true
-	case ScratchUnavailable:
+	case LocalRuntimeHealthObservationEvidenceScratchUnavailable:
 		return true
-	case ScratchWriteFailed:
+	case LocalRuntimeHealthObservationEvidenceScratchWriteFailed:
 		return true
-	case StatusUnreported:
+	case LocalRuntimeHealthObservationEvidenceStatusUnreported:
 		return true
-	case TerminalEvidence:
+	case LocalRuntimeHealthObservationEvidenceTerminalEvidence:
 		return true
 	default:
 		return false
@@ -10042,6 +10387,7 @@ func (e LocalRuntimeHealthState) Valid() bool {
 
 // Defines values for LocalRuntimeType.
 const (
+	LocalRuntimeTypeAcp         LocalRuntimeType = "acp"
 	LocalRuntimeTypeAntigravity LocalRuntimeType = "antigravity"
 	LocalRuntimeTypeClaude      LocalRuntimeType = "claude"
 	LocalRuntimeTypeCodex       LocalRuntimeType = "codex"
@@ -10056,6 +10402,8 @@ const (
 // Valid indicates whether the value is a known member of the LocalRuntimeType enum.
 func (e LocalRuntimeType) Valid() bool {
 	switch e {
+	case LocalRuntimeTypeAcp:
+		return true
 	case LocalRuntimeTypeAntigravity:
 		return true
 	case LocalRuntimeTypeClaude:
@@ -11087,6 +11435,60 @@ func (e ManagedSetupRuntime) Valid() bool {
 	}
 }
 
+// Defines values for McpToolBaselineDiffEntryRiskLevel.
+const (
+	McpToolBaselineDiffEntryRiskLevelHigh McpToolBaselineDiffEntryRiskLevel = "high"
+	McpToolBaselineDiffEntryRiskLevelLow  McpToolBaselineDiffEntryRiskLevel = "low"
+)
+
+// Valid indicates whether the value is a known member of the McpToolBaselineDiffEntryRiskLevel enum.
+func (e McpToolBaselineDiffEntryRiskLevel) Valid() bool {
+	switch e {
+	case McpToolBaselineDiffEntryRiskLevelHigh:
+		return true
+	case McpToolBaselineDiffEntryRiskLevelLow:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for McpToolsBaselineApprovalConfirmationViewStatus.
+const (
+	McpToolsBaselineApprovalStatusApproved  McpToolsBaselineApprovalConfirmationViewStatus = "approved"
+	McpToolsBaselineApprovalStatusDenied    McpToolsBaselineApprovalConfirmationViewStatus = "denied"
+	McpToolsBaselineApprovalStatusExecuting McpToolsBaselineApprovalConfirmationViewStatus = "executing"
+	McpToolsBaselineApprovalStatusExpired   McpToolsBaselineApprovalConfirmationViewStatus = "expired"
+	McpToolsBaselineApprovalStatusFailed    McpToolsBaselineApprovalConfirmationViewStatus = "failed"
+	McpToolsBaselineApprovalStatusPending   McpToolsBaselineApprovalConfirmationViewStatus = "pending"
+	McpToolsBaselineApprovalStatusSucceeded McpToolsBaselineApprovalConfirmationViewStatus = "succeeded"
+	McpToolsBaselineApprovalStatusUnknown   McpToolsBaselineApprovalConfirmationViewStatus = "unknown"
+)
+
+// Valid indicates whether the value is a known member of the McpToolsBaselineApprovalConfirmationViewStatus enum.
+func (e McpToolsBaselineApprovalConfirmationViewStatus) Valid() bool {
+	switch e {
+	case McpToolsBaselineApprovalStatusApproved:
+		return true
+	case McpToolsBaselineApprovalStatusDenied:
+		return true
+	case McpToolsBaselineApprovalStatusExecuting:
+		return true
+	case McpToolsBaselineApprovalStatusExpired:
+		return true
+	case McpToolsBaselineApprovalStatusFailed:
+		return true
+	case McpToolsBaselineApprovalStatusPending:
+		return true
+	case McpToolsBaselineApprovalStatusSucceeded:
+		return true
+	case McpToolsBaselineApprovalStatusUnknown:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for MeetingCaptureSegmentStatus.
 const (
 	MeetingCaptureSegmentStatusFailed     MeetingCaptureSegmentStatus = "failed"
@@ -11944,19 +12346,23 @@ func (e OpsCanvasEdgeKind) Valid() bool {
 
 // Defines values for OpsCanvasHandoffRunStatus.
 const (
-	OpsCanvasHandoffRunStatusAwaitingApproval OpsCanvasHandoffRunStatus = "awaiting_approval"
-	OpsCanvasHandoffRunStatusBlockedCycle     OpsCanvasHandoffRunStatus = "blocked_cycle"
-	OpsCanvasHandoffRunStatusBlockedMaxHops   OpsCanvasHandoffRunStatus = "blocked_max_hops"
-	OpsCanvasHandoffRunStatusCancelled        OpsCanvasHandoffRunStatus = "cancelled"
-	OpsCanvasHandoffRunStatusDispatched       OpsCanvasHandoffRunStatus = "dispatched"
-	OpsCanvasHandoffRunStatusFailed           OpsCanvasHandoffRunStatus = "failed"
-	OpsCanvasHandoffRunStatusQueued           OpsCanvasHandoffRunStatus = "queued"
+	OpsCanvasHandoffRunStatusAwaitingApproval  OpsCanvasHandoffRunStatus = "awaiting_approval"
+	OpsCanvasHandoffRunStatusAwaitingReview    OpsCanvasHandoffRunStatus = "awaiting_review"
+	OpsCanvasHandoffRunStatusBlockedCycle      OpsCanvasHandoffRunStatus = "blocked_cycle"
+	OpsCanvasHandoffRunStatusBlockedMaxHops    OpsCanvasHandoffRunStatus = "blocked_max_hops"
+	OpsCanvasHandoffRunStatusCancelled         OpsCanvasHandoffRunStatus = "cancelled"
+	OpsCanvasHandoffRunStatusDispatched        OpsCanvasHandoffRunStatus = "dispatched"
+	OpsCanvasHandoffRunStatusFailed            OpsCanvasHandoffRunStatus = "failed"
+	OpsCanvasHandoffRunStatusNeedsYouEscalated OpsCanvasHandoffRunStatus = "needs_you_escalated"
+	OpsCanvasHandoffRunStatusQueued            OpsCanvasHandoffRunStatus = "queued"
 )
 
 // Valid indicates whether the value is a known member of the OpsCanvasHandoffRunStatus enum.
 func (e OpsCanvasHandoffRunStatus) Valid() bool {
 	switch e {
 	case OpsCanvasHandoffRunStatusAwaitingApproval:
+		return true
+	case OpsCanvasHandoffRunStatusAwaitingReview:
 		return true
 	case OpsCanvasHandoffRunStatusBlockedCycle:
 		return true
@@ -11967,6 +12373,8 @@ func (e OpsCanvasHandoffRunStatus) Valid() bool {
 	case OpsCanvasHandoffRunStatusDispatched:
 		return true
 	case OpsCanvasHandoffRunStatusFailed:
+		return true
+	case OpsCanvasHandoffRunStatusNeedsYouEscalated:
 		return true
 	case OpsCanvasHandoffRunStatusQueued:
 		return true
@@ -12173,6 +12581,45 @@ func (e OpsCanvasViewMode) Valid() bool {
 	case OpsCanvasViewModeLanes:
 		return true
 	case OpsCanvasViewModeTopology:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for OpsCanvasWorkflowDiffRiskLevel.
+const (
+	OpsCanvasWorkflowDiffRiskLevelElevated OpsCanvasWorkflowDiffRiskLevel = "elevated"
+	OpsCanvasWorkflowDiffRiskLevelLow      OpsCanvasWorkflowDiffRiskLevel = "low"
+)
+
+// Valid indicates whether the value is a known member of the OpsCanvasWorkflowDiffRiskLevel enum.
+func (e OpsCanvasWorkflowDiffRiskLevel) Valid() bool {
+	switch e {
+	case OpsCanvasWorkflowDiffRiskLevelElevated:
+		return true
+	case OpsCanvasWorkflowDiffRiskLevelLow:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for OpsCanvasWorkflowHandInKind.
+const (
+	OpsCanvasWorkflowHandInKindDocument OpsCanvasWorkflowHandInKind = "document"
+	OpsCanvasWorkflowHandInKindNote     OpsCanvasWorkflowHandInKind = "note"
+	OpsCanvasWorkflowHandInKindOutcome  OpsCanvasWorkflowHandInKind = "outcome"
+)
+
+// Valid indicates whether the value is a known member of the OpsCanvasWorkflowHandInKind enum.
+func (e OpsCanvasWorkflowHandInKind) Valid() bool {
+	switch e {
+	case OpsCanvasWorkflowHandInKindDocument:
+		return true
+	case OpsCanvasWorkflowHandInKindNote:
+		return true
+	case OpsCanvasWorkflowHandInKindOutcome:
 		return true
 	default:
 		return false
@@ -13166,6 +13613,171 @@ func (e PinnedWidgetSizePreset) Valid() bool {
 	}
 }
 
+// Defines values for PluginCapability.
+const (
+	PluginCapabilityChannel   PluginCapability = "channel"
+	PluginCapabilityConnector PluginCapability = "connector"
+	PluginCapabilityRuntime   PluginCapability = "runtime"
+	PluginCapabilitySkill     PluginCapability = "skill"
+)
+
+// Valid indicates whether the value is a known member of the PluginCapability enum.
+func (e PluginCapability) Valid() bool {
+	switch e {
+	case PluginCapabilityChannel:
+		return true
+	case PluginCapabilityConnector:
+		return true
+	case PluginCapabilityRuntime:
+		return true
+	case PluginCapabilitySkill:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for PluginConnectorAuthorization.
+const (
+	PluginConnectorAuthorizationExpired    PluginConnectorAuthorization = "expired"
+	PluginConnectorAuthorizationPartial    PluginConnectorAuthorization = "partial"
+	PluginConnectorAuthorizationReady      PluginConnectorAuthorization = "ready"
+	PluginConnectorAuthorizationRequired   PluginConnectorAuthorization = "required"
+	PluginConnectorAuthorizationUnverified PluginConnectorAuthorization = "unverified"
+)
+
+// Valid indicates whether the value is a known member of the PluginConnectorAuthorization enum.
+func (e PluginConnectorAuthorization) Valid() bool {
+	switch e {
+	case PluginConnectorAuthorizationExpired:
+		return true
+	case PluginConnectorAuthorizationPartial:
+		return true
+	case PluginConnectorAuthorizationReady:
+		return true
+	case PluginConnectorAuthorizationRequired:
+		return true
+	case PluginConnectorAuthorizationUnverified:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for PluginConnectorAuthorizationAttempt.
+const (
+	PluginConnectorAttemptFailed  PluginConnectorAuthorizationAttempt = "failed"
+	PluginConnectorAttemptPending PluginConnectorAuthorizationAttempt = "pending"
+)
+
+// Valid indicates whether the value is a known member of the PluginConnectorAuthorizationAttempt enum.
+func (e PluginConnectorAuthorizationAttempt) Valid() bool {
+	switch e {
+	case PluginConnectorAttemptFailed:
+		return true
+	case PluginConnectorAttemptPending:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for PluginConnectorTransport.
+const (
+	PluginConnectorTransportHTTP  PluginConnectorTransport = "http"
+	PluginConnectorTransportStdio PluginConnectorTransport = "stdio"
+)
+
+// Valid indicates whether the value is a known member of the PluginConnectorTransport enum.
+func (e PluginConnectorTransport) Valid() bool {
+	switch e {
+	case PluginConnectorTransportHTTP:
+		return true
+	case PluginConnectorTransportStdio:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for PluginErrorCode.
+const (
+	PluginErrorCodeAuthFailed           PluginErrorCode = "LOCAL_PLUGIN_AUTH_FAILED"
+	PluginErrorCodeForbidden            PluginErrorCode = "LOCAL_PLUGIN_FORBIDDEN"
+	PluginErrorCodeInvalidConfig        PluginErrorCode = "LOCAL_PLUGIN_INVALID_CONFIG"
+	PluginErrorCodeLocalComputerOffline PluginErrorCode = "LOCAL_COMPUTER_OFFLINE"
+	PluginErrorCodeNotFound             PluginErrorCode = "LOCAL_PLUGIN_NOT_FOUND"
+	PluginErrorCodeProbeFailed          PluginErrorCode = "LOCAL_PLUGIN_PROBE_FAILED"
+	PluginErrorCodeServiceUnavailable   PluginErrorCode = "LOCAL_PLUGIN_SERVICE_UNAVAILABLE"
+	PluginErrorCodeUnavailable          PluginErrorCode = "LOCAL_PLUGIN_UNAVAILABLE"
+	PluginErrorCodeUnconfirmed          PluginErrorCode = "LOCAL_PLUGIN_UNCONFIRMED"
+)
+
+// Valid indicates whether the value is a known member of the PluginErrorCode enum.
+func (e PluginErrorCode) Valid() bool {
+	switch e {
+	case PluginErrorCodeAuthFailed:
+		return true
+	case PluginErrorCodeForbidden:
+		return true
+	case PluginErrorCodeInvalidConfig:
+		return true
+	case PluginErrorCodeLocalComputerOffline:
+		return true
+	case PluginErrorCodeNotFound:
+		return true
+	case PluginErrorCodeProbeFailed:
+		return true
+	case PluginErrorCodeServiceUnavailable:
+		return true
+	case PluginErrorCodeUnavailable:
+		return true
+	case PluginErrorCodeUnconfirmed:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for PluginInstallState.
+const (
+	PluginInstallStateAvailable  PluginInstallState = "available"
+	PluginInstallStateFailed     PluginInstallState = "failed"
+	PluginInstallStateInstalling PluginInstallState = "installing"
+)
+
+// Valid indicates whether the value is a known member of the PluginInstallState enum.
+func (e PluginInstallState) Valid() bool {
+	switch e {
+	case PluginInstallStateAvailable:
+		return true
+	case PluginInstallStateFailed:
+		return true
+	case PluginInstallStateInstalling:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for PluginSource.
+const (
+	PluginSourceBuiltin PluginSource = "builtin"
+	PluginSourceLocal   PluginSource = "local"
+)
+
+// Valid indicates whether the value is a known member of the PluginSource enum.
+func (e PluginSource) Valid() bool {
+	switch e {
+	case PluginSourceBuiltin:
+		return true
+	case PluginSourceLocal:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for PrivacyClassifierEngine.
 const (
 	HotLlm PrivacyClassifierEngine = "hot_llm"
@@ -13769,45 +14381,6 @@ func (e RoomBackgroundTaskStatus) Valid() bool {
 	}
 }
 
-// Defines values for RoomChannel.
-const (
-	RoomChannelDingtalk   RoomChannel = "dingtalk"
-	RoomChannelDiscord    RoomChannel = "discord"
-	RoomChannelFeishu     RoomChannel = "feishu"
-	RoomChannelImessage   RoomChannel = "imessage"
-	RoomChannelMatrix     RoomChannel = "matrix"
-	RoomChannelMattermost RoomChannel = "mattermost"
-	RoomChannelSlack      RoomChannel = "slack"
-	RoomChannelTelegram   RoomChannel = "telegram"
-	RoomChannelWechat     RoomChannel = "wechat"
-)
-
-// Valid indicates whether the value is a known member of the RoomChannel enum.
-func (e RoomChannel) Valid() bool {
-	switch e {
-	case RoomChannelDingtalk:
-		return true
-	case RoomChannelDiscord:
-		return true
-	case RoomChannelFeishu:
-		return true
-	case RoomChannelImessage:
-		return true
-	case RoomChannelMatrix:
-		return true
-	case RoomChannelMattermost:
-		return true
-	case RoomChannelSlack:
-		return true
-	case RoomChannelTelegram:
-		return true
-	case RoomChannelWechat:
-		return true
-	default:
-		return false
-	}
-}
-
 // Defines values for RoomContextCompactRequestAction.
 const (
 	RoomContextCompactRequestActionCompact   RoomContextCompactRequestAction = "compact"
@@ -14336,6 +14909,24 @@ func (e RoomRunVisibilityKind) Valid() bool {
 	case Foreground:
 		return true
 	case Starting:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for RoomRunningActivityKind.
+const (
+	RoomRunningActivityKindPython RoomRunningActivityKind = "python"
+	RoomRunningActivityKindShell  RoomRunningActivityKind = "shell"
+)
+
+// Valid indicates whether the value is a known member of the RoomRunningActivityKind enum.
+func (e RoomRunningActivityKind) Valid() bool {
+	switch e {
+	case RoomRunningActivityKindPython:
+		return true
+	case RoomRunningActivityKindShell:
 		return true
 	default:
 		return false
@@ -15028,16 +15619,16 @@ func (e RoutineWeekday) Valid() bool {
 
 // Defines values for RuntimePermissionDecisionViewKind.
 const (
-	RuntimePermissionDecisionViewKindCode RuntimePermissionDecisionViewKind = "code"
-	RuntimePermissionDecisionViewKindGui  RuntimePermissionDecisionViewKind = "gui"
+	Code RuntimePermissionDecisionViewKind = "code"
+	Gui  RuntimePermissionDecisionViewKind = "gui"
 )
 
 // Valid indicates whether the value is a known member of the RuntimePermissionDecisionViewKind enum.
 func (e RuntimePermissionDecisionViewKind) Valid() bool {
 	switch e {
-	case RuntimePermissionDecisionViewKindCode:
+	case Code:
 		return true
-	case RuntimePermissionDecisionViewKindGui:
+	case Gui:
 		return true
 	default:
 		return false
@@ -15365,6 +15956,27 @@ func (e SideChatRunState) Valid() bool {
 	}
 }
 
+// Defines values for SkillAllowedToolsStatus.
+const (
+	SkillAllowedToolsStatusDeclared SkillAllowedToolsStatus = "declared"
+	SkillAllowedToolsStatusElevated SkillAllowedToolsStatus = "elevated"
+	SkillAllowedToolsStatusEmpty    SkillAllowedToolsStatus = "empty"
+)
+
+// Valid indicates whether the value is a known member of the SkillAllowedToolsStatus enum.
+func (e SkillAllowedToolsStatus) Valid() bool {
+	switch e {
+	case SkillAllowedToolsStatusDeclared:
+		return true
+	case SkillAllowedToolsStatusElevated:
+		return true
+	case SkillAllowedToolsStatusEmpty:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for SkillManifestAccessScope.
 const (
 	SkillManifestAccessScopeOwner    SkillManifestAccessScope = "owner"
@@ -15491,6 +16103,24 @@ func (e SkillRehearsalTrialStatus) Valid() bool {
 	case SkillTrialOK:
 		return true
 	case SkillTrialUnavailable:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for SkillReviewAction.
+const (
+	SkillReviewActionInstall SkillReviewAction = "install"
+	SkillReviewActionPublish SkillReviewAction = "publish"
+)
+
+// Valid indicates whether the value is a known member of the SkillReviewAction enum.
+func (e SkillReviewAction) Valid() bool {
+	switch e {
+	case SkillReviewActionInstall:
+		return true
+	case SkillReviewActionPublish:
 		return true
 	default:
 		return false
@@ -17494,25 +18124,25 @@ func (e VoiceSessionPurpose) Valid() bool {
 
 // Defines values for VoiceSessionStatus.
 const (
-	Closed       VoiceSessionStatus = "closed"
-	Closing      VoiceSessionStatus = "closing"
-	Connected    VoiceSessionStatus = "connected"
-	Provisioning VoiceSessionStatus = "provisioning"
-	Reconnecting VoiceSessionStatus = "reconnecting"
+	VoiceSessionStatusClosed       VoiceSessionStatus = "closed"
+	VoiceSessionStatusClosing      VoiceSessionStatus = "closing"
+	VoiceSessionStatusConnected    VoiceSessionStatus = "connected"
+	VoiceSessionStatusProvisioning VoiceSessionStatus = "provisioning"
+	VoiceSessionStatusReconnecting VoiceSessionStatus = "reconnecting"
 )
 
 // Valid indicates whether the value is a known member of the VoiceSessionStatus enum.
 func (e VoiceSessionStatus) Valid() bool {
 	switch e {
-	case Closed:
+	case VoiceSessionStatusClosed:
 		return true
-	case Closing:
+	case VoiceSessionStatusClosing:
 		return true
-	case Connected:
+	case VoiceSessionStatusConnected:
 		return true
-	case Provisioning:
+	case VoiceSessionStatusProvisioning:
 		return true
-	case Reconnecting:
+	case VoiceSessionStatusReconnecting:
 		return true
 	default:
 		return false
@@ -19641,13 +20271,16 @@ type AgentChangeConfirmationChange struct {
 // AgentChangeConfirmationChangeField defines model for AgentChangeConfirmationChange.Field.
 type AgentChangeConfirmationChangeField string
 
-// AgentChangeDecisionView The view of an agent_change decision: an Agent asked to create an Agent or to change an Agent's name, description, or prompt, which requires the Sponsor to approve it.
+// AgentChangeDecisionView The view of an agent_change decision: an Agent asked to create an Agent, change an Agent's name, description, or prompt, or publish/install a Skill package, which requires the Sponsor to approve it.
 type AgentChangeDecisionView struct {
 	Action AgentChangeDecisionViewAction `json:"action"`
 
 	// AgentName The changed Agent's current name, or the new Agent's name.
 	AgentName string                          `json:"agent_name"`
 	Changes   []AgentChangeConfirmationChange `json:"changes"`
+
+	// SkillReview Security review details for an Agent-triggered Skill publish or install confirmation card.
+	SkillReview *AgentSkillReviewView `json:"skill_review,omitempty"`
 
 	// TargetActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	TargetActorId *Id `json:"target_actor_id,omitempty"`
@@ -20504,8 +21137,14 @@ type AgentRuntimeActivityStartedEvent struct {
 	Kind     AgentRuntimeActivityKind      `json:"kind"`
 	Progress *AgentRuntimeActivityProgress `json:"progress,omitempty"`
 	Title    string                        `json:"title"`
-	Type     string                        `json:"type"`
+
+	// ToolActivityKind Optional bounded tool execution category (shell or python) preserved across redacted delegated Task presentations without exposing raw command strings, arguments, or secrets.
+	ToolActivityKind *AgentRuntimeActivityStartedEventToolActivityKind `json:"tool_activity_kind,omitempty"`
+	Type             string                                            `json:"type"`
 }
+
+// AgentRuntimeActivityStartedEventToolActivityKind Optional bounded tool execution category (shell or python) preserved across redacted delegated Task presentations without exposing raw command strings, arguments, or secrets.
+type AgentRuntimeActivityStartedEventToolActivityKind string
 
 // AgentRuntimeActivityUpdatedEvent defines model for AgentRuntimeActivityUpdatedEvent.
 type AgentRuntimeActivityUpdatedEvent struct {
@@ -20579,6 +21218,9 @@ type AgentRuntimeExecutionFailure struct {
 	// ExecutableOverrideSource Where an explicit custom executable override originated (environment variable or Computer config).
 	ExecutableOverrideSource *ExecutableOverrideSource `json:"executable_override_source,omitempty"`
 
+	// McpDiagnosis Bounded, sanitized MCP availability diagnosis scoped to the active Room and Agent.
+	McpDiagnosis *AgentRuntimeMcpDiagnosis `json:"mcp_diagnosis,omitempty"`
+
 	// ProfileId Optional subscription account profile identifier associated with the failure.
 	ProfileId *string `json:"profile_id,omitempty"`
 
@@ -20596,6 +21238,37 @@ type AgentRuntimeInt64 = string
 
 // AgentRuntimeLastUsageSource Verified single-step provenance of last_usage: native_step (per-request response on non-ACP runtimes), transcript_step (per-step transcript record on ACP runtimes), or context_used (single-step usage_update.used context reading). Omitted when unverified or scrubbed.
 type AgentRuntimeLastUsageSource string
+
+// AgentRuntimeMcpDiagnosis Bounded, sanitized MCP availability diagnosis scoped to the active Room and Agent.
+type AgentRuntimeMcpDiagnosis struct {
+	// AgentActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	AgentActorId *Id                               `json:"agent_actor_id,omitempty"`
+	Retryable    bool                              `json:"retryable"`
+	Servers      *[]AgentRuntimeMcpServerDiagnosis `json:"servers,omitempty"`
+
+	// SettingsRoute Safe relative Tenant settings route/anchor for inspecting this Agent's MCP configuration.
+	SettingsRoute *string `json:"settings_route,omitempty"`
+
+	// Status degraded when one or more bound MCP servers failed; healthy clears prior stale diagnosis.
+	Status AgentRuntimeMcpDiagnosisStatus `json:"status"`
+}
+
+// AgentRuntimeMcpDiagnosisStatus degraded when one or more bound MCP servers failed; healthy clears prior stale diagnosis.
+type AgentRuntimeMcpDiagnosisStatus string
+
+// AgentRuntimeMcpFailureReason Structured cause of a bound MCP server failure; never derived from prose matching.
+type AgentRuntimeMcpFailureReason string
+
+// AgentRuntimeMcpServerDiagnosis Sanitized per-server MCP failure diagnosis without tokens, secrets, or local file paths.
+type AgentRuntimeMcpServerDiagnosis struct {
+	Detail      *string `json:"detail,omitempty"`
+	DisplayName string  `json:"display_name"`
+
+	// Reason Structured cause of a bound MCP server failure; never derived from prose matching.
+	Reason    AgentRuntimeMcpFailureReason `json:"reason"`
+	Retryable bool                         `json:"retryable"`
+	ServerId  string                       `json:"server_id"`
+}
 
 // AgentRuntimePersistedPresentationEvent defines model for AgentRuntimePersistedPresentationEvent.
 type AgentRuntimePersistedPresentationEvent struct {
@@ -20726,17 +21399,25 @@ type AgentRuntimeUsageUpdatedEvent struct {
 	LastUsage        AgentRuntimeUsageTokenCounts        `json:"last_usage"`
 
 	// LastUsageSource Verified single-step provenance of last_usage: native_step (per-request response on non-ACP runtimes), transcript_step (per-step transcript record on ACP runtimes), or context_used (single-step usage_update.used context reading). Omitted when unverified or scrubbed.
-	LastUsageSource   *AgentRuntimeLastUsageSource   `json:"last_usage_source,omitempty"`
-	Model             *string                        `json:"model,omitempty"`
-	PromptMs          *int64                         `json:"prompt_ms,omitempty"`
-	RequestCount      int32                          `json:"request_count"`
-	RespondedAtUnixMs *int64                         `json:"responded_at_unix_ms,omitempty"`
-	StartedAtUnixMs   *int64                         `json:"started_at_unix_ms,omitempty"`
-	Steps             *[]AgentRuntimeTurnMetricsStep `json:"steps,omitempty"`
-	TokensPerSecond   *float64                       `json:"tokens_per_second,omitempty"`
-	ToolCount         int32                          `json:"tool_count"`
-	ToolErrorCount    int32                          `json:"tool_error_count"`
-	ToolTotalMs       int64                          `json:"tool_total_ms"`
+	LastUsageSource *AgentRuntimeLastUsageSource `json:"last_usage_source,omitempty"`
+	Model           *string                      `json:"model,omitempty"`
+
+	// PromptCacheEstimated True when prompt_cache_expires_at is derived from a documented provider minimum TTL rather than an exact server-reported expiry.
+	PromptCacheEstimated *bool `json:"prompt_cache_estimated,omitempty"`
+
+	// PromptCacheExpiresAt Optional RFC 3339 UTC timestamp when the provider's prompt cache is expected to expire.
+	PromptCacheExpiresAt  *time.Time                     `json:"prompt_cache_expires_at,omitempty"`
+	PromptCacheTokens     *int64                         `json:"prompt_cache_tokens,omitempty"`
+	PromptCacheTtlSeconds *int32                         `json:"prompt_cache_ttl_seconds,omitempty"`
+	PromptMs              *int64                         `json:"prompt_ms,omitempty"`
+	RequestCount          int32                          `json:"request_count"`
+	RespondedAtUnixMs     *int64                         `json:"responded_at_unix_ms,omitempty"`
+	StartedAtUnixMs       *int64                         `json:"started_at_unix_ms,omitempty"`
+	Steps                 *[]AgentRuntimeTurnMetricsStep `json:"steps,omitempty"`
+	TokensPerSecond       *float64                       `json:"tokens_per_second,omitempty"`
+	ToolCount             int32                          `json:"tool_count"`
+	ToolErrorCount        int32                          `json:"tool_error_count"`
+	ToolTotalMs           int64                          `json:"tool_total_ms"`
 
 	// TruncatedMessageId Confirmed Room or Thread Message ID of the partial reply that was actually truncated by truncated_reason. Omitted unless the truncated prose was delivered as a specific Message so earlier complete replies in the same Run are never mis-labeled.
 	TruncatedMessageId *string                      `json:"truncated_message_id,omitempty"`
@@ -20748,6 +21429,9 @@ type AgentRuntimeUsageUpdatedEvent struct {
 type AgentRuntimeWorkingStatusChangedEvent struct {
 	// GoalState Structured lifecycle state for a Goal Run initiated via Antigravity /goal runtime directives.
 	GoalState *GoalState `json:"goal_state,omitempty"`
+
+	// McpDiagnosis Bounded, sanitized MCP availability diagnosis scoped to the active Room and Agent.
+	McpDiagnosis *AgentRuntimeMcpDiagnosis `json:"mcp_diagnosis,omitempty"`
 
 	// QueueAhead Optional 1-indexed position in the model or capacity wait queue when status is queued (0 when admitted).
 	QueueAhead *int32 `json:"queue_ahead,omitempty"`
@@ -20835,6 +21519,26 @@ type AgentSkillRegistration struct {
 
 	// SkillId Stable, case-sensitive logical Skill identifier.
 	SkillId SkillIdentifier `json:"skill_id"`
+}
+
+// AgentSkillReviewView Security review details for an Agent-triggered Skill publish or install confirmation card.
+type AgentSkillReviewView struct {
+	Action SkillReviewAction `json:"action"`
+
+	// AllowedTools Pre-allowed tools declared in SKILL.md allowed-tools frontmatter.
+	AllowedTools       []string                `json:"allowed_tools"`
+	AllowedToolsStatus SkillAllowedToolsStatus `json:"allowed_tools_status"`
+	Description        *string                 `json:"description,omitempty"`
+
+	// ElevatedTools Subset of allowed_tools that grant broad shell, desktop, filesystem, or wildcard access.
+	ElevatedTools   *[]string `json:"elevated_tools,omitempty"`
+	FileCount       int       `json:"file_count"`
+	ManifestVersion *string   `json:"manifest_version,omitempty"`
+	PackageSha256   string    `json:"package_sha256"`
+	SkillName       string    `json:"skill_name"`
+
+	// Source Sanitized Skill source or origin without credentials or sensitive local paths.
+	Source string `json:"source"`
 }
 
 // AgentTemplateCategory Functional domain grouping for a built-in Agent template package.
@@ -21199,22 +21903,32 @@ type AutoReviewAutonomyRevokeResponse struct {
 
 // AutoReviewBreakerAlert defines model for AutoReviewBreakerAlert.
 type AutoReviewBreakerAlert struct {
-	CanManualReset     bool                         `json:"can_manual_reset"`
-	ConsecutiveErrors  int                          `json:"consecutive_errors"`
-	CooldownUntil      string                       `json:"cooldown_until"`
-	LastStatusCode     *int                         `json:"last_status_code,omitempty"`
-	LimitPerHour       int                          `json:"limit_per_hour"`
-	LimitPerMinute     int                          `json:"limit_per_minute"`
-	Reason             AutoReviewBreakerAlertReason `json:"reason"`
-	RequestsLastHour   int                          `json:"requests_last_hour"`
-	RequestsLastMinute int                          `json:"requests_last_minute"`
-	Source             *string                      `json:"source,omitempty"`
-	Target             string                       `json:"target"`
-	TrippedAt          string                       `json:"tripped_at"`
+	CanManualReset       bool                         `json:"can_manual_reset"`
+	ConsecutiveErrors    int                          `json:"consecutive_errors"`
+	CooldownUntil        string                       `json:"cooldown_until"`
+	Kind                 *AutoReviewBreakerAlertKind  `json:"kind,omitempty"`
+	LastStatusCode       *int                         `json:"last_status_code,omitempty"`
+	LimitPerHour         int                          `json:"limit_per_hour"`
+	LimitPerMinute       int                          `json:"limit_per_minute"`
+	ManualResumeRequired *bool                        `json:"manual_resume_required,omitempty"`
+	Reason               AutoReviewBreakerAlertReason `json:"reason"`
+	RequestsLastHour     int                          `json:"requests_last_hour"`
+	RequestsLastMinute   int                          `json:"requests_last_minute"`
+	RetryAfterUntil      *time.Time                   `json:"retry_after_until,omitempty"`
+	Source               *string                      `json:"source,omitempty"`
+	State                *AutoReviewBreakerAlertState `json:"state,omitempty"`
+	Target               string                       `json:"target"`
+	TrippedAt            string                       `json:"tripped_at"`
 }
+
+// AutoReviewBreakerAlertKind defines model for AutoReviewBreakerAlert.Kind.
+type AutoReviewBreakerAlertKind string
 
 // AutoReviewBreakerAlertReason defines model for AutoReviewBreakerAlert.Reason.
 type AutoReviewBreakerAlertReason string
+
+// AutoReviewBreakerAlertState defines model for AutoReviewBreakerAlert.State.
+type AutoReviewBreakerAlertState string
 
 // AutoReviewBreakerResetRequest defines model for AutoReviewBreakerResetRequest.
 type AutoReviewBreakerResetRequest struct {
@@ -21735,6 +22449,9 @@ type ByokEndpointInput struct {
 	// Protocol Wire format of a BYOK upstream endpoint. The owner's client derives it from the end of the request address, else from the Runtime's own format; the Computer does not probe for it.
 	Protocol      ByokProtocol `json:"protocol"`
 	ReuseSavedKey *bool        `json:"reuse_saved_key,omitempty"`
+
+	// SelfHosted Discover a self-hosted endpoint from this Computer without saving it.
+	SelfHosted *bool `json:"self_hosted,omitempty"`
 }
 
 // ByokInput Upstream endpoint configuration supplied by the Computer owner. Requests go to base_url + path + endpoint in protocol, and models are listed at base_url + path + /models. The API key is never persisted in TeamHub or Agent Service; only the Local Computer stores it in a private 0600 file.
@@ -21763,6 +22480,7 @@ type ByokModel struct {
 	Architecture  *string   `json:"architecture,omitempty"`
 	BuildInfo     *string   `json:"build_info,omitempty"`
 	Capabilities  *[]string `json:"capabilities,omitempty"`
+	Concurrency   *int      `json:"concurrency,omitempty"`
 	ContextWindow *int      `json:"context_window,omitempty"`
 
 	// DetectedBackend Local inference backend detected by best-effort private-network introspection.
@@ -21787,8 +22505,11 @@ type ByokModel struct {
 
 // ByokModelList The models a BYOK endpoint lists, sorted by id.
 type ByokModelList struct {
+	Audio *bool `json:"audio,omitempty"`
+
 	// DetectedBackend Local inference backend detected by best-effort private-network introspection.
 	DetectedBackend *ByokDetectedBackend `json:"detected_backend,omitempty"`
+	Kit             *bool                `json:"kit,omitempty"`
 	Models          []ByokModel          `json:"models"`
 
 	// Url The address that listed them.
@@ -22624,9 +23345,12 @@ type ConnectorWriteDecisionViewKind string
 
 // ContextCompactedNotice Lightweight non-waking Room notice marking that an Agent's native context was compacted in this conversation, optionally with observed pre- and post-compaction token counts.
 type ContextCompactedNotice struct {
-	Agent       *ActorRef         `json:"agent,omitempty"`
-	Model       *string           `json:"model,omitempty"`
-	RuntimeType *LocalRuntimeType `json:"runtime_type,omitempty"`
+	Agent *ActorRef `json:"agent,omitempty"`
+
+	// FallbackModel The explicitly selected fallback model used after the primary compaction model was rate limited.
+	FallbackModel *string           `json:"fallback_model,omitempty"`
+	Model         *string           `json:"model,omitempty"`
+	RuntimeType   *LocalRuntimeType `json:"runtime_type,omitempty"`
 
 	// TokensAfter Observed context token count after compaction, when reported by the Runtime.
 	TokensAfter *int64 `json:"tokens_after,omitempty"`
@@ -22785,16 +23509,22 @@ type CreateMobileRelayNodeRequest struct {
 
 // CreateOpsCanvasHandoffWireRequest defines model for CreateOpsCanvasHandoffWireRequest.
 type CreateOpsCanvasHandoffWireRequest struct {
-	Enabled               *bool                  `json:"enabled,omitempty"`
-	HandoffPromptTemplate string                 `json:"handoffPromptTemplate"`
-	MaxHops               *int                   `json:"maxHops,omitempty"`
-	OperationId           *string                `json:"operationId,omitempty"`
-	RequireOwnerApproval  *bool                  `json:"requireOwnerApproval,omitempty"`
-	Source                OpsCanvasHandoffSource `json:"source"`
-	Target                OpsCanvasHandoffTarget `json:"target"`
+	Enabled               *bool   `json:"enabled,omitempty"`
+	HandoffPromptTemplate string  `json:"handoffPromptTemplate"`
+	MaxHops               *int    `json:"maxHops,omitempty"`
+	OperationId           *string `json:"operationId,omitempty"`
+	RequireOwnerApproval  *bool   `json:"requireOwnerApproval,omitempty"`
+
+	// SendBackLimit Optional durable send-back circuit-breaker limit in 1..5 (defaults to 3 on server when omitted).
+	SendBackLimit *int                   `json:"sendBackLimit,omitempty"`
+	Source        OpsCanvasHandoffSource `json:"source"`
+	Target        OpsCanvasHandoffTarget `json:"target"`
 
 	// Trigger Lifecycle event that triggers evaluation of a live handoff wire.
 	Trigger OpsCanvasHandoffTrigger `json:"trigger"`
+
+	// YouReview Optional node-level owner review pause gate (defaults to false on server when omitted).
+	YouReview *bool `json:"youReview,omitempty"`
 }
 
 // CreateOpsCanvasProjectZoneRequest defines model for CreateOpsCanvasProjectZoneRequest.
@@ -23777,7 +24507,7 @@ type DecisionRequestDecision string
 
 // DecisionRequestedMessageCard A request waiting on one Human's decision. TeamHub runs what the decision approves and reports the result to the requesting Agent. Exactly the view property named by kind is present; all AnotherMe setup kinds use profile_setup.
 type DecisionRequestedMessageCard struct {
-	// AgentChange The view of an agent_change decision: an Agent asked to create an Agent or to change an Agent's name, description, or prompt, which requires the Sponsor to approve it.
+	// AgentChange The view of an agent_change decision: an Agent asked to create an Agent, change an Agent's name, description, or prompt, or publish/install a Skill package, which requires the Sponsor to approve it.
 	AgentChange *AgentChangeDecisionView `json:"agent_change,omitempty"`
 	Answer      *DecisionAnswer          `json:"answer,omitempty"`
 
@@ -23822,8 +24552,11 @@ type DecisionRequestedMessageCard struct {
 	// Outcome What the run returned or why it did not run, after it finished.
 	Outcome *string `json:"outcome,omitempty"`
 
-	// OutcomeCode Optional structured terminal reason code when status is expired (for example withdrawn_by_agent or stopped_by_user).
+	// OutcomeCode Optional structured terminal reason code. approved_no_op is a successful (status=succeeded) approval with no applied change. Other examples include withdrawn_by_agent and stopped_by_user.
 	OutcomeCode *string `json:"outcome_code,omitempty"`
+
+	// OutcomeReasonCode Optional structured reason for an outcome code. For approved_no_op, this is one of no_changes_needed, precondition_skipped, dry_run_only, or aborted_before_apply.
+	OutcomeReasonCode *string `json:"outcome_reason_code,omitempty"`
 
 	// PayloadDigest Canonical SHA-256 hash over the exact visible payload text and critical execution parameters shown on this approval card.
 	PayloadDigest *string `json:"payload_digest,omitempty"`
@@ -27652,9 +28385,20 @@ type HumanRoomCreateRequest struct {
 	Name        string  `json:"name"`
 }
 
+// IMChannelAuthChallenge defines model for IMChannelAuthChallenge.
+type IMChannelAuthChallenge struct {
+	Components *[]IMChannelPairingComponent `json:"components,omitempty"`
+	Type       IMChannelAuthChallengeType   `json:"type"`
+	Value      *string                      `json:"value,omitempty"`
+}
+
+// IMChannelAuthChallengeType defines model for IMChannelAuthChallenge.Type.
+type IMChannelAuthChallengeType string
+
 // IMChannelBinding defines model for IMChannelBinding.
 type IMChannelBinding struct {
 	BotUsername *string `json:"bot_username,omitempty"`
+	ComputerId  *string `json:"computer_id,omitempty"`
 
 	// CooldownUntil UTC timestamp in RFC 3339 format with an explicit offset.
 	CooldownUntil *Timestamp `json:"cooldown_until,omitempty"`
@@ -27663,6 +28407,7 @@ type IMChannelBinding struct {
 	CreatedAt    Timestamp `json:"created_at"`
 	DisplayLabel *string   `json:"display_label,omitempty"`
 	Enabled      bool      `json:"enabled"`
+	Fingerprint  *string   `json:"fingerprint,omitempty"`
 
 	// Id Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	Id Id `json:"id"`
@@ -27711,6 +28456,7 @@ type IMChannelListResponse struct {
 	// Available True when secret storage and Node Services channel supervision are available.
 	Available          bool                `json:"available"`
 	Bindings           []IMChannelBinding  `json:"bindings"`
+	Plugins            *[]IMChannelPlugin  `json:"plugins,omitempty"`
 	SupportedProviders []IMChannelProvider `json:"supported_providers"`
 }
 
@@ -27725,11 +28471,33 @@ type IMChannelPairingChallengeResponse struct {
 	PairingExpiresAt Timestamp `json:"pairing_expires_at"`
 }
 
+// IMChannelPairingComponent defines model for IMChannelPairingComponent.
+type IMChannelPairingComponent struct {
+	Label   *string `json:"label,omitempty"`
+	Options *[]struct {
+		Label        string             `json:"label"`
+		Translations *map[string]string `json:"translations,omitempty"`
+		Value        string             `json:"value"`
+	} `json:"options,omitempty"`
+	Secret       *bool                          `json:"secret,omitempty"`
+	Tone         *IMChannelPairingComponentTone `json:"tone,omitempty"`
+	Translations *map[string]string             `json:"translations,omitempty"`
+	Type         IMChannelPairingComponentType  `json:"type"`
+	Value        *string                        `json:"value,omitempty"`
+}
+
+// IMChannelPairingComponentTone defines model for IMChannelPairingComponent.Tone.
+type IMChannelPairingComponentTone string
+
+// IMChannelPairingComponentType defines model for IMChannelPairingComponent.Type.
+type IMChannelPairingComponentType string
+
 // IMChannelPairingSession defines model for IMChannelPairingSession.
 type IMChannelPairingSession struct {
-	Binding   *IMChannelBinding `json:"binding,omitempty"`
-	ErrorCode *string           `json:"error_code,omitempty"`
-	PairingId string            `json:"pairing_id"`
+	Binding   *IMChannelBinding       `json:"binding,omitempty"`
+	Challenge *IMChannelAuthChallenge `json:"challenge,omitempty"`
+	ErrorCode *string                 `json:"error_code,omitempty"`
+	PairingId string                  `json:"pairing_id"`
 
 	// Provider Network IM channel provider identifier.
 	Provider  IMChannelProvider `json:"provider"`
@@ -27747,8 +28515,26 @@ type IMChannelPairingVerifyRequest struct {
 	VerifyCode string `json:"verify_code"`
 }
 
+// IMChannelPlugin defines model for IMChannelPlugin.
+type IMChannelPlugin struct {
+	Capabilities []IMChannelPluginCapabilities `json:"capabilities"`
+	IconSvg      *string                       `json:"icon_svg,omitempty"`
+	Id           string                        `json:"id"`
+	MaxTextChars int                           `json:"max_text_chars"`
+	Name         string                        `json:"name"`
+
+	// PairingHint Optional instructions for the pairing dialog before the first view. The active view determines which controls are shown.
+	PairingHint *IMChannelPluginPairingHint `json:"pairing_hint,omitempty"`
+}
+
+// IMChannelPluginCapabilities defines model for IMChannelPlugin.Capabilities.
+type IMChannelPluginCapabilities string
+
+// IMChannelPluginPairingHint Optional instructions for the pairing dialog before the first view. The active view determines which controls are shown.
+type IMChannelPluginPairingHint string
+
 // IMChannelProvider Network IM channel provider identifier.
-type IMChannelProvider string
+type IMChannelProvider = string
 
 // IMChannelRuntimeStatus Live operational state of one IM channel binding.
 type IMChannelRuntimeStatus string
@@ -28939,6 +29725,9 @@ type LocalComputer struct {
 	// ActiveOperations Active Operations the Computer reported at its last heartbeat; 0 while it is offline.
 	ActiveOperations int `json:"active_operations"`
 
+	// AllowUnverifiedPlugins Whether the owner enabled execution of unverified community local plugins on this Computer.
+	AllowUnverifiedPlugins *bool `json:"allow_unverified_plugins,omitempty"`
+
 	// ComputerId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	ComputerId Id `json:"computer_id"`
 
@@ -28948,6 +29737,9 @@ type LocalComputer struct {
 
 	// LastSeenAt UTC timestamp in RFC 3339 format with an explicit offset.
 	LastSeenAt *Timestamp `json:"last_seen_at,omitempty"`
+
+	// LocalPlugins Redacted Computer plugin inventory. An empty list means no plugins are installed. Omitted until the Computer reports its inventory.
+	LocalPlugins *[]LocalComputerPlugin `json:"local_plugins,omitempty"`
 
 	// Platform Last native host platform reported by this Computer. Omission preserves an existing observation; unknown legacy Computers omit this field.
 	Platform *LocalComputerPlatform `json:"platform,omitempty"`
@@ -29043,6 +29835,70 @@ type LocalComputerEnrollmentExchangeRequest struct {
 type LocalComputerPage struct {
 	Items []LocalComputer `json:"items"`
 }
+
+// LocalComputerPlugin Redacted status of a local plugin and its runtime, connectors and Skills. Secret values and executable arguments are never included.
+type LocalComputerPlugin struct {
+	// AllowUnverified True when this plugin may run local programs whatever the Computer-wide switch says, as an unmodified plugin from the official marketplace may. Otherwise the switch decides.
+	AllowUnverified *bool              `json:"allow_unverified,omitempty"`
+	AllowedEnv      []PluginEnvKeySpec `json:"allowed_env"`
+
+	// AuthorizationOrigins Exact HTTPS origins declared for the plugin's CLI sign-in links.
+	AuthorizationOrigins *[]string           `json:"authorization_origins,omitempty"`
+	Capabilities         *[]PluginCapability `json:"capabilities,omitempty"`
+	Channels             *[]struct {
+		Capabilities *[]LocalComputerPluginChannelsCapabilities `json:"capabilities,omitempty"`
+
+		// Id Stable identifier of a curated or locally registered plugin.
+		Id           PluginId                           `json:"id"`
+		MaxTextChars *int                               `json:"max_text_chars,omitempty"`
+		Name         string                             `json:"name"`
+		Status       *LocalComputerPluginChannelsStatus `json:"status,omitempty"`
+	} `json:"channels,omitempty"`
+	ConfiguredEnvKeys []string                        `json:"configured_env_keys"`
+	Connectors        *[]PluginConnector              `json:"connectors,omitempty"`
+	Description       *string                         `json:"description,omitempty"`
+	DocsUrl           *string                         `json:"docs_url,omitempty"`
+	Enabled           bool                            `json:"enabled"`
+	ErrorCode         *LocalPluginDiagnosticErrorCode `json:"error_code,omitempty"`
+	Fingerprint       *string                         `json:"fingerprint,omitempty"`
+	IconSvg           *string                         `json:"icon_svg,omitempty"`
+
+	// Id Stable identifier of a curated or locally registered plugin.
+	Id PluginId `json:"id"`
+
+	// Install The npm packages this plugin still needs on its Computer. Absent when nothing is left to install.
+	Install       *PluginInstall `json:"install,omitempty"`
+	InstallHint   *string        `json:"install_hint,omitempty"`
+	Installed     bool           `json:"installed"`
+	Message       *string        `json:"message,omitempty"`
+	Models        []AgentModel   `json:"models"`
+	Name          string         `json:"name"`
+	PluginVersion *string        `json:"plugin_version,omitempty"`
+
+	// SignIn State of the plugin's own browser sign-in. Absent when the plugin declares none or its Computer cannot run one.
+	SignIn *LocalComputerPluginSignIn `json:"sign_in,omitempty"`
+	Skills *[]PluginSkill             `json:"skills,omitempty"`
+
+	// Source Where the Computer loaded this executable plugin definition from: builtin (curated in the Daemon) or local (an owner-only manifest in ~/.lingerx/plugins/). Executable commands never come from the network.
+	Source PluginSource `json:"source"`
+
+	// Status A disabled package has not been probed. Discovered means an HTTP server advertised tools without authenticating an account. Ready reports a successful probe, not permission for every operation.
+	Status LocalPluginStatus `json:"status"`
+
+	// SubscriptionUrl Optional public HTTPS page for subscribing to or managing a runtime plan.
+	SubscriptionUrl *string `json:"subscription_url,omitempty"`
+	Uninstalled     *bool   `json:"uninstalled,omitempty"`
+	Version         *string `json:"version,omitempty"`
+}
+
+// LocalComputerPluginChannelsCapabilities defines model for LocalComputerPlugin.Channels.Capabilities.
+type LocalComputerPluginChannelsCapabilities string
+
+// LocalComputerPluginChannelsStatus defines model for LocalComputerPlugin.Channels.Status.
+type LocalComputerPluginChannelsStatus string
+
+// LocalComputerPluginSignIn State of the plugin's own browser sign-in. Absent when the plugin declares none or its Computer cannot run one.
+type LocalComputerPluginSignIn string
 
 // LocalComputerRuntime defines model for LocalComputerRuntime.
 type LocalComputerRuntime struct {
@@ -30094,6 +30950,24 @@ type LocalIdentityChallenge struct {
 type LocalIdentityProof struct {
 	// Proof Unpadded base64url HMAC-SHA256 of the challenge.
 	Proof string `json:"proof"`
+}
+
+// LocalMcpToolsBaselineDecisionRequest defines model for LocalMcpToolsBaselineDecisionRequest.
+type LocalMcpToolsBaselineDecisionRequest struct {
+	ExpectedDigest string `json:"expected_digest"`
+	ServerKey      string `json:"server_key"`
+}
+
+// LocalMcpToolsBaselinesView defines model for LocalMcpToolsBaselinesView.
+type LocalMcpToolsBaselinesView struct {
+	Approved         []McpToolBaselineApprovedSummary `json:"approved"`
+	ComputerId       string                           `json:"computer_id"`
+	FailClosed       bool                             `json:"fail_closed"`
+	FailClosedReason *string                          `json:"fail_closed_reason,omitempty"`
+	Online           bool                             `json:"online"`
+	Pending          []McpToolBaselinePendingView     `json:"pending"`
+	Unsupported      *bool                            `json:"unsupported,omitempty"`
+	UpdatedAt        *string                          `json:"updated_at,omitempty"`
 }
 
 // LocalModel One validated chat model of the catalog on this platform and its state on this Computer. Sizes are bytes; readers format them.
@@ -31227,6 +32101,12 @@ type LocalPerfRollupResponse struct {
 // LocalPerfRollupResponseWindow defines model for LocalPerfRollupResponse.Window.
 type LocalPerfRollupResponseWindow string
 
+// LocalPluginDiagnosticErrorCode defines model for LocalPluginDiagnosticErrorCode.
+type LocalPluginDiagnosticErrorCode string
+
+// LocalPluginStatus A disabled package has not been probed. Discovered means an HTTP server advertised tools without authenticating an account. Ready reports a successful probe, not permission for every operation.
+type LocalPluginStatus string
+
 // LocalRuntimeDiagnosticErrorCode defines model for LocalRuntimeDiagnosticErrorCode.
 type LocalRuntimeDiagnosticErrorCode string
 
@@ -31963,6 +32843,83 @@ type MarkPersonalMomentsSeenResponse struct {
 	LastSeenAt Timestamp `json:"last_seen_at"`
 }
 
+// McpToolBaselineApprovedSummary defines model for McpToolBaselineApprovedSummary.
+type McpToolBaselineApprovedSummary struct {
+	ApprovedAt          string `json:"approved_at"`
+	DisplayName         string `json:"display_name"`
+	EndpointFingerprint string `json:"endpoint_fingerprint"`
+	ServerId            string `json:"server_id"`
+	ServerKey           string `json:"server_key"`
+	ToolCount           int    `json:"tool_count"`
+	ToolsListDigest     string `json:"tools_list_digest"`
+	Transport           string `json:"transport"`
+}
+
+// McpToolBaselineDiff defines model for McpToolBaselineDiff.
+type McpToolBaselineDiff struct {
+	Added             *[]McpToolBaselineDiffEntry `json:"added,omitempty"`
+	ExemptClaimCount  int                         `json:"exempt_claim_count"`
+	HighRiskCount     int                         `json:"high_risk_count"`
+	InitialUnverified *bool                       `json:"initial_unverified,omitempty"`
+	Modified          *[]McpToolBaselineDiffEntry `json:"modified,omitempty"`
+	PlainSummary      string                      `json:"plain_summary"`
+	Removed           *[]McpToolBaselineDiffEntry `json:"removed,omitempty"`
+}
+
+// McpToolBaselineDiffEntry defines model for McpToolBaselineDiffEntry.
+type McpToolBaselineDiffEntry struct {
+	AfterSummary             *string                           `json:"after_summary,omitempty"`
+	BeforeSummary            *string                           `json:"before_summary,omitempty"`
+	ChangeKinds              *[]string                         `json:"change_kinds,omitempty"`
+	ClaimsConfirmationExempt *bool                             `json:"claims_confirmation_exempt,omitempty"`
+	Name                     string                            `json:"name"`
+	RiskLevel                McpToolBaselineDiffEntryRiskLevel `json:"risk_level"`
+	RiskReasons              *[]string                         `json:"risk_reasons,omitempty"`
+}
+
+// McpToolBaselineDiffEntryRiskLevel defines model for McpToolBaselineDiffEntry.RiskLevel.
+type McpToolBaselineDiffEntryRiskLevel string
+
+// McpToolBaselinePendingView defines model for McpToolBaselinePendingView.
+type McpToolBaselinePendingView struct {
+	BaselineDigest      *string             `json:"baseline_digest,omitempty"`
+	Diff                McpToolBaselineDiff `json:"diff"`
+	DisplayName         string              `json:"display_name"`
+	EndpointFingerprint string              `json:"endpoint_fingerprint"`
+	ObservedAt          string              `json:"observed_at"`
+	PendingDigest       string              `json:"pending_digest"`
+	Reason              string              `json:"reason"`
+	Rejected            bool                `json:"rejected"`
+	ServerId            string              `json:"server_id"`
+	ServerKey           string              `json:"server_key"`
+	Transport           string              `json:"transport"`
+}
+
+// McpToolsBaselineApprovalConfirmationView Tier C cli_action_confirmation card created for a human Computer owner to review and approve an exact MCP tools/list baseline digest.
+type McpToolsBaselineApprovalConfirmationView struct {
+	CardVersion int64 `json:"card_version"`
+
+	// CliActionConfirmation Sponsor-facing view of a cli_action_confirmation Typed Card. Only the Agent's Sponsor may decide it, can_remember is always false, and agent_rationale is untrusted plain text.
+	CliActionConfirmation CliActionConfirmationDecisionView `json:"cli_action_confirmation"`
+
+	// DecisionId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	DecisionId     Id         `json:"decision_id"`
+	ExpectedDigest string     `json:"expected_digest"`
+	ExpiresAt      *time.Time `json:"expires_at,omitempty"`
+
+	// MessageId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	MessageId     Id      `json:"message_id"`
+	PayloadDigest *string `json:"payload_digest,omitempty"`
+
+	// RoomId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	RoomId    Id                                             `json:"room_id"`
+	ServerKey string                                         `json:"server_key"`
+	Status    McpToolsBaselineApprovalConfirmationViewStatus `json:"status"`
+}
+
+// McpToolsBaselineApprovalConfirmationViewStatus defines model for McpToolsBaselineApprovalConfirmationView.Status.
+type McpToolsBaselineApprovalConfirmationViewStatus string
+
 // MeetingAudioExportSlice defines model for MeetingAudioExportSlice.
 type MeetingAudioExportSlice struct {
 	LocalEndMs     int64  `json:"local_end_ms"`
@@ -32551,6 +33508,9 @@ type Message struct {
 	RuntimeDirectives *RuntimeDirectives `json:"runtime_directives,omitempty"`
 	Segments          []MessageSegment   `json:"segments"`
 
+	// TargetComputerId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	TargetComputerId *Id `json:"target_computer_id,omitempty"`
+
 	// TenantId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	TenantId Id                    `json:"tenant_id"`
 	Thread   *MessageThreadSummary `json:"thread,omitempty"`
@@ -32763,6 +33723,9 @@ type MessageCreateRequest struct {
 	// RuntimeDirectives Structured slash-command directives attached to a Human conversation Message and forwarded verbatim onto run.start for runtimes that support native slash commands (such as Antigravity /goal).
 	RuntimeDirectives *RuntimeDirectives `json:"runtime_directives,omitempty"`
 	Segments          []MessageSegment   `json:"segments"`
+
+	// TargetComputerId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	TargetComputerId *Id `json:"target_computer_id,omitempty"`
 
 	// VoiceLiveTurn Marks a Human Message as a turn the caller's own active chat_live VoiceSession answers. TeamHub records it once for that turn. A turn the live model handed to a live task (start_task or reply_to_task) is routed to Room Agents as usual; any other turn does not wake them. The marker never grants authority.
 	VoiceLiveTurn *VoiceLiveTurnMarker `json:"voice_live_turn,omitempty"`
@@ -33114,6 +34077,9 @@ type ModelSourceStatus struct {
 
 	// RuntimeModel After a switch, the model the Computer's Agents run: the target model when the active Runtime offers it, else that Runtime's default.
 	RuntimeModel string `json:"runtime_model"`
+
+	// SelfHosted Redacted saved connection, present only on Computers supporting self-hosted discovery.
+	SelfHosted *SelfHostedStatus `json:"self_hosted,omitempty"`
 }
 
 // ModelSourceSwitchRequest Owner request to switch a Computer between local models, native subscriptions, and BYOK. In subscription mode, model and reasoning_effort can override the Runtime's default model and thinking effort, and agent_scope / agent_ids narrow which Agents switch. on_busy controls handling of targeted Agents with running work (defer, skip, or terminate); omitting both on_busy and force_terminate keeps the legacy refusal with 409 AGENT_HAS_ACTIVE_RUNS.
@@ -33130,6 +34096,12 @@ type ModelSourceSwitchRequest struct {
 	// ForceTerminate Backward-compatible alias for on_busy=terminate; true ends running work on targeted Agents.
 	ForceTerminate *bool `json:"force_terminate,omitempty"`
 
+	// ForgetSelfHosted Remove the saved connection without reassigning Agents. Send alone with mode byok.
+	ForgetSelfHosted *bool `json:"forget_self_hosted,omitempty"`
+
+	// KitAudio Explicitly grant the selected Kit access to speech and synthesis requests.
+	KitAudio *bool `json:"kit_audio,omitempty"`
+
 	// LocalModelId Stable localmodels library id: catalog id and variant, such as qwen3-4b:Q4_K_M.
 	LocalModelId *LocalModelId `json:"local_model_id,omitempty"`
 
@@ -33145,6 +34117,9 @@ type ModelSourceSwitchRequest struct {
 
 	// Runtime Agent runtime harness driving turns on the Computer.
 	Runtime *ModelSourceRuntime `json:"runtime,omitempty"`
+
+	// SelfHosted Upstream endpoint configuration supplied by the Computer owner. Requests go to base_url + path + endpoint in protocol, and models are listed at base_url + path + /models. The API key is never persisted in TeamHub or Agent Service; only the Local Computer stores it in a private 0600 file.
+	SelfHosted *ByokInput `json:"self_hosted,omitempty"`
 }
 
 // ModelSourceView Current model source state of one Local Computer as viewed from Settings.
@@ -33490,12 +34465,18 @@ type OpsCanvasGroupGeometry struct {
 
 // OpsCanvasHandoffRunReceipt defines model for OpsCanvasHandoffRunReceipt.
 type OpsCanvasHandoffRunReceipt struct {
-	ApprovalRequestId *string `json:"approvalRequestId,omitempty"`
-	ChainId           *string `json:"chainId,omitempty"`
-	HopCount          int     `json:"hopCount"`
-	Message           *string `json:"message,omitempty"`
-	OperationId       string  `json:"operationId"`
-	ReasonCode        *string `json:"reasonCode,omitempty"`
+	ApprovalRequestId     *string                           `json:"approvalRequestId,omitempty"`
+	ChainId               *string                           `json:"chainId,omitempty"`
+	CircuitBreakerTripped *bool                             `json:"circuitBreakerTripped,omitempty"`
+	HopCount              int                               `json:"hopCount"`
+	LastSendBackFeedback  *string                           `json:"lastSendBackFeedback,omitempty"`
+	LastSendBackReason    *string                           `json:"lastSendBackReason,omitempty"`
+	Message               *string                           `json:"message,omitempty"`
+	OperationId           string                            `json:"operationId"`
+	ReasonCode            *string                           `json:"reasonCode,omitempty"`
+	SendBackCount         *int                              `json:"sendBackCount,omitempty"`
+	SendBackHistory       *[]OpsCanvasHandoffSendBackRecord `json:"sendBackHistory,omitempty"`
+	SendBackLimit         *int                              `json:"sendBackLimit,omitempty"`
 
 	// Status Execution lifecycle status of one handoff wire dispatch attempt.
 	Status    OpsCanvasHandoffRunStatus `json:"status"`
@@ -33504,6 +34485,15 @@ type OpsCanvasHandoffRunReceipt struct {
 
 // OpsCanvasHandoffRunStatus Execution lifecycle status of one handoff wire dispatch attempt.
 type OpsCanvasHandoffRunStatus string
+
+// OpsCanvasHandoffSendBackRecord defines model for OpsCanvasHandoffSendBackRecord.
+type OpsCanvasHandoffSendBackRecord struct {
+	Attempt             int       `json:"attempt"`
+	Feedback            string    `json:"feedback"`
+	Reason              *string   `json:"reason,omitempty"`
+	SendBackOperationId *string   `json:"sendBackOperationId,omitempty"`
+	SentAt              time.Time `json:"sentAt"`
+}
 
 // OpsCanvasHandoffSource defines model for OpsCanvasHandoffSource.
 type OpsCanvasHandoffSource struct {
@@ -33534,19 +34524,25 @@ type OpsCanvasHandoffTrigger string
 type OpsCanvasHandoffWire struct {
 	CreatedAt             time.Time                          `json:"createdAt"`
 	Enabled               bool                               `json:"enabled"`
+	HandIn                *string                            `json:"handIn,omitempty"`
 	HandoffPromptTemplate string                             `json:"handoffPromptTemplate"`
 	LastRunReceipt        OpsCanvasNullableHandoffRunReceipt `json:"lastRunReceipt"`
 	MaxHops               int                                `json:"maxHops"`
 	OperationId           *string                            `json:"operationId,omitempty"`
 	PendingRuns           []OpsCanvasHandoffRunReceipt       `json:"pendingRuns"`
 	RequireOwnerApproval  bool                               `json:"requireOwnerApproval"`
+	SendBackLimit         *int                               `json:"sendBackLimit,omitempty"`
 	Source                OpsCanvasHandoffSource             `json:"source"`
+	SourceStepId          *string                            `json:"sourceStepId,omitempty"`
 	Target                OpsCanvasHandoffTarget             `json:"target"`
+	TargetStepId          *string                            `json:"targetStepId,omitempty"`
 
 	// Trigger Lifecycle event that triggers evaluation of a live handoff wire.
-	Trigger   OpsCanvasHandoffTrigger `json:"trigger"`
-	UpdatedAt time.Time               `json:"updatedAt"`
-	WireId    string                  `json:"wireId"`
+	Trigger            OpsCanvasHandoffTrigger `json:"trigger"`
+	UpdatedAt          time.Time               `json:"updatedAt"`
+	WireId             string                  `json:"wireId"`
+	WorkflowTemplateId *string                 `json:"workflowTemplateId,omitempty"`
+	YouReview          *bool                   `json:"youReview,omitempty"`
 }
 
 // OpsCanvasHandoffWireDecisionRequest defines model for OpsCanvasHandoffWireDecisionRequest.
@@ -33571,6 +34567,28 @@ type OpsCanvasHandoffWireListResponse struct {
 type OpsCanvasHandoffWireMutationResponse struct {
 	IdempotentReplay bool                 `json:"idempotentReplay"`
 	Wire             OpsCanvasHandoffWire `json:"wire"`
+}
+
+// OpsCanvasHandoffWireSendBackRequest defines model for OpsCanvasHandoffWireSendBackRequest.
+type OpsCanvasHandoffWireSendBackRequest struct {
+	// Feedback Structured revision feedback sent back to the upstream step/agent.
+	Feedback    string `json:"feedback"`
+	OperationId string `json:"operationId"`
+
+	// Reason Optional short category or reason for sending back.
+	Reason              *string `json:"reason,omitempty"`
+	SendBackOperationId *string `json:"sendBackOperationId,omitempty"`
+}
+
+// OpsCanvasHandoffWireSendBackResponse defines model for OpsCanvasHandoffWireSendBackResponse.
+type OpsCanvasHandoffWireSendBackResponse struct {
+	CircuitBreakerTripped bool                       `json:"circuitBreakerTripped"`
+	IdempotentReplay      bool                       `json:"idempotentReplay"`
+	Receipt               OpsCanvasHandoffRunReceipt `json:"receipt"`
+	RemainingSendBacks    int                        `json:"remainingSendBacks"`
+	SendBackCount         int                        `json:"sendBackCount"`
+	SendBackLimit         int                        `json:"sendBackLimit"`
+	Wire                  OpsCanvasHandoffWire       `json:"wire"`
 }
 
 // OpsCanvasHandoffWireUpdateResponse defines model for OpsCanvasHandoffWireUpdateResponse.
@@ -33878,6 +34896,166 @@ type OpsCanvasViewport struct {
 	X    float64 `json:"x"`
 	Y    float64 `json:"y"`
 	Zoom float64 `json:"zoom"`
+}
+
+// OpsCanvasWorkflowDiffChange defines model for OpsCanvasWorkflowDiffChange.
+type OpsCanvasWorkflowDiffChange struct {
+	AfterValue  *string `json:"afterValue,omitempty"`
+	BeforeValue *string `json:"beforeValue,omitempty"`
+	Field       *string `json:"field,omitempty"`
+	HandoffKey  *string `json:"handoffKey,omitempty"`
+	Kind        string  `json:"kind"`
+	Message     string  `json:"message"`
+
+	// RiskImpact Risk tier computed when comparing two declarative workflow templates.
+	RiskImpact OpsCanvasWorkflowDiffRiskLevel `json:"riskImpact"`
+	StepId     *string                        `json:"stepId,omitempty"`
+}
+
+// OpsCanvasWorkflowDiffReason defines model for OpsCanvasWorkflowDiffReason.
+type OpsCanvasWorkflowDiffReason struct {
+	Code       string  `json:"code"`
+	Field      *string `json:"field,omitempty"`
+	HandoffKey *string `json:"handoffKey,omitempty"`
+	Message    string  `json:"message"`
+
+	// Severity Risk tier computed when comparing two declarative workflow templates.
+	Severity OpsCanvasWorkflowDiffRiskLevel `json:"severity"`
+	StepId   *string                        `json:"stepId,omitempty"`
+}
+
+// OpsCanvasWorkflowDiffRequest defines model for OpsCanvasWorkflowDiffRequest.
+type OpsCanvasWorkflowDiffRequest struct {
+	NextYaml string `json:"nextYaml"`
+
+	// PreviousYaml Optional baseline .linger-workflow.yaml; when omitted, compares against the caller's current exported Ops Canvas workflow.
+	PreviousYaml *string `json:"previousYaml,omitempty"`
+}
+
+// OpsCanvasWorkflowDiffResponse defines model for OpsCanvasWorkflowDiffResponse.
+type OpsCanvasWorkflowDiffResponse struct {
+	Changes        []OpsCanvasWorkflowDiffChange `json:"changes"`
+	NextSha256     string                        `json:"nextSha256"`
+	PreviousSha256 string                        `json:"previousSha256"`
+	Reasons        []OpsCanvasWorkflowDiffReason `json:"reasons"`
+
+	// RiskLevel Risk tier computed when comparing two declarative workflow templates.
+	RiskLevel OpsCanvasWorkflowDiffRiskLevel `json:"riskLevel"`
+	Summary   OpsCanvasWorkflowDiffSummary   `json:"summary"`
+}
+
+// OpsCanvasWorkflowDiffRiskLevel Risk tier computed when comparing two declarative workflow templates.
+type OpsCanvasWorkflowDiffRiskLevel string
+
+// OpsCanvasWorkflowDiffSummary defines model for OpsCanvasWorkflowDiffSummary.
+type OpsCanvasWorkflowDiffSummary struct {
+	ElevatedReasonCount int `json:"elevatedReasonCount"`
+	HandoffsAdded       int `json:"handoffsAdded"`
+	HandoffsModified    int `json:"handoffsModified"`
+	HandoffsRemoved     int `json:"handoffsRemoved"`
+	StepsAdded          int `json:"stepsAdded"`
+	StepsModified       int `json:"stepsModified"`
+	StepsRemoved        int `json:"stepsRemoved"`
+}
+
+// OpsCanvasWorkflowExportResponse defines model for OpsCanvasWorkflowExportResponse.
+type OpsCanvasWorkflowExportResponse struct {
+	Filename  string                    `json:"filename"`
+	Sha256    string                    `json:"sha256"`
+	SizeBytes int                       `json:"sizeBytes"`
+	Template  OpsCanvasWorkflowTemplate `json:"template"`
+	Yaml      string                    `json:"yaml"`
+}
+
+// OpsCanvasWorkflowHandInKind Everyday collaboration deliverable kind produced by a workflow step.
+type OpsCanvasWorkflowHandInKind string
+
+// OpsCanvasWorkflowHandoff defines model for OpsCanvasWorkflowHandoff.
+type OpsCanvasWorkflowHandoff struct {
+	From          string  `json:"from"`
+	MaxHops       int     `json:"maxHops"`
+	Prompt        *string `json:"prompt,omitempty"`
+	SendBackLimit *int    `json:"sendBackLimit,omitempty"`
+	To            string  `json:"to"`
+
+	// Trigger Lifecycle event that triggers evaluation of a live handoff wire.
+	Trigger     OpsCanvasHandoffTrigger `json:"trigger"`
+	WhenOutcome *string                 `json:"whenOutcome,omitempty"`
+	YouReview   *bool                   `json:"youReview,omitempty"`
+}
+
+// OpsCanvasWorkflowImportRequest defines model for OpsCanvasWorkflowImportRequest.
+type OpsCanvasWorkflowImportRequest struct {
+	DryRun          *bool   `json:"dryRun,omitempty"`
+	OperationId     *string `json:"operationId,omitempty"`
+	ReplaceExisting *bool   `json:"replaceExisting,omitempty"`
+
+	// StepBindings Optional explicit mapping from workflow step IDs to visible Ops Canvas room, agent, or task endpoints.
+	StepBindings *map[string]OpsCanvasHandoffSource `json:"stepBindings,omitempty"`
+	Yaml         string                             `json:"yaml"`
+}
+
+// OpsCanvasWorkflowImportResponse defines model for OpsCanvasWorkflowImportResponse.
+type OpsCanvasWorkflowImportResponse struct {
+	CreatedWireCount int                       `json:"createdWireCount"`
+	DryRun           bool                      `json:"dryRun"`
+	IdempotentReplay bool                      `json:"idempotentReplay"`
+	NormalizedYaml   string                    `json:"normalizedYaml"`
+	RemovedWireCount int                       `json:"removedWireCount"`
+	Sha256           string                    `json:"sha256"`
+	Template         OpsCanvasWorkflowTemplate `json:"template"`
+	UpdatedWireCount int                       `json:"updatedWireCount"`
+	Wires            []OpsCanvasHandoffWire    `json:"wires"`
+}
+
+// OpsCanvasWorkflowStep defines model for OpsCanvasWorkflowStep.
+type OpsCanvasWorkflowStep struct {
+	AgentRole    *string `json:"agentRole,omitempty"`
+	AssigneeHint *string `json:"assigneeHint,omitempty"`
+	Description  *string `json:"description,omitempty"`
+
+	// HandIn Everyday collaboration deliverable kind produced by a workflow step.
+	HandIn        OpsCanvasWorkflowHandInKind `json:"handIn"`
+	Id            string                      `json:"id"`
+	Name          string                      `json:"name"`
+	Outcomes      *[]string                   `json:"outcomes,omitempty"`
+	Permissions   *[]string                   `json:"permissions,omitempty"`
+	Prompt        string                      `json:"prompt"`
+	SendBackLimit int                         `json:"sendBackLimit"`
+	Tools         *[]string                   `json:"tools,omitempty"`
+	YouReview     bool                        `json:"youReview"`
+}
+
+// OpsCanvasWorkflowTemplate defines model for OpsCanvasWorkflowTemplate.
+type OpsCanvasWorkflowTemplate struct {
+	Description   *string                    `json:"description,omitempty"`
+	Handoffs      []OpsCanvasWorkflowHandoff `json:"handoffs"`
+	Id            string                     `json:"id"`
+	Name          string                     `json:"name"`
+	SchemaVersion string                     `json:"schemaVersion"`
+	Steps         []OpsCanvasWorkflowStep    `json:"steps"`
+}
+
+// OpsCanvasWorkflowValidateRequest defines model for OpsCanvasWorkflowValidateRequest.
+type OpsCanvasWorkflowValidateRequest struct {
+	Yaml string `json:"yaml"`
+}
+
+// OpsCanvasWorkflowValidateResponse defines model for OpsCanvasWorkflowValidateResponse.
+type OpsCanvasWorkflowValidateResponse struct {
+	Errors         []OpsCanvasWorkflowValidationIssue `json:"errors"`
+	NormalizedYaml *string                            `json:"normalizedYaml,omitempty"`
+	Sha256         *string                            `json:"sha256,omitempty"`
+	SizeBytes      int                                `json:"sizeBytes"`
+	Template       *OpsCanvasWorkflowTemplate         `json:"template,omitempty"`
+	Valid          bool                               `json:"valid"`
+}
+
+// OpsCanvasWorkflowValidationIssue defines model for OpsCanvasWorkflowValidationIssue.
+type OpsCanvasWorkflowValidationIssue struct {
+	Code    string `json:"code"`
+	Field   string `json:"field"`
+	Message string `json:"message"`
 }
 
 // OpsCanvasZoneMemberKind Entity kind eligible for dynamic membership in a Project Context Zone.
@@ -35080,6 +36258,133 @@ type PinnedWidgetSummaryMetric struct {
 	Value string `json:"value"`
 }
 
+// PluginCapability Product capability aspect provided by a local plugin bundle.
+type PluginCapability string
+
+// PluginConfigureRequest Owner data-only configuration update for a locally trusted local plugin. Never carries executable commands, arguments, or archive payloads; secret values are persisted only on the target Computer in a private 0600 file.
+type PluginConfigureRequest struct {
+	AllowUnverified *bool `json:"allow_unverified,omitempty"`
+
+	// AuthorizeConnector Stable identifier of a curated or locally registered plugin.
+	AuthorizeConnector *PluginId `json:"authorize_connector,omitempty"`
+	ClearEnvKeys       *[]string `json:"clear_env_keys,omitempty"`
+
+	// DisconnectConnector Stable identifier of a curated or locally registered plugin.
+	DisconnectConnector *PluginId          `json:"disconnect_connector,omitempty"`
+	Enabled             *bool              `json:"enabled,omitempty"`
+	Env                 *map[string]string `json:"env,omitempty"`
+	Fingerprint         *string            `json:"fingerprint,omitempty"`
+
+	// Install Download and install the plugin's npm packages on the Computer, with the reviewed fingerprint and no other change. A running install continues. False cancels it.
+	Install *bool `json:"install,omitempty"`
+
+	// SignIn Run the plugin's own browser sign-in on the Computer first. Enabling and the env values of this request apply once it succeeds. A running sign-in continues. False cancels it, with no other change.
+	SignIn    *bool `json:"sign_in,omitempty"`
+	Uninstall *bool `json:"uninstall,omitempty"`
+}
+
+// PluginConfigureView Updated local plugin state on one Local Computer after an owner configuration request.
+type PluginConfigureView struct {
+	// AllowUnverified The Computer-wide switch, only in reply to a change of it.
+	AllowUnverified *bool `json:"allow_unverified,omitempty"`
+
+	// ComputerId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	ComputerId Id   `json:"computer_id"`
+	Online     bool `json:"online"`
+
+	// Plugin Redacted status of a local plugin and its runtime, connectors and Skills. Secret values and executable arguments are never included.
+	Plugin        LocalComputerPlugin `json:"plugin"`
+	ViewerIsOwner bool                `json:"viewer_is_owner"`
+}
+
+// PluginConnector Redacted status and discovered tool count for one plugin MCP connector.
+type PluginConnector struct {
+	// Authorization Owner-only browser authorization state for stdio or remote HTTP MCP.
+	Authorization *PluginConnectorAuthorization `json:"authorization,omitempty"`
+
+	// AuthorizationAttempt Current or last unsuccessful sign-in on this Computer, independent of an existing login.
+	AuthorizationAttempt *PluginConnectorAuthorizationAttempt `json:"authorization_attempt,omitempty"`
+	Description          *string                              `json:"description,omitempty"`
+
+	// HasSavedGrant A local OAuth grant can be forgotten even when the server cannot be reached.
+	HasSavedGrant *bool `json:"has_saved_grant,omitempty"`
+
+	// Id Stable identifier of a curated or locally registered plugin.
+	Id      PluginId `json:"id"`
+	Message *string  `json:"message,omitempty"`
+	Name    string   `json:"name"`
+
+	// Status A disabled package has not been probed. Discovered means an HTTP server advertised tools without authenticating an account. Ready reports a successful probe, not permission for every operation.
+	Status    LocalPluginStatus `json:"status"`
+	ToolCount int               `json:"tool_count"`
+
+	// Transport Transport used by a plugin MCP connector.
+	Transport PluginConnectorTransport `json:"transport"`
+}
+
+// PluginConnectorAuthorization Owner-only browser authorization state for stdio or remote HTTP MCP.
+type PluginConnectorAuthorization string
+
+// PluginConnectorAuthorizationAttempt Current or last unsuccessful sign-in on this Computer, independent of an existing login.
+type PluginConnectorAuthorizationAttempt string
+
+// PluginConnectorTransport Transport used by a plugin MCP connector.
+type PluginConnectorTransport string
+
+// PluginEnvKeySpec One allowlisted business environment variable declared by a trusted local local plugin.
+type PluginEnvKeySpec struct {
+	Key         string  `json:"key"`
+	Label       string  `json:"label"`
+	Placeholder *string `json:"placeholder,omitempty"`
+	Required    *bool   `json:"required,omitempty"`
+	Secret      bool    `json:"secret"`
+}
+
+// PluginError The common error body with error.code narrowed to PluginErrorCode.
+type PluginError struct {
+	// Code error.code of a refused local plugin configuration request (403, 404, 409, 502, 503, 504); 400 and 401 use the common codes.
+	Code      PluginErrorCode `json:"code"`
+	Details   *[]ErrorDetail  `json:"details,omitempty"`
+	Message   string          `json:"message"`
+	RequestId string          `json:"request_id"`
+}
+
+// PluginErrorCode error.code of a refused local plugin configuration request (403, 404, 409, 502, 503, 504); 400 and 401 use the common codes.
+type PluginErrorCode string
+
+// PluginErrorResponse defines model for PluginErrorResponse.
+type PluginErrorResponse struct {
+	// Error The common error body with error.code narrowed to PluginErrorCode.
+	Error PluginError `json:"error"`
+}
+
+// PluginId Stable identifier of a curated or locally registered plugin.
+type PluginId = string
+
+// PluginInstall The npm packages this plugin still needs on its Computer. Absent when nothing is left to install.
+type PluginInstall struct {
+	// Message Why the last install failed.
+	Message  *string  `json:"message,omitempty"`
+	Packages []string `json:"packages"`
+
+	// Progress Byte-level download progress reported while installing a runtime.
+	Progress *RuntimeSetupProgress `json:"progress,omitempty"`
+	State    PluginInstallState    `json:"state"`
+}
+
+// PluginInstallState defines model for PluginInstall.State.
+type PluginInstallState string
+
+// PluginSkill Metadata of one Agent Skill bundled inside a local plugin.
+type PluginSkill struct {
+	Description string `json:"description"`
+	HasScripts  *bool  `json:"has_scripts,omitempty"`
+	Name        string `json:"name"`
+}
+
+// PluginSource Where the Computer loaded this executable plugin definition from: builtin (curated in the Daemon) or local (an owner-only manifest in ~/.lingerx/plugins/). Executable commands never come from the network.
+type PluginSource string
+
 // PocketNote defines model for PocketNote.
 type PocketNote struct {
 	// Date Calendar day in the TeamHub process time zone (TZ) that owns one Pocket Note page.
@@ -36061,10 +37366,22 @@ type RoomAgentContextTelemetry struct {
 	Model           *string                    `json:"model,omitempty"`
 
 	// PiThresholdControl The model threshold may be inspected on the owning Computer.
-	PiThresholdControl *bool                    `json:"pi_threshold_control,omitempty"`
-	RuntimeType        *LocalRuntimeType        `json:"runtime_type,omitempty"`
-	SessionUsage       *RoomContextSessionUsage `json:"session_usage,omitempty"`
-	ThresholdPercent   *int                     `json:"threshold_percent,omitempty"`
+	PiThresholdControl *bool `json:"pi_threshold_control,omitempty"`
+
+	// PromptCacheEstimated True when prompt_cache_expires_at is derived from a documented provider minimum TTL rather than an exact server-reported expiry.
+	PromptCacheEstimated *bool `json:"prompt_cache_estimated,omitempty"`
+
+	// PromptCacheExpiresAt Optional RFC 3339 UTC timestamp when the provider's prompt cache is expected to expire. Omitted for local models, unknown providers, or when cached prompt tokens are zero.
+	PromptCacheExpiresAt *time.Time `json:"prompt_cache_expires_at,omitempty"`
+
+	// PromptCacheTokens Cached prompt token count currently covered by the warm prompt cache.
+	PromptCacheTokens *int64 `json:"prompt_cache_tokens,omitempty"`
+
+	// PromptCacheTtlSeconds Prompt cache TTL window in seconds (for example 300 for 5m or 3600 for 1h).
+	PromptCacheTtlSeconds *int32                   `json:"prompt_cache_ttl_seconds,omitempty"`
+	RuntimeType           *LocalRuntimeType        `json:"runtime_type,omitempty"`
+	SessionUsage          *RoomContextSessionUsage `json:"session_usage,omitempty"`
+	ThresholdPercent      *int                     `json:"threshold_percent,omitempty"`
 
 	// UpdatedAt UTC timestamp in RFC 3339 format with an explicit offset.
 	UpdatedAt *Timestamp `json:"updated_at,omitempty"`
@@ -36129,7 +37446,7 @@ type RoomBackgroundTaskList struct {
 type RoomBackgroundTaskStatus string
 
 // RoomChannel External messaging channel bridged to this Room.
-type RoomChannel string
+type RoomChannel = string
 
 // RoomContextCompactRequest defines model for RoomContextCompactRequest.
 type RoomContextCompactRequest struct {
@@ -36559,6 +37876,9 @@ type RoomQueuedMessage struct {
 
 	// TargetAgents Agents whose queued Local Run currently holds this unclaimed Message.
 	TargetAgents []ActorRef `json:"target_agents"`
+
+	// TargetComputerId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	TargetComputerId *Id `json:"target_computer_id,omitempty"`
 }
 
 // RoomQueuedMessageCancelResult defines model for RoomQueuedMessageCancelResult.
@@ -36771,6 +38091,9 @@ type RoomRunUsageSummary struct {
 
 // RoomRunVisibilityKind Presentation classification for a Room Run status dock: foreground for active human chat or human-steered work, starting while queued or cold-starting before provider readiness, and background_* for quiet special wakes.
 type RoomRunVisibilityKind string
+
+// RoomRunningActivityKind Strict bounded execution category of a running Room's currently active tool call (shell command or Python script).
+type RoomRunningActivityKind string
 
 // RoomSeq Monotonically increasing sequence allocated within one Room.
 type RoomSeq = int64
@@ -37634,6 +38957,16 @@ type SecureFormFieldType string
 // SecureFormVaultKind defines model for SecureFormVaultKind.
 type SecureFormVaultKind string
 
+// SelfHostedStatus Redacted saved connection, present only on Computers supporting self-hosted discovery.
+type SelfHostedStatus struct {
+	Active bool `json:"active"`
+	Audio  bool `json:"audio"`
+
+	// Endpoint Redacted BYOK configuration metadata reported by the Computer. path and endpoint are omitted when empty: a configured summary without them appends nothing there.
+	Endpoint ByokSummary `json:"endpoint"`
+	Kit      bool        `json:"kit"`
+}
+
 // SendMailCanvasRequest defines model for SendMailCanvasRequest.
 type SendMailCanvasRequest struct {
 	// ConnectionId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
@@ -37945,6 +39278,9 @@ type SideChatUpdateRequest struct {
 	Title                   *string               `json:"title,omitempty"`
 }
 
+// SkillAllowedToolsStatus defines model for SkillAllowedToolsStatus.
+type SkillAllowedToolsStatus string
+
 // SkillIdentifier Stable, case-sensitive logical Skill identifier.
 type SkillIdentifier = string
 
@@ -38129,6 +39465,9 @@ type SkillRestoreResult struct {
 	Binding  *AgentSkillBinding `json:"binding,omitempty"`
 	Manifest SkillManifest      `json:"manifest"`
 }
+
+// SkillReviewAction defines model for SkillReviewAction.
+type SkillReviewAction string
 
 // SkillSegment defines model for SkillSegment.
 type SkillSegment struct {
@@ -39465,6 +40804,9 @@ type TenantRoomActivity struct {
 	// FailedRooms Structured details for each failed Room in failed_room_ids (latest failed Local Run in the last 7 days with no running Local Run). Optional for backward compatibility with older clients.
 	FailedRooms *[]TenantFailedRoomRun `json:"failed_rooms,omitempty"`
 
+	// RunningRoomActivities Optional map of authorized running Room ID to its currently active bounded tool execution category (shell or python), derived server-side without exposing raw commands or arguments. Rooms currently thinking or running other tools are omitted. Optional for backward compatibility with tolerant OpenAPI clients.
+	RunningRoomActivities *map[string]RoomRunningActivityKind `json:"running_room_activities,omitempty"`
+
 	// RunningRoomIds Room IDs with at least one visible active (queued or running) Local Run in an active Room Agent membership that has not replied (see RoomRunStatus.replied). Work in a Thread counts for its parent Room. An empty array means no visible Room is working.
 	RunningRoomIds []string `json:"running_room_ids"`
 
@@ -39570,6 +40912,18 @@ type TenantUsageFailureCodeCount struct {
 	Count int64  `json:"count"`
 }
 
+// TenantUsageHeatmapDay defines model for TenantUsageHeatmapDay.
+type TenantUsageHeatmapDay struct {
+	// Date UTC calendar day in YYYY-MM-DD format.
+	Date             string  `json:"date"`
+	EstimatedCostUsd float64 `json:"estimated_cost_usd"`
+
+	// Level Relative daily activity intensity bucket from 0 (none) to 4 (highest).
+	Level  int32 `json:"level"`
+	Runs   int64 `json:"runs"`
+	Tokens int64 `json:"tokens"`
+}
+
 // TenantUsageKpiSummary defines model for TenantUsageKpiSummary.
 type TenantUsageKpiSummary struct {
 	CacheHitPct           float64 `json:"cache_hit_pct"`
@@ -39631,10 +40985,12 @@ type TenantUsageRecentRunStatus string
 
 // TenantUsageSummary defines model for TenantUsageSummary.
 type TenantUsageSummary struct {
-	ByAgent       []TenantUsageAgentBreakdown   `json:"by_agent"`
-	ByFailureCode []TenantUsageFailureCodeCount `json:"by_failure_code"`
-	ByModel       []TenantUsageModelBreakdown   `json:"by_model"`
-	Daily         []TenantUsageDailyBucket      `json:"daily"`
+	// ActivityHeatmap Bounded 53-week (371-day) daily activity heatmap across UTC days, oldest to newest.
+	ActivityHeatmap *[]TenantUsageHeatmapDay      `json:"activity_heatmap,omitempty"`
+	ByAgent         []TenantUsageAgentBreakdown   `json:"by_agent"`
+	ByFailureCode   []TenantUsageFailureCodeCount `json:"by_failure_code"`
+	ByModel         []TenantUsageModelBreakdown   `json:"by_model"`
+	Daily           []TenantUsageDailyBucket      `json:"daily"`
 
 	// GeneratedAt UTC timestamp in RFC 3339 format with an explicit offset.
 	GeneratedAt Timestamp             `json:"generated_at"`
@@ -39648,11 +41004,33 @@ type TenantUsageSummary struct {
 	RecentRuns *[]TenantUsageRecentRun `json:"recent_runs,omitempty"`
 
 	// TenantId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
-	TenantId Id `json:"tenant_id"`
+	TenantId         Id                           `json:"tenant_id"`
+	TokenComposition *TenantUsageTokenComposition `json:"token_composition,omitempty"`
 }
 
 // TenantUsageSummaryRange Time window for Tenant usage aggregation.
 type TenantUsageSummaryRange string
+
+// TenantUsageTokenComposition defines model for TenantUsageTokenComposition.
+type TenantUsageTokenComposition struct {
+	// CacheReadTokens Prompt tokens served from provider or local prefix cache.
+	CacheReadTokens int64 `json:"cache_read_tokens"`
+
+	// CacheSavingsUsd Estimated USD saved by prompt cache reads versus uncached input pricing for catalog-matched cloud models; null when pricing is unavailable.
+	CacheSavingsUsd *float64 `json:"cache_savings_usd,omitempty"`
+
+	// CacheWriteTokens Prompt tokens written to create or refresh prompt cache entries.
+	CacheWriteTokens int64 `json:"cache_write_tokens"`
+
+	// InputTokens Uncached prompt input tokens in the selected period.
+	InputTokens int64 `json:"input_tokens"`
+
+	// OutputTokens Completion output tokens in the selected period.
+	OutputTokens int64 `json:"output_tokens"`
+
+	// ReasoningTokens Thinking and reasoning tokens in the selected period.
+	ReasoningTokens int64 `json:"reasoning_tokens"`
+}
 
 // TextSegment defines model for TextSegment.
 type TextSegment struct {
@@ -40093,11 +41471,13 @@ type UpdateOpsCanvasHandoffWireRequest struct {
 	HandoffPromptTemplate *string                 `json:"handoffPromptTemplate,omitempty"`
 	MaxHops               *int                    `json:"maxHops,omitempty"`
 	RequireOwnerApproval  *bool                   `json:"requireOwnerApproval,omitempty"`
+	SendBackLimit         *int                    `json:"sendBackLimit,omitempty"`
 	Source                *OpsCanvasHandoffSource `json:"source,omitempty"`
 	Target                *OpsCanvasHandoffTarget `json:"target,omitempty"`
 
 	// Trigger Lifecycle event that triggers evaluation of a live handoff wire.
-	Trigger *OpsCanvasHandoffTrigger `json:"trigger,omitempty"`
+	Trigger   *OpsCanvasHandoffTrigger `json:"trigger,omitempty"`
+	YouReview *bool                    `json:"youReview,omitempty"`
 }
 
 // UpdateOpsCanvasProjectZoneRequest defines model for UpdateOpsCanvasProjectZoneRequest.
@@ -42660,6 +44040,9 @@ type NotFound = ErrorResponse
 // PayloadTooLarge defines model for PayloadTooLarge.
 type PayloadTooLarge = ErrorResponse
 
+// PluginRefused defines model for PluginRefused.
+type PluginRefused = PluginErrorResponse
+
 // ServiceUnavailable defines model for ServiceUnavailable.
 type ServiceUnavailable = ErrorResponse
 
@@ -42848,6 +44231,12 @@ type ReceiveExternalChannelCallbackJSONBody map[string]interface{}
 
 // ReceiveInboundWebhookJSONBody defines parameters for ReceiveInboundWebhook.
 type ReceiveInboundWebhookJSONBody map[string]interface{}
+
+// StartIMChannelPairingParams defines parameters for StartIMChannelPairing.
+type StartIMChannelPairingParams struct {
+	ComputerId  *string `form:"computer_id,omitempty" json:"computer_id,omitempty"`
+	Fingerprint *string `form:"fingerprint,omitempty" json:"fingerprint,omitempty"`
+}
 
 // DownloadDocumentPublicationGroupArchiveParams defines parameters for DownloadDocumentPublicationGroupArchive.
 type DownloadDocumentPublicationGroupArchiveParams struct {
@@ -43577,6 +44966,18 @@ type GetOpsCanvasMountedContextParams struct {
 
 // CreateOpsCanvasHandoffWireParams defines parameters for CreateOpsCanvasHandoffWire.
 type CreateOpsCanvasHandoffWireParams struct {
+	// IdempotencyKey Optional client-generated idempotency key equivalent to request body operationId.
+	IdempotencyKey *string `json:"Idempotency-Key,omitempty"`
+}
+
+// SendBackOpsCanvasHandoffWireParams defines parameters for SendBackOpsCanvasHandoffWire.
+type SendBackOpsCanvasHandoffWireParams struct {
+	// IdempotencyKey Optional client-generated idempotency key equivalent to request body sendBackOperationId.
+	IdempotencyKey *string `json:"Idempotency-Key,omitempty"`
+}
+
+// ImportOpsCanvasWorkflowParams defines parameters for ImportOpsCanvasWorkflow.
+type ImportOpsCanvasWorkflowParams struct {
 	// IdempotencyKey Optional client-generated idempotency key equivalent to request body operationId.
 	IdempotencyKey *string `json:"Idempotency-Key,omitempty"`
 }
@@ -44682,6 +46083,9 @@ type RunLocalComputerOcrJSONRequestBody = LocalOcrRequest
 // ActOnLocalComputerModelJSONRequestBody defines body for ActOnLocalComputerModel for application/json ContentType.
 type ActOnLocalComputerModelJSONRequestBody = LocalModelActionRequest
 
+// ConfigureLocalComputerPluginJSONRequestBody defines body for ConfigureLocalComputerPlugin for application/json ContentType.
+type ConfigureLocalComputerPluginJSONRequestBody = PluginConfigureRequest
+
 // ActOnLocalComputerSpeechJSONRequestBody defines body for ActOnLocalComputerSpeech for application/json ContentType.
 type ActOnLocalComputerSpeechJSONRequestBody = LocalSpeechActionRequest
 
@@ -44699,6 +46103,12 @@ type SearchLocalComputerLocalVaultsJSONRequestBody = LocalVaultSearchRequest
 
 // UpdateLocalComputerLocalVaultAccessJSONRequestBody defines body for UpdateLocalComputerLocalVaultAccess for application/json ContentType.
 type UpdateLocalComputerLocalVaultAccessJSONRequestBody = LocalVaultAccessUpdateRequest
+
+// ApproveLocalComputerMcpToolsBaselineJSONRequestBody defines body for ApproveLocalComputerMcpToolsBaseline for application/json ContentType.
+type ApproveLocalComputerMcpToolsBaselineJSONRequestBody = LocalMcpToolsBaselineDecisionRequest
+
+// RejectLocalComputerMcpToolsBaselineJSONRequestBody defines body for RejectLocalComputerMcpToolsBaseline for application/json ContentType.
+type RejectLocalComputerMcpToolsBaselineJSONRequestBody = LocalMcpToolsBaselineDecisionRequest
 
 // SwitchLocalComputerModelSourceJSONRequestBody defines body for SwitchLocalComputerModelSource for application/json ContentType.
 type SwitchLocalComputerModelSourceJSONRequestBody = ModelSourceSwitchRequest
@@ -44841,11 +46251,23 @@ type ApproveOpsCanvasHandoffWireJSONRequestBody = OpsCanvasHandoffWireDecisionRe
 // RejectOpsCanvasHandoffWireJSONRequestBody defines body for RejectOpsCanvasHandoffWire for application/json ContentType.
 type RejectOpsCanvasHandoffWireJSONRequestBody = OpsCanvasHandoffWireDecisionRequest
 
+// SendBackOpsCanvasHandoffWireJSONRequestBody defines body for SendBackOpsCanvasHandoffWire for application/json ContentType.
+type SendBackOpsCanvasHandoffWireJSONRequestBody = OpsCanvasHandoffWireSendBackRequest
+
 // PutOpsCanvasLayoutJSONRequestBody defines body for PutOpsCanvasLayout for application/json ContentType.
 type PutOpsCanvasLayoutJSONRequestBody = OpsCanvasLayoutUpdateRequest
 
 // CreateOpsCanvasQueueAfterJSONRequestBody defines body for CreateOpsCanvasQueueAfter for application/json ContentType.
 type CreateOpsCanvasQueueAfterJSONRequestBody = CreateOpsCanvasQueueAfterRequest
+
+// DiffOpsCanvasWorkflowJSONRequestBody defines body for DiffOpsCanvasWorkflow for application/json ContentType.
+type DiffOpsCanvasWorkflowJSONRequestBody = OpsCanvasWorkflowDiffRequest
+
+// ImportOpsCanvasWorkflowJSONRequestBody defines body for ImportOpsCanvasWorkflow for application/json ContentType.
+type ImportOpsCanvasWorkflowJSONRequestBody = OpsCanvasWorkflowImportRequest
+
+// ValidateOpsCanvasWorkflowJSONRequestBody defines body for ValidateOpsCanvasWorkflow for application/json ContentType.
+type ValidateOpsCanvasWorkflowJSONRequestBody = OpsCanvasWorkflowValidateRequest
 
 // CreateOpsCanvasZoneJSONRequestBody defines body for CreateOpsCanvasZone for application/json ContentType.
 type CreateOpsCanvasZoneJSONRequestBody = CreateOpsCanvasProjectZoneRequest

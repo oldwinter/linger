@@ -285,7 +285,7 @@ func TestParseDaemonArgsStandaloneGateway(t *testing.T) {
 }
 
 func TestImageGatewayAdapterGeneratesFromLocalMedia(t *testing.T) {
-	pngBytes := []byte("\x89PNG\r\n\x1a\nmock-image")
+	pngBytes := minimalValidTestPNG(t)
 	fakeMFlux := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "image/png")
 		_, _ = w.Write(pngBytes)

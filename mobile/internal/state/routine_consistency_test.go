@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -153,7 +154,7 @@ func TestRoutineTenantIsolationAndRetry(t *testing.T) {
 			calls.Add(1)
 			if code := status.Load(); code != 0 {
 				if code == 429 {
-					w.Header().Set("Retry-After", "1")
+					w.Header().Set("Retry-After", "60")
 				}
 				w.WriteHeader(int(code))
 				return true
@@ -195,8 +196,9 @@ func TestRoutineTenantIsolationAndRetry(t *testing.T) {
 	if calls.Load() != before || len(f.store.Snapshot().Routines) != 1 {
 		t.Fatal("retried inside Retry-After window")
 	}
-	// The server provided a one-second Retry-After. Verify the deadline is in
-	// the future, advance it past expiry, and confirm the next explicit refresh
+	// The server provided a 60-second Retry-After so the suppression window
+	// cannot expire under CI CPU pressure. Verify the deadline is in the
+	// future, advance it past expiry, and confirm the next explicit refresh
 	// retries once without a background retry loop.
 	session := f.store.routineSession
 	session.mu.Lock()
@@ -433,6 +435,10 @@ func TestRoutineLateIdentity(t *testing.T) {
 	t.Parallel()
 	var hold atomic.Bool
 	started, release := make(chan struct{}), make(chan struct{})
+	var releaseOnce sync.Once
+	unblock := func() {
+		releaseOnce.Do(func() { close(release) })
+	}
 	f := newRoomFeed(t, 1, func(w http.ResponseWriter, r *http.Request) bool {
 		if r.URL.Path == "/v0/me" && hold.Swap(false) {
 			close(started)
@@ -452,16 +458,25 @@ func TestRoutineLateIdentity(t *testing.T) {
 	}
 	hold.Store(true)
 	done := make(chan error, 1)
-	go func() { done <- f.store.RefreshActiveHost(t.Context()) }()
+	var refreshWG sync.WaitGroup
+	refreshWG.Add(1)
+	t.Cleanup(func() {
+		unblock()
+		refreshWG.Wait()
+	})
+	go func() {
+		defer refreshWG.Done()
+		done <- f.store.RefreshActiveHost(t.Context())
+	}()
 	select {
 	case <-started:
 	case <-time.After(3 * time.Second):
-		close(release)
+		unblock()
 		t.Fatal("missing identity read")
 	}
 	// Pairing selects the new profile before ConnectHost replaces the client.
 	err := cfg.SetActiveHost(other.ID)
-	close(release)
+	unblock()
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -316,12 +316,22 @@ func (c *Client) GetRelatedPersonalWikiPages(
 	return *response.JSON200, nil
 }
 
+// MeetingSummaryTemplateSection carries one custom template section definition
+// for internal Memory summary regeneration requests.
+type MeetingSummaryTemplateSection = nodeservicesinternal.MeetingSummaryTemplateSection
+
 // MeetingSummaryRegenerateOptions carries optional Wave 1 template, length mode,
-// and force-regeneration controls for personal meeting summaries.
+// resolved custom template metadata, and force-regeneration controls for
+// personal meeting summaries.
 type MeetingSummaryRegenerateOptions struct {
-	TemplateID string
-	LengthMode string
-	Force      bool
+	OptionsExplicit            bool
+	TemplateID                 string
+	LengthMode                 string
+	TemplateNameEn             string
+	TemplateSections           []MeetingSummaryTemplateSection
+	TemplatePromptInstructions string
+	TemplateAllowedVariables   []string
+	Force                      bool
 }
 
 // RegenerateMeetingSummary asks Memory to queue a fresh summary run for one
@@ -336,7 +346,7 @@ func (c *Client) RegenerateMeetingSummary(
 }
 
 // RegenerateMeetingSummaryWithOptions asks Memory to queue a fresh summary run
-// with optional template_id, length_mode, and force controls.
+// with optional bound template metadata, length_mode, and force controls.
 func (c *Client) RegenerateMeetingSummaryWithOptions(
 	ctx context.Context,
 	tenantID string,
@@ -350,12 +360,30 @@ func (c *Client) RegenerateMeetingSummaryWithOptions(
 		TenantId:     tenantID,
 		OwnerActorId: ownerActorID,
 	}
+	if opts.OptionsExplicit {
+		explicit := true
+		body.OptionsExplicit = &explicit
+	}
 	if tpl := strings.TrimSpace(opts.TemplateID); tpl != "" {
 		body.TemplateId = &tpl
 	}
 	if mode := strings.TrimSpace(opts.LengthMode); mode != "" {
 		m := nodeservicesinternal.MeetingSummaryLengthMode(mode)
 		body.LengthMode = &m
+	}
+	if name := strings.TrimSpace(opts.TemplateNameEn); name != "" {
+		body.TemplateNameEn = &name
+	}
+	if len(opts.TemplateSections) > 0 {
+		sections := append([]MeetingSummaryTemplateSection(nil), opts.TemplateSections...)
+		body.TemplateSections = &sections
+	}
+	if instructions := strings.TrimSpace(opts.TemplatePromptInstructions); instructions != "" {
+		body.TemplatePromptInstructions = &instructions
+	}
+	if len(opts.TemplateAllowedVariables) > 0 {
+		vars := append([]string(nil), opts.TemplateAllowedVariables...)
+		body.TemplateAllowedVariables = &vars
 	}
 	if opts.Force {
 		f := true

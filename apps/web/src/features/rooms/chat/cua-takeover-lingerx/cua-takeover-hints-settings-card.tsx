@@ -5,8 +5,10 @@ import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import type { CuaTakeoverHintEntry } from "@/features/open-kitchen/open-kitchen-types";
 import { useT } from "@/i18n/use-translation";
+import { cn } from "@/lib/cn";
 
 import { cuaHumanTakeoverMessages as m } from "./cua-human-takeover.messages";
+import { normalizeCuaTakeoverHints } from "./cua-human-takeover-model";
 import {
   clearAllCuaTakeoverHints,
   deleteCuaTakeoverHint,
@@ -40,11 +42,11 @@ export function CuaTakeoverHintsSettingsCard({
     setError(null);
     try {
       const res = await listCuaTakeoverHints();
-      if (!res.ok) {
+      if (!res?.ok) {
         setError(t(m.hintsLoadError));
         return;
       }
-      setHints(Array.isArray(res.hints) ? res.hints : []);
+      setHints(normalizeCuaTakeoverHints(res.hints));
     } catch {
       setError(t(m.hintsLoadError));
     } finally {
@@ -70,12 +72,14 @@ export function CuaTakeoverHintsSettingsCard({
     setError(null);
     try {
       const res = await deleteCuaTakeoverHint(hintId);
-      if (!res.ok) {
+      if (!res?.ok) {
         setError(t(m.hintsDeleteError));
         return;
       }
-      setHints(
-        (prev) => res.hints ?? prev.filter((item) => item.id !== hintId),
+      setHints((prev) =>
+        Array.isArray(res.hints)
+          ? normalizeCuaTakeoverHints(res.hints)
+          : prev.filter((item) => item.id !== hintId),
       );
     } catch {
       setError(t(m.hintsDeleteError));
@@ -92,11 +96,13 @@ export function CuaTakeoverHintsSettingsCard({
     setError(null);
     try {
       const res = await clearAllCuaTakeoverHints();
-      if (!res.ok) {
+      if (!res?.ok) {
         setError(t(m.hintsDeleteError));
         return;
       }
-      setHints(res.hints ?? []);
+      setHints(
+        Array.isArray(res.hints) ? normalizeCuaTakeoverHints(res.hints) : [],
+      );
     } catch {
       setError(t(m.hintsDeleteError));
     } finally {
@@ -107,15 +113,15 @@ export function CuaTakeoverHintsSettingsCard({
 
   return (
     <div
-      className="border-t border-border/60 px-4 py-3"
+      className="min-w-0 max-w-full overflow-hidden border-t border-border/60 px-4 py-3"
       data-testid="cua-takeover-hints-settings"
     >
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex min-w-0 items-center gap-2.5">
+      <div className="flex min-w-0 max-w-full flex-wrap items-center justify-between gap-2">
+        <div className="flex min-w-0 flex-1 basis-48 items-center gap-2.5">
           <span className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-muted/65 text-foreground/80">
             <Icon icon={SparklesIcon} size={15} />
           </span>
-          <div className="min-w-0">
+          <div className="min-w-0 flex-1">
             <p className="text-xs font-medium text-foreground">
               {expanded
                 ? t(m.hintsManageToggleHide)
@@ -141,7 +147,7 @@ export function CuaTakeoverHintsSettingsCard({
 
       {expanded ? (
         <div
-          className="mt-3 space-y-2 pl-10"
+          className="mt-3 min-w-0 max-w-full space-y-2 sm:pl-10"
           data-testid="cua-takeover-hints-panel"
         >
           {loading ? (
@@ -167,48 +173,64 @@ export function CuaTakeoverHintsSettingsCard({
 
           {!loading && hints.length > 0 ? (
             <>
-              <ul className="space-y-1.5">
-                {hints.map((entry) => (
-                  <li
-                    className="flex items-start justify-between gap-2 rounded-lg border border-border/70 bg-muted/25 px-2.5 py-2 text-xs"
-                    data-testid={`cua-takeover-hint-row-${entry.id}`}
-                    key={entry.id}
-                  >
-                    <div className="min-w-0 flex-1">
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <span className="rounded bg-muted px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
-                          {entry.appName || entry.appBundleId}
-                        </span>
-                        {entry.windowTitlePattern ? (
-                          <span className="truncate text-[11px] text-muted-foreground">
-                            {entry.windowTitlePattern}
-                          </span>
+              <ul className="min-w-0 max-w-full space-y-1.5">
+                {hints.map((entry) => {
+                  const appLabel = entry.appName || entry.appBundleId;
+                  const showingBundleId =
+                    !entry.appName && Boolean(entry.appBundleId);
+                  return (
+                    <li
+                      className="flex min-w-0 max-w-full items-start justify-between gap-2.5 overflow-hidden rounded-lg border border-border/70 bg-muted/25 px-2.5 py-2 text-xs"
+                      data-testid={`cua-takeover-hint-row-${entry.id}`}
+                      key={entry.id}
+                    >
+                      <div className="min-w-0 max-w-full flex-1">
+                        {appLabel || entry.windowTitlePattern ? (
+                          <div className="flex min-w-0 max-w-full flex-wrap items-center gap-1.5">
+                            {appLabel ? (
+                              <span
+                                className={cn(
+                                  "min-w-0 max-w-full rounded bg-muted px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground break-words [overflow-wrap:anywhere]",
+                                  showingBundleId && "break-all",
+                                )}
+                              >
+                                {appLabel}
+                              </span>
+                            ) : null}
+                            {entry.windowTitlePattern ? (
+                              <span className="min-w-0 max-w-full break-words [overflow-wrap:anywhere] text-[11px] text-muted-foreground">
+                                {entry.windowTitlePattern}
+                              </span>
+                            ) : null}
+                          </div>
+                        ) : null}
+                        {entry.conciseHint ? (
+                          <p className="mt-1 min-w-0 max-w-full break-words [overflow-wrap:anywhere] text-xs text-foreground">
+                            {entry.conciseHint}
+                          </p>
+                        ) : null}
+                        {entry.useCount > 0 ? (
+                          <p className="mt-0.5 text-[10px] tabular-nums text-muted-foreground">
+                            {t(m.hintsUsedCount, { count: entry.useCount })}
+                          </p>
                         ) : null}
                       </div>
-                      <p className="mt-1 text-xs text-foreground">
-                        {entry.conciseHint}
-                      </p>
-                      {entry.useCount > 0 ? (
-                        <p className="mt-0.5 text-[10px] tabular-nums text-muted-foreground">
-                          {t(m.hintsUsedCount, { count: entry.useCount })}
-                        </p>
-                      ) : null}
-                    </div>
-                    <button
-                      aria-label={t(m.hintsDeleteAria, {
-                        hint: entry.conciseHint,
-                      })}
-                      className="grid size-8 shrink-0 place-items-center rounded-md text-muted-foreground hover:bg-muted hover:text-app-danger focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
-                      data-testid={`cua-takeover-hint-delete-${entry.id}`}
-                      data-voice-risk="never"
-                      disabled={busyId !== null}
-                      onClick={() => void handleDelete(entry.id)}
-                      type="button"
-                    >
-                      <Icon icon={Delete02Icon} size={14} />
-                    </button>
-                  </li>
-                ))}
+                      <button
+                        aria-label={t(m.hintsDeleteAria, {
+                          hint: entry.conciseHint || appLabel || entry.id,
+                        })}
+                        className="grid size-8 shrink-0 self-start place-items-center rounded-md text-muted-foreground hover:bg-muted hover:text-app-danger focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
+                        data-testid={`cua-takeover-hint-delete-${entry.id}`}
+                        data-voice-risk="never"
+                        disabled={busyId !== null}
+                        onClick={() => void handleDelete(entry.id)}
+                        type="button"
+                      >
+                        <Icon icon={Delete02Icon} size={14} />
+                      </button>
+                    </li>
+                  );
+                })}
               </ul>
 
               {hints.length > 1 ? (

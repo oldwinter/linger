@@ -31,7 +31,7 @@ import {
 import { shellGeistFontResponse } from "./shell-font.js";
 
 import iconPng from "../../resources/icon.png";
-import { localizePage } from "../i18n/page.js";
+import { localizePage, resolvePageMessages } from "../i18n/page.js";
 import gatewayHtml from "../shell/gateway.html";
 import { gatewayMessages } from "../shell/gateway.messages.js";
 import messagesHtml from "../shell/messages.html";
@@ -48,6 +48,7 @@ import {
   type TitlebarState,
 } from "../shared/shell.js";
 import {
+  GATEWAY_MODE_IPC,
   IPC,
   POWER_AWAKE_IPC,
   type DesktopInterfaceMode,
@@ -77,6 +78,7 @@ import type { Module, ModuleContext } from "./modules.js";
 import { floatingWindow } from "./floating-window.js";
 import { PreviewViews } from "./preview-views.js";
 import {
+  applyShellTheme,
   currentShellColors,
   onShellThemeApplied,
   onShellThemeChange,
@@ -580,13 +582,20 @@ export class WindowManagerModule implements Module {
       },
       onShellThemeChange((colors) => this.#applyThemeColors(colors)),
       onShellThemeApplied(() => this.#onShellThemeApplied()),
-      // The title bar and gateway console labels are filled in when they load.
-      ctx.bus.on("language.changed", () => {
-        if (this.#titlebar && !this.#titlebar.webContents.isDestroyed()) {
+      ctx.bus.on("language.changed", (language) => {
+        const gateway = this.gatewayWebContents();
+        if (gateway) {
+          // Reloading even the sibling title bar takes focus from the gateway.
+          gateway.send(
+            GATEWAY_MODE_IPC.consoleLanguageChanged,
+            resolvePageMessages(gatewayMessages, language),
+          );
+          this.#pushState(resolvePageMessages(titlebarMessages, language));
+        } else if (
+          this.#titlebar &&
+          !this.#titlebar.webContents.isDestroyed()
+        ) {
           this.#titlebar.webContents.reload();
-        }
-        if (this.#gatewayView && !this.#gatewayView.webContents.isDestroyed()) {
-          this.#gatewayView.webContents.reload();
         }
         if (
           this.#coldStartRecoveryState &&
@@ -699,6 +708,11 @@ export class WindowManagerModule implements Module {
     ) {
       return;
     }
+    // The gateway and workspace remember different themes. Set the native
+    // appearance before creating the title bar or painting the new view.
+    if (!this.gatewayWebContents()) {
+      applyShellTheme(this.#ctx.config.get().gatewayConsole?.theme ?? "system");
+    }
     const createdNow = !this.#window;
     this.#ensureWindow();
     const window = this.#window;
@@ -790,6 +804,7 @@ export class WindowManagerModule implements Module {
     this.#gatewayModeActive = false;
     this.#gatewayModeExplicitlySet = true;
     if (this.#quitting || !this.#ctx) return;
+    if (wasGateway) applyShellTheme(this.#ctx.config.get().theme ?? "system");
 
     const window = this.#window;
     this.#gatewayLoaded = false;
@@ -2370,10 +2385,15 @@ export class WindowManagerModule implements Module {
     };
   }
 
-  #pushState(): void {
+  #pushState(locale?: TitlebarState["locale"]): void {
     const contents = this.#titlebar?.webContents;
-    if (contents && !contents.isDestroyed())
-      contents.send(SHELL_IPC.stateEvent, this.#titlebarState());
+    if (contents && !contents.isDestroyed()) {
+      const state = this.#titlebarState();
+      contents.send(
+        SHELL_IPC.stateEvent,
+        locale ? { ...state, locale } : state,
+      );
+    }
   }
 
   #fromTitlebar(event: { sender: WebContents }): boolean {
@@ -3137,8 +3157,16 @@ export class WindowManagerModule implements Module {
     if (url.host === "shell") {
       if (url.pathname === "/titlebar")
         return html(this.#localize(titlebarHtml, titlebarMessages));
-      if (url.pathname === "/gateway.html" || url.pathname === "/gateway")
-        return html(this.#localize(gatewayHtml, gatewayMessages));
+      if (url.pathname === "/gateway.html" || url.pathname === "/gateway") {
+        // Paint the saved palette before the first status read. Electron's
+        // native dark appearance alone can't distinguish Dark from Black.
+        const page = this.#localize(gatewayHtml, gatewayMessages);
+        const theme = this.#ctx?.config.get().gatewayConsole?.theme;
+        if (theme === "light" || theme === "dark" || theme === "black") {
+          return html(page.replace("<html ", `<html data-theme="${theme}" `));
+        }
+        return html(page);
+      }
       if (url.pathname === COLD_START_RECOVERY_PATH) {
         if (request.method !== "GET")
           return new Response(null, { status: 405 });

@@ -16,10 +16,7 @@ import {
 import { LocalRuntimeAuthenticationGuidance } from "@/features/local-computer/local-runtime-authentication-guidance";
 import { RuntimeLogo } from "@/features/local-computer/runtime-logo";
 import { useInterfaceMode as useLocalModelsInterfaceMode } from "@/features/rooms/interface-mode/workspace-context";
-import type {
-  TeamHubLocalComputerPage,
-  TeamHubLocalRuntimeType,
-} from "@/features/teamhub/teamhub-types";
+import type { TeamHubLocalComputerPage } from "@/features/teamhub/teamhub-types";
 import { commonMessages } from "@/i18n/common.messages";
 import type { Translate } from "@/i18n/language";
 import type { Message } from "@/i18n/messages";
@@ -33,17 +30,19 @@ import {
 import { localModelsMessages as m } from "./local-models.messages";
 import { joinList } from "./local-models-rules";
 import type { ModelSourceSwitcher } from "./model-source-panel";
-import type {
-  ModelSourceAgentScope,
-  ModelSourceComputerAgent,
-  ModelSourceOnBusy,
-  ModelSourceStatus,
-  ModelSourceSwitchRequest,
+import {
+  normalizeComputerSubscriptionRuntimes,
+  normalizeModelSourceAgents,
+  type ModelSourceAgentScope,
+  type ModelSourceComputerAgent,
+  type ModelSourceOnBusy,
+  type ModelSourceStatus,
+  type ModelSourceSwitchRequest,
 } from "./model-source-queries";
 import { AntigravityAccountsCard } from "./antigravity-accounts-card";
 
 type InventoryComputer = TeamHubLocalComputerPage["items"][number];
-type SubscriptionRuntime = Exclude<TeamHubLocalRuntimeType, "pi">;
+type SubscriptionRuntime = Exclude<ModelSourceStatus["runtime"], "pi">;
 
 const SUBSCRIPTION_RUNTIMES: readonly SubscriptionRuntime[] = [
   "claude",
@@ -98,7 +97,7 @@ export function resolveSubscriptionStatus(
   if (status.mode !== "subscription") {
     return { activeRuntime: undefined, activeRuntimeReady: true, status };
   }
-  const runtimes = Array.isArray(computer?.runtimes) ? computer.runtimes : [];
+  const runtimes = normalizeComputerSubscriptionRuntimes(computer?.runtimes);
   if (!computer || runtimes.length === 0) {
     return { activeRuntime: status.runtime, activeRuntimeReady: true, status };
   }
@@ -110,7 +109,9 @@ export function resolveSubscriptionStatus(
   if (reportedReady) {
     return { activeRuntime: status.runtime, activeRuntimeReady: true, status };
   }
-  if (!(status.runtime_model ?? "").trim()) {
+  const runtimeModel =
+    typeof status.runtime_model === "string" ? status.runtime_model.trim() : "";
+  if (!runtimeModel) {
     const readyFallback = SUBSCRIPTION_RUNTIMES.find(
       (runtimeType) => appStatus(safeComputer, runtimeType) === "ready",
     );
@@ -142,17 +143,20 @@ function statusBadgeTone(
 }
 
 function runtimeDisplayLabel(runtime: ModelSourceStatus["runtime"]): string {
+  if (typeof runtime !== "string") return "";
   return Object.hasOwn(modelSourceRuntimeLabels, runtime)
     ? modelSourceRuntimeLabels[runtime]
-    : String(runtime ?? "");
+    : runtime;
 }
 
 function formatPendingTarget(
   pending: NonNullable<ModelSourceComputerAgent["pending_switch"]>,
   t: Translate,
 ): string {
-  const base = `${runtimeDisplayLabel(pending.runtime)} · ${pending.model}`;
-  return pending.reasoning_effort
+  const modelText = typeof pending.model === "string" ? pending.model : "";
+  const base = `${runtimeDisplayLabel(pending.runtime)} \u00b7 ${modelText}`;
+  return typeof pending.reasoning_effort === "string" &&
+    pending.reasoning_effort
     ? `${base} (${formatEffortLabel(pending.reasoning_effort, t)})`
     : base;
 }
@@ -192,7 +196,7 @@ export function SubscriptionPanel({
   const takenOverSet = magpieActive
     ? (magpieTakenOverRuntimes ?? EMPTY_TAKEN_OVER_RUNTIMES)
     : EMPTY_TAKEN_OVER_RUNTIMES;
-  const runtimes = Array.isArray(computer?.runtimes) ? computer.runtimes : [];
+  const runtimes = normalizeComputerSubscriptionRuntimes(computer?.runtimes);
   const safeComputer = computer
     ? computer.runtimes === runtimes
       ? computer
@@ -330,8 +334,8 @@ export function SubscriptionPanel({
       ? requestedEffort
       : defaultEffort;
 
-  const computerAgents = Array.isArray(agents) ? agents : [];
   const hasAgentsList = Array.isArray(agents);
+  const computerAgents = normalizeModelSourceAgents(agents);
   const followDefaultAgents = computerAgents.filter(
     (agent) =>
       agent.agent_type === "anotherme" || agent.follows_another_me_runtime,

@@ -317,8 +317,14 @@ const mapLookAroundSweepError = (
     if (error.code === "LOOK_AROUND_POLICY_MODE_INVALID") {
       return deps.createHttpError(400, error.code, error.message);
     }
+    if (error.code === "LOOK_AROUND_PRIVACY_BLOCKED") {
+      return deps.createHttpError(403, error.code, error.message);
+    }
     if (error.code === "LOOK_AROUND_RUNTIME_UNSUPPORTED") {
       return deps.createHttpError(409, error.code, error.message);
+    }
+    if (error.code === "LOOK_AROUND_LOCAL_YIELDED") {
+      return deps.createHttpError(503, error.code, error.message);
     }
     if (error.code === "LOOK_AROUND_TIMEOUT") {
       return deps.createHttpError(504, error.code, error.message);

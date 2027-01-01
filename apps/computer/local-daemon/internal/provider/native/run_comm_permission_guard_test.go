@@ -22,9 +22,11 @@ func runCommTestOptions() []acpPermissionOption {
 
 func runCommACPLocation(path string) []struct {
 	Path string `json:"path"`
+	Line *int   `json:"line,omitempty"`
 } {
 	return []struct {
 		Path string `json:"path"`
+		Line *int   `json:"line,omitempty"`
 	}{{Path: path}}
 }
 

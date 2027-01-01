@@ -106,12 +106,16 @@ func TestTenantFailedRoomModelsFiltersRunningAndRedactsPrivateErrors(t *testing.
 }
 
 type activityFakeDB struct {
-	mu           sync.Mutex
-	runningRooms [][]any
-	failedRooms  [][]any
-	runningTasks [][]any
-	tasksErr     error
-	queryCount   int
+	mu                sync.Mutex
+	runningRooms      [][]any
+	failedRooms       [][]any
+	runningTasks      [][]any
+	openActivities    [][]any
+	tasksErr          error
+	openActivitiesErr error
+	openActivityCalls int
+	queryCount        int
+	onQuery           func(ctx context.Context, sql string, args []any)
 }
 
 func (db *activityFakeDB) Exec(context.Context, string, ...any) (pgconn.CommandTag, error) {
@@ -122,7 +126,13 @@ func (db *activityFakeDB) QueryRow(context.Context, string, ...any) pgx.Row {
 	return fakeRow{err: errors.New("unexpected QueryRow")}
 }
 
-func (db *activityFakeDB) Query(_ context.Context, sql string, _ ...any) (pgx.Rows, error) {
+func (db *activityFakeDB) Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error) {
+	db.mu.Lock()
+	hook := db.onQuery
+	db.mu.Unlock()
+	if hook != nil {
+		hook(ctx, sql, args)
+	}
 	db.mu.Lock()
 	defer db.mu.Unlock()
 	db.queryCount++
@@ -136,6 +146,12 @@ func (db *activityFakeDB) Query(_ context.Context, sql string, _ ...any) (pgx.Ro
 			return nil, db.tasksErr
 		}
 		return &fakeRows{values: db.runningTasks}, nil
+	case strings.Contains(sql, "-- name: ListRunningRoomOpenActivitiesForTenantAccount "):
+		db.openActivityCalls++
+		if db.openActivitiesErr != nil {
+			return nil, db.openActivitiesErr
+		}
+		return &fakeRows{values: db.openActivities}, nil
 	default:
 		return nil, fmt.Errorf("unexpected Query SQL: %s", sql)
 	}
@@ -209,8 +225,8 @@ func TestTenantRoomActivityIncludesRunningTasksAndFiltersQuiet(t *testing.T) {
 	if err != nil {
 		t.Fatalf("TenantRoomActivity returned error: %v", err)
 	}
-	if db.queryCount != 3 {
-		t.Fatalf("expected exactly 3 queries (no N+1), got %d", db.queryCount)
+	if db.queryCount != 4 {
+		t.Fatalf("expected exactly 4 queries (3 concurrent + 1 batched open activities, no N+1), got %d", db.queryCount)
 	}
 	if !slices.Equal(got.RunningRoomIds, []string{"room_1"}) {
 		t.Fatalf("RunningRoomIds = %v, want [room_1]", got.RunningRoomIds)
@@ -308,6 +324,331 @@ func TestTenantRoomActivityPropagatesTaskQueryError(t *testing.T) {
 	svc := &Service{queries: store.New(db)}
 	if _, err := svc.TenantRoomActivity(t.Context(), "acc_1", "tenant_1"); err == nil {
 		t.Fatal("expected error from ListTenantRunningTasks")
+	}
+}
+
+func TestTenantRoomActivitySingleflightCoalescesIsolatesAndDetachesCancel(t *testing.T) {
+	t.Parallel()
+	now := pgtype.Timestamptz{Time: time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC), Valid: true}
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	allPeersJoined := make(chan struct{})
+	var enteredOnce sync.Once
+	var joinedOnce sync.Once
+	var firstCalls sync.Mutex
+	callsByAccount := map[string]int{}
+
+	const peers = 6
+	db := &activityFakeDB{
+		runningRooms: [][]any{{"room_1"}},
+		openActivities: [][]any{{
+			"room_1",
+			"run_1",
+			int64(7),
+			now,
+			[]byte(`{"type":"activity.started","activity_id":"a1","kind":"command","title":"Bash","content":[{"format":"json","label":"Input","content":"{\"command\":\"ls -la\"}"}]}`),
+		}},
+		onQuery: func(ctx context.Context, sql string, args []any) {
+			if !strings.Contains(sql, "-- name: ListRunningRoomIDsForTenantAccount ") {
+				return
+			}
+			accountID := ""
+			if len(args) >= 1 {
+				accountID, _ = args[0].(string)
+			}
+			firstCalls.Lock()
+			callsByAccount[accountID]++
+			firstCalls.Unlock()
+			if accountID == "acc_1" {
+				enteredOnce.Do(func() { close(entered) })
+				<-release
+				if ctx.Err() != nil {
+					t.Errorf("singleflight detached context unexpectedly canceled: %v", ctx.Err())
+				}
+			}
+		},
+	}
+	svc := &Service{queries: store.New(db)}
+	svc.activityFlight.SetOnJoinHook(func(key string, waiters int) {
+		if key == "tenant_1\x00acc_1" && waiters == 1+peers {
+			joinedOnce.Do(func() { close(allPeersJoined) })
+		}
+	})
+
+	firstCtx, cancelFirst := context.WithCancel(t.Context())
+	defer cancelFirst()
+
+	firstErrCh := make(chan error, 1)
+	go func() {
+		_, err := svc.TenantRoomActivity(firstCtx, "acc_1", "tenant_1")
+		firstErrCh <- err
+	}()
+	<-entered
+
+	// Launch coalesced peers for acc_1 AND an independent caller for acc_2.
+	peerResults := make(chan httpapi.TenantRoomActivity, peers)
+	peerErrs := make(chan error, peers)
+	for range peers {
+		go func() {
+			got, err := svc.TenantRoomActivity(t.Context(), "acc_1", "tenant_1")
+			if err != nil {
+				peerErrs <- err
+				return
+			}
+			// Mutate returned slices and maps to verify defensive cloning prevents data races.
+			if len(got.RunningRoomIds) > 0 {
+				got.RunningRoomIds[0] = "mutated"
+			}
+			if got.RunningRoomActivities == nil || (*got.RunningRoomActivities)["room_1"] != httpapi.RoomRunningActivityKindShell {
+				peerErrs <- fmt.Errorf("expected shell activity for room_1, got %+v", got.RunningRoomActivities)
+				return
+			}
+			(*got.RunningRoomActivities)["room_1"] = httpapi.RoomRunningActivityKindPython
+			peerResults <- got
+		}()
+	}
+
+	// Deterministically confirm all peers have joined the shared flight before
+	// canceling the initiating caller or releasing the backend gate.
+	<-allPeersJoined
+
+	otherGot, err := svc.TenantRoomActivity(t.Context(), "acc_2", "tenant_1")
+	if err != nil {
+		t.Fatalf("different account must not block on acc_1 flight: %v", err)
+	}
+	if !slices.Equal(otherGot.RunningRoomIds, []string{"room_1"}) {
+		t.Fatalf("acc_2 RunningRoomIds = %v, want [room_1]", otherGot.RunningRoomIds)
+	}
+
+	// Cancel the initiating caller while the flight is in progress.
+	cancelFirst()
+	if err := <-firstErrCh; !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled first caller err = %v, want context.Canceled", err)
+	}
+
+	// Release the in-flight query; every coalesced peer must succeed cleanly.
+	close(release)
+	for range peers {
+		select {
+		case err := <-peerErrs:
+			t.Fatalf("coalesced peer failed after first caller canceled: %v", err)
+		case <-peerResults:
+		}
+	}
+
+	firstCalls.Lock()
+	acc1Count := callsByAccount["acc_1"]
+	acc2Count := callsByAccount["acc_2"]
+	firstCalls.Unlock()
+	if acc1Count != 1 {
+		t.Fatalf("expected acc_1 concurrent burst to coalesce into 1 flight, got %d", acc1Count)
+	}
+	if acc2Count != 1 {
+		t.Fatalf("expected acc_2 isolated call count = 1, got %d", acc2Count)
+	}
+
+	// A subsequent sequential call after flight completion must execute fresh (no stale TTL cache).
+	if _, err := svc.TenantRoomActivity(t.Context(), "acc_1", "tenant_1"); err != nil {
+		t.Fatalf("sequential refresh failed: %v", err)
+	}
+	firstCalls.Lock()
+	afterSeqCount := callsByAccount["acc_1"]
+	firstCalls.Unlock()
+	if afterSeqCount != 2 {
+		t.Fatalf("expected fresh read after singleflight completed (no TTL cache), got %d calls", afterSeqCount)
+	}
+}
+
+func TestTenantRoomActivitySingleflightCancelsBackendWhenAllWaitersCancel(t *testing.T) {
+	t.Parallel()
+
+	entered := make(chan struct{})
+	secondJoined := make(chan struct{})
+	backendCanceled := make(chan struct{})
+	var enteredOnce, joinedOnce, cancelOnce sync.Once
+	var mu sync.Mutex
+	calls := 0
+
+	db := &activityFakeDB{
+		runningRooms: [][]any{{"room_1"}},
+		onQuery: func(ctx context.Context, sql string, _ []any) {
+			if !strings.Contains(sql, "-- name: ListRunningRoomIDsForTenantAccount ") {
+				return
+			}
+			mu.Lock()
+			calls++
+			callNum := calls
+			mu.Unlock()
+			if callNum == 1 {
+				enteredOnce.Do(func() { close(entered) })
+				<-ctx.Done()
+				cancelOnce.Do(func() { close(backendCanceled) })
+			}
+		},
+	}
+	svc := &Service{queries: store.New(db)}
+	svc.activityFlight.SetOnJoinHook(func(key string, waiters int) {
+		if key == "tenant_1\x00acc_1" && waiters == 2 {
+			joinedOnce.Do(func() { close(secondJoined) })
+		}
+	})
+
+	ctx1, cancel1 := context.WithCancel(t.Context())
+	defer cancel1()
+	ctx2, cancel2 := context.WithCancel(t.Context())
+	defer cancel2()
+
+	err1 := make(chan error, 1)
+	err2 := make(chan error, 1)
+	go func() {
+		_, err := svc.TenantRoomActivity(ctx1, "acc_1", "tenant_1")
+		err1 <- err
+	}()
+	<-entered
+	go func() {
+		_, err := svc.TenantRoomActivity(ctx2, "acc_1", "tenant_1")
+		err2 <- err
+	}()
+	<-secondJoined
+
+	cancel1()
+	if err := <-err1; !errors.Is(err, context.Canceled) {
+		t.Fatalf("caller 1 err = %v, want context.Canceled", err)
+	}
+	select {
+	case <-backendCanceled:
+		t.Fatal("backend canceled while caller 2 was still waiting")
+	default:
+	}
+
+	cancelStart := time.Now()
+	cancel2()
+	if err := <-err2; !errors.Is(err, context.Canceled) {
+		t.Fatalf("caller 2 err = %v, want context.Canceled", err)
+	}
+	select {
+	case <-backendCanceled:
+		if elapsed := time.Since(cancelStart); elapsed > 200*time.Millisecond {
+			t.Fatalf("backend stayed active %v after all waiters canceled", elapsed)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for backend cancellation after all waiters canceled")
+	}
+
+	got, err := svc.TenantRoomActivity(t.Context(), "acc_1", "tenant_1")
+	if err != nil {
+		t.Fatalf("fresh read after canceled flight failed: %v", err)
+	}
+	if !slices.Equal(got.RunningRoomIds, []string{"room_1"}) {
+		t.Fatalf("fresh RunningRoomIds = %v, want [room_1]", got.RunningRoomIds)
+	}
+}
+
+func TestTenantRoomActivityClassifiesOpenToolsWithoutCommandLeak(t *testing.T) {
+	t.Parallel()
+	now := pgtype.Timestamptz{Time: time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC), Valid: true}
+	db := &activityFakeDB{
+		runningRooms: [][]any{{"room_1"}, {"room_2"}, {"room_3"}},
+		openActivities: [][]any{
+			{
+				"room_1",
+				"run_1",
+				int64(7),
+				now,
+				[]byte(`{"type":"activity.started","activity_id":"a1","kind":"command","title":"Bash","content":[{"format":"json","label":"Input","content":"{\"command\":\"TOKEN=secret-abc curl https://example.com\"}"}]}`),
+			},
+			{
+				"room_2",
+				"run_2",
+				int64(9),
+				now,
+				[]byte(`{"type":"activity.started","activity_id":"a2","kind":"command","title":"Bash","content":[{"format":"json","label":"Input","content":"{\"command\":\"uv run --with pandas analyze.py\"}"}]}`),
+			},
+			{
+				"room_3",
+				"run_3",
+				int64(4),
+				now,
+				[]byte(`{"type":"activity.started","activity_id":"a3","kind":"read","title":"Read","content":[{"format":"json","label":"Input","content":"{\"file_path\":\"/etc/hosts\"}"}]}`),
+			},
+		},
+	}
+	svc := &Service{queries: store.New(db)}
+	got, err := svc.TenantRoomActivity(t.Context(), "acc_1", "tenant_1")
+	if err != nil {
+		t.Fatalf("TenantRoomActivity returned error: %v", err)
+	}
+	if got.RunningRoomActivities == nil {
+		t.Fatal("expected non-nil RunningRoomActivities")
+	}
+	activities := *got.RunningRoomActivities
+	if activities["room_1"] != httpapi.RoomRunningActivityKindShell {
+		t.Fatalf("room_1 activity = %q, want shell", activities["room_1"])
+	}
+	if activities["room_2"] != httpapi.RoomRunningActivityKindPython {
+		t.Fatalf("room_2 activity = %q, want python", activities["room_2"])
+	}
+	if _, exists := activities["room_3"]; exists {
+		t.Fatalf("room_3 running Read tool must omit activity kind, got %+v", activities)
+	}
+	encoded, err := json.Marshal(got)
+	if err != nil {
+		t.Fatalf("marshal TenantRoomActivity: %v", err)
+	}
+	for _, forbidden := range []string{"secret-abc", "curl", "analyze.py", "/etc/hosts"} {
+		if strings.Contains(string(encoded), forbidden) {
+			t.Fatalf("raw command or path %q leaked into room-activity JSON: %s", forbidden, encoded)
+		}
+	}
+}
+
+func TestTenantRoomActivityDegradesGracefullyOnOpenActivityError(t *testing.T) {
+	t.Parallel()
+	db := &activityFakeDB{
+		runningRooms:      [][]any{{"room_1"}},
+		openActivitiesErr: errors.New("transient open activity lookup failure"),
+	}
+	svc := &Service{queries: store.New(db)}
+	got, err := svc.TenantRoomActivity(t.Context(), "acc_1", "tenant_1")
+	if err != nil {
+		t.Fatalf("expected graceful degradation on non-canceled error, got err: %v", err)
+	}
+	if !slices.Equal(got.RunningRoomIds, []string{"room_1"}) {
+		t.Fatalf("RunningRoomIds = %v, want [room_1]", got.RunningRoomIds)
+	}
+	if got.RunningRoomActivities != nil {
+		t.Fatalf("expected nil RunningRoomActivities on degraded lookup, got %+v", got.RunningRoomActivities)
+	}
+
+	// Context cancellation still propagates cleanly.
+	canceledDB := &activityFakeDB{
+		runningRooms:      [][]any{{"room_1"}},
+		openActivitiesErr: context.Canceled,
+	}
+	canceledSvc := &Service{queries: store.New(canceledDB)}
+	if _, err := canceledSvc.TenantRoomActivity(t.Context(), "acc_1", "tenant_1"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled to propagate, got %v", err)
+	}
+}
+
+func TestTenantRoomActivityTransactionalHelperSkipsOpenActivityEnrichment(t *testing.T) {
+	t.Parallel()
+	db := &activityFakeDB{
+		runningRooms:      [][]any{{"room_1"}},
+		openActivitiesErr: errors.New("transactional helper must never call open activity enrichment"),
+	}
+	got, err := tenantRoomActivity(t.Context(), store.New(db), "acc_1", "tenant_1")
+	if err != nil {
+		t.Fatalf("tenantRoomActivity returned error: %v", err)
+	}
+	if db.openActivityCalls != 0 {
+		t.Fatalf("transactional tenantRoomActivity invoked open activities %d times, want 0", db.openActivityCalls)
+	}
+	if !slices.Equal(got.RunningRoomIds, []string{"room_1"}) {
+		t.Fatalf("RunningRoomIds = %v, want [room_1]", got.RunningRoomIds)
+	}
+	if got.RunningRoomActivities != nil {
+		t.Fatalf("expected nil RunningRoomActivities in transactional helper, got %+v", got.RunningRoomActivities)
 	}
 }
 

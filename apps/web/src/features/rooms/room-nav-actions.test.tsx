@@ -706,6 +706,20 @@ describe("Inline rename & AgentRowMenu stability guards (#631)", () => {
     expect(deleteItem).toHaveAttribute("data-voice-risk", "never");
   });
 
+  it("uses the full muted foreground color for the inline rename hint", () => {
+    render(
+      <NavRowInlineRename
+        avatar={<span />}
+        initialName="Atlas"
+        onCancel={vi.fn()}
+        onCommit={vi.fn()}
+      />,
+    );
+    expect(
+      screen.getByText(translate(roomListMessages.renameHint)),
+    ).toHaveClass("text-muted-foreground");
+  });
+
   it("ignores blur while IME composition is active and stops Escape propagation in NavRowInlineRename", () => {
     const onCommit = vi.fn(async () => {});
     const onCancel = vi.fn();

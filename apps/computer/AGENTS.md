@@ -97,6 +97,22 @@
     jobs and shut down engines and voice, then closes the supervised child.
     Only installations without `localmodels.model_lifecycle` use legacy
     Daemon recovery and shutdown. A failed operation cannot switch paths.
+  - External foreground physical desktop leases (`externalForegroundLease`,
+    configured via `ExternalForegroundLeaseRequest` / `ExternalForegroundLeaseSnapshot`,
+    drive mode only, 15s default / 60s max TTL) are coordinated over owner-only
+    `control.Server` (`GET/POST /desktop/foreground-lease`, `POST /desktop/stop-all`)
+    and FIFO Desktop stdio (`desktop.foreground_lease`, auto-released on stdin
+    EOF). While a lease is active, focused physical CUA inputs fail closed
+    (`COMPUTER_FOREGROUND_LEASE_HELD`, `errNotSent`, clamped `retry_after_ms`,
+    and structured `escalation_hint` preserved across `toolServer` and QuickJS
+    `fatalAutoContextCodes`) while headless browsers and eligible non-focus
+    macOS background AX clicks, scrolls, and `AXValue` `type_text` calls
+    continue concurrently (falling back to `holdFocusedInput` only if AX typing
+    becomes ineligible). On macOS (`darwin`), `PrefixWarmupRunner` and
+    non-streaming background `model_invoke` calls targeting a managed local
+    loopback Kit defer lock-free up to 8s (exiting immediately on `ctx.Done()`)
+    when `defer_local_unified_memory` is set; remote Kits, BYOK, and
+    non-`darwin` hosts never defer.
   - Headless `linger-computer daemon stop` and self-updates default to
     `stop_localmodels: false` (keeping loaded models warm); pass `--stop-models`
     to unload them. Desktop `before-quit` explicitly stops local models before
@@ -146,7 +162,8 @@
     `remote-kits/<provider>.json` survives Pi profile regeneration. Preserve
     older chat profiles that only have Pi credentials. Only bind chat protocols
     the Kit serves. Other deployments stay visible for management.
-    Require explicit `--kit-audio` with `--kit-url` before sending any audio or
+    Require explicit audio consent in Settings or via `--kit-audio` with
+    `--kit-url` before sending any audio or
     synthesis text to an independent Kit. Remote catalogs are read-only.
     Use the Kit HTTP client for ASR, TTS, full catalog reads and voice lists
     when the server advertises audio. Keep local lifecycle controls on the
@@ -576,6 +593,19 @@
 - A failed resident Pi model call logs only allowlisted assistant stop reasons,
   token counts and reuse state alongside sanitized failure diagnostics. Never
   log the prompt, reply, raw provider errors or arbitrary stop reason strings.
+- Managed local and remote Kit Pi requests (`localmodels-lib-*`, `openai-completions`)
+  accept an opt-in `X-Skydive-Priority` HTTP header (`foreground` or `background`)
+  forwarded via `LINGER_PI_SKYDIVE_PRIORITY` (consumed once on extension load)
+  without mutating JSON request bodies: interactive managed-Kit Runs (`run.start`
+  and `provider.prepare` via `applyPiBinding`), streaming (`stream_deltas`), and
+  pinned-session (`expected_session_instance_id`) `model_invoke` calls send
+  `foreground`, prefix warm-ups (`WarmupPiPrefixWithResult`) and non-streaming
+  stateless or background `session_key` `model_invoke` calls (such as
+  `memory-agent`) send `background`, `pi-mcp.mjs` demotes non-foreground
+  `CacheWarmer` and idle compaction requests within `foreground` Runs to
+  `background`, and both `pi-mcp.mjs` and `pi_structured_output.mjs` strip
+  stray `X-Skydive-Priority` headers and leave BYOK (`localmodels-byok*`) and
+  cloud endpoints untouched.
 - For legacy callers that omit `model`, a Pi background model call runs on
   whatever model Pi's profile selects by default (refused when no library model
   is loaded), and a Codex call runs the model its `config.toml` selects or the
@@ -745,9 +775,18 @@
   unified runtime rollback switch across the CUA/Browser-Use optimization
   flags (`guide_v2`, `settle_v2`, `save_v2`, `ax_boost`, `browser_fast`, `mask`,
   `think_gears`, `micro_prefix`, `app_hints`, `pip`, `human_page_bg`,
-  `window_binding`). With `guide_v2`, `window_binding` directs Windows desktop
-  tasks to use the exact PID and window ID of a title match from
-  `list_windows`. It changes guidance only. Prefix any flag with `-` to disable
+  `window_binding`, `ui_advisor`, `no_op_heal`, `site_hints`, `list_fold`).
+  With `guide_v2`, `window_binding` directs Windows desktop tasks to use the
+  exact PID and window ID of a title match from `list_windows`. `ui_advisor`
+  gates KV-cache-safe `< 2K`-token out-of-band Advisor escalations (optional
+  explicit model via `LINGER_COMPUTER_UI_ADVISOR_MODEL`, defaulting to
+  high-effort on the active model when Kit capabilities declare `room_warmup`
+  or `concurrency >= 2`, and falling back to a deterministic recovery checklist
+  on single-slot local engines). `no_op_heal` tracks consecutive silent no-op UI writes and
+  wakes `think_gears`. `site_hints` adds domain hints and enum-only learned
+  quirk persistence (`learned-ui-hints*.json`), and `list_fold` enables browser
+  repeating-sibling folding (`>= 8` siblings), `v.search(query)`, and
+  synchronous `Bind -> BindUI` driver catalog seeding. Prefix any flag with `-` to disable
   it individually (for example `"-pip,-think_gears"`), or set `"off"` to
   restore legacy pre-overhaul behavior across Daemon, QuickJS runtime, and Pi
   extension. During Pi warm-up, the Daemon can pin the skill index for contexts
@@ -925,9 +964,11 @@ Keep Desktop Setup and Web Settings aligned within Linger.
   `make check-desktop` builds the daemon with `build-daemon.mjs --all`.
   The Windows `teamhub-cli-windows` job builds and runs the TeamHub launcher.
   `check (computer-go-windows)` builds every daemon package for Windows and
-  runs selected tests there, including `cmd/linger-teamhub-launcher` and
-  `internal/localmodels`. Packages such as `internal/uiruntime` and
-  `internal/provider/native` get compile coverage only in that job.
+  runs selected tests there, including `cmd/linger-teamhub-launcher`,
+  `internal/localmodels`, `internal/process/sandbox`, and Windows sandboxed
+  launch tests in `internal/provider` and `internal/provider/native`.
+  Remaining packages such as `internal/uiruntime` get compile coverage only
+  in that job.
   The rest of `check-computer` stays
   local. CI does not replace the
   corresponding local verification.

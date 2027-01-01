@@ -243,7 +243,8 @@ func TestAppStoreConcurrentSetSuspendedAndClientAttachConverges(t *testing.T) {
 	}
 }
 
-func TestAppStoreRapidResumeThenSuspendCancelsAndSkipsLANUpgrade(t *testing.T) {
+func newResumeLANStore(t *testing.T, handler http.HandlerFunc) *AppStore {
+	t.Helper()
 	hostKey, err := relaytransport.GenerateKeyPair()
 	if err != nil {
 		t.Fatal(err)
@@ -253,12 +254,8 @@ func TestAppStoreRapidResumeThenSuspendCancelsAndSkipsLANUpgrade(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	var lanDialAttempts atomic.Int32
-	lanProbe := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		lanDialAttempts.Add(1)
-		w.WriteHeader(http.StatusServiceUnavailable)
-	}))
-	defer lanProbe.Close()
+	lanProbe := httptest.NewServer(handler)
+	t.Cleanup(lanProbe.Close)
 
 	lanNoiseURL := "ws" + lanProbe.URL[len("http"):]
 	cfgStore := config.NewStore(config.NewMemoryPreferencesBackend(), config.NewMemorySecretsBackend())
@@ -288,25 +285,72 @@ func TestAppStoreRapidResumeThenSuspendCancelsAndSkipsLANUpgrade(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewClient: %v", err)
 	}
-	defer func() { _ = relayClient.Close() }()
-
 	store := NewAppStore(Options{
 		ConfigStore: cfgStore,
 		DataDir:     t.TempDir(),
 	})
-	defer store.Disconnect()
+	t.Cleanup(store.Close)
 
 	store.mu.Lock()
 	store.client = relayClient
 	store.identityHostID = host.ID
 	store.phase = PhaseConnected
 	store.mu.Unlock()
+	return store
+}
 
-	// Rapid resume -> suspend sequence: the second call must cancel resumeCtx immediately
-	// and prevent background LAN dialing.
+// Suspend while the resume worker is blocked either before its first check
+// or inside the LAN handler. Join the worker before inspecting the dial count.
+func suspendDuringResumeLAN(t *testing.T, store *AppStore, requested <-chan struct{}, release chan struct{}) {
+	t.Helper()
+	started := make(chan context.Context, 1)
+	done := make(chan struct{})
+	store.testBeforeResumeLANUpgrade = func(ctx context.Context) func() {
+		started <- ctx
+		if requested == nil {
+			<-release
+		}
+		return func() { close(done) }
+	}
 	store.SetSuspended(true)
 	store.SetSuspended(false)
+	var resumeCtx context.Context
+	select {
+	case resumeCtx = <-started:
+	case <-time.After(5 * time.Second):
+		close(release)
+		t.Fatal("resume did not schedule a LAN upgrade")
+	}
+	if requested != nil {
+		select {
+		case <-requested:
+		case <-time.After(5 * time.Second):
+			close(release)
+			t.Fatal("foreground resume did not reach LAN")
+		}
+	}
+	if store.Suspended() || resumeCtx.Err() != nil {
+		t.Error("expected a live foreground probe")
+	}
 	store.SetSuspended(true)
+	if resumeCtx.Err() != context.Canceled {
+		t.Error("Suspend did not cancel the pending resume context")
+	}
+	close(release)
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("canceled resume worker did not finish")
+	}
+}
+
+func TestAppStoreRapidResumeThenSuspendCancelsAndSkipsLANUpgrade(t *testing.T) {
+	var lanDialAttempts atomic.Int32
+	store := newResumeLANStore(t, func(w http.ResponseWriter, r *http.Request) {
+		lanDialAttempts.Add(1)
+		w.WriteHeader(http.StatusServiceUnavailable)
+	})
+	suspendDuringResumeLAN(t, store, nil, make(chan struct{}))
 
 	// Direct TryLANUpgrade while suspended must return false immediately without dialing LAN.
 	if store.TryLANUpgrade(context.Background()) {
@@ -320,9 +364,26 @@ func TestAppStoreRapidResumeThenSuspendCancelsAndSkipsLANUpgrade(t *testing.T) {
 	if hasResumeCancel {
 		t.Fatal("expected resumeCancel to be cleared after SetSuspended(true)")
 	}
-	time.Sleep(40 * time.Millisecond)
 	if attempts := lanDialAttempts.Load(); attempts != 0 {
 		t.Fatalf("expected 0 LAN dial attempts while suspended, got %d", attempts)
+	}
+}
+
+func TestAppStoreSuspendCancelsInFlightResumeLANUpgrade(t *testing.T) {
+	// Exercise the opposite ordering: the first dial reached LAN in the
+	// foreground, but its response arrives only after the store is suspended.
+	requested, respond := make(chan struct{}), make(chan struct{})
+	var attempts atomic.Int32
+	store := newResumeLANStore(t, func(w http.ResponseWriter, r *http.Request) {
+		if attempts.Add(1) == 1 {
+			close(requested)
+		}
+		<-respond
+		w.WriteHeader(http.StatusServiceUnavailable)
+	})
+	suspendDuringResumeLAN(t, store, requested, respond)
+	if attempts.Load() != 1 || store.Snapshot().ActiveRouteTier == relaytransport.RouteLAN {
+		t.Fatal("suspended worker retried LAN or published a LAN route")
 	}
 }
 
@@ -1436,6 +1497,11 @@ func startTestNoiseRelayHTTPServerWithControls(
 			return
 		}
 		connsMu.Lock()
+		if rejectNew != nil && rejectNew.Load() {
+			connsMu.Unlock()
+			_ = conn.Close()
+			return
+		}
 		conns[conn] = struct{}{}
 		connsMu.Unlock()
 		defer func() {
@@ -1919,7 +1985,8 @@ func TestR9RelayDropClearsPublicEndToEndEncryptedAndAdvancesSeq(t *testing.T) {
 	}
 
 	const hostID = "host_r9_relay_drop"
-	relaySrv, dropAllSockets := startTestNoiseRelayHTTPServerWithControls(t, hostKey, newTestRelayAPIMux(hostID), nil)
+	rejectNew := &atomic.Bool{}
+	relaySrv, dropAllSockets := startTestNoiseRelayHTTPServerWithControls(t, hostKey, newTestRelayAPIMux(hostID), rejectNew)
 	relayWS := "ws" + strings.TrimPrefix(relaySrv.URL, "http") + "/v1/connect/test"
 
 	cfgStore := config.NewStore(config.NewMemoryPreferencesBackend(), config.NewMemorySecretsBackend())
@@ -1974,7 +2041,9 @@ func TestR9RelayDropClearsPublicEndToEndEncryptedAndAdvancesSeq(t *testing.T) {
 	}
 	beforeSeq := beforeLive.Seq
 
-	// Shut down the Relay gateway and drop all upgraded WebSocket sockets.
+	// Reject reconnect dials before dropping sockets so background SSE retries
+	// cannot establish a fresh session before relaySrv.Close() closes the listener.
+	rejectNew.Store(true)
 	dropAllSockets()
 	relaySrv.Close()
 
@@ -2243,7 +2312,8 @@ func TestR10WithdrawDisconnectedRelayClearsRouteAndPublicSnapshot(t *testing.T) 
 	}
 
 	const hostID = "host_r10_withdraw_disconn"
-	relaySrv, dropAllSockets := startTestNoiseRelayHTTPServerWithControls(t, hostKey, newTestRelayAPIMux(hostID), nil)
+	rejectNew := &atomic.Bool{}
+	relaySrv, dropAllSockets := startTestNoiseRelayHTTPServerWithControls(t, hostKey, newTestRelayAPIMux(hostID), rejectNew)
 	relayWS := "ws" + strings.TrimPrefix(relaySrv.URL, "http") + "/v1/connect/test"
 
 	cfgStore := config.NewStore(config.NewMemoryPreferencesBackend(), config.NewMemorySecretsBackend())
@@ -2290,6 +2360,9 @@ func TestR10WithdrawDisconnectedRelayClearsRouteAndPublicSnapshot(t *testing.T) 
 	if sess == nil {
 		t.Fatal("expected live Noise_XK session")
 	}
+	// Reject reconnect dials before dropping sockets so background SSE retries
+	// cannot establish a fresh session before relaySrv.Close() closes the listener.
+	rejectNew.Store(true)
 	dropAllSockets()
 	relaySrv.Close()
 	select {
@@ -2585,7 +2658,8 @@ func TestR11LateReprobeAfterSetRelayRoutesWithdrawalDoesNotResurrectRelay(t *tes
 	}
 
 	const hostID = "host_r11_late_reprobe"
-	relaySrv, dropAllSockets := startTestNoiseRelayHTTPServerWithControls(t, hostKey, newTestRelayAPIMux(hostID), nil)
+	rejectNew := &atomic.Bool{}
+	relaySrv, dropAllSockets := startTestNoiseRelayHTTPServerWithControls(t, hostKey, newTestRelayAPIMux(hostID), rejectNew)
 	relayWS := "ws" + strings.TrimPrefix(relaySrv.URL, "http") + "/v1/connect/test"
 
 	cfgStore := config.NewStore(config.NewMemoryPreferencesBackend(), config.NewMemorySecretsBackend())
@@ -2681,6 +2755,9 @@ func TestR11LateReprobeAfterSetRelayRoutesWithdrawalDoesNotResurrectRelay(t *tes
 		close(releaseReprobe)
 		t.Fatal("expected new reprobe session before socket drop")
 	}
+	// Reject reconnect dials before dropping sockets so background SSE retries
+	// cannot establish a fresh session before relaySrv.Close() closes the listener.
+	rejectNew.Store(true)
 	dropAllSockets()
 	relaySrv.Close()
 	select {

@@ -1,5 +1,6 @@
 import { RotateLeft01Icon } from "@hugeicons/core-free-icons";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { useRef } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
@@ -84,6 +85,7 @@ export function ResetDefaultsActionButton({
 }) {
   const t = useT();
   const queryClient = useQueryClient();
+  const resetInFlightRef = useRef(false);
 
   const mutation = useMutation({
     mutationFn: async () => {
@@ -162,7 +164,23 @@ export function ResetDefaultsActionButton({
       });
       onResetComplete?.();
     },
+    onSettled: () => {
+      resetInFlightRef.current = false;
+    },
   });
+
+  function handleResetDefaults() {
+    if (disabled || mutation.isPending || resetInFlightRef.current) {
+      return;
+    }
+    resetInFlightRef.current = true;
+    try {
+      mutation.mutate();
+    } catch (err) {
+      resetInFlightRef.current = false;
+      throw err;
+    }
+  }
 
   const canUseDesktopBridge = Boolean(
     isLocalDesktop && getDesktopLocalModelsUxBridge()?.resetDefaults,
@@ -175,7 +193,7 @@ export function ResetDefaultsActionButton({
       data-voice-risk="confirm"
       disabled={disabled || mutation.isPending}
       loading={mutation.isPending}
-      onClick={() => mutation.mutate()}
+      onClick={handleResetDefaults}
       size="compact"
       title={
         canUseDesktopBridge ? undefined : t(ux.resetDefaultsDesktopOnlyToast)

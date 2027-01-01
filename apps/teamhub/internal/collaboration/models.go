@@ -44,11 +44,17 @@ func ApplyMessageNotice(model *httpapi.Message, encoded []byte) error {
 // cancel_goal metadata onto a public Message model.
 func ApplyMessageRuntimeDirectives(model *httpapi.Message, encoded []byte, cancelGoal bool) error {
 	if len(encoded) > 0 {
-		directives := httpapi.RuntimeDirectives{}
+		var directives struct {
+			httpapi.RuntimeDirectives
+			TargetComputerID *string `json:"target_computer_id"`
+		}
 		if err := json.Unmarshal(encoded, &directives); err != nil {
 			return err
 		}
-		model.RuntimeDirectives = &directives
+		model.TargetComputerId = directives.TargetComputerID
+		if len(directives.Commands) > 0 {
+			model.RuntimeDirectives = &directives.RuntimeDirectives
+		}
 	}
 	if cancelGoal {
 		value := true
@@ -98,7 +104,7 @@ func roomModel(room store.Room, creator store.Actor) httpapi.Room {
 		model.ArchivedAt = &archivedAt
 	}
 	if room.ChannelKind.Valid && room.ChannelKind.String != "" {
-		channel := httpapi.RoomChannel(room.ChannelKind.String)
+		channel := room.ChannelKind.String
 		model.Channel = &channel
 	}
 	return model
@@ -209,7 +215,7 @@ func roomListItemModel(row store.ListRoomsForTenantAccountRow, creator store.Act
 		model.RootMessageId = &rootMessageID
 	}
 	if row.ChannelKind != "" {
-		channel := httpapi.RoomChannel(row.ChannelKind)
+		channel := row.ChannelKind
 		model.Channel = &channel
 	}
 	if row.PinnedAt.Valid {

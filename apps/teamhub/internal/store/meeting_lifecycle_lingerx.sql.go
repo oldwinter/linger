@@ -416,26 +416,6 @@ func (q *Queries) GetCachedMeetingPreBriefByHash(ctx context.Context, arg GetCac
 	return i, err
 }
 
-const getCaptureCalendarSeriesIDForUpdate = `-- name: GetCaptureCalendarSeriesIDForUpdate :one
-SELECT calendar_series_id
-FROM public.capture_sessions
-WHERE id = $1::text
-  AND tenant_id = $2::text
-FOR UPDATE
-`
-
-type GetCaptureCalendarSeriesIDForUpdateParams struct {
-	CaptureSessionID string `json:"capture_session_id"`
-	TenantID         string `json:"tenant_id"`
-}
-
-func (q *Queries) GetCaptureCalendarSeriesIDForUpdate(ctx context.Context, arg GetCaptureCalendarSeriesIDForUpdateParams) (pgtype.Text, error) {
-	row := q.db.QueryRow(ctx, getCaptureCalendarSeriesIDForUpdate, arg.CaptureSessionID, arg.TenantID)
-	var calendar_series_id pgtype.Text
-	err := row.Scan(&calendar_series_id)
-	return calendar_series_id, err
-}
-
 const getMeetingCaptureSegment = `-- name: GetMeetingCaptureSegment :one
 SELECT id, tenant_id, owner_actor_id, meeting_capture_session_id, continuation_capture_session_id, segment_index, status, timeline_offset_ms, duration_ms, audio_object_key, audio_document_id, audio_document_version_id, audio_filename, audio_media_type, audio_size_bytes, audio_sha256, audio_deleted_at, transcript_segments, started_at, ended_at, created_at, updated_at
 FROM public.meeting_capture_segments
@@ -2187,34 +2167,6 @@ func (q *Queries) ResolveAuthorizedContinuationCaptureAudio(ctx context.Context,
 	return i, err
 }
 
-const restoreCaptureCalendarSeriesIDGuarded = `-- name: RestoreCaptureCalendarSeriesIDGuarded :exec
-UPDATE public.capture_sessions
-SET calendar_series_id = $1::text,
-    updated_at = clock_timestamp()
-WHERE id = $2::text
-  AND tenant_id = $3::text
-  AND calendar_series_id IS NOT DISTINCT FROM $4::text
-`
-
-type RestoreCaptureCalendarSeriesIDGuardedParams struct {
-	PreviousCalendarSeriesID        pgtype.Text `json:"previous_calendar_series_id"`
-	CaptureSessionID                string      `json:"capture_session_id"`
-	TenantID                        string      `json:"tenant_id"`
-	ExpectedCurrentCalendarSeriesID pgtype.Text `json:"expected_current_calendar_series_id"`
-}
-
-// Restores calendar_series_id only if it still holds the value written by the
-// failed commit, preventing rollback from overwriting a concurrent SetMeetingSeries.
-func (q *Queries) RestoreCaptureCalendarSeriesIDGuarded(ctx context.Context, arg RestoreCaptureCalendarSeriesIDGuardedParams) error {
-	_, err := q.db.Exec(ctx, restoreCaptureCalendarSeriesIDGuarded,
-		arg.PreviousCalendarSeriesID,
-		arg.CaptureSessionID,
-		arg.TenantID,
-		arg.ExpectedCurrentCalendarSeriesID,
-	)
-	return err
-}
-
 const setCaptureCalendarSeriesID = `-- name: SetCaptureCalendarSeriesID :one
 UPDATE public.capture_sessions
 SET calendar_series_id = $1::text,
@@ -2241,6 +2193,35 @@ func (q *Queries) SetCaptureCalendarSeriesID(ctx context.Context, arg SetCapture
 	var i SetCaptureCalendarSeriesIDRow
 	err := row.Scan(&i.ID, &i.CalendarSeriesID, &i.UpdatedAt)
 	return i, err
+}
+
+const updateMeetingSummaryConfigCalendarSeriesID = `-- name: UpdateMeetingSummaryConfigCalendarSeriesID :exec
+UPDATE public.meeting_summary_configs
+SET calendar_series_id = $1::text,
+    updated_at = GREATEST(clock_timestamp(), updated_at + interval '1 microsecond')
+WHERE tenant_id = $2::text
+  AND owner_actor_id = $3::text
+  AND capture_session_id = $4::text
+`
+
+type UpdateMeetingSummaryConfigCalendarSeriesIDParams struct {
+	CalendarSeriesID pgtype.Text `json:"calendar_series_id"`
+	TenantID         string      `json:"tenant_id"`
+	OwnerActorID     string      `json:"owner_actor_id"`
+	CaptureSessionID string      `json:"capture_session_id"`
+}
+
+// Syncs calendar_series_id on an existing meeting_summary_configs row when the
+// user changes a meeting's recurring series, advancing updated_at monotonically
+// so stale out-of-order summary confirmations never overwrite the newer series.
+func (q *Queries) UpdateMeetingSummaryConfigCalendarSeriesID(ctx context.Context, arg UpdateMeetingSummaryConfigCalendarSeriesIDParams) error {
+	_, err := q.db.Exec(ctx, updateMeetingSummaryConfigCalendarSeriesID,
+		arg.CalendarSeriesID,
+		arg.TenantID,
+		arg.OwnerActorID,
+		arg.CaptureSessionID,
+	)
+	return err
 }
 
 const verifyOwnerDocumentFolder = `-- name: VerifyOwnerDocumentFolder :one

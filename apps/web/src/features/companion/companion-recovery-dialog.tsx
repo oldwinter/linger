@@ -18,6 +18,7 @@ import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
 import { uxResilienceSecurityMessages as uxr } from "@/i18n/ux-resilience-security.messages";
+import { safeString } from "@/lib/payload-records";
 
 import { companionMessages as m } from "./companion.messages";
 import { formatCompanionError } from "./companion-error";
@@ -96,7 +97,7 @@ export function CompanionRecoveryDialog({
 
   const generatedWords = useMemo(
     () =>
-      (generated?.mnemonic ?? "")
+      (typeof generated?.mnemonic === "string" ? generated.mnemonic : "")
         .trim()
         .split(/\s+/u)
         .filter((word) => word.length > 0),
@@ -203,14 +204,14 @@ export function CompanionRecoveryDialog({
 
   const saveKitMutation = useMutation({
     mutationFn: async () => {
-      if (!desktopBridge || !generated?.mnemonic) {
+      if (!desktopBridge || typeof generated?.mnemonic !== "string") {
         throw new Error(t(m.recoverySavedKitFailed));
       }
       return await desktopBridge.saveRecoveryKit({
         companionEndpoint: companionEndpoint || undefined,
         createdAt: new Date().toISOString(),
         recoveryPhrase: generatedWords,
-        vaultId: generated.vault_id,
+        vaultId: safeString(generated.vault_id),
       });
     },
     onError: () => {
@@ -267,10 +268,12 @@ export function CompanionRecoveryDialog({
   }
 
   const handleCopyPhrase = async () => {
-    if (!generated?.mnemonic) return;
+    const mnemonic =
+      typeof generated?.mnemonic === "string" ? generated.mnemonic : "";
+    if (!mnemonic) return;
     window.clearTimeout(copyTimerRef.current);
     try {
-      await navigator.clipboard.writeText(generated.mnemonic);
+      await navigator.clipboard.writeText(mnemonic);
       setCopyState("copied");
     } catch {
       setCopyState("failed");
@@ -297,7 +300,8 @@ export function CompanionRecoveryDialog({
 
   return (
     <ModalDialog
-      closeOnBackdrop={!busy}
+      closeDisabled={busy}
+      closeOnBackdrop
       description={description}
       footer={
         <div className="flex w-full flex-wrap items-center justify-between gap-2">
@@ -341,9 +345,7 @@ export function CompanionRecoveryDialog({
           ) : null}
         </div>
       }
-      onClose={() => {
-        if (!busy) onClose();
-      }}
+      onClose={onClose}
       size="lg"
       title={title}
     >
@@ -375,11 +377,15 @@ export function CompanionRecoveryDialog({
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <CompanionMetaRow>
                   <span className="font-mono">
-                    {t(m.syncVaultIdLabel, { id: generated.vault_id })}
+                    {t(m.syncVaultIdLabel, {
+                      id: safeString(generated.vault_id),
+                    })}
                   </span>
                   <span aria-hidden="true">·</span>
                   <span className="font-mono">
-                    {t(m.recoveryVerifyTagLabel, { tag: generated.verify_tag })}
+                    {t(m.recoveryVerifyTagLabel, {
+                      tag: safeString(generated.verify_tag),
+                    })}
                   </span>
                 </CompanionMetaRow>
                 <Button

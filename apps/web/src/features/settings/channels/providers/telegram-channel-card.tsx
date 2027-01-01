@@ -18,10 +18,9 @@ type IMChannelBinding = components["schemas"]["IMChannelBinding"];
 
 const BOTFATHER_URL = "https://t.me/BotFather";
 
-function telegramLinkForUsername(
-  username: string | undefined,
-): string | undefined {
-  const clean = username?.replace(/^@+/, "").trim();
+function telegramLinkForUsername(username: unknown): string | undefined {
+  if (typeof username !== "string") return undefined;
+  const clean = username.replace(/^@+/, "").trim();
   if (!clean || !/^[A-Za-z0-9_]{3,64}$/.test(clean)) return undefined;
   return `https://t.me/${clean}`;
 }
@@ -45,7 +44,11 @@ export function TelegramChannelCard({
   readonly loading: boolean;
 }) {
   const t = useT();
-  const botLink = telegramLinkForUsername(binding?.bot_username);
+  const safeBotUsername =
+    typeof binding?.bot_username === "string" && binding.bot_username.trim()
+      ? binding.bot_username
+      : undefined;
+  const botLink = telegramLinkForUsername(safeBotUsername);
 
   const setupSteps: readonly ChannelSetupStep[] = [
     {
@@ -78,17 +81,20 @@ export function TelegramChannelCard({
     testConnection: t(tm.testConnection),
     testingConnection: t(tm.testingConnection),
     formatTestSuccess: (res) =>
-      res.bot_username
+      typeof res?.bot_username === "string" && res.bot_username.trim()
         ? t(tm.testSuccess, { username: res.bot_username })
         : t(tm.testSuccessNoUsername, {
-            label: res.display_label || t(tm.name),
+            label:
+              typeof res?.display_label === "string" && res.display_label.trim()
+                ? res.display_label
+                : t(tm.name),
           }),
     saveAndGenerateCode: t(tm.saveAndGenerateCode),
     savingConfig: t(tm.savingConfig),
     cancelUpdateToken: t(tm.cancelUpdateToken),
     pairingCodeHeading: t(tm.pairingCodeHeading),
     formatPairingInstructions: (username) =>
-      username
+      typeof username === "string" && username.trim()
         ? t(tm.pairingCodeInstructions, { username })
         : t(tm.pairingCodeInstructionsGeneric),
     copyCode: t(tm.copyCode),
@@ -128,11 +134,11 @@ export function TelegramChannelCard({
       defaultOpen={defaultOpen}
       headerAction={headerAction}
       externalBotLink={
-        botLink && binding?.bot_username
+        botLink && safeBotUsername
           ? {
               href: botLink,
               label: t(tm.openBotInTelegram, {
-                username: binding.bot_username,
+                username: safeBotUsername,
               }),
             }
           : undefined

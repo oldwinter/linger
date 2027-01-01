@@ -3,6 +3,7 @@ package agentregistry
 import (
 	"context"
 	"errors"
+	"sort"
 	"strings"
 
 	"github.com/jackc/pgx/v5"
@@ -53,7 +54,7 @@ func (s *Service) ExecuteTenantAgentUpdate(
 		return httpapi.TenantAgent{}, err
 	}
 	switch {
-	case row.CreatedByActorID != creator.ID:
+	case EffectiveRegistrationOwner(row.UserArtifactOwnerActorID, row.RepresentedHumanActorID, row.CreatedByActorID) != creator.ID:
 		return httpapi.TenantAgent{}, collaboration.ErrAgentSponsorRequired
 	case row.Status != "active",
 		// Another Me keeps its product-owned description, instructions, and purpose;
@@ -91,6 +92,11 @@ func (s *Service) ExecuteTenantAgentUpdate(
 	var targetComputer store.RuntimeLocalComputer
 	var hasTargetComputer bool
 	if computerChanged || workspaceGrantChanged {
+		if computerChanged {
+			if err := lockAgentPlacementComputers(ctx, queries, row.ComputerID.String, *placement.ComputerId); err != nil {
+				return httpapi.TenantAgent{}, err
+			}
+		}
 		var err error
 		targetComputer, err = requireAgentPlacementTarget(ctx, queries, tenantID, creator.ID, *placement.ComputerId, *placement.WorkspaceGrantId)
 		if err != nil {
@@ -263,6 +269,36 @@ func (s *Service) ExecuteTenantAgentUpdate(
 	return agent, nil
 }
 
+// lockAgentPlacementComputers takes both ends of a placement move in one
+// deterministic order. Message creation only locks the selected computer and
+// never takes the registration lock, so this closes the move/send TOCTOU
+// without introducing an AB-BA lock cycle.
+func lockAgentPlacementComputers(
+	ctx context.Context,
+	queries *store.Queries,
+	sourceComputerID, targetComputerID string,
+) error {
+	ids := make([]string, 0, 2)
+	seen := make(map[string]struct{}, 2)
+	for _, id := range []string{sourceComputerID, targetComputerID} {
+		if id == "" {
+			continue
+		}
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	for _, id := range ids {
+		if _, err := queries.LockAgentRuntimeLocalComputer(ctx, id); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return err
+		}
+	}
+	return nil
+}
+
 // syncAnotherMeRuntimeFollowersTx mirrors an in-place Another Me Runtime
 // update to the Sponsor's idle follower Agents on the same Computer and
 // workspace grant. Busy followers stay on their active Run and keep following
@@ -305,7 +341,7 @@ func syncAnotherMeRuntimeFollowersTx(
 			return nil, err
 		}
 		if follower.Status != "active" || follower.AgentType != "general" ||
-			follower.CreatedByActorID != sponsorActorID || !follower.FollowsAnotherMeRuntime ||
+			EffectiveRegistrationOwner(follower.UserArtifactOwnerActorID, follower.RepresentedHumanActorID, follower.CreatedByActorID) != sponsorActorID || !follower.FollowsAnotherMeRuntime ||
 			follower.ComputerID.String != computerID || follower.WorkspaceGrantID.String != workspaceGrantID {
 			continue
 		}
@@ -440,7 +476,8 @@ func agentRegistrationFromUpdateRow(row store.GetAgentRegistrationForUpdateRow) 
 		Instructions:                 row.Instructions, RuntimeModel: row.RuntimeModel,
 		RuntimeReasoningEffort: row.RuntimeReasoningEffort,
 		ComputerID:             row.ComputerID, LocalRuntimeType: row.LocalRuntimeType, WorkspaceGrantID: row.WorkspaceGrantID,
-		CreatedByActorID: row.CreatedByActorID, VisibilityScope: row.VisibilityScope, AgentType: row.AgentType,
+		CreatedByActorID: row.CreatedByActorID, RepresentedHumanActorID: row.RepresentedHumanActorID,
+		UserArtifactOwnerActorID: row.UserArtifactOwnerActorID, VisibilityScope: row.VisibilityScope, AgentType: row.AgentType,
 		CreatedAt: row.CreatedAt, UpdatedAt: row.UpdatedAt, FollowsAnotherMeRuntime: row.FollowsAnotherMeRuntime,
 		ArchivedAt: row.ArchivedAt, ArchivedByActorID: row.ArchivedByActorID,
 		HelperPurpose: row.HelperPurpose, HelperRule: row.HelperRule,

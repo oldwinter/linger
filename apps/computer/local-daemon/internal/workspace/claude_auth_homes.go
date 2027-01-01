@@ -17,6 +17,19 @@ import (
 // homes keeps the check's cost independent of how many Contexts exist.
 const claudeAuthCheckHomes = 4
 
+// Authentication checks cannot make a newly arriving Operation fail its home
+// claim, while canceled checks and Operations must abort immediately instead
+// of blocking behind an active scan.
+var claudeAuthCheckSem = make(chan struct{}, 1)
+
+func acquireClaudeAuthCheckLock(ctx context.Context) error {
+	return acquireContextLock(ctx, claudeAuthCheckSem)
+}
+
+func releaseClaudeAuthCheckLock() {
+	<-claudeAuthCheckSem
+}
+
 // Visit the most recently used idle managed homes under the same lease as an
 // Operation, once per distinct credential an Operation there would see. Never
 // alter credentials under a running Claude process or follow a foreign
@@ -76,8 +89,10 @@ func VisitClaudeAuthEnvironments(ctx context.Context, root string, environment m
 		homePath := next.home
 		configRoot := filepath.Join(homePath, ".claude")
 		err := func() error {
-			claudeAuthCheckMu.Lock()
-			defer claudeAuthCheckMu.Unlock()
+			if err := acquireClaudeAuthCheckLock(ctx); err != nil {
+				return err
+			}
+			defer releaseClaudeAuthCheckLock()
 			home, err := claimRuntimeHomePath(homePath)
 			if errors.Is(err, ErrRuntimeHomeInUse) {
 				return nil
@@ -90,7 +105,7 @@ func VisitClaudeAuthEnvironments(ctx context.Context, root string, environment m
 			for name, value := range environment {
 				prepared[name] = value
 			}
-			err = configureClaudeCredentials(configRoot, prepared, func() error {
+			err = configureClaudeCredentials(ctx, configRoot, prepared, func() error {
 				if retireResident(homePath) != nil {
 					return ErrRuntimeHomeInUse
 				}

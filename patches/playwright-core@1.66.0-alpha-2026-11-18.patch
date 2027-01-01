@@ -1,7 +1,7 @@
 diff --git a/lib/coreBundle.js b/lib/coreBundle.js
-index 038572bf53ce0b03d7ba52b037e463cd5dbb9581..fd479158ab21ccb887b0a070284645410e232502 100644
+index 038572bf53ce0b03d7ba52b037e463cd5dbb9581..c1e3a9957e3f96b1aa23b926f7d066fe77fc557d 100644
 --- a/lib/coreBundle.js
-+++ b/lib/coreBundle.js
++++ b/lib/coreBundle.js	
 @@ -18290,16 +18290,21 @@ var init_validator = __esm({
        mode: tOptional(tEnum(["ai", "default"])),
        selector: tOptional(tString),
@@ -1024,7 +1024,52 @@ index 038572bf53ce0b03d7ba52b037e463cd5dbb9581..fd479158ab21ccb887b0a07028464541
        async ariaSnapshotJSON(options = {}) {
          const result2 = await this.mainFrame()._channel.ariaSnapshotJSON({ mode: options.mode, depth: options.depth, boxes: options.boxes }, this._timeoutSettings.timeout(options));
          return result2.snapshot;
-@@ -66439,6 +67344,11 @@ function defineTabTool(tool) {
+@@ -64822,6 +65727,8 @@ var init_browser2 = __esm({
+         this._browserName = void 0;
+         this._path = void 0;
+         this._closeReason = void 0;
++        this._pendingCloseCount = 0;
++        this._closeSucceeded = false;
+         this._name = initializer.name;
+         this._browserName = initializer.browserName;
+         this._channel.on("context", ({ context }) => this._didCreateContext(BrowserContext2.from(context)));
+@@ -64932,17 +65839,25 @@ var init_browser2 = __esm({
+         await this.close();
+       }
+       async close(options = {}) {
+-        this._closeReason = options.reason;
++        this._pendingCloseCount = (this._pendingCloseCount || 0) + 1;
+         try {
+-          if (this._shouldCloseConnectionOnClose)
+-            this._connection.close();
+-          else
+-            await this._channel.close(options, kNoTimeout);
+-          await this._closedPromise;
+-        } catch (e) {
+-          if (isTargetClosedError2(e))
+-            return;
+-          throw e;
++          this._closeReason = options.reason;
++          try {
++            if (this._shouldCloseConnectionOnClose)
++              this._connection.close();
++            else
++              await this._channel.close(options, kNoTimeout);
++            await this._closedPromise;
++          } catch (e) {
++            if (isTargetClosedError2(e)) {
++              this._closeSucceeded = true;
++              return;
++            }
++            throw e;
++          }
++          this._closeSucceeded = true;
++        } finally {
++          this._pendingCloseCount = Math.max(0, (this._pendingCloseCount || 1) - 1);
+         }
+       }
+       _didClose() {
+@@ -66439,6 +67354,11 @@ function defineTabTool(tool) {
      ...tool,
      handle: async (context, params2, response2, signal) => {
        const tab2 = await context.ensureTab();
@@ -1036,7 +1081,7 @@ index 038572bf53ce0b03d7ba52b037e463cd5dbb9581..fd479158ab21ccb887b0a07028464541
        const modalStates = tab2.modalStates();
        if (tool.clearsModalState && !modalStates.some((state) => state.type === tool.clearsModalState)) {
          response2.addError(context.config.skillMode ? `${response2.commandName ?? "This command"} requires an open ${tool.clearsModalState === "dialog" ? "dialog" : "file chooser"}.` : `Error: The tool "${tool.schema.name}" can only be used when there is related modal state present.`);
-@@ -66522,21 +67432,26 @@ var init_snapshot = __esm({
+@@ -66522,21 +67442,26 @@ var init_snapshot = __esm({
            target: z2.string().optional().describe(elementTargetDescription),
            filename: z2.string().optional().describe("Save snapshot to a file instead of returning it in the response. Relative file names are resolved against the workspace root."),
            depth: z2.number().optional().describe("Limit the depth of the snapshot tree"),
@@ -1066,7 +1111,7 @@ index 038572bf53ce0b03d7ba52b037e463cd5dbb9581..fd479158ab21ccb887b0a07028464541
      });
      click = defineTabTool({
        capability: "core",
-@@ -66548,13 +67463,55 @@ var init_snapshot = __esm({
+@@ -66548,13 +67473,58 @@ var init_snapshot = __esm({
          type: "input"
        },
        handle: async (tab2, params2, response2) => {
@@ -1094,13 +1139,16 @@ index 038572bf53ce0b03d7ba52b037e463cd5dbb9581..fd479158ab21ccb887b0a07028464541
 +          } finally {
 +            clearTimeout(targetTimer);
 +          }
++          if (tab2.resolvePageImpl().closed)
++            throw tab2.makePreClickError("BROWSER_DISCONNECTED", "Target page, context or browser has been closed.");
 +          if (targetModals.length || !targetResult)
 +            throw tab2.makeModalPreemptedError(targetLabel, targetModals[0] || tab2.modalStates()[0]);
 +          ({ locator: locator3, selector } = targetResult);
 +        } catch (error) {
 +          if (error && typeof error === "object" && error.structuredContent)
 +            throw error;
-+          if (tab2.page.isClosed() || isTargetClosedError(error) || error?.name === "TargetClosedError")
++          const { closed: pageClosedAfterTarget } = tab2.resolvePageImpl();
++          if (pageClosedAfterTarget || tab2.page.isClosed() || isTargetClosedError(error) || error?.type === "closed" || error?.name === "TargetClosedError")
 +            throw tab2.makePreClickError("BROWSER_DISCONNECTED", "Target page, context or browser has been closed.");
 +          if (error instanceof TimeoutError || error?.name === "TimeoutError")
 +            throw tab2.makePreClickError("COMPUTER_STALE_SNAPSHOT", `Target ${targetLabel} could not be resolved within ${preClickBudgetMs}ms; observe the fresh snapshot and retry.`);
@@ -1124,7 +1172,7 @@ index 038572bf53ce0b03d7ba52b037e463cd5dbb9581..fd479158ab21ccb887b0a07028464541
          response2.addAction({
            name: "click",
            selector,
-@@ -66562,12 +67519,70 @@ var init_snapshot = __esm({
+@@ -66562,12 +67532,82 @@ var init_snapshot = __esm({
            modifiers: fromKeyboardModifiers(params2.modifiers),
            clickCount: params2.doubleClick ? 2 : 1
          });
@@ -1149,8 +1197,9 @@ index 038572bf53ce0b03d7ba52b037e463cd5dbb9581..fd479158ab21ccb887b0a07028464541
 +            clickCompleted = true;
 +            return;
 +          }
-+          const toImpl = tab2.page?._connection?.toImpl;
-+          const pageImpl = typeof toImpl === "function" ? toImpl.call(tab2.page._connection, tab2.page) : null;
++          const { impl: pageImpl, closed: pageClosedBeforeClick } = tab2.resolvePageImpl();
++          if (pageClosedBeforeClick)
++            throw tab2.makePreClickError("BROWSER_DISCONNECTED", "Target page, context or browser has been closed.");
 +          if (pageImpl) {
 +            clickController = new ProgressController();
 +            clickControllerDone = false;
@@ -1158,6 +1207,8 @@ index 038572bf53ce0b03d7ba52b037e463cd5dbb9581..fd479158ab21ccb887b0a07028464541
 +              ...options,
 +              strict: true,
 +              __testHookBeforePointerAction: async () => {
++                if (tab2.resolvePageImpl(pageImpl).closed)
++                  throw tab2.makePreClickError("BROWSER_DISCONNECTED", "Target page, context or browser has been closed.");
 +                if (tab2.modalStates().length)
 +                  throw tab2.makeModalPreemptedError(targetLabel, tab2.modalStates()[0]);
 +                pointerDispatched = true;
@@ -1172,6 +1223,10 @@ index 038572bf53ce0b03d7ba52b037e463cd5dbb9581..fd479158ab21ccb887b0a07028464541
 +                else
 +                  await pageImpl.mainFrame().click(progress, clickTarget, clickOpts);
 +              }, timeout);
++            } catch (err) {
++              if (!pointerDispatched && (tab2.resolvePageImpl(pageImpl).closed || isTargetClosedError(err) || err?.type === "closed" || err?.name === "TargetClosedError"))
++                throw tab2.makePreClickError("BROWSER_DISCONNECTED", "Target page, context or browser has been closed.");
++              throw err;
 +            } finally {
 +              clickControllerDone = true;
 +            }
@@ -1190,14 +1245,19 @@ index 038572bf53ce0b03d7ba52b037e463cd5dbb9581..fd479158ab21ccb887b0a07028464541
 +          if (clickController && !clickControllerDone)
 +            await clickController.abort(new Error("Click preempted by modal dialog")).catch(() => {
 +            });
++          if (tab2.resolvePageImpl().closed)
++            throw tab2.makePreClickError("BROWSER_DISCONNECTED", "Target page, context or browser has been closed.");
 +          throw tab2.makeModalPreemptedError(targetLabel, clickModals[0] || tab2.modalStates()[0]);
 +        }
-+        if (!clickCompleted && !pointerDispatched)
++        if (!clickCompleted && !pointerDispatched) {
++          if (tab2.resolvePageImpl().closed)
++            throw tab2.makePreClickError("BROWSER_DISCONNECTED", "Target page, context or browser has been closed.");
 +          throw tab2.makeModalPreemptedError(targetLabel, tab2.modalStates()[0]);
++        }
        }
      });
      drag = defineTabTool({
-@@ -66580,12 +67595,13 @@ var init_snapshot = __esm({
+@@ -66580,12 +67620,13 @@ var init_snapshot = __esm({
            startElement: z2.string().optional().describe("Human-readable source element description used to obtain the permission to interact with the element"),
            startTarget: z2.string().describe(elementTargetDescription),
            endElement: z2.string().optional().describe("Human-readable target element description used to obtain the permission to interact with the element"),
@@ -1213,7 +1273,7 @@ index 038572bf53ce0b03d7ba52b037e463cd5dbb9581..fd479158ab21ccb887b0a07028464541
          const [start3, end] = await tab2.targetLocators([
            { target: params2.startTarget, element: params2.startElement },
            { target: params2.endTarget, element: params2.endElement }
-@@ -66602,18 +67618,21 @@ var init_snapshot = __esm({
+@@ -66602,18 +67643,21 @@ var init_snapshot = __esm({
          name: "browser_hover",
          title: "Hover mouse",
          description: "Hover over element on page",
@@ -1238,7 +1298,7 @@ index 038572bf53ce0b03d7ba52b037e463cd5dbb9581..fd479158ab21ccb887b0a07028464541
      });
      selectOption = defineTabTool({
        capability: "core",
-@@ -66625,7 +67644,7 @@ var init_snapshot = __esm({
+@@ -66625,7 +67669,7 @@ var init_snapshot = __esm({
          type: "input"
        },
        handle: async (tab2, params2, response2) => {
@@ -1247,7 +1307,7 @@ index 038572bf53ce0b03d7ba52b037e463cd5dbb9581..fd479158ab21ccb887b0a07028464541
          const { locator: locator3, selector } = await tab2.targetLocator(params2);
          response2.addAction({ name: "select", selector, options: params2.values });
          await locator3.selectOption(params2.values, tab2.actionTimeoutOptions);
-@@ -67092,6 +68111,7 @@ var init_tab = __esm({
+@@ -67092,6 +68136,7 @@ var init_tab = __esm({
          this._lastRequestIndex = 0;
          this._navigationRequestIndex = 0;
          this.crashed = false;
@@ -1255,7 +1315,7 @@ index 038572bf53ce0b03d7ba52b037e463cd5dbb9581..fd479158ab21ccb887b0a07028464541
          this._modalStates = [];
          this._recentEventEntries = [];
          this._eventHandlerErrors = [];
-@@ -67102,6 +68122,13 @@ var init_tab = __esm({
+@@ -67102,6 +68147,13 @@ var init_tab = __esm({
          const p = page;
          this._disposables = [
            eventsHelper.addEventListener(p, "console", (event) => this._handleConsoleMessage(messageToConsoleMessage(event))),
@@ -1269,7 +1329,7 @@ index 038572bf53ce0b03d7ba52b037e463cd5dbb9581..fd479158ab21ccb887b0a07028464541
            eventsHelper.addEventListener(p, "pageerror", (error) => this._handleConsoleMessage(pageErrorToConsoleMessage(error))),
            eventsHelper.addEventListener(p, "error", (error) => this.logError(error)),
            eventsHelper.addEventListener(p, "request", (request2) => this._handleRequest(request2)),
-@@ -67411,7 +68438,7 @@ var init_tab = __esm({
+@@ -67411,7 +68463,7 @@ var init_tab = __esm({
          await this._initializedPromise;
          this._requests.length = 0;
        }
@@ -1278,7 +1338,7 @@ index 038572bf53ce0b03d7ba52b037e463cd5dbb9581..fd479158ab21ccb887b0a07028464541
          await this._initializedPromise;
          const webmcpPromise = updateWebMCP ? this.updateWebMCPTools() : void 0;
          let tabSnapshot;
-@@ -67426,6 +68453,32 @@ var init_tab = __esm({
+@@ -67426,6 +68478,32 @@ var init_tab = __esm({
                  modalStates: [],
                  events: []
                };
@@ -1311,13 +1371,134 @@ index 038572bf53ce0b03d7ba52b037e463cd5dbb9581..fd479158ab21ccb887b0a07028464541
              } else {
                const ariaSnapshot = root ? await root.ariaSnapshot({ mode: "ai", depth, boxes }) : await this.page.ariaSnapshot({ mode: "ai", depth, boxes });
                tabSnapshot = {
-@@ -67483,6 +68536,1136 @@ var init_tab = __esm({
+@@ -67483,6 +68561,1415 @@ var init_tab = __esm({
            this.off(TabEvents.modalState, listener);
          }
        }
++      isBrowserClosing(browser) {
++        if (!browser || typeof browser !== "object")
++          return false;
++        if ((browser._pendingCloseCount || 0) > 0 || Boolean(browser._closeSucceeded) || browser._startedClosing || browser._isClosedOrClosing)
++          return true;
++        if (typeof browser.isConnected === "function" && !browser.isConnected())
++          return true;
++        if (typeof browser.isClosingOrClosed === "function" && browser.isClosingOrClosed())
++          return true;
++        const conn = browser._connection;
++        if (conn && (Boolean(conn._closedError) || conn._closed === true || (typeof conn.isClosed === "function" && conn.isClosed())))
++          return true;
++        return false;
++      }
++      isPageOrContextClosing(pageImpl = null) {
++        if (this.page?.isClosed?.() || this.page?._closeWasCalled)
++          return true;
++        const clientContext = typeof this.page?.context === "function" ? this.page.context() : null;
++        if (clientContext?.isClosed?.() || (clientContext?._closingStatus && clientContext._closingStatus !== "none"))
++          return true;
++        const clientBrowser = typeof clientContext?.browser === "function" ? clientContext.browser() : clientContext?._browser;
++        if (this.isBrowserClosing(clientBrowser))
++          return true;
++        if (this.page?.browserContext?.isClosingOrClosed?.())
++          return true;
++        if (this.isBrowserClosing(this.page?.browserContext?._browser))
++          return true;
++        if (pageImpl && typeof pageImpl.isClosedOrClosingOrCrashed === "function" && pageImpl.isClosedOrClosingOrCrashed())
++          return true;
++        const serverContext = pageImpl?.browserContext;
++        if (serverContext && typeof serverContext.isClosingOrClosed === "function" && serverContext.isClosingOrClosed())
++          return true;
++        if (this.isBrowserClosing(serverContext?._browser))
++          return true;
++        return false;
++      }
++      resolvePageImpl(knownPageImpl = null) {
++        if (this.isPageOrContextClosing(knownPageImpl))
++          return { impl: knownPageImpl, closed: true };
++        const conn = this.page?._connection;
++        const toImpl = conn?.toImpl;
++        if (typeof toImpl !== "function")
++          return { impl: knownPageImpl, closed: false };
++        let pageImpl = null;
++        if (typeof this.page._guid === "string" && conn?._objects instanceof Map) {
++          const dispatcherConn = toImpl.call(conn, conn);
++          if (dispatcherConn?._dispatcherByGuid instanceof Map) {
++            const dispatcher = dispatcherConn._dispatcherByGuid.get(this.page._guid);
++            if (!dispatcher?._object)
++              return { impl: knownPageImpl, closed: true };
++            pageImpl = dispatcher._object;
++          }
++        }
++        if (!pageImpl) {
++          try {
++            pageImpl = toImpl.call(conn, this.page);
++          } catch (err) {
++            // Fallback for harnesses without Connection._objects/_dispatcherByGuid:
++            // in-process Playwright deletes the dispatcher synchronously on close
++            // while delivering client "close" via setImmediate, causing toImpl to
++            // throw TypeError reading "_object".
++            if (this.isPageOrContextClosing(knownPageImpl) || (err instanceof TypeError && String(err.message || "").includes("_object")))
++              return { impl: knownPageImpl, closed: true };
++            throw err;
++          }
++        }
++        if (!pageImpl)
++          return { impl: knownPageImpl, closed: Boolean(knownPageImpl || this.isPageOrContextClosing()) };
++        if (this.isPageOrContextClosing(pageImpl))
++          return { impl: pageImpl, closed: true };
++        return { impl: pageImpl, closed: false };
++      }
++      disposeHandleOnce(handle) {
++        if (!handle || typeof handle !== "object" || typeof handle.dispose !== "function")
++          return;
++        this._disposedHandles ??= /* @__PURE__ */ new WeakSet();
++        if (this._disposedHandles.has(handle))
++          return;
++        this._disposedHandles.add(handle);
++        try {
++          const result = handle.dispose();
++          if (result && typeof result.catch === "function")
++            result.catch(() => {
++            });
++        } catch {
++        }
++      }
++      isHandleDisposed(handle) {
++        return Boolean(handle && typeof handle === "object" && this._disposedHandles?.has(handle));
++      }
++      getUtilityExecutionContext(elementHandle) {
++        const contextData = elementHandle?._frame?._contextData;
++        if (!contextData || typeof contextData.get !== "function")
++          return void 0;
++        const ctx = contextData.get("utility")?.context;
++        return ctx !== null && (typeof ctx === "object" || typeof ctx === "function") ? ctx : void 0;
++      }
++      async acquireFrameElement(frame, activeProgress, isCancelled, ownedHandles) {
++        if (!frame || isCancelled())
++          return null;
++        const rawPromise = frame._page?.delegate && typeof frame._page.delegate.getFrameElement === "function"
++          ? Promise.resolve().then(() => frame._page.delegate.getFrameElement(frame))
++          : Promise.resolve().then(() => frame.frameElement(activeProgress));
++        rawPromise.then((lateEl) => {
++          if (lateEl && isCancelled())
++            this.disposeHandleOnce(lateEl);
++        }).catch(() => {
++        });
++        const frameEl = await activeProgress.race(rawPromise);
++        if (!frameEl)
++          return null;
++        if (isCancelled()) {
++          this.disposeHandleOnce(frameEl);
++          return null;
++        }
++        if (ownedHandles)
++          ownedHandles.push(frameEl);
++        return frameEl;
++      }
 +      viewportSession() {
 +        // The extension routes commands on the existing page session only.
-+        const page = this.page._connection.toImpl(this.page);
++        const { impl: page, closed } = this.resolvePageImpl();
++        if (closed || !page)
++          throw this.makePreClickError("BROWSER_DISCONNECTED", "Target page, context or browser has been closed.");
 +        return CRPage.mainFrameSession(page);
 +      }
 +      async viewportMetrics() {
@@ -1470,7 +1651,12 @@ index 038572bf53ce0b03d7ba52b037e463cd5dbb9581..fd479158ab21ccb887b0a07028464541
 +        return `Target ${targetLabel} ${verb} ${desc}; dismiss or interact with the occluding overlay first.`;
 +      }
 +      async ensureLabelRecipientHelper(elementHandle) {
-+        return await elementHandle.evaluateInUtility(([injected]) => {
++        if (this.isHandleDisposed(elementHandle))
++          return "error:notconnected";
++        const ctxBefore = this.getUtilityExecutionContext(elementHandle);
++        if (ctxBefore !== void 0 && this._labelHelperContexts?.has(ctxBefore))
++          return true;
++        const res = await elementHandle.evaluateInUtility(([injected]) => {
 +          if (typeof injected.__lingerMatchLabelHit === "function")
 +            return true;
 +          const interactiveRoles = /* @__PURE__ */ new Set(["button", "link", "menuitem", "menuitemcheckbox", "menuitemradio", "tab", "option", "checkbox", "radio", "switch", "textbox", "searchbox", "combobox", "slider", "spinbutton"]);
@@ -1555,10 +1741,20 @@ index 038572bf53ce0b03d7ba52b037e463cd5dbb9581..fd479158ab21ccb887b0a07028464541
 +          };
 +          return true;
 +        }, {});
++        if (res === true && ctxBefore !== void 0) {
++          const ctxAfter = this.getUtilityExecutionContext(elementHandle);
++          if (ctxAfter === ctxBefore) {
++            this._labelHelperContexts ??= /* @__PURE__ */ new WeakSet();
++            this._labelHelperContexts.add(ctxBefore);
++          }
++        }
++        return res;
 +      }
 +      async inspectHandleOcclusion(elementHandle, hitPoint, allowLabelAssociation) {
++        if (this.isHandleDisposed(elementHandle))
++          return "error:notconnected";
 +        const helperRes = await this.ensureLabelRecipientHelper(elementHandle);
-+        if (helperRes === "error:notconnected")
++        if (helperRes === "error:notconnected" || this.isHandleDisposed(elementHandle))
 +          return "error:notconnected";
 +        return await elementHandle.evaluateInUtility(([injected, node, { hitPoint: point, allowLabelAssociation: allowLabel }]) => {
 +          if (!node || !node.isConnected || node.nodeType !== 1)
@@ -1889,18 +2085,25 @@ index 038572bf53ce0b03d7ba52b037e463cd5dbb9581..fd479158ab21ccb887b0a07028464541
 +          return { status: "occluded", occluder, reason: "occluded" };
 +        }, { hitPoint, allowLabelAssociation });
 +      }
-+      async inspectFrameChainOcclusion(progress, handle, point) {
++      async inspectFrameChainOcclusion(progress, handle, point, outerCancelled = () => false) {
 +        const tempFrames = [];
++        let inspectDone = false;
++        const isCancelled = () => inspectDone || outerCancelled() || this.isHandleDisposed(handle);
 +        try {
 +          const frameElements = [];
 +          let curFrame = handle._frame;
-+          while (curFrame.parentFrame()) {
-+            const frameEl = await curFrame.frameElement(progress);
-+            tempFrames.push(frameEl);
++          while (curFrame?.parentFrame?.()) {
++            if (isCancelled())
++              return { status: "error:notconnected" };
++            const frameEl = await this.acquireFrameElement(curFrame, progress, isCancelled, tempFrames);
++            if (!frameEl)
++              return { status: "error:notconnected" };
 +            frameElements.push(frameEl);
 +            curFrame = curFrame.parentFrame();
 +          }
 +          const localVisibleCenter = async (el) => {
++            if (isCancelled() || this.isHandleDisposed(el))
++              return "error:notconnected";
 +            const center = await progress.race(el.evaluateInUtility(([, node]) => {
 +              if (!node || !node.isConnected)
 +                return "error:notconnected";
@@ -1930,12 +2133,16 @@ index 038572bf53ce0b03d7ba52b037e463cd5dbb9581..fd479158ab21ccb887b0a07028464541
 +          topPoints[k] = point;
 +          let transformedIndex = -1;
 +          for (let i = k - 1; i >= 0; i--) {
++            if (isCancelled())
++              return { status: "error:notconnected" };
 +            const outerEl = frameElements[i];
 +            const outerRes = normalizeUtilityResult(await progress.race(this.inspectHandleOcclusion(outerEl, topPoints[i + 1], false)));
 +            if (outerRes.status === "detached")
 +              return { status: "error:notconnected" };
 +            if (outerRes.status === "occluded")
 +              return outerRes;
++            if (isCancelled() || this.isHandleDisposed(outerEl))
++              return { status: "error:notconnected" };
 +            const frameMetrics = await progress.race(outerEl.evaluateInUtility(([injected, iframe]) => {
 +              if (!iframe || !iframe.isConnected)
 +                return "error:notconnected";
@@ -1954,6 +2161,8 @@ index 038572bf53ce0b03d7ba52b037e463cd5dbb9581..fd479158ab21ccb887b0a07028464541
 +            topPoints[i] = { x: topPoints[i + 1].x - frameMetrics.left, y: topPoints[i + 1].y - frameMetrics.top };
 +          }
 +          if (transformedIndex === -1) {
++            if (isCancelled())
++              return { status: "error:notconnected" };
 +            const innerRes = normalizeUtilityResult(await progress.race(this.inspectHandleOcclusion(handle, topPoints[0], true)));
 +            if (innerRes.status === "detached")
 +              return { status: "error:notconnected" };
@@ -1966,7 +2175,11 @@ index 038572bf53ce0b03d7ba52b037e463cd5dbb9581..fd479158ab21ccb887b0a07028464541
 +          const bottomPoints = new Array(transformedIndex + 1);
 +          bottomPoints[0] = targetLocal;
 +          for (let j = 0; j < transformedIndex; j++) {
++            if (isCancelled())
++              return { status: "error:notconnected" };
 +            const childIframeEl = frameElements[j];
++            if (this.isHandleDisposed(childIframeEl))
++              return { status: "error:notconnected" };
 +            const mapped = await progress.race(childIframeEl.evaluateInUtility(([injected, iframe, pt]) => {
 +              if (!iframe || !iframe.isConnected)
 +                return { status: "error:notconnected" };
@@ -1985,6 +2198,8 @@ index 038572bf53ce0b03d7ba52b037e463cd5dbb9581..fd479158ab21ccb887b0a07028464541
 +            bottomPoints[j + 1] = roundPoint(mapped.point);
 +          }
 +          for (let i = transformedIndex - 1; i >= 0; i--) {
++            if (isCancelled())
++              return { status: "error:notconnected" };
 +            const midEl = frameElements[i];
 +            const midRes = normalizeUtilityResult(await progress.race(this.inspectHandleOcclusion(midEl, bottomPoints[i + 1], false)));
 +            if (midRes.status === "detached")
@@ -1992,28 +2207,22 @@ index 038572bf53ce0b03d7ba52b037e463cd5dbb9581..fd479158ab21ccb887b0a07028464541
 +            if (midRes.status === "occluded")
 +              return midRes;
 +          }
++          if (isCancelled())
++            return { status: "error:notconnected" };
 +          const innerRes = normalizeUtilityResult(await progress.race(this.inspectHandleOcclusion(handle, bottomPoints[0], true)));
 +          if (innerRes.status === "detached")
 +            return { status: "error:notconnected" };
 +          return innerRes;
 +        } finally {
++          inspectDone = true;
 +          for (const frameEl of tempFrames)
-+            frameEl.dispose();
++            this.disposeHandleOnce(frameEl);
 +        }
 +      }
 +      async clickThroughAssociatedLabel(locator3, options, doubleClick, rawTarget, onBeforeDispatch, sharedController) {
-+        const toImpl = this.page?._connection?.toImpl;
-+        if (typeof toImpl !== "function") {
-+          if (this.modalStates().length)
-+            throw this.makeModalPreemptedError(this.formatPreClickTarget(rawTarget), this.modalStates()[0]);
-+          onBeforeDispatch?.();
-+          if (doubleClick)
-+            await locator3.dblclick(options);
-+          else
-+            await locator3.click(options);
-+          return;
-+        }
-+        const page = toImpl.call(this.page._connection, this.page);
++        const { impl: page, closed: pageClosed } = this.resolvePageImpl();
++        if (pageClosed)
++          throw this.makePreClickError("BROWSER_DISCONNECTED", "Target page, context or browser has been closed.");
 +        if (!page) {
 +          if (this.modalStates().length)
 +            throw this.makeModalPreemptedError(this.formatPreClickTarget(rawTarget), this.modalStates()[0]);
@@ -2032,8 +2241,11 @@ index 038572bf53ce0b03d7ba52b037e463cd5dbb9581..fd479158ab21ccb887b0a07028464541
 +        let queryAborted = false;
 +        let guardHandle = null;
 +        const pressedModifiers = [];
++        let labelPointerDispatched = false;
 +        await controller.run(async (progress) => {
 +          try {
++            if (this.resolvePageImpl(page).closed)
++              throw this.makePreClickError("BROWSER_DISCONNECTED", "Target page, context or browser has been closed.");
 +            if (this.modalStates().length || progress.signal?.aborted)
 +              throw this.makeModalPreemptedError(targetLabel, this.modalStates()[0]);
 +            const queryPromise = mainFrame.selectors.query({ selector, strict: true });
@@ -2144,6 +2356,8 @@ index 038572bf53ce0b03d7ba52b037e463cd5dbb9581..fd479158ab21ccb887b0a07028464541
 +            if (rawGuard === "error:notconnected" || !rawGuard?._objectId)
 +              throw this.makePreClickError("COMPUTER_STALE_SNAPSHOT", `Target ${targetLabel} is detached from the DOM; observe the fresh snapshot and retry with a live ref.`);
 +            guardHandle = rawGuard;
++            if (this.resolvePageImpl(page).closed)
++              throw this.makePreClickError("BROWSER_DISCONNECTED", "Target page, context or browser has been closed.");
 +            if (this.modalStates().length || progress.signal?.aborted)
 +              throw this.makeModalPreemptedError(targetLabel, this.modalStates()[0]);
 +            const modList = Array.isArray(options?.modifiers) ? options.modifiers : [];
@@ -2151,12 +2365,15 @@ index 038572bf53ce0b03d7ba52b037e463cd5dbb9581..fd479158ab21ccb887b0a07028464541
 +              pressedModifiers.push(mod);
 +              await page.keyboard.down(progress, mod);
 +            }
++            if (this.resolvePageImpl(page).closed)
++              throw this.makePreClickError("BROWSER_DISCONNECTED", "Target page, context or browser has been closed.");
 +            if (this.modalStates().length || progress.signal?.aborted)
 +              throw this.makeModalPreemptedError(targetLabel, this.modalStates()[0]);
 +            const clickOpts = {
 +              ...(options?.button ? { button: options.button } : {}),
 +              clickCount: doubleClick ? 2 : 1
 +            };
++            labelPointerDispatched = true;
 +            onBeforeDispatch?.();
 +            await page.mouse.click(progress, point.x, point.y, clickOpts);
 +            const activeGuard = guardHandle;
@@ -2184,6 +2401,12 @@ index 038572bf53ce0b03d7ba52b037e463cd5dbb9581..fd479158ab21ccb887b0a07028464541
 +                throw this.makeUnknownClickError(`Target ${targetLabel} pointer input was dispatched but not confirmed by its associated label (received=${guardOutcome.received}, blocked=${guardOutcome.blocked}); inspect the current page state before retrying.`);
 +              }
 +            }
++          } catch (err) {
++            if (err && typeof err === "object" && err.structuredContent)
++              throw err;
++            if (!labelPointerDispatched && (this.resolvePageImpl(page).closed || isTargetClosedError(err) || err?.type === "closed" || err?.name === "TargetClosedError"))
++              throw this.makePreClickError("BROWSER_DISCONNECTED", "Target page, context or browser has been closed.");
++            throw err;
 +          } finally {
 +            if (guardHandle) {
 +              const leftoverGuard = guardHandle;
@@ -2226,18 +2449,16 @@ index 038572bf53ce0b03d7ba52b037e463cd5dbb9581..fd479158ab21ccb887b0a07028464541
 +      async checkClickTargetActionable(locator3, rawTarget, budgetMs = 1500) {
 +        await this._initializedPromise;
 +        const targetLabel = this.formatPreClickTarget(rawTarget);
-+        if (this.page.isClosed())
++        const { impl: page, closed: pageClosed } = this.resolvePageImpl();
++        if (pageClosed)
 +          throw this.makePreClickError("BROWSER_DISCONNECTED", "Target page, context or browser has been closed.");
 +        if (this.modalStates().length)
 +          throw this.makeModalPreemptedError(targetLabel, this.modalStates()[0]);
-+        const toImpl = this.page?._connection?.toImpl;
-+        if (typeof toImpl !== "function")
-+          return { associatedLabelClick: false };
-+        const page = toImpl.call(this.page._connection, this.page);
 +        if (!page)
 +          return { associatedLabelClick: false };
 +        const mainFrame = page.mainFrame();
 +        const selector = locator3.selectorForQuery();
++        const isServerPageClosed = () => this.resolvePageImpl(page).closed;
 +        const normalizeUtilityResult = (res) => {
 +          if (res === "error:notconnected")
 +            return { status: "detached" };
@@ -2248,7 +2469,7 @@ index 038572bf53ce0b03d7ba52b037e463cd5dbb9581..fd479158ab21ccb887b0a07028464541
 +          return res;
 +        };
 +        const isClosedErr = (err) => {
-+          if (this.page.isClosed())
++          if (isServerPageClosed())
 +            return true;
 +          if (!err || typeof err !== "object")
 +            return false;
@@ -2260,195 +2481,313 @@ index 038572bf53ce0b03d7ba52b037e463cd5dbb9581..fd479158ab21ccb887b0a07028464541
 +          const msg = String(err.message || err);
 +          if (msg.includes("strict mode violation"))
 +            return false;
-+          return /Execution context was destroyed|Frame was detached|Element is not attached|Cannot find context/i.test(msg);
++          return /Execution context was destroyed|Frame was detached|Element is not attached|Cannot find context|Unable to adopt element handle from a different document/i.test(msg);
++        };
++        const inspectHandleAtCurrentPoint = async (activeHandle, activeProgress, isCancelled) => {
++          if (isCancelled() || this.isHandleDisposed(activeHandle))
++            return { status: "error:notconnected" };
++          const maybePoint = await activeHandle._clickablePoint(activeProgress);
++          if (isCancelled() || this.isHandleDisposed(activeHandle))
++            return { status: "error:notconnected" };
++          if (typeof maybePoint === "string")
++            return { status: maybePoint };
++          const point = roundPoint(maybePoint.point);
++          return await this.inspectFrameChainOcclusion(activeProgress, activeHandle, point, isCancelled);
 +        };
 +        const controller = new ProgressController();
 +        let runSettled = false;
 +        let aborted = false;
++        let phase1Done = false;
 +        let associatedLabelClick = false;
-+        const runPromise = controller.run(async (progress) => {
-+          const queryPromise = mainFrame.selectors.query({ selector, strict: true });
-+          queryPromise.then((lateHandle) => {
-+            if (aborted && lateHandle)
-+              lateHandle.dispose();
-+          }).catch(() => {
-+          });
-+          let handle;
-+          try {
-+            handle = await progress.race(queryPromise);
-+          } catch (err) {
-+            aborted = true;
-+            throw err;
-+          }
-+          if (!handle)
-+            throw this.makePreClickError("COMPUTER_STALE_SNAPSHOT", `Target ${targetLabel} is detached or not found in the current page snapshot; observe the fresh snapshot and retry with a live ref.`);
-+          try {
-+            const checkFreshness = async () => normalizeUtilityResult(await progress.race(handle.evaluateInUtility(([injected, node]) => {
-+              if (!node || !node.isConnected || node.nodeType !== 1)
-+                return { status: "detached" };
-+              const target = injected.retarget(node, "button-link") || node;
-+              if (!target || !target.isConnected)
-+                return { status: "detached" };
-+              const vis = injected.elementState(node, "visible", true);
-+              if (vis.received === "error:notconnected")
-+                return { status: "detached" };
-+              if (!vis.matches) {
-+                const rect = target.getBoundingClientRect ? target.getBoundingClientRect() : { width: 0, height: 0 };
-+                return { status: "hidden", zeroSize: rect.width <= 0 || rect.height <= 0 };
-+              }
-+              return { status: "ok" };
-+            }, {})));
-+            let freshness = await checkFreshness();
-+            if (freshness.status === "hidden") {
-+              await progress.wait(50);
-+              if (this.page.isClosed())
-+                throw this.makePreClickError("BROWSER_DISCONNECTED", "Target page, context or browser has been closed.");
-+              freshness = await checkFreshness();
-+            }
-+            if (freshness.status === "detached")
-+              throw this.makePreClickError("COMPUTER_STALE_SNAPSHOT", `Target ${targetLabel} is detached from the DOM; observe the fresh snapshot and retry with a live ref.`);
-+            if (freshness.status === "hidden")
-+              throw this.makePreClickError("COMPUTER_STALE_SNAPSHOT", `Target ${targetLabel} is ${freshness.zeroSize ? "zero-size or hidden" : "no longer visible"}; observe the fresh snapshot and retry with a live ref.`);
-+            const scrolled = await handle._scrollRectIntoViewIfNeeded(progress);
-+            if (scrolled === "error:notconnected")
-+              throw this.makePreClickError("COMPUTER_STALE_SNAPSHOT", `Target ${targetLabel} is detached from the DOM; observe the fresh snapshot and retry with a live ref.`);
-+            if (scrolled === "error:notvisible")
-+              throw this.makePreClickError("COMPUTER_STALE_SNAPSHOT", `Target ${targetLabel} is no longer visible; observe the fresh snapshot and retry with a live ref.`);
-+            const inspectAtCurrentPoint = async () => {
-+              const maybePoint = await handle._clickablePoint(progress);
-+              if (typeof maybePoint === "string")
-+                return { status: maybePoint };
-+              const point = roundPoint(maybePoint.point);
-+              return await this.inspectFrameChainOcclusion(progress, handle, point);
-+            };
-+            const scrollCenter = async () => {
-+              await progress.race(handle.evaluateInUtility(([, node]) => {
-+                if (node && node.nodeType === 1 && node.isConnected)
-+                  node.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
-+              }, {}));
-+              let scrollFrame = handle._frame;
-+              while (scrollFrame.parentFrame()) {
-+                const frameEl = await scrollFrame.frameElement(progress).catch(() => null);
-+                if (frameEl) {
-+                  try {
-+                    await progress.race(frameEl.evaluateInUtility(([, el]) => {
-+                      if (el && el.nodeType === 1 && el.isConnected)
-+                        el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
-+                    }, {}));
-+                  } finally {
-+                    frameEl.dispose();
-+                  }
-+                }
-+                scrollFrame = scrollFrame.parentFrame();
-+              }
-+            };
-+            let check = await inspectAtCurrentPoint();
-+            if (check.status === "occluded" || check.status === "error:notinviewport") {
-+              await scrollCenter();
-+              check = await inspectAtCurrentPoint();
-+            }
-+            if (check.status === "occluded") {
-+              await progress.wait(80);
-+              if (this.page.isClosed())
-+                throw this.makePreClickError("BROWSER_DISCONNECTED", "Target page, context or browser has been closed.");
-+              check = await inspectAtCurrentPoint();
-+            }
-+            if (check.status === "error:notconnected")
-+              throw this.makePreClickError("COMPUTER_STALE_SNAPSHOT", `Target ${targetLabel} is detached from the DOM; observe the fresh snapshot and retry with a live ref.`);
-+            if (check.status === "error:notvisible")
-+              throw this.makePreClickError("COMPUTER_STALE_SNAPSHOT", `Target ${targetLabel} is no longer visible; observe the fresh snapshot and retry with a live ref.`);
-+            if (check.status === "unverifiable_frame_geometry")
-+              throw this.makePreClickError("COMPUTER_TARGET_OCCLUDED", `Target ${targetLabel} is inside nested transformed frames whose click coordinates cannot be verified reliably; observe the page or pass force: true if intentional.`);
-+            if (check.status !== "occluded") {
-+              if (check.status === "ok" && check.associatedLabelCovered)
-+                associatedLabelClick = true;
-+              return;
-+            }
-+            // Refresh the ARIA snapshot once and deliver both occluder refs and the
-+            // attached failure snapshot from that exact snapshot generation.
-+            let refreshedSnapshot = false;
-+            let attachedSnapshot = "";
++        let occludedHandle = null;
++        let occludedCheck = null;
++        const isPhase1Cancelled = () => aborted || phase1Done || this.modalStates().length > 0;
++        try {
++          const runPromise = controller.run(async (progress) => {
++            const queryPromise = mainFrame.selectors.query({ selector, strict: true });
++            queryPromise.then((lateHandle) => {
++              if ((aborted || phase1Done) && lateHandle)
++                this.disposeHandleOnce(lateHandle);
++            }).catch(() => {
++            });
++            let handle;
 +            try {
-+              const captured = await progress.race(this.page._ariaSnapshotWithScope({ mode: "ai", scope: "viewport" }));
-+              const freshYaml = captured?.snapshot || "";
-+              const refreshed = await inspectAtCurrentPoint();
-+              refreshedSnapshot = true;
-+              if (refreshed.status === "occluded") {
-+                check = refreshed;
-+              } else if (refreshed.status === "ok") {
-+                if (refreshed.associatedLabelCovered)
++              handle = await progress.race(queryPromise);
++            } catch (err) {
++              aborted = true;
++              throw err;
++            }
++            if (!handle)
++              throw this.makePreClickError("COMPUTER_STALE_SNAPSHOT", `Target ${targetLabel} is detached or not found in the current page snapshot; observe the fresh snapshot and retry with a live ref.`);
++            try {
++              if (isPhase1Cancelled() || this.isHandleDisposed(handle))
++                return;
++              const checkFreshness = async () => {
++                if (isPhase1Cancelled() || this.isHandleDisposed(handle))
++                  return { status: "detached" };
++                return normalizeUtilityResult(await progress.race(handle.evaluateInUtility(([injected, node]) => {
++                  if (!node || !node.isConnected || node.nodeType !== 1)
++                    return { status: "detached" };
++                  const target = injected.retarget(node, "button-link") || node;
++                  if (!target || !target.isConnected)
++                    return { status: "detached" };
++                  const vis = injected.elementState(node, "visible", true);
++                  if (vis.received === "error:notconnected")
++                    return { status: "detached" };
++                  if (!vis.matches) {
++                    const rect = target.getBoundingClientRect ? target.getBoundingClientRect() : { width: 0, height: 0 };
++                    return { status: "hidden", zeroSize: rect.width <= 0 || rect.height <= 0 };
++                  }
++                  return { status: "ok" };
++                }, {})));
++              };
++              let freshness = await checkFreshness();
++              if (isPhase1Cancelled())
++                return;
++              if (freshness.status === "hidden") {
++                await progress.wait(50);
++                if (isPhase1Cancelled())
++                  return;
++                if (isServerPageClosed())
++                  throw this.makePreClickError("BROWSER_DISCONNECTED", "Target page, context or browser has been closed.");
++                freshness = await checkFreshness();
++              }
++              if (isPhase1Cancelled())
++                return;
++              if (isServerPageClosed())
++                throw this.makePreClickError("BROWSER_DISCONNECTED", "Target page, context or browser has been closed.");
++              if (freshness.status === "detached")
++                throw this.makePreClickError("COMPUTER_STALE_SNAPSHOT", `Target ${targetLabel} is detached from the DOM; observe the fresh snapshot and retry with a live ref.`);
++              if (freshness.status === "hidden")
++                throw this.makePreClickError("COMPUTER_STALE_SNAPSHOT", `Target ${targetLabel} is ${freshness.zeroSize ? "zero-size or hidden" : "no longer visible"}; observe the fresh snapshot and retry with a live ref.`);
++              if (isPhase1Cancelled() || this.isHandleDisposed(handle))
++                return;
++              const scrolled = await handle._scrollRectIntoViewIfNeeded(progress);
++              if (isPhase1Cancelled())
++                return;
++              if (isServerPageClosed())
++                throw this.makePreClickError("BROWSER_DISCONNECTED", "Target page, context or browser has been closed.");
++              if (scrolled === "error:notconnected")
++                throw this.makePreClickError("COMPUTER_STALE_SNAPSHOT", `Target ${targetLabel} is detached from the DOM; observe the fresh snapshot and retry with a live ref.`);
++              if (scrolled === "error:notvisible")
++                throw this.makePreClickError("COMPUTER_STALE_SNAPSHOT", `Target ${targetLabel} is no longer visible; observe the fresh snapshot and retry with a live ref.`);
++              const inspectAtCurrentPoint = () => inspectHandleAtCurrentPoint(handle, progress, isPhase1Cancelled);
++              const scrollCenter = async () => {
++                if (isPhase1Cancelled() || this.isHandleDisposed(handle))
++                  return;
++                await progress.race(handle.evaluateInUtility(([, node]) => {
++                  if (node && node.nodeType === 1 && node.isConnected)
++                    node.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
++                }, {}));
++                let scrollFrame = handle._frame;
++                while (scrollFrame?.parentFrame?.()) {
++                  if (isPhase1Cancelled())
++                    return;
++                  const frameEl = await this.acquireFrameElement(scrollFrame, progress, isPhase1Cancelled).catch(() => null);
++                  if (frameEl) {
++                    try {
++                      if (!isPhase1Cancelled() && !this.isHandleDisposed(frameEl)) {
++                        await progress.race(frameEl.evaluateInUtility(([, el]) => {
++                          if (el && el.nodeType === 1 && el.isConnected)
++                            el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
++                        }, {}));
++                      }
++                    } finally {
++                      this.disposeHandleOnce(frameEl);
++                    }
++                  }
++                  scrollFrame = scrollFrame.parentFrame();
++                }
++              };
++              let check = await inspectAtCurrentPoint();
++              if (isPhase1Cancelled())
++                return;
++              if (check.status === "occluded" || check.status === "error:notinviewport") {
++                await scrollCenter();
++                if (isPhase1Cancelled())
++                  return;
++                check = await inspectAtCurrentPoint();
++              }
++              if (isPhase1Cancelled())
++                return;
++              if (check.status === "occluded") {
++                await progress.wait(80);
++                if (isPhase1Cancelled())
++                  return;
++                if (isServerPageClosed())
++                  throw this.makePreClickError("BROWSER_DISCONNECTED", "Target page, context or browser has been closed.");
++                check = await inspectAtCurrentPoint();
++              }
++              if (isPhase1Cancelled())
++                return;
++              if (isServerPageClosed())
++                throw this.makePreClickError("BROWSER_DISCONNECTED", "Target page, context or browser has been closed.");
++              if (check.status === "error:notconnected")
++                throw this.makePreClickError("COMPUTER_STALE_SNAPSHOT", `Target ${targetLabel} is detached from the DOM; observe the fresh snapshot and retry with a live ref.`);
++              if (check.status === "error:notvisible")
++                throw this.makePreClickError("COMPUTER_STALE_SNAPSHOT", `Target ${targetLabel} is no longer visible; observe the fresh snapshot and retry with a live ref.`);
++              if (check.status === "unverifiable_frame_geometry")
++                throw this.makePreClickError("COMPUTER_TARGET_OCCLUDED", `Target ${targetLabel} is inside nested transformed frames whose click coordinates cannot be verified reliably; observe the page or pass force: true if intentional.`);
++              if (check.status !== "occluded") {
++                if (check.status === "ok" && check.associatedLabelCovered)
 +                  associatedLabelClick = true;
 +                return;
-+              } else if (refreshed.status === "error:notconnected" || refreshed.status === "error:notvisible") {
-+                throw this.makePreClickError("COMPUTER_STALE_SNAPSHOT", `Target ${targetLabel} is detached or no longer visible; observe the fresh snapshot and retry with a live ref.`);
-+              } else if (refreshed.status === "unverifiable_frame_geometry") {
-+                throw this.makePreClickError("COMPUTER_TARGET_OCCLUDED", `Target ${targetLabel} is inside nested transformed frames whose click coordinates cannot be verified reliably; observe the page or pass force: true if intentional.`);
 +              }
-+              if (typeof freshYaml === "string" && freshYaml.trim()) {
-+                const pageURL = this.redactText(this.page.url() || "");
-+                const pageTitle = this.redactText(await progress.race(this.page.title()).catch(() => "") || "");
-+                const yamlText = this.redactText(freshYaml.trim());
-+                const vp = captured?.viewportScope;
-+                const vpNote = vp && (vp.pruned || vp.omitted > 0)
-+                  ? `\n- Viewport: ${vp.omitted} off-viewport nodes omitted (${vp.above} above, ${vp.below} below); call v.full() for full page.`
-+                  : "";
-+                attachedSnapshot = `### Page\n- Page URL: ${pageURL}\n- Page Title: ${pageTitle}\n### Snapshot\n\`\`\`yaml\n${yamlText}\n\`\`\`${vpNote}`;
++              occludedCheck = check;
++              occludedHandle = handle;
++              handle = null;
++            } finally {
++              if (handle) {
++                this.disposeHandleOnce(handle);
++                handle = null;
 +              }
-+            } catch (err) {
-+              if (err && typeof err === "object" && err.structuredContent)
-+                throw err;
-+              if (isClosedErr(err))
-+                throw this.makePreClickError("BROWSER_DISCONNECTED", "Target page, context or browser has been closed.");
 +            }
-+            if (!refreshedSnapshot && check.occluder) {
-+              delete check.occluder.ref;
-+              delete check.occluder.dialog_ref;
-+              delete check.occluder.actions;
-+            }
-+            const safeOccluder = this.redactOccluder(check.occluder);
-+            throw this.makePreClickError(
-+              "COMPUTER_TARGET_OCCLUDED",
-+              this.formatOcclusionMessage(targetLabel, safeOccluder, check.reason),
-+              safeOccluder,
-+              attachedSnapshot || void 0
-+            );
++          }, Math.max(1, budgetMs)).finally(() => {
++            runSettled = true;
++          });
++          runPromise.catch(() => {
++          });
++          let modals = [];
++          try {
++            modals = await this._raceAgainstModalStates(() => runPromise);
++          } catch (error) {
++            if (isClosedErr(error))
++              throw this.makePreClickError("BROWSER_DISCONNECTED", "Target page, context or browser has been closed.");
++            if (error && typeof error === "object" && error.structuredContent)
++              throw error;
++            if (error instanceof TimeoutError || error?.name === "TimeoutError")
++              throw this.makePreClickError("COMPUTER_STALE_SNAPSHOT", `Target ${targetLabel} could not be verified within the pre-click check budget; observe the fresh snapshot and retry.`);
++            if (isDetachedErr(error))
++              throw this.makePreClickError("COMPUTER_STALE_SNAPSHOT", `Target ${targetLabel} is detached or navigated away; observe the fresh snapshot and retry with a live ref.`);
 +          } finally {
-+            handle.dispose();
++            phase1Done = true;
++            if (!runSettled) {
++              aborted = true;
++              await controller.abort(new Error("Pre-click check aborted")).catch(() => {
++              });
++            }
 +          }
-+        }, Math.max(1, budgetMs)).finally(() => {
-+          runSettled = true;
-+        });
-+        runPromise.catch(() => {
-+        });
-+        let modals = [];
-+        try {
-+          modals = await this._raceAgainstModalStates(() => runPromise);
-+        } catch (error) {
-+          if (error && typeof error === "object" && error.structuredContent)
-+            throw error;
-+          if (isClosedErr(error))
++          if (isServerPageClosed())
 +            throw this.makePreClickError("BROWSER_DISCONNECTED", "Target page, context or browser has been closed.");
-+          if (error instanceof TimeoutError || error?.name === "TimeoutError")
-+            throw this.makePreClickError("COMPUTER_STALE_SNAPSHOT", `Target ${targetLabel} could not be verified within the pre-click check budget; observe the fresh snapshot and retry.`);
-+          if (isDetachedErr(error))
-+            throw this.makePreClickError("COMPUTER_STALE_SNAPSHOT", `Target ${targetLabel} is detached or navigated away; observe the fresh snapshot and retry with a live ref.`);
-+        } finally {
-+          if (!runSettled) {
-+            aborted = true;
-+            await controller.abort(new Error("Pre-click check aborted")).catch(() => {
++          const activePhase1Modal = modals[0] || this.modalStates()[0];
++          if (activePhase1Modal)
++            throw this.makeModalPreemptedError(targetLabel, activePhase1Modal);
++          if (!occludedCheck || !occludedHandle)
++            return { associatedLabelClick };
++
++          // Refresh the ARIA snapshot once under a dedicated recovery budget so
++          // a slow runner that consumed most of the pre-click budget confirming
++          // occlusion still delivers fresh occluder refs and the viewport snapshot.
++          const refreshBudgetMs = Math.max(budgetMs, this.actionTimeoutOptions?.timeout || 5e3);
++          const refreshController = new ProgressController();
++          let refreshSettled = false;
++          let phase2Done = false;
++          let refreshedSnapshot = false;
++          let attachedSnapshot = "";
++          let occlusionCleared = false;
++          const isPhase2Cancelled = () => phase2Done || this.modalStates().length > 0 || this.isHandleDisposed(occludedHandle);
++          const refreshPromise = refreshController.run(async (refreshProgress) => {
++            const snapPromise = this.page._ariaSnapshotWithScope({ mode: "ai", scope: "viewport", timeout: refreshBudgetMs });
++            snapPromise.catch(() => {
 +            });
++            const captured = await refreshProgress.race(snapPromise);
++            if (isServerPageClosed())
++              throw this.makePreClickError("BROWSER_DISCONNECTED", "Target page, context or browser has been closed.");
++            if (isPhase2Cancelled())
++              return;
++            const freshYaml = captured?.snapshot || "";
++            const refreshed = await inspectHandleAtCurrentPoint(occludedHandle, refreshProgress, isPhase2Cancelled);
++            if (isServerPageClosed())
++              throw this.makePreClickError("BROWSER_DISCONNECTED", "Target page, context or browser has been closed.");
++            if (isPhase2Cancelled())
++              return;
++            refreshedSnapshot = true;
++            if (refreshed.status === "occluded") {
++              occludedCheck = refreshed;
++            } else if (refreshed.status === "ok") {
++              if (refreshed.associatedLabelCovered)
++                associatedLabelClick = true;
++              occlusionCleared = true;
++              return;
++            } else if (refreshed.status === "error:notconnected" || refreshed.status === "error:notvisible") {
++              throw this.makePreClickError("COMPUTER_STALE_SNAPSHOT", `Target ${targetLabel} is detached or no longer visible; observe the fresh snapshot and retry with a live ref.`);
++            } else if (refreshed.status === "unverifiable_frame_geometry") {
++              throw this.makePreClickError("COMPUTER_TARGET_OCCLUDED", `Target ${targetLabel} is inside nested transformed frames whose click coordinates cannot be verified reliably; observe the page or pass force: true if intentional.`);
++            }
++            if (typeof freshYaml === "string" && freshYaml.trim()) {
++              const pageURL = this.redactText(this.page.url() || "");
++              const titlePromise = this.page.title();
++              titlePromise.catch(() => {
++              });
++              let rawTitle = "";
++              try {
++                rawTitle = await refreshProgress.race(titlePromise) || "";
++              } catch (titleErr) {
++                if (isClosedErr(titleErr))
++                  throw this.makePreClickError("BROWSER_DISCONNECTED", "Target page, context or browser has been closed.");
++              }
++              if (isServerPageClosed())
++                throw this.makePreClickError("BROWSER_DISCONNECTED", "Target page, context or browser has been closed.");
++              if (isPhase2Cancelled())
++                return;
++              const pageTitle = this.redactText(rawTitle);
++              const yamlText = this.redactText(freshYaml.trim());
++              const vp = captured?.viewportScope;
++              const vpNote = vp && (vp.pruned || vp.omitted > 0)
++                ? `\n- Viewport: ${vp.omitted} off-viewport nodes omitted (${vp.above} above, ${vp.below} below); call v.full() for full page.`
++                : "";
++              attachedSnapshot = `### Page\n- Page URL: ${pageURL}\n- Page Title: ${pageTitle}\n### Snapshot\n\`\`\`yaml\n${yamlText}\n\`\`\`${vpNote}`;
++            }
++          }, refreshBudgetMs).finally(() => {
++            refreshSettled = true;
++          });
++          refreshPromise.catch(() => {
++          });
++          let refreshModals = [];
++          try {
++            refreshModals = await this._raceAgainstModalStates(() => refreshPromise);
++          } catch (err) {
++            if (isClosedErr(err))
++              throw this.makePreClickError("BROWSER_DISCONNECTED", "Target page, context or browser has been closed.");
++            if (err && typeof err === "object" && err.structuredContent)
++              throw err;
++          } finally {
++            phase2Done = true;
++            if (!refreshSettled) {
++              await refreshController.abort(new Error("Post-occlusion snapshot refresh aborted")).catch(() => {
++              });
++            }
++          }
++          if (isServerPageClosed())
++            throw this.makePreClickError("BROWSER_DISCONNECTED", "Target page, context or browser has been closed.");
++          const activePhase2Modal = refreshModals[0] || this.modalStates()[0];
++          if (activePhase2Modal)
++            throw this.makeModalPreemptedError(targetLabel, activePhase2Modal);
++          if (occlusionCleared)
++            return { associatedLabelClick };
++          if (!refreshedSnapshot && occludedCheck.occluder) {
++            delete occludedCheck.occluder.ref;
++            delete occludedCheck.occluder.dialog_ref;
++            delete occludedCheck.occluder.actions;
++          }
++          const safeOccluder = this.redactOccluder(occludedCheck.occluder);
++          throw this.makePreClickError(
++            "COMPUTER_TARGET_OCCLUDED",
++            this.formatOcclusionMessage(targetLabel, safeOccluder, occludedCheck.reason),
++            safeOccluder,
++            attachedSnapshot || void 0
++          );
++        } finally {
++          if (occludedHandle) {
++            this.disposeHandleOnce(occludedHandle);
++            occludedHandle = null;
 +          }
 +        }
-+        if (modals.length)
-+          throw this.makeModalPreemptedError(targetLabel, modals[0]);
-+        if (this.page.isClosed())
-+          throw this.makePreClickError("BROWSER_DISCONNECTED", "Target page, context or browser has been closed.");
-+        return { associatedLabelClick };
 +      }
        async waitForCompletion(callback) {
          await this._initializedPromise;
          await this._raceAgainstModalStates(() => waitForCompletion(this, callback));
-@@ -68100,6 +70283,10 @@ var init_response = __esm({
+@@ -68100,6 +70587,10 @@ var init_response = __esm({
          this._clientWorkspace = options?.relativeTo ?? context.options.cwd;
          this._json = options?.json ?? false;
          this._raw = this._json || (options?.raw ?? false);
@@ -2459,7 +2798,7 @@ index 038572bf53ce0b03d7ba52b037e463cd5dbb9581..fd479158ab21ccb887b0a07028464541
        }
        _printablePath(fileName) {
          if (this._context.config.filePaths === "absolute")
-@@ -68164,16 +70351,18 @@ var init_response = __esm({
+@@ -68164,16 +70655,18 @@ var init_response = __esm({
        addAction(action) {
          this._code.push(actionInContext(action));
        }
@@ -2480,7 +2819,7 @@ index 038572bf53ce0b03d7ba52b037e463cd5dbb9581..fd479158ab21ccb887b0a07028464541
        }
        async serialize() {
          const allSections = await this._build();
-@@ -68229,8 +70418,20 @@ var init_response = __esm({
+@@ -68229,8 +70722,20 @@ var init_response = __esm({
            { type: "text", text: sanitizeUnicode(this._context.redactSecrets(serializedText)) },
            ...images
          ];
@@ -2501,7 +2840,7 @@ index 038572bf53ce0b03d7ba52b037e463cd5dbb9581..fd479158ab21ccb887b0a07028464541
            ...this._isClose ? { isClose: true } : {},
            ...isError4 ? { isError: true } : {}
          };
-@@ -68282,11 +70483,66 @@ var init_response = __esm({
+@@ -68282,11 +70787,66 @@ var init_response = __esm({
            addSection("Ran Playwright code", code, codeframeForLanguage(codegen2));
          }
          const snapshotToFile = this._includeSnapshot !== "explicit" || !!this._includeSnapshotFileName;
@@ -2571,7 +2910,7 @@ index 038572bf53ce0b03d7ba52b037e463cd5dbb9581..fd479158ab21ccb887b0a07028464541
          if (this._includeSnapshot !== "none" || tabHeaders.some((header) => header.changed)) {
            if (tabHeaders.length !== 1)
              addSection("Open tabs", renderTabsMarkdown(tabHeaders));
-@@ -68302,7 +70558,7 @@ var init_response = __esm({
+@@ -68302,7 +70862,7 @@ var init_response = __esm({
          }
          if (tabSnapshot?.modalStates.length)
            addSection("Modal state", renderModalStates(this._context.config, tabSnapshot.modalStates));
@@ -2580,7 +2919,7 @@ index 038572bf53ce0b03d7ba52b037e463cd5dbb9581..fd479158ab21ccb887b0a07028464541
            const webmcpListing = this._context.currentTab()?.webmcpTools();
            if (!snapshotToFile && tabSnapshot.ariaSnapshotJSON !== void 0) {
              if (webmcpListing?.tools.length)
-@@ -68310,15 +70566,36 @@ var init_response = __esm({
+@@ -68310,15 +70870,36 @@ var init_response = __esm({
              addSection("Snapshot", { json: tabSnapshot.ariaSnapshotJSON }, "json");
            } else {
              let ariaSnapshot = tabSnapshot.ariaSnapshot;
@@ -2621,7 +2960,7 @@ index 038572bf53ce0b03d7ba52b037e463cd5dbb9581..fd479158ab21ccb887b0a07028464541
              }
            }
          }
-@@ -68453,11 +70730,39 @@ var init_browserBackend = __esm({
+@@ -68453,11 +71034,39 @@ var init_browserBackend = __esm({
        async callTool(name, rawArguments = {}, signal) {
          this._idleTimer?.poke();
          const json = !!rawArguments._meta?.json;
@@ -2666,7 +3005,7 @@ index 038572bf53ce0b03d7ba52b037e463cd5dbb9581..fd479158ab21ccb887b0a07028464541
          const context = this._context;
          const commandName = context.config.skillMode ? rawArguments._meta?.commandName : void 0;
          let parsedArguments;
-@@ -68495,12 +70800,25 @@ ${z5.prettifyError(error)}`);
+@@ -68495,12 +71104,25 @@ ${z5.prettifyError(error)}`);
            await handle(parsedArguments, response2);
            for (const reason of context.drainPendingUnhandledRejections())
              response2.addError(formatRejectionReason(reason));
@@ -2694,7 +3033,7 @@ index 038572bf53ce0b03d7ba52b037e463cd5dbb9581..fd479158ab21ccb887b0a07028464541
          }
          if (this._disconnected || responseObject.isClose) {
            delete responseObject.isClose;
-@@ -69235,11 +71553,14 @@ var init_form = __esm({
+@@ -69235,11 +71857,14 @@ var init_form = __esm({
              name: z14.string().describe("Human-readable field name"),
              type: z14.enum(["textbox", "checkbox", "radio", "combobox", "slider"]).describe("Type of the field"),
              value: z14.string().describe("Value to fill in the field. If the field is a checkbox, the value should be `true` or `false`. If the field is a combobox, the value should be the text of the option.")
@@ -2710,7 +3049,7 @@ index 038572bf53ce0b03d7ba52b037e463cd5dbb9581..fd479158ab21ccb887b0a07028464541
          for (const field of params2.fields) {
            const { locator: locator3, selector } = await tab2.targetLocator({ element: field.name, target: field.target });
            if (field.type === "textbox" || field.type === "slider") {
-@@ -69278,7 +71599,8 @@ var init_keyboard = __esm({
+@@ -69278,7 +71903,8 @@ var init_keyboard = __esm({
          title: "Press a key",
          description: "Press a key on the keyboard",
          inputSchema: z15.object({
@@ -2720,7 +3059,7 @@ index 038572bf53ce0b03d7ba52b037e463cd5dbb9581..fd479158ab21ccb887b0a07028464541
          }),
          type: "input"
        },
-@@ -69286,7 +71608,7 @@ var init_keyboard = __esm({
+@@ -69286,7 +71912,7 @@ var init_keyboard = __esm({
          response2.addCode(`// Press ${params2.key}`);
          response2.addCode(`await page.keyboard.press(${escapeWithQuotes(params2.key)});`);
          if (params2.key === "Enter") {
@@ -2729,7 +3068,7 @@ index 038572bf53ce0b03d7ba52b037e463cd5dbb9581..fd479158ab21ccb887b0a07028464541
            await tab2.waitForCompletion(async () => {
              await tab2.page.keyboard.press("Enter");
            });
-@@ -69324,7 +71646,8 @@ var init_keyboard = __esm({
+@@ -69324,7 +71950,8 @@ var init_keyboard = __esm({
      typeSchema = elementSchema.extend({
        text: z15.string().describe("Text to type into the element"),
        submit: z15.boolean().optional().describe("Whether to submit entered text (press Enter after)"),
@@ -2739,7 +3078,7 @@ index 038572bf53ce0b03d7ba52b037e463cd5dbb9581..fd479158ab21ccb887b0a07028464541
      });
      type = defineTabTool({
        capability: "core-input",
-@@ -69340,15 +71663,17 @@ var init_keyboard = __esm({
+@@ -69340,15 +71967,17 @@ var init_keyboard = __esm({
          const secret = tab2.context.lookupSecret(params2.text);
          const action = async () => {
            if (params2.slowly) {
@@ -2759,7 +3098,7 @@ index 038572bf53ce0b03d7ba52b037e463cd5dbb9581..fd479158ab21ccb887b0a07028464541
              response2.addAction({ name: "press", selector, key: "Enter", modifiers: 0 });
              await locator3.press("Enter", tab2.actionTimeoutOptions);
            }
-@@ -69492,28 +71817,38 @@ var init_mouse = __esm({
+@@ -69492,28 +72121,38 @@ var init_mouse = __esm({
          title: "Click",
          description: "Click mouse button at a given position",
          inputSchema: z16.object({
@@ -2816,7 +3155,7 @@ index 038572bf53ce0b03d7ba52b037e463cd5dbb9581..fd479158ab21ccb887b0a07028464541
        }
      });
      mouseDrag = defineTabTool({
-@@ -69570,14 +71905,15 @@ var init_navigate = __esm({
+@@ -69570,14 +72209,15 @@ var init_navigate = __esm({
          title: "Navigate to a URL",
          description: "Navigate to a URL",
          inputSchema: z17.object({
@@ -2834,7 +3173,7 @@ index 038572bf53ce0b03d7ba52b037e463cd5dbb9581..fd479158ab21ccb887b0a07028464541
          response2.addAction({ name: "navigate", url: url3 });
        }
      });
-@@ -70227,6 +72563,7 @@ var init_screenshot = __esm({
+@@ -70227,6 +72867,7 @@ var init_screenshot = __esm({
      init_snapshot();
      z23 = require("./utilsBundle").z;
      screenshotSchema = optionalElementSchema.extend({
@@ -2842,7 +3181,7 @@ index 038572bf53ce0b03d7ba52b037e463cd5dbb9581..fd479158ab21ccb887b0a07028464541
        type: z23.enum(["png", "jpeg", "webp"]).optional().describe("Image format for the screenshot. If unset, inferred from the filename extension, otherwise png."),
        filename: z23.string().optional().describe("File name to save the screenshot to. Relative file names are resolved against the workspace root. If not specified, the screenshot is saved into the output directory as `page-{timestamp}.{png|jpeg|webp}`."),
        fullPage: z23.boolean().optional().describe("When true, takes a screenshot of the full scrollable page, instead of the currently visible viewport. Cannot be used with element screenshots."),
-@@ -70254,7 +72591,17 @@ var init_screenshot = __esm({
+@@ -70254,7 +72895,17 @@ var init_screenshot = __esm({
          };
          const screenshotTargetLabel = params2.target ? params2.element || "element" : params2.fullPage ? "full page" : "viewport";
          const target = params2.target ? await tab2.targetLocator({ element: params2.element, target: params2.target }) : null;
@@ -2860,7 +3199,8 @@ index 038572bf53ce0b03d7ba52b037e463cd5dbb9581..fd479158ab21ccb887b0a07028464541
          const resolvedFile = await response2.resolveClientOutputFile({ prefix: target ? "element" : "page", ext: fileType, suggestedFilename: params2.filename }, `Screenshot of ${screenshotTargetLabel}`);
          response2.addCode(`// Screenshot ${screenshotTargetLabel} and save it as ${resolvedFile.relativeName}`);
          if (target)
-@@ -76091,16 +78438,42 @@ var init_cdpRelay = __esm({
+@@ -76090,7 +78741,10 @@ var init_cdpRelay = __esm({
+         });
        }
        async start() {
 -        this._wsHost = await this._wsServer.listen(0, void 0, "");
@@ -2871,9 +3211,7 @@ index 038572bf53ce0b03d7ba52b037e463cd5dbb9581..fd479158ab21ccb887b0a07028464541
        }
        cdpEndpoint() {
          return `${this._wsHost}${this._cdpPath}`;
-       }
-       extensionEndpoint() {
-         return `${this._wsHost}${this._extensionPath}`;
+@@ -76100,7 +78754,30 @@ var init_cdpRelay = __esm({
        }
        async establishExtensionConnection(clientName, tabGroup) {
          debugLogger3("Establishing extension connection");
@@ -2905,7 +3243,7 @@ index 038572bf53ce0b03d7ba52b037e463cd5dbb9581..fd479158ab21ccb887b0a07028464541
          debugLogger3("Waiting for incoming extension connection");
          const deadline = this._token ? monotonicTime() + extensionConnectionTimeout : 0;
          const { timedOut } = await raceAgainstDeadline(() => this._extensionReady, deadline);
-@@ -76112,7 +78485,8 @@ var init_cdpRelay = __esm({
+@@ -76112,7 +78789,8 @@ var init_cdpRelay = __esm({
        }
        async _openConnectPageInBrowser(clientName, tabGroup) {
          const mcpRelayEndpoint = `${this._wsHost}${this._extensionPath}`;
@@ -2915,7 +3253,7 @@ index 038572bf53ce0b03d7ba52b037e463cd5dbb9581..fd479158ab21ccb887b0a07028464541
          url3.searchParams.set("mcpRelayUrl", mcpRelayEndpoint);
          const client = {
            name: clientName,
-@@ -76175,6 +78549,15 @@ var init_cdpRelay = __esm({
+@@ -76175,6 +78853,15 @@ var init_cdpRelay = __esm({
              if (!this._extensionReady.isDone())
                this._extensionReady.reject(new Error(`Extension disconnected before initialization: ${reason}`));
              this._closeCDPConnection(`Extension disconnected: ${reason}`);

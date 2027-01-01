@@ -1,4 +1,5 @@
 import type { Translate } from "@/i18n/language";
+import { safeString } from "@/lib/payload-records";
 
 import { pairedPhoneMessages as m } from "./paired-phone-label.messages";
 import type { PairedPhone } from "./phone-queries";
@@ -42,7 +43,8 @@ export function pairedPhoneLabel(
   code: string,
 ) {
   const pairing = t(m.pairing, { code });
-  return { pairing, target: t(m.target, { name: phone.name, pairing }) };
+  const name = safeString(phone.name);
+  return { pairing, target: t(m.target, { name, pairing }) };
 }
 
 export function PairedPhoneName({
@@ -54,7 +56,7 @@ export function PairedPhoneName({
 }) {
   return (
     <p className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-sm font-medium text-foreground">
-      <span className="truncate">{name}</span>
+      <span className="truncate">{safeString(name)}</span>
       <span className="rounded-md bg-muted px-1.5 py-0.5 text-xs font-normal text-muted-foreground tabular-nums [overflow-wrap:anywhere]">
         {pairing}
       </span>

@@ -532,6 +532,17 @@ func matchSimilarHelpersInTx(
 	if err != nil {
 		return nil, err
 	}
+	if len(helpers) == 0 {
+		return []httpapi.HelperSimilarMatch{}, nil
+	}
+	helperActorIDs := make([]string, 0, len(helpers))
+	for _, helper := range helpers {
+		helperActorIDs = append(helperActorIDs, helper.ActorID)
+	}
+	knowledgeTitlesByAgent, err := loadHelperKnowledgeSourceTitles(ctx, queries, tenantID, helperActorIDs, helperIntakeKnowledgeSourceLimit)
+	if err != nil {
+		return nil, err
+	}
 
 	type scored struct {
 		match httpapi.HelperSimilarMatch
@@ -554,14 +565,8 @@ func matchSimilarHelpersInTx(
 			bestScore = ruleScore
 			bestReason = httpapi.HelperSimilarMatchReasonRule
 		}
-		sources, ksErr := queries.ListAgentKnowledgeSources(ctx, store.ListAgentKnowledgeSourcesParams{
-			TenantID: tenantID, AgentActorID: helper.ActorID, RowLimit: 10,
-		})
-		if ksErr != nil {
-			return nil, ksErr
-		}
-		for _, ks := range sources {
-			if ksScore := overlapScore(queryTokens, tokenizeForHelperSimilarity(ks.Title)); ksScore > bestScore {
+		for _, title := range knowledgeTitlesByAgent[helper.ActorID] {
+			if ksScore := overlapScore(queryTokens, tokenizeForHelperSimilarity(title)); ksScore > bestScore {
 				bestScore = ksScore
 				bestReason = httpapi.HelperSimilarMatchReasonKnowledge
 			}
@@ -619,6 +624,54 @@ func matchSimilarHelpersInTx(
 		out = append(out, m.match)
 	}
 	return out, nil
+}
+
+const (
+	helperKnowledgeSourceBatchSize   = 500
+	helperIntakeKnowledgeSourceLimit = 10
+)
+
+func loadHelperKnowledgeSourceTitles(
+	ctx context.Context,
+	queries *store.Queries,
+	tenantID string,
+	agentActorIDs []string,
+	perAgentLimit int32,
+) (map[string][]string, error) {
+	if len(agentActorIDs) == 0 || perAgentLimit <= 0 {
+		return nil, nil
+	}
+	seen := make(map[string]struct{}, len(agentActorIDs))
+	unique := make([]string, 0, len(agentActorIDs))
+	for _, id := range agentActorIDs {
+		if id == "" {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		unique = append(unique, id)
+	}
+	if len(unique) == 0 {
+		return nil, nil
+	}
+	titlesByAgent := make(map[string][]string, len(unique))
+	for start := 0; start < len(unique); start += helperKnowledgeSourceBatchSize {
+		end := min(start+helperKnowledgeSourceBatchSize, len(unique))
+		rows, err := queries.ListAgentKnowledgeSourceTitlesByAgents(ctx, store.ListAgentKnowledgeSourceTitlesByAgentsParams{
+			TenantID:      tenantID,
+			AgentActorIds: unique[start:end],
+			PerAgentLimit: perAgentLimit,
+		})
+		if err != nil {
+			return nil, err
+		}
+		for _, row := range rows {
+			titlesByAgent[row.AgentActorID] = append(titlesByAgent[row.AgentActorID], row.Title)
+		}
+	}
+	return titlesByAgent, nil
 }
 
 func tokenizeForHelperSimilarity(text string) map[string]struct{} {
@@ -716,7 +769,7 @@ func validateLockedActiveGeneralHelper(
 	if lockedRow.Status == "revoked" {
 		return ErrHelperNotFound
 	}
-	if lockedRow.CreatedByActorID != callerActorID {
+	if EffectiveRegistrationOwner(lockedRow.UserArtifactOwnerActorID, lockedRow.RepresentedHumanActorID, lockedRow.CreatedByActorID) != callerActorID {
 		return collaboration.ErrAgentSponsorRequired
 	}
 	if lockedRow.Status != "active" || lockedRow.AgentType != "general" {

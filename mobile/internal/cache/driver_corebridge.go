@@ -106,6 +106,7 @@ type memoryDB struct {
 	helpers         map[string]memHelperRow
 	recoveredDrafts map[string]memRecoveredDraftRow
 	recoveredKeys   map[string]struct{}
+	roomDraftMeta   map[string]string
 }
 
 func newMemoryDB() *memoryDB {
@@ -128,6 +129,7 @@ func newMemoryDB() *memoryDB {
 		helpers:         map[string]memHelperRow{},
 		recoveredDrafts: map[string]memRecoveredDraftRow{},
 		recoveredKeys:   map[string]struct{}{},
+		roomDraftMeta:   map[string]string{},
 	}
 }
 
@@ -172,6 +174,7 @@ type memoryDBSnapshot struct {
 	helpers         map[string]memHelperRow
 	recoveredDrafts map[string]memRecoveredDraftRow
 	recoveredKeys   map[string]struct{}
+	roomDraftMeta   map[string]string
 }
 
 func (m *memoryDB) snapshotLocked() memoryDBSnapshot {
@@ -202,6 +205,7 @@ func (m *memoryDB) snapshotLocked() memoryDBSnapshot {
 		helpers:         maps.Clone(m.helpers),
 		recoveredDrafts: maps.Clone(m.recoveredDrafts),
 		recoveredKeys:   maps.Clone(m.recoveredKeys),
+		roomDraftMeta:   maps.Clone(m.roomDraftMeta),
 	}
 }
 
@@ -227,6 +231,7 @@ func (m *memoryDB) restoreLocked(s memoryDBSnapshot) {
 	m.helpers = s.helpers
 	m.recoveredDrafts = s.recoveredDrafts
 	m.recoveredKeys = s.recoveredKeys
+	m.roomDraftMeta = s.roomDraftMeta
 }
 
 func (m *memoryDB) Transaction(ctx context.Context, stmts []Statement) error {
@@ -239,16 +244,65 @@ func (m *memoryDB) Transaction(ctx context.Context, stmts []Statement) error {
 		return errors.New("cache: database is closed")
 	}
 	snap := m.snapshotLocked()
+	committed := false
+	defer func() {
+		if !committed {
+			m.restoreLocked(snap)
+		}
+	}()
 	for _, st := range stmts {
 		if err := ctx.Err(); err != nil {
-			m.restoreLocked(snap)
 			return err
 		}
 		if err := m.execLocked(st.SQL, st.Args); err != nil {
-			m.restoreLocked(snap)
 			return err
 		}
 	}
+	committed = true
+	return nil
+}
+
+type memoryTx struct {
+	m *memoryDB
+}
+
+func (t *memoryTx) Query(ctx context.Context, rawSQL string, args ...any) (Rows, error) {
+	if err := ctx.Err(); err != nil {
+		return Rows{}, err
+	}
+	return t.m.queryLocked(rawSQL, args)
+}
+
+func (t *memoryTx) Execute(ctx context.Context, rawSQL string, args ...any) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return t.m.execLocked(rawSQL, args)
+}
+
+func (m *memoryDB) runTx(ctx context.Context, fn func(tx txSession) error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed {
+		return errors.New("cache: database is closed")
+	}
+	snap := m.snapshotLocked()
+	committed := false
+	defer func() {
+		if !committed {
+			m.restoreLocked(snap)
+		}
+	}()
+	if err := fn(&memoryTx{m: m}); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	committed = true
 	return nil
 }
 
@@ -261,6 +315,10 @@ func (m *memoryDB) Query(ctx context.Context, rawSQL string, args ...any) (Rows,
 	if m.closed {
 		return Rows{}, errors.New("cache: database is closed")
 	}
+	return m.queryLocked(rawSQL, args)
+}
+
+func (m *memoryDB) queryLocked(rawSQL string, args []any) (Rows, error) {
 	norm := normalizeSQL(rawSQL)
 
 	switch {
@@ -274,8 +332,47 @@ func (m *memoryDB) Query(ctx context.Context, rawSQL string, args ...any) (Rows,
 	case strings.HasPrefix(norm, "SELECT COALESCE(MAX(version), 0) FROM schema_migrations"):
 		return Rows{Values: [][]any{{m.maxVersion}}}, nil
 
+	case norm == "SELECT payload_json FROM rooms WHERE room_id = ?":
+		if row, ok := m.rooms[asString(args, 0)]; ok {
+			return Rows{Values: [][]any{{row.payload}}}, nil
+		}
+		return Rows{}, nil
+
+	case norm == "SELECT room_id, payload_json FROM rooms":
+		vals := make([][]any, 0, len(m.rooms))
+		for rid, row := range m.rooms {
+			vals = append(vals, []any{rid, row.payload})
+		}
+		return Rows{Values: vals}, nil
+
 	case strings.HasPrefix(norm, "SELECT payload_json FROM rooms"):
 		return queryPayloadTable(m.rooms, optionalStringArg(args, 0)), nil
+
+	case strings.HasPrefix(norm, "SELECT DISTINCT room_id FROM messages WHERE message_id IN ("):
+		seen := make(map[string]struct{}, len(args))
+		vals := make([][]any, 0, len(args))
+		for _, raw := range args {
+			id, ok := raw.(string)
+			if !ok {
+				continue
+			}
+			if row, exists := m.messages[id]; exists {
+				if _, dup := seen[row.roomID]; !dup {
+					seen[row.roomID] = struct{}{}
+					vals = append(vals, []any{row.roomID})
+				}
+			}
+		}
+		return Rows{Values: vals}, nil
+
+	case norm == `SELECT room_id, payload_json FROM messages WHERE payload_json LIKE '%"reply_to_message_id"%' OR payload_json LIKE '%"context_messages"%'`:
+		vals := make([][]any, 0)
+		for _, r := range m.messages {
+			if strings.Contains(r.payload, `"reply_to_message_id"`) || strings.Contains(r.payload, `"context_messages"`) {
+				vals = append(vals, []any{r.roomID, r.payload})
+			}
+		}
+		return Rows{Values: vals}, nil
 
 	case strings.HasPrefix(norm, "SELECT payload_json FROM messages WHERE room_id = ?"):
 		roomID := asString(args, 0)
@@ -351,6 +448,15 @@ func (m *memoryDB) Query(ctx context.Context, rawSQL string, args ...any) (Rows,
 		}
 		return Rows{Values: vals}, nil
 
+	case norm == "SELECT id, idempotency_key, kind, target_id, payload_json, created_at, attempts, last_error FROM outbox_queue WHERE id = ?":
+		wantID := asInt64(args, 0)
+		for _, r := range m.outbox {
+			if r.id == wantID {
+				return Rows{Values: [][]any{{r.id, r.idempotencyKey, r.kind, r.targetID, r.payloadJSON, r.createdAt, r.attempts, r.lastError}}}, nil
+			}
+		}
+		return Rows{}, nil
+
 	case strings.HasPrefix(norm, "SELECT id, idempotency_key, kind, target_id, payload_json, created_at, attempts, last_error FROM outbox_queue"):
 		filterKind := ""
 		if strings.Contains(norm, "WHERE kind = ?") {
@@ -413,6 +519,13 @@ func (m *memoryDB) Query(ctx context.Context, rawSQL string, args ...any) (Rows,
 		}
 		return Rows{Values: vals}, nil
 
+	case norm == "SELECT room_id, payload_json FROM room_draft_meta":
+		vals := make([][]any, 0, len(m.roomDraftMeta))
+		for rid, payload := range m.roomDraftMeta {
+			vals = append(vals, []any{rid, payload})
+		}
+		return Rows{Values: vals}, nil
+
 	case strings.HasPrefix(norm, "SELECT COUNT(*) FROM "):
 		table := strings.TrimSpace(strings.TrimPrefix(norm, "SELECT COUNT(*) FROM "))
 		return Rows{Values: [][]any{{m.tableCountLocked(table)}}}, nil
@@ -448,6 +561,22 @@ func (m *memoryDB) execLocked(rawSQL string, args []any) error {
 
 	case strings.HasPrefix(norm, "INSERT INTO messages("):
 		m.messages[asString(args, 0)] = memMessageRow{roomID: asString(args, 1), roomSeq: asInt64(args, 2), payload: asString(args, 5), createdAt: asString(args, 6)}
+		return nil
+
+	case norm == "DELETE FROM messages WHERE message_id = ? AND room_id = ?":
+		id := asString(args, 0)
+		roomID := asString(args, 1)
+		if row, ok := m.messages[id]; ok && row.roomID == roomID {
+			delete(m.messages, id)
+		}
+		return nil
+
+	case norm == "DELETE FROM messages WHERE message_id = ?":
+		delete(m.messages, asString(args, 0))
+		return nil
+
+	case norm == "DELETE FROM entity_embeddings WHERE entity_type='message' AND entity_id = ?":
+		delete(m.embeddings, "message\x00"+asString(args, 0))
 		return nil
 
 	case strings.HasPrefix(norm, "INSERT INTO actors("):
@@ -657,6 +786,17 @@ func (m *memoryDB) execLocked(rawSQL string, args []any) error {
 		}
 		return nil
 
+	case norm == "UPDATE outbox_queue SET payload_json = ? WHERE id = ?":
+		payload := asString(args, 0)
+		id := asInt64(args, 1)
+		for i := range m.outbox {
+			if m.outbox[i].id == id {
+				m.outbox[i].payloadJSON = payload
+				break
+			}
+		}
+		return nil
+
 	case strings.HasPrefix(norm, "INSERT INTO entity_embeddings("):
 		et := asString(args, 0)
 		eid := asString(args, 1)
@@ -685,6 +825,14 @@ func (m *memoryDB) execLocked(rawSQL string, args []any) error {
 
 	case strings.HasPrefix(norm, "INSERT INTO wiki_nodes("):
 		m.wikiNodes[asString(args, 0)] = memPayloadRow{tenantID: asString(args, 1), payload: asString(args, 6), updatedAt: asString(args, 7)}
+		return nil
+
+	case strings.HasPrefix(norm, "INSERT INTO room_draft_meta("):
+		m.roomDraftMeta[asString(args, 0)] = asString(args, 1)
+		return nil
+
+	case norm == "DELETE FROM room_draft_meta WHERE room_id = ?":
+		delete(m.roomDraftMeta, asString(args, 0))
 		return nil
 
 	case strings.HasPrefix(norm, "DELETE FROM ") && !strings.Contains(norm, " WHERE "):
@@ -725,6 +873,8 @@ func (m *memoryDB) tableCountLocked(table string) int64 {
 		return int64(len(m.helpers))
 	case "helper_recovered_drafts":
 		return int64(len(m.recoveredDrafts))
+	case "room_draft_meta":
+		return int64(len(m.roomDraftMeta))
 	default:
 		return 0
 	}
@@ -746,6 +896,8 @@ func (m *memoryDB) clearTableLocked(table string) {
 		clear(m.routines)
 	case "pocket_notes":
 		clear(m.pocketNotes)
+	case "room_draft_meta":
+		clear(m.roomDraftMeta)
 	case "documents":
 		clear(m.documents)
 	case "local_models_snapshot":

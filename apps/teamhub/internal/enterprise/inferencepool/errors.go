@@ -12,13 +12,14 @@ import (
 
 // Machine-readable error codes returned by the inference pool.
 const (
-	ErrCodePoolBusy        = "POOL_BUSY"
-	ErrCodeQuotaExceeded   = "QUOTA_EXCEEDED"
-	ErrCodeNoAvailableNode = "NO_AVAILABLE_NODE"
-	ErrCodeInvalidRequest  = "INVALID_REQUEST"
-	ErrCodeInvalidNode     = "INVALID_NODE"
-	ErrCodeSSRFBlocked     = "SSRF_BLOCKED"
-	ErrCodeUpstreamFailed  = "UPSTREAM_FAILED"
+	ErrCodePoolBusy              = "POOL_BUSY"
+	ErrCodeQuotaExceeded         = "QUOTA_EXCEEDED"
+	ErrCodeQuotaStoreUnavailable = "QUOTA_STORE_UNAVAILABLE"
+	ErrCodeNoAvailableNode       = "NO_AVAILABLE_NODE"
+	ErrCodeInvalidRequest        = "INVALID_REQUEST"
+	ErrCodeInvalidNode           = "INVALID_NODE"
+	ErrCodeSSRFBlocked           = "SSRF_BLOCKED"
+	ErrCodeUpstreamFailed        = "UPSTREAM_FAILED"
 )
 
 // Sentinel errors for matching pool failure categories with errors.Is.
@@ -27,6 +28,8 @@ var (
 	ErrPoolBusy = errors.New("inferencepool: pool busy")
 	// ErrQuotaExceeded indicates a daily or monthly request/token quota limit was reached.
 	ErrQuotaExceeded = errors.New("inferencepool: quota exceeded")
+	// ErrQuotaStoreUnavailable indicates persisted quota state could not be loaded.
+	ErrQuotaStoreUnavailable = errors.New("inferencepool: quota store unavailable")
 	// ErrNoAvailableNode indicates no healthy enabled node serves the requested model.
 	ErrNoAvailableNode = errors.New("inferencepool: no available node for model")
 	// ErrInvalidNode indicates a node registration failed validation.

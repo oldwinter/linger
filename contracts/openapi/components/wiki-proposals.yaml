@@ -92,6 +92,10 @@ components:
         status:
           type: string
           enum: [pending, accepted, rejected]
+          x-enum-varnames:
+            - AgentWikiProposalStatusPending
+            - AgentWikiProposalStatusAccepted
+            - AgentWikiProposalStatusRejected
         proposer_actor_id:
           $ref: "./common.yaml#/components/schemas/Id"
         created_at:

@@ -1,3 +1,4 @@
+import { ComputerLabel } from "./target-computer/computer-label";
 /* oxlint-disable react-doctor/no-giant-component -- ConversationMessageRow still owns card, attachment, Thread, and runtime presentation; splitting that ownership is a separate refactor. */
 import "@/app/room-chat-surface.css";
 import {
@@ -71,6 +72,7 @@ import {
 } from "@/features/teamhub/teamhub-runtime";
 import type {
   TeamHubActorRef,
+  TeamHubLocalComputer,
   TeamHubMessage,
   TeamHubMessageDocumentSegment,
   TeamHubMessageFileSegment,
@@ -206,6 +208,7 @@ const inspectTraceMessage: Message<"Inspect trace"> = {
 };
 
 interface MessageRowProps {
+  authorizationComputer?: TeamHubLocalComputer;
   actorDisplayNames: Readonly<Record<string, string>>;
   /** Resolved host computer identity for Agent authors when multi-computer disambiguation applies. */
   authorComputerIdentity?: AgentComputerIdentity;
@@ -467,6 +470,7 @@ const EMPTY_ATTACHMENTS: TeamHubPresentedAttachment[] = [];
 const EMPTY_SEGMENTS: TeamHubMessageSegment[] = [];
 
 function ConversationMessageRow({
+  authorizationComputer,
   actorDisplayNames,
   authorComputerIdentity,
   currentActorId,
@@ -856,6 +860,7 @@ function ConversationMessageRow({
           sourceStart={block.sourceStart}
         >
           <AdaptiveMessageBody
+            authorizationComputer={authorizationComputer}
             authorKind={message.author.kind}
             body={cleanBody}
             documentTitles={documentTitles}
@@ -1088,6 +1093,9 @@ function ConversationMessageRow({
         ) : null}
       </div>
       <div className="room-message-content min-w-0 flex-1">
+        {message.target_computer_id ? (
+          <ComputerLabel id={message.target_computer_id} />
+        ) : null}
         {!isOwn && showAuthor ? (
           <MessageAuthorHeader
             author={message.author}
@@ -2038,6 +2046,9 @@ export function PendingMessageRow({
         ) : null}
       </div>
       <div className="room-message-content min-w-0 flex-1">
+        {message.targetComputerId ? (
+          <ComputerLabel id={message.targetComputerId} />
+        ) : null}
         {contextMessages.length ? (
           <ReplyContext
             label={t(chatMessages.pendingReplyContext)}

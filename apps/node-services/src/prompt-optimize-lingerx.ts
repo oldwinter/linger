@@ -5,13 +5,15 @@ import { isManagedLocalOrByokPiModel } from "@linger/service-kit/local-pi-model"
 import { isTrustedLocalModelTarget } from "@linger/service-kit/local-model-sampling";
 import type { components } from "@linger/wire-contracts/node-services-internal/types";
 import type { ModelInvoke } from "@linger/wire-contracts/runner-gateway/types";
-import type { LocalRuntimeType } from "./runtime-model-call-teamhub.js";
 import type { RunnerGateway } from "./agent/runner-gateway/runner-gateway.js";
-import {
-  isNodeAirgapBlockingOutbound,
-  onNodeAirgapChange,
-} from "./airgap-runtime.js";
 import { runPriorities } from "./model-tasks.js";
+import {
+  checkPromptOptimizeStrictBlock,
+  isPromptOptimizeTargetPermitted,
+  isStrictPrivacyOrAirgapActive,
+  onHybridPrivacyBlockChange,
+  type HybridRouterBridgeProvider,
+} from "./task-tier-routing.js";
 
 export const PROMPT_OPTIMIZE_PATH = "/internal/v1/prompt-optimize";
 export const PROMPT_OPTIMIZE_MAX_CHARS = 24_000;
@@ -33,7 +35,7 @@ type RuntimeModelEntry = NonNullable<
   ReturnType<Gateway["runtimeModels"]>
 >[number];
 
-const SUPPORTED_RUNTIMES: readonly LocalRuntimeType[] = [
+const SUPPORTED_RUNTIMES: readonly ModelInvoke["runtime_type"][] = [
   "pi",
   "claude",
   "codex",
@@ -47,7 +49,9 @@ const SUPPORTED_RUNTIMES: readonly LocalRuntimeType[] = [
 
 const SUPPORTED_RUNTIME_SET: ReadonlySet<string> = new Set(SUPPORTED_RUNTIMES);
 
-function isSupportedRuntime(value: unknown): value is LocalRuntimeType {
+function isSupportedRuntime(
+  value: unknown,
+): value is ModelInvoke["runtime_type"] {
   return typeof value === "string" && SUPPORTED_RUNTIME_SET.has(value);
 }
 
@@ -156,7 +160,7 @@ function findMatchingModel(
 
 interface ResolvedOptimizeTarget {
   readonly computerId: string;
-  readonly runtimeType: LocalRuntimeType;
+  readonly runtimeType: ModelInvoke["runtime_type"];
   readonly model?: string;
   readonly displayModel: string;
   readonly local: boolean;
@@ -170,7 +174,10 @@ type TargetResolution =
 function resolveStrictLocalTarget(
   gateway: Gateway,
   input: Invocation,
+  bridge?: HybridRouterBridgeProvider,
 ): TargetResolution {
+  const blocked = checkPromptOptimizeStrictBlock(bridge);
+  if (blocked) return { ok: false, ...blocked };
   const preferredPiRoutes: { computerId: string; model?: string }[] = [];
   const candidateComputers: string[] = [];
   const seenComputers = new Set<string>();
@@ -273,7 +280,7 @@ function resolveStrictLocalTarget(
 function tryResolveCandidateRoute(
   gateway: Gateway,
   computerId: string,
-  runtimeType: LocalRuntimeType,
+  runtimeType: ModelInvoke["runtime_type"],
   requestedModel?: string,
 ): ResolvedOptimizeTarget | undefined {
   if (!gateway.supportsModelInvoke(computerId, runtimeType)) return undefined;
@@ -358,10 +365,10 @@ function tryResolveCandidateRoute(
 function resolvePromptOptimizeTarget(
   gateway: Gateway,
   input: Invocation,
+  bridge?: HybridRouterBridgeProvider,
 ): TargetResolution {
-  const effectiveLocalOnly = input.local_only || isNodeAirgapBlockingOutbound();
-  if (effectiveLocalOnly) {
-    return resolveStrictLocalTarget(gateway, input);
+  if (input.local_only || isStrictPrivacyOrAirgapActive(bridge)) {
+    return resolveStrictLocalTarget(gateway, input, bridge);
   }
 
   // 1. Preferred routes: system_model_routes lightweight workloads -> room active model.
@@ -373,7 +380,8 @@ function resolvePromptOptimizeTarget(
       route.local_runtime_type,
       route.runtime_model,
     );
-    if (resolved) return { ok: true, target: resolved };
+    if (isPromptOptimizeTargetPermitted(resolved, bridge))
+      return { ok: true, target: resolved! };
   }
 
   // 2. Owner's placement runtime & configured model.
@@ -384,7 +392,8 @@ function resolvePromptOptimizeTarget(
       input.local_runtime_type,
       input.runtime_model,
     );
-    if (resolved) return { ok: true, target: resolved };
+    if (isPromptOptimizeTargetPermitted(resolved, bridge))
+      return { ok: true, target: resolved! };
   }
 
   // 3. Default / first available model across all supported runtimes on the owner's computer.
@@ -394,7 +403,8 @@ function resolvePromptOptimizeTarget(
       input.computer_id.trim(),
       runtimeType,
     );
-    if (resolved) return { ok: true, target: resolved };
+    if (isPromptOptimizeTargetPermitted(resolved, bridge))
+      return { ok: true, target: resolved! };
   }
 
   return { ok: false, status: 503, code: "SERVICE_UNAVAILABLE" };
@@ -1326,7 +1336,7 @@ export function parsePromptOptimizeEnvelope(raw: string): string | null {
  * outer markdown fences and spurious quotes, enforces verbatim multiset
  * preservation (fenced code blocks, Markdown blockquote lines, inline code,
  * URLs, file paths, `@mentions`, `@everyone`, `/skill`, `$skill`), and applies
- * refinement-only anti-injection postconditions — failing closed to `original`.
+ * refinement-only anti-injection postconditions -- failing closed to `original`.
  */
 export function sanitizePromptOptimizeOutput(
   answer: string,
@@ -1453,26 +1463,29 @@ export async function promptOptimize(
   raw: unknown,
   request: AbortSignal,
   fail: Failure,
+  bridge?: HybridRouterBridgeProvider,
 ): Promise<Response> {
   if (!validInput(raw)) return fail(400, "INVALID_REQUEST");
   if (!gateway) return fail(503, "SERVICE_UNAVAILABLE");
 
-  const resolved = resolvePromptOptimizeTarget(gateway, raw);
-  if (!resolved.ok) {
-    return fail(resolved.status, resolved.code);
-  }
+  const resolved = resolvePromptOptimizeTarget(gateway, raw, bridge);
+  if (!resolved.ok) return fail(resolved.status, resolved.code);
   const { target } = resolved;
 
   // Double-check outbound Air-Gap guard immediately before invocation.
-  if (!target.local && isNodeAirgapBlockingOutbound()) {
-    const localRetry = resolveStrictLocalTarget(gateway, raw);
-    if (!localRetry.ok) {
-      return fail(localRetry.status, localRetry.code);
-    }
-    return runOptimization(gateway, raw, localRetry.target, request, fail);
+  if (!target.local && isStrictPrivacyOrAirgapActive(bridge)) {
+    const localRetry = resolveStrictLocalTarget(gateway, raw, bridge);
+    if (!localRetry.ok) return fail(localRetry.status, localRetry.code);
+    return runOptimization(
+      gateway,
+      raw,
+      localRetry.target,
+      request,
+      fail,
+      bridge,
+    );
   }
-
-  return runOptimization(gateway, raw, target, request, fail);
+  return runOptimization(gateway, raw, target, request, fail, bridge);
 }
 
 async function runOptimization(
@@ -1481,16 +1494,15 @@ async function runOptimization(
   target: ResolvedOptimizeTarget,
   request: AbortSignal,
   fail: Failure,
+  hybridRouterBridge?: HybridRouterBridgeProvider,
 ): Promise<Response> {
   const stop = new AbortController();
   let abortedByAirgap = false;
   const unsubscribe = target.local
     ? undefined
-    : onNodeAirgapChange((blocked) => {
-        if (blocked) {
-          abortedByAirgap = true;
-          stop.abort();
-        }
+    : onHybridPrivacyBlockChange(hybridRouterBridge, () => {
+        abortedByAirgap = true;
+        stop.abort();
       });
   const signal = AbortSignal.any([
     stop.signal,

@@ -18,11 +18,11 @@ func (d *Daemon) operationMCPProxies(ctx context.Context, command protocol.Comma
 		return nil, nil
 	}
 	proxies, err := d.claimPreparedOperation(ctx, command, spec, prepared)
-	if err != nil || proxies != nil || (spec.MCPRelays == nil && d.localTools == nil && (d.localVaults == nil || len(spec.LocalVaultIDs) == 0)) {
+	if err != nil || proxies != nil || (spec.MCPRelays == nil && d.localTools == nil && (d.localVaults == nil || len(spec.LocalVaultIDs) == 0) && !d.hasActivePluginConnectors()) {
 		return proxies, err
 	}
 	return d.openOperationMCP(ctx, spec, mcpproxy.OperationIdentity{
-		OperationID: command.OperationID, ExecutionLeaseID: command.ExecutionLeaseID, RuntimeType: spec.Provider,
+		OperationID: command.OperationID, ExecutionLeaseID: command.ExecutionLeaseID, RuntimeType: spec.Provider, ContextWindow: spec.ContextWindow,
 		BeforeRequest: func(requestCtx context.Context) error {
 			if d.Reconciled() {
 				return requestCtx.Err()
@@ -41,6 +41,16 @@ func (d *Daemon) operationMCPProxies(ctx context.Context, command protocol.Comma
 	})
 }
 
+func (d *Daemon) attachUIAdvisor(spec *provider.OperationSpec) {
+	if spec == nil || spec.UIAdvisor != nil {
+		return
+	}
+	baseSpec := *spec
+	spec.UIAdvisor = func(advCtx context.Context, instructions, input string) (string, error) {
+		return d.invokeUIAdvisor(advCtx, baseSpec, instructions, input)
+	}
+}
+
 func (d *Daemon) openOperationMCP(ctx context.Context, spec provider.OperationSpec, identity mcpproxy.OperationIdentity) (*mcpproxy.Set, error) {
 	if identity.OutputSpillDir == "" {
 		identity.OutputSpillDir = mcpproxy.OperationSpillDir(
@@ -49,11 +59,15 @@ func (d *Daemon) openOperationMCP(ctx context.Context, spec provider.OperationSp
 			identity.OperationID+":"+identity.ExecutionLeaseID,
 		)
 	}
+	if identity.BaselineStore == nil && d.mcpToolsBaseline != nil {
+		identity.BaselineStore = d.mcpToolsBaseline
+	}
 	proxies, err := d.openMCPProxies(ctx, d.rewriteLoopbackMCPRelays(spec.MCPRelays), identity)
 	if err != nil {
 		return nil, err
 	}
 	if d.localTools != nil {
+		d.attachUIAdvisor(&spec)
 		if err := d.localTools.Bind(ctx, spec, identity, proxies); err != nil {
 			return nil, errors.Join(err, proxies.Close())
 		}
@@ -63,6 +77,11 @@ func (d *Daemon) openOperationMCP(ctx context.Context, spec provider.OperationSp
 	}
 	if d.localVaults != nil && len(spec.LocalVaultIDs) > 0 {
 		if err := d.localVaults.BindOperation(ctx, spec.TenantID, spec.OwnerActorID, spec.LocalVaultIDs, proxies); err != nil {
+			return nil, errors.Join(err, proxies.Close())
+		}
+	}
+	if binder, ok := d.localPlugin.(pluginConnectorBinder); ok && binder.HasActiveConnectors() {
+		if err := binder.BindMCPConnectors(ctx, identity, proxies); err != nil {
 			return nil, errors.Join(err, proxies.Close())
 		}
 	}
@@ -78,13 +97,14 @@ func (d *Daemon) startAcceptedOperation(ctx context.Context, command protocol.Co
 	compactions := d.cancelSessionCompacts(sessionCompactForContext(command.ExecutionContextKey), "run_start")
 	mcpProxiesStartedAt := time.Now()
 	proxies, err := d.operationMCPProxies(ctx, command, spec, prepared)
+	mcpProxiesFailed := err != nil
 	mcpProxiesMs := time.Since(mcpProxiesStartedAt).Milliseconds()
 	if prepared != nil {
 		spec.PrepareNativeResume = prepared.resumeMeasurement()
 	}
 	var gatewayMs, localModelMs, compactWaitMs, providerJoinMs, startMs int64
 	var failureCode, publicDetail string
-	var modelLoadFailed bool
+	var modelLoadFailed, retryableFailure bool
 	if err == nil {
 		// Off the admission lock: a gateway that must be mounted again
 		// probes the endpoint first.
@@ -105,6 +125,12 @@ func (d *Daemon) startAcceptedOperation(ctx context.Context, command protocol.Co
 		var releaseLocalModel func()
 		pinnedLocalModel, releaseLocalModel, failureCode, err = d.ensureAndAcquireLocalModelUse(ctx, spec.Provider, spec.Model)
 		modelLoadFailed = err != nil && failureCode != ""
+		if err != nil {
+			if arbCode, retryable, isArb := localmodels.IsMemoryArbiterError(err); isArb {
+				retryableFailure = retryable
+				publicDetail = localmodels.MemoryArbiterSafeMessage(arbCode)
+			}
+		}
 		localModelMs = time.Since(localModelStartedAt).Milliseconds()
 		if err == nil {
 			d.activeMu.Lock()
@@ -234,6 +260,9 @@ func (d *Daemon) startAcceptedOperation(ctx context.Context, command protocol.Co
 			} else {
 				spec.MCPConfig = proxies.Config()
 				spec.TrustedLocalMCPTools = proxies.LocalToolNames()
+				if proxies != nil && proxies.LocalToolsPending && spec.OperationKind == "run.start" {
+					spec.Prompt = provider.WithSystemReminder(spec.Prompt, "Some local connector tools are still loading. If a required tool is missing, ask the user to retry shortly.")
+				}
 				spec.LocalEvidence = proxies.LocalEvidence
 				spec.LocalAllowed = proxies.LocalAllowed
 				spec.WaitingForHuman = proxies.WaitingForHuman
@@ -281,23 +310,137 @@ func (d *Daemon) startAcceptedOperation(ctx context.Context, command protocol.Co
 		d.admissionMu.Unlock()
 		if err == nil {
 			logTiming("started")
-			d.awaitOperation(ctx, command, spec, execution.Result)
+			d.awaitOperation(ctx, command, spec, proxies, emit, execution.Result)
 			return
 		}
 	}
 	logTiming("failed")
+	if arbCode, retryable, isArb := localmodels.IsMemoryArbiterError(err); isArb {
+		retryableFailure = retryable
+		publicDetail = localmodels.MemoryArbiterSafeMessage(arbCode)
+	}
 	if publicDetail == "" {
 		publicDetail = err.Error()
 	}
+	// Collect and emit any degraded MCP preflight diagnosis BEFORE closing
+	// proxies and committing the terminal operation.failed event.
+	d.emitPreflightMCPDiagnosis(ctx, proxies, prepared, mcpProxiesFailed, err, emit)
 	err = errors.Join(err, proxies.Close())
 	d.finishOperation(ctx, command, spec, provider.Result{
-		Status: "failed", Error: err.Error(), FailureCode: failureCode, PublicDetail: publicDetail, ModelLoadFailed: modelLoadFailed,
+		Status: "failed", Error: err.Error(), FailureCode: failureCode, PublicDetail: publicDetail, ModelLoadFailed: modelLoadFailed, Retryable: retryableFailure,
 		CleanupUnconfirmed: errors.Is(err, provider.ErrPreparationCleanupUnconfirmed) || errors.Is(err, mcpproxy.ErrCleanupUnconfirmed),
 	})
 }
 
 func isReadOnlySweepOperation(spec provider.OperationSpec) bool {
 	return permission.PolicyModeFromEnv(spec.Environment) == permission.PolicyModeReadOnlySweep
+}
+
+const (
+	defaultMCPDiagnosisTimeout       = 5 * time.Second
+	defaultMCPDiagnosisPostExitGrace = 1500 * time.Millisecond
+)
+
+func (d *Daemon) mcpDiagnosisWaitTimeout() time.Duration {
+	if d != nil && d.mcpDiagnosisTimeout > 0 {
+		return d.mcpDiagnosisTimeout
+	}
+	return defaultMCPDiagnosisTimeout
+}
+
+func (d *Daemon) mcpDiagnosisGracePeriod() time.Duration {
+	if d != nil && d.mcpDiagnosisPostExitGrace > 0 {
+		return d.mcpDiagnosisPostExitGrace
+	}
+	return defaultMCPDiagnosisPostExitGrace
+}
+
+func emitMCPDiagnosisEvent(ctx context.Context, summary mcpproxy.DiagnosisSummary, emit func(context.Context, protocol.Event) error) {
+	if emit == nil {
+		return
+	}
+	_ = emit(context.WithoutCancel(ctx), protocol.Event{
+		Type:   protocol.EventOperationEvent,
+		SentAt: time.Now().UTC(),
+		Payload: mustJSON(map[string]any{
+			"type":          "status.changed",
+			"status":        "working",
+			"mcp_diagnosis": summary,
+		}),
+	})
+}
+
+// observeOperationMCPReadiness diagnoses bound MCP servers off the provider
+// start critical path and emits a structured, sanitized status.changed event
+// so active chat rooms surface degraded MCP servers and automatically clear
+// stale banners when servers recover on a healthy turn.
+func (d *Daemon) observeOperationMCPReadiness(ctx context.Context, proxies *mcpproxy.Set, emit func(context.Context, protocol.Event) error) {
+	if !d.mcpDiagnosis.Load() || proxies == nil || !proxies.HasServers() || emit == nil {
+		return
+	}
+	timeoutCtx, cancel := context.WithTimeout(ctx, d.mcpDiagnosisWaitTimeout())
+	defer cancel()
+	summary := proxies.DiagnoseReadiness(timeoutCtx)
+	if summary.Status != mcpproxy.DiagnosisStatusDegraded && ctx.Err() != nil {
+		return
+	}
+	emitMCPDiagnosisEvent(ctx, summary, emit)
+}
+
+// collectPreflightMCPDiagnosis snapshots bounded, closed-template sanitized MCP
+// failure details before preflight proxies are closed. When proxies report
+// genuinely degraded servers it surfaces those servers; it synthesizes a
+// fallback mcp_server diagnosis from causeErr ONLY when mcpPrepareFailed is
+// true so unrelated preparation failures never emit false missing-MCP banners.
+func (d *Daemon) collectPreflightMCPDiagnosis(proxies *mcpproxy.Set, causeErr error, mcpPrepareFailed bool) *mcpproxy.DiagnosisSummary {
+	if proxies != nil && proxies.HasServers() {
+		diagCtx, cancel := context.WithTimeout(context.Background(), d.mcpDiagnosisGracePeriod())
+		defer cancel()
+		summary := proxies.DiagnoseReadiness(diagCtx)
+		if summary.Status == mcpproxy.DiagnosisStatusDegraded {
+			return &summary
+		}
+	}
+	if !mcpPrepareFailed || causeErr == nil || errors.Is(causeErr, context.Canceled) {
+		return nil
+	}
+	diag := mcpproxy.ClassifyServerError("mcp_server", "MCP Server", causeErr)
+	return &mcpproxy.DiagnosisSummary{
+		Status:        mcpproxy.DiagnosisStatusDegraded,
+		Servers:       []mcpproxy.ServerDiagnosis{diag},
+		Retryable:     diag.Retryable,
+		SettingsRoute: mcpproxy.DefaultSettingsRoute,
+	}
+}
+
+func (d *Daemon) emitPreflightMCPDiagnosis(
+	ctx context.Context,
+	proxies *mcpproxy.Set,
+	prepared *preparedOperation,
+	mcpProxiesFailed bool,
+	causeErr error,
+	emit func(context.Context, protocol.Event) error,
+) {
+	if !d.mcpDiagnosis.Load() || emit == nil {
+		return
+	}
+	if proxies != nil && proxies.HasServers() {
+		if summary := d.collectPreflightMCPDiagnosis(proxies, nil, false); summary != nil {
+			emitMCPDiagnosisEvent(ctx, *summary, emit)
+			return
+		}
+	}
+	if prepared != nil {
+		if diag := prepared.diagnosis(); diag != nil {
+			emitMCPDiagnosisEvent(ctx, *diag, emit)
+			return
+		}
+	}
+	if mcpProxiesFailed {
+		if summary := d.collectPreflightMCPDiagnosis(nil, causeErr, true); summary != nil {
+			emitMCPDiagnosisEvent(ctx, *summary, emit)
+		}
+	}
 }
 
 func wrapToolReviewerForPolicyMode(

@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -504,5 +505,295 @@ func TestQRDecodeGrayAndImageActions(t *testing.T) {
 	ctrl := classifyQRPayload("lingerx://pair?code=123456\ninjected")
 	if !ctrl.Found || ctrl.IsPairingURI || ctrl.Text != "" || ctrl.Error == "" {
 		t.Fatalf("expected control-char payload sanitized, got %+v", ctrl)
+	}
+}
+
+func TestLifecycleOpenUrlAcceptsFourRelayPairURIAndRejectsOversized(t *testing.T) {
+	t.Parallel()
+
+	rawCorpus, err := os.ReadFile(filepath.Join("..", "testdata", "pair_uri_parity_corpus.json"))
+	if err != nil {
+		t.Fatalf("read parity corpus: %v", err)
+	}
+	var corpus struct {
+		Cases []struct {
+			ID  string `json:"id"`
+			URI string `json:"uri"`
+		} `json:"cases"`
+	}
+	if err := json.Unmarshal(rawCorpus, &corpus); err != nil {
+		t.Fatalf("unmarshal parity corpus: %v", err)
+	}
+	corpusByID := make(map[string]string, len(corpus.Cases))
+	for _, c := range corpus.Cases {
+		corpusByID[c.ID] = c.URI
+	}
+	fourRelayURI := corpusByID["relay_accept_four_relays_pinned_d_gt_2048_le_4096"]
+	if fourRelayURI == "" {
+		t.Fatal("missing relay_accept_four_relays_pinned_d_gt_2048_le_4096 in parity corpus")
+	}
+	if len(fourRelayURI) != 2121 || len(strings.TrimPrefix(fourRelayURI, "lingerx://pair?d=")) != 2104 {
+		t.Fatalf("unexpected corpus 4-relay URI length=%d d=%d", len(fourRelayURI), len(strings.TrimPrefix(fourRelayURI, "lingerx://pair?d=")))
+	}
+	corpusRow144 := corpusByID["relay_reject_pretrim_space_padded_gt_4096_bytes"]
+	if corpusRow144 == "" || len(corpusRow144) <= 4096 {
+		t.Fatalf("unexpected corpus row 144 URI length=%d", len(corpusRow144))
+	}
+	corpusRow150 := corpusByID["relay_reject_pretrim_crlf_suffix"]
+	if corpusRow150 == "" {
+		t.Fatal("missing relay_reject_pretrim_crlf_suffix in parity corpus")
+	}
+	corpusRow240 := corpusByID["companion_reject_pretrim_crlf_suffix"]
+	if corpusRow240 == "" {
+		t.Fatal("missing companion_reject_pretrim_crlf_suffix in parity corpus")
+	}
+
+	padTo4096 := 4096 - len(fourRelayURI)
+	padded4096FourRelayURI := strings.Repeat(" ", padTo4096/2) + fourRelayURI + strings.Repeat(" ", padTo4096-padTo4096/2)
+	if len(padded4096FourRelayURI) != 4096 {
+		t.Fatalf("padded4096FourRelayURI len = %d, want 4096", len(padded4096FourRelayURI))
+	}
+	padded4097FourRelayURI := " " + padded4096FourRelayURI
+	if len(padded4097FourRelayURI) != 4097 {
+		t.Fatalf("padded4097FourRelayURI len = %d, want 4097", len(padded4097FourRelayURI))
+	}
+
+	host := newFakeHostBridge()
+	cfg, _ := json.Marshal(StartConfig{
+		DataDir:    t.TempDir(),
+		CacheDir:   t.TempDir(),
+		AppVersion: "0.4.0",
+		Platform:   "android",
+		Locale:     "en-US",
+	})
+	rt, err := StartWithOptions(cfg, host, StartOptions{CoalesceWindow: 5 * time.Millisecond})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = rt.Stop() }()
+
+	openURL := func(id, rawURL string) (ActionResponse, map[string]any, error) {
+		payload, _ := json.Marshal(map[string]string{"url": rawURL})
+		req, _ := json.Marshal(ActionRequest{
+			ID:      id,
+			Type:    "lifecycle.openUrl",
+			Payload: payload,
+		})
+		respBytes, dErr := rt.Dispatch(req)
+		var env struct {
+			ActionResponse
+			Data map[string]any `json:"data"`
+		}
+		if uErr := json.Unmarshal(respBytes, &env); uErr != nil {
+			t.Fatalf("unmarshal openUrl response (%s): %v", string(respBytes), uErr)
+		}
+		return env.ActionResponse, env.Data, dErr
+	}
+
+	consumePendingPair := func(id string) string {
+		consumeResp, cErr := rt.Dispatch([]byte(`{"id":"` + id + `","type":"lifecycle.consumePendingPairUri"}`))
+		if cErr != nil {
+			t.Fatalf("lifecycle.consumePendingPairUri(%s) failed: %v", id, cErr)
+		}
+		var consumeEnv struct {
+			ActionResponse
+			Data struct {
+				URI string `json:"uri"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal(consumeResp, &consumeEnv); err != nil {
+			t.Fatalf("unmarshal consumePendingPairUri(%s): %v", id, err)
+		}
+		if !consumeEnv.OK {
+			t.Fatalf("consumePendingPairUri(%s) not OK: %+v", id, consumeEnv)
+		}
+		return consumeEnv.Data.URI
+	}
+
+	// 1. Valid 2,121-byte 4-relay URI (d=2,104 bytes) dispatches cleanly and queues pending pair URI.
+	env, data, dErr := openURL("pair_4relays", fourRelayURI)
+	if dErr != nil || !env.OK || env.Code != "" {
+		t.Fatalf("lifecycle.openUrl(4-relay 2121B) failed: env=%+v err=%v", env, dErr)
+	}
+	if data["kind"] != "pair" || data["raw_uri"] != fourRelayURI {
+		t.Fatalf("lifecycle.openUrl(4-relay 2121B) unexpected data: %+v", data)
+	}
+	if got := consumePendingPair("consume_pair_1"); got != fourRelayURI {
+		t.Fatalf("consumePendingPairUri(1) = %q, want pending 4-relay URI", got)
+	}
+
+	// 2. Exact 4,096-byte whitespace-padded 4-relay URI is accepted and staged cleanly.
+	env, data, dErr = openURL("pair_padded_4096", padded4096FourRelayURI)
+	if dErr != nil || !env.OK || env.Code != "" {
+		t.Fatalf("lifecycle.openUrl(padded 4096B) failed: env=%+v err=%v", env, dErr)
+	}
+	if data["kind"] != "pair" || data["raw_uri"] != fourRelayURI {
+		t.Fatalf("lifecycle.openUrl(padded 4096B) unexpected data: %+v", data)
+	}
+	if got := consumePendingPair("consume_pair_2"); got != fourRelayURI {
+		t.Fatalf("consumePendingPairUri(2) = %q, want pending 4-relay URI", got)
+	}
+
+	// 3. Pre-trim oversized (>4096B), pre-trim CRLF, and non-d >2048B query values fail closed with INVALID_DEEP_LINK.
+	for _, tc := range []struct {
+		id  string
+		url string
+	}{
+		{id: "pair_over_4096", url: "lingerx://pair?d=" + strings.Repeat("a", 4080)},
+		{id: "pair_padded_4097_four_relay", url: padded4097FourRelayURI},
+		{id: "pair_corpus_row_144_padded_over_4096", url: corpusRow144},
+		{id: "pair_corpus_row_150_pretrim_crlf", url: corpusRow150},
+		{id: "pair_corpus_row_240_pretrim_crlf", url: corpusRow240},
+		{id: "pair_other_over_2048", url: "lingerx://pair?code=123456&name=" + strings.Repeat("a", 2049)},
+		{id: "talk_over_2048", url: "lingerx://talk?utterance=" + strings.Repeat("a", 2049)},
+	} {
+		badEnv, _, badErr := openURL(tc.id, tc.url)
+		if badErr == nil || badEnv.OK || badEnv.Code != "INVALID_DEEP_LINK" {
+			t.Fatalf("lifecycle.openUrl(%s) expected INVALID_DEEP_LINK, got env=%+v err=%v", tc.id, badEnv, badErr)
+		}
+	}
+	if leaked := consumePendingPair("consume_pair_after_rejects"); leaked != "" {
+		t.Fatalf("rejected lifecycle.openUrl leaked pending pair URI: %q", leaked)
+	}
+}
+
+func TestQRDecodeGrayAndImageRejectCRLFCorpusRowsAndAcceptValidControl(t *testing.T) {
+	t.Parallel()
+
+	rawCorpus, err := os.ReadFile(filepath.Join("..", "testdata", "pair_uri_parity_corpus.json"))
+	if err != nil {
+		t.Fatalf("read parity corpus: %v", err)
+	}
+	var corpus struct {
+		Cases []struct {
+			ID  string `json:"id"`
+			URI string `json:"uri"`
+		} `json:"cases"`
+	}
+	if err := json.Unmarshal(rawCorpus, &corpus); err != nil {
+		t.Fatalf("unmarshal parity corpus: %v", err)
+	}
+	corpusByID := make(map[string]string, len(corpus.Cases))
+	for _, c := range corpus.Cases {
+		corpusByID[c.ID] = c.URI
+	}
+
+	corpusRow150 := corpusByID["relay_reject_pretrim_crlf_suffix"]
+	if corpusRow150 == "" || !strings.HasSuffix(corpusRow150, "\r\n") {
+		t.Fatalf("unexpected corpus row 150 URI: %q", corpusRow150)
+	}
+	corpusRow156 := corpusByID["relay_reject_pretrim_bidi_prefix"]
+	if corpusRow156 == "" || !strings.HasPrefix(corpusRow156, "\u202e") {
+		t.Fatalf("unexpected corpus row 156 URI: %q", corpusRow156)
+	}
+	corpusRow240 := corpusByID["companion_reject_pretrim_crlf_suffix"]
+	if corpusRow240 == "" || !strings.HasSuffix(corpusRow240, "\r\n") {
+		t.Fatalf("unexpected corpus row 240 URI: %q", corpusRow240)
+	}
+	validRelayControl := strings.TrimSuffix(corpusRow150, "\r\n")
+	validCompanionControl := strings.TrimSuffix(corpusRow240, "\r\n")
+
+	host := newFakeHostBridge()
+	cfg, _ := json.Marshal(StartConfig{
+		DataDir:    t.TempDir(),
+		CacheDir:   t.TempDir(),
+		AppVersion: "0.4.0",
+		Platform:   "android",
+		Locale:     "en-US",
+	})
+	rt, err := StartWithOptions(cfg, host, StartOptions{CoalesceWindow: 5 * time.Millisecond})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = rt.Stop() }()
+
+	decodeBoth := func(t *testing.T, id, text string) (QRDecodeResultDTO, QRDecodeResultDTO) {
+		t.Helper()
+		img, err := qrscan.EncodeQRImage(text, 400)
+		if err != nil {
+			t.Fatalf("EncodeQRImage(%s): %v", id, err)
+		}
+
+		// 1. qr.decodeGray (Y-plane luma).
+		w, h, lumaB64 := encodeGrayLumaForTest(img)
+		grayPayload, _ := json.Marshal(map[string]any{
+			"width":       w,
+			"height":      h,
+			"luma_base64": lumaB64,
+		})
+		grayReq, _ := json.Marshal(ActionRequest{ID: id + "_gray", Type: "qr.decodeGray", Payload: grayPayload})
+		grayRespRaw, grayErr := rt.Dispatch(grayReq)
+		if grayErr != nil {
+			t.Fatalf("qr.decodeGray(%s) dispatch error: %v (%s)", id, grayErr, string(grayRespRaw))
+		}
+		var grayEnv struct {
+			ActionResponse
+			Data QRDecodeResultDTO `json:"data"`
+		}
+		if err := json.Unmarshal(grayRespRaw, &grayEnv); err != nil {
+			t.Fatalf("unmarshal qr.decodeGray(%s): %v", id, err)
+		}
+		if !grayEnv.OK {
+			t.Fatalf("qr.decodeGray(%s) not OK: %+v", id, grayEnv.ActionResponse)
+		}
+
+		// 2. qr.decodeImage (PNG bytes).
+		var pngBuf bytes.Buffer
+		if err := png.Encode(&pngBuf, img); err != nil {
+			t.Fatalf("png.Encode(%s): %v", id, err)
+		}
+		imgPayload, _ := json.Marshal(map[string]string{
+			"image_base64": base64.StdEncoding.EncodeToString(pngBuf.Bytes()),
+		})
+		imgReq, _ := json.Marshal(ActionRequest{ID: id + "_img", Type: "qr.decodeImage", Payload: imgPayload})
+		imgRespRaw, imgErr := rt.Dispatch(imgReq)
+		if imgErr != nil {
+			t.Fatalf("qr.decodeImage(%s) dispatch error: %v (%s)", id, imgErr, string(imgRespRaw))
+		}
+		var imgEnv struct {
+			ActionResponse
+			Data QRDecodeResultDTO `json:"data"`
+		}
+		if err := json.Unmarshal(imgRespRaw, &imgEnv); err != nil {
+			t.Fatalf("unmarshal qr.decodeImage(%s): %v", id, err)
+		}
+		if !imgEnv.OK {
+			t.Fatalf("qr.decodeImage(%s) not OK: %+v", id, imgEnv.ActionResponse)
+		}
+		return grayEnv.Data, imgEnv.Data
+	}
+
+	// Corpus rows 150 (relay CRLF), 240 (companion CRLF), and 156 (BiDi prefix) must be rejected by both QR actions.
+	for _, tc := range []struct {
+		id  string
+		uri string
+	}{
+		{id: "corpus_row_150_relay_crlf", uri: corpusRow150},
+		{id: "corpus_row_240_companion_crlf", uri: corpusRow240},
+		{id: "corpus_row_156_relay_bidi", uri: corpusRow156},
+	} {
+		grayRes, imgRes := decodeBoth(t, tc.id, tc.uri)
+		for label, got := range map[string]QRDecodeResultDTO{"qr.decodeGray": grayRes, "qr.decodeImage": imgRes} {
+			if !got.Found || got.IsPairingURI || got.Text != "" || got.Error == "" {
+				t.Fatalf("%s(%s) expected rejected non-pairing result without raw echo, got %+v", label, tc.id, got)
+			}
+		}
+	}
+
+	// Exact valid relay and companion controls (without trailing CRLF) must succeed via both QR actions.
+	for _, tc := range []struct {
+		id       string
+		uri      string
+		wantMode string
+	}{
+		{id: "valid_relay_control", uri: validRelayControl, wantMode: "relay"},
+		{id: "valid_companion_control", uri: validCompanionControl, wantMode: "companion"},
+	} {
+		grayRes, imgRes := decodeBoth(t, tc.id, tc.uri)
+		for label, got := range map[string]QRDecodeResultDTO{"qr.decodeGray": grayRes, "qr.decodeImage": imgRes} {
+			if !got.Found || !got.IsPairingURI || got.Mode != tc.wantMode || got.Kind != "pair" || got.Text != tc.uri || got.Error != "" {
+				t.Fatalf("%s(%s) expected valid %s pairing URI, got %+v", label, tc.id, tc.wantMode, got)
+			}
+		}
 	}
 }

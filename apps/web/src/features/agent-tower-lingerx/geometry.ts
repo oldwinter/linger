@@ -2,6 +2,13 @@ import * as T from "three";
 import { RoundedBoxGeometry } from "three/examples/jsm/geometries/RoundedBoxGeometry.js";
 import { mergeGeometries } from "three/examples/jsm/utils/BufferGeometryUtils.js";
 
+const sharedTextures = new WeakSet<T.Texture>();
+
+export function markSharedTexture<Tex extends T.Texture>(tex: Tex): Tex {
+  sharedTextures.add(tex);
+  return tex;
+}
+
 export function disposeTree(root: T.Object3D, shared = false) {
   const resources = new Set<{ dispose: () => void }>();
   root.traverse((node) => {
@@ -24,7 +31,8 @@ export function disposeTree(root: T.Object3D, shared = false) {
       : [node.material]) {
       resources.add(mat);
       for (const texture of Object.values(mat))
-        if (texture instanceof T.Texture) resources.add(texture);
+        if (texture instanceof T.Texture && !sharedTextures.has(texture))
+          resources.add(texture);
     }
   });
   for (const resource of resources) resource.dispose();
@@ -76,75 +84,110 @@ export function randomSeries(seed: number) {
     return seed / 4294967296;
   };
 }
+const MAX_SURFACE_CACHE = 32;
+const surfaceCanvasCache = new Map<string, HTMLCanvasElement>();
+
+export function clearSurfaceCache() {
+  surfaceCanvasCache.clear();
+}
+
+function paintSurfaceCanvas(
+  kind: "oak" | "brick" | "rug" | "windows" | "art" | "plaster",
+  base: string,
+  night: boolean,
+): HTMLCanvasElement {
+  const canvas = document.createElement("canvas");
+  canvas.width = 512;
+  canvas.height = 512;
+  const c = canvas.getContext("2d");
+  if (!c) throw Error("Canvas unavailable");
+  const random = randomSeries(103);
+  c.fillStyle = base;
+  c.fillRect(0, 0, 512, 512);
+  if (kind === "windows") {
+    for (let y = 4; y < 512; y += 32)
+      for (let x = 6; x < 512; x += 32) {
+        c.fillStyle =
+          random() < (night ? 0.38 : 0.09)
+            ? random() > 0.4
+              ? "#ffcf87"
+              : "#fff0cf"
+            : night
+              ? "#344364"
+              : "#94b5cf";
+        c.fillRect(x, y, 20, 20);
+      }
+  } else if (kind === "art") {
+    c.fillStyle = "#f9dfaa";
+    c.beginPath();
+    c.arc(327, 157, 93, 0, Math.PI * 2);
+    c.fill();
+    for (let i = 0; i < 4; i++) {
+      c.fillStyle = ["#df925c", "#a5504f", "#356571", "#163950"][i]!;
+      c.beginPath();
+      c.moveTo(0, 512);
+      for (let x = 0; x <= 512; x += 8)
+        c.lineTo(x, 253 + 68 * i + Math.sin(x / 90 + i * 2) * 56);
+      c.lineTo(512, 512);
+      c.fill();
+    }
+  } else if (kind === "rug") {
+    for (let r = 0; r < 10; r++) {
+      c.strokeStyle = r % 2 ? "#facd90" : "#f8efe3";
+      c.lineWidth = 5;
+      c.strokeRect(8 + r * 7, 8 + r * 7, 496 - 14 * r, 496 - 14 * r);
+    }
+    c.translate(256, 256);
+    c.rotate(0.785);
+    c.fillStyle = "#ffd898";
+    c.fillRect(-92, -92, 184, 184);
+    c.fillStyle = base;
+    c.fillRect(-70, -70, 140, 140);
+  } else {
+    const brick = kind === "brick";
+    if (kind !== "plaster")
+      for (let y = 0; y < 512; y += 32)
+        for (let x = -(y % 64 ? 52 : 0); x < 512; x += brick ? 104 : 208) {
+          c.fillStyle = random() > 0.5 ? "#371e1820" : "#ffffea27";
+          c.fillRect(x, y, brick ? 102 : 206, 30);
+          c.fillStyle = brick ? "#fae4c572" : "#4a302435";
+          c.fillRect(x, y, brick ? 104 : 208, 2);
+        }
+    for (let i = 0; i < 12500; i++) {
+      c.fillStyle = random() > 0.5 ? "#ffffff12" : "#100b1916";
+      c.fillRect(
+        random() * 512,
+        random() * 512,
+        kind === "oak" ? random() * 46 : 2,
+        1,
+      );
+    }
+  }
+  return canvas;
+}
+
 export function surface(
   kind: "oak" | "brick" | "rug" | "windows" | "art" | "plaster",
   base: string,
   night = false,
 ) {
-  return texture(512, 512, (c) => {
-    const random = randomSeries(103);
-    c.fillStyle = base;
-    c.fillRect(0, 0, 512, 512);
-    if (kind === "windows") {
-      for (let y = 4; y < 512; y += 32)
-        for (let x = 6; x < 512; x += 32) {
-          c.fillStyle =
-            random() < (night ? 0.38 : 0.09)
-              ? random() > 0.4
-                ? "#ffcf87"
-                : "#fff0cf"
-              : night
-                ? "#344364"
-                : "#94b5cf";
-          c.fillRect(x, y, 20, 20);
-        }
-    } else if (kind === "art") {
-      c.fillStyle = "#f9dfaa";
-      c.beginPath();
-      c.arc(327, 157, 93, 0, Math.PI * 2);
-      c.fill();
-      for (let i = 0; i < 4; i++) {
-        c.fillStyle = ["#df925c", "#a5504f", "#356571", "#163950"][i]!;
-        c.beginPath();
-        c.moveTo(0, 512);
-        for (let x = 0; x <= 512; x += 8)
-          c.lineTo(x, 253 + 68 * i + Math.sin(x / 90 + i * 2) * 56);
-        c.lineTo(512, 512);
-        c.fill();
-      }
-    } else if (kind === "rug") {
-      for (let r = 0; r < 10; r++) {
-        c.strokeStyle = r % 2 ? "#facd90" : "#f8efe3";
-        c.lineWidth = 5;
-        c.strokeRect(8 + r * 7, 8 + r * 7, 496 - 14 * r, 496 - 14 * r);
-      }
-      c.translate(256, 256);
-      c.rotate(0.785);
-      c.fillStyle = "#ffd898";
-      c.fillRect(-92, -92, 184, 184);
-      c.fillStyle = base;
-      c.fillRect(-70, -70, 140, 140);
-    } else {
-      const brick = kind === "brick";
-      if (kind !== "plaster")
-        for (let y = 0; y < 512; y += 32)
-          for (let x = -(y % 64 ? 52 : 0); x < 512; x += brick ? 104 : 208) {
-            c.fillStyle = random() > 0.5 ? "#371e1820" : "#ffffea27";
-            c.fillRect(x, y, brick ? 102 : 206, 30);
-            c.fillStyle = brick ? "#fae4c572" : "#4a302435";
-            c.fillRect(x, y, brick ? 104 : 208, 2);
-          }
-      for (let i = 0; i < 12500; i++) {
-        c.fillStyle = random() > 0.5 ? "#ffffff12" : "#100b1916";
-        c.fillRect(
-          random() * 512,
-          random() * 512,
-          kind === "oak" ? random() * 46 : 2,
-          1,
-        );
-      }
+  const key = `${kind}:${base}:${night ? 1 : 0}`;
+  let canvas = surfaceCanvasCache.get(key);
+  if (canvas) {
+    surfaceCanvasCache.delete(key);
+    surfaceCanvasCache.set(key, canvas);
+  } else {
+    canvas = paintSurfaceCanvas(kind, base, night);
+    if (surfaceCanvasCache.size >= MAX_SURFACE_CACHE) {
+      const oldest = surfaceCanvasCache.keys().next().value;
+      if (oldest !== undefined) surfaceCanvasCache.delete(oldest);
     }
-  });
+    surfaceCanvasCache.set(key, canvas);
+  }
+  const map = new T.CanvasTexture(canvas);
+  map.colorSpace = T.SRGBColorSpace;
+  map.anisotropy = 2;
+  return map;
 }
 
 export type Finish = "matte" | "brass" | "light" | "glass" | "dark";

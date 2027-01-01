@@ -149,6 +149,7 @@ type Server struct {
 	storageManagerHandler  http.Handler
 	unifiedGatewayHandler  http.Handler
 	localModelsHandler     http.Handler
+	mcpBaselineHandler     http.Handler
 	server                 *http.Server
 	listener               net.Listener
 }
@@ -202,6 +203,12 @@ func (s *Server) SetLocalModelsHandler(handler http.Handler) {
 	s.localModelsHandler = handler
 }
 
+// SetMCPBaselineHandler mounts the owner-only MCP tools/list baseline review,
+// approval, and rejection handler under /v1/mcp-baselines on the control server.
+func (s *Server) SetMCPBaselineHandler(handler http.Handler) {
+	s.mcpBaselineHandler = handler
+}
+
 func New(stateDirectory string, controller Controller) (*Server, error) {
 	if controller == nil {
 		return nil, errors.New("control server requires a controller")
@@ -244,6 +251,10 @@ func (s *Server) handle(writer http.ResponseWriter, request *http.Request) {
 	}
 	if s.localModelsHandler != nil && strings.HasPrefix(request.URL.Path, "/v1/local-models/") {
 		s.localModelsHandler.ServeHTTP(writer, request)
+		return
+	}
+	if s.mcpBaselineHandler != nil && (request.URL.Path == "/v1/mcp-baselines" || strings.HasPrefix(request.URL.Path, "/v1/mcp-baselines/")) {
+		s.mcpBaselineHandler.ServeHTTP(writer, request)
 		return
 	}
 	if request.ContentLength > 8192 {
@@ -631,6 +642,23 @@ func (s *Server) handle(writer http.ResponseWriter, request *http.Request) {
 			return
 		}
 		data, err := healthController.RecheckRuntimeHealth(ctx)
+		writeResult(writer, data, err)
+	case "/desktop/foreground-lease":
+		s.handleForegroundLease(ctx, writer, request)
+	case "/desktop/stop-all":
+		if request.Method != http.MethodPost {
+			writeMethod(writer)
+			return
+		}
+		if !requireEmptyBody(writer, request) {
+			return
+		}
+		leaseCtrl, supported := s.controller.(DesktopForegroundLeaseController)
+		if !supported {
+			writeError(writer, http.StatusNotImplemented, "not_implemented", "Desktop stop-all is not supported")
+			return
+		}
+		data, err := leaseCtrl.StopAllDesktopComputerUse(ctx)
 		writeResult(writer, data, err)
 	case "/shutdown":
 		if request.Method != http.MethodPost {

@@ -290,47 +290,180 @@ LEFT JOIN local_computers lc
 WHERE run.run_id = sqlc.arg(run_id)::text;
 
 -- name: ListDueScheduledRestartRecoveries :many
-SELECT rec.source_run_id,
-       rec.root_run_id,
-       rec.context_key,
-       rec.tenant_id,
-       rec.status_room_id,
-       rec.interrupted_cause,
-       rec.last_activity_at,
-       rec.attempt_number,
-       rec.recovery_state,
-       rec.next_eligible_at,
-       ctx.context_kind AS exec_context_kind,
-       COALESCE(reg.computer_id, '')::text AS computer_id,
-       COALESCE(reg.local_runtime_type, '')::text AS local_runtime_type,
-       COALESCE(reg.runtime_model, '')::text AS runtime_model,
-       COALESCE(CASE WHEN lc.removed_at IS NULL THEN lc.status ELSE 'removed' END, '')::text AS computer_status,
-       agent_local_run_serves_chat(rec.source_run_id)::boolean AS serves_chat,
-       COALESCE(agent_local_run_effective_visibility_kind(run.run_id, run.visibility_kind), '')::text AS effective_visibility_kind
-FROM agent_run_restart_recoveries rec
-JOIN agent_local_runs run ON run.run_id = rec.source_run_id
-JOIN agent_execution_contexts ctx ON ctx.context_key = rec.context_key
-LEFT JOIN agent_registrations reg
-  ON reg.agent_management_id = ctx.agent_management_id
- AND reg.tenant_id = ctx.tenant_id
-LEFT JOIN local_computers lc
-  ON lc.computer_id = reg.computer_id
-WHERE rec.recovery_state = 'scheduled'
-  AND (rec.next_eligible_at IS NULL OR rec.next_eligible_at <= sqlc.arg(now)::timestamptz)
-  AND (sqlc.arg(computer_id)::text = '' OR COALESCE(reg.computer_id, '') = sqlc.arg(computer_id)::text)
-ORDER BY
-  CASE
-    WHEN ctx.context_kind = 'meta' AND (
-      agent_local_run_serves_chat(rec.source_run_id)
-      OR COALESCE(agent_local_run_effective_visibility_kind(run.run_id, run.visibility_kind), '') IN ('foreground', 'starting')
-    ) THEN 1
-    WHEN ctx.context_kind = 'document' THEN 2
-    WHEN ctx.context_kind = 'meta' THEN 3
-    ELSE 4
-  END ASC,
-  rec.last_activity_at DESC,
-  rec.source_run_id ASC
-LIMIT sqlc.arg(batch_limit)::integer;
+-- Drive due rows from idx_restart_recoveries_due, branch optional computer_id
+-- filtering for stable generic cardinality, compute chat-serving priority once
+-- only for background meta Runs, and defer effective visibility to the top page.
+WITH due_recoveries AS MATERIALIZED (
+    SELECT rec.source_run_id, rec.root_run_id, rec.context_key, rec.tenant_id,
+           rec.status_room_id, rec.interrupted_cause, rec.last_activity_at,
+           rec.attempt_number, rec.recovery_state, rec.next_eligible_at
+    FROM agent_run_restart_recoveries rec
+    WHERE rec.recovery_state = 'scheduled'
+      AND rec.next_eligible_at IS NULL
+    UNION ALL
+    SELECT rec.source_run_id, rec.root_run_id, rec.context_key, rec.tenant_id,
+           rec.status_room_id, rec.interrupted_cause, rec.last_activity_at,
+           rec.attempt_number, rec.recovery_state, rec.next_eligible_at
+    FROM agent_run_restart_recoveries rec
+    WHERE rec.recovery_state = 'scheduled'
+      AND rec.next_eligible_at <= sqlc.arg(now)::timestamptz
+),
+candidates AS MATERIALIZED (
+    SELECT rec.source_run_id, rec.root_run_id, rec.context_key, rec.tenant_id,
+           rec.status_room_id, rec.interrupted_cause, rec.last_activity_at,
+           rec.attempt_number, rec.recovery_state, rec.next_eligible_at,
+           ctx.context_kind AS exec_context_kind,
+           run.context_key AS run_context_key,
+           run.visibility_kind,
+           COALESCE(reg.computer_id, '')::text AS computer_id,
+           COALESCE(reg.local_runtime_type, '')::text AS local_runtime_type,
+           COALESCE(reg.runtime_model, '')::text AS runtime_model,
+           COALESCE(CASE WHEN lc.removed_at IS NULL THEN lc.status ELSE 'removed' END, '')::text AS computer_status,
+           (ctx.context_kind = 'meta' AND COALESCE(run.visibility_kind, '') NOT IN ('foreground', 'starting')) AS needs_sort_serves_chat
+    FROM due_recoveries rec
+    JOIN agent_local_runs run ON run.run_id = rec.source_run_id
+    JOIN agent_execution_contexts ctx ON ctx.context_key = rec.context_key
+    LEFT JOIN agent_registrations reg
+      ON reg.agent_management_id = ctx.agent_management_id
+     AND reg.tenant_id = ctx.tenant_id
+    LEFT JOIN local_computers lc
+      ON lc.computer_id = reg.computer_id
+    WHERE sqlc.arg(computer_id)::text = ''
+    UNION ALL
+    SELECT rec.source_run_id, rec.root_run_id, rec.context_key, rec.tenant_id,
+           rec.status_room_id, rec.interrupted_cause, rec.last_activity_at,
+           rec.attempt_number, rec.recovery_state, rec.next_eligible_at,
+           ctx.context_kind AS exec_context_kind,
+           run.context_key AS run_context_key,
+           run.visibility_kind,
+           COALESCE(reg.computer_id, '')::text AS computer_id,
+           COALESCE(reg.local_runtime_type, '')::text AS local_runtime_type,
+           COALESCE(reg.runtime_model, '')::text AS runtime_model,
+           COALESCE(CASE WHEN lc.removed_at IS NULL THEN lc.status ELSE 'removed' END, '')::text AS computer_status,
+           (ctx.context_kind = 'meta' AND COALESCE(run.visibility_kind, '') NOT IN ('foreground', 'starting')) AS needs_sort_serves_chat
+    FROM due_recoveries rec
+    JOIN agent_local_runs run ON run.run_id = rec.source_run_id
+    JOIN agent_execution_contexts ctx ON ctx.context_key = rec.context_key
+    JOIN agent_registrations reg
+      ON reg.agent_management_id = ctx.agent_management_id
+     AND reg.tenant_id = ctx.tenant_id
+     AND reg.computer_id = sqlc.arg(computer_id)::text
+    LEFT JOIN local_computers lc
+      ON lc.computer_id = reg.computer_id
+    WHERE sqlc.arg(computer_id)::text <> ''
+),
+bg_chat_runs AS MATERIALIZED (
+    SELECT DISTINCT c.source_run_id
+    FROM candidates c
+    JOIN agent_local_run_inputs relation
+      ON relation.run_id = c.source_run_id
+    JOIN agent_runtime_inputs input
+      ON input.context_key = relation.context_key
+     AND input.input_id = relation.input_id
+    WHERE c.needs_sort_serves_chat
+      AND (
+          relation.context_key = c.context_key
+          OR EXISTS (
+              SELECT 1
+              FROM agent_execution_contexts rel_ctx
+              WHERE rel_ctx.context_key = relation.context_key
+                AND rel_ctx.context_kind = 'meta'
+          )
+      )
+      AND EXISTS (
+          SELECT 1
+          FROM jsonb_array_elements(
+              CASE WHEN jsonb_typeof(input.payload->'acceptedNotification'->'messages') = 'array'
+                   THEN input.payload->'acceptedNotification'->'messages'
+                   ELSE '[]'::jsonb
+              END
+          ) AS msg(value)
+          WHERE (msg.value->>'messageKind' = 'agent_runtime' AND msg.value->>'humanWaiting' = 'true')
+             OR (msg.value->>'messageKind' = 'conversation' AND msg.value->>'authorType' = 'user' AND msg.value->>'mentioned' = 'true')
+      )
+),
+ranked AS (
+    SELECT c.source_run_id, c.root_run_id, c.context_key, c.tenant_id,
+           c.status_room_id, c.interrupted_cause, c.last_activity_at,
+           c.attempt_number, c.recovery_state, c.next_eligible_at,
+           c.exec_context_kind, c.run_context_key, c.visibility_kind,
+           c.computer_id, c.local_runtime_type, c.runtime_model,
+           c.computer_status, c.needs_sort_serves_chat,
+           (bg.source_run_id IS NOT NULL) AS bg_serves_chat,
+           CASE
+               WHEN c.exec_context_kind = 'meta' AND (
+                   c.visibility_kind IN ('foreground', 'starting')
+                   OR bg.source_run_id IS NOT NULL
+               ) THEN 1
+               WHEN c.exec_context_kind = 'document' THEN 2
+               WHEN c.exec_context_kind = 'meta' THEN 3
+               ELSE 4
+           END AS priority_rank
+    FROM candidates c
+    LEFT JOIN bg_chat_runs bg ON bg.source_run_id = c.source_run_id
+    ORDER BY priority_rank ASC, c.last_activity_at DESC, c.source_run_id ASC
+    LIMIT sqlc.arg(batch_limit)::integer
+)
+SELECT top.source_run_id,
+       top.root_run_id,
+       top.context_key,
+       top.tenant_id,
+       top.status_room_id,
+       top.interrupted_cause,
+       top.last_activity_at,
+       top.attempt_number,
+       top.recovery_state,
+       top.next_eligible_at,
+       top.exec_context_kind,
+       top.computer_id,
+       top.local_runtime_type,
+       top.runtime_model,
+       top.computer_status,
+       CASE
+           WHEN top.needs_sort_serves_chat THEN top.bg_serves_chat
+           WHEN top.run_context_key = top.context_key AND top.exec_context_kind <> 'meta' THEN false
+           ELSE EXISTS (
+               SELECT 1
+               FROM agent_local_run_inputs relation
+               JOIN agent_runtime_inputs input
+                 ON input.context_key = relation.context_key
+                AND input.input_id = relation.input_id
+               WHERE relation.run_id = top.source_run_id
+                 AND (
+                     (relation.context_key = top.context_key AND top.exec_context_kind = 'meta')
+                     OR EXISTS (
+                         SELECT 1
+                         FROM agent_execution_contexts rel_ctx
+                         WHERE rel_ctx.context_key = relation.context_key
+                           AND rel_ctx.context_kind = 'meta'
+                     )
+                 )
+                 AND EXISTS (
+                     SELECT 1
+                     FROM jsonb_array_elements(
+                         CASE WHEN jsonb_typeof(input.payload->'acceptedNotification'->'messages') = 'array'
+                              THEN input.payload->'acceptedNotification'->'messages'
+                              ELSE '[]'::jsonb
+                         END
+                     ) AS msg(value)
+                     WHERE (msg.value->>'messageKind' = 'agent_runtime' AND msg.value->>'humanWaiting' = 'true')
+                        OR (msg.value->>'messageKind' = 'conversation' AND msg.value->>'authorType' = 'user' AND msg.value->>'mentioned' = 'true')
+                 )
+           )
+       END::boolean AS serves_chat,
+       CASE
+           WHEN top.visibility_kind = 'starting'
+            AND EXISTS (
+                SELECT 1
+                FROM agent_runtime_status_events event
+                WHERE event.local_run_id = top.source_run_id
+                  AND event.event_type = 'presentation.output_created'
+            )
+           THEN 'foreground'
+           ELSE COALESCE(top.visibility_kind, '')
+       END::text AS effective_visibility_kind
+FROM ranked top
+ORDER BY top.priority_rank ASC, top.last_activity_at DESC, top.source_run_id ASC;
 
 -- name: CountDueHighPriorityRestartRecoveriesForComputer :one
 SELECT count(*)::bigint

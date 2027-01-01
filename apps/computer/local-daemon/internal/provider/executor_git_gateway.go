@@ -10,7 +10,6 @@ import (
 	"strings"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process/sandbox"
-	localworkspace "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/workspace"
 )
 
 // GitGatewayBinding holds an ephemeral per-Operation capability-scoped loopback
@@ -316,22 +315,43 @@ func buildOperationSandboxPolicy(
 			if readOnlySweep {
 				readOnlyPaths = append(readOnlyPaths, runtimeHomePath)
 			} else if spec.Provider == "codex" {
-				for _, rel := range []string{"config.toml", "hooks.json", "rules", ".linger-config"} {
-					if candidate := filepath.Join(runtimeHomePath, rel); pathExists(candidate) {
-						readOnlyPaths = append(readOnlyPaths, candidate)
-					}
-				}
-			} else if spec.Provider == "claude" {
-				if settings := filepath.Join(runtimeHomePath, "settings.json"); pathExists(settings) {
-					readOnlyPaths = append(readOnlyPaths, settings)
-				}
+				// On darwin (Seatbelt) and windows (NTFS DACL), seal projected
+				// Codex config, hook, and rule assets. On linux (Landlock),
+				// skip per-file ReadOnlyPaths under writable CODEX_HOME so
+				// Landlock's ancestor expansion does not strip writeDir |
+				// readDir from runtimeHomePath (tracked alongside Claude in
+				// #2903).
+				readOnlyPaths = appendCodexManagedReadOnlyPaths(readOnlyPaths, runtime.GOOS, runtimeHomePath)
 			}
 		case "pi":
 			if readOnlySweep {
 				readOnlyPaths = appendUniqueSandboxPath(readOnlyPaths, runtimeHomePath)
 			}
 		case "gemini", "cursor", "opencode", "hermes", "dsh":
-			readOnlyPaths = append(readOnlyPaths, localworkspace.BYORManagedReadOnlyPaths(spec.Provider, runtimeHomePath)...)
+			if readOnlySweep {
+				readOnlyPaths = appendUniqueSandboxPath(readOnlyPaths, runtimeHomePath)
+			} else {
+				// On darwin (Seatbelt) and windows (NTFS DACL), seal projected
+				// BYOR lockdown configs inside runtimeHomePath. On linux
+				// (Landlock), skip per-file ReadOnlyPaths under writable
+				// runtimeHomePath so Landlock ancestor exclusion does not strip
+				// writeDir | readDir from isolated runtime home/config dirs.
+				readOnlyPaths = appendBYORManagedReadOnlyPaths(readOnlyPaths, runtime.GOOS, spec.Provider, runtimeHomePath)
+			}
+		}
+	}
+	if spec.Provider == "claude" {
+		// On darwin (Seatbelt) and windows (NTFS DACL, existing files; absent
+		// creation prevention tracked in #2903), seal Claude settings paths.
+		// On linux (Landlock), skip per-file ReadOnlyPaths under writable dirs
+		// so Landlock's ancestor expansion does not strip writeDir | readDir
+		// from runtimeHome/.claude/ (tracked in #2903).
+		if !readOnlySweep {
+			readOnlyPaths = appendClaudeSettingsReadOnlyPaths(readOnlyPaths, runtime.GOOS, runtimeHomePath, spec.Environment)
+		} else {
+			// runtimeHomePath is already read-only in sweep mode; still seal any
+			// explicit CLAUDE_CONFIG_DIR override configured in the environment.
+			readOnlyPaths = appendClaudeSettingsReadOnlyPaths(readOnlyPaths, runtime.GOOS, "", spec.Environment)
 		}
 	}
 	var writablePaths []string

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"os"
 	"path/filepath"
 	"strings"
 
@@ -142,16 +143,24 @@ func bindDesktopBridge(
 		_ = listener.Close()
 		return desktopBridgeTransport{}, fmt.Errorf("write windows desktop bridge auth token: %w", err)
 	}
+	tokenInfo, err := os.Lstat(tokenPath)
+	if err != nil {
+		_ = listener.Close()
+		_ = removeWindowsBridgeToken(tokenPath, nil, authToken)
+		return desktopBridgeTransport{}, fmt.Errorf("stat windows desktop bridge auth token: %w", err)
+	}
 	return desktopBridgeTransport{
 		listener:   listener,
 		socketPath: pipePath,
 		tokenPath:  tokenPath,
+		tokenInfo:  tokenInfo,
+		tokenValue: authToken,
 	}, nil
 }
 
-func cleanupDesktopBridgeTransport(_ string, tokenPath string) error {
-	if tokenPath == "" {
+func cleanupDesktopBridgeTransport(owned desktopBridgeOwnedFiles) error {
+	if owned.tokenPath == "" {
 		return nil
 	}
-	return removeWindowsBridgeToken(tokenPath)
+	return removeWindowsBridgeToken(owned.tokenPath, owned.tokenInfo, owned.tokenValue)
 }

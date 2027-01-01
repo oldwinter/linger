@@ -376,6 +376,11 @@ function TrustNetworkPageBody({ tenantId }: { tenantId: string }) {
   const hasRelayUrl = Boolean(relayUrl);
   const hasCompanionSync = Boolean(status.companion_configured);
   const canSyncRelay = !status.air_gapped && hasCompanionSync;
+  const relaySummaryText = hasRelayUrl
+    ? relayUrl
+    : canSyncRelay
+      ? t(r.relayAwaitingSync)
+      : t(m.relayLocalOnly);
   const syncDisabled = !canSyncRelay || mutations.syncRelay.isPending;
   const syncDisabledHint =
     !status.air_gapped && !hasCompanionSync
@@ -743,19 +748,32 @@ function TrustNetworkPageBody({ tenantId }: { tenantId: string }) {
       </header>
 
       {status.air_gapped ? (
-        <div data-trust-airgap-banner="true">
+        <div
+          className="[--app-card-info-text:var(--composer-send-queue-foreground)]"
+          data-trust-airgap-banner="true"
+        >
           <FormFeedback tone="info">{t(m.airGapBanner)}</FormFeedback>
         </div>
       ) : null}
 
       {feedback ? (
-        <FormFeedback tone={feedback.tone}>{feedback.text}</FormFeedback>
+        <div
+          className={cn(
+            feedback.tone === "info" &&
+              "[--app-card-info-text:var(--composer-send-queue-foreground)]",
+          )}
+        >
+          <FormFeedback tone={feedback.tone}>{feedback.text}</FormFeedback>
+        </div>
       ) : null}
 
       <section className="grid gap-3 rounded-2xl border border-border bg-card p-4 sm:grid-cols-2 lg:grid-cols-4">
         <div className="min-w-0 space-y-0.5">
           <p className="text-xs text-muted-foreground">{t(m.hostIdLabel)}</p>
-          <p className="min-w-0 font-mono text-xs text-foreground [overflow-wrap:anywhere]">
+          <p
+            className="min-w-0 font-mono text-xs text-foreground [overflow-wrap:anywhere]"
+            title={status.identity?.host_id || undefined}
+          >
             {status.identity?.host_id || "—"}
           </p>
           <p className="min-w-0 text-[11px] text-muted-foreground [overflow-wrap:anywhere]">
@@ -765,8 +783,15 @@ function TrustNetworkPageBody({ tenantId }: { tenantId: string }) {
         </div>
         <div className="min-w-0 space-y-0.5">
           <p className="text-xs text-muted-foreground">{t(m.relayLabel)}</p>
-          <p className="truncate font-mono text-xs text-foreground">
-            {relayUrl || t(m.relayLocalOnly)}
+          <p
+            className={cn(
+              "min-w-0 text-xs text-foreground [overflow-wrap:anywhere]",
+              hasRelayUrl && "font-mono",
+            )}
+            data-trust-relay-summary="true"
+            title={relaySummaryText}
+          >
+            {relaySummaryText}
           </p>
         </div>
         <div className="grid grid-cols-2 gap-2 sm:col-span-2">
@@ -876,7 +901,10 @@ function TrustNetworkPageBody({ tenantId }: { tenantId: string }) {
                 />
                 {latestInvite.invite_code ? (
                   <div className="flex w-full min-w-0 items-center justify-between gap-2 rounded-lg border border-border bg-card px-3 py-2">
-                    <code className="min-w-0 flex-1 truncate text-xs text-foreground">
+                    <code
+                      className="min-w-0 flex-1 truncate text-xs text-foreground"
+                      title={latestInvite.invite_code}
+                    >
                       {latestInvite.invite_code}
                     </code>
                     <Button
@@ -918,7 +946,10 @@ function TrustNetworkPageBody({ tenantId }: { tenantId: string }) {
                         key={inv.id}
                       >
                         <div className="min-w-0">
-                          <p className="truncate font-medium text-foreground">
+                          <p
+                            className="truncate font-medium text-foreground"
+                            title={inv.label || inv.id}
+                          >
                             {inv.label || inv.id}
                           </p>
                           <p className="flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
@@ -959,7 +990,7 @@ function TrustNetworkPageBody({ tenantId }: { tenantId: string }) {
             </div>
           </section>
 
-          <div className="space-y-5">
+          <div className="min-w-0 space-y-5">
             <section className="space-y-3 rounded-2xl border border-border bg-card p-4">
               <h2 className="flex items-center gap-2 text-sm font-semibold text-foreground">
                 <Icon icon={LockKeyIcon} size={15} />
@@ -1029,7 +1060,7 @@ function TrustNetworkPageBody({ tenantId }: { tenantId: string }) {
               </form>
             </section>
 
-            <section className="space-y-3 rounded-2xl border border-border bg-card p-4">
+            <section className="min-w-0 space-y-3 rounded-2xl border border-border bg-card p-4">
               <h2 className="flex items-center gap-2 text-sm font-semibold text-foreground">
                 <Icon icon={Shield01Icon} size={15} />
                 {t(m.peersHeading)}
@@ -1039,15 +1070,15 @@ function TrustNetworkPageBody({ tenantId }: { tenantId: string }) {
                   {t(m.emptyPeers)}
                 </p>
               ) : (
-                <ul className="space-y-2.5">
+                <ul className="min-w-0 space-y-2.5">
                   {peers.map((peer) => (
                     <li
-                      className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border/80 bg-muted/20 p-3"
+                      className="flex min-w-0 flex-wrap items-center justify-between gap-2 rounded-xl border border-border/80 bg-muted/20 p-3"
                       key={peer.id}
                     >
-                      <div className="min-w-0 space-y-0.5">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <span className="text-sm font-medium text-foreground">
+                      <div className="min-w-0 max-w-full space-y-0.5">
+                        <div className="flex min-w-0 flex-wrap items-center gap-2">
+                          <span className="min-w-0 text-sm font-medium text-foreground [overflow-wrap:anywhere]">
                             {peer.display_name}
                           </span>
                           <StatusPill tone={peerStatusTone(peer.status)}>
@@ -1157,7 +1188,10 @@ function TrustNetworkPageBody({ tenantId }: { tenantId: string }) {
                           {ex.disclosure_summary}
                         </span>
                       </div>
-                      <p className="truncate font-mono text-[11px] text-muted-foreground">
+                      <p
+                        className="truncate font-mono text-[11px] text-muted-foreground"
+                        title={`${t(m.payloadHashLabel)}: ${ex.payload_sha256}`}
+                      >
                         {t(m.payloadHashLabel)}: {ex.payload_sha256}
                       </p>
                     </div>
@@ -1203,13 +1237,14 @@ function TrustNetworkPageBody({ tenantId }: { tenantId: string }) {
                 className="space-y-3"
                 onSubmit={(e) => void handleStageExchange(e)}
               >
-                <div className="grid gap-3 sm:grid-cols-2">
-                  <div className="space-y-1">
+                <div className="grid min-w-0 gap-3 sm:grid-cols-2">
+                  <div className="min-w-0 space-y-1">
                     <span className="text-xs font-medium text-foreground">
                       {t(m.selectPeerLabel)}
                     </span>
                     <Select
                       aria-label={t(m.selectPeerLabel)}
+                      className="w-full max-w-full"
                       onValueChange={setSelectedPeerId}
                       value={effectivePeerId}
                     >
@@ -1220,12 +1255,13 @@ function TrustNetworkPageBody({ tenantId }: { tenantId: string }) {
                       ))}
                     </Select>
                   </div>
-                  <div className="space-y-1">
+                  <div className="min-w-0 space-y-1">
                     <span className="text-xs font-medium text-foreground">
                       {t(m.protocolLabel)}
                     </span>
                     <Select
                       aria-label={t(m.protocolLabel)}
+                      className="w-full max-w-full"
                       onValueChange={(val) =>
                         setProtocol(val as ProtocolChoice)
                       }
@@ -1488,7 +1524,7 @@ function TrustNetworkPageBody({ tenantId }: { tenantId: string }) {
 
       {activeTab === "groups" ? (
         <div className="grid gap-5 lg:grid-cols-2">
-          <section className="space-y-4 rounded-2xl border border-border bg-card p-4">
+          <section className="min-w-0 space-y-4 rounded-2xl border border-border bg-card p-4">
             <div className="space-y-1">
               <h2 className="flex items-center gap-2 text-sm font-semibold text-foreground">
                 <Icon icon={UserGroupIcon} size={15} />
@@ -1546,16 +1582,17 @@ function TrustNetworkPageBody({ tenantId }: { tenantId: string }) {
                   <span className="text-xs font-medium text-foreground">
                     {t(m.groupMembersLabel)}
                   </span>
-                  <div className="flex flex-wrap gap-2">
+                  <div className="flex min-w-0 flex-wrap gap-2">
                     {activePeers.map((peer) => {
                       const checked = groupMemberIds.includes(peer.id);
                       return (
                         <label
-                          className="inline-flex items-center gap-1.5 rounded-lg border border-border px-2.5 py-1 text-xs"
+                          className="inline-flex min-w-0 max-w-full items-center gap-1.5 rounded-lg border border-border px-2.5 py-1 text-xs"
                           key={peer.id}
                         >
                           <input
                             checked={checked}
+                            className="shrink-0"
                             onChange={(e) =>
                               setGroupMemberIds((prev) =>
                                 e.target.checked
@@ -1565,7 +1602,9 @@ function TrustNetworkPageBody({ tenantId }: { tenantId: string }) {
                             }
                             type="checkbox"
                           />
-                          <span>{peer.display_name}</span>
+                          <span className="min-w-0 [overflow-wrap:anywhere]">
+                            {peer.display_name}
+                          </span>
                         </label>
                       );
                     })}

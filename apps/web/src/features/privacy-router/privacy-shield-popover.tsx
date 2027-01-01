@@ -1,6 +1,7 @@
 import {
   Cancel01Icon,
   Delete02Icon,
+  InformationCircleIcon,
   LockIcon,
   PlusSignIcon,
   ShieldAlertIcon,
@@ -26,7 +27,11 @@ import { cn } from "@/lib/cn";
 
 import {
   ENTITY_CATEGORIES,
+  isPlainObject,
   normalizeClassifierEngine,
+  normalizePrivacyClassifierStatus,
+  sanitizeGlossaryEntries,
+  sanitizePendingAirlockDecisions,
   type DecisionChoice,
   type EntityCategory,
   type GlossaryEntry,
@@ -36,7 +41,10 @@ import {
   type PrivacyPolicyState,
   type SessionAuditSummary,
 } from "./api";
-import { privacyRouterStrings as m } from "./privacy-router.messages";
+import {
+  privacyPausedBadgeStrings,
+  privacyRouterStrings as m,
+} from "./privacy-router.messages";
 
 import { categoryMessage } from "./category-message";
 
@@ -155,20 +163,26 @@ export function PrivacyAirlockControls({
 
   const policyMode: PrivacyPolicyMode =
     policy && isPrivacyPolicyMode(policy.mode) ? policy.mode : "standard";
-  const totalMasked = sessionAudit?.total_masked ?? 0;
-  const totalRehydrated = sessionAudit?.total_rehydrated ?? 0;
-  const sessionId = sessionAudit?.session_id ?? "";
-  const entityCounts = sessionAudit?.entity_counts ?? {};
-  const safePendingDecisions = Array.isArray(pendingDecisions)
-    ? pendingDecisions.filter((decision): decision is PendingAirlockDecision =>
-        Boolean(decision && typeof decision.decision_id === "string"),
-      )
-    : [];
-  const safeGlossary = Array.isArray(glossary)
-    ? glossary.filter((entry): entry is GlossaryEntry =>
-        Boolean(entry && typeof entry.term === "string"),
-      )
-    : [];
+  const safeClassifierStatus =
+    normalizePrivacyClassifierStatus(classifierStatus);
+  const totalMasked =
+    typeof sessionAudit?.total_masked === "number" &&
+    Number.isFinite(sessionAudit.total_masked)
+      ? sessionAudit.total_masked
+      : 0;
+  const totalRehydrated =
+    typeof sessionAudit?.total_rehydrated === "number" &&
+    Number.isFinite(sessionAudit.total_rehydrated)
+      ? sessionAudit.total_rehydrated
+      : 0;
+  const sessionId =
+    typeof sessionAudit?.session_id === "string" ? sessionAudit.session_id : "";
+  const entityCounts = isPlainObject(sessionAudit?.entity_counts)
+    ? (sessionAudit.entity_counts as Partial<Record<EntityCategory, number>>)
+    : {};
+  const safePendingDecisions =
+    sanitizePendingAirlockDecisions(pendingDecisions);
+  const safeGlossary = sanitizeGlossaryEntries(glossary);
 
   const orgLockedTerms = useMemo(
     () =>
@@ -186,9 +200,10 @@ export function PrivacyAirlockControls({
         !isPrivacyModeAllowedByOrgFloor(modeOption, enterpriseLock.minMode)),
     );
 
-  const activeCategories = ENTITY_CATEGORIES.filter(
-    (category) => (entityCounts[category] ?? 0) > 0,
-  );
+  const activeCategories = ENTITY_CATEGORIES.filter((category) => {
+    const count = entityCounts[category];
+    return typeof count === "number" && Number.isFinite(count) && count > 0;
+  });
 
   function handleSelectPolicyMode(value: string) {
     if (!isPrivacyPolicyMode(value)) return;
@@ -271,13 +286,25 @@ export function PrivacyAirlockControls({
 
   return (
     <div className={cn("flex flex-col", compact ? "gap-3.5" : "gap-5")}>
-      <div className="flex items-start gap-2 rounded-lg bg-muted/70 px-3 py-2 text-xs text-muted-foreground">
+      <div
+        className="flex items-start gap-2 rounded-lg bg-muted/70 px-3 py-2 text-xs text-muted-foreground"
+        data-privacy-volatile-notice={
+          policyMode === "off" ? "paused" : "active"
+        }
+      >
         <Icon
-          className="mt-0.5 shrink-0 text-app-success"
-          icon={LockIcon}
+          className={cn(
+            "mt-0.5 shrink-0",
+            policyMode === "off" ? "text-muted-foreground" : "text-app-success",
+          )}
+          icon={policyMode === "off" ? InformationCircleIcon : LockIcon}
           size={14}
         />
-        <span>{t(m.shieldVolatileNotice)}</span>
+        <span>
+          {policyMode === "off"
+            ? t(privacyPausedBadgeStrings.shieldVolatileNoticePaused)
+            : t(privacyPausedBadgeStrings.shieldVolatileNoticeActive)}
+        </span>
       </div>
 
       {decisionNotice ? (
@@ -331,8 +358,10 @@ export function PrivacyAirlockControls({
                   {decision.reason}
                 </p>
               ) : null}
-              {!decision.room_id?.trim() ||
-              decision.origin_verified !== true ? (
+              {!(
+                typeof decision.room_id === "string" &&
+                decision.room_id.trim().length > 0
+              ) || decision.origin_verified !== true ? (
                 <p
                   className="text-[11px] text-app-muted"
                   data-privacy-decision-unverified-origin="true"
@@ -535,17 +564,24 @@ export function PrivacyAirlockControls({
                 >
                   {t(m.localClassifierLabel)}
                 </p>
-                {classifierStatus ? (
+                {safeClassifierStatus ? (
                   <StatusPill
                     tone={
-                      classifierStatus.hot_llm_available ? "success" : "neutral"
+                      policyMode === "off"
+                        ? "neutral"
+                        : safeClassifierStatus.hot_llm_available
+                          ? "success"
+                          : "neutral"
                     }
                   >
-                    {classifierStatus.hot_llm_available
-                      ? t(m.hotLlmReadyBadge, {
-                          model: classifierStatus.hot_llm_model || "local",
-                        })
-                      : t(m.hotLlmColdBadge)}
+                    {policyMode === "off"
+                      ? t(privacyPausedBadgeStrings.hotLlmPausedBadge)
+                      : safeClassifierStatus.hot_llm_available
+                        ? t(m.hotLlmReadyBadge, {
+                            model:
+                              safeClassifierStatus.hot_llm_model || "local",
+                          })
+                        : t(m.hotLlmColdBadge)}
                   </StatusPill>
                 ) : null}
               </div>

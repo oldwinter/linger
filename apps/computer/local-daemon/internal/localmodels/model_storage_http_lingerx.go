@@ -54,10 +54,10 @@ type ModelStorageOptions struct {
 }
 
 type modelStorageHandler struct {
-	opts ModelStorageOptions
-
-	mu        sync.Mutex
-	relocator *DirRelocator
+	opts         ModelStorageOptions
+	referencesMu sync.Mutex
+	mu           sync.Mutex
+	relocator    *DirRelocator
 }
 
 // NewModelStorageHTTPHandler mounts the owner-only control-socket endpoints
@@ -78,6 +78,8 @@ func (h *modelStorageHandler) serveHTTP(w http.ResponseWriter, r *http.Request) 
 	timeoutCtx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
 	switch r.URL.Path {
+	case "/v1/local-models/storage/reuse":
+		h.serveReuse(w, r)
 	case "/v1/local-models/storage":
 		if r.Method != http.MethodGet {
 			writeModelStorageError(w, http.StatusMethodNotAllowed, "method_not_allowed", "Only GET is allowed for model storage.")
@@ -119,7 +121,17 @@ func (l *Library) ModelsDir() string {
 	if l == nil {
 		return ""
 	}
-	if snap := l.Snapshot(); snap != nil && snap.Host != nil {
+	return l.modelsDirForSnapshot(l.Snapshot())
+}
+
+// modelsDirForSnapshot derives the authoritative weights root for snap using
+// snap.Host.ModelsDir when reported, falling back to <base_dir>/models. Does
+// not acquire l.mu; safe to call both off-lock and inside l.mu-fenced sections.
+func (l *Library) modelsDirForSnapshot(snap *wire.LocalModelsSnapshot) string {
+	if l == nil {
+		return ""
+	}
+	if snap != nil && snap.Host != nil {
 		if dir := strings.TrimSpace(snap.Host.ModelsDir); dir != "" {
 			return filepath.Clean(dir)
 		}
@@ -572,13 +584,8 @@ func (l *Library) TrashDeleteModel(ctx context.Context, modelID string, permanen
 	if !ValidModelID(modelID) {
 		return result, ErrModelStorageNotFound
 	}
-	if busy, detail := l.BusyForStorageChange(); busy {
-		_ = detail
-		// A busy *other* model does not block deleting this idle one; only
-		// this model's own state or active leases/jobs do. Re-check narrowly.
-		if own := l.modelBusyForDelete(modelID); own {
-			return result, ErrModelStorageBusy
-		}
+	if l.modelBusyForDelete(modelID) {
+		return result, ErrModelStorageBusy
 	}
 	snap := l.Snapshot()
 	if snap == nil || !snap.Available {
@@ -609,13 +616,17 @@ func (l *Library) TrashDeleteModel(ctx context.Context, modelID string, permanen
 		return result, ErrStorageMutationBusy
 	}
 	defer reservation.release()
+	if l.modelBusyForDelete(modelID) {
+		return result, ErrModelStorageBusy
+	}
 	if permanent {
 		candidates := permanentFreedCandidates(row.Storage)
 		refusal, answered := l.Act(ctx, Action{Name: ActionRemove, Model: modelID}, time.Now().Add(trashDeleteActTimeout))
 		if !answered {
-			// Answer 504 immediately; refresh asynchronously so the model
-			// list converges without delaying the unconfirmed response.
-			go l.Refresh(context.Background())
+			// Answer 504 immediately; schedule a lifecycle-tracked async
+			// refresh so the model list converges without delaying the
+			// unconfirmed response or outliving Library.Close.
+			l.RefreshAsync()
 			return result, ErrDeleteOutcomeUnconfirmed
 		}
 		if refusal != nil {
@@ -634,6 +645,9 @@ func (l *Library) TrashDeleteModel(ctx context.Context, modelID string, permanen
 	targets, err := l.resolveModelTrashTargets(ctx, modelID, *row)
 	if err != nil {
 		return result, err
+	}
+	if l.modelBusyForDelete(modelID) {
+		return result, ErrModelStorageBusy
 	}
 	type moved struct{ dest, src string }
 	var done []moved
@@ -670,7 +684,21 @@ func (l *Library) TrashDeleteModel(ctx context.Context, modelID string, permanen
 }
 
 func (l *Library) modelBusyForDelete(modelID string) bool {
-	if l.ActiveJobCount() > 0 || l.ActiveInferenceLeaseCount() > 0 {
+	if l == nil {
+		return true
+	}
+	l.mu.Lock()
+	_, inProcJob := l.jobs[modelID]
+	preLaunching := l.activePreLaunch > 0 || l.activeUpgradeLaunches > 0
+	hasUpgrade := l.hasPendingOrActiveEngineUpgradeLocked(modelID)
+	unloading := l.isUnloadingLocked(modelID)
+	act := l.activity[modelID]
+	hasLease := act != nil && act.activeLeases > 0
+	l.mu.Unlock()
+	if inProcJob || preLaunching || hasUpgrade || unloading || hasLease {
+		return true
+	}
+	if isModelBusyWithAdoptedDiskJob(l, modelID) {
 		return true
 	}
 	snap := l.Snapshot()
@@ -807,7 +835,7 @@ func (l *Library) resolveModelTrashTargets(ctx context.Context, modelID string, 
 			if err != nil {
 				return nil, fmt.Errorf("%w: listed model file is missing on disk", ErrModelStorageUnknown)
 			}
-			if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+			if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() || !hasSingleHardLink(info) {
 				return nil, ErrModelTrashPathRejected
 			}
 			if err := add(cleaned); err != nil {
@@ -843,7 +871,7 @@ func verifyPrimaryWeights(storage *wire.LocalModelStorage, canonModels string) e
 	if err != nil {
 		return fmt.Errorf("%w: primary weights file is missing on disk; refusing Trash delete", ErrModelStorageUnknown)
 	}
-	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() || !hasSingleHardLink(info) {
 		return ErrModelTrashPathRejected
 	}
 	resolved, err := filepath.EvalSymlinks(cleanPrimary)
@@ -885,7 +913,7 @@ func verifyDedicatedDirOwnership(ctx context.Context, dir string, storage *wire.
 		if err != nil {
 			return fmt.Errorf("%w: listed model file is missing on disk", ErrModelStorageUnknown)
 		}
-		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() || !hasSingleHardLink(info) {
 			return ErrModelTrashPathRejected
 		}
 		canon := canonicalExistingPath(cleaned)
@@ -909,6 +937,9 @@ func verifyDedicatedDirOwnership(ctx context.Context, dir string, storage *wire.
 			return nil
 		}
 		if !d.Type().IsRegular() {
+			return ErrModelTrashPathRejected
+		}
+		if fInfo, fErr := d.Info(); fErr != nil || !hasSingleHardLink(fInfo) {
 			return ErrModelTrashPathRejected
 		}
 		canon := canonicalExistingPath(filepath.Clean(path))

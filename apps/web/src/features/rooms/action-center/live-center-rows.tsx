@@ -826,9 +826,9 @@ export function LiveCenterDecisionCard({
       data-testid={`live-center-decision-${decision.decision_id}`}
       role="listitem"
     >
-      <div className="flex flex-wrap items-center justify-between gap-1.5">
+      <div className="flex min-w-0 flex-wrap items-center justify-between gap-1.5 [&>.town-badge]:h-auto! [&>.town-badge]:min-h-[22px]! [&>.town-badge]:max-w-full! [&>.town-badge]:py-0.5! [&>.town-badge]:whitespace-normal!">
         <button
-          className="flex min-w-0 flex-1 items-center gap-1.5 text-left focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+          className="flex min-w-0 flex-auto items-center gap-1.5 text-left focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
           onAuxClick={(event) => {
             if (event.button === 1 && decision.room_id && onJumpToRoom) {
               event.preventDefault();
@@ -863,16 +863,17 @@ export function LiveCenterDecisionCard({
             {decision.room_name || requester?.display_name || ""}
           </span>
           {hasDraft ? <LiveCenterDraftBadge /> : null}
-          {decision.snoozed && decision.snoozed_until ? (
-            <StatusPill tone="neutral">
-              {t(m.snoozedUntil, {
-                time: formatDateTime(decision.snoozed_until, undefined, locale),
-              })}
-            </StatusPill>
-          ) : null}
         </button>
 
-        <div className="flex shrink-0 flex-wrap items-center gap-1">
+        {decision.snoozed && decision.snoozed_until ? (
+          <StatusPill tone="neutral">
+            {t(m.snoozedUntil, {
+              time: formatDateTime(decision.snoozed_until, undefined, locale),
+            })}
+          </StatusPill>
+        ) : null}
+
+        <div className="flex min-w-0 max-w-full flex-wrap items-center gap-1">
           {decision.snoozed && onUnsnooze ? (
             <button
               aria-label={t(lm.rowAction, {

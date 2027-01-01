@@ -98,6 +98,7 @@ type piTurnState struct {
 	lengthTruncated           bool
 	truncatedReason           string
 	invalidToolCall           bool
+	rawToolCallLeak           bool
 	assistantStopReason       string
 	requestMaxTokens          int
 	failure                   string
@@ -119,6 +120,7 @@ type piTurnState struct {
 	compactions               int64
 	compactionPreTokens       *int64
 	compactionPostTokens      *int64
+	compactionFallbackModel   string
 	turnIndex                 int
 	sawTurnStart              bool
 	deferredToolsLoaded       bool
@@ -280,6 +282,9 @@ func (t *piTurn) resetForContinuation() {
 	t.lengthTruncated = false
 	t.truncatedReason = ""
 	t.invalidToolCall = false
+	t.rawToolCallLeak = false
+	t.textID = ""
+	t.filter = piMarkupFilter{leadPassthrough: t.oneShot}
 	t.requestMaxTokens = 0
 	t.turnIndex = 0
 	t.sawTurnStart = false

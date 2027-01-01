@@ -94,6 +94,8 @@ function installMockUpdater(options: {
   getChangelog?: () => Promise<DesktopChangelogFeed | null>;
   guardReport?: DesktopUpdateGuardReport;
   markChangelogSeen?: (version: string) => Promise<DesktopVersionInfo>;
+  install?: () => Promise<void>;
+  download?: () => Promise<void>;
   installNow?: () => Promise<void>;
   cancelWait?: () => Promise<void>;
   cancelDownload?: () => Promise<void>;
@@ -106,7 +108,7 @@ function installMockUpdater(options: {
     channel: "stable",
     ...options.info,
   };
-  const install = vi.fn(async () => {});
+  const install = vi.fn(options.install ?? (async () => {}));
   const check = vi.fn(async () => {});
   const dismissRollbackNotice = vi.fn(async () => {
     currentInfo = { ...currentInfo, rollbackNotice: undefined };
@@ -148,6 +150,7 @@ function installMockUpdater(options: {
       getInfo,
       onState,
       install,
+      ...(options.download ? { download: options.download } : {}),
       ...(options.installNow ? { installNow: options.installNow } : {}),
       ...(options.cancelWait ? { cancelWait: options.cancelWait } : {}),
       ...(options.cancelDownload
@@ -840,9 +843,11 @@ describe("DesktopUpdate v12 orb and macOS sheet", () => {
     expect(stopAndUpdateBtn).toBeEnabled();
     expect(cancelWaitBtn).toBeEnabled();
     fireEvent.click(stopAndUpdateBtn);
+    await waitFor(() => expect(installNow).toHaveBeenCalledOnce());
+    await waitFor(() => expect(cancelWaitBtn).toBeEnabled());
     fireEvent.click(cancelWaitBtn);
-    expect(installNow).toHaveBeenCalledOnce();
-    expect(cancelWait).toHaveBeenCalledOnce();
+    await waitFor(() => expect(cancelWait).toHaveBeenCalledOnce());
+    await waitFor(() => expect(stopAndUpdateBtn).toBeEnabled());
 
     // Shell downloading exposes Cancel Download alongside Hide.
     mock.push({
@@ -857,7 +862,7 @@ describe("DesktopUpdate v12 orb and macOS sheet", () => {
     fireEvent.click(
       within(dialog).getByRole("button", { name: "Cancel Download" }),
     );
-    expect(cancelDownload).toHaveBeenCalledOnce();
+    await waitFor(() => expect(cancelDownload).toHaveBeenCalledOnce());
 
     // Service downloading (web/backend) hides shell-only Cancel Download.
     mock.push({
@@ -875,10 +880,12 @@ describe("DesktopUpdate v12 orb and macOS sheet", () => {
 
     // Failed state wires Download in Browser alongside Try Again.
     mock.push({ kind: "failed", error: "network timeout" });
-    fireEvent.click(
-      within(dialog).getByRole("button", { name: "Download in Browser" }),
-    );
-    expect(openDownloadPage).toHaveBeenCalledOnce();
+    const downloadInBrowserBtn = within(dialog).getByRole("button", {
+      name: "Download in Browser",
+    });
+    await waitFor(() => expect(downloadInBrowserBtn).toBeEnabled());
+    fireEvent.click(downloadInBrowserBtn);
+    await waitFor(() => expect(openDownloadPage).toHaveBeenCalledOnce());
 
     // Verify zh-CN translations render cleanly for waiting actions.
     await setLanguage("zh-CN");
@@ -1440,7 +1447,10 @@ describe("DesktopUpdate v12 orb and macOS sheet", () => {
       });
     });
     fireEvent.click(within(strip).getByTestId("desktop-deferred-cancel-drain"));
-    expect(cancelDrain).toHaveBeenCalledOnce();
+    await waitFor(() => expect(cancelDrain).toHaveBeenCalledOnce());
+    await waitFor(() =>
+      expect(within(strip).getByTestId("desktop-deferred-force")).toBeEnabled(),
+    );
 
     // Force switch requires explicit two-step confirmation.
     fireEvent.click(within(strip).getByTestId("desktop-deferred-force"));
@@ -1514,6 +1524,26 @@ describe("DesktopUpdate v12 orb and macOS sheet", () => {
     const dialog = await screen.findByRole("dialog");
     expect(dialog).toHaveTextContent(
       desktopUpdateMessages.subWaitingBreaking.source,
+    );
+  });
+
+  it("explains desktop_owned_runtime_proxy waitingReason inside DesktopUpdateSheet", async () => {
+    installMockUpdater({
+      initialState: {
+        kind: "waiting",
+        version: "0.17.0",
+        waitingReason: "desktop_owned_runtime_proxy",
+      },
+      info: { appVersion: "0.16.20", shellVersion: "0.16.20" },
+    });
+
+    render(<DesktopUpdateEntry />);
+    const orb = await screen.findByRole("button");
+    fireEvent.click(orb);
+
+    const dialog = await screen.findByRole("dialog");
+    expect(dialog).toHaveTextContent(
+      desktopUpdateMessages.subWaitingCleanRestart.source,
     );
   });
 
@@ -1927,18 +1957,17 @@ describe("DesktopUpdate v12 orb and macOS sheet", () => {
       zhCN.desktopUpdate.failedNetworkTitle,
     );
     expect(networkCallout).toHaveTextContent("84.2 / 193 MB");
-    fireEvent.click(
-      within(dialog).getByRole("button", {
-        name: zhCN.desktopUpdate.retryDownload,
-      }),
-    );
-    expect(download).toHaveBeenCalledOnce();
-    fireEvent.click(
-      within(dialog).getByRole("button", {
-        name: zhCN.desktopUpdate.openReleasePage,
-      }),
-    );
-    expect(openDownloadPage).toHaveBeenCalledOnce();
+    const retryBtn = within(dialog).getByRole("button", {
+      name: zhCN.desktopUpdate.retryDownload,
+    });
+    const releasePageBtn = within(dialog).getByRole("button", {
+      name: zhCN.desktopUpdate.openReleasePage,
+    });
+    fireEvent.click(retryBtn);
+    await waitFor(() => expect(download).toHaveBeenCalledOnce());
+    await waitFor(() => expect(releasePageBtn).toBeEnabled());
+    fireEvent.click(releasePageBtn);
+    await waitFor(() => expect(openDownloadPage).toHaveBeenCalledOnce());
 
     // 4. Verification failure clearly distinguishes checksum/signature failure with Redownload CTA.
     mock.push({
@@ -2167,5 +2196,709 @@ describe("DesktopUpdate v12 orb and macOS sheet", () => {
     expect(
       within(reopened).getByRole("button", { name: "Try Again" }),
     ).toBeVisible();
+  });
+
+  it("deduplicates concurrent waiting-sheet IPC actions with a synchronous lock, disables buttons while busy, and surfaces visible role=alert errors on IPC rejection", async () => {
+    let rejectInstallNow!: (err: Error) => void;
+    let rejectCancelWait!: (err: Error) => void;
+    const installNow = vi.fn(
+      () =>
+        new Promise<void>((_resolve, reject) => {
+          rejectInstallNow = reject;
+        }),
+    );
+    const cancelWait = vi.fn(
+      () =>
+        new Promise<void>((_resolve, reject) => {
+          rejectCancelWait = reject;
+        }),
+    );
+
+    installMockUpdater({
+      initialState: {
+        kind: "waiting",
+        version: "0.4.0",
+        scope: "backend",
+      },
+      changelog: SAMPLE_FEED,
+      installNow,
+      cancelWait,
+    });
+
+    render(<DesktopUpdateEntry />);
+    fireEvent.click(await screen.findByTestId("desktop-update-orb"));
+    const dialog = await screen.findByRole("dialog", {
+      name: "LingerX 0.4.0",
+    });
+
+    const stopAndUpdateBtn = within(dialog).getByRole("button", {
+      name: "Stop Tasks & Update Now",
+    });
+    const cancelWaitBtn = within(dialog).getByRole("button", {
+      name: "Cancel Waiting",
+    });
+
+    // Rapid same-tick double click + conflicting Cancel Waiting (before React
+    // paints disabled) must fire only 1 installNow IPC via the synchronous ref lock.
+    act(() => {
+      stopAndUpdateBtn.click();
+      stopAndUpdateBtn.click();
+      cancelWaitBtn.click();
+    });
+    expect(installNow).toHaveBeenCalledTimes(1);
+    expect(cancelWait).not.toHaveBeenCalled();
+    expect(stopAndUpdateBtn).toBeDisabled();
+    expect(cancelWaitBtn).toBeDisabled();
+
+    // IPC rejection surfaces a visible role=alert and re-enables controls for retry.
+    await act(async () => {
+      rejectInstallNow(new Error("IPC_DAEMON_BUSY"));
+    });
+    const alert = await within(dialog).findByTestId(
+      "desktop-update-action-error",
+    );
+    expect(alert).toHaveAttribute("role", "alert");
+    expect(alert).toHaveTextContent(
+      "Could not complete this update action. Please try again.",
+    );
+    expect(stopAndUpdateBtn).toBeEnabled();
+    expect(cancelWaitBtn).toBeEnabled();
+
+    // Subsequent Cancel Waiting works once unlocked and also surfaces rejection errors.
+    fireEvent.click(cancelWaitBtn);
+    expect(cancelWait).toHaveBeenCalledTimes(1);
+    expect(cancelWaitBtn).toBeDisabled();
+    await act(async () => {
+      rejectCancelWait(new Error("IPC_DAEMON_BUSY"));
+    });
+    expect(
+      await within(dialog).findByTestId("desktop-update-action-error"),
+    ).toHaveAttribute("role", "alert");
+    expect(cancelWaitBtn).toBeEnabled();
+  });
+
+  it("locks deferred background engine strip IPC actions against concurrent clicks and surfaces a visible role=alert on rejection", async () => {
+    installMockUpdater({
+      initialState: { kind: "idle" },
+      info: { appVersion: "0.16.20", shellVersion: "0.16.20" },
+    });
+    let rejectDrain!: (err: Error) => void;
+    const drainAndSwitch = vi.fn(
+      () =>
+        new Promise<void>((_resolve, reject) => {
+          rejectDrain = reject;
+        }),
+    );
+    const forceSwitch = vi.fn(async () => {});
+
+    const host = (
+      window as { lingerDesktop?: { update: Record<string, unknown> } }
+    ).lingerDesktop!;
+    host.update.getDeferredBackgroundUpgrade = vi.fn(async () => ({
+      phase: "pending",
+      mode: "natural_idle",
+      runningVersion: "0.16.19",
+      targetVersion: "0.16.20",
+      activeOperations: 2,
+      activeModelInvokes: 0,
+      pendingComponents: ["daemon"],
+    }));
+    host.update.onDeferredBackgroundUpgrade = vi.fn(() => () => undefined);
+    host.update.drainAndSwitchBackgroundEngine = drainAndSwitch;
+    host.update.forceSwitchBackgroundEngine = forceSwitch;
+
+    render(<DesktopUpdateEntry />);
+    const strip = await screen.findByTestId("desktop-deferred-upgrade-strip");
+    const drainBtn = within(strip).getByTestId("desktop-deferred-drain");
+    const forceBtn = within(strip).getByTestId("desktop-deferred-force");
+
+    // Rapid same-tick double-click (before React paints disabled) must only
+    // dispatch one drain IPC via the synchronous ref lock.
+    act(() => {
+      drainBtn.click();
+      drainBtn.click();
+    });
+    expect(drainAndSwitch).toHaveBeenCalledTimes(1);
+    expect(drainBtn).toBeDisabled();
+    expect(forceBtn).toBeDisabled();
+
+    // Rejecting drain IPC surfaces a visible role=alert and re-enables strip buttons.
+    await act(async () => {
+      rejectDrain(new Error("IPC_DAEMON_BUSY"));
+    });
+    const errorEl = await within(strip).findByTestId(
+      "desktop-deferred-action-error",
+    );
+    expect(errorEl).toHaveAttribute("role", "alert");
+    expect(errorEl).toHaveTextContent(
+      "Could not switch the background engine right now. Please try again.",
+    );
+    expect(drainBtn).toBeEnabled();
+    expect(forceBtn).toBeEnabled();
+    expect(forceSwitch).not.toHaveBeenCalled();
+    expect(drainBtn).toHaveAttribute("data-voice-risk", "never");
+    expect(forceBtn).toHaveAttribute("data-voice-risk", "never");
+  });
+
+  it("allows Cancel Download during a hanging retry-download IPC and deduplicates rapid double-clicks to 1 IPC call (P2-1)", async () => {
+    const download = vi.fn(
+      () =>
+        new Promise<void>(() => {
+          // Intentionally pending while transfer runs.
+        }),
+    );
+    let resolveCancel!: () => void;
+    const cancelDownload = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveCancel = resolve;
+        }),
+    );
+
+    const mock = installMockUpdater({
+      initialState: {
+        kind: "failed",
+        phase: "download",
+        errorKind: "network",
+        version: "0.4.0",
+        error: "Connection reset",
+      },
+      changelog: SAMPLE_FEED,
+      download,
+      cancelDownload,
+    });
+
+    render(<DesktopUpdateEntry />);
+    fireEvent.click(await screen.findByTestId("desktop-update-orb"));
+    const dialog = await screen.findByRole("dialog", {
+      name: "LingerX 0.4.0",
+    });
+
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: "Retry Download" }),
+    );
+    expect(download).toHaveBeenCalledTimes(1);
+
+    // Updater moves to downloading while retry-download promise is still pending.
+    mock.push({ kind: "downloading", version: "0.4.0" });
+
+    const cancelBtn = await within(dialog).findByRole("button", {
+      name: "Cancel Download",
+    });
+    expect(cancelBtn).toBeEnabled();
+
+    // Clicking Cancel Download twice fires strictly 1 cancelDownload IPC call.
+    act(() => {
+      cancelBtn.click();
+      cancelBtn.click();
+    });
+    expect(cancelDownload).toHaveBeenCalledTimes(1);
+    expect(cancelBtn).toBeDisabled();
+
+    await act(async () => {
+      resolveCancel();
+    });
+  });
+
+  it("ignores stale sheet install settlements from modal A so they never close or pollute newly opened modal B (P2-3)", async () => {
+    let resolveInstallA!: () => void;
+    let rejectInstallB!: (err: Error) => void;
+    let installCall = 0;
+    const install = vi.fn(() => {
+      installCall += 1;
+      if (installCall === 1) {
+        return new Promise<void>((resolve) => {
+          resolveInstallA = resolve;
+        });
+      }
+      return new Promise<void>((_resolve, reject) => {
+        rejectInstallB = reject;
+      });
+    });
+
+    const mock = installMockUpdater({
+      initialState: {
+        kind: "available",
+        version: "0.4.0",
+        downloadPending: false,
+      },
+      changelog: SAMPLE_FEED,
+      install,
+    });
+
+    render(<DesktopUpdateEntry />);
+
+    // 1. Open modal A -> start install A -> close modal A -> open modal B -> resolve install A.
+    fireEvent.click(await screen.findByTestId("desktop-update-orb"));
+    const dialogA = await screen.findByRole("dialog", {
+      name: "LingerX 0.4.0",
+    });
+    fireEvent.click(within(dialogA).getByRole("button", { name: "Download" }));
+    expect(install).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(within(dialogA).getByRole("button", { name: "Not Now" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+
+    mock.push({ kind: "ready", version: "0.5.0" });
+    fireEvent.click(await screen.findByTestId("desktop-update-orb"));
+    const dialogB = await screen.findByRole("dialog", {
+      name: "LingerX 0.5.0",
+    });
+    expect(dialogB).toBeVisible();
+
+    await act(async () => {
+      resolveInstallA();
+    });
+    // Stale install A resolution MUST NOT close modal B.
+    expect(screen.getByRole("dialog", { name: "LingerX 0.5.0" })).toBeVisible();
+
+    // 2. Start action on modal B -> close modal B -> reopen modal C -> reject action from modal B.
+    fireEvent.click(
+      within(dialogB).getByRole("button", { name: "Update Now" }),
+    );
+    expect(install).toHaveBeenCalledTimes(2);
+    fireEvent.click(within(dialogB).getByRole("button", { name: "Not Now" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+
+    fireEvent.click(await screen.findByTestId("desktop-update-orb"));
+    const dialogC = await screen.findByRole("dialog", {
+      name: "LingerX 0.5.0",
+    });
+
+    await act(async () => {
+      rejectInstallB(new Error("STALE_IPC_FAILURE"));
+    });
+    // Stale rejection MUST NOT pollute modal C's error banner.
+    expect(
+      within(dialogC).queryByTestId("desktop-update-action-error"),
+    ).toBeNull();
+  });
+
+  it("handles numeric, object, and null rollbackNotice.toVersion without crashing when opening rollback UI (P2-5)", async () => {
+    for (const malformedToVersion of [123, { version: "0.1.0" }, null]) {
+      installMockUpdater({
+        initialState: { kind: "idle" },
+        info: {
+          appVersion: "0.1.16",
+          shellVersion: "0.1.16",
+          rollbackNotice: {
+            fromVersion: "0.1.17",
+            toVersion: malformedToVersion as unknown as string,
+            reason: "Health check failed",
+          },
+        },
+        changelog: SAMPLE_FEED,
+      });
+
+      const { unmount } = render(<DesktopUpdateEntry />);
+      const orb = await screen.findByTestId("desktop-update-orb");
+      fireEvent.click(orb);
+      const dialog = await screen.findByRole("dialog");
+      expect(dialog).toHaveTextContent(
+        "Last update didn't finish; still on v0.1.16",
+      );
+      unmount();
+    }
+  });
+
+  it("ignores late initial getState() after live onState downloading push", async () => {
+    let resolveInitialState!: (state: DesktopUpdateState) => void;
+    const mock = installMockUpdater({
+      initialState: { kind: "idle" },
+      changelog: SAMPLE_FEED,
+    });
+    const updateApi = (
+      desktopWindow.lingerDesktop as { update: Record<string, unknown> }
+    ).update;
+    updateApi.getState = vi.fn(
+      () =>
+        new Promise<DesktopUpdateState>((resolve) => {
+          resolveInitialState = resolve;
+        }),
+    );
+
+    render(<DesktopUpdateEntry />);
+    await waitFor(() => expect(updateApi.getState).toHaveBeenCalledOnce());
+
+    // Live downloading push arrives before initial getState() settles.
+    mock.push({
+      kind: "downloading",
+      version: "0.4.0",
+      scope: "shell",
+      progress: {
+        bytesDownloaded: 2 * 1024 * 1024,
+        bytesTotal: 10 * 1024 * 1024,
+        changedModules: ["shell"],
+      },
+    });
+    const orb = await screen.findByTestId("desktop-update-orb");
+    expect(orb).toHaveAttribute("data-state", "downloading");
+
+    // Late initial getState() resolving idle must NOT overwrite live downloading.
+    await act(async () => {
+      resolveInitialState({ kind: "idle" });
+    });
+    expect(screen.getByTestId("desktop-update-orb")).toHaveAttribute(
+      "data-state",
+      "downloading",
+    );
+  });
+
+  it("keeps Cancel Download deduplicated past cancelDownload resolution and releases action lock on idle while download hangs", async () => {
+    const download = vi.fn(
+      () =>
+        new Promise<void>(() => {
+          // Intentionally hangs forever.
+        }),
+    );
+    let resolveCancel!: () => void;
+    const cancelDownload = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveCancel = resolve;
+        }),
+    );
+
+    const mock = installMockUpdater({
+      initialState: {
+        kind: "failed",
+        phase: "download",
+        errorKind: "network",
+        version: "0.4.0",
+        error: "Connection reset",
+      },
+      changelog: SAMPLE_FEED,
+      download,
+      cancelDownload,
+    });
+
+    render(<DesktopUpdateEntry />);
+    fireEvent.click(await screen.findByTestId("desktop-update-orb"));
+    const dialog = await screen.findByRole("dialog", {
+      name: "LingerX 0.4.0",
+    });
+    const retryBtn = within(dialog).getByRole("button", {
+      name: "Retry Download",
+    });
+    expect(retryBtn).toHaveAttribute("data-voice-risk", "never");
+    fireEvent.click(retryBtn);
+    expect(download).toHaveBeenCalledTimes(1);
+
+    mock.push({ kind: "downloading", version: "0.4.0", scope: "shell" });
+    const cancelBtn = await within(dialog).findByRole("button", {
+      name: "Cancel Download",
+    });
+    fireEvent.click(cancelBtn);
+    expect(cancelDownload).toHaveBeenCalledTimes(1);
+
+    // After cancelDownload resolves while download still hangs, button stays disabled & deduplicated.
+    await act(async () => {
+      resolveCancel();
+    });
+    expect(cancelBtn).toBeDisabled();
+    act(() => {
+      cancelBtn.click();
+    });
+    expect(cancelDownload).toHaveBeenCalledTimes(1);
+
+    // Once state returns to idle, hung download promise does not block subsequent sheet actions.
+    mock.push({ kind: "idle" });
+    mock.push({
+      kind: "failed",
+      phase: "check",
+      error: "Offline",
+    });
+    const checkBtn = await within(dialog).findByRole("button", {
+      name: "Check Again",
+    });
+    expect(checkBtn).toBeEnabled();
+    fireEvent.click(checkBtn);
+    await waitFor(() => expect(mock.check).toHaveBeenCalledOnce());
+  });
+
+  it("isolates same-version scope and mode target changes so stale settlements cannot close or pollute target B", async () => {
+    let resolveInstallA!: () => void;
+    let rejectInstallB!: (err: Error) => void;
+    let calls = 0;
+    const install = vi.fn(() => {
+      calls += 1;
+      if (calls === 1) {
+        return new Promise<void>((resolve) => {
+          resolveInstallA = resolve;
+        });
+      }
+      return new Promise<void>((_resolve, reject) => {
+        rejectInstallB = reject;
+      });
+    });
+
+    const mock = installMockUpdater({
+      initialState: {
+        kind: "available",
+        version: "0.4.0",
+        scope: "shell",
+        downloadPending: false,
+      },
+      changelog: SAMPLE_FEED,
+      install,
+    });
+
+    render(<DesktopUpdateEntry />);
+    fireEvent.click(await screen.findByTestId("desktop-update-orb"));
+    const dialog = await screen.findByRole("dialog", {
+      name: "LingerX 0.4.0",
+    });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Download" }));
+    expect(install).toHaveBeenCalledTimes(1);
+
+    // Transition to the SAME version 0.4.0 with different scope & mode (web / ready).
+    mock.push({
+      kind: "ready",
+      version: "0.4.0",
+      scope: "web",
+      action: "reload-page",
+    });
+    expect(
+      await within(dialog).findByRole("button", { name: "Update Now" }),
+    ).toBeVisible();
+
+    // Resolving stale target A (available/shell 0.4.0) MUST NOT close target B (ready/web 0.4.0).
+    await act(async () => {
+      resolveInstallA();
+    });
+    expect(screen.getByRole("dialog", { name: "LingerX 0.4.0" })).toBeVisible();
+
+    // Start install on target B (ready/web 0.4.0), then transition to same-version ready/backend 0.4.0.
+    fireEvent.click(within(dialog).getByRole("button", { name: "Update Now" }));
+    expect(install).toHaveBeenCalledTimes(2);
+    mock.push({
+      kind: "ready",
+      version: "0.4.0",
+      scope: "backend",
+      action: "restart-services",
+    });
+
+    // Rejecting target B (web 0.4.0) MUST NOT pollute target C (backend 0.4.0).
+    await act(async () => {
+      rejectInstallB(new Error("STALE_WEB_TARGET_ERROR"));
+    });
+    expect(
+      within(dialog).queryByTestId("desktop-update-action-error"),
+    ).toBeNull();
+  });
+
+  it("preserves deferred background engine action errors across routine active-operation count ticks", async () => {
+    installMockUpdater({
+      initialState: { kind: "idle" },
+      info: { appVersion: "0.16.20", shellVersion: "0.16.20" },
+    });
+    let pushDeferred:
+      | ((next: {
+          readonly phase: "pending" | "switching" | "failed" | "idle";
+          readonly mode: "natural_idle" | "draining";
+          readonly runningVersion: string;
+          readonly targetVersion: string;
+          readonly activeOperations: number;
+          readonly activeModelInvokes: number;
+          readonly pendingComponents: readonly string[];
+        }) => void)
+      | undefined;
+    let rejectDrain!: (err: Error) => void;
+    const drainAndSwitch = vi.fn(
+      () =>
+        new Promise<void>((_resolve, reject) => {
+          rejectDrain = reject;
+        }),
+    );
+
+    const host = (
+      window as { lingerDesktop?: { update: Record<string, unknown> } }
+    ).lingerDesktop!;
+    host.update.getDeferredBackgroundUpgrade = vi.fn(async () => ({
+      phase: "pending",
+      mode: "natural_idle",
+      runningVersion: "0.16.19",
+      targetVersion: "0.16.20",
+      activeOperations: 2,
+      activeModelInvokes: 0,
+      pendingComponents: ["daemon"],
+    }));
+    host.update.onDeferredBackgroundUpgrade = vi.fn(
+      (cb: typeof pushDeferred) => {
+        pushDeferred = cb;
+        return () => {
+          pushDeferred = undefined;
+        };
+      },
+    );
+    host.update.drainAndSwitchBackgroundEngine = drainAndSwitch;
+    host.update.forceSwitchBackgroundEngine = vi.fn(async () => {});
+
+    render(<DesktopUpdateEntry />);
+    const strip = await screen.findByTestId("desktop-deferred-upgrade-strip");
+    fireEvent.click(within(strip).getByTestId("desktop-deferred-drain"));
+    expect(drainAndSwitch).toHaveBeenCalledOnce();
+
+    // Routine activeOperations count tick while drain IPC is in flight must NOT bump deferredGenerationRef.
+    act(() => {
+      pushDeferred?.({
+        phase: "pending",
+        mode: "natural_idle",
+        runningVersion: "0.16.19",
+        targetVersion: "0.16.20",
+        activeOperations: 1,
+        activeModelInvokes: 0,
+        pendingComponents: ["daemon"],
+      });
+    });
+
+    await act(async () => {
+      rejectDrain(new Error("DRAIN_IPC_FAILED"));
+    });
+    const err = await within(strip).findByTestId(
+      "desktop-deferred-action-error",
+    );
+    expect(err).toHaveAttribute("role", "alert");
+    expect(err).toHaveTextContent(
+      "Could not switch the background engine right now. Please try again.",
+    );
+  });
+
+  it("prevents stale superseded cancelDownload and sheet action settlements from unlocking newer active operations", async () => {
+    let resolveDownload1!: () => void;
+    let resolveDownload2!: () => void;
+    let downloadCalls = 0;
+    const download = vi.fn(() => {
+      downloadCalls += 1;
+      if (downloadCalls === 1) {
+        return new Promise<void>((resolve) => {
+          resolveDownload1 = resolve;
+        });
+      }
+      return new Promise<void>((resolve) => {
+        resolveDownload2 = resolve;
+      });
+    });
+
+    let resolveCancel1!: () => void;
+    let resolveCancel2!: () => void;
+    let cancelCalls = 0;
+    const cancelDownload = vi.fn(() => {
+      cancelCalls += 1;
+      if (cancelCalls === 1) {
+        return new Promise<void>((resolve) => {
+          resolveCancel1 = resolve;
+        });
+      }
+      return new Promise<void>((resolve) => {
+        resolveCancel2 = resolve;
+      });
+    });
+
+    const mock = installMockUpdater({
+      initialState: {
+        kind: "failed",
+        phase: "download",
+        errorKind: "network",
+        version: "0.4.0",
+        error: "Connection reset",
+      },
+      changelog: SAMPLE_FEED,
+      download,
+      cancelDownload,
+    });
+
+    render(<DesktopUpdateEntry />);
+    fireEvent.click(await screen.findByTestId("desktop-update-orb"));
+    const dialog = await screen.findByRole("dialog", {
+      name: "LingerX 0.4.0",
+    });
+
+    // 1. Start action 1 (download 1) -> downloading -> click Cancel Download (cancel 1 hangs).
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: "Retry Download" }),
+    );
+    expect(download).toHaveBeenCalledTimes(1);
+
+    mock.push({ kind: "downloading", version: "0.4.0", scope: "shell" });
+    const cancelBtn1 = await within(dialog).findByRole("button", {
+      name: "Cancel Download",
+    });
+    fireEvent.click(cancelBtn1);
+    expect(cancelDownload).toHaveBeenCalledTimes(1);
+
+    // 2. State returns to idle while download 1 and cancel 1 are still unsettled -> action lock releases cleanly.
+    mock.push({ kind: "idle" });
+    mock.push({
+      kind: "failed",
+      phase: "download",
+      errorKind: "network",
+      version: "0.4.1",
+      error: "Connection reset again",
+    });
+
+    // 3. Start action 2 (download 2) -> holds sheetAction lock.
+    const retryBtn2 = await within(dialog).findByRole("button", {
+      name: "Retry Download",
+    });
+    fireEvent.click(retryBtn2);
+    expect(download).toHaveBeenCalledTimes(2);
+
+    // 4. Stale action 1 settles late -> MUST NOT unlock action 2!
+    await act(async () => {
+      resolveDownload1();
+    });
+    expect(retryBtn2).toBeDisabled();
+    act(() => {
+      retryBtn2.click();
+    });
+    expect(download).toHaveBeenCalledTimes(2);
+
+    // 5. Download 2 begins and user clicks Cancel Download (cancel 2 hangs).
+    mock.push({ kind: "downloading", version: "0.4.1", scope: "shell" });
+    const cancelBtn2 = await within(dialog).findByRole("button", {
+      name: "Cancel Download",
+    });
+    fireEvent.click(cancelBtn2);
+    expect(cancelDownload).toHaveBeenCalledTimes(2);
+
+    // 6. Stale cancel 1 settles late -> MUST NOT unlock cancel 2!
+    await act(async () => {
+      resolveCancel1();
+    });
+    expect(cancelBtn2).toBeDisabled();
+    act(() => {
+      cancelBtn2.click();
+    });
+    expect(cancelDownload).toHaveBeenCalledTimes(2);
+
+    await act(async () => {
+      resolveCancel2();
+      resolveDownload2();
+    });
+  });
+
+  it("opens the Update Sheet via mode: sheet while downloading without issuing a duplicate check()", async () => {
+    const mock = installMockUpdater({
+      initialState: {
+        kind: "downloading",
+        version: "0.4.0",
+        scope: "shell",
+        progress: {
+          bytesDownloaded: 5 * 1024 * 1024,
+          bytesTotal: 20 * 1024 * 1024,
+        },
+      },
+      changelog: SAMPLE_FEED,
+    });
+
+    render(<DesktopUpdateEntry />);
+    await screen.findByTestId("desktop-update-orb");
+
+    act(() => {
+      expect(openDesktopUpdatePanel({ mode: "sheet" })).toBe(true);
+    });
+    await screen.findByRole("dialog", { name: "LingerX 0.4.0" });
+    expect(mock.check).not.toHaveBeenCalled();
   });
 });

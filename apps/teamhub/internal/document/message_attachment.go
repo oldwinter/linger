@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 )
 
 type CreateMessageAttachmentInput struct {
@@ -206,15 +207,12 @@ func (s *Service) CreateMessageAttachmentTx(
 		input.SizeBytes < 0 || !validMessageAttachmentSHA256(input.SHA256) {
 		return MessageAttachmentDocument{}, ErrInvalidInput
 	}
-	var authorizedActorID string
-	if err := tx.QueryRow(ctx, `SELECT actor.id
-		FROM actors actor
-		JOIN active_room_members member
-		  ON member.actor_id=actor.id AND member.tenant_id=actor.tenant_id
-		JOIN rooms room ON room.id=member.room_id AND room.tenant_id=member.tenant_id
-		  AND room.deletion_started_at IS NULL
-		WHERE actor.id=$1 AND actor.tenant_id=$2 AND actor.kind='human'
-		  AND member.room_id=$3`, input.ActorID, input.TenantID, input.RoomID).Scan(&authorizedActorID); err != nil {
+	authorizedActorID, err := store.New(tx).GetParticipatingHumanActorForMessageAttachment(ctx, store.GetParticipatingHumanActorForMessageAttachmentParams{
+		ActorID:  input.ActorID,
+		TenantID: input.TenantID,
+		RoomID:   input.RoomID,
+	})
+	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return MessageAttachmentDocument{}, ErrNotFound
 		}

@@ -164,10 +164,10 @@ export function VoiceRuntimeTelemetryBar({
         {deviceLabel ? (
           <StatusPill tone={deviceTone}>{deviceLabel}</StatusPill>
         ) : null}
-        {runtime.engine ? (
+        {typeof runtime.engine === "string" && runtime.engine.trim() ? (
           <span className="inline-flex items-center gap-1 font-mono text-[11px] text-muted-foreground">
             <Icon icon={CpuIcon} size={12} />
-            {runtime.engine}
+            {runtime.engine.trim()}
           </span>
         ) : null}
         {runtime.vram_used_bytes > 0 ? (
@@ -241,10 +241,16 @@ export function VoiceFallbackBanner({
   const t = useT();
   const toDevice =
     effectiveDeviceLabel(runtime?.effective_device, t) ?? t(m.runtimeDeviceCpu);
+  const requestedDevice =
+    typeof runtime?.requested_device === "string"
+      ? runtime.requested_device.trim()
+      : "";
   const fromDevice =
-    runtime?.requested_device === "gpu"
+    requestedDevice === "gpu"
       ? "GPU"
-      : runtime?.requested_device?.toUpperCase();
+      : requestedDevice
+        ? requestedDevice.toUpperCase()
+        : undefined;
   const showTransition =
     Boolean(fromDevice) && fromDevice?.toLowerCase() !== toDevice.toLowerCase();
 
@@ -300,8 +306,9 @@ export function SpeechModelSpecStrip({
   if (qualityLabel) {
     specs.push(qualityLabel);
   }
-  if (model.license?.trim()) {
-    specs.push(model.license.trim());
+  const license = typeof model.license === "string" ? model.license.trim() : "";
+  if (license) {
+    specs.push(license);
   }
 
   if (specs.length === 0) return null;
@@ -340,7 +347,22 @@ export function TtsModelSpecStrip({
   if (model.streaming) {
     specs.push(t(m.specStreaming));
   }
-  const voiceTotal = model.voice_count ?? model.voices?.length ?? 0;
+  const validVoicesCount = Array.isArray(model.voices)
+    ? model.voices.filter(
+        (v) =>
+          v !== null &&
+          typeof v === "object" &&
+          !Array.isArray(v) &&
+          typeof v.id === "string" &&
+          v.id.trim().length > 0,
+      ).length
+    : 0;
+  const voiceTotal =
+    typeof model.voice_count === "number" &&
+    Number.isFinite(model.voice_count) &&
+    model.voice_count >= 0
+      ? model.voice_count
+      : validVoicesCount;
   if (voiceTotal > 0) {
     specs.push(t(m.specVoiceCount, { count: voiceTotal }));
   }
@@ -359,8 +381,9 @@ export function TtsModelSpecStrip({
     );
   }
   specs.push(t(model.gpu_supported ? m.specGpuSupported : m.specCpuOnly));
-  if (model.license?.trim()) {
-    specs.push(model.license.trim());
+  const license = typeof model.license === "string" ? model.license.trim() : "";
+  if (license) {
+    specs.push(license);
   }
 
   if (specs.length === 0) return null;

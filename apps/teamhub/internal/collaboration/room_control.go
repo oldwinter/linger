@@ -289,7 +289,7 @@ func messageSearchRoomModel(item store.SearchTenantMessagesForAccountRow) httpap
 		room.ArchivedAt = &archivedAt
 	}
 	if item.ChannelKind != "" {
-		channel := httpapi.RoomChannel(item.ChannelKind)
+		channel := item.ChannelKind
 		room.Channel = &channel
 	}
 	return room
@@ -301,11 +301,7 @@ func (s *Service) AuthorizedRoom(ctx context.Context, accountID, roomID string) 
 	return s.queries.GetRoomForAccount(ctx, store.GetRoomForAccountParams{ID: roomID, AccountID: textValue(accountID)})
 }
 
-// TenantRoomActivity lists the Account's Rooms with a running Agent Run or
-// background Task, or with a failed latest Run, together with non-quiet
-// background Tasks currently running for visible Rooms; a running Room is not
-// also reported failed.
-func (s *Service) TenantRoomActivity(ctx context.Context, accountID, tenantID string) (httpapi.TenantRoomActivity, error) {
+func (s *Service) loadTenantRoomActivity(ctx context.Context, accountID, tenantID string) (httpapi.TenantRoomActivity, error) {
 	var (
 		workingIDs []string
 		failedRows []store.ListFailedRoomRunsForTenantAccountRow
@@ -348,12 +344,37 @@ func (s *Service) TenantRoomActivity(ctx context.Context, accountID, tenantID st
 	if err := g.Wait(); err != nil {
 		return httpapi.TenantRoomActivity{}, err
 	}
-	return buildTenantRoomActivity(workingIDs, failedRows, taskRows), nil
+	// LingerX: optional UI-ring enrichment for active shell/python tools;
+	// non-canceled lookup failures degrade gracefully instead of failing GET.
+	var openActivityRows []store.ListRunningRoomOpenActivitiesForTenantAccountRow
+	if len(workingIDs) > 0 {
+		var err error
+		openActivityRows, err = s.queries.ListRunningRoomOpenActivitiesForTenantAccount(ctx, store.ListRunningRoomOpenActivitiesForTenantAccountParams{
+			TenantID:  tenantID,
+			AccountID: accountID,
+			RoomIds:   workingIDs,
+		})
+		if err != nil {
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				return httpapi.TenantRoomActivity{}, internal("load running Room tool activities", err)
+			}
+			if s.logger != nil {
+				s.logger.WarnContext(ctx, "degrade tenant room activity: open tool activity lookup failed",
+					"tenant_id", tenantID,
+					"running_room_count", len(workingIDs),
+					"error", err,
+				)
+			}
+			openActivityRows = nil
+		}
+	}
+	return buildTenantRoomActivity(workingIDs, failedRows, taskRows, openActivityRows), nil
 }
 
-// tenantRoomActivity runs the three activity queries sequentially so callers
-// bound to a single-connection pgx.Tx never issue concurrent queries on one
-// transaction.
+// tenantRoomActivity runs the core activity queries sequentially so callers
+// bound to a single-connection pgx.Tx (such as requireIdleSideChat under
+// LockTenantDeliveryRooms) never issue concurrent queries or optional UI-ring
+// enrichment lookups while holding transaction locks.
 func tenantRoomActivity(ctx context.Context, queries *store.Queries, accountID, tenantID string) (httpapi.TenantRoomActivity, error) {
 	workingIDs, err := queries.ListRunningRoomIDsForTenantAccount(ctx, store.ListRunningRoomIDsForTenantAccountParams{TenantID: tenantID, AccountID: accountID})
 	if err != nil {
@@ -367,22 +388,27 @@ func tenantRoomActivity(ctx context.Context, queries *store.Queries, accountID, 
 	if err != nil {
 		return httpapi.TenantRoomActivity{}, internal("load running Tasks activity", err)
 	}
-	return buildTenantRoomActivity(workingIDs, failedRows, taskRows), nil
+	return buildTenantRoomActivity(workingIDs, failedRows, taskRows, nil), nil
 }
 
 func buildTenantRoomActivity(
 	workingIDs []string,
 	failedRows []store.ListFailedRoomRunsForTenantAccountRow,
 	taskRows []store.ListTenantRunningTasksRow,
+	openActivityRows []store.ListRunningRoomOpenActivitiesForTenantAccountRow,
 ) httpapi.TenantRoomActivity {
 	failedIDs, failedRooms := tenantFailedRoomModels(failedRows, workingIDs)
 	runningTasks := tenantRunningTaskModels(taskRows)
-	return httpapi.TenantRoomActivity{
+	activity := httpapi.TenantRoomActivity{
 		RunningRoomIds: workingIDs,
 		FailedRoomIds:  failedIDs,
 		FailedRooms:    &failedRooms,
 		RunningTasks:   &runningTasks,
 	}
+	if roomActivities := DeriveRunningRoomActivities(openActivityRows, workingIDs); len(roomActivities) > 0 {
+		activity.RunningRoomActivities = &roomActivities
+	}
+	return activity
 }
 
 // DismissTenantFailedRoomRuns idempotently persists per-Human dismissals for

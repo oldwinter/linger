@@ -12,6 +12,8 @@ import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 
 import { GlobalSearchDialog } from "./global-search-dialog";
+import { isSearchPlaceVisibleInSimpleMode } from "./global-search-model";
+import { setGlobalSearchDebounceMsForTest } from "./use-global-search-results";
 
 const TENANT = "tenant-northstar";
 const INPUT_NAME = "Search messages, docs, people, agents and rooms";
@@ -67,6 +69,7 @@ describe("Global search Labs gating and Black theme copy", () => {
   });
 
   afterEach(() => {
+    setGlobalSearchDebounceMsForTest(null);
     window.localStorage.clear();
     resetExperimentalFeaturesSessionFallback();
     vi.restoreAllMocks();
@@ -208,6 +211,42 @@ describe("Global search Labs gating and Black theme copy", () => {
     ]) {
       expect(titles.some((text) => forbidden.test(text))).toBe(false);
     }
+  });
+
+  it("hides Personal Pulse (moments) from Everyday Cmd+K searches for pulse/moments while preserving it in Engineering Mode (#2927)", async () => {
+    expect(isSearchPlaceVisibleInSimpleMode("moments")).toBe(false);
+    setGlobalSearchDebounceMsForTest(0);
+
+    // 1. Everyday Mode: typing "pulse" or "moments" returns 0 Places matches.
+    const everyday = await renderSearchDialog({ simple: true });
+    const everydayInput = screen.getByRole("combobox", { name: INPUT_NAME });
+    for (const query of ["pulse", "moments"]) {
+      fireEvent.change(everydayInput, { target: { value: query } });
+      expect(
+        await screen.findByText(`No results for “${query}”`),
+      ).toBeVisible();
+      expect(
+        within(screen.getByRole("listbox")).queryByRole("region", {
+          name: "Places",
+        }),
+      ).toBeNull();
+    }
+    everyday.unmount();
+
+    // 2. Engineering Mode: typing "pulse" or "moments" still returns Personal Pulse (Moments).
+    const engineering = await renderSearchDialog({ simple: false });
+    const engInput = screen.getByRole("combobox", { name: INPUT_NAME });
+    for (const query of ["pulse", "moments"]) {
+      fireEvent.change(engInput, { target: { value: query } });
+      const placesRegion = await within(screen.getByRole("listbox")).findByRole(
+        "region",
+        { name: "Places" },
+      );
+      expect(
+        within(placesRegion).getByRole("option", { name: /^Moments/ }),
+      ).toBeVisible();
+    }
+    engineering.unmount();
   });
 
   it.each(["black", "\u7eaf\u9ed1"])(

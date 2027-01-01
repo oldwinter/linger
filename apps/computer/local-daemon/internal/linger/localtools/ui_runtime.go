@@ -113,6 +113,7 @@ type uiExecution struct {
 	lastDriverCircuitBreaker  bool
 	lastDriverOccluder        json.RawMessage
 	lastDriverWindowOcclusion json.RawMessage
+	lastDriverEscalationHint  *UIEscalationHint
 	// browserDispatched records whether this execution dispatched a browser call
 	// past token validation; pure pre-dispatch JS throws keep an already
 	// delivered viewportObservation valid for the next retry.
@@ -170,6 +171,17 @@ type uiExecution struct {
 	lastHumanTakeoverRev      uint64
 	onPauseResumed            func()
 	progressPublisher         *progressScreenshotPublisher
+	lastLearnedTargetKey      string
+	lastHintPID               int
+	lastHintWID               int64
+	lastHintSharedHostPID     bool
+	pendingQuirks             map[string]learnedUIQuirk
+	tenantID                  string
+	ownerActorID              string
+	specMu                    sync.RWMutex
+	operationSpec             provider.OperationSpec
+	noopTracker               uiNoOpTracker
+	advisor                   uiAdvisorState
 	// goos overrides runtime.GOOS in tests.
 	goos string
 }
@@ -193,9 +205,13 @@ func (m *Manager) BindUI(ctx context.Context, spec provider.OperationSpec, ident
 		AgentID:      strings.TrimSpace(spec.AgentID),
 		WorkspaceDir: strings.TrimSpace(spec.ContextWorkspaceDir()),
 	})
-	u := &uiExecution{cancel: cancel, set: set, endpoints: map[string]mcpproxy.ToolEndpoint{}, catalogs: map[string][]tool{}, slot: make(chan struct{}, 1), blocked: map[string]bool{}, images: map[string]retainedImage{}, features: m.features(), manager: m, takeoverHintsWorkspaceDir: wsDir, humanTakeover: m.humanTakeover, progressPublisher: m.newProgressScreenshotPublisher(ctx, spec), goos: m.goos}
-	if op := m.operationForIdentity(identity); op != nil {
+	u := &uiExecution{cancel: cancel, set: set, endpoints: map[string]mcpproxy.ToolEndpoint{}, catalogs: map[string][]tool{}, slot: make(chan struct{}, 1), blocked: map[string]bool{}, images: map[string]retainedImage{}, features: m.features(), manager: m, tenantID: spec.TenantID, ownerActorID: spec.OwnerActorID, operationSpec: spec, takeoverHintsWorkspaceDir: wsDir, humanTakeover: m.humanTakeover, progressPublisher: m.newProgressScreenshotPublisher(ctx, spec), goos: m.goos}
+	op := m.operationForIdentity(identity)
+	if op != nil {
 		u.humanTakeoverOp = op
+		op.mu.Lock()
+		op.uiExec = u
+		op.mu.Unlock()
 		u.phoneBrowser = m.takeover != nil && op.userChrome == nil && !op.live && op.spec.ExecutionRunRef != ""
 		if u.phoneBrowser {
 			u.phoneOperation = op
@@ -224,6 +240,11 @@ func (m *Manager) BindUI(ctx context.Context, spec provider.OperationSpec, ident
 			return errors.New("unexpected UI driver namespace")
 		}
 		u.endpoints[endpoint.Name] = endpoint
+		if u.features.ListFold && op != nil {
+			if bound, ok := op.boundCatalogs[endpoint.Name]; ok && validateUIDriverCatalogTools(bound) == nil {
+				u.catalogs[endpoint.Name] = slices.Clone(bound)
+			}
+		}
 	}
 	maxWall := 9 * time.Minute
 	if u.pauseGate != nil {
@@ -276,7 +297,19 @@ func (m *Manager) BindUI(ctx context.Context, spec provider.OperationSpec, ident
 	if u.pauseGate != nil {
 		bindingTimeout += defaultMaxPauseBudget
 	}
-	if err = set.AddLocal(mcpproxy.LocalBinding{Name: "computer", URL: server.url, ToolNames: []string{"ui_exec", "ui_reset"}, WaitReady: server.waitReady, Close: u.close, Timeout: bindingTimeout, WaitingForHuman: u.waitingForPhone.Load}); err != nil {
+	exposure, contextAware, description := computerMCPExposureForSpec(spec)
+	if err = set.AddLocal(mcpproxy.LocalBinding{
+		Name:            "computer",
+		URL:             server.url,
+		ToolNames:       []string{"ui_exec", "ui_reset"},
+		WaitReady:       server.waitReady,
+		Close:           u.close,
+		Timeout:         bindingTimeout,
+		WaitingForHuman: u.waitingForPhone.Load,
+		Exposure:        exposure,
+		ContextAware:    contextAware,
+		Description:     description,
+	}); err != nil {
 		return errors.Join(err, u.close())
 	}
 	return nil
@@ -529,63 +562,23 @@ func uiFeatureFlagMap(f computerconfig.UIFeatures) map[string]bool {
 		"pip":            f.PiP,
 		"human_page_bg":  f.HumanPageBG,
 		"window_binding": f.WindowBinding,
+		"ui_advisor":     f.UIAdvisor,
+		"no_op_heal":     f.NoOpHeal,
+		"site_hints":     f.SiteHints,
+		"list_fold":      f.ListFold,
 	}
 }
 
-func (u *uiExecution) playbook() string {
-	_, hasBrowser := u.endpoints["browser"]
-	_, hasComputer := u.endpoints["computer"]
-	if u.features.GuideV2 {
-		return buildUIPlaybookV2ForSession(u.targetOS(), hasBrowser, hasComputer, u.features, u.phoneBrowser)
-	}
-	return buildUIPlaybookForSession(u.targetOS(), hasBrowser, hasComputer, u.phoneBrowser)
+func (u *uiExecution) currentOperationSpec() provider.OperationSpec {
+	u.specMu.RLock()
+	defer u.specMu.RUnlock()
+	return u.operationSpec
 }
 
-func (u *uiExecution) playbookForCall(receipts []uiDispatchReceipt) string {
-	_, hasBrowser := u.endpoints["browser"]
-	_, hasComputer := u.endpoints["computer"]
-	if !u.features.GuideV2 {
-		if u.guideInjected {
-			return ""
-		}
-		u.guideInjected = true
-		u.guideBrowserInjected = hasBrowser
-		u.guideComputerInjected = hasComputer
-		return u.playbook()
-	}
-	usedBrowser := false
-	usedComputer := false
-	for _, r := range receipts {
-		switch r.Server {
-		case "browser":
-			usedBrowser = true
-		case "computer":
-			usedComputer = true
-		}
-	}
-	if !u.guideInjected {
-		u.guideInjected = true
-		wantBrowser := hasBrowser
-		wantComputer := hasComputer
-		if usedBrowser && !usedComputer {
-			wantComputer = false
-		} else if usedComputer && !usedBrowser {
-			wantBrowser = false
-		}
-		u.guideBrowserInjected = wantBrowser
-		u.guideComputerInjected = wantComputer
-		return buildUIPlaybookV2ForSession(u.targetOS(), wantBrowser, wantComputer, u.features, u.phoneBrowser)
-	}
-	var extra []string
-	if usedBrowser && hasBrowser && !u.guideBrowserInjected {
-		u.guideBrowserInjected = true
-		extra = append(extra, buildUIPlaybookSurfaceSection(u.targetOS(), "browser", u.features, u.phoneBrowser))
-	}
-	if usedComputer && hasComputer && !u.guideComputerInjected {
-		u.guideComputerInjected = true
-		extra = append(extra, buildUIPlaybookSurfaceSection(u.targetOS(), "computer", u.features, u.phoneBrowser))
-	}
-	return strings.Join(extra, "\n\n")
+func (u *uiExecution) setOperationSpec(spec provider.OperationSpec) {
+	u.specMu.Lock()
+	u.operationSpec = spec
+	u.specMu.Unlock()
 }
 
 func (u *uiExecution) call(ctx context.Context, name string, args json.RawMessage) (json.RawMessage, error) {
@@ -615,6 +608,11 @@ func (u *uiExecution) call(ctx context.Context, name string, args json.RawMessag
 		u.guideComputerInjected = false
 		u.injectedAppHints = nil
 		u.lastAppHintKey = ""
+		u.lastLearnedTargetKey = ""
+		u.lastHintPID = 0
+		u.lastHintWID = 0
+		u.lastHintSharedHostPID = false
+		u.pendingQuirks = nil
 		u.pendingAppHints = nil
 		u.injectedTakeoverHints = nil
 		u.lastTakeoverHintBundle = ""
@@ -622,6 +620,8 @@ func (u *uiExecution) call(ctx context.Context, name string, args json.RawMessag
 		u.pendingTakeoverHints = nil
 		u.saveReceipts.Reset()
 		u.ledger.Reset()
+		u.noopTracker.ResetBaseline()
+		u.advisor.ResetObservation()
 		u.pendingInvalidateAllWindows = false
 		return uiTextResult(map[string]any{"reset": true, "generation": u.engine.Generation(), "unknown_actions": u.unknown}), nil
 	}
@@ -682,9 +682,13 @@ func (u *uiExecution) call(ctx context.Context, name string, args json.RawMessag
 	u.lastDriverCircuitBreaker = false
 	u.lastDriverOccluder = nil
 	u.lastDriverWindowOcclusion = nil
+	u.lastDriverEscalationHint = nil
 	u.browserDispatched = false
 	u.visualTransformed = false
 	u.lastResults = map[string]json.RawMessage{}
+	preSaveVerifiedCount := u.saveReceipts.VerifiedCount()
+	u.noopTracker.BeginTurn()
+	u.advisor.BeginTurn()
 	u.syncImageGeneration(u.engine.Generation(), false)
 	if u.pendingInvalidateAllWindows {
 		invalidateWindows = []string{"*"}
@@ -715,10 +719,11 @@ func (u *uiExecution) call(ctx context.Context, name string, args json.RawMessag
 	}
 	hasRetainedImage := outputHasRetainedImage(result.Output) || u.visualTransformed
 	isPureHelp := u.helpCalled && isPureUIHelpScript(input.Code)
+	isAdvisorLookup := u.advisor.askedInCurrentTurn
 	// console.log() and plain-text ui.emit() populate result.Output without
 	// executing any browser/desktop action; only driver receipts, retained
-	// image handles, or pure ui.help() calls count as non-zero-action work.
-	isZeroAction := err == nil && len(u.receipts) == 0 && !isPureHelp && !hasRetainedImage
+	// image handles, bounded ui.advise() calls, or pure ui.help() calls count as non-zero-action work.
+	isZeroAction := err == nil && len(u.receipts) == 0 && !isPureHelp && !isAdvisorLookup && !hasRetainedImage
 	if isZeroAction {
 		u.noActionStreak++
 		sameNoAction := u.noActionStreak >= 2 && codeHash == u.lastNoActionHash
@@ -743,7 +748,7 @@ func (u *uiExecution) call(ctx context.Context, name string, args json.RawMessag
 			summary["ui_guide"] = guide
 		}
 	}
-	if u.features.AppHints && len(u.pendingAppHints) > 0 {
+	if (u.features.AppHints || u.features.SiteHints) && len(u.pendingAppHints) > 0 {
 		summary["app_hint"] = strings.Join(u.pendingAppHints, "\n")
 	}
 	if len(u.pendingTakeoverHints) > 0 {
@@ -759,6 +764,8 @@ func (u *uiExecution) call(ctx context.Context, name string, args json.RawMessag
 		summary["state_reset"] = true
 		summary["current_generation"] = current
 	}
+	var turnErrCode string
+	var turnEscalation string
 	if err != nil {
 		// Only count deterministic script failures toward loop guard; transient
 		// driver errors, timeouts, busy locks, or cancellations must remain retryable.
@@ -785,6 +792,7 @@ func (u *uiExecution) call(ctx context.Context, name string, args json.RawMessag
 		errCircuitBreaker := false
 		var errOccluder json.RawMessage
 		var errWindowOcclusion json.RawMessage
+		var errEscalationHint *UIEscalationHint
 		classErr := err
 		trustedExpectation := normalizeBoundedExpectation(result.Expectation)
 		hasTrustedExpectation := len(trustedExpectation) > 0
@@ -799,6 +807,7 @@ func (u *uiExecution) call(ctx context.Context, name string, args json.RawMessag
 				errCircuitBreaker = u.lastDriverCircuitBreaker
 				errOccluder = u.lastDriverOccluder
 				errWindowOcclusion = u.lastDriverWindowOcclusion
+				errEscalationHint = u.lastDriverEscalationHint
 			}
 		}
 		if errCode == "" {
@@ -817,8 +826,16 @@ func (u *uiExecution) call(ctx context.Context, name string, args json.RawMessag
 			escalation = "ask_user"
 		}
 		summary["escalation"] = escalation
+		turnEscalation = escalation
 		if errCode != "" {
 			summary["error_code"] = errCode
+			turnErrCode = errCode
+		}
+		switch errCode {
+		case "COMPUTER_KEYS_REFUSED":
+			u.notePendingUIQuirk(quirkKeysRefusedSetValue)
+		case "COMPUTER_TARGET_OCCLUDED":
+			u.notePendingUIQuirk(quirkTargetOccludedScroll)
 		}
 		if errSubcode != "" {
 			summary["driver_subcode"] = errSubcode
@@ -844,6 +861,12 @@ func (u *uiExecution) call(ctx context.Context, name string, args json.RawMessag
 		if errCode == "COMPUTER_WINDOW_OCCLUDED" && len(errWindowOcclusion) > 0 {
 			summary["window_occlusion"] = errWindowOcclusion
 		}
+		if errEscalationHint != nil {
+			summary["escalation_hint"] = errEscalationHint
+			if errEscalationHint.RetryAfterMS > 0 {
+				summary["retry_after_ms"] = errEscalationHint.RetryAfterMS
+			}
+		}
 		if hasTrustedExpectation {
 			summary["expectation"] = trustedExpectation
 		}
@@ -867,6 +890,17 @@ func (u *uiExecution) call(ctx context.Context, name string, args json.RawMessag
 		u.failPairStreak = 0
 		u.failErrStreak = 0
 	}
+	saveVerifiedInTurn := u.saveReceipts.VerifiedCount() > preSaveVerifiedCount
+	noChangeStreak, silentNoOp := u.noopTracker.FinalizeTurn(u.features.NoOpHeal, err, saveVerifiedInTurn)
+	if silentNoOp {
+		summary["no_change_streak"] = noChangeStreak
+		summary["no_op_warning"] = silentNoOpWarningText
+		u.notePendingUIQuirk(quirkSilentClickFallback)
+	} else if err == nil && (u.noopTracker.turnSawMutation || saveVerifiedInTurn) {
+		u.commitRecoveredUIQuirk()
+	}
+	u.advisor.ObserveTurnOutcome(err, turnErrCode, turnEscalation)
+	u.advisor.RecordTurnReceipt(u.receipts, turnErrCode, noChangeStreak, &u.ledger)
 	content := []json.RawMessage{}
 	expandedBytes := 0
 	hasImage := false
@@ -912,9 +946,11 @@ func (u *uiExecution) call(ctx context.Context, name string, args json.RawMessag
 	// are stripped from the JSON value.
 	shown := summary
 	var value string
+	var deliveredObsText string
 	returnedTextCapped := false
 	if bytes.HasPrefix(result.Value, []byte(`"`)) && json.Unmarshal(result.Value, &value) == nil {
 		capped := capReturnedText(value, maxReturnedTextBytes)
+		deliveredObsText = capped
 		plain, _ := json.Marshal(map[string]string{"type": "text", "text": capped})
 		content = append(content, plain)
 		if capped != value {
@@ -924,6 +960,7 @@ func (u *uiExecution) call(ctx context.Context, name string, args json.RawMessag
 		shown = maps.Clone(summary)
 		shown["value"] = "returned text shown above"
 	} else if obsText, dedupVal, shownVal, capped, ok := compactReturnedObservationDetailed(result.Value, maxReturnedTextBytes, false, false); ok {
+		deliveredObsText = obsText
 		plain, _ := json.Marshal(map[string]string{"type": "text", "text": obsText})
 		content = append(content, plain)
 		returnedTextCapped = capped
@@ -931,12 +968,29 @@ func (u *uiExecution) call(ctx context.Context, name string, args json.RawMessag
 		shown = maps.Clone(summary)
 		shown["value"] = shownVal
 	} else if obsText, dedupVal, shownVal, capped, ok := compactReturnedSoftExpect(result.Value); ok {
+		deliveredObsText = obsText
 		plain, _ := json.Marshal(map[string]string{"type": "text", "text": obsText})
 		content = append(content, plain)
 		returnedTextCapped = capped
 		summary["value"] = dedupVal
 		shown = maps.Clone(summary)
 		shown["value"] = shownVal
+	}
+	advisorBlock := u.advisor.inTurnGuidance
+	if advisorBlock == "" && u.shouldTriggerPassiveAdvisor(err, turnErrCode, turnEscalation, silentNoOp, noChangeStreak) {
+		impasse := "Two consecutive interactive UI turns produced zero observable state change."
+		if err != nil {
+			impasse = stripAutoViewContext(err.Error())
+		}
+		advisorBlock, _ = u.runAdvisorEscalation(outer, impasse, turnErrCode, deliveredObsText)
+		u.advisor.callsUsed++
+		u.advisor.lastCallTurnSeq = u.advisor.actionTurnSeq
+	}
+	if advisorBlock != "" {
+		summary["advisor_guidance"] = advisorBlock
+		if shown != nil {
+			shown["advisor_guidance"] = advisorBlock
+		}
 	}
 	if u.features.Mask {
 		if ledgerBlock := u.ledger.FormatBlock(u.saveReceipts.LastVerified()); ledgerBlock != "" {
@@ -2141,6 +2195,7 @@ var knownUILogErrorCodes = map[string]bool{
 	"COMPUTER_EXPECTATION_FAILED":     true,
 	"COMPUTER_INPUT_NOT_SENT":         true,
 	"COMPUTER_USER_TOOK_OVER":         true,
+	"COMPUTER_FOREGROUND_LEASE_HELD":  true,
 	"COMPUTER_TARGET_REQUIRED":        true,
 	"COMPUTER_TARGET_OCCLUDED":        true,
 	"COMPUTER_WINDOW_OCCLUDED":        true,
@@ -2217,6 +2272,7 @@ func (u *uiExecution) dispatch(ctx context.Context, call uiruntime.Call) (output
 	structuredCircuitBreaker := false
 	var structuredOccluder json.RawMessage
 	var structuredWindowOcclusion json.RawMessage
+	var structuredEscalationHint *UIEscalationHint
 	skipDriverFailed := false
 	defer func() {
 		if err != nil && !skipDriverFailed {
@@ -2227,6 +2283,7 @@ func (u *uiExecution) dispatch(ctx context.Context, call uiruntime.Call) (output
 			u.lastDriverCircuitBreaker = structuredCircuitBreaker
 			u.lastDriverOccluder = structuredOccluder
 			u.lastDriverWindowOcclusion = structuredWindowOcclusion
+			u.lastDriverEscalationHint = structuredEscalationHint
 			if structuredCode != "" {
 				u.lastDriverCode = structuredCode
 			} else if code := extractUIErrorCode(err.Error()); code != "" {
@@ -2257,6 +2314,10 @@ func (u *uiExecution) dispatch(ctx context.Context, call uiruntime.Call) (output
 	if call.Namespace == "memo" {
 		skipDriverFailed = true
 		return u.handleMemoCall(call.Method, call.Arguments)
+	}
+	if call.Namespace == "advisor" {
+		skipDriverFailed = true
+		return u.handleAdvisorCall(ctx, call.Method, call.Arguments)
 	}
 	endpoint, ok := u.endpoints[call.Namespace]
 	if !ok {
@@ -2496,6 +2557,7 @@ func (u *uiExecution) dispatch(ctx context.Context, call uiruntime.Call) (output
 		Error           cuaStructuredError `json:"error"`
 		Occluder        json.RawMessage    `json:"occluder"`
 		WindowOcclusion json.RawMessage    `json:"window_occlusion"`
+		EscalationHint  *UIEscalationHint  `json:"escalation_hint"`
 		Snapshot        string             `json:"snapshot"`
 		ErrorReason     string             `json:"error_reason"`
 		DriverSubcode   string             `json:"driver_subcode"`
@@ -2546,6 +2608,9 @@ func (u *uiExecution) dispatch(ctx context.Context, call uiruntime.Call) (output
 		if call.Namespace == "computer" && structuredCode == "COMPUTER_WINDOW_OCCLUDED" {
 			structuredWindowOcclusion = parseValidatedWindowOcclusion(structured.WindowOcclusion)
 		}
+		if call.Namespace == "computer" && structured.EscalationHint != nil {
+			structuredEscalationHint = parseValidatedEscalationHint(structured.EscalationHint)
+		}
 		callErr := fmt.Errorf("UI tool failed: %s", text)
 		if structured.ErrorReason == "front_window_blocked" {
 			callErr = classifiedUIError{err: callErr, sentinels: []error{uiruntime.ErrFrontWindowBlocked}}
@@ -2560,11 +2625,31 @@ func (u *uiExecution) dispatch(ctx context.Context, call uiruntime.Call) (output
 			if len(snap) > 16384 {
 				snap = snap[:16384]
 			}
+			u.advisor.RecordLatestObservation(endpoint.Name, snap)
 			callErr = uiruntime.WithErrorSnapshot(callErr, snap)
+		} else if len(envelope.Content) > 0 {
+			errParts := make([]string, 0, len(envelope.Content))
+			for _, c := range envelope.Content {
+				if c.Text != "" {
+					errParts = append(errParts, c.Text)
+				}
+			}
+			if _, errNoChange, errDiff, errHasObs, errObsText := fingerprintUIObservationParts(errParts, envelope.Meta.PageURL); errHasObs && !errNoChange && !errDiff && errObsText != "" {
+				u.advisor.RecordLatestObservation(endpoint.Name, errObsText)
+			}
 		}
 		return nil, callErr
 	}
 	u.receipts[index].Status = "confirmed"
+	textParts := make([]string, 0, len(envelope.Content))
+	for _, c := range envelope.Content {
+		if c.Text != "" {
+			textParts = append(textParts, c.Text)
+		}
+	}
+	if matchedObs := u.noopTracker.RecordConfirmedDispatchParts(endpoint.Name, name, textParts, envelope.Meta.PageURL); matchedObs != "" {
+		u.advisor.RecordLatestObservation(endpoint.Name, matchedObs)
+	}
 	if u.phoneOperation != nil && endpoint.Name == "computer" && name == "report_blocker" && structured.Takeover == "pending" {
 		u.phoneCheck = bytes.Clone(call.Arguments)
 	}
@@ -2574,23 +2659,35 @@ func (u *uiExecution) dispatch(ctx context.Context, call uiruntime.Call) (output
 		u.viewportObservation = envelope.Meta.ViewportObservation
 		if envelope.Meta.PageURL != "" {
 			u.ledger.RecordPageURL(envelope.Meta.PageURL)
+			u.observeSiteHint(envelope.Meta.PageURL)
+		} else if validObject {
+			var nav struct {
+				URL string `json:"url"`
+			}
+			if json.Unmarshal(call.Arguments, &nav) == nil && nav.URL != "" {
+				u.observeSiteHint(nav.URL)
+			}
 		}
 	}
 	if err == nil && call.Namespace == "computer" && validObject {
 		var target struct {
-			PID      float64 `json:"pid"`
-			WindowID float64 `json:"window_id"`
-			App      string  `json:"app"`
-			Name     string  `json:"name"`
+			PID         float64 `json:"pid"`
+			WindowID    float64 `json:"window_id"`
+			App         string  `json:"app"`
+			Application string  `json:"application"`
+			Name        string  `json:"name"`
 		}
 		if json.Unmarshal(call.Arguments, &target) == nil && (target.PID > 0 || target.WindowID > 0) {
 			appName := target.App
 			if appName == "" {
+				appName = target.Application
+			}
+			if appName == "" && name == "launch_app" {
 				appName = target.Name
 			}
 			u.ledger.RecordDesktopWindow(int(target.PID), int64(target.WindowID), appName)
 		}
-		u.observeAppHint(ctx, call.Arguments, retained)
+		u.observeComputerAppHint(ctx, name, call.Arguments, retained)
 	}
 	if err == nil && len(retained) <= 262144 {
 		u.lastResults[endpoint.Name] = retained
@@ -2895,9 +2992,21 @@ func (u *uiExecution) helpWithArgs(ctx context.Context, topic string, rawArgs js
 		// re-emits the active canonical app hint once.
 		u.injectedAppHints = nil
 		u.injectedTakeoverHints = nil
-		if u.features.AppHints && u.lastAppHintKey != "" {
-			if hint, ok := lookupAppHintByKey(u.targetOS(), u.lastAppHintKey); ok {
-				resp["app_hint"] = hint
+		if (u.features.AppHints || u.features.SiteHints) && u.lastAppHintKey != "" {
+			var baseHint string
+			var ok bool
+			if u.features.AppHints {
+				baseHint, ok = lookupAppHintByKey(u.targetOS(), u.lastAppHintKey)
+			}
+			if !ok && u.features.SiteHints {
+				baseHint, ok = lookupStaticSiteHintByKey(u.lastAppHintKey)
+			}
+			learnedText := ""
+			if u.features.SiteHints && u.manager != nil && u.lastLearnedTargetKey != "" {
+				learnedText = u.manager.LearnedUIHintText(u.tenantID, u.ownerActorID, u.lastLearnedTargetKey)
+			}
+			if combined := combineBoundedUIHint(baseHint, learnedText); (ok || learnedText != "") && combined != "" {
+				resp["app_hint"] = combined
 				u.injectedAppHints = map[string]bool{u.lastAppHintKey: true}
 			}
 		}
@@ -2987,89 +3096,16 @@ func (u *uiExecution) helpWithArgs(ctx context.Context, topic string, rawArgs js
 	return json.Marshal(map[string]any{"namespace": topic, "methods": listed})
 }
 
-// compactHelpMethods trims verbose schema prose from ui.help responses so
-// inspecting driver methods stays compact (~1.2K tokens instead of ~8.5K) and
-// never crowds out 16K-32K local-model context windows.
-func compactHelpMethods(topic string, methods []tool) []tool {
-	listed := make([]tool, len(methods))
-	for i, m := range methods {
-		if topic == "browser" {
-			m.Name = strings.TrimPrefix(m.Name, "browser_")
-		}
-		m.Description = compactHelpText(m.Description, 100)
-		m.InputSchema = compactHelpSchema(m.InputSchema)
-		listed[i] = m
+func validateUIDriverCatalogTools(tools []tool) error {
+	if tools == nil {
+		return errors.New("UI driver catalog is unavailable")
 	}
-	return listed
-}
-
-func compactHelpText(text string, maxBytes int) string {
-	trimmed := strings.TrimSpace(text)
-	if trimmed == "" {
-		return ""
-	}
-	if nl := strings.IndexByte(trimmed, '\n'); nl >= 0 {
-		trimmed = strings.TrimSpace(trimmed[:nl])
-	}
-	if idx := strings.Index(trimmed, ". "); idx > 0 && idx+1 <= maxBytes {
-		return trimmed[:idx+1]
-	}
-	if len(trimmed) <= maxBytes {
-		return trimmed
-	}
-	cut := maxBytes
-	for cut > 0 && !utf8.RuneStart(trimmed[cut]) {
-		cut--
-	}
-	if sp := strings.LastIndexByte(trimmed[:cut], ' '); sp > maxBytes/2 {
-		cut = sp
-	}
-	return strings.TrimRight(trimmed[:cut], " ,;:") + "..."
-}
-
-func compactHelpSchema(raw json.RawMessage) json.RawMessage {
-	if len(raw) == 0 {
-		return raw
-	}
-	var schema any
-	if json.Unmarshal(raw, &schema) != nil {
-		return raw
-	}
-	compactHelpSchemaNode(schema)
-	encoded, err := json.Marshal(schema)
-	if err != nil {
-		return raw
-	}
-	return encoded
-}
-
-func compactHelpSchemaNode(node any) {
-	switch v := node.(type) {
-	case map[string]any:
-		if _, isBool := v["additionalProperties"].(bool); isBool {
-			delete(v, "additionalProperties")
-		}
-		delete(v, "description")
-		delete(v, "title")
-		for key, child := range v {
-			switch key {
-			case "enum", "const", "default", "examples":
-				continue
-			case "properties", "patternProperties", "$defs", "definitions":
-				if container, ok := child.(map[string]any); ok {
-					for _, sub := range container {
-						compactHelpSchemaNode(sub)
-					}
-					continue
-				}
-			}
-			compactHelpSchemaNode(child)
-		}
-	case []any:
-		for _, item := range v {
-			compactHelpSchemaNode(item)
+	for _, method := range tools {
+		if method.Name == "browser_run_code_unsafe" || method.Name == "ui_exec" || method.Name == "ui_reset" {
+			return errors.New("unexpected UI driver capability")
 		}
 	}
+	return nil
 }
 
 func (u *uiExecution) catalog(ctx context.Context, endpoint mcpproxy.ToolEndpoint) ([]tool, error) {
@@ -3087,13 +3123,11 @@ func (u *uiExecution) catalog(ctx context.Context, endpoint mcpproxy.ToolEndpoin
 	var result struct {
 		Tools []tool `json:"tools"`
 	}
-	if json.Unmarshal(raw, &result) != nil || result.Tools == nil {
+	if json.Unmarshal(raw, &result) != nil {
 		return nil, errors.New("UI driver catalog is unavailable")
 	}
-	for _, method := range result.Tools {
-		if method.Name == "browser_run_code_unsafe" || method.Name == "ui_exec" || method.Name == "ui_reset" {
-			return nil, errors.New("unexpected UI driver capability")
-		}
+	if err := validateUIDriverCatalogTools(result.Tools); err != nil {
+		return nil, err
 	}
 	u.catalogs[endpoint.Name] = result.Tools
 	return result.Tools, nil

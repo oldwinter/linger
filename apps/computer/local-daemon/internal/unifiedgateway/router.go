@@ -17,10 +17,10 @@ func (s *Service) buildGatewayHandler() http.Handler {
 			return
 		}
 
-		lanEffective, port, boundLANIPs, cfg, expectedKey := s.runtimeSecuritySnapshot()
+		secSnap := s.runtimeSecuritySnapshot()
 
 		// Reject DNS rebinding via unapproved Host headers.
-		if !isHostAllowed(r.Host, port, lanEffective, boundLANIPs) {
+		if !isHostAllowed(r.Host, secSnap.port, secSnap.lanEffective, secSnap.boundLANIPs) {
 			writeProtocolError(w, proto, http.StatusForbidden, "permission_error", "host_forbidden", "Forbidden Host header.")
 			s.recordBlockedMetric("metadata", "host_forbidden", "blocked", http.StatusForbidden)
 			return
@@ -29,9 +29,9 @@ func (s *Service) buildGatewayHandler() http.Handler {
 		// Determine network boundary from peer IP and listener socket boundary.
 		// Requests arriving on a LAN listener NEVER downgrade to "local".
 		listenerBoundary, _ := r.Context().Value(listenerBoundaryKey{}).(string)
-		boundary, peerOK := classifyPeer(r.RemoteAddr, lanEffective)
+		boundary, peerOK := classifyPeer(r.RemoteAddr, secSnap.lanEffective)
 		if listenerBoundary == listenerBoundaryLAN {
-			if !lanEffective {
+			if !secSnap.lanEffective {
 				peerOK = false
 			} else if peerOK {
 				boundary = listenerBoundaryLAN
@@ -56,11 +56,13 @@ func (s *Service) buildGatewayHandler() http.Handler {
 		}
 
 		// Constant-time API key authentication.
-		if !authenticate(r, boundary, cfg, expectedKey) {
+		allowed, authenticated := authenticate(r, boundary, secSnap.cfg, secSnap.key)
+		if !allowed {
 			writeProtocolError(w, proto, http.StatusUnauthorized, "authentication_error", "invalid_api_key", "Missing or invalid API key.")
 			s.recordBlockedMetric("metadata", "auth_failed", boundary, http.StatusUnauthorized)
 			return
 		}
+		r = r.WithContext(withInboundMeshHop(r.Context(), r.Header))
 
 		s.activeRequests.Add(1)
 		s.notifyActivityChange()
@@ -94,7 +96,12 @@ func (s *Service) buildGatewayHandler() http.Handler {
 				writeProtocolError(w, protoOpenAIResponses, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed.")
 				return
 			}
-			s.handleResponses(w, r, boundary)
+			s.handleResponses(w, r, responsesAuthContext{
+				boundary:      boundary,
+				authenticated: authenticated,
+				keyVersion:    secSnap.keyVersion,
+				storeEpoch:    secSnap.storeEpochs.forBoundary(boundary),
+			})
 		case r.URL.Path == "/v1/messages":
 			if r.Method != http.MethodPost {
 				writeProtocolError(w, protoAnthropic, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed.")

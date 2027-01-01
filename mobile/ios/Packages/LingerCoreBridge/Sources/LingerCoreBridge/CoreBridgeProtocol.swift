@@ -77,6 +77,7 @@ public actor MockCoreBridge: CoreBridgeClient {
     private var dispatches = 0
     private var snapshots = 0
     private var dispatchedHistory: [(type: String, payload: JSONValue?)] = []
+    private var dispatchedWorkspaceHistory: [(type: String, payload: JSONValue?, scope: String?, generation: UInt64?)] = []
 
     public var prefs = AppPreferencesDTO()
     public var simulateNativeActive = false
@@ -111,6 +112,82 @@ public actor MockCoreBridge: CoreBridgeClient {
     public var nextErrorByAction: [String: (code: String, message: String)] = [:]
     public var pendingPairUri: String = ""
     public var pendingDeepLink: String = ""
+    public var personalPulseMoments: [PersonalMomentItemDTO] = [
+        PersonalMomentItemDTO(
+            key: "mock_mom_goal_1",
+            category: "goal_proof",
+            kind: "checkpoint_ready",
+            title: "Release checkpoint ready to verify",
+            summary: "CoreBridge contract parity and mobile build checks passed cleanly overnight.",
+            timestamp: "2026-12-29T06:40:00Z",
+            sourceLabel: "Goal progress",
+            isNew: true,
+            priorityScore: 94,
+            topicSignature: "mobile-release-checkpoint"
+        ),
+        PersonalMomentItemDTO(
+            key: "mock_mom_meeting_2",
+            category: "reflections",
+            kind: "meeting_digest",
+            title: "Product review wrapped with two crisp UX decisions",
+            summary: "Keep 1-tap feedback calm and offer instant undo whenever a topic is quieted for 30 days.",
+            timestamp: "2026-12-29T06:00:00Z",
+            sourceLabel: "Meeting notes",
+            isNew: true,
+            priorityScore: 86,
+            topicSignature: "product-review-ux"
+        ),
+        PersonalMomentItemDTO(
+            key: "mock_mom_agent_3",
+            category: "agent_work",
+            kind: "work_completed",
+            title: "Another Me completed the overnight dependency check",
+            summary: "All local packages verified with zero high-severity advisories.",
+            timestamp: "2026-12-29T04:15:00Z",
+            sourceLabel: "Tasks",
+            priorityScore: 75,
+            topicSignature: "overnight-dependency-check"
+        ),
+    ]
+    public var personalPulseOverflowMoments: [PersonalMomentItemDTO] = [
+        PersonalMomentItemDTO(
+            key: "mock_mom_overflow_4",
+            category: "reflections",
+            kind: "pocket_reflection",
+            title: "Note from Tuesday: revisit quiet hours copy",
+            summary: "Shorten morning schedule helper text before public rollout.",
+            timestamp: "2026-12-28T19:00:00Z",
+            sourceLabel: "Pocket Notes",
+            priorityScore: 48,
+            topicSignature: "quiet-hours-copy"
+        ),
+    ]
+    public var personalPulseCuration = PersonalPulseCurationDTO(
+        focusPrompt: "Prioritize mobile shipping blockers and customer feedback",
+        mutedTopics: ["Daily dependency bumps", "Newsletter roundups"],
+        autoNightlyEnabled: true,
+        localMorningHour: 8,
+        timezone: "UTC",
+        updatedAt: "2026-12-29T06:00:00Z"
+    )
+    public var personalPulseIdeas: [PersonalIdeaDTO] = []
+    public var mockPulseCurationLoadFails: Bool = false
+    public var mockPulseSaveToPocketFails: Bool = false
+    public var mockPulseGeneratingRemaining: Int = 0
+    public var voiceVocabularySettings = VoiceVocabularySettingsDTO(
+        customVocabulary: ["Linger", "CoreBridge", "Soniox", "LiveKit"],
+        spokenLanguages: ["en", "zh"],
+        summaryOutputLanguage: "auto_dominant",
+        legacyLanguage: "auto",
+        updatedAt: "2026-12-30T00:00:00Z"
+    )
+    public var voiceVocabularyWikiSuggestions: [VoiceVocabularyWikiSuggestionDTO] = [
+        VoiceVocabularyWikiSuggestionDTO(term: "Linger", sourceKind: "project", pageId: "mock_wiki_1", pageTitle: "Linger Architecture", alreadyInVocabulary: true),
+        VoiceVocabularyWikiSuggestionDTO(term: "TeamHub", sourceKind: "project", pageId: "mock_wiki_2", pageTitle: "TeamHub Service Guide", alreadyInVocabulary: false),
+        VoiceVocabularyWikiSuggestionDTO(term: "Noise XK", sourceKind: "glossary", pageId: "mock_wiki_3", pageTitle: "Relay Security Spec", alreadyInVocabulary: false),
+        VoiceVocabularyWikiSuggestionDTO(term: "Alex Rivera", sourceKind: "contact", pageId: "mock_wiki_4", pageTitle: "Core Contacts", alreadyInVocabulary: false),
+        VoiceVocabularyWikiSuggestionDTO(term: "Northstar Labs", sourceKind: "client", pageId: "mock_wiki_5", pageTitle: "Q4 Client Brief", alreadyInVocabulary: false),
+    ]
 
     public init(
         hosts: [HostProfileDTO] = [
@@ -152,6 +229,7 @@ public actor MockCoreBridge: CoreBridgeClient {
     ) {
         self.hosts = hosts
         self.activeHostId = hosts.first?.id
+        self.prefs.activeHostId = self.activeHostId
         self.discovered = [
             DiscoveredHostDTO(
                 instanceName: "Studio Mac._linger._tcp.local.",
@@ -257,6 +335,31 @@ public actor MockCoreBridge: CoreBridgeClient {
         dispatchedHistory.map(\.type)
     }
 
+    public func recordedWorkspaceDispatches() -> [(type: String, payload: JSONValue?, scope: String?, generation: UInt64?)] {
+        dispatchedWorkspaceHistory
+    }
+
+    public func setPulseMockOptions(
+        curationLoadFails: Bool? = nil,
+        saveToPocketFails: Bool? = nil,
+        generatingRemaining: Int? = nil,
+        curationTimezone: String? = nil
+    ) {
+        if let curationLoadFails { mockPulseCurationLoadFails = curationLoadFails }
+        if let saveToPocketFails { mockPulseSaveToPocketFails = saveToPocketFails }
+        if let generatingRemaining { mockPulseGeneratingRemaining = generatingRemaining }
+        if let curationTimezone {
+            personalPulseCuration = PersonalPulseCurationDTO(
+                focusPrompt: personalPulseCuration.focusPrompt,
+                mutedTopics: personalPulseCuration.mutedTopics,
+                autoNightlyEnabled: personalPulseCuration.autoNightlyEnabled,
+                localMorningHour: personalPulseCuration.localMorningHour,
+                timezone: curationTimezone,
+                updatedAt: personalPulseCuration.updatedAt
+            )
+        }
+    }
+
     public func start(config: StartConfigDTO) async throws {
         running = true
         demoMode = config.demoMode
@@ -266,7 +369,62 @@ public actor MockCoreBridge: CoreBridgeClient {
         rev += 1
     }
 
+    /// Dispatches an action using a raw JSON wire string so duplicate case-folded keys
+    /// preserve exact RFC 8259 wire order matching Go `corebridge` (`encoding/json.Unmarshal`).
+    public func dispatchRawJSON(
+        type: String,
+        rawJSONPayload: String?,
+        id: String? = nil
+    ) async -> ActionResponseDTO {
+        let trimmed = rawJSONPayload?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let orderedPayload: OrderedJSONValue?
+        if trimmed.isEmpty {
+            orderedPayload = nil
+        } else {
+            guard let parsed = Self.parseOrderedJSON(Data(trimmed.utf8)) else {
+                dispatches += 1
+                rev += 1
+                dispatchedHistory.append((type, nil))
+                return ActionResponseDTO(id: id, ok: false, rev: rev, code: "INVALID_PAYLOAD", message: "invalid JSON payload")
+            }
+            orderedPayload = parsed
+        }
+        return await dispatchInternal(
+            type: type,
+            payload: orderedPayload?.toJSONValue(),
+            orderedPayload: orderedPayload,
+            id: id
+        )
+    }
+
     public func dispatch(type: String, payload: JSONValue?, id: String?) async -> ActionResponseDTO {
+        await dispatchInternal(
+            type: type,
+            payload: payload,
+            orderedPayload: payload.map(OrderedJSONValue.fromJSONValue),
+            id: id
+        )
+    }
+
+    public func dispatch(type: String, payload: JSONValue?, workspace: WorkspaceLease) async -> ActionResponseDTO {
+        guard workspace.isCurrent else {
+            return ActionResponseDTO(ok: false, rev: rev, code: "WORKSPACE_CHANGED", message: "workspace changed")
+        }
+        dispatchedWorkspaceHistory.append((type: type, payload: payload, scope: workspace.scope, generation: workspace.generation))
+        return await dispatchInternal(
+            type: type,
+            payload: payload,
+            orderedPayload: payload.map(OrderedJSONValue.fromJSONValue),
+            id: nil
+        )
+    }
+
+    private func dispatchInternal(
+        type: String,
+        payload: JSONValue?,
+        orderedPayload: OrderedJSONValue?,
+        id: String?
+    ) async -> ActionResponseDTO {
         dispatches += 1
         rev += 1
         dispatchedHistory.append((type, payload))
@@ -277,15 +435,55 @@ public actor MockCoreBridge: CoreBridgeClient {
 
         switch type {
         case "prefs.setTheme":
-            if let next = payload?.objectValue?["theme"]?.stringValue { prefs.theme = next }
+            guard let decoded = Self.decodeOrderedMockPayload(
+                orderedPayload,
+                as: MockSetThemePayload.self,
+                schema: Self.setThemePayloadSchema,
+                emptyDefault: MockSetThemePayload(theme: nil)
+            ) else {
+                return ActionResponseDTO(id: id, ok: false, rev: rev, code: "INVALID_PAYLOAD", message: "invalid theme payload")
+            }
+            prefs.theme = Self.normalizeThemePreference(decoded.theme ?? "")
         case "prefs.setLanguage":
-            if let next = payload?.objectValue?["language"]?.stringValue { prefs.language = next }
+            guard let decoded = Self.decodeOrderedMockPayload(
+                orderedPayload,
+                as: MockSetLanguagePayload.self,
+                schema: Self.setLanguagePayloadSchema,
+                emptyDefault: MockSetLanguagePayload(language: nil)
+            ) else {
+                return ActionResponseDTO(id: id, ok: false, rev: rev, code: "INVALID_PAYLOAD", message: "invalid language payload")
+            }
+            prefs.language = Self.normalizeLanguagePreference(decoded.language ?? "")
         case "prefs.setHaptics":
             if let enabled = payload?.objectValue?["enabled"]?.boolValue { prefs.hapticsDisabled = !enabled }
         case "prefs.setBiometric":
             if let enabled = payload?.objectValue?["enabled"]?.boolValue { prefs.biometricLock = enabled }
         case "prefs.setComposerReturnSends":
             if let enabled = payload?.objectValue?["enabled"]?.boolValue { prefs.composerReturnSends = enabled }
+        case "prefs.update":
+            // Mirror Go corebridge (`bridge.go:1869` + `state/store.go:1018` + `config/store.go:179,1380`):
+            // apply JSON object members in exact wire order matching Go `encoding/json.Unmarshal`
+            // (case-insensitive struct tags, later non-null key overwrites earlier key, JSON `null`
+            // is a no-op on already-populated fields, nested structs merge in wire order, any
+            // wrong-typed occurrence fails with INVALID_PAYLOAD without mutating prefs), normalize
+            // absent/all-null theme and language to "system", and preserve existing `prefs.activeHostId`.
+            guard let decoded = Self.decodeOrderedMockPayload(
+                orderedPayload,
+                as: MockAppPreferencesUpdatePayload.self,
+                schema: Self.appPreferencesUpdateSchema,
+                emptyDefault: MockAppPreferencesUpdatePayload()
+            ) else {
+                return ActionResponseDTO(id: id, ok: false, rev: rev, code: "INVALID_PAYLOAD", message: "invalid prefs.update payload")
+            }
+            prefs = AppPreferencesDTO(
+                theme: Self.normalizeThemePreference(decoded.theme ?? ""),
+                language: Self.normalizeLanguagePreference(decoded.language ?? ""),
+                hapticsDisabled: decoded.hapticsDisabled ?? false,
+                biometricLock: decoded.biometricLock ?? false,
+                compactMode: decoded.compactMode ?? false,
+                composerReturnSends: decoded.composerReturnSends ?? false,
+                activeHostId: prefs.activeHostId
+            )
         case "lifecycle.setBiometricLocked":
             if let locked = payload?.objectValue?["locked"]?.boolValue { biometricLocked = locked }
         case "lifecycle.setSuspended":
@@ -320,6 +518,7 @@ public actor MockCoreBridge: CoreBridgeClient {
                let target = hosts.first(where: { $0.id == hostId })
             {
                 activeHostId = target.id
+                prefs.activeHostId = target.id
                 demoMode = false
                 phase = "connected"
                 online = true
@@ -366,6 +565,7 @@ public actor MockCoreBridge: CoreBridgeClient {
                 hosts.removeAll { $0.id == hostId }
                 if activeHostId == hostId {
                     activeHostId = hosts.first?.id
+                    prefs.activeHostId = activeHostId
                     if activeHostId == nil { phase = "disconnected" }
                 }
             }
@@ -724,6 +924,247 @@ public actor MockCoreBridge: CoreBridgeClient {
             )
             let resp = LocalArenaDebateResponseDTO(debateId: card.debateId, topic: topic, completedRounds: 2, totalTokens: 860, verdictCard: card)
             return ActionResponseDTO(id: id, ok: true, rev: rev, data: try? JSONValue.from(resp))
+        case "pulse.brief.get":
+            let category = payload?.objectValue?["category"]?.stringValue ?? "all"
+            let includeHidden = payload?.objectValue?["include_hidden"]?.boolValue ?? false
+            var hiddenCount = 0
+            let filtered = personalPulseMoments.filter { item in
+                let catOK = category.isEmpty || category == "all" || item.category == category
+                guard catOK else { return false }
+                let hidden = item.muted || !item.snoozedUntil.isEmpty
+                if hidden && !includeHidden {
+                    hiddenCount += 1
+                    return false
+                }
+                return true
+            }
+            let filteredOverflow = personalPulseOverflowMoments.filter { item in
+                let catOK = category.isEmpty || category == "all" || item.category == category
+                guard catOK else { return false }
+                let hidden = item.muted || !item.snoozedUntil.isEmpty
+                if hidden && !includeHidden {
+                    hiddenCount += 1
+                    return false
+                }
+                return true
+            }
+            let newCount = filtered.filter(\.isNew).count
+            let isGenerating = mockPulseGeneratingRemaining > 0
+            if mockPulseGeneratingRemaining > 0 {
+                mockPulseGeneratingRemaining -= 1
+            }
+            let edition = PersonalMomentsEditionResponseDTO(
+                editionSlot: "morning",
+                referenceDay: "2026-12-29",
+                generatedAt: ISO8601DateFormatter().string(from: Date()),
+                headline: "Three calm highlights from your notes, meetings, and active goals.",
+                summaryNarration: "Your mobile release checklist moved forward overnight and two reflections are ready.",
+                metrics: PersonalMomentsMetricsDTO(
+                    activeGoals: 3,
+                    lockedContracts: 1,
+                    verifiedCheckpoints: 5,
+                    freshIdeas: 2 + personalPulseIdeas.count,
+                    completedWorkItems: 4,
+                    activeProactiveRules: 2
+                ),
+                moments: filtered,
+                hiddenCount: hiddenCount,
+                newCount: newCount,
+                locale: "en",
+                synthesisMode: "deterministic",
+                highlights: [
+                    "Mobile gateway allowlist and Go CoreBridge checks are green.",
+                    "Design sync distilled 2 UX polish notes for Today's Brief.",
+                ],
+                generating: isGenerating,
+                curatedCount: filtered.count,
+                overflowMoments: filteredOverflow
+            )
+            let dto = PersonalPulseBriefDTO(
+                edition: edition,
+                curation: mockPulseCurationLoadFails ? nil : personalPulseCuration,
+                curationLoaded: !mockPulseCurationLoadFails,
+                demo: demoMode
+            )
+            return ActionResponseDTO(id: id, ok: true, rev: rev, data: try? JSONValue.from(dto))
+        case "pulse.brief.markSeen":
+            let nowStr = ISO8601DateFormatter().string(from: Date())
+            personalPulseMoments = personalPulseMoments.map { item in
+                PersonalMomentItemDTO(
+                    key: item.key,
+                    category: item.category,
+                    kind: item.kind,
+                    title: item.title,
+                    summary: item.summary,
+                    timestamp: item.timestamp,
+                    sourceLabel: item.sourceLabel,
+                    sourceRef: item.sourceRef,
+                    routePath: item.routePath,
+                    proof: item.proof,
+                    feedbackAction: item.feedbackAction,
+                    feedbackRuleId: item.feedbackRuleId,
+                    isNew: false,
+                    snoozedUntil: item.snoozedUntil,
+                    muted: item.muted,
+                    priorityScore: item.priorityScore,
+                    goalId: item.goalId,
+                    evidenceRefs: item.evidenceRefs,
+                    recommendedAction: item.recommendedAction,
+                    topicSignature: item.topicSignature
+                )
+            }
+            let dto = PersonalPulseSeenDTO(lastSeenAt: nowStr, demo: demoMode)
+            return ActionResponseDTO(id: id, ok: true, rev: rev, data: try? JSONValue.from(dto))
+        case "pulse.moment.feedback":
+            let key = payload?.objectValue?["moment_key"]?.stringValue ?? ""
+            let action = payload?.objectValue?["action"]?.stringValue ?? ""
+            guard !key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, !action.isEmpty else {
+                return ActionResponseDTO(id: id, ok: false, rev: rev, code: "INVALID_PAYLOAD", message: "moment_key and action are required")
+            }
+            let now = Date()
+            let nowStr = ISO8601DateFormatter().string(from: now)
+            let snoozeHours = Int(payload?.objectValue?["snooze_hours"]?.intValue ?? 8)
+            let snoozedUntil = action == "follow_up_later"
+                ? ISO8601DateFormatter().string(from: now.addingTimeInterval(TimeInterval(max(1, snoozeHours) * 3600)))
+                : ""
+            let muted = action == "stay_silent"
+            let savedPocket = action == "keep_note" && !mockPulseSaveToPocketFails
+            let updateList: ([PersonalMomentItemDTO]) -> [PersonalMomentItemDTO] = { items in
+                items.map { item in
+                    guard item.key == key else { return item }
+                    return PersonalMomentItemDTO(
+                        key: item.key,
+                        category: item.category,
+                        kind: item.kind,
+                        title: item.title,
+                        summary: item.summary,
+                        timestamp: item.timestamp,
+                        sourceLabel: item.sourceLabel,
+                        sourceRef: item.sourceRef,
+                        routePath: item.routePath,
+                        proof: item.proof,
+                        feedbackAction: action,
+                        feedbackRuleId: item.feedbackRuleId,
+                        isNew: item.isNew,
+                        snoozedUntil: action == "acknowledge" ? "" : snoozedUntil,
+                        muted: action == "acknowledge" ? false : muted,
+                        priorityScore: item.priorityScore,
+                        goalId: item.goalId,
+                        evidenceRefs: item.evidenceRefs,
+                        recommendedAction: item.recommendedAction,
+                        topicSignature: item.topicSignature
+                    )
+                }
+            }
+            personalPulseMoments = updateList(personalPulseMoments)
+            personalPulseOverflowMoments = updateList(personalPulseOverflowMoments)
+            let res = PersonalMomentFeedbackResponseDTO(
+                momentKey: key,
+                action: action,
+                recordedClue: action == "follow_up_later" || action == "stay_silent" || action == "tell_sooner",
+                snoozedUntil: snoozedUntil,
+                muted: muted,
+                savedToPocketNote: savedPocket,
+                updatedAt: nowStr
+            )
+            let dto = PersonalPulseFeedbackResultDTO(result: res, demo: demoMode)
+            return ActionResponseDTO(id: id, ok: true, rev: rev, data: try? JSONValue.from(dto))
+        case "pulse.preferences.get":
+            let dto = PersonalPulsePreferencesDTO(curation: personalPulseCuration, demo: demoMode)
+            return ActionResponseDTO(id: id, ok: true, rev: rev, data: try? JSONValue.from(dto))
+        case "pulse.preferences.update":
+            let focusPrompt = payload?.objectValue?["focus_prompt"]?.stringValue ?? personalPulseCuration.focusPrompt
+            let mutedTopics: [String]
+            if let arr = payload?.objectValue?["muted_topics"]?.arrayValue {
+                mutedTopics = arr.compactMap(\.stringValue)
+            } else {
+                mutedTopics = personalPulseCuration.mutedTopics
+            }
+            let autoNightly = payload?.objectValue?["auto_nightly_enabled"]?.boolValue ?? personalPulseCuration.autoNightlyEnabled
+            let morningHour = payload?.objectValue?["local_morning_hour"]?.intValue.map(Int.init) ?? personalPulseCuration.localMorningHour
+            let tz = payload?.objectValue?["timezone"]?.stringValue ?? personalPulseCuration.timezone
+            personalPulseCuration = PersonalPulseCurationDTO(
+                focusPrompt: focusPrompt,
+                mutedTopics: mutedTopics,
+                autoNightlyEnabled: autoNightly,
+                localMorningHour: min(23, max(0, morningHour)),
+                timezone: tz,
+                updatedAt: ISO8601DateFormatter().string(from: Date())
+            )
+            let dto = PersonalPulsePreferencesDTO(curation: personalPulseCuration, demo: demoMode)
+            return ActionResponseDTO(id: id, ok: true, rev: rev, data: try? JSONValue.from(dto))
+        case "pulse.idea.create":
+            let title = (payload?.objectValue?["title"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !title.isEmpty else {
+                return ActionResponseDTO(id: id, ok: false, rev: rev, code: "INVALID_PAYLOAD", message: "title is required")
+            }
+            let summary = payload?.objectValue?["summary"]?.stringValue ?? ""
+            let nowStr = ISO8601DateFormatter().string(from: Date())
+            let idea = PersonalIdeaDTO(
+                id: "idea_mock_\(personalPulseIdeas.count + 1)",
+                tenantId: activeHost?.tenantId ?? "ten_demo",
+                ownerActorId: "act_demo",
+                originKind: "manual",
+                status: "fresh",
+                title: title,
+                summary: summary,
+                confidence: 80,
+                suggestionCategory: "manual",
+                createdAt: nowStr,
+                updatedAt: nowStr
+            )
+            personalPulseIdeas.insert(idea, at: 0)
+            let dto = PersonalPulseIdeaResultDTO(idea: idea, demo: demoMode)
+            return ActionResponseDTO(id: id, ok: true, rev: rev, data: try? JSONValue.from(dto))
+        case "voice.vocabulary.get":
+            let dto = VoiceVocabularyStateDTO(settings: voiceVocabularySettings, demo: demoMode)
+            return ActionResponseDTO(id: id, ok: true, rev: rev, data: try? JSONValue.from(dto))
+        case "voice.vocabulary.updateTerms":
+            let terms = payload?.objectValue?["terms"]?.arrayValue?.compactMap(\.stringValue) ?? []
+            voiceVocabularySettings = VoiceVocabularySettingsDTO(
+                customVocabulary: terms,
+                spokenLanguages: voiceVocabularySettings.spokenLanguages,
+                summaryOutputLanguage: voiceVocabularySettings.summaryOutputLanguage,
+                legacyLanguage: voiceVocabularySettings.legacyLanguage,
+                updatedAt: ISO8601DateFormatter().string(from: Date())
+            )
+            let dto = VoiceVocabularyStateDTO(settings: voiceVocabularySettings, demo: demoMode)
+            return ActionResponseDTO(id: id, ok: true, rev: rev, data: try? JSONValue.from(dto))
+        case "voice.vocabulary.updateSpokenLanguages":
+            let langs = payload?.objectValue?["spoken_languages"]?.arrayValue?.compactMap(\.stringValue) ?? []
+            voiceVocabularySettings = VoiceVocabularySettingsDTO(
+                customVocabulary: voiceVocabularySettings.customVocabulary,
+                spokenLanguages: langs,
+                summaryOutputLanguage: voiceVocabularySettings.summaryOutputLanguage,
+                legacyLanguage: voiceVocabularySettings.legacyLanguage,
+                updatedAt: ISO8601DateFormatter().string(from: Date())
+            )
+            let dto = VoiceVocabularyStateDTO(settings: voiceVocabularySettings, demo: demoMode)
+            return ActionResponseDTO(id: id, ok: true, rev: rev, data: try? JSONValue.from(dto))
+        case "voice.vocabulary.updateSummaryLanguage":
+            let code = payload?.objectValue?["summary_output_language"]?.stringValue ?? "auto_dominant"
+            voiceVocabularySettings = VoiceVocabularySettingsDTO(
+                customVocabulary: voiceVocabularySettings.customVocabulary,
+                spokenLanguages: voiceVocabularySettings.spokenLanguages,
+                summaryOutputLanguage: code,
+                legacyLanguage: voiceVocabularySettings.legacyLanguage,
+                updatedAt: ISO8601DateFormatter().string(from: Date())
+            )
+            let dto = VoiceVocabularyStateDTO(settings: voiceVocabularySettings, demo: demoMode)
+            return ActionResponseDTO(id: id, ok: true, rev: rev, data: try? JSONValue.from(dto))
+        case "voice.vocabulary.wikiSuggestions":
+            let existingKeys = Set(voiceVocabularySettings.customVocabulary.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() })
+            let items = voiceVocabularyWikiSuggestions.map { item in
+                VoiceVocabularyWikiSuggestionDTO(
+                    term: item.term,
+                    sourceKind: item.sourceKind,
+                    pageId: item.pageId,
+                    pageTitle: item.pageTitle,
+                    alreadyInVocabulary: existingKeys.contains(item.term.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+                )
+            }
+            let dto = VoiceVocabularyWikiSuggestionsDTO(suggestions: items, demo: demoMode)
+            return ActionResponseDTO(id: id, ok: true, rev: rev, data: try? JSONValue.from(dto))
         default:
             break
         }
@@ -876,6 +1317,530 @@ public actor MockCoreBridge: CoreBridgeClient {
     public func eventStream() async -> AsyncStream<EventEnvelopeDTO> {
         AsyncStream { continuation in
             continuation.finish()
+        }
+    }
+
+    private struct MockSetThemePayload: Decodable {
+        let theme: String?
+    }
+
+    private struct MockSetLanguagePayload: Decodable {
+        let language: String?
+    }
+
+    private struct MockEdgeAIPreferencesPayload: Decodable {
+        let enabled: Bool?
+        let backend: String?
+        let bridgeURL: String?
+        let maxMemoryMB: Int?
+        let minBatteryPercent: Int?
+        let thermalGuard: String?
+        let secretGuardMode: String?
+        let voiceStructureDisabled: Bool?
+        let hybridSearchDisabled: Bool?
+        let decisionTriageDisabled: Bool?
+        let draftGuardDisabled: Bool?
+        let emergencyAssistDisabled: Bool?
+
+        enum CodingKeys: String, CodingKey {
+            case enabled
+            case backend
+            case bridgeURL = "bridge_url"
+            case maxMemoryMB = "max_memory_mb"
+            case minBatteryPercent = "min_battery_percent"
+            case thermalGuard = "thermal_guard"
+            case secretGuardMode = "secret_guard_mode"
+            case voiceStructureDisabled = "voice_structure_disabled"
+            case hybridSearchDisabled = "hybrid_search_disabled"
+            case decisionTriageDisabled = "decision_triage_disabled"
+            case draftGuardDisabled = "draft_guard_disabled"
+            case emergencyAssistDisabled = "emergency_assist_disabled"
+        }
+    }
+
+    private struct MockUpdatePreferencesPayload: Decodable {
+        let autoCheckDisabled: Bool?
+        let skippedVersion: String?
+        let lastCheckedAtUnix: Int64?
+        let etag: String?
+
+        enum CodingKeys: String, CodingKey {
+            case autoCheckDisabled = "auto_check_disabled"
+            case skippedVersion = "skipped_version"
+            case lastCheckedAtUnix = "last_checked_at_unix"
+            case etag
+        }
+    }
+
+    private struct MockWorldRadioFavoritePayload: Decodable {
+        let stationUUID: String?
+        let name: String?
+        let countryCode: String?
+        let city: String?
+        let lat: Double?
+        let lon: Double?
+        let streamURL: String?
+        let httpsReady: Bool?
+        let languages: [String?]?
+        let tags: [String?]?
+        let bitrate: Int?
+        let codec: String?
+        let savedAtMs: Int64?
+
+        enum CodingKeys: String, CodingKey {
+            case stationUUID = "station_uuid"
+            case name
+            case countryCode = "country_code"
+            case city
+            case lat
+            case lon
+            case streamURL = "stream_url"
+            case httpsReady = "https_ready"
+            case languages
+            case tags
+            case bitrate
+            case codec
+            case savedAtMs = "saved_at_ms"
+        }
+    }
+
+    private struct MockWorldRadioPreferencesPayload: Decodable {
+        let favorites: [MockWorldRadioFavoritePayload?]?
+        let exploredCountries: [String?]?
+        let skipKnownLanguages: [String?]?
+        let languageFilterMode: String?
+        let whitelistLanguages: [String?]?
+        let globeTheme: String?
+        let autoRoamMinutes: Int?
+        let totalListenMinutes: Int?
+        let customStations: [MockWorldRadioFavoritePayload?]?
+
+        enum CodingKeys: String, CodingKey {
+            case favorites
+            case exploredCountries = "explored_countries"
+            case skipKnownLanguages = "skip_known_languages"
+            case languageFilterMode = "language_filter_mode"
+            case whitelistLanguages = "whitelist_languages"
+            case globeTheme = "globe_theme"
+            case autoRoamMinutes = "auto_roam_minutes"
+            case totalListenMinutes = "total_listen_minutes"
+            case customStations = "custom_stations"
+        }
+    }
+
+    private struct MockAppPreferencesUpdatePayload: Decodable {
+        let theme: String?
+        let language: String?
+        let biometricLock: Bool?
+        let compactMode: Bool?
+        let hapticsDisabled: Bool?
+        let composerReturnSends: Bool?
+        let activeHostId: String?
+        let edgeAI: MockEdgeAIPreferencesPayload?
+        let updates: MockUpdatePreferencesPayload?
+        let worldRadio: MockWorldRadioPreferencesPayload?
+
+        init() {
+            self.theme = nil
+            self.language = nil
+            self.biometricLock = nil
+            self.compactMode = nil
+            self.hapticsDisabled = nil
+            self.composerReturnSends = nil
+            self.activeHostId = nil
+            self.edgeAI = nil
+            self.updates = nil
+            self.worldRadio = nil
+        }
+
+        enum CodingKeys: String, CodingKey {
+            case theme
+            case language
+            case biometricLock = "biometric_lock"
+            case compactMode = "compact_mode"
+            case hapticsDisabled = "haptics_disabled"
+            case composerReturnSends = "composer_return_sends"
+            case activeHostId = "active_host_id"
+            case edgeAI = "edge_ai"
+            case updates
+            case worldRadio = "world_radio"
+        }
+    }
+
+    private final class MockJSONObjectSchema: Sendable {
+        let canonicalKeys: Set<String>
+        let nestedObjects: [String: MockJSONObjectSchema]
+        let nestedObjectArrays: [String: MockJSONObjectSchema]
+
+        init(
+            canonicalKeys: Set<String>,
+            nestedObjects: [String: MockJSONObjectSchema] = [:],
+            nestedObjectArrays: [String: MockJSONObjectSchema] = [:]
+        ) {
+            self.canonicalKeys = canonicalKeys
+            self.nestedObjects = nestedObjects
+            self.nestedObjectArrays = nestedObjectArrays
+        }
+    }
+
+    private static let setThemePayloadSchema = MockJSONObjectSchema(canonicalKeys: ["theme"])
+    private static let setLanguagePayloadSchema = MockJSONObjectSchema(canonicalKeys: ["language"])
+
+    private static let edgeAIPreferencesSchema = MockJSONObjectSchema(
+        canonicalKeys: [
+            "enabled", "backend", "bridge_url", "max_memory_mb", "min_battery_percent",
+            "thermal_guard", "secret_guard_mode", "voice_structure_disabled",
+            "hybrid_search_disabled", "decision_triage_disabled",
+            "draft_guard_disabled", "emergency_assist_disabled",
+        ]
+    )
+
+    private static let updatePreferencesSchema = MockJSONObjectSchema(
+        canonicalKeys: ["auto_check_disabled", "skipped_version", "last_checked_at_unix", "etag"]
+    )
+
+    private static let worldRadioFavoriteSchema = MockJSONObjectSchema(
+        canonicalKeys: [
+            "station_uuid", "name", "country_code", "city", "lat", "lon",
+            "stream_url", "https_ready", "languages", "tags", "bitrate", "codec", "saved_at_ms",
+        ]
+    )
+
+    private static let worldRadioPreferencesSchema = MockJSONObjectSchema(
+        canonicalKeys: [
+            "favorites", "explored_countries", "skip_known_languages", "language_filter_mode",
+            "whitelist_languages", "globe_theme", "auto_roam_minutes", "total_listen_minutes",
+            "custom_stations",
+        ],
+        nestedObjectArrays: [
+            "favorites": worldRadioFavoriteSchema,
+            "custom_stations": worldRadioFavoriteSchema,
+        ]
+    )
+
+    private static let appPreferencesUpdateSchema = MockJSONObjectSchema(
+        canonicalKeys: [
+            "theme", "language", "biometric_lock", "compact_mode",
+            "haptics_disabled", "composer_return_sends", "active_host_id",
+            "edge_ai", "updates", "world_radio",
+        ],
+        nestedObjects: [
+            "edge_ai": edgeAIPreferencesSchema,
+            "updates": updatePreferencesSchema,
+            "world_radio": worldRadioPreferencesSchema,
+        ]
+    )
+
+    private enum OrderedJSONValue: Sendable {
+        case object([(key: String, value: OrderedJSONValue)])
+        case array([OrderedJSONValue])
+        case leaf(JSONValue)
+
+        var isNull: Bool {
+            if case .leaf(.null) = self { return true }
+            return false
+        }
+
+        func toJSONValue() -> JSONValue {
+            switch self {
+            case .leaf(let v):
+                return v
+            case .array(let elems):
+                return .array(elems.map { $0.toJSONValue() })
+            case .object(let members):
+                var dict: [String: JSONValue] = [:]
+                dict.reserveCapacity(members.count)
+                for (k, v) in members {
+                    dict[k] = v.toJSONValue()
+                }
+                return .object(dict)
+            }
+        }
+
+        static func fromJSONValue(_ value: JSONValue) -> OrderedJSONValue {
+            switch value {
+            case .object(let dict):
+                let ordered = dict.keys.sorted().map { k in
+                    (key: k, value: fromJSONValue(dict[k]!))
+                }
+                return .object(ordered)
+            case .array(let elems):
+                return .array(elems.map(fromJSONValue))
+            default:
+                return .leaf(value)
+            }
+        }
+    }
+
+    private struct OrderedJSONScanner {
+        let bytes: [UInt8]
+        var index: Int = 0
+
+        mutating func skipWhitespace() {
+            while index < bytes.count {
+                switch bytes[index] {
+                case 0x20, 0x09, 0x0A, 0x0D:
+                    index += 1
+                default:
+                    return
+                }
+            }
+        }
+
+        mutating func parseValue() -> OrderedJSONValue? {
+            skipWhitespace()
+            guard index < bytes.count else { return nil }
+            switch bytes[index] {
+            case 0x7B: // '{'
+                return parseObject()
+            case 0x5B: // '['
+                return parseArray()
+            case 0x22: // '"'
+                guard let str = parseString() else { return nil }
+                return .leaf(.string(str))
+            default:
+                return parsePrimitive()
+            }
+        }
+
+        mutating func parseObject() -> OrderedJSONValue? {
+            index += 1 // '{'
+            skipWhitespace()
+            var members: [(key: String, value: OrderedJSONValue)] = []
+            if index < bytes.count && bytes[index] == 0x7D { // '}'
+                index += 1
+                return .object(members)
+            }
+            while index < bytes.count {
+                skipWhitespace()
+                guard index < bytes.count && bytes[index] == 0x22,
+                      let key = parseString()
+                else { return nil }
+                skipWhitespace()
+                guard index < bytes.count && bytes[index] == 0x3A else { return nil } // ':'
+                index += 1
+                guard let val = parseValue() else { return nil }
+                members.append((key: key, value: val))
+                skipWhitespace()
+                guard index < bytes.count else { return nil }
+                if bytes[index] == 0x2C { // ','
+                    index += 1
+                    continue
+                }
+                if bytes[index] == 0x7D { // '}'
+                    index += 1
+                    return .object(members)
+                }
+                return nil
+            }
+            return nil
+        }
+
+        mutating func parseArray() -> OrderedJSONValue? {
+            index += 1 // '['
+            skipWhitespace()
+            var elems: [OrderedJSONValue] = []
+            if index < bytes.count && bytes[index] == 0x5D { // ']'
+                index += 1
+                return .array(elems)
+            }
+            while index < bytes.count {
+                guard let val = parseValue() else { return nil }
+                elems.append(val)
+                skipWhitespace()
+                guard index < bytes.count else { return nil }
+                if bytes[index] == 0x2C { // ','
+                    index += 1
+                    continue
+                }
+                if bytes[index] == 0x5D { // ']'
+                    index += 1
+                    return .array(elems)
+                }
+                return nil
+            }
+            return nil
+        }
+
+        mutating func parseString() -> String? {
+            let start = index
+            index += 1 // opening '"'
+            var escaped = false
+            while index < bytes.count {
+                let b = bytes[index]
+                index += 1
+                if escaped {
+                    escaped = false
+                    continue
+                }
+                if b == 0x5C { // '\\'
+                    escaped = true
+                    continue
+                }
+                if b == 0x22 { // closing '"'
+                    return try? CoreBridgeCodec.decoder.decode(String.self, from: Data(bytes[start..<index]))
+                }
+            }
+            return nil
+        }
+
+        mutating func parsePrimitive() -> OrderedJSONValue? {
+            let start = index
+            while index < bytes.count {
+                switch bytes[index] {
+                case 0x20, 0x09, 0x0A, 0x0D, 0x2C, 0x5D, 0x7D:
+                    break
+                default:
+                    index += 1
+                    continue
+                }
+                break
+            }
+            guard index > start,
+                  let leaf = try? CoreBridgeCodec.decoder.decode(JSONValue.self, from: Data(bytes[start..<index]))
+            else { return nil }
+            return .leaf(leaf)
+        }
+    }
+
+    private static func parseOrderedJSON(_ data: Data) -> OrderedJSONValue? {
+        var scanner = OrderedJSONScanner(bytes: [UInt8](data))
+        guard let root = scanner.parseValue() else { return nil }
+        scanner.skipWhitespace()
+        guard scanner.index == scanner.bytes.count else { return nil }
+        return root
+    }
+
+    /// Walks JSON object members in exact wire order matching Go `encoding/json.Unmarshal`:
+    /// - Matches struct keys case-insensitively (`rawKey.lowercased()`).
+    /// - Treats JSON `null` as a no-op on already-populated fields (only leaving a field
+    ///   absent/zero-value if every occurrence is `null` or omitted).
+    /// - Overwrites scalar/array fields in wire order (later non-null key wins) and merges
+    ///   nested struct objects recursively in wire order.
+    /// - Records every non-null occurrence in `typeCheckProbes` so any wrong-typed occurrence
+    ///   (earlier or later) rejects with `INVALID_PAYLOAD` without mutating preferences.
+    private static func canonicalizeOrderedObjectForGoParity(
+        _ members: [(key: String, value: OrderedJSONValue)],
+        schema: MockJSONObjectSchema
+    ) -> (primary: [String: JSONValue], typeCheckProbes: [[String: JSONValue]]) {
+        var primary: [String: JSONValue] = [:]
+        var typeCheckProbes: [[String: JSONValue]] = []
+
+        for (rawKey, rawVal) in members {
+            let canonical = rawKey.lowercased()
+            guard schema.canonicalKeys.contains(canonical) else { continue }
+            if rawVal.isNull {
+                // Go `encoding/json.Unmarshal` treats JSON `null` on scalar/struct/slice fields
+                // as a no-op when merging duplicate keys (only leaving zero value when never set).
+                continue
+            }
+
+            if let nestedSchema = schema.nestedObjects[canonical] {
+                if case .object(let childMembers) = rawVal {
+                    let childRes = canonicalizeOrderedObjectForGoParity(childMembers, schema: nestedSchema)
+                    for probe in childRes.typeCheckProbes {
+                        typeCheckProbes.append([canonical: .object(probe)])
+                    }
+                    if case .object(let existing) = primary[canonical] {
+                        var merged = existing
+                        for (k, v) in childRes.primary {
+                            merged[k] = v
+                        }
+                        primary[canonical] = .object(merged)
+                    } else {
+                        primary[canonical] = .object(childRes.primary)
+                    }
+                } else {
+                    let jv = rawVal.toJSONValue()
+                    typeCheckProbes.append([canonical: jv])
+                    primary[canonical] = jv
+                }
+            } else if let elemSchema = schema.nestedObjectArrays[canonical] {
+                if case .array(let elems) = rawVal {
+                    var outElems: [JSONValue] = []
+                    outElems.reserveCapacity(elems.count)
+                    for elem in elems {
+                        if case .object(let elemMembers) = elem {
+                            let elemRes = canonicalizeOrderedObjectForGoParity(elemMembers, schema: elemSchema)
+                            for probe in elemRes.typeCheckProbes {
+                                typeCheckProbes.append([canonical: .array([.object(probe)])])
+                            }
+                            outElems.append(.object(elemRes.primary))
+                        } else {
+                            outElems.append(elem.toJSONValue())
+                        }
+                    }
+                    let arrVal: JSONValue = .array(outElems)
+                    typeCheckProbes.append([canonical: arrVal])
+                    primary[canonical] = arrVal
+                } else {
+                    let jv = rawVal.toJSONValue()
+                    typeCheckProbes.append([canonical: jv])
+                    primary[canonical] = jv
+                }
+            } else {
+                let jv = rawVal.toJSONValue()
+                typeCheckProbes.append([canonical: jv])
+                primary[canonical] = jv
+            }
+        }
+
+        return (primary, typeCheckProbes)
+    }
+
+    private static func decodeOrderedMockPayload<T: Decodable>(
+        _ payload: OrderedJSONValue?,
+        as type: T.Type,
+        schema: MockJSONObjectSchema,
+        emptyDefault: T
+    ) -> T? {
+        switch payload {
+        case nil, .leaf(.null):
+            return emptyDefault
+        case .object(let members):
+            let (primary, probes) = canonicalizeOrderedObjectForGoParity(members, schema: schema)
+            for probe in probes {
+                guard (try? JSONValue.object(probe).decode(type)) != nil else {
+                    return nil
+                }
+            }
+            return try? JSONValue.object(primary).decode(type)
+        default:
+            return nil
+        }
+    }
+
+    private static func normalizeThemePreference(_ raw: String) -> String {
+        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "light":
+            return "light"
+        case "dark":
+            return "dark"
+        default:
+            return "system"
+        }
+    }
+
+    private static func normalizeLanguagePreference(_ raw: String) -> String {
+        let norm = raw
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "_", with: "-")
+            .lowercased()
+        switch norm {
+        case "", "system", "auto":
+            return "system"
+        case "en":
+            return "en"
+        case "zh":
+            return "zh-Hans"
+        default:
+            if norm.hasPrefix("en-") {
+                return "en"
+            }
+            if norm.hasPrefix("zh-") {
+                return "zh-Hans"
+            }
+            return "system"
         }
     }
 }

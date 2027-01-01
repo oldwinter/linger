@@ -171,6 +171,32 @@ export function extractAcceptedNotificationRuntimeDirectives(
   return undefined;
 }
 
+/** Check every durable input, even on reclaimed Runs and batched steers.
+ * Slash-command normalization deliberately drops unrelated metadata. */
+export function matchesMessageComputer(
+  messages: readonly Message[],
+  computerId: string | undefined,
+): boolean {
+  return messages.every((message) => {
+    const accepted = (
+      message as Message & { acceptedNotification?: AcceptedNotification }
+    ).acceptedNotification;
+    return (
+      !accepted ||
+      accepted.messages.every((item) => {
+        const fields = item.runtimeDirectives ?? item.runtime_directives;
+        if (
+          !fields ||
+          typeof fields !== "object" ||
+          !("target_computer_id" in fields)
+        )
+          return true;
+        return Boolean(computerId) && fields.target_computer_id === computerId;
+      })
+    );
+  });
+}
+
 /**
  * Reports whether an `acceptedNotification` or Message payload carries an
  * explicit soft-cancel Goal flag (`cancelGoal` / `cancel_goal`).
@@ -266,6 +292,29 @@ export function isGoalModeDirectives(
   });
 }
 
+// TeamHub resolves quoted content under current Room access on message
+// read. Never retain expanded previews from a cached input or a contributor
+// across attempts. Only IDs belong here, alongside the sender's own files.
+function withoutQuoteSnapshots<T extends object>(value: T): T {
+  const snapshots = [
+    "contextMessages",
+    "context_messages",
+    "replyToMessage",
+    "reply_to_message",
+  ];
+  if (!snapshots.some((key) => Object.hasOwn(value, key))) return value;
+  const copy = { ...value };
+  for (const key of snapshots) Reflect.deleteProperty(copy, key);
+  return copy;
+}
+
+function withAcceptedNotification(
+  message: Message,
+  acceptedNotification: AcceptedNotification,
+) {
+  return { ...withoutQuoteSnapshots(message), acceptedNotification };
+}
+
 const acceptedNotificationOf = (
   payload: Record<string, unknown>,
 ): AcceptedNotification | undefined => {
@@ -274,7 +323,19 @@ const acceptedNotificationOf = (
   if (!Array.isArray(accepted.messages) || accepted.messages.length === 0) {
     throw new Error("Accepted notification has no canonical messages");
   }
-  return accepted;
+  return {
+    ...withoutQuoteSnapshots(accepted),
+    messages: accepted.messages.map((item) => {
+      const entry = withoutQuoteSnapshots(item);
+      if (!entry.contextMessageIds) return entry;
+      return {
+        ...entry,
+        contextMessageIds: Array.isArray(entry.contextMessageIds)
+          ? entry.contextMessageIds.filter((id) => typeof id === "string")
+          : [],
+      };
+    }),
+  };
 };
 
 const documentReferencesOf = (
@@ -304,7 +365,7 @@ export const acceptedNotificationInput = (
   const cancelGoal = extractAcceptedNotificationCancelGoal(payload);
   return accepted
     ? {
-        ...message,
+        ...withAcceptedNotification(message, accepted),
         documentReferences: documentReferencesOf(accepted),
         ...(runtimeDirectives ? { runtimeDirectives } : {}),
         ...(cancelGoal ? { cancelGoal } : {}),
@@ -381,7 +442,7 @@ export const renderAcceptedNotification = (
     extractAcceptedNotificationRuntimeDirectives(payload);
   const cancelGoal = extractAcceptedNotificationCancelGoal(payload);
   return {
-    ...message,
+    ...withAcceptedNotification(message, accepted),
     documentReferences: documentReferencesOf(accepted),
     ...(runtimeDirectives ? { runtimeDirectives } : {}),
     ...(cancelGoal ? { cancelGoal } : {}),

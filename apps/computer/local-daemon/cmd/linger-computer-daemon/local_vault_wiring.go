@@ -26,6 +26,13 @@ func maybeDispatchLocalCLI() {
 	}
 }
 
+func (c *controlController) MCPBaselineHandler() http.Handler {
+	if c == nil || c.daemon == nil {
+		return nil
+	}
+	return c.daemon.MCPToolsBaselineHTTPHandler()
+}
+
 func maybeDispatchFileOrganizer() {
 	if len(os.Args) == 2 && os.Args[1] == "file-organizer" {
 		os.Exit(fileorganizer.Run(os.Stdin, os.Stdout))
@@ -92,6 +99,11 @@ func startDaemonControlServer(
 	}
 	if combined := combineLocalModelsHandlers(localModelsHandlers); combined != nil {
 		server.SetLocalModelsHandler(combined)
+	}
+	if mcpBaselineProvider, ok := controller.(interface{ MCPBaselineHandler() http.Handler }); ok {
+		if handler := mcpBaselineProvider.MCPBaselineHandler(); handler != nil {
+			server.SetMCPBaselineHandler(handler)
+		}
 	}
 	if err := server.Start(); err != nil {
 		return nil, err

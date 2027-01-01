@@ -201,6 +201,15 @@ export function createCanSurviveShellRestart(options: {
       )?.appVersion ??
       liveDaemon.attachedAppVersion() ??
       options.shellVersion;
+    const currentDaemon = options.getDaemon();
+    if (!currentDaemon || !currentDaemon.canDetachForUpdate()) {
+      return { eligible: false, reason: "daemon_not_detachable" };
+    }
+    if (
+      (currentDaemon.observedBridgeProtocolVersion() ?? 0) < requiredProtocol
+    ) {
+      return { eligible: false, reason: "incompatible_protocol" };
+    }
     if (
       request.minCompatibleBackendVersion !== undefined &&
       compareVersions(
@@ -211,7 +220,7 @@ export function createCanSurviveShellRestart(options: {
       return { eligible: false, reason: "incompatible_backend" };
     }
     if (installBundleRoots.length > 0) {
-      const runtimePaths = liveDaemon.activeRuntimePaths();
+      const runtimePaths = currentDaemon.activeRuntimePaths();
       const currentDaemonExe = runtimePaths.executablePath;
       const missingWindowsRuntimeIsolation =
         options.platform === "win32" &&
@@ -292,6 +301,25 @@ export function createCanSurviveShellRestart(options: {
         missingWindowsNodeIsolation;
       if (unsafePath) {
         return { eligible: false, reason: "unsafe_runtime_path" };
+      }
+    }
+    if (currentDaemon.hasDesktopOwnedRuntimeProxy()) {
+      return { eligible: false, reason: "desktop_owned_runtime_proxy" };
+    }
+    if (typeof currentDaemon.refreshRuntimeProxyIfActivated === "function") {
+      const proxyNowOwned =
+        await currentDaemon.refreshRuntimeProxyIfActivated();
+      const latestDaemon = options.getDaemon();
+      if (!latestDaemon || !latestDaemon.canDetachForUpdate()) {
+        return { eligible: false, reason: "daemon_not_detachable" };
+      }
+      if (
+        (latestDaemon.observedBridgeProtocolVersion() ?? 0) < requiredProtocol
+      ) {
+        return { eligible: false, reason: "incompatible_protocol" };
+      }
+      if (proxyNowOwned || latestDaemon.hasDesktopOwnedRuntimeProxy()) {
+        return { eligible: false, reason: "desktop_owned_runtime_proxy" };
       }
     }
     return { eligible: true };

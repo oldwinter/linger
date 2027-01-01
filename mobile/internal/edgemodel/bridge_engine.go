@@ -11,9 +11,11 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 )
 
 // ErrBridgeNotLoopback rejects non-local inference URLs so on-device private
@@ -22,6 +24,192 @@ var ErrBridgeNotLoopback = errors.New("edgemodel: local bridge URL must target l
 
 // ErrNoLocalBridgeFound indicates that auto-discovery found no reachable local loopback bridge.
 var ErrNoLocalBridgeFound = errors.New("edgemodel: no reachable local loopback bridge found")
+
+// ErrInvalidBridgeToken indicates a malformed local bridge Bearer token (such as
+// containing whitespace, control characters, or non-printable/non-ASCII characters).
+var ErrInvalidBridgeToken = errors.New("edgemodel: invalid bridge bearer token")
+
+// ErrBridgeUnauthorized indicates the local bridge rejected authentication (HTTP 401 or 403).
+var ErrBridgeUnauthorized = errors.New("edgemodel: bridge unauthorized")
+
+// ErrBridgeUnavailable indicates the local bridge or its active inference runner is
+// unavailable (HTTP 503 or unhealthy /v1/health status).
+var ErrBridgeUnavailable = errors.New("edgemodel: bridge unavailable")
+
+const bridgeErrorBodyReadTimeout = 250 * time.Millisecond
+
+// BridgeHTTPError represents a non-2xx HTTP response from a local inference bridge.
+type BridgeHTTPError struct {
+	Operation  string
+	StatusCode int
+	Code       string
+	Message    string
+}
+
+// Error formats a token-safe summary of the bridge HTTP failure.
+func (e *BridgeHTTPError) Error() string {
+	if e == nil {
+		return ""
+	}
+	op := e.Operation
+	if op == "" {
+		op = "request"
+	}
+	var base string
+	if op == "probe" && (e.StatusCode == http.StatusUnauthorized || e.StatusCode == http.StatusForbidden) {
+		base = fmt.Sprintf("edgemodel: bridge probe unauthorized HTTP %d", e.StatusCode)
+	} else {
+		base = fmt.Sprintf("edgemodel: bridge %s HTTP %d", op, e.StatusCode)
+	}
+	if e.Code != "" {
+		return base + " (" + e.Code + ")"
+	}
+	return base
+}
+
+// Unwrap maps HTTP 401/403 to ErrBridgeUnauthorized and HTTP 503 to ErrBridgeUnavailable.
+func (e *BridgeHTTPError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	switch e.StatusCode {
+	case http.StatusUnauthorized, http.StatusForbidden:
+		return ErrBridgeUnauthorized
+	case http.StatusServiceUnavailable:
+		return ErrBridgeUnavailable
+	default:
+		return nil
+	}
+}
+
+type redactedBridgeError struct {
+	err      error
+	redacted string
+}
+
+func (e *redactedBridgeError) Error() string { return e.redacted }
+func (e *redactedBridgeError) Unwrap() error { return e.err }
+
+func validateBearerToken(raw string) (string, error) {
+	if raw == "" {
+		return "", nil
+	}
+	for _, r := range raw {
+		if unicode.IsSpace(r) || r < 0x21 || r > 0x7e {
+			return "", ErrInvalidBridgeToken
+		}
+	}
+	return raw, nil
+}
+
+func redactTokenString(s, token string) string {
+	if s == "" || token == "" {
+		return s
+	}
+	return strings.ReplaceAll(s, token, "[REDACTED]")
+}
+
+func redactBridgeError(err error, token string) error {
+	if err == nil || token == "" {
+		return err
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, token) {
+		return err
+	}
+	return &redactedBridgeError{
+		err:      err,
+		redacted: redactTokenString(msg, token),
+	}
+}
+
+func sanitizeBridgeText(s, token string, maxRunes int) string {
+	s = redactTokenString(s, token)
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			b.WriteByte(' ')
+			continue
+		}
+		b.WriteRune(r)
+	}
+	cleaned := strings.Join(strings.Fields(b.String()), " ")
+	if maxRunes > 0 {
+		if runes := []rune(cleaned); len(runes) > maxRunes {
+			cleaned = strings.TrimSpace(string(runes[:maxRunes]))
+		}
+	}
+	return cleaned
+}
+
+func parseBridgeErrorPayload(raw []byte, token string) (code, msg string) {
+	if len(raw) == 0 {
+		return "", ""
+	}
+	var nested struct {
+		Error struct {
+			Code    string `json:"code"`
+			Message string `json:"message"`
+		} `json:"error"`
+		Code    string `json:"code"`
+		Message string `json:"message"`
+	}
+	if json.Unmarshal(raw, &nested) == nil {
+		code = nested.Error.Code
+		if code == "" {
+			code = nested.Code
+		}
+		msg = nested.Error.Message
+		if msg == "" {
+			msg = nested.Message
+		}
+	}
+	if code == "" && msg == "" {
+		var flat struct {
+			Error   string `json:"error"`
+			Code    string `json:"code"`
+			Message string `json:"message"`
+		}
+		if json.Unmarshal(raw, &flat) == nil {
+			code = flat.Code
+			if code == "" {
+				code = flat.Error
+			}
+			msg = flat.Message
+		}
+	}
+	if code == "" && msg == "" {
+		msg = string(raw)
+	}
+	return sanitizeBridgeText(code, token, 64), sanitizeBridgeText(msg, token, 200)
+}
+
+func readBridgeHTTPError(operation string, statusCode int, body io.Reader, token string) *BridgeHTTPError {
+	raw, _ := io.ReadAll(io.LimitReader(body, 4096))
+	return buildBridgeHTTPError(operation, statusCode, raw, token)
+}
+
+// readBridgeHTTPErrorBounded bounds both byte size (4 KiB) and wall time on
+// non-2xx error bodies by canceling the request context if the upstream server
+// keeps the error stream open without EOF.
+func readBridgeHTTPErrorBounded(cancelReq context.CancelFunc, operation string, statusCode int, body io.Reader, token string) *BridgeHTTPError {
+	if cancelReq != nil {
+		timer := time.AfterFunc(bridgeErrorBodyReadTimeout, cancelReq)
+		defer timer.Stop()
+	}
+	return readBridgeHTTPError(operation, statusCode, body, token)
+}
+
+func buildBridgeHTTPError(operation string, statusCode int, raw []byte, token string) *BridgeHTTPError {
+	code, msg := parseBridgeErrorPayload(raw, token)
+	return &BridgeHTTPError{
+		Operation:  operation,
+		StatusCode: statusCode,
+		Code:       code,
+		Message:    msg,
+	}
+}
 
 // Conventional loopback URLs for on-device inference bridges.
 const (
@@ -38,12 +226,14 @@ const (
 // inference runner (llama.cpp server, MLX-Swift bridge, Apple Foundation Models
 // bridge, or LiteRT bridge) using OpenAI-compatible local endpoints.
 type LocalBridgeEngine struct {
-	mu          sync.RWMutex
-	kind        BackendKind
-	rawURL      string
-	baseURL     string
-	bearerToken string
-	httpClient  *http.Client
+	mu                sync.RWMutex
+	kind              BackendKind
+	rawURL            string
+	baseURL           string
+	bearerToken       string
+	httpClient        *http.Client
+	streamClient      *http.Client
+	streamIdleTimeout time.Duration
 }
 
 // NormalizeBridgeBackend maps a backend identifier advertised by /v1/health or
@@ -125,7 +315,18 @@ func ValidateLoopbackBridgeURL(rawURL string) (string, error) {
 	if u.Scheme != "http" && u.Scheme != "https" {
 		return "", ErrBridgeNotLoopback
 	}
-	if u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+	if u.Opaque != "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || strings.ContainsAny(uStr, "?#") {
+		return "", ErrBridgeNotLoopback
+	}
+	if _, portStr, splitErr := net.SplitHostPort(u.Host); splitErr == nil {
+		if portStr == "" {
+			return "", ErrBridgeNotLoopback
+		}
+		port, pErr := strconv.Atoi(portStr)
+		if pErr != nil || port < 1 || port > 65535 {
+			return "", ErrBridgeNotLoopback
+		}
+	} else if strings.HasSuffix(u.Host, ":") || u.Port() != "" {
 		return "", ErrBridgeNotLoopback
 	}
 	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
@@ -151,12 +352,17 @@ func NewLocalBridgeEngineWithToken(kind BackendKind, rawURL, bearerToken string)
 	if err != nil {
 		return nil, err
 	}
+	validToken, err := validateBearerToken(bearerToken)
+	if err != nil {
+		return nil, err
+	}
 	if norm, ok := NormalizeBridgeBackend(string(kind)); ok {
 		kind = norm
 	} else if kind == "" || kind == BackendAuto || kind == BackendBuiltin {
 		kind = BackendLlamaCpp
 	}
 	tr := &http.Transport{
+		Proxy:                 nil, // Never send loopback IPC traffic through ambient HTTP proxies.
 		DisableKeepAlives:     false,
 		MaxIdleConnsPerHost:   4,
 		IdleConnTimeout:       30 * time.Second,
@@ -173,23 +379,30 @@ func NewLocalBridgeEngineWithToken(kind BackendKind, rawURL, bearerToken string)
 	} else if cleaned != "" {
 		tr.DialContext = dialLoopbackOnly
 	}
+	noRedirect := func(_ *http.Request, _ []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
 	return &LocalBridgeEngine{
 		kind:        kind,
 		rawURL:      cleaned,
 		baseURL:     baseURL,
-		bearerToken: strings.TrimSpace(bearerToken),
+		bearerToken: validToken,
 		httpClient: &http.Client{
-			Transport: tr,
-			Timeout:   4 * time.Second,
-			CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
+			Transport:     tr,
+			Timeout:       4 * time.Second,
+			CheckRedirect: noRedirect,
 		},
+		streamClient: &http.Client{
+			Transport:     tr,
+			CheckRedirect: noRedirect,
+		},
+		streamIdleTimeout: DefaultBridgeStreamIdleTimeout,
 	}, nil
 }
 
 // dialLoopbackOnly verifies that the resolved destination IP is strictly loopback
-// before opening any TCP socket, preventing DNS rebinding escapes.
+// before opening any TCP socket, preventing DNS rebinding escapes while trying
+// all resolved loopback addresses (e.g. IPv6 ::1 and IPv4 127.0.0.1).
 func dialLoopbackOnly(ctx context.Context, network, addr string) (net.Conn, error) {
 	host, port, err := net.SplitHostPort(addr)
 	if err != nil {
@@ -206,31 +419,67 @@ func dialLoopbackOnly(ctx context.Context, network, addr string) (net.Conn, erro
 	if err != nil {
 		return nil, err
 	}
-	var d net.Dialer
+	var (
+		d        net.Dialer
+		lastErr  error
+		loopback bool
+	)
 	for _, resolved := range ips {
-		if resolved.IP != nil && resolved.IP.IsLoopback() {
-			return d.DialContext(ctx, network, net.JoinHostPort(resolved.IP.String(), port))
+		if resolved.IP == nil || !resolved.IP.IsLoopback() {
+			continue
 		}
+		loopback = true
+		conn, dialErr := d.DialContext(ctx, network, net.JoinHostPort(resolved.IP.String(), port))
+		if dialErr == nil {
+			return conn, nil
+		}
+		lastErr = dialErr
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+	}
+	if loopback && lastErr != nil {
+		return nil, lastErr
 	}
 	return nil, ErrBridgeNotLoopback
 }
 
 // Close releases idle HTTP/Unix-socket connections held by this bridge engine.
 func (e *LocalBridgeEngine) Close() {
-	if e == nil || e.httpClient == nil {
+	if e == nil {
 		return
 	}
-	e.httpClient.CloseIdleConnections()
+	if e.httpClient != nil {
+		e.httpClient.CloseIdleConnections()
+	}
+	if e.streamClient != nil && e.streamClient != e.httpClient {
+		e.streamClient.CloseIdleConnections()
+	}
 }
 
 // SetBearerToken configures or clears the optional per-process Bearer token.
+// Invalid tokens containing whitespace, control characters, or non-printable
+// ASCII fail closed by clearing the token.
 func (e *LocalBridgeEngine) SetBearerToken(token string) {
 	if e == nil {
 		return
 	}
+	validToken, err := validateBearerToken(token)
+	if err != nil {
+		validToken = ""
+	}
 	e.mu.Lock()
-	e.bearerToken = strings.TrimSpace(token)
+	e.bearerToken = validToken
 	e.mu.Unlock()
+}
+
+func (e *LocalBridgeEngine) currentBearerToken() string {
+	if e == nil {
+		return ""
+	}
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return e.bearerToken
 }
 
 // URL returns the normalized loopback or unix:// URL configured on this bridge.
@@ -264,263 +513,44 @@ func (e *LocalBridgeEngine) applyHeaders(req *http.Request) {
 	}
 }
 
-// Probe queries GET /v1/health (optional) and GET /v1/models on the local
-// loopback bridge within a tight timeout. Standard llama.cpp servers that do
-// not implement /v1/health gracefully fall back to /v1/models.
-func (e *LocalBridgeEngine) Probe(ctx context.Context) (ProbeResult, error) {
-	if e == nil || e.baseURL == "" {
-		return ProbeResult{Reachable: false, Backend: e.Name()}, errors.New("edgemodel: bridge URL not configured")
-	}
-	start := time.Now()
-	pCtx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
-	defer cancel()
-
-	configuredKind := e.Name()
-	rawURL := e.URL()
-
-	// Step 1: Optional native bridge health check (GET /v1/health).
-	health, healthStatus, healthTransportErr := e.probeHealth(pCtx)
-	if healthTransportErr != nil {
-		return ProbeResult{
-			Reachable: false,
-			URL:       rawURL,
-			Backend:   configuredKind,
-			LatencyMs: time.Since(start).Milliseconds(),
-		}, healthTransportErr
-	}
-	if healthStatus == http.StatusUnauthorized || healthStatus == http.StatusForbidden {
-		return ProbeResult{
-			Reachable: false,
-			URL:       rawURL,
-			Backend:   configuredKind,
-			LatencyMs: time.Since(start).Milliseconds(),
-		}, fmt.Errorf("edgemodel: bridge probe unauthorized HTTP %d", healthStatus)
-	}
-	if health != nil {
-		switch health.Status {
-		case "unavailable", "error", "down":
-			detected := configuredKind
-			if health.Backend != "" {
-				detected = health.Backend
-			}
-			return ProbeResult{
-				Reachable: false,
-				URL:       rawURL,
-				Backend:   detected,
-				Health:    health,
-				LatencyMs: time.Since(start).Milliseconds(),
-			}, fmt.Errorf("edgemodel: bridge health status %q", health.Status)
-		}
-	}
-
-	// Step 2: OpenAI-compatible model catalog (GET /v1/models).
-	modelsBackend, modelIDs, modelDetails, modelsStatus, modelsErr := e.probeModels(pCtx)
-	if modelsErr != nil {
-		// Allow health-only bridges when /v1/health reported ready/ok/degraded/throttled
-		// and /v1/models is not implemented (404/405/501).
-		if health != nil && (modelsStatus == http.StatusNotFound || modelsStatus == http.StatusMethodNotAllowed || modelsStatus == http.StatusNotImplemented) {
-			detected := resolveDetectedBackend(configuredKind, "", health.Backend)
-			e.setDetectedKind(detected)
-			mergedIDs, mergedDetails := mergeBridgeModels(nil, nil, health.LoadedModels)
-			return ProbeResult{
-				Reachable:    true,
-				URL:          rawURL,
-				Backend:      detected,
-				Models:       mergedIDs,
-				ModelDetails: mergedDetails,
-				Health:       health,
-				LatencyMs:    time.Since(start).Milliseconds(),
-			}, nil
-		}
-		return ProbeResult{
-			Reachable: false,
-			URL:       rawURL,
-			Backend:   configuredKind,
-			Health:    health,
-			LatencyMs: time.Since(start).Milliseconds(),
-		}, modelsErr
-	}
-
-	var healthBackend BackendKind
-	var healthLoaded []string
-	if health != nil {
-		healthBackend = health.Backend
-		healthLoaded = health.LoadedModels
-	}
-	detected := resolveDetectedBackend(configuredKind, modelsBackend, healthBackend)
-	e.setDetectedKind(detected)
-	mergedIDs, mergedDetails := mergeBridgeModels(modelIDs, modelDetails, healthLoaded)
-
-	return ProbeResult{
-		Reachable:    true,
-		URL:          rawURL,
-		Backend:      detected,
-		Models:       mergedIDs,
-		ModelDetails: mergedDetails,
-		Health:       health,
-		LatencyMs:    time.Since(start).Milliseconds(),
-	}, nil
-}
-
-func (e *LocalBridgeEngine) setDetectedKind(kind BackendKind) {
-	if _, ok := NormalizeBridgeBackend(string(kind)); !ok {
-		return
-	}
-	e.mu.Lock()
-	e.kind = kind
-	e.mu.Unlock()
-}
-
-func resolveDetectedBackend(configured, fromModels, fromHealth BackendKind) BackendKind {
-	if norm, ok := NormalizeBridgeBackend(string(fromModels)); ok {
-		return norm
-	}
-	if norm, ok := NormalizeBridgeBackend(string(fromHealth)); ok {
-		return norm
-	}
-	return configured
-}
-
-func (e *LocalBridgeEngine) probeHealth(ctx context.Context) (*BridgeHealth, int, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, e.baseURL+"/v1/health", nil)
-	if err != nil {
-		return nil, 0, err
-	}
-	e.applyHeaders(req)
-	resp, err := e.httpClient.Do(req)
-	if err != nil {
-		return nil, 0, err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		// Drain tiny body so keep-alive connection can be reused for /v1/models.
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-		return nil, resp.StatusCode, nil
-	}
-
-	var raw struct {
-		Status        string   `json:"status"`
-		Backend       string   `json:"backend"`
-		ThermalState  string   `json:"thermal_state"`
-		BatterySafe   *bool    `json:"battery_safe"`
-		MemoryLimitMB int      `json:"memory_limit_mb"`
-		LoadedModels  []string `json:"loaded_models"`
-	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 256<<10)).Decode(&raw); err != nil {
-		// Gracefully fall back to /v1/models if an unrecognized server returned non-JSON.
-		return nil, resp.StatusCode, nil
-	}
-	status := strings.ToLower(strings.TrimSpace(raw.Status))
-	if status == "" {
-		status = "ok"
-	}
-	health := &BridgeHealth{
-		Status:        status,
-		BatterySafe:   raw.BatterySafe,
-		MemoryLimitMB: raw.MemoryLimitMB,
-	}
-	if backend, ok := NormalizeBridgeBackend(raw.Backend); ok {
-		health.Backend = backend
-	}
-	if thermal, ok := NormalizeThermalState(raw.ThermalState); ok {
-		health.ThermalState = thermal
-	}
-	if len(raw.LoadedModels) > 0 {
-		loaded := make([]string, 0, len(raw.LoadedModels))
-		for _, id := range raw.LoadedModels {
-			if trimmed := strings.TrimSpace(id); trimmed != "" {
-				loaded = append(loaded, trimmed)
-			}
-		}
-		health.LoadedModels = loaded
-	}
-	return health, resp.StatusCode, nil
-}
-
-func (e *LocalBridgeEngine) probeModels(ctx context.Context) (BackendKind, []string, []BridgeModelInfo, int, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, e.baseURL+"/v1/models", nil)
-	if err != nil {
-		return "", nil, nil, 0, err
-	}
-	e.applyHeaders(req)
-	resp, err := e.httpClient.Do(req)
-	if err != nil {
-		return "", nil, nil, 0, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-		return "", nil, nil, resp.StatusCode, fmt.Errorf("edgemodel: bridge probe HTTP %d", resp.StatusCode)
-	}
-	var payload struct {
-		Backend string `json:"backend,omitempty"`
-		Data    []struct {
-			ID           string `json:"id"`
-			Quantization string `json:"quantization,omitempty"`
-			MemoryMB     int    `json:"memory_mb,omitempty"`
-			Status       string `json:"status,omitempty"`
-		} `json:"data"`
-	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&payload); err != nil {
-		return "", nil, nil, resp.StatusCode, err
-	}
-	models := make([]string, 0, len(payload.Data))
-	details := make([]BridgeModelInfo, 0, len(payload.Data))
-	seen := make(map[string]struct{}, len(payload.Data))
-	for _, item := range payload.Data {
-		id := strings.TrimSpace(item.ID)
-		if id == "" {
-			continue
-		}
-		if _, dup := seen[id]; dup {
-			continue
-		}
-		seen[id] = struct{}{}
-		models = append(models, id)
-		info := BridgeModelInfo{
-			ID:           id,
-			Quantization: strings.TrimSpace(item.Quantization),
-			MemoryMB:     item.MemoryMB,
-		}
-		if st, ok := NormalizeModelState(item.Status); ok {
-			info.Status = st
-		}
-		details = append(details, info)
-	}
-	var detected BackendKind
-	if norm, ok := NormalizeBridgeBackend(payload.Backend); ok {
-		detected = norm
-	}
-	return detected, models, details, resp.StatusCode, nil
-}
-
-func mergeBridgeModels(ids []string, details []BridgeModelInfo, healthLoaded []string) ([]string, []BridgeModelInfo) {
-	outIDs := append([]string(nil), ids...)
-	outDetails := append([]BridgeModelInfo(nil), details...)
-	indexByID := make(map[string]int, len(outDetails))
-	for i, d := range outDetails {
-		indexByID[d.ID] = i
-	}
-	for _, rawID := range healthLoaded {
-		id := strings.TrimSpace(rawID)
-		if id == "" {
-			continue
-		}
-		if idx, exists := indexByID[id]; exists {
-			if outDetails[idx].Status == "" {
-				outDetails[idx].Status = ModelStateLoaded
-			}
-			continue
-		}
-		indexByID[id] = len(outDetails)
-		outIDs = append(outIDs, id)
-		outDetails = append(outDetails, BridgeModelInfo{
-			ID:     id,
-			Status: ModelStateLoaded,
+func buildBridgeChatPayload(req TextRequest, stream bool) ([]byte, []string, error) {
+	catalogHint := defaultCatalogFamilyForModel(req.Model)
+	formatted := FormatTextRequestPrompt(req, catalogHint)
+	messages := make([]map[string]string, 0, len(formatted.Messages))
+	for _, m := range formatted.Messages {
+		messages = append(messages, map[string]string{
+			"role":    m.Role,
+			"content": m.Content,
 		})
 	}
-	return outIDs, outDetails
+	maxTok := req.MaxTokens
+	if maxTok <= 0 {
+		maxTok = 256
+	}
+	payload := map[string]any{
+		"model":       string(req.Model),
+		"messages":    messages,
+		"max_tokens":  maxTok,
+		"temperature": req.Temperature,
+		"stream":      stream,
+	}
+	if len(formatted.Stop) > 0 {
+		payload["stop"] = formatted.Stop
+	}
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return nil, nil, err
+	}
+	return body, formatted.Stop, nil
+}
+
+func defaultCatalogFamilyForModel(id ModelID) string {
+	switch id {
+	case ModelTinyText05B, ModelEdgeChat15B:
+		return "qwen-edge"
+	default:
+		return ""
+	}
 }
 
 // GenerateText calls POST /v1/chat/completions on the local bridge.
@@ -528,67 +558,48 @@ func (e *LocalBridgeEngine) GenerateText(ctx context.Context, req TextRequest) (
 	if e == nil || e.baseURL == "" {
 		return TextResponse{}, errors.New("edgemodel: bridge URL not configured")
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	start := time.Now()
-	messages := make([]map[string]string, 0, 2)
-	if strings.TrimSpace(req.SystemPrompt) != "" {
-		messages = append(messages, map[string]string{"role": "system", "content": req.SystemPrompt})
-	}
-	messages = append(messages, map[string]string{"role": "user", "content": req.Prompt})
-	maxTok := req.MaxTokens
-	if maxTok <= 0 {
-		maxTok = 256
-	}
-	body, err := json.Marshal(map[string]any{
-		"model":       string(req.Model),
-		"messages":    messages,
-		"max_tokens":  maxTok,
-		"temperature": req.Temperature,
-		"stream":      false,
-	})
+	body, stopSeqs, err := buildBridgeChatPayload(req, false)
 	if err != nil {
 		return TextResponse{}, err
 	}
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, e.baseURL+"/v1/chat/completions", bytes.NewReader(body))
+	token := e.currentBearerToken()
+	reqCtx, cancelReq := context.WithCancel(ctx)
+	defer cancelReq()
+
+	httpReq, err := http.NewRequestWithContext(reqCtx, http.MethodPost, e.baseURL+"/v1/chat/completions", bytes.NewReader(body))
 	if err != nil {
-		return TextResponse{}, err
+		return TextResponse{}, redactBridgeError(err, token)
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
 	e.applyHeaders(httpReq)
 	resp, err := e.httpClient.Do(httpReq)
 	if err != nil {
-		return TextResponse{}, err
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return TextResponse{}, ctxErr
+		}
+		return TextResponse{}, redactBridgeError(err, token)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-		return TextResponse{}, fmt.Errorf("edgemodel: bridge generate HTTP %d", resp.StatusCode)
+		return TextResponse{}, readBridgeHTTPErrorBounded(cancelReq, "generate", resp.StatusCode, resp.Body, token)
 	}
-	var out struct {
-		Model   string `json:"model"`
-		Choices []struct {
-			Message struct {
-				Content string `json:"content"`
-			} `json:"message"`
-		} `json:"choices"`
+	if isEventStreamContentType(resp.Header.Get("Content-Type")) {
+		return e.consumeBridgeSSE(ctx, cancelReq, resp.Body, token, stopSeqs, start, nil)
 	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 2<<20)).Decode(&out); err != nil {
-		return TextResponse{}, err
-	}
-	if len(out.Choices) == 0 || strings.TrimSpace(out.Choices[0].Message.Content) == "" {
-		return TextResponse{}, errors.New("edgemodel: bridge returned empty completion")
-	}
-	return TextResponse{
-		Text:      strings.TrimSpace(out.Choices[0].Message.Content),
-		Backend:   e.Name(),
-		Model:     out.Model,
-		LatencyMs: time.Since(start).Milliseconds(),
-	}, nil
+	return e.decodeBridgeChatJSON(ctx, resp.Body, token, stopSeqs, start, nil)
 }
 
 // Embed calls POST /v1/embeddings on the local bridge.
 func (e *LocalBridgeEngine) Embed(ctx context.Context, texts []string) ([][]float32, error) {
 	if e == nil || e.baseURL == "" {
 		return nil, errors.New("edgemodel: bridge URL not configured")
+	}
+	if ctx == nil {
+		ctx = context.Background()
 	}
 	if len(texts) == 0 {
 		return nil, nil
@@ -600,20 +611,26 @@ func (e *LocalBridgeEngine) Embed(ctx context.Context, texts []string) ([][]floa
 	if err != nil {
 		return nil, err
 	}
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, e.baseURL+"/v1/embeddings", bytes.NewReader(body))
+	token := e.currentBearerToken()
+	reqCtx, cancelReq := context.WithCancel(ctx)
+	defer cancelReq()
+
+	httpReq, err := http.NewRequestWithContext(reqCtx, http.MethodPost, e.baseURL+"/v1/embeddings", bytes.NewReader(body))
 	if err != nil {
-		return nil, err
+		return nil, redactBridgeError(err, token)
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
 	e.applyHeaders(httpReq)
 	resp, err := e.httpClient.Do(httpReq)
 	if err != nil {
-		return nil, err
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		return nil, redactBridgeError(err, token)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-		return nil, fmt.Errorf("edgemodel: bridge embed HTTP %d", resp.StatusCode)
+		return nil, readBridgeHTTPErrorBounded(cancelReq, "embed", resp.StatusCode, resp.Body, token)
 	}
 	var out struct {
 		Data []struct {
@@ -622,7 +639,7 @@ func (e *LocalBridgeEngine) Embed(ctx context.Context, texts []string) ([][]floa
 		} `json:"data"`
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&out); err != nil {
-		return nil, err
+		return nil, redactBridgeError(err, token)
 	}
 	if len(out.Data) != len(texts) {
 		return nil, fmt.Errorf("edgemodel: bridge returned %d embeddings for %d inputs", len(out.Data), len(texts))

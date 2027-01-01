@@ -31,6 +31,7 @@ SCRIPT_TEST_FILTER ?= %
 SCRIPT_PROCESS_TEST_FILTER ?= $(SCRIPT_TEST_FILTER)
 SCRIPT_INSTALLER_TEST := scripts/local-computer-installer.test.ts
 SCRIPT_COMPUTER_RELEASE_TEST := scripts/prepare-local-computer-release.test.ts
+DESKTOP_PLUGIN_TEST := src/main/local-plugins.test.ts
 COMPUTER_TEST_RUNNER := bash "$(CURDIR)/apps/computer/run-test.sh"
 # Reviewed readers/private mkdtemp fixtures, no shared ports or process state.
 SCRIPT_ISOLATED_PROCESS_TESTS := \
@@ -196,7 +197,7 @@ check-desktop:
 		"pnpm --filter @linger/desktop lint" \
 		"python3 -m unittest discover -s apps/desktop/packaging -p '*_test.py'" \
 		"cd apps/desktop && node scripts/build-daemon.mjs --all"
-	pnpm --filter @linger/desktop test
+	pnpm --filter @linger/desktop test --exclude $(DESKTOP_PLUGIN_TEST)
 
 # The Go format, lint, race, and unit checks plus Python unit tests of
 # check-computer, which CI splits across parallel jobs. Align non-race tests on
@@ -221,6 +222,8 @@ check-computer-go-lint-race:
 
 check-computer-go-unit:
 	@$(PRUNE_GO_CACHE_AUTO)
+	# ZIP import tests build the real daemon and need both toolchains.
+	pnpm --filter @linger/desktop test $(DESKTOP_PLUGIN_TEST)
 	cd apps/computer/local-daemon && CGO_ENABLED=0 go test -trimpath ./... -run '^$$'
 	cd apps/computer/local-daemon && CGO_ENABLED=0 $(COMPUTER_TEST_RUNNER) go test -trimpath $(COMPUTER_GO_UNIT_HEAVY_PACKAGES) ./internal/platform/... $$(go list ./... | grep -vE '(/internal/platform/|/internal/provider/native$$|/internal/provider$$|/internal/localmodels$$|/internal/linger/localtools$$|/internal/uiruntime$$|/internal/daemon$$|/cmd/linger-computer-daemon$$|/internal/linger/transport$$|/internal/linger/context$$|/internal/computerconfig$$)')
 	python3 -m unittest discover -s apps/computer/local-daemon/internal/linger/localtools -p '*_test.py'
@@ -288,6 +291,9 @@ check-scripts:
 	$(MAKE) check-scripts-heavy
 
 check-scripts-fast:
+ifneq ($(strip $(filter $(SCRIPT_TEST_FILTER),examples/plugins/channel-stdio.test.mjs)),)
+	node --test examples/plugins/channel-stdio.test.mjs
+endif
 ifneq ($(strip $(filter $(SCRIPT_TEST_FILTER),$(SCRIPT_FAST_PURE_TESTS))),)
 	pnpm vitest run --maxWorkers="$${SCRIPT_TEST_FAST_WORKERS:-4}" $(filter $(SCRIPT_TEST_FILTER),$(SCRIPT_FAST_PURE_TESTS))
 endif

@@ -169,11 +169,14 @@ func windowsStartMenuShortcutSpec(lnkPath, exePath, installDir string) (args []s
 	return args, env
 }
 
-// windowsCLIWrapperScript returns the CRLF batch shim installed under
-// `<installDir>\bin\{linger,lingerx}.cmd`. Using `%~dp0` keeps it immune to
-// spaces and `%`/`&`/`^` characters in the install directory path.
+// windowsCLIWrapperScript returns the pure 7-bit ASCII CRLF batch shim
+// installed under `<installDir>\bin\{linger,lingerx}.cmd`. Disabling delayed
+// expansion prevents `!VAR!` expansion in both `%~dp0` and `%*`, while `%~dp0`
+// keeps it immune to ANSI/UTF-8 codepage mismatches and `%`/`&`/`^` characters
+// in the install directory path.
 func windowsCLIWrapperScript() string {
 	return "@echo off\r\n" +
+		"setlocal DisableDelayedExpansion\r\n" +
 		`"%~dp0..\resources\computer\linger-computer-daemon.exe" cli %*` + "\r\n"
 }
 
@@ -204,7 +207,7 @@ func writeWindowsCLIWrappers(installDir string) ([]string, error) {
 func buildWindowsUninstallScript() string {
 	lines := []string{
 		"@echo off",
-		"setlocal",
+		"setlocal DisableDelayedExpansion",
 		`set "INSTALL_DIR=%~dp0"`,
 		`if "%INSTALL_DIR:~-1%"=="\" set "INSTALL_DIR=%INSTALL_DIR:~0,-1%"`,
 		`if exist "%INSTALL_DIR%\LingerX.exe" (`,

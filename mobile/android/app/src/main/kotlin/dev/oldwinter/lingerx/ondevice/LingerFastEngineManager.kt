@@ -3,8 +3,10 @@ package dev.oldwinter.lingerx.ondevice
 import android.content.ComponentCallbacks2
 import android.os.Build
 import dev.oldwinter.lingerx.ondevice.nativebridge.AndroidLingerInferNativeBridge
+import dev.oldwinter.lingerx.ondevice.nativebridge.InferPackLoadException
 import dev.oldwinter.lingerx.ondevice.nativebridge.LingerInferNative
 import dev.oldwinter.lingerx.ondevice.nativebridge.LingerInferNativeBridge
+import dev.oldwinter.lingerx.ondevice.nativebridge.NativeLibraryLoadFailureKind
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.withContext
@@ -23,6 +25,16 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
+
+// Older devices still deliver these levels, which the native engine also accepts.
+@Suppress("DEPRECATION")
+internal object LegacyTrimLevel {
+    const val RUNNING_MODERATE = ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE
+    const val RUNNING_LOW = ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW
+    const val RUNNING_CRITICAL = ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL
+    const val MODERATE = ComponentCallbacks2.TRIM_MEMORY_MODERATE
+    const val COMPLETE = ComponentCallbacks2.TRIM_MEMORY_COMPLETE
+}
 
 /**
  * SPI v2 engine backed by `oldwinter/linger-infer-android` (`liblinger_infer_jni.so` +
@@ -579,7 +591,7 @@ class LingerFastEngineManager(
 
     override fun handleLowMemory() {
         handleTrimMemoryInternal(
-            level = ComponentCallbacks2.TRIM_MEMORY_COMPLETE,
+            level = LegacyTrimLevel.COMPLETE,
             overrideTrimStateLabel = MEMORY_TRIM_STATE_LOW_MEMORY,
         )
     }
@@ -620,7 +632,7 @@ class LingerFastEngineManager(
         // critical trim / onLowMemory to prevent OOM (and never emit a false "parked" HUD state).
         // Re-check live elastic policy & loadGeneration inside handleLifecycleLock so a trim
         // arriving mid-load never unloads a newly loaded elastic or next-generation model.
-        if (wasLoadedWhenScheduled && safeLevel >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL) {
+        if (wasLoadedWhenScheduled && safeLevel >= LegacyTrimLevel.RUNNING_CRITICAL) {
             cancelActiveGeneration()
         }
         runCatching {
@@ -637,8 +649,8 @@ class LingerFastEngineManager(
                     if (stalePreLoad) {
                         return@synchronized NonElasticTrimAction.SKIP
                     }
-                    val shouldUnload = safeLevel >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL ||
-                        (!generating.get() && safeLevel >= ComponentCallbacks2.TRIM_MEMORY_MODERATE)
+                    val shouldUnload = safeLevel >= LegacyTrimLevel.RUNNING_CRITICAL ||
+                        (!generating.get() && safeLevel >= LegacyTrimLevel.MODERATE)
                     runCatching { bridge.trimMemory(h, safeLevel) }
                     if (shouldUnload) {
                         runCatching { bridge.unload(h) }
@@ -822,15 +834,20 @@ class LingerFastEngineManager(
     private fun ensureApiAndNativeLoaded() {
         val sdkInt = sdkIntProvider()
         if (!LingerInferNative.isSdkSupported(sdkInt)) {
-            throw IllegalStateException(
+            throw InferPackLoadException(
+                NativeLibraryLoadFailureKind.API_UNSUPPORTED,
                 "Linger Fast GGML engine requires Android 10 (API ${LingerInferNative.MIN_ANDROID_API}) or higher; current API is $sdkInt.",
             )
         }
         val loadRes = bridge.ensureAvailable()
         if (!loadRes.loaded) {
-            throw IllegalStateException(
-                loadRes.reason ?: "Native inference pack (infer_pack_base_arm64) is not installed.",
-            )
+            val effectiveKind = if (!loadRes.apiSupported) {
+                NativeLibraryLoadFailureKind.API_UNSUPPORTED
+            } else {
+                loadRes.failureKind
+            }
+            val safeReason = LingerInferNative.sanitizeLoadFailureMessage(loadRes.reason, effectiveKind)
+            throw InferPackLoadException(effectiveKind, safeReason)
         }
     }
 
@@ -1110,11 +1127,11 @@ class LingerFastEngineManager(
         }
 
         internal fun classifyTrimStateLabel(level: Int): String = when {
-            level >= ComponentCallbacks2.TRIM_MEMORY_COMPLETE -> MEMORY_TRIM_STATE_COMPLETE
+            level >= LegacyTrimLevel.COMPLETE -> MEMORY_TRIM_STATE_COMPLETE
             level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND -> MEMORY_TRIM_STATE_BACKGROUND
-            level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL -> MEMORY_TRIM_STATE_RUNNING_CRITICAL
-            level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW -> MEMORY_TRIM_STATE_RUNNING_LOW
-            level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE -> MEMORY_TRIM_STATE_RUNNING_MODERATE
+            level >= LegacyTrimLevel.RUNNING_CRITICAL -> MEMORY_TRIM_STATE_RUNNING_CRITICAL
+            level >= LegacyTrimLevel.RUNNING_LOW -> MEMORY_TRIM_STATE_RUNNING_LOW
+            level >= LegacyTrimLevel.RUNNING_MODERATE -> MEMORY_TRIM_STATE_RUNNING_MODERATE
             else -> MEMORY_TRIM_STATE_NORMAL
         }
 

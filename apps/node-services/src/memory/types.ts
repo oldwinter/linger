@@ -6,6 +6,7 @@ export interface AnotherMeSubject {
   representedHumanActorId: string;
   representedHumanDisplayName: string;
   representedHumanAccountId: string | null;
+  reportLanguage?: "en" | "zh-CN";
   userProfileRevisionId?: string;
   userProfileMarkdown?: string;
   memorySubjectKey: string;
@@ -127,6 +128,16 @@ export interface RecordingSessionSource {
   autoFormatInstructions?: string;
   /** Allowlisted template placeholders declared on Auto format preference. */
   autoFormatVariables?: string[];
+}
+
+/** Explicit Web summary options bound onto an accepted regeneration trigger. */
+export interface BoundRecordingSummaryOptions {
+  templateId?: string;
+  lengthMode?: "concise" | "standard" | "detailed";
+  templateNameEn?: string;
+  templateSections?: RecordingSessionSource["summaryTemplateSections"];
+  templatePromptInstructions?: string;
+  templateAllowedVariables?: string[];
 }
 
 export interface SessionlyMessageCursor {

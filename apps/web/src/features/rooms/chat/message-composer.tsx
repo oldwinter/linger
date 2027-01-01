@@ -1,10 +1,5 @@
-import type { Audience } from "../privacy-hold-lingerx/membership";
 import "@/app/room-chat-surface.css";
-import type {
-  TeamHubMessageDeliveryMode,
-  TeamHubRuntimeDirectives,
-  TeamHubVoiceLiveTurnMarker,
-} from "@/features/teamhub/teamhub-types";
+import type { TeamHubMessageDeliveryMode } from "@/features/teamhub/teamhub-types";
 import { commonMessages } from "@/i18n/common.messages";
 import type { Translate } from "@/i18n/language";
 import type { Message } from "@/i18n/messages";
@@ -48,6 +43,7 @@ import { createPortal } from "react-dom";
 
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/cn";
+import type { TeamHubCompositionAttachmentInput } from "@/features/teamhub/teamhub-runtime";
 import {
   findEveryoneMentionMatches,
   hasEveryoneMentionToken,
@@ -58,13 +54,9 @@ import {
   findTeamHubMessageTokenMatches,
   teamHubActorMentionTokens,
 } from "@/features/teamhub/teamhub-message-content";
-import type { TeamHubCompositionAttachmentInput } from "@/features/teamhub/teamhub-runtime";
 import type { TeamHubActorRef } from "@/features/teamhub/teamhub-types";
 import type { TeamHubMessage } from "@/features/teamhub/teamhub-types";
-import type {
-  TeamHubMessageDocumentReference,
-  TeamHubMessageSkillReference,
-} from "@/features/teamhub/teamhub-message-content";
+import type { TeamHubMessageSkillReference } from "@/features/teamhub/teamhub-message-content";
 import type {
   RoomComposerDocumentContext,
   RoomComposerDocumentReference,
@@ -86,6 +78,7 @@ import {
   VoiceModeSessionProvider,
 } from "./voice-mode/voice-mode-session";
 import { useVoicePackAvailability } from "./voice-mode/use-voice-pack-availability";
+import { ActiveRunVoiceSteer } from "./voice-mode/active-run-voice-steer";
 
 import { VoiceMaterialsPreview } from "./voice-mode/voice-materials-preview";
 import {
@@ -164,29 +157,8 @@ import type { PromptOptimizeRunner } from "./prompt-optimize-lingerx/prompt-opti
 import { PromptOptimizeControls } from "./prompt-optimize-lingerx/prompt-optimize-controls";
 import { usePromptOptimize } from "./prompt-optimize-lingerx/use-prompt-optimize";
 import { resolveActivePrefixInlineHint } from "./runtime-slash-lingerx/parse-runtime-slash-submission";
-
-export interface MessageComposition {
-  expectedMembership?: Audience;
-  /** Only LocalQueueBar supplies this per-item, per-audience check. */
-  validateQueuedSend?: () => boolean;
-  clientId?: string;
-  deliveryMode?: TeamHubMessageDeliveryMode;
-  runtimeDirectives?: TeamHubRuntimeDirectives;
-  voiceLiveTurn?: TeamHubVoiceLiveTurnMarker;
-  contextMessages?: TeamHubMessage[];
-  messageIdempotencyKey?: string;
-  attachmentIdempotencyKey?: string;
-  attachmentInputs?: TeamHubCompositionAttachmentInput[];
-  documentContexts?: RoomComposerDocumentContext[];
-  body: string;
-  documentReferences?: TeamHubMessageDocumentReference[];
-  files: File[];
-  mentions: TeamHubActorRef[];
-  mentionTokens?: Record<string, string>;
-  skillReferences?: TeamHubMessageSkillReference[];
-  /** Runs once the server message is appended to the Room message query. */
-  onCommitted?: (messageId: string, createdAt?: string) => void;
-}
+import type { MessageComposition } from "./message-composition";
+export type { MessageComposition } from "./message-composition";
 
 /**
  * Whether the composer should say that this draft wakes no Agent. A Direct
@@ -260,6 +232,7 @@ export interface MessageComposerProps {
   /** Direct Room Agent peer; lets `/` open Skills and resolve skill references without a typed `@Agent`. */
   directAgent?: TeamHubActorRef;
   disabled?: boolean;
+  sendBlocked?: boolean;
   documentMentionsEnabled?: boolean;
   documentOptions?: MessageDocumentOption[];
   documentOptionsReady?: boolean;
@@ -426,6 +399,7 @@ function useMessageComposer(
     commandHints = false,
     directAgent,
     disabled = false,
+    sendBlocked = false,
     documentMentionsEnabled = true,
     documentOptions: catalogDocumentOptions = EMPTY_CATALOG_DOCUMENT_OPTIONS,
     documentOptionsReady,
@@ -503,11 +477,16 @@ function useMessageComposer(
   // relies on: material sync, attachment cleanup, handle and layout, then the
   // Voice Mode session binding.
   const voice = useComposerVoiceState(voiceModeTarget);
+  const effectiveDirectAgent =
+    directAgent ??
+    (voiceModeTarget?.recipient?.kind === "agent"
+      ? voiceModeTarget.recipient
+      : undefined);
   const draft = useComposerDraft({
     admittableAgentIds,
     agentOptionsReady,
     catalogDocumentOptions,
-    directAgent,
+    directAgent: effectiveDirectAgent,
     documentOptionsReady,
     draftDocumentIssues,
     initialDocumentContexts,
@@ -537,7 +516,7 @@ function useMessageComposer(
   }, [hasFiles, onHasFilesChange]);
 
   const picker = useComposerPicker({
-    directAgent,
+    directAgent: effectiveDirectAgent,
     documentMentionsEnabled,
     draft,
     everyoneMentionAgentCount,
@@ -683,7 +662,7 @@ function useMessageComposer(
   const blockQuote = useComposerBlockQuote({
     options: blockQuotes,
     draft,
-    directAgent,
+    directAgent: effectiveDirectAgent,
     disabled: disabled || voice.voiceMode.entered,
     stagedSourceId: quoteReply.stagedQuoteReply?.sourceMessageId,
     conflict:
@@ -694,7 +673,7 @@ function useMessageComposer(
     blockQuote,
     attachments,
     deliveryMode: activeDeliveryMode,
-    disabled,
+    disabled: disabled || sendBlocked,
     draft,
     history,
     onDidSend: (sentMode) => {
@@ -709,6 +688,7 @@ function useMessageComposer(
     onStageAttachment,
     picker,
     resolveDocumentLink,
+    skillOptions,
     voice,
     voiceModeTarget,
   });
@@ -891,7 +871,7 @@ function useMessageComposer(
       ),
     [draft.highlightContentRef, draft.textareaRef],
   );
-  const resize = useComposerResizeViewport(resizeEnabled);
+  const resize = useComposerResizeViewport(resizeEnabled, draft.textareaRef);
   useComposerTextarea({
     blockQuote,
     submitDraft: sending.send,
@@ -905,6 +885,10 @@ function useMessageComposer(
     voiceModeEntered: voice.voiceMode.entered,
   });
   const voiceTurn = useComposerVoiceTurn({
+    agentWorking,
+    disabled,
+    sendBlocked,
+    submitting: draft.submitting,
     draft,
     isVoiceDraftCurrent,
     onSend,
@@ -942,7 +926,7 @@ function useMessageComposer(
     syncHighlightScroll,
     attachmentEnabled,
     attachmentError: attachments.attachmentError,
-    directAgent,
+    directAgent: effectiveDirectAgent,
     documentContexts: draft.documentContexts,
     atPickerItems: picker.atPickerItems,
     autoFocus,
@@ -952,6 +936,7 @@ function useMessageComposer(
     deliveryMode: activeDeliveryMode,
     disabled,
     documentMentionsEnabled,
+    sendBlocked,
     documentOptions: draft.documentOptions,
     documentReferences: currentReferences.documentReferences,
     everyoneMentionEnabled,
@@ -1093,6 +1078,8 @@ function MessageComposerView({
         onRemove: controller.rearviewComposer.removeAttachedEntry,
       }
     : undefined;
+  const effectiveAttachmentError =
+    attachmentError ?? failedUploadMessage(selectedFiles, t);
   const compact =
     !controller.blockQuote.quote &&
     documentContexts.length === 0 &&
@@ -1139,6 +1126,19 @@ function MessageComposerView({
         ) : null}
         {voiceModeTarget && voiceMaterialRows ? (
           <VoiceMaterialsPreview />
+        ) : null}
+        {controller.activeRunVoiceDraft ? (
+          <ActiveRunVoiceSteer
+            disabled={
+              controller.disabled ||
+              controller.sendBlocked ||
+              controller.submitting
+            }
+            draft={controller.activeRunVoiceDraft}
+            onCancel={controller.cancelActiveRunVoiceDraft}
+            onChange={controller.updateActiveRunVoiceDraft}
+            onSend={controller.confirmActiveRunVoiceDraft}
+          />
         ) : null}
         {controller.unresolvedDocuments.map(({ reference, issue }) => (
           <div
@@ -1213,7 +1213,8 @@ function MessageComposerView({
           }
         />
         <AttachmentError
-          message={attachmentError ?? failedUploadMessage(selectedFiles, t)}
+          message={effectiveAttachmentError}
+          source={attachmentError ? "validation" : "failed-upload"}
         />
         <AttachmentPreviews
           attachments={selectedFiles}
@@ -1325,6 +1326,7 @@ function MessageComposerView({
             selectedFiles={selectedFiles}
             sendDisabled={
               controller.disabled ||
+              controller.sendBlocked ||
               submitting ||
               controller.resolvingDocumentLinks > 0 ||
               controller.unresolvedDocuments.length > 0 ||
@@ -1713,6 +1715,7 @@ function ComposerSendControls({
     body,
     deliveryMode,
     disabled,
+    sendBlocked,
     documentContexts,
     draftHasMentions,
     unresolvedDocuments,
@@ -1829,17 +1832,19 @@ function ComposerSendControls({
         ((voiceModeEmpty && !draftHasMentions && !blockQuote.quote) ||
           voiceMode.entered ||
           voiceSessionActiveHere) ? (
-          <Suspense fallback={null}>
-            <VoiceModeControls
-              key={voiceModeTarget.roomId}
-              target={voiceModeTarget}
-              disabled={disabled || submitting}
-              empty={voiceModeEmpty}
-              prefix={voicePrefix}
-              policy={voicePolicy}
-              slimVoicePackInstallable={slimVoicePackInstallable}
-            />
-          </Suspense>
+          <>
+            <Suspense fallback={null}>
+              <VoiceModeControls
+                key={voiceModeTarget.roomId}
+                target={voiceModeTarget}
+                disabled={disabled || submitting}
+                empty={voiceModeEmpty}
+                prefix={voicePrefix}
+                policy={voicePolicy}
+                slimVoicePackInstallable={slimVoicePackInstallable}
+              />
+            </Suspense>
+          </>
         ) : undefined
       }
       modelSwitch={modelSwitch}
@@ -1848,6 +1853,7 @@ function ComposerSendControls({
       keepSendWithVoice={voiceHasMaterials && !voiceMode.entered}
       sendDisabled={
         disabled ||
+        sendBlocked ||
         submitting ||
         resolvingDocumentLinks > 0 ||
         unresolvedDocuments.length > 0 ||
@@ -2348,11 +2354,19 @@ function failedUploadMessage(
   });
 }
 
-function AttachmentError({ message }: { message: string | null }) {
+function AttachmentError({
+  message,
+  source = "failed-upload",
+}: {
+  message: string | null;
+  source?: "failed-upload" | "validation";
+}) {
   if (!message) return null;
   return (
     <p
-      className="mb-2 border border-[var(--app-card-feedback-border)] bg-[var(--app-card-feedback-surface)] px-2.5 py-2 text-xs text-app-danger [border-radius:var(--app-control-radius-large)]"
+      className="mb-2 border border-[var(--app-card-feedback-border)] bg-[var(--app-card-feedback-surface)] px-2.5 py-2 text-xs text-app-danger [overflow-wrap:anywhere] [border-radius:var(--app-control-radius-large)]"
+      data-attachment-error-source={source}
+      data-composer-attachment-error="true"
       role="alert"
     >
       {message}
@@ -2564,8 +2578,16 @@ function AttachmentPreview({
   onRetry: () => void;
 }) {
   const t = useT();
+  const failedErrorId = useId();
   const mediaAnnotation = useOptionalMediaAnnotationHost();
   const { file } = attachment;
+  const failedErrorText =
+    attachment.status === "failed"
+      ? t(composerMessages.fileError, {
+          error: attachment.error ?? t(composerMessages.uploadFailed),
+          name: file.name,
+        })
+      : undefined;
   const [previewOpen, setPreviewOpen] = useState(false);
   const [objectUrl, setObjectUrl] = useState<string>();
   const isImage = file.type.startsWith("image/");
@@ -2662,6 +2684,9 @@ function AttachmentPreview({
   return (
     <div
       className={`flex min-h-7 max-w-44 shrink-0 items-center overflow-hidden rounded-md pl-1.5 pr-0.5 py-0.5 font-(family-name:--app-header-font) text-[11px] font-medium leading-4 [@media(pointer:coarse)]:min-h-8 ${token.surface}`}
+      data-attachment-failed={
+        attachment.status === "failed" ? "true" : undefined
+      }
       style={{
         WebkitBackdropFilter: "blur(6px)",
         backdropFilter: "blur(6px)",
@@ -2699,15 +2724,27 @@ function AttachmentPreview({
           </span>
         </div>
       ) : attachment.status === "failed" ? (
-        <button
-          aria-label={t(composerMessages.retryUpload, { name: file.name })}
-          className="min-w-0 flex-1 truncate px-1 text-left text-app-danger focus-visible:outline-2 focus-visible:outline-app-focus"
-          onClick={onRetry}
-          title={attachment.error}
-          type="button"
-        >
-          {file.name}
-        </button>
+        <>
+          <button
+            aria-describedby={failedErrorId}
+            aria-label={t(composerMessages.retryUpload, { name: file.name })}
+            className="min-w-0 flex-1 truncate px-1 text-left text-app-danger focus-visible:outline-2 focus-visible:outline-app-focus"
+            onClick={onRetry}
+            title={failedErrorText}
+            type="button"
+          >
+            <span>{file.name}</span>
+            <span
+              data-attachment-inline-error="true"
+              style={{ display: "none" }}
+            >
+              {` · ${attachment.error ?? t(composerMessages.uploadFailed)}`}
+            </span>
+          </button>
+          <span className="sr-only" id={failedErrorId}>
+            {failedErrorText}
+          </span>
+        </>
       ) : (
         <button
           aria-label={t(composerMessages.downloadFile, { name: file.name })}

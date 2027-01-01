@@ -37,6 +37,7 @@ from localmodels_multimodal.catalog_audio import (
 from localmodels_multimodal.state import is_platform_supported
 from localmodels_multimodal.workers._audio_http import (
     LoopbackAudioServer,
+    _is_loopback_host,
     encode_pcm16_wav,
     enforce_offline_env,
     is_wav_non_silent,
@@ -403,18 +404,58 @@ class LoopbackAudioServerTests(unittest.TestCase):
         import http.client
 
         host, port = self.server.server_address[:2]
-        conn = http.client.HTTPConnection(host, port, timeout=5)
-        try:
-            conn.request(
-                "GET",
-                "/health",
-                headers={"Host": "evil.example.com:8080", "Authorization": f"Bearer {self.token}"},
-            )
-            resp = conn.getresponse()
-            self.assertEqual(resp.status, 403)
-            resp.read()
-        finally:
-            conn.close()
+        spoofed_hosts = [
+            "evil.example.com:8080",
+            "[127.0.0.1]evil.com",
+            "[::1].attacker.com",
+            "[localhost]evil.com:8080",
+            "[127.0.0.1]:8080",
+            "[::1]:0",
+            "[::1]:65536",
+            "127.0.0.1:0",
+            "127.0.0.1:65536",
+            "127.0.0.1:" + ("9" * 5000),
+            "127.0.0.1:" + ("0" * 5000) + "80",
+            "[::1]:" + ("1" * 5000),
+            "::1",
+            "0:0:0:0:0:0:0:1",
+        ]
+        for bad_host in spoofed_hosts:
+            with self.subTest(bad_host=bad_host):
+                self.assertFalse(_is_loopback_host(bad_host))
+                conn = http.client.HTTPConnection(host, port, timeout=5)
+                try:
+                    conn.request(
+                        "GET",
+                        "/health",
+                        headers={"Host": bad_host, "Authorization": f"Bearer {self.token}"},
+                    )
+                    resp = conn.getresponse()
+                    self.assertEqual(resp.status, 403)
+                    resp.read()
+                finally:
+                    conn.close()
+
+        for good_host in (
+            f"127.0.0.1:{port}",
+            f"[::1]:{port}",
+            f"[0:0:0:0:0:0:0:1]:{port}",
+            f"localhost:{port}",
+        ):
+            with self.subTest(good_host=good_host):
+                self.assertTrue(_is_loopback_host(good_host))
+                conn = http.client.HTTPConnection(host, port, timeout=5)
+                try:
+                    conn.request(
+                        "GET",
+                        "/health",
+                        headers={"Host": good_host, "Authorization": f"Bearer {self.token}"},
+                    )
+                    resp = conn.getresponse()
+                    self.assertEqual(resp.status, 200)
+                    resp.read()
+                finally:
+                    conn.close()
 
     def test_token_file_rejects_symlink_and_offline_env_enforced(self) -> None:
         enforce_offline_env()

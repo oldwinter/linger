@@ -330,12 +330,30 @@ class FastPackagingHelpersTest(unittest.TestCase):
                 with open(cmd[-1], "wb") as out:
                     out.write(b"ULMO")
 
+        def fake_detach(mountpoint, **kwargs):
+            # Simulate unmounting the fake volume by removing only the files
+            # this test's build_dmg_ulmo call created inside mountpoint so
+            # non-recursive os.rmdir removes the temp mountpoint cleanly.
+            for rel in (
+                os.path.join(".background", "background.tiff"),
+                ".DS_Store",
+                ".metadata_never_index",
+                os.path.join(".fseventsd", "no_log"),
+            ):
+                path = os.path.join(mountpoint, rel)
+                if os.path.isfile(path):
+                    os.unlink(path)
+            for rel_dir in (".background", ".fseventsd"):
+                dir_path = os.path.join(mountpoint, rel_dir)
+                if os.path.isdir(dir_path):
+                    os.rmdir(dir_path)
+
         with (
             mock.patch.object(self.mac, "hdiutil_available", return_value=True),
             mock.patch.object(self.mac, "_dsstore_python", return_value="/fake/venv/python3"),
             mock.patch.object(self.mac, "_diskutil_supports_image_create", return_value=True),
             mock.patch.object(self.mac, "run", side_effect=fake_run),
-            mock.patch.object(self.mac, "_detach_dmg_mount") as detach_mock,
+            mock.patch.object(self.mac, "_detach_dmg_mount", side_effect=fake_detach) as detach_mock,
             mock.patch.object(self.mac, "dmg_format_of", return_value="ULMO"),
         ):
             self.mac.build_dmg_ulmo(stage, workdir, output, "LingerX 1.0.0")
@@ -357,7 +375,7 @@ class FastPackagingHelpersTest(unittest.TestCase):
             mock.patch.object(self.mac, "_dsstore_python", return_value="/fake/venv/python3"),
             mock.patch.object(self.mac, "_diskutil_supports_image_create", return_value=False),
             mock.patch.object(self.mac, "run", side_effect=fake_run),
-            mock.patch.object(self.mac, "_detach_dmg_mount"),
+            mock.patch.object(self.mac, "_detach_dmg_mount", side_effect=fake_detach),
             mock.patch.object(self.mac, "dmg_format_of", return_value="ULMO"),
         ):
             self.mac.build_dmg_ulmo(stage, workdir, output, "LingerX 1.0.0")

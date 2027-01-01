@@ -367,7 +367,7 @@ func TestDocumentPreviewDedicatedListenerIsolatesOriginAndFailsClosedOnMain(t *t
 		c.ArtifactStorageRoot = artifactRoot
 		c.ArtifactMaxBytes = 1 << 20
 		c.PublicWebURL = "http://localhost:3000"
-		c.CORSAllowedOrigins = []string{"http://localhost:3000", "http://127.0.0.1:3000"}
+		c.CORSAllowedOrigins = []string{"http://localhost:3000"}
 		c.DocumentPreviewHTTPAddress = previewAddr
 		c.DocumentPreviewPublicOrigin = previewOrigin
 	}))
@@ -413,15 +413,27 @@ func TestDocumentPreviewDedicatedListenerIsolatesOriginAndFailsClosedOnMain(t *t
 		if method == http.MethodGet && string(body) != "<h1>browser-grade preview</h1>" {
 			t.Fatalf("isolated preview body=%q", body)
 		}
-		if got := headers.Get("Content-Security-Policy"); got != "" {
-			t.Fatalf("%s isolated preview unexpectedly set CSP=%q", method, got)
+		csp := headers.Get("Content-Security-Policy")
+		if strings.Contains(csp, "sandbox") {
+			t.Fatalf("%s isolated preview unexpectedly kept sandbox CSP=%q", method, csp)
 		}
-		if got := headers.Get("Permissions-Policy"); got != "" {
-			t.Fatalf("%s isolated preview unexpectedly set Permissions-Policy=%q", method, got)
+		for _, directive := range []string{
+			"object-src 'none'",
+			"base-uri 'none'",
+			"form-action 'none'",
+			"frame-ancestors http://localhost:3000",
+		} {
+			if !strings.Contains(csp, directive) {
+				t.Fatalf("%s isolated preview CSP missing %q: %q", method, directive, csp)
+			}
+		}
+		if got := headers.Get("Permissions-Policy"); !strings.Contains(got, "camera=()") || !strings.Contains(got, "usb=()") {
+			t.Fatalf("%s isolated preview missing hardened Permissions-Policy=%q", method, got)
 		}
 		if headers.Get("Referrer-Policy") != "no-referrer" ||
 			headers.Get("X-Content-Type-Options") != "nosniff" ||
 			headers.Get("Cache-Control") != "private, no-store" ||
+			headers.Get("Cross-Origin-Opener-Policy") != "same-origin" ||
 			headers.Get("Cross-Origin-Resource-Policy") != "cross-origin" {
 			t.Fatalf("%s isolated preview missing safe guards: %v", method, headers)
 		}

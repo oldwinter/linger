@@ -192,6 +192,7 @@ type LocalAiController struct {
 	dshRuntimeLookup      dshplugins.DSHRuntimeLookup
 	localModelsSnapshot   func() *wire.LocalModelsSnapshot
 	localModelAuthLookup  func(model wire.LocalModel, baseURL string) (servedModel, apiKey string, ok bool)
+	localLeaseAcquire     func(piModel string) (string, func(), bool)
 	omlxDescriptorPath    string
 	onAirlockPolicyChange func()
 	onHardwareAccelChange func(bool)
@@ -210,6 +211,8 @@ type LocalAiController struct {
 	ollamaProbeFn         func(context.Context) (autoreview.LoopbackModelTarget, bool)
 	foregroundProbe       func(ctx context.Context) computemesh.ForegroundContext
 	onYieldAction         func(computemesh.YieldAction)
+	pendingYieldActions   []computemesh.YieldAction
+	drainingYieldActions  bool
 	meshLoopInterval      time.Duration
 	classifierTimeout     time.Duration
 	now                   func() time.Time
@@ -233,9 +236,6 @@ func NewLocalAiController(computerID string) *LocalAiController {
 	sessionID := generateOpaqueAirlockSessionID()
 	ctrl := &LocalAiController{
 		computerID: computerID,
-		meshRouter: computemesh.NewMeshRouter(computemesh.RouterConfig{
-			Now: nowFn,
-		}),
 		gameMode: computemesh.NewGameModeYieldController(computemesh.GameModeConfig{
 			Enabled: true,
 			Now:     nowFn,
@@ -263,6 +263,9 @@ func NewLocalAiController(computerID string) *LocalAiController {
 		classifierTimeout: hotOMLXClassifierTimeout,
 		now:               nowFn,
 	}
+	ctrl.meshRouter = computemesh.NewMeshRouter(computemesh.RouterConfig{
+		Now: ctrl.currentMeshTime,
+	})
 	ctrl.l2Classifier = &hotOMLXClassifier{controller: ctrl}
 	ctrl.classifierRouter = privacy.NewClassifierRouter(privacy.ClassifierEngineL1Only, ctrl.l2Classifier)
 	ctrl.autoReview = autoreview.NewGate(autoreview.GateOptions{
@@ -288,13 +291,14 @@ func (c *LocalAiController) AirlockConfig() *privacy.AirlockConfig {
 		return nil
 	}
 	return &privacy.AirlockConfig{
-		Detector:         c.detector,
-		Policy:           c.policyEngine,
-		Vault:            c.vault,
-		AuditSink:        c,
-		DecisionResolver: c.resolveBlockedDecision,
-		SessionIDFunc:    func(*http.Request) string { return c.activeSessionID() },
-		Clock:            c.now,
+		Detector:              c.detector,
+		Policy:                c.policyEngine,
+		Vault:                 c.vault,
+		AuditSink:             c,
+		DecisionResolver:      c.resolveBlockedDecision,
+		LocalFallbackResolver: c.resolveAirlockLocalFallbackTarget,
+		SessionIDFunc:         func(*http.Request) string { return c.activeSessionID() },
+		Clock:                 c.now,
 	}
 }
 
@@ -344,7 +348,8 @@ func (c *LocalAiController) SetLocalModelsSnapshotter(fn func() *wire.LocalModel
 }
 
 // SetLocalModelAuthResolver attaches an optional loopback model auth resolver
-// (e.g. localmodels.BackendAuthProvider.LookupProbeAuth) for L2 classifier requests.
+// (e.g. localmodels.BackendAuthProvider.LookupProbeAuth) for L2 classifier requests
+// and Privacy Airlock local-fallback inference.
 func (c *LocalAiController) SetLocalModelAuthResolver(fn func(model wire.LocalModel, baseURL string) (servedModel, apiKey string, ok bool)) {
 	if c == nil {
 		return
@@ -436,12 +441,12 @@ func (c *LocalAiController) SetStateDir(stateDir string) {
 		return
 	}
 	c.persistMu.Lock()
-	defer c.persistMu.Unlock()
 	trimmed := strings.TrimSpace(stateDir)
 	c.mu.Lock()
 	c.stateDir = trimmed
 	c.mu.Unlock()
 	if trimmed == "" {
+		c.persistMu.Unlock()
 		return
 	}
 	c.loadPersistedAirlockConfig(trimmed)
@@ -450,6 +455,8 @@ func (c *LocalAiController) SetStateDir(stateDir string) {
 	if c.cuaBlockedApps != nil {
 		c.cuaBlockedApps.SetStateDir(trimmed)
 	}
+	c.persistMu.Unlock()
+	c.drainYieldActions()
 }
 
 func (c *LocalAiController) loadPersistedAirlockConfig(stateDir string) {
@@ -494,7 +501,9 @@ func (c *LocalAiController) loadPersistedAirlockConfig(stateDir string) {
 		}
 	}
 	if stored.GameModeEnabled != nil {
-		c.gameMode.SetEnabled(*stored.GameModeEnabled)
+		if act := c.gameMode.SetEnabled(*stored.GameModeEnabled); act.Kind != computemesh.YieldActionNone {
+			c.pendingYieldActions = append(c.pendingYieldActions, act)
+		}
 	}
 	c.mu.Unlock()
 }
@@ -848,34 +857,7 @@ func (c *LocalAiController) syncClassifierLocked() {
 }
 
 func selectHotLoopbackClassifierModel(snap *wire.LocalModelsSnapshot) (selected *wire.LocalModel, baseURL, modelName string, ok bool) {
-	if snap == nil || !snap.Available || len(snap.Models) == 0 {
-		return nil, "", "", false
-	}
-	var fallbackRow *wire.LocalModel
-	var fallbackURL, fallbackModel string
-	for i := range snap.Models {
-		row := &snap.Models[i]
-		if row.State != "loaded" || row.Endpoint == nil {
-			continue
-		}
-		rawURL := strings.TrimSpace(row.Endpoint.BaseURL)
-		if !isLoopbackEndpointURL(rawURL) {
-			continue
-		}
-		served := servedModelNameForRow(row)
-		if strings.EqualFold(strings.TrimSpace(row.Engine), localmodels.EngineOMLX) {
-			return row, rawURL, served, true
-		}
-		if fallbackURL == "" {
-			fallbackRow = row
-			fallbackURL = rawURL
-			fallbackModel = served
-		}
-	}
-	if fallbackURL != "" {
-		return fallbackRow, fallbackURL, fallbackModel, true
-	}
-	return nil, "", "", false
+	return selectHotLoopbackModel(snap, false)
 }
 
 func servedModelNameForRow(row *wire.LocalModel) string {
@@ -1219,7 +1201,6 @@ func (c *LocalAiController) RefreshComputeMeshOnce(ctx context.Context) (compute
 	telemetryProvider := c.systemTelemetry
 	localModelsFn := c.localModelsSnapshot
 	fgProbe := c.foregroundProbe
-	onYield := c.onYieldAction
 	nowFn := c.now
 	c.mu.RUnlock()
 
@@ -1302,12 +1283,51 @@ func (c *LocalAiController) RefreshComputeMeshOnce(ctx context.Context) (compute
 	}
 
 	tickWG.Wait()
-	if shouldProbeForeground && strings.TrimSpace(fg.PreferredPeerID) == "" {
-		fg.PreferredPeerID = c.bestHealthyRemotePeerID()
+	if shouldProbeForeground {
+		fg.PreferredPeerID = c.resolveEligiblePreferredPeerID(fg.PreferredPeerID)
 	}
 
+	c.mu.Lock()
 	action := c.gameMode.Evaluate(snap, fg)
 	if action.Kind != computemesh.YieldActionNone {
+		c.pendingYieldActions = append(c.pendingYieldActions, action)
+	}
+	c.mu.Unlock()
+
+	c.drainYieldActions()
+	return localPeer, action
+}
+
+// drainYieldActions delivers queued Game-Mode yield transitions strictly in
+// FIFO order off-lock. A single active drainer handles all concurrently or
+// re-entrantly enqueued actions so callbacks never interleave out of order or
+// deadlock on re-entrant controller calls.
+func (c *LocalAiController) drainYieldActions() {
+	c.mu.Lock()
+	if c.drainingYieldActions || len(c.pendingYieldActions) == 0 {
+		c.mu.Unlock()
+		return
+	}
+	c.drainingYieldActions = true
+	draining := true
+	defer func() {
+		if draining {
+			c.mu.Lock()
+			c.drainingYieldActions = false
+			c.mu.Unlock()
+		}
+	}()
+
+	for len(c.pendingYieldActions) > 0 {
+		action := c.pendingYieldActions[0]
+		c.pendingYieldActions[0] = computemesh.YieldAction{}
+		c.pendingYieldActions = c.pendingYieldActions[1:]
+		if len(c.pendingYieldActions) == 0 {
+			c.pendingYieldActions = nil
+		}
+		onYield := c.onYieldAction
+		c.mu.Unlock()
+
 		slog.Info(
 			"compute_mesh.game_mode_transition",
 			"action", string(action.Kind),
@@ -1319,17 +1339,28 @@ func (c *LocalAiController) RefreshComputeMeshOnce(ctx context.Context) (compute
 		if onYield != nil {
 			onYield(action)
 		}
+
+		c.mu.Lock()
 	}
-	return localPeer, action
+	c.drainingYieldActions = false
+	draining = false
+	c.mu.Unlock()
 }
 
-func (c *LocalAiController) bestHealthyRemotePeerID() string {
-	for _, peer := range c.meshRouter.SnapshotPeers() {
-		if !peer.IsLocal && peer.Online && peer.CircuitState == computemesh.CircuitClosed && peer.ThermallyHealthy {
-			return peer.PeerID
+func (c *LocalAiController) resolveEligiblePreferredPeerID(requested string) string {
+	dec, ok := c.meshRouter.SelectFailoverPeer()
+	if !ok {
+		return ""
+	}
+	requested = strings.TrimSpace(requested)
+	if requested != "" {
+		for _, cand := range dec.Candidates {
+			if cand.PeerID == requested && cand.Eligible {
+				return requested
+			}
 		}
 	}
-	return ""
+	return dec.TargetPeerID
 }
 
 func extractLocalMeshModels(snap *wire.LocalModelsSnapshot) (endpointURL string, loaded, available []string) {
@@ -1689,27 +1720,51 @@ func (c *LocalAiController) meshStatus(ctx context.Context) map[string]any {
 	if len(c.meshRouter.SnapshotPeers()) == 0 {
 		c.RefreshComputeMeshOnce(ctx)
 	}
-	c.mu.RLock()
-	defer c.mu.RUnlock()
 
-	rawPeers := c.meshRouter.SnapshotPeers()
-	peers := make([]map[string]any, 0, len(rawPeers))
+	rawPeers, failoverDec := c.meshRouter.SnapshotMeshStatus()
 	failoverTarget := ""
+	eligibleRemote := make(map[string]bool, len(rawPeers))
+	if failoverDec != nil {
+		failoverTarget = failoverDec.TargetPeerID
+		for _, cand := range failoverDec.Candidates {
+			if cand.Eligible {
+				eligibleRemote[cand.PeerID] = true
+			}
+		}
+	}
+
+	c.mu.RLock()
+	computerID := c.computerID
+	gm := c.gameModeStatusLocked()
+	c.mu.RUnlock()
+
+	peers := make([]map[string]any, 0, len(rawPeers))
 	for _, peer := range rawPeers {
-		healthy := peer.Online && peer.CircuitState == computemesh.CircuitClosed
+		healthy := peer.Online && peer.CircuitState == computemesh.CircuitClosed && peer.ThermallyHealthy
+		if !peer.IsLocal {
+			healthy = eligibleRemote[peer.PeerID]
+		}
 		freeGB := float64(peer.FreeMemoryBytes) / float64(1<<30)
 		totalGB := float64(peer.TotalMemoryBytes) / float64(1<<30)
 		models := peer.LoadedModels
 		if models == nil {
 			models = []string{}
 		}
+		endpointURL := peer.EndpointURL
+		transport := peer.DiscoverySource
+		latencyMs := peer.RTTMs
+		if peer.LiveEndpointURL != "" {
+			endpointURL = peer.LiveEndpointURL
+			transport = peer.LiveDiscoverySource
+			latencyMs = peer.LiveRTTMs
+		}
 		peers = append(peers, map[string]any{
 			"id":                peer.PeerID,
 			"display_name":      peer.DisplayName,
-			"endpoint_url":      peer.EndpointURL,
-			"transport":         string(peer.DiscoverySource),
+			"endpoint_url":      endpointURL,
+			"transport":         string(transport),
 			"healthy":           healthy,
-			"latency_ms":        peer.RTTMs,
+			"latency_ms":        latencyMs,
 			"free_vram_gb":      freeGB,
 			"total_vram_gb":     totalGB,
 			"active_slots":      peer.Telemetry.Inference.ActiveSlots,
@@ -1719,17 +1774,13 @@ func (c *LocalAiController) meshStatus(ctx context.Context) map[string]any {
 			"loaded_models":     models,
 			"is_local":          peer.IsLocal,
 		})
-		if failoverTarget == "" && !peer.IsLocal && healthy {
-			failoverTarget = peer.PeerID
-		}
 	}
-	gm := c.gameModeStatusLocked()
 	return map[string]any{
-		"computer_id":        c.computerID,
+		"computer_id":        computerID,
 		"peers":              peers,
 		"game_mode":          gm,
 		"failover_target_id": failoverTarget,
-		"is_local_fallback":  len(peers) <= 1,
+		"is_local_fallback":  failoverTarget == "",
 		"supported":          true,
 		"online":             true,
 	}
@@ -1737,7 +1788,6 @@ func (c *LocalAiController) meshStatus(ctx context.Context) map[string]any {
 
 func (c *LocalAiController) setGameMode(enabled bool) (map[string]any, error) {
 	c.persistMu.Lock()
-	defer c.persistMu.Unlock()
 
 	c.mu.RLock()
 	stateDir, storedSnap := c.snapshotAirlockConfigLocked()
@@ -1746,13 +1796,20 @@ func (c *LocalAiController) setGameMode(enabled bool) (map[string]any, error) {
 	storedSnap.GameModeEnabled = &enabledCopy
 
 	if err := c.persistAirlockConfigSnapshot(stateDir, storedSnap); err != nil {
+		c.persistMu.Unlock()
 		return nil, err
 	}
 
 	c.mu.Lock()
-	c.gameMode.SetEnabled(enabled)
+	action := c.gameMode.SetEnabled(enabled)
+	if action.Kind != computemesh.YieldActionNone {
+		c.pendingYieldActions = append(c.pendingYieldActions, action)
+	}
 	resp := c.gameModeStatusLocked()
 	c.mu.Unlock()
+	c.persistMu.Unlock()
+
+	c.drainYieldActions()
 	return resp, nil
 }
 

@@ -2,6 +2,7 @@ import "@/app/library-surface.css";
 import { type KeyboardEvent, useEffect, useId, useRef } from "react";
 import { useLocation } from "react-router";
 
+import { navigationScrollBehavior } from "@/app/scroll-behavior";
 import type { DesktopPowerAwakeMode } from "@/app/desktop-shell";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
@@ -59,7 +60,7 @@ export function DesktopPowerAwakeSettings({
     if (!available) return;
     if (location.hash === "#power-awake") {
       sectionRef.current?.scrollIntoView?.({
-        behavior: "smooth",
+        behavior: navigationScrollBehavior(),
         block: "center",
       });
       sectionRef.current?.focus?.({ preventScroll: true });

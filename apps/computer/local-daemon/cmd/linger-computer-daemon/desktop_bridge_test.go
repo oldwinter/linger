@@ -279,3 +279,59 @@ func TestDesktopBridgeWriteJSONTimeoutKeepsClientAndBrokenPipeDisconnects(t *tes
 		t.Fatalf("second write_failed attrs = %+v", warnRecs[1].Attrs)
 	}
 }
+
+func TestDesktopBridgeReleasesOnlyTheAttachedClientsAcceptedLease(t *testing.T) {
+	t.Parallel()
+
+	active := &desktopBridgeClient{id: 2}
+	old := &desktopBridgeClient{id: 1}
+	var calls, released []string
+	b := &desktopBridge{
+		active: active,
+		onForegroundLease: func(line desktopLine) bool {
+			calls = append(calls, line.HolderID)
+			return line.HolderID != "rejected"
+		},
+		onForegroundLeaseRelease: func(holder string) { released = append(released, holder) },
+	}
+	send := func(client *desktopBridgeClient, action, holder string) {
+		t.Helper()
+		b.receive(client, desktopLine{Type: "desktop.foreground_lease", Action: action, HolderID: holder})
+	}
+	send(active, "acquire", "first")
+	send(active, "release", "first")
+	send(active, "acquire", "second")
+	send(active, "renew", "rejected")
+	send(old, "release_all", "")
+	if b.dropClient(old) || len(released) != 0 || len(calls) != 4 {
+		t.Fatalf("old client affected the new connection: calls=%v, released=%v", calls, released)
+	}
+	if !b.dropClient(active) || b.dropClient(active) || len(released) != 1 || released[0] != "second" {
+		t.Fatalf("disconnect should release only the accepted holder once, got %v", released)
+	}
+}
+
+func TestDesktopBridgeQuiesceReleasesForegroundLeaseBeforeTransportClose(t *testing.T) {
+	conn, peer := net.Pipe()
+	defer conn.Close()
+	defer peer.Close()
+	client := &desktopBridgeClient{conn: conn}
+	var released []string
+	b := &desktopBridge{
+		started:                  true,
+		active:                   client,
+		onForegroundLease:        func(desktopLine) bool { return true },
+		onForegroundLeaseRelease: func(holder string) { released = append(released, holder) },
+	}
+	b.receive(client, desktopLine{Type: "desktop.foreground_lease", Action: "acquire", HolderID: "first"})
+	b.Quiesce()
+	if b.active != client || len(released) != 1 || released[0] != "first" {
+		t.Fatalf("quiesce must release the holder while keeping the connection, released=%v", released)
+	}
+	b.receive(client, desktopLine{Type: "desktop.foreground_lease", Action: "renew", HolderID: "late"})
+	b.Quiesce()
+	b.dropClient(client)
+	if len(released) != 1 {
+		t.Fatalf("late commands or disconnect released an extra lease: %v", released)
+	}
+}

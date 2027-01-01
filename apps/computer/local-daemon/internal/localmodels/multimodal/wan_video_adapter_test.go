@@ -22,13 +22,29 @@ import (
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels"
 )
 
-// tinyMP4 is a minimal valid ISO BMFF MP4 header used across mock CLI & worker tests.
+// tinyMP4 is a minimal valid ISO BMFF MP4 container (ftyp + moov + non-empty mdat)
+// used across mock CLI & worker tests.
 var tinyMP4 = []byte{
-	0x00, 0x00, 0x00, 0x18, // box size 24
+	0x00, 0x00, 0x00, 0x18, // ftyp box size 24
 	'f', 't', 'y', 'p', // ISO BMFF ftyp box
 	'i', 's', 'o', 'm', // major brand
 	0x00, 0x00, 0x02, 0x00, // minor version
 	'i', 's', 'o', 'm', 'm', 'p', '4', '1',
+	0x00, 0x00, 0x00, 0x0C, // moov box size 12
+	'm', 'o', 'o', 'v',
+	0x00, 0x00, 0x00, 0x01,
+	0x00, 0x00, 0x00, 0x0C, // mdat box size 12 (4 payload bytes)
+	'm', 'd', 'a', 't',
+	0x01, 0x02, 0x03, 0x04,
+}
+
+func (a *WanVideoAdapter) runOneShotWorker(
+	ctx context.Context,
+	preset VideoPreset,
+	req VideoGenerateRequest,
+) ([]byte, string, error) {
+	raw, ct, sup, err := a.runOneShotWorkerSupervised(ctx, preset, req)
+	return raw, ct, finalizeDirectOneShotCleanup(ErrWanWorkerFailed, sup, err)
 }
 
 func runMockWanHelperProcess(args []string) {
@@ -725,5 +741,73 @@ func TestWanLeadingHyphenPromptArgsSingleTokenAndOneShot(t *testing.T) {
 				t.Fatalf("unexpected --negative-prompt flag when NegativePrompt is empty: %v", gotArgs)
 			}
 		})
+	}
+}
+
+func TestOneShotAdmissionGateZeroValueAndCloseCancel(t *testing.T) {
+	t.Parallel()
+
+	// 1. Zero-value MFluxAdapter and WanVideoAdapter safely initialize closeCtx in beginInFlight
+	// and unblock queued callers cleanly on Close().
+	var zeroMFlux MFluxAdapter
+	doneMFlux, mfluxCloseCtx, err := zeroMFlux.beginInFlight(PresetZImageTurboID, false)
+	if err != nil || mfluxCloseCtx == nil {
+		t.Fatalf("zero MFluxAdapter.beginInFlight = (%v, %v), want non-nil closeCtx", mfluxCloseCtx, err)
+	}
+	rel1, err := zeroMFlux.oneShotGate.acquire(
+		context.Background(), mfluxCloseCtx, &zeroMFlux.mu, &zeroMFlux.closed, &zeroMFlux.cmd,
+		"mflux adapter is closed", ErrMFluxSidecarFailed,
+	)
+	if err != nil {
+		t.Fatalf("first zero MFlux oneShotGate.acquire: %v", err)
+	}
+
+	queuedCloseErr := make(chan error, 1)
+	doneQueued, queuedCloseCtx, err := zeroMFlux.beginInFlight(PresetZImageTurboID, false)
+	if err != nil {
+		t.Fatalf("second zero MFluxAdapter.beginInFlight: %v", err)
+	}
+	go func() {
+		defer doneQueued()
+		_, qErr := zeroMFlux.oneShotGate.acquire(
+			context.Background(), queuedCloseCtx, &zeroMFlux.mu, &zeroMFlux.closed, &zeroMFlux.cmd,
+			"mflux adapter is closed", ErrMFluxSidecarFailed,
+		)
+		queuedCloseErr <- qErr
+	}()
+	deadline := time.Now().Add(time.Second)
+	for zeroMFlux.oneShotGate.waiting() != 1 {
+		if !time.Now().Before(deadline) {
+			t.Fatal("timed out waiting for zero MFlux second caller to park on oneShotGate")
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+
+	closeDone := make(chan error, 1)
+	go func() {
+		closeDone <- zeroMFlux.Close(context.Background())
+	}()
+
+	select {
+	case qErr := <-queuedCloseErr:
+		if qErr == nil || !strings.Contains(qErr.Error(), "mflux adapter is closed") {
+			t.Fatalf("queued zero MFlux acquire on Close = %v, want closed error", qErr)
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("queued zero MFlux acquire did not wake on Close")
+	}
+	rel1()
+	doneMFlux()
+	if cErr := <-closeDone; cErr != nil {
+		t.Fatalf("zero MFlux Close: %v", cErr)
+	}
+
+	// 2. Zero-value WanVideoAdapter rejects beginInFlight after Close().
+	var zeroWan WanVideoAdapter
+	if err := zeroWan.Close(context.Background()); err != nil {
+		t.Fatalf("zero Wan Close: %v", err)
+	}
+	if _, _, err := zeroWan.beginInFlight(PresetWan21T2V13BID, false); err == nil || !strings.Contains(err.Error(), "wan video adapter is closed") {
+		t.Fatalf("closed zero Wan beginInFlight = %v, want closed error", err)
 	}
 }

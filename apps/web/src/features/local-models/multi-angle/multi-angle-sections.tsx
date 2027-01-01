@@ -31,6 +31,7 @@ import type { Translate } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
 import { uxA11yW1Messages as a11y } from "@/i18n/ux-a11y-w1.messages";
 import { cn } from "@/lib/cn";
+import { useScopedActionLock } from "@/lib/use-scoped-action-lock";
 
 import { localModelsMessages } from "../local-models.messages";
 import {
@@ -314,21 +315,27 @@ export function VoiceModelsUnifiedSection({
     enabled: Boolean(tenantId),
   });
   const settings = voiceSettingsQuery.data ?? DEFAULT_VOICE_SETTINGS;
+  const settingsLock = useScopedActionLock(tenantId, computerId);
 
   const updateSettingsMutation = useMutation({
     mutationFn: async ({
+      computerId: targetComputerId,
       forwardTtsConfigure,
       patch,
+      tenantId: targetTenantId,
     }: {
+      computerId: string;
       forwardTtsConfigure?: boolean;
+      lockSeq: number;
       patch: TeamHubUpdateVoiceSettingsRequest;
+      tenantId: string;
     }) => {
-      const updated = await updateVoiceSettings(client, tenantId, patch);
+      const updated = await updateVoiceSettings(client, targetTenantId, patch);
       if (
         forwardTtsConfigure &&
         localSpeechEnabled &&
         !computerOffline &&
-        computerId
+        targetComputerId
       ) {
         const configureBody: {
           action: "configure";
@@ -340,18 +347,26 @@ export function VoiceModelsUnifiedSection({
         if (configureBody.model_id || configureBody.voice) {
           await actOnLocalComputerTts(
             client,
-            tenantId,
-            computerId,
+            targetTenantId,
+            targetComputerId,
             configureBody,
           ).catch(() => undefined);
         }
       }
       return updated;
     },
-    onSuccess: (updated) => {
-      queryClient.setQueryData(voiceSettingsQueryKey(tenantId), updated);
+    onSettled: (_data, _error, vars) => {
+      settingsLock.release(vars.lockSeq);
+    },
+    onSuccess: (updated, vars) => {
+      queryClient.setQueryData(voiceSettingsQueryKey(vars.tenantId), updated);
     },
   });
+
+  const savingSettings =
+    updateSettingsMutation.isPending &&
+    updateSettingsMutation.variables?.tenantId === tenantId &&
+    updateSettingsMutation.variables?.computerId === computerId;
 
   const localAsrInUse = settings.speech_provider !== "cloud";
   const localTtsInUse = settings.tts_engine === "local";
@@ -416,12 +431,22 @@ export function VoiceModelsUnifiedSection({
           localInUse={localTtsInUse}
           localSpeech={localSpeechEnabled}
           onUpdateSettings={(patch, options) => {
-            updateSettingsMutation.mutate({
-              forwardTtsConfigure: options?.forwardTtsConfigure,
-              patch,
-            });
+            const token = settingsLock.tryAcquire(tenantId, computerId);
+            if (!token) return;
+            try {
+              updateSettingsMutation.mutate({
+                computerId: token.computerId,
+                forwardTtsConfigure: options?.forwardTtsConfigure,
+                lockSeq: token.seq,
+                patch,
+                tenantId: token.tenantId,
+              });
+            } catch (error) {
+              settingsLock.release(token.seq);
+              throw error;
+            }
           }}
-          savingSettings={updateSettingsMutation.isPending}
+          savingSettings={savingSettings}
           settings={settings}
           tenantId={tenantId}
         />
@@ -699,7 +724,7 @@ function CrossPlatformEngineRow({
                 aria-label={t(a11y.uninstallEngineTarget, {
                   name: engineName,
                 })}
-                data-voice-risk="confirm"
+                data-voice-risk="never"
                 disabled={busy}
                 loading={pending}
                 onClick={() => {

@@ -28,6 +28,6 @@ func (s *Service) InteractionAuthority(ctx context.Context, contextKey, runID st
 		return RuntimeInteractionAuthority{}, errors.New("Agent registration has no Runtime type")
 	}
 	return RuntimeInteractionAuthority{
-		SponsorActorID: row.CreatedByActorID, RuntimeType: row.LocalRuntimeType.String, Running: row.Running,
+		SponsorActorID: row.SponsorActorID, RuntimeType: row.LocalRuntimeType.String, Running: row.Running,
 	}, nil
 }

@@ -23,6 +23,8 @@ export const computersMessages = defineMessages("computers", {
   // One Computer's detail.
   detailsLabel: "{computer} details",
   aiApps: "Harness",
+  previousHarnesses: "Previous harnesses",
+  nextHarnesses: "Next harnesses",
   aiAppsHint: "One ready harness is enough.",
   systemSection: "System",
   manageLocalModels: "Manage local models",
@@ -246,6 +248,7 @@ export const computersMessages = defineMessages("computers", {
   descriptionCursor: "Cursor's CLI coding agent",
   descriptionOpencode: "Open-source terminal coding agent",
   descriptionHermes: "Nous Research's Hermes agent CLI",
+  descriptionAcp: "External ACP 1.0 CLI plugins",
   statusSignInRequired: "Sign-in required",
   statusCouldNotCheck: "Could not check",
   statusChecking: "Checking",
@@ -449,4 +452,67 @@ export const computersMessages = defineMessages("computers", {
   startPairingAgain: "Try again",
   fileAccessHint:
     'To upload local files, enable "Allow access to file URLs" in the LingerX extension settings.',
+
+  // External ACP 1.0 CLI plugins configured on one Computer.
+  acpDisabled: "Disabled",
+  acpApiKeyRequired: "API key required",
+  acpFieldRequired: "{label} is required.",
+  acpConfigure: "Configure",
+  acpDialogTitle: "Configure {plugin}",
+  acpEnableHint:
+    "TeamHub and Agent Service relay credentials. Only the selected Computer saves them.",
+  acpInstall: "Install",
+  acpCancelInstall: "Cancel install",
+  acpInstallPackages:
+    "LingerX downloads {packages} from npm and installs it on {computer}. Installing can run code there, so only install software you trust.",
+  acpInstallContinues:
+    "A large plugin can take several minutes. You can close this window. The install continues on {computer}.",
+  acpInstallFailed: "The install didn't finish. Try again.",
+  acpInstallTitle: "Install on {computer}",
+  acpInstallHint: "Run in Terminal on {computer}, then save to check again.",
+  acpSubscriptionLink: "Subscription ↗",
+  acpBrowserSignIn: "Sign in with browser",
+  acpBrowserSignInAgain: "Sign in again",
+  acpBrowserSignInPending: "Waiting for sign-in…",
+  acpCancelSignIn: "Cancel sign-in",
+  acpBrowserSignInHint:
+    "Opens the {plugin} sign-in page in the browser on {computer}.",
+  acpBrowserSignInWaiting:
+    "Opening the sign-in page on {computer}. {plugin} can take up to a minute on a slow connection. Finish signing in there.",
+  acpBrowserSignInFailed: "Sign-in didn't finish. Try again.",
+  acpBrowserSignedIn: "Signed in on {computer}.",
+  acpOrApiKey: "Or use an API key",
+  acpGetKeyLink: "Get a key ↗",
+  acpSavedBadge: "Saved",
+  acpReplaceValue: "Saved. Type to replace the saved value.",
+  acpRemoveValue: "Remove {label}",
+  acpConfirmRemoval: "Remove {label}?",
+  acpDisableOnRemoval: "This will disable {plugin} until you set it up again.",
+  acpRemovalNotice:
+    "This will remove the saved value for {plugin} on this computer.",
+  acpClearAndDisable: "Remove & disable",
+  acpShowSecret: "Show value",
+  acpHideSecret: "Mask value",
+  acpAdvancedOptions: "Advanced options",
+  acpSaveAndProbe: "Save & check",
+  acpSaveAndEnable: "Save & enable",
+  acpDisable: "Disable",
+  acpSaving: "Checking…",
+  acpErrorForbidden:
+    "Only this computer's owner can configure its local plugins.",
+  acpErrorOffline: "This computer is offline. Turn it on and try again.",
+  acpErrorAuthFailed:
+    "The plugin rejected these credentials. Check your API key and try again.",
+  acpExecutionBlocked:
+    'Turn on "Allow unverified local plugins" in Settings › Plugins first.',
+  acpErrorInvalidConfig:
+    "The computer rejected this configuration. Check your values and try again.",
+  acpPackageChanged:
+    "This plugin changed on the computer. Close this window and review the plugin before you continue.",
+  acpErrorProbeFailed:
+    "Could not check this plugin on the computer. Verify it is installed and try again.",
+  acpErrorUnavailable:
+    "Update LingerX on this computer to configure external local plugins.",
+  acpErrorTimeout: "The computer did not respond in time. Try again.",
+  acpErrorGeneric: "Could not save local plugin configuration. Try again.",
 });

@@ -711,6 +711,21 @@ const desktopWindowField = z
     height: z.number().int().positive(),
   })
   .optional();
+const quickPanelPlacement = z.discriminatedUnion("mode", [
+  z.object({ mode: z.literal("cursor") }),
+  z.object({ mode: z.literal("focused") }),
+  z.object({
+    mode: z.literal("fixed"),
+    fixedDisplayId: z
+      .number()
+      .int()
+      .refine((id) => id !== -1),
+    fixedDisplayLabel: z.string().trim().min(1).max(128).optional(),
+    fixedDisplayIndex: z.number().int().positive().optional(),
+  }),
+]);
+export type QuickPanelPlacement = z.infer<typeof quickPanelPlacement>;
+
 const desktopShortcutsStrictBase = {
   quickNoteEnabled: z.boolean().default(true),
   quickNoteAccelerator: z.string().trim().min(1).max(64).optional(),
@@ -954,6 +969,7 @@ export const strictDesktopConfig = z.object({
   globalDictation: globalDictationConfigStrict.optional(),
   meetingCallDetector: meetingCallDetectorConfigStrict.optional(),
   shortcuts: desktopShortcutsStrictField,
+  quickPanelPlacement: quickPanelPlacement.optional(),
   companionEndpoint: desktopCompanionEndpointField,
   companionAutoSync: desktopCompanionAutoSyncField,
   companion: companionConfigStrict.optional(),
@@ -1069,6 +1085,7 @@ export const desktopConfig = z.object({
   // Global keyboard shortcut preferences; omitted on older configs so the
   // non-conflicting default applies cleanly.
   shortcuts: desktopShortcutsTolerantField,
+  quickPanelPlacement: quickPanelPlacement.optional().catch({ mode: "cursor" }),
   // LingerX Companion endpoint and local sync preference. Air-gapped mode
   // itself is owned separately so Companion stays conflict-free.
   companionEndpoint: desktopCompanionEndpointField.catch(undefined),

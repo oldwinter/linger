@@ -85,7 +85,7 @@ export const autoreviewMessages = defineMessages("autoreview", {
   dryRunDecisionBlock: "Block",
   dryRunInjectionFlag: "Prompt injection detected",
   computerOfflineHint:
-    "Local Computer is offline. TeamHub outbound connector alerts remain visible below; reconnect to edit local rules.",
+    "Local Computer is offline. TeamHub outbound connector alerts remain visible; reconnect to edit local rules.",
   loadFailed: "Unable to load Auto-review status right now.",
   errorEvaluateFailed:
     "Unable to run the Auto-review dry-run check on this computer. Check that it is online and up to date, then try again.",

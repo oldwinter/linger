@@ -63,6 +63,23 @@ func TestPrecheckPolicyRejectsDangerousGitFlags(t *testing.T) {
 		"git ls-files -mX /etc/passwd",
 		"git ls-files --exclude-from=/etc/passwd",
 		"git cat-file --filters HEAD:README.md",
+		"git log -1 --oneline --grep",
+		"git log -1 --oneline -S",
+		"git log -1 --oneline -G",
+		"git log -1 --oneline --grep -- .env",
+		"git log -1 --oneline --grep fix: HEAD:.env",
+		"git log -1 --oneline --grep fix: -- .env",
+		"git log -1 -p --pretty .env",
+		"git log -1 -p --format .env",
+		"git log -1 --find-object HEAD:.env",
+		"git branch",
+		"git branch --show-current foo",
+		"git branch --show-current --",
+		"git branch -- --show-current",
+		"git branch -D main",
+		"git branch new-branch",
+		"git branch -m main other",
+		"git branch --set-upstream-to=origin/main",
 	}
 	for _, cmd := range rejected {
 		c := cmd
@@ -77,6 +94,14 @@ func TestPrecheckPolicyRejectsDangerousGitFlags(t *testing.T) {
 		"git diff main..HEAD --stat",
 		"git diff --output-indicator-new=+ --quiet",
 		"git log -n 5 --oneline",
+		"git log -1 --oneline --grep fix:",
+		"git log -1 --oneline -S TODO:",
+		"git log -1 --oneline -G TODO:",
+		"git log -1 --oneline --since 2026-01-01T00:00:00Z",
+		"git log -1 --format=%h:%s",
+		"git log -1 --pretty=format:%h:%s",
+		"git branch --show-current",
+		"git -C subdir branch --show-current",
 		"git grep -n 'TODO'",
 		"git grep -c 'TODO'",
 		"git grep -o 'pattern'",
@@ -126,6 +151,7 @@ func TestPrecheckRejectsAbbreviatedAndChainedGitBeforeExecution(t *testing.T) {
 	}
 	runner := NewPrecheckRunner(PrecheckRunnerConfig{
 		Enabled: true,
+		WorkDir: dir,
 		BaseEnv: func() []string { return env },
 	})
 	control := "git grep -c TODO tracked.txt"
@@ -205,8 +231,6 @@ func TestPrecheckDisablesRepositoryGitDrivers(t *testing.T) {
 	setup("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "initial")
 	write("sample.foo", "after\n")
 	write("driver", "#!/bin/sh\n: > driver-called\n")
-	setup("config", "diff.foo.command", "./driver")
-	setup("config", "diff.foo.textconv", "./driver")
 	if got := setup("check-attr", "diff", "sample.foo"); got != "sample.foo: diff: foo" {
 		t.Fatalf("fixture has no active diff attribute: %q", got)
 	}
@@ -217,6 +241,7 @@ func TestPrecheckDisablesRepositoryGitDrivers(t *testing.T) {
 		}
 		runner := NewPrecheckRunner(PrecheckRunnerConfig{
 			Enabled: true,
+			WorkDir: dir,
 			BaseEnv: func() []string {
 				return []string{"HOME=" + dir, "PATH=" + filepath.Dir(git), "GIT_EXTERNAL_DIFF=./driver",
 					"GIT_CONFIG_GLOBAL=missing", "GIT_CONFIG_SYSTEM=missing"}
@@ -233,10 +258,50 @@ func TestPrecheckDisablesRepositoryGitDrivers(t *testing.T) {
 			}
 		}
 	}
+
+	// Repository-configured diff.*.command and diff.*.textconv drivers must be
+	// rejected fail-closed at config inspection (#3213) and never executed.
+	setup("config", "diff.foo.command", "./driver")
+	setup("config", "diff.foo.textconv", "./driver")
+	for _, dir := range []string{repo, home} {
+		prefix := "git "
+		if dir == home {
+			prefix = "git -C repo "
+		}
+		runner := NewPrecheckRunner(PrecheckRunnerConfig{
+			Enabled: true,
+			WorkDir: dir,
+			BaseEnv: func() []string {
+				return []string{"HOME=" + dir, "PATH=" + filepath.Dir(git), "GIT_EXTERNAL_DIFF=./driver",
+					"GIT_CONFIG_GLOBAL=missing", "GIT_CONFIG_SYSTEM=missing"}
+			},
+		})
+		for _, sub := range []string{"diff", "show -p HEAD", "log -p -1", "blame sample.foo", "status --short", "rev-parse HEAD"} {
+			command := prefix + sub
+			res, err := runner(t.Context(), Reminder{PrecheckCommand: &command})
+			if err != nil || res.Passed || !res.RejectedByPolicy || res.ExitCode != -1 {
+				t.Fatalf("repo diff driver %q = %+v, %v; want RejectedByPolicy=true", command, res, err)
+			}
+			if _, err := os.Stat(filepath.Join(repo, "driver-called")); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("%q started a driver: stat=%v", command, err)
+			}
+		}
+	}
+
+	// Defense-in-depth: hardened CLI flags alone also neutralize diff drivers.
+	directCmd := exec.CommandContext(t.Context(), git, hardenGitPrecheckArgs([]string{"diff"})...)
+	directCmd.Dir = repo
+	directCmd.Env = []string{"HOME=" + home, "PATH=" + filepath.Dir(git), "GIT_CONFIG_NOSYSTEM=1"}
+	if out, err := directCmd.CombinedOutput(); err != nil {
+		t.Fatalf("hardened direct git diff failed: %v\n%s", err, out)
+	}
+	if _, err := os.Stat(filepath.Join(repo, "driver-called")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("hardened direct git diff started a driver: stat=%v", err)
+	}
 	setup("config", "filter.foo.clean", "./driver")
 	write(".gitattributes", "*.foo diff=foo filter=foo\n")
 	command := "git -C repo status"
-	res, err := runPrecheckCommand(t.Context(), command, 5*time.Second, []string{"HOME=" + home, "PATH=" + filepath.Dir(git)})
+	res, err := runPrecheckCommandWithWorkDir(t.Context(), command, 5*time.Second, []string{"HOME=" + home, "PATH=" + filepath.Dir(git)}, home)
 	if err != nil || !res.RejectedByPolicy {
 		t.Fatalf("repository filter check: %+v, %v", res, err)
 	}
@@ -322,13 +387,22 @@ func TestPrecheckRunnerHardensGitInvocationArgsAndEnv(t *testing.T) {
 		t.Fatalf("write fake git: %v", err)
 	}
 
+	workDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(workDir, ".git"), 0o700); err != nil {
+		t.Fatalf("mkdir .git: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(workDir, ".git", "HEAD"), []byte("ref: refs/heads/main\n"), 0o600); err != nil {
+		t.Fatalf("write .git/HEAD: %v", err)
+	}
+
 	runner := NewPrecheckRunner(PrecheckRunnerConfig{
 		Enabled: true,
 		Timeout: 5 * time.Second,
+		WorkDir: workDir,
 		BaseEnv: func() []string {
 			return []string{
 				"PATH=" + binDir + ":/usr/bin:/bin",
-				"HOME=" + t.TempDir(),
+				"HOME=" + workDir,
 			}
 		},
 	})

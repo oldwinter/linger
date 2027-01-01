@@ -28,8 +28,7 @@ SELECT EXISTS (
         AND registration.status='active'
         AND (
           registration.visibility_scope='workspace' OR
-          registration.created_by_actor_id=caller.id OR
-          (registration.agent_type='anotherme' AND registration.represented_human_actor_id=caller.id) OR
+          COALESCE(registration.user_artifact_owner_actor_id, registration.represented_human_actor_id, registration.created_by_actor_id)=caller.id OR
           EXISTS (
             SELECT 1
             FROM active_room_members caller_membership
@@ -43,7 +42,7 @@ SELECT EXISTS (
       OR (
         $4::text='archived'
         AND registration.status='archived'
-        AND registration.created_by_actor_id=caller.id
+        AND COALESCE(registration.user_artifact_owner_actor_id, registration.represented_human_actor_id, registration.created_by_actor_id)=caller.id
       )
       OR (
         $4::text='all'
@@ -52,8 +51,7 @@ SELECT EXISTS (
             registration.status='active'
             AND (
               registration.visibility_scope='workspace' OR
-              registration.created_by_actor_id=caller.id OR
-              (registration.agent_type='anotherme' AND registration.represented_human_actor_id=caller.id) OR
+              COALESCE(registration.user_artifact_owner_actor_id, registration.represented_human_actor_id, registration.created_by_actor_id)=caller.id OR
               EXISTS (
                 SELECT 1
                 FROM active_room_members caller_membership
@@ -66,7 +64,7 @@ SELECT EXISTS (
           )
           OR (
             registration.status='archived'
-            AND registration.created_by_actor_id=caller.id
+            AND COALESCE(registration.user_artifact_owner_actor_id, registration.represented_human_actor_id, registration.created_by_actor_id)=caller.id
           )
         )
       )
@@ -81,7 +79,7 @@ SELECT EXISTS (
       strpos(lower(registration.description), lower($6::text))>0 OR
       strpos(lower(coalesce(agent.handle, '')), lower($6::text))>0 OR
       (
-        registration.created_by_actor_id=caller.id AND (
+        COALESCE(registration.user_artifact_owner_actor_id, registration.represented_human_actor_id, registration.created_by_actor_id)=caller.id AND (
           strpos(
             lower(registration.helper_rule),
             lower($6::text)
@@ -285,7 +283,7 @@ const countSponsorGeneralAgents = `-- name: CountSponsorGeneralAgents :one
 SELECT count(*)::bigint
 FROM agent_registrations
 WHERE tenant_id=$1::text
-  AND created_by_actor_id=$2::text
+  AND COALESCE(user_artifact_owner_actor_id, represented_human_actor_id, created_by_actor_id)=$2::text
   AND agent_type='general'
   AND status='active'
 `
@@ -540,7 +538,7 @@ func (q *Queries) GetActiveAgentRegistrationByExternalID(ctx context.Context, ag
 const getActiveAgentRegistrationForAdmission = `-- name: GetActiveAgentRegistrationForAdmission :one
 SELECT actor_id,tenant_id,agent_management_id,status,description,avatar_key,configuration_revision,instructions,runtime_model,runtime_reasoning_effort,
        computer_id,local_runtime_type,workspace_grant_id,
-       created_by_actor_id,visibility_scope,agent_type,created_at,updated_at
+       created_by_actor_id,represented_human_actor_id,user_artifact_owner_actor_id,visibility_scope,agent_type,created_at,updated_at
 FROM agent_registrations
 WHERE actor_id=$1 AND tenant_id=$2 AND status='active'
 FOR SHARE
@@ -552,24 +550,26 @@ type GetActiveAgentRegistrationForAdmissionParams struct {
 }
 
 type GetActiveAgentRegistrationForAdmissionRow struct {
-	ActorID                string             `json:"actor_id"`
-	TenantID               string             `json:"tenant_id"`
-	AgentManagementID      pgtype.Text        `json:"agent_management_id"`
-	Status                 string             `json:"status"`
-	Description            string             `json:"description"`
-	AvatarKey              pgtype.Text        `json:"avatar_key"`
-	ConfigurationRevision  int64              `json:"configuration_revision"`
-	Instructions           string             `json:"instructions"`
-	RuntimeModel           string             `json:"runtime_model"`
-	RuntimeReasoningEffort pgtype.Text        `json:"runtime_reasoning_effort"`
-	ComputerID             pgtype.Text        `json:"computer_id"`
-	LocalRuntimeType       pgtype.Text        `json:"local_runtime_type"`
-	WorkspaceGrantID       pgtype.Text        `json:"workspace_grant_id"`
-	CreatedByActorID       string             `json:"created_by_actor_id"`
-	VisibilityScope        string             `json:"visibility_scope"`
-	AgentType              string             `json:"agent_type"`
-	CreatedAt              pgtype.Timestamptz `json:"created_at"`
-	UpdatedAt              pgtype.Timestamptz `json:"updated_at"`
+	ActorID                  string             `json:"actor_id"`
+	TenantID                 string             `json:"tenant_id"`
+	AgentManagementID        pgtype.Text        `json:"agent_management_id"`
+	Status                   string             `json:"status"`
+	Description              string             `json:"description"`
+	AvatarKey                pgtype.Text        `json:"avatar_key"`
+	ConfigurationRevision    int64              `json:"configuration_revision"`
+	Instructions             string             `json:"instructions"`
+	RuntimeModel             string             `json:"runtime_model"`
+	RuntimeReasoningEffort   pgtype.Text        `json:"runtime_reasoning_effort"`
+	ComputerID               pgtype.Text        `json:"computer_id"`
+	LocalRuntimeType         pgtype.Text        `json:"local_runtime_type"`
+	WorkspaceGrantID         pgtype.Text        `json:"workspace_grant_id"`
+	CreatedByActorID         string             `json:"created_by_actor_id"`
+	RepresentedHumanActorID  pgtype.Text        `json:"represented_human_actor_id"`
+	UserArtifactOwnerActorID pgtype.Text        `json:"user_artifact_owner_actor_id"`
+	VisibilityScope          string             `json:"visibility_scope"`
+	AgentType                string             `json:"agent_type"`
+	CreatedAt                pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt                pgtype.Timestamptz `json:"updated_at"`
 }
 
 func (q *Queries) GetActiveAgentRegistrationForAdmission(ctx context.Context, arg GetActiveAgentRegistrationForAdmissionParams) (GetActiveAgentRegistrationForAdmissionRow, error) {
@@ -590,6 +590,8 @@ func (q *Queries) GetActiveAgentRegistrationForAdmission(ctx context.Context, ar
 		&i.LocalRuntimeType,
 		&i.WorkspaceGrantID,
 		&i.CreatedByActorID,
+		&i.RepresentedHumanActorID,
+		&i.UserArtifactOwnerActorID,
 		&i.VisibilityScope,
 		&i.AgentType,
 		&i.CreatedAt,
@@ -603,7 +605,7 @@ SELECT registration.computer_id::text AS computer_id, computer.owner_actor_id
 FROM agent_registrations registration
 JOIN local_computers computer
   ON computer.computer_id=registration.computer_id AND computer.removed_at IS NULL
- AND computer.owner_tenant_id=registration.tenant_id AND computer.owner_actor_id=registration.created_by_actor_id
+ AND computer.owner_tenant_id=registration.tenant_id AND computer.owner_actor_id=COALESCE(registration.user_artifact_owner_actor_id, registration.represented_human_actor_id, registration.created_by_actor_id)
 WHERE registration.actor_id=$1::text AND registration.tenant_id=$2::text
   AND coalesce(registration.computer_id,'')<>''
 `
@@ -927,7 +929,7 @@ func (q *Queries) GetAgentRegistrationForIdentityByExternalID(ctx context.Contex
 const getAgentRegistrationForUpdate = `-- name: GetAgentRegistrationForUpdate :one
 SELECT actor_id,tenant_id,agent_management_id,status,description,avatar_key,configuration_revision,instructions,runtime_model,runtime_reasoning_effort,
        computer_id,local_runtime_type,workspace_grant_id,
-       created_by_actor_id,visibility_scope,agent_type,created_at,updated_at,
+       created_by_actor_id,represented_human_actor_id,user_artifact_owner_actor_id,visibility_scope,agent_type,created_at,updated_at,
        runtime_configuration_revision,assignment_revision,follows_another_me_runtime,
        pending_runtime_type,pending_runtime_model,pending_runtime_reasoning_effort,
        archived_at,archived_by_actor_id,helper_purpose,helper_rule
@@ -956,6 +958,8 @@ type GetAgentRegistrationForUpdateRow struct {
 	LocalRuntimeType              pgtype.Text        `json:"local_runtime_type"`
 	WorkspaceGrantID              pgtype.Text        `json:"workspace_grant_id"`
 	CreatedByActorID              string             `json:"created_by_actor_id"`
+	RepresentedHumanActorID       pgtype.Text        `json:"represented_human_actor_id"`
+	UserArtifactOwnerActorID      pgtype.Text        `json:"user_artifact_owner_actor_id"`
 	VisibilityScope               string             `json:"visibility_scope"`
 	AgentType                     string             `json:"agent_type"`
 	CreatedAt                     pgtype.Timestamptz `json:"created_at"`
@@ -990,6 +994,8 @@ func (q *Queries) GetAgentRegistrationForUpdate(ctx context.Context, arg GetAgen
 		&i.LocalRuntimeType,
 		&i.WorkspaceGrantID,
 		&i.CreatedByActorID,
+		&i.RepresentedHumanActorID,
+		&i.UserArtifactOwnerActorID,
 		&i.VisibilityScope,
 		&i.AgentType,
 		&i.CreatedAt,
@@ -1066,8 +1072,7 @@ WHERE registration.tenant_id=$2::text
       registration.status='active'
       AND (
         registration.visibility_scope='workspace' OR
-        registration.created_by_actor_id=caller.id OR
-        (registration.agent_type='anotherme' AND registration.represented_human_actor_id=caller.id) OR
+        COALESCE(registration.user_artifact_owner_actor_id, registration.represented_human_actor_id, registration.created_by_actor_id)=caller.id OR
         EXISTS (
           SELECT 1
           FROM active_room_members caller_membership
@@ -1081,7 +1086,7 @@ WHERE registration.tenant_id=$2::text
     OR (
       registration.status='archived'
       AND (
-        registration.created_by_actor_id=caller.id OR
+        COALESCE(registration.user_artifact_owner_actor_id, registration.represented_human_actor_id, registration.created_by_actor_id)=caller.id OR
         EXISTS (
           SELECT 1
           FROM active_room_members caller_membership
@@ -1393,6 +1398,7 @@ SELECT COALESCE(registration.agent_management_id,'')::text AS agent_management_i
        COALESCE(registration.local_runtime_type,'')::text AS local_runtime_type,
        registration.runtime_model,
        registration.runtime_reasoning_effort,
+       registration.configuration_revision,
        registration.follows_another_me_runtime,
        registration.pending_runtime_type,
        registration.pending_runtime_model,
@@ -1411,7 +1417,7 @@ JOIN actors actor
   ON actor.id=registration.actor_id
  AND actor.tenant_id=registration.tenant_id
 WHERE registration.tenant_id=$1::text
-  AND registration.created_by_actor_id=$2::text
+  AND COALESCE(registration.user_artifact_owner_actor_id, registration.represented_human_actor_id, registration.created_by_actor_id)=$2::text
   AND registration.computer_id=$3::text
   AND registration.status='active'
 ORDER BY CASE WHEN registration.agent_type='anotherme' THEN 0 ELSE 1 END,
@@ -1433,6 +1439,7 @@ type ListComputerAgentModelStatusesRow struct {
 	LocalRuntimeType              string      `json:"local_runtime_type"`
 	RuntimeModel                  string      `json:"runtime_model"`
 	RuntimeReasoningEffort        pgtype.Text `json:"runtime_reasoning_effort"`
+	ConfigurationRevision         int64       `json:"configuration_revision"`
 	FollowsAnotherMeRuntime       bool        `json:"follows_another_me_runtime"`
 	PendingRuntimeType            pgtype.Text `json:"pending_runtime_type"`
 	PendingRuntimeModel           pgtype.Text `json:"pending_runtime_model"`
@@ -1457,6 +1464,7 @@ func (q *Queries) ListComputerAgentModelStatuses(ctx context.Context, arg ListCo
 			&i.LocalRuntimeType,
 			&i.RuntimeModel,
 			&i.RuntimeReasoningEffort,
+			&i.ConfigurationRevision,
 			&i.FollowsAnotherMeRuntime,
 			&i.PendingRuntimeType,
 			&i.PendingRuntimeModel,
@@ -1479,7 +1487,7 @@ SELECT registration.actor_id, computer.computer_id, computer.display_name,
 FROM agent_registrations registration
 JOIN local_computers computer ON computer.computer_id=registration.computer_id
   AND computer.owner_tenant_id=registration.tenant_id
-  AND computer.owner_actor_id=registration.created_by_actor_id
+  AND computer.owner_actor_id=COALESCE(registration.user_artifact_owner_actor_id, registration.represented_human_actor_id, registration.created_by_actor_id)
 WHERE registration.tenant_id=$1::text
   AND registration.actor_id=ANY($2::text[])
   AND computer.status<>'removed'
@@ -1530,7 +1538,7 @@ const listSponsorRuntimeFollowerActorIDs = `-- name: ListSponsorRuntimeFollowerA
 SELECT actor_id
 FROM agent_registrations
 WHERE tenant_id=$1::text
-  AND created_by_actor_id=$2::text
+  AND COALESCE(user_artifact_owner_actor_id, represented_human_actor_id, created_by_actor_id)=$2::text
   AND agent_type='general'
   AND status='active'
   AND follows_another_me_runtime=true
@@ -1596,7 +1604,7 @@ SELECT registration.actor_id,
        registration.archived_at,
        registration.helper_purpose,
        CASE
-         WHEN registration.created_by_actor_id=caller.id
+         WHEN COALESCE(registration.user_artifact_owner_actor_id, registration.represented_human_actor_id, registration.created_by_actor_id)=caller.id
          THEN registration.helper_rule
          ELSE ''
        END::text AS helper_rule,
@@ -1644,8 +1652,7 @@ WHERE registration.tenant_id=$2::text
       AND registration.status='active'
       AND (
         registration.visibility_scope='workspace' OR
-        registration.created_by_actor_id=caller.id OR
-        (registration.agent_type='anotherme' AND registration.represented_human_actor_id=caller.id) OR
+        COALESCE(registration.user_artifact_owner_actor_id, registration.represented_human_actor_id, registration.created_by_actor_id)=caller.id OR
         EXISTS (
           SELECT 1
           FROM active_room_members caller_membership
@@ -1659,7 +1666,7 @@ WHERE registration.tenant_id=$2::text
     OR (
       $3::text='archived'
       AND registration.status='archived'
-      AND registration.created_by_actor_id=caller.id
+      AND COALESCE(registration.user_artifact_owner_actor_id, registration.represented_human_actor_id, registration.created_by_actor_id)=caller.id
     )
     OR (
       $3::text='all'
@@ -1668,7 +1675,7 @@ WHERE registration.tenant_id=$2::text
           registration.status='active'
           AND (
             registration.visibility_scope='workspace' OR
-            registration.created_by_actor_id=caller.id OR
+            COALESCE(registration.user_artifact_owner_actor_id, registration.represented_human_actor_id, registration.created_by_actor_id)=caller.id OR
             EXISTS (
               SELECT 1
               FROM active_room_members caller_membership
@@ -1681,7 +1688,7 @@ WHERE registration.tenant_id=$2::text
         )
         OR (
           registration.status='archived'
-          AND registration.created_by_actor_id=caller.id
+          AND COALESCE(registration.user_artifact_owner_actor_id, registration.represented_human_actor_id, registration.created_by_actor_id)=caller.id
         )
       )
     )
@@ -1696,7 +1703,7 @@ WHERE registration.tenant_id=$2::text
     strpos(lower(registration.description), lower($5::text))>0 OR
     strpos(lower(coalesce(agent.handle, '')), lower($5::text))>0 OR
     (
-      registration.created_by_actor_id=caller.id AND (
+      COALESCE(registration.user_artifact_owner_actor_id, registration.represented_human_actor_id, registration.created_by_actor_id)=caller.id AND (
         strpos(
           lower(registration.helper_rule),
           lower($5::text)

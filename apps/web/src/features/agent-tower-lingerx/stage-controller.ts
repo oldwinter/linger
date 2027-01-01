@@ -1,7 +1,7 @@
 import * as T from "three";
 import { RoomEnvironment } from "three/examples/jsm/environments/RoomEnvironment.js";
 import { Camera, overview, type Focus, type Detail } from "./camera";
-import { Crew } from "./crew-director";
+import { Crew, type LoadingProgress } from "./crew-director";
 import {
   environment,
   themes,
@@ -12,14 +12,23 @@ import {
 import { Effects, type Perk } from "./fx";
 import { disposeTree } from "./geometry";
 import { Models } from "./models";
-import { placeNameplates, type Bounds, type ProjectedSeat } from "./nameplates";
+import type { Bounds } from "./nameplates";
+import { PinOverlay } from "./pin-overlay";
 import type { Plan } from "./plan";
+import type { CharacterMode } from "./preferences";
 import { hasOpenModalDialog } from "@/lib/modal-presence";
 import { Resonance } from "./resonance";
 import { PowerLoop } from "./power";
 import { Screens } from "./screens";
 import { buildTower, elevation, label, statusColor } from "./tower-builder";
+import {
+  acquireSharedFigureCache,
+  releaseSharedFigureCache,
+  type FigureCache,
+  type FigureCacheStats,
+} from "./pocket/figure-model";
 import { DeskDisplay } from "./pocket/scene/display";
+import { FloorDeskFigurines } from "./pocket/scene/floor-figurines";
 import { DeskCues } from "./pocket/scene/cues";
 import { Lighting } from "./pocket/scene/lighting";
 import { Backdrop } from "./pocket/scene/backdrop";
@@ -36,6 +45,8 @@ export interface SceneInput {
   perspective: boolean;
   selected: string | null;
   focus: Focus;
+  characterMode?: CharacterMode;
+  stowed?: ReadonlySet<string>;
   controls?: Element[];
   pocket?: {
     figure?: string;
@@ -49,6 +60,8 @@ interface Events {
   focus: (focus: Focus) => void;
   fail: () => void;
   pocket?: (target: PocketTarget) => void;
+  loading?: (progress: LoadingProgress) => void;
+  overflow?: (hiddenCount: number) => void;
 }
 interface World {
   tower: ReturnType<typeof buildTower>;
@@ -57,8 +70,15 @@ interface World {
   screens: Screens;
   effects: Effects;
   display: DeskDisplay;
+  floorFigurines: FloorDeskFigurines;
   outside: T.Group;
   root: T.Group;
+}
+interface CachedRect {
+  left: number;
+  top: number;
+  width: number;
+  height: number;
 }
 function editable(el: EventTarget | null) {
   return (
@@ -83,18 +103,42 @@ export function resetKey(e: KeyboardEvent) {
     !hasOpenModalDialog()
   );
 }
+export function nextApprovalKey(e: KeyboardEvent) {
+  return (
+    (e.key === "n" || e.key === "N") &&
+    !e.defaultPrevented &&
+    !e.metaKey &&
+    !e.ctrlKey &&
+    !e.shiftKey &&
+    !e.altKey &&
+    !e.isComposing &&
+    !editable(e.target) &&
+    !editable(document.activeElement) &&
+    !hasOpenModalDialog()
+  );
+}
 function litWindows(day: Day) {
   return day === "night" || day === "dusk";
+}
+function slotStateSignature(plan: Plan): string {
+  let out = "";
+  for (let i = 0; i < plan.slots.length; i++) {
+    const s = plan.slots[i]!;
+    out += `${s.key}:${s.state}:${s.decision ?? ""}:${s.figure ?? ""}|`;
+  }
+  return out;
 }
 type Hit =
   | { kind: "pocket"; target: PocketTarget }
   | { kind: "person"; id: string }
   | { kind: "room"; id: string; floor: number }
   | { kind: "energy" };
+
 export class AgentTowerStageController {
   private scene = new T.Scene();
   private camera = new Camera();
-  private models = new Models();
+  private models = new Models({ persistent: true });
+  private figureCache?: FigureCache;
   private sky = new T.Color();
   private sun = new T.DirectionalLight(0xffebcb, 2.5);
   private lighting = new Lighting(this.scene, this.sun);
@@ -113,12 +157,27 @@ export class AgentTowerStageController {
   private closed = false;
   private width = 0;
   private height = 0;
+  private hostRect: CachedRect | null = null;
   private clock = 0;
   private last = 0;
   private dirty = false;
   private pendingData = false;
   private hover: string | null = null;
-  private drag?: { id: number; x: number; y: number; distance: number };
+  private hoverFrame: number | null = null;
+  private pendingHoverX = 0;
+  private pendingHoverY = 0;
+  private lastTrackpadPan = -Infinity;
+  private lastSlotSig = "";
+  private activeTouches = new Map<number, { x: number; y: number }>();
+  private pinchDistance: number | null = null;
+  private hadMultitouch = false;
+  private drag?: {
+    id: number;
+    x: number;
+    y: number;
+    distance: number;
+    mode: "orbit" | "pan";
+  };
   private links = new T.Group();
   private connected?: string;
   private arcs = new Map<string, Resonance>();
@@ -129,6 +188,31 @@ export class AgentTowerStageController {
   private lastShadow = -Infinity;
   private pointer = new T.Vector2();
   private ray = new T.Raycaster();
+
+  // Preallocated scratch math & layout objects to eliminate per-frame allocations.
+  private scratchSky = new T.Color();
+  private scratchSun = new T.Color();
+  private scratchCenter = new T.Vector3();
+  private scratchDetailCenter = new T.Vector3();
+  private scratchDetail: Detail = {
+    kind: "desk",
+    center: this.scratchDetailCenter,
+  };
+  private scratchSphere = new T.Sphere(new T.Vector3(), 0.56);
+  private scratchHitPoint = new T.Vector3();
+  private scratchFrustum = new T.Frustum();
+  private scratchProjScreen = new T.Matrix4();
+  private crewFloorVisible = (f: number) =>
+    !!this.world?.tower.floors[f]?.visible;
+  private scratchCrewOptions = {
+    hover: null as string | null,
+    detail: false,
+    onlyKey: null as string | null,
+    frustum: this.scratchFrustum,
+    floorVisible: this.crewFloorVisible,
+    cameraPosition: undefined as T.Vector3 | undefined,
+  };
+
   private power = new PowerLoop((time) => {
     try {
       this.tick(time);
@@ -136,14 +220,16 @@ export class AgentTowerStageController {
       this.fail();
     }
   });
-  private pins = new Map<string, HTMLElement>();
-  private pinSizes = new WeakMap<Element, ResizeObserverSize>();
+  private pinOverlay: PinOverlay;
   private controlBounds: Bounds[] = [];
   private peek?: HTMLCanvasElement | null;
+  rebuilds = 0;
+
   constructor(
     private host: HTMLDivElement,
     private events: Events,
   ) {
+    this.pinOverlay = new PinOverlay(events.overflow);
     try {
       const surface = host.ownerDocument.createElement("canvas");
       const attributes = {
@@ -159,6 +245,7 @@ export class AgentTowerStageController {
         canvas: surface,
         alpha: false,
       }));
+      this.figureCache = acquireSharedFigureCache();
       renderer.toneMapping = T.ACESFilmicToneMapping;
       renderer.shadowMap.enabled = true;
       renderer.shadowMap.type = T.PCFShadowMap;
@@ -189,6 +276,7 @@ export class AgentTowerStageController {
           event.preventDefault();
           if (this.lost) return;
           this.lost = true;
+          this.cancelDrag();
           this.power.show(false);
           this.recovery = window.setTimeout(this.fail, 10000);
         },
@@ -212,17 +300,54 @@ export class AgentTowerStageController {
         options,
       );
       canvas.addEventListener(
+        "contextmenu",
+        (e) => {
+          e.preventDefault();
+        },
+        options,
+      );
+      canvas.addEventListener(
         "pointerdown",
         (e) => {
-          if (this.state?.pocket?.suspended || this.drag || e.button !== 0)
+          if (this.state?.pocket?.suspended) return;
+          if (e.pointerType === "touch") {
+            this.activeTouches.set(e.pointerId, { x: e.clientX, y: e.clientY });
+            try {
+              canvas.setPointerCapture(e.pointerId);
+            } catch {
+              /* Synthetic test events may not have active pointers. */
+            }
+            if (this.activeTouches.size >= 2) {
+              this.hadMultitouch = true;
+              this.drag = undefined;
+              this.pinchDistance = this.touchSpan()?.distance ?? null;
+              this.camera.interrupt();
+              this.power.interact();
+              return;
+            }
+          }
+          if (this.drag || (e.button !== 0 && e.button !== 1 && e.button !== 2))
             return;
-          canvas.setPointerCapture(e.pointerId);
+          const mode: "orbit" | "pan" =
+            e.button === 2 || e.button === 1 || e.shiftKey ? "pan" : "orbit";
+          if (this.hoverFrame !== null) {
+            cancelAnimationFrame(this.hoverFrame);
+            this.hoverFrame = null;
+          }
+          try {
+            canvas.setPointerCapture(e.pointerId);
+          } catch {
+            /* Synthetic test events may not have active pointers. */
+          }
           this.drag = {
             id: e.pointerId,
             x: e.clientX,
             y: e.clientY,
             distance: 0,
+            mode,
           };
+          canvas.style.cursor = mode === "pan" ? "move" : "grabbing";
+          this.camera.interrupt();
           this.power.interact();
         },
         options,
@@ -230,22 +355,64 @@ export class AgentTowerStageController {
       canvas.addEventListener(
         "pointermove",
         (e) => {
+          if (
+            e.pointerType === "touch" &&
+            this.activeTouches.has(e.pointerId)
+          ) {
+            this.activeTouches.set(e.pointerId, { x: e.clientX, y: e.clientY });
+            if (this.activeTouches.size >= 2) {
+              const span = this.touchSpan();
+              if (
+                span &&
+                this.pinchDistance !== null &&
+                this.pinchDistance > 0 &&
+                span.distance > 0
+              ) {
+                const scale = span.distance / this.pinchDistance;
+                const box = this.getHostRect();
+                const ndcX =
+                  box.width > 0
+                    ? ((span.midX - box.left) * 2) / box.width - 1
+                    : 0;
+                const ndcY =
+                  box.height > 0
+                    ? 1 - ((span.midY - box.top) * 2) / box.height
+                    : 0;
+                this.camera.dollyAt(-Math.log(scale) * 1000, ndcX, ndcY, 0.001);
+              }
+              this.pinchDistance = span?.distance ?? null;
+              this.power.interact();
+              return;
+            }
+          }
           if (!this.drag) {
-            const hit = this.hit(e);
-            this.highlight(hit?.kind === "person" ? hit.id : null);
-            canvas.style.cursor = hit ? "pointer" : "grab";
+            this.pendingHoverX = e.clientX;
+            this.pendingHoverY = e.clientY;
+            if (this.hoverFrame === null) {
+              this.hoverFrame = requestAnimationFrame(() => {
+                this.hoverFrame = null;
+                if (this.closed || this.drag || this.state?.pocket?.suspended)
+                  return;
+                const hit = this.hitAt(this.pendingHoverX, this.pendingHoverY);
+                this.highlight(hit?.kind === "person" ? hit.id : null);
+                canvas.style.cursor = hit ? "pointer" : "grab";
+              });
+            }
             return;
           }
           if (e.pointerId !== this.drag.id) return;
           const dx = e.clientX - this.drag.x,
             dy = e.clientY - this.drag.y;
+          const mode = this.drag.mode === "pan" || e.shiftKey ? "pan" : "orbit";
           this.drag = {
             id: e.pointerId,
             x: e.clientX,
             y: e.clientY,
             distance: this.drag.distance + Math.hypot(dx, dy),
+            mode,
           };
-          this.camera.orbit(dx, dy);
+          if (mode === "pan") this.camera.pan(dx, dy, this.height);
+          else this.camera.orbit(dx, dy);
           this.power.interact();
         },
         options,
@@ -253,6 +420,10 @@ export class AgentTowerStageController {
       canvas.addEventListener(
         "pointerleave",
         () => {
+          if (this.hoverFrame !== null) {
+            cancelAnimationFrame(this.hoverFrame);
+            this.hoverFrame = null;
+          }
           this.highlight(null);
         },
         options,
@@ -260,21 +431,53 @@ export class AgentTowerStageController {
       canvas.addEventListener(
         "pointercancel",
         (e) => {
-          if (this.drag?.id === e.pointerId) this.drag = undefined;
+          this.activeTouches.delete(e.pointerId);
+          if (this.activeTouches.size < 2) this.pinchDistance = null;
+          if (this.activeTouches.size === 0) this.hadMultitouch = false;
+          if (this.drag?.id === e.pointerId) {
+            this.drag = undefined;
+            canvas.style.cursor = "grab";
+          }
+        },
+        options,
+      );
+      canvas.addEventListener(
+        "lostpointercapture",
+        (e) => {
+          this.activeTouches.delete(e.pointerId);
+          if (this.activeTouches.size < 2) this.pinchDistance = null;
+          if (this.activeTouches.size === 0) this.hadMultitouch = false;
+          if (this.drag?.id === e.pointerId) {
+            this.drag = undefined;
+            canvas.style.cursor = "grab";
+          }
         },
         options,
       );
       canvas.addEventListener(
         "pointerup",
         (e) => {
+          if (e.pointerType === "touch") {
+            this.activeTouches.delete(e.pointerId);
+            if (this.activeTouches.size < 2) this.pinchDistance = null;
+            if (this.hadMultitouch) {
+              this.drag = undefined;
+              canvas.style.cursor = "grab";
+              if (this.activeTouches.size === 0) this.hadMultitouch = false;
+              return;
+            }
+          }
           if (!this.drag || this.drag.id !== e.pointerId) return;
+          const wasOrbit = this.drag.mode === "orbit" && e.button === 0;
           const click =
+            wasOrbit &&
             this.drag.distance +
               Math.hypot(e.clientX - this.drag.x, e.clientY - this.drag.y) <
-            5;
+              5;
           this.drag = undefined;
+          canvas.style.cursor = "grab";
           if (!click) return;
-          const hit = this.hit(e);
+          const hit = this.hitAt(e.clientX, e.clientY);
           if (hit?.kind === "pocket") this.events.pocket?.(hit.target);
           else if (this.detail) return;
           else if (hit?.kind === "room")
@@ -296,7 +499,28 @@ export class AgentTowerStageController {
         "wheel",
         (e) => {
           e.preventDefault();
-          this.camera.dolly(e.deltaY);
+          if (this.state?.pocket?.suspended) return;
+          const now = performance.now();
+          const box = this.getHostRect();
+          const ndcX =
+            box.width > 0 ? ((e.clientX - box.left) * 2) / box.width - 1 : 0;
+          const ndcY =
+            box.height > 0 ? 1 - ((e.clientY - box.top) * 2) / box.height : 0;
+          if (e.ctrlKey) {
+            this.camera.dollyAt(e.deltaY, ndcX, ndcY, 0.01);
+          } else if (e.shiftKey) {
+            const dx = e.deltaX !== 0 ? -e.deltaX : -e.deltaY;
+            const dy = e.deltaX !== 0 ? -e.deltaY : 0;
+            this.camera.pan(dx, dy, this.height);
+          } else if (
+            e.deltaMode === 0 &&
+            (e.deltaX !== 0 || now - this.lastTrackpadPan < 250)
+          ) {
+            this.lastTrackpadPan = now;
+            this.camera.pan(-e.deltaX, -e.deltaY, this.height);
+          } else {
+            this.camera.dollyAt(e.deltaY, ndcX, ndcY, 0.001);
+          }
           this.power.interact();
         },
         { ...options, passive: false },
@@ -308,19 +532,30 @@ export class AgentTowerStageController {
         },
         options,
       );
-      window.addEventListener("blur", () => this.power.blur(true), options);
+      window.addEventListener(
+        "scroll",
+        () => {
+          this.hostRect = null;
+        },
+        { ...options, capture: true, passive: true },
+      );
+      window.addEventListener(
+        "blur",
+        () => {
+          this.cancelDrag();
+          this.power.blur(true);
+        },
+        options,
+      );
       window.addEventListener("focus", () => this.power.blur(false), options);
       document.addEventListener("visibilitychange", this.measure, options);
       this.resize = new ResizeObserver((entries = []) => {
         if (!entries.length || entries.some((entry) => entry.target === host))
           this.measure();
-        if (!this.pins.size) return;
+        if (!this.pinOverlay.size) return;
         // Cache HTML measurements on resize, never force layout in the render loop.
         this.measureControls();
-        for (const entry of entries) {
-          const size = entry.borderBoxSize[0];
-          if (size?.inlineSize) this.pinSizes.set(entry.target, size);
-        }
+        this.pinOverlay.recordResize(entries);
         this.power.invalidate();
       });
       this.resize.observe(host);
@@ -337,6 +572,43 @@ export class AgentTowerStageController {
       throw error;
     }
   }
+
+  private touchSpan() {
+    if (this.activeTouches.size < 2) return null;
+    let first: { x: number; y: number } | undefined;
+    let second: { x: number; y: number } | undefined;
+    for (const pt of this.activeTouches.values()) {
+      if (!first) first = pt;
+      else {
+        second = pt;
+        break;
+      }
+    }
+    if (!first || !second) return null;
+    return {
+      distance: Math.hypot(second.x - first.x, second.y - first.y),
+      midX: (first.x + second.x) * 0.5,
+      midY: (first.y + second.y) * 0.5,
+    };
+  }
+
+  private cancelDrag() {
+    this.drag = undefined;
+    this.activeTouches.clear();
+    this.pinchDistance = null;
+    this.hadMultitouch = false;
+    if (this.renderer) this.renderer.domElement.style.cursor = "grab";
+  }
+
+  private getHostRect(): CachedRect {
+    if (this.hostRect) return this.hostRect;
+    const rect = this.host.getBoundingClientRect();
+    const width = rect.width || this.width;
+    const height = rect.height || this.height;
+    this.hostRect = { left: rect.left, top: rect.top, width, height };
+    return this.hostRect;
+  }
+
   private reflect(renderer: T.WebGLRenderer) {
     this.reflections?.dispose();
     const room = new RoomEnvironment();
@@ -361,6 +633,7 @@ export class AgentTowerStageController {
   private measure = () => {
     const w = this.host.clientWidth,
       h = this.host.clientHeight;
+    this.hostRect = null;
     const visible =
       !this.closed &&
       !this.lost &&
@@ -372,11 +645,18 @@ export class AgentTowerStageController {
     this.power.show(visible);
     if (!visible) {
       this.cues.clear();
-      this.drag = undefined;
+      this.cancelDrag();
       return;
     }
     this.width = w;
     this.height = h;
+    const rect = this.host.getBoundingClientRect();
+    this.hostRect = {
+      left: rect.left,
+      top: rect.top,
+      width: rect.width || w,
+      height: rect.height || h,
+    };
     this.renderer!.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.65));
     this.renderer!.setSize(w, h, false);
     this.power.invalidate();
@@ -386,7 +666,7 @@ export class AgentTowerStageController {
       this.controlBounds = [];
       return;
     }
-    const origin = this.host.getBoundingClientRect();
+    const origin = this.getHostRect();
     this.controlBounds = this.state.controls.map((el) => {
       const rect = el.getBoundingClientRect();
       return {
@@ -428,23 +708,55 @@ export class AgentTowerStageController {
       old?.season !== input.season ||
       litWindows(old.day) !== litWindows(input.day);
     this.camera.perspective = input.perspective;
-    if (
+    const focusChanged =
       changed ||
       old?.focus.room !== input.focus.room ||
-      old.focus.floor !== input.focus.floor
-    ) {
+      old.focus.floor !== input.focus.floor;
+    if (focusChanged) {
       this.camera.reset(input.focus);
       this.shadowDirty = true;
     }
+    const nextSlotSig = slotStateSignature(input.plan);
+    const slotStateChanged =
+      old !== undefined && nextSlotSig !== this.lastSlotSig;
+    this.lastSlotSig = nextSlotSig;
+    const modeChanged =
+      (old?.characterMode ?? "bots") !== (input.characterMode ?? "bots");
+    const stowedChanged = old?.stowed !== input.stowed;
+    const urgentVisualChange =
+      slotStateChanged ||
+      focusChanged ||
+      modeChanged ||
+      stowedChanged ||
+      old?.selected !== input.selected ||
+      old?.pocket?.closeup !== input.pocket?.closeup;
     this.power.invalidate(input.reduce);
-    this.pendingData ||= old?.plan !== input.plan;
+    if (urgentVisualChange && !input.reduce) {
+      this.power.wake();
+    }
+    if (modeChanged || stowedChanged) this.shadowDirty = true;
+    this.pendingData ||= old?.plan !== input.plan || modeChanged;
   }
-  private refresh({ plan }: SceneInput) {
+  private refresh(input: SceneInput) {
+    const { plan } = input;
     const w = this.world;
     if (!w) return;
-    w.crew.update(plan);
+    // Detach desk stands before floor desk layers can be rebuilt.
+    if (w.display.root.parent) w.display.root.removeFromParent();
+    const desksChanged = w.tower.syncDesks(plan);
+    if (desksChanged) w.floorFigurines.detachAll();
+    const crewChanged = w.crew.update(plan, {
+      characterMode: input.characterMode ?? "bots",
+      selected: input.selected,
+      focusFloor: input.focus.floor,
+    });
+    if (this.hover && !w.crew.people.has(this.hover)) {
+      this.hover = null;
+    }
+    if (desksChanged || crewChanged) this.shadowDirty = true;
     for (const suite of plan.suites) {
-      const plaque = w.tower.signs.get(suite.id)!;
+      const plaque = w.tower.signs.get(suite.id);
+      if (!plaque) continue;
       const signature = suite.title + ":" + suite.state;
       if (plaque.userData.signature === signature) continue;
       plaque.material.map?.dispose();
@@ -454,6 +766,7 @@ export class AgentTowerStageController {
   }
   private rebuild(input: SceneInput) {
     this.clearWorld();
+    this.rebuilds++;
     const { theme, plan, season, day, simple } = input;
     const root = new T.Group(),
       screens = new Screens();
@@ -466,13 +779,25 @@ export class AgentTowerStageController {
       this.power.invalidate();
     };
     const tower = buildTower(root, plan, theme, simple, screens, invalidate);
-    const crew = new Crew(root, this.models, tower, screens, plan, invalidate);
+    const figureCache = (this.figureCache ??= acquireSharedFigureCache());
+    const crew = new Crew(
+      root,
+      this.models,
+      tower,
+      screens,
+      plan,
+      invalidate,
+      this.events.loading,
+      figureCache,
+      input.characterMode ?? "bots",
+    );
     this.world = {
       root,
       weather,
       tower,
       crew,
-      display: new DeskDisplay(invalidate),
+      display: new DeskDisplay(invalidate, figureCache),
+      floorFigurines: new FloorDeskFigurines(figureCache, invalidate),
       outside,
       screens,
       effects: new Effects(root, () => this.power.invalidate()),
@@ -481,13 +806,13 @@ export class AgentTowerStageController {
     this.shadowDirty = true;
     this.sky.set(themes[theme].sky);
   }
-  private hit(e: PointerEvent): Hit | undefined {
+  private hitAt(clientX: number, clientY: number): Hit | undefined {
     const w = this.world;
     if (!w || !this.state || this.dirty || this.state.pocket?.suspended) return;
-    const box = this.host.getBoundingClientRect();
+    const box = this.getHostRect();
     this.pointer.set(
-      ((e.clientX - box.left) * 2) / box.width - 1,
-      1 - ((e.clientY - box.top) * 2) / box.height,
+      box.width > 0 ? ((clientX - box.left) * 2) / box.width - 1 : 0,
+      box.height > 0 ? 1 - ((clientY - box.top) * 2) / box.height : 0,
     );
     this.ray.setFromCamera(this.pointer, this.camera.current);
     const cabinet = w.tower.cabinet;
@@ -511,24 +836,41 @@ export class AgentTowerStageController {
       }
       return;
     }
-    const sphere = new T.Sphere(new T.Vector3(), 0.94),
-      intersection = new T.Vector3();
+    const sphere = this.scratchSphere,
+      intersection = this.scratchHitPoint;
     let hit: Hit | undefined;
     let nearest = Infinity;
     for (const [key, p] of w.crew.people) {
       if (!p.group.visible) continue;
-      sphere.center.copy(p.group.position);
-      sphere.center.y += 1.36;
-      if (!this.ray.ray.intersectSphere(sphere, intersection)) continue;
-      const distance = intersection.distanceTo(this.ray.ray.origin);
-      if (distance < nearest) {
+      // Tight two-sphere vertical capsule avoids adjacent-desk collisions.
+      const base = p.group.position;
+      let personDist = Infinity;
+      sphere.center.set(base.x, base.y + 0.98, base.z);
+      sphere.radius = 0.56;
+      if (this.ray.ray.intersectSphere(sphere, intersection)) {
+        personDist = Math.min(
+          personDist,
+          intersection.distanceTo(this.ray.ray.origin),
+        );
+      }
+      sphere.center.set(base.x, base.y + 1.48, base.z);
+      sphere.radius = 0.5;
+      if (this.ray.ray.intersectSphere(sphere, intersection)) {
+        personDist = Math.min(
+          personDist,
+          intersection.distanceTo(this.ray.ray.origin),
+        );
+      }
+      if (personDist < nearest) {
         hit = { kind: "person", id: key };
-        nearest = distance;
+        nearest = personDist;
       }
     }
     for (const s of this.state.plan.suites) {
       if (!w.tower.floors[s.floor]?.visible) continue;
-      const first = this.ray.intersectObject(w.tower.signs.get(s.id)!)[0];
+      const sign = w.tower.signs.get(s.id);
+      if (!sign) continue;
+      const first = this.ray.intersectObject(sign)[0];
       if (first && first.distance < nearest) {
         hit = { kind: "room", id: s.id, floor: s.floor };
         nearest = first.distance;
@@ -545,7 +887,9 @@ export class AgentTowerStageController {
       ? w.tower.desks.get(this.state.selected)
       : undefined;
     if (desk && desk.cup.parent?.visible) {
-      const toy = hitObject(desk.cup.visible ? desk.cup : w.display.stand);
+      const deskStand =
+        w.floorFigurines.getStand(this.state.selected!) ?? w.display.stand;
+      const toy = hitObject(desk.cup.visible ? desk.cup : deskStand);
       if (toy && toy.distance < nearest)
         return { kind: "pocket", target: "desk" };
     }
@@ -573,8 +917,11 @@ export class AgentTowerStageController {
   private tether(key: string | null) {
     const people = this.world!.crew.people;
     const selected = key ? people.get(key) : undefined;
-    if (this.connected !== selected?.slot.key) {
-      this.connected = selected?.slot.key;
+    const siblingSig = selected
+      ? selected.slot.key + "\0" + selected.slot.siblings.join("\0")
+      : undefined;
+    if (this.connected !== siblingSig) {
+      this.connected = siblingSig;
       this.clearLinks();
       if (selected)
         for (const sibling of selected.slot.siblings) {
@@ -615,35 +962,47 @@ export class AgentTowerStageController {
     this.pendingData = false;
     const world = this.world!;
     const { plan, day, quota, focus, reduce, selected, online } = input;
-    const { tower, crew, effects, screens, display } = world;
+    const { tower, crew, effects, screens, display, floorFigurines } = world;
+    const characterMode = input.characterMode ?? "bots";
     const seat = selected ? crew.people.get(selected)?.slot : undefined;
     const cabinet = input.pocket?.closeup === "cabinet";
     const desk = input.pocket?.closeup === "desk" && seat;
     const floor = cabinet ? 1 : desk ? desk.floor : focus.floor;
-    this.detail = cabinet
-      ? {
-          kind: "cabinet",
-          center: tower.cabinet.root.position
-            .clone()
-            .add(new T.Vector3(0, 0.41, 0)),
-        }
-      : desk
-        ? {
-            kind: "desk",
-            center: new T.Vector3(
-              desk.x + 0.03,
-              elevation(desk.floor) + 1.62,
-              desk.z + 0.46,
-            ),
-          }
-        : undefined;
+    if (cabinet) {
+      this.scratchDetailCenter
+        .copy(tower.cabinet.root.position)
+        .add(this.scratchCenter.set(0, 0.41, 0));
+      this.scratchDetail.kind = "cabinet";
+      this.detail = this.scratchDetail;
+    } else if (desk) {
+      this.scratchDetailCenter.set(
+        desk.x + 0.03,
+        elevation(desk.floor) + 1.62,
+        desk.z + 0.46,
+      );
+      this.scratchDetail.kind = "desk";
+      this.detail = this.scratchDetail;
+    } else {
+      this.detail = undefined;
+    }
     const detail = this.detail;
     if (
       this.lighting.aim(Math.max(18, plan.width, elevation(plan.roof)), detail)
     )
       this.shadowDirty = true;
+    const figurinesChanged = floorFigurines.sync({
+      plan,
+      tower,
+      characterMode,
+      focusFloor: focus.floor,
+      focusRoom: focus.room,
+      selected,
+      detailActive: !!detail,
+      stowed: input.stowed,
+    });
+    if (figurinesChanged) this.shadowDirty = true;
     const cup =
-      seat && !cabinet && (desk || focus.room === seat.room)
+      seat && !cabinet && desk && characterMode === "bots"
         ? tower.desks.get(seat.key)?.cup
         : undefined;
     const before = display.stand.visible;
@@ -659,12 +1018,14 @@ export class AgentTowerStageController {
     const night = day === "night" || quota,
       dusk = day === "dusk";
     const k = reduce ? 1 : 1 - Math.exp(-dt * 4);
-    this.sky.lerp(
-      new T.Color(
-        night ? "#182441" : dusk ? "#ce8383" : themes[input.theme].sky,
-      ),
-      k,
+    this.scratchSky.set(
+      night ? "#182441" : dusk ? "#ce8383" : themes[input.theme].sky,
     );
+    const skyDelta =
+      Math.abs(this.sky.r - this.scratchSky.r) +
+      Math.abs(this.sky.g - this.scratchSky.g) +
+      Math.abs(this.sky.b - this.scratchSky.b);
+    this.sky.lerp(this.scratchSky, k);
     this.scene.fog!.color.copy(this.sky);
     this.sun.intensity +=
       ((cabinet
@@ -680,20 +1041,18 @@ export class AgentTowerStageController {
                 : 3.1) -
         this.sun.intensity) *
       k;
-    this.sun.color.lerp(
-      new T.Color(
-        cabinet
-          ? "#ffd3a6"
-          : desk
-            ? "#ffe3be"
-            : night
-              ? "#ffba86"
-              : dusk
-                ? "#ffaf64"
-                : "#ffe4bf",
-      ),
-      k,
+    this.scratchSun.set(
+      cabinet
+        ? "#ffd3a6"
+        : desk
+          ? "#ffe3be"
+          : night
+            ? "#ffba86"
+            : dusk
+              ? "#ffaf64"
+              : "#ffe4bf",
     );
+    this.sun.color.lerp(this.scratchSun, k);
     this.fill.intensity +=
       ((cabinet ? 0.54 : desk ? 0.88 : night ? 0.67 : 1.8) -
         this.fill.intensity) *
@@ -703,10 +1062,9 @@ export class AgentTowerStageController {
         this.scene.environmentIntensity) *
       k;
     this.camera.update(plan, this.width / this.height, dt, reduce, detail);
-    const c = this.camera.current,
-      distance = c.position.distanceTo(
-        new T.Vector3(0, elevation(plan.roof) / 2, 0),
-      );
+    const c = this.camera.current;
+    this.scratchCenter.set(0, elevation(plan.roof) / 2, 0);
+    const distance = c.position.distanceTo(this.scratchCenter);
     if (this.scene.fog instanceof T.Fog) {
       this.scene.fog.near = detail
         ? this.camera.distance + 0.95
@@ -749,12 +1107,29 @@ export class AgentTowerStageController {
       sign.scale.setScalar(id === focus.room ? 1.08 : 1);
     }
     world.weather.value = t;
-    screens.draw(t);
+    // Skip 1024x432 monitor atlas uploads in distant overview when screens are tiny.
+    const screensVisible =
+      !!this.peek ||
+      !!detail ||
+      focus.floor !== null ||
+      this.camera.zoomLevel >= 1.35 ||
+      this.camera.viewSize <= 18;
+    screens.draw(t, screensVisible);
     effects.tick(dt, crew.people.values(), reduce);
     tower.cabinet.update(
       cabinet,
       effects.current === "vinyl" && !reduce ? t * 3 : 0,
     );
+
+    this.scratchProjScreen.multiplyMatrices(
+      c.projectionMatrix,
+      c.matrixWorldInverse,
+    );
+    this.scratchFrustum.setFromProjectionMatrix(this.scratchProjScreen);
+    this.scratchCrewOptions.hover = detail ? null : this.hover;
+    this.scratchCrewOptions.detail = !!detail;
+    this.scratchCrewOptions.onlyKey = detail ? (desk ? selected : "") : null;
+    this.scratchCrewOptions.cameraPosition = c.position;
     const walking = crew.tick(
       t,
       dt,
@@ -763,17 +1138,9 @@ export class AgentTowerStageController {
       effects.current,
       effects.target,
       reduce,
+      this.scratchCrewOptions,
     );
     this.cues.tick(now, crew, c, !!detail);
-    if (detail) {
-      for (const person of crew.people.values()) {
-        person.ring.visible = false;
-        if (person.slot.key !== selected) person.group.visible = false;
-      }
-    } else {
-      for (const person of crew.people.values())
-        person.ring.visible = person.slot.siblings.length > 1;
-    }
     const moving = walking || peeling;
     // Always capture the final resting pose, even inside the motion throttle.
     if (
@@ -786,10 +1153,30 @@ export class AgentTowerStageController {
       this.shadowDirty = false;
     }
     this.moving = moving;
+    this.power.setBusy(
+      moving ||
+        !this.camera.settled ||
+        !!effects.current ||
+        this.cues.active ||
+        skyDelta > 0.005,
+    );
     this.tether(detail ? null : (this.hover ?? selected));
     if (this.peek && selected)
       screens.peek(this.peek, crew.people.get(selected)?.channel ?? 0);
-    if (!detail && this.pins.size) this.positionPins(c, crew, focus, selected);
+    if (!detail && this.pinOverlay.size) {
+      this.pinOverlay.position(
+        c,
+        crew,
+        focus,
+        selected,
+        this.controlBounds,
+        this.width,
+        this.height,
+        this.host.ownerDocument,
+      );
+    } else {
+      this.pinOverlay.resetOverflow();
+    }
     if (this.camera.focused) {
       this.backdrop.render(
         this.renderer!,
@@ -799,72 +1186,12 @@ export class AgentTowerStageController {
         cabinet,
       );
     } else {
-      this.backdrop.dispose();
+      this.backdrop.release();
       this.renderer!.render(this.scene, c);
     }
   }
-  private positionPins(
-    camera: T.Camera,
-    crew: Crew,
-    focus: Focus,
-    selected: string | null,
-  ) {
-    const seats: ProjectedSeat[] = [];
-    // Moving a pointer target between pointerdown and click cancels the click.
-    const active = this.host.ownerDocument.activeElement;
-    const focused = active?.matches(":focus-visible") ? active : null;
-    for (const [key, pin] of this.pins) {
-      const person = crew.people.get(key);
-      if (
-        !person?.group.visible ||
-        (focus.room && person.slot.room !== focus.room)
-      ) {
-        pin.hidden = true;
-        continue;
-      }
-      const base = person.group.position;
-      const head = new T.Vector3(base.x, base.y + 1.55, base.z).project(camera);
-      pin.hidden = Math.abs(head.x) > 1 || Math.abs(head.y) > 1;
-      if (pin.hidden) continue;
-      const feet = base.clone().project(camera);
-      const size = this.pinSizes.get(pin);
-      const quiet =
-        this.width < 650 && !focus.room && person.slot.siblings.length < 2;
-      seats.push({
-        key,
-        x: ((head.x + 1) * this.width) / 2,
-        head: ((1 - head.y) * this.height) / 2,
-        feet: ((1 - feet.y) * this.height) / 2 + 3,
-        width: Math.ceil(size?.inlineSize ?? 96),
-        height: Math.ceil(size?.blockSize ?? 24),
-        priority: key === selected ? 2 : quiet ? -1 : 0,
-        focused: pin === focused,
-      });
-    }
-    const positions = placeNameplates(
-      seats,
-      this.controlBounds,
-      this.width,
-      this.height,
-    );
-    for (const { key } of seats) {
-      const pin = this.pins.get(key)!;
-      const box = positions.get(key);
-      // Dense views still expose each visible desk to keyboard and screen readers.
-      pin.style.opacity = box || pin === focused ? "" : "0";
-      pin.style.pointerEvents = box ? "" : "none";
-      pin.style.transform = box
-        ? `translate(${box.left}px,${box.top}px)`
-        : `translate(12px,${Math.round(this.height * 0.22)}px)`;
-    }
-  }
   bind(key: string, pin: HTMLElement | null) {
-    const old = this.pins.get(key);
-    if (old) this.resize?.unobserve(old);
-    if (pin) {
-      this.pins.set(key, pin);
-      this.resize?.observe(pin);
-    } else this.pins.delete(key);
+    this.pinOverlay.bind(key, pin, this.resize);
   }
   preview(canvas: HTMLCanvasElement | null) {
     this.peek = canvas;
@@ -873,6 +1200,7 @@ export class AgentTowerStageController {
     if (key === this.hover) return;
     this.hover = key;
     this.power.invalidate();
+    if (!this.state?.reduce) this.power.wake();
   }
   interact() {
     this.power.interact();
@@ -886,11 +1214,31 @@ export class AgentTowerStageController {
     this.power.interact(5100);
     this.world?.effects.start(kind, target);
   }
+  getTelemetry(): {
+    drawCalls: number;
+    triangles: number;
+    rebuilds: number;
+    floorDeskFigurines: number;
+    characterMode: CharacterMode;
+    figureCache: FigureCacheStats | null;
+  } {
+    const info = this.renderer?.info?.render;
+    return {
+      drawCalls: info?.calls ?? 0,
+      triangles: info?.triangles ?? 0,
+      rebuilds: this.rebuilds,
+      floorDeskFigurines: this.world?.floorFigurines.activeCount ?? 0,
+      characterMode: this.state?.characterMode ?? "bots",
+      figureCache: this.figureCache?.stats() ?? null,
+    };
+  }
   private clearWorld() {
-    this.backdrop.dispose();
+    this.backdrop.release();
+    this.pinOverlay.resetOverflow();
     const w = this.world;
     if (!w) return;
     w.crew.dispose();
+    w.floorFigurines.dispose();
     w.display.dispose();
     w.tower.cabinet.dispose();
     w.effects.dispose();
@@ -899,22 +1247,34 @@ export class AgentTowerStageController {
     this.world = undefined;
     this.clearLinks();
     this.connected = undefined;
+    this.hover = null;
+    this.events.loading?.({ loaded: 0, total: 0 });
   }
   dispose() {
     if (this.closed) return;
     this.closed = true;
     window.clearTimeout(this.recovery);
+    if (this.hoverFrame !== null) {
+      cancelAnimationFrame(this.hoverFrame);
+      this.hoverFrame = null;
+    }
+    this.cancelDrag();
     this.power.show(false);
     this.abort.abort();
     this.observer?.disconnect();
     this.resize?.disconnect();
     this.clearWorld();
+    this.backdrop.dispose();
     this.models.dispose();
+    if (this.figureCache) {
+      this.figureCache = undefined;
+      releaseSharedFigureCache();
+    }
     disposeTree(this.scene);
     this.reflections?.dispose();
     this.renderer?.domElement.remove();
     this.renderer?.dispose();
     this.renderer?.forceContextLoss();
-    this.pins.clear();
+    this.pinOverlay.clear();
   }
 }

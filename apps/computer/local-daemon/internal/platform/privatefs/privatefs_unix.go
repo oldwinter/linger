@@ -19,43 +19,7 @@ import (
 	"time"
 )
 
-// unlinkedOpenRetryDelays bounds retries when an O_NOFOLLOW open observes
-// stat.Nlink == 0 on a live path during an in-flight atomic rename (on Linux
-// ext4, drop_nlink runs before d_move updates the dentry cache). The first
-// retry yields immediately so genuine deletions observe ENOENT without delay;
-// subsequent progressive delays span typical filesystem rename latency.
-var unlinkedOpenRetryDelays = []time.Duration{
-	0,
-	100 * time.Microsecond,
-	200 * time.Microsecond,
-	500 * time.Microsecond,
-	1 * time.Millisecond,
-	2 * time.Millisecond,
-	4 * time.Millisecond,
-	8 * time.Millisecond,
-	10 * time.Millisecond,
-	15 * time.Millisecond,
-	20 * time.Millisecond,
-	25 * time.Millisecond,
-}
-
-var (
-	errUnsafePathPermissions = errors.New("path permissions are unsafe")
-	errUnlinkedRegularFile   = errors.New("private file was unlinked during validation")
-	errPrivateFileReplaced   = errors.New("private file was concurrently replaced")
-)
-
-func waitUnlinkedRetry(delay time.Duration, sleep func(time.Duration)) {
-	if delay <= 0 {
-		runtime.Gosched()
-		return
-	}
-	if sleep != nil {
-		sleep(delay)
-		return
-	}
-	time.Sleep(delay)
-}
+var errUnsafePathPermissions = errors.New("path permissions are unsafe")
 
 func openNoFollowReadOnly(path string) (*os.File, error) {
 	return os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)

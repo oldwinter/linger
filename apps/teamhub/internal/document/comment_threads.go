@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strings"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
@@ -51,10 +52,11 @@ type replyAuthority struct {
 type replyAuthorityResolver func(context.Context, *store.Queries, string) (replyAuthority, error)
 type replyAuthorityPreparer func(
 	context.Context,
+	pgx.Tx,
 	*store.Queries,
 	string,
 	[]string,
-) ([]store.ListCurrentRoomDocumentCommentReferenceActorsRow, error)
+) (string, []store.ListCurrentRoomDocumentCommentReferenceActorsRow, error)
 
 type CommentResult struct {
 	Comment Comment
@@ -131,15 +133,24 @@ func (s *CommentService) Reply(ctx context.Context, input ReplyInput) (CommentRe
 	return s.reply(ctx, replyMutationInput{
 		PrincipalID: input.AccountID, ThreadID: input.ThreadID, ParentCommentID: input.ParentCommentID,
 		Segments: input.Segments, DurableHead: input.DurableHead, CurrentContext: input.CurrentContext,
-	}, func(ctx context.Context, queries *store.Queries, threadID string, referenceActorIDs []string) ([]store.ListCurrentRoomDocumentCommentReferenceActorsRow, error) {
-		scope, err := queries.GetRoomDocumentCommentReplyScope(ctx, threadID)
+	}, func(ctx context.Context, tx pgx.Tx, queries *store.Queries, threadID string, referenceActorIDs []string) (string, []store.ListCurrentRoomDocumentCommentReferenceActorsRow, error) {
+		thread, err := queries.GetRoomDocumentCommentThreadForAccount(ctx, store.GetRoomDocumentCommentThreadForAccountParams{
+			AccountID: input.AccountID, ThreadID: threadID,
+		})
 		if err != nil {
-			return nil, err
+			return "", nil, err
 		}
-		return prepareHumanAgentMentionReferences(
-			ctx, queries, scope.DocumentID, input.CurrentContext,
+		if err := requireActiveHumanEnterpriseMembership(ctx, tx, thread.CreatorTenantID, input.AccountID, ""); err != nil {
+			return "", nil, err
+		}
+		referenceActors, err := prepareHumanAgentMentionReferences(
+			ctx, queries, thread.DocumentID, input.CurrentContext,
 			mentionPrincipal{Kind: "human", ID: input.AccountID}, referenceActorIDs,
 		)
+		if err != nil {
+			return "", nil, err
+		}
+		return thread.DocumentID, referenceActors, nil
 	}, func(ctx context.Context, queries *store.Queries, threadID string) (replyAuthority, error) {
 		record, err := queries.GetRoomDocumentCommentReplyAuthority(ctx, store.GetRoomDocumentCommentReplyAuthorityParams{
 			AccountID: input.AccountID, ThreadID: threadID,
@@ -189,21 +200,69 @@ func (s *CommentService) reply(
 		if err != nil {
 			return CommentResult{}, err
 		}
+		authority, authErr := resolve(ctx, queries, input.ThreadID)
+		if authErr != nil {
+			return CommentResult{}, authErr
+		}
+		switch authority.ActorKind {
+		case "human":
+			if entErr := requireActiveHumanEnterpriseMembership(ctx, tx, authority.TenantID, input.PrincipalID, authority.ActorID); entErr != nil {
+				return CommentResult{}, entErr
+			}
+		case "agent":
+			if entErr := requireActiveAgentEnterpriseMembership(ctx, tx, authority.TenantID, strings.TrimPrefix(input.PrincipalID, "agent:")); entErr != nil {
+				return CommentResult{}, entErr
+			}
+		}
 		if err := tx.Commit(ctx); err != nil {
 			return CommentResult{}, err
 		}
 		return replay, nil
 	}
+	var preflightDocumentID string
 	var referenceActors []store.ListCurrentRoomDocumentCommentReferenceActorsRow
-	if prepare != nil {
-		referenceActors, err = prepare(ctx, queries, input.ThreadID, referenceActorIDs)
+	if prepare != nil && len(referenceActorIDs) > 0 {
+		preflightDocumentID, referenceActors, err = prepare(ctx, tx, queries, input.ThreadID, referenceActorIDs)
 		if err != nil {
 			return CommentResult{}, err
 		}
 	}
+	lockedAuthority, err := resolve(ctx, queries, input.ThreadID)
+	if err != nil {
+		return CommentResult{}, err
+	}
+	candidateRoomID := ""
+	if input.CurrentContext != nil {
+		candidateRoomID = input.CurrentContext.ContextID
+	}
+	if err := lockCommentScopeRows(ctx, tx, queries, lockedAuthority.TenantID, candidateRoomID, lockedAuthority.DocumentID, true); err != nil {
+		return CommentResult{}, err
+	}
+	// Re-read reply authority and active Enterprise membership in independent
+	// READ COMMITTED statements once Thread, Room, and Document row locks are
+	// held so changes committed while waiting on any row lock are observed.
 	authority, err := resolve(ctx, queries, input.ThreadID)
 	if err != nil {
 		return CommentResult{}, err
+	}
+	if !sameReplyAuthority(lockedAuthority, authority) ||
+		(preflightDocumentID != "" && authority.DocumentID != preflightDocumentID) {
+		return CommentResult{}, pgx.ErrNoRows
+	}
+	switch authority.ActorKind {
+	case "human":
+		if err := requireActiveHumanEnterpriseMembership(ctx, tx, authority.TenantID, input.PrincipalID, authority.ActorID); err != nil {
+			return CommentResult{}, err
+		}
+	case "agent":
+		if p, ok := agentcredential.PrincipalFromContext(ctx); ok {
+			if input.PrincipalID != "agent:"+p.AgentID || agentcredential.RevalidateInTx(ctx, tx, p) != nil {
+				return CommentResult{}, ErrCommentForbidden
+			}
+		}
+		if err := requireActiveAgentEnterpriseMembership(ctx, tx, authority.TenantID, strings.TrimPrefix(input.PrincipalID, "agent:")); err != nil {
+			return CommentResult{}, err
+		}
 	}
 	roomID, err := resolveMentionRoomID(ctx, tx, authority.TenantID, authority.DocumentID, authority.ActorID, input.CurrentContext)
 	if err != nil {
@@ -254,10 +313,32 @@ func (s *CommentService) reply(
 	}); err != nil {
 		return CommentResult{}, err
 	}
+	commitCheck := commentCommitAuthority{
+		TenantID: authority.TenantID, DocumentID: authority.DocumentID, ThreadID: authority.ThreadID,
+		ActorID: authority.ActorID, ActorKind: authority.ActorKind, CurrentContext: input.CurrentContext,
+	}
+	if authority.ActorKind == "human" {
+		commitCheck.AccountID = input.PrincipalID
+	} else {
+		commitCheck.AgentManagementID = strings.TrimPrefix(input.PrincipalID, "agent:")
+	}
+	if err := confirmCommentCommitAuthority(ctx, tx, queries, commitCheck); err != nil {
+		return CommentResult{}, err
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return CommentResult{}, err
 	}
 	return result, nil
+}
+
+func sameReplyAuthority(locked, confirmed replyAuthority) bool {
+	return confirmed.ThreadID == locked.ThreadID &&
+		confirmed.DocumentID == locked.DocumentID &&
+		confirmed.TenantID == locked.TenantID &&
+		confirmed.RoomID == locked.RoomID &&
+		confirmed.CurrentAnchorID == locked.CurrentAnchorID &&
+		confirmed.ActorID == locked.ActorID &&
+		confirmed.ActorKind == locked.ActorKind
 }
 
 func projectThreads(ctx context.Context, queries *store.Queries, records []threadProjection) ([]Thread, error) {

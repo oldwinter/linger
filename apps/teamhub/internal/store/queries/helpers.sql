@@ -2,19 +2,46 @@
 -- conversation-to-helper intake queries.
 
 -- name: ListAgentActiveRunBlockers :many
-SELECT run.run_id,
-       run.context_key,
-       coalesce(context.room_id, '')::text AS room_id,
-       coalesce(context.task_id, '')::text AS task_id,
-       run.status,
-       run.created_at
-FROM agent_local_runs run
-JOIN agent_execution_contexts context
-  ON context.context_key = run.context_key
-WHERE context.tenant_id = sqlc.arg(tenant_id)::text
-  AND context.agent_actor_id = sqlc.arg(agent_actor_id)::text
-  AND run.status IN ('queued', 'running')
-ORDER BY run.created_at DESC, run.run_id DESC;
+-- Split running and queued lookups so each branch uses its partial active-run
+-- index instead of scanning historical terminal runs for every Context.
+WITH agent_contexts AS MATERIALIZED (
+    SELECT context_key,
+           coalesce(room_id, '')::text AS room_id,
+           coalesce(task_id, '')::text AS task_id
+    FROM agent_execution_contexts
+    WHERE tenant_id = sqlc.arg(tenant_id)::text
+      AND agent_actor_id = sqlc.arg(agent_actor_id)::text
+)
+SELECT run_id,
+       context_key,
+       room_id,
+       task_id,
+       status,
+       created_at
+FROM (
+    SELECT run.run_id,
+           run.context_key,
+           context.room_id,
+           context.task_id,
+           run.status,
+           run.created_at
+    FROM agent_contexts context
+    JOIN agent_local_runs run
+      ON run.context_key = context.context_key
+     AND run.status = 'running'
+    UNION ALL
+    SELECT run.run_id,
+           run.context_key,
+           context.room_id,
+           context.task_id,
+           run.status,
+           run.created_at
+    FROM agent_contexts context
+    JOIN agent_local_runs run
+      ON run.context_key = context.context_key
+     AND run.status = 'queued'
+) active_runs
+ORDER BY created_at DESC, run_id DESC;
 
 -- name: ListAgentSteeringInputBlockers :many
 SELECT input.input_id,
@@ -407,7 +434,7 @@ LEFT JOIN rooms direct_room
  AND direct_room.deletion_started_at IS NULL
  AND direct_room.deleted_at IS NULL
 WHERE registration.tenant_id = sqlc.arg(tenant_id)::text
-  AND registration.created_by_actor_id = sqlc.arg(sponsor_actor_id)::text
+  AND COALESCE(registration.user_artifact_owner_actor_id, registration.represented_human_actor_id, registration.created_by_actor_id) = sqlc.arg(sponsor_actor_id)::text
   AND registration.status = 'active'
   AND registration.agent_type = 'general'
   AND registration.actor_id <> sqlc.arg(exclude_actor_id)::text
@@ -443,6 +470,24 @@ WHERE tenant_id = sqlc.arg(tenant_id)::text
 ORDER BY (source_kind = 'note' AND provenance_label = 'background-context-card.md') DESC,
          created_at DESC, id DESC
 LIMIT sqlc.arg(row_limit)::int;
+
+-- name: ListAgentKnowledgeSourceTitlesByAgents :many
+SELECT ranked.agent_actor_id, ranked.title
+FROM (
+    SELECT agent_actor_id,
+           title,
+           ROW_NUMBER() OVER (
+               PARTITION BY agent_actor_id
+               ORDER BY (source_kind = 'note' AND provenance_label = 'background-context-card.md') DESC,
+                        created_at DESC,
+                        id DESC
+           ) AS rn
+    FROM agent_knowledge_sources
+    WHERE tenant_id = sqlc.arg(tenant_id)::text
+      AND agent_actor_id = ANY(sqlc.arg(agent_actor_ids)::text[])
+) ranked
+WHERE ranked.rn <= sqlc.arg(per_agent_limit)::int
+ORDER BY ranked.agent_actor_id, ranked.rn;
 
 -- name: GetAgentKnowledgeSource :one
 SELECT id,
@@ -647,7 +692,7 @@ LEFT JOIN rooms direct_room
  AND direct_room.deletion_started_at IS NULL
  AND direct_room.deleted_at IS NULL
 WHERE registration.tenant_id = sqlc.arg(tenant_id)::text
-  AND registration.created_by_actor_id = sqlc.arg(sponsor_actor_id)::text
+  AND COALESCE(registration.user_artifact_owner_actor_id, registration.represented_human_actor_id, registration.created_by_actor_id) = sqlc.arg(sponsor_actor_id)::text
   AND registration.status = 'active'
   AND registration.agent_type = 'general'
 ORDER BY registration.updated_at DESC, registration.actor_id ASC
@@ -692,6 +737,12 @@ WHERE message.tenant_id = sqlc.arg(tenant_id)::text
   AND message.room_seq IS NOT NULL
   AND (room.side_chat_kind <> 'btw' OR room.owner_human_actor_id = caller.id)
   AND (participation.left_at IS NULL OR message.room_seq <= participation.left_room_seq)
+  AND NOT EXISTS (
+    SELECT 1 FROM agent_runtime_inputs withdrawn
+    WHERE withdrawn.source_kind='inbox' AND withdrawn.source_message_id=message.id
+      AND withdrawn.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb
+      AND NOT EXISTS (SELECT 1 FROM agent_runtime_inputs remaining WHERE remaining.source_kind='inbox' AND remaining.source_message_id=withdrawn.source_message_id AND (remaining.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb) IS NOT TRUE)
+  )
 ORDER BY message.room_seq ASC, message.id ASC;
 
 -- name: GetSponsorAnotherMePlacement :one
@@ -702,7 +753,7 @@ SELECT computer_id,
        runtime_reasoning_effort
 FROM agent_registrations
 WHERE tenant_id = sqlc.arg(tenant_id)::text
-  AND created_by_actor_id = sqlc.arg(sponsor_actor_id)::text
+  AND COALESCE(user_artifact_owner_actor_id, represented_human_actor_id, created_by_actor_id) = sqlc.arg(sponsor_actor_id)::text
   AND agent_type = 'anotherme'
   AND status = 'active'
 LIMIT 1;

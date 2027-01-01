@@ -3,7 +3,7 @@ import {
   ShieldCheckIcon,
   SparklesIcon,
 } from "@hugeicons/core-free-icons";
-import { useId, useState } from "react";
+import { useId, useMemo, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { FormFeedback } from "@/components/ui/form-feedback";
@@ -13,10 +13,13 @@ import { StatusPill } from "@/components/ui/status-pill";
 import type { Message } from "@/i18n/messages";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
+import { hasUnsafeErrorDetail } from "@/lib/safe-error-detail";
 
 import {
   ENTITY_CATEGORIES,
   normalizeClassifierEngine,
+  normalizePrivacyClassifierCompareResponse,
+  normalizePrivacyClassifierStatus,
   type EntityCategory,
   type PrivacyClassifierCompareResponse,
   type PrivacyClassifierCompareTrack,
@@ -92,16 +95,32 @@ export function AirlockDryRunTester({
   const inputId = useId();
   const [sampleText, setSampleText] = useState("");
 
+  const safeCompareResult = useMemo(
+    () => normalizePrivacyClassifierCompareResponse(compareResult),
+    [compareResult],
+  );
+  const safeClassifierStatus = useMemo(
+    () => normalizePrivacyClassifierStatus(classifierStatus),
+    [classifierStatus],
+  );
+  const safeCompareError = useMemo(() => {
+    if (typeof compareError !== "string") return null;
+    const trimmed = compareError.trim();
+    if (!trimmed) return null;
+    return hasUnsafeErrorDetail(trimmed) ? t(m.loadErrorTitle) : trimmed;
+  }, [compareError, t]);
+
   const activeEngine = normalizeClassifierEngine(policy);
-  const effectiveStatus = compareResult?.classifier_status ?? classifierStatus;
+  const effectiveStatus =
+    safeCompareResult?.classifier_status ?? safeClassifierStatus;
   const preferHotLlm = activeEngine === "hot_llm";
-  const activeTrack = compareResult
-    ? selectActiveTrack(compareResult, preferHotLlm)
+  const activeTrack = safeCompareResult
+    ? selectActiveTrack(safeCompareResult, preferHotLlm)
     : null;
-  const hotLlmTrack = compareResult?.tracks?.hot_llm;
+  const hotLlmTrack = safeCompareResult?.tracks?.hot_llm;
   const extraSemanticCount =
-    compareResult && preferHotLlm
-      ? Math.max(0, compareResult.diff?.only_hot_llm_count ?? 0)
+    safeCompareResult && preferHotLlm
+      ? Math.max(0, safeCompareResult.diff?.only_hot_llm_count ?? 0)
       : 0;
 
   function handleRun() {
@@ -193,8 +212,8 @@ export function AirlockDryRunTester({
             </Button>
           </div>
 
-          {compareError ? (
-            <FormFeedback tone="danger">{compareError}</FormFeedback>
+          {safeCompareError ? (
+            <FormFeedback tone="danger">{safeCompareError}</FormFeedback>
           ) : null}
 
           {activeTrack ? (
@@ -269,7 +288,9 @@ export function AirlockDryRunTester({
                   className="max-h-48 overflow-auto whitespace-pre-wrap break-words rounded-lg border border-border/80 bg-background p-2.5 font-mono text-xs leading-relaxed text-app-ink"
                   data-airlock-dry-run-masked="true"
                 >
-                  {activeTrack.masked_text}
+                  {typeof activeTrack.masked_text === "string"
+                    ? activeTrack.masked_text
+                    : ""}
                 </pre>
               </div>
             </div>

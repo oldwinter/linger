@@ -34,25 +34,27 @@ type RunTokenCounts struct {
 // RunUsage holds cumulative and optional last-turn token counts for one model in a Runner Operation.
 type RunUsage struct {
 	RunTokenCounts
-	Model                string          `json:"model"`
-	Provider             string          `json:"provider"`
-	Last                 *RunTokenCounts `json:"last,omitempty"`
-	CompactionCount      *int64          `json:"compaction_count,omitempty"`
-	CompactionPreTokens  *int64          `json:"compaction_pre_tokens,omitempty"`
-	CompactionPostTokens *int64          `json:"compaction_post_tokens,omitempty"`
-	RecordedAtMs         int64           `json:"recorded_at_ms,omitempty"`
+	Model                   string          `json:"model"`
+	Provider                string          `json:"provider"`
+	Last                    *RunTokenCounts `json:"last,omitempty"`
+	CompactionCount         *int64          `json:"compaction_count,omitempty"`
+	CompactionPreTokens     *int64          `json:"compaction_pre_tokens,omitempty"`
+	CompactionPostTokens    *int64          `json:"compaction_post_tokens,omitempty"`
+	CompactionFallbackModel string          `json:"compaction_fallback_model,omitempty"`
+	RecordedAtMs            int64           `json:"recorded_at_ms,omitempty"`
 }
 
 // wireRunUsage decodes external wire RunUsage payloads strictly so internal
 // server-stamped fields (such as recorded_at_ms) are never accepted from callers.
 type wireRunUsage struct {
 	RunTokenCounts
-	Model                string          `json:"model"`
-	Provider             string          `json:"provider"`
-	Last                 *RunTokenCounts `json:"last,omitempty"`
-	CompactionCount      *int64          `json:"compaction_count,omitempty"`
-	CompactionPreTokens  *int64          `json:"compaction_pre_tokens,omitempty"`
-	CompactionPostTokens *int64          `json:"compaction_post_tokens,omitempty"`
+	Model                   string          `json:"model"`
+	Provider                string          `json:"provider"`
+	Last                    *RunTokenCounts `json:"last,omitempty"`
+	CompactionCount         *int64          `json:"compaction_count,omitempty"`
+	CompactionPreTokens     *int64          `json:"compaction_pre_tokens,omitempty"`
+	CompactionPostTokens    *int64          `json:"compaction_post_tokens,omitempty"`
+	CompactionFallbackModel string          `json:"compaction_fallback_model,omitempty"`
 }
 
 // EstimatedContextBreakdown captures a pre-send byte/token estimate across
@@ -417,6 +419,8 @@ func validRunUsageProvider(runtimeType, provider string) bool {
 		return provider == "anthropic"
 	case "antigravity":
 		return provider == "antigravity" || provider == "unknown"
+	case "acp":
+		return provider == "acp" || provider == "unknown"
 	case "pi":
 		return provider == "pi" || provider == "unknown"
 	case "gemini", "cursor", "opencode", "hermes", "dsh":
@@ -451,13 +455,14 @@ func filterLocalRunUsage(raw json.RawMessage, runtimeType string) ([]RunUsage, [
 			continue
 		}
 		decoded = append(decoded, RunUsage{
-			RunTokenCounts:       wire.RunTokenCounts,
-			Model:                wire.Model,
-			Provider:             wire.Provider,
-			Last:                 wire.Last,
-			CompactionCount:      wire.CompactionCount,
-			CompactionPreTokens:  wire.CompactionPreTokens,
-			CompactionPostTokens: wire.CompactionPostTokens,
+			RunTokenCounts:          wire.RunTokenCounts,
+			Model:                   wire.Model,
+			Provider:                wire.Provider,
+			Last:                    wire.Last,
+			CompactionCount:         wire.CompactionCount,
+			CompactionPreTokens:     wire.CompactionPreTokens,
+			CompactionPostTokens:    wire.CompactionPostTokens,
+			CompactionFallbackModel: strings.TrimSpace(wire.CompactionFallbackModel),
 		})
 	}
 	sort.Slice(decoded, func(i, j int) bool { return decoded[i].Model < decoded[j].Model })
@@ -472,7 +477,8 @@ func filterLocalRunUsage(raw json.RawMessage, runtimeType string) ([]RunUsage, [
 			(usage.Last != nil && !validTokenCounts(*usage.Last)) ||
 			(usage.CompactionCount != nil && (*usage.CompactionCount < 0 || *usage.CompactionCount > 9007199254740991)) ||
 			(usage.CompactionPreTokens != nil && (*usage.CompactionPreTokens < 0 || *usage.CompactionPreTokens > 9007199254740991)) ||
-			(usage.CompactionPostTokens != nil && (*usage.CompactionPostTokens < 0 || *usage.CompactionPostTokens > 9007199254740991)) {
+			(usage.CompactionPostTokens != nil && (*usage.CompactionPostTokens < 0 || *usage.CompactionPostTokens > 9007199254740991)) ||
+			(usage.CompactionFallbackModel != "" && !runUsageModelPattern.MatchString(usage.CompactionFallbackModel)) {
 			rejected = append(rejected, runUsageRejection{reason: runUsageRejectedInvalidEntry, model: usage.Model})
 			continue
 		}
@@ -706,13 +712,19 @@ func (s *Service) RecordUsageTotals(ctx context.Context, input RecordUsageTotals
 	return err
 }
 
-func extractCompactionNoticeStats(usages []RunUsage, allowLastFallback bool) (compactions int64, model string, preTokens, postTokens *int64) {
+func extractCompactionNoticeStats(usages []RunUsage, allowLastFallback bool) (compactions int64, model, fallbackModel string, preTokens, postTokens *int64) {
 	var fallbackLast *int64
 	for _, entry := range usages {
 		if entry.CompactionCount != nil && *entry.CompactionCount > 0 {
 			compactions += *entry.CompactionCount
 			if model == "" {
 				model = strings.TrimSpace(entry.Model)
+			}
+			if fallbackModel == "" {
+				candidate := strings.TrimSpace(entry.CompactionFallbackModel)
+				if candidate != "" && candidate != model {
+					fallbackModel = candidate
+				}
 			}
 		}
 		if preTokens == nil && entry.CompactionPreTokens != nil && *entry.CompactionPreTokens > 0 {
@@ -736,7 +748,7 @@ func extractCompactionNoticeStats(usages []RunUsage, allowLastFallback bool) (co
 	if compactions > 0 && postTokens == nil && fallbackLast != nil {
 		postTokens = fallbackLast
 	}
-	return compactions, model, preTokens, postTokens
+	return compactions, model, fallbackModel, preTokens, postTokens
 }
 
 func deterministicCompactionNoticeID(key string) string {
@@ -747,9 +759,8 @@ func deterministicCompactionNoticeID(key string) string {
 func postContextCompactedNoticeTx(
 	ctx context.Context,
 	queries *store.Queries,
-	messageID, expectedTenantID, roomID, agentActorID, runtimeType, model string,
-	tokensBefore, tokensAfter *int64,
-	trigger string,
+	messageID, expectedTenantID, roomID, agentActorID, runtimeType, model, fallbackModel string,
+	tokensBefore, tokensAfter *int64, trigger string,
 ) error {
 	room, err := queries.GetRoomByID(ctx, roomID)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -771,13 +782,13 @@ func postContextCompactedNoticeTx(
 	if err != nil {
 		return err
 	}
-	notice := messagecreation.ContextCompacted(agentActor, runtimeType, model, tokensBefore, tokensAfter, trigger)
+	notice := messagecreation.ContextCompactedWithFallbackModel(agentActor, runtimeType, model, fallbackModel, tokensBefore, tokensAfter, trigger)
 	_, err = messagecreation.CreateNoticeWithID(ctx, queries, messageID, room.TenantID, roomID, agentActor, notice)
 	return err
 }
 
 func maybePostInRunCompactionNoticeTx(ctx context.Context, queries *store.Queries, input RecordRunOperationInput, usages []RunUsage) error {
-	compactions, model, preTokens, postTokens := extractCompactionNoticeStats(usages, true)
+	compactions, model, fallbackModel, preTokens, postTokens := extractCompactionNoticeStats(usages, true)
 	if compactions <= 0 {
 		return nil
 	}
@@ -803,6 +814,7 @@ func maybePostInRunCompactionNoticeTx(ctx context.Context, queries *store.Querie
 		strings.TrimSpace(scope.AgentActorID),
 		input.RuntimeType,
 		model,
+		fallbackModel,
 		preTokens,
 		postTokens,
 		"auto",
@@ -816,7 +828,7 @@ func maybePostStandaloneCompactionNoticeTx(ctx context.Context, queries *store.Q
 		strings.TrimSpace(input.RoomID) == "" {
 		return nil
 	}
-	compactions, model, preTokens, postTokens := extractCompactionNoticeStats(usages, false)
+	compactions, model, fallbackModel, preTokens, postTokens := extractCompactionNoticeStats(usages, false)
 	if compactions <= 0 {
 		return nil
 	}
@@ -833,6 +845,7 @@ func maybePostStandaloneCompactionNoticeTx(ctx context.Context, queries *store.Q
 		strings.TrimSpace(input.AgentActorID),
 		input.RuntimeType,
 		model,
+		fallbackModel,
 		preTokens,
 		postTokens,
 		input.noticeTrigger(),

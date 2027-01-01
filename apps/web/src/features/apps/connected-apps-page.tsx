@@ -1,6 +1,7 @@
 import "@/app/library-surface.css";
 import {
   Cancel01Icon,
+  LayoutTwoColumnIcon,
   Search01Icon,
   WebhookIcon,
 } from "@hugeicons/core-free-icons";
@@ -16,14 +17,20 @@ import {
   useRef,
   useState,
 } from "react";
-import { useParams, useSearchParams } from "react-router";
+import { Link, useParams, useSearchParams } from "react-router";
 
 import { ActionMenu } from "@/components/ui/action-menu";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { Spinner } from "@/components/ui/spinner";
+import { PluginLogo } from "@/features/local-computer/local-plugin-brand";
+import { localComputersQueryOptions } from "@/features/local-computer/local-computer-queries";
+import { teamHubIdentityQueryOptions } from "@/features/rooms/room-queries";
 import { cn } from "@/lib/cn";
 import { ApiKeysSettings } from "@/features/settings/api-keys-settings";
+import { useWorkspaceMode } from "@/features/onboarding-lx/context";
+import { interfaceLayoutMessages as lm } from "@/features/rooms/interface-mode/interface-layout.messages";
+import { resolveLayoutPolicyFromContext } from "@/features/rooms/interface-mode/layout-policy";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type {
@@ -39,6 +46,7 @@ import {
 import { webSearchBackendDescription } from "@/features/web-search/web-search-backend-text";
 import { commonMessages } from "@/i18n/common.messages";
 import type { Translate } from "@/i18n/language";
+import { settingsDeclutterMessages as dm } from "@/i18n/settings-declutter-lingerx.messages";
 import { useT } from "@/i18n/use-translation";
 
 import { AppLogo } from "./app-logo";
@@ -65,6 +73,7 @@ import {
   externalConnectionsQueryOptions,
 } from "./connected-apps-queries";
 import { ConnectAppStatus, useConnectAppFlow } from "./connect-app-flow";
+import { pluginConnectorRows } from "./plugin-connectors";
 import { connectorMessages as m } from "./connectors.messages";
 import {
   googleDirectOAuthQueryOptions,
@@ -82,6 +91,14 @@ const LazyWebhooksManagementSection = lazy(() =>
   import("@/features/webhooks/webhooks-management-section").then((module) => ({
     default: module.WebhooksManagementSection,
   })),
+);
+
+// Lazy-loaded so Local Search and deployment-wide Public Webpage Reading
+// settings mount only when the Web search tab is active.
+const LazyWebSearchPreferencesSections = lazy(() =>
+  import("@/features/web-search/web-search-preferences-sections").then(
+    (module) => ({ default: module.WebSearchPreferencesSections }),
+  ),
 );
 
 function matchesWebhooksShortcutQuery(
@@ -140,6 +157,9 @@ export function ConnectedAppsPage() {
   const { client } = useTeamHubRuntime();
   const { tenantId } = useParams();
   const t = useT();
+  const mode = useWorkspaceMode();
+  const isEverydayMode =
+    resolveLayoutPolicyFromContext(mode).layoutKind === "everyday";
   const [searchParams, setSearchParams] = useSearchParams();
   const requestedApp = searchParams.get("app");
   const pendingAppOpenRef = useRef<TeamHubExternalAppKey | null>(null);
@@ -158,10 +178,22 @@ export function ConnectedAppsPage() {
     retry: false,
     staleTime: 60_000,
   });
+  const identity = useQuery({
+    ...teamHubIdentityQueryOptions(client),
+    enabled: !tenantId,
+  });
   const tenantItems = Array.isArray(tenantsQuery.data?.items)
     ? tenantsQuery.data.items
     : [];
   const directGoogleTenantId = tenantId ?? tenantItems[0]?.id ?? "";
+  const activeTenantId =
+    tenantId ??
+    identity.data?.actors[0]?.tenant_id ??
+    (directGoogleTenantId || undefined);
+  const localComputers = useQuery({
+    ...localComputersQueryOptions(client, activeTenantId ?? ""),
+    enabled: Boolean(activeTenantId),
+  });
   const directGoogleQuery = useQuery(
     googleDirectOAuthQueryOptions(client, directGoogleTenantId),
   );
@@ -191,12 +223,15 @@ export function ConnectedAppsPage() {
     );
   });
   // One filter row: "all" shows every section, a group id shows that group's
-  // apps, Web search shows the search backends, and Webhooks opens inbound webhooks.
+  // apps, Web search shows the search backends, and Webhooks opens inbound
+  // webhooks (Engineering Mode only).
   const filters = [
     { id: "all", label: t(m.filterAll) },
     ...groups.map(({ group }) => ({ id: group.id, label: t(group.title) })),
     { id: WEB_SEARCH_FILTER.id, label: t(WEB_SEARCH_FILTER.label) },
-    { id: WEBHOOKS_FILTER.id, label: t(WEBHOOKS_FILTER.label) },
+    ...(!isEverydayMode
+      ? [{ id: WEBHOOKS_FILTER.id, label: t(WEBHOOKS_FILTER.label) }]
+      : []),
   ];
   const activeGroupEntry = requestedTab
     ? groups.find((entry) => entry.group.id === requestedTab)
@@ -204,7 +239,7 @@ export function ConnectedAppsPage() {
   const effectiveFilter =
     requestedTab === WEB_SEARCH_FILTER.id
       ? WEB_SEARCH_FILTER.id
-      : requestedTab === WEBHOOKS_FILTER.id
+      : !isEverydayMode && requestedTab === WEBHOOKS_FILTER.id
         ? WEBHOOKS_FILTER.id
         : activeGroupEntry
           ? activeGroupEntry.group.id
@@ -256,6 +291,22 @@ export function ConnectedAppsPage() {
           searchBackends.length > 0 ||
           webSearch.isPending ||
           Boolean(webSearch.error))));
+  const visiblePluginConnectors = (localComputers.data?.items ?? [])
+    .flatMap((computer) => pluginConnectorRows(computer, t))
+    .filter((row) => !connectedOnly || row.connected)
+    .filter(
+      (row) =>
+        !hasSearch ||
+        row.connector.name.toLowerCase().includes(normalizedQuery) ||
+        row.plugin.name.toLowerCase().includes(normalizedQuery) ||
+        row.computer.display_name.toLowerCase().includes(normalizedQuery),
+    );
+  const showPluginConnectors =
+    !webhooksFilter &&
+    !searchFilter &&
+    effectiveFilter === "all" &&
+    Boolean(activeTenantId) &&
+    visiblePluginConnectors.length > 0;
   const directGoogleConnected = isDirectGoogleOAuthConnected(
     directGoogleQuery.data,
   );
@@ -270,14 +321,25 @@ export function ConnectedAppsPage() {
     directGoogleMatchesTab &&
     (!hasSearch || matchesGoogleDirectQuery(normalizedQuery, t));
   const showWebhooksShortcut =
+    !isEverydayMode &&
     !webhooksFilter &&
     effectiveFilter === "all" &&
     hasSearch &&
     matchesWebhooksShortcutQuery(normalizedQuery, t);
   const composioKeySource = apps.data?.provider_key?.source;
   const composioConfigured =
-    composioKeySource !== undefined && composioKeySource !== "none";
+    apps.data?.provider_configured === true ||
+    (composioKeySource !== undefined && composioKeySource !== "none");
+  const canSaveComposioKey = apps.data?.provider_key?.can_save === true;
+  const showEverydayUnconfiguredNotice =
+    isEverydayMode &&
+    !webhooksFilter &&
+    !searchFilter &&
+    !connectedOnly &&
+    Boolean(apps.data) &&
+    !composioConfigured;
   const showConnectorProvider =
+    !isEverydayMode &&
     effectiveFilter === "all" &&
     (!connectedOnly || composioConfigured) &&
     (!hasSearch || matchesConnectorProviderQuery(normalizedQuery, t));
@@ -293,6 +355,7 @@ export function ConnectedAppsPage() {
     (!filteredApps ||
       filteredApps.length > 0 ||
       (!showSearch &&
+        !showPluginConnectors &&
         !showWebhooksShortcut &&
         !showDirectGoogle &&
         !showConnectorProvider));
@@ -424,16 +487,19 @@ export function ConnectedAppsPage() {
   }
 
   return (
-    <main className="workspace-scrollbar min-h-0 flex-1 overflow-y-auto bg-background [scrollbar-gutter:stable]">
+    <main
+      className="workspace-scrollbar min-h-0 flex-1 overflow-y-auto bg-background [scrollbar-gutter:stable]"
+      data-apps-mode={isEverydayMode ? "everyday" : "engineering"}
+    >
       <div className="workspace-file-browser">
         <DesktopBarTitle>
           <h1 className="mb-5 text-2xl font-medium tracking-tight text-foreground">
             {t(m.title)}
           </h1>
         </DesktopBarTitle>
-        {apps.isPending || connections.isPending ? (
+        {!searchFilter && (apps.isPending || connections.isPending) ? (
           <PageMessage busy>{t(m.loadingConnectors)}</PageMessage>
-        ) : apps.error || connections.error ? (
+        ) : !searchFilter && (apps.error || connections.error) ? (
           <div className="py-10 text-center" role="alert">
             <p className="text-sm text-app-danger">
               {apps.error?.message ??
@@ -532,6 +598,44 @@ export function ConnectedAppsPage() {
                 })}
               </div>
             </div>
+            {showEverydayUnconfiguredNotice ? (
+              <div
+                className="mb-5 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border/80 bg-app-surface-soft px-4 py-3 text-xs text-foreground"
+                data-testid="everyday-apps-setup-banner"
+                role="status"
+              >
+                <div className="flex min-w-0 flex-1 items-start gap-2.5 text-app-muted">
+                  <Icon
+                    className="mt-0.5 shrink-0"
+                    icon={LayoutTwoColumnIcon}
+                    size={14}
+                  />
+                  <div className="min-w-0">
+                    <p className="font-medium text-foreground">
+                      {t(dm.everydayConnectorsSetupTitle)}
+                    </p>
+                    <p className="mt-0.5 text-muted-foreground">
+                      {t(
+                        canSaveComposioKey
+                          ? dm.everydayConnectorsSetupDescriptionAdmin
+                          : dm.everydayConnectorsSetupDescriptionReadOnly,
+                      )}
+                    </p>
+                  </div>
+                </div>
+                {canSaveComposioKey && mode ? (
+                  <Button
+                    data-testid="everyday-apps-setup-switch-engineering"
+                    onClick={() => mode.choose("expert")}
+                    size="compact"
+                    tone="secondary"
+                    type="button"
+                  >
+                    {t(lm.engineeringRouteCta)}
+                  </Button>
+                ) : null}
+              </div>
+            ) : null}
             {!showApps ? null : filteredApps ? (
               filteredApps.length ? (
                 <section
@@ -540,7 +644,7 @@ export function ConnectedAppsPage() {
                 >
                   {filteredApps.map(renderApp)}
                 </section>
-              ) : (
+              ) : !showPluginConnectors ? (
                 <div className="flex flex-col items-center py-12 text-center">
                   <p className="text-sm text-muted-foreground" role="status">
                     {emptyMessage}
@@ -556,7 +660,7 @@ export function ConnectedAppsPage() {
                     </Button>
                   ) : null}
                 </div>
-              )
+              ) : null
             ) : groups.length ? (
               <div aria-label={t(m.applicationConnections)} role="region">
                 {groups.map(({ group, apps: groupApps }) => (
@@ -585,6 +689,28 @@ export function ConnectedAppsPage() {
             ) : (
               <PageMessage>{emptyMessage}</PageMessage>
             )}
+            {showPluginConnectors && activeTenantId ? (
+              <section
+                aria-labelledby="connector-group-plugin-connectors"
+                className={showApps ? "mt-7" : undefined}
+              >
+                <h2
+                  className="mb-2.5 text-[14px] font-medium text-muted-foreground"
+                  id="connector-group-plugin-connectors"
+                >
+                  {t(m.pluginConnectorsSection)}
+                </h2>
+                <div className={APP_GRID_CLASS}>
+                  {visiblePluginConnectors.map((row) => (
+                    <PluginConnectorCard
+                      row={row}
+                      key={`${row.computer.computer_id}:${row.plugin.id}:${row.connector.id}`}
+                      tenantId={activeTenantId}
+                    />
+                  ))}
+                </div>
+              </section>
+            ) : null}
             {emptySearchTab ? (
               <div className="flex flex-col items-center py-12 text-center">
                 <p className="text-sm text-muted-foreground" role="status">
@@ -604,14 +730,29 @@ export function ConnectedAppsPage() {
             ) : showSearch ? (
               <WebSearchSection
                 backends={searchBackends}
-                className={showApps ? "mt-7" : undefined}
+                className={
+                  showApps || showPluginConnectors ? "mt-7" : undefined
+                }
                 heading={!searchFilter}
                 list={webSearch}
               />
             ) : null}
+            {searchFilter ? (
+              <Suspense fallback={null}>
+                <LazyWebSearchPreferencesSections
+                  className="mt-7"
+                  tenantId={tenantId}
+                  webSearch={webSearch}
+                />
+              </Suspense>
+            ) : null}
             {showDirectGoogle ? (
               <GoogleDirectOAuthSection
-                className={showApps || showSearch ? "mt-7" : undefined}
+                className={
+                  showApps || showPluginConnectors || showSearch
+                    ? "mt-7"
+                    : undefined
+                }
                 tenantId={directGoogleTenantId || undefined}
               />
             ) : null}
@@ -620,7 +761,10 @@ export function ConnectedAppsPage() {
                 aria-label={t(m.webhooksShortcutTitle)}
                 className={cn(
                   "flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border bg-card px-4 py-3",
-                  showApps || showSearch || showDirectGoogle
+                  showApps ||
+                    showPluginConnectors ||
+                    showSearch ||
+                    showDirectGoogle
                     ? "mt-7"
                     : undefined,
                 )}
@@ -653,6 +797,7 @@ export function ConnectedAppsPage() {
                 aria-labelledby="connector-provider-heading"
                 className={
                   showApps ||
+                  showPluginConnectors ||
                   showSearch ||
                   showDirectGoogle ||
                   showWebhooksShortcut
@@ -869,6 +1014,66 @@ function CatalogAppCard({
           onClose={() => setDisconnecting(null)}
         />
       ) : null}
+    </article>
+  );
+}
+
+function PluginConnectorCard({
+  row,
+  tenantId,
+}: {
+  row: ReturnType<typeof pluginConnectorRows>[number];
+  tenantId: string;
+}) {
+  const t = useT();
+  const {
+    computer,
+    connector,
+    plugin,
+    connected: ready,
+    statusText: statusLabel,
+  } = row;
+  const manageUrl = `/t/${tenantId}/settings/plugins?computer=${encodeURIComponent(
+    computer.computer_id,
+  )}`;
+
+  return (
+    <article className="flex flex-wrap items-center gap-x-3 gap-y-2 rounded-xl px-4 py-3 transition-colors duration-150 hover:bg-accent motion-reduce:transition-none">
+      <Link
+        aria-label={connector.name}
+        className="flex min-w-0 flex-1 items-center gap-3 rounded-md text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        to={manageUrl}
+      >
+        <span className="flex size-10 shrink-0 items-center justify-center rounded-lg border border-border/60 bg-muted/30 text-foreground">
+          <PluginLogo active={ready} iconSvg={plugin.icon_svg} size={22} />
+        </span>
+        <span className="min-w-0 flex-1">
+          <span className="block truncate text-sm font-medium text-foreground">
+            {connector.name}
+          </span>
+          <span className="mt-0.5 flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground">
+            <span
+              aria-hidden
+              className={cn(
+                "size-1.5 shrink-0 rounded-full",
+                ready
+                  ? "bg-[var(--app-status-success-text)]"
+                  : "bg-[var(--app-status-warning-text)]",
+              )}
+            />
+            <span className="truncate" title={statusLabel}>
+              {statusLabel}
+            </span>
+          </span>
+        </span>
+      </Link>
+      <Link
+        aria-label={t(m.manageApp, { app: connector.name })}
+        className="inline-flex h-7 items-center rounded-md border border-border bg-background px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        to={manageUrl}
+      >
+        {t(m.manage)}
+      </Link>
     </article>
   );
 }

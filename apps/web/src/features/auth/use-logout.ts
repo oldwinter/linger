@@ -1,5 +1,5 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useNavigate } from "react-router";
 
 import { clearToasts } from "@/components/ui/toast-store";
@@ -39,11 +39,17 @@ export interface PendingLogoutConfirmation {
   readonly confirm: () => void;
 }
 
+interface OwnedLogoutConfirmation extends PendingLogoutConfirmation {
+  readonly attemptGen: number;
+  readonly ownerId: number;
+}
+
+let nextLogoutOwnerId = 1;
 const confirmationListeners = new Set<() => void>();
-let pendingLogoutConfirmation: PendingLogoutConfirmation | null = null;
+let pendingLogoutConfirmation: OwnedLogoutConfirmation | null = null;
 
 function setPendingLogoutConfirmation(
-  next: PendingLogoutConfirmation | null,
+  next: OwnedLogoutConfirmation | null,
 ): void {
   if (pendingLogoutConfirmation === next) return;
   pendingLogoutConfirmation = next;
@@ -61,18 +67,41 @@ export function getLogoutConfirmationSnapshot(): PendingLogoutConfirmation | nul
   return pendingLogoutConfirmation;
 }
 
+interface LogoutMutationArgs {
+  readonly attemptGen: number;
+  readonly confirmed: boolean;
+}
+
 export function useLogout({ returnTo }: { returnTo?: string } = {}) {
   const { client } = useTeamHubRuntime();
   const queryClient = useQueryClient();
   const navigate = useNavigate();
   const pending = useRef(false);
-  const confirmationRef = useRef<PendingLogoutConfirmation | null>(null);
+  const mountedRef = useRef(false);
+  const ownerIdRef = useRef<number | null>(null);
+  const attemptGenRef = useRef(0);
+  const confirmationRef = useRef<OwnedLogoutConfirmation | null>(null);
+  const returnToRef = useRef<string | undefined>(returnTo);
   const [confirmingUnsavedDocuments, setConfirmingUnsavedDocuments] =
     useState(false);
 
+  function getOwnerId(): number {
+    if (ownerIdRef.current === null) {
+      ownerIdRef.current = nextLogoutOwnerId++;
+    }
+    return ownerIdRef.current;
+  }
+
+  useLayoutEffect(() => {
+    returnToRef.current = returnTo;
+    return () => {
+      returnToRef.current = undefined;
+    };
+  }, [returnTo]);
+
   const mutation = useMutation({
     retry: false,
-    mutationFn: async (confirmed: boolean) => {
+    mutationFn: async ({ attemptGen, confirmed }: LogoutMutationArgs) => {
       const identity = await queryClient.ensureQueryData(
         teamHubIdentityQueryOptions(client),
       );
@@ -85,7 +114,7 @@ export function useLogout({ returnTo }: { returnTo?: string } = {}) {
           () => "unverified",
         );
         if (warning) {
-          requestConfirmation(warning === "unverified");
+          requestConfirmation(warning === "unverified", attemptGen);
           return;
         }
       }
@@ -104,7 +133,9 @@ export function useLogout({ returnTo }: { returnTo?: string } = {}) {
         }
         clearInterruptedPage();
         resetRoutineProvisioningNotices();
-        const safeReturnTo = safeAuthenticationReturnTo(returnTo ?? null);
+        const safeReturnTo = safeAuthenticationReturnTo(
+          returnToRef.current ?? null,
+        );
         await navigate(
           safeReturnTo
             ? `/login?return_to=${encodeURIComponent(safeReturnTo)}`
@@ -140,10 +171,15 @@ export function useLogout({ returnTo }: { returnTo?: string } = {}) {
   });
 
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
+      attemptGenRef.current += 1;
+      const ownerId = ownerIdRef.current;
       if (
-        confirmationRef.current &&
-        pendingLogoutConfirmation === confirmationRef.current
+        ownerId !== null &&
+        pendingLogoutConfirmation !== null &&
+        pendingLogoutConfirmation.ownerId === ownerId
       ) {
         setPendingLogoutConfirmation(null);
       }
@@ -151,45 +187,83 @@ export function useLogout({ returnTo }: { returnTo?: string } = {}) {
     };
   }, []);
 
-  function clearConfirmation() {
+  function clearConfirmation(expectedAttemptGen?: number) {
+    const ownerId = ownerIdRef.current;
     if (
-      confirmationRef.current &&
-      pendingLogoutConfirmation === confirmationRef.current
+      ownerId !== null &&
+      pendingLogoutConfirmation !== null &&
+      pendingLogoutConfirmation.ownerId === ownerId &&
+      (expectedAttemptGen === undefined ||
+        pendingLogoutConfirmation.attemptGen === expectedAttemptGen)
     ) {
       setPendingLogoutConfirmation(null);
     }
-    confirmationRef.current = null;
-    setConfirmingUnsavedDocuments(false);
+    if (
+      expectedAttemptGen === undefined ||
+      confirmationRef.current?.attemptGen === expectedAttemptGen
+    ) {
+      confirmationRef.current = null;
+      if (mountedRef.current) {
+        setConfirmingUnsavedDocuments(false);
+      }
+    }
   }
 
-  function requestConfirmation(unverified = false) {
-    if (confirmationRef.current) return;
-    const request: PendingLogoutConfirmation = {
-      unverified,
-      cancel: clearConfirmation,
+  function requestConfirmation(unverified: boolean, attemptGen: number) {
+    if (!mountedRef.current || attemptGenRef.current !== attemptGen) return;
+    const ownerId = getOwnerId();
+    // Never overwrite another live hook instance's active confirmation.
+    if (
+      pendingLogoutConfirmation !== null &&
+      pendingLogoutConfirmation.ownerId !== ownerId
+    ) {
+      return;
+    }
+    if (
+      confirmationRef.current !== null &&
+      confirmationRef.current.attemptGen === attemptGen
+    ) {
+      return;
+    }
+    const request: OwnedLogoutConfirmation = {
+      attemptGen,
+      cancel: () => clearConfirmation(attemptGen),
       confirm: () => runLogout(true),
+      ownerId,
+      unverified,
     };
     confirmationRef.current = request;
     setConfirmingUnsavedDocuments(true);
     setPendingLogoutConfirmation(request);
   }
+
   function runLogout(confirmed = false) {
     if (pending.current) return;
     clearConfirmation();
+    const attemptGen = ++attemptGenRef.current;
     pending.current = true;
-    mutation.mutate(confirmed);
+    try {
+      mutation.mutate({ attemptGen, confirmed });
+    } catch (error) {
+      pending.current = false;
+      throw error;
+    }
   }
 
   return {
-    cancelLogout: clearConfirmation,
+    cancelLogout: () => clearConfirmation(),
     confirmLogout: () => runLogout(true),
     confirmingUnsavedDocuments,
     error: mutation.error,
     isPending: mutation.isPending,
     mutate: () => {
       if (pending.current) return;
-      if (hasUnsavedRoomDocumentChanges()) return requestConfirmation();
-      runLogout();
+      if (hasUnsavedRoomDocumentChanges()) {
+        const attemptGen = ++attemptGenRef.current;
+        requestConfirmation(false, attemptGen);
+        return;
+      }
+      runLogout(false);
     },
   };
 }

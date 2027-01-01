@@ -1,13 +1,36 @@
 // @vitest-environment jsdom
+import { QueryClientProvider } from "@tanstack/react-query";
 import { renderHook } from "@testing-library/react";
-import { describe, expect, it } from "vitest";
+import type { ReactNode } from "react";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import type {
+  TeamHubMessage,
+  TeamHubRoom,
   TeamHubRoomMember,
   TeamHubTenantAgent,
 } from "@/features/teamhub/teamhub-types";
 
-import { useRoomComposerOptions } from "./use-room-chat-conversation-state";
+import * as roomDrafts from "../room-drafts";
+import {
+  clearRoomDrafts,
+  roomComposerDraftKey,
+  writeRoomComposerDraft,
+  type RoomComposerDraft,
+  type RoomDraftScope,
+} from "../room-drafts";
+import {
+  createTestTeamHubRuntime,
+  testQueryClient,
+  withoutRealtime,
+} from "./room-chat.fixtures";
+import { roomMessageSender } from "./room-message-sender";
+import type { RoomChatData } from "./use-room-chat-data";
+import {
+  useRoomChatConversationState,
+  useRoomComposerOptions,
+} from "./use-room-chat-conversation-state";
 
 describe("useRoomComposerOptions", () => {
   it("ignores agents whose skill_bindings is null or omitted (#631)", () => {
@@ -72,7 +95,7 @@ describe("useRoomComposerOptions", () => {
     ] as unknown as TeamHubTenantAgent[];
 
     const { result } = renderHook(() =>
-      useRoomComposerOptions([], agents, members, [], "tenant-1"),
+      useRoomComposerOptions([], agents, members, [], [], "tenant-1"),
     );
 
     expect(result.current.skillOptions).toEqual([
@@ -95,5 +118,572 @@ describe("useRoomComposerOptions", () => {
         structured: true,
       },
     ]);
+  });
+});
+
+interface ConversationStateHarnessProps {
+  accountId: string;
+  messages: TeamHubMessage[];
+  room: TeamHubRoom;
+  roomId: string;
+  tenantId: string;
+}
+
+function createDraftFixture(
+  body: string,
+  roomId: string,
+  tenantId: string,
+): RoomComposerDraft {
+  return {
+    blockQuote: {
+      kind: "code",
+      markdown: "```ts\nconst ok = true;\n```",
+      messageId: `msg-quote-${roomId}`,
+      start: 0,
+    },
+    body,
+    documentContexts: [
+      {
+        documentId: `doc-ctx-${roomId}`,
+        documentVersionId: `ver-${roomId}`,
+        filename: `${roomId}.md`,
+        sourceRoomId: roomId,
+        sourceRoomName: `Room ${roomId}`,
+        versionNumber: 1,
+      },
+    ],
+    documentReferences: [
+      {
+        documentId: `doc-ref-${roomId}`,
+        token: `#doc-${roomId}`,
+      },
+    ],
+    mentions: [
+      {
+        display_name: "Codex",
+        id: "actor-codex",
+        kind: "agent",
+        tenant_id: tenantId,
+      },
+    ],
+    mentionTokens: {
+      "actor-codex": "@Codex",
+    },
+    skillReferences: [
+      {
+        manifestVersion: "1.0.0",
+        skillId: "skill-verify",
+        target: "actor-codex",
+        token: "/verify",
+      },
+    ],
+    targetComputerId: `computer-${roomId}`,
+  };
+}
+
+function createMessage(
+  id: string,
+  roomId: string,
+  tenantId: string,
+  body: string,
+): TeamHubMessage {
+  return {
+    attachments: [],
+    author: {
+      display_name: "Codex",
+      id: "actor-codex",
+      kind: "agent",
+      tenant_id: tenantId,
+    },
+    created_at: "2026-12-30T10:00:00Z",
+    id,
+    message_kind: "conversation",
+    raw_message: body,
+    room_id: roomId,
+    segments: [{ content: body, type: "text" }],
+    tenant_id: tenantId,
+  };
+}
+
+describe("useRoomChatConversationState initialDraft memoization", () => {
+  afterEach(() => {
+    clearRoomDrafts();
+    window.localStorage.clear();
+    vi.restoreAllMocks();
+  });
+
+  function setupHarness() {
+    const testRuntime = createTestTeamHubRuntime();
+    const runtime = withoutRealtime(testRuntime);
+    const queryClient = testQueryClient();
+    const composition = roomMessageSender(runtime.client);
+    const baseRoom = testRuntime.seed.rooms[0]!;
+    const baseIdentity = testRuntime.seed.identity;
+    const baseMembers = testRuntime.seed.membersByRoom.get(baseRoom.id) ?? [];
+
+    function wrapper({ children }: { children: ReactNode }) {
+      return (
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            {children}
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      );
+    }
+
+    function buildData(props: ConversationStateHarnessProps): RoomChatData {
+      const identity = {
+        ...baseIdentity,
+        account: {
+          ...baseIdentity.account,
+          id: props.accountId,
+        },
+        actors: baseIdentity.actors.map((actor) => ({
+          ...actor,
+          tenant_id: props.tenantId,
+        })),
+      };
+      return {
+        actorItems: [],
+        client: runtime.client,
+        composerDocuments: [],
+        composition,
+        createIssueMessage: null,
+        draftDocumentIssues: new Map(),
+        forwardMessage: null,
+        identity,
+        lastAppliedRoomSeq: 0,
+        linkedInTimeline: false,
+        linkedMessage: { data: undefined } as RoomChatData["linkedMessage"],
+        linkedMessageId: null,
+        members: {
+          items: baseMembers,
+          page: { has_more: false },
+          snapshot_room_seq: undefined,
+        },
+        messages: {
+          data: {
+            pageParams: [undefined],
+            pages: [{ items: props.messages }],
+          },
+        } as unknown as RoomChatData["messages"],
+        messagesQuery: {
+          queryKey: ["teamhub", props.tenantId, "room-messages", props.roomId],
+        } as unknown as RoomChatData["messagesQuery"],
+        navigate: vi.fn(),
+        navigation: {
+          clearLinkedMessage: vi.fn(),
+          focusMessage: vi.fn(),
+          linkedJumpNonce: 0,
+          linkedMessageId: undefined,
+          openAgentActivity: vi.fn(),
+          openDocument: vi.fn(),
+          openLiveActivity: vi.fn(),
+          openMessageFile: vi.fn(),
+          openThread: vi.fn(),
+          previewArtifact: vi.fn(),
+        } as unknown as RoomChatData["navigation"],
+        onDocumentQueryChange: vi.fn(),
+        onLoadMoreDocuments: vi.fn(),
+        openPanelTab: vi.fn(),
+        prefetchPanel: vi.fn(),
+        queryClient,
+        recordMessagePresentation: vi.fn(),
+        room: props.room,
+        roomDocuments: {
+          data: { items: [] },
+          isPending: false,
+          isSuccess: true,
+        } as unknown as RoomChatData["roomDocuments"],
+        roomId: props.roomId,
+        roomMessagePresentations: {},
+        setCreateIssueMessage: vi.fn(),
+        setForwardMessage: vi.fn(),
+        shareableDocuments: {} as RoomChatData["shareableDocuments"],
+        skillManifests: {
+          data: [],
+        } as unknown as RoomChatData["skillManifests"],
+        tenantId: props.tenantId,
+      };
+    }
+
+    return { baseIdentity, baseRoom, buildData, wrapper };
+  }
+
+  it("hydrates initialDraft once on mount and performs zero additional localStorage reads across 25 re-renders", () => {
+    const { baseIdentity, baseRoom, buildData, wrapper } = setupHarness();
+    const accountId = baseIdentity.account.id;
+    const tenantId = "tenant-northstar";
+    const roomId = baseRoom.id;
+    const scope: RoomDraftScope = {
+      accountId,
+      memoryOnly: false,
+      roomId,
+      tenantId,
+    };
+    const draftKey = roomComposerDraftKey(scope);
+    const savedDraft = createDraftFixture(
+      "@Codex check #doc-room /verify",
+      roomId,
+      tenantId,
+    );
+    writeRoomComposerDraft(scope, savedDraft);
+
+    const getItemSpy = vi.spyOn(Storage.prototype, "getItem");
+    const readDraftSpy = vi.spyOn(roomDrafts, "readRoomComposerDraft");
+    const countDraftStorageReads = () =>
+      getItemSpy.mock.calls.filter(([key]) => key === draftKey).length;
+
+    const initialProps: ConversationStateHarnessProps = {
+      accountId,
+      messages: [createMessage("msg-1", roomId, tenantId, "Hello")],
+      room: { ...baseRoom, id: roomId, memory_excluded: false },
+      roomId,
+      tenantId,
+    };
+
+    const { rerender, result } = renderHook(
+      (props: ConversationStateHarnessProps) =>
+        useRoomChatConversationState(buildData(props)),
+      { initialProps, wrapper },
+    );
+
+    const mountedDraft = result.current.initialDraft;
+    expect(mountedDraft.body).toBe(savedDraft.body);
+    expect(mountedDraft.blockQuote).toEqual(savedDraft.blockQuote);
+    expect(mountedDraft.documentContexts).toEqual(savedDraft.documentContexts);
+    expect(mountedDraft.documentReferences).toEqual(
+      savedDraft.documentReferences,
+    );
+    expect(mountedDraft.mentions).toEqual(savedDraft.mentions);
+    expect(mountedDraft.skillReferences).toEqual(savedDraft.skillReferences);
+    expect(mountedDraft.targetComputerId).toBe(savedDraft.targetComputerId);
+
+    // Initial mount reads the draft key once each for initialDraft,
+    // useRoomMessageInteractions, and useQuoteGuard (not once per render or field).
+    const mountDraftReads = countDraftStorageReads();
+    expect(mountDraftReads).toBe(3);
+    expect(readDraftSpy).toHaveBeenCalledTimes(3);
+
+    getItemSpy.mockClear();
+    readDraftSpy.mockClear();
+
+    for (let renderIndex = 1; renderIndex <= 25; renderIndex += 1) {
+      rerender({
+        accountId,
+        messages: [
+          createMessage(
+            "msg-1",
+            roomId,
+            tenantId,
+            `Streaming token chunk ${renderIndex}`,
+          ),
+        ],
+        // Flip memory_excluded between undefined and false to verify memoryOnly
+        // normalization does not invalidate draftScope or re-read storage.
+        room: {
+          ...baseRoom,
+          id: roomId,
+          memory_excluded: renderIndex % 2 === 0 ? false : undefined,
+        },
+        roomId,
+        tenantId,
+      });
+    }
+
+    expect(countDraftStorageReads()).toBe(0);
+    expect(readDraftSpy).not.toHaveBeenCalled();
+    expect(result.current.initialDraft).toBe(mountedDraft);
+  });
+
+  it("reloads initialDraft on draftScope switches and does zero reads on subsequent re-renders", () => {
+    const { baseIdentity, baseRoom, buildData, wrapper } = setupHarness();
+    const accountId = baseIdentity.account.id;
+    const tenantId = "tenant-northstar";
+    const roomAId = "room-alpha";
+    const roomBId = "room-beta";
+    const roomEmptyId = "room-empty";
+    const scopeA: RoomDraftScope = {
+      accountId,
+      memoryOnly: false,
+      roomId: roomAId,
+      tenantId,
+    };
+    const scopeB: RoomDraftScope = {
+      accountId,
+      memoryOnly: false,
+      roomId: roomBId,
+      tenantId,
+    };
+    const scopePrivateA: RoomDraftScope = {
+      accountId,
+      memoryOnly: true,
+      roomId: roomAId,
+      tenantId,
+    };
+    const scopeOtherTenant: RoomDraftScope = {
+      accountId,
+      memoryOnly: false,
+      roomId: roomAId,
+      tenantId: "tenant-other",
+    };
+    const scopeOtherAccount: RoomDraftScope = {
+      accountId: "account-other",
+      memoryOnly: false,
+      roomId: roomAId,
+      tenantId,
+    };
+
+    writeRoomComposerDraft(
+      scopeA,
+      createDraftFixture("Draft for room A", roomAId, tenantId),
+    );
+    writeRoomComposerDraft(
+      scopeB,
+      createDraftFixture("Draft for room B", roomBId, tenantId),
+    );
+    writeRoomComposerDraft(
+      scopePrivateA,
+      createDraftFixture("Private btw draft A", roomAId, tenantId),
+    );
+    writeRoomComposerDraft(
+      scopeOtherTenant,
+      createDraftFixture("Other tenant draft", roomAId, "tenant-other"),
+    );
+    writeRoomComposerDraft(
+      scopeOtherAccount,
+      createDraftFixture("Other account draft", roomAId, tenantId),
+    );
+
+    const getItemSpy = vi.spyOn(Storage.prototype, "getItem");
+    const readDraftSpy = vi.spyOn(roomDrafts, "readRoomComposerDraft");
+    const draftKeyPrefix = "linger.room-composer-draft:";
+    const countAllDraftStorageReads = () =>
+      getItemSpy.mock.calls.filter(
+        ([key]) => typeof key === "string" && key.startsWith(draftKeyPrefix),
+      ).length;
+
+    const initialProps: ConversationStateHarnessProps = {
+      accountId,
+      messages: [],
+      room: { ...baseRoom, id: roomAId, memory_excluded: false },
+      roomId: roomAId,
+      tenantId,
+    };
+
+    const { rerender, result } = renderHook(
+      (props: ConversationStateHarnessProps) =>
+        useRoomChatConversationState(buildData(props)),
+      { initialProps, wrapper },
+    );
+
+    expect(result.current.initialDraft.body).toBe("Draft for room A");
+
+    // Switch Room A -> Room B
+    getItemSpy.mockClear();
+    readDraftSpy.mockClear();
+    rerender({
+      accountId,
+      messages: [],
+      room: { ...baseRoom, id: roomBId, memory_excluded: false },
+      roomId: roomBId,
+      tenantId,
+    });
+    const roomBDraft = result.current.initialDraft;
+    expect(roomBDraft.body).toBe("Draft for room B");
+    expect(roomBDraft.targetComputerId).toBe(`computer-${roomBId}`);
+    expect(countAllDraftStorageReads()).toBeGreaterThanOrEqual(1);
+
+    // 20 re-renders in Room B: zero extra reads
+    getItemSpy.mockClear();
+    readDraftSpy.mockClear();
+    for (let i = 1; i <= 20; i += 1) {
+      rerender({
+        accountId,
+        messages: [createMessage(`b-${i}`, roomBId, tenantId, `msg ${i}`)],
+        room: { ...baseRoom, id: roomBId, memory_excluded: false },
+        roomId: roomBId,
+        tenantId,
+      });
+    }
+    expect(countAllDraftStorageReads()).toBe(0);
+    expect(readDraftSpy).not.toHaveBeenCalled();
+    expect(result.current.initialDraft).toBe(roomBDraft);
+
+    // Switch Room B -> Room without saved draft
+    rerender({
+      accountId,
+      messages: [],
+      room: { ...baseRoom, id: roomEmptyId, memory_excluded: false },
+      roomId: roomEmptyId,
+      tenantId,
+    });
+    const emptyDraft = result.current.initialDraft;
+    expect(emptyDraft.body).toBe("");
+    expect(emptyDraft.documentContexts).toEqual([]);
+    expect(emptyDraft.mentions).toEqual([]);
+
+    getItemSpy.mockClear();
+    readDraftSpy.mockClear();
+    for (let i = 1; i <= 10; i += 1) {
+      rerender({
+        accountId,
+        messages: [createMessage(`e-${i}`, roomEmptyId, tenantId, `msg ${i}`)],
+        room: { ...baseRoom, id: roomEmptyId, memory_excluded: false },
+        roomId: roomEmptyId,
+        tenantId,
+      });
+    }
+    expect(countAllDraftStorageReads()).toBe(0);
+    expect(readDraftSpy).not.toHaveBeenCalled();
+    expect(result.current.initialDraft).toBe(emptyDraft);
+
+    // Update Room A draft on disk, then switch back to Room A
+    writeRoomComposerDraft(
+      scopeA,
+      createDraftFixture("Updated draft for room A", roomAId, tenantId),
+    );
+    rerender({
+      accountId,
+      messages: [],
+      room: { ...baseRoom, id: roomAId, memory_excluded: false },
+      roomId: roomAId,
+      tenantId,
+    });
+    expect(result.current.initialDraft.body).toBe("Updated draft for room A");
+
+    // Switch to memoryOnly scope (side_chat_kind: "btw") in same room
+    rerender({
+      accountId,
+      messages: [],
+      room: {
+        ...baseRoom,
+        id: roomAId,
+        memory_excluded: false,
+        side_chat_kind: "btw",
+      },
+      roomId: roomAId,
+      tenantId,
+    });
+    const privateDraft = result.current.initialDraft;
+    expect(privateDraft.body).toBe("Private btw draft A");
+
+    getItemSpy.mockClear();
+    readDraftSpy.mockClear();
+    for (let i = 1; i <= 10; i += 1) {
+      rerender({
+        accountId,
+        messages: [],
+        room: {
+          ...baseRoom,
+          id: roomAId,
+          memory_excluded: false,
+          side_chat_kind: "btw",
+        },
+        roomId: roomAId,
+        tenantId,
+      });
+    }
+    expect(countAllDraftStorageReads()).toBe(0);
+    expect(readDraftSpy).not.toHaveBeenCalled();
+    expect(result.current.initialDraft).toBe(privateDraft);
+
+    // Switch tenantId
+    rerender({
+      accountId,
+      messages: [],
+      room: { ...baseRoom, id: roomAId, memory_excluded: false },
+      roomId: roomAId,
+      tenantId: "tenant-other",
+    });
+    expect(result.current.initialDraft.body).toBe("Other tenant draft");
+
+    // Switch accountId
+    rerender({
+      accountId: "account-other",
+      messages: [],
+      room: { ...baseRoom, id: roomAId, memory_excluded: false },
+      roomId: roomAId,
+      tenantId,
+    });
+    expect(result.current.initialDraft.body).toBe("Other account draft");
+  });
+
+  it("recovers safely from corrupt JSON in localStorage and cleared drafts without re-reading on rerenders", () => {
+    const { baseIdentity, baseRoom, buildData, wrapper } = setupHarness();
+    const accountId = baseIdentity.account.id;
+    const tenantId = "tenant-northstar";
+    const roomId = "room-corrupt";
+    const scope: RoomDraftScope = {
+      accountId,
+      memoryOnly: false,
+      roomId,
+      tenantId,
+    };
+    const draftKey = roomComposerDraftKey(scope);
+    window.localStorage.setItem(draftKey, "{not valid json");
+
+    const getItemSpy = vi.spyOn(Storage.prototype, "getItem");
+    const readDraftSpy = vi.spyOn(roomDrafts, "readRoomComposerDraft");
+
+    const initialProps: ConversationStateHarnessProps = {
+      accountId,
+      messages: [],
+      room: { ...baseRoom, id: roomId, memory_excluded: false },
+      roomId,
+      tenantId,
+    };
+
+    const { rerender, result } = renderHook(
+      (props: ConversationStateHarnessProps) =>
+        useRoomChatConversationState(buildData(props)),
+      { initialProps, wrapper },
+    );
+
+    expect(result.current.initialDraft).toEqual({
+      body: "",
+      documentContexts: [],
+      documentReferences: [],
+      mentions: [],
+      skillReferences: [],
+    });
+
+    getItemSpy.mockClear();
+    readDraftSpy.mockClear();
+    for (let i = 1; i <= 20; i += 1) {
+      rerender({
+        accountId,
+        messages: [createMessage(`c-${i}`, roomId, tenantId, `msg ${i}`)],
+        room: { ...baseRoom, id: roomId, memory_excluded: false },
+        roomId,
+        tenantId,
+      });
+    }
+    expect(
+      getItemSpy.mock.calls.filter(([key]) => key === draftKey),
+    ).toHaveLength(0);
+    expect(readDraftSpy).not.toHaveBeenCalled();
+
+    // Saving then clearing drafts leaves subsequent scope load clean
+    writeRoomComposerDraft(
+      scope,
+      createDraftFixture("Temporary draft", roomId, tenantId),
+    );
+    clearRoomDrafts();
+    rerender({
+      accountId,
+      messages: [],
+      room: { ...baseRoom, id: "room-other", memory_excluded: false },
+      roomId: "room-other",
+      tenantId,
+    });
+    rerender({
+      accountId,
+      messages: [],
+      room: { ...baseRoom, id: roomId, memory_excluded: false },
+      roomId,
+      tenantId,
+    });
+    expect(result.current.initialDraft.body).toBe("");
   });
 });

@@ -37,6 +37,7 @@ import {
   LocalComputerModelError,
   LocalComputerNotFoundError,
   LocalComputerOfflineError,
+  type LocalPluginConfigureCommand,
   type LocalAgentRunnerManagement,
   type LocalAntigravityVaultCommand,
   type LocalAntigravityVaultResult,
@@ -413,6 +414,17 @@ export class RunnerGateway
         });
       },
       startOperation: (target) => this.#operations.startOperation(target),
+      taskTierGateway: {
+        supportsModelInvoke: (computerId, runtimeType) =>
+          this.supportsModelInvoke(computerId, runtimeType),
+        supportsModelInvokeModel: (computerId) =>
+          this.supportsModelInvokeModel(computerId),
+        runtimeModels: (computerId, runtimeType) =>
+          this.runtimeModels(computerId, runtimeType),
+        localModelsSnapshot: (computerId) =>
+          this.localModelsSnapshot(computerId),
+      },
+      hybridRouterBridge: options.hybridRouterBridge,
       createOfflineError: () => new LocalComputerOfflineError(),
       createNotFoundError: () => new LocalComputerNotFoundError(),
     });
@@ -522,8 +534,13 @@ export class RunnerGateway
   async awaitInitialRuntimeDiagnostics(
     computerId: string,
     signal?: AbortSignal,
+    runtimeType?: LocalRuntimeType,
   ): Promise<void> {
-    return this.#connections.awaitInitialRuntimeDiagnostics(computerId, signal);
+    return this.#connections.awaitInitialRuntimeDiagnostics(
+      computerId,
+      signal,
+      runtimeType,
+    );
   }
 
   isLocalComputerExecutionReady(computerId: string): boolean {
@@ -892,16 +909,7 @@ export class RunnerGateway
 
   canReadDetachedHistory(
     computerId: string,
-    runtimeType:
-      | "codex"
-      | "claude"
-      | "pi"
-      | "antigravity"
-      | "gemini"
-      | "cursor"
-      | "opencode"
-      | "hermes"
-      | "dsh",
+    runtimeType: LocalRuntimeType,
   ): boolean {
     return this.#debug.canReadDetachedHistory(computerId, runtimeType);
   }
@@ -1048,6 +1056,17 @@ export class RunnerGateway
     return this.#capabilities.runtimeSetup(command);
   }
 
+  exchangeChannel(
+    command: LocalPluginConfigureCommand,
+    request: Parameters<RunnerLocalCapabilities["exchangeChannel"]>[1],
+  ) {
+    return this.#capabilities.exchangeChannel(command, request);
+  }
+
+  async configurePlugin(command: LocalPluginConfigureCommand) {
+    return this.#capabilities.configurePlugin(command);
+  }
+
   async runLocalComputerMutation<T>(
     computerId: string,
     operation: () => Promise<T>,
@@ -1148,16 +1167,7 @@ export class RunnerGateway
 
   supportsSessionCompaction(
     computerId: string,
-    runtimeType:
-      | "codex"
-      | "claude"
-      | "pi"
-      | "antigravity"
-      | "gemini"
-      | "cursor"
-      | "opencode"
-      | "hermes"
-      | "dsh",
+    runtimeType: LocalRuntimeType,
   ): boolean {
     return this.#connections.supportsSessionCompaction(computerId, runtimeType);
   }

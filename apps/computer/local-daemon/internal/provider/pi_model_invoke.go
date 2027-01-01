@@ -29,7 +29,19 @@ func piModelInvokeEnvironment(installed ModelInvokeRuntime, request ModelInvokeR
 	if toolsNode := strings.TrimSpace(localworkspace.EnvLookup(installed.Environment, "LINGER_TOOLS_NODE_PATH")); toolsNode != "" && filepath.IsAbs(toolsNode) {
 		scrubbed["LINGER_TOOLS_NODE_PATH"] = toolsNode
 	}
-	return localworkspace.PiSourceEnvironment(scrubbed)
+	env, err := localworkspace.PiSourceEnvironment(scrubbed)
+	if err != nil {
+		return nil, err
+	}
+	for key := range env {
+		if strings.EqualFold(key, native.PiSkydivePriorityEnvKey) {
+			delete(env, key)
+		}
+	}
+	if priority := native.NormalizeSkydivePriority(request.InferencePriority); priority != "" && native.IsManagedLocalKitModel(request.Model) {
+		env[native.PiSkydivePriorityEnvKey] = priority
+	}
+	return env, nil
 }
 
 func invokePiModel(
@@ -61,7 +73,7 @@ func invokePiModel(
 	}
 	extensionFile := ""
 	prompt := request.Input
-	isOMLX := native.IsOMLXPiModel(request.Model) || native.IsOMLXLocalEngine(request.LocalEngine)
+	isOMLX := native.IsLocalOMLXModel(request.Model, request.LocalEngine)
 	for k := range environment {
 		if strings.EqualFold(k, native.PiOMLXCacheStoreOffEnvKey) || strings.EqualFold(k, native.PiOMLXCacheOffEnvKey) {
 			delete(environment, k)
@@ -69,20 +81,33 @@ func invokePiModel(
 	}
 	reqOpts := native.PiRequestOptions{
 		ReasoningBudgetTokens: request.PiReasoningBudgetTokens,
+		ReasoningBudgetField:  request.PiReasoningBudgetField,
 		Temperature:           request.Temperature,
+		TopP:                  request.TopP,
+		TopK:                  request.TopK,
+		MinP:                  request.MinP,
+		PresencePenalty:       request.PresencePenalty,
+		RepetitionPenalty:     request.RepetitionPenalty,
 		MaxTokens:             request.MaxTokens,
 		DisableThinking:       request.PiDisableThinking,
 	}
 	if request.Mode == ModelInvokeStructured {
 		if request.PiNativeJSONSchema {
+			if err := native.ValidatePiNativeOutputSchema(request.OutputSchema); err != nil {
+				return ModelInvokeResult{Outcome: ModelInvokeFailed, Reason: "Pi native output schema is invalid"}
+			}
 			reqOpts.Schema = request.OutputSchema
 		} else {
 			prompt = structuredModelInvokeInput(request)
 		}
 	}
-	if reqOpts.NeedsExtension() {
+	reqOpts = native.ApplyLocalOMLXRequestOptions(reqOpts, request.Model, request.LocalEngine, request.ReasoningEffort)
+	if reqOpts.NeedsExtension() || (isOMLX && environment[native.PiSkydivePriorityEnvKey] != "") {
 		extensionFile, err = native.WritePiRequestOptionsExtension(scratch, reqOpts)
 		if err != nil {
+			if errors.Is(err, native.ErrPiInvalidOutputSchema) {
+				return ModelInvokeResult{Outcome: ModelInvokeFailed, Reason: "Pi native output schema is invalid"}
+			}
 			return ModelInvokeResult{Outcome: ModelInvokeFailed, Reason: "Could not prepare Pi request options extension"}
 		}
 		if isOMLX {
@@ -99,6 +124,12 @@ func invokePiModel(
 		}
 		if request.OMLXCacheOff {
 			environment[native.PiOMLXCacheOffEnvKey] = "1"
+		}
+	}
+	if extensionFile == "" && environment[native.PiSkydivePriorityEnvKey] != "" && native.IsManagedLocalKitModel(request.Model) {
+		extensionFile, err = native.WritePiPriorityExtension(scratch)
+		if err != nil {
+			return ModelInvokeResult{Outcome: ModelInvokeFailed, Reason: "Could not prepare Pi priority extension"}
 		}
 	}
 	invokeCtx, cancel := context.WithTimeout(ctx, modelInvokeTimeout(request.Timeout))
@@ -148,6 +179,9 @@ func piUncodedBadRequest(raw string) bool {
 // structured outcomes without forwarding raw Pi messages that may contain
 // provider URLs or credentials.
 func classifyPiModelInvokeFailure(err error, answer native.Outcome) ModelInvokeResult {
+	if errors.Is(err, native.ErrPiInvalidOutputSchema) {
+		return ModelInvokeResult{Outcome: ModelInvokeFailed, Reason: "Pi native output schema is invalid"}
+	}
 	if errors.Is(err, native.ErrPiUnsupportedEffort) {
 		return ModelInvokeResult{Outcome: ModelInvokeFailed, Reason: "Pi background reasoning effort is unsupported"}
 	}

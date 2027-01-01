@@ -1,5 +1,4 @@
 import { randomUUID } from "node:crypto";
-import fs from "node:fs/promises";
 import path from "node:path";
 import { isNodeError, isRecord } from "@linger/service-kit";
 import type {
@@ -7,7 +6,14 @@ import type {
   WikiLintRunResult,
 } from "../wiki-lint-core.js";
 import { assertDateString } from "./date.js";
-import { readJsonFile, writeAtomicJsonFile } from "./fs-utils.js";
+import {
+  moveSafeWithinRoot,
+  readJsonFile,
+  readSafeDirectoryEntries,
+  removeSafeRegularFile,
+  writeAtomicJsonFile,
+  writeExclusiveTextFile,
+} from "./fs-utils.js";
 import { assertSafeAgentId } from "./paths.js";
 import { writeMemoryLog } from "./run-telemetry.js";
 import {
@@ -51,31 +57,31 @@ function syncDirectory(root: string, date: string): string {
 // A duplicate calendar delivery must not reset an exhausted budget or replay
 // a POST whose response was lost. The normal sync retention removes claims.
 async function claimNight(
+  memoryRoot: string,
   directory: string,
   subject: string,
 ): Promise<boolean> {
   const claims = path.join(directory, "lint-claimed");
-  await fs.mkdir(claims, { recursive: true });
-  try {
-    await fs.writeFile(path.join(claims, `${subject}.json`), "{}\n", {
-      flag: "wx",
-      mode: 0o600,
-    });
-    return true;
-  } catch (error) {
-    if (isNodeError(error, "EEXIST")) return false;
-    throw error;
-  }
+  return writeExclusiveTextFile(path.join(claims, `${subject}.json`), "{}\n", {
+    rootDir: memoryRoot,
+    createParents: true,
+  });
 }
 
 // Move malformed receipts out of discovery without logging their names or
 // contents. The date's normal retention also removes the quarantined files.
-async function quarantine(file: string, reason: "name" | "content") {
-  try {
-    await fs.rename(
-      file,
-      path.join(path.dirname(file), randomUUID() + ".invalid"),
-    );
+async function quarantine(
+  memoryRoot: string,
+  file: string,
+  reason: "name" | "content",
+) {
+  const moved = await moveSafeWithinRoot(
+    file,
+    path.join(path.dirname(file), randomUUID() + ".invalid"),
+    memoryRoot,
+    { ignoreMissingSource: true },
+  );
+  if (moved) {
     writeMemoryLog(
       "memory_nightly_wiki_lint_invalid_receipt",
       {
@@ -84,15 +90,13 @@ async function quarantine(file: string, reason: "name" | "content") {
       },
       "ERROR",
     );
-  } catch (error) {
-    if (!isNodeError(error, "ENOENT")) throw error;
   }
   return null;
 }
 
-async function readPending(file: string) {
+async function readPending(file: string, memoryRoot: string) {
   try {
-    const value = await readJsonFile<unknown>(file);
+    const value = await readJsonFile<unknown>(file, { rootDir: memoryRoot });
     if (
       isRecord(value) &&
       typeof value.attempt === "number" &&
@@ -104,32 +108,29 @@ async function readPending(file: string) {
       value.nextAttemptAt >= 0
     )
       return { attempt: value.attempt, nextAttemptAt: value.nextAttemptAt };
-    return quarantine(file, "content");
+    return quarantine(memoryRoot, file, "content");
   } catch (error) {
     if (isNodeError(error, "ENOENT")) return undefined;
-    if (error instanceof SyntaxError) return quarantine(file, "content");
+    if (error instanceof SyntaxError)
+      return quarantine(memoryRoot, file, "content");
     throw error;
   }
 }
 
-async function entries(directory: string) {
-  try {
-    return await fs.readdir(directory, { withFileTypes: true });
-  } catch (error) {
-    if (isNodeError(error, "ENOENT")) return [];
-    throw error;
-  }
+async function entries(memoryRoot: string, directory: string) {
+  const listing = await readSafeDirectoryEntries(memoryRoot, directory);
+  return listing?.entries ?? [];
 }
 
-async function dueSubject(directory: string, name: string) {
+async function dueSubject(memoryRoot: string, directory: string, name: string) {
   const file = path.join(directory, name);
   let subject: string;
   try {
     subject = assertSafeAgentId(name.slice(0, -5));
   } catch {
-    return quarantine(file, "name");
+    return quarantine(memoryRoot, file, "name");
   }
-  const pending = await readPending(file);
+  const pending = await readPending(file, memoryRoot);
   if (pending && pending.nextAttemptAt <= Date.now()) return subject;
 }
 
@@ -142,6 +143,7 @@ export async function retryDueNightlyWikiLints(
 ): Promise<void> {
   const due = new Map<string, string[]>();
   for (const day of await entries(
+    memoryRoot,
     path.join(memoryRoot, "updates", "wiki-sync"),
   )) {
     if (signal?.aborted) return;
@@ -153,10 +155,10 @@ export async function retryDueNightlyWikiLints(
     } catch {
       continue;
     }
-    for (const file of await entries(directory)) {
+    for (const file of await entries(memoryRoot, directory)) {
       if (!file.isFile() || !file.name.endsWith(".json")) continue;
       try {
-        const subject = await dueSubject(directory, file.name);
+        const subject = await dueSubject(memoryRoot, directory, file.name);
         if (!subject) continue;
         const dates = due.get(subject) ?? [];
         dates.push(date);
@@ -223,17 +225,18 @@ async function attemptLint(
     attempt: 1,
   };
   try {
-    const pending = await readPending(file);
+    const pending = await readPending(file, input.memoryRoot);
     if (input.signal?.aborted || pending === null || (retryOnly && !pending))
       return;
     if (pending) {
       if (Date.now() < pending.nextAttemptAt) return;
       // Consume before side effects so an ambiguous write cannot be replayed.
-      await fs.unlink(file);
+      await removeSafeRegularFile(file, { rootDir: input.memoryRoot });
       fields.attempt = pending.attempt + 1;
       writeMemoryLog("memory_nightly_wiki_lint_retrying", fields);
     } else if (
       !(await claimNight(
+        input.memoryRoot,
         syncDirectory(input.memoryRoot, input.date),
         input.memorySubjectKey,
       ))
@@ -270,10 +273,14 @@ async function attemptLint(
         return;
       }
       const nextAttemptAt = Date.now() + delay * 60_000;
-      await writeAtomicJsonFile(file, {
-        attempt: fields.attempt,
-        nextAttemptAt,
-      });
+      await writeAtomicJsonFile(
+        file,
+        {
+          attempt: fields.attempt,
+          nextAttemptAt,
+        },
+        input.memoryRoot,
+      );
       writeMemoryLog("memory_nightly_wiki_lint_deferred", {
         ...fields,
         reason,

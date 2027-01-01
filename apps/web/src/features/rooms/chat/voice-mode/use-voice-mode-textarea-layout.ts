@@ -1,5 +1,13 @@
 import { useLayoutEffect, useRef, type RefObject } from "react";
 
+import {
+  clearComposerSafeSlotCompression,
+  computeComposerViewportBudget,
+  observeComposerViewportBudget,
+  recordComposerUncompressedDockVarHeight,
+  setCompactDockPadding,
+} from "../composer-viewport-budget";
+
 const minimumHeight = 18;
 const maximumHeight = 160;
 const heightTransition = "height 160ms ease-out";
@@ -48,6 +56,7 @@ export function useVoiceModeTextareaLayout({
     const document = textarea.ownerDocument;
     const view = document.defaultView;
     if (!view) return;
+    const dock = textarea.closest<HTMLElement>(".room-composer-dock");
     const mirror = document.createElement("textarea");
     mirror.dataset.voiceModeMeasure = "true";
     mirror.setAttribute("aria-hidden", "true");
@@ -71,7 +80,11 @@ export function useVoiceModeTextareaLayout({
     document.body.append(mirror);
     const previousStyle = {
       height: textarea.style.height,
+      maxHeight: textarea.style.maxHeight,
+      minHeight: textarea.style.minHeight,
       overflowY: textarea.style.overflowY,
+      paddingBottom: textarea.style.paddingBottom,
+      paddingTop: textarea.style.paddingTop,
       transition: textarea.style.transition,
     };
     const motion = view.matchMedia?.("(prefers-reduced-motion: reduce)");
@@ -79,6 +92,7 @@ export function useVoiceModeTextareaLayout({
     let initialized = false;
     let lastText: string | undefined;
     let lastWidth = -1;
+    let lastMaxHeight = -1;
     let observedWidth = -1;
     let followLatest =
       textarea.scrollHeight - textarea.clientHeight - textarea.scrollTop <= 4;
@@ -107,9 +121,27 @@ export function useVoiceModeTextareaLayout({
         textarea.scrollHeight - textarea.clientHeight - textarea.scrollTop <= 4;
     };
     const measure = (value: string, animate: boolean) => {
+      // Clear any stale inline min/max clamps (e.g. inherited from normal
+      // composer mode before entering Voice Mode) and restore the base padding
+      // recorded on mount before reading CSS dimensions and viewport budget.
+      textarea.style.maxHeight = "";
+      textarea.style.minHeight = "";
+      textarea.style.paddingTop = previousStyle.paddingTop;
+      textarea.style.paddingBottom = previousStyle.paddingBottom;
+
+      const budget = computeComposerViewportBudget(textarea);
+      if (dock) {
+        setCompactDockPadding(
+          dock,
+          Boolean(budget?.allocation.compactDockPadding),
+        );
+      }
+
       const style = view.getComputedStyle(textarea);
       const pixels = (property: string) =>
         Number.parseFloat(style.getPropertyValue(property)) || 0;
+      const cssMinHeight =
+        pixels("min-height") || Number.parseFloat(style.minHeight) || 0;
       const borderHeight =
         pixels("border-top-width") + pixels("border-bottom-width");
       const borderWidth =
@@ -117,27 +149,85 @@ export function useVoiceModeTextareaLayout({
       const width =
         textarea.clientWidth ||
         textarea.getBoundingClientRect().width - borderWidth;
-      if (width <= 0 || (animate && value === lastText && width === lastWidth))
+      const cssMaxHeight = Number.parseFloat(style.maxHeight);
+      const availableCap =
+        budget !== null
+          ? budget.availableHeight
+          : Number.isFinite(cssMaxHeight) && cssMaxHeight > 0
+            ? cssMaxHeight
+            : maximumHeight;
+      const effectiveMaxHeight = Math.max(
+        minimumHeight,
+        Math.min(maximumHeight, availableCap),
+      );
+      if (
+        width <= 0 ||
+        (animate &&
+          value === lastText &&
+          width === lastWidth &&
+          effectiveMaxHeight === lastMaxHeight)
+      ) {
+        // Still keep inline max/min clamps aligned on skipped animate pass.
+        if (effectiveMaxHeight < cssMinHeight) {
+          textarea.style.minHeight = `${effectiveMaxHeight}px`;
+          textarea.style.paddingTop = "2px";
+          textarea.style.paddingBottom = "2px";
+        }
+        textarea.style.maxHeight = `${effectiveMaxHeight}px`;
         return;
+      }
+
+      if (effectiveMaxHeight < cssMinHeight) {
+        textarea.style.minHeight = `${effectiveMaxHeight}px`;
+        textarea.style.paddingTop = "2px";
+        textarea.style.paddingBottom = "2px";
+      }
+      textarea.style.maxHeight = `${effectiveMaxHeight}px`;
+
+      const effectiveStyle = view.getComputedStyle(textarea);
       for (const property of mirroredProperties)
-        mirror.style.setProperty(property, style.getPropertyValue(property));
+        mirror.style.setProperty(
+          property,
+          effectiveStyle.getPropertyValue(property),
+        );
       mirror.style.width = `${width}px`;
       mirror.value = value || " ";
       const contentHeight = mirror.scrollHeight + borderHeight;
       const height = Math.min(
-        maximumHeight,
+        effectiveMaxHeight,
         Math.max(minimumHeight, contentHeight),
       );
+      if (budget !== null) {
+        const effectiveMaxWithoutSafeSlot = Math.max(
+          minimumHeight,
+          Math.min(maximumHeight, budget.availableHeightWithoutSafeSlot),
+        );
+        const heightWithoutSafeSlot = Math.min(
+          effectiveMaxWithoutSafeSlot,
+          Math.max(minimumHeight, contentHeight),
+        );
+        recordComposerUncompressedDockVarHeight(
+          textarea,
+          budget.allocationWithoutSafeSlot.previewOuterHeight +
+            budget.allocationWithoutSafeSlot.alertOuterHeight +
+            heightWithoutSafeSlot -
+            budget.allocationWithoutSafeSlot.dockPaddingSaved,
+        );
+      } else {
+        clearComposerSafeSlotCompression(textarea);
+      }
       const contentBoxExtras =
-        style.boxSizing === "border-box"
+        effectiveStyle.boxSizing === "border-box"
           ? 0
-          : pixels("padding-top") + pixels("padding-bottom") + borderHeight;
+          : (Number.parseFloat(effectiveStyle.paddingTop) || 0) +
+            (Number.parseFloat(effectiveStyle.paddingBottom) || 0) +
+            borderHeight;
       textarea.style.transition =
         animate && initialized && !motion?.matches ? heightTransition : "none";
       // Never reset the live editor to auto/zero to measure its content.
       textarea.style.height = `${Math.max(0, height - contentBoxExtras)}px`;
       textarea.style.overflowY =
-        contentHeight > maximumHeight ? "auto" : "hidden";
+        contentHeight > effectiveMaxHeight ? "auto" : "hidden";
       if (!value) {
         followLatest = true;
         retainedScrollTop = 0;
@@ -146,6 +236,7 @@ export function useVoiceModeTextareaLayout({
       else textarea.scrollTop = retainedScrollTop;
       lastText = value;
       lastWidth = width;
+      lastMaxHeight = effectiveMaxHeight;
       if (frame !== undefined) view.cancelAnimationFrame(frame);
       frame = view.requestAnimationFrame(() => {
         initialized = true;
@@ -171,21 +262,28 @@ export function useVoiceModeTextareaLayout({
             observedWidth = entry.contentRect.width;
             resize();
           });
+    const disconnectBudget = observeComposerViewportBudget(textarea, resize);
+    const visualViewport = view.visualViewport;
     textarea.addEventListener("scroll", scroll, { passive: true });
     textarea.addEventListener("transitionend", transitionEnd);
     motion?.addEventListener("change", resize);
+    view.addEventListener("resize", resize);
+    visualViewport?.addEventListener("resize", resize);
     if (observer) observer.observe(textarea);
-    else view.addEventListener("resize", resize);
     measureRef.current = measure;
     measure(latestText.current, false);
     return () => {
       if (measureRef.current === measure) measureRef.current = undefined;
       if (frame !== undefined) view.cancelAnimationFrame(frame);
+      disconnectBudget();
       observer?.disconnect();
       view.removeEventListener("resize", resize);
+      visualViewport?.removeEventListener("resize", resize);
       textarea.removeEventListener("scroll", scroll);
       textarea.removeEventListener("transitionend", transitionEnd);
       motion?.removeEventListener("change", resize);
+      clearComposerSafeSlotCompression(textarea);
+      setCompactDockPadding(dock, false);
       mirror.remove();
       Object.assign(textarea.style, previousStyle);
     };

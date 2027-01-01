@@ -80,6 +80,122 @@ export function voiceModelRowKey(computerId: string, modelId: string): string {
   return `${computerId}\0${modelId}`;
 }
 
+export interface VoiceDeleteLockToken {
+  readonly computerId: string;
+  readonly modelId: string;
+  readonly seq: number;
+  readonly tenantId: string;
+}
+
+/**
+ * Synchronous `useRef` write lock for destructive Confirm Delete dialogs in
+ * ASR and TTS settings. Prevents same-tick double-clicks from dispatching
+ * duplicate `action: "remove"` POSTs before React commits `setDeleteTarget(null)`,
+ * while fencing lock release across unmount and `[computerId, tenantId]` switches.
+ */
+export function useVoiceDeleteConfirmLock(
+  tenantId: string,
+  computerId: string | undefined,
+) {
+  const inFlightRef = useRef<VoiceDeleteLockToken | null>(null);
+  const seqRef = useRef(0);
+  const scopeRef = useRef(`${tenantId}\0${computerId ?? ""}`);
+
+  useEffect(() => {
+    return () => {
+      seqRef.current += 1;
+      inFlightRef.current = null;
+    };
+  }, []);
+
+  useEffect(() => {
+    const scope = `${tenantId}\0${computerId ?? ""}`;
+    if (scopeRef.current !== scope) {
+      scopeRef.current = scope;
+      seqRef.current += 1;
+      inFlightRef.current = null;
+    }
+  }, [computerId, tenantId]);
+
+  function tryAcquireDelete(
+    targetTenantId: string,
+    targetComputerId: string,
+    modelId: string,
+  ): VoiceDeleteLockToken | null {
+    if (!targetTenantId || !targetComputerId || !modelId) return null;
+    const targetScope = `${targetTenantId}\0${targetComputerId}`;
+    if (scopeRef.current !== targetScope) {
+      scopeRef.current = targetScope;
+      seqRef.current += 1;
+      inFlightRef.current = null;
+    }
+    if (inFlightRef.current !== null) return null;
+    const token: VoiceDeleteLockToken = {
+      computerId: targetComputerId,
+      modelId,
+      seq: ++seqRef.current,
+      tenantId: targetTenantId,
+    };
+    inFlightRef.current = token;
+    return token;
+  }
+
+  function releaseDelete(seq: number | undefined): void {
+    if (seq === undefined) return;
+    if (inFlightRef.current?.seq === seq && seqRef.current === seq) {
+      inFlightRef.current = null;
+    }
+  }
+
+  return {
+    releaseDelete,
+    tryAcquireDelete,
+  };
+}
+
+export function setScopedErrorEntry(
+  current: Record<string, string>,
+  targetComputerId: string,
+  message: string,
+): Record<string, string> {
+  if (!targetComputerId || current[targetComputerId] === message) {
+    return current;
+  }
+  return { ...current, [targetComputerId]: message };
+}
+
+export function clearScopedErrorEntry(
+  current: Record<string, string>,
+  targetComputerId: string,
+): Record<string, string> {
+  if (!targetComputerId || !(targetComputerId in current)) return current;
+  const { [targetComputerId]: _cleared, ...rest } = current;
+  return rest;
+}
+
+export function incrementScopedCounter(
+  current: Record<string, number>,
+  targetComputerId: string,
+): Record<string, number> {
+  if (!targetComputerId) return current;
+  return {
+    ...current,
+    [targetComputerId]: (current[targetComputerId] ?? 0) + 1,
+  };
+}
+
+export function decrementScopedCounter(
+  current: Record<string, number>,
+  targetComputerId: string,
+): Record<string, number> {
+  if (!targetComputerId) return current;
+  const remaining = (current[targetComputerId] ?? 0) - 1;
+  if (remaining > 0) return { ...current, [targetComputerId]: remaining };
+  if (!(targetComputerId in current)) return current;
+  const { [targetComputerId]: _done, ...rest } = current;
+  return rest;
+}
+
 // Warm an idle selection once. Repeated snapshots and idle unloading must
 // not keep the worker resident while Settings stays open.
 export function useVoiceModelPrewarm(

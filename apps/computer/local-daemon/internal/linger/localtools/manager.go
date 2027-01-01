@@ -116,9 +116,12 @@ type Manager struct {
 	browserJournals map[string]*actionJournal
 	// focus keeps browser calls apart from desktop input that depends on
 	// the front window or the clipboard; see holdFocus.
-	focus      focusGate
-	operations map[*operation]bool
-	browsers   map[string]*nativeBrowser
+	focus focusGate
+	// externalLease tracks an external foreground physical desktop holder
+	// (such as Skydive drive mode) with TTL auto-expiry.
+	externalLease externalForegroundLease
+	operations    map[*operation]bool
+	browsers      map[string]*nativeBrowser
 	// browserMu serializes the private browser connection records.
 	browserMu sync.Mutex
 	// pairing holds asynchronous Linger Chrome extension pairing requests,
@@ -198,14 +201,21 @@ type Manager struct {
 	openKitchen        *openKitchenHub
 	openKitchenSitesMu sync.Mutex
 	browserEnvMu       sync.Mutex
-	// browserEnvLockMu guards browserEnvLocks; per-env RWMutexes serialize
-	// environment deletion against concurrent launches, cookie imports, and
-	// visited-site writes. Lock order:
-	//   browserEnvLocks[id] -> mu / openKitchen.mu -> browserEnvMu -> openKitchenSitesMu
-	browserEnvLockMu    sync.Mutex
-	browserEnvLocks     map[string]*sync.RWMutex
-	deletingBrowserEnvs map[string]bool           // guarded by browserEnvMu
-	launchingBrowsers   map[*nativeBrowser]string // guarded by mu
+	// browserEnvLockMu guards browserEnvLocks and browserEnvCookieImportLocks;
+	// per-env RWMutexes serialize environment deletion against concurrent
+	// launches, cookie imports, and visited-site writes, while per-env import
+	// mutexes serialize cookie import transactions within one environment.
+	// Lock order:
+	//   browserEnvLocks[id] -> browserEnvCookieImportLocks[id] -> mu / openKitchen.mu -> browserEnvMu -> openKitchenSitesMu
+	browserEnvLockMu            sync.Mutex
+	browserEnvLocks             map[string]*sync.RWMutex
+	browserEnvCookieImportLocks map[string]*sync.Mutex
+	browserEnvGlobalJarGen      uint64                    // guarded by browserEnvMu
+	browserEnvJarGen            map[string]uint64         // guarded by browserEnvMu
+	deletingBrowserEnvs         map[string]bool           // guarded by browserEnvMu
+	launchingBrowsers           map[*nativeBrowser]string // guarded by mu
+	// afterBrowserEnvJarSavedHook is a test seam invoked after disk jar save.
+	afterBrowserEnvJarSavedHook func(envID, domain string)
 	// cuaPip unifies Watch PiP policy sync for macOS native FloatingPIP and
 	// hosts the cross-platform throttled CUA Watch PiP feed.
 	cuaPip *cuaPipController
@@ -216,6 +226,9 @@ type Manager struct {
 	takeoverBoundaryMu     sync.Mutex
 	takeoverBoundaries     map[string]uiruntime.TakeoverBoundarySnapshot
 	takeoverRoomWorkspaces map[string]string
+	// learnedHintsMu guards persisted enum-only per-owner UI Quirk Hints.
+	learnedHintsMu sync.Mutex
+	learnedHints   map[string]map[string]learnedUIHintRecord
 	// openCuaSession is a test seam; nil means openCua.
 	openCuaSession func(context.Context, *operation) (*cuaSession, []tool, error)
 	// verifyUserChromeFn is a test seam; nil means verifyUserChrome.
@@ -400,6 +413,8 @@ type operation struct {
 	retrying             bool
 	active               sync.WaitGroup
 	servers              []*toolServer
+	boundCatalogs        map[string][]tool
+	uiExec               *uiExecution
 	browserCatalog       *mcpClient
 	browser              *mcpClient
 	// userChromeSession is the shared connection behind browser in the
@@ -541,7 +556,7 @@ func (m *Manager) Bind(ctx context.Context, spec provider.OperationSpec, identit
 	if m.pauseGateEnabled() {
 		gate = newPauseGate(defaultMaxPauseBudget)
 	}
-	op := &operation{manager: m, set: set, spec: spec, identity: identity, directory: directory, ctx: opCtx, cancel: cancel, label: "linger-" + rand.Text(), pauseGate: gate, openKitchenGate: newPauseGate(defaultMaxPauseBudget), outputGuard: newToolOutputGuard(spec, directory), secretScrubber: vault.NewSecretScrubber(0, 0)}
+	op := &operation{manager: m, set: set, spec: spec, identity: identity, directory: directory, ctx: opCtx, cancel: cancel, label: "linger-" + rand.Text(), pauseGate: gate, openKitchenGate: newPauseGate(defaultMaxPauseBudget), outputGuard: newToolOutputGuardWithScope(spec, directory, identity.OperationID+"\x00"+identity.ExecutionLeaseID), secretScrubber: vault.NewSecretScrubber(0, 0)}
 	var err error
 	// The owner's saved connection, read now, applies to this whole task.
 	// Capture the owner's disconnect generation under browserMu so a disconnect
@@ -578,6 +593,10 @@ func (m *Manager) Bind(ctx context.Context, spec provider.OperationSpec, identit
 	browserTools := describeBrowserMode(slices.Clone(catalog.browser), op.userChrome != nil, op.chromeRequired, m.userChromeSupported())
 	if m.getCredentialVault() != nil {
 		browserTools = append(browserTools, vaultBrowserTools()...)
+	}
+	op.boundCatalogs = map[string][]tool{
+		"computer": slices.Clone(computerTools),
+		"browser":  slices.Clone(browserTools),
 	}
 	computerCall, browserCall := op.computerCall, op.browserCall
 	computerResolveTarget := op.guardTarget(op.resolveCrossOSAppTarget)
@@ -739,6 +758,23 @@ func (op *operation) releaseHumanTakeover() {
 			rel()
 		}
 		return
+	}
+}
+
+// AdoptOperationSpec updates start-time OperationSpec fields (such as Prompt
+// and UIAdvisor) when run.start adopts a speculatively prepared MCP Set.
+func (m *Manager) AdoptOperationSpec(identity mcpproxy.OperationIdentity, spec provider.OperationSpec) {
+	op := m.operationForIdentity(identity)
+	if op == nil {
+		return
+	}
+	op.mu.Lock()
+	// Other tools read the prepared spec without locking. Only the advisor
+	// needs the start-time prompt and callback, under its own lock.
+	ui := op.uiExec
+	op.mu.Unlock()
+	if ui != nil {
+		ui.setOperationSpec(spec)
 	}
 }
 
@@ -1611,8 +1647,7 @@ func (m *Manager) resolveUIOutputGuard(spec provider.OperationSpec, identity mcp
 }
 
 var (
-	guardOperationSpillDir  = mcpproxy.OperationSpillDir
-	guardWriteSpillFile     = mcpproxy.WriteSpillFile
-	guardFormatMaskedNotice = mcpproxy.FormatMaskedOutputNotice
-	guardHeadTailExcerpt    = mcpproxy.HeadTailExcerpt
+	guardOperationSpillDir = mcpproxy.OperationSpillDir
+	guardWriteSpillFile    = mcpproxy.WriteSpillFile
+	guardSpillFileBytes    = mcpproxy.SpillFileBytes
 )

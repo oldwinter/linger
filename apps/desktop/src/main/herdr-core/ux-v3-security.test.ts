@@ -902,7 +902,7 @@ describe("HerdrCoreUxV3Service security hardening", () => {
     }
   });
 
-  it("supports repositories with a symlinked .git/objects directory while keeping HEAD and commondir containment", async () => {
+  it("rejects repositories with a symlinked .git/objects directory while keeping HEAD and commondir containment", async () => {
     if (process.platform === "win32") {
       return;
     }
@@ -922,32 +922,36 @@ describe("HerdrCoreUxV3Service security hardening", () => {
     execFileSync("git", ["commit", "-m", "add feature"], { cwd: repoDir });
     execFileSync("git", ["checkout", "main"], { cwd: repoDir });
 
+    const ux = new HerdrCoreUxV3Service({ stateDir, homeDir: stateDir });
+    // Normal non-symlink .git/objects continues to work cleanly.
+    const mergedRes = await ux.checkLanded(repoDir, "main", "main");
+    expect(mergedRes.landed).toBe(true);
+    expect(mergedRes.status).toBe("merged");
+
+    const checkpoint = await ux.createCheckpoint(
+      repoDir,
+      "t1",
+      "msg-normal-obj",
+    );
+    expect(checkpoint.captured_file_count).toBeGreaterThanOrEqual(1);
+
+    // Symlinked .git/objects escaping .git must fail closed for both checkLanded and checkpoints.
     const sharedObjectsDir = path.join(rootDir, "shared-objects");
     const dotGitObjects = path.join(repoDir, ".git", "objects");
     renameSync(dotGitObjects, sharedObjectsDir);
     symlinkSync(sharedObjectsDir, dotGitObjects);
 
-    const ux = new HerdrCoreUxV3Service({ stateDir, homeDir: stateDir });
-    const mergedRes = await ux.checkLanded(repoDir, "main", "main");
-    expect(mergedRes.landed).toBe(true);
-    expect(mergedRes.status).toBe("merged");
-
-    const unmergedRes = await ux.checkLanded(
-      repoDir,
-      "feat-symlink-obj",
-      "main",
+    await expect(ux.checkLanded(repoDir, "main", "main")).rejects.toThrow(
+      /not a valid git common directory/iu,
     );
-    expect(unmergedRes.landed).toBe(false);
-    expect(unmergedRes.status).toBe("not_landed");
+    await expect(
+      ux.checkLanded(repoDir, "feat-symlink-obj", "main"),
+    ).rejects.toThrow(/not a valid git common directory/iu);
+    await expect(
+      ux.createCheckpoint(repoDir, "t1", "msg-symlink-obj"),
+    ).rejects.toThrow(/not a valid git common directory/iu);
 
-    const checkpoint = await ux.createCheckpoint(
-      repoDir,
-      "t1",
-      "msg-symlink-obj",
-    );
-    expect(checkpoint.captured_file_count).toBeGreaterThanOrEqual(1);
-
-    // Symlinked objects pointing to a regular file still fails closed.
+    // Symlinked objects pointing to a regular file also fails closed.
     const notADir = path.join(rootDir, "not-a-dir.txt");
     writeFileSync(notADir, "nope\n");
     rmSync(dotGitObjects, { force: true });
@@ -956,9 +960,9 @@ describe("HerdrCoreUxV3Service security hardening", () => {
       /not a valid git common directory/iu,
     );
 
-    // Restore valid objects symlink and verify escaped HEAD symlink still fails closed.
+    // Restore real objects dir and verify escaped HEAD symlink still fails closed.
     rmSync(dotGitObjects, { force: true });
-    symlinkSync(sharedObjectsDir, dotGitObjects);
+    renameSync(sharedObjectsDir, dotGitObjects);
     const escapedHead = path.join(rootDir, "escaped-HEAD");
     writeFileSync(escapedHead, "ref: refs/heads/main\n");
     const dotGitHead = path.join(repoDir, ".git", "HEAD");

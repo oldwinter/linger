@@ -229,10 +229,11 @@ func invokeAgentJSON(handler gin.HandlerFunc, method, target string, body any) *
 	return rec
 }
 
-func TestW1ARegistersAllTenTierCExecutors(t *testing.T) {
+func TestW1ARegistersAllTierCExecutors(t *testing.T) {
 	t.Parallel()
 	app, _ := newW1ATestApp(t, &fakeW1AComputers{}, nil)
 	want := []string{
+		"mcp.tools_baseline.approve",
 		"models.custom.install",
 		"models.custom.remove",
 		"models.download",
@@ -250,7 +251,7 @@ func TestW1ARegistersAllTenTierCExecutors(t *testing.T) {
 	}
 	got := app.cliActions.RegisteredActions()
 	if strings.Join(got, ",") != strings.Join(want, ",") {
-		t.Fatalf("registered Tier C actions=%v want %v", got, want)
+		t.Fatalf("registered Tier C actions (%d)=%v want (%d)=%v", len(got), got, len(want), want)
 	}
 }
 
@@ -1211,5 +1212,102 @@ func TestW1AModelsSourceSwitchHardening717(t *testing.T) {
 	}
 	if maxConcurrent.Load() != 1 {
 		t.Fatalf("maxConcurrent applies = %d, want 1", maxConcurrent.Load())
+	}
+}
+
+func TestW1AModelsByokSelectorLengthRejectedBeforeCardAndApply(t *testing.T) {
+	origLookup := lookupByokHostIPs
+	t.Cleanup(func() { lookupByokHostIPs = origLookup })
+	lookupByokHostIPs = func(_ context.Context, host string) ([]netip.Addr, error) {
+		if host == "api.openai.com" {
+			return []netip.Addr{netip.MustParseAddr("104.18.6.192")}, nil
+		}
+		return nil, errors.New("nxdomain")
+	}
+
+	proto := nodeservicesinternal.ByokProtocolOpenaiChat
+	base := "https://api.openai.com"
+	path := "/v1"
+	endpoint := "/chat/completions"
+	defaultModel := "gpt-4.1-mini"
+	applyCalls := 0
+	computers := &fakeW1AComputers{
+		modelSourceStatus: nodeservicesinternal.ModelSourceStatus{
+			Mode:         nodeservicesinternal.ModelSourceModeByok,
+			Runtime:      nodeservicesinternal.ModelSourceRuntimePi,
+			RuntimeModel: "localmodels-byok/" + defaultModel,
+			Byok: nodeservicesinternal.ByokSummary{
+				Configured: true,
+				KeySaved:   true,
+				Protocol:   &proto,
+				BaseUrl:    &base,
+				Path:       &path,
+				Endpoint:   &endpoint,
+				ModelId:    &defaultModel,
+			},
+		},
+		onApplyModelSource: func(_ nodeservicesinternal.ModelSourceApplyCommand) (nodeservicesinternal.ModelSourceStatus, error) {
+			applyCalls++
+			return nodeservicesinternal.ModelSourceStatus{
+				Mode:         nodeservicesinternal.ModelSourceModeByok,
+				Runtime:      nodeservicesinternal.ModelSourceRuntimePi,
+				RuntimeModel: "localmodels-byok/" + strings.Repeat("x", 104), // 121 chars from legacy daemon
+			}, nil
+		},
+	}
+	app, _ := newW1ATestApp(t, computers, nil)
+	switchCalls := 0
+	app.cliComputerRuntimeSwitcher = func(_ context.Context, _ agentregistry.ComputerRuntimeSwitch) (agentregistry.ComputerRuntimeSwitchResult, error) {
+		switchCalls++
+		return agentregistry.ComputerRuntimeSwitchResult{}, nil
+	}
+
+	// 1. Contract server must reject a 104-char BYOK model_id (121-char qualified
+	//    selector) with HTTP 400 BEFORE creating any confirmation card.
+	overLimitID := strings.Repeat("m", 104)
+	rec := invokeAgentJSON(app.switchAgentModelSource, http.MethodPost, "/api/agent/v1/models/source", map[string]any{
+		"mode":     "byok",
+		"model_id": overLimitID,
+	})
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for 104-char BYOK model_id, got %d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// 2. W1A executor must reject a 104-char BYOK model_id BEFORE calling
+	//    ApplyLocalComputerModelSource or SwitchComputerRuntime.
+	overParams, _ := json.Marshal(modelsSourceSwitchParams{
+		Mode:    "byok",
+		ModelID: overLimitID,
+		OnBusy:  "defer",
+	})
+	res, err := app.modelsSourceSwitchExecutor().Execute(context.Background(), typedcard.ClaimedDecision{}, typedcard.CliActionConfirmationRequest{
+		ComputerID:     "lc_test_1",
+		SponsorActorID: "actor_sponsor_1",
+		Params:         overParams,
+	})
+	if err != nil || res.Status != "failed" {
+		t.Fatalf("expected W1A executor failure for 104-char BYOK model_id, got res=%+v err=%v", res, err)
+	}
+	if applyCalls != 0 || switchCalls != 0 {
+		t.Fatalf("oversized BYOK model_id mutated state: applyCalls=%d switchCalls=%d", applyCalls, switchCalls)
+	}
+
+	// 3. Even if a legacy Daemon returns a 121-char RuntimeModel for a valid 103-char
+	//    request, W1A executor must fail closed before calling SwitchComputerRuntime.
+	okParams, _ := json.Marshal(modelsSourceSwitchParams{
+		Mode:    "byok",
+		ModelID: strings.Repeat("m", 103),
+		OnBusy:  "defer",
+	})
+	res, err = app.modelsSourceSwitchExecutor().Execute(context.Background(), typedcard.ClaimedDecision{}, typedcard.CliActionConfirmationRequest{
+		ComputerID:     "lc_test_1",
+		SponsorActorID: "actor_sponsor_1",
+		Params:         okParams,
+	})
+	if err != nil || res.Status != "failed" {
+		t.Fatalf("expected W1A executor failure when daemon returns 121-char RuntimeModel, got res=%+v err=%v", res, err)
+	}
+	if switchCalls != 0 {
+		t.Fatalf("expected 0 SwitchComputerRuntime calls when daemon returned 121-char RuntimeModel, got %d", switchCalls)
 	}
 }

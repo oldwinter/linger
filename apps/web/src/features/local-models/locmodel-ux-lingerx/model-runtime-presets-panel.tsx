@@ -189,6 +189,7 @@ export function ModelRuntimePresetsPanel({
     "idle",
   );
   const copyTimerRef = useRef<number | undefined>(undefined);
+  const savingInFlightRef = useRef(false);
 
   useEffect(() => {
     setOpen(!isSimpleMode);
@@ -291,7 +292,15 @@ export function ModelRuntimePresetsPanel({
   const reloadDisabled = controlsDisabled || disabled || isLoading;
 
   async function handleSave(applyNow: boolean) {
-    if (!bridgeAvailable || !api?.saveModelPreset || controlsDisabled) return;
+    if (
+      !bridgeAvailable ||
+      !api?.saveModelPreset ||
+      controlsDisabled ||
+      savingInFlightRef.current
+    ) {
+      return;
+    }
+    savingInFlightRef.current = true;
     setSavingMode(applyNow ? "reload" : "next_load");
     setFeedback(null);
     try {
@@ -346,12 +355,21 @@ export function ModelRuntimePresetsPanel({
         tone: "danger",
       });
     } finally {
+      savingInFlightRef.current = false;
       setSavingMode(null);
     }
   }
 
   async function handleRestoreDefaults() {
-    if (!bridgeAvailable || !api?.deleteModelPreset || controlsDisabled) return;
+    if (
+      !bridgeAvailable ||
+      !api?.deleteModelPreset ||
+      controlsDisabled ||
+      savingInFlightRef.current
+    ) {
+      return;
+    }
+    savingInFlightRef.current = true;
     setSavingMode("delete");
     setFeedback(null);
     try {
@@ -396,6 +414,7 @@ export function ModelRuntimePresetsPanel({
         tone: "danger",
       });
     } finally {
+      savingInFlightRef.current = false;
       setSavingMode(null);
     }
   }

@@ -1,6 +1,7 @@
 package app
 
 import (
+	"crypto/tls"
 	"encoding/json"
 	"log/slog"
 	"net/http"
@@ -319,4 +320,205 @@ func TestCORSBlocksAuthenticatedMutationsFromIsolatedAndOpaqueOrigins(t *testing
 	if sameOriginRec.Code != http.StatusNoContent || !mutated {
 		t.Fatalf("same-origin POST status = %d mutated = %v, want 204/true", sameOriginRec.Code, mutated)
 	}
+}
+
+func TestCORSBlocksPreviewOriginWithTrailingDotsAndCaseVariantsOnLogin(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name          string
+		webOrigin     string
+		previewOrigin string
+		attackOrigins []string
+	}{
+		{
+			name:          "cross-site isolated preview origin blocks canonical, trailing-dot, and uppercase+:443 variants",
+			webOrigin:     "https://app.example.com",
+			previewOrigin: "https://preview.example.net",
+			attackOrigins: []string{
+				"https://preview.example.net",
+				"https://preview.example.net.",
+				"https://PREVIEW.EXAMPLE.NET.:443",
+				"https://preview.example.net:443",
+			},
+		},
+		{
+			name:          "same-site non-isolated preview subdomain still blocked on POST /v0/auth/login",
+			webOrigin:     "https://app.example.com",
+			previewOrigin: "https://preview.example.com",
+			attackOrigins: []string{
+				"https://preview.example.com",
+				"https://preview.example.com.",
+				"https://PREVIEW.EXAMPLE.COM.:443",
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := &App{
+				cfg: config.ForTest(func(c *config.Config) {
+					c.PublicWebURL = tc.webOrigin
+					c.DocumentPreviewPublicOrigin = tc.previewOrigin
+					c.CORSAllowedOrigins = []string{tc.webOrigin}
+				}),
+				logger: slog.New(slog.DiscardHandler),
+			}
+			engine := gin.New()
+			engine.Use(a.requestContext(), a.cors())
+			loginCalled := false
+			engine.POST("/v0/auth/login", func(c *gin.Context) {
+				loginCalled = true
+				c.Status(http.StatusOK)
+			})
+			engine.GET("/v0/session", func(c *gin.Context) {
+				c.Status(http.StatusOK)
+			})
+
+			for _, origin := range tc.attackOrigins {
+				loginCalled = false
+				req := httptest.NewRequest(http.MethodPost, "/v0/auth/login", nil)
+				req.Header.Set("Origin", origin)
+				rec := httptest.NewRecorder()
+				engine.ServeHTTP(rec, req)
+				if rec.Code != http.StatusForbidden {
+					t.Fatalf("POST /v0/auth/login with Origin=%q status=%d, want 403", origin, rec.Code)
+				}
+				if loginCalled {
+					t.Fatalf("login handler executed for blocked preview Origin=%q", origin)
+				}
+				var envelope struct {
+					Error struct {
+						Code string `json:"code"`
+					} `json:"error"`
+				}
+				if err := json.Unmarshal(rec.Body.Bytes(), &envelope); err != nil {
+					t.Fatalf("POST /v0/auth/login Origin=%q returned non-JSON body %q: %v", origin, rec.Body.String(), err)
+				}
+				if envelope.Error.Code != "FORBIDDEN" {
+					t.Fatalf("POST /v0/auth/login Origin=%q error.code=%q, want FORBIDDEN", origin, envelope.Error.Code)
+				}
+			}
+
+			// Trailing-dot variant of the allowed Web origin must NOT be granted
+			// credentialed CORS reflection.
+			dotWebReq := httptest.NewRequest(http.MethodGet, "/v0/session", nil)
+			dotWebReq.Header.Set("Origin", tc.webOrigin+".")
+			dotWebRec := httptest.NewRecorder()
+			engine.ServeHTTP(dotWebRec, dotWebReq)
+			if got := dotWebRec.Header().Get("Access-Control-Allow-Origin"); got != "" {
+				t.Fatalf("trailing-dot Web Origin %q unexpectedly granted CORS: %q", tc.webOrigin+".", got)
+			}
+		})
+	}
+}
+
+func TestCORSOriginMatchesRequestAuthorityRequiresTrustedProxyForForwardedProto(t *testing.T) {
+	t.Parallel()
+
+	t.Run("untrusted peer cannot spoof X-Forwarded-Proto https", func(t *testing.T) {
+		a := &App{
+			cfg: config.ForTest(func(c *config.Config) {
+				c.PublicWebURL = "https://other.example.com"
+				c.CORSAllowedOrigins = []string{"https://other.example.com"}
+				c.TrustedProxies = []string{"10.0.0.0/8"}
+			}),
+			logger: slog.New(slog.DiscardHandler),
+		}
+		engine := gin.New()
+		engine.Use(a.requestContext(), a.cors())
+		mutated := false
+		engine.POST("/v0/auth/logout", func(c *gin.Context) {
+			mutated = true
+			c.Status(http.StatusNoContent)
+		})
+
+		req := httptest.NewRequest(http.MethodPost, "/v0/auth/logout", nil)
+		req.Host = "internal.example.net"
+		req.RemoteAddr = "203.0.113.55:44321"
+		req.Header.Set("Origin", "https://internal.example.net")
+		req.Header.Set("X-Forwarded-Proto", "https")
+		req.AddCookie(&http.Cookie{Name: a.cfg.CookieName, Value: "session-token"})
+		rec := httptest.NewRecorder()
+		engine.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden || mutated {
+			t.Fatalf("untrusted peer spoofed X-Forwarded-Proto: status=%d mutated=%v, want 403/false", rec.Code, mutated)
+		}
+		if a.originMatchesRequestAuthority(req, "https://internal.example.net") {
+			t.Fatal("originMatchesRequestAuthority accepted spoofed X-Forwarded-Proto from untrusted peer")
+		}
+	})
+
+	t.Run("empty TrustedProxies ignores X-Forwarded-Proto over plain HTTP", func(t *testing.T) {
+		a := &App{cfg: config.ForTest(func(c *config.Config) {
+			c.TrustedProxies = nil
+		})}
+		req := httptest.NewRequest(http.MethodPost, "/v0/auth/logout", nil)
+		req.Host = "internal.example.net"
+		req.RemoteAddr = "127.0.0.1:44321"
+		req.Header.Set("X-Forwarded-Proto", "https")
+		if a.originMatchesRequestAuthority(req, "https://internal.example.net") {
+			t.Fatal("originMatchesRequestAuthority honored X-Forwarded-Proto with empty TrustedProxies")
+		}
+	})
+
+	t.Run("configured trusted proxy honors rightmost X-Forwarded-Proto hop", func(t *testing.T) {
+		a := &App{
+			cfg: config.ForTest(func(c *config.Config) {
+				c.PublicWebURL = "https://other.example.com"
+				c.CORSAllowedOrigins = []string{"https://other.example.com"}
+				c.TrustedProxies = []string{"10.0.0.0/8", "::1/128"}
+			}),
+			logger: slog.New(slog.DiscardHandler),
+		}
+		engine := gin.New()
+		engine.Use(a.requestContext(), a.cors())
+		mutated := false
+		engine.POST("/v0/auth/logout", func(c *gin.Context) {
+			mutated = true
+			c.Status(http.StatusNoContent)
+		})
+
+		// Client spoofed http before a trusted TLS proxy that appended https.
+		req := httptest.NewRequest(http.MethodPost, "/v0/auth/logout", nil)
+		req.Host = "internal.example.net"
+		req.RemoteAddr = "10.2.3.4:55123"
+		req.Header.Set("Origin", "https://internal.example.net")
+		req.Header.Set("X-Forwarded-Proto", "http, https")
+		req.AddCookie(&http.Cookie{Name: a.cfg.CookieName, Value: "session-token"})
+		rec := httptest.NewRecorder()
+		engine.ServeHTTP(rec, req)
+		if rec.Code != http.StatusNoContent || !mutated {
+			t.Fatalf("trusted proxy X-Forwarded-Proto='http, https' failed: status=%d mutated=%v, want 204/true", rec.Code, mutated)
+		}
+
+		// Client spoofed leading https before a plain-HTTP trusted proxy that appended http.
+		mutated = false
+		spoofedReq := httptest.NewRequest(http.MethodPost, "/v0/auth/logout", nil)
+		spoofedReq.Host = "internal.example.net"
+		spoofedReq.RemoteAddr = "10.2.3.4:55123"
+		spoofedReq.Header.Set("Origin", "https://internal.example.net")
+		spoofedReq.Header.Set("X-Forwarded-Proto", "https, http")
+		spoofedReq.AddCookie(&http.Cookie{Name: a.cfg.CookieName, Value: "session-token"})
+		spoofedRec := httptest.NewRecorder()
+		engine.ServeHTTP(spoofedRec, spoofedReq)
+		if spoofedRec.Code != http.StatusForbidden || mutated {
+			t.Fatalf("trusted proxy X-Forwarded-Proto='https, http' succeeded: status=%d mutated=%v, want 403/false", spoofedRec.Code, mutated)
+		}
+	})
+
+	t.Run("direct TLS satisfies https scheme without TrustedProxies", func(t *testing.T) {
+		a := &App{cfg: config.ForTest(func(c *config.Config) {
+			c.TrustedProxies = nil
+		})}
+		req := httptest.NewRequest(http.MethodPost, "/v0/auth/logout", nil)
+		req.Host = "internal.example.net"
+		req.RemoteAddr = "203.0.113.55:44321"
+		req.TLS = &tls.ConnectionState{}
+		if !a.originMatchesRequestAuthority(req, "https://internal.example.net") {
+			t.Fatal("originMatchesRequestAuthority rejected direct TLS https request")
+		}
+		// Trailing-dot Host must fail closed even over direct TLS.
+		req.Host = "internal.example.net."
+		if a.originMatchesRequestAuthority(req, "https://internal.example.net") {
+			t.Fatal("originMatchesRequestAuthority accepted trailing-dot Host")
+		}
+	})
 }

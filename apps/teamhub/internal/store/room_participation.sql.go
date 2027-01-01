@@ -11,6 +11,74 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+const advanceRoomParticipationEventFloors = `-- name: AdvanceRoomParticipationEventFloors :exec
+INSERT INTO public.room_membership_event_floors(membership_epoch_id, room_id, floor_room_seq, updated_at)
+SELECT membership.membership_epoch_id,
+       target.id,
+       CASE
+         WHEN target.id = $1::text THEN
+           GREATEST(
+             $2::bigint,
+             coalesce((SELECT max(e.room_seq) FROM public.room_events e WHERE e.room_id = target.id AND e.tenant_id = target.tenant_id), 0)::bigint
+           )
+         ELSE
+           coalesce((SELECT max(e.room_seq) FROM public.room_events e WHERE e.room_id = target.id AND e.tenant_id = target.tenant_id), 0)::bigint
+       END,
+       clock_timestamp()
+FROM public.room_members membership
+JOIN public.rooms target
+  ON (
+    target.id = membership.room_id
+    OR (
+      target.parent_room_id = membership.room_id
+      AND target.tenant_id = membership.tenant_id
+      AND target.deleted_at IS NULL
+      AND target.side_chat_kind <> 'btw'
+    )
+  )
+WHERE membership.actor_id = $3::text
+  AND (
+    membership.room_id = $1::text
+    OR membership.room_id IN (
+      SELECT sc.id
+      FROM public.rooms sc
+      WHERE sc.side_chat_of_room_id = $1::text
+        AND sc.deleted_at IS NULL
+        AND sc.deletion_started_at IS NULL
+        AND (
+          sc.side_chat_kind = 'standard'
+          OR (sc.side_chat_kind = 'btw' AND sc.owner_human_actor_id = $4::text)
+        )
+    )
+  )
+ON CONFLICT (membership_epoch_id, room_id) DO UPDATE
+SET floor_room_seq = GREATEST(
+      public.room_membership_event_floors.floor_room_seq,
+      EXCLUDED.floor_room_seq
+    ),
+    updated_at = GREATEST(
+      COALESCE(public.room_membership_event_floors.updated_at, '-infinity'::timestamptz),
+      clock_timestamp()
+    )
+`
+
+type AdvanceRoomParticipationEventFloorsParams struct {
+	RoomID       string `json:"room_id"`
+	RoomSeq      int64  `json:"room_seq"`
+	ActorID      string `json:"actor_id"`
+	HumanActorID string `json:"human_actor_id"`
+}
+
+func (q *Queries) AdvanceRoomParticipationEventFloors(ctx context.Context, arg AdvanceRoomParticipationEventFloorsParams) error {
+	_, err := q.db.Exec(ctx, advanceRoomParticipationEventFloors,
+		arg.RoomID,
+		arg.RoomSeq,
+		arg.ActorID,
+		arg.HumanActorID,
+	)
+	return err
+}
+
 const getRoomParticipationForAccount = `-- name: GetRoomParticipationForAccount :one
 SELECT NOT room_actor_participating(room.id,caller.id)::boolean AS has_left
 FROM rooms room
@@ -29,6 +97,85 @@ func (q *Queries) GetRoomParticipationForAccount(ctx context.Context, arg GetRoo
 	var has_left pgtype.Bool
 	err := row.Scan(&has_left)
 	return has_left, err
+}
+
+const listActiveSideChatIDsForParticipation = `-- name: ListActiveSideChatIDsForParticipation :many
+SELECT id
+FROM public.rooms
+WHERE side_chat_of_room_id = $1::text
+  AND deleted_at IS NULL
+  AND deletion_started_at IS NULL
+  AND (
+    side_chat_kind = 'standard'
+    OR (side_chat_kind = 'btw' AND owner_human_actor_id = $2::text)
+  )
+ORDER BY id ASC
+`
+
+type ListActiveSideChatIDsForParticipationParams struct {
+	ParentRoomID string `json:"parent_room_id"`
+	HumanActorID string `json:"human_actor_id"`
+}
+
+func (q *Queries) ListActiveSideChatIDsForParticipation(ctx context.Context, arg ListActiveSideChatIDsForParticipationParams) ([]string, error) {
+	rows, err := q.db.Query(ctx, listActiveSideChatIDsForParticipation, arg.ParentRoomID, arg.HumanActorID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []string{}
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		items = append(items, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listHumanAnotherMeActorIDs = `-- name: ListHumanAnotherMeActorIDs :many
+SELECT reg.actor_id
+FROM public.agent_registrations reg
+WHERE reg.tenant_id = $1::text
+  AND reg.agent_type = 'anotherme'
+  AND reg.represented_human_actor_id = $2::text
+  AND (
+    reg.status = 'active'
+    OR EXISTS (
+      SELECT 1 FROM public.room_members m
+      WHERE m.tenant_id = reg.tenant_id AND m.actor_id = reg.actor_id
+    )
+  )
+ORDER BY reg.actor_id ASC
+`
+
+type ListHumanAnotherMeActorIDsParams struct {
+	TenantID     string `json:"tenant_id"`
+	HumanActorID string `json:"human_actor_id"`
+}
+
+func (q *Queries) ListHumanAnotherMeActorIDs(ctx context.Context, arg ListHumanAnotherMeActorIDsParams) ([]string, error) {
+	rows, err := q.db.Query(ctx, listHumanAnotherMeActorIDs, arg.TenantID, arg.HumanActorID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []string{}
+	for rows.Next() {
+		var actor_id string
+		if err := rows.Scan(&actor_id); err != nil {
+			return nil, err
+		}
+		items = append(items, actor_id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const listParticipatingRoomsForAccount = `-- name: ListParticipatingRoomsForAccount :many
@@ -63,6 +210,90 @@ func (q *Queries) ListParticipatingRoomsForAccount(ctx context.Context, arg List
 		return nil, err
 	}
 	return items, nil
+}
+
+const reactivateSuspendedMetaContextsForParticipation = `-- name: ReactivateSuspendedMetaContextsForParticipation :exec
+UPDATE public.agent_execution_contexts
+SET target_residency = 'active',
+    state_revision = state_revision + 1,
+    updated_at = clock_timestamp()
+WHERE agent_actor_id = $1::text
+  AND context_kind = 'meta'
+  AND room_id = ANY($2::text[])
+  AND target_residency = 'suspended'
+  AND terminal_reason IS NULL
+`
+
+type ReactivateSuspendedMetaContextsForParticipationParams struct {
+	AgentActorID string   `json:"agent_actor_id"`
+	RoomIds      []string `json:"room_ids"`
+}
+
+func (q *Queries) ReactivateSuspendedMetaContextsForParticipation(ctx context.Context, arg ReactivateSuspendedMetaContextsForParticipationParams) error {
+	_, err := q.db.Exec(ctx, reactivateSuspendedMetaContextsForParticipation, arg.AgentActorID, arg.RoomIds)
+	return err
+}
+
+const refreshRoomMemberJoinedAtForParticipation = `-- name: RefreshRoomMemberJoinedAtForParticipation :exec
+UPDATE public.room_members
+SET joined_at = GREATEST(joined_at, clock_timestamp()),
+    updated_at = GREATEST(updated_at, clock_timestamp())
+WHERE actor_id = $1::text
+  AND (
+    room_id = $2::text
+    OR room_id IN (
+      SELECT sc.id
+      FROM public.rooms sc
+      WHERE sc.side_chat_of_room_id = $2::text
+        AND sc.deleted_at IS NULL
+        AND sc.deletion_started_at IS NULL
+        AND (
+          sc.side_chat_kind = 'standard'
+          OR (sc.side_chat_kind = 'btw' AND sc.owner_human_actor_id = $3::text)
+        )
+    )
+  )
+`
+
+type RefreshRoomMemberJoinedAtForParticipationParams struct {
+	ActorID      string `json:"actor_id"`
+	RoomID       string `json:"room_id"`
+	HumanActorID string `json:"human_actor_id"`
+}
+
+func (q *Queries) RefreshRoomMemberJoinedAtForParticipation(ctx context.Context, arg RefreshRoomMemberJoinedAtForParticipationParams) error {
+	_, err := q.db.Exec(ctx, refreshRoomMemberJoinedAtForParticipation, arg.ActorID, arg.RoomID, arg.HumanActorID)
+	return err
+}
+
+const setBtwSideChatParticipationReadStates = `-- name: SetBtwSideChatParticipationReadStates :exec
+INSERT INTO public.room_member_states(room_id,actor_id,read_through_room_seq,left_at,left_room_seq,participation_epoch_id)
+SELECT child.id,$1,child.next_room_seq,CASE WHEN $2::boolean THEN clock_timestamp() ELSE NULL END,child.next_room_seq,membership.membership_epoch_id
+FROM public.rooms child
+JOIN public.room_members membership ON membership.room_id=child.id AND membership.actor_id=$1
+WHERE child.side_chat_of_room_id=$3::text
+  AND child.side_chat_kind='btw'
+  AND child.owner_human_actor_id=$4::text
+  AND child.deleted_at IS NULL
+  AND child.deletion_started_at IS NULL
+ON CONFLICT (room_id,actor_id) DO UPDATE SET left_room_seq=excluded.left_room_seq,left_at=excluded.left_at,participation_epoch_id=excluded.participation_epoch_id,read_through_room_seq=greatest(room_member_states.read_through_room_seq,excluded.read_through_room_seq)
+`
+
+type SetBtwSideChatParticipationReadStatesParams struct {
+	ActorID      string `json:"actor_id"`
+	HasLeft      bool   `json:"has_left"`
+	RoomID       string `json:"room_id"`
+	HumanActorID string `json:"human_actor_id"`
+}
+
+func (q *Queries) SetBtwSideChatParticipationReadStates(ctx context.Context, arg SetBtwSideChatParticipationReadStatesParams) error {
+	_, err := q.db.Exec(ctx, setBtwSideChatParticipationReadStates,
+		arg.ActorID,
+		arg.HasLeft,
+		arg.RoomID,
+		arg.HumanActorID,
+	)
+	return err
 }
 
 const setRoomParticipation = `-- name: SetRoomParticipation :exec

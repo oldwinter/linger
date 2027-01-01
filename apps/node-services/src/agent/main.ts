@@ -72,6 +72,7 @@ export interface AgentRoleHost extends ProcessControl {
 /** Starts the Agent Service on the shared listener. Its model call
  * runs background prompts on Local Computers; it is absent without them. */
 export async function startAgentService(host: AgentRoleHost): Promise<{
+  exchangeChannel?: RunnerGateway["exchangeChannel"];
   modelCall?: ModelCall;
   companionLocalTts?: CompanionLocalTtsSynthesizer;
   modelQueueHealth?: (computerId?: string) => ModelQueueHealth;
@@ -162,6 +163,9 @@ export async function startAgentService(host: AgentRoleHost): Promise<{
             modelQueueConcurrency: config.modelQueueConcurrency,
             localSpeech: config.localSpeech,
             logDirectory: config.logDirectory,
+            ...(host.hybridRouterBridge
+              ? { hybridRouterBridge: host.hybridRouterBridge }
+              : {}),
             onModelInvokeUsage: (report) => {
               teamHubModelInvokeUsage(report);
               host.hybridRouterBridge?.()?.recordModelInvokeUsage(report);
@@ -226,6 +230,9 @@ export async function startAgentService(host: AgentRoleHost): Promise<{
           logger: modelCallLogger,
         }),
         logger: modelCallLogger,
+        ...(host.hybridRouterBridge
+          ? { hybridRouterBridge: host.hybridRouterBridge }
+          : {}),
         callLog: createModelCallLog({
           directory: join(config.home, "model-calls"),
           logger: modelCallLogger,
@@ -244,6 +251,9 @@ export async function startAgentService(host: AgentRoleHost): Promise<{
         logger: soulGrowthLogger,
       }),
       ...(modelCall ? { modelCall } : {}),
+      ...(host.hybridRouterBridge
+        ? { hybridRouterBridge: host.hybridRouterBridge }
+        : {}),
       ...(runnerGateway
         ? {
             getLocalModelsSnapshot: (computerId) =>
@@ -279,6 +289,9 @@ export async function startAgentService(host: AgentRoleHost): Promise<{
       disableMemoryMaintenance: config.disableMemoryMaintenance,
       waitingBackgroundIdleTimeoutMs: config.waitingBackgroundIdleTimeoutMs,
       ...(modelCall ? { modelCall } : {}),
+      ...(host.hybridRouterBridge
+        ? { hybridRouterBridge: host.hybridRouterBridge }
+        : {}),
       soulGrowth: soulGrowthService,
       serviceToken,
       inboundServiceToken,
@@ -308,6 +321,9 @@ export async function startAgentService(host: AgentRoleHost): Promise<{
       : undefined;
 
     return {
+      ...(runnerGateway
+        ? { exchangeChannel: runnerGateway.exchangeChannel.bind(runnerGateway) }
+        : {}),
       ...(modelCall ? { modelCall } : {}),
       ...(companionLocalTts ? { companionLocalTts } : {}),
       ...(modelQueueHealth ? { modelQueueHealth } : {}),

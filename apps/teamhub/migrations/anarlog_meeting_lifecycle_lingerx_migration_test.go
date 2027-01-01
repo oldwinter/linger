@@ -9,17 +9,17 @@ import (
 func TestAnarlogMeetingLifecycleMigrationUpAndDown(t *testing.T) {
 	t.Parallel()
 
-	raw, err := os.ReadFile("01052_anarlog_meeting_lifecycle_lingerx.sql")
+	raw, err := os.ReadFile("01064_anarlog_meeting_lifecycle_lingerx.sql")
 	if err != nil {
-		t.Fatalf("read 01052_anarlog_meeting_lifecycle_lingerx.sql: %v", err)
+		t.Fatalf("read 01064_anarlog_meeting_lifecycle_lingerx.sql: %v", err)
 	}
 	content := string(raw)
 	upPart, downPart, ok := strings.Cut(content, "-- +goose Down")
 	if !ok {
-		t.Fatal("01052_anarlog_meeting_lifecycle_lingerx.sql missing -- +goose Down section")
+		t.Fatal("01064_anarlog_meeting_lifecycle_lingerx.sql missing -- +goose Down section")
 	}
 	if !strings.Contains(upPart, "-- +goose Up") {
-		t.Fatal("01052_anarlog_meeting_lifecycle_lingerx.sql missing -- +goose Up header")
+		t.Fatal("01064_anarlog_meeting_lifecycle_lingerx.sql missing -- +goose Up header")
 	}
 
 	for _, needle := range []string{
@@ -43,6 +43,7 @@ func TestAnarlogMeetingLifecycleMigrationUpAndDown(t *testing.T) {
 		"CREATE TABLE public.meeting_capture_segments",
 		"CREATE UNIQUE INDEX meeting_capture_segments_one_active_idx",
 		"ADD COLUMN capture_segment_id text NULL",
+		"AND capture.hidden_at IS NULL",
 		"AS effective_transcript_updated_at",
 	} {
 		if !strings.Contains(upPart, needle) {
@@ -52,6 +53,7 @@ func TestAnarlogMeetingLifecycleMigrationUpAndDown(t *testing.T) {
 
 	for _, needle := range []string{
 		"DROP VIEW memory_source.meeting_summary_inputs;",
+		"AND capture.hidden_at IS NULL",
 		"DROP COLUMN IF EXISTS capture_segment_id",
 		"DROP TABLE IF EXISTS public.meeting_capture_segments",
 		"DROP TABLE IF EXISTS public.meeting_pre_briefs",

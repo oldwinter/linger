@@ -116,6 +116,13 @@ WHERE wiki.tenant_id = $2
   AND wiki.owner_actor_id = $3
   AND wiki.deleted_at IS NULL
   AND page.page_key = lower(btrim($4))
+  AND NOT EXISTS (
+    SELECT 1
+    FROM public.enterprise_memberships em
+    WHERE em.tenant_id = caller.tenant_id
+      AND em.status <> 'active'
+      AND (em.actor_id = caller.id OR (caller.account_id IS NOT NULL AND em.account_id = caller.account_id))
+  )
 LIMIT 1`, accountID, tenantID, humanActorID, pageKey).Scan(&resolvedKey, &docID, &title)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ZoneWikiRef{}, fmt.Errorf("%w: wiki_page %s", ErrWikiRefNotFound, pageKey)
@@ -236,6 +243,13 @@ WHERE wiki.tenant_id = $2
   AND ($3 = '' OR wiki.owner_actor_id = $3)
   AND wiki.deleted_at IS NULL
   AND page.page_key = lower(btrim($4))
+  AND NOT EXISTS (
+    SELECT 1
+    FROM public.enterprise_memberships em
+    WHERE em.tenant_id = caller.tenant_id
+      AND em.status <> 'active'
+      AND (em.actor_id = caller.id OR (caller.account_id IS NOT NULL AND em.account_id = caller.account_id))
+  )
 LIMIT 1`, accountID, tenantID, humanActorID, ref.WikiPageKey).Scan(&resolvedKey, &docID, &title, &content)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ZoneWikiRefContent{}, false, nil

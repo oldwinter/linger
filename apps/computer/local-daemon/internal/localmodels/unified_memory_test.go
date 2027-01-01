@@ -3,6 +3,7 @@ package localmodels
 import (
 	"context"
 	"encoding/json"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -49,6 +50,112 @@ func TestUnifiedMemoryBudgetAndConcurrencyLimits(t *testing.T) {
 	}
 	if got := b64.MaxSafeConcurrency(20<<30, 4); got != 4 {
 		t.Fatalf("64 GiB MaxSafeConcurrency(20GB, 4) = %d, want 4", got)
+	}
+}
+
+func TestMulPercentFloor(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		v    uint64
+		pct  uint64
+		want uint64
+	}{
+		{0, 85, 0},
+		{1, 85, 0},
+		{2, 85, 1},
+		{99, 85, 84},
+		{100, 85, 85},
+		{19_069_665_280, 85, 16_209_215_488},
+		{math.MaxUint64/85 + 1, 85, ((math.MaxUint64/85+1)/100)*85 + ((((math.MaxUint64/85 + 1) % 100) * 85) / 100)},
+		{math.MaxUint64, 0, 0},
+		{math.MaxUint64, 85, 15_679_732_462_653_118_872},
+		{math.MaxUint64, 100, math.MaxUint64},
+		{math.MaxUint64, 150, math.MaxUint64},
+	}
+	for _, tc := range cases {
+		if got := mulPercentFloor(tc.v, tc.pct); got != tc.want {
+			t.Errorf("mulPercentFloor(%d, %d) = %d, want %d", tc.v, tc.pct, got, tc.want)
+		}
+	}
+}
+
+func TestUnifiedMemoryBudgetOverflowAndLowCeilingGuards(t *testing.T) {
+	t.Parallel()
+
+	// Zero total memory stays unconstrained and leaves SafeCeiling at zero.
+	bZero := ComputeUnifiedMemoryBudget(0, 16<<30)
+	if bZero.SafeCeiling != 0 || bZero.Constrained24GB {
+		t.Errorf("ComputeUnifiedMemoryBudget(0, 16GiB) = %+v, want zero SafeCeiling and Constrained24GB=false", bZero)
+	}
+	if got := bZero.MaxSafeConcurrency(10<<30, 4); got != 4 {
+		t.Errorf("zero-total MaxSafeConcurrency(10GiB, 4) = %d, want 4", got)
+	}
+
+	// Huge Metal working set must never overflow uint64 and wrap below 15 GiB.
+	b24Wrap := ComputeUnifiedMemoryBudget(24<<30, math.MaxUint64/85+2)
+	if b24Wrap.SafeCeiling != UnifiedMemory24GiBSafeCeilingBytes {
+		t.Errorf("ComputeUnifiedMemoryBudget(24GiB, MaxUint64/85+2).SafeCeiling = %d, want %d", b24Wrap.SafeCeiling, UnifiedMemory24GiBSafeCeilingBytes)
+	}
+
+	b24Max := ComputeUnifiedMemoryBudget(24<<30, math.MaxUint64)
+	if b24Max.SafeCeiling != UnifiedMemory24GiBSafeCeilingBytes {
+		t.Errorf("ComputeUnifiedMemoryBudget(24GiB, MaxUint64).SafeCeiling = %d, want %d", b24Max.SafeCeiling, UnifiedMemory24GiBSafeCeilingBytes)
+	}
+
+	// Huge total + huge Metal working set must preserve exact floor(85% of MaxUint64).
+	const wantMax85 uint64 = 15_679_732_462_653_118_872
+	bMax := ComputeUnifiedMemoryBudget(math.MaxUint64, math.MaxUint64)
+	if bMax.SafeCeiling != wantMax85 {
+		t.Errorf("ComputeUnifiedMemoryBudget(MaxUint64, MaxUint64).SafeCeiling = %d, want %d", bMax.SafeCeiling, wantMax85)
+	}
+
+	// Tiny Metal working set (1 byte -> floor(85%)=0) does not zero out tier ceiling.
+	b24TinyMetal := ComputeUnifiedMemoryBudget(24<<30, 1)
+	if b24TinyMetal.SafeCeiling != UnifiedMemory24GiBSafeCeilingBytes {
+		t.Errorf("ComputeUnifiedMemoryBudget(24GiB, 1).SafeCeiling = %d, want %d", b24TinyMetal.SafeCeiling, UnifiedMemory24GiBSafeCeilingBytes)
+	}
+
+	// MaxSafeConcurrency must not wrap modelBytes + reserve on uint64 overflow.
+	b24 := ComputeUnifiedMemoryBudget(24<<30, 19_069_665_280)
+	if got := b24.MaxSafeConcurrency(math.MaxUint64, 4); got != 1 {
+		t.Errorf("24 GiB MaxSafeConcurrency(MaxUint64, 4) = %d, want 1", got)
+	}
+	if got := b24.MaxSafeConcurrency(math.MaxUint64-UnifiedMemoryConcurrencyReserveBytes+1, 4); got != 1 {
+		t.Errorf("24 GiB MaxSafeConcurrency(MaxUint64-reserve+1, 4) = %d, want 1", got)
+	}
+
+	// Exact boundary: SafeCeiling - reserve fits concurrency 2; +1 byte caps to 1.
+	boundary := b24.SafeCeiling - UnifiedMemoryConcurrencyReserveBytes
+	if got := b24.MaxSafeConcurrency(boundary, 4); got != 2 {
+		t.Errorf("24 GiB MaxSafeConcurrency(SafeCeiling-reserve, 4) = %d, want 2", got)
+	}
+	if got := b24.MaxSafeConcurrency(boundary+1, 4); got != 1 {
+		t.Errorf("24 GiB MaxSafeConcurrency(SafeCeiling-reserve+1, 4) = %d, want 1", got)
+	}
+
+	// Low ceiling (<= reserve) must cap to 1 even when modelBytes == 0.
+	bLow := ComputeUnifiedMemoryBudget(24<<30, 3<<30)
+	if got := bLow.MaxSafeConcurrency(0, 4); got != 1 {
+		t.Errorf("24 GiB low-ceiling (3 GiB Metal) MaxSafeConcurrency(0, 4) = %d, want 1", got)
+	}
+	if got := bLow.MaxSafeConcurrency(1<<30, 4); got != 1 {
+		t.Errorf("24 GiB low-ceiling (3 GiB Metal) MaxSafeConcurrency(1GiB, 4) = %d, want 1", got)
+	}
+
+	// Exact reserve ceiling (SafeCeiling == UnifiedMemoryConcurrencyReserveBytes) also caps to 1.
+	bExactReserve := UnifiedMemoryBudget{
+		TotalBytes:      24 << 30,
+		SafeCeiling:     UnifiedMemoryConcurrencyReserveBytes,
+		Constrained24GB: true,
+	}
+	if got := bExactReserve.MaxSafeConcurrency(0, 4); got != 1 {
+		t.Errorf("24 GiB SafeCeiling==reserve MaxSafeConcurrency(0, 4) = %d, want 1", got)
+	}
+	if got := bExactReserve.MaxSafeConcurrency(0, 0); got != 0 {
+		t.Errorf("MaxSafeConcurrency(0, 0) = %d, want 0", got)
+	}
+	if got := bExactReserve.MaxSafeConcurrency(0, 1); got != 1 {
+		t.Errorf("MaxSafeConcurrency(0, 1) = %d, want 1", got)
 	}
 }
 
@@ -210,13 +317,20 @@ func TestOMLXIdleUnloadStallHealthAndNonBlockingConcurrency(t *testing.T) {
 		t.Fatalf("idleTTLSetting = %d, want 300", gotTTL)
 	}
 
-	// Two-level health check: healthy initially, then /admin/api/activity stall makes IsLoadedHealthy=false even though /health is 200.
+	// Two-level health check: healthy initially; a first poll carrying only
+	// wall-clock oldest_active_seconds without last_activity_age_seconds sets a
+	// watermark without false-killing, and sustained zero-progress past
+	// StallTimeout makes IsLoadedHealthy=false even though /health is 200.
 	if !library.IsLoadedHealthy(context.Background(), qwen.PiModel) {
 		t.Fatal("IsLoadedHealthy = false before stall, want true")
 	}
 	mu.Lock()
 	stalled = true
 	mu.Unlock()
+	if !library.IsLoadedHealthy(context.Background(), qwen.PiModel) {
+		t.Fatal("IsLoadedHealthy = false on first active poll with wall-clock oldest_active_seconds only, want true")
+	}
+	clock.Advance(31 * time.Second)
 	if library.IsLoadedHealthy(context.Background(), qwen.PiModel) {
 		t.Fatal("IsLoadedHealthy = true while /admin/api/activity reports stalled inference loop, want false")
 	}

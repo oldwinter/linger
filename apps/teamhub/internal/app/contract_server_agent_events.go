@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/klauspost/compress/gzhttp"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentauth"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/collaboration"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/realtime"
@@ -100,6 +101,34 @@ func agentEventStreamWorkExpired(streamCtx context.Context, streamWorkDeadline, 
 	return streamCtx.Err() != nil || !now.Before(streamWorkDeadline)
 }
 
+var agentEventStreamHeaderKeys = [...]string{
+	http.CanonicalHeaderKey(gzhttp.HeaderNoCompression),
+	"Content-Type",
+	"Cache-Control",
+	"X-Accel-Buffering",
+	"X-Content-Type-Options",
+}
+
+func snapshotAgentEventStreamHeaders(h http.Header) map[string][]string {
+	prev := make(map[string][]string, len(agentEventStreamHeaderKeys))
+	for _, key := range agentEventStreamHeaderKeys {
+		if vals, ok := h[key]; ok {
+			prev[key] = slices.Clone(vals)
+		}
+	}
+	return prev
+}
+
+func restoreAgentEventStreamHeaders(h http.Header, prev map[string][]string) {
+	for _, key := range agentEventStreamHeaderKeys {
+		if vals, ok := prev[key]; ok {
+			h[key] = vals
+			continue
+		}
+		h.Del(key)
+	}
+}
+
 func (a *App) streamAgentEvents(c *gin.Context) {
 	params := contractParams[teamhubagentapi.StreamAgentEventsParams](c)
 
@@ -130,10 +159,14 @@ func (a *App) streamAgentEvents(c *gin.Context) {
 	streamCtx, cancelStream := context.WithDeadline(baseStreamCtx, streamWorkDeadline)
 	defer cancelStream()
 	// Check the monotonic streamWorkDeadline synchronously alongside
-	// streamCtx.Err() so scheduler lag in context.WithDeadline's async timer
-	// goroutine can never commit HTTP 200 or start work past streamWorkDeadline.
+	// streamCtx.Err() and StopStreams so scheduler lag in context.WithDeadline
+	// or context.AfterFunc goroutines can never commit HTTP 200 or write a
+	// subsequent frame past streamWorkDeadline.
 	streamWorkExpired := func() bool {
-		return baseStreamCtx.Err() != nil || agentEventStreamWorkExpired(streamCtx, streamWorkDeadline, time.Now())
+		return reqCtx.Err() != nil ||
+			(a.streamsDone != nil && a.streamsDone.Err() != nil) ||
+			baseStreamCtx.Err() != nil ||
+			agentEventStreamWorkExpired(streamCtx, streamWorkDeadline, time.Now())
 	}
 
 	if reqCtx.Err() != nil {
@@ -286,19 +319,21 @@ func (a *App) streamAgentEvents(c *gin.Context) {
 	// (deadline = streamDeadline - writeCutoff) and the synchronous wall clock
 	// to be before streamWorkDeadline AND the first write slot to be prepared
 	// within streamDeadline. Re-check cancellation and streamWorkDeadline AFTER
-	// prepareWriteUntil (which calls SetWriteDeadline) so a concurrent
-	// StopStreams or streamWorkDeadline expiry during SetWriteDeadline returns
-	// HTTP 503 cleanly instead of committing HTTP 200 headers even if
+	// prepareWriteUntil (which calls SetWriteDeadline) AND again right after
+	// response header preparation immediately before committing HTTP 200, so a
+	// concurrent StopStreams or streamWorkDeadline expiry during SetWriteDeadline
+	// or header preparation returns HTTP 503 cleanly instead of HTTP 200 even if
 	// context.WithDeadline's async timer goroutine has not yet fired.
 	if reqCtx.Err() != nil {
 		writer.detach()
 		return
 	}
 	if streamWorkExpired() || !writer.prepareWriteUntil(streamDeadline) {
-		writer.detach()
 		if reqCtx.Err() != nil {
+			writer.detach()
 			return
 		}
+		writer.detachForError()
 		a.writeAgentAPIError(c, http.StatusServiceUnavailable, teamhubagentapi.AgentApiErrorCodeDependencyUnavailable, "Event stream initialization timed out")
 		return
 	}
@@ -307,22 +342,41 @@ func (a *App) streamAgentEvents(c *gin.Context) {
 		return
 	}
 	if streamWorkExpired() {
-		writer.detach()
 		if reqCtx.Err() != nil {
+			writer.detach()
 			return
 		}
+		writer.detachForError()
 		a.writeAgentAPIError(c, http.StatusServiceUnavailable, teamhubagentapi.AgentApiErrorCodeDependencyUnavailable, "Event stream initialization timed out")
 		return
 	}
-	defer writer.Close()
 
-	// Bypass gzhttp compression buffering and emit the prepared initial
-	// heartbeat frame so gzhttp and proxies deliver HTTP 200 headers promptly.
+	// Bypass gzhttp compression buffering and stage streaming response headers
+	// before the final pre-commit deadline check so expiry during header prep
+	// restores headers and returns HTTP 503 instead of committing HTTP 200.
+	priorHeaders := snapshotAgentEventStreamHeaders(c.Writer.Header())
 	sendAsStored(c)
 	c.Header("Content-Type", "application/x-ndjson")
 	c.Header("Cache-Control", "no-store")
 	c.Header("X-Accel-Buffering", "no")
 	c.Header("X-Content-Type-Options", "nosniff")
+	if reqCtx.Err() != nil {
+		restoreAgentEventStreamHeaders(c.Writer.Header(), priorHeaders)
+		writer.detach()
+		return
+	}
+	if streamWorkExpired() {
+		restoreAgentEventStreamHeaders(c.Writer.Header(), priorHeaders)
+		if reqCtx.Err() != nil {
+			writer.detach()
+			return
+		}
+		writer.detachForError()
+		a.writeAgentAPIError(c, http.StatusServiceUnavailable, teamhubagentapi.AgentApiErrorCodeDependencyUnavailable, "Event stream initialization timed out")
+		return
+	}
+	defer writer.Close()
+
 	c.Status(http.StatusOK)
 	if !writer.writePreparedLine(initLine) {
 		return
@@ -336,7 +390,14 @@ func (a *App) streamAgentEvents(c *gin.Context) {
 		if err != nil {
 			return false
 		}
-		return writer.writeLineUntil(encoded, streamDeadline)
+		if streamWorkExpired() || !writer.prepareWriteUntil(streamDeadline) {
+			return false
+		}
+		if streamWorkExpired() {
+			writer.finishWrite()
+			return false
+		}
+		return writer.writePreparedLine(encoded)
 	}
 
 	heartbeat := time.NewTimer(heartbeatDur)

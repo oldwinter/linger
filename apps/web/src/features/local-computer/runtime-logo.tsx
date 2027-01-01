@@ -4,6 +4,7 @@ import type { TeamHubLocalRuntimeType } from "@/features/teamhub/teamhub-types";
 import { cn } from "@/lib/cn";
 
 const LOCAL_RUNTIME_TYPES = new Set<string>([
+  "acp",
   "antigravity",
   "claude",
   "codex",
@@ -16,13 +17,14 @@ const LOCAL_RUNTIME_TYPES = new Set<string>([
 ]);
 
 const MONOCHROME_RUNTIMES: ReadonlySet<TeamHubLocalRuntimeType> = new Set([
+  "acp",
   "codex",
   "cursor",
   "opencode",
   "pi",
 ]);
 
-/** Type guard for the 9 authoritative local Harness Runtime identifiers. */
+/** Type guard for the 10 authoritative local Harness Runtime identifiers. */
 export function isLocalRuntimeType(
   value: string,
 ): value is TeamHubLocalRuntimeType {
@@ -54,7 +56,7 @@ const HERMES_EYE_PATH =
   "M8.4 9.4L9.3 9.4L9.8 9.7L8.9 9.5L10.9 10.3L9.9 11.3L8.3 11.3L8 11.1L9.3 11.2L10.2 10.6L9.8 10.3L9.4 11L8.8 11L8.6 10.1L8.1 10.5L7.9 10.4L8 9.9L7.8 9.9Z";
 
 /**
- * Offline inline SVG brand marks for the 9 authoritative Harness Runtimes.
+ * Offline inline SVG brand marks for the 10 authoritative Harness Runtimes.
  * Monochrome marks inherit `currentColor` for crisp Light / Town Dark / OLED
  * rendering without CSS filter inversion; gradient marks use `useId()` to keep
  * definitions collision-free when multiple icons mount on the same page.
@@ -102,6 +104,28 @@ function RuntimeLogoGlyph({
   readonly uid: string;
 }) {
   switch (type) {
+    case "acp":
+      return (
+        <>
+          <rect
+            height="18"
+            rx="4"
+            stroke="currentColor"
+            strokeWidth="2"
+            width="18"
+            x="3"
+            y="3"
+          />
+          <path
+            d="M8 9.5L11 12L8 14.5M12.5 14.5H16"
+            stroke="currentColor"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            strokeWidth="2"
+          />
+        </>
+      );
+
     case "antigravity": {
       const flowId = `${uid}-ag-flow`;
       const baseId = `${uid}-ag-base`;

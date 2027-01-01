@@ -52,6 +52,7 @@ import {
 } from "../shared/teach-task.js";
 import { WRAPPED_IPC } from "../shared/wrapped.js";
 import { createSoulGrowthPreloadApi } from "../shared/soul-growth-lingerx.js";
+import { createLocalModelsUxPreloadApi } from "../shared/local-models-ux-api.js";
 import { REARVIEW_IPC } from "../shared/rearview-lingerx.js";
 
 // Sandboxed preload: exposes only window.lingerDesktop, never ipcRenderer.
@@ -501,6 +502,12 @@ const api: LingerDesktopApi = {
       };
     },
   },
+  plugins: {
+    marketplace: (computerId, request) =>
+      ipcRenderer.invoke(IPC.pluginMarketplace, computerId, request),
+    importZip: (computerId) =>
+      ipcRenderer.invoke(IPC.pluginImportZip, computerId),
+  },
   ...(process.platform === "darwin"
     ? {
         permissions: {
@@ -729,28 +736,7 @@ const api: LingerDesktopApi = {
       ipcRenderer.invoke(IPC.unifiedGatewayUnloadModel, modelId),
     getMetrics: () => ipcRenderer.invoke(IPC.unifiedGatewayMetrics),
   },
-  localModelsUx: {
-    getEngineLogs: (request) =>
-      ipcRenderer.invoke(IPC.localModelsUxGetEngineLogs, request),
-    resetDefaults: (request) =>
-      ipcRenderer.invoke(IPC.localModelsUxResetDefaults, request),
-    getModelPreset: (request) =>
-      ipcRenderer.invoke(IPC.localModelsUxGetModelPreset, request),
-    saveModelPreset: (request) =>
-      ipcRenderer.invoke(IPC.localModelsUxSaveModelPreset, request),
-    deleteModelPreset: (request) =>
-      ipcRenderer.invoke(IPC.localModelsUxDeleteModelPreset, request),
-    getModelStorage: () => ipcRenderer.invoke(IPC.localModelsUxGetModelStorage),
-    preflightRelocate: (request) =>
-      ipcRenderer.invoke(IPC.localModelsUxPreflightRelocate, request),
-    relocateModels: (request) =>
-      ipcRenderer.invoke(IPC.localModelsUxRelocateModels, request),
-    cancelRelocateModels: () =>
-      ipcRenderer.invoke(IPC.localModelsUxCancelRelocate),
-    trashDeleteModel: (request) =>
-      ipcRenderer.invoke(IPC.localModelsUxTrashDeleteModel, request),
-    pickModelsDir: () => ipcRenderer.invoke(IPC.localModelsUxPickModelsDir),
-  },
+  localModelsUx: createLocalModelsUxPreloadApi(ipcRenderer),
   gatewayMode: {
     getState: () => ipcRenderer.invoke(GATEWAY_MODE_IPC.getState),
     checkBusy: () => ipcRenderer.invoke(GATEWAY_MODE_IPC.checkBusy),

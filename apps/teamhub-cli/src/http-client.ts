@@ -178,15 +178,23 @@ export function createTeamHubClient(
           envelope && typeof envelope.code === "string"
             ? envelope.code.toLowerCase()
             : undefined;
-        // TeamHub's upgrade write fence middleware rejects requests BEFORE
-        // executing any route handler (503 + Retry-After + code:
-        // "service_upgrading"). Because the write definitely did not execute,
-        // bounded retry is safe even for mutating requests with an operationId,
-        // and exhaustion throws an explicit retryable `service_upgrading` error
-        // rather than `outcome_unknown`.
-        if (
+        const writeFenceHeader = response.headers
+          .get("x-teamhub-write-fence")
+          ?.trim()
+          .toLowerCase();
+        const isWriteFenceRejection =
           response.status === 503 &&
-          normalizedCode === "service_upgrading" &&
+          (normalizedCode === "service_upgrading" ||
+            writeFenceHeader === "upgrading");
+        // TeamHub's upgrade write fence middleware rejects requests BEFORE
+        // executing any route handler (503 + Retry-After + either code
+        // "service_upgrading" or X-TeamHub-Write-Fence: upgrading). Because the
+        // write definitely did not execute, bounded retry is safe even for
+        // mutating requests with an operationId, and exhaustion throws an
+        // explicit retryable error with dispatched=false rather than
+        // `outcome_unknown`.
+        if (
+          isWriteFenceRejection &&
           repeatable &&
           attempt < maxUpgradeRetries &&
           !effectiveSignal.aborted
@@ -203,7 +211,7 @@ export function createTeamHubClient(
             continue;
           } catch {
             // Aborted while waiting for upgrade; fall through and throw explicit
-            // `service_upgrading` error rather than `outcome_unknown`.
+            // retryable error with dispatched=false rather than `outcome_unknown`.
           }
         }
         if (envelope && normalizedCode) {
@@ -228,13 +236,14 @@ export function createTeamHubClient(
                 : undefined;
           const retryable =
             explicitRetryable ??
-            isRetryableRemoteError(normalizedCode, response.status);
+            (isWriteFenceRejection ||
+              isRetryableRemoteError(normalizedCode, response.status));
           const dispatched =
             explicitDispatched ??
             (normalizedCode === "tool_execution_failed" ||
               (operationId !== null &&
                 response.status >= 500 &&
-                normalizedCode !== "service_upgrading" &&
+                !isWriteFenceRejection &&
                 normalizedCode !== "outbound_circuit_open"));
           throw new CliError(
             // Some routes send UPPER_SNAKE. A code this build does not know
@@ -304,8 +313,12 @@ export function createTeamHubClient(
           `TeamHub request failed (HTTP ${response.status}).`,
           {
             http_status: response.status,
-            retryable: RETRYABLE_HTTP_STATUSES.has(response.status),
-            dispatched: Boolean(operationId && response.status >= 500),
+            retryable:
+              isWriteFenceRejection ||
+              RETRYABLE_HTTP_STATUSES.has(response.status),
+            dispatched: Boolean(
+              operationId && response.status >= 500 && !isWriteFenceRejection,
+            ),
             ...(retryAfterSeconds !== undefined
               ? { retry_after_seconds: retryAfterSeconds }
               : {}),

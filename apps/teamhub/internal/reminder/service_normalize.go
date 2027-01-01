@@ -319,6 +319,9 @@ func (s *Service) normalizeCreateInput(input CreateInput) (normalizedCreateInput
 		if !isValidRoutineID(strings.TrimSpace(input.TrackingItemID)) || purpose == "" || hasInvalidRoutineText(purpose) || utf8.RuneCountInString(purpose) > 500 {
 			return normalizedCreateInput{}, ErrInvalid
 		}
+		if err := validateTrackingGoal(purpose, precheckCommand, cadence.Kind, resultsToMode); err != nil {
+			return normalizedCreateInput{}, err
+		}
 		trackingID = pgtype.Text{String: input.TrackingItemID, Valid: true}
 		trackingPurpose = pgtype.Text{String: purpose, Valid: true}
 	}

@@ -17,6 +17,7 @@ import type {
   CredentialVaultKind,
   CredentialVaultSaveInput,
 } from "./desktop-bridge";
+import { isValidVaultSaveInput } from "./vault-normalize";
 
 const CONTACT_FIELD_KEYS = [
   { key: "full_name", label: m.contactFullName, type: "text" },
@@ -86,6 +87,7 @@ export function CredentialVaultEntryDialog({
   const totpInputRef = useRef<HTMLInputElement | null>(null);
   const secretInputsRef = useRef<Set<HTMLInputElement>>(new Set());
   const savingRef = useRef(false);
+  const mountedRef = useRef(true);
   const [totpDigits, setTotpDigits] = useState<6 | 8>(
     editingEntry?.totp_digits === 8 ? 8 : 6,
   );
@@ -119,8 +121,10 @@ export function CredentialVaultEntryDialog({
   };
 
   useEffect(() => {
+    mountedRef.current = true;
     const inputs = secretInputsRef.current;
     return () => {
+      mountedRef.current = false;
       for (const el of inputs) {
         el.value = "";
       }
@@ -180,30 +184,46 @@ export function CredentialVaultEntryDialog({
         : {}),
     };
 
+    if (!isValidVaultSaveInput(input)) {
+      setError(t(uxr.vaultSaveFailedFallback));
+      savingRef.current = false;
+      return;
+    }
+
     setBusy(true);
     try {
       await onSave(input);
       clearSecretInputs();
-      onClose();
+      if (mountedRef.current) {
+        onClose();
+      }
     } catch (cause) {
       // Preserve typed password / TOTP inputs on save failure so the user can
       // fix validation or network errors and retry without re-typing secrets.
-      setError(errorMessage(cause) || t(uxr.vaultSaveFailedFallback));
+      if (mountedRef.current) {
+        setError(errorMessage(cause) || t(uxr.vaultSaveFailedFallback));
+      }
     } finally {
       savingRef.current = false;
       setBusy(false);
     }
   }
 
+  const handleClose = () => {
+    if (savingRef.current || busy) return;
+    onClose();
+  };
+
   return (
     <ModalDialog
+      closeDisabled={busy}
       description={t(m.dialogDescription)}
       footer={
         <div className="flex items-center justify-end gap-2">
           <Button
             data-voice-risk="never"
             disabled={busy}
-            onClick={onClose}
+            onClick={handleClose}
             size="compact"
             tone="secondary"
             type="button"
@@ -222,7 +242,7 @@ export function CredentialVaultEntryDialog({
           </Button>
         </div>
       }
-      onClose={onClose}
+      onClose={handleClose}
       size="md"
       title={isEditing ? t(m.dialogEditTitle) : t(m.dialogAddTitle)}
     >
@@ -563,7 +583,6 @@ export function CredentialVaultEntryDialog({
           <textarea
             className="min-h-16 rounded-lg border border-border bg-background px-3 py-2 text-xs text-foreground focus:border-ring focus:outline-none"
             disabled={busy}
-            maxLength={2048}
             onChange={(event) => setNotes(event.target.value)}
             value={notes}
           />

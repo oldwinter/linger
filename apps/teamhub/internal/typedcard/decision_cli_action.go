@@ -19,11 +19,19 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentcredential"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentruntimestate"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/idempotency"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 )
 
 const (
+	// CliActionRiskLevelHigh marks Tier C confirmations requiring explicit
+	// Sponsor approval for high-impact state changes.
+	CliActionRiskLevelHigh = "high"
+	// CliActionRiskLevelCritical marks Tier C confirmations for security
+	// downgrades or irreversible destructive actions.
+	CliActionRiskLevelCritical = "critical"
 	// CliActionRiskFlagSecurityDowngrade marks Tier C confirmations that weaken
 	// privacy, security, or memory-safety protections.
 	CliActionRiskFlagSecurityDowngrade = "security_downgrade"
@@ -243,12 +251,15 @@ func SanitizeJSONHostPaths(v any) any {
 func sanitizeCliActionRedactedText(raw string, maxRunes int) string {
 	// Strip control and bidi override runes before matching host path patterns
 	// so directional controls cannot split prefixes such as file:// or /Users/.
-	cleaned := StripHostPaths(stripControlAndBidi(raw))
+	cleaned := StripHostPaths(StripControlAndBidi(raw))
 	cleaned = strings.Join(strings.Fields(cleaned), " ")
 	return truncateRunes(cleaned, maxRunes)
 }
 
-func stripControlAndBidi(raw string) string {
+// StripControlAndBidi removes ASCII/C1 control characters and Unicode
+// bidirectional override/isolate controls without truncating, replacing line
+// breaks and tabs with spaces so downstream redaction sees full tokens.
+func StripControlAndBidi(raw string) string {
 	return strings.Map(func(r rune) rune {
 		if isBidiControlRune(r) {
 			return -1
@@ -265,7 +276,7 @@ func stripControlAndBidi(raw string) string {
 }
 
 func sanitizeCliActionPlainText(raw string, maxRunes int) string {
-	cleaned := strings.Join(strings.Fields(stripControlAndBidi(raw)), " ")
+	cleaned := strings.Join(strings.Fields(StripControlAndBidi(raw)), " ")
 	return truncateRunes(cleaned, maxRunes)
 }
 
@@ -463,7 +474,7 @@ func (c CliActionConfirmationDecision) draft() (decisionDraft, error) {
 	if view.CanRemember {
 		return decisionDraft{}, ErrInvalid
 	}
-	if view.RiskLevel != "high" && view.RiskLevel != "critical" {
+	if view.RiskLevel != CliActionRiskLevelHigh && view.RiskLevel != CliActionRiskLevelCritical {
 		return decisionDraft{}, ErrInvalid
 	}
 	if view.ActionCode == "" {
@@ -533,6 +544,18 @@ func (c CliActionConfirmationDecision) draft() (decisionDraft, error) {
 	}, nil
 }
 
+// ValidateCliActionDraft runs the production cli_action_confirmation draft
+// validation and sanitization rules without persisting a decision.
+func ValidateCliActionDraft(c CliActionConfirmationDecision) (CliActionConfirmationRequest, CliActionConfirmationView, error) {
+	d, err := c.draft()
+	if err != nil {
+		return CliActionConfirmationRequest{}, CliActionConfirmationView{}, err
+	}
+	req, _ := d.request.(CliActionConfirmationRequest)
+	view, _ := d.view.(CliActionConfirmationView)
+	return req, view, nil
+}
+
 func cliActionConfirmationTitle(view CliActionConfirmationView) string {
 	if view.TargetSummary != "" {
 		return truncateRunes("Confirm "+view.ActionCode+" - "+view.TargetSummary, 240)
@@ -544,6 +567,10 @@ func cliActionConfirmationNoticeText(decisionID string, view CliActionConfirmati
 	prefix := fmt.Sprintf("CLI action confirmation %s (%s): ", decisionID, view.ActionCode)
 	switch status {
 	case "succeeded":
+		if reason, ok := approvedNoOpReason(result); ok {
+			return prefix + "the sponsor approved it, but no changes were made (reason: " +
+				reason + ")."
+		}
 		text := prefix + "the sponsor approved it and TeamHub ran it."
 		if len(result.Data) > 0 && string(result.Data) != "null" {
 			sanitized := SanitizeJSONHostPaths(result.Data)
@@ -584,7 +611,7 @@ func reusePendingCliActionConfirmation(
    AND kind='cli_action_confirmation' AND request->>'action_digest'=$4
    AND room_id=$5 AND status='pending' AND expires_at>clock_timestamp()
    AND alter_ego_task_id IS NOT DISTINCT FROM $6
- ORDER BY created_at DESC LIMIT 1`,
+ ORDER BY created_at DESC LIMIT 1 FOR UPDATE`,
 		tenantID, agentActorID, deciderActorID, actionDigest, roomID, optionalText(alterEgoTaskID),
 	).Scan(&pending.MessageID, &pending.DecisionID, &expiresAt)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -631,11 +658,14 @@ func verifyCliActionExecutionOwnership(
 		strings.TrimSpace(sponsorActorID) == "" {
 		return ErrForbidden
 	}
+	if subtle.ConstantTimeCompare([]byte(agentActorID), []byte(sponsorActorID)) == 1 {
+		return verifyHumanCliActionOwnership(ctx, q, tenantID, sponsorActorID, computerID)
+	}
 	var (
 		actualSponsor    string
 		actualComputerID string
 	)
-	err := q.QueryRow(ctx, `SELECT created_by_actor_id, COALESCE(computer_id, '') FROM agent_registrations
+	err := q.QueryRow(ctx, `SELECT COALESCE(user_artifact_owner_actor_id, represented_human_actor_id, created_by_actor_id), COALESCE(computer_id, '') FROM agent_registrations
  WHERE actor_id=$1 AND tenant_id=$2 AND status='active'`,
 		agentActorID, tenantID).Scan(&actualSponsor, &actualComputerID)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -672,21 +702,111 @@ func verifyCliActionExecutionOwnership(
 	return nil
 }
 
-func decisionMetaOfMessage(ctx context.Context, tx pgx.Tx, messageID string) (string, *time.Time, error) {
+func decisionMetaOfMessage(ctx context.Context, tx pgx.Tx, messageID string) (string, string, *time.Time, bool, json.RawMessage, error) {
 	var (
 		id        string
+		status    string
 		expiresAt pgtype.Timestamptz
+		expired   bool
+		view      json.RawMessage
 	)
-	err := tx.QueryRow(ctx, `SELECT id, expires_at FROM decisions WHERE message_id=$1`, messageID).Scan(&id, &expiresAt)
+	err := tx.QueryRow(ctx, `SELECT id, status, expires_at, (expires_at IS NOT NULL AND expires_at <= clock_timestamp()) AS expired, view FROM decisions WHERE message_id=$1`, messageID).Scan(&id, &status, &expiresAt, &expired, &view)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return "", nil, ErrIdempotencyConflict
+		return "", "", nil, false, nil, ErrIdempotencyConflict
 	}
 	if err != nil {
-		return "", nil, err
+		return "", "", nil, false, nil, err
 	}
 	if expiresAt.Valid {
 		exp := expiresAt.Time.UTC()
-		return id, &exp, nil
+		return id, status, &exp, expired, view, nil
 	}
-	return id, nil, nil
+	return id, status, nil, expired, view, nil
+}
+
+// LookupCliActionConfirmationReplay checks whether an existing room-agent or
+// shared domain idempotency record already exists for (roomID,
+// agentManagementID, idempotencyKey, sharedKey) without creating a decision
+// card or mutating idempotency state.
+//
+// Lock ordering matches CreateDecision (room-membership -> room-agent
+// idempotency key -> shared domain idempotency key) so concurrent retries
+// serialize cleanly with in-flight card creation.
+func (s *Service) LookupCliActionConfirmationReplay(
+	ctx context.Context,
+	roomID, agentManagementID, idempotencyKey string,
+	requestHash []byte,
+	principal *agentcredential.Principal,
+	sharedKey *idempotency.Key,
+) (CreateResult, bool, error) {
+	if s == nil || strings.TrimSpace(idempotencyKey) == "" {
+		return CreateResult{}, false, nil
+	}
+	if s.pool == nil && s.txBeginner == nil {
+		return CreateResult{}, false, errors.New("typed card service is unavailable")
+	}
+	tx, err := s.beginTx(ctx)
+	if err != nil {
+		return CreateResult{}, false, err
+	}
+	defer tx.Rollback(ctx)
+
+	operation := "createAgentMessage:" + roomID
+	authority, replay, found, err := lockCreateReplayByRoomAgent(ctx, tx, roomID, agentManagementID, operation, idempotencyKey, requestHash)
+	if err != nil {
+		return CreateResult{}, false, err
+	}
+	if err := (DecisionCommand{Principal: principal}).revalidatePrincipal(ctx, tx, authority, agentManagementID, found); err != nil {
+		return CreateResult{}, false, err
+	}
+	if found {
+		var (
+			status  string
+			expired bool
+		)
+		if replay.DecisionID, status, replay.ExpiresAt, expired, replay.DecisionView, err = decisionMetaOfMessage(ctx, tx, replay.MessageID); err != nil {
+			return CreateResult{}, false, err
+		}
+		if status != "pending" || expired {
+			return CreateResult{}, false, ErrConflict
+		}
+		return replay, true, nil
+	}
+	if sharedKey != nil && sharedKey.Key != "" {
+		if err := idempotency.Lock(ctx, tx, *sharedKey); err != nil {
+			return CreateResult{}, false, err
+		}
+		sharedReplay, sharedFound, sharedErr := idempotency.Lookup(ctx, tx, *sharedKey, requestHash)
+		if errors.Is(sharedErr, idempotency.ErrConflict) {
+			return CreateResult{}, false, ErrIdempotencyConflict
+		}
+		if sharedErr != nil {
+			return CreateResult{}, false, sharedErr
+		}
+		if sharedFound {
+			var (
+				status       string
+				expired      bool
+				decision     string
+				expiresAt    *time.Time
+				decisionView json.RawMessage
+			)
+			if decision, status, expiresAt, expired, decisionView, err = decisionMetaOfMessage(ctx, tx, sharedReplay.ResourceID); err != nil {
+				return CreateResult{}, false, err
+			}
+			if status != "pending" || expired {
+				return CreateResult{}, false, ErrConflict
+			}
+			return CreateResult{
+				Status:       sharedReplay.Status,
+				Body:         sharedReplay.Body,
+				Replay:       true,
+				MessageID:    sharedReplay.ResourceID,
+				DecisionID:   decision,
+				ExpiresAt:    expiresAt,
+				DecisionView: decisionView,
+			}, true, nil
+		}
+	}
+	return CreateResult{}, false, nil
 }

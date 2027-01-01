@@ -169,6 +169,7 @@ type InterruptedRunObservation struct {
 
 // RecordResult reports how one interrupted Run was classified and recorded.
 type RecordResult struct {
+	contextKey        string
 	Recorded          bool
 	SourceRunID       string
 	RootRunID         string

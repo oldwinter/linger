@@ -56,24 +56,25 @@ type desktopIdentity struct {
 // desktopStatus is one JSON line a Desktop-owned Daemon writes to stdout or the
 // Desktop control socket.
 type desktopStatus struct {
-	Type                  string                      `json:"type"`
-	GatewayState          string                      `json:"gateway_state"`
-	DaemonMode            string                      `json:"daemon_mode,omitempty"`
-	ActiveOperations      int                         `json:"active_operations"`
-	ExecutingOperations   *int                        `json:"executing_operations,omitempty"`
-	ActiveModelInvokes    int                         `json:"active_model_invokes"`
-	ActiveGatewayRequests *int                        `json:"active_gateway_requests,omitempty"`
-	LocalModelBusyIDs     []string                    `json:"local_model_busy_ids,omitempty"`
-	HerdrCoreWorkingIDs   []string                    `json:"herdr_core_working_ids,omitempty"`
-	HerdrCoreWatchOnline  *bool                       `json:"herdr_core_watch_online,omitempty"`
-	ComputerUseApps       []localtools.ComputerUseApp `json:"computer_use_apps,omitempty"`
-	PID                   int                         `json:"pid,omitempty"`
-	ExecutablePath        string                      `json:"executable_path,omitempty"`
-	BinarySHA256          string                      `json:"binary_sha256,omitempty"`
-	AppVersion            string                      `json:"app_version,omitempty"`
-	DaemonVersion         string                      `json:"daemon_version,omitempty"`
-	ComputerID            string                      `json:"computer_id,omitempty"`
-	BridgeProtocolVersion int                         `json:"bridge_protocol_version,omitempty"`
+	Type                  string                                      `json:"type"`
+	GatewayState          string                                      `json:"gateway_state"`
+	DaemonMode            string                                      `json:"daemon_mode,omitempty"`
+	ActiveOperations      int                                         `json:"active_operations"`
+	ExecutingOperations   *int                                        `json:"executing_operations,omitempty"`
+	ActiveModelInvokes    int                                         `json:"active_model_invokes"`
+	ActiveGatewayRequests *int                                        `json:"active_gateway_requests,omitempty"`
+	LocalModelBusyIDs     []string                                    `json:"local_model_busy_ids,omitempty"`
+	HerdrCoreWorkingIDs   []string                                    `json:"herdr_core_working_ids,omitempty"`
+	HerdrCoreWatchOnline  *bool                                       `json:"herdr_core_watch_online,omitempty"`
+	ComputerUseApps       []localtools.ComputerUseApp                 `json:"computer_use_apps,omitempty"`
+	PID                   int                                         `json:"pid,omitempty"`
+	ExecutablePath        string                                      `json:"executable_path,omitempty"`
+	BinarySHA256          string                                      `json:"binary_sha256,omitempty"`
+	AppVersion            string                                      `json:"app_version,omitempty"`
+	DaemonVersion         string                                      `json:"daemon_version,omitempty"`
+	ComputerID            string                                      `json:"computer_id,omitempty"`
+	BridgeProtocolVersion int                                         `json:"bridge_protocol_version,omitempty"`
+	ForegroundLease       *localtools.ExternalForegroundLeaseSnapshot `json:"foreground_lease,omitempty"`
 }
 
 type desktopStatusSource interface {
@@ -81,6 +82,10 @@ type desktopStatusSource interface {
 	ActiveOperationCount() int
 	ActiveModelInvokeCount() int
 	ActiveComputerUseApps() []localtools.ComputerUseApp
+}
+
+type desktopForegroundLeaseSource interface {
+	ExternalForegroundLeaseStatus() localtools.ExternalForegroundLeaseSnapshot
 }
 
 type daemonModeStatusSource interface {
@@ -142,28 +147,44 @@ func (p desktopRuntimeProxy) toOverride() computerconfig.RuntimeProxyOverride {
 // desktopLine is any line the Desktop app writes to the Daemon's stdin or
 // Desktop control socket.
 type desktopLine struct {
-	Type                  string                        `json:"type"`
-	AuthToken             string                        `json:"auth_token,omitempty"`
-	BridgeProtocolVersion int                           `json:"bridge_protocol_version,omitempty"`
-	Features              []string                      `json:"features"`
-	ID                    string                        `json:"id"`
-	OK                    bool                          `json:"ok"`
-	Permissions           []localtools.LingerPermission `json:"permissions"`
-	Error                 string                        `json:"error"`
-	Reason                string                        `json:"reason"`
-	BundleID              string                        `json:"bundle_id"`
-	PID                   int                           `json:"pid"`
-	Python                string                        `json:"python"`
-	ModuleDirectory       string                        `json:"module_dir"`
-	Enabled               *bool                         `json:"enabled,omitempty"`
-	Module                string                        `json:"module,omitempty"`
-	Mode                  string                        `json:"mode,omitempty"`
-	Source                string                        `json:"source,omitempty"`
-	StopManagedServices   bool                          `json:"stop_managed_services"`
-	HTTPSProxy            string                        `json:"https_proxy,omitempty"`
-	HTTPProxy             string                        `json:"http_proxy,omitempty"`
-	NoProxy               string                        `json:"no_proxy,omitempty"`
-	RuntimeProxy          *desktopRuntimeProxy          `json:"runtime_proxy,omitempty"`
+	Action                  string                        `json:"action"`
+	HolderID                string                        `json:"holder_id"`
+	OwnerKind               string                        `json:"owner_kind"`
+	TTLMS                   int64                         `json:"ttl_ms"`
+	DeferLocalUnifiedMemory bool                          `json:"defer_local_unified_memory"`
+	Type                    string                        `json:"type"`
+	AuthToken               string                        `json:"auth_token,omitempty"`
+	BridgeProtocolVersion   int                           `json:"bridge_protocol_version,omitempty"`
+	Features                []string                      `json:"features"`
+	ID                      string                        `json:"id"`
+	OK                      bool                          `json:"ok"`
+	Permissions             []localtools.LingerPermission `json:"permissions"`
+	Error                   string                        `json:"error"`
+	Reason                  string                        `json:"reason"`
+	BundleID                string                        `json:"bundle_id"`
+	PID                     int                           `json:"pid"`
+	Python                  string                        `json:"python"`
+	ModuleDirectory         string                        `json:"module_dir"`
+	Enabled                 *bool                         `json:"enabled,omitempty"`
+	Module                  string                        `json:"module,omitempty"`
+	Mode                    string                        `json:"mode,omitempty"`
+	Source                  string                        `json:"source,omitempty"`
+	StopManagedServices     bool                          `json:"stop_managed_services"`
+	HTTPSProxy              string                        `json:"https_proxy,omitempty"`
+	HTTPProxy               string                        `json:"http_proxy,omitempty"`
+	NoProxy                 string                        `json:"no_proxy,omitempty"`
+	RuntimeProxy            *desktopRuntimeProxy          `json:"runtime_proxy,omitempty"`
+}
+
+func (l desktopLine) foregroundLeaseRequest() localtools.ExternalForegroundLeaseRequest {
+	return localtools.ExternalForegroundLeaseRequest{
+		Action:                  l.Action,
+		HolderID:                l.HolderID,
+		OwnerKind:               l.OwnerKind,
+		Mode:                    l.Mode,
+		TTLMS:                   l.TTLMS,
+		DeferLocalUnifiedMemory: l.DeferLocalUnifiedMemory,
+	}
 }
 
 func (l desktopLine) runtimeProxyOverride() (computerconfig.RuntimeProxyOverride, bool) {
@@ -188,25 +209,34 @@ type desktopChannel struct {
 	encoder *json.Encoder
 	timeout time.Duration
 
+	// drainTransitionMu serializes drain_enter, drain_exit, interrupt_for_update
+	// admission transitions, terminal shutdown start, and channel close.
+	// Lock order is strictly drainTransitionMu -> mu.
+	drainTransitionMu sync.Mutex
+
 	mu sync.Mutex
 	// permissions is set once the app's hello announced permission requests;
 	// an app without it never answers them.
-	permissions, prepareKit  bool
-	closed                   bool
-	shutdownReason           string
-	pending                  map[string]chan desktopLine
-	onStopComputerUseApp     func(bundleID string, pid int)
-	onStopAllComputerUse     func()
-	onDrainEnter             func(reason string)
-	onDrainEnterSnapshot     func(reason string) (bool, int, int)
-	onDrainExit              func()
-	onInterruptForUpdate     func(reason string)
-	onAirgapSet              func(enabled bool, source string) error
-	onModuleSet              func(module string, enabled bool) error
-	onDaemonModeSet          func(mode string) (string, int, int, error)
-	onSetWorldRadioAirGapped func(enabled bool)
-	onRuntimeProxyUpdate     func(override computerconfig.RuntimeProxyOverride)
-	onPrepareShutdown        func(stopManagedServices bool)
+	permissions, prepareKit     bool
+	closed                      bool
+	shutdownReason              string
+	pending                     map[string]chan desktopLine
+	onStopComputerUseApp        func(bundleID string, pid int)
+	onStopAllComputerUse        func()
+	onDrainEnter                func(reason string)
+	onDrainEnterSnapshot        func(reason string) (bool, int, int)
+	onDrainExit                 func()
+	onInterruptForUpdate        func(reason string)
+	onInterruptForUpdateStart   func(reason string) func()
+	onShutdownStart             func(reason string) func()
+	onAirgapSet                 func(enabled bool, source string) error
+	onModuleSet                 func(module string, enabled bool) error
+	onDaemonModeSet             func(mode string) (string, int, int, error)
+	onSetWorldRadioAirGapped    func(enabled bool)
+	onRuntimeProxyUpdate        func(override computerconfig.RuntimeProxyOverride)
+	onPrepareShutdown           func(stopManagedServices bool)
+	onForegroundLease           func(req localtools.ExternalForegroundLeaseRequest)
+	onForegroundLeaseReleaseAll func()
 }
 
 func newDesktopChannel(stdout io.Writer) *desktopChannel {
@@ -246,15 +276,109 @@ func (c *desktopChannel) readWithShutdown(stdin io.Reader, shutdown func(reason 
 		// gone.
 		_, _ = io.Copy(io.Discard, stdin)
 	}
+	c.drainTransitionMu.Lock()
 	c.mu.Lock()
 	c.closed = true
 	reason := c.shutdownReason
+	startCb := c.onShutdownStart
+	releaseAll := c.onForegroundLeaseReleaseAll
 	for id, reply := range c.pending {
 		close(reply)
 		delete(c.pending, id)
 	}
 	c.mu.Unlock()
-	shutdown(reason)
+	if releaseAll != nil {
+		releaseAll()
+	}
+	var wait func()
+	if startCb != nil {
+		wait = startCb(reason)
+	}
+	c.drainTransitionMu.Unlock()
+	if wait != nil {
+		wait()
+	} else if startCb == nil && shutdown != nil {
+		shutdown(reason)
+	}
+}
+
+func (c *desktopChannel) handleDrainEnter(line desktopLine) {
+	c.drainTransitionMu.Lock()
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		c.drainTransitionMu.Unlock()
+		return
+	}
+	snapCb := c.onDrainEnterSnapshot
+	cb := c.onDrainEnter
+	c.mu.Unlock()
+	var draining bool
+	var activeOps, activeModelInvokes int
+	if snapCb != nil {
+		draining, activeOps, activeModelInvokes = snapCb(line.Reason)
+	} else if cb != nil {
+		cb(line.Reason)
+		draining = true
+	}
+	c.drainTransitionMu.Unlock()
+	if line.ID != "" {
+		_ = c.encode(desktopDrainAck{
+			Type:               "drain_ack",
+			ID:                 line.ID,
+			Draining:           draining,
+			ActiveOperations:   activeOps,
+			ActiveModelInvokes: activeModelInvokes,
+		})
+	}
+}
+
+func (c *desktopChannel) handleDrainExit() {
+	c.drainTransitionMu.Lock()
+	defer c.drainTransitionMu.Unlock()
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return
+	}
+	cb := c.onDrainExit
+	c.mu.Unlock()
+	if cb != nil {
+		cb()
+	}
+}
+
+// handleInterruptForUpdate performs the admission-state transition synchronously
+// under drainTransitionMu before starting any asynchronous wait goroutine so a
+// subsequent drain_exit on the stdio channel cannot be overwritten by a delayed
+// interrupt goroutine.
+//
+// Compatibility boundary: older Daemon binaries execute interrupt_for_update
+// entirely in a detached goroutine, so Desktop clients talking to an older
+// Daemon binary must not assume callback return implies completed teardown.
+// This stdio transport guarantees synchronous admission switching and
+// epoch-fenced asynchronous waiting on current Daemon binaries.
+func (c *desktopChannel) handleInterruptForUpdate(reason string) {
+	c.drainTransitionMu.Lock()
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		c.drainTransitionMu.Unlock()
+		return
+	}
+	startCb := c.onInterruptForUpdateStart
+	legacyCb := c.onInterruptForUpdate
+	c.mu.Unlock()
+	var wait func()
+	if startCb != nil {
+		wait = startCb(reason)
+	}
+	c.drainTransitionMu.Unlock()
+	if wait != nil {
+		go wait()
+	} else if startCb == nil && legacyCb != nil {
+		go legacyCb(reason)
+	}
 }
 
 func (c *desktopChannel) receive(line desktopLine) {
@@ -308,42 +432,24 @@ func (c *desktopChannel) receive(line desktopLine) {
 		if cb != nil {
 			go cb()
 		}
+	case "desktop.foreground_lease":
+		cb := c.onForegroundLease
+		req := line.foregroundLeaseRequest()
+		c.mu.Unlock()
+		// Execute synchronously on the stdin reader goroutine so acquire/release
+		// messages and EOF auto-release preserve strict FIFO ordering.
+		if cb != nil {
+			cb(req)
+		}
 	case "drain_enter":
-		snapCb := c.onDrainEnterSnapshot
-		cb := c.onDrainEnter
-		reason := line.Reason
-		reqID := line.ID
 		c.mu.Unlock()
-		var draining bool
-		var activeOps, activeModelInvokes int
-		if snapCb != nil {
-			draining, activeOps, activeModelInvokes = snapCb(reason)
-		} else if cb != nil {
-			cb(reason)
-			draining = true
-		}
-		if reqID != "" {
-			_ = c.encode(desktopDrainAck{
-				Type:               "drain_ack",
-				ID:                 reqID,
-				Draining:           draining,
-				ActiveOperations:   activeOps,
-				ActiveModelInvokes: activeModelInvokes,
-			})
-		}
+		c.handleDrainEnter(line)
 	case "drain_exit":
-		cb := c.onDrainExit
 		c.mu.Unlock()
-		if cb != nil {
-			cb()
-		}
+		c.handleDrainExit()
 	case "interrupt_for_update":
-		cb := c.onInterruptForUpdate
-		reason := line.Reason
 		c.mu.Unlock()
-		if cb != nil {
-			go cb(reason)
-		}
+		c.handleInterruptForUpdate(line.Reason)
 	case "world_radio.set_air_gapped":
 		cb := c.onSetWorldRadioAirGapped
 		enabled := line.Enabled != nil && *line.Enabled
@@ -444,7 +550,7 @@ func (b *desktopBridge) LingerPermissions(ctx context.Context, op, permission st
 	id := rand.Text()
 	reply := make(chan desktopLine, 1)
 	b.mu.Lock()
-	if b.closed || b.active == nil || !b.permissions {
+	if b.closed || b.quiescing || b.active == nil || !b.permissions {
 		b.mu.Unlock()
 		return nil, localtools.ErrLingerBridgeUnavailable
 	}
@@ -547,7 +653,14 @@ func buildDesktopStatus(source desktopStatusSource, identity desktopIdentity) de
 		}
 		herdrWatchOnline = hs.HerdrCoreWatchOnline()
 	}
+	var foregroundLease *localtools.ExternalForegroundLeaseSnapshot
+	if ls, ok := source.(desktopForegroundLeaseSource); ok {
+		if lease := ls.ExternalForegroundLeaseStatus(); lease.Active {
+			foregroundLease = &lease
+		}
+	}
 	return desktopStatus{
+		ForegroundLease:       foregroundLease,
 		Type:                  "status",
 		GatewayState:          source.GatewayState(),
 		DaemonMode:            mode,
@@ -579,6 +692,10 @@ func cloneOptionalInt(v *int) *int {
 
 func cloneDesktopStatus(current desktopStatus) desktopStatus {
 	snapshot := current
+	if current.ForegroundLease != nil {
+		lease := *current.ForegroundLease
+		snapshot.ForegroundLease = &lease
+	}
 	snapshot.ExecutingOperations = cloneOptionalInt(current.ExecutingOperations)
 	snapshot.ActiveGatewayRequests = cloneOptionalInt(current.ActiveGatewayRequests)
 	snapshot.LocalModelBusyIDs = slices.Clone(current.LocalModelBusyIDs)
@@ -676,7 +793,30 @@ func desktopStatusEqual(a, b desktopStatus) bool {
 			return false
 		}
 	}
-	return true
+	return foregroundLeaseEqual(a.ForegroundLease, b.ForegroundLease)
+}
+
+func foregroundLeaseEqual(a, b *localtools.ExternalForegroundLeaseSnapshot) bool {
+	if a == nil && b == nil {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	return a.Active == b.Active &&
+		a.HolderID == b.HolderID &&
+		a.OwnerKind == b.OwnerKind &&
+		a.Mode == b.Mode &&
+		a.DeferLocalUnifiedMemory == b.DeferLocalUnifiedMemory &&
+		a.ExpiresAt.Equal(b.ExpiresAt)
+}
+
+type desktopUpdateDrainController interface {
+	BeginUpdateDrain(reason string) bool
+	BeginUpdateDrainSnapshot(reason string) (bool, int, int)
+	EndUpdateDrain() bool
+	StartUpdateInterrupt(reason string) func()
+	StartShutdown(reason string) func()
 }
 
 func wireDesktopBridgeHandlers(
@@ -685,29 +825,29 @@ func wireDesktopBridgeHandlers(
 	d interface {
 		StopComputerUseApp(bundleID string, pid int)
 		StopAllComputerUse()
-		BeginUpdateDrain(reason string) bool
-		EndUpdateDrain() bool
 		SetWorldRadioAirGapped(enabled bool)
 	},
-	drainSnapshot func(reason string) (bool, int, int),
-	onInterrupt func(reason string),
+	drain desktopUpdateDrainController,
 ) {
 	if bridge != nil {
 		bridge.SetComputerUseHandlers(d.StopComputerUseApp, d.StopAllComputerUse)
 		bridge.SetUpdateDrainHandlers(
-			func(reason string) { _ = d.BeginUpdateDrain(reason) },
-			func() { _ = d.EndUpdateDrain() },
-			onInterrupt,
+			func(reason string) { _ = drain.BeginUpdateDrain(reason) },
+			func() { _ = drain.EndUpdateDrain() },
+			nil,
 		)
-		bridge.SetUpdateDrainSnapshotHandler(drainSnapshot)
+		bridge.SetUpdateDrainSnapshotHandler(drain.BeginUpdateDrainSnapshot)
+		bridge.SetUpdateInterruptStartHandler(drain.StartUpdateInterrupt)
+		bridge.SetShutdownStartHandler(drain.StartShutdown)
 		bridge.SetWorldRadioAirGapHandler(d.SetWorldRadioAirGapped)
 	} else if channel != nil {
 		channel.onStopComputerUseApp = d.StopComputerUseApp
 		channel.onStopAllComputerUse = d.StopAllComputerUse
-		channel.onDrainEnter = func(reason string) { _ = d.BeginUpdateDrain(reason) }
-		channel.onDrainEnterSnapshot = drainSnapshot
-		channel.onDrainExit = func() { _ = d.EndUpdateDrain() }
-		channel.onInterruptForUpdate = onInterrupt
+		channel.onDrainEnter = func(reason string) { _ = drain.BeginUpdateDrain(reason) }
+		channel.onDrainEnterSnapshot = drain.BeginUpdateDrainSnapshot
+		channel.onDrainExit = func() { _ = drain.EndUpdateDrain() }
+		channel.onInterruptForUpdateStart = drain.StartUpdateInterrupt
+		channel.onShutdownStart = drain.StartShutdown
 		channel.onSetWorldRadioAirGapped = d.SetWorldRadioAirGapped
 	}
 }

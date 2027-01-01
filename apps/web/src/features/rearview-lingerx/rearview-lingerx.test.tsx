@@ -172,6 +172,68 @@ afterEach(() => {
 });
 
 describe("RearviewLedgerCard", () => {
+  it("keeps valid and partial receipts in the card and drawer across corrupt records", async () => {
+    const client = createMockClient({
+      entries: async () =>
+        [
+          null,
+          { i: "rv_1", c: undefined },
+          { i: "rv_2", c: {}, m: {}, t: {}, x: { roomId: {} } },
+          { i: 3 },
+          SAMPLE_ENTRIES[0],
+        ] as unknown as RearviewEntry[],
+    });
+    render(
+      <MemoryRouter>
+        <RearviewLedgerCard client={client} tenantId="t1" />
+      </MemoryRouter>,
+    );
+    for (const prefix of ["rearview-row", "rearview-drawer-row"]) {
+      if (prefix === "rearview-drawer-row") {
+        fireEvent.click(screen.getByTestId("rearview-open-drawer-button"));
+      }
+      expect(
+        await screen.findByTestId(`${prefix}-rv_err12345`),
+      ).toHaveTextContent("Read file");
+      expect(screen.getByTestId(`${prefix}-rv_1`)).toHaveTextContent("?");
+      expect(screen.getByTestId(`${prefix}-rv_2`)).toHaveTextContent("?");
+      expect(screen.queryByTestId(`${prefix}-3`)).toBeNull();
+    }
+    expect(screen.queryByTestId("rearview-jump-rv_2")).toBeNull();
+  });
+
+  it("advances the drawer by raw rows even when a page contains corrupt records", async () => {
+    const rows = [
+      null,
+      SAMPLE_ENTRIES[0],
+      null,
+      SAMPLE_ENTRIES[1],
+      SAMPLE_ENTRIES[2],
+    ];
+    const client = createMockClient({
+      entries: async ({ offset = 0, limit = 3 } = {}) =>
+        rows.slice(offset, offset + limit) as RearviewEntry[],
+    });
+    render(
+      <RearviewEntriesDrawer
+        client={client}
+        onAskInChat={vi.fn()}
+        onClose={vi.fn()}
+        onFreeze={vi.fn()}
+        pageSize={2}
+      />,
+    );
+    fireEvent.click(await screen.findByTestId("rearview-drawer-load-more"));
+    expect(
+      await screen.findByTestId("rearview-drawer-row-rv_unk67890"),
+    ).toBeVisible();
+    fireEvent.click(screen.getByTestId("rearview-drawer-load-more"));
+    expect(
+      await screen.findByTestId("rearview-drawer-row-rv_ok111111"),
+    ).toBeVisible();
+    expect(screen.queryByTestId("rearview-drawer-load-more")).toBeNull();
+  });
+
   it("renders metrics, Everyday human labels with raw tooltip, milestone dot, and public-only snapshot modal", async () => {
     const client = createMockClient();
     render(
@@ -428,6 +490,109 @@ describe("RearviewLedgerCard", () => {
     });
     expect(screen.getByTestId("airgap-blocked-count").textContent).toBe("0");
     expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it("locks Freeze and Milestone Ack against rapid synchronous double-clicks and releases after rejection and success (#3036)", async () => {
+    let rejectAck!: (err: Error) => void;
+    let resolveAck!: (val: {
+      count: number;
+      lastMilestone: number;
+      ackedMilestone: number;
+      pendingMilestoneAck: boolean;
+    }) => void;
+    const ackSpy = vi
+      .fn()
+      .mockImplementationOnce(
+        () =>
+          new Promise((_resolve, reject) => {
+            rejectAck = reject;
+          }),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveAck = resolve;
+          }),
+      );
+
+    let rejectFreeze!: (err: Error) => void;
+    let resolveFreeze!: (val: RearviewFreezeResult) => void;
+    const freezeSpy = vi
+      .fn()
+      .mockImplementationOnce(
+        () =>
+          new Promise((_resolve, reject) => {
+            rejectFreeze = reject;
+          }),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveFreeze = resolve;
+          }),
+      );
+
+    const client = createMockClient({ ack: ackSpy, freeze: freezeSpy });
+    render(
+      <MemoryRouter initialEntries={["/t/t1/settings/system"]}>
+        <RearviewLedgerCard client={client} tenantId="t1" />
+      </MemoryRouter>,
+    );
+
+    const milestoneBtn = await screen.findByTestId("rearview-milestone-dot");
+
+    // 1. Milestone Ack rapid double-click -> 1 call; rejects -> releases -> succeeds next.
+    fireEvent.click(milestoneBtn);
+    fireEvent.click(milestoneBtn);
+    expect(ackSpy).toHaveBeenCalledTimes(1);
+
+    rejectAck(new Error("lock contention"));
+    await waitFor(() => expect(milestoneBtn).toBeInTheDocument());
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    fireEvent.click(milestoneBtn);
+    fireEvent.click(milestoneBtn);
+    expect(ackSpy).toHaveBeenCalledTimes(2);
+
+    resolveAck({
+      count: 100,
+      lastMilestone: 100,
+      ackedMilestone: 100,
+      pendingMilestoneAck: false,
+    });
+    await waitFor(() =>
+      expect(screen.queryByTestId("rearview-milestone-dot")).toBeNull(),
+    );
+
+    // 2. Freeze rapid double-click -> 1 call; rejects -> releases -> succeeds next.
+    const freezeBtn = screen.getByTestId("rearview-freeze-button");
+    fireEvent.click(freezeBtn);
+    fireEvent.click(freezeBtn);
+    expect(freezeSpy).toHaveBeenCalledTimes(1);
+
+    rejectFreeze(new Error("disk full"));
+    await waitFor(() => expect(freezeBtn).not.toBeDisabled());
+
+    fireEvent.click(freezeBtn);
+    fireEvent.click(freezeBtn);
+    expect(freezeSpy).toHaveBeenCalledTimes(2);
+
+    resolveFreeze({
+      path: "/tmp/rearview/snapshots/rearview-locked.txt",
+      filename: "rearview-locked.txt",
+      lineCount: 3,
+      previewLines: ["2026-12-26T09:12Z rv_err12345 turn>read!>provider !"],
+      content: "2026-12-26T09:12Z rv_err12345 turn>read!>provider !\n",
+      filter: "all",
+    });
+    await waitFor(() =>
+      expect(
+        screen.getByTestId("rearview-snapshot-dialog"),
+      ).toBeInTheDocument(),
+    );
+    await waitFor(() => expect(freezeBtn).not.toBeDisabled());
   });
 });
 
@@ -763,5 +928,61 @@ describe("rearview @mention picker, public-only composer chip, and settings sear
         ).toBe(false);
       }
     }
+  });
+
+  it("releases openSnapshotsFolder lock on synchronous throws without unhandled errors", async () => {
+    const client = createMockClient();
+    render(
+      <MemoryRouter>
+        <RearviewLedgerCard client={client} tenantId="t1" />
+      </MemoryRouter>,
+    );
+    fireEvent.click(await screen.findByTestId("rearview-freeze-button"));
+    const openBtn = await screen.findByTestId("rearview-snapshot-open-folder");
+
+    vi.mocked(client.openSnapshotsFolder)
+      .mockClear()
+      .mockImplementationOnce(() => {
+        throw new Error("sync reveal error");
+      });
+
+    fireEvent.click(openBtn);
+    fireEvent.click(openBtn);
+    expect(client.openSnapshotsFolder).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps Load More retryable after synchronous throw and async rejection", async () => {
+    const client = createMockClient();
+    render(
+      <RearviewEntriesDrawer
+        client={client}
+        onAskInChat={vi.fn()}
+        onClose={vi.fn()}
+        onFreeze={vi.fn()}
+        pageSize={1}
+      />,
+    );
+    const loadMoreBtn = await screen.findByTestId("rearview-drawer-load-more");
+
+    // 1. Synchronous throw must release the lock immediately so retry works.
+    vi.mocked(client.entries)
+      .mockClear()
+      .mockImplementationOnce(() => {
+        throw new Error("sync entries error");
+      });
+    fireEvent.click(loadMoreBtn);
+    fireEvent.click(loadMoreBtn);
+    expect(client.entries).toHaveBeenCalledTimes(2);
+    await waitFor(() =>
+      expect(screen.getByTestId("rearview-drawer-load-more")).toBeEnabled(),
+    );
+
+    // 2. Transient async rejection must keep hasMore intact so Load More stays visible.
+    vi.mocked(client.entries).mockRejectedValueOnce(new Error("transient"));
+    fireEvent.click(screen.getByTestId("rearview-drawer-load-more"));
+    await waitFor(() =>
+      expect(screen.getByTestId("rearview-drawer-load-more")).toBeEnabled(),
+    );
+    expect(screen.queryByTestId("rearview-drawer-load-more")).toBeTruthy();
   });
 });

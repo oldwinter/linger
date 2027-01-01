@@ -805,6 +805,142 @@ describe("Cloudflare Worker routes, Ed25519 fail-closed, caching & security", ()
     expect(ps1).toContain("lingerx.cmd");
     expect(ps1).toContain("windows-x64-portable.zip");
 
+    // Strip PowerShell <# ... #> multi-line block comments first, then single-line
+    // # comments outside string literals & here-strings so neither comment form can
+    // mask missing $cmdWrapper, WriteAllText, or $uninstallLines statements.
+    const stripPs1Comments = (src: string): string => {
+      let out = "";
+      let inSingle = false;
+      let inDouble = false;
+      let inHereSingle = false;
+      let inHereDouble = false;
+      let inBlock = false;
+      for (let i = 0; i < src.length; i += 1) {
+        const ch = src[i] ?? "";
+        const nxt = src[i + 1] ?? "";
+        if (inBlock) {
+          if (ch === "#" && nxt === ">") {
+            inBlock = false;
+            i += 1;
+            continue;
+          }
+          if (ch === "\n") out += "\n";
+          continue;
+        }
+        if (inHereSingle) {
+          out += ch;
+          if (ch === "\n" && src.slice(i + 1, i + 3) === "'@") {
+            out += "'@";
+            inHereSingle = false;
+            i += 2;
+          }
+          continue;
+        }
+        if (inHereDouble) {
+          out += ch;
+          if (ch === "\n" && src.slice(i + 1, i + 3) === '"@') {
+            out += '"@';
+            inHereDouble = false;
+            i += 2;
+          }
+          continue;
+        }
+        if (inSingle) {
+          out += ch;
+          if (ch === "'") {
+            if (nxt === "'") {
+              out += nxt;
+              i += 1;
+              continue;
+            }
+            inSingle = false;
+          }
+          continue;
+        }
+        if (inDouble) {
+          out += ch;
+          if (ch === "`" && i + 1 < src.length) {
+            out += nxt;
+            i += 1;
+            continue;
+          }
+          if (ch === '"') {
+            if (nxt === '"') {
+              out += nxt;
+              i += 1;
+              continue;
+            }
+            inDouble = false;
+          }
+          continue;
+        }
+        if (ch === "<" && nxt === "#") {
+          inBlock = true;
+          i += 1;
+          continue;
+        }
+        if (ch === "#") {
+          while (i < src.length && src[i] !== "\n") i += 1;
+          if (i < src.length) out += "\n";
+          continue;
+        }
+        if (ch === "@" && nxt === "'" && src[i + 2] === "\n") {
+          inHereSingle = true;
+          out += "@'\n";
+          i += 2;
+          continue;
+        }
+        if (ch === "@" && nxt === '"' && src[i + 2] === "\n") {
+          inHereDouble = true;
+          out += '@"\n';
+          i += 2;
+          continue;
+        }
+        if (ch === "'") inSingle = true;
+        else if (ch === '"') inDouble = true;
+        out += ch;
+      }
+      expect(inBlock, "unterminated PowerShell <# ... #> comment").toBe(false);
+      return out;
+    };
+
+    expect(
+      stripPs1Comments("<#\n[System.IO.File]::WriteAllText('a','b')\n#>\n"),
+    ).not.toContain("WriteAllText");
+    expect(
+      stripPs1Comments("# [System.IO.File]::WriteAllText('a','b')\n"),
+    ).not.toContain("WriteAllText");
+
+    const activePs1 = stripPs1Comments(ps1.replaceAll("\r\n", "\n"));
+    const cmdWrapperMatches = [
+      ...activePs1.matchAll(/^\s*\$cmdWrapper\s*=\s*"([^\n]+)"\s*$/gm),
+    ];
+    expect(cmdWrapperMatches).toHaveLength(1);
+    const cmdWrapperLiteral = cmdWrapperMatches[0]?.[1] ?? "";
+    expect(cmdWrapperLiteral).toBe(
+      '@echo off`r`nsetlocal DisableDelayedExpansion`r`n`"%~dp0..\\resources\\computer\\linger-computer-daemon.exe`" cli %*`r`n',
+    );
+    expect(/^[\x20-\x7e]+$/.test(cmdWrapperLiteral)).toBe(true);
+    for (const cmdName of ["lingerx.cmd", "linger.cmd"] as const) {
+      const escapedName = cmdName.replace(".", "\\.");
+      const writeMatches = [
+        ...activePs1.matchAll(
+          new RegExp(
+            `^\\s*\\[System\\.IO\\.File\\]::WriteAllText\\(\\(Join-Path \\$binDir '${escapedName}'\\), \\$cmdWrapper, \\[System\\.Text\\.Encoding\\]::ASCII\\)\\s*$`,
+            "gm",
+          ),
+        ),
+      ];
+      expect(writeMatches, `active WriteAllText for ${cmdName}`).toHaveLength(
+        1,
+      );
+    }
+    const uninstallBlockMatch =
+      /^\s*\$uninstallLines\s*=\s*@\(([\s\S]*?)\n\s*\)/m.exec(activePs1);
+    expect(uninstallBlockMatch?.[1]).toMatch(
+      /^\s*'setlocal DisableDelayedExpansion',\s*$/m,
+    );
+
     // Ensure no PowerShell-level `exit` statement exists (which would close the user's shell).
     const psLinesOutsideCmd = ps1
       .split("\n")

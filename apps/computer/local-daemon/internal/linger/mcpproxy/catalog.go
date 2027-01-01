@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"strings"
 	"sync"
 )
 
@@ -78,6 +77,7 @@ func (s *Set) WaitReady(ctx context.Context) error {
 type rpcRequest struct {
 	ID     json.RawMessage `json:"id"`
 	Method string          `json:"method"`
+	Params json.RawMessage `json:"params"`
 }
 
 func parseRPCRequest(body []byte) rpcRequest {
@@ -92,20 +92,15 @@ func (r rpcRequest) startsCatalog() bool {
 
 func (p *proxy) observeCatalog(request rpcRequest, status int, contentType string, body []byte, complete bool) {
 	if status < 200 || status > 299 {
-		p.catalog.finish(fmt.Errorf("%s returned HTTP %d", request.Method, status))
+		p.catalog.finish(HTTPStatusError{Method: request.Method, StatusCode: status})
 		return
 	}
 	if !complete {
 		return // An oversized or interrupted reply cannot prove the catalog.
 	}
-	frames := [][]byte{body}
-	if contentType == "text/event-stream" {
-		frames = nil
-		for _, line := range strings.Split(string(body), "\n") {
-			if data, ok := strings.CutPrefix(line, "data:"); ok {
-				frames = append(frames, []byte(strings.TrimSpace(data)))
-			}
-		}
+	frames, err := extractJSONRPCFrames(contentType, body)
+	if err != nil {
+		return
 	}
 	for _, frame := range frames {
 		response, ok := decodeSerdeStruct(frame)

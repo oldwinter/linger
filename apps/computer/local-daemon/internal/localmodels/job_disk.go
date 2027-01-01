@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -87,11 +88,20 @@ func readRegularFileRetry(path string, maxBytes int64) ([]byte, error) {
 		if wait > 0 {
 			time.Sleep(wait)
 		}
-		info, statErr := os.Lstat(path)
-		if statErr != nil {
-			if errors.Is(statErr, fs.ErrNotExist) {
-				return nil, statErr
+		f, openErr := openNoFollowReadOnly(path)
+		if openErr != nil {
+			if errors.Is(openErr, fs.ErrNotExist) {
+				return nil, openErr
 			}
+			lastErr = openErr
+			if isTransientFileReadError(openErr) && attempt+1 < len(backoffs) {
+				continue
+			}
+			return nil, openErr
+		}
+		info, statErr := f.Stat()
+		if statErr != nil {
+			_ = f.Close()
 			lastErr = statErr
 			if isTransientFileReadError(statErr) && attempt+1 < len(backoffs) {
 				continue
@@ -99,9 +109,11 @@ func readRegularFileRetry(path string, maxBytes int64) ([]byte, error) {
 			return nil, statErr
 		}
 		if !info.Mode().IsRegular() {
+			_ = f.Close()
 			return nil, errDiskJobNotRegular
 		}
-		raw, readErr := readBounded(path, maxBytes+1)
+		raw, readErr := io.ReadAll(io.LimitReader(f, maxBytes+1))
+		_ = f.Close()
 		if readErr != nil {
 			if errors.Is(readErr, fs.ErrNotExist) {
 				return nil, readErr
@@ -234,7 +246,7 @@ func readDiskLibraryJob(stateDir, modelID string) (diskLibraryJob, diskJobState)
 	if !ok {
 		return diskLibraryJob{}, diskJobUnavailable
 	}
-	if dirInfo, err := os.Lstat(jobsDir); err != nil || !dirInfo.IsDir() {
+	if _, ok := verifyConfinedDiskJobsDir(stateDir, "library"); !ok {
 		return diskLibraryJob{}, diskJobUnavailable
 	}
 	jobPath := filepath.Join(jobsDir, safeName+".json")
@@ -303,7 +315,7 @@ func readDiskSidecarJob(stateDir, kind, modelID string) (diskSidecarJob, diskJob
 	if !ok {
 		return diskSidecarJob{}, diskJobUnavailable
 	}
-	if dirInfo, err := os.Lstat(jobsDir); err != nil || !dirInfo.IsDir() {
+	if _, ok := verifyConfinedDiskJobsDir(stateDir, kind); !ok {
 		return diskSidecarJob{}, diskJobUnavailable
 	}
 	jobPath := filepath.Join(jobsDir, safeName+".json")
@@ -369,15 +381,25 @@ func readDiskSidecarJob(stateDir, kind, modelID string) (diskSidecarJob, diskJob
 // contains any live (or unreadable) job file, signalling that live-HTTP-only
 // refreshes should defer to a full catalog/disk Refresh.
 func hasAnyLiveSidecarDiskJob(stateDir, kind string) bool {
-	if strings.TrimSpace(stateDir) == "" || (kind != sidecarKindSpeech && kind != sidecarKindTts) {
+	trimmedState := strings.TrimSpace(stateDir)
+	if trimmedState == "" || (kind != sidecarKindSpeech && kind != sidecarKindTts) {
 		return false
 	}
-	jobsDir := filepath.Join(filepath.Clean(stateDir), kind, "jobs")
+	if !filepath.IsAbs(trimmedState) || hasPathTraversalOrNul(trimmedState) {
+		return true
+	}
+	cleanState := filepath.Clean(trimmedState)
+	if nsInfo, nsErr := os.Lstat(filepath.Join(cleanState, kind)); nsErr != nil {
+		return !errors.Is(nsErr, fs.ErrNotExist)
+	} else if nsInfo.Mode()&os.ModeSymlink != 0 || !nsInfo.IsDir() {
+		return true
+	}
+	jobsDir := filepath.Join(cleanState, kind, "jobs")
 	dirInfo, statErr := os.Lstat(jobsDir)
 	if statErr != nil {
 		return !errors.Is(statErr, fs.ErrNotExist)
 	}
-	if !dirInfo.IsDir() {
+	if dirInfo.Mode()&os.ModeSymlink != 0 || !dirInfo.IsDir() {
 		return true
 	}
 	entries, err := os.ReadDir(jobsDir)

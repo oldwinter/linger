@@ -276,6 +276,19 @@ func (s *Service) Login(ctx context.Context, req LoginRequest) (*AuthResponse, e
 	platform := defaultString(strings.TrimSpace(req.Platform), "unknown")
 
 	err = s.db.WithTx(ctx, func(tx *storage.Tx) error {
+		var lockedStatus string
+		if err := tx.QueryRow(ctx,
+			`SELECT status FROM users WHERE id = ?`+tx.ForUpdateSuffix(),
+			userID,
+		).Scan(&lockedStatus); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return ErrInvalidCredentials
+			}
+			return err
+		}
+		if lockedStatus != "active" {
+			return ErrInvalidCredentials
+		}
 		if quota.MaxDevices >= 0 {
 			var activeCount int
 			if err := tx.QueryRow(ctx,

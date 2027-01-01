@@ -218,10 +218,10 @@ jobs:
           go: false
       - uses: actions/cache/restore@v6
         with:
-          path: .cache/web-eslintcache
-          key: web-eslint-${{ runner.os }}-${{ hashFiles('eslint.config.mjs', 'pnpm-lock.yaml', 'apps/web/tsconfig.json', 'tsconfig.base.json') }}-${{ github.sha }}
+          path: .cache/web-eslintcache-v2
+          key: web-eslint-${{ runner.os }}-v2-${{ hashFiles('eslint.config.mjs', 'pnpm-lock.yaml', 'apps/web/tsconfig.json', 'tsconfig.base.json', 'scripts/lint-web.mjs') }}-${{ github.sha }}
           restore-keys: |
-            web-eslint-${{ runner.os }}-${{ hashFiles('eslint.config.mjs', 'pnpm-lock.yaml', 'apps/web/tsconfig.json', 'tsconfig.base.json') }}-
+            web-eslint-${{ runner.os }}-v2-${{ hashFiles('eslint.config.mjs', 'pnpm-lock.yaml', 'apps/web/tsconfig.json', 'tsconfig.base.json', 'scripts/lint-web.mjs') }}-
       - name: Lint @linger/web
         shell: bash
         run: |
@@ -233,12 +233,12 @@ jobs:
             *) export NODE_OPTIONS="${NODE_OPTIONS:+${NODE_OPTIONS} }--max-old-space-size=6144" ;;
           esac
           mkdir -p .cache
-          make check-web-lint WEB_ESLINT_ARGS="--cache --cache-location ../../.cache/web-eslintcache --cache-strategy content"
+          WEB_LINT_CONCURRENCY=2 make check-web-lint WEB_ESLINT_ARGS="--cache --cache-location ../../.cache/web-eslintcache-v2 --cache-strategy content"
       - uses: actions/cache/save@v6
         if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main'
         with:
-          path: .cache/web-eslintcache
-          key: web-eslint-${{ runner.os }}-${{ hashFiles('eslint.config.mjs', 'pnpm-lock.yaml', 'apps/web/tsconfig.json', 'tsconfig.base.json') }}-${{ github.sha }}
+          path: .cache/web-eslintcache-v2
+          key: web-eslint-${{ runner.os }}-v2-${{ hashFiles('eslint.config.mjs', 'pnpm-lock.yaml', 'apps/web/tsconfig.json', 'tsconfig.base.json', 'scripts/lint-web.mjs') }}-${{ github.sha }}
 
   web-typecheck-doctor:
     name: web typecheck & doctor
@@ -1176,9 +1176,9 @@ jobs:
           create table teamhub_test_sentinel(run_token text primary key);
           insert into teamhub_test_sentinel(run_token) values (:'run_token');
           SQL
-      - name: Apply every migration to an empty database and run v0.9.0 upgrade/rollback rehearsal
+      - name: Verify fresh installs, v0.9.0 upgrade/rollback rehearsal, fork history, local plugin upgrades and channel sessions
         working-directory: apps/teamhub
-        run: CGO_ENABLED=0 ./scripts/with-test-database.sh go test -trimpath -tags=integration_migration_history ./tests/integration -count=1 -timeout 15m -run '^(TestFreshPostgresMigration|TestStableV090UpgradeAndRollbackRehearsal)$'
+        run: CGO_ENABLED=0 ./scripts/with-test-database.sh go test -trimpath -tags=integration_migration_history ./tests/integration -count=1 -timeout 15m -run '^(TestFreshPostgresMigration|TestStableV090UpgradeAndRollbackRehearsal|TestForkSchema869UpgradesToCurrentMigrations|TestForkReportSubjectsUpgradeRollback|TestLocalPluginMigrationUpgrade|TestChannelPluginMigrationUpgrade|TestChannelSessionLifecycle)$'
 
   # The daemon ships on Windows, and its Windows-only files build and run only
   # there. The same paths as check (computer-go) select it.
@@ -1239,18 +1239,21 @@ jobs:
           if [ -d "$cache" ]; then
             find "$cache" -type f -exec touch -m -d '2 hours ago' {} +
           fi
-      # Runs the packages that hold the Windows launcher, process Job, CLI,
-      # overlay path, private file, daemon platform worker, and update swap
-      # helper code, then compiles only the remaining non-executed package
+      # Runs the packages that hold the Windows launcher, process Job, Windows
+      # DACL sandbox, CLI, overlay path, private file, daemon platform worker,
+      # and update swap helper code, plus the Windows sandboxed runtime launch
+      # contract tests, then compiles only the remaining non-executed package
       # complement so every Windows package and test builds without compiling
       # and launching the executed test binaries twice.
-      - run: go test -trimpath ./cmd/linger-computer-launcher ./cmd/linger-pi-launcher ./cmd/linger-teamhub-launcher ./internal/computercli ./internal/computerconfig ./internal/localmodels ./internal/process ./internal/platform/winprocess ./internal/platform/privatefs ./internal/platform/winupdate ./cmd/linger-computer-daemon
-      - run: go test -trimpath -v ./internal/provider -run '^TestWindowsAntigravityProbeUsesPrivateTempBase$'
+      - run: go test -trimpath ./cmd/linger-computer-launcher ./cmd/linger-pi-launcher ./cmd/linger-teamhub-launcher ./internal/computercli ./internal/computerconfig ./internal/localmodels ./internal/process ./internal/process/sandbox ./internal/platform/winprocess ./internal/platform/privatefs ./internal/platform/winupdate ./cmd/linger-computer-daemon
+      - run: go test -trimpath -v ./internal/provider -run '^(TestWindowsAntigravityProbeUsesPrivateTempBase|TestWindowsBuildOperationSandboxPolicyAllowsOwnedLaunchAcrossProviders)$'
+      - run: go test -trimpath -v ./internal/provider/native -run '^TestOwnedCommand'
+      - run: go test -trimpath -v ./internal/plugins -run '^(TestPackageExecutableNeedsExecuteBitsOnlyWhereTheHostHasThem|TestUnchangedDependenciesAreReadOnce)$'
       - name: Compile remaining non-executed Windows packages and tests
         run: |
           set -euo pipefail
           mapfile -t complement < <(
-            go list ./... | tr -d '\r' | grep -vE '(/cmd/linger-computer-launcher$|/cmd/linger-pi-launcher$|/cmd/linger-teamhub-launcher$|/internal/computercli$|/internal/computerconfig$|/internal/localmodels$|/internal/process$|/internal/platform/winprocess$|/internal/platform/privatefs$|/internal/platform/winupdate$|/cmd/linger-computer-daemon$|/internal/provider$)'
+            go list ./... | tr -d '\r' | grep -vE '(/cmd/linger-computer-launcher$|/cmd/linger-pi-launcher$|/cmd/linger-teamhub-launcher$|/internal/computercli$|/internal/computerconfig$|/internal/localmodels$|/internal/process$|/internal/process/sandbox$|/internal/platform/winprocess$|/internal/platform/privatefs$|/internal/platform/winupdate$|/cmd/linger-computer-daemon$|/internal/provider$|/internal/provider/native$|/internal/plugins$)'
           )
           if [ "${#complement[@]}" -gt 0 ]; then
             go test -trimpath -run '^$' "${complement[@]}"

@@ -3,10 +3,15 @@
 from __future__ import annotations
 
 import base64
+import errno
 import hmac
+import inspect
 import io
+import ipaddress
 import json
 import os
+import select
+import socket
 import stat
 import struct
 import sys
@@ -24,6 +29,124 @@ MAX_TTS_TEXT_CHARS = 4096
 MAX_TTS_INSTRUCT_CHARS = 1000
 MAX_JSON_BODY_BYTES = 48 * 1024 * 1024  # covers up to 32 MiB base64 WAV JSON payloads
 MAX_TOKEN_FILE_BYTES = 4096
+
+
+class ClientDisconnectedError(Exception):
+    """Raised when an HTTP audio client closes its connection mid-synthesis."""
+
+
+def _should_abort_on_eof(headers: Any, request_version: str) -> bool:
+    """Return True only when the client participates in the full-duplex EOF-cancel contract.
+
+    Standard HTTP/1.1 clients may half-close their write side (SHUT_WR) after
+    sending a request while waiting for the response; treating a plain FIN/EOF
+    as disconnect would drop their response. EOF-peek cancellation is therefore
+    enabled only when:
+    - the request explicitly sets ``X-Linger-Cancel-On-Close: 1`` (and disabled
+      when set to ``0``), or
+    - the caller is Go's standard ``Go-http-client/`` over HTTP/1.1 keep-alive
+      (without ``Connection: close``), which never sends SHUT_WR before reading
+      the response body.
+    """
+    opt = (headers.get("X-Linger-Cancel-On-Close") or "").strip().lower()
+    if opt in ("1", "true", "yes"):
+        return True
+    if opt in ("0", "false", "no"):
+        return False
+    user_agent = (headers.get("User-Agent") or "").strip()
+    if not user_agent.startswith("Go-http-client/"):
+        return False
+    if (request_version or "").upper() != "HTTP/1.1":
+        return False
+    conn_tokens = {
+        tok.strip().lower()
+        for tok in (headers.get("Connection") or "").split(",")
+        if tok.strip()
+    }
+    return "close" not in conn_tokens
+
+
+def is_client_socket_disconnected(
+    sock: Any,
+    *,
+    allow_eof: bool = True,
+    lock: Optional[threading.Lock] = None,
+) -> bool:
+    """Return True if the HTTP peer closed or reset the client TCP socket.
+
+    When ``allow_eof`` is False, a clean FIN/EOF (``recv == b""``) is ignored
+    so RFC 9110 half-closed (``SHUT_WR``) clients still receive their response,
+    while hard TCP resets still abort immediately. On platforms without
+    ``MSG_DONTWAIT`` (Windows), ``lock`` serializes timeout swap/restore across
+    threads sharing the same socket so ``timeout=0.0`` is never leaked.
+    """
+    if sock is None:
+        return False
+    try:
+        if hasattr(sock, "fileno") and sock.fileno() < 0:
+            return True
+    except OSError:
+        return True
+    if hasattr(socket, "MSG_PEEK") and hasattr(socket, "MSG_DONTWAIT"):
+        try:
+            data = sock.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT)
+            return bool(allow_eof) if data == b"" else False
+        except (BlockingIOError, InterruptedError):
+            return False
+        except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError):
+            return True
+        except OSError as exc:
+            if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EINTR):
+                return False
+            return True
+
+    def _probe_with_timeout_swap() -> bool:
+        try:
+            rlist, _, xlist = select.select([sock], [], [sock], 0.0)
+        except (ValueError, OSError):
+            return True
+        if not rlist and not xlist:
+            return False
+        prev_timeout = None
+        got_prev = False
+        try:
+            prev_timeout = sock.gettimeout()
+            got_prev = True
+            sock.settimeout(0.0)
+            data = sock.recv(1, socket.MSG_PEEK)
+            return bool(allow_eof) if data == b"" else False
+        except (BlockingIOError, TimeoutError, InterruptedError):
+            return False
+        except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError):
+            return True
+        except OSError as exc:
+            if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EINTR):
+                return False
+            return True
+        finally:
+            if got_prev:
+                try:
+                    sock.settimeout(prev_timeout)
+                except OSError:
+                    pass
+
+    if lock is not None:
+        with lock:
+            return _probe_with_timeout_swap()
+    return _probe_with_timeout_swap()
+
+
+def _accepts_kwarg(fn: Callable[..., Any], name: str) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    if name in sig.parameters:
+        return True
+    return any(
+        param.kind == inspect.Parameter.VAR_KEYWORD
+        for param in sig.parameters.values()
+    )
 
 
 def enforce_offline_env() -> None:
@@ -79,6 +202,180 @@ def read_hardware_accel_enabled(state_dir: str, default: bool = True) -> bool:
     return default
 
 
+WAV_FORMAT_PCM = 0x0001
+WAV_FORMAT_EXTENSIBLE = 0xFFFE
+WAV_UNKNOWN_CHUNK_SIZE = 0xFFFFFFFF
+KSDATAFORMAT_SUBTYPE_PCM = (
+    b"\x01\x00\x00\x00\x00\x00\x10\x00\x80\x00\x00\xaa\x00\x38\x9b\x71"
+)
+
+
+def validate_wav_bytes(
+    wav_bytes: bytes,
+    *,
+    max_bytes: int = MAX_AUDIO_REQUEST_BYTES,
+    max_duration_seconds: float = MAX_AUDIO_DURATION_SECONDS,
+) -> Dict[str, Any]:
+    """Validate RIFF/WAVE PCM container, fmt parameters, frame alignment, and exact data bounds."""
+    if not isinstance(wav_bytes, (bytes, bytearray, memoryview)):
+        raise ValueError("WAV payload must be bytes")
+    total_len = len(wav_bytes)
+    if total_len < 44 or (max_bytes > 0 and total_len > max_bytes):
+        raise ValueError("WAV payload size out of bounds")
+    if wav_bytes[:4] != b"RIFF" or wav_bytes[8:12] != b"WAVE":
+        raise ValueError("Invalid WAV header")
+
+    (riff_size,) = struct.unpack_from("<I", wav_bytes, 4)
+    if riff_size == WAV_UNKNOWN_CHUNK_SIZE:
+        riff_end = total_len
+    else:
+        if riff_size < 36:
+            raise ValueError("Invalid WAV RIFF chunk size")
+        riff_end = 8 + riff_size
+        if riff_end > total_len:
+            raise ValueError(
+                f"Truncated WAV container: RIFF declares {riff_end} bytes, got {total_len}"
+            )
+        padded_riff_end = riff_end + (riff_size & 1)
+        if total_len > padded_riff_end:
+            raise ValueError(
+                f"Corrupt WAV container: {total_len - padded_riff_end} unexpected trailing bytes after RIFF"
+            )
+
+    offset = 12
+    seen_fmt = False
+    seen_data = False
+    nchannels = 0
+    sample_rate = 0
+    sampwidth = 0
+    frame_size = 0
+    nframes = 0
+    duration_s = 0.0
+    data_start = 0
+    data_end = 0
+
+    while offset < riff_end:
+        if offset + 8 > riff_end:
+            raise ValueError("Truncated WAV chunk header")
+        chunk_id = bytes(wav_bytes[offset : offset + 4])
+        (raw_chunk_size,) = struct.unpack_from("<I", wav_bytes, offset + 4)
+        payload_start = offset + 8
+        is_data_chunk = chunk_id == b"data"
+
+        if is_data_chunk and raw_chunk_size == WAV_UNKNOWN_CHUNK_SIZE:
+            if riff_end != total_len:
+                raise ValueError(
+                    "Corrupt WAV container: unknown-size data chunk conflicts with RIFF size"
+                )
+            chunk_size = total_len - payload_start
+            payload_end = total_len
+        else:
+            chunk_size = raw_chunk_size
+            payload_end = payload_start + raw_chunk_size
+            if payload_end > riff_end:
+                raise ValueError(
+                    f"Truncated WAV chunk {chunk_id!r}: declares {raw_chunk_size} bytes, only {riff_end - payload_start} remain"
+                )
+
+        if chunk_id == b"fmt ":
+            if seen_fmt:
+                raise ValueError("Corrupt WAV audio: duplicate fmt chunk")
+            if chunk_size < 16:
+                raise ValueError(f"Invalid WAV fmt chunk size: {chunk_size}")
+            (
+                audio_format,
+                nchannels,
+                sample_rate,
+                _byte_rate,
+                block_align,
+                bits_per_sample,
+            ) = struct.unpack_from("<HHIIHH", wav_bytes, payload_start)
+            valid_bits_per_sample = 0
+            if audio_format == WAV_FORMAT_PCM:
+                pass
+            elif audio_format == WAV_FORMAT_EXTENSIBLE:
+                if chunk_size < 40:
+                    raise ValueError(
+                        f"Invalid WAV extensible fmt chunk size: {chunk_size}"
+                    )
+                (cb_size, valid_bits_per_sample, _channel_mask) = struct.unpack_from(
+                    "<HHI", wav_bytes, payload_start + 16
+                )
+                if cb_size < 22 or (18 + cb_size) > chunk_size:
+                    raise ValueError(f"Invalid WAV extensible fmt cbSize: {cb_size}")
+                subformat = bytes(wav_bytes[payload_start + 24 : payload_start + 40])
+                if subformat != KSDATAFORMAT_SUBTYPE_PCM:
+                    raise ValueError("Unsupported WAV extensible SubFormat GUID")
+            else:
+                raise ValueError(f"Unsupported WAV audio format tag: {audio_format}")
+
+            if nchannels < 1:
+                raise ValueError(f"Unsupported channel count: {nchannels}")
+            if sample_rate < 1:
+                raise ValueError(f"Unsupported sample rate: {sample_rate}")
+            if bits_per_sample not in (8, 16, 24, 32):
+                raise ValueError(f"Unsupported WAV bits per sample: {bits_per_sample}")
+            if (
+                audio_format == WAV_FORMAT_EXTENSIBLE
+                and valid_bits_per_sample > bits_per_sample
+            ):
+                raise ValueError(
+                    f"Invalid WAV extensible valid bits per sample: {valid_bits_per_sample} exceeds {bits_per_sample}"
+                )
+            sampwidth = bits_per_sample // 8
+            frame_size = nchannels * sampwidth
+            if frame_size <= 0 or frame_size > 0xFFFF or block_align != frame_size:
+                raise ValueError(
+                    f"Invalid WAV block align: {block_align} (expected {frame_size})"
+                )
+            seen_fmt = True
+        elif is_data_chunk:
+            if not seen_fmt:
+                raise ValueError("Corrupt WAV audio: data chunk precedes fmt chunk")
+            if seen_data:
+                raise ValueError("Corrupt WAV audio: duplicate data chunk")
+            if chunk_size == 0:
+                raise ValueError("Empty WAV audio: zero audio frames")
+            if chunk_size % frame_size != 0:
+                raise ValueError(
+                    f"Corrupt WAV audio: data size {chunk_size} is not aligned to frame size {frame_size}"
+                )
+            nframes = chunk_size // frame_size
+            if nframes <= 0:
+                raise ValueError("Empty WAV audio: zero audio frames")
+            duration_s = nframes / float(sample_rate)
+            if duration_s <= 0.0:
+                raise ValueError("Empty WAV audio")
+            if max_duration_seconds > 0.0 and duration_s > max_duration_seconds:
+                raise ValueError(
+                    f"Audio duration {duration_s:.1f}s exceeds limit ({max_duration_seconds:.0f}s)"
+                )
+            seen_data = True
+            data_start = payload_start
+            data_end = payload_end
+
+        offset = payload_end
+        if (
+            not (is_data_chunk and raw_chunk_size == WAV_UNKNOWN_CHUNK_SIZE)
+            and (raw_chunk_size & 1) == 1
+            and offset < riff_end
+        ):
+            offset += 1
+
+    if not seen_fmt or not seen_data:
+        raise ValueError("Invalid WAV audio: missing fmt or data chunk")
+
+    return {
+        "nchannels": nchannels,
+        "sampwidth": sampwidth,
+        "framerate": sample_rate,
+        "nframes": nframes,
+        "duration_s": duration_s,
+        "data_start": data_start,
+        "data_end": data_end,
+    }
+
+
 def decode_wav_to_mono_float32(
     wav_bytes: bytes,
     *,
@@ -90,29 +387,22 @@ def decode_wav_to_mono_float32(
     pure Python stdlib arrays so validation and tests work without third-party
     packages. Returns (samples_float32, sample_rate, duration_seconds).
     """
-    if len(wav_bytes) < 44 or len(wav_bytes) > MAX_AUDIO_REQUEST_BYTES:
-        raise ValueError("WAV payload size out of bounds")
-    if wav_bytes[:4] != b"RIFF" or wav_bytes[8:12] != b"WAVE":
-        raise ValueError("Invalid WAV header")
-
-    try:
-        with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
-            nchannels = wf.getnchannels()
-            sampwidth = wf.getsampwidth()
-            framerate = wf.getframerate()
-            nframes = wf.getnframes()
-            if nchannels < 1 or nchannels > 8:
-                raise ValueError(f"Unsupported channel count: {nchannels}")
-            if framerate < 8000 or framerate > 192000:
-                raise ValueError(f"Unsupported sample rate: {framerate}")
-            duration_s = nframes / float(framerate)
-            if duration_s <= 0.0:
-                raise ValueError("Empty WAV audio")
-            if duration_s > MAX_AUDIO_DURATION_SECONDS:
-                raise ValueError(f"Audio duration {duration_s:.1f}s exceeds limit ({MAX_AUDIO_DURATION_SECONDS:.0f}s)")
-            raw = wf.readframes(nframes)
-    except wave.Error as exc:
-        raise ValueError(f"Corrupt WAV audio: {exc}") from exc
+    meta = validate_wav_bytes(
+        wav_bytes,
+        max_bytes=MAX_AUDIO_REQUEST_BYTES,
+        max_duration_seconds=MAX_AUDIO_DURATION_SECONDS,
+    )
+    nchannels = int(meta["nchannels"])
+    sampwidth = int(meta["sampwidth"])
+    framerate = int(meta["framerate"])
+    nframes = int(meta["nframes"])
+    duration_s = float(meta["duration_s"])
+    raw = bytes(wav_bytes[int(meta["data_start"]) : int(meta["data_end"])])
+    expected_bytes = nframes * nchannels * sampwidth
+    if len(raw) != expected_bytes:
+        raise ValueError(
+            f"Truncated WAV audio: expected {expected_bytes} PCM bytes, got {len(raw)}"
+        )
 
     try:
         import numpy as np
@@ -124,14 +414,23 @@ def decode_wav_to_mono_float32(
             arr = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
         elif sampwidth == 1:
             arr = (np.frombuffer(raw, dtype=np.uint8).astype(np.float32) - 128.0) / 128.0
+        elif sampwidth == 3:
+            u8 = np.frombuffer(raw, dtype=np.uint8).reshape(-1, 3)
+            i32 = (
+                u8[:, 0].astype(np.int32)
+                | (u8[:, 1].astype(np.int32) << 8)
+                | (u8[:, 2].view(np.int8).astype(np.int32) << 16)
+            )
+            arr = i32.astype(np.float32) / 8388608.0
         elif sampwidth == 4:
             arr = np.frombuffer(raw, dtype="<i4").astype(np.float32) / 2147483648.0
         else:
             raise ValueError(f"Unsupported WAV sample width: {sampwidth} bytes")
 
+        if arr.size == 0 or arr.size % nchannels != 0:
+            raise ValueError("Corrupt WAV audio: decoded sample count is not channel-aligned")
         if nchannels > 1:
-            usable = (arr.size // nchannels) * nchannels
-            arr = arr[:usable].reshape(-1, nchannels).mean(axis=1)
+            arr = arr.reshape(-1, nchannels).mean(axis=1)
 
         arr = np.clip(arr, -1.0, 1.0).astype(np.float32, copy=False)
 
@@ -146,20 +445,26 @@ def decode_wav_to_mono_float32(
 
     if sampwidth == 2:
         count = len(raw) // 2
-        vals = [s / 32768.0 for s in struct.unpack(f"<{count}h", raw[: count * 2])]
+        vals = [s / 32768.0 for s in struct.unpack(f"<{count}h", raw)]
     elif sampwidth == 1:
         vals = [(b - 128.0) / 128.0 for b in raw]
+    elif sampwidth == 3:
+        vals = [
+            int.from_bytes(raw[i : i + 3], "little", signed=True) / 8388608.0
+            for i in range(0, len(raw), 3)
+        ]
     elif sampwidth == 4:
         count = len(raw) // 4
-        vals = [s / 2147483648.0 for s in struct.unpack(f"<{count}i", raw[: count * 4])]
+        vals = [s / 2147483648.0 for s in struct.unpack(f"<{count}i", raw)]
     else:
         raise ValueError(f"Unsupported WAV sample width: {sampwidth} bytes")
 
+    if not vals or len(vals) % nchannels != 0:
+        raise ValueError("Corrupt WAV audio: decoded sample count is not channel-aligned")
     if nchannels > 1:
-        usable = (len(vals) // nchannels) * nchannels
         vals = [
             sum(vals[i : i + nchannels]) / float(nchannels)
-            for i in range(0, usable, nchannels)
+            for i in range(0, len(vals), nchannels)
         ]
 
     vals = [max(-1.0, min(1.0, float(v))) for v in vals]
@@ -211,6 +516,10 @@ def float32_to_pcm16_bytes(samples: Any) -> bytes:
 
 def encode_pcm16_wav(pcm16_bytes: bytes, sample_rate: int) -> bytes:
     """Wrap mono 16-bit PCM little-endian bytes in a standard RIFF/WAVE header."""
+    if len(pcm16_bytes) % 2 != 0:
+        raise ValueError("PCM16 audio byte length must be even")
+    if int(sample_rate) <= 0:
+        raise ValueError("sample_rate must be positive")
     buf = io.BytesIO()
     with wave.open(buf, "wb") as wf:
         wf.setnchannels(1)
@@ -306,7 +615,44 @@ class LoopbackAudioServer(ThreadingHTTPServer):
         self._last_activity = time.monotonic()
         self._activity_lock = threading.Lock()
         self._active_requests = 0
+        self._work_requests_lock = threading.Lock()
+        self._active_work_requests = 0
+        self._unclassified_requests: set[int] = set()
         super().__init__(("127.0.0.1", 0), _AudioRequestHandler)
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        with self._work_requests_lock:
+            self._unclassified_requests.add(id(request))
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            with self._work_requests_lock:
+                self._unclassified_requests.discard(id(request))
+            raise
+
+    def finish_request(self, request: Any, client_address: Any) -> None:
+        try:
+            super().finish_request(request, client_address)
+        finally:
+            with self._work_requests_lock:
+                self._unclassified_requests.discard(id(request))
+
+    def mark_request_classified(self, request: Any) -> None:
+        with self._work_requests_lock:
+            self._unclassified_requests.discard(id(request))
+
+    def begin_work_request(self, request: Any) -> None:
+        with self._work_requests_lock:
+            self._active_work_requests += 1
+            self._unclassified_requests.discard(id(request))
+
+    def end_work_request(self) -> None:
+        with self._work_requests_lock:
+            self._active_work_requests = max(0, self._active_work_requests - 1)
+
+    def active_work_requests(self) -> int:
+        with self._work_requests_lock:
+            return self._active_work_requests + len(self._unclassified_requests)
 
     def touch(self) -> None:
         with self._activity_lock:
@@ -345,6 +691,62 @@ class LoopbackAudioServer(ThreadingHTTPServer):
         return thread
 
 
+def _is_valid_port(port_text: str) -> bool:
+    if not port_text or len(port_text) > 5 or not port_text.isascii() or not port_text.isdigit():
+        return False
+    port = int(port_text)
+    return 1 <= port <= 65535
+
+
+def _is_loopback_host(host: str) -> bool:
+    """Validate an RFC 3986 HTTP Host header value targeting loopback only."""
+    if not isinstance(host, str):
+        return False
+    cleaned = host.strip(" \t")
+    if not cleaned:
+        return False
+    for ch in cleaned:
+        if ord(ch) <= 0x20 or ord(ch) == 0x7F or ch.isspace() or ch in "@/\\?#":
+            return False
+
+    if cleaned.startswith("["):
+        end = cleaned.find("]")
+        if end <= 1:
+            return False
+        rest = cleaned[end + 1 :]
+        if rest:
+            if not rest.startswith(":") or not _is_valid_port(rest[1:]):
+                return False
+        inner = cleaned[1:end]
+        if "[" in inner or "]" in inner or "%" in inner:
+            return False
+        try:
+            ip = ipaddress.ip_address(inner)
+        except ValueError:
+            return False
+        return isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is None and ip.is_loopback
+
+    if "[" in cleaned or "]" in cleaned:
+        return False
+
+    if ":" in cleaned:
+        hostname, port_text = cleaned.split(":", 1)
+        if ":" in port_text or not _is_valid_port(port_text):
+            return False
+    else:
+        hostname = cleaned
+
+    if not hostname:
+        return False
+    if hostname.lower() == "localhost":
+        return True
+    try:
+        ip = ipaddress.ip_address(hostname)
+    except ValueError:
+        return False
+    return isinstance(ip, ipaddress.IPv4Address) and ip.is_loopback
+
+
 class _AudioRequestHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -353,25 +755,10 @@ class _AudioRequestHandler(BaseHTTPRequestHandler):
         return
 
     def _valid_loopback_host(self) -> bool:
-        raw_host = (self.headers.get("Host") or "").strip().lower()
-        if not raw_host:
+        raw_host = self.headers.get("Host")
+        if raw_host is None or raw_host == "":
             return True
-        if raw_host.startswith("["):
-            end = raw_host.find("]")
-            if end < 0:
-                return False
-            hostname = raw_host[1:end]
-            rest = raw_host[end + 1 :]
-            if rest and (not rest.startswith(":") or not rest[1:].isdigit()):
-                return False
-            return hostname == "::1"
-        if ":" in raw_host:
-            hostname, port = raw_host.rsplit(":", 1)
-            if not port.isdigit():
-                return False
-        else:
-            hostname = raw_host
-        return hostname in ("127.0.0.1", "localhost")
+        return _is_loopback_host(raw_host)
 
     def _authorized(self) -> bool:
         header = self.headers.get("Authorization", "")
@@ -381,15 +768,42 @@ class _AudioRequestHandler(BaseHTTPRequestHandler):
         expected = self.server.bearer_token  # type: ignore[attr-defined]
         return bool(provided) and hmac.compare_digest(provided, expected)
 
+    def _make_cancel_check(self) -> Callable[[], bool]:
+        allow_eof = _should_abort_on_eof(self.headers, self.request_version)
+        sock_lock = threading.Lock()
+        disconnected = False
+
+        def _check() -> bool:
+            nonlocal disconnected
+            with sock_lock:
+                if disconnected:
+                    return True
+            if is_client_socket_disconnected(
+                self.connection,
+                allow_eof=allow_eof,
+                lock=sock_lock,
+            ):
+                with sock_lock:
+                    disconnected = True
+                return True
+            return False
+
+        return _check
+
     def _send_json(self, status: int, payload: Dict[str, Any]) -> None:
         data = json.dumps(payload, separators=(",", ":")).encode("utf-8")
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(data)))
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("Connection", "close")
-        self.end_headers()
-        self.wfile.write(data)
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(data)
+            self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            self.close_connection = True
+            return
 
     def _read_bounded_body(self, limit: int) -> bytes:
         raw_len = self.headers.get("Content-Length")
@@ -407,6 +821,7 @@ class _AudioRequestHandler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:  # noqa: N802
         srv: LoopbackAudioServer = self.server  # type: ignore[assignment]
+        srv.mark_request_classified(self.connection)
         if not self._valid_loopback_host():
             self._send_json(403, {"error": "invalid Host header", "code": "FORBIDDEN_HOST"})
             return
@@ -418,13 +833,25 @@ class _AudioRequestHandler(BaseHTTPRequestHandler):
             parsed = urllib.parse.urlparse(self.path)
             qs = {k: v[-1] for k, v in urllib.parse.parse_qs(parsed.query).items() if v}
             if parsed.path == "/health":
-                self._send_json(200, srv.backend.health())
+                active_before = srv.active_work_requests()
+                payload = dict(srv.backend.health())
+                active_after = srv.active_work_requests()
+                raw_backend_active = payload.get("active_requests", 0)
+                if isinstance(raw_backend_active, int) and not isinstance(raw_backend_active, bool) and raw_backend_active >= 0:
+                    backend_active = raw_backend_active
+                else:
+                    backend_active = 0
+                payload["active_requests"] = max(active_before, active_after, backend_active)
+                self._send_json(200, payload)
                 return
             if parsed.path == "/v1/tts/voices":
                 model = qs.get("model", "")
                 self._send_json(200, srv.backend.list_voices(model))
                 return
             self._send_json(404, {"error": "not found", "code": "NOT_FOUND"})
+        except (ClientDisconnectedError, BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            self.close_connection = True
+            return
         except ValueError as exc:
             self._send_json(400, {"error": str(exc), "code": "INVALID_REQUEST"})
         except Exception as exc:
@@ -434,14 +861,15 @@ class _AudioRequestHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:  # noqa: N802
         srv: LoopbackAudioServer = self.server  # type: ignore[assignment]
-        if not self._valid_loopback_host():
-            self._send_json(403, {"error": "invalid Host header", "code": "FORBIDDEN_HOST"})
-            return
-        if not self._authorized():
-            self._send_json(401, {"error": "unauthorized", "code": "UNAUTHORIZED"})
-            return
+        srv.begin_work_request(self.connection)
         srv.begin_request()
         try:
+            if not self._valid_loopback_host():
+                self._send_json(403, {"error": "invalid Host header", "code": "FORBIDDEN_HOST"})
+                return
+            if not self._authorized():
+                self._send_json(401, {"error": "unauthorized", "code": "UNAUTHORIZED"})
+                return
             parsed = urllib.parse.urlparse(self.path)
             qs = {k: v[-1] for k, v in urllib.parse.parse_qs(parsed.query).items() if v}
 
@@ -458,6 +886,9 @@ class _AudioRequestHandler(BaseHTTPRequestHandler):
                     model = str(obj.get("model") or model).strip()
                 if not model:
                     raise ValueError("model is required")
+                cancel_check = self._make_cancel_check()
+                if cancel_check():
+                    raise ClientDisconnectedError("client disconnected before model load")
                 load_fn = getattr(srv.backend, "load_model", None)
                 if load_fn is None:
                     raise ValueError("backend does not support explicit load")
@@ -492,7 +923,18 @@ class _AudioRequestHandler(BaseHTTPRequestHandler):
                     raw_body,
                     qs,
                 )
-                result = srv.backend.transcribe(wav_bytes, model=model, language=language)
+                cancel_check = self._make_cancel_check()
+                if cancel_check():
+                    raise ClientDisconnectedError("client disconnected before ASR transcription")
+                asr_kwargs: Dict[str, Any] = {
+                    "model": model,
+                    "language": language,
+                }
+                if _accepts_kwarg(srv.backend.transcribe, "cancel_check"):
+                    asr_kwargs["cancel_check"] = cancel_check
+                result = srv.backend.transcribe(wav_bytes, **asr_kwargs)
+                if cancel_check():
+                    raise ClientDisconnectedError("client disconnected before ASR response write")
                 self._send_json(200, result)
                 return
 
@@ -507,29 +949,50 @@ class _AudioRequestHandler(BaseHTTPRequestHandler):
                 text, voice, speed, instruct, stream = validate_tts_request(payload)
                 model = str(payload.get("model") or qs.get("model") or "").strip()
                 language = str(payload.get("language") or "auto").strip()
+                cancel_check = self._make_cancel_check()
 
                 if stream:
+                    stream_kwargs: Dict[str, Any] = {
+                        "text": text,
+                        "model": model,
+                        "voice": voice,
+                        "speed": speed,
+                        "instruct": instruct,
+                        "language": language,
+                    }
+                    if _accepts_kwarg(srv.backend.synthesize_stream, "cancel_check"):
+                        stream_kwargs["cancel_check"] = cancel_check
                     self._handle_tts_stream(
-                        srv.backend.synthesize_stream(
-                            text=text,
-                            model=model,
-                            voice=voice,
-                            speed=speed,
-                            instruct=instruct,
-                            language=language,
-                        )
+                        srv.backend.synthesize_stream(**stream_kwargs),
+                        cancel_check=cancel_check,
                     )
                     return
 
-                synth = srv.backend.synthesize_wav(
-                    text=text,
-                    model=model,
-                    voice=voice,
-                    speed=speed,
-                    instruct=instruct,
-                    language=language,
-                )
+                wav_kwargs: Dict[str, Any] = {
+                    "text": text,
+                    "model": model,
+                    "voice": voice,
+                    "speed": speed,
+                    "instruct": instruct,
+                    "language": language,
+                }
+                if _accepts_kwarg(srv.backend.synthesize_wav, "cancel_check"):
+                    wav_kwargs["cancel_check"] = cancel_check
+                synth = srv.backend.synthesize_wav(**wav_kwargs)
+                if cancel_check():
+                    raise ClientDisconnectedError("client disconnected before TTS WAV write")
                 wav_bytes: bytes = synth["wav_bytes"]
+                try:
+                    validate_wav_bytes(wav_bytes, max_bytes=0, max_duration_seconds=0.0)
+                except ValueError as exc:
+                    self._send_json(
+                        500,
+                        {
+                            "error": f"TTS synthesis produced empty or invalid WAV audio: {exc}",
+                            "code": "EMPTY_AUDIO",
+                        },
+                    )
+                    return
                 self.send_response(200)
                 self.send_header("Content-Type", "audio/wav")
                 self.send_header("Content-Length", str(len(wav_bytes)))
@@ -547,9 +1010,13 @@ class _AudioRequestHandler(BaseHTTPRequestHandler):
                     self.send_header("X-Fallback-Reason", str(synth["fallback_reason"]))
                 self.end_headers()
                 self.wfile.write(wav_bytes)
+                self.wfile.flush()
                 return
 
             self._send_json(404, {"error": "not found", "code": "NOT_FOUND"})
+        except (ClientDisconnectedError, BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            self.close_connection = True
+            return
         except ValueError as exc:
             self._send_json(400, {"error": str(exc), "code": "INVALID_REQUEST"})
         except FileNotFoundError as exc:
@@ -559,39 +1026,91 @@ class _AudioRequestHandler(BaseHTTPRequestHandler):
         except Exception as exc:
             self._send_json(500, {"error": str(exc), "code": "INTERNAL_ERROR"})
         finally:
+            srv.end_work_request()
             srv.end_request()
 
-    def _handle_tts_stream(self, stream_iter: Iterable[Tuple[Dict[str, Any], bytes]]) -> None:
+    def _handle_tts_stream(
+        self,
+        stream_iter: Iterable[Tuple[Dict[str, Any], bytes]],
+        *,
+        cancel_check: Optional[Callable[[], bool]] = None,
+    ) -> None:
         headers_sent = False
+        closed_iter = False
+
+        def _close_stream_iter() -> None:
+            nonlocal closed_iter
+            if closed_iter:
+                return
+            closed_iter = True
+            close_fn = getattr(stream_iter, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
+
         try:
+            pending = b""
+            total_pcm_bytes = 0
+            first_meta: Optional[Dict[str, Any]] = None
             for meta, pcm_chunk in stream_iter:
+                if cancel_check is not None and cancel_check():
+                    self.close_connection = True
+                    return
+                if first_meta is None:
+                    first_meta = meta
+                if not pcm_chunk:
+                    continue
+                chunk_bytes = (pending + bytes(pcm_chunk)) if pending else bytes(pcm_chunk)
+                pending = b""
+                if len(chunk_bytes) % 2 == 1:
+                    pending = chunk_bytes[-1:]
+                    chunk_bytes = chunk_bytes[:-1]
+                if not chunk_bytes:
+                    continue
                 if not headers_sent:
+                    hdr_meta = first_meta if first_meta is not None else meta
                     self.send_response(200)
                     self.send_header("Content-Type", "audio/pcm")
                     self.send_header("Transfer-Encoding", "chunked")
                     self.send_header("Cache-Control", "no-store")
                     self.send_header("Connection", "close")
-                    self.send_header("X-Audio-Sample-Rate", str(meta["sample_rate"]))
-                    self.send_header("X-First-Chunk-Ms", str(meta.get("first_chunk_ms", 0)))
-                    self.send_header("X-Audio-Model", str(meta["model"]))
-                    self.send_header("X-Audio-Voice", str(meta["voice"]))
-                    self.send_header("X-Audio-Provider", str(meta["provider"]))
-                    self.send_header("X-Effective-Device", str(meta["effective_device"]))
-                    if meta.get("fallback_reason"):
-                        self.send_header("X-Fallback-Reason", str(meta["fallback_reason"]))
+                    self.send_header("X-Audio-Sample-Rate", str(hdr_meta["sample_rate"]))
+                    self.send_header("X-First-Chunk-Ms", str(hdr_meta.get("first_chunk_ms", 0)))
+                    self.send_header("X-Audio-Model", str(hdr_meta["model"]))
+                    self.send_header("X-Audio-Voice", str(hdr_meta["voice"]))
+                    self.send_header("X-Audio-Provider", str(hdr_meta["provider"]))
+                    self.send_header("X-Effective-Device", str(hdr_meta["effective_device"]))
+                    if hdr_meta.get("fallback_reason"):
+                        self.send_header("X-Fallback-Reason", str(hdr_meta["fallback_reason"]))
                     self.end_headers()
                     headers_sent = True
-                if pcm_chunk:
-                    self.wfile.write(f"{len(pcm_chunk):x}\r\n".encode("ascii"))
-                    self.wfile.write(pcm_chunk)
-                    self.wfile.write(b"\r\n")
-                    self.wfile.flush()
-            if headers_sent:
+                total_pcm_bytes += len(chunk_bytes)
+                self.wfile.write(f"{len(chunk_bytes):x}\r\n".encode("ascii"))
+                self.wfile.write(chunk_bytes)
+                self.wfile.write(b"\r\n")
+                self.wfile.flush()
+            _close_stream_iter()
+            if pending:
+                if headers_sent:
+                    # Drop connection without terminal 0\r\n\r\n chunk so clients detect truncated PCM16 EOF.
+                    self.close_connection = True
+                    return
+                self._send_json(
+                    500,
+                    {
+                        "error": "TTS synthesis ended on an odd PCM16 byte count",
+                        "code": "TRUNCATED_AUDIO",
+                    },
+                )
+                return
+            if headers_sent and total_pcm_bytes > 0:
                 self.wfile.write(b"0\r\n\r\n")
                 self.wfile.flush()
             else:
                 self._send_json(500, {"error": "TTS synthesis produced empty audio", "code": "EMPTY_AUDIO"})
-        except (BrokenPipeError, ConnectionResetError):
+        except (ClientDisconnectedError, BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
             self.close_connection = True
             return
         except Exception:
@@ -601,12 +1120,7 @@ class _AudioRequestHandler(BaseHTTPRequestHandler):
                 return
             raise
         finally:
-            close_fn = getattr(stream_iter, "close", None)
-            if callable(close_fn):
-                try:
-                    close_fn()
-                except Exception:
-                    pass
+            _close_stream_iter()
 
 
 def emit_ready_line(payload: Dict[str, Any]) -> None:
@@ -623,14 +1137,13 @@ def is_wav_non_silent(wav_bytes: bytes) -> Tuple[bool, float, int]:
     """Utility helper returning (non_silent, rms, duration_ms) for WAV bytes."""
     import math
 
-    with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
-        sr = wf.getframerate()
-        raw = wf.readframes(wf.getnframes())
-    count = len(raw) // 2
-    if count == 0:
+    samples, _sr, duration_s = decode_wav_to_mono_float32(
+        wav_bytes, target_sample_rate=0
+    )
+    vals = [float(x) for x in samples]
+    if not vals:
         return False, 0.0, 0
-    samples = struct.unpack(f"<{count}h", raw)
-    mean_sq = sum(s * s for s in samples) / float(count)
-    rms = math.sqrt(mean_sq) / 32768.0
-    duration_ms = int(round((count / float(max(1, sr))) * 1000.0))
+    mean_sq = sum(v * v for v in vals) / float(len(vals))
+    rms = math.sqrt(mean_sq)
+    duration_ms = int(round(duration_s * 1000.0))
     return rms > 1e-4, rms, duration_ms

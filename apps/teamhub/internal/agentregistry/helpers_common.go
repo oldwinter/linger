@@ -39,12 +39,12 @@ func loadAgentRegistrationRow(
 	queries *store.Queries,
 	tenantID string,
 	actorID string,
-) (store.GetAgentRegistrationByActorRow, error) {
-	params := store.GetAgentRegistrationByActorParams{
+) (store.GetAgentRegistrationRow, error) {
+	params := store.GetAgentRegistrationParams{
 		ActorID:  actorID,
 		TenantID: tenantID,
 	}
-	return queries.GetAgentRegistrationByActor(ctx, params)
+	return queries.GetAgentRegistration(ctx, params)
 }
 
 func lockAgentRegistrationRow(
@@ -206,30 +206,30 @@ func requireSponsorHelperInTx(
 	tenantID string,
 	actorID string,
 	allowArchived bool,
-) (store.Actor, store.GetAgentRegistrationByActorRow, error) {
+) (store.Actor, store.GetAgentRegistrationRow, error) {
 	callerParams := store.GetHumanActorParams{
 		TenantID:  tenantID,
 		AccountID: textValue(accountID),
 	}
 	caller, err := queries.GetHumanActor(ctx, callerParams)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return store.Actor{}, store.GetAgentRegistrationByActorRow{}, ErrHelperNotFound
+		return store.Actor{}, store.GetAgentRegistrationRow{}, ErrHelperNotFound
 	}
 	if err != nil {
-		return store.Actor{}, store.GetAgentRegistrationByActorRow{}, err
+		return store.Actor{}, store.GetAgentRegistrationRow{}, err
 	}
 	reg, err := loadAgentRegistrationRow(ctx, queries, tenantID, actorID)
 	if errors.Is(err, pgx.ErrNoRows) || (err == nil && reg.Status == "revoked") {
-		return store.Actor{}, store.GetAgentRegistrationByActorRow{}, ErrHelperNotFound
+		return store.Actor{}, store.GetAgentRegistrationRow{}, ErrHelperNotFound
 	}
 	if err != nil {
-		return store.Actor{}, store.GetAgentRegistrationByActorRow{}, err
+		return store.Actor{}, store.GetAgentRegistrationRow{}, err
 	}
-	if reg.CreatedByActorID != caller.ID {
-		return store.Actor{}, store.GetAgentRegistrationByActorRow{}, collaboration.ErrAgentSponsorRequired
+	if EffectiveRegistrationOwner(reg.UserArtifactOwnerActorID, reg.RepresentedHumanActorID, reg.CreatedByActorID) != caller.ID {
+		return store.Actor{}, store.GetAgentRegistrationRow{}, collaboration.ErrAgentSponsorRequired
 	}
 	if !allowArchived && reg.Status != "active" {
-		return store.Actor{}, store.GetAgentRegistrationByActorRow{}, ErrAgentUpdateUnavailable
+		return store.Actor{}, store.GetAgentRegistrationRow{}, ErrAgentUpdateUnavailable
 	}
 	return caller, reg, nil
 }
@@ -240,7 +240,7 @@ func checkSponsorHelperRead(
 	accountID string,
 	tenantID string,
 	actorID string,
-) (store.Actor, store.GetAgentRegistrationByActorRow, error) {
+) (store.Actor, store.GetAgentRegistrationRow, error) {
 	return requireSponsorHelperInTx(ctx, queries, accountID, tenantID, actorID, true)
 }
 

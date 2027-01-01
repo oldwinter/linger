@@ -48,6 +48,10 @@ const (
 	// scheduleRepairInterval re-enqueues schedule occurrences that a lost job
 	// left overdue. Pending jobs dedupe, so most sweeps enqueue nothing.
 	scheduleRepairInterval = 5 * time.Minute
+	// skillPublishCleanupSweepInterval retries staged Skill package cleanups
+	// that hit transient lock or object-store timeouts after a terminal
+	// failed, denied, or expired confirmation decision.
+	skillPublishCleanupSweepInterval = 5 * time.Minute
 	// quotaWatchdogSweepInterval recovers quota-waiting Tasks whose reset window
 	// passed after sleep, restart, or a lost or disabled wake trigger.
 	quotaWatchdogSweepInterval = taskexecution.DefaultQuotaWatchdogInterval
@@ -106,6 +110,7 @@ type (
 	documentPurgeObjectGCSweepArgs   struct{}
 	documentRetentionArgs            struct{}
 	scheduleRepairArgs               struct{}
+	skillPublishCleanupSweepArgs     struct{}
 	connectionAuthReconcileArgs      struct{}
 	connectionReconcileSweepArgs     struct{}
 	mailSyncSweepArgs                struct{}
@@ -143,6 +148,8 @@ func (documentRetentionArgs) Kind() string                          { return "ma
 func (documentRetentionArgs) InsertOpts() river.InsertOpts          { return maintenanceInsertOpts }
 func (scheduleRepairArgs) Kind() string                             { return "maintenance.schedule_repair" }
 func (scheduleRepairArgs) InsertOpts() river.InsertOpts             { return maintenanceInsertOpts }
+func (skillPublishCleanupSweepArgs) Kind() string                   { return "maintenance.skill_publish_cleanup_sweep" }
+func (skillPublishCleanupSweepArgs) InsertOpts() river.InsertOpts   { return maintenanceInsertOpts }
 
 func (connectionReconcileSweepArgs) Kind() string {
 	return "external.connection_reconcile_sweep"
@@ -294,6 +301,13 @@ func (a *App) maintenanceJobs(workers *river.Workers, lifecycleWorkers bool) []*
 		_, err := a.reminders.SweepStrandedExternalDeliveries(ctx, reminder.DefaultStrandedExternalDeliveryStaleAfter)
 		return err
 	})
+	addSweepWorker[skillPublishCleanupSweepArgs](workers, func(ctx context.Context) error {
+		if a.typedCards == nil {
+			return nil
+		}
+		_, err := a.typedCards.SweepPendingSkillPublishCleanups(ctx)
+		return err
+	})
 	addSweepWorker[retentionArgs](workers, func(ctx context.Context) error { return a.retention.Sweep(ctx) })
 	addSweepWorker[lookAroundSweepArgs](workers, func(ctx context.Context) error {
 		if a.lookAround == nil {
@@ -359,6 +373,7 @@ func (a *App) maintenanceJobs(workers *river.Workers, lifecycleWorkers bool) []*
 	}
 	return append(periodic,
 		sweepSchedule[scheduleRepairArgs](scheduleRepairInterval),
+		sweepSchedule[skillPublishCleanupSweepArgs](skillPublishCleanupSweepInterval),
 		sweepSchedule[quotaWatchdogSweepArgs](quotaWatchdogSweepInterval),
 		sweepSchedule[interruptWatchdogSweepArgs](interruptWatchdogSweepInterval),
 		sweepSchedule[restartResumeSweepArgs](restartResumeSweepInterval),

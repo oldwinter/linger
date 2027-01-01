@@ -30,9 +30,14 @@ type demoState struct {
 	rooms            []api.RoomListItem
 	messages         map[string][]api.Message
 	drafts           map[string]string
+	draftMeta        map[string]state.RoomDraftMeta
+	retracted        map[string]map[string]bool
 	workingRoomIDs   map[string]bool
 	pendingDecisions []PendingDecisionDTO
 	blockedTerminals []api.NeedsYouInboxHerdrTerminalItem
+	computers        []api.LocalComputer
+	pulse            *personalPulseDemoState
+	voiceVocabulary  *voiceVocabularyDemoState
 	nextSeq          int64
 }
 
@@ -422,6 +427,8 @@ func newDemoState() *demoState {
 			"room_notes":   {mNot1, mNot2, mNot3},
 		},
 		drafts:         map[string]string{},
+		draftMeta:      map[string]state.RoomDraftMeta{},
+		retracted:      map[string]map[string]bool{},
 		workingRoomIDs: map[string]bool{"room_scout": true},
 		pendingDecisions: []PendingDecisionDTO{
 			{
@@ -434,7 +441,31 @@ func newDemoState() *demoState {
 			},
 		},
 		blockedTerminals: []api.NeedsYouInboxHerdrTerminalItem{term},
-		nextSeq:          10,
+		computers: []api.LocalComputer{
+			{
+				ComputerID:      "comp_macbook_a1b2c3d4",
+				DisplayName:     "MacBook Pro",
+				Status:          "online",
+				Platform:        strPtr("darwin"),
+				DaemonVersion:   strPtr("0.1.9"),
+				UpgradeRequired: false,
+				LastSeenAt:      timePtr(now),
+				Runtimes:        []api.LocalComputerRuntime{},
+				WorkspaceGrants: []api.LocalComputerWorkspaceGrant{},
+			},
+			{
+				ComputerID:      "comp_macbook_e5f60718",
+				DisplayName:     "MacBook Pro",
+				Status:          "offline",
+				Platform:        strPtr("darwin"),
+				DaemonVersion:   strPtr("0.1.9"),
+				UpgradeRequired: false,
+				LastSeenAt:      timePtr(now.Add(-2 * time.Hour)),
+				Runtimes:        []api.LocalComputerRuntime{},
+				WorkspaceGrants: []api.LocalComputerWorkspaceGrant{},
+			},
+		},
+		nextSeq: 10,
 	}
 }
 
@@ -526,13 +557,21 @@ func (d *demoState) roomDetailScope(roomID string) RoomDetailScopeDTO {
 	if rmCopy != nil {
 		roomSlice = []api.RoomListItem{*rmCopy}
 	}
+	var retractedIDs []string
+	for id := range d.retracted[roomID] {
+		retractedIDs = append(retractedIDs, id)
+	}
+	slices.Sort(retractedIDs)
 	return RoomDetailScopeDTO{
-		RoomID:       roomID,
-		Room:         rmCopy,
-		Messages:     msgs,
-		HasMore:      false,
-		Draft:        d.drafts[roomID],
-		ActorAvatars: BuildActorAvatarMap(d.agentList, d.actorList, roomSlice, msgs),
+		RoomID:                roomID,
+		Room:                  rmCopy,
+		Messages:              msgs,
+		HasMore:               false,
+		Draft:                 d.drafts[roomID],
+		DraftReplyToID:        d.draftMeta[roomID].ReplyToID,
+		DraftTargetComputerID: d.draftMeta[roomID].TargetComputerID,
+		RetractedMessageIDs:   retractedIDs,
+		ActorAvatars:          BuildActorAvatarMap(d.agentList, d.actorList, roomSlice, msgs),
 	}
 }
 
@@ -544,7 +583,7 @@ func (d *demoState) liveScope() LiveScopeDTO {
 		RunningTasks:      []api.TenantRunningTask{},
 		PendingDecisions:  slices.Clone(d.pendingDecisions),
 		BlockedTerminals:  slices.Clone(d.blockedTerminals),
-		Computers:         []api.LocalComputer{},
+		Computers:         slices.Clone(d.computers),
 		ActorAvatars:      BuildActorAvatarMap(d.agentList, d.actorList, d.rooms, nil),
 		NeedsYouAvailable: true,
 		NeedsYouCounts: api.NeedsYouInboxCounts{
@@ -557,10 +596,152 @@ func (d *demoState) setDraft(roomID, text string) {
 	d.mu.Lock()
 	if text == "" {
 		delete(d.drafts, roomID)
+		if meta, ok := d.draftMeta[roomID]; ok {
+			meta.InlineQuotes = nil
+			if meta.ReplyToID == "" && meta.TargetComputerID == "" {
+				delete(d.draftMeta, roomID)
+			} else {
+				d.draftMeta[roomID] = meta
+			}
+		}
+	} else {
+		d.drafts[roomID] = text
+		if meta, ok := d.draftMeta[roomID]; ok && len(meta.InlineQuotes) > 0 {
+			meta.InlineQuotes = state.FilterActiveInlineQuotes(text, meta.InlineQuotes)
+			if meta.ReplyToID == "" && len(meta.InlineQuotes) == 0 && meta.TargetComputerID == "" {
+				delete(d.draftMeta, roomID)
+			} else {
+				d.draftMeta[roomID] = meta
+			}
+		}
+	}
+	d.mu.Unlock()
+}
+
+func (d *demoState) setDraftWithMeta(roomID, text, replyToID string, quotes []state.InlineQuote) {
+	d.setDraftWithFullMeta(roomID, text, replyToID, quotes, nil)
+}
+
+func (d *demoState) setDraftWithFullMeta(roomID, text, replyToID string, quotes []state.InlineQuote, targetComputerID *string) {
+	d.mu.Lock()
+	effectiveTarget := strings.TrimSpace(d.draftMeta[roomID].TargetComputerID)
+	if targetComputerID != nil {
+		effectiveTarget = strings.TrimSpace(*targetComputerID)
+	}
+	meta := state.RoomDraftMeta{
+		ReplyToID:        strings.TrimSpace(replyToID),
+		InlineQuotes:     state.FilterActiveInlineQuotes(text, quotes),
+		TargetComputerID: effectiveTarget,
+	}
+	if tombstones := d.retracted[roomID]; len(tombstones) > 0 {
+		text, meta, _, _ = state.CleanDraftForRetracted(text, meta, tombstones)
+	}
+	if text == "" {
+		delete(d.drafts, roomID)
 	} else {
 		d.drafts[roomID] = text
 	}
+	if meta.ReplyToID == "" && len(meta.InlineQuotes) == 0 && meta.TargetComputerID == "" {
+		delete(d.draftMeta, roomID)
+	} else {
+		if d.draftMeta == nil {
+			d.draftMeta = map[string]state.RoomDraftMeta{}
+		}
+		d.draftMeta[roomID] = meta
+	}
 	d.mu.Unlock()
+}
+
+func (d *demoState) setDraftTargetComputer(roomID, targetComputerID string) {
+	d.mu.Lock()
+	meta := d.draftMeta[roomID]
+	meta.TargetComputerID = strings.TrimSpace(targetComputerID)
+	if meta.ReplyToID == "" && len(meta.InlineQuotes) == 0 && meta.TargetComputerID == "" {
+		delete(d.draftMeta, roomID)
+	} else {
+		if d.draftMeta == nil {
+			d.draftMeta = map[string]state.RoomDraftMeta{}
+		}
+		d.draftMeta[roomID] = meta
+	}
+	d.mu.Unlock()
+}
+
+func (d *demoState) retractDemoMessages(roomID string, ids []string) state.RetractedMessageEvent {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.retracted == nil {
+		d.retracted = map[string]map[string]bool{}
+	}
+	if d.retracted[roomID] == nil {
+		d.retracted[roomID] = map[string]bool{}
+	}
+	withdrawn := make(map[string]bool, len(ids))
+	cleanIDs := make([]string, 0, len(ids))
+	for _, raw := range ids {
+		id := strings.TrimSpace(raw)
+		if id == "" || withdrawn[id] {
+			continue
+		}
+		withdrawn[id] = true
+		d.retracted[roomID][id] = true
+		cleanIDs = append(cleanIDs, id)
+	}
+	timelineRemoved := 0
+	if existing := d.messages[roomID]; len(existing) > 0 {
+		kept := make([]api.Message, 0, len(existing))
+		for _, m := range existing {
+			if d.retracted[roomID][m.ID] {
+				timelineRemoved++
+				continue
+			}
+			kept = append(kept, m)
+		}
+		d.messages[roomID] = kept
+	}
+	for i := range d.rooms {
+		if d.rooms[i].ID == roomID && d.rooms[i].LatestMessage != nil && d.retracted[roomID][d.rooms[i].LatestMessage.ID] {
+			if msgs := d.messages[roomID]; len(msgs) > 0 {
+				last := msgs[len(msgs)-1]
+				seq := int64(0)
+				if last.RoomSeq != nil {
+					seq = *last.RoomSeq
+				}
+				d.rooms[i].LatestMessage = &api.LatestMessageSummary{
+					ID:          last.ID,
+					RoomSeq:     seq,
+					RawMessage:  last.RawMessage,
+					MessageKind: last.MessageKind,
+					Author:      last.Author,
+					CreatedAt:   last.CreatedAt,
+				}
+			} else {
+				d.rooms[i].LatestMessage = nil
+			}
+		}
+	}
+	nextDraft, nextMeta, draftCleared, draftReplyCleared := state.CleanDraftForRetracted(d.drafts[roomID], d.draftMeta[roomID], d.retracted[roomID])
+	if draftCleared || draftReplyCleared {
+		if nextDraft == "" {
+			delete(d.drafts, roomID)
+		} else {
+			d.drafts[roomID] = nextDraft
+		}
+		if nextMeta.ReplyToID == "" && len(nextMeta.InlineQuotes) == 0 {
+			delete(d.draftMeta, roomID)
+		} else {
+			d.draftMeta[roomID] = nextMeta
+		}
+	}
+	return state.RetractedMessageEvent{
+		RoomID:               roomID,
+		MessageIDs:           cleanIDs,
+		DraftCleared:         draftCleared,
+		DraftText:            nextDraft,
+		DraftReplyToID:       nextMeta.ReplyToID,
+		DraftReplyCleared:    draftReplyCleared,
+		TimelineRemovedCount: timelineRemoved,
+	}
 }
 
 func (d *demoState) sendMessage(roomID, text string) (api.Message, error) {

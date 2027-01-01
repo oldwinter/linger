@@ -17,7 +17,7 @@ func TestClaudeCredentialsRepairLegacyInheritedWindowsACLOnUnchangedFastPath(t *
 	stubClaudeKeychain(t, token)
 
 	configRoot := filepath.Join(t.TempDir(), ".claude")
-	if err := configureClaudeCredentials(configRoot, environment, nil); err != nil {
+	if err := configureClaudeCredentials(t.Context(), configRoot, environment, nil); err != nil {
 		t.Fatal(err)
 	}
 	credPath := filepath.Join(configRoot, ".credentials.json")
@@ -47,7 +47,7 @@ func TestClaudeCredentialsRepairLegacyInheritedWindowsACLOnUnchangedFastPath(t *
 	}
 
 	retired := 0
-	if err := configureClaudeCredentials(configRoot, map[string]string{"HOME": environment["HOME"]}, func() error {
+	if err := configureClaudeCredentials(t.Context(), configRoot, map[string]string{"HOME": environment["HOME"]}, func() error {
 		retired++
 		return nil
 	}); err != nil {

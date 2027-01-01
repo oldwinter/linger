@@ -14,6 +14,7 @@ import type {
 import { resetLanguageForTest, setLanguage } from "@/i18n/language";
 
 import {
+  createLocalModelMetricsResolver,
   resolveLocalModelMetricsTarget,
   type LocalModelMetricsMessageContext,
 } from "./local-model-message-metrics";
@@ -109,6 +110,15 @@ describe("resolveLocalModelMetricsTarget", () => {
       "actor_someone_else",
     );
     const agents = [localAgent, byokAgent, cloudAgent, otherOwnerAgent];
+
+    const resolve = createLocalModelMetricsResolver({
+      agents,
+      currentActorId: "actor_owner",
+    });
+    const target = resolve(AGENT_MESSAGE);
+    expect(target).toBeDefined();
+    expect(resolve({ ...AGENT_MESSAGE, id: "another-reply" })).toBe(target);
+    expect(resolve({ ...AGENT_MESSAGE, continues: true })).toBeUndefined();
 
     expect(
       resolveLocalModelMetricsTarget({

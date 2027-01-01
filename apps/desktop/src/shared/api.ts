@@ -1,3 +1,7 @@
+import type {
+  MarketplaceRequest,
+  MarketplaceResult,
+} from "@linger/service-kit/plugin-marketplace";
 // Contract between the remote SPA (through preload) and the main process.
 // The SPA detects the desktop shell with `typeof window.lingerDesktop`.
 
@@ -290,6 +294,18 @@ export type LocalModelsStorageActionResult =
     };
 
 export type VaultMirrorStorageActionResult = LocalModelsStorageActionResult;
+
+export type DesktopPluginImportResult =
+  | {
+      readonly ok: true;
+      readonly pluginId: string;
+      readonly name: string;
+    }
+  | {
+      readonly ok: false;
+      readonly canceled?: boolean;
+      readonly message?: string;
+    };
 
 export type DesktopPermissionId =
   | "screen_recording"
@@ -1171,6 +1187,16 @@ export interface LingerDesktopApi {
     set(patch: IMessagePatch): Promise<IMessageSetResult>;
     act(action: IMessageAction): Promise<IMessageStatus>;
   };
+  // Native local plugin `.zip` importer: opens a file picker in the main
+  // process, validates the manifest, and writes owner-only (`0600`) metadata
+  // under `~/.lingerx/plugins/<id>/manifest.json`.
+  readonly plugins?: {
+    marketplace?(
+      computerId: string,
+      request: MarketplaceRequest,
+    ): Promise<MarketplaceResult>;
+    importZip(computerId: string): Promise<DesktopPluginImportResult>;
+  };
   // LingerX onboarding-lx
   readonly onboardingLx?: DesktopOnboardingLxApi;
   readonly worldRadio?: WorldRadioDesktopApi;
@@ -1506,6 +1532,8 @@ export const IPC = {
   imessageStatusEvent: "imessage.status.event",
   imessageSet: "imessage.set",
   imessageAct: "imessage.act",
+  pluginMarketplace: "plugin.marketplace",
+  pluginImportZip: "plugin.import-zip",
   localAccountAvailable: "local-account.available",
   localAccountSignIn: "local-account.sign-in",
   localAccountSyncEmail: "local-account.sync-email",

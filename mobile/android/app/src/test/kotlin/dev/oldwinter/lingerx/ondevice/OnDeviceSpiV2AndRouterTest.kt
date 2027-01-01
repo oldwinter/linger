@@ -1,8 +1,9 @@
 package dev.oldwinter.lingerx.ondevice
 
-import android.content.ComponentCallbacks2
+import dev.oldwinter.lingerx.ondevice.nativebridge.InferPackLoadException
 import dev.oldwinter.lingerx.ondevice.nativebridge.LingerInferNative
 import dev.oldwinter.lingerx.ondevice.nativebridge.LingerInferNativeBridge
+import dev.oldwinter.lingerx.ondevice.nativebridge.NativeLibraryLoadFailureKind
 import dev.oldwinter.lingerx.ondevice.nativebridge.NativeLibraryLoadResult
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
@@ -85,7 +86,7 @@ class OnDeviceSpiV2AndRouterTest {
             activeBackendLabel = ""
         }
         override fun handleTrimMemory(level: Int) {
-            if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL) {
+            if (level >= LegacyTrimLevel.RUNNING_CRITICAL) {
                 loadedModelId = null
             }
         }
@@ -290,14 +291,143 @@ class OnDeviceSpiV2AndRouterTest {
         assertFalse(res28.apiSupported)
         assertFalse(loadCalled)
 
-        // On API 29+, missing .so catches UnsatisfiedLinkError cleanly instead of crashing.
+        // On API 29+, missing .so catches UnsatisfiedLinkError cleanly and sanitizes raw dlopen details.
+        val attemptedLibs = mutableListOf<String>()
         val res29Missing = LingerInferNative.ensureLoaded(
             sdkInt = 29,
-            loadLibraryFn = { throw UnsatisfiedLinkError("liblinger_infer_jni.so not found") },
+            loadLibraryFn = { libName ->
+                attemptedLibs += libName
+                throw UnsatisfiedLinkError("dlopen failed: library \"liblinger_infer_jni.so\" not found")
+            },
         )
         assertFalse(res29Missing.loaded)
         assertTrue(res29Missing.apiSupported)
-        assertTrue(res29Missing.reason.orEmpty().contains("not found"))
+        assertEquals(NativeLibraryLoadFailureKind.MISSING_INFER_LIBRARY, res29Missing.failureKind)
+        assertEquals(listOf("linger_infer"), attemptedLibs)
+        assertEquals(LingerInferNative.MISSING_INFER_PACK_MESSAGE, res29Missing.reason)
+        assertFalse("Raw dlopen message must never leak to user-facing reason", res29Missing.reason.orEmpty().contains("dlopen"))
+        assertFalse("Raw .so filename must never leak to user-facing reason", res29Missing.reason.orEmpty().contains("liblinger_infer_jni.so"))
+
+        // Incompatible binary / unresolved symbol / missing transitive dependency MUST NOT be misclassified as missing pack!
+        LingerInferNative.resetLoadedStateForTesting()
+        val symbolErr = LingerInferNative.ensureLoaded(
+            sdkInt = 35,
+            loadLibraryFn = {
+                throw UnsatisfiedLinkError("dlopen failed: cannot locate symbol \"vkCreateBuffer\" referenced by \"/data/app/liblinger_infer.so\"")
+            },
+        )
+        assertFalse(symbolErr.loaded)
+        assertEquals(NativeLibraryLoadFailureKind.INCOMPATIBLE_OR_LOAD_FAILED, symbolErr.failureKind)
+        assertEquals(LingerInferNative.FAILED_INFER_PACK_LOAD_MESSAGE, symbolErr.reason)
+
+        // Strict missing-library classifier rejects LiteRT, system dependency, symbol, ABI, and generic "not found" errors.
+        for (missingInferMsg in listOf(
+            "dlopen failed: library \"liblinger_infer_jni.so\" not found",
+            "dlopen failed: library \"liblinger_infer.so\" not found: needed by /data/app/liblinger_infer_jni.so",
+            "dalvik.system.PathClassLoader[...] couldn't find \"liblinger_infer_jni.so\"",
+            "no linger_infer_jni in java.library.path",
+        )) {
+            assertTrue("Should classify as missing infer lib: $missingInferMsg", LingerInferNative.looksLikeMissingNativeLibraryError(missingInferMsg))
+            assertEquals(NativeLibraryLoadFailureKind.MISSING_INFER_LIBRARY, LingerInferNative.classifyLoadFailure(missingInferMsg))
+        }
+        for (nonMissingMsg in listOf(
+            "LiteRT delegate not found",
+            "dlopen failed: library \"liblitertlm_jni.so\" not found",
+            "dlopen failed: library \"libvulkan.so\" not found: needed by \"/data/app/liblinger_infer.so\"",
+            "dlopen failed: cannot locate symbol \"ggml_init\" referenced by \"/data/app/liblinger_infer.so\"",
+            "dlopen failed: \"/data/app/liblinger_infer_jni.so\" is 32-bit instead of 64-bit",
+            "Model file not found",
+            "",
+            null,
+        )) {
+            assertFalse("Must NOT classify as missing infer lib: $nonMissingMsg", LingerInferNative.looksLikeMissingNativeLibraryError(nonMissingMsg))
+            assertEquals(NativeLibraryLoadFailureKind.INCOMPATIBLE_OR_LOAD_FAILED, LingerInferNative.classifyLoadFailure(nonMissingMsg))
+        }
+
+        // When loadLibraryFn succeeds in the fallback path (e.g. extractNativeLibs=false), linger_infer MUST preload before linger_infer_jni.
+        LingerInferNative.resetLoadedStateForTesting()
+        val loadOrder = mutableListOf<String>()
+        val res29Ok = LingerInferNative.ensureLoaded(
+            sdkInt = 35,
+            nativeLibDir = null,
+            loadLibraryFn = { libName -> loadOrder += libName },
+        )
+        assertTrue(res29Ok.loaded)
+        assertTrue(res29Ok.apiSupported)
+        assertEquals(NativeLibraryLoadFailureKind.NONE, res29Ok.failureKind)
+        assertEquals(listOf("linger_infer", "linger_infer_jni"), loadOrder)
+        LingerInferNative.resetLoadedStateForTesting()
+    }
+
+    @Test
+    fun missingInferLibraryRequiresTheExactFailedOperand() {
+        for (error in listOf(
+            """dlopen failed: library "libother_liblinger_infer.so" not found""",
+            """couldn't find "liblinger_infer.so.debug"""",
+            "dlopen failed: liblinger_infer.so: open libvulkan.so failed (ENOENT)",
+            "dlopen failed: /data/libother_liblinger_infer_jni.so: ENOENT",
+            "dlopen failed: library LIBLINGER_INFER.so not found",
+        )) {
+            assertEquals(error, NativeLibraryLoadFailureKind.INCOMPATIBLE_OR_LOAD_FAILED, LingerInferNative.classifyLoadFailure(error))
+        }
+        for (error in listOf(
+            """dlopen failed: library "/data/app/liblinger_infer.so" not found""",
+            "open /data/app/liblinger_infer_jni.so failed (ENOENT)",
+            "liblinger_infer.so: ENOENT",
+            "dlopen failed: /data/app/liblinger_infer.so: open failed: ENOENT",
+        )) {
+            assertEquals(error, NativeLibraryLoadFailureKind.MISSING_INFER_LIBRARY, LingerInferNative.classifyLoadFailure(error))
+        }
+    }
+
+    @Test
+    fun `DeviceHardwareInspector skips absent native library probes until pack is ready`() {
+        val ensureCalls = AtomicInteger(0)
+        val probeCalls = AtomicInteger(0)
+        val bridge = object : LingerInferNativeBridge by FakeNativeBridge() {
+            override fun ensureAvailable(): NativeLibraryLoadResult {
+                ensureCalls.incrementAndGet()
+                return NativeLibraryLoadResult(loaded = true, apiSupported = true)
+            }
+
+            override fun probeHardwareV3(blacklistPath: String?, htpRuntimeDir: String?): String {
+                probeCalls.incrementAndGet()
+                return """{"cpu_isa":"sme2 i8mm asimddp","vulkan_device":"Immortalis-G925","vulkan_available":1,"vulkan_blacklisted":0,"recommended_cpu_threads":6}"""
+            }
+        }
+
+        // Repeated refreshes while infer_pack_base_arm64 is absent MUST make 0 ensureAvailable / dlopen calls.
+        repeat(4) {
+            val skipped = DeviceHardwareInspector.probeNativeHardwareIfAvailable(
+                sdkInt = 35,
+                allowNativeProbe = false,
+                nativeBridge = bridge,
+            )
+            assertNull(skipped)
+        }
+        assertEquals(0, ensureCalls.get())
+        assertEquals(0, probeCalls.get())
+
+        // API < 29 also skips native probing cleanly.
+        assertNull(
+            DeviceHardwareInspector.probeNativeHardwareIfAvailable(
+                sdkInt = 28,
+                allowNativeProbe = true,
+                nativeBridge = bridge,
+            ),
+        )
+        assertEquals(0, ensureCalls.get())
+
+        // Once pack is ready (allowNativeProbe = true) on API 29+, probe runs and parses hardware capabilities.
+        val probe = DeviceHardwareInspector.probeNativeHardwareIfAvailable(
+            sdkInt = 35,
+            allowNativeProbe = true,
+            nativeBridge = bridge,
+        )
+        assertNotNull(probe)
+        assertEquals("Immortalis-G925", probe?.vulkanDeviceName)
+        assertEquals(1, ensureCalls.get())
+        assertEquals(1, probeCalls.get())
     }
 
     @Test
@@ -328,6 +458,57 @@ class OnDeviceSpiV2AndRouterTest {
             }
             assertTrue(threwOn28)
             mgr28.close()
+
+            // 1b. Missing native pack error from bridge is sanitized (never leaks raw dlopen prose).
+            val missingPackBridge = FakeNativeBridge(
+                availableResult = NativeLibraryLoadResult(
+                    loaded = false,
+                    apiSupported = true,
+                    reason = "dlopen failed: library \"liblinger_infer_jni.so\" not found",
+                ),
+            )
+            val mgrMissing = LingerFastEngineManager(
+                kvCacheDir = kvDir,
+                blacklistSentinelFile = sentinel,
+                hardwareProvider = { hw },
+                bridge = missingPackBridge,
+                sdkIntProvider = { 35 },
+            )
+            var missingErr: InferPackLoadException? = null
+            try {
+                mgrMissing.loadModel(OnDeviceModelCatalog.findById("spark-x2.6-4b-q4km")!!, gguf, AcceleratorPreference.AUTO, 8192, 6)
+            } catch (err: InferPackLoadException) {
+                missingErr = err
+            }
+            assertEquals(NativeLibraryLoadFailureKind.MISSING_INFER_LIBRARY, missingErr?.failureKind)
+            assertEquals(LingerInferNative.MISSING_INFER_PACK_MESSAGE, missingErr?.message)
+            assertFalse(missingErr?.message.orEmpty().contains("dlopen"))
+            mgrMissing.close()
+
+            // 1c. Incompatible native library / missing symbol error preserves INCOMPATIBLE_OR_LOAD_FAILED (never MISSING_INFER_PACK_MESSAGE).
+            val incompatBridge = FakeNativeBridge(
+                availableResult = NativeLibraryLoadResult(
+                    loaded = false,
+                    apiSupported = true,
+                    reason = "dlopen failed: cannot locate symbol \"foo\" referenced by \"liblinger_infer.so\"",
+                ),
+            )
+            val mgrIncompat = LingerFastEngineManager(
+                kvCacheDir = kvDir,
+                blacklistSentinelFile = sentinel,
+                hardwareProvider = { hw },
+                bridge = incompatBridge,
+                sdkIntProvider = { 35 },
+            )
+            var incompatErr: InferPackLoadException? = null
+            try {
+                mgrIncompat.loadModel(OnDeviceModelCatalog.findById("spark-x2.6-4b-q4km")!!, gguf, AcceleratorPreference.AUTO, 8192, 6)
+            } catch (err: InferPackLoadException) {
+                incompatErr = err
+            }
+            assertEquals(NativeLibraryLoadFailureKind.INCOMPATIBLE_OR_LOAD_FAILED, incompatErr?.failureKind)
+            assertEquals(LingerInferNative.FAILED_INFER_PACK_LOAD_MESSAGE, incompatErr?.message)
+            mgrIncompat.close()
 
             // 2. API 35 full lifecycle: Spark thinking NONE -> 0, HUD sample, lazy mmproj, vision resolution, context 32768.
             val bridge = FakeNativeBridge()
@@ -408,9 +589,9 @@ class OnDeviceSpiV2AndRouterTest {
             )
             assertEquals(3, bridge.lastThinking)
 
-            mgr.handleTrimMemory(ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW)
+            mgr.handleTrimMemory(LegacyTrimLevel.RUNNING_LOW)
             mgr.awaitPendingTasksForTesting()
-            assertEquals(ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW, bridge.lastTrimLevel)
+            assertEquals(LegacyTrimLevel.RUNNING_LOW, bridge.lastTrimLevel)
             assertEquals("linger-fast-ggml", bridge.lastTrimThreadName)
 
             mgr.unload()
@@ -512,8 +693,8 @@ class OnDeviceSpiV2AndRouterTest {
 
             val trimThread = Thread {
                 assertTrue(turnEntered.await(2, TimeUnit.SECONDS))
-                mgr.handleTrimMemory(ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW)
-                mgr.handleTrimMemory(ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL)
+                mgr.handleTrimMemory(LegacyTrimLevel.RUNNING_LOW)
+                mgr.handleTrimMemory(LegacyTrimLevel.RUNNING_CRITICAL)
                 trimQueued.countDown()
             }
             trimThread.start()
@@ -538,7 +719,7 @@ class OnDeviceSpiV2AndRouterTest {
 
             // Calling handleTrimMemory after close must be a safe no-op with zero use-after-free.
             mgr.close()
-            mgr.handleTrimMemory(ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL)
+            mgr.handleTrimMemory(LegacyTrimLevel.RUNNING_CRITICAL)
             assertFalse("No native call may run after destroy", bridge.callAfterDestroy.get())
         } finally {
             dir.deleteRecursively()

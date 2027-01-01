@@ -866,14 +866,7 @@ func TestWriteByokPiProfileDefaultsThinkingOffAndTightensPermissions(t *testing.
 	if err := os.WriteFile(modelSourcePath, []byte(`{}`), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if runtime.GOOS != "windows" {
-		if err := os.Chmod(stateDir, 0o775); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Chmod(piDir, 0o775); err != nil {
-			t.Fatal(err)
-		}
-	}
+	makeGroupWritablePrimaryGIDDirs(t, stateDir, piDir)
 
 	creds := ByokCredentials{
 		Protocol: "openai-chat", BaseURL: "https://api.example.com", Path: "/v1", Endpoint: "/chat/completions",

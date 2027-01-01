@@ -9,6 +9,7 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -26,6 +27,27 @@ func presetUint64Ptr(v uint64) *uint64    { return &v }
 func presetFloat64Ptr(v float64) *float64 { return &v }
 func presetIntPtr(v int) *int             { return &v }
 func presetBoolPtr(v bool) *bool          { return &v }
+
+func newForwardingHTTPClientForFakeOMLX(t *testing.T, srv *httptest.Server) *http.Client {
+	t.Helper()
+	target, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatalf("parse httptest url %q: %v", srv.URL, err)
+	}
+	base := srv.Client().Transport
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	return &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			cloned := r.Clone(r.Context())
+			cloned.URL.Scheme = target.Scheme
+			cloned.URL.Host = target.Host
+			cloned.Host = target.Host
+			return base.RoundTrip(cloned)
+		}),
+	}
+}
 
 func TestModelPresetStoreAtomicPersistenceAndPermissions(t *testing.T) {
 	t.Parallel()
@@ -769,6 +791,12 @@ func TestLibraryLoadFailsClosedWhenPresetApplyFails(t *testing.T) {
 	var loadPOSTCount atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
+		case r.URL.Path == "/health":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"status":"ok"}`))
+		case r.URL.Path == "/admin/api/activity":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"active_requests":0}`))
 		case r.URL.Path == "/v1/models":
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{"data":[{"id":"qwen3-8b-4bit"}]}`))
@@ -789,8 +817,10 @@ func TestLibraryLoadFailsClosedWhenPresetApplyFails(t *testing.T) {
 	defer srv.Close()
 
 	backend, err := NewOMLXBackend(OMLXConfig{
-		BinaryPath:            "/usr/local/bin/omlx",
-		BaseURL:               srv.URL,
+		BinaryPath:            filepath.Join(stateDir, "missing-omlx"),
+		Host:                  "127.0.0.1",
+		Port:                  freeLoopbackPort(t),
+		HTTPClient:            newForwardingHTTPClientForFakeOMLX(t, srv),
 		TotalMemoryBytes:      24 << 30,
 		MemoryGuardGB:         15,
 		HotCacheMaxSize:       "1GB",
@@ -4629,6 +4659,7 @@ func TestR5P1_1_StandaloneGlobalResetFailurePreservesUntouchedModelADeferredFree
 }
 
 func TestR5P1_2_NormalActionLoad9GBLimitNotRolledBackByQueuedOrFailedImmediatePut(t *testing.T) {
+	t.Parallel()
 	// Subtest 1 (TestR5ProofIdleGuard): Real placeholder oMLX subprocess verifies
 	// --memory-guard-gb CLI args stay 9 GB when queued immediate PUT (18 GB) on A
 	// is cancelled after idle B loads via ordinary Library.Act(ActionLoad) at 9 GB.
@@ -4671,6 +4702,9 @@ func TestR5P1_2_NormalActionLoad9GBLimitNotRolledBackByQueuedOrFailedImmediatePu
 			case r.URL.Path == "/health":
 				w.WriteHeader(http.StatusOK)
 				_, _ = w.Write([]byte(`{"status":"ok"}`))
+			case r.URL.Path == "/admin/api/activity":
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"active_requests":0}`))
 			case r.URL.Path == "/v1/models":
 				w.Header().Set("Content-Type", "application/json")
 				_, _ = w.Write([]byte(`{"data":[{"id":"model-a-8b"},{"id":"model-b-8b"}]}`))
@@ -4697,7 +4731,9 @@ func TestR5P1_2_NormalActionLoad9GBLimitNotRolledBackByQueuedOrFailedImmediatePu
 
 		backend, err := NewOMLXBackend(OMLXConfig{
 			BinaryPath:            fakeBin,
-			BaseURL:               srv.URL,
+			Host:                  "127.0.0.1",
+			Port:                  freeLoopbackPort(t),
+			HTTPClient:            newForwardingHTTPClientForFakeOMLX(t, srv),
 			TotalMemoryBytes:      24 << 30,
 			MemoryGuardGB:         15,
 			HotCacheMaxSize:       "1GB",
@@ -5191,6 +5227,7 @@ func TestR6P1_1_StandaloneGlobalResetRollbackDoesNotOverwriteUnloadedAndReloaded
 }
 
 func TestR6P1_2_ImmediatePutNoOpPreApplyAndStaleFenceSnapshotNeverOverwriteNewerOwnerB(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX shell placeholder binary test")
 	}
@@ -5253,6 +5290,9 @@ func TestR6P1_2_ImmediatePutNoOpPreApplyAndStaleFenceSnapshotNeverOverwriteNewer
 			case r.URL.Path == "/health":
 				w.WriteHeader(http.StatusOK)
 				_, _ = w.Write([]byte(`{"status":"ok"}`))
+			case r.URL.Path == "/admin/api/activity":
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"active_requests":0}`))
 			case r.URL.Path == "/v1/models":
 				w.Header().Set("Content-Type", "application/json")
 				_, _ = w.Write([]byte(`{"data":[{"id":"model-a-8b"},{"id":"model-b-8b"}]}`))
@@ -5293,7 +5333,9 @@ func TestR6P1_2_ImmediatePutNoOpPreApplyAndStaleFenceSnapshotNeverOverwriteNewer
 		var err error
 		backend, err = NewOMLXBackend(OMLXConfig{
 			BinaryPath:            fakeBin,
-			BaseURL:               srv.URL,
+			Host:                  "127.0.0.1",
+			Port:                  freeLoopbackPort(t),
+			HTTPClient:            newForwardingHTTPClientForFakeOMLX(t, srv),
 			TotalMemoryBytes:      24 << 30,
 			MemoryGuardGB:         15,
 			HotCacheMaxSize:       "1GB",
@@ -5595,6 +5637,7 @@ func TestR6P1_2_ImmediatePutNoOpPreApplyAndStaleFenceSnapshotNeverOverwriteNewer
 }
 
 func TestR6P2_1_StandaloneGlobalDeleteFailureCompensatesSharedOMLXProcessLimitsAndPropagatesErrors(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX shell placeholder binary test")
 	}
@@ -5642,6 +5685,9 @@ func TestR6P2_1_StandaloneGlobalDeleteFailureCompensatesSharedOMLXProcessLimitsA
 			case r.URL.Path == "/health":
 				w.WriteHeader(http.StatusOK)
 				_, _ = w.Write([]byte(`{"status":"ok"}`))
+			case r.URL.Path == "/admin/api/activity":
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"active_requests":0}`))
 			case r.URL.Path == "/v1/models":
 				w.Header().Set("Content-Type", "application/json")
 				_, _ = w.Write([]byte(`{"data":[{"id":"model-a-8b"}]}`))
@@ -5669,7 +5715,9 @@ func TestR6P2_1_StandaloneGlobalDeleteFailureCompensatesSharedOMLXProcessLimitsA
 
 		backend, err := NewOMLXBackend(OMLXConfig{
 			BinaryPath:            fakeBin,
-			BaseURL:               srv.URL,
+			Host:                  "127.0.0.1",
+			Port:                  freeLoopbackPort(t),
+			HTTPClient:            newForwardingHTTPClientForFakeOMLX(t, srv),
 			TotalMemoryBytes:      24 << 30,
 			MemoryGuardGB:         15,
 			HotCacheMaxSize:       "1GB",
@@ -5847,6 +5895,7 @@ func TestR6P2_1_StandaloneGlobalDeleteFailureCompensatesSharedOMLXProcessLimitsA
 }
 
 func TestR7P1_1_EpochFenceAcrossLoadModelAdmissionAndCompletionPreservesNewerOwnerB(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX shell placeholder binary test")
 	}
@@ -5912,6 +5961,9 @@ func TestR7P1_1_EpochFenceAcrossLoadModelAdmissionAndCompletionPreservesNewerOwn
 			case r.URL.Path == "/health":
 				w.WriteHeader(http.StatusOK)
 				_, _ = w.Write([]byte(`{"status":"ok"}`))
+			case r.URL.Path == "/admin/api/activity":
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"active_requests":0}`))
 			case r.URL.Path == "/v1/models":
 				w.Header().Set("Content-Type", "application/json")
 				_, _ = w.Write([]byte(`{"data":[{"id":"model-a-8b"},{"id":"model-b-8b"}]}`))
@@ -5941,7 +5993,9 @@ func TestR7P1_1_EpochFenceAcrossLoadModelAdmissionAndCompletionPreservesNewerOwn
 
 		backend, err := NewOMLXBackend(OMLXConfig{
 			BinaryPath:            fakeBin,
-			BaseURL:               srv.URL,
+			Host:                  "127.0.0.1",
+			Port:                  freeLoopbackPort(t),
+			HTTPClient:            newForwardingHTTPClientForFakeOMLX(t, srv),
 			TotalMemoryBytes:      24 << 30,
 			MemoryGuardGB:         15,
 			HotCacheMaxSize:       "1GB",
@@ -6064,6 +6118,9 @@ func TestR7P1_1_EpochFenceAcrossLoadModelAdmissionAndCompletionPreservesNewerOwn
 			case r.URL.Path == "/health":
 				w.WriteHeader(http.StatusOK)
 				_, _ = w.Write([]byte(`{"status":"ok"}`))
+			case r.URL.Path == "/admin/api/activity":
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"active_requests":0}`))
 			case r.URL.Path == "/v1/models":
 				w.Header().Set("Content-Type", "application/json")
 				_, _ = w.Write([]byte(`{"data":[{"id":"model-a-8b"},{"id":"model-b-8b"}]}`))
@@ -6105,7 +6162,9 @@ func TestR7P1_1_EpochFenceAcrossLoadModelAdmissionAndCompletionPreservesNewerOwn
 
 		backend, err := NewOMLXBackend(OMLXConfig{
 			BinaryPath:            fakeBin,
-			BaseURL:               srv.URL,
+			Host:                  "127.0.0.1",
+			Port:                  freeLoopbackPort(t),
+			HTTPClient:            newForwardingHTTPClientForFakeOMLX(t, srv),
 			TotalMemoryBytes:      24 << 30,
 			MemoryGuardGB:         15,
 			HotCacheMaxSize:       "1GB",

@@ -1,6 +1,6 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, fireEvent, render, screen } from "@testing-library/react";
-import type { ReactElement } from "react";
+import { StrictMode, type ReactElement } from "react";
 import { MemoryRouter } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -1672,5 +1672,89 @@ describe("RoomExecutionDock local prefill progress UX", () => {
     ).toHaveTextContent(
       "Reading long input (~20% read · ~9,600 chars left) · Waiting 10s",
     );
+  });
+
+  it("guards null computers, runtimes, and models in isAgentLocalModelRuntime and StrictMode dock render (#2750)", () => {
+    const malformedComputers = [
+      null,
+      {
+        computer_id: "comp-1",
+        runtimes: [
+          null,
+          {
+            models: [
+              null,
+              {
+                id: "localmodels-lib-qwen3-4b/Qwen3-4B",
+                is_default: true,
+              },
+            ],
+            type: "pi",
+          },
+        ],
+      },
+    ] as unknown as readonly LocalPrefillComputerLike[];
+
+    const localPiRuntime = {
+      model: "pi-default",
+      placement: {
+        computer_id: "comp-1",
+        runtime_type: "pi" as const,
+        type: "local" as const,
+        workspace_grant_id: "grant-1",
+      },
+    };
+
+    expect(isAgentLocalModelRuntime(localPiRuntime, malformedComputers)).toBe(
+      true,
+    );
+    expect(
+      isAgentLocalModelRuntime(
+        localPiRuntime,
+        "not-an-array" as unknown as readonly LocalPrefillComputerLike[],
+      ),
+    ).toBe(false);
+
+    const startIso = "2026-12-26T10:00:00.000Z";
+    const t0 = Date.parse(startIso);
+    const run = makeRunStatus({ created_at: startIso });
+    const ctx = buildLocalPrefillContext({
+      agents: [
+        {
+          ...makeAgent("agent-local-1", "pi", "pi-default"),
+          runtime: localPiRuntime,
+        },
+      ],
+      computers: malformedComputers,
+      currentActorId: "human-1",
+      messages: [
+        makeHumanMessage("m1", "Check malformed runtime list", startIso),
+      ],
+    });
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <StrictMode>
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter>
+            <RoomExecutionDock
+              localPrefillContext={ctx}
+              now={t0 + 14_000}
+              runStatuses={[run]}
+              runtimePresentationEventsByRunStatusId={{
+                [run.id]: [makeStatusEvent("1", "thinking", startIso)],
+              }}
+              scopeKey={["teamhub", "tenant-1", "room-1"]}
+            />
+          </MemoryRouter>
+        </QueryClientProvider>
+      </StrictMode>,
+    );
+
+    expect(
+      screen.getByTestId("local-prefill-progress-label"),
+    ).toHaveTextContent("Waiting 14s");
   });
 });

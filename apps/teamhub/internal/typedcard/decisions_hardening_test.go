@@ -674,7 +674,7 @@ func (tx *lockOrderFakeTx) QueryRow(_ context.Context, sql string, args ...any) 
 			return fakeRow{err: pgx.ErrNoRows}
 		}
 		remaining := time.Until(st.expiresAt.Time).Seconds()
-		return fakeRow{vals: []any{st.status, remaining, st.kind, st.requestedByID, st.deciderID, st.alterEgoTaskID}}
+		return fakeRow{vals: []any{st.status, remaining, st.kind, st.request, st.requestedByID, st.deciderID, st.alterEgoTaskID}}
 
 	case strings.Contains(sql, "SELECT kind, tenant_id, room_id, requested_by_actor_id, decider_actor_id, request, status"):
 		// claimDecision takes a row lock on decisions without room-membership lock (executor claim tx).
@@ -743,7 +743,7 @@ func (tx *lockOrderFakeTx) QueryRow(_ context.Context, sql string, args ...any) 
 		}
 		return fakeRow{vals: []any{st.expiresAt}}
 
-	case strings.Contains(sql, "SELECT created_by_actor_id FROM agent_registrations"):
+	case strings.Contains(sql, "SELECT COALESCE(user_artifact_owner_actor_id, represented_human_actor_id, created_by_actor_id) FROM agent_registrations"):
 		st := tx.working()
 		return fakeRow{vals: []any{st.deciderID}}
 

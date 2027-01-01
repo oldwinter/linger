@@ -1,5 +1,5 @@
-import fs from "node:fs/promises";
 import type { MeetingSource } from "../meeting-summary.js";
+import { readSafeTextFile, removeSafeRegularFile } from "./fs-utils.js";
 import { agentWorkspaceRoot } from "./paths.js";
 import crypto from "node:crypto";
 import path from "node:path";
@@ -19,11 +19,18 @@ import { localDate } from "./date.js";
 import { readIndexedWiki } from "./wiki-index.js";
 import {
   MAX_SESSION_TRIGGER_ATTEMPTS,
+  QUICK_NOTES_HOLDBACK_DEFER_MS,
   sessionTriggerScanSince,
   sessionTriggerTargetKey,
+  type AcceptRecordingRegenerationResult,
   type EnqueueRecordingOutcome,
+  type PendingRecordingPatch,
   type SessionTriggerTarget,
 } from "./session-triggers.js";
+import type {
+  BoundRecordingSummaryOptions,
+  RecordingSessionSource,
+} from "./types.js";
 import {
   loadRecordingCandidates,
   recordingSourceVersion,
@@ -220,6 +227,7 @@ export async function browseMeetings(
             agentWorkspaceRoot(input.dataRoot, subject.agentManagementId),
             "memory-state/wiki-file-paths.json",
           ),
+          agentWorkspaceRoot(input.dataRoot, subject.agentManagementId),
         )
       : {};
   const resolved = meetings.map(({ row, source }) => ({
@@ -328,10 +336,11 @@ export async function browseMeetings(
 
 async function readWikiFilePaths(
   filePath: string,
+  workspaceRoot: string,
 ): Promise<Record<string, string>> {
   let raw: string;
   try {
-    raw = await fs.readFile(filePath, "utf8");
+    raw = await readSafeTextFile(filePath, { rootDir: workspaceRoot });
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return {};
     throw error;
@@ -412,14 +421,33 @@ export async function regenerateMeetingSummary(input: {
   tenantId: string;
   ownerActorId: string;
   captureId: string;
+  optionsExplicit?: boolean;
   templateId?: string;
   lengthMode?: "concise" | "standard" | "detailed";
+  templateNameEn?: string;
+  templateSections?: RecordingSessionSource["summaryTemplateSections"];
+  templatePromptInstructions?: string;
+  templateAllowedVariables?: string[];
   force?: boolean;
   enqueueRecording: (
     target: SessionTriggerTarget,
     now: Date,
     prepare?: () => Promise<"enqueue" | "ready">,
   ) => Promise<EnqueueRecordingOutcome>;
+  acceptRecordingRegeneration?: (
+    target: SessionTriggerTarget,
+    now: Date,
+    checkReady?: () => Promise<"enqueue" | "ready">,
+    afterPersisted?: () => Promise<void>,
+    options?: { deferredUntil?: Date },
+  ) => Promise<AcceptRecordingRegenerationResult>;
+  touchPendingRecordingRegeneration?: (
+    targetKey: string,
+    now: Date,
+    patch?: PendingRecordingPatch,
+    recordingId?: string,
+    fallbackTarget?: SessionTriggerTarget,
+  ) => Promise<string>;
   wakeTriggers?: () => void;
   now?: Date;
 }): Promise<components["schemas"]["MeetingSummaryRegenerateResult"]> {
@@ -459,8 +487,6 @@ export async function regenerateMeetingSummary(input: {
     return {
       capture_id: row.id,
       summary_status: "ready",
-      ...(input.templateId ? { template_id: input.templateId } : {}),
-      ...(input.lengthMode ? { length_mode: input.lengthMode } : {}),
     };
   }
   if (!SESSION_ID_PATTERN.test(row.room_id)) {
@@ -484,15 +510,146 @@ export async function regenerateMeetingSummary(input: {
       "Meeting recording is not eligible for summary regeneration",
     );
   }
+  const now = input.now ?? new Date();
+  const summaryOptions: BoundRecordingSummaryOptions | undefined =
+    input.optionsExplicit
+      ? {
+          ...(input.templateId ? { templateId: input.templateId } : {}),
+          ...(input.lengthMode ? { lengthMode: input.lengthMode } : {}),
+          ...(input.templateNameEn
+            ? { templateNameEn: input.templateNameEn }
+            : {}),
+          ...(input.templateSections && input.templateSections.length > 0
+            ? { templateSections: input.templateSections }
+            : {}),
+          ...(input.templatePromptInstructions
+            ? {
+                templatePromptInstructions: input.templatePromptInstructions,
+              }
+            : {}),
+          ...(input.templateAllowedVariables &&
+          input.templateAllowedVariables.length > 0
+            ? { templateAllowedVariables: input.templateAllowedVariables }
+            : {}),
+        }
+      : undefined;
+  const forceRegenerate = Boolean(input.force || input.optionsExplicit);
+
   if (
     activity.trigger_attempts !== null &&
     activity.trigger_attempts < MAX_SESSION_TRIGGER_ATTEMPTS
   ) {
-    return { capture_id: row.id, summary_status: "pending" };
+    if (!input.force && !input.optionsExplicit) {
+      const acceptedAt = await input.touchPendingRecordingRegeneration?.(
+        targetKey,
+        now,
+        undefined,
+        row.id,
+      );
+      return {
+        capture_id: row.id,
+        summary_status: "pending",
+        ...(acceptedAt ? { accepted_at: acceptedAt } : {}),
+      };
+    }
+    if (!activity.ready_for_trigger) {
+      // Keep the trigger deferred while Quick Notes holds discovery back; never
+      // make it due immediately or wake triggers before ready_for_trigger is true.
+      const deferredUntil = new Date(
+        now.getTime() + QUICK_NOTES_HOLDBACK_DEFER_MS,
+      );
+      const fallbackTarget: SessionTriggerTarget | undefined = !source
+        ? {
+            tenantId: input.tenantId,
+            memorySubjectKey: subject.agentManagementId,
+            roomId: row.room_id,
+            date: localDate(row.transcript_created_at),
+            recordingId: row.id,
+            version: `${row.transcript_version_id}:${row.transcript_sha256}`,
+            messageId: row.transcript_version_id,
+            messageCreatedAt: activity.ready_at.toISOString(),
+            lastActivityAt: now.toISOString(),
+            ...(summaryOptions ? { summaryOptions } : {}),
+            ...(forceRegenerate ? { forceRegenerate: true } : {}),
+            deferredForQuickNotes: true,
+          }
+        : undefined;
+      const acceptedAt = await input.touchPendingRecordingRegeneration?.(
+        targetKey,
+        now,
+        {
+          ...(summaryOptions ? { summaryOptions } : {}),
+          ...(forceRegenerate ? { forceRegenerate: true } : {}),
+          deferredForQuickNotes: true,
+          preserveSchedule: true,
+          nextAttemptAt: deferredUntil.toISOString(),
+        },
+        row.id,
+        fallbackTarget,
+      );
+      return {
+        capture_id: row.id,
+        summary_status: "pending",
+        ...(input.templateId ? { template_id: input.templateId } : {}),
+        ...(input.lengthMode ? { length_mode: input.lengthMode } : {}),
+        ...(acceptedAt ? { accepted_at: acceptedAt } : {}),
+      };
+    }
   }
   if (!activity.ready_for_trigger) {
     if (!source && activity.trigger_attempts === null) {
-      return { capture_id: row.id, summary_status: "pending" };
+      if (!input.force && !input.optionsExplicit) {
+        const acceptedAt = await input.touchPendingRecordingRegeneration?.(
+          targetKey,
+          now,
+          undefined,
+          row.id,
+        );
+        return {
+          capture_id: row.id,
+          summary_status: "pending",
+          ...(acceptedAt ? { accepted_at: acceptedAt } : {}),
+        };
+      }
+      // Bind Web options onto a deferred pending target so bound options are
+      // never lost if Quick Notes settles right after Memory returns pending;
+      // keep it deferred (zero wakeTriggers) until Quick Notes becomes ready.
+      const deferredUntil = new Date(
+        now.getTime() + QUICK_NOTES_HOLDBACK_DEFER_MS,
+      );
+      const deferredTarget: SessionTriggerTarget = {
+        tenantId: input.tenantId,
+        memorySubjectKey: subject.agentManagementId,
+        roomId: row.room_id,
+        date: localDate(row.transcript_created_at),
+        recordingId: row.id,
+        version: `${row.transcript_version_id}:${row.transcript_sha256}`,
+        messageId: row.transcript_version_id,
+        messageCreatedAt: activity.ready_at.toISOString(),
+        lastActivityAt: now.toISOString(),
+        ...(summaryOptions ? { summaryOptions } : {}),
+        ...(forceRegenerate ? { forceRegenerate: true } : {}),
+        deferredForQuickNotes: true,
+      };
+      let acceptedAt: string | undefined;
+      if (input.acceptRecordingRegeneration) {
+        ({ acceptedAt } = await input.acceptRecordingRegeneration(
+          deferredTarget,
+          now,
+          undefined,
+          undefined,
+          { deferredUntil },
+        ));
+      } else {
+        await input.enqueueRecording(deferredTarget, now);
+      }
+      return {
+        capture_id: row.id,
+        summary_status: "pending",
+        ...(input.templateId ? { template_id: input.templateId } : {}),
+        ...(input.lengthMode ? { length_mode: input.lengthMode } : {}),
+        ...(acceptedAt ? { accepted_at: acceptedAt } : {}),
+      };
     }
     throw new MeetingSummaryRegenerateUnavailableError(
       "Meeting recording is not ready for summary regeneration",
@@ -511,62 +668,78 @@ export async function regenerateMeetingSummary(input: {
       "Meeting recording is not ready for summary regeneration",
     );
   }
-  const now = input.now ?? new Date();
-  const outcome = await input.enqueueRecording(
-    {
-      tenantId: input.tenantId,
-      memorySubjectKey: subject.agentManagementId,
-      roomId: candidate.roomId,
-      date: candidate.date,
-      recordingId: candidate.captureId,
-      version: recordingSourceVersion(candidate),
-      messageId: candidate.documentVersionId,
-      messageCreatedAt: candidate.readyAt,
-      lastActivityAt: now.toISOString(),
-    },
-    now,
-    async () => {
-      // Re-verify inside the trigger's per-key lane before touching disk so
-      // a concurrent or just-completed run's valid summary is never deleted.
-      const latestSource = await readSummarySource(
-        input.dataRoot,
-        subject.agentManagementId,
-        row,
-      );
-      const latestWikiPages = new Map(
-        latestSource && latestSource.markdown === undefined
-          ? (
-              await readIndexedWiki(input.tenantId, input.ownerActorId, [
-                latestSource.path,
-              ])
-            ).pages.map((page) => [page.key, page.content])
-          : [],
-      );
-      if (
-        !input.force &&
-        latestSource &&
-        meetingSummary(row, latestSource, latestWikiPages)
-      ) {
-        return "ready";
-      }
-      await fs.rm(
-        sessionlyCheckpointPath(input.dataRoot, {
-          date: candidate.date,
-          memorySubjectKey: subject.agentManagementId,
-          roomId: candidate.roomId,
-          recordingId: candidate.captureId,
+  const target: SessionTriggerTarget = {
+    tenantId: input.tenantId,
+    memorySubjectKey: subject.agentManagementId,
+    roomId: candidate.roomId,
+    date: candidate.date,
+    recordingId: candidate.captureId,
+    version: recordingSourceVersion(candidate),
+    messageId: candidate.documentVersionId,
+    messageCreatedAt: candidate.readyAt,
+    lastActivityAt: now.toISOString(),
+    ...(summaryOptions ? { summaryOptions } : {}),
+    ...(forceRegenerate ? { forceRegenerate: true } : {}),
+  };
+  let latestSummaryReady = false;
+  const checkReady = async (): Promise<"enqueue" | "ready"> => {
+    // Strictly read-only re-check inside the per-key lane BEFORE PG persistence
+    // so a PG clock or persistence failure never destroys an existing checkpoint.
+    const latestSource = await readSummarySource(
+      input.dataRoot,
+      subject.agentManagementId,
+      row,
+    );
+    const latestWikiPages = new Map(
+      latestSource && latestSource.markdown === undefined
+        ? (
+            await readIndexedWiki(input.tenantId, input.ownerActorId, [
+              latestSource.path,
+            ])
+          ).pages.map((page) => [page.key, page.content])
+        : [],
+    );
+    latestSummaryReady = Boolean(
+      latestSource && meetingSummary(row, latestSource, latestWikiPages),
+    );
+    if (!input.force && latestSummaryReady) {
+      return "ready";
+    }
+    return "enqueue";
+  };
+  const cleanupSummarylessCheckpoint = async (): Promise<void> => {
+    // Never delete an already-ready summary checkpoint: forceRegenerate already
+    // bypasses summary cache reuse and atomically replaces it once generated.
+    if (latestSummaryReady) return;
+    await removeSafeRegularFile(
+      sessionlyCheckpointPath(input.dataRoot, {
+        date: candidate.date,
+        memorySubjectKey: subject.agentManagementId,
+        roomId: candidate.roomId,
+        recordingId: candidate.captureId,
+      }),
+      { rootDir: input.dataRoot, ignoreMissing: true },
+    );
+  };
+  const { outcome, acceptedAt } = input.acceptRecordingRegeneration
+    ? await input.acceptRecordingRegeneration(
+        target,
+        now,
+        checkReady,
+        cleanupSummarylessCheckpoint,
+      )
+    : {
+        outcome: await input.enqueueRecording(target, now, async () => {
+          if ((await checkReady()) === "ready") return "ready";
+          await cleanupSummarylessCheckpoint();
+          return "enqueue";
         }),
-        { force: true },
-      );
-      return "enqueue";
-    },
-  );
+        acceptedAt: undefined,
+      };
   if (outcome === "ready") {
     return {
       capture_id: row.id,
       summary_status: "ready",
-      ...(input.templateId ? { template_id: input.templateId } : {}),
-      ...(input.lengthMode ? { length_mode: input.lengthMode } : {}),
     };
   }
   if (outcome === "enqueued") {
@@ -577,5 +750,6 @@ export async function regenerateMeetingSummary(input: {
     summary_status: "pending",
     ...(input.templateId ? { template_id: input.templateId } : {}),
     ...(input.lengthMode ? { length_mode: input.lengthMode } : {}),
+    ...(acceptedAt ? { accepted_at: acceptedAt } : {}),
   };
 }

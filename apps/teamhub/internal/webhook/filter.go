@@ -452,8 +452,16 @@ func EvaluateFilterCheckWithContext(
 			Reason:    "payload body did not contain expected substring",
 		})
 	}
-	redactedDoc := RedactPreviewMap(doc)
-	subject := extractRedactedSubject(doc, redactedDoc, filters.SubjectFrom)
+	var subject string
+	if strings.TrimSpace(filters.SubjectFrom) != "" && doc != nil {
+		if isSensitivePreviewKey(filters.SubjectFrom) {
+			if ExtractSubject(doc, filters.SubjectFrom) != "" {
+				subject = RedactedPreviewValue
+			}
+		} else {
+			subject = extractRedactedSubject(doc, RedactPreviewMap(doc), filters.SubjectFrom)
+		}
+	}
 	preview := RedactPreviewMap(ApplyPick(doc, filters.Pick))
 	return matched, failures, subject, preview
 }
@@ -462,6 +470,9 @@ func EvaluateFilterCheckWithContext(
 // targets a sensitive key segment or the value itself carries secret or
 // webhook ID material.
 func RedactSubjectKey(subject string, subjectFromPaths ...string) string {
+	if subject == RedactedPreviewValue {
+		return RedactedPreviewValue
+	}
 	if strings.TrimSpace(subject) == "" {
 		return ""
 	}
@@ -470,7 +481,7 @@ func RedactSubjectKey(subject string, subjectFromPaths ...string) string {
 			return RedactedPreviewValue
 		}
 	}
-	if containsSecretMaterial(subject) || containsWebhookIDMaterial(subject) {
+	if containsAnyRedactedMaterial(sanitizeWebhookString(subject), false) {
 		return RedactedPreviewValue
 	}
 	return subject
@@ -550,11 +561,11 @@ func redactPreviewValue(v any) any {
 		}
 		return out
 	case string:
+		if x == RedactedPreviewValue {
+			return RedactedPreviewValue
+		}
 		cleaned := sanitizeWebhookString(x)
-		if containsSecretMaterial(cleaned) ||
-			containsWebhookIDMaterial(cleaned) ||
-			containsIngestPathMaterial(cleaned) ||
-			secretWebhookSecPattern.MatchString(cleaned) {
+		if containsAnyRedactedMaterial(cleaned, true) {
 			return RedactedPreviewValue
 		}
 		return x
@@ -568,73 +579,83 @@ func containsSecretMaterial(raw string) bool {
 	if trimmed == "" {
 		return false
 	}
-	if containsSecretMaterialCandidate(trimmed) {
+	foldedTrimmed, hasLongS, hasKelvin, hasDottedI := foldForPrefilter(trimmed)
+	matched, hints := containsSecretMaterialCandidateWithFolded(trimmed, foldedTrimmed, hasLongS, hasKelvin, hasDottedI, false)
+	if matched {
 		return true
 	}
-	normalized := strings.TrimSpace(normalizeObfuscatedMaterial(trimmed))
-	if normalized != "" && normalized != trimmed && containsSecretMaterialCandidate(normalized) {
+	normRaw := normalizeObfuscatedMaterialPreSanitized(trimmed)
+	if containsIngestPathCompact(normRaw) {
 		return true
 	}
-	spaced := strings.TrimSpace(normalizeWhitespaceToSpace(normalized))
-	return spaced != "" && spaced != normalized && spaced != trimmed && containsSecretMaterialCandidate(spaced)
-}
-
-func containsSecretMaterialCandidate(trimmed string) bool {
-	lower := strings.ToLower(trimmed)
-	if strings.Contains(lower, "whsec_") ||
-		containsIngestPathMaterial(trimmed) ||
-		strings.Contains(lower, "github_pat_") ||
-		strings.HasPrefix(lower, "bearer ") ||
-		strings.HasPrefix(lower, "bearer-") {
-		return true
+	normalized := strings.TrimSpace(normRaw)
+	base := trimmed
+	baseHints := hints
+	if normalized != "" && normalized != trimmed {
+		foldedNorm, normLongS, normKelvin, normDottedI := foldForPrefilter(normalized)
+		normMatched, normHints := containsSecretMaterialCandidateWithFolded(normalized, foldedNorm, normLongS, normKelvin, normDottedI, false)
+		if normMatched {
+			return true
+		}
+		if hasValidPercentEscape(normalized) && containsIngestPathMaterial(normalized) {
+			return true
+		}
+		base = normalized
+		baseHints = normHints
 	}
-	return secretBearerInlinePattern.MatchString(trimmed) ||
-		secretAWSAKIAPattern.MatchString(trimmed) ||
-		secretAWSTempKeyPattern.MatchString(trimmed) ||
-		secretGitHubTokenPattern.MatchString(trimmed) ||
-		secretOpenAIKeyPattern.MatchString(trimmed) ||
-		secretStripeKeyPattern.MatchString(trimmed) ||
-		secretPEMPrivatePattern.MatchString(trimmed) ||
-		containsBasicAuthMaterial(trimmed) ||
-		containsExtendedSecretPatterns(trimmed)
-}
-
-func containsBasicAuthMaterial(trimmed string) bool {
-	lowerTrimmed := strings.ToLower(trimmed)
-	matches := secretBasicAuthPattern.FindAllStringSubmatch(trimmed, -1)
-	for _, m := range matches {
-		if len(m) < 2 {
-			continue
-		}
-		token := m[1]
-		if decodesToBasicCredentials(token) {
-			return true
-		}
-		if len(token) >= 16 && isLikelyOpaqueBasicToken(token) {
-			return true
-		}
-		if strings.HasPrefix(lowerTrimmed, "basic ") &&
-			strings.TrimSpace(trimmed[len("basic "):]) == token &&
-			isLikelyOpaqueBasicToken(token) {
-			return true
+	if base != "" && needsSpacedCandidateCheckFromHints(base, baseHints) {
+		spaced := strings.TrimSpace(normalizeWhitespaceToSpace(base))
+		if spaced != "" && spaced != base && spaced != trimmed {
+			foldedSpaced, spLongS, spKelvin, spDottedI := foldForPrefilter(spaced)
+			if spMatched, _ := containsSecretMaterialCandidateWithFolded(spaced, foldedSpaced, spLongS, spKelvin, spDottedI, false); spMatched {
+				return true
+			}
+			if hasValidPercentEscape(spaced) && containsIngestPathMaterial(spaced) {
+				return true
+			}
 		}
 	}
 	return false
 }
 
+func containsSecretMaterialCandidate(trimmed string) bool {
+	folded, hasLongS, hasKelvin, hasDottedI := foldForPrefilter(trimmed)
+	matched, _ := containsSecretMaterialCandidateWithFolded(trimmed, folded, hasLongS, hasKelvin, hasDottedI, true)
+	return matched
+}
+
+func containsBasicAuthMaterial(trimmed string) bool {
+	folded, hasLongS, hasKelvin, _ := foldForPrefilter(trimmed)
+	matched, _, _ := containsBasicAuthMaterialFolded(trimmed, folded, hasLongS || hasKelvin)
+	return matched
+}
+
 func decodesToBasicCredentials(token string) bool {
-	var decoded []byte
-	var err error
-	if strings.Contains(token, "=") || len(token)%4 == 0 {
-		decoded, err = base64.StdEncoding.DecodeString(token)
-	} else {
-		decoded, err = base64.RawStdEncoding.DecodeString(token)
-	}
-	if err != nil || len(decoded) < 3 || !bytes.Contains(decoded, []byte(":")) || !utf8.Valid(decoded) {
+	if len(token) < 4 {
 		return false
 	}
-	for _, r := range string(decoded) {
-		if r < 0x20 || r == 0x7f {
+	var enc *base64.Encoding
+	if strings.IndexByte(token, '=') >= 0 || len(token)%4 == 0 {
+		enc = base64.StdEncoding
+	} else {
+		enc = base64.RawStdEncoding
+	}
+	var decoded []byte
+	var err error
+	if len(token) <= 128 {
+		var srcBuf [128]byte
+		var dstBuf [128]byte
+		copy(srcBuf[:len(token)], token)
+		n, decErr := enc.Decode(dstBuf[:], srcBuf[:len(token)])
+		decoded, err = dstBuf[:n], decErr
+	} else {
+		decoded, err = enc.DecodeString(token)
+	}
+	if err != nil || len(decoded) < 3 || bytes.IndexByte(decoded, ':') < 0 || !utf8.Valid(decoded) {
+		return false
+	}
+	for _, b := range decoded {
+		if b < 0x20 || b == 0x7f {
 			return false
 		}
 	}
@@ -665,6 +686,9 @@ func isLikelyOpaqueBasicToken(token string) bool {
 // RedactSensitiveToken replaces value with RedactedPreviewValue whenever it
 // contains the non-empty secretToken (such as a real inbound webhook ID).
 func RedactSensitiveToken(value, secretToken string) string {
+	if value == RedactedPreviewValue {
+		return RedactedPreviewValue
+	}
 	if containsNormalizedToken(value, secretToken) {
 		return RedactedPreviewValue
 	}
@@ -678,6 +702,9 @@ func RedactAgentText(value string, extraSecretTokens ...string) string {
 	if value == "" {
 		return ""
 	}
+	if value == RedactedPreviewValue {
+		return RedactedPreviewValue
+	}
 	cleaned := strings.ToValidUTF8(value, "")
 	cleaned = strings.ReplaceAll(cleaned, "\x00", "")
 	for _, token := range extraSecretTokens {
@@ -685,10 +712,7 @@ func RedactAgentText(value string, extraSecretTokens ...string) string {
 			return RedactedPreviewValue
 		}
 	}
-	if containsSecretMaterial(cleaned) ||
-		containsWebhookIDMaterial(cleaned) ||
-		containsIngestPathMaterial(cleaned) ||
-		secretWebhookSecPattern.MatchString(cleaned) {
+	if containsAnyRedactedMaterial(cleaned, true) {
 		return RedactedPreviewValue
 	}
 	return cleaned
@@ -701,15 +725,19 @@ func RedactSensitiveTokenInMap(m map[string]any, secretToken string) map[string]
 	if len(m) == 0 {
 		return m
 	}
-	token := strings.ToLower(strings.TrimSpace(secretToken))
+	tok := prepareSecretToken(secretToken)
+	return redactSensitiveTokenMapPrepared(m, tok)
+}
+
+func redactSensitiveTokenMapPrepared(m map[string]any, tok preparedSecretToken) map[string]any {
 	out := make(map[string]any, len(m))
 	for k, v := range m {
-		safeKey := redactSensitiveMapKey(k, token)
-		redactedVal := redactSensitiveTokenValue(v, token)
+		safeKey := redactAgentTextPrepared(k, tok)
 		if safeKey != k {
 			out[safeKey] = RedactedPreviewValue
 			continue
 		}
+		redactedVal := redactSensitiveTokenValuePrepared(v, tok)
 		if existing, exists := out[safeKey]; exists && existing == RedactedPreviewValue {
 			continue
 		}
@@ -718,41 +746,18 @@ func RedactSensitiveTokenInMap(m map[string]any, secretToken string) map[string]
 	return out
 }
 
-func redactSensitiveMapKey(key, lowerToken string) string {
-	if lowerToken != "" && strings.Contains(strings.ToLower(key), lowerToken) {
-		return RedactedPreviewValue
-	}
-	return RedactAgentText(key, lowerToken)
-}
-
-func redactSensitiveTokenValue(v any, lowerToken string) any {
+func redactSensitiveTokenValuePrepared(v any, tok preparedSecretToken) any {
 	switch x := v.(type) {
 	case map[string]any:
-		out := make(map[string]any, len(x))
-		for k, elem := range x {
-			safeKey := redactSensitiveMapKey(k, lowerToken)
-			redactedElem := redactSensitiveTokenValue(elem, lowerToken)
-			if safeKey != k {
-				out[safeKey] = RedactedPreviewValue
-				continue
-			}
-			if existing, exists := out[safeKey]; exists && existing == RedactedPreviewValue {
-				continue
-			}
-			out[safeKey] = redactedElem
-		}
-		return out
+		return redactSensitiveTokenMapPrepared(x, tok)
 	case []any:
 		out := make([]any, len(x))
 		for i, elem := range x {
-			out[i] = redactSensitiveTokenValue(elem, lowerToken)
+			out[i] = redactSensitiveTokenValuePrepared(elem, tok)
 		}
 		return out
 	case string:
-		if lowerToken != "" && strings.Contains(strings.ToLower(x), lowerToken) {
-			return RedactedPreviewValue
-		}
-		return RedactAgentText(x, lowerToken)
+		return redactAgentTextPrepared(x, tok)
 	default:
 		return v
 	}

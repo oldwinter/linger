@@ -22,7 +22,6 @@ import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { Icon } from "@/components/ui/icon";
 import { Select, SelectItem } from "@/components/ui/select";
 import { localComputersQueryOptions } from "@/features/local-computer/local-computer-queries";
-import { TeamHubError } from "@/features/teamhub/teamhub-client";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type {
   TeamHubLocalRuntimeType,
@@ -33,6 +32,7 @@ import type { Translate } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
 import { uxA11yW2Messages as uxa } from "@/i18n/ux-a11y-w2.messages";
 import { compactAriaTarget } from "@/lib/aria-target";
+import { formatSafeUiError } from "@/lib/safe-error-detail";
 
 import {
   isSkillFilterActive,
@@ -44,6 +44,7 @@ import {
   formatSkillBytes,
   isLocalSkillRuntime,
   LOCAL_SKILL_RUNTIMES,
+  type LocalSkillRuntimeType,
 } from "./skill-frontmatter";
 import {
   agentSkillBindingsQueryOptions,
@@ -53,12 +54,21 @@ import {
   putAgentSkillBinding,
   skillManifestsQueryOptions,
 } from "./skills-queries";
+import {
+  isPlainObject,
+  localizedLocalSkillImportError as localizedImportError,
+  localizedUnsupportedLocalSkillReason as localizedUnsupportedReason,
+  nonEmptyString,
+  normalizeLocalSkillCandidates,
+  parseAgentBindingsSnapshot,
+  parseLocalSkillImportResult,
+} from "./skills-settings-resilience";
 import { localSkillsA11yMessages as lx } from "./local-skills-a11y.messages";
 import { skillsMessages as m } from "./skills.messages";
 
 interface ScannedLocalSkillEntry {
   readonly candidate: TeamHubLocalSkillCandidate;
-  readonly runtimeType: TeamHubLocalRuntimeType;
+  readonly runtimeType: LocalSkillRuntimeType;
 }
 
 interface PendingLocalImportConfirm {
@@ -66,7 +76,7 @@ interface PendingLocalImportConfirm {
   readonly hasScripts: boolean;
   readonly isUpdate: boolean;
   readonly rowKey: string;
-  readonly runtimeType: TeamHubLocalRuntimeType;
+  readonly runtimeType: LocalSkillRuntimeType;
 }
 
 interface ImportedSkillBanner {
@@ -106,59 +116,6 @@ export function formatLocalSkillSourceLabel(
   }
 }
 
-function localizedUnsupportedReason(
-  candidate: TeamHubLocalSkillCandidate,
-  t: Translate,
-): string {
-  switch (candidate.error_code) {
-    case "LOCAL_SKILL_BINARY_UNSUPPORTED":
-      return t(m.localReasonBinary);
-    case "LOCAL_SKILL_SECRET_FILE_UNSUPPORTED":
-      return t(m.localReasonSecretFile);
-    case "LOCAL_SKILL_SYMLINK_UNSUPPORTED":
-      return t(m.localReasonSymlink);
-    case "LOCAL_SKILL_UNSAFE_PATH":
-      return t(m.localReasonUnsafePath);
-    case "LOCAL_SKILL_NATIVE_ONLY":
-      return t(m.localReasonNativeOnly);
-    default:
-      return candidate.error_detail || t(m.localReasonReadOnly);
-  }
-}
-
-function localizedImportError(
-  error: unknown,
-  skillName: string,
-  t: Translate,
-): string {
-  if (error instanceof TeamHubError) {
-    switch (error.code) {
-      case "LOCAL_SKILL_CAPABILITY_UNAVAILABLE":
-        return t(m.localImportUpgradeRequired);
-      case "SKILL_ALREADY_EXISTS":
-        return t(m.localImportConflictError, { name: skillName });
-      case "LOCAL_SKILL_SCRIPTS_CONFIRMATION_REQUIRED":
-        return t(m.localImportScriptsRequiredError, { name: skillName });
-      case "LOCAL_SKILL_CHANGED":
-        return t(m.localImportChangedError, { name: skillName });
-      case "PAYLOAD_TOO_LARGE":
-      case "LOCAL_SKILL_LIMIT_EXCEEDED":
-        return t(m.localImportTooLargeError, { name: skillName });
-      case "LOCAL_SKILL_BINARY_UNSUPPORTED":
-        return t(m.localReasonBinary);
-      case "LOCAL_SKILL_SECRET_FILE_UNSUPPORTED":
-        return t(m.localReasonSecretFile);
-      case "LOCAL_SKILL_SYMLINK_UNSUPPORTED":
-        return t(m.localReasonSymlink);
-      case "LOCAL_SKILL_UNSAFE_PATH":
-        return t(m.localReasonUnsafePath);
-      default:
-        return error.message || t(m.localImportFailed);
-    }
-  }
-  return error instanceof Error ? error.message : t(m.localImportFailed);
-}
-
 /**
  * Gently reads local computer online state and the 5-minute cached scan for one
  * local Agent placement so collapsed headers can show live counts without blocking.
@@ -182,23 +139,21 @@ export function useLocalInheritedSkillsSummary(
     [computersQuery.data?.items, placement],
   );
   const isOnline = computer?.status === "online";
+  const scannableRuntime =
+    placement && isLocalSkillRuntime(placement.runtimeType)
+      ? placement.runtimeType
+      : undefined;
   const scanQuery = useQuery({
     ...localSkillsScanQueryOptions(
       client,
       tenantId,
       placement?.computerId ?? "",
-      placement?.runtimeType ?? "codex",
+      scannableRuntime ?? "codex",
     ),
-    enabled: Boolean(placement && isOnline),
+    enabled: Boolean(placement && isOnline && scannableRuntime),
   });
   const items = useMemo(
-    () =>
-      Array.isArray(scanQuery.data?.items)
-        ? scanQuery.data.items.filter(
-            (item): item is NonNullable<typeof item> =>
-              Boolean(item && typeof item === "object"),
-          )
-        : [],
+    () => normalizeLocalSkillCandidates(scanQuery.data?.items),
     [scanQuery.data?.items],
   );
   return {
@@ -248,17 +203,29 @@ export function LocalSkillsPanel({
   const computersQuery = useQuery(localComputersQueryOptions(client, tenantId));
   const manifestsQuery = useQuery(skillManifestsQueryOptions(client, tenantId));
   const computers = useMemo(
-    () => computersQuery.data?.items ?? [],
+    () =>
+      Array.isArray(computersQuery.data?.items)
+        ? computersQuery.data.items.filter(
+            (item): item is NonNullable<typeof item> =>
+              isPlainObject(item) && Boolean(nonEmptyString(item.computer_id)),
+          )
+        : [],
     [computersQuery.data?.items],
   );
 
   const [selectedComputerId, setSelectedComputerId] = useState<string>(
     fixedComputerId ?? "",
   );
+  const scannableFixedRuntime =
+    fixedRuntimeType && isLocalSkillRuntime(fixedRuntimeType)
+      ? fixedRuntimeType
+      : undefined;
   const [selectedHarness, setSelectedHarness] = useState<
-    "all" | TeamHubLocalRuntimeType
-  >(fixedRuntimeType ?? "all");
+    "all" | LocalSkillRuntimeType
+  >(scannableFixedRuntime ?? "all");
   const harnessFilterRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const importInFlightRef = useRef(false);
+  const bindInFlightRef = useRef(false);
   const [internalSearchQuery, setInternalSearchQuery] = useState("");
   const [expandedKey, setExpandedKey] = useState<string | null>(null);
   const [importingRowKey, setImportingRowKey] = useState<string | null>(null);
@@ -280,13 +247,17 @@ export function LocalSkillsPanel({
       ? manifestsQuery.data
       : []) {
       if (
-        !manifest ||
+        !isPlainObject(manifest) ||
         manifest.access_scope !== "owner" ||
         manifest.availability !== "active"
       ) {
         continue;
       }
-      const slug = (manifest.package_name || manifest.name)
+      const slug = (
+        nonEmptyString(manifest.package_name) ??
+        nonEmptyString(manifest.name) ??
+        ""
+      )
         .trim()
         .toLocaleLowerCase();
       if (!slug) continue;
@@ -313,10 +284,12 @@ export function LocalSkillsPanel({
     );
   }, [computers, fixedComputerId, selectedComputerId]);
 
-  const availableRuntimes = useMemo<readonly TeamHubLocalRuntimeType[]>(() => {
-    if (fixedRuntimeType) return [fixedRuntimeType];
+  const availableRuntimes = useMemo<readonly LocalSkillRuntimeType[]>(() => {
+    if (fixedRuntimeType) {
+      return scannableFixedRuntime ? [scannableFixedRuntime] : [];
+    }
     if (!activeComputer) return [];
-    const advertised = new Set<TeamHubLocalRuntimeType>();
+    const advertised = new Set<LocalSkillRuntimeType>();
     for (const runtime of activeComputer.runtimes ?? []) {
       if (isLocalSkillRuntime(runtime.type)) {
         advertised.add(runtime.type);
@@ -328,9 +301,9 @@ export function LocalSkillsPanel({
     return LOCAL_SKILL_RUNTIMES.map((meta) => meta.id).filter((id) =>
       advertised.has(id),
     );
-  }, [activeComputer, fixedRuntimeType]);
+  }, [activeComputer, fixedRuntimeType, scannableFixedRuntime]);
 
-  const runtimesToScan = useMemo<readonly TeamHubLocalRuntimeType[]>(() => {
+  const runtimesToScan = useMemo<readonly LocalSkillRuntimeType[]>(() => {
     if (!activeComputer || activeComputer.status !== "online") return [];
     if (selectedHarness === "all") return availableRuntimes;
     if (availableRuntimes.includes(selectedHarness)) {
@@ -359,10 +332,10 @@ export function LocalSkillsPanel({
       readonly confirmScripts: boolean;
       readonly onConflict: "error" | "new_version";
       readonly rowKey: string;
-      readonly runtimeType: TeamHubLocalRuntimeType;
+      readonly runtimeType: LocalSkillRuntimeType;
     }) => {
       if (!activeComputer) throw new Error(t(m.noComputersConnected));
-      const result = await importLocalSkill(
+      const rawResult = await importLocalSkill(
         client,
         tenantId,
         activeComputer.computer_id,
@@ -374,6 +347,8 @@ export function LocalSkillsPanel({
           skill_name: input.candidate.name,
         },
       );
+      const result = parseLocalSkillImportResult(rawResult);
+      if (!result) throw new Error(t(m.localImportFailed));
       await invalidateSkillQueries(queryClient, tenantId, targetAgentId);
       return result;
     },
@@ -405,6 +380,7 @@ export function LocalSkillsPanel({
       }
     },
     onSettled: () => {
+      importInFlightRef.current = false;
       setImportingRowKey(null);
     },
   });
@@ -415,7 +391,9 @@ export function LocalSkillsPanel({
       const current = await queryClient.fetchQuery(
         agentSkillBindingsQueryOptions(client, tenantId, targetAgentId),
       );
-      await putAgentSkillBinding(
+      const snapshot = parseAgentBindingsSnapshot(current);
+      if (!snapshot) throw new Error(t(m.bindingActionFailed));
+      const saved = await putAgentSkillBinding(
         client,
         tenantId,
         targetAgentId,
@@ -423,10 +401,11 @@ export function LocalSkillsPanel({
         {
           config: {},
           enabled: true,
-          expected_binding_version: current.binding_version,
+          expected_binding_version: snapshot.bindingVersion,
           manifest_version: banner.manifestVersion,
         },
       );
+      if (!isPlainObject(saved)) throw new Error(t(m.bindingActionFailed));
       await invalidateSkillQueries(queryClient, tenantId, targetAgentId);
       return banner;
     },
@@ -435,9 +414,10 @@ export function LocalSkillsPanel({
       setImportedBanner({ ...banner, boundToAgent: true });
     },
     onError: (error) => {
-      setImportError(
-        error instanceof Error ? error.message : t(m.bindingActionFailed),
-      );
+      setImportError(formatSafeUiError(error, t(m.bindingActionFailed)));
+    },
+    onSettled: () => {
+      bindInFlightRef.current = false;
     },
   });
 
@@ -452,16 +432,14 @@ export function LocalSkillsPanel({
       if (!query) return;
       if (query.isError) {
         errors.push({
-          message:
-            query.error instanceof Error
-              ? query.error.message
-              : t(m.scanErrorBadge),
+          message: formatSafeUiError(query.error, t(m.scanErrorBadge)),
           runtimeType,
         });
         return;
       }
-      for (const candidate of query.data?.items ?? []) {
-        if (!candidate) continue;
+      for (const candidate of normalizeLocalSkillCandidates(
+        query.data?.items,
+      )) {
         collected.push({ candidate, runtimeType });
       }
     });
@@ -501,6 +479,25 @@ export function LocalSkillsPanel({
     }
   }
 
+  function startImportMutation(input: {
+    readonly candidate: TeamHubLocalSkillCandidate;
+    readonly confirmScripts: boolean;
+    readonly onConflict: "error" | "new_version";
+    readonly rowKey: string;
+    readonly runtimeType: LocalSkillRuntimeType;
+  }) {
+    if (importInFlightRef.current || importMutation.isPending) return;
+    importInFlightRef.current = true;
+    try {
+      importMutation.mutate(input);
+    } catch (error) {
+      importInFlightRef.current = false;
+      const message = localizedImportError(error, input.candidate.name, t);
+      if (pendingConfirm) setConfirmError(message);
+      else setImportError(message);
+    }
+  }
+
   function handleImportClick({
     candidate,
     hasScripts,
@@ -508,7 +505,7 @@ export function LocalSkillsPanel({
     rowKey,
     runtimeType,
   }: PendingLocalImportConfirm) {
-    if (importMutation.isPending) return;
+    if (importInFlightRef.current || importMutation.isPending) return;
     setImportError(null);
     if (hasScripts || isUpdate) {
       setConfirmError(null);
@@ -521,7 +518,7 @@ export function LocalSkillsPanel({
       });
       return;
     }
-    importMutation.mutate({
+    startImportMutation({
       candidate,
       confirmScripts: false,
       onConflict: "error",
@@ -760,7 +757,23 @@ export function LocalSkillsPanel({
                 <Button
                   data-voice-risk="never"
                   disabled={bindImportedMutation.isPending}
-                  onClick={() => bindImportedMutation.mutate(importedBanner)}
+                  onClick={() => {
+                    if (
+                      bindInFlightRef.current ||
+                      bindImportedMutation.isPending
+                    ) {
+                      return;
+                    }
+                    bindInFlightRef.current = true;
+                    try {
+                      bindImportedMutation.mutate(importedBanner);
+                    } catch (error) {
+                      bindInFlightRef.current = false;
+                      setImportError(
+                        formatSafeUiError(error, t(m.bindingActionFailed)),
+                      );
+                    }
+                  }}
                   size="compact"
                   tone="primary"
                   type="button"
@@ -1110,14 +1123,13 @@ export function LocalSkillsPanel({
           }
           error={confirmError}
           onCancel={() => {
-            if (!importMutation.isPending) {
+            if (!importInFlightRef.current && !importMutation.isPending) {
               setPendingConfirm(null);
               setConfirmError(null);
             }
           }}
           onConfirm={() => {
-            if (importMutation.isPending) return;
-            importMutation.mutate({
+            startImportMutation({
               candidate: pendingConfirm.candidate,
               confirmScripts: pendingConfirm.hasScripts,
               onConflict: pendingConfirm.isUpdate ? "new_version" : "error",

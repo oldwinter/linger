@@ -1,29 +1,16 @@
 package privacy
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
-	"errors"
-	"fmt"
-	"io"
 	"math"
 	"net"
-	"net/http"
-	"net/url"
 	"regexp"
 	"strings"
 	"sync"
 	"time"
 )
 
-const (
-	// DefaultClassifierTimeout bounds how long the local small privacy-classifier LLM may take.
-	DefaultClassifierTimeout = 1500 * time.Millisecond
-	defaultMaxClassifierBody = 256 * 1024
-	// HeaderOMLXCacheStore controls whether oMLX persists KV cache blocks for a request.
-	HeaderOMLXCacheStore = "X-oMLX-Cache-Store"
-)
+const maxHighEntropyTokenLen = 4096
 
 var (
 	placeholderPattern  = regexp.MustCompile(`\{\{[A-Z][A-Z0-9_]{0,31}_[0-9]{1,8}\}\}`)
@@ -34,8 +21,6 @@ var (
 	creditCardPattern   = regexp.MustCompile(`(?:\d[ \-]?){12,18}\d`)
 	phonePattern        = regexp.MustCompile(`(?:\+\d{1,3}[\s.\-]?)?(?:\(\d{2,4}\)[\s.\-]?|\d{2,4}[\s.\-])\d{3,4}[\s.\-]\d{4}`)
 	cnMobilePattern     = regexp.MustCompile(`(?:\+?86[\s.\-]?)?1[3-9]\d[\s.\-]?\d{4}[\s.\-]?\d{4}`)
-	// ErrNonLoopbackClassifier is returned if a local classifier endpoint is not loopback.
-	ErrNonLoopbackClassifier = errors.New("privacy classifier endpoint must be a loopback address")
 )
 
 // DetectResult contains all normalized findings plus classifier execution status.
@@ -43,259 +28,6 @@ type DetectResult struct {
 	Findings           []Finding
 	ClassifierUsed     bool
 	ClassifierDegraded bool
-}
-
-// LocalClassifier defines the optional loopback small-LLM privacy entity classifier.
-type LocalClassifier interface {
-	Classify(ctx context.Context, text string) ([]Finding, error)
-}
-
-// LocalClassifierConfig configures the loopback OpenAI-compatible small classifier client.
-type LocalClassifierConfig struct {
-	// BaseURL must resolve to a loopback host (127.0.0.1, localhost, or ::1).
-	// Example: "http://127.0.0.1:11434/v1" or "http://127.0.0.1:8080/v1/chat/completions".
-	BaseURL string
-	// Model names the local small classifier model (e.g. "qwen2.5-1.5b-instruct").
-	Model string
-	// APIKey optionally supplies a bearer token for authenticated loopback
-	// runtimes such as managed headless oMLX (--api-key).
-	APIKey string
-	// Timeout limits each classification request; defaults to DefaultClassifierTimeout.
-	Timeout time.Duration
-	// HTTPClient optionally overrides the HTTP client (primarily for testing).
-	HTTPClient *http.Client
-}
-
-// LocalClassifierClient calls a loopback OpenAI-compatible chat completions endpoint
-// using a strict JSON schema to detect contextual entities such as person names,
-// company names, or confidential contract/source excerpts.
-type LocalClassifierClient struct {
-	endpointURL string
-	model       string
-	apiKey      string
-	timeout     time.Duration
-	client      *http.Client
-}
-
-// NewLocalClassifierClient validates that cfg.BaseURL is loopback-only and constructs a client.
-func NewLocalClassifierClient(cfg LocalClassifierConfig) (*LocalClassifierClient, error) {
-	rawURL := strings.TrimSpace(cfg.BaseURL)
-	if rawURL == "" {
-		return nil, fmt.Errorf("%w: empty endpoint URL", ErrNonLoopbackClassifier)
-	}
-	parsed, err := url.Parse(rawURL)
-	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
-		return nil, fmt.Errorf("%w: invalid endpoint URL", ErrNonLoopbackClassifier)
-	}
-	if !isLoopbackHost(parsed.Hostname()) {
-		return nil, fmt.Errorf("%w: %q is not loopback", ErrNonLoopbackClassifier, parsed.Hostname())
-	}
-
-	endpointURL := strings.TrimRight(rawURL, "/")
-	if !strings.HasSuffix(endpointURL, "/chat/completions") {
-		if strings.HasSuffix(endpointURL, "/v1") {
-			endpointURL += "/chat/completions"
-		} else {
-			endpointURL += "/v1/chat/completions"
-		}
-	}
-
-	timeout := cfg.Timeout
-	if timeout <= 0 {
-		timeout = DefaultClassifierTimeout
-	}
-	client := cfg.HTTPClient
-	if client == nil {
-		baseTransport, ok := http.DefaultTransport.(*http.Transport)
-		var transport *http.Transport
-		if ok && baseTransport != nil {
-			transport = baseTransport.Clone()
-		} else {
-			transport = &http.Transport{}
-		}
-		// Never inherit ambient HTTP(S)_PROXY variables and re-verify every resolved IP
-		// is loopback right before dialing to prevent DNS-rebinding SSRF.
-		transport.Proxy = nil
-		transport.DialContext = newLoopbackOnlyDialContext(nil, nil)
-		client = &http.Client{
-			Timeout:   timeout,
-			Transport: transport,
-			CheckRedirect: func(*http.Request, []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
-		}
-	}
-	model := strings.TrimSpace(cfg.Model)
-	if model == "" {
-		model = "privacy-classifier"
-	}
-	apiKey := strings.TrimSpace(cfg.APIKey)
-	if strings.ContainsAny(apiKey, "\r\n\x00") {
-		return nil, errors.New("privacy classifier API key contains control characters")
-	}
-	return &LocalClassifierClient{
-		endpointURL: endpointURL,
-		model:       model,
-		apiKey:      apiKey,
-		timeout:     timeout,
-		client:      client,
-	}, nil
-}
-
-type classifierEntity struct {
-	Text       string  `json:"text"`
-	Category   string  `json:"category"`
-	Risk       string  `json:"risk"`
-	Confidence float64 `json:"confidence"`
-}
-
-type classifierPayload struct {
-	Entities []classifierEntity `json:"entities"`
-}
-
-// Classify sends text to the loopback local LLM with strict JSON schema output
-// and maps returned entities back to exact byte offsets in text.
-func (c *LocalClassifierClient) Classify(ctx context.Context, text string) ([]Finding, error) {
-	if c == nil || strings.TrimSpace(text) == "" {
-		return nil, nil
-	}
-	reqCtx, cancel := context.WithTimeout(ctx, c.timeout)
-	defer cancel()
-
-	bodyObj := map[string]any{
-		"model":       c.model,
-		"temperature": 0,
-		"messages": []map[string]string{
-			{
-				"role":    "system",
-				"content": "You are a strict bilingual (English and Chinese) privacy entity classifier. Extract exact verbatim substrings that represent private PERSON names, private COMPANY/organization names, SECRET credentials, confidential CONTRACT clauses, or proprietary SOURCE_CODE. Do NOT flag public open-source software, tools, cloud providers, or technical terms (such as React, Tailscale, Docker, PostgreSQL, Linux, GitHub, AWS). Return only JSON matching the schema.",
-			},
-			{
-				"role":    "user",
-				"content": text,
-			},
-		},
-		"response_format": map[string]any{
-			"type": "json_schema",
-			"json_schema": map[string]any{
-				"name":   "privacy_entities",
-				"strict": true,
-				"schema": map[string]any{
-					"type":                 "object",
-					"additionalProperties": false,
-					"required":             []string{"entities"},
-					"properties": map[string]any{
-						"entities": map[string]any{
-							"type": "array",
-							"items": map[string]any{
-								"type":                 "object",
-								"additionalProperties": false,
-								"required":             []string{"text", "category", "risk", "confidence"},
-								"properties": map[string]any{
-									"text":       map[string]any{"type": "string"},
-									"category":   map[string]any{"type": "string", "enum": []string{"PERSON", "COMPANY", "EMAIL", "PHONE", "INTERNAL_IP", "SECRET", "CONTRACT", "SOURCE_CODE", "CUSTOM_TERM"}},
-									"risk":       map[string]any{"type": "string", "enum": []string{"low", "medium", "high", "critical"}},
-									"confidence": map[string]any{"type": "number"},
-								},
-							},
-						},
-					},
-				},
-			},
-		},
-	}
-
-	reqBytes, err := json.Marshal(bodyObj)
-	if err != nil {
-		return nil, err
-	}
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, c.endpointURL, bytes.NewReader(reqBytes))
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set(HeaderOMLXCacheStore, "off")
-	if c.apiKey != "" {
-		req.Header.Set("Authorization", "Bearer "+c.apiKey)
-	}
-
-	resp, err := c.client.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = resp.Body.Close() }()
-
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("local classifier returned HTTP %d", resp.StatusCode)
-	}
-	rawBody, err := io.ReadAll(io.LimitReader(resp.Body, defaultMaxClassifierBody+1))
-	if err != nil {
-		return nil, err
-	}
-	if len(rawBody) > defaultMaxClassifierBody {
-		return nil, fmt.Errorf("local classifier response exceeds %d byte limit", defaultMaxClassifierBody)
-	}
-
-	var completion struct {
-		Choices []struct {
-			Message struct {
-				Content string `json:"content"`
-			} `json:"message"`
-		} `json:"choices"`
-	}
-	if err := json.Unmarshal(rawBody, &completion); err != nil {
-		return nil, fmt.Errorf("invalid classifier envelope: %w", err)
-	}
-	if len(completion.Choices) == 0 {
-		return nil, nil
-	}
-
-	content := strings.TrimSpace(completion.Choices[0].Message.Content)
-	if content == "" {
-		return nil, nil
-	}
-	var payload classifierPayload
-	if err := json.Unmarshal([]byte(content), &payload); err != nil {
-		return nil, fmt.Errorf("invalid classifier entity JSON: %w", err)
-	}
-
-	findings := make([]Finding, 0, len(payload.Entities))
-	for _, ent := range payload.Entities {
-		needle := ent.Text
-		if len(strings.TrimSpace(needle)) < 2 {
-			continue
-		}
-		if ent.Confidence > 0 && ent.Confidence < 0.5 {
-			continue
-		}
-		category := parseClassifierCategory(ent.Category)
-		risk := parseRiskLevel(ent.Risk, category)
-		conf := ent.Confidence
-		if conf <= 0 {
-			conf = 0.75
-		}
-		searchFrom := 0
-		for searchFrom < len(text) {
-			idx := strings.Index(text[searchFrom:], needle)
-			if idx < 0 {
-				break
-			}
-			absStart := searchFrom + idx
-			absEnd := absStart + len(needle)
-			findings = append(findings, Finding{
-				Start:      absStart,
-				End:        absEnd,
-				Category:   category,
-				Label:      "LOCAL_CLASSIFIER_" + string(category),
-				Value:      needle,
-				Risk:       risk,
-				Confidence: conf,
-				Source:     SourceLocalClassifier,
-			})
-			searchFrom = absEnd
-		}
-	}
-	return findings, nil
 }
 
 // DetectorConfig configures the HybridDetector.
@@ -411,16 +143,29 @@ func (d *HybridDetector) Detect(ctx context.Context, text string) DetectResult {
 	var raw []Finding
 	raw = append(raw, detectPEMPrivateKeys(text)...)
 	raw = append(raw, detectTokenAndAssignmentSecrets(text, enableHighEntropy, minLen, minEntropy)...)
+	if enableHighEntropy {
+		raw = append(raw, detectSlashBase64HighEntropy(text, minLen, minEntropy)...)
+	}
 	raw = append(raw, detectInternalIPs(text)...)
 	raw = append(raw, detectEmails(text)...)
-	raw = append(raw, detectCreditCards(text)...)
-	raw = append(raw, detectSSNs(text)...)
-	raw = append(raw, detectCNResidentIDs(text)...)
-	raw = append(raw, detectPhones(text)...)
+	if hasASCIIDigitSIMD3432(text) {
+		raw = append(raw, detectSSNs(text)...)
+		hasCC, hasCN, hasPhone := scanDigitPIICandidates3502(text)
+		if hasCC {
+			raw = append(raw, detectCreditCards(text)...)
+		}
+		if hasCN {
+			raw = append(raw, detectCNResidentIDs(text)...)
+		}
+		if hasPhone {
+			raw = append(raw, detectPhones(text)...)
+		}
+	}
 	raw = append(raw, detectGlossary(text, glossary)...)
 	if regexMatcher != nil {
 		raw = append(raw, regexMatcher.Detect(text)...)
 	}
+	raw = append(raw, d.detectZeroWidthStripped(text, glossary, regexMatcher, enableHighEntropy, minLen, minEntropy)...)
 
 	result := DetectResult{}
 	if classifier != nil {
@@ -449,6 +194,9 @@ type byteRange struct {
 }
 
 func placeholderRanges(text string) []byteRange {
+	if !strings.Contains(text, "{{") {
+		return nil
+	}
 	matches := placeholderPattern.FindAllStringIndex(text, -1)
 	if len(matches) == 0 {
 		return nil
@@ -508,175 +256,18 @@ func detectPEMPrivateKeys(input string) []Finding {
 }
 
 func detectTokenAndAssignmentSecrets(input string, enableHighEntropy bool, minEntropyLen int, minEntropy float64) []Finding {
-	var findings []Finding
-	for i := 0; i < len(input); {
-		if !isTokenWordByte(input[i]) {
-			i++
-			continue
-		}
-		start := i
-		for i < len(input) && isTokenWordByte(input[i]) {
-			i++
-		}
-		atom := input[start:i]
-
-		// 1. Known API key prefixes & JWTs (matching internal/provider/redact/sanitize.go).
-		if cat, label, risk := classifyKnownToken(atom); cat != "" {
-			trimmed := strings.TrimRight(atom, ".")
-			findings = append(findings, Finding{
-				Start:      start,
-				End:        start + len(trimmed),
-				Category:   cat,
-				Label:      label,
-				Value:      trimmed,
-				Risk:       risk,
-				Confidence: 1.0,
-				Source:     SourceDeterministic,
-			})
-		} else if enableHighEntropy && isHighEntropyCandidate(input, start, i, minEntropyLen, minEntropy) {
-			trimmed := strings.TrimRight(atom, ".")
-			findings = append(findings, Finding{
-				Start:      start,
-				End:        start + len(trimmed),
-				Category:   CategorySecret,
-				Label:      "HIGH_ENTROPY_SECRET",
-				Value:      trimmed,
-				Risk:       RiskHigh,
-				Confidence: 0.85,
-				Source:     SourceDeterministic,
-			})
-		}
-
-		// 2. Bearer / Basic auth tokens (capture only the credential value).
-		if strings.EqualFold(atom, "Bearer") || strings.EqualFold(atom, "Basic") {
-			at := skipHorizontalSpace(input, i)
-			end := scanValueEnd(input, at)
-			if at > i && end-at >= 8 && !strings.HasPrefix(input[at:end], "{{") {
-				findings = append(findings, Finding{
-					Start:      at,
-					End:        end,
-					Category:   CategoryBearerToken,
-					Label:      strings.ToUpper(atom) + "_TOKEN",
-					Value:      input[at:end],
-					Risk:       RiskHigh,
-					Confidence: 0.98,
-					Source:     SourceDeterministic,
-				})
-			}
-		}
-
-		// 3. Named credential assignments (JSON, env, shell, headers).
-		if isCredentialFieldName(atom) {
-			at := i
-			if start > 0 && (input[start-1] == '"' || input[start-1] == '\'') && at < len(input) && input[at] == input[start-1] {
-				at++
-			}
-			at = skipHorizontalSpace(input, at)
-			if at < len(input) && (input[at] == ':' || input[at] == '=') {
-				at = skipHorizontalSpace(input, at+1)
-				valStart, valEnd := extractAssignedValue(input, at)
-				if valEnd-valStart >= 6 {
-					val := input[valStart:valEnd]
-					if !strings.HasPrefix(val, "{{") && !strings.HasPrefix(val, "[REDACTED") && !isBenignPlaceholderWord(val) {
-						findings = append(findings, Finding{
-							Start:      valStart,
-							End:        valEnd,
-							Category:   CategorySecret,
-							Label:      "CREDENTIAL_ASSIGNMENT",
-							Value:      val,
-							Risk:       RiskHigh,
-							Confidence: 0.92,
-							Source:     SourceDeterministic,
-						})
-					}
-				}
-			}
-		}
-
-		// 4. URL userinfo credentials (scheme://user:pass@host).
-		if strings.HasPrefix(input[i:], "://") {
-			at := i + 3
-			end := at
-			for end < len(input) && !strings.ContainsRune("/\r\n\t ?#\"'<>}", rune(input[end])) {
-				end++
-			}
-			if sep := strings.LastIndexByte(input[at:end], '@'); sep >= 0 && strings.Contains(input[at:at+sep], ":") {
-				findings = append(findings, Finding{
-					Start:      at,
-					End:        at + sep,
-					Category:   CategorySecret,
-					Label:      "URL_USERINFO_SECRET",
-					Value:      input[at : at+sep],
-					Risk:       RiskHigh,
-					Confidence: 0.98,
-					Source:     SourceDeterministic,
-				})
-			}
-		}
-	}
-	return findings
+	return detectTokenAndAssignmentSecrets3464(input, enableHighEntropy, minEntropyLen, minEntropy)
 }
 
 func classifyKnownToken(token string) (EntityCategory, string, RiskLevel) {
-	token = strings.TrimRight(token, ".")
-	if (strings.HasPrefix(token, "sk-") || strings.HasPrefix(token, "pk-") || strings.HasPrefix(token, "rk-")) && len(token) >= 19 {
-		return CategoryAPIKey, "API_KEY", RiskHigh
-	}
-	if strings.HasPrefix(token, "AKIA") && len(token) == 20 && isUpperAlphaNum(token) {
-		return CategoryAPIKey, "AWS_ACCESS_KEY", RiskHigh
-	}
-	if strings.HasPrefix(token, "LTAI") && len(token) >= 16 && len(token) <= 28 && isAlphaNumStr(token) {
-		return CategoryAPIKey, "ALIBABA_ACCESS_KEY", RiskHigh
-	}
-	if strings.HasPrefix(token, "AKID") && len(token) == 36 && isAlphaNumStr(token) {
-		return CategoryAPIKey, "TENCENT_SECRET_ID", RiskHigh
-	}
-	if strings.HasPrefix(token, "AIza") && len(token) == 39 {
-		return CategoryAPIKey, "GOOGLE_API_KEY", RiskHigh
-	}
-	if strings.HasPrefix(token, "github_pat_") && len(token) >= 24 {
-		return CategoryAPIKey, "GITHUB_PAT", RiskHigh
-	}
-	for _, prefix := range []string{"ghp_", "gho_", "ghu_", "ghs_", "ghr_"} {
-		if strings.HasPrefix(token, prefix) && len(token) >= 24 {
-			return CategoryAPIKey, "GITHUB_TOKEN", RiskHigh
-		}
-	}
-	if strings.HasPrefix(token, "glpat-") && len(token) >= 26 {
-		return CategoryAPIKey, "GITLAB_TOKEN", RiskHigh
-	}
-	for _, prefix := range []string{"xoxb-", "xoxp-", "xoxo-", "xoxr-", "xoxa-", "xoxs-", "xoxe-", "xapp-"} {
-		if strings.HasPrefix(token, prefix) && len(token) >= 15 {
-			return CategoryAPIKey, "SLACK_TOKEN", RiskHigh
-		}
-	}
-	if (strings.HasPrefix(token, "sk_live_") || strings.HasPrefix(token, "rk_live_")) && len(token) >= 24 {
-		return CategoryAPIKey, "STRIPE_LIVE_KEY", RiskHigh
-	}
-	if parts := strings.Split(token, "."); len(parts) == 3 && strings.HasPrefix(parts[0], "ey") && len(parts[0]) >= 12 && len(parts[1]) >= 10 && len(parts[2]) >= 10 {
-		return CategoryJWT, "JWT_TOKEN", RiskHigh
-	}
-	return "", "", ""
+	return classifyKnownTokenFast3502(token)
 }
 
 func isHighEntropyCandidate(input string, start, end int, minLen int, minEntropy float64) bool {
-	token := strings.TrimRight(input[start:end], ".")
-	if len(token) < minLen || len(token) > 256 {
-		return false
-	}
-	// Skip URLs, file paths, UUIDs, and domain-like dotted names.
-	if start > 0 && input[start-1] == '/' {
-		return false
-	}
-	if end < len(input) && input[end] == '/' {
-		return false
-	}
-	if strings.Count(token, ".") >= 2 {
-		return false
-	}
-	if isUUIDShape(token) {
-		return false
-	}
+	return isHighEntropyCandidate3187(input, start, end, minLen, minEntropy)
+}
+
+func hasHighEntropyShape(token string, minEntropy float64) bool {
 	// Require at least 3 character classes (upper, lower, digit, symbol) or dense hex >= 32 chars.
 	var hasUpper, hasLower, hasDigit, hasSym bool
 	allHex := true
@@ -743,13 +334,13 @@ func shannonEntropy(s string) float64 {
 }
 
 func isUUIDShape(s string) bool {
-	if len(s) != 36 {
-		return false
-	}
-	return s[8] == '-' && s[13] == '-' && s[18] == '-' && s[23] == '-'
+	return isUUIDShapeStrict(s)
 }
 
 func detectInternalIPs(input string) []Finding {
+	if !hasIPv4DotTriple(input) {
+		return nil
+	}
 	matches := ipv4Pattern.FindAllStringIndex(input, -1)
 	if len(matches) == 0 {
 		return nil
@@ -806,6 +397,9 @@ func isPrivateOrCGNATIPv4(v4 net.IP) bool {
 }
 
 func detectEmails(input string) []Finding {
+	if strings.IndexByte(input, '@') < 0 {
+		return nil
+	}
 	matches := emailPattern.FindAllStringIndex(input, -1)
 	if len(matches) == 0 {
 		return nil
@@ -828,6 +422,9 @@ func detectEmails(input string) []Finding {
 }
 
 func detectCreditCards(input string) []Finding {
+	if !hasCreditCardDigitRun(input) {
+		return nil
+	}
 	matches := creditCardPattern.FindAllStringIndex(input, -1)
 	if len(matches) == 0 {
 		return nil
@@ -846,7 +443,7 @@ func detectCreditCards(input string) []Finding {
 		if len(digits) < 13 || len(digits) > 19 {
 			continue
 		}
-		if !passesLuhn(digits) {
+		if !isValidPaymentCardIIN(digits) || !passesLuhn(digits) {
 			continue
 		}
 		findings = append(findings, Finding{
@@ -861,6 +458,31 @@ func detectCreditCards(input string) []Finding {
 		})
 	}
 	return findings
+}
+
+// isValidPaymentCardIIN checks ISO/IEC 7812 card prefixes/lengths to reject non-card numbers like Unix ms timestamps.
+func isValidPaymentCardIIN(digits string) bool {
+	n := len(digits)
+	if n < 13 || n > 19 {
+		return false
+	}
+	p2 := int(digits[0]-'0')*10 + int(digits[1]-'0')
+	p3 := p2*10 + int(digits[2]-'0')
+	p4 := p3*10 + int(digits[3]-'0')
+	switch digits[0] {
+	case '2':
+		return (p4 >= 2221 && p4 <= 2720 && n == 16) || (p4 >= 2200 && p4 <= 2204 && n >= 16)
+	case '3':
+		return ((p2 == 34 || p2 == 37) && n == 15) || (p4 >= 3528 && p4 <= 3589 && n >= 16) || (((p3 >= 300 && p3 <= 305) || p4 == 3095 || p2 == 36 || p2 == 38 || p2 == 39) && n >= 14)
+	case '4':
+		return n == 13 || n == 16 || n == 19
+	case '5':
+		return (p2 >= 51 && p2 <= 55 && n == 16) || (p2 == 50 || (p2 >= 56 && p2 <= 58))
+	case '6':
+		return (p2 == 62 && n >= 16) || ((p4 == 6011 || (p3 >= 644 && p3 <= 649) || p2 == 65) && (n == 16 || n == 19)) || p2 == 67
+	default:
+		return false
+	}
 }
 
 func passesLuhn(digits string) bool {
@@ -893,7 +515,26 @@ func passesLuhn(digits string) bool {
 	return sum%10 == 0
 }
 
+func hasSSNDigitDashCandidate3502(input string) bool {
+	n := len(input)
+	for pos := 0; pos < n; {
+		idx := strings.IndexByte(input[pos:], '-')
+		if idx < 0 {
+			return false
+		}
+		dash := pos + idx
+		if dash > 0 && dash+1 < n && isDigit(input[dash-1]) && isDigit(input[dash+1]) {
+			return true
+		}
+		pos = dash + 1
+	}
+	return false
+}
+
 func detectSSNs(input string) []Finding {
+	if len(input) < 11 || strings.IndexByte(input, '-') < 0 || !hasASCIIDigitSIMD3432(input) || !hasSSNDigitDashCandidate3502(input) {
+		return nil
+	}
 	matches := ssnPattern.FindAllStringSubmatchIndex(input, -1)
 	if len(matches) == 0 {
 		return nil
@@ -928,6 +569,9 @@ func detectSSNs(input string) []Finding {
 }
 
 func detectCNResidentIDs(input string) []Finding {
+	if !hasCNResidentIDDigitCandidate3338(input) {
+		return nil
+	}
 	matches := cnResidentIDPattern.FindAllStringIndex(input, -1)
 	if len(matches) == 0 {
 		return nil
@@ -967,6 +611,9 @@ func isValidCNResidentID(id string) bool {
 	if len(id) != 18 {
 		return false
 	}
+	if id[0] < '1' || id[0] > '8' {
+		return false
+	}
 	sum := 0
 	for i := 0; i < 17; i++ {
 		if !isDigit(id[i]) {
@@ -975,8 +622,14 @@ func isValidCNResidentID(id string) bool {
 		sum += int(id[i]-'0') * cnIDWeights[i]
 	}
 	year := int(id[6]-'0')*1000 + int(id[7]-'0')*100 + int(id[8]-'0')*10 + int(id[9]-'0')
+	if year < 1900 || year > 2099 {
+		return false
+	}
 	month := int(id[10]-'0')*10 + int(id[11]-'0')
 	day := int(id[12]-'0')*10 + int(id[13]-'0')
+	if month < 1 || month > 12 || day < 1 || day > 31 {
+		return false
+	}
 	dt := time.Date(year, time.Month(month), day, 0, 0, 0, 0, time.UTC)
 	if dt.Year() != year || int(dt.Month()) != month || dt.Day() != day {
 		return false
@@ -989,6 +642,9 @@ func isValidCNResidentID(id string) bool {
 }
 
 func detectPhones(input string) []Finding {
+	if !hasPhoneDigitRun(input) {
+		return nil
+	}
 	var findings []Finding
 	appendMatches := func(matches [][]int, minDigits, maxDigits int, label string) {
 		for _, m := range matches {
@@ -1176,17 +832,7 @@ func extractAssignedValue(input string, at int) (int, int) {
 }
 
 func isCredentialFieldName(name string) bool {
-	norm := strings.ToLower(strings.NewReplacer("-", "_", ".", "_").Replace(name))
-	switch norm {
-	case "password", "passwd", "secret", "api_key", "apikey", "access_token", "auth_token", "refresh_token", "client_secret", "private_key", "database_url", "db_url", "redis_url":
-		return true
-	}
-	for _, suffix := range []string{"_api_key", "_apikey", "_secret", "_secret_key", "_secret_access_key", "_access_key", "_access_token", "_auth_token", "_refresh_token", "_password", "_private_key"} {
-		if strings.HasSuffix("_"+norm, suffix) {
-			return true
-		}
-	}
-	return false
+	return isCredentialFieldNameFast3502(name)
 }
 
 func isBenignPlaceholderWord(val string) bool {
@@ -1196,100 +842,4 @@ func isBenignPlaceholderWord(val string) bool {
 		return true
 	}
 	return false
-}
-
-func newLoopbackOnlyDialContext(
-	lookup func(ctx context.Context, host string) ([]net.IPAddr, error),
-	dial func(ctx context.Context, network, address string) (net.Conn, error),
-) func(ctx context.Context, network, addr string) (net.Conn, error) {
-	if lookup == nil {
-		lookup = net.DefaultResolver.LookupIPAddr
-	}
-	if dial == nil {
-		dialer := &net.Dialer{
-			Timeout:   5 * time.Second,
-			KeepAlive: 30 * time.Second,
-		}
-		dial = dialer.DialContext
-	}
-	return func(ctx context.Context, network, addr string) (net.Conn, error) {
-		host, port, err := net.SplitHostPort(addr)
-		if err != nil {
-			return nil, fmt.Errorf("%w: invalid address %q", ErrNonLoopbackClassifier, addr)
-		}
-		if ip := net.ParseIP(host); ip != nil {
-			if !ip.IsLoopback() {
-				return nil, fmt.Errorf("%w: resolved IP %s is not loopback", ErrNonLoopbackClassifier, ip.String())
-			}
-			return dial(ctx, network, net.JoinHostPort(ip.String(), port))
-		}
-		addrs, err := lookup(ctx, host)
-		if err != nil {
-			return nil, fmt.Errorf("resolve loopback classifier host %q: %w", host, err)
-		}
-		if len(addrs) == 0 {
-			return nil, fmt.Errorf("%w: host %q resolved to no addresses", ErrNonLoopbackClassifier, host)
-		}
-		for _, ipAddr := range addrs {
-			if ipAddr.IP == nil || !ipAddr.IP.IsLoopback() {
-				return nil, fmt.Errorf("%w: host %q resolved to non-loopback address", ErrNonLoopbackClassifier, host)
-			}
-		}
-		var lastErr error
-		for _, ipAddr := range addrs {
-			conn, dialErr := dial(ctx, network, net.JoinHostPort(ipAddr.IP.String(), port))
-			if dialErr == nil {
-				return conn, nil
-			}
-			lastErr = dialErr
-		}
-		return nil, lastErr
-	}
-}
-
-func isLoopbackHost(host string) bool {
-	h := strings.TrimRight(strings.ToLower(strings.TrimSpace(host)), ".")
-	if h == "localhost" || h == "127.0.0.1" || h == "::1" {
-		return true
-	}
-	ip := net.ParseIP(h)
-	return ip != nil && ip.IsLoopback()
-}
-
-func parseClassifierCategory(raw string) EntityCategory {
-	switch EntityCategory(strings.ToUpper(strings.TrimSpace(raw))) {
-	case CategoryPerson:
-		return CategoryPerson
-	case CategoryCompany:
-		return CategoryCompany
-	case CategoryEmail:
-		return CategoryEmail
-	case CategoryPhone:
-		return CategoryPhone
-	case CategoryInternalIP:
-		return CategoryInternalIP
-	case CategoryContract:
-		return CategoryContract
-	case CategorySourceCode:
-		return CategorySourceCode
-	case CategoryCustomTerm:
-		return CategoryCustomTerm
-	default:
-		return CategorySecret
-	}
-}
-
-func parseRiskLevel(raw string, cat EntityCategory) RiskLevel {
-	switch RiskLevel(strings.ToLower(strings.TrimSpace(raw))) {
-	case RiskLow, RiskMedium, RiskHigh, RiskCritical:
-		return RiskLevel(strings.ToLower(strings.TrimSpace(raw)))
-	default:
-		if cat == CategoryContract || cat == CategorySourceCode || cat == CategoryPrivateKey {
-			return RiskCritical
-		}
-		if cat == CategorySecret {
-			return RiskHigh
-		}
-		return RiskMedium
-	}
 }

@@ -281,6 +281,12 @@ func (c *cuaSession) runActions(ctx context.Context, args json.RawMessage) (json
 		if errors.Is(cause, errUIReviewDenied) {
 			sc["error_reason"] = "review_denied"
 		}
+		if hint := escalationHintFromError(cause); hint != nil {
+			sc["escalation_hint"] = hint
+			if hint.RetryAfterMS > 0 {
+				sc["retry_after_ms"] = hint.RetryAfterMS
+			}
+		}
 		return json.Marshal(map[string]any{
 			"isError": true, "content": append(reports, note),
 			"structuredContent": sc,

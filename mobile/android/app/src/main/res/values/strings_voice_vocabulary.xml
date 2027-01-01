@@ -1,0 +1,98 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="voice_vocab_entry_title">Personal vocabulary &amp; languages</string>
+    <string name="voice_vocab_entry_subtitle">Custom words, Wiki import &amp; meeting languages</string>
+    <string name="voice_vocab_screen_title">Vocabulary &amp; languages</string>
+    <string name="voice_vocab_back_a11y">Back</string>
+    <string name="voice_vocab_refresh_a11y">Refresh settings</string>
+
+    <string name="voice_vocab_section_title">Personal vocabulary</string>
+    <string name="voice_vocab_section_description">Add names, projects, and acronyms so transcripts and meeting summaries spell them your way.</string>
+    <string name="voice_vocab_count">%1$d / %2$d words</string>
+    <string name="voice_vocab_input_placeholder">Type a word, or separate multiple with commas…</string>
+    <string name="voice_vocab_add_action">Add</string>
+    <string name="voice_vocab_import_wiki">Import from Wiki</string>
+    <string name="voice_vocab_clear_all">Clear all</string>
+    <string name="voice_vocab_empty_hint">No custom words yet. Type one above or import from your Personal Wiki.</string>
+    <string name="voice_vocab_show_more">Show all %1$d words</string>
+    <string name="voice_vocab_show_less">Show fewer</string>
+    <string name="voice_vocab_remove_a11y">Remove %1$s</string>
+
+    <string name="voice_vocab_clear_confirm_title">Clear all personal vocabulary?</string>
+    <string name="voice_vocab_clear_confirm_body">This removes all %1$d saved words from your personal space. You can add or import them again anytime.</string>
+    <string name="voice_vocab_clear_confirm_action">Clear all</string>
+    <string name="voice_vocab_clear_changed_notice">Your vocabulary list changed (%1$d words now). Review the updated list before clearing.</string>
+
+    <string name="voice_vocab_err_empty">Enter at least one word before adding.</string>
+    <string name="voice_vocab_err_invalid_chars">Words cannot include invisible formatting or control characters.</string>
+    <string name="voice_vocab_err_too_long">Each word must be %1$d characters or fewer.</string>
+    <string name="voice_vocab_err_duplicate_only">Those words are already in your vocabulary.</string>
+    <string name="voice_vocab_err_limit_reached">Vocabulary is full (%1$d / %2$d). Remove some words before adding more.</string>
+    <string name="voice_vocab_err_exceeds_limit">Too many words to add. You can add up to %1$d more (max %2$d).</string>
+
+    <string name="voice_vocab_saved_added">Added %1$d to personal vocabulary.</string>
+    <string name="voice_vocab_saved_removed">Removed from personal vocabulary.</string>
+    <string name="voice_vocab_saved_cleared">Cleared personal vocabulary.</string>
+    <string name="voice_vocab_save_failed">Could not save personal vocabulary. Try again.</string>
+    <string name="voice_vocab_load_failed">Could not load personal vocabulary and language settings. Try again.</string>
+    <string name="voice_vocab_loading">Loading vocabulary and language settings…</string>
+    <string name="voice_vocab_offline_hint">Connect to your host to edit personal vocabulary and languages.</string>
+    <string name="voice_vocab_retry">Retry</string>
+
+    <string name="voice_vocab_wiki_title">Import terms from your Wiki</string>
+    <string name="voice_vocab_wiki_description">Suggested from your Personal Wiki (read-only). Nothing changes until you confirm.</string>
+    <string name="voice_vocab_wiki_search_placeholder">Search terms or Wiki pages…</string>
+    <string name="voice_vocab_wiki_clear_search">Clear search</string>
+    <string name="voice_vocab_wiki_source_all">All</string>
+    <string name="voice_vocab_wiki_source_contact">Contacts</string>
+    <string name="voice_vocab_wiki_source_client">Clients</string>
+    <string name="voice_vocab_wiki_source_project">Projects</string>
+    <string name="voice_vocab_wiki_source_glossary">Glossary</string>
+    <string name="voice_vocab_wiki_source_topic">Topics</string>
+    <string name="voice_vocab_wiki_source_entity">Notes</string>
+    <string name="voice_vocab_wiki_already_added">Already added</string>
+    <string name="voice_vocab_wiki_select_visible">Select visible</string>
+    <string name="voice_vocab_wiki_clear_selection">Deselect all</string>
+    <string name="voice_vocab_wiki_quota_summary">%1$d selected · %2$d slots left</string>
+    <string name="voice_vocab_wiki_confirm_import">Add selected (%1$d)</string>
+    <string name="voice_vocab_wiki_importing">Importing…</string>
+    <string name="voice_vocab_wiki_loading">Reading suggestions from your Personal Wiki…</string>
+    <string name="voice_vocab_wiki_empty">No suggested words found in your Personal Wiki yet. You can still type words manually.</string>
+    <string name="voice_vocab_wiki_no_matches">No Wiki suggestions match your search.</string>
+    <string name="voice_vocab_wiki_unsupported">Wiki suggestions are not supported on this server version yet. You can still add words manually.</string>
+    <string name="voice_vocab_wiki_unauthorized">Sign in again to load suggestions from your Personal Wiki.</string>
+    <string name="voice_vocab_wiki_load_failed">Could not load Wiki suggestions right now. Try again.</string>
+    <string name="voice_vocab_wiki_quota_full">Vocabulary is full (%1$d / %2$d). Remove existing words to import more.</string>
+
+    <string name="voice_vocab_spoken_title">Spoken languages</string>
+    <string name="voice_vocab_spoken_description">Select up to %1$d languages you speak in meetings (great for mixed-language chats). Leave empty to auto-detect.</string>
+    <string name="voice_vocab_spoken_empty_fallback">Using default language or auto-detect</string>
+    <string name="voice_vocab_spoken_ordered_hint">Selected %1$d / %2$d · Primary language first</string>
+    <string name="voice_vocab_spoken_single_hint">Selected %1$d / %2$d</string>
+    <string name="voice_vocab_spoken_limit_hint">Maximum %1$d languages selected. Deselect one to pick another.</string>
+    <string name="voice_vocab_spoken_clear_all">Reset to default</string>
+    <string name="voice_vocab_spoken_saved">Updated spoken languages.</string>
+    <string name="voice_vocab_spoken_save_failed">Could not save spoken languages. Try again.</string>
+
+    <string name="voice_vocab_summary_title">Summary language</string>
+    <string name="voice_vocab_summary_description">Choose which language meeting summaries are written in, independent of spoken languages.</string>
+    <string name="voice_vocab_summary_auto_dominant">Auto — match dominant spoken language</string>
+    <string name="voice_vocab_summary_saved">Updated summary language.</string>
+    <string name="voice_vocab_summary_save_failed">Could not save summary language. Try again.</string>
+    <string name="voice_vocab_footer_note">Applies across both Local and Cloud voice, and stays private to your account.</string>
+
+    <string name="voice_vocab_lang_zh">Chinese</string>
+    <string name="voice_vocab_lang_zh_cn">Simplified Chinese</string>
+    <string name="voice_vocab_lang_zh_tw">Traditional Chinese</string>
+    <string name="voice_vocab_lang_en">English</string>
+    <string name="voice_vocab_lang_ja">Japanese</string>
+    <string name="voice_vocab_lang_ko">Korean</string>
+    <string name="voice_vocab_lang_yue">Cantonese</string>
+    <string name="voice_vocab_lang_es">Spanish</string>
+    <string name="voice_vocab_lang_fr">French</string>
+    <string name="voice_vocab_lang_de">German</string>
+    <string name="voice_vocab_lang_pt">Portuguese</string>
+    <string name="voice_vocab_lang_ru">Russian</string>
+    <string name="voice_vocab_lang_ar">Arabic</string>
+    <string name="voice_vocab_lang_hi">Hindi</string>
+</resources>

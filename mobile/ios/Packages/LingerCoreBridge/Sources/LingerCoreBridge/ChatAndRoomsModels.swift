@@ -249,7 +249,8 @@ public struct MessageDTO: Codable, Sendable, Equatable, Identifiable {
     public let cardKind: String?
     public let cardContextMessageId: String?
     public var reactions: [MessageReactionDTO]
-    public let replyToMessageId: String?
+    public var replyToMessageId: String?
+    public var targetComputerId: String
     public let routineName: String?
     public var thread: MessageThreadSummaryDTO?
     public let createdAt: String
@@ -272,6 +273,7 @@ public struct MessageDTO: Codable, Sendable, Equatable, Identifiable {
         case cardContextMessageId = "card_context_message_id"
         case reactions
         case replyToMessageId = "reply_to_message_id"
+        case targetComputerId = "target_computer_id"
         case routineName = "routine_name"
         case thread
         case createdAt = "created_at"
@@ -295,6 +297,7 @@ public struct MessageDTO: Codable, Sendable, Equatable, Identifiable {
         cardContextMessageId: String? = nil,
         reactions: [MessageReactionDTO] = [],
         replyToMessageId: String? = nil,
+        targetComputerId: String = "",
         routineName: String? = nil,
         thread: MessageThreadSummaryDTO? = nil,
         createdAt: String = "",
@@ -316,6 +319,7 @@ public struct MessageDTO: Codable, Sendable, Equatable, Identifiable {
         self.cardContextMessageId = cardContextMessageId
         self.reactions = reactions
         self.replyToMessageId = replyToMessageId
+        self.targetComputerId = targetComputerId
         self.routineName = routineName
         self.thread = thread
         self.createdAt = createdAt
@@ -340,6 +344,7 @@ public struct MessageDTO: Codable, Sendable, Equatable, Identifiable {
         self.cardContextMessageId = try? c.decodeIfPresent(String.self, forKey: .cardContextMessageId)
         self.reactions = (try? c.decode([MessageReactionDTO].self, forKey: .reactions)) ?? []
         self.replyToMessageId = try? c.decodeIfPresent(String.self, forKey: .replyToMessageId)
+        self.targetComputerId = (try? c.decode(String.self, forKey: .targetComputerId)) ?? ""
         self.routineName = try? c.decodeIfPresent(String.self, forKey: .routineName)
         self.thread = try? c.decodeIfPresent(MessageThreadSummaryDTO.self, forKey: .thread)
         self.createdAt = (try? c.decode(String.self, forKey: .createdAt)) ?? ""
@@ -632,6 +637,9 @@ public struct RoomDetailScopeDTO: Codable, Sendable, Equatable {
     public var messages: [MessageDTO]
     public var hasMore: Bool
     public var draft: String
+    public var draftReplyToId: String
+    public var draftTargetComputerId: String
+    public var retractedMessageIds: [String]
     public var runStatuses: [RoomRunStatusDTO]
     public var runningTasks: [TenantRunningTaskDTO]
     public var actorAvatars: [String: ResolvedAvatarDTO]
@@ -641,6 +649,9 @@ public struct RoomDetailScopeDTO: Codable, Sendable, Equatable {
         case room, messages
         case hasMore = "has_more"
         case draft
+        case draftReplyToId = "draft_reply_to_id"
+        case draftTargetComputerId = "draft_target_computer_id"
+        case retractedMessageIds = "retracted_message_ids"
         case runStatuses = "run_statuses"
         case runningTasks = "running_tasks"
         case actorAvatars = "actor_avatars"
@@ -652,6 +663,9 @@ public struct RoomDetailScopeDTO: Codable, Sendable, Equatable {
         messages: [MessageDTO] = [],
         hasMore: Bool = false,
         draft: String = "",
+        draftReplyToId: String = "",
+        draftTargetComputerId: String = "",
+        retractedMessageIds: [String] = [],
         runStatuses: [RoomRunStatusDTO] = [],
         runningTasks: [TenantRunningTaskDTO] = [],
         actorAvatars: [String: ResolvedAvatarDTO] = [:]
@@ -661,6 +675,9 @@ public struct RoomDetailScopeDTO: Codable, Sendable, Equatable {
         self.messages = messages
         self.hasMore = hasMore
         self.draft = draft
+        self.draftReplyToId = draftReplyToId
+        self.draftTargetComputerId = draftTargetComputerId
+        self.retractedMessageIds = retractedMessageIds
         self.runStatuses = runStatuses
         self.runningTasks = runningTasks
         self.actorAvatars = actorAvatars
@@ -673,9 +690,223 @@ public struct RoomDetailScopeDTO: Codable, Sendable, Equatable {
         self.messages = (try? c.decode([MessageDTO].self, forKey: .messages)) ?? []
         self.hasMore = (try? c.decode(Bool.self, forKey: .hasMore)) ?? false
         self.draft = (try? c.decode(String.self, forKey: .draft)) ?? ""
+        self.draftReplyToId = (try? c.decode(String.self, forKey: .draftReplyToId)) ?? ""
+        self.draftTargetComputerId = (try? c.decode(String.self, forKey: .draftTargetComputerId)) ?? ""
+        self.retractedMessageIds = (try? c.decode([String].self, forKey: .retractedMessageIds)) ?? []
         self.runStatuses = (try? c.decode([RoomRunStatusDTO].self, forKey: .runStatuses)) ?? []
         self.runningTasks = (try? c.decode([TenantRunningTaskDTO].self, forKey: .runningTasks)) ?? []
         self.actorAvatars = (try? c.decode([String: ResolvedAvatarDTO].self, forKey: .actorAvatars)) ?? [:]
+    }
+}
+
+// MARK: - Paired-Computer Target Disambiguation DTOs (aligned with mobile/corebridge/target_computer_actions.go)
+
+public struct TargetComputerOptionDTO: Codable, Sendable, Equatable, Hashable, Identifiable {
+    public var id: String { computerId }
+    public let computerId: String
+    public let displayName: String
+    public let shortId: String
+    public let disambiguatedLabel: String
+    public let hasDuplicateName: Bool
+    public let status: String
+    public let upgradeRequired: Bool
+    public let available: Bool
+    public let platform: String
+
+    enum CodingKeys: String, CodingKey {
+        case computerId = "computer_id"
+        case displayName = "display_name"
+        case shortId = "short_id"
+        case disambiguatedLabel = "disambiguated_label"
+        case hasDuplicateName = "has_duplicate_name"
+        case status
+        case upgradeRequired = "upgrade_required"
+        case available
+        case platform
+    }
+
+    public init(
+        computerId: String = "",
+        displayName: String = "",
+        shortId: String = "",
+        disambiguatedLabel: String = "",
+        hasDuplicateName: Bool = false,
+        status: String = "offline",
+        upgradeRequired: Bool = false,
+        available: Bool = false,
+        platform: String = ""
+    ) {
+        self.computerId = computerId
+        self.displayName = displayName
+        self.shortId = shortId
+        self.disambiguatedLabel = disambiguatedLabel
+        self.hasDuplicateName = hasDuplicateName
+        self.status = status
+        self.upgradeRequired = upgradeRequired
+        self.available = available
+        self.platform = platform
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.computerId = (try? c.decode(String.self, forKey: .computerId)) ?? ""
+        self.displayName = (try? c.decode(String.self, forKey: .displayName)) ?? ""
+        self.shortId = (try? c.decode(String.self, forKey: .shortId)) ?? ""
+        self.disambiguatedLabel = (try? c.decode(String.self, forKey: .disambiguatedLabel)) ?? ""
+        self.hasDuplicateName = (try? c.decode(Bool.self, forKey: .hasDuplicateName)) ?? false
+        self.status = (try? c.decode(String.self, forKey: .status)) ?? "offline"
+        self.upgradeRequired = (try? c.decode(Bool.self, forKey: .upgradeRequired)) ?? false
+        self.available = (try? c.decode(Bool.self, forKey: .available)) ?? false
+        self.platform = (try? c.decode(String.self, forKey: .platform)) ?? ""
+    }
+}
+
+public struct TargetComputerListDTO: Codable, Sendable, Equatable {
+    public let computers: [TargetComputerOptionDTO]
+    public let loaded: Bool
+    public let demo: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case computers, loaded, demo
+    }
+
+    public init(computers: [TargetComputerOptionDTO] = [], loaded: Bool = false, demo: Bool = false) {
+        self.computers = computers
+        self.loaded = loaded
+        self.demo = demo
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.computers = (try? c.decode([TargetComputerOptionDTO].self, forKey: .computers)) ?? []
+        self.loaded = (try? c.decode(Bool.self, forKey: .loaded)) ?? false
+        self.demo = (try? c.decode(Bool.self, forKey: .demo)) ?? false
+    }
+}
+
+public struct TargetComputerRevalidateOutboxDTO: Codable, Sendable, Equatable {
+    public let roomId: String
+    public let targetComputerId: String
+    public let revalidatedCount: Int
+    public let drainedCount: Int
+    public let computers: [TargetComputerOptionDTO]
+    public let loaded: Bool
+    public let demo: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case roomId = "room_id"
+        case targetComputerId = "target_computer_id"
+        case revalidatedCount = "revalidated_count"
+        case drainedCount = "drained_count"
+        case computers, loaded, demo
+    }
+
+    public init(
+        roomId: String = "",
+        targetComputerId: String = "",
+        revalidatedCount: Int = 0,
+        drainedCount: Int = 0,
+        computers: [TargetComputerOptionDTO] = [],
+        loaded: Bool = false,
+        demo: Bool = false
+    ) {
+        self.roomId = roomId
+        self.targetComputerId = targetComputerId
+        self.revalidatedCount = revalidatedCount
+        self.drainedCount = drainedCount
+        self.computers = computers
+        self.loaded = loaded
+        self.demo = demo
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.roomId = (try? c.decode(String.self, forKey: .roomId)) ?? ""
+        self.targetComputerId = (try? c.decode(String.self, forKey: .targetComputerId)) ?? ""
+        self.revalidatedCount = (try? c.decode(Int.self, forKey: .revalidatedCount)) ?? 0
+        self.drainedCount = (try? c.decode(Int.self, forKey: .drainedCount)) ?? 0
+        self.computers = (try? c.decode([TargetComputerOptionDTO].self, forKey: .computers)) ?? []
+        self.loaded = (try? c.decode(Bool.self, forKey: .loaded)) ?? false
+        self.demo = (try? c.decode(Bool.self, forKey: .demo)) ?? false
+    }
+}
+
+public struct RetractedMessageEventDTO: Codable, Sendable, Equatable {
+    public let workspaceScope: String
+    public let workspaceGeneration: UInt64
+    public let roomId: String
+    public let messageIds: [String]
+    public let draftCleared: Bool
+    public let draftText: String
+    public let draftReplyToId: String
+    public let draftReplyCleared: Bool
+    public let outboxUpdatedCount: Int
+    public let outboxDroppedCount: Int
+    public let pinsRemovedCount: Int
+    public let timelineRemovedCount: Int
+    public let cacheScrubError: String
+
+    enum CodingKeys: String, CodingKey {
+        case workspaceScope = "workspace_scope"
+        case workspaceGeneration = "workspace_generation"
+        case roomId = "room_id"
+        case messageIds = "message_ids"
+        case draftCleared = "draft_cleared"
+        case draftText = "draft_text"
+        case draftReplyToId = "draft_reply_to_id"
+        case draftReplyCleared = "draft_reply_cleared"
+        case outboxUpdatedCount = "outbox_updated_count"
+        case outboxDroppedCount = "outbox_dropped_count"
+        case pinsRemovedCount = "pins_removed_count"
+        case timelineRemovedCount = "timeline_removed_count"
+        case cacheScrubError = "cache_scrub_error"
+    }
+
+    public init(
+        workspaceScope: String = "",
+        workspaceGeneration: UInt64 = 0,
+        roomId: String = "",
+        messageIds: [String] = [],
+        draftCleared: Bool = false,
+        draftText: String = "",
+        draftReplyToId: String = "",
+        draftReplyCleared: Bool = false,
+        outboxUpdatedCount: Int = 0,
+        outboxDroppedCount: Int = 0,
+        pinsRemovedCount: Int = 0,
+        timelineRemovedCount: Int = 0,
+        cacheScrubError: String = ""
+    ) {
+        self.workspaceScope = workspaceScope
+        self.workspaceGeneration = workspaceGeneration
+        self.roomId = roomId
+        self.messageIds = messageIds
+        self.draftCleared = draftCleared
+        self.draftText = draftText
+        self.draftReplyToId = draftReplyToId
+        self.draftReplyCleared = draftReplyCleared
+        self.outboxUpdatedCount = outboxUpdatedCount
+        self.outboxDroppedCount = outboxDroppedCount
+        self.pinsRemovedCount = pinsRemovedCount
+        self.timelineRemovedCount = timelineRemovedCount
+        self.cacheScrubError = cacheScrubError
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.workspaceScope = (try? c.decode(String.self, forKey: .workspaceScope)) ?? ""
+        self.workspaceGeneration = (try? c.decode(UInt64.self, forKey: .workspaceGeneration)) ?? 0
+        self.roomId = (try? c.decode(String.self, forKey: .roomId)) ?? ""
+        self.messageIds = (try? c.decode([String].self, forKey: .messageIds)) ?? []
+        self.draftCleared = (try? c.decode(Bool.self, forKey: .draftCleared)) ?? false
+        self.draftText = (try? c.decode(String.self, forKey: .draftText)) ?? ""
+        self.draftReplyToId = (try? c.decode(String.self, forKey: .draftReplyToId)) ?? ""
+        self.draftReplyCleared = (try? c.decode(Bool.self, forKey: .draftReplyCleared)) ?? false
+        self.outboxUpdatedCount = (try? c.decode(Int.self, forKey: .outboxUpdatedCount)) ?? 0
+        self.outboxDroppedCount = (try? c.decode(Int.self, forKey: .outboxDroppedCount)) ?? 0
+        self.pinsRemovedCount = (try? c.decode(Int.self, forKey: .pinsRemovedCount)) ?? 0
+        self.timelineRemovedCount = (try? c.decode(Int.self, forKey: .timelineRemovedCount)) ?? 0
+        self.cacheScrubError = (try? c.decode(String.self, forKey: .cacheScrubError)) ?? ""
     }
 }
 
@@ -1025,7 +1256,7 @@ public struct RoomInspectDTO: Codable, Sendable, Equatable {
     public let roomId: String
     public let room: RoomListItemDTO?
     public let members: [RoomMemberDTO]
-    public let pins: [MessageDTO]
+    public var pins: [MessageDTO]
     public let documents: [RoomDocumentSummaryDTO]
     public let teamMd: TeamMdDocumentDTO?
     public let shares: [RoomHistoryShareDTO]

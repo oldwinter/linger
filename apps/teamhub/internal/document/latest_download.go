@@ -10,6 +10,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	artifactstore "github.com/simplexai-labs/linger/apps/teamhub/internal/artifact"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 )
 
 var ErrLatestProjectionNotReady = errors.New("latest Document changed during rendering; retry")
@@ -64,6 +65,23 @@ func (s *Service) getLatestDownloadContent(
 		return LatestDownloadContent{}, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+	// Enforce strict Human access (participating root-Room, /btw, active
+	// enterprise membership, and withdrawn-attachment exclusion) uniformly for
+	// both uploaded files and native online Documents before reading metadata
+	// or rendered projections.
+	access, err := store.New(tx).ResolveHumanDocumentAccessV2Strict(ctx, store.ResolveHumanDocumentAccessV2StrictParams{
+		AccountID:  input.AccountID,
+		DocumentID: input.DocumentID,
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return LatestDownloadContent{}, ErrNotFound
+	}
+	if err != nil {
+		return LatestDownloadContent{}, err
+	}
+	if !access.CanRead {
+		return LatestDownloadContent{}, ErrNotFound
+	}
 	value, err := get(ctx, tx, input.AccountID, input.DocumentID)
 	if err != nil {
 		return LatestDownloadContent{}, err

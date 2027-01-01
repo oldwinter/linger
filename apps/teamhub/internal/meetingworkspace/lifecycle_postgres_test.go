@@ -34,10 +34,8 @@ type meetingLifecyclePGSuite struct {
 
 var lifecyclePGSuite meetingLifecyclePGSuite
 
-func TestMain(m *testing.M) {
-	code := m.Run()
-	lifecyclePGSuite.cleanup()
-	os.Exit(code)
+func init() {
+	meetingworkspace.RegisterTestMainCleanupForTest(lifecyclePGSuite.cleanup)
 }
 
 func (s *meetingLifecyclePGSuite) prepare(ctx context.Context, controlURL string) error {
@@ -273,11 +271,11 @@ func seedFinalizedCapture(
 	}
 }
 
-func TestMigration01052DownAndUpRoundtripOnPostgres(t *testing.T) {
+func TestMigration01064DownAndUpRoundtripOnPostgres(t *testing.T) {
 	pool, dbURL := openMeetingLifecycleTestPool(t)
 	ctx := t.Context()
 
-	// Verify 01052 objects exist after Up.
+	// Verify 01064 objects exist after Up.
 	var hasPreBriefs bool
 	if err := pool.QueryRow(ctx, `SELECT to_regclass('public.meeting_pre_briefs') IS NOT NULL`).Scan(&hasPreBriefs); err != nil || !hasPreBriefs {
 		t.Fatalf("meeting_pre_briefs missing after Up: exists=%t err=%v", hasPreBriefs, err)
@@ -290,7 +288,7 @@ func TestMigration01052DownAndUpRoundtripOnPostgres(t *testing.T) {
 		t.Fatalf("voice_settings.audio_retention_policy default=%q err=%v want forever", defaultRetention, err)
 	}
 
-	// Execute goose Down for 01052 then re-apply Up.
+	// Execute goose Down for 01064 then re-apply Up.
 	pgCfg, err := pgx.ParseConfig(dbURL)
 	if err != nil {
 		t.Fatalf("parse db url: %v", err)
@@ -302,13 +300,13 @@ func TestMigration01052DownAndUpRoundtripOnPostgres(t *testing.T) {
 		t.Fatalf("goose.NewProvider: %v", err)
 	}
 	if _, err := provider.Down(ctx); err != nil {
-		t.Fatalf("goose Down(01052): %v", err)
+		t.Fatalf("goose Down(01064): %v", err)
 	}
 	if err := pool.QueryRow(ctx, `SELECT to_regclass('public.meeting_pre_briefs') IS NOT NULL`).Scan(&hasPreBriefs); err != nil || hasPreBriefs {
 		t.Fatalf("meeting_pre_briefs should be dropped after Down: exists=%t err=%v", hasPreBriefs, err)
 	}
 	if _, err := provider.Up(ctx); err != nil {
-		t.Fatalf("goose Up(re-apply 01052): %v", err)
+		t.Fatalf("goose Up(re-apply 01064): %v", err)
 	}
 	if err := pool.QueryRow(ctx, `SELECT to_regclass('public.meeting_capture_segments') IS NOT NULL`).Scan(&hasPreBriefs); err != nil || !hasPreBriefs {
 		t.Fatalf("meeting_capture_segments missing after re-Up: exists=%t err=%v", hasPreBriefs, err)

@@ -673,7 +673,7 @@ export function MarkdownPreviewBody({
         data-testid="md-preview-body"
       >
         <button
-          className="block w-full rounded-md px-1 py-2 text-left text-[15px] text-app-placeholder transition-colors hover:bg-muted/35 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          className="block min-h-11 w-full rounded-md px-2 py-1.5 text-left text-[15px] leading-[1.6] text-app-placeholder transition-colors hover:bg-muted/35 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
           data-testid="md-preview-empty-trigger"
           onClick={startEmptyEdit}
           type="button"

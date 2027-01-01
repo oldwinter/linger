@@ -130,3 +130,183 @@ it("maintains parity with TeamHub mobilegateway/allowlist.go and validates every
     }
   }
 });
+
+it("allows Personal Pulse v2 Today's Brief routes and rejects unallowlisted methods, subpaths, and traversal", () => {
+  const allowedCases: readonly (readonly [string, string])[] = [
+    ["GET", "/v0/tenants/ten_1/personal-pulse/moments"],
+    ["POST", "/v0/tenants/ten_1/personal-pulse/moments/feedback"],
+    ["POST", "/v0/tenants/ten_1/personal-pulse/moments/seen"],
+    ["GET", "/v0/tenants/ten_1/personal-pulse/curation"],
+    ["PUT", "/v0/tenants/ten_1/personal-pulse/curation"],
+    ["POST", "/v0/tenants/ten_1/personal-pulse/ideas"],
+  ];
+  for (const [method, routePath] of allowedCases) {
+    expect(
+      isAllowedV0Route(method, routePath),
+      `expected ${method} ${routePath} to be allowed`,
+    ).toBe(true);
+  }
+
+  const deniedCases: readonly (readonly [string, string])[] = [
+    ["POST", "/v0/tenants/ten_1/personal-pulse/moments"],
+    ["DELETE", "/v0/tenants/ten_1/personal-pulse/moments"],
+    ["GET", "/v0/tenants/ten_1/personal-pulse/moments/feedback"],
+    ["GET", "/v0/tenants/ten_1/personal-pulse/moments/seen"],
+    ["PATCH", "/v0/tenants/ten_1/personal-pulse/curation"],
+    ["DELETE", "/v0/tenants/ten_1/personal-pulse/curation"],
+    ["GET", "/v0/tenants/ten_1/personal-pulse/ideas"],
+    ["DELETE", "/v0/tenants/ten_1/personal-pulse/ideas/idea_1"],
+    ["PATCH", "/v0/tenants/ten_1/personal-pulse/ideas/idea_1"],
+    ["POST", "/v0/tenants/ten_1/personal-pulse/ideas/distill"],
+    ["POST", "/v0/tenants/ten_1/personal-pulse/ideas/idea_1/promote"],
+    ["GET", "/v0/tenants/ten_1/personal-pulse/goals"],
+    ["DELETE", "/v0/tenants/ten_1/personal-pulse/goals/goal_1"],
+    ["POST", "/v0/tenants/ten_1/personal-pulse/goals/goal_1/spawn-work-item"],
+    ["GET", "/v0/tenants/ten_1/personal-pulse/dream-curation-status"],
+    ["GET", "/v0/tenants/ten_1/personal-pulse/moments/extra"],
+    ["PUT", "/v0/tenants/ten_1/personal-pulse/curation/extra"],
+    ["GET", "/v0/tenants/../personal-pulse/moments"],
+    ["GET", "/v0/tenants/%2e%2e/personal-pulse/moments"],
+    ["POST", "/v0/tenants/ten_1%2fadmin/personal-pulse/moments/feedback"],
+    ["PUT", "/v0/tenants/ten_1%5cadmin/personal-pulse/curation"],
+    ["POST", "/v0/tenants/ten_1/personal-pulse/ideas/"],
+    ["GET", "/v0/tenants//personal-pulse/moments"],
+    ["GET", "/v0/personal-pulse/moments"],
+  ];
+  for (const [method, routePath] of deniedCases) {
+    expect(
+      isAllowedV0Route(method, routePath),
+      `expected ${method} ${routePath} to be rejected`,
+    ).toBe(false);
+  }
+});
+
+it("allows Personal Vocabulary & Languages routes and rejects PUT, mutations on wiki-suggestions, and traversal", () => {
+  const allowedCases: readonly (readonly [string, string])[] = [
+    ["GET", "/v0/tenants/ten_1/voice-settings"],
+    ["PATCH", "/v0/tenants/ten_1/voice-settings"],
+    ["GET", "/v0/tenants/ten_1/voice-settings/vocabulary/wiki-suggestions"],
+  ];
+  for (const [method, routePath] of allowedCases) {
+    expect(
+      isAllowedV0Route(method, routePath),
+      `expected ${method} ${routePath} to be allowed`,
+    ).toBe(true);
+  }
+
+  const deniedCases: readonly (readonly [string, string])[] = [
+    ["PUT", "/v0/tenants/ten_1/voice-settings"],
+    ["POST", "/v0/tenants/ten_1/voice-settings"],
+    ["DELETE", "/v0/tenants/ten_1/voice-settings"],
+    ["POST", "/v0/tenants/ten_1/voice-settings/vocabulary/wiki-suggestions"],
+    ["PUT", "/v0/tenants/ten_1/voice-settings/vocabulary/wiki-suggestions"],
+    ["PATCH", "/v0/tenants/ten_1/voice-settings/vocabulary/wiki-suggestions"],
+    ["DELETE", "/v0/tenants/ten_1/voice-settings/vocabulary/wiki-suggestions"],
+    ["GET", "/v0/tenants/ten_1/voice-settings/extra"],
+    [
+      "GET",
+      "/v0/tenants/ten_1/voice-settings/vocabulary/wiki-suggestions/extra",
+    ],
+    ["GET", "/v0/tenants/../voice-settings"],
+    ["PATCH", "/v0/tenants/%2e%2e/voice-settings"],
+    ["PATCH", "/v0/tenants/ten_1%2fadmin/voice-settings"],
+    [
+      "GET",
+      "/v0/tenants/ten_1%5cadmin/voice-settings/vocabulary/wiki-suggestions",
+    ],
+    ["PATCH", "/v0/tenants/ten_1/voice-settings/"],
+    ["GET", "/v0/tenants//voice-settings"],
+    ["GET", "/v0/voice-provider-keys"],
+  ];
+  for (const [method, routePath] of deniedCases) {
+    expect(
+      isAllowedV0Route(method, routePath),
+      `expected ${method} ${routePath} to be rejected`,
+    ).toBe(false);
+  }
+});
+
+function extractLocalComputerSchemaProperties(domainYaml: string): string[] {
+  const normalizedYaml = domainYaml.replace(/\r\n?/gu, "\n");
+  const schemaMatch = normalizedYaml.match(
+    /^ {4}LocalComputer:\n([\s\S]*?)^ {4}LocalComputerPage:/mu,
+  );
+  expect(schemaMatch).not.toBeNull();
+  const propertiesSection = schemaMatch![1]!;
+  return [...propertiesSection.matchAll(/^ {8}([a-z][a-z0-9_]*):/gmu)].map(
+    (m) => m[1]!,
+  );
+}
+
+it("allows strictly read-only GET /v0/tenants/:tenantId/local-computers and proves schema carries zero secret fields", () => {
+  expect(isAllowedV0Route("GET", "/v0/tenants/ten_1/local-computers")).toBe(
+    true,
+  );
+
+  const deniedCases: readonly (readonly [string, string])[] = [
+    ["POST", "/v0/tenants/ten_1/local-computers"],
+    ["PUT", "/v0/tenants/ten_1/local-computers"],
+    ["PATCH", "/v0/tenants/ten_1/local-computers"],
+    ["DELETE", "/v0/tenants/ten_1/local-computers"],
+    ["GET", "/v0/tenants/ten_1/local-computers/comp_1"],
+    ["POST", "/v0/tenants/ten_1/local-computers/comp_1"],
+    ["PUT", "/v0/tenants/ten_1/local-computers/comp_1"],
+    ["PATCH", "/v0/tenants/ten_1/local-computers/comp_1"],
+    ["DELETE", "/v0/tenants/ten_1/local-computers/comp_1"],
+    ["POST", "/v0/tenants/ten_1/local-computer-enrollments"],
+    ["GET", "/v0/tenants/ten_1/local-computers/"],
+    ["GET", "/v0/tenants//local-computers"],
+    ["GET", "/v0/tenants/../local-computers"],
+    ["GET", "/v0/tenants/%2e%2e/local-computers"],
+    ["GET", "/v0/tenants/ten_1%2fadmin/local-computers"],
+    ["GET", "/v0/tenants/ten_1%5cadmin/local-computers"],
+    ["GET", "/v0/local-computers"],
+  ];
+  for (const [method, routePath] of deniedCases) {
+    expect(
+      isAllowedV0Route(method, routePath),
+      `expected ${method} ${routePath} to be rejected`,
+    ).toBe(false);
+  }
+
+  // Audit the OpenAPI LocalComputer response schema directly to prove no secret,
+  // credential, token, authorization_code, or private-key fields are returned.
+  const testDir = path.dirname(fileURLToPath(import.meta.url));
+  const repoRoot = path.resolve(testDir, "../../../../..");
+  const domainYaml = readFileSync(
+    path.join(repoRoot, "contracts/openapi/components/domain.yaml"),
+    "utf8",
+  );
+  const topLevelProps = extractLocalComputerSchemaProperties(domainYaml);
+  const lfDomainYaml = domainYaml.replace(/\r\n?/gu, "\n");
+  const crlfDomainYaml = lfDomainYaml.replace(/\n/gu, "\r\n");
+  expect(extractLocalComputerSchemaProperties(lfDomainYaml)).toEqual(
+    topLevelProps,
+  );
+  expect(extractLocalComputerSchemaProperties(crlfDomainYaml)).toEqual(
+    topLevelProps,
+  );
+  expect(topLevelProps).toEqual([
+    "platform",
+    "computer_id",
+    "display_name",
+    "status",
+    "upgrade_required",
+    "daemon_version",
+    "recommended_version",
+    "last_seen_at",
+    "active_operations",
+    "runtimes",
+    "local_plugins",
+    "allow_unverified_plugins",
+    "workspace_grants",
+  ]);
+  const forbiddenFieldPattern =
+    /(?:token|secret|password|credential|private_key|authorization_code|code_verifier|cookie|api_key)/i;
+  for (const prop of topLevelProps) {
+    expect(
+      forbiddenFieldPattern.test(prop),
+      `LocalComputer schema property ${prop} must not expose credentials or secrets`,
+    ).toBe(false);
+  }
+});

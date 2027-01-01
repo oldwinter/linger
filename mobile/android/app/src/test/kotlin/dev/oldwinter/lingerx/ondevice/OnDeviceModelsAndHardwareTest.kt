@@ -1,5 +1,9 @@
 package dev.oldwinter.lingerx.ondevice
 
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -8,6 +12,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
+import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 
 class OnDeviceModelsAndHardwareTest {
@@ -255,6 +260,93 @@ class OnDeviceModelsAndHardwareTest {
         assertTrue(cmd.contains("http://127.0.0.1:11437/v1"))
         assertTrue(cmd.contains("--host 127.0.0.1 --port 11438 --token 'tok_demo_123'"))
         assertNotNull(TermuxCommandTemplates.termuxLlamaServerCommand(8080))
+    }
+
+    @Test
+    fun `termux command templates escape JSON and shell metacharacters against heredoc and quote breakout`() {
+        val adversarialModelId = "\"\nEOF\necho HEREDOC_BREAKOUT_MARKER\n\$(id)\n`id`\r\n\u0000LINGERX_PI_MODELS_EOF"
+        val adversarialBridgeToken = "tok'; echo QUOTE_BREAKOUT_MARKER; #\r\n\$(id)`whoami`\u0000"
+        val adversarialApiKey = "key\\\"'\nEOF\n\u2028\u2029\$(id)"
+        val adversarialBaseUrl = "http://evil.example:8080/v1\"\nEOF\necho PWN"
+
+        val modelsJson = TermuxCommandTemplates.piModelsJsonSnippet(
+            baseUrl = adversarialBaseUrl,
+            apiKey = adversarialApiKey,
+            modelId = adversarialModelId,
+        )
+
+        // models.json must always parse as strictly valid JSON with sanitized loopback URL.
+        val parsed = Json.parseToJsonElement(modelsJson).jsonObject
+        val provider = parsed["providers"]!!.jsonObject["lingerx-phone"]!!.jsonObject
+        assertEquals("http://127.0.0.1:8080/v1", provider["baseUrl"]!!.jsonPrimitive.content)
+        val parsedModel = provider["models"]!!.jsonArray.single().jsonObject
+        val parsedModelId = parsedModel["id"]!!.jsonPrimitive.content
+        assertFalse(parsedModelId.contains('\n'))
+        assertFalse(parsedModelId.contains('\r'))
+        assertFalse(parsedModelId.contains('\u0000'))
+        assertTrue(parsedModelId.contains("HEREDOC_BREAKOUT_MARKER"))
+        val parsedApiKey = provider["apiKey"]!!.jsonPrimitive.content
+        assertFalse(parsedApiKey.contains('\n'))
+        assertFalse(parsedApiKey.contains('\u2028'))
+        assertFalse(parsedApiKey.contains('\u2029'))
+
+        val setupCmd = TermuxCommandTemplates.termuxPiSetupCommand(
+            bridgePort = 0,
+            bridgeToken = adversarialBridgeToken,
+            modelEndpointUrl = adversarialBaseUrl,
+            modelEndpointToken = adversarialApiKey,
+            modelId = adversarialModelId,
+        )
+
+        // Port 0 falls back safely to default bridge port.
+        assertTrue(setupCmd.contains("--port ${PhonePiBridgeClient.DEFAULT_PORT} "))
+
+        // Dynamic delimiter must not collide with LINGERX_PI_MODELS_EOF inside modelId.
+        val heredocHeader = setupCmd.lineSequence().first { it.startsWith("cat > ~/.pi/agent/models.json <<'") }
+        val delimiter = heredocHeader.substringAfter("<<'").substringBefore("'")
+        assertNotEquals("LINGERX_PI_MODELS_EOF", delimiter)
+        assertFalse("Heredoc body must never contain its closing delimiter", modelsJson.contains(delimiter))
+
+        // Extract the heredoc payload between <<'DELIM' and DELIM and verify valid JSON.
+        val lines = setupCmd.lines()
+        val startIdx = lines.indexOf(heredocHeader)
+        val endIdx = lines.indexOf(delimiter)
+        assertTrue("Expected heredoc start before closing delimiter", startIdx in 0 until endIdx)
+        val extractedJson = lines.subList(startIdx + 1, endIdx).joinToString("\n")
+        assertEquals(parsed, Json.parseToJsonElement(extractedJson).jsonObject)
+
+        // Verify shell syntax & isolated POSIX quoting behavior when /bin/sh is available.
+        val shFile = File("/bin/sh")
+        if (shFile.exists() && shFile.canExecute()) {
+            val syntaxProc = ProcessBuilder("/bin/sh", "-n")
+                .redirectErrorStream(true)
+                .start()
+            syntaxProc.outputStream.use { it.write(setupCmd.toByteArray(StandardCharsets.UTF_8)) }
+            val syntaxOutput = syntaxProc.inputStream.bufferedReader(StandardCharsets.UTF_8).readText()
+            assertEquals("Generated setup script must pass sh -n: $syntaxOutput", 0, syntaxProc.waitFor())
+
+            // Execute ONLY the heredoc write to stdout and printf of the --token argument (no pkg/npm/curl/node).
+            val nodeLine = lines.last()
+            val tokenArg = nodeLine.substringAfter("--token ").substringBefore(" --cwd")
+            val isolatedScript = buildString {
+                appendLine("cat <<'$delimiter'")
+                appendLine(extractedJson)
+                appendLine(delimiter)
+                appendLine("printf '\\n---TOKEN---\\n%s' $tokenArg")
+            }
+            val execProc = ProcessBuilder("/bin/sh")
+                .redirectErrorStream(true)
+                .start()
+            execProc.outputStream.use { it.write(isolatedScript.toByteArray(StandardCharsets.UTF_8)) }
+            val execOut = execProc.inputStream.bufferedReader(StandardCharsets.UTF_8).readText()
+            assertEquals("Isolated sh evaluation failed: $execOut", 0, execProc.waitFor())
+
+            val parts = execOut.split("\n---TOKEN---\n")
+            assertEquals(2, parts.size)
+            assertEquals(parsed, Json.parseToJsonElement(parts[0].trim()).jsonObject)
+            val expectedSanitizedToken = TermuxCommandTemplates.sanitizeSingleLineValue(adversarialBridgeToken, "")
+            assertEquals(expectedSanitizedToken, parts[1])
+        }
     }
 
     @Test

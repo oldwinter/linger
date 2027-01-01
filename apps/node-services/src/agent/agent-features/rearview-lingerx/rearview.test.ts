@@ -1,10 +1,16 @@
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
 import {
+  link,
+  lstat,
   mkdir,
   mkdtemp,
   readdir,
   readFile,
   rm,
   stat,
+  symlink,
+  unlink,
   writeFile,
 } from "node:fs/promises";
 import os from "node:os";
@@ -798,6 +804,143 @@ describe("rearview hard static zero-upload guard", () => {
     }
   });
 });
+
+describe.skipIf(process.platform === "win32")(
+  "rearview POSIX confined file I/O security (#3506 P1-3)",
+  () => {
+    function countOpenFds(): number {
+      const fdDir = process.platform === "linux" ? "/proc/self/fd" : "/dev/fd";
+      return fs.readdirSync(fdDir).length;
+    }
+
+    it("fails fast (<100ms) on mkfifo meta.json, ack.json, and ledger.jsonl without hanging libuv", async () => {
+      const dir = await makeTempDir("lingerx-rearview-fifo-");
+      const ledger = new RearviewLedger({
+        directory: dir,
+        disableStaleTimer: true,
+        flushDelayMs: 0,
+      });
+      try {
+        execFileSync("mkfifo", [ledger.metaPath], { windowsHide: true });
+        execFileSync("mkfifo", [ledger.ackPath], { windowsHide: true });
+        execFileSync("mkfifo", [ledger.ledgerPath], { windowsHide: true });
+
+        const fdsBefore = countOpenFds();
+
+        const metaStart = performance.now();
+        const meta = await ledger.readMeta();
+        expect(performance.now() - metaStart).toBeLessThan(100);
+        expect(meta).toEqual({
+          count: 0,
+          lastMilestone: 0,
+          ackedMilestone: 0,
+        });
+
+        const readStart = performance.now();
+        const records = await ledger.readAllChronological();
+        expect(performance.now() - readStart).toBeLessThan(100);
+        expect(records).toEqual([]);
+
+        ledger.begin("fifo-flush", "turn");
+        ledger.modelResponded("fifo-flush");
+        ledger.end("fifo-flush", MARK_OK);
+
+        const flushStart = performance.now();
+        await expect(ledger.flush()).rejects.toThrow(/regular file/i);
+        expect(performance.now() - flushStart).toBeLessThan(100);
+        expect(countOpenFds() - fdsBefore).toBe(0);
+      } finally {
+        await unlink(ledger.metaPath).catch(() => undefined);
+        await unlink(ledger.ackPath).catch(() => undefined);
+        await unlink(ledger.ledgerPath).catch(() => undefined);
+        await ledger.close().catch(() => undefined);
+      }
+    });
+
+    it("rejects symlink, hardlink, and FIFO ledger.jsonl / meta.json on flush() leaving external victims untouched and recovers cleanly", async () => {
+      const baseDir = await makeTempDir("lingerx-rearview-confined-");
+      const ledgerDir = path.join(baseDir, "ledger");
+      const outsideDir = path.join(baseDir, "outside");
+      await mkdir(ledgerDir, { recursive: true, mode: 0o700 });
+      await mkdir(outsideDir, { recursive: true, mode: 0o700 });
+
+      const victimLedger = path.join(outsideDir, "victim-ledger.log");
+      const victimMeta = path.join(outsideDir, "victim-meta.json");
+      await writeFile(victimLedger, "EXTERNAL_LEDGER_VICTIM\n", {
+        mode: 0o600,
+      });
+      await writeFile(victimMeta, '{"victim":true}\n', { mode: 0o600 });
+
+      const ledger = new RearviewLedger({
+        directory: ledgerDir,
+        disableStaleTimer: true,
+        flushDelayMs: 0,
+      });
+      try {
+        // 1. Symlink ledger.jsonl -> external victim: flush rejects, victim untouched.
+        await symlink(victimLedger, ledger.ledgerPath);
+        ledger.begin("k-sym", "turn");
+        ledger.modelResponded("k-sym");
+        const symRecord = ledger.end("k-sym", MARK_OK);
+        await expect(ledger.flush()).rejects.toThrow(/symlink/i);
+        expect(await readFile(victimLedger, "utf8")).toBe(
+          "EXTERNAL_LEDGER_VICTIM\n",
+        );
+
+        // 2. Hardlink ledger.jsonl <-> external victim (nlink=2): flush rejects, victim untouched.
+        await unlink(ledger.ledgerPath);
+        await link(victimLedger, ledger.ledgerPath);
+        await expect(ledger.flush()).rejects.toThrow(/hard-?link/i);
+        expect(await readFile(victimLedger, "utf8")).toBe(
+          "EXTERNAL_LEDGER_VICTIM\n",
+        );
+        expect((await lstat(victimLedger, { bigint: true })).nlink).toBe(2n);
+
+        // 3. Symlinked ledger directory rejects flush with 0 writes in outsideDir.
+        const linkedLedgerDir = path.join(baseDir, "linked-ledger");
+        await symlink(outsideDir, linkedLedgerDir);
+        const linkedLedger = new RearviewLedger({
+          directory: linkedLedgerDir,
+          disableStaleTimer: true,
+          flushDelayMs: 0,
+        });
+        try {
+          linkedLedger.begin("k-dir", "turn");
+          linkedLedger.modelResponded("k-dir");
+          linkedLedger.end("k-dir", MARK_OK);
+          await expect(linkedLedger.flush()).rejects.toThrow(/symlink/i);
+          expect((await readdir(outsideDir)).sort()).toEqual([
+            "victim-ledger.log",
+            "victim-meta.json",
+          ]);
+        } finally {
+          await linkedLedger.close().catch(() => undefined);
+        }
+
+        // 4. Symlink meta.json -> external victim: flush rejects and leaves victimMeta untouched.
+        await unlink(ledger.ledgerPath);
+        await symlink(victimMeta, ledger.metaPath);
+        await expect(ledger.flush()).rejects.toThrow(/symlink/i);
+        expect(await readFile(victimMeta, "utf8")).toBe('{"victim":true}\n');
+
+        // 5. Remove poisoned meta.json and verify benign flush + read + ack succeed cleanly.
+        await unlink(ledger.metaPath);
+        ledger.begin("k-benign", "turn");
+        ledger.modelResponded("k-benign");
+        const benignRecord = ledger.end("k-benign", MARK_OK);
+        await ledger.flush();
+
+        const persisted = await ledger.readAllChronological();
+        expect(persisted.map((r) => r.i)).toContain(symRecord!.i);
+        expect(persisted.map((r) => r.i)).toContain(benignRecord!.i);
+        expect((await lstat(ledger.ledgerPath)).mode & 0o777).toBe(0o600);
+        expect((await lstat(ledger.metaPath)).mode & 0o777).toBe(0o600);
+      } finally {
+        await ledger.close().catch(() => undefined);
+      }
+    });
+  },
+);
 
 describe("agent config LINGER_REARVIEW_DIR", () => {
   it("uses LINGER_REARVIEW_DIR when set and falls back to <home>/rearview", () => {

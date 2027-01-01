@@ -20,6 +20,8 @@ import (
 	"sync/atomic"
 	"time"
 	"unicode/utf8"
+
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels"
 )
 
 const (
@@ -118,7 +120,10 @@ func (s *Service) handleEmbeddings(w http.ResponseWriter, r *http.Request, bound
 		return
 	}
 
-	prepared, prepErr := s.prepareEmbeddingModel(r.Context(), req.Model)
+	upCtx, upCancel := context.WithCancel(r.Context())
+	defer upCancel()
+
+	prepared, prepErr := s.prepareEmbeddingModel(upCtx, req.Model)
 	if prepErr != nil {
 		var rErr *resolutionError
 		if errors.As(prepErr, &rErr) {
@@ -126,11 +131,26 @@ func (s *Service) handleEmbeddings(w http.ResponseWriter, r *http.Request, bound
 			s.recordRequestMetric(started, "embeddings", rErr.MetricTarget, boundary, rErr.Status, 0, 0, 0, reqBytes, cw.written, "failed")
 			return
 		}
-		if r.Context().Err() != nil {
+		if arbCode, _, isArb := localmodels.IsMemoryArbiterError(prepErr); isArb {
+			writeProtocolError(cw, protoOpenAIChat, http.StatusServiceUnavailable, "overloaded_error", strings.ToLower(arbCode), localmodels.MemoryArbiterSafeMessage(arbCode))
+			s.recordRequestMetric(started, "embeddings", "unknown", boundary, http.StatusServiceUnavailable, 0, 0, 0, reqBytes, cw.written, "failed")
+			return
+		}
+		if isClientCancelled(r.Context(), cw) {
 			s.recordRequestMetric(started, "embeddings", "cancelled", boundary, 499, 0, 0, 0, reqBytes, cw.written, "cancelled")
 			return
 		}
-		writeProtocolError(cw, protoOpenAIChat, http.StatusServiceUnavailable, "api_error", "model_unavailable", prepErr.Error())
+		if isUpstreamTimeoutError(prepErr) {
+			writeProtocolError(cw, protoOpenAIChat, http.StatusGatewayTimeout, "api_error", "upstream_timeout", "Timed out preparing local embedding model.")
+			s.recordRequestMetric(started, "embeddings", "unknown", boundary, http.StatusGatewayTimeout, 0, 0, 0, reqBytes, cw.written, "failed")
+			return
+		}
+		if errors.Is(prepErr, context.Canceled) {
+			writeProtocolError(cw, protoOpenAIChat, http.StatusServiceUnavailable, "overloaded_error", "model_load_cancelled", "Local embedding model preparation was interrupted; retry shortly.")
+			s.recordRequestMetric(started, "embeddings", "unknown", boundary, http.StatusServiceUnavailable, 0, 0, 0, reqBytes, cw.written, "failed")
+			return
+		}
+		writeProtocolError(cw, protoOpenAIChat, http.StatusServiceUnavailable, "api_error", "model_unavailable", "Local embedding model is unavailable.")
 		s.recordRequestMetric(started, "embeddings", "unknown", boundary, http.StatusServiceUnavailable, 0, 0, 0, reqBytes, cw.written, "failed")
 		return
 	}
@@ -147,6 +167,9 @@ func (s *Service) handleEmbeddings(w http.ResponseWriter, r *http.Request, bound
 	if req.Dimensions != nil {
 		upstreamPayload["dimensions"] = *req.Dimensions
 	}
+	if s.tryHandleEmbeddingsMeshOffload(upCtx, r.Context(), cw, prepared, upstreamPayload, len(inputs), encodingFormat, req.Dimensions, started, boundary, reqBytes) {
+		return
+	}
 	upstreamReqBytes, err := json.Marshal(upstreamPayload)
 	if err != nil {
 		writeProtocolError(cw, protoOpenAIChat, http.StatusInternalServerError, "api_error", "encode_failed", "Failed to encode upstream embeddings request.")
@@ -154,18 +177,17 @@ func (s *Service) handleEmbeddings(w http.ResponseWriter, r *http.Request, bound
 		return
 	}
 
-	upCtx, upCancel := context.WithCancel(r.Context())
-	defer upCancel()
 	resp, timedOut, doErr := forwardUpstreamEmbeddingsRequestWithTimeout(
 		upCtx, upCancel, s.httpClient, model, upstreamReqBytes, s.upstreamIdleTimeout,
 	)
 	if doErr != nil {
-		if timedOut {
+		clientCancelled := isClientCancelled(r.Context(), cw)
+		if timedOut || (!clientCancelled && isUpstreamTimeoutError(doErr)) {
 			writeProtocolError(cw, protoOpenAIChat, http.StatusGatewayTimeout, "timeout_error", "upstream_timeout", "Local embedding model timed out waiting for response.")
 			s.recordRequestMetric(started, "embeddings", model.ID, boundary, http.StatusGatewayTimeout, 0, 0, 0, reqBytes, cw.written, "failed")
 			return
 		}
-		if r.Context().Err() != nil {
+		if clientCancelled {
 			s.recordRequestMetric(started, "embeddings", model.ID, boundary, 499, 0, 0, 0, reqBytes, cw.written, "cancelled")
 			return
 		}
@@ -173,20 +195,28 @@ func (s *Service) handleEmbeddings(w http.ResponseWriter, r *http.Request, bound
 		s.recordRequestMetric(started, "embeddings", model.ID, boundary, http.StatusBadGateway, 0, 0, 0, reqBytes, cw.written, "failed")
 		return
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	ttftMs := s.now().Sub(started).Milliseconds()
 	idleReader := newIdleTimeoutReader(resp.Body, s.upstreamIdleTimeout, upCancel)
 	defer idleReader.Stop()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		if resp.StatusCode == http.StatusServiceUnavailable && s.canAttemptMeshOffload(upCtx) {
+			idleReader.Stop()
+			_ = resp.Body.Close()
+			if s.tryFailoverEmbeddingsLocal503(upCtx, r.Context(), cw, prepared, upstreamPayload, len(inputs), encodingFormat, req.Dimensions, started, boundary, reqBytes) {
+				return
+			}
+		}
 		msg, readErr := readUpstreamErrorMessage(resp.StatusCode, idleReader)
-		if readErr != nil && idleReader.TimedOut() {
+		clientCancelled := isClientCancelled(r.Context(), cw)
+		if readErr != nil && (idleReader.TimedOut() || (!clientCancelled && isUpstreamTimeoutError(readErr))) {
 			writeProtocolError(cw, protoOpenAIChat, http.StatusGatewayTimeout, "timeout_error", "upstream_timeout", "Local embedding model timed out while reading error response.")
 			s.recordRequestMetric(started, "embeddings", model.ID, boundary, http.StatusGatewayTimeout, ttftMs, 0, 0, reqBytes, cw.written, "failed")
 			return
 		}
-		if r.Context().Err() != nil {
+		if clientCancelled {
 			s.recordRequestMetric(started, "embeddings", model.ID, boundary, 499, ttftMs, 0, 0, reqBytes, cw.written, "cancelled")
 			return
 		}
@@ -202,12 +232,13 @@ func (s *Service) handleEmbeddings(w http.ResponseWriter, r *http.Request, bound
 	rawResp, readErr := readBoundedUpstreamBody(idleReader, maxEmbeddingsResponseBytes)
 	idleReader.Stop()
 	if readErr != nil {
-		if idleReader.TimedOut() {
+		clientCancelled := isClientCancelled(r.Context(), cw)
+		if idleReader.TimedOut() || (!clientCancelled && isUpstreamTimeoutError(readErr)) {
 			writeProtocolError(cw, protoOpenAIChat, http.StatusGatewayTimeout, "timeout_error", "upstream_timeout", "Local embedding model timed out while reading response.")
 			s.recordRequestMetric(started, "embeddings", model.ID, boundary, http.StatusGatewayTimeout, ttftMs, 0, 0, reqBytes, cw.written, "failed")
 			return
 		}
-		if r.Context().Err() != nil {
+		if clientCancelled {
 			s.recordRequestMetric(started, "embeddings", model.ID, boundary, 499, ttftMs, 0, 0, reqBytes, cw.written, "cancelled")
 			return
 		}
@@ -528,13 +559,25 @@ func (s *Service) writeTTSError(
 		s.recordRequestMetric(started, "audio_speech", modelID, boundary, 499, ttftMs, 0, 0, reqBytes, cw.written, "cancelled")
 		return
 	}
-	var gErr *GatewayError
-	if errors.As(err, &gErr) && gErr.Status >= 400 && gErr.Status < 600 {
-		writeProtocolError(cw, protoOpenAIChat, gErr.Status, gatewayErrorType(gErr.Status), gErr.Code, gErr.Message)
-		s.recordRequestMetric(started, "audio_speech", modelID, boundary, gErr.Status, ttftMs, 0, 0, reqBytes, cw.written, "failed")
+	if arbCode, _, isArb := localmodels.IsMemoryArbiterError(err); isArb {
+		writeProtocolError(cw, protoOpenAIChat, http.StatusServiceUnavailable, "overloaded_error", strings.ToLower(arbCode), localmodels.MemoryArbiterSafeMessage(arbCode))
+		s.recordRequestMetric(started, "audio_speech", modelID, boundary, http.StatusServiceUnavailable, ttftMs, 0, 0, reqBytes, cw.written, "failed")
 		return
 	}
-	writeProtocolError(cw, protoOpenAIChat, http.StatusBadGateway, "api_error", "tts_failed", err.Error())
+	var gErr *GatewayError
+	if errors.As(err, &gErr) {
+		if localmodels.IsMemoryArbiterRefusalCode(gErr.Code) {
+			writeProtocolError(cw, protoOpenAIChat, http.StatusServiceUnavailable, "overloaded_error", strings.ToLower(strings.TrimSpace(gErr.Code)), localmodels.MemoryArbiterSafeMessage(gErr.Code))
+			s.recordRequestMetric(started, "audio_speech", modelID, boundary, http.StatusServiceUnavailable, ttftMs, 0, 0, reqBytes, cw.written, "failed")
+			return
+		}
+		if gErr.Status >= 400 && gErr.Status < 600 {
+			writeProtocolError(cw, protoOpenAIChat, gErr.Status, gatewayErrorType(gErr.Status), gErr.Code, gErr.Message)
+			s.recordRequestMetric(started, "audio_speech", modelID, boundary, gErr.Status, ttftMs, 0, 0, reqBytes, cw.written, "failed")
+			return
+		}
+	}
+	writeProtocolError(cw, protoOpenAIChat, http.StatusBadGateway, "api_error", "tts_failed", "Local text-to-speech synthesis failed.")
 	s.recordRequestMetric(started, "audio_speech", modelID, boundary, http.StatusBadGateway, ttftMs, 0, 0, reqBytes, cw.written, "failed")
 }
 
@@ -653,11 +696,16 @@ func (s *Service) handleAudioTranscriptions(w http.ResponseWriter, r *http.Reque
 			s.recordRequestMetric(started, "audio_transcription", rErr.MetricTarget, boundary, rErr.Status, 0, 0, 0, reqBytes, cw.written, "failed")
 			return
 		}
+		if arbCode, _, isArb := localmodels.IsMemoryArbiterError(prepErr); isArb {
+			writeProtocolError(cw, protoOpenAIChat, http.StatusServiceUnavailable, "overloaded_error", strings.ToLower(arbCode), localmodels.MemoryArbiterSafeMessage(arbCode))
+			s.recordRequestMetric(started, "audio_transcription", "unknown", boundary, http.StatusServiceUnavailable, 0, 0, 0, reqBytes, cw.written, "failed")
+			return
+		}
 		if r.Context().Err() != nil {
 			s.recordRequestMetric(started, "audio_transcription", "cancelled", boundary, 499, 0, 0, 0, reqBytes, cw.written, "cancelled")
 			return
 		}
-		writeProtocolError(cw, protoOpenAIChat, http.StatusServiceUnavailable, "api_error", "speech_unavailable", prepErr.Error())
+		writeProtocolError(cw, protoOpenAIChat, http.StatusServiceUnavailable, "api_error", "speech_unavailable", "Local speech transcription engine is temporarily unavailable.")
 		s.recordRequestMetric(started, "audio_transcription", "unknown", boundary, http.StatusServiceUnavailable, 0, 0, 0, reqBytes, cw.written, "failed")
 		return
 	}
@@ -681,11 +729,23 @@ func (s *Service) handleAudioTranscriptions(w http.ResponseWriter, r *http.Reque
 			s.recordRequestMetric(started, "audio_transcription", model.ID, boundary, 499, ttftMs, 0, 0, reqBytes, cw.written, "cancelled")
 			return
 		}
-		var gErr *GatewayError
-		if errors.As(transErr, &gErr) && gErr.Status >= 400 && gErr.Status < 600 {
-			writeProtocolError(cw, protoOpenAIChat, gErr.Status, gatewayErrorType(gErr.Status), gErr.Code, gErr.Message)
-			s.recordRequestMetric(started, "audio_transcription", model.ID, boundary, gErr.Status, ttftMs, 0, 0, reqBytes, cw.written, "failed")
+		if arbCode, _, isArb := localmodels.IsMemoryArbiterError(transErr); isArb {
+			writeProtocolError(cw, protoOpenAIChat, http.StatusServiceUnavailable, "overloaded_error", strings.ToLower(arbCode), localmodels.MemoryArbiterSafeMessage(arbCode))
+			s.recordRequestMetric(started, "audio_transcription", model.ID, boundary, http.StatusServiceUnavailable, ttftMs, 0, 0, reqBytes, cw.written, "failed")
 			return
+		}
+		var gErr *GatewayError
+		if errors.As(transErr, &gErr) {
+			if localmodels.IsMemoryArbiterRefusalCode(gErr.Code) {
+				writeProtocolError(cw, protoOpenAIChat, http.StatusServiceUnavailable, "overloaded_error", strings.ToLower(strings.TrimSpace(gErr.Code)), localmodels.MemoryArbiterSafeMessage(gErr.Code))
+				s.recordRequestMetric(started, "audio_transcription", model.ID, boundary, http.StatusServiceUnavailable, ttftMs, 0, 0, reqBytes, cw.written, "failed")
+				return
+			}
+			if gErr.Status >= 400 && gErr.Status < 600 {
+				writeProtocolError(cw, protoOpenAIChat, gErr.Status, gatewayErrorType(gErr.Status), gErr.Code, gErr.Message)
+				s.recordRequestMetric(started, "audio_transcription", model.ID, boundary, gErr.Status, ttftMs, 0, 0, reqBytes, cw.written, "failed")
+				return
+			}
 		}
 		slog.Warn("unified_gateway.audio_transcription_failed", "model", model.ID, "error", transErr)
 		writeProtocolError(cw, protoOpenAIChat, http.StatusBadGateway, "api_error", "transcription_failed", "Local speech transcription failed.")
@@ -738,7 +798,9 @@ func (s *Service) handleAudioTranscriptions(w http.ResponseWriter, r *http.Reque
 // and both buffered WAV/PCM and low-latency streaming PCM support.
 func (s *Service) handleAudioSpeech(w http.ResponseWriter, r *http.Request, boundary string) {
 	started := s.now()
-	cw := newCountingResponseWriter(w, s.clientWriteTimeout, nil)
+	ttsCtx, ttsCancel := context.WithCancel(r.Context())
+	defer ttsCancel()
+	cw := newCountingResponseWriter(w, s.clientWriteTimeout, ttsCancel)
 
 	rawBody, err := readBoundedJSONObjectBodyWithDeadline(cw, r, maxAudioSpeechRequestBytes, s.clientReadTimeout)
 	if err != nil {
@@ -815,7 +877,7 @@ func (s *Service) handleAudioSpeech(w http.ResponseWriter, r *http.Request, boun
 		return
 	}
 
-	prepared, prepErr := s.prepareAuxiliaryModel(r.Context(), req.Model, CapabilityAudioSpeech)
+	prepared, prepErr := s.prepareAuxiliaryModel(ttsCtx, req.Model, CapabilityAudioSpeech)
 	if prepErr != nil {
 		var rErr *resolutionError
 		if errors.As(prepErr, &rErr) {
@@ -823,11 +885,16 @@ func (s *Service) handleAudioSpeech(w http.ResponseWriter, r *http.Request, boun
 			s.recordRequestMetric(started, "audio_speech", rErr.MetricTarget, boundary, rErr.Status, 0, 0, 0, reqBytes, cw.written, "failed")
 			return
 		}
+		if arbCode, _, isArb := localmodels.IsMemoryArbiterError(prepErr); isArb {
+			writeProtocolError(cw, protoOpenAIChat, http.StatusServiceUnavailable, "overloaded_error", strings.ToLower(arbCode), localmodels.MemoryArbiterSafeMessage(arbCode))
+			s.recordRequestMetric(started, "audio_speech", "unknown", boundary, http.StatusServiceUnavailable, 0, 0, 0, reqBytes, cw.written, "failed")
+			return
+		}
 		if r.Context().Err() != nil {
 			s.recordRequestMetric(started, "audio_speech", "cancelled", boundary, 499, 0, 0, 0, reqBytes, cw.written, "cancelled")
 			return
 		}
-		writeProtocolError(cw, protoOpenAIChat, http.StatusServiceUnavailable, "api_error", "tts_unavailable", prepErr.Error())
+		writeProtocolError(cw, protoOpenAIChat, http.StatusServiceUnavailable, "api_error", "tts_unavailable", "Local text-to-speech engine is temporarily unavailable.")
 		s.recordRequestMetric(started, "audio_speech", "unknown", boundary, http.StatusServiceUnavailable, 0, 0, 0, reqBytes, cw.written, "failed")
 		return
 	}
@@ -846,7 +913,10 @@ func (s *Service) handleAudioSpeech(w http.ResponseWriter, r *http.Request, boun
 	if req.Stream && format == "pcm" {
 		headersSent := false
 		var ttftMs int64
-		_, streamErr := s.tts.SynthesizeStream(r.Context(), synthInput, func(meta TTSStreamChunkMeta, pcm []byte) error {
+		_, streamErr := s.tts.SynthesizeStream(ttsCtx, synthInput, func(meta TTSStreamChunkMeta, pcm []byte) error {
+			if err := ttsCtx.Err(); err != nil {
+				return err
+			}
 			if len(pcm) == 0 {
 				return nil
 			}
@@ -872,7 +942,7 @@ func (s *Service) handleAudioSpeech(w http.ResponseWriter, r *http.Request, boun
 			}
 			status := http.StatusBadGateway
 			state := "failed"
-			if r.Context().Err() != nil {
+			if r.Context().Err() != nil || cw.writeErr != nil {
 				status = 499
 				state = "cancelled"
 			}
@@ -892,7 +962,10 @@ func (s *Service) handleAudioSpeech(w http.ResponseWriter, r *http.Request, boun
 	if format == "pcm" {
 		var buf bytes.Buffer
 		var sampleRate uint64
-		_, streamErr := s.tts.SynthesizeStream(r.Context(), synthInput, func(meta TTSStreamChunkMeta, pcm []byte) error {
+		_, streamErr := s.tts.SynthesizeStream(ttsCtx, synthInput, func(meta TTSStreamChunkMeta, pcm []byte) error {
+			if err := ttsCtx.Err(); err != nil {
+				return err
+			}
 			if meta.SampleRate > 0 && sampleRate == 0 {
 				sampleRate = meta.SampleRate
 			}
@@ -935,7 +1008,7 @@ func (s *Service) handleAudioSpeech(w http.ResponseWriter, r *http.Request, boun
 	}
 
 	// WAV synthesis (full or chunked stream).
-	out, synthErr := s.tts.Synthesize(r.Context(), synthInput)
+	out, synthErr := s.tts.Synthesize(ttsCtx, synthInput)
 	ttftMs := s.now().Sub(started).Milliseconds()
 	if synthErr != nil {
 		s.writeTTSError(cw, r, started, model.ID, boundary, ttftMs, reqBytes, synthErr)
@@ -960,6 +1033,10 @@ func (s *Service) handleAudioSpeech(w http.ResponseWriter, r *http.Request, boun
 	var writeErr error
 	if req.Stream {
 		for offset := 0; offset < len(out.Audio); offset += audioSpeechStreamChunkSize {
+			if err := ttsCtx.Err(); err != nil {
+				writeErr = err
+				break
+			}
 			end := min(offset+audioSpeechStreamChunkSize, len(out.Audio))
 			if _, writeErr = cw.Write(out.Audio[offset:end]); writeErr != nil {
 				break

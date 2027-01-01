@@ -4,7 +4,9 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import placementLabels from "../i18n/locales/quick-panel-display.json" with { type: "json" };
 import zhCN from "../i18n/locales/zh-CN.json" with { type: "json" };
+import type { QuickPanelDisplayState } from "../shared/quick-note.js";
 import {
   localizePage,
   resolvePageMessages,
@@ -22,6 +24,7 @@ const rawPage = shellFile("quick-note.html");
 const messagesRuntime = shellFile("messages.html");
 
 interface MountOptions {
+  getPlacement?: () => Promise<QuickPanelDisplayState>;
   language?: "en" | "zh-CN";
   platform?: string;
   submitResult?: { ok: true } | { ok: false; message: string };
@@ -35,12 +38,22 @@ function mountQuickNote(options: MountOptions = {}) {
   const cancel = vi.fn();
   const cancelAutoClose = vi.fn();
   const setAutoClosePaused = vi.fn();
+  const setPlacement = vi.fn();
+  const resize = vi.fn();
+  let pushPlacement!: (state: QuickPanelDisplayState) => void;
   let langListener: ((payload: ResolvedPageMessages) => void) | undefined;
 
   Object.defineProperty(window, "lingerQuickNote", {
     configurable: true,
     value: {
       platform: options.platform ?? "darwin",
+      placementLabels,
+      getPlacement: options.getPlacement,
+      onPlacementChanged: (cb: typeof pushPlacement) => {
+        pushPlacement = cb;
+      },
+      setPlacement,
+      resize,
       submit,
       cancel,
       cancelAutoClose,
@@ -87,6 +100,14 @@ function mountQuickNote(options: MountOptions = {}) {
     cancel,
     cancelAutoClose,
     setAutoClosePaused,
+    pushPlacement,
+    setPlacement,
+    resize,
+    pushUnknownLanguage: () =>
+      langListener?.({
+        ...resolvePageMessages(quickNoteMessages, "en"),
+        language: "unknown" as ResolvedPageMessages["language"],
+      }),
     pushLanguage: (nextLang: "en" | "zh-CN") => {
       langListener?.(resolvePageMessages(quickNoteMessages, nextLang));
     },
@@ -155,6 +176,286 @@ afterEach(() => {
 });
 
 describe("quick-note.html draft safety, UX controls, and live language update", () => {
+  const placement = {
+    choice: "cursor",
+    displays: [
+      { id: 42, label: "Studio", width: 1440, height: 900, primary: true },
+    ],
+  } as const;
+
+  it("reveals display choices from the boot pull alone and collapses before each move", async () => {
+    let frame!: FrameRequestCallback;
+    vi.spyOn(window, "requestAnimationFrame").mockImplementation((cb) => {
+      frame = cb;
+      return 1;
+    });
+    const getPlacement = vi.fn(async () => placement);
+    const f = mountQuickNote({ getPlacement });
+    await vi.waitFor(() =>
+      expect(document.getElementById("display-trigger")!.hidden).toBe(false),
+    );
+    expect(getPlacement).toHaveBeenCalledOnce();
+    const trigger = document.getElementById("display-trigger")!;
+    const menu = document.getElementById("display-menu")!;
+    Object.defineProperty(menu, "scrollHeight", { value: 300 });
+    for (const [index, choice] of ["cursor", "focused", 42].entries()) {
+      trigger.click();
+      frame(0);
+      expect(menu.hidden).toBe(false);
+      expect(f.resize).toHaveBeenLastCalledWith(404);
+      const items = menu.querySelectorAll<HTMLButtonElement>(
+        '[role="menuitemradio"]',
+      );
+      expect(items).toHaveLength(3);
+      expect(items[0]!.textContent).toContain(placementLabels.en.cursor);
+      expect(items[1]!.textContent).toContain(placementLabels.en.focused);
+      expect(items[2]!.textContent).toContain("Studio");
+      expect(items[2]!.textContent).toContain("1440 × 900");
+      items[index]!.click();
+      expect(menu.hidden).toBe(true);
+      expect(f.resize).toHaveBeenLastCalledWith(236);
+      expect(f.setPlacement).toHaveBeenLastCalledWith(choice);
+      expect(f.resize.mock.invocationCallOrder.at(-1)!).toBeLessThan(
+        f.setPlacement.mock.invocationCallOrder.at(-1)!,
+      );
+    }
+  });
+
+  it("hydrates from push alone and shows a disconnected pin even in an unknown locale", () => {
+    const f = mountQuickNote({ language: "zh-CN" });
+    const trigger = document.getElementById("display-trigger")!;
+    expect(trigger.hidden).toBe(true);
+    f.pushPlacement(placement);
+    expect(trigger.hidden).toBe(false);
+    expect(trigger.title).toContain(placementLabels["zh-CN"].cursor);
+    f.pushUnknownLanguage();
+    f.pushPlacement({
+      ...placement,
+      choice: 73,
+      unavailable: { label: "Travel", index: 2 },
+    });
+    trigger.click();
+    expect(trigger.dataset.fallback).toBe("true");
+    const status = document.querySelector('#display-menu [role="status"]')!;
+    expect(status.textContent).toContain("Travel");
+    expect(status.textContent).toContain(placementLabels.en.fallback);
+    f.pushPlacement(placement);
+    expect(document.querySelector('#display-menu [role="status"]')).toBeNull();
+  });
+
+  it("keeps the latest push when the initial reply arrives late", async () => {
+    const f = mountQuickNote({ getPlacement: async () => placement });
+    f.pushPlacement({ ...placement, choice: "focused" });
+    await Promise.resolve();
+    expect(document.getElementById("display-trigger")!.title).toContain(
+      placementLabels.en.focused,
+    );
+  });
+
+  it("reserves 104px in #display-menu max-height so the footer actions stay clear", () => {
+    const normalized = rawPage.replace(/\r\n/gu, "\n");
+    const displayMenuRule = /#display-menu\s*\{[\s\S]*?\}/u.exec(
+      normalized,
+    )?.[0];
+    expect(displayMenuRule).toBeDefined();
+    expect(displayMenuRule).toContain("top: 46px;");
+    expect(displayMenuRule).toContain("max-height: calc(100% - 104px);");
+  });
+
+  it("handles null or malformed displays without throwing and recovers on valid placement pushes", () => {
+    const f = mountQuickNote();
+    const trigger = document.getElementById("display-trigger")!;
+    const menu = document.getElementById("display-menu")!;
+
+    expect(() =>
+      f.pushPlacement(null as unknown as QuickPanelDisplayState),
+    ).not.toThrow();
+    expect(trigger.hidden).toBe(true);
+
+    expect(() =>
+      f.pushPlacement({
+        choice: "cursor",
+        displays: null,
+      } as unknown as QuickPanelDisplayState),
+    ).not.toThrow();
+    expect(trigger.hidden).toBe(false);
+    expect(menu.querySelectorAll('[role="menuitemradio"]')).toHaveLength(2);
+
+    expect(() =>
+      f.pushPlacement({
+        choice: "focused",
+        displays: "invalid",
+      } as unknown as QuickPanelDisplayState),
+    ).not.toThrow();
+    expect(menu.querySelectorAll('[role="menuitemradio"]')).toHaveLength(2);
+
+    expect(() =>
+      f.pushPlacement({
+        choice: 42,
+        displays: [
+          null,
+          { id: 42, label: "Studio", width: 1440, height: 900, primary: true },
+        ],
+      } as unknown as QuickPanelDisplayState),
+    ).not.toThrow();
+    const items = menu.querySelectorAll<HTMLButtonElement>(
+      '[role="menuitemradio"]',
+    );
+    expect(items).toHaveLength(3);
+    expect(items[2]!.textContent).toContain("Studio");
+    expect(items[2]!.textContent).toContain("1440 × 900");
+    expect(trigger.title).toContain(`${placementLabels.en.display} 1`);
+  });
+
+  it("sanitizes hostile, duplicate, and invalid display entries before storing and across locale switches", () => {
+    const f = mountQuickNote({ language: "en" });
+    const trigger = document.getElementById("display-trigger")!;
+    const menu = document.getElementById("display-menu")!;
+    const hostileLabel = { toString: null };
+
+    expect(() =>
+      f.pushPlacement({
+        choice: "cursor",
+        displays: [
+          {},
+          [],
+          { id: "cursor", label: "Bogus" },
+          { id: -1, label: "Neg" },
+          { id: 5, label: hostileLabel },
+          { id: 42, label: "Studio", index: 1, primary: true },
+          { id: 42, label: "Dup", index: 2 },
+        ],
+        unavailable: { id: 99, label: hostileLabel },
+      } as unknown as QuickPanelDisplayState),
+    ).not.toThrow();
+
+    expect(() => f.pushLanguage("zh-CN")).not.toThrow();
+    expect(() => f.pushUnknownLanguage()).not.toThrow();
+    expect(() => f.pushLanguage("en")).not.toThrow();
+
+    trigger.click();
+    const items = [
+      ...menu.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]'),
+    ];
+    expect(items).toHaveLength(4);
+    expect(
+      items.filter((item) => item.getAttribute("aria-checked") === "true"),
+    ).toHaveLength(1);
+    expect(menu.textContent).not.toContain("Bogus");
+    expect(menu.textContent).not.toContain("Neg");
+    expect(menu.textContent).not.toContain("Dup");
+    expect(items[2]!.textContent).toBe(`${placementLabels.en.display} 1`);
+    expect(items[3]!.textContent).toContain("Studio");
+    expect(items[3]!.textContent).toContain(placementLabels.en.primary);
+
+    items[3]!.click();
+    expect(f.setPlacement).toHaveBeenLastCalledWith(42);
+
+    // Subsequent valid placement push recovers cleanly.
+    f.pushPlacement({
+      choice: 42,
+      displays: [
+        { id: 42, label: "Studio", width: 1440, height: 900, primary: true },
+      ],
+    });
+    expect(trigger.dataset.fallback).toBe("false");
+    expect(document.querySelector('#display-menu [role="status"]')).toBeNull();
+    const recovered = menu.querySelectorAll<HTMLButtonElement>(
+      '[role="menuitemradio"]',
+    );
+    expect(recovered).toHaveLength(3);
+    expect(recovered[2]!.textContent).toContain("1440 × 900");
+  });
+
+  it("requires strict boolean primary and drops stale unavailable unless a fixed choice is genuinely missing", () => {
+    const f = mountQuickNote({ language: "en" });
+    const trigger = document.getElementById("display-trigger")!;
+    const menu = document.getElementById("display-menu")!;
+
+    expect(() =>
+      f.pushPlacement({
+        choice: "cursor",
+        displays: [
+          { id: 2, label: "Left", primary: "false" },
+          { id: 3, label: "Right", primary: true },
+        ],
+        unavailable: { label: { toString: null }, index: 0 },
+      } as unknown as QuickPanelDisplayState),
+    ).not.toThrow();
+
+    trigger.click();
+    const items = [
+      ...menu.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]'),
+    ];
+    expect(items).toHaveLength(4);
+    const primaryItems = items.filter((item) =>
+      item.textContent?.includes(placementLabels.en.primary),
+    );
+    expect(primaryItems).toHaveLength(1);
+    expect(primaryItems[0]).toBe(items[3]);
+    expect(items[2]!.textContent).not.toContain(placementLabels.en.primary);
+    expect(trigger.dataset.fallback).toBe("false");
+    expect(document.querySelector('#display-menu [role="status"]')).toBeNull();
+    expect(trigger.title).toBe(
+      `${placementLabels.en.title} · ${placementLabels.en.cursor}`,
+    );
+    const checked = items.filter(
+      (item) => item.getAttribute("aria-checked") === "true",
+    );
+    expect(checked).toHaveLength(1);
+    expect(checked[0]!.textContent).toBe(placementLabels.en.cursor);
+    expect(trigger.title).toContain(checked[0]!.textContent);
+
+    // Present fixed display also drops stale unavailable metadata.
+    f.pushPlacement({
+      choice: 3,
+      displays: [
+        { id: 2, label: "Left", width: 1440, height: 900, primary: false },
+        { id: 3, label: "Right", width: 2560, height: 1440, primary: true },
+      ],
+      unavailable: { label: "Stale", index: 1 },
+    });
+    expect(trigger.dataset.fallback).toBe("false");
+    expect(document.querySelector('#display-menu [role="status"]')).toBeNull();
+
+    // Genuinely missing fixed choice with omitted label and index renders disconnected fallback cleanly.
+    f.pushPlacement({
+      choice: 99,
+      displays: [
+        { id: 2, label: "Left", width: 1440, height: 900, primary: false },
+        { id: 3, label: "Right", width: 2560, height: 1440, primary: true },
+      ],
+      unavailable: {},
+    });
+    expect(trigger.dataset.fallback).toBe("true");
+    const status = document.querySelector('#display-menu [role="status"]')!;
+    expect(status).not.toBeNull();
+    expect(status.textContent).toBe(
+      `${placementLabels.en.fixed} · ${placementLabels.en.offline} · ${placementLabels.en.fallback}`,
+    );
+    expect(trigger.title).toBe(
+      `${placementLabels.en.title} · ${placementLabels.en.fixed} · ${placementLabels.en.offline}`,
+    );
+
+    // Genuinely missing fixed choice with hostile unavailable fields sanitizes safely without throwing.
+    expect(() =>
+      f.pushPlacement({
+        choice: 99,
+        displays: [
+          { id: 2, label: "Left", width: 1440, height: 900, primary: false },
+          { id: 3, label: "Right", width: 2560, height: 1440, primary: true },
+        ],
+        unavailable: { label: { toString: null }, index: 0 },
+      } as unknown as QuickPanelDisplayState),
+    ).not.toThrow();
+    expect(trigger.dataset.fallback).toBe("true");
+    expect(
+      document.querySelector('#display-menu [role="status"]')!.textContent,
+    ).toBe(
+      `${placementLabels.en.fixed} · ${placementLabels.en.offline} · ${placementLabels.en.fallback}`,
+    );
+  });
+
   it("shows OS-aware shortcut hints, persists drafts across Esc/Cancel, and allows clearing restored drafts", () => {
     const first = mountQuickNote({ platform: "darwin" });
     expect(document.getElementById("shortcut-hint")?.textContent).toBe(

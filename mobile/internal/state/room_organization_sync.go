@@ -465,12 +465,14 @@ func (s *AppStore) closeContext() context.Context {
 func (s *AppStore) Close() {
 	s.mu.Lock()
 	cancel := s.closeCancel
+	s.pausedTargetOutbox = nil
 	s.mu.Unlock()
 	if cancel != nil {
 		cancel()
 	}
 	s.StopDiscovery()
 	s.StopPushBridge()
+	s.closeEdgeStreams()
 	s.Disconnect()
 	s.orgSyncWG.Wait()
 	s.bgWG.Wait()

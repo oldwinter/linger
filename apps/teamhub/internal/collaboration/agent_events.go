@@ -99,9 +99,10 @@ func isAgentAuthorizedEventRoom(ctx context.Context, q agentEventQuerier, tenant
      AND r.tenant_id = $1
      AND r.deleted_at IS NULL
      AND r.deletion_started_at IS NULL
+     AND parent.parent_room_id IS NULL
      AND parent.deleted_at IS NULL
      AND parent.deletion_started_at IS NULL
-     AND (r.side_chat_kind <> 'btw' OR membership.room_id = r.id)
+     AND (r.side_chat_kind <> 'btw' OR membership.room_id = r.id)`+agentActiveParticipationSQL+`
 )`, tenantID, agentActorID, roomID).Scan(&allowed)
 	if err != nil {
 		return false, err
@@ -140,12 +141,15 @@ func agentRoomEventBaselines(ctx context.Context, q agentEventQuerier, tenantID,
 
 	rows, err := q.Query(ctx, `SELECT r.id,
        coalesce((SELECT max(e.room_seq) FROM room_events e WHERE e.room_id = r.id AND e.tenant_id = r.tenant_id), 0)::bigint AS watermark,
-       coalesce((
-         SELECT f.floor_room_seq
-           FROM room_membership_event_floors f
-          WHERE f.membership_epoch_id = membership.membership_epoch_id
-            AND f.room_id = r.id
-       ), 0)::bigint AS membership_floor_seq,
+       GREATEST(
+         coalesce((
+           SELECT f.floor_room_seq
+             FROM room_membership_event_floors f
+            WHERE f.membership_epoch_id = membership.membership_epoch_id
+              AND f.room_id = r.id
+         ), 0),
+         `+anotherMeOwnerFloorForMembershipSQL+`
+       )::bigint AS membership_floor_seq,
        membership.membership_epoch_id
   FROM rooms r
   JOIN rooms parent
@@ -159,9 +163,10 @@ func agentRoomEventBaselines(ctx context.Context, q agentEventQuerier, tenantID,
    AND r.id = ANY($3::text[])
    AND r.deleted_at IS NULL
    AND r.deletion_started_at IS NULL
+   AND parent.parent_room_id IS NULL
    AND parent.deleted_at IS NULL
    AND parent.deletion_started_at IS NULL
-   AND (r.side_chat_kind <> 'btw' OR membership.room_id = r.id)
+   AND (r.side_chat_kind <> 'btw' OR membership.room_id = r.id)`+agentActiveParticipationSQL+`
  ORDER BY r.id`, tenantID, agentActorID, normalized)
 	if err != nil {
 		return nil, err
@@ -205,6 +210,8 @@ func agentAuthorizedRoomEventWatermarks(ctx context.Context, q agentEventQuerier
 	rows, err := q.Query(ctx, `WITH authorized_rooms AS (
   SELECT r.id,
          r.tenant_id,
+         membership.room_id AS membership_room_id,
+         membership.actor_id,
          membership.membership_epoch_id
     FROM active_room_members membership
     JOIN rooms r
@@ -212,21 +219,14 @@ func agentAuthorizedRoomEventWatermarks(ctx context.Context, q agentEventQuerier
      AND r.tenant_id = membership.tenant_id
    WHERE membership.tenant_id = $1
      AND membership.actor_id = $2
+     AND r.parent_room_id IS NULL
      AND r.deleted_at IS NULL
-     AND r.deletion_started_at IS NULL
-     AND (
-       r.parent_room_id IS NULL
-       OR NOT EXISTS (
-         SELECT 1
-           FROM rooms parent
-          WHERE parent.id = r.parent_room_id
-            AND parent.tenant_id = r.tenant_id
-            AND parent.deleted_at IS NULL
-       )
-     )
+     AND r.deletion_started_at IS NULL`+agentActiveParticipationSQL+`
   UNION
   SELECT child.id,
          child.tenant_id,
+         membership.room_id AS membership_room_id,
+         membership.actor_id,
          membership.membership_epoch_id
     FROM active_room_members membership
     JOIN rooms parent
@@ -237,20 +237,24 @@ func agentAuthorizedRoomEventWatermarks(ctx context.Context, q agentEventQuerier
      AND child.tenant_id = parent.tenant_id
    WHERE membership.tenant_id = $1
      AND membership.actor_id = $2
+     AND parent.parent_room_id IS NULL
      AND parent.deleted_at IS NULL
      AND parent.deletion_started_at IS NULL
      AND child.deleted_at IS NULL
      AND child.deletion_started_at IS NULL
-     AND child.side_chat_kind <> 'btw'
+     AND child.side_chat_kind <> 'btw'`+agentActiveParticipationSQL+`
 )
 SELECT r.id,
        coalesce((SELECT max(e.room_seq) FROM room_events e WHERE e.room_id = r.id AND e.tenant_id = r.tenant_id), 0)::bigint AS watermark,
-       coalesce((
-         SELECT f.floor_room_seq
-           FROM room_membership_event_floors f
-          WHERE f.membership_epoch_id = r.membership_epoch_id
-            AND f.room_id = r.id
-       ), 0)::bigint AS membership_floor_seq,
+       GREATEST(
+         coalesce((
+           SELECT f.floor_room_seq
+             FROM room_membership_event_floors f
+            WHERE f.membership_epoch_id = r.membership_epoch_id
+              AND f.room_id = r.id
+         ), 0),
+         `+anotherMeOwnerFloorForAuthorizedRowSQL+`
+       )::bigint AS membership_floor_seq,
        r.membership_epoch_id
   FROM authorized_rooms r
  ORDER BY r.id`, tenantID, agentActorID)
@@ -363,17 +367,32 @@ func readAgentRoomEventsThrough(
    AND e.room_id = $3
    AND r.deleted_at IS NULL
    AND r.deletion_started_at IS NULL
+   AND parent.parent_room_id IS NULL
    AND parent.deleted_at IS NULL
    AND parent.deletion_started_at IS NULL
-   AND (r.side_chat_kind <> 'btw' OR membership.room_id = r.id)
+   AND (r.side_chat_kind <> 'btw' OR membership.room_id = r.id)`+agentActiveParticipationSQL+`
+   AND e.payload->>'kind' IS DISTINCT FROM 'message.hidden'
+   AND NOT (e.event_type='message.created' AND EXISTS (
+       SELECT 1 FROM agent_runtime_inputs withdrawn
+       WHERE withdrawn.source_kind='inbox' AND withdrawn.source_message_id=e.resource_id
+         AND withdrawn.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb
+         AND NOT EXISTS (
+             SELECT 1 FROM agent_runtime_inputs remaining
+             WHERE remaining.source_kind='inbox' AND remaining.source_message_id=withdrawn.source_message_id
+               AND (remaining.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb) IS NOT TRUE
+         )
+   ))
    AND e.room_seq > $4
    AND e.room_seq <= $5
-   AND e.room_seq > coalesce((
-     SELECT f.floor_room_seq
-       FROM room_membership_event_floors f
-      WHERE f.membership_epoch_id = membership.membership_epoch_id
-        AND f.room_id = r.id
-   ), 0)
+   AND e.room_seq > GREATEST(
+     coalesce((
+       SELECT f.floor_room_seq
+         FROM room_membership_event_floors f
+        WHERE f.membership_epoch_id = membership.membership_epoch_id
+          AND f.room_id = r.id
+     ), 0),
+     `+anotherMeOwnerFloorForMembershipSQL+`
+   )
  ORDER BY e.room_seq
  LIMIT $6`, tenantID, agentActorID, roomID, afterSeq, throughSeq, limit, sponsorActorID, alterEgoTaskID)
 	if err != nil {

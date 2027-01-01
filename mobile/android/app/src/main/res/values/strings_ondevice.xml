@@ -185,10 +185,17 @@
     <string name="ondevice_hw_tier_high_mem">High-memory ready</string>
     <string name="ondevice_hw_tier_standard">Balanced phone</string>
     <string name="ondevice_hw_tier_constrained">Compact tier</string>
+    <string name="ondevice_hw_tier_engine_needed">Engine needed</string>
+    <string name="ondevice_hw_tier_engine_unavailable">Engine unavailable</string>
     <string name="ondevice_hw_simple_line1_flagship">Flagship phone performance ready for smooth offline conversations and high-fidelity local reasoning.</string>
     <string name="ondevice_hw_simple_line1_high_mem">Strong phone memory ready for smooth everyday offline chats and local photo understanding.</string>
     <string name="ondevice_hw_simple_line1_standard">Ready for fast, compact offline models that run privately right on this phone.</string>
     <string name="ondevice_hw_simple_line1_constrained">Best suited for ultra-compact offline models to keep your phone cool and responsive.</string>
+    <string name="ondevice_hw_simple_line1_flagship_pending">This flagship phone can accelerate offline chats once the latest engine is installed.</string>
+    <string name="ondevice_hw_simple_line1_high_mem_pending">With the latest engine installed, this phone has enough memory for fast offline chats and photo analysis.</string>
+    <string name="ondevice_hw_simple_line1_standard_pending">This phone can run compact offline models faster once the latest engine is installed.</string>
+    <string name="ondevice_hw_simple_line1_constrained_pending">Once the latest engine is installed, choose a lightweight offline model to keep this phone responsive.</string>
+    <string name="ondevice_hw_simple_line1_engine_unavailable">This phone can still run compatible offline models without the acceleration engine.</string>
     <string name="ondevice_hw_simple_line2_storage">Works completely offline · %1$s free storage available.</string>
     <string name="ondevice_hw_simple_line2_thermal">Phone feels warm right now · Auto-pacing keeps replies steady.</string>
     <string name="ondevice_hw_simple_pack_cta">Enable Phone Acceleration Engine</string>
@@ -225,6 +232,7 @@
     <string name="ondevice_hw_pack_retry_btn">Retry</string>
     <string name="ondevice_hw_vulkan_fallback_notice">Vulkan driver safe-fallback is active on this device; inference uses CPU acceleration for stability.</string>
     <string name="ondevice_hw_api_below_notice">Android 10+ (API 29) is required for the accelerated native engine pack; LiteRT-LM remains available.</string>
+    <string name="ondevice_hw_api_below_simple_notice">This model requires Android 10 or newer. Please choose another compatible model on this phone.</string>
     <string name="ondevice_hw_thermal_nominal">Cool</string>
     <string name="ondevice_hw_thermal_warm">Warm</string>
     <string name="ondevice_hw_thermal_throttled">Hot</string>
@@ -431,6 +439,11 @@
     <string name="ondevice_launch_preflight_ufs_untested_simple">Storage speed has not been checked yet; loading still works.</string>
     <string name="ondevice_launch_preflight_ufs_expert_fmt">%1$s (%2$d MB/s)</string>
     <string name="ondevice_launch_preflight_ufs_untested_expert">Storage speed not measured yet — run benchmark for an accurate streaming estimate</string>
+    <string name="ondevice_launch_preflight_api_title">System version</string>
+    <string name="ondevice_model_api_unsupported_badge_simple">Requires Android 10+</string>
+    <string name="ondevice_model_api_unsupported_badge_expert">Requires Android 10+ (API 29)</string>
+    <string name="ondevice_model_needs_pack_badge_simple">Needs acceleration component</string>
+    <string name="ondevice_model_needs_pack_badge_expert">Requires %1$s</string>
     <string name="ondevice_launch_preflight_continue_btn">Load anyway</string>
     <string name="ondevice_launch_preflight_free_cache_simple">Free current model memory</string>
     <string name="ondevice_launch_preflight_free_cache_expert">Release cache / unload model</string>
@@ -453,6 +466,19 @@
     <string name="ondevice_pack_sig_pending_fmt">%1$d KB ELF check on install</string>
     <string name="ondevice_pack_missing_moe_simple">Enable offline acceleration component to run large offline models smoothly.</string>
     <string name="ondevice_pack_missing_moe_expert">%1$s v%2$s required for Phase 2 MoE acceleration (%3$d KB ELF · signed).</string>
+    <string name="ondevice_pack_missing_simple_title">Offline acceleration component required</string>
+    <string name="ondevice_pack_missing_simple_body">Install the offline acceleration component to load and run local offline models.</string>
+    <string name="ondevice_pack_missing_expert_title">Acceleration engine pack required</string>
+    <string name="ondevice_pack_missing_expert_body">Loading LingerFast (GGUF) local models requires %1$s v%2$s (%3$d KB ELF aligned · signed).</string>
+    <string name="ondevice_pack_installing_expert_busy">Installing %1$s v%2$s…</string>
+    <string name="ondevice_pack_removing_simple_title">Removing acceleration component</string>
+    <string name="ondevice_pack_removing_simple_body">Offline acceleration will be unavailable after removal.</string>
+    <string name="ondevice_pack_removing_simple_busy">Removing offline acceleration component…</string>
+    <string name="ondevice_pack_removing_expert_title">Removing engine pack</string>
+    <string name="ondevice_pack_removing_expert_body">Removing %1$s from this device…</string>
+    <string name="ondevice_pack_removing_expert_busy">Removing %1$s…</string>
+    <string name="ondevice_pack_load_failed_simple_body">Could not start the offline acceleration component. Please reinstall it and try again.</string>
+    <string name="ondevice_pack_load_failed_expert_body">Native engine pack (%1$s) failed to initialize. Reinstall the pack and try again.</string>
 
     <!-- Live HUD Phase 2: Flash-MoE / Speculative / Elastic Memory Self-Protection -->
     <string name="ondevice_hud_simple_memory_protected">Freed some cache · keeping phone smooth</string>
@@ -524,6 +550,7 @@
     <string name="ondevice_engram_preflight_title_simple">Low-memory flash acceleration</string>
     <string name="ondevice_engram_active_simple">Low-memory flash acceleration active</string>
     <string name="ondevice_engram_upgrade_simple">Update acceleration component to save more memory</string>
+    <string name="ondevice_engram_missing_simple">Install acceleration component to save more memory</string>
     <string name="ondevice_engram_preflight_title_expert">IQ4_NL Engram UFS offload</string>
     <string name="ondevice_engram_active_expert_fmt">Native IQ4_NL Engram UFS offload active (ABI v3 · v%1$s)</string>
     <string name="ondevice_engram_upgrade_expert_fmt">Engine pack v%1$s (ABI v2) · Upgrade to v%2$s for native IQ4_NL Engram UFS offload</string>

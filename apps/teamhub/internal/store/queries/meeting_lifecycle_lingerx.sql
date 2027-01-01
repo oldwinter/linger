@@ -17,22 +17,16 @@ WHERE id = sqlc.arg(capture_session_id)::text
   AND tenant_id = sqlc.arg(tenant_id)::text
 RETURNING id, calendar_series_id, updated_at;
 
--- name: GetCaptureCalendarSeriesIDForUpdate :one
-SELECT calendar_series_id
-FROM public.capture_sessions
-WHERE id = sqlc.arg(capture_session_id)::text
-  AND tenant_id = sqlc.arg(tenant_id)::text
-FOR UPDATE;
-
--- name: RestoreCaptureCalendarSeriesIDGuarded :exec
--- Restores calendar_series_id only if it still holds the value written by the
--- failed commit, preventing rollback from overwriting a concurrent SetMeetingSeries.
-UPDATE public.capture_sessions
-SET calendar_series_id = sqlc.narg(previous_calendar_series_id)::text,
-    updated_at = clock_timestamp()
-WHERE id = sqlc.arg(capture_session_id)::text
-  AND tenant_id = sqlc.arg(tenant_id)::text
-  AND calendar_series_id IS NOT DISTINCT FROM sqlc.narg(expected_current_calendar_series_id)::text;
+-- name: UpdateMeetingSummaryConfigCalendarSeriesID :exec
+-- Syncs calendar_series_id on an existing meeting_summary_configs row when the
+-- user changes a meeting's recurring series, advancing updated_at monotonically
+-- so stale out-of-order summary confirmations never overwrite the newer series.
+UPDATE public.meeting_summary_configs
+SET calendar_series_id = sqlc.narg(calendar_series_id)::text,
+    updated_at = GREATEST(clock_timestamp(), updated_at + interval '1 microsecond')
+WHERE tenant_id = sqlc.arg(tenant_id)::text
+  AND owner_actor_id = sqlc.arg(owner_actor_id)::text
+  AND capture_session_id = sqlc.arg(capture_session_id)::text;
 
 -- name: ListMeetingSeriesHistory :many
 -- Lists non-hidden meetings in one recurring calendar_series_id ordered

@@ -377,4 +377,34 @@ describe("safe .part handles and verified promotion (P1-B, P1-C)", () => {
       expect(readFileSync(targetPath)).toEqual(goodPayload);
     }
   });
+
+  it("uses host filesystem semantics on Windows even when simulating darwin or linux target platforms", async () => {
+    const payload = Buffer.from("cross-os-simulated-part-payload");
+    const sha = createHash("sha256").update(payload).digest("hex");
+    for (const platform of ["darwin", "linux"] as const) {
+      const dir = makeTempDir();
+      const partPath = path.join(dir, `pkg-${platform}.part`);
+      const targetPath = path.join(dir, `pkg-${platform}.tar.gz`);
+      const fresh = await openFreshPartSafe(partPath, { platform });
+      await fresh.write(payload.subarray(0, 10));
+      await fresh.close();
+      expect(
+        await peekSafePartSize(partPath, payload.length, { platform }),
+      ).toBe(10);
+      const seeded = await openResumablePartAndSeedHashSafe(partPath, 10, {
+        platform,
+      });
+      expect(seeded).toBeDefined();
+      await seeded!.handle.write(payload.subarray(10));
+      await seeded!.handle.close();
+      await verifyPartAndPromoteSafe(
+        partPath,
+        targetPath,
+        { size: payload.length, sha256: sha },
+        { platform },
+      );
+      expect(existsSync(partPath)).toBe(false);
+      expect(readFileSync(targetPath)).toEqual(payload);
+    }
+  });
 });

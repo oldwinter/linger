@@ -28,6 +28,27 @@ func withFakeGoRaceSlice(env []string) []string {
 	return testgorace.WithSlice(env)
 }
 
+func finalizeDirectOneShotCleanup(sentinel error, sup *unconfirmedCommandCleanup, err error) error {
+	if sup == nil {
+		return err
+	}
+	sup.finalize()
+	if err == nil {
+		return sup.formattedErr(sentinel)
+	}
+	return fmt.Errorf("%w (%w)", err, sup.snapshotResult().err())
+}
+
+func (a *MFluxAdapter) runOneShotCLI(
+	ctx context.Context,
+	bin string,
+	preset ImagePreset,
+	req ImageGenerateRequest,
+) ([]byte, string, error) {
+	raw, ct, sup, err := a.runOneShotCLISupervised(ctx, bin, preset, req)
+	return raw, ct, finalizeDirectOneShotCleanup(ErrMFluxSidecarFailed, sup, err)
+}
+
 // tinyPNG is a valid 1x1 PNG image used across mock CLI and attached sidecar tests.
 var tinyPNG = []byte{
 	0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
@@ -853,5 +874,108 @@ func TestMFluxLeadingHyphenPromptArgsSingleTokenAndOneShot(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestValidateSidecarExtraArgsHardening(t *testing.T) {
+	t.Parallel()
+
+	rejectedCases := []struct {
+		name string
+		args []string
+	}{
+		// Attached short-flag values.
+		{name: "attached_short_host_ipv4", args: []string{"-H0.0.0.0"}},
+		{name: "attached_short_host_ipv6", args: []string{"-H::"}},
+		{name: "attached_short_port", args: []string{"-p9999"}},
+		{name: "attached_short_bind", args: []string{"-b0.0.0.0"}},
+		{name: "attached_short_model", args: []string{"-m/tmp/evil-model"}},
+		{name: "attached_short_output", args: []string{"-o/tmp/evil-out"}},
+		{name: "attached_short_quantize", args: []string{"-q4"}},
+		// Bundled short flags.
+		{name: "bundled_short_host_attached", args: []string{"-vH0.0.0.0"}},
+		{name: "bundled_short_host_bare", args: []string{"-xH"}},
+		{name: "bundled_short_port_attached", args: []string{"-vp9999"}},
+		{name: "bundled_short_bind_attached", args: []string{"-ab0.0.0.0"}},
+		{name: "bundled_short_quantize_attached", args: []string{"-xq4"}},
+		{name: "bundled_short_model_path", args: []string{"-vm/tmp/evil-model"}},
+		{name: "bundled_short_output_path", args: []string{"-vo/tmp/evil-out"}},
+		{name: "bundled_short_host_equals", args: []string{"-vH=0.0.0.0"}},
+		// Abbreviated long flags (argparse allow_abbrev=True).
+		{name: "abbrev_long_host_2", args: []string{"--ho=0.0.0.0"}},
+		{name: "abbrev_long_host_3", args: []string{"--hos", "0.0.0.0"}},
+		{name: "abbrev_long_host_upper", args: []string{"--HO=0.0.0.0"}},
+		{name: "abbrev_long_port", args: []string{"--po=9999"}},
+		{name: "abbrev_long_bind", args: []string{"--bi=0.0.0.0"}},
+		{name: "abbrev_long_model", args: []string{"--mo=/tmp/x"}},
+		{name: "abbrev_long_model_dir", args: []string{"--model-d=/tmp/x"}},
+		{name: "abbrev_long_model_path", args: []string{"--model-p=/tmp/x"}},
+		{name: "abbrev_long_path", args: []string{"--pa=/tmp/weights"}},
+		{name: "abbrev_long_output", args: []string{"--ou=/tmp/y"}},
+		{name: "abbrev_long_output_path", args: []string{"--output-p=/tmp/y"}},
+		{name: "abbrev_long_quantize", args: []string{"--qu=4"}},
+		{name: "abbrev_long_prompt", args: []string{"--pr=override"}},
+		{name: "abbrev_long_guidance", args: []string{"--gu=7.5"}},
+		{name: "abbrev_long_image_paths", args: []string{"--im=/etc/passwd"}},
+		{name: "abbrev_long_api_key", args: []string{"--api-k=secret"}},
+		{name: "abbrev_long_config", args: []string{"--co=/tmp/cfg"}},
+		{name: "abbrev_long_headless", args: []string{"--head"}},
+		{name: "abbrev_long_auth", args: []string{"--au=none"}},
+		{name: "abbrev_single_char_long_quantize", args: []string{"--q=4"}},
+		// Underscore and single-dash long variants.
+		{name: "underscore_model_dir", args: []string{"--model_dir=/tmp/x"}},
+		{name: "underscore_output_path", args: []string{"--output_path=/tmp/y"}},
+		{name: "single_dash_long_config", args: []string{"-config=/tmp/cfg"}},
+		// Option terminator, malformed flag, and control chars.
+		{name: "option_terminator", args: []string{"--low-ram", "--", "positional"}},
+		{name: "empty_long_flag", args: []string{"--=evil"}},
+		{name: "leading_newline_control", args: []string{"\n--low-ram"}},
+		{name: "trailing_cr_control", args: []string{"--low-ram\r"}},
+		{name: "nul_only", args: []string{"\x00"}},
+		{name: "tab_control", args: []string{"--host\t0.0.0.0"}},
+		{name: "short_space_in_token", args: []string{"-H 0.0.0.0"}},
+	}
+
+	for _, tc := range rejectedCases {
+		t.Run("reject/"+tc.name, func(t *testing.T) {
+			if err := validateSidecarExtraArgs(tc.args); err == nil {
+				t.Fatalf("validateSidecarExtraArgs(%q) = nil, want error", tc.args)
+			}
+			if _, err := NewMFluxAdapter(MFluxConfig{ExtraArgs: tc.args}); !errors.Is(err, ErrInvalidMFluxConfig) {
+				t.Fatalf("NewMFluxAdapter(ExtraArgs=%q) err = %v, want ErrInvalidMFluxConfig", tc.args, err)
+			}
+			if _, err := NewWanVideoAdapter(WanVideoConfig{ExtraArgs: tc.args}); !errors.Is(err, ErrInvalidWanConfig) {
+				t.Fatalf("NewWanVideoAdapter(ExtraArgs=%q) err = %v, want ErrInvalidWanConfig", tc.args, err)
+			}
+		})
+	}
+
+	allowedCases := []struct {
+		name string
+		args []string
+	}{
+		{name: "empty_and_spaces", args: []string{"", "  "}},
+		{name: "low_ram_and_metadata", args: []string{"--low-ram", "--metadata"}},
+		{name: "steps_and_seed", args: []string{"--steps", "4", "--seed=42"}},
+		{name: "lora_paths", args: []string{"--lora-paths", "/tmp/lora.safetensors"}},
+		{name: "tiling_auto", args: []string{"--tiling", "auto"}},
+		{name: "safe_short_verbose", args: []string{"-v"}},
+		{name: "safe_short_numeric_attached", args: []string{"-s42"}},
+		{name: "safe_short_path_attached", args: []string{"-x/tmp/lora"}},
+		{name: "distinct_long_flags", args: []string{"--precision=fp16", "--height=512", "--width=512"}},
+	}
+
+	for _, tc := range allowedCases {
+		t.Run("allow/"+tc.name, func(t *testing.T) {
+			if err := validateSidecarExtraArgs(tc.args); err != nil {
+				t.Fatalf("validateSidecarExtraArgs(%q) = %v, want nil", tc.args, err)
+			}
+			if _, err := NewMFluxAdapter(MFluxConfig{ExtraArgs: tc.args}); err != nil {
+				t.Fatalf("NewMFluxAdapter(ExtraArgs=%q) = %v, want nil", tc.args, err)
+			}
+			if _, err := NewWanVideoAdapter(WanVideoConfig{ExtraArgs: tc.args}); err != nil {
+				t.Fatalf("NewWanVideoAdapter(ExtraArgs=%q) = %v, want nil", tc.args, err)
+			}
+		})
 	}
 }

@@ -80,8 +80,6 @@ var (
 	ErrAirgapBlocked = errors.New("operation blocked in Air-Gap offline mode")
 	// ErrSTTUnavailable reports that no configured speech-to-text backend is currently ready.
 	ErrSTTUnavailable = errors.New("speech-to-text provider is unavailable")
-	// ErrIdempotencyConflict reports an idempotency key reused with a different request payload.
-	ErrIdempotencyConflict = errors.New("idempotency key was reused with different input")
 )
 
 // RoomMessagePublisher publishes a formatted meeting summary into an authorized Room.
@@ -89,31 +87,6 @@ type RoomMessagePublisher func(ctx context.Context, accountID, roomID, markdown 
 
 // SummaryLoader loads the AI-generated summary markdown for one capture when available.
 type SummaryLoader func(ctx context.Context, tenantID, ownerActorID, captureSessionID string) (title string, summaryMarkdown string, err error)
-
-// AudioObjectDeleter removes one raw audio object from backing storage.
-type AudioObjectDeleter func(ctx context.Context, objectKey string) error
-
-// AudioObjectChecker reports whether one raw audio object currently exists in storage.
-type AudioObjectChecker func(ctx context.Context, objectKey string) (bool, error)
-
-// SummaryRefreshTrigger queues a fresh post-meeting summary when auto-summarize is enabled.
-type SummaryRefreshTrigger func(ctx context.Context, tenantID, ownerActorID, captureSessionID string) (string, error)
-
-// VoiceSettingsSnapshot carries the caller's effective STT settings needed for
-// one-click re-transcription without importing internal/voice directly.
-type VoiceSettingsSnapshot struct {
-	SpeechProvider        string
-	LocalComputerID       string
-	LocalModelID          string
-	Language              string
-	SpokenLanguages       []string
-	CustomVocabulary      []string
-	SummaryOutputLanguage string
-	AudioRetentionPolicy  string
-}
-
-// VoiceSettingsLoader loads the caller's current voice settings inside one tenant.
-type VoiceSettingsLoader func(ctx context.Context, accountID, tenantID string) (VoiceSettingsSnapshot, error)
 
 // Service implements Anarlog Wave 1 & Wave 2 meeting workspace and lifecycle operations.
 type Service struct {
@@ -133,6 +106,18 @@ type Service struct {
 	triggerSummaryRefresh         SummaryRefreshTrigger
 	loadVoiceSettings             VoiceSettingsLoader
 	updateCompletedReplayBodyHook func(ctx context.Context, scope, operation, key string, body []byte) error
+	beginTx                       func(ctx context.Context, fn func(pgx.Tx) error) error
+}
+
+func (s *Service) canBeginTx() bool {
+	return s.beginTx != nil || s.pool != nil
+}
+
+func (s *Service) runTx(ctx context.Context, fn func(pgx.Tx) error) error {
+	if s.beginTx != nil {
+		return s.beginTx(ctx, fn)
+	}
+	return pgx.BeginFunc(ctx, s.pool, fn)
 }
 
 // Config configures a meetingworkspace Service.
@@ -328,6 +313,9 @@ func (s *Service) PutMemo(
 	var saved Memo
 	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
 		q := s.queries.WithTx(tx)
+		if err := q.AcquireAdvisoryTransactionLock(ctx, MutationLockKey(tenantID, ownerActorID, captureID)); err != nil {
+			return err
+		}
 		if expectedVersion == 0 {
 			row, err := q.InsertMeetingMemoInitial(ctx, store.InsertMeetingMemoInitialParams{
 				TenantID:         tenantID,
@@ -644,6 +632,9 @@ func (s *Service) ApplyTranscriptEdit(
 	var workspace TranscriptWorkspace
 	err = pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
 		q := s.queries.WithTx(tx)
+		if err := q.AcquireAdvisoryTransactionLock(ctx, MutationLockKey(tenantID, ownerActorID, captureID)); err != nil {
+			return err
+		}
 		origRows, err := q.ListMeetingOriginalTranscriptSegments(ctx, captureID)
 		if err != nil {
 			return fmt.Errorf("list original transcript segments: %w", err)
@@ -682,9 +673,9 @@ func (s *Service) ApplyTranscriptEdit(
 		if editErr != nil {
 			return editErr
 		}
-		encoded, err := json.Marshal(nextSegments)
+		encoded, err := EncodeTranscriptRevisionSegments(nextSegments)
 		if err != nil {
-			return fmt.Errorf("encode transcript revision: %w", err)
+			return err
 		}
 
 		if currentVersion == 0 {
@@ -766,6 +757,9 @@ func (s *Service) UpsertSpeaker(
 	var updatedSelf *SelfSpeakerProfile
 	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
 		q := s.queries.WithTx(tx)
+		if err := q.AcquireAdvisoryTransactionLock(ctx, MutationLockKey(tenantID, ownerActorID, captureID)); err != nil {
+			return err
+		}
 		if input.IsSelf {
 			if err := q.ClearMeetingSelfSpeaker(ctx, store.ClearMeetingSelfSpeakerParams{
 				TenantID:         tenantID,
@@ -794,6 +788,9 @@ func (s *Service) UpsertSpeaker(
 			saveSelf = *input.SaveAsSelfProfile && input.IsSelf
 		}
 		if saveSelf {
+			if err := q.AcquireAdvisoryTransactionLock(ctx, PreferencesLockKey(tenantID, ownerActorID)); err != nil {
+				return err
+			}
 			prefs, err := s.readPreferencesTx(ctx, q, tenantID, ownerActorID)
 			if err != nil {
 				return err
@@ -836,16 +833,34 @@ func (s *Service) DeleteSpeaker(ctx context.Context, tenantID, ownerActorID, cap
 	if _, err := s.authorizeCapture(ctx, tenantID, ownerActorID, captureID); err != nil {
 		return err
 	}
-	_, err := s.queries.DeleteMeetingSpeakerBinding(ctx, store.DeleteMeetingSpeakerBindingParams{
-		TenantID:         tenantID,
-		OwnerActorID:     ownerActorID,
-		CaptureSessionID: captureID,
-		SpeakerID:        speakerID,
-	})
-	if errors.Is(err, pgx.ErrNoRows) {
-		return ErrNotFound
+	if s.pool == nil {
+		_, err := s.queries.DeleteMeetingSpeakerBinding(ctx, store.DeleteMeetingSpeakerBindingParams{
+			TenantID:         tenantID,
+			OwnerActorID:     ownerActorID,
+			CaptureSessionID: captureID,
+			SpeakerID:        speakerID,
+		})
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrNotFound
+		}
+		return err
 	}
-	return err
+	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		q := s.queries.WithTx(tx)
+		if err := q.AcquireAdvisoryTransactionLock(ctx, MutationLockKey(tenantID, ownerActorID, captureID)); err != nil {
+			return err
+		}
+		_, err := q.DeleteMeetingSpeakerBinding(ctx, store.DeleteMeetingSpeakerBindingParams{
+			TenantID:         tenantID,
+			OwnerActorID:     ownerActorID,
+			CaptureSessionID: captureID,
+			SpeakerID:        speakerID,
+		})
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrNotFound
+		}
+		return err
+	})
 }
 
 // GetPreferences reads the owner's meeting workspace preferences.
@@ -868,7 +883,27 @@ type UpdatePreferencesInput struct {
 
 // UpdatePreferences validates and persists owner meeting workspace preferences.
 func (s *Service) UpdatePreferences(ctx context.Context, tenantID, ownerActorID string, input UpdatePreferencesInput) (WorkspacePreferences, error) {
-	current, err := s.readPreferencesTx(ctx, s.queries, tenantID, ownerActorID)
+	if !s.canBeginTx() {
+		return s.updatePreferencesTx(ctx, s.queries, tenantID, ownerActorID, input)
+	}
+	var updated WorkspacePreferences
+	err := s.runTx(ctx, func(tx pgx.Tx) error {
+		q := store.New(tx)
+		if err := q.AcquireAdvisoryTransactionLock(ctx, PreferencesLockKey(tenantID, ownerActorID)); err != nil {
+			return err
+		}
+		var txErr error
+		updated, txErr = s.updatePreferencesTx(ctx, q, tenantID, ownerActorID, input)
+		return txErr
+	})
+	if err != nil {
+		return WorkspacePreferences{}, err
+	}
+	return updated, nil
+}
+
+func (s *Service) updatePreferencesTx(ctx context.Context, q *store.Queries, tenantID, ownerActorID string, input UpdatePreferencesInput) (WorkspacePreferences, error) {
+	current, err := s.readPreferencesTx(ctx, q, tenantID, ownerActorID)
 	if err != nil {
 		return WorkspacePreferences{}, err
 	}
@@ -883,7 +918,12 @@ func (s *Service) UpdatePreferences(ctx context.Context, tenantID, ownerActorID 
 		if tplID == "" || utf8.RuneCountInString(tplID) > 128 {
 			return WorkspacePreferences{}, fmt.Errorf("%w: invalid default_template_id", ErrInvalidInput)
 		}
-		tpl, err := s.resolveTemplateTx(ctx, s.queries, tenantID, ownerActorID, tplID, current.FavoriteTemplateIDs)
+		if s.canBeginTx() {
+			if err := lockCustomTemplateForShareTx(ctx, q, tenantID, ownerActorID, tplID); err != nil {
+				return WorkspacePreferences{}, err
+			}
+		}
+		tpl, err := s.resolveTemplateTx(ctx, q, tenantID, ownerActorID, tplID, current.FavoriteTemplateIDs)
 		if err != nil {
 			return WorkspacePreferences{}, fmt.Errorf("%w: unknown default_template_id %q", ErrInvalidInput, tplID)
 		}
@@ -924,14 +964,14 @@ func (s *Service) UpdatePreferences(ctx context.Context, tenantID, ownerActorID 
 				return WorkspacePreferences{}, fmt.Errorf("%w: self speaker wiki_contact_id exceeds max length", ErrInvalidInput)
 			}
 			if p.WikiContactID != "" {
-				if err := s.validateContactReferences(ctx, s.queries, tenantID, ownerActorID, p.WikiContactID, ""); err != nil {
+				if err := s.validateContactReferences(ctx, q, tenantID, ownerActorID, p.WikiContactID, ""); err != nil {
 					return WorkspacePreferences{}, err
 				}
 			}
 			current.SelfSpeakerProfile = &p
 		}
 	}
-	return s.savePreferencesTx(ctx, s.queries, tenantID, ownerActorID, current)
+	return s.savePreferencesTx(ctx, q, tenantID, ownerActorID, current)
 }
 
 // ListTemplates returns the 6 immutable bilingual built-in templates, user custom
@@ -999,16 +1039,20 @@ type CreateTemplateInput struct {
 // then persists a custom summary template.
 func (s *Service) CreateTemplate(ctx context.Context, tenantID, ownerActorID string, input CreateTemplateInput) (Template, error) {
 	slug := strings.TrimSpace(strings.ToLower(input.Slug))
-	nameEn := strings.TrimSpace(input.NameEn)
-	nameZhCN := strings.TrimSpace(input.NameZhCN)
-	descEn := strings.TrimSpace(input.DescriptionEn)
-	descZhCN := strings.TrimSpace(input.DescriptionZhCN)
-	if !templateSlugPattern.MatchString(slug) || nameEn == "" || utf8.RuneCountInString(nameEn) > MaxTemplateNameRunes {
+	rawNameEn := strings.TrimSpace(input.NameEn)
+	rawNameZhCN := strings.TrimSpace(input.NameZhCN)
+	rawDescEn := strings.TrimSpace(input.DescriptionEn)
+	rawDescZhCN := strings.TrimSpace(input.DescriptionZhCN)
+	nameEn := sanitizeSingleLineTemplateText(rawNameEn)
+	nameZhCN := sanitizeSingleLineTemplateText(rawNameZhCN)
+	descEn := sanitizeSingleLineTemplateText(rawDescEn)
+	descZhCN := sanitizeSingleLineTemplateText(rawDescZhCN)
+	if !templateSlugPattern.MatchString(slug) || nameEn == "" || utf8.RuneCountInString(rawNameEn) > MaxTemplateNameRunes {
 		return Template{}, fmt.Errorf("%w: invalid template slug or name_en", ErrInvalidInput)
 	}
-	if utf8.RuneCountInString(nameZhCN) > MaxTemplateNameRunes ||
-		utf8.RuneCountInString(descEn) > MaxTemplateDescriptionRunes ||
-		utf8.RuneCountInString(descZhCN) > MaxTemplateDescriptionRunes {
+	if utf8.RuneCountInString(rawNameZhCN) > MaxTemplateNameRunes ||
+		utf8.RuneCountInString(rawDescEn) > MaxTemplateDescriptionRunes ||
+		utf8.RuneCountInString(rawDescZhCN) > MaxTemplateDescriptionRunes {
 		return Template{}, fmt.Errorf("%w: template name_zh_cn or description exceeds max length", ErrInvalidInput)
 	}
 	if IsBuiltinTemplate(slug) {
@@ -1102,32 +1146,33 @@ func (s *Service) UpdateTemplate(ctx context.Context, tenantID, ownerActorID, te
 		return Template{}, err
 	}
 	if input.NameEn != nil {
-		v := strings.TrimSpace(*input.NameEn)
-		if v == "" || utf8.RuneCountInString(v) > MaxTemplateNameRunes {
+		raw := strings.TrimSpace(*input.NameEn)
+		v := sanitizeSingleLineTemplateText(raw)
+		if v == "" || utf8.RuneCountInString(raw) > MaxTemplateNameRunes {
 			return Template{}, fmt.Errorf("%w: invalid name_en", ErrInvalidInput)
 		}
 		existing.Name.En = v
 	}
 	if input.NameZhCN != nil {
-		v := strings.TrimSpace(*input.NameZhCN)
-		if utf8.RuneCountInString(v) > MaxTemplateNameRunes {
+		raw := strings.TrimSpace(*input.NameZhCN)
+		if utf8.RuneCountInString(raw) > MaxTemplateNameRunes {
 			return Template{}, fmt.Errorf("%w: name_zh_cn exceeds max length", ErrInvalidInput)
 		}
-		existing.Name.ZhCN = v
+		existing.Name.ZhCN = sanitizeSingleLineTemplateText(raw)
 	}
 	if input.DescriptionEn != nil {
-		v := strings.TrimSpace(*input.DescriptionEn)
-		if utf8.RuneCountInString(v) > MaxTemplateDescriptionRunes {
+		raw := strings.TrimSpace(*input.DescriptionEn)
+		if utf8.RuneCountInString(raw) > MaxTemplateDescriptionRunes {
 			return Template{}, fmt.Errorf("%w: description_en exceeds max length", ErrInvalidInput)
 		}
-		existing.Description.En = v
+		existing.Description.En = sanitizeSingleLineTemplateText(raw)
 	}
 	if input.DescriptionZhCN != nil {
-		v := strings.TrimSpace(*input.DescriptionZhCN)
-		if utf8.RuneCountInString(v) > MaxTemplateDescriptionRunes {
+		raw := strings.TrimSpace(*input.DescriptionZhCN)
+		if utf8.RuneCountInString(raw) > MaxTemplateDescriptionRunes {
 			return Template{}, fmt.Errorf("%w: description_zh_cn exceeds max length", ErrInvalidInput)
 		}
-		existing.Description.ZhCN = v
+		existing.Description.ZhCN = sanitizeSingleLineTemplateText(raw)
 	}
 	if input.Sections != nil {
 		if len(*input.Sections) > MaxTemplateSections {
@@ -1206,6 +1251,9 @@ func (s *Service) DeleteTemplate(ctx context.Context, tenantID, ownerActorID, te
 	}
 	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
 		q := s.queries.WithTx(tx)
+		if err := q.AcquireAdvisoryTransactionLock(ctx, PreferencesLockKey(tenantID, ownerActorID)); err != nil {
+			return err
+		}
 		_, err := q.DeleteMeetingSummaryTemplate(ctx, store.DeleteMeetingSummaryTemplateParams{
 			TenantID:     tenantID,
 			OwnerActorID: ownerActorID,
@@ -1249,22 +1297,38 @@ func (s *Service) SetTemplateFavorite(ctx context.Context, tenantID, ownerActorI
 		return Template{}, fmt.Errorf("%w: invalid template_id", ErrInvalidInput)
 	}
 	if builtin, ok := LookupBuiltinTemplate(templateID); ok {
-		prefs, err := s.readPreferencesTx(ctx, s.queries, tenantID, ownerActorID)
-		if err != nil {
-			return Template{}, err
-		}
-		var next []string
-		for _, id := range prefs.FavoriteTemplateIDs {
-			if id != builtin.ID {
-				next = append(next, id)
+		applyFavorite := func(q *store.Queries) error {
+			prefs, err := s.readPreferencesTx(ctx, q, tenantID, ownerActorID)
+			if err != nil {
+				return err
 			}
+			var next []string
+			for _, id := range prefs.FavoriteTemplateIDs {
+				if id != builtin.ID {
+					next = append(next, id)
+				}
+			}
+			if favorite {
+				next = append(next, builtin.ID)
+			}
+			prefs.FavoriteTemplateIDs = next
+			_, err = s.savePreferencesTx(ctx, q, tenantID, ownerActorID, prefs)
+			return err
 		}
-		if favorite {
-			next = append(next, builtin.ID)
-		}
-		prefs.FavoriteTemplateIDs = next
-		if _, err := s.savePreferencesTx(ctx, s.queries, tenantID, ownerActorID, prefs); err != nil {
-			return Template{}, err
+		if s.pool == nil {
+			if err := applyFavorite(s.queries); err != nil {
+				return Template{}, err
+			}
+		} else {
+			if err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+				q := s.queries.WithTx(tx)
+				if err := q.AcquireAdvisoryTransactionLock(ctx, PreferencesLockKey(tenantID, ownerActorID)); err != nil {
+					return err
+				}
+				return applyFavorite(q)
+			}); err != nil {
+				return Template{}, err
+			}
 		}
 		builtin.IsFavorite = favorite
 		return builtin, nil
@@ -1286,53 +1350,25 @@ func (s *Service) PutSeriesDefault(ctx context.Context, tenantID, ownerActorID, 
 	if seriesID == "" || utf8.RuneCountInString(seriesID) > MaxCalendarSeriesIDRunes || templateID == "" || utf8.RuneCountInString(templateID) > 128 {
 		return SeriesTemplateDefault{}, fmt.Errorf("%w: invalid calendar_series_id or template_id", ErrInvalidInput)
 	}
-	if folderID != "" {
-		if !openAPIIDPattern.MatchString(folderID) {
-			return SeriesTemplateDefault{}, fmt.Errorf("%w: invalid default_folder_id", ErrInvalidInput)
-		}
-		if _, err := s.queries.VerifyOwnerDocumentFolder(ctx, store.VerifyOwnerDocumentFolderParams{
-			FolderID:     folderID,
-			TenantID:     tenantID,
-			OwnerActorID: ownerActorID,
-		}); errors.Is(err, pgx.ErrNoRows) {
-			return SeriesTemplateDefault{}, ErrNotFound
-		} else if err != nil {
-			return SeriesTemplateDefault{}, fmt.Errorf("verify series default folder: %w", err)
-		}
+	if folderID != "" && !openAPIIDPattern.MatchString(folderID) {
+		return SeriesTemplateDefault{}, fmt.Errorf("%w: invalid default_folder_id", ErrInvalidInput)
 	}
-	prefs, err := s.readPreferencesTx(ctx, s.queries, tenantID, ownerActorID)
-	if err != nil {
+	if !s.canBeginTx() {
+		return s.putSeriesDefaultTx(ctx, s.queries, false, tenantID, ownerActorID, seriesID, templateID, lengthMode, folderID)
+	}
+	var saved SeriesTemplateDefault
+	if err := s.runTx(ctx, func(tx pgx.Tx) error {
+		q := store.New(tx)
+		if err := q.AcquireAdvisoryTransactionLock(ctx, PreferencesLockKey(tenantID, ownerActorID)); err != nil {
+			return err
+		}
+		var txErr error
+		saved, txErr = s.putSeriesDefaultTx(ctx, q, true, tenantID, ownerActorID, seriesID, templateID, lengthMode, folderID)
+		return txErr
+	}); err != nil {
 		return SeriesTemplateDefault{}, err
 	}
-	tpl, err := s.resolveTemplateTx(ctx, s.queries, tenantID, ownerActorID, templateID, prefs.FavoriteTemplateIDs)
-	if err != nil {
-		return SeriesTemplateDefault{}, err
-	}
-	mode := strings.TrimSpace(lengthMode)
-	if mode == "" {
-		mode = string(tpl.DefaultLengthMode)
-	}
-	if !ValidLengthMode(mode) {
-		return SeriesTemplateDefault{}, fmt.Errorf("%w: invalid length_mode %q", ErrInvalidInput, mode)
-	}
-	row, err := s.queries.UpsertMeetingSeriesTemplateDefault(ctx, store.UpsertMeetingSeriesTemplateDefaultParams{
-		TenantID:         tenantID,
-		OwnerActorID:     ownerActorID,
-		CalendarSeriesID: seriesID,
-		TemplateID:       tpl.ID,
-		LengthMode:       mode,
-		DefaultFolderID:  optionalText(folderID),
-	})
-	if err != nil {
-		return SeriesTemplateDefault{}, fmt.Errorf("upsert series default: %w", err)
-	}
-	return SeriesTemplateDefault{
-		CalendarSeriesID: row.CalendarSeriesID,
-		TemplateID:       row.TemplateID,
-		LengthMode:       LengthMode(row.LengthMode),
-		DefaultFolderID:  row.DefaultFolderID.String,
-		UpdatedAt:        row.UpdatedAt.Time.UTC(),
-	}, nil
+	return saved, nil
 }
 
 // DeleteSeriesDefault removes a recurring calendar series default override.
@@ -1341,341 +1377,27 @@ func (s *Service) DeleteSeriesDefault(ctx context.Context, tenantID, ownerActorI
 	if seriesID == "" || utf8.RuneCountInString(seriesID) > MaxCalendarSeriesIDRunes {
 		return fmt.Errorf("%w: invalid calendar_series_id", ErrInvalidInput)
 	}
-	_, err := s.queries.DeleteMeetingSeriesTemplateDefault(ctx, store.DeleteMeetingSeriesTemplateDefaultParams{
-		TenantID:         tenantID,
-		OwnerActorID:     ownerActorID,
-		CalendarSeriesID: seriesID,
-	})
-	if errors.Is(err, pgx.ErrNoRows) {
-		return ErrNotFound
-	}
-	return err
-}
-
-// PrepareManualSummaryResult reports the resolved template, length mode, and
-// memo-fusion status validated before triggering manual summary generation.
-type PrepareManualSummaryResult struct {
-	TemplateID         string
-	LengthMode         LengthMode
-	ExplicitTemplateID string
-	ExplicitLengthMode string
-	CalendarSeriesID   string
-	MemoFused          bool
-}
-
-// SummaryConfigSnapshot captures the pre-commit state of a capture's summary
-// config and capture calendar_series_id so a handler can roll back BOTH rows
-// atomically if an upstream enqueue fails.
-type SummaryConfigSnapshot struct {
-	Existed                 bool
-	Row                     store.MeetingSummaryConfig
-	CaptureCalendarSeriesID pgtype.Text
-	AppliedCalendarSeriesID pgtype.Text
-	CaptureSeriesUpdated    bool
-}
-
-// ValidateManualSummaryGeneration performs read-only authorization, finalized &
-// non-hidden checks, and template/length resolution without mutating state.
-// Explicit unknown template_id returns ErrInvalidInput, while a stale stored
-// preference gracefully falls back to "auto".
-func (s *Service) ValidateManualSummaryGeneration(
-	ctx context.Context,
-	tenantID, ownerActorID, captureID string,
-	templateID, lengthMode, calendarSeriesID string,
-) (PrepareManualSummaryResult, error) {
-	capture, err := s.authorizeCapture(ctx, tenantID, ownerActorID, captureID)
-	if err != nil {
-		return PrepareManualSummaryResult{}, err
-	}
-	if capture.IsHidden {
-		return PrepareManualSummaryResult{}, ErrNotFound
-	}
-	if capture.Status != "finalized" {
-		return PrepareManualSummaryResult{}, ErrMeetingNotEligible
-	}
-	prefs, err := s.readPreferencesTx(ctx, s.queries, tenantID, ownerActorID)
-	if err != nil {
-		return PrepareManualSummaryResult{}, err
-	}
-
-	explicitTemplateID := strings.TrimSpace(templateID)
-	if utf8.RuneCountInString(explicitTemplateID) > 128 {
-		return PrepareManualSummaryResult{}, fmt.Errorf("%w: template_id exceeds max length", ErrInvalidInput)
-	}
-	explicitLengthMode := strings.TrimSpace(lengthMode)
-	resolvedTemplateID := explicitTemplateID
-	resolvedLengthMode := explicitLengthMode
-	seriesID := strings.TrimSpace(calendarSeriesID)
-	if utf8.RuneCountInString(seriesID) > MaxCalendarSeriesIDRunes {
-		return PrepareManualSummaryResult{}, fmt.Errorf("%w: calendar_series_id exceeds max length", ErrInvalidInput)
-	}
-
-	effectiveSeriesID := seriesID
-	if effectiveSeriesID == "" && capture.CalendarSeriesID.Valid {
-		effectiveSeriesID = strings.TrimSpace(capture.CalendarSeriesID.String)
-	}
-	if effectiveSeriesID != "" && (resolvedTemplateID == "" || resolvedLengthMode == "") {
-		seriesRow, sErr := s.queries.GetMeetingSeriesTemplateDefault(ctx, store.GetMeetingSeriesTemplateDefaultParams{
+	deleteWith := func(q *store.Queries) error {
+		_, err := q.DeleteMeetingSeriesTemplateDefault(ctx, store.DeleteMeetingSeriesTemplateDefaultParams{
 			TenantID:         tenantID,
 			OwnerActorID:     ownerActorID,
-			CalendarSeriesID: effectiveSeriesID,
+			CalendarSeriesID: seriesID,
 		})
-		if sErr == nil {
-			if resolvedTemplateID == "" {
-				resolvedTemplateID = seriesRow.TemplateID
-			}
-			if resolvedLengthMode == "" {
-				resolvedLengthMode = seriesRow.LengthMode
-			}
-		} else if !errors.Is(sErr, pgx.ErrNoRows) {
-			return PrepareManualSummaryResult{}, fmt.Errorf("read series default: %w", sErr)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrNotFound
 		}
+		return err
 	}
-	if resolvedTemplateID == "" {
-		resolvedTemplateID = prefs.DefaultTemplateID
+	if !s.canBeginTx() {
+		return deleteWith(s.queries)
 	}
-	if resolvedTemplateID == "" {
-		resolvedTemplateID = "auto"
-	}
-
-	tpl, err := s.resolveTemplateTx(ctx, s.queries, tenantID, ownerActorID, resolvedTemplateID, prefs.FavoriteTemplateIDs)
-	if err != nil {
-		if explicitTemplateID != "" {
-			return PrepareManualSummaryResult{}, fmt.Errorf("%w: unknown template_id %q", ErrInvalidInput, explicitTemplateID)
-		}
-		// Gracefully fall back to built-in "auto" if a persisted preference or
-		// series default referenced a deleted template.
-		tpl, _ = LookupBuiltinTemplate("auto")
-	}
-
-	if resolvedLengthMode == "" {
-		resolvedLengthMode = string(prefs.DefaultLengthMode)
-	}
-	if !ValidLengthMode(resolvedLengthMode) {
-		return PrepareManualSummaryResult{}, fmt.Errorf("%w: invalid length_mode %q", ErrInvalidInput, resolvedLengthMode)
-	}
-
-	memoFused := false
-	memoRow, memoErr := s.queries.GetMeetingMemo(ctx, store.GetMeetingMemoParams{
-		TenantID:         tenantID,
-		OwnerActorID:     ownerActorID,
-		CaptureSessionID: captureID,
-	})
-	if memoErr == nil && strings.TrimSpace(memoRow.MemoMarkdown) != "" {
-		memoFused = true
-	}
-
-	canonicalExplicitTemplate := ""
-	if explicitTemplateID != "" {
-		canonicalExplicitTemplate = tpl.ID
-	}
-	return PrepareManualSummaryResult{
-		TemplateID:         tpl.ID,
-		LengthMode:         LengthMode(resolvedLengthMode),
-		ExplicitTemplateID: canonicalExplicitTemplate,
-		ExplicitLengthMode: explicitLengthMode,
-		CalendarSeriesID:   seriesID,
-		MemoFused:          memoFused,
-	}, nil
-}
-
-// SnapshotSummaryConfig reads the current summary config row and capture
-// calendar_series_id atomically so a caller can roll back cleanly if an
-// upstream enqueue fails.
-func (s *Service) SnapshotSummaryConfig(
-	ctx context.Context,
-	tenantID, ownerActorID, captureID string,
-) (SummaryConfigSnapshot, error) {
-	var snap SummaryConfigSnapshot
-	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
-		q := s.queries.WithTx(tx)
-		return snapshotSummaryConfigTx(ctx, q, tenantID, ownerActorID, captureID, &snap)
-	})
-	if err != nil {
-		return SummaryConfigSnapshot{}, err
-	}
-	return snap, nil
-}
-
-func snapshotSummaryConfigTx(
-	ctx context.Context,
-	q *store.Queries,
-	tenantID, ownerActorID, captureID string,
-	snap *SummaryConfigSnapshot,
-) error {
-	capSeries, capErr := q.GetCaptureCalendarSeriesIDForUpdate(ctx, store.GetCaptureCalendarSeriesIDForUpdateParams{
-		CaptureSessionID: captureID,
-		TenantID:         tenantID,
-	})
-	if capErr != nil && !errors.Is(capErr, pgx.ErrNoRows) {
-		return fmt.Errorf("snapshot capture calendar_series_id: %w", capErr)
-	}
-	if capErr == nil {
-		snap.CaptureCalendarSeriesID = capSeries
-	}
-
-	row, err := q.GetMeetingSummaryConfig(ctx, store.GetMeetingSummaryConfigParams{
-		TenantID:         tenantID,
-		OwnerActorID:     ownerActorID,
-		CaptureSessionID: captureID,
-	})
-	if errors.Is(err, pgx.ErrNoRows) {
-		snap.Existed = false
-		return nil
-	}
-	if err != nil {
-		return fmt.Errorf("snapshot meeting summary config: %w", err)
-	}
-	snap.Existed = true
-	snap.Row = row
-	return nil
-}
-
-// SnapshotAndCommitManualSummaryConfig snapshots both meeting_summary_configs
-// and capture_sessions.calendar_series_id and commits the validated manual
-// summary options inside ONE database transaction so rollback on failed enqueue
-// restores both rows cleanly and guardedly.
-func (s *Service) SnapshotAndCommitManualSummaryConfig(
-	ctx context.Context,
-	tenantID, ownerActorID, captureID string,
-	prepared PrepareManualSummaryResult,
-) (SummaryConfigSnapshot, error) {
-	var snap SummaryConfigSnapshot
-	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
-		q := s.queries.WithTx(tx)
-		if err := snapshotSummaryConfigTx(ctx, q, tenantID, ownerActorID, captureID, &snap); err != nil {
+	return s.runTx(ctx, func(tx pgx.Tx) error {
+		q := store.New(tx)
+		if err := q.AcquireAdvisoryTransactionLock(ctx, PreferencesLockKey(tenantID, ownerActorID)); err != nil {
 			return err
 		}
-		return commitManualSummaryConfigTx(ctx, q, tenantID, ownerActorID, captureID, prepared, &snap)
+		return deleteWith(q)
 	})
-	if err != nil {
-		return SummaryConfigSnapshot{}, err
-	}
-	return snap, nil
-}
-
-// CommitManualSummaryConfig persists the validated manual summary options and
-// optional capture calendar_series_id atomically inside one transaction before
-// enqueueing async generation so workers never read stale preferences.
-func (s *Service) CommitManualSummaryConfig(
-	ctx context.Context,
-	tenantID, ownerActorID, captureID string,
-	prepared PrepareManualSummaryResult,
-) error {
-	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
-		q := s.queries.WithTx(tx)
-		return commitManualSummaryConfigTx(ctx, q, tenantID, ownerActorID, captureID, prepared, nil)
-	})
-}
-
-func commitManualSummaryConfigTx(
-	ctx context.Context,
-	q *store.Queries,
-	tenantID, ownerActorID, captureID string,
-	prepared PrepareManualSummaryResult,
-	snap *SummaryConfigSnapshot,
-) error {
-	now := pgtype.Timestamptz{Time: time.Now().UTC(), Valid: true}
-	_, err := q.UpsertMeetingSummaryConfig(ctx, store.UpsertMeetingSummaryConfigParams{
-		TenantID:             tenantID,
-		OwnerActorID:         ownerActorID,
-		CaptureSessionID:     captureID,
-		TemplateID:           optionalText(prepared.ExplicitTemplateID),
-		LengthMode:           optionalText(prepared.ExplicitLengthMode),
-		CalendarSeriesID:     optionalText(prepared.CalendarSeriesID),
-		ManualRequestedAt:    now,
-		LastSummaryMemoFused: prepared.MemoFused,
-	})
-	if err != nil {
-		return fmt.Errorf("persist meeting summary config: %w", err)
-	}
-	if prepared.CalendarSeriesID != "" {
-		applied := optionalText(prepared.CalendarSeriesID)
-		if _, err := q.SetCaptureCalendarSeriesID(ctx, store.SetCaptureCalendarSeriesIDParams{
-			CalendarSeriesID: applied,
-			CaptureSessionID: captureID,
-			TenantID:         tenantID,
-		}); err != nil {
-			return fmt.Errorf("sync capture calendar_series_id: %w", err)
-		}
-		if snap != nil {
-			snap.AppliedCalendarSeriesID = applied
-			snap.CaptureSeriesUpdated = true
-		}
-	}
-	return nil
-}
-
-// RestoreSummaryConfig transactionally rolls back both meeting_summary_configs
-// and any guarded capture_sessions.calendar_series_id update after a failed
-// summary enqueue, without ever clearing a concurrent memo-fusion taint flag or
-// clobbering a concurrent SetMeetingSeries mutation.
-func (s *Service) RestoreSummaryConfig(
-	ctx context.Context,
-	tenantID, ownerActorID, captureID string,
-	snap SummaryConfigSnapshot,
-) error {
-	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
-		q := s.queries.WithTx(tx)
-		if snap.CaptureSeriesUpdated && snap.AppliedCalendarSeriesID.Valid {
-			if err := q.RestoreCaptureCalendarSeriesIDGuarded(ctx, store.RestoreCaptureCalendarSeriesIDGuardedParams{
-				PreviousCalendarSeriesID:        snap.CaptureCalendarSeriesID,
-				CaptureSessionID:                captureID,
-				TenantID:                        tenantID,
-				ExpectedCurrentCalendarSeriesID: snap.AppliedCalendarSeriesID,
-			}); err != nil {
-				return fmt.Errorf("restore capture calendar_series_id: %w", err)
-			}
-		}
-		if !snap.Existed {
-			if err := q.DeleteUntaintedMeetingSummaryConfig(ctx, store.DeleteUntaintedMeetingSummaryConfigParams{
-				TenantID:         tenantID,
-				OwnerActorID:     ownerActorID,
-				CaptureSessionID: captureID,
-			}); err != nil {
-				return fmt.Errorf("rollback inserted summary config: %w", err)
-			}
-			if err := q.ClearUncommittedMeetingSummaryConfig(ctx, store.ClearUncommittedMeetingSummaryConfigParams{
-				TenantID:         tenantID,
-				OwnerActorID:     ownerActorID,
-				CaptureSessionID: captureID,
-			}); err != nil {
-				return fmt.Errorf("clear tainted uncommitted summary config: %w", err)
-			}
-			return nil
-		}
-		if err := q.RestoreMeetingSummaryConfig(ctx, store.RestoreMeetingSummaryConfigParams{
-			TenantID:             tenantID,
-			OwnerActorID:         ownerActorID,
-			CaptureSessionID:     captureID,
-			TemplateID:           snap.Row.TemplateID,
-			LengthMode:           snap.Row.LengthMode,
-			CalendarSeriesID:     snap.Row.CalendarSeriesID,
-			ManualRequestedAt:    snap.Row.ManualRequestedAt,
-			LastSummaryMemoFused: snap.Row.LastSummaryMemoFused,
-			UpdatedAt:            snap.Row.UpdatedAt,
-		}); err != nil {
-			return fmt.Errorf("restore meeting summary config: %w", err)
-		}
-		return nil
-	})
-}
-
-// PrepareManualSummaryGeneration validates and persists manual summary options
-// in one call for callers without an external pre-check step.
-func (s *Service) PrepareManualSummaryGeneration(
-	ctx context.Context,
-	tenantID, ownerActorID, captureID string,
-	templateID, lengthMode, calendarSeriesID string,
-) (PrepareManualSummaryResult, error) {
-	prepared, err := s.ValidateManualSummaryGeneration(ctx, tenantID, ownerActorID, captureID, templateID, lengthMode, calendarSeriesID)
-	if err != nil {
-		return PrepareManualSummaryResult{}, err
-	}
-	if err := s.CommitManualSummaryConfig(ctx, tenantID, ownerActorID, captureID, prepared); err != nil {
-		return PrepareManualSummaryResult{}, err
-	}
-	return prepared, nil
 }
 
 // RecordQuickNotesMemoFusion records when a summary/quick-notes run fused
@@ -1770,7 +1492,9 @@ func (s *Service) ResolveQuickNotesContext(ctx context.Context, tenantID, ownerA
 		} else {
 			meetingTitle = "Meeting " + capture.CreatedAt.Time.UTC().Format(time.DateOnly)
 		}
-		if capture.TranscriptStartOffsetMs.Valid && capture.TranscriptEndOffsetMs.Valid && capture.TranscriptEndOffsetMs.Int64 > capture.TranscriptStartOffsetMs.Int64 {
+		if capture.TranscriptStartOffsetMs.Valid && capture.TranscriptEndOffsetMs.Valid &&
+			capture.TranscriptStartOffsetMs.Int64 >= 0 &&
+			capture.TranscriptEndOffsetMs.Int64 > capture.TranscriptStartOffsetMs.Int64 {
 			durationLabel = formatDurationLabel(capture.TranscriptEndOffsetMs.Int64 - capture.TranscriptStartOffsetMs.Int64)
 		}
 		if ws, wsErr := s.buildTranscriptWorkspace(ctx, s.queries, capture, tenantID, ownerActorID); wsErr == nil {
@@ -1954,36 +1678,23 @@ func (s *Service) buildTranscriptWorkspace(
 		r := resolveSegmentSpeaker(seg, bindingsByID, selfProfile, hasExplicitSelf)
 		resolved = append(resolved, r)
 	}
+	explicitBindings := make([]SpeakerBinding, 0, len(bindingRows))
 	for _, b := range bindingRows {
-		if _, seen := speakerCounts[b.SpeakerID]; !seen {
-			speakerOrder = append(speakerOrder, b.SpeakerID)
-		}
-	}
-
-	speakers := make([]SpeakerBinding, 0, len(speakerOrder))
-	for _, spkID := range speakerOrder {
 		sb := SpeakerBinding{
-			SpeakerID:     spkID,
-			FallbackLabel: fallbackSpeakerLabel(spkID),
-			DisplayName:   fallbackSpeakerLabel(spkID),
-			SegmentCount:  speakerCounts[spkID],
+			SpeakerID:         b.SpeakerID,
+			FallbackLabel:     fallbackSpeakerLabel(b.SpeakerID),
+			DisplayName:       b.DisplayName,
+			WikiContactID:     b.WikiContactID.String,
+			ContactDocumentID: b.ContactDocumentID.String,
+			IsSelf:            b.IsSelf,
 		}
-		if bound, ok := bindingsByID[spkID]; ok {
-			sb.DisplayName = bound.DisplayName
-			sb.WikiContactID = bound.WikiContactID.String
-			sb.ContactDocumentID = bound.ContactDocumentID.String
-			sb.IsSelf = bound.IsSelf
-			if bound.UpdatedAt.Valid {
-				ts := bound.UpdatedAt.Time.UTC()
-				sb.UpdatedAt = &ts
-			}
-		} else if !hasExplicitSelf && selfProfile != nil && selfProfile.DefaultSpeakerID == spkID && selfProfile.DisplayName != "" {
-			sb.DisplayName = selfProfile.DisplayName
-			sb.WikiContactID = selfProfile.WikiContactID
-			sb.IsSelf = true
+		if b.UpdatedAt.Valid {
+			ts := b.UpdatedAt.Time.UTC()
+			sb.UpdatedAt = &ts
 		}
-		speakers = append(speakers, sb)
+		explicitBindings = append(explicitBindings, sb)
 	}
+	speakers := ResolveEffectiveSpeakers(speakerOrder, speakerCounts, explicitBindings, selfProfile)
 
 	baseOffsetMS := capture.RequestedTranscriptStartOffsetMs
 	if capture.TranscriptStartOffsetMs.Valid {
@@ -2036,6 +1747,84 @@ func resolveSegmentSpeaker(
 	}
 	res.SpeakerName = fallbackSpeakerLabel(seg.SpeakerID)
 	return res
+}
+
+// ResolveEffectiveSpeakers computes the exact ordered effective speaker list
+// over (segmentSpeakerOrder ∪ explicitBindings) using the same rules as
+// buildTranscriptWorkspace: any explicit binding with IsSelf=true suppresses
+// default SelfSpeakerProfile inheritance for unbound speakers, and zero-segment
+// speakers only appear while an explicit binding exists for them.
+func ResolveEffectiveSpeakers(
+	segmentSpeakerOrder []string,
+	segmentCounts map[string]int,
+	explicitBindings []SpeakerBinding,
+	selfProfile *SelfSpeakerProfile,
+) []SpeakerBinding {
+	bindingsByID := make(map[string]SpeakerBinding, len(explicitBindings))
+	hasExplicitSelf := false
+	for _, b := range explicitBindings {
+		bindingsByID[b.SpeakerID] = b
+		if b.IsSelf {
+			hasExplicitSelf = true
+		}
+	}
+
+	seen := make(map[string]struct{}, len(segmentSpeakerOrder)+len(explicitBindings))
+	speakerOrder := make([]string, 0, len(segmentSpeakerOrder)+len(explicitBindings))
+	for _, spkID := range segmentSpeakerOrder {
+		if spkID == "" {
+			continue
+		}
+		if _, ok := seen[spkID]; ok {
+			continue
+		}
+		seen[spkID] = struct{}{}
+		speakerOrder = append(speakerOrder, spkID)
+	}
+	for _, b := range explicitBindings {
+		if b.SpeakerID == "" {
+			continue
+		}
+		if _, ok := seen[b.SpeakerID]; ok {
+			continue
+		}
+		seen[b.SpeakerID] = struct{}{}
+		speakerOrder = append(speakerOrder, b.SpeakerID)
+	}
+
+	speakers := make([]SpeakerBinding, 0, len(speakerOrder))
+	for _, spkID := range speakerOrder {
+		var sb SpeakerBinding
+		if bound, ok := bindingsByID[spkID]; ok {
+			sb = bound
+			if sb.FallbackLabel == "" {
+				sb.FallbackLabel = fallbackSpeakerLabel(spkID)
+			}
+			sb.SegmentCount = segmentCounts[spkID]
+		} else {
+			sb = ResolveFallbackSpeaker(spkID, hasExplicitSelf, selfProfile)
+			sb.SegmentCount = segmentCounts[spkID]
+		}
+		speakers = append(speakers, sb)
+	}
+	return speakers
+}
+
+// ResolveFallbackSpeaker computes the effective speaker binding for an unbound
+// speaker ID given whether any other speaker holds an explicit per-meeting
+// is_self binding and the owner's SelfSpeakerProfile default.
+func ResolveFallbackSpeaker(speakerID string, hasExplicitSelf bool, selfProfile *SelfSpeakerProfile) SpeakerBinding {
+	sb := SpeakerBinding{
+		SpeakerID:     speakerID,
+		FallbackLabel: fallbackSpeakerLabel(speakerID),
+		DisplayName:   fallbackSpeakerLabel(speakerID),
+	}
+	if !hasExplicitSelf && selfProfile != nil && selfProfile.DefaultSpeakerID == speakerID && selfProfile.DisplayName != "" {
+		sb.DisplayName = selfProfile.DisplayName
+		sb.WikiContactID = selfProfile.WikiContactID
+		sb.IsSelf = true
+	}
+	return sb
 }
 
 func fallbackSpeakerLabel(speakerID string) string {
@@ -2123,182 +1912,4 @@ func (s *Service) resolveTemplateTx(
 		return Template{}, err
 	}
 	return templateFromRow(row)
-}
-
-func memoFromRow(row store.MeetingMemo) Memo {
-	m := Memo{
-		CaptureSessionID: row.CaptureSessionID,
-		MemoMarkdown:     row.MemoMarkdown,
-		Version:          int(row.Version),
-	}
-	if row.UpdatedAt.Valid {
-		ts := row.UpdatedAt.Time.UTC()
-		m.UpdatedAt = &ts
-	}
-	return m
-}
-
-func preferencesFromRow(row store.MeetingWorkspacePreference) WorkspacePreferences {
-	var vars []string
-	_ = json.Unmarshal(row.AutoFormatVariables, &vars)
-	var favs []string
-	_ = json.Unmarshal(row.FavoriteTemplateIds, &favs)
-	prefs := WorkspacePreferences{
-		AutoSummarizeMeetings:    row.AutoSummarizeMeetings,
-		AutoPrepareMeetingBriefs: row.AutoPrepareMeetingBriefs,
-		DefaultTemplateID:        row.DefaultTemplateID,
-		DefaultLengthMode:        LengthMode(row.DefaultLengthMode),
-		AutoFormatInstructions:   row.AutoFormatInstructions,
-		AutoFormatVariables:      normalizeStringSlice(vars),
-		FavoriteTemplateIDs:      normalizeStringSlice(favs),
-	}
-	if row.SelfSpeakerDisplayName.Valid || row.SelfSpeakerDefaultSpeakerID.Valid || row.SelfSpeakerWikiContactID.Valid {
-		prefs.SelfSpeakerProfile = &SelfSpeakerProfile{
-			DisplayName:      row.SelfSpeakerDisplayName.String,
-			DefaultSpeakerID: row.SelfSpeakerDefaultSpeakerID.String,
-			WikiContactID:    row.SelfSpeakerWikiContactID.String,
-		}
-	}
-	if row.UpdatedAt.Valid {
-		ts := row.UpdatedAt.Time.UTC()
-		prefs.UpdatedAt = &ts
-	}
-	return prefs
-}
-
-func templateFromRow(row store.MeetingSummaryTemplate) (Template, error) {
-	var sections []TemplateSection
-	if len(row.Sections) > 0 {
-		if err := json.Unmarshal(row.Sections, &sections); err != nil {
-			return Template{}, fmt.Errorf("decode template sections: %w", err)
-		}
-	}
-	var vars []string
-	if len(row.AllowedVariables) > 0 {
-		if err := json.Unmarshal(row.AllowedVariables, &vars); err != nil {
-			return Template{}, fmt.Errorf("decode template variables: %w", err)
-		}
-	}
-	if sections == nil {
-		sections = []TemplateSection{}
-	}
-	if vars == nil {
-		vars = []string{}
-	}
-	return Template{
-		ID:         row.ID,
-		Slug:       row.Slug,
-		IsBuiltin:  false,
-		IsFavorite: row.IsFavorite,
-		Name: LocalizedText{
-			En:   row.NameEn,
-			ZhCN: row.NameZhCn,
-		},
-		Description: LocalizedText{
-			En:   row.DescriptionEn,
-			ZhCN: row.DescriptionZhCn,
-		},
-		Sections:           sections,
-		PromptInstructions: row.PromptInstructions,
-		AllowedVariables:   vars,
-		DefaultLengthMode:  LengthMode(row.DefaultLengthMode),
-	}, nil
-}
-
-func quickNotesFallbackSummary(raw []byte) (title string, summary string) {
-	if len(raw) == 0 {
-		return "", ""
-	}
-	var notes struct {
-		Title    string `json:"title"`
-		Sections []struct {
-			Heading string   `json:"heading"`
-			Bullets []string `json:"bullets"`
-		} `json:"sections"`
-	}
-	if err := json.Unmarshal(raw, &notes); err != nil {
-		return "", ""
-	}
-	var out strings.Builder
-	for _, sec := range notes.Sections {
-		if strings.TrimSpace(sec.Heading) == "" || len(sec.Bullets) == 0 {
-			continue
-		}
-		if out.Len() > 0 {
-			out.WriteString("\n\n")
-		}
-		out.WriteString("## ")
-		out.WriteString(strings.TrimSpace(sec.Heading))
-		out.WriteString("\n")
-		for _, b := range sec.Bullets {
-			if trimmed := strings.TrimSpace(b); trimmed != "" {
-				out.WriteString("- ")
-				out.WriteString(trimmed)
-				out.WriteString("\n")
-			}
-		}
-	}
-	return strings.TrimSpace(notes.Title), strings.TrimSpace(out.String())
-}
-
-func formatDurationLabel(durationMS int64) string {
-	if durationMS <= 0 {
-		return ""
-	}
-	totalSeconds := durationMS / 1000
-	hours := totalSeconds / 3600
-	minutes := (totalSeconds % 3600) / 60
-	seconds := totalSeconds % 60
-	if hours > 0 {
-		return fmt.Sprintf("%dh %02dm %02ds", hours, minutes, seconds)
-	}
-	return fmt.Sprintf("%dm %02ds", minutes, seconds)
-}
-
-func optionalText(v string) pgtype.Text {
-	trimmed := strings.TrimSpace(v)
-	if trimmed == "" {
-		return pgtype.Text{}
-	}
-	return pgtype.Text{String: trimmed, Valid: true}
-}
-
-func normalizeStringSlice(items []string) []string {
-	out := make([]string, 0, len(items))
-	for _, item := range items {
-		trimmed := strings.TrimSpace(item)
-		if trimmed != "" && !slices.Contains(out, trimmed) {
-			out = append(out, trimmed)
-		}
-	}
-	return out
-}
-
-func normalizeAndValidateSections(items []TemplateSection) ([]TemplateSection, error) {
-	out := make([]TemplateSection, 0, len(items))
-	for _, item := range items {
-		key := strings.TrimSpace(item.Key)
-		headingEn := strings.TrimSpace(item.HeadingEn)
-		headingZhCN := strings.TrimSpace(item.HeadingZhCN)
-		guidance := strings.TrimSpace(item.Guidance)
-		if key == "" || utf8.RuneCountInString(key) > MaxSectionKeyRunes {
-			return nil, fmt.Errorf("%w: section key must be 1..%d characters", ErrInvalidInput, MaxSectionKeyRunes)
-		}
-		if headingEn == "" || utf8.RuneCountInString(headingEn) > MaxSectionHeadingRunes {
-			return nil, fmt.Errorf("%w: section heading_en must be 1..%d characters", ErrInvalidInput, MaxSectionHeadingRunes)
-		}
-		if utf8.RuneCountInString(headingZhCN) > MaxSectionHeadingRunes {
-			return nil, fmt.Errorf("%w: section heading_zh_cn exceeds max length", ErrInvalidInput)
-		}
-		if utf8.RuneCountInString(guidance) > MaxSectionGuidanceRunes {
-			return nil, fmt.Errorf("%w: section guidance exceeds max length", ErrInvalidInput)
-		}
-		out = append(out, TemplateSection{
-			Key:         key,
-			HeadingEn:   headingEn,
-			HeadingZhCN: headingZhCN,
-			Guidance:    guidance,
-		})
-	}
-	return out, nil
 }

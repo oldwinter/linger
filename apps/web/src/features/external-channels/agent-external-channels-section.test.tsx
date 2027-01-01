@@ -6,6 +6,7 @@ import {
   waitFor,
   within,
 } from "@testing-library/react";
+import { StrictMode } from "react";
 import { describe, expect, it } from "vitest";
 
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
@@ -621,5 +622,588 @@ describe("AgentExternalChannelsSection", () => {
     expect(allowPosts).toBe(1);
     expect(bindingPosts).toBe(1);
     expect(revokeDeletes).toBe(1);
+  });
+
+  it("wraps long unbreakable workspace_id descriptions and deduplicates rapid toggleBinding PATCH clicks in StrictMode", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const longWorkspaceId =
+      "ws_extremely_long_unbreakable_workspace_identifier_9876543210abcdef";
+    let enabled = false;
+    let patchCalls = 0;
+    let resolvePatch!: () => void;
+    let failNextPatch = false;
+
+    runtime.server
+      .on(
+        "GET",
+        "/v0/tenants/{tenantId}/agents/{agentId}/external-channels",
+        () => ({
+          items: [
+            {
+              agent_id: "agent-codex",
+              created_at: "2026-12-01T00:00:00Z",
+              credentials: { has_signing_secret: true },
+              enabled,
+              id: "binding-long-ws",
+              provider: "slack" as const,
+              relay_route_id: "route-long-ws-1234567890",
+              tenant_id: runtime.seed.tenant.id,
+              updated_at: "2026-12-01T00:00:00Z",
+              workspace_id: longWorkspaceId,
+              workspace_name: "Enterprise Slack",
+            },
+          ],
+        }),
+      )
+      .on(
+        "PATCH",
+        "/v0/tenants/{tenantId}/agents/{agentId}/external-channels/{bindingId}",
+        async () => {
+          patchCalls += 1;
+          await new Promise<void>((resolve) => {
+            resolvePatch = resolve;
+          });
+          if (failNextPatch) {
+            return new Response(
+              JSON.stringify({
+                error: { code: "INTERNAL", message: "Toggle failed" },
+              }),
+              {
+                status: 500,
+                headers: { "content-type": "application/json" },
+              },
+            );
+          }
+          enabled = !enabled;
+          return {
+            agent_id: "agent-codex",
+            created_at: "2026-12-01T00:00:00Z",
+            credentials: { has_signing_secret: true },
+            enabled,
+            id: "binding-long-ws",
+            provider: "slack" as const,
+            relay_route_id: "route-long-ws-1234567890",
+            tenant_id: runtime.seed.tenant.id,
+            updated_at: "2026-12-01T00:00:00Z",
+            workspace_id: longWorkspaceId,
+            workspace_name: "Enterprise Slack",
+          };
+        },
+      );
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <StrictMode>
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <AgentExternalChannelsSection
+              agentId="agent-codex"
+              tenantId="tenant-northstar"
+            />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </StrictMode>,
+    );
+
+    const description = await screen.findByText(new RegExp(longWorkspaceId));
+    expect(description.className).toContain("min-w-0");
+    expect(description.className).toContain("[overflow-wrap:anywhere]");
+
+    const toggleButton = screen.getByRole("button", {
+      name: "Enable Enterprise Slack",
+    });
+    expect(toggleButton.parentElement?.className).toContain("shrink-0");
+
+    // Rapid double-click fires strictly 1 PATCH.
+    fireEvent.click(toggleButton);
+    fireEvent.click(toggleButton);
+    await waitFor(() => expect(patchCalls).toBe(1));
+    resolvePatch();
+
+    const disableButton = await screen.findByRole("button", {
+      name: "Disable Enterprise Slack",
+    });
+    expect(patchCalls).toBe(1);
+
+    // Failed PATCH unlocks cleanly so the user can retry.
+    failNextPatch = true;
+    fireEvent.click(disableButton);
+    fireEvent.click(disableButton);
+    await waitFor(() => expect(patchCalls).toBe(2));
+    resolvePatch();
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      /Toggle failed|server/i,
+    );
+
+    failNextPatch = false;
+    fireEvent.click(
+      screen.getByRole("button", { name: "Disable Enterprise Slack" }),
+    );
+    await waitFor(() => expect(patchCalls).toBe(3));
+    resolvePatch();
+    expect(
+      await screen.findByRole("button", { name: "Enable Enterprise Slack" }),
+    ).toBeVisible();
+  });
+
+  it("keeps Binding A Toggle and Remove disabled while A PATCH is pending even after concurrent Binding B settles first (real TanStack Query + StrictMode)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const stateById: Record<string, boolean> = {
+      "binding-a": false,
+      "binding-b": false,
+    };
+    const resolvers = new Map<string, () => void>();
+    const patchCounts: Record<string, number> = {
+      "binding-a": 0,
+      "binding-b": 0,
+    };
+    let deleteCalls = 0;
+
+    runtime.server
+      .on(
+        "GET",
+        "/v0/tenants/{tenantId}/agents/{agentId}/external-channels",
+        () => ({
+          items: [
+            {
+              agent_id: "agent-codex",
+              created_at: "2026-12-01T00:00:00Z",
+              credentials: { has_signing_secret: true },
+              enabled: stateById["binding-a"]!,
+              id: "binding-a",
+              provider: "slack" as const,
+              relay_route_id: "route-a",
+              tenant_id: runtime.seed.tenant.id,
+              updated_at: "2026-12-01T00:00:00Z",
+              workspace_id: "T_ALPHA",
+              workspace_name: "Alpha Team",
+            },
+            {
+              agent_id: "agent-codex",
+              created_at: "2026-12-01T00:00:00Z",
+              credentials: { has_signing_secret: true },
+              enabled: stateById["binding-b"]!,
+              id: "binding-b",
+              provider: "github" as const,
+              relay_route_id: "route-b",
+              tenant_id: runtime.seed.tenant.id,
+              updated_at: "2026-12-01T00:00:00Z",
+              workspace_id: "org/beta",
+              workspace_name: "Beta Org",
+            },
+          ],
+        }),
+      )
+      .on(
+        "PATCH",
+        "/v0/tenants/{tenantId}/agents/{agentId}/external-channels/{bindingId}",
+        async ({ params }) => {
+          const id = params.bindingId!;
+          patchCounts[id] = (patchCounts[id] ?? 0) + 1;
+          await new Promise<void>((resolve) => {
+            resolvers.set(id, resolve);
+          });
+          stateById[id] = !stateById[id];
+          return {
+            agent_id: "agent-codex",
+            created_at: "2026-12-01T00:00:00Z",
+            credentials: { has_signing_secret: true },
+            enabled: stateById[id],
+            id,
+            provider: id === "binding-a" ? "slack" : "github",
+            relay_route_id: id === "binding-a" ? "route-a" : "route-b",
+            tenant_id: runtime.seed.tenant.id,
+            updated_at: "2026-12-01T00:00:00Z",
+            workspace_id: id === "binding-a" ? "T_ALPHA" : "org/beta",
+            workspace_name: id === "binding-a" ? "Alpha Team" : "Beta Org",
+          };
+        },
+      )
+      .on(
+        "DELETE",
+        "/v0/tenants/{tenantId}/agents/{agentId}/external-channels/{bindingId}",
+        () => {
+          deleteCalls += 1;
+          return { ok: true };
+        },
+      );
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <StrictMode>
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <AgentExternalChannelsSection
+              agentId="agent-codex"
+              tenantId="tenant-northstar"
+            />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </StrictMode>,
+    );
+
+    const toggleA = await screen.findByRole("button", {
+      name: "Enable Alpha Team",
+    });
+    const toggleB = screen.getByRole("button", { name: "Enable Beta Org" });
+    const removeA = screen.getByRole("button", {
+      name: "Disconnect Alpha Team",
+    });
+
+    // Fire toggles for both A and B in the same turn.
+    fireEvent.click(toggleA);
+    fireEvent.click(toggleB);
+    await waitFor(() => {
+      expect(patchCounts["binding-a"]).toBe(1);
+      expect(patchCounts["binding-b"]).toBe(1);
+    });
+
+    // Resolve B first -> B unlocks, while A's Toggle AND Remove MUST remain disabled!
+    resolvers.get("binding-b")?.();
+    expect(
+      await screen.findByRole("button", { name: "Disable Beta Org" }),
+    ).not.toBeDisabled();
+    expect(toggleA).toBeDisabled();
+    expect(removeA).toBeDisabled();
+
+    // Attempting to click Remove A while A's PATCH is pending does not open confirm or DELETE.
+    fireEvent.click(removeA);
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(deleteCalls).toBe(0);
+
+    // Resolve A -> A unlocks cleanly.
+    resolvers.get("binding-a")?.();
+    expect(
+      await screen.findByRole("button", { name: "Disable Alpha Team" }),
+    ).not.toBeDisabled();
+    expect(
+      screen.getByRole("button", { name: "Disconnect Alpha Team" }),
+    ).not.toBeDisabled();
+  });
+
+  it("preserves binding A failure alert when concurrent binding B toggle succeeds in StrictMode", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const pending = new Map<
+      string,
+      { resolve: (result: "ok" | "fail") => void }
+    >();
+    const enabledById: Record<string, boolean> = {
+      "binding-a": false,
+      "binding-b": false,
+    };
+
+    runtime.server
+      .on(
+        "GET",
+        "/v0/tenants/{tenantId}/agents/{agentId}/external-channels",
+        () => ({
+          items: [
+            {
+              agent_id: "agent-codex",
+              created_at: "2026-12-01T00:00:00Z",
+              credentials: { has_signing_secret: true },
+              enabled: enabledById["binding-a"]!,
+              id: "binding-a",
+              provider: "slack" as const,
+              relay_route_id: "route-a",
+              tenant_id: runtime.seed.tenant.id,
+              updated_at: "2026-12-01T00:00:00Z",
+              workspace_id: "T_ALPHA",
+              workspace_name: "Alpha Team",
+            },
+            {
+              agent_id: "agent-codex",
+              created_at: "2026-12-01T00:00:00Z",
+              credentials: { has_signing_secret: true },
+              enabled: enabledById["binding-b"]!,
+              id: "binding-b",
+              provider: "github" as const,
+              relay_route_id: "route-b",
+              tenant_id: runtime.seed.tenant.id,
+              updated_at: "2026-12-01T00:00:00Z",
+              workspace_id: "org/beta",
+              workspace_name: "Beta Org",
+            },
+          ],
+        }),
+      )
+      .on(
+        "PATCH",
+        "/v0/tenants/{tenantId}/agents/{agentId}/external-channels/{bindingId}",
+        async ({ params }) => {
+          const id = params.bindingId!;
+          const outcome = await new Promise<"ok" | "fail">((resolve) => {
+            pending.set(id, { resolve });
+          });
+          if (outcome === "fail") {
+            return new Response(
+              JSON.stringify({
+                error: {
+                  code: "CONFLICT",
+                  message: "Alpha toggle rejected",
+                },
+              }),
+              {
+                headers: { "content-type": "application/json" },
+                status: 409,
+              },
+            );
+          }
+          enabledById[id] = !enabledById[id];
+          return {
+            agent_id: "agent-codex",
+            created_at: "2026-12-01T00:00:00Z",
+            credentials: { has_signing_secret: true },
+            enabled: enabledById[id],
+            id,
+            provider: id === "binding-a" ? "slack" : "github",
+            relay_route_id: id === "binding-a" ? "route-a" : "route-b",
+            tenant_id: runtime.seed.tenant.id,
+            updated_at: "2026-12-01T00:00:00Z",
+            workspace_id: id === "binding-a" ? "T_ALPHA" : "org/beta",
+            workspace_name: id === "binding-a" ? "Alpha Team" : "Beta Org",
+          };
+        },
+      );
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <StrictMode>
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <AgentExternalChannelsSection
+              agentId="agent-codex"
+              tenantId="tenant-northstar"
+            />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </StrictMode>,
+    );
+
+    const toggleA = await screen.findByRole("button", {
+      name: "Enable Alpha Team",
+    });
+    const toggleB = screen.getByRole("button", { name: "Enable Beta Org" });
+
+    fireEvent.click(toggleA);
+    fireEvent.click(toggleB);
+    await waitFor(() => {
+      expect(pending.has("binding-a")).toBe(true);
+      expect(pending.has("binding-b")).toBe(true);
+    });
+
+    // Reject A and observe A's error alert.
+    pending.get("binding-a")?.resolve("fail");
+    expect(
+      await screen.findByTestId("binding-error-binding-a"),
+    ).toHaveTextContent("Alpha toggle rejected");
+
+    // Resolve B -> B succeeds, and A's error alert MUST remain visible!
+    pending.get("binding-b")?.resolve("ok");
+    expect(
+      await screen.findByRole("button", { name: "Disable Beta Org" }),
+    ).toBeVisible();
+    expect(screen.getByTestId("binding-error-binding-a")).toHaveTextContent(
+      "Alpha toggle rejected",
+    );
+  });
+
+  it("handles prototype-property binding IDs such as __proto__ safely without crashing in StrictMode", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/agents/{agentId}/external-channels",
+      () => ({
+        items: [
+          {
+            agent_id: "agent-codex",
+            created_at: "2026-12-01T00:00:00Z",
+            credentials: { has_signing_secret: true },
+            enabled: false,
+            id: "__proto__",
+            provider: "slack" as const,
+            relay_route_id: "route-proto",
+            tenant_id: runtime.seed.tenant.id,
+            updated_at: "2026-12-01T00:00:00Z",
+            workspace_id: "T_PROTO",
+            workspace_name: "Proto Workspace",
+          },
+        ],
+      }),
+    );
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <StrictMode>
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <AgentExternalChannelsSection
+              agentId="agent-codex"
+              tenantId="tenant-northstar"
+            />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </StrictMode>,
+    );
+
+    expect(
+      await screen.findByRole("button", { name: "Enable Proto Workspace" }),
+    ).toBeVisible();
+    expect(screen.queryByTestId("binding-error-__proto__")).toBeNull();
+  });
+
+  it("keeps create-binding failure alert visible if the form is collapsed while POST is pending in StrictMode", async () => {
+    const runtime = createTestTeamHubRuntime();
+    let rejectCreate!: () => void;
+
+    runtime.server
+      .on(
+        "GET",
+        "/v0/tenants/{tenantId}/agents/{agentId}/external-channels",
+        () => ({ items: [] }),
+      )
+      .on(
+        "POST",
+        "/v0/tenants/{tenantId}/agents/{agentId}/external-channels",
+        async () => {
+          await new Promise<void>((resolve) => {
+            rejectCreate = resolve;
+          });
+          return new Response(
+            JSON.stringify({
+              error: {
+                code: "CONFLICT",
+                message: "Workspace already connected",
+              },
+            }),
+            {
+              headers: { "content-type": "application/json" },
+              status: 409,
+            },
+          );
+        },
+      );
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <StrictMode>
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <AgentExternalChannelsSection
+              agentId="agent-codex"
+              tenantId="tenant-northstar"
+            />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </StrictMode>,
+    );
+
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Connect channel" }),
+    );
+    const workspaceInput = screen.getByLabelText("Workspace / repo / org ID");
+    fireEvent.change(workspaceInput, { target: { value: "T_COLLAPSE" } });
+    fireEvent.submit(workspaceInput.closest("form")!);
+    await waitFor(() => expect(rejectCreate).toBeDefined());
+
+    // Collapse the create form while POST is still in flight.
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(
+      screen.queryByLabelText("Workspace / repo / org ID"),
+    ).not.toBeInTheDocument();
+
+    // Reject POST -> failure alert MUST render visibly outside the collapsed form!
+    rejectCreate();
+    expect(await screen.findByTestId("create-binding-error")).toHaveTextContent(
+      "Workspace already connected",
+    );
+  });
+
+  it("ignores null, primitive, and malformed items across external askers, bindings, and threads without crashing", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server
+      .on(
+        "GET",
+        "/v0/tenants/{tenantId}/agents/{agentId}/external-askers",
+        () => ({
+          active_count: Number.NaN,
+          items: [
+            null,
+            undefined,
+            42,
+            {},
+            { id: "   " },
+            { id: "asker-minimal" },
+          ],
+          max_active: null,
+        }),
+      )
+      .on(
+        "GET",
+        "/v0/tenants/{tenantId}/agents/{agentId}/external-channels",
+        () => ({
+          items: [
+            null,
+            "corrupted",
+            {},
+            { id: "" },
+            { id: "binding-minimal", credentials: null },
+          ],
+        }),
+      )
+      .on(
+        "GET",
+        "/v0/tenants/{tenantId}/agents/{agentId}/external-threads",
+        () => ({
+          items: [null, {}, { id: "link-minimal", deep_link: "not-an-object" }],
+        }),
+      );
+
+    renderSection(runtime);
+
+    expect(await screen.findByText("asker-minimal")).toBeVisible();
+    expect(screen.getByText("binding-minimal")).toBeVisible();
+    expect(screen.getByText("link-minimal")).toBeVisible();
+    expect(screen.getByText("0 / 200 active")).toBeVisible();
+    expect(screen.queryByText(/undefined/i)).toBeNull();
+  });
+
+  it("rejects fractional active_count and max_active values instead of displaying decimal counts", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server
+      .on(
+        "GET",
+        "/v0/tenants/{tenantId}/agents/{agentId}/external-askers",
+        () => ({
+          active_count: 0.5,
+          items: [],
+          max_active: 3.25,
+        }),
+      )
+      .on(
+        "GET",
+        "/v0/tenants/{tenantId}/agents/{agentId}/external-channels",
+        () => ({ items: [] }),
+      )
+      .on(
+        "GET",
+        "/v0/tenants/{tenantId}/agents/{agentId}/external-threads",
+        () => ({ items: [] }),
+      );
+
+    renderSection(runtime);
+
+    expect(await screen.findByText("0 / 200 active")).toBeVisible();
+    expect(screen.queryByText(/0\.5|3\.25/)).toBeNull();
   });
 });

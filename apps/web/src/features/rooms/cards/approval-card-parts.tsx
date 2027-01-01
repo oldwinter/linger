@@ -102,6 +102,8 @@ const subtleControl =
 
 /** Editing a denial replaces every approval action until the editor closes. */
 export function DecisionActions({
+  approveDisabled: externalApproveDisabled = false,
+  approveDisabledReason,
   approveLabel,
   approveRisk,
   denyLabel,
@@ -113,6 +115,8 @@ export function DecisionActions({
   reasonMode,
   remember,
 }: {
+  approveDisabled?: boolean;
+  approveDisabledReason?: string;
   approveLabel: string;
   approveRisk?: VoiceRisk;
   denyLabel: string;
@@ -141,12 +145,15 @@ export function DecisionActions({
     reason ? cardsMessages.continueReason : cardsMessages.addReason,
   );
   const approveBlocked = Boolean(approvalUx?.approveBlocked);
-  const approveDisabled = disabled || approveBlocked;
-  const approveGuardTitle = approvalUx?.cooldownActive
-    ? t(approvalUxMessages.cooldownGuardedHint)
-    : approvalUx?.requiresExpandBeforeApprove
-      ? t(approvalUxMessages.expandToReviewHint)
-      : undefined;
+  const approveDisabled =
+    disabled || approveBlocked || Boolean(externalApproveDisabled);
+  const approveGuardTitle = externalApproveDisabled
+    ? approveDisabledReason
+    : approvalUx?.cooldownActive
+      ? t(approvalUxMessages.cooldownGuardedHint)
+      : approvalUx?.requiresExpandBeforeApprove
+        ? t(approvalUxMessages.expandToReviewHint)
+        : undefined;
 
   const triggerPrimaryApprove = () => {
     if (approveDisabled) return;

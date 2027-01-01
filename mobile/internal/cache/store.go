@@ -105,7 +105,7 @@ func (s *Store) Close() error {
 // latestCacheSchemaVersion is the highest schema_migrations version applied by
 // Store.migrate. Keep in lockstep with every migration step below; enforced by
 // TestLatestCacheSchemaVersionMatchesMigrations.
-const latestCacheSchemaVersion int64 = 5
+const latestCacheSchemaVersion int64 = 6
 
 func (s *Store) migrate(ctx context.Context) error {
 	// Fast path for already-migrated databases: skip DDL parsing and write
@@ -378,6 +378,21 @@ func (s *Store) migrate(ctx context.Context) error {
 		}
 		if err := s.db.Transaction(ctx, v5); err != nil {
 			return fmt.Errorf("cache: migrate v5: %w", err)
+		}
+	}
+	// Migration v6: workspace-scoped room draft & quote-provenance persistence
+	// so retracted quotes remain strippable across app relaunches.
+	if !applied[6] {
+		v6 := []Statement{
+			{SQL: `CREATE TABLE IF NOT EXISTS room_draft_meta (
+				room_id TEXT PRIMARY KEY,
+				payload_json TEXT NOT NULL,
+				updated_at TEXT NOT NULL
+			)`},
+			{SQL: `INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (6, ?)`, Args: []any{time.Now().UTC().Format(time.RFC3339)}},
+		}
+		if err := s.db.Transaction(ctx, v6); err != nil {
+			return fmt.Errorf("cache: migrate v6: %w", err)
 		}
 	}
 	return nil
@@ -862,6 +877,9 @@ func (s *Store) ListOutboxByKind(ctx context.Context, kind string) ([]OutboxItem
 
 // AckOutbox removes a successfully delivered outbox entry.
 func (s *Store) AckOutbox(ctx context.Context, id int64) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	err := s.db.Execute(ctx, `DELETE FROM outbox_queue WHERE id = ?`, id)
 	return err
 }
@@ -878,7 +896,7 @@ func (s *Store) DrainOutbox(ctx context.Context, sendFn func(context.Context, Ou
 	if err != nil {
 		return 0, err
 	}
-	return s.drainItems(ctx, items, sendFn, false)
+	return s.drainItems(ctx, items, sendFn, false, nil)
 }
 
 // DrainOutboxByKind replays ONLY queued items matching kind in FIFO order, leaving
@@ -888,7 +906,7 @@ func (s *Store) DrainOutboxByKind(ctx context.Context, kind string, sendFn func(
 	if err != nil {
 		return 0, err
 	}
-	return s.drainItems(ctx, items, sendFn, false)
+	return s.drainItems(ctx, items, sendFn, false, nil)
 }
 
 // DrainOutboxForTarget leaves other tenants untouched. Keep recoverable user
@@ -899,7 +917,7 @@ func (s *Store) DrainOutboxForTarget(ctx context.Context, kind, target string, s
 		return 0, err
 	}
 	items = slices.DeleteFunc(items, func(item OutboxItem) bool { return item.TargetID != target })
-	return s.drainItems(ctx, items, sendFn, true)
+	return s.drainItems(ctx, items, sendFn, true, nil)
 }
 
 // DrainOutboxFiltered replays only outbox items of kind for which matchFn returns true,
@@ -910,6 +928,18 @@ func (s *Store) DrainOutboxFiltered(
 	matchFn func(OutboxItem) bool,
 	sendFn func(context.Context, OutboxItem) error,
 ) (int, error) {
+	return s.DrainOutboxFilteredWithAck(ctx, kind, matchFn, sendFn, nil)
+}
+
+// DrainOutboxFilteredWithAck behaves like DrainOutboxFiltered and invokes onAck
+// strictly after AckOutbox succeeds and deletes the SQLite row.
+func (s *Store) DrainOutboxFilteredWithAck(
+	ctx context.Context,
+	kind string,
+	matchFn func(OutboxItem) bool,
+	sendFn func(context.Context, OutboxItem) error,
+	onAck func(OutboxItem),
+) (int, error) {
 	items, err := s.ListOutboxByKind(ctx, kind)
 	if err != nil {
 		return 0, err
@@ -917,7 +947,7 @@ func (s *Store) DrainOutboxFiltered(
 	if matchFn != nil {
 		items = slices.DeleteFunc(items, func(item OutboxItem) bool { return !matchFn(item) })
 	}
-	return s.drainItems(ctx, items, sendFn, false)
+	return s.drainItems(ctx, items, sendFn, false, onAck)
 }
 
 // ErrSkipOutboxItem excludes an item belonging to a different scope
@@ -948,7 +978,13 @@ func PermanentOutboxError(err error) error {
 	return fmt.Errorf("%w: %v", ErrPermanentOutboxFailure, err)
 }
 
-func (s *Store) drainItems(ctx context.Context, items []OutboxItem, sendFn func(context.Context, OutboxItem) error, retainOnExhaustion bool) (sent int, err error) {
+func (s *Store) drainItems(
+	ctx context.Context,
+	items []OutboxItem,
+	sendFn func(context.Context, OutboxItem) error,
+	retainOnExhaustion bool,
+	onAck func(OutboxItem),
+) (sent int, err error) {
 	var lastErr error
 	for _, item := range items {
 		if ctx.Err() != nil {
@@ -966,6 +1002,9 @@ func (s *Store) drainItems(ctx context.Context, items []OutboxItem, sendFn func(
 				if err := s.AckOutbox(ctx, item.ID); err != nil {
 					return sent, err
 				}
+				if onAck != nil {
+					onAck(item)
+				}
 				lastErr = sendErr
 				continue
 			}
@@ -980,6 +1019,9 @@ func (s *Store) drainItems(ctx context.Context, items []OutboxItem, sendFn func(
 		}
 		if ackErr := s.AckOutbox(ctx, item.ID); ackErr != nil {
 			return sent, ackErr
+		}
+		if onAck != nil {
+			onAck(item)
 		}
 		sent++
 	}

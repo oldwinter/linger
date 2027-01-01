@@ -14,7 +14,7 @@
     "duplicateKeyError": "已存在同名属性。",
     "editBlockAria": "编辑当前段落",
     "editCellAria": "编辑表格单元格",
-    "emptyDocumentPlaceholder": "点击此处开始输入内容…",
+    "emptyDocumentPlaceholder": "开始写作…",
     "expandProperties": "展开属性",
     "externalImageBlocked": "外部图片未自动加载",
     "finishEditing": "完成",

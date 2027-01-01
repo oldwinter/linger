@@ -1,5 +1,5 @@
 import { useQueryClient } from "@tanstack/react-query";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { useNavigate } from "react-router";
 
 import { Button } from "@/components/ui/button";
@@ -10,6 +10,7 @@ import { teamHubData } from "@/features/teamhub/teamhub-api";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 import type { TeamHubDocumentPlacementNode } from "@/features/teamhub/teamhub-types";
 import { useT } from "@/i18n/use-translation";
+import { formatSafeUiError } from "@/lib/safe-error-detail";
 
 import type { LibraryRowDocument } from "./library-document-results";
 import {
@@ -28,9 +29,11 @@ export function useCopyToMyDocuments(client: TeamHubClient, tenantId: string) {
     useState<LibraryRowDocument | null>(null);
   const [copyPending, setCopyPending] = useState(false);
   const [copyError, setCopyError] = useState<string | null>(null);
+  const copyInFlightRef = useRef(false);
 
   async function copyToMyDocuments(targetFolderId?: string) {
-    if (!copyingDocument || copyPending) return;
+    if (!copyingDocument || copyInFlightRef.current || copyPending) return;
+    copyInFlightRef.current = true;
     setCopyPending(true);
     setCopyError(null);
     try {
@@ -40,6 +43,15 @@ export function useCopyToMyDocuments(client: TeamHubClient, tenantId: string) {
           body: targetFolderId ? { target_folder_id: targetFolderId } : {},
         }),
       );
+      if (
+        !duplicate ||
+        typeof duplicate !== "object" ||
+        Array.isArray(duplicate) ||
+        typeof duplicate.id !== "string" ||
+        !duplicate.id.trim()
+      ) {
+        throw new Error(t(m.documentNotCopied));
+      }
       await Promise.all([
         queryClient.invalidateQueries({
           queryKey: myDocumentTreeQueryKey(tenantId),
@@ -54,11 +66,10 @@ export function useCopyToMyDocuments(client: TeamHubClient, tenantId: string) {
       );
     } catch (copyDocumentError) {
       setCopyError(
-        copyDocumentError instanceof Error
-          ? copyDocumentError.message
-          : t(m.documentNotCopied),
+        formatSafeUiError(copyDocumentError, t(m.documentNotCopied)),
       );
     } finally {
+      copyInFlightRef.current = false;
       setCopyPending(false);
     }
   }
@@ -69,6 +80,7 @@ export function useCopyToMyDocuments(client: TeamHubClient, tenantId: string) {
       setCopyingDocument(document);
     },
     cancelCopy: () => {
+      if (copyInFlightRef.current || copyPending) return;
       setCopyError(null);
       setCopyingDocument(null);
     },
@@ -98,19 +110,17 @@ export function CopyToMyDocumentsDialog({
 }) {
   const t = useT();
   const [targetId, setTargetId] = useState("__root__");
-  const close = () => {
-    if (!pending) onCancel();
-  };
   return (
     <ModalDialog
-      closeOnBackdrop={!pending}
+      closeDisabled={pending}
+      closeOnBackdrop
       description={document.title}
-      onClose={close}
+      onClose={onCancel}
       size="sm"
       title={t(m.copyToMyDocuments)}
       footer={
         <>
-          <Button disabled={pending} onClick={close} tone="secondary">
+          <Button disabled={pending} onClick={onCancel} tone="secondary">
             {t(commonMessages.cancel)}
           </Button>
           <Button

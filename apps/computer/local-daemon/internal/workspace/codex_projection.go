@@ -22,6 +22,7 @@ import (
 // The caller resolves the user identity and holds the Runtime home lease.
 // No process environment is consulted to choose a source home.
 type CodexHomeOptions struct {
+	PluginSkillRoot                    string
 	SharedHome, UserHome, CodexVersion string
 	WorkingDirectory                   string
 	CodexCustomArgs                    []string
@@ -235,7 +236,7 @@ func PrepareCodexHome(home string, opts CodexHomeOptions, logger *slog.Logger) (
 		// Compute skills and merged disable rules BEFORE publishing config.toml
 		// so no stripped intermediate config.toml is ever written to disk, and
 		// fail closed if scanning or stale-link cleanup fails.
-		syncResult, syncErr := syncCodexSkills(skillsRoot, home, opts.SharedHome, userHome, opts.WorkingDirectory, config, logger)
+		syncResult, syncErr := syncCodexSkills(skillsRoot, home, opts.SharedHome, userHome, opts.WorkingDirectory, opts.PluginSkillRoot, config, logger)
 		if syncErr != nil {
 			sanitizedErr := sanitizeCodexSkillSyncError(syncErr)
 			if logger != nil {
@@ -642,19 +643,19 @@ func readProjectionSource(path string) ([]byte, error) {
 }
 
 func openExistingProjectionRoot(path string) (*os.Root, error) {
-	named, err := os.Lstat(path)
+	named, err := lstatSkillPath(path)
 	if err != nil {
 		return nil, err
 	}
 	if isDirectoryLinkMode(named.Mode()) || !named.IsDir() {
 		return nil, errors.New("Runtime home must remain a real directory")
 	}
-	root, err := os.OpenRoot(path)
+	root, err := openSkillRoot(path)
 	if err != nil {
 		return nil, err
 	}
 	opened, e1 := root.Stat(".")
-	rechecked, e2 := os.Lstat(path)
+	rechecked, e2 := lstatSkillPath(path)
 	if e1 != nil || e2 != nil || isDirectoryLinkMode(rechecked.Mode()) || !rechecked.IsDir() || !os.SameFile(opened, named) || !os.SameFile(opened, rechecked) {
 		_ = root.Close()
 		return nil, errors.New("Runtime home must remain the same real directory")

@@ -29,7 +29,10 @@ import { spokenRoomFace } from "@/features/rooms/members/room-spoken-face";
 import { airgapCapsuleMessages } from "@/features/airgap/airgap-capsule.messages";
 import { settingsMessages } from "@/features/settings/settings.messages";
 import { settingsToolsMessages } from "@/features/settings/tools-lingerx/settings-tools.messages";
-import { SETTINGS_TOOLS_REGISTRY } from "@/features/settings/tools-lingerx/tools-registry";
+import {
+  DEFAULT_SETTINGS_TOOL_ID,
+  SETTINGS_TOOLS_REGISTRY,
+} from "@/features/settings/tools-lingerx/tools-registry";
 import { markdownPlainText } from "@/features/teamhub/markdown-plain-text";
 import type {
   TeamHubDocument,
@@ -197,7 +200,6 @@ const EVERYDAY_PRODUCT_PLACE_IDS: ReadonlySet<string> = new Set([
   "studio",
   "briefing",
   "dashboard",
-  "moments",
 ]);
 
 /**
@@ -289,7 +291,7 @@ export function buildSearchPlaces(
         "\u6269\u5c55",
         "\u8bbe\u7f6e",
       ],
-      path: `/t/${encodedTenant}/settings/tools/computer-use`,
+      path: `/t/${encodedTenant}/settings/tools/${DEFAULT_SETTINGS_TOOL_ID}`,
       title: t(settingsToolsMessages.navTools),
     },
     ...SETTINGS_TOOLS_REGISTRY.map((tool) => ({

@@ -145,3 +145,123 @@ const WINDOWS_RESERVED_NAME =
 export function isWindowsReservedName(segment: string): boolean {
   return WINDOWS_RESERVED_NAME.test(segment);
 }
+
+const STRICT_HTTPS_AUTHORITY_PREFIX = /^https:\/\/[^/?#@\\]+/iu;
+const STRICT_HTTPS_AUTHORITY_AT = /^https:\/\/[^/?#]*@/iu;
+
+function hasUrlControlCharacters(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || (code >= 0x7f && code <= 0x9f)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Restrict user-facing authorization links to strict double-slash external
+// HTTPS DNS names with no control characters, backslashes, or authority credentials.
+// URL normalizes alternate IPv4 forms. This is not a server-side network policy.
+export function authorizationLink(
+  value?: unknown,
+  currentHost?: string,
+): URL | undefined {
+  if (typeof value !== "string") return;
+  if (hasUrlControlCharacters(value)) return;
+  if (value.includes("\\")) return;
+  const trimmed = value.trim();
+  if (!trimmed) return;
+  if (!STRICT_HTTPS_AUTHORITY_PREFIX.test(trimmed)) return;
+  if (STRICT_HTTPS_AUTHORITY_AT.test(trimmed)) return;
+  if (!URL.canParse(trimmed)) return;
+  const url = new URL(trimmed);
+  const host = url.hostname.replace(/\.+$/u, "");
+  const normalizedCurrentHost =
+    typeof currentHost === "string"
+      ? currentHost.replace(/\.+$/u, "").toLowerCase()
+      : undefined;
+  if (
+    url.protocol === "https:" &&
+    url.hostname.length > 0 &&
+    !url.username &&
+    !url.password &&
+    url.origin !== "null" &&
+    host !== normalizedCurrentHost &&
+    /^[a-z0-9.-]+\.[a-z][a-z0-9-]+$/u.test(host) &&
+    !/\.(?:local|localhost|internal|localdomain)$/u.test(host)
+  )
+    return url;
+}
+
+export type OmlxDescriptorProviderClassification =
+  | { readonly kind: "omlx" }
+  | { readonly kind: "non_chat_provider"; readonly provider: string }
+  | { readonly kind: "invalid" };
+
+const NON_SPACE_PROVIDER_WHITESPACE_RE = /[^\S ]/u;
+
+function hasDisallowedProviderChars(value: string): boolean {
+  if (NON_SPACE_PROVIDER_WHITESPACE_RE.test(value)) {
+    return true;
+  }
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || (code >= 0x7f && code <= 0x9f) || code === 0xfeff) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isLocalMlxChatProvider(normalized: string): boolean {
+  if (
+    normalized === "omlx" ||
+    normalized === "mlx" ||
+    normalized === "mlx-lm" ||
+    normalized === "mlx_lm" ||
+    normalized.startsWith("omlx-") ||
+    normalized.startsWith("localmodels-lib-omlx")
+  ) {
+    return true;
+  }
+  if (normalized === "localmodels-lib-mlx") {
+    return true;
+  }
+  if (normalized.startsWith("localmodels-lib-mlx-")) {
+    return (
+      !normalized.startsWith("localmodels-lib-mlx-audio") &&
+      !normalized.startsWith("localmodels-lib-mlx-video")
+    );
+  }
+  return false;
+}
+
+/**
+ * Classifies the `provider` field of a v1 `omlx-runtime.json` descriptor.
+ * Reserves the legacy oMLX default strictly for an omitted (`undefined`)
+ * `provider` field; accepts `"omlx"` and `"mlx"` local chat variants while
+ * rejecting explicit empty or whitespace-only strings, `null`, non-strings,
+ * and control characters.
+ */
+export function classifyOmlxDescriptorProvider(
+  rawProvider: unknown,
+): OmlxDescriptorProviderClassification {
+  if (rawProvider === undefined) {
+    return { kind: "omlx" };
+  }
+  if (
+    typeof rawProvider !== "string" ||
+    hasDisallowedProviderChars(rawProvider)
+  ) {
+    return { kind: "invalid" };
+  }
+  const trimmed = rawProvider.trim();
+  if (trimmed.length === 0) {
+    return { kind: "invalid" };
+  }
+  const normalized = trimmed.toLowerCase();
+  if (isLocalMlxChatProvider(normalized)) {
+    return { kind: "omlx" };
+  }
+  return { kind: "non_chat_provider", provider: normalized };
+}

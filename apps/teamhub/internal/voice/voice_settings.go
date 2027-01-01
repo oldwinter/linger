@@ -59,22 +59,6 @@ const (
 	MaxSpokenLanguages = 8
 	// DefaultSummaryOutputLanguage lets summaries match the meeting's dominant language.
 	DefaultSummaryOutputLanguage = "auto_dominant"
-
-	// AudioRetentionDontSave deletes raw meeting audio immediately after
-	// recording and transcription/recovery complete, keeping transcript/notes.
-	AudioRetentionDontSave = "dont_save"
-	// AudioRetention1D deletes raw meeting audio 1 day after completion.
-	AudioRetention1D = "1d"
-	// AudioRetention3D deletes raw meeting audio 3 days after completion.
-	AudioRetention3D = "3d"
-	// AudioRetention7D deletes raw meeting audio 7 days after completion.
-	AudioRetention7D = "7d"
-	// AudioRetention30D deletes raw meeting audio 30 days after completion.
-	AudioRetention30D = "30d"
-	// AudioRetentionForever retains raw meeting audio indefinitely (default).
-	AudioRetentionForever = "forever"
-	// DefaultAudioRetentionPolicy guarantees zero silent deletion on upgrade.
-	DefaultAudioRetentionPolicy = AudioRetentionForever
 )
 
 var (
@@ -213,45 +197,6 @@ func ResolveEffectiveSummaryOutputLanguage(summaryOutputLanguage string) string 
 		return ""
 	}
 	return trimmed
-}
-
-// ValidAudioRetentionPolicy reports whether policy is one of the 6 supported
-// local audio retention tiers.
-func ValidAudioRetentionPolicy(policy string) bool {
-	switch policy {
-	case AudioRetentionDontSave, AudioRetention1D, AudioRetention3D, AudioRetention7D, AudioRetention30D, AudioRetentionForever:
-		return true
-	default:
-		return false
-	}
-}
-
-// NormalizeAudioRetentionPolicy validates and normalizes an audio_retention_policy value.
-func NormalizeAudioRetentionPolicy(raw string) (string, error) {
-	trimmed := strings.TrimSpace(raw)
-	if !ValidAudioRetentionPolicy(trimmed) {
-		return "", ErrInvalidVoiceSettings
-	}
-	return trimmed, nil
-}
-
-// AudioRetentionWindow returns the post-completion duration before raw audio is
-// eligible for deletion, and whether deletion is enabled (false for "forever").
-func AudioRetentionWindow(policy string) (time.Duration, bool) {
-	switch policy {
-	case AudioRetentionDontSave:
-		return 0, true
-	case AudioRetention1D:
-		return 24 * time.Hour, true
-	case AudioRetention3D:
-		return 3 * 24 * time.Hour, true
-	case AudioRetention7D:
-		return 7 * 24 * time.Hour, true
-	case AudioRetention30D:
-		return 30 * 24 * time.Hour, true
-	default:
-		return 0, false
-	}
 }
 
 // Settings holds per-account, per-tenant voice transcription and read-aloud
@@ -509,34 +454,6 @@ func (s *Service) VoiceSettings(ctx context.Context, accountID, tenantID string)
 	return settingsFromRow(row), nil
 }
 
-// UpdateVoiceSettings validates and saves the caller's voice settings in tenantID.
-// When backed by PostgreSQL, the read-modify-upsert runs inside a transaction
-// holding the per-(tenant, account) audio_retention_policy advisory lock so
-// policy switches (such as changing to "forever") serialize cleanly with the
-// background meeting audio retention sweeper.
-func (s *Service) UpdateVoiceSettings(ctx context.Context, accountID, tenantID string, update SettingsUpdate) (Settings, error) {
-	if s.pool == nil {
-		return s.updateVoiceSettingsWithQueries(ctx, s.queries, accountID, tenantID, update)
-	}
-	var updated Settings
-	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
-		q := s.queries.WithTx(tx)
-		if err := q.AcquireAdvisoryTransactionLock(ctx, "voice_audio_retention_policy:"+tenantID+":"+accountID); err != nil {
-			return err
-		}
-		res, err := s.updateVoiceSettingsWithQueries(ctx, q, accountID, tenantID, update)
-		if err != nil {
-			return err
-		}
-		updated = res
-		return nil
-	})
-	if err != nil {
-		return Settings{}, err
-	}
-	return updated, nil
-}
-
 func (s *Service) updateVoiceSettingsWithQueries(ctx context.Context, q *store.Queries, accountID, tenantID string, update SettingsUpdate) (Settings, error) {
 	row, err := q.GetVoiceSettings(ctx, store.GetVoiceSettingsParams{
 		AccountID: accountID,
@@ -786,19 +703,64 @@ func (s *Service) ResolveSpeechState(
 	}
 	res := evaluateSpeechResolution(settings, computers, tenantID, actorID, sonioxConfigured, localSpeech, localASRURL, now)
 	if res.Dispatch != nil && localSpeech && len(computers) > 0 && settings.TtsEngine == TtsEngineLocal {
-		ttsSnapshots := make(map[string][]byte, len(computers))
+		onlineComputerIDs := make([]string, 0, len(computers))
 		for _, computer := range computers {
-			if !computerIsOnline(computer.Status, computer.LastSeenAt, now) {
-				continue
+			if computerIsOnline(computer.Status, computer.LastSeenAt, now) {
+				onlineComputerIDs = append(onlineComputerIDs, computer.ComputerID)
 			}
-			snapshot, snapErr := s.queries.GetLocalComputerTtsSnapshot(ctx, computer.ComputerID)
-			if snapErr == nil && len(snapshot) > 0 {
-				ttsSnapshots[computer.ComputerID] = snapshot
+		}
+		ttsSnapshots, snapErr := loadLocalComputerTtsSnapshots(ctx, s.queries, onlineComputerIDs)
+		if snapErr != nil {
+			if errors.Is(snapErr, context.Canceled) || errors.Is(snapErr, context.DeadlineExceeded) {
+				return SpeechResolution{}, snapErr
 			}
+			if s.logger != nil {
+				s.logger.WarnContext(ctx, "voice.resolve_local_tts_snapshots_failed",
+					"tenant_id", tenantID,
+					"actor_id", actorID,
+					"computer_count", len(onlineComputerIDs),
+					"error", snapErr,
+				)
+			}
+			ttsSnapshots = map[string][]byte{}
 		}
 		res.Dispatch.Tts = evaluateLocalTtsDispatch(settings, computers, ttsSnapshots, tenantID, actorID, now)
 	}
 	return res, nil
+}
+
+const localComputerTtsSnapshotBatchSize = 500
+
+func loadLocalComputerTtsSnapshots(ctx context.Context, queries *store.Queries, computerIDs []string) (map[string][]byte, error) {
+	snapshots := make(map[string][]byte, len(computerIDs))
+	if len(computerIDs) == 0 {
+		return snapshots, nil
+	}
+	seen := make(map[string]struct{}, len(computerIDs))
+	unique := make([]string, 0, len(computerIDs))
+	for _, id := range computerIDs {
+		if id == "" {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		unique = append(unique, id)
+	}
+	for start := 0; start < len(unique); start += localComputerTtsSnapshotBatchSize {
+		end := min(start+localComputerTtsSnapshotBatchSize, len(unique))
+		rows, err := queries.ListLocalComputerTtsSnapshotsByComputerIDs(ctx, unique[start:end])
+		if err != nil {
+			return nil, err
+		}
+		for _, row := range rows {
+			if len(row.Snapshot) > 0 {
+				snapshots[row.ComputerID] = row.Snapshot
+			}
+		}
+	}
+	return snapshots, nil
 }
 
 // HasLocalSpeechEnabled reports whether any non-removed Computer has reported

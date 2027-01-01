@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"errors"
 	"io"
 	"net/http"
@@ -12,8 +13,11 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/document"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/meetingworkspace"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/memoryclient"
+	"github.com/simplexai-labs/linger/contracts-go/nodeservicesinternal"
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
 )
+
+const meetingSummaryConfirmTimeout = 5 * time.Second
 
 func (a *App) getPersonalWikiPreview(c *gin.Context) {
 	wiki, err := a.currentPersonalWiki(c)
@@ -210,7 +214,7 @@ func (a *App) regenerateMeetingSummary(c *gin.Context) {
 		calendarSeriesID string
 		force            bool
 		memoFused        *bool
-		prepared         meetingworkspace.PrepareManualSummaryResult
+		prepared         meetingworkspace.PreparedWebSummaryRegenerate
 		hasPrepared      bool
 	)
 	if optsReq.TemplateId != nil {
@@ -225,11 +229,11 @@ func (a *App) regenerateMeetingSummary(c *gin.Context) {
 	if optsReq.Force != nil {
 		force = *optsReq.Force
 	}
-	// Validate eligibility, ownership, finalized state, and template/length
-	// strictly read-only BEFORE any persistence or quick-notes reset.
+	// Validate eligibility, ownership, finalized state, and effective Web
+	// template/length strictly read-only BEFORE calling Memory (zero writes).
 	if a.meetingWorkspace != nil {
 		var prepErr error
-		prepared, prepErr = a.meetingWorkspace.ValidateManualSummaryGeneration(
+		prepared, prepErr = a.meetingWorkspace.PrepareWebSummaryRegenerateOptions(
 			c.Request.Context(),
 			wiki.TenantID,
 			wiki.OwnerActorID,
@@ -251,51 +255,44 @@ func (a *App) regenerateMeetingSummary(c *gin.Context) {
 		a.writeError(c, http.StatusServiceUnavailable, "MEMORY_UNAVAILABLE", "Personal Memory is unavailable")
 		return
 	}
-	// Snapshot and commit validated template/length/manual_requested_at BEFORE
-	// enqueueing Memory so the async worker never races ahead and reads stale
-	// preferences. Roll back the snapshot if Memory rejects the request so
-	// 404/409/503 responses leave existing state untouched.
-	var (
-		snapshot  meetingworkspace.SummaryConfigSnapshot
-		committed bool
-	)
-	if a.meetingWorkspace != nil && hasPrepared {
-		var commitErr error
-		snapshot, commitErr = a.meetingWorkspace.SnapshotAndCommitManualSummaryConfig(
-			c.Request.Context(),
-			wiki.TenantID,
-			wiki.OwnerActorID,
-			captureSessionID,
-			prepared,
-		)
-		if a.writeMeetingWorkspaceError(c, "commit meeting summary config", commitErr) {
-			return
+	memoryOpts := memoryclient.MeetingSummaryRegenerateOptions{
+		OptionsExplicit: hasPrepared || templateID != "" || lengthMode != "",
+		TemplateID:      templateID,
+		LengthMode:      lengthMode,
+		Force:           force,
+	}
+	if hasPrepared && !prepared.Template.IsBuiltin {
+		memoryOpts.TemplateNameEn = prepared.Template.Name.En
+		memoryOpts.TemplatePromptInstructions = prepared.Template.PromptInstructions
+		memoryOpts.TemplateAllowedVariables = prepared.Template.AllowedVariables
+		if len(prepared.Template.Sections) > 0 {
+			sections := make([]memoryclient.MeetingSummaryTemplateSection, 0, len(prepared.Template.Sections))
+			for _, sec := range prepared.Template.Sections {
+				item := memoryclient.MeetingSummaryTemplateSection{
+					Key:       sec.Key,
+					HeadingEn: sec.HeadingEn,
+				}
+				if sec.HeadingZhCN != "" {
+					zh := sec.HeadingZhCN
+					item.HeadingZhCn = &zh
+				}
+				if sec.Guidance != "" {
+					g := sec.Guidance
+					item.Guidance = &g
+				}
+				sections = append(sections, item)
+			}
+			memoryOpts.TemplateSections = sections
 		}
-		committed = true
 	}
 	result, err := a.memory.RegenerateMeetingSummaryWithOptions(
 		c.Request.Context(),
 		wiki.TenantID,
 		wiki.OwnerActorID,
 		captureSessionID,
-		memoryclient.MeetingSummaryRegenerateOptions{
-			TemplateID: templateID,
-			LengthMode: lengthMode,
-			Force:      force,
-		},
+		memoryOpts,
 	)
 	if err != nil {
-		if a.meetingWorkspace != nil && committed {
-			if rbErr := a.meetingWorkspace.RestoreSummaryConfig(
-				c.Request.Context(),
-				wiki.TenantID,
-				wiki.OwnerActorID,
-				captureSessionID,
-				snapshot,
-			); rbErr != nil && a.logger != nil {
-				a.logger.Warn("rollback meeting summary config after memory failure", "capture_session_id", captureSessionID, "error", rbErr)
-			}
-		}
 		switch {
 		case errors.Is(err, memoryclient.ErrInvalidMeetingRequest):
 			a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Meeting capture ID is invalid")
@@ -311,6 +308,28 @@ func (a *App) regenerateMeetingSummary(c *gin.Context) {
 			a.writeError(c, http.StatusServiceUnavailable, "MEMORY_UNAVAILABLE", "Personal Memory is unavailable")
 		}
 		return
+	}
+	if result.SummaryStatus != nodeservicesinternal.MeetingSummaryStatusPending {
+		c.JSON(http.StatusOK, httpapi.MeetingSummaryRegenerateResult{
+			CaptureId:     result.CaptureId,
+			SummaryStatus: httpapi.MeetingSummaryStatus(result.SummaryStatus),
+		})
+		return
+	}
+	if a.meetingWorkspace != nil && hasPrepared {
+		confirmCtx, cancel := context.WithTimeout(context.WithoutCancel(c.Request.Context()), meetingSummaryConfirmTimeout)
+		defer cancel()
+		if _, confirmErr := a.meetingWorkspace.ConfirmWebSummaryConfig(
+			confirmCtx,
+			wiki.TenantID,
+			wiki.OwnerActorID,
+			captureSessionID,
+			prepared,
+			result.AcceptedAt,
+		); confirmErr != nil {
+			a.internalError(c, "confirm meeting summary config", confirmErr)
+			return
+		}
 	}
 	if a.voice != nil && a.voiceQuickNotes != nil && force {
 		if qnErr := a.voice.TriggerManualQuickNotes(c.Request.Context(), wiki.TenantID, wiki.OwnerActorID, captureSessionID); qnErr != nil && a.logger != nil {

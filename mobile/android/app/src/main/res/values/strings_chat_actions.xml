@@ -53,4 +53,34 @@
     <string name="chat_actions_archived_banner">This room is archived and read-only.</string>
     <string name="chat_actions_left_banner">You left this room. Rejoin to keep up with updates.</string>
     <string name="chat_actions_mention_inline_label">Mention</string>
+
+    <!-- Retracted quote guard & inline reply-quote composer -->
+    <string name="chat_actions_quote_reply">Quote reply</string>
+    <string name="chat_composer_replying_to">Replying to %1$s</string>
+    <string name="chat_composer_clear_reply_a11y">Clear quoted reply</string>
+    <string name="chat_retracted_quote_cleared_notice">Quoted message was withdrawn. Its quote was cleared from your draft.</string>
+    <string name="chat_retracted_outbox_cleared_notice">Quoted message was withdrawn. Its quote was removed from a queued message.</string>
+    <string name="chat_retracted_outbox_dropped_notice">Quoted message was withdrawn. A quote-only queued message was canceled.</string>
+    <string name="chat_retracted_notice_dismiss_a11y">Dismiss withdrawn quote notice</string>
+
+    <!-- Paired-computer target disambiguation & offline draft retention -->
+    <string name="chat_target_computer_choose">Choose a computer</string>
+    <string name="chat_target_computer_word">Computer</string>
+    <string name="chat_target_computer_automatic">Use the Agent\'s computer</string>
+    <string name="chat_target_computer_online">Online</string>
+    <string name="chat_target_computer_offline">Offline</string>
+    <string name="chat_target_computer_upgrade_required">Upgrade required</string>
+    <string name="chat_target_computer_switch_action">Switch computer</string>
+    <string name="chat_target_computer_retry_action">Retry</string>
+    <string name="chat_target_computer_keep_draft_action">Keep draft</string>
+    <string name="chat_target_computer_notice_offline">The selected computer is offline. Your draft is saved. Wait for it to reconnect or choose another computer.</string>
+    <string name="chat_target_computer_notice_unavailable">This computer is no longer paired or accessible. Your draft is safe. Choose another computer.</string>
+    <string name="chat_target_computer_notice_checking">We can\'t confirm this computer is available. Your draft is safe. Try again or choose another computer.</string>
+    <string name="chat_target_computer_notice_mismatch">This Agent runs on a different computer. Choose its computer to send this draft.</string>
+    <string name="chat_target_computer_switch_confirm_title">Switch target computer?</string>
+    <string name="chat_target_computer_switch_confirm_body">This draft includes files, quotes, or local paths bound to the current computer. Review them after switching computers.</string>
+    <string name="chat_target_computer_switch_confirm_action">Switch anyway</string>
+    <string name="chat_target_computer_switch_cancel_action">Keep current</string>
+    <string name="chat_target_computer_picker_a11y">Target computer selector</string>
+    <string name="chat_target_computer_picker_title">Target computer</string>
 </resources>

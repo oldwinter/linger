@@ -1,13 +1,20 @@
 package provider
 
 import (
+	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strings"
 	"testing"
+	"time"
 
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/permission"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/protocol"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/native"
+	localworkspace "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/workspace"
 )
 
 func TestBuildOperationSandboxPolicyIsolatesDesktopBridge(t *testing.T) {
@@ -183,6 +190,95 @@ func TestClassifyAntigravityEarlyExitAsExecutionFailed(t *testing.T) {
 	}
 }
 
+func TestAppendCodexManagedReadOnlyPathsCrossOSMatrix(t *testing.T) {
+	root := t.TempDir()
+	hostHome := filepath.Join(root, "home")
+	workDir := filepath.Join(root, "workspace")
+	runtimeHome := filepath.Join(root, "runtime-home")
+	opTemp := filepath.Join(root, "op-temp")
+	rulesDir := filepath.Join(runtimeHome, "rules")
+	assetsDir := filepath.Join(runtimeHome, ".linger-config")
+	for _, dir := range []string{hostHome, workDir, opTemp, rulesDir, assetsDir} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	configToml := filepath.Join(runtimeHome, "config.toml")
+	hooksJSON := filepath.Join(runtimeHome, "hooks.json")
+	for _, file := range []string{configToml, hooksJSON} {
+		if err := os.WriteFile(file, []byte("# fixture\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	expected := []string{configToml, hooksJSON, rulesDir, assetsDir}
+	externalRO := filepath.Join(root, "external-ro")
+	if err := os.MkdirAll(externalRO, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, goos := range []string{"darwin", "windows"} {
+		t.Run(goos+"_seals_existing_codex_assets", func(t *testing.T) {
+			got := appendCodexManagedReadOnlyPaths([]string{externalRO}, goos, runtimeHome)
+			for _, want := range append([]string{externalRO}, expected...) {
+				if !slices.Contains(got, want) {
+					t.Fatalf("goos=%s ReadOnlyPaths missing %q: %v", goos, want, got)
+				}
+			}
+			if slices.Contains(got, runtimeHome) {
+				t.Fatalf("goos=%s must not seal writable runtimeHome %q: %v", goos, runtimeHome, got)
+			}
+			// Deduplicate when called again with already-present paths.
+			dedup := appendCodexManagedReadOnlyPaths(got, goos, runtimeHome)
+			if !slices.Equal(dedup, got) {
+				t.Fatalf("goos=%s duplicated entries: got %v, want %v", goos, dedup, got)
+			}
+		})
+	}
+
+	t.Run("linux_skips_per_file_codex_assets_under_writable_home", func(t *testing.T) {
+		base := []string{externalRO}
+		got := appendCodexManagedReadOnlyPaths(base, "linux", runtimeHome)
+		if !slices.Equal(got, base) {
+			t.Fatalf("goos=linux modified ReadOnlyPaths: got %v, want %v", got, base)
+		}
+		for _, unexpected := range expected {
+			if slices.Contains(got, unexpected) {
+				t.Fatalf("goos=linux must not add child path %q to ReadOnlyPaths: %v", unexpected, got)
+			}
+		}
+	})
+
+	t.Run("invalid_or_empty_runtime_home_is_noop", func(t *testing.T) {
+		base := []string{externalRO}
+		for _, bad := range []string{"", "   ", "relative/codex", string(os.PathSeparator)} {
+			got := appendCodexManagedReadOnlyPaths(base, "darwin", bad)
+			if !slices.Equal(got, base) {
+				t.Fatalf("runtimeHome=%q modified ReadOnlyPaths: got %v, want %v", bad, got, base)
+			}
+		}
+	})
+
+	t.Run("read_only_sweep_and_host_codex_denial_hold_on_host_os", func(t *testing.T) {
+		spec := OperationSpec{
+			OperationKind:    "run.start",
+			Provider:         "codex",
+			WorkingDirectory: workDir,
+		}
+		hostCodex := filepath.Join(hostHome, ".codex")
+		normalPolicy, _ := buildOperationSandboxPolicy(spec, false, hostHome, runtimeHome, opTemp, "", "", "", nil)
+		if !slices.Contains(normalPolicy.DeniedPaths, hostCodex) {
+			t.Fatalf("normal policy DeniedPaths missing host %q: %v", hostCodex, normalPolicy.DeniedPaths)
+		}
+		sweepPolicy, _ := buildOperationSandboxPolicy(spec, true, hostHome, runtimeHome, opTemp, "", "", "", nil)
+		if !slices.Contains(sweepPolicy.ReadOnlyPaths, runtimeHome) {
+			t.Fatalf("readOnlySweep policy ReadOnlyPaths missing runtimeHome %q: %v", runtimeHome, sweepPolicy.ReadOnlyPaths)
+		}
+		if !slices.Contains(sweepPolicy.DeniedPaths, hostCodex) {
+			t.Fatalf("readOnlySweep policy DeniedPaths missing host %q: %v", hostCodex, sweepPolicy.DeniedPaths)
+		}
+	})
+}
+
 func TestBuildOperationSandboxPolicyCodexProjectedAssetsAndSharedTask(t *testing.T) {
 	root := t.TempDir()
 	hostHome := filepath.Join(root, "home")
@@ -216,8 +312,17 @@ func TestBuildOperationSandboxPolicyCodexProjectedAssetsAndSharedTask(t *testing
 	if policy == nil {
 		t.Fatal("expected non-nil sandbox policy")
 	}
-	if !slices.Contains(policy.ReadOnlyPaths, assetsDir) || !slices.Contains(policy.ReadOnlyPaths, configToml) {
-		t.Fatalf("policy.ReadOnlyPaths missing Codex projected assets: %v", policy.ReadOnlyPaths)
+	if runtime.GOOS == "linux" {
+		if slices.Contains(policy.ReadOnlyPaths, assetsDir) || slices.Contains(policy.ReadOnlyPaths, configToml) {
+			t.Fatalf("linux policy.ReadOnlyPaths must not include per-file Codex assets inside writable CODEX_HOME: %v", policy.ReadOnlyPaths)
+		}
+	} else {
+		if !slices.Contains(policy.ReadOnlyPaths, assetsDir) || !slices.Contains(policy.ReadOnlyPaths, configToml) {
+			t.Fatalf("policy.ReadOnlyPaths missing Codex projected assets: %v", policy.ReadOnlyPaths)
+		}
+	}
+	if !slices.Contains(policy.DeniedPaths, filepath.Join(hostHome, ".codex")) {
+		t.Fatalf("policy.DeniedPaths missing host .codex: %v", policy.DeniedPaths)
 	}
 	if !slices.Contains(policy.WritablePaths, sharedWritable) {
 		t.Fatalf("policy.WritablePaths missing SharedTask.WritableTaskRoot %q: %v", sharedWritable, policy.WritablePaths)
@@ -227,6 +332,9 @@ func TestBuildOperationSandboxPolicyCodexProjectedAssetsAndSharedTask(t *testing
 	}
 
 	sweepPolicy, _ := buildOperationSandboxPolicy(spec, true, hostHome, runtimeHome, opTemp, "", "", "", nil)
+	if !slices.Contains(sweepPolicy.ReadOnlyPaths, runtimeHome) {
+		t.Fatalf("readOnlySweep must seal entire Codex runtimeHome %q: %v", runtimeHome, sweepPolicy.ReadOnlyPaths)
+	}
 	if slices.Contains(sweepPolicy.WritablePaths, sharedWritable) {
 		t.Fatalf("readOnlySweep must not grant writable SharedTask.WritableTaskRoot: %v", sweepPolicy.WritablePaths)
 	}
@@ -441,4 +549,387 @@ func TestExecutorPrepareProviderPassesSandboxPolicyToBackend(t *testing.T) {
 	if !slices.Contains(captured.SandboxPolicy.DeniedPaths, filepath.Join(hostHome, ".codex")) {
 		t.Fatalf("PrepareMCP DeniedPaths missing ~/.codex: %v", captured.SandboxPolicy.DeniedPaths)
 	}
+}
+
+func TestAppendBYORManagedReadOnlyPathsCrossOSMatrix(t *testing.T) {
+	root := t.TempDir()
+	hostHome := filepath.Join(root, "home")
+	workDir := filepath.Join(root, "workspace")
+	runtimeHome := filepath.Join(root, "runtime-home")
+	opTemp := filepath.Join(root, "op-temp")
+	externalRO := filepath.Join(root, "external-ro")
+	for _, dir := range []string{hostHome, workDir, runtimeHome, opTemp, externalRO} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	byorProviders := []string{"gemini", "cursor", "opencode", "hermes", "dsh"}
+	for _, prov := range byorProviders {
+		expected := localworkspace.BYORManagedReadOnlyPaths(prov, runtimeHome)
+		if len(expected) == 0 {
+			t.Fatalf("BYORManagedReadOnlyPaths(%q) unexpectedly empty", prov)
+		}
+
+		for _, goos := range []string{"darwin", "windows"} {
+			t.Run(prov+"_"+goos+"_seals_managed_configs", func(t *testing.T) {
+				got := appendBYORManagedReadOnlyPaths([]string{externalRO}, goos, prov, runtimeHome)
+				for _, want := range append([]string{externalRO}, expected...) {
+					if !slices.Contains(got, want) {
+						t.Fatalf("provider=%s goos=%s ReadOnlyPaths missing %q: %v", prov, goos, want, got)
+					}
+				}
+				if slices.Contains(got, runtimeHome) {
+					t.Fatalf("provider=%s goos=%s must not seal writable runtimeHome %q: %v", prov, goos, runtimeHome, got)
+				}
+				dedup := appendBYORManagedReadOnlyPaths(got, goos, prov, runtimeHome)
+				if !slices.Equal(dedup, got) {
+					t.Fatalf("provider=%s goos=%s duplicated entries: got %v, want %v", prov, goos, dedup, got)
+				}
+			})
+		}
+
+		t.Run(prov+"_linux_skips_per_file_configs_under_writable_home", func(t *testing.T) {
+			base := []string{externalRO}
+			got := appendBYORManagedReadOnlyPaths(base, "linux", prov, runtimeHome)
+			if !slices.Equal(got, base) {
+				t.Fatalf("provider=%s goos=linux modified ReadOnlyPaths: got %v, want %v", prov, got, base)
+			}
+			for _, unexpected := range expected {
+				if slices.Contains(got, unexpected) {
+					t.Fatalf("provider=%s goos=linux must not add child path %q to ReadOnlyPaths: %v", prov, unexpected, got)
+				}
+			}
+		})
+
+		t.Run(prov+"_read_only_sweep_seals_entire_runtime_home", func(t *testing.T) {
+			spec := OperationSpec{
+				OperationKind:    "run.start",
+				Provider:         prov,
+				WorkingDirectory: workDir,
+			}
+			sweepPolicy, _ := buildOperationSandboxPolicy(spec, true, hostHome, runtimeHome, opTemp, "", "", "", nil)
+			if sweepPolicy == nil {
+				t.Fatalf("provider=%s sweep returned nil policy", prov)
+			}
+			if !slices.Contains(sweepPolicy.ReadOnlyPaths, runtimeHome) {
+				t.Fatalf("provider=%s readOnlySweep ReadOnlyPaths missing runtimeHome %q: %v", prov, runtimeHome, sweepPolicy.ReadOnlyPaths)
+			}
+			if slices.Contains(sweepPolicy.WritablePaths, runtimeHome) {
+				t.Fatalf("provider=%s readOnlySweep must not place runtimeHome %q in WritablePaths: %v", prov, runtimeHome, sweepPolicy.WritablePaths)
+			}
+			if !slices.Contains(sweepPolicy.DeniedPaths, filepath.Join(hostHome, ".ssh")) {
+				t.Fatalf("provider=%s readOnlySweep DeniedPaths missing ~/.ssh: %v", prov, sweepPolicy.DeniedPaths)
+			}
+		})
+	}
+
+	t.Run("invalid_or_empty_runtime_home_is_noop", func(t *testing.T) {
+		base := []string{externalRO}
+		for _, bad := range []string{"", "   ", "relative/byor", string(os.PathSeparator)} {
+			got := appendBYORManagedReadOnlyPaths(base, "darwin", "gemini", bad)
+			if !slices.Equal(got, base) {
+				t.Fatalf("runtimeHome=%q modified ReadOnlyPaths: got %v, want %v", bad, got, base)
+			}
+		}
+	})
+}
+
+func TestDSHReadOnlyStageOutsideOperationTempAndCleanup(t *testing.T) {
+	isSameOrWithin := func(candidate, parent string) bool {
+		cleanCand := filepath.Clean(candidate)
+		cleanParent := filepath.Clean(parent)
+		if cleanCand == cleanParent {
+			return true
+		}
+		return strings.HasPrefix(cleanCand, cleanParent+string(os.PathSeparator))
+	}
+
+	for _, readOnlySweep := range []bool{false, true} {
+		mode := "normal"
+		if readOnlySweep {
+			mode = "read_only_sweep"
+		}
+		t.Run(mode+"_stages_sibling_ro_dir_and_cleans_up", func(t *testing.T) {
+			root := t.TempDir()
+			hostHome := filepath.Join(root, "home")
+			workDir := filepath.Join(root, "workspace")
+			tempBase := filepath.Join(root, "temp-base")
+			runtimeHomes := filepath.Join(root, "runtime-homes")
+			stateDir := filepath.Join(root, "state")
+			for _, dir := range []string{hostHome, workDir, tempBase, runtimeHomes, stateDir} {
+				if err := os.MkdirAll(dir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			fakeDSH := filepath.Join(root, "fake-dsh")
+			if err := os.WriteFile(fakeDSH, []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if readOnlySweep {
+				localworkspace.RecordDSHBridgeVerification(localworkspace.DSHBridgeVerification{
+					BinaryPath:           fakeDSH,
+					BridgeVersion:        localworkspace.DSHBridgeVersion,
+					ProtocolVersion:      localworkspace.DSHBridgeProtocolVersion,
+					ReadOnlySweep:        true,
+					PreExecuteRegistered: true,
+					Verified:             true,
+				})
+				t.Cleanup(localworkspace.ResetDSHBridgeVerificationForTest)
+			}
+
+			var captured native.Profile
+			var stageDirAtStart string
+			var patchPathAtStart string
+			var bridgePathAtStart string
+			var opTempAtStart string
+			execInst := Executor{
+				TempBase:        tempBase,
+				RuntimeHomeRoot: runtimeHomes,
+				StateDirectory:  stateDir,
+				NewBackend: func(_ string, profile native.Profile) (native.Runtime, error) {
+					captured = profile
+					patchPathAtStart = profile.Env[localworkspace.DSHOverlayPatchEnvKey]
+					bridgePathAtStart = profile.Env[localworkspace.DSHBridgeModuleEnvKey]
+					opTempAtStart = profile.Env["TMPDIR"]
+					stageDirAtStart = filepath.Dir(patchPathAtStart)
+					if runtime.GOOS != "windows" {
+						dirInfo, statErr := os.Stat(stageDirAtStart)
+						if statErr != nil {
+							return nil, statErr
+						}
+						if dirInfo.Mode().Perm() != 0o700 {
+							t.Errorf("dsh stage dir perm = %o, want 0700", dirInfo.Mode().Perm())
+						}
+						for _, p := range []string{patchPathAtStart, bridgePathAtStart} {
+							info, pErr := os.Stat(p)
+							if pErr != nil {
+								return nil, pErr
+							}
+							if info.Mode().Perm() != 0o400 {
+								t.Errorf("dsh staged file %q perm = %o, want 0400", p, info.Mode().Perm())
+							}
+						}
+					}
+					events := make(chan native.Event)
+					close(events)
+					outcomes := make(chan native.Outcome, 1)
+					outcomes <- native.Outcome{Status: "completed", Output: "ok"}
+					close(outcomes)
+					return fakeBackend{session: &native.Run{Events: events, Outcome: outcomes}}, nil
+				},
+			}
+
+			env := map[string]string{
+				"HOME":             hostHome,
+				"USERPROFILE":      hostHome,
+				"DEEPSEEK_API_KEY": "sk-test-only",
+			}
+			if readOnlySweep {
+				env[permission.EnvPolicyMode] = string(permission.PolicyModeReadOnlySweep)
+			}
+			execution, err := execInst.Start(context.Background(), OperationSpec{
+				OperationKind:    "run.start",
+				Provider:         "dsh",
+				ExecutablePath:   fakeDSH,
+				WorkingDirectory: workDir,
+				Prompt:           "hi",
+				TenantID:         "t-dsh-stage",
+				OwnerActorID:     "u-dsh-stage",
+				AgentID:          "a-dsh-stage",
+				ScopeID:          "s-dsh-stage-" + mode,
+				Environment:      env,
+			}, func(context.Context, protocol.Event) error { return nil })
+			if err != nil {
+				t.Fatalf("Executor.Start(dsh, %s): %v", mode, err)
+			}
+			res := <-execution.Result
+			if res.Status != "completed" {
+				t.Fatalf("unexpected result: %+v", res)
+			}
+
+			if patchPathAtStart == "" || bridgePathAtStart == "" || opTempAtStart == "" {
+				t.Fatalf("expected non-empty patch=%q bridge=%q opTemp=%q", patchPathAtStart, bridgePathAtStart, opTempAtStart)
+			}
+			if filepath.Dir(bridgePathAtStart) != stageDirAtStart {
+				t.Fatalf("bridge dir %q != patch dir %q", filepath.Dir(bridgePathAtStart), stageDirAtStart)
+			}
+			if isSameOrWithin(stageDirAtStart, opTempAtStart) {
+				t.Fatalf("dsh read-only stage dir %q must be strictly outside $TMPDIR %q", stageDirAtStart, opTempAtStart)
+			}
+			if isSameOrWithin(opTempAtStart, stageDirAtStart) {
+				t.Fatalf("$TMPDIR %q must not be inside dsh read-only stage dir %q", opTempAtStart, stageDirAtStart)
+			}
+			if dshHome := captured.Env["DSH_HOME"]; dshHome != "" && isSameOrWithin(stageDirAtStart, filepath.Dir(dshHome)) {
+				t.Fatalf("dsh read-only stage dir %q must be strictly outside RuntimeHome %q", stageDirAtStart, filepath.Dir(dshHome))
+			}
+			if captured.SandboxPolicy == nil {
+				t.Fatal("expected non-nil SandboxPolicy")
+			}
+			for _, wantRO := range []string{stageDirAtStart, patchPathAtStart, bridgePathAtStart} {
+				if !slices.Contains(captured.SandboxPolicy.ReadOnlyPaths, wantRO) {
+					t.Fatalf("SandboxPolicy.ReadOnlyPaths missing %q: %v", wantRO, captured.SandboxPolicy.ReadOnlyPaths)
+				}
+			}
+			if !slices.Contains(captured.SandboxPolicy.WritablePaths, opTempAtStart) {
+				t.Fatalf("SandboxPolicy.WritablePaths missing $TMPDIR %q: %v", opTempAtStart, captured.SandboxPolicy.WritablePaths)
+			}
+			for _, ro := range captured.SandboxPolicy.ReadOnlyPaths {
+				if isSameOrWithin(ro, opTempAtStart) {
+					t.Fatalf("SandboxPolicy.ReadOnlyPaths entry %q must not be inside writable $TMPDIR %q", ro, opTempAtStart)
+				}
+			}
+			// Both the staging dir and OperationTemp must be removed after completion.
+			for _, gone := range []string{stageDirAtStart, patchPathAtStart, bridgePathAtStart, opTempAtStart} {
+				if _, statErr := os.Lstat(gone); !errors.Is(statErr, os.ErrNotExist) {
+					t.Fatalf("expected %q to be cleaned up after completion, lstat err = %v", gone, statErr)
+				}
+			}
+		})
+	}
+
+	t.Run("error_and_cancel_paths_clean_up_dsh_ro_stage", func(t *testing.T) {
+		root := t.TempDir()
+		hostHome := filepath.Join(root, "home")
+		workDir := filepath.Join(root, "workspace")
+		tempBase := filepath.Join(root, "temp-base")
+		runtimeHomes := filepath.Join(root, "runtime-homes")
+		for _, dir := range []string{hostHome, workDir, tempBase, runtimeHomes} {
+			if err := os.MkdirAll(dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		// 1. Error path (NewBackend returns error).
+		var errStageDir, errOpTemp string
+		errExec := Executor{
+			TempBase:        tempBase,
+			RuntimeHomeRoot: runtimeHomes,
+			NewBackend: func(_ string, profile native.Profile) (native.Runtime, error) {
+				errStageDir = filepath.Dir(profile.Env[localworkspace.DSHOverlayPatchEnvKey])
+				errOpTemp = profile.Env["TMPDIR"]
+				if _, statErr := os.Stat(errStageDir); statErr != nil {
+					t.Errorf("expected stage dir %q to exist inside NewBackend: %v", errStageDir, statErr)
+				}
+				return nil, errors.New("backend create failed")
+			},
+		}
+		_, err := errExec.Start(context.Background(), OperationSpec{
+			OperationKind:    "run.start",
+			Provider:         "dsh",
+			ExecutablePath:   "/bin/dsh",
+			WorkingDirectory: workDir,
+			Prompt:           "hi",
+			TenantID:         "t-err",
+			OwnerActorID:     "u-err",
+			AgentID:          "a-err",
+			ScopeID:          "s-err",
+			Environment:      map[string]string{"HOME": hostHome, "DEEPSEEK_API_KEY": "sk-test"},
+		}, func(context.Context, protocol.Event) error { return nil })
+		if err == nil || !strings.Contains(err.Error(), "backend create failed") {
+			t.Fatalf("expected backend create error, got %v", err)
+		}
+		for _, gone := range []string{errStageDir, errOpTemp} {
+			if gone == "" {
+				t.Fatal("expected captured stage dir and opTemp on error path")
+			}
+			if _, statErr := os.Lstat(gone); !errors.Is(statErr, os.ErrNotExist) {
+				t.Fatalf("expected %q cleaned up after NewBackend error, lstat err = %v", gone, statErr)
+			}
+		}
+
+		// 2. Cancel path (context cancelled while run is active).
+		started := make(chan struct{})
+		var cancelStageDir, cancelOpTemp string
+		cancelCtx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		cancelExec := Executor{
+			TempBase:        tempBase,
+			RuntimeHomeRoot: runtimeHomes,
+			NewBackend: func(_ string, profile native.Profile) (native.Runtime, error) {
+				cancelStageDir = filepath.Dir(profile.Env[localworkspace.DSHOverlayPatchEnvKey])
+				cancelOpTemp = profile.Env["TMPDIR"]
+				return contractCancelBackend{started: started, profile: profile}, nil
+			},
+		}
+		execHandle, err := cancelExec.Start(cancelCtx, OperationSpec{
+			OperationKind:    "run.start",
+			Provider:         "dsh",
+			ExecutablePath:   "/bin/dsh",
+			WorkingDirectory: workDir,
+			Prompt:           "hi",
+			Timeout:          5 * time.Second,
+			TenantID:         "t-cancel",
+			OwnerActorID:     "u-cancel",
+			AgentID:          "a-cancel",
+			ScopeID:          "s-cancel",
+			Environment:      map[string]string{"HOME": hostHome, "DEEPSEEK_API_KEY": "sk-test"},
+		}, func(context.Context, protocol.Event) error { return nil })
+		if err != nil {
+			t.Fatalf("Executor.Start(dsh, cancel): %v", err)
+		}
+		<-started
+		cancel()
+		select {
+		case res := <-execHandle.Result:
+			if res.Status != "aborted" {
+				t.Fatalf("cancel result = %+v, want aborted", res)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("cancelled dsh run timed out")
+		}
+		for _, gone := range []string{cancelStageDir, cancelOpTemp} {
+			if gone == "" {
+				t.Fatal("expected captured stage dir and opTemp on cancel path")
+			}
+			if _, statErr := os.Lstat(gone); !errors.Is(statErr, os.ErrNotExist) {
+				t.Fatalf("expected %q cleaned up after cancellation, lstat err = %v", gone, statErr)
+			}
+		}
+	})
+
+	t.Run("retain_process_temp_keeps_both_op_temp_and_dsh_stage_until_released", func(t *testing.T) {
+		tempBase := filepath.Join(t.TempDir(), "temp-base")
+		opTemp, err := localworkspace.PrepareOperationTemp(tempBase)
+		if err != nil {
+			t.Fatal(err)
+		}
+		stage, err := prepareDSHReadOnlyStage(opTemp.Path, tempBase, "")
+		if err != nil {
+			_ = opTemp.Close()
+			t.Fatal(err)
+		}
+		if isSameOrWithin(stage.Path(), opTemp.Path) || isSameOrWithin(opTemp.Path, stage.Path()) {
+			t.Fatalf("stage %q and opTemp %q must be disjoint siblings", stage.Path(), opTemp.Path)
+		}
+		retain := combineRetainProcessTemps(opTemp, stage)
+		release, err := retain()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := opTemp.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := stage.Close(); err != nil {
+			t.Fatal(err)
+		}
+		// Both directories must stay alive while retained.
+		for _, alive := range []string{opTemp.Path, stage.Path()} {
+			if _, statErr := os.Stat(alive); statErr != nil {
+				t.Fatalf("retained dir %q was deleted prematurely: %v", alive, statErr)
+			}
+		}
+		if err := release(); err != nil {
+			t.Fatal(err)
+		}
+		// Second release call must be idempotent.
+		if err := release(); err != nil {
+			t.Fatal(err)
+		}
+		for _, gone := range []string{opTemp.Path, stage.Path()} {
+			if _, statErr := os.Lstat(gone); !errors.Is(statErr, os.ErrNotExist) {
+				t.Fatalf("expected %q removed after final release, err = %v", gone, statErr)
+			}
+		}
+	})
 }

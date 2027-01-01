@@ -39,6 +39,7 @@ import { SourceJumpLink } from "../../../source-jump-link";
 import { SnoozePresetBar } from "../../action-center-items";
 import { roomDisplayName } from "../../action-center-room-avatar";
 import { actionCenterMessages as m } from "../../action-center.messages";
+import { liveCenterLayoutMessages as lm } from "../../live-center-layout.messages";
 import {
   resolveTrackingItemSourceLink,
   roomMessageHref,
@@ -208,6 +209,7 @@ export function TrackingPopoverView({
   const queryClient = useQueryClient();
   const interfaceMode = useInterfaceMode();
   const isSimpleMode = Boolean(interfaceMode?.simple);
+  const snoozeTarget = item.content?.trim() || item.id;
 
   const [acting, setActing] = useState<"complete" | "reschedule" | null>(null);
   const [actionErrorState, setActionErrorState] =
@@ -1153,6 +1155,10 @@ export function TrackingPopoverView({
 
             {item.snoozed && onUnsnooze ? (
               <button
+                aria-label={t(lm.rowAction, {
+                  action: t(m.unsnooze),
+                  target: snoozeTarget,
+                })}
                 className="inline-flex h-7.5 items-center gap-1 rounded-lg border border-border bg-app-surface-soft px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-app-hover disabled:opacity-50"
                 disabled={pending || actionBusy || isItemUnavailable}
                 onClick={() => void onUnsnooze()}
@@ -1165,6 +1171,7 @@ export function TrackingPopoverView({
               <SnoozePresetBar
                 disabled={pending || actionBusy || isItemUnavailable}
                 onSnooze={onSnooze}
+                targetLabel={snoozeTarget}
               />
             ) : null}
 

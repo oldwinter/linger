@@ -11,7 +11,7 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 from ..catalog_audio import (
     KOKORO_V11_VOICES,
@@ -21,13 +21,15 @@ from ..catalog_audio import (
 )
 from ..state import assert_no_symlink_in_tree
 from ._audio_http import (
+    ClientDisconnectedError,
     LoopbackAudioServer,
     decode_wav_to_mono_float32,
     emit_ready_line,
-    encode_float32_wav,
+    encode_pcm16_wav,
     enforce_offline_env,
     float32_to_pcm16_bytes,
     load_bearer_token,
+    normalize_pcm_duration_ms,
     read_hardware_accel_enabled,
 )
 
@@ -74,6 +76,8 @@ class SherpaAudioBackend:
         self._use_gpu = bool(use_gpu)
         self._num_threads = num_threads if num_threads > 0 else max(1, min(4, os.cpu_count() or 2))
         self._state_lock = threading.RLock()
+        self._active_requests_lock = threading.Lock()
+        self._active_requests = 0
         self._asr_lock = threading.RLock()
         self._tts_lock = threading.RLock()
         self._asr_recognizer: Any = None
@@ -84,7 +88,20 @@ class SherpaAudioBackend:
         self._tts_fallback_reason = ""
         self._active_model = ""
 
+    def _begin_active_request(self) -> None:
+        with self._active_requests_lock:
+            self._active_requests += 1
+
+    def _end_active_request(self) -> None:
+        with self._active_requests_lock:
+            self._active_requests = max(0, self._active_requests - 1)
+
+    def active_requests(self) -> int:
+        with self._active_requests_lock:
+            return self._active_requests
+
     def health(self) -> Dict[str, Any]:
+        active_before = self.active_requests()
         with self._state_lock:
             loaded_models: List[str] = []
             if self._asr_recognizer is not None:
@@ -92,65 +109,76 @@ class SherpaAudioBackend:
             if self._tts_engine is not None:
                 loaded_models.append(MODEL_ID_KOKORO_V11)
             provider = self._tts_provider if self._tts_engine is not None else self._asr_provider
-            return {
-                "ok": True,
-                "engine": "sherpa-onnx",
-                "active_model": self._active_model,
-                "loaded_models": loaded_models,
-                "use_gpu": self._use_gpu,
-                "provider": provider,
-                "effective_device": _provider_to_effective_device(provider),
-                "pid": os.getpid(),
-            }
+            active_model = self._active_model
+        active_after = self.active_requests()
+        return {
+            "ok": True,
+            "engine": "sherpa-onnx",
+            "active_model": active_model,
+            "loaded_models": loaded_models,
+            "active_requests": max(active_before, active_after),
+            "use_gpu": self._use_gpu,
+            "provider": provider,
+            "effective_device": _provider_to_effective_device(provider),
+            "pid": os.getpid(),
+        }
 
     def load_model(self, model: str) -> Dict[str, Any]:
-        target = (model or "").strip()
-        if target == MODEL_ID_FUNASR_NANO:
-            with self._asr_lock:
-                _, prov, fallback_reason = self._ensure_funasr()
-            return {
-                "ok": True,
-                "model": MODEL_ID_FUNASR_NANO,
-                "provider": prov,
-                "effective_device": _provider_to_effective_device(prov),
-                "fallback_reason": fallback_reason,
-            }
-        if target == MODEL_ID_KOKORO_V11:
-            with self._tts_lock:
-                _, prov, fallback_reason = self._ensure_kokoro()
-            return {
-                "ok": True,
-                "model": MODEL_ID_KOKORO_V11,
-                "provider": prov,
-                "effective_device": _provider_to_effective_device(prov),
-                "fallback_reason": fallback_reason,
-            }
-        raise ValueError(f"Unsupported Sherpa-ONNX model: {model}")
+        self._begin_active_request()
+        try:
+            target = (model or "").strip()
+            if target == MODEL_ID_FUNASR_NANO:
+                with self._asr_lock:
+                    _, prov, fallback_reason = self._ensure_funasr()
+                return {
+                    "ok": True,
+                    "model": MODEL_ID_FUNASR_NANO,
+                    "provider": prov,
+                    "effective_device": _provider_to_effective_device(prov),
+                    "fallback_reason": fallback_reason,
+                }
+            if target == MODEL_ID_KOKORO_V11:
+                with self._tts_lock:
+                    _, prov, fallback_reason = self._ensure_kokoro()
+                return {
+                    "ok": True,
+                    "model": MODEL_ID_KOKORO_V11,
+                    "provider": prov,
+                    "effective_device": _provider_to_effective_device(prov),
+                    "fallback_reason": fallback_reason,
+                }
+            raise ValueError(f"Unsupported Sherpa-ONNX model: {model}")
+        finally:
+            self._end_active_request()
 
     def unload(self, model: str = "") -> None:
-        target = (model or "").strip()
-        if target == MODEL_ID_FUNASR_NANO:
+        self._begin_active_request()
+        try:
+            target = (model or "").strip()
+            if target == MODEL_ID_FUNASR_NANO:
+                with self._asr_lock:
+                    with self._state_lock:
+                        self._asr_recognizer = None
+                        if self._active_model == MODEL_ID_FUNASR_NANO:
+                            self._active_model = MODEL_ID_KOKORO_V11 if self._tts_engine is not None else ""
+                return
+            if target == MODEL_ID_KOKORO_V11:
+                with self._tts_lock:
+                    with self._state_lock:
+                        self._tts_engine = None
+                        if self._active_model == MODEL_ID_KOKORO_V11:
+                            self._active_model = MODEL_ID_FUNASR_NANO if self._asr_recognizer is not None else ""
+                return
+            if target:
+                raise ValueError(f"Unsupported Sherpa-ONNX model: {model}")
             with self._asr_lock:
-                with self._state_lock:
-                    self._asr_recognizer = None
-                    if self._active_model == MODEL_ID_FUNASR_NANO:
-                        self._active_model = MODEL_ID_KOKORO_V11 if self._tts_engine is not None else ""
-            return
-        if target == MODEL_ID_KOKORO_V11:
-            with self._tts_lock:
-                with self._state_lock:
-                    self._tts_engine = None
-                    if self._active_model == MODEL_ID_KOKORO_V11:
-                        self._active_model = MODEL_ID_FUNASR_NANO if self._asr_recognizer is not None else ""
-            return
-        if target:
-            raise ValueError(f"Unsupported Sherpa-ONNX model: {model}")
-        with self._asr_lock:
-            with self._tts_lock:
-                with self._state_lock:
-                    self._asr_recognizer = None
-                    self._tts_engine = None
-                    self._active_model = ""
+                with self._tts_lock:
+                    with self._state_lock:
+                        self._asr_recognizer = None
+                        self._tts_engine = None
+                        self._active_model = ""
+        finally:
+            self._end_active_request()
 
     def list_voices(self, model: str = "") -> Dict[str, Any]:
         if model and model != MODEL_ID_KOKORO_V11:
@@ -293,34 +321,45 @@ class SherpaAudioBackend:
         *,
         model: str = "",
         language: str = "auto",
+        cancel_check: Optional[Callable[[], bool]] = None,
     ) -> Dict[str, Any]:
-        target_model = model or MODEL_ID_FUNASR_NANO
-        if target_model != MODEL_ID_FUNASR_NANO:
-            raise ValueError(f"Unsupported Sherpa-ONNX ASR model: {target_model}")
+        self._begin_active_request()
+        try:
+            target_model = model or MODEL_ID_FUNASR_NANO
+            if target_model != MODEL_ID_FUNASR_NANO:
+                raise ValueError(f"Unsupported Sherpa-ONNX ASR model: {target_model}")
+            if cancel_check is not None and cancel_check():
+                raise ClientDisconnectedError("client disconnected before ASR transcription")
 
-        started = time.monotonic()
-        samples, sample_rate, duration_s = decode_wav_to_mono_float32(wav_bytes, target_sample_rate=16000)
-        with self._asr_lock:
-            rec, prov, fallback_reason = self._ensure_funasr()
-            stream = rec.create_stream()
-            stream.accept_waveform(sample_rate, samples)
-            rec.decode_stream(stream)
-            text = str(getattr(stream.result, "text", "") or "").strip()
-            detected_lang = str(getattr(stream.result, "lang", "") or "").strip()
-        latency_ms = int(round((time.monotonic() - started) * 1000.0))
-        resolved_lang = detected_lang or ("" if language == "auto" else language) or "auto"
-        out: Dict[str, Any] = {
-            "text": text,
-            "language": resolved_lang,
-            "duration_ms": int(round(duration_s * 1000.0)),
-            "latency_ms": latency_ms,
-            "provider": prov,
-            "effective_device": _provider_to_effective_device(prov),
-            "model": MODEL_ID_FUNASR_NANO,
-        }
-        if fallback_reason:
-            out["fallback_reason"] = fallback_reason
-        return out
+            started = time.monotonic()
+            samples, sample_rate, duration_s = decode_wav_to_mono_float32(wav_bytes, target_sample_rate=16000)
+            with self._asr_lock:
+                if cancel_check is not None and cancel_check():
+                    raise ClientDisconnectedError("client disconnected while queued for ASR")
+                rec, prov, fallback_reason = self._ensure_funasr()
+                if cancel_check is not None and cancel_check():
+                    raise ClientDisconnectedError("client disconnected after ASR model load")
+                stream = rec.create_stream()
+                stream.accept_waveform(sample_rate, samples)
+                rec.decode_stream(stream)
+                text = str(getattr(stream.result, "text", "") or "").strip()
+                detected_lang = str(getattr(stream.result, "lang", "") or "").strip()
+            latency_ms = int(round((time.monotonic() - started) * 1000.0))
+            resolved_lang = detected_lang or ("" if language == "auto" else language) or "auto"
+            out: Dict[str, Any] = {
+                "text": text,
+                "language": resolved_lang,
+                "duration_ms": int(round(duration_s * 1000.0)),
+                "latency_ms": latency_ms,
+                "provider": prov,
+                "effective_device": _provider_to_effective_device(prov),
+                "model": MODEL_ID_FUNASR_NANO,
+            }
+            if fallback_reason:
+                out["fallback_reason"] = fallback_reason
+            return out
+        finally:
+            self._end_active_request()
 
     def synthesize_wav(
         self,
@@ -331,40 +370,61 @@ class SherpaAudioBackend:
         speed: float = 1.0,
         instruct: str = "",
         language: str = "auto",
+        cancel_check: Optional[Callable[[], bool]] = None,
     ) -> Dict[str, Any]:
-        _ = (instruct, language)
-        target_model = model or MODEL_ID_KOKORO_V11
-        if target_model != MODEL_ID_KOKORO_V11:
-            raise ValueError(f"Unsupported Sherpa-ONNX TTS model: {target_model}")
-        canonical_voice, sid = resolve_kokoro_v11_speaker(voice)
+        self._begin_active_request()
+        try:
+            _ = (instruct, language)
+            target_model = model or MODEL_ID_KOKORO_V11
+            if target_model != MODEL_ID_KOKORO_V11:
+                raise ValueError(f"Unsupported Sherpa-ONNX TTS model: {target_model}")
+            canonical_voice, sid = resolve_kokoro_v11_speaker(voice)
+            if cancel_check is not None and cancel_check():
+                raise ClientDisconnectedError("client disconnected before TTS synthesis")
 
-        started = time.monotonic()
-        first_chunk_ms: Optional[int] = None
+            started = time.monotonic()
+            first_chunk_ms: Optional[int] = None
+            aborted = False
 
-        def _cb(_samples: Any, _progress: float) -> int:
-            nonlocal first_chunk_ms
-            if first_chunk_ms is None:
-                first_chunk_ms = int(round((time.monotonic() - started) * 1000.0))
-            return 1
+            def _cb(_samples: Any, _progress: float) -> int:
+                nonlocal first_chunk_ms, aborted
+                if cancel_check is not None and cancel_check():
+                    aborted = True
+                    return 0
+                if first_chunk_ms is None:
+                    first_chunk_ms = int(round((time.monotonic() - started) * 1000.0))
+                return 1
 
-        with self._tts_lock:
-            engine, prov, fallback_reason = self._ensure_kokoro()
-            audio = engine.generate(text, sid=sid, speed=float(speed), callback=_cb)
-        sample_rate = int(getattr(audio, "sample_rate", 24000) or 24000)
-        wav_bytes, duration_ms = encode_float32_wav(audio.samples, sample_rate)
-        latency_ms = int(round((time.monotonic() - started) * 1000.0))
-        return {
-            "wav_bytes": wav_bytes,
-            "sample_rate": sample_rate,
-            "duration_ms": duration_ms,
-            "latency_ms": latency_ms,
-            "first_chunk_ms": first_chunk_ms if first_chunk_ms is not None else latency_ms,
-            "model": MODEL_ID_KOKORO_V11,
-            "voice": canonical_voice,
-            "provider": prov,
-            "effective_device": _provider_to_effective_device(prov),
-            "fallback_reason": fallback_reason,
-        }
+            with self._tts_lock:
+                if cancel_check is not None and cancel_check():
+                    raise ClientDisconnectedError("client disconnected while queued for TTS synthesis")
+                engine, prov, fallback_reason = self._ensure_kokoro()
+                if cancel_check is not None and cancel_check():
+                    raise ClientDisconnectedError("client disconnected after TTS model load")
+                audio = engine.generate(text, sid=sid, speed=float(speed), callback=_cb)
+            if aborted or (cancel_check is not None and cancel_check()):
+                raise ClientDisconnectedError("client disconnected during TTS synthesis")
+            sample_rate = int(getattr(audio, "sample_rate", 24000) or 24000)
+            pcm = float32_to_pcm16_bytes(getattr(audio, "samples", ()) or ())
+            if not pcm:
+                raise RuntimeError("Kokoro TTS produced empty audio")
+            duration_ms = normalize_pcm_duration_ms(len(pcm), sample_rate)
+            wav_bytes = encode_pcm16_wav(pcm, sample_rate)
+            latency_ms = int(round((time.monotonic() - started) * 1000.0))
+            return {
+                "wav_bytes": wav_bytes,
+                "sample_rate": sample_rate,
+                "duration_ms": duration_ms,
+                "latency_ms": latency_ms,
+                "first_chunk_ms": first_chunk_ms if first_chunk_ms is not None else latency_ms,
+                "model": MODEL_ID_KOKORO_V11,
+                "voice": canonical_voice,
+                "provider": prov,
+                "effective_device": _provider_to_effective_device(prov),
+                "fallback_reason": fallback_reason,
+            }
+        finally:
+            self._end_active_request()
 
     def synthesize_stream(
         self,
@@ -375,68 +435,96 @@ class SherpaAudioBackend:
         speed: float = 1.0,
         instruct: str = "",
         language: str = "auto",
+        cancel_check: Optional[Callable[[], bool]] = None,
     ) -> Iterator[Tuple[Dict[str, Any], bytes]]:
-        _ = (instruct, language)
-        target_model = model or MODEL_ID_KOKORO_V11
-        if target_model != MODEL_ID_KOKORO_V11:
-            raise ValueError(f"Unsupported Sherpa-ONNX TTS model: {target_model}")
-        canonical_voice, sid = resolve_kokoro_v11_speaker(voice)
-
-        started = time.monotonic()
-        chunk_queue: "queue.Queue[Optional[Tuple[Optional[Exception], bytes]]]" = queue.Queue(maxsize=16)
+        self._begin_active_request()
         stop_flag = threading.Event()
-
-        def _put_or_stop(item: Optional[Tuple[Optional[Exception], bytes]]) -> bool:
-            while not stop_flag.is_set():
-                try:
-                    chunk_queue.put(item, timeout=0.05)
-                    return True
-                except queue.Full:
-                    continue
-            return False
-
-        with self._tts_lock:
-            engine, prov, fallback_reason = self._ensure_kokoro()
-            sample_rate = int(getattr(engine, "sample_rate", 24000) or 24000)
-
-        def _producer() -> None:
-            emitted_any = False
-
-            def _cb(samples: Any, _progress: float) -> int:
-                nonlocal emitted_any
-                if stop_flag.is_set():
-                    return 0
-                pcm = float32_to_pcm16_bytes(samples)
-                if pcm:
-                    emitted_any = True
-                    if not _put_or_stop((None, pcm)):
-                        return 0
-                return 1
-
-            try:
-                with self._tts_lock:
-                    audio = engine.generate(text, sid=sid, speed=float(speed), callback=_cb)
-                if not emitted_any and not stop_flag.is_set():
-                    pcm = float32_to_pcm16_bytes(getattr(audio, "samples", ()))
-                    if pcm:
-                        _put_or_stop((None, pcm))
-            except Exception as exc:
-                _put_or_stop((exc, b""))
-            finally:
-                _put_or_stop(None)
-
-        worker = threading.Thread(target=_producer, name="sherpa-tts-stream", daemon=True)
-        worker.start()
-
-        first_chunk_ms: Optional[int] = None
+        chunk_queue: "queue.Queue[Optional[Tuple[Optional[Exception], bytes]]]" = queue.Queue(maxsize=16)
+        worker: Optional[threading.Thread] = None
         try:
+            _ = (instruct, language)
+            target_model = model or MODEL_ID_KOKORO_V11
+            if target_model != MODEL_ID_KOKORO_V11:
+                raise ValueError(f"Unsupported Sherpa-ONNX TTS model: {target_model}")
+            canonical_voice, sid = resolve_kokoro_v11_speaker(voice)
+            if cancel_check is not None and cancel_check():
+                return
+
+            started = time.monotonic()
+
+            def _is_cancelled() -> bool:
+                if stop_flag.is_set():
+                    return True
+                if cancel_check is not None and cancel_check():
+                    stop_flag.set()
+                    return True
+                return False
+
+            def _put_or_stop(item: Optional[Tuple[Optional[Exception], bytes]]) -> bool:
+                while not _is_cancelled():
+                    try:
+                        chunk_queue.put(item, timeout=0.05)
+                        return True
+                    except queue.Full:
+                        continue
+                return False
+
+            with self._tts_lock:
+                if _is_cancelled():
+                    return
+                engine, prov, fallback_reason = self._ensure_kokoro()
+                if _is_cancelled():
+                    return
+                sample_rate = int(getattr(engine, "sample_rate", 24000) or 24000)
+
+            def _producer() -> None:
+                emitted_any = False
+
+                def _cb(samples: Any, _progress: float) -> int:
+                    nonlocal emitted_any
+                    if _is_cancelled():
+                        return 0
+                    pcm = float32_to_pcm16_bytes(samples)
+                    if pcm:
+                        emitted_any = True
+                        if not _put_or_stop((None, pcm)):
+                            return 0
+                    return 1
+
+                try:
+                    with self._tts_lock:
+                        if _is_cancelled():
+                            return
+                        audio = engine.generate(text, sid=sid, speed=float(speed), callback=_cb)
+                    if not emitted_any and not _is_cancelled():
+                        pcm = float32_to_pcm16_bytes(getattr(audio, "samples", ()))
+                        if pcm:
+                            _put_or_stop((None, pcm))
+                except Exception as exc:
+                    _put_or_stop((exc, b""))
+                finally:
+                    _put_or_stop(None)
+
+            worker = threading.Thread(target=_producer, name="sherpa-tts-stream", daemon=True)
+            worker.start()
+
+            first_chunk_ms: Optional[int] = None
             while True:
-                item = chunk_queue.get()
+                if _is_cancelled():
+                    break
+                try:
+                    item = chunk_queue.get(timeout=0.05)
+                except queue.Empty:
+                    if not worker.is_alive():
+                        break
+                    continue
                 if item is None:
                     break
                 err, pcm = item
                 if err is not None:
                     raise err
+                if _is_cancelled():
+                    break
                 if first_chunk_ms is None:
                     first_chunk_ms = int(round((time.monotonic() - started) * 1000.0))
                 meta = {
@@ -456,7 +544,9 @@ class SherpaAudioBackend:
                     chunk_queue.get_nowait()
                 except queue.Empty:
                     break
-            worker.join(timeout=5.0)
+            if worker is not None:
+                worker.join(timeout=5.0)
+            self._end_active_request()
 
 
 def build_parser() -> argparse.ArgumentParser:

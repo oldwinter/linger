@@ -307,4 +307,117 @@ describe("Voice Mode textarea layout", () => {
       ),
     ).toBe(true);
   });
+
+  it("R6 F4: clamps short-window voice draft by min(160, availableHeight) and responds to pure height resize and Simple/Expert mode toggles", async () => {
+    let surfaceHeight = 260;
+    let interfaceMode: "expert" | "simple" = "expert";
+
+    function RoomVoiceEditor({ text }: { text: string }) {
+      const textareaRef = useRef<HTMLTextAreaElement>(null);
+      useVoiceModeTextareaLayout({ active: true, text, textareaRef });
+      return (
+        <div className="app-shell" data-interface={interfaceMode}>
+          <div className="app-work-surface" data-testid="voice-work-surface">
+            <div className="app-page-card">
+              <main
+                className="app-room-surface"
+                data-testid="voice-room-surface"
+              >
+                <header className="room-header" data-testid="voice-header" />
+                <div className="room-chat-column">
+                  <div className="simple-strip" data-testid="voice-strip" />
+                  <div className="room-composer-dock" data-testid="voice-dock">
+                    <textarea
+                      aria-label="Voice text"
+                      ref={textareaRef}
+                      value={text}
+                      readOnly
+                      style={{
+                        height: "18px",
+                        lineHeight: "18px",
+                        boxSizing: "border-box",
+                        padding: 0,
+                        border: 0,
+                      }}
+                    />
+                  </div>
+                </div>
+              </main>
+            </div>
+          </div>
+        </div>
+      );
+    }
+
+    const mkRect = (top: number, height: number): DOMRect => ({
+      bottom: top + height,
+      height,
+      left: 0,
+      right: 420,
+      toJSON: () => ({}),
+      top,
+      width: 420,
+      x: 0,
+      y: top,
+    });
+
+    const { container, getByTestId } = render(
+      <RoomVoiceEditor text={"x".repeat(60)} />,
+    );
+    const shell = container.querySelector<HTMLElement>(".app-shell")!;
+    const workSurface = getByTestId("voice-work-surface");
+    const roomSurface = getByTestId("voice-room-surface");
+    const header = getByTestId("voice-header");
+    const strip = getByTestId("voice-strip");
+    const dock = getByTestId("voice-dock");
+    const textarea = screen.getByRole<HTMLTextAreaElement>("textbox");
+
+    vi.spyOn(workSurface, "getBoundingClientRect").mockImplementation(() =>
+      mkRect(0, surfaceHeight),
+    );
+    vi.spyOn(roomSurface, "getBoundingClientRect").mockImplementation(() =>
+      mkRect(0, surfaceHeight),
+    );
+    vi.spyOn(header, "getBoundingClientRect").mockImplementation(() =>
+      mkRect(0, 56),
+    );
+    vi.spyOn(strip, "getBoundingClientRect").mockImplementation(() =>
+      interfaceMode === "simple" ? mkRect(56, 32) : mkRect(56, 0),
+    );
+    vi.spyOn(dock, "getBoundingClientRect").mockImplementation(() => {
+      const taH = Number.parseFloat(textarea.style.height) || 18;
+      return mkRect(surfaceHeight - (taH + 120), taH + 120);
+    });
+    vi.spyOn(textarea, "getBoundingClientRect").mockImplementation(() => {
+      const taH = Number.parseFloat(textarea.style.height) || 18;
+      return mkRect(0, taH);
+    });
+
+    // 60 chars at width=100 (10 chars/line) = 6 lines = 108px (< 160px default).
+    // At surfaceHeight=260: available = 260 - 56 - 120 = 84px (< 108px) -> must clamp to 84px & overflowY=auto!
+    fireEvent(window, new Event("resize"));
+    expect(textarea.style.height).toBe("84px");
+    expect(textarea.style.overflowY).toBe("auto");
+
+    // Pure vertical height grow (width unchanged!) to surfaceHeight=340:
+    // available = 340 - 56 - 120 = 164px -> min(160, 164) = 160px >= 108px -> expands to 108px & overflowY=hidden!
+    surfaceHeight = 340;
+    fireEvent(window, new Event("resize"));
+    expect(textarea.style.height).toBe("108px");
+    expect(textarea.style.overflowY).toBe("hidden");
+
+    // Shrink back to surfaceHeight=276 (available = 100px < 108px) & toggle to Simple (+32px strip -> available = 68px)!
+    surfaceHeight = 276;
+    fireEvent(window, new Event("resize"));
+    expect(textarea.style.height).toBe("100px");
+    expect(textarea.style.overflowY).toBe("auto");
+
+    interfaceMode = "simple";
+    await act(async () => {
+      shell.setAttribute("data-interface", "simple");
+      await Promise.resolve();
+    });
+    expect(textarea.style.height).toBe("68px");
+    expect(textarea.style.overflowY).toBe("auto");
+  });
 });

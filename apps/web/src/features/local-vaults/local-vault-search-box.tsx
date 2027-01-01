@@ -8,14 +8,14 @@ import {
   Search01Icon,
   Tick02Icon,
 } from "@hugeicons/core-free-icons";
-import { useEffect, useRef, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { Select, SelectItem } from "@/components/ui/select";
 import { searchMessages } from "@/features/search/global-search.messages";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
-import { useT } from "@/i18n/use-translation";
+import { useTranslation } from "@/i18n/use-translation";
 import { uxA11yW1Messages as a11y } from "@/i18n/ux-a11y-w1.messages";
 import { writeClipboardText } from "@/lib/clipboard";
 
@@ -26,9 +26,11 @@ import {
 } from "./api";
 import { desktopLocalVaults, isMacPlatform } from "./desktop-bridge";
 import { formatActionError } from "./local-vault-error";
+import { searchModeCopy } from "./search-mode-copy";
 import { localVaultsMessages as m } from "./local-vaults.messages";
 import {
   VAULT_LINE_CHIP_CLASS,
+  type LocalVaultSearchMode,
   type LocalVaultSearchResult,
   type LocalVaultStatus,
 } from "./types";
@@ -57,7 +59,9 @@ function LocalVaultSearchBoxBody({
   defaultVaultId,
   compact = false,
 }: LocalVaultSearchBoxProps) {
-  const t = useT();
+  const { t, language } = useTranslation();
+  const copy = searchModeCopy(language);
+  const [mode, setMode] = useState<LocalVaultSearchMode>("all");
   const { client } = useTeamHubRuntime();
   const [query, setQuery] = useState("");
   const [selectedVaultId, setSelectedVaultId] = useState(defaultVaultId ?? "");
@@ -105,8 +109,7 @@ function LocalVaultSearchBoxBody({
     inputRef.current?.focus();
   };
 
-  const handleSubmit = async (event: FormEvent) => {
-    event.preventDefault();
+  const search = async (scope: LocalVaultSearchMode) => {
     const trimmed = query.trim();
     if (!trimmed || searchingRef.current || searching) return;
     searchingRef.current = true;
@@ -114,6 +117,7 @@ function LocalVaultSearchBoxBody({
     const capturedTenantId = tenantId;
     const capturedComputerId = computerId;
     setSearching(true);
+    setResult(null);
     setErrorText(null);
     try {
       const res = await searchMountedLocalVaults({
@@ -121,10 +125,20 @@ function LocalVaultSearchBoxBody({
         tenantId: capturedTenantId,
         computerId: capturedComputerId,
         query: trimmed,
+        mode: scope,
         ...(selectedVaultId ? { vaultId: selectedVaultId } : {}),
         limit: compact ? 5 : 10,
       });
       if (!mountedRef.current || requestId !== searchId.current) return;
+      if (
+        scope !== "all" &&
+        !res.searchedScope &&
+        !res.degraded &&
+        res.hits.every((hit) => !hit.matchKind)
+      ) {
+        setErrorText(copy.unsupported);
+        return;
+      }
       setResult(res);
     } catch (error) {
       if (!mountedRef.current || requestId !== searchId.current) return;
@@ -147,7 +161,7 @@ function LocalVaultSearchBoxBody({
           <Icon icon={Search01Icon} size={15} />
           <span>{t(m.searchSectionTitle)}</span>
         </div>
-        {result ? (
+        {result && !result.degraded ? (
           <span
             className="rounded-md bg-muted px-2 py-0.5 text-[11px] font-medium text-muted-foreground tabular-nums"
             data-local-vault-search-latency="true"
@@ -160,9 +174,34 @@ function LocalVaultSearchBoxBody({
         ) : null}
       </div>
 
+      <div
+        role="group"
+        aria-label={copy.scope}
+        className="mb-2.5 inline-flex max-w-full gap-0.5 rounded-lg bg-muted p-1"
+      >
+        {(["all", "filename", "content"] as const).map((scope) => (
+          <button
+            key={scope}
+            type="button"
+            aria-pressed={scope === mode}
+            className="rounded-md px-3 py-1 text-xs font-medium text-muted-foreground hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring aria-pressed:bg-background aria-pressed:text-foreground aria-pressed:shadow-sm"
+            onClick={() => {
+              if (scope === mode) return;
+              resetResults();
+              setMode(scope);
+            }}
+          >
+            {copy[scope]}
+          </button>
+        ))}
+      </div>
+
       <form
         className="flex flex-col gap-2 sm:flex-row sm:items-center"
-        onSubmit={(event) => void handleSubmit(event)}
+        onSubmit={(event) => {
+          event.preventDefault();
+          void search(mode);
+        }}
       >
         <div className="relative min-w-0 flex-1">
           <input
@@ -231,7 +270,43 @@ function LocalVaultSearchBoxBody({
 
       {result ? (
         <div className="mt-3 space-y-2" data-local-vault-search-results="true">
-          {resultHits.length === 0 ? (
+          {result.degraded ? (
+            <div
+              role="status"
+              className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-muted px-3 py-2.5 text-xs leading-relaxed"
+            >
+              {result.searchedScope === "partial" ? (
+                <p>{copy.partial}</p>
+              ) : (
+                <div>
+                  <p className="font-medium">
+                    {result.contentIndexState === "disabled"
+                      ? copy.disabled
+                      : result.contentIndexState === "unindexed"
+                        ? copy.unindexed
+                        : copy.unavailable}
+                  </p>
+                  <p className="text-muted-foreground">
+                    {mode === "content" ? copy.none : copy.filenameOnly}
+                  </p>
+                </div>
+              )}
+              {mode === "content" ? (
+                <Button
+                  type="button"
+                  size="compact"
+                  tone="secondary"
+                  onClick={() => {
+                    setMode("filename");
+                    void search("filename");
+                  }}
+                >
+                  {copy.retry}
+                </Button>
+              ) : null}
+            </div>
+          ) : null}
+          {!result.degraded && resultHits.length === 0 ? (
             <div className="space-y-2 rounded-lg border border-dashed border-border px-3 py-4 text-center text-xs text-muted-foreground">
               <p>{t(m.searchEmpty)}</p>
               <Button onClick={clearSearch} size="compact" type="button">
@@ -257,9 +332,19 @@ function LocalVaultSearchBoxBody({
                       <div className="flex flex-wrap items-center gap-1.5 text-xs font-medium text-foreground">
                         <Icon icon={File01Icon} size={13} />
                         <span className="truncate">{hit.title}</span>
-                        <span className={VAULT_LINE_CHIP_CLASS}>
-                          L{hit.start_line}–L{hit.end_line}
-                        </span>
+                        {hit.matchKind ? (
+                          <span
+                            className="rounded-md bg-muted px-1.5 py-0.5 text-[11px] font-medium text-foreground"
+                            data-match-kind={hit.matchKind}
+                          >
+                            {copy[hit.matchKind]}
+                          </span>
+                        ) : null}
+                        {hit.matchKind !== "filename" ? (
+                          <span className={VAULT_LINE_CHIP_CLASS}>
+                            L{hit.start_line}–L{hit.end_line}
+                          </span>
+                        ) : null}
                       </div>
                       <div className="mt-0.5 truncate font-mono text-[11px] text-muted-foreground">
                         {vaultLabelById.get(hit.vault_id) || hit.vault_name} /{" "}

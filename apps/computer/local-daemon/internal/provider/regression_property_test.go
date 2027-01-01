@@ -6,6 +6,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -108,6 +109,12 @@ func TestPropertyOperationSandboxPolicyConstruction_e769aeea6(t *testing.T) {
 				existingCodexFiles["rules"] = true
 			}
 			if rapid.Bool().Draw(rt, "claude_settings") {
+				if err := os.MkdirAll(filepath.Join(runtimeHome, ".claude"), 0o700); err != nil {
+					rt.Fatalf("mkdir .claude: %v", err)
+				}
+				if err := os.WriteFile(filepath.Join(runtimeHome, ".claude", "settings.json"), []byte("{}"), 0o600); err != nil {
+					rt.Fatalf("write .claude/settings.json: %v", err)
+				}
 				if err := os.WriteFile(filepath.Join(runtimeHome, "settings.json"), []byte("{}"), 0o600); err != nil {
 					rt.Fatalf("write settings.json: %v", err)
 				}
@@ -230,15 +237,32 @@ func TestPropertyOperationSandboxPolicyConstruction_e769aeea6(t *testing.T) {
 			if homeIsAbs && prov == "codex" {
 				for _, rel := range []string{"config.toml", "hooks.json", "rules"} {
 					candidate := filepath.Join(runtimeHome, rel)
-					if slices.Contains(policy.ReadOnlyPaths, candidate) != existingCodexFiles[rel] {
-						rt.Fatalf("codex managed file %q in ReadOnlyPaths = %v, want %v", candidate, slices.Contains(policy.ReadOnlyPaths, candidate), existingCodexFiles[rel])
+					wantSealed := runtime.GOOS != "linux" && existingCodexFiles[rel]
+					if slices.Contains(policy.ReadOnlyPaths, candidate) != wantSealed {
+						rt.Fatalf("codex managed file %q in ReadOnlyPaths = %v, want %v (goos=%s)", candidate, slices.Contains(policy.ReadOnlyPaths, candidate), wantSealed, runtime.GOOS)
 					}
 				}
 			}
 			if homeIsAbs && prov == "claude" {
-				settingsPath := filepath.Join(runtimeHome, "settings.json")
-				if slices.Contains(policy.ReadOnlyPaths, settingsPath) != hasClaudeSettings {
-					rt.Fatalf("claude settings.json in ReadOnlyPaths = %v, want %v", slices.Contains(policy.ReadOnlyPaths, settingsPath), hasClaudeSettings)
+				_ = hasClaudeSettings
+				claudeSealed := []string{
+					filepath.Join(runtimeHome, ".claude", "settings.json"),
+					filepath.Join(runtimeHome, ".claude", "settings.local.json"),
+					filepath.Join(runtimeHome, "settings.json"),
+				}
+				switch runtime.GOOS {
+				case "darwin", "windows":
+					for _, wantSealed := range claudeSealed {
+						if !slices.Contains(policy.ReadOnlyPaths, wantSealed) {
+							rt.Fatalf("claude settings path %q missing from ReadOnlyPaths %v", wantSealed, policy.ReadOnlyPaths)
+						}
+					}
+				default:
+					for _, unexpected := range claudeSealed {
+						if slices.Contains(policy.ReadOnlyPaths, unexpected) {
+							rt.Fatalf("%s must not add child claude settings path %q to ReadOnlyPaths %v", runtime.GOOS, unexpected, policy.ReadOnlyPaths)
+						}
+					}
 				}
 			}
 		}
@@ -250,9 +274,16 @@ func TestPropertyOperationSandboxPolicyConstruction_e769aeea6(t *testing.T) {
 			}
 		}
 		if homeIsAbs && native.IsBYORACPRuntime(prov) {
-			for _, managed := range localworkspace.BYORManagedReadOnlyPaths(prov, runtimeHome) {
-				if !slices.Contains(policy.ReadOnlyPaths, managed) {
-					rt.Fatalf("BYOR %s managed path %q missing from ReadOnlyPaths %v", prov, managed, policy.ReadOnlyPaths)
+			if readOnlySweep {
+				if !slices.Contains(policy.ReadOnlyPaths, runtimeHome) {
+					rt.Fatalf("readOnlySweep missing BYOR runtimeHome %q in ReadOnlyPaths for %s: %v", runtimeHome, prov, policy.ReadOnlyPaths)
+				}
+			} else {
+				wantSealed := runtime.GOOS != "linux"
+				for _, managed := range localworkspace.BYORManagedReadOnlyPaths(prov, runtimeHome) {
+					if slices.Contains(policy.ReadOnlyPaths, managed) != wantSealed {
+						rt.Fatalf("BYOR %s managed path %q in ReadOnlyPaths = %v, want %v (goos=%s)", prov, managed, slices.Contains(policy.ReadOnlyPaths, managed), wantSealed, runtime.GOOS)
+					}
 				}
 			}
 		}

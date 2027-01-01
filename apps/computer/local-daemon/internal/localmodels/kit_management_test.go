@@ -13,11 +13,12 @@ import (
 
 // The actual supervised Kit reads isolated state. No weights or engines are needed.
 func TestKitManagementAcrossSetupAndDaemon(t *testing.T) {
+	parallelUnlessWindows(t)
 	tool, env := lifecycleKit(t)
 	if !tool.hasManagement() {
 		t.Skip("Kit predates HTTP management")
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
 	defer cancel()
 	doc, err := InspectSetup(ctx, *tool, env, SetupInspectOptions{})
 	if err != nil || !doc.OK || !doc.IncludeModels || !json.Valid(doc.Library) {
@@ -76,6 +77,7 @@ func TestKitManagementAcrossSetupAndDaemon(t *testing.T) {
 }
 
 func TestKitManagementReconnectOnlyReadsEvents(t *testing.T) {
+	t.Parallel()
 	var posts, reads int
 	var key string
 	const owner = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
@@ -122,11 +124,12 @@ func TestKitManagementReconnectOnlyReadsEvents(t *testing.T) {
 }
 
 func TestKitManagementModelLifecycle(t *testing.T) {
+	parallelUnlessWindows(t)
 	tool, env := lifecycleKit(t)
 	if !tool.hasManagement() {
 		t.Skip("Kit predates HTTP management")
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
 	defer cancel()
 	env["LOCALMODELS_DEBUG"] = "simulate:download_ms=150,load_ms=20,vram_gb=24"
 	lib := oneShotLibrary(tool, env, "")

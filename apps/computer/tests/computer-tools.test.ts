@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process";
+import { type ChildProcess, execFile } from "node:child_process";
 import {
   access,
   constants as fsConstants,
@@ -12,14 +12,202 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { createServer, type Server } from "node:http";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { ModelRegistry, ModelRuntime } from "@earendil-works/pi-coding-agent";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 const run = promisify(execFile);
+
+const waitForChildExit = (
+  child: ChildProcess,
+  timeoutMs: number,
+): Promise<boolean> => {
+  if (child.exitCode !== null || child.signalCode !== null) {
+    return Promise.resolve(true);
+  }
+  return new Promise<boolean>((resolve) => {
+    let settled = false;
+    const onExit = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(true);
+    };
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      child.off("exit", onExit);
+      child.off("close", onExit);
+      resolve(child.exitCode !== null || child.signalCode !== null);
+    }, timeoutMs);
+    child.once("exit", onExit);
+    child.once("close", onExit);
+  });
+};
+
+const stopChildProcess = async (
+  child: ChildProcess | undefined,
+): Promise<void> => {
+  if (!child || child.exitCode !== null || child.signalCode !== null) {
+    return;
+  }
+  try {
+    child.stdin?.end();
+  } catch {
+    // ignore broken stdin pipe
+  }
+  if (await waitForChildExit(child, 2_000)) {
+    return;
+  }
+  try {
+    child.kill("SIGTERM");
+  } catch {
+    // process may have exited concurrently
+  }
+  if (await waitForChildExit(child, 2_000)) {
+    return;
+  }
+  try {
+    child.kill("SIGKILL");
+  } catch {
+    // process may have exited concurrently
+  }
+  await waitForChildExit(child, 2_000);
+};
+
+const resolveChromiumExecutable = async (): Promise<string> => {
+  const candidates = [
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    "/usr/bin/google-chrome",
+    "/usr/bin/chromium",
+    "/usr/bin/chromium-browser",
+  ];
+  try {
+    const mcpPkgPath = fileURLToPath(
+      new URL("../node_modules/@playwright/mcp/package.json", import.meta.url),
+    );
+    const mcpRealPkgPath = await realpath(mcpPkgPath);
+    const req = createRequire(mcpRealPkgPath);
+    const playwrightCore = req("playwright-core") as {
+      chromium?: { executablePath?: () => string };
+    };
+    const bundled = playwrightCore.chromium?.executablePath?.();
+    if (typeof bundled === "string" && bundled.length > 0) {
+      candidates.push(bundled);
+    }
+  } catch {
+    // fall back to system browser paths only
+  }
+  for (const candidate of candidates) {
+    const ok = await access(candidate, fsConstants.X_OK).then(
+      () => true,
+      () => false,
+    );
+    if (ok) {
+      return candidate;
+    }
+  }
+  return "";
+};
+
+const createMcpRpcClient = <TMessage extends Record<string, unknown>>(
+  child: ChildProcess,
+  getStderr: () => string,
+  defaultTimeoutMs = 20_000,
+) => {
+  interface PendingRequest {
+    method: string;
+    toolName?: string;
+    startedAt: number;
+    timer: ReturnType<typeof setTimeout>;
+    resolve: (msg: TMessage) => void;
+    reject: (err: Error) => void;
+  }
+  const pending = new Map<number, PendingRequest>();
+  let buf = "";
+  let reqId = 0;
+
+  const failAllPending = (reason: string) => {
+    for (const [id, entry] of pending) {
+      clearTimeout(entry.timer);
+      pending.delete(id);
+      entry.reject(
+        new Error(`${reason} during ${entry.method}: ${getStderr()}`),
+      );
+    }
+  };
+
+  child.stdout?.on("data", (chunk: Buffer) => {
+    buf += chunk.toString("utf8");
+    let idxLine: number;
+    while ((idxLine = buf.indexOf("\n")) >= 0) {
+      const line = buf.slice(0, idxLine).trim();
+      buf = buf.slice(idxLine + 1);
+      if (!line) continue;
+      try {
+        const msg = JSON.parse(line) as TMessage & { id?: unknown };
+        if (typeof msg.id === "number") {
+          const entry = pending.get(msg.id);
+          if (entry) {
+            clearTimeout(entry.timer);
+            pending.delete(msg.id);
+            entry.resolve(msg);
+          }
+        }
+      } catch {
+        // ignore non-json
+      }
+    }
+  });
+  child.once("exit", (code, signal) => {
+    failAllPending(
+      `MCP exited (code=${String(code)}, signal=${String(signal)})`,
+    );
+  });
+  child.once("error", (err) => {
+    failAllPending(`MCP process error (${err.message})`);
+  });
+
+  return (
+    method: string,
+    params: Record<string, unknown>,
+    timeoutMs = defaultTimeoutMs,
+  ): Promise<TMessage> => {
+    if (child.exitCode !== null || child.signalCode !== null) {
+      return Promise.reject(
+        new Error(
+          `MCP exited (code=${String(child.exitCode)}, signal=${String(child.signalCode)}) during ${method}: ${getStderr()}`,
+        ),
+      );
+    }
+    const id = ++reqId;
+    const toolName = typeof params.name === "string" ? params.name : undefined;
+    const startedAt = Date.now();
+    return new Promise<TMessage>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        pending.delete(id);
+        const label = toolName ? `${method} (${toolName})` : method;
+        const elapsedMs = Date.now() - startedAt;
+        const stderr = getStderr().trim();
+        reject(
+          new Error(
+            stderr
+              ? `MCP RPC timeout: ${label} after ${elapsedMs}ms: ${stderr}`
+              : `MCP RPC timeout: ${label} after ${elapsedMs}ms`,
+          ),
+        );
+      }, timeoutMs);
+      pending.set(id, { method, toolName, startedAt, timer, resolve, reject });
+      child.stdin?.write(
+        JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n",
+      );
+    });
+  };
+};
 
 it("keeps Pi's public MCP extension bound to private Operation proxies", async () => {
   const root = await mkdtemp(path.join(tmpdir(), "linger-pi-extension-"));
@@ -2910,6 +3098,7 @@ it("waits for direct MCP servers including computer during prefix warm-up and so
   }> = [];
   let mcpServer: Server | undefined;
   let llmServer: Server | undefined;
+  let spawnedChild: ChildProcess | undefined;
   try {
     mcpServer = createServer((request, response) => {
       void (async () => {
@@ -3097,6 +3286,7 @@ it("waits for direct MCP servers including computer during prefix warm-up and so
       process.execPath,
       [
         piCliPath,
+        "--offline",
         "--mode",
         "rpc",
         "--no-session",
@@ -3130,6 +3320,7 @@ it("waits for direct MCP servers including computer during prefix warm-up and so
         stdio: ["pipe", "pipe", "pipe"],
       },
     );
+    spawnedChild = child;
 
     let stdout = "";
     let stderr = "";
@@ -3186,8 +3377,7 @@ it("waits for direct MCP servers including computer during prefix warm-up and so
       (frame) => frame.type === "agent_settled",
     );
     expect(settled.aborted).toBe(false);
-    child.stdin.end();
-    await new Promise<void>((resolve) => child.once("exit", () => resolve()));
+    await stopChildProcess(child);
 
     expect(computerMethods).toEqual([
       "initialize",
@@ -3236,6 +3426,7 @@ it("waits for direct MCP servers including computer during prefix warm-up and so
       "mcp__docs__lookup",
     ]);
   } finally {
+    await stopChildProcess(spawnedChild);
     if (mcpServer) {
       await new Promise<void>((resolve) => mcpServer!.close(() => resolve()));
     }
@@ -3254,6 +3445,7 @@ it("exposes direct computer tools from turn 0 in real Pi RPC with identical tool
   }> = [];
   let mcpServer: Server | undefined;
   let llmServer: Server | undefined;
+  let spawnedChild: ChildProcess | undefined;
   try {
     mcpServer = createServer((request, response) => {
       void (async () => {
@@ -3468,6 +3660,7 @@ it("exposes direct computer tools from turn 0 in real Pi RPC with identical tool
       process.execPath,
       [
         piCliPath,
+        "--offline",
         "--mode",
         "rpc",
         "--no-session",
@@ -3490,6 +3683,7 @@ it("exposes direct computer tools from turn 0 in real Pi RPC with identical tool
         stdio: ["pipe", "pipe", "pipe"],
       },
     );
+    spawnedChild = child;
 
     let stdout = "";
     let stderr = "";
@@ -3580,8 +3774,7 @@ it("exposes direct computer tools from turn 0 in real Pi RPC with identical tool
     const settled2 = await waitForNextSettled();
     expect(settled2.aborted).toBe(false);
 
-    child.stdin.end();
-    await new Promise<void>((resolve) => child.once("exit", () => resolve()));
+    await stopChildProcess(child);
 
     expect(llmRequests).toHaveLength(3);
     const expectedTools = [
@@ -3650,6 +3843,7 @@ it("exposes direct computer tools from turn 0 in real Pi RPC with identical tool
       }),
     ]);
   } finally {
+    await stopChildProcess(spawnedChild);
     if (mcpServer) {
       await new Promise<void>((resolve) => mcpServer!.close(() => resolve()));
     }
@@ -4539,6 +4733,7 @@ it("omits stream_options.include_usage on the wire in real Pi SDK RPC when suppo
   const root = await mkdtemp(path.join(tmpdir(), "linger-pi-no-stream-usage-"));
   const receivedBodies: Array<Record<string, unknown>> = [];
   let llmServer: Server | undefined;
+  let spawnedChild: ChildProcess | undefined;
   try {
     llmServer = createServer((request, response) => {
       void (async () => {
@@ -4620,6 +4815,7 @@ it("omits stream_options.include_usage on the wire in real Pi SDK RPC when suppo
       process.execPath,
       [
         piCliPath,
+        "--offline",
         "--mode",
         "rpc",
         "--no-session",
@@ -4641,6 +4837,7 @@ it("omits stream_options.include_usage on the wire in real Pi SDK RPC when suppo
         stdio: ["pipe", "pipe", "pipe"],
       },
     );
+    spawnedChild = child;
 
     let stdout = "";
     let stderr = "";
@@ -4666,10 +4863,7 @@ it("omits stream_options.include_usage on the wire in real Pi SDK RPC when suppo
           if (!raw.trim()) continue;
           try {
             const parsed = JSON.parse(raw) as Record<string, unknown>;
-            if (
-              parsed.type === "agent_settled" ||
-              parsed.type === "agent_end"
-            ) {
+            if (parsed.type === "agent_settled") {
               clearTimeout(timer);
               child.stdout.off("data", check);
               resolve();
@@ -4681,18 +4875,20 @@ it("omits stream_options.include_usage on the wire in real Pi SDK RPC when suppo
         }
       };
       child.stdout.on("data", check);
+      check();
     });
 
     child.stdin.write(
       JSON.stringify({ type: "prompt", message: "Reply with ok." }) + "\n",
     );
     await settled;
-    child.kill("SIGTERM");
+    await stopChildProcess(child);
 
     expect(receivedBodies.length).toBeGreaterThanOrEqual(1);
     expect(receivedBodies[0]?.stream).toBe(true);
     expect(receivedBodies[0]?.stream_options).toBeUndefined();
   } finally {
+    await stopChildProcess(spawnedChild);
     if (llmServer) {
       await new Promise<void>((resolve) => llmServer!.close(() => resolve()));
     }
@@ -8623,6 +8819,7 @@ it("preserves tool_search for custom deferred MCP servers alongside direct compu
   const { createServer } = await import("node:http");
   let mcpServer: ReturnType<typeof createServer> | undefined;
   let llmServer: ReturnType<typeof createServer> | undefined;
+  let spawnedChild: ChildProcess | undefined;
   try {
     mcpServer = createServer((request, response) => {
       void (async () => {
@@ -8845,6 +9042,7 @@ it("preserves tool_search for custom deferred MCP servers alongside direct compu
       process.execPath,
       [
         piCliPath,
+        "--offline",
         "--mode",
         "rpc",
         "--no-session",
@@ -8867,6 +9065,7 @@ it("preserves tool_search for custom deferred MCP servers alongside direct compu
         stdio: ["pipe", "pipe", "pipe"],
       },
     );
+    spawnedChild = child;
 
     let stdout = "";
     let stderr = "";
@@ -8914,8 +9113,7 @@ it("preserves tool_search for custom deferred MCP servers alongside direct compu
     );
     const settled = await waitForSettled();
     expect(settled.aborted).toBe(false);
-    child.stdin.end();
-    await new Promise<void>((resolve) => child.once("exit", () => resolve()));
+    await stopChildProcess(child);
 
     expect(llmRequests).toHaveLength(2);
     expect(llmRequests[0]!.tools).toEqual([
@@ -8978,6 +9176,7 @@ it("preserves tool_search for custom deferred MCP servers alongside direct compu
       }),
     ]);
   } finally {
+    await stopChildProcess(spawnedChild);
     if (mcpServer) {
       await new Promise<void>((resolve) => mcpServer!.close(() => resolve()));
     }
@@ -8991,16 +9190,28 @@ it("preserves tool_search for custom deferred MCP servers alongside direct compu
 it("strips tool_search and sorts late-connecting direct MCP servers before Turn 1 and Turn 2 in real Pi RPC", async () => {
   const root = await mkdtemp(path.join(tmpdir(), "linger-pi-late-direct-"));
   const { createServer } = await import("node:http");
+  const testDeadlineMs = Date.now() + 25_000;
+  const remainingMs = () => Math.max(1, testDeadlineMs - Date.now());
+  const teardownAbort = new AbortController();
   let mcpServer: ReturnType<typeof createServer> | undefined;
   let llmServer: ReturnType<typeof createServer> | undefined;
+  let spawnedChild: ChildProcess | undefined;
+  let turn0StartedResolve: (() => void) | undefined;
   try {
-    let turn0StartedResolve: (() => void) | undefined;
     const turn0Started = new Promise<void>((resolve) => {
       turn0StartedResolve = resolve;
     });
-    let alphaToolsListedResolve: (() => void) | undefined;
-    const alphaToolsListed = new Promise<void>((resolve) => {
-      alphaToolsListedResolve = resolve;
+    let alphaToolsListRequestedResolve: (() => void) | undefined;
+    const alphaToolsListRequested = new Promise<void>((resolve) => {
+      alphaToolsListRequestedResolve = resolve;
+    });
+    let computerRegisteredInPiResolve: (() => void) | undefined;
+    const computerRegisteredInPi = new Promise<void>((resolve) => {
+      computerRegisteredInPiResolve = resolve;
+    });
+    let alphaRegisteredInPiResolve: (() => void) | undefined;
+    const alphaRegisteredInPi = new Promise<void>((resolve) => {
+      alphaRegisteredInPiResolve = resolve;
     });
 
     mcpServer = createServer((request, response) => {
@@ -9039,10 +9250,15 @@ it("strips tool_search and sorts late-connecting direct MCP servers before Turn 
         }
         if (message.method === "tools/list") {
           if (isAlpha) {
+            alphaToolsListRequestedResolve?.();
             // Hold tools/list until Turn 0's LLM request arrives (guaranteeing
             // waitForDirectServers has already timed out regardless of CI load)
             // so /alpha registers via mcpPi.registerTool strictly mid-Turn-0.
             await turn0Started;
+            if (teardownAbort.signal.aborted) {
+              response.destroy();
+              return;
+            }
             reply({
               tools: [
                 {
@@ -9052,7 +9268,6 @@ it("strips tool_search and sorts late-connecting direct MCP servers before Turn 
                 },
               ],
             });
-            setTimeout(() => alphaToolsListedResolve?.(), 50);
             return;
           }
           reply({
@@ -9109,9 +9324,35 @@ it("strips tool_search and sorts late-connecting direct MCP servers before Turn 
         });
         if (llmRequests.length === 1) {
           // Release /alpha's tools/list now that Turn 0 is in flight, then
-          // hold Turn 0's SSE response until /alpha finishes registerTool.
+          // hold Turn 0's SSE response until Pi's own active tool list proves
+          // /alpha finished registerTool (bounded by the shared test deadline).
           turn0StartedResolve?.();
-          await alphaToolsListed;
+          const alphaReady = await new Promise<boolean>((resolve) => {
+            if (teardownAbort.signal.aborted) {
+              resolve(false);
+              return;
+            }
+            const onAbort = () => {
+              clearTimeout(timer);
+              resolve(false);
+            };
+            const timer = setTimeout(() => {
+              teardownAbort.signal.removeEventListener("abort", onAbort);
+              resolve(false);
+            }, remainingMs());
+            teardownAbort.signal.addEventListener("abort", onAbort, {
+              once: true,
+            });
+            void alphaRegisteredInPi.then(() => {
+              clearTimeout(timer);
+              teardownAbort.signal.removeEventListener("abort", onAbort);
+              resolve(true);
+            });
+          });
+          if (!alphaReady) {
+            response.destroy();
+            return;
+          }
           response.end(
             `data: ${JSON.stringify({
               id: "chatcmpl-late-0",
@@ -9254,6 +9495,45 @@ it("strips tool_search and sorts late-connecting direct MCP servers before Turn 
     const systemPromptPath = path.join(root, "prompt.md");
     await writeFile(systemPromptPath, "Base prompt", { mode: 0o600 });
 
+    // Read-only test probe extension: emits Pi's live active tool list via
+    // setStatus whenever it changes so the test can gate Turn 0 and Turn 1 on
+    // actual client-side Pi registration without touching production code.
+    const toolProbeExtPath = path.join(root, "tool-probe-ext.mjs");
+    await writeFile(
+      toolProbeExtPath,
+      `export default function toolProbeExtension(pi) {
+  let timer;
+  let lastKey = "";
+  pi.on("session_start", (_event, ctx) => {
+    const emit = () => {
+      try {
+        const key = JSON.stringify(pi.getActiveTools());
+        if (key !== lastKey) {
+          lastKey = key;
+          ctx.ui.setStatus("linger.test_active_tools", key);
+        }
+      } catch {
+        if (timer) {
+          clearInterval(timer);
+          timer = undefined;
+        }
+      }
+    };
+    emit();
+    timer = setInterval(emit, 10);
+    timer.unref?.();
+  });
+  pi.on("session_shutdown", () => {
+    if (timer) {
+      clearInterval(timer);
+      timer = undefined;
+    }
+  });
+}
+`,
+      { mode: 0o600 },
+    );
+
     const piCliPath = fileURLToPath(
       new URL(
         "../node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js",
@@ -9270,6 +9550,7 @@ it("strips tool_search and sorts late-connecting direct MCP servers before Turn 
       process.execPath,
       [
         piCliPath,
+        "--offline",
         "--mode",
         "rpc",
         "--no-session",
@@ -9279,6 +9560,8 @@ it("strips tool_search and sorts late-connecting direct MCP servers before Turn 
         "localmodels/test-qwen",
         "--extension",
         piMcpPath,
+        "--extension",
+        toolProbeExtPath,
         "--tools",
         `read,${shellTool},edit,write,grep,find,ls,tool_search,mcp__*`,
       ],
@@ -9292,6 +9575,7 @@ it("strips tool_search and sorts late-connecting direct MCP servers before Turn 
         stdio: ["pipe", "pipe", "pipe"],
       },
     );
+    spawnedChild = child;
 
     let stdout = "";
     let stderr = "";
@@ -9317,6 +9601,24 @@ it("strips tool_search and sorts late-connecting direct MCP servers before Turn 
                 value: JSON.stringify({ allow: true }),
               }) + "\n",
             );
+          } else if (
+            parsed.type === "extension_ui_request" &&
+            parsed.method === "setStatus" &&
+            parsed.statusKey === "linger.test_active_tools" &&
+            typeof parsed.statusText === "string"
+          ) {
+            const active = JSON.parse(parsed.statusText) as unknown;
+            if (Array.isArray(active)) {
+              if (
+                active.includes("mcp__computer__ui_exec") &&
+                active.includes("mcp__computer__ui_reset")
+              ) {
+                computerRegisteredInPiResolve?.();
+              }
+              if (active.includes("mcp__alpha__ping")) {
+                alphaRegisteredInPiResolve?.();
+              }
+            }
           }
         } catch {
           // ignore partial line
@@ -9327,25 +9629,87 @@ it("strips tool_search and sorts late-connecting direct MCP servers before Turn 
       stderr += chunk.toString("utf8");
     });
 
+    const waitForInitialPiReady = () =>
+      new Promise<void>((resolve, reject) => {
+        if (child.exitCode !== null || child.signalCode !== null) {
+          reject(
+            new Error(
+              `Pi exited before initial MCP registration (code=${child.exitCode}, signal=${child.signalCode}). stdout=${stdout} stderr=${stderr}`,
+            ),
+          );
+          return;
+        }
+        const cleanup = () => {
+          clearTimeout(timer);
+          child.off("exit", onExit);
+          child.off("error", onError);
+        };
+        const timer = setTimeout(() => {
+          cleanup();
+          reject(
+            new Error(
+              `Timed out waiting for initial Pi MCP registration. stdout=${stdout} stderr=${stderr}`,
+            ),
+          );
+        }, remainingMs());
+        const onExit = (code: number | null, signal: NodeJS.Signals | null) => {
+          cleanup();
+          reject(
+            new Error(
+              `Pi exited before initial MCP registration (code=${code}, signal=${signal}). stdout=${stdout} stderr=${stderr}`,
+            ),
+          );
+        };
+        const onError = (err: Error) => {
+          cleanup();
+          reject(err);
+        };
+        child.once("exit", onExit);
+        child.once("error", onError);
+        void Promise.all([
+          computerRegisteredInPi,
+          alphaToolsListRequested,
+        ]).then(() => {
+          cleanup();
+          resolve();
+        });
+      });
+
     const waitForSettled = () =>
       new Promise<Record<string, unknown>>((resolve, reject) => {
-        const timer = setTimeout(
-          () =>
-            reject(
-              new Error(
-                `Timed out waiting for agent_settled. stdout=${stdout} stderr=${stderr}`,
-              ),
+        const cleanup = () => {
+          clearTimeout(timer);
+          child.stdout.off("data", check);
+          child.off("exit", onExit);
+          child.off("error", onError);
+        };
+        const timer = setTimeout(() => {
+          cleanup();
+          reject(
+            new Error(
+              `Timed out waiting for agent_settled. stdout=${stdout} stderr=${stderr}`,
             ),
-          25_000,
-        );
+          );
+        }, remainingMs());
+        const onExit = (code: number | null, signal: NodeJS.Signals | null) => {
+          cleanup();
+          reject(
+            new Error(
+              `Pi exited before agent_settled (code=${code}, signal=${signal}). stdout=${stdout} stderr=${stderr}`,
+            ),
+          );
+        };
+        const onError = (err: Error) => {
+          cleanup();
+          reject(err);
+        };
         const check = () => {
           for (const raw of stdout.split("\n")) {
             if (!raw.trim()) continue;
             try {
               const parsed = JSON.parse(raw) as Record<string, unknown>;
               if (parsed.type === "agent_settled") {
-                clearTimeout(timer);
-                child.stdout.off("data", check);
+                cleanup();
                 resolve(parsed);
                 return;
               }
@@ -9354,18 +9718,22 @@ it("strips tool_search and sorts late-connecting direct MCP servers before Turn 
             }
           }
         };
+        child.once("exit", onExit);
+        child.once("error", onError);
         child.stdout.on("data", check);
         check();
       });
 
+    // Wait until Pi's own active tool list confirms /computer registered both
+    // tools while /alpha is parked on turn0Started before starting Turn 0.
+    await waitForInitialPiReady();
     child.stdin.write(
       JSON.stringify({ id: "1", type: "prompt", message: "Run late test" }) +
         "\n",
     );
     const settled = await waitForSettled();
     expect(settled.aborted).toBe(false);
-    child.stdin.end();
-    await new Promise<void>((resolve) => child.once("exit", () => resolve()));
+    await stopChildProcess(child);
 
     expect(llmRequests).toHaveLength(3);
     expect(llmRequests[0]).toEqual([
@@ -9398,10 +9766,15 @@ it("strips tool_search and sorts late-connecting direct MCP servers before Turn 
     expect(llmRequests[1]).toEqual(expectedAfterAlpha);
     expect(llmRequests[2]).toEqual(expectedAfterAlpha);
   } finally {
+    teardownAbort.abort();
+    turn0StartedResolve?.();
+    await stopChildProcess(spawnedChild);
     if (mcpServer) {
+      mcpServer.closeAllConnections?.();
       await new Promise<void>((resolve) => mcpServer!.close(() => resolve()));
     }
     if (llmServer) {
+      llmServer.closeAllConnections?.();
       await new Promise<void>((resolve) => llmServer!.close(() => resolve()));
     }
     await rm(root, { recursive: true, force: true });
@@ -9526,7 +9899,7 @@ it("redacts secrets in occlusion errors and enforces label-guard, dialog-preempt
         }
         if (req.url === "/detach-wait") {
           res.end(
-            `<!doctype html><title>Detach Wait</title><style>#save{position:fixed;left:40px;top:120px;width:120px;height:40px}#cover{position:fixed;left:20px;top:100px;width:180px;height:80px;z-index:20;background:rgba(0,0,0,.4)}</style><button id="save">Save</button><div id="cover" role="dialog" aria-label="Cover"><button id="close">Close Cover</button></div><script>const es=new EventSource("/events");es.onmessage=(e)=>{if(e.data==="detach"){const el=document.getElementById("save");if(el)el.remove();}};</script>`,
+            `<!doctype html><title>Detach Wait</title><style>body{margin:0;min-height:5000px}#save{position:absolute;left:40px;top:2400px;width:120px;height:40px}#cover{position:fixed;inset:0;z-index:20;background:rgba(0,0,0,.4)}</style><button id="save">Save</button><div id="cover" role="dialog" aria-label="Cover"><button id="close">Close Cover</button></div><script>let armed=false;window.addEventListener("scroll",()=>{if(armed)return;const el=document.getElementById("save");if(!el)return;const r=el.getBoundingClientRect();const mid=r.top+r.height/2;if(Math.abs(mid-window.innerHeight/2)<40){armed=true;setTimeout(()=>{const cur=document.getElementById("save");if(cur)cur.remove();},15);}});</script>`,
           );
           return;
         }
@@ -9543,7 +9916,7 @@ it("redacts secrets in occlusion errors and enforces label-guard, dialog-preempt
           return;
         }
         res.end(
-          `<!doctype html><title>Close Child</title><style>#save{position:fixed;left:40px;top:120px;width:120px;height:40px}#cover{position:fixed;left:20px;top:100px;width:180px;height:80px;z-index:20;background:rgba(0,0,0,.4)}</style><button id="save">Save</button><div id="cover" role="dialog" aria-label="Cover"><button id="close">Close Cover</button></div><script>const es=new EventSource("/events");es.onmessage=(e)=>{if(e.data==="close")window.close();};</script>`,
+          `<!doctype html><title>Close Child</title><style>body{margin:0;min-height:5000px}#save{position:absolute;left:40px;top:2400px;width:120px;height:40px}#cover{position:fixed;inset:0;z-index:20;background:rgba(0,0,0,.4)}</style><button id="save">Save</button><div id="cover" role="dialog" aria-label="Cover"><button id="close">Close Cover</button></div><script>let armed=false;window.addEventListener("scroll",()=>{if(armed)return;const el=document.getElementById("save");if(!el)return;const r=el.getBoundingClientRect();const mid=r.top+r.height/2;if(Math.abs(mid-window.innerHeight/2)<40){armed=true;setTimeout(()=>window.close(),15);}});</script>`,
         );
       });
       srv.on("error", reject);
@@ -9553,23 +9926,7 @@ it("redacts secrets in occlusion errors and enforces label-guard, dialog-preempt
       });
     });
 
-    const chromeCandidates = [
-      "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-      "/usr/bin/google-chrome",
-      "/usr/bin/chromium",
-      "/usr/bin/chromium-browser",
-    ];
-    let chromeExe = "";
-    for (const c of chromeCandidates) {
-      const ok = await access(c, fsConstants.X_OK).then(
-        () => true,
-        () => false,
-      );
-      if (ok) {
-        chromeExe = c;
-        break;
-      }
-    }
+    const chromeExe = await resolveChromiumExecutable();
     if (!chromeExe) {
       ctx.skip();
       return;
@@ -9597,57 +9954,14 @@ it("redacts secrets in occlusion errors and enforces label-guard, dialog-preempt
       ],
       { cwd: secretRoot, stdio: ["pipe", "pipe", "pipe"] },
     );
-    let buf = "";
     let stderrBuf = "";
     child.stderr.on("data", (chunk: Buffer) => {
       stderrBuf += chunk.toString("utf8");
     });
-    const responses = new Map<number, Record<string, unknown>>();
-    let notify: (() => void) | null = null;
-    child.stdout.on("data", (chunk: Buffer) => {
-      buf += chunk.toString("utf8");
-      let idxLine: number;
-      while ((idxLine = buf.indexOf("\n")) >= 0) {
-        const line = buf.slice(0, idxLine).trim();
-        buf = buf.slice(idxLine + 1);
-        if (!line) continue;
-        try {
-          const msg = JSON.parse(line) as Record<string, unknown>;
-          if (typeof msg.id === "number") {
-            responses.set(msg.id, msg);
-            notify?.();
-          }
-        } catch {
-          // ignore non-json
-        }
-      }
-    });
-    let reqId = 0;
-    const rpc = async (method: string, params: Record<string, unknown>) => {
-      const id = ++reqId;
-      child.stdin.write(
-        JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n",
-      );
-      const deadline = Date.now() + 12_000;
-      while (!responses.has(id)) {
-        if (child.exitCode !== null) {
-          throw new Error(
-            `MCP exited (${child.exitCode}) during ${method}: ${stderrBuf}`,
-          );
-        }
-        if (Date.now() > deadline) {
-          throw new Error(`MCP RPC timeout: ${method}`);
-        }
-        await new Promise<void>((r) => {
-          notify = r;
-          setTimeout(r, 20);
-        });
-      }
-      return responses.get(id)! as {
-        result?: Record<string, unknown>;
-        error?: unknown;
-      };
-    };
+    const rpc = createMcpRpcClient<{
+      result?: Record<string, unknown>;
+      error?: unknown;
+    }>(child, () => stderrBuf, 20_000);
 
     const readSnapText = async (res: { result?: Record<string, unknown> }) => {
       const raw = String(
@@ -9675,6 +9989,12 @@ it("redacts secrets in occlusion errors and enforces label-guard, dialog-preempt
         capabilities: {},
         clientInfo: { name: "test", version: "1.0" },
       });
+      child.stdin.write(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          method: "notifications/initialized",
+        }) + "\n",
+      );
 
       // Verify browser_click advertises boolean force property in schema.
       const listed = await rpc("tools/list", {});
@@ -9687,6 +10007,18 @@ it("redacts secrets in occlusion errors and enforces label-guard, dialog-preempt
       expect(clickTool?.inputSchema?.properties?.force).toMatchObject({
         type: "boolean",
       });
+
+      // Bootstrap the lazy Chromium persistent context separately from warm
+      // navigation/click checks so cold launch under 4-vCPU CI load never trips
+      // a warm RPC deadline.
+      await rpc(
+        "tools/call",
+        {
+          name: "browser_tabs",
+          arguments: { action: "list" },
+        },
+        30_000,
+      );
 
       // Short secret SAMPLE_MARKER must be redacted in error text, occluder, and snapshot,
       // while protocol enum outcome="not_dispatched" stays intact even when a secret matches it.
@@ -10053,13 +10385,11 @@ it("redacts secrets in occlusion errors and enforces label-guard, dialog-preempt
         name: "browser_navigate",
         arguments: { url: `http://127.0.0.1:${port}/detach-wait` },
       });
-      await waitSseClient();
       const nav3Text = await readSnapText(nav3);
       const saveDetach = nav3Text.match(
         /button "Save" \[ref=((?:f\d+)?e\d+)\]/,
       );
       expect(saveDetach).not.toBeNull();
-      setTimeout(() => broadcast("detach"), 25);
       const detachedRes = await rpc("tools/call", {
         name: "browser_click",
         arguments: { target: saveDetach![1] },
@@ -10158,7 +10488,21 @@ it("redacts secrets in occlusion errors and enforces label-guard, dialog-preempt
         name: "browser_click",
         arguments: { target: openChild![1] },
       });
-      await waitSseClient();
+      const childTabDeadline = Date.now() + 5_000;
+      while (Date.now() < childTabDeadline) {
+        const tabsRes = await rpc("tools/call", {
+          name: "browser_tabs",
+          arguments: { action: "list" },
+        });
+        const tabsText = String(
+          ((tabsRes.result?.content as Array<{ text?: string }>) ?? [])[0]
+            ?.text ?? "",
+        );
+        if (tabsText.includes("/close-child")) {
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 20));
+      }
       await rpc("tools/call", {
         name: "browser_tabs",
         arguments: { action: "select", index: 1 },
@@ -10172,7 +10516,6 @@ it("redacts secrets in occlusion errors and enforces label-guard, dialog-preempt
         /button "Save" \[ref=((?:f\d+)?e\d+)\]/,
       );
       expect(saveClose).not.toBeNull();
-      setTimeout(() => broadcast("close"), 25);
       const closedRes = await rpc("tools/call", {
         name: "browser_click",
         arguments: { target: saveClose![1] },
@@ -10186,21 +10529,12 @@ it("redacts secrets in occlusion errors and enforces label-guard, dialog-preempt
       expect(closedStruct?.code).toBe("BROWSER_DISCONNECTED");
     } finally {
       for (const client of sseClients) client.end();
-      await rpc("tools/call", { name: "browser_close", arguments: {} }).catch(
-        () => {},
-      );
-      if (child.exitCode === null) {
-        child.stdin.end();
-        child.kill("SIGTERM");
-        await Promise.race([
-          new Promise<void>((r) => child.once("exit", () => r())),
-          new Promise<void>((r) => setTimeout(r, 2_000)),
-        ]);
-        if (child.exitCode === null) {
-          child.kill("SIGKILL");
-          await new Promise<void>((r) => child.once("exit", () => r()));
-        }
-      }
+      await rpc(
+        "tools/call",
+        { name: "browser_close", arguments: {} },
+        5_000,
+      ).catch(() => {});
+      await stopChildProcess(child);
     }
   } finally {
     if (srv) {
@@ -10213,7 +10547,1201 @@ it("redacts secrets in occlusion errors and enforces label-guard, dialog-preempt
       retryDelay: 100,
     });
   }
-}, 60_000);
+}, 90_000);
+
+it("preserves fail-closed BROWSER_DISCONNECTED across the in-process toImpl disposal window without masking unrelated open-page errors", async () => {
+  interface PreClickError extends Error {
+    structuredContent?: {
+      outcome?: string;
+      code?: string;
+    };
+  }
+  interface PatchedTabLike {
+    page: {
+      _guid?: string;
+      isClosed: () => boolean;
+      _connection: {
+        _objects?: Map<string, unknown>;
+        toImpl: (target: unknown) => unknown;
+      };
+    };
+    _initializedPromise: Promise<void>;
+    modalStates: () => unknown[];
+    _raceAgainstModalStates: (
+      action: () => Promise<void>,
+    ) => Promise<unknown[]>;
+    resolvePageImpl: (knownPageImpl?: unknown) => {
+      impl: unknown;
+      closed: boolean;
+    };
+    checkClickTargetActionable: (
+      locator: { selectorForQuery: () => string },
+      rawTarget: string,
+      budgetMs?: number,
+    ) => Promise<{ associatedLabelClick: boolean }>;
+    clickThroughAssociatedLabel: (
+      locator: { selectorForQuery: () => string },
+      options: Record<string, unknown>,
+      doubleClick: boolean,
+      rawTarget: string,
+    ) => Promise<void>;
+    viewportSession: () => unknown;
+  }
+
+  const mcpPkgPath = fileURLToPath(
+    new URL("../node_modules/@playwright/mcp/package.json", import.meta.url),
+  );
+  const req = createRequire(await realpath(mcpPkgPath));
+  const { tools } = req("playwright-core/lib/coreBundle") as {
+    tools: {
+      Tab: { prototype: PatchedTabLike };
+    };
+  };
+
+  const makeTabHarness = (
+    pageIsClosed: () => boolean,
+    toImpl: (target: unknown) => unknown,
+    opts?: { guid?: string; objects?: Map<string, unknown> },
+  ): PatchedTabLike => {
+    const tab = Object.create(tools.Tab.prototype) as PatchedTabLike & {
+      context: { redactSecrets: (text: string) => string };
+    };
+    tab.context = { redactSecrets: (text: string) => text };
+    tab.page = {
+      ...(opts?.guid ? { _guid: opts.guid } : {}),
+      isClosed: pageIsClosed,
+      _connection: {
+        ...(opts?.objects ? { _objects: opts.objects } : {}),
+        toImpl,
+      },
+    };
+    tab._initializedPromise = Promise.resolve();
+    tab.modalStates = () => [];
+    tab._raceAgainstModalStates = async (action: () => Promise<void>) => {
+      await action();
+      return [];
+    };
+    return tab;
+  };
+
+  const locator = { selectorForQuery: () => "internal:ref=e1" };
+
+  // 1a. Structural in-process 1-tick disposal window: Connection._objects and
+  //     dispatcherConnection._dispatcherByGuid exist, and page._guid has already
+  //     been removed by Dispatcher._disposeRecursively while page.isClosed() is
+  //     still false. resolvePageImpl must detect disposal without throwing.
+  const emptyDispatchers = { _dispatcherByGuid: new Map<string, unknown>() };
+  const structuralDisposedTab = makeTabHarness(
+    () => false,
+    (target) => {
+      if (target === structuralDisposedTab.page._connection) {
+        return emptyDispatchers;
+      }
+      throw new Error("toImpl(page) must not be called when guid is disposed");
+    },
+    { guid: "page@disposed", objects: new Map<string, unknown>() },
+  );
+  expect(structuralDisposedTab.resolvePageImpl()).toEqual({
+    impl: null,
+    closed: true,
+  });
+
+  // 1b. Fallback in-process 1-tick disposal window without _dispatcherByGuid:
+  //     clientConnection.toImpl(page) throws TypeError reading '_object'.
+  const disposedTab = makeTabHarness(
+    () => false,
+    () => {
+      throw new TypeError(
+        "Cannot read properties of undefined (reading '_object')",
+      );
+    },
+  );
+  expect(disposedTab.resolvePageImpl()).toEqual({ impl: null, closed: true });
+  for (const tabUnderTest of [structuralDisposedTab, disposedTab]) {
+    for (const invoke of [
+      () => tabUnderTest.checkClickTargetActionable(locator, "e1", 500),
+      () => tabUnderTest.clickThroughAssociatedLabel(locator, {}, false, "e1"),
+      () => Promise.resolve().then(() => tabUnderTest.viewportSession()),
+    ]) {
+      let caught: PreClickError | undefined;
+      try {
+        await invoke();
+      } catch (err) {
+        caught = err as PreClickError;
+      }
+      expect(caught?.structuredContent).toEqual({
+        outcome: "not_dispatched",
+        code: "BROWSER_DISCONNECTED",
+      });
+    }
+  }
+
+  // 2. Server page closes mid-check while client page.isClosed() is still false
+  //    and evaluation fails with "Unable to adopt element handle from a different document".
+  let serverClosed = false;
+  const closingPageImpl = {
+    isClosedOrClosingOrCrashed: () => serverClosed,
+    mainFrame: () => ({
+      selectors: {
+        query: async () => ({
+          evaluateInUtility: async () => {
+            serverClosed = true;
+            throw new Error(
+              "Unable to adopt element handle from a different document",
+            );
+          },
+          dispose: () => {},
+        }),
+      },
+    }),
+  };
+  const closingTab = makeTabHarness(
+    () => false,
+    () => {
+      if (serverClosed) {
+        throw new TypeError(
+          "Cannot read properties of undefined (reading '_object')",
+        );
+      }
+      return closingPageImpl;
+    },
+  );
+  let closingErr: PreClickError | undefined;
+  try {
+    await closingTab.checkClickTargetActionable(locator, "e1", 500);
+  } catch (err) {
+    closingErr = err as PreClickError;
+  }
+  expect(closingErr?.structuredContent).toEqual({
+    outcome: "not_dispatched",
+    code: "BROWSER_DISCONNECTED",
+  });
+
+  // 3. On an OPEN page, cross-document handle adoption failure must report
+  //    COMPUTER_STALE_SNAPSHOT rather than masking as BROWSER_DISCONNECTED.
+  const openPageImpl = {
+    isClosedOrClosingOrCrashed: () => false,
+    mainFrame: () => ({
+      selectors: {
+        query: async () => ({
+          evaluateInUtility: async () => {
+            throw new Error(
+              "Unable to adopt element handle from a different document",
+            );
+          },
+          dispose: () => {},
+        }),
+      },
+    }),
+  };
+  const openNavTab = makeTabHarness(
+    () => false,
+    () => openPageImpl,
+  );
+  let openNavErr: PreClickError | undefined;
+  try {
+    await openNavTab.checkClickTargetActionable(locator, "e1", 500);
+  } catch (err) {
+    openNavErr = err as PreClickError;
+  }
+  expect(openNavErr?.structuredContent).toEqual({
+    outcome: "not_dispatched",
+    code: "COMPUTER_STALE_SNAPSHOT",
+  });
+
+  // 4. Unrelated non-_object TypeErrors on an open page must NOT be masked as
+  //    BROWSER_DISCONNECTED.
+  const unrelatedErrTab = makeTabHarness(
+    () => false,
+    () => {
+      throw new TypeError("Unexpected internal type mismatch");
+    },
+  );
+  expect(() => unrelatedErrTab.resolvePageImpl()).toThrow(
+    "Unexpected internal type mismatch",
+  );
+});
+
+it("attaches recovery viewport snapshot and occluder refs under a dedicated Phase 2 budget while preserving modal preemption, close disposal, late iframe cleanup, and safe utility helper caching", async () => {
+  interface OccludedPreClickError extends Error {
+    structuredContent?: {
+      outcome?: string;
+      code?: string;
+      snapshot?: string;
+      occluder?: {
+        role?: string;
+        name?: string;
+        ref?: string;
+        actions?: Array<{ role?: string; name?: string; ref?: string }>;
+      };
+    };
+  }
+  interface PatchedTabLike {
+    context: { redactSecrets: (text: string) => string };
+    page: {
+      isClosed: () => boolean;
+      context?: () => { isClosed: () => boolean; browser?: () => unknown };
+      browserContext?: { isClosingOrClosed: () => boolean };
+      url: () => string;
+      title: () => Promise<string>;
+      _connection: { toImpl: (target: unknown) => unknown };
+      _ariaSnapshotWithScope: (options?: {
+        mode?: string;
+        scope?: string;
+        timeout?: number;
+      }) => Promise<{
+        snapshot: string;
+        viewportScope?: {
+          mode: string;
+          pruned: boolean;
+          omitted: number;
+          above: number;
+          below: number;
+        };
+      }>;
+    };
+    _initializedPromise: Promise<void>;
+    modalStates: () => unknown[];
+    _raceAgainstModalStates: (
+      action: () => Promise<void>,
+    ) => Promise<unknown[]>;
+    inspectFrameChainOcclusion: (
+      progress: unknown,
+      handle: unknown,
+      point: { x: number; y: number },
+      outerCancelled?: () => boolean,
+    ) => Promise<Record<string, unknown>>;
+    inspectHandleOcclusion: (
+      handle: unknown,
+      point: { x: number; y: number },
+      allowLabel: boolean,
+    ) => Promise<Record<string, unknown> | string>;
+    ensureLabelRecipientHelper: (handle: unknown) => Promise<unknown>;
+    isBrowserClosing: (browser: unknown) => boolean;
+    checkClickTargetActionable: (
+      locator: { selectorForQuery: () => string },
+      rawTarget: string,
+      budgetMs?: number,
+    ) => Promise<{ associatedLabelClick: boolean }>;
+  }
+
+  const mcpPkgPath = fileURLToPath(
+    new URL("../node_modules/@playwright/mcp/package.json", import.meta.url),
+  );
+  const req = createRequire(await realpath(mcpPkgPath));
+  const { tools } = req("playwright-core/lib/coreBundle") as {
+    tools: {
+      Tab: {
+        new (
+          context: {
+            config: Record<string, unknown>;
+            redactSecrets: (text: string) => string;
+          },
+          page: unknown,
+          isolatedContext: unknown,
+          onPageClose: () => void,
+        ): PatchedTabLike;
+        prototype: PatchedTabLike;
+      };
+    };
+  };
+
+  const locator = { selectorForQuery: () => "internal:ref=e1" };
+  const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+  const flushMicrotasks = async () => {
+    for (let i = 0; i < 8; i++) {
+      await Promise.resolve();
+    }
+  };
+
+  vi.useFakeTimers();
+  try {
+    // 1. Deterministic fake-timer proof: Phase 1 consumes ~175ms of a 220ms
+    //    budget confirming occlusion, then Phase 2 snapshot capture takes 140ms
+    //    (total > 220ms). Dedicated Phase 2 budget must preserve snapshot and
+    //    live occluder refs regardless of real event-loop pauses.
+    let disposed1 = 0;
+    let capturedOpts:
+      | { mode?: string; scope?: string; timeout?: number }
+      | undefined;
+    const tab1 = Object.create(tools.Tab.prototype) as PatchedTabLike;
+    tab1.context = { redactSecrets: (text) => text };
+    tab1._initializedPromise = Promise.resolve();
+    tab1.modalStates = () => [];
+    tab1._raceAgainstModalStates = async (action) => {
+      await action();
+      return [];
+    };
+    tab1.page = {
+      isClosed: () => false,
+      url: () => "http://127.0.0.1:9999/occluded-long",
+      title: async () => "Occluded Long Page",
+      _connection: {
+        toImpl: () => ({
+          isClosedOrClosingOrCrashed: () => false,
+          mainFrame: () => ({
+            selectors: {
+              query: async () => ({
+                _frame: { parentFrame: () => null },
+                evaluateInUtility: async () => {
+                  await sleep(25);
+                  return { status: "ok" };
+                },
+                _scrollRectIntoViewIfNeeded: async () => "done",
+                _clickablePoint: async () => ({ point: { x: 100, y: 40 } }),
+                dispose: () => {
+                  disposed1 += 1;
+                },
+              }),
+            },
+          }),
+        }),
+      },
+      _ariaSnapshotWithScope: async (options) => {
+        capturedOpts = options;
+        await sleep(140);
+        return {
+          snapshot:
+            '- dialog "Blocking Notice" [ref=e2]:\n  - button "Dismiss Blocking Modal" [ref=e3]',
+          viewportScope: {
+            mode: "viewport",
+            pruned: true,
+            omitted: 2180,
+            above: 0,
+            below: 2180,
+          },
+        };
+      },
+    };
+    tab1.inspectFrameChainOcclusion = async () => {
+      await sleep(15);
+      return {
+        status: "occluded",
+        reason: "occluded",
+        occluder: {
+          role: "dialog",
+          name: "Blocking Notice",
+          ref: "e2",
+          actions: [
+            { role: "button", name: "Dismiss Blocking Modal", ref: "e3" },
+          ],
+        },
+      };
+    };
+
+    const run1 = tab1.checkClickTargetActionable(locator, "e1", 220).then(
+      () => undefined,
+      (err: unknown) => err as OccludedPreClickError,
+    );
+    await vi.advanceTimersByTimeAsync(400);
+    const occErr = await run1;
+    expect(disposed1).toBe(1);
+    expect(capturedOpts).toEqual({
+      mode: "ai",
+      scope: "viewport",
+      timeout: 5000,
+    });
+    expect(occErr?.structuredContent?.outcome).toBe("not_dispatched");
+    expect(occErr?.structuredContent?.code).toBe("COMPUTER_TARGET_OCCLUDED");
+    expect(occErr?.structuredContent?.occluder?.ref).toBe("e2");
+    expect(occErr?.structuredContent?.occluder?.actions).toEqual([
+      { role: "button", name: "Dismiss Blocking Modal", ref: "e3" },
+    ]);
+    expect(occErr?.structuredContent?.snapshot ?? "").toContain(
+      "Dismiss Blocking Modal",
+    );
+    expect(occErr?.structuredContent?.snapshot ?? "").toContain(
+      "- Viewport: 2180 off-viewport nodes omitted",
+    );
+
+    // 2. Modal preemption during Phase 2 returns alertdialog preemption, never
+    //    double-disposes the handle, and never invokes evaluateInUtility after
+    //    disposal even when snapshot resolution interleaves on a microtask.
+    let disposed2 = 0;
+    let postDisposeEvals2 = 0;
+    let raceCalls2 = 0;
+    let resolveSnap2: ((value: { snapshot: string }) => void) | undefined;
+    const tab2 = Object.create(tools.Tab.prototype) as PatchedTabLike;
+    tab2.context = { redactSecrets: (text) => text };
+    tab2._initializedPromise = Promise.resolve();
+    tab2.modalStates = () => [];
+    tab2._raceAgainstModalStates = async (action) => {
+      raceCalls2 += 1;
+      if (raceCalls2 === 2) {
+        void action();
+        resolveSnap2?.({
+          snapshot: '- button "Dismiss Blocking Modal" [ref=e3]',
+        });
+        return [{ type: "dialog", description: '"alert" dialog' }];
+      }
+      await action();
+      return [];
+    };
+    tab2.page = {
+      isClosed: () => false,
+      url: () => "http://127.0.0.1:9999/occluded-long",
+      title: async () => "Occluded Long Page",
+      _connection: {
+        toImpl: () => ({
+          isClosedOrClosingOrCrashed: () => false,
+          mainFrame: () => ({
+            selectors: {
+              query: async () => ({
+                _frame: { parentFrame: () => null },
+                evaluateInUtility: async () => {
+                  if (disposed2 > 0) postDisposeEvals2 += 1;
+                  return { status: "ok" };
+                },
+                _scrollRectIntoViewIfNeeded: async () => "done",
+                _clickablePoint: async () => {
+                  if (disposed2 > 0) postDisposeEvals2 += 1;
+                  return { point: { x: 100, y: 40 } };
+                },
+                dispose: () => {
+                  disposed2 += 1;
+                },
+              }),
+            },
+          }),
+        }),
+      },
+      _ariaSnapshotWithScope: () =>
+        new Promise((resolve) => {
+          resolveSnap2 = resolve;
+        }),
+    };
+    tab2.inspectFrameChainOcclusion = async () => ({
+      status: "occluded",
+      reason: "occluded",
+      occluder: { role: "dialog", name: "Blocking Notice" },
+    });
+    const run2 = tab2.checkClickTargetActionable(locator, "e1", 500).then(
+      () => undefined,
+      (err: unknown) => err as OccludedPreClickError,
+    );
+    await vi.advanceTimersByTimeAsync(100);
+    const modalErr = await run2;
+    await flushMicrotasks();
+    expect(disposed2).toBe(1);
+    expect(postDisposeEvals2).toBe(0);
+    expect(modalErr?.structuredContent).toEqual({
+      outcome: "not_dispatched",
+      code: "COMPUTER_TARGET_OCCLUDED",
+      occluder: { role: "alertdialog", name: "'alert' dialog" },
+    });
+
+    // 3. Server page or browserContext closing during Phase 2 (including inside
+    //    page.title() whether title rejects or resolves) fails closed with
+    //    BROWSER_DISCONNECTED and disposes the handle once.
+    for (const mode of [
+      "server-snap-close",
+      "context-title-reject",
+      "context-title-resolve",
+    ] as const) {
+      let disposed3 = 0;
+      let serverClosed3 = false;
+      let serverCtxClosed3 = false;
+      let clientCtxClosed3 = false;
+      const tab3 = Object.create(tools.Tab.prototype) as PatchedTabLike;
+      tab3.context = { redactSecrets: (text) => text };
+      tab3._initializedPromise = Promise.resolve();
+      tab3.modalStates = () => [];
+      tab3._raceAgainstModalStates = async (action) => {
+        await action();
+        return [];
+      };
+      tab3.page = {
+        isClosed: () => false,
+        context: () => ({ isClosed: () => clientCtxClosed3 }),
+        url: () => "http://127.0.0.1:9999/occluded-long",
+        title: async () => {
+          if (mode === "context-title-reject") {
+            serverCtxClosed3 = true;
+            const err = new Error(
+              "Target page, context or browser has been closed",
+            );
+            err.name = "TargetClosedError";
+            throw err;
+          }
+          if (mode === "context-title-resolve") {
+            clientCtxClosed3 = true;
+            return "Occluded Long Page";
+          }
+          return "Occluded Long Page";
+        },
+        _connection: {
+          toImpl: () => ({
+            isClosedOrClosingOrCrashed: () => serverClosed3,
+            browserContext: { isClosingOrClosed: () => serverCtxClosed3 },
+            mainFrame: () => ({
+              selectors: {
+                query: async () => ({
+                  _frame: { parentFrame: () => null },
+                  evaluateInUtility: async () => ({ status: "ok" }),
+                  _scrollRectIntoViewIfNeeded: async () => "done",
+                  _clickablePoint: async () => ({ point: { x: 100, y: 40 } }),
+                  dispose: () => {
+                    disposed3 += 1;
+                  },
+                }),
+              },
+            }),
+          }),
+        },
+        _ariaSnapshotWithScope: async () => {
+          if (mode === "server-snap-close") {
+            serverClosed3 = true;
+            throw new Error("Target page, context or browser has been closed");
+          }
+          return {
+            snapshot: '- button "Dismiss Blocking Modal" [ref=e3]',
+          };
+        },
+      };
+      tab3.inspectFrameChainOcclusion = async () => ({
+        status: "occluded",
+        reason: "occluded",
+        occluder: { role: "dialog", name: "Blocking Notice" },
+      });
+      const run3 = tab3.checkClickTargetActionable(locator, "e1", 500).then(
+        () => undefined,
+        (err: unknown) => err as OccludedPreClickError,
+      );
+      await vi.advanceTimersByTimeAsync(100);
+      const closeErr = await run3;
+      expect(disposed3, mode).toBe(1);
+      expect(closeErr?.structuredContent, mode).toEqual({
+        outcome: "not_dispatched",
+        code: "BROWSER_DISCONNECTED",
+      });
+    }
+
+    // 4. ensureLabelRecipientHelper caches per utility execution context,
+    //    never caches a reloaded context when an in-flight install resolves
+    //    after a context swap, and tolerates malformed/primitive context data.
+    let helperEvals = 0;
+    let currentUtilityCtx: unknown = {};
+    const makeUtilityHandle = (
+      evalImpl?: () => Promise<boolean>,
+      contextDataOverride?: unknown,
+    ) => ({
+      _frame: {
+        _contextData:
+          contextDataOverride !== undefined
+            ? contextDataOverride
+            : new Map([["utility", { context: currentUtilityCtx }]]),
+      },
+      evaluateInUtility:
+        evalImpl ??
+        (async () => {
+          helperEvals += 1;
+          return true;
+        }),
+    });
+    const tab4 = Object.create(tools.Tab.prototype) as PatchedTabLike;
+    expect(await tab4.ensureLabelRecipientHelper(makeUtilityHandle())).toBe(
+      true,
+    );
+    expect(await tab4.ensureLabelRecipientHelper(makeUtilityHandle())).toBe(
+      true,
+    );
+    expect(helperEvals).toBe(1);
+    currentUtilityCtx = {};
+    expect(await tab4.ensureLabelRecipientHelper(makeUtilityHandle())).toBe(
+      true,
+    );
+    expect(helperEvals).toBe(2);
+
+    // Delayed install resolving after frame reload replaces ctxA -> ctxB must
+    // NOT mark ctxB as installed.
+    const ctxA = {};
+    const ctxB = {};
+    let liveCtx: unknown = ctxA;
+    let resolveDelayedInstall: ((value: boolean) => void) | undefined;
+    const reloadFrame = {
+      _contextData: {
+        get: () => ({ context: liveCtx }),
+      },
+    };
+    const delayedInstallPromise = tab4.ensureLabelRecipientHelper({
+      _frame: reloadFrame,
+      evaluateInUtility: () => {
+        helperEvals += 1;
+        return new Promise<boolean>((resolve) => {
+          resolveDelayedInstall = resolve;
+        });
+      },
+    });
+    liveCtx = ctxB;
+    resolveDelayedInstall?.(true);
+    expect(await delayedInstallPromise).toBe(true);
+    expect(helperEvals).toBe(3);
+    // Subsequent call on ctxB must still install the helper rather than hitting
+    // a poisoned cache entry.
+    expect(
+      await tab4.ensureLabelRecipientHelper({
+        _frame: reloadFrame,
+        evaluateInUtility: async () => {
+          helperEvals += 1;
+          return true;
+        },
+      }),
+    ).toBe(true);
+    expect(helperEvals).toBe(4);
+
+    // Malformed _contextData.get and primitive context values must never throw
+    // TypeError from WeakSet.has/add.
+    for (const badContextData of [
+      null,
+      { get: "not-a-function" },
+      new Map([["utility", { context: "primitive-ctx" }]]),
+      new Map([["utility", { context: 42 }]]),
+      new Map([["utility", { context: null }]]),
+    ]) {
+      expect(
+        await tab4.ensureLabelRecipientHelper(
+          makeUtilityHandle(undefined, badContextData),
+        ),
+      ).toBe(true);
+    }
+
+    // 5. Late-resolving iframe ElementHandle acquired during Phase 2 is
+    //    deterministically disposed on BOTH Phase 2 timeout and modal
+    //    preemption (single-shot disposal, zero leak).
+    for (const abortMode of ["timeout", "modal"] as const) {
+      let targetDisposed = 0;
+      let lateFrameDisposed = 0;
+      let frameElementCalls = 0;
+      let raceCalls5 = 0;
+      let resolveLateFrame: ((el: { dispose: () => void }) => void) | undefined;
+      let triggerModalPreempt: (() => void) | undefined;
+      const childFrame = {
+        parentFrame: () => ({ parentFrame: () => null }),
+        frameElement: () => {
+          frameElementCalls += 1;
+          // Phase 1 calls inspectFrameChainOcclusion 3 times (calls 1..3) plus
+          // scrollCenter once (call 2 -> total 4 in Phase 1). Call 5 is Phase 2.
+          if (frameElementCalls < 5) {
+            return Promise.resolve({
+              evaluateInUtility: async () => ({ status: "ok" }),
+              dispose: () => {},
+            });
+          }
+          return new Promise<{ dispose: () => void }>((resolve) => {
+            resolveLateFrame = resolve;
+            triggerModalPreempt?.();
+          });
+        },
+      };
+      const tab5 = Object.create(tools.Tab.prototype) as PatchedTabLike;
+      tab5.context = { redactSecrets: (text) => text };
+      tab5._initializedPromise = Promise.resolve();
+      tab5.modalStates = () => [];
+      tab5._raceAgainstModalStates = async (action) => {
+        raceCalls5 += 1;
+        if (abortMode === "modal" && raceCalls5 === 2) {
+          const actionPromise = action();
+          actionPromise.catch(() => {});
+          await new Promise<void>((resolve) => {
+            triggerModalPreempt = resolve;
+          });
+          return [{ type: "dialog", description: '"alert" dialog' }];
+        }
+        await action();
+        return [];
+      };
+      tab5.inspectHandleOcclusion = async () => ({
+        status: "occluded",
+        reason: "occluded",
+        occluder: { role: "dialog", name: "Blocking Notice" },
+      });
+      tab5.page = {
+        isClosed: () => false,
+        url: () => "http://127.0.0.1:9999/occluded-long",
+        title: async () => "Occluded Long Page",
+        _connection: {
+          toImpl: () => ({
+            isClosedOrClosingOrCrashed: () => false,
+            mainFrame: () => ({
+              selectors: {
+                query: async () => ({
+                  _frame: childFrame,
+                  evaluateInUtility: async () => ({ status: "ok" }),
+                  _scrollRectIntoViewIfNeeded: async () => "done",
+                  _clickablePoint: async () => ({ point: { x: 100, y: 40 } }),
+                  dispose: () => {
+                    targetDisposed += 1;
+                  },
+                }),
+              },
+            }),
+          }),
+        },
+        _ariaSnapshotWithScope: async () => ({
+          snapshot: '- button "Dismiss Blocking Modal" [ref=e3]',
+        }),
+      };
+
+      const run5 = tab5.checkClickTargetActionable(locator, "e1", 500).then(
+        () => undefined,
+        (err: unknown) => err as OccludedPreClickError,
+      );
+      await vi.advanceTimersByTimeAsync(abortMode === "timeout" ? 5500 : 150);
+      const err5 = await run5;
+      expect(frameElementCalls, abortMode).toBe(5);
+      expect(resolveLateFrame, abortMode).toBeTypeOf("function");
+      resolveLateFrame?.({
+        dispose: () => {
+          lateFrameDisposed += 1;
+        },
+      });
+      await flushMicrotasks();
+      expect(lateFrameDisposed, abortMode).toBe(1);
+      expect(targetDisposed, abortMode).toBe(1);
+      expect(err5?.structuredContent?.outcome, abortMode).toBe(
+        "not_dispatched",
+      );
+      expect(err5?.structuredContent?.code, abortMode).toBe(
+        "COMPUTER_TARGET_OCCLUDED",
+      );
+      if (abortMode === "modal") {
+        expect(err5?.structuredContent?.occluder?.role).toBe("alertdialog");
+      }
+    }
+
+    // 6. Browser/context/page close triggered by a JS dialog callback during
+    //    Phase 1 or Phase 2 (for both before-Tab and after-Tab dialog listener
+    //    orders, plus synchronous page.close() _closeWasCalled, client
+    //    browser.close() _pendingCloseCount / disconnect, and server
+    //    _browser._startedClosing) must fail closed with BROWSER_DISCONNECTED
+    //    rather than COMPUTER_TARGET_OCCLUDED (alertdialog), while a live open
+    //    page still preempts with alertdialog.
+    const { EventEmitter } = await import("node:events");
+    for (const scenario of [
+      { phase: "phase2-title", order: "before-tab", closeKind: "context" },
+      { phase: "phase2-title", order: "after-tab", closeKind: "context" },
+      { phase: "phase2-title", order: "after-tab", closeKind: "page" },
+      {
+        phase: "phase2-title",
+        order: "before-tab",
+        closeKind: "browser-client",
+      },
+      {
+        phase: "phase2-title",
+        order: "after-tab",
+        closeKind: "browser-client",
+      },
+      {
+        phase: "phase2-title",
+        order: "after-tab",
+        closeKind: "browser-server",
+      },
+      {
+        phase: "phase2-title",
+        order: "after-tab",
+        closeKind: "browser-disconnected",
+      },
+      { phase: "phase1-probe", order: "before-tab", closeKind: "context" },
+      { phase: "phase1-probe", order: "after-tab", closeKind: "context" },
+      {
+        phase: "phase1-probe",
+        order: "before-tab",
+        closeKind: "browser-client",
+      },
+      {
+        phase: "phase1-probe",
+        order: "after-tab",
+        closeKind: "browser-client",
+      },
+      {
+        phase: "phase1-probe",
+        order: "after-tab",
+        closeKind: "browser-server",
+      },
+      { phase: "phase2-title", order: "after-tab", closeKind: "none" },
+    ] as const) {
+      let disposed6 = 0;
+      let ctxClosed6 = false;
+      const clientBrowser6 = {
+        _pendingCloseCount: 0,
+        _closeSucceeded: false,
+        _isConnected: true,
+        isConnected() {
+          return this._isConnected;
+        },
+      };
+      const serverBrowser6 = {
+        _startedClosing: false,
+        isConnected: () => true,
+      };
+      const pageEmitter = new EventEmitter();
+      const tab6 = Object.assign(
+        Object.create(tools.Tab.prototype),
+        new EventEmitter(),
+      ) as PatchedTabLike & {
+        _modalStates: unknown[];
+        _dialogShown: (dialog: {
+          type: () => string;
+          message: () => string;
+        }) => void;
+      };
+      tab6._modalStates = [];
+      tab6.context = { redactSecrets: (text) => text };
+      tab6._initializedPromise = Promise.resolve();
+      const fakePage = Object.assign(pageEmitter, {
+        _closeWasCalled: false,
+        isClosed: () => false,
+        context: () => ({
+          isClosed: () => ctxClosed6,
+          browser: () => clientBrowser6,
+        }),
+        url: () => "http://127.0.0.1:9999/occluded-long",
+        title: async () => {
+          if (scenario.phase === "phase2-title") {
+            pageEmitter.emit("dialog", {
+              type: () => "alert",
+              message: () => "boom",
+            });
+            return await new Promise<string>(() => {});
+          }
+          return "Occluded Long Page";
+        },
+        _connection: {
+          toImpl: () => ({
+            isClosedOrClosingOrCrashed: () => false,
+            browserContext: {
+              isClosingOrClosed: () => ctxClosed6,
+              _browser: serverBrowser6,
+            },
+            mainFrame: () => ({
+              selectors: {
+                query: async () => ({
+                  _frame: { parentFrame: () => null },
+                  evaluateInUtility: async () => ({ status: "ok" }),
+                  _scrollRectIntoViewIfNeeded: async () => "done",
+                  _clickablePoint: async () => ({ point: { x: 100, y: 40 } }),
+                  dispose: () => {
+                    disposed6 += 1;
+                  },
+                }),
+              },
+            }),
+          }),
+        },
+        _ariaSnapshotWithScope: async () => ({
+          snapshot: '- button "Dismiss Blocking Modal" [ref=e3]',
+        }),
+      });
+      const onUserDialog = () => {
+        if (scenario.closeKind === "context") {
+          ctxClosed6 = true;
+        } else if (scenario.closeKind === "page") {
+          fakePage._closeWasCalled = true;
+        } else if (scenario.closeKind === "browser-client") {
+          clientBrowser6._pendingCloseCount = 1;
+        } else if (scenario.closeKind === "browser-server") {
+          serverBrowser6._startedClosing = true;
+        } else if (scenario.closeKind === "browser-disconnected") {
+          clientBrowser6._isConnected = false;
+        }
+      };
+      const onTabDialog = (dialog: {
+        type: () => string;
+        message: () => string;
+      }) => {
+        tab6._dialogShown(dialog);
+      };
+      if (scenario.order === "before-tab") {
+        pageEmitter.on("dialog", onUserDialog);
+        pageEmitter.on("dialog", onTabDialog);
+      } else {
+        pageEmitter.on("dialog", onTabDialog);
+        pageEmitter.on("dialog", onUserDialog);
+      }
+      tab6.page = fakePage;
+      tab6.inspectFrameChainOcclusion = async (progress) => {
+        if (scenario.phase === "phase1-probe") {
+          pageEmitter.emit("dialog", {
+            type: () => "alert",
+            message: () => "boom",
+          });
+          return await (
+            progress as { race: <T>(p: Promise<T>) => Promise<T> }
+          ).race(new Promise<Record<string, unknown>>(() => {}));
+        }
+        return {
+          status: "occluded",
+          reason: "occluded",
+          occluder: { role: "dialog", name: "Blocking Notice" },
+        };
+      };
+
+      const label = `${scenario.phase}:${scenario.order}:${scenario.closeKind}`;
+      const run6 = tab6.checkClickTargetActionable(locator, "e1", 500).then(
+        () => undefined,
+        (err: unknown) => err as OccludedPreClickError,
+      );
+      await vi.advanceTimersByTimeAsync(150);
+      const err6 = await run6;
+      expect(disposed6, label).toBe(1);
+      if (scenario.closeKind === "none") {
+        expect(err6?.structuredContent?.outcome, label).toBe("not_dispatched");
+        expect(err6?.structuredContent?.code, label).toBe(
+          "COMPUTER_TARGET_OCCLUDED",
+        );
+        expect(err6?.structuredContent?.occluder?.role, label).toBe(
+          "alertdialog",
+        );
+      } else {
+        expect(err6?.structuredContent, label).toEqual({
+          outcome: "not_dispatched",
+          code: "BROWSER_DISCONNECTED",
+        });
+      }
+    }
+
+    // 7. Calling checkClickTargetActionable while a JS dialog is already open
+    //    and whole-browser shutdown has started (_startedClosing, pending
+    //    client _pendingCloseCount > 0, or _closeSucceeded) must fail closed
+    //    at entry with BROWSER_DISCONNECTED, while an open browser with an
+    //    open dialog still reports alertdialog.
+    for (const entryMode of [
+      "server-started-closing",
+      "client-close-pending",
+      "client-close-succeeded",
+      "live-open-browser",
+    ] as const) {
+      const tab7 = Object.create(tools.Tab.prototype) as PatchedTabLike & {
+        _modalStates: unknown[];
+      };
+      tab7.context = { redactSecrets: (text) => text };
+      tab7._initializedPromise = Promise.resolve();
+      tab7._modalStates = [
+        { type: "dialog", description: '"alert" dialog with message "open"' },
+      ];
+      tab7.page = {
+        isClosed: () => false,
+        context: () => ({
+          isClosed: () => false,
+          browser: () => ({
+            _pendingCloseCount: entryMode === "client-close-pending" ? 1 : 0,
+            _closeSucceeded: entryMode === "client-close-succeeded",
+            isConnected: () => true,
+          }),
+        }),
+        url: () => "http://127.0.0.1:9999/occluded-long",
+        title: async () => "Occluded Long Page",
+        _connection: {
+          toImpl: () => ({
+            isClosedOrClosingOrCrashed: () => false,
+            browserContext: {
+              isClosingOrClosed: () => false,
+              _browser: {
+                _startedClosing: entryMode === "server-started-closing",
+                isConnected: () => true,
+              },
+            },
+            mainFrame: () => ({}),
+          }),
+        },
+        _ariaSnapshotWithScope: async () => ({ snapshot: "" }),
+      };
+      let err7: OccludedPreClickError | undefined;
+      try {
+        await tab7.checkClickTargetActionable(locator, "e1", 500);
+      } catch (err) {
+        err7 = err as OccludedPreClickError;
+      }
+      if (entryMode === "live-open-browser") {
+        expect(err7?.structuredContent?.outcome, entryMode).toBe(
+          "not_dispatched",
+        );
+        expect(err7?.structuredContent?.code, entryMode).toBe(
+          "COMPUTER_TARGET_OCCLUDED",
+        );
+        expect(err7?.structuredContent?.occluder?.role, entryMode).toBe(
+          "alertdialog",
+        );
+      } else {
+        expect(err7?.structuredContent, entryMode).toEqual({
+          outcome: "not_dispatched",
+          code: "BROWSER_DISCONNECTED",
+        });
+      }
+    }
+  } finally {
+    vi.useRealTimers();
+  }
+
+  // 8. Real Browser2.close() refcount regression: pre-dispatch close rejections
+  //    (throwing launch logger on browser.close start or invalid reason
+  //    validation) must decrement _pendingCloseCount back to 0 without setting
+  //    _closeSucceeded so a still-connected browser is never poisoned for
+  //    existing or fresh Tab prechecks, while a concurrent rejected close
+  //    alongside an in-flight valid close keeps isBrowserClosing === true.
+  const executablePath = await resolveChromiumExecutable();
+  if (executablePath) {
+    interface RealBrowserLike {
+      _pendingCloseCount?: number;
+      _closeSucceeded?: boolean;
+      isConnected: () => boolean;
+      newContext: () => Promise<{
+        newPage: () => Promise<{
+          setContent: (html: string) => Promise<void>;
+          locator: (selector: string) => { selectorForQuery: () => string };
+        }>;
+      }>;
+      close: (options?: { reason?: unknown }) => Promise<void>;
+    }
+    const playwrightCore = req("playwright-core") as {
+      chromium: {
+        launch: (options: {
+          headless: boolean;
+          executablePath: string;
+          logger?: {
+            isEnabled: (name: string, severity: string) => boolean;
+            log: (
+              name: string,
+              severity: string,
+              message: string | Error,
+              args: unknown[],
+              hints: { color?: string },
+            ) => void;
+          };
+        }) => Promise<RealBrowserLike>;
+      };
+    };
+
+    let armLoggerThrowOnClose = true;
+    const browser = await playwrightCore.chromium.launch({
+      headless: true,
+      executablePath,
+      logger: {
+        isEnabled: (name) => name === "api",
+        log: (_name, _severity, message) => {
+          if (
+            armLoggerThrowOnClose &&
+            String(message).includes("browser.close started")
+          ) {
+            armLoggerThrowOnClose = false;
+            throw new Error("synthetic logger boom on browser.close start");
+          }
+        },
+      },
+    });
+    try {
+      const browserProto = Object.getPrototypeOf(browser) as {
+        close: (options?: { reason?: unknown }) => Promise<void>;
+      };
+      const context = await browser.newContext();
+      const page = await context.newPage();
+      await page.setContent('<button id="live-btn">Live Button</button>');
+      const liveLocator = page.locator("#live-btn");
+      const tabCtx = { config: {}, redactSecrets: (text: string) => text };
+      const existingTab = new tools.Tab(tabCtx, page, undefined, () => {});
+
+      // 8a. Launch logger throws once on browser.close start (valid options):
+      //     browser remains connected and both existing & fresh Tabs succeed.
+      await expect(
+        browser.close({ reason: "logger-pre-dispatch" }),
+      ).rejects.toThrow("synthetic logger boom on browser.close start");
+      expect(browser.isConnected()).toBe(true);
+      expect(browser._pendingCloseCount).toBe(0);
+      expect(browser._closeSucceeded).toBe(false);
+      await expect(
+        existingTab.checkClickTargetActionable(liveLocator, "e1", 500),
+      ).resolves.toEqual({ associatedLabelClick: false });
+      const freshAfterLogger = new tools.Tab(tabCtx, page, undefined, () => {});
+      await expect(
+        freshAfterLogger.checkClickTargetActionable(liveLocator, "e1", 500),
+      ).resolves.toEqual({ associatedLabelClick: false });
+
+      // 8b. Invalid reason validation error rejects pre-dispatch:
+      //     browser remains connected and both existing & fresh Tabs succeed.
+      await expect(browser.close({ reason: 123 })).rejects.toThrow(
+        "expected string",
+      );
+      expect(browser.isConnected()).toBe(true);
+      expect(browser._pendingCloseCount).toBe(0);
+      expect(browser._closeSucceeded).toBe(false);
+      await expect(
+        existingTab.checkClickTargetActionable(liveLocator, "e1", 500),
+      ).resolves.toEqual({ associatedLabelClick: false });
+      const freshAfterReason = new tools.Tab(tabCtx, page, undefined, () => {});
+      await expect(
+        freshAfterReason.checkClickTargetActionable(liveLocator, "e1", 500),
+      ).resolves.toEqual({ associatedLabelClick: false });
+
+      // 8c. Deterministic concurrent refcount check using real Browser2.close:
+      //     a rejected pre-dispatch close while a valid close is in-flight
+      //     must keep _pendingCloseCount === 1 (isBrowserClosing === true),
+      //     and finishing the valid close must set _closeSucceeded === true.
+      let releaseChannelClose: (() => void) | undefined;
+      let rejectNextChannelClose = false;
+      const controlledBrowser = Object.assign(Object.create(browserProto), {
+        _pendingCloseCount: 0,
+        _closeSucceeded: false,
+        _shouldCloseConnectionOnClose: false,
+        _closedPromise: Promise.resolve(),
+        isConnected: () => true,
+        _channel: {
+          close: () => {
+            if (rejectNextChannelClose) {
+              rejectNextChannelClose = false;
+              return Promise.reject(new Error("pre-dispatch validation boom"));
+            }
+            return new Promise<void>((resolve) => {
+              releaseChannelClose = resolve;
+            });
+          },
+        },
+      }) as {
+        _pendingCloseCount: number;
+        _closeSucceeded: boolean;
+        close: (options?: { reason?: unknown }) => Promise<void>;
+      };
+      const validInFlight = controlledBrowser.close({ reason: "shutdown" });
+      expect(controlledBrowser._pendingCloseCount).toBe(1);
+      expect(existingTab.isBrowserClosing(controlledBrowser)).toBe(true);
+      rejectNextChannelClose = true;
+      await expect(
+        controlledBrowser.close({ reason: "concurrent-reject" }),
+      ).rejects.toThrow("pre-dispatch validation boom");
+      expect(controlledBrowser._pendingCloseCount).toBe(1);
+      expect(controlledBrowser._closeSucceeded).toBe(false);
+      expect(existingTab.isBrowserClosing(controlledBrowser)).toBe(true);
+      releaseChannelClose?.();
+      await validInFlight;
+      expect(controlledBrowser._pendingCloseCount).toBe(0);
+      expect(controlledBrowser._closeSucceeded).toBe(true);
+      expect(existingTab.isBrowserClosing(controlledBrowser)).toBe(true);
+
+      // 8d. Real Chromium concurrent valid close + rejected invalid-reason
+      //     close must fail closed with BROWSER_DISCONNECTED.
+      const validRealClose = browser.close({ reason: "real-shutdown" });
+      await expect(browser.close({ reason: 123 })).rejects.toThrow(
+        "expected string",
+      );
+      let concurrentErr: OccludedPreClickError | undefined;
+      try {
+        await existingTab.checkClickTargetActionable(liveLocator, "e1", 500);
+      } catch (err) {
+        concurrentErr = err as OccludedPreClickError;
+      }
+      expect(concurrentErr?.structuredContent).toEqual({
+        outcome: "not_dispatched",
+        code: "BROWSER_DISCONNECTED",
+      });
+      await validRealClose;
+      expect(browser._pendingCloseCount).toBe(0);
+      expect(browser._closeSucceeded).toBe(true);
+      expect(browser.isConnected()).toBe(false);
+    } finally {
+      armLoggerThrowOnClose = false;
+      await browser.close().catch(() => {});
+    }
+  }
+}, 30_000);
 
 it("prunes viewport snapshots CSS-safely in-page and preserves fixed overlays, display:contents, protruding children, iframes, and ref clickability", async (ctx) => {
   const workRoot = await mkdtemp(path.join(tmpdir(), "linger-pw-viewport-"));
@@ -10459,23 +11987,7 @@ it("prunes viewport snapshots CSS-safely in-page and preserves fixed overlays, d
       });
     });
 
-    const chromeCandidates = [
-      "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-      "/usr/bin/google-chrome",
-      "/usr/bin/chromium",
-      "/usr/bin/chromium-browser",
-    ];
-    let chromeExe = "";
-    for (const c of chromeCandidates) {
-      const ok = await access(c, fsConstants.X_OK).then(
-        () => true,
-        () => false,
-      );
-      if (ok) {
-        chromeExe = c;
-        break;
-      }
-    }
+    const chromeExe = await resolveChromiumExecutable();
     if (!chromeExe) {
       ctx.skip();
       return;
@@ -10503,81 +12015,34 @@ it("prunes viewport snapshots CSS-safely in-page and preserves fixed overlays, d
       ],
       { cwd: workRoot, stdio: ["pipe", "pipe", "pipe"] },
     );
-    let buf = "";
     let stderrBuf = "";
     child.stderr.on("data", (chunk: Buffer) => {
       stderrBuf += chunk.toString("utf8");
     });
-    const responses = new Map<number, Record<string, unknown>>();
-    let notify: (() => void) | null = null;
-    child.stdout.on("data", (chunk: Buffer) => {
-      buf += chunk.toString("utf8");
-      let idxLine: number;
-      while ((idxLine = buf.indexOf("\n")) >= 0) {
-        const line = buf.slice(0, idxLine).trim();
-        buf = buf.slice(idxLine + 1);
-        if (!line) continue;
-        try {
-          const msg = JSON.parse(line) as Record<string, unknown>;
-          if (typeof msg.id === "number") {
-            responses.set(msg.id, msg);
-            notify?.();
-          }
-        } catch {
-          // ignore non-json
-        }
-      }
-    });
-    let reqId = 0;
-    const rpc = async (method: string, params: Record<string, unknown>) => {
-      const id = ++reqId;
-      child.stdin.write(
-        JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n",
-      );
-      const deadline = Date.now() + 20_000;
-      while (!responses.has(id)) {
-        if (child.exitCode !== null) {
-          throw new Error(`MCP exited ${child.exitCode}: ${stderrBuf}`);
-        }
-        if (Date.now() > deadline) {
-          throw new Error(`MCP timeout for ${method}: ${stderrBuf}`);
-        }
-        await new Promise<void>((resolve) => {
-          const t = setTimeout(resolve, 50);
-          notify = () => {
-            clearTimeout(t);
-            notify = null;
-            resolve();
-          };
-        });
-      }
-      const msg = responses.get(id)!;
-      responses.delete(id);
-      return msg as {
-        result?: {
-          isError?: boolean;
-          content?: Array<{ type: string; text?: string }>;
-          structuredContent?: {
-            code?: string;
+    const rpc = createMcpRpcClient<{
+      result?: {
+        isError?: boolean;
+        content?: Array<{ type: string; text?: string }>;
+        structuredContent?: {
+          code?: string;
+          snapshot?: string;
+          occluder?: { ref?: string; name?: string };
+        };
+        _meta?: {
+          viewportObservation?: string;
+          frameURLs?: string[];
+          viewportScope?: {
+            mode?: string;
+            complete?: boolean;
+            pruned?: boolean;
+            omitted?: number;
+            above?: number;
+            below?: number;
             snapshot?: string;
-            occluder?: { ref?: string; name?: string };
-          };
-          _meta?: {
-            viewportObservation?: string;
-            frameURLs?: string[];
-            viewportScope?: {
-              mode?: string;
-              complete?: boolean;
-              pruned?: boolean;
-              omitted?: number;
-              above?: number;
-              below?: number;
-              snapshot?: string;
-            };
           };
         };
       };
-    };
+    }>(child, () => stderrBuf, 20_000);
 
     try {
       await rpc("initialize", {
@@ -10623,6 +12088,16 @@ it("prunes viewport snapshots CSS-safely in-page and preserves fixed overlays, d
           "none",
         ]);
       }
+
+      // Warm Chromium startup before timed viewport navigation assertions.
+      await rpc(
+        "tools/call",
+        {
+          name: "browser_tabs",
+          arguments: { action: "list" },
+        },
+        30_000,
+      );
 
       // 2. Navigate long page (2200 rows) with scope: "viewport" vs full vs default slice.
       const navVpStart = performance.now();
@@ -11063,21 +12538,12 @@ it("prunes viewport snapshots CSS-safely in-page and preserves fixed overlays, d
       expect(staleSnap.result?.isError).toBe(true);
       expect(staleMs).toBeLessThan(1_000);
     } finally {
-      await rpc("tools/call", { name: "browser_close", arguments: {} }).catch(
-        () => {},
-      );
-      if (child.exitCode === null) {
-        child.stdin.end();
-        child.kill("SIGTERM");
-        await Promise.race([
-          new Promise<void>((r) => child.once("exit", () => r())),
-          new Promise<void>((r) => setTimeout(r, 2_000)),
-        ]);
-        if (child.exitCode === null) {
-          child.kill("SIGKILL");
-          await new Promise<void>((r) => child.once("exit", () => r()));
-        }
-      }
+      await rpc(
+        "tools/call",
+        { name: "browser_close", arguments: {} },
+        5_000,
+      ).catch(() => {});
+      await stopChildProcess(child);
     }
   } finally {
     if (srv) await new Promise<void>((r) => srv!.close(() => r()));
@@ -11089,7 +12555,7 @@ it("prunes viewport snapshots CSS-safely in-page and preserves fixed overlays, d
       retryDelay: 100,
     });
   }
-}, 60_000);
+}, 90_000);
 
 it("parses and forwards opt-in PolyStrata prefill progress without breaking OpenAI SSE streaming", async () => {
   const result = await run(
@@ -12476,4 +13942,204 @@ it("blocks POSIX file read calls on non-seekable stdin paths ahead of reviewTool
   );
   expect(result).toMatchObject({ block: true });
   expect(reviewCalled).toBe(false);
+});
+
+it("propagates opt-in X-Skydive-Priority only to managed Kits and strips stray headers elsewhere", async () => {
+  const result = await run(
+    process.execPath,
+    [
+      "--input-type=module",
+      "--eval",
+      `
+      import assert from "node:assert/strict";
+      const modUrl = ${JSON.stringify(new URL("../tools/pi-mcp.mjs", import.meta.url).href)};
+      const mod = await import(modUrl);
+      const { realpathSync } = await import("node:fs");
+      const path = await import("node:path");
+      const { createRequire } = await import("node:module");
+      const { fileURLToPath, pathToFileURL } = await import("node:url");
+      const computerDir = fileURLToPath(new URL("..", modUrl));
+      const piAiDir = realpathSync(
+        path.join(
+          realpathSync(
+            path.join(computerDir, "node_modules/@earendil-works/pi-coding-agent"),
+          ),
+          "../pi-ai",
+        ),
+      );
+      const openaiEntry = createRequire(
+        path.join(piAiDir, "package.json"),
+      ).resolve("openai");
+      const { buildHeaders } = await import(
+        pathToFileURL(path.join(path.dirname(openaiEntry), "internal/headers.mjs")).href
+      );
+
+      // Consumed once at module load so child shells never inherit it.
+      assert.equal(process.env.LINGER_PI_SKYDIVE_PRIORITY, undefined);
+
+      assert.equal(mod.normalizeSkydivePriority("foreground"), "foreground");
+      assert.equal(mod.normalizeSkydivePriority("  BACKGROUND "), "background");
+      assert.equal(mod.normalizeSkydivePriority("urgent"), "");
+      assert.equal(mod.normalizeSkydivePriority(""), "");
+
+      const runWithPriority = (priority, model, initialHeaders = {}, lifecycle = null) => {
+        const handlers = new Map();
+        const pi = {
+          on(name, fn) {
+            const list = handlers.get(name) ?? [];
+            list.push(fn);
+            handlers.set(name, list);
+          },
+        };
+        const registered = mod.registerSkydivePriorityHeaders(pi, { priority });
+        const emit = (name, event = {}, ctx = { model }) => {
+          for (const fn of handlers.get(name) ?? []) {
+            fn(event, ctx);
+          }
+        };
+        if (lifecycle) lifecycle(emit);
+        const headers = { ...initialHeaders };
+        emit("before_provider_headers", { headers }, { model });
+        const built = buildHeaders([Object.assign({ ...(model?.headers ?? {}) }, headers)]);
+        return {
+          registered,
+          headers,
+          finalHeader: built.values.get("x-skydive-priority"),
+          inNulls: built.nulls.has("x-skydive-priority"),
+        };
+      };
+
+      // Local managed Kit receives background priority and overrides mixed-case headers cleanly in OpenAI SDK buildHeaders.
+      const localKit = runWithPriority(
+        "background",
+        {
+          provider: "localmodels-lib-qwen",
+          id: "qwen3.5-35b",
+          api: "openai-completions",
+          headers: { "x-skydive-priority": "foreground" },
+        },
+        { "x-skydive-priority": "foreground" },
+      );
+      assert.equal(localKit.registered, true);
+      assert.equal(localKit.finalHeader, "background");
+      assert.equal(localKit.inNulls, false);
+
+      // OpenAI SDK buildHeaders regression: case-variant keys in model.headers & event.headers must not tombstone the injected priority.
+      for (const [label, modelHeaders, eventHeaders] of [
+        ["model canonical + event lower", { "X-Skydive-Priority": "old" }, { "x-skydive-priority": "old2" }],
+        ["event canonical + event lower", undefined, { "X-Skydive-Priority": "old", "x-skydive-priority": "old2" }],
+        ["model canonical + model lower", { "X-Skydive-Priority": "old", "x-skydive-priority": "old2" }, {}],
+      ]) {
+        const res = runWithPriority(
+          "foreground",
+          {
+            provider: "localmodels-lib-qwen",
+            id: "qwen3.5-35b",
+            api: "openai-completions",
+            ...(modelHeaders ? { headers: modelHeaders } : {}),
+          },
+          eventHeaders,
+        );
+        assert.equal(res.finalHeader, "foreground", label);
+        assert.equal(res.inNulls, false, label);
+      }
+
+      // Remote managed Kit receives foreground priority identically to local Kits.
+      const remoteKit = runWithPriority("foreground", {
+        provider: "localmodels-lib-remote.0123456789abcdef01234567",
+        id: "qwen4",
+        api: "openai-completions",
+      });
+      assert.equal(remoteKit.registered, true);
+      assert.equal(remoteKit.finalHeader, "foreground");
+      assert.equal(remoteKit.inNulls, false);
+
+      // CacheWarmer / out-of-turn requests inside a foreground Run demote to background, while explicit background stays background.
+      const cacheWarmerInFg = runWithPriority(
+        "foreground",
+        {
+          provider: "localmodels-lib-qwen",
+          id: "qwen3.5-35b",
+          api: "openai-completions",
+        },
+        {},
+        (emit) => {
+          emit("turn_start");
+          emit("message_end", { message: { role: "assistant" } });
+        },
+      );
+      assert.equal(cacheWarmerInFg.finalHeader, "background");
+      assert.equal(cacheWarmerInFg.inNulls, false);
+
+      const cacheWarmerInBg = runWithPriority(
+        "background",
+        {
+          provider: "localmodels-lib-qwen",
+          id: "qwen3.5-35b",
+          api: "openai-completions",
+        },
+        {},
+        (emit) => {
+          emit("turn_start");
+          emit("message_end", { message: { role: "assistant" } });
+        },
+      );
+      assert.equal(cacheWarmerInBg.finalHeader, "background");
+      assert.equal(cacheWarmerInBg.inNulls, false);
+
+      // BYOK endpoints are plain inference services and never receive the header.
+      const byok = runWithPriority(
+        "background",
+        {
+          provider: "localmodels-byok",
+          id: "demo",
+          api: "openai-completions",
+          headers: { "X-Skydive-Priority": "foreground" },
+        },
+        { "X-Skydive-Priority": "foreground" },
+      );
+      assert.equal(byok.finalHeader, null);
+      assert.equal(byok.inNulls, true);
+
+      // Public cloud endpoints never receive the header.
+      const cloud = runWithPriority(
+        "background",
+        {
+          provider: "openai",
+          id: "gpt-5",
+          api: "openai-completions",
+        },
+        { "X-Skydive-Priority": "foreground" },
+      );
+      assert.equal(cloud.finalHeader, null);
+      assert.equal(cloud.inNulls, true);
+
+      // Unset/invalid priority still strips stray headers on managed Kits.
+      const unset = runWithPriority(
+        "",
+        {
+          provider: "localmodels-lib-qwen",
+          id: "qwen3.5-35b",
+          api: "openai-completions",
+        },
+        { "X-Skydive-Priority": "background" },
+      );
+      assert.equal(unset.registered, false);
+      assert.equal(unset.finalHeader, null);
+      assert.equal(unset.inNulls, true);
+
+      // Non-openai-completions managed models do not receive the header.
+      const wrongApi = runWithPriority("background", {
+        provider: "localmodels-lib-qwen",
+        id: "qwen3.5-35b",
+        api: "anthropic-messages",
+      });
+      assert.equal(wrongApi.finalHeader, null);
+      `,
+    ],
+    {
+      env: { ...process.env, LINGER_PI_SKYDIVE_PRIORITY: "background" },
+    },
+  );
+  expect(result.stderr).toBe("");
 });

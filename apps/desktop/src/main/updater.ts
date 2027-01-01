@@ -1,6 +1,6 @@
 import { execFile, spawn as spawnProcess } from "node:child_process";
-import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
-import { constants as fsConstants, createReadStream } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import { constants as fsConstants } from "node:fs";
 import {
   access,
   chmod,
@@ -12,7 +12,6 @@ import {
   open,
   opendir,
   readdir,
-  rename,
   rm,
   rmdir,
   stat,
@@ -56,11 +55,13 @@ import {
 } from "./updater-clean-restart-drain.js";
 import {
   MAX_SYMLINK_HOPS,
-  SHA256_HEX_RE,
   computeBundleTreeManifest,
+  fsRetryPlatform,
   manifestsMatch,
   readOnlyNoFollowFlags,
   readStagedBundleMetadata,
+  removeArchiveAfterExtract,
+  renameSwapEntry,
   sha256RegularFileNoFollow,
   verifyPosixOwnerAndMode,
   writeStagedBundleMetadataAtomically,
@@ -82,14 +83,26 @@ import {
   normalizeCleanupPath,
   restorePersistedStagedUpdate,
   rmOptionsForPlatform,
+  sha256DigestsEqual,
   stagedMetadataPath,
   stagedRootPath,
-  verifyPackageStream,
-  verifyStagedWindowsApp,
+  verifySignedManifestForStagedUpdate,
   writeStagedMetadata,
+  type SignedStagedManifest,
   type StagedCompatMetadata,
   type StagedUpdate,
+  type VerifiedStagedWindowsApp,
 } from "./staged-update-store.js";
+import {
+  stageWindowsArchiveUpdate,
+  verifyStagedWindowsArchiveBeforeApply,
+} from "./windows-staged-archive-lifecycle.js";
+import {
+  verifyWindowsAppBundleSignature,
+  parseWindowsAuthenticodeSignature,
+  type WindowsAuthenticodeDetails,
+  type WindowsAuthenticodeRunner,
+} from "./windows-app-signature.js";
 import {
   DEFAULT_CHECK_FAILURE_ESCALATION_THRESHOLD,
   UpdateFetchError,
@@ -141,6 +154,7 @@ import {
 } from "./archive-extract.js";
 import {
   DEFAULT_FEED_URL,
+  MAX_MANIFEST_BYTES,
   ManifestError,
   UPDATE_PUBLIC_KEY,
   applyUpdateMirrorUrl,
@@ -377,6 +391,7 @@ export interface UpdaterOptions {
   readonly downloadRetryMaxDelayMs?: number;
   readonly downloadRetryJitter?: () => number;
   readonly progressThrottleMs?: number;
+  readonly streamCancelTimeoutMs?: number;
   // Minimum cooldown window between consecutive automatic/forced update
   // installs so rapid releases coalesce instead of repeatedly killing tasks.
   readonly updateCooldownMs?: number;
@@ -410,7 +425,14 @@ export type SpawnSetup = (
 // a locked file, then closes; /relaunch starts Linger after.
 export const SETUP_ARGS = ["/update", "/relaunch"] as const;
 
-export { STAGED_METADATA_FILE, type QuitApplyResult };
+export {
+  STAGED_METADATA_FILE,
+  parseWindowsAuthenticodeSignature,
+  verifyWindowsAppBundleSignature,
+  type QuitApplyResult,
+  type WindowsAuthenticodeDetails,
+  type WindowsAuthenticodeRunner,
+};
 
 const CHECK_DELAY_MS = 60_000;
 const CHECK_INTERVAL_MS = 60 * 60_000;
@@ -419,6 +441,7 @@ const RETRY_DELAY_MS = 5 * 60_000;
 export const DEFAULT_UPDATE_COOLDOWN_MS = 10 * 60_000;
 const MAX_SUB_RANGE_CONTINUES = 1_024;
 const PROGRESS_THROTTLE_MS = 250;
+const DEFAULT_STREAM_CANCEL_TIMEOUT_MS = 500;
 const SPEED_MIN_SAMPLE_MS = 100;
 const SPEED_EMA_ALPHA = 0.3;
 const RESUMABLE_PART_RE =
@@ -434,7 +457,6 @@ const LEGACY_STAGED_PREFIX = ".Linger-update-";
 const LEGACY_OLD_PREFIX = ".Linger-old-";
 const WINDOWS_APPLY_COMMAND = "apply-windows-update";
 const MAX_INFO_PLIST_BYTES = 2 * 1024 * 1024;
-const MAX_MANIFEST_BYTES = 1 * 1024 * 1024;
 const MAX_SIGNATURE_BYTES = 64 * 1024;
 
 class DownloadCanceledError extends Error {
@@ -503,14 +525,24 @@ function parseContentRange(
   return { start, end, total };
 }
 
-function sha256DigestsEqual(actualHex: string, expectedHex: string): boolean {
-  if (!SHA256_HEX_RE.test(actualHex) || !SHA256_HEX_RE.test(expectedHex)) {
-    return false;
+async function settleWithinTimeout(
+  promise: Promise<unknown> | undefined,
+  timeoutMs: number,
+): Promise<void> {
+  if (!promise) return;
+  const boundedMs = Number.isFinite(timeoutMs) ? Math.max(0, timeoutMs) : 0;
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    await Promise.race([
+      promise.catch(() => undefined),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, boundedMs);
+        timer.unref?.();
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
   }
-  return timingSafeEqual(
-    Buffer.from(actualHex, "hex"),
-    Buffer.from(expectedHex, "hex"),
-  );
 }
 
 async function delayWithSignal(
@@ -906,15 +938,32 @@ async function verifyMacAppStructure(
   }
 }
 
+async function cancelStreamBounded(
+  target: { cancel(reason?: unknown): Promise<unknown> } | null | undefined,
+  timeoutMs: number,
+  reason?: unknown,
+): Promise<void> {
+  if (!target) return;
+  let cancelPromise: Promise<unknown> | undefined;
+  try {
+    cancelPromise =
+      reason !== undefined ? target.cancel(reason) : target.cancel();
+  } catch {
+    return;
+  }
+  await settleWithinTimeout(cancelPromise, timeoutMs);
+}
+
 async function readBoundedResponseBytes(
   response: Response,
   maxBytes: number,
   label: string,
   signal?: AbortSignal,
+  streamCancelTimeoutMs = DEFAULT_STREAM_CANCEL_TIMEOUT_MS,
 ): Promise<Buffer> {
   const declared = Number(response.headers.get("content-length") ?? "");
   if (Number.isFinite(declared) && declared > maxBytes) {
-    await response.body?.cancel().catch(() => undefined);
+    await cancelStreamBounded(response.body, streamCancelTimeoutMs);
     throw new UpdateError(`${label} exceeds maximum allowed size`);
   }
   if (!response.body) {
@@ -925,23 +974,57 @@ async function readBoundedResponseBytes(
     return buffer;
   }
   const reader = response.body.getReader();
+  let cancelPromise: Promise<unknown> | undefined;
+  let completed = false;
+  let cancelInitiated = false;
+  const onAbort = (): void => {
+    cancelInitiated = true;
+    try {
+      cancelPromise = reader.cancel(signal?.reason).catch(() => undefined);
+    } catch {
+      cancelPromise = undefined;
+    }
+  };
+  signal?.addEventListener("abort", onAbort, { once: true });
   const chunks: Uint8Array[] = [];
   let total = 0;
   try {
     for (;;) {
       signal?.throwIfAborted();
       const { done, value } = await reader.read();
-      if (done) break;
+      if (done) {
+        if (!signal?.aborted) {
+          completed = true;
+        }
+        break;
+      }
       if (!value) continue;
       total += value.byteLength;
       if (total > maxBytes) {
-        await reader.cancel().catch(() => undefined);
+        cancelInitiated = true;
+        await cancelStreamBounded(reader, streamCancelTimeoutMs);
         throw new UpdateError(`${label} exceeds maximum allowed size`);
       }
       chunks.push(value);
     }
   } finally {
-    reader.releaseLock();
+    signal?.removeEventListener("abort", onAbort);
+    if (!completed) {
+      if (cancelPromise) {
+        await settleWithinTimeout(cancelPromise, streamCancelTimeoutMs);
+      } else if (!cancelInitiated) {
+        await cancelStreamBounded(
+          reader,
+          streamCancelTimeoutMs,
+          signal?.reason,
+        );
+      }
+    }
+    try {
+      reader.releaseLock();
+    } catch {
+      // Ignore lock release errors if a wedged stream failed to settle cancel.
+    }
   }
   return Buffer.concat(chunks, total);
 }
@@ -1522,17 +1605,22 @@ export class UpdaterModule implements Module {
   #deferredReplacedCleanup = false;
   #restorePromise: Promise<void> | undefined;
   #checking: Promise<void> | undefined;
+  #retiringCheck: Promise<void> | undefined;
   #activeCheckBackground = false;
   #manualPromotionSeq = 0;
   #checkAbort: AbortController | undefined;
   #activeCheckAbort: AbortController | undefined;
-  #activePartFile: string | undefined;
+  #activePartFile:
+    | { readonly path: string; readonly runId: number }
+    | undefined;
+  readonly #partPathOwners = new Map<string, number>();
   #checkRunId = 0;
   #lastKnownVersion: string | undefined;
   #prepareAbort: AbortController | undefined;
   #downloadProgress: ShellDownloadProgress | undefined;
   #lastProgressPercent = -1;
   #generation = 0;
+  #sourceGeneration = 0;
   #stopped = false;
   #consecutiveCheckFailures = 0;
   #lastCheckFailure: string | undefined;
@@ -1570,7 +1658,10 @@ export class UpdaterModule implements Module {
     this.#activeCheckAbort?.abort();
     this.#activeCheckAbort = undefined;
     this.#activePartFile = undefined;
+    this.#partPathOwners.clear();
+    this.#retiringCheck = undefined;
     this.#checkRunId += 1;
+    this.#sourceGeneration += 1;
     this.#checkAbort?.abort();
     this.#checkAbort = new AbortController();
     const generation = ++this.#generation;
@@ -1697,6 +1788,7 @@ export class UpdaterModule implements Module {
   // `applyWaitingOnQuit()` by triggering an automatic restart-install.
   prepareQuit(): void {
     this.#generation += 1;
+    this.#sourceGeneration += 1;
     clearTimeout(this.#timer);
     this.#timer = undefined;
     clearTimeout(this.#cleanupTimer);
@@ -1706,6 +1798,8 @@ export class UpdaterModule implements Module {
     this.#activeCheckAbort?.abort();
     this.#activeCheckAbort = undefined;
     this.#activePartFile = undefined;
+    this.#partPathOwners.clear();
+    this.#retiringCheck = undefined;
     this.#checkRunId += 1;
     this.#checkAbort?.abort();
     this.#checkAbort = undefined;
@@ -1934,32 +2028,7 @@ export class UpdaterModule implements Module {
       return;
     }
     const runtime = this.#ctx.get<ComputerDaemonModule>("ComputerDaemon");
-    const activeWork = this.#activeWorkCount(runtime);
-    let canSurvive = false;
-    if (activeWork > 0) {
-      if (!surviveActiveWork) return;
-      const assessment = await this.#assessShellRestartSurvival(version);
-      if (
-        this.#stopped ||
-        !this.#ctx ||
-        this.#generation !== generation ||
-        this.#state.kind !== "waiting" ||
-        this.#state.version !== version
-      ) {
-        return;
-      }
-      if (!assessment.eligible) {
-        this.#waitingSurvivesActiveWork = false;
-        this.#setState({
-          kind: "waiting",
-          version,
-          waitingReason: assessment.reason,
-        });
-        this.#scheduleDrainFence(version);
-        return;
-      }
-      canSurvive = true;
-    }
+    if (this.#activeWorkCount(runtime) > 0 && !surviveActiveWork) return;
     if (this.#options.isVoiceIdle) {
       const voiceIdle = await Promise.resolve(this.#options.isVoiceIdle())
         .then(Boolean)
@@ -1978,12 +2047,12 @@ export class UpdaterModule implements Module {
         this.#setState({ kind: "ready", version });
         return;
       }
-      if (!canSurvive && this.#activeWorkCount(runtime) > 0) return;
+      if (!surviveActiveWork && this.#activeWorkCount(runtime) > 0) return;
       if (!voiceIdle) {
         this.#scheduleIdleInstall(
           version,
           Math.max(this.#idleDebounceMs(), VOICE_RECHECK_MIN_MS),
-          { surviveActiveWork: canSurvive },
+          { surviveActiveWork },
         );
         return;
       }
@@ -2001,9 +2070,54 @@ export class UpdaterModule implements Module {
           forced: false,
         });
         this.#scheduleIdleInstall(version, remainingCooldownMs, {
-          surviveActiveWork: canSurvive,
+          surviveActiveWork,
         });
         return;
+      }
+    }
+    // Re-evaluate shell-restart survival after voice/cooldown checks right
+    // before installing so a loopback runtime proxy opened during the wait
+    // window still fails closed instead of breaking active runs.
+    let canSurvive = false;
+    if (this.#activeWorkCount(runtime) > 0) {
+      if (!surviveActiveWork) return;
+      const assessment = await this.#assessShellRestartSurvival(version);
+      if (
+        this.#stopped ||
+        !this.#ctx ||
+        this.#generation !== generation ||
+        this.#state.kind !== "waiting" ||
+        this.#state.version !== version
+      ) {
+        return;
+      }
+      if (this.#waitingSource === "auto" && !this.#isAutoInstallEnabled()) {
+        this.#clearWaitState();
+        this.#setState({ kind: "ready", version });
+        return;
+      }
+      if (!assessment.eligible) {
+        this.#waitingSurvivesActiveWork = false;
+        if (this.#activeWorkCount(runtime) > 0) {
+          this.#ctx.log.info("update.shell_survival_deferred", {
+            version,
+            waiting_reason: assessment.reason,
+            running: runtime.running(),
+            model_invokes:
+              typeof runtime.modelInvokes === "function"
+                ? runtime.modelInvokes()
+                : 0,
+          });
+          this.#setState({
+            kind: "waiting",
+            version,
+            waitingReason: assessment.reason,
+          });
+          this.#scheduleDrainFence(version);
+          return;
+        }
+      } else {
+        canSurvive = true;
       }
     }
     await this.#executeInstall(version, false, {
@@ -2161,6 +2275,47 @@ export class UpdaterModule implements Module {
     });
   }
 
+  #isPartOwnedByRun(partFile: string, runId: number): boolean {
+    const normalized = this.#normalizeCleanupPath(partFile);
+    return this.#partPathOwners.get(normalized) === runId;
+  }
+
+  #retireInFlightCheck(
+    pending: Promise<void> | undefined,
+    activePart: { readonly path: string; readonly runId: number } | undefined,
+    resetRunId: number,
+  ): Promise<void> {
+    const previousRetiring = this.#retiringCheck;
+    const retireTask = (async (): Promise<void> => {
+      if (previousRetiring) {
+        await previousRetiring.catch(() => undefined);
+      }
+      if (pending) {
+        await pending.catch(() => undefined);
+      }
+      if (activePart) {
+        const normalized = this.#normalizeCleanupPath(activePart.path);
+        const currentOwner = this.#partPathOwners.get(normalized);
+        const activeMatches =
+          this.#activePartFile !== undefined &&
+          this.#normalizeCleanupPath(this.#activePartFile.path) === normalized;
+        if (
+          this.#checkRunId === resetRunId &&
+          !activeMatches &&
+          (currentOwner === undefined || currentOwner === activePart.runId)
+        ) {
+          await rm(activePart.path, this.#rmOptions()).catch(() => undefined);
+        }
+      }
+    })().finally(() => {
+      if (this.#retiringCheck === retireTask) {
+        this.#retiringCheck = undefined;
+      }
+    });
+    this.#retiringCheck = retireTask;
+    return retireTask;
+  }
+
   // Cancels an active update check or download, deletes its partial download
   // file, and returns to "idle". Idempotent when no check/download is active.
   async cancelDownload(): Promise<void> {
@@ -2169,25 +2324,17 @@ export class UpdaterModule implements Module {
       return;
     }
     const canceledRunId = ++this.#checkRunId;
-    const partFile = this.#activePartFile;
+    const activePart = this.#activePartFile;
     const activeAbort = this.#activeCheckAbort;
     const pending = this.#checking;
     this.#activePartFile = undefined;
     this.#activeCheckAbort = undefined;
     this.#checking = undefined;
+    this.#activeCheckBackground = false;
     activeAbort?.abort(new DownloadCanceledError());
     this.#prepareAbort?.abort();
     this.#setState({ kind: "idle" });
-    if (pending) {
-      await pending.catch(() => undefined);
-    }
-    if (
-      partFile &&
-      this.#checkRunId === canceledRunId &&
-      this.#activePartFile !== partFile
-    ) {
-      await rm(partFile, this.#rmOptions()).catch(() => undefined);
-    }
+    await this.#retireInFlightCheck(pending, activePart, canceledRunId);
   }
 
   // Reacts live when the user updates channel, auto-check, interval, download,
@@ -2210,19 +2357,47 @@ export class UpdaterModule implements Module {
       );
     }
     if (options.resetPending) {
+      this.#sourceGeneration += 1;
+    }
+    if (options.resetPending && this.#state.kind !== "installing") {
       const current = this.#state;
+      const hasInFlightCheck = Boolean(
+        this.#checking ||
+        this.#activeCheckAbort ||
+        this.#prepareAbort ||
+        current.kind === "checking" ||
+        current.kind === "downloading",
+      );
       if (
+        hasInFlightCheck ||
         current.kind === "available" ||
         current.kind === "failed" ||
         current.kind === "ready" ||
         current.kind === "waiting"
       ) {
+        const resetRunId = ++this.#checkRunId;
+        const activePart = this.#activePartFile;
+        const activeAbort = this.#activeCheckAbort;
+        const pending = this.#checking;
+        this.#activePartFile = undefined;
+        this.#activeCheckAbort = undefined;
+        this.#checking = undefined;
+        this.#activeCheckBackground = false;
         this.#clearWaitState();
         const hadStaged = this.#staged !== undefined;
         this.#staged = undefined;
         if (hadStaged) void this.#clearStagedMetadata();
         this.#announced.clear();
+        activeAbort?.abort(new DownloadCanceledError());
+        this.#prepareAbort?.abort();
         this.#setState({ kind: "idle" });
+        if (pending || activePart) {
+          void this.#retireInFlightCheck(pending, activePart, resetRunId);
+        }
+        if (options.recheck && this.#options.install) {
+          void this.check();
+        }
+        return;
       }
     }
     if (options.recheck && this.#options.install) {
@@ -2258,6 +2433,10 @@ export class UpdaterModule implements Module {
 
   state(): UpdateState {
     return this.#state;
+  }
+
+  sourceGeneration(): number {
+    return this.#sourceGeneration;
   }
 
   lastCheckFailed(): boolean {
@@ -2332,15 +2511,26 @@ export class UpdaterModule implements Module {
     options: {
       readonly releaseNotesUrl?: string;
       readonly background?: boolean;
+      readonly sourceGeneration?: number;
+      readonly signal?: AbortSignal;
+      readonly signedManifest?: SignedStagedManifest;
     } = {},
   ): Promise<void> {
     if (!this.#options.install) return;
     const generation = this.#generation;
+    const expectedSourceGeneration =
+      options.sourceGeneration ?? this.#sourceGeneration;
+    const isStaleDelegation = (): boolean =>
+      this.#stopped ||
+      this.#generation !== generation ||
+      this.#sourceGeneration !== expectedSourceGeneration ||
+      Boolean(options.signal?.aborted);
+    if (isStaleDelegation()) return;
     const promotionSeqAtEntry = this.#manualPromotionSeq;
     while (this.#checking) {
       const pending = this.#checking;
       await pending;
-      if (this.#generation !== generation) return;
+      if (isStaleDelegation()) return;
       const current = this.#state;
       if (
         (current.kind === "ready" ||
@@ -2353,11 +2543,14 @@ export class UpdaterModule implements Module {
       }
       if (this.#checking === pending) break;
     }
+    if (isStaleDelegation()) return;
     const isBackground =
       (options.background ?? false) &&
       this.#manualPromotionSeq === promotionSeqAtEntry;
-    return this.#enqueueCheck(isBackground, () =>
-      this.#runSingleCheck(isBackground, async (scope) => {
+    return this.#enqueueCheck(isBackground, () => {
+      if (isStaleDelegation()) return Promise.resolve();
+      return this.#runSingleCheck(isBackground, async (scope) => {
+        if (isStaleDelegation()) return;
         const { feed, install, mirror } = scope;
         const pkg = shellPackageFor(
           shell,
@@ -2409,11 +2602,28 @@ export class UpdaterModule implements Module {
             shell.version,
             options.releaseNotesUrl,
           ),
-          manifestCompat: {},
+          manifestCompat: {
+            ...(shell.requiresCleanRestart !== undefined
+              ? { requiresCleanRestart: shell.requiresCleanRestart }
+              : {}),
+            ...(shell.minCompatibleBridgeProtocol !== undefined
+              ? {
+                  minCompatibleBridgeProtocol:
+                    shell.minCompatibleBridgeProtocol,
+                }
+              : {}),
+            ...(shell.minCompatibleBackendVersion !== undefined
+              ? {
+                  minCompatibleBackendVersion:
+                    shell.minCompatibleBackendVersion,
+                }
+              : {}),
+          },
+          signedManifest: options.signedManifest,
           forceDownload: false,
         });
-      }),
-    );
+      });
+    });
   }
 
   #runCheck(background: boolean, forceDownload = false): Promise<void> {
@@ -2473,14 +2683,20 @@ export class UpdaterModule implements Module {
           const hadStaged = this.#staged !== undefined;
           this.#staged = undefined;
           if (hadStaged) await this.#clearStagedMetadata();
+          if (checkStopped()) return;
           this.#setState({ kind: "idle" });
           return;
         }
+        const signatureText = signature.toString("utf8");
         const manifest = verifyManifest(
           bytes,
-          signature.toString("utf8"),
+          signatureText,
           this.#options.publicKey ?? UPDATE_PUBLIC_KEY,
         );
+        const signedManifest: SignedStagedManifest = {
+          manifestBase64: bytes.toString("base64"),
+          signature: signatureText.trim(),
+        };
         const { selectedPkg, archivePkg } = selectUpdatePackage(
           manifest,
           install.kind,
@@ -2524,6 +2740,7 @@ export class UpdaterModule implements Module {
             : [],
           releasePage: releasePageUrl(feed, manifest.version),
           manifestCompat,
+          signedManifest,
           forceDownload,
         });
       }),
@@ -2539,10 +2756,29 @@ export class UpdaterModule implements Module {
       return this.#checking;
     }
     const generation = this.#generation;
+    const runRef: { pending?: Promise<void> } = {};
     const runAfterRestore = async (): Promise<void> => {
       if (this.#restorePromise) {
         await this.#restorePromise;
-        if (this.#generation !== generation || this.#stopped) return;
+        if (
+          this.#generation !== generation ||
+          this.#stopped ||
+          this.#checking !== runRef.pending
+        ) {
+          return;
+        }
+      }
+      while (this.#retiringCheck) {
+        const retiring = this.#retiringCheck;
+        await retiring;
+        if (
+          this.#generation !== generation ||
+          this.#stopped ||
+          this.#checking !== runRef.pending
+        ) {
+          return;
+        }
+        if (this.#retiringCheck === retiring) break;
       }
       const state = this.#state;
       const settled =
@@ -2559,7 +2795,9 @@ export class UpdaterModule implements Module {
       state.kind === "failed" ||
       state.kind === "available" ||
       state.kind === "ready";
-    if (!this.#restorePromise && !settled) return Promise.resolve();
+    if (!this.#restorePromise && !this.#retiringCheck && !settled) {
+      return Promise.resolve();
+    }
     this.#activeCheckBackground = background;
     const pending = runAfterRestore().finally(() => {
       if (this.#checking === pending) {
@@ -2567,6 +2805,7 @@ export class UpdaterModule implements Module {
         this.#activeCheckBackground = false;
       }
     });
+    runRef.pending = pending;
     this.#checking = pending;
     return pending;
   }
@@ -2741,19 +2980,33 @@ export class UpdaterModule implements Module {
           .#options.canSurviveShellRestart
           ? survival.reason
           : undefined;
-        if (this.#state.kind === "waiting") {
-          this.#waitingSource = "manual";
-          this.#waitingSurvivesActiveWork = false;
-          this.#setState({
-            kind: "waiting",
-            version,
-            ...(waitingReason ? { waitingReason } : {}),
-          });
-          this.#scheduleDrainFence(version);
+        if (this.#activeWorkCount(runtime) > 0) {
+          if (waitingReason) {
+            this.#ctx.log.info("update.shell_survival_deferred", {
+              version,
+              waiting_reason: waitingReason,
+              running: runtime.running(),
+              model_invokes:
+                typeof runtime.modelInvokes === "function"
+                  ? runtime.modelInvokes()
+                  : 0,
+              user_initiated: userInitiated,
+            });
+          }
+          if (this.#state.kind === "waiting") {
+            this.#waitingSource = "manual";
+            this.#waitingSurvivesActiveWork = false;
+            this.#setState({
+              kind: "waiting",
+              version,
+              ...(waitingReason ? { waitingReason } : {}),
+            });
+            this.#scheduleDrainFence(version);
+            return;
+          }
+          this.#enterWaiting(version, "manual", waitingReason);
           return;
         }
-        this.#enterWaiting(version, "manual", waitingReason);
-        return;
       }
     }
     await this.#executeInstall(version, force, {
@@ -3203,6 +3456,7 @@ export class UpdaterModule implements Module {
     downloadUrls,
     releasePage,
     manifestCompat,
+    signedManifest,
     forceDownload,
     priorStagedRef,
     checkStopped,
@@ -3222,6 +3476,7 @@ export class UpdaterModule implements Module {
     readonly downloadUrls: readonly URL[];
     readonly releasePage: string;
     readonly manifestCompat: StagedCompatMetadata;
+    readonly signedManifest?: SignedStagedManifest;
     readonly forceDownload: boolean;
     readonly priorStagedRef: { current: StagedUpdate | undefined };
     readonly checkStopped: () => boolean;
@@ -3388,6 +3643,7 @@ export class UpdaterModule implements Module {
           partFile,
           selectedPkg,
         );
+        if (checkStopped()) return;
         ctx.log.info("update.download_started", {
           version,
           ...(sanitizedPkgUrl
@@ -3454,16 +3710,16 @@ export class UpdaterModule implements Module {
                   : "No update package URL",
               );
         }
+        if (checkStopped()) {
+          await rm(file, this.#rmOptions()).catch(() => undefined);
+          return;
+        }
         setFailureDetails(undefined);
         ctx.log.info("update.download_completed", {
           version,
           bytes_total: selectedPkg.size,
           duration_ms: Math.max(0, this.#now() - downloadStartedAt),
         });
-        if (checkStopped()) {
-          await rm(file, this.#rmOptions()).catch(() => undefined);
-          return;
-        }
         if (install.kind === "app-bundle") {
           let stagedPath: string;
           try {
@@ -3474,7 +3730,7 @@ export class UpdaterModule implements Module {
               trackCheckPath,
             );
           } finally {
-            await rm(file, { force: true });
+            await removeArchiveAfterExtract(file, this.#rmOptions());
           }
           staged = {
             mode: "app-bundle",
@@ -3488,39 +3744,92 @@ export class UpdaterModule implements Module {
           install.kind === "windows-setup" &&
           install.installDir
         ) {
+          if (
+            !signedManifest ||
+            !verifySignedManifestForStagedUpdate({
+              signedManifest,
+              mode: "windows-archive",
+              version,
+              pkg: selectedPkg,
+              platform: this.#options.platform,
+              arch: this.#options.arch,
+              publicKey: this.#options.publicKey ?? UPDATE_PUBLIC_KEY,
+              compat: manifestCompat,
+            })
+          ) {
+            await removeArchiveAfterExtract(file, this.#rmOptions()).catch(
+              () => undefined,
+            );
+            throw new UpdateVerificationError(
+              "Signed release manifest is missing or invalid",
+            );
+          }
           let extractedWin: {
             readonly path: string;
-            readonly helperSha256: string;
-            readonly exeSha256: string;
-          };
+            readonly archivePath: string;
+          } & VerifiedStagedWindowsApp;
           try {
             extractedWin = await this.#extractWindowsArchive(
               file,
               version,
+              selectedPkg,
               install.installDir,
               trackCheckPath,
             );
           } finally {
-            await rm(file, this.#rmOptions()).catch((error) => {
-              ctx.log.warn("update.cleanup_failed", { error: String(error) });
-            });
+            await removeArchiveAfterExtract(file, this.#rmOptions()).catch(
+              (error) => {
+                ctx.log.warn("update.cleanup_failed", { error: String(error) });
+              },
+            );
           }
           staged = {
             mode: "windows-archive",
             path: extractedWin.path,
+            archivePath: extractedWin.archivePath,
             installDir: install.installDir,
             version,
             pkg: selectedPkg,
             helperSha256: extractedWin.helperSha256,
             exeSha256: extractedWin.exeSha256,
+            appAsarSha256: extractedWin.appAsarSha256,
+            ...(extractedWin.appUnpackedSha256 !== undefined
+              ? { appUnpackedSha256: extractedWin.appUnpackedSha256 }
+              : {}),
+            signedManifest,
             ...manifestCompat,
           };
         } else {
+          if (
+            !signedManifest ||
+            !verifySignedManifestForStagedUpdate({
+              signedManifest,
+              mode: "windows-setup",
+              version,
+              pkg: selectedPkg,
+              platform: this.#options.platform,
+              arch: this.#options.arch,
+              publicKey: this.#options.publicKey ?? UPDATE_PUBLIC_KEY,
+              compat: manifestCompat,
+            })
+          ) {
+            await rm(file, this.#rmOptions()).catch(() => undefined);
+            throw new UpdateVerificationError(
+              "Signed release manifest is missing or invalid",
+            );
+          }
+          try {
+            await this.#verifyWindowsAppSignature(file);
+          } catch (error) {
+            await rm(file, this.#rmOptions()).catch(() => undefined);
+            throw error;
+          }
           staged = {
             mode: "windows-setup",
             path: file,
             version,
             pkg: selectedPkg,
+            signedManifest,
             ...manifestCompat,
           };
         }
@@ -3661,6 +3970,8 @@ export class UpdaterModule implements Module {
     };
     if (signal?.aborted) throw abortReasonToError(signal);
     signal?.addEventListener("abort", forwardAbort, { once: true });
+    const streamCancelTimeoutMs =
+      this.#options.streamCancelTimeoutMs ?? DEFAULT_STREAM_CANCEL_TIMEOUT_MS;
     try {
       const response = await this.#fetchResponse(url, {
         signal: reqAbort.signal,
@@ -3668,11 +3979,11 @@ export class UpdaterModule implements Module {
           reqAbort.abort(new DownloadTimeoutError(`${url.pathname} timed out`)),
       });
       if (response.status === 404) {
-        await response.body?.cancel().catch(() => undefined);
+        await cancelStreamBounded(response.body, streamCancelTimeoutMs);
         return undefined;
       }
       if (!response.ok) {
-        await response.body?.cancel().catch(() => undefined);
+        await cancelStreamBounded(response.body, streamCancelTimeoutMs);
         throw new UpdateFetchError(
           `${url.pathname} returned ${response.status}`,
           {
@@ -3687,6 +3998,7 @@ export class UpdaterModule implements Module {
         maxBytes,
         url.pathname,
         reqAbort.signal,
+        streamCancelTimeoutMs,
       );
     } finally {
       signal?.removeEventListener("abort", forwardAbort);
@@ -3798,8 +4110,19 @@ export class UpdaterModule implements Module {
     emitDownloadingState = true,
     setFailureDetails?: (details: DownloadFailureDetails | undefined) => void,
   ): Promise<void> {
+    if (
+      signal?.aborted ||
+      this.#generation !== generation ||
+      this.#checkRunId !== runId
+    ) {
+      return;
+    }
     const untrackPart = this.#trackActivePath(partFile);
-    this.#activePartFile = partFile;
+    const normalizedPart = this.#normalizeCleanupPath(partFile);
+    this.#partPathOwners.set(normalizedPart, runId);
+    this.#activePartFile = { path: partFile, runId };
+    const canRemovePart = (): boolean =>
+      this.#isPartOwnedByRun(partFile, runId);
     const throttleMs = Math.max(
       0,
       this.#options.progressThrottleMs ?? PROGRESS_THROTTLE_MS,
@@ -3979,14 +4302,32 @@ export class UpdaterModule implements Module {
         try {
           for (;;) {
             signal?.throwIfAborted();
+            if (this.#generation !== generation || this.#checkRunId !== runId) {
+              return;
+            }
             const hasExistingPart =
               (await lstat(partFile).catch(() => undefined)) !== undefined;
+            signal?.throwIfAborted();
+            if (this.#generation !== generation || this.#checkRunId !== runId) {
+              return;
+            }
             if (hasExistingPart) {
               await this.#ensureSafeDownloadDirectory();
+              signal?.throwIfAborted();
+              if (
+                this.#generation !== generation ||
+                this.#checkRunId !== runId
+              ) {
+                return;
+              }
             }
             const existing = hasExistingPart
               ? await this.#inspectExistingPart(partFile, pkg)
               : ({ kind: "none" } as const);
+            signal?.throwIfAborted();
+            if (this.#generation !== generation || this.#checkRunId !== runId) {
+              return;
+            }
             let offset = existing.kind === "partial" ? existing.size : 0;
             if (existing.kind === "complete") {
               const promoted = await tryPromoteCompletePartSafe(
@@ -3995,6 +4336,13 @@ export class UpdaterModule implements Module {
                 pkg,
                 buildPartOptions(signal),
               );
+              signal?.throwIfAborted();
+              if (
+                this.#generation !== generation ||
+                this.#checkRunId !== runId
+              ) {
+                return;
+              }
               if (promoted) {
                 emitProgress(pkg.size, true);
                 return;
@@ -4029,6 +4377,7 @@ export class UpdaterModule implements Module {
                       ? { resumedBytes: offset }
                       : undefined,
                   ),
+                canRemovePart,
                 signal,
               );
               if (outcome === "subrange") {
@@ -4060,11 +4409,20 @@ export class UpdaterModule implements Module {
             signal?.reason instanceof DownloadCanceledError ||
             error instanceof DownloadCanceledError
           ) {
-            await rm(partFile, this.#rmOptions()).catch(() => undefined);
+            if (canRemovePart()) {
+              await rm(partFile, this.#rmOptions()).catch(() => undefined);
+            }
             throw error;
           }
           const classified = classifyDownloadError(error);
           const afterOffset = await this.#peekExistingPartSize(partFile, pkg);
+          if (
+            signal?.aborted ||
+            this.#generation !== generation ||
+            this.#checkRunId !== runId
+          ) {
+            throw error;
+          }
           const advancedBytes = Math.max(0, afterOffset - attemptStartOffset);
           const madeProgress = advancedBytes >= budget.progressResetBytes;
           if (madeProgress) {
@@ -4129,8 +4487,11 @@ export class UpdaterModule implements Module {
         }
       }
     } finally {
-      if (this.#activePartFile === partFile) {
+      if (this.#activePartFile?.runId === runId) {
         this.#activePartFile = undefined;
+      }
+      if (this.#partPathOwners.get(normalizedPart) === runId) {
+        this.#partPathOwners.delete(normalizedPart);
       }
       untrackPart();
     }
@@ -4148,6 +4509,7 @@ export class UpdaterModule implements Module {
     maxDurationMs: number,
     resetSpeedWindow: (bytesDownloaded: number) => void,
     emitProgress: (bytesDownloaded: number, force: boolean) => void,
+    canRemovePart: () => boolean,
     signal?: AbortSignal,
   ): Promise<"done" | "subrange"> {
     const idleTimeoutMs = this.#downloadIdleTimeoutMs();
@@ -4196,6 +4558,9 @@ export class UpdaterModule implements Module {
 
     let response: Response | undefined;
     let fileHandle: FileHandle | undefined;
+    const streamCancelTimeoutMs =
+      this.#options.streamCancelTimeoutMs ?? DEFAULT_STREAM_CANCEL_TIMEOUT_MS;
+    let streamCancelInitiated = false;
     try {
       deadline.check();
       const requestHeaders: Record<string, string> | undefined =
@@ -4227,7 +4592,11 @@ export class UpdaterModule implements Module {
       deadline.check();
 
       if (offset > 0 && response.status === 416) {
-        await response.body?.cancel().catch(() => undefined);
+        streamCancelInitiated = true;
+        await settleWithinTimeout(
+          response.body?.cancel(),
+          streamCancelTimeoutMs,
+        );
         await removeRegularFileIfSafe(partFile, buildPartOptions()).catch(
           () => undefined,
         );
@@ -4244,7 +4613,11 @@ export class UpdaterModule implements Module {
 
       if (!response.ok || !response.body) {
         const status = response.status;
-        await response.body?.cancel().catch(() => undefined);
+        streamCancelInitiated = true;
+        await settleWithinTimeout(
+          response.body?.cancel(),
+          streamCancelTimeoutMs,
+        );
         throw new DownloadHttpStatusError(
           `${url.pathname} returned ${status}`,
           status,
@@ -4275,7 +4648,11 @@ export class UpdaterModule implements Module {
           parsedRange.end >= pkg.size ||
           parsedRange.total !== pkg.size
         ) {
-          await response.body.cancel().catch(() => undefined);
+          streamCancelInitiated = true;
+          await settleWithinTimeout(
+            response.body.cancel(),
+            streamCancelTimeoutMs,
+          );
           await removeRegularFileIfSafe(partFile, buildPartOptions()).catch(
             () => undefined,
           );
@@ -4293,7 +4670,11 @@ export class UpdaterModule implements Module {
           buildPartOptions(),
         );
         if (!seeded) {
-          await response.body.cancel().catch(() => undefined);
+          streamCancelInitiated = true;
+          await settleWithinTimeout(
+            response.body.cancel(),
+            streamCancelTimeoutMs,
+          );
           await removeRegularFileIfSafe(partFile, buildPartOptions()).catch(
             () => undefined,
           );
@@ -4312,7 +4693,11 @@ export class UpdaterModule implements Module {
         expectedEnd = parsedRange.end;
         etagState.strongEtag = strongEtag ?? etagState.strongEtag;
       } else if (offset === 0 && response.status === 206) {
-        await response.body.cancel().catch(() => undefined);
+        streamCancelInitiated = true;
+        await settleWithinTimeout(
+          response.body.cancel(),
+          streamCancelTimeoutMs,
+        );
         throw new DownloadHttpStatusError(
           `${url.pathname} returned unexpected 206`,
           206,
@@ -4323,13 +4708,21 @@ export class UpdaterModule implements Module {
         declaredLength =
           rawLength && /^\d+$/.test(rawLength) ? Number(rawLength) : undefined;
         if (declaredLength !== undefined && declaredLength > pkg.size) {
-          await response.body.cancel().catch(() => undefined);
+          streamCancelInitiated = true;
+          await settleWithinTimeout(
+            response.body.cancel(),
+            streamCancelTimeoutMs,
+          );
           throw new DownloadIntegrityError(
             "Update package is larger than announced",
           );
         }
         if (declaredLength !== undefined && declaredLength !== pkg.size) {
-          await response.body.cancel().catch(() => undefined);
+          streamCancelInitiated = true;
+          await settleWithinTimeout(
+            response.body.cancel(),
+            streamCancelTimeoutMs,
+          );
           throw new DownloadIntegrityError(
             "Update package does not match its checksum",
           );
@@ -4343,8 +4736,12 @@ export class UpdaterModule implements Module {
       armIdleTimer();
       let received = startOffset;
       const reader = response.body.getReader();
+      let cancelPromise: Promise<void> | undefined;
       const onAttemptAbort = () => {
-        void reader.cancel(attemptAbort.signal.reason).catch(() => undefined);
+        streamCancelInitiated = true;
+        cancelPromise = reader
+          .cancel(attemptAbort.signal.reason)
+          .catch(() => undefined);
       };
       attemptAbort.signal.addEventListener("abort", onAttemptAbort, {
         once: true,
@@ -4356,7 +4753,9 @@ export class UpdaterModule implements Module {
           attemptAbort.signal.throwIfAborted();
           const { done, value } = await reader.read();
           if (done) {
-            streamCompleted = true;
+            if (!attemptAbort.signal.aborted) {
+              streamCompleted = true;
+            }
             break;
           }
           deadline.check();
@@ -4388,9 +4787,17 @@ export class UpdaterModule implements Module {
       } finally {
         attemptAbort.signal.removeEventListener("abort", onAttemptAbort);
         if (!streamCompleted) {
-          await reader.cancel().catch(() => undefined);
+          streamCancelInitiated = true;
+          await settleWithinTimeout(
+            cancelPromise ?? reader.cancel(),
+            streamCancelTimeoutMs,
+          );
         }
-        reader.releaseLock();
+        try {
+          reader.releaseLock();
+        } catch {
+          // Ignore lock release errors if a wedged stream failed to settle cancel.
+        }
       }
       clearTimeout(idleTimer);
       idleTimer = undefined;
@@ -4445,9 +4852,12 @@ export class UpdaterModule implements Module {
       // never leave an orphan file created behind `rm()`.
       if (fileHandle) {
         await fileHandle.close().catch(() => undefined);
-        await response?.body?.cancel().catch(() => undefined);
-      } else {
-        await response?.body?.cancel().catch(() => undefined);
+      }
+      if (!streamCancelInitiated) {
+        await settleWithinTimeout(
+          response?.body?.cancel(),
+          streamCancelTimeoutMs,
+        );
       }
 
       const mappedError = signal?.aborted
@@ -4458,14 +4868,18 @@ export class UpdaterModule implements Module {
           : error;
 
       if (mappedError instanceof DownloadCanceledError) {
-        await rm(partFile, this.#rmOptions()).catch(() => undefined);
+        if (canRemovePart()) {
+          await rm(partFile, this.#rmOptions()).catch(() => undefined);
+        }
       } else if (
         mappedError instanceof UpdateVerificationError ||
         mappedError instanceof RestartFromZeroError
       ) {
-        await removeRegularFileIfSafe(partFile, buildPartOptions()).catch(
-          () => undefined,
-        );
+        if (canRemovePart()) {
+          await removeRegularFileIfSafe(partFile, buildPartOptions()).catch(
+            () => undefined,
+          );
+        }
       }
       throw mappedError;
     } finally {
@@ -4484,7 +4898,8 @@ export class UpdaterModule implements Module {
   async #runSetup(): Promise<void> {
     await this.#withDownloadCleanupLock(async () => {
       const staged = this.#staged;
-      if (!staged) throw new UpdateError("No update is ready");
+      if (staged?.mode !== "windows-setup")
+        throw new UpdateError("No update is ready");
       const untrackStagedPath = this.#trackActivePath(staged.path);
       const untrackStagedRoot = this.#trackActivePath(
         this.#stagedRootPath(staged),
@@ -4494,15 +4909,68 @@ export class UpdaterModule implements Module {
       );
       let spawned = false;
       try {
+        if (
+          !isValidVersion(staged.version) ||
+          !verifySignedManifestForStagedUpdate({
+            signedManifest: staged.signedManifest,
+            mode: "windows-setup",
+            version: staged.version,
+            pkg: staged.pkg,
+            platform: this.#options.platform,
+            arch: this.#options.arch,
+            publicKey: this.#options.publicKey ?? UPDATE_PUBLIC_KEY,
+            compat: {
+              ...(staged.requiresCleanRestart !== undefined
+                ? { requiresCleanRestart: staged.requiresCleanRestart }
+                : {}),
+              ...(staged.minCompatibleBridgeProtocol !== undefined
+                ? {
+                    minCompatibleBridgeProtocol:
+                      staged.minCompatibleBridgeProtocol,
+                  }
+                : {}),
+              ...(staged.minCompatibleBackendVersion !== undefined
+                ? {
+                    minCompatibleBackendVersion:
+                      staged.minCompatibleBackendVersion,
+                  }
+                : {}),
+            },
+          })
+        ) {
+          this.#staged = undefined;
+          await this.#clearStagedMetadata();
+          throw new UpdateVerificationError(
+            "Staged Windows setup program failed signed manifest verification",
+          );
+        }
         const setupInfo = await lstat(staged.path).catch(() => undefined);
-        if (!setupInfo || setupInfo.isSymbolicLink() || !setupInfo.isFile()) {
+        if (
+          !setupInfo ||
+          setupInfo.isSymbolicLink() ||
+          !setupInfo.isFile() ||
+          setupInfo.nlink !== 1
+        ) {
           this.#staged = undefined;
           await this.#clearStagedMetadata();
           throw new UpdateError("Staged setup program is missing or invalid");
         }
         try {
-          await verifyPackageStream(createReadStream(staged.path), staged.pkg);
+          const hashed = await sha256RegularFileNoFollow(
+            staged.path,
+            undefined,
+          );
+          if (
+            hashed.size !== staged.pkg.size ||
+            !sha256DigestsEqual(hashed.sha256, staged.pkg.sha256)
+          ) {
+            throw new UpdateVerificationError(
+              "Update package does not match its checksum",
+            );
+          }
+          await this.#verifyWindowsAppSignature(staged.path);
         } catch (error) {
+          await this.#discardInvalidStage(stagedRootPath(staged));
           this.#staged = undefined;
           await this.#clearStagedMetadata();
           throw error;
@@ -4580,45 +5048,28 @@ export class UpdaterModule implements Module {
       try {
         await this.#ensureSafeDownloadDirectory();
         await mkdir(logDirectory, { recursive: true, mode: 0o700 });
-        let verified: {
-          readonly helperSha256: string;
-          readonly exeSha256: string;
-        };
         try {
-          verified = await verifyStagedWindowsApp(staged.path);
-          if (
-            staged.helperSha256 &&
-            !sha256DigestsEqual(verified.helperSha256, staged.helperSha256)
-          ) {
-            throw new UpdateError(
-              "Staged Windows update helper does not match its verified checksum",
-            );
-          }
-          if (
-            staged.exeSha256 &&
-            !sha256DigestsEqual(verified.exeSha256, staged.exeSha256)
-          ) {
-            throw new UpdateError(
-              "Staged Windows app executable does not match its verified checksum",
-            );
-          }
+          await verifyStagedWindowsArchiveBeforeApply({
+            staged,
+            platform: this.#options.platform,
+            arch: this.#options.arch,
+            publicKey: this.#options.publicKey ?? UPDATE_PUBLIC_KEY,
+            verifyWindowsAppSignature: (target) =>
+              this.#verifyWindowsAppSignature(target),
+          });
         } catch (error) {
+          await this.#discardInvalidStage(stagedRootPath(staged));
           this.#staged = undefined;
           await this.#clearStagedMetadata();
           throw error;
-        }
-        if (this.#options.verifyWindowsAppSignature) {
-          await this.#options.verifyWindowsAppSignature(staged.path);
         }
         await copyFile(sourceHelper, helperPath, fsConstants.COPYFILE_EXCL);
         const copiedDigest = await sha256RegularFileNoFollow(
           helperPath,
           undefined,
         );
-        const expectedHelperSha256 =
-          staged.helperSha256 ?? verified.helperSha256;
-        if (!sha256DigestsEqual(copiedDigest.sha256, expectedHelperSha256)) {
-          throw new UpdateError(
+        if (!sha256DigestsEqual(copiedDigest.sha256, staged.helperSha256)) {
+          throw new UpdateVerificationError(
             "Copied Windows update helper failed checksum verification",
           );
         }
@@ -4690,50 +5141,63 @@ export class UpdaterModule implements Module {
     });
   }
 
-  // Unpacks the Windows portable zip next to the installed folder so the swap
-  // helper replaces installDir with two renames on the same volume.
   async #extractWindowsArchive(
     archive: string,
     version: string,
+    pkg: UpdatePackage,
     installDir: string,
     trackPath: (target: string) => void,
-  ): Promise<{
-    readonly path: string;
-    readonly helperSha256: string;
-    readonly exeSha256: string;
-  }> {
-    const parent = path.dirname(installDir);
-    const stagedParent = path.join(parent, `${STAGED_PREFIX}${version}`);
-    trackPath(stagedParent);
-    await rm(stagedParent, this.#rmOptions(true));
-    await mkdir(stagedParent, { recursive: true });
-    try {
-      const app = path.join(stagedParent, "Linger");
-      if (this.#options.extract) await this.#options.extract(archive, app);
-      else await unpackWindowsApp(archive, app, this.#options.platform);
-      const { helperSha256, exeSha256 } = await verifyStagedWindowsApp(app);
-      if (this.#options.verifyWindowsAppSignature) {
-        try {
-          await this.#options.verifyWindowsAppSignature(app);
-        } catch (error) {
-          throw error instanceof UpdateVerificationError
-            ? error
-            : new UpdateVerificationError(
-                error instanceof Error ? error.message : String(error),
-              );
-        }
-      }
-      return { path: app, helperSha256, exeSha256 };
-    } catch (error) {
-      await rm(stagedParent, this.#rmOptions(true)).catch((cleanupError) => {
-        this.#ctx?.log.warn("update.cleanup_failed", {
-          error: String(cleanupError),
-        });
-      });
-      throw error instanceof UpdateError
-        ? error
-        : new UpdateError(`Couldn't unpack the update: ${String(error)}`);
+  ): Promise<
+    {
+      readonly path: string;
+      readonly archivePath: string;
+    } & VerifiedStagedWindowsApp
+  > {
+    return stageWindowsArchiveUpdate({
+      archive,
+      version,
+      pkg,
+      installDir,
+      platform: this.#options.platform,
+      trackPath,
+      discardStage: (stagedDir) => this.#discardInvalidStage(stagedDir),
+      extractArchive: (retainedArchive, appDir) =>
+        this.#options.extract
+          ? this.#options.extract(retainedArchive, appDir)
+          : unpackWindowsApp(retainedArchive, appDir, this.#options.platform),
+      verifyWindowsAppSignature: (target) =>
+        this.#verifyWindowsAppSignature(target),
+    });
+  }
+
+  #runningWindowsExecutable(): string {
+    const install = this.#options.install;
+    if (install?.kind === "windows-setup" && install.installDir) {
+      return path.join(install.installDir, "LingerX.exe");
     }
+    return process.execPath;
+  }
+
+  async #verifyWindowsAppSignature(stagedTarget: string): Promise<void> {
+    if (this.#options.verifyWindowsAppSignature) {
+      try {
+        await this.#options.verifyWindowsAppSignature(stagedTarget);
+      } catch (error) {
+        throw error instanceof UpdateVerificationError
+          ? error
+          : new UpdateVerificationError(
+              error instanceof Error ? error.message : String(error),
+            );
+      }
+      return;
+    }
+    if (process.platform !== "win32") return;
+    await verifyWindowsAppBundleSignature(
+      stagedTarget,
+      this.#runningWindowsExecutable(),
+      undefined,
+      { ...(this.#ctx?.log ? { log: this.#ctx.log } : {}) },
+    );
   }
 
   #expectedUid(): number | undefined {
@@ -5081,24 +5545,24 @@ export class UpdaterModule implements Module {
     let old = makeOldPath(backupDir);
     let untrackOld = this.#trackActivePath(old);
     try {
-      await rename(bundle, old);
+      await renameSwapEntry(bundle, old);
     } catch (error) {
       untrackOld();
       if (!fallbackBackupDir || !isPermissionDenied(error)) throw error;
       old = makeOldPath(fallbackBackupDir);
       untrackOld = this.#trackActivePath(old);
       try {
-        await rename(bundle, old);
+        await renameSwapEntry(bundle, old);
       } catch (fallbackError) {
         untrackOld();
         throw fallbackError;
       }
     }
     try {
-      await rename(stagedApp, bundle);
+      await renameSwapEntry(stagedApp, bundle);
     } catch (error) {
       try {
-        await rename(old, bundle);
+        await renameSwapEntry(old, bundle);
         untrackOld();
       } catch (restoreError) {
         this.#ctx?.log.error("update.swap_restore_failed", {
@@ -5177,9 +5641,17 @@ export class UpdaterModule implements Module {
 
   async #stagedExists(staged: StagedUpdate): Promise<boolean> {
     const entry = await lstat(staged.path).catch(() => undefined);
-    return staged.mode === "windows-setup"
-      ? entry?.isFile() === true
-      : entry?.isDirectory() === true;
+    if (staged.mode === "windows-setup") {
+      return entry?.isFile() === true && !entry.isSymbolicLink();
+    }
+    if (!entry?.isDirectory() || entry.isSymbolicLink()) return false;
+    if (staged.mode === "windows-archive") {
+      const archiveEntry = await lstat(staged.archivePath).catch(
+        () => undefined,
+      );
+      return archiveEntry?.isFile() === true && !archiveEntry.isSymbolicLink();
+    }
+    return true;
   }
 
   async #removeStaged(
@@ -5194,11 +5666,13 @@ export class UpdaterModule implements Module {
     ) {
       return;
     }
-    await rm(target, this.#rmOptions(staged.mode !== "windows-setup")).catch(
-      (error) => {
-        this.#ctx?.log.warn("update.cleanup_failed", { error: String(error) });
-      },
-    );
+    if (staged.mode !== "windows-setup") {
+      await this.#discardInvalidStage(target);
+      return;
+    }
+    await rm(target, this.#rmOptions(false)).catch((error) => {
+      this.#ctx?.log.warn("update.cleanup_failed", { error: String(error) });
+    });
   }
 
   #writeStagedMetadata(
@@ -5207,7 +5681,7 @@ export class UpdaterModule implements Module {
   ): Promise<void> {
     return writeStagedMetadata({
       downloadDirectory: this.#options.downloadDirectory,
-      platform: this.#options.platform,
+      platform: fsRetryPlatform(this.#options.platform),
       staged,
       ...(staged.mode === "app-bundle"
         ? { targetBundle: this.#appBundle() }
@@ -5221,7 +5695,7 @@ export class UpdaterModule implements Module {
   #clearStagedMetadata(): Promise<void> {
     return clearStagedMetadata({
       downloadDirectory: this.#options.downloadDirectory,
-      platform: this.#options.platform,
+      platform: fsRetryPlatform(this.#options.platform),
     });
   }
 
@@ -5230,7 +5704,11 @@ export class UpdaterModule implements Module {
       currentVersion: this.#options.version,
       downloadDirectory: this.#options.downloadDirectory,
       platform: this.#options.platform,
+      arch: this.#options.arch,
+      publicKey: this.#options.publicKey ?? UPDATE_PUBLIC_KEY,
       install: this.#options.install,
+      verifyWindowsAppSignature: (target) =>
+        this.#verifyWindowsAppSignature(target),
       ...(this.#ctx?.log ? { log: this.#ctx.log } : {}),
     });
     if (!restored || this.#generation !== generation || this.#staged) return;
@@ -5248,38 +5726,6 @@ export class UpdaterModule implements Module {
           reason: error instanceof Error ? error.message : String(error),
         });
         await this.#discardInvalidStage(stagedWrapper);
-        await this.#clearStagedMetadata();
-        return;
-      }
-      if (this.#generation !== generation || this.#staged) return;
-    } else if (restored.mode === "windows-archive") {
-      try {
-        const verified = await verifyStagedWindowsApp(restored.path);
-        if (
-          restored.helperSha256 &&
-          !sha256DigestsEqual(verified.helperSha256, restored.helperSha256)
-        ) {
-          throw new UpdateError(
-            "Staged Windows update helper does not match its verified checksum",
-          );
-        }
-        if (
-          restored.exeSha256 &&
-          !sha256DigestsEqual(verified.exeSha256, restored.exeSha256)
-        ) {
-          throw new UpdateError(
-            "Staged Windows app executable does not match its verified checksum",
-          );
-        }
-        if (this.#options.verifyWindowsAppSignature) {
-          await this.#options.verifyWindowsAppSignature(restored.path);
-        }
-      } catch (error) {
-        this.#ctx?.log.warn("update.staged_restore_rejected", {
-          version: restored.version,
-          reason: error instanceof Error ? error.message : String(error),
-        });
-        await this.#removeStaged(restored);
         await this.#clearStagedMetadata();
         return;
       }
@@ -5400,13 +5846,11 @@ export class UpdaterModule implements Module {
     }
   }
 
-  #rmOptions(recursive = false): {
-    readonly force: true;
-    readonly recursive?: true;
-    readonly maxRetries?: number;
-    readonly retryDelay?: number;
-  } {
-    return rmOptionsForPlatform(this.#options.platform, recursive);
+  #rmOptions(recursive = false): ReturnType<typeof rmOptionsForPlatform> {
+    return rmOptionsForPlatform(
+      fsRetryPlatform(this.#options.platform),
+      recursive,
+    );
   }
 
   async #isPreservablePartialDownload(

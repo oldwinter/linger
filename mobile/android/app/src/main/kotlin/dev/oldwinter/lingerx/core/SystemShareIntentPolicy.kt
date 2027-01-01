@@ -5,9 +5,12 @@ import android.net.Uri
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.MutableState
 import androidx.core.content.IntentCompat
+import java.io.ByteArrayOutputStream
 import java.lang.ref.ReferenceQueue
 import java.lang.ref.WeakReference
 import java.net.URI
+import java.nio.ByteBuffer
+import java.nio.charset.CodingErrorAction
 import java.util.Locale
 import java.util.UUID
 
@@ -770,6 +773,10 @@ object SystemShareIntentPolicy {
 
         val rawPath = parsed.rawPath.orEmpty()
         if (hasPathTraversal(rawPath)) return null
+        val rawQuery = parsed.rawQuery
+        if (!rawQuery.isNullOrEmpty() && hasQueryOrFragmentTraversal(rawQuery)) return null
+        val rawFragment = parsed.rawFragment
+        if (!rawFragment.isNullOrEmpty() && hasQueryOrFragmentTraversal(rawFragment)) return null
 
         val safeMime = sanitizeMimeType(fallbackMime)
         val fallbackLabel = rawPath.substringAfterLast('/').takeIf { it.isNotBlank() } ?: authority
@@ -1234,13 +1241,151 @@ object SystemShareIntentPolicy {
         } && !authority.startsWith('.') && !authority.endsWith('.') && !authority.contains("..")
     }
 
-    private fun hasPathTraversal(rawPath: String): Boolean {
+    private const val MAX_PERCENT_DECODE_ROUNDS: Int = 8
+
+    internal fun hasPathTraversal(rawPath: String): Boolean {
         if (rawPath.isEmpty()) return false
         val lower = rawPath.lowercase(Locale.ROOT)
-        if (lower.contains("%2e") || lower.contains("%5c") || lower.contains("%00") || lower.contains('\\')) {
+        // Fail closed on encoded dot/backslash/NUL while allowing benign encoded slashes
+        // (such as Android SAF DocumentsProvider IDs) and literal %25 filenames via bounded
+        // iterative percent-decoding and per-layer segment inspection.
+        if (lower.contains("%2e") || lower.contains("%5c") || lower.contains("%00")) {
             return true
         }
-        return rawPath.split('/').any { it == "." || it == ".." }
+        if (hasUnsafePathCharsOrDotSegment(rawPath)) return true
+
+        var current = rawPath
+        var round = 0
+        while (round < MAX_PERCENT_DECODE_ROUNDS) {
+            if (!current.contains('%')) return false
+            val decoded = decodePercentUtf8(current, strictAllPercent = round == 0) ?: return true
+            if (hasUnsafePathCharsOrDotSegment(decoded)) return true
+            if (decoded == current) return false
+            current = decoded
+            round += 1
+        }
+        if (current.contains('%')) {
+            val next = decodePercentUtf8(current, strictAllPercent = false) ?: return true
+            if (next != current || hasUnsafePathCharsOrDotSegment(next)) return true
+        }
+        return false
+    }
+
+    private fun hasQueryOrFragmentTraversal(raw: String): Boolean {
+        if (raw.isEmpty()) return false
+        if (hasPathTraversal(raw)) return true
+        for (pair in raw.split('&')) {
+            val eqIdx = pair.indexOf('=')
+            if (eqIdx >= 0) {
+                if (hasPathTraversal(pair.substring(0, eqIdx)) || hasPathTraversal(pair.substring(eqIdx + 1))) {
+                    return true
+                }
+            } else if (hasPathTraversal(pair)) {
+                return true
+            }
+        }
+        // Also inspect decoded & / = boundaries for encoded query-parameter traversal smuggling.
+        var current = raw
+        var round = 0
+        while (round < MAX_PERCENT_DECODE_ROUNDS && current.contains('%')) {
+            val decoded = decodePercentUtf8(current, strictAllPercent = round == 0) ?: return true
+            if (decoded == current) break
+            for (pair in decoded.split('&')) {
+                val eqIdx = pair.indexOf('=')
+                if (eqIdx >= 0) {
+                    if (hasUnsafePathCharsOrDotSegment(pair.substring(0, eqIdx)) ||
+                        hasUnsafePathCharsOrDotSegment(pair.substring(eqIdx + 1))
+                    ) {
+                        return true
+                    }
+                } else if (hasUnsafePathCharsOrDotSegment(pair)) {
+                    return true
+                }
+            }
+            current = decoded
+            round += 1
+        }
+        return false
+    }
+
+    private fun hasUnsafePathCharsOrDotSegment(value: String): Boolean {
+        for (ch in value) {
+            val code = ch.code
+            if (code < 0x20 || code in 0x7F..0x9F || ch == '\\' || isBidiOrFormatChar(ch)) {
+                return true
+            }
+        }
+        for (segment in value.split('/', '\\')) {
+            if (isDotTraversalSegment(segment)) return true
+            val firstColon = segment.indexOf(':')
+            if (firstColon >= 0) {
+                if (isDotTraversalSegment(segment.substring(firstColon + 1))) return true
+                val lastColon = segment.lastIndexOf(':')
+                if (lastColon != firstColon && isDotTraversalSegment(segment.substring(lastColon + 1))) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    private fun isDotTraversalSegment(segment: String): Boolean {
+        val trimmed = segment.trim()
+        return trimmed == "." || trimmed == ".."
+    }
+
+    private fun decodePercentUtf8(input: String, strictAllPercent: Boolean): String? {
+        val decoder = Charsets.UTF_8.newDecoder()
+            .onMalformedInput(CodingErrorAction.REPORT)
+            .onUnmappableCharacter(CodingErrorAction.REPORT)
+        val out = StringBuilder(input.length)
+        val pendingBytes = ByteArrayOutputStream()
+
+        fun flushPendingBytes(): Boolean {
+            if (pendingBytes.size() == 0) return true
+            val decoded = runCatching {
+                decoder.reset()
+                decoder.decode(ByteBuffer.wrap(pendingBytes.toByteArray())).toString()
+            }.getOrNull() ?: return false
+            out.append(decoded)
+            pendingBytes.reset()
+            return true
+        }
+
+        var i = 0
+        while (i < input.length) {
+            val ch = input[i]
+            if (ch == '%') {
+                val hasHexPair = i + 2 < input.length &&
+                    hexNibble(input[i + 1]) >= 0 &&
+                    hexNibble(input[i + 2]) >= 0
+                if (hasHexPair) {
+                    val hi = hexNibble(input[i + 1])
+                    val lo = hexNibble(input[i + 2])
+                    pendingBytes.write((hi shl 4) or lo)
+                    i += 3
+                } else if (strictAllPercent) {
+                    return null
+                } else {
+                    if (!flushPendingBytes()) return null
+                    out.append(ch)
+                    i += 1
+                }
+            } else {
+                if (!flushPendingBytes()) return null
+                out.append(ch)
+                i += 1
+            }
+        }
+        if (!flushPendingBytes()) return null
+        return out.toString()
+    }
+
+    private fun hexNibble(ch: Char): Int = when (ch) {
+        in '0'..'9' -> ch.code - '0'.code
+        in 'a'..'f' -> ch.code - 'a'.code + 10
+        in 'A'..'F' -> ch.code - 'A'.code + 10
+        else -> -1
     }
 
     private fun containsUnsafeUriChars(raw: String): Boolean {

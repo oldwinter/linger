@@ -3,7 +3,11 @@ package mobilegateway
 import (
 	"encoding/json"
 	"net/http"
+	"reflect"
+	"strings"
 	"testing"
+
+	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
 )
 
 func TestAllowlistCoversNeedsYouPushGrantAndBlocksRestrictedRoutes(t *testing.T) {
@@ -372,4 +376,190 @@ func TestAllowedIMChannels(t *testing.T) {
 			t.Errorf("allowed(%q, %q) = %v, want %v", tc.method, tc.path, got, tc.want)
 		}
 	}
+}
+
+func TestAllowedPersonalPulseV2Routes(t *testing.T) {
+	for _, tc := range []struct {
+		method string
+		path   string
+		want   bool
+	}{
+		// Allowed tenant-scoped Personal Pulse v2 Today's Brief routes.
+		{"GET", "/v0/tenants/tenant_1/personal-pulse/moments", true},
+		{"POST", "/v0/tenants/tenant_1/personal-pulse/moments/feedback", true},
+		{"POST", "/v0/tenants/tenant_1/personal-pulse/moments/seen", true},
+		{"GET", "/v0/tenants/tenant_1/personal-pulse/curation", true},
+		{"PUT", "/v0/tenants/tenant_1/personal-pulse/curation", true},
+		{"POST", "/v0/tenants/tenant_1/personal-pulse/ideas", true},
+		// Wrong HTTP methods must fail closed.
+		{"POST", "/v0/tenants/tenant_1/personal-pulse/moments", false},
+		{"DELETE", "/v0/tenants/tenant_1/personal-pulse/moments", false},
+		{"GET", "/v0/tenants/tenant_1/personal-pulse/moments/feedback", false},
+		{"DELETE", "/v0/tenants/tenant_1/personal-pulse/moments/feedback", false},
+		{"GET", "/v0/tenants/tenant_1/personal-pulse/moments/seen", false},
+		{"PATCH", "/v0/tenants/tenant_1/personal-pulse/curation", false},
+		{"DELETE", "/v0/tenants/tenant_1/personal-pulse/curation", false},
+		{"GET", "/v0/tenants/tenant_1/personal-pulse/ideas", false},
+		{"DELETE", "/v0/tenants/tenant_1/personal-pulse/ideas", false},
+		// Unallowlisted subpaths, destructive mutations, and extra segments stay blocked.
+		{"DELETE", "/v0/tenants/tenant_1/personal-pulse/ideas/idea_1", false},
+		{"PATCH", "/v0/tenants/tenant_1/personal-pulse/ideas/idea_1", false},
+		{"POST", "/v0/tenants/tenant_1/personal-pulse/ideas/distill", false},
+		{"POST", "/v0/tenants/tenant_1/personal-pulse/ideas/idea_1/promote", false},
+		{"GET", "/v0/tenants/tenant_1/personal-pulse/goals", false},
+		{"DELETE", "/v0/tenants/tenant_1/personal-pulse/goals/goal_1", false},
+		{"POST", "/v0/tenants/tenant_1/personal-pulse/goals/goal_1/spawn-work-item", false},
+		{"GET", "/v0/tenants/tenant_1/personal-pulse/dream-curation-status", false},
+		{"GET", "/v0/tenants/tenant_1/personal-pulse/moments/extra", false},
+		{"POST", "/v0/tenants/tenant_1/personal-pulse/moments/feedback/extra", false},
+		{"PUT", "/v0/tenants/tenant_1/personal-pulse/curation/extra", false},
+		// Traversal, encoded delimiters, duplicate/trailing slashes, and control bytes stay blocked.
+		{"GET", "/v0/tenants/../personal-pulse/moments", false},
+		{"GET", "/v0/tenants/%2e%2e/personal-pulse/moments", false},
+		{"POST", "/v0/tenants/ten_1%2fadmin/personal-pulse/moments/feedback", false},
+		{"PUT", "/v0/tenants/ten_1%5cadmin/personal-pulse/curation", false},
+		{"POST", "/v0/tenants/ten_1/personal-pulse/ideas/", false},
+		{"GET", "/v0/tenants//personal-pulse/moments", false},
+		{"GET", "/v0/tenants/ten_1/personal-pulse/moments?refresh=true", false},
+		{"GET", "/v0/personal-pulse/moments", false},
+	} {
+		if got := allowed(tc.method, tc.path); got != tc.want {
+			t.Errorf("allowed(%q, %q) = %v, want %v", tc.method, tc.path, got, tc.want)
+		}
+	}
+}
+
+func TestAllowedLocalComputersReadOnlyAndSecretSafe(t *testing.T) {
+	for _, tc := range []struct {
+		method string
+		path   string
+		want   bool
+	}{
+		{"GET", "/v0/tenants/tenant_1/local-computers", true},
+		{"POST", "/v0/tenants/tenant_1/local-computers", false},
+		{"PUT", "/v0/tenants/tenant_1/local-computers", false},
+		{"PATCH", "/v0/tenants/tenant_1/local-computers", false},
+		{"DELETE", "/v0/tenants/tenant_1/local-computers", false},
+		{"GET", "/v0/tenants/tenant_1/local-computers/comp_1", false},
+		{"POST", "/v0/tenants/tenant_1/local-computers/comp_1", false},
+		{"PUT", "/v0/tenants/tenant_1/local-computers/comp_1", false},
+		{"PATCH", "/v0/tenants/tenant_1/local-computers/comp_1", false},
+		{"DELETE", "/v0/tenants/tenant_1/local-computers/comp_1", false},
+		{"POST", "/v0/tenants/tenant_1/local-computer-enrollments", false},
+		{"GET", "/v0/tenants/tenant_1/local-computers/", false},
+		{"GET", "/v0/tenants//local-computers", false},
+		{"GET", "/v0/tenants/../local-computers", false},
+		{"GET", "/v0/tenants/%2e%2e/local-computers", false},
+		{"GET", "/v0/tenants/tenant_1%2fadmin/local-computers", false},
+		{"GET", "/v0/tenants/tenant_1%5cadmin/local-computers", false},
+		{"GET", "/v0/local-computers", false},
+	} {
+		if got := allowed(tc.method, tc.path); got != tc.want {
+			t.Errorf("allowed(%q, %q) = %v, want %v", tc.method, tc.path, got, tc.want)
+		}
+	}
+
+	// Verify end-to-end dispatch permits GET and rejects POST/PUT/PATCH/DELETE with 404 before reaching TeamHub.
+	var upstreamHits int
+	g := newTestGateway(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamHits++
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"items":[]}`))
+	}), &fakePhones{known: map[string]Phone{}, invites: map[string]bool{"inv": true}})
+	phone, _ := startSession(t, g, helloPayload{Type: "pair", Invite: "inv"}, phoneKey(t))
+
+	for i, tc := range []struct {
+		method   string
+		path     string
+		wantCode int
+	}{
+		{http.MethodGet, "/v0/tenants/tenant_1/local-computers", http.StatusOK},
+		{http.MethodPost, "/v0/tenants/tenant_1/local-computers", http.StatusNotFound},
+		{http.MethodPut, "/v0/tenants/tenant_1/local-computers", http.StatusNotFound},
+		{http.MethodPatch, "/v0/tenants/tenant_1/local-computers", http.StatusNotFound},
+		{http.MethodDelete, "/v0/tenants/tenant_1/local-computers", http.StatusNotFound},
+		{http.MethodDelete, "/v0/tenants/tenant_1/local-computers/comp_1", http.StatusNotFound},
+	} {
+		raw, err := json.Marshal(requestHead{Method: tc.method, Path: tc.path})
+		if err != nil {
+			t.Fatal(err)
+		}
+		id := uint32(2*i + 1)
+		phone.write(frameRequest, id, raw)
+		head, _ := phone.response(id)
+		if head.Status != tc.wantCode {
+			t.Fatalf("%s %s status=%d, want %d", tc.method, tc.path, head.Status, tc.wantCode)
+		}
+	}
+	if upstreamHits != 1 {
+		t.Fatalf("upstreamHits=%d, want 1 (only GET may reach TeamHub)", upstreamHits)
+	}
+
+	// Audit the generated OpenAPI LocalComputer response struct to prove no credential,
+	// token, secret string, private key, or authorization code field exists anywhere in the payload.
+	expectedTopLevel := map[string]bool{
+		"computer_id":              true,
+		"display_name":             true,
+		"status":                   true,
+		"upgrade_required":         true,
+		"platform":                 true,
+		"daemon_version":           true,
+		"recommended_version":      true,
+		"last_seen_at":             true,
+		"active_operations":        true,
+		"runtimes":                 true,
+		"local_plugins":            true,
+		"allow_unverified_plugins": true,
+		"workspace_grants":         true,
+	}
+	lcType := reflect.TypeOf(httpapi.LocalComputer{})
+	seenTopLevel := make(map[string]bool, lcType.NumField())
+	for i := 0; i < lcType.NumField(); i++ {
+		tag := strings.Split(lcType.Field(i).Tag.Get("json"), ",")[0]
+		seenTopLevel[tag] = true
+		if !expectedTopLevel[tag] {
+			t.Errorf("unexpected top-level field %q in httpapi.LocalComputer; audit for sensitive data before exposing to mobile", tag)
+		}
+	}
+	if len(seenTopLevel) != len(expectedTopLevel) {
+		t.Errorf("httpapi.LocalComputer field count=%d, want %d", len(seenTopLevel), len(expectedTopLevel))
+	}
+
+	forbiddenTokens := []string{
+		"token", "secret", "password", "credential", "private_key",
+		"authorization_code", "code_verifier", "cookie", "api_key",
+	}
+	visited := map[reflect.Type]bool{}
+	var walk func(rt reflect.Type, path string)
+	walk = func(rt reflect.Type, path string) {
+		for rt.Kind() == reflect.Pointer || rt.Kind() == reflect.Slice || rt.Kind() == reflect.Array {
+			rt = rt.Elem()
+		}
+		if rt.Kind() != reflect.Struct || visited[rt] {
+			return
+		}
+		visited[rt] = true
+		for i := 0; i < rt.NumField(); i++ {
+			f := rt.Field(i)
+			tag := strings.Split(f.Tag.Get("json"), ",")[0]
+			if tag == "" || tag == "-" {
+				continue
+			}
+			ft := f.Type
+			for ft.Kind() == reflect.Pointer {
+				ft = ft.Elem()
+			}
+			lowerTag := strings.ToLower(tag)
+			// PluginEnvKeySpec.Secret is a boolean metadata flag, never a secret value.
+			if ft.Kind() != reflect.Bool {
+				for _, bad := range forbiddenTokens {
+					if strings.Contains(lowerTag, bad) {
+						t.Errorf("sensitive field %s.%s (type %s) found in LocalComputerPage schema", path, tag, f.Type)
+					}
+				}
+			}
+			walk(f.Type, path+"."+tag)
+		}
+	}
+	walk(reflect.TypeOf(httpapi.LocalComputerPage{}), "LocalComputerPage")
 }

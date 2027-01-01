@@ -24,6 +24,9 @@ import {
 } from "./chunk-index.js";
 import { createSessionFactIndexFromEnvironment } from "./session-fact-index.js";
 import { closeMemoryDatabase, memoryDatabase } from "./database.js";
+import { concurrencyLimit } from "./concurrency.js";
+import { loadAnotherMeSubjects } from "./collector.js";
+import { migrateCollapsedReports } from "./report-repair.js";
 import { migrateMemoryLayout } from "./migrate-memory-layout.js";
 import { pruneMemoryFiles } from "./file-retention.js";
 import {
@@ -74,12 +77,15 @@ export async function startMemoryService({
   logger,
   modelCall,
   meetingGenerator,
+  isMemoryArbiterYielded,
 }: {
   meetingGenerator?: () => GenerateMeetingSummary | undefined;
   http: HttpHost;
   logger: JsonLogger;
   /** The agent role's model call once it has started in this process. */
   modelCall: () => ModelCall | undefined;
+  /** Live MemoryArbiter yield state from Hybrid Router (`<100ms`). */
+  isMemoryArbiterYielded?: () => boolean;
 }): Promise<{
   /** Another Me flashback, which the host hands to the agent role. */
   flashback: Flashback;
@@ -99,7 +105,11 @@ export async function startMemoryService({
   // database, so the role does not start without it.
   const calendar = await openPostgresCalendarStore(memoryDatabase());
   await migrateMemoryLayout(config.dataRoot);
-  const chunkIndex = createMemoryChunkIndexFromEnvironment(config.dataRoot);
+  const chunkIndex = createMemoryChunkIndexFromEnvironment(
+    config.dataRoot,
+    process.env,
+    isMemoryArbiterYielded ? { isMemoryArbiterYielded } : undefined,
+  );
   // The published Wiki and the Daily and Weekly reports are sources of the
   // same index.
   const wikiIndex = createWikiIndex(chunkIndex, config.dataRoot);
@@ -114,8 +124,8 @@ export async function startMemoryService({
   const triggers: SessionTriggerMonitor = new SessionTriggerMonitor(
     config.dataRoot,
     postgresSessionTriggerStore(memoryDatabase()),
-    (input, period, reason, isReady) =>
-      scheduler.runTarget(input, period, reason, isReady),
+    (input, period, reason, isReady, hooks) =>
+      scheduler.runTarget(input, period, reason, isReady, hooks),
   );
   const lintShutdown = new AbortController();
   // Retitle search results without admitting a Wiki refresh. Periodic Raw
@@ -179,11 +189,14 @@ export async function startMemoryService({
   ];
   const scheduler: MemoryScheduler = new MemoryScheduler(
     config.schedule,
-    (input, reason, subjectLane, period) =>
+    (input, reason, subjectLane, period, hooks) =>
       isRebuildStep(input)
         ? runRebuildStep(input, { raw: chunkIndex, wiki: wikiIndex })
         : runMemoryTask(config.dataRoot, input, undefined, undefined, {
             generateMeetingSummary: meetingGenerator?.(),
+            onRecordingSummaryStaged: hooks?.onRecordingSummaryStaged,
+            onRecordingDeferredForQuickNotes:
+              hooks?.onRecordingDeferredForQuickNotes,
             // The checkpoint is already readable. A missed hint is recovered
             // by the client's resync and must never replay the model call.
             onMeetingReady: (subject, captureId) => {
@@ -237,6 +250,34 @@ export async function startMemoryService({
         ...input,
         enqueueRecording: (target, now, prepare) =>
           triggers.enqueueRecording(target, now, prepare),
+        acceptRecordingRegeneration: (
+          target,
+          now,
+          checkReady,
+          afterPersisted,
+          options,
+        ) =>
+          triggers.acceptRecordingRegeneration(
+            target,
+            now,
+            checkReady,
+            afterPersisted,
+            options,
+          ),
+        touchPendingRecordingRegeneration: (
+          targetKey,
+          now,
+          patch,
+          recordingId,
+          fallbackTarget,
+        ) =>
+          triggers.touchPendingRecordingRegeneration(
+            targetKey,
+            now,
+            patch,
+            recordingId,
+            fallbackTarget,
+          ),
         wakeTriggers: () => scheduler.requestPeriodic("session_triggers"),
       }),
     onPocketNoteChanged: async (change) => {
@@ -297,7 +338,21 @@ export async function startMemoryService({
     .catch((error: unknown) => {
       logger.log("warn", "memory.meeting_listener_unavailable", { error });
     });
+  const migration = new AbortController();
+  async function migrateReports() {
+    const limit = concurrencyLimit(config.schedule.concurrency);
+    const subjects = await loadAnotherMeSubjects();
+    const run = (subject: (typeof subjects)[number]) =>
+      migrateCollapsedReports(
+        config.dataRoot,
+        subject,
+        scheduler,
+        migration.signal,
+      );
+    await Promise.all(subjects.map((subject) => limit(() => run(subject))));
+  }
   const stopping = () => {
+    migration.abort();
     lintShutdown.abort();
     scheduler.stop();
   };
@@ -364,7 +419,14 @@ export async function startMemoryService({
     // The agent role, which provides the model call, starts after Memory and
     // stops before it; the scheduler runs only while the model call can be
     // there.
-    started: () => scheduler.start(),
+    started: () => {
+      scheduler.start();
+      if (modelCall())
+        void migrateReports().catch((error: unknown) => {
+          if (!migration.signal.aborted)
+            logger.log("warn", "memory.report_migration_failed", { error });
+        });
+    },
     stopping,
     stop,
   };

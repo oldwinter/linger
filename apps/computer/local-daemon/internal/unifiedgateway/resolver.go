@@ -7,6 +7,9 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels/multimodal"
 )
 
 const (
@@ -60,6 +63,15 @@ func (m *concurrencyManager) ActiveFor(modelID string) int {
 	defer m.mu.Unlock()
 	if g := m.gates[modelID]; g != nil {
 		return g.active
+	}
+	return 0
+}
+
+func (m *concurrencyManager) WaitersFor(modelID string) int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if g := m.gates[modelID]; g != nil {
+		return len(g.waiters)
 	}
 	return 0
 }
@@ -182,6 +194,7 @@ func (m *concurrencyManager) makeRelease(modelID string) func() {
 type preparedModel struct {
 	Model   ModelInfo
 	Release func()
+	Offload *meshOffloadSession
 }
 
 // prepareModel resolves requestedModelID unambiguously for chat/responses/messages
@@ -190,24 +203,22 @@ type preparedModel struct {
 // SSE keepalives, and verifies a fresh loopback endpoint + exact ServedModel
 // identity before use.
 func (s *Service) prepareModel(ctx context.Context, requestedModelID string, onKeepalive func()) (*preparedModel, error) {
-	return s.prepareModelForEndpoint(ctx, requestedModelID, CapabilityChat, normalizeComparableBaseURL, onKeepalive)
+	return s.prepareModelWithMeshOffload(ctx, requestedModelID, CapabilityChat, normalizeComparableBaseURL, onKeepalive)
 }
 
 // prepareEmbeddingModel applies the identical fail-closed resolution, exposure,
 // concurrency, cold-load, lease, and endpoint-drift protection to /v1/embeddings.
 func (s *Service) prepareEmbeddingModel(ctx context.Context, requestedModelID string) (*preparedModel, error) {
-	return s.prepareModelForEndpoint(ctx, requestedModelID, CapabilityEmbedding, normalizeComparableEmbeddingsURL, nil)
+	return s.prepareModelWithMeshOffload(ctx, requestedModelID, CapabilityEmbedding, normalizeComparableEmbeddingsURL, nil)
 }
 
-func (s *Service) prepareModelForEndpoint(
+func (s *Service) resolveExposedModel(
 	ctx context.Context,
 	requestedModelID string,
 	requiredCapability string,
-	normalizeEndpoint func(string) string,
-	onKeepalive func(),
-) (*preparedModel, error) {
+) (ModelInfo, *resolutionError) {
 	if s.catalog == nil {
-		return nil, &resolutionError{
+		return ModelInfo{}, &resolutionError{
 			Status:       503,
 			ErrType:      "service_unavailable",
 			Code:         "local_models_unavailable",
@@ -217,7 +228,7 @@ func (s *Service) prepareModelForEndpoint(
 	}
 	reqID := strings.TrimSpace(requestedModelID)
 	if reqID == "" {
-		return nil, &resolutionError{
+		return ModelInfo{}, &resolutionError{
 			Status:       400,
 			ErrType:      "invalid_request_error",
 			Code:         "missing_model",
@@ -226,7 +237,7 @@ func (s *Service) prepareModelForEndpoint(
 		}
 	}
 	if len(reqID) > maxModelIDBytes {
-		return nil, &resolutionError{
+		return ModelInfo{}, &resolutionError{
 			Status:       400,
 			ErrType:      "invalid_request_error",
 			Code:         "invalid_model",
@@ -238,7 +249,7 @@ func (s *Service) prepareModelForEndpoint(
 	models, _ := s.listModelsForID(ctx, reqID)
 	model, found, ambiguous := ResolveUniqueModel(models, reqID)
 	if ambiguous {
-		return nil, &resolutionError{
+		return ModelInfo{}, &resolutionError{
 			Status:       400,
 			ErrType:      "invalid_request_error",
 			Code:         "ambiguous_model",
@@ -247,7 +258,7 @@ func (s *Service) prepareModelForEndpoint(
 		}
 	}
 	if !found || !model.Installed {
-		return nil, &resolutionError{
+		return ModelInfo{}, &resolutionError{
 			Status:       404,
 			ErrType:      "invalid_request_error",
 			Code:         "model_not_found",
@@ -257,7 +268,7 @@ func (s *Service) prepareModelForEndpoint(
 	}
 	canonicalID := model.ID
 	if !s.Config().IsModelExposed(canonicalID) {
-		return nil, &resolutionError{
+		return ModelInfo{}, &resolutionError{
 			Status:       404,
 			ErrType:      "invalid_request_error",
 			Code:         "model_not_exposed",
@@ -266,7 +277,7 @@ func (s *Service) prepareModelForEndpoint(
 		}
 	}
 	if requiredCapability != "" && !model.HasCapability(requiredCapability) {
-		return nil, &resolutionError{
+		return ModelInfo{}, &resolutionError{
 			Status:       400,
 			ErrType:      "invalid_request_error",
 			Code:         "model_capability_unsupported",
@@ -274,6 +285,73 @@ func (s *Service) prepareModelForEndpoint(
 			MetricTarget: canonicalID,
 		}
 	}
+	return model, nil
+}
+
+func (s *Service) resolveCanonicalExposedModel(
+	ctx context.Context,
+	cfg Config,
+	canonicalID string,
+	requiredCapability string,
+) (ModelInfo, *resolutionError) {
+	if s.catalog == nil {
+		return ModelInfo{}, &resolutionError{
+			Status:       503,
+			ErrType:      "service_unavailable",
+			Code:         "local_models_unavailable",
+			Message:      "Local model library is unavailable on this computer.",
+			MetricTarget: "unknown",
+		}
+	}
+	refreshedModels, _ := s.listModelsForID(ctx, canonicalID)
+	refreshed, ok, amb := FindCanonicalModel(refreshedModels, canonicalID)
+	if amb {
+		return ModelInfo{}, &resolutionError{
+			Status:       400,
+			ErrType:      "invalid_request_error",
+			Code:         "ambiguous_model",
+			Message:      "Canonical model identifier is ambiguous across installed models.",
+			MetricTarget: "invalid_request",
+		}
+	}
+	if !ok || !refreshed.Installed {
+		return ModelInfo{}, &resolutionError{
+			Status:       404,
+			ErrType:      "invalid_request_error",
+			Code:         "model_not_found",
+			Message:      fmt.Sprintf("Local model %q is no longer installed.", canonicalID),
+			MetricTarget: "unknown",
+		}
+	}
+	if !cfg.IsModelExposed(canonicalID) || !cfg.IsModelExposed(refreshed.ID) {
+		return ModelInfo{}, &resolutionError{
+			Status:       404,
+			ErrType:      "invalid_request_error",
+			Code:         "model_not_exposed",
+			Message:      fmt.Sprintf("Local model %q is no longer exposed via the Unified Gateway.", refreshed.ID),
+			MetricTarget: "unexposed",
+		}
+	}
+	if requiredCapability != "" && !refreshed.HasCapability(requiredCapability) {
+		return ModelInfo{}, &resolutionError{
+			Status:       400,
+			ErrType:      "invalid_request_error",
+			Code:         "model_capability_unsupported",
+			Message:      fmt.Sprintf("Local model %q no longer supports capability %q.", canonicalID, requiredCapability),
+			MetricTarget: canonicalID,
+		}
+	}
+	return refreshed, nil
+}
+
+func (s *Service) prepareResolvedModelForEndpoint(
+	ctx context.Context,
+	model ModelInfo,
+	requiredCapability string,
+	normalizeEndpoint func(string) string,
+	onKeepalive func(),
+) (*preparedModel, error) {
+	canonicalID := model.ID
 	expectedPiModel := strings.TrimSpace(model.PiModel)
 	expectedBaseURL := normalizeEndpoint(model.BaseURL)
 	expectedServedModel := strings.TrimSpace(model.ServedModel)
@@ -306,48 +384,25 @@ func (s *Service) prepareModelForEndpoint(
 	if err != nil {
 		return nil, err
 	}
+	var releaseLease func()
+	handedOff := false
+	defer func() {
+		if handedOff {
+			return
+		}
+		if releaseLease != nil {
+			releaseLease()
+		}
+		releaseSlot()
+	}()
 
 	// lookupCanonical re-fetches ONLY by locked case-sensitive canonicalID (zero
 	// alias fallback) and enforces exposure, capability, and strict stability of
 	// PiModel, path-case-sensitive BaseURL, and ServedModel once locked.
 	lookupCanonical := func(cfg Config) (ModelInfo, *resolutionError) {
-		refreshedModels, _ := s.listModelsForID(ctx, canonicalID)
-		refreshed, ok, amb := FindCanonicalModel(refreshedModels, canonicalID)
-		if amb {
-			return ModelInfo{}, &resolutionError{
-				Status:       400,
-				ErrType:      "invalid_request_error",
-				Code:         "ambiguous_model",
-				Message:      "Canonical model identifier is ambiguous across installed models.",
-				MetricTarget: "invalid_request",
-			}
-		}
-		if !ok || !refreshed.Installed {
-			return ModelInfo{}, &resolutionError{
-				Status:       404,
-				ErrType:      "invalid_request_error",
-				Code:         "model_not_found",
-				Message:      fmt.Sprintf("Local model %q is no longer installed.", canonicalID),
-				MetricTarget: "unknown",
-			}
-		}
-		if !cfg.IsModelExposed(canonicalID) || !cfg.IsModelExposed(refreshed.ID) {
-			return ModelInfo{}, &resolutionError{
-				Status:       404,
-				ErrType:      "invalid_request_error",
-				Code:         "model_not_exposed",
-				Message:      fmt.Sprintf("Local model %q is no longer exposed via the Unified Gateway.", refreshed.ID),
-				MetricTarget: "unexposed",
-			}
-		}
-		if requiredCapability != "" && !refreshed.HasCapability(requiredCapability) {
-			return ModelInfo{}, &resolutionError{
-				Status:       400,
-				ErrType:      "invalid_request_error",
-				Code:         "model_capability_unsupported",
-				Message:      fmt.Sprintf("Local model %q no longer supports capability %q.", canonicalID, requiredCapability),
-				MetricTarget: canonicalID,
-			}
+		refreshed, canonErr := s.resolveCanonicalExposedModel(ctx, cfg, canonicalID, requiredCapability)
+		if canonErr != nil {
+			return ModelInfo{}, canonErr
 		}
 		if expectedPiModel != "" && strings.TrimSpace(refreshed.PiModel) != expectedPiModel {
 			return ModelInfo{}, &resolutionError{
@@ -432,7 +487,6 @@ func (s *Service) prepareModelForEndpoint(
 	cfg := s.Config()
 	refreshed, lookupErr := lookupCanonical(cfg)
 	if lookupErr != nil {
-		releaseSlot()
 		return nil, lookupErr
 	}
 	model = refreshed
@@ -441,14 +495,12 @@ func (s *Service) prepareModelForEndpoint(
 	}
 	if model.State == "loaded" {
 		if lockErr := lockLoadedEndpoint(model); lockErr != nil {
-			releaseSlot()
 			return nil, lockErr
 		}
 	}
 
 	if model.State != "loaded" {
 		if !cfg.AutoLoadIdle {
-			releaseSlot()
 			return nil, &resolutionError{
 				Status:       503,
 				ErrType:      "overloaded_error",
@@ -458,9 +510,42 @@ func (s *Service) prepareModelForEndpoint(
 			}
 		}
 		if err := s.ensureModelLoadedWithKeepalive(ctx, canonicalID, onKeepalive); err != nil {
-			releaseSlot()
 			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 				return nil, err
+			}
+			if arbCode, _, isArb := multimodal.ArbiterErrorCode(err); isArb {
+				return nil, &resolutionError{
+					Status:       503,
+					ErrType:      "overloaded_error",
+					Code:         strings.ToLower(arbCode),
+					Message:      localmodels.MemoryArbiterSafeMessage(arbCode),
+					MetricTarget: canonicalID,
+				}
+			}
+			var gErr *GatewayError
+			if errors.As(err, &gErr) {
+				status := gErr.Status
+				if status <= 0 {
+					status = 503
+				}
+				code := strings.ToLower(strings.TrimSpace(gErr.Code))
+				if code == "" {
+					code = "model_load_failed"
+				}
+				msg := strings.TrimSpace(gErr.Message)
+				if localmodels.IsMemoryArbiterRefusalCode(gErr.Code) {
+					status = 503
+					msg = localmodels.MemoryArbiterSafeMessage(gErr.Code)
+				} else if msg == "" {
+					msg = fmt.Sprintf("Failed to load local model %q.", canonicalID)
+				}
+				return nil, &resolutionError{
+					Status:       status,
+					ErrType:      "overloaded_error",
+					Code:         code,
+					Message:      msg,
+					MetricTarget: canonicalID,
+				}
 			}
 			return nil, &resolutionError{
 				Status:       503,
@@ -473,11 +558,9 @@ func (s *Service) prepareModelForEndpoint(
 		// Re-check exposure and fresh loaded endpoint strictly by canonicalID.
 		loadedModel, loadLookupErr := lookupCanonical(s.Config())
 		if loadLookupErr != nil {
-			releaseSlot()
 			return nil, loadLookupErr
 		}
 		if loadedModel.State != "loaded" {
-			releaseSlot()
 			return nil, &resolutionError{
 				Status:       503,
 				ErrType:      "overloaded_error",
@@ -488,14 +571,12 @@ func (s *Service) prepareModelForEndpoint(
 		}
 		model = loadedModel
 		if lockErr := lockLoadedEndpoint(model); lockErr != nil {
-			releaseSlot()
 			return nil, lockErr
 		}
 	}
 
 	// Ensure endpoint identity is non-empty and locked BEFORE AcquireLease.
 	if lockErr := lockLoadedEndpoint(model); lockErr != nil {
-		releaseSlot()
 		return nil, lockErr
 	}
 
@@ -503,9 +584,39 @@ func (s *Service) prepareModelForEndpoint(
 	if leaseKey == "" {
 		leaseKey = canonicalID
 	}
-	releaseLease, leased := s.catalog.AcquireLease(leaseKey)
+	var (
+		leased   bool
+		leaseErr error
+	)
+	if errAcquirer, ok := s.catalog.(ModelLeaseAcquirer); ok {
+		releaseLease, leaseErr = errAcquirer.AcquireLeaseWithError(leaseKey)
+		leased = leaseErr == nil
+	} else {
+		releaseLease, leased = s.catalog.AcquireLease(leaseKey)
+	}
 	if !leased {
-		releaseSlot()
+		releaseLease = nil
+		if leaseErr != nil {
+			if arbCode, _, isArb := multimodal.ArbiterErrorCode(leaseErr); isArb {
+				return nil, &resolutionError{
+					Status:       503,
+					ErrType:      "overloaded_error",
+					Code:         strings.ToLower(arbCode),
+					Message:      localmodels.MemoryArbiterSafeMessage(arbCode),
+					MetricTarget: canonicalID,
+				}
+			}
+			var gErr *GatewayError
+			if errors.As(leaseErr, &gErr) && localmodels.IsMemoryArbiterRefusalCode(gErr.Code) {
+				return nil, &resolutionError{
+					Status:       503,
+					ErrType:      "overloaded_error",
+					Code:         strings.ToLower(strings.TrimSpace(gErr.Code)),
+					Message:      localmodels.MemoryArbiterSafeMessage(gErr.Code),
+					MetricTarget: canonicalID,
+				}
+			}
+		}
 		return nil, &resolutionError{
 			Status:       503,
 			ErrType:      "overloaded_error",
@@ -520,8 +631,6 @@ func (s *Service) prepareModelForEndpoint(
 	// drifted during AcquireLease, release the lease immediately and fail closed.
 	postLease, postErr := lookupCanonical(s.Config())
 	if postErr != nil {
-		releaseLease()
-		releaseSlot()
 		return nil, postErr
 	}
 	postLeaseKey := strings.TrimSpace(postLease.PiModel)
@@ -529,8 +638,6 @@ func (s *Service) prepareModelForEndpoint(
 		postLeaseKey = strings.TrimSpace(postLease.ID)
 	}
 	if postLeaseKey != leaseKey {
-		releaseLease()
-		releaseSlot()
 		return nil, &resolutionError{
 			Status:       503,
 			ErrType:      "api_error",
@@ -541,8 +648,6 @@ func (s *Service) prepareModelForEndpoint(
 	}
 	model = postLease
 	if model.State != "loaded" {
-		releaseLease()
-		releaseSlot()
 		return nil, &resolutionError{
 			Status:       503,
 			ErrType:      "overloaded_error",
@@ -552,8 +657,6 @@ func (s *Service) prepareModelForEndpoint(
 		}
 	}
 	if _, urlErr := validateLoopbackBaseURL(model.BaseURL); urlErr != nil {
-		releaseLease()
-		releaseSlot()
 		return nil, &resolutionError{
 			Status:       503,
 			ErrType:      "api_error",
@@ -563,8 +666,6 @@ func (s *Service) prepareModelForEndpoint(
 		}
 	}
 	if strings.TrimSpace(model.ServedModel) == "" {
-		releaseLease()
-		releaseSlot()
 		return nil, &resolutionError{
 			Status:       503,
 			ErrType:      "api_error",
@@ -575,11 +676,15 @@ func (s *Service) prepareModelForEndpoint(
 	}
 
 	var releaseOnce sync.Once
+	finalReleaseLease := releaseLease
+	handedOff = true
 	return &preparedModel{
 		Model: model,
 		Release: func() {
 			releaseOnce.Do(func() {
-				releaseLease()
+				if finalReleaseLease != nil {
+					finalReleaseLease()
+				}
 				releaseSlot()
 			})
 		},
@@ -690,11 +795,16 @@ func (s *Service) prepareAuxiliaryModel(ctx context.Context, requestedModelID, r
 	if err != nil {
 		return nil, err
 	}
+	handedOff := false
+	defer func() {
+		if !handedOff {
+			releaseSlot()
+		}
+	}()
 
 	refreshedModels, refreshErr := s.listModelsForID(ctx, canonicalID)
 	refreshed, ok, amb := FindCanonicalModel(refreshedModels, canonicalID)
 	if amb {
-		releaseSlot()
 		return nil, &resolutionError{
 			Status:       400,
 			ErrType:      "invalid_request_error",
@@ -704,7 +814,6 @@ func (s *Service) prepareAuxiliaryModel(ctx context.Context, requestedModelID, r
 		}
 	}
 	if !ok && refreshErr != nil {
-		releaseSlot()
 		if errors.Is(refreshErr, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
 			return nil, context.Canceled
 		}
@@ -713,7 +822,6 @@ func (s *Service) prepareAuxiliaryModel(ctx context.Context, requestedModelID, r
 		}
 	}
 	if !ok || !refreshed.Installed {
-		releaseSlot()
 		return nil, &resolutionError{
 			Status:       404,
 			ErrType:      "invalid_request_error",
@@ -723,7 +831,6 @@ func (s *Service) prepareAuxiliaryModel(ctx context.Context, requestedModelID, r
 		}
 	}
 	if !s.Config().IsModelExposed(canonicalID) {
-		releaseSlot()
 		return nil, &resolutionError{
 			Status:       404,
 			ErrType:      "invalid_request_error",
@@ -733,7 +840,6 @@ func (s *Service) prepareAuxiliaryModel(ctx context.Context, requestedModelID, r
 		}
 	}
 	if !refreshed.HasCapability(requiredCapability) {
-		releaseSlot()
 		return nil, &resolutionError{
 			Status:       400,
 			ErrType:      "invalid_request_error",
@@ -744,6 +850,7 @@ func (s *Service) prepareAuxiliaryModel(ctx context.Context, requestedModelID, r
 	}
 
 	var releaseOnce sync.Once
+	handedOff = true
 	return &preparedModel{
 		Model: refreshed,
 		Release: func() {

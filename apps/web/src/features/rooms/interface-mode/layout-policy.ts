@@ -79,7 +79,7 @@ const ENGINEERING_ALLOWED_PANEL_SET: ReadonlySet<PanelTabKind> = new Set(
  * - Appearance & Habits: `general`, `shortcuts`
  * - AI & Voice: `models`, `voice`, `my-rules`
  * - Devices, Files & Privacy: `channels` (aliases `phones`), `system` (aliases
- *   `resources` and `privacy-router`), `about`
+ *   `resources` and `privacy-router`), `about` (aliases `data`)
  */
 export const EVERYDAY_SETTINGS_PRIMARY_SEGMENTS = [
   "general",
@@ -97,6 +97,7 @@ export const EVERYDAY_SETTINGS_ALLOWED_SEGMENTS: ReadonlySet<string> = new Set([
   "phones",
   "resources",
   "privacy-router",
+  "data",
 ]);
 
 export function isEngineeringOnlySettingsSegment(

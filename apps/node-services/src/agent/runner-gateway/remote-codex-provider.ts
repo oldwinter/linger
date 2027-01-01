@@ -10,7 +10,11 @@ import { codexAgentInstructions } from "../codex-agent-instructions.js";
 import type { InstructionTier } from "../prompt/instruction-tier.js";
 import { randomUUID } from "node:crypto";
 import { setTimeout as waitForAdmission } from "node:timers/promises";
-import { LocalComputerOfflineError } from "./local-computer-management.js";
+import {
+  LOCAL_RUNTIME_TRAITS,
+  LocalComputerOfflineError,
+} from "./local-computer-management.js";
+import { unavailableRuntimeHistory } from "../executor/history.js";
 import { mapLocalRuntimeHistory } from "./local-runtime-history.js";
 import {
   localRunFailure,
@@ -292,14 +296,16 @@ export class RemoteRuntimeProvider implements AgentProvider {
     }
     const runtimeType = options.runtime.type;
     if (
-      (runtimeType === "codex" ||
-        runtimeType === "claude" ||
-        runtimeType === "pi" ||
-        runtimeType === "antigravity") &&
+      LOCAL_RUNTIME_TRAITS[runtimeType].supportsIdleCompaction &&
       options.dispatcher.compactParkedSession
     ) {
+      const compactable = runtimeType as
+        | "codex"
+        | "claude"
+        | "pi"
+        | "antigravity";
       this.compactSession = (session, compactOptions) =>
-        this.#compactSession(runtimeType, session, compactOptions);
+        this.#compactSession(compactable, session, compactOptions);
     }
   }
 
@@ -408,14 +414,21 @@ export class RemoteRuntimeProvider implements AgentProvider {
         : this.#debugRunnerRevision;
     const executionContextKey = this.#target.executionContextKey;
     const runtimeInstanceId = this.#target.runtimeInstanceId;
+    if (!LOCAL_RUNTIME_TRAITS[this.#runtime.type].supportsDetachedHistory) {
+      return unavailableRuntimeHistory(
+        this.#runtime.type,
+        "Local Runtime does not expose rollout history inspection",
+        "unsupported",
+      );
+    }
     if (!inspector || runnerRevision === undefined) {
       throw new Error(
         "Local Runtime does not expose rollout history inspection",
       );
     }
     if (
-      (this.#runtime.type === "codex" ||
-        this.#runtime.type === "antigravity") &&
+      LOCAL_RUNTIME_TRAITS[this.#runtime.type].sessionIdentityMode ===
+        "server_assigned" &&
       requireOpaqueObject(session, "session").threadId === ""
     ) {
       const antigravity = this.#runtime.type === "antigravity";
@@ -491,17 +504,19 @@ export class RemoteRuntimeProvider implements AgentProvider {
     // run.start reuses the same pending or UUID identity. CLI installation is
     // awaited by run.start (#start), off the activation path.
     this.#sessionOptions = sessionOptions;
-    // Self-named thread/ACP runtimes (Codex, Antigravity, Gemini, Cursor,
-    // OpenCode, Hermes, and DeepSeek Harness) create their own native session
-    // on the first run.start; an empty threadId marks a fresh session rather
-    // than sending a synthetic random sessionId to session/resume.
-    const session: RuntimeSession = isThreadIdSessionRuntime(this.#runtime.type)
-      ? { threadId: "" }
-      : {
-          provider: this.#runtime.type,
-          sessionId: randomUUID(),
-          lingerMaterialized: false,
-        };
+    // Self-named thread/ACP runtimes (Codex, Antigravity, ACP plugins, Gemini,
+    // Cursor, OpenCode, Hermes, and DeepSeek Harness) create their own native
+    // session on the first run.start; an empty threadId marks a fresh session
+    // rather than sending a synthetic random sessionId to session/resume.
+    const session: RuntimeSession =
+      LOCAL_RUNTIME_TRAITS[this.#runtime.type].sessionIdentityMode ===
+      "server_assigned"
+        ? { threadId: "" }
+        : {
+            provider: this.#runtime.type,
+            sessionId: randomUUID(),
+            lingerMaterialized: false,
+          };
     const durationMs = Date.now() - startedAt;
     this.#logger?.log("info", "runtime.remote_session.create.completed", {
       durationMs,
@@ -514,7 +529,9 @@ export class RemoteRuntimeProvider implements AgentProvider {
     session: RuntimeSession,
     options: ProviderSessionOptions,
   ): Promise<RuntimeSession> {
-    if (isThreadIdSessionRuntime(this.#runtime.type)) {
+    const identityMode =
+      LOCAL_RUNTIME_TRAITS[this.#runtime.type].sessionIdentityMode;
+    if (identityMode === "server_assigned") {
       const retained = requireOpaqueObject(session, "session");
       const normalizedThreadId = readRetainedThreadId(retained);
       if (normalizedThreadId === "") {
@@ -543,7 +560,7 @@ export class RemoteRuntimeProvider implements AgentProvider {
       return retained;
     }
     const sessionOptions = toSessionOptions(options);
-    if (this.#runtime.type === "claude" || this.#runtime.type === "pi") {
+    if (identityMode === "client_assigned") {
       const retained = requireOpaqueObject(session, "session");
       if (typeof retained.sessionId !== "string" || !retained.sessionId) {
         throw new TypeError("Retained native session identity is invalid");
@@ -554,8 +571,10 @@ export class RemoteRuntimeProvider implements AgentProvider {
       return retained;
     }
     // Every Runtime returned above; activation sends no Daemon session.resume.
-    const unhandled: never = this.#runtime.type;
-    throw new TypeError(`Unsupported Runtime type: ${String(unhandled)}`);
+    const unhandled: never = identityMode;
+    throw new TypeError(
+      `Unsupported Runtime identity mode: ${String(unhandled)}`,
+    );
   }
 
   async startRun(
@@ -794,6 +813,7 @@ export class RemoteRuntimeProvider implements AgentProvider {
                           : {}),
                       }
                     : { action: "allow" },
+                  signal ?? this.#closed.signal,
                 ),
               )
               .catch((error: unknown) => {
@@ -814,13 +834,20 @@ export class RemoteRuntimeProvider implements AgentProvider {
       onPermissionReview:
         reviewPermission && executionRunRef
           ? (request) => {
+              if (signal.aborted || run.signal.aborted) {
+                return;
+              }
               const requestId = displayText(request.request_id);
               const approvalToken = humanInteractionApprovalToken(
                 operation.operationId,
                 requestId,
                 "permission_review",
               );
-              run.pauseHumanApproval(approvalToken);
+              if (!run.pauseHumanApproval(approvalToken) || signal.aborted) {
+                run.resumeHumanApproval(approvalToken);
+                return;
+              }
+              const reviewSignal = AbortSignal.any([signal, run.signal]);
               // A failed review answers unavailable: the Daemon then refuses
               // the call instead of waiting out its own deadline.
               void reviewPermission(
@@ -829,7 +856,7 @@ export class RemoteRuntimeProvider implements AgentProvider {
                   executionRunRef,
                   operationId: operation.operationId,
                 },
-                signal ?? this.#closed.signal,
+                reviewSignal,
               )
                 .catch(
                   (): OpaqueObject => ({
@@ -838,9 +865,17 @@ export class RemoteRuntimeProvider implements AgentProvider {
                     policy_version: "",
                   }),
                 )
-                .then((result) =>
-                  run.respond(operation.operationId, requestId, result),
-                )
+                .then((result) => {
+                  if (reviewSignal.aborted) {
+                    return;
+                  }
+                  return run.respond(
+                    operation.operationId,
+                    requestId,
+                    result,
+                    reviewSignal,
+                  );
+                })
                 .catch((error: unknown) => {
                   this.#logger?.log(
                     "warn",
@@ -865,13 +900,20 @@ export class RemoteRuntimeProvider implements AgentProvider {
       onHumanInteraction:
         this.#onHumanInteraction && spec.runContext?.executionRunRef
           ? async (request) => {
+              if (signal.aborted || run.signal.aborted) {
+                return;
+              }
               const requestId = displayText(request.request_id);
               const approvalToken = humanInteractionApprovalToken(
                 operation.operationId,
                 requestId,
                 "human_interaction",
               );
-              run.pauseHumanApproval(approvalToken);
+              if (!run.pauseHumanApproval(approvalToken) || signal.aborted) {
+                run.resumeHumanApproval(approvalToken);
+                return;
+              }
+              const interactionSignal = AbortSignal.any([signal, run.signal]);
               try {
                 await this.#onHumanInteraction!(
                   {
@@ -879,10 +921,13 @@ export class RemoteRuntimeProvider implements AgentProvider {
                     executionRunRef: spec.runContext!.executionRunRef,
                     operationId: operation.operationId,
                   },
-                  signal ?? this.#closed.signal,
+                  interactionSignal,
                 );
               } catch (error) {
                 run.resumeHumanApproval(approvalToken);
+                if (run.signal.aborted) {
+                  return;
+                }
                 throw error;
               } finally {
                 // If there is no request_id to correlate a later respond() call,
@@ -1179,18 +1224,11 @@ export class RemoteRuntimeProvider implements AgentProvider {
     const target = this.#target;
     const executionContextKey = target.executionContextKey;
     const runtime = this.#runtime.type;
-    if (
-      runtime !== "codex" &&
-      runtime !== "claude" &&
-      runtime !== "pi" &&
-      runtime !== "antigravity"
-    )
-      return "runtime_unsupported";
     if (this.#closePromise !== undefined) return "closed";
     if (!this.#sessionOptions) return "session_unavailable";
     const retained = requireOpaqueObject(session, "session");
     if (
-      (runtime === "claude" || runtime === "pi") &&
+      LOCAL_RUNTIME_TRAITS[runtime].sessionIdentityMode === "client_assigned" &&
       (typeof retained.sessionId !== "string" || retained.sessionId === "")
     ) {
       return "session_not_started";
@@ -1372,6 +1410,7 @@ class RemoteAgentRun implements AgentRun {
         options.onPermissionReview,
         options.onStopHook,
         () => this.releaseAllHumanApprovals(),
+        () => this.#streamAbortController.signal.aborted,
       ),
       this.#streamAbortController,
       this.steerTarget,
@@ -1379,10 +1418,24 @@ class RemoteAgentRun implements AgentRun {
     this.events = this.#stream.events;
   }
 
-  pauseHumanApproval(token: string): void {
-    if (!token || this.#activeHumanApprovalTokens.has(token)) return;
+  get signal(): AbortSignal {
+    return this.#streamAbortController.signal;
+  }
+
+  pauseHumanApproval(token: string): boolean {
+    if (this.#streamAbortController.signal.aborted) {
+      return false;
+    }
+    if (!token || this.#activeHumanApprovalTokens.has(token)) {
+      return !this.#streamAbortController.signal.aborted;
+    }
     this.#activeHumanApprovalTokens.add(token);
     this.#onHumanApprovalWaitChange?.({ token, waiting: true });
+    if (this.#streamAbortController.signal.aborted) {
+      this.resumeHumanApproval(token);
+      return false;
+    }
+    return true;
   }
 
   resumeHumanApproval(token: string): void {
@@ -1405,31 +1458,44 @@ class RemoteAgentRun implements AgentRun {
   }
 
   cancel(reason?: "user_stop" | "waiting_background_timeout"): void {
-    this.releaseAllHumanApprovals();
     this.#streamAbortController.abort(reason ?? "cancelled");
+    this.releaseAllHumanApprovals();
   }
 
   async respond(
     operationId: string,
     requestId: string,
     payload: Record<string, unknown>,
+    signal?: AbortSignal,
   ): Promise<void> {
     if (operationId !== this.#operation.operationId) return;
+    const respondSignal = signal
+      ? AbortSignal.any([this.#streamAbortController.signal, signal])
+      : this.#streamAbortController.signal;
+    if (respondSignal.aborted) {
+      return;
+    }
     const approvalToken = humanInteractionApprovalToken(
       operationId,
       requestId,
       "human_interaction",
     );
     try {
-      await this.input({
-        type: "text",
-        text: "",
-        runtime_response: {
-          request_id: requestId,
-          payload: payload as OpaqueObject,
+      await this.input(
+        {
+          type: "text",
+          text: "",
+          runtime_response: {
+            request_id: requestId,
+            payload: payload as OpaqueObject,
+          },
         },
-      });
+        respondSignal,
+      );
     } catch (error) {
+      if (respondSignal.aborted) {
+        return;
+      }
       if (
         error instanceof RunnerOperationInputError &&
         error.effect === "definitely_not_applied" &&
@@ -1446,23 +1512,44 @@ class RemoteAgentRun implements AgentRun {
     input: RunnerOperationInput["input"],
     signal?: AbortSignal,
   ): Promise<ProviderSteerAck> {
-    const deliver = () => this.#input(input, signal);
-    return this.#withContextView
-      ? this.#withContextView(deliver, signal)
-      : deliver();
-  }
-
-  async #input(
-    input: RunnerOperationInput["input"],
-    signal?: AbortSignal,
-  ): Promise<ProviderSteerAck> {
-    signal?.throwIfAborted();
-    const contextViewRef = this.#inputContextViewRef();
-    return this.#operation.input({
-      expectedTurnId: this.steerTarget.turnId,
-      input,
-      contextViewRef,
-    });
+    let dispatched = false;
+    const inputSignal = signal
+      ? signal === this.#streamAbortController.signal
+        ? signal
+        : AbortSignal.any([this.#streamAbortController.signal, signal])
+      : this.#streamAbortController.signal;
+    const deliver = () => {
+      if (this.#streamAbortController.signal.aborted) {
+        throw new RunnerOperationInputError(
+          "No active Runtime run",
+          "definitely_not_applied",
+          "no_active_turn",
+        );
+      }
+      signal?.throwIfAborted();
+      const contextViewRef = this.#inputContextViewRef();
+      dispatched = true;
+      return this.#operation.input({
+        expectedTurnId: this.steerTarget.turnId,
+        input,
+        contextViewRef,
+      });
+    };
+    if (!this.#withContextView) {
+      return deliver();
+    }
+    try {
+      return await this.#withContextView(deliver, inputSignal);
+    } catch (error) {
+      if (!dispatched && this.#streamAbortController.signal.aborted) {
+        throw new RunnerOperationInputError(
+          "No active Runtime run",
+          "definitely_not_applied",
+          "no_active_turn",
+        );
+      }
+      throw error;
+    }
   }
 
   async #wait(): Promise<RunResult> {
@@ -1507,12 +1594,16 @@ const mapRunEvents = async function* (
   onPermissionReview?: (request: OpaqueObject) => void,
   onStopHook?: (request: OpaqueObject) => void,
   onStreamFinished?: () => void,
+  isAborted?: () => boolean,
 ): AsyncIterable<RunEvent> {
   try {
     yield { type: "run.started" };
     for (;;) {
+      if (isAborted?.()) {
+        return;
+      }
       const next = await iterator.next();
-      if (next.done) {
+      if (next.done || isAborted?.()) {
         return;
       }
       if (
@@ -1533,12 +1624,18 @@ const mapRunEvents = async function* (
           throw new Error("Permission review is unavailable in this Context");
         // The judge takes seconds; later Runtime events keep flowing meanwhile.
         onPermissionReview(next.value.request);
+        if (isAborted?.()) {
+          return;
+        }
         continue;
       }
       if (next.value.type === "human_interaction.requested") {
         if (!onHumanInteraction)
           throw new Error("Runtime interaction is unavailable in this Context");
         await onHumanInteraction(next.value.request);
+        if (isAborted?.()) {
+          return;
+        }
         continue;
       }
       const event = toRunEvent(next.value);
@@ -1573,7 +1670,37 @@ const toRunEvent = (event: RunnerOperationEvent): RunEvent | null => {
         };
       }
       if (event.status === "working") {
-        return { type: event.type, status: event.status };
+        const mcpDiagnosis =
+          "mcp_diagnosis" in event && event.mcp_diagnosis !== undefined
+            ? {
+                status: event.mcp_diagnosis.status,
+                ...(event.mcp_diagnosis.servers === undefined
+                  ? {}
+                  : {
+                      servers: event.mcp_diagnosis.servers.map((server) => ({
+                        serverId: server.server_id,
+                        displayName: server.display_name,
+                        reason: server.reason,
+                        ...(server.detail === undefined
+                          ? {}
+                          : { detail: server.detail }),
+                        retryable: server.retryable,
+                      })),
+                    }),
+                retryable: event.mcp_diagnosis.retryable,
+                ...(event.mcp_diagnosis.settings_route === undefined
+                  ? {}
+                  : { settingsRoute: event.mcp_diagnosis.settings_route }),
+                ...(event.mcp_diagnosis.agent_actor_id === undefined
+                  ? {}
+                  : { agentActorId: event.mcp_diagnosis.agent_actor_id }),
+              }
+            : undefined;
+        return {
+          type: event.type,
+          status: event.status,
+          ...(mcpDiagnosis === undefined ? {} : { mcpDiagnosis }),
+        };
       }
       return {
         type: event.type,
@@ -1714,6 +1841,17 @@ const toRunEvent = (event: RunnerOperationEvent): RunEvent | null => {
           : { kvDegradedReason: event.kv_degraded_reason }),
         ...(event.truncated_reason === "max_tokens"
           ? { truncatedReason: "max_tokens" as const }
+          : {}),
+        ...(typeof event.prompt_cache_ttl_seconds === "number" &&
+        event.prompt_cache_ttl_seconds > 0
+          ? { promptCacheTtlSeconds: event.prompt_cache_ttl_seconds }
+          : {}),
+        ...(typeof event.prompt_cache_expires_at === "string" &&
+        event.prompt_cache_expires_at.trim().length > 0
+          ? { promptCacheExpiresAt: event.prompt_cache_expires_at.trim() }
+          : {}),
+        ...(typeof event.prompt_cache_estimated === "boolean"
+          ? { promptCacheEstimated: event.prompt_cache_estimated }
           : {}),
       };
     }

@@ -747,9 +747,7 @@ func resolveSponsorAgentDirectRoomTx(
 	if reg.Status != "active" {
 		return "", ErrSidebarAgentNotAccessible
 	}
-	ownedBySponsor := reg.CreatedByActorID == actor.SponsorActorID ||
-		(reg.RepresentedHumanActorID.Valid && reg.RepresentedHumanActorID.String == actor.SponsorActorID)
-	if !ownedBySponsor {
+	if store.EffectiveRegistrationOwner(reg.UserArtifactOwnerActorID, reg.RepresentedHumanActorID, reg.CreatedByActorID) != actor.SponsorActorID {
 		return "", ErrSidebarAgentNotAccessible
 	}
 	directParams := store.GetCurrentDirectRoomParams{

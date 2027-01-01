@@ -1,3 +1,4 @@
+import type { ChannelExchange } from "./channels/local-channel.js";
 import {
   WorkerDocumentNormalizer,
   type DocumentNormalizer,
@@ -76,6 +77,7 @@ interface RoleHost extends ProcessControl {
     modelQueueControls?: ModelQueueControls;
     generateMeetingSummary?: GenerateMeetingSummary;
     readMeetingSummary?: ReadMeetingSummary;
+    exchangeChannel?: ChannelExchange;
   };
   /** Replaces the Agent Service's Room request timeout in process tests. */
   readonly agentRoomRequestTimeoutMs?: number;
@@ -94,6 +96,9 @@ const roles = {
       logger: host.logger,
       modelCall: () => host.seams.modelCall,
       meetingGenerator: () => host.seams.generateMeetingSummary,
+      isMemoryArbiterYielded: () =>
+        host.seams.hybridRouterBridge?.getAvailability()
+          .memoryArbiterYielded === true,
     });
     host.seams.readMeetingSummary = memory.readMeetingSummary;
     host.seams.flashback = memory.flashback;
@@ -137,12 +142,14 @@ const roles = {
     host.seams.companionLocalTts = agent.companionLocalTts;
     host.seams.modelQueueHealth = agent.modelQueueHealth;
     host.seams.modelQueueControls = agent.modelQueueControls;
+    host.seams.exchangeChannel = agent.exchangeChannel;
     return {
       stop: async () => {
         host.seams.modelCall = undefined;
         host.seams.companionLocalTts = undefined;
         host.seams.modelQueueHealth = undefined;
         host.seams.modelQueueControls = undefined;
+        host.seams.exchangeChannel = undefined;
         await agent.stop();
       },
     };
@@ -158,6 +165,9 @@ const roles = {
     }),
   channels: async (host: RoleHost) =>
     (await import("./channels/service.js")).startChannelsService({
+      ...(host.seams.exchangeChannel
+        ? { exchangeChannel: host.seams.exchangeChannel }
+        : {}),
       logger: host.logger,
       http: requireHttp(host),
     }),

@@ -1,0 +1,609 @@
+{
+  "schemaVersion": 1,
+  "module": "CrossTenantAccountCacheIsolation",
+  "mutations": [
+    {
+      "id": "lkg-cross-account-fallback-bypass",
+      "description": "Drop AccountKeyHash equality check in LkgLookupBeginFor (antigravity_lkg_cache.go:173) so Account B hits Account A's cached model catalog",
+      "expectedViolation": "NoCrossAccountCacheLeakage",
+      "defaultCounterexample": true,
+      "expectedTraceActionSequence": ["LkgSaveReady", "LkgLookupBegin"],
+      "replacements": [
+        {
+          "find": "     ELSE IF lkgMemAcct = queryAcct /\\ lkgMemExec = queryExec /\\ ~lkgMemExpired THEN\n",
+          "replace": "     ELSE IF lkgMemExec = queryExec /\\ ~lkgMemExpired THEN\n"
+        }
+      ]
+    },
+    {
+      "id": "lkg-cross-executable-fallback-bypass",
+      "description": "Drop CanonicalExecutable equality check in LkgLookupBeginFor (antigravity_lkg_cache.go:163) so binary e2 hits binary e1's cached model catalog",
+      "expectedViolation": "NoCrossAccountCacheLeakage",
+      "expectedTraceActionSequence": ["LkgSaveReady", "LkgLookupBegin"],
+      "replacements": [
+        {
+          "find": "     ELSE IF lkgMemAcct = queryAcct /\\ lkgMemExec = queryExec /\\ ~lkgMemExpired THEN\n",
+          "replace": "     ELSE IF lkgMemAcct = queryAcct /\\ ~lkgMemExpired THEN\n"
+        }
+      ]
+    },
+    {
+      "id": "lkg-expired-fallback-bypass",
+      "description": "Drop TTL expiration check in LkgLookupBeginFor (antigravity_lkg_cache.go:179) so an expired >24h LKG entry still hits",
+      "expectedViolation": "NoCrossAccountCacheLeakage",
+      "expectedTraceActionSequence": [
+        "LkgSaveReady",
+        "LkgExpire",
+        "LkgLookupBegin"
+      ],
+      "replacements": [
+        {
+          "find": "     ELSE IF lkgMemAcct = queryAcct /\\ lkgMemExec = queryExec /\\ ~lkgMemExpired THEN\n",
+          "replace": "     ELSE IF lkgMemAcct = queryAcct /\\ lkgMemExec = queryExec THEN\n"
+        }
+      ]
+    },
+    {
+      "id": "lkg-conflict-memory-purge-drop",
+      "description": "Skip deleting conflicting LKG entry from memory on mismatch in LkgLookupBeginFor (antigravity_lkg_cache.go:174)",
+      "expectedViolation": "NoCrossAccountCacheLeakage",
+      "expectedTraceActionSequence": ["LkgSaveReady", "LkgLookupBegin"],
+      "replacements": [
+        {
+          "find": "     ELSE\n       /\\ lkgMemAcct' = \"none\" /\\ lkgMemExec' = \"none\" /\\ lkgMemExpired' = FALSE\n       /\\ lkgDiskAcct' = \"none\" /\\ lkgDiskExec' = \"none\" /\\ lkgDiskExpired' = FALSE\n       /\\ UNCHANGED lkgFbVars\n       /\\ SetWitness(\"lkg\", \"miss\", \"none\", queryAcct, \"none\", queryExec, \"none\", \"none\")\n",
+          "replace": "     ELSE\n       /\\ UNCHANGED <<lkgVars, lkgFbVars>>\n       /\\ SetWitness(\"lkg\", \"miss\", \"none\", queryAcct, \"none\", queryExec, \"none\", \"none\")\n"
+        }
+      ]
+    },
+    {
+      "id": "lkg-failed-diagnostic-overwrites-lkg",
+      "description": "Allow failed/degraded diagnostic in LkgSaveRejectedFor to wipe valid LKG (violating antigravity_lkg_cache.go:114-120)",
+      "expectedViolation": "NoCrossAccountCacheLeakage",
+      "expectedTraceActionSequence": ["LkgSaveReady", "LkgSaveRejected"],
+      "replacements": [
+        {
+          "find": "LkgSaveRejectedFor ==\n  /\\ opCount < MaxOps\n  /\\ opCount' = opCount + 1\n  /\\ SetWitness(\"lkg\", \"ignored\", \"none\", \"none\", \"none\", \"none\", \"none\", \"none\")\n  /\\ UNCHANGED <<trackerGenVars, cdVars, obsVars, linVars, opVars, refreshVars, lkgVars, lkgFbVars>>\n",
+          "replace": "LkgSaveRejectedFor ==\n  /\\ opCount < MaxOps\n  /\\ lkgMemAcct' = \"none\" /\\ lkgMemExec' = \"none\" /\\ lkgMemExpired' = FALSE\n  /\\ lkgDiskAcct' = \"none\" /\\ lkgDiskExec' = \"none\" /\\ lkgDiskExpired' = FALSE\n  /\\ opCount' = opCount + 1\n  /\\ SetWitness(\"lkg\", \"ignored\", \"none\", \"none\", \"none\", \"none\", \"none\", \"none\")\n  /\\ UNCHANGED <<trackerGenVars, cdVars, obsVars, linVars, opVars, refreshVars, lkgFbVars>>\n"
+        }
+      ]
+    },
+    {
+      "id": "lkg-reload-expired-disk-bypass",
+      "description": "Drop ExpiresAt check in loadFromDisk via LkgRestartReloadFor (antigravity_lkg_cache.go:328) so daemon restart reloads expired disk LKG",
+      "expectedViolation": "NoCrossAccountCacheLeakage",
+      "expectedTraceActionSequence": [
+        "LkgSaveReady",
+        "LkgExpire",
+        "LkgRestartReload"
+      ],
+      "replacements": [
+        {
+          "find": "  /\\ IF lkgDiskAcct /= \"none\" /\\ ~lkgDiskExpired THEN\n",
+          "replace": "  /\\ IF lkgDiskAcct /= \"none\" THEN\n"
+        }
+      ]
+    },
+    {
+      "id": "lkg-invalidate-disk-purge-drop",
+      "description": "Drop persistLocked() disk purge in LkgInvalidate (antigravity_lkg_cache.go:199) so live disk LKG survives authentication_required or credential change",
+      "expectedViolation": "LkgMemoryDiskCoherence",
+      "expectedTraceActionSequence": ["LkgSaveReady", "LkgInvalidate"],
+      "replacements": [
+        {
+          "find": "LkgInvalidate ==\n  /\\ opCount < MaxOps /\\ (lkgMemAcct /= \"none\" \\/ lkgDiskAcct /= \"none\")\n  /\\ lkgMemAcct' = \"none\" /\\ lkgMemExec' = \"none\" /\\ lkgMemExpired' = FALSE\n  /\\ lkgDiskAcct' = \"none\" /\\ lkgDiskExec' = \"none\" /\\ lkgDiskExpired' = FALSE\n",
+          "replace": "LkgInvalidate ==\n  /\\ opCount < MaxOps /\\ (lkgMemAcct /= \"none\" \\/ lkgDiskAcct /= \"none\")\n  /\\ lkgMemAcct' = \"none\" /\\ lkgMemExec' = \"none\" /\\ lkgMemExpired' = FALSE\n  /\\ UNCHANGED lkgDiskVars\n"
+        }
+      ]
+    },
+    {
+      "id": "lkg-conflict-disk-purge-drop",
+      "description": "Drop persistLocked() disk purge on conflict/expiry in LkgLookupBeginFor (antigravity_lkg_cache.go:175) so conflicting entry persists on disk",
+      "expectedViolation": "LkgMemoryDiskCoherence",
+      "expectedTraceActionSequence": ["LkgSaveReady", "LkgLookupBegin"],
+      "replacements": [
+        {
+          "find": "     ELSE\n       /\\ lkgMemAcct' = \"none\" /\\ lkgMemExec' = \"none\" /\\ lkgMemExpired' = FALSE\n       /\\ lkgDiskAcct' = \"none\" /\\ lkgDiskExec' = \"none\" /\\ lkgDiskExpired' = FALSE\n       /\\ UNCHANGED lkgFbVars\n       /\\ SetWitness(\"lkg\", \"miss\", \"none\", queryAcct, \"none\", queryExec, \"none\", \"none\")\n",
+          "replace": "     ELSE\n       /\\ lkgMemAcct' = \"none\" /\\ lkgMemExec' = \"none\" /\\ lkgMemExpired' = FALSE\n       /\\ UNCHANGED <<lkgDiskVars, lkgFbVars>>\n       /\\ SetWitness(\"lkg\", \"miss\", \"none\", queryAcct, \"none\", queryExec, \"none\", \"none\")\n"
+        }
+      ]
+    },
+    {
+      "id": "lkg-post-invalidation-claims-current",
+      "description": "Falsely classify post-Lookup superseded/invalidated fallback completion as served_current (proving non-atomic ApplyFallback window reachability at antigravity_lkg_cache.go:237-256)",
+      "expectedViolation": "NoCrossAccountCacheLeakage",
+      "expectedTraceActionSequence": [
+        "LkgSaveReady",
+        "LkgLookupBegin",
+        "LkgSaveReady",
+        "LkgApplyFallbackComplete"
+      ],
+      "replacements": [
+        {
+          "find": "       IF lkgMemAcct = lkgFbAcct /\\ lkgMemExec = lkgFbExec /\\ ~lkgMemExpired\n       THEN \"served_current\"\n       ELSE \"served_post_invalidation\"\n",
+          "replace": "       \"served_current\"\n"
+        }
+      ]
+    },
+    {
+      "id": "clear-runtime-login-leak",
+      "description": "Preserve login cooldowns in ClearRuntime (violating quota_cooldown.go:359,379 full logout clear)",
+      "expectedViolation": "NoCrossAccountCacheLeakage",
+      "expectedTraceActionSequence": ["DirectRecord429", "ClearRuntime"],
+      "replacements": [
+        {
+          "find": "ClearRuntime ==\n  /\\ opCount < MaxOps /\\ gen < MaxGen\n  /\\ gen' = gen + 1 /\\ lastClearGen' = gen + 1\n  /\\ cdState' = [k \\in CooldownKeys |-> \"empty\"]\n  /\\ cdSubj' = SubjAllFalse\n",
+          "replace": "ClearRuntime ==\n  /\\ opCount < MaxOps /\\ gen < MaxGen\n  /\\ gen' = gen + 1 /\\ lastClearGen' = gen + 1\n  /\\ cdState' = [k \\in CooldownKeys |-> IF IsLoginKey(k) THEN cdState[k] ELSE \"empty\"]\n  /\\ cdSubj' = cdSubj\n"
+        }
+      ]
+    },
+    {
+      "id": "invalidate-oauth-legacy-leak",
+      "description": "Skip evicting legacy leg_c1_a1 cooldown in InvalidateOAuth (quota_cooldown.go:364,589)",
+      "expectedViolation": "NoCrossAccountCacheLeakage",
+      "expectedTraceActionSequence": ["DirectRecord429", "InvalidateOAuth"],
+      "replacements": [
+        {
+          "find": "InvalidateOAuth ==\n  /\\ opCount < MaxOps /\\ gen < MaxGen\n  /\\ gen' = gen + 1 /\\ lastClearGen' = lastClearGen\n  /\\ cdState' = [k \\in CooldownKeys |-> IF IsLoginKey(k) THEN cdState[k] ELSE \"empty\"]\n",
+          "replace": "InvalidateOAuth ==\n  /\\ opCount < MaxOps /\\ gen < MaxGen\n  /\\ gen' = gen + 1 /\\ lastClearGen' = lastClearGen\n  /\\ cdState' = [k \\in CooldownKeys |-> IF IsLoginKey(k) \\/ k = \"leg_c1_a1\" THEN cdState[k] ELSE \"empty\"]\n"
+        }
+      ]
+    },
+    {
+      "id": "adopt-only-legacy-leak",
+      "description": "Skip clearing legacy cooldowns on observed-identity adoption in OpFinishAdoptOnlyWith (quota_cooldown.go:745)",
+      "expectedViolation": "NoCrossAccountCacheLeakage",
+      "expectedTraceActionSequence": [
+        "OpStart",
+        "DirectRecord429",
+        "OpFinishAdoptOnly"
+      ],
+      "replacements": [
+        {
+          "find": "         /\\ gen' = gen + 1 /\\ lastClearGen' = lastClearGen\n         /\\ cdState' = [k \\in CooldownKeys |-> IF IsLoginKey(k) THEN cdState[k] ELSE \"empty\"]\n         /\\ cdSubj' = cdSubj\n         /\\ obsAcct' = acct /\\ obsBaseCred' = baseCred /\\ obsHome' = home /\\ obsExec' = exec\n",
+          "replace": "         /\\ gen' = gen + 1 /\\ lastClearGen' = lastClearGen\n         /\\ cdState' = cdState\n         /\\ cdSubj' = cdSubj\n         /\\ obsAcct' = acct /\\ obsBaseCred' = baseCred /\\ obsHome' = home /\\ obsExec' = exec\n"
+        }
+      ]
+    },
+    {
+      "id": "login-adopt-record-subject-leak",
+      "description": "Attach synthetic host quotaSubject to an adopted login 429 in OpFinishAdoptAndRecordWith (violating antigravity_identity.go:658)",
+      "expectedViolation": "NoCrossAccountCacheLeakage",
+      "expectedTraceActionSequence": ["OpStart", "OpFinishAdoptAndRecord"],
+      "replacements": [
+        {
+          "find": "         /\\ cdState' = [k \\in CooldownKeys |-> IF k = opKey THEN \"live\" ELSE IF IsLoginKey(k) THEN cdState[k] ELSE \"empty\"]\n         /\\ cdSubj' = SubjAfterRecord(opKey, FALSE)\n",
+          "replace": "         /\\ cdState' = [k \\in CooldownKeys |-> IF k = opKey THEN \"live\" ELSE IF IsLoginKey(k) THEN cdState[k] ELSE \"empty\"]\n         /\\ cdSubj' = SubjAfterRecord(opKey, IsLoginKey(opKey))\n"
+        }
+      ]
+    },
+    {
+      "id": "cred-switch-retired-cred-leak",
+      "description": "Drop prevTag cooldown eviction in CredSwitchFor (quota_cooldown.go:473) so retired credential cooldown lingers after switch",
+      "expectedViolation": "NoCrossAccountCacheLeakage",
+      "expectedTraceActionSequence": ["DirectRecord429", "CredSwitch"],
+      "replacements": [
+        {
+          "find": "  /\\ cdState' = [k \\in CooldownKeys |-> IF KeyAuth(k) = prevCred THEN \"empty\" ELSE cdState[k]]\n",
+          "replace": "  /\\ cdState' = cdState\n"
+        }
+      ]
+    },
+    {
+      "id": "account-switch-retired-account-leak",
+      "description": "Drop non-target account eviction in ClearExceptAccountFor (quota_cooldown.go:530) so Account A's legacy cooldown survives switch to Account B",
+      "expectedViolation": "NoCrossAccountCacheLeakage",
+      "expectedTraceActionSequence": ["DirectRecord429", "ClearExceptAccount"],
+      "replacements": [
+        {
+          "find": "  /\\ cdState' = [k \\in CooldownKeys |-> IF ~IsLoginKey(k) /\\ KeyAcct(k) /= currAcct THEN \"empty\" ELSE cdState[k]]\n",
+          "replace": "  /\\ cdState' = cdState\n"
+        }
+      ]
+    },
+    {
+      "id": "active-expired-read-bypass",
+      "description": "Drop resetsAt.After(now) expiry check in CheckActiveFor (quota_cooldown.go:171) so expired cooldown still returns active hit",
+      "expectedViolation": "NoCrossAccountCacheLeakage",
+      "expectedTraceActionSequence": [
+        "DirectRecord429",
+        "ExpireCooldown",
+        "CheckActive"
+      ],
+      "replacements": [
+        {
+          "find": "CheckActiveFor(k) ==\n  /\\ opCount < MaxOps /\\ k \\in CooldownKeys\n  /\\ IF cdState[k] = \"live\" THEN\n",
+          "replace": "CheckActiveFor(k) ==\n  /\\ opCount < MaxOps /\\ k \\in CooldownKeys\n  /\\ IF cdState[k] \\in {\"live\", \"expired\"} THEN\n"
+        }
+      ]
+    },
+    {
+      "id": "active-expired-prune-drop",
+      "description": "Drop delete(t.entries, key) pruning on expired read in CheckActiveFor (quota_cooldown.go:172)",
+      "expectedViolation": "NoCrossAccountCacheLeakage",
+      "expectedTraceActionSequence": [
+        "DirectRecord429",
+        "ExpireCooldown",
+        "CheckActive"
+      ],
+      "replacements": [
+        {
+          "find": "     ELSE IF cdState[k] = \"expired\" THEN\n       /\\ cdState' = [cdState EXCEPT ![k] = \"empty\"]\n       /\\ cdSubj' = SubjAfterDelete(k)\n",
+          "replace": "     ELSE IF cdState[k] = \"expired\" THEN\n       /\\ UNCHANGED cdVars\n"
+        }
+      ]
+    },
+    {
+      "id": "stale-gen-record-after-clear-bypass",
+      "description": "Drop expectedGen >= lastClearGen fence in AcceptsLoginLimit (quota_cooldown.go:29) so stale pre-ClearRuntime login 429 resurrects after logout",
+      "expectedViolation": "StaleGenerationFenceAndLineageSafety",
+      "expectedTraceActionSequence": [
+        "OpStart",
+        "ClearRuntime",
+        "OpFinishRecord429"
+      ],
+      "replacements": [
+        {
+          "find": "AcceptsLoginLimit(k, expectedGen) ==\n  IsLoginKey(k) /\\ expectedGen >= lastClearGen\n",
+          "replace": "AcceptsLoginLimit(k, expectedGen) ==\n  IsLoginKey(k)\n"
+        }
+      ]
+    },
+    {
+      "id": "stale-gen-legacy-record-bypass",
+      "description": "Drop IsLoginKey(k) guard in AcceptsLoginLimit (quota_cooldown.go:29) so stale legacy cooldown bypasses generation bump",
+      "expectedViolation": "StaleGenerationFenceAndLineageSafety",
+      "expectedTraceActionSequence": [
+        "OpStart",
+        "DirectAdopt",
+        "OpFinishRecord429"
+      ],
+      "replacements": [
+        {
+          "find": "AcceptsLoginLimit(k, expectedGen) ==\n  IsLoginKey(k) /\\ expectedGen >= lastClearGen\n",
+          "replace": "AcceptsLoginLimit(k, expectedGen) ==\n  expectedGen >= lastClearGen\n"
+        }
+      ]
+    },
+    {
+      "id": "switch-lineage-retired-cred-bypass",
+      "description": "Drop cred = linTarget filter in MatchesSwitchLineageFor (quota_cooldown.go:646) so stale retired-cred A writes after cred switch to B",
+      "expectedViolation": "StaleGenerationFenceAndLineageSafety",
+      "expectedTraceActionSequence": [
+        "OpStart",
+        "CredSwitch",
+        "OpFinishRecord429"
+      ],
+      "replacements": [
+        {
+          "find": "  /\\ \\/ (linKind = \"auth\" /\\ cred = linTarget)\n",
+          "replace": "  /\\ \\/ (linKind = \"auth\")\n"
+        }
+      ]
+    },
+    {
+      "id": "switch-lineage-retired-account-bypass",
+      "description": "Drop acct = linTarget filter in MatchesSwitchLineageFor (quota_cooldown.go:649) so stale retired-account A writes after switch to B",
+      "expectedViolation": "StaleGenerationFenceAndLineageSafety",
+      "expectedTraceActionSequence": [
+        "OpStart",
+        "ClearExceptAccount",
+        "OpFinishRecord429"
+      ],
+      "replacements": [
+        {
+          "find": "     \\/ (linKind = \"acct\" /\\ acct = linTarget)\n",
+          "replace": "     \\/ (linKind = \"acct\")\n"
+        }
+      ]
+    },
+    {
+      "id": "switch-lineage-flipback-resurrection",
+      "description": "Drop expectedGen >= linFromGen lower bound in MatchesSwitchLineageFor (quota_cooldown.go:642) so stale gen=0 op resurrects after earlier generation bump + CredSwitch",
+      "expectedViolation": "StaleGenerationFenceAndLineageSafety",
+      "expectedTraceActionSequence": [
+        "OpStart",
+        "DirectAdopt",
+        "CredSwitch",
+        "OpFinishRecord429"
+      ],
+      "replacements": [
+        {
+          "find": "  /\\ gen = linToGen\n  /\\ expectedGen >= linFromGen\n  /\\ expectedGen < linToGen\n",
+          "replace": "  /\\ gen = linToGen\n  /\\ expectedGen < linToGen\n"
+        }
+      ]
+    },
+    {
+      "id": "adoption-lineage-cross-account-bypass",
+      "description": "Drop KeyAcct(k) = obsAcct check in MatchesAdoptionLineageKey (quota_cooldown.go:663) so stale Account A op writes via Account B's adoption lineage",
+      "expectedViolation": "StaleGenerationFenceAndLineageSafety",
+      "expectedTraceActionSequence": [
+        "OpStart",
+        "DirectAdopt",
+        "OpFinishRecord429"
+      ],
+      "replacements": [
+        {
+          "find": "  /\\ ~IsLoginKey(k)\n  /\\ KeyAuth(k) = obsBaseCred\n  /\\ KeyAcct(k) = obsAcct\n",
+          "replace": "  /\\ ~IsLoginKey(k)\n  /\\ KeyAuth(k) = obsBaseCred\n"
+        }
+      ]
+    },
+    {
+      "id": "adoption-lineage-scope-cross-home-bypass",
+      "description": "Drop home = h1 scope-prefix guard in MatchesAdoptionLineageScope (quota_cooldown.go:678) so an h2 observed adoption falsely merges an h1 legacy 429",
+      "expectedViolation": "StaleGenerationFenceAndLineageSafety",
+      "expectedTraceActionSequence": [
+        "OpStart",
+        "DirectAdopt",
+        "OpFinishAdoptAndRecord"
+      ],
+      "replacements": [
+        {
+          "find": "MatchesAdoptionLineageScope(cred, home, acct, k, expectedGen) ==\n  /\\ obsAcct /= \"none\"\n  /\\ obsHasLineage\n  /\\ home = \"h1\"\n",
+          "replace": "MatchesAdoptionLineageScope(cred, home, acct, k, expectedGen) ==\n  /\\ obsAcct /= \"none\"\n  /\\ obsHasLineage\n"
+        }
+      ]
+    },
+    {
+      "id": "stale-clear-login-limit-bypass",
+      "description": "Allow AcceptsLoginLimit in OpFinishClear (violating quota_cooldown.go:341) so a stale pre-generation-bump success erases a newer login quota limit",
+      "expectedViolation": "StaleGenerationFenceAndLineageSafety",
+      "expectedTraceActionSequence": [
+        "OpStart",
+        "DirectRecord429",
+        "DirectAdopt",
+        "OpFinishClear"
+      ],
+      "replacements": [
+        {
+          "find": "       /\\ cdState[opKey] /= \"empty\"\n       /\\ (opGen = gen \\/ MatchesSwitchLineageKey(opKey, opGen))\n",
+          "replace": "       /\\ cdState[opKey] /= \"empty\"\n       /\\ (opGen = gen \\/ MatchesSwitchLineageKey(opKey, opGen) \\/ AcceptsLoginLimit(opKey, opGen))\n"
+        }
+      ]
+    },
+    {
+      "id": "stale-adopt-after-clear-bypass",
+      "description": "Drop generation check in OpFinishAdoptOnlyWith (quota_cooldown.go:734) so a stale op overwrites observedIdentities after a newer generation bump",
+      "expectedViolation": "StaleGenerationFenceAndLineageSafety",
+      "expectedTraceActionSequence": [
+        "OpStart",
+        "DirectAdopt",
+        "OpFinishAdoptOnly"
+      ],
+      "replacements": [
+        {
+          "find": "         allowed == (opGen = gen \\/ MatchesSwitchLineageFor(baseCred, acct, opGen))\n",
+          "replace": "         allowed == TRUE\n"
+        }
+      ]
+    },
+    {
+      "id": "refresh-subjectless-entry-bypass",
+      "description": "Drop antigravitySubject != \"\" eligibility filter in BeginRefreshQuotaOp (antigravity_quota.go:267) so an adopted subjectless login entry enters Orca quota refresh",
+      "expectedViolation": "RefreshPointerVersionAndGenIsolation",
+      "expectedTraceActionSequence": [
+        "OpStart",
+        "OpFinishAdoptAndRecord",
+        "BeginRefreshQuota"
+      ],
+      "replacements": [
+        {
+          "find": "  /\\ LET eligible == {lk \\in LoginKeys : cdState[lk] = \"live\" /\\ cdSubj[lk]}\n",
+          "replace": "  /\\ LET eligible == {lk \\in LoginKeys : cdState[lk] = \"live\"}\n"
+        }
+      ]
+    },
+    {
+      "id": "refresh-pointer-identity-guard-drop",
+      "description": "Drop entry == read.entry pointer-identity guard in CompleteRefreshQuotaWith (antigravity_quota.go:285) so stale multi-entry refresh wipes a clear+recreated login entry",
+      "expectedViolation": "RefreshPointerVersionAndGenIsolation",
+      "expectedTraceActionSequence": [
+        "DirectRecord429",
+        "BeginRefreshQuota",
+        "DirectClear",
+        "DirectRecord429",
+        "CompleteRefreshQuota"
+      ],
+      "replacements": [
+        {
+          "find": "           /\\ cdState[lk] = \"live\"\n           /\\ cdSubj[lk]\n           /\\ refreshPtr[lk]\n           /\\ ~refreshVerStale[lk]\n",
+          "replace": "           /\\ cdState[lk] = \"live\"\n           /\\ cdSubj[lk]\n           /\\ ~refreshVerStale[lk]\n"
+        }
+      ]
+    },
+    {
+      "id": "refresh-entry-version-guard-drop",
+      "description": "Drop entry.version == read.version guard in CompleteRefreshQuotaWith (antigravity_quota.go:285) so stale refresh wipes a login entry bumped by a newer 429",
+      "expectedViolation": "RefreshPointerVersionAndGenIsolation",
+      "expectedTraceActionSequence": [
+        "DirectRecord429",
+        "BeginRefreshQuota",
+        "DirectRecord429",
+        "CompleteRefreshQuota"
+      ],
+      "replacements": [
+        {
+          "find": "           /\\ cdState[lk] = \"live\"\n           /\\ cdSubj[lk]\n           /\\ refreshPtr[lk]\n           /\\ ~refreshVerStale[lk]\n",
+          "replace": "           /\\ cdState[lk] = \"live\"\n           /\\ cdSubj[lk]\n           /\\ refreshPtr[lk]\n"
+        }
+      ]
+    },
+    {
+      "id": "refresh-generation-guard-drop",
+      "description": "Drop generations[antigravity] == read.generation guard in CompleteRefreshQuotaWith (antigravity_quota.go:285) so stale refresh clears surviving login entry across generation bump",
+      "expectedViolation": "RefreshPointerVersionAndGenIsolation",
+      "expectedTraceActionSequence": [
+        "DirectRecord429",
+        "BeginRefreshQuota",
+        "CompleteRefreshQuota"
+      ],
+      "replacements": [
+        {
+          "find": "           /\\ ~refreshVerStale[lk]\n           /\\ gen = refreshGen\n           /\\ ~inconclusive\n",
+          "replace": "           /\\ ~refreshVerStale[lk]\n           /\\ ~inconclusive\n"
+        }
+      ]
+    },
+    {
+      "id": "refresh-cross-account-subject-bypass",
+      "description": "Drop quotaBySubject[entry.antigravitySubject] account binding in CompleteRefreshQuotaWith (antigravity_quota.go:289) so Account B's snapshot clears Account A's cooldown",
+      "expectedViolation": "RefreshPointerVersionAndGenIsolation",
+      "expectedTraceActionSequence": [
+        "DirectRecord429",
+        "BeginRefreshQuota",
+        "CompleteRefreshQuota"
+      ],
+      "replacements": [
+        {
+          "find": "           /\\ snapFresh\n           /\\ (snapAccts = \"both\" \\/ snapAccts = KeyAcct(lk))\n",
+          "replace": "           /\\ snapFresh\n"
+        }
+      ]
+    },
+    {
+      "id": "refresh-inconclusive-snapshot-bypass",
+      "description": "Drop !snapshot.IdentityInconclusive guard in CompleteRefreshQuotaWith (antigravity_quota.go:286) so inconclusive identity snapshot clears live cooldown",
+      "expectedViolation": "RefreshPointerVersionAndGenIsolation",
+      "expectedTraceActionSequence": [
+        "DirectRecord429",
+        "BeginRefreshQuota",
+        "CompleteRefreshQuota"
+      ],
+      "replacements": [
+        {
+          "find": "           /\\ gen = refreshGen\n           /\\ ~inconclusive\n           /\\ snapFresh\n",
+          "replace": "           /\\ gen = refreshGen\n           /\\ snapFresh\n"
+        }
+      ]
+    },
+    {
+      "id": "refresh-stale-timestamp-bypass",
+      "description": "Drop snapshot freshness guard (at > limitedAt && fresh) in CompleteRefreshQuotaWith (antigravity_quota.go:294) so stale pre-429 snapshot clears live cooldown",
+      "expectedViolation": "RefreshPointerVersionAndGenIsolation",
+      "expectedTraceActionSequence": [
+        "DirectRecord429",
+        "BeginRefreshQuota",
+        "CompleteRefreshQuota"
+      ],
+      "replacements": [
+        {
+          "find": "           /\\ ~inconclusive\n           /\\ snapFresh\n           /\\ (snapAccts = \"both\" \\/ snapAccts = KeyAcct(lk))\n",
+          "replace": "           /\\ ~inconclusive\n           /\\ (snapAccts = \"both\" \\/ snapAccts = KeyAcct(lk))\n"
+        }
+      ]
+    },
+    {
+      "id": "refresh-live-invalid-reading-bypass",
+      "description": "Drop quotaDeadline validity guard in CompleteRefreshLiveWith (antigravity_quota.go:322) so an incomplete/invalid live agy usage reading clears cooldown",
+      "expectedViolation": "RefreshPointerVersionAndGenIsolation",
+      "expectedTraceActionSequence": [
+        "DirectRecord429",
+        "BeginRefreshLive",
+        "CompleteRefreshLive"
+      ],
+      "replacements": [
+        {
+          "find": "           /\\ gen = refreshGen\n           /\\ readingValid\n",
+          "replace": "           /\\ gen = refreshGen\n"
+        }
+      ]
+    },
+    {
+      "id": "observed-resolve-cross-exec-bypass",
+      "description": "Drop executable equality check in ResolveObservedFor (quota_cooldown.go:710-711) so binary e2 resolves observed identity adopted by binary e1",
+      "expectedViolation": "ObservedIdentityIsolation",
+      "expectedTraceActionSequence": ["DirectAdopt", "ResolveObserved"],
+      "replacements": [
+        {
+          "find": "         sameExec == obsExec = \"none\" \\/ obsExec = exec\n",
+          "replace": "         sameExec == TRUE\n"
+        }
+      ]
+    },
+    {
+      "id": "observed-resolve-cross-home-bypass",
+      "description": "Drop home == oldHome equality check in ResolveObservedFor (quota_cooldown.go:708-710) so home h2 resolves same-executable wrapper identity from home h1",
+      "expectedViolation": "ObservedIdentityIsolation",
+      "expectedTraceActionSequence": ["DirectAdopt", "ResolveObserved"],
+      "replacements": [
+        {
+          "find": "  /\\ LET sameHome == obsHome = home\n",
+          "replace": "  /\\ LET sameHome == TRUE\n"
+        }
+      ]
+    },
+    {
+      "id": "observed-resolve-no-lineage-bypass",
+      "description": "Drop obs.hasAdoptionLineage check in ResolveObservedFor independent wrapper rule (quota_cooldown.go:710) so ConfirmWrapper identity resolves across a different baseCred",
+      "expectedViolation": "ObservedIdentityIsolation",
+      "expectedTraceActionSequence": ["ConfirmWrapper", "ResolveObserved"],
+      "replacements": [
+        {
+          "find": "         independent == fileWrapper /\\ obsWrapper /\\ obsHasLineage /\\ obsExec /= \"none\" /\\ sameExec /\\ sameHome\n",
+          "replace": "         independent == fileWrapper /\\ obsWrapper /\\ obsExec /= \"none\" /\\ sameExec /\\ sameHome\n"
+        }
+      ]
+    },
+    {
+      "id": "observed-resolve-unknown-disc-bypass",
+      "description": "Drop exact supersededDiscoveryHash / accountKeyHash check in ResolveObservedFor (quota_cooldown.go:713) so an unmatched discovery hash resolves adopted identity",
+      "expectedViolation": "ObservedIdentityIsolation",
+      "expectedTraceActionSequence": ["DirectAdopt", "ResolveObserved"],
+      "replacements": [
+        {
+          "find": "         discMatches == (discAcct = obsSuperseded \\/ discAcct = obsAcct)\n",
+          "replace": "         discMatches == TRUE\n"
+        }
+      ]
+    },
+    {
+      "id": "observed-confirmed-alias-chain-drop",
+      "description": "Drop confirmed supersededDiscoveryHash alias chaining in ChainedSuperseded (quota_cooldown.go:614-621) so confirmed re-adoption retains stale pre-chain alias",
+      "expectedViolation": "ObservedIdentityIsolation",
+      "expectedTraceActionSequence": ["ConfirmWrapper", "DirectAdopt"],
+      "replacements": [
+        {
+          "find": "  THEN obsAcct\n  ELSE sup\n",
+          "replace": "  THEN sup\n  ELSE sup\n"
+        }
+      ]
+    },
+    {
+      "id": "observed-unconfirmed-alias-chain-bypass",
+      "description": "Drop prev.confirmed guard in ChainedSuperseded (quota_cooldown.go:614) so an unconfirmed observation chains its supersededDiscoveryHash alias",
+      "expectedViolation": "ObservedIdentityIsolation",
+      "expectedTraceActionSequence": ["DirectAdopt", "DirectAdopt"],
+      "replacements": [
+        {
+          "find": "  IF obsAcct /= \"none\" /\\ obsConfirmed /\\ obsBaseCred = cred /\\ obsHome = home /\\\n",
+          "replace": "  IF obsAcct /= \"none\" /\\ obsBaseCred = cred /\\ obsHome = home /\\\n"
+        }
+      ]
+    },
+    {
+      "id": "observed-confirm-wrong-account-bypass",
+      "description": "Drop obsAcct = discAcct check in ConfirmObservedFor (quota_cooldown.go:861) so a conflicting account discovery falsely marks adopted account confirmed",
+      "expectedViolation": "ObservedIdentityIsolation",
+      "expectedTraceActionSequence": ["DirectAdopt", "ConfirmObserved"],
+      "replacements": [
+        {
+          "find": "  /\\ IF obsAcct = discAcct THEN\n       /\\ obsConfirmed' = TRUE\n",
+          "replace": "  /\\ IF TRUE THEN\n       /\\ obsConfirmed' = TRUE\n"
+        }
+      ]
+    },
+    {
+      "id": "wedge-pending-refresh-deadlock",
+      "description": "Single-site mutation disabling ClearRefresh so a pending async quota refresh wedges in-flight without settling",
+      "expectedViolation": "NoDeadlock",
+      "expectedTraceActionSequence": ["DirectRecord429", "BeginRefreshQuota"],
+      "replacements": [
+        {
+          "find": "ClearRefresh ==\n  /\\ refreshMode' = \"none\" /\\ refreshReads' = {} /\\ refreshGen' = 0\n",
+          "replace": "ClearRefresh ==\n  /\\ FALSE\n  /\\ refreshMode' = \"none\" /\\ refreshReads' = {} /\\ refreshGen' = 0\n"
+        }
+      ]
+    }
+  ]
+}

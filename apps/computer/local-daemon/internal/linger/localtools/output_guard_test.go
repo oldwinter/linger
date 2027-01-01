@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -15,6 +16,149 @@ import (
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/mcpproxy"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider"
 )
+
+func TestOutputGuardMultiSegmentContinuationStartsAtFirstTruncation(t *testing.T) {
+	guard := newToolOutputGuardWithScope(provider.OperationSpec{ContextWindow: 8 * 1024}, t.TempDir(), "scope")
+	defer guard.Close()
+	first := "short segment"
+	second := strings.Repeat("long segment ", 2_000)
+	full := first + "\n\n" + second
+	path := guard.writeSpillFile("multi", full)
+	items := []any{map[string]any{"type": "text", "text": first}, map[string]any{"type": "text", "text": second}}
+	masked, _, changed := maskContentItems(items, 512, len(full), path)
+	if !changed {
+		t.Fatal("expected multi-segment masking")
+	}
+	notice := masked[1].(map[string]any)["text"].(string)
+	marker := "next_offset="
+	start := strings.Index(notice, marker)
+	if start < 0 {
+		t.Fatal("missing continuation offset")
+	}
+	start += len(marker)
+	end := strings.IndexByte(notice[start:], '.')
+	if end < 0 {
+		t.Fatal("malformed continuation offset")
+	}
+	offset, err := strconv.Atoi(notice[start : start+end])
+	if err != nil || offset <= len(first) {
+		t.Fatalf("offset=%d err=%v did not include intact first segment", offset, err)
+	}
+	continuationOffset := offset
+	var continuation strings.Builder
+	for {
+		page, err := guard.ReadSpill(filepath.Base(path), offset, len(full))
+		if err != nil {
+			t.Fatalf("continuation read failed: %v", err)
+		}
+		continuation.Write(page.Data)
+		if page.EOF {
+			break
+		}
+		offset = page.NextOffset
+	}
+	if continuation.String() != full[continuationOffset:] {
+		t.Fatalf("continuation mismatch")
+	}
+}
+
+func TestOutputGuardMultiSegmentContinuationStopsAtFirstTruncation(t *testing.T) {
+	guard := newToolOutputGuardWithScope(provider.OperationSpec{ContextWindow: 8 * 1024}, t.TempDir(), "scope")
+	defer guard.Close()
+	seg0 := strings.Repeat("first segment ", 800)
+	seg1 := strings.Repeat("second segment ", 800)
+	full := seg0 + "\n\n" + seg1
+	path := guard.writeSpillFile("double", full)
+	items := []any{map[string]any{"type": "text", "text": seg0}, map[string]any{"type": "text", "text": seg1}}
+	masked, _, changed := maskContentItems(items, 512, len(full), path)
+	if !changed {
+		t.Fatal("expected multi-segment masking")
+	}
+	notice := masked[1].(map[string]any)["text"].(string)
+	marker := "next_offset="
+	start := strings.Index(notice, marker)
+	if start < 0 {
+		t.Fatal("missing continuation offset")
+	}
+	start += len(marker)
+	end := strings.IndexByte(notice[start:], '.')
+	if end < 0 {
+		t.Fatal("malformed continuation offset")
+	}
+	offset, err := strconv.Atoi(notice[start : start+end])
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, expectedHead := mcpproxy.HeadTailExcerptWithHeadBytes(seg0, allocateTextBudgets([]int{len(seg0), len(seg1)}, 512)[0])
+	if offset != expectedHead {
+		t.Fatalf("next_offset=%d want first head=%d", offset, expectedHead)
+	}
+	continuationOffset := offset
+	var continuation strings.Builder
+	for {
+		page, err := guard.ReadSpill(filepath.Base(path), offset, len(full))
+		if err != nil {
+			t.Fatal(err)
+		}
+		continuation.Write(page.Data)
+		if page.EOF {
+			break
+		}
+		offset = page.NextOffset
+	}
+	if continuation.String() != full[continuationOffset:] {
+		t.Fatal("continuation changed bytes")
+	}
+}
+
+func TestOutputGuardStructuredMultiSegmentContinuationStopsAtFirstTruncation(t *testing.T) {
+	guard := newToolOutputGuardWithScope(provider.OperationSpec{ContextWindow: 8 * 1024}, t.TempDir(), "scope")
+	defer guard.Close()
+	seg0 := strings.Repeat("first structured ", 800)
+	seg1 := strings.Repeat("second structured ", 800)
+	full := seg0 + "\n\n" + seg1
+	path := guard.writeSpillFile("structured", full)
+	obj := map[string]any{"output": seg0, "text": seg1}
+	masked, _, changed := maskStructuredContent(obj, 512, path)
+	if !changed {
+		t.Fatal("expected structured masking")
+	}
+	notice := masked["text"].(string)
+	marker := "next_offset="
+	start := strings.Index(notice, marker)
+	if start < 0 {
+		t.Fatal("missing continuation offset")
+	}
+	start += len(marker)
+	end := strings.IndexByte(notice[start:], '.')
+	if end < 0 {
+		t.Fatal("malformed continuation offset")
+	}
+	offset, err := strconv.Atoi(notice[start : start+end])
+	if err != nil || offset <= 0 {
+		t.Fatalf("invalid offset=%d err=%v", offset, err)
+	}
+	_, expectedHead := mcpproxy.HeadTailExcerptWithHeadBytes(seg0, allocateTextBudgets([]int{len(seg0), len(seg1)}, 512)[0])
+	if offset != expectedHead {
+		t.Fatalf("next_offset=%d want first head=%d", offset, expectedHead)
+	}
+	continuationOffset := offset
+	var continuation strings.Builder
+	for {
+		page, err := guard.ReadSpill(filepath.Base(path), offset, len(full))
+		if err != nil {
+			t.Fatal(err)
+		}
+		continuation.Write(page.Data)
+		if page.EOF {
+			break
+		}
+		offset = page.NextOffset
+	}
+	if continuation.String() != full[continuationOffset:] {
+		t.Fatal("structured continuation changed bytes")
+	}
+}
 
 func TestToolOutputGuardMasksOversizedAndSpillsAcrossAllRuntimes(t *testing.T) {
 	t.Parallel()

@@ -62,6 +62,8 @@ import { desktopMobileCompanion } from "./desktop-mobile-companion";
 import { pairedPhonesQueryOptions } from "./phone-queries";
 import { searchSettings, type SettingsNavItem } from "./settings-search";
 import { settingsMessages } from "./settings.messages";
+import { SidebarQuotaTail } from "@/features/usage-telemetry/usage-insights-lingerx/sidebar-quota-tail";
+import { useSidebarQuotaBadgeMode } from "@/features/usage-telemetry/usage-insights-lingerx/sidebar-quota-preference";
 import {
   SETTINGS_ENTERPRISE_ITEM_SCHEMA,
   SETTINGS_NAV_GROUPS,
@@ -107,6 +109,7 @@ const ROUTES_WITH_OWN_MAIN = new Set([
   "labs",
   "point-chat",
   "mcp",
+  "plugins",
   "tools",
 ]);
 
@@ -304,6 +307,7 @@ export function SettingsLayout() {
     : undefined;
   const modelsStatusDot = getAmbientStatusDotTone(localHealthSummary.data);
   const showEnterpriseNav = canViewEnterpriseConsole(enterpriseStatus.data);
+  const sidebarQuotaMode = useSidebarQuotaBadgeMode();
 
   const desktopShell = isDesktopShell();
   const materializeItem = (schema: SettingsNavItemSchema): SettingsNavItem => ({
@@ -498,7 +502,12 @@ export function SettingsLayout() {
   const everydayItems = everydayGroups
     .flatMap((group) => group.items)
     .filter(visible);
-  const searchableItems = isEverydaySettings ? everydayItems : engineeringItems;
+  const everydaySearchExtras = engineeringItems.filter(
+    (item) => item.to === "data",
+  );
+  const searchableItems = isEverydaySettings
+    ? [...everydayItems, ...everydaySearchExtras]
+    : engineeringItems;
   const results = searchSettings(searchableItems, term, t, {
     includeNestedSystemRoutes: !isEverydaySettings,
     isToolVisible: (tool) =>
@@ -532,6 +541,9 @@ export function SettingsLayout() {
   const isPhoneChannelsActive =
     isEverydaySettings &&
     (sectionSegment === "channels" || sectionSegment === "phones");
+  const isAboutSectionActive =
+    isEverydaySettings &&
+    (sectionSegment === "about" || sectionSegment === "data");
 
   const link = (
     item: SettingsNavItem,
@@ -544,13 +556,22 @@ export function SettingsLayout() {
     <SettingsLink
       forceActive={
         (item.to === "system" && isSystemSectionActive) ||
-        (item.to === "channels" && isPhoneChannelsActive)
+        (item.to === "channels" && isPhoneChannelsActive) ||
+        (item.to === "about" && isAboutSectionActive)
       }
       highlighted={options?.highlighted}
       key={item.to}
       onKeyDown={onNavKeyDown}
       onMouseEnter={options?.onMouseEnter}
       showBreadcrumb={options?.showBreadcrumb}
+      tail={
+        item.to === "system" && sidebarQuotaMode !== "off" && tenantId ? (
+          <SidebarQuotaTail
+            className="ml-auto hidden md:inline-flex"
+            tenantId={tenantId}
+          />
+        ) : undefined
+      }
       {...item}
     />
   );
@@ -884,6 +905,7 @@ function SettingsLink({
   secondaryLabel,
   showBreadcrumb = false,
   statusDot,
+  tail,
   to,
 }: {
   forceActive?: boolean;
@@ -897,6 +919,7 @@ function SettingsLink({
   secondaryLabel?: string;
   showBreadcrumb?: boolean;
   statusDot?: "danger" | "warning";
+  tail?: ReactNode;
   to: string;
 }) {
   const displayLabel =
@@ -932,6 +955,7 @@ function SettingsLink({
           {count}
         </span>
       ) : null}
+      {tail}
     </>
   );
 

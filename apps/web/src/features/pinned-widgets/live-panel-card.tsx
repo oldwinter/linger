@@ -55,17 +55,13 @@ import {
   syncTodoToWorkItem,
   type LivePanelAction,
   type LivePanelBlock,
-  type LivePanelBlockReply,
   type LivePanelBlockReplyOperation,
-  type LivePanelChartPoint,
-  type LivePanelHabitDay,
-  type LivePanelHabitItem,
-  type LivePanelMetric,
   type LivePanelSpec,
   type LivePanelTemplateKind,
   type LivePanelTodoItem,
 } from "./live-panels-api";
 import { livePanelsMessages as m } from "./live-panels.messages";
+import { normalizeLivePanelSpec } from "./pinned-widget-normalize";
 import {
   deletePinnedWidget,
   pinnedWidgetsQueryKey,
@@ -112,6 +108,7 @@ function getFreshnessFormatter(locale: string): Intl.DateTimeFormat {
 }
 
 function formatFreshnessTime(iso: string, locale: string): string {
+  if (typeof iso !== "string") return "";
   const date = new Date(iso);
   if (Number.isNaN(date.getTime())) return iso;
   try {
@@ -121,60 +118,8 @@ function formatFreshnessTime(iso: string, locale: string): string {
   }
 }
 
-function filterBlockObjectArray<T>(
-  raw: readonly (T | null | undefined)[] | null | undefined,
-): T[] | undefined {
-  if (!Array.isArray(raw)) return undefined;
-  return raw.filter(
-    (entry): entry is T => Boolean(entry) && typeof entry === "object",
-  );
-}
-
-function normalizeLivePanelSpec(
-  spec: LivePanelSpec | null | undefined,
-  fallbackTemplateKind: LivePanelTemplateKind = "custom",
-): LivePanelSpec {
-  const rawBlocks = Array.isArray(spec?.blocks) ? spec.blocks : [];
-  const blocks: LivePanelBlock[] = rawBlocks
-    .filter(
-      (block): block is LivePanelBlock =>
-        Boolean(block) && typeof block === "object",
-    )
-    .map((block) => {
-      const habits = filterBlockObjectArray<LivePanelHabitItem>(
-        block.habits,
-      )?.map((habit) => ({
-        ...habit,
-        history: filterBlockObjectArray<LivePanelHabitDay>(habit.history),
-      }));
-      return {
-        ...block,
-        actions: filterBlockObjectArray<LivePanelAction>(block.actions),
-        filter_tags: Array.isArray(block.filter_tags)
-          ? block.filter_tags
-              .filter((tag): tag is string => typeof tag === "string")
-              .map((tag) => tag.trim())
-              .filter((tag) => tag.length > 0)
-          : undefined,
-        habits,
-        items: filterBlockObjectArray<LivePanelTodoItem>(block.items),
-        metrics: filterBlockObjectArray<LivePanelMetric>(block.metrics),
-        points: filterBlockObjectArray<LivePanelChartPoint>(block.points),
-        replies: filterBlockObjectArray<LivePanelBlockReply>(block.replies),
-      };
-    });
-
-  return {
-    ...(spec && typeof spec === "object"
-      ? spec
-      : {
-          version: 1,
-          template_kind: fallbackTemplateKind,
-        }),
-    version: typeof spec?.version === "number" ? spec.version : 1,
-    template_kind: spec?.template_kind ?? fallbackTemplateKind,
-    blocks,
-  };
+function safeText(value: unknown): string {
+  return typeof value === "string" ? value : "";
 }
 
 function collectTabsAndTags(spec: LivePanelSpec | null | undefined): {
@@ -821,7 +766,7 @@ export function LivePanelCard({
           <div className="min-w-0 flex-1">
             <div className="flex flex-wrap items-center gap-1.5">
               <h2 className="truncate text-sm font-semibold text-foreground">
-                {widget.title}
+                {safeText(widget.title)}
               </h2>
               <span className="inline-flex shrink-0 items-center rounded-full border border-[var(--app-card-info-border)] bg-[var(--app-card-info-surface)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--app-card-info-text)]">
                 {t(m.livePanelBadge)}

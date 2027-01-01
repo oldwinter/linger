@@ -17,8 +17,12 @@ import { formatDateTime } from "@/lib/date-format";
 import { AgentTaskDecisionCard } from "../../../task-sidebar/agent-task-sidebar/agent-task-decision-card";
 import { formatCompactRelativeTime } from "../../../task-sidebar/agent-task-sidebar/agent-task-sidebar-model";
 import { agentTaskSidebarMessages as sm } from "../../../task-sidebar/agent-task-sidebar/agent-task-sidebar.messages";
-import { SnoozePresetBar } from "../../action-center-items";
+import {
+  decisionSnoozeTarget,
+  SnoozePresetBar,
+} from "../../action-center-items";
 import { actionCenterMessages as m } from "../../action-center.messages";
+import { liveCenterLayoutMessages as lm } from "../../live-center-layout.messages";
 import type { SnoozePresetId } from "../../use-needs-you-inbox";
 import {
   ActivityPopoverComposer,
@@ -67,6 +71,7 @@ export function DecisionPopoverView({
   const queryClient = useQueryClient();
 
   const room = roomsById.get(decision.room_id);
+  const snoozeTarget = decisionSnoozeTarget(decision);
   const contextMessages = usePopoverRoomMessages({
     activeRoomId,
     aroundMessageId: decision.message_id,
@@ -137,6 +142,10 @@ export function DecisionPopoverView({
             <div className="ml-auto flex items-center gap-1.5">
               {decision.snoozed && onUnsnooze ? (
                 <button
+                  aria-label={t(lm.rowAction, {
+                    action: t(m.unsnooze),
+                    target: snoozeTarget,
+                  })}
                   className="inline-flex h-7 items-center gap-1 rounded-full border border-border bg-app-surface-soft px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-app-hover disabled:opacity-50"
                   disabled={pending}
                   onClick={() => void onUnsnooze()}
@@ -146,7 +155,11 @@ export function DecisionPopoverView({
                   <span>{t(m.unsnooze)}</span>
                 </button>
               ) : onSnooze ? (
-                <SnoozePresetBar disabled={pending} onSnooze={onSnooze} />
+                <SnoozePresetBar
+                  disabled={pending}
+                  onSnooze={onSnooze}
+                  targetLabel={snoozeTarget}
+                />
               ) : null}
               <span className="text-[11px] tabular-nums text-muted-foreground">
                 {formatCompactRelativeTime(decision.created_at, nowMs, locale)}

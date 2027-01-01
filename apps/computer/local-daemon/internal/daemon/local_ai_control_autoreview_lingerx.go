@@ -195,12 +195,12 @@ func (c *LocalAiController) CheckOutboundDomain(rawTarget string, consume bool) 
 }
 
 // RecordOutboundHTTPStatus implements lt.OutboundBreaker for browser 429/403 tracking.
-func (c *LocalAiController) RecordOutboundHTTPStatus(rawTarget string, statusCode int) {
+func (c *LocalAiController) RecordOutboundHTTPStatus(rawTarget string, statusCode int, retryAfter time.Duration) {
 	gate := c.AutoReviewGate()
 	if gate == nil {
 		return
 	}
-	gate.RecordOutboundOutcome(rawTarget, statusCode, 0)
+	gate.RecordOutboundOutcome(rawTarget, statusCode, retryAfter)
 }
 
 var _ lt.OutboundBreaker = (*LocalAiController)(nil)

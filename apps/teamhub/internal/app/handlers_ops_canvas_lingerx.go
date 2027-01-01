@@ -1,7 +1,10 @@
 package app
 
 import (
+	"bytes"
+	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"strings"
 
@@ -9,6 +12,17 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/opscanvas"
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
 )
+
+type optionalOpsCanvasJSONField struct {
+	Present bool
+	Raw     json.RawMessage
+}
+
+func (f *optionalOpsCanvasJSONField) UnmarshalJSON(data []byte) error {
+	f.Present = true
+	f.Raw = append([]byte(nil), data...)
+	return nil
+}
 
 func (a *App) opsCanvasScope(c *gin.Context) (opscanvas.Scope, bool) {
 	accountID, _, ok := studioSession(c)
@@ -41,6 +55,17 @@ func (a *App) getOpsCanvasSnapshot(c *gin.Context) {
 	if err != nil {
 		a.writeOpsCanvasError(c, "load ops canvas snapshot", err)
 		return
+	}
+	// Emit an application-level persisted-layout CAS validator (SHA-256 over
+	// canonical persisted Layout state only; intentionally excludes volatile
+	// runtime task/status fields, paired with Cache-Control: no-store).
+	layoutToken, tokErr := opscanvas.ComputeLayoutConcurrencyToken(snap.Layout)
+	if tokErr != nil {
+		a.writeOpsCanvasError(c, "compute ops canvas layout concurrency token", tokErr)
+		return
+	}
+	if etag := formatOpsCanvasETag(layoutToken); etag != "" {
+		c.Header("ETag", etag)
 	}
 	c.Header("Cache-Control", "no-store")
 	c.Header("X-Content-Type-Options", "nosniff")
@@ -113,15 +138,49 @@ func (a *App) putOpsCanvasLayout(c *gin.Context) {
 	if !ok {
 		return
 	}
-	var req httpapi.OpsCanvasLayoutUpdateRequest
+	var req struct {
+		httpapi.OpsCanvasLayoutUpdateRequest
+		ExpectedConcurrencyToken optionalOpsCanvasJSONField `json:"expectedConcurrencyToken"`
+		KnownNodeIds             optionalOpsCanvasJSONField `json:"knownNodeIds"`
+		KnownGroupIds            optionalOpsCanvasJSONField `json:"knownGroupIds"`
+	}
+	// Allow headroom for optional additive envelope metadata (expectedConcurrencyToken,
+	// knownNodeIds, knownGroupIds) on the wire while enforcing MaxLayoutBodyBytes
+	// strictly against the stripped OpsCanvasLayoutUpdateRequest payload (and
+	// rejecting raw bodies > MaxLayoutBodyBytes that fail strict JSON decoding).
+	const maxLayoutEnvelopeOverheadBytes = 128 * 1024
+	rawBody, readErr := io.ReadAll(
+		http.MaxBytesReader(c.Writer, c.Request.Body, opscanvas.MaxLayoutBodyBytes+maxLayoutEnvelopeOverheadBytes),
+	)
+	if readErr != nil {
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(readErr, &maxBytesErr) {
+			limit := int64(opscanvas.MaxLayoutBodyBytes)
+			code := "too_large"
+			a.writeErrorWithDetails(
+				c,
+				http.StatusRequestEntityTooLarge,
+				"OPS_CANVAS_PAYLOAD_TOO_LARGE",
+				"Ops canvas layout payload exceeds the 512 KiB size limit",
+				[]httpapi.ErrorDetail{{
+					Field:      "body",
+					Code:       &code,
+					Reason:     "payload exceeds maximum allowed byte size",
+					LimitBytes: &limit,
+				}},
+			)
+			return
+		}
+		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "ops canvas layout request body is invalid")
+		return
+	}
 	err := decodeStrictJSON(
-		http.MaxBytesReader(c.Writer, c.Request.Body, opscanvas.MaxLayoutBodyBytes),
+		bytes.NewReader(rawBody),
 		&req,
 		"request body must contain one JSON object",
 	)
 	if err != nil {
-		var maxBytesErr *http.MaxBytesError
-		if errors.As(err, &maxBytesErr) {
+		if len(rawBody) > opscanvas.MaxLayoutBodyBytes {
 			limit := int64(opscanvas.MaxLayoutBodyBytes)
 			code := "too_large"
 			a.writeErrorWithDetails(
@@ -142,16 +201,136 @@ func (a *App) putOpsCanvasLayout(c *gin.Context) {
 		return
 	}
 
+	if strippedLayoutBytes, marshalErr := json.Marshal(req.OpsCanvasLayoutUpdateRequest); marshalErr != nil || len(strippedLayoutBytes) > opscanvas.MaxLayoutBodyBytes {
+		limit := int64(opscanvas.MaxLayoutBodyBytes)
+		code := "too_large"
+		a.writeErrorWithDetails(
+			c,
+			http.StatusRequestEntityTooLarge,
+			"OPS_CANVAS_PAYLOAD_TOO_LARGE",
+			"Ops canvas layout payload exceeds the 512 KiB size limit",
+			[]httpapi.ErrorDetail{{
+				Field:      "body",
+				Code:       &code,
+				Reason:     "payload exceeds maximum allowed byte size",
+				LimitBytes: &limit,
+			}},
+		)
+		return
+	}
+
 	if req.Nodes == nil {
 		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "ops canvas layout nodes map is required")
 		return
 	}
 
-	domainLayout := fromPublicOpsCanvasLayoutRequest(req)
-	saved, err := a.opsCanvas.SaveLayout(c.Request.Context(), scope, domainLayout)
+	ifMatchValues, hasIfMatch := c.Request.Header["If-Match"]
+	headerToken, ifMatchWeak, ifMatchInvalid := parseOpsCanvasIfMatchHeader(ifMatchValues, hasIfMatch)
+	bodyToken, jsonTokenInvalid := parseOpsCanvasJSONConcurrencyToken(
+		req.ExpectedConcurrencyToken.Raw,
+		req.ExpectedConcurrencyToken.Present,
+	)
+	if ifMatchInvalid || jsonTokenInvalid {
+		a.writeError(
+			c,
+			http.StatusBadRequest,
+			"OPS_CANVAS_INVALID_PRECONDITION",
+			"Invalid ops canvas concurrency precondition",
+		)
+		return
+	}
+	// Dual-input disagreement takes precedence over 412 weak-validator rejection
+	// (e.g., weak If-Match W/"<digestA>" paired with body "<digestB>" -> 400).
+	if bodyToken != "" && headerToken != "" && bodyToken != headerToken {
+		a.writeError(
+			c,
+			http.StatusBadRequest,
+			"OPS_CANVAS_INVALID_PRECONDITION",
+			"If-Match header does not match expectedConcurrencyToken",
+		)
+		return
+	}
+	// [R21 P3-1]: Validate ALL request precondition inputs (If-Match syntax,
+	// expectedConcurrencyToken syntax, dual-input agreement, knownNodeIds, and
+	// knownGroupIds -> 400) strictly BEFORE weak-validator 412 classification!
+	knownNodeIDs, hasKnownNodeIDs, knownNodesInvalid := parseOpsCanvasOptionalStringList(
+		req.KnownNodeIds.Raw,
+		req.KnownNodeIds.Present,
+		opscanvas.MaxLayoutNodes*4,
+	)
+	knownGroupIDs, hasKnownGroupIDs, knownGroupsInvalid := parseOpsCanvasOptionalStringList(
+		req.KnownGroupIds.Raw,
+		req.KnownGroupIds.Present,
+		opscanvas.MaxLayoutGroups*4,
+	)
+	if knownNodesInvalid || knownGroupsInvalid {
+		a.writeError(
+			c,
+			http.StatusBadRequest,
+			"OPS_CANVAS_INVALID_PRECONDITION",
+			"Invalid ops canvas knownNodeIds/knownGroupIds precondition metadata",
+		)
+		return
+	}
+	if ifMatchWeak {
+		curToken, tokErr := a.opsCanvas.CurrentLayoutConcurrencyToken(c.Request.Context(), scope)
+		if tokErr != nil {
+			a.writeOpsCanvasError(c, "load ops canvas layout concurrency token", tokErr)
+			return
+		}
+		if etag := formatOpsCanvasETag(curToken); etag != "" {
+			c.Header("ETag", etag)
+		}
+		c.Header("Cache-Control", "no-store")
+		c.Header("X-Content-Type-Options", "nosniff")
+		a.writeError(
+			c,
+			http.StatusPreconditionFailed,
+			"OPS_CANVAS_PRECONDITION_FAILED",
+			"If-Match requires a strong ETag validator",
+		)
+		return
+	}
+
+	expectedToken := bodyToken
+	if expectedToken == "" {
+		expectedToken = headerToken
+	}
+
+	domainLayout := fromPublicOpsCanvasLayoutRequest(req.OpsCanvasLayoutUpdateRequest)
+	saved, nextToken, err := a.opsCanvas.SaveLayoutConditional(
+		c.Request.Context(),
+		scope,
+		domainLayout,
+		opscanvas.SaveLayoutConditionalOptions{
+			ExpectedToken:    expectedToken,
+			HasKnownNodeIDs:  hasKnownNodeIDs,
+			KnownNodeIDs:     knownNodeIDs,
+			HasKnownGroupIDs: hasKnownGroupIDs,
+			KnownGroupIDs:    knownGroupIDs,
+		},
+	)
 	if err != nil {
+		var conflictErr *opscanvas.LayoutConflictError
+		if errors.As(err, &conflictErr) {
+			if etag := formatOpsCanvasETag(conflictErr.CurrentToken); etag != "" {
+				c.Header("ETag", etag)
+			}
+			c.Header("Cache-Control", "no-store")
+			c.Header("X-Content-Type-Options", "nosniff")
+			a.writeError(
+				c,
+				http.StatusConflict,
+				"OPS_CANVAS_LAYOUT_CONFLICT",
+				"Ops canvas layout changed before save; refresh and retry",
+			)
+			return
+		}
 		a.writeOpsCanvasError(c, "save ops canvas layout", err)
 		return
+	}
+	if etag := formatOpsCanvasETag(nextToken); etag != "" {
+		c.Header("ETag", etag)
 	}
 	c.Header("Cache-Control", "no-store")
 	c.Header("X-Content-Type-Options", "nosniff")
@@ -230,6 +409,8 @@ func (a *App) createOpsCanvasHandoffWire(c *gin.Context) {
 		Trigger:               opscanvas.HandoffTrigger(req.Trigger),
 		HandoffPromptTemplate: req.HandoffPromptTemplate,
 		RequireOwnerApproval:  req.RequireOwnerApproval,
+		YouReview:             req.YouReview,
+		SendBackLimit:         req.SendBackLimit,
 		Enabled:               req.Enabled,
 		MaxHops:               req.MaxHops,
 	})
@@ -262,6 +443,8 @@ func (a *App) updateOpsCanvasHandoffWire(c *gin.Context) {
 	input := opscanvas.UpdateHandoffWireInput{
 		HandoffPromptTemplate: req.HandoffPromptTemplate,
 		RequireOwnerApproval:  req.RequireOwnerApproval,
+		YouReview:             req.YouReview,
+		SendBackLimit:         req.SendBackLimit,
 		Enabled:               req.Enabled,
 		MaxHops:               req.MaxHops,
 	}
@@ -376,6 +559,42 @@ func (a *App) rejectOpsCanvasHandoffWire(c *gin.Context) {
 }
 
 func (a *App) writeOpsCanvasError(c *gin.Context, operation string, err error) {
+	var circuitErr *opscanvas.SendBackCircuitBreakerError
+	if errors.As(err, &circuitErr) {
+		code := "circuit_breaker_tripped"
+		a.writeErrorWithDetails(
+			c,
+			http.StatusConflict,
+			"OPS_CANVAS_SEND_BACK_LIMIT_REACHED",
+			circuitErr.Error(),
+			[]httpapi.ErrorDetail{{
+				Field:  "sendBackCount",
+				Code:   &code,
+				Reason: circuitErr.Error(),
+			}},
+		)
+		return
+	}
+	var wfValErr *opscanvas.WorkflowValidationError
+	if errors.As(err, &wfValErr) {
+		details := make([]httpapi.ErrorDetail, 0, len(wfValErr.Issues))
+		for _, issue := range wfValErr.Issues {
+			code := issue.Code
+			details = append(details, httpapi.ErrorDetail{
+				Field:  issue.Field,
+				Code:   &code,
+				Reason: issue.Message,
+			})
+		}
+		a.writeErrorWithDetails(
+			c,
+			http.StatusBadRequest,
+			"OPS_CANVAS_WORKFLOW_INVALID",
+			wfValErr.Error(),
+			details,
+		)
+		return
+	}
 	var wireCycleErr *opscanvas.WireCycleError
 	if errors.As(err, &wireCycleErr) {
 		detailCode := "wire_cycle"
@@ -458,6 +677,10 @@ func (a *App) writeOpsCanvasError(c *gin.Context, operation string, err error) {
 		a.writeError(c, http.StatusNotFound, "OPS_CANVAS_HANDOFF_RUN_NOT_FOUND", err.Error())
 	case errors.Is(err, opscanvas.ErrHandoffRunNotAwaitingReview):
 		a.writeError(c, http.StatusConflict, "OPS_CANVAS_HANDOFF_RUN_NOT_AWAITING_APPROVAL", err.Error())
+	case errors.Is(err, opscanvas.ErrHandoffRunNotReviewGate):
+		a.writeError(c, http.StatusConflict, "OPS_CANVAS_HANDOFF_RUN_NOT_AWAITING_REVIEW", err.Error())
+	case errors.Is(err, opscanvas.ErrSendBackLimitReached):
+		a.writeError(c, http.StatusConflict, "OPS_CANVAS_SEND_BACK_LIMIT_REACHED", err.Error())
 	case errors.Is(err, opscanvas.ErrHandoffRunAlreadyDispatched):
 		a.writeError(c, http.StatusConflict, "OPS_CANVAS_HANDOFF_RUN_ALREADY_DISPATCHED", err.Error())
 	case errors.Is(err, opscanvas.ErrHandoffRunInFlight):
@@ -478,6 +701,21 @@ func (a *App) writeOpsCanvasError(c *gin.Context, operation string, err error) {
 		a.writeError(c, http.StatusForbidden, "OPS_CANVAS_TARGET_UNAUTHORIZED", err.Error())
 	case errors.Is(err, opscanvas.ErrWakeTargetUnavailable):
 		a.writeError(c, http.StatusConflict, "OPS_CANVAS_TARGET_UNAVAILABLE", err.Error())
+	case errors.Is(err, opscanvas.ErrWorkflowPayloadTooLarge):
+		limit := int64(opscanvas.MaxWorkflowYAMLBytes)
+		code := "too_large"
+		a.writeErrorWithDetails(
+			c,
+			http.StatusRequestEntityTooLarge,
+			"OPS_CANVAS_PAYLOAD_TOO_LARGE",
+			err.Error(),
+			[]httpapi.ErrorDetail{{
+				Field:      "yaml",
+				Code:       &code,
+				Reason:     "workflow YAML exceeds maximum allowed 256 KiB byte size",
+				LimitBytes: &limit,
+			}},
+		)
 	case errors.Is(err, opscanvas.ErrPayloadTooLarge):
 		limit := int64(opscanvas.MaxLayoutBodyBytes)
 		code := "too_large"
@@ -501,373 +739,5 @@ func (a *App) writeOpsCanvasError(c *gin.Context, operation string, err error) {
 		a.writeError(c, http.StatusServiceUnavailable, "OPS_CANVAS_UNAVAILABLE", err.Error())
 	default:
 		a.internalError(c, operation, err)
-	}
-}
-
-func fromPublicOpsCanvasLayoutRequest(req httpapi.OpsCanvasLayoutUpdateRequest) opscanvas.Layout {
-	layout := opscanvas.Layout{
-		Nodes:  make(map[string]opscanvas.NodeGeometry, len(req.Nodes)),
-		Groups: []opscanvas.GroupGeometry{},
-	}
-	if req.Version != nil {
-		layout.Version = *req.Version
-	}
-	if req.ViewMode != nil {
-		layout.ViewMode = opscanvas.ViewMode(*req.ViewMode)
-	}
-	for id, g := range req.Nodes {
-		layout.Nodes[id] = opscanvas.NodeGeometry{
-			X:      g.X,
-			Y:      g.Y,
-			Width:  g.Width,
-			Height: g.Height,
-		}
-	}
-	if req.Groups != nil {
-		layout.Groups = make([]opscanvas.GroupGeometry, 0, len(*req.Groups))
-		for _, g := range *req.Groups {
-			item := opscanvas.GroupGeometry{
-				ID:     g.Id,
-				Label:  g.Label,
-				X:      g.X,
-				Y:      g.Y,
-				Width:  g.Width,
-				Height: g.Height,
-			}
-			if g.Color != nil {
-				item.Color = *g.Color
-			}
-			if g.NodeIds != nil {
-				item.NodeIDs = append([]string(nil), (*g.NodeIds)...)
-			}
-			layout.Groups = append(layout.Groups, item)
-		}
-	}
-	if req.Viewport != nil {
-		layout.Viewport = &opscanvas.Viewport{
-			X:    req.Viewport.X,
-			Y:    req.Viewport.Y,
-			Zoom: req.Viewport.Zoom,
-		}
-	}
-	return layout
-}
-
-func toPublicOpsCanvasSnapshot(snap opscanvas.Snapshot) httpapi.OpsCanvasSnapshotResponse {
-	nodes := make([]httpapi.OpsCanvasNode, 0, len(snap.Nodes))
-	for _, n := range snap.Nodes {
-		blockedBy := n.BlockedBy
-		if blockedBy == nil {
-			blockedBy = []string{}
-		}
-		triggers := make([]httpapi.OpsCanvasTrigger, 0, len(n.Triggers))
-		for _, t := range n.Triggers {
-			item := httpapi.OpsCanvasTrigger{
-				Source: t.Source,
-			}
-			if t.TargetRoomID != "" {
-				v := t.TargetRoomID
-				item.TargetRoomId = &v
-			}
-			if t.TargetAgentID != "" {
-				v := t.TargetAgentID
-				item.TargetAgentId = &v
-			}
-			if t.DeliveryTarget != "" {
-				v := t.DeliveryTarget
-				item.DeliveryTarget = &v
-			}
-			triggers = append(triggers, item)
-		}
-		item := httpapi.OpsCanvasNode{
-			Id:        n.ID,
-			Kind:      httpapi.OpsCanvasNodeKind(n.Kind),
-			Title:     n.Title,
-			Status:    httpapi.OpsCanvasNodeStatus(n.Status),
-			Summary:   n.Summary,
-			BlockedBy: blockedBy,
-			Triggers:  triggers,
-			UpdatedAt: n.UpdatedAt.UTC(),
-		}
-		if n.RoomID != "" {
-			v := n.RoomID
-			item.RoomId = &v
-		}
-		if n.TaskID != "" {
-			v := n.TaskID
-			item.TaskId = &v
-		}
-		if n.ApprovalID != "" {
-			v := n.ApprovalID
-			item.ApprovalId = &v
-		}
-		if n.AgentID != "" {
-			v := n.AgentID
-			item.AgentId = &v
-		}
-		if n.ParentRoomID != "" {
-			v := n.ParentRoomID
-			item.ParentRoomId = &v
-		}
-		if n.RunID != "" {
-			v := n.RunID
-			item.RunId = &v
-		}
-		if n.AutomationID != "" {
-			v := n.AutomationID
-			item.AutomationId = &v
-		}
-		nodes = append(nodes, item)
-	}
-
-	edges := make([]httpapi.OpsCanvasEdge, 0, len(snap.Edges))
-	for _, e := range snap.Edges {
-		item := httpapi.OpsCanvasEdge{
-			Id:         e.ID,
-			FromNodeId: e.FromNodeID,
-			ToNodeId:   e.ToNodeID,
-			Kind:       httpapi.OpsCanvasEdgeKind(e.Kind),
-		}
-		if e.Label != "" {
-			v := e.Label
-			item.Label = &v
-		}
-		edges = append(edges, item)
-	}
-
-	conflicts := make([]httpapi.OpsCanvasConflict, 0, len(snap.Conflicts))
-	for _, cfl := range snap.Conflicts {
-		conflicts = append(conflicts, httpapi.OpsCanvasConflict{
-			ConflictId:  cfl.ConflictID,
-			NodeA:       cfl.NodeA,
-			NodeB:       cfl.NodeB,
-			ReasonKind:  httpapi.OpsCanvasConflictReasonKind(cfl.ReasonKind),
-			ResourceKey: cfl.ResourceKey,
-			Severity:    httpapi.OpsCanvasConflictSeverity(cfl.Severity),
-		})
-	}
-
-	queueRules := make([]httpapi.OpsCanvasQueueRule, 0, len(snap.QueueRules))
-	for _, r := range snap.QueueRules {
-		queueRules = append(queueRules, toPublicOpsCanvasQueueRule(r))
-	}
-
-	handoffWires := make([]httpapi.OpsCanvasHandoffWire, 0, len(snap.HandoffWires))
-	for _, w := range snap.HandoffWires {
-		handoffWires = append(handoffWires, toPublicOpsCanvasHandoffWire(w))
-	}
-
-	zones := make([]httpapi.OpsCanvasProjectZone, 0, len(snap.Zones))
-	for _, z := range snap.Zones {
-		zones = append(zones, toPublicOpsCanvasProjectZone(z))
-	}
-
-	return httpapi.OpsCanvasSnapshotResponse{
-		GeneratedAt:  snap.GeneratedAt.UTC(),
-		Revision:     snap.Revision,
-		Nodes:        nodes,
-		Edges:        edges,
-		Conflicts:    conflicts,
-		QueueRules:   queueRules,
-		HandoffWires: &handoffWires,
-		Zones:        &zones,
-		Layout:       toPublicOpsCanvasLayout(snap.Layout),
-	}
-}
-
-func toPublicOpsCanvasHandoffRunReceipt(r opscanvas.HandoffRunReceipt) httpapi.OpsCanvasHandoffRunReceipt {
-	out := httpapi.OpsCanvasHandoffRunReceipt{
-		OperationId: r.OperationID,
-		Status:      httpapi.OpsCanvasHandoffRunStatus(r.Status),
-		HopCount:    r.HopCount,
-		UpdatedAt:   r.UpdatedAt.UTC(),
-	}
-	if r.ChainID != "" {
-		v := r.ChainID
-		out.ChainId = &v
-	}
-	if r.ReasonCode != "" {
-		v := r.ReasonCode
-		out.ReasonCode = &v
-	}
-	if r.Message != "" {
-		v := r.Message
-		out.Message = &v
-	}
-	if r.ApprovalRequestID != "" {
-		v := r.ApprovalRequestID
-		out.ApprovalRequestId = &v
-	}
-	return out
-}
-
-func toPublicOpsCanvasHandoffWire(w opscanvas.HandoffWire) httpapi.OpsCanvasHandoffWire {
-	pending := make([]httpapi.OpsCanvasHandoffRunReceipt, 0, len(w.PendingRuns))
-	for _, r := range w.PendingRuns {
-		pending = append(pending, toPublicOpsCanvasHandoffRunReceipt(r))
-	}
-	out := httpapi.OpsCanvasHandoffWire{
-		WireId: w.WireID,
-		Source: httpapi.OpsCanvasHandoffSource{
-			Kind: httpapi.OpsCanvasHandoffSourceKind(w.Source.Kind),
-			Id:   w.Source.ID,
-		},
-		Target: httpapi.OpsCanvasHandoffTarget{
-			Kind: httpapi.OpsCanvasHandoffTargetKind(w.Target.Kind),
-			Id:   w.Target.ID,
-		},
-		Trigger:               httpapi.OpsCanvasHandoffTrigger(w.Trigger),
-		HandoffPromptTemplate: w.HandoffPromptTemplate,
-		RequireOwnerApproval:  w.RequireOwnerApproval,
-		Enabled:               w.Enabled,
-		MaxHops:               w.MaxHops,
-		PendingRuns:           pending,
-		CreatedAt:             w.CreatedAt.UTC(),
-		UpdatedAt:             w.UpdatedAt.UTC(),
-	}
-	if w.OperationID != "" {
-		v := w.OperationID
-		out.OperationId = &v
-	}
-	if w.LastRunReceipt != nil {
-		receipt := toPublicOpsCanvasHandoffRunReceipt(*w.LastRunReceipt)
-		out.LastRunReceipt = &receipt
-	}
-	return out
-}
-
-func toPublicOpsCanvasQueueRule(r opscanvas.QueueRule) httpapi.OpsCanvasQueueRule {
-	out := httpapi.OpsCanvasQueueRule{
-		RuleId:        r.RuleID,
-		OperationId:   r.OperationID,
-		WaitForNodeId: r.WaitForNodeID,
-		QueuedNodeId:  r.QueuedNodeID,
-		Status:        httpapi.OpsCanvasQueueRuleStatus(r.Status),
-		CreatedAt:     r.CreatedAt.UTC(),
-		UpdatedAt:     r.UpdatedAt.UTC(),
-	}
-	if r.Note != "" {
-		v := r.Note
-		out.Note = &v
-	}
-	if r.TriggeredAt != nil {
-		ts := r.TriggeredAt.UTC()
-		out.TriggeredAt = &ts
-	}
-	if r.CancelledAt != nil {
-		ts := r.CancelledAt.UTC()
-		out.CancelledAt = &ts
-	}
-	return out
-}
-
-func toPublicOpsCanvasLayout(layout opscanvas.Layout) httpapi.OpsCanvasLayout {
-	nodes := make(map[string]httpapi.OpsCanvasNodeGeometry, len(layout.Nodes))
-	for id, g := range layout.Nodes {
-		nodes[id] = httpapi.OpsCanvasNodeGeometry{
-			X:      g.X,
-			Y:      g.Y,
-			Width:  g.Width,
-			Height: g.Height,
-		}
-	}
-	groups := make([]httpapi.OpsCanvasGroupGeometry, 0, len(layout.Groups))
-	for _, g := range layout.Groups {
-		item := httpapi.OpsCanvasGroupGeometry{
-			Id:     g.ID,
-			Label:  g.Label,
-			X:      g.X,
-			Y:      g.Y,
-			Width:  g.Width,
-			Height: g.Height,
-		}
-		if g.Color != "" {
-			v := g.Color
-			item.Color = &v
-		}
-		if len(g.NodeIDs) > 0 {
-			ids := append([]string(nil), g.NodeIDs...)
-			item.NodeIds = &ids
-		}
-		groups = append(groups, item)
-	}
-	out := httpapi.OpsCanvasLayout{
-		Version:   layout.Version,
-		ViewMode:  httpapi.OpsCanvasViewMode(layout.ViewMode),
-		Nodes:     nodes,
-		Groups:    groups,
-		UpdatedAt: layout.UpdatedAt.UTC(),
-	}
-	if layout.Viewport != nil {
-		out.Viewport = &httpapi.OpsCanvasViewport{
-			X:    layout.Viewport.X,
-			Y:    layout.Viewport.Y,
-			Zoom: layout.Viewport.Zoom,
-		}
-	}
-	return out
-}
-
-func toPublicObsidianCanvasDocument(doc opscanvas.ObsidianCanvasDocument) httpapi.ObsidianJsonCanvasDocument {
-	nodes := make([]httpapi.ObsidianJsonCanvasNode, 0, len(doc.Nodes))
-	for _, n := range doc.Nodes {
-		item := httpapi.ObsidianJsonCanvasNode{
-			Id:     n.ID,
-			Type:   httpapi.ObsidianJsonCanvasNodeType(n.Type),
-			X:      n.X,
-			Y:      n.Y,
-			Width:  n.Width,
-			Height: n.Height,
-		}
-		if n.Color != "" {
-			v := n.Color
-			item.Color = &v
-		}
-		if n.Text != "" {
-			v := n.Text
-			item.Text = &v
-		}
-		if n.Label != "" {
-			v := n.Label
-			item.Label = &v
-		}
-		nodes = append(nodes, item)
-	}
-	edges := make([]httpapi.ObsidianJsonCanvasEdge, 0, len(doc.Edges))
-	for _, e := range doc.Edges {
-		item := httpapi.ObsidianJsonCanvasEdge{
-			Id:       e.ID,
-			FromNode: e.FromNode,
-			ToNode:   e.ToNode,
-		}
-		if e.FromSide != "" {
-			v := httpapi.ObsidianJsonCanvasSide(e.FromSide)
-			item.FromSide = &v
-		}
-		if e.FromEnd != "" {
-			v := httpapi.ObsidianJsonCanvasEnd(e.FromEnd)
-			item.FromEnd = &v
-		}
-		if e.ToSide != "" {
-			v := httpapi.ObsidianJsonCanvasSide(e.ToSide)
-			item.ToSide = &v
-		}
-		if e.ToEnd != "" {
-			v := httpapi.ObsidianJsonCanvasEnd(e.ToEnd)
-			item.ToEnd = &v
-		}
-		if e.Color != "" {
-			v := e.Color
-			item.Color = &v
-		}
-		if e.Label != "" {
-			v := e.Label
-			item.Label = &v
-		}
-		edges = append(edges, item)
-	}
-	return httpapi.ObsidianJsonCanvasDocument{
-		Nodes: nodes,
-		Edges: edges,
 	}
 }

@@ -22,7 +22,11 @@ WHERE d.tenant_id = $3::text
   AND d.status = 'active'
   AND (
     ($1::text = 'personal'
-      AND d.owner_actor_id = $2::text AND p.id IS NOT NULL)
+      AND d.owner_actor_id = $2::text AND p.id IS NOT NULL
+      AND EXISTS (
+        SELECT 1 FROM resolve_human_document_access_v2($5::text, d.id) a
+        WHERE a.can_read
+      ))
     OR ($1::text = 'shared'
       AND d.owner_actor_id <> $2::text
       AND EXISTS (

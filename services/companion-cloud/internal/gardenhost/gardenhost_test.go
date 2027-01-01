@@ -374,7 +374,9 @@ func TestGardenHistoricalReleasesCountedAgainstStorageQuota(t *testing.T) {
 	cfg := config.DefaultConfig()
 	cfg.Mode = config.ModeCloud
 	q := cfg.Quotas[config.PlanCompanionPro]
-	q.StorageQuotaBytes = 2048
+	// Each single-file 900B index.html release bills 900B content + ~247B manifest_json + 64B file metadata (~1211B),
+	// so 3000B permits 2 retained releases (~2422B) and rejects the 3rd (~3633B).
+	q.StorageQuotaBytes = 3000
 	cfg.Quotas[config.PlanCompanionPro] = q
 
 	authSvc := auth.NewService(db, cfg)
@@ -399,12 +401,12 @@ func TestGardenHistoricalReleasesCountedAgainstStorageQuota(t *testing.T) {
 		}
 	}
 
-	// 3rd distinct release would bring total retained garden_releases bytes to 2700B > 2048B -> must fail!
+	// 3rd distinct release exceeds the 3000B quota -> must fail!
 	if _, err := gardenSvc.Publish(ctx, reg.User.ID, config.PlanCompanionPro, "quota-site", PublishRequest{
 		Version: "v3",
 		Files:   []PublishFile{{Path: "index.html", ContentBase64: b64}},
 	}); !errors.Is(err, ErrStorageQuotaExceeded) {
-		t.Fatalf("expected ErrStorageQuotaExceeded on v3 (2700B > 2048B), got %v", err)
+		t.Fatalf("expected ErrStorageQuotaExceeded on v3 (>3000B), got %v", err)
 	}
 
 	// Overwriting an existing release version (v2) replaces its size instead of double-counting it.
@@ -618,7 +620,9 @@ func TestGardenFailedRepublishPreservesLiveActiveRelease(t *testing.T) {
 	cfg := config.DefaultConfig()
 	cfg.Mode = config.ModeCloud
 	q := cfg.Quotas[config.PlanCompanionPro]
-	q.StorageQuotaBytes = 120
+	// site-a v1 (32B content, ~342B billed) + site-b v1 (80B content, ~390B billed) = ~732B <= 740B;
+	// site-b v1 (~390B) + site-a republish (60B content, ~370B billed) = ~760B > 740B.
+	q.StorageQuotaBytes = 740
 	cfg.Quotas[config.PlanCompanionPro] = q
 
 	authSvc := auth.NewService(db, cfg)

@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -276,19 +277,47 @@ func TestEnsureLoadedGivesUpAfterItsBudget(t *testing.T) {
 }
 
 func TestAQueuedRunKeepsWaitingAfterAnotherRunsBudgetRanOut(t *testing.T) {
-	t.Parallel()
+	parallelUnlessWindows(t)
 	fake := newFakeTool(t)
 	fake.write("status.json", status(model(testModel, "idle")))
 	release := holdLoad(t, fake)
-	library := newEnsureLibrary(t, fake, 600*time.Millisecond)
+	library := newEnsureLibrary(t, fake, 1500*time.Millisecond)
+	firstWaiting := make(chan struct{}, 1)
+	secondWaiting := make(chan struct{}, 1)
+	var waitCalls atomic.Int32
+	library.testWaiting = func(string) {
+		switch waitCalls.Add(1) {
+		case 1:
+			// Run 1 already constructed its budget before entering waitLoaded
+			// and still holds ensure.turn, so raising ensureLoadTimeout here
+			// happens-before Run 2 acquires ensure.turn and creates its own
+			// budget.
+			library.ensureLoadTimeout = 20 * time.Second
+			firstWaiting <- struct{}{}
+		case 2:
+			secondWaiting <- struct{}{}
+		}
+	}
 	first := make(chan error, 1)
 	go func() { first <- library.EnsureLoaded(context.Background(), testPiModel) }()
-	waitFor(t, "the load call", func() bool { return len(callsWithPrefix(fake, "load ")) == 1 })
-	time.Sleep(250 * time.Millisecond)
+	select {
+	case <-firstWaiting:
+	case err := <-first:
+		t.Fatalf("first Run returned %v before waiting on the running load", err)
+	case <-time.After(20 * time.Second):
+		t.Fatal("timed out waiting for first Run to wait on the running load")
+	}
 	second := make(chan error, 1)
 	go func() { second <- library.EnsureLoaded(context.Background(), testPiModel) }()
 	if code := loadCode(<-first); code != CodeLoadTimeout {
 		t.Fatalf("first code = %q", code)
+	}
+	select {
+	case <-secondWaiting:
+	case err := <-second:
+		t.Fatalf("the queued Run returned %v while the load ran", err)
+	case <-time.After(20 * time.Second):
+		t.Fatal("timed out waiting for the queued Run to wait on the running load")
 	}
 	select {
 	case err := <-second:

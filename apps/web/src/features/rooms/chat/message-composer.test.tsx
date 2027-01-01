@@ -9,6 +9,7 @@ import { createRef, StrictMode } from "react";
 import { describe, expect, it, vi } from "vitest";
 
 import { composerMessages } from "./composer.messages";
+import { withDirectRoomWireBody } from "./direct-room-message";
 import {
   MessageComposer,
   type MessageComposerHandle,
@@ -86,6 +87,18 @@ describe("MessageComposer", () => {
     }
   });
 
+  it("keeps drafts editable while the runtime plugin is unavailable", () => {
+    const onSend = vi.fn();
+    const view = render(<MessageComposer sendBlocked onSend={onSend} />);
+    const editor = screen.getByLabelText<HTMLTextAreaElement>("Message Room");
+    fireEvent.change(editor, { target: { value: "Draft" } });
+    expect(screen.getByRole("button", { name: "Send message" })).toBeDisabled();
+    fireEvent.keyDown(editor, { key: "Enter" });
+    expect(onSend).not.toHaveBeenCalled();
+    view.rerender(<MessageComposer onSend={onSend} />);
+    expect(editor.value).toBe("Draft");
+    expect(screen.getByRole("button", { name: "Send message" })).toBeEnabled();
+  });
   it("puts the toolbar under the editor with tools left and Send right", () => {
     render(
       <MessageComposer
@@ -2478,6 +2491,143 @@ describe("MessageComposer", () => {
     });
   });
 
+  it("highlights local plugin skills in @Agent / and direct-Agent rooms without sending cloud skillReferences", () => {
+    const onSend = vi.fn();
+    const linger = {
+      display_name: "Linger",
+      id: "actor-linger",
+      kind: "agent" as const,
+      tenant_id: "tenant-1",
+    };
+    const pluginSkill = {
+      agent: linger,
+      description: "Curate durable entities and observations in Memory Graph.",
+      localOnly: true,
+      manifestVersion: "1.0.0",
+      name: "memory-curator",
+      skillId: "plugin:memory-kit:memory-curator",
+    };
+
+    const { unmount } = render(
+      <MessageComposer
+        mentionOptions={[linger]}
+        onSend={onSend}
+        skillOptions={[pluginSkill]}
+      />,
+    );
+    const editor = screen.getByLabelText<HTMLTextAreaElement>("Message Room");
+
+    fireEvent.change(editor, {
+      target: { selectionStart: 4, value: "@Lin" },
+    });
+    fireEvent.click(screen.getByRole("option", { name: /Linger/ }));
+    fireEvent.change(editor, {
+      target: { selectionStart: 9, value: "@Linger /" },
+    });
+
+    expect(
+      screen.getByRole("listbox", { name: "Skills for Linger" }),
+    ).toBeVisible();
+    expect(
+      screen.getByRole("option", { name: /memory-curator/i }),
+    ).toBeVisible();
+
+    fireEvent.keyDown(editor, { key: "Enter" });
+    expect(editor).toHaveValue("@Linger /memory-curator ");
+    const pill = screen.getByLabelText("Skill /memory-curator");
+    expect(pill).toHaveAttribute("data-reference-kind", "skill");
+    fireEvent.mouseEnter(pill);
+    expect(screen.getByRole("tooltip")).toHaveTextContent(
+      "Curate durable entities and observations in Memory Graph.",
+    );
+
+    fireEvent.keyDown(editor, { key: "Enter" });
+    expect(onSend).toHaveBeenLastCalledWith({
+      body: "@Linger /memory-curator",
+      files: [],
+      mentions: [linger],
+    });
+    unmount();
+
+    // Only delivery supplies the implicit Direct Room recipient.
+    const cloudSkill = {
+      agent: linger,
+      description: "Review pull request diffs.",
+      manifestVersion: "1.0.0",
+      name: "review-pr",
+      skillId: "skill-review-pr",
+    };
+    render(
+      <MessageComposer
+        mentionOptions={[linger]}
+        onSend={onSend}
+        skillOptions={[pluginSkill, cloudSkill]}
+        voiceModeTarget={{
+          accountId: "account-1",
+          recipient: linger,
+          roomId: "room-direct-1",
+          roomName: "Linger",
+          tenantId: "tenant-1",
+        }}
+      />,
+    );
+    const directEditor =
+      screen.getByLabelText<HTMLTextAreaElement>("Message Room");
+    fireEvent.change(directEditor, {
+      target: { selectionStart: 4, value: "/mem" },
+    });
+    expect(
+      screen.getByRole("listbox", { name: "Skills for Linger" }),
+    ).toBeVisible();
+    fireEvent.keyDown(directEditor, { key: "Enter" });
+    expect(directEditor).toHaveValue("/memory-curator ");
+    expect(screen.getByLabelText("Skill /memory-curator")).toHaveAttribute(
+      "data-reference-kind",
+      "skill",
+    );
+
+    fireEvent.change(directEditor, {
+      target: { selectionStart: 4, value: "/rev" },
+    });
+    fireEvent.keyDown(directEditor, { key: "Enter" });
+    expect(directEditor).toHaveValue("/review-pr ");
+    fireEvent.change(directEditor, {
+      target: { value: "@Linger /review-pr " },
+    });
+    fireEvent.change(directEditor, {
+      target: { selectionStart: 11, value: "/review-pr " },
+    });
+    expect(screen.getByLabelText("Skill /review-pr")).toBeVisible();
+    fireEvent.keyDown(directEditor, { key: "Enter" });
+    expect(onSend).toHaveBeenLastCalledWith({
+      body: "/review-pr",
+      files: [],
+      mentions: [],
+      skillReferences: [
+        {
+          manifestVersion: "1.0.0",
+          skillId: "skill-review-pr",
+          target: linger.id,
+          token: "/review-pr",
+        },
+      ],
+    });
+    expect(
+      withDirectRoomWireBody(onSend.mock.lastCall![0], linger),
+    ).toMatchObject({
+      wireBody: "@Linger /review-pr",
+      mentions: [linger],
+      skillReferences: [
+        {
+          target: linger.id,
+          skillId: "skill-review-pr",
+          token: "/review-pr",
+          manifestVersion: "1.0.0",
+        },
+      ],
+    });
+  });
+
   it("reports and rejects selections above the five-file limit", () => {
     const onSend = vi.fn();
     render(<MessageComposer attachmentEnabled onSend={onSend} />);
@@ -3564,5 +3714,80 @@ describe("MessageComposer history", () => {
     expect(screen.queryByTestId("composer-expand-writing-button")).toBeNull();
     expect(screen.queryByTestId("composer-prompt-optimize-button")).toBeNull();
     expect(screen.queryByTestId("composer-delivery-mode-toggle")).toBeNull();
+  });
+
+  it("binds unique accessible error descriptions per failed upload and clears them on retry, replace, and remove", async () => {
+    let failMode: Record<string, string | null> = {
+      "r1.png": "Offline A",
+      "r2.png": "Quota B",
+    };
+    const onStageAttachment = vi.fn(
+      async ({ attachment }: { attachment: { file: File } }) => {
+        const err = failMode[attachment.file.name];
+        if (err) {
+          throw new Error(err);
+        }
+      },
+    );
+
+    render(
+      <MessageComposer
+        attachmentEnabled
+        onSend={vi.fn()}
+        onStageAttachment={onStageAttachment}
+      />,
+    );
+
+    const fileInput = screen.getByLabelText("Choose message attachments");
+    fireEvent.change(fileInput, {
+      target: {
+        files: [
+          new File(["a"], "r1.png", { type: "image/png" }),
+          new File(["b"], "r2.png", { type: "image/png" }),
+        ],
+      },
+    });
+
+    const retry1 = await screen.findByRole("button", {
+      name: "Retry upload r1.png",
+    });
+    const retry2 = await screen.findByRole("button", {
+      name: "Retry upload r2.png",
+    });
+
+    const descId1 = retry1.getAttribute("aria-describedby");
+    const descId2 = retry2.getAttribute("aria-describedby");
+    expect(descId1).toBeTruthy();
+    expect(descId2).toBeTruthy();
+    expect(descId1).not.toBe(descId2);
+    expect(document.getElementById(descId1!)).toHaveTextContent(
+      "r1.png: Offline A",
+    );
+    expect(document.getElementById(descId2!)).toHaveTextContent(
+      "r2.png: Quota B",
+    );
+    expect(retry1).toHaveAccessibleDescription("r1.png: Offline A");
+    expect(retry2).toHaveAccessibleDescription("r2.png: Quota B");
+    // Independent global live alert stays intact
+    expect(screen.getByRole("alert")).toHaveTextContent("r1.png: Offline A");
+
+    // Retrying r1.png to success clears r1's description while r2 keeps its own
+    failMode = { "r1.png": null, "r2.png": "Quota B" };
+    fireEvent.click(retry1);
+    await waitFor(() => {
+      expect(
+        screen.queryByRole("button", { name: "Retry upload r1.png" }),
+      ).not.toBeInTheDocument();
+    });
+    expect(document.getElementById(descId1!)).toBeNull();
+    expect(
+      screen.getByRole("button", { name: "Retry upload r2.png" }),
+    ).toHaveAccessibleDescription("r2.png: Quota B");
+    expect(screen.getByRole("alert")).toHaveTextContent("r2.png: Quota B");
+
+    // Removing r2.png clears its description and global alert completely
+    fireEvent.click(screen.getByRole("button", { name: "Remove r2.png" }));
+    expect(document.getElementById(descId2!)).toBeNull();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
 });

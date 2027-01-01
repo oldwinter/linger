@@ -1,20 +1,31 @@
 import { execFile } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { channel as diagnosticsChannel } from "node:diagnostics_channel";
 import { readFileSync, lstatSync } from "node:fs";
+import { createRequire } from "node:module";
 import { isAbsolute, posix, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
 import { registerNetworkObservation } from "./pi-network-activity.mjs";
 import {
+  UI_OBS_DETAILS_KEY,
   buildUiObservationMaskStub,
   extractUiExecObservationMeta,
+  isLocalManagedModel,
   isManagedLocalLibraryProviderId,
   isPlainRecord,
   positiveInt,
   stripLeadingUiInvalidateBaselinesDirectives,
 } from "./pi-ui-obs-meta.mjs";
-import { buildZeroLlmUiCompaction as buildZeroLlmUiCompactionImpl } from "./pi-ui-compaction.mjs";
-import { registerUiObservationMasking as registerUiObservationMaskingImpl } from "./pi-ui-masking.mjs";
+import {
+  compactedRequests,
+  buildZeroLlmUiCompaction as buildZeroLlmUiCompactionImpl,
+} from "./pi-ui-compaction.mjs";
+import {
+  compactedResultIndex,
+  projectCompactedHistory,
+  projectCompactedResult,
+  registerUiObservationMasking as registerUiObservationMaskingImpl,
+} from "./pi-ui-masking.mjs";
 import {
   THINKING_GEAR_REACTION_TOKENS,
   registerThinkingBudgetGears as registerThinkingBudgetGearsImpl,
@@ -30,6 +41,12 @@ import {
   buildIncompleteResponseRetryPrompt,
   registerIncompleteResponseGuard as registerIncompleteResponseGuardImpl,
 } from "./pi-incomplete-response.mjs";
+import {
+  compactionModelName,
+  compactionPrivacyBoundary,
+  isQuotaCompactionFailure,
+  selectCompactionFallbackModel,
+} from "./pi-compaction-fallback.mjs";
 // The Daemon puts the Computer tools on NODE_PATH so Pi can load this
 // extension. Node has read it by now; put back the value Pi inherited so the
 // commands Pi starts never resolve a package from the tools.
@@ -59,6 +76,19 @@ delete process.env.LINGER_PI_OMLX_WARMUP;
 // extension load; cleared immediately so child processes never observe it.
 const omlxCacheOffEnabled = process.env.LINGER_PI_OMLX_CACHE_OFF === "1";
 delete process.env.LINGER_PI_OMLX_CACHE_OFF;
+// Privacy boundary is a one-shot daemon capability. Consume and clear it
+// before Pi can spawn child processes, then pass only the parsed value to the
+// compaction policy.
+const compactionPrivacyEnvRaw = process.env.LINGER_PI_COMPACTION_PRIVACY;
+delete process.env.LINGER_PI_COMPACTION_PRIVACY;
+let compactionPrivacyEnv;
+if (compactionPrivacyEnvRaw) {
+  try {
+    compactionPrivacyEnv = JSON.parse(compactionPrivacyEnvRaw);
+  } catch {
+    compactionPrivacyEnv = { boundary: "unknown", parse_failed: true };
+  }
+}
 // Universal external MCP deferral: all context windows (local and cloud)
 // defer non-core external MCP servers behind tool_search by default to keep
 // token-0 tool declarations lean. Keep LINGER_PI_DEFER_EXTERNAL_MCP readable
@@ -66,6 +96,273 @@ delete process.env.LINGER_PI_OMLX_CACHE_OFF;
 // explicit opt-out ("0"/"false") or dynamic recomputation across model switches.
 export const DEFER_EXTERNAL_MCP_BY_DEFAULT = true;
 export const DEFER_EXTERNAL_MCP_MAX_CONTEXT_WINDOW = Number.POSITIVE_INFINITY;
+// Constrained local models defer the computer GUI server behind tool_search
+// on non-UI turns to keep token-0 static tool schemas lean.
+export const DEFER_COMPUTER_MCP_MAX_CONTEXT_WINDOW = 64 * 1024;
+export const DEFERRED_COMPUTER_SERVER_DESCRIPTION =
+  "Live browser and desktop GUI automation (ui_exec, ui_reset). Load via tool_search when GUI or browser interaction is needed.";
+
+const STRUCTURED_UI_PROMPT_MARKERS = [
+  "mcp__computer__",
+  "ui_exec",
+  "ui_reset",
+  "humanlike-browse",
+  "ui.page(",
+  "ui.humanpage(",
+  "ui.app(",
+  "ui.window(",
+  "ui.computer.",
+  "http://",
+  "https://",
+  "file:///",
+];
+
+function isByokOrGatewayToken(raw) {
+  const t = typeof raw === "string" ? raw.trim().toLowerCase() : "";
+  if (!t) {
+    return false;
+  }
+  if (
+    t === "localmodels-byok" ||
+    t.startsWith("localmodels-byok-") ||
+    t.startsWith("localmodels-byok/") ||
+    t === "extgw-magpie" ||
+    t.startsWith("extgw-") ||
+    t === "magpie" ||
+    t.startsWith("magpie-")
+  ) {
+    return true;
+  }
+  if (t.startsWith("localmodels-library/")) {
+    const rest = t.slice("localmodels-library/".length);
+    if (isByokOrGatewayToken(rest)) {
+      return true;
+    }
+    const slash = rest.indexOf("/");
+    if (slash > 0 && isByokOrGatewayToken(rest.slice(0, slash))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isByokOrGatewayModel(model) {
+  const provider =
+    typeof model?.provider === "string"
+      ? model.provider.trim().toLowerCase()
+      : "";
+  const id = typeof model?.id === "string" ? model.id.trim().toLowerCase() : "";
+  if (isByokOrGatewayToken(provider) || isByokOrGatewayToken(id)) {
+    return true;
+  }
+  if (id.endsWith("/localmodels-byok")) {
+    return true;
+  }
+  const slash = id.indexOf("/");
+  if (slash > 0) {
+    const head = id.slice(0, slash).trim();
+    const rest = id.slice(slash + 1).trim();
+    if (
+      isByokOrGatewayToken(head) ||
+      (head === "localmodels-library" && isByokOrGatewayToken(rest))
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+const CANONICAL_LOCAL_PROVIDERS = new Set([
+  "localmodels",
+  "localmodels-library",
+  "localmodels-llm",
+  "omlx",
+  "o-mlx",
+  "omlx-server",
+  "omlx-serve",
+  "omlx_managed",
+  "omlx_attached",
+  "mlx",
+  "mlx-lm",
+  "ollama",
+  "llama.cpp",
+  "llamacpp",
+  "llama-cpp",
+  "lmstudio",
+  "lm-studio",
+  "polystrata",
+  "strata",
+  "strata-poly",
+]);
+
+function isCanonicalLocalProvider(provider) {
+  const p = typeof provider === "string" ? provider.trim().toLowerCase() : "";
+  if (!p || isByokOrGatewayToken(p)) {
+    return false;
+  }
+  if (p.startsWith("localmodels-library/")) {
+    const rest = p.slice("localmodels-library/".length).trim();
+    return rest.length > 0 && !isByokOrGatewayToken(rest);
+  }
+  if (CANONICAL_LOCAL_PROVIDERS.has(p)) {
+    return true;
+  }
+  return p.startsWith("localmodels-lib-");
+}
+
+/**
+ * Reports whether a Pi model targets a canonical local inference runtime
+ * (matching internal/localmodels/source.go). Authoritative provider checks run
+ * first so cloud providers, BYOK endpoints, and external gateways always
+ * return false regardless of model ID substrings or local engine hints.
+ */
+export function isLocalModelForContextAwareMcp(model) {
+  if (!isPlainRecord(model) || isByokOrGatewayModel(model)) {
+    return false;
+  }
+  const provider =
+    typeof model.provider === "string"
+      ? model.provider.trim().toLowerCase()
+      : "";
+  const id = typeof model.id === "string" ? model.id.trim().toLowerCase() : "";
+  if (provider) {
+    return isCanonicalLocalProvider(provider);
+  }
+  if (id && id !== "pi-default" && id !== "default") {
+    const slash = id.indexOf("/");
+    if (slash > 0) {
+      return isCanonicalLocalProvider(id.slice(0, slash));
+    }
+    return isCanonicalLocalProvider(id);
+  }
+  if (typeof model.engine === "string" && model.engine.trim()) {
+    return isCanonicalLocalProvider(model.engine);
+  }
+  return false;
+}
+
+function isComputerUiToolName(name) {
+  return (
+    typeof name === "string" &&
+    (name.startsWith("mcp__computer__") ||
+      name === "ui_exec" ||
+      name === "ui_reset")
+  );
+}
+
+function messageEntryHasUiActivity(entry) {
+  if (!isPlainRecord(entry)) {
+    return false;
+  }
+  const msg =
+    entry.type === "message" && isPlainRecord(entry.message)
+      ? entry.message
+      : entry;
+  if (!isPlainRecord(msg)) {
+    return false;
+  }
+  if (isComputerUiToolName(msg.toolName)) {
+    return true;
+  }
+  if (isPlainRecord(msg.details) && UI_OBS_DETAILS_KEY in msg.details) {
+    return true;
+  }
+  if (Array.isArray(msg.content)) {
+    for (const block of msg.content) {
+      if (!isPlainRecord(block)) continue;
+      if (block.type === "toolCall" && isComputerUiToolName(block.name)) {
+        return true;
+      }
+      if (msg.role === "user" && block.type === "image") {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * Reports whether structured turn signals (active UI mode, attached images,
+ * prior computer tool transcript entries, or language-agnostic technical UI
+ * tool/URI markers) indicate that computer GUI tools should be exposed
+ * directly on this turn.
+ */
+export function hasStructuredUiContext({
+  prompt,
+  images,
+  messages,
+  uiModeActive,
+} = {}) {
+  if (uiModeActive === true) {
+    return true;
+  }
+  if (Array.isArray(images) && images.length > 0) {
+    return true;
+  }
+  if (Array.isArray(messages)) {
+    for (const entry of messages) {
+      if (messageEntryHasUiActivity(entry)) {
+        return true;
+      }
+    }
+  }
+  if (typeof prompt === "string" && prompt.length > 0) {
+    const lower = prompt.toLowerCase();
+    for (const marker of STRUCTURED_UI_PROMPT_MARKERS) {
+      if (lower.includes(marker)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * Resolves whether the local `computer` MCP server should be deferred behind
+ * `tool_search` on the current turn. Separates automatic context-aware
+ * deferral (`exposure: "auto"` / `contextAware: true`) from explicit forced
+ * overrides, promotes to direct whenever `uiActive === true`, honors the
+ * global deferral kill switch, and restricts automatic deferral to constrained
+ * (<= 64K) canonical local models only.
+ */
+export function resolveDeferComputerMcp({
+  deferComputer,
+  model,
+  contextWindow,
+  exposure,
+  contextAware,
+  uiActive,
+} = {}) {
+  if (exposure === "direct") {
+    return false;
+  }
+  if (uiActive === true) {
+    return false;
+  }
+  const isAuto = exposure === "auto" || contextAware === true;
+  if (exposure === "deferred" && !isAuto) {
+    return true;
+  }
+  const envRaw = process.env.LINGER_PI_DEFER_EXTERNAL_MCP;
+  if (envRaw === "0" || envRaw === "false") {
+    return false;
+  }
+  if (deferComputer !== undefined) {
+    return Boolean(deferComputer);
+  }
+  if (model === undefined && contextWindow === undefined) {
+    return contextAware === true;
+  }
+  if (!isLocalModelForContextAwareMcp(model)) {
+    return false;
+  }
+  const effectiveWindow =
+    positiveInt(contextWindow) ?? positiveInt(model?.contextWindow);
+  if (!effectiveWindow) {
+    return false;
+  }
+  return effectiveWindow <= DEFER_COMPUTER_MCP_MAX_CONTEXT_WINDOW;
+}
 
 export function resolveDeferExternalMcp({ contextWindow, fallback } = {}) {
   const envRaw = process.env.LINGER_PI_DEFER_EXTERNAL_MCP;
@@ -101,6 +398,10 @@ try {
 }
 const prefillProgressEnvRaw = process.env.LINGER_PI_PREFILL_PROGRESS;
 delete process.env.LINGER_PI_PREFILL_PROGRESS;
+// Opt-in priority forwarded from the Daemon for managed Kit requests; consumed
+// once at extension load so child shells never observe it.
+const skydivePriorityEnvRaw = process.env.LINGER_PI_SKYDIVE_PRIORITY;
+delete process.env.LINGER_PI_SKYDIVE_PRIORITY;
 let uiBudget;
 try {
   if (process.env.LINGER_PI_UI_BUDGET) {
@@ -124,6 +425,11 @@ const UI_FEATURE_KEYS = [
   "app_hints",
   "pip",
   "human_page_bg",
+  "window_binding",
+  "ui_advisor",
+  "no_op_heal",
+  "site_hints",
+  "list_fold",
 ];
 
 /**
@@ -168,27 +474,23 @@ export function getActiveUiFeatures() {
   return { ...activeUiFeatures };
 }
 // An installed Pi may alias bare package imports to its own version. Resolve
-// the pinned public entry by URL so this adapter keeps its shipped API.
-const {
-  DEFAULT_COMPACTION_SETTINGS,
-  SettingsManager,
-  buildSessionProjection,
-  calculateContextTokens,
-  compact,
-  convertToLlm,
-  createBashToolDefinition,
-  createMcpExtension,
-  createPowerShellToolDefinition,
-  createToolSearchExtension,
-  estimateTokens,
-  getPowerShellConfig,
-  serializeConversation,
-} = await import(
+// the pinned public entry by URL and load it lazily on first SDK call so pure
+// extension helper imports do not parse the 9.5 MB Pi bundle across parallel
+// test workers.
+const piSdkBundlePath = fileURLToPath(
   new URL(
     "../node_modules/@earendil-works/pi-coding-agent/dist/bundle/index.js",
     import.meta.url,
-  ).href
+  ),
 );
+const piSdkRequire = createRequire(import.meta.url);
+let cachedPiSdk;
+function getPiSdk() {
+  if (!cachedPiSdk) {
+    cachedPiSdk = piSdkRequire(piSdkBundlePath);
+  }
+  return cachedPiSdk;
+}
 
 // Pi's built-in powershell tool sets [Console]::OutputEncoding but omits
 // $OutputEncoding, so Windows PowerShell 5.1 encodes piped native-command
@@ -204,7 +506,8 @@ export function registerWindowsPowerShellTool(
   {
     platform = process.platform,
     cwd = process.cwd(),
-    createToolDefinition = createPowerShellToolDefinition,
+    createToolDefinition = (...args) =>
+      getPiSdk().createPowerShellToolDefinition(...args),
     operations,
   } = {},
 ) {
@@ -270,7 +573,8 @@ export function registerWindowsBashTool(
   {
     platform = process.platform,
     cwd = process.cwd(),
-    createToolDefinition = createBashToolDefinition,
+    createToolDefinition = (...args) =>
+      getPiSdk().createBashToolDefinition(...args),
     shellPath = windowsGitBashPath,
     operations,
   } = {},
@@ -309,27 +613,47 @@ export function registerWindowsBashTool(
 
 // This explicit extension uses Pi's public MCP implementation. It does not
 // discover ambient configuration or create another Agent execution loop.
-// Managed loopback MCP servers (including `computer`) default to direct
-// exposure so tool declarations stay identical across prefix warm-up and every
-// turn of a Run, while honoring explicit `exposure: "deferred"` and
-// `exposure: "direct"` entries. Non-core external MCP servers defer behind
-// `tool_search` across all context windows by default so token-0 schemas
-// remain lean while staying discoverable on demand.
+// Managed loopback MCP servers honor explicit `exposure: "deferred"` and
+// `exposure: "direct"` entries. On non-UI turns of constrained local models,
+// `computer` defers behind `tool_search` to trim static schema overhead while
+// staying direct on UI-active turns, larger windows, BYOK, and cloud models.
+// Non-core external MCP servers defer behind `tool_search` across all context
+// windows by default.
 export function managedServerExposure(
   name,
-  { deferExternal, contextWindow, exposure } = {},
+  {
+    deferExternal,
+    deferComputer,
+    contextWindow,
+    exposure,
+    contextAware,
+    model,
+    uiActive,
+  } = {},
 ) {
-  if (exposure === "deferred") {
-    return "deferred";
-  }
   if (exposure === "direct") {
     return "direct";
+  }
+  if (name === "computer") {
+    return resolveDeferComputerMcp({
+      deferComputer,
+      model,
+      contextWindow,
+      exposure,
+      contextAware,
+      uiActive,
+    })
+      ? "deferred"
+      : "direct";
+  }
+  if (exposure === "deferred") {
+    return "deferred";
   }
   const effectiveDefer =
     deferExternal === undefined
       ? resolveDeferExternalMcp({ contextWindow })
       : Boolean(deferExternal);
-  if (effectiveDefer && name !== "computer") {
+  if (effectiveDefer) {
     return "deferred";
   }
   return "direct";
@@ -346,7 +670,7 @@ function deferredExternalServerDescription(name, config) {
 // discover ambient configuration or create another Agent execution loop.
 export function loadManagedMcpConfig(
   configPath,
-  { deferExternal, contextWindow } = {},
+  { deferExternal, deferComputer, contextWindow, model, uiActive } = {},
 ) {
   const effectiveDefer =
     deferExternal === undefined
@@ -382,7 +706,12 @@ export function loadManagedMcpConfig(
       }
       const exposure = managedServerExposure(name, {
         deferExternal: effectiveDefer,
+        deferComputer,
+        contextWindow,
+        model,
+        uiActive,
         exposure: config.exposure,
+        contextAware: config.contextAware === true,
       });
       const explicitDescription =
         typeof config.description === "string" && config.description.trim()
@@ -390,8 +719,12 @@ export function loadManagedMcpConfig(
           : undefined;
       const description =
         explicitDescription ??
-        (exposure === "deferred" && effectiveDefer && name !== "computer"
-          ? deferredExternalServerDescription(name, config)
+        (exposure === "deferred"
+          ? name === "computer"
+            ? DEFERRED_COMPUTER_SERVER_DESCRIPTION
+            : effectiveDefer
+              ? deferredExternalServerDescription(name, config)
+              : undefined
           : undefined);
       return {
         name,
@@ -494,7 +827,7 @@ const WINDOWS_FIND_PROGRAM_PATTERN = /\bfind(?:\.exe)?\b/iu;
  */
 export function isWindowsPowerShell51({
   platform = process.platform,
-  resolveShell = getPowerShellConfig,
+  resolveShell = (...args) => getPiSdk().getPowerShellConfig(...args),
 } = {}) {
   if (platform !== "win32" || typeof resolveShell !== "function") {
     return false;
@@ -1085,14 +1418,26 @@ export function createFailureLoopTracker() {
   return new FailureLoopTracker();
 }
 
-const managedMcpExtension = createMcpExtension({
-  // Managed servers register through the extension API so a resident process
-  // can attach or replace them between Runs without restarting Pi.
-  loadConfig: () => ({ servers: [], autoEnableCodemode: false, errors: [] }),
-  updateConfig: () => {
-    throw new Error("Operation MCP configuration is immutable");
-  },
-});
+let cachedManagedMcpExtension;
+function getDefaultManagedMcpExtension() {
+  if (!cachedManagedMcpExtension) {
+    cachedManagedMcpExtension = getPiSdk().createMcpExtension({
+      // Managed servers register through the extension API so a resident process
+      // can attach or replace them between Runs without restarting Pi.
+      loadConfig: () => ({
+        servers: [],
+        autoEnableCodemode: false,
+        errors: [],
+      }),
+      updateConfig: () => {
+        throw new Error("Operation MCP configuration is immutable");
+      },
+    });
+  }
+  return cachedManagedMcpExtension;
+}
+
+const managedMcpExtension = (pi) => getDefaultManagedMcpExtension()(pi);
 
 // PERMISSION_REVIEW names the Daemon's review dialog. Pi forwards the dialog
 // over RPC; the Daemon answers with a JSON verdict, {"allow", "message"}.
@@ -1208,6 +1553,7 @@ export async function mountManagedMcp(
   pi,
   configPath,
   mountExtension = managedMcpExtension,
+  { onAdoptedSync } = {},
 ) {
   const pendingChanges = [];
   let syncError = "";
@@ -1275,14 +1621,38 @@ export async function mountManagedMcp(
     },
   });
 
+  let computerConfigExposure;
+  let computerConfigContextAware = false;
+  const refreshComputerConfigHints = () => {
+    computerConfigExposure = undefined;
+    computerConfigContextAware = false;
+    try {
+      const rawConfig = JSON.parse(readFileSync(configPath, "utf8"));
+      const rawComputer = rawConfig?.mcpServers?.computer;
+      if (isPlainRecord(rawComputer)) {
+        computerConfigExposure =
+          typeof rawComputer.exposure === "string"
+            ? rawComputer.exposure
+            : undefined;
+        computerConfigContextAware = rawComputer.contextAware === true;
+      }
+    } catch {
+      // loadManagedMcpConfig below validates and throws on unsafe/malformed files.
+    }
+  };
+  refreshComputerConfigHints();
   let lastDeferExternal = resolveDeferExternalMcp();
   const initialConfig = loadManagedMcpConfig(configPath, {
     deferExternal: lastDeferExternal,
   });
+  let lastDeferComputer = initialConfig.servers.some(
+    (entry) =>
+      entry.name === "computer" && entry.config.exposure === "deferred",
+  );
   const effectiveMountExtension =
     mountExtension === managedMcpExtension &&
     initialConfig.startupWaitMs !== undefined
-      ? createMcpExtension({
+      ? getPiSdk().createMcpExtension({
           loadConfig: () => ({
             servers: [],
             autoEnableCodemode: false,
@@ -1308,13 +1678,22 @@ export async function mountManagedMcp(
     await Promise.all(pendingChanges.splice(0));
   };
 
-  const sync = async ({ contextWindow } = {}) => {
+  const sync = async ({ model, contextWindow, uiActive } = {}) => {
+    refreshComputerConfigHints();
     const deferExternal = resolveDeferExternalMcp({ contextWindow });
     lastDeferExternal = deferExternal;
+    const loaded = loadManagedMcpConfig(configPath, {
+      deferExternal,
+      contextWindow,
+      model,
+      uiActive,
+    });
+    lastDeferComputer = loaded.servers.some(
+      (entry) =>
+        entry.name === "computer" && entry.config.exposure === "deferred",
+    );
     const desired = new Map(
-      loadManagedMcpConfig(configPath, { deferExternal }).servers.map(
-        (entry) => [entry.name, entry.config],
-      ),
+      loaded.servers.map((entry) => [entry.name, entry.config]),
     );
     pendingChanges.length = 0;
     let removed = 0;
@@ -1376,12 +1755,44 @@ export async function mountManagedMcp(
     return true;
   };
 
+  const needsSyncForTurn = ({ model, contextWindow, uiActive } = {}) => {
+    if (needsSyncForContextWindow(contextWindow)) {
+      return true;
+    }
+    const nextDeferComputer = resolveDeferComputerMcp({
+      model,
+      contextWindow,
+      uiActive,
+      exposure: computerConfigExposure,
+      contextAware: computerConfigContextAware,
+    });
+    if (nextDeferComputer === lastDeferComputer) {
+      return false;
+    }
+    const servers =
+      typeof pi.getMcpServers === "function" ? pi.getMcpServers() : [];
+    if (!servers.some((server) => server?.name === "computer")) {
+      lastDeferComputer = nextDeferComputer;
+      return false;
+    }
+    return true;
+  };
+
   pi.registerCommand(MCP_SYNC_COMMAND, {
     description: "Synchronize managed MCP servers for the adopted Run",
     handler: async (_args, ctx) => {
       let verdict;
       try {
-        verdict = await sync({ contextWindow: ctx?.model?.contextWindow });
+        onAdoptedSync?.();
+        const uiActive = hasStructuredUiContext({
+          messages: ctx?.sessionManager?.getBranch?.(),
+          uiModeActive: false,
+        });
+        verdict = await sync({
+          model: ctx?.model,
+          contextWindow: ctx?.model?.contextWindow,
+          uiActive,
+        });
       } catch (error) {
         verdict = {
           ok: false,
@@ -1392,7 +1803,7 @@ export async function mountManagedMcp(
     },
   });
 
-  return { sync, needsSyncForContextWindow };
+  return { sync, needsSyncForContextWindow, needsSyncForTurn };
 }
 
 // The Daemon binds host-owned strings before spawning this one-shot process.
@@ -1471,14 +1882,34 @@ function isOpenAiCompatibleApiName(api) {
   );
 }
 
+const EXPLICIT_NON_OMLX_CLOUD_PROVIDERS = new Set([
+  "openrouter",
+  "openai",
+  "anthropic",
+  "google",
+  "google-vertex",
+  "gemini",
+  "amazon-bedrock",
+  "bedrock",
+  "vertex",
+  "xai",
+  "deepseek",
+  "mistral",
+  "groq",
+  "together",
+  "fireworks",
+  "azure",
+  "cohere",
+]);
+
 function isExplicitNonOmlxProvider(provider) {
   if (typeof provider !== "string" || !provider.trim()) {
     return false;
   }
   const lower = provider.trim().toLowerCase();
   return (
-    lower === "localmodels-byok" ||
-    lower.startsWith("localmodels-byok-") ||
+    isByokOrGatewayToken(lower) ||
+    EXPLICIT_NON_OMLX_CLOUD_PROVIDERS.has(lower) ||
     lower === "llama.cpp" ||
     lower === "llamacpp" ||
     lower === "llama-cpp" ||
@@ -1495,6 +1926,9 @@ function matchesOmlxIdentifier(raw) {
     .trim()
     .toLowerCase()
     .replace(/^localmodels-library\//u, "");
+  if (lower.startsWith("mlx-community/") || lower === "mlx-community") {
+    return false;
+  }
   return (
     lower === "omlx" ||
     lower === "o-mlx" ||
@@ -1521,6 +1955,12 @@ export function isOMLXModel(model) {
   if (!model || typeof model !== "object") {
     return false;
   }
+  if (
+    isByokOrGatewayModel(model) ||
+    isExplicitNonOmlxProvider(model.provider)
+  ) {
+    return false;
+  }
   if (typeof model.engine === "string" && model.engine.trim()) {
     const engine = model.engine.trim().toLowerCase();
     if (
@@ -1544,14 +1984,16 @@ export function isOMLXModel(model) {
       return false;
     }
   }
+  const provider =
+    typeof model.provider === "string" ? model.provider.trim() : "";
+  if (matchesOmlxIdentifier(provider)) {
+    return true;
+  }
   if (
-    matchesOmlxIdentifier(model.provider) ||
+    (!provider || isLocalManagedModel(model)) &&
     matchesOmlxIdentifier(model.id)
   ) {
     return true;
-  }
-  if (isExplicitNonOmlxProvider(model.provider)) {
-    return false;
   }
   const baseUrl =
     typeof model.baseUrl === "string"
@@ -1588,6 +2030,256 @@ export function registerOMLXPrefixWarmupHooks(pi) {
   });
 }
 
+const OMLX_API_ENDPOINT_SUFFIX_RE =
+  /\/+(?:chat\/+completions|completions|responses|messages|embeddings|models)$/iu;
+const OMLX_TRAILING_V1_SEGMENT_RE = /\/+v1$/iu;
+
+function normalizeOmlxBasePath(rawPathname) {
+  return String(rawPathname ?? "")
+    .replace(/\/+$/u, "")
+    .replace(OMLX_API_ENDPOINT_SUFFIX_RE, "")
+    .replace(/\/+$/u, "");
+}
+
+function canonicalizeOmlxUrlParts(origin, basePath) {
+  const rootUrl = origin + basePath;
+  if (OMLX_TRAILING_V1_SEGMENT_RE.test(basePath)) {
+    const mountPath = basePath.replace(OMLX_TRAILING_V1_SEGMENT_RE, "");
+    const publishedUrl = origin + mountPath + "/v1";
+    return {
+      origin,
+      rootUrl,
+      publishedUrl,
+      baseUrl: publishedUrl,
+    };
+  }
+  return {
+    origin,
+    rootUrl,
+    publishedUrl: "",
+    baseUrl: rootUrl,
+  };
+}
+
+function parseLoopbackOmlxHttpBase(rawUrl) {
+  const value = rawUrl instanceof URL ? rawUrl.href : rawUrl;
+  if (typeof value !== "string") {
+    return undefined;
+  }
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.includes("?") || trimmed.includes("#")) {
+    return undefined;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (
+      parsed.protocol !== "http:" ||
+      !parsed.port ||
+      parsed.username ||
+      parsed.password ||
+      parsed.search ||
+      parsed.hash
+    ) {
+      return undefined;
+    }
+    const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/gu, "");
+    if (host !== "127.0.0.1" && host !== "localhost" && host !== "::1") {
+      return undefined;
+    }
+    if (/^\/+p(?:\/|$)/u.test(parsed.pathname)) {
+      return undefined;
+    }
+    return canonicalizeOmlxUrlParts(
+      parsed.origin,
+      normalizeOmlxBasePath(parsed.pathname),
+    );
+  } catch {
+    return undefined;
+  }
+}
+
+function findMatchingOmlxEntries(entries, reqTarget) {
+  if (!entries || entries.length === 0) {
+    return { matches: [], matchedPublished: false };
+  }
+  // Pass 1: match normalized published URLs (only final /v1 normalized) across
+  // all entries before falling back to raw-root matching.
+  if (reqTarget.publishedUrl) {
+    const barePublished = entries.filter(
+      (entry) =>
+        entry.publishedUrl === "" &&
+        entry.rootUrl + "/v1" === reqTarget.publishedUrl,
+    );
+    if (barePublished.length > 0) {
+      return { matches: barePublished, matchedPublished: true };
+    }
+    const exactPublished = entries.filter(
+      (entry) =>
+        entry.publishedUrl !== "" &&
+        entry.publishedUrl === reqTarget.publishedUrl,
+    );
+    if (exactPublished.length > 0) {
+      return { matches: exactPublished, matchedPublished: true };
+    }
+    const mountedV1BarePublished = entries.filter(
+      (entry) => entry.rootUrl + "/v1" === reqTarget.publishedUrl,
+    );
+    if (mountedV1BarePublished.length > 0) {
+      return { matches: mountedV1BarePublished, matchedPublished: true };
+    }
+  }
+  // Pass 2: raw-root fallback only when Pass 1 finds no published match.
+  const exactRoot = entries.filter(
+    (entry) => entry.rootUrl === reqTarget.rootUrl,
+  );
+  if (exactRoot.length > 0) {
+    return { matches: exactRoot, matchedPublished: false };
+  }
+  const bareOrigin = entries.filter((entry) => entry.rootUrl === entry.origin);
+  return { matches: bareOrigin, matchedPublished: false };
+}
+
+function resolvedOmlxEmittedBaseUrl(cfg, reqTarget, matchedPublished) {
+  return matchedPublished && cfg.rootUrl !== reqTarget.rootUrl
+    ? reqTarget.publishedUrl
+    : reqTarget.rootUrl;
+}
+
+function resolvePendingOmlxConfig(queue, reqTarget) {
+  const { matches, matchedPublished } = findMatchingOmlxEntries(
+    queue,
+    reqTarget,
+  );
+  if (matches.length === 0) {
+    return undefined;
+  }
+  const cfg = matches[0];
+  const idx = queue.indexOf(cfg);
+  if (idx >= 0) {
+    queue.splice(idx, 1);
+  }
+  return {
+    cfg,
+    baseUrl: resolvedOmlxEmittedBaseUrl(cfg, reqTarget, matchedPublished),
+  };
+}
+
+function areCompatibleOmlxTargets(ctxTarget, eventTarget) {
+  if (ctxTarget.origin !== eventTarget.origin) {
+    return false;
+  }
+  if (
+    ctxTarget.rootUrl === ctxTarget.origin ||
+    ctxTarget.rootUrl === eventTarget.rootUrl
+  ) {
+    return true;
+  }
+  if (
+    eventTarget.publishedUrl &&
+    ((ctxTarget.publishedUrl !== "" &&
+      ctxTarget.publishedUrl === eventTarget.publishedUrl) ||
+      ctxTarget.rootUrl + "/v1" === eventTarget.publishedUrl)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function extractResponseOmlxContext(event, ctx) {
+  const rawEventUrls = [
+    event?.url,
+    event?.baseUrl,
+    event?.baseURL,
+    event?.request?.url,
+  ]
+    .map((v) => (v instanceof URL ? v.href : v))
+    .filter((v) => typeof v === "string" && v.trim() !== "");
+  const rawCtxUrls = [ctx?.model?.baseUrl, ctx?.model?.baseURL]
+    .map((v) => (v instanceof URL ? v.href : v))
+    .filter((v) => typeof v === "string" && v.trim() !== "");
+
+  let eventTarget;
+  for (const raw of rawEventUrls) {
+    const parsed = parseLoopbackOmlxHttpBase(raw);
+    if (!parsed) {
+      return { invalid: true };
+    }
+    if (!eventTarget) {
+      eventTarget = parsed;
+    } else if (
+      !areCompatibleOmlxTargets(eventTarget, parsed) &&
+      !areCompatibleOmlxTargets(parsed, eventTarget)
+    ) {
+      return { invalid: true };
+    } else if (
+      eventTarget.rootUrl === eventTarget.origin &&
+      parsed.rootUrl !== parsed.origin
+    ) {
+      eventTarget = parsed;
+    }
+  }
+
+  let ctxTarget;
+  for (const raw of rawCtxUrls) {
+    const parsed = parseLoopbackOmlxHttpBase(raw);
+    if (!parsed) {
+      return { invalid: true };
+    }
+    if (!ctxTarget) {
+      ctxTarget = parsed;
+    } else if (
+      !areCompatibleOmlxTargets(ctxTarget, parsed) &&
+      !areCompatibleOmlxTargets(parsed, ctxTarget)
+    ) {
+      return { invalid: true };
+    } else if (
+      ctxTarget.rootUrl === ctxTarget.origin &&
+      parsed.rootUrl !== parsed.origin
+    ) {
+      ctxTarget = parsed;
+    }
+  }
+
+  if (
+    eventTarget &&
+    ctxTarget &&
+    !areCompatibleOmlxTargets(ctxTarget, eventTarget)
+  ) {
+    return { invalid: true };
+  }
+
+  const target =
+    eventTarget && (eventTarget.rootUrl !== eventTarget.origin || !ctxTarget)
+      ? eventTarget
+      : ctxTarget;
+  const requestObj =
+    event?.request && typeof event.request === "object"
+      ? event.request
+      : undefined;
+  const requestKey =
+    typeof event?.requestKey === "string" && event.requestKey.trim()
+      ? event.requestKey.trim()
+      : typeof event?.correlationId === "string" && event.correlationId.trim()
+        ? event.correlationId.trim()
+        : "";
+  const model =
+    typeof event?.model === "string" && event.model.trim()
+      ? event.model.trim()
+      : typeof ctx?.model?.id === "string" && ctx.model.id.trim()
+        ? ctx.model.id.trim()
+        : "";
+  const ctxObj = ctx && typeof ctx === "object" ? ctx : undefined;
+
+  return {
+    invalid: false,
+    target,
+    requestObj,
+    requestKey,
+    model,
+    ctxObj,
+  };
+}
+
 function parseStrictLoopbackOrigin(rawUrl) {
   const value = rawUrl instanceof URL ? rawUrl.href : rawUrl;
   if (typeof value !== "string" || !value.trim()) {
@@ -1606,7 +2298,7 @@ function parseStrictLoopbackOrigin(rawUrl) {
     if (host !== "127.0.0.1" && host !== "localhost" && host !== "::1") {
       return "";
     }
-    if (parsed.pathname.startsWith("/p/")) {
+    if (/^\/+p(?:\/|$)/u.test(parsed.pathname)) {
       return "";
     }
     return parsed.origin;
@@ -1734,7 +2426,6 @@ export function registerOMLXRequestTracking(pi) {
   const fallbackStates = new Set();
   const seenRequestIds = new Set();
   const pendingConfigsByOrigin = new Map();
-  let pendingFallbackConfig = null;
   const listeners = [];
 
   const unsubscribeAll = () => {
@@ -1804,9 +2495,6 @@ export function registerOMLXRequestTracking(pi) {
         /* Best effort. */
       }
     }
-    if (pendingConfigsByOrigin.size === 0) {
-      pendingFallbackConfig = null;
-    }
     maybeUnsubscribe();
   };
 
@@ -1837,29 +2525,41 @@ export function registerOMLXRequestTracking(pi) {
       if (!request || request.method !== "POST") {
         return;
       }
-      const path = String(request.path ?? "").split("?", 1)[0];
-      if (!/\/(chat\/completions|messages|responses)$/u.test(path)) {
+      const path = String(request.path ?? "")
+        .split(/[?#]/u, 1)[0]
+        .replace(/\/+$/u, "");
+      if (
+        !path.startsWith("/") ||
+        !/\/(?:chat\/+completions|completions|messages|responses)$/iu.test(path)
+      ) {
         return;
       }
-      const origin = String(request.origin ?? "");
+      const origin = String(request.origin ?? "").replace(/\/+$/u, "");
       if (!origin) {
         return;
       }
-      const queue = pendingConfigsByOrigin.get(origin);
-      if (!queue || queue.length === 0) {
+      const reqTarget = parseLoopbackOmlxHttpBase(origin + path);
+      if (!reqTarget || reqTarget.origin !== origin) {
         return;
       }
-      const cfg = queue.shift();
+      const queue = pendingConfigsByOrigin.get(origin);
+      const resolved = resolvePendingOmlxConfig(queue, reqTarget);
+      if (!resolved) {
+        return;
+      }
+      const { cfg, baseUrl } = resolved;
       if (queue.length === 0) {
         pendingConfigsByOrigin.delete(origin);
       }
-      if (pendingFallbackConfig === cfg || pendingConfigsByOrigin.size === 0) {
-        pendingFallbackConfig = null;
-      }
       const streamState = {
         origin: cfg.origin,
-        baseUrl: cfg.baseUrl,
+        rootUrl: reqTarget.rootUrl,
+        publishedUrl: reqTarget.publishedUrl,
+        baseUrl,
         model: cfg.model,
+        requestObj: cfg.requestObj,
+        requestKey: cfg.requestKey,
+        ctx: cfg.ctx,
         send: cfg.send,
         requestId: "",
         firstTokenSent: false,
@@ -1897,7 +2597,6 @@ export function registerOMLXRequestTracking(pi) {
 
   const resetWindow = () => {
     pendingConfigsByOrigin.clear();
-    pendingFallbackConfig = null;
     seenRequestIds.clear();
     clearFallbackStates();
     maybeUnsubscribe();
@@ -1905,7 +2604,6 @@ export function registerOMLXRequestTracking(pi) {
 
   const shutdownAll = () => {
     pendingConfigsByOrigin.clear();
-    pendingFallbackConfig = null;
     seenRequestIds.clear();
     clearFallbackStates();
     for (const streamState of [...inFlightStreams]) {
@@ -1959,7 +2657,7 @@ export function registerOMLXRequestTracking(pi) {
     }
     return undefined;
   });
-  pi.on("after_provider_response", (event) => {
+  pi.on("after_provider_response", (event, ctx) => {
     const requestId = sanitizeOmlxRequestId(
       readRawResponseHeader(event?.headers, OMLX_REQUEST_ID_HEADER),
     );
@@ -1971,32 +2669,118 @@ export function registerOMLXRequestTracking(pi) {
         return undefined;
       }
     }
-    if (inFlightStreams.size === 1) {
-      const [singleStream] = inFlightStreams;
-      if (singleStream && !singleStream.ended && !singleStream.requestId) {
-        pendingFallbackConfig = null;
-        emitStarted(singleStream, requestId);
-        return undefined;
-      }
-    }
-    const cfg = pendingFallbackConfig;
-    if (!cfg) {
+    const respCtx = extractResponseOmlxContext(event, ctx);
+    if (respCtx.invalid) {
       return undefined;
     }
-    pendingFallbackConfig = null;
-    const pendingQueue = pendingConfigsByOrigin.get(cfg.origin);
-    if (pendingQueue && pendingQueue.length > 0) {
-      pendingQueue.shift();
-      if (pendingQueue.length === 0) {
-        pendingConfigsByOrigin.delete(cfg.origin);
+
+    const unattributedStreams = [...inFlightStreams].filter(
+      (streamState) => !streamState.ended && !streamState.requestId,
+    );
+    const allPending = [];
+    for (const [origin, queue] of pendingConfigsByOrigin.entries()) {
+      for (const cfg of queue) {
+        allPending.push({ origin, queue, cfg });
       }
     }
+    if (unattributedStreams.length === 0 && allPending.length === 0) {
+      return undefined;
+    }
+
+    const filterByIdentity = (items, getMeta) => {
+      let next = items;
+      if (respCtx.requestKey) {
+        const byKey = next.filter(
+          (item) => getMeta(item).requestKey === respCtx.requestKey,
+        );
+        if (byKey.length > 0) {
+          next = byKey;
+        } else if (next.some((item) => getMeta(item).requestKey)) {
+          return [];
+        }
+      }
+      if (respCtx.requestObj) {
+        const byReq = next.filter(
+          (item) => getMeta(item).requestObj === respCtx.requestObj,
+        );
+        if (byReq.length > 0) {
+          next = byReq;
+        } else if (next.some((item) => getMeta(item).requestObj)) {
+          return [];
+        }
+      }
+      if (respCtx.model) {
+        next = next.filter((item) => getMeta(item).model === respCtx.model);
+      }
+      if (next.length > 1 && respCtx.ctxObj) {
+        const byCtx = next.filter(
+          (item) => getMeta(item).ctx === respCtx.ctxObj,
+        );
+        if (byCtx.length > 0) {
+          next = byCtx;
+        }
+      }
+      return next;
+    };
+
+    let matchedStreams = unattributedStreams;
+    if (respCtx.target) {
+      const sameOriginStreams = matchedStreams.filter(
+        (streamState) => streamState.origin === respCtx.target.origin,
+      );
+      matchedStreams = findMatchingOmlxEntries(
+        sameOriginStreams,
+        respCtx.target,
+      ).matches;
+    }
+    matchedStreams = filterByIdentity(matchedStreams, (s) => s);
+
+    let matchedPending = allPending;
+    let matchedPublished = false;
+    if (respCtx.target) {
+      const queue = pendingConfigsByOrigin.get(respCtx.target.origin) ?? [];
+      const res = findMatchingOmlxEntries(queue, respCtx.target);
+      matchedPublished = res.matchedPublished;
+      matchedPending = res.matches.map((cfg) => ({
+        origin: respCtx.target.origin,
+        queue,
+        cfg,
+      }));
+    }
+    matchedPending = filterByIdentity(matchedPending, (item) => item.cfg);
+
+    // Decline attribution when the response context remains ambiguous across
+    // multiple candidates rather than cross-attributing or dropping siblings.
+    if (matchedStreams.length + matchedPending.length !== 1) {
+      return undefined;
+    }
+
+    if (matchedStreams.length === 1) {
+      emitStarted(matchedStreams[0], requestId);
+      return undefined;
+    }
+
+    const chosen = matchedPending[0];
+    const idx = chosen.queue.indexOf(chosen.cfg);
+    if (idx >= 0) {
+      chosen.queue.splice(idx, 1);
+    }
+    if (chosen.queue.length === 0) {
+      pendingConfigsByOrigin.delete(chosen.origin);
+    }
     maybeUnsubscribe();
+    const resolvedBaseUrl = respCtx.target
+      ? resolvedOmlxEmittedBaseUrl(chosen.cfg, respCtx.target, matchedPublished)
+      : chosen.cfg.rootUrl;
     const fallbackState = {
-      origin: cfg.origin,
-      baseUrl: cfg.baseUrl,
-      model: cfg.model,
-      send: cfg.send,
+      origin: chosen.cfg.origin,
+      rootUrl: respCtx.target ? respCtx.target.rootUrl : chosen.cfg.rootUrl,
+      publishedUrl: respCtx.target
+        ? respCtx.target.publishedUrl
+        : chosen.cfg.publishedUrl,
+      baseUrl: resolvedBaseUrl,
+      model: chosen.cfg.model,
+      send: chosen.cfg.send,
       requestId: "",
       firstTokenSent: false,
       ended: false,
@@ -2018,30 +2802,42 @@ export function registerOMLXRequestTracking(pi) {
     ) {
       return;
     }
-    let parsed;
-    try {
-      parsed = new URL(rawBase.trim());
-    } catch {
+    const baseTarget = parseLoopbackOmlxHttpBase(rawBase);
+    if (!baseTarget) {
       return;
     }
-    if (
-      parsed.protocol !== "http:" ||
-      !parsed.port ||
-      parsed.search ||
-      parsed.hash
-    ) {
-      return;
+    let resolvedTarget = baseTarget;
+    if (resolvedTarget.rootUrl === resolvedTarget.origin) {
+      const eventTarget = parseLoopbackOmlxHttpBase(
+        event?.baseUrl ?? event?.baseURL ?? event?.url,
+      );
+      if (eventTarget && eventTarget.origin === baseTarget.origin) {
+        resolvedTarget = eventTarget;
+      }
     }
+    const requestObj =
+      event?.request && typeof event.request === "object"
+        ? event.request
+        : undefined;
+    const requestKey =
+      typeof event?.requestKey === "string" && event.requestKey.trim()
+        ? event.requestKey.trim()
+        : typeof event?.correlationId === "string" && event.correlationId.trim()
+          ? event.correlationId.trim()
+          : "";
     const cfg = {
-      origin: parsed.origin,
-      baseUrl: parsed.origin,
+      origin: resolvedTarget.origin,
+      rootUrl: resolvedTarget.rootUrl,
+      publishedUrl: resolvedTarget.publishedUrl,
       model: typeof model.id === "string" ? model.id.trim() : "",
+      requestObj,
+      requestKey,
+      ctx,
       send: ctx.ui.setStatus.bind(ctx.ui),
     };
     const queue = pendingConfigsByOrigin.get(cfg.origin) ?? [];
     queue.push(cfg);
     pendingConfigsByOrigin.set(cfg.origin, queue);
-    pendingFallbackConfig = cfg;
     ensureListeners();
   });
 
@@ -2597,6 +3393,87 @@ export function registerPrefillProgressTelemetry(pi, options = {}) {
   });
 
   return true;
+}
+
+export const SKYDIVE_PRIORITY_HEADER = "X-Skydive-Priority";
+
+export function normalizeSkydivePriority(value) {
+  if (typeof value !== "string") return "";
+  const normalized = value.trim().toLowerCase();
+  return normalized === "foreground" || normalized === "background"
+    ? normalized
+    : "";
+}
+
+function applySkydivePriorityHeader(headers, modelHeaders, priority) {
+  if (!headers || typeof headers !== "object") return;
+  const target = SKYDIVE_PRIORITY_HEADER.toLowerCase();
+  if (!priority) {
+    for (const source of [headers, modelHeaders]) {
+      if (!source || typeof source !== "object") continue;
+      for (const key of Object.keys(source)) {
+        if (key.toLowerCase() === target) {
+          headers[key] = null;
+        }
+      }
+    }
+    return;
+  }
+  for (const key of Object.keys(headers)) {
+    if (key.toLowerCase() === target) {
+      delete headers[key];
+    }
+  }
+  const modelMatches = [];
+  if (modelHeaders && typeof modelHeaders === "object") {
+    for (const key of Object.keys(modelHeaders)) {
+      if (key.toLowerCase() === target) {
+        modelMatches.push(key);
+      }
+    }
+  }
+  for (const key of modelMatches) {
+    headers[key] = null;
+  }
+  // OpenAI SDK buildHeaders processes Object.assign({ ...model.headers }, headers)
+  // in insertion order. Writing to the last matching key from modelHeaders when
+  // modelHeaders itself contains SKYDIVE_PRIORITY_HEADER before a case-variant
+  // ensures tombstones run before the injected priority value.
+  const writeKey =
+    modelMatches.length > 0 &&
+    modelMatches.includes(SKYDIVE_PRIORITY_HEADER) &&
+    modelMatches[modelMatches.length - 1] !== SKYDIVE_PRIORITY_HEADER
+      ? modelMatches[modelMatches.length - 1]
+      : SKYDIVE_PRIORITY_HEADER;
+  headers[writeKey] = priority;
+}
+
+// Always strip stray priority headers; inject X-Skydive-Priority only on
+// Linger-managed local/remote Kit requests so BYOK and cloud endpoints remain untouched.
+export function registerSkydivePriorityHeaders(pi, options = {}) {
+  if (typeof pi?.on !== "function") {
+    return false;
+  }
+  const priority = normalizeSkydivePriority(options.priority);
+  getForegroundRequestGuard(pi).onHeaders(
+    (event, ctx, { isForeground } = {}) => {
+      if (!event?.headers || typeof event.headers !== "object") {
+        return;
+      }
+      const effectivePriority =
+        priority && isManagedRequestModel(ctx?.model)
+          ? priority === "foreground" && isForeground === false
+            ? "background"
+            : priority
+          : "";
+      applySkydivePriorityHeader(
+        event.headers,
+        ctx?.model?.headers,
+        effectivePriority,
+      );
+    },
+  );
+  return Boolean(priority);
 }
 
 /**
@@ -3372,6 +4249,7 @@ export function estimateCompactionTokens(preparation, customInstructions) {
 
   let historyTokens = 0;
   if (messagesToSummarize.length > 0) {
+    const { convertToLlm, serializeConversation } = getPiSdk();
     const serializedHistory = serializeConversation(
       convertToLlm(messagesToSummarize),
     );
@@ -3384,6 +4262,7 @@ export function estimateCompactionTokens(preparation, customInstructions) {
 
   let turnPrefixTokens = 0;
   if (preparation?.isSplitTurn && turnPrefixMessages.length > 0) {
+    const { convertToLlm, serializeConversation } = getPiSdk();
     const serializedTurnPrefix = serializeConversation(
       convertToLlm(turnPrefixMessages),
     );
@@ -3555,6 +4434,7 @@ function estimateSerializedMessagesTokens(messages) {
   if (!Array.isArray(messages) || messages.length === 0) {
     return 0;
   }
+  const { convertToLlm, serializeConversation } = getPiSdk();
   return estimateUtf8Tokens(serializeConversation(convertToLlm(messages)));
 }
 
@@ -4129,6 +5009,7 @@ export async function runGuardedCompaction({
   customInstructions,
   signal,
   conductCompress,
+  fallbackCompaction,
   sleepFn = abortableCompactionSleep,
   retryDelayMs = DEFAULT_COMPACTION_RETRY_DELAY_MS,
 }) {
@@ -4202,6 +5083,32 @@ export async function runGuardedCompaction({
       continue;
     }
     if (classified.kind === "retryable") {
+      if (
+        isQuotaCompactionFailure(outcome) &&
+        typeof fallbackCompaction === "function"
+      ) {
+        let fallback;
+        try {
+          fallback = await fallbackCompaction(currentPrep);
+        } catch (error) {
+          fallback = { ok: false, error };
+        }
+        if (fallback?.ok) {
+          return {
+            status: "compacted",
+            compaction: fallback.compaction,
+            attempts: attempt + 2,
+            fallbackModel: fallback.modelName,
+          };
+        }
+        if (signal?.aborted || fallback?.error?.name === "AbortError") {
+          return { status: "aborted", attempts: attempt + 2 };
+        }
+        if (typeof fallback?.detail === "string" && fallback.detail.trim()) {
+          lastDetail = fallback.detail.trim();
+        }
+        return { status: "failed", detail: lastDetail, admission };
+      }
       const delayMs =
         Number.isFinite(outcome?.retryAfterMs) && outcome.retryAfterMs >= 0
           ? Math.min(outcome.retryAfterMs, MAX_COMPACTION_RETRY_DELAY_MS)
@@ -4441,7 +5348,7 @@ export function resolveCompactionRequestTimeoutMs(pi) {
     if (!isPlainRecord(rawSettings)) {
       return undefined;
     }
-    const settingsManager = SettingsManager.inMemory(rawSettings);
+    const settingsManager = getPiSdk().SettingsManager.inMemory(rawSettings);
     const providerRetry = settingsManager.getProviderRetrySettings();
     const httpIdleTimeoutMs = settingsManager.getHttpIdleTimeoutMs();
     const effectiveTimeoutMs =
@@ -4531,6 +5438,7 @@ export const AUTO_COMPACTION_KEEP_INSTRUCTIONS = `Keep, for whoever continues th
 - work in progress, and commitments made to whom;
 - what you are waiting for, and from whom;
 - Task ids and their current state;
+- still-valid initial human requirements and later corrections verbatim, with message ids; later overrides supersede only conflicting requirements; exclude deleted or retracted requests;
 - the latest human requests verbatim, with their message ids;
 - agreements already settled in this Room;
 - ids and paths of produced documents and files;
@@ -4553,16 +5461,34 @@ export function autoCompactionInstructions(customInstructions) {
  */
 export function registerCompactionGuard(
   pi,
-  { compactFn = compact, sleepFn, retryDelayMs } = {},
+  {
+    compactFn = (...args) => getPiSdk().compact(...args),
+    sleepFn,
+    retryDelayMs,
+  } = {},
 ) {
   if (typeof pi?.on !== "function") {
     return false;
   }
   let runPhase = "idle";
+  pi.on("context", projectCompactedHistory);
   let pendingPreRunOverflow = null;
+  let retryAt = 0;
+  let failures = 0;
+  const armCooldown = (ctx) => {
+    retryAt = Date.now() + 300_000;
+    ctx?.ui?.setStatus?.("linger.compaction_cooldown", String(retryAt));
+  };
+  const resetCooldown = (ctx) => {
+    failures = 0;
+    if (retryAt) ctx?.ui?.setStatus?.("linger.compaction_cooldown", "0");
+    retryAt = 0;
+  };
+  pi.on("session_compact", (_event, ctx) => resetCooldown(ctx));
   let lastAgentEndCleanReply = false;
 
-  pi.on("session_start", () => {
+  pi.on("session_start", (_event, ctx) => {
+    resetCooldown(ctx);
     runPhase = "idle";
     pendingPreRunOverflow = null;
     lastAgentEndCleanReply = false;
@@ -4578,27 +5504,74 @@ export function registerCompactionGuard(
 
   pi.on("session_before_compact", async (event, ctx) => {
     pendingPreRunOverflow = null;
-    if (event?.reason === "manual") {
-      return undefined;
-    }
-    const preparation = event?.preparation
-      ? carryManagedCompactionFileOps(event.preparation, event.branchEntries)
+    // Pause proactive threshold work only. An actual overflow still needs
+    // recovery or the existing fail-fast verdict before any model request.
+    if (retryAt && Date.now() >= retryAt) resetCooldown(ctx);
+    if (event?.reason === "threshold" && retryAt) return { cancel: true };
+    const branch =
+      ctx?.sessionManager?.getBranch?.() ?? event?.branchEntries ?? [];
+    let preparation = event?.preparation
+      ? carryManagedCompactionFileOps(event.preparation, branch)
       : undefined;
-    if (preparation) {
+    const pins =
+      preparation && compactedRequests(branch, preparation.firstKeptEntryId);
+    const previous = branch.findLast((entry) => entry.type === "compaction");
+    const prior = previous?.details?.requestPins;
+    if (pins && prior && preparation.previousSummary) {
+      // Drop stale prose too: it can quote or paraphrase a removed request.
+      const valid =
+        compactedRequests(branch, previous.firstKeptEntryId)?.digest ===
+        prior.digest;
+      preparation = {
+        ...preparation,
+        previousSummary: valid
+          ? preparation.previousSummary.slice(prior.length)
+          : undefined,
+      };
+    }
+    const prefix = pins
+      ? pins.prefix + compactedResultIndex(branch, preparation.firstKeptEntryId)
+      : "";
+    const finish = (result) => ({
+      compaction: pins
+        ? {
+            ...result,
+            summary: prefix + result.summary,
+            details: {
+              ...result.details,
+              requestPins: { digest: pins.digest, length: prefix.length },
+            },
+          }
+        : result,
+    });
+    if (preparation && event.reason !== "manual") {
       const zeroLlmCompaction = buildZeroLlmUiCompaction(
         { ...event, preparation },
         ctx,
       );
       if (zeroLlmCompaction) {
-        return { compaction: zeroLlmCompaction };
+        return finish(zeroLlmCompaction);
       }
     }
+    if (preparation) {
+      preparation = {
+        ...preparation,
+        messagesToSummarize: preparation.messagesToSummarize?.map(
+          projectCompactedResult,
+        ),
+        turnPrefixMessages: preparation.turnPrefixMessages?.map(
+          projectCompactedResult,
+        ),
+      };
+    }
+    const manual = event?.reason === "manual";
+    if (manual && !pins) return undefined;
     const phaseAtStart = runPhase;
     const contextWindow = positiveInt(ctx?.model?.contextWindow);
     if (
       !preparation ||
       !ctx?.model ||
-      contextWindow === undefined ||
+      (!manual && contextWindow === undefined) ||
       typeof ctx?.modelRegistry?.streamSimple !== "function"
     ) {
       return undefined;
@@ -4720,23 +5693,123 @@ export function registerCompactionGuard(
       };
     };
 
+    const compress = (prep) =>
+      compactFn(
+        prep,
+        ctx.model,
+        undefined,
+        undefined,
+        customInstructions,
+        event.signal,
+        ctx.thinkingLevel,
+        wrappedStreamFn,
+        undefined,
+        { enabled: false, maxRetries: 0 },
+        undefined,
+        undefined,
+      );
+
+    const availableFallbackModels =
+      typeof ctx?.modelRegistry?.getAvailable === "function"
+        ? ctx.modelRegistry.getAvailable()
+        : Array.isArray(ctx?.compactionFallbackModels)
+          ? ctx.compactionFallbackModels
+          : [];
+    const fallbackModel = selectCompactionFallbackModel({
+      currentModel: ctx.model,
+      candidates: availableFallbackModels,
+      privacy: compactionPrivacyBoundary({
+        ...ctx,
+        ...event,
+        compactionPrivacy: compactionPrivacyEnv ?? ctx.compactionPrivacy,
+      }),
+    });
+    const fallbackCompaction = fallbackModel
+      ? async (prep) => {
+          resetAttemptObservations();
+          try {
+            const result = await compactFn(
+              prep,
+              fallbackModel,
+              undefined,
+              undefined,
+              customInstructions,
+              event.signal,
+              ctx.thinkingLevel,
+              wrappedStreamFn,
+              undefined,
+              { enabled: false, maxRetries: 0 },
+              undefined,
+              undefined,
+            );
+            return {
+              ok: true,
+              compaction: result,
+              modelName: compactionModelName(fallbackModel),
+            };
+          } catch (error) {
+            return {
+              ok: false,
+              error,
+              response: lastResponse,
+              streamError: lastStreamError,
+              transportError: lastTransportError,
+              httpStatus: lastHttpStatus,
+              detail:
+                lastResponse?.errorMessage ||
+                (error instanceof Error ? error.message : String(error)),
+            };
+          }
+        }
+      : undefined;
+    const decorateFallbackCompaction = (result) =>
+      fallbackModel
+        ? {
+            ...result,
+            details: {
+              ...(isPlainRecord(result?.details) ? result.details : {}),
+              compactionModel: compactionModelName(fallbackModel),
+              fallbackModel: compactionModelName(fallbackModel),
+            },
+          }
+        : result;
+
+    if (manual) {
+      // A manual attempt bypasses the pause without consuming it.
+      try {
+        const result = await compress(preparation);
+        if (event.signal?.aborted || lastResponse?.stopReason === "aborted")
+          return { cancel: true };
+        const completed = finish(result);
+        resetCooldown(ctx);
+        return completed;
+      } catch (error) {
+        const failure = {
+          error,
+          response: lastResponse,
+          streamError: lastStreamError,
+          transportError: lastTransportError,
+          httpStatus: lastHttpStatus,
+        };
+        if (fallbackCompaction && isQuotaCompactionFailure(failure)) {
+          const fallback = await fallbackCompaction(preparation);
+          if (fallback?.ok) {
+            resetCooldown(ctx);
+            return finish(decorateFallbackCompaction(fallback.compaction));
+          }
+          if (event.signal?.aborted || fallback?.error?.name === "AbortError") {
+            return { cancel: true };
+          }
+        }
+        armCooldown(ctx);
+        throw error;
+      }
+    }
+
     const conductCompress = async (prep) => {
       resetAttemptObservations();
       try {
-        const result = await compactFn(
-          prep,
-          ctx.model,
-          undefined,
-          undefined,
-          customInstructions,
-          event.signal,
-          ctx.thinkingLevel,
-          wrappedStreamFn,
-          undefined,
-          { enabled: false, maxRetries: 0 },
-          undefined,
-          undefined,
-        );
+        const result = await compress(prep);
         if (event.signal?.aborted || lastResponse?.stopReason === "aborted") {
           return {
             ok: false,
@@ -4775,15 +5848,27 @@ export function registerCompactionGuard(
       customInstructions,
       signal: event.signal,
       conductCompress,
+      fallbackCompaction,
       ...(typeof sleepFn === "function" ? { sleepFn } : {}),
       ...(retryDelayMs !== undefined ? { retryDelayMs } : {}),
     });
 
     if (result.status === "compacted") {
-      return { compaction: result.compaction };
+      return finish(
+        result.fallbackModel
+          ? decorateFallbackCompaction(result.compaction)
+          : result.compaction,
+      );
     }
     if (result.status === "aborted") {
       return { cancel: true };
+    }
+    if (
+      event.reason === "threshold" &&
+      result.status === "failed" &&
+      ++failures >= 2
+    ) {
+      armCooldown(ctx);
     }
     const isPreOrMidRun = phaseAtStart !== "post_run";
     if (isPreOrMidRun) {
@@ -5165,12 +6250,22 @@ export function buildZeroLlmUiCompaction(event, ctx, opts = {}) {
 
 export function registerUiObservationMasking(pi, opts = {}) {
   return registerUiObservationMaskingImpl(pi, opts, {
-    DEFAULT_COMPACTION_SETTINGS,
-    SettingsManager,
+    get DEFAULT_COMPACTION_SETTINGS() {
+      return getPiSdk().DEFAULT_COMPACTION_SETTINGS;
+    },
+    get SettingsManager() {
+      return getPiSdk().SettingsManager;
+    },
     activeUiFeatures,
-    buildSessionProjection,
-    calculateContextTokens,
-    estimateTokens,
+    get buildSessionProjection() {
+      return getPiSdk().buildSessionProjection;
+    },
+    get calculateContextTokens() {
+      return getPiSdk().calculateContextTokens;
+    },
+    get estimateTokens() {
+      return getPiSdk().estimateTokens;
+    },
   });
 }
 
@@ -5243,6 +6338,2301 @@ export function refuseNonSeekableStdinRead(
   };
 }
 
+export const RAW_TOOL_CALL_MAX_SCAN_CHARS = 256 * 1024;
+export const RAW_TOOL_CALL_MAX_BLOCK_CHARS = 32 * 1024;
+export const RAW_TOOL_CALL_MAX_CALLS = 8;
+export const RAW_TOOL_CALL_MAX_JSON_DEPTH = 16;
+
+const RAW_TOOL_CALL_MAX_NAME_CHARS = 128;
+const RAW_TOOL_CALL_ANGLE_LIMIT = 64;
+const RAW_TOOL_CALL_PRIVATE_MAX_DEPTH = 32;
+const RAW_TOOL_CALL_FORBIDDEN_KEYS = new Set([
+  "__proto__",
+  "constructor",
+  "prototype",
+]);
+const RAW_PRIVATE_BLOCK_TAGS = new Set([
+  "think",
+  "thinking",
+  "scratchpad",
+  "thought",
+  "reasoning",
+  "analysis",
+]);
+const RAW_TOOL_BLOCK_TAGS = new Set([
+  "tool_call",
+  "tool_response",
+  "function_call",
+  "invoke",
+]);
+const RAW_PRIVATE_DIRECT_TOKENS = new Set([
+  "analysis",
+  "commentary",
+  "thought",
+  "thinking",
+  "reasoning",
+  "scratchpad",
+  "internal",
+  "function_call",
+]);
+const RAW_HARMONY_WS_OR_CF_RE = /^[\s\u0085\p{Cf}]/u;
+const RAW_UNICODE_WORD_RE = /^[\p{L}\p{N}]/u;
+const RAW_JSON_NUMBER_RE = /^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$/u;
+const RAW_TOOL_CALL_OPEN_TAG = "<tool_call>";
+const RAW_TOOL_CALL_CLOSE_TAG = "</tool_call>";
+const RAW_SPECIAL_TOOL_CALL_OPEN_TAG = "<|tool_call|>";
+const RAW_SPECIAL_TOOL_CALL_CLOSE_TAG = "<|/tool_call|>";
+
+function exceedsUtf8Bytes(str, maxBytes) {
+  if (str.length > maxBytes) return true;
+  if (str.length * 3 <= maxBytes) return false;
+  return Buffer.byteLength(str, "utf8") > maxBytes;
+}
+
+/**
+ * Reports whether raw textual `<tool_call>` recovery is enabled for a model.
+ * Strictly restricted to local managed/oMLX models; cloud and BYOK models
+ * always pass through untouched.
+ */
+export function isLocalModelForRawToolCallRepair(model) {
+  return isLocalModelForContextAwareMcp(model);
+}
+
+function asciiLowerCharCode(code) {
+  return code >= 65 && code <= 90 ? code + 32 : code;
+}
+
+function isNameCharCode(code) {
+  return (
+    (code >= 97 && code <= 122) ||
+    (code >= 65 && code <= 90) ||
+    (code >= 48 && code <= 57) ||
+    code === 95 ||
+    code === 45
+  );
+}
+
+function isAsciiAlnumCode(code) {
+  return (
+    (code >= 48 && code <= 57) ||
+    (code >= 65 && code <= 90) ||
+    (code >= 97 && code <= 122)
+  );
+}
+
+function isAsciiPunctCode(code) {
+  return (
+    (code >= 0x21 && code <= 0x2f) ||
+    (code >= 0x3a && code <= 0x40) ||
+    (code >= 0x5b && code <= 0x60) ||
+    (code >= 0x7b && code <= 0x7e)
+  );
+}
+
+function trimAsciiPipes(str) {
+  let start = 0;
+  let end = str.length;
+  while (start < end && str.charCodeAt(start) === 124) start += 1;
+  while (end > start && str.charCodeAt(end - 1) === 124) end -= 1;
+  return str.slice(start, end);
+}
+
+function isToolPayloadSpaceCode(code) {
+  if (code <= 0x20) {
+    return (
+      code === 0x20 ||
+      code === 0x09 ||
+      code === 0x0a ||
+      code === 0x0d ||
+      code === 0x0b ||
+      code === 0x0c
+    );
+  }
+  return (
+    code === 0x0085 ||
+    code === 0x00a0 ||
+    code === 0xfeff ||
+    code === 0x1680 ||
+    (code >= 0x2000 && code <= 0x200a) ||
+    code === 0x2028 ||
+    code === 0x2029 ||
+    code === 0x202f ||
+    code === 0x205f ||
+    code === 0x3000
+  );
+}
+
+function trimToolPayloadBounds(text, start, end) {
+  let s = start;
+  let e = end;
+  let steps = 0;
+  while (s < e) {
+    steps += 1;
+    if (!isToolPayloadSpaceCode(text.charCodeAt(s))) break;
+    s += 1;
+  }
+  while (e > s) {
+    steps += 1;
+    if (!isToolPayloadSpaceCode(text.charCodeAt(e - 1))) break;
+    e -= 1;
+  }
+  return { start: s, end: e, steps };
+}
+
+function hasWordCharBefore(text, pos, minStart) {
+  if (pos <= minStart) return false;
+  const prev = text.charCodeAt(pos - 1);
+  if (isAsciiAlnumCode(prev)) return true;
+  if (prev < 0x80) return false;
+  let start = pos - 1;
+  if (prev >= 0xdc00 && prev <= 0xdfff && pos - 2 >= minStart) {
+    const high = text.charCodeAt(pos - 2);
+    if (high >= 0xd800 && high <= 0xdbff) start = pos - 2;
+  }
+  return RAW_UNICODE_WORD_RE.test(text.slice(start, pos));
+}
+
+function hasWordCharAfter(text, pos, limit) {
+  if (pos >= limit) return false;
+  const next = text.charCodeAt(pos);
+  if (isAsciiAlnumCode(next)) return true;
+  if (next < 0x80) return false;
+  const cp = text.codePointAt(pos);
+  const width = cp !== undefined && cp > 0xffff ? 2 : 1;
+  return RAW_UNICODE_WORD_RE.test(
+    text.slice(pos, Math.min(limit, pos + width)),
+  );
+}
+
+function matchesAsciiCaseInsensitiveAt(text, pos, lowerTarget) {
+  const len = lowerTarget.length;
+  if (pos < 0 || pos + len > text.length) return false;
+  for (let i = 0; i < len; i += 1) {
+    if (
+      asciiLowerCharCode(text.charCodeAt(pos + i)) !== lowerTarget.charCodeAt(i)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function lineBreakWidth(text, pos, limit) {
+  if (pos >= limit) return 0;
+  const c = text.charCodeAt(pos);
+  if (c === 10) return 1;
+  if (c === 13)
+    return pos + 1 < limit && text.charCodeAt(pos + 1) === 10 ? 2 : 1;
+  return 0;
+}
+
+function readLineIndent(text, pos, limit) {
+  let i = pos;
+  let spaces = 0;
+  let hasTab = false;
+  while (i < limit && (text[i] === " " || text[i] === "\t")) {
+    if (text[i] === "\t") hasTab = true;
+    else spaces += 1;
+    i += 1;
+  }
+  return { nextPos: i, spaces, hasTab, steps: i - pos };
+}
+
+function parsePipeTokenBody(body) {
+  if (body.length < 2) return null;
+  const leadingPipe = body.startsWith("|");
+  const trailingPipe = body.endsWith("|");
+  if (!leadingPipe && !trailingPipe) return null;
+  const core = trimAsciiPipes(body);
+  if (core === "" || core.includes("|")) return null;
+  return { lowerCore: core.toLowerCase(), leadingPipe };
+}
+
+function matchOptionalHarmonyMessageAt(text, pos, limit) {
+  if (pos >= limit || text[pos] !== "<") return 0;
+  const end = Math.min(limit, pos + RAW_TOOL_CALL_ANGLE_LIMIT);
+  for (let k = pos + 1; k < end; k += 1) {
+    if (text[k] === ">") {
+      const parsed = parsePipeTokenBody(text.slice(pos + 1, k));
+      return parsed && parsed.lowerCore === "message" ? k + 1 - pos : 0;
+    }
+    if (!isNameCharCode(text.charCodeAt(k)) && text[k] !== "|") return 0;
+  }
+  return 0;
+}
+
+function readHarmonyChannelAfterHeader(text, pos, limit) {
+  let i = pos;
+  let steps = 0;
+  while (i < limit) {
+    const cp = text.codePointAt(i);
+    const width = cp !== undefined && cp > 0xffff ? 2 : 1;
+    steps += width;
+    if (!RAW_HARMONY_WS_OR_CF_RE.test(text.slice(i, i + width))) break;
+    i += width;
+  }
+  const nameStart = i;
+  while (i < limit && isNameCharCode(text.charCodeAt(i))) {
+    steps += 1;
+    i += 1;
+  }
+  const name = text
+    .slice(nameStart, Math.min(i, nameStart + 128))
+    .toLowerCase();
+  const isPrivate = name !== "" && name !== "final";
+  const msgLen = matchOptionalHarmonyMessageAt(text, i, limit);
+  if (msgLen > 0) {
+    steps += msgLen;
+    i += msgLen;
+  }
+  return { nextPos: i, isPrivate, steps };
+}
+
+function skipUnifiedPrivateScopes(
+  text,
+  pos,
+  limit,
+  initialXmlTag,
+  initialChannelOpen,
+) {
+  let i = pos;
+  let steps = 0;
+  let channelOpen = initialChannelOpen;
+  const xmlStack = initialXmlTag ? [initialXmlTag] : [];
+  let xmlMismatch = false;
+
+  const isActive = () => channelOpen || xmlStack.length > 0 || xmlMismatch;
+
+  while (i < limit && isActive()) {
+    steps += 1;
+    if (text[i] !== "<") {
+      i += 1;
+      continue;
+    }
+    if (i + 2 < limit && text[i + 1] === "/" && text[i + 2] !== "|") {
+      let k = i + 2;
+      while (
+        k < limit &&
+        k - i < RAW_TOOL_CALL_ANGLE_LIMIT &&
+        isNameCharCode(text.charCodeAt(k))
+      ) {
+        steps += 1;
+        k += 1;
+      }
+      let wsEnd = k;
+      while (
+        wsEnd < limit &&
+        wsEnd - i < RAW_TOOL_CALL_ANGLE_LIMIT &&
+        (text[wsEnd] === " " ||
+          text[wsEnd] === "\t" ||
+          text[wsEnd] === "\r" ||
+          text[wsEnd] === "\n")
+      ) {
+        steps += 1;
+        wsEnd += 1;
+      }
+      if (k > i + 2 && wsEnd < limit && text[wsEnd] === ">") {
+        const closeName = text.slice(i + 2, k).toLowerCase();
+        if (
+          RAW_PRIVATE_BLOCK_TAGS.has(closeName) ||
+          RAW_TOOL_BLOCK_TAGS.has(closeName)
+        ) {
+          i = wsEnd + 1;
+          if (!xmlMismatch && xmlStack.length > 0) {
+            if (xmlStack[xmlStack.length - 1] === closeName) {
+              xmlStack.pop();
+            } else {
+              xmlMismatch = true;
+            }
+          }
+          continue;
+        }
+      }
+    }
+    let k = i + 1;
+    while (
+      k < limit &&
+      k - i < RAW_TOOL_CALL_ANGLE_LIMIT - 1 &&
+      (isNameCharCode(text.charCodeAt(k)) || text[k] === "|")
+    ) {
+      steps += 1;
+      k += 1;
+    }
+    if (k > i + 1 && k < limit && text[i + 1] !== "|") {
+      const rawBody = text.slice(i + 1, k);
+      const nc = text[k];
+      if (!rawBody.includes("|")) {
+        const nestedName = rawBody.toLowerCase();
+        if (
+          (RAW_PRIVATE_BLOCK_TAGS.has(nestedName) ||
+            RAW_TOOL_BLOCK_TAGS.has(nestedName)) &&
+          (nc === ">" ||
+            nc === " " ||
+            nc === "\t" ||
+            nc === "\n" ||
+            nc === "\r" ||
+            nc === "/")
+        ) {
+          const nestedHdr = scanTagHeaderClose(text, k, limit);
+          steps += nestedHdr.steps;
+          if (!nestedHdr.closed) return { nextPos: limit, steps };
+          if (!nestedHdr.selfClose) {
+            if (
+              xmlStack.length >= RAW_TOOL_CALL_PRIVATE_MAX_DEPTH ||
+              xmlMismatch
+            ) {
+              xmlMismatch = true;
+            } else {
+              xmlStack.push(nestedName);
+            }
+          }
+          i = nestedHdr.endPos;
+          continue;
+        }
+      }
+    }
+    if (k < limit && text[k] === ">") {
+      const parsed = parsePipeTokenBody(text.slice(i + 1, k));
+      if (parsed) {
+        const { lowerCore } = parsed;
+        if (
+          lowerCore === "end" ||
+          lowerCore === "return" ||
+          lowerCore === "final"
+        ) {
+          channelOpen = false;
+          i = k + 1;
+          continue;
+        }
+        if (lowerCore === "channel") {
+          const chan = readHarmonyChannelAfterHeader(text, k + 1, limit);
+          steps += chan.steps;
+          channelOpen = chan.isPrivate;
+          i = chan.nextPos;
+          continue;
+        }
+        if (
+          lowerCore !== "tool_call" &&
+          RAW_PRIVATE_DIRECT_TOKENS.has(lowerCore)
+        ) {
+          channelOpen = true;
+          i = k + 1;
+          continue;
+        }
+      }
+      i = k + 1;
+      continue;
+    }
+    i += 1;
+  }
+  return { nextPos: i, steps };
+}
+
+function scanTagHeaderClose(text, afterName, limit) {
+  if (afterName >= limit) {
+    return { endPos: limit, selfClose: false, closed: false, steps: 0 };
+  }
+  if (text[afterName] === ">") {
+    return { endPos: afterName + 1, selfClose: false, closed: true, steps: 1 };
+  }
+  let quote = "";
+  let last = text[afterName];
+  let steps = 0;
+  for (let cursor = afterName + 1; cursor < limit; cursor += 1) {
+    steps += 1;
+    const ch = text[cursor];
+    if (quote !== "") {
+      if (ch === quote) {
+        quote = "";
+        last = ch;
+      }
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      last = ch;
+      continue;
+    }
+    if (ch === ">") {
+      return {
+        endPos: cursor + 1,
+        selfClose: last === "/",
+        closed: true,
+        steps,
+      };
+    }
+    last = ch;
+  }
+  return { endPos: limit, selfClose: false, closed: false, steps };
+}
+
+function skipLeadingPrivateSpanAt(text, pos, limit) {
+  if (pos >= limit || text[pos] !== "<") return null;
+  let steps = 0;
+  let j = pos + 1;
+  while (
+    j < limit &&
+    j - pos < RAW_TOOL_CALL_ANGLE_LIMIT - 1 &&
+    (isNameCharCode(text.charCodeAt(j)) || text[j] === "|")
+  ) {
+    steps += 1;
+    j += 1;
+  }
+  if (j >= limit) return null;
+  const body = text.slice(pos + 1, j);
+  const lowerBody = body.toLowerCase();
+  const c = text[j];
+
+  if (
+    body !== "" &&
+    !body.includes("|") &&
+    RAW_PRIVATE_BLOCK_TAGS.has(lowerBody) &&
+    (c === ">" ||
+      c === " " ||
+      c === "\t" ||
+      c === "\n" ||
+      c === "\r" ||
+      c === "/")
+  ) {
+    const hdr = scanTagHeaderClose(text, j, limit);
+    steps += hdr.steps;
+    if (!hdr.closed || hdr.selfClose) {
+      return { endPos: hdr.endPos, steps };
+    }
+    const sup = skipUnifiedPrivateScopes(
+      text,
+      hdr.endPos,
+      limit,
+      lowerBody,
+      false,
+    );
+    return { endPos: sup.nextPos, steps: steps + sup.steps };
+  }
+
+  if (c === ">") {
+    const parsed = parsePipeTokenBody(body);
+    if (parsed) {
+      const { lowerCore } = parsed;
+      const cursor = j + 1;
+      if (
+        lowerCore === "end" ||
+        lowerCore === "return" ||
+        lowerCore === "final" ||
+        lowerCore === "message"
+      ) {
+        return { endPos: cursor, steps };
+      }
+      if (lowerCore === "channel") {
+        const chan = readHarmonyChannelAfterHeader(text, cursor, limit);
+        steps += chan.steps;
+        if (!chan.isPrivate) return { endPos: chan.nextPos, steps };
+        const sup = skipUnifiedPrivateScopes(
+          text,
+          chan.nextPos,
+          limit,
+          "",
+          true,
+        );
+        return { endPos: sup.nextPos, steps: steps + sup.steps };
+      }
+      if (
+        lowerCore !== "tool_call" &&
+        RAW_PRIVATE_DIRECT_TOKENS.has(lowerCore)
+      ) {
+        const sup = skipUnifiedPrivateScopes(text, cursor, limit, "", true);
+        return { endPos: sup.nextPos, steps: steps + sup.steps };
+      }
+    }
+  }
+  return null;
+}
+
+function matchToolCallTagOpenAt(text, pos, limit) {
+  if (pos >= limit || text[pos] !== "<") return null;
+  if (
+    pos + RAW_TOOL_CALL_OPEN_TAG.length <= limit &&
+    matchesAsciiCaseInsensitiveAt(text, pos, RAW_TOOL_CALL_OPEN_TAG)
+  ) {
+    return {
+      openLower: RAW_TOOL_CALL_OPEN_TAG,
+      closeLower: RAW_TOOL_CALL_CLOSE_TAG,
+      kind: "xml_tool_call",
+    };
+  }
+  if (
+    pos + RAW_SPECIAL_TOOL_CALL_OPEN_TAG.length <= limit &&
+    matchesAsciiCaseInsensitiveAt(text, pos, RAW_SPECIAL_TOOL_CALL_OPEN_TAG)
+  ) {
+    return {
+      openLower: RAW_SPECIAL_TOOL_CALL_OPEN_TAG,
+      closeLower: RAW_SPECIAL_TOOL_CALL_CLOSE_TAG,
+      kind: "special_tool_call",
+    };
+  }
+  return null;
+}
+
+function matchToolCallFenceOpenAt(text, pos, limit) {
+  if (pos >= limit || (text[pos] !== "`" && text[pos] !== "~")) {
+    return { header: null, steps: 0 };
+  }
+  const ch = text[pos];
+  let steps = 0;
+  let fenceLen = 0;
+  while (pos + fenceLen < limit && text[pos + fenceLen] === ch) {
+    steps += 1;
+    fenceLen += 1;
+  }
+  if (fenceLen < 3) return { header: null, steps };
+  let k = pos + fenceLen;
+  while (k < limit && (text[k] === " " || text[k] === "\t")) {
+    steps += 1;
+    k += 1;
+  }
+  const word = "tool_call";
+  if (k + word.length > limit) return { header: null, steps };
+  for (let idx = 0; idx < word.length; idx += 1) {
+    steps += 1;
+    if (asciiLowerCharCode(text.charCodeAt(k + idx)) !== word.charCodeAt(idx)) {
+      return { header: null, steps };
+    }
+  }
+  k += word.length;
+  while (k < limit && (text[k] === " " || text[k] === "\t")) {
+    steps += 1;
+    k += 1;
+  }
+  if (k === limit) {
+    return {
+      header: {
+        fenceChar: ch,
+        fenceLen,
+        contentStart: limit,
+        hasNewline: false,
+      },
+      steps,
+    };
+  }
+  const w = lineBreakWidth(text, k, limit);
+  if (w > 0) {
+    return {
+      header: {
+        fenceChar: ch,
+        fenceLen,
+        contentStart: k + w,
+        hasNewline: true,
+      },
+      steps: steps + w,
+    };
+  }
+  return { header: null, steps };
+}
+
+function isDisallowedPreambleLineStart(text, pos, limit) {
+  if (pos >= limit) return { disallowed: true, steps: 0 };
+  const b = text[pos];
+  if (
+    b === ">" ||
+    b === "#" ||
+    b === "`" ||
+    b === "~" ||
+    b === "<" ||
+    b === "{" ||
+    b === "}" ||
+    b === "[" ||
+    b === "]" ||
+    b === "|" ||
+    b === "=" ||
+    b === "*" ||
+    b === "_"
+  ) {
+    return { disallowed: true, steps: 1 };
+  }
+  if (b === "-" || b === "+") {
+    if (pos + 1 >= limit) return { disallowed: true, steps: 1 };
+    const next = text[pos + 1];
+    return {
+      disallowed:
+        next === " " ||
+        next === "\t" ||
+        next === "\r" ||
+        next === "\n" ||
+        next === b,
+      steps: 2,
+    };
+  }
+  const code = text.charCodeAt(pos);
+  if (code >= 48 && code <= 57) {
+    let steps = 0;
+    let d = pos;
+    while (d < limit && d - pos < 9) {
+      const dc = text.charCodeAt(d);
+      if (dc < 48 || dc > 57) break;
+      steps += 1;
+      d += 1;
+    }
+    if (d > pos && d < limit && (text[d] === "." || text[d] === ")")) {
+      steps += 1;
+      const next = d + 1 < limit ? text[d + 1] : "";
+      if (
+        d + 1 >= limit ||
+        next === " " ||
+        next === "\t" ||
+        next === "\r" ||
+        next === "\n"
+      ) {
+        return { disallowed: true, steps };
+      }
+    }
+    return { disallowed: false, steps };
+  }
+  return { disallowed: false, steps: 1 };
+}
+
+function isDisallowedPreambleInlineChar(ch) {
+  return (
+    ch === "`" ||
+    ch === "~" ||
+    ch === ">" ||
+    ch === "{" ||
+    ch === "}" ||
+    ch === "[" ||
+    ch === "]" ||
+    ch === "|" ||
+    ch === "*"
+  );
+}
+
+function isPayloadIdentStartCode(code) {
+  return (
+    (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || code === 95
+  );
+}
+
+function isPayloadIdentPartCode(code) {
+  return (
+    isPayloadIdentStartCode(code) ||
+    (code >= 48 && code <= 57) ||
+    code === 45 ||
+    code === 46 ||
+    code === 47
+  );
+}
+
+function unwrapOptionalInnerFenceBounds(text, start, end) {
+  const outer = trimToolPayloadBounds(text, start, end);
+  let steps = outer.steps;
+  const s = outer.start;
+  const e = outer.end;
+  if (e - s < 3 || (text[s] !== "`" && text[s] !== "~")) {
+    return { start: s, end: e, hasInnerFence: false, steps };
+  }
+  const ch = text[s];
+  let fenceLen = 0;
+  while (s + fenceLen < e && text[s + fenceLen] === ch) {
+    steps += 1;
+    fenceLen += 1;
+  }
+  if (fenceLen < 3) return { start: s, end: e, hasInnerFence: false, steps };
+  let lineEnd = -1;
+  let contentStart = -1;
+  for (let i = s + fenceLen; i < e; i += 1) {
+    steps += 1;
+    const w = lineBreakWidth(text, i, e);
+    if (w > 0) {
+      lineEnd = i;
+      contentStart = i + w;
+      break;
+    }
+  }
+  if (lineEnd === -1) {
+    const hdrBounds = trimToolPayloadBounds(text, s + fenceLen, e);
+    steps += hdrBounds.steps;
+    const header = text.slice(hdrBounds.start, hdrBounds.end).toLowerCase();
+    if (header === "" || "json".startsWith(header)) {
+      return { start: e, end: e, hasInnerFence: true, steps };
+    }
+    return { start: s, end: e, hasInnerFence: false, steps };
+  }
+  const hdrBounds = trimToolPayloadBounds(text, s + fenceLen, lineEnd);
+  steps += hdrBounds.steps;
+  const header = text.slice(hdrBounds.start, hdrBounds.end).toLowerCase();
+  if (header !== "" && header !== "json") {
+    return { start: s, end: e, hasInnerFence: false, steps };
+  }
+  let innerEnd = e;
+  if (innerEnd - contentStart >= fenceLen) {
+    let matchesCloser = true;
+    for (let k = 0; k < fenceLen; k += 1) {
+      steps += 1;
+      if (text[innerEnd - fenceLen + k] !== ch) {
+        matchesCloser = false;
+        break;
+      }
+    }
+    if (matchesCloser) {
+      let beforeEnd = innerEnd - fenceLen;
+      while (
+        beforeEnd > contentStart &&
+        (text[beforeEnd - 1] === " " ||
+          text[beforeEnd - 1] === "\t" ||
+          text[beforeEnd - 1] === ch)
+      ) {
+        steps += 1;
+        beforeEnd -= 1;
+      }
+      if (
+        beforeEnd === contentStart ||
+        text[beforeEnd - 1] === "\n" ||
+        text[beforeEnd - 1] === "\r"
+      ) {
+        innerEnd = beforeEnd;
+      }
+    }
+  }
+  const inner = trimToolPayloadBounds(text, contentStart, innerEnd);
+  return {
+    start: inner.start,
+    end: inner.end,
+    hasInnerFence: true,
+    steps: steps + inner.steps,
+  };
+}
+
+function spacedParenArgsLookStructuredBounds(text, start, end) {
+  let steps = 0;
+  let i = start;
+  while (
+    i < end &&
+    (text[i] === " " ||
+      text[i] === "\t" ||
+      text[i] === "\r" ||
+      text[i] === "\n")
+  ) {
+    steps += 1;
+    i += 1;
+  }
+  if (i >= end) return { matched: true, steps };
+  const fc = text[i];
+  if (fc === "{" || fc === "[") {
+    return { matched: true, steps: steps + 1 };
+  }
+  if (fc === '"' || fc === "'") {
+    let escaped = false;
+    for (let q = i + 1; q < end; q += 1) {
+      steps += 1;
+      if (escaped) escaped = false;
+      else if (text[q] === "\\") escaped = true;
+      else if (text[q] === fc) {
+        let r = q + 1;
+        while (
+          r < end &&
+          (text[r] === " " ||
+            text[r] === "\t" ||
+            text[r] === "\r" ||
+            text[r] === "\n")
+        ) {
+          steps += 1;
+          r += 1;
+        }
+        return { matched: r >= end || text[r] === ",", steps };
+      }
+    }
+    return { matched: true, steps };
+  }
+  if (!isPayloadIdentStartCode(text.charCodeAt(i))) {
+    return { matched: false, steps: steps + 1 };
+  }
+  let k = i + 1;
+  while (k < end && isPayloadIdentPartCode(text.charCodeAt(k))) {
+    steps += 1;
+    k += 1;
+  }
+  while (k < end && (text[k] === " " || text[k] === "\t")) {
+    steps += 1;
+    k += 1;
+  }
+  if (k >= end) return { matched: false, steps };
+  if (text[k] === "=") return { matched: true, steps: steps + 1 };
+  if (text[k] === ":") {
+    let v = k + 1;
+    while (v < end && (text[v] === " " || text[v] === "\t")) {
+      steps += 1;
+      v += 1;
+    }
+    if (v < end) {
+      const vc = text[v];
+      if (vc === '"' || vc === "'" || vc === "{" || vc === "[" || vc === "`") {
+        return { matched: true, steps: steps + 1 };
+      }
+    }
+  }
+  return { matched: false, steps };
+}
+
+function looksKvValueTailBounds(text, afterDelim, end) {
+  let steps = 1;
+  let v = afterDelim;
+  while (v < end && (text[v] === " " || text[v] === "\t")) {
+    steps += 1;
+    v += 1;
+  }
+  if (v >= end) return { matched: true, steps };
+  const vc = text[v];
+  if (vc === "(") return { matched: false, steps: steps + 1 };
+  if (vc === '"' || vc === "'" || vc === "{" || vc === "[" || vc === "`") {
+    return { matched: true, steps: steps + 1 };
+  }
+  let q = v;
+  while (q < end) {
+    steps += 1;
+    const qc = text[q];
+    if (
+      qc === " " ||
+      qc === "\t" ||
+      qc === "\r" ||
+      qc === "\n" ||
+      qc === "," ||
+      qc === ";"
+    ) {
+      break;
+    }
+    q += 1;
+  }
+  if (q > v) {
+    let r = q;
+    while (r < end && (text[r] === " " || text[r] === "\t")) {
+      steps += 1;
+      r += 1;
+    }
+    if (
+      r >= end ||
+      text[r] === "," ||
+      text[r] === ";" ||
+      text[r] === "\r" ||
+      text[r] === "\n"
+    ) {
+      return { matched: true, steps };
+    }
+  }
+  return { matched: false, steps };
+}
+
+function looksStructuredCallOrKvBounds(text, s, e) {
+  let steps = 1;
+  if (s >= e || !isPayloadIdentStartCode(text.charCodeAt(s))) {
+    return { matched: false, steps };
+  }
+  let k = s + 1;
+  while (k < e && isPayloadIdentPartCode(text.charCodeAt(k))) {
+    steps += 1;
+    k += 1;
+  }
+  let p = k;
+  while (p < e && (text[p] === " " || text[p] === "\t")) {
+    steps += 1;
+    p += 1;
+  }
+  if (p >= e) return { matched: false, steps };
+  if (text[p] === "(") {
+    const hasSpaceBeforeParen = p > k;
+    let depth = 1;
+    let quote = "";
+    let escaped = false;
+    let closeParen = -1;
+    for (let idx = p + 1; idx < e; idx += 1) {
+      steps += 1;
+      const ch = text[idx];
+      if (quote !== "") {
+        if (escaped) escaped = false;
+        else if (ch === "\\") escaped = true;
+        else if (ch === quote) quote = "";
+        continue;
+      }
+      if (ch === '"' || ch === "'") quote = ch;
+      else if (ch === "(") depth += 1;
+      else if (ch === ")") {
+        depth -= 1;
+        if (depth === 0) {
+          closeParen = idx;
+          break;
+        }
+      }
+    }
+    if (closeParen === -1) {
+      if (!hasSpaceBeforeParen) return { matched: true, steps };
+      const argCheck = spacedParenArgsLookStructuredBounds(text, p + 1, e);
+      return { matched: argCheck.matched, steps: steps + argCheck.steps };
+    }
+    let r = closeParen + 1;
+    while (r < e && (text[r] === " " || text[r] === "\t")) {
+      steps += 1;
+      r += 1;
+    }
+    if (r < e && text[r] === ";") {
+      steps += 1;
+      r += 1;
+      while (r < e && (text[r] === " " || text[r] === "\t")) {
+        steps += 1;
+        r += 1;
+      }
+    }
+    if (r < e) return { matched: false, steps };
+    if (hasSpaceBeforeParen) {
+      const argCheck = spacedParenArgsLookStructuredBounds(
+        text,
+        p + 1,
+        closeParen,
+      );
+      return { matched: argCheck.matched, steps: steps + argCheck.steps };
+    }
+    return { matched: true, steps };
+  }
+  if (text[p] === "=" || text[p] === ":") {
+    const kv = looksKvValueTailBounds(text, p + 1, e);
+    return { matched: kv.matched, steps: steps + kv.steps };
+  }
+  return { matched: false, steps };
+}
+
+function payloadLooksToolAttemptBounds(text, start, end) {
+  const inner = unwrapOptionalInnerFenceBounds(text, start, end);
+  let steps = inner.steps;
+  const s = inner.start;
+  const e = inner.end;
+  if (s >= e || inner.hasInnerFence) {
+    return { looksLikeAttempt: true, steps };
+  }
+  const first = text[s];
+  if (first === "{" || first === "[" || first === '"' || first === "<") {
+    return { looksLikeAttempt: true, steps: steps + 1 };
+  }
+  const callOrKv = looksStructuredCallOrKvBounds(text, s, e);
+  steps += callOrKv.steps;
+  if (callOrKv.matched) {
+    return { looksLikeAttempt: true, steps };
+  }
+  let hasSpace = false;
+  let braceDepth = 0;
+  let bracketDepth = 0;
+  for (let i = s; i < e; i += 1) {
+    steps += 1;
+    const ch = text[i];
+    if (ch === " " || ch === "\t" || ch === "\r" || ch === "\n") {
+      hasSpace = true;
+      continue;
+    }
+    if (ch === '"') {
+      let m = i + 1;
+      while (m < e && (text[m] === " " || text[m] === "\t")) {
+        steps += 1;
+        m += 1;
+      }
+      if (m < e && text[m] === ":") {
+        return { looksLikeAttempt: true, steps };
+      }
+      continue;
+    }
+    if (ch === "{" || ch === "[") {
+      if (ch === "{") braceDepth += 1;
+      else bracketDepth += 1;
+      let m = i + 1;
+      while (
+        m < e &&
+        (text[m] === " " ||
+          text[m] === "\t" ||
+          text[m] === "\r" ||
+          text[m] === "\n")
+      ) {
+        steps += 1;
+        m += 1;
+      }
+      if (m < e && (text[m] === '"' || text[m] === "{" || text[m] === "[")) {
+        return { looksLikeAttempt: true, steps };
+      }
+    } else if (ch === "}") {
+      if (braceDepth === 0) return { looksLikeAttempt: true, steps };
+      braceDepth -= 1;
+    } else if (ch === "]") {
+      if (bracketDepth === 0) return { looksLikeAttempt: true, steps };
+      bracketDepth -= 1;
+    } else if ((ch === ":" || ch === "=") && braceDepth > 0) {
+      return { looksLikeAttempt: true, steps };
+    }
+  }
+  if (braceDepth > 0 || bracketDepth > 0) {
+    return { looksLikeAttempt: true, steps };
+  }
+  if (!hasSpace && e - s <= 64) {
+    const token = text.slice(s, e);
+    steps += token.length;
+    if (
+      token === "null" ||
+      token === "true" ||
+      token === "false" ||
+      RAW_JSON_NUMBER_RE.test(token)
+    ) {
+      return { looksLikeAttempt: true, steps };
+    }
+  }
+  return { looksLikeAttempt: false, steps };
+}
+
+function isAllTurnSpaceSlice(text, start, end) {
+  let i = start;
+  while (i < end) {
+    const ch = text[i];
+    if (ch === " " || ch === "\t" || ch === "\r" || ch === "\n") {
+      i += 1;
+      continue;
+    }
+    const cp = text.codePointAt(i);
+    const w = cp !== undefined && cp > 0xffff ? 2 : 1;
+    if (!RAW_HARMONY_WS_OR_CF_RE.test(text.slice(i, i + w))) return false;
+    i += w;
+  }
+  return true;
+}
+
+class ToolJsonTracker {
+  constructor() {
+    this.reset();
+  }
+
+  reset() {
+    this.inString = false;
+    this.escaped = false;
+    this.inKeyString = false;
+    this.lastStringChar = "";
+    this.unquotedVal = false;
+    this.unquotedIsKey = false;
+    this.unquotedArrElem = false;
+    this.sawToken = false;
+    this.prevIdent = false;
+    this.rootBareKeyQuote = false;
+    this.depth = 0;
+    this.objMask = 0;
+    this.phase = 0; // 0:root, 1:expectKey, 2:expectColon, 3:expectVal, 4:inScalar, 5:afterVal, 6:topDone
+    this.scalarWord = "";
+    this.scalarIdx = 0;
+    this.numSawDigit = false;
+  }
+
+  topIsObj() {
+    return (
+      this.depth > 0 &&
+      this.depth <= 31 &&
+      (this.objMask & (1 << (this.depth - 1))) !== 0
+    );
+  }
+
+  setDoneOrAfter() {
+    this.phase = this.depth > 0 ? 5 : 6;
+  }
+
+  pushContainer(isObj) {
+    if (this.depth >= 0 && this.depth < 31) {
+      if (isObj) this.objMask |= 1 << this.depth;
+      else this.objMask &= ~(1 << this.depth);
+    }
+    this.depth += 1;
+    this.sawToken = true;
+    this.prevIdent = false;
+    this.phase = isObj ? 1 : 3;
+  }
+
+  popContainer() {
+    if (this.depth > 0) this.depth -= 1;
+    this.prevIdent = false;
+    this.setDoneOrAfter();
+  }
+
+  enterUnquoted(isKey, isArr) {
+    this.unquotedVal = true;
+    this.unquotedIsKey = isKey;
+    this.unquotedArrElem = isArr;
+    this.prevIdent = false;
+    this.scalarWord = "";
+    this.scalarIdx = 0;
+    this.numSawDigit = false;
+  }
+
+  scalarComplete() {
+    return this.scalarWord !== ""
+      ? this.scalarIdx === this.scalarWord.length
+      : this.numSawDigit;
+  }
+
+  needsAmbiguousClose() {
+    if (!this.sawToken) return false;
+    if (this.depth > 0 || this.unquotedVal) return true;
+    if (this.phase === 3 || this.phase === 2) return true;
+    if (this.phase === 4) return !this.scalarComplete();
+    return false;
+  }
+
+  onEnteredAmbiguousClose() {
+    if (
+      this.phase === 3 ||
+      this.phase === 2 ||
+      (this.phase === 4 && !this.scalarComplete())
+    ) {
+      this.enterUnquoted(false, false);
+    }
+  }
+
+  clearAfterAmbiguousCloseMatch() {
+    this.inString = false;
+    this.escaped = false;
+    this.inKeyString = false;
+    this.lastStringChar = "";
+    this.unquotedVal = false;
+    this.unquotedIsKey = false;
+    this.unquotedArrElem = false;
+    this.prevIdent = false;
+    if (
+      this.phase === 3 ||
+      this.phase === 2 ||
+      (this.phase === 4 && !this.scalarComplete())
+    ) {
+      this.setDoneOrAfter();
+    }
+    this.scalarWord = "";
+    this.scalarIdx = 0;
+    this.numSawDigit = false;
+  }
+
+  openStr(isKey) {
+    this.inString = true;
+    this.escaped = false;
+    this.inKeyString = isKey;
+    this.lastStringChar = "";
+    this.sawToken = true;
+    this.prevIdent = false;
+  }
+
+  advance(ch, code) {
+    if (this.inString) {
+      if (this.escaped) this.escaped = false;
+      else if (ch === "\\") this.escaped = true;
+      else if (ch === '"') {
+        this.inString = false;
+        this.prevIdent = false;
+        if (this.inKeyString) {
+          if (this.lastStringChar === "{") this.pushContainer(true);
+          else if (this.lastStringChar === "[") this.pushContainer(false);
+          else if (this.lastStringChar === ":") this.phase = 3;
+          else this.phase = 2;
+        } else {
+          this.setDoneOrAfter();
+        }
+        this.inKeyString = false;
+        this.lastStringChar = "";
+      } else {
+        this.lastStringChar = ch;
+      }
+      return;
+    }
+    if (this.unquotedVal) {
+      if (ch === '"') {
+        const isKey = this.unquotedIsKey;
+        this.unquotedVal = false;
+        this.unquotedIsKey = false;
+        this.unquotedArrElem = false;
+        this.prevIdent = false;
+        if (isKey) this.phase = 2;
+        else this.setDoneOrAfter();
+      } else if (ch === "}") {
+        if (this.unquotedIsKey && this.topIsObj()) {
+          this.unquotedVal = false;
+          this.unquotedIsKey = false;
+          this.popContainer();
+        } else {
+          this.unquotedArrElem = false;
+        }
+      } else if (ch === "]") {
+        if (this.unquotedArrElem && this.depth > 0 && !this.topIsObj()) {
+          this.unquotedVal = false;
+          this.unquotedArrElem = false;
+          this.popContainer();
+        }
+      } else if (ch === ":") {
+        if (this.unquotedIsKey && this.topIsObj()) {
+          this.unquotedVal = false;
+          this.unquotedIsKey = false;
+          this.phase = 3;
+        } else {
+          this.unquotedArrElem = false;
+        }
+      } else if (ch === "{" || ch === "[" || ch === "<" || ch === ">") {
+        this.unquotedArrElem = false;
+      }
+      return;
+    }
+    if (this.phase === 4) {
+      if (this.scalarWord !== "") {
+        if (
+          this.scalarIdx < this.scalarWord.length &&
+          ch === this.scalarWord[this.scalarIdx]
+        ) {
+          this.scalarIdx += 1;
+          return;
+        }
+      } else if (
+        (code >= 48 && code <= 57) ||
+        ch === "." ||
+        ch === "e" ||
+        ch === "E" ||
+        ch === "+" ||
+        ch === "-"
+      ) {
+        if (code >= 48 && code <= 57) this.numSawDigit = true;
+        return;
+      }
+      const ok = this.scalarComplete();
+      this.scalarWord = "";
+      this.scalarIdx = 0;
+      this.numSawDigit = false;
+      if (ch === '"') {
+        this.setDoneOrAfter();
+        return;
+      }
+      if (!ok) {
+        this.enterUnquoted(
+          false,
+          this.depth > 0 &&
+            !this.topIsObj() &&
+            ch !== "{" &&
+            ch !== "}" &&
+            ch !== ":" &&
+            ch !== "<",
+        );
+        return;
+      }
+      this.setDoneOrAfter();
+    }
+    if (code === 32 || code === 9 || code === 10 || code === 13) {
+      this.prevIdent = false;
+      return;
+    }
+    switch (this.phase) {
+      case 0:
+        if (ch === "{") {
+          this.rootBareKeyQuote = false;
+          this.pushContainer(true);
+        } else if (ch === "[") {
+          this.rootBareKeyQuote = false;
+          this.pushContainer(false);
+        } else if (ch === '"') {
+          if (!this.prevIdent) {
+            this.rootBareKeyQuote = false;
+            this.openStr(false);
+          } else {
+            this.rootBareKeyQuote = true;
+            this.prevIdent = false;
+          }
+        } else if (ch === ":") {
+          if (this.rootBareKeyQuote) {
+            this.rootBareKeyQuote = false;
+            this.pushContainer(true);
+            this.phase = 3;
+          }
+          this.prevIdent = false;
+        } else if (ch === "}" || ch === "]") {
+          this.rootBareKeyQuote = false;
+          if (this.sawToken) this.enterUnquoted(false, false);
+          this.prevIdent = false;
+        } else {
+          this.rootBareKeyQuote = false;
+          this.prevIdent = isNameCharCode(code);
+        }
+        break;
+      case 1:
+        if (ch === '"') this.openStr(true);
+        else if (ch === "}") {
+          if (this.topIsObj()) this.popContainer();
+          else this.enterUnquoted(false, false);
+        } else this.enterUnquoted(true, false);
+        break;
+      case 2:
+        if (ch === ":") {
+          this.phase = 3;
+          this.prevIdent = false;
+        } else this.enterUnquoted(false, false);
+        break;
+      case 3: {
+        const inArr = this.depth > 0 && !this.topIsObj();
+        if (ch === '"') this.openStr(false);
+        else if (ch === "{") this.pushContainer(true);
+        else if (ch === "[") this.pushContainer(false);
+        else if (ch === "]") {
+          if (inArr) this.popContainer();
+          else this.enterUnquoted(false, false);
+        } else if (ch === "t") {
+          this.phase = 4;
+          this.scalarWord = "true";
+          this.scalarIdx = 1;
+          this.numSawDigit = false;
+        } else if (ch === "f") {
+          this.phase = 4;
+          this.scalarWord = "false";
+          this.scalarIdx = 1;
+          this.numSawDigit = false;
+        } else if (ch === "n") {
+          this.phase = 4;
+          this.scalarWord = "null";
+          this.scalarIdx = 1;
+          this.numSawDigit = false;
+        } else if (ch === "-") {
+          this.phase = 4;
+          this.scalarWord = "";
+          this.scalarIdx = 0;
+          this.numSawDigit = false;
+        } else if (code >= 48 && code <= 57) {
+          this.phase = 4;
+          this.scalarWord = "";
+          this.scalarIdx = 0;
+          this.numSawDigit = true;
+        } else {
+          this.enterUnquoted(
+            false,
+            inArr && ch !== "}" && ch !== ":" && ch !== "<",
+          );
+        }
+        break;
+      }
+      case 5:
+        if (ch === ",") this.phase = this.topIsObj() ? 1 : 3;
+        else if (ch === "}") {
+          if (this.topIsObj()) this.popContainer();
+          else this.enterUnquoted(false, false);
+        } else if (ch === "]") {
+          if (!this.topIsObj()) this.popContainer();
+          else this.enterUnquoted(false, false);
+        } else if (ch === ":") {
+          if (this.topIsObj()) this.phase = 3;
+          else this.enterUnquoted(false, false);
+        } else this.enterUnquoted(false, false);
+        break;
+      case 6:
+        if (ch === "{") this.pushContainer(true);
+        else if (ch === "[") this.pushContainer(false);
+        else if (ch === ":") this.phase = 3;
+        else if (ch === ",") this.phase = 1;
+        else if (ch === "}" || ch === "]") this.enterUnquoted(false, false);
+        else if (ch === '"') {
+          if (!this.prevIdent) this.openStr(false);
+          else this.prevIdent = false;
+        } else this.prevIdent = isNameCharCode(code);
+        break;
+    }
+  }
+}
+
+const SHARED_TOOL_JSON_TRACKER = new ToolJsonTracker();
+
+function findTagBlockClose(
+  text,
+  contentStart,
+  limit,
+  openLower,
+  closeLower,
+  maxBlockBytes,
+) {
+  const charCap = Math.min(
+    limit,
+    contentStart + maxBlockBytes + closeLower.length,
+  );
+  const jm = SHARED_TOOL_JSON_TRACKER;
+  jm.reset();
+  let ambiguousClose = -1;
+  let fallbackClose = -1;
+  let steps = 0;
+  let utf8Bytes = 0;
+
+  for (let i = contentStart; i < charCap; i += 1) {
+    steps += 1;
+    const ch = text[i];
+    if (ch === "<") {
+      if (!jm.inString) {
+        if (
+          i + closeLower.length <= limit &&
+          matchesAsciiCaseInsensitiveAt(text, i, closeLower)
+        ) {
+          if (ambiguousClose === -1 && !jm.needsAmbiguousClose()) {
+            return { closePos: i, nested: false, exceeded: false, steps };
+          }
+          if (ambiguousClose === -1) {
+            jm.onEnteredAmbiguousClose();
+          } else {
+            jm.clearAfterAmbiguousCloseMatch();
+            if (jm.depth === 0) {
+              return { closePos: i, nested: false, exceeded: false, steps };
+            }
+          }
+          ambiguousClose = i;
+          utf8Bytes += closeLower.length;
+          steps += closeLower.length - 1;
+          i += closeLower.length - 1;
+          continue;
+        }
+        if (
+          i + openLower.length <= limit &&
+          matchesAsciiCaseInsensitiveAt(text, i, openLower)
+        ) {
+          if (
+            ambiguousClose !== -1 &&
+            isAllTurnSpaceSlice(text, ambiguousClose + closeLower.length, i)
+          ) {
+            return {
+              closePos: ambiguousClose,
+              nested: false,
+              exceeded: false,
+              steps,
+            };
+          }
+          return { closePos: -1, nested: true, exceeded: false, steps };
+        }
+        const innerPriv = skipLeadingPrivateSpanAt(text, i, charCap);
+        if (innerPriv) {
+          steps += innerPriv.steps;
+          const spanBytes = Buffer.byteLength(
+            text.slice(i, innerPriv.endPos),
+            "utf8",
+          );
+          utf8Bytes += spanBytes;
+          if (utf8Bytes > maxBlockBytes) {
+            return { closePos: -1, nested: false, exceeded: true, steps };
+          }
+          i = innerPriv.endPos - 1;
+          continue;
+        }
+      } else if (ambiguousClose !== -1) {
+        if (
+          i + closeLower.length <= limit &&
+          matchesAsciiCaseInsensitiveAt(text, i, closeLower)
+        ) {
+          ambiguousClose = i;
+          jm.clearAfterAmbiguousCloseMatch();
+          if (jm.depth === 0) {
+            return { closePos: i, nested: false, exceeded: false, steps };
+          }
+          utf8Bytes += closeLower.length;
+          steps += closeLower.length - 1;
+          i += closeLower.length - 1;
+          continue;
+        }
+        if (
+          i + openLower.length <= limit &&
+          matchesAsciiCaseInsensitiveAt(text, i, openLower)
+        ) {
+          if (
+            isAllTurnSpaceSlice(text, ambiguousClose + closeLower.length, i)
+          ) {
+            return {
+              closePos: ambiguousClose,
+              nested: false,
+              exceeded: false,
+              steps,
+            };
+          }
+          return { closePos: -1, nested: true, exceeded: false, steps };
+        }
+      } else if (
+        fallbackClose === -1 &&
+        i + closeLower.length <= limit &&
+        matchesAsciiCaseInsensitiveAt(text, i, closeLower)
+      ) {
+        fallbackClose = i;
+      }
+    }
+    const code = text.charCodeAt(i);
+    if (code < 0x80) {
+      utf8Bytes += 1;
+    } else if (code < 0x800) {
+      utf8Bytes += 2;
+    } else if (code >= 0xd800 && code <= 0xdbff && i + 1 < charCap) {
+      const low = text.charCodeAt(i + 1);
+      if (low >= 0xdc00 && low <= 0xdfff) {
+        utf8Bytes += 4;
+        i += 1;
+        steps += 1;
+      } else {
+        utf8Bytes += 3;
+      }
+    } else {
+      utf8Bytes += 3;
+    }
+    if (utf8Bytes > maxBlockBytes) {
+      return { closePos: -1, nested: false, exceeded: true, steps };
+    }
+    jm.advance(ch, code);
+  }
+  if (fallbackClose !== -1 && ambiguousClose === -1) {
+    const attempt = payloadLooksToolAttemptBounds(
+      text,
+      contentStart,
+      fallbackClose,
+    );
+    steps += attempt.steps;
+    if (!attempt.looksLikeAttempt) {
+      return { closePos: fallbackClose, nested: false, exceeded: false, steps };
+    }
+  }
+  return {
+    closePos: -1,
+    nested: false,
+    exceeded: exceedsUtf8Bytes(text.slice(contentStart, limit), maxBlockBytes),
+    steps,
+  };
+}
+
+function findToolCallFenceClose(
+  text,
+  contentStart,
+  limit,
+  fenceChar,
+  fenceLen,
+  maxBlockBytes,
+) {
+  let lineCursor = contentStart;
+  let steps = 0;
+  let utf8Bytes = 0;
+  while (lineCursor < limit) {
+    const ind = readLineIndent(text, lineCursor, limit);
+    steps += ind.steps;
+    const p = ind.nextPos;
+    if (!ind.hasTab && ind.spaces <= 3 && p < limit && text[p] === fenceChar) {
+      let count = 0;
+      while (p + count < limit && text[p + count] === fenceChar) {
+        steps += 1;
+        count += 1;
+      }
+      if (count >= fenceLen) {
+        let k = p + count;
+        while (k < limit && (text[k] === " " || text[k] === "\t")) {
+          steps += 1;
+          k += 1;
+        }
+        if (k === limit) {
+          return {
+            closeLineStart: lineCursor,
+            closeEnd: limit,
+            exceeded: false,
+            steps,
+          };
+        }
+        const w = lineBreakWidth(text, k, limit);
+        if (w > 0) {
+          return {
+            closeLineStart: lineCursor,
+            closeEnd: k + w,
+            exceeded: false,
+            steps: steps + w,
+          };
+        }
+      }
+    }
+    let idx = lineCursor;
+    while (idx < limit) {
+      const w = lineBreakWidth(text, idx, limit);
+      if (w > 0) {
+        steps += w;
+        utf8Bytes += w;
+        idx += w;
+        break;
+      }
+      steps += 1;
+      const code = text.charCodeAt(idx);
+      if (code < 0x80) utf8Bytes += 1;
+      else if (code < 0x800) utf8Bytes += 2;
+      else if (code >= 0xd800 && code <= 0xdbff && idx + 1 < limit) {
+        const low = text.charCodeAt(idx + 1);
+        if (low >= 0xdc00 && low <= 0xdfff) {
+          utf8Bytes += 4;
+          idx += 1;
+          steps += 1;
+        } else {
+          utf8Bytes += 3;
+        }
+      } else {
+        utf8Bytes += 3;
+      }
+      if (utf8Bytes > maxBlockBytes) {
+        return { closeLineStart: -1, closeEnd: -1, exceeded: true, steps };
+      }
+      idx += 1;
+    }
+    lineCursor = idx;
+    if (utf8Bytes > maxBlockBytes) {
+      return { closeLineStart: -1, closeEnd: -1, exceeded: true, steps };
+    }
+  }
+  return {
+    closeLineStart: -1,
+    closeEnd: -1,
+    exceeded: utf8Bytes > maxBlockBytes,
+    steps,
+  };
+}
+
+/**
+ * Single-pass strictly linear-time O(N) positive allowlist scanner for raw
+ * local-model tool-call turns:
+ * - Stage A: optional unindented (0..3 spaces, no tabs) leading private blocks
+ * - Stage B: optional brief single-paragraph plain non-Markdown preamble
+ * - Stage C: one or more top-level `<tool_call>`, `<|tool_call|>`, or
+ *   fenced `tool_call` blocks separated only by ASCII whitespace to EOF.
+ */
+export function extractRawToolCallBlocks(
+  text,
+  {
+    maxScanChars = RAW_TOOL_CALL_MAX_SCAN_CHARS,
+    maxBlockChars = RAW_TOOL_CALL_MAX_BLOCK_CHARS,
+    stats,
+  } = {},
+) {
+  if (typeof text !== "string" || text.length === 0) {
+    if (isPlainRecord(stats)) stats.steps = 0;
+    return { blocks: [], malformed: false, exceededBounds: false };
+  }
+  if (exceedsUtf8Bytes(text, maxScanChars)) {
+    if (isPlainRecord(stats)) stats.steps = 1;
+    return { blocks: [], malformed: false, exceededBounds: true };
+  }
+
+  const limit = text.length;
+  let steps = 0;
+  let i = 0;
+  let lineSpaces = 0;
+  let lineHasTab = false;
+  let lineStartOffset = 0;
+
+  const finish = (blocks = [], malformed = false, exceededBounds = false) => {
+    if (isPlainRecord(stats)) stats.steps = steps;
+    return { blocks, malformed, exceededBounds };
+  };
+
+  const isStageCLineOpener = (pos) => {
+    if (matchToolCallTagOpenAt(text, pos, limit)) return true;
+    const probe = matchToolCallFenceOpenAt(text, pos, limit);
+    steps += probe.steps;
+    return Boolean(probe.header);
+  };
+
+  // Stage A: Optional unindented leading private reasoning/channel blocks.
+  while (i < limit) {
+    const ind = readLineIndent(text, i, limit);
+    i = ind.nextPos;
+    lineSpaces += ind.spaces;
+    lineHasTab = lineHasTab || ind.hasTab;
+    steps += ind.steps;
+    if (i >= limit) return finish();
+    const w = lineBreakWidth(text, i, limit);
+    if (w > 0) {
+      steps += w;
+      i += w;
+      lineSpaces = 0;
+      lineHasTab = false;
+      lineStartOffset = i;
+      continue;
+    }
+    if (lineHasTab || lineSpaces >= 4) return finish();
+    if (text[i] === "<") {
+      const priv = skipLeadingPrivateSpanAt(text, i, limit);
+      if (priv) {
+        steps += priv.steps;
+        i = priv.endPos;
+        if (i >= limit) return finish();
+        lineStartOffset = i;
+        continue;
+      }
+    }
+    break;
+  }
+  if (i >= limit) return finish();
+
+  let stageCAtLineStart = true;
+  let enterStageC = isStageCLineOpener(i);
+
+  // Stage B: Optional single-paragraph plain non-Markdown preamble.
+  if (!enterStageC) {
+    let preambleClosedByBlank = false;
+    while (i < limit) {
+      if (preambleClosedByBlank) return finish();
+      const startCheck = isDisallowedPreambleLineStart(text, i, limit);
+      steps += startCheck.steps;
+      if (startCheck.disallowed) return finish();
+      const lineContentStart = i;
+      while (i < limit) {
+        const w = lineBreakWidth(text, i, limit);
+        if (w > 0) {
+          steps += w;
+          i += w;
+          break;
+        }
+        steps += 1;
+        const ch = text[i];
+        if (isDisallowedPreambleInlineChar(ch)) return finish();
+        if (ch === "\\") {
+          if (i + 1 >= limit) return finish();
+          const nextCode = text.charCodeAt(i + 1);
+          if (
+            nextCode === 10 ||
+            nextCode === 13 ||
+            isAsciiPunctCode(nextCode)
+          ) {
+            return finish();
+          }
+        } else if (
+          ch === "_" &&
+          (!hasWordCharBefore(text, i, lineContentStart) ||
+            !hasWordCharAfter(text, i + 1, limit))
+        ) {
+          return finish();
+        }
+        if (ch === "<") {
+          if (matchToolCallTagOpenAt(text, i, limit)) {
+            stageCAtLineStart = false;
+            enterStageC = true;
+            break;
+          }
+          return finish();
+        }
+        i += 1;
+      }
+      if (enterStageC || i >= limit) break;
+      while (true) {
+        lineStartOffset = i;
+        const ind = readLineIndent(text, i, limit);
+        i = ind.nextPos;
+        lineSpaces = ind.spaces;
+        lineHasTab = ind.hasTab;
+        steps += ind.steps;
+        if (i >= limit) return finish();
+        const w = lineBreakWidth(text, i, limit);
+        if (w > 0) {
+          steps += w;
+          i += w;
+          preambleClosedByBlank = true;
+          continue;
+        }
+        break;
+      }
+      if (lineHasTab || lineSpaces >= 4) return finish();
+      if (isStageCLineOpener(i)) {
+        stageCAtLineStart = true;
+        enterStageC = true;
+        break;
+      }
+    }
+  }
+  if (!enterStageC) return finish();
+
+  // Stage C: Strictly one or more top-level raw tool-call blocks to EOF.
+  const blocks = [];
+  let canOpenFence = stageCAtLineStart;
+  let currentLineStart = lineStartOffset;
+
+  while (i < limit) {
+    const tag = matchToolCallTagOpenAt(text, i, limit);
+    if (tag) {
+      steps += tag.openLower.length;
+      const contentStart = i + tag.openLower.length;
+      const closed = findTagBlockClose(
+        text,
+        contentStart,
+        limit,
+        tag.openLower,
+        tag.closeLower,
+        maxBlockChars,
+      );
+      steps += closed.steps;
+      if (closed.nested || closed.closePos === -1) {
+        return !closed.nested && closed.exceeded
+          ? finish([], false, true)
+          : finish([], true, false);
+      }
+      const raw = text.slice(contentStart, closed.closePos);
+      if (exceedsUtf8Bytes(raw, maxBlockChars)) return finish([], false, true);
+      const blockEnd = closed.closePos + tag.closeLower.length;
+      blocks.push({ kind: tag.kind, start: i, end: blockEnd, raw });
+      i = blockEnd;
+    } else if (canOpenFence) {
+      const fenceProbe = matchToolCallFenceOpenAt(text, i, limit);
+      steps += fenceProbe.steps;
+      if (!fenceProbe.header) return finish();
+      if (!fenceProbe.header.hasNewline) return finish([], true, false);
+      const blockStart = currentLineStart <= i ? currentLineStart : i;
+      const closed = findToolCallFenceClose(
+        text,
+        fenceProbe.header.contentStart,
+        limit,
+        fenceProbe.header.fenceChar,
+        fenceProbe.header.fenceLen,
+        maxBlockChars,
+      );
+      steps += closed.steps;
+      if (closed.exceeded) return finish([], false, true);
+      if (closed.closeEnd === -1) return finish([], true, false);
+      const raw = text.slice(
+        fenceProbe.header.contentStart,
+        closed.closeLineStart,
+      );
+      if (exceedsUtf8Bytes(raw, maxBlockChars)) return finish([], false, true);
+      blocks.push({
+        kind: "fenced_tool_call",
+        start: blockStart,
+        end: closed.closeEnd,
+        raw,
+      });
+      i = closed.closeEnd;
+    } else {
+      return finish();
+    }
+
+    let crossedLine = i > 0 && (text[i - 1] === "\n" || text[i - 1] === "\r");
+    if (crossedLine) currentLineStart = i;
+    let indentSpaces = 0;
+    let hasTabIndent = false;
+    while (i < limit) {
+      const w = lineBreakWidth(text, i, limit);
+      if (w > 0) {
+        steps += w;
+        i += w;
+        crossedLine = true;
+        currentLineStart = i;
+        indentSpaces = 0;
+        hasTabIndent = false;
+        continue;
+      }
+      if (text[i] === " " || text[i] === "\t") {
+        steps += 1;
+        if (crossedLine) {
+          if (text[i] === "\t") hasTabIndent = true;
+          else indentSpaces += 1;
+        }
+        i += 1;
+        continue;
+      }
+      break;
+    }
+    if (i >= limit) break;
+    if (text[i] === "<") {
+      const endCap = Math.min(limit, i + RAW_TOOL_CALL_ANGLE_LIMIT);
+      let boundaryLen = 0;
+      for (let k = i + 1; k < endCap; k += 1) {
+        if (text[k] === ">") {
+          const parsed = parsePipeTokenBody(text.slice(i + 1, k));
+          if (
+            parsed &&
+            (parsed.lowerCore === "end" || parsed.lowerCore === "return")
+          ) {
+            boundaryLen = k + 1 - i;
+          }
+          break;
+        }
+        if (!isNameCharCode(text.charCodeAt(k)) && text[k] !== "|") break;
+      }
+      if (boundaryLen > 0) {
+        steps += boundaryLen;
+        i += boundaryLen;
+        while (i < limit) {
+          if (
+            text[i] === " " ||
+            text[i] === "\t" ||
+            text[i] === "\r" ||
+            text[i] === "\n"
+          ) {
+            steps += 1;
+            i += 1;
+            continue;
+          }
+          const cp = text.codePointAt(i);
+          const w = cp !== undefined && cp > 0xffff ? 2 : 1;
+          if (!RAW_HARMONY_WS_OR_CF_RE.test(text.slice(i, i + w))) break;
+          steps += w;
+          i += w;
+        }
+        if (i < limit) return finish();
+        break;
+      }
+    }
+    if (i >= limit) break;
+    if (crossedLine && (hasTabIndent || indentSpaces >= 4)) return finish();
+    canOpenFence = crossedLine;
+    if (matchToolCallTagOpenAt(text, i, limit)) continue;
+    if (canOpenFence && matchToolCallFenceOpenAt(text, i, limit).header) {
+      continue;
+    }
+    return finish();
+  }
+
+  return finish(blocks, false, false);
+}
+
+function unwrapSingleInnerJsonFence(body) {
+  if (!body.startsWith("```") || !body.endsWith("```") || body.length < 7) {
+    return body;
+  }
+  const firstNewline = body.indexOf("\n");
+  if (firstNewline === -1) return body;
+  const header = body
+    .slice(3, firstNewline)
+    .replace(/\r$/u, "")
+    .trim()
+    .toLowerCase();
+  if (header !== "" && header !== "json") return body;
+  const closeIdx = body.lastIndexOf("\n```");
+  if (closeIdx === -1 || closeIdx + 4 !== body.length) return body;
+  return body.slice(firstNewline + 1, closeIdx).trim();
+}
+
+function normalizeAndBoundJsonText(body, maxDepth) {
+  const len = body.length;
+  const out = [];
+  let inString = false;
+  let escaped = false;
+  let depth = 0;
+
+  for (let i = 0; i < len; i += 1) {
+    const ch = body[i];
+    const code = body.charCodeAt(i);
+    if (inString) {
+      if (escaped) {
+        out.push(ch);
+        escaped = false;
+      } else if (ch === "\\") {
+        out.push(ch);
+        escaped = true;
+      } else if (ch === '"') {
+        out.push(ch);
+        inString = false;
+      } else if (ch === "\n") out.push("\\n");
+      else if (ch === "\r") out.push("\\r");
+      else if (ch === "\t") out.push("\\t");
+      else if (code < 0x20) return null;
+      else out.push(ch);
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      out.push(ch);
+      continue;
+    }
+    if (ch === "{" || ch === "[") {
+      depth += 1;
+      if (depth > maxDepth) return null;
+      out.push(ch);
+      continue;
+    }
+    if (ch === "}" || ch === "]") {
+      depth -= 1;
+      if (depth < 0) return null;
+      out.push(ch);
+      continue;
+    }
+    if (ch === ",") {
+      let nextIdx = i + 1;
+      while (nextIdx < len) {
+        const ws = body.charCodeAt(nextIdx);
+        if (ws !== 32 && ws !== 9 && ws !== 10 && ws !== 13) break;
+        nextIdx += 1;
+      }
+      if (nextIdx < len && (body[nextIdx] === "}" || body[nextIdx] === "]")) {
+        continue;
+      }
+    }
+    out.push(ch);
+  }
+  return inString || depth !== 0 ? null : out.join("");
+}
+
+function hasForbiddenPrototypeKeys(value, maxDepth) {
+  const stack = [{ value, depth: 0 }];
+  while (stack.length > 0) {
+    const current = stack.pop();
+    if (current.depth > maxDepth) return true;
+    const val = current.value;
+    if (Array.isArray(val)) {
+      for (const item of val) {
+        if (item && typeof item === "object") {
+          stack.push({ value: item, depth: current.depth + 1 });
+        }
+      }
+    } else if (val && typeof val === "object") {
+      for (const key of Object.keys(val)) {
+        if (RAW_TOOL_CALL_FORBIDDEN_KEYS.has(key)) return true;
+        const child = val[key];
+        if (child && typeof child === "object") {
+          stack.push({ value: child, depth: current.depth + 1 });
+        }
+      }
+    }
+  }
+  return false;
+}
+
+function parseSafeJsonObject(raw, { maxBlockChars, maxDepth }) {
+  if (typeof raw !== "string") return null;
+  let body = raw.trim();
+  if (!body || exceedsUtf8Bytes(body, maxBlockChars)) return null;
+  body = unwrapSingleInnerJsonFence(body);
+  if (!body || exceedsUtf8Bytes(body, maxBlockChars)) return null;
+  if (body[0] !== "{" && body[0] !== "[") return null;
+  const normalized = normalizeAndBoundJsonText(body, maxDepth);
+  if (normalized === null) return null;
+  let parsed;
+  try {
+    parsed = JSON.parse(normalized);
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== "object") return null;
+  return hasForbiddenPrototypeKeys(parsed, maxDepth) ? null : parsed;
+}
+
+function normalizeParsedToolCallEntry(entry, { maxBlockChars, maxDepth }) {
+  if (!isPlainRecord(entry)) return null;
+  const target =
+    isPlainRecord(entry.function) && typeof entry.name !== "string"
+      ? entry.function
+      : entry;
+  if (typeof target.name !== "string") return null;
+  const name = target.name.trim();
+  if (!name || name.length > RAW_TOOL_CALL_MAX_NAME_CHARS || /\s/u.test(name)) {
+    return null;
+  }
+  const rawArgs =
+    "arguments" in target
+      ? target.arguments
+      : "args" in target
+        ? target.args
+        : "parameters" in target
+          ? target.parameters
+          : undefined;
+  let args;
+  if (rawArgs === undefined || rawArgs === null) {
+    args = {};
+  } else if (typeof rawArgs === "string") {
+    const trimmedArgs = rawArgs.trim();
+    if (!trimmedArgs) {
+      args = {};
+    } else {
+      const parsedArgs = parseSafeJsonObject(trimmedArgs, {
+        maxBlockChars,
+        maxDepth: Math.max(1, maxDepth - 1),
+      });
+      if (!isPlainRecord(parsedArgs)) return null;
+      args = parsedArgs;
+    }
+  } else if (isPlainRecord(rawArgs)) {
+    args = rawArgs;
+  } else {
+    return null;
+  }
+  return { name, arguments: args };
+}
+
+/**
+ * Validates and minimally repairs a JSON tool-call payload extracted from a
+ * raw `<tool_call>` block (handling trailing commas, unescaped newlines/tabs
+ * in string literals, and stringified argument objects). Enforces strict byte,
+ * depth, count, and prototype-pollution bounds and fails closed on non-JSON.
+ */
+export function repairRawToolCallJson(
+  raw,
+  {
+    maxBlockChars = RAW_TOOL_CALL_MAX_BLOCK_CHARS,
+    maxDepth = RAW_TOOL_CALL_MAX_JSON_DEPTH,
+    maxCalls = RAW_TOOL_CALL_MAX_CALLS,
+  } = {},
+) {
+  const parsed = parseSafeJsonObject(raw, { maxBlockChars, maxDepth });
+  if (!parsed) return null;
+  const rawEntries = Array.isArray(parsed) ? parsed : [parsed];
+  if (rawEntries.length === 0 || rawEntries.length > maxCalls) return null;
+  const normalized = [];
+  for (const entry of rawEntries) {
+    const call = normalizeParsedToolCallEntry(entry, {
+      maxBlockChars,
+      maxDepth,
+    });
+    if (!call) return null;
+    normalized.push(call);
+  }
+  return normalized;
+}
+
+function spliceOutTextSpans(text, spans) {
+  let out = "";
+  let cursor = 0;
+  for (const span of spans) {
+    if (span.start > cursor) out += text.slice(cursor, span.start);
+    if (span.end > cursor) cursor = span.end;
+  }
+  out += text.slice(cursor);
+  return out.replace(/\n{3,}/gu, "\n\n").trim();
+}
+
+function buildAllowedToolNameSet(pi) {
+  const active =
+    typeof pi?.getActiveTools === "function" ? pi.getActiveTools() : undefined;
+  if (!Array.isArray(active) || active.length === 0) return null;
+  const allTools =
+    typeof pi?.getAllTools === "function" ? pi.getAllTools() : undefined;
+  const registered =
+    Array.isArray(allTools) && allTools.length > 0
+      ? new Set(
+          allTools
+            .map((tool) => (typeof tool?.name === "string" ? tool.name : ""))
+            .filter(Boolean),
+        )
+      : null;
+  const allowed = new Set();
+  for (const name of active) {
+    if (typeof name !== "string" || !name || name === "invalid_tool_call") {
+      continue;
+    }
+    if (registered && !registered.has(name)) continue;
+    allowed.add(name);
+  }
+  return allowed.size > 0 ? allowed : null;
+}
+
+/**
+ * Repairs raw `<tool_call>` blocks emitted in assistant text by a local model
+ * into structured Pi `toolCall` content blocks so Pi executes them through the
+ * normal `tool_call` guard and permission-review pipeline. Evaluates all text
+ * blocks as one combined turn text (matching Go `piMessageText`) and fails
+ * closed on any cloud/BYOK model, unregistered or inactive tool name,
+ * malformed payload, or bound violation.
+ */
+export function repairRawToolCallsFromMessage(
+  message,
+  pi,
+  {
+    model,
+    maxScanChars = RAW_TOOL_CALL_MAX_SCAN_CHARS,
+    maxBlockChars = RAW_TOOL_CALL_MAX_BLOCK_CHARS,
+    maxCalls = RAW_TOOL_CALL_MAX_CALLS,
+    maxDepth = RAW_TOOL_CALL_MAX_JSON_DEPTH,
+  } = {},
+) {
+  if (!isLocalModelForRawToolCallRepair(model)) return undefined;
+  if (
+    !isPlainRecord(message) ||
+    message.role !== "assistant" ||
+    message.stopReason !== "stop" ||
+    !Array.isArray(message.content) ||
+    message.content.length === 0
+  ) {
+    return undefined;
+  }
+  const textSegments = [];
+  let fullText = "";
+  for (let idx = 0; idx < message.content.length; idx += 1) {
+    const block = message.content[idx];
+    if (isPlainRecord(block) && block.type === "toolCall") return undefined;
+    if (
+      isPlainRecord(block) &&
+      block.type === "text" &&
+      typeof block.text === "string" &&
+      block.text.length > 0
+    ) {
+      const start = fullText.length;
+      fullText += block.text;
+      textSegments.push({ idx, start, end: fullText.length });
+    }
+  }
+  if (!fullText) return undefined;
+  const allowedTools = buildAllowedToolNameSet(pi);
+  if (!allowedTools) return undefined;
+
+  const scan = extractRawToolCallBlocks(fullText, {
+    maxScanChars,
+    maxBlockChars,
+  });
+  if (scan.exceededBounds || scan.malformed || scan.blocks.length === 0) {
+    return undefined;
+  }
+
+  const repairedCalls = [];
+  for (const candidate of scan.blocks) {
+    const parsedCalls = repairRawToolCallJson(candidate.raw, {
+      maxBlockChars,
+      maxDepth,
+      maxCalls: maxCalls - repairedCalls.length,
+    });
+    if (!parsedCalls || parsedCalls.length === 0) return undefined;
+    for (const call of parsedCalls) {
+      if (!allowedTools.has(call.name)) return undefined;
+      repairedCalls.push(call);
+      if (repairedCalls.length > maxCalls) return undefined;
+    }
+  }
+  if (repairedCalls.length === 0) return undefined;
+
+  const spansByBlockIndex = new Map();
+  for (const seg of textSegments) {
+    const localSpans = [];
+    for (const span of scan.blocks) {
+      if (span.end <= seg.start || span.start >= seg.end) continue;
+      localSpans.push({
+        start: Math.max(0, span.start - seg.start),
+        end: Math.min(seg.end - seg.start, span.end - seg.start),
+      });
+    }
+    if (localSpans.length > 0) spansByBlockIndex.set(seg.idx, localSpans);
+  }
+
+  const nextContent = [];
+  for (let idx = 0; idx < message.content.length; idx += 1) {
+    const block = message.content[idx];
+    const spans = spansByBlockIndex.get(idx);
+    if (!spans) {
+      nextContent.push(block);
+      continue;
+    }
+    const remainingText = spliceOutTextSpans(block.text, spans);
+    if (remainingText.length > 0) {
+      nextContent.push({ ...block, text: remainingText });
+    }
+  }
+
+  const randomHex = randomBytes(6).toString("hex");
+  for (let idx = 0; idx < repairedCalls.length; idx += 1) {
+    const call = repairedCalls[idx];
+    nextContent.push({
+      type: "toolCall",
+      id: `repaired_tc_${randomHex}_${idx + 1}`,
+      name: call.name,
+      arguments: call.arguments,
+    });
+  }
+
+  return {
+    message: { ...message, content: nextContent, stopReason: "toolUse" },
+    repairedCount: repairedCalls.length,
+  };
+}
+
+/**
+ * Registers the `message_end` hook that recovers valid raw `<tool_call>` text
+ * blocks emitted by local models into structured Pi tool calls before the
+ * agent loop inspects `message.content`.
+ */
+export function registerLocalRawToolCallRepair(pi) {
+  if (typeof pi?.on !== "function") return false;
+  pi.on("message_end", (event, ctx) => {
+    const repaired = repairRawToolCallsFromMessage(event?.message, pi, {
+      model: ctx?.model,
+    });
+    return repaired ? { message: repaired.message } : undefined;
+  });
+  return true;
+}
+
 // The Daemon loads this extension for every Pi Run to enforce bash pipefail,
 // the shell-text-hook check (POSIX bash and Windows PowerShell), the
 // consecutive shell failure loop guard, permission review, managed MCP
@@ -5278,6 +8668,7 @@ export default async function managedExtension(
       }
     });
   }
+  registerSkydivePriorityHeaders(pi, { priority: skydivePriorityEnvRaw });
   const uiMaskHooks = {};
   if (warmupRequest) {
     registerWarmupHooks(pi, warmupRequest);
@@ -5288,10 +8679,23 @@ export default async function managedExtension(
     if (omlxCacheOffEnabled) {
       registerOMLXCacheOffHooks(pi);
     }
+    registerLocalRawToolCallRepair(pi);
     registerIncompleteResponseGuard(pi);
     registerUiObservationMasking(pi, { hookOut: uiMaskHooks });
     registerThinkingBudgetGears(pi);
   }
+  let uiModeActive = false;
+  pi.on("session_start", (event) => {
+    if (
+      !event?.reason ||
+      event.reason === "new" ||
+      event.reason === "fork" ||
+      event.reason === "startup"
+    ) {
+      uiModeActive = false;
+    }
+    return undefined;
+  });
   const failureLoop = createFailureLoopTracker();
   let cachedPowerShell51;
   const isPowerShell51 = () => {
@@ -5317,6 +8721,9 @@ export default async function managedExtension(
       failureLoop.beforeToolCall(event) ??
       (await reviewToolCall(event, ctx.ui, ctx.signal));
     if (blocked) return blocked;
+    if (isComputerUiToolName(event?.toolName)) {
+      uiModeActive = true;
+    }
     enablePipefail(event);
     uiMaskHooks.onToolCall?.(event);
     return undefined;
@@ -5324,21 +8731,60 @@ export default async function managedExtension(
   pi.on("tool_result", (event) => failureLoop.onToolResult(event));
   let managedMcpHandle = null;
   if (process.env.LINGER_PI_MANAGED_MCP_CONFIG) {
-    if (
-      typeof createToolSearchExtension === "function" &&
-      typeof pi.registerTool === "function"
-    ) {
-      createToolSearchExtension()(pi);
+    // Register before mountManagedMcp so context-aware computer server
+    // exposure updates before createMcpExtension's before_agent_start waits
+    // for direct servers and renders the mcp_servers prompt section.
+    pi.on("before_agent_start", (event, ctx) => {
+      if (!managedMcpHandle) {
+        return undefined;
+      }
+      const modelWindow = positiveInt(ctx?.model?.contextWindow);
+      const uiActive =
+        !isPrefixWarmup &&
+        hasStructuredUiContext({
+          prompt: event?.prompt,
+          images: event?.images,
+          messages: ctx?.sessionManager?.getBranch?.(),
+          uiModeActive,
+        });
+      if (
+        managedMcpHandle.needsSyncForTurn({
+          model: ctx?.model,
+          contextWindow: modelWindow,
+          uiActive,
+        })
+      ) {
+        return managedMcpHandle
+          .sync({
+            model: ctx?.model,
+            contextWindow: modelWindow,
+            uiActive,
+          })
+          .then(() => undefined);
+      }
+      return undefined;
+    });
+    if (typeof pi.registerTool === "function") {
+      const { createToolSearchExtension } = getPiSdk();
+      if (typeof createToolSearchExtension === "function") {
+        createToolSearchExtension()(pi);
+      }
     }
     managedMcpHandle = await mountManagedMcp(
       pi,
       process.env.LINGER_PI_MANAGED_MCP_CONFIG,
+      managedMcpExtension,
+      {
+        onAdoptedSync: () => {
+          uiModeActive = false;
+        },
+      },
     );
   }
   // Register after mountManagedMcp so createMcpExtension's before_agent_start
   // (waitForDirectServers) finishes initialize + tools/list + registerTool
   // before we sort active tool names or validate warm-up readiness.
-  pi.on("before_agent_start", (_event, ctx) => {
+  pi.on("before_agent_start", (event, ctx) => {
     failureLoop.reset();
     const applyActiveTools = () => {
       if (
@@ -5381,12 +8827,28 @@ export default async function managedExtension(
       return undefined;
     };
     const modelWindow = positiveInt(ctx?.model?.contextWindow);
+    const uiActive =
+      !isPrefixWarmup &&
+      hasStructuredUiContext({
+        prompt: event?.prompt,
+        images: event?.images,
+        messages: ctx?.sessionManager?.getBranch?.(),
+        uiModeActive,
+      });
     if (
       managedMcpHandle &&
-      managedMcpHandle.needsSyncForContextWindow(modelWindow)
+      managedMcpHandle.needsSyncForTurn({
+        model: ctx?.model,
+        contextWindow: modelWindow,
+        uiActive,
+      })
     ) {
       return managedMcpHandle
-        .sync({ contextWindow: modelWindow })
+        .sync({
+          model: ctx?.model,
+          contextWindow: modelWindow,
+          uiActive,
+        })
         .then(() => applyActiveTools());
     }
     return applyActiveTools();

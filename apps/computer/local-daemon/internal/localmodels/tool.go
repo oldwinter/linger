@@ -108,11 +108,14 @@ type Tool struct {
 }
 
 // Action is one owner-chosen library action. Model is empty only for
-// refresh; UnloadFirst and Force are only for load; DeferUntilIdle,
-// ForceTerminate, and StageOnly are only for upgrade_engine.
+// refresh; UnloadFirst and Force are only for load; SelectedFiles is optional
+// for download; DeferUntilIdle, ForceTerminate, and StageOnly are only for
+// upgrade_engine.
 type Action struct {
 	Name           string   `json:"action,omitempty"`
 	Model          string   `json:"model,omitempty"`
+	SelectedFiles  []string `json:"selected_files,omitempty"`
+	StagingDir     string   `json:"staging_dir,omitempty"`
 	UnloadFirst    []string `json:"unload_first,omitempty"`
 	Force          bool     `json:"force,omitempty"`
 	RespectLeases  bool     `json:"-"`
@@ -140,7 +143,13 @@ func (t Tool) arguments(action Action) []string {
 	case ActionRefresh:
 		return append(args, "status", "--base-dir", t.BaseDirectory, "--json")
 	case ActionDownload:
-		return append(args, "download", action.Model, "--base-dir", t.BaseDirectory, "--jsonl")
+		args = append(args, "download", action.Model)
+		if validFiles, err := ValidateSelectedDownloadFiles(action.SelectedFiles); err == nil {
+			for _, rel := range validFiles {
+				args = append(args, "--file", rel)
+			}
+		}
+		return append(args, "--base-dir", t.BaseDirectory, "--jsonl")
 	case ActionLoad:
 		args = append(args, "load", action.Model)
 		for _, other := range action.UnloadFirst {
@@ -249,6 +258,16 @@ func (t Tool) runBuffered(
 	return t.runBufferedWith(ctx, environment, tempDir, prefix, maxBytes, args, stdin, nil)
 }
 
+// testRunBufferedHook, when installed by package tests before execution,
+// intercepts eligible fake-tool buffered invocations in-process after full
+// command and environment construction. Production binaries leave it nil.
+var testRunBufferedHook func(
+	ctx context.Context,
+	cmd *exec.Cmd,
+	stdin []byte,
+	maxBytes int64,
+) (stdoutBytes, stderrBytes []byte, exitCode int, handled bool, err error)
+
 func (t Tool) runBufferedWith(
 	ctx context.Context,
 	environment map[string]string,
@@ -266,6 +285,15 @@ func (t Tool) runBufferedWith(
 			return nil, nil, -1, mkErr
 		}
 	}
+	cmd := t.commandArgsContext(ctx, environment, args)
+	if customize != nil {
+		customize(cmd)
+	}
+	if testRunBufferedHook != nil {
+		if out, errOut, code, handled, hookErr := testRunBufferedHook(ctx, cmd, stdin, maxBytes); handled {
+			return out, errOut, code, hookErr
+		}
+	}
 	stdout, err := os.CreateTemp(tempDir, prefix+"-*.out")
 	if err != nil {
 		return nil, nil, -1, err
@@ -278,10 +306,6 @@ func (t Tool) runBufferedWith(
 	}
 	defer func() { _ = os.Remove(stderr.Name()) }()
 
-	cmd := t.commandArgsContext(ctx, environment, args)
-	if customize != nil {
-		customize(cmd)
-	}
 	if len(stdin) > 0 {
 		cmd.Stdin = bytes.NewReader(stdin)
 	}

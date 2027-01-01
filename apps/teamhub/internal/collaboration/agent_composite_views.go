@@ -163,9 +163,10 @@ func listAgentBriefActiveWorkItems(
             AND link.link_type IN ('origin', 'work')
             AND r.deleted_at IS NULL
             AND r.deletion_started_at IS NULL
+            AND parent.parent_room_id IS NULL
             AND parent.deleted_at IS NULL
             AND parent.deletion_started_at IS NULL
-            AND (r.side_chat_kind <> 'btw' OR membership.room_id = r.id)
+            AND (r.side_chat_kind <> 'btw' OR membership.room_id = r.id)`+agentActiveParticipationSQL+`
        )
      ))
      OR ($3 = '' AND (
@@ -200,9 +201,10 @@ func listAgentBriefActiveWorkItems(
             AND link.link_type IN ('origin', 'work')
             AND r.deleted_at IS NULL
             AND r.deletion_started_at IS NULL
+            AND parent.parent_room_id IS NULL
             AND parent.deleted_at IS NULL
             AND parent.deletion_started_at IS NULL
-            AND (r.side_chat_kind <> 'btw' OR membership.room_id = r.id)
+            AND (r.side_chat_kind <> 'btw' OR membership.room_id = r.id)`+agentActiveParticipationSQL+`
        )
      ))
    )
@@ -309,9 +311,10 @@ func listAgentBriefFailedRuns(
    AND ($5 = '' OR r.id = $5)
    AND r.deleted_at IS NULL
    AND r.deletion_started_at IS NULL
+   AND parent.parent_room_id IS NULL
    AND parent.deleted_at IS NULL
    AND parent.deletion_started_at IS NULL
-   AND (r.side_chat_kind <> 'btw' OR membership.room_id = r.id)
+   AND (r.side_chat_kind <> 'btw' OR membership.room_id = r.id)`+agentActiveParticipationSQL+`
  ORDER BY coalesce(run.finished_at, run.updated_at) DESC, run.run_id DESC
  LIMIT $6`,
 		tenantID, agentActorID, since.UTC(), until.UTC(), roomID, limit,
@@ -408,9 +411,10 @@ func getAgentCatchupRoom(
    AND r.tenant_id = $1
    AND r.deleted_at IS NULL
    AND r.deletion_started_at IS NULL
+   AND parent.parent_room_id IS NULL
    AND parent.deleted_at IS NULL
    AND parent.deletion_started_at IS NULL
-   AND (r.side_chat_kind <> 'btw' OR membership.room_id = r.id)`,
+   AND (r.side_chat_kind <> 'btw' OR membership.room_id = r.id)`+agentActiveParticipationSQL,
 		tenantID, agentActorID, roomID,
 	).Scan(&info.ID, &info.Name, &isDirect, &isThread)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -492,12 +496,37 @@ func listAgentRoomCatchupMessages(
    AND m.created_at >= $4
    AND m.created_at <= $5
    AND m.message_kind IN ('conversation', 'task_terminal_notice')
+   AND NOT EXISTS (
+       SELECT 1 FROM agent_runtime_inputs withdrawn
+       WHERE withdrawn.source_kind = 'inbox'
+         AND withdrawn.source_message_id = m.id
+         AND withdrawn.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb
+         AND NOT EXISTS (
+             SELECT 1 FROM agent_runtime_inputs remaining
+             WHERE remaining.source_kind = 'inbox'
+               AND remaining.source_message_id = withdrawn.source_message_id
+               AND (remaining.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb) IS NOT TRUE
+         )
+   )
    AND (btrim(coalesce(m.body, '')) <> '' OR btrim(coalesce(m.card_title, '')) <> '')
    AND r.deleted_at IS NULL
    AND r.deletion_started_at IS NULL
+   AND parent.parent_room_id IS NULL
    AND parent.deleted_at IS NULL
    AND parent.deletion_started_at IS NULL
-   AND (r.side_chat_kind <> 'btw' OR membership.room_id = r.id)
+   AND (r.side_chat_kind <> 'btw' OR membership.room_id = r.id)`+agentActiveParticipationSQL+`
+   AND (
+     m.room_seq IS NULL
+     OR m.room_seq > GREATEST(
+       coalesce((
+         SELECT f.floor_room_seq
+           FROM public.room_membership_event_floors f
+          WHERE f.membership_epoch_id = membership.membership_epoch_id
+            AND f.room_id = r.id
+       ), 0),
+       `+anotherMeOwnerFloorForMembershipSQL+`
+     )
+   )
  ORDER BY m.created_at DESC, m.id DESC
  LIMIT $6`,
 		tenantID, agentActorID, roomID, since.UTC(), until.UTC(), limit,
@@ -637,9 +666,10 @@ func listAgentRoomCatchupRuns(
    AND coalesce(run.finished_at, run.updated_at) <= $5
    AND r.deleted_at IS NULL
    AND r.deletion_started_at IS NULL
+   AND parent.parent_room_id IS NULL
    AND parent.deleted_at IS NULL
    AND parent.deletion_started_at IS NULL
-   AND (r.side_chat_kind <> 'btw' OR membership.room_id = r.id)
+   AND (r.side_chat_kind <> 'btw' OR membership.room_id = r.id)`+agentActiveParticipationSQL+`
  ORDER BY coalesce(run.finished_at, run.updated_at) DESC, run.run_id DESC
  LIMIT $6`,
 		tenantID, agentActorID, roomID, since.UTC(), until.UTC(), limit,

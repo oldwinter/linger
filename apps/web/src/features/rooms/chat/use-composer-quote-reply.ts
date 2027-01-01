@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 
 import { findEveryoneMentionMatchesInPlainText } from "@/features/teamhub/everyone-mention";
 import {
@@ -13,6 +13,7 @@ import { useT } from "@/i18n/use-translation";
 
 import type { RoomBlockQuote } from "../room-drafts";
 import { chatMessages as m } from "./chat.messages";
+import { withoutPrefix } from "./retracted-quote-lingerx/quotes";
 import {
   quotedBlockText,
   sourceBlock,
@@ -44,15 +45,18 @@ export function useComposerQuoteReply({
     staged && bodyHeadsQuote(body, staged.quote) ? staged : null;
 
   function stageQuoteReply(next: StagedQuoteReply) {
-    const rest = withoutStagedQuote(bodyRef.current, stagedQuoteReply?.quote);
+    const previous = stagedQuoteReply?.quote ?? next.previousQuote;
+    const rest = previous
+      ? withoutPrefix(bodyRef.current, previous)
+      : bodyRef.current;
     pendingCaretRef.current = next.quote.length + 2;
-    setStaged(next);
+    setStaged({ ...next, previousQuote: undefined });
     updateBody(`${next.quote}\n\n${rest}`);
   }
 
   function dismissQuoteReply() {
     if (!stagedQuoteReply) return;
-    const rest = withoutStagedQuote(bodyRef.current, stagedQuoteReply.quote);
+    const rest = withoutPrefix(bodyRef.current, stagedQuoteReply.quote);
     pendingCaretRef.current = rest.length;
     setStaged(null);
     updateBody(rest);
@@ -67,16 +71,8 @@ function bodyHeadsQuote(body: string, quote: string) {
   return body === quote || body.startsWith(`${quote}\n`);
 }
 
-/** The text under a staged quote, with the quote block itself removed. Text
- * the person wrote outside the quote stays. */
-function withoutStagedQuote(body: string, quote: string | undefined) {
-  if (quote === undefined) return body;
-  if (body.startsWith(`${quote}\n\n`)) return body.slice(quote.length + 2);
-  if (body === quote) return "";
-  return body;
-}
-
 export interface BlockQuoteOptions {
+  expiredId?: string;
   initial?: RoomBlockQuote;
   messages: readonly TeamHubMessage[];
   onChange: (quote?: RoomBlockQuote) => void;
@@ -107,6 +103,14 @@ export function useComposerBlockQuote({
   const [jumpFailed, setJumpFailed] = useState(false);
   const current = useRef(quote);
   const { setMessageError } = draft;
+
+  const expiredId = options?.expiredId;
+  useLayoutEffect(() => {
+    if (expiredId && current.current?.messageId === expiredId) {
+      current.current = undefined;
+      setQuote(undefined);
+    }
+  }, [expiredId]);
 
   function available(value: RoomBlockQuote) {
     const message = options?.messages.find(

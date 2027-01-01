@@ -1258,6 +1258,7 @@ export function ArtifactPreviewSurface({
             ) : (
               <ArtifactContentRendererLoader
                 blob={preview.blob}
+                documentId={documentId}
                 filename={preview.version.filename}
                 kind={preview.decision.kind}
                 mediaType={resolveArtifactPreviewMediaType(
@@ -1271,6 +1272,7 @@ export function ArtifactPreviewSurface({
                 sourceSizeBytes={preview.sourceSizeBytes}
                 readingPosition={preview.readingPosition}
                 textContent={preview.textContent}
+                versionId={preview.version.id ?? versionId}
               />
             )}
           </ArtifactReadingViewport>
@@ -1327,21 +1329,8 @@ function ArtifactPreviewSidebarActions({
   const showRevealInPlace =
     Boolean(desktopActions) && desktopActions!.downloaded && !isDownloading;
 
-  return (
-    <div
-      className={
-        keepVisible
-          ? "absolute right-2 top-2 z-10 flex items-center gap-0.5 rounded-md bg-popover p-0.5 opacity-100 shadow-md transition-opacity"
-          : "absolute right-2 top-2 z-10 flex items-center gap-0.5 rounded-md bg-popover p-0.5 opacity-0 shadow-md transition-opacity group-hover/artifact:opacity-100 focus-within:opacity-100"
-      }
-    >
-      {canShowDiffToggle ? (
-        <ArtifactViewModeToggle
-          compact
-          diffActive={diffActive}
-          onToggleDiff={onToggleDiff}
-        />
-      ) : null}
+  const utilityButtons = (
+    <>
       <ArtifactExportMenu
         client={client}
         compact
@@ -1402,6 +1391,53 @@ function ArtifactPreviewSidebarActions({
           state={downloadState}
         />
       )}
+    </>
+  );
+
+  // Dock actions into an in-flow utility strip during diff mode and HTML
+  // workbench previews so they never overlap the diff toolbar or
+  // HtmlArtifactWorkbench's top controls.
+  const dockActions = diffActive || preview?.decision.kind === "html";
+  if (dockActions) {
+    return (
+      <div
+        className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-app-border bg-app-surface px-3 py-1.5"
+        data-layout="docked"
+        data-testid="artifact-sidebar-actions"
+      >
+        <div className="flex min-w-0 items-center gap-1.5">
+          {canShowDiffToggle ? (
+            <ArtifactViewModeToggle
+              diffActive={diffActive}
+              onToggleDiff={onToggleDiff}
+            />
+          ) : null}
+        </div>
+        <div className="flex shrink-0 items-center gap-0.5">
+          {utilityButtons}
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div
+      className={
+        keepVisible
+          ? "absolute right-2 top-2 z-10 flex items-center gap-0.5 rounded-md bg-popover p-0.5 opacity-100 shadow-md transition-opacity"
+          : "absolute right-2 top-2 z-10 flex items-center gap-0.5 rounded-md bg-popover p-0.5 opacity-0 shadow-md transition-opacity group-hover/artifact:opacity-100 focus-within:opacity-100"
+      }
+      data-layout="floating"
+      data-testid="artifact-sidebar-actions"
+    >
+      {canShowDiffToggle ? (
+        <ArtifactViewModeToggle
+          compact
+          diffActive={diffActive}
+          onToggleDiff={onToggleDiff}
+        />
+      ) : null}
+      {utilityButtons}
     </div>
   );
 }

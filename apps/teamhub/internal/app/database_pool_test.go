@@ -110,3 +110,29 @@ func TestDatabasePoolConfigPreservesExplicitQueryExecMode(t *testing.T) {
 		t.Fatalf("StatementCacheCapacity = %d, want 64", poolConfig.ConnConfig.StatementCacheCapacity)
 	}
 }
+
+func TestRiverDatabasePoolConfigUsesDedicatedBoundedBudget(t *testing.T) {
+	t.Parallel()
+
+	for _, rawURL := range []string{
+		"postgres://teamhub:teamhub@postgres.example/teamhub",
+		"postgres://teamhub:teamhub@postgres.example/teamhub?pool_max_conns=2",
+		"postgres://teamhub:teamhub@postgres.example/teamhub?pool_max_conns=48",
+	} {
+		poolConfig, err := newRiverDatabasePoolConfig(config.ForTest(func(c *config.Config) {
+			c.DatabaseURL = rawURL
+		}), nil)
+		if err != nil {
+			t.Fatalf("%s: %v", rawURL, err)
+		}
+		if poolConfig.MaxConns != defaultRiverDatabaseMaxConnections {
+			t.Fatalf("%s: River MaxConns = %d, want %d", rawURL, poolConfig.MaxConns, defaultRiverDatabaseMaxConnections)
+		}
+		if poolConfig.MinConns != 0 {
+			t.Fatalf("%s: River MinConns = %d, want 0", rawURL, poolConfig.MinConns)
+		}
+		if poolConfig.ConnConfig.DefaultQueryExecMode != pgx.QueryExecModeCacheDescribe {
+			t.Fatalf("%s: River DefaultQueryExecMode = %s, want %s", rawURL, poolConfig.ConnConfig.DefaultQueryExecMode, pgx.QueryExecModeCacheDescribe)
+		}
+	}
+}

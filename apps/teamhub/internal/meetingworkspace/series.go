@@ -96,26 +96,20 @@ func (s *Service) SetMeetingSeries(
 		if row.UpdatedAt.Valid {
 			updatedAt = row.UpdatedAt.Time.UTC()
 		}
-		existingCfg, cfgErr := q.GetMeetingSummaryConfig(ctx, store.GetMeetingSummaryConfigParams{
+		if err := q.LockMeetingSummaryConfig(ctx, store.LockMeetingSummaryConfigParams{
 			TenantID:         tenantID,
 			OwnerActorID:     ownerActorID,
 			CaptureSessionID: capture.ID,
-		})
-		if cfgErr == nil {
-			if _, upErr := q.UpsertMeetingSummaryConfig(ctx, store.UpsertMeetingSummaryConfigParams{
-				TenantID:             tenantID,
-				OwnerActorID:         ownerActorID,
-				CaptureSessionID:     capture.ID,
-				TemplateID:           existingCfg.TemplateID,
-				LengthMode:           existingCfg.LengthMode,
-				CalendarSeriesID:     optionalText(seriesID),
-				ManualRequestedAt:    existingCfg.ManualRequestedAt,
-				LastSummaryMemoFused: existingCfg.LastSummaryMemoFused,
-			}); upErr != nil {
-				return fmt.Errorf("sync summary config calendar_series_id: %w", upErr)
-			}
-		} else if !errors.Is(cfgErr, pgx.ErrNoRows) {
-			return fmt.Errorf("read summary config for series sync: %w", cfgErr)
+		}); err != nil {
+			return fmt.Errorf("lock meeting summary config: %w", err)
+		}
+		if err := q.UpdateMeetingSummaryConfigCalendarSeriesID(ctx, store.UpdateMeetingSummaryConfigCalendarSeriesIDParams{
+			TenantID:         tenantID,
+			OwnerActorID:     ownerActorID,
+			CaptureSessionID: capture.ID,
+			CalendarSeriesID: optionalText(seriesID),
+		}); err != nil {
+			return fmt.Errorf("sync summary config calendar_series_id: %w", err)
 		}
 		return nil
 	})

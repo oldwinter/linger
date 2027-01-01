@@ -17,6 +17,8 @@ import {
   roomQueuedMessagesQueryOptions,
   roomRunStatusesQueryKey,
 } from "../room-queries";
+import { readRoomComposerDraft, type RoomDraftScope } from "../room-drafts";
+import { draftQuoteIds, markWithdrawn } from "./retracted-quote-lingerx/quotes";
 import { composerMessages } from "./composer.messages";
 
 const EMPTY_QUEUED_MESSAGES: readonly TeamHubRoomQueuedMessage[] = [];
@@ -32,6 +34,7 @@ export type QueuedMessagePendingAction = "steer" | "cancel";
  */
 export function useRoomQueuedMessages({
   client,
+  draftScope,
   enabled = true,
   roomId,
   runStatuses,
@@ -39,6 +42,7 @@ export function useRoomQueuedMessages({
 }: {
   client: Pick<TeamHubClient, "api">;
   enabled?: boolean;
+  draftScope?: RoomDraftScope;
   roomId: string;
   runStatuses: readonly TeamHubRunStatus[];
   tenantId: string;
@@ -84,10 +88,21 @@ export function useRoomQueuedMessages({
   }, [canQuery, queryClient, roomId, runStatusesSignature, tenantId]);
 
   const activeRoomRef = useRef(roomId);
+  const mountedRef = useRef(true);
+  const pendingIdsRef = useRef<Set<string>>(new Set());
   const [pendingActionByMessageId, setPendingActionByMessageId] = useState<
     Readonly<Record<string, QueuedMessagePendingAction>>
   >({});
   const [actionError, setActionError] = useState<string | null>(null);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    const pendingIds = pendingIdsRef.current;
+    return () => {
+      mountedRef.current = false;
+      pendingIds.clear();
+    };
+  }, []);
 
   useEffect(() => {
     activeRoomRef.current = roomId;
@@ -134,6 +149,9 @@ export function useRoomQueuedMessages({
     async (messageId: string) => {
       const targetRoomId = roomId;
       if (!targetRoomId) return;
+      const lockKey = `${targetRoomId}:${messageId}`;
+      if (pendingIdsRef.current.has(lockKey)) return;
+      pendingIdsRef.current.add(lockKey);
       setActionError(null);
       setPendingActionByMessageId((prev) => ({
         ...prev,
@@ -148,7 +166,7 @@ export function useRoomQueuedMessages({
             },
           ),
         );
-        if (activeRoomRef.current === targetRoomId) {
+        if (mountedRef.current && activeRoomRef.current === targetRoomId) {
           if (result?.status === "already_claimed") {
             setActionError(
               translate(composerMessages.queuedMessageAlreadyClaimed),
@@ -159,7 +177,7 @@ export function useRoomQueuedMessages({
         }
         await refreshAfterMutation(result?.status === "steered", targetRoomId);
       } catch (cause) {
-        if (activeRoomRef.current === targetRoomId) {
+        if (mountedRef.current && activeRoomRef.current === targetRoomId) {
           setActionError(
             cause instanceof Error && cause.message.trim()
               ? cause.message
@@ -167,7 +185,8 @@ export function useRoomQueuedMessages({
           );
         }
       } finally {
-        if (activeRoomRef.current === targetRoomId) {
+        pendingIdsRef.current.delete(lockKey);
+        if (mountedRef.current && activeRoomRef.current === targetRoomId) {
           setPendingActionByMessageId((prev) => {
             if (!(messageId in prev)) return prev;
             const next = { ...prev };
@@ -184,6 +203,9 @@ export function useRoomQueuedMessages({
     async (messageId: string): Promise<QueuedMessageCancelOutcome> => {
       const targetRoomId = roomId;
       if (!targetRoomId) return "failed";
+      const lockKey = `${targetRoomId}:${messageId}`;
+      if (pendingIdsRef.current.has(lockKey)) return "failed";
+      pendingIdsRef.current.add(lockKey);
       setActionError(null);
       setPendingActionByMessageId((prev) => ({
         ...prev,
@@ -196,7 +218,18 @@ export function useRoomQueuedMessages({
             { params: { path: { roomId: targetRoomId, messageId } } },
           ),
         );
-        if (activeRoomRef.current !== targetRoomId) {
+        // Do not append the withdrawn original straight back into the
+        // reply being cleaned by the withdrawal notification.
+        const quoting =
+          draftScope &&
+          draftQuoteIds(readRoomComposerDraft(draftScope)).includes(messageId);
+        if (result?.status === "canceled")
+          markWithdrawn(
+            queryClient,
+            { tenantId, roomId: targetRoomId },
+            messageId,
+          );
+        if (!mountedRef.current || activeRoomRef.current !== targetRoomId) {
           await refreshAfterMutation(false, targetRoomId);
           return "stale_room";
         }
@@ -205,12 +238,21 @@ export function useRoomQueuedMessages({
             translate(composerMessages.queuedMessageAlreadyClaimed),
           );
           await refreshAfterMutation(false, targetRoomId);
-          return "already_claimed";
+          return !mountedRef.current || activeRoomRef.current !== targetRoomId
+            ? "stale_room"
+            : "already_claimed";
         }
-        await refreshAfterMutation(false, targetRoomId);
-        return result?.status === "not_queued" ? "not_queued" : "canceled";
+        await refreshAfterMutation(result?.status === "canceled", targetRoomId);
+        if (!mountedRef.current || activeRoomRef.current !== targetRoomId) {
+          return "stale_room";
+        }
+        return result?.status === "not_queued"
+          ? "not_queued"
+          : quoting
+            ? "canceled_quote"
+            : "canceled";
       } catch (cause) {
-        if (activeRoomRef.current !== targetRoomId) {
+        if (!mountedRef.current || activeRoomRef.current !== targetRoomId) {
           return "stale_room";
         }
         setActionError(
@@ -220,7 +262,8 @@ export function useRoomQueuedMessages({
         );
         return "failed";
       } finally {
-        if (activeRoomRef.current === targetRoomId) {
+        pendingIdsRef.current.delete(lockKey);
+        if (mountedRef.current && activeRoomRef.current === targetRoomId) {
           setPendingActionByMessageId((prev) => {
             if (!(messageId in prev)) return prev;
             const next = { ...prev };
@@ -230,7 +273,7 @@ export function useRoomQueuedMessages({
         }
       }
     },
-    [client, refreshAfterMutation, roomId],
+    [client, draftScope, refreshAfterMutation, roomId, queryClient, tenantId],
   );
 
   const dismissError = useCallback(() => setActionError(null), []);

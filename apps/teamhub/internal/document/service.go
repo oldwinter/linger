@@ -108,6 +108,7 @@ type AccessEnvelopeV2 struct {
 
 type Document struct {
 	currentActorID                                                             string
+	isEffectiveOwner                                                           bool
 	readAt                                                                     time.Time
 	ID, TenantID, Title, Format, RepresentationFormat, Status, DraftCapability string
 	Owner, Creator                                                             Actor
@@ -195,6 +196,7 @@ type Service struct {
 		afterAssetPutIfAbsent           func(assetID string)
 		afterAgentOrphanGuardRegistered func(documentID string)
 		afterAgentAssetsStored          func(documentID string) error
+		beforeGalleryAgentDML           func(ctx context.Context, action string)
 	}
 }
 
@@ -294,21 +296,12 @@ func (s *Service) ListRoom(ctx context.Context, input ListRoomInput) (Page[Docum
 		return Page[Document]{}, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	var authorizedRoomID string
-	err = tx.QueryRow(ctx, `
-		SELECT room.id
-		FROM rooms room
-		JOIN actors principal ON principal.account_id=$1 AND principal.kind='human'
-		                           AND principal.tenant_id=room.tenant_id
-		JOIN active_room_members member ON member.room_id=room.id
-		                               AND member.tenant_id=room.tenant_id
-		                               AND member.actor_id=principal.id
-		WHERE room.id=$2 AND room.deletion_started_at IS NULL
-	`, input.AccountID, input.RoomID).Scan(&authorizedRoomID)
-	if errors.Is(err, pgx.ErrNoRows) {
+	if _, err := store.New(tx).GetParticipatingRoomForDocumentList(ctx, store.GetParticipatingRoomForDocumentListParams{
+		AccountID: input.AccountID,
+		RoomID:    input.RoomID,
+	}); errors.Is(err, pgx.ErrNoRows) {
 		return Page[Document]{}, ErrNotFound
-	}
-	if err != nil {
+	} else if err != nil {
 		return Page[Document]{}, err
 	}
 	listed, err := listRoomIDs(ctx, tx, input, cursor)
@@ -320,7 +313,7 @@ func (s *Service) ListRoom(ctx context.Context, input ListRoomInput) (Page[Docum
 		page.HasMore = true
 		listed = listed[:input.Limit]
 	}
-	hydrated, err := getMany(ctx, tx, input.AccountID, listedDocumentIDs(listed))
+	hydrated, err := getManyStrict(ctx, tx, input.AccountID, listedDocumentIDs(listed))
 	if err != nil {
 		return Page[Document]{}, err
 	}
@@ -362,6 +355,19 @@ func (s *Service) ListPersonalWiki(ctx context.Context, input ListPersonalWikiIn
 		                     AND principal.tenant_id=wiki.tenant_id
 		                     AND principal.kind='human'
 		WHERE principal.account_id=$1 AND wiki.tenant_id=$2 AND wiki.deleted_at IS NULL
+		  AND NOT EXISTS (
+		      SELECT 1 FROM enterprise_memberships em
+		      WHERE em.tenant_id=principal.tenant_id
+		        AND em.actor_id=principal.id
+		        AND em.status <> 'active'
+		  )
+		  AND NOT EXISTS (
+		      SELECT 1 FROM enterprise_memberships em
+		      WHERE em.tenant_id=principal.tenant_id
+		        AND principal.account_id IS NOT NULL
+		        AND em.account_id=principal.account_id
+		        AND em.status <> 'active'
+		  )
 	`, input.AccountID, input.TenantID).Scan(&wikiID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		// No source has been added yet, so the Wiki root does not exist.
@@ -370,7 +376,7 @@ func (s *Service) ListPersonalWiki(ctx context.Context, input ListPersonalWikiIn
 	if err != nil {
 		return Page[Document]{}, err
 	}
-	listed, err := listPersonalWikiIDs(ctx, tx, wikiID, input.Limit, cursor)
+	listed, err := listPersonalWikiIDs(ctx, tx, input.AccountID, wikiID, input.Limit, cursor)
 	if err != nil {
 		return Page[Document]{}, err
 	}
@@ -474,9 +480,9 @@ func (s *Service) Search(ctx context.Context, input SearchInput) (Page[Document]
 	for i, hit := range hits {
 		hitIDs[i] = hit.ID
 	}
-	// The Human reads every active Document and the page query and getMany share
-	// one snapshot, so every hit is readable.
-	hydrated, err := getMany(ctx, tx, input.AccountID, hitIDs)
+	// The Human reads every active Document under strict access rules and both
+	// queries share one snapshot, so every hit is strictly readable.
+	hydrated, err := getManyStrict(ctx, tx, input.AccountID, hitIDs)
 	if err != nil {
 		return Page[Document]{}, err
 	}

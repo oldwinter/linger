@@ -10,6 +10,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels"
 )
 
 type chatStreamTool struct {
@@ -74,7 +76,7 @@ func (s *Service) handleChatCompletions(w http.ResponseWriter, r *http.Request, 
 
 	prepared, prepErr := s.prepareModel(upCtx, requestedModel, sendKeepalive)
 	if prepErr != nil {
-		s.writePrepError(cw, protoOpenAIChat, sseHeadersSent, prepErr, started, "chat", boundary, int64(len(rawBody)))
+		s.writePrepError(r.Context(), cw, protoOpenAIChat, sseHeadersSent, prepErr, started, "chat", boundary, int64(len(rawBody)))
 		return
 	}
 	defer prepared.Release()
@@ -101,29 +103,24 @@ func (s *Service) handleChatCompletions(w http.ResponseWriter, r *http.Request, 
 		}
 	}
 
-	encoded, err := json.Marshal(payload)
-	if err != nil {
-		msg := "Failed to encode upstream request."
-		if !sseHeadersSent {
-			writeProtocolError(cw, protoOpenAIChat, http.StatusInternalServerError, "api_error", "encode_failed", msg)
-		} else {
-			writeSSEErrorEvent(cw, protoOpenAIChat, http.StatusInternalServerError, "api_error", "encode_failed", msg)
-		}
-		s.recordRequestMetric(started, "chat", model.ID, boundary, http.StatusInternalServerError, 0, 0, 0, int64(len(rawBody)), cw.written, "failed")
+	upCtx, resp, offload, headerTimedOut, handled, err := s.forwardChatOrMeshOffload(
+		upCtx, r.Context(), cancelUpstream, cw, protoOpenAIChat, sseHeadersSent,
+		prepared, payload, stream, started, "chat", boundary, int64(len(rawBody)),
+	)
+	if handled {
 		return
 	}
-
-	resp, headerTimedOut, err := forwardUpstreamChatRequestWithTimeout(upCtx, cancelUpstream, s.httpClient, model, encoded, s.upstreamIdleTimeout)
 	if err != nil {
 		state := "failed"
 		status := http.StatusBadGateway
 		code := "upstream_unavailable"
 		msg := "Local model backend is unreachable."
-		if headerTimedOut {
+		clientCancelled := isClientCancelled(r.Context(), cw)
+		if headerTimedOut || (!clientCancelled && isUpstreamTimeoutError(err)) {
 			status = http.StatusGatewayTimeout
 			code = "upstream_timeout"
 			msg = "Local model backend timed out waiting for response headers."
-		} else if errors.Is(err, context.Canceled) || r.Context().Err() != nil || cw.writeErr != nil {
+		} else if clientCancelled {
 			state = "cancelled"
 			status = 499
 		}
@@ -137,18 +134,29 @@ func (s *Service) handleChatCompletions(w http.ResponseWriter, r *http.Request, 
 		s.recordRequestMetric(started, "chat", model.ID, boundary, status, 0, 0, 0, int64(len(rawBody)), cw.written, state)
 		return
 	}
-	defer resp.Body.Close()
-	stopOMLXAbort := armOMLXStreamAbort(upCtx, s.httpClient, model, resp)
-	defer stopOMLXAbort()
+	defer func() { _ = resp.Body.Close() }()
+	if offload != nil {
+		defer offload.Close()
+	}
+	omlxAbort := newOMLXStreamAbort(upCtx, s.httpClient, model, resp)
+	defer omlxAbort.Disarm()
 
 	idleReader := newIdleTimeoutReader(resp.Body, s.upstreamIdleTimeout, cancelUpstream)
 	defer idleReader.Stop()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		errMsg, readErr := readUpstreamErrorMessage(resp.StatusCode, idleReader)
+		idleReader.Stop()
+		if readErr == nil {
+			omlxAbort.MarkCompleted()
+		}
+		if readErr != nil && !idleReader.TimedOut() && isClientCancelled(r.Context(), cw) {
+			s.recordRequestMetric(started, "chat", model.ID, boundary, 499, 0, 0, 0, int64(len(rawBody)), cw.written, "cancelled")
+			return
+		}
 		status := resp.StatusCode
 		code := "upstream_error"
-		if readErr != nil && idleReader.TimedOut() {
+		if readErr != nil && (idleReader.TimedOut() || isUpstreamTimeoutError(readErr)) {
 			status = http.StatusGatewayTimeout
 			code = "upstream_timeout"
 			errMsg = "Local model backend timed out while sending error details."
@@ -164,11 +172,16 @@ func (s *Service) handleChatCompletions(w http.ResponseWriter, r *http.Request, 
 
 	if !stream {
 		respBytes, readErr := readBoundedUpstreamBody(idleReader, maxInferenceBodyBytes)
+		idleReader.Stop()
 		if readErr != nil {
+			if !idleReader.TimedOut() && isClientCancelled(r.Context(), cw) {
+				s.recordRequestMetric(started, "chat", model.ID, boundary, 499, 0, 0, 0, int64(len(rawBody)), cw.written, "cancelled")
+				return
+			}
 			status := http.StatusBadGateway
 			code := "upstream_read_failed"
 			msg := "Failed to read local model response."
-			if idleReader.TimedOut() {
+			if idleReader.TimedOut() || isUpstreamTimeoutError(readErr) {
 				status = http.StatusGatewayTimeout
 				code = "upstream_timeout"
 				msg = "Local model backend timed out while sending response."
@@ -180,6 +193,7 @@ func (s *Service) handleChatCompletions(w http.ResponseWriter, r *http.Request, 
 			s.recordRequestMetric(started, "chat", model.ID, boundary, status, 0, 0, 0, int64(len(rawBody)), cw.written, "failed")
 			return
 		}
+		omlxAbort.MarkCompleted()
 		trimmedResp := bytes.TrimSpace(respBytes)
 		if len(trimmedResp) == 0 || trimmedResp[0] != '{' {
 			writeProtocolError(cw, protoOpenAIChat, http.StatusBadGateway, "api_error", "invalid_upstream_response", "Local model backend returned non-object JSON.")
@@ -228,6 +242,9 @@ func (s *Service) handleChatCompletions(w http.ResponseWriter, r *http.Request, 
 		cw.Header().Set("X-Accel-Buffering", "no")
 		cw.WriteHeader(http.StatusOK)
 		sseHeadersSent = true
+		if offload != nil {
+			_ = cw.Flush()
+		}
 	}
 
 	var (
@@ -462,6 +479,10 @@ func (s *Service) handleChatCompletions(w http.ResponseWriter, r *http.Request, 
 		}
 		return writeChatChunk(chunk)
 	})
+	idleReader.Stop()
+	if streamErr == nil {
+		omlxAbort.MarkCompleted()
+	}
 
 	// Validate stream completeness BEFORE emitting [DONE].
 	if streamErr == nil {
@@ -480,19 +501,28 @@ func (s *Service) handleChatCompletions(w http.ResponseWriter, r *http.Request, 
 	state := "complete"
 	status := http.StatusOK
 	if streamErr != nil {
-		if idleReader.TimedOut() {
+		clientCancelled := isClientCancelled(r.Context(), cw)
+		if idleReader.TimedOut() || (!clientCancelled && isUpstreamTimeoutError(streamErr)) {
 			state = "failed"
 			status = http.StatusGatewayTimeout
-			writeSSEErrorEvent(cw, protoOpenAIChat, status, "api_error", "upstream_timeout", "Local model stream timed out waiting for data.")
-		} else if errors.Is(streamErr, context.Canceled) || r.Context().Err() != nil || cw.writeErr != nil {
+		} else if clientCancelled {
 			state = "cancelled"
 			status = 499
 		} else {
 			state = "failed"
 			status = http.StatusBadGateway
+		}
+		if offload != nil {
+			s.finishOffloadedStreamError(r.Context(), offload, cw, started, "chat", model.ID, boundary, status, firstTokenAt, promptTok, compTok, int64(len(rawBody)))
+			return
+		}
+		if status == http.StatusGatewayTimeout {
+			writeSSEErrorEvent(cw, protoOpenAIChat, status, "api_error", "upstream_timeout", "Local model stream timed out waiting for data.")
+		} else if !clientCancelled {
 			writeSSEErrorEvent(cw, protoOpenAIChat, status, "api_error", "upstream_stream_error", streamErr.Error())
 		}
 	} else {
+		offload.RecordSuccess(s.now())
 		if err := flushBufferedTools(true); err != nil {
 			streamErr = err
 		}
@@ -724,12 +754,12 @@ func normalizeNonStreamChatResponse(raw []byte, exposedModelID string) ([]byte, 
 	return out, promptTok, compTok, nil
 }
 
-func (s *Service) writePrepError(cw *countingResponseWriter, proto apiProtocol, sseHeadersSent bool, err error, started time.Time, kind, boundary string, reqBytes int64) {
+func (s *Service) writePrepError(clientCtx context.Context, cw *countingResponseWriter, proto apiProtocol, sseHeadersSent bool, err error, started time.Time, kind, boundary string, reqBytes int64) {
 	var resErr *resolutionError
 	status := http.StatusInternalServerError
 	errType := "api_error"
 	code := "internal_error"
-	msg := err.Error()
+	msg := "Failed to prepare local model."
 	state := "failed"
 	metricTarget := "unknown"
 	if errors.As(err, &resErr) {
@@ -740,9 +770,28 @@ func (s *Service) writePrepError(cw *countingResponseWriter, proto apiProtocol, 
 		if resErr.MetricTarget != "" {
 			metricTarget = resErr.MetricTarget
 		}
-	} else if errors.Is(err, context.Canceled) {
+	} else if arbCode, _, isArb := localmodels.IsMemoryArbiterError(err); isArb {
+		status = http.StatusServiceUnavailable
+		errType = "overloaded_error"
+		code = strings.ToLower(arbCode)
+		msg = localmodels.MemoryArbiterSafeMessage(arbCode)
+	} else if gErr := (*GatewayError)(nil); errors.As(err, &gErr) && localmodels.IsMemoryArbiterRefusalCode(gErr.Code) {
+		status = http.StatusServiceUnavailable
+		errType = "overloaded_error"
+		code = strings.ToLower(strings.TrimSpace(gErr.Code))
+		msg = localmodels.MemoryArbiterSafeMessage(gErr.Code)
+	} else if isClientCancelled(clientCtx, cw) {
 		status = 499
 		state = "cancelled"
+	} else if isUpstreamTimeoutError(err) {
+		status = http.StatusGatewayTimeout
+		code = "upstream_timeout"
+		msg = "Timed out preparing local model."
+	} else if errors.Is(err, context.Canceled) {
+		status = http.StatusServiceUnavailable
+		errType = "overloaded_error"
+		code = "model_load_cancelled"
+		msg = "Local model preparation was interrupted; retry shortly."
 	}
 	if state != "cancelled" {
 		if !sseHeadersSent {

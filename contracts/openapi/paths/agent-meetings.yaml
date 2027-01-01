@@ -64,3 +64,256 @@ regenerate:
         $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
       default:
         $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+memo:
+  get:
+    tags: [Agent Business API]
+    operationId: getAgentMeetingMemo
+    summary: Read the bound Human owner's private memo for one meeting capture.
+    security: [{ agentBearer: [] }]
+    x-deadline-ms: 10000
+    parameters:
+      - name: capture_id
+        in: query
+        required: true
+        schema:
+          $ref: "../components/common.yaml#/components/schemas/Id"
+    responses:
+      "200":
+        description: Owner-private meeting memo and optimistic-locking state version.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-meetings.yaml#/components/schemas/AgentMeetingMemo"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+  post:
+    tags: [Agent Business API]
+    operationId: putAgentMeetingMemo
+    summary: Save the bound Human owner's private memo for one meeting capture using atomic optimistic locking.
+    security: [{ agentBearer: [] }]
+    x-deadline-ms: 10000
+    x-max-request-body-bytes: 524288
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/agent-meetings.yaml#/components/schemas/AgentMeetingMemoSetRequest"
+    responses:
+      "200":
+        description: Saved meeting memo or canonical dry-run plan when dry_run is true.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-meetings.yaml#/components/schemas/AgentMeetingMemoSetResponse"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Conflict"
+      "413":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/PayloadTooLarge"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+transcript:
+  get:
+    tags: [Agent Business API]
+    operationId: getAgentMeetingTranscript
+    summary: Read the effective revised transcript, speaker bindings, and optional original ASR segments for one meeting capture.
+    security: [{ agentBearer: [] }]
+    x-deadline-ms: 10000
+    parameters:
+      - name: capture_id
+        in: query
+        required: true
+        schema:
+          $ref: "../components/common.yaml#/components/schemas/Id"
+      - name: include_original
+        in: query
+        required: false
+        schema:
+          type: boolean
+    responses:
+      "200":
+        description: Owner-scoped meeting transcript workspace state.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-meetings.yaml#/components/schemas/AgentMeetingTranscriptWorkspace"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+transcriptEdits:
+  post:
+    tags: [Agent Business API]
+    operationId: applyAgentMeetingTranscriptEdit
+    summary: Apply an optimistic-locked non-destructive edit, split, merge, speaker assignment, or reset on a meeting transcript.
+    security: [{ agentBearer: [] }]
+    x-deadline-ms: 10000
+    x-max-request-body-bytes: 262144
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/agent-meetings.yaml#/components/schemas/AgentMeetingTranscriptEditRequest"
+    responses:
+      "200":
+        description: Updated meeting transcript workspace state or canonical dry-run plan when dry_run is true.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-meetings.yaml#/components/schemas/AgentMeetingTranscriptEditResponse"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Conflict"
+      "413":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/PayloadTooLarge"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+speakersSet:
+  post:
+    tags: [Agent Business API]
+    operationId: upsertAgentMeetingSpeaker
+    summary: Bind a meeting speaker label to a display name, optional Personal Wiki contact, or self speaker profile.
+    security: [{ agentBearer: [] }]
+    x-deadline-ms: 10000
+    x-max-request-body-bytes: 32768
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/agent-meetings.yaml#/components/schemas/AgentMeetingSpeakerSetRequest"
+    responses:
+      "200":
+        description: Saved speaker binding or canonical dry-run plan when dry_run is true.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-meetings.yaml#/components/schemas/AgentMeetingSpeakerSetResponse"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Conflict"
+      "413":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/PayloadTooLarge"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+speakersDelete:
+  post:
+    tags: [Agent Business API]
+    operationId: deleteAgentMeetingSpeaker
+    summary: Remove a custom speaker binding for one meeting so it reverts to its fallback diarized speaker label.
+    security: [{ agentBearer: [] }]
+    x-deadline-ms: 10000
+    x-max-request-body-bytes: 32768
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/agent-meetings.yaml#/components/schemas/AgentMeetingSpeakerDeleteRequest"
+    responses:
+      "200":
+        description: Speaker binding removal result or canonical dry-run plan when dry_run is true.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-meetings.yaml#/components/schemas/AgentMeetingSpeakerDeleteResponse"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Conflict"
+      "413":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/PayloadTooLarge"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+hide:
+  post:
+    tags: [Agent Business API]
+    operationId: hideAgentMeeting
+    summary: Request Sponsor confirmation to hide one meeting from the bound Human owner's Meetings view.
+    security: [{ agentBearer: [] }]
+    x-deadline-ms: 10000
+    x-max-request-body-bytes: 32768
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/agent-meetings.yaml#/components/schemas/AgentMeetingHideRequest"
+    responses:
+      "200":
+        description: Pending Sponsor confirmation receipt or canonical dry-run plan when dry_run is true.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-meetings.yaml#/components/schemas/AgentMeetingHideResponse"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Conflict"
+      "413":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/PayloadTooLarge"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"

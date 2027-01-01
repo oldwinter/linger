@@ -27,8 +27,9 @@ type Candidate struct {
 
 // EventJudgeRequest is what AnotherMe weighs an event against.
 type EventJudgeRequest struct {
-	Rules     JudgeRules
-	OpenItems []OpenItem
+	Rules        JudgeRules
+	OpenItems    []OpenItem
+	SummaryRunes int
 }
 
 // EventJudge returns the rules AnotherMe judges an event by, put before the

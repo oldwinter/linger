@@ -25,6 +25,7 @@ import {
 } from "../room-queries";
 import { translate, type Translate } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
+import { hasUnsafeErrorDetail } from "@/lib/safe-error-detail";
 
 import { artifactPreviewCache } from "../files/artifact-preview-cache";
 import type { RoomDocumentCollaborationSession } from "./room-document-collaboration";
@@ -67,11 +68,15 @@ export function useRoomDocumentSession({
     roomId === undefined
       ? documentQueryKey(tenantId, documentId ?? "")
       : roomDocumentQueryKey(tenantId, roomId, documentId ?? "");
-  function validateDocument(document: TeamHubDocument) {
-    const sources = Array.isArray(document.from) ? document.from : [];
+  function validateDocument(document: unknown): TeamHubDocument {
+    if (!isPlainObject(document)) {
+      throw new InvalidDocumentResponseError();
+    }
+    const candidate = document as TeamHubDocument;
+    const sources = Array.isArray(candidate.from) ? candidate.from : [];
     if (
-      document.id !== documentId ||
-      document.tenant_id !== tenantId ||
+      candidate.id !== documentId ||
+      candidate.tenant_id !== tenantId ||
       (roomId !== undefined &&
         !sources.some(
           (source) =>
@@ -84,7 +89,7 @@ export function useRoomDocumentSession({
         status: 404,
       });
     }
-    return document;
+    return candidate;
   }
   // Keep in-flight input local to this viewer. Effect replay can reattach its
   // mutation observer without issuing another HTTP request or sharing a token.
@@ -138,9 +143,18 @@ export function useRoomDocumentSession({
             );
           throw error;
         });
-        validateDocument(result.document);
-        queryClient.setQueryData(queryKey, result.document);
-        return { ...result, generation: input.generation };
+        if (
+          !isPlainObject(result) ||
+          !isPlainObject(result.document) ||
+          (result.collaboration_credential !== undefined &&
+            result.collaboration_credential !== null &&
+            !isPlainObject(result.collaboration_credential))
+        ) {
+          throw new InvalidDocumentResponseError();
+        }
+        const validated = validateDocument(result.document);
+        queryClient.setQueryData(queryKey, validated);
+        return { ...result, document: validated, generation: input.generation };
       })();
       openingRequestRef.current = {
         key,
@@ -163,10 +177,12 @@ export function useRoomDocumentSession({
     const identity = await queryClient.ensureQueryData(
       teamHubIdentityQueryOptions(client),
     );
-    const actor = identity.actors.find(
-      (candidate) => candidate.tenant_id === tenantId,
+    const actors = Array.isArray(identity?.actors) ? identity.actors : [];
+    const actor = actors.find(
+      (candidate) =>
+        isPlainObject(candidate) && candidate.tenant_id === tenantId,
     );
-    if (actor !== undefined)
+    if (actor !== undefined && typeof actor.id === "string")
       await deleteRoomDocumentLocalCopies({
         actorIds: [actor.id],
         documentId: id,
@@ -174,6 +190,7 @@ export function useRoomDocumentSession({
   }
   const opened =
     opening.data?.generation === sessionGeneration &&
+    isPlainObject(opening.data.document) &&
     opening.data.document.id === documentId &&
     opening.data.document.tenant_id === tenantId
       ? opening.data
@@ -200,14 +217,21 @@ export function useRoomDocumentSession({
   const runtimeClientRef = useRef(client);
   const document =
     opened === undefined ? undefined : (documentQuery.data ?? opened.document);
-  const collaborationCredential = opened?.collaboration_credential;
+  const collaborationCredential = isPlainObject(
+    opened?.collaboration_credential,
+  )
+    ? opened.collaboration_credential
+    : undefined;
   const credentialReadOnly =
     opened === undefined
       ? undefined
       : opened.document.draft_capability === "read";
   const credentialGeneration = opened?.generation;
-  const actor = identityQuery.data?.actors.find(
-    (candidate) => candidate.tenant_id === document?.tenant_id,
+  const actor = (
+    Array.isArray(identityQuery.data?.actors) ? identityQuery.data.actors : []
+  ).find(
+    (candidate) =>
+      isPlainObject(candidate) && candidate.tenant_id === document?.tenant_id,
   );
   const actorDisplayName = actor?.display_name;
   const actorId = actor?.id;
@@ -351,6 +375,17 @@ export function useRoomDocumentSession({
               }).catch(() => undefined);
             throw error;
           });
+          if (
+            !isPlainObject(refreshed) ||
+            typeof refreshed.document_id !== "string" ||
+            typeof refreshed.expires_at !== "string" ||
+            typeof refreshed.collaboration_credential !== "string" ||
+            !refreshed.collaboration_credential
+          ) {
+            throw new Error(
+              "TeamHub returned inconsistent Document session metadata.",
+            );
+          }
           validateRefreshedCredential({
             documentId: refreshed.document_id,
             expectedDocumentId: activeDocumentId,
@@ -465,11 +500,24 @@ function validateRefreshedCredential(input: {
   }
 }
 
+class InvalidDocumentResponseError extends Error {
+  constructor() {
+    super("Invalid Document response.");
+    this.name = "InvalidDocumentResponseError";
+  }
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
 function collaborationErrorMessage(
   error: unknown,
   t: Translate,
 ): string | undefined {
   if (error === undefined || error === null) return undefined;
+  if (error instanceof InvalidDocumentResponseError)
+    return t(m.collaborationOpenFailed);
   if (error instanceof DocumentCopyError)
     return t(documentLocalCopyMessages.unavailable);
   if (
@@ -479,8 +527,18 @@ function collaborationErrorMessage(
   ) {
     return t(m.documentUnavailable);
   }
-  return error instanceof Error && error.message.trim()
-    ? error.message
+  if (
+    error instanceof TypeError ||
+    error instanceof ReferenceError ||
+    error instanceof SyntaxError ||
+    error instanceof RangeError ||
+    error instanceof URIError
+  ) {
+    return t(m.collaborationOpenFailed);
+  }
+  const message = error instanceof Error ? error.message.trim() : "";
+  return message && !hasUnsafeErrorDetail(message)
+    ? message
     : t(m.collaborationOpenFailed);
 }
 

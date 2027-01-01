@@ -335,6 +335,11 @@ describe("WorkspaceGrantsModule", () => {
       "\\\\?\\C:\\Users\\alice\\.ssh",
       "\\\\?\\C:\\Users\\alice\\AppData\\Roaming\\LingerX",
       "\\\\?\\UNC\\fileserver\\share",
+      "\\\\?\\UNC\\fileserver\\share\\repo",
+      "\\\\fileserver\\share\\repo",
+      "\\\\localhost\\c$\\Windows",
+      "\\\\127.0.0.1\\c$\\Windows",
+      "//localhost/c$/Windows",
     ]) {
       expect(
         () => validateWorkspaceGrantPath(blocked, winOpts),
@@ -345,8 +350,6 @@ describe("WorkspaceGrantsModule", () => {
     for (const allowed of [
       "C:\\Users\\alice\\Projects\\demo",
       "\\\\?\\C:\\Users\\alice\\Projects\\demo",
-      "\\\\?\\UNC\\fileserver\\share\\repo",
-      "\\\\fileserver\\share\\repo",
     ]) {
       expect(
         () => validateWorkspaceGrantPath(allowed, winOpts),

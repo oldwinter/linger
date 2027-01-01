@@ -47,6 +47,7 @@ export interface RoomMessageSender {
     body: string;
     contextDocumentVersionIds?: string[];
     deliveryMode?: TeamHubMessageDeliveryMode;
+    targetComputerId?: string;
     documentReferences?: TeamHubMessageDocumentReference[];
     idempotencyKey: string;
     mentions: TeamHubActorRef[];
@@ -56,6 +57,11 @@ export interface RoomMessageSender {
     contextMessageIds?: string[];
     voiceLiveTurn?: TeamHubVoiceLiveTurnMarker;
     onAttachmentProgress?: (clientId: string, progress: number) => void;
+    prepareQuotes?: () => Promise<{
+      body: string;
+      runtimeDirectives?: TeamHubRuntimeDirectives;
+      contextMessageIds: string[];
+    }>;
     beforePost?: () => void;
     onPostStarted?: () => void;
     roomId: string;
@@ -266,35 +272,6 @@ function createRoomMessageSender(client: RoomMessageClient): RoomMessageSender {
         return result.value;
       });
 
-      const content = input.body.trim()
-        ? createTeamHubMessageContent({
-            files: [],
-            mentions: input.mentions,
-            mentionTokens: input.mentionTokens,
-            documentReferences: input.documentReferences,
-            skillReferences: input.skillReferences,
-            text: input.body,
-          })
-        : { raw_message: "", segments: [] };
-      const messageInput = {
-        ...content,
-        ...(input.deliveryMode ? { delivery_mode: input.deliveryMode } : {}),
-        ...(input.runtimeDirectives
-          ? { runtime_directives: input.runtimeDirectives }
-          : {}),
-        ...(input.voiceLiveTurn
-          ? { voice_live_turn: input.voiceLiveTurn }
-          : {}),
-        ...(input.contextDocumentVersionIds?.length
-          ? { context_document_version_ids: input.contextDocumentVersionIds }
-          : {}),
-        ...(input.contextMessageIds?.length
-          ? { context_message_ids: input.contextMessageIds }
-          : {}),
-        ...(uploads.length > 0
-          ? { attachment_upload_ids: uploads.map((upload) => upload.id) }
-          : {}),
-      };
       // Upload settlement yields even for a text-only message.
       // Older servers reject unknown JSON fields. Re-read their roster as
       // late as possible instead of retrying a rejected guarded POST unguarded.
@@ -315,6 +292,42 @@ function createRoomMessageSender(client: RoomMessageClient): RoomMessageSender {
             message: translate(privacyMessages.changed),
           });
       }
+      // Validate only quoted sends after staging, including retried uploads.
+      const prepared = input.prepareQuotes
+        ? await input.prepareQuotes()
+        : input;
+      const content = prepared.body.trim()
+        ? createTeamHubMessageContent({
+            files: [],
+            mentions: input.mentions,
+            mentionTokens: input.mentionTokens,
+            documentReferences: input.documentReferences,
+            skillReferences: input.skillReferences,
+            text: prepared.body,
+          })
+        : { raw_message: "", segments: [] };
+      const messageInput = {
+        ...content,
+        ...(input.targetComputerId !== undefined
+          ? { target_computer_id: input.targetComputerId }
+          : {}),
+        ...(input.deliveryMode ? { delivery_mode: input.deliveryMode } : {}),
+        ...(prepared.runtimeDirectives
+          ? { runtime_directives: prepared.runtimeDirectives }
+          : {}),
+        ...(input.voiceLiveTurn
+          ? { voice_live_turn: input.voiceLiveTurn }
+          : {}),
+        ...(input.contextDocumentVersionIds?.length
+          ? { context_document_version_ids: input.contextDocumentVersionIds }
+          : {}),
+        ...(prepared.contextMessageIds?.length
+          ? { context_message_ids: prepared.contextMessageIds }
+          : {}),
+        ...(uploads.length > 0
+          ? { attachment_upload_ids: uploads.map((upload) => upload.id) }
+          : {}),
+      };
       input.beforePost?.();
       input.signal?.throwIfAborted();
       intent.createAttempted = true;

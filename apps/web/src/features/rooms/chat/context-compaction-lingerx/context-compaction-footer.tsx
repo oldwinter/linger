@@ -1,3 +1,4 @@
+import { useEffect, useRef, useState } from "react";
 import {
   useIsMutating,
   useMutation,
@@ -8,7 +9,7 @@ import { teamHubData } from "@/features/teamhub/teamhub-api";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 import { TeamHubError } from "@/features/teamhub/teamhub-error";
 import type { TeamHubRoomAgentContextTelemetry } from "@/features/teamhub/teamhub-types";
-import { useT } from "@/i18n/use-translation";
+import { useT, useTranslation } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
 import {
@@ -18,8 +19,15 @@ import {
 import { compactionKeys } from "./use-pi-threshold";
 import { contextCompactionMessages as m } from "./context-compaction.messages";
 
+import { cooldownCopy } from "./cooldown-copy";
+
 const presets = [0, 60, 75, 85] as const;
 type Preset = (typeof presets)[number];
+interface CompactionMutationVariables {
+  readonly target: Preset | "compact";
+  readonly scope: string;
+  readonly token: number;
+}
 const supported = new Set(["pi", "claude", "codex", "antigravity"]);
 
 interface Props {
@@ -27,7 +35,7 @@ interface Props {
   tenantId: string;
   roomId: string;
   sideChatId?: string;
-  entry: TeamHubRoomAgentContextTelemetry;
+  entry: TeamHubRoomAgentContextTelemetry & { cooldownUntil?: number };
   working: boolean;
   inspectingThreshold: boolean;
 }
@@ -55,8 +63,45 @@ function CompactionControls({
 }: Props) {
   const t = useT();
   const cache = useQueryClient();
+  const copy = cooldownCopy(useTranslation().language);
+  const until = entry.cooldownUntil ?? 0;
+  const [expired, setExpired] = useState(0);
+  useEffect(() => {
+    if (!until) return;
+    const timeout = setTimeout(
+      () => setExpired(until),
+      Math.max(0, until - Date.now()),
+    );
+    return () => clearTimeout(timeout);
+  }, [until]);
+  const used = entry.last_usage?.context_used_tokens;
+  const windowSize = entry.context_window;
+  const remaining =
+    entry.availability === "exact" &&
+    windowSize &&
+    windowSize > 0 &&
+    used != null &&
+    used >= 0 &&
+    used <= windowSize &&
+    used >= windowSize * 0.9
+      ? windowSize - used
+      : undefined;
   const room = sideChatId ?? roomId;
   const agent = entry.agent_actor_id;
+  const scopeKey = `${tenantId}:${room}:${agent}`;
+  const inFlightTokenByScopeRef = useRef<Map<string, number>>(new Map());
+  const lockTokenRef = useRef(0);
+  useEffect(() => {
+    const inFlightTokens = inFlightTokenByScopeRef.current;
+    return () => {
+      inFlightTokens.clear();
+    };
+  }, []);
+  const releaseLock = (scope: string, token: number) => {
+    if (inFlightTokenByScopeRef.current.get(scope) === token) {
+      inFlightTokenByScopeRef.current.delete(scope);
+    }
+  };
   const runtime = entry.runtime_type;
   const pi = runtime === "pi";
   const available = supported.has(runtime ?? "");
@@ -84,10 +129,8 @@ function CompactionControls({
     mutationKey,
     networkMode: "always",
     retry: false,
-    mutationFn: (percent: Preset | "compact") =>
-      percent === "compact"
-        ? request("compact")
-        : request("configure", percent),
+    mutationFn: ({ target }: CompactionMutationVariables) =>
+      target === "compact" ? request("compact") : request("configure", target),
     onSuccess: async (result) => {
       if (result.status === "configured" && pi) {
         cache.setQueryData(inspectKey, result);
@@ -95,6 +138,12 @@ function CompactionControls({
       }
       if (result.status !== "compacted" && result.status !== "configured")
         return;
+      if (pi && result.status === "compacted")
+        cache.setQueryData<{ cooldownUntil?: number }>(inspectKey, (current) =>
+          current?.cooldownUntil === until
+            ? { ...current, cooldownUntil: 0 }
+            : current,
+        );
       await Promise.all([
         cache.invalidateQueries({
           queryKey: roomContextTelemetryQueryKey(tenantId, roomId, sideChatId),
@@ -108,14 +157,39 @@ function CompactionControls({
           : []),
       ]);
     },
+    onSettled: (_data, _error, variables) => {
+      releaseLock(variables.scope, variables.token);
+    },
   });
   const status = update.data?.status;
+  const paused = pi && until > expired && until > Date.now();
   const disabled = working || pending || !available;
   const canSet = hasWindow && (!pi || selected !== undefined);
+  function triggerUpdate(target: Preset | "compact") {
+    if (disabled || inFlightTokenByScopeRef.current.has(scopeKey)) return;
+    if (
+      target !== "compact" &&
+      (!canSet || inspectingThreshold || selected === target)
+    ) {
+      return;
+    }
+    const lockedScope = scopeKey;
+    const token = lockTokenRef.current + 1;
+    lockTokenRef.current = token;
+    inFlightTokenByScopeRef.current.set(lockedScope, token);
+    try {
+      update.mutate({ target, scope: lockedScope, token });
+    } catch (error) {
+      releaseLock(lockedScope, token);
+      throw error;
+    }
+  }
   function feedback() {
     if (!available) return t(m.unsupported);
     if (status === "unsupported")
-      return t(update.variables === "compact" ? m.unsupported : m.noThreshold);
+      return t(
+        update.variables?.target === "compact" ? m.unsupported : m.noThreshold,
+      );
     if (working || status === "busy") return t(m.busy);
     if (update.isError)
       return update.error instanceof TeamHubError
@@ -123,7 +197,7 @@ function CompactionControls({
         : t(m.failed);
     switch (status) {
       case "compacted":
-        return t(m.compacted);
+        return t(paused ? m.model : m.compacted);
       case "input_arrived":
         return t(m.interrupted);
       case "nothing_to_compact":
@@ -131,7 +205,9 @@ function CompactionControls({
       case "suspended":
         return t(m.suspended);
       case "unavailable":
-        return t(update.variables === "compact" ? m.unavailable : m.failed);
+        return t(
+          update.variables?.target === "compact" ? m.unavailable : m.failed,
+        );
       case "configured":
         return t(m.configured);
       default:
@@ -166,9 +242,7 @@ function CompactionControls({
                     : "text-muted-foreground enabled:hover:text-foreground",
                 )}
                 disabled={disabled || !canSet || inspectingThreshold}
-                onClick={() => {
-                  if (!disabled && selected !== value) update.mutate(value);
-                }}
+                onClick={() => triggerUpdate(value)}
               >
                 {value ? t(m.percent, { value }) : t(m.automatic)}
               </button>
@@ -176,17 +250,27 @@ function CompactionControls({
           </div>
         </div>
       )}
+      {available && (paused || remaining !== undefined) && (
+        <div role="note" className="space-y-1 text-xs leading-4">
+          {paused && <p>{copy.paused}</p>}
+          {remaining !== undefined && (
+            <p className="font-medium text-destructive">
+              {copy.low(remaining)}
+            </p>
+          )}
+        </div>
+      )}
       <button
         type="button"
         disabled={disabled}
         className="h-8 w-full rounded-lg bg-foreground px-3 text-xs font-medium text-background enabled:hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-45"
-        onClick={() => {
-          if (!disabled) update.mutate("compact");
-        }}
+        onClick={() => triggerUpdate("compact")}
       >
         {pending
-          ? t(update.variables === "compact" ? m.compacting : m.saving)
-          : t(m.compact)}
+          ? t(update.variables?.target === "compact" ? m.compacting : m.saving)
+          : paused
+            ? copy.retry
+            : t(m.compact)}
       </button>
       <p role="status" className="text-[11px] leading-4 text-muted-foreground">
         {feedback()}

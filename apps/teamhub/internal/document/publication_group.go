@@ -55,7 +55,16 @@ func (s *Service) ListPublicationGroupItems(
 		return PublicationGroupListing{}, ErrInvalidInput
 	}
 
-	queries := store.New(s.pool)
+	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{
+		IsoLevel:   pgx.RepeatableRead,
+		AccessMode: pgx.ReadOnly,
+	})
+	if err != nil {
+		return PublicationGroupListing{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	queries := store.New(tx)
 	group, err := queries.GetAuthorizedDocumentPublicationGroup(ctx, store.GetAuthorizedDocumentPublicationGroupParams{
 		RoomID:             roomID,
 		PublicationGroupID: publicationGroupID,

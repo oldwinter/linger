@@ -4,10 +4,59 @@ import type { GLTF } from "three/examples/jsm/loaders/GLTFLoader.js";
 import type { State } from "./plan";
 
 export type Action = State | "sip" | "play" | "stand" | "walk" | "sofa";
+
+const ALL_ACTIONS: readonly Action[] = [
+  "idle",
+  "working",
+  "needs_you",
+  "error",
+  "done",
+  "waiting_quota",
+  "conference",
+  "look_around",
+  "stand",
+  "sip",
+  "play",
+  "sofa",
+  "walk",
+];
+
 const v = (x = 0, y = 0, z = 0) => new T.Vector3(x, y, z);
 const up = v(0, 1, 0),
   right = v(1, 0, 0),
   forward = v(0, 0, 1);
+
+export interface BakedTrack {
+  boneIndex: number;
+  sample: T.QuaternionLinearInterpolant;
+}
+
+export interface BakedRig {
+  boneNames: string[];
+  hipIndex: number;
+  headIndex: number;
+  spineIndex: number;
+  leftArmIndex: number;
+  leftForeArmIndex: number;
+  rightForeArmIndex: number;
+  origin: T.Vector3;
+  rest: T.Quaternion[];
+  duration: number;
+  tracks: BakedTrack[];
+  stride: number;
+  soles: number[];
+  poses: Map<Action, { q: T.Quaternion[]; hip: T.Vector3 }>;
+  baseline: number;
+}
+
+const bakedRigCache = new WeakMap<T.Object3D, WeakMap<GLTF, BakedRig>>();
+const bakedRigKeyCache = new Map<string, BakedRig>();
+const MAX_BAKED_RIG_KEYS = 48;
+
+export function clearRigCache() {
+  bakedRigKeyCache.clear();
+}
+
 export function rotationDelta(
   to: T.Quaternion,
   from: T.Quaternion,
@@ -19,6 +68,7 @@ export function rotationDelta(
     .multiply(sample)
     .normalize();
 }
+
 function aim(bone: T.Bone, tip: T.Bone, target: T.Vector3) {
   const origin = bone.getWorldPosition(v());
   const direction = tip.getWorldPosition(v()).sub(origin).normalize();
@@ -31,6 +81,7 @@ function aim(bone: T.Bone, tip: T.Bone, target: T.Vector3) {
     bone.parent!.getWorldQuaternion(new T.Quaternion()).invert().multiply(q),
   );
 }
+
 function solve(
   a: T.Bone,
   b: T.Bone,
@@ -58,33 +109,41 @@ function solve(
   aim(a, b, joint);
   aim(b, c, start.addScaledVector(dir, distance));
 }
-export function rig(pivot: T.Group, source: GLTF) {
+
+function collectBones(pivot: T.Group): T.Bone[] {
   const bones: T.Bone[] = [];
   pivot.traverse((o) => {
     if (o instanceof T.Bone) bones.push(o);
   });
-  const byName = new Map(bones.map((b) => [b.name, b]));
-  const bone = (name: string) => byName.get(name)!;
-  const hip = bone("Hips"),
-    origin = hip.position.clone();
+  return bones;
+}
+
+export function bakeRig(pivot: T.Group, source: GLTF): BakedRig {
+  const bones = collectBones(pivot);
+  const byName = new Map(bones.map((b, index) => [b.name, { bone: b, index }]));
+  const bone = (name: string) => byName.get(name)!.bone;
+  const boneIndex = (name: string) => byName.get(name)?.index ?? -1;
+  const hip = bone("Hips");
+  const hipIndex = boneIndex("Hips");
+  const origin = hip.position.clone();
   const rest = bones.map((b) => b.quaternion.clone());
   const clip = source.animations[0]!;
-  const tracks = clip.tracks.flatMap((track) => {
+  const tracks: BakedTrack[] = clip.tracks.flatMap((track) => {
     const [name, prop] = track.name.split(".");
-    const from = source.scene.getObjectByName(name!),
-      to = byName.get(name!);
-    if (!to || !from || prop !== "quaternion") return [];
+    const from = source.scene.getObjectByName(name!);
+    const entry = byName.get(name!);
+    if (!entry || !from || prop !== "quaternion") return [];
     const key = track.clone(),
       q = new T.Quaternion();
     for (let i = 0; i < key.values.length; i += 4)
       rotationDelta(
-        to.quaternion,
+        entry.bone.quaternion,
         from.quaternion,
         q.fromArray(key.values, i),
       ).toArray(key.values, i);
     return [
       {
-        to,
+        boneIndex: entry.index,
         sample: new T.QuaternionLinearInterpolant(key.times, key.values, 4),
       },
     ];
@@ -94,8 +153,9 @@ export function rig(pivot: T.Group, source: GLTF) {
     bones.forEach((b, i) => b.quaternion.copy(rest[i]!));
   };
   const walk = (phase: number) => {
-    for (const { to, sample } of tracks)
-      to.quaternion.fromArray(sample.evaluate(phase * clip.duration));
+    const sampleTime = phase * clip.duration;
+    for (const { boneIndex: idx, sample } of tracks)
+      bones[idx]!.quaternion.fromArray(sample.evaluate(sampleTime));
   };
   let low = Infinity,
     high = -Infinity;
@@ -133,7 +193,7 @@ export function rig(pivot: T.Group, source: GLTF) {
   restore();
   const poses = new Map<Action, { q: T.Quaternion[]; hip: T.Vector3 }>();
   const baseline = pivot.position.y;
-  function pose(action: Action) {
+  function solvePose(action: Action) {
     const cached = poses.get(action);
     if (cached) return cached;
     restore();
@@ -183,39 +243,63 @@ export function rig(pivot: T.Group, source: GLTF) {
     return out;
   }
   // Solve before the parent enters world space, independent of floor and yaw.
-  for (const action of [
-    "idle",
-    "working",
-    "needs_you",
-    "error",
-    "done",
-    "waiting_quota",
-    "conference",
-    "look_around",
-    "stand",
-    "sip",
-    "play",
-    "sofa",
-    "walk",
-  ] as const)
-    pose(action);
+  for (const action of ALL_ACTIONS) solvePose(action);
   restore();
-  const current = rest.map((q) => q.clone()),
-    base = origin.clone();
+  return {
+    boneNames: bones.map((b) => b.name),
+    hipIndex,
+    headIndex: boneIndex("Head"),
+    spineIndex: boneIndex("Spine"),
+    leftArmIndex: boneIndex("LeftArm"),
+    leftForeArmIndex: boneIndex("LeftForeArm"),
+    rightForeArmIndex: boneIndex("RightForeArm"),
+    origin,
+    rest,
+    duration: clip.duration,
+    tracks,
+    stride,
+    soles,
+    poses,
+    baseline,
+  };
+}
+
+export function bindRig(pivot: T.Group, baked: BakedRig) {
+  const collected = collectBones(pivot);
+  let bones = collected;
+  if (
+    collected.length !== baked.boneNames.length ||
+    collected.some((b, i) => b.name !== baked.boneNames[i])
+  ) {
+    const byName = new Map(collected.map((b) => [b.name, b]));
+    bones = baked.boneNames.map((name) => byName.get(name)!);
+  }
+  const hip = bones[baked.hipIndex]!;
+  const head = bones[baked.headIndex]!;
+  const spine = bones[baked.spineIndex]!;
+  const leftArm = bones[baked.leftArmIndex]!;
+  const leftForeArm = bones[baked.leftForeArmIndex]!;
+  const rightForeArm = bones[baked.rightForeArmIndex]!;
+  const current = baked.rest.map((q) => q.clone());
+  const base = baked.origin.clone();
+  const { tracks, duration, soles, poses, baseline, stride } = baked;
   let first = true;
   return {
     stride,
     animate(action: Action, t: number, phase: number, dt: number) {
-      const p = pose(action),
-        alpha = first ? 1 : 1 - Math.exp(-dt * 8);
+      const p = poses.get(action) ?? poses.get("idle")!;
+      const alpha = first ? 1 : 1 - Math.exp(-dt * 8);
       first = false;
       hip.position.copy(base.lerp(p.hip, alpha));
-      bones.forEach((b, i) =>
-        b.quaternion.copy(current[i]!.slerp(p.q[i]!, alpha)),
-      );
+      for (let i = 0; i < bones.length; i++)
+        bones[i]!.quaternion.copy(current[i]!.slerp(p.q[i]!, alpha));
       pivot.position.y = baseline;
       if (action === "walk") {
-        walk(phase);
+        const sampleTime = phase * duration;
+        for (let i = 0; i < tracks.length; i++) {
+          const { boneIndex: idx, sample } = tracks[i]!;
+          bones[idx]!.quaternion.fromArray(sample.evaluate(sampleTime));
+        }
         const frame = phase * 24,
           i = Math.floor(frame);
         pivot.position.y -= T.MathUtils.lerp(
@@ -225,20 +309,51 @@ export function rig(pivot: T.Group, source: GLTF) {
         );
         return;
       }
-      bone("Head")
+      head
         .rotateOnAxis(up, Math.sin(t * 1.37) * 0.095)
         .rotateOnAxis(right, Math.sin(t * 2.1) * 0.055);
-      bone("Spine").rotateOnAxis(forward, Math.sin(t * 1.67) * 0.037);
-      if (action === "working" || action === "play")
-        for (const side of ["Left", "Right"])
-          bone(side + "ForeArm").rotateOnAxis(
-            right,
-            0.19 * Math.sin(t * 15 + (side === "Left" ? 0 : 3)),
-          );
+      spine.rotateOnAxis(forward, Math.sin(t * 1.67) * 0.037);
+      if (action === "working" || action === "play") {
+        leftForeArm.rotateOnAxis(right, 0.19 * Math.sin(t * 15));
+        rightForeArm.rotateOnAxis(right, 0.19 * Math.sin(t * 15 + 3));
+      }
       if (action === "needs_you" || action === "done")
-        bone("RightForeArm").rotateOnAxis(forward, 0.49 * Math.sin(t * 6));
+        rightForeArm.rotateOnAxis(forward, 0.49 * Math.sin(t * 6));
       if (action === "conference")
-        bone("LeftArm").rotateOnAxis(right, 0.27 * Math.sin(t * 4));
+        leftArm.rotateOnAxis(right, 0.27 * Math.sin(t * 4));
     },
   };
+}
+
+export function rig(
+  pivot: T.Group,
+  source: GLTF,
+  template?: T.Object3D | string,
+) {
+  let baked: BakedRig | undefined;
+  if (typeof template === "string") {
+    baked = bakedRigKeyCache.get(template);
+    if (!baked) {
+      baked = bakeRig(pivot, source);
+      if (bakedRigKeyCache.size >= MAX_BAKED_RIG_KEYS) {
+        const oldest = bakedRigKeyCache.keys().next().value;
+        if (oldest !== undefined) bakedRigKeyCache.delete(oldest);
+      }
+      bakedRigKeyCache.set(template, baked);
+    }
+  } else if (template) {
+    let bySource = bakedRigCache.get(template);
+    baked = bySource?.get(source);
+    if (!baked) {
+      baked = bakeRig(pivot, source);
+      if (!bySource) {
+        bySource = new WeakMap();
+        bakedRigCache.set(template, bySource);
+      }
+      bySource.set(source, baked);
+    }
+  } else {
+    baked = bakeRig(pivot, source);
+  }
+  return bindRig(pivot, baked);
 }

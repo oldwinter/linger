@@ -222,12 +222,34 @@ export function parseArguments(
         continue;
       }
     }
-    const rejectsLeadingHyphen =
+    const rejectsSeparateLeadingHyphen =
+      definition.rejectLeadingHyphen === true ||
+      definition.rejectLeadingHyphen === "separate-token" ||
+      name === "--fields" ||
+      name === "--expected-version";
+    const rejectsSeparateKnownFlag =
+      definition.rejectLeadingHyphen === "separate-known-flag";
+    const rejectsInlineLeadingHyphen =
       definition.rejectLeadingHyphen === true ||
       name === "--fields" ||
       name === "--expected-version";
     if (
-      rejectsLeadingHyphen &&
+      rejectsSeparateKnownFlag &&
+      !definition.boolean &&
+      separator < 0 &&
+      isKnownSeparateFlagToken(args[index + 1], definitions, globalDefinitions)
+    ) {
+      const nextFlag = args[index + 1]!;
+      throw usageError(`${name} needs a value.`, [
+        inputIssue(
+          name,
+          "missing",
+          `required; got flag ${echo(nextFlag)} instead of a value (use ${name}=${nextFlag} to pass it literally).`,
+        ),
+      ]);
+    }
+    if (
+      rejectsSeparateLeadingHyphen &&
       !definition.boolean &&
       separator < 0 &&
       (args[index + 1] === undefined || args[index + 1]!.startsWith("-"))
@@ -240,7 +262,9 @@ export function parseArguments(
             ? "required; give a comma-separated list of field paths after --fields."
             : name === "--expected-version"
               ? "required; give a state version token from --dry-run after --expected-version (values starting with '-' are rejected)."
-              : `required; give a value after ${name} (values starting with '-' are rejected).`,
+              : definition.rejectLeadingHyphen === "separate-token"
+                ? `required; give a value after ${name} (use ${name}=<value> for values starting with '-').`
+                : `required; give a value after ${name} (values starting with '-' are rejected).`,
         ),
       ]);
     }
@@ -253,7 +277,11 @@ export function parseArguments(
       throw usageError(`${name} needs a value.`, [
         inputIssue(name, "missing", "required; give a value after the flag."),
       ]);
-    if (rejectsLeadingHyphen && !definition.boolean && value.startsWith("-")) {
+    if (
+      rejectsInlineLeadingHyphen &&
+      !definition.boolean &&
+      value.startsWith("-")
+    ) {
       throw usageError(`${name} must not start with '-'.`, [
         inputIssue(
           name,
@@ -295,6 +323,25 @@ export function parseArguments(
     ordered,
     ...(bareFlags.size > 0 ? { bareFlags } : {}),
   };
+}
+
+function isKnownSeparateFlagToken(
+  token: string | undefined,
+  definitions: Record<string, CommandOption>,
+  globalDefinitions?: Record<string, CommandOption>,
+): boolean {
+  if (token === undefined || !token.startsWith("-") || token === "-") {
+    return false;
+  }
+  if (token === "--") {
+    return true;
+  }
+  const eq = token.indexOf("=");
+  const candidate = eq < 0 ? token : token.slice(0, eq);
+  return (
+    lookupOptionDefinition(candidate, definitions, globalDefinitions) !==
+    undefined
+  );
 }
 
 /**

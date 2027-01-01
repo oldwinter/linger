@@ -6,6 +6,8 @@ import { teamHubData } from "@/features/teamhub/teamhub-api";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 
 import { modelSourceQueryKey } from "./model-source-queries";
+import { normalizeHubSearchResponse } from "./hub-search-normalize";
+import { normalizeLocalModelsViewPools } from "./topology-normalize";
 
 type Schemas = components["schemas"];
 export type LocalModelsView = Schemas["LocalModelsView"];
@@ -100,12 +102,14 @@ export function localModelsQueryOptions(
   computerId: string,
 ) {
   return queryOptions({
-    queryFn: ({ signal }) =>
-      teamHubData(
-        client.api.GET(localModelsPath, {
-          params: { path: { computerId, tenantId } },
-          signal,
-        }),
+    queryFn: async ({ signal }) =>
+      normalizeLocalModelsViewPools(
+        await teamHubData(
+          client.api.GET(localModelsPath, {
+            params: { path: { computerId, tenantId } },
+            signal,
+          }),
+        ),
       ),
     queryKey: localModelsQueryKey(tenantId, computerId),
     refetchOnMount: "always",
@@ -1615,23 +1619,26 @@ export function localModelsHubSearchQueryOptions(
   input: LocalModelsHubSearchQueryInput,
 ) {
   return queryOptions({
-    queryFn: ({ signal }) =>
-      teamHubData(
-        client.api.GET(localModelsHubSearchPath, {
-          params: {
-            path: { computerId, tenantId },
-            query: {
-              q: input.query,
-              hub: input.hub,
-              format: input.format,
-              ...(input.modality && input.modality !== "all"
-                ? { modality: input.modality }
-                : {}),
-              limit: input.limit ?? 20,
+    queryFn: async ({ signal }) =>
+      normalizeHubSearchResponse(
+        await teamHubData(
+          client.api.GET(localModelsHubSearchPath, {
+            params: {
+              path: { computerId, tenantId },
+              query: {
+                q: input.query,
+                hub: input.hub,
+                format: input.format,
+                ...(input.modality && input.modality !== "all"
+                  ? { modality: input.modality }
+                  : {}),
+                limit: input.limit ?? 20,
+              },
             },
-          },
-          signal,
-        }),
+            signal,
+          }),
+        ),
+        computerId,
       ),
     queryKey: localModelsHubSearchQueryKey(tenantId, computerId, input),
     refetchOnWindowFocus: false,

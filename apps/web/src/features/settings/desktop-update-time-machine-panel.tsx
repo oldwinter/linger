@@ -6,6 +6,7 @@ import {
   RotateLeft01Icon,
   Shield01Icon,
 } from "@hugeicons/core-free-icons";
+import { isRecord } from "@linger/service-kit";
 import {
   lazy,
   Suspense,
@@ -13,6 +14,7 @@ import {
   useEffect,
   useId,
   useMemo,
+  useRef,
   useState,
 } from "react";
 import { useInRouterContext, useNavigate } from "react-router";
@@ -165,6 +167,51 @@ function stageLabel(
   }
 }
 
+interface NormalizedRollbackHistoryItem {
+  readonly timestamp: string;
+  readonly failedVersion: string;
+  readonly restoredVersion: string;
+  readonly stage?: DesktopUpdateRollbackHistoryItem["stage"];
+  readonly reason: string | undefined;
+  readonly rollbackSafe: boolean;
+  readonly dbRestored: boolean;
+  readonly manualRecoveryRequired: boolean;
+}
+
+function normalizeHistoryItems(
+  rawHistory: unknown,
+): readonly NormalizedRollbackHistoryItem[] {
+  if (!Array.isArray(rawHistory)) return [];
+  const items: NormalizedRollbackHistoryItem[] = [];
+  for (const entry of rawHistory) {
+    if (!isRecord(entry)) continue;
+    const stage: DesktopUpdateRollbackHistoryItem["stage"] | undefined =
+      entry.stage === "migrate" ||
+      entry.stage === "crash-watchdog" ||
+      entry.stage === "healthcheck"
+        ? entry.stage
+        : undefined;
+    items.push({
+      timestamp: typeof entry.timestamp === "string" ? entry.timestamp : "",
+      failedVersion:
+        typeof entry.failedVersion === "string" && entry.failedVersion.trim()
+          ? entry.failedVersion
+          : "—",
+      restoredVersion:
+        typeof entry.restoredVersion === "string" &&
+        entry.restoredVersion.trim()
+          ? entry.restoredVersion
+          : "—",
+      stage,
+      reason: typeof entry.reason === "string" ? entry.reason : undefined,
+      rollbackSafe: entry.rollbackSafe === true,
+      dbRestored: entry.dbRestored === true,
+      manualRecoveryRequired: entry.manualRecoveryRequired === true,
+    });
+  }
+  return items;
+}
+
 /**
  * Lazy-loaded Time-Machine & Guard Report sub-panel for Settings -> Updates.
  * Shows release highlights, the local rollback candidate, and update history.
@@ -181,9 +228,21 @@ export function DesktopUpdateTimeMachinePanel({
   const inRouter = useInRouterContext();
   const reasonId = useId();
   const [report, setReport] = useState<DesktopUpdateGuardReport | null>(null);
+  const [guardRefreshing, setGuardRefreshing] = useState(false);
+  const [guardRefreshError, setGuardRefreshError] = useState(false);
   const [confirmOpen, setConfirmOpen] = useState(false);
-  const [confirmChecked, setConfirmChecked] = useState(false);
+  const [confirmedTargetKey, setConfirmedTargetKey] = useState<string | null>(
+    null,
+  );
   const [rollingBack, setRollingBack] = useState(false);
+  const rollbackInFlightRef = useRef(false);
+  const guardReportReqIdRef = useRef(0);
+  const guardRefreshingRef = useRef(false);
+  const guardRefreshErrorRef = useRef(false);
+  const canRollbackRef = useRef(false);
+  const rollbackTargetKeyRef = useRef<string | null>(null);
+  const confirmedTargetKeyRef = useRef<string | null>(null);
+  const mountedRef = useRef(true);
   const [feedback, setFeedback] = useState<
     | { readonly tone: "success"; readonly text: string }
     | { readonly tone: "danger"; readonly text: string }
@@ -202,16 +261,47 @@ export function DesktopUpdateTimeMachinePanel({
     setRouterNav(() => fn);
   }, []);
 
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      guardReportReqIdRef.current += 1;
+    };
+  }, []);
+
   const refreshReport = useCallback(() => {
     if (typeof updateApi.getGuardReport !== "function") return;
+    const reqId = ++guardReportReqIdRef.current;
+    guardRefreshingRef.current = true;
+    guardRefreshErrorRef.current = false;
+    setGuardRefreshing(true);
+    setGuardRefreshError(false);
     void updateApi
       .getGuardReport()
       .then((next) => {
-        if (next && typeof next === "object") {
+        if (!mountedRef.current || reqId !== guardReportReqIdRef.current) {
+          return;
+        }
+        guardRefreshingRef.current = false;
+        setGuardRefreshing(false);
+        if (isRecord(next)) {
+          guardRefreshErrorRef.current = false;
+          setGuardRefreshError(false);
           setReport(next);
+        } else {
+          guardRefreshErrorRef.current = true;
+          setGuardRefreshError(true);
         }
       })
-      .catch(() => undefined);
+      .catch(() => {
+        if (!mountedRef.current || reqId !== guardReportReqIdRef.current) {
+          return;
+        }
+        guardRefreshingRef.current = false;
+        guardRefreshErrorRef.current = true;
+        setGuardRefreshing(false);
+        setGuardRefreshError(true);
+      });
   }, [updateApi]);
 
   useEffect(() => {
@@ -309,15 +399,68 @@ export function DesktopUpdateTimeMachinePanel({
     [routerNav],
   );
 
+  const currentVersion =
+    typeof report?.currentVersion === "string" ? report.currentVersion : "";
+  const rollback =
+    report && isRecord(report.rollback) ? report.rollback : undefined;
+  const lastInstall =
+    report && isRecord(report.lastInstall) ? report.lastInstall : undefined;
+  const targetVersion =
+    typeof rollback?.targetVersion === "string"
+      ? rollback.targetVersion.trim() || undefined
+      : undefined;
+  const canRollback = Boolean(
+    !guardRefreshing &&
+    !guardRefreshError &&
+    rollback?.available === true &&
+    rollback?.rollbackSafe === true &&
+    targetVersion &&
+    typeof updateApi.rollbackToPreviousVersion === "function",
+  );
+  const rollbackTargetKey =
+    canRollback && currentVersion && targetVersion
+      ? `${currentVersion}->${targetVersion}`
+      : null;
+  const confirmChecked = Boolean(
+    rollbackTargetKey && confirmedTargetKey === rollbackTargetKey,
+  );
+
+  useEffect(() => {
+    canRollbackRef.current = canRollback;
+    rollbackTargetKeyRef.current = rollbackTargetKey;
+  }, [canRollback, rollbackTargetKey]);
+
+  useEffect(() => {
+    confirmedTargetKeyRef.current = confirmedTargetKey;
+  }, [confirmedTargetKey]);
+
+  useEffect(() => {
+    confirmedTargetKeyRef.current = null;
+    setConfirmedTargetKey(null);
+  }, [rollbackTargetKey]);
+
   const handleConfirmRollback = useCallback(async () => {
-    if (typeof updateApi.rollbackToPreviousVersion !== "function") return;
+    if (
+      rollbackInFlightRef.current ||
+      guardRefreshingRef.current ||
+      guardRefreshErrorRef.current ||
+      !canRollbackRef.current ||
+      !rollbackTargetKeyRef.current ||
+      confirmedTargetKeyRef.current !== rollbackTargetKeyRef.current ||
+      typeof updateApi.rollbackToPreviousVersion !== "function"
+    ) {
+      return;
+    }
+    rollbackInFlightRef.current = true;
     setRollingBack(true);
     setFeedback(null);
     try {
       const result = await updateApi.rollbackToPreviousVersion();
+      if (!mountedRef.current) return;
       if (result?.ok) {
         setConfirmOpen(false);
-        setConfirmChecked(false);
+        confirmedTargetKeyRef.current = null;
+        setConfirmedTargetKey(null);
         setFeedback({
           tone: "success",
           text: t(m.rollbackSuccess, { version: result.toVersion }),
@@ -331,9 +474,14 @@ export function DesktopUpdateTimeMachinePanel({
         });
       }
     } catch {
-      setFeedback({ tone: "danger", text: t(r.unknownFailure) });
+      if (mountedRef.current) {
+        setFeedback({ tone: "danger", text: t(r.unknownFailure) });
+      }
     } finally {
-      setRollingBack(false);
+      rollbackInFlightRef.current = false;
+      if (mountedRef.current) {
+        setRollingBack(false);
+      }
     }
   }, [refreshReport, t, updateApi]);
 
@@ -341,16 +489,14 @@ export function DesktopUpdateTimeMachinePanel({
     return null;
   }
 
-  const rollback = report.rollback;
-  const targetVersion =
-    typeof rollback?.targetVersion === "string"
-      ? rollback.targetVersion.trim() || undefined
-      : undefined;
-  const canRollback = Boolean(
-    rollback?.available === true &&
-    rollback?.rollbackSafe === true &&
-    targetVersion &&
-    typeof updateApi.rollbackToPreviousVersion === "function",
+  const effectiveFeedback =
+    feedback ??
+    (guardRefreshError
+      ? { tone: "danger" as const, text: t(r.unknownFailure) }
+      : null);
+  const isConfirmDialogOpen = Boolean(confirmOpen && targetVersion);
+  const suppressCardAlert = Boolean(
+    isConfirmDialogOpen && effectiveFeedback?.tone === "danger",
   );
   // Desktop can also infer upgradedFrom from a local pointer or a viewed changelog.
   const from =
@@ -359,10 +505,10 @@ export function DesktopUpdateTimeMachinePanel({
       : undefined;
   const recordedUpgrade =
     from &&
-    from !== report.currentVersion &&
-    report.lastInstall?.version === report.currentVersion &&
-    report.lastInstall.previousVersion === from;
-  const history = Array.isArray(report.history) ? report.history : [];
+    from !== currentVersion &&
+    lastInstall?.version === currentVersion &&
+    lastInstall.previousVersion === from;
+  const history = normalizeHistoryItems(report.history);
 
   return (
     <div
@@ -378,19 +524,19 @@ export function DesktopUpdateTimeMachinePanel({
             <span className="text-sm font-medium text-foreground">
               {t(m.replayWhatsNewLabel)}
             </span>
-            {report.currentVersion ? (
+            {currentVersion ? (
               <span className="rounded-full border border-border bg-muted px-2 py-0.5 text-xs tabular-nums text-muted-foreground">
-                {from && from !== report.currentVersion
+                {from && from !== currentVersion
                   ? t(recordedUpgrade ? m.upgradedFromSummary : r.changes, {
                       from,
-                      to: report.currentVersion,
+                      to: currentVersion,
                     })
-                  : t(m.versionSummary, { version: report.currentVersion })}
+                  : t(m.versionSummary, { version: currentVersion })}
               </span>
             ) : null}
           </div>
           <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
-            {t(m.replayWhatsNewHint, { version: report.currentVersion })}
+            {t(m.replayWhatsNewHint, { version: currentVersion })}
           </p>
         </div>
         <Button
@@ -459,7 +605,7 @@ export function DesktopUpdateTimeMachinePanel({
                   {t(m.rollbackCurrentLabel)}
                 </dt>
                 <dd className="mt-0.5 font-medium tabular-nums text-foreground">
-                  {report.currentVersion}
+                  {currentVersion || t(r.empty)}
                 </dd>
               </div>
               <div className="flex flex-col justify-between rounded-lg border border-border bg-background px-3 py-2">
@@ -477,7 +623,8 @@ export function DesktopUpdateTimeMachinePanel({
             data-voice-risk="never"
             disabled={!canRollback || rollingBack}
             onClick={() => {
-              setConfirmChecked(false);
+              confirmedTargetKeyRef.current = null;
+              setConfirmedTargetKey(null);
               setFeedback(null);
               setConfirmOpen(true);
             }}
@@ -511,17 +658,27 @@ export function DesktopUpdateTimeMachinePanel({
           </div>
         ) : null}
 
-        {feedback ? (
+        {effectiveFeedback ? (
           <p
+            aria-hidden={suppressCardAlert || undefined}
             className={
-              feedback.tone === "success"
-                ? "mt-3 text-xs text-(--app-status-success-text)"
-                : "mt-3 text-xs text-(--app-status-danger-text)"
+              suppressCardAlert
+                ? "hidden"
+                : effectiveFeedback.tone === "success"
+                  ? "mt-3 text-xs text-(--app-status-success-text)"
+                  : "mt-3 text-xs text-(--app-status-danger-text)"
             }
             data-testid="desktop-updates-rollback-feedback"
-            role={feedback.tone === "danger" ? "alert" : "status"}
+            hidden={suppressCardAlert}
+            role={
+              suppressCardAlert
+                ? undefined
+                : effectiveFeedback.tone === "danger"
+                  ? "alert"
+                  : "status"
+            }
           >
-            {feedback.text}
+            {effectiveFeedback.text}
           </p>
         ) : null}
       </div>
@@ -555,9 +712,11 @@ export function DesktopUpdateTimeMachinePanel({
                   </span>
                 </div>
                 <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
-                  <span className="rounded-full border border-border bg-muted px-2 py-0.5 text-[11px] text-muted-foreground">
-                    {stageLabel(item.stage, t)}
-                  </span>
+                  {item.stage ? (
+                    <span className="rounded-full border border-border bg-muted px-2 py-0.5 text-[11px] text-muted-foreground">
+                      {stageLabel(item.stage, t)}
+                    </span>
+                  ) : null}
                   <span
                     className={
                       item.rollbackSafe
@@ -592,11 +751,12 @@ export function DesktopUpdateTimeMachinePanel({
       </div>
 
       {/* Double-Confirmation Rollback Dialog */}
-      {confirmOpen && targetVersion ? (
+      {isConfirmDialogOpen && targetVersion ? (
         <ModalDialog
+          closeDisabled={rollingBack}
           closeOnBackdrop
           description={t(m.rollbackConfirmDescription, {
-            from: report.currentVersion,
+            from: currentVersion,
             to: targetVersion,
           })}
           footer={
@@ -614,7 +774,7 @@ export function DesktopUpdateTimeMachinePanel({
                 className="min-h-11 sm:min-h-8"
                 data-testid="desktop-updates-rollback-confirm-submit"
                 data-voice-risk="never"
-                disabled={!confirmChecked || rollingBack}
+                disabled={!confirmChecked || !canRollback || rollingBack}
                 onClick={() => void handleConfirmRollback()}
                 size="compact"
                 tone="primary"
@@ -625,9 +785,7 @@ export function DesktopUpdateTimeMachinePanel({
               </Button>
             </div>
           }
-          onClose={() => {
-            if (!rollingBack) setConfirmOpen(false);
-          }}
+          onClose={() => setConfirmOpen(false)}
           size="sm"
           title={t(m.rollbackConfirmTitle)}
         >
@@ -647,8 +805,15 @@ export function DesktopUpdateTimeMachinePanel({
                 checked={confirmChecked}
                 className="mt-0.5 size-4 shrink-0 accent-current"
                 data-testid="desktop-updates-rollback-confirm-checkbox"
-                disabled={rollingBack}
-                onChange={(event) => setConfirmChecked(event.target.checked)}
+                disabled={rollingBack || !canRollback}
+                onChange={(event) => {
+                  const nextKey =
+                    event.target.checked && rollbackTargetKey
+                      ? rollbackTargetKey
+                      : null;
+                  confirmedTargetKeyRef.current = nextKey;
+                  setConfirmedTargetKey(nextKey);
+                }}
                 type="checkbox"
               />
               <span>
@@ -656,13 +821,13 @@ export function DesktopUpdateTimeMachinePanel({
               </span>
             </label>
 
-            {feedback?.tone === "danger" ? (
+            {effectiveFeedback?.tone === "danger" ? (
               <p
                 className="text-xs text-(--app-status-danger-text)"
                 data-testid="desktop-updates-rollback-dialog-error"
                 role="alert"
               >
-                {feedback.text}
+                {effectiveFeedback.text}
               </p>
             ) : null}
           </div>

@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/url"
 	"path"
 	"regexp"
@@ -52,6 +53,9 @@ func BuildArchive(source ExportSource) (ExportResult, error) {
 
 	files := built.files
 	manifest := built.manifest
+	if err := snapshotSkillMetadata(&manifest, files[ManifestFilename]); err != nil {
+		return ExportResult{}, err
+	}
 	redactions := make([]RedactionItem, 0)
 
 	if source.RedactSecrets {
@@ -343,7 +347,9 @@ func buildAgentFileMap(source ExportSource) (builtAgentFiles, error) {
 			}
 			hasSkillMD := false
 			staged := make(map[string][]byte, len(skillEntry.Files))
-			for relPath, content := range skillEntry.Files {
+			// Omitted files are recorded in traversal order in the manifest.
+			for _, relPath := range slices.Sorted(maps.Keys(skillEntry.Files)) {
+				content := skillEntry.Files[relPath]
 				normRel, err := normalizeSafeRelativePath(relPath)
 				if err != nil {
 					return builtAgentFiles{}, fmt.Errorf("%w: skill %q file %q", ErrUnsafeArchivePath, skillName, relPath)

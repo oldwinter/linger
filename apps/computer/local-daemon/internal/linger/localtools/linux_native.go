@@ -22,7 +22,12 @@ import (
 // The fixed driver source, never supplied by a model or a wire request.
 //
 //go:embed local_linux.py
-var nativeLinuxProgram string
+var embeddedNativeLinuxProgram string
+
+// nativeLinuxProgram normalizes CRLF to LF defensively so Windows checkouts
+// with core.autocrlf=true never inflate byte length past Linux MAX_ARG_STRLEN
+// or pass raw CR bytes into python3 -c.
+var nativeLinuxProgram = strings.ReplaceAll(embeddedNativeLinuxProgram, "\r\n", "\n")
 
 // linuxHost reports whether this process runs on Linux; a test seam.
 var linuxHost = func() bool { return runtime.GOOS == "linux" }
@@ -51,7 +56,7 @@ func (m *Manager) checkoutIdleLinux() *mcpClient {
 		entry.idle.Stop()
 	}
 	m.mu.Unlock()
-	if entry.client == nil || entry.client.closed() {
+	if !entry.client.reusable() {
 		if entry.client != nil {
 			_ = entry.client.close()
 		}
@@ -64,7 +69,7 @@ func (m *Manager) releaseIdleLinux(client *mcpClient) error {
 	if client == nil {
 		return nil
 	}
-	if client.closed() {
+	if !client.reusable() {
 		return client.close()
 	}
 	m.mu.Lock()
@@ -427,7 +432,7 @@ func (op *operation) closeLinux() error {
 		op.linuxUnconfirmed = false
 		return nil
 	}
-	if !hasUnknown && !op.linuxUnconfirmed && op.manager != nil && !op.linux.closed() {
+	if !hasUnknown && !op.linuxUnconfirmed && op.manager != nil && op.linux.reusable() {
 		resetCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		_, resetErr := linuxAction(resetCtx, op.linux, "reset")
 		cancel()

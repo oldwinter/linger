@@ -612,12 +612,14 @@ func parseAgentFiles(slug string, files map[string][]byte, encrypted, runSecretS
 	// Parse optional skills under skills/<name>/... and pair with manifest.Agent.SkillsMeta.
 	skillMetaByName := make(map[string]*ManifestSkillMeta, len(manifest.Agent.SkillsMeta))
 	for i := range manifest.Agent.SkillsMeta {
-		m := manifest.Agent.SkillsMeta[i]
+		m := &manifest.Agent.SkillsMeta[i]
 		name := strings.TrimSpace(m.Name)
 		if name != "" {
-			cp := m
-			skillMetaByName[name] = &cp
+			skillMetaByName[name] = m
 		}
+	}
+	if err := snapshotSkillMetadata(&manifest, manifestRaw); err != nil {
+		return ParsedPackage{}, err
 	}
 	skillBuckets := make(map[string]map[string][]byte)
 	for filePath, raw := range files {

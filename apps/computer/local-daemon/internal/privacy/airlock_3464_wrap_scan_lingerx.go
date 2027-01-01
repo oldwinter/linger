@@ -1,0 +1,568 @@
+package privacy
+
+import "strings"
+
+// scanUnifiedWrappedRuns3464 upgrades scanUnifiedWrappedRuns3432 with
+// prose4Stream3464 (16+64 token windows, O(1) period 1..32 SIMD repeat),
+// fast-skip of non-opener ASCII bytes, and SIMD skip of consecutive identical
+// no-op lines and break-delimited 1-token units (such as repeated "a[b]").
+func scanUnifiedWrappedRuns3464(raw string, stop *bool, flushWithTrim func([]string, int) bool, onDepthExceeded func()) {
+	if *stop {
+		return
+	}
+	if !containsAnyASCIIByteSIMD3432(raw, "([<{`\"'*~") &&
+		!strings.Contains(raw, `\"`) && !strings.Contains(raw, `\'`) &&
+		!strings.Contains(raw, "\u201c") && !strings.Contains(raw, "\u2018") {
+		return
+	}
+	var runBacking [64]string
+	run := runBacking[:0]
+	runBytes := 0
+	var stream *prose4Stream3464
+	var pCollapse *periodicCollapse3502
+	lineDirty := false
+
+	flushRun := func() {
+		if pCollapse != nil {
+			pCollapse.reset()
+		}
+		if stream != nil && stream.active {
+			if stream.hasViolation() {
+				var witnessLen int
+				run, witnessLen = stream.copyWitness(run[:0])
+				if len(run) >= 2 && witnessLen >= 12 {
+					if !flushWithTrim(run, witnessLen) {
+						lineDirty = true
+					}
+				}
+			}
+			stream.reset()
+			run = run[:0]
+			runBytes = 0
+			return
+		}
+		if len(run) >= 2 && runBytes >= 12 {
+			if !flushWithTrim(run, runBytes) {
+				lineDirty = true
+			}
+		}
+		run = run[:0]
+		runBytes = 0
+	}
+	leaveStreamWithTail := func() {
+		if stream == nil || !stream.active {
+			return
+		}
+		if stream.hasViolation() {
+			var witnessLen int
+			run, witnessLen = stream.copyWitness(run[:0])
+			if len(run) >= 2 && witnessLen >= 12 {
+				if !flushWithTrim(run, witnessLen) {
+					lineDirty = true
+				}
+			}
+		}
+		run, runBytes = stream.copyTail4(run[:0])
+		stream.reset()
+	}
+
+	lineStart := 0
+	noOpUnitStart := -1
+	n := len(raw)
+	for i := 0; i < n && !*stop; {
+		c := raw[i]
+		if c == ' ' || c == '\t' || c == ',' || c == ';' || c == '|' {
+			i++
+			continue
+		}
+		if c == '\n' || c == '\r' {
+			if len(run) > 0 || (stream != nil && stream.active) {
+				flushRun()
+			}
+			i++
+			if c == '\n' {
+				if !*stop && !lineDirty {
+					if nextI := skipRepeatedNoOpUnit3464(raw, lineStart, i); nextI > i {
+						i = nextI
+					}
+				}
+				lineStart = i
+				lineDirty = false
+			}
+			noOpUnitStart = -1
+			continue
+		}
+		if stream != nil && stream.active {
+			if nextPos, repeated := stream.tryFastRepeat(raw, i, true); repeated {
+				i = nextPos
+				continue
+			}
+		}
+		if c == '<' {
+			if htmlTok, htmlNext, htmlSlash, htmlOK := parseHTMLTagWrappedToken3502(raw, i); htmlOK {
+				c0 := htmlTok[0]
+				alnum0 := (c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z') || (c0 >= '0' && c0 <= '9')
+				if (alnum0 || (!isMultilineRuleSeparator3366(htmlTok) && !isCodeCommentOrOperatorToken3366(htmlTok))) &&
+					!(htmlSlash && (isBenignSlashMediaType3502(htmlTok) || looksLikeBenignSlashToken(htmlTok))) {
+					if stream != nil && stream.active {
+						leaveStreamWithTail()
+					}
+					tokStartPos := i
+					i = htmlNext
+					run = append(run, htmlTok)
+					runBytes += len(htmlTok)
+					if htmlTok[len(htmlTok)-1] == '=' {
+						flushRun()
+					} else if len(run) >= 32 {
+						if pCollapse == nil {
+							pCollapse = &periodicCollapse3502{}
+						}
+						if nextSkip, pStart, pLen, keepReps, skippedBytes, collapsed := pCollapse.tryCollapse(raw, tokStartPos, htmlTok); collapsed {
+							if runBytes+skippedBytes <= maxMultimodalBase64InspectBytes*2 || pCollapse.periodAllBenignWordOrIdent(pStart, pLen) {
+								run = run[:len(run)-1]
+								runBytes -= len(htmlTok)
+								var added int
+								run, added = pCollapse.appendKeptTokens(run, pStart, pLen, keepReps)
+								runBytes += added
+								pCollapse.reset()
+								i = nextSkip
+								continue
+							}
+						}
+						pCollapse.record(tokStartPos, htmlTok)
+					}
+					continue
+				}
+			}
+		}
+		if closeCh := simpleWrapClose3432(c); closeCh != 0 && i+2 < n {
+			isBrktOpen := isBracketOpen3502(c)
+			if isDelimTokByte3432(raw[i+1]) {
+				if stream != nil && stream.active && i+5 < n &&
+					(raw[i+5] == closeCh || (isBrktOpen && isBracketClose3502(raw[i+5]))) {
+					wrapSlice := raw[i : i+6]
+					if cTok, cInv, cNonP, cVw, hit := stream.lookupWrapCache(wrapSlice); hit && !(cInv == 0 && stream.prevZeroInv) {
+						stream.recordToken(i, wrapSlice, cTok, cInv, cNonP, cVw)
+						i += 6
+						continue
+					}
+				}
+				j := i + 1
+				hasSlash := false
+				for j < n {
+					ch := raw[j]
+					if !isDelimTokByte3432(ch) {
+						break
+					}
+					if ch == '/' {
+						hasSlash = true
+					}
+					j++
+				}
+				eqCount := 0
+				for j < n && raw[j] == '=' && eqCount < 2 {
+					j++
+					eqCount++
+				}
+				if j < n && (raw[j] == closeCh || (isBrktOpen && isBracketClose3502(raw[j]))) {
+					tok := raw[i+1 : j]
+					c0 := tok[0]
+					alnum0 := (c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z') || (c0 >= '0' && c0 <= '9')
+					valid := true
+					if !alnum0 && (isMultilineRuleSeparator3366(tok) || isCodeCommentOrOperatorToken3366(tok)) {
+						valid = false
+					}
+					if valid && c == '<' && isAllLowerHTMLCloseTag3386(tok) {
+						valid = false
+					}
+					if valid && hasSlash && (isBenignSlashMediaType3502(tok) || looksLikeBenignSlashToken(tok)) {
+						valid = false
+					}
+					if valid {
+						tokStartPos := i
+						wrapSlice := raw[i : j+1]
+						i = j + 1
+						if stream != nil && stream.active {
+							if eqCount == 0 {
+								if iv, np, vw, midNP, ok := classifyProse4Tok3445(tok); ok && midNP && !(iv == 0 && stream.prevZeroInv) {
+									stream.recordToken(tokStartPos, wrapSlice, tok, iv, np, vw)
+									continue
+								}
+							}
+							leaveStreamWithTail()
+						}
+						run = append(run, tok)
+						runBytes += len(tok)
+						if eqCount > 0 {
+							flushRun()
+						} else if len(run) == 16 && len(tok) <= 3 && run[0] == tok {
+							allSame := true
+							for k := 1; k < 16; k++ {
+								if run[k] != tok {
+									allSame = false
+									break
+								}
+							}
+							if allSame {
+								patEnd := i
+								for patEnd < n && (raw[patEnd] == ' ' || raw[patEnd] == '\t' || raw[patEnd] == ',' || raw[patEnd] == ';' || raw[patEnd] == '|') {
+									patEnd++
+								}
+								pat := raw[tokStartPos:patEnd]
+								if len(pat) <= 12 && patEnd+len(pat) <= n {
+									reps := 0
+									pos := patEnd
+									for pos+len(pat) <= n && raw[pos:pos+len(pat)] == pat {
+										reps++
+										pos += len(pat)
+									}
+									if reps >= 64 {
+										keep := 48 + (reps % 4)
+										for k := 0; k < keep; k++ {
+											run = append(run, tok)
+										}
+										runBytes += keep * len(tok)
+										i = pos
+									}
+								}
+							}
+						} else if len(run) == 64 {
+							if stream == nil {
+								stream = &prose4Stream3464{}
+							}
+							if !stream.enter(run) {
+								if pCollapse == nil {
+									pCollapse = &periodicCollapse3502{}
+								}
+								pCollapse.record(tokStartPos, tok)
+							}
+						} else if len(run) > 64 {
+							if pCollapse == nil {
+								pCollapse = &periodicCollapse3502{}
+							}
+							if nextSkip, pStart, pLen, keepReps, skippedBytes, collapsed := pCollapse.tryCollapse(raw, tokStartPos, tok); collapsed {
+								if runBytes+skippedBytes <= maxMultimodalBase64InspectBytes*2 || pCollapse.periodAllBenignWordOrIdent(pStart, pLen) {
+									run = run[:len(run)-1]
+									runBytes -= len(tok)
+									var added int
+									run, added = pCollapse.appendKeptTokens(run, pStart, pLen, keepReps)
+									runBytes += added
+									pCollapse.reset()
+									i = nextSkip
+									continue
+								}
+							}
+							pCollapse.record(tokStartPos, tok)
+						}
+						continue
+					}
+					if len(run) > 0 || (stream != nil && stream.active) {
+						flushRun()
+					}
+					noOpUnitStart = -1
+					i++
+					continue
+				}
+			}
+		}
+		if c >= 0x80 || c == '*' || c == '~' || c == '\\' || simpleWrapClose3432(c) != 0 {
+			kind, openSz := matchWrapOpen3432(raw, i)
+			if kind != wrapNone3432 {
+				tok, nextPos, hasSlash, hadAngle, depthExceeded, ok := parseWrappedBase64Token3432(raw, i)
+				if depthExceeded {
+					if onDepthExceeded != nil {
+						onDepthExceeded()
+					}
+					return
+				}
+				if ok && (isAlphaNum(tok[0]) || (!isMultilineRuleSeparator3366(tok) && !isCodeCommentOrOperatorToken3366(tok))) &&
+					!(hadAngle && isAllLowerHTMLCloseTag3386(tok)) &&
+					!(hasSlash && (isBenignSlashMediaType3502(tok) || looksLikeBenignSlashToken(tok))) {
+					tokStartPos := i
+					i = nextPos
+					if stream != nil && stream.active {
+						leaveStreamWithTail()
+					}
+					run = append(run, tok)
+					runBytes += len(tok)
+					if tok[len(tok)-1] == '=' {
+						flushRun()
+					} else if len(run) >= 32 {
+						if pCollapse == nil {
+							pCollapse = &periodicCollapse3502{}
+						}
+						if nextSkip, pStart, pLen, keepReps, skippedBytes, collapsed := pCollapse.tryCollapse(raw, tokStartPos, tok); collapsed {
+							if runBytes+skippedBytes <= maxMultimodalBase64InspectBytes*2 || pCollapse.periodAllBenignWordOrIdent(pStart, pLen) {
+								run = run[:len(run)-1]
+								runBytes -= len(tok)
+								var added int
+								run, added = pCollapse.appendKeptTokens(run, pStart, pLen, keepReps)
+								runBytes += added
+								pCollapse.reset()
+								i = nextSkip
+								continue
+							}
+						}
+						pCollapse.record(tokStartPos, tok)
+					}
+					continue
+				}
+				if len(run) > 0 || (stream != nil && stream.active) {
+					flushRun()
+				}
+				noOpUnitStart = -1
+				i += openSz
+				continue
+			}
+		}
+		wasLen1 := len(run) == 1 && (stream == nil || !stream.active)
+		if len(run) > 0 || (stream != nil && stream.active) {
+			flushRun()
+		}
+		if wasLen1 && noOpUnitStart >= 0 && !lineDirty && !*stop {
+			if nextI := skipRepeatedNoOpUnit3464(raw, noOpUnitStart, i); nextI > i {
+				i = nextI
+				noOpUnitStart = -1
+				continue
+			}
+			noOpUnitStart = i
+		} else if noOpUnitStart < 0 && c < 0x80 {
+			noOpUnitStart = i
+		}
+		i++
+	}
+	if (len(run) > 0 || (stream != nil && stream.active)) && !*stop {
+		flushRun()
+	}
+}
+
+// detectTokenAndAssignmentSecrets3464 accelerates detectTokenAndAssignmentSecrets
+// on large inputs with a 4 KiB non-escaping stack buffer and SIMD skipping of
+// consecutive identical finding-free lines (e.g. thousands of repeated HTTP
+// headers), preserving exact finding spans and 0-alloc behavior on small inputs.
+func detectTokenAndAssignmentSecrets3464(input string, enableHighEntropy bool, minEntropyLen int, minEntropy float64) []Finding {
+	if len(input) >= 512 {
+		return detectTokenAndAssignmentSecretsLarge3464(input, enableHighEntropy, minEntropyLen, minEntropy)
+	}
+	var findings []Finding
+	for i := 0; i < len(input); {
+		if !isTokenWordByte(input[i]) {
+			i++
+			continue
+		}
+		start := i
+		for i < len(input) && isTokenWordByte(input[i]) {
+			i++
+		}
+		findings = inspectTokenAndAssignmentAtom3464(input, start, i, enableHighEntropy, minEntropyLen, minEntropy, findings)
+	}
+	return findings
+}
+
+func detectTokenAndAssignmentSecretsLarge3464(input string, enableHighEntropy bool, minEntropyLen int, minEntropy float64) []Finding {
+	var findings []Finding
+	lineStart := 0
+	lineFindingsBefore := 0
+	lastSafeSnakePfx := ""
+	lastSafeSnakeLen := 0
+	n := len(input)
+	for i := 0; i < n; {
+		c := input[i]
+		flags := tokenWordClass3502[c]
+		if flags == 0 {
+			i++
+			if c == '\n' {
+				if len(findings) == lineFindingsBefore && i < n && input[lineStart] == input[i] {
+					if nextI := skipRepeatedNoOpUnit3464(input, lineStart, i); nextI > i {
+						i = nextI
+					}
+				}
+				lineStart = i
+				lineFindingsBefore = len(findings)
+			}
+			continue
+		}
+		start := i
+		i++
+		for i < n {
+			cls := tokenWordClass3502[input[i]]
+			if cls == 0 {
+				break
+			}
+			flags |= cls
+			i++
+		}
+		tokLen := i - start
+		if tokLen >= 5 || (i+2 < n && input[i] == ':' && input[i+1] == '/' && input[i+2] == '/') {
+			// Ultra-fast skip for short 5..11-byte non-URL atoms (including
+			// TitleCase/uppercase words like Item0000, Ready, East00, Node000)
+			// that cannot match known prefixes (>=15B), dot/camel (>=12B),
+			// high-entropy (>=minEntropyLen), Bearer/Basic, or cred fields.
+			if tokLen >= 5 && tokLen < 12 && (!enableHighEntropy || tokLen < minEntropyLen) && !(i+2 < n && input[i] == ':') {
+				c0 := input[start] | 0x20
+				last := input[i-1] | 0x20
+				maybeBearer := (tokLen == 5 || tokLen == 6) && c0 == 'b'
+				maybeCredField := tokLen >= 6 && (last == 'd' || last == 't' || last == 'y' || last == 'n' || last == 'l') &&
+					!(i < n && (input[i] == '\n' || input[i] == '\r'))
+				if !maybeBearer && !maybeCredField {
+					continue
+				}
+			}
+			// Ultra-fast skip for pure lowercase/digit/underscore non-URL atoms
+			// (such as config_section_key_00001, enabled, and short dotted
+			// filenames like item_0000.json) directly on immutable string bytes
+			// (zero raceread calls under -race).
+			if flags&(twUpper3502|twDash3502) == 0 && tokLen >= 5 && !(i+2 < n && input[i] == ':') {
+				c0 := input[start]
+				last := input[i-1] | 0x20
+				maybeKnown := tokLen >= 15 && (c0 == 's' || c0 == 'p' || c0 == 'r' || c0 == 'g' || c0 == 'x')
+				maybeBearer := (tokLen == 5 || tokLen == 6) && c0 == 'b'
+				maybeCredField := tokLen >= 6 && tokLen <= 64 && (last == 'd' || last == 't' || last == 'y' || last == 'n' || last == 'l') &&
+					!(i < n && (input[i] == '\n' || input[i] == '\r'))
+				if !maybeKnown && !maybeBearer && !maybeCredField {
+					if tokLen < 15 {
+						continue
+					}
+					if flags&twDot3502 == 0 {
+						if !enableHighEntropy || tokLen < minEntropyLen {
+							continue
+						}
+						if flags&twUnder3502 != 0 {
+							tok := input[start:i]
+							if matchesSafeSnakeDigitSuffix3502(tok, lastSafeSnakePfx, lastSafeSnakeLen) {
+								continue
+							}
+							if isSafeLowerSnakeCaseFast3502(tok) {
+								if pfx, tl, ok := splitSafeSnakeDigitSuffix3502(tok); ok {
+									lastSafeSnakePfx, lastSafeSnakeLen = pfx, tl
+								}
+								continue
+							}
+							if isSafeSnakeCaseCodeIdentifier3305(tok) {
+								continue
+							}
+						}
+					}
+				}
+			}
+			findings = inspectTokenAndAssignmentAtom3464(input, start, i, enableHighEntropy, minEntropyLen, minEntropy, findings)
+		}
+	}
+	return findings
+}
+
+func inspectTokenAndAssignmentAtom3464(
+	input string,
+	start, i int,
+	enableHighEntropy bool,
+	minEntropyLen int,
+	minEntropy float64,
+	findings []Finding,
+) []Finding {
+	atom := input[start:i]
+
+	if len(atom) >= 5 {
+		// 1. Known API key prefixes & JWTs (matching internal/provider/redact/sanitize.go).
+		if cat, label, risk := classifyKnownToken(atom); cat != "" {
+			trimmed := strings.TrimRight(atom, ".")
+			findings = append(findings, Finding{
+				Start:      start,
+				End:        start + len(trimmed),
+				Category:   cat,
+				Label:      label,
+				Value:      trimmed,
+				Risk:       risk,
+				Confidence: 1.0,
+				Source:     SourceDeterministic,
+			})
+		} else if enableHighEntropy && len(atom) >= minEntropyLen && isHighEntropyCandidate(input, start, i, minEntropyLen, minEntropy) {
+			trimmed := strings.TrimRight(atom, ".")
+			findings = append(findings, Finding{
+				Start:      start,
+				End:        start + len(trimmed),
+				Category:   CategorySecret,
+				Label:      "HIGH_ENTROPY_SECRET",
+				Value:      trimmed,
+				Risk:       RiskHigh,
+				Confidence: 0.85,
+				Source:     SourceDeterministic,
+			})
+		} else if len(atom) >= 12 {
+			if dotFindings := detectDotDelimitedTokenSecrets(input, start, i, enableHighEntropy, minEntropyLen, minEntropy); len(dotFindings) > 0 {
+				findings = append(findings, dotFindings...)
+			} else if len(atom) >= 16 {
+				if embeddedFindings := detectEmbeddedCamelCaseKnownSecret3290(input, start, i); len(embeddedFindings) > 0 {
+					findings = append(findings, embeddedFindings...)
+				}
+			}
+		}
+
+		// 2. Bearer / Basic auth tokens (capture only the credential value).
+		if (len(atom) == 6 && strings.EqualFold(atom, "Bearer")) || (len(atom) == 5 && strings.EqualFold(atom, "Basic")) {
+			at := skipHorizontalSpace(input, i)
+			end := scanValueEnd(input, at)
+			if at > i && end-at >= 8 && !strings.HasPrefix(input[at:end], "{{") {
+				findings = append(findings, Finding{
+					Start:      at,
+					End:        end,
+					Category:   CategoryBearerToken,
+					Label:      strings.ToUpper(atom) + "_TOKEN",
+					Value:      input[at:end],
+					Risk:       RiskHigh,
+					Confidence: 0.98,
+					Source:     SourceDeterministic,
+				})
+			}
+		}
+
+		// 3. Named credential assignments (JSON, env, shell, headers).
+		if len(atom) >= 6 {
+			at := i
+			if start > 0 && (input[start-1] == '"' || input[start-1] == '\'') && at < len(input) && input[at] == input[start-1] {
+				at++
+			}
+			at = skipHorizontalSpace(input, at)
+			if at < len(input) && (input[at] == ':' || input[at] == '=') && isCredentialFieldName(atom) {
+				at = skipHorizontalSpace(input, at+1)
+				valStart, valEnd := extractAssignedValue(input, at)
+				if valEnd-valStart >= 6 {
+					val := input[valStart:valEnd]
+					if !strings.HasPrefix(val, "{{") && !strings.HasPrefix(val, "[REDACTED") && !isBenignPlaceholderWord(val) {
+						findings = append(findings, Finding{
+							Start:      valStart,
+							End:        valEnd,
+							Category:   CategorySecret,
+							Label:      "CREDENTIAL_ASSIGNMENT",
+							Value:      val,
+							Risk:       RiskHigh,
+							Confidence: 0.92,
+							Source:     SourceDeterministic,
+						})
+					}
+				}
+			}
+		}
+	}
+
+	// 4. URL userinfo credentials (scheme://user:pass@host).
+	if i+2 < len(input) && input[i] == ':' && input[i+1] == '/' && input[i+2] == '/' {
+		at := i + 3
+		end := at
+		for end < len(input) && !strings.ContainsRune("/\r\n\t ?#\"'<>}", rune(input[end])) {
+			end++
+		}
+		if sep := strings.LastIndexByte(input[at:end], '@'); sep >= 0 && strings.Contains(input[at:at+sep], ":") {
+			findings = append(findings, Finding{
+				Start:      at,
+				End:        at + sep,
+				Category:   CategorySecret,
+				Label:      "URL_USERINFO_SECRET",
+				Value:      input[at : at+sep],
+				Risk:       RiskHigh,
+				Confidence: 0.98,
+				Source:     SourceDeterministic,
+			})
+		}
+	}
+	return findings
+}

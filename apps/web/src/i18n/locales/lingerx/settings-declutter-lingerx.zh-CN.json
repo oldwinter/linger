@@ -14,6 +14,13 @@
     "channelsMoreSummary": "更多渠道 ({count})",
     "shortcutsPointChatLinkTitle": "指哪问哪",
     "shortcutsPointChatLinkDescription": "在独立设置页管理屏幕框选与全局快捷键。",
-    "shortcutsPointChatOpen": "前往设置"
+    "shortcutsPointChatOpen": "前往设置",
+    "computersTabsLabel": "电脑设置分区",
+    "computersTabDevices": "设备",
+    "modelsHubEngineeringRoutingNotice": "后台模型路由属于工程模式视图。",
+    "modelsHubEngineeringGatewayNotice": "统一网关属于工程模式视图。",
+    "everydayConnectorsSetupTitle": "外部连接器需要一次初始配置",
+    "everydayConnectorsSetupDescriptionAdmin": "第三方应用连接器需在工程模式中完成一次性配置。切换到工程模式即可继续。",
+    "everydayConnectorsSetupDescriptionReadOnly": "当前工作区尚未配置第三方应用连接器，请联系工作区管理员完成配置。"
   }
 }

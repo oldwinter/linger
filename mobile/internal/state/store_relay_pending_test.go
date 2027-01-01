@@ -3,11 +3,13 @@ package state
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -24,13 +26,15 @@ type pendingTestGateway struct {
 	key        relaytransport.KeyPair
 	apiHandler http.Handler
 
-	mu          sync.Mutex
-	code        string
-	approved    bool
-	refusedCode string
-	sessions    []*pendingGatewayConn
-	resumeCount int
-	pairCount   int
+	mu            sync.Mutex
+	code          string
+	approved      bool
+	refusedCode   string
+	welcomeRelays []relaytransport.RelayEndpoint
+	welcomeVPN    []string
+	sessions      []*pendingGatewayConn
+	resumeCount   int
+	pairCount     int
 }
 
 func TestRelayPhoneRevocationForgetsWorkspaceProof(t *testing.T) {
@@ -96,8 +100,19 @@ func (g *pendingTestGateway) approveLive() {
 	}
 }
 
-func (g *pendingTestGateway) dropAllSockets() {
+func (g *pendingTestGateway) dropAllSockets() int {
 	g.mu.Lock()
+	conns := append([]*pendingGatewayConn(nil), g.sessions...)
+	g.mu.Unlock()
+	for _, c := range conns {
+		c.wire.Close(websocket.CloseGoingAway, "network blip")
+	}
+	return len(conns)
+}
+
+func (g *pendingTestGateway) approveOfflineAndDropSockets() {
+	g.mu.Lock()
+	g.approved = true
 	conns := append([]*pendingGatewayConn(nil), g.sessions...)
 	g.mu.Unlock()
 	for _, c := range conns {
@@ -162,6 +177,8 @@ func (g *pendingTestGateway) start(t *testing.T) *httptest.Server {
 		var hello relaytransport.HelloPayload
 		_ = json.Unmarshal(helloBytes, &hello)
 
+		gc := &pendingGatewayConn{wire: wire, sendCipher: sendCipher}
+		gc.sendMu.Lock()
 		g.mu.Lock()
 		if hello.Type == "pair" {
 			g.pairCount++
@@ -171,41 +188,61 @@ func (g *pendingTestGateway) start(t *testing.T) *httptest.Server {
 		refused := g.refusedCode
 		approved := g.approved
 		code := g.code
+		welcomeRelays := append([]relaytransport.RelayEndpoint(nil), g.welcomeRelays...)
+		welcomeVPN := append([]string(nil), g.welcomeVPN...)
+		if refused == "" {
+			g.sessions = append(g.sessions, gc)
+		}
 		g.mu.Unlock()
+		if refused == "" {
+			defer func() {
+				g.mu.Lock()
+				for i, s := range g.sessions {
+					if s == gc {
+						g.sessions = append(g.sessions[:i], g.sessions[i+1:]...)
+						break
+					}
+				}
+				g.mu.Unlock()
+			}()
+		}
 
 		var welcome relaytransport.WelcomePayload
 		switch {
 		case refused != "":
 			welcome = relaytransport.WelcomePayload{Type: "error", Code: refused}
 		case approved:
-			welcome = relaytransport.WelcomePayload{Type: "welcome", PhoneID: "phone_pending_test", Name: "Studio Mac"}
+			welcome = relaytransport.WelcomePayload{
+				Type:    "welcome",
+				PhoneID: "phone_pending_test",
+				Name:    "Studio Mac",
+				Relays:  welcomeRelays,
+				VPN:     welcomeVPN,
+			}
 		default:
-			welcome = relaytransport.WelcomePayload{Type: "pending", PhoneID: "phone_pending_test", Name: "Studio Mac", Code: code}
+			welcome = relaytransport.WelcomePayload{
+				Type:    "pending",
+				PhoneID: "phone_pending_test",
+				Name:    "Studio Mac",
+				Code:    code,
+				Relays:  welcomeRelays,
+				VPN:     welcomeVPN,
+			}
 		}
 		welcomeBytes, _ := json.Marshal(welcome)
 		welcomeCT, err := sendCipher.Encrypt(nil, nil, welcomeBytes)
-		if err != nil || wire.Write(r.Context(), welcomeCT) != nil {
+		var writeErr error
+		if err == nil {
+			writeErr = wire.Write(r.Context(), welcomeCT)
+		}
+		gc.sendMu.Unlock()
+		if err != nil || writeErr != nil {
 			return
 		}
 		if refused != "" {
 			wire.Close(relaytransport.CloseRefused, refused)
 			return
 		}
-
-		gc := &pendingGatewayConn{wire: wire, sendCipher: sendCipher}
-		g.mu.Lock()
-		g.sessions = append(g.sessions, gc)
-		g.mu.Unlock()
-		defer func() {
-			g.mu.Lock()
-			for i, s := range g.sessions {
-				if s == gc {
-					g.sessions = append(g.sessions[:i], g.sessions[i+1:]...)
-					break
-				}
-			}
-			g.mu.Unlock()
-		}()
 
 		for {
 			ct, err := wire.Read(r.Context())
@@ -428,7 +465,7 @@ func TestRelayPendingApprovalResumesAfterTransientDisconnect(t *testing.T) {
 		ConfigStore: cfgStore,
 		DataDir:     t.TempDir(),
 	})
-	defer store.Disconnect()
+	defer store.Close()
 
 	if _, err := store.PairWithRelayURI(context.Background(), pairURI); err != nil {
 		t.Fatalf("PairWithRelayURI: %v", err)
@@ -442,12 +479,9 @@ func TestRelayPendingApprovalResumesAfterTransientDisconnect(t *testing.T) {
 		t.Fatal("TryLANUpgrade must not run while awaiting relay confirmation code")
 	}
 
-	// Simulate transient socket drop, then desktop approves while phone is offline.
-	gw.dropAllSockets()
-	time.Sleep(10 * time.Millisecond)
-	gw.mu.Lock()
-	gw.approved = true
-	gw.mu.Unlock()
+	// Simulate transient socket drop while desktop approves offline so the next
+	// resume handshake observes the approved state without racing backoff.
+	gw.approveOfflineAndDropSockets()
 
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
@@ -498,7 +532,7 @@ func TestRelayPendingSurfacesRejectionAndExpiryWithoutHanging(t *testing.T) {
 		ConfigStore: cfgStore,
 		DataDir:     t.TempDir(),
 	})
-	defer store.Disconnect()
+	defer store.Close()
 
 	if _, err := store.PairWithRelayURI(context.Background(), pairURI); err != nil {
 		t.Fatalf("PairWithRelayURI: %v", err)
@@ -569,7 +603,7 @@ func TestConnectHostResumesPendingRelayPhoneIntoApprovalWait(t *testing.T) {
 		ConfigStore: cfgStore,
 		DataDir:     t.TempDir(),
 	})
-	defer store.Disconnect()
+	defer store.Close()
 
 	if err := store.ConnectHost(context.Background(), profile.ID); err != nil {
 		t.Fatalf("ConnectHost on pending relay host: %v", err)
@@ -781,32 +815,136 @@ func TestRelayRevocationDuringRefreshAndOutboxReplay(t *testing.T) {
 			}
 
 			// Re-verify RefreshActiveHost path when host refuses resume with RefusedError{code}:
-			// reconnect fresh, drop socket, set refusedCode so next dial fails on handshake, then RefreshActiveHost.
+			// pause background SSE before reconnecting so SSE cannot race and prematurely
+			// expire the workspace before RefreshActiveHost dials.
+			store.SetSuspended(true)
 			gw.mu.Lock()
 			gw.refusedCode = ""
 			gw.mu.Unlock()
 			if err := store.ConnectHost(context.Background(), profile.ID); err != nil {
 				t.Fatalf("second ConnectHost: %v", err)
 			}
+			// Drain initial background sidebar-organization pull so no background RPC
+			// can trigger a reconnect while we drop the socket for RefreshActiveHost.
+			store.orgSyncWG.Wait()
 			savedProf, _ = cfgStore.Host(profile.ID)
 			if !cfgStore.CanResumeWorkspace(savedProf, binding) {
 				t.Fatal("expected workspace proof after second connect")
 			}
+			store.mu.RLock()
+			liveClient := store.client
+			store.mu.RUnlock()
+			if liveClient == nil || liveClient.RelayTransport() == nil {
+				t.Fatal("expected active relay client after second connect")
+			}
+			oldSess := liveClient.RelayTransport().Session()
+			if oldSess == nil {
+				t.Fatal("expected live relay session before dropping sockets")
+			}
+
 			gw.mu.Lock()
 			gw.refusedCode = code
 			gw.mu.Unlock()
-			gw.dropAllSockets()
-			time.Sleep(25 * time.Millisecond)
+			if dropped := gw.dropAllSockets(); dropped == 0 {
+				t.Fatal("expected at least 1 active gateway socket to drop")
+			}
+			select {
+			case <-oldSess.Closed():
+			case <-time.After(2 * time.Second):
+				t.Fatalf("timed out waiting for relay session to close after drop (%s)", code)
+			}
+			if !cfgStore.CanResumeWorkspace(savedProf, binding) {
+				t.Fatalf("workspace proof cleared prematurely before RefreshActiveHost(%s)", code)
+			}
+			if gotPhase := store.Snapshot().Phase; gotPhase == PhaseExpired {
+				t.Fatalf("workspace expired prematurely before RefreshActiveHost(%s): phase=%q", code, gotPhase)
+			}
 
 			err = store.RefreshActiveHost(context.Background())
-			if err == nil {
-				t.Fatalf("expected RefreshActiveHost to fail on %s", code)
+			var refused *relaytransport.RefusedError
+			if !errors.As(err, &refused) || refused.Code != code {
+				t.Fatalf("RefreshActiveHost(%s) err = %v, want RefusedError{%s}", code, err, code)
 			}
 			if store.Snapshot().Phase != PhaseExpired {
 				t.Fatalf("expected PhaseExpired after RefreshActiveHost(%s), got %q", code, store.Snapshot().Phase)
 			}
 			if cfgStore.CanResumeWorkspace(savedProf, binding) {
 				t.Fatalf("workspace proof survived RefreshActiveHost(%s)", code)
+			}
+
+			// Also verify RefreshActiveHost's own revokeRefresh fallback (store_refresh.go)
+			// directly when a Relay client does not pre-expire via OnRelayRevoked.
+			gw.mu.Lock()
+			gw.refusedCode = ""
+			gw.mu.Unlock()
+			fbCfg := config.NewStore(config.NewMemoryPreferencesBackend(), config.NewMemorySecretsBackend())
+			if err := fbCfg.SaveNoisePrivateKey(profile.ID, phoneKey.Private); err != nil {
+				t.Fatal(err)
+			}
+			if err := fbCfg.UpsertHost(profile); err != nil {
+				t.Fatal(err)
+			}
+			if err := fbCfg.SetActiveHost(profile.ID); err != nil {
+				t.Fatal(err)
+			}
+			fbClient, err := api.NewClient(api.ClientConfig{
+				Mode:            api.AuthModeRelay,
+				HostPublicKey:   profile.HostPublicKey,
+				PhonePrivateKey: phoneKey.Private,
+				LANNoiseURLs:    []string{wsURL},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			fbStore := NewAppStore(Options{ConfigStore: fbCfg, DataDir: t.TempDir()})
+			fbStore.mu.Lock()
+			fbStore.client = fbClient
+			fbStore.identityHostID = profile.ID
+			fbStore.profileAddedAt = profile.AddedAt
+			fbStore.workspaceKey = binding
+			fbStore.connGen = 1
+			fbStore.phase = PhaseConnected
+			fbStore.mu.Unlock()
+			defer fbStore.Close()
+
+			if err := fbStore.RefreshActiveHost(context.Background()); err != nil {
+				t.Fatalf("initial fallback RefreshActiveHost(%s): %v", code, err)
+			}
+			fbStore.orgSyncWG.Wait()
+			fbProf, _ := fbCfg.Host(profile.ID)
+			if !fbCfg.CanResumeWorkspace(fbProf, binding) {
+				t.Fatalf("expected workspace proof after fallback refresh (%s)", code)
+			}
+			fbSess := fbClient.RelayTransport().Session()
+			if fbSess == nil {
+				t.Fatalf("expected live relay session for fallback store (%s)", code)
+			}
+
+			gw.mu.Lock()
+			gw.refusedCode = code
+			gw.mu.Unlock()
+			if dropped := gw.dropAllSockets(); dropped == 0 {
+				t.Fatalf("expected at least 1 active gateway socket to drop for fallback store (%s)", code)
+			}
+			select {
+			case <-fbSess.Closed():
+			case <-time.After(2 * time.Second):
+				t.Fatalf("timed out waiting for fallback relay session to close (%s)", code)
+			}
+			if !fbCfg.CanResumeWorkspace(fbProf, binding) || fbStore.Snapshot().Phase == PhaseExpired {
+				t.Fatalf("fallback workspace expired prematurely before RefreshActiveHost(%s)", code)
+			}
+
+			err = fbStore.RefreshActiveHost(context.Background())
+			refused = nil
+			if !errors.As(err, &refused) || refused.Code != code {
+				t.Fatalf("fallback RefreshActiveHost(%s) err = %v, want RefusedError{%s}", code, err, code)
+			}
+			if fbStore.Snapshot().Phase != PhaseExpired {
+				t.Fatalf("expected PhaseExpired after fallback RefreshActiveHost(%s), got %q", code, fbStore.Snapshot().Phase)
+			}
+			if fbCfg.CanResumeWorkspace(fbProf, binding) {
+				t.Fatalf("fallback workspace proof survived RefreshActiveHost(%s)", code)
 			}
 		})
 	}
@@ -1427,5 +1565,932 @@ func TestMergeRelayWelcomeClearsStaleVPNEndpointsOnlyWhenExplicitlyEmpty(t *test
 	got, _ = cfg.Host(host.ID)
 	if len(got.VPNNoiseURLs) != 0 {
 		t.Fatalf("explicit empty welcome.VPN did not clear VPNNoiseURLs: %v", got.VPNNoiseURLs)
+	}
+}
+
+func TestMergeRelayWelcomeBatchConflictFailClosedAndConsistentRotation(t *testing.T) {
+	makeKey := func(seed byte) string {
+		b := make([]byte, 32)
+		for i := range b {
+			b[i] = seed + byte(i)
+		}
+		return relaytransport.EncodeKey(b)
+	}
+	origKey := makeKey(11)
+	keyA := makeKey(21)
+	keyB := makeKey(31)
+	rotatedKey := makeKey(41)
+	origPin := relaytransport.ComputeSPKIPin([]byte("state-welcome-orig-pin"))
+	pinA := relaytransport.ComputeSPKIPin([]byte("state-welcome-pin-A"))
+	pinB := relaytransport.ComputeSPKIPin([]byte("state-welcome-pin-B"))
+	rotatedPin := relaytransport.ComputeSPKIPin([]byte("state-welcome-rotated-pin"))
+	canonRelay := "wss://relay.example.com"
+
+	cfg := config.NewStore(config.NewMemoryPreferencesBackend(), config.NewMemorySecretsBackend())
+	addedAt := time.Now().UTC().Truncate(time.Second)
+	host := config.HostProfile{
+		ID:                    "relay_conflict_guard",
+		Name:                  "Studio Mac",
+		Mode:                  config.HostModeRelay,
+		HostPublicKey:         makeKey(1),
+		RelayURL:              canonRelay,
+		RelayURLs:             []string{canonRelay},
+		RelayListKnown:        true,
+		RelaySPKIPins:         map[string][]string{canonRelay: {origPin}},
+		RelayStaticPublicKeys: map[string]string{canonRelay: origKey},
+		LANNoiseURLs:          []string{"ws://192.168.1.10:39081"},
+		VPNNoiseURLs:          []string{"ws://10.66.0.5:39081"},
+		PhoneID:               "phone_orig",
+		AddedAt:               addedAt,
+	}
+	if err := cfg.UpsertHost(host); err != nil {
+		t.Fatal(err)
+	}
+	if err := cfg.SetActiveHost(host.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	s := NewAppStore(Options{ConfigStore: cfg, DataDir: t.TempDir()})
+	defer s.Close()
+	s.mu.Lock()
+	s.connGen = 7
+	s.phase = PhaseConnected
+	s.identityHostID = host.ID
+	s.profileAddedAt = addedAt
+	s.mu.Unlock()
+
+	assertUntouched := func(label string) {
+		t.Helper()
+		got, ok := cfg.Host(host.ID)
+		if !ok {
+			t.Fatalf("%s: host missing", label)
+		}
+		if len(got.RelaySPKIPins) != 1 || len(got.RelaySPKIPins[canonRelay]) != 1 || got.RelaySPKIPins[canonRelay][0] != origPin {
+			t.Fatalf("%s: RelaySPKIPins mutated = %v", label, got.RelaySPKIPins)
+		}
+		if len(got.RelayStaticPublicKeys) != 1 || got.RelayStaticPublicKeys[canonRelay] != origKey {
+			t.Fatalf("%s: RelayStaticPublicKeys mutated = %v", label, got.RelayStaticPublicKeys)
+		}
+		if len(got.LANNoiseURLs) != 1 || got.LANNoiseURLs[0] != "ws://192.168.1.10:39081" {
+			t.Fatalf("%s: LANNoiseURLs mutated = %v", label, got.LANNoiseURLs)
+		}
+		if len(got.VPNNoiseURLs) != 1 || got.VPNNoiseURLs[0] != "ws://10.66.0.5:39081" {
+			t.Fatalf("%s: VPNNoiseURLs mutated = %v", label, got.VPNNoiseURLs)
+		}
+		if got.PhoneID != "phone_orig" {
+			t.Fatalf("%s: PhoneID mutated = %q", label, got.PhoneID)
+		}
+	}
+
+	// Conflicting SPKI pin aliases in both orders must fail closed with zero partial mutation.
+	pinBatches := [][]relaytransport.RelayEndpoint{
+		{
+			{URL: canonRelay, SPKIPins: []string{pinA}, StaticPublicKey: keyA},
+			{URL: canonRelay + ":443", SPKIPins: []string{pinB}, StaticPublicKey: keyA},
+		},
+		{
+			{URL: canonRelay + ":443", SPKIPins: []string{pinB}, StaticPublicKey: keyA},
+			{URL: canonRelay, SPKIPins: []string{pinA}, StaticPublicKey: keyA},
+		},
+	}
+	for i, relays := range pinBatches {
+		err := s.mergeRelayWelcome(host.ID, 7, addedAt, relaytransport.WelcomePayload{
+			Type:    "welcome",
+			PhoneID: "phone_should_not_apply",
+			LAN:     []string{"ws://192.168.1.99:39081"},
+			VPN:     []string{"ws://10.66.0.99:39081"},
+			Relays:  relays,
+		})
+		if !errors.Is(err, relaytransport.ErrConflictingRelaySPKIPins) {
+			t.Fatalf("pin batch %d: err = %v, want ErrConflictingRelaySPKIPins", i, err)
+		}
+		if s.Snapshot().TransientError == "" {
+			t.Fatalf("pin batch %d: expected TransientError to be surfaced", i)
+		}
+		assertUntouched("pin conflict")
+	}
+
+	// Conflicting static key aliases in both orders must fail closed with zero partial mutation.
+	keyBatches := [][]relaytransport.RelayEndpoint{
+		{
+			{URL: canonRelay, SPKIPins: []string{pinA}, StaticPublicKey: keyA},
+			{URL: canonRelay + ".", SPKIPins: []string{pinA}, StaticPublicKey: keyB},
+		},
+		{
+			{URL: canonRelay + ".", SPKIPins: []string{pinA}, StaticPublicKey: keyB},
+			{URL: canonRelay, SPKIPins: []string{pinA}, StaticPublicKey: keyA},
+		},
+	}
+	for i, relays := range keyBatches {
+		err := s.mergeRelayWelcome(host.ID, 7, addedAt, relaytransport.WelcomePayload{
+			Type:    "welcome",
+			PhoneID: "phone_should_not_apply",
+			LAN:     []string{"ws://192.168.1.99:39081"},
+			VPN:     []string{"ws://10.66.0.99:39081"},
+			Relays:  relays,
+		})
+		if !errors.Is(err, relaytransport.ErrConflictingRelayStaticKey) {
+			t.Fatalf("key batch %d: err = %v, want ErrConflictingRelayStaticKey", i, err)
+		}
+		assertUntouched("static key conflict")
+	}
+
+	// Stale connGen with conflicting welcome must be ignored without setting TransientError.
+	s.SetTransientError("")
+	if err := s.mergeRelayWelcome(host.ID, 6, addedAt, relaytransport.WelcomePayload{
+		Type:   "welcome",
+		Relays: pinBatches[0],
+	}); err != nil {
+		t.Fatalf("stale connGen mergeRelayWelcome err = %v, want nil", err)
+	}
+	if got := s.Snapshot().TransientError; got != "" {
+		t.Fatalf("stale connGen polluted TransientError = %q", got)
+	}
+	assertUntouched("stale conflict")
+
+	// Consistent rotation batch cleanly rotates pins, static key, LAN, and VPN.
+	err := s.mergeRelayWelcome(host.ID, 7, addedAt, relaytransport.WelcomePayload{
+		Type:    "welcome",
+		PhoneID: "phone_rotated",
+		LAN:     []string{"ws://192.168.1.25:39081"},
+		VPN:     []string{"ws://10.66.0.25:39081"},
+		Relays: []relaytransport.RelayEndpoint{
+			{URL: canonRelay + ":443", SPKIPins: []string{rotatedPin}, StaticPublicKey: rotatedKey},
+			{URL: "https://RELAY.EXAMPLE.COM./", SPKIPins: []string{"sha256//" + rotatedPin}, StaticPublicKey: rotatedKey},
+		},
+	})
+	if err != nil {
+		t.Fatalf("consistent rotation mergeRelayWelcome err = %v", err)
+	}
+	got, _ := cfg.Host(host.ID)
+	if len(got.RelaySPKIPins) != 1 || len(got.RelaySPKIPins[canonRelay]) != 1 || got.RelaySPKIPins[canonRelay][0] != rotatedPin {
+		t.Fatalf("rotated RelaySPKIPins = %v, want [%s]", got.RelaySPKIPins, rotatedPin)
+	}
+	if len(got.RelayStaticPublicKeys) != 1 || got.RelayStaticPublicKeys[canonRelay] != rotatedKey {
+		t.Fatalf("rotated RelayStaticPublicKeys = %v, want %s", got.RelayStaticPublicKeys, rotatedKey)
+	}
+	if got.PhoneID != "phone_rotated" || len(got.LANNoiseURLs) != 1 || got.LANNoiseURLs[0] != "ws://192.168.1.25:39081" {
+		t.Fatalf("rotated discovery fields unexpected: %+v", got)
+	}
+	if len(got.VPNNoiseURLs) != 1 || got.VPNNoiseURLs[0] != "ws://10.66.0.25:39081" {
+		t.Fatalf("rotated VPNNoiseURLs = %v", got.VPNNoiseURLs)
+	}
+}
+
+type faultInjectingPrefsBackend struct {
+	inner    *config.MemoryPreferencesBackend
+	mu       sync.Mutex
+	hostSets int
+	setKeys  []string
+	failNext bool
+	failAt   int
+	failErr  error
+}
+
+func (f *faultInjectingPrefsBackend) Get(key string, v any) bool {
+	return f.inner.Get(key, v)
+}
+
+func (f *faultInjectingPrefsBackend) Set(key string, v any) error {
+	f.mu.Lock()
+	f.setKeys = append(f.setKeys, key)
+	callNum := len(f.setKeys)
+	if key == "linger.hosts.v1" {
+		f.hostSets++
+		if f.failNext {
+			err := f.failErr
+			f.mu.Unlock()
+			return err
+		}
+	}
+	if f.failAt > 0 && callNum == f.failAt {
+		err := f.failErr
+		f.mu.Unlock()
+		return err
+	}
+	f.mu.Unlock()
+	return f.inner.Set(key, v)
+}
+
+func (f *faultInjectingPrefsBackend) Delete(key string) error {
+	return f.inner.Delete(key)
+}
+
+func (f *faultInjectingPrefsBackend) hostSetCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.hostSets
+}
+
+func (f *faultInjectingPrefsBackend) setFail(fail bool) {
+	f.mu.Lock()
+	f.failNext = fail
+	f.mu.Unlock()
+}
+
+func (f *faultInjectingPrefsBackend) resetTrackedSets(failAt int) {
+	f.mu.Lock()
+	f.setKeys = nil
+	f.failAt = failAt
+	f.failNext = false
+	f.mu.Unlock()
+}
+
+func (f *faultInjectingPrefsBackend) trackedSetKeys() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.setKeys...)
+}
+
+func TestMergeRelayWelcomeInstallSeqPreventsOutOfOrderOverwriteAndStaleError(t *testing.T) {
+	makeKey := func(seed byte) string {
+		b := make([]byte, 32)
+		for i := range b {
+			b[i] = seed + byte(i)
+		}
+		return relaytransport.EncodeKey(b)
+	}
+	oldKey := makeKey(11)
+	newKey := makeKey(22)
+	oldPin := relaytransport.ComputeSPKIPin([]byte("state-seq-old-pin"))
+	newPin := relaytransport.ComputeSPKIPin([]byte("state-seq-new-pin"))
+	targetRelay := "wss://pinned-state.example.com"
+
+	t.Run("nested_try_lan_upgrade_in_route_callback_preserves_new_key_and_pins", func(t *testing.T) {
+		hostKey, err := relaytransport.GenerateKeyPair()
+		if err != nil {
+			t.Fatal(err)
+		}
+		phoneKey, err := relaytransport.GenerateKeyPair()
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		relayGW := &pendingTestGateway{
+			key:        hostKey,
+			approved:   true,
+			apiHandler: testTeamHubMux(0),
+			welcomeRelays: []relaytransport.RelayEndpoint{
+				{ID: "r_old", URL: targetRelay, SPKIPins: []string{oldPin}, StaticPublicKey: oldKey},
+			},
+			welcomeVPN: []string{"ws://10.66.0.1:39081"},
+		}
+		relayWS := "ws" + strings.TrimPrefix(relayGW.start(t).URL, "http")
+
+		lanGW := &pendingTestGateway{
+			key:        hostKey,
+			approved:   true,
+			apiHandler: testTeamHubMux(0),
+			welcomeRelays: []relaytransport.RelayEndpoint{
+				{ID: "r_new", URL: targetRelay + ":443", SPKIPins: []string{newPin}, StaticPublicKey: newKey},
+			},
+			welcomeVPN: []string{"ws://10.66.0.2:39081"},
+		}
+		lanWS := "ws" + strings.TrimPrefix(lanGW.start(t).URL, "http")
+
+		prefs := &faultInjectingPrefsBackend{
+			inner:   config.NewMemoryPreferencesBackend(),
+			failErr: errors.New("write failed"),
+		}
+		secrets := config.NewMemorySecretsBackend()
+		cfg := config.NewStore(prefs, secrets)
+		addedAt := time.Now().UTC().Truncate(time.Second)
+		host := config.HostProfile{
+			ID:             "relay_seq_nested",
+			Name:           "Studio Mac",
+			Mode:           config.HostModeRelay,
+			HostPublicKey:  relaytransport.EncodeKey(hostKey.Public),
+			RelayHostID:    relaytransport.HostIDOf(hostKey.Public),
+			ManualRelayURL: relayWS,
+			RelayURL:       relayWS,
+			RelayURLs:      []string{relayWS},
+			RelayListKnown: true,
+			PreferredRoute: config.RoutePreferenceAuto,
+			AddedAt:        addedAt,
+		}
+		if err := cfg.SavePairing(host, func() error { return cfg.SaveNoisePrivateKey(host.ID, phoneKey.Private) }); err != nil {
+			t.Fatal(err)
+		}
+		if err := cfg.SetActiveHost(host.ID); err != nil {
+			t.Fatal(err)
+		}
+
+		var (
+			upgraded  atomic.Bool
+			clientPtr atomic.Pointer[api.Client]
+		)
+		s := NewAppStore(Options{
+			ConfigStore: cfg,
+			DataDir:     t.TempDir(),
+			OnRouteEvent: func(ev relaytransport.RouteEvent) {
+				if ev.ToTier == relaytransport.RouteRelay && upgraded.CompareAndSwap(false, true) {
+					c := clientPtr.Load()
+					if c != nil {
+						c.RelayTransport().UpdateEndpoints([]string{lanWS}, nil, nil)
+						ok, _, upErr := c.TryLANUpgrade(context.Background())
+						if upErr != nil || !ok {
+							t.Errorf("nested TryLANUpgrade failed: ok=%v err=%v", ok, upErr)
+						}
+					}
+				}
+			},
+		})
+		defer s.Close()
+
+		const gen uint64 = 11
+		s.mu.Lock()
+		s.connGen = gen
+		s.phase = PhaseConnected
+		s.identityHostID = host.ID
+		s.profileAddedAt = addedAt
+		s.mu.Unlock()
+
+		client, err := api.NewClient(api.ClientConfig{
+			Mode:            api.AuthModeRelay,
+			RelayURL:        relayWS,
+			RelayURLs:       []string{relayWS},
+			HostPublicKey:   host.HostPublicKey,
+			PhonePrivateKey: phoneKey.Private,
+			PreferredRoute:  config.RoutePreferenceAuto,
+			OnRouteChanged: func(via, ep string) {
+				s.handleRouteChanged(gen, via, ep)
+			},
+			OnRouteEvent: func(ev relaytransport.RouteEvent) {
+				s.handleRouteEvent(gen, ev)
+			},
+			OnRelayWelcomeSeq: func(w relaytransport.WelcomePayload, installSeq uint64, sec relaytransport.WelcomeSecuritySnapshot) {
+				_ = s.mergeRelayWelcomeWithSecurity(host.ID, gen, addedAt, installSeq, clientPtr.Load(), w, sec)
+			},
+		})
+		if err != nil {
+			t.Fatalf("api.NewClient: %v", err)
+		}
+		defer func() { _ = client.Close() }()
+		clientPtr.Store(client)
+		s.mu.Lock()
+		s.client = client
+		s.mu.Unlock()
+
+		if _, err := client.RelayTransport().EnsureConnected(context.Background()); err != nil {
+			t.Fatalf("EnsureConnected: %v", err)
+		}
+		if !upgraded.Load() {
+			t.Fatal("expected nested TryLANUpgrade to run from route event callback")
+		}
+
+		// Both live transport and persisted host profile must hold the newer LAN welcome.
+		if got := client.RelayTransport().StaticPublicKeyFor(targetRelay); got != newKey {
+			t.Fatalf("live StaticPublicKeyFor = %q, want %q", got, newKey)
+		}
+		if got := client.RelayTransport().SPKIPinsFor(targetRelay); len(got) != 1 || got[0] != newPin {
+			t.Fatalf("live SPKIPinsFor = %v, want [%s]", got, newPin)
+		}
+		saved, _ := cfg.Host(host.ID)
+		if saved.RelayStaticPublicKeys[targetRelay] != newKey {
+			t.Fatalf("saved RelayStaticPublicKeys = %v, want %q", saved.RelayStaticPublicKeys, newKey)
+		}
+		if len(saved.RelaySPKIPins[targetRelay]) != 1 || saved.RelaySPKIPins[targetRelay][0] != newPin {
+			t.Fatalf("saved RelaySPKIPins = %v, want [%s]", saved.RelaySPKIPins, newPin)
+		}
+		reloaded, _ := config.NewStore(prefs, secrets).Host(host.ID)
+		if reloaded.RelayStaticPublicKeys[targetRelay] != newKey {
+			t.Fatalf("reloaded RelayStaticPublicKeys = %v, want %q", reloaded.RelayStaticPublicKeys, newKey)
+		}
+		if s.Snapshot().TransientError != "" {
+			t.Fatalf("unexpected TransientError = %q", s.Snapshot().TransientError)
+		}
+	})
+
+	t.Run("superseded_install_seq_is_dropped_before_write_and_never_emits_stale_error", func(t *testing.T) {
+		prefs := &faultInjectingPrefsBackend{
+			inner:   config.NewMemoryPreferencesBackend(),
+			failErr: errors.New("disk write failed"),
+		}
+		secrets := config.NewMemorySecretsBackend()
+		cfg := config.NewStore(prefs, secrets)
+		addedAt := time.Now().UTC().Truncate(time.Second)
+		host := config.HostProfile{
+			ID:            "relay_seq_drop",
+			Name:          "Studio Mac",
+			Mode:          config.HostModeRelay,
+			HostPublicKey: makeKey(1),
+			RelayURL:      targetRelay,
+			AddedAt:       addedAt,
+		}
+		if err := cfg.UpsertHost(host); err != nil {
+			t.Fatal(err)
+		}
+		if err := cfg.SetActiveHost(host.ID); err != nil {
+			t.Fatal(err)
+		}
+
+		s := NewAppStore(Options{ConfigStore: cfg, DataDir: t.TempDir()})
+		defer s.Close()
+		s.mu.Lock()
+		s.connGen = 3
+		s.phase = PhaseConnected
+		s.identityHostID = host.ID
+		s.profileAddedAt = addedAt
+		s.mu.Unlock()
+
+		beforeSets := prefs.hostSetCount()
+		// Apply newer seq=2 first.
+		if err := s.mergeRelayWelcomeWithSeq(host.ID, 3, addedAt, 2, nil, relaytransport.WelcomePayload{
+			Type:    "welcome",
+			PhoneID: "phone_new",
+			Relays: []relaytransport.RelayEndpoint{
+				{URL: targetRelay, SPKIPins: []string{newPin}, StaticPublicKey: newKey},
+			},
+		}); err != nil {
+			t.Fatalf("seq=2 mergeRelayWelcomeWithSeq: %v", err)
+		}
+		if got := prefs.hostSetCount() - beforeSets; got != 1 {
+			t.Fatalf("seq=2 performed %d host Set calls, want 1", got)
+		}
+
+		// Arm storage writes to fail, then deliver superseded seq=1.
+		prefs.setFail(true)
+		if err := s.mergeRelayWelcomeWithSeq(host.ID, 3, addedAt, 1, nil, relaytransport.WelcomePayload{
+			Type:    "welcome",
+			PhoneID: "phone_old",
+			Relays: []relaytransport.RelayEndpoint{
+				{URL: targetRelay, SPKIPins: []string{oldPin}, StaticPublicKey: oldKey},
+			},
+		}); err != nil {
+			t.Fatalf("superseded seq=1 returned error %v, want nil", err)
+		}
+		if got := prefs.hostSetCount() - beforeSets; got != 1 {
+			t.Fatalf("superseded seq=1 attempted a backend write (total calls=%d, want 1)", got)
+		}
+		if errText := s.Snapshot().TransientError; errText != "" {
+			t.Fatalf("superseded seq=1 emitted stale TransientError = %q", errText)
+		}
+		saved, _ := cfg.Host(host.ID)
+		if saved.RelayStaticPublicKeys[targetRelay] != newKey || saved.PhoneID != "phone_new" {
+			t.Fatalf("superseded seq=1 mutated saved host: %+v", saved)
+		}
+	})
+}
+
+func TestMergeRelayWelcomeAtomicPersistenceOnBackendWriteFailure(t *testing.T) {
+	makeKey := func(seed byte) string {
+		b := make([]byte, 32)
+		for i := range b {
+			b[i] = seed + byte(i)
+		}
+		return relaytransport.EncodeKey(b)
+	}
+	oldKey := makeKey(31)
+	newKey := makeKey(41)
+	oldPin := relaytransport.ComputeSPKIPin([]byte("state-atomic-old-pin"))
+	newPin := relaytransport.ComputeSPKIPin([]byte("state-atomic-new-pin"))
+	targetRelay := "wss://atomic-state.example.com"
+	writeErr := errors.New("simulated backend failure")
+
+	prefs := &faultInjectingPrefsBackend{
+		inner:   config.NewMemoryPreferencesBackend(),
+		failErr: writeErr,
+	}
+	secrets := config.NewMemorySecretsBackend()
+	cfg := config.NewStore(prefs, secrets)
+	addedAt := time.Now().UTC().Truncate(time.Second)
+	host := config.HostProfile{
+		ID:                    "relay_atomic_fail",
+		Name:                  "Studio Mac",
+		Mode:                  config.HostModeRelay,
+		HostPublicKey:         makeKey(5),
+		RelayURL:              targetRelay,
+		RelayURLs:             []string{targetRelay},
+		RelayListKnown:        true,
+		RelaySPKIPins:         map[string][]string{targetRelay: {oldPin}},
+		RelayStaticPublicKeys: map[string]string{targetRelay: oldKey},
+		LANNoiseURLs:          []string{"ws://192.168.1.10:39081"},
+		VPNNoiseURLs:          []string{"ws://10.66.0.10:39081"},
+		PhoneID:               "phone_orig",
+		AddedAt:               addedAt,
+	}
+	if err := cfg.UpsertHost(host); err != nil {
+		t.Fatal(err)
+	}
+	if err := cfg.SetActiveHost(host.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	s := NewAppStore(Options{ConfigStore: cfg, DataDir: t.TempDir()})
+	defer s.Close()
+	s.mu.Lock()
+	s.connGen = 9
+	s.phase = PhaseConnected
+	s.identityHostID = host.ID
+	s.profileAddedAt = addedAt
+	s.mu.Unlock()
+
+	rotationWelcome := relaytransport.WelcomePayload{
+		Type:    "welcome",
+		PhoneID: "phone_rotated",
+		LAN:     []string{"ws://192.168.1.25:39081"},
+		VPN:     []string{"ws://10.66.0.25:39081"},
+		Relays: []relaytransport.RelayEndpoint{
+			{URL: targetRelay + ":443", SPKIPins: []string{newPin}, StaticPublicKey: newKey},
+		},
+	}
+
+	beforeSets := prefs.hostSetCount()
+	prefs.setFail(true)
+	err := s.mergeRelayWelcomeWithSeq(host.ID, 9, addedAt, 1, nil, rotationWelcome)
+	if !errors.Is(err, writeErr) {
+		t.Fatalf("mergeRelayWelcomeWithSeq err = %v, want %v", err, writeErr)
+	}
+	if got := prefs.hostSetCount() - beforeSets; got != 1 {
+		t.Fatalf("expected single atomic Set attempt, got %d", got)
+	}
+	if s.Snapshot().TransientError == "" {
+		t.Fatal("expected TransientError on active host persistence failure")
+	}
+
+	// Both in-memory and freshly reloaded store must preserve oldPin + oldKey atomically.
+	for _, check := range []struct {
+		label string
+		h     config.HostProfile
+	}{
+		{"in-memory", func() config.HostProfile { h, _ := cfg.Host(host.ID); return h }()},
+		{"reloaded", func() config.HostProfile { h, _ := config.NewStore(prefs, secrets).Host(host.ID); return h }()},
+	} {
+		if len(check.h.RelaySPKIPins[targetRelay]) != 1 || check.h.RelaySPKIPins[targetRelay][0] != oldPin {
+			t.Fatalf("%s RelaySPKIPins split-brain = %v, want [%s]", check.label, check.h.RelaySPKIPins, oldPin)
+		}
+		if check.h.RelayStaticPublicKeys[targetRelay] != oldKey {
+			t.Fatalf("%s RelayStaticPublicKeys split-brain = %v, want %s", check.label, check.h.RelayStaticPublicKeys, oldKey)
+		}
+		if check.h.PhoneID != "phone_orig" {
+			t.Fatalf("%s PhoneID mutated = %q, want phone_orig", check.label, check.h.PhoneID)
+		}
+	}
+
+	// Disarm fault and retry with the same seq=1 (failed attempt must not advance lastWelcomeInstallSeq).
+	prefs.setFail(false)
+	if err := s.mergeRelayWelcomeWithSeq(host.ID, 9, addedAt, 1, nil, rotationWelcome); err != nil {
+		t.Fatalf("retry mergeRelayWelcomeWithSeq err = %v", err)
+	}
+	if got := prefs.hostSetCount() - beforeSets; got != 2 {
+		t.Fatalf("expected 1 Set on retry (total 2), got %d", got)
+	}
+	reloaded, _ := config.NewStore(prefs, secrets).Host(host.ID)
+	if len(reloaded.RelaySPKIPins[targetRelay]) != 1 || reloaded.RelaySPKIPins[targetRelay][0] != newPin || reloaded.RelayStaticPublicKeys[targetRelay] != newKey {
+		t.Fatalf("reloaded host after retry unexpected: pins=%v keys=%v", reloaded.RelaySPKIPins, reloaded.RelayStaticPublicKeys)
+	}
+}
+
+func TestMergeRelayWelcomeNestedPartialUpdatesPreserveCumulativeSecurity(t *testing.T) {
+	makeKey := func(seed byte) string {
+		b := make([]byte, 32)
+		for i := range b {
+			b[i] = seed + byte(i)
+		}
+		return relaytransport.EncodeKey(b)
+	}
+	k0 := makeKey(10)
+	k1 := makeKey(20)
+	k2 := makeKey(30)
+	p0 := relaytransport.ComputeSPKIPin([]byte("nested-cum-p0"))
+	p1 := relaytransport.ComputeSPKIPin([]byte("nested-cum-p1"))
+	p2 := relaytransport.ComputeSPKIPin([]byte("nested-cum-p2"))
+	targetA := "wss://cum-relay-a.example.com"
+	targetB := "wss://cum-relay-b.example.com"
+
+	cases := []struct {
+		name       string
+		initPins   map[string][]string
+		initKeys   map[string]string
+		relayNodes []relaytransport.RelayEndpoint
+		lanNodes   []relaytransport.RelayEndpoint
+		wantPins   map[string]string
+		wantKeys   map[string]string
+	}{
+		{
+			name:     "pinOnly_after_staticKey_update",
+			initPins: map[string][]string{targetA: {p0}},
+			initKeys: map[string]string{targetA: k0},
+			relayNodes: []relaytransport.RelayEndpoint{
+				{ID: "r1", URL: targetA, StaticPublicKey: k1},
+			},
+			lanNodes: []relaytransport.RelayEndpoint{
+				{ID: "r2", URL: targetA + ":443", SPKIPins: []string{p2}},
+			},
+			wantPins: map[string]string{targetA: p2},
+			wantKeys: map[string]string{targetA: k1},
+		},
+		{
+			name:     "keyOnly_after_spkiPin_update",
+			initPins: map[string][]string{targetA: {p0}},
+			initKeys: map[string]string{targetA: k0},
+			relayNodes: []relaytransport.RelayEndpoint{
+				{ID: "r1", URL: targetA, SPKIPins: []string{p1}},
+			},
+			lanNodes: []relaytransport.RelayEndpoint{
+				{ID: "r2", URL: targetA + ".", StaticPublicKey: k2},
+			},
+			wantPins: map[string]string{targetA: p1},
+			wantKeys: map[string]string{targetA: k2},
+		},
+		{
+			name:     "disjoint_canonical_endpoints",
+			initPins: map[string][]string{targetA: {p0}},
+			initKeys: map[string]string{targetA: k0},
+			relayNodes: []relaytransport.RelayEndpoint{
+				{ID: "r1", URL: targetA, SPKIPins: []string{p1}, StaticPublicKey: k1},
+			},
+			lanNodes: []relaytransport.RelayEndpoint{
+				{ID: "r2", URL: targetB + ":443", SPKIPins: []string{p2}, StaticPublicKey: k2},
+			},
+			wantPins: map[string]string{targetA: p1, targetB: p2},
+			wantKeys: map[string]string{targetA: k1, targetB: k2},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			hostKey, err := relaytransport.GenerateKeyPair()
+			if err != nil {
+				t.Fatal(err)
+			}
+			phoneKey, err := relaytransport.GenerateKeyPair()
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			relayGW := &pendingTestGateway{
+				key:           hostKey,
+				approved:      true,
+				apiHandler:    testTeamHubMux(0),
+				welcomeRelays: tc.relayNodes,
+			}
+			relayWS := "ws" + strings.TrimPrefix(relayGW.start(t).URL, "http")
+
+			lanGW := &pendingTestGateway{
+				key:           hostKey,
+				approved:      true,
+				apiHandler:    testTeamHubMux(0),
+				welcomeRelays: tc.lanNodes,
+			}
+			lanWS := "ws" + strings.TrimPrefix(lanGW.start(t).URL, "http")
+
+			prefs := &faultInjectingPrefsBackend{
+				inner:   config.NewMemoryPreferencesBackend(),
+				failErr: errors.New("write failed"),
+			}
+			secrets := config.NewMemorySecretsBackend()
+			cfg := config.NewStore(prefs, secrets)
+			addedAt := time.Now().UTC().Truncate(time.Second)
+			host := config.HostProfile{
+				ID:                    "relay_nested_" + tc.name,
+				Name:                  "Studio Mac",
+				Mode:                  config.HostModeRelay,
+				HostPublicKey:         relaytransport.EncodeKey(hostKey.Public),
+				RelayHostID:           relaytransport.HostIDOf(hostKey.Public),
+				ManualRelayURL:        relayWS,
+				RelayURL:              relayWS,
+				RelayURLs:             []string{relayWS},
+				RelayListKnown:        true,
+				RelaySPKIPins:         tc.initPins,
+				RelayStaticPublicKeys: tc.initKeys,
+				PreferredRoute:        config.RoutePreferenceAuto,
+				AddedAt:               addedAt,
+			}
+			if err := cfg.SavePairing(host, func() error { return cfg.SaveNoisePrivateKey(host.ID, phoneKey.Private) }); err != nil {
+				t.Fatal(err)
+			}
+			if err := cfg.SetActiveHost(host.ID); err != nil {
+				t.Fatal(err)
+			}
+
+			var (
+				upgraded  atomic.Bool
+				clientPtr atomic.Pointer[api.Client]
+			)
+			s := NewAppStore(Options{
+				ConfigStore: cfg,
+				DataDir:     t.TempDir(),
+				OnRouteEvent: func(ev relaytransport.RouteEvent) {
+					if ev.ToTier == relaytransport.RouteRelay && upgraded.CompareAndSwap(false, true) {
+						if c := clientPtr.Load(); c != nil {
+							c.RelayTransport().UpdateEndpoints([]string{lanWS}, nil, nil)
+							ok, _, upErr := c.TryLANUpgrade(context.Background())
+							if upErr != nil || !ok {
+								t.Errorf("nested TryLANUpgrade failed: ok=%v err=%v", ok, upErr)
+							}
+						}
+					}
+				},
+			})
+			defer s.Close()
+
+			const gen uint64 = 15
+			s.mu.Lock()
+			s.connGen = gen
+			s.phase = PhaseConnected
+			s.identityHostID = host.ID
+			s.profileAddedAt = addedAt
+			s.mu.Unlock()
+
+			client, err := api.NewClient(api.ClientConfig{
+				Mode:                  api.AuthModeRelay,
+				RelayURL:              relayWS,
+				RelayURLs:             []string{relayWS},
+				RelaySPKIPins:         tc.initPins,
+				RelayStaticPublicKeys: tc.initKeys,
+				HostPublicKey:         host.HostPublicKey,
+				PhonePrivateKey:       phoneKey.Private,
+				PreferredRoute:        config.RoutePreferenceAuto,
+				OnRouteChanged: func(via, ep string) {
+					s.handleRouteChanged(gen, via, ep)
+				},
+				OnRouteEvent: func(ev relaytransport.RouteEvent) {
+					s.handleRouteEvent(gen, ev)
+				},
+				OnRelayWelcomeSeq: func(w relaytransport.WelcomePayload, installSeq uint64, sec relaytransport.WelcomeSecuritySnapshot) {
+					_ = s.mergeRelayWelcomeWithSecurity(host.ID, gen, addedAt, installSeq, clientPtr.Load(), w, sec)
+				},
+			})
+			if err != nil {
+				t.Fatalf("api.NewClient: %v", err)
+			}
+			defer func() { _ = client.Close() }()
+			clientPtr.Store(client)
+			s.mu.Lock()
+			s.client = client
+			s.mu.Unlock()
+
+			beforeSets := prefs.hostSetCount()
+			if _, err := client.RelayTransport().EnsureConnected(context.Background()); err != nil {
+				t.Fatalf("EnsureConnected: %v", err)
+			}
+			if !upgraded.Load() {
+				t.Fatal("expected nested TryLANUpgrade to run from route event callback")
+			}
+			if gotSets := prefs.hostSetCount() - beforeSets; gotSets != 1 {
+				t.Fatalf("expected 1 host Set call for winning cumulative welcome, got %d", gotSets)
+			}
+
+			saved, _ := cfg.Host(host.ID)
+			reloaded, _ := config.NewStore(prefs, secrets).Host(host.ID)
+			for ep, wantPin := range tc.wantPins {
+				if live := client.RelayTransport().SPKIPinsFor(ep); len(live) != 1 || live[0] != wantPin {
+					t.Fatalf("%s live SPKIPinsFor(%s) = %v, want [%s]", tc.name, ep, live, wantPin)
+				}
+				if got := saved.RelaySPKIPins[ep]; len(got) != 1 || got[0] != wantPin {
+					t.Fatalf("%s saved RelaySPKIPins[%s] = %v, want [%s]", tc.name, ep, got, wantPin)
+				}
+				if got := reloaded.RelaySPKIPins[ep]; len(got) != 1 || got[0] != wantPin {
+					t.Fatalf("%s reloaded RelaySPKIPins[%s] = %v, want [%s]", tc.name, ep, got, wantPin)
+				}
+			}
+			for ep, wantKey := range tc.wantKeys {
+				if live := client.RelayTransport().StaticPublicKeyFor(ep); live != wantKey {
+					t.Fatalf("%s live StaticPublicKeyFor(%s) = %q, want %q", tc.name, ep, live, wantKey)
+				}
+				if got := saved.RelayStaticPublicKeys[ep]; got != wantKey {
+					t.Fatalf("%s saved RelayStaticPublicKeys[%s] = %q, want %q", tc.name, ep, got, wantKey)
+				}
+				if got := reloaded.RelayStaticPublicKeys[ep]; got != wantKey {
+					t.Fatalf("%s reloaded RelayStaticPublicKeys[%s] = %q, want %q", tc.name, ep, got, wantKey)
+				}
+			}
+			if s.Snapshot().TransientError != "" {
+				t.Fatalf("%s unexpected TransientError = %q", tc.name, s.Snapshot().TransientError)
+			}
+		})
+	}
+}
+
+func TestMergeRelayWelcomeVerifiedPhoneIDRotationSingleAtomicWrite(t *testing.T) {
+	makeKey := func(seed byte) string {
+		b := make([]byte, 32)
+		for i := range b {
+			b[i] = seed + byte(i)
+		}
+		return relaytransport.EncodeKey(b)
+	}
+	oldKey := makeKey(51)
+	newKey := makeKey(61)
+	oldPin := relaytransport.ComputeSPKIPin([]byte("verified-rot-old-pin"))
+	newPin := relaytransport.ComputeSPKIPin([]byte("verified-rot-new-pin"))
+	targetRelay := "wss://verified-rot.example.com"
+	writeErr := errors.New("simulated storage write failure")
+
+	prefs := &faultInjectingPrefsBackend{
+		inner:   config.NewMemoryPreferencesBackend(),
+		failErr: writeErr,
+	}
+	secrets := config.NewMemorySecretsBackend()
+	cfg := config.NewStore(prefs, secrets)
+	addedAt := time.Now().UTC().Truncate(time.Second)
+	origHost := config.HostProfile{
+		ID:                    "r5_verified_host",
+		Name:                  "Studio Mac",
+		Mode:                  config.HostModeRelay,
+		HostPublicKey:         makeKey(7),
+		RelayURL:              targetRelay,
+		RelayURLs:             []string{targetRelay},
+		RelayListKnown:        true,
+		RelaySPKIPins:         map[string][]string{targetRelay: {oldPin}},
+		RelayStaticPublicKeys: map[string]string{targetRelay: oldKey},
+		PhoneID:               "old",
+		AccountID:             "acct_r5",
+		TenantID:              "ten_r5",
+		AddedAt:               addedAt,
+	}
+	if err := cfg.UpsertHost(origHost); err != nil {
+		t.Fatal(err)
+	}
+	if err := cfg.SetActiveHost(origHost.ID); err != nil {
+		t.Fatal(err)
+	}
+	binding := config.BindCredentials("", []byte("noise-private-key-r5"))
+	if err := cfg.RememberWorkspace(origHost, binding); err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.CanResumeWorkspace(origHost, binding) {
+		t.Fatal("precondition: expected RememberWorkspace proof to validate")
+	}
+
+	s := NewAppStore(Options{ConfigStore: cfg, DataDir: t.TempDir()})
+	defer s.Close()
+	s.mu.Lock()
+	s.connGen = 7
+	s.phase = PhaseConnected
+	s.identityHostID = origHost.ID
+	s.profileAddedAt = addedAt
+	s.workspaceKey = binding
+	s.workspaceScope = config.WorkspaceScope(origHost, origHost.AccountID, origHost.TenantID)
+	s.identity = &api.CurrentIdentity{Account: api.Account{ID: origHost.AccountID}}
+	s.tenantID = origHost.TenantID
+	verified := s.outboxSessionLocked().Verified
+	s.mu.Unlock()
+	if !verified {
+		t.Fatal("precondition: expected outboxSessionLocked().Verified == true")
+	}
+
+	rotationWelcome := relaytransport.WelcomePayload{
+		Type:    "welcome",
+		PhoneID: "new",
+		Relays: []relaytransport.RelayEndpoint{
+			{URL: targetRelay + ":443", SPKIPins: []string{newPin}, StaticPublicKey: newKey},
+		},
+	}
+
+	// 1. Failing write #1 rolls back PhoneID, pins, static key, and workspace proof together.
+	prefs.resetTrackedSets(1)
+	if err := s.mergeRelayWelcomeWithSeq(origHost.ID, 7, addedAt, 2, nil, rotationWelcome); !errors.Is(err, writeErr) {
+		t.Fatalf("failAt=1 err = %v, want %v", err, writeErr)
+	}
+	if keys := prefs.trackedSetKeys(); len(keys) != 1 || keys[0] != "linger.hosts.v1" {
+		t.Fatalf("failAt=1 tracked Set keys = %v, want [linger.hosts.v1]", keys)
+	}
+	reloadedAfterFail := config.NewStore(prefs, secrets)
+	afterFailHost, _ := reloadedAfterFail.Host(origHost.ID)
+	if afterFailHost.PhoneID != "old" || afterFailHost.RelayStaticPublicKeys[targetRelay] != oldKey {
+		t.Fatalf("failAt=1 mutated host on disk: %+v", afterFailHost)
+	}
+	if !cfg.CanResumeWorkspace(afterFailHost, binding) || !reloadedAfterFail.CanResumeWorkspace(afterFailHost, binding) {
+		t.Fatal("failAt=1 broke existing workspace proof for old PhoneID")
+	}
+
+	// 2. Arm failAt=2: rotation MUST succeed in ONE linger.hosts.v1 write with rebound proof.
+	prefs.resetTrackedSets(2)
+	if err := s.mergeRelayWelcomeWithSeq(origHost.ID, 7, addedAt, 2, nil, rotationWelcome); err != nil {
+		t.Fatalf("failAt=2 mergeRelayWelcomeWithSeq err = %v, want nil", err)
+	}
+	if keys := prefs.trackedSetKeys(); len(keys) != 1 || keys[0] != "linger.hosts.v1" {
+		t.Fatalf("failAt=2 tracked Set keys = %v, want single [linger.hosts.v1]", keys)
+	}
+	reloadedAfterSuccess := config.NewStore(prefs, secrets)
+	saved, ok := reloadedAfterSuccess.Host(origHost.ID)
+	if !ok || saved.PhoneID != "new" {
+		t.Fatalf("reloaded host after rotation = %+v (ok=%v), want PhoneID=new", saved, ok)
+	}
+	if len(saved.RelaySPKIPins[targetRelay]) != 1 || saved.RelaySPKIPins[targetRelay][0] != newPin || saved.RelayStaticPublicKeys[targetRelay] != newKey {
+		t.Fatalf("reloaded host pins/keys mismatch: pins=%v keys=%v", saved.RelaySPKIPins, saved.RelayStaticPublicKeys)
+	}
+	if !cfg.CanResumeWorkspace(saved, binding) {
+		t.Fatal("live cfg.CanResumeWorkspace(saved, binding) = false after atomic PhoneID rotation")
+	}
+	if !reloadedAfterSuccess.CanResumeWorkspace(saved, binding) {
+		t.Fatal("reloaded CanResumeWorkspace(saved, binding) = false after atomic PhoneID rotation")
+	}
+	if cfg.CanResumeWorkspace(origHost, binding) || reloadedAfterSuccess.CanResumeWorkspace(origHost, binding) {
+		t.Fatal("old PhoneID unexpectedly remained resumable after rotation")
+	}
+
+	// 3. ForgetWorkspaceProof revokes BOTH embedded and legacy proofs across reload.
+	prefs.resetTrackedSets(0)
+	if err := cfg.ForgetWorkspaceProof(origHost.ID); err != nil {
+		t.Fatalf("ForgetWorkspaceProof: %v", err)
+	}
+	if cfg.CanResumeWorkspace(saved, binding) {
+		t.Fatal("live cfg.CanResumeWorkspace remained true after ForgetWorkspaceProof")
+	}
+	if config.NewStore(prefs, secrets).CanResumeWorkspace(saved, binding) {
+		t.Fatal("reloaded CanResumeWorkspace remained true after ForgetWorkspaceProof")
 	}
 }

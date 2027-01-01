@@ -5,10 +5,12 @@ import { Button } from "@/components/ui/button";
 import { ModalDialog } from "@/components/ui/modal-dialog";
 import { accountIdentityText } from "@/features/apps/connection-state";
 import { externalConnectionsQueryKey } from "@/features/apps/connected-apps-queries";
+import { connectorMessages } from "@/features/apps/connectors.messages";
 import { type TeamHubClient } from "@/features/teamhub/teamhub-client";
 import type { TeamHubExternalConnection } from "@/features/teamhub/teamhub-types";
 import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
+import { formatSafeUiError } from "@/lib/safe-error-detail";
 
 import { accountSettingsMessages } from "./account-settings.messages";
 
@@ -52,7 +54,8 @@ export function DisconnectAccountDialog({
 
   return (
     <ModalDialog
-      closeOnBackdrop={!disconnect.isPending}
+      closeDisabled={disconnect.isPending}
+      closeOnBackdrop
       description={t(accountSettingsMessages.disconnectDescription, {
         account:
           accountIdentityText(connection.provider, connection.identity_label) ??
@@ -87,7 +90,10 @@ export function DisconnectAccountDialog({
           className="px-5 py-4 text-sm text-(--app-status-danger-text) [overflow-wrap:anywhere]"
           role="alert"
         >
-          {disconnect.error.message}
+          {formatSafeUiError(
+            disconnect.error,
+            t(connectorMessages.accountNotDisconnected),
+          )}
         </p>
       ) : null}
     </ModalDialog>

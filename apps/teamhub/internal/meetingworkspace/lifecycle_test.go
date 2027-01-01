@@ -120,7 +120,7 @@ func TestLoopbackPreBriefSynthesizerParsesFencedJSON(t *testing.T) {
 	t.Parallel()
 
 	synth := NewLoopbackPreBriefSynthesizer(func(_ context.Context, _, _ string, _ int) (string, error) {
-		return "```json\n{\"headline\":\"Weekly Architecture Brief\",\"sections\":[{\"heading\":\"Carryover\",\"bullets\":[\"Finalize 01052 migration\"]}],\"suggested_agenda\":[\"Review open action items\"]}\n```", nil
+		return "```json\n{\"headline\":\"Weekly Architecture Brief\",\"sections\":[{\"heading\":\"Carryover\",\"bullets\":[\"Finalize 01064 migration\"]}],\"suggested_agenda\":[\"Review open action items\"]}\n```", nil
 	})
 	out, err := synth.SynthesizePreBrief(context.Background(), PreBriefSynthesisRequest{
 		Instructions: "sys",

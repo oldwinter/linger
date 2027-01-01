@@ -3,6 +3,7 @@ import { execFileSync } from "node:child_process";
 import { writeFile } from "node:fs/promises";
 import {
   blockExternalFonts,
+  createRoomFromNavigation,
   renameCreatedRoom,
 } from "./room-document-collaboration-test-support";
 import { RoomDocumentE2EHarnessClient } from "./room-document-e2e-harness-client";
@@ -198,13 +199,15 @@ test("Room startup keeps chat usable while auxiliary services load", async ({
   });
 
   await test.step("Create another Room and compare cold and cached in-app navigation", async () => {
-    await page
-      .getByRole("navigation", { name: "Room navigation", exact: true })
-      .getByRole("button", { name: "Create chat", exact: true })
-      .click();
-    await page
-      .getByRole("menuitem", { name: "Create Room", exact: true })
-      .click();
+    const created = await createRoomFromNavigation(page, fixture.tenant_id);
+    expect(created.attempts).toEqual([
+      expect.objectContaining({
+        name: "New Room",
+        status: 201,
+      }),
+    ]);
+    expect(created.room.name).toBe("New Room");
+    expect(created.room.id).not.toBe(fixture.room_id);
     const name = "Startup second Room";
     const addMembers = page.getByRole("dialog", {
       name: "Add Room members",
@@ -219,8 +222,11 @@ test("Room startup keeps chat usable while auxiliary services load", async ({
     await expect(
       page.getByRole("textbox", { name: "Message Room", exact: true }),
     ).toBeVisible();
-    await renameCreatedRoom(page, name);
+    await renameCreatedRoom(page, name, created.room);
     const secondUrl = new URL(page.url()).pathname;
+    expect(secondUrl).toBe(
+      `/t/${fixture.tenant_id}/rooms/${created.room.id}/chat`,
+    );
     await page.goto(roomUrl);
     await expect(
       page.getByRole("textbox", { name: "Message Room", exact: true }),
@@ -241,6 +247,90 @@ test("Room startup keeps chat usable while auxiliary services load", async ({
         page.getByRole("article").filter({ hasText: draft }),
       ).toBeVisible();
     }
+  });
+
+  await test.step("Create another Room after a New Room collision and open the newly created room details", async () => {
+    const existingResponse = await page.request.post(
+      `/v0/tenants/${fixture.tenant_id}/rooms`,
+      {
+        headers: { "Idempotency-Key": `startup-collision-seed-${Date.now()}` },
+        data: { name: "New Room" },
+      },
+    );
+    expect(existingResponse.status(), await existingResponse.text()).toBe(201);
+    const existingNewRoom = (await existingResponse.json()) as {
+      id: string;
+      name: string;
+      tenant_id: string;
+    };
+    expect(existingNewRoom).toMatchObject({
+      name: "New Room",
+      tenant_id: fixture.tenant_id,
+    });
+    await page.goto(roomUrl);
+    await expect(
+      page.getByRole("textbox", { name: "Message Room", exact: true }),
+    ).toBeVisible();
+    await expect(
+      page
+        .getByRole("navigation", { name: "Room navigation", exact: true })
+        .getByRole("link", { name: "New Room", exact: true }),
+    ).toBeVisible();
+
+    const collided = await createRoomFromNavigation(page, fixture.tenant_id);
+    expect(collided.attempts).toEqual([
+      expect.objectContaining({
+        errorCode: "ROOM_NAME_TAKEN",
+        name: "New Room",
+        status: 409,
+      }),
+      expect.objectContaining({
+        name: "New Room 2",
+        status: 201,
+      }),
+    ]);
+    expect(collided.room.name).toBe("New Room 2");
+    expect(collided.room.id).not.toBe(existingNewRoom.id);
+    expect(collided.room.id).not.toBe(fixture.room_id);
+
+    const addMembers = page.getByRole("dialog", {
+      name: "Add Room members",
+      exact: true,
+    });
+    await addMembers
+      .getByRole("button", { name: "Close", exact: true })
+      .click();
+    await addMembers
+      .getByRole("button", { name: "Skip for now", exact: true })
+      .click();
+    await expect(
+      page.getByRole("textbox", { name: "Message Room", exact: true }),
+    ).toBeVisible();
+
+    const collidedName = "Startup collided Room";
+    await renameCreatedRoom(page, collidedName, collided.room);
+    await expect(
+      page.getByRole("main", { name: `Room ${collidedName}`, exact: true }),
+    ).toBeVisible();
+
+    const existingAfter = await page.request.get(
+      `/v0/rooms/${existingNewRoom.id}`,
+    );
+    expect(existingAfter.status()).toBe(200);
+    expect(await existingAfter.json()).toMatchObject({
+      id: existingNewRoom.id,
+      name: "New Room",
+      tenant_id: fixture.tenant_id,
+    });
+    const collidedAfter = await page.request.get(
+      `/v0/rooms/${collided.room.id}`,
+    );
+    expect(collidedAfter.status()).toBe(200);
+    expect(await collidedAfter.json()).toMatchObject({
+      id: collided.room.id,
+      name: collidedName,
+      tenant_id: fixture.tenant_id,
+    });
   });
 
   await test.step("Reopen through login in a fresh browser context", async () => {

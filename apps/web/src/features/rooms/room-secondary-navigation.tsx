@@ -42,7 +42,9 @@ import {
 } from "@/components/ui/action-menu";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
-import { Spinner } from "@/components/ui/spinner";
+// LingerX: dynamic shell/python activity loading ring in sidebar rows.
+import { AgentActivityLoadingRing } from "./activity-ring-lingerx/agent-activity-loading-ring";
+import type { RoomRunningActivityKind } from "./activity-ring-lingerx/activity-ring-classifier";
 import { showToast } from "@/components/ui/toast-store";
 import { useCoreModuleEnabled } from "@/features/core-modules";
 import { jumpPath } from "@/features/jump/jump-path";
@@ -114,6 +116,7 @@ import {
   type RunYouStarted,
 } from "./working-now";
 import { RecordingEntry } from "./voice-control/recording-entry";
+import { roomDisplayName } from "./room-display-name";
 import { roomListMessages } from "./room-list.messages";
 import { roomChatPath } from "./room-routes";
 import { useRoomArchive } from "./use-room-archive";
@@ -308,6 +311,7 @@ export function RoomSecondaryNavigation({
   failedRoomIds = [],
   failedRoomsByRoomId,
   runningCount,
+  runningRoomActivities,
   runningRoomIds = [],
   runningTasks = EMPTY_RUNNING_TASKS,
   runningTasksByRoom,
@@ -343,6 +347,8 @@ export function RoomSecondaryNavigation({
   failedRoomsByRoomId?: ReadonlyMap<string, TenantFailedRoomRun>;
   /** Unified deduplicated Action Center Running count. */
   runningCount?: number;
+  /** LingerX: server-classified bounded tool activity per running Room (shell/python). */
+  runningRoomActivities?: Readonly<Record<string, RoomRunningActivityKind>>;
   runningRoomIds?: readonly string[];
   runningTasks?: readonly TenantRunningTask[];
   runningTasksByRoom?: ReadonlyMap<string, readonly TenantRunningTask[]>;
@@ -1462,9 +1468,16 @@ export function RoomSecondaryNavigation({
   }
 
   const canMutateSideChats = typeof client.api?.POST === "function";
+  const creatingSideChatRoomsRef = useRef(new Set<string>());
+  const archivingSideChatIdsRef = useRef(new Set<string>());
   const createSideChatMutation = useMutation({
-    mutationFn: (directRoomId: string) =>
-      createRoomSideChat(client, directRoomId, {}),
+    mutationFn: async (directRoomId: string) => {
+      try {
+        return await createRoomSideChat(client, directRoomId, {});
+      } finally {
+        creatingSideChatRoomsRef.current.delete(directRoomId);
+      }
+    },
     onMutate: () => ({
       originPathname: currentPathnameRef.current,
       originRoomId: activeRoomIdRef.current,
@@ -1491,12 +1504,25 @@ export function RoomSecondaryNavigation({
         tone: "danger",
       });
     },
+    onSettled: (_data, _error, directRoomId) => {
+      creatingSideChatRoomsRef.current.delete(directRoomId);
+    },
   });
   const archiveSideChatMutation = useMutation({
-    mutationFn: (sideChat: TeamHubSideChatSummary) =>
-      updateRoomSideChat(client, sideChat.side_chat_of_room_id, sideChat.id, {
-        archived: true,
-      }),
+    mutationFn: async (sideChat: TeamHubSideChatSummary) => {
+      try {
+        return await updateRoomSideChat(
+          client,
+          sideChat.side_chat_of_room_id,
+          sideChat.id,
+          {
+            archived: true,
+          },
+        );
+      } finally {
+        archivingSideChatIdsRef.current.delete(sideChat.id);
+      }
+    },
     onSuccess: (updated, sideChat) => {
       const parentRoomId = sideChat.side_chat_of_room_id;
       invalidateRoomSideChats(queryClient, tenant.id, parentRoomId, updated.id);
@@ -1526,7 +1552,30 @@ export function RoomSecondaryNavigation({
         tone: "danger",
       });
     },
+    onSettled: (_data, _error, sideChat) => {
+      archivingSideChatIdsRef.current.delete(sideChat.id);
+    },
   });
+  function handleCreateSideChat(directRoomId: string) {
+    if (creatingSideChatRoomsRef.current.has(directRoomId)) return;
+    creatingSideChatRoomsRef.current.add(directRoomId);
+    try {
+      createSideChatMutation.mutate(directRoomId);
+    } catch (cause) {
+      creatingSideChatRoomsRef.current.delete(directRoomId);
+      throw cause;
+    }
+  }
+  function handleArchiveSideChat(sideChat: TeamHubSideChatSummary) {
+    if (archivingSideChatIdsRef.current.has(sideChat.id)) return;
+    archivingSideChatIdsRef.current.add(sideChat.id);
+    try {
+      archiveSideChatMutation.mutate(sideChat);
+    } catch (cause) {
+      archivingSideChatIdsRef.current.delete(sideChat.id);
+      throw cause;
+    }
+  }
   const archivingSideChatId = archiveSideChatMutation.isPending
     ? (archiveSideChatMutation.variables?.id ?? null)
     : null;
@@ -1823,6 +1872,9 @@ export function RoomSecondaryNavigation({
                     accountId={accountId}
                     active={visibleAnotherMeRoom.id === activeRoomId}
                     activeRoomId={activeRoomId}
+                    activityKind={
+                      runningRoomActivities?.[visibleAnotherMeRoom.id]
+                    }
                     archivingSideChatId={archivingSideChatId}
                     canCreateSideChat={
                       layoutPolicy.showSecondarySidebarChannelTree &&
@@ -1848,15 +1900,12 @@ export function RoomSecondaryNavigation({
                     filterMode={filterMode}
                     locale={locale}
                     onArchiveSideChat={(sideChat) =>
-                      archiveSideChatMutation.mutate(sideChat)
+                      handleArchiveSideChat(sideChat)
                     }
                     onCloseMobile={onCloseMobile}
                     onCreateSideChat={
                       canCreateAnotherMeSideChat
-                        ? () =>
-                            createSideChatMutation.mutate(
-                              visibleAnotherMeRoom.id,
-                            )
+                        ? () => handleCreateSideChat(visibleAnotherMeRoom.id)
                         : undefined
                     }
                     onMarkRoomRead={(targetRoomId, throughRoomSeq) =>
@@ -2380,7 +2429,7 @@ export function RoomSecondaryNavigation({
                                   onClick={(event) => {
                                     event.preventDefault();
                                     event.stopPropagation();
-                                    createSideChatMutation.mutate(room.id);
+                                    handleCreateSideChat(room.id);
                                   }}
                                   title={t(roomListMessages.newSideChat)}
                                   type="button"
@@ -2408,8 +2457,7 @@ export function RoomSecondaryNavigation({
                                 }
                                 onCreateSideChat={
                                   canCreateForGroup
-                                    ? () =>
-                                        createSideChatMutation.mutate(room.id)
+                                    ? () => handleCreateSideChat(room.id)
                                     : undefined
                                 }
                                 onOpenChange={(nextOpen) =>
@@ -2492,6 +2540,9 @@ export function RoomSecondaryNavigation({
                                 ) : null}
                                 {!isGroupCollapsed ? (
                                   <RoomRowStatus
+                                    activityKind={
+                                      runningRoomActivities?.[room.id]
+                                    }
                                     duration={durationFor(room.id)}
                                     failed={
                                       failedRooms.has(room.id) &&
@@ -2521,7 +2572,7 @@ export function RoomSecondaryNavigation({
                             failedRoomIds={failedRooms}
                             listId={groupSideChatListId}
                             onArchive={(sideChat) =>
-                              archiveSideChatMutation.mutate(sideChat)
+                              handleArchiveSideChat(sideChat)
                             }
                             onNavigate={completeNavigation}
                             parentName={room.name}
@@ -2723,7 +2774,7 @@ export function RoomSecondaryNavigation({
                                 onClick={(event) => {
                                   event.preventDefault();
                                   event.stopPropagation();
-                                  createSideChatMutation.mutate(room.id);
+                                  handleCreateSideChat(room.id);
                                 }}
                                 title={t(roomListMessages.newSideChat)}
                                 type="button"
@@ -2777,7 +2828,7 @@ export function RoomSecondaryNavigation({
                               }
                               onCreateSideChat={
                                 canCreateForAgent
-                                  ? () => createSideChatMutation.mutate(room.id)
+                                  ? () => handleCreateSideChat(room.id)
                                   : undefined
                               }
                               onOpenChange={(nextOpen) =>
@@ -2822,6 +2873,7 @@ export function RoomSecondaryNavigation({
                       >
                         <DirectRoomLink
                           active={room.id === activeRoomId}
+                          activityKind={runningRoomActivities?.[room.id]}
                           activityLabel={parentActivityLabel}
                           activityTitle={parentActivityTitle}
                           computerIdentity={agentComputer}
@@ -2853,7 +2905,7 @@ export function RoomSecondaryNavigation({
                           failedRoomIds={failedRooms}
                           listId={sideChatListId}
                           onArchive={(sideChat) =>
-                            archiveSideChatMutation.mutate(sideChat)
+                            handleArchiveSideChat(sideChat)
                           }
                           onNavigate={completeNavigation}
                           parentName={displayName}
@@ -3336,13 +3388,10 @@ function SnoozedRoomsLine({
         <>
           <ul className="mt-0.5 space-y-0.5 pr-2 pb-1 pl-6">
             {rooms.map((room) => {
-              const name =
-                room.kind === "direct"
-                  ? actorDisplayName(room.direct_peer, t) || room.name
-                  : room.name;
+              const name = roomDisplayName(room, t);
               return (
                 <li
-                  className="flex items-center gap-2 text-xs leading-4 text-muted-foreground"
+                  className="flex items-center gap-1.5 text-xs leading-4 text-muted-foreground"
                   key={room.id}
                 >
                   <span className="min-w-0 flex-1 truncate">{name}</span>
@@ -3710,6 +3759,7 @@ function RoomRowTitle({
 
 function DirectRoomLink({
   active,
+  activityKind,
   activityLabel,
   activityTitle,
   computerIdentity,
@@ -3725,6 +3775,7 @@ function DirectRoomLink({
   tenantId,
 }: {
   active: boolean;
+  activityKind?: RoomRunningActivityKind;
   activityLabel?: string;
   activityTitle?: string;
   computerIdentity?: AgentComputerIdentity;
@@ -3812,6 +3863,7 @@ function DirectRoomLink({
           ) : null}
           {!hideStatus ? (
             <RoomRowStatus
+              activityKind={activityKind}
               duration={duration}
               failed={failed}
               room={room}
@@ -3873,6 +3925,7 @@ function AnotherMeCard({
   accountId,
   active,
   activeRoomId,
+  activityKind,
   archivingSideChatId,
   canCreateSideChat = false,
   channelRooms = [],
@@ -3907,6 +3960,7 @@ function AnotherMeCard({
   accountId?: string;
   active: boolean;
   activeRoomId?: string;
+  activityKind?: RoomRunningActivityKind;
   archivingSideChatId?: string | null;
   canCreateSideChat?: boolean;
   channelRooms?: readonly TeamHubRoomListItem[];
@@ -4325,8 +4379,11 @@ function AnotherMeCard({
           </span>
           {!isAnotherMeCollapsed ? (
             <RoomRowStatus
+              activityKind={activityKind}
               duration={duration}
               failed={failed && !failedRun}
+              onAccentSurface={active}
+              ringSize="md"
               room={room}
               working={working}
             />
@@ -4450,13 +4507,19 @@ function AnotherMeCard({
 }
 
 function RoomRowStatus({
+  activityKind,
   duration,
   failed = false,
+  onAccentSurface = false,
+  ringSize = "sidebar",
   room,
   working,
 }: {
+  activityKind?: RoomRunningActivityKind;
   duration?: WorkingDuration;
   failed?: boolean;
+  onAccentSurface?: boolean;
+  ringSize?: "sidebar" | "md";
   room: TeamHubRoomListItem;
   working: boolean;
 }) {
@@ -4482,19 +4545,16 @@ function RoomRowStatus({
               {duration.short}
             </span>
           ) : null}
-          <span className="flex size-4 shrink-0 items-center justify-center">
-            {working ? (
-              <span
-                aria-label={
-                  duration?.speech ?? t(roomListMessages.agentWorking)
-                }
-                className="flex text-app-muted"
-                role="img"
-                title={duration?.speech ?? t(roomListMessages.agentWorking)}
-              >
-                <Spinner size={14} />
-              </span>
-            ) : (
+          {working ? (
+            <AgentActivityLoadingRing
+              activity={activityKind ?? "thinking"}
+              data-testid={`room-activity-ring-${room.id}`}
+              onAccentSurface={onAccentSurface}
+              size={ringSize}
+              thinkingLabel={duration?.speech}
+            />
+          ) : (
+            <span className="flex size-4 shrink-0 items-center justify-center">
               <span
                 aria-label={t(roomListMessages.lastRunFailed)}
                 className="flex text-app-danger"
@@ -4503,8 +4563,8 @@ function RoomRowStatus({
               >
                 <Icon icon={AlertCircleIcon} size={14} />
               </span>
-            )}
-          </span>
+            </span>
+          )}
         </span>
       ) : null}
     </span>

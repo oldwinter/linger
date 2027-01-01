@@ -1211,7 +1211,7 @@ func TestPropertyHerdrCoreWSOriginAndProxyCanonicalization(t *testing.T) {
 		})
 	})
 
-	t.Run("forwardedProtoFirstHop_extracts_first_non_empty_hop", func(t *testing.T) {
+	t.Run("forwardedProtoTrustedHop_extracts_rightmost_non_empty_hop", func(t *testing.T) {
 		t.Parallel()
 		rapid.Check(t, func(t *rapid.T) {
 			headerCount := rapid.IntRange(0, 4).Draw(t, "headerCount")
@@ -1223,14 +1223,14 @@ func TestPropertyHerdrCoreWSOriginAndProxyCanonicalization(t *testing.T) {
 				for j := range partsCount {
 					token := rapid.SampledFrom([]string{"", "  ", "https", "http", "HTTPS", "ws"}).Draw(t, fmt.Sprintf("hop_%d_%d", i, j))
 					parts[j] = token
-					if want == "" && strings.TrimSpace(token) != "" {
+					if strings.TrimSpace(token) != "" {
 						want = strings.TrimSpace(token)
 					}
 				}
 				req.Header.Add("X-Forwarded-Proto", strings.Join(parts, ","))
 			}
-			if got := forwardedProtoFirstHop(req); got != want {
-				t.Fatalf("forwardedProtoFirstHop(%v) = %q, want %q", req.Header.Values("X-Forwarded-Proto"), got, want)
+			if got := forwardedProtoTrustedHop(req); got != want {
+				t.Fatalf("forwardedProtoTrustedHop(%v) = %q, want %q", req.Header.Values("X-Forwarded-Proto"), got, want)
 			}
 		})
 	})
@@ -1266,7 +1266,7 @@ func TestPropertyHerdrCoreWSOriginAndProxyCanonicalization(t *testing.T) {
 			}
 
 			expectedReqScheme := "http"
-			if withTLS || (fromTrustedProxy && strings.EqualFold(forwardedProtoFirstHop(req), "https")) {
+			if withTLS || (fromTrustedProxy && strings.EqualFold(forwardedProtoTrustedHop(req), "https")) {
 				expectedReqScheme = "https"
 			}
 

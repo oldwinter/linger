@@ -52,6 +52,7 @@ import { RichMessage, useT } from "@/i18n/use-translation";
 
 import { MagpieCockpit } from "./magpie-cockpit";
 import { networkMessages as network } from "./network-activity.messages";
+import { asNonEmptyString } from "./system-monitor-format";
 import { systemMonitorMessages as m } from "./system-monitor.messages";
 import { resourceManagerMessages } from "@/features/resource-manager/resource-manager.messages";
 import { storageManagerMessages } from "@/features/storage-manager-lingerx/storage-manager.messages";
@@ -409,7 +410,10 @@ function ComputerSystemMonitor({
   });
 
   const activeView = stream.view ?? initialView ?? null;
-  const computerLabel = activeView?.display_name || displayName || computerId;
+  const computerLabel =
+    asNonEmptyString(activeView?.display_name) ??
+    asNonEmptyString(displayName) ??
+    computerId;
 
   const isNotOwner = activeView?.viewer_is_owner === false;
   const isUnsupported = activeView?.supported === false || querySaysUnsupported;
@@ -447,7 +451,7 @@ function ComputerSystemMonitor({
 
   const pickerOptions: ComputerPickerOption[] = ownedComputers.map((item) => ({
     computerId: item.computer_id,
-    displayName: item.display_name,
+    displayName: asNonEmptyString(item.display_name) ?? item.computer_id,
     online: item.status === "online",
   }));
 

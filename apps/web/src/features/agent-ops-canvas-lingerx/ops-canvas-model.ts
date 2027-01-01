@@ -408,24 +408,174 @@ export function mergeNodeGeometries(
   return merged;
 }
 
+/** Structural equality check to prevent status-only SSE ticks from replacing geometry references. */
+export function areNodeGeometriesEqual(
+  a: ReadonlyMap<string, OpsCanvasNodeGeometry>,
+  b: ReadonlyMap<string, OpsCanvasNodeGeometry>,
+): boolean {
+  if (a === b) return true;
+  if (a.size !== b.size) return false;
+  for (const [id, geomA] of a.entries()) {
+    const geomB = b.get(id);
+    if (
+      !geomB ||
+      geomA.x !== geomB.x ||
+      geomA.y !== geomB.y ||
+      geomA.width !== geomB.width ||
+      geomA.height !== geomB.height
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/** Structural equality check for group/zone frame arrays during SSE reconciliation. */
+export function areGroupGeometriesEqual(
+  a: readonly OpsCanvasGroupGeometry[],
+  b: readonly OpsCanvasGroupGeometry[],
+): boolean {
+  if (a === b) return true;
+  const safeA = Array.isArray(a)
+    ? a.filter((g): g is OpsCanvasGroupGeometry =>
+        Boolean(g && typeof g === "object" && typeof g.id === "string"),
+      )
+    : [];
+  const safeB = Array.isArray(b)
+    ? b.filter((g): g is OpsCanvasGroupGeometry =>
+        Boolean(g && typeof g === "object" && typeof g.id === "string"),
+      )
+    : [];
+  if (safeA.length !== safeB.length) return false;
+  for (let i = 0; i < safeA.length; i += 1) {
+    const ga = safeA[i]!;
+    const gb = safeB[i]!;
+    if (
+      ga.id !== gb.id ||
+      ga.label !== gb.label ||
+      ga.color !== gb.color ||
+      ga.x !== gb.x ||
+      ga.y !== gb.y ||
+      ga.width !== gb.width ||
+      ga.height !== gb.height
+    ) {
+      return false;
+    }
+    const membersA = safeStringArray(ga.nodeIds);
+    const membersB = safeStringArray(gb.nodeIds);
+    if (membersA.length !== membersB.length) return false;
+    for (let j = 0; j < membersA.length; j += 1) {
+      if (membersA[j] !== membersB[j]) return false;
+    }
+  }
+  return true;
+}
+
+/** Structural equality check for persisted canvas layout payloads (nodes, groups, viewport, viewMode). */
+export function areCanvasLayoutsEqual(
+  a: OpsCanvasSnapshotResponse["layout"] | undefined,
+  b: OpsCanvasSnapshotResponse["layout"] | undefined,
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  if (normalizeLens(a.viewMode) !== normalizeLens(b.viewMode)) return false;
+  const vpA = a.viewport;
+  const vpB = b.viewport;
+  if (Boolean(vpA) !== Boolean(vpB)) return false;
+  if (
+    vpA &&
+    vpB &&
+    (vpA.x !== vpB.x || vpA.y !== vpB.y || vpA.zoom !== vpB.zoom)
+  ) {
+    return false;
+  }
+  const nodesA = a.nodes ?? {};
+  const nodesB = b.nodes ?? {};
+  const keysA = Object.keys(nodesA);
+  const keysB = Object.keys(nodesB);
+  if (keysA.length !== keysB.length) return false;
+  for (const key of keysA) {
+    if (!Object.hasOwn(nodesB, key)) return false;
+    const ga = nodesA[key];
+    const gb = nodesB[key];
+    if (!ga || !gb) {
+      if (ga !== gb) return false;
+      continue;
+    }
+    if (
+      ga.x !== gb.x ||
+      ga.y !== gb.y ||
+      ga.width !== gb.width ||
+      ga.height !== gb.height
+    ) {
+      return false;
+    }
+  }
+  const groupsA = Array.isArray(a.groups) ? a.groups : [];
+  const groupsB = Array.isArray(b.groups) ? b.groups : [];
+  return areGroupGeometriesEqual(groupsA, groupsB);
+}
+
 /** AABB viewport culling keeping visible nodes plus pinned interactive nodes. */
+/** Coerces string or finite numeric IDs safely at snapshot/layout boundaries. */
+export function safeIdString(value: unknown): string {
+  if (typeof value === "string") return value.trim();
+  if (typeof value === "number" && Number.isFinite(value)) {
+    return String(value);
+  }
+  return "";
+}
+
+/** Normalizes an untrusted ID list (rejecting non-arrays like strings, numbers, or objects). */
+export function safeStringArray(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    const id = safeIdString(item);
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    out.push(id);
+  }
+  return out;
+}
+
 export function cullVisibleNodes<T extends { readonly node: OpsCanvasNode }>(
   items: readonly T[],
   geometries: ReadonlyMap<string, OpsCanvasNodeGeometry>,
   viewport: OpsCanvasViewport,
   stageSize: OpsCanvasStageSize,
   pinnedIds?: ReadonlySet<string>,
+  cardSizeResolver?: (nodeId: string) => {
+    readonly width: number;
+    readonly height: number;
+  },
+  overscanScreenPx = 160,
 ): T[] {
-  const worldRect = computeVisibleWorldBounds(viewport, stageSize, 120);
+  const worldRect = computeVisibleWorldBounds(
+    viewport,
+    stageSize,
+    overscanScreenPx,
+  );
   const visible: T[] = [];
   for (const item of items) {
-    if (pinnedIds?.has(item.node.id)) {
+    const nodeId = item.node.id;
+    if (pinnedIds?.has(nodeId)) {
       visible.push(item);
       continue;
     }
-    const geom = geometries.get(item.node.id);
+    const geom = geometries.get(nodeId);
     if (!geom) continue;
-    if (geometryIntersectsWorldRect(geom, worldRect)) {
+    const resolvedSize = cardSizeResolver?.(nodeId);
+    const bounds = resolvedSize
+      ? {
+          height: resolvedSize.height,
+          width: resolvedSize.width,
+          x: geom.x,
+          y: geom.y,
+        }
+      : geom;
+    if (geometryIntersectsWorldRect(bounds, worldRect)) {
       visible.push(item);
     }
   }
@@ -560,21 +710,17 @@ export function prepareLayoutUpdatePayload(
 
   const normalizedGroups: OpsCanvasGroupGeometry[] = [];
   for (const group of groups) {
-    const trimmedMembers: string[] = [];
-    const seenMembers = new Set<string>();
-    for (const member of group.nodeIds ?? []) {
-      const m = member.trim();
-      if (!m || seenMembers.has(m)) continue;
-      seenMembers.add(m);
-      trimmedMembers.push(m);
-    }
+    if (!group || typeof group !== "object") continue;
+    const trimmedMembers = safeStringArray(group.nodeIds);
     if (trimmedMembers.length > OPS_CANVAS_MAX_GROUP_MEMBERS) {
       return { ok: false, reason: "limit_exceeded" };
     }
+    const safeGroupId = safeIdString(group.id);
+    const safeLabel = typeof group.label === "string" ? group.label : "";
     const clamped = clampGroupGeometry({
       ...group,
-      id: truncateCodePoints(group.id, 128) || "grp",
-      label: truncateCodePoints(group.label, 200) || "Group",
+      id: truncateCodePoints(safeGroupId, 128) || "grp",
+      label: truncateCodePoints(safeLabel, 200) || "Group",
       nodeIds: trimmedMembers,
     });
     normalizedGroups.push(clamped);

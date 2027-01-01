@@ -64,7 +64,7 @@ func (s *Service) GetHelperOverview(
 	if err != nil {
 		return HelperOverviewResult{}, err
 	}
-	agentModel := withAgentAvatarImage(tenantAgentModelWithBindings(actor, creator, agentRegistrationFromRow(reg), bindings[actorID]), images)
+	agentModel := withAgentAvatarImage(tenantAgentModelWithBindings(actor, creator, agentRegistrationFromFullRow(reg), bindings[actorID]), images)
 
 	directRoomID, err := findDirectRoom(ctx, queries, tenantID, caller.ID, actorID)
 	if err != nil {
@@ -344,7 +344,7 @@ func (s *Service) CompleteHelperGoal(
 	if err != nil {
 		return idempotency.Result{}, err
 	}
-	agentModel := withAgentAvatarImage(tenantAgentModelWithBindings(actor, creator, agentRegistrationFromRow(reg), bindings[actorID]), images)
+	agentModel := withAgentAvatarImage(tenantAgentModelWithBindings(actor, creator, agentRegistrationFromFullRow(reg), bindings[actorID]), images)
 	rid, lookupErr := findDirectRoom(ctx, s.queries, tenantID, caller.ID, actorID)
 	if lookupErr != nil {
 		return idempotency.Result{}, lookupErr

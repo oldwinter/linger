@@ -89,6 +89,7 @@ import {
   markTransientOverlayWindow,
 } from "./dock-visibility-lingerx.js";
 import { HapticsLingerxModule } from "./haptics-lingerx.js";
+import { detectSystemProxyConfig } from "./system-proxy.js";
 import { DriverUpdater } from "./driver-updater.js";
 import {
   detectWindowsNvidiaGpuName,
@@ -113,6 +114,7 @@ import { LanguageModule } from "./language.js";
 import { offlineMessages } from "../shell/offline.messages.js";
 import {
   buildV2HealthProbes,
+  createApplyLocalmodelsHook,
   resolveActiveDaemonExecutable,
   resolveEffectiveAppVersion,
   resolveEffectiveBundleRelease,
@@ -121,6 +123,8 @@ import { createV2DatabaseBackupHooks } from "./v2-db-backup.js";
 import { createFailedServiceLogReader } from "./v2-service-logs.js";
 import { storageHosts } from "./vault-mirror-storage.js";
 import * as localVaultsWiring from "./local-vaults-wiring.js";
+import { LocalPluginImporter } from "./local-plugins.js";
+import { PluginMarketplace } from "./plugin-marketplace.js";
 import {
   LocalServerModule,
   signInWithLocalIdentity,
@@ -197,6 +201,7 @@ import {
   inspectMacAppSigning,
   UpdaterModule,
   updateInstallFor,
+  verifyWindowsAppBundleSignature,
 } from "./updater.js";
 import { applyDesktopAboutPanelOptions } from "./upstream-attribution.js";
 import { WindowManagerModule, registerAppScheme } from "./window-manager.js";
@@ -631,6 +636,17 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
     fetch: observeDesktop(updateFetch),
     prepareUpdate: (stagedPath, signal) =>
       localServer.prepareUpdateTool(stagedPath, signal),
+    ...(process.platform === "win32" && app.isPackaged
+      ? {
+          verifyWindowsAppSignature: (stagedTarget) =>
+            verifyWindowsAppBundleSignature(
+              stagedTarget,
+              process.execPath,
+              undefined,
+              { log },
+            ),
+        }
+      : {}),
     canSurviveShellRestart: createCanSurviveShellRestart({
       platform: process.platform,
       shellVersion,
@@ -825,6 +841,13 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
       localServer.initialRuntimeReady,
     ]).then(([env]) => env),
     resolveProxy: (url) => session.defaultSession.resolveProxy(url),
+    detectOsProxyConfig: () => detectSystemProxyConfig(),
+    observePowerResume: (listener) => {
+      powerMonitor.on("resume", listener);
+      return () => {
+        powerMonitor.off("resume", listener);
+      };
+    },
     localmodelsKit: localServer,
     reconcileLocalmodelsRuntime: async (ctx, env) => {
       await localServer.reconcileLocalmodelsRuntimeEnvironment({ ctx, env });
@@ -883,6 +906,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
       daemon,
       getDeferredUpgrade: () => deferredUpgradeRef.current,
     }),
+    getApplyingVersion: () => releaseOrchestratorRef.current?.applyingVersion(),
   });
   bundleStoreRef.current = bundleStore;
   const deferredUpgrade = createDesktopDeferredUpgradeCoordinator({
@@ -901,7 +925,16 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
     isLocalMode: isLocalServerMode,
     maintainsLocalModels: () => localServer.maintainsLocalModels(),
     fetch: observeDesktop(bundleUpdateFetch),
-    onShellUpgradeRequired: async ({ manifest, background }) => {
+    getSourceGeneration: () => updater.sourceGeneration(),
+    onShellUpgradeRequired: async ({
+      manifest,
+      background,
+      signal,
+      sourceGeneration,
+      rawManifestBytes,
+      signature,
+    }) => {
+      if (signal?.aborted) return { failed: false };
       if (
         manifest.shell &&
         compareVersions(manifest.shell.version, shellVersion) > 0
@@ -912,18 +945,29 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
               ? manifest.releaseNotesUrl
               : undefined,
           background,
+          ...(signal ? { signal } : {}),
+          ...(sourceGeneration !== undefined ? { sourceGeneration } : {}),
+          ...(rawManifestBytes && signature
+            ? {
+                signedManifest: {
+                  manifestBase64: rawManifestBytes.toString("base64"),
+                  signature,
+                },
+              }
+            : {}),
         });
-        return { failed: updater.lastCheckFailed() };
+        return { failed: signal?.aborted ? false : updater.lastCheckFailed() };
       }
       await updater.check({ background });
-      return { failed: updater.lastCheckFailed() };
+      return { failed: signal?.aborted ? false : updater.lastCheckFailed() };
     },
-    onManifestMissing: async ({ background }) => {
+    onManifestMissing: async ({ background, signal }) => {
+      if (signal?.aborted) return { failed: false };
       // Schema 2 release channels remain the fallback when a Schema 3 app-
       // manifest is missing, including `latest`'s Shell manifest at
       // `latest/download/manifest.json`.
       await updater.check({ background });
-      return { failed: updater.lastCheckFailed() };
+      return { failed: signal?.aborted ? false : updater.lastCheckFailed() };
     },
     onCompatibleManifest: () => {
       updater.clearFailure();
@@ -931,6 +975,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
     onPromoteManualCheck: () => {
       updater.promoteActiveCheck();
     },
+    getApplyingVersion: () => releaseOrchestratorRef.current?.applyingVersion(),
     ...(bundlePublicKey ? { publicKey: bundlePublicKey } : {}),
     ...(bundleCheckDelayMs !== undefined
       ? { checkDelayMs: bundleCheckDelayMs }
@@ -1074,6 +1119,9 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
     onAbort: () => {
       windows.loadServer("retry");
     },
+    onStagedCandidateDiscarded: (appVersion) => {
+      bundleUpdater.clearStagedState(appVersion);
+    },
     restartServices: switchReleaseServices,
     restoreBaselineServices: async (changed) => {
       const servicesToRestore: ("teamhub" | "node-services" | "web")[] = [];
@@ -1125,49 +1173,11 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
         verifyLocalIdentity: () => localServer.verifyLocalIdentity(),
       });
     },
-    applyLocalmodels: async (release) => {
-      const lmEntry = release.modules.localmodels;
-      if (!lmEntry || lmEntry.source === "shell") {
-        return { ok: true, noOp: true };
-      }
-      const signed = await bundleStore.readSignedManifestSnapshot(
-        release.appVersion,
-      );
-      if (!signed) {
-        return {
-          ok: false,
-          errorCode: "missing_manifest_snapshot",
-          error: `Signed app-manifest.json snapshot missing for ${release.appVersion}`,
-        };
-      }
-      const kitArchivePath = bundleStore.localmodelsArchivePath(
-        "localmodels",
-        lmEntry.artifactId,
-      );
-      const pyEntry = release.modules["localmodels-python"];
-      const pythonArchivePath =
-        pyEntry && pyEntry.source !== "shell"
-          ? bundleStore.localmodelsArchivePath(
-              "localmodels-python",
-              pyEntry.artifactId,
-            )
-          : undefined;
-      const ready = await daemon.waitUntilReady(15_000);
-      if (!ready) {
-        return {
-          ok: false,
-          errorCode: "daemon_unavailable",
-          error: "Local computer daemon did not become ready in time",
-        };
-      }
-      return await daemon.applyUnifiedLocalmodels({
-        appManifestRaw: signed.rawBytes.toString("utf8"),
-        appManifestSignature: signed.signature,
-        target: bundleTarget,
-        kitArchivePath,
-        ...(pythonArchivePath ? { pythonArchivePath } : {}),
-      });
-    },
+    applyLocalmodels: createApplyLocalmodelsHook({
+      bundleStore,
+      daemon,
+      target: bundleTarget,
+    }),
     suspendAutoRecovery: (reason) => localServer.suspendRecovery(reason),
   });
   releaseOrchestratorRef.current = releaseOrchestrator;
@@ -1500,6 +1510,33 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
     globalDictation.zeroizeAndDispose();
     void meetingCallDetector.dispose();
   });
+
+  const pluginsDir = path.join(app.getPath("home"), ".lingerx", "plugins");
+  const localPluginImporter = new LocalPluginImporter({
+    daemonExecutable: activeDaemonExecutable,
+    pickZipFile: async () => {
+      const result = await dialog.showOpenDialog({
+        properties: ["openFile"],
+        filters: [{ name: "LingerX Plugin", extensions: ["zip"] }],
+      });
+      return result.canceled ? undefined : result.filePaths[0];
+    },
+    pluginsDir,
+    ...(process.platform === "win32"
+      ? { protect: protectWithDaemon(shellDaemonPath) }
+      : {}),
+    log,
+  });
+  const marketplace = new PluginMarketplace({
+    pluginsDir,
+    importer: localPluginImporter,
+    cacheFile: path.join(userData, "plugin-marketplaces.json"),
+    fetch: outboundFetch,
+  });
+  await localPluginImporter
+    .recover()
+    .catch(() => log.warn("local_plugin.recovery_failed", {}));
+
   const modules: Module[] = [
     {
       name: "Config",
@@ -1645,6 +1682,8 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
         openWithXdg,
         showItemInFolder: (targetPath) => shell.showItemInFolder(targetPath),
       }),
+      localPluginImporter,
+      marketplace,
       changelog: new ChangelogClient({
         cacheFile: path.join(userData, "changelog-cache.json"),
         bundled:

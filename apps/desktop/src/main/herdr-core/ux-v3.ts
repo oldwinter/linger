@@ -5,13 +5,11 @@ import {
   randomBytes,
   timingSafeEqual,
 } from "node:crypto";
-import { constants as fsConstants } from "node:fs";
 import {
   chmod,
   type FileHandle,
   lstat,
   mkdir,
-  open,
   readdir,
   readFile,
   realpath,
@@ -25,10 +23,37 @@ import path from "node:path";
 import { promisify } from "node:util";
 
 import {
+  createGitHardeningSession,
+  hardenedGitEnv,
+  hardenedGitPrefixArgs,
+  resolveHardenedGitPrefixArgs,
+  type GitHardeningSession,
+} from "../companion/git-hardening.js";
+import {
+  isHardlinkedRegularFile,
+  isValidPreOpenRegularFileIdentity,
+} from "../companion/workspace-path-guard.js";
+import {
+  assertSafeUxV3GitControlFiles,
+  isValidGitRefName,
+  resolveSafeUxV3GitDirs,
+  UX_V3_GIT_EXEC_BASE,
+} from "./ux-v3-git-guard.js";
+import {
   terminalStatusWord,
   type HerdrCorePtyUsage,
   type HerdrCoreTerminal,
 } from "./types.js";
+import {
+  type ContainedSubdirAnchor,
+  hasContainedRegularFile,
+  inspectContainedRegularFileStat,
+  readBoundedRegularFileUtf8,
+  readContainedFilePrefix,
+  resolveContainedSubdir,
+  sameContainedSubdirAnchor,
+  withContainedRegularFile,
+} from "./ux-v3-file-io.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -106,6 +131,7 @@ export interface HerdrCoreArchiveEntry {
 
 interface InternalArchiveRecord extends HerdrCoreArchiveEntry {
   readonly source_path?: string;
+  readonly source_root?: ContainedSubdirAnchor;
 }
 
 export interface HerdrCoreMutesPinsSnapshot {
@@ -220,6 +246,7 @@ export interface HerdrCoreUxV3Options {
   readonly agyHomeDir?: string;
   readonly now?: () => number;
   readonly hmacKey?: Buffer;
+  readonly onBackgroundWorkChanged?: () => void;
 }
 
 const SECRET_PATTERNS: readonly RegExp[] = [
@@ -520,9 +547,10 @@ export function hasActiveTerminalChild(t: HerdrCoreTerminal): boolean {
 export class HerdrCoreUxV3Service {
   readonly #stateDir: string;
   readonly #homeDir: string;
-  readonly #agyHomeDir: string;
+  readonly #agyHomeDir: string | undefined;
   readonly #now: () => number;
   readonly #hmacKey: Buffer;
+  readonly #onBackgroundWorkChanged?: () => void;
   #loading?: Promise<void>;
   #archiveWrite = Promise.resolve();
   #scheduleWrite = Promise.resolve();
@@ -564,19 +592,88 @@ export class HerdrCoreUxV3Service {
   constructor(options: HerdrCoreUxV3Options = {}) {
     this.#stateDir = resolveHerdrCoreStateDir(options.stateDir);
     this.#homeDir = options.homeDir?.trim() || homedir();
-    this.#agyHomeDir =
-      options.agyHomeDir?.trim() ||
-      path.join(this.#homeDir, ".gemini", "antigravity");
+    this.#agyHomeDir = options.agyHomeDir?.trim() || undefined;
     this.#now = options.now ?? Date.now;
     this.#hmacKey =
       options.hmacKey && options.hmacKey.byteLength >= 32
         ? Buffer.from(options.hmacKey)
         : randomBytes(32);
+    this.#onBackgroundWorkChanged = options.onBackgroundWorkChanged;
   }
 
   dispose(): void {
     this.#disposed = true;
     this.#inFlightReplies.clear();
+    try {
+      this.#onBackgroundWorkChanged?.();
+    } catch {
+      // Ignore scheduler listener errors during disposal.
+    }
+  }
+
+  async ensureLoaded(): Promise<void> {
+    if (this.#disposed) return;
+    await this.#ensureLoaded();
+  }
+
+  hasActiveBackgroundWorkSync(): boolean {
+    if (this.#disposed) return false;
+    if (
+      this.#sleepSettings.auto_sleep_enabled ||
+      this.#sleepSettings.pty_emergency_archive_enabled
+    ) {
+      return true;
+    }
+    for (const item of this.#scheduledSends.values()) {
+      if (item.status !== "sent") return true;
+    }
+    for (const item of this.#scheduledResumes.values()) {
+      if (
+        item.status !== "resumed" &&
+        Number.isFinite(Date.parse(item.resume_at))
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  hasDueBackgroundWorkSync(): boolean {
+    if (this.#disposed) return false;
+    if (
+      this.#sleepSettings.auto_sleep_enabled ||
+      this.#sleepSettings.pty_emergency_archive_enabled
+    ) {
+      return true;
+    }
+    const nowMs = this.#now();
+    for (const item of this.#scheduledSends.values()) {
+      if (item.status === "sent") continue;
+      const nextMs = Date.parse(item.next_check_at);
+      if (!Number.isFinite(nextMs) || nowMs >= nextMs) {
+        return true;
+      }
+    }
+    for (const item of this.#scheduledResumes.values()) {
+      if (item.status === "resumed") continue;
+      const targetMs = Date.parse(item.resume_at);
+      if (!Number.isFinite(targetMs) || nowMs < targetMs) continue;
+      const lastFired = this.#lastResumeFiredAt.get(item.address) ?? 0;
+      if (lastFired > 0 && nowMs - lastFired < RESUME_ANTI_BOUNCE_MS) {
+        continue;
+      }
+      return true;
+    }
+    return false;
+  }
+
+  #notifyBackgroundWorkChanged(): void {
+    if (this.#disposed) return;
+    try {
+      this.#onBackgroundWorkChanged?.();
+    } catch {
+      // Never let a scheduler listener break UX v3 state transitions.
+    }
   }
 
   pastSessionCacheSize(): number {
@@ -983,6 +1080,7 @@ export class HerdrCoreUxV3Service {
         }
       }
     }
+    this.#notifyBackgroundWorkChanged();
   }
 
   enrichTerminal(terminal: HerdrCoreTerminal): HerdrCoreTerminal {
@@ -1042,6 +1140,7 @@ export class HerdrCoreUxV3Service {
       `${JSON.stringify(next, null, 2)}\n`,
     );
     this.#sleepSettings = next;
+    this.#notifyBackgroundWorkChanged();
     return { ...next };
   }
 
@@ -1212,39 +1311,49 @@ export class HerdrCoreUxV3Service {
     const safeLimit = Math.min(200, Math.max(1, limit || 60));
     const page =
       entry.source_path && before !== 0
-        ? await withRegularFile(entry.source_path, async (fh, size) => {
-            const end = Math.min(before ?? size, size);
-            const items: Record<string, unknown>[] = [];
-            let start = 0;
-            let earliest = 0;
-            for await (const { offset, line } of reverseArchiveLines(fh, end)) {
-              if (!line.startsWith("{")) continue;
-              try {
-                const parsed = JSON.parse(line) as Record<string, unknown>;
-                const rawText = extractPastLineText(parsed);
-                if (!rawText) continue;
-                // Only advertise earlier history after seeing an actual extra item.
-                if (items.length === safeLimit) {
-                  start = earliest;
-                  break;
+        ? entry.source_root
+          ? await withContainedRegularFile(
+              entry.source_root,
+              entry.source_path,
+              async (fh, size) => {
+                const end = Math.min(before ?? size, size);
+                const items: Record<string, unknown>[] = [];
+                let start = 0;
+                let earliest = 0;
+                for await (const { offset, line } of reverseArchiveLines(
+                  fh,
+                  end,
+                )) {
+                  if (!line.startsWith("{")) continue;
+                  try {
+                    const parsed = JSON.parse(line) as Record<string, unknown>;
+                    const rawText = extractPastLineText(parsed);
+                    if (!rawText) continue;
+                    // Only advertise earlier history after seeing an actual extra item.
+                    if (items.length === safeLimit) {
+                      start = earliest;
+                      break;
+                    }
+                    earliest = offset;
+                    items.push({
+                      id: `arc.${offset}`,
+                      kind: parsed.type === "user" ? "user" : "assistant",
+                      time:
+                        typeof parsed.timestamp === "string"
+                          ? parsed.timestamp
+                          : entry.archived_at,
+                      text: redactSensitiveText(rawText),
+                    });
+                  } catch {
+                    // Skip malformed JSONL lines without losing the byte boundary.
+                  }
                 }
-                earliest = offset;
-                items.push({
-                  id: `arc.${offset}`,
-                  kind: parsed.type === "user" ? "user" : "assistant",
-                  time:
-                    typeof parsed.timestamp === "string"
-                      ? parsed.timestamp
-                      : entry.archived_at,
-                  text: redactSensitiveText(rawText),
-                });
-              } catch {
-                // Skip malformed JSONL lines without losing the byte boundary.
-              }
-            }
-            return { start, end, items: items.reverse() };
-          })
+                return { start, end, items: items.reverse() };
+              },
+            )
+          : null
         : null;
+    if (entry.source_path && before !== 0 && !page) return null;
     const start = page?.start ?? 0;
     const items = page?.items ?? [];
     let end = page?.end ?? 0;
@@ -1343,15 +1452,9 @@ export class HerdrCoreUxV3Service {
 
   async #scanReadOnlyPastSessions(): Promise<InternalArchiveRecord[]> {
     const [claude, codex, pi, agy] = await Promise.all([
-      this.#scanTwoLevelJsonl(
-        path.join(this.#homeDir, ".claude", "projects"),
-        "claude",
-      ),
+      this.#scanTwoLevelJsonl([".claude", "projects"], "claude"),
       this.#scanCodexSessions(),
-      this.#scanTwoLevelJsonl(
-        path.join(this.#homeDir, ".pi", "agent", "sessions"),
-        "pi",
-      ),
+      this.#scanTwoLevelJsonl([".pi", "agent", "sessions"], "pi"),
       this.#scanAgySessions(),
     ]);
     const all = [...claude, ...codex, ...pi, ...agy];
@@ -1362,12 +1465,14 @@ export class HerdrCoreUxV3Service {
   }
 
   async #scanTwoLevelJsonl(
-    rootDir: string,
+    relSegments: readonly string[],
     agent: "claude" | "pi",
   ): Promise<InternalArchiveRecord[]> {
-    const projects = await readdir(rootDir, { withFileTypes: true }).catch(
-      () => [],
-    );
+    const rootAnchor = await resolveContainedSubdir(this.#homeDir, relSegments);
+    if (!rootAnchor) return [];
+    const projects = await readdir(rootAnchor.rootReal, {
+      withFileTypes: true,
+    }).catch(() => []);
     const candidates: {
       readonly fullPath: string;
       readonly relPath: string;
@@ -1376,23 +1481,17 @@ export class HerdrCoreUxV3Service {
     }[] = [];
     for (const proj of projects) {
       if (!proj.isDirectory() || proj.isSymbolicLink()) continue;
-      const subDir = path.join(rootDir, proj.name);
-      const files = await readdir(subDir, { withFileTypes: true }).catch(
-        () => [],
-      );
+      const files = await readdir(path.join(rootAnchor.rootReal, proj.name), {
+        withFileTypes: true,
+      }).catch(() => []);
       for (const f of files) {
         if (!f.isFile() || f.isSymbolicLink() || !f.name.endsWith(".jsonl")) {
           continue;
         }
-        const fullPath = path.join(subDir, f.name);
-        const linfo = await lstat(fullPath).catch(() => null);
-        if (!linfo || !linfo.isFile() || linfo.isSymbolicLink()) continue;
-        candidates.push({
-          fullPath,
-          relPath: path.join(proj.name, f.name),
-          mtimeMs: linfo.mtimeMs,
-          size: linfo.size,
-        });
+        const relPath = path.join(proj.name, f.name);
+        const info = await inspectContainedRegularFileStat(rootAnchor, relPath);
+        if (!info) continue;
+        candidates.push({ ...info, relPath });
         if (candidates.length >= MAX_PAST_SESSIONS_PER_ENGINE * 2) break;
       }
       if (candidates.length >= MAX_PAST_SESSIONS_PER_ENGINE * 2) break;
@@ -1401,6 +1500,7 @@ export class HerdrCoreUxV3Service {
     const results: InternalArchiveRecord[] = [];
     for (const c of candidates.slice(0, MAX_PAST_SESSIONS_PER_ENGINE)) {
       const rec = await this.#inspectPastCandidate(
+        rootAnchor,
         c.fullPath,
         c.relPath,
         agent,
@@ -1413,8 +1513,13 @@ export class HerdrCoreUxV3Service {
   }
 
   async #scanCodexSessions(): Promise<InternalArchiveRecord[]> {
-    const rootDir = path.join(this.#homeDir, ".codex", "sessions");
-    const years = await readdir(rootDir, { withFileTypes: true }).catch(
+    const rootAnchor = await resolveContainedSubdir(this.#homeDir, [
+      ".codex",
+      "sessions",
+    ]);
+    if (!rootAnchor) return [];
+    const rootReal = rootAnchor.rootReal;
+    const years = await readdir(rootReal, { withFileTypes: true }).catch(
       () => [],
     );
     const candidates: {
@@ -1425,20 +1530,20 @@ export class HerdrCoreUxV3Service {
     }[] = [];
     for (const y of years) {
       if (!y.isDirectory() || y.isSymbolicLink()) continue;
-      const months = await readdir(path.join(rootDir, y.name), {
+      const months = await readdir(path.join(rootReal, y.name), {
         withFileTypes: true,
       }).catch(() => []);
       for (const m of months) {
         if (!m.isDirectory() || m.isSymbolicLink()) continue;
-        const days = await readdir(path.join(rootDir, y.name, m.name), {
+        const days = await readdir(path.join(rootReal, y.name, m.name), {
           withFileTypes: true,
         }).catch(() => []);
         for (const d of days) {
           if (!d.isDirectory() || d.isSymbolicLink()) continue;
-          const dayDir = path.join(rootDir, y.name, m.name, d.name);
-          const files = await readdir(dayDir, { withFileTypes: true }).catch(
-            () => [],
-          );
+          const files = await readdir(
+            path.join(rootReal, y.name, m.name, d.name),
+            { withFileTypes: true },
+          ).catch(() => []);
           for (const f of files) {
             if (
               !f.isFile() ||
@@ -1447,15 +1552,13 @@ export class HerdrCoreUxV3Service {
             ) {
               continue;
             }
-            const fullPath = path.join(dayDir, f.name);
-            const linfo = await lstat(fullPath).catch(() => null);
-            if (!linfo || !linfo.isFile() || linfo.isSymbolicLink()) continue;
-            candidates.push({
-              fullPath,
-              relPath: path.join(y.name, m.name, d.name, f.name),
-              mtimeMs: linfo.mtimeMs,
-              size: linfo.size,
-            });
+            const relPath = path.join(y.name, m.name, d.name, f.name);
+            const info = await inspectContainedRegularFileStat(
+              rootAnchor,
+              relPath,
+            );
+            if (!info) continue;
+            candidates.push({ ...info, relPath });
             if (candidates.length >= MAX_PAST_SESSIONS_PER_ENGINE * 2) break;
           }
           if (candidates.length >= MAX_PAST_SESSIONS_PER_ENGINE * 2) break;
@@ -1468,6 +1571,7 @@ export class HerdrCoreUxV3Service {
     const results: InternalArchiveRecord[] = [];
     for (const c of candidates.slice(0, MAX_PAST_SESSIONS_PER_ENGINE)) {
       const rec = await this.#inspectPastCandidate(
+        rootAnchor,
         c.fullPath,
         c.relPath,
         "codex",
@@ -1480,11 +1584,17 @@ export class HerdrCoreUxV3Service {
   }
 
   async #scanAgySessions(): Promise<InternalArchiveRecord[]> {
-    if (!this.#agyHomeDir) return [];
-    const rootDir = path.join(this.#agyHomeDir, "brain");
-    const convDirs = await readdir(rootDir, { withFileTypes: true }).catch(
-      () => [],
-    );
+    const rootAnchor = this.#agyHomeDir
+      ? await resolveContainedSubdir(this.#agyHomeDir, ["brain"])
+      : await resolveContainedSubdir(this.#homeDir, [
+          ".gemini",
+          "antigravity",
+          "brain",
+        ]);
+    if (!rootAnchor) return [];
+    const convDirs = await readdir(rootAnchor.rootReal, {
+      withFileTypes: true,
+    }).catch(() => []);
     const candidates: {
       readonly fullPath: string;
       readonly relPath: string;
@@ -1499,21 +1609,16 @@ export class HerdrCoreUxV3Service {
         "logs",
         "transcript.jsonl",
       );
-      const fullPath = path.join(rootDir, relPath);
-      const linfo = await lstat(fullPath).catch(() => null);
-      if (!linfo || !linfo.isFile() || linfo.isSymbolicLink()) continue;
-      candidates.push({
-        fullPath,
-        relPath,
-        mtimeMs: linfo.mtimeMs,
-        size: linfo.size,
-      });
+      const info = await inspectContainedRegularFileStat(rootAnchor, relPath);
+      if (!info) continue;
+      candidates.push({ ...info, relPath });
       if (candidates.length >= MAX_PAST_SESSIONS_PER_ENGINE * 2) break;
     }
     candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
     const results: InternalArchiveRecord[] = [];
     for (const c of candidates.slice(0, MAX_PAST_SESSIONS_PER_ENGINE)) {
       const rec = await this.#inspectPastCandidate(
+        rootAnchor,
         c.fullPath,
         c.relPath,
         "agy",
@@ -1526,6 +1631,7 @@ export class HerdrCoreUxV3Service {
   }
 
   async #inspectPastCandidate(
+    rootAnchor: ContainedSubdirAnchor,
     fullPath: string,
     relPath: string,
     agent: "claude" | "codex" | "pi" | "agy",
@@ -1533,15 +1639,20 @@ export class HerdrCoreUxV3Service {
     size: number,
   ): Promise<InternalArchiveRecord | null> {
     const cached = this.#pastSessionMetaCache.get(fullPath);
-    if (cached && cached.mtimeMs === mtimeMs && cached.size === size) {
+    if (
+      cached &&
+      cached.mtimeMs === mtimeMs &&
+      cached.size === size &&
+      sameContainedSubdirAnchor(cached.record.source_root, rootAnchor)
+    ) {
       this.#putPastMetaLru(fullPath, cached);
       return cached.record;
     }
-    const headBuf = await withRegularFile(fullPath, async (fh, size) => {
-      const buf = Buffer.alloc(Math.min(MAX_PAST_SESSION_PROBE_BYTES, size));
-      const { bytesRead } = await fh.read(buf, 0, buf.length, 0);
-      return buf.subarray(0, bytesRead);
-    });
+    const headBuf = await readContainedFilePrefix(
+      rootAnchor,
+      fullPath,
+      MAX_PAST_SESSION_PROBE_BYTES,
+    );
     if (!headBuf) return null;
 
     const meta = extractPastSessionMetadata(agent, relPath, headBuf);
@@ -1575,6 +1686,7 @@ export class HerdrCoreUxV3Service {
       updated_at: mtimeIso,
       read_only: true,
       source_path: fullPath,
+      source_root: rootAnchor,
     };
     this.#putPastMetaLru(fullPath, { mtimeMs, size, record });
     return record;
@@ -1772,6 +1884,7 @@ export class HerdrCoreUxV3Service {
       created_at: nowIso,
     };
     this.#scheduledSends.set(id, item);
+    this.#notifyBackgroundWorkChanged();
     await this.#saveSchedule(
       "scheduled-sends.json",
       this.#scheduledSends.values(),
@@ -1797,6 +1910,7 @@ export class HerdrCoreUxV3Service {
       }
     }
     if (removed > 0) {
+      this.#notifyBackgroundWorkChanged();
       await this.#saveSchedule(
         "scheduled-sends.json",
         this.#scheduledSends.values(),
@@ -1870,6 +1984,7 @@ export class HerdrCoreUxV3Service {
       }
     }
     if (dirty && !this.#disposed) {
+      this.#notifyBackgroundWorkChanged();
       await this.#saveSchedule(
         "scheduled-sends.json",
         this.#scheduledSends.values(),
@@ -1915,6 +2030,7 @@ export class HerdrCoreUxV3Service {
       created_at: nowIso,
     };
     this.#scheduledResumes.set(resume.address, resume);
+    this.#notifyBackgroundWorkChanged();
     await this.#saveSchedule(
       "scheduled-resumes.json",
       this.#scheduledResumes.values(),
@@ -1928,6 +2044,7 @@ export class HerdrCoreUxV3Service {
     await this.#ensureLoaded();
     const deleted = this.#scheduledResumes.delete(address.trim());
     if (deleted) {
+      this.#notifyBackgroundWorkChanged();
       await this.#saveSchedule(
         "scheduled-resumes.json",
         this.#scheduledResumes.values(),
@@ -1974,6 +2091,7 @@ export class HerdrCoreUxV3Service {
       dirty = true;
     }
     if (dirty && !this.#disposed) {
+      this.#notifyBackgroundWorkChanged();
       await this.#saveSchedule(
         "scheduled-resumes.json",
         this.#scheduledResumes.values(),
@@ -2210,18 +2328,19 @@ export class HerdrCoreUxV3Service {
     messageId: string,
     label = "",
     isUndoBefore = false,
+    probeSession: GitHardeningSession = createGitHardeningSession(),
   ): Promise<HerdrCoreCheckpointPoint> {
-    const { shadowDir } = await this.#ensureShadowRepo(absRepo);
+    const { shadowDir } = await this.#ensureShadowRepo(absRepo, probeSession);
     const { treeOid, capturedCount, skippedLarge, skippedUntracked } =
-      await this.#snapshotTreeIntoShadow(shadowDir, absRepo);
+      await this.#snapshotTreeIntoShadow(shadowDir, absRepo, probeSession);
     const msg = label.trim() || `checkpoint ${messageId}`;
     const commitOid = (
-      await runShadowGitAsync(shadowDir, absRepo, [
-        "commit-tree",
-        treeOid,
-        "-m",
-        msg,
-      ])
+      await runShadowGitAsync(
+        shadowDir,
+        absRepo,
+        ["commit-tree", treeOid, "-m", msg],
+        probeSession,
+      )
     ).trim();
 
     const nowMs = this.#now();
@@ -2300,19 +2419,19 @@ export class HerdrCoreUxV3Service {
         .reverse()
         .find((p) => p.message_id === messageId || p.id === messageId);
       if (!target) return null;
-      const { shadowDir } = await this.#ensureShadowRepo(absRepo);
+      const probeSession = createGitHardeningSession();
+      const { shadowDir } = await this.#ensureShadowRepo(absRepo, probeSession);
       const { treeOid: currentTree } = await this.#snapshotTreeIntoShadow(
         shadowDir,
         absRepo,
+        probeSession,
       );
-      const diffOut = await runShadowGitAsync(shadowDir, absRepo, [
-        "diff-tree",
-        "-r",
-        "--numstat",
-        "-z",
-        currentTree,
-        target.tree_oid,
-      ]);
+      const diffOut = await runShadowGitAsync(
+        shadowDir,
+        absRepo,
+        ["diff-tree", "-r", "--numstat", "-z", currentTree, target.tree_oid],
+        probeSession,
+      );
       return parseNumstatDiff(diffOut, target.id, target.message_id);
     });
   }
@@ -2351,6 +2470,7 @@ export class HerdrCoreUxV3Service {
         );
       if (!target) return null;
 
+      const probeSession = createGitHardeningSession();
       // Mandatory undo safety: create a REAL "before" checkpoint prior to ANY working tree edit.
       // If this fails, throw immediately so the working tree stays 100% untouched.
       const undoPoint = await this.#createCheckpointLocked(
@@ -2359,10 +2479,13 @@ export class HerdrCoreUxV3Service {
         `before-${input.message_id}`,
         "before-rewind",
         true,
+        probeSession,
       );
 
-      const { shadowDir } = await this.#ensureShadowRepo(absRepo);
-      const diffOut = await runShadowGitAsync(shadowDir, absRepo, [
+      const { shadowDir } = await this.#ensureShadowRepo(absRepo, probeSession);
+      const runShadow = (args: readonly string[]): Promise<string> =>
+        runShadowGitAsync(shadowDir, absRepo, args, probeSession);
+      const diffOut = await runShadow([
         "diff-tree",
         "-r",
         "--numstat",
@@ -2374,7 +2497,7 @@ export class HerdrCoreUxV3Service {
 
       // Safely remove files present in undoPoint that did not exist in target.tree_oid,
       // strictly validating containment inside absRepo (no .., no .git, no symlink escape).
-      const delOut = await runShadowGitAsync(shadowDir, absRepo, [
+      const delOut = await runShadow([
         "diff-tree",
         "-r",
         "--name-only",
@@ -2392,7 +2515,7 @@ export class HerdrCoreUxV3Service {
       }
 
       // Validate all target tree paths before restoring via shadow index ONLY (zero writes to main .git/index!).
-      const targetList = await runShadowGitAsync(shadowDir, absRepo, [
+      const targetList = await runShadow([
         "ls-tree",
         "-r",
         "--name-only",
@@ -2409,15 +2532,8 @@ export class HerdrCoreUxV3Service {
         }
       }
 
-      await runShadowGitAsync(shadowDir, absRepo, [
-        "read-tree",
-        target.tree_oid,
-      ]);
-      await runShadowGitAsync(shadowDir, absRepo, [
-        "checkout-index",
-        "-a",
-        "-f",
-      ]);
+      await runShadow(["read-tree", target.tree_oid]);
+      await runShadow(["checkout-index", "-a", "-f"]);
 
       return {
         address: input.address,
@@ -2436,8 +2552,12 @@ export class HerdrCoreUxV3Service {
 
   async #ensureShadowRepo(
     absRepo: string,
+    probeSession?: GitHardeningSession,
   ): Promise<{ readonly shadowDir: string; readonly mainObjectsDir: string }> {
-    const { commonDir } = await resolveGitDirsAsync(absRepo);
+    const { commonDir } = await resolveSafeUxV3GitDirs(
+      absRepo,
+      hasContainedRegularFile,
+    );
     const mainObjectsDir = await realpath(path.join(commonDir, "objects"));
     const objStat = await stat(mainObjectsDir);
     if (!objStat.isDirectory()) {
@@ -2450,14 +2570,18 @@ export class HerdrCoreUxV3Service {
       .catch(() => false);
     if (!hasHead) {
       await mkdir(shadowDir, { recursive: true, mode: 0o700 });
-      await execFileAsync(
-        "git",
-        [...safeGitConfigArgs(), "init", "--bare", shadowDir],
-        {
-          env: buildReadOnlyGitEnv(),
-          windowsHide: true,
-        },
+      const env = buildReadOnlyGitEnv();
+      const prefix = await resolveSafeGitArgsForRepo(
+        shadowDir,
+        env,
+        probeSession,
       );
+      await execFileAsync("git", [...prefix, "init", "--bare", shadowDir], {
+        ...UX_V3_GIT_EXEC_BASE,
+        cwd: shadowDir,
+        env,
+        windowsHide: true,
+      });
     }
     const altPath = path.join(shadowDir, "objects", "info", "alternates");
     const wantAlt = `${mainObjectsDir}\n`;
@@ -2471,6 +2595,7 @@ export class HerdrCoreUxV3Service {
   async #snapshotTreeIntoShadow(
     shadowDir: string,
     absRepo: string,
+    probeSession?: GitHardeningSession,
   ): Promise<{
     readonly treeOid: string;
     readonly capturedCount: number;
@@ -2480,7 +2605,7 @@ export class HerdrCoreUxV3Service {
     const shadowIndex = path.join(shadowDir, "shadow.index");
     await rm(shadowIndex, { force: true }).catch(() => undefined);
 
-    const trackedSet = await readTrackedFilesAsync(absRepo);
+    const trackedSet = await readTrackedFilesAsync(absRepo, probeSession);
     const collected: {
       readonly relSlash: string;
       readonly tracked: boolean;
@@ -2495,11 +2620,27 @@ export class HerdrCoreUxV3Service {
       );
       for (const entry of entries) {
         if (entry.name === ".git") continue;
+        if (
+          entry.name === ".gitattributes" &&
+          (entry.isSymbolicLink() || !entry.isFile())
+        ) {
+          throw new Error(
+            "Refusing to run Git: .gitattributes must be a regular non-symlink file",
+          );
+        }
         if (entry.isSymbolicLink()) continue;
         const relSlash = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
         const full = path.join(dirPath, entry.name);
         if (entry.isDirectory()) {
           await walk(full, relSlash);
+          continue;
+        }
+        const linfo = await lstat(full, { bigint: true }).catch(() => null);
+        if (
+          !linfo ||
+          isHardlinkedRegularFile(linfo) ||
+          !isValidPreOpenRegularFileIdentity(linfo)
+        ) {
           continue;
         }
         const tracked = trackedSet.has(relSlash);
@@ -2510,9 +2651,7 @@ export class HerdrCoreUxV3Service {
             continue;
           }
         }
-        const linfo = await lstat(full).catch(() => null);
-        if (!linfo || !linfo.isFile() || linfo.isSymbolicLink()) continue;
-        if (linfo.size > MAX_CHECKPOINT_FILE_BYTES) {
+        if (linfo.size > BigInt(MAX_CHECKPOINT_FILE_BYTES)) {
           skippedLarge += 1;
           continue;
         }
@@ -2529,15 +2668,15 @@ export class HerdrCoreUxV3Service {
     const batchSize = 200;
     for (let i = 0; i < paths.length; i += batchSize) {
       const batch = paths.slice(i, i + batchSize);
-      await runShadowGitAsync(shadowDir, absRepo, [
-        "add",
-        "-f",
-        "--",
-        ...batch,
-      ]);
+      await runShadowGitAsync(
+        shadowDir,
+        absRepo,
+        ["add", "-f", "--", ...batch],
+        probeSession,
+      );
     }
     const treeOid = (
-      await runShadowGitAsync(shadowDir, absRepo, ["write-tree"])
+      await runShadowGitAsync(shadowDir, absRepo, ["write-tree"], probeSession)
     ).trim();
     return {
       treeOid,
@@ -2554,7 +2693,10 @@ export class HerdrCoreUxV3Service {
   ): Promise<HerdrCoreLandedResult> {
     await this.#ensureLoaded();
     const absRepo = path.resolve(repoRoot);
-    const { gitDir, commonDir } = await resolveGitDirsAsync(absRepo);
+    const { gitDir, commonDir } = await resolveSafeUxV3GitDirs(
+      absRepo,
+      hasContainedRegularFile,
+    );
     const branchName = branch?.trim() || (await readHeadBranchAsync(gitDir));
     const baseName =
       base?.trim() || (await detectBaseRefAsync(gitDir, commonDir));
@@ -2570,24 +2712,26 @@ export class HerdrCoreUxV3Service {
     let landed = false;
     let conflictFiles: string[] | undefined;
 
+    const probeSession = createGitHardeningSession();
     if (
       branchOid === baseOid ||
-      (await isGitAncestorAsync(absRepo, branchOid, baseOid))
+      (await isGitAncestorAsync(absRepo, branchOid, baseOid, probeSession))
     ) {
       status = "merged";
       landed = true;
     } else {
-      const mergeBase = await gitReadOnlyOutput(absRepo, [
-        "merge-base",
-        baseOid,
-        branchOid,
-      ]);
+      const mergeBase = await gitReadOnlyOutput(
+        absRepo,
+        ["merge-base", baseOid, branchOid],
+        probeSession,
+      );
       if (mergeBase) {
         const evaluated = await evaluateSquashZeroWriteAsync(
           absRepo,
           mergeBase,
           baseOid,
           branchOid,
+          probeSession,
         );
         status = evaluated.status;
         landed = status === "squashed" || status === "merged";
@@ -2640,7 +2784,7 @@ export class HerdrCoreUxV3Service {
 function stripInternalArchive(
   rec: InternalArchiveRecord,
 ): HerdrCoreArchiveEntry {
-  const { source_path: _ignored, ...publicFields } = rec;
+  const { source_path: _p, source_root: _r, ...publicFields } = rec;
   return publicFields;
 }
 
@@ -2677,35 +2821,6 @@ async function* reverseArchiveLines(fh: FileHandle, end: number) {
       length = 0;
       right = newline;
     }
-  }
-}
-
-async function withRegularFile<T>(
-  fullPath: string,
-  read: (fh: FileHandle, size: number) => Promise<T>,
-): Promise<T | null> {
-  try {
-    const linfo = await lstat(fullPath);
-    if (!linfo.isFile() || linfo.isSymbolicLink()) return null;
-    const flags =
-      fsConstants.O_RDONLY |
-      (typeof fsConstants.O_NOFOLLOW === "number" ? fsConstants.O_NOFOLLOW : 0);
-    const fh = await open(fullPath, flags);
-    try {
-      const finfo = await fh.stat();
-      if (
-        !finfo.isFile() ||
-        finfo.ino !== linfo.ino ||
-        finfo.dev !== linfo.dev
-      ) {
-        return null;
-      }
-      return await read(fh, finfo.size);
-    } finally {
-      await fh.close();
-    }
-  } catch {
-    return null;
   }
 }
 
@@ -2856,63 +2971,31 @@ function parseNumstatDiff(
   };
 }
 
-function gitDevNullPath(): string {
-  return process.platform === "win32" ? "NUL" : "/dev/null";
-}
-
 export function safeGitConfigArgs(): readonly string[] {
-  return [
-    "--no-pager",
-    "--literal-pathspecs",
-    "-c",
-    "core.fsmonitor=false",
-    "-c",
-    "diff.external=",
-    "-c",
-    "core.quotepath=false",
-    "-c",
-    `core.hooksPath=${gitDevNullPath()}`,
-    "-c",
-    "protocol.allow=never",
-    "-c",
-    "protocol.file.allow=never",
-    "-c",
-    "protocol.git.allow=never",
-    "-c",
-    "protocol.ssh.allow=never",
-    "-c",
-    "protocol.http.allow=never",
-    "-c",
-    "protocol.https.allow=never",
-    "-c",
-    "protocol.ext.allow=never",
-    "-c",
-    "submodule.recurse=false",
-    "-c",
-    "credential.helper=",
-  ];
+  return hardenedGitPrefixArgs(process.platform);
 }
 
-function scrubAmbientGitEnv(): Record<string, string | undefined> {
-  const childEnv: Record<string, string | undefined> = {};
-  for (const [key, value] of Object.entries(process.env)) {
-    if (key.toUpperCase().startsWith("GIT_")) {
-      continue;
-    }
-    childEnv[key] = value;
-  }
-  return childEnv;
+async function resolveSafeGitArgsForRepo(
+  cwd: string,
+  env: NodeJS.ProcessEnv,
+  probeSession?: GitHardeningSession,
+): Promise<readonly string[]> {
+  await assertSafeUxV3GitControlFiles(cwd, env);
+  const resolved = await resolveHardenedGitPrefixArgs(cwd, {
+    exactEnv: env,
+    probeSession,
+  });
+  if (!resolved.ok) throw new Error(resolved.reason);
+  if (resolved.gitUnavailable) throw new Error("spawn git ENOENT");
+  return resolved.args;
 }
 
 export function buildReadOnlyGitEnv(): NodeJS.ProcessEnv {
   return {
-    ...scrubAmbientGitEnv(),
+    ...hardenedGitEnv(),
     GIT_ALLOW_PROTOCOL: "",
-    GIT_LITERAL_PATHSPECS: "1",
     GIT_NO_LAZY_FETCH: "1",
     GIT_OPTIONAL_LOCKS: "0",
-    GIT_TERMINAL_PROMPT: "0",
-    GCM_INTERACTIVE: "never",
   };
 }
 
@@ -2921,19 +3004,16 @@ export function buildShadowGitEnv(
   absRepo: string,
 ): NodeJS.ProcessEnv {
   return {
-    ...scrubAmbientGitEnv(),
+    ...hardenedGitEnv(),
     GIT_DIR: shadowDir,
     GIT_WORK_TREE: absRepo,
     GIT_INDEX_FILE: path.join(shadowDir, "shadow.index"),
     GIT_ALLOW_PROTOCOL: "",
-    GIT_LITERAL_PATHSPECS: "1",
     GIT_NO_LAZY_FETCH: "1",
     GIT_AUTHOR_NAME: "Linger Shadow Checkpoint",
     GIT_AUTHOR_EMAIL: "shadow@linger.local",
     GIT_COMMITTER_NAME: "Linger Shadow Checkpoint",
     GIT_COMMITTER_EMAIL: "shadow@linger.local",
-    GIT_TERMINAL_PROMPT: "0",
-    GCM_INTERACTIVE: "never",
   };
 }
 
@@ -2941,28 +3021,34 @@ async function runShadowGitAsync(
   shadowDir: string,
   absRepo: string,
   args: readonly string[],
+  probeSession?: GitHardeningSession,
 ): Promise<string> {
-  const { stdout } = await execFileAsync(
-    "git",
-    [...safeGitConfigArgs(), ...args],
-    {
-      cwd: absRepo,
-      env: buildShadowGitEnv(shadowDir, absRepo),
-      maxBuffer: MAX_CHECKPOINT_FILE_BYTES,
-      windowsHide: true,
-    },
-  );
+  const env = buildShadowGitEnv(shadowDir, absRepo);
+  const prefix = await resolveSafeGitArgsForRepo(absRepo, env, probeSession);
+  const { stdout } = await execFileAsync("git", [...prefix, ...args], {
+    ...UX_V3_GIT_EXEC_BASE,
+    cwd: absRepo,
+    env,
+    maxBuffer: MAX_CHECKPOINT_FILE_BYTES,
+    windowsHide: true,
+  });
   return stdout;
 }
 
-async function readTrackedFilesAsync(absRepo: string): Promise<Set<string>> {
+async function readTrackedFilesAsync(
+  absRepo: string,
+  probeSession?: GitHardeningSession,
+): Promise<Set<string>> {
   try {
+    const env = buildReadOnlyGitEnv();
+    const prefix = await resolveSafeGitArgsForRepo(absRepo, env, probeSession);
     const { stdout } = await execFileAsync(
       "git",
-      [...safeGitConfigArgs(), "ls-files", "-z"],
+      [...prefix, "ls-files", "-z"],
       {
+        ...UX_V3_GIT_EXEC_BASE,
         cwd: absRepo,
-        env: buildReadOnlyGitEnv(),
+        env,
         maxBuffer: MAX_CHECKPOINT_FILE_BYTES,
         windowsHide: true,
       },
@@ -2976,90 +3062,6 @@ async function readTrackedFilesAsync(absRepo: string): Promise<Set<string>> {
 function isPathWithinDir(realBaseDir: string, candidatePath: string): boolean {
   const rel = path.relative(realBaseDir, candidatePath);
   return Boolean(rel) && !rel.startsWith("..") && !path.isAbsolute(rel);
-}
-
-function isValidGitRefName(ref: string): boolean {
-  if (!ref || ref.length > 1024) return false;
-  if (
-    ref === "@" ||
-    ref.startsWith("-") ||
-    ref.startsWith("/") ||
-    ref.endsWith("/") ||
-    ref.endsWith(".") ||
-    ref.includes("//") ||
-    ref.includes("..") ||
-    ref.includes("@{")
-  ) {
-    return false;
-  }
-  for (let i = 0; i < ref.length; i += 1) {
-    const code = ref.charCodeAt(i);
-    if (code <= 0x20 || code === 0x7f) return false;
-    const ch = ref[i]!;
-    if (
-      ch === "~" ||
-      ch === "^" ||
-      ch === ":" ||
-      ch === "?" ||
-      ch === "*" ||
-      ch === "[" ||
-      ch === "\\"
-    ) {
-      return false;
-    }
-  }
-  for (const seg of ref.split("/")) {
-    if (!seg || seg.startsWith(".") || seg.endsWith(".lock")) {
-      return false;
-    }
-  }
-  return true;
-}
-
-async function readBoundedRegularFileUtf8(
-  fullPath: string,
-  maxBytes: number,
-): Promise<string | null> {
-  const linfo = await lstat(fullPath).catch(() => null);
-  if (!linfo) return null;
-  if (linfo.isSymbolicLink()) {
-    throw new Error("Unexpected symlink while reading git ref file");
-  }
-  if (!linfo.isFile()) return null;
-  if (linfo.size > maxBytes) {
-    throw new Error("Git ref file exceeds maximum allowed size");
-  }
-  const flags =
-    fsConstants.O_RDONLY |
-    (typeof fsConstants.O_NOFOLLOW === "number" ? fsConstants.O_NOFOLLOW : 0) |
-    (typeof fsConstants.O_NONBLOCK === "number" ? fsConstants.O_NONBLOCK : 0);
-  const fh = await open(fullPath, flags);
-  try {
-    const finfo = await fh.stat();
-    if (!finfo.isFile() || finfo.ino !== linfo.ino || finfo.dev !== linfo.dev) {
-      throw new Error("Git ref file changed during read");
-    }
-    if (finfo.size > maxBytes) {
-      throw new Error("Git ref file exceeds maximum allowed size");
-    }
-    const chunks: Buffer[] = [];
-    let total = 0;
-    const chunkSize = Math.min(maxBytes + 1, 64 * 1024);
-    for (;;) {
-      const remaining = maxBytes + 1 - total;
-      const buf = Buffer.alloc(Math.min(chunkSize, remaining));
-      const { bytesRead } = await fh.read(buf, 0, buf.length, total);
-      if (bytesRead <= 0) break;
-      total += bytesRead;
-      if (total > maxBytes) {
-        throw new Error("Git ref file exceeds maximum allowed size");
-      }
-      chunks.push(buf.subarray(0, bytesRead));
-    }
-    return Buffer.concat(chunks, total).toString("utf8");
-  } finally {
-    await fh.close();
-  }
 }
 
 async function readContainedRefFile(
@@ -3081,90 +3083,6 @@ async function readContainedRefFile(
     throw new Error("Git ref symlink escapes repository git directory");
   }
   return readBoundedRegularFileUtf8(realTarget, maxBytes);
-}
-
-async function isResolvedDirectory(
-  realBaseDir: string,
-  relName: string,
-): Promise<boolean> {
-  const fullPath = path.resolve(realBaseDir, relName);
-  if (!isPathWithinDir(realBaseDir, fullPath)) return false;
-  const realTarget = await realpath(fullPath).catch(() => null);
-  if (!realTarget) return false;
-  const targetInfo = await stat(realTarget).catch(() => null);
-  return Boolean(targetInfo?.isDirectory());
-}
-
-async function hasContainedRegularFile(
-  realBaseDir: string,
-  relName: string,
-  maxBytes: number,
-): Promise<boolean> {
-  const fullPath = path.resolve(realBaseDir, relName);
-  if (!isPathWithinDir(realBaseDir, fullPath)) return false;
-  const realTarget = await realpath(fullPath).catch(() => null);
-  if (!realTarget || !isPathWithinDir(realBaseDir, realTarget)) return false;
-  const linfo = await lstat(realTarget).catch(() => null);
-  return Boolean(
-    linfo &&
-    !linfo.isSymbolicLink() &&
-    linfo.isFile() &&
-    linfo.size <= maxBytes,
-  );
-}
-
-async function isPlausibleCommonGitDir(realDir: string): Promise<boolean> {
-  const dirInfo = await stat(realDir).catch(() => null);
-  if (!dirInfo?.isDirectory()) return false;
-  if (!(await isResolvedDirectory(realDir, "objects"))) return false;
-  if (await hasContainedRegularFile(realDir, "HEAD", MAX_GIT_REF_FILE_BYTES)) {
-    return true;
-  }
-  return hasContainedRegularFile(
-    realDir,
-    "packed-refs",
-    MAX_GIT_PACKED_REFS_BYTES,
-  );
-}
-
-async function resolveGitDirsAsync(
-  repoRoot: string,
-): Promise<{ readonly gitDir: string; readonly commonDir: string }> {
-  const dotGit = path.join(repoRoot, ".git");
-  const info = await lstat(dotGit);
-  let gitDir = dotGit;
-  if (info.isFile()) {
-    const rawFile = await readBoundedRegularFileUtf8(
-      dotGit,
-      MAX_GIT_REF_FILE_BYTES,
-    );
-    const raw = rawFile?.trim() ?? "";
-    if (!raw.startsWith("gitdir:")) throw new Error("Not a git repository");
-    const target = raw.slice("gitdir:".length).trim();
-    if (!target) throw new Error("Not a git repository");
-    gitDir = path.isAbsolute(target) ? target : path.resolve(repoRoot, target);
-  }
-  const realGitDir = await realpath(gitDir);
-  const gitDirInfo = await stat(realGitDir).catch(() => null);
-  if (
-    !gitDirInfo?.isDirectory() ||
-    !(await hasContainedRegularFile(realGitDir, "HEAD", MAX_GIT_REF_FILE_BYTES))
-  ) {
-    throw new Error("Not a valid git directory");
-  }
-  let realCommonDir = realGitDir;
-  const rawCommon = await readContainedRefFile(realGitDir, "commondir");
-  if (rawCommon?.trim()) {
-    const commonTarget = rawCommon.trim();
-    const resolvedCommon = path.isAbsolute(commonTarget)
-      ? commonTarget
-      : path.resolve(realGitDir, commonTarget);
-    realCommonDir = await realpath(resolvedCommon);
-  }
-  if (!(await isPlausibleCommonGitDir(realCommonDir))) {
-    throw new Error("Not a valid git common directory");
-  }
-  return { gitDir: realGitDir, commonDir: realCommonDir };
 }
 
 async function readHeadBranchAsync(gitDir: string): Promise<string> {
@@ -3336,18 +3254,18 @@ function parseDiffTreeNameStatusZ(
 async function gitReadOnlyOutput(
   cwd: string,
   args: readonly string[],
+  probeSession?: GitHardeningSession,
 ): Promise<string> {
   try {
-    const { stdout } = await execFileAsync(
-      "git",
-      [...safeGitConfigArgs(), ...args],
-      {
-        cwd,
-        env: buildReadOnlyGitEnv(),
-        maxBuffer: MAX_CHECKPOINT_FILE_BYTES,
-        windowsHide: true,
-      },
-    );
+    const env = buildReadOnlyGitEnv();
+    const prefix = await resolveSafeGitArgsForRepo(cwd, env, probeSession);
+    const { stdout } = await execFileAsync("git", [...prefix, ...args], {
+      ...UX_V3_GIT_EXEC_BASE,
+      cwd,
+      env,
+      maxBuffer: MAX_CHECKPOINT_FILE_BYTES,
+      windowsHide: true,
+    });
     return stdout.trim();
   } catch {
     return "";
@@ -3358,18 +3276,15 @@ async function isGitAncestorAsync(
   cwd: string,
   ancestor: string,
   descendant: string,
+  probeSession?: GitHardeningSession,
 ): Promise<boolean> {
   try {
+    const env = buildReadOnlyGitEnv();
+    const prefix = await resolveSafeGitArgsForRepo(cwd, env, probeSession);
     await execFileAsync(
       "git",
-      [
-        ...safeGitConfigArgs(),
-        "merge-base",
-        "--is-ancestor",
-        ancestor,
-        descendant,
-      ],
-      { cwd, env: buildReadOnlyGitEnv(), windowsHide: true },
+      [...prefix, "merge-base", "--is-ancestor", ancestor, descendant],
+      { ...UX_V3_GIT_EXEC_BASE, cwd, env, windowsHide: true },
     );
     return true;
   } catch {
@@ -3382,16 +3297,24 @@ async function evaluateSquashZeroWriteAsync(
   mergeBase: string,
   baseOid: string,
   branchOid: string,
+  probeSession?: GitHardeningSession,
 ): Promise<{
   readonly status: HerdrCoreLandedResult["status"];
   readonly conflictFiles?: string[];
 }> {
   let diffOut: Buffer;
+  let safePrefix: readonly string[];
+  const readOnlyEnv = buildReadOnlyGitEnv();
   try {
+    safePrefix = await resolveSafeGitArgsForRepo(
+      repoRoot,
+      readOnlyEnv,
+      probeSession,
+    );
     const { stdout } = await execFileAsync(
       "git",
       [
-        ...safeGitConfigArgs(),
+        ...safePrefix,
         "diff-tree",
         "--no-ext-diff",
         "--no-textconv",
@@ -3403,8 +3326,9 @@ async function evaluateSquashZeroWriteAsync(
         branchOid,
       ],
       {
+        ...UX_V3_GIT_EXEC_BASE,
         cwd: repoRoot,
-        env: buildReadOnlyGitEnv(),
+        env: readOnlyEnv,
         encoding: "buffer",
         maxBuffer: MAX_CHECKPOINT_FILE_BYTES,
         windowsHide: true,
@@ -3427,26 +3351,17 @@ async function evaluateSquashZeroWriteAsync(
   let allLanded = true;
   let hasUnresolved = false;
   const conflicts: string[] = [];
+  const readBlobOid = (spec: string): Promise<string> =>
+    gitReadOnlyOutput(
+      repoRoot,
+      ["rev-parse", "--verify", "--quiet", spec],
+      probeSession,
+    );
   for (const filePath of filePaths) {
     if (!filePath) continue;
-    const ancBlob = await gitReadOnlyOutput(repoRoot, [
-      "rev-parse",
-      "--verify",
-      "--quiet",
-      `${mergeBase}:${filePath}`,
-    ]);
-    const branchBlob = await gitReadOnlyOutput(repoRoot, [
-      "rev-parse",
-      "--verify",
-      "--quiet",
-      `${branchOid}:${filePath}`,
-    ]);
-    const baseBlob = await gitReadOnlyOutput(repoRoot, [
-      "rev-parse",
-      "--verify",
-      "--quiet",
-      `${baseOid}:${filePath}`,
-    ]);
+    const ancBlob = await readBlobOid(`${mergeBase}:${filePath}`);
+    const branchBlob = await readBlobOid(`${branchOid}:${filePath}`);
+    const baseBlob = await readBlobOid(`${baseOid}:${filePath}`);
     if (!ancBlob && !branchBlob && !baseBlob) {
       allLanded = false;
       hasUnresolved = true;
@@ -3473,7 +3388,7 @@ async function evaluateSquashZeroWriteAsync(
       const { stdout: merged } = await execFileAsync(
         "git",
         [
-          ...safeGitConfigArgs(),
+          ...safePrefix,
           "merge-file",
           "-p",
           "--object-id",
@@ -3482,8 +3397,9 @@ async function evaluateSquashZeroWriteAsync(
           branchBlob,
         ],
         {
+          ...UX_V3_GIT_EXEC_BASE,
           cwd: repoRoot,
-          env: buildReadOnlyGitEnv(),
+          env: readOnlyEnv,
           encoding: "buffer",
           maxBuffer: MAX_CHECKPOINT_FILE_BYTES,
           windowsHide: true,
@@ -3491,10 +3407,11 @@ async function evaluateSquashZeroWriteAsync(
       );
       const { stdout: baseContent } = await execFileAsync(
         "git",
-        [...safeGitConfigArgs(), "cat-file", "blob", baseBlob],
+        [...safePrefix, "cat-file", "blob", baseBlob],
         {
+          ...UX_V3_GIT_EXEC_BASE,
           cwd: repoRoot,
-          env: buildReadOnlyGitEnv(),
+          env: readOnlyEnv,
           encoding: "buffer",
           maxBuffer: MAX_CHECKPOINT_FILE_BYTES,
           windowsHide: true,

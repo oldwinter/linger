@@ -88,6 +88,26 @@ describe("route-aware window title resolution", () => {
     }),
   ];
 
+  it("uses the localized starter Agent name in the active chat title", async () => {
+    await setLanguage("zh-CN");
+    const direct = room({
+      kind: "direct",
+      direct_peer: {
+        display_name: "New Agent",
+        id: "actor-new",
+        kind: "agent",
+        tenant_id: "tenant-northstar",
+      },
+    });
+    expect(
+      resolveShellPageTitle({
+        pathname: `/t/tenant-northstar/rooms/${direct.id}/chat`,
+        rooms: [direct],
+        t: translate,
+      }),
+    ).toBe(zhCN.starterAgent.newAgentName);
+  });
+
   it("resolves active group and direct Room names and falls back while loading", () => {
     expect(
       resolveShellPageTitle({

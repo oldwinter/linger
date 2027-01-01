@@ -436,6 +436,116 @@ describe("useRoomDocumentSession lifecycle", () => {
     expect(result.current.error).toBeUndefined();
     expect(result.current.document?.id).toBe("doc-null-from");
   });
+
+  it("returns localized fallback instead of raw TypeError when /open returns malformed 200 OK payloads and supports retry", async () => {
+    const credential = {
+      collaboration_credential: "credential-recovered",
+      document_id: "document-one",
+      expires_at: "2099-01-01T00:00:00Z",
+    };
+    const openDocument = vi
+      .fn<(request: TestRouteRequest) => unknown>()
+      .mockReturnValueOnce({ ok: true })
+      .mockReturnValueOnce(
+        new Response("null", {
+          headers: { "content-type": "application/json" },
+          status: 200,
+        }),
+      )
+      .mockReturnValueOnce({ document: null })
+      .mockReturnValueOnce({
+        collaboration_credential: credential,
+        document: nativeDocument({
+          draftCapability: "write",
+          id: "document-one",
+          write: true,
+        }),
+      });
+    const { client } = sessionClient(oneActorIdentity, (server) =>
+      server.on("POST", "/v0/documents/{documentId}/open", openDocument),
+    );
+    const { result } = renderSessionHook(client);
+
+    // 1. 200 OK {"ok": true} missing document
+    await waitFor(() =>
+      expect(result.current.error).toBe(
+        "Document collaboration could not be opened.",
+      ),
+    );
+    expect(result.current.error).not.toMatch(
+      /TypeError|Cannot read properties|reading 'from'/i,
+    );
+    expect(result.current.canRetryLoad).toBe(true);
+
+    // 2. 200 OK null
+    act(() => result.current.retryLoad());
+    await waitFor(() => expect(openDocument).toHaveBeenCalledTimes(2));
+    await waitFor(() =>
+      expect(result.current.error).toBe(
+        "Document collaboration could not be opened.",
+      ),
+    );
+
+    // 3. 200 OK { document: null }
+    act(() => result.current.retryLoad());
+    await waitFor(() => expect(openDocument).toHaveBeenCalledTimes(3));
+    await waitFor(() =>
+      expect(result.current.error).toBe(
+        "Document collaboration could not be opened.",
+      ),
+    );
+
+    // 4. Subsequent retry recovers cleanly when valid payload arrives
+    act(() => result.current.retryLoad());
+    await waitFor(() => expect(result.current.session).not.toBeNull());
+    expect(result.current.error).toBeUndefined();
+  });
+
+  it("sanitizes native JS runtime errors and host paths while preserving legitimate TeamHub domain errors", async () => {
+    const { client, openDocument } = writableClient();
+    openDocument.mockReturnValueOnce(
+      teamHubErrorResponse(
+        403,
+        "FORBIDDEN",
+        "You do not have access to this Document.",
+      ),
+    );
+    const { result, unmount } = renderSessionHook(client);
+    await waitFor(() =>
+      expect(result.current.error).toBe(
+        "You do not have access to this Document.",
+      ),
+    );
+    expect(result.current.canRetryLoad).toBe(false);
+    unmount();
+
+    const runtimeErrClient = writableClient();
+    fakes.open.mockRejectedValueOnce(
+      new TypeError("Cannot read properties of undefined (reading 'connect')"),
+    );
+    const runtimeHook = renderSessionHook(runtimeErrClient.client);
+    await waitFor(() =>
+      expect(runtimeHook.result.current.error).toBe(
+        "Document collaboration could not be opened.",
+      ),
+    );
+    expect(runtimeHook.result.current.error).not.toMatch(
+      /TypeError|Cannot read properties/i,
+    );
+    runtimeHook.unmount();
+
+    const pathErrClient = writableClient();
+    fakes.open.mockRejectedValueOnce(
+      new Error("ENOENT: open /var/run/linger.sock failed"),
+    );
+    const pathHook = renderSessionHook(pathErrClient.client);
+    await waitFor(() =>
+      expect(pathHook.result.current.error).toBe(
+        "Document collaboration could not be opened.",
+      ),
+    );
+    pathHook.unmount();
+  });
 });
 
 function writableClient() {

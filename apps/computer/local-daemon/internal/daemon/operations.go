@@ -21,8 +21,41 @@ import (
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/worktree"
 )
 
-func (d *Daemon) awaitOperation(ctx context.Context, command protocol.Command, spec provider.OperationSpec, resultCh <-chan provider.Result) {
+func (d *Daemon) awaitOperation(ctx context.Context, command protocol.Command, spec provider.OperationSpec, proxies *mcpproxy.Set, emit func(context.Context, protocol.Event) error, resultCh <-chan provider.Result) {
+	var (
+		diagDone   chan struct{}
+		cancelDiag context.CancelCauseFunc
+	)
+	if d.mcpDiagnosis.Load() && proxies != nil && proxies.HasServers() && emit != nil {
+		var diagCtx context.Context
+		diagCtx, cancelDiag = context.WithCancelCause(context.WithoutCancel(ctx))
+		defer cancelDiag(nil)
+		diagDone = make(chan struct{})
+		go func() {
+			defer close(diagDone)
+			d.observeOperationMCPReadiness(diagCtx, proxies, emit)
+		}()
+	}
 	result, ok := <-resultCh
+	// Give an in-flight MCP readiness probe a bounded grace window so fast
+	// provider completions and fast failures never drop degraded or healthy
+	// recovery diagnosis events.
+	if diagDone != nil {
+		select {
+		case <-diagDone:
+			cancelDiag(nil)
+		default:
+			grace := time.NewTimer(d.mcpDiagnosisGracePeriod())
+			select {
+			case <-diagDone:
+				grace.Stop()
+				cancelDiag(nil)
+			case <-grace.C:
+				cancelDiag(context.DeadlineExceeded)
+				<-diagDone
+			}
+		}
+	}
 	if !ok {
 		result = provider.Result{Status: "failed", Error: "provider result channel closed without a result"}
 	}
@@ -118,10 +151,15 @@ func (d *Daemon) finishOperation(ctx context.Context, command protocol.Command, 
 		}
 		if spec.Model != "" && !result.ModelLoadFailed &&
 			(classified.Code == "model_unavailable" || (classified.Code == "model_not_offered" && result.ModelRejected)) {
+			rejectedModel := spec.Model
+			if spec.PluginID != "" {
+				// The catalog lists a plugin model under its plugin's ID.
+				rejectedModel = spec.RequestedModel
+			}
 			if d.onModelUnavailableWithSnapshot != nil && active != nil && active.hasRejectionSnapshot {
-				d.onModelUnavailableWithSnapshot(spec.Provider, spec.Model, active.rejectionSnapshot)
+				d.onModelUnavailableWithSnapshot(spec.Provider, rejectedModel, active.rejectionSnapshot)
 			} else if d.onModelUnavailable != nil {
-				d.onModelUnavailable(spec.Provider, spec.Model)
+				d.onModelUnavailable(spec.Provider, rejectedModel)
 			}
 		}
 		if classified.Code == "authentication_required" {
@@ -167,12 +205,21 @@ func (d *Daemon) finishOperation(ctx context.Context, command protocol.Command, 
 	if terminalType == protocol.EventOperationCancelled && !yieldRequested && spec.WorktreeIsolation != nil {
 		d.releaseTaskWorktreeOnCancel(context.WithoutCancel(ctx), spec)
 	}
+	// Resolve the operation's actual local serving engine binding ONCE and use
+	// it consistently for both retry/failure payload classification and
+	// local-health Metal OOM incident recording.
+	opModel := nonEmptyString(spec.Model, spec.Provider)
+	opEngine := d.resolveOperationLocalEngine(spec)
+	effectiveSpec := spec
+	if strings.TrimSpace(effectiveSpec.LocalEngine) == "" {
+		effectiveSpec.LocalEngine = opEngine
+	}
 	// Always record canonical failure fields in the ledger so a later compatible
 	// connection receives full detail/quota metadata on replay; live delivery and
 	// replay downgrade a wire copy per current connection capabilities.
-	payload := terminalPayloadForWithQuotaAndWorktree(spec, result, true, true, canonicalUsageProviderFeatures, worktreeSummary)
+	payload := terminalPayloadForWithQuotaAndWorktree(effectiveSpec, result, true, true, canonicalUsageProviderFeatures, worktreeSummary)
 	if terminalType == protocol.EventOperationCancelled {
-		payload = terminalWithUsage(map[string]any{"reason": reason}, spec, result, canonicalUsageProviderFeatures)
+		payload = terminalWithUsage(map[string]any{"reason": reason}, effectiveSpec, result, canonicalUsageProviderFeatures)
 	}
 	terminal := withOperationIdentity(protocol.Event{
 		Type:    terminalType,
@@ -185,7 +232,7 @@ func (d *Daemon) finishOperation(ctx context.Context, command protocol.Command, 
 	}
 	terminal, err := d.ledger.Complete(context.WithoutCancel(ctx), operationIdentity(command), terminal)
 	if errors.Is(err, ErrLedgerCapacity) {
-		terminal = withOperationIdentity(protocol.Event{Type: protocol.EventOperationFailed, SentAt: time.Now().UTC(), Payload: terminalPayloadFor(spec, provider.Result{Status: "failed", Error: "Operation terminal result exceeds its reserved capacity"}, true, canonicalUsageProviderFeatures)}, command)
+		terminal = withOperationIdentity(protocol.Event{Type: protocol.EventOperationFailed, SentAt: time.Now().UTC(), Payload: terminalPayloadFor(effectiveSpec, provider.Result{Status: "failed", Error: "Operation terminal result exceeds its reserved capacity"}, true, canonicalUsageProviderFeatures)}, command)
 		terminal, err = d.ledger.Complete(context.WithoutCancel(ctx), operationIdentity(command), terminal)
 	}
 	if err != nil {
@@ -211,15 +258,25 @@ func (d *Daemon) finishOperation(ctx context.Context, command protocol.Command, 
 	}
 	delete(d.activeOperations, command.OperationID)
 	d.activeMu.Unlock()
-	d.recordOperationTerminalTelemetry(command, spec, result, telemetryResponses, telemetryTokens, telemetryStartedAt)
-	opModel := nonEmptyString(spec.Model, spec.Provider)
-	opEngine := d.resolveLocalPiEngine(spec.Provider, spec.Model)
+	d.recordOperationTerminalTelemetry(command, effectiveSpec, result, telemetryResponses, telemetryTokens, telemetryStartedAt)
 	switch terminalType {
 	case protocol.EventOperationFailed:
 		d.recordHealthTerminal(opModel, opEngine, healthWorkloadInteractive, true, false, yieldRequested)
+		if result.Diagnostics.StatusCode != nil {
+			if cls, ok := localmodels.ClassifyOMLXStructuredFailure(opEngine, *result.Diagnostics.StatusCode, result.Diagnostics.Code, nil); ok && cls.IsMetalOOM {
+				d.recordHealthOMLXMetalOOM(opModel, opEngine, cls)
+			}
+		}
 	case protocol.EventOperationCancelled:
 		d.recordHealthTerminal(opModel, opEngine, healthWorkloadInteractive, false, !yieldRequested, yieldRequested)
 	}
+}
+
+func (d *Daemon) resolveOperationLocalEngine(spec provider.OperationSpec) string {
+	if bound := strings.TrimSpace(spec.LocalEngine); bound != "" {
+		return bound
+	}
+	return d.resolveLocalPiEngine(spec.Provider, spec.Model)
 }
 
 func (d *Daemon) handleOperationCancel(command protocol.Command) error {
@@ -404,10 +461,67 @@ func (d *Daemon) finishFailure(ctx context.Context, stream transport.Stream, com
 	return d.finishFailureWithDetail(ctx, stream, command, code, message, "operation_admission", "admission_failed")
 }
 
-func (d *Daemon) finishFailureWithDetail(ctx context.Context, stream transport.Stream, command protocol.Command, code, message, stage, reason string) error {
+func preAdmissionPublicMessage(code, stage, reason string) string {
+	switch code {
+	case operationCodeRunnerStopped:
+		return "Agent Runner is locally stopped"
+	case operationCodeRuntimeNotEnabled:
+		return "Runtime is not enabled on this Computer"
+	case cleanupUnconfirmedCode:
+		return cleanupUnconfirmedMessage
+	}
+	switch stage {
+	case "context_view":
+		return "Context View unavailable: " + canonicalPreAdmissionToken(reason, "ensure_failed")
+	case "operation_resolve":
+		reason = canonicalPreAdmissionToken(reason, "resolve_failed")
+		if reason == "resolve_failed" {
+			return "Runtime binding failed"
+		}
+		return "Operation resolve failed: " + reason
+	case "cli_run_context":
+		return "TeamHub CLI run context preparation failed: " + canonicalPreAdmissionToken(reason, "prepare_failed")
+	case "registration_snapshot":
+		return "Registration snapshot failed: " + canonicalPreAdmissionToken(reason, "apply_failed")
+	case "operation_admission":
+		if reason == "missing_operation_identity" {
+			return "operation_id and the Execution Context identity are required"
+		}
+		return "Operation admission failed: " + canonicalPreAdmissionToken(reason, "admission_failed")
+	default:
+		return "Operation admission failed: " + canonicalPreAdmissionToken(reason, "admission_failed")
+	}
+}
+
+func canonicalPreAdmissionToken(token, fallback string) string {
+	trimmed := strings.TrimSpace(token)
+	if trimmed == "" {
+		return fallback
+	}
+	for i := 0; i < len(trimmed); i++ {
+		c := trimmed[i]
+		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_') {
+			return fallback
+		}
+	}
+	return trimmed
+}
+
+func (d *Daemon) finishFailureWithDetail(ctx context.Context, stream transport.Stream, command protocol.Command, code, _ string, stage, reason string) error {
+	publicMessage := boundOperationFailureMessage(preAdmissionPublicMessage(code, stage, reason), code)
+	slog.Warn("runner.operation.pre_admission_failed",
+		"operation_id", command.OperationID,
+		"command_id", command.CommandID,
+		"agent_id", command.AgentID,
+		"runtime_type", command.RuntimeType,
+		"stage", stage,
+		"code", code,
+		"reason", reason,
+		"error", publicMessage,
+	)
 	payload := map[string]any{
 		"code":      code,
-		"message":   boundOperationFailureMessage(message, code),
+		"message":   publicMessage,
 		"retryable": false,
 	}
 	if code == operationCodeExecutionFailed {
@@ -415,6 +529,7 @@ func (d *Daemon) finishFailureWithDetail(ctx context.Context, stream transport.S
 	}
 	event := withOperationIdentity(protocol.Event{
 		Type:    protocol.EventOperationFailed,
+		Stage:   "operation_admission",
 		SentAt:  time.Now().UTC(),
 		Payload: mustJSON(payload),
 	}, command)
@@ -626,14 +741,32 @@ func terminalPayloadForWithQuotaAndWorktree(spec provider.OperationSpec, result 
 				failure.ExecutableOverrideSource = overrideSource
 			}
 		}
+		omlxMetalOOM := false
+		var omlxClass localmodels.OMLXInferenceErrorClassification
+		if result.Diagnostics.StatusCode != nil {
+			if cls, ok := localmodels.ClassifyOMLXStructuredFailure(spec.LocalEngine, *result.Diagnostics.StatusCode, result.Diagnostics.Code, nil); ok && cls.IsMetalOOM {
+				omlxMetalOOM = true
+				omlxClass = cls
+				if failure.Code == "" || failure.Code == "execution_failed" {
+					failure.Code = "model_service_error"
+				}
+			}
+		}
 		if includeDetail {
 			detailSource := result.PublicDetail
-			if detailSource == "" && result.QuotaLimit != nil {
+			if omlxMetalOOM {
+				detailSource = fmt.Sprintf(
+					"%s: %s suggested_actions=%s",
+					omlxClass.Code,
+					omlxClass.Summary,
+					strings.Join(omlxClass.SuggestedActions, ","),
+				)
+			} else if detailSource == "" && result.QuotaLimit != nil {
 				detailSource = provider.FormatQuotaWaitReason(spec.Provider, result.QuotaLimit.ResetsAt)
 			}
 			failure.Detail = provider.FormatFailureDetail(detailSource, result.Diagnostics)
 		}
-		payload := map[string]any{"code": "RUNTIME_EXECUTION_FAILED", "message": "Runtime execution failed", "retryable": false, "failure": failure}
+		payload := map[string]any{"code": "RUNTIME_EXECUTION_FAILED", "message": "Runtime execution failed", "retryable": result.Retryable || omlxMetalOOM, "failure": failure}
 		if diagnostics := result.Diagnostics.Sanitized(); diagnostics != nil {
 			payload["diagnostics"] = diagnostics
 			if spec.Provider == "codex" && (diagnostics.Signal != "" || diagnostics.ExitCode != nil) {
@@ -648,7 +781,7 @@ func terminalPayloadForWithQuotaAndWorktree(spec provider.OperationSpec, result 
 	}
 	var session map[string]any
 	switch spec.Provider {
-	case "codex", "antigravity", "gemini", "cursor", "opencode", "hermes", "dsh":
+	case "codex", "antigravity", "acp", "gemini", "cursor", "opencode", "hermes", "dsh":
 		session = map[string]any{"threadId": sessionID}
 	case "claude", "pi":
 		session = map[string]any{"provider": spec.Provider, "sessionId": sessionID, "lingerMaterialized": true}

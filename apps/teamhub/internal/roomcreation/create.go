@@ -345,7 +345,8 @@ func validateAgentAdmission(ctx context.Context, queries *store.Queries, spec Sp
 	if err != nil {
 		return err
 	}
-	if !spec.AgentsAuthorized && registration.CreatedByActorID != spec.Owner.ID {
+	if !spec.AgentsAuthorized &&
+		store.EffectiveRegistrationOwner(registration.UserArtifactOwnerActorID, registration.RepresentedHumanActorID, registration.CreatedByActorID) != spec.Owner.ID {
 		return ErrAgentSponsorRequired
 	}
 	return nil

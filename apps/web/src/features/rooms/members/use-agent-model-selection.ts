@@ -5,6 +5,10 @@ import {
 } from "@linger/service-kit/local-pi-model";
 import { useQuery } from "@tanstack/react-query";
 
+import {
+  pluginModelName,
+  resolveAgentPlugin,
+} from "@/features/local-computer/local-plugin";
 import { localComputersQueryOptions } from "@/features/local-computer/local-computer-queries";
 import {
   engineNameCopy,
@@ -56,6 +60,7 @@ export function reasoningEffortShortLabel(
   value: TeamHubAgentReasoningEffort,
   t: Translate = translate,
 ): string {
+  if (typeof value !== "string") return "";
   const trimmed = value.trim();
   if (!trimmed) return value;
   const normalized = trimmed.toLowerCase();
@@ -145,6 +150,7 @@ export function localPiModelTooltip(model: LocalModel, t: Translate): string {
 }
 
 export interface ResolvedAgentModelDisplay {
+  readonly pluginName?: string;
   readonly engineBadge?: LocalModelEngineBadge;
   readonly label?: string;
   readonly localModel?: LocalModel;
@@ -170,9 +176,28 @@ export function useResolvedAgentModelDisplay(
     ...localComputersQueryOptions(client, tenantId),
     enabled: Boolean(computerId),
   });
-  const runtimeModels = computers.data?.items
-    .find((item) => item.computer_id === computerId)
-    ?.runtimes.find((item) => item.type === placement?.runtime_type)?.models;
+  const computerItems = Array.isArray(computers.data?.items)
+    ? computers.data.items
+    : undefined;
+  const matchedComputer = computerItems?.find(
+    (item) =>
+      item != null &&
+      typeof item === "object" &&
+      item.computer_id === computerId,
+  );
+  const pluginName = resolveAgentPlugin(
+    matchedComputer,
+    placement?.runtime_type,
+    runtime?.model,
+  )?.name;
+  const runtimeModels = Array.isArray(matchedComputer?.runtimes)
+    ? matchedComputer.runtimes.find(
+        (item) =>
+          item != null &&
+          typeof item === "object" &&
+          item.type === placement?.runtime_type,
+      )?.models
+    : undefined;
   const catalogModel =
     placement?.runtime_type && runtime?.model
       ? findRuntimeModelMatch(
@@ -216,7 +241,9 @@ export function useResolvedAgentModelDisplay(
     catalogLabel ??
     localModel?.name ??
     (runtime?.model
-      ? runtimeModelLabel({ id: runtime.model, label: runtime.model }, t)
+      ? placement?.runtime_type === "acp"
+        ? pluginModelName(runtime.model)
+        : runtimeModelLabel({ id: runtime.model, label: runtime.model }, t)
       : undefined);
   const explicitDisplayName = localModel?.display_name?.trim();
   const label = explicitDisplayName
@@ -225,7 +252,7 @@ export function useResolvedAgentModelDisplay(
       ? stripEngineSuffix(rawLabel, localModel ?? engineBadge.engine)
       : rawLabel;
   const tooltip = localModel ? localPiModelTooltip(localModel, t) : undefined;
-  return { engineBadge, label, localModel, tooltip };
+  return { engineBadge, label, localModel, tooltip, pluginName };
 }
 
 /**
@@ -248,10 +275,14 @@ export function useResolvedAgentModelLabel(
   tenantId: string,
   runtime: TeamHubTenantAgent["runtime"] | undefined,
 ): string | undefined {
-  const { engineBadge, label } = useResolvedAgentModelDisplay(
-    client,
-    tenantId,
-    runtime,
+  return agentModelDisplayLabel(
+    useResolvedAgentModelDisplay(client, tenantId, runtime),
   );
+}
+
+export function agentModelDisplayLabel({
+  label,
+  engineBadge,
+}: ResolvedAgentModelDisplay) {
   return label && engineBadge ? `${label} · ${engineBadge.label}` : label;
 }

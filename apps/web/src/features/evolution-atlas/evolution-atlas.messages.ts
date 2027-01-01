@@ -1220,6 +1220,446 @@ export const atlasMilestoneMessages = defineMessages("atlasMilestones", {
     "Wrapped offered only one storytelling style, a few labels remained untranslated in Chinese, and touch users had to hover to find Live Center actions.",
   node_horizon_story_atlas_film_v015_after:
     "Switch between 5-Act Theater and Horizon Story in Wrapped, watch the v0.14.0 Atlas film, tap Live Center quick actions directly on touch screens, and enjoy leaner web startup CSS.",
+  node_artifact_diff_offline_export_v016_title:
+    "Artifact version diff, lossless restore, and local export",
+  node_artifact_diff_offline_export_v016_summary:
+    "Compare Before/After revisions of text, Markdown, and HTML artifacts, restore earlier versions without losing history, and export offline to Markdown, Word, PDF, or PNG.",
+  node_artifact_diff_offline_export_v016_before:
+    "Reviewing edits to long artifacts meant scanning text by hand, and sharing polished files outside LingerX required external converters.",
+  node_artifact_diff_offline_export_v016_after:
+    "Switch between Unified and Side-by-Side diffs with a since-last-viewed banner, restore losslessly by appending a new latest version, and export locally with one-click file reveal on Desktop.",
+  node_personal_voice_vocab_wiki_v016_title:
+    "Personal voice vocabulary and decoupled summary language",
+  node_personal_voice_vocab_wiki_v016_summary:
+    "Freeze the backend and OpenAPI contract for personal voice vocabulary, read-only Personal Wiki term suggestions, and decoupled spoken/summary languages, alongside hardened meeting and media guards.",
+  node_personal_voice_vocab_wiki_v016_before:
+    "Domain jargon and names were easily misheard during voice capture, and transcript summaries were tied to the spoken language.",
+  node_personal_voice_vocab_wiki_v016_after:
+    "Ships the frozen Wave 1 backend/OpenAPI capability for personal voice vocabulary, read-only Wiki suggestions, and independent summary languages (ahead of a Voice settings UI toggle), plus guarded meeting writes and media OCR timestamps.",
+  node_calm_composer_activity_summary_v016_title:
+    "3-control calm composer and one-line activity summaries",
+  node_calm_composer_activity_summary_v016_summary:
+    "Streamline the idle chat composer to three core controls, relocate the assistant background card into Details, and turn settled activity groups into one-line human summaries.",
+  node_calm_composer_activity_summary_v016_before:
+    "Idle chat composers carried secondary controls and inline background cards, while collapsed tool activity showed raw counts instead of outcomes.",
+  node_calm_composer_activity_summary_v016_after:
+    "Keep attach, model picker, and send front and center, scan one-line summaries for finished steps, preserve desktop handoff safe-area headers while deduplicating empty-state prompts, restore the document sidebar returning from World Radio, and read adaptive localized cross-day timestamps.",
+  node_offline_dictation_capsule_v016_title:
+    "Desktop offline dictation capsule with four safety guards",
+  node_offline_dictation_capsule_v016_summary:
+    "Add the Desktop runtime offline dictation capsule capability and Wave 2 IPC contract with local-first ASR and four fail-closed guards (default off, ahead of a Voice settings UI toggle), alongside hardened voice status and gateway console dialogs.",
+  node_offline_dictation_capsule_v016_before:
+    "Dictating into desktop apps risked pasting into password fields, clobbering clipboard contents, or colliding with active meeting recordings and reserved OS shortcuts.",
+  node_offline_dictation_capsule_v016_after:
+    "Provides the default-off Desktop runtime floating capsule and IPC contract that blocks secure fields atomically, keeps fallback text in a zeroizable RAM buffer, enforces a reserved-shortcut denylist and 5-minute breaker, and yields to active meetings.",
+  node_ops_canvas_context_zones_v016_title:
+    "Ops Canvas Project Context Zones and account isolation",
+  node_ops_canvas_context_zones_v016_summary:
+    "Drop Rooms or assistants into Project Context Zones on the Live Studio Ops Canvas to mount shared read-only Personal Wiki references with strict per-account isolation and indexed loading.",
+  node_ops_canvas_context_zones_v016_before:
+    "Sharing a set of Personal Wiki pages across several collaborating assistants meant linking context manually in each conversation and risked broad canvas queries.",
+  node_ops_canvas_context_zones_v016_after:
+    "Drag cards into a zone to mount read-only Wiki pages and revoke access immediately on drag-out or archive, isolate pauses and pending handoff cancellations per account, and load canvases without full table scans.",
+  node_automations_quota_approval_guard_v016_title:
+    "Automation quota guard and 24h approval-pause grace",
+  node_automations_quota_approval_guard_v016_summary:
+    "Defer or skip scheduled automations when online Antigravity quota nears its limit, pause timeout clocks for up to 24 hours while awaiting approval, and explain ineligible target conversations.",
+  node_automations_quota_approval_guard_v016_before:
+    "Scheduled automations could burn through near-empty quota, time out prematurely while waiting on human approval, or disable target chats without explaining why.",
+  node_automations_quota_approval_guard_v016_after:
+    "Guard live Antigravity quota at a 90% default ceiling, grant up to 24 hours of bounded approval-wait grace while skipping duplicate triggers, and show clear reasons on unavailable conversation targets.",
+  node_cua_blocked_apps_privacy_v016_title:
+    "Computer Use Blocked Apps privacy list and preview stop",
+  node_cua_blocked_apps_privacy_v016_summary:
+    "Block sensitive desktop apps from Computer Use per machine across macOS, Windows, and Linux with instant cache purge, floating-preview auto-stop, and fail-closed file safety.",
+  node_cua_blocked_apps_privacy_v016_before:
+    "Preventing Computer Use from seeing password managers or private messaging apps relied on revoking individual grants without a high-priority deny list.",
+  node_cua_blocked_apps_privacy_v016_after:
+    "Configure up to 200 blocked apps per computer via presets, title-free running-app selection, or Privacy Shield import; changes purge cached frames, stop macOS live previews immediately, pause access if the list file is unreadable, and add synchronous duplicate-click guards for app grant revocations and local-computer mesh actions.",
+  node_omlx_prefill_abort_keychain_v016_title:
+    "Managed oMLX prefill progress, abort, and Keychain projection",
+  node_omlx_prefill_abort_keychain_v016_summary:
+    "Extend managed oMLX presets and health rules on Apple Silicon Macs, stream live prefill progress with single-request abort, harden Antigravity catalog recovery, and project Keychain OAuth under Seatbelt.",
+  node_omlx_prefill_abort_keychain_v016_before:
+    "Long local oMLX prompts lacked real-time prefill telemetry or single-request cancellation without unloading weights, and macOS Seatbelt could block single-account Keychain OAuth reads.",
+  node_omlx_prefill_abort_keychain_v016_after:
+    "Track live oMLX reading progress in chat, abort one in-flight request while keeping weights hot, gate hardware-specific acceleration cleanly, remove stale loopback proxies, and project single-account Keychain tokens under Seatbelt.",
+  node_cli_brief_catchup_preflight_v016_title:
+    "CLI daily brief, room catchup, skills preflight, and MCP receipts",
+  node_cli_brief_catchup_preflight_v016_summary:
+    "Add composite teamhub brief today and room catchup commands, offline skills preflight, linger://brief/today MCP resource with secret-free action receipts, and hardened event streams.",
+  node_cli_brief_catchup_preflight_v016_before:
+    "Scripts and assistants had to stitch together multiple API calls for daily status or Room recaps, lacked offline skill dependency checks, and risked clipped key IDs or event gaps under stream timeouts.",
+  node_cli_brief_catchup_preflight_v016_after:
+    "Run brief today, room catchup, and offline skills preflight directly, expose secret-free MCP receipts, preserve key IDs in output budgets, backfill short single-room event gaps cleanly, buffer Unified Gateway JSON responses with ASR/OCR payload validation and 404 notices for unknown models, and serialize SleepPane checks.",
+  node_airgap_security_perf_tlc_v016_title:
+    "Air-Gap, multi-layer security, performance, and TLC trace replay",
+  node_airgap_security_perf_tlc_v016_summary:
+    "Enforce fail-closed Air-Gap across WeChat and Undici, harden security across daemon, TeamHub, Desktop, and Cloud, reclaim 19.15 kB Room Chat JS and PG17 query hot paths, and replay real-code TLC formal traces.",
+  node_airgap_security_perf_tlc_v016_before:
+    "Offline boundaries, local file operations, sidebar and gallery database queries, and formal-model-to-code equivalence still carried edge gaps under heavy load.",
+  node_airgap_security_perf_tlc_v016_after:
+    "Close Air-Gap and multi-package security boundaries, cut 19.15 kB Brotli from Room Chat while eliminating O(S*M) sidebar and O(N^2) gallery scans, and cross-check live runtime traces directly against TLA+ models.",
+  node_android_hexagon_voice_continuity_v016_title:
+    "Android Hexagon HTP pack and Mobile App voice continuity",
+  node_android_hexagon_voice_continuity_v016_summary:
+    "Add Android Qualcomm Snapdragon Hexagon HTP acceleration, automatic fallback with one-tap recovery, IQ4_NL Engram status, proximity earpiece, and flip-to-mute, plus cross-platform Mobile App lock-screen voice call continuity.",
+  node_android_hexagon_voice_continuity_v016_before:
+    "Snapdragon devices lacked dedicated Hexagon NPU acceleration and safe-mode fallback UI, while locking the phone or switching apps could interrupt live voice calls.",
+  node_android_hexagon_voice_continuity_v016_after:
+    "On Android, install Hexagon HTP packs with automatic fallback to stable mode and one-tap recovery, v0.3.0 upgrade guidance, proximity earpiece switching, and flip-to-mute; across Android and iOS Mobile App, preserve active voice calls across lock-screen or background switches within the same workspace and disconnect cleanly on workspace switches.",
+  node_live_studio_pocket_ensemble_v016_title:
+    "Live Studio Tower Pocket Ensemble",
+  node_live_studio_pocket_ensemble_v016_summary:
+    "Bring 81 on-demand Music Minis onto teammates' desks in Live Studio Tower alongside an interactive first-floor cafe album, hand-cranked music box, seasonal scenes, and original soundtrack.",
+  node_live_studio_pocket_ensemble_v016_before:
+    "Live Studio Tower displayed operational room activity without the tactile Music Minis collection or ambient cafe space.",
+  node_live_studio_pocket_ensemble_v016_after:
+    "Explore 81 Music Minis and the cafe music box loaded strictly on demand, jump cleanly back to any Room or task with manual approval safety, and honor reduced motion with an offline film fallback.",
+  node_html_artifact_preview_workbench_v0161_title:
+    "HTML Artifact Preview Workbench and CSP hardening",
+  node_html_artifact_preview_workbench_v0161_summary:
+    "Upgrade HTML artifact previews into an interactive workbench with viewport presets, live runtime error capture, View/Annotate pin feedback, and CSP, download, probe, and pin-clipping hardening.",
+  node_html_artifact_preview_workbench_v0161_before:
+    "Inspecting HTML artifacts across screen sizes or reporting exact layout bugs required exporting files into an external browser and describing issues by hand.",
+  node_html_artifact_preview_workbench_v0161_after:
+    "Switch between Auto, Desktop, Tablet, and Mobile viewports, capture runtime errors with one-click Ask assistant to fix, drop up to 30 location-aware pins in Annotate mode to append to your reply draft, and keep previews fenced with CSP injection, download integrity, probe isolation, and pin boundary clipping.",
+  node_personal_pulse_v2_engine_v0161_title:
+    "Personal Pulse v2 async synthesis engine and fair curation",
+  node_personal_pulse_v2_engine_v0161_summary:
+    "Ship the TeamHub Personal Pulse v2 async synthesis engine and frozen OpenAPI contract with SQL eligibility filtering and fair keyset pagination, plus hardened Web submit locks.",
+  node_personal_pulse_v2_engine_v0161_before:
+    "Nightly synthesis could starve accounts behind long queues, and rapid clicks on Ideas or Goals forms lacked client-side submit locks.",
+  node_personal_pulse_v2_engine_v0161_after:
+    "Delivers the frozen v2 async synthesis backend and OpenAPI contract preserving exposure-fatigue mutes, eliminates nightly starvation via SQL eligibility filtering and fair keyset pagination, and adds submit locks alongside approval null-element and shortcut null-accelerator guards.",
+  node_everyday_mode_models_hub_v0161_title:
+    "Everyday Mode consolidation and unified Models & Routing hub",
+  node_everyday_mode_models_hub_v0161_summary:
+    "Consolidate Settings & Tools into a unified Models & Routing hub, gate Enterprise Team Bots and Pinned Cards, enforce strict Everyday Labs isolation, and open Data & Migration in Everyday Mode.",
+  node_everyday_mode_models_hub_v0161_before:
+    "Model, routing, and gateway preferences were split across separate pages, Labs surfaces could leak into Everyday Mode, and global Wrapped banners and Review Cards added visual noise.",
+  node_everyday_mode_models_hub_v0161_after:
+    "Manage Models, Routing, and Unified Gateway from one hub, isolate Labs strictly in Everyday Mode, open Data & Migration with null-manifest import guards, hide Pulse and Moments from Everyday navigation and search, and retire global Wrapped banners and Review Cards.",
+  node_agent_activity_loading_ring_v0161_title:
+    "Dynamic Agent Activity Loading Ring and Room resilience",
+  node_agent_activity_loading_ring_v0161_summary:
+    "Render a real-time Agent Activity Loading Ring in the sidebar and Room status bar for active shell and Python runs, alongside broad null-safety guards across chat, search, and Tower.",
+  node_agent_activity_loading_ring_v0161_before:
+    "Running shell commands or Python scripts gave little live ambient motion in the Room rail, and malformed runtime or search payloads could trigger unexpected UI edge cases.",
+  node_agent_activity_loading_ring_v0161_after:
+    "See live activity rings whenever an assistant runs shell or Python tasks, while null guards protect runtime models, labels, reasoning efforts, reactions, display names, run-status agents, goal objectives, search nil slices, Tower unknown states, and Moments ref locks.",
+  node_ops_canvas_workflow_templates_v0161_title:
+    "Ops Canvas workflow templates, review breaker, and risk-tiered diff",
+  node_ops_canvas_workflow_templates_v0161_summary:
+    "Deliver the TeamHub Phase 3 Ops Canvas contract with declarative .linger-workflow.yaml templates, a you_review send-back circuit breaker, deterministic risk-tiered diffs, and Web zone popover hardening.",
+  node_ops_canvas_workflow_templates_v0161_before:
+    "Multi-step agent workflows lacked declarative YAML templates, bounded human review send-back loops, and deterministic risk-tiered diffing, while handoffs faced TOCTOU and cross-account edge risks.",
+  node_ops_canvas_workflow_templates_v0161_after:
+    "Ships the TeamHub Phase 3 engine and OpenAPI contract for .linger-workflow.yaml templates, node-level review send-back circuit breakers, deterministic ExportWorkflow/DiffWorkflow, and handoff TOCTOU/approval-swap/cross-account/revoked-source fixes, plus Web zone context popover, mobile count, and docked sidebar diff hardening.",
+  node_meeting_call_detector_focus_voice_v0161_title:
+    "Zero-recording OS meeting call detector and focus-safe voice window",
+  node_meeting_call_detector_focus_voice_v0161_summary:
+    "Add Desktop metadata-only OS meeting call detection across macOS, Windows, and Linux with a 5-second auto-capture countdown, focus-safe floating voice window, lock-screen pause, and Win11 PS5.1/UWP liveness.",
+  node_meeting_call_detector_focus_voice_v0161_before:
+    "Starting meeting notes meant remembering to trigger capture manually, and floating voice windows could steal focus from active calls or keep polling on locked screens.",
+  node_meeting_call_detector_focus_voice_v0161_after:
+    "Ships the Desktop runtime call detector and Wave 2 Section B3 IPC contract reading only microphone usage and process metadata (never audio), honoring Do Not Disturb and excluded apps with a 5-second countdown, non-focus-stealing voice window, lock-screen pause, teardown cancellation, and Win11 PowerShell 5.1/UWP fixes.",
+  node_win11_sandbox_execute_security_v0161_title:
+    "Windows 11 sandbox execute-rights recovery and security hardening",
+  node_win11_sandbox_execute_security_v0161_summary:
+    "Preserve Windows execute rights and DACL inheritance with fail-closed rollback during sandbox sealing, enable safe .cmd/.bat editor launching, and harden NTFS links, paths, and Computer Use blocklists.",
+  node_win11_sandbox_execute_security_v0161_before:
+    "Sandbox sealing on Windows 11 could strip execute rights and ACL inheritance so local runtimes and CLI tools failed with Access is denied, while .cmd/.bat wrappers and NTFS link races lacked unified guards.",
+  node_win11_sandbox_execute_security_v0161_after:
+    "Local agent runtimes, CLI tools, and desktop tasks launch cleanly on Windows 11 with preserved execute rights and fail-closed rollback; Desktop safely launches .cmd/.bat editors in openInApp; and daemon/CLI harden NTFS junctions, hardlinks, ADS, reserved names, serialized CUA blocklist saves, union-all Linux/Windows target checks, file-replace retries, and wildcard fallbacks.",
+  node_local_models_abort_omlx_hardening_v0161_title:
+    "End-to-end local inference aborts and oMLX/daemon lifecycle hardening",
+  node_local_models_abort_omlx_hardening_v0161_summary:
+    "Propagate inference aborts across Pi, gateway proxies, oMLX, and multimodal workers while hardening oMLX stall detection, cancel-unload fencing, deferred upgrades, and Air-Gap cache isolation.",
+  node_local_models_abort_omlx_hardening_v0161_before:
+    "Stopping a local run could leave downstream oMLX or audio/OCR workers running, long generations risked false stall detections, and engine upgrade or unload transitions could race.",
+  node_local_models_abort_omlx_hardening_v0161_after:
+    "Propagates aborts end-to-end across Pi, gateway proxies, oMLX, and speech/ONNX workers; separates oMLX wall-clock age from stall idle age with turn rollover, bounded async loads, cancel-unload fencing, and ReadyTimeout; serializes deferred upgrades, close transitions, and warmup unloads; isolates Air-Gap caches; and fixes probe retries, handle/goroutine leaks, and unavailable-runtime reporting.",
+  node_cli_mcp_perf_upstream_sync151_v0161_title:
+    "CLI/MCP fail-closed hardening, backend speed, and 151st upstream sync",
+  node_cli_mcp_perf_upstream_sync151_v0161_summary:
+    "Land the 151st upstream sync (PR #2651) at 51527e474, enforce fail-closed MCP --read-only, capability receipts, skills preflight, and run-comm bridge checks, and accelerate TeamHub, VaultMirror, and IM channels.",
+  node_cli_mcp_perf_upstream_sync151_v0161_before:
+    "Read-only MCP sessions, local run-comm bridges, and connected-app tool lookups had edge gaps, while high-volume room status, VaultMirror, webhook redaction, and IM channel loops carried avoidable overhead.",
+  node_cli_mcp_perf_upstream_sync151_v0161_after:
+    "Integrates upstream 51527e474 in the 151st upstream sync (PR #2651), enforces MCP --read-only, hardened invoke_capability parsing/receipts, fail-closed skills preflight, and run-comm auto-allow checks, parallelizes connected-app tool search with schema caching, eliminates room run-status seq scans and N+1 loops, prefilters webhook redaction, and bounds VaultMirror, auto-sync, Matrix, DingTalk, and Mattermost lifecycles.",
+  node_airgap_browser_sandbox_durability_v0161_title:
+    "Air-Gap voice isolation, cookie & Claude sandbox sealing, and recovery",
+  node_airgap_browser_sandbox_durability_v0161_summary:
+    "Enforce OpenAI Live Air-Gap, harden browser-env cookies and Claude OS sandbox sealing, add atomic crash-safe memory JSON recovery, and tighten Desktop update, SSE, wiki, and meeting boundaries.",
+  node_airgap_browser_sandbox_durability_v0161_before:
+    "Live voice sessions, isolated browser cookies, Claude settings directories, memory JSON files, and concurrent desktop update or wiki rollback paths still carried subtle isolation and crash-recovery edges.",
+  node_airgap_browser_sandbox_durability_v0161_after:
+    "Blocks OpenAI Live under Air-Gap and closes voice leaks, enforces PSL and RFC 6265bis __Host-/__Secure- cookie rollback rules, seals .claude/settings.json in the OS sandbox, recovers memory JSON atomically, bounds terminal SSE streams and CUA takeover fuses, hardens Desktop update IPC locks, Drop-Folder fences, wiki rollbacks, Chaos R7 payloads, meeting templates, and the 24h approval pause ceiling.",
+  node_android_native_ux_privacy_wave_v0161_title:
+    "Android native UX, lock-screen privacy, and mobile core hardening",
+  node_android_native_ux_privacy_wave_v0161_summary:
+    "Deliver Android Phase 3 and Phase 4 flagship native UX with lock-screen redaction, direct reply/auth approvals, Quick Settings tile, secure Share Target, OLED black, foldables, and shared mobile core fixes.",
+  node_android_native_ux_privacy_wave_v0161_before:
+    "Android notifications exposed details on locked screens, sharing content lacked a safe preview-first flow, and tablets, foldables, OLED displays, and background Briefings lacked native ergonomics.",
+  node_android_native_ux_privacy_wave_v0161_after:
+    "On Android, adds lock-screen privacy redaction, direct reply and authenticated notification approvals, Quick Settings voice tile, adaptive shortcuts, predictive back, IME nested scroll, preview-first Share Target (never auto-sending), OLED true-black theme, foldable split layouts, background Briefing playback, and Chaos R8 security fixes; shared mobile core hardens deep-link parsing, cumulative memory leases, paused model lifecycles, and verified RPC caching.",
+  node_ci_guard70_release_hardening_v0161_title:
+    "CI infrastructure hardening, sharded web lint, and Guard 70 ratchet",
+  node_ci_guard70_release_hardening_v0161_summary:
+    "Shard @linger/web ESLint to defeat 6 GiB V8 OOMs, add the Guard 70 anti-regression ratchet, fix macOS 26 hdiutil DMG detach and packaged smoke daemon injection, and deflake cross-OS CI suites.",
+  node_ci_guard70_release_hardening_v0161_before:
+    "Single-process web linting could exhaust 6 GiB V8 heap, macOS 26 DMG detach could fail with ENOENT, and 4-vCPU CI contention caused intermittent flakes across Go, desktop, mobile, and Playwright suites.",
+  node_ci_guard70_release_hardening_v0161_after:
+    "Runs @linger/web ESLint across disjoint worker shards, enforces Guard 70 over netguard/Hub, DSH, and CLI tools, passes LINGER_COMPUTER_DAEMON into packaged installer smoke runs, detaches macOS DMGs by hdiutil device entry, restores Windows 11 LF/test portability, and eliminates flakes across QuickJS, SSE, Go race, localmodels, Relay E2E, and Playwright MCP suites.",
+  node_personal_pulse_v2_ui_v0162_title:
+    "Personal Pulse v2 human-language UI and Wiki decoupling",
+  node_personal_pulse_v2_ui_v0162_summary:
+    "Revamp Moments, Ideas, and Goals into a calm human-language v2 UI, decouple Wiki DreamCurationCard from Personal Pulse, and serialize RecordMomentClue writes with advisory locks.",
+  node_personal_pulse_v2_ui_v0162_before:
+    "Personal Pulse still exposed system-centric card states, coupled curation cards into Wiki views, and lacked input validation and advisory-lock serialization on concurrent clue writes.",
+  node_personal_pulse_v2_ui_v0162_after:
+    "Browse Moments, Ideas, and Goals in plain human language with decoupled Wiki DreamCurationCard surfaces (PR #3016), while TeamHub validates RecordMomentClue payloads and serializes writes via PostgreSQL advisory locks (PR #3053).",
+  node_voice_vocab_wiki_languages_ui_v0162_title:
+    "Voice personal vocabulary, read-only Wiki import, and decoupled languages",
+  node_voice_vocab_wiki_languages_ui_v0162_summary:
+    "Ship the Anarlog Wave 1 A2 Voice Settings UI for personal vocabulary management, read-only Personal Wiki term import, and independent spoken versus summary languages.",
+  node_voice_vocab_wiki_languages_ui_v0162_before:
+    "Personal voice vocabulary and independent spoken/summary language controls existed only as frozen backend contracts without an interactive Voice Settings interface.",
+  node_voice_vocab_wiki_languages_ui_v0162_after:
+    "Manage personal terms directly in Settings › Voice, review and import read-only Personal Wiki term suggestions without altering Wiki pages, and set spoken capture language independently from summary output language (PR #2971).",
+  node_live_studio_tower_60fps_camera_v0162_title:
+    "Live Studio 3D Agent Tower adaptive 60fps frame budget and 2D/3D camera polish",
+  node_live_studio_tower_60fps_camera_v0162_summary:
+    "Optimize Live Studio 3D Agent Tower with an adaptive 60/30/12/6fps frame budget (targeting 60fps during interaction and stepping down when idle), geometry and nameplate caching, backdrop lifecycle cleanup, and smoother 2D-to-3D camera transitions.",
+  node_live_studio_tower_60fps_camera_v0162_before:
+    "Complex 3D Agent Tower scenes could drop frames during camera pans, retain idle backdrop work, and feel abrupt when switching between 2D and 3D viewpoints.",
+  node_live_studio_tower_60fps_camera_v0162_after:
+    "Keep Live Studio 3D Agent Tower responsive with an adaptive 60/30/12/6fps frame budget that targets 60fps during interaction and steps down automatically when ambient, idle, or blurred, alongside cached geometries and nameplates, clean backdrop teardown when inactive, and calibrated 2D/3D camera easing (PR #3051).",
+  node_calm_motion_undo_trash_lookaround_v0162_title:
+    "Cross-platform calm motion, hover-paused Undo, steady Trash badge, and Look Around wrap",
+  node_calm_motion_undo_trash_lookaround_v0162_summary:
+    "Pause Undo toast countdowns on hover or focus, unify reduced-motion behavior across Web, Desktop, Android, and iOS, keep Library actions steady when Trash counts change, and prevent Look Around control squeeze.",
+  node_calm_motion_undo_trash_lookaround_v0162_before:
+    "Actionable Undo toasts could expire while hovering or be displaced by passive notices, Trash badge changes shifted Library header actions, and narrow two-column Look Around cards squeezed agent names.",
+  node_calm_motion_undo_trash_lookaround_v0162_after:
+    "Hover or focus to pause Undo timers with actionable-toast priority and responsive reduced-motion handling across Web, Desktop, Android, and iOS (PR #3068), keep Library header actions steady as Trash counts update (PR #3078), and wrap Look Around controls cleanly before agent names clip (PR #3069).",
+  node_mcp_diagnosis_sponsor_confirm_v0162_title:
+    "Human-readable missing MCP diagnosis bar and fail-closed Sponsor skill confirmation",
+  node_mcp_diagnosis_sponsor_confirm_v0162_summary:
+    "Surface a plain-language missing-MCP diagnosis bar inside Room Chat alongside a fail-closed Sponsor skill publish and install confirmation card, with memoized summaries and collision-safe server IDs.",
+  node_mcp_diagnosis_sponsor_confirm_v0162_before:
+    "Missing MCP tool servers surfaced as raw runtime errors without clear remediation, and Sponsor skill publish or install approvals lacked a dedicated fail-closed confirmation card.",
+  node_mcp_diagnosis_sponsor_confirm_v0162_after:
+    "Explain missing MCP tools directly in Room Chat and guard Sponsor skill publish/install approvals behind a fail-closed confirmation card (PR #2736), memoize per-run diagnosis summaries (PR #2970), and prevent server_id collisions, 64-char suffix overflows, and post-truncation retry drift (PR #3006).",
+  node_html_workbench_channel_dock_v0162_title:
+    "HTML preview workbench private MessageChannel, standalone CSP, and docked sidebar actions",
+  node_html_workbench_channel_dock_v0162_summary:
+    "Isolate HTML artifact preview messaging over a private MessageChannel with standalone CSP srcDoc, modal Escape handling, single-pin saving, and docked sidebar action controls.",
+  node_html_workbench_channel_dock_v0162_before:
+    "HTML preview sandboxes relied on shared window messaging and could float or obscure sidebar preview actions while reviewing long artifacts.",
+  node_html_workbench_channel_dock_v0162_after:
+    "Route HTML workbench sandbox communication over a dedicated private MessageChannel with standalone CSP srcDoc, clean modal Escape handling, and single-pin saves (PR #2935), while docking sidebar artifact actions cleanly during workbench previews (PR #2969).",
+  node_library_gallery_cli_parity_v0162_title:
+    "Library Image Gallery UI-CLI parity and permission-scoped restore-all",
+  node_library_gallery_cli_parity_v0162_summary:
+    "Bring full teamhub CLI parity to the Library Image Gallery across TeamHub, contracts, and CLI commands, and scope Web gallery restore-all strictly to accessible active items.",
+  node_library_gallery_cli_parity_v0162_before:
+    "Library Image Gallery management was Web-only without matching teamhub CLI commands, and bulk restore-all needed tighter per-item accessibility scoping.",
+  node_library_gallery_cli_parity_v0162_after:
+    "Inspect, organize, and manage Library Image Gallery items from teamhub CLI with full OpenAPI contract parity (PR #2959), and confine Web gallery restore-all strictly to accessible active items (PR #3005).",
+  node_desktop_dictation_win11_uia_cli_v0162_title:
+    "Desktop dictation capsule zh-CN layout and Windows 11 DirectShow, UIA, and CLI wrapper hardening",
+  node_desktop_dictation_win11_uia_cli_v0162_summary:
+    "Polish Desktop global dictation capsule zh-CN layout and lifecycle while hardening Windows 11 DirectShow capture, persistent DPAPI-sealed UIA focus probes, and Windows CLI wrapper scripts.",
+  node_desktop_dictation_win11_uia_cli_v0162_before:
+    "Desktop global dictation capsule clipped Chinese labels, while Windows 11 users could hit DirectShow FFmpeg device-prefix mismatches, slow UIA cold starts, or broken CLI launchers on paths with % or CJK characters.",
+  node_desktop_dictation_win11_uia_cli_v0162_after:
+    "Refines Desktop dictation capsule zh-CN layout and lifecycle alongside Win11 DirectShow device selection and modern FFmpeg prefix parsing (PR #2957, #3007), adds a persistent UTF-8 Windows UIA probe worker with DPAPI-sealed assembly caching (PR #3055, #3071), and hardens Windows NSIS/cmd CLI wrappers against % expansion, DelayedExpansion hijack, and CJK codepage mismatches (PR #2851, #3064).",
+  node_chaos_qa_r10_security_resilience_v0162_title:
+    "Chaos QA R10 cross-surface security and resilience hardening",
+  node_chaos_qa_r10_security_resilience_v0162_summary:
+    "Close Chaos QA R10 findings across Privacy Airlock Strict mode, mobile relay pinning, Android World Radio transport, Windows/Linux daemon sandboxes, TeamHub skill/git guards, and Web submit locks.",
+  node_chaos_qa_r10_security_resilience_v0162_before:
+    "Adversarial Chaos QA R10 probing uncovered strict-mode Airlock bypass vectors, mobile relay/VPN pairing edge cases, OS-specific path and symlink boundary gaps, and unguarded Web control clicks.",
+  node_chaos_qa_r10_security_resilience_v0162_after:
+    "Closes Privacy Airlock Strict-mode 4-vector bypasses (PR #3076), hardens ComputeMesh 24 GiB UMA/VRAM headroom and Game-Mode recovery (PR #3060), fixes shared mobile/Android/iOS/Web relay pin, loopback, companion UI, Termux, and VPN pair URI bugs (PR #3075) plus Android World Radio HTTPS/DNS/Air-Gap transport (PR #3021), guards Web telemetry and in-flight submit locks (PR #3059, #3052), and tightens Windows DACL/path/junction, Linux Landlock, ExternalGatewayProxy, and TeamHub allowed-tools/ServerFallback boundaries (PR #3017, #3074, #3054, #2966, #3058, #3079, #3072).",
+  node_standalone_gateway_setup_launch_v0163_title:
+    "Standalone local model gateway direct launch from first-run setup",
+  node_standalone_gateway_setup_launch_v0163_summary:
+    "Launch the Desktop standalone local model gateway directly from first-run setup using the bundled runtime, verifying status before Start/Stop and retaining last-confirmed sharing settings across disconnects.",
+  node_standalone_gateway_setup_launch_v0163_before:
+    "Choosing standalone local model gateway during Desktop first-run setup could fail without a workspace or system Node.js, and temporary disconnects could blank sharing settings.",
+  node_standalone_gateway_setup_launch_v0163_after:
+    "Uses the Desktop bundled runtime so first-run setup launches the standalone local model gateway directly without creating a workspace or installing Node.js, checks live status before offering Start or Stop, and keeps last-confirmed sharing settings visible during brief disconnects (PR #3087).",
+  node_localmedia_binding_cua_memory_atomic_v0163_title:
+    "Local media computer_id binding, Windows CUA launcher guards, and atomic memory I/O",
+  node_localmedia_binding_cua_memory_atomic_v0163_summary:
+    "Bind all TeamHub local media endpoints to computer_id, harden Windows CUA indirect launchers and read-only hardlink checks, enforce single-link atomic memory writes, and reclaim failed Skill blobs.",
+  node_localmedia_binding_cua_memory_atomic_v0163_before:
+    "Local media routing, Windows CUA indirect script launchers, memory file handles under concurrent link races, and failed Skill publish staging blobs left narrow cross-boundary gaps.",
+  node_localmedia_binding_cua_memory_atomic_v0163_after:
+    "Enforces computer_id gateway binding across all TeamHub local media endpoints (PR #3085), hardens Windows CUA indirect launchers/run_script and EvaluateReadOnlySweep hardlink checks (PR #3082), enforces single-link bigint handle reads, ADS guards, verified atomic writes, and fail-closed locks in node-services memory (PR #3081), and reclaims staged TeamHub Skill publish blobs on terminal failure (PR #3073).",
+  node_standalone_gateway_mode_readiness_v0164_title:
+    "Standalone gateway confirmed-mode actions, Air-Gapped retry, and zero-shift toolbar",
+  node_standalone_gateway_mode_readiness_v0164_summary:
+    "Gate Desktop standalone gateway mode actions on confirmed gateway mode and the Air-Gapped switch independently on confirmed Air-Gapped state, auto-retry failed reads or missed startup updates on visible polls, and keep toolbar controls steady.",
+  node_standalone_gateway_mode_readiness_v0164_before:
+    "Opening the Desktop standalone gateway console could briefly show full-workspace return buttons before mode confirmation, allow premature Air-Gapped toggles, miss a late startup notification, or shift toolbar buttons as readings loaded.",
+  node_standalone_gateway_mode_readiness_v0164_after:
+    "In Desktop gateway.html, setup and exit mode actions wait for confirmed gateway mode while the Air-Gapped switch independently waits for confirmed Air-Gapped state; visible polls automatically retry failed reads and unsettled startup controls while honoring live events over stale replies, and reserved toolbar space keeps buttons steady as readings load (commits 6cbe0743, c07a2d67).",
+  node_win11_mcpproxy_shadowgit_probe_v0164_title:
+    "Windows mcpproxy stdio allowlist and Win11 shadow-git / lookaroundprobe cancel hardening",
+  node_win11_mcpproxy_shadowgit_probe_v0164_summary:
+    "Enforce Windows stdio env blocklists, key deduplication, and strict command allowlists in mcpproxy while hardening Win11 shadow-git EOL/env handling and lookaroundprobe concurrent cancellation.",
+  node_win11_mcpproxy_shadowgit_probe_v0164_before:
+    "Windows stdio MCP proxies risked case-variant environment injection or lax executable matching, while Win11 shadow-git checkpoints and Look Around probes faced EOL, environment, and cancellation races.",
+  node_win11_mcpproxy_shadowgit_probe_v0164_after:
+    "Tightens Windows mcpproxy stdio environment blocklists, case-insensitive key deduplication, and strict executable allowlists (PR #3086), and hardens Win11 shadow-git EOL/env normalization alongside lookaroundprobe concurrency and cancellation safety (PR #3083).",
+  node_standalone_gateway_live_language_v0165_title:
+    "Standalone gateway in-place language switching, focus stability, and full changelog test coverage",
+  node_standalone_gateway_live_language_v0165_summary:
+    "Switch between English and Simplified Chinese in place inside Desktop standalone gateway Quick Settings, syncing the console and title bar live while keeping panel state, search text, listener uptime, and keyboard focus intact.",
+  node_standalone_gateway_live_language_v0165_before:
+    "Switching languages in the Desktop standalone gateway reloaded the console and title bar, dropping keyboard focus, current panel or search state, and active view continuity.",
+  node_standalone_gateway_live_language_v0165_after:
+    "In Desktop gateway.html and window-manager.ts, Quick Settings switches between English and Simplified Chinese in place across both the console and title bar while keeping the active panel, search query, and listener state running, re-masking any revealed key, rendering hidden lists on demand, and holding keyboard focus and selected state on the rendered language across rapid or retried switches; changelog.test.ts also verifies release history beyond the latest 20 releases (PR #3129, commits 549ebf8b, 1884c351).",
+  node_standalone_gateway_theme_airgap_sync_v0166_title:
+    "Standalone gateway independent themes, Pure Black lock, and unified Air-Gapped Mode labels",
+  node_standalone_gateway_theme_airgap_sync_v0166_summary:
+    "Remember standalone gateway and full workspace themes independently so title bar and page match on restart, preserve true Pure Black under OS Dark Mode, keep rapid Quick Settings switches responsive with rollback on failed save, and unify Air-Gapped Mode naming.",
+  node_standalone_gateway_theme_airgap_sync_v0166_before:
+    "Reopening the standalone gateway could mismatch title-bar and page themes or let OS Dark Mode override Pure Black, rapid theme toggles risked losing focus or stale saves, and the sidebar always showed a stale Local Only notice.",
+  node_standalone_gateway_theme_airgap_sync_v0166_after:
+    "Persists standalone gateway and full workspace appearance separately so the title bar and gateway page match on restart; scopes OS dark media queries to :root:not([data-theme]) so Pure Black stays true #000000 (title bar #07080a) under system Dark Mode; applies rapid Quick Settings theme toggles immediately while preserving keyboard focus and restoring the prior selection if the final save fails; and unifies toolbar and Quick Settings Air-Gapped Mode wording while removing the always-on sidebar Local Only notice (PR #3177, commit 7f5659ef).",
+  node_self_hosted_models_reuse_vlm_recovery_v017_title:
+    "Self-hosted model discovery, read-only directory reuse, and safe VLM fallback",
+  node_self_hosted_models_reuse_vlm_recovery_v017_summary:
+    "Discover and connect self-hosted model endpoints directly in Settings › Models, reuse existing read-only local model folders without copying weights, and recover cleanly to text-only mode if vision loading fails.",
+  node_self_hosted_models_reuse_vlm_recovery_v017_before:
+    "Connecting self-hosted inference endpoints required manual configuration, reusing an existing local model directory risked duplicating multi-gigabyte weights, and vision-encoder failures could block text chat.",
+  node_self_hosted_models_reuse_vlm_recovery_v017_after:
+    "Auto-discovers self-hosted endpoints with isolated routing and separate BYOK/self-hosted queues (PR #2866, commit 6028f591), mounts read-only local model folders without duplicating files, and automatically recovers to text-only mode when VLM loading fails (PR #3350).",
+  node_omlx_wave2_sampling_bench_idle_ttl_v017_title:
+    "Apple silicon oMLX Wave 2 runtime, >64K compaction, LoRA, bench SSE, and idle TTL",
+  node_omlx_wave2_sampling_bench_idle_ttl_v017_summary:
+    "Upgrade the Apple silicon macOS oMLX runtime with model-family sampling, thinking-depth controls, >64K local compaction, cache maintenance, Metal OOM recovery, streaming benchmarks, per-request LoRA, aliases, and per-model idle TTL.",
+  node_omlx_wave2_sampling_bench_idle_ttl_v017_before:
+    "Local oMLX runs lacked model-family sampling presets, smooth >64K compaction, cache probing, streaming throughput benchmarks, per-request LoRA or aliases, and per-model idle unloading caps.",
+  node_omlx_wave2_sampling_bench_idle_ttl_v017_after:
+    "On Apple silicon macOS, adds family sampling profiles, thinking gears, and >64K local compaction (PR #3108); smart selection, cache probe/maintenance, speculative guardrails, and Metal OOM recovery (PR #3164); live bench SSE, per-request LoRA, model aliases, and multimodal embeddings (PR #3278); per-model idle TTL and JIT LRU caps (PR #3302); plus auxiliary pin retry, SSE/overflow, and cross-OS loopback probe hardening (PR #3304, #3342, #3231, #3273).",
+  node_memory_arbiter_24gb_lan_offload_v017_title:
+    "24 GB local memory arbiter, <100ms task-tier failover, and verified LAN peer offload",
+  node_memory_arbiter_24gb_lan_offload_v017_summary:
+    "Coordinate chat, voice, and multimodal workloads under a centralized 24 GB local memory arbiter with event-driven <100ms task-tier failover and verified LAN ComputeMesh peer offload when local compute is busy.",
+  node_memory_arbiter_24gb_lan_offload_v017_before:
+    "Concurrent local chat, speech, and image/video jobs could contend for 24 GB unified memory without centralized lease admission or automatic failover to a verified LAN peer.",
+  node_memory_arbiter_24gb_lan_offload_v017_after:
+    "Enforces centralized 24 GB unified-memory lease admission with worker completion fences and hardened Darwin/multimodal budget guards (PR #3179, #3167, #3308, #3368), adds event-driven <100ms task-tier yield failover in hybrid-router (PR #3298, #3329), and offloads contended requests to verified LAN ComputeMesh peers with loopback and host-NIC SSRF guards (PR #3294, #3343, #3387).",
+  node_privacy_airlock_loopback_strict_hardening_v017_title:
+    "Privacy Airlock live loopback fallback and cross-transport Strict hardening",
+  node_privacy_airlock_loopback_strict_hardening_v017_summary:
+    "Wire live fail-closed loopback local fallback for Privacy Airlock with monotonic security-posture floors, cold-start Air-Gap protection, formal TLA+ Strict-mode verification, and bounded scanner hardening across all transports.",
+  node_privacy_airlock_loopback_strict_hardening_v017_before:
+    "Privacy Airlock lacked a live fail-closed loopback local fallback when cloud egress was blocked, and adversarial Strict-mode probing exposed multi-transport parser and regex CPU-amplification edges.",
+  node_privacy_airlock_loopback_strict_hardening_v017_after:
+    "Routes blocked requests through a live fail-closed loopback local fallback enforcing monotonic host security posture (PR #3281, #3344, #3351), seals cold-start Air-Gap egress (PR #3295), adds a TLA+ Privacy Airlock Strict model with Go trace crosschecks (PR #3244), and closes residual Strict-mode bypasses across all 5 transports while cutting code-identifier false positives and capping scanner CPU (PR #3101, #3180, #3229, #3245, #3280, #3299, #3330, #3361, #3372, #3385).",
+  node_local_plugins_ecosystem_v017_title:
+    "Desktop local plugin architecture for runtimes, OAuth MCP, skills, and channels",
+  node_local_plugins_ecosystem_v017_summary:
+    "Import owner-approved local plugin archives on Desktop to extend local agent runtimes, owner-initiated OAuth MCP connectors, CLI skills, and private messaging channels while keeping credentials strictly local.",
+  node_local_plugins_ecosystem_v017_before:
+    "Extending LingerX with custom local agent runtimes, OAuth-backed MCP connectors, CLI skills, or private messaging channels required hardcoded integrations rather than owner-approved local packages.",
+  node_local_plugins_ecosystem_v017_after:
+    "Imports local plugin archives on Desktop behind explicit owner confirmation and manages them in Settings › Plugins, supporting local runtimes, owner-OAuth MCP connectors, CLI skills, and private channels with credentials kept strictly on-device (PR #2866, commit 3b819d70).",
+  node_mcp_tools_baseline_owner_approval_v017_title:
+    "MCP tools/list baseline verification and Tier C owner approval",
+  node_mcp_tools_baseline_owner_approval_v017_summary:
+    "Persist cryptographic MCP tools/list baseline digests with fail-closed drift detection so first-time activation or unexpected high-risk tool changes require explicit owner approval.",
+  node_mcp_tools_baseline_owner_approval_v017_before:
+    "External MCP servers could silently change or shadow advertised tool definitions between sessions without baseline digest verification or an explicit owner review gate.",
+  node_mcp_tools_baseline_owner_approval_v017_after:
+    "Persists MCP tools/list baseline digests with fail-closed drift guards and Tier C owner approval in Settings › MCP and Room Chat (PR #3239), while closing JSON-RPC multi-frame SSE, cursor-page provenance, tool-shadowing, persisted Reject, and malformed-baseline UI edges (PR #3336, #3371, #3388).",
+  node_desktop_point_chat_recapture_quick_panel_v017_title:
+    "Desktop Point & Chat region recapture and multi-display Quick Panel",
+  node_desktop_point_chat_recapture_quick_panel_v017_summary:
+    "Upgrade Desktop Point & Chat with one-click region recapture or reselection and in-memory Before/After comparison, plus multi-display Quick Panel placement with automatic disconnect fallback.",
+  node_desktop_point_chat_recapture_quick_panel_v017_before:
+    "Point & Chat required starting a brand-new capture to re-check an updated screen region, and Quick Panel lacked multi-monitor placement modes or safe fallback when an external display disconnected.",
+  node_desktop_point_chat_recapture_quick_panel_v017_after:
+    "Desktop-only Point & Chat recaptures the same region or reselects a new one with in-memory Before/After comparison, while Quick Panel follows the cursor, focused window, or a pinned display with automatic fallback and intact drafts, plus display-menu overlap, null-display, and recapture lock fixes (PR #3216, #3391).",
+  node_usage_insights_cache_heatmap_quota_v017_title:
+    "Usage insights: prompt-cache countdown, 53-week heatmap, and opt-in sidebar quota",
+  node_usage_insights_cache_heatmap_quota_v017_summary:
+    "Add an honest prompt-cache expiry countdown in Room Chat, a 53-week activity heatmap and token composition view in Settings › System, and an opt-in sidebar quota tail.",
+  node_usage_insights_cache_heatmap_quota_v017_before:
+    "Users could not tell when an active prompt cache window was about to expire, lacked a long-horizon weekly activity heatmap, and had no optional compact quota indicator in the sidebar.",
+  node_usage_insights_cache_heatmap_quota_v017_after:
+    "Displays an honest prompt-cache expiry countdown beside the chat composer, renders a 53-week activity heatmap and 5-way token composition card in Settings › System, and offers an opt-in sidebar quota tail disabled by default until enabled (PR #2735).",
+  node_library_meetings_full_cli_parity_v017_title:
+    "Full CLI parity for Library and Anarlog Meeting Workspace",
+  node_library_meetings_full_cli_parity_v017_summary:
+    "Bring full teamhub CLI parity to Library (search, storage summary, trash) and Meeting Workspace (memos, transcript edits, speakers, idempotent hide, and on-demand regeneration of unavailable summaries).",
+  node_library_meetings_full_cli_parity_v017_before:
+    "Library search, storage summary, trash management, and Meeting Workspace memos, transcript revisions, speaker edits, and unavailable summary regeneration were only partially accessible from the CLI.",
+  node_library_meetings_full_cli_parity_v017_after:
+    "Exposes full Library search, storage summary, and trash operations in teamhub CLI (PR #3348) alongside Meeting Workspace memos, transcript revisions, speakers, and idempotent hide (PR #3123, #3226), plus Web and CLI regeneration of unavailable meeting summaries (PR #2866, commit 6f15777b).",
+  node_localvault_search_modes_routines_preflight_v017_title:
+    "Local Vault filename vs. content search and automation preflight drafts",
+  node_localvault_search_modes_routines_preflight_v017_summary:
+    "Distinguish Local Vault filename search from indexed content search with explicit index-absent status, and add automation preflight dependency checks with local disabled draft preservation.",
+  node_localvault_search_modes_routines_preflight_v017_before:
+    "Local Vault search blended filename and content queries without signaling an absent index, and editing scheduled automations lacked preflight dependency checks or local draft saving while disabled.",
+  node_localvault_search_modes_routines_preflight_v017_after:
+    "Separates Local Vault filename and indexed content search with honest index-absent degradation and Win11 pagination/path fixes (PR #3192, #3288), while scheduled automations run preflight dependency checks and preserve local disabled drafts before activation (PR #3152).",
+  node_another_me_top_right_notice_canvas_60fps_v017_title:
+    "Another Me top-right arrival card and Live Studio 2D 60fps viewport",
+  node_another_me_top_right_notice_canvas_60fps_v017_summary:
+    "Default Another Me arrival notices to a configurable top-right card, localize pinned chat titles for clearer sidebars, and optimize Live Studio 2D Ops Canvas viewport rendering, trackpad gestures, and scoped SSE sync.",
+  node_another_me_top_right_notice_canvas_60fps_v017_before:
+    "Another Me arrival alerts occupied fixed bottom-edge space without position preference, pinned titles could appear unlocalized, and dense 2D Ops Canvas graphs dropped frames during trackpad zoom and pan.",
+  node_another_me_top_right_notice_canvas_60fps_v017_after:
+    "Defaults Another Me arrival notices to a top-right card with a position selector in Settings › General (PR #3171), localizes pinned chat titles with clearer sidebar typography (PR #3392), and upgrades Live Studio 2D Ops Canvas with a 60fps viewport engine, smoother trackpad pan/zoom, and scoped SSE live sync (PR #3050).",
+  node_doc_preview_origin_staged_shell_updates_v017_title:
+    "Isolated HTTP document preview origin and quit-time staged shell updates",
+  node_doc_preview_origin_staged_shell_updates_v017_summary:
+    "Serve document HTML previews from a dedicated isolated HTTP origin with hardened headers and native web previews, and persist staged Desktop shell updates across restarts to apply cleanly on explicit quit.",
+  node_doc_preview_origin_staged_shell_updates_v017_before:
+    "HTML previews needed stronger cross-origin isolation, native web previews lacked localized retry and progress polish, and staged Desktop shell updates could be lost across restarts or collide with active runtime proxies.",
+  node_doc_preview_origin_staged_shell_updates_v017_after:
+    "Isolates document HTML previews on a dedicated HTTP origin with strict headers and CORS (PR #2866 commit 4bb103e2, PR #3210), hardens native web preview errors and protocol gating (PR #3249), persists staged Desktop shell updates across restarts to apply on quit including macOS Cmd+Q confirmation (PR #2866 commit 38a5ca92, fail-closed proxy guard PR #3126), and verifies Windows staged updater SHA-256, Ed25519, Authenticode, and zip bijection (PR #3214, #3223, #3269).",
+  node_mobile_pulse_brief_vocab_wiki_v017_title:
+    "Android & iOS Personal Pulse Today's Brief, Personal Vocabulary, and Wiki import",
+  node_mobile_pulse_brief_vocab_wiki_v017_summary:
+    "Launch Personal Pulse Today's Brief with interactive curation and undo protection across Android and iOS, alongside mobile Personal Vocabulary management, read-only Personal Wiki import, and decoupled voice languages.",
+  node_mobile_pulse_brief_vocab_wiki_v017_before:
+    "Personal Pulse v2 Today's Brief, Personal Vocabulary editing, read-only Wiki term import, and independent spoken versus summary voice languages were available on Desktop and Web but not yet on native mobile apps.",
+  node_mobile_pulse_brief_vocab_wiki_v017_after:
+    "Delivers native Personal Pulse v2 Today's Brief across Mobile Gateway, Go CoreBridge, Android, and iOS with interactive curation and undo safety (PR #3228), plus mobile Personal Vocabulary, read-only Personal Wiki import, and decoupled spoken/summary voice languages (PR #3247).",
+  node_mobile_edge_sse_streaming_offline_banner_v017_title:
+    "Android & iOS on-device live token streaming and Android offline workspace banner",
+  node_mobile_edge_sse_streaming_offline_banner_v017_summary:
+    "Upgrade Android and iOS on-device AI to live loopback SSE token streaming with responsive cancellation and native model-family chat templates, plus Android offline workspace banner parity and iOS Briefing/APNs hardening.",
+  node_mobile_edge_sse_streaming_offline_banner_v017_before:
+    "Mobile on-device inference buffered full replies without live token-by-token streaming or snappy cancellation, and Android lacked an explicit offline workspace banner when disconnected.",
+  node_mobile_edge_sse_streaming_offline_banner_v017_after:
+    "Ships loopback SSE streaming and native model-family chat templates in shared mobile edgemodel (PR #3285), wires live streaming and cancel UX across Android and iOS with sanitized chat output (PR #3340, #3334), and adds Android OfflineWorkspaceBanner parity alongside iOS Briefing and APNs reliability fixes (PR #3100).",
+  node_cross_device_computer_pin_withdrawal_scrub_v017_title:
+    "Multi-computer target lock, offline draft retention, and zero-leak withdrawal scrub",
+  node_cross_device_computer_pin_withdrawal_scrub_v017_summary:
+    "Pin messages and retained offline drafts to a specific linked computer across Web, Desktop, Android, and iOS, and scrub withdrawn message quotes across drafts, outboxes, searches, attachments, and mobile SQLite caches.",
+  node_cross_device_computer_pin_withdrawal_scrub_v017_before:
+    "Users with multiple linked computers could not lock queued or offline drafts to a specific host, and withdrawing a message could leave stale quotes in drafts, queues, galleries, or mobile local caches.",
+  node_cross_device_computer_pin_withdrawal_scrub_v017_after:
+    "Adds paired-computer target disambiguation and offline draft retention across Web, Desktop, Android, and iOS (PR #3282, #3301), unifies 3-platform pair URI/QR validation (PR #3221), and scrubs retracted quotes and withdrawn queued messages consistently across drafts, outboxes, SQLite caches, search, previews, unreads, galleries, attachments, quiet wakes, reactions, and threads (PR #3219, #3284, #3275, #3339).",
+  node_long_context_compaction_breaker_isolation_v017_title:
+    "Constraint-safe compaction, outbound breaker alerts, visibility defense, and 152nd sync",
+  node_long_context_compaction_breaker_isolation_v017_summary:
+    "Preserve user constraints during long-context compaction with cooldown and 429 fallback, surface outbound breaker alerts with Retry-After timers, unify cross-stack visibility, and land the 152nd upstream sync.",
+  node_long_context_compaction_breaker_isolation_v017_before:
+    "Long-context compaction could drop active constraints or retry without cooldown, outbound denials lacked visible user alerts and Retry-After countdowns, and room/work-item visibility checks varied across surfaces.",
+  node_long_context_compaction_breaker_isolation_v017_after:
+    "Retains user constraints, masks bulky tool outputs, adds failure cooldown with manual retry and privacy-safe 429 fallback (PR #3211, #3341); halts the outbound breaker on explicit denial with alert banners and Retry-After timers (PR #3181, #3289, #3345); adds context-aware local MCP exposure, O(n) tool repair, and streamed large-file reads (PR #3287, #3174); unifies cross-stack visibility, strong ETag/206 attachment downloads, and the 152nd upstream sync at 3b819d702 (PR #3238, #3309, #3310, #3400, #3158, #3365, #3390, #2866).",
 });
 
 const nodeMessages: Record<string, Message<string>> = {

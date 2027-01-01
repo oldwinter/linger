@@ -2,9 +2,11 @@ import { useQuery } from "@tanstack/react-query";
 import { useEffect, useMemo, useRef, useState } from "react";
 
 import { teamHubData } from "@/features/teamhub/teamhub-api";
+import { localExecutionBlocked } from "@/features/local-computer/local-plugin";
 import type {
   TeamHubActorRef,
   TeamHubDocument,
+  TeamHubLocalComputer,
   TeamHubMessage,
   TeamHubRoomMember,
   TeamHubSkillManifest,
@@ -65,6 +67,7 @@ const EMPTY_ROOM_NAMES_BY_ID: Readonly<Record<string, string>> = {};
 const EMPTY_ROOM_DOCUMENTS: TeamHubDocument[] = [];
 const EMPTY_TENANT_AGENTS: TeamHubTenantAgent[] = [];
 const EMPTY_SKILL_MANIFESTS: TeamHubSkillManifest[] = [];
+const SKILL_MANIFEST_VERSION_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$/;
 // Matches TeamHub's 60s post-close acceptance window for live-worker reply
 // persistence retries so late-arriving spoken replies are still recognized.
 const POST_CLOSE_LIVE_REPLY_WINDOW_MS = 60_000;
@@ -116,11 +119,21 @@ export function useRoomChatConversationState({
     pages: onboarding.pages,
   });
   const firstMessageId = orderedMessages[0]?.id;
+  const memoryOnly =
+    room.memory_excluded === true || room.side_chat_kind === "btw";
   const draftScope = useMemo(
-    () => ({ accountId: identity.account.id, roomId, tenantId }),
-    [identity.account.id, roomId, tenantId],
+    () => ({
+      accountId: identity.account.id,
+      roomId,
+      tenantId,
+      memoryOnly,
+    }),
+    [identity.account.id, memoryOnly, roomId, tenantId],
   );
-  const initialDraft = readRoomComposerDraft(draftScope);
+  const initialDraft = useMemo(
+    () => readRoomComposerDraft(draftScope),
+    [draftScope],
+  );
   const currentActorId = identity.actors.find(
     (actor) => actor.tenant_id === tenantId,
   )?.id;
@@ -163,9 +176,14 @@ export function useRoomChatConversationState({
     useDocumentCardMetadata(
       client,
       tenantId,
-      roomDocuments.data?.items ?? EMPTY_ROOM_DOCUMENTS,
+      room.participation !== "left"
+        ? (roomDocuments.data?.items ?? EMPTY_ROOM_DOCUMENTS)
+        : EMPTY_ROOM_DOCUMENTS,
       interactionMessages,
-      { documentsPending: roomDocuments.isPending },
+      {
+        documentsPending:
+          room.participation !== "left" && roomDocuments.isPending,
+      },
     );
   const { documentOptions, documentTitles, skillOptions } =
     useRoomComposerOptions(
@@ -173,14 +191,17 @@ export function useRoomChatConversationState({
       agentDirectory.data?.items ?? EMPTY_TENANT_AGENTS,
       members.items,
       skillManifests.data ?? EMPTY_SKILL_MANIFESTS,
+      localComputers,
       tenantId,
     );
   const directPeerState = projectDirectPeerState(
     room,
     agentDirectory.data?.items,
     agentAvailability.data?.items,
+    localComputers,
   );
   const interactions = useRoomMessageInteractions({
+    memoryOnly: draftScope.memoryOnly,
     accountId: identity.account.id,
     canCompose:
       !room.channel &&
@@ -205,6 +226,11 @@ export function useRoomChatConversationState({
     selectedContextMessages: interactions.selectedContextMessages,
   });
   const conversation = useRoomConversation({
+    onQuoteExpired: (id, body) => {
+      interactions.removeContext(id);
+      if (body !== undefined)
+        interactions.composerRef.current?.replaceBody(body);
+    },
     client,
     composition,
     currentActorId,
@@ -755,6 +781,7 @@ export function useRoomComposerOptions(
   agents: TeamHubTenantAgent[],
   members: TeamHubRoomMember[],
   skillManifests: TeamHubSkillManifest[],
+  localComputers: readonly TeamHubLocalComputer[],
   tenantId: string,
 ) {
   return useMemo(() => {
@@ -785,6 +812,9 @@ export function useRoomComposerOptions(
         manifest,
       ]),
     );
+    const computersById = new Map(
+      localComputers.map((computer) => [computer.computer_id, computer]),
+    );
     for (const agent of agents) {
       if (!agent?.actor?.id || !roomAgentIds.has(agent.actor.id)) {
         continue;
@@ -792,11 +822,13 @@ export function useRoomComposerOptions(
       if (!Array.isArray(agent.skill_bindings)) {
         continue;
       }
+      const seenNames = new Set<string>();
       for (const skill of agent.skill_bindings) {
         if (!skill) continue;
         const manifest = manifestsByIdentity.get(
           `${skill.skill_id}\u0000${skill.manifest_version}`,
         );
+        seenNames.add(skill.name.toLocaleLowerCase());
         skillOptions.push({
           agent: agent.actor,
           description: skill.description ?? manifest?.description,
@@ -807,6 +839,37 @@ export function useRoomComposerOptions(
           structured: true,
         });
       }
+      const computerId =
+        agent.runtime?.placement?.type === "local"
+          ? agent.runtime.placement.computer_id
+          : undefined;
+      if (computerId) {
+        const computer = computersById.get(computerId);
+        if (!computer) continue;
+        for (const plugin of computer.local_plugins ?? []) {
+          if (!plugin.enabled) continue;
+          const manifestVersion =
+            plugin.plugin_version &&
+            SKILL_MANIFEST_VERSION_PATTERN.test(plugin.plugin_version)
+              ? plugin.plugin_version
+              : "1.0.0";
+          for (const skill of plugin.skills ?? []) {
+            if (skill.has_scripts && localExecutionBlocked(computer, plugin))
+              continue;
+            const normalizedName = skill.name.toLocaleLowerCase();
+            if (seenNames.has(normalizedName)) continue;
+            seenNames.add(normalizedName);
+            skillOptions.push({
+              agent: agent.actor,
+              description: skill.description,
+              localOnly: true,
+              manifestVersion,
+              name: skill.name,
+              skillId: `plugin:${plugin.id}:${skill.name}`.slice(0, 128),
+            });
+          }
+        }
+      }
     }
     skillOptions.sort(
       (left, right) =>
@@ -814,5 +877,5 @@ export function useRoomComposerOptions(
         left.agent.display_name.localeCompare(right.agent.display_name),
     );
     return { documentOptions, documentTitles, skillOptions };
-  }, [agents, documents, members, skillManifests, tenantId]);
+  }, [agents, documents, localComputers, members, skillManifests, tenantId]);
 }

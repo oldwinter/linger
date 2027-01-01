@@ -58,6 +58,17 @@ const newMac: LocalComputer = {
 };
 
 describe("Local Computer gate", () => {
+  it.each(["upgrading_v2", "constructor", { id: "ready" }])(
+    "shows the unknown runtime label for %j",
+    async (status) => {
+      renderGate({
+        ...newMac,
+        runtimes: [{ type: "claude", status: status as "unknown", models: [] }],
+      });
+      expect(await screen.findByText("Checking")).toBeVisible();
+    },
+  );
+
   it("covers the product until a Computer runs an AI app, then opens the Another Me Chat", async () => {
     const fixture = await renderShell(newMac);
 
@@ -109,6 +120,12 @@ describe("Local Computer gate", () => {
     const gate = await screen.findByRole("dialog", {
       name: "Connect your computer",
     });
+    expect(
+      await within(gate).findByRole("link", { name: "Manage plugins" }),
+    ).toHaveAttribute(
+      "href",
+      "/t/tenant-northstar/settings/plugins?computer=computer-new-mac",
+    );
     fireEvent.click(
       await within(gate).findByRole("link", { name: "Settings › Models" }),
     );
@@ -473,12 +490,12 @@ describe("Local Computer gate", () => {
     fixture.queryClient.clear();
   });
 
-  it("stays non-dismissible on cancel when onBrowseReadOnly is absent", async () => {
+  function renderGate(computer: LocalComputer) {
     const runtime = createTestTeamHubRuntime();
     runtime.server
       .on("GET", "/v0/tenants/{tenantId}/another-me", () => ({}))
       .on("GET", "/v0/tenants/{tenantId}/local-computers", () => ({
-        items: [newMac],
+        items: [computer],
       }));
     const queryClient = new QueryClient({
       defaultOptions: { queries: { retry: false } },
@@ -508,6 +525,11 @@ describe("Local Computer gate", () => {
       </QueryClientProvider>,
     );
 
+    return onSignOut;
+  }
+
+  it("stays non-dismissible on cancel when onBrowseReadOnly is absent", async () => {
+    const onSignOut = renderGate(newMac);
     const gate = await screen.findByRole("dialog", {
       name: "Connect your computer",
     });

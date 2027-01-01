@@ -185,10 +185,17 @@
     <string name="ondevice_hw_tier_high_mem">大内存就绪</string>
     <string name="ondevice_hw_tier_standard">均衡机型</string>
     <string name="ondevice_hw_tier_constrained">轻量机型</string>
+    <string name="ondevice_hw_tier_engine_needed">待装加速引擎</string>
+    <string name="ondevice_hw_tier_engine_unavailable">加速引擎不可用</string>
     <string name="ondevice_hw_simple_line1_flagship">旗舰级手机算力已就绪，可流畅运行高保真离线对话与本机推理。</string>
     <string name="ondevice_hw_simple_line1_high_mem">本机内存充裕，可流畅运行日常离线对话与本机看图识字。</string>
     <string name="ondevice_hw_simple_line1_standard">适合运行轻快紧凑的端侧模型，全程在本机私密完成回复。</string>
     <string name="ondevice_hw_simple_line1_constrained">建议优先选用极速轻量离线模型，保持手机清凉流畅。</string>
+    <string name="ondevice_hw_simple_line1_flagship_pending">这台手机具备旗舰级算力，安装最新版加速引擎后即可加速离线对话。</string>
+    <string name="ondevice_hw_simple_line1_high_mem_pending">这台手机内存充裕，安装最新版加速引擎后可加速离线对话和本机看图识字。</string>
+    <string name="ondevice_hw_simple_line1_standard_pending">安装最新版加速引擎后，这台手机可以更快地运行小型离线模型。</string>
+    <string name="ondevice_hw_simple_line1_constrained_pending">安装最新版加速引擎后，建议优先选用轻量离线模型，让手机保持流畅。</string>
+    <string name="ondevice_hw_simple_line1_engine_unavailable">这台手机无需加速引擎也能运行兼容的离线模型。</string>
     <string name="ondevice_hw_simple_line2_storage">全程离线可用 · 当前剩余存储空间 %1$s。</string>
     <string name="ondevice_hw_simple_line2_thermal">机身略热 · 已自动平稳调速，保障持久对话体验。</string>
     <string name="ondevice_hw_simple_pack_cta">启用手机加速引擎</string>
@@ -225,6 +232,7 @@
     <string name="ondevice_hw_pack_retry_btn">重试</string>
     <string name="ondevice_hw_vulkan_fallback_notice">当前机型已启用 Vulkan 安全回退，推理将走 CPU 加速以确保稳定。</string>
     <string name="ondevice_hw_api_below_notice">加速原生引擎包需要 Android 10+（API 29），当前机型仍可使用 LiteRT-LM 通道。</string>
+    <string name="ondevice_hw_api_below_simple_notice">此模型需要 Android 10 及以上系统，请改选本机兼容的其他模型。</string>
     <string name="ondevice_hw_thermal_nominal">凉爽</string>
     <string name="ondevice_hw_thermal_warm">微热</string>
     <string name="ondevice_hw_thermal_throttled">过热</string>
@@ -431,6 +439,11 @@
     <string name="ondevice_launch_preflight_ufs_untested_simple">尚未检测存储速度，仍可继续加载使用。</string>
     <string name="ondevice_launch_preflight_ufs_expert_fmt">%1$s（%2$d MB/s）</string>
     <string name="ondevice_launch_preflight_ufs_untested_expert">闪存读速：尚未测速（建议先测速以评估流式读速预期）</string>
+    <string name="ondevice_launch_preflight_api_title">系统版本</string>
+    <string name="ondevice_model_api_unsupported_badge_simple">需 Android 10+</string>
+    <string name="ondevice_model_api_unsupported_badge_expert">需 Android 10+（API 29）</string>
+    <string name="ondevice_model_needs_pack_badge_simple">需先安装加速组件</string>
+    <string name="ondevice_model_needs_pack_badge_expert">需安装 %1$s</string>
     <string name="ondevice_launch_preflight_continue_btn">知情并继续加载</string>
     <string name="ondevice_launch_preflight_free_cache_simple">先释放当前模型内存</string>
     <string name="ondevice_launch_preflight_free_cache_expert">释放缓存 / 卸载当前模型</string>
@@ -453,6 +466,19 @@
     <string name="ondevice_pack_sig_pending_fmt">安装时校验 %1$d KB 页对齐与签名</string>
     <string name="ondevice_pack_missing_moe_simple">启用离线加速组件后，即可更流畅地运行大型离线模型。</string>
     <string name="ondevice_pack_missing_moe_expert">运行二期 MoE 模型需安装 %1$s v%2$s（%3$d KB ELF 页对齐 · 已签名）。</string>
+    <string name="ondevice_pack_missing_simple_title">需要安装离线加速组件</string>
+    <string name="ondevice_pack_missing_simple_body">安装离线加速组件后，即可在手机上加载并运行本机离线模型。</string>
+    <string name="ondevice_pack_missing_expert_title">需要安装加速引擎包</string>
+    <string name="ondevice_pack_missing_expert_body">运行 LingerFast（GGUF）本机模型需先安装 %1$s v%2$s（%3$d KB ELF 页对齐 · 已签名）。</string>
+    <string name="ondevice_pack_installing_expert_busy">正在安装 %1$s v%2$s…</string>
+    <string name="ondevice_pack_removing_simple_title">正在移除加速组件</string>
+    <string name="ondevice_pack_removing_simple_body">移除组件后，离线加速将暂时不可用。</string>
+    <string name="ondevice_pack_removing_simple_busy">正在移除离线加速组件…</string>
+    <string name="ondevice_pack_removing_expert_title">正在移除加速引擎包</string>
+    <string name="ondevice_pack_removing_expert_body">正在从此设备移除 %1$s…</string>
+    <string name="ondevice_pack_removing_expert_busy">正在移除 %1$s…</string>
+    <string name="ondevice_pack_load_failed_simple_body">离线加速组件启动失败，请重新安装后再试。</string>
+    <string name="ondevice_pack_load_failed_expert_body">原生加速引擎包（%1$s）初始化失败，请重新安装后再试。</string>
 
     <!-- Live HUD Phase 2: Flash-MoE / Speculative / Elastic Memory Self-Protection -->
     <string name="ondevice_hud_simple_memory_protected">已自动释放部分缓存 · 保持手机流畅</string>
@@ -524,6 +550,7 @@
     <string name="ondevice_engram_preflight_title_simple">低内存闪存加速</string>
     <string name="ondevice_engram_active_simple">已开启低内存闪存加速</string>
     <string name="ondevice_engram_upgrade_simple">升级加速组件可进一步省内存</string>
+    <string name="ondevice_engram_missing_simple">安装加速组件可进一步省内存</string>
     <string name="ondevice_engram_preflight_title_expert">IQ4_NL Engram UFS 闪存卸载</string>
     <string name="ondevice_engram_active_expert_fmt">已开启原生 IQ4_NL Engram UFS 闪存卸载（ABI v3 · v%1$s）</string>
     <string name="ondevice_engram_upgrade_expert_fmt">当前加速包为 v%1$s（ABI v2）· 升级至 v%2$s 开启原生低内存卸载</string>

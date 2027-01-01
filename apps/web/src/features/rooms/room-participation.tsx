@@ -9,6 +9,7 @@ import { useT } from "@/i18n/use-translation";
 import { ChatComposerNotice, ChatSoftBanner } from "./chat/chat-notice-bar";
 import { chatMessages } from "./chat/chat.messages";
 import {
+  roomDocumentsQueryKey,
   roomQueryKey,
   withRoomCapabilities,
   roomQueryOptions,
@@ -29,6 +30,16 @@ export function useRoomParticipation(room: TeamHubRoom) {
         }),
       ),
     onSuccess: async (updated) => {
+      queryClient.removeQueries({
+        exact: true,
+        queryKey: roomDocumentsQueryKey(room.tenant_id, room.id),
+      });
+      if (updated.id !== room.id) {
+        queryClient.removeQueries({
+          exact: true,
+          queryKey: roomDocumentsQueryKey(room.tenant_id, updated.id),
+        });
+      }
       queryClient.setQueryData<TeamHubRoom>(
         roomQueryKey(room.tenant_id, updated.id),
         (current) => withRoomCapabilities(updated, current),

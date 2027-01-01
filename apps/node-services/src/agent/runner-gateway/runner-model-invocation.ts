@@ -113,6 +113,7 @@ export class RunnerModelInvokeUnavailableError extends RunnerGatewayError {
   constructor(
     message: string,
     readonly readiness?: {
+      readonly computerId?: string;
       readonly runtimeType: RunnerModelInvokeRequest["runtimeType"];
       readonly availability: ModelInvokeAvailability;
     },
@@ -544,7 +545,7 @@ export class RunnerModelInvocation {
           : runtimeType === "antigravity"
             ? "Antigravity is not ready for background model calls. Update the Local Computer and check that Antigravity is ready."
             : `Local Computer Runtime ${runtimeType} is not ready`,
-        { runtimeType, availability },
+        { computerId, runtimeType, availability },
       );
     }
   }

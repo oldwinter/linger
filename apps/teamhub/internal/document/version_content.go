@@ -7,6 +7,7 @@ import (
 	"errors"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 )
 
 type VersionContent struct {
@@ -15,7 +16,7 @@ type VersionContent struct {
 }
 
 func (s *Service) GetVersion(ctx context.Context, accountID, versionID string) (Version, error) {
-	content, err := s.loadAccessibleVersion(ctx, accountID, versionID)
+	content, err := s.GetVersionDownload(ctx, accountID, versionID)
 	return content.Version, err
 }
 
@@ -23,7 +24,7 @@ func (s *Service) GetVersionContent(ctx context.Context, accountID, versionID st
 	if s.objects == nil {
 		return VersionContent{}, ErrObjectStoreUnavailable
 	}
-	content, err := s.loadAccessibleVersion(ctx, accountID, versionID)
+	content, err := s.GetVersionDownload(ctx, accountID, versionID)
 	if err != nil {
 		return VersionContent{}, err
 	}
@@ -66,7 +67,9 @@ func (s *Service) GetTenantVersionContent(ctx context.Context, tenantID, version
 	return content, nil
 }
 
-func (s *Service) loadAccessibleVersion(ctx context.Context, accountID, versionID string) (VersionContent, error) {
+// GetVersionDownload authorizes the Version and resolves its immutable metadata
+// without touching storage, so conditional requests can finish before opening it.
+func (s *Service) GetVersionDownload(ctx context.Context, accountID, versionID string) (VersionContent, error) {
 	if accountID == "" || versionID == "" {
 		return VersionContent{}, ErrInvalidInput
 	}
@@ -89,9 +92,23 @@ func (s *Service) loadAccessibleVersion(ctx context.Context, accountID, versionI
 	if documentValue.Status != "active" || !documentValue.Capabilities.Read {
 		return VersionContent{}, ErrNotFound
 	}
-	var objectKey string
-	if err := tx.QueryRow(ctx, `SELECT content_object_id FROM document_versions
-		WHERE id=$1 AND document_id=$2`, versionID, version.DocumentID).Scan(&objectKey); err != nil {
+	access := store.GetAccessibleVersionObjectKeyParams{
+		VersionID: versionID, DocumentID: version.DocumentID, ActorID: documentValue.currentActorID,
+		HasIndependentGrant: documentValue.isEffectiveOwner || documentValue.AccessV2.ContentRole == "owner",
+	}
+	for _, source := range documentValue.From {
+		switch source.BindingKind {
+		case "room":
+			access.MemberRoomIds = append(access.MemberRoomIds, source.ContextID)
+		case "task", "wiki_source", "wiki_page":
+			access.HasIndependentGrant = true
+		}
+	}
+	objectKey, err := store.New(tx).GetAccessibleVersionObjectKey(ctx, access)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return VersionContent{}, ErrNotFound
+	}
+	if err != nil {
 		return VersionContent{}, err
 	}
 	if err := tx.Commit(ctx); err != nil {

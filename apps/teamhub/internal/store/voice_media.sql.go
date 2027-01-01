@@ -597,24 +597,25 @@ func (q *Queries) CreateCaptureMediaRange(ctx context.Context, arg CreateCapture
 const createLiveKitCaptureSession = `-- name: CreateLiveKitCaptureSession :one
 WITH voice AS (
   SELECT session.id, session.tenant_id, session.room_id, session.created_by_actor_id, session.status, session.provider_room_name, session.participant_identity, session.credential_generation, session.last_failure_code, session.created_at, session.updated_at, session.closed_at, session.latest_partial_text, session.latest_partial_start_offset_ms, session.latest_partial_end_offset_ms, session.latest_partial_updated_at, session.last_input_started_ms, session.last_input_ended_ms, session.purpose, session.auth_session_id, session.live_agent_actor_id, session.live_lease_until, session.next_media_epoch, session.speech_config, session.client, session.status_changed_at
-  FROM voice_sessions session
-  JOIN actors caller
-    ON caller.id=session.created_by_actor_id
-   AND caller.account_id=$3::text
-   AND caller.kind='human'
-  JOIN active_room_members membership
-    ON membership.room_id=session.room_id AND membership.actor_id=caller.id
-  WHERE session.id=$4::text
-    AND session.room_id=$5::text
-    AND session.status IN ('provisioning','connected','reconnecting')
-    AND session.purpose='hardware_control'
+  FROM public.voice_sessions session
+  JOIN public.rooms room ON room.id=session.room_id AND room.tenant_id=session.tenant_id
+   AND room.deleted_at IS NULL AND room.deletion_started_at IS NULL
+  JOIN public.rooms access_room ON access_room.id=COALESCE(room.parent_room_id, room.id)
+   AND access_room.tenant_id=room.tenant_id AND access_room.parent_room_id IS NULL
+   AND access_room.deleted_at IS NULL AND access_room.deletion_started_at IS NULL
+  JOIN public.actors caller ON caller.id=session.created_by_actor_id AND caller.tenant_id=session.tenant_id
+   AND caller.account_id=$3::text AND caller.kind='human'
+  JOIN public.room_members membership ON membership.tenant_id=session.tenant_id
+   AND membership.room_id=access_room.id AND membership.actor_id=caller.id
+  WHERE session.id=$4::text AND session.room_id=$5::text
+    AND session.status IN ('provisioning','connected','reconnecting') AND session.purpose='hardware_control'
+    AND (room.side_chat_kind<>'btw' OR room.owner_human_actor_id=caller.id)
+    AND (access_room.side_chat_kind<>'btw' OR access_room.owner_human_actor_id=caller.id)
+    AND NOT EXISTS (SELECT 1 FROM public.room_member_states departed WHERE departed.room_id=membership.room_id AND departed.actor_id=membership.actor_id AND departed.participation_epoch_id=membership.membership_epoch_id AND departed.left_at IS NOT NULL)
+    AND NOT EXISTS (SELECT 1 FROM public.enterprise_memberships em WHERE em.tenant_id=caller.tenant_id AND em.status IN ('suspended','offboarded') AND (em.actor_id=caller.id OR (caller.account_id IS NOT NULL AND em.account_id=caller.account_id)))
 )
-INSERT INTO capture_sessions(
-  id,tenant_id,room_id,created_by_actor_id,status,
-  voice_session_id,transcript_start_offset_ms,requested_transcript_start_offset_ms
-)
-SELECT $1::text,voice.tenant_id,voice.room_id,voice.created_by_actor_id,
-  'starting',voice.id,$2::bigint,$2::bigint
+INSERT INTO capture_sessions(id,tenant_id,room_id,created_by_actor_id,status,voice_session_id,transcript_start_offset_ms,requested_transcript_start_offset_ms)
+SELECT $1::text,voice.tenant_id,voice.room_id,voice.created_by_actor_id,'starting',voice.id,$2::bigint,$2::bigint
 FROM voice
 RETURNING id, tenant_id, room_id, created_by_actor_id, status, created_at, updated_at, transcript_start_offset_ms, transcript_end_offset_ms, document_id, document_version_id, transcript_document_id, transcript_document_version_id, voice_session_id, transcript_integrity_lost, source_audio_document_id, source_audio_document_version_id, transcript_recovered_at, requested_transcript_start_offset_ms, voice_completion_attempts, voice_completion_failed_at, voice_completion_failure_code, staging_deleted_at, stop_requested_at, materialize_requested_at, materialize_attempts, materialize_retry_at, transcript_recovery_status, transcript_recovery_progress_ms, transcript_recovery_total_ms, transcript_recovery_failures, transcript_recovery_failure_code, transcript_recovery_retry_at, hidden_at, quick_notes_state, quick_notes, quick_notes_memo_fused, calendar_series_id, base_timeline_duration_ms, audio_deleted_at, audio_deletion_last_error, audio_deletion_failed_at, audio_deletion_next_retry_at, audio_deletion_attempts, audio_deleted_object_keys, retranscribe_count, last_retranscribed_at
 `
@@ -748,32 +749,27 @@ func (q *Queries) CreateVoiceMediaEpoch(ctx context.Context, arg CreateVoiceMedi
 
 const createVoiceSession = `-- name: CreateVoiceSession :one
 WITH authority AS (
-  SELECT room.tenant_id,caller.id AS actor_id
-  FROM rooms room
-  JOIN actors caller
-    ON caller.tenant_id=room.tenant_id
-   AND caller.account_id=$9::text
-   AND caller.kind='human'
-  JOIN active_room_members membership
-    ON membership.room_id=room.id AND membership.actor_id=caller.id
-  WHERE room.id=$2::text AND room.deleted_at IS NULL
-    -- External IM Channel Rooms are view-only mirrors and never host voice.
+  SELECT room.tenant_id, caller.id AS actor_id
+  FROM public.rooms room
+  JOIN public.rooms access_room ON access_room.id=COALESCE(room.parent_room_id, room.id)
+   AND access_room.tenant_id=room.tenant_id AND access_room.parent_room_id IS NULL
+   AND access_room.deleted_at IS NULL AND access_room.deletion_started_at IS NULL
+  JOIN public.actors caller ON caller.tenant_id=room.tenant_id
+   AND caller.account_id=$9::text AND caller.kind='human'
+  JOIN public.room_members membership ON membership.tenant_id=room.tenant_id
+   AND membership.room_id=access_room.id AND membership.actor_id=caller.id
+  WHERE room.id=$2::text AND room.deleted_at IS NULL AND room.deletion_started_at IS NULL
     AND room.channel_kind IS NULL
-    -- Dictation sends ordinary chat Messages, so any member Room accepts it
-    -- except an Agent direct Room whose Agent is no longer active.
+    AND (room.side_chat_kind<>'btw' OR room.owner_human_actor_id=caller.id)
+    AND (access_room.side_chat_kind<>'btw' OR access_room.owner_human_actor_id=caller.id)
+    AND NOT EXISTS (SELECT 1 FROM public.room_member_states departed WHERE departed.room_id=membership.room_id AND departed.actor_id=membership.actor_id AND departed.participation_epoch_id=membership.membership_epoch_id AND departed.left_at IS NOT NULL)
+    AND NOT EXISTS (SELECT 1 FROM public.enterprise_memberships em WHERE em.tenant_id=caller.tenant_id AND em.status IN ('suspended','offboarded') AND (em.actor_id=caller.id OR (caller.account_id IS NOT NULL AND em.account_id=caller.account_id)))
     AND ($5::text='hardware_control'
       OR coalesce(room.direct_agent_actor_id,room.channel_agent_actor_id) IS NULL
-      OR EXISTS (SELECT 1 FROM agent_registrations registration
-        WHERE registration.actor_id=coalesce(room.direct_agent_actor_id,room.channel_agent_actor_id)
-          AND registration.tenant_id=room.tenant_id AND registration.status='active'))
+      OR EXISTS (SELECT 1 FROM public.agent_registrations registration WHERE registration.actor_id=coalesce(room.direct_agent_actor_id,room.channel_agent_actor_id) AND registration.tenant_id=room.tenant_id AND registration.status='active'))
 )
-INSERT INTO voice_sessions(
-  id,tenant_id,room_id,created_by_actor_id,status,provider_room_name,participant_identity,
-  purpose,auth_session_id,client,speech_config
-)
-SELECT $1::text,authority.tenant_id,$2::text,authority.actor_id,
-  'provisioning',$3::text,$4::text,
-  $5::text,$6::text,$7::text,$8::jsonb
+INSERT INTO voice_sessions(id,tenant_id,room_id,created_by_actor_id,status,provider_room_name,participant_identity,purpose,auth_session_id,client,speech_config)
+SELECT $1::text,authority.tenant_id,$2::text,authority.actor_id,'provisioning',$3::text,$4::text,$5::text,$6::text,$7::text,$8::jsonb
 FROM authority
 RETURNING id, tenant_id, room_id, created_by_actor_id, status, provider_room_name, participant_identity, credential_generation, last_failure_code, created_at, updated_at, closed_at, latest_partial_text, latest_partial_start_offset_ms, latest_partial_end_offset_ms, latest_partial_updated_at, last_input_started_ms, last_input_ended_ms, purpose, auth_session_id, live_agent_actor_id, live_lease_until, next_media_epoch, speech_config, client, status_changed_at
 `
@@ -1370,14 +1366,30 @@ func (q *Queries) FreezeTranscriptOnlyVoiceTranscript(ctx context.Context, id st
 
 const getActiveLiveKitCaptureForAccountRoom = `-- name: GetActiveLiveKitCaptureForAccountRoom :one
 SELECT capture.id, capture.tenant_id, capture.room_id, capture.created_by_actor_id, capture.status, capture.created_at, capture.updated_at, capture.transcript_start_offset_ms, capture.transcript_end_offset_ms, capture.document_id, capture.document_version_id, capture.transcript_document_id, capture.transcript_document_version_id, capture.voice_session_id, capture.transcript_integrity_lost, capture.source_audio_document_id, capture.source_audio_document_version_id, capture.transcript_recovered_at, capture.requested_transcript_start_offset_ms, capture.voice_completion_attempts, capture.voice_completion_failed_at, capture.voice_completion_failure_code, capture.staging_deleted_at, capture.stop_requested_at, capture.materialize_requested_at, capture.materialize_attempts, capture.materialize_retry_at, capture.transcript_recovery_status, capture.transcript_recovery_progress_ms, capture.transcript_recovery_total_ms, capture.transcript_recovery_failures, capture.transcript_recovery_failure_code, capture.transcript_recovery_retry_at, capture.hidden_at, capture.quick_notes_state, capture.quick_notes, capture.quick_notes_memo_fused, capture.calendar_series_id, capture.base_timeline_duration_ms, capture.audio_deleted_at, capture.audio_deletion_last_error, capture.audio_deletion_failed_at, capture.audio_deletion_next_retry_at, capture.audio_deletion_attempts, capture.audio_deleted_object_keys, capture.retranscribe_count, capture.last_retranscribed_at
-FROM capture_sessions capture
-JOIN actors caller
-  ON caller.id=capture.created_by_actor_id
- AND caller.account_id=$1::text
- AND caller.kind='human'
-JOIN active_room_members membership
-  ON membership.room_id=capture.room_id AND membership.actor_id=caller.id
+FROM public.capture_sessions capture
+JOIN public.rooms room ON room.id=capture.room_id AND room.tenant_id=capture.tenant_id
+ AND room.deleted_at IS NULL AND room.deletion_started_at IS NULL
+JOIN public.rooms access_room ON access_room.id=COALESCE(room.parent_room_id, room.id)
+ AND access_room.tenant_id=room.tenant_id AND access_room.parent_room_id IS NULL
+ AND access_room.deleted_at IS NULL AND access_room.deletion_started_at IS NULL
+JOIN public.actors caller ON caller.id=capture.created_by_actor_id AND caller.tenant_id=capture.tenant_id
+ AND caller.account_id=$1::text AND caller.kind='human'
+JOIN public.room_members membership ON membership.tenant_id=capture.tenant_id
+ AND membership.room_id=access_room.id AND membership.actor_id=caller.id
+LEFT JOIN public.room_membership_event_floors parent_floor ON parent_floor.membership_epoch_id=membership.membership_epoch_id AND parent_floor.room_id=access_room.id
+LEFT JOIN public.room_membership_event_floors room_floor ON room_floor.membership_epoch_id=membership.membership_epoch_id AND room_floor.room_id=room.id
 WHERE capture.room_id=$2::text
+  AND capture.hidden_at IS NULL
+  AND (room.side_chat_kind<>'btw' OR room.owner_human_actor_id=caller.id)
+  AND (access_room.side_chat_kind<>'btw' OR access_room.owner_human_actor_id=caller.id)
+  AND NOT EXISTS (SELECT 1 FROM public.room_member_states departed WHERE departed.room_id=membership.room_id AND departed.actor_id=membership.actor_id AND departed.participation_epoch_id=membership.membership_epoch_id AND departed.left_at IS NOT NULL)
+  AND NOT EXISTS (SELECT 1 FROM public.enterprise_memberships em WHERE em.tenant_id=caller.tenant_id AND em.status IN ('suspended','offboarded') AND (em.actor_id=caller.id OR (caller.account_id IS NOT NULL AND em.account_id=caller.account_id)))
+  AND ((coalesce(parent_floor.floor_room_seq,0)=0 AND coalesce(room_floor.floor_room_seq,0)=0)
+    OR (NOT EXISTS (SELECT 1 FROM public.room_member_states pd WHERE pd.room_id=membership.room_id AND pd.actor_id=membership.actor_id AND pd.left_at IS NOT NULL AND pd.participation_epoch_id IS DISTINCT FROM membership.membership_epoch_id)
+      AND NOT EXISTS (SELECT 1 FROM public.room_events pr WHERE pr.room_id=membership.room_id AND pr.tenant_id=membership.tenant_id AND pr.event_type='room.member.removed' AND pr.resource_id=membership.actor_id AND pr.room_seq<=coalesce(parent_floor.floor_room_seq,0))
+      AND NOT EXISTS (SELECT 1 FROM public.room_events pl WHERE pl.room_id=membership.room_id AND pl.tenant_id=membership.tenant_id AND pl.event_type='room.participation.changed' AND pl.resource_id=membership.actor_id AND pl.payload->>'status'='left' AND pl.room_seq<=coalesce(parent_floor.floor_room_seq,0))
+      AND NOT EXISTS (SELECT 1 FROM public.room_events pa WHERE pa.room_id=membership.room_id AND pa.tenant_id=membership.tenant_id AND pa.event_type='room.member.added' AND pa.resource_id=membership.actor_id OFFSET 1 LIMIT 1))
+    OR (CASE WHEN coalesce(room_floor.floor_room_seq,0)>0 THEN COALESCE((SELECT cap_ev.room_seq>coalesce(room_floor.floor_room_seq,0) FROM public.room_events cap_ev WHERE cap_ev.room_id=capture.room_id AND cap_ev.tenant_id=capture.tenant_id AND cap_ev.event_type='capture.session.changed' AND cap_ev.payload->>'status'='starting' AND cap_ev.resource_id=capture.id ORDER BY cap_ev.room_seq ASC LIMIT 1),capture.created_at>=membership.joined_at) ELSE capture.created_at>=membership.joined_at END))
   AND (capture.status IN ('starting','recording','finalizing','recovering') OR (capture.status='finalized' AND capture.transcript_document_version_id IS NULL AND capture.voice_completion_failed_at IS NULL))
 ORDER BY (capture.status IN ('starting','recording')) DESC,(capture.status='finalizing') DESC,capture.created_at DESC
 LIMIT 1
@@ -1507,22 +1519,33 @@ func (q *Queries) GetActiveLiveKitCaptureForVoiceSession(ctx context.Context, vo
 
 const getActiveRecordingSessionForAuthSessionRoom = `-- name: GetActiveRecordingSessionForAuthSessionRoom :one
 SELECT voice.id, voice.tenant_id, voice.room_id, voice.created_by_actor_id, voice.status, voice.provider_room_name, voice.participant_identity, voice.credential_generation, voice.last_failure_code, voice.created_at, voice.updated_at, voice.closed_at, voice.latest_partial_text, voice.latest_partial_start_offset_ms, voice.latest_partial_end_offset_ms, voice.latest_partial_updated_at, voice.last_input_started_ms, voice.last_input_ended_ms, voice.purpose, voice.auth_session_id, voice.live_agent_actor_id, voice.live_lease_until, voice.next_media_epoch, voice.speech_config, voice.client, voice.status_changed_at
-FROM voice_sessions voice
-JOIN actors caller
-  ON caller.id=voice.created_by_actor_id
- AND caller.account_id=$1::text
- AND caller.kind='human'
-JOIN active_room_members membership
-  ON membership.room_id=voice.room_id AND membership.actor_id=caller.id
+FROM public.voice_sessions voice
+JOIN public.rooms room ON room.id=voice.room_id AND room.tenant_id=voice.tenant_id
+ AND room.deleted_at IS NULL AND room.deletion_started_at IS NULL
+JOIN public.rooms access_room ON access_room.id=COALESCE(room.parent_room_id, room.id)
+ AND access_room.tenant_id=room.tenant_id AND access_room.parent_room_id IS NULL
+ AND access_room.deleted_at IS NULL AND access_room.deletion_started_at IS NULL
+JOIN public.actors caller ON caller.id=voice.created_by_actor_id AND caller.tenant_id=voice.tenant_id
+ AND caller.account_id=$1::text AND caller.kind='human'
+JOIN public.room_members membership ON membership.tenant_id=voice.tenant_id
+ AND membership.room_id=access_room.id AND membership.actor_id=caller.id
+LEFT JOIN public.room_membership_event_floors parent_floor ON parent_floor.membership_epoch_id=membership.membership_epoch_id AND parent_floor.room_id=access_room.id
+LEFT JOIN public.room_membership_event_floors room_floor ON room_floor.membership_epoch_id=membership.membership_epoch_id AND room_floor.room_id=room.id
 WHERE voice.room_id=$2::text
   AND voice.auth_session_id=$3::text
   AND voice.purpose='hardware_control'
   AND voice.status IN ('provisioning','connected','reconnecting')
-  AND NOT EXISTS (
-    SELECT 1 FROM capture_sessions capture
-    WHERE capture.voice_session_id=voice.id
-      AND capture.status='finalizing'
-  )
+  AND (room.side_chat_kind<>'btw' OR room.owner_human_actor_id=caller.id)
+  AND (access_room.side_chat_kind<>'btw' OR access_room.owner_human_actor_id=caller.id)
+  AND NOT EXISTS (SELECT 1 FROM public.room_member_states departed WHERE departed.room_id=membership.room_id AND departed.actor_id=membership.actor_id AND departed.participation_epoch_id=membership.membership_epoch_id AND departed.left_at IS NOT NULL)
+  AND NOT EXISTS (SELECT 1 FROM public.enterprise_memberships em WHERE em.tenant_id=caller.tenant_id AND em.status IN ('suspended','offboarded') AND (em.actor_id=caller.id OR (caller.account_id IS NOT NULL AND em.account_id=caller.account_id)))
+  AND ((coalesce(parent_floor.floor_room_seq,0)=0 AND coalesce(room_floor.floor_room_seq,0)=0)
+    OR (NOT EXISTS (SELECT 1 FROM public.room_member_states pd WHERE pd.room_id=membership.room_id AND pd.actor_id=membership.actor_id AND pd.left_at IS NOT NULL AND pd.participation_epoch_id IS DISTINCT FROM membership.membership_epoch_id)
+      AND NOT EXISTS (SELECT 1 FROM public.room_events pr WHERE pr.room_id=membership.room_id AND pr.tenant_id=membership.tenant_id AND pr.event_type='room.member.removed' AND pr.resource_id=membership.actor_id AND pr.room_seq<=coalesce(parent_floor.floor_room_seq,0))
+      AND NOT EXISTS (SELECT 1 FROM public.room_events pl WHERE pl.room_id=membership.room_id AND pl.tenant_id=membership.tenant_id AND pl.event_type='room.participation.changed' AND pl.resource_id=membership.actor_id AND pl.payload->>'status'='left' AND pl.room_seq<=coalesce(parent_floor.floor_room_seq,0))
+      AND NOT EXISTS (SELECT 1 FROM public.room_events pa WHERE pa.room_id=membership.room_id AND pa.tenant_id=membership.tenant_id AND pa.event_type='room.member.added' AND pa.resource_id=membership.actor_id OFFSET 1 LIMIT 1))
+    OR voice.created_at>=membership.joined_at)
+  AND NOT EXISTS (SELECT 1 FROM public.capture_sessions capture WHERE capture.voice_session_id=voice.id AND (capture.status='finalizing' OR (capture.status IN ('starting','recording') AND capture.hidden_at IS NOT NULL)))
 `
 
 type GetActiveRecordingSessionForAuthSessionRoomParams struct {
@@ -1531,10 +1554,6 @@ type GetActiveRecordingSessionForAuthSessionRoomParams struct {
 	AuthSessionID string `json:"auth_session_id"`
 }
 
-// The recording window resumes only this login session's recording session;
-// a dictation session is never reused for a recording, and a session whose
-// Capture is already finalizing belongs to background drain rather than a new
-// foreground recording.
 func (q *Queries) GetActiveRecordingSessionForAuthSessionRoom(ctx context.Context, arg GetActiveRecordingSessionForAuthSessionRoomParams) (VoiceSession, error) {
 	row := q.db.QueryRow(ctx, getActiveRecordingSessionForAuthSessionRoom, arg.AccountID, arg.RoomID, arg.AuthSessionID)
 	var i VoiceSession
@@ -1955,19 +1974,23 @@ func (q *Queries) GetVoiceMediaPolicyForAccount(ctx context.Context, arg GetVoic
 
 const getVoiceRuntimeSessionContext = `-- name: GetVoiceRuntimeSessionContext :one
 SELECT voice.id, voice.tenant_id, voice.room_id, voice.created_by_actor_id, voice.status, voice.provider_room_name, voice.participant_identity, voice.credential_generation, voice.last_failure_code, voice.created_at, voice.updated_at, voice.closed_at, voice.latest_partial_text, voice.latest_partial_start_offset_ms, voice.latest_partial_end_offset_ms, voice.latest_partial_updated_at, voice.last_input_started_ms, voice.last_input_ended_ms, voice.purpose, voice.auth_session_id, voice.live_agent_actor_id, voice.live_lease_until, voice.next_media_epoch, voice.speech_config, voice.client, voice.status_changed_at,actor.account_id
-FROM voice_sessions voice
-JOIN actors actor
-  ON actor.id=voice.created_by_actor_id AND actor.tenant_id=voice.tenant_id AND actor.kind='human'
-JOIN active_room_members member ON member.room_id=voice.room_id AND member.actor_id=actor.id
-JOIN rooms room ON room.id=voice.room_id AND room.deleted_at IS NULL
+FROM public.voice_sessions voice
+JOIN public.rooms room ON room.id=voice.room_id AND room.tenant_id=voice.tenant_id
+ AND room.deleted_at IS NULL AND room.deletion_started_at IS NULL
+JOIN public.rooms access_room ON access_room.id=COALESCE(room.parent_room_id, room.id)
+ AND access_room.tenant_id=room.tenant_id AND access_room.parent_room_id IS NULL
+ AND access_room.deleted_at IS NULL AND access_room.deletion_started_at IS NULL
+JOIN public.actors actor ON actor.id=voice.created_by_actor_id AND actor.tenant_id=voice.tenant_id AND actor.kind='human'
+JOIN public.room_members member ON member.tenant_id=voice.tenant_id
+ AND member.room_id=access_room.id AND member.actor_id=actor.id
 WHERE voice.id=$1 AND voice.status IN ('provisioning','connected','reconnecting','closing')
+  AND (room.side_chat_kind<>'btw' OR room.owner_human_actor_id=actor.id)
+  AND (access_room.side_chat_kind<>'btw' OR access_room.owner_human_actor_id=actor.id)
+  AND NOT EXISTS (SELECT 1 FROM public.room_member_states departed WHERE departed.room_id=member.room_id AND departed.actor_id=member.actor_id AND departed.participation_epoch_id=member.membership_epoch_id AND departed.left_at IS NOT NULL)
+  AND NOT EXISTS (SELECT 1 FROM public.enterprise_memberships em WHERE em.tenant_id=actor.tenant_id AND em.status IN ('suspended','offboarded') AND (em.actor_id=actor.id OR (actor.account_id IS NOT NULL AND em.account_id=actor.account_id)))
   AND (voice.purpose='hardware_control'
     OR coalesce(room.direct_agent_actor_id,room.channel_agent_actor_id) IS NULL
-    OR EXISTS (
-      SELECT 1 FROM agent_registrations registration
-      WHERE registration.actor_id=coalesce(room.direct_agent_actor_id,room.channel_agent_actor_id)
-        AND registration.tenant_id=room.tenant_id AND registration.status='active'
-    ))
+    OR EXISTS (SELECT 1 FROM public.agent_registrations registration WHERE registration.actor_id=coalesce(room.direct_agent_actor_id,room.channel_agent_actor_id) AND registration.tenant_id=room.tenant_id AND registration.status='active'))
 `
 
 type GetVoiceRuntimeSessionContextRow struct {
@@ -2037,22 +2060,33 @@ func (q *Queries) GetVoiceRuntimeSessionContext(ctx context.Context, id string) 
 
 const getVoiceSessionForAccount = `-- name: GetVoiceSessionForAccount :one
 SELECT voice.id, voice.tenant_id, voice.room_id, voice.created_by_actor_id, voice.status, voice.provider_room_name, voice.participant_identity, voice.credential_generation, voice.last_failure_code, voice.created_at, voice.updated_at, voice.closed_at, voice.latest_partial_text, voice.latest_partial_start_offset_ms, voice.latest_partial_end_offset_ms, voice.latest_partial_updated_at, voice.last_input_started_ms, voice.last_input_ended_ms, voice.purpose, voice.auth_session_id, voice.live_agent_actor_id, voice.live_lease_until, voice.next_media_epoch, voice.speech_config, voice.client, voice.status_changed_at
-FROM voice_sessions voice
-JOIN actors caller
-  ON caller.id=voice.created_by_actor_id AND caller.tenant_id=voice.tenant_id
- AND caller.account_id=$1::text
- AND caller.kind='human'
-JOIN active_room_members membership
-  ON membership.room_id=voice.room_id AND membership.actor_id=caller.id
-JOIN rooms room ON room.id=voice.room_id AND room.deleted_at IS NULL
+FROM public.voice_sessions voice
+JOIN public.rooms room ON room.id=voice.room_id AND room.tenant_id=voice.tenant_id
+ AND room.deleted_at IS NULL AND room.deletion_started_at IS NULL
+JOIN public.rooms access_room ON access_room.id=COALESCE(room.parent_room_id, room.id)
+ AND access_room.tenant_id=room.tenant_id AND access_room.parent_room_id IS NULL
+ AND access_room.deleted_at IS NULL AND access_room.deletion_started_at IS NULL
+JOIN public.actors caller ON caller.id=voice.created_by_actor_id AND caller.tenant_id=voice.tenant_id
+ AND caller.account_id=$1::text AND caller.kind='human'
+JOIN public.room_members membership ON membership.tenant_id=voice.tenant_id
+ AND membership.room_id=access_room.id AND membership.actor_id=caller.id
+LEFT JOIN public.room_membership_event_floors parent_floor ON parent_floor.membership_epoch_id=membership.membership_epoch_id AND parent_floor.room_id=access_room.id
+LEFT JOIN public.room_membership_event_floors room_floor ON room_floor.membership_epoch_id=membership.membership_epoch_id AND room_floor.room_id=room.id
 WHERE voice.id=$2::text
+  AND (room.side_chat_kind<>'btw' OR room.owner_human_actor_id=caller.id)
+  AND (access_room.side_chat_kind<>'btw' OR access_room.owner_human_actor_id=caller.id)
+  AND NOT EXISTS (SELECT 1 FROM public.room_member_states departed WHERE departed.room_id=membership.room_id AND departed.actor_id=membership.actor_id AND departed.participation_epoch_id=membership.membership_epoch_id AND departed.left_at IS NOT NULL)
+  AND NOT EXISTS (SELECT 1 FROM public.enterprise_memberships em WHERE em.tenant_id=caller.tenant_id AND em.status IN ('suspended','offboarded') AND (em.actor_id=caller.id OR (caller.account_id IS NOT NULL AND em.account_id=caller.account_id)))
+  AND ((coalesce(parent_floor.floor_room_seq,0)=0 AND coalesce(room_floor.floor_room_seq,0)=0)
+    OR (NOT EXISTS (SELECT 1 FROM public.room_member_states pd WHERE pd.room_id=membership.room_id AND pd.actor_id=membership.actor_id AND pd.left_at IS NOT NULL AND pd.participation_epoch_id IS DISTINCT FROM membership.membership_epoch_id)
+      AND NOT EXISTS (SELECT 1 FROM public.room_events pr WHERE pr.room_id=membership.room_id AND pr.tenant_id=membership.tenant_id AND pr.event_type='room.member.removed' AND pr.resource_id=membership.actor_id AND pr.room_seq<=coalesce(parent_floor.floor_room_seq,0))
+      AND NOT EXISTS (SELECT 1 FROM public.room_events pl WHERE pl.room_id=membership.room_id AND pl.tenant_id=membership.tenant_id AND pl.event_type='room.participation.changed' AND pl.resource_id=membership.actor_id AND pl.payload->>'status'='left' AND pl.room_seq<=coalesce(parent_floor.floor_room_seq,0))
+      AND NOT EXISTS (SELECT 1 FROM public.room_events pa WHERE pa.room_id=membership.room_id AND pa.tenant_id=membership.tenant_id AND pa.event_type='room.member.added' AND pa.resource_id=membership.actor_id OFFSET 1 LIMIT 1))
+    OR voice.created_at>=membership.joined_at
+    OR EXISTS (SELECT 1 FROM public.capture_sessions cap WHERE cap.voice_session_id=voice.id AND cap.hidden_at IS NULL AND coalesce(room_floor.floor_room_seq,0)>0 AND COALESCE((SELECT cap_ev.room_seq>coalesce(room_floor.floor_room_seq,0) FROM public.room_events cap_ev WHERE cap_ev.room_id=cap.room_id AND cap_ev.tenant_id=cap.tenant_id AND cap_ev.event_type='capture.session.changed' AND cap_ev.payload->>'status'='starting' AND cap_ev.resource_id=cap.id ORDER BY cap_ev.room_seq ASC LIMIT 1),false)))
   AND (voice.purpose='hardware_control'
     OR coalesce(room.direct_agent_actor_id,room.channel_agent_actor_id) IS NULL
-    OR EXISTS (
-      SELECT 1 FROM agent_registrations registration
-      WHERE registration.actor_id=coalesce(room.direct_agent_actor_id,room.channel_agent_actor_id)
-        AND registration.tenant_id=room.tenant_id AND registration.status='active'
-    ))
+    OR EXISTS (SELECT 1 FROM public.agent_registrations registration WHERE registration.actor_id=coalesce(room.direct_agent_actor_id,room.channel_agent_actor_id) AND registration.tenant_id=room.tenant_id AND registration.status='active'))
 `
 
 type GetVoiceSessionForAccountParams struct {
@@ -2097,12 +2131,30 @@ func (q *Queries) GetVoiceSessionForAccount(ctx context.Context, arg GetVoiceSes
 const getVoiceSessionPartialForAccount = `-- name: GetVoiceSessionPartialForAccount :one
 SELECT voice.latest_partial_text,voice.latest_partial_start_offset_ms,
        voice.latest_partial_end_offset_ms,voice.latest_partial_updated_at
-FROM voice_sessions voice
-JOIN actors caller ON caller.id=voice.created_by_actor_id
-  AND caller.account_id=$1::text AND caller.kind='human'
-JOIN active_room_members membership ON membership.room_id=voice.room_id AND membership.actor_id=caller.id
-JOIN rooms room ON room.id=voice.room_id AND room.deleted_at IS NULL
+FROM public.voice_sessions voice
+JOIN public.rooms room ON room.id=voice.room_id AND room.tenant_id=voice.tenant_id
+ AND room.deleted_at IS NULL AND room.deletion_started_at IS NULL
+JOIN public.rooms access_room ON access_room.id=COALESCE(room.parent_room_id, room.id)
+ AND access_room.tenant_id=room.tenant_id AND access_room.parent_room_id IS NULL
+ AND access_room.deleted_at IS NULL AND access_room.deletion_started_at IS NULL
+JOIN public.actors caller ON caller.id=voice.created_by_actor_id AND caller.tenant_id=voice.tenant_id
+ AND caller.account_id=$1::text AND caller.kind='human'
+JOIN public.room_members membership ON membership.tenant_id=voice.tenant_id
+ AND membership.room_id=access_room.id AND membership.actor_id=caller.id
+LEFT JOIN public.room_membership_event_floors parent_floor ON parent_floor.membership_epoch_id=membership.membership_epoch_id AND parent_floor.room_id=access_room.id
+LEFT JOIN public.room_membership_event_floors room_floor ON room_floor.membership_epoch_id=membership.membership_epoch_id AND room_floor.room_id=room.id
 WHERE voice.id=$2::text
+  AND (room.side_chat_kind<>'btw' OR room.owner_human_actor_id=caller.id)
+  AND (access_room.side_chat_kind<>'btw' OR access_room.owner_human_actor_id=caller.id)
+  AND NOT EXISTS (SELECT 1 FROM public.room_member_states departed WHERE departed.room_id=membership.room_id AND departed.actor_id=membership.actor_id AND departed.participation_epoch_id=membership.membership_epoch_id AND departed.left_at IS NOT NULL)
+  AND NOT EXISTS (SELECT 1 FROM public.enterprise_memberships em WHERE em.tenant_id=caller.tenant_id AND em.status IN ('suspended','offboarded') AND (em.actor_id=caller.id OR (caller.account_id IS NOT NULL AND em.account_id=caller.account_id)))
+  AND NOT EXISTS (SELECT 1 FROM public.capture_sessions hc WHERE hc.voice_session_id=voice.id AND hc.status IN ('starting','recording','finalizing') AND hc.hidden_at IS NOT NULL)
+  AND ((coalesce(parent_floor.floor_room_seq,0)=0 AND coalesce(room_floor.floor_room_seq,0)=0)
+    OR (NOT EXISTS (SELECT 1 FROM public.room_member_states pd WHERE pd.room_id=membership.room_id AND pd.actor_id=membership.actor_id AND pd.left_at IS NOT NULL AND pd.participation_epoch_id IS DISTINCT FROM membership.membership_epoch_id)
+      AND NOT EXISTS (SELECT 1 FROM public.room_events pr WHERE pr.room_id=membership.room_id AND pr.tenant_id=membership.tenant_id AND pr.event_type='room.member.removed' AND pr.resource_id=membership.actor_id AND pr.room_seq<=coalesce(parent_floor.floor_room_seq,0))
+      AND NOT EXISTS (SELECT 1 FROM public.room_events pl WHERE pl.room_id=membership.room_id AND pl.tenant_id=membership.tenant_id AND pl.event_type='room.participation.changed' AND pl.resource_id=membership.actor_id AND pl.payload->>'status'='left' AND pl.room_seq<=coalesce(parent_floor.floor_room_seq,0))
+      AND NOT EXISTS (SELECT 1 FROM public.room_events pa WHERE pa.room_id=membership.room_id AND pa.tenant_id=membership.tenant_id AND pa.event_type='room.member.added' AND pa.resource_id=membership.actor_id OFFSET 1 LIMIT 1))
+    OR voice.created_at>=membership.joined_at)
 `
 
 type GetVoiceSessionPartialForAccountParams struct {
@@ -2164,26 +2216,38 @@ func (q *Queries) GetVoiceTranscriptSegmentByEvent(ctx context.Context, arg GetV
 
 const invalidateUnauthorizedVoiceSession = `-- name: InvalidateUnauthorizedVoiceSession :one
 WITH revoked AS (
-  UPDATE voice_sessions voice
+  UPDATE public.voice_sessions voice
   SET status='closing',last_failure_code='membership_revoked',
       status_changed_at=CASE WHEN voice.status='closing' THEN voice.status_changed_at ELSE clock_timestamp() END,
       updated_at=clock_timestamp()
   WHERE voice.id=$1 AND voice.status IN ('provisioning','connected','reconnecting')
     AND NOT EXISTS (
-      SELECT 1 FROM active_room_members member
-      JOIN actors actor ON actor.id=member.actor_id AND actor.tenant_id=member.tenant_id
-      JOIN rooms room ON room.id=member.room_id AND room.deleted_at IS NULL
-      WHERE member.room_id=voice.room_id AND member.actor_id=voice.created_by_actor_id
-        AND actor.kind='human' AND actor.account_id IS NOT NULL
+      SELECT 1
+      FROM public.rooms room
+      JOIN public.rooms access_room ON access_room.id=COALESCE(room.parent_room_id, room.id)
+       AND access_room.tenant_id=room.tenant_id AND access_room.parent_room_id IS NULL
+       AND access_room.deleted_at IS NULL AND access_room.deletion_started_at IS NULL
+      JOIN public.actors caller ON caller.id=voice.created_by_actor_id AND caller.tenant_id=voice.tenant_id
+       AND caller.kind='human' AND caller.account_id IS NOT NULL
+      JOIN public.room_members membership ON membership.tenant_id=voice.tenant_id
+       AND membership.room_id=access_room.id AND membership.actor_id=caller.id
+      WHERE room.id=voice.room_id AND room.tenant_id=voice.tenant_id
+        AND room.deleted_at IS NULL AND room.deletion_started_at IS NULL
+        AND (room.side_chat_kind<>'btw' OR room.owner_human_actor_id=caller.id)
+        AND (access_room.side_chat_kind<>'btw' OR access_room.owner_human_actor_id=caller.id)
+        AND NOT EXISTS (SELECT 1 FROM public.room_member_states departed WHERE departed.room_id=membership.room_id AND departed.actor_id=membership.actor_id AND departed.participation_epoch_id=membership.membership_epoch_id AND departed.left_at IS NOT NULL)
+        AND NOT EXISTS (SELECT 1 FROM public.enterprise_memberships em WHERE em.tenant_id=caller.tenant_id AND em.status IN ('suspended','offboarded') AND (em.actor_id=caller.id OR em.account_id=caller.account_id))
+        AND (voice.purpose='hardware_control'
+          OR coalesce(room.direct_agent_actor_id,room.channel_agent_actor_id) IS NULL
+          OR EXISTS (SELECT 1 FROM public.agent_registrations registration WHERE registration.actor_id=coalesce(room.direct_agent_actor_id,room.channel_agent_actor_id) AND registration.tenant_id=room.tenant_id AND registration.status='active'))
     )
   RETURNING voice.id, voice.tenant_id, voice.room_id, voice.created_by_actor_id, voice.status, voice.provider_room_name, voice.participant_identity, voice.credential_generation, voice.last_failure_code, voice.created_at, voice.updated_at, voice.closed_at, voice.latest_partial_text, voice.latest_partial_start_offset_ms, voice.latest_partial_end_offset_ms, voice.latest_partial_updated_at, voice.last_input_started_ms, voice.last_input_ended_ms, voice.purpose, voice.auth_session_id, voice.live_agent_actor_id, voice.live_lease_until, voice.next_media_epoch, voice.speech_config, voice.client, voice.status_changed_at
 ), failed_captures AS (
-  UPDATE capture_sessions capture SET status='failed',updated_at=clock_timestamp()
-  FROM revoked voice
-  WHERE capture.voice_session_id=voice.id AND capture.status IN ('starting','recording','finalizing')
+  UPDATE public.capture_sessions capture SET status='failed',updated_at=clock_timestamp()
+  FROM revoked voice WHERE capture.voice_session_id=voice.id AND capture.status IN ('starting','recording','finalizing')
   RETURNING capture.id
 ), failed_epochs AS (
-  UPDATE voice_media_epochs epoch
+  UPDATE public.voice_media_epochs epoch
   SET desired_state='sealed',observed_state='failed',last_failure_code='membership_revoked',updated_at=clock_timestamp()
   FROM failed_captures capture WHERE epoch.capture_session_id=capture.id
 )
@@ -2232,27 +2296,41 @@ func (q *Queries) ListCaptureMediaRangesForCapture(ctx context.Context, captureS
 }
 
 const listUnfinishedVoiceWork = `-- name: ListUnfinishedVoiceWork :many
+WITH jobs AS (
+    SELECT id,status,
+        voice_session_id IS NOT NULL AS has_voice,
+        stop_requested_at IS NOT NULL AS needs_stop,
+        materialize_requested_at IS NOT NULL AS needs_materialize,
+        transcript_recovered_at IS NULL AND transcript_recovery_status IN ('pending','running') AS needs_recovery,
+        transcript_document_version_id IS NULL AND voice_completion_failed_at IS NULL AS can_complete,
+        document_version_id IS NOT NULL AS has_document,
+        quick_notes_state IS NULL AS quick_notes_missing,
+        staging_deleted_at IS NULL AND voice_session_id IS NOT NULL AS needs_cleanup
+    FROM capture_sessions
+)
 SELECT 'session'::text AS kind,id FROM voice_sessions WHERE status<>'closed'
 UNION ALL
-SELECT 'capture'::text,id FROM capture_sessions
-WHERE voice_session_id IS NOT NULL AND status IN ('starting','recording','finalizing')
-UNION ALL
-SELECT 'stop'::text,id FROM capture_sessions
-WHERE status='finalizing' AND stop_requested_at IS NOT NULL
-UNION ALL
-SELECT 'materialize'::text,id FROM capture_sessions
-WHERE status IN ('finalizing','recovering') AND materialize_requested_at IS NOT NULL
-UNION ALL
-SELECT 'transcript_recovery'::text,id FROM capture_sessions
-WHERE status='recovering' AND transcript_recovered_at IS NULL AND transcript_recovery_status IN ('pending','running')
-UNION ALL
-SELECT 'completion'::text,id FROM capture_sessions
-WHERE ((status='finalized' AND document_version_id IS NOT NULL)
-       OR (status='recovering' AND quick_notes_state IS NULL))
-  AND transcript_document_version_id IS NULL AND voice_completion_failed_at IS NULL
-UNION ALL
-SELECT 'staging_cleanup'::text,id FROM capture_sessions
-WHERE voice_session_id IS NOT NULL AND status IN ('finalized','failed') AND staging_deleted_at IS NULL
+SELECT unnest(CASE status
+    WHEN 'recovering' THEN
+        CASE WHEN needs_materialize THEN ARRAY['materialize'] END ||
+        CASE WHEN needs_recovery THEN ARRAY['transcript_recovery'] END ||
+        CASE WHEN can_complete AND quick_notes_missing THEN ARRAY['completion'] END
+    WHEN 'finalizing' THEN
+        CASE WHEN has_voice THEN ARRAY['capture'] END ||
+        CASE WHEN needs_stop THEN ARRAY['stop'] END ||
+        CASE WHEN needs_materialize THEN ARRAY['materialize'] END
+    WHEN 'finalized' THEN
+        CASE WHEN needs_cleanup THEN ARRAY['staging_cleanup'] END ||
+        CASE WHEN can_complete AND has_document THEN ARRAY['completion'] END
+    WHEN 'failed' THEN CASE WHEN needs_cleanup THEN ARRAY['staging_cleanup'] END
+    WHEN 'starting' THEN CASE WHEN has_voice THEN ARRAY['capture'] END
+    WHEN 'recording' THEN CASE WHEN has_voice THEN ARRAY['capture'] END
+END) AS kind,id
+FROM jobs
+WHERE (needs_cleanup OR (can_complete AND has_document AND status='finalized')
+       OR status NOT IN ('finalized','failed'))
+  AND (status<>'recovering' OR needs_materialize OR needs_recovery
+       OR (quick_notes_missing AND can_complete))
 `
 
 type ListUnfinishedVoiceWorkRow struct {
@@ -2260,8 +2338,9 @@ type ListUnfinishedVoiceWorkRow struct {
 	ID   string `json:"id"`
 }
 
-// Every voice session and Capture that still owes background work, by the
-// kind of job that does it.
+// Filter on scalar predicates so PostgreSQL can use column statistics.
+// Expand only the applicable jobs for each status. Concatenating NULL
+// arrays adds no elements and preserves captures with overlapping jobs.
 func (q *Queries) ListUnfinishedVoiceWork(ctx context.Context) ([]ListUnfinishedVoiceWorkRow, error) {
 	rows, err := q.db.Query(ctx, listUnfinishedVoiceWork)
 	if err != nil {
@@ -2447,21 +2526,37 @@ SELECT segment.id,segment.event_id,segment.voice_session_id,
        segment.media_epoch,segment.lane,segment.start_offset_ms,segment.end_offset_ms,
        segment.text,segment.speaker_id,segment.kind,segment.accepted_at,
        segment.accepted_at::timestamptz AS updated_at,segment.seq
-FROM voice_transcript_segments segment
-JOIN voice_sessions voice ON voice.id=segment.voice_session_id
-JOIN actors caller
-  ON caller.id=voice.created_by_actor_id
- AND caller.account_id=$1::text
- AND caller.kind='human'
-JOIN active_room_members membership
-  ON membership.room_id=voice.room_id AND membership.actor_id=caller.id
-JOIN rooms room ON room.id=voice.room_id AND room.deleted_at IS NULL
+FROM public.voice_transcript_segments segment
+JOIN public.voice_sessions voice ON voice.id=segment.voice_session_id
+JOIN public.rooms room ON room.id=voice.room_id AND room.tenant_id=voice.tenant_id
+ AND room.deleted_at IS NULL AND room.deletion_started_at IS NULL
+JOIN public.rooms access_room ON access_room.id=COALESCE(room.parent_room_id, room.id)
+ AND access_room.tenant_id=room.tenant_id AND access_room.parent_room_id IS NULL
+ AND access_room.deleted_at IS NULL AND access_room.deletion_started_at IS NULL
+JOIN public.actors caller ON caller.id=voice.created_by_actor_id AND caller.tenant_id=voice.tenant_id
+ AND caller.account_id=$1::text AND caller.kind='human'
+JOIN public.room_members membership ON membership.tenant_id=voice.tenant_id
+ AND membership.room_id=access_room.id AND membership.actor_id=caller.id
+LEFT JOIN public.room_membership_event_floors parent_floor ON parent_floor.membership_epoch_id=membership.membership_epoch_id AND parent_floor.room_id=access_room.id
+LEFT JOIN public.room_membership_event_floors room_floor ON room_floor.membership_epoch_id=membership.membership_epoch_id AND room_floor.room_id=room.id
+LEFT JOIN public.capture_sessions cap ON cap.id=segment.capture_session_id AND cap.tenant_id=voice.tenant_id
 WHERE voice.id=$2::text AND segment.lane='live'
-  AND (
-    segment.accepted_at > $3::timestamptz OR
-    (segment.accepted_at=$3::timestamptz
-      AND segment.id > $4::text)
-  )
+  AND (room.side_chat_kind<>'btw' OR room.owner_human_actor_id=caller.id)
+  AND (access_room.side_chat_kind<>'btw' OR access_room.owner_human_actor_id=caller.id)
+  AND NOT EXISTS (SELECT 1 FROM public.room_member_states departed WHERE departed.room_id=membership.room_id AND departed.actor_id=membership.actor_id AND departed.participation_epoch_id=membership.membership_epoch_id AND departed.left_at IS NOT NULL)
+  AND NOT EXISTS (SELECT 1 FROM public.enterprise_memberships em WHERE em.tenant_id=caller.tenant_id AND em.status IN ('suspended','offboarded') AND (em.actor_id=caller.id OR (caller.account_id IS NOT NULL AND em.account_id=caller.account_id)))
+  AND (segment.capture_session_id IS NULL OR (cap.id IS NOT NULL AND cap.hidden_at IS NULL))
+  AND ((coalesce(parent_floor.floor_room_seq,0)=0 AND coalesce(room_floor.floor_room_seq,0)=0)
+    OR (NOT EXISTS (SELECT 1 FROM public.room_member_states pd WHERE pd.room_id=membership.room_id AND pd.actor_id=membership.actor_id AND pd.left_at IS NOT NULL AND pd.participation_epoch_id IS DISTINCT FROM membership.membership_epoch_id)
+      AND NOT EXISTS (SELECT 1 FROM public.room_events pr WHERE pr.room_id=membership.room_id AND pr.tenant_id=membership.tenant_id AND pr.event_type='room.member.removed' AND pr.resource_id=membership.actor_id AND pr.room_seq<=coalesce(parent_floor.floor_room_seq,0))
+      AND NOT EXISTS (SELECT 1 FROM public.room_events pl WHERE pl.room_id=membership.room_id AND pl.tenant_id=membership.tenant_id AND pl.event_type='room.participation.changed' AND pl.resource_id=membership.actor_id AND pl.payload->>'status'='left' AND pl.room_seq<=coalesce(parent_floor.floor_room_seq,0))
+      AND NOT EXISTS (SELECT 1 FROM public.room_events pa WHERE pa.room_id=membership.room_id AND pa.tenant_id=membership.tenant_id AND pa.event_type='room.member.added' AND pa.resource_id=membership.actor_id OFFSET 1 LIMIT 1))
+    OR CASE
+      WHEN segment.capture_session_id IS NOT NULL AND coalesce(room_floor.floor_room_seq,0)>0 THEN COALESCE((SELECT cap_ev.room_seq>coalesce(room_floor.floor_room_seq,0) FROM public.room_events cap_ev WHERE cap_ev.room_id=cap.room_id AND cap_ev.tenant_id=cap.tenant_id AND cap_ev.event_type='capture.session.changed' AND cap_ev.payload->>'status'='starting' AND cap_ev.resource_id=cap.id ORDER BY cap_ev.room_seq ASC LIMIT 1),cap.created_at>=membership.joined_at)
+      WHEN segment.capture_session_id IS NOT NULL THEN cap.created_at>=membership.joined_at
+      ELSE voice.created_at>=membership.joined_at AND segment.accepted_at>=membership.joined_at
+    END)
+  AND (segment.accepted_at>$3::timestamptz OR (segment.accepted_at=$3::timestamptz AND segment.id>$4::text))
 ORDER BY segment.accepted_at,segment.id
 LIMIT 100
 `

@@ -22,6 +22,9 @@ import {
 import { ActionMenu, type ActionMenuItem } from "@/components/ui/action-menu";
 import { Icon } from "@/components/ui/icon";
 import { suppressFollowUpClick } from "@/components/ui/suppress-follow-up-click";
+// LingerX: shared dynamic activity loading ring for live streaming dock.
+import { AgentActivityLoadingRing } from "../activity-ring-lingerx/agent-activity-loading-ring";
+import { deriveLiveActivityKindFromPresentationEvents } from "../activity-ring-lingerx/activity-ring-classifier";
 import { useRoomRenderTiming } from "../room-render-timing";
 import { cn } from "@/lib/cn";
 import type { Translate } from "@/i18n/language";
@@ -2105,6 +2108,25 @@ function ForegroundExecutionSection({
       ? waitingElapsedByEntryKey.get(shownEntry.key)
       : undefined;
   const shownWaitingStale = Boolean(shownWaitingElapsed?.isStale);
+  const shownLiveRunEvents = shownLiveRun
+    ? runtimePresentationEventsByRunStatusId[shownLiveRun.id]
+    : undefined;
+  const canShowLiveActivityRing = Boolean(
+    shownLiveRun && !shownEntry?.waitingForDecision && !shownWaitingStale,
+  );
+  // LingerX: upgrade the dock leading glyph into the live >_ / Python activity ring
+  // while executing shell or Python commands, keeping Activity Sidebar glyphs intact
+  // for generic thinking, reading, searching, and runtime phase notices.
+  // Depend only on the displayed Run's eligibility and its own event slice so
+  // updates to sibling Runs do not re-scan an unchanged Run's presentation log.
+  const shownLiveActivityRingKind = useMemo(() => {
+    if (!canShowLiveActivityRing || !shownLiveRunEvents?.length) {
+      return undefined;
+    }
+    const kind =
+      deriveLiveActivityKindFromPresentationEvents(shownLiveRunEvents);
+    return kind === "shell" || kind === "python" ? kind : undefined;
+  }, [canShowLiveActivityRing, shownLiveRunEvents]);
   const shownActivity = shownEntry?.runtimeStatus
     ? {
         runStatusId: shownEntry.runtimeStatus.runStatus.id,
@@ -2239,9 +2261,18 @@ function ForegroundExecutionSection({
               );
             }}
           />
+          {shownLiveActivityRingKind ? (
+            <AgentActivityLoadingRing
+              activity={shownLiveActivityRingKind}
+              data-testid="dock-activity-ring"
+              decorative
+              size="compact"
+            />
+          ) : null}
           <StatusLineTextRoll
             className="h-[21px] min-w-0 flex-1"
             current={displayLineCurrent}
+            hideLeadingIcon={Boolean(shownLiveActivityRingKind)}
             live
             previous={line.previous}
           />
@@ -2686,11 +2717,13 @@ function StatusLineText({
 function StatusLineTextRoll({
   className,
   current,
+  hideLeadingIcon = false,
   live = false,
   previous,
 }: {
   className: string;
   current?: AgentStatusLineShown;
+  hideLeadingIcon?: boolean;
   live?: boolean;
   previous?: AgentStatusLineShown;
 }) {
@@ -2703,11 +2736,13 @@ function StatusLineTextRoll({
     current?.content.tone === "live"
       ? currentStaleWarning
         ? Alert02Icon
-        : current.content.iconKind
-          ? toolAppearance(current.content.iconKind).glyph
-          : current.content.indicator === "clock"
-            ? Clock01Icon
-            : Loading03Icon
+        : hideLeadingIcon
+          ? undefined
+          : current.content.iconKind
+            ? toolAppearance(current.content.iconKind).glyph
+            : current.content.indicator === "clock"
+              ? Clock01Icon
+              : Loading03Icon
       : undefined;
 
   return (
@@ -2725,6 +2760,7 @@ function StatusLineTextRoll({
               ? "text-(--app-status-warning-text)"
               : "text-app-activity-muted",
           )}
+          data-dock-live-icon={currentStaleWarning ? "stale-warning" : "live"}
         >
           <Icon icon={currentLiveIcon} size={14} />
         </span>

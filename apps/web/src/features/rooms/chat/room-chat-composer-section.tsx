@@ -1,6 +1,9 @@
+import {
+  useComputerTarget,
+  useDraftComputer,
+} from "./target-computer/computer-target";
 import { usePrivacyHold } from "../privacy-hold-lingerx/use-privacy-hold";
 import { OutboxReview } from "../privacy-hold-lingerx/outbox-review";
-import { useQuery } from "@tanstack/react-query";
 import {
   lazy,
   Suspense,
@@ -15,8 +18,6 @@ import {
   type ComponentProps,
 } from "react";
 import { Link } from "react-router";
-
-import { localComputersQueryOptions } from "@/features/local-computer/local-computer-queries";
 
 import {
   evaluateAirlockAutoResumeGate,
@@ -42,6 +43,7 @@ import { isRunWorking } from "@/features/teamhub/run-status";
 import { actorDisplayName } from "@/features/teamhub/starter-agent-text";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import { translate } from "@/i18n/language";
+import { channelName } from "@/i18n/channel-name";
 import { useT } from "@/i18n/use-translation";
 
 import { BrandMark } from "@/components/ui/brand-mark";
@@ -53,6 +55,7 @@ import { resolveLayoutPolicyFromContext } from "../interface-mode/layout-policy"
 import { ReplyRhythmToggle } from "../interface-mode/reply-rhythm-toggle";
 import { useExperimentalFeature } from "@/features/labs/use-labs";
 import { modeMessages as m } from "../interface-mode/mode.messages";
+import { modelPickerUxMessages } from "../members/model-picker-ux-lingerx/model-picker-ux-lingerx.messages";
 import type {
   TeamHubActorRef,
   TeamHubRoomMember,
@@ -107,7 +110,16 @@ import { ActiveGoalBar } from "./runtime-slash-lingerx/active-goal-bar";
 import { RuntimeSlashNoticeBanner } from "./runtime-slash-lingerx/runtime-slash-notice-banner";
 import { useActiveGoalState } from "./runtime-slash-lingerx/use-active-goal-state";
 import { useRoomRuntimeSlashCommands } from "./runtime-slash-lingerx/use-room-runtime-slash-commands";
+import { draftQuoteIds } from "./retracted-quote-lingerx/quotes";
+import { QuoteExpiredNotice } from "./retracted-quote-lingerx/notice";
 import { RoomChatComposerNotices } from "./room-chat-composer-notices";
+import { useRoomLocalComputersQuery } from "./use-room-local-computers-query";
+import {
+  highRiskSendBlockMessage,
+  highRiskSendErrorMessage,
+  shouldMountModelRecoverySlot,
+  useHighRiskSendNotice,
+} from "./high-risk-send-notice";
 import { RoomExecutionDock } from "./message-timeline";
 
 const LazyRoomArchivedBanner = lazy(async () => ({
@@ -420,6 +432,7 @@ export function RoomChatComposerSection({
     [currentActorId, members.items],
   );
   const queuedMessages = useRoomQueuedMessages({
+    draftScope,
     client,
     enabled:
       room.participation !== "left" && !room.archived_at && !room.channel,
@@ -471,11 +484,8 @@ export function RoomChatComposerSection({
     directAgentPeer?.id,
   );
   const latestRoomRun = agentStreaming.runStatuses.at(-1);
-  const shouldMountModelRecoverySlot =
-    hasLocalQueueItems ||
-    hasStoredLocalQueue(localQueueScope) ||
-    currentRunFailed ||
-    (latestRoomRun?.status === "aborted" && !latestRoomRun.replied);
+  // prettier-ignore
+  const shouldMountRecovery = shouldMountModelRecoverySlot(draftScope.memoryOnly, hasLocalQueueItems, !draftScope.memoryOnly && hasStoredLocalQueue(localQueueScope), currentRunFailed, latestRoomRun?.status === "aborted" && !latestRoomRun.replied);
   const peekSuppressedWithQueue =
     peekSuppressed ||
     queuedMessages.visibleItems.length > 0 ||
@@ -519,7 +529,7 @@ export function RoomChatComposerSection({
     room.kind === "direct" ? (directPeerName ?? room.name) : room.name;
   const voiceModeTarget = useMemo(
     () =>
-      offersVoiceMaterials
+      !directPeerState.blockedPlugin && offersVoiceMaterials
         ? {
             accountId: draftScope.accountId,
             roomId,
@@ -530,6 +540,7 @@ export function RoomChatComposerSection({
         : undefined,
     [
       directAgentPeer,
+      directPeerState.blockedPlugin,
       draftScope.accountId,
       offersVoiceMaterials,
       roomId,
@@ -537,10 +548,6 @@ export function RoomChatComposerSection({
       voiceRoomName,
     ],
   );
-  // A Direct Room wakes its Agent without a mention, so only a collaboration
-  // Room needs the "nobody will run" reminder. Another Me wakes on every
-  // unmentioned message in a Room, and an Agent that is offline or missing
-  // from the directory is not offered by @, so neither gets the warning.
   const agentRegistrations = useMemo(
     () =>
       new Map(
@@ -551,11 +558,15 @@ export function RoomChatComposerSection({
       ),
     [agentDirectory.data?.items],
   );
-  const localComputers = useQuery({
-    ...localComputersQueryOptions(client, tenantId),
-    enabled: members.items.some((member) => member.actor.kind === "agent"),
-    retry: false,
-  });
+  const targetComputerId = useDraftComputer(draftScope);
+  const localComputers = useRoomLocalComputersQuery(
+    client,
+    tenantId,
+    targetComputerId,
+    room.direct_peer?.kind,
+    members.items,
+    mentionOptions,
+  );
   const hasAgentMembers = shouldWarnNoAgentMention({
     agentDirectoryReady: agentDirectory.isSuccess,
     direct: room.kind === "direct",
@@ -815,6 +826,7 @@ export function RoomChatComposerSection({
     readonly channel: PrivacyChannelStatus;
     readonly clearComposerDraft?: boolean;
   } | null>(null);
+  const highRiskSend = useHighRiskSendNotice(localQueueScopeKey);
   useEffect(() => {
     setPendingHighRiskSend(null);
   }, [localQueueScopeKey]);
@@ -1076,8 +1088,16 @@ export function RoomChatComposerSection({
     (composition: MessageComposition, bypassLocalQueueRouting?: boolean) => {
       if (bypassLocalQueueRouting) return commitSend(composition);
       const route = resolveQueuedSubmissionRoute(
-        composition,
-        hasLocalQueueItems || hasStoredLocalQueue(localQueueScope, false),
+        {
+          ...composition,
+          hasQuote: Boolean(
+            composition.contextMessages?.length ||
+            draftQuoteIds(readRoomComposerDraft(draftScope)).length,
+          ),
+        },
+        !draftScope.memoryOnly &&
+          (hasLocalQueueItems || hasStoredLocalQueue(localQueueScope, false)),
+        draftScope.memoryOnly,
       );
       if (route === "direct_send") return commitSend(composition);
       if (route === "block_mixed") {
@@ -1112,6 +1132,7 @@ export function RoomChatComposerSection({
       agentStreaming.runStatuses,
       agentWorking,
       commitSend,
+      draftScope,
       directAgentPeer?.id,
       hasLocalQueueItems,
       localQueueScope,
@@ -1180,6 +1201,17 @@ export function RoomChatComposerSection({
       setPendingHighRiskSend(null);
       return;
     }
+    const blockedMessage = highRiskSendBlockMessage(
+      computer.blocked,
+      targetComputerId,
+      pending.composition.targetComputerId,
+      highRiskSend.language,
+    );
+    if (blockedMessage) {
+      setPendingHighRiskSend(null);
+      highRiskSend.setMessage(blockedMessage);
+      return;
+    }
     setPendingHighRiskSend(null);
     if (pending.confirmStillValid && !pending.confirmStillValid()) return;
     try {
@@ -1192,14 +1224,26 @@ export function RoomChatComposerSection({
       if (pending.clearComposerDraft === true && result !== false) {
         interactions.composerRef.current?.clearDraft();
       }
-    } catch {
-      // Preserve composer draft when confirmed delivery or persistence fails.
+    } catch (error) {
+      highRiskSend.setMessage(
+        highRiskSendErrorMessage(error, highRiskSend.language),
+      );
     }
   };
 
+  const computer = useComputerTarget({
+    scope: draftScope,
+    id: targetComputerId,
+    computers: localComputers.data?.items,
+    unavailable: localComputers.isError,
+    hasFiles,
+    directComputerId: directAgentRegistration?.runtime.placement?.computer_id,
+    onChange: () => setPendingHighRiskSend(null),
+  });
   const handleSend = useCallback(
     (composition: MessageComposition) => {
-      if (!privacy.allowed()) return false;
+      if (computer.blocked || !privacy.allowed()) return false;
+      if (targetComputerId) composition = { ...composition, targetComputerId };
       const hasAttachmentsOrDocs =
         composition.files.length > 0 ||
         (composition.documentContexts?.length ?? 0) > 0;
@@ -1208,6 +1252,7 @@ export function RoomChatComposerSection({
         composition.mentions,
       );
       if (slashDecision.kind === "layer2_action" && !hasAttachmentsOrDocs) {
+        if (targetComputerId) throw new Error(computer.commandError);
         setLiveDraftBody("");
         setPendingHighRiskSend(null);
         runtimeSlash.executeLayer2Action(
@@ -1250,7 +1295,15 @@ export function RoomChatComposerSection({
       });
       return outcome === "blocked_high_risk" ? false : outcome;
     },
-    [interactions.composerRef, privacy, runtimeSlash, sendGuardedMessage],
+    [
+      computer.blocked,
+      computer.commandError,
+      targetComputerId,
+      interactions.composerRef,
+      privacy,
+      runtimeSlash,
+      sendGuardedMessage,
+    ],
   );
 
   const currentRoomIdRef = useRef(roomId);
@@ -1322,7 +1375,7 @@ export function RoomChatComposerSection({
           return { resumed: true };
         }
       } catch {
-        // Fail closed: never fall back to sending a synthetic chat message.
+        // Keep the existing fail-closed behavior when redelivery fails.
       }
       return {
         resumed: false,
@@ -1583,7 +1636,7 @@ export function RoomChatComposerSection({
           pendingActionByMessageId={queuedMessages.pendingActionByMessageId}
           showTargetAgents={room.kind !== "direct"}
         />
-        {shouldMountModelRecoverySlot ? (
+        {shouldMountRecovery ? (
           <Suspense fallback={null}>
             <ModelRecoveryComposerSlot
               actions={actions}
@@ -1746,6 +1799,7 @@ export function RoomChatComposerSection({
           privacy={privacy}
           delivery={delivery}
           composer={interactions.composerRef}
+          draftScope={draftScope}
         />
         {privacy.banner}
         {canComposeInRoom ? recoveredEditBanner : null}
@@ -1756,6 +1810,11 @@ export function RoomChatComposerSection({
             onDismiss={runtimeSlash.dismissNotice}
           />
         ) : null}
+        {delivery.quoteExpired && (
+          <QuoteExpiredNotice onDismiss={delivery.dismissQuoteNotice} />
+        )}
+        {computer.notice}
+        {highRiskSend.notice}
         <MessageComposer
           admittableAgentIds={admittableAgentIds}
           agentPeek={agentPeek}
@@ -1774,6 +1833,7 @@ export function RoomChatComposerSection({
             interactions.stageBlockQuote && !room.side_chat_of_room_id
               ? {
                   initial: initialDraft.blockQuote,
+                  expiredId: delivery.expiredQuoteId,
                   messages: orderedMessages,
                   onChange: (blockQuote) => {
                     setHasBlockQuote(Boolean(blockQuote));
@@ -1823,6 +1883,8 @@ export function RoomChatComposerSection({
             writeRoomComposerDraft(draftScope, {
               ...draft,
               // Reply context and material selection own their own fields.
+              targetComputerId: stored.targetComputerId,
+              inlineQuotes: stored.inlineQuotes,
               blockQuote: stored.blockQuote,
               contextMessages: stored.contextMessages,
               voiceMaterials: stored.voiceMaterials,
@@ -1863,21 +1925,24 @@ export function RoomChatComposerSection({
           slashCommands={slashCommands}
           slashSectionLabel={t(localJuryEntryMessages.slashSectionRoomActions)}
           toolbarAddon={
-            <Suspense fallback={null}>
-              <ComposerPrivacyShield
-                agentWorking={agentWorking}
-                directAgentRuntime={directAgentRegistration?.runtime}
-                draftBody={deferredDraftBody}
-                onChannelSync={handleChannelSync}
-                onDraftCheckerSync={handleDraftCheckerSync}
-                onOpenJury={localJuryEnabled ? openJuryDialog : undefined}
-                onOverviewSync={handleOverviewSync}
-                onReplaceDraftBody={handleReplaceDraftBody}
-                roomId={roomId}
-                teamHubClient={client}
-                tenantId={tenantId}
-              />
-            </Suspense>
+            <>
+              {computer.picker}
+              <Suspense fallback={null}>
+                <ComposerPrivacyShield
+                  agentWorking={agentWorking}
+                  directAgentRuntime={directAgentRegistration?.runtime}
+                  draftBody={deferredDraftBody}
+                  onChannelSync={handleChannelSync}
+                  onDraftCheckerSync={handleDraftCheckerSync}
+                  onOpenJury={localJuryEnabled ? openJuryDialog : undefined}
+                  onOverviewSync={handleOverviewSync}
+                  onReplaceDraftBody={handleReplaceDraftBody}
+                  roomId={roomId}
+                  teamHubClient={client}
+                  tenantId={tenantId}
+                />
+              </Suspense>
+            </>
           }
           onVoiceModePresentation={updateVoiceLiveDraft}
           onCancelAttachment={delivery.cancelAttachment}
@@ -1944,6 +2009,9 @@ export function RoomChatComposerSection({
             ) : undefined
           }
           onSend={handleSend}
+          sendBlocked={
+            computer.blocked || Boolean(directPeerState.blockedPlugin)
+          }
           isVoiceDraftCurrent={(expected) =>
             readRoomComposerDraft(draftScope).body === expected
           }
@@ -1992,9 +2060,7 @@ export function RoomChatComposerSection({
                   : privacyChannel.kind === "protected"
                     ? t(m.protectedCloud)
                     : privacyChannel.kind === "direct"
-                      ? t(m.directRuntime, {
-                          runtime: privacyChannel.runtimeLabel,
-                        })
+                      ? t(modelPickerUxMessages.simpleFallbackCloudModelName)
                       : computerName
                         ? t(m.mixedCloud)
                         : t(m.unknown)}
@@ -2156,7 +2222,11 @@ export function ChannelViewOnlyBanner({
   status,
 }: ChannelViewOnlyBannerProps) {
   const t = useT();
-  const channelLabel = channelDisplayName(channel, t, roomName);
+  const channelLabel = channelDisplayName(
+    channel,
+    t,
+    channelName(t, channel, roomName),
+  );
   const degraded = resolveChannelBannerPresentation({
     channelLabel,
     status,
@@ -2173,7 +2243,6 @@ export function ChannelViewOnlyBanner({
   const actionLabel = degraded
     ? degraded.actionLabel
     : t(anotherMeChannelsMessages.manageChannelAction);
-
   return (
     <div className="px-4 pb-4 pt-2">
       <div

@@ -29,6 +29,7 @@ import { dateTimeFormat } from "@/lib/date-format";
 
 import {
   filterLocalVaultStatuses,
+  finiteNonNegativeInt,
   listMountedLocalVaults,
   reindexMountedLocalVault,
   updateMountedLocalVaultAccess,
@@ -158,7 +159,7 @@ function LocalVaultsPanelBody({
   const isVaultsReady =
     !vaultsQuery.isPending &&
     !vaultsQuery.isError &&
-    vaultsQuery.data?.online !== false &&
+    vaultsQuery.data?.online === true &&
     vaultsQuery.data?.supported !== false;
 
   const refreshVaults = async (
@@ -228,8 +229,13 @@ function LocalVaultsPanelBody({
     setBusyVaultId(vaultId);
     setActionError(null);
     try {
-      const res = await desktop.unmount(vaultId);
-      if (!res.ok) {
+      const res: unknown = await desktop.unmount(vaultId);
+      if (
+        !res ||
+        typeof res !== "object" ||
+        Array.isArray(res) ||
+        !(res as { readonly ok?: unknown }).ok
+      ) {
         if (!mountedRef.current) return;
         setActionError(formatActionError(res, t, t(m.unmountFailed)));
       } else {
@@ -267,7 +273,10 @@ function LocalVaultsPanelBody({
         vaultId,
         accessMode: draftAccessMode,
         writableSubpath:
-          draftAccessMode === "append_inbox" ? draftInboxSubpath.trim() : "",
+          draftAccessMode === "append_inbox" &&
+          typeof draftInboxSubpath === "string"
+            ? draftInboxSubpath.trim()
+            : "",
       });
       if (mountedRef.current) {
         setEditingVaultId(null);
@@ -366,7 +375,7 @@ function LocalVaultsPanelBody({
             <span>{t(commonMessages.retry)}</span>
           </Button>
         </div>
-      ) : vaultsQuery.data?.online === false ? (
+      ) : vaultsQuery.data?.online !== true ? (
         <div
           className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border bg-card px-4 py-4 text-xs"
           data-local-vaults-offline="true"
@@ -448,7 +457,7 @@ function LocalVaultsPanelBody({
       ) : (
         <div className="space-y-3" data-local-vault-cards="true">
           {vaults.map((vault) => {
-            const vaultName = vault.label || vault.vault_name;
+            const vaultName = vault.label || vault.vault_name || vault.vault_id;
             const isHighlighted = highlightedVaultId === vault.vault_id;
             const indexedAt = indexInstant(vault.indexed_at);
             const isBusy = busyVaultId === vault.vault_id;
@@ -530,7 +539,11 @@ function LocalVaultsPanelBody({
                         >
                           {vault.access_mode === "append_inbox"
                             ? t(m.appendInboxBadge, {
-                                subpath: vault.writable_subpath || "Inbox",
+                                subpath:
+                                  typeof vault.writable_subpath === "string" &&
+                                  vault.writable_subpath.trim().length > 0
+                                    ? vault.writable_subpath
+                                    : "Inbox",
                               })
                             : t(m.readOnlyBadge)}
                         </span>
@@ -543,13 +556,19 @@ function LocalVaultsPanelBody({
 
                     <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1 text-xs whitespace-nowrap text-muted-foreground tabular-nums">
                       <span>
-                        {t(m.noteCountLabel, { count: vault.note_count })}
+                        {t(m.noteCountLabel, {
+                          count: finiteNonNegativeInt(vault.note_count),
+                        })}
                       </span>
                       <span>
-                        {t(m.wikilinkCountLabel, { count: vault.link_count })}
+                        {t(m.wikilinkCountLabel, {
+                          count: finiteNonNegativeInt(vault.link_count),
+                        })}
                       </span>
                       <span>
-                        {t(m.tagCountLabel, { count: vault.tag_count })}
+                        {t(m.tagCountLabel, {
+                          count: finiteNonNegativeInt(vault.tag_count),
+                        })}
                       </span>
                       {indexedAt ? (
                         <time
@@ -680,7 +699,10 @@ function LocalVaultsPanelBody({
                             setEditingVaultId(vault.vault_id);
                             setDraftAccessMode(vault.access_mode);
                             setDraftInboxSubpath(
-                              vault.writable_subpath || "Inbox/LingerX",
+                              typeof vault.writable_subpath === "string" &&
+                                vault.writable_subpath.trim().length > 0
+                                ? vault.writable_subpath
+                                : "Inbox/LingerX",
                             );
                           }
                         }}

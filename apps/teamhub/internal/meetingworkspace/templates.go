@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"time"
 )
 
 // LengthMode controls the verbosity of generated meeting summaries and quick notes.
@@ -75,15 +76,19 @@ var (
 	openAPIIDPattern           = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`)
 )
 
-// ValidateTemplateVariables verifies that every declared variable and every
-// {{placeholder}} reference in instructions belongs to AllowedTemplateVariables.
-// Unbalanced braces or unrecognized variable names are rejected fail-closed.
+// ValidateTemplateVariables verifies that every declared variable belongs to
+// AllowedTemplateVariables and that every {{placeholder}} reference in
+// instructions belongs to the intersection of AllowedTemplateVariables and
+// declared. Unbalanced braces, unrecognized variables, or placeholders absent
+// from declared are rejected fail-closed.
 func ValidateTemplateVariables(instructions string, declared []string) error {
+	allowedSet := make(map[string]struct{}, len(declared))
 	for _, name := range declared {
 		trimmed := strings.TrimSpace(name)
 		if !slices.Contains(AllowedTemplateVariables, trimmed) {
 			return fmt.Errorf("%w: %q", ErrInvalidTemplateVariable, name)
 		}
+		allowedSet[trimmed] = struct{}{}
 	}
 	stripped := templatePlaceholderPattern.ReplaceAllString(instructions, "")
 	if strings.Contains(stripped, "{{") || strings.Contains(stripped, "}}") {
@@ -94,8 +99,22 @@ func ValidateTemplateVariables(instructions string, declared []string) error {
 		if !slices.Contains(AllowedTemplateVariables, raw) {
 			return fmt.Errorf("%w: %q", ErrInvalidTemplateVariable, raw)
 		}
+		if _, ok := allowedSet[raw]; !ok {
+			return fmt.Errorf("%w: %q is not allowed by template variable allowlist", ErrInvalidTemplateVariable, raw)
+		}
 	}
 	return nil
+}
+
+func effectiveAllowedVariables(declared []string) map[string]struct{} {
+	allowedSet := make(map[string]struct{}, len(declared))
+	for _, name := range declared {
+		trimmed := strings.TrimSpace(name)
+		if slices.Contains(AllowedTemplateVariables, trimmed) {
+			allowedSet[trimmed] = struct{}{}
+		}
+	}
+	return allowedSet
 }
 
 // LocalizedText carries paired English and Simplified Chinese display text.
@@ -124,6 +143,8 @@ type Template struct {
 	PromptInstructions string            `json:"prompt_instructions"`
 	AllowedVariables   []string          `json:"allowed_variables"`
 	DefaultLengthMode  LengthMode        `json:"default_length_mode"`
+	CreatedAt          *time.Time        `json:"created_at,omitempty"`
+	UpdatedAt          *time.Time        `json:"updated_at,omitempty"`
 }
 
 // BuiltinTemplates returns the 6 immutable bilingual summary templates.

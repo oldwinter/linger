@@ -1,0 +1,12 @@
+{
+  "approvedNoOp": {
+    "notice": "{who} 已同意“{title}”，但本次未实际改动（{reason}）",
+    "receipt": "已同意但未实际改动：{title}",
+    "detail": "本次未实际改动 · {reason}",
+    "noChangesNeeded": "无需改动",
+    "preconditionSkipped": "前置条件已满足",
+    "dryRunOnly": "仅执行干跑",
+    "abortedBeforeApply": "应用改动前已停止执行",
+    "unknownReason": "执行结果表明没有改动"
+  }
+}

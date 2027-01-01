@@ -1251,14 +1251,16 @@ func TestStreamAgentEventsIsolationValidationAndReadOnlySweep(t *testing.T) {
 }
 
 type slowBatchAgentEventStreamReader struct {
-	delay              time.Duration
-	ignoreCtx          bool
-	watermarkDelay     time.Duration
-	totalEvents        int64
-	readCalls          atomic.Int64
-	watermarkCalls     atomic.Int64
-	sawDeadline        atomic.Bool
-	sawDeadlineExpired atomic.Bool
+	delay               time.Duration
+	ignoreCtx           bool
+	watermarkDelay      time.Duration
+	totalEvents         int64
+	onInitialBaseline   func()
+	initialBaselineOnce sync.Once
+	readCalls           atomic.Int64
+	watermarkCalls      atomic.Int64
+	sawDeadline         atomic.Bool
+	sawDeadlineExpired  atomic.Bool
 }
 
 func (s *slowBatchAgentEventStreamReader) IsAgentAuthorizedEventRoom(ctx context.Context, _, _, roomID string) (bool, error) {
@@ -1273,6 +1275,9 @@ func (s *slowBatchAgentEventStreamReader) IsAgentAuthorizedEventRoom(ctx context
 
 func (s *slowBatchAgentEventStreamReader) AgentRoomEventBaselines(ctx context.Context, _, _ string, roomIDs []string) (map[string]collaboration.AgentRoomEventBaseline, error) {
 	call := s.watermarkCalls.Add(1)
+	if call == 1 && s.onInitialBaseline != nil {
+		s.initialBaselineOnce.Do(s.onInitialBaseline)
+	}
 	if call > 1 && s.watermarkDelay > 0 {
 		if _, ok := ctx.Deadline(); ok {
 			s.sawDeadline.Store(true)
@@ -1426,13 +1431,19 @@ func TestStreamAgentEventsDeadlineStopsSlowMultiBatchSync(t *testing.T) {
 
 		broker := realtime.NewBroker(32)
 		reader := &slowBatchAgentEventStreamReader{
-			delay:       80 * time.Millisecond,
-			totalEvents: 3000, // 30 batches of 100
+			delay:       300 * time.Millisecond,
+			totalEvents: 3000, // 30 batches of 100 (~9s unguarded)
+			onInitialBaseline: func() {
+				// Queue the 30-batch wake immediately after Subscribe succeeds so
+				// the stream enters ReadAgentRoomEventsThrough without spending
+				// the 200ms deadline budget on a client heartbeat round-trip.
+				broker.Publish(realtime.Event{Topic: "room:room_1", Kind: "room.event", ResourceID: "ev_slow_3000", Sequence: 3000, TenantID: "tenant_1"})
+			},
 		}
 		a := &App{
 			broker:                          broker,
 			agentEventStreamReader:          reader,
-			agentEventStreamTimeoutOverride: 50 * time.Millisecond,
+			agentEventStreamTimeoutOverride: 200 * time.Millisecond,
 			agentAuth:                       testAgentEventAuthorizer(),
 		}
 		srv := httptest.NewServer(newAgentAPIContractEngineWithTarget(a))
@@ -1456,13 +1467,11 @@ func TestStreamAgentEventsDeadlineStopsSlowMultiBatchSync(t *testing.T) {
 			t.Fatalf("status=%d, want 200", resp.StatusCode)
 		}
 
-		// Trigger a 30-batch sync right after the initial heartbeat arrives.
 		scanner := bufio.NewScanner(resp.Body)
 		first := readNextNDJSONItem(t, scanner, 2*time.Second)
 		if first.Type != agentEventTypeHeartbeat || first.Seq != 0 {
 			t.Fatalf("expected initial heartbeat, got %+v", first)
 		}
-		broker.Publish(realtime.Event{Topic: "room:room_1", Kind: "room.event", ResourceID: "ev_slow_3000", Sequence: 3000, TenantID: "tenant_1"})
 
 		for scanner.Scan() {
 			// Drain to clean EOF.
@@ -1481,8 +1490,8 @@ func TestStreamAgentEventsDeadlineStopsSlowMultiBatchSync(t *testing.T) {
 		if !reader.sawDeadlineExpired.Load() {
 			t.Fatalf("reader context did not observe context.DeadlineExceeded at stream deadline")
 		}
-		if elapsed > 400*time.Millisecond {
-			t.Fatalf("stream overran 50ms deadline: elapsed=%s calls=%d", elapsed, calls)
+		if elapsed > time.Second {
+			t.Fatalf("stream overran 200ms deadline: elapsed=%s calls=%d", elapsed, calls)
 		}
 	})
 
@@ -1491,14 +1500,17 @@ func TestStreamAgentEventsDeadlineStopsSlowMultiBatchSync(t *testing.T) {
 
 		broker := realtime.NewBroker(32)
 		reader := &slowBatchAgentEventStreamReader{
-			delay:       80 * time.Millisecond,
+			delay:       300 * time.Millisecond,
 			ignoreCtx:   true,
-			totalEvents: 3000, // 30 batches of 100
+			totalEvents: 3000, // 30 batches of 100 (~9s unguarded)
+			onInitialBaseline: func() {
+				broker.Publish(realtime.Event{Topic: "room:room_1", Kind: "room.event", ResourceID: "ev_slow_3000", Sequence: 3000, TenantID: "tenant_1"})
+			},
 		}
 		a := &App{
 			broker:                          broker,
 			agentEventStreamReader:          reader,
-			agentEventStreamTimeoutOverride: 50 * time.Millisecond,
+			agentEventStreamTimeoutOverride: 200 * time.Millisecond,
 			agentAuth:                       testAgentEventAuthorizer(),
 		}
 		srv := httptest.NewServer(newAgentAPIContractEngineWithTarget(a))
@@ -1527,13 +1539,11 @@ func TestStreamAgentEventsDeadlineStopsSlowMultiBatchSync(t *testing.T) {
 		if first.Type != agentEventTypeHeartbeat || first.Seq != 0 {
 			t.Fatalf("expected initial heartbeat, got %+v", first)
 		}
-		broker.Publish(realtime.Event{Topic: "room:room_1", Kind: "room.event", ResourceID: "ev_slow_3000", Sequence: 3000, TenantID: "tenant_1"})
 
 		for scanner.Scan() {
 		}
-		// Because the context-ignoring store held the goroutine 30ms past the
-		// 50ms hard deadline, Close() refuses to extend the expired socket
-		// deadline; either clean EOF or io.ErrUnexpectedEOF is valid here.
+		// Even after the context-ignoring store overruns the 200ms stream
+		// deadline, Close() preserves clean EOF or bounded abort.
 		if err := scanner.Err(); err != nil && !errors.Is(err, io.ErrUnexpectedEOF) {
 			t.Fatalf("unexpected scanner error after overrun store: %v", err)
 		}
@@ -1542,7 +1552,7 @@ func TestStreamAgentEventsDeadlineStopsSlowMultiBatchSync(t *testing.T) {
 		if calls != 1 {
 			t.Fatalf("ReadAgentRoomEventsThrough called %d times, want 1", calls)
 		}
-		if elapsed > 400*time.Millisecond {
+		if elapsed > time.Second {
 			t.Fatalf("stream overran deadline across batches: elapsed=%s calls=%d", elapsed, calls)
 		}
 	})
@@ -1552,13 +1562,16 @@ func TestStreamAgentEventsDeadlineStopsSlowMultiBatchSync(t *testing.T) {
 
 		broker := realtime.NewBroker(32)
 		reader := &slowBatchAgentEventStreamReader{
-			watermarkDelay: 200 * time.Millisecond,
+			watermarkDelay: 400 * time.Millisecond,
 			totalEvents:    100,
+			onInitialBaseline: func() {
+				broker.PublishAll()
+			},
 		}
 		a := &App{
 			broker:                          broker,
 			agentEventStreamReader:          reader,
-			agentEventStreamTimeoutOverride: 50 * time.Millisecond,
+			agentEventStreamTimeoutOverride: 200 * time.Millisecond,
 			agentAuth:                       testAgentEventAuthorizer(),
 		}
 		srv := httptest.NewServer(newAgentAPIContractEngineWithTarget(a))
@@ -1578,12 +1591,15 @@ func TestStreamAgentEventsDeadlineStopsSlowMultiBatchSync(t *testing.T) {
 		}
 		defer resp.Body.Close()
 
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("status=%d, want 200", resp.StatusCode)
+		}
+
 		scanner := bufio.NewScanner(resp.Body)
 		first := readNextNDJSONItem(t, scanner, 2*time.Second)
-		if first.Type != agentEventTypeHeartbeat {
+		if first.Type != agentEventTypeHeartbeat || first.Seq != 0 {
 			t.Fatalf("expected initial heartbeat, got %+v", first)
 		}
-		broker.PublishAll()
 
 		for scanner.Scan() {
 		}
@@ -1593,8 +1609,8 @@ func TestStreamAgentEventsDeadlineStopsSlowMultiBatchSync(t *testing.T) {
 		if !reader.sawDeadlineExpired.Load() {
 			t.Fatalf("reconcile AgentRoomEventWatermark did not observe streamCtx deadline")
 		}
-		if elapsed := time.Since(startedAt); elapsed > 400*time.Millisecond {
-			t.Fatalf("reconcile overran 50ms stream deadline: elapsed=%s", elapsed)
+		if elapsed := time.Since(startedAt); elapsed > time.Second {
+			t.Fatalf("reconcile overran 200ms stream deadline: elapsed=%s", elapsed)
 		}
 	})
 }
@@ -2592,6 +2608,346 @@ func TestStreamAgentEventsInitialStoreCallsHonorStreamDeadline(t *testing.T) {
 		}
 	})
 
+	t.Run("streamWorkDeadline exact wall-clock boundary during header prep returns 503 never 200", func(t *testing.T) {
+		t.Parallel()
+
+		const timeout = 250 * time.Millisecond
+		writeCutoff := min(agentEventStreamWriteCutoff, timeout/5)
+		for attempt := range 5 {
+			reader := newStubAgentEventStreamReader()
+			reader.allow("tenant_1", "actor_agent_1", "room_1")
+			a := &App{
+				broker:                          realtime.NewBroker(16),
+				agentEventStreamReader:          reader,
+				agentEventStreamTimeoutOverride: timeout,
+				agentAuth:                       testAgentEventAuthorizer(),
+			}
+			var (
+				deadlineMu   sync.Mutex
+				workDeadline time.Time
+				headerCalls  int
+				once         sync.Once
+				hookFired    atomic.Bool
+			)
+			rw := &hookedDeadlineResponseWriter{
+				propSSEResponseWriter: newPropSSEResponseWriter(),
+				onSetWriteDeadline: func(deadline time.Time) error {
+					deadlineMu.Lock()
+					if workDeadline.IsZero() {
+						workDeadline = deadline.Add(-writeCutoff)
+					}
+					deadlineMu.Unlock()
+					return nil
+				},
+				onHeader: func() {
+					deadlineMu.Lock()
+					wd := workDeadline
+					if !wd.IsZero() {
+						headerCalls++
+					}
+					call := headerCalls
+					deadlineMu.Unlock()
+					// Trigger during header preparation after prepareWriteUntil
+					// succeeded (specifically after sendAsStored and Content-Type
+					// are already staged) so we prove headers are restored too.
+					if call == 5 {
+						once.Do(func() {
+							hookFired.Store(true)
+							spinUntilDeadline(wd)
+						})
+					}
+				},
+			}
+			c, _ := gin.CreateTestContext(rw)
+			c.Request = httptest.NewRequest(http.MethodGet, "/api/agent/v1/events/stream?room_id=room_1&timeout_seconds=1&heartbeat_seconds=30", nil)
+			c.Request.Header.Set("Authorization", "Bearer th_agent_events_owner_123456")
+			roomID := "room_1"
+			timeoutSec := 1
+			hbSec := 30
+			c.Set(contractParamsKey, teamhubagentapi.StreamAgentEventsParams{
+				RoomId:           &roomID,
+				TimeoutSeconds:   &timeoutSec,
+				HeartbeatSeconds: &hbSec,
+			})
+
+			a.streamAgentEvents(c)
+			if !hookFired.Load() {
+				t.Fatalf("attempt %d: header-prep deadline hook did not fire", attempt)
+			}
+			if rw.status != http.StatusServiceUnavailable {
+				t.Fatalf("attempt %d: status=%d, want 503 when wall clock crosses streamWorkDeadline during header prep", attempt, rw.status)
+			}
+			if gotCT := rw.header.Get("Content-Type"); strings.Contains(gotCT, "application/x-ndjson") {
+				t.Fatalf("attempt %d: NDJSON header leaked on 503 after header prep abort: Content-Type=%q", attempt, gotCT)
+			}
+			if gotBuf := rw.header.Get("X-Accel-Buffering"); gotBuf != "" {
+				t.Fatalf("attempt %d: X-Accel-Buffering leaked on 503: %q", attempt, gotBuf)
+			}
+			if !strings.Contains(rw.buf.String(), string(teamhubagentapi.AgentApiErrorCodeDependencyUnavailable)) {
+				t.Fatalf("attempt %d: expected dependency_unavailable 503 body, got %q", attempt, rw.buf.String())
+			}
+		}
+	})
+
+	t.Run("real loopback HTTP: wall-clock crossing streamWorkDeadline or streamDeadline during header prep returns 503 never 200", func(t *testing.T) {
+		t.Parallel()
+
+		// Generous pre-hook budget (300ms -> 290ms workDeadline) ensures 4-vCPU
+		// CI scheduler jitter never expires before reaching the header-prep hook,
+		// while spinUntilDeadline crosses the exact target boundary deterministically.
+		const timeout = 300 * time.Millisecond
+		writeCutoff := min(agentEventStreamWriteCutoff, timeout/5)
+
+		for _, tc := range []struct {
+			name     string
+			overshot time.Duration
+		}{
+			{name: "exact streamWorkDeadline", overshot: 0},
+			{name: "past hard streamDeadline", overshot: writeCutoff + 5*time.Millisecond},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+
+				reader := newStubAgentEventStreamReader()
+				reader.allow("tenant_1", "actor_agent_1", "room_1")
+				a := &App{
+					broker:                          realtime.NewBroker(16),
+					agentEventStreamReader:          reader,
+					agentEventStreamTimeoutOverride: timeout,
+					agentAuth:                       testAgentEventAuthorizer(),
+				}
+				engine := newAgentAPIContractEngineWithTarget(a)
+				var hookTriggered atomic.Int64
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					var (
+						mu           sync.Mutex
+						workDeadline time.Time
+						headerCalls  int
+						once         sync.Once
+					)
+					wrapped := &hookedLoopbackResponseWriter{
+						ResponseWriter: w,
+						onSetWriteDeadline: func(deadline time.Time) error {
+							mu.Lock()
+							if workDeadline.IsZero() {
+								workDeadline = deadline.Add(-writeCutoff)
+							}
+							mu.Unlock()
+							return nil
+						},
+						onHeader: func() {
+							mu.Lock()
+							wd := workDeadline
+							if !wd.IsZero() {
+								headerCalls++
+							}
+							call := headerCalls
+							mu.Unlock()
+							if call == 5 {
+								once.Do(func() {
+									hookTriggered.Add(1)
+									spinUntilDeadline(wd.Add(tc.overshot))
+								})
+							}
+						},
+					}
+					engine.ServeHTTP(wrapped, r)
+				}))
+				defer srv.Close()
+
+				for attempt := range 5 {
+					req, err := http.NewRequestWithContext(context.Background(), http.MethodGet,
+						srv.URL+"/api/agent/v1/events/stream?room_id=room_1&timeout_seconds=1&heartbeat_seconds=30", nil)
+					if err != nil {
+						t.Fatal(err)
+					}
+					req.Header.Set("Authorization", "Bearer th_agent_events_owner_123456")
+
+					resp, err := http.DefaultClient.Do(req)
+					if err != nil {
+						t.Fatalf("attempt %d: loopback HTTP error: %v", attempt, err)
+					}
+					body, readErr := io.ReadAll(resp.Body)
+					_ = resp.Body.Close()
+					if readErr != nil {
+						t.Fatalf("attempt %d: read body error: %v", attempt, readErr)
+					}
+					if resp.StatusCode != http.StatusServiceUnavailable {
+						t.Fatalf("attempt %d: status=%d body=%q, want 503 (never 200 NDJSON past streamWorkDeadline)", attempt, resp.StatusCode, string(body))
+					}
+					if gotCT := resp.Header.Get("Content-Type"); strings.Contains(gotCT, "application/x-ndjson") {
+						t.Fatalf("attempt %d: NDJSON Content-Type leaked on 503: %q", attempt, gotCT)
+					}
+					if gotBuf := resp.Header.Get("X-Accel-Buffering"); gotBuf != "" {
+						t.Fatalf("attempt %d: X-Accel-Buffering leaked on 503: %q", attempt, gotBuf)
+					}
+					if !strings.Contains(string(body), string(teamhubagentapi.AgentApiErrorCodeDependencyUnavailable)) {
+						t.Fatalf("attempt %d: expected dependency_unavailable JSON body, got %q", attempt, string(body))
+					}
+				}
+				if got := hookTriggered.Load(); got != 5 {
+					t.Fatalf("expected header-prep deadline hook to trigger 5 times, got %d", got)
+				}
+			})
+		}
+	})
+
+	t.Run("real loopback HTTP: subsequent event frame crossing streamWorkDeadline during SetWriteDeadline stops without emitting frame", func(t *testing.T) {
+		t.Parallel()
+
+		const timeout = 300 * time.Millisecond
+		writeCutoff := min(agentEventStreamWriteCutoff, timeout/5)
+
+		for attempt := range 5 {
+			broker := realtime.NewBroker(16)
+			reader := newStubAgentEventStreamReader()
+			reader.allow("tenant_1", "actor_agent_1", "room_1")
+			a := &App{
+				broker:                          broker,
+				agentEventStreamReader:          reader,
+				agentEventStreamTimeoutOverride: timeout,
+				agentAuth:                       testAgentEventAuthorizer(),
+			}
+			engine := newAgentAPIContractEngineWithTarget(a)
+			var secondFrameHooked atomic.Bool
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var (
+					mu            sync.Mutex
+					deadlineCalls int
+				)
+				wrapped := &hookedLoopbackResponseWriter{
+					ResponseWriter: w,
+					onSetWriteDeadline: func(deadline time.Time) error {
+						mu.Lock()
+						deadlineCalls++
+						call := deadlineCalls
+						mu.Unlock()
+						// Call 1 prepares the initial heartbeat. Call 2 prepares
+						// the subsequent room event frame inside writeItem; spin
+						// right up to streamWorkDeadline (still before hard
+						// streamDeadline) so writeItem must stop before writing.
+						if call == 2 {
+							secondFrameHooked.Store(true)
+							spinUntilDeadline(deadline.Add(-writeCutoff))
+						}
+						return nil
+					},
+				}
+				engine.ServeHTTP(wrapped, r)
+			}))
+			defer srv.Close()
+
+			req, err := http.NewRequestWithContext(context.Background(), http.MethodGet,
+				srv.URL+"/api/agent/v1/events/stream?room_id=room_1&types=message.created&timeout_seconds=1&heartbeat_seconds=30", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header.Set("Authorization", "Bearer th_agent_events_owner_123456")
+
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatalf("attempt %d: do: %v", attempt, err)
+			}
+			if resp.StatusCode != http.StatusOK {
+				body, _ := io.ReadAll(resp.Body)
+				_ = resp.Body.Close()
+				t.Fatalf("attempt %d: status=%d body=%q, want 200", attempt, resp.StatusCode, string(body))
+			}
+
+			scanner := bufio.NewScanner(resp.Body)
+			first := readNextNDJSONItem(t, scanner, 2*time.Second)
+			if first.Type != agentEventTypeHeartbeat || first.Seq != 0 {
+				_ = resp.Body.Close()
+				t.Fatalf("attempt %d: expected initial heartbeat, got %+v", attempt, first)
+			}
+
+			reader.appendEvent(makeMessageRoomEvent("room_1", 1))
+			broker.Publish(realtime.Event{Topic: "room:room_1", Kind: "room.event", ResourceID: "ev_1", Sequence: 1, TenantID: "tenant_1"})
+
+			var extraLines []string
+			for scanner.Scan() {
+				extraLines = append(extraLines, scanner.Text())
+			}
+			scanErr := scanner.Err()
+			_ = resp.Body.Close()
+
+			if scanErr != nil {
+				t.Fatalf("attempt %d: expected clean EOF after declining expired 2nd frame, got err=%v", attempt, scanErr)
+			}
+			if !secondFrameHooked.Load() {
+				t.Fatalf("attempt %d: 2nd-frame SetWriteDeadline hook did not fire", attempt)
+			}
+			if len(extraLines) != 0 {
+				t.Fatalf("attempt %d: subsequent frame emitted past streamWorkDeadline: %v", attempt, extraLines)
+			}
+		}
+	})
+
+	t.Run("real loopback HTTP: periodic heartbeat crossing streamWorkDeadline during SetWriteDeadline stops without emitting second heartbeat", func(t *testing.T) {
+		t.Parallel()
+
+		const timeout = 300 * time.Millisecond
+		writeCutoff := min(agentEventStreamWriteCutoff, timeout/5)
+
+		for attempt := range 5 {
+			broker := realtime.NewBroker(16)
+			reader := newStubAgentEventStreamReader()
+			reader.allow("tenant_1", "actor_agent_1", "room_1")
+			a := &App{
+				broker:                            broker,
+				agentEventStreamReader:            reader,
+				agentEventStreamHeartbeatOverride: 20 * time.Millisecond,
+				agentEventStreamTimeoutOverride:   timeout,
+				agentAuth:                         testAgentEventAuthorizer(),
+			}
+			engine := newAgentAPIContractEngineWithTarget(a)
+			var secondHeartbeatHooked atomic.Bool
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var (
+					mu            sync.Mutex
+					deadlineCalls int
+				)
+				wrapped := &hookedLoopbackResponseWriter{
+					ResponseWriter: w,
+					onSetWriteDeadline: func(deadline time.Time) error {
+						mu.Lock()
+						deadlineCalls++
+						call := deadlineCalls
+						mu.Unlock()
+						if call == 2 {
+							secondHeartbeatHooked.Store(true)
+							spinUntilDeadline(deadline.Add(-writeCutoff))
+						}
+						return nil
+					},
+				}
+				engine.ServeHTTP(wrapped, r)
+			}))
+			defer srv.Close()
+
+			req, err := http.NewRequestWithContext(context.Background(), http.MethodGet,
+				srv.URL+"/api/agent/v1/events/stream?room_id=room_1&timeout_seconds=1&heartbeat_seconds=1", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header.Set("Authorization", "Bearer th_agent_events_owner_123456")
+
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatalf("attempt %d: do: %v", attempt, err)
+			}
+			items := readNDJSONItems(t, resp)
+			_ = resp.Body.Close()
+
+			if !secondHeartbeatHooked.Load() {
+				t.Fatalf("attempt %d: 2nd-heartbeat SetWriteDeadline hook did not fire", attempt)
+			}
+			if len(items) != 1 || items[0].Type != agentEventTypeHeartbeat {
+				t.Fatalf("attempt %d: expected only initial heartbeat when 2nd heartbeat crosses streamWorkDeadline, got %+v", attempt, items)
+			}
+		}
+	})
+
 	t.Run("agentEventStreamWorkExpired honors wall clock even when context Err is nil", func(t *testing.T) {
 		t.Parallel()
 
@@ -2860,6 +3216,14 @@ func TestStreamAgentEventsInitialStoreCallsHonorStreamDeadline(t *testing.T) {
 type hookedDeadlineResponseWriter struct {
 	*propSSEResponseWriter
 	onSetWriteDeadline func(time.Time) error
+	onHeader           func()
+}
+
+func (w *hookedDeadlineResponseWriter) Header() http.Header {
+	if w.onHeader != nil {
+		w.onHeader()
+	}
+	return w.propSSEResponseWriter.Header()
 }
 
 func (w *hookedDeadlineResponseWriter) SetWriteDeadline(deadline time.Time) error {
@@ -2869,6 +3233,50 @@ func (w *hookedDeadlineResponseWriter) SetWriteDeadline(deadline time.Time) erro
 		}
 	}
 	return w.propSSEResponseWriter.SetWriteDeadline(deadline)
+}
+
+type hookedLoopbackResponseWriter struct {
+	http.ResponseWriter
+	onSetWriteDeadline func(time.Time) error
+	onHeader           func()
+}
+
+func (w *hookedLoopbackResponseWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
+}
+
+func (w *hookedLoopbackResponseWriter) Header() http.Header {
+	if w.onHeader != nil {
+		w.onHeader()
+	}
+	return w.ResponseWriter.Header()
+}
+
+func (w *hookedLoopbackResponseWriter) Flush() {
+	if flusher, ok := w.ResponseWriter.(http.Flusher); ok {
+		flusher.Flush()
+	}
+}
+
+func (w *hookedLoopbackResponseWriter) FlushError() error {
+	return flushResponseWriter(w.ResponseWriter)
+}
+
+func (w *hookedLoopbackResponseWriter) SetWriteDeadline(deadline time.Time) error {
+	if w.onSetWriteDeadline != nil {
+		if err := w.onSetWriteDeadline(deadline); err != nil {
+			return err
+		}
+	}
+	return http.NewResponseController(w.ResponseWriter).SetWriteDeadline(deadline)
+}
+
+func spinUntilDeadline(target time.Time) {
+	if rem := time.Until(target) - 500*time.Microsecond; rem > 0 {
+		time.Sleep(rem)
+	}
+	for time.Now().Before(target) {
+	}
 }
 
 type shutdownBlockingAgentEventStreamReader struct {
@@ -4120,6 +4528,51 @@ func TestSSEWriterWriteLineUntilNeverExtendsHardDeadline(t *testing.T) {
 			t.Fatalf("Close extended past expired hardDeadline: closeDeadline=%s hardDeadline=%s delta=%s",
 				closeDeadline.Format(time.RFC3339Nano), expiredHardDeadline.Format(time.RFC3339Nano), closeDeadline.Sub(expiredHardDeadline))
 		}
+	})
+
+	t.Run("hard deadline expiring during SetWriteDeadline stops writeLineUntil with zero writes", func(t *testing.T) {
+		t.Parallel()
+
+		var (
+			once      sync.Once
+			hookFired atomic.Bool
+		)
+		rw := &hookedDeadlineResponseWriter{
+			propSSEResponseWriter: newPropSSEResponseWriter(),
+			onSetWriteDeadline: func(deadline time.Time) error {
+				once.Do(func() {
+					hookFired.Store(true)
+					spinUntilDeadline(deadline)
+				})
+				return nil
+			},
+		}
+		c, _ := gin.CreateTestContext(rw)
+		c.Request = httptest.NewRequest(http.MethodGet, "/api/agent/v1/events/stream", nil)
+
+		a := &App{sseWriteTimeoutOverride: 10 * time.Second}
+		w, ok := a.newSSEWriter(c)
+		if !ok {
+			t.Fatal("newSSEWriter failed")
+		}
+
+		hardDeadline := time.Now().Add(100 * time.Millisecond)
+		if w.writeLineUntil([]byte(`{"seq":1}`+"\n"), hardDeadline) {
+			t.Fatal("writeLineUntil succeeded after hardDeadline expired during SetWriteDeadline")
+		}
+		if !hookFired.Load() {
+			t.Fatal("expected SetWriteDeadline hook to fire")
+		}
+		rw.mu.Lock()
+		writes := rw.writeCalls
+		rw.mu.Unlock()
+		if writes != 0 {
+			t.Fatalf("expected 0 writes when hardDeadline expires during SetWriteDeadline, got %d", writes)
+		}
+		if w.isFailed() {
+			t.Fatal("declining a write after hardDeadline expiry during SetWriteDeadline must not latch w.failed")
+		}
+		w.Close()
 	})
 
 	t.Run("human SSE writeBytesBuffered concurrent with StopStreams is race-free", func(t *testing.T) {

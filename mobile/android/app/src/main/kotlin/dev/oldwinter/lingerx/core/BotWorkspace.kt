@@ -321,7 +321,12 @@ internal fun LingerUiState.withWorkspaceCore(incoming: CoreScopeDto): LingerUiSt
         roomsHydratedForAlerts = false, liveHydratedForAlerts = false,
         discovered = emptyList(),
         pendingPairConfirmation = pendingPairConfirmation?.takeIf { sameVisitAfterHydration(next) },
-        bannerError = null, lastCoreTransientError = null, pinProbe = null, pinProbeBusy = false,
+        bannerError = null,
+        bannerErrorOrigin = BannerErrorOrigin.UNTRUSTED_CORE_OR_NETWORK,
+        bannerErrorDetailKind = null,
+        lastCoreTransientError = null,
+        lastCoreTransientDetailKind = null,
+        pinProbe = null, pinProbeBusy = false,
         activeVoiceSession = null, minimizedVoice = null, connectReturnRoute = null, toast = null, profile = null,
         route = if (route is AppRoute.Connect || route is AppRoute.Main) route else AppRoute.Main(),
     )

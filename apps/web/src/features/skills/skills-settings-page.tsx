@@ -55,12 +55,20 @@ import {
 } from "./skill-upload-dialog";
 import {
   agentSkillBindingsQueryOptions,
-  deleteAgentSkillBinding,
   deleteSkillManifest,
   invalidateSkillQueries,
-  putAgentSkillBinding,
   skillManifestsQueryOptions,
 } from "./skills-queries";
+import {
+  executeAgentSkillBindingMutation,
+  finiteNumber as num,
+  isPlainObject as isObj,
+  nonEmptyString as nonEmpty,
+  normalizeTenantAgents,
+  safeSkillError,
+  safeString as str,
+  type AgentBindingMutationInput,
+} from "./skills-settings-resilience";
 import { skillsMessages as m } from "./skills.messages";
 
 type SkillsHubTab = "library" | "agents" | "local";
@@ -182,12 +190,7 @@ export function SkillsSettingsPage() {
   ).find((actor) => actor?.tenant_id === tenantId)?.id;
 
   const allAgents = useMemo(
-    () =>
-      Array.isArray(agentsQuery.data?.items)
-        ? agentsQuery.data.items.filter((agent): agent is TeamHubTenantAgent =>
-            Boolean(agent && typeof agent === "object" && agent.actor),
-          )
-        : [],
+    () => normalizeTenantAgents(agentsQuery.data?.items),
     [agentsQuery.data?.items],
   );
   const ownedAgents = useMemo(
@@ -220,11 +223,13 @@ export function SkillsSettingsPage() {
       const data = ownedBindingQueries[index]?.data;
       if (data) {
         map.set(agent.actor.id, {
-          bindingVersion: data.binding_version,
+          bindingVersion: num(data.binding_version),
           items: Array.isArray(data.items)
             ? data.items.filter(
-                (binding): binding is TeamHubAgentSkillBinding =>
-                  Boolean(binding && typeof binding === "object"),
+                (b): b is TeamHubAgentSkillBinding =>
+                  isObj(b) &&
+                  isObj(b.skill) &&
+                  typeof b.skill.skill_id === "string",
               )
             : [],
         });
@@ -262,36 +267,45 @@ export function SkillsSettingsPage() {
 
     const manifests = Array.isArray(manifestsQuery.data)
       ? manifestsQuery.data.filter(
-          (manifest): manifest is TeamHubSkillManifest =>
-            Boolean(
-              manifest && typeof manifest === "object" && manifest.skill_id,
-            ),
+          (m): m is TeamHubSkillManifest =>
+            isObj(m) && Boolean(nonEmpty(m.skill_id)),
         )
       : [];
     for (const manifest of manifests) {
-      let group = groups.get(manifest.skill_id);
+      const skillId = manifest.skill_id;
+      const manifestVersion = str(manifest.manifest_version);
+      const name =
+        nonEmpty(manifest.name) ?? nonEmpty(manifest.package_name) ?? skillId;
+      const packageName =
+        nonEmpty(manifest.package_name) ?? nonEmpty(manifest.name) ?? skillId;
+      let group = groups.get(skillId);
       if (!group) {
         group = {
-          accessScope: manifest.access_scope,
+          accessScope:
+            manifest.access_scope === "platform" ||
+            manifest.access_scope === "owner"
+              ? manifest.access_scope
+              : "tenant",
           boundAgentIds: new Set<string>(),
-          createdByActorId: manifest.created_by_actor_id,
-          description: manifest.description,
+          createdByActorId: nonEmpty(manifest.created_by_actor_id),
+          description: str(manifest.description),
           isDefault: false,
-          name: manifest.name,
-          ownerActorId: manifest.owner_actor_id,
-          packageName: manifest.package_name,
-          skillId: manifest.skill_id,
+          name,
+          ownerActorId: nonEmpty(manifest.owner_actor_id),
+          packageName,
+          skillId,
           versions: new Map(),
         };
-        groups.set(manifest.skill_id, group);
+        groups.set(skillId, group);
       }
-      group.versions.set(manifest.manifest_version, {
-        availability: manifest.availability,
-        createdAt: Date.parse(manifest.created_at) || 0,
-        fileCount: manifest.file_count,
-        manifestVersion: manifest.manifest_version,
-        packageSha256: manifest.package_sha256,
-        sizeBytes: manifest.size_bytes,
+      group.versions.set(manifestVersion, {
+        availability:
+          manifest.availability === "disabled" ? "disabled" : "active",
+        createdAt: Date.parse(str(manifest.created_at)) || 0,
+        fileCount: num(manifest.file_count),
+        manifestVersion,
+        packageSha256: str(manifest.package_sha256),
+        sizeBytes: num(manifest.size_bytes),
       });
     }
 
@@ -309,25 +323,27 @@ export function SkillsSettingsPage() {
       for (const skill of Array.isArray(agent.skill_bindings)
         ? agent.skill_bindings
         : []) {
-        if (!skill) continue;
+        if (!isObj(skill) || !nonEmpty(skill.skill_id)) continue;
+        const skillName = nonEmpty(skill.name) ?? skill.skill_id;
+        const skillVersion = str(skill.manifest_version);
         let group = groups.get(skill.skill_id);
         if (!group) {
           group = {
             accessScope: skill.is_default ? "platform" : "tenant",
             boundAgentIds: new Set<string>(),
-            description: skill.description ?? "",
+            description: str(skill.description),
             isDefault: Boolean(skill.is_default),
-            name: skill.name,
-            packageName: skill.name,
+            name: skillName,
+            packageName: skillName,
             skillId: skill.skill_id,
             versions: new Map([
               [
-                skill.manifest_version,
+                skillVersion,
                 {
                   availability: "active",
                   createdAt: 0,
                   fileCount: 1,
-                  manifestVersion: skill.manifest_version,
+                  manifestVersion: skillVersion,
                   packageSha256: "",
                   sizeBytes: 0,
                 },
@@ -347,20 +363,23 @@ export function SkillsSettingsPage() {
       const versions = [...group.versions.values()].sort(
         (left, right) =>
           right.createdAt - left.createdAt ||
-          right.manifestVersion.localeCompare(left.manifestVersion),
+          str(right.manifestVersion).localeCompare(str(left.manifestVersion)),
       );
       const latest = versions[0];
       if (!latest) continue;
       const latestManifest = manifests.find(
         (item: TeamHubSkillManifest) =>
           item.skill_id === group.skillId &&
-          item.manifest_version === latest.manifestVersion,
+          str(item.manifest_version) === latest.manifestVersion,
       );
       result.push({
         accessScope: group.accessScope,
         boundAgentCount: group.boundAgentIds.size,
         createdByActorId: group.createdByActorId,
-        description: latestManifest?.description ?? group.description,
+        description:
+          typeof latestManifest?.description === "string"
+            ? latestManifest.description
+            : group.description,
         isDefault: group.isDefault,
         latestVersion: latest.manifestVersion,
         name: group.name,
@@ -375,7 +394,7 @@ export function SkillsSettingsPage() {
         CATEGORY_SORT_RANK[catalogGroupCategory(left)] -
         CATEGORY_SORT_RANK[catalogGroupCategory(right)];
       if (rankDiff !== 0) return rankDiff;
-      return left.name.localeCompare(right.name);
+      return str(left.name).localeCompare(str(right.name));
     });
     return result;
   }, [allAgents, bindingsByAgentId, manifestsQuery.data]);
@@ -415,7 +434,11 @@ export function SkillsSettingsPage() {
       );
       if (found) return found;
     }
-    return filteredCatalog[0] ?? null;
+    return (
+      filteredCatalog.find((group) => group.latestVersion.length > 0) ??
+      filteredCatalog[0] ??
+      null
+    );
   }, [filteredCatalog, selectedSkillParam]);
 
   const effectiveAgentId =
@@ -509,56 +532,17 @@ export function SkillsSettingsPage() {
   }, [activeSkill, bindingsByAgentId, ownedAgents]);
 
   const bindingInFlightRef = useRef(false);
+  const deleteSkillInFlightRef = useRef(false);
 
   const agentBindingMutation = useMutation({
-    mutationFn: async (input: {
-      readonly action: "bind" | "toggle" | "unbind";
-      readonly agent: TeamHubTenantAgent;
-      readonly manifestVersion: string;
-      readonly skillId: string;
-    }) => {
-      const current = await queryClient.fetchQuery(
-        agentSkillBindingsQueryOptions(client, tenantId, input.agent.actor.id),
-      );
-      const currentItems = Array.isArray(current?.items) ? current.items : [];
-      const existing = currentItems.find(
-        (item) => item?.skill?.skill_id === input.skillId,
-      );
-      if (input.action === "unbind") {
-        await deleteAgentSkillBinding(
-          client,
-          tenantId,
-          input.agent.actor.id,
-          input.skillId,
-          current.binding_version,
-        );
-      } else if (input.action === "toggle" && existing) {
-        await putAgentSkillBinding(
-          client,
-          tenantId,
-          input.agent.actor.id,
-          input.skillId,
-          {
-            config: existing.config,
-            enabled: !existing.enabled,
-            expected_binding_version: current.binding_version,
-            manifest_version: existing.skill.manifest_version,
-          },
-        );
-      } else {
-        await putAgentSkillBinding(
-          client,
-          tenantId,
-          input.agent.actor.id,
-          input.skillId,
-          {
-            config: existing?.config ?? {},
-            enabled: true,
-            expected_binding_version: current.binding_version,
-            manifest_version: input.manifestVersion,
-          },
-        );
-      }
+    mutationFn: async (input: AgentBindingMutationInput) => {
+      await executeAgentSkillBindingMutation({
+        client,
+        fallbackError: t(m.bindingActionFailed),
+        input,
+        queryClient,
+        tenantId,
+      });
       await invalidateSkillQueries(queryClient, tenantId, input.agent.actor.id);
     },
     onSuccess: (_data, variables) => {
@@ -569,8 +553,7 @@ export function SkillsSettingsPage() {
       }
     },
     onError: (error, variables) => {
-      const message =
-        error instanceof Error ? error.message : t(m.bindingActionFailed);
+      const message = safeSkillError(error, t(m.bindingActionFailed));
       setMatrixError(message);
       if (variables.action === "unbind") {
         setUnbindError(message);
@@ -581,15 +564,19 @@ export function SkillsSettingsPage() {
     },
   });
 
-  function handleAgentBindingMutation(input: {
-    readonly action: "bind" | "toggle" | "unbind";
-    readonly agent: TeamHubTenantAgent;
-    readonly manifestVersion: string;
-    readonly skillId: string;
-  }) {
+  function handleAgentBindingMutation(input: AgentBindingMutationInput) {
     if (bindingInFlightRef.current || agentBindingMutation.isPending) return;
     bindingInFlightRef.current = true;
-    agentBindingMutation.mutate(input);
+    try {
+      agentBindingMutation.mutate(input);
+    } catch (error) {
+      bindingInFlightRef.current = false;
+      const message = safeSkillError(error, t(m.bindingActionFailed));
+      setMatrixError(message);
+      if (input.action === "unbind") {
+        setUnbindError(message);
+      }
+    }
   }
 
   const deleteSkillMutation = useMutation({
@@ -611,11 +598,23 @@ export function SkillsSettingsPage() {
       });
     },
     onError: (error) => {
-      setDeleteSkillError(
-        error instanceof Error ? error.message : t(m.deleteSkillFailed),
-      );
+      setDeleteSkillError(safeSkillError(error, t(m.deleteSkillFailed)));
+    },
+    onSettled: () => {
+      deleteSkillInFlightRef.current = false;
     },
   });
+
+  function handleDeleteSkill(target: PendingSkillDelete) {
+    if (deleteSkillInFlightRef.current || deleteSkillMutation.isPending) return;
+    deleteSkillInFlightRef.current = true;
+    try {
+      deleteSkillMutation.mutate(target);
+    } catch (error) {
+      deleteSkillInFlightRef.current = false;
+      setDeleteSkillError(safeSkillError(error, t(m.deleteSkillFailed)));
+    }
+  }
 
   function scopeLabel(group: CatalogSkillGroup): string {
     if (group.isDefault) return t(m.scopePlatform);
@@ -817,10 +816,14 @@ export function SkillsSettingsPage() {
                             {group.description}
                           </p>
                           <div className="mt-0.5 flex min-w-0 flex-wrap items-center gap-2 text-[11px] tabular-nums text-app-muted">
-                            <span className="min-w-0 max-w-full truncate font-mono">
-                              v{group.latestVersion}
-                            </span>
-                            <span>·</span>
+                            {group.latestVersion ? (
+                              <>
+                                <span className="min-w-0 max-w-full truncate font-mono">
+                                  v{group.latestVersion}
+                                </span>
+                                <span>·</span>
+                              </>
+                            ) : null}
                             <span>
                               {t(m.boundAgentsCount, {
                                 count: group.boundAgentCount,
@@ -986,13 +989,17 @@ export function SkillsSettingsPage() {
                                     activeSkill.skillId,
                                 )
                               : undefined;
-                            const runtimeType =
-                              agent.runtime?.placement?.runtime_type;
+                            const runtimeType = nonEmpty(
+                              agent.runtime?.placement?.runtime_type,
+                            );
                             const isEnabled = Boolean(binding?.enabled);
+                            const boundVersion = str(
+                              binding?.skill?.manifest_version,
+                            );
                             const statusText = binding
                               ? binding.enabled
-                                ? `${t(m.statusEnabled)} · v${binding.skill.manifest_version}`
-                                : `${t(m.statusDisabled)} · v${binding.skill.manifest_version}`
+                                ? `${t(m.statusEnabled)}${boundVersion ? ` · v${boundVersion}` : ""}`
+                                : `${t(m.statusDisabled)}${boundVersion ? ` · v${boundVersion}` : ""}`
                               : t(m.statusNotBound);
                             const switchLabel = isEnabled
                               ? t(m.disableAgentSwitch, {
@@ -1102,63 +1109,65 @@ export function SkillsSettingsPage() {
                     </SettingsGroup>
                   </div>
 
-                  <section className="min-w-0 overflow-hidden border-t border-app-border/70 pt-4">
-                    <SkillContentViewer
-                      allowStandalonePublish={!activeSkill.isDefault}
-                      key={JSON.stringify([
-                        tenantId,
-                        currentActorId,
-                        activeSkill.skillId,
-                      ])}
-                      editableAgentId={boundOwnedAgentForActiveSkill}
-                      manifestVersion={activeVersion.manifestVersion}
-                      onManifestPublished={(manifest) => {
-                        setHubStatus(null);
-                        updateHubSearchParams({
-                          skill: manifest.skill_id,
-                          tab: "library",
-                        });
-                        setSelectedVersionBySkill((current) => ({
-                          ...current,
-                          [manifest.skill_id]: manifest.manifest_version,
-                        }));
-                      }}
-                      onPublished={(binding) => {
-                        setHubStatus(null);
-                        updateHubSearchParams({
-                          skill: binding.skill.skill_id,
-                          tab: "library",
-                        });
-                        setSelectedVersionBySkill((current) => ({
-                          ...current,
-                          [binding.skill.skill_id]:
-                            binding.skill.manifest_version,
-                        }));
-                      }}
-                      rehearsal={
-                        currentActorId &&
-                        rehearsalAgent &&
-                        rehearsalBinding &&
-                        rehearsalRecord
-                          ? {
-                              actorId: currentActorId,
-                              agentName: rehearsalAgent.actor.display_name,
-                              binding: rehearsalBinding,
-                              revision: rehearsalRecord.bindingVersion,
-                              versions: activeSkill.versions
-                                .filter(
-                                  (v) =>
-                                    v.availability === "active" &&
-                                    v.fileCount === 1,
-                                )
-                                .map((v) => v.manifestVersion),
-                            }
-                          : undefined
-                      }
-                      skillId={activeSkill.skillId}
-                      tenantId={tenantId}
-                    />
-                  </section>
+                  {activeVersion.manifestVersion ? (
+                    <section className="min-w-0 overflow-hidden border-t border-app-border/70 pt-4">
+                      <SkillContentViewer
+                        allowStandalonePublish={!activeSkill.isDefault}
+                        key={JSON.stringify([
+                          tenantId,
+                          currentActorId,
+                          activeSkill.skillId,
+                        ])}
+                        editableAgentId={boundOwnedAgentForActiveSkill}
+                        manifestVersion={activeVersion.manifestVersion}
+                        onManifestPublished={(manifest) => {
+                          setHubStatus(null);
+                          updateHubSearchParams({
+                            skill: manifest.skill_id,
+                            tab: "library",
+                          });
+                          setSelectedVersionBySkill((current) => ({
+                            ...current,
+                            [manifest.skill_id]: manifest.manifest_version,
+                          }));
+                        }}
+                        onPublished={(binding) => {
+                          setHubStatus(null);
+                          updateHubSearchParams({
+                            skill: binding.skill.skill_id,
+                            tab: "library",
+                          });
+                          setSelectedVersionBySkill((current) => ({
+                            ...current,
+                            [binding.skill.skill_id]:
+                              binding.skill.manifest_version,
+                          }));
+                        }}
+                        rehearsal={
+                          currentActorId &&
+                          rehearsalAgent &&
+                          rehearsalBinding &&
+                          rehearsalRecord
+                            ? {
+                                actorId: currentActorId,
+                                agentName: rehearsalAgent.actor.display_name,
+                                binding: rehearsalBinding,
+                                revision: rehearsalRecord.bindingVersion,
+                                versions: activeSkill.versions
+                                  .filter(
+                                    (v) =>
+                                      v.availability === "active" &&
+                                      v.fileCount === 1,
+                                  )
+                                  .map((v) => v.manifestVersion),
+                              }
+                            : undefined
+                        }
+                        skillId={activeSkill.skillId}
+                        tenantId={tenantId}
+                      />
+                    </section>
+                  ) : null}
                 </>
               ) : (
                 <p className="my-auto text-center text-sm text-app-muted">
@@ -1192,7 +1201,9 @@ export function SkillsSettingsPage() {
               >
                 {allAgents.map((agent) => {
                   const selected = effectiveAgentId === agent.actor.id;
-                  const runtimeType = agent.runtime?.placement?.runtime_type;
+                  const runtimeType = nonEmpty(
+                    agent.runtime?.placement?.runtime_type,
+                  );
                   return (
                     <button
                       aria-pressed={selected}
@@ -1288,15 +1299,15 @@ export function SkillsSettingsPage() {
           }
           error={deleteSkillError}
           onCancel={() => {
-            if (!deleteSkillMutation.isPending) {
+            if (
+              !deleteSkillInFlightRef.current &&
+              !deleteSkillMutation.isPending
+            ) {
               setDeleteSkillError(null);
               setPendingSkillDelete(null);
             }
           }}
-          onConfirm={() => {
-            if (deleteSkillMutation.isPending) return;
-            deleteSkillMutation.mutate(pendingSkillDelete);
-          }}
+          onConfirm={() => handleDeleteSkill(pendingSkillDelete)}
           pending={deleteSkillMutation.isPending}
           title={t(m.deleteSkillConfirmTitle, {
             name: pendingSkillDelete.packageName,

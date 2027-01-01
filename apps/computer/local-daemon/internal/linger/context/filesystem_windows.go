@@ -9,7 +9,6 @@ import (
 	"path"
 	"strings"
 	"time"
-	"unicode"
 
 	"golang.org/x/sys/windows"
 )
@@ -17,16 +16,7 @@ import (
 const contextFileOpenFlags = os.O_RDONLY
 
 func validatePlatformRelativePath(relative string) error {
-	for _, segment := range strings.Split(relative, "/") {
-		if segment == "" || segment == "." || segment == ".." || strings.TrimRight(segment, ". ") != segment || strings.ContainsAny(segment, `<>:"\|?*`) || strings.IndexFunc(segment, func(r rune) bool { return unicode.IsControl(r) }) >= 0 {
-			return errors.New("Context path is not representable on Windows")
-		}
-		stem := strings.ToUpper(strings.SplitN(segment, ".", 2)[0])
-		if stem == "CON" || stem == "PRN" || stem == "AUX" || stem == "NUL" || stem == "CONIN$" || stem == "CONOUT$" || ((strings.HasPrefix(stem, "COM") || strings.HasPrefix(stem, "LPT")) && strings.Contains("123456789¹²³", strings.TrimPrefix(strings.TrimPrefix(stem, "COM"), "LPT")) && len([]rune(stem)) == 4) {
-			return errors.New("Context path uses a reserved Windows name")
-		}
-	}
-	return nil
+	return validateWindowsRelativePath(relative)
 }
 func validatePlatformMappings(mappings []Mapping) error {
 	spellings := map[string]string{}
@@ -103,6 +93,71 @@ func removeTemporaryCLIFile(root *os.Root, relative string) error {
 // replays interrupted replacements on the next activation.
 func syncDirectory(_ *os.Root, _ string) error { return nil }
 
-// singleLink is true on Windows: os.FileInfo carries no link count there, and
-// creating a hard link needs the same access as reading the file directly.
-func singleLink(os.FileInfo) bool { return true }
+// windowsFileLinkQuery abstracts the Win32 handle queries behind
+// singleLinkFile so tests can cover query errors, reparse points, non-disk
+// handles, and link-count edge cases alongside real NTFS handles.
+type windowsFileLinkQuery struct {
+	getFileType func(windows.Handle) (uint32, error)
+	getFileInfo func(windows.Handle, *windows.ByHandleFileInformation) error
+}
+
+var defaultWindowsFileLinkQuery = windowsFileLinkQuery{
+	getFileType: windows.GetFileType,
+	getFileInfo: windows.GetFileInformationByHandle,
+}
+
+// singleLinkFile reports whether file refers to a single-link regular disk
+// file with no reparse-point, directory, or device attributes. It queries the
+// already-open Win32 handle via GetFileType and GetFileInformationByHandle to
+// avoid path-based TOCTOU races and fails closed on any error.
+func singleLinkFile(file *os.File) bool {
+	return checkSingleLinkFile(file, func(f *os.File) (openFileLinkState, error) {
+		return inspectWindowsFileLinkState(f, defaultWindowsFileLinkQuery)
+	})
+}
+
+func inspectWindowsFileLinkState(file *os.File, query windowsFileLinkQuery) (openFileLinkState, error) {
+	if file == nil || query.getFileType == nil || query.getFileInfo == nil {
+		return openFileLinkState{}, errors.New("windows file link inspection is unavailable")
+	}
+	rawConn, err := file.SyscallConn()
+	if err != nil {
+		return openFileLinkState{}, err
+	}
+	var (
+		state    openFileLinkState
+		queryErr error
+	)
+	if err := rawConn.Control(func(fd uintptr) {
+		state, queryErr = inspectWindowsHandleLinkState(windows.Handle(fd), query)
+	}); err != nil {
+		return openFileLinkState{}, err
+	}
+	return state, queryErr
+}
+
+func inspectWindowsHandleLinkState(handle windows.Handle, query windowsFileLinkQuery) (openFileLinkState, error) {
+	if handle == 0 || handle == windows.InvalidHandle {
+		return openFileLinkState{}, windows.ERROR_INVALID_HANDLE
+	}
+	if query.getFileType == nil || query.getFileInfo == nil {
+		return openFileLinkState{}, errors.New("windows handle link query is unavailable")
+	}
+	fileType, err := query.getFileType(handle)
+	if err != nil {
+		return openFileLinkState{}, err
+	}
+	var bhfi windows.ByHandleFileInformation
+	if err := query.getFileInfo(handle, &bhfi); err != nil {
+		return openFileLinkState{}, err
+	}
+	reparse := bhfi.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0
+	regular := fileType == windows.FILE_TYPE_DISK &&
+		!reparse &&
+		bhfi.FileAttributes&(windows.FILE_ATTRIBUTE_DIRECTORY|windows.FILE_ATTRIBUTE_DEVICE) == 0
+	return openFileLinkState{
+		regular:      regular,
+		reparsePoint: reparse,
+		linkCount:    toLinkCount(bhfi.NumberOfLinks),
+	}, nil
+}

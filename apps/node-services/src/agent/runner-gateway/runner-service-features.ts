@@ -71,9 +71,14 @@ export const UNGATED_WELCOME_SERVICE_FEATURES: readonly WelcomeServiceFeature[] 
     "cli_tools",
     "dsh_extensions",
     "model_response_truncation",
+    "model_response_prompt_cache",
     "system_telemetry_pinned_source",
     "runtime_catalog_diagnostic_codes",
     "runtime_diagnostics_pending",
+    "local_plugins",
+    "local_plugin_setup",
+    "mcp_diagnosis",
+    "mcp_tools_baseline",
   ];
 
 export function buildWelcomeServiceFeatures(

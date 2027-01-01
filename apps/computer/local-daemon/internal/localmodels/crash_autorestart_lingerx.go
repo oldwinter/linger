@@ -334,6 +334,12 @@ type crashAutoRestartManager struct {
 	// outermost fence acquisition, shared by nested acquisitions so every
 	// acquire waits for the actual workers captured at first entry.
 	fenceDrainChans []chan struct{}
+	// fenceReconcileRunning/Pending/Done coalesce post-fence-release snapshots
+	// into one bounded background worker so fence release never blocks callers
+	// on wedged transports while fast healthy refreshes still settle inline.
+	fenceReconcileRunning bool
+	fenceReconcilePending bool
+	fenceReconcileDone    chan struct{}
 }
 
 func newCrashAutoRestartManager() *crashAutoRestartManager {
@@ -966,33 +972,6 @@ func (l *Library) releaseLoadReservation(res *loadReservation) {
 	l.mu.Unlock()
 }
 
-// waitForLoadReservation blocks until ctx ends or this goroutine acquires
-// modelID's load reservation, then stores it in *out. The synchronous
-// admission attempt happens in the caller; this covers admission while an
-// automatic load (just cancelled by the manual start fence) still settles.
-func (l *Library) waitForLoadReservation(ctx context.Context, modelID, owner string, out **loadReservation) bool {
-	for {
-		if ctx.Err() != nil || l.ctx.Err() != nil {
-			return false
-		}
-		l.mu.Lock()
-		if res, ok := l.tryAcquireLoadReservationLocked(modelID, owner); ok {
-			*out = res
-			l.mu.Unlock()
-			return true
-		}
-		done := l.loadReservations[modelID].done
-		l.mu.Unlock()
-		select {
-		case <-done:
-		case <-ctx.Done():
-			return false
-		case <-l.ctx.Done():
-			return false
-		}
-	}
-}
-
 func (l *Library) loadReservationHeldLocked(modelID string) bool {
 	return l.loadReservations != nil && l.loadReservations[modelID] != nil
 }
@@ -1064,25 +1043,38 @@ func waitCrashSettleChans(chans []chan struct{}, timeout time.Duration) {
 // waitCrashSettleChansTimeout reports whether every channel closed within
 // the bounded real timeout.
 func waitCrashSettleChansTimeout(chans []chan struct{}, timeout time.Duration) bool {
+	return waitCrashSettleChansContext(context.Background(), chans, timeout) == nil
+}
+
+func waitCrashSettleChansContext(ctx context.Context, chans []chan struct{}, timeout time.Duration) error {
 	if len(chans) == 0 {
-		return true
+		return nil
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return ctx.Err()
 	}
 	if timeout <= 0 {
 		timeout = crashTeardownSettleTimeout
 	}
 	timer := time.NewTimer(timeout)
-	defer timer.Stop()
+	defer stopAndDrainTimer(timer)
+	var ctxDone <-chan struct{}
+	if ctx != nil {
+		ctxDone = ctx.Done()
+	}
 	for _, ch := range chans {
 		if ch == nil {
 			continue
 		}
 		select {
 		case <-ch:
+		case <-ctxDone:
+			return ctx.Err()
 		case <-timer.C:
-			return false
+			return errCrashFenceBusy
 		}
 	}
-	return true
+	return nil
 }
 
 // errCrashFenceBusy reports that fence acquisition could not drain live
@@ -1101,8 +1093,22 @@ var errCrashFenceBusy = errors.New("crash auto-restart fence busy: worker settle
 // snapshot. If draining cannot finish in time, acquisition rolls back and
 // returns errCrashFenceBusy so tuning/rollback/ResetToDefaults abort entry.
 func (l *Library) FenceCrashAutoRestartsForTuning(reason string) (func(), error) {
+	ctx, cleanReason := resolveRestartFenceContext(reason)
+	return l.FenceCrashAutoRestartsForTuningContext(ctx, cleanReason)
+}
+
+// FenceCrashAutoRestartsForTuningContext acquires the nested crash auto-restart
+// fence while honoring ctx cancellation during worker-settlement waiting. On
+// context expiry or drain timeout, it unwinds its fence reference safely while
+// retaining suppression of cancelled workers.
+func (l *Library) FenceCrashAutoRestartsForTuningContext(ctx context.Context, reason string) (func(), error) {
 	if l == nil {
 		return func() {}, nil
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 	}
 	var (
 		logs  []crashLogEntry
@@ -1145,7 +1151,7 @@ func (l *Library) FenceCrashAutoRestartsForTuning(reason string) (func(), error)
 	}
 	l.mu.Unlock()
 	emitCrashLogEntries(logs)
-	if !waitCrashSettleChansTimeout(chans, crashBackendDrainTimeout) {
+	if waitErr := waitCrashSettleChansContext(ctx, chans, crashBackendDrainTimeout); waitErr != nil {
 		// Roll back this acquisition: do not enter the caller's operation
 		// with a live worker. Suppression from the epoch bump remains.
 		l.mu.Lock()
@@ -1157,27 +1163,16 @@ func (l *Library) FenceCrashAutoRestartsForTuning(reason string) (func(), error)
 			}
 		}
 		l.mu.Unlock()
-		return nil, fmt.Errorf("%w: %s", errCrashFenceBusy, reason)
+		if errors.Is(waitErr, errCrashFenceBusy) {
+			return nil, fmt.Errorf("%w: %s", errCrashFenceBusy, reason)
+		}
+		return nil, waitErr
 	}
 
 	var once sync.Once
 	return func() {
 		once.Do(func() {
-			l.mu.Lock()
-			outermost := false
-			if l.crashRestart != nil && l.crashRestart.fenceCount > 0 {
-				l.crashRestart.fenceCount--
-				if l.crashRestart.fenceCount == 0 {
-					l.crashRestart.generation++
-					l.crashRestart.fenceDrainChans = nil
-					outermost = true
-				}
-			}
-			l.mu.Unlock()
-			if outermost && l.ctx != nil && l.ctx.Err() == nil && !l.isStoppingOrClosed() {
-				// Reconcile from a fresh snapshot after the held operation.
-				l.Refresh(l.ctx)
-			}
+			l.releaseTuningFence(ctx)
 		})
 	}, nil
 }
@@ -1704,10 +1699,12 @@ type startLoadOptions struct {
 }
 
 type backendLoadOptions struct {
-	autoRestart  bool
-	ensureOrigin bool
-	attemptCtx   context.Context
-	fenceLocked  func() bool
+	visionRetry    *visionReceipt
+	autoRestart    bool
+	ensureOrigin   bool
+	jitReplacement []string
+	attemptCtx     context.Context
+	fenceLocked    func() bool
 	// workerDone, when non-nil (automatic attempts), is closed by the
 	// worker goroutine only after full reconciliation. workerReservation
 	// is the owning reservation corrective cleanup is bound to.
@@ -2010,6 +2007,44 @@ func (l *Library) retainReservationUntilAsyncSettled(backend LoadableBackend, mo
 	}
 }
 
+type postLoadSnapshotState struct {
+	available bool
+	carried   bool
+	hasRow    bool
+	state     string
+	hasError  bool
+	errCode   string
+	errDetail string
+	shortfall *uint64
+	cause     string
+}
+
+func (l *Library) readPostLoadSnapshotState(modelID string) postLoadSnapshotState {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	out := postLoadSnapshotState{
+		available: l.current != nil && l.current.Available,
+		carried:   l.carriedRows[modelID],
+	}
+	row := l.rowByIDLocked(modelID)
+	if row == nil {
+		return out
+	}
+	out.hasRow = true
+	out.state = row.State
+	if row.Error != nil {
+		out.hasError = true
+		out.errCode = row.Error.Code
+		out.errDetail = row.Error.Detail
+		if row.Error.ShortfallBytes != nil {
+			v := *row.Error.ShortfallBytes
+			out.shortfall = &v
+		}
+		out.cause = row.Error.Cause
+	}
+	return out
+}
+
 func (l *Library) executeCrashAutoRestartLoad(
 	attemptCtx context.Context,
 	modelID string,
@@ -2115,14 +2150,70 @@ func (l *Library) executeCrashAutoRestartLoad(
 			}
 			return outcome
 		}
-		l.mu.Lock()
-		row := l.rowByIDLocked(modelID)
-		l.mu.Unlock()
-		if row != nil && row.State == "loaded" {
+		postLoad := l.readPostLoadSnapshotState(modelID)
+		if !postLoad.available || postLoad.carried {
+			// LoadModel succeeded, so an unavailable aggregate or peer-carried
+			// row indicates the single post-load Refresh hit a transient read
+			// failure. Retry a small bounded number of fenced Refreshes while
+			// the attempt still owns the reservation so transient blips settle
+			// cleanly without burning an attempt or stranding the library.
+			retryDelays := []time.Duration{
+				50 * time.Millisecond,
+				100 * time.Millisecond,
+				200 * time.Millisecond,
+			}
+			for _, wait := range retryDelays {
+				l.mu.Lock()
+				stillCurrent := fenceLocked()
+				l.mu.Unlock()
+				if !stillCurrent {
+					return cancelled(context.Canceled)
+				}
+				timer := time.NewTimer(wait)
+				select {
+				case <-timer.C:
+				case <-attemptCtx.Done():
+					timer.Stop()
+					return cancelled(attemptCtx.Err())
+				case <-l.ctx.Done():
+					timer.Stop()
+					return cancelled(l.ctx.Err())
+				}
+				l.mu.Lock()
+				stillCurrent = fenceLocked()
+				l.mu.Unlock()
+				if !stillCurrent {
+					return cancelled(context.Canceled)
+				}
+				l.Refresh(attemptCtx)
+				if attemptCtx.Err() != nil {
+					return cancelled(attemptCtx.Err())
+				}
+				postLoad = l.readPostLoadSnapshotState(modelID)
+				if postLoad.available && !postLoad.carried {
+					break
+				}
+			}
+		}
+		if !postLoad.available || postLoad.carried {
+			return crashAttemptOutcome{
+				code:            CodeLoadFailed,
+				detail:          "post-load snapshot unavailable after backend restart",
+				err:             &LocalModelLoadError{Code: CodeLoadFailed, ModelID: modelID},
+				deferUntilFresh: true,
+			}
+		}
+		if postLoad.hasRow && postLoad.state == "loaded" {
 			return crashAttemptOutcome{}
 		}
-		if row != nil && row.State == "failed" && row.Error != nil {
-			return crashAttemptOutcome{code: row.Error.Code, detail: row.Error.Detail, shortfall: row.Error.ShortfallBytes, cause: row.Error.Cause, err: &LocalModelLoadError{Code: row.Error.Code, ModelID: modelID}}
+		if postLoad.hasRow && postLoad.state == "failed" && postLoad.hasError {
+			return crashAttemptOutcome{
+				code:      postLoad.errCode,
+				detail:    postLoad.errDetail,
+				shortfall: postLoad.shortfall,
+				cause:     postLoad.cause,
+				err:       &LocalModelLoadError{Code: postLoad.errCode, ModelID: modelID},
+			}
 		}
 		return crashAttemptOutcome{code: CodeLoadFailed, detail: "model did not reach loaded state after backend restart", err: &LocalModelLoadError{Code: CodeLoadFailed, ModelID: modelID}}
 	}
@@ -2430,13 +2521,13 @@ func (l *Library) checkLoadedModelsHealthForAutoRestart() {
 	}
 	if l.current == nil || !l.current.Available {
 		// Aggregate unavailable (e.g. only managed backend 503ing): keep
-		// sweeping by refreshing while previously desired managed models
-		// exist, so persistent-failure detection keeps progressing instead
-		// of exiting early on every tick.
+		// sweeping by refreshing while desired managed models exist without
+		// an in-flight recovery load, so persistent-failure detection and
+		// recovery observation keep progressing instead of exiting early.
 		hasDesired := false
 		if l.crashRestart != nil {
 			for _, st := range l.crashRestart.models {
-				if st.desiredLoaded && st.everLoaded && st.pending == nil {
+				if st.desiredLoaded && st.everLoaded && (st.pending == nil || !st.pending.inFlight) {
 					hasDesired = true
 					break
 				}

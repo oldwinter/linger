@@ -9,7 +9,6 @@ import (
 	"log/slog"
 	"mime"
 	"net/http"
-	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -141,23 +140,28 @@ type AirlockConfig struct {
 	// DefaultProtocol provides an explicit fallback WireProtocol for POST requests
 	// targeting custom non-standard upstream paths whose suffix does not match
 	// /chat/completions, /responses, or /messages.
-	DefaultProtocol WireProtocol
-	MaxPayloadBytes int64
-	Clock           func() time.Time
+	DefaultProtocol        WireProtocol
+	LocalFallbackResolver  LocalFallbackResolver
+	LocalFallbackTransport http.RoundTripper
+	MaxPayloadBytes        int64
+	Clock                  func() time.Time
 }
 
 type airlockCore struct {
-	detector         *HybridDetector
-	policy           *PolicyEngine
-	vault            *Vault
-	audit            AuditSink
-	logger           *slog.Logger
-	decisionResolver DecisionResolver
-	sessionIDFunc    func(r *http.Request) string
-	defaultProtocol  WireProtocol
-	maxPayloadBytes  int64
-	now              func() time.Time
-	seq              atomic.Uint64
+	detector               *HybridDetector
+	policy                 *PolicyEngine
+	vault                  *Vault
+	audit                  AuditSink
+	logger                 *slog.Logger
+	decisionResolver       DecisionResolver
+	sessionIDFunc          func(r *http.Request) string
+	defaultProtocol        WireProtocol
+	localFallbackResolver  LocalFallbackResolver
+	localFallbackTransport http.RoundTripper
+	fallbackMetrics        localFallbackMetrics
+	maxPayloadBytes        int64
+	now                    func() time.Time
+	seq                    atomic.Uint64
 }
 
 func newAirlockCore(cfg AirlockConfig) *airlockCore {
@@ -186,16 +190,18 @@ func newAirlockCore(cfg AirlockConfig) *airlockCore {
 		clock = time.Now
 	}
 	return &airlockCore{
-		detector:         detector,
-		policy:           policy,
-		vault:            vault,
-		audit:            cfg.AuditSink,
-		logger:           logger,
-		decisionResolver: cfg.DecisionResolver,
-		sessionIDFunc:    cfg.SessionIDFunc,
-		defaultProtocol:  cfg.DefaultProtocol,
-		maxPayloadBytes:  maxBytes,
-		now:              clock,
+		detector:               detector,
+		policy:                 policy,
+		vault:                  vault,
+		audit:                  cfg.AuditSink,
+		logger:                 logger,
+		decisionResolver:       cfg.DecisionResolver,
+		sessionIDFunc:          cfg.SessionIDFunc,
+		defaultProtocol:        cfg.DefaultProtocol,
+		localFallbackResolver:  cfg.LocalFallbackResolver,
+		localFallbackTransport: resolveLocalFallbackTransport(cfg),
+		maxPayloadBytes:        maxBytes,
+		now:                    clock,
 	}
 }
 
@@ -305,6 +311,7 @@ type inspectedRequest struct {
 	domainClass        string
 	bytesSent          int64
 	rewrittenBody      []byte
+	fallbackDoc        map[string]any
 	action             PolicyAction
 	decision           PolicyDecision
 	resolved           ResolvedDecision
@@ -342,7 +349,7 @@ func (c *airlockCore) inspectAndRewriteRequest(ctx context.Context, r *http.Requ
 
 	// Fail closed when Airlock is active: reject compressed payloads and non-JSON
 	// Content-Type so uninspected content can never bypass detection.
-	if strings.TrimSpace(r.Header.Get("Content-Encoding")) != "" {
+	if hasNonEmptyContentEncoding(r.Header) {
 		return reject(
 			http.StatusUnsupportedMediaType,
 			"PRIVACY_AIRLOCK_UNSUPPORTED_ENCODING",
@@ -350,7 +357,16 @@ func (c *airlockCore) inspectAndRewriteRequest(ctx context.Context, r *http.Requ
 			"unsupported_content_encoding",
 		)
 	}
-	if !isJSONContentType(r.Header.Get("Content-Type")) {
+	ctValues := r.Header.Values("Content-Type")
+	if len(ctValues) > 1 {
+		return reject(
+			http.StatusForbidden,
+			"PRIVACY_AIRLOCK_HEADER_BLOCKED",
+			"Duplicate Content-Type headers are not permitted while Privacy Airlock is active.",
+			"duplicate_content_type",
+		)
+	}
+	if len(ctValues) != 1 || !isJSONContentType(ctValues[0]) || hasDisallowedJSONContentTypeParams(ctValues[0]) {
 		return reject(
 			http.StatusUnsupportedMediaType,
 			"PRIVACY_AIRLOCK_UNSUPPORTED_MEDIA_TYPE",
@@ -367,9 +383,19 @@ func (c *airlockCore) inspectAndRewriteRequest(ctx context.Context, r *http.Requ
 		)
 	}
 	rawBody, err := io.ReadAll(io.LimitReader(r.Body, c.maxPayloadBytes+1))
-	_ = r.Body.Close()
+	if r.Context().Value(http.ServerContextKey) == nil {
+		_ = r.Body.Close()
+	}
 	if err != nil {
 		return nil, nil, err
+	}
+	if hasRequestTrailers(r) || hasInboundTrailers(r.Context()) {
+		return reject(
+			http.StatusForbidden,
+			"PRIVACY_AIRLOCK_TRAILER_NOT_ALLOWED",
+			"HTTP request trailers are not permitted while Privacy Airlock is active.",
+			"trailer_not_allowed",
+		)
 	}
 	if int64(len(rawBody)) > c.maxPayloadBytes {
 		return reject(
@@ -392,9 +418,10 @@ func (c *airlockCore) inspectAndRewriteRequest(ctx context.Context, r *http.Requ
 	}
 
 	// Collect all prompt text slots plus shadowed duplicate-key strings and inspect each one.
-	slots := collectPromptSlots(doc, proto)
+	trustedTokens := c.opaqueTokenCheckerForSession(sessionID)
+	slots := collectPromptSlots(doc, proto, trustedTokens)
 	if len(strictMeta.shadowedStrings) > 0 {
-		appendReadOnlyInspectionSlots(strictMeta.shadowedStrings, &slots)
+		appendReadOnlyInspectionSlots(strictMeta.shadowedStrings, &slots, trustedTokens)
 	}
 	allFindings := make([]Finding, 0)
 	slotFindings := make([][]Finding, len(slots))
@@ -407,14 +434,19 @@ func (c *airlockCore) inspectAndRewriteRequest(ctx context.Context, r *http.Requ
 		if text == "" {
 			continue
 		}
-		res := c.detector.Detect(ctx, text)
-		if res.ClassifierUsed {
-			classifierUsed = true
+		var findings []Finding
+		if slot.structuredOnly {
+			findings = c.detector.detectStructuredOnly(text)
+		} else {
+			res := c.detector.Detect(ctx, text)
+			if res.ClassifierUsed {
+				classifierUsed = true
+			}
+			if res.ClassifierDegraded {
+				classifierDegraded = true
+			}
+			findings = res.Findings
 		}
-		if res.ClassifierDegraded {
-			classifierDegraded = true
-		}
-		findings := res.Findings
 		if orgLock != nil {
 			if orgFindings := detectOrgSlotFindings(orgLock, text); len(orgFindings) > 0 {
 				findings = mergeFindingsWithOrgPrecedence(findings, orgFindings, len(text))
@@ -432,7 +464,7 @@ func (c *airlockCore) inspectAndRewriteRequest(ctx context.Context, r *http.Requ
 		decisionCtx := WithAuditEndpoint(ctx, endpoint)
 		choice = c.decisionResolver(decisionCtx, sessionID, decision)
 	}
-	resolved := c.policy.ApplyDecision(decision, choice)
+	resolved := enforceLocalFallbackChoicePolicy(decision, c.policy.ApplyDecision(decision, choice))
 
 	out := &inspectedRequest{
 		sessionID:          sessionID,
@@ -447,12 +479,13 @@ func (c *airlockCore) inspectAndRewriteRequest(ctx context.Context, r *http.Requ
 		classifierDegraded: classifierDegraded,
 	}
 
+	var postStrictSanitizers []func()
 	if resolved.Action == ActionPseudonymize {
 		allowSet := make(map[EntityCategory]struct{}, len(c.policy.Config().AllowCategories))
 		for _, cat := range c.policy.Config().AllowCategories {
 			allowSet[cat] = struct{}{}
 		}
-		totalMasked := 0
+		filteredPerSlot := make([][]Finding, len(slots))
 		for i, slot := range slots {
 			if len(slotFindings[i]) == 0 {
 				continue
@@ -473,16 +506,15 @@ func (c *airlockCore) inspectAndRewriteRequest(ctx context.Context, r *http.Requ
 				}
 				return out, nil, nil
 			}
-			masked, count := c.vault.Pseudonymize(sessionID, slot.get(), filtered)
-			if count > 0 {
-				slot.set(masked)
-				totalMasked += count
-			}
+			filteredPerSlot[i] = filtered
 		}
-		out.maskedCount = totalMasked
+		out.maskedCount, postStrictSanitizers = pseudonymizeFilteredSlots(c.vault, sessionID, slots, filteredPerSlot)
+	}
+	if rejOut, rej, handled := c.prepareLocalFallbackInspection(doc, proto, trustedTokens, postStrictSanitizers, out, reject); handled {
+		return rejOut, rej, nil
 	}
 	if out.action != ActionBlock && c.policy.Config().Mode == PolicyModeStrict {
-		if field, opaque := findOpaqueMultimodalField(doc, proto); opaque {
+		if field, opaque := findOpaqueMultimodalField(doc, proto, trustedTokens); opaque {
 			return reject(
 				http.StatusForbidden,
 				"PRIVACY_AIRLOCK_OPAQUE_MULTIMODAL",
@@ -492,8 +524,8 @@ func (c *airlockCore) inspectAndRewriteRequest(ctx context.Context, r *http.Requ
 		}
 	}
 	if out.action != ActionBlock {
-		// Always re-serialize canonical JSON from the inspected document tree so
-		// uninspected raw bytes (such as shadowed duplicate keys) can never reach upstream.
+		// Sanitize covert data: URI parameters and re-serialize canonical JSON.
+		sanitizeNonStrictDataURIs(doc, postStrictSanitizers)
 		encoded, err := encodeCanonicalJSON(doc)
 		if err != nil {
 			return nil, nil, err
@@ -710,49 +742,65 @@ func (c *airlockCore) rejectUnsupportedProtocol(r *http.Request) (*inspectedRequ
 // RoundTrip implements http.RoundTripper.
 func (t *AirlockRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 	if t.core.policy.Config().Mode == PolicyModeOff {
-		outReq := req.Clone(req.Context())
-		outReq.Header.Del(HeaderSessionID)
-		outReq.Header.Del(HeaderDecisionChoice)
-		return t.next.RoundTrip(outReq)
+		return t.next.RoundTrip(clonePassthroughRequest(req, false))
 	}
-	if inspected, rej := t.core.guardMethodAndQuery(req); rej != nil {
-		return t.core.syntheticRejectionResponse(req, inspected, rej), nil
+	bodyGuard := newRoundTripBodyGuard(req)
+	defer bodyGuard.releaseIfOwned()
+
+	boundary := t.core.guardHTTPBoundary(nil, req)
+	if boundary.ctxErr != nil {
+		return nil, bodyGuard.abortPeek(boundary)
+	}
+	if boundary.rej != nil {
+		resp := t.core.syntheticRejectionResponse(req, boundary.inspected, boundary.rej)
+		if boundary.closeConn {
+			resp.Header.Set("Connection", "close")
+			resp.Close = true
+		}
+		return resp, nil
 	}
 	proto := t.core.resolveWireProtocol(req)
 	if proto == ProtocolUnknown {
 		if isSafeReadOnlyMethod(req.Method) {
-			outReq := req.Clone(req.Context())
-			outReq.Header.Del(HeaderSessionID)
-			outReq.Header.Del(HeaderDecisionChoice)
-			return t.next.RoundTrip(outReq)
+			return t.next.RoundTrip(bodyGuard.cloneForPassthrough(req, boundary.bodyConsumed))
 		}
 		inspected, rej := t.core.rejectUnsupportedProtocol(req)
 		return t.core.syntheticRejectionResponse(req, inspected, rej), nil
 	}
 
-	inspected, rej, err := t.core.inspectAndRewriteRequest(req.Context(), req, proto)
+	inspected, rej, err := t.core.inspectAndRewriteRequest(req.Context(), bodyGuard.shallowRequestWithManagedBody(req), proto)
 	if err != nil {
 		return nil, err
 	}
+	if rej == nil && (hasRequestTrailers(req) || hasInboundTrailers(req.Context())) {
+		inspected, rej = t.core.buildGuardRejection(
+			req, proto, http.StatusForbidden,
+			"PRIVACY_AIRLOCK_TRAILER_NOT_ALLOWED",
+			"HTTP request trailers are not permitted while Privacy Airlock is active.",
+			"trailer_not_allowed",
+		)
+	}
 	if rej != nil {
-		return t.core.syntheticRejectionResponse(req, inspected, rej), nil
+		resp := t.core.syntheticRejectionResponse(req, inspected, rej)
+		if rej.reason == "trailer_not_allowed" || rej.reason == "upgrade_not_allowed" || rej.reason == "duplicate_content_type" {
+			resp.Header.Set("Connection", "close")
+			resp.Close = true
+		}
+		return resp, nil
 	}
 
 	if inspected.action == ActionBlock {
+		if inspected.resolved.FallbackLocal && t.core.localFallbackResolver != nil {
+			return t.core.roundTripLocalFallback(req, inspected)
+		}
 		t.core.emitAudit(inspected, 0, 0)
 		status, body, headers := t.core.buildBlockedResponse(inspected)
 		return buildSyntheticResponse(req, status, body, headers), nil
 	}
 
-	outReq := req.Clone(req.Context())
 	// Strip internal airlock headers and client Accept-Encoding so Go's Transport
 	// transparently decompresses upstream responses for placeholder re-hydration.
-	outReq.Header.Del(HeaderSessionID)
-	outReq.Header.Del(HeaderDecisionChoice)
-	outReq.Header.Del("Accept-Encoding")
-	outReq.Body = io.NopCloser(bytes.NewReader(inspected.rewrittenBody))
-	outReq.ContentLength = int64(len(inspected.rewrittenBody))
-	outReq.Header.Set("Content-Length", strconv.Itoa(len(inspected.rewrittenBody)))
+	outReq := cloneRewrittenRequest(req, inspected.rewrittenBody)
 
 	resp, err := t.next.RoundTrip(outReq)
 	if err != nil {
@@ -765,16 +813,35 @@ func (t *AirlockRoundTripper) RoundTrip(req *http.Request) (*http.Response, erro
 	resp.Header.Set(HeaderAirlockMaskedCount, strconv.Itoa(inspected.maskedCount))
 
 	needsRehydration := t.core.vault.HasSession(inspected.sessionID)
-	if !needsRehydration {
+	captureTokens := resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices &&
+		t.core.shouldCaptureOpaqueTokens(proto)
+	if !needsRehydration && !captureTokens {
 		t.core.emitAudit(inspected, 0, max(resp.ContentLength, int64(0)))
 		return resp, nil
 	}
 
 	ct := strings.ToLower(resp.Header.Get("Content-Type"))
 	if strings.Contains(ct, "text/event-stream") {
+		if !needsRehydration {
+			resp.Body = &opaqueTokenCaptureReadCloser{
+				src:      resp.Body,
+				observer: newOpaqueTokenSSEObserver(t.core.vault, inspected.sessionID, proto),
+				onDone: func(bytesRead int64) {
+					t.core.emitAudit(inspected, 0, bytesRead)
+				},
+			}
+			return resp, nil
+		}
 		resp.Header.Del("Content-Length")
 		resp.ContentLength = -1
-		countedBody := &countingReadCloser{src: resp.Body}
+		sseSrc := resp.Body
+		if captureTokens {
+			sseSrc = &opaqueTokenCaptureReadCloser{
+				src:      resp.Body,
+				observer: newOpaqueTokenSSEObserver(t.core.vault, inspected.sessionID, proto),
+			}
+		}
+		countedBody := &countingReadCloser{src: sseSrc}
 		resp.Body = NewRehydratingSSEReader(
 			countedBody,
 			t.core.vault,
@@ -805,7 +872,14 @@ func (t *AirlockRoundTripper) RoundTrip(req *http.Request) (*http.Response, erro
 			return resp, nil
 		}
 		_ = resp.Body.Close()
-		rehydrated, count := t.core.rehydrateJSONBody(inspected.sessionID, proto, rawResp)
+		if captureTokens {
+			t.core.captureOpaqueTokensFromJSON(inspected.sessionID, proto, rawResp)
+		}
+		rehydrated := rawResp
+		count := 0
+		if needsRehydration {
+			rehydrated, count = t.core.rehydrateJSONBody(inspected.sessionID, proto, rawResp)
+		}
 		resp.Body = io.NopCloser(bytes.NewReader(rehydrated))
 		resp.ContentLength = int64(len(rehydrated))
 		resp.Header.Set("Content-Length", strconv.Itoa(len(rehydrated)))
@@ -832,59 +906,50 @@ func NewAirlockHandler(next http.Handler, cfg AirlockConfig) *AirlockHandler {
 	}
 }
 
-func buildSyntheticResponse(req *http.Request, status int, body []byte, headers map[string]string) *http.Response {
-	hdr := make(http.Header, len(headers))
-	for k, v := range headers {
-		hdr.Set(k, v)
-	}
-	return &http.Response{
-		StatusCode:    status,
-		Status:        fmt.Sprintf("%d %s", status, http.StatusText(status)),
-		Header:        hdr,
-		Body:          io.NopCloser(bytes.NewReader(body)),
-		ContentLength: int64(len(body)),
-		Request:       req,
-	}
-}
-
 // ServeHTTP implements http.Handler.
 func (h *AirlockHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if h.core.policy.Config().Mode == PolicyModeOff {
-		outReq := r.Clone(r.Context())
-		outReq.Header.Del(HeaderSessionID)
-		outReq.Header.Del(HeaderDecisionChoice)
-		h.next.ServeHTTP(w, outReq)
+		h.next.ServeHTTP(w, clonePassthroughRequest(r, false))
 		return
 	}
-	if inspected, rej := h.core.guardMethodAndQuery(r); rej != nil {
-		h.core.writeRejection(w, inspected, rej)
+	boundary := h.core.guardHTTPBoundary(w, r)
+	if boundary.ctxErr != nil {
+		handleReadOnlyBodyTimeout(w, r, boundary.peekDone)
+		return
+	}
+	if boundary.rej != nil {
+		h.core.writeBoundaryRejection(w, r, boundary)
 		return
 	}
 	proto := h.core.resolveWireProtocol(r)
 	if proto == ProtocolUnknown {
 		if isSafeReadOnlyMethod(r.Method) {
-			outReq := r.Clone(r.Context())
-			outReq.Header.Del(HeaderSessionID)
-			outReq.Header.Del(HeaderDecisionChoice)
-			h.next.ServeHTTP(w, outReq)
+			h.next.ServeHTTP(w, clonePassthroughRequest(r, boundary.bodyConsumed))
 			return
 		}
 		inspected, rej := h.core.rejectUnsupportedProtocol(r)
-		h.core.writeRejection(w, inspected, rej)
+		h.core.writeRequestRejection(w, r, inspected, rej)
 		return
 	}
 
 	inspected, rej, err := h.core.inspectAndRewriteRequest(r.Context(), r, proto)
 	if err != nil {
-		http.Error(w, "invalid privacy airlock payload", http.StatusBadRequest)
+		writeBadPayloadRejection(w, r)
 		return
 	}
 	if rej != nil {
-		h.core.writeRejection(w, inspected, rej)
+		if rej.reason == "trailer_not_allowed" || rej.reason == "upgrade_not_allowed" || rej.reason == "duplicate_content_type" {
+			w.Header().Set("Connection", "close")
+		}
+		h.core.writeRequestRejection(w, r, inspected, rej)
 		return
 	}
 
 	if inspected.action == ActionBlock {
+		if inspected.resolved.FallbackLocal && h.core.localFallbackResolver != nil {
+			h.core.serveLocalFallbackHTTP(w, r, inspected)
+			return
+		}
 		h.core.emitAudit(inspected, 0, 0)
 		status, body, headers := h.core.buildBlockedResponse(inspected)
 		for k, v := range headers {
@@ -895,15 +960,11 @@ func (h *AirlockHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	outReq := r.Clone(r.Context())
-	outReq.Header.Del(HeaderSessionID)
-	outReq.Header.Del(HeaderDecisionChoice)
-	outReq.Header.Del("Accept-Encoding")
-	outReq.Body = io.NopCloser(bytes.NewReader(inspected.rewrittenBody))
-	outReq.ContentLength = int64(len(inspected.rewrittenBody))
-	outReq.Header.Set("Content-Length", strconv.Itoa(len(inspected.rewrittenBody)))
+	outReq := cloneRewrittenRequest(r, inspected.rewrittenBody)
 
-	if !h.core.vault.HasSession(inspected.sessionID) {
+	needsRehydration := h.core.vault.HasSession(inspected.sessionID)
+	captureTokens := h.core.shouldCaptureOpaqueTokens(proto)
+	if !needsRehydration && !captureTokens {
 		w.Header().Set(HeaderAirlockAction, string(inspected.action))
 		w.Header().Set(HeaderSessionID, inspected.sessionID)
 		w.Header().Set(HeaderAirlockMaskedCount, strconv.Itoa(inspected.maskedCount))
@@ -915,500 +976,15 @@ func (h *AirlockHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Stream-aware response interceptor: passes SSE chunks incrementally while
 	// buffering JSON responses cleanly so Content-Length stays accurate.
 	sw := &airlockResponseWriter{
-		dst:       w,
-		core:      h.core,
-		inspected: inspected,
-		proto:     proto,
-		header:    make(http.Header),
-		status:    http.StatusOK,
+		dst:              w,
+		core:             h.core,
+		inspected:        inspected,
+		proto:            proto,
+		header:           make(http.Header),
+		status:           http.StatusOK,
+		needsRehydration: needsRehydration,
+		captureTokens:    captureTokens,
 	}
 	h.next.ServeHTTP(sw, outReq)
 	sw.finish()
-}
-
-type multiReadCloser struct {
-	io.Reader
-	closer io.Closer
-}
-
-func (m *multiReadCloser) Close() error {
-	if m.closer != nil {
-		return m.closer.Close()
-	}
-	return nil
-}
-
-type airlockResponseWriter struct {
-	dst           http.ResponseWriter
-	core          *airlockCore
-	inspected     *inspectedRequest
-	proto         WireProtocol
-	header        http.Header
-	status        int
-	wroteHeader   bool
-	isSSE         bool
-	streamingRaw  bool
-	sse           *SSERehydrator
-	jsonBuf       bytes.Buffer
-	bytesReceived int64
-	flusher       http.Flusher
-}
-
-func (w *airlockResponseWriter) Header() http.Header {
-	return w.header
-}
-
-func (w *airlockResponseWriter) maxBufferBytes() int64 {
-	if w.core != nil && w.core.maxPayloadBytes > 0 {
-		return w.core.maxPayloadBytes
-	}
-	return defaultMaxPayloadBytes
-}
-
-func (w *airlockResponseWriter) setAirlockHeaders(dst http.Header) {
-	if w.inspected == nil {
-		return
-	}
-	dst.Set(HeaderAirlockAction, string(w.inspected.action))
-	dst.Set(HeaderSessionID, w.inspected.sessionID)
-	dst.Set(HeaderAirlockMaskedCount, strconv.Itoa(w.inspected.maskedCount))
-}
-
-func (w *airlockResponseWriter) spillRawToDest() error {
-	w.streamingRaw = true
-	copyHeaders(w.dst.Header(), w.header)
-	w.setAirlockHeaders(w.dst.Header())
-	w.dst.WriteHeader(w.status)
-	if f, ok := w.dst.(http.Flusher); ok {
-		w.flusher = f
-	}
-	if w.jsonBuf.Len() > 0 {
-		buffered := w.jsonBuf.Bytes()
-		if _, err := w.dst.Write(buffered); err != nil {
-			w.jsonBuf.Reset()
-			return err
-		}
-		w.jsonBuf.Reset()
-	}
-	return nil
-}
-
-func (w *airlockResponseWriter) WriteHeader(code int) {
-	if w.wroteHeader {
-		return
-	}
-	w.wroteHeader = true
-	w.status = code
-	ct := strings.ToLower(w.header.Get("Content-Type"))
-	if strings.Contains(ct, "text/event-stream") {
-		w.isSSE = true
-		w.sse = NewSSERehydrator(w.core.vault, w.inspected.sessionID, w.proto)
-		copyHeaders(w.dst.Header(), w.header)
-		w.dst.Header().Del("Content-Length")
-		w.setAirlockHeaders(w.dst.Header())
-		w.dst.WriteHeader(code)
-		if f, ok := w.dst.(http.Flusher); ok {
-			w.flusher = f
-		}
-		return
-	}
-	if !strings.Contains(ct, "application/json") && !isJSONContentType(ct) {
-		w.streamingRaw = true
-		copyHeaders(w.dst.Header(), w.header)
-		w.setAirlockHeaders(w.dst.Header())
-		w.dst.WriteHeader(code)
-		if f, ok := w.dst.(http.Flusher); ok {
-			w.flusher = f
-		}
-	}
-}
-
-func (w *airlockResponseWriter) Write(p []byte) (int, error) {
-	if !w.wroteHeader {
-		if w.header.Get("Content-Type") == "" {
-			w.header.Set("Content-Type", http.DetectContentType(p))
-		}
-		w.WriteHeader(http.StatusOK)
-	}
-	w.bytesReceived += int64(len(p))
-	if w.isSSE {
-		out := w.sse.ProcessChunk(string(p))
-		if out != "" {
-			if _, err := io.WriteString(w.dst, out); err != nil {
-				return 0, err
-			}
-		}
-		return len(p), nil
-	}
-	if w.streamingRaw {
-		return w.dst.Write(p)
-	}
-	if int64(w.jsonBuf.Len())+int64(len(p)) > w.maxBufferBytes() {
-		if err := w.spillRawToDest(); err != nil {
-			return 0, err
-		}
-		return w.dst.Write(p)
-	}
-	return w.jsonBuf.Write(p)
-}
-
-func (w *airlockResponseWriter) Flush() {
-	if (w.isSSE || w.streamingRaw) && w.flusher != nil {
-		w.flusher.Flush()
-	}
-}
-
-func (w *airlockResponseWriter) finish() {
-	if w.isSSE {
-		if tail := w.sse.Flush(); tail != "" {
-			_, _ = io.WriteString(w.dst, tail)
-		}
-		if w.flusher != nil {
-			w.flusher.Flush()
-		}
-		w.core.emitAudit(w.inspected, w.sse.RehydratedCount(), w.bytesReceived)
-		return
-	}
-	if w.streamingRaw {
-		if w.flusher != nil {
-			w.flusher.Flush()
-		}
-		w.core.emitAudit(w.inspected, 0, w.bytesReceived)
-		return
-	}
-	raw := w.jsonBuf.Bytes()
-	rehydratedCount := 0
-	ct := strings.ToLower(w.header.Get("Content-Type"))
-	if strings.Contains(ct, "application/json") || isJSONContentType(ct) {
-		raw, rehydratedCount = w.core.rehydrateJSONBody(w.inspected.sessionID, w.proto, raw)
-	}
-	copyHeaders(w.dst.Header(), w.header)
-	w.setAirlockHeaders(w.dst.Header())
-	w.dst.Header().Set("Content-Length", strconv.Itoa(len(raw)))
-	w.dst.WriteHeader(w.status)
-	_, _ = w.dst.Write(raw)
-	w.core.emitAudit(w.inspected, rehydratedCount, w.bytesReceived)
-}
-
-func copyHeaders(dst, src http.Header) {
-	for k, vals := range src {
-		dst[k] = append([]string(nil), vals...)
-	}
-}
-
-type textSlot struct {
-	get              func() string
-	set              func(string) // nil for decoded views that cannot update their parent
-	jsonStringEscape bool
-}
-
-// collectPromptSlots extracts mutable references to every user/system/assistant/tool
-// text string inside OpenAI Chat, OpenAI Responses, or Anthropic Messages request JSON,
-// staying strictly symmetric with response re-hydration fields (including thinking,
-// reasoning_content, summary, legacy function_call.arguments, and array-form output).
-func collectPromptSlots(doc map[string]any, proto WireProtocol) []textSlot {
-	var slots []textSlot
-	addMapKey := func(m map[string]any, key string) {
-		if _, ok := m[key].(string); ok {
-			slots = append(slots, textSlot{
-				get: func() string { return m[key].(string) },
-				set: func(v string) { m[key] = v },
-			})
-		}
-	}
-	addJSONEncodedStringKey := func(m map[string]any, key string) {
-		registerJSONEncodedStringKey(m, key, &slots)
-	}
-
-	var walkContent func(parent map[string]any, key string)
-	var walkContentObject func(m map[string]any)
-	var walkContentSlice func(items []any)
-
-	walkContentObject = func(m map[string]any) {
-		if txtObj, ok := m["text"].(map[string]any); ok {
-			addMapKey(txtObj, "value")
-		} else {
-			addMapKey(m, "text")
-		}
-		addMapKey(m, "input_text")
-		addMapKey(m, "output_text")
-		addMapKey(m, "summary_text")
-		addJSONEncodedStringKey(m, "partial_json")
-		addMapKey(m, "transcript")
-		addJSONEncodedStringKey(m, "arguments")
-
-		for _, nestedKey := range []string{"content", "output", "thinking", "reasoning", "reasoning_content", "summary", "refusal"} {
-			if _, exists := m[nestedKey]; exists {
-				walkContent(m, nestedKey)
-			}
-		}
-		if fc, ok := m["function_call"].(map[string]any); ok {
-			addJSONEncodedStringKey(fc, "arguments")
-		}
-		if fn, ok := m["function"].(map[string]any); ok {
-			addJSONEncodedStringKey(fn, "arguments")
-		}
-		if tcs, ok := m["tool_calls"].([]any); ok {
-			for _, tcAny := range tcs {
-				tc, ok := tcAny.(map[string]any)
-				if !ok {
-					continue
-				}
-				if fn, ok := tc["function"].(map[string]any); ok {
-					addJSONEncodedStringKey(fn, "arguments")
-				}
-				addJSONEncodedStringKey(tc, "arguments")
-			}
-		}
-		if audio, ok := m["audio"].(map[string]any); ok {
-			addMapKey(audio, "transcript")
-		}
-		if inputVal, hasInput := m["input"]; hasInput {
-			switch inputVal.(type) {
-			case map[string]any:
-				collectPromptAllStrings(inputVal, 0, &slots, nil)
-			case string:
-				addJSONEncodedStringKey(m, "input")
-			default:
-				walkContent(m, "input")
-			}
-		}
-		if metaVal, hasMeta := m["metadata"]; hasMeta {
-			if _, ok := metaVal.(string); ok {
-				addJSONEncodedStringKey(m, "metadata")
-			} else {
-				collectPromptAllStrings(metaVal, 0, &slots, nil)
-			}
-		}
-		collectContentMultimodalSlots(m, walkContent, &slots)
-		collectExtraContentObjectSlots(m, &slots)
-	}
-
-	walkContentSlice = func(items []any) {
-		for i, elem := range items {
-			idx := i
-			switch typed := elem.(type) {
-			case string:
-				slots = append(slots, textSlot{
-					get: func() string { return items[idx].(string) },
-					set: func(v string) { items[idx] = v },
-				})
-			case map[string]any:
-				walkContentObject(typed)
-			case []any:
-				walkContentSlice(typed)
-			}
-		}
-	}
-
-	walkContent = func(parent map[string]any, key string) {
-		switch val := parent[key].(type) {
-		case string:
-			addMapKey(parent, key)
-		case map[string]any:
-			walkContentObject(val)
-		case []any:
-			walkContentSlice(val)
-		}
-	}
-
-	handledTopLevel := map[string]struct{}{
-		"metadata": {},
-	}
-	if metaVal, hasMeta := doc["metadata"]; hasMeta {
-		if _, ok := metaVal.(string); ok {
-			addJSONEncodedStringKey(doc, "metadata")
-		} else {
-			collectPromptAllStrings(metaVal, 0, &slots, nil)
-		}
-	}
-
-	switch proto {
-	case ProtocolOpenAIChat:
-		handledTopLevel["messages"] = struct{}{}
-		if msgs, ok := doc["messages"].([]any); ok {
-			for _, msgAny := range msgs {
-				if msg, ok := msgAny.(map[string]any); ok {
-					walkContentObject(msg)
-				}
-			}
-		}
-	case ProtocolOpenAIResponses:
-		handledTopLevel["instructions"] = struct{}{}
-		handledTopLevel["input"] = struct{}{}
-		walkContent(doc, "instructions")
-		walkContent(doc, "input")
-	case ProtocolAnthropicMessages:
-		handledTopLevel["system"] = struct{}{}
-		handledTopLevel["messages"] = struct{}{}
-		walkContent(doc, "system")
-		if msgs, ok := doc["messages"].([]any); ok {
-			for _, msgAny := range msgs {
-				if msg, ok := msgAny.(map[string]any); ok {
-					walkContentObject(msg)
-				}
-			}
-		}
-	}
-	collectTopLevelMCPToolSlots(doc, &slots)
-	collectExtraTopLevelSlots(doc, handledTopLevel, &slots)
-	return slots
-}
-
-// collectResponseSlots extracts mutable text references inside non-streaming JSON
-// responses from OpenAI Chat, OpenAI Responses, and Anthropic Messages endpoints.
-func collectResponseSlots(doc map[string]any, proto WireProtocol) []textSlot {
-	var slots []textSlot
-	addMapKey := func(m map[string]any, key string, jsonEscape bool) {
-		if _, ok := m[key].(string); ok {
-			slots = append(slots, textSlot{
-				get:              func() string { return m[key].(string) },
-				set:              func(v string) { m[key] = v },
-				jsonStringEscape: jsonEscape,
-			})
-		}
-	}
-
-	if metaVal, hasMeta := doc["metadata"]; hasMeta {
-		if _, ok := metaVal.(string); ok {
-			addMapKey(doc, "metadata", false)
-		} else {
-			collectAllStrings(metaVal, &slots)
-		}
-	}
-
-	switch proto {
-	case ProtocolOpenAIChat:
-		if choices, ok := doc["choices"].([]any); ok {
-			for _, chAny := range choices {
-				ch, ok := chAny.(map[string]any)
-				if !ok {
-					continue
-				}
-				if msg, ok := ch["message"].(map[string]any); ok {
-					addMapKey(msg, "content", false)
-					addMapKey(msg, "reasoning_content", false)
-					addMapKey(msg, "reasoning", false)
-					addMapKey(msg, "refusal", false)
-					if fc, ok := msg["function_call"].(map[string]any); ok {
-						addMapKey(fc, "arguments", true)
-					}
-					if tcs, ok := msg["tool_calls"].([]any); ok {
-						for _, tcAny := range tcs {
-							if tc, ok := tcAny.(map[string]any); ok {
-								if fn, ok := tc["function"].(map[string]any); ok {
-									addMapKey(fn, "arguments", true)
-								}
-							}
-						}
-					}
-				}
-			}
-		}
-	case ProtocolOpenAIResponses:
-		addMapKey(doc, "output_text", false)
-		if outputs, ok := doc["output"].([]any); ok {
-			for _, itemAny := range outputs {
-				item, ok := itemAny.(map[string]any)
-				if !ok {
-					continue
-				}
-				addMapKey(item, "arguments", true)
-				addMapKey(item, "text", false)
-				addMapKey(item, "refusal", false)
-				if content, ok := item["content"].([]any); ok {
-					for _, partAny := range content {
-						if part, ok := partAny.(map[string]any); ok {
-							addMapKey(part, "text", false)
-							addMapKey(part, "refusal", false)
-						}
-					}
-				}
-				if summary, ok := item["summary"].([]any); ok {
-					for _, partAny := range summary {
-						if part, ok := partAny.(map[string]any); ok {
-							addMapKey(part, "text", false)
-						}
-					}
-				}
-			}
-		}
-	case ProtocolAnthropicMessages:
-		if content, ok := doc["content"].([]any); ok {
-			for _, blockAny := range content {
-				block, ok := blockAny.(map[string]any)
-				if !ok {
-					continue
-				}
-				addMapKey(block, "text", false)
-				addMapKey(block, "thinking", false)
-				if inputObj, ok := block["input"].(map[string]any); ok {
-					collectAllStrings(inputObj, &slots)
-				}
-			}
-		}
-	}
-	return slots
-}
-
-func collectAllStrings(v any, slots *[]textSlot) {
-	switch typed := v.(type) {
-	case map[string]any:
-		keys := make([]string, 0, len(typed))
-		for k := range typed {
-			keys = append(keys, k)
-		}
-		slices.Sort(keys)
-		for _, origKey := range keys {
-			currentKey := origKey
-			val := typed[origKey]
-			if _, ok := val.(string); ok {
-				*slots = append(*slots, textSlot{
-					get: func() string {
-						s, _ := typed[currentKey].(string)
-						return s
-					},
-					set: func(nv string) {
-						typed[currentKey] = nv
-					},
-				})
-			} else {
-				collectAllStrings(val, slots)
-			}
-			*slots = append(*slots, textSlot{
-				get: func() string { return currentKey },
-				set: func(nv string) {
-					if nv == currentKey {
-						return
-					}
-					entryVal := typed[currentKey]
-					delete(typed, currentKey)
-					targetKey := nv
-					if _, exists := typed[targetKey]; exists {
-						for suffix := 2; ; suffix++ {
-							candidate := fmt.Sprintf("%s_%d", nv, suffix)
-							if _, taken := typed[candidate]; !taken {
-								targetKey = candidate
-								break
-							}
-						}
-					}
-					typed[targetKey] = entryVal
-					currentKey = targetKey
-				},
-			})
-		}
-	case []any:
-		for i, item := range typed {
-			idx := i
-			if _, ok := item.(string); ok {
-				*slots = append(*slots, textSlot{
-					get: func() string { return typed[idx].(string) },
-					set: func(nv string) { typed[idx] = nv },
-				})
-			} else {
-				collectAllStrings(item, slots)
-			}
-		}
-	}
 }

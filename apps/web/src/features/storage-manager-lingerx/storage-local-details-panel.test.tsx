@@ -266,4 +266,35 @@ describe("StorageLocalDetailsPanel", () => {
       }
     },
   );
+
+  it("normalizes omitted or non-finite entryCount and activeCount in Expert mode", () => {
+    const summary = makeSummary();
+    const mutatedEntry = {
+      ...summary.entries[0]!,
+      activeCount: Number.POSITIVE_INFINITY,
+    } as Record<string, unknown>;
+    delete mutatedEntry.entryCount;
+
+    render(
+      <MemoryRouter>
+        <StorageLocalDetailsPanel
+          desktopSummary={{
+            ...summary,
+            entries: [
+              mutatedEntry as unknown as DesktopStorageSummary["entries"][number],
+            ],
+          }}
+          isDesktopAvailable
+          mode="expert"
+          onOpenFolder={vi.fn(async () => undefined)}
+          openingTarget={null}
+          tenantId="tenant-demo"
+        />
+      </MemoryRouter>,
+    );
+
+    const row = screen.getByTestId("storage-local-entry-local_models");
+    expect(row.textContent).toContain("0 files");
+    expect(row.textContent).not.toMatch(/\{count\}|null|NaN|Infinity|\u221e/);
+  });
 });

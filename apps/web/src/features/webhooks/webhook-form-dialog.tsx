@@ -12,12 +12,24 @@ import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
 
 import {
+  attachExactWhereValueLiteral,
+  attachExactWhereValuesLiterals,
   buildWebhookFilterPatch,
   DEFAULT_RATE_LIMIT_PER_HOUR,
+  exactWhereRuleValueLiteral,
+  exactWhereRuleValuesLiterals,
+  isHeaderFilterPath,
   isValidFilterPath,
+  isValidWhereScalar,
+  MAX_PICK_PATHS,
   MAX_RATE_LIMIT_PER_HOUR,
+  MAX_WHERE_RULES,
+  MAX_WHERE_VALUES_LEN,
   MIN_RATE_LIMIT_PER_HOUR,
-  parseFilterScalarForPath,
+  normalizeEditableWebhookWhereRules,
+  normalizeWebhookPickFields,
+  normalizeWebhookWherePath,
+  parseFilterScalarWithLiteral,
   WEBHOOK_ADAPTER_LABELS,
   WEBHOOK_ADAPTER_SIGNATURE_HINTS,
   WEBHOOK_ADAPTERS,
@@ -36,6 +48,35 @@ import {
 import { webhooksMessages as m } from "./webhooks.messages";
 
 const NONE_VALUE = "__none__";
+
+interface PreservedWhereOperand {
+  readonly op: WebhookWhereOp;
+  readonly isHeaderPath: boolean;
+  readonly value?: WebhookWhereRule["value"];
+  readonly exactValueLiteral?: string;
+  readonly values?: WebhookWhereRule["values"];
+  readonly exactValuesLiterals?: ReadonlyMap<number, string>;
+}
+
+function adaptPreservedScalarForPath(
+  path: string,
+  item: unknown,
+  targetIsHeader: boolean,
+  exactLiteral?: string,
+): { readonly value: unknown; readonly literal?: string } {
+  if (!isValidWhereScalar(item)) return { value: item };
+  if (targetIsHeader) return { value: exactLiteral ?? String(item) };
+  if (typeof item !== "string" || item.trim().length === 0) {
+    return exactLiteral !== undefined
+      ? { literal: exactLiteral, value: item }
+      : { value: item };
+  }
+  return parseFilterScalarWithLiteral(path, item);
+}
+
+interface EditableWhereRuleDraft extends WhereRuleDraft {
+  readonly preservedOperand?: PreservedWhereOperand;
+}
 
 export interface WebhookRoomOption {
   readonly id: string;
@@ -77,9 +118,10 @@ export function WebhookFormDialog({
 }: WebhookFormDialogProps) {
   const t = useT();
   const isEditing = Boolean(editing);
-  const nextRuleCounter = useRef(
-    Array.isArray(editing?.filters?.where) ? editing.filters.where.length : 0,
+  const initialWhereRules = normalizeEditableWebhookWhereRules(
+    editing?.filters?.where,
   );
+  const nextRuleCounter = useRef(initialWhereRules.length);
   const submittingRef = useRef(false);
 
   const nameId = useId();
@@ -94,40 +136,112 @@ export function WebhookFormDialog({
   const subjectFromId = useId();
   const containsId = useId();
 
-  const [name, setName] = useState(editing?.name ?? "");
+  const [name, setName] = useState(
+    typeof editing?.name === "string" ? editing.name : "",
+  );
   const [adapter, setAdapter] = useState<WebhookAdapter>(
-    editing?.adapter ?? "github",
+    editing?.adapter && WEBHOOK_ADAPTERS.includes(editing.adapter)
+      ? editing.adapter
+      : "github",
   );
   const [targetRoomId, setTargetRoomId] = useState(
-    editing?.target_room_id ?? "",
+    typeof editing?.target_room_id === "string" ? editing.target_room_id : "",
   );
   const [targetAgentId, setTargetAgentId] = useState(
-    editing?.target_agent_id ?? "",
+    typeof editing?.target_agent_id === "string" ? editing.target_agent_id : "",
   );
   const [rateLimitText, setRateLimitText] = useState(
     String(editing?.rate_limit_per_hour ?? DEFAULT_RATE_LIMIT_PER_HOUR),
   );
   const [enabled, setEnabled] = useState(editing?.enabled ?? true);
-  const [whereRules, setWhereRules] = useState<WhereRuleDraft[]>(() =>
-    whereRulesToDrafts(
-      Array.isArray(editing?.filters?.where)
-        ? editing.filters.where
-        : undefined,
-    ),
+  const [whereRules, setWhereRules] = useState<EditableWhereRuleDraft[]>(() =>
+    whereRulesToDrafts(initialWhereRules).map((draft, index) => {
+      const source = initialWhereRules[index];
+      return {
+        ...draft,
+        ...(source
+          ? {
+              preservedOperand: {
+                isHeaderPath: isHeaderFilterPath(source.path),
+                op: source.op,
+                ...(source.op === "in"
+                  ? {
+                      exactValuesLiterals: exactWhereRuleValuesLiterals(source),
+                      values: source.values,
+                    }
+                  : source.op !== "exists" && source.op !== "not_exists"
+                    ? {
+                        exactValueLiteral: exactWhereRuleValueLiteral(source),
+                        value: source.value,
+                      }
+                    : {}),
+              },
+            }
+          : {}),
+      };
+    }),
   );
-  const [pickText, setPickText] = useState(
-    () =>
-      (Array.isArray(editing?.filters?.pick)
-        ? editing.filters.pick.join(", ")
-        : "") ?? "",
+  const [pickText, setPickText] = useState(() =>
+    normalizeWebhookPickFields(editing?.filters?.pick).join(", "),
   );
   const [subjectFrom, setSubjectFrom] = useState(
-    editing?.filters?.subject_from ?? "",
+    typeof editing?.filters?.subject_from === "string"
+      ? editing.filters.subject_from
+      : "",
   );
   const [containsText, setContainsText] = useState(
-    editing?.filters?.contains ?? "",
+    typeof editing?.filters?.contains === "string"
+      ? editing.filters.contains
+      : "",
   );
   const [validationError, setValidationError] = useState<string | null>(null);
+
+  const safeRooms = useMemo<readonly WebhookRoomOption[]>(() => {
+    if (!Array.isArray(rooms)) return [];
+    const normalized: WebhookRoomOption[] = [];
+    for (const room of rooms) {
+      if (
+        !room ||
+        typeof room !== "object" ||
+        typeof room.id !== "string" ||
+        room.id.trim().length === 0
+      ) {
+        continue;
+      }
+      normalized.push({
+        id: room.id,
+        name:
+          typeof room.name === "string" && room.name.trim().length > 0
+            ? room.name
+            : room.id,
+      });
+    }
+    return normalized;
+  }, [rooms]);
+
+  const safeAgents = useMemo<readonly WebhookAgentOption[]>(() => {
+    if (!Array.isArray(agents)) return [];
+    const normalized: WebhookAgentOption[] = [];
+    for (const agent of agents) {
+      if (
+        !agent ||
+        typeof agent !== "object" ||
+        typeof agent.id !== "string" ||
+        agent.id.trim().length === 0
+      ) {
+        continue;
+      }
+      normalized.push({
+        displayName:
+          typeof agent.displayName === "string" &&
+          agent.displayName.trim().length > 0
+            ? agent.displayName
+            : agent.id,
+        id: agent.id,
+      });
+    }
+    return normalized;
+  }, [agents]);
 
   const roomMembersQuery = useQuery({
     enabled: targetRoomId.length > 0,
@@ -143,24 +257,48 @@ export function WebhookFormDialog({
   });
 
   const selectableAgents = useMemo<readonly WebhookAgentOption[]>(() => {
-    if (!targetRoomId) return agents;
+    if (!targetRoomId) return safeAgents;
     const members = roomMembersQuery.data?.items;
-    if (!Array.isArray(members)) return agents;
-    const roomAgents = members
-      .filter((member) => member.actor.kind === "agent")
-      .map((member) => ({
-        displayName: member.actor.display_name,
-        id: member.actor.id,
-      }));
+    if (!Array.isArray(members)) return safeAgents;
+    const roomAgents: WebhookAgentOption[] = [];
+    for (const member of members) {
+      if (
+        !member ||
+        typeof member !== "object" ||
+        !member.actor ||
+        typeof member.actor !== "object" ||
+        member.actor.kind !== "agent" ||
+        typeof member.actor.id !== "string" ||
+        member.actor.id.trim().length === 0
+      ) {
+        continue;
+      }
+      const actor = member.actor as {
+        readonly id: string;
+        readonly display_name?: unknown;
+        readonly handle?: unknown;
+      };
+      const displayName =
+        typeof actor.display_name === "string" &&
+        actor.display_name.trim().length > 0
+          ? actor.display_name
+          : typeof actor.handle === "string" && actor.handle.trim().length > 0
+            ? actor.handle
+            : actor.id;
+      roomAgents.push({
+        displayName,
+        id: actor.id,
+      });
+    }
     if (
       targetAgentId &&
       !roomAgents.some((agent) => agent.id === targetAgentId)
     ) {
-      const existing = agents.find((agent) => agent.id === targetAgentId);
+      const existing = safeAgents.find((agent) => agent.id === targetAgentId);
       if (existing) return [...roomAgents, existing];
     }
     return roomAgents;
-  }, [agents, roomMembersQuery.data?.items, targetAgentId, targetRoomId]);
+  }, [roomMembersQuery.data?.items, safeAgents, targetAgentId, targetRoomId]);
 
   function addWhereRule() {
     nextRuleCounter.current += 1;
@@ -178,8 +316,16 @@ export function WebhookFormDialog({
 
   function updateWhereRule(id: string, patch: Partial<WhereRuleDraft>) {
     setValidationError(null);
+    const operandChanged = "op" in patch || "valueText" in patch;
     setWhereRules((current) =>
-      current.map((rule) => (rule.id === id ? { ...rule, ...patch } : rule)),
+      current.map((rule) => {
+        if (rule.id !== id) return rule;
+        if (operandChanged) {
+          const { preservedOperand: _drop, ...rest } = rule;
+          return { ...rest, ...patch };
+        }
+        return { ...rule, ...patch };
+      }),
     );
   }
 
@@ -234,37 +380,117 @@ export function WebhookFormDialog({
       return;
     }
 
+    if (whereRules.length > MAX_WHERE_RULES) {
+      setValidationError(t(m.actionFailed));
+      return;
+    }
+
     const normalizedWhere: WebhookWhereRule[] = [];
     for (const draft of whereRules) {
-      const path = draft.path.trim();
-      if (!isValidFilterPath(path)) {
+      const path = normalizeWebhookWherePath(draft.path);
+      if (!path) {
         setValidationError(t(m.errorFilterPathInvalid));
         return;
       }
       if (draft.op === "exists" || draft.op === "not_exists") {
         normalizedWhere.push({ op: draft.op, path });
-      } else if (draft.op === "in") {
-        const items = draft.valueText
-          .split(",")
-          .map((item) => item.trim())
-          .filter((item) => item.length > 0)
-          .map((item) => parseFilterScalarForPath(path, item));
-        if (items.length === 0) {
+        continue;
+      }
+      const preserved = draft.preservedOperand;
+      const targetIsHeader = isHeaderFilterPath(path);
+      const hasPreservedForOp =
+        preserved !== undefined && preserved.op === draft.op;
+      if (draft.op === "in") {
+        let items: unknown[];
+        let itemLiterals: Map<number, string> | undefined;
+        if (hasPreservedForOp && Array.isArray(preserved.values)) {
+          if (preserved.isHeaderPath === targetIsHeader) {
+            items = [...preserved.values];
+            if (preserved.exactValuesLiterals) {
+              itemLiterals = new Map(preserved.exactValuesLiterals);
+            }
+          } else {
+            items = [];
+            for (let i = 0; i < preserved.values.length; i += 1) {
+              const adapted = adaptPreservedScalarForPath(
+                path,
+                preserved.values[i],
+                targetIsHeader,
+                preserved.exactValuesLiterals?.get(i),
+              );
+              items.push(adapted.value);
+              if (adapted.literal !== undefined) {
+                itemLiterals ??= new Map<number, string>();
+                itemLiterals.set(i, adapted.literal);
+              }
+            }
+          }
+        } else {
+          items = [];
+          const rawItems = draft.valueText
+            .split(",")
+            .map((item) => item.trim())
+            .filter((item) => item.length > 0);
+          for (let i = 0; i < rawItems.length; i += 1) {
+            const parsed = parseFilterScalarWithLiteral(path, rawItems[i]!);
+            items.push(parsed.value);
+            if (parsed.literal !== undefined) {
+              itemLiterals ??= new Map<number, string>();
+              itemLiterals.set(i, parsed.literal);
+            }
+          }
+        }
+        if (
+          items.length === 0 ||
+          items.length > MAX_WHERE_VALUES_LEN ||
+          !items.every(isValidWhereScalar)
+        ) {
           setValidationError(t(m.errorFilterValuesRequired, { path }));
           return;
         }
+        attachExactWhereValuesLiterals(items, itemLiterals);
         normalizedWhere.push({ op: draft.op, path, values: items });
       } else {
-        const valueRaw = draft.valueText.trim();
-        if (!valueRaw) {
+        let scalar: unknown;
+        let scalarLiteral: string | undefined;
+        if (hasPreservedForOp && preserved.value !== undefined) {
+          if (preserved.isHeaderPath === targetIsHeader) {
+            scalar = preserved.value;
+            scalarLiteral = preserved.exactValueLiteral;
+          } else {
+            const adapted = adaptPreservedScalarForPath(
+              path,
+              preserved.value,
+              targetIsHeader,
+              preserved.exactValueLiteral,
+            );
+            scalar = adapted.value;
+            scalarLiteral = adapted.literal;
+          }
+        } else {
+          const valueRaw = draft.valueText.trim();
+          if (!valueRaw) {
+            setValidationError(t(m.errorFilterValueRequired, { path }));
+            return;
+          }
+          const parsed = parseFilterScalarWithLiteral(path, valueRaw);
+          scalar = parsed.value;
+          scalarLiteral = parsed.literal;
+        }
+        if (!isValidWhereScalar(scalar)) {
           setValidationError(t(m.errorFilterValueRequired, { path }));
           return;
         }
-        normalizedWhere.push({
-          op: draft.op,
-          path,
-          value: parseFilterScalarForPath(path, valueRaw),
-        });
+        normalizedWhere.push(
+          attachExactWhereValueLiteral(
+            {
+              op: draft.op,
+              path,
+              value: scalar,
+            },
+            scalarLiteral,
+          ),
+        );
       }
     }
 
@@ -272,6 +498,12 @@ export function WebhookFormDialog({
       .split(",")
       .map((entry) => entry.trim())
       .filter((entry) => entry.length > 0);
+    if (pickPaths.length > MAX_PICK_PATHS) {
+      setValidationError(
+        t(m.errorPickPathInvalid, { path: pickPaths[MAX_PICK_PATHS]! }),
+      );
+      return;
+    }
     for (const pickPath of pickPaths) {
       if (!isValidFilterPath(pickPath)) {
         setValidationError(t(m.errorPickPathInvalid, { path: pickPath }));
@@ -288,6 +520,10 @@ export function WebhookFormDialog({
     }
 
     const trimmedContains = containsText.trim();
+    if (trimmedContains && !isValidWhereScalar(trimmedContains)) {
+      setValidationError(t(m.actionFailed));
+      return;
+    }
 
     const filters: WebhookFilters = {
       ...(normalizedWhere.length > 0 ? { where: normalizedWhere } : {}),
@@ -327,7 +563,8 @@ export function WebhookFormDialog({
 
   return (
     <ModalDialog
-      closeOnBackdrop={!pending}
+      closeDisabled={pending}
+      closeOnBackdrop
       description={
         isEditing ? t(m.editDialogDescription) : t(m.createDialogDescription)
       }
@@ -450,7 +687,7 @@ export function WebhookFormDialog({
                 <SelectItem value={NONE_VALUE}>
                   {t(m.targetRoomNone)}
                 </SelectItem>
-                {rooms.map((room) => (
+                {safeRooms.map((room) => (
                   <SelectItem key={room.id} value={room.id}>
                     {room.name}
                   </SelectItem>
@@ -682,7 +919,6 @@ export function WebhookFormDialog({
                 <input
                   className="h-8 rounded-md border border-border bg-card px-2 font-mono text-xs text-foreground placeholder:text-app-placeholder focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                   id={containsId}
-                  maxLength={512}
                   onChange={(event) => {
                     setValidationError(null);
                     setContainsText(event.target.value);

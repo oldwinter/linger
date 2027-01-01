@@ -14,11 +14,20 @@ public struct ChatComposerView: View {
     public let skills: [SkillManifestDTO]
     public let uploads: [ComposerUploadItem]
     public let replyTarget: MessageDTO?
+    public let retractedNotice: RetractedQuoteNoticeState?
+    public let targetComputers: [TargetComputerOptionDTO]
+    public let selectedTargetComputerId: String?
+    public let targetComputerProblem: TargetComputerProblem?
+    public let targetComputerNoticeDismissed: Bool
     public let isStreaming: Bool
     @Binding public var draft: String
     @State private var queueGeneration: UInt64?
     public let onDraftChange: (String) -> Void
     public let onClearReply: () -> Void
+    public let onDismissRetractedNotice: () -> Void
+    public let onOpenTargetComputerPicker: () -> Void
+    public let onDismissTargetComputerNotice: () -> Void
+    public let onRetryTargetComputer: () -> Void
     public let onOpenAttach: () -> Void
     public let onOpenSkillPicker: (String) -> Void
     public let onCancelOrRemoveUpload: (String) -> Void
@@ -36,10 +45,19 @@ public struct ChatComposerView: View {
         skills: [SkillManifestDTO],
         uploads: [ComposerUploadItem],
         replyTarget: MessageDTO?,
+        retractedNotice: RetractedQuoteNoticeState? = nil,
+        targetComputers: [TargetComputerOptionDTO] = [],
+        selectedTargetComputerId: String? = nil,
+        targetComputerProblem: TargetComputerProblem? = nil,
+        targetComputerNoticeDismissed: Bool = false,
         isStreaming: Bool,
         draft: Binding<String>,
         onDraftChange: @escaping (String) -> Void,
         onClearReply: @escaping () -> Void,
+        onDismissRetractedNotice: @escaping () -> Void = {},
+        onOpenTargetComputerPicker: @escaping () -> Void = {},
+        onDismissTargetComputerNotice: @escaping () -> Void = {},
+        onRetryTargetComputer: @escaping () -> Void = {},
         onOpenAttach: @escaping () -> Void,
         onOpenSkillPicker: @escaping (String) -> Void,
         onCancelOrRemoveUpload: @escaping (String) -> Void,
@@ -56,10 +74,19 @@ public struct ChatComposerView: View {
         self.skills = skills
         self.uploads = uploads
         self.replyTarget = replyTarget
+        self.retractedNotice = retractedNotice
+        self.targetComputers = targetComputers
+        self.selectedTargetComputerId = selectedTargetComputerId
+        self.targetComputerProblem = targetComputerProblem
+        self.targetComputerNoticeDismissed = targetComputerNoticeDismissed
         self.isStreaming = isStreaming
         self._draft = draft
         self.onDraftChange = onDraftChange
         self.onClearReply = onClearReply
+        self.onDismissRetractedNotice = onDismissRetractedNotice
+        self.onOpenTargetComputerPicker = onOpenTargetComputerPicker
+        self.onDismissTargetComputerNotice = onDismissTargetComputerNotice
+        self.onRetryTargetComputer = onRetryTargetComputer
         self.onOpenAttach = onOpenAttach
         self.onOpenSkillPicker = onOpenSkillPicker
         self.onCancelOrRemoveUpload = onCancelOrRemoveUpload
@@ -72,6 +99,15 @@ public struct ChatComposerView: View {
 
     private var canSend: Bool {
         isComposerSendEnabled(draft: draft, uploads: uploads)
+    }
+
+    private var showTargetComputerSelector: Bool {
+        TargetComputerGuard.shouldShowSelector(
+            room: room,
+            mentionableMembers: mentionableMembers,
+            targetComputerId: selectedTargetComputerId,
+            computers: targetComputers
+        )
     }
 
     private var activeMentionQuery: AtMentionQuery? {
@@ -104,6 +140,32 @@ public struct ChatComposerView: View {
                stopState.phase == .stopping || stopState.phase == .retryRequired
             {
                 runStopFeedbackStrip(stopState)
+            }
+
+            if let problem = targetComputerProblem, !targetComputerNoticeDismissed {
+                TargetComputerNoticeBannerView(
+                    problem: problem,
+                    onSwitchComputer: onOpenTargetComputerPicker,
+                    onKeepDraft: onDismissTargetComputerNotice,
+                    onRetryComputer: onRetryTargetComputer
+                )
+            }
+
+            if showTargetComputerSelector {
+                HStack {
+                    TargetComputerChipView(
+                        selectedComputerId: selectedTargetComputerId,
+                        computers: targetComputers,
+                        problem: targetComputerProblem,
+                        onTap: onOpenTargetComputerPicker
+                    )
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 12)
+            }
+
+            if let retractedNotice {
+                retractedNoticeBanner(retractedNotice)
             }
 
             if let replyTarget {
@@ -274,9 +336,11 @@ public struct ChatComposerView: View {
     private var sendButton: some View {
         let offline = store.isEffectivelyOffline
         let canQueue = offline && store.canQueueOfflineMessage(in: room)
-        let disabled = offline && !canQueue
+        let targetBlocked = targetComputerProblem != nil
+        let disabled = targetBlocked || (offline && !canQueue)
         let queueTitle = store.hubText("queue")
         return Button {
+            guard !targetBlocked else { return }
             if canQueue { queueGeneration = store.hubGeneration }
             else if !store.isEffectivelyOffline { onSend() }
         } label: {
@@ -307,6 +371,34 @@ public struct ChatComposerView: View {
             }
             Button(TownL10n.string("common_cancel", language: language), role: .cancel) {}
         } message: { Text(store.hubText("queueHint")) }
+    }
+
+    private func retractedNoticeBanner(_ notice: RetractedQuoteNoticeState) -> some View {
+        HStack(spacing: 8) {
+            Text(TownL10n.string(notice.kind.localizationKey, language: language))
+                .font(TownTypography.meta)
+                .foregroundStyle(colors.ink)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 4)
+            Button(action: onDismissRetractedNotice) {
+                TownIcon(.townClose, size: 14, tint: colors.inkMuted)
+                    .frame(width: TownSpacing.touchTarget, height: TownSpacing.touchTarget)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(TownL10n.string("chat_retracted_notice_dismiss_a11y", language: language))
+        }
+        .padding(.leading, 12)
+        .padding(.trailing, 4)
+        .padding(.vertical, 4)
+        .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(colors.attentionSurface)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .stroke(colors.warn.opacity(0.35), lineWidth: 0.75)
+                )
+        )
+        .padding(.horizontal, 12)
     }
 
     private func replyPreviewBanner(_ target: MessageDTO) -> some View {

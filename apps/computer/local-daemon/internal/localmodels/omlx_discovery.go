@@ -4,10 +4,8 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"net/http"
 	"os"
@@ -38,8 +36,6 @@ const (
 	omlxRuntimeDescriptorFilename = "omlx-runtime.json"
 	omlxManagedAPIKeyFilename     = "omlx-api-key" //nolint:gosec // G101: filename constant, not a credential
 	omlxAppBundleCLIPath          = "/Applications/oMLX.app/Contents/MacOS/omlx-cli"
-	defaultOMLXAttachProbeTimeout = 300 * time.Millisecond
-	maxOMLXUserSettingsBytes      = 256 << 10
 )
 
 // OMLXDiscoveryMode describes how DiscoverOrCreateOMLXBackend resolved an oMLX endpoint.
@@ -55,21 +51,28 @@ const (
 // OMLXDiscoveryOptions configures three-tier loopback oMLX discovery:
 //  1. Explicit LINGER_OMLX_BASE_URL / OMLX_BASE_URL override (loopback-only).
 //  2. Read-only attach to an already-running user oMLX server read from
-//     ~/.omlx/settings.json (300ms /health probe; never killed on Close).
+//     ~/.omlx/settings.json (default 900ms total /health budget: 300ms initial
+//     attempt, up to 50ms backoff, and up to 550ms retry on transient timeout,
+//     reset, HTTP 429, or 5xx, or partitioned within ProbeTimeout and any
+//     earlier caller deadline while omitting sub-threshold sleeps; fails closed
+//     without managed fallback unless dial connection refusal confirms absence;
+//     never killed on Close).
 //  3. Optional managed isolated `serve --headless` subprocess using a dedicated
 //     --base-path, ephemeral --api-key (CD-01), and --no-hf-cache.
 type OMLXDiscoveryOptions struct {
-	Environment      map[string]string
-	StateDirectory   string
-	ModelDir         string
-	HomeDir          string
-	AppBundleCLIPath string
-	ExtraBinDirs     []string
-	TotalMemoryBytes uint64
-	ProbeTimeout     time.Duration
-	HTTPClient       *http.Client
-	SkipStartManaged bool
-	Now              func() time.Time
+	Environment             map[string]string
+	StateDirectory          string
+	ModelDir                string
+	HomeDir                 string
+	AppBundleCLIPath        string
+	ExtraBinDirs            []string
+	TotalMemoryBytes        uint64
+	ProbeTimeout            time.Duration
+	HTTPClient              *http.Client
+	SkipStartManaged        bool
+	Now                     func() time.Time
+	detectLocalhostFamilies omlxLocalhostFamilyDetector
+	dialLoopback            omlxLoopbackDialFunc
 }
 
 // OMLXDiscoveryResult holds the discovered or managed OMLXBackend (if any).
@@ -81,22 +84,15 @@ type OMLXDiscoveryResult struct {
 	Binary  string
 }
 
-type omlxUserSettingsDoc struct {
-	Server struct {
-		Host string `json:"host"`
-		Port int    `json:"port"`
-	} `json:"server"`
-	Auth struct {
-		APIKey string `json:"api_key"`
-	} `json:"auth"`
-}
-
 // DiscoverOrCreateOMLXBackend discovers an explicit or already-running loopback
 // oMLX server, or creates (and optionally starts) an isolated managed headless
 // instance without modifying ~/.omlx/settings.json or colliding on memory/ports.
 func DiscoverOrCreateOMLXBackend(ctx context.Context, opts OMLXDiscoveryOptions) (OMLXDiscoveryResult, error) {
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	if err := omlxParentContextErr(ctx, time.Now()); err != nil {
+		return OMLXDiscoveryResult{}, err
 	}
 	env := opts.Environment
 	maxCtxTokens := parseOMLXPositiveUint64(omlxEnvValue(env, OMLXMaxContextTokensEnvKey))
@@ -114,17 +110,18 @@ func DiscoverOrCreateOMLXBackend(ctx context.Context, opts OMLXDiscoveryOptions)
 		rawURL = strings.TrimSpace(omlxEnvValue(env, OMLXLegacyBaseURLEnvKey))
 	}
 	if rawURL != "" {
-		if validatedLoopbackURL(rawURL) == "" {
+		canonicalExplicitURL := canonicalOMLXLoopbackURL(rawURL)
+		if canonicalExplicitURL == "" {
 			return OMLXDiscoveryResult{}, errors.New("explicit oMLX base URL must be a direct loopback HTTP URL with an explicit port")
 		}
 		backend, err := NewOMLXBackend(OMLXConfig{
-			BaseURL:               rawURL,
+			BaseURL:               canonicalExplicitURL,
 			APIKey:                explicitKey,
 			APIKeyFile:            explicitKeyFile,
 			TotalMemoryBytes:      opts.TotalMemoryBytes,
 			MaxContextTokens:      maxCtxTokens,
 			RuntimeDescriptorPath: runtimeDescriptorPath,
-			HTTPClient:            opts.HTTPClient,
+			HTTPClient:            ensureOMLXDiscoveryLoopbackHTTPClientWithHooks(opts.HTTPClient, opts.detectLocalhostFamilies, opts.dialLoopback),
 			Now:                   opts.Now,
 		})
 		if err != nil {
@@ -147,6 +144,10 @@ func DiscoverOrCreateOMLXBackend(ctx context.Context, opts OMLXDiscoveryOptions)
 		}
 	}
 
+	if err := omlxParentContextErr(ctx, time.Now()); err != nil {
+		return OMLXDiscoveryResult{}, err
+	}
+
 	// Tier 2: Read-only attach to an already-running user oMLX instance via
 	// ~/.omlx/settings.json so 24 GB Macs never spawn a duplicate second engine.
 	if settings, ok := readUserOMLXSettings(homeDir); ok {
@@ -162,19 +163,22 @@ func DiscoverOrCreateOMLXBackend(ctx context.Context, opts OMLXDiscoveryOptions)
 			if port <= 65535 {
 				probeHost := OMLXDefaultHost
 				trimmedHost := strings.TrimPrefix(strings.TrimSuffix(host, "]"), "[")
-				if ip := net.ParseIP(trimmedHost); ip != nil && ip.IsLoopback() {
-					if ip.To4() != nil {
-						probeHost = ip.String()
+				if strings.EqualFold(host, "localhost") {
+					probeHost = "localhost"
+				} else if ip := net.ParseIP(trimmedHost); ip != nil && ip.IsLoopback() {
+					if ip4 := ip.To4(); ip4 != nil {
+						probeHost = ip4.String()
 					} else {
 						probeHost = "[" + ip.String() + "]"
 					}
 				}
 				candidateURL := fmt.Sprintf("http://%s:%d", probeHost, port)
-				probeTimeout := opts.ProbeTimeout
-				if probeTimeout <= 0 {
-					probeTimeout = defaultOMLXAttachProbeTimeout
-				}
-				if probeOMLXHealthLoopback(ctx, candidateURL, probeTimeout, opts.HTTPClient) {
+				outcome, attempts := probeOMLXAttachLoopbackWithHooks(ctx, candidateURL, opts.ProbeTimeout, opts.HTTPClient, opts.detectLocalhostFamilies, opts.dialLoopback)
+				switch outcome.status {
+				case OMLXProbeHealthy:
+					if err := omlxParentContextErr(ctx, time.Now()); err != nil {
+						return OMLXDiscoveryResult{}, err
+					}
 					apiKey := explicitKey
 					apiKeyFile := explicitKeyFile
 					if apiKey == "" && apiKeyFile == "" {
@@ -186,14 +190,18 @@ func DiscoverOrCreateOMLXBackend(ctx context.Context, opts OMLXDiscoveryOptions)
 							apiKeyFile = keyPath
 						}
 					}
+					attachURL := candidateURL
+					if outcome.resolvedBaseURL != "" {
+						attachURL = outcome.resolvedBaseURL
+					}
 					backend, err := NewOMLXBackend(OMLXConfig{
-						BaseURL:               candidateURL,
+						BaseURL:               attachURL,
 						APIKey:                apiKey,
 						APIKeyFile:            apiKeyFile,
 						TotalMemoryBytes:      opts.TotalMemoryBytes,
 						MaxContextTokens:      maxCtxTokens,
 						RuntimeDescriptorPath: runtimeDescriptorPath,
-						HTTPClient:            opts.HTTPClient,
+						HTTPClient:            ensureOMLXDiscoveryLoopbackHTTPClientWithHooks(opts.HTTPClient, opts.detectLocalhostFamilies, opts.dialLoopback),
 						Now:                   opts.Now,
 					})
 					if err != nil {
@@ -204,12 +212,32 @@ func DiscoverOrCreateOMLXBackend(ctx context.Context, opts OMLXDiscoveryOptions)
 						Mode:    OMLXDiscoveryAttached,
 						BaseURL: backend.BaseURL(),
 					}, nil
+				case OMLXProbeConnRefused:
+					// Confirmed no listener on settings.json port: eligible for Tier 3 managed fallback.
+				case OMLXProbeCanceled:
+					if err := omlxParentContextErr(ctx, time.Now()); err != nil {
+						return OMLXDiscoveryResult{}, err
+					}
+					return OMLXDiscoveryResult{}, outcome.err
+				case OMLXProbeInvalidEndpoint:
+					// Invalid endpoint skipped identically to non-loopback settings.json entries.
+				default:
+					return OMLXDiscoveryResult{}, &OMLXAttachProbeError{
+						BaseURL:    candidateURL,
+						Status:     outcome.status,
+						HTTPStatus: outcome.httpStatus,
+						Attempts:   attempts,
+						Cause:      outcome.err,
+					}
 				}
 			}
 		}
 	}
 
 	// Tier 3: Optional managed isolated `serve --headless` subprocess.
+	if err := omlxParentContextErr(ctx, time.Now()); err != nil {
+		return OMLXDiscoveryResult{}, err
+	}
 	autoStartRaw := strings.ToLower(strings.TrimSpace(omlxEnvValue(env, OMLXAutoStartEnvKey)))
 	forceAutoStart := false
 	switch autoStartRaw {
@@ -253,6 +281,9 @@ func DiscoverOrCreateOMLXBackend(ctx context.Context, opts OMLXDiscoveryOptions)
 		return OMLXDiscoveryResult{Mode: OMLXDiscoveryNone}, nil
 	}
 
+	if err := omlxParentContextErr(ctx, time.Now()); err != nil {
+		return OMLXDiscoveryResult{}, err
+	}
 	port, err := pickFreeLoopbackPort()
 	if err != nil {
 		return OMLXDiscoveryResult{}, fmt.Errorf("allocate loopback port for managed oMLX: %w", err)
@@ -349,29 +380,48 @@ func resolveOMLXBinaryPath(configuredPath, homeDir string) string {
 }
 
 func resolveOMLXBinaryPathWithApp(configuredPath, homeDir, appBundleCLI, pathEnv string) string {
+	return resolveOMLXBinaryPathWithAppForOS(configuredPath, homeDir, appBundleCLI, pathEnv, runtime.GOOS)
+}
+
+func resolveOMLXBinaryPathWithAppForOS(configuredPath, homeDir, appBundleCLI, pathEnv, goos string) string {
 	if configured := strings.TrimSpace(configuredPath); configured != "" {
-		return resolveSingleExecutable(configured, pathEnv)
+		return resolveSingleExecutableForOS(configured, pathEnv, goos)
 	}
+	bareFallback := ""
 	if appCLI := strings.TrimSpace(appBundleCLI); appCLI != "" {
-		if isRegularFile(appCLI) {
-			return appCLI
+		resolved, bare := resolveOMLXDirectExecutableCandidateForOS(appCLI, goos)
+		if resolved != "" {
+			return resolved
+		}
+		if bareFallback == "" && bare != "" {
+			bareFallback = bare
 		}
 	}
 	if home := strings.TrimSpace(homeDir); home != "" {
 		wrapper := filepath.Join(home, ".omlx", "bin", "omlx")
-		if isRegularFile(wrapper) {
-			return wrapper
+		resolved, bare := resolveOMLXDirectExecutableCandidateForOS(wrapper, goos)
+		if resolved != "" {
+			return resolved
+		}
+		if bareFallback == "" && bare != "" {
+			bareFallback = bare
 		}
 	}
-	for _, candidate := range []string{"omlx-cli", "omlx"} {
-		if found := lookupInPath(candidate, pathEnv); found != "" {
-			return found
-		}
+	resolved, bare := lookupOMLXCandidatesInPathForOS([]string{"omlx-cli", "omlx"}, pathEnv, goos)
+	if resolved != "" {
+		return resolved
 	}
-	return ""
+	if bareFallback == "" && bare != "" {
+		bareFallback = bare
+	}
+	return bareFallback
 }
 
 func resolveSingleExecutable(candidate, pathEnv string) string {
+	return resolveSingleExecutableForOS(candidate, pathEnv, runtime.GOOS)
+}
+
+func resolveSingleExecutableForOS(candidate, pathEnv, goos string) string {
 	if strings.ContainsAny(candidate, "\x00\r\n;|&$`<>") {
 		return ""
 	}
@@ -381,103 +431,225 @@ func resolveSingleExecutable(candidate, pathEnv string) string {
 		}
 	}
 	if filepath.IsAbs(candidate) {
-		if isRegularFile(candidate) {
-			return filepath.Clean(candidate)
-		}
-		return ""
+		return resolveOMLXDirectExecutableForOS(filepath.Clean(candidate), goos)
 	}
 	if strings.HasPrefix(candidate, "-") {
 		return ""
 	}
-	return lookupInPath(candidate, pathEnv)
+	return lookupOMLXInPathForOS(candidate, pathEnv, goos)
 }
 
-func lookupInPath(name, pathEnv string) string {
-	if strings.TrimSpace(pathEnv) == "" {
-		return ""
+func lookupOMLXInPathForOS(name, pathEnv, goos string) string {
+	resolved, bare := lookupOMLXCandidateInPathForOS(name, pathEnv, goos)
+	if resolved != "" {
+		return resolved
 	}
-	for _, dir := range filepath.SplitList(pathEnv) {
+	return bare
+}
+
+func lookupOMLXCandidatesInPathForOS(names []string, pathEnv, goos string) (string, string) {
+	bareFallback := ""
+	for _, name := range names {
+		resolved, bare := lookupOMLXCandidateInPathForOS(name, pathEnv, goos)
+		if resolved != "" {
+			return resolved, ""
+		}
+		if bareFallback == "" && bare != "" {
+			bareFallback = bare
+		}
+	}
+	return "", bareFallback
+}
+
+func lookupOMLXCandidateInPathForOS(name, pathEnv, goos string) (string, string) {
+	if strings.TrimSpace(pathEnv) == "" || strings.TrimSpace(name) == "" {
+		return "", ""
+	}
+	dirs := splitOMLXPathListForOS(pathEnv, goos)
+	if goos == "windows" {
+		exts := windowsOMLXPathExts()
+		if !hasOMLXWindowsExt(name) {
+			bareFallback := ""
+			for _, dir := range dirs {
+				if dir == "" {
+					continue
+				}
+				full := filepath.Join(dir, name)
+				for _, ext := range exts {
+					if match := matchOMLXExecutableFileForOS(full+ext, goos); match != "" {
+						return match, ""
+					}
+				}
+				if bareFallback == "" {
+					bareFallback = matchOMLXExecutableFileForOS(full, goos)
+				}
+			}
+			if goos == runtime.GOOS && pathEnv == os.Getenv("PATH") {
+				if found, err := exec.LookPath(name); err == nil {
+					if match := matchOMLXExecutableFileForOS(found, goos); match != "" {
+						return match, ""
+					}
+				}
+			}
+			return "", bareFallback
+		}
+		for _, dir := range dirs {
+			if dir == "" {
+				continue
+			}
+			full := filepath.Join(dir, name)
+			if match := matchOMLXExecutableFileForOS(full, goos); match != "" {
+				return match, ""
+			}
+			for _, ext := range exts {
+				if match := matchOMLXExecutableFileForOS(full+ext, goos); match != "" {
+					return match, ""
+				}
+			}
+		}
+		if goos == runtime.GOOS && pathEnv == os.Getenv("PATH") {
+			if found, err := exec.LookPath(name); err == nil {
+				if match := matchOMLXExecutableFileForOS(found, goos); match != "" {
+					return match, ""
+				}
+			}
+		}
+		return "", ""
+	}
+	for _, dir := range dirs {
 		if dir == "" {
 			continue
 		}
 		full := filepath.Join(dir, name)
-		if isOMLXExecutableFile(full) {
-			return full
-		}
-		if runtime.GOOS == "windows" {
-			for _, ext := range []string{".exe", ".cmd", ".bat"} {
-				if isRegularFile(full + ext) {
-					return full + ext
-				}
-			}
+		if isOMLXExecutableFileForOS(full, goos) {
+			return full, ""
 		}
 	}
-	if pathEnv == os.Getenv("PATH") {
-		if found, err := exec.LookPath(name); err == nil {
-			return found
+	if goos == runtime.GOOS && pathEnv == os.Getenv("PATH") {
+		if found, err := exec.LookPath(name); err == nil && isOMLXExecutableFileForOS(found, goos) {
+			return found, ""
+		}
+	}
+	return "", ""
+}
+
+func splitOMLXPathListForOS(pathEnv, goos string) []string {
+	if goos == "windows" && runtime.GOOS != "windows" && !strings.ContainsRune(pathEnv, os.PathListSeparator) && strings.Contains(pathEnv, ";") {
+		return strings.Split(pathEnv, ";")
+	}
+	return filepath.SplitList(pathEnv)
+}
+
+func windowsOMLXPathExts() []string {
+	if raw := os.Getenv("PATHEXT"); raw != "" {
+		var exts []string
+		for _, entry := range strings.Split(strings.ToLower(raw), ";") {
+			if entry == "" {
+				continue
+			}
+			if entry[0] != '.' {
+				entry = "." + entry
+			}
+			exts = append(exts, entry)
+		}
+		if len(exts) > 0 {
+			return exts
+		}
+	}
+	return []string{".com", ".exe", ".bat", ".cmd"}
+}
+
+func isOMLXExecutableFile(path string) bool {
+	return isOMLXExecutableFileForOS(path, runtime.GOOS)
+}
+
+func resolveOMLXDirectExecutableForOS(path, goos string) string {
+	resolved, bare := resolveOMLXDirectExecutableCandidateForOS(path, goos)
+	if resolved != "" {
+		return resolved
+	}
+	return bare
+}
+
+func resolveOMLXDirectExecutableCandidateForOS(path, goos string) (string, string) {
+	if goos == "windows" {
+		exts := windowsOMLXPathExts()
+		if !hasOMLXWindowsExt(path) {
+			for _, ext := range exts {
+				if match := matchOMLXExecutableFileForOS(path+ext, goos); match != "" {
+					return match, ""
+				}
+			}
+			return "", matchOMLXExecutableFileForOS(path, goos)
+		}
+		if match := matchOMLXExecutableFileForOS(path, goos); match != "" {
+			return match, ""
+		}
+		for _, ext := range exts {
+			if match := matchOMLXExecutableFileForOS(path+ext, goos); match != "" {
+				return match, ""
+			}
+		}
+		return "", ""
+	}
+	if isOMLXExecutableFileForOS(path, goos) {
+		return path, ""
+	}
+	return "", ""
+}
+
+func matchOMLXExecutableFileForOS(path, goos string) string {
+	if isOMLXExecutableFileForOS(path, goos) {
+		return path
+	}
+	if goos == "windows" && runtime.GOOS != "windows" {
+		dir := filepath.Dir(path)
+		wantBase := filepath.Base(path)
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			return ""
+		}
+		for _, entry := range entries {
+			if strings.EqualFold(entry.Name(), wantBase) {
+				candidate := filepath.Join(dir, entry.Name())
+				if isOMLXExecutableFileForOS(candidate, goos) {
+					return candidate
+				}
+			}
 		}
 	}
 	return ""
 }
 
-func isRegularFile(path string) bool {
-	info, err := os.Stat(path)
-	return err == nil && !info.IsDir()
-}
-
-func isOMLXExecutableFile(path string) bool {
-	info, err := os.Stat(path)
-	if err != nil || info.IsDir() {
+func hasOMLXWindowsExt(file string) bool {
+	i := strings.LastIndex(file, ".")
+	if i < 0 {
 		return false
 	}
-	if runtime.GOOS == "windows" {
+	return strings.LastIndexAny(file, `:/\`) < i
+}
+
+func isOMLXExecutableFileForOS(path string, goos string) bool {
+	info, err := os.Stat(path)
+	if err != nil || !info.Mode().IsRegular() {
+		return false
+	}
+	if goos == "windows" {
 		return true
 	}
-	return info.Mode()&0o111 != 0
-}
-
-func readUserOMLXSettings(homeDir string) (omlxUserSettingsDoc, bool) {
-	if strings.TrimSpace(homeDir) == "" {
-		return omlxUserSettingsDoc{}, false
-	}
-	path := filepath.Join(filepath.Clean(homeDir), ".omlx", "settings.json")
-	file, err := os.Open(path)
-	if err != nil {
-		return omlxUserSettingsDoc{}, false
-	}
-	defer func() { _ = file.Close() }()
-	data, err := io.ReadAll(io.LimitReader(file, maxOMLXUserSettingsBytes+1))
-	if err != nil || len(data) == 0 || len(data) > maxOMLXUserSettingsBytes {
-		return omlxUserSettingsDoc{}, false
-	}
-	var doc omlxUserSettingsDoc
-	if err := json.Unmarshal(data, &doc); err != nil {
-		return omlxUserSettingsDoc{}, false
-	}
-	return doc, true
-}
-
-func probeOMLXHealthLoopback(ctx context.Context, baseURL string, timeout time.Duration, baseClient *http.Client) bool {
-	endpoint := strings.TrimRight(baseURL, "/") + "/health"
-	if validatedLoopbackURL(endpoint) == "" {
+	if info.Mode()&0o111 == 0 {
 		return false
 	}
-	probeCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-	client := wrapDirectLoopbackHTTPClient(baseClient, timeout)
-	defer client.CloseIdleConnections()
-	req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, endpoint, nil)
-	if err != nil {
-		return false
+	if runtime.GOOS != "windows" {
+		checkPath := path
+		if !strings.Contains(checkPath, "/") {
+			checkPath = "./" + checkPath
+		}
+		if _, err := exec.LookPath(checkPath); err != nil {
+			return false
+		}
 	}
-	ApplyOMLXCacheStoreOffHeader(req.Header)
-	resp, err := client.Do(req)
-	if err != nil {
-		return false
-	}
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-	_ = resp.Body.Close()
-	return resp.StatusCode == http.StatusOK
+	return true
 }
 
 func dirHasSubdirectory(dir string) bool {
@@ -499,19 +671,6 @@ func dirHasSubdirectory(dir string) bool {
 		}
 	}
 	return false
-}
-
-func pickFreeLoopbackPort() (int, error) {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		return 0, err
-	}
-	defer func() { _ = ln.Close() }()
-	addr, ok := ln.Addr().(*net.TCPAddr)
-	if !ok || addr.Port <= 0 {
-		return 0, errors.New("unexpected loopback listener address")
-	}
-	return addr.Port, nil
 }
 
 func generateEphemeralOMLXAPIKey() (string, error) {

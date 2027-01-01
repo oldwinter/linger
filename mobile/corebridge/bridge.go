@@ -12,7 +12,9 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/oldwinter/linger/mobile/internal/api"
 	"github.com/oldwinter/linger/mobile/internal/config"
@@ -59,20 +61,29 @@ type Runtime struct {
 	baseCtx    context.Context
 	baseCancel context.CancelFunc
 
-	mu                   sync.RWMutex
-	closed               bool
-	inflight             sync.WaitGroup
-	systemDark           bool
-	osLocale             string
-	httpClient           *http.Client
-	terminalPollInterval time.Duration
-	demo                 *demoState
-	work                 *workActionState
-	createAttempts       map[string]*pendingHelperCreateAttempt
-	handoffAttempts      map[string]*pendingGoalHandoffAttempt
-	activeVoice          *activeVoiceLease
-	nextVoiceLeaseID     uint64
-	stopOnce             sync.Once
+	mu                        sync.RWMutex
+	closed                    bool
+	inflight                  sync.WaitGroup
+	systemDark                bool
+	osLocale                  string
+	httpClient                *http.Client
+	terminalPollInterval      time.Duration
+	demo                      *demoState
+	demoSessionGen            uint64
+	work                      *workActionState
+	createAttempts            map[string]*pendingHelperCreateAttempt
+	handoffAttempts           map[string]*pendingGoalHandoffAttempt
+	activeVoice               *activeVoiceLease
+	nextVoiceLeaseID          uint64
+	demoEdgeFenceGen          atomic.Uint64
+	demoEdgeStreamMu          sync.Mutex
+	demoEdgeStreamClosed      bool
+	demoEdgeStream            *demoEdgeStreamHandle
+	demoEdgePump              *demoEdgeStreamPump
+	demoEdgeProducersInFlight int
+	demoEdgeProducerWG        sync.WaitGroup
+	nextDemoEdgeStreamID      uint64
+	stopOnce                  sync.Once
 }
 
 // Start boots the Linger shared Go core from JSON StartConfig and attaches host.
@@ -241,6 +252,19 @@ func StartWithOptions(cfgJSON []byte, host HostBridge, opts StartOptions) (*Runt
 			},
 		})
 	})
+	rt.store.SetOnMessageRetracted(func(ev state.RetractedMessageEvent) {
+		dirty := []string{"core", "rooms", "live", "room:" + ev.RoomID}
+		rt.coalescer.MarkDirty(dirty...)
+		rt.emitEvent(EventEnvelope{
+			Type:  "message.retracted",
+			Rev:   rt.coalescer.Rev(),
+			Dirty: dirty,
+			Data:  toRetractedMessageEventDTO(ev),
+		})
+	})
+	rt.store.SetOnEdgeStreamEvent(func(ev state.EdgeStreamEvent) {
+		rt.emitEdgeStreamEvent(ev)
+	})
 
 	if cfg.StartDiscovery && !cfg.DemoMode {
 		rt.store.StartDiscovery(baseCtx)
@@ -275,6 +299,12 @@ func (r *Runtime) beginOp() bool {
 }
 
 // Stop gracefully shuts down all goroutines, streams, timers, and storage handles.
+// Stop is a blocking drain barrier: it waits until all in-flight Dispatch,
+// Snapshot, emitEvent (HostBridge.OnEvent), coalescer, and demo stream pump
+// callbacks return before completing. HostBridge.OnEvent callbacks may
+// synchronously invoke Dispatch (including demo.disable, host.disconnect, and
+// edge.*) without deadlocking, and must invoke Stop off-callback (for example
+// on a separate goroutine or host teardown thread).
 func (r *Runtime) Stop() error {
 	if r == nil {
 		return nil
@@ -282,6 +312,8 @@ func (r *Runtime) Stop() error {
 	r.stopOnce.Do(func() {
 		r.mu.Lock()
 		r.closed = true
+		r.host = nil
+		r.demoSessionGen++
 		var prevLeaseCancel context.CancelFunc
 		if r.activeVoice != nil {
 			prevLeaseCancel = r.activeVoice.cancel
@@ -291,8 +323,9 @@ func (r *Runtime) Stop() error {
 		if prevLeaseCancel != nil {
 			prevLeaseCancel()
 		}
-
 		r.baseCancel()
+		r.closeDemoEdgeStreams()
+
 		r.inflight.Wait()
 		if r.coalescer != nil {
 			r.coalescer.Close()
@@ -317,16 +350,24 @@ func (r *Runtime) Store() *state.AppStore {
 	return r.store
 }
 
+// emitEvent delivers asynchronous notifications while holding r.inflight so
+// Runtime.Stop() drains all in-flight HostBridge.OnEvent callbacks before
+// returning. Shutdown fences new deliveries atomically via r.closed and r.host.
 func (r *Runtime) emitEvent(ev EventEnvelope) {
-	if r == nil || r.host == nil {
+	if r == nil {
 		return
 	}
-	if !r.beginOp() {
+	r.mu.RLock()
+	if r.closed || r.host == nil {
+		r.mu.RUnlock()
 		return
 	}
+	host := r.host
+	r.inflight.Add(1)
+	r.mu.RUnlock()
 	defer r.inflight.Done()
 	if raw := marshalEvent(ev); len(raw) > 0 {
-		r.host.OnEvent(raw)
+		host.OnEvent(raw)
 	}
 }
 
@@ -603,7 +644,11 @@ func (r *Runtime) Dispatch(actionJSON []byte) ([]byte, error) {
 	defer cancel()
 
 	session := r.store.OutboxSession()
-	scoped := workspaceAction(req.Type) && !r.hasDemo()
+	r.mu.RLock()
+	demoAtStart := r.demo != nil
+	demoGenAtStart := r.demoSessionGen
+	r.mu.RUnlock()
+	scoped := workspaceAction(req.Type) && !demoAtStart
 	stamp := workspaceStamp{wire.Scope, wire.Generation}
 	if req.Type == "voice.refreshToken" && !r.hasDemo() {
 		data, code, err := r.dispatchVoiceRefreshToken(ctx, req.Payload, stamp)
@@ -659,6 +704,10 @@ func (r *Runtime) Dispatch(actionJSON []byte) ([]byte, error) {
 		ctx, release = session.Bind(ctx)
 		defer release()
 	}
+	ctx = withDemoSessionSnapshot(ctx, demoSessionSnapshot{
+		inDemo:     demoAtStart,
+		sessionGen: demoGenAtStart,
+	})
 	data, code, err := r.dispatchAction(ctx, req.Type, req.Payload)
 	if scoped {
 		current := r.store.OutboxSession()
@@ -708,12 +757,29 @@ func (r *Runtime) dispatchAction(ctx context.Context, actionType string, payload
 		if r.demo == nil {
 			r.demo = newDemoState()
 		}
+		r.demoSessionGen++
 		var prevLeaseCancel context.CancelFunc
 		if r.activeVoice != nil {
 			prevLeaseCancel = r.activeVoice.cancel
 			r.activeVoice = nil
 		}
+		var prevDemoStreamCancel context.CancelFunc
+		r.demoEdgeStreamMu.Lock()
+		r.demoEdgeFenceGen.Add(1)
+		if handle := r.demoEdgeStream; handle != nil {
+			handle.superseded = true
+			prevDemoStreamCancel = handle.cancel
+			r.demoEdgeStream = nil
+		}
+		if r.demoEdgePump != nil {
+			r.demoEdgePump.queue = nil
+			r.demoEdgePump.cond.Broadcast()
+		}
+		r.demoEdgeStreamMu.Unlock()
 		r.mu.Unlock()
+		if prevDemoStreamCancel != nil {
+			prevDemoStreamCancel()
+		}
 		if prevLeaseCancel != nil {
 			prevLeaseCancel()
 		}
@@ -721,9 +787,7 @@ func (r *Runtime) dispatchAction(ctx context.Context, actionType string, payload
 		return map[string]any{"demo_mode": true}, "", nil
 
 	case "demo.disable":
-		r.mu.Lock()
-		r.demo = nil
-		r.mu.Unlock()
+		r.disableDemoIfActive()
 		r.coalescer.MarkDirty("core", "hosts", "discovered", "rooms", "live", "work", "library", "settings")
 		return map[string]any{"demo_mode": false}, "", nil
 
@@ -791,14 +855,17 @@ func (r *Runtime) dispatchAction(ctx context.Context, actionType string, payload
 		if err := decodePayload(payload, &p); err != nil {
 			return nil, "INVALID_PAYLOAD", err
 		}
+		if len(p.URL) > deeplink.MaxURILength {
+			return nil, "INVALID_DEEP_LINK", fmt.Errorf("%w (oversized: URI exceeds max length)", deeplink.ErrInvalidURI)
+		}
 		link, err := deeplink.Parse(p.URL)
 		if err != nil {
 			return nil, "INVALID_DEEP_LINK", err
 		}
 		if link.Kind == deeplink.KindPair {
-			r.store.SetPendingPairURI(link.RawURI)
+			r.store.SetPendingPairURI(p.URL)
 		} else {
-			r.store.SetPendingDeepLink(link.RawURI)
+			r.store.SetPendingDeepLink(p.URL)
 		}
 		r.coalescer.MarkDirty("core")
 		return map[string]any{"kind": link.Kind, "raw_uri": link.RawURI}, "", nil
@@ -1054,6 +1121,7 @@ func (r *Runtime) dispatchAction(ctx context.Context, actionType string, payload
 		return map[string]any{"connected": true}, "", nil
 
 	case "host.disconnect":
+		r.disableDemoIfActive()
 		r.store.Disconnect()
 		r.mu.Lock()
 		r.httpClient = nil
@@ -1225,6 +1293,9 @@ func (r *Runtime) dispatchAction(ctx context.Context, actionType string, payload
 		return map[string]any{"loaded": true, "room_id": p.RoomID}, "", nil
 
 	case "rooms.sendMessage":
+		if err := rejectDuplicateTargetComputerField(payload); err != nil {
+			return nil, "INVALID_PAYLOAD", err
+		}
 		var p roomSendPayload
 		if err := decodePayload(payload, &p); err != nil {
 			return nil, "INVALID_PAYLOAD", err
@@ -1233,9 +1304,12 @@ func (r *Runtime) dispatchAction(ctx context.Context, actionType string, payload
 		if idErr != nil {
 			return nil, "INVALID_PAYLOAD", idErr
 		}
-		if msg, ok, err := r.demoSendMessageWithUploads(p.RoomID, p.Text, p.UploadIDs); ok {
+		if msg, code, ok, err := r.demoSendMessageWithTarget(p); ok {
 			if err != nil {
-				return nil, "INVALID_PAYLOAD", err
+				if code == "" {
+					code = "INVALID_PAYLOAD"
+				}
+				return nil, code, err
 			}
 			r.coalescer.MarkDirty("rooms", "room:"+p.RoomID)
 			return map[string]any{"message": msg}, "", nil
@@ -1247,11 +1321,22 @@ func (r *Runtime) dispatchAction(ctx context.Context, actionType string, payload
 			p.ReplyToID,
 			p.UploadIDs,
 			state.SendMessageOptions{
-				PreserveDraft:   p.effectivePreserveDraft(),
-				ClientMessageID: clientMsgID,
+				PreserveDraft:       p.effectivePreserveDraft(),
+				ClientMessageID:     clientMsgID,
+				InlineQuotes:        p.InlineQuotes,
+				TargetComputerID:    p.TargetComputerID.value,
+				ClearTargetComputer: p.TargetComputerID.present && p.TargetComputerID.value == "",
 			},
 		)
 		if err != nil {
+			if errors.Is(err, state.ErrQuotedMessageWithdrawn) {
+				r.coalescer.MarkDirty("core", "room:"+p.RoomID)
+				return nil, "QUOTED_MESSAGE_WITHDRAWN", err
+			}
+			if code, ok := api.ClassifyTargetComputerError(err); ok {
+				r.coalescer.MarkDirty("core", "room:"+p.RoomID)
+				return nil, code, err
+			}
 			return nil, observedSendCode(p.ObserveDelivery, err), err
 		}
 		r.coalescer.MarkDirty("rooms", "room:"+p.RoomID)
@@ -1259,15 +1344,35 @@ func (r *Runtime) dispatchAction(ctx context.Context, actionType string, payload
 
 	case "rooms.setDraft":
 		var p struct {
-			RoomID string `json:"room_id"`
-			Text   string `json:"text"`
+			RoomID           string              `json:"room_id"`
+			Text             string              `json:"text"`
+			ReplyToID        *string             `json:"reply_to_id,omitempty"`
+			InlineQuotes     []state.InlineQuote `json:"inline_quotes,omitempty"`
+			TargetComputerID *string             `json:"target_computer_id,omitempty"`
 		}
 		if err := decodePayload(payload, &p); err != nil {
 			return nil, "INVALID_PAYLOAD", err
 		}
-		r.store.SetDraftFor(ctx, p.RoomID, p.Text)
-		if d := r.demoRef(); d != nil {
-			d.setDraft(p.RoomID, p.Text)
+		if p.ReplyToID != nil || p.InlineQuotes != nil {
+			replyID := ""
+			if p.ReplyToID != nil {
+				replyID = *p.ReplyToID
+			}
+			r.store.SetDraftWithFullMetaFor(ctx, p.RoomID, p.Text, replyID, p.InlineQuotes, p.TargetComputerID)
+			if d := r.demoRef(); d != nil {
+				d.setDraftWithFullMeta(p.RoomID, p.Text, replyID, p.InlineQuotes, p.TargetComputerID)
+			}
+		} else {
+			r.store.SetDraftFor(ctx, p.RoomID, p.Text)
+			if p.TargetComputerID != nil {
+				r.store.SetDraftTargetComputerFor(ctx, p.RoomID, *p.TargetComputerID)
+			}
+			if d := r.demoRef(); d != nil {
+				d.setDraft(p.RoomID, p.Text)
+				if p.TargetComputerID != nil {
+					d.setDraftTargetComputer(p.RoomID, *p.TargetComputerID)
+				}
+			}
 		}
 		return map[string]any{"room_id": p.RoomID, "seq": r.store.DraftSeq(p.RoomID)}, "", nil
 
@@ -2037,6 +2142,15 @@ func (r *Runtime) dispatchAction(ctx context.Context, actionType string, payload
 		if data, code, handled, err := r.dispatchWorldRadioAction(ctx, actionType, payload); handled {
 			return data, code, err
 		}
+		if data, code, handled, err := r.dispatchPersonalPulseAction(ctx, actionType, payload); handled {
+			return data, code, err
+		}
+		if data, code, handled, err := r.dispatchVoiceVocabularyAction(ctx, actionType, payload); handled {
+			return data, code, err
+		}
+		if data, code, handled, err := r.dispatchEdgeStreamAction(ctx, actionType, payload); handled {
+			return data, code, err
+		}
 		return nil, "UNKNOWN_ACTION", fmt.Errorf("corebridge: unknown action %q", actionType)
 	}
 }
@@ -2270,19 +2384,23 @@ func (r *Runtime) buildRoomDetailScope(snap state.Snapshot, demo *demoState, roo
 		}
 	}
 	msgs, hasMore := r.store.RoomMessages(roomID)
+	draftMeta := r.store.GetDraftMeta(roomID)
 	var roomsForAvatars []api.RoomListItem
 	if roomCopy != nil {
 		roomsForAvatars = []api.RoomListItem{*roomCopy}
 	}
 	return RoomDetailScopeDTO{
-		RoomID:       roomID,
-		Room:         roomCopy,
-		Messages:     nonNilSlice(msgs),
-		HasMore:      hasMore,
-		Draft:        r.store.GetDraft(roomID),
-		RunStatuses:  r.store.RoomRunStatuses(roomID),
-		RunningTasks: r.store.RunningTasksForRoom(roomID),
-		ActorAvatars: BuildActorAvatarMap(snap.Agents, snap.Actors, roomsForAvatars, msgs),
+		RoomID:                roomID,
+		Room:                  roomCopy,
+		Messages:              nonNilSlice(msgs),
+		HasMore:               hasMore,
+		Draft:                 r.store.GetDraft(roomID),
+		DraftReplyToID:        draftMeta.ReplyToID,
+		DraftTargetComputerID: draftMeta.TargetComputerID,
+		RetractedMessageIDs:   r.store.RetractedMessageIDs(roomID),
+		RunStatuses:           r.store.RoomRunStatuses(roomID),
+		RunningTasks:          r.store.RunningTasksForRoom(roomID),
+		ActorAvatars:          BuildActorAvatarMap(snap.Agents, snap.Actors, roomsForAvatars, msgs),
 	}
 }
 
@@ -2346,11 +2464,31 @@ func (r *Runtime) demoRef() *demoState {
 	return d
 }
 
+// disableDemoIfActive atomically clears demo mode, bumps demoSessionGen, and
+// supersedes/purges any active demo edge stream under r.mu -> demoEdgeStreamMu
+// (leaf lock, never held across host callbacks).
 func (r *Runtime) disableDemoIfActive() {
 	r.mu.Lock()
 	r.demo = nil
+	r.demoSessionGen++
 	r.createAttempts, r.handoffAttempts = nil, nil
+	var cancelFn context.CancelFunc
+	r.demoEdgeStreamMu.Lock()
+	r.demoEdgeFenceGen.Add(1)
+	if handle := r.demoEdgeStream; handle != nil {
+		handle.superseded = true
+		cancelFn = handle.cancel
+		r.demoEdgeStream = nil
+	}
+	if r.demoEdgePump != nil {
+		r.demoEdgePump.queue = nil
+		r.demoEdgePump.cond.Broadcast()
+	}
+	r.demoEdgeStreamMu.Unlock()
 	r.mu.Unlock()
+	if cancelFn != nil {
+		cancelFn()
+	}
 }
 
 func (r *Runtime) demoSendMessage(roomID, text string) (api.Message, bool, error) {
@@ -2415,6 +2553,24 @@ func classifyErrorCode(err error) string {
 		return "NOT_FOUND"
 	default:
 		return "ACTION_FAILED"
+	}
+}
+
+func toRetractedMessageEventDTO(ev state.RetractedMessageEvent) RetractedMessageEventDTO {
+	return RetractedMessageEventDTO{
+		WorkspaceScope:       ev.WorkspaceScope,
+		WorkspaceGeneration:  ev.WorkspaceGeneration,
+		RoomID:               ev.RoomID,
+		MessageIDs:           nonNilSlice(ev.MessageIDs),
+		DraftCleared:         ev.DraftCleared,
+		DraftText:            ev.DraftText,
+		DraftReplyToID:       ev.DraftReplyToID,
+		DraftReplyCleared:    ev.DraftReplyCleared,
+		OutboxUpdatedCount:   ev.OutboxUpdatedCount,
+		OutboxDroppedCount:   ev.OutboxDroppedCount,
+		PinsRemovedCount:     ev.PinsRemovedCount,
+		TimelineRemovedCount: ev.TimelineRemovedCount,
+		CacheScrubError:      ev.CacheScrubError,
 	}
 }
 
@@ -2501,8 +2657,15 @@ func decodeBoundedBase64(encoded string, maxBytes int) ([]byte, string, error) {
 }
 
 func containsControlChar(s string) bool {
+	if !utf8.ValidString(s) {
+		return true
+	}
 	for _, r := range s {
-		if r < 0x20 || r == 0x7f {
+		if r < 0x20 || (r >= 0x7f && r <= 0x9f) || r == '\u2028' || r == '\u2029' || r == '\uFEFF' {
+			return true
+		}
+		if r == '\u200E' || r == '\u200F' || r == '\u061C' ||
+			(r >= '\u202A' && r <= '\u202E') || (r >= '\u2066' && r <= '\u2069') {
 			return true
 		}
 	}
@@ -2510,26 +2673,26 @@ func containsControlChar(s string) bool {
 }
 
 func classifyQRPayload(raw string) QRDecodeResultDTO {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return QRDecodeResultDTO{Found: false}
-	}
-	if len(trimmed) > maxQRDecodedTextBytes {
+	if len(raw) > maxQRDecodedTextBytes {
 		return QRDecodeResultDTO{
 			Found:        true,
 			IsPairingURI: false,
 			Error:        "QR payload exceeds maximum length",
 		}
 	}
-	if containsControlChar(trimmed) {
+	if containsControlChar(raw) {
 		return QRDecodeResultDTO{
 			Found:        true,
 			IsPairingURI: false,
 			Error:        "QR payload contains invalid control characters",
 		}
 	}
-	if discovery.IsRelayPairingURI(trimmed) {
-		rp, err := discovery.ParseRelayPairingURI(trimmed)
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return QRDecodeResultDTO{Found: false}
+	}
+	if discovery.IsRelayPairingURI(raw) {
+		rp, err := discovery.ParseRelayPairingURI(raw)
 		if err == nil {
 			return QRDecodeResultDTO{
 				Found:                 true,
@@ -2550,7 +2713,7 @@ func classifyQRPayload(raw string) QRDecodeResultDTO {
 			Error:        err.Error(),
 		}
 	}
-	if cp, err := discovery.ParsePairingURI(trimmed); err == nil {
+	if cp, err := discovery.ParsePairingURI(raw); err == nil {
 		return QRDecodeResultDTO{
 			Found:        true,
 			Text:         trimmed,
@@ -2560,10 +2723,10 @@ func classifyQRPayload(raw string) QRDecodeResultDTO {
 			HostName:     cp.Name,
 		}
 	} else {
-		if link, dErr := deeplink.Parse(trimmed); dErr == nil && link.Kind != deeplink.KindPair {
+		if link, dErr := deeplink.Parse(raw); dErr == nil && link.Kind != deeplink.KindPair {
 			return QRDecodeResultDTO{
 				Found:        true,
-				Text:         trimmed,
+				Text:         link.RawURI,
 				IsPairingURI: false,
 				Kind:         string(link.Kind),
 			}

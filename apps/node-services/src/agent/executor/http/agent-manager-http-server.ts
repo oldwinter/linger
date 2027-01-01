@@ -44,6 +44,7 @@ import {
   registerLocalComputerModelsKitRoutes,
   registerLocalComputerDownloadSourceRoutes,
   registerLocalComputerModelSourceRoutes,
+  registerLocalComputerPluginRoutes,
   registerLocalComputerPermissionRoutes,
   registerLocalComputerRuntimeSetupRoutes,
   registerLocalComputerSpeechRoutes,
@@ -88,13 +89,14 @@ import {
   registerVoiceLiveLlmRoute,
   VOICE_LIVE_LLM_STREAM_PATH,
 } from "./voice-live-llm-http.js";
+import type { HybridRouterBridgeProvider } from "../../../task-tier-routing.js";
 
 type ProactiveEventJudgeRequest =
   AgentManagementSchemas["schemas"]["ProactiveEventJudgeRequest"];
 
 export interface ProactiveEventJudgePort {
   judge(
-    request: ProactiveEventJudgeRequest,
+    request: ProactiveEventJudgeRequest & { summaryRunes: number },
   ): Promise<AgentManagementSchemas["schemas"]["ProactiveEventJudgement"]>;
 }
 
@@ -139,6 +141,8 @@ export interface AgentManagerHttpServerOptions<TRuntimeSettings> {
   modelCall?: ModelCall;
   /** Manually triggers Agent working-memory consolidation passes. */
   memoryTidy?: AgentMemoryTidyPort;
+  /** Live Hybrid Router bridge providing `<100ms` MemoryArbiter yield and task-tier policy state. */
+  hybridRouterBridge?: HybridRouterBridgeProvider;
   serviceToken: string;
   /**
    * The process listener shared with the other roles. Without it
@@ -250,6 +254,7 @@ export const createAgentManagerHttpServer = <TRuntimeSettings>(
     options.modelCall,
     options.runnerGateway,
     options.memoryTidy,
+    options.hybridRouterBridge,
   );
   const readiness = async (): Promise<RoleReadiness> => {
     if (draining) return { ready: false, reason: "draining" };
@@ -455,6 +460,7 @@ const createAgentManagerHttpApp = <TRuntimeSettings>(
     | "supportsModelInvoke"
   >,
   memoryTidy?: AgentMemoryTidyPort,
+  hybridRouterBridge?: HybridRouterBridgeProvider,
 ): Hono => {
   const app = new Hono();
   const admissionGuard = async (
@@ -782,7 +788,26 @@ const createAgentManagerHttpApp = <TRuntimeSettings>(
           "invalid_proactive_event",
           "rules, shadowRules, mandateRules and openItems are required",
         );
-      return writeJson(context, 200, await proactiveEvents.judge(body));
+      // Older TeamHub versions omit the header and can append a full summary.
+      const maxSummaryRunes = 12000;
+      const length = context.req.header("X-Linger-Event-Summary-Runes");
+      const summaryRunes =
+        length === undefined ? maxSummaryRunes : Number(length);
+      if (
+        !Number.isInteger(summaryRunes) ||
+        summaryRunes < 1 ||
+        summaryRunes > maxSummaryRunes
+      )
+        throw new RequestError(
+          400,
+          "invalid_proactive_event",
+          "Invalid event summary length",
+        );
+      return writeJson(
+        context,
+        200,
+        await proactiveEvents.judge({ ...body, summaryRunes }),
+      );
     },
     callModel: async (context: Context) => {
       if (!modelCall)
@@ -963,6 +988,7 @@ const createAgentManagerHttpApp = <TRuntimeSettings>(
     return handleActivityGroupSummary({
       modelCall,
       gateway: computerTools,
+      hybridRouterBridge,
       body: input,
       signal: context.req.raw.signal,
       fail: (status, code, message) =>
@@ -980,6 +1006,7 @@ const createAgentManagerHttpApp = <TRuntimeSettings>(
       context.req.raw.signal,
       (status, code) =>
         writeProtocolError(context, status, code, "Temporary chat unavailable"),
+      hybridRouterBridge,
     );
   });
   app.post(PROMPT_OPTIMIZE_PATH, async (context) => {
@@ -995,6 +1022,7 @@ const createAgentManagerHttpApp = <TRuntimeSettings>(
           code,
           "Prompt optimization unavailable",
         ),
+      hybridRouterBridge,
     );
   });
   app.all(PROMPT_OPTIMIZE_PATH, (context) => methodNotAllowed(context, "POST"));
@@ -1063,6 +1091,7 @@ const createAgentManagerHttpApp = <TRuntimeSettings>(
   registerLocalComputerLookAroundProbeRoutes(app, handlers);
   registerLocalComputerLookAroundRoutes(app, handlers);
   registerLocalComputerStaticMetricsRoutes(app, handlers);
+  registerLocalComputerPluginRoutes(app, handlers);
 
   app.notFound((context) =>
     writeProtocolError(context, 404, "not_found", "Not found"),
@@ -1390,9 +1419,15 @@ const isProactiveEventJudgeRequest = (
     openItems.every(
       (item) =>
         isRecord(item) &&
-        hasOnly(item, ["content", "dueAt"]) &&
+        hasOnly(item, ["content", "dueAt", "dueText", "sourceDate"]) &&
         isText(item.content, 200) &&
-        (item.dueAt === undefined || isTime(item.dueAt)),
+        (item.dueAt === undefined || isTime(item.dueAt)) &&
+        ((item.dueText === undefined && item.sourceDate === undefined) ||
+          (typeof item.dueText === "string" &&
+            item.dueText.length > 0 &&
+            [...item.dueText].length <= 500 &&
+            typeof item.sourceDate === "string" &&
+            /^\d{4}-\d{2}-\d{2}$/u.test(item.sourceDate))),
     )
   );
 };

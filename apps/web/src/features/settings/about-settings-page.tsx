@@ -10,7 +10,9 @@ import {
   RefreshIcon,
   Tick02Icon,
 } from "@hugeicons/core-free-icons";
+import { isRecord } from "@linger/service-kit";
 import { lazy, Suspense, useEffect, useId, useRef, useState } from "react";
+import { useParams } from "react-router";
 
 import { Button } from "@/components/ui/button";
 import { Field } from "@/components/ui/field";
@@ -27,10 +29,17 @@ import type {
   DesktopReleaseChannel,
   DesktopUpdateApi,
   DesktopUpdateCheckIntervalMinutes,
+  DesktopUpdateDiagnosticsSnapshot,
   DesktopUpdatePreferencesPatch,
   DesktopUpdateState,
 } from "@/features/auth/desktop-update";
-import { openDesktopUpdatePanel } from "@/features/desktop-update/desktop-update-panel-trigger";
+import {
+  beginDesktopUpdateDownloadCancel,
+  openDesktopUpdatePanel,
+  settleDesktopUpdateDownloadCancel,
+  subscribeDesktopUpdateDownloadCanceled,
+} from "@/features/desktop-update/desktop-update-panel-trigger";
+import { desktopUpdateMessages } from "@/features/desktop-update/desktop-update.messages";
 import { AboutEvolutionAtlasButton } from "@/features/evolution-atlas/about-evolution-atlas-button";
 import { useInterfaceMode } from "@/features/rooms/interface-mode/workspace-context";
 import { AboutWrappedButton } from "@/features/wrapped-lingerx/about-wrapped-button";
@@ -152,7 +161,384 @@ function localizeDiagnosticStatus(
   messages: Readonly<Record<string, Parameters<Translate>[0]>>,
   t: Translate,
 ): string {
+  if (typeof value !== "string") return "";
   return Object.hasOwn(messages, value) ? t(messages[value]!) : value;
+}
+
+function normalizeText(value: unknown): string {
+  return typeof value === "string" ? value.trim() : "";
+}
+
+function normalizeOptionalText(value: unknown): string | undefined {
+  const trimmed = normalizeText(value);
+  return trimmed || undefined;
+}
+
+function isActiveUpdateOperationState(
+  state: DesktopUpdateState | undefined,
+): boolean {
+  return (
+    state?.kind === "checking" ||
+    state?.kind === "downloading" ||
+    state?.kind === "waiting" ||
+    state?.kind === "installing"
+  );
+}
+
+const VALID_UPDATE_CHECK_INTERVALS = new Set<number>([60, 360, 720, 1440]);
+
+function normalizeReleaseChannel(
+  channel: string,
+): DesktopReleaseChannel | null {
+  if (channel === "stable" || channel === "daily" || channel === "latest") {
+    return channel;
+  }
+  if (channel === "beta") return "daily";
+  if (channel === "canary") return "latest";
+  return null;
+}
+
+function parseHttpUrl(raw: string): URL | null {
+  try {
+    const parsed = new URL(raw.trim());
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function canonicalizeHttpUrlForComparison(raw: string): string | null {
+  const trimmed = raw.trim();
+  const parsed = parseHttpUrl(trimmed);
+  if (!parsed) return null;
+  // Preserve exact pathname (including trailing slash), search query (including
+  // a bare `?`), and hash (including a bare `#`); only normalize scheme + host
+  // case via URL.origin while keeping explicit root trailing-slash differences
+  // distinct.
+  const withoutOrigin = trimmed.replace(/^[a-z]+:\/\/[^/?#]+/i, "");
+  const pathPart =
+    parsed.pathname === "/" && !withoutOrigin.startsWith("/")
+      ? ""
+      : parsed.pathname;
+  const hashIndex = withoutOrigin.indexOf("#");
+  const hasHash = hashIndex >= 0;
+  const beforeHash = hasHash
+    ? withoutOrigin.slice(0, hashIndex)
+    : withoutOrigin;
+  const hasQuery = beforeHash.includes("?");
+  const searchPart = parsed.search || (hasQuery ? "?" : "");
+  const hashPart = parsed.hash || (hasHash ? "#" : "");
+  const authPrefix =
+    parsed.username || parsed.password
+      ? `${parsed.username}:${parsed.password}@`
+      : "";
+  return `${authPrefix}${parsed.origin}${pathPart}${searchPart}${hashPart}`;
+}
+
+function httpUrlsMatch(actual: string, expected: string): boolean {
+  const actualCanonical = canonicalizeHttpUrlForComparison(actual);
+  const expectedCanonical = canonicalizeHttpUrlForComparison(expected);
+  return actualCanonical !== null && actualCanonical === expectedCanonical;
+}
+
+function isValidPreferencesResponse(
+  value: unknown,
+  patch: DesktopUpdatePreferencesPatch,
+): value is DesktopAboutInfo {
+  if (!isRecord(value)) return false;
+  const validChannel =
+    value.channel === "stable" ||
+    value.channel === "daily" ||
+    value.channel === "latest";
+  const validVersion =
+    typeof value.appVersion === "string" && value.appVersion.trim().length > 0;
+  if (!validChannel || !validVersion) return false;
+  if (
+    value.updateFeedFromEnv !== undefined &&
+    typeof value.updateFeedFromEnv !== "boolean"
+  ) {
+    return false;
+  }
+  const envFeedOverride = value.updateFeedFromEnv === true;
+  if (patch.channel !== undefined) {
+    const expectedChannel = normalizeReleaseChannel(patch.channel);
+    if (!expectedChannel || value.channel !== expectedChannel) {
+      return false;
+    }
+  }
+  if (
+    patch.autoCheckUpdates !== undefined &&
+    value.autoCheckUpdates !== patch.autoCheckUpdates
+  ) {
+    return false;
+  }
+  if (
+    patch.autoDownloadUpdates !== undefined &&
+    value.autoDownloadUpdates !== patch.autoDownloadUpdates
+  ) {
+    return false;
+  }
+  if (
+    patch.autoInstallUpdatesWhenIdle !== undefined &&
+    value.autoInstallUpdatesWhenIdle !== patch.autoInstallUpdatesWhenIdle
+  ) {
+    return false;
+  }
+  if (
+    patch.updateCheckIntervalMinutes !== undefined &&
+    (typeof value.updateCheckIntervalMinutes !== "number" ||
+      !VALID_UPDATE_CHECK_INTERVALS.has(value.updateCheckIntervalMinutes) ||
+      value.updateCheckIntervalMinutes !== patch.updateCheckIntervalMinutes)
+  ) {
+    return false;
+  }
+  const isSourcePatch =
+    patch.channel !== undefined ||
+    patch.updateFeedUrl !== undefined ||
+    patch.updateMirrorUrl !== undefined;
+  if (isSourcePatch) {
+    if (
+      typeof value.updateFeedUrl !== "string" ||
+      parseHttpUrl(value.updateFeedUrl) === null
+    ) {
+      return false;
+    }
+    if (
+      value.customUpdateFeedUrl !== undefined &&
+      value.customUpdateFeedUrl !== null &&
+      (typeof value.customUpdateFeedUrl !== "string" ||
+        (value.customUpdateFeedUrl.trim().length > 0 &&
+          parseHttpUrl(value.customUpdateFeedUrl) === null))
+    ) {
+      return false;
+    }
+    if (
+      value.updateMirrorUrl !== undefined &&
+      value.updateMirrorUrl !== null &&
+      (typeof value.updateMirrorUrl !== "string" ||
+        (value.updateMirrorUrl.trim().length > 0 &&
+          parseHttpUrl(value.updateMirrorUrl) === null))
+    ) {
+      return false;
+    }
+  }
+  if (patch.updateMirrorUrl !== undefined) {
+    if (
+      patch.updateMirrorUrl === null ||
+      patch.updateMirrorUrl.trim().length === 0
+    ) {
+      if (
+        value.updateMirrorUrl !== undefined &&
+        value.updateMirrorUrl !== null &&
+        (typeof value.updateMirrorUrl !== "string" ||
+          value.updateMirrorUrl.trim().length > 0)
+      ) {
+        return false;
+      }
+    } else if (
+      typeof value.updateMirrorUrl !== "string" ||
+      !httpUrlsMatch(value.updateMirrorUrl, patch.updateMirrorUrl)
+    ) {
+      return false;
+    }
+  }
+  if (patch.updateFeedUrl !== undefined) {
+    if (
+      patch.updateFeedUrl === null ||
+      patch.updateFeedUrl.trim().length === 0
+    ) {
+      if (
+        value.customUpdateFeedUrl !== undefined &&
+        value.customUpdateFeedUrl !== null &&
+        (typeof value.customUpdateFeedUrl !== "string" ||
+          value.customUpdateFeedUrl.trim().length > 0)
+      ) {
+        return false;
+      }
+      if (!envFeedOverride) {
+        if (
+          typeof value.defaultUpdateFeedUrl !== "string" ||
+          !httpUrlsMatch(
+            value.updateFeedUrl as string,
+            value.defaultUpdateFeedUrl,
+          )
+        ) {
+          return false;
+        }
+      }
+    } else {
+      if (
+        typeof value.customUpdateFeedUrl !== "string" ||
+        !httpUrlsMatch(value.customUpdateFeedUrl, patch.updateFeedUrl)
+      ) {
+        return false;
+      }
+      if (
+        !envFeedOverride &&
+        !httpUrlsMatch(value.updateFeedUrl as string, patch.updateFeedUrl)
+      ) {
+        return false;
+      }
+    }
+  } else if (isSourcePatch && !envFeedOverride) {
+    const expectedEffectiveFeed =
+      typeof value.customUpdateFeedUrl === "string" &&
+      value.customUpdateFeedUrl.trim().length > 0
+        ? value.customUpdateFeedUrl
+        : typeof value.defaultUpdateFeedUrl === "string"
+          ? value.defaultUpdateFeedUrl
+          : null;
+    if (
+      expectedEffectiveFeed === null ||
+      !httpUrlsMatch(value.updateFeedUrl as string, expectedEffectiveFeed)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function failureStateSignature(state: DesktopUpdateState | undefined): string {
+  if (!state || state.kind !== "failed") return "";
+  return [
+    state.phase ?? "",
+    state.errorCode ?? "",
+    state.errorKind ?? "",
+    state.version ?? "",
+    state.error ?? "",
+    state.attempts ?? "",
+    state.resumedBytes ?? "",
+  ].join("|");
+}
+
+function normalizeAboutInfo(raw: DesktopAboutInfo): DesktopAboutInfo {
+  const rawDiag = isRecord(raw.updateDiagnostics)
+    ? raw.updateDiagnostics
+    : undefined;
+  const rawLastInstall =
+    rawDiag && isRecord(rawDiag.lastUpdateInstall)
+      ? rawDiag.lastUpdateInstall
+      : undefined;
+  const rawRollback = isRecord(raw.rollbackNotice)
+    ? raw.rollbackNotice
+    : undefined;
+  const rawPaths = isRecord(raw.paths) ? raw.paths : undefined;
+  const appVersion = normalizeText(raw.appVersion);
+  const shellVersion = normalizeText(raw.shellVersion);
+  const normalizedChannel: DesktopReleaseChannel =
+    raw.channel === "stable" ||
+    raw.channel === "daily" ||
+    raw.channel === "latest"
+      ? raw.channel
+      : "stable";
+  const normalizedPlatform: DesktopAboutInfo["platform"] =
+    raw.platform === "darwin" ||
+    raw.platform === "win32" ||
+    raw.platform === "linux"
+      ? raw.platform
+      : "darwin";
+
+  return {
+    ...raw,
+    shellVersion,
+    appVersion,
+    electronVersion: normalizeText(raw.electronVersion),
+    nodeVersion: normalizeText(raw.nodeVersion),
+    chromeVersion: normalizeText(raw.chromeVersion),
+    platform: normalizedPlatform,
+    arch: normalizeText(raw.arch),
+    osRelease: normalizeText(raw.osRelease),
+    channel: normalizedChannel,
+    updateFeedUrl: normalizeText(raw.updateFeedUrl),
+    defaultUpdateFeedUrl: normalizeText(raw.defaultUpdateFeedUrl),
+    customUpdateFeedUrl: normalizeOptionalText(raw.customUpdateFeedUrl),
+    updateMirrorUrl: normalizeOptionalText(raw.updateMirrorUrl),
+    serverUrl: normalizeOptionalText(raw.serverUrl),
+    computerId: normalizeOptionalText(raw.computerId),
+    installId: normalizeOptionalText(raw.installId),
+    daemonRuntime: normalizeText(raw.daemonRuntime),
+    daemonBridge: normalizeText(raw.daemonBridge),
+    paths: rawPaths
+      ? {
+          userData: normalizeText(rawPaths.userData),
+          configFile: normalizeText(rawPaths.configFile),
+          logsDir: normalizeText(rawPaths.logsDir),
+          updatesDir: normalizeText(rawPaths.updatesDir),
+          localHome: normalizeOptionalText(rawPaths.localHome),
+        }
+      : (undefined as unknown as DesktopAboutInfo["paths"]),
+    updateDiagnostics: rawDiag
+      ? {
+          lastCheckedAt: normalizeOptionalText(rawDiag.lastCheckedAt),
+          lastSucceededAt: normalizeOptionalText(rawDiag.lastSucceededAt),
+          lastChannel:
+            rawDiag.lastChannel === "stable" ||
+            rawDiag.lastChannel === "daily" ||
+            rawDiag.lastChannel === "latest"
+              ? rawDiag.lastChannel
+              : undefined,
+          lastManifestUrl: normalizeOptionalText(rawDiag.lastManifestUrl),
+          consecutiveFailures:
+            typeof rawDiag.consecutiveFailures === "number" &&
+            Number.isFinite(rawDiag.consecutiveFailures)
+              ? rawDiag.consecutiveFailures
+              : 0,
+          suppressedFailures:
+            typeof rawDiag.suppressedFailures === "number" &&
+            Number.isFinite(rawDiag.suppressedFailures)
+              ? rawDiag.suppressedFailures
+              : 0,
+          escalated: rawDiag.escalated === true,
+          lastError: normalizeOptionalText(rawDiag.lastError),
+          lastErrorCategory: normalizeOptionalText(rawDiag.lastErrorCategory),
+          lastErrorHost: normalizeOptionalText(rawDiag.lastErrorHost),
+          lastHttpStatus:
+            typeof rawDiag.lastHttpStatus === "number" &&
+            Number.isFinite(rawDiag.lastHttpStatus)
+              ? rawDiag.lastHttpStatus
+              : undefined,
+          lastUpdateInstall: rawLastInstall
+            ? {
+                version: normalizeText(rawLastInstall.version),
+                installedAt: normalizeText(rawLastInstall.installedAt),
+                forced:
+                  typeof rawLastInstall.forced === "boolean"
+                    ? rawLastInstall.forced
+                    : undefined,
+                recoveredAt: normalizeOptionalText(rawLastInstall.recoveredAt),
+              }
+            : undefined,
+        }
+      : (undefined as unknown as DesktopUpdateDiagnosticsSnapshot),
+    rollbackNotice: rawRollback
+      ? {
+          fromVersion: normalizeText(rawRollback.fromVersion),
+          toVersion: normalizeText(rawRollback.toVersion) || appVersion,
+          reason: normalizeText(rawRollback.reason),
+        }
+      : undefined,
+  };
+}
+
+function readUpdateDiagnostics(
+  aboutInfo: DesktopAboutInfo | undefined,
+): DesktopUpdateDiagnosticsSnapshot | undefined {
+  if (!aboutInfo || !isRecord(aboutInfo.updateDiagnostics)) {
+    return undefined;
+  }
+  return aboutInfo.updateDiagnostics;
+}
+
+function readAboutPaths(
+  aboutInfo: DesktopAboutInfo | undefined,
+): DesktopAboutInfo["paths"] | undefined {
+  if (!aboutInfo || !isRecord(aboutInfo.paths)) {
+    return undefined;
+  }
+  return aboutInfo.paths;
 }
 
 export function formatDaemonStatus(
@@ -245,7 +631,7 @@ function formatTimestamp(
   iso: string | undefined,
   locale: string,
 ): string | undefined {
-  if (!iso) return undefined;
+  if (typeof iso !== "string" || !iso) return undefined;
   const parsed = Date.parse(iso);
   if (!Number.isFinite(parsed)) return iso;
   try {
@@ -259,7 +645,7 @@ function formatTimeOnly(
   iso: string | undefined,
   locale: string,
 ): string | undefined {
-  if (!iso) return undefined;
+  if (typeof iso !== "string" || !iso) return undefined;
   const parsed = Date.parse(iso);
   if (!Number.isFinite(parsed)) return undefined;
   try {
@@ -337,26 +723,30 @@ export function buildTroubleshootingSummary(params: {
             : updateState.kind;
       lines.push(`Update state: ${stateDetail}`);
     }
-    const diag = aboutInfo.updateDiagnostics;
-    if (diag.lastCheckedAt) {
+    const diag = readUpdateDiagnostics(aboutInfo);
+    if (diag?.lastCheckedAt) {
       lines.push(`Last update check: ${diag.lastCheckedAt}`);
     }
-    if (diag.consecutiveFailures > 0 || diag.lastError) {
+    const consecutiveFailures =
+      typeof diag?.consecutiveFailures === "number"
+        ? diag.consecutiveFailures
+        : 0;
+    if (consecutiveFailures > 0 || diag?.lastError) {
       const parts = [
-        `failures=${diag.consecutiveFailures}`,
-        diag.lastErrorCategory ? `category=${diag.lastErrorCategory}` : "",
-        diag.lastHttpStatus !== undefined
+        `failures=${consecutiveFailures}`,
+        diag?.lastErrorCategory ? `category=${diag.lastErrorCategory}` : "",
+        diag?.lastHttpStatus !== undefined
           ? `status=${diag.lastHttpStatus}`
           : "",
-        diag.lastErrorHost ? `host=${diag.lastErrorHost}` : "",
+        diag?.lastErrorHost ? `host=${diag.lastErrorHost}` : "",
       ].filter(Boolean);
       lines.push(
-        `Update diagnostics: ${parts.join(", ")}${diag.lastError ? ` — ${diag.lastError}` : ""}`,
+        `Update diagnostics: ${parts.join(", ")}${diag?.lastError ? ` — ${diag.lastError}` : ""}`,
       );
     }
-    if (aboutInfo.rollbackNotice) {
+    if (isRecord(aboutInfo.rollbackNotice)) {
       lines.push(
-        `Rollback notice: ${aboutInfo.rollbackNotice.fromVersion} -> ${aboutInfo.rollbackNotice.toVersion} (${aboutInfo.rollbackNotice.reason})`,
+        `Rollback notice: ${aboutInfo.rollbackNotice.fromVersion ?? ""} -> ${aboutInfo.rollbackNotice.toVersion ?? ""} (${aboutInfo.rollbackNotice.reason ?? ""})`,
       );
     }
   } else {
@@ -383,6 +773,7 @@ export function buildTroubleshootingSummary(params: {
  */
 export function AboutSettingsPage() {
   const { language, t } = useTranslation();
+  const { tenantId } = useParams();
   const interfaceMode = useInterfaceMode();
   const isEveryday = Boolean(interfaceMode?.simple);
   const locale = formatLocale(language);
@@ -397,12 +788,36 @@ export function AboutSettingsPage() {
     readonly text: string;
   } | null>(null);
   const [actionBusy, setActionBusy] = useState(false);
+  const [cancelDownloadBusy, setCancelDownloadBusy] = useState(false);
+  const [cancelDownloadRequested, setCancelDownloadRequested] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
   const [manualChecking, setManualChecking] = useState(false);
   const [manualCheckResult, setManualCheckResult] = useState<{
     readonly kind: "up-to-date" | "failed" | "found";
     readonly checkedAt: string;
   } | null>(null);
-  const manualCheckInFlightRef = useRef(false);
+  const checkIpcInFlightRef = useRef(false);
+  const checkLockSeqRef = useRef(0);
+  const manualCheckPendingResultRef = useRef(false);
+  const mountedRef = useRef(true);
+  const prefsRequestSeqRef = useRef(0);
+  const prefsInFlightPatchRef = useRef<string | null>(null);
+  const prefEpochRef = useRef(0);
+  const aboutInfoSeqRef = useRef(0);
+  const actionInFlightRef = useRef(false);
+  const cancelDownloadInFlightRef = useRef(false);
+  const cancelDownloadSeqRef = useRef(0);
+  const downloadCanceledDuringActionRef = useRef(false);
+  const downloadCanceledDuringCheckRef = useRef(false);
+  const canceledActionSeqRef = useRef<number | null>(null);
+  const canceledActionGenRef = useRef<number | null>(null);
+  const canceledCheckSeqRef = useRef<number | null>(null);
+  const canceledCheckGenRef = useRef<number | null>(null);
+  const downloadEpochRef = useRef(0);
+  const canceledDownloadEpochRef = useRef<number | null>(null);
+  const actionSeqRef = useRef(0);
+  const failureReportSeqRef = useRef(0);
+  const restartingRef = useRef(false);
   const latestUpdateStateRef = useRef<DesktopUpdateState | undefined>(
     undefined,
   );
@@ -423,22 +838,39 @@ export function AboutSettingsPage() {
   const linksHeadingId = useId();
 
   useEffect(() => {
+    mountedRef.current = true;
     const aboutApi = host.about;
     const updateApi = host.update;
     let active = true;
     let draftsSeeded = false;
 
     const refreshAbout = () => {
-      if (typeof aboutApi?.getInfo !== "function") return;
+      if (
+        typeof aboutApi?.getInfo !== "function" ||
+        prefsInFlightPatchRef.current !== null
+      ) {
+        return;
+      }
+      const seq = ++aboutInfoSeqRef.current;
+      const prefEpoch = prefEpochRef.current;
       void aboutApi
         .getInfo()
         .then((next) => {
-          if (!active || !next) return;
-          setAboutInfo(next);
+          if (
+            !active ||
+            seq !== aboutInfoSeqRef.current ||
+            prefEpoch !== prefEpochRef.current ||
+            prefsInFlightPatchRef.current !== null ||
+            !isRecord(next)
+          ) {
+            return;
+          }
+          const normalized = normalizeAboutInfo(next);
+          setAboutInfo(normalized);
           if (!draftsSeeded) {
             draftsSeeded = true;
-            setMirrorDraft(next.updateMirrorUrl ?? "");
-            setFeedDraft(next.customUpdateFeedUrl ?? "");
+            setMirrorDraft(normalized.updateMirrorUrl ?? "");
+            setFeedDraft(normalized.customUpdateFeedUrl ?? "");
           }
         })
         .catch(() => undefined);
@@ -446,14 +878,23 @@ export function AboutSettingsPage() {
 
     refreshAbout();
 
+    let receivedLiveState = false;
     if (typeof updateApi?.getState === "function") {
       void updateApi
         .getState()
         .then((next) => {
-          if (active && next) {
-            latestUpdateStateRef.current = next;
-            setUpdateState(next);
+          if (!active || receivedLiveState || !next) return;
+          const previousKind = latestUpdateStateRef.current?.kind;
+          if (next.kind === "downloading" && previousKind !== "downloading") {
+            downloadEpochRef.current += 1;
+            canceledDownloadEpochRef.current = null;
+            setCancelDownloadRequested(false);
+          } else if (next.kind !== "downloading") {
+            canceledDownloadEpochRef.current = null;
+            setCancelDownloadRequested(false);
           }
+          latestUpdateStateRef.current = next;
+          setUpdateState(next);
         })
         .catch(() => undefined);
     }
@@ -462,25 +903,109 @@ export function AboutSettingsPage() {
       typeof updateApi?.onState === "function"
         ? updateApi.onState((next) => {
             if (!active || !next) return;
+            receivedLiveState = true;
+            const previousState = latestUpdateStateRef.current;
+            const previousKind = previousState?.kind;
+            const isNewFailureReport =
+              next.kind === "failed" &&
+              (previousKind !== "failed" ||
+                failureStateSignature(next) !==
+                  failureStateSignature(previousState));
+            if (isNewFailureReport) {
+              failureReportSeqRef.current += 1;
+            }
+            if (next.kind === "downloading" && previousKind !== "downloading") {
+              downloadEpochRef.current += 1;
+              canceledDownloadEpochRef.current = null;
+              setCancelDownloadRequested(false);
+              if (cancelDownloadInFlightRef.current) {
+                cancelDownloadSeqRef.current += 1;
+                cancelDownloadInFlightRef.current = false;
+                setCancelDownloadBusy(false);
+              }
+            } else if (next.kind !== "downloading") {
+              canceledDownloadEpochRef.current = null;
+              setCancelDownloadRequested(false);
+              if (cancelDownloadInFlightRef.current) {
+                cancelDownloadSeqRef.current += 1;
+                cancelDownloadInFlightRef.current = false;
+                setCancelDownloadBusy(false);
+              }
+            }
+            if (next.kind === "idle" || next.kind === "failed") {
+              const downloadCanceledToIdle =
+                previousKind === "downloading" && next.kind === "idle";
+              let releasedAny = false;
+              if (
+                actionInFlightRef.current &&
+                (downloadCanceledToIdle ||
+                  downloadCanceledDuringActionRef.current ||
+                  canceledActionSeqRef.current === actionSeqRef.current)
+              ) {
+                actionSeqRef.current += 1;
+                actionInFlightRef.current = false;
+                downloadCanceledDuringActionRef.current = false;
+                canceledActionSeqRef.current = null;
+                canceledActionGenRef.current = null;
+                releasedAny = true;
+              }
+              if (
+                checkIpcInFlightRef.current &&
+                (downloadCanceledToIdle ||
+                  downloadCanceledDuringCheckRef.current ||
+                  canceledCheckSeqRef.current === checkLockSeqRef.current)
+              ) {
+                checkLockSeqRef.current += 1;
+                checkIpcInFlightRef.current = false;
+                downloadCanceledDuringCheckRef.current = false;
+                canceledCheckSeqRef.current = null;
+                canceledCheckGenRef.current = null;
+                manualCheckPendingResultRef.current = false;
+                setManualChecking(false);
+                releasedAny = true;
+              }
+              if (
+                releasedAny &&
+                !actionInFlightRef.current &&
+                !checkIpcInFlightRef.current
+              ) {
+                setActionBusy(false);
+              }
+            }
             latestUpdateStateRef.current = next;
             setUpdateState(next);
-            if (manualCheckInFlightRef.current) {
+            if (next.kind !== "failed" || isNewFailureReport) {
+              setActionError(null);
+            }
+            if (manualCheckPendingResultRef.current) {
               if (
                 next.kind === "available" ||
                 next.kind === "downloading" ||
                 next.kind === "ready" ||
                 next.kind === "waiting"
               ) {
-                manualCheckInFlightRef.current = false;
+                manualCheckPendingResultRef.current = false;
+                setManualChecking(false);
                 setManualCheckResult({
                   kind: "found",
                   checkedAt: new Date().toISOString(),
                 });
                 openDesktopUpdatePanel({ mode: "sheet" });
               } else if (next.kind === "failed") {
-                manualCheckInFlightRef.current = false;
+                manualCheckPendingResultRef.current = false;
+                setManualChecking(false);
                 setManualCheckResult({
                   kind: "failed",
+                  checkedAt: new Date().toISOString(),
+                });
+              } else if (
+                next.kind === "idle" &&
+                (!checkIpcInFlightRef.current || previousKind === "checking")
+              ) {
+                manualCheckPendingResultRef.current = false;
+                setManualChecking(false);
+                setManualCheckResult({
+                  kind: "up-to-date",
                   checkedAt: new Date().toISOString(),
                 });
               }
@@ -496,9 +1021,90 @@ export function AboutSettingsPage() {
           })
         : undefined;
 
+    const offExternalCancel = subscribeDesktopUpdateDownloadCanceled(
+      (event) => {
+        if (!active || event.source === "about") return;
+        if (event.phase === "started") {
+          if (actionInFlightRef.current) {
+            canceledActionSeqRef.current = actionSeqRef.current;
+            canceledActionGenRef.current = event.gen;
+          }
+          if (checkIpcInFlightRef.current) {
+            canceledCheckSeqRef.current = checkLockSeqRef.current;
+            canceledCheckGenRef.current = event.gen;
+          }
+          return;
+        }
+        if (event.phase === "failed") {
+          if (
+            canceledActionGenRef.current === event.gen &&
+            !downloadCanceledDuringActionRef.current
+          ) {
+            canceledActionSeqRef.current = null;
+            canceledActionGenRef.current = null;
+          }
+          if (
+            canceledCheckGenRef.current === event.gen &&
+            !downloadCanceledDuringCheckRef.current
+          ) {
+            canceledCheckSeqRef.current = null;
+            canceledCheckGenRef.current = null;
+          }
+          return;
+        }
+        const settledAfterCancel =
+          latestUpdateStateRef.current?.kind === "idle" ||
+          latestUpdateStateRef.current?.kind === "failed";
+        if (
+          actionInFlightRef.current &&
+          canceledActionGenRef.current === event.gen &&
+          canceledActionSeqRef.current === actionSeqRef.current
+        ) {
+          if (settledAfterCancel) {
+            actionSeqRef.current += 1;
+            actionInFlightRef.current = false;
+            downloadCanceledDuringActionRef.current = false;
+            canceledActionSeqRef.current = null;
+            canceledActionGenRef.current = null;
+          } else {
+            downloadCanceledDuringActionRef.current = true;
+          }
+        }
+        if (
+          checkIpcInFlightRef.current &&
+          canceledCheckGenRef.current === event.gen &&
+          canceledCheckSeqRef.current === checkLockSeqRef.current
+        ) {
+          if (settledAfterCancel) {
+            checkLockSeqRef.current += 1;
+            checkIpcInFlightRef.current = false;
+            downloadCanceledDuringCheckRef.current = false;
+            canceledCheckSeqRef.current = null;
+            canceledCheckGenRef.current = null;
+            manualCheckPendingResultRef.current = false;
+            if (mountedRef.current) {
+              setManualChecking(false);
+            }
+          } else {
+            downloadCanceledDuringCheckRef.current = true;
+          }
+        }
+        if (
+          settledAfterCancel &&
+          mountedRef.current &&
+          !actionInFlightRef.current &&
+          !checkIpcInFlightRef.current
+        ) {
+          setActionBusy(false);
+        }
+      },
+    );
+
     return () => {
       active = false;
+      mountedRef.current = false;
       offState?.();
+      offExternalCancel();
     };
   }, [host]);
 
@@ -513,59 +1119,326 @@ export function AboutSettingsPage() {
     patch: DesktopUpdatePreferencesPatch,
   ) => {
     if (typeof host.update?.setPreferences !== "function") return;
+    const isSourceChange =
+      patch.channel !== undefined ||
+      patch.updateFeedUrl !== undefined ||
+      patch.updateMirrorUrl !== undefined;
+    if (
+      isSourceChange &&
+      (checkIpcInFlightRef.current ||
+        actionInFlightRef.current ||
+        cancelDownloadInFlightRef.current ||
+        isActiveUpdateOperationState(latestUpdateStateRef.current))
+    ) {
+      return;
+    }
+    const patchKey = JSON.stringify(patch);
+    if (prefsInFlightPatchRef.current === patchKey) return;
+    const seq = ++prefsRequestSeqRef.current;
+    prefEpochRef.current += 1;
+    aboutInfoSeqRef.current += 1;
+    prefsInFlightPatchRef.current = patchKey;
     setSavingPrefs(true);
     setPrefMessage(null);
     try {
       const updated = await host.update.setPreferences(patch);
-      setAboutInfo(updated);
+      if (!mountedRef.current || seq !== prefsRequestSeqRef.current) return;
+      if (!isValidPreferencesResponse(updated, patch)) {
+        setPrefMessage({ tone: "error", text: t(m.savePreferencesFailed) });
+        return;
+      }
+      const normalized = normalizeAboutInfo(updated);
+      prefEpochRef.current += 1;
+      aboutInfoSeqRef.current += 1;
+      setAboutInfo(normalized);
       if (patch.updateMirrorUrl !== undefined) {
-        setMirrorDraft(updated.updateMirrorUrl ?? "");
+        setMirrorDraft(normalized.updateMirrorUrl ?? "");
       }
       if (patch.updateFeedUrl !== undefined) {
-        setFeedDraft(updated.customUpdateFeedUrl ?? "");
+        setFeedDraft(normalized.customUpdateFeedUrl ?? "");
       }
       setPrefMessage({ tone: "ok", text: t(m.savedFeedback) });
+      if (isSourceChange) {
+        setManualCheckResult(null);
+        setActionError(null);
+      }
     } catch {
+      if (!mountedRef.current || seq !== prefsRequestSeqRef.current) return;
       setPrefMessage({ tone: "error", text: t(m.savePreferencesFailed) });
     } finally {
-      setSavingPrefs(false);
+      if (seq === prefsRequestSeqRef.current) {
+        prefsInFlightPatchRef.current = null;
+        if (mountedRef.current) {
+          setSavingPrefs(false);
+        }
+      }
     }
   };
 
   const runUpdateAction = async (fn: (() => Promise<void>) | undefined) => {
-    if (!fn) return;
+    if (
+      !fn ||
+      actionInFlightRef.current ||
+      checkIpcInFlightRef.current ||
+      prefsInFlightPatchRef.current !== null
+    ) {
+      return;
+    }
+    const failureSeqBefore = failureReportSeqRef.current;
+    const actionSeq = ++actionSeqRef.current;
+    downloadCanceledDuringActionRef.current = false;
+    canceledActionSeqRef.current = null;
+    canceledActionGenRef.current = null;
+    actionInFlightRef.current = true;
+    setActionError(null);
     setActionBusy(true);
     try {
       await fn();
-      if (typeof host.about?.getInfo === "function") {
+      if (actionSeqRef.current !== actionSeq) return;
+      if (
+        typeof host.about?.getInfo === "function" &&
+        prefsInFlightPatchRef.current === null
+      ) {
+        const seq = ++aboutInfoSeqRef.current;
+        const prefEpoch = prefEpochRef.current;
         const refreshed = await host.about.getInfo().catch(() => undefined);
-        if (refreshed) setAboutInfo(refreshed);
+        if (
+          mountedRef.current &&
+          actionSeqRef.current === actionSeq &&
+          seq === aboutInfoSeqRef.current &&
+          prefEpoch === prefEpochRef.current &&
+          prefsInFlightPatchRef.current === null &&
+          isRecord(refreshed)
+        ) {
+          setAboutInfo(normalizeAboutInfo(refreshed));
+        }
       }
     } catch {
-      // Updater emits structured failed state via onState.
+      if (actionSeqRef.current !== actionSeq) return;
+      const reportedViaState =
+        failureReportSeqRef.current > failureSeqBefore &&
+        latestUpdateStateRef.current?.kind === "failed";
+      if (
+        mountedRef.current &&
+        !reportedViaState &&
+        !downloadCanceledDuringActionRef.current
+      ) {
+        setActionError(t(desktopUpdateMessages.actionFailed));
+      }
     } finally {
-      setActionBusy(false);
+      if (actionSeqRef.current === actionSeq) {
+        actionInFlightRef.current = false;
+        downloadCanceledDuringActionRef.current = false;
+        if (canceledActionSeqRef.current === actionSeq) {
+          canceledActionSeqRef.current = null;
+          canceledActionGenRef.current = null;
+        }
+        if (
+          mountedRef.current &&
+          !actionInFlightRef.current &&
+          !checkIpcInFlightRef.current
+        ) {
+          setActionBusy(false);
+        }
+      }
+    }
+  };
+
+  const handleCancelDownload = async () => {
+    const cancelFn = host.update?.cancelDownload;
+    const activeState = latestUpdateStateRef.current;
+    const isNonCancellableScope =
+      activeState?.kind === "downloading" &&
+      (activeState.scope === "web" || activeState.scope === "backend");
+    const currentDownloadEpoch = downloadEpochRef.current;
+    if (
+      !cancelFn ||
+      isNonCancellableScope ||
+      cancelDownloadInFlightRef.current ||
+      canceledDownloadEpochRef.current === currentDownloadEpoch
+    ) {
+      return;
+    }
+    const failureSeqBefore = failureReportSeqRef.current;
+    const cancelSeq = ++cancelDownloadSeqRef.current;
+    const activeActionSeq = actionInFlightRef.current
+      ? actionSeqRef.current
+      : null;
+    const activeCheckSeq = checkIpcInFlightRef.current
+      ? checkLockSeqRef.current
+      : null;
+    const cancelGen = beginDesktopUpdateDownloadCancel("about");
+    canceledActionSeqRef.current = activeActionSeq;
+    canceledActionGenRef.current = activeActionSeq !== null ? cancelGen : null;
+    canceledCheckSeqRef.current = activeCheckSeq;
+    canceledCheckGenRef.current = activeCheckSeq !== null ? cancelGen : null;
+    cancelDownloadInFlightRef.current = true;
+    setCancelDownloadBusy(true);
+    setActionError(null);
+    try {
+      await cancelFn();
+      if (cancelDownloadSeqRef.current !== cancelSeq) return;
+      settleDesktopUpdateDownloadCancel(cancelGen, "succeeded", "about");
+      if (
+        downloadEpochRef.current === currentDownloadEpoch &&
+        latestUpdateStateRef.current?.kind === "downloading"
+      ) {
+        canceledDownloadEpochRef.current = currentDownloadEpoch;
+        if (mountedRef.current) {
+          setCancelDownloadRequested(true);
+        }
+      }
+      const settledAfterCancel =
+        latestUpdateStateRef.current?.kind === "idle" ||
+        latestUpdateStateRef.current?.kind === "failed";
+      if (
+        activeActionSeq !== null &&
+        actionInFlightRef.current &&
+        actionSeqRef.current === activeActionSeq
+      ) {
+        if (settledAfterCancel) {
+          actionSeqRef.current += 1;
+          actionInFlightRef.current = false;
+          downloadCanceledDuringActionRef.current = false;
+          canceledActionSeqRef.current = null;
+          canceledActionGenRef.current = null;
+        } else {
+          downloadCanceledDuringActionRef.current = true;
+        }
+      }
+      if (
+        activeCheckSeq !== null &&
+        checkIpcInFlightRef.current &&
+        checkLockSeqRef.current === activeCheckSeq
+      ) {
+        if (settledAfterCancel) {
+          checkLockSeqRef.current += 1;
+          checkIpcInFlightRef.current = false;
+          downloadCanceledDuringCheckRef.current = false;
+          canceledCheckSeqRef.current = null;
+          canceledCheckGenRef.current = null;
+          manualCheckPendingResultRef.current = false;
+          if (mountedRef.current) {
+            setManualChecking(false);
+          }
+        } else {
+          downloadCanceledDuringCheckRef.current = true;
+        }
+      }
+      if (
+        settledAfterCancel &&
+        mountedRef.current &&
+        !actionInFlightRef.current &&
+        !checkIpcInFlightRef.current
+      ) {
+        setActionBusy(false);
+      }
+      if (
+        typeof host.about?.getInfo === "function" &&
+        prefsInFlightPatchRef.current === null
+      ) {
+        const seq = ++aboutInfoSeqRef.current;
+        const prefEpoch = prefEpochRef.current;
+        const refreshed = await host.about.getInfo().catch(() => undefined);
+        if (
+          mountedRef.current &&
+          cancelDownloadSeqRef.current === cancelSeq &&
+          seq === aboutInfoSeqRef.current &&
+          prefEpoch === prefEpochRef.current &&
+          prefsInFlightPatchRef.current === null &&
+          isRecord(refreshed)
+        ) {
+          setAboutInfo(normalizeAboutInfo(refreshed));
+        }
+      }
+    } catch {
+      if (cancelDownloadSeqRef.current !== cancelSeq) return;
+      settleDesktopUpdateDownloadCancel(cancelGen, "failed", "about");
+      if (
+        canceledActionGenRef.current === cancelGen &&
+        !downloadCanceledDuringActionRef.current
+      ) {
+        canceledActionSeqRef.current = null;
+        canceledActionGenRef.current = null;
+      }
+      if (
+        canceledCheckGenRef.current === cancelGen &&
+        !downloadCanceledDuringCheckRef.current
+      ) {
+        canceledCheckSeqRef.current = null;
+        canceledCheckGenRef.current = null;
+      }
+      const reportedViaState =
+        failureReportSeqRef.current > failureSeqBefore &&
+        latestUpdateStateRef.current?.kind === "failed";
+      if (mountedRef.current && !reportedViaState) {
+        setActionError(t(desktopUpdateMessages.actionFailed));
+      }
+    } finally {
+      if (cancelDownloadSeqRef.current === cancelSeq) {
+        cancelDownloadInFlightRef.current = false;
+        if (mountedRef.current) {
+          setCancelDownloadBusy(false);
+        }
+      }
     }
   };
 
   const handleCheckForUpdates = async () => {
     const checkFn = host.update?.check;
-    if (!checkFn || manualChecking || updateState?.kind === "checking") return;
-    manualCheckInFlightRef.current = true;
+    if (
+      !checkFn ||
+      checkIpcInFlightRef.current ||
+      actionInFlightRef.current ||
+      prefsInFlightPatchRef.current !== null ||
+      manualChecking ||
+      updateState?.kind === "checking" ||
+      isActiveUpdateOperationState(latestUpdateStateRef.current)
+    ) {
+      return;
+    }
+    const failureSeqBefore = failureReportSeqRef.current;
+    const checkSeq = ++checkLockSeqRef.current;
+    downloadCanceledDuringCheckRef.current = false;
+    canceledCheckSeqRef.current = null;
+    canceledCheckGenRef.current = null;
+    checkIpcInFlightRef.current = true;
+    manualCheckPendingResultRef.current = true;
     setManualChecking(true);
     setManualCheckResult(null);
+    setActionError(null);
     setActionBusy(true);
     try {
       await checkFn();
+      if (checkLockSeqRef.current !== checkSeq) return;
       let refreshed: DesktopAboutInfo | undefined;
-      if (typeof host.about?.getInfo === "function") {
-        refreshed = await host.about.getInfo().catch(() => undefined);
-        if (refreshed) setAboutInfo(refreshed);
+      if (
+        typeof host.about?.getInfo === "function" &&
+        prefsInFlightPatchRef.current === null
+      ) {
+        const seq = ++aboutInfoSeqRef.current;
+        const prefEpoch = prefEpochRef.current;
+        const nextInfo = await host.about.getInfo().catch(() => undefined);
+        if (
+          mountedRef.current &&
+          checkLockSeqRef.current === checkSeq &&
+          seq === aboutInfoSeqRef.current &&
+          prefEpoch === prefEpochRef.current &&
+          prefsInFlightPatchRef.current === null &&
+          isRecord(nextInfo)
+        ) {
+          refreshed = normalizeAboutInfo(nextInfo);
+          setAboutInfo(refreshed);
+        }
       }
-      if (manualCheckInFlightRef.current) {
+      if (
+        checkLockSeqRef.current === checkSeq &&
+        manualCheckPendingResultRef.current &&
+        mountedRef.current
+      ) {
         const latest = latestUpdateStateRef.current;
         const checkedAt =
-          refreshed?.updateDiagnostics.lastCheckedAt ??
+          readUpdateDiagnostics(refreshed)?.lastCheckedAt ??
           new Date().toISOString();
         if (
           latest &&
@@ -574,22 +1447,45 @@ export function AboutSettingsPage() {
             latest.kind === "ready" ||
             latest.kind === "waiting")
         ) {
-          manualCheckInFlightRef.current = false;
+          manualCheckPendingResultRef.current = false;
           setManualCheckResult({ kind: "found", checkedAt });
           openDesktopUpdatePanel({ mode: "sheet" });
         } else if (latest?.kind === "failed") {
-          manualCheckInFlightRef.current = false;
+          manualCheckPendingResultRef.current = false;
           setManualCheckResult({ kind: "failed", checkedAt });
         } else if (!latest || latest.kind === "idle") {
-          manualCheckInFlightRef.current = false;
+          manualCheckPendingResultRef.current = false;
           setManualCheckResult({ kind: "up-to-date", checkedAt });
         }
       }
     } catch {
-      manualCheckInFlightRef.current = false;
+      if (checkLockSeqRef.current !== checkSeq) return;
+      manualCheckPendingResultRef.current = false;
+      const reportedViaState =
+        failureReportSeqRef.current > failureSeqBefore &&
+        latestUpdateStateRef.current?.kind === "failed";
+      if (
+        mountedRef.current &&
+        !reportedViaState &&
+        !downloadCanceledDuringCheckRef.current
+      ) {
+        setActionError(t(desktopUpdateMessages.actionFailed));
+      }
     } finally {
-      setManualChecking(false);
-      setActionBusy(false);
+      if (checkLockSeqRef.current === checkSeq) {
+        checkIpcInFlightRef.current = false;
+        downloadCanceledDuringCheckRef.current = false;
+        if (canceledCheckSeqRef.current === checkSeq) {
+          canceledCheckSeqRef.current = null;
+          canceledCheckGenRef.current = null;
+        }
+        if (mountedRef.current) {
+          setManualChecking(false);
+          if (!actionInFlightRef.current && !checkIpcInFlightRef.current) {
+            setActionBusy(false);
+          }
+        }
+      }
     }
   };
 
@@ -662,17 +1558,24 @@ export function AboutSettingsPage() {
   };
 
   const handleRestartApp = async () => {
-    if (typeof host.about?.restartApp !== "function") return;
+    if (restartingRef.current || typeof host.about?.restartApp !== "function") {
+      return;
+    }
+    restartingRef.current = true;
     setRestartFailed(false);
     setRestarting(true);
     try {
       const restarted = await host.about.restartApp();
-      if (restarted === false) {
+      if (restarted === false && mountedRef.current) {
         setRestarting(false);
       }
     } catch {
-      setRestarting(false);
-      setRestartFailed(true);
+      if (mountedRef.current) {
+        setRestarting(false);
+        setRestartFailed(true);
+      }
+    } finally {
+      restartingRef.current = false;
     }
   };
 
@@ -710,6 +1613,13 @@ export function AboutSettingsPage() {
       : null;
 
   const isCheckingUpdates = manualChecking || updateState?.kind === "checking";
+  const isUpdateOperationActive =
+    actionBusy ||
+    cancelDownloadBusy ||
+    isCheckingUpdates ||
+    updateState?.kind === "downloading" ||
+    updateState?.kind === "waiting" ||
+    updateState?.kind === "installing";
   const isRetryingDownload = Boolean(dlProgress?.retrying);
   const failedErrorKind =
     updateState?.kind === "failed" ? updateState.errorKind : undefined;
@@ -720,8 +1630,10 @@ export function AboutSettingsPage() {
     updateState?.kind === "downloading" ||
     updateState?.kind === "ready" ||
     updateState?.kind === "waiting";
+  const updateDiagnostics = readUpdateDiagnostics(aboutInfo);
+  const aboutPaths = readAboutPaths(aboutInfo);
   const effectiveCheckedAt =
-    manualCheckResult?.checkedAt ?? aboutInfo?.updateDiagnostics.lastCheckedAt;
+    manualCheckResult?.checkedAt ?? updateDiagnostics?.lastCheckedAt;
   const formattedCheckedTime = formatTimeOnly(effectiveCheckedAt, locale);
 
   const updateStatusCopy = (() => {
@@ -778,27 +1690,29 @@ export function AboutSettingsPage() {
     }
   })();
 
-  const pathRows = aboutInfo
+  const pathRows = aboutPaths
     ? [
         {
           key: "config" as const,
           label: t(m.pathConfig),
           hint: t(m.pathConfigHint),
-          value: aboutInfo.paths.userData,
+          value:
+            typeof aboutPaths.userData === "string" ? aboutPaths.userData : "",
         },
         {
           key: "logs" as const,
           label: t(m.pathLogs),
           hint: t(m.pathLogsHint),
-          value: aboutInfo.paths.logsDir,
+          value:
+            typeof aboutPaths.logsDir === "string" ? aboutPaths.logsDir : "",
         },
-        ...(aboutInfo.paths.localHome
+        ...(typeof aboutPaths.localHome === "string" && aboutPaths.localHome
           ? [
               {
                 key: "localHome" as const,
                 label: t(m.pathLocalHome),
                 hint: t(m.pathLocalHomeHint),
-                value: aboutInfo.paths.localHome,
+                value: aboutPaths.localHome,
               },
             ]
           : []),
@@ -806,17 +1720,20 @@ export function AboutSettingsPage() {
           key: "updates" as const,
           label: t(m.pathUpdates),
           hint: t(m.pathUpdatesHint),
-          value: aboutInfo.paths.updatesDir,
+          value:
+            typeof aboutPaths.updatesDir === "string"
+              ? aboutPaths.updatesDir
+              : "",
         },
       ].filter((row) => Boolean(row.value))
     : [];
 
   const mirrorDirty =
     Boolean(aboutInfo) &&
-    mirrorDraft.trim() !== (aboutInfo?.updateMirrorUrl ?? "").trim();
+    mirrorDraft.trim() !== normalizeText(aboutInfo?.updateMirrorUrl);
   const feedDirty =
     Boolean(aboutInfo) &&
-    feedDraft.trim() !== (aboutInfo?.customUpdateFeedUrl ?? "").trim();
+    feedDraft.trim() !== normalizeText(aboutInfo?.customUpdateFeedUrl);
 
   const updatePolicyExtraRows = aboutInfo ? (
     <>
@@ -999,7 +1916,8 @@ export function AboutSettingsPage() {
               {updateState?.kind === "available" &&
               updateState.downloadPending ? (
                 <Button
-                  disabled={actionBusy}
+                  data-voice-risk="never"
+                  disabled={actionBusy || savingPrefs}
                   onClick={() =>
                     void runUpdateAction(
                       host.update?.download ?? host.update?.install,
@@ -1019,7 +1937,7 @@ export function AboutSettingsPage() {
                 </Button>
               ) : updateState?.kind === "available" ? (
                 <Button
-                  disabled={actionBusy}
+                  disabled={actionBusy || savingPrefs}
                   onClick={() =>
                     void runUpdateAction(
                       host.update?.openDownloadPage ?? host.update?.install,
@@ -1033,7 +1951,8 @@ export function AboutSettingsPage() {
                 </Button>
               ) : updateState?.kind === "ready" ? (
                 <Button
-                  disabled={actionBusy}
+                  data-voice-risk="never"
+                  disabled={actionBusy || savingPrefs}
                   onClick={() =>
                     void runUpdateAction(
                       updateState.action === "reload-page"
@@ -1052,7 +1971,8 @@ export function AboutSettingsPage() {
                 <>
                   {typeof host.update?.installNow === "function" ? (
                     <Button
-                      disabled={actionBusy}
+                      data-voice-risk="never"
+                      disabled={actionBusy || savingPrefs}
                       onClick={() =>
                         void runUpdateAction(host.update?.installNow)
                       }
@@ -1064,7 +1984,8 @@ export function AboutSettingsPage() {
                   ) : null}
                   {typeof host.update?.cancelWait === "function" ? (
                     <Button
-                      disabled={actionBusy}
+                      data-voice-risk="never"
+                      disabled={actionBusy || savingPrefs}
                       onClick={() =>
                         void runUpdateAction(host.update?.cancelWait)
                       }
@@ -1076,12 +1997,13 @@ export function AboutSettingsPage() {
                   ) : null}
                 </>
               ) : updateState?.kind === "downloading" ? (
-                typeof host.update?.cancelDownload === "function" ? (
+                typeof host.update?.cancelDownload === "function" &&
+                updateState.scope !== "web" &&
+                updateState.scope !== "backend" ? (
                   <Button
-                    disabled={actionBusy}
-                    onClick={() =>
-                      void runUpdateAction(host.update?.cancelDownload)
-                    }
+                    data-voice-risk="never"
+                    disabled={cancelDownloadBusy || cancelDownloadRequested}
+                    onClick={() => void handleCancelDownload()}
                     size="compact"
                     tone="secondary"
                   >
@@ -1092,6 +2014,7 @@ export function AboutSettingsPage() {
                 <Button
                   disabled={
                     actionBusy ||
+                    savingPrefs ||
                     isCheckingUpdates ||
                     updateState?.kind === "installing"
                   }
@@ -1321,7 +2244,8 @@ export function AboutSettingsPage() {
               {updateState?.kind === "failed" ? (
                 <div className="flex shrink-0 flex-wrap items-center gap-2">
                   <Button
-                    disabled={actionBusy}
+                    data-voice-risk="never"
+                    disabled={actionBusy || savingPrefs}
                     onClick={handleRetryDownload}
                     size="compact"
                     tone="secondary"
@@ -1338,7 +2262,7 @@ export function AboutSettingsPage() {
                   {isDownloadFailure &&
                   typeof host.update?.openDownloadPage === "function" ? (
                     <Button
-                      disabled={actionBusy}
+                      disabled={actionBusy || savingPrefs}
                       onClick={() =>
                         void runUpdateAction(host.update?.openDownloadPage)
                       }
@@ -1354,7 +2278,8 @@ export function AboutSettingsPage() {
                 <div className="flex shrink-0 flex-wrap items-center gap-2">
                   {updateState?.kind === "ready" ? (
                     <Button
-                      disabled={actionBusy}
+                      data-voice-risk="never"
+                      disabled={actionBusy || savingPrefs}
                       onClick={() =>
                         void runUpdateAction(
                           updateState.action === "reload-page"
@@ -1372,7 +2297,8 @@ export function AboutSettingsPage() {
                   ) : updateState?.kind === "available" &&
                     updateState.downloadPending ? (
                     <Button
-                      disabled={actionBusy}
+                      data-voice-risk="never"
+                      disabled={actionBusy || savingPrefs}
                       onClick={() =>
                         void runUpdateAction(
                           host.update?.download ?? host.update?.install,
@@ -1447,6 +2373,16 @@ export function AboutSettingsPage() {
           </div>
         ) : null}
 
+        {actionError ? (
+          <p
+            className="mt-3 text-xs text-(--app-status-danger-text)"
+            data-testid="about-update-action-error"
+            role="alert"
+          >
+            {actionError}
+          </p>
+        ) : null}
+
         {restartFailed ? (
           <p
             className="mt-3 text-xs text-(--app-status-danger-text)"
@@ -1503,7 +2439,7 @@ export function AboutSettingsPage() {
                           ? "bg-card text-foreground shadow-sm"
                           : "text-muted-foreground hover:text-foreground",
                       )}
-                      disabled={savingPrefs}
+                      disabled={savingPrefs || isUpdateOperationActive}
                       key={option.value}
                       onClick={() => {
                         if (!active) {
@@ -1573,7 +2509,7 @@ export function AboutSettingsPage() {
                 }}
               >
                 <Field
-                  disabled={savingPrefs}
+                  disabled={savingPrefs || isUpdateOperationActive}
                   hint={t(m.mirrorHint)}
                   label={t(m.mirrorLabel)}
                   onChange={(event) => setMirrorDraft(event.target.value)}
@@ -1583,7 +2519,9 @@ export function AboutSettingsPage() {
                 />
                 <div className="flex flex-wrap items-center gap-2">
                   <Button
-                    disabled={savingPrefs || !mirrorDirty}
+                    disabled={
+                      savingPrefs || isUpdateOperationActive || !mirrorDirty
+                    }
                     size="compact"
                     tone="secondary"
                     type="submit"
@@ -1592,7 +2530,7 @@ export function AboutSettingsPage() {
                   </Button>
                   {aboutInfo.updateMirrorUrl ? (
                     <Button
-                      disabled={savingPrefs}
+                      disabled={savingPrefs || isUpdateOperationActive}
                       onClick={() =>
                         void applyUpdatePreferences({ updateMirrorUrl: null })
                       }
@@ -1617,7 +2555,11 @@ export function AboutSettingsPage() {
                 }}
               >
                 <Field
-                  disabled={savingPrefs || aboutInfo.updateFeedFromEnv}
+                  disabled={
+                    savingPrefs ||
+                    isUpdateOperationActive ||
+                    aboutInfo.updateFeedFromEnv
+                  }
                   hint={
                     aboutInfo.updateFeedFromEnv
                       ? t(m.feedOverriddenByEnv)
@@ -1636,7 +2578,9 @@ export function AboutSettingsPage() {
                 {!aboutInfo.updateFeedFromEnv ? (
                   <div className="flex flex-wrap items-center gap-2">
                     <Button
-                      disabled={savingPrefs || !feedDirty}
+                      disabled={
+                        savingPrefs || isUpdateOperationActive || !feedDirty
+                      }
                       size="compact"
                       tone="secondary"
                       type="submit"
@@ -1646,7 +2590,7 @@ export function AboutSettingsPage() {
                     {aboutInfo.customUpdateFeedUrl ? (
                       <Button
                         data-voice-risk="confirm"
-                        disabled={savingPrefs}
+                        disabled={savingPrefs || isUpdateOperationActive}
                         onClick={() =>
                           void applyUpdatePreferences({ updateFeedUrl: null })
                         }
@@ -1790,11 +2734,11 @@ export function AboutSettingsPage() {
                 <>
                   <DiagnosticItem
                     label={t(m.fieldShellVersion)}
-                    value={aboutInfo.shellVersion}
+                    value={aboutInfo.shellVersion || t(m.notAvailable)}
                   />
                   <DiagnosticItem
                     label={t(m.fieldAppVersion)}
-                    value={aboutInfo.appVersion}
+                    value={aboutInfo.appVersion || t(m.notAvailable)}
                   />
                   <DiagnosticItem
                     label={t(m.fieldChannel)}
@@ -1802,7 +2746,7 @@ export function AboutSettingsPage() {
                   />
                   <DiagnosticItem
                     label={t(m.fieldPlatform)}
-                    value={`${aboutInfo.platform} ${aboutInfo.arch} (${aboutInfo.osRelease})`}
+                    value={`${aboutInfo.platform ?? "—"} ${aboutInfo.arch ?? "—"} (${aboutInfo.osRelease ?? "—"})`}
                   />
                   <DiagnosticItem
                     label={t(m.fieldRuntimeVersions)}
@@ -1839,21 +2783,21 @@ export function AboutSettingsPage() {
                   <DiagnosticItem
                     label={t(m.fieldDaemonStatus)}
                     value={formatDaemonStatus(
-                      aboutInfo.daemonRuntime,
-                      aboutInfo.daemonBridge,
+                      aboutInfo.daemonRuntime ?? "",
+                      aboutInfo.daemonBridge ?? "",
                       language,
                       t,
                     )}
                   />
                   <DiagnosticItem
                     label={t(m.fieldActiveRuns)}
-                    value={String(aboutInfo.activeOperations)}
+                    value={String(aboutInfo.activeOperations ?? 0)}
                   />
                   <DiagnosticItem
                     label={t(m.fieldLastChecked)}
                     value={
                       formatTimestamp(
-                        aboutInfo.updateDiagnostics.lastCheckedAt,
+                        updateDiagnostics?.lastCheckedAt,
                         locale,
                       ) ?? t(m.notAvailable)
                     }
@@ -1862,7 +2806,7 @@ export function AboutSettingsPage() {
                     label={t(m.fieldLastSucceeded)}
                     value={
                       formatTimestamp(
-                        aboutInfo.updateDiagnostics.lastSucceededAt,
+                        updateDiagnostics?.lastSucceededAt,
                         locale,
                       ) ?? t(m.notAvailable)
                     }
@@ -1870,45 +2814,45 @@ export function AboutSettingsPage() {
                   <DiagnosticItem
                     label={t(m.fieldLastManifest)}
                     value={
-                      aboutInfo.updateDiagnostics.lastManifestUrl ??
-                      aboutInfo.updateFeedUrl
+                      normalizeOptionalText(
+                        updateDiagnostics?.lastManifestUrl,
+                      ) ??
+                      normalizeOptionalText(aboutInfo.updateFeedUrl) ??
+                      t(m.notAvailable)
                     }
                   />
                   <DiagnosticItem
                     label={t(m.fieldConsecutiveFailures)}
-                    value={String(
-                      aboutInfo.updateDiagnostics.consecutiveFailures,
-                    )}
+                    value={String(updateDiagnostics?.consecutiveFailures ?? 0)}
                   />
-                  {aboutInfo.updateDiagnostics.lastError ? (
+                  {updateDiagnostics?.lastError ? (
                     <DiagnosticItem
                       label={t(m.fieldLastError)}
                       value={[
                         formatLastErrorCategory(
-                          aboutInfo.updateDiagnostics.lastErrorCategory,
+                          updateDiagnostics.lastErrorCategory,
                           t,
                         ),
-                        aboutInfo.updateDiagnostics.lastHttpStatus !== undefined
-                          ? `HTTP ${aboutInfo.updateDiagnostics.lastHttpStatus}`
+                        updateDiagnostics.lastHttpStatus !== undefined
+                          ? `HTTP ${updateDiagnostics.lastHttpStatus}`
                           : undefined,
-                        aboutInfo.updateDiagnostics.lastErrorHost,
-                        aboutInfo.updateDiagnostics.lastError,
+                        updateDiagnostics.lastErrorHost,
+                        updateDiagnostics.lastError,
                       ]
                         .filter(Boolean)
                         .join(" · ")}
                     />
                   ) : null}
-                  {aboutInfo.updateDiagnostics.lastUpdateInstall ? (
+                  {isRecord(updateDiagnostics?.lastUpdateInstall) ? (
                     <DiagnosticItem
                       label={t(m.fieldLastInstalled)}
-                      value={`${aboutInfo.updateDiagnostics.lastUpdateInstall.version} (${
+                      value={`${updateDiagnostics.lastUpdateInstall.version ?? "—"} (${
                         formatTimestamp(
-                          aboutInfo.updateDiagnostics.lastUpdateInstall
-                            .installedAt,
+                          updateDiagnostics.lastUpdateInstall.installedAt,
                           locale,
                         ) ??
-                        aboutInfo.updateDiagnostics.lastUpdateInstall
-                          .installedAt
+                        updateDiagnostics.lastUpdateInstall.installedAt ??
+                        t(m.notAvailable)
                       })`}
                     />
                   ) : null}
@@ -1940,7 +2884,7 @@ export function AboutSettingsPage() {
 
       {/* Directories & Data */}
       {isEveryday ? (
-        pathRows.length > 0 ? (
+        pathRows.length > 0 || Boolean(tenantId) ? (
           <details
             className="rounded-2xl border border-border/70 bg-card px-5 py-3.5 shadow-outline"
             data-testid="about-everyday-directories-disclosure"
@@ -2149,14 +3093,15 @@ function DiagnosticItem({
   readonly label: string;
   readonly value: string;
 }) {
+  const safeValue = typeof value === "string" ? value : "";
   return (
     <div className="min-w-0">
       <dt className="text-[11px] font-medium text-muted-foreground">{label}</dt>
       <dd
         className="mt-0.5 break-all font-mono text-[11px] text-foreground"
-        title={value}
+        title={safeValue}
       >
-        {value}
+        {safeValue}
       </dd>
     </div>
   );

@@ -51,6 +51,11 @@ WHERE wi.id=sqlc.arg(id)::text
       WHERE caller.tenant_id=wi.tenant_id
         AND caller.account_id=sqlc.arg(account_id)::text
         AND caller.kind='human'
+        AND NOT EXISTS (
+            SELECT 1 FROM enterprise_memberships em
+            WHERE em.tenant_id=caller.tenant_id AND em.status IN ('suspended', 'offboarded')
+              AND (em.actor_id=caller.id OR (caller.account_id IS NOT NULL AND em.account_id=caller.account_id))
+        )
         AND (
             wi.kind <> 'task'
             OR wi.created_by_actor_id=caller.id
@@ -64,15 +69,14 @@ WHERE wi.id=sqlc.arg(id)::text
                 SELECT 1
                 FROM work_item_room_links task_link
                 JOIN rooms task_room
-                  ON task_room.id=task_link.room_id
-                 AND task_room.tenant_id=wi.tenant_id
-                 AND task_room.deleted_at IS NULL
-                 AND task_room.deletion_started_at IS NULL
+                  ON task_room.id=task_link.room_id AND task_room.tenant_id=wi.tenant_id
+                 AND task_room.deleted_at IS NULL AND task_room.deletion_started_at IS NULL
+                 AND (task_room.side_chat_kind <> 'btw' OR task_room.owner_human_actor_id=caller.id)
                 JOIN rooms task_access_room
                   ON task_access_room.id=COALESCE(task_room.parent_room_id, task_room.id)
-                 AND task_access_room.tenant_id=wi.tenant_id
-                 AND task_access_room.deleted_at IS NULL
-                 AND task_access_room.deletion_started_at IS NULL
+                 AND task_access_room.tenant_id=wi.tenant_id AND task_access_room.parent_room_id IS NULL
+                 AND task_access_room.deleted_at IS NULL AND task_access_room.deletion_started_at IS NULL
+                 AND (task_access_room.side_chat_kind <> 'btw' OR task_access_room.owner_human_actor_id=caller.id)
                 JOIN active_room_members task_membership
                   ON task_membership.room_id=task_access_room.id
                  AND task_membership.tenant_id=wi.tenant_id
@@ -80,23 +84,24 @@ WHERE wi.id=sqlc.arg(id)::text
                 WHERE task_link.work_item_id=wi.id
                   AND task_link.tenant_id=wi.tenant_id
                   AND task_link.link_type IN ('origin', 'work')
-                  AND room_actor_participating(task_room.id, caller.id)
+                  AND room_actor_participating(task_access_room.id, caller.id)
             )
             OR EXISTS (
                 SELECT 1
                 FROM agent_registrations task_registration
-                WHERE task_registration.tenant_id=wi.tenant_id
-                  AND task_registration.created_by_actor_id=caller.id
-                  AND (
-                      task_registration.actor_id=wi.created_by_actor_id
-                      OR EXISTS (
-                          SELECT 1
-                          FROM work_item_assignments task_sponsored_assignment
-                          WHERE task_sponsored_assignment.work_item_id=wi.id
-                            AND task_sponsored_assignment.tenant_id=wi.tenant_id
-                            AND task_sponsored_assignment.actor_id=task_registration.actor_id
-                      )
-                  )
+                WHERE task_registration.actor_id=wi.created_by_actor_id
+                  AND task_registration.tenant_id=wi.tenant_id
+                  AND COALESCE(task_registration.user_artifact_owner_actor_id, task_registration.represented_human_actor_id, task_registration.created_by_actor_id)=caller.id
+            )
+            OR EXISTS (
+                SELECT 1
+                FROM work_item_assignments task_sponsored_assignment
+                JOIN agent_registrations task_registration
+                  ON task_registration.actor_id=task_sponsored_assignment.actor_id
+                 AND task_registration.tenant_id=wi.tenant_id
+                WHERE task_sponsored_assignment.work_item_id=wi.id
+                  AND task_sponsored_assignment.tenant_id=wi.tenant_id
+                  AND COALESCE(task_registration.user_artifact_owner_actor_id, task_registration.represented_human_actor_id, task_registration.created_by_actor_id)=caller.id
             )
         )
   );
@@ -121,6 +126,11 @@ WHERE wi.id=sqlc.arg(id)::text
       WHERE caller.tenant_id=wi.tenant_id
         AND caller.account_id=sqlc.arg(account_id)::text
         AND caller.kind='human'
+        AND NOT EXISTS (
+            SELECT 1 FROM enterprise_memberships em
+            WHERE em.tenant_id=caller.tenant_id AND em.status IN ('suspended', 'offboarded')
+              AND (em.actor_id=caller.id OR (caller.account_id IS NOT NULL AND em.account_id=caller.account_id))
+        )
         AND (
             wi.kind <> 'task'
             OR wi.created_by_actor_id=caller.id
@@ -134,15 +144,14 @@ WHERE wi.id=sqlc.arg(id)::text
                 SELECT 1
                 FROM work_item_room_links task_link
                 JOIN rooms task_room
-                  ON task_room.id=task_link.room_id
-                 AND task_room.tenant_id=wi.tenant_id
-                 AND task_room.deleted_at IS NULL
-                 AND task_room.deletion_started_at IS NULL
+                  ON task_room.id=task_link.room_id AND task_room.tenant_id=wi.tenant_id
+                 AND task_room.deleted_at IS NULL AND task_room.deletion_started_at IS NULL
+                 AND (task_room.side_chat_kind <> 'btw' OR task_room.owner_human_actor_id=caller.id)
                 JOIN rooms task_access_room
                   ON task_access_room.id=COALESCE(task_room.parent_room_id, task_room.id)
-                 AND task_access_room.tenant_id=wi.tenant_id
-                 AND task_access_room.deleted_at IS NULL
-                 AND task_access_room.deletion_started_at IS NULL
+                 AND task_access_room.tenant_id=wi.tenant_id AND task_access_room.parent_room_id IS NULL
+                 AND task_access_room.deleted_at IS NULL AND task_access_room.deletion_started_at IS NULL
+                 AND (task_access_room.side_chat_kind <> 'btw' OR task_access_room.owner_human_actor_id=caller.id)
                 JOIN active_room_members task_membership
                   ON task_membership.room_id=task_access_room.id
                  AND task_membership.tenant_id=wi.tenant_id
@@ -150,29 +159,49 @@ WHERE wi.id=sqlc.arg(id)::text
                 WHERE task_link.work_item_id=wi.id
                   AND task_link.tenant_id=wi.tenant_id
                   AND task_link.link_type IN ('origin', 'work')
-                  AND room_actor_participating(task_room.id, caller.id)
+                  AND room_actor_participating(task_access_room.id, caller.id)
             )
             OR EXISTS (
                 SELECT 1
                 FROM agent_registrations task_registration
-                WHERE task_registration.tenant_id=wi.tenant_id
-                  AND task_registration.created_by_actor_id=caller.id
-                  AND (
-                      task_registration.actor_id=wi.created_by_actor_id
-                      OR EXISTS (
-                          SELECT 1
-                          FROM work_item_assignments task_sponsored_assignment
-                          WHERE task_sponsored_assignment.work_item_id=wi.id
-                            AND task_sponsored_assignment.tenant_id=wi.tenant_id
-                            AND task_sponsored_assignment.actor_id=task_registration.actor_id
-                      )
-                  )
+                WHERE task_registration.actor_id=wi.created_by_actor_id
+                  AND task_registration.tenant_id=wi.tenant_id
+                  AND COALESCE(task_registration.user_artifact_owner_actor_id, task_registration.represented_human_actor_id, task_registration.created_by_actor_id)=caller.id
+            )
+            OR EXISTS (
+                SELECT 1
+                FROM work_item_assignments task_sponsored_assignment
+                JOIN agent_registrations task_registration
+                  ON task_registration.actor_id=task_sponsored_assignment.actor_id
+                 AND task_registration.tenant_id=wi.tenant_id
+                WHERE task_sponsored_assignment.work_item_id=wi.id
+                  AND task_sponsored_assignment.tenant_id=wi.tenant_id
+                  AND COALESCE(task_registration.user_artifact_owner_actor_id, task_registration.represented_human_actor_id, task_registration.created_by_actor_id)=caller.id
             )
         )
   )
 FOR NO KEY UPDATE OF wi;
 
 -- name: ListWorkItemsForHuman :many
+WITH caller AS MATERIALIZED (
+    SELECT id, tenant_id
+    FROM actors
+    WHERE tenant_id=sqlc.arg(tenant_id)::text
+      AND account_id=sqlc.arg(account_id)::text
+      AND kind='human'
+      AND NOT EXISTS (
+          SELECT 1 FROM enterprise_memberships em
+          WHERE em.tenant_id=actors.tenant_id AND em.status IN ('suspended', 'offboarded')
+            AND (em.actor_id=actors.id OR (actors.account_id IS NOT NULL AND em.account_id=actors.account_id))
+      )
+),
+owned_agents AS MATERIALIZED (
+    SELECT registration.actor_id
+    FROM caller
+    JOIN agent_registrations registration
+      ON registration.tenant_id=caller.tenant_id
+     AND COALESCE(registration.user_artifact_owner_actor_id, registration.represented_human_actor_id, registration.created_by_actor_id)=caller.id
+)
 SELECT wi.id, wi.tenant_id, wi.number, wi.kind, wi.title, wi.description, wi.priority,
        wi.state, wi.resolution, wi.version, wi.created_by_actor_id, wi.updated_by_actor_id,
        wi.archived_at, wi.created_at, wi.updated_at,
@@ -186,83 +215,78 @@ SELECT wi.id, wi.tenant_id, wi.number, wi.kind, wi.title, wi.description, wi.pri
        wi.wait_reason, wi.wake_source, wi.snoozed_until, wi.external_links, wi.external_taint, wi.goal_id,
        wi.parent_work_item_id, wi.deliverables_json, wi.waiting_watchdog_notified_at
 FROM work_items wi
+JOIN caller ON caller.tenant_id=wi.tenant_id
 WHERE wi.tenant_id=sqlc.arg(tenant_id)::text
-  AND EXISTS (
-      SELECT 1 FROM actors caller
-      WHERE caller.tenant_id=wi.tenant_id
-        AND caller.account_id=sqlc.arg(account_id)::text
-        AND caller.kind='human'
-        AND (
-            sqlc.arg(scope_filter)::text <> 'personal'
-            OR wi.created_by_actor_id=caller.id
-            OR EXISTS (
-                SELECT 1 FROM work_item_assignments direct_assignment
-                WHERE direct_assignment.work_item_id=wi.id
-                  AND direct_assignment.actor_id=caller.id
-            )
-            OR EXISTS (
-                SELECT 1 FROM message_cards card
-                WHERE card.work_item_id=wi.id
-                  AND card.decision_owner_actor_id=caller.id
-            )
-            OR EXISTS (
-                SELECT 1
-                FROM work_item_assignments sponsored_assignment
-                JOIN agent_registrations registration
-                  ON registration.actor_id=sponsored_assignment.actor_id
-                 AND registration.tenant_id=wi.tenant_id
-                WHERE sponsored_assignment.work_item_id=wi.id
-                  AND registration.created_by_actor_id=caller.id
-            )
-        )
-        AND (
-            wi.kind <> 'task'
-            OR wi.created_by_actor_id=caller.id
-            OR EXISTS (
-                SELECT 1 FROM work_item_assignments task_assignment
-                WHERE task_assignment.work_item_id=wi.id
-                  AND task_assignment.tenant_id=wi.tenant_id
-                  AND task_assignment.actor_id=caller.id
-            )
-            OR EXISTS (
-                SELECT 1
-                FROM work_item_room_links task_link
-                JOIN rooms task_room
-                  ON task_room.id=task_link.room_id
-                 AND task_room.tenant_id=wi.tenant_id
-                 AND task_room.deleted_at IS NULL
-                 AND task_room.deletion_started_at IS NULL
-                JOIN rooms task_access_room
-                  ON task_access_room.id=COALESCE(task_room.parent_room_id, task_room.id)
-                 AND task_access_room.tenant_id=wi.tenant_id
-                 AND task_access_room.deleted_at IS NULL
-                 AND task_access_room.deletion_started_at IS NULL
-                JOIN active_room_members task_membership
-                  ON task_membership.room_id=task_access_room.id
-                 AND task_membership.tenant_id=wi.tenant_id
-                 AND task_membership.actor_id=caller.id
-                WHERE task_link.work_item_id=wi.id
-                  AND task_link.tenant_id=wi.tenant_id
-                  AND task_link.link_type IN ('origin', 'work')
-                  AND room_actor_participating(task_room.id, caller.id)
-            )
-            OR EXISTS (
-                SELECT 1
-                FROM agent_registrations task_registration
-                WHERE task_registration.tenant_id=wi.tenant_id
-                  AND task_registration.created_by_actor_id=caller.id
-                  AND (
-                      task_registration.actor_id=wi.created_by_actor_id
-                      OR EXISTS (
-                          SELECT 1
-                          FROM work_item_assignments task_sponsored_assignment
-                          WHERE task_sponsored_assignment.work_item_id=wi.id
-                            AND task_sponsored_assignment.tenant_id=wi.tenant_id
-                            AND task_sponsored_assignment.actor_id=task_registration.actor_id
-                      )
-                  )
-            )
-        )
+  AND (
+      sqlc.arg(scope_filter)::text <> 'personal'
+      OR wi.created_by_actor_id=caller.id
+      OR EXISTS (
+          SELECT 1 FROM work_item_assignments direct_assignment
+          WHERE direct_assignment.work_item_id=wi.id
+            AND direct_assignment.actor_id=caller.id
+      )
+      OR EXISTS (
+          SELECT 1 FROM message_cards card
+          WHERE card.work_item_id=wi.id
+            AND card.decision_owner_actor_id=caller.id
+      )
+      OR EXISTS (
+          SELECT 1
+          FROM owned_agents oa
+          WHERE oa.actor_id=wi.created_by_actor_id
+      )
+      OR EXISTS (
+          SELECT 1
+          FROM work_item_assignments sponsored_assignment
+          JOIN owned_agents oa
+            ON oa.actor_id=sponsored_assignment.actor_id
+          WHERE sponsored_assignment.work_item_id=wi.id
+            AND sponsored_assignment.tenant_id=wi.tenant_id
+      )
+  )
+  AND (
+      wi.kind <> 'task'
+      OR wi.created_by_actor_id=caller.id
+      OR EXISTS (
+          SELECT 1 FROM work_item_assignments task_assignment
+          WHERE task_assignment.work_item_id=wi.id
+            AND task_assignment.tenant_id=wi.tenant_id
+            AND task_assignment.actor_id=caller.id
+      )
+      OR EXISTS (
+          SELECT 1
+          FROM work_item_room_links task_link
+          JOIN rooms task_room
+            ON task_room.id=task_link.room_id AND task_room.tenant_id=wi.tenant_id
+           AND task_room.deleted_at IS NULL AND task_room.deletion_started_at IS NULL
+           AND (task_room.side_chat_kind <> 'btw' OR task_room.owner_human_actor_id=caller.id)
+          JOIN rooms task_access_room
+            ON task_access_room.id=COALESCE(task_room.parent_room_id, task_room.id)
+           AND task_access_room.tenant_id=wi.tenant_id AND task_access_room.parent_room_id IS NULL
+           AND task_access_room.deleted_at IS NULL AND task_access_room.deletion_started_at IS NULL
+           AND (task_access_room.side_chat_kind <> 'btw' OR task_access_room.owner_human_actor_id=caller.id)
+          JOIN active_room_members task_membership
+            ON task_membership.room_id=task_access_room.id
+           AND task_membership.tenant_id=wi.tenant_id
+           AND task_membership.actor_id=caller.id
+          WHERE task_link.work_item_id=wi.id
+            AND task_link.tenant_id=wi.tenant_id
+            AND task_link.link_type IN ('origin', 'work')
+            AND room_actor_participating(task_access_room.id, caller.id)
+      )
+      OR EXISTS (
+          SELECT 1
+          FROM owned_agents oa
+          WHERE oa.actor_id=wi.created_by_actor_id
+      )
+      OR EXISTS (
+          SELECT 1
+          FROM work_item_assignments task_sponsored_assignment
+          JOIN owned_agents oa
+            ON oa.actor_id=task_sponsored_assignment.actor_id
+          WHERE task_sponsored_assignment.work_item_id=wi.id
+            AND task_sponsored_assignment.tenant_id=wi.tenant_id
+      )
   )
   AND (sqlc.arg(kind_filter)::text = '' OR wi.kind=sqlc.arg(kind_filter)::text)
   AND (sqlc.arg(state_filter)::text = '' OR wi.state=sqlc.arg(state_filter)::text)
@@ -494,87 +518,118 @@ JOIN actors agent
 WHERE registration.tenant_id = sqlc.arg(tenant_id)::text
   AND registration.actor_id = sqlc.arg(agent_actor_id)::text
   AND registration.status = 'active'
-  AND registration.created_by_actor_id = sqlc.arg(human_actor_id)::text
+  AND COALESCE(registration.user_artifact_owner_actor_id, registration.represented_human_actor_id, registration.created_by_actor_id) = sqlc.arg(human_actor_id)::text
   AND agent.kind = 'agent';
 
 -- name: ListWorkItemsForRoom :many
-SELECT wi.id, wi.tenant_id, wi.number, wi.kind, wi.title, wi.description, wi.priority,
-       wi.state, wi.resolution, wi.version, wi.created_by_actor_id, wi.updated_by_actor_id,
-       wi.archived_at, wi.created_at, wi.updated_at,
-       wi.task_source_key, wi.task_execution_generation, wi.task_execution_status,
-       wi.task_execution_revision, wi.task_execution_reason_code, wi.task_desired_control,
-       wi.task_control_revision, wi.task_control_settled_revision, wi.task_control_outcome,
-       wi.task_control_source_kind, wi.task_control_source_id, wi.task_control_requested_by_actor_id,
-       wi.task_control_requested_at, wi.task_control_payload,
-       wi.task_execution_updated_at, wi.task_next_reconcile_at, wi.task_worker_id,
-       wi.task_lease_token_hash, wi.task_lease_generation, wi.task_lease_expires_at, wi.quiet,
-       wi.wait_reason, wi.wake_source, wi.snoozed_until, wi.external_links, wi.external_taint, wi.goal_id,
-       wi.parent_work_item_id, wi.deliverables_json, wi.waiting_watchdog_notified_at
-FROM work_items wi
-WHERE wi.tenant_id = sqlc.arg(tenant_id)::text
-  AND (sqlc.arg(include_archived)::boolean OR wi.archived_at IS NULL)
-  AND EXISTS (
-      SELECT 1 FROM actors caller
-      WHERE caller.tenant_id = wi.tenant_id
-        AND caller.account_id = sqlc.arg(account_id)::text
-        AND caller.kind = 'human'
-        AND (
-            EXISTS (
-                SELECT 1 FROM work_item_room_links link
-                WHERE link.work_item_id = wi.id
-                  AND link.tenant_id = wi.tenant_id
-                  AND link.link_type IN ('origin', 'work')
-                  AND link.room_id = sqlc.arg(room_id)::text
-            )
-            OR (
-                sqlc.arg(peer_actor_id)::text <> ''
-                AND EXISTS (
-                    SELECT 1 FROM work_item_assignments assignment
-                    JOIN actors peer
-                      ON peer.id = assignment.actor_id
-                     AND peer.tenant_id = wi.tenant_id
-                     AND peer.kind = 'agent'
-                    JOIN agent_registrations registration
-                      ON registration.actor_id = assignment.actor_id
-                     AND registration.tenant_id = wi.tenant_id
-                     AND registration.status = 'active'
-                     AND registration.created_by_actor_id = caller.id
-                    WHERE assignment.work_item_id = wi.id
-                      AND assignment.tenant_id = wi.tenant_id
-                      AND assignment.actor_id = sqlc.arg(peer_actor_id)::text
-                )
-            )
-        )
-  )
-  AND (
-      NOT sqlc.arg(has_cursor)::boolean
-      OR (
-          CASE
-              WHEN wi.task_execution_status IN ('running', 'waiting_for_approval') THEN 0
-              WHEN wi.state IN ('in_progress', 'waiting') THEN 1
-              WHEN wi.state = 'open' THEN 2
-              ELSE 3
-          END > sqlc.arg(cursor_rank)::int
-          OR (
-              CASE
-                  WHEN wi.task_execution_status IN ('running', 'waiting_for_approval') THEN 0
-                  WHEN wi.state IN ('in_progress', 'waiting') THEN 1
-                  WHEN wi.state = 'open' THEN 2
-                  ELSE 3
-              END = sqlc.arg(cursor_rank)::int
-              AND (wi.updated_at, wi.id) < (sqlc.arg(cursor_updated_at)::timestamptz, sqlc.arg(cursor_id)::text)
-          )
+-- Collect disjoint room-link and peer-assignment candidate IDs once, then pick
+-- PK lookups for <=500 candidates or a Hash Semi Join for hot Rooms so generic
+-- plans never probe work_items_pkey per row on large Rooms.
+WITH caller AS MATERIALIZED (
+    SELECT a.id FROM actors a
+    JOIN rooms r
+      ON r.tenant_id = a.tenant_id AND r.deleted_at IS NULL AND r.deletion_started_at IS NULL
+     AND (r.side_chat_kind <> 'btw' OR r.owner_human_actor_id = a.id)
+    JOIN rooms access_room
+      ON access_room.id = COALESCE(r.parent_room_id, r.id) AND access_room.tenant_id = a.tenant_id
+     AND access_room.deleted_at IS NULL AND access_room.deletion_started_at IS NULL AND access_room.parent_room_id IS NULL
+    JOIN active_room_members membership
+      ON membership.room_id = access_room.id AND membership.tenant_id = a.tenant_id AND membership.actor_id = a.id
+    WHERE a.tenant_id = sqlc.arg(tenant_id)::text AND a.account_id = sqlc.arg(account_id)::text AND a.kind = 'human'
+      AND r.id = sqlc.arg(room_id)::text AND room_actor_participating(access_room.id, a.id)
+      AND NOT EXISTS (
+          SELECT 1 FROM enterprise_memberships em
+          WHERE em.tenant_id = a.tenant_id AND em.status IN ('suspended', 'offboarded')
+            AND (em.actor_id = a.id OR (a.account_id IS NOT NULL AND em.account_id = a.account_id))
       )
-  )
-ORDER BY
-  CASE
-      WHEN wi.task_execution_status IN ('running', 'waiting_for_approval') THEN 0
-      WHEN wi.state IN ('in_progress', 'waiting') THEN 1
-      WHEN wi.state = 'open' THEN 2
-      ELSE 3
-  END ASC,
-  wi.updated_at DESC,
-  wi.id DESC
+),
+room_link_ids AS MATERIALIZED (
+    SELECT link.work_item_id FROM caller
+    JOIN work_item_room_links link
+      ON link.room_id = sqlc.arg(room_id)::text AND link.tenant_id = sqlc.arg(tenant_id)::text AND link.link_type = 'origin'
+    UNION ALL
+    SELECT link.work_item_id FROM caller
+    JOIN work_item_room_links link
+      ON link.room_id = sqlc.arg(room_id)::text AND link.tenant_id = sqlc.arg(tenant_id)::text AND link.link_type = 'work'
+    WHERE NOT EXISTS (
+        SELECT 1 FROM work_item_room_links origin_link
+        WHERE origin_link.work_item_id = link.work_item_id AND origin_link.link_type = 'origin'
+          AND origin_link.tenant_id = sqlc.arg(tenant_id)::text AND origin_link.room_id = sqlc.arg(room_id)::text
+    )
+),
+candidate_ids AS MATERIALIZED (
+    SELECT work_item_id FROM room_link_ids
+    UNION ALL
+    SELECT assignment.work_item_id FROM caller
+    JOIN actors peer
+      ON peer.id = sqlc.arg(peer_actor_id)::text AND peer.tenant_id = sqlc.arg(tenant_id)::text AND peer.kind = 'agent'
+    JOIN agent_registrations registration
+      ON registration.actor_id = peer.id AND registration.tenant_id = sqlc.arg(tenant_id)::text
+     AND registration.status = 'active'
+     AND COALESCE(registration.user_artifact_owner_actor_id, registration.represented_human_actor_id, registration.created_by_actor_id) = caller.id
+    JOIN work_item_assignments assignment
+      ON assignment.actor_id = peer.id AND assignment.tenant_id = sqlc.arg(tenant_id)::text
+    WHERE sqlc.arg(peer_actor_id)::text <> ''
+      AND NOT EXISTS (SELECT 1 FROM room_link_ids rl WHERE rl.work_item_id = assignment.work_item_id)
+),
+candidate_probe AS MATERIALIZED (
+    SELECT (count(*) <= 500) AS is_small FROM (SELECT 1 FROM candidate_ids LIMIT 501) s
+)
+SELECT page.id, page.tenant_id, page.number, page.kind, page.title, page.description, page.priority,
+       page.state, page.resolution, page.version, page.created_by_actor_id, page.updated_by_actor_id,
+       page.archived_at, page.created_at, page.updated_at, page.task_source_key, page.task_execution_generation,
+       page.task_execution_status, page.task_execution_revision, page.task_execution_reason_code,
+       page.task_desired_control, page.task_control_revision, page.task_control_settled_revision,
+       page.task_control_outcome, page.task_control_source_kind, page.task_control_source_id,
+       page.task_control_requested_by_actor_id, page.task_control_requested_at, page.task_control_payload,
+       page.task_execution_updated_at, page.task_next_reconcile_at, page.task_worker_id,
+       page.task_lease_token_hash, page.task_lease_generation, page.task_lease_expires_at, page.quiet,
+       page.wait_reason, page.wake_source, page.snoozed_until, page.external_links, page.external_taint,
+       page.goal_id, page.parent_work_item_id, page.deliverables_json, page.waiting_watchdog_notified_at
+FROM (
+    (
+        SELECT wi.*,
+               CASE WHEN wi.task_execution_status IN ('running', 'waiting_for_approval') THEN 0
+                    WHEN wi.state IN ('in_progress', 'waiting') THEN 1
+                    WHEN wi.state = 'open' THEN 2 ELSE 3 END AS sort_rank
+        FROM candidate_ids c
+        CROSS JOIN LATERAL (
+            SELECT wi.* FROM work_items wi
+            WHERE wi.id = c.work_item_id AND wi.tenant_id = sqlc.arg(tenant_id)::text
+              AND (sqlc.arg(include_archived)::boolean OR wi.archived_at IS NULL)
+              AND (NOT sqlc.arg(has_cursor)::boolean OR (
+                  CASE WHEN wi.task_execution_status IN ('running', 'waiting_for_approval') THEN 0
+                       WHEN wi.state IN ('in_progress', 'waiting') THEN 1 WHEN wi.state = 'open' THEN 2 ELSE 3 END > sqlc.arg(cursor_rank)::int
+                  OR (CASE WHEN wi.task_execution_status IN ('running', 'waiting_for_approval') THEN 0
+                           WHEN wi.state IN ('in_progress', 'waiting') THEN 1 WHEN wi.state = 'open' THEN 2 ELSE 3 END = sqlc.arg(cursor_rank)::int
+                      AND (wi.updated_at, wi.id) < (sqlc.arg(cursor_updated_at)::timestamptz, sqlc.arg(cursor_id)::text))))
+        ) wi
+        WHERE (SELECT is_small FROM candidate_probe)
+        ORDER BY sort_rank ASC, wi.updated_at DESC, wi.id DESC
+        LIMIT sqlc.arg(page_limit)::int
+    )
+    UNION ALL
+    (
+        SELECT wi.*,
+               CASE WHEN wi.task_execution_status IN ('running', 'waiting_for_approval') THEN 0
+                    WHEN wi.state IN ('in_progress', 'waiting') THEN 1
+                    WHEN wi.state = 'open' THEN 2 ELSE 3 END AS sort_rank
+        FROM work_items wi
+        WHERE NOT (SELECT is_small FROM candidate_probe)
+          AND wi.tenant_id = sqlc.arg(tenant_id)::text
+          AND (sqlc.arg(include_archived)::boolean OR wi.archived_at IS NULL)
+          AND EXISTS (SELECT 1 FROM candidate_ids c WHERE c.work_item_id = (wi.id || ''))
+          AND (NOT sqlc.arg(has_cursor)::boolean OR (
+              CASE WHEN wi.task_execution_status IN ('running', 'waiting_for_approval') THEN 0
+                   WHEN wi.state IN ('in_progress', 'waiting') THEN 1 WHEN wi.state = 'open' THEN 2 ELSE 3 END > sqlc.arg(cursor_rank)::int
+              OR (CASE WHEN wi.task_execution_status IN ('running', 'waiting_for_approval') THEN 0
+                       WHEN wi.state IN ('in_progress', 'waiting') THEN 1 WHEN wi.state = 'open' THEN 2 ELSE 3 END = sqlc.arg(cursor_rank)::int
+                  AND (wi.updated_at, wi.id) < (sqlc.arg(cursor_updated_at)::timestamptz, sqlc.arg(cursor_id)::text))))
+        ORDER BY sort_rank ASC, wi.updated_at DESC, wi.id DESC
+        LIMIT sqlc.arg(page_limit)::int
+    )
+) page
+ORDER BY page.sort_rank ASC, page.updated_at DESC, page.id DESC
 LIMIT sqlc.arg(page_limit)::int;
 
 -- name: ListVisibleRoomDisplayNamesForHuman :many
@@ -585,20 +640,22 @@ SELECT r.id,
        END::text AS display_name
 FROM rooms r
 JOIN actors caller
-  ON caller.tenant_id = r.tenant_id
- AND caller.account_id = sqlc.arg(account_id)::text
- AND caller.kind = 'human'
+  ON caller.tenant_id = r.tenant_id AND caller.account_id = sqlc.arg(account_id)::text AND caller.kind = 'human'
+ AND NOT EXISTS (
+     SELECT 1 FROM enterprise_memberships em
+     WHERE em.tenant_id = caller.tenant_id AND em.status IN ('suspended', 'offboarded')
+       AND (em.actor_id = caller.id OR (caller.account_id IS NOT NULL AND em.account_id = caller.account_id))
+ )
 JOIN rooms access_room
-  ON access_room.id = COALESCE(r.parent_room_id, r.id)
- AND access_room.deleted_at IS NULL
-JOIN room_members membership
-  ON membership.room_id = access_room.id
- AND membership.actor_id = caller.id
+  ON access_room.id = COALESCE(r.parent_room_id, r.id) AND access_room.tenant_id = r.tenant_id
+ AND access_room.deleted_at IS NULL AND access_room.deletion_started_at IS NULL AND access_room.parent_room_id IS NULL
+JOIN active_room_members membership
+  ON membership.room_id = access_room.id AND membership.tenant_id = r.tenant_id AND membership.actor_id = caller.id
 LEFT JOIN actors peer
-  ON peer.id = r.direct_agent_actor_id
- AND peer.tenant_id = r.tenant_id
-WHERE r.tenant_id = sqlc.arg(tenant_id)::text
-  AND r.deleted_at IS NULL
+  ON peer.id = r.direct_agent_actor_id AND peer.tenant_id = r.tenant_id
+WHERE r.tenant_id = sqlc.arg(tenant_id)::text AND r.deleted_at IS NULL AND r.deletion_started_at IS NULL
+  AND (r.side_chat_kind <> 'btw' OR r.owner_human_actor_id = caller.id)
+  AND room_actor_participating(access_room.id, caller.id)
   AND r.id = ANY(sqlc.arg(room_ids)::text[]);
 
 -- name: ListWorkItemAssigneeDirectRooms :many
@@ -611,7 +668,7 @@ JOIN agent_registrations registration
 JOIN rooms direct
   ON direct.tenant_id = assignment.tenant_id
  AND direct.direct_agent_actor_id = assignment.actor_id
- AND direct.direct_human_actor_id = registration.created_by_actor_id
+ AND direct.direct_human_actor_id = COALESCE(registration.user_artifact_owner_actor_id, registration.represented_human_actor_id, registration.created_by_actor_id)
  AND direct.deletion_started_at IS NULL
  AND direct.deleted_at IS NULL
 JOIN active_room_members member
@@ -628,7 +685,7 @@ FROM agent_registrations registration
 JOIN rooms direct
   ON direct.tenant_id = registration.tenant_id
  AND direct.direct_agent_actor_id = registration.actor_id
- AND direct.direct_human_actor_id = registration.created_by_actor_id
+ AND direct.direct_human_actor_id = COALESCE(registration.user_artifact_owner_actor_id, registration.represented_human_actor_id, registration.created_by_actor_id)
  AND direct.deletion_started_at IS NULL
  AND direct.deleted_at IS NULL
 JOIN active_room_members member
@@ -662,7 +719,7 @@ WHERE tenant_id = sqlc.arg(tenant_id)::text AND (
     JOIN rooms direct
       ON direct.tenant_id = assignment.tenant_id
      AND direct.direct_agent_actor_id = assignment.actor_id
-     AND direct.direct_human_actor_id = registration.created_by_actor_id
+     AND direct.direct_human_actor_id = COALESCE(registration.user_artifact_owner_actor_id, registration.represented_human_actor_id, registration.created_by_actor_id)
      AND direct.deletion_started_at IS NULL
      AND direct.deleted_at IS NULL
     JOIN active_room_members member
@@ -716,10 +773,10 @@ WHERE wi.tenant_id = sqlc.arg(tenant_id)::text
   AND wi.id = ANY(sqlc.arg(work_item_ids)::text[])
   AND (
       wi.created_by_actor_id = sqlc.arg(agent_actor_id)::text OR
-      EXISTS (SELECT 1 FROM work_item_assignments a WHERE a.work_item_id = wi.id AND a.actor_id = sqlc.arg(agent_actor_id)::text) OR
-      EXISTS (SELECT 1 FROM work_item_description_references r WHERE r.work_item_id = wi.id AND r.actor_id = sqlc.arg(agent_actor_id)::text) OR
-      EXISTS (SELECT 1 FROM work_item_comment_references r WHERE r.work_item_id = wi.id AND r.actor_id = sqlc.arg(agent_actor_id)::text) OR
-      EXISTS (SELECT 1 FROM work_item_access_grants g WHERE g.work_item_id = wi.id AND g.actor_id = sqlc.arg(agent_actor_id)::text)
+      EXISTS (SELECT 1 FROM work_item_assignments a WHERE a.work_item_id = wi.id AND a.tenant_id = wi.tenant_id AND a.actor_id = sqlc.arg(agent_actor_id)::text) OR
+      EXISTS (SELECT 1 FROM work_item_description_references r WHERE r.work_item_id = wi.id AND r.tenant_id = wi.tenant_id AND r.actor_id = sqlc.arg(agent_actor_id)::text) OR
+      EXISTS (SELECT 1 FROM work_item_comment_references r WHERE r.work_item_id = wi.id AND r.tenant_id = wi.tenant_id AND r.actor_id = sqlc.arg(agent_actor_id)::text) OR
+      EXISTS (SELECT 1 FROM work_item_access_grants g WHERE g.work_item_id = wi.id AND g.tenant_id = wi.tenant_id AND g.actor_id = sqlc.arg(agent_actor_id)::text)
   )
 ORDER BY wi.number ASC, wi.id ASC;
 
@@ -739,10 +796,10 @@ WHERE wi.tenant_id = sqlc.arg(tenant_id)::text
   AND wi.archived_at IS NULL
   AND (
       wi.created_by_actor_id = sqlc.arg(agent_actor_id)::text OR
-      EXISTS (SELECT 1 FROM work_item_assignments a WHERE a.work_item_id = wi.id AND a.actor_id = sqlc.arg(agent_actor_id)::text) OR
-      EXISTS (SELECT 1 FROM work_item_description_references r WHERE r.work_item_id = wi.id AND r.actor_id = sqlc.arg(agent_actor_id)::text) OR
-      EXISTS (SELECT 1 FROM work_item_comment_references r WHERE r.work_item_id = wi.id AND r.actor_id = sqlc.arg(agent_actor_id)::text) OR
-      EXISTS (SELECT 1 FROM work_item_access_grants g WHERE g.work_item_id = wi.id AND g.actor_id = sqlc.arg(agent_actor_id)::text)
+      EXISTS (SELECT 1 FROM work_item_assignments a WHERE a.work_item_id = wi.id AND a.tenant_id = wi.tenant_id AND a.actor_id = sqlc.arg(agent_actor_id)::text) OR
+      EXISTS (SELECT 1 FROM work_item_description_references r WHERE r.work_item_id = wi.id AND r.tenant_id = wi.tenant_id AND r.actor_id = sqlc.arg(agent_actor_id)::text) OR
+      EXISTS (SELECT 1 FROM work_item_comment_references r WHERE r.work_item_id = wi.id AND r.tenant_id = wi.tenant_id AND r.actor_id = sqlc.arg(agent_actor_id)::text) OR
+      EXISTS (SELECT 1 FROM work_item_access_grants g WHERE g.work_item_id = wi.id AND g.tenant_id = wi.tenant_id AND g.actor_id = sqlc.arg(agent_actor_id)::text)
   )
 ORDER BY wi.number ASC, wi.id ASC;
 
@@ -792,6 +849,22 @@ RETURNING id, work_item_id, tenant_id, kind, actor_id, from_state, to_state,
 SELECT now()::timestamptz;
 
 -- name: ListStrandedWaitingWorkItemsForWatchdog :many
+-- Stream due waiting Work Items in index order and split reminder anti-joins so
+-- direct work_item_id lookups and partial once_wait indexes replace tenant-wide
+-- cross-filtering while leaving lazy CTEs unexecuted when no item is due.
+WITH active_work_item_snoozes AS MATERIALIZED (
+    SELECT DISTINCT s.tenant_id, s.item_id
+    FROM needs_you_inbox_snoozes s
+    WHERE sqlc.arg(cutoff)::timestamptz IS NOT NULL
+      AND s.item_kind = 'work_item'
+      AND s.snoozed_until > sqlc.arg(now)::timestamptz
+),
+active_once_wait_reminders AS MATERIALIZED (
+    SELECT rr.tenant_id, rr.room_id, rr.wait_event_source, rr.wait_event_key
+    FROM room_reminders rr
+    WHERE rr.cadence_kind = 'once_wait' AND rr.enabled AND rr.work_item_id IS NULL
+      AND (rr.next_run_at IS NULL OR rr.next_run_at > sqlc.arg(now)::timestamptz)
+)
 SELECT wi.id, wi.tenant_id, wi.number, wi.title, wi.wait_reason, wi.wake_source,
        wi.created_by_actor_id, wi.updated_at
 FROM work_items wi
@@ -802,41 +875,33 @@ WHERE wi.archived_at IS NULL
   AND (wi.snoozed_until IS NULL OR wi.snoozed_until <= sqlc.arg(now)::timestamptz)
   AND COALESCE(wi.wake_source, '') <> 'quota_reset'
   AND NOT EXISTS (
-      SELECT 1 FROM needs_you_inbox_snoozes s
-      WHERE s.tenant_id = wi.tenant_id
-        AND s.item_kind = 'work_item'
-        AND s.item_id = wi.id
-        AND s.snoozed_until > sqlc.arg(now)::timestamptz
+      SELECT 1 FROM active_work_item_snoozes s
+      WHERE s.tenant_id = wi.tenant_id AND s.item_id = wi.id
   )
   AND NOT EXISTS (
       SELECT 1 FROM room_reminders rr
-      WHERE rr.tenant_id = wi.tenant_id
-        AND rr.enabled
+      WHERE rr.tenant_id = wi.tenant_id AND rr.work_item_id = wi.id AND rr.enabled
         AND (rr.next_run_at IS NULL OR rr.next_run_at > sqlc.arg(now)::timestamptz)
-        AND (
-            rr.work_item_id = wi.id
-            OR (
-                rr.work_item_id IS NULL
-                AND rr.cadence_kind = 'once_wait'
-                AND (
-                    rr.wait_event_key = wi.id
-                    OR (
-                        wi.wake_source IS NOT NULL
-                        AND EXISTS (
-                            SELECT 1 FROM work_item_room_links link
-                            WHERE link.work_item_id = wi.id
-                              AND link.tenant_id = wi.tenant_id
-                              AND link.room_id = rr.room_id
-                        )
-                        AND (
-                            rr.wait_event_source = wi.wake_source
-                            OR rr.wait_event_key = wi.wake_source
-                            OR (COALESCE(rr.wait_event_source, '') || ':' || COALESCE(rr.wait_event_key, '')) = wi.wake_source
-                        )
-                    )
-                )
+  )
+  AND NOT EXISTS (
+      SELECT 1 FROM active_once_wait_reminders rr
+      WHERE rr.tenant_id = wi.tenant_id AND rr.wait_event_key = wi.id
+  )
+  AND (
+      wi.wake_source IS NULL
+      OR NOT EXISTS (
+          SELECT 1 FROM active_once_wait_reminders rr
+          WHERE rr.tenant_id = wi.tenant_id
+            AND (
+                rr.wait_event_source = wi.wake_source
+                OR rr.wait_event_key = wi.wake_source
+                OR (COALESCE(rr.wait_event_source, '') || ':' || COALESCE(rr.wait_event_key, '')) = wi.wake_source
             )
-        )
+            AND EXISTS (
+                SELECT 1 FROM work_item_room_links link
+                WHERE link.work_item_id = wi.id AND link.tenant_id = wi.tenant_id AND link.room_id = rr.room_id
+            )
+      )
   )
 ORDER BY wi.updated_at ASC, wi.id ASC
 LIMIT sqlc.arg(batch_limit)::int;
@@ -906,13 +971,13 @@ JOIN actors agent
  AND agent.tenant_id = reg.tenant_id
  AND agent.kind = 'agent'
 JOIN actors sponsor
-  ON sponsor.id = reg.created_by_actor_id
+  ON sponsor.id = COALESCE(reg.user_artifact_owner_actor_id, reg.represented_human_actor_id, reg.created_by_actor_id)
  AND sponsor.tenant_id = reg.tenant_id
  AND sponsor.kind = 'human'
 LEFT JOIN rooms direct
   ON direct.tenant_id = reg.tenant_id
  AND direct.direct_agent_actor_id = reg.actor_id
- AND direct.direct_human_actor_id = reg.created_by_actor_id
+ AND direct.direct_human_actor_id = COALESCE(reg.user_artifact_owner_actor_id, reg.represented_human_actor_id, reg.created_by_actor_id)
  AND direct.deletion_started_at IS NULL
  AND direct.deleted_at IS NULL
  AND direct.archived_at IS NULL

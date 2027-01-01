@@ -297,7 +297,7 @@ export function OpenKitchenCursorOverlay({
   return (
     <div
       aria-hidden="true"
-      className="pointer-events-none absolute z-10 -translate-x-1/2 -translate-y-1/2 transition-all duration-200 ease-out motion-reduce:transition-none"
+      className="pointer-events-none absolute z-10 -translate-x-1/2 -translate-y-1/2 transition-[top,left] duration-(--app-micro-duration) ease-(--app-emphasized-curve) motion-reduce:transition-none"
       data-testid="open-kitchen-cursor-highlight"
       style={{ left: `${leftPct}%`, top: `${topPct}%` }}
     >

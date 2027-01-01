@@ -130,6 +130,14 @@ public final class LingerAppStore {
     }
     var closedSessions: [String: Set<String>] = [:]
     var draftReplies: [String: MessageDTO] = [:]
+    public var inlineQuotesByRoom: [String: [InlineQuoteProvenance]] = [:]
+    public var retractedNoticesByRoom: [String: RetractedQuoteNoticeState] = [:]
+    public var retractedMessageIdsByRoom: [String: Set<String>] = [:]
+    public var targetComputers: [TargetComputerOptionDTO] = []
+    public var targetComputersLoaded: Bool = false
+    public var targetComputerByRoom: [String: String] = [:]
+    public var targetComputerErrorByRoom: [String: String] = [:]
+    public var targetComputerNoticeDismissedByRoom: Set<String> = []
     var newSessionActorID: String?
     public var roomDetailsById: [String: RoomDetailScopeDTO] = [:] {
         didSet {
@@ -320,11 +328,18 @@ public final class LingerAppStore {
     internal var activeVoiceWorkspaceLease: ActiveVoiceWorkspaceLease?
     public private(set) var companionSurfacesController: CompanionSurfacesController
     public private(set) var worldRadioController: WorldRadioController
+    public private(set) var personalPulseController: PersonalPulseController
+    public private(set) var voiceVocabularyController: VoiceVocabularyController
+    public var pulseShowQuickIdeaSheet: Bool = false
+    public var pulseQuickIdeaSheetWorkspace: WorkspaceLease?
+    public var pulseShowPreferencesSheet: Bool = false
+    public var pulsePreferencesSheetWorkspace: WorkspaceLease?
     public var commuteCreationTarget: (roomId: String, messageId: String)?
     public var debugOpenPinnedCardEditor: Bool = false
 
     // Wave 9 Deep Settings, Experimental Features (Labs), APNs, Widgets, Live Activity, EdgeBridge & Share state
     public private(set) var settingsDepthController: SettingsDepthController
+    public private(set) var edgeStreamController: EdgeOfflineStreamController
     public let experimentalFeaturesStore: ExperimentalFeaturesStore
     public var experimentalFeaturesSession: ExperimentalFeaturesSession
     public let apnsManager: APNsNotificationManager
@@ -383,7 +398,8 @@ public final class LingerAppStore {
         lockAuthenticator: any BiometricAuthenticating = LocalAuthenticationAuthenticator(),
         lockStorage: any KeyValueStorage = UserDefaultsKeyValueStorage(suiteName: "dev.oldwinter.lingerx.ios.applock_v1"),
         draftsSecretStore: any SecretStore = KeychainSecretStore(service: "dev.oldwinter.lingerx.ios.drafts"),
-        bonjourBrowser: BonjourHostBrowser = BonjourHostBrowser()
+        bonjourBrowser: BonjourHostBrowser = BonjourHostBrowser(),
+        apnsManager: APNsNotificationManager? = nil
     ) {
         self.bridge = bridge
         self.launchConfig = launchConfig
@@ -502,6 +518,20 @@ public final class LingerAppStore {
             isDemoMode: { launchConfig.demoMode },
             languageProvider: { launchConfig.initialLanguage ?? .system }
         )
+        self.personalPulseController = PersonalPulseController(
+            bridge: bridge,
+            workspaceProvider: { nil },
+            isDemoMode: { launchConfig.demoMode },
+            isOffline: { launchConfig.simulateOffline },
+            languageProvider: { launchConfig.initialLanguage ?? .system }
+        )
+        self.voiceVocabularyController = VoiceVocabularyController(
+            bridge: bridge,
+            workspaceProvider: { nil },
+            isDemoMode: { launchConfig.demoMode },
+            isOffline: { launchConfig.simulateOffline },
+            languageProvider: { launchConfig.initialLanguage ?? .system }
+        )
         let labsStore = ExperimentalFeaturesStore()
         self.experimentalFeaturesStore = labsStore
         self.experimentalFeaturesSession = labsStore.bind(core: initialCore)
@@ -509,7 +539,13 @@ public final class LingerAppStore {
             bridge: bridge,
             toastHandler: { _ in }
         )
-        self.apnsManager = APNsNotificationManager()
+        self.edgeStreamController = EdgeOfflineStreamController(
+            bridge: bridge,
+            workspaceProvider: { nil },
+            epochProvider: { 0 },
+            isDemoMode: { launchConfig.demoMode }
+        )
+        self.apnsManager = apnsManager ?? APNsNotificationManager()
         self.edgeBridgeController = EdgeBridgeHostController()
         self.widgetSnapshotStore = AppGroupWidgetSnapshotStore()
         self.shareHandoffStore = ShareHandoffStore()
@@ -730,6 +766,28 @@ public final class LingerAppStore {
                 self?.showToast(message, isError: isError)
             }
         )
+        self.personalPulseController = PersonalPulseController(
+            bridge: bridge,
+            workspaceProvider: { [weak self] in self?.currentWorkspace },
+            onWorkspaceChanged: { [weak self] in self?.retireWorkspaceContent() },
+            isDemoMode: { [weak self] in self?.core.demoMode ?? launchConfig.demoMode },
+            isOffline: { [weak self] in self?.isEffectivelyOffline ?? false },
+            languageProvider: { [weak self] in self?.languagePreference ?? .system },
+            onToast: { [weak self] message, isError in
+                self?.showToast(message, isError: isError)
+            }
+        )
+        self.voiceVocabularyController = VoiceVocabularyController(
+            bridge: bridge,
+            workspaceProvider: { [weak self] in self?.currentWorkspace },
+            onWorkspaceChanged: { [weak self] in self?.retireWorkspaceContent() },
+            isDemoMode: { [weak self] in self?.core.demoMode ?? launchConfig.demoMode },
+            isOffline: { [weak self] in self?.isEffectivelyOffline ?? false },
+            languageProvider: { [weak self] in self?.languagePreference ?? .system },
+            onToast: { [weak self] message, isError in
+                self?.showToast(message, isError: isError)
+            }
+        )
         focus.registerHandlers(
             pauseWorldRadio: { [weak self] in
                 self?.worldRadioController.pauseForAudioFocus() ?? false
@@ -746,6 +804,13 @@ public final class LingerAppStore {
             toastHandler: { [weak self] message in
                 self?.showToast(message)
             }
+        )
+        self.edgeStreamController = EdgeOfflineStreamController(
+            bridge: bridge,
+            workspaceProvider: { [weak self] in self?.currentWorkspace },
+            epochProvider: { [weak self] in self?.workspaceEpoch ?? 0 },
+            isDemoMode: { [weak self] in self?.core.demoMode ?? launchConfig.demoMode },
+            onWorkspaceChanged: { [weak self] in self?.retireWorkspaceContent() }
         )
         self.liveActivityController = LiveActivityBridgeController(
             syncGrant: { [weak self] token, tokenKind, activityId in
@@ -1190,6 +1255,7 @@ public final class LingerAppStore {
                    launchConfig.initialLanguage == nil || languagePreference == prefLang
                 {
                     languagePreference = prefLang
+                    apnsManager.refreshLocalizedCategoriesIfNeeded(language: prefLang)
                 }
 
                 let sanitizedErr = CoreErrorSanitizer.sanitize(decodedCore.transientError)
@@ -1705,6 +1771,7 @@ public final class LingerAppStore {
         clearWave3TransientChatState()
         clearWave8VoiceAndCompanionState()
         settingsDepthController.resetForScopeChange()
+        edgeStreamController.resetForScopeChange()
         hostProbes.removeAll()
         simulatedOfflineOverride = false
 
@@ -2031,6 +2098,7 @@ public final class LingerAppStore {
         roomsScope = RoomsScopeDTO()
         liveScope = LiveScopeDTO()
         libraryScope = LibraryScopeDTO()
+        edgeStreamController.resetForScopeChange()
         pinProbe = nil
         deepLinkGate.cancelPendingPair()
         connectReturnRoute = nil
@@ -2066,6 +2134,7 @@ public final class LingerAppStore {
     public func setLanguage(_ next: AppLanguagePreference) async {
         languagePreference = next
         core.prefs.language = next.rawValue
+        apnsManager.refreshLocalizedCategoriesIfNeeded(language: next)
         _ = await bridge.dispatch(
             type: "prefs.setLanguage",
             payload: .object(["language": .string(next.rawValue)])
@@ -2445,6 +2514,10 @@ public final class LingerAppStore {
                     await self.handleWave7DirtyScopes(legacyDirty)
                 case "terminals.output":
                     self.handleWave7TerminalOutputEvent(envelope.data)
+                case "message.retracted":
+                    self.handleMessageRetractedEvent(envelope.data)
+                case "edge.stream":
+                    self.handleEdgeStreamEvent(envelope.data)
                 case "route.changed":
                     if let ev = try? envelope.data?.decode(RouteEventDTO.self),
                        ev.kind == "upgrade",

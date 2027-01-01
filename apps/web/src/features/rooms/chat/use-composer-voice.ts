@@ -4,7 +4,7 @@ import type { TeamHubVoiceLiveTurnMarker } from "@/features/teamhub/teamhub-type
 import type { TeamHubMessage } from "@/features/teamhub/teamhub-types";
 import { translate } from "@/i18n/language";
 import { composerMessages } from "./composer.messages";
-import type { MessageComposition } from "./message-composer";
+import type { MessageComposition } from "./message-composition";
 import { lookupMentionToken } from "./message-mentions";
 import {
   type ComposerDraft,
@@ -15,6 +15,7 @@ import {
 } from "./use-composer-draft";
 import type { ComposerSend } from "./use-composer-send";
 import { useOptionalVoiceMaterials } from "./voice-mode/voice-materials-context";
+import type { ActiveRunVoiceDraft } from "./voice-mode/active-run-voice-steer.types";
 import {
   isReferenceOnlyDraft,
   withVoiceMaterials,
@@ -65,6 +66,10 @@ export function useComposerVoiceState(
 export type ComposerVoiceState = ReturnType<typeof useComposerVoiceState>;
 
 export interface ComposerVoiceTurnInput {
+  agentWorking?: boolean;
+  disabled?: boolean;
+  sendBlocked?: boolean;
+  submitting?: boolean;
   draft: ComposerDraft;
   isVoiceDraftCurrent?: (expectedText: string) => boolean;
   onSend: (
@@ -83,6 +88,10 @@ export interface ComposerVoiceTurnInput {
  * this composer to the shared Voice Mode session for its Room.
  */
 export function useComposerVoiceTurn({
+  agentWorking = false,
+  disabled = false,
+  sendBlocked = false,
+  submitting = false,
   draft: {
     body,
     bodyRef,
@@ -111,6 +120,8 @@ export function useComposerVoiceTurn({
   },
   voiceModeTarget,
 }: ComposerVoiceTurnInput) {
+  const [activeRunVoiceDraft, setActiveRunVoiceDraft] =
+    useState<ActiveRunVoiceDraft>();
   function prepareVoiceTurn(text: string, eventId: string) {
     const prefix = voicePrefixRef.current;
     const references =
@@ -166,6 +177,21 @@ export function useComposerVoiceTurn({
         );
         if (snapshot.body.length > TEAMHUB_MESSAGE_MAX_LENGTH)
           throw new Error(messageLengthError());
+        if (agentWorking) {
+          if (activeRunVoiceDraft) {
+            for (const material of activeRunVoiceDraft.materials)
+              claimedMaterialIds.current.delete(material.id);
+          }
+          snapshot = { ...snapshot, deliveryMode: "steer" };
+          setActiveRunVoiceDraft({
+            body: snapshot.body,
+            composition: snapshot,
+            materials,
+          });
+          updateBody("");
+          onQueued?.();
+          return;
+        }
         await authorizeVoiceMaterials(materials);
         // The outbox shows the turn synchronously; the live words it replaces
         // leave in that same render instead of after the server's answer.
@@ -189,6 +215,48 @@ export function useComposerVoiceTurn({
         voiceMaterials?.remove(material.id);
       }
     };
+  }
+
+  function updateActiveRunVoiceDraft(body: string) {
+    setActiveRunVoiceDraft((current) => {
+      if (!current) return current;
+      const next = { ...current.composition, body };
+      return { ...current, body, composition: next };
+    });
+  }
+
+  async function confirmActiveRunVoiceDraft() {
+    const current = activeRunVoiceDraft;
+    if (!current) return false;
+    if (
+      !agentWorking ||
+      disabled ||
+      sendBlocked ||
+      submitting ||
+      !current.body.trim() ||
+      current.body.length > TEAMHUB_MESSAGE_MAX_LENGTH
+    )
+      return false;
+    await authorizeVoiceMaterials(current.materials);
+    const sending = onSend(current.composition);
+    if (sending === false || (await sending) === false)
+      throw new Error(translate(composerMessages.messageNotSent));
+    for (const material of current.materials) {
+      claimedMaterialIds.current.delete(material.id);
+      voiceMaterials?.remove(material.id);
+    }
+    updateBody("");
+    setActiveRunVoiceDraft(undefined);
+    return true;
+  }
+
+  function cancelActiveRunVoiceDraft() {
+    const current = activeRunVoiceDraft;
+    if (!current) return;
+    updateBody(current.body);
+    for (const material of current.materials)
+      claimedMaterialIds.current.delete(material.id);
+    setActiveRunVoiceDraft(undefined);
   }
 
   function updateVoiceMode(next: VoiceModePresentation) {
@@ -233,6 +301,34 @@ export function useComposerVoiceTurn({
   });
   const bindVoiceSession = voiceSession?.bind;
   const voiceRoomId = voiceModeTarget?.roomId;
+  useEffect(() => {
+    if (!agentWorking && activeRunVoiceDraft) {
+      updateBody(activeRunVoiceDraft.body);
+      for (const material of activeRunVoiceDraft.materials)
+        claimedMaterialIds.current.delete(material.id);
+      setActiveRunVoiceDraft(undefined);
+    }
+  }, [activeRunVoiceDraft, agentWorking, claimedMaterialIds, updateBody]);
+  const previousVoiceRoomId = useRef(voiceRoomId);
+  useEffect(() => {
+    if (
+      previousVoiceRoomId.current !== undefined &&
+      previousVoiceRoomId.current !== voiceRoomId
+    ) {
+      setActiveRunVoiceDraft(undefined);
+      claimedMaterialIds.current.clear();
+      voicePrefixRef.current = "";
+      voicePrefixReferencesRef.current = undefined;
+      voiceModeSourceRef.current = undefined;
+    }
+    previousVoiceRoomId.current = voiceRoomId;
+  }, [
+    claimedMaterialIds,
+    voiceModeSourceRef,
+    voicePrefixReferencesRef,
+    voicePrefixRef,
+    voiceRoomId,
+  ]);
   // Bind only by Room identity; the ref carries the latest callbacks.
   useEffect(() => {
     if (!bindVoiceSession || !voiceRoomId) return;
@@ -244,7 +340,11 @@ export function useComposerVoiceTurn({
   }, [bindVoiceSession, voiceRoomId]);
 
   return {
+    activeRunVoiceDraft,
+    cancelActiveRunVoiceDraft,
+    confirmActiveRunVoiceDraft,
     updateVoiceMode,
+    updateActiveRunVoiceDraft,
     prepareVoiceTurn,
     voiceModeEmpty:
       !currentReferences.unresolvedDocuments.length &&

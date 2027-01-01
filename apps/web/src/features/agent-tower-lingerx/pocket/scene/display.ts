@@ -1,6 +1,10 @@
 import * as T from "three";
 import { disposeTree, texture } from "../../geometry";
-import { loadFigure } from "../figure-model";
+import {
+  loadFigure,
+  type FigureCache,
+  type FigureInstance,
+} from "../figure-model";
 
 // Fit the rotated sculpture, including off-centre instruments and little feet.
 // Use actual vertices, not the rotated corners of the unposed bounding box.
@@ -122,9 +126,16 @@ export function releaseMaps(root: T.Group) {
 export class DeskDisplay {
   readonly root = new T.Group();
   readonly stand = new T.Group();
-  private mount: Mount;
+  private mount?: Mount;
+  private figureCache?: FigureCache;
+  private cachedWanted?: string;
+  private cachedInstance?: FigureInstance;
+  private cachedAbort?: AbortController;
+  private invalidate: () => void;
   private cup?: T.Object3D;
-  constructor(invalidate: () => void) {
+  constructor(invalidate: () => void, figureCache?: FigureCache) {
+    this.invalidate = invalidate;
+    this.figureCache = figureCache;
     const shade = contactShadows(this.root);
     shade(-0.91, 1.07, 0.93, 0.46, 0.45);
     shade(0, 1.07, 0.63, 1.24, 0.49);
@@ -143,15 +154,52 @@ export class DeskDisplay {
     this.stand.position.set(-0.535, 1.084, 0.951);
     this.stand.add(foot, shade(0, 0, 0, 0.26, 0.216));
     this.root.add(this.stand);
-    this.mount = new Mount(this.stand, fitDesk, invalidate);
+    if (!figureCache) {
+      this.mount = new Mount(this.stand, fitDesk, invalidate);
+    }
+  }
+  private showCached(id?: string) {
+    if (this.cachedWanted === id) return;
+    this.cachedWanted = id;
+    this.cachedAbort?.abort();
+    this.cachedAbort = undefined;
+    if (this.cachedInstance) {
+      this.cachedInstance.release();
+      this.cachedInstance = undefined;
+    }
+    if (!id || !this.figureCache) return;
+    const controller = new AbortController();
+    this.cachedAbort = controller;
+    void this.figureCache
+      .instantiate(id, { priority: 120, signal: controller.signal })
+      .then((instance) => {
+        if (controller.signal.aborted || this.cachedWanted !== id) {
+          instance.release();
+          return;
+        }
+        instance.root.rotation.y = 0.09;
+        instance.root.scale.setScalar(instance.bounds.deskScale);
+        instance.root.position.copy(instance.bounds.deskOffset);
+        this.cachedInstance = instance;
+        this.stand.add(instance.root);
+        this.invalidate();
+      })
+      .catch(() => {
+        // Keep the ceramic cup visible until another figure loads.
+      });
   }
   show(cup?: T.Object3D, figure?: string) {
     if (this.cup && !cup) releaseMaps(this.root);
     if (this.cup && this.cup !== cup) this.cup.visible = true;
     this.cup = cup;
-    this.mount.show(cup ? figure : undefined);
+    const targetFigure = cup ? figure : undefined;
+    if (this.figureCache) this.showCached(targetFigure);
+    else this.mount?.show(targetFigure);
+    const ready = this.figureCache
+      ? !!this.cachedInstance
+      : !!this.mount?.ready;
     this.root.visible = !!cup;
-    this.stand.visible = this.mount.ready;
+    this.stand.visible = ready;
     if (cup) {
       this.root.position.copy(cup.position);
       if (this.root.parent !== cup.parent) cup.parent!.add(this.root);

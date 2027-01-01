@@ -18,6 +18,12 @@ import { cn } from "@/lib/cn";
 
 import { ComparisonBar, type ComparisonBarItem } from "../viz/comparison-bar";
 import { CountdownRing } from "../viz/countdown-ring";
+import {
+  buildUniqueCheckupKeys,
+  normalizeLocalHealthMetricDeltas,
+  normalizeLocalHealthSnapshots,
+  normalizeLocalHealthVerification,
+} from "./checkup-normalize";
 import type {
   LocalHealthMetricDelta,
   LocalHealthTuningSnapshot,
@@ -91,7 +97,14 @@ function buildComparisonItems(
   language: ReturnType<typeof useTranslation>["language"],
 ): ComparisonBarItem[] {
   const items: ComparisonBarItem[] = [];
-  for (const delta of deltas.slice(0, 4)) {
+  const topDeltas = normalizeLocalHealthMetricDeltas(deltas).slice(0, 4);
+  const deltaKeys = buildUniqueCheckupKeys(
+    topDeltas.map((d) => d.metric_key),
+    "cmp",
+  );
+  for (let i = 0; i < topDeltas.length; i += 1) {
+    const delta = topDeltas[i]!;
+    const baseKey = deltaKeys[i] ?? `cmp:${i}`;
     const max = Math.max(delta.before_value, delta.after_value, 1);
     const label = resolveMetricLabel(delta.metric_key, t);
     const beforeDisplay = formatNumericWithUnit(
@@ -113,7 +126,7 @@ function buildComparisonItems(
           : "var(--telemetry-weights)";
     items.push(
       {
-        id: `${delta.metric_key}-before`,
+        id: `${baseKey}-before`,
         label: `${label} (${t(m.verificationBeforeLabel)})`,
         value: delta.before_value,
         max,
@@ -122,7 +135,7 @@ function buildComparisonItems(
         estimated: true,
       },
       {
-        id: `${delta.metric_key}-after`,
+        id: `${baseKey}-after`,
         label: `${label} (${t(m.verificationAfterLabel)})`,
         secondaryLabel: signed,
         value: delta.after_value,
@@ -152,23 +165,27 @@ export function CheckupVerificationLedger({
   );
   const [historyExpanded, setHistoryExpanded] = useState(false);
 
-  const safeSnapshots = Array.isArray(snapshots) ? snapshots : [];
-  if (!verification && safeSnapshots.length === 0) return null;
+  const safeSnapshots = normalizeLocalHealthSnapshots(snapshots);
+  const safeVerification = normalizeLocalHealthVerification(verification);
+  if (!safeVerification && safeSnapshots.length === 0) return null;
 
   const locale = formatLocale(language);
   const canOperate = viewerIsOwner && !offline;
-  const activeSnapshot = verification
-    ? findRollbackableSnapshot(safeSnapshots, verification.snapshot_id)
+  const activeSnapshot = safeVerification
+    ? findRollbackableSnapshot(safeSnapshots, safeVerification.snapshot_id)
     : findRollbackableSnapshot(safeSnapshots);
   const isRegressed = Boolean(
-    verification &&
-    (verification.verdict === "regressed" || verification.rollback_recommended),
+    safeVerification &&
+    (safeVerification.verdict === "regressed" ||
+      safeVerification.rollback_recommended),
   );
-  const isObserving = verification?.verdict === "collecting";
-  const verificationDeltas = Array.isArray(verification?.deltas)
-    ? verification.deltas
-    : [];
-  const comparisonItems = verification
+  const isObserving = safeVerification?.verdict === "collecting";
+  const verificationDeltas = safeVerification?.deltas ?? [];
+  const deltaChipKeys = buildUniqueCheckupKeys(
+    verificationDeltas.map((d) => d.metric_key),
+    "delta",
+  );
+  const comparisonItems = safeVerification
     ? buildComparisonItems(verificationDeltas, t, language)
     : [];
 
@@ -241,7 +258,7 @@ export function CheckupVerificationLedger({
         </h3>
       </div>
 
-      {verification ? (
+      {safeVerification ? (
         <div
           className={cn(
             "rounded-xl border p-3.5 transition-colors",
@@ -249,20 +266,20 @@ export function CheckupVerificationLedger({
               ? CHECKUP_DANGER_SURFACE_CLASS
               : "border-border bg-card",
           )}
-          data-verification-verdict={verification.verdict}
+          data-verification-verdict={safeVerification.verdict}
         >
           <div className="flex flex-wrap items-start justify-between gap-2.5">
             <div className="flex min-w-0 items-center gap-2">
               {isObserving ? (
                 <CountdownRing
                   ariaLabel={t(m.verificationObservingAria, {
-                    minTurns: verification.min_post_turns,
-                    turns: verification.post_valid_turns,
+                    minTurns: safeVerification.min_post_turns,
+                    turns: safeVerification.post_valid_turns,
                   })}
-                  remainingSeconds={verification.post_valid_turns}
+                  remainingSeconds={safeVerification.post_valid_turns}
                   size={22}
                   tone="progress"
-                  totalSeconds={verification.min_post_turns}
+                  totalSeconds={safeVerification.min_post_turns}
                 />
               ) : isRegressed ? (
                 <Icon
@@ -280,9 +297,9 @@ export function CheckupVerificationLedger({
               <div className="min-w-0">
                 <div className="flex flex-wrap items-center gap-1.5">
                   <p className="text-sm font-medium text-foreground">
-                    {verdictTitle(verification.verdict)}
+                    {verdictTitle(safeVerification.verdict)}
                   </p>
-                  {verification.auto_rollback_triggered ? (
+                  {safeVerification.auto_rollback_triggered ? (
                     <StatusPill tone="warning">
                       {t(m.verificationAutoRollbackBadge)}
                     </StatusPill>
@@ -291,9 +308,9 @@ export function CheckupVerificationLedger({
                 {isObserving ? (
                   <p className="mt-0.5 text-xs tabular-nums text-muted-foreground">
                     {t(m.verificationObservingDetail, {
-                      hours: remainingVerificationHours(verification),
-                      minTurns: verification.min_post_turns,
-                      turns: verification.post_valid_turns,
+                      hours: remainingVerificationHours(safeVerification),
+                      minTurns: safeVerification.min_post_turns,
+                      turns: safeVerification.post_valid_turns,
                     })}
                   </p>
                 ) : null}
@@ -323,10 +340,10 @@ export function CheckupVerificationLedger({
           {verificationDeltas.length > 0 ? (
             <div className="mt-3 space-y-2.5">
               <div className="flex flex-wrap gap-1.5">
-                {verificationDeltas.map((delta) => (
+                {verificationDeltas.map((delta, idx) => (
                   <span
                     className="inline-flex items-center gap-1 rounded-md border border-border/80 bg-muted/40 px-2 py-0.5 text-[11px] font-mono tabular-nums"
-                    key={delta.metric_key}
+                    key={deltaChipKeys[idx] ?? `delta:${idx}`}
                   >
                     <span className="text-muted-foreground">
                       {resolveMetricLabel(delta.metric_key, t)}
@@ -491,7 +508,8 @@ export function CheckupRollbackDialogs({
 
   return (
     <ModalDialog
-      closeOnBackdrop={!rollbackPending}
+      closeDisabled={rollbackPending}
+      closeOnBackdrop
       description={t(m.conflictManualDriftBody)}
       footer={
         <div className="flex flex-wrap items-center justify-end gap-2">
@@ -529,9 +547,7 @@ export function CheckupRollbackDialogs({
           </Button>
         </div>
       }
-      onClose={() => {
-        if (!rollbackPending) onCancel();
-      }}
+      onClose={onCancel}
       size="md"
       title={t(m.conflictManualDriftTitle)}
     >

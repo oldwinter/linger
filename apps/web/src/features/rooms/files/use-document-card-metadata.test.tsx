@@ -70,6 +70,34 @@ function wrapper({ children }: PropsWithChildren) {
   );
 }
 describe("Document card version metadata", () => {
+  it("reuses resolved metadata without rescanning unchanged messages", async () => {
+    const client = stubClient(getDocument, () => version("v1"));
+    const documents = [document];
+    const readSegments = vi.fn(() => [segment]);
+    const messages = [
+      {
+        get segments() {
+          return readSegments();
+        },
+      },
+    ];
+    const { result, rerender } = renderHook(
+      () => useDocumentCardMetadata(client, "tenant", documents, messages),
+      { wrapper },
+    );
+    await waitFor(() =>
+      expect(result.current.metadata.doc?.version?.filename).toBe(
+        "budget.xlsx",
+      ),
+    );
+    const before = result.current;
+    readSegments.mockClear();
+    rerender();
+    expect(readSegments).not.toHaveBeenCalled();
+    expect(result.current.metadata).toBe(before.metadata);
+    expect(result.current.loadingIds).toBe(before.loadingIds);
+  });
+
   it("reuses unchanged metadata while still reflecting a renamed Document", async () => {
     const client = stubClient(getDocument, () => version("v1"));
     const { result, rerender } = renderHook(

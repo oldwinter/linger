@@ -22,6 +22,16 @@ import {
   CHECKUP_TOGGLE_LINK_CLASS,
   ExternalCommandBlock,
 } from "./checkup-command-copy";
+import {
+  buildUniqueCheckupKeys,
+  normalizeLocalHealthEvidenceMetrics,
+  normalizeLocalHealthExternalHolders,
+  normalizeLocalHealthOverview,
+  normalizeLocalHealthParamDiffs,
+  normalizeLocalHealthSnapshots,
+  normalizeLocalHealthVerification,
+  normalizeSparklinePoints,
+} from "./checkup-normalize";
 import type {
   LocalHealthFinding,
   LocalHealthOverviewResponse,
@@ -127,13 +137,14 @@ export function CheckupExpertView({
   const { language, t } = useTranslation();
   const [secondaryExpanded, setSecondaryExpanded] = useState(false);
 
-  const report = overview.latest_report;
+  const safeOverview = normalizeLocalHealthOverview(overview) ?? overview;
+  const report = safeOverview.latest_report;
   const primaryFindings = activeReportFindings(report);
   const secondaryFindings = report
     ? rankFindings(report.secondary_findings ?? [])
     : [];
-  const canOperate = overview.viewer_is_owner && !offline;
-  const externalMode = readOnlyExternal || !overview.writable;
+  const canOperate = safeOverview.viewer_is_owner && !offline;
+  const externalMode = readOnlyExternal || !safeOverview.writable;
 
   const selectedWritable = primaryFindings.filter(
     (item) =>
@@ -156,7 +167,7 @@ export function CheckupExpertView({
       item.requires_reload ? Math.max(acc, item.estimated_reload_sec) : acc,
     0,
   );
-  const samplingProgress = overview.sampling_progress;
+  const samplingProgress = safeOverview.sampling_progress;
   const windowDays =
     typeof samplingProgress?.window_days === "number" &&
     Number.isFinite(samplingProgress.window_days) &&
@@ -179,15 +190,18 @@ export function CheckupExpertView({
     report?.primary_bottleneck_code || primaryFindings[0]?.bottleneck_code,
     t,
   );
-  const prioritizeVerification = Boolean(overview.active_verification);
+  const safeVerification = normalizeLocalHealthVerification(
+    safeOverview.active_verification,
+  );
+  const prioritizeVerification = Boolean(safeVerification);
   const bottleneckTone: "danger" | "neutral" | "success" | "warning" =
-    overview.status === "critical" || overview.status === "regressed"
+    safeOverview.status === "critical" || safeOverview.status === "regressed"
       ? "danger"
-      : overview.status === "advisory"
+      : safeOverview.status === "advisory"
         ? "warning"
         : "success";
 
-  const policyMode = overview.policy?.mode ?? "recommend_only";
+  const policyMode = safeOverview.policy?.mode ?? "recommend_only";
   const policyText =
     policyMode === "auto_safe"
       ? t(m.policyModeAutoSafe)
@@ -205,18 +219,30 @@ export function CheckupExpertView({
     const commands = isExternalFinding
       ? buildExternalEngineCommands(finding)
       : [];
-    const sparklinePoints = Array.isArray(finding.sparkline_points)
-      ? finding.sparkline_points
-      : [];
-    const evidenceMetrics = Array.isArray(finding.evidence_metrics)
-      ? finding.evidence_metrics
-      : [];
-    const externalHolders = Array.isArray(finding.external_holders)
-      ? finding.external_holders
-      : [];
-    const paramDiffs = Array.isArray(finding.param_diffs)
-      ? finding.param_diffs
-      : [];
+    const sparklinePoints = normalizeSparklinePoints(finding.sparkline_points);
+    const evidenceMetrics = normalizeLocalHealthEvidenceMetrics(
+      finding.evidence_metrics,
+    );
+    const externalHolders = normalizeLocalHealthExternalHolders(
+      finding.external_holders,
+    );
+    const paramDiffs = normalizeLocalHealthParamDiffs(finding.param_diffs);
+    const evidenceKeys = buildUniqueCheckupKeys(
+      evidenceMetrics.map((metric) => metric.key),
+      "metric",
+    );
+    const diffKeys = buildUniqueCheckupKeys(
+      paramDiffs.map(
+        (diff) => `${diff.layer}:${diff.knob_key}:${diff.target_id ?? ""}`,
+      ),
+      "diff",
+    );
+    const commandKeys = buildUniqueCheckupKeys(
+      commands.map(
+        (item) => `${item.engine}:${item.labelCode}:${item.command}`,
+      ),
+      "cmd",
+    );
     const sparklineColor =
       finding.severity === "critical"
         ? "var(--telemetry-bad)"
@@ -308,10 +334,10 @@ export function CheckupExpertView({
               />
             ) : null}
             <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
-              {evidenceMetrics.map((metric) => (
+              {evidenceMetrics.map((metric, idx) => (
                 <span
                   className="rounded-md border border-border/80 bg-card px-2 py-0.5 font-mono text-[11px] tabular-nums text-foreground"
-                  key={metric.key}
+                  key={evidenceKeys[idx] ?? `metric:${idx}`}
                 >
                   {formatEvidenceChip(metric, t, language)}
                 </span>
@@ -336,12 +362,12 @@ export function CheckupExpertView({
               {t(m.diffHeading)}
             </div>
             <div className="space-y-1">
-              {paramDiffs.map((diff) => {
+              {paramDiffs.map((diff, idx) => {
                 const formatted = formatParamDiffDisplay(diff);
                 return (
                   <div
                     className="overflow-hidden rounded-lg border border-border/75 font-mono text-[11px] tabular-nums"
-                    key={`${diff.layer}:${diff.knob_key}:${diff.target_id ?? ""}`}
+                    key={diffKeys[idx] ?? `diff:${idx}`}
                   >
                     <div className="flex flex-wrap items-center justify-between gap-2 bg-app-activity-diff-del-surface px-2.5 py-1 text-app-activity-diff-del">
                       <span className="min-w-0 break-all">
@@ -406,14 +432,14 @@ export function CheckupExpertView({
         {/* External engine read-only command or localized UI instruction block */}
         {isExternalFinding && commands.length > 0 ? (
           <div className="mt-3 space-y-2">
-            {commands.map((item) => (
+            {commands.map((item, idx) => (
               <ExternalCommandBlock
                 command={
                   item.kind === "ui_instruction"
                     ? resolveManualInstructionText(item, t)
                     : item.command
                 }
-                key={`${item.engine}:${item.labelCode}:${item.command}`}
+                key={commandKeys[idx] ?? `cmd:${idx}`}
                 kind={item.kind}
               />
             ))}
@@ -423,6 +449,7 @@ export function CheckupExpertView({
     );
   }
 
+  const safeSnapshots = normalizeLocalHealthSnapshots(safeOverview.snapshots);
   const verificationLedgerNode = (
     <CheckupVerificationLedger
       offline={offline}
@@ -431,9 +458,9 @@ export function CheckupExpertView({
       rollbackConflict={rollbackConflict}
       rollbackError={rollbackError}
       rollbackPending={rollbackPending}
-      snapshots={Array.isArray(overview.snapshots) ? overview.snapshots : []}
-      verification={overview.active_verification ?? null}
-      viewerIsOwner={overview.viewer_is_owner}
+      snapshots={safeSnapshots}
+      verification={safeVerification}
+      viewerIsOwner={safeOverview.viewer_is_owner}
     />
   );
 

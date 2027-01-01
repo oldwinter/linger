@@ -33,9 +33,25 @@ func syncDirectory(root *os.Root, relative string) error {
 	return file.Sync()
 }
 
-// singleLink reports whether a file has no other hard link that could name
-// content from outside its folder.
-func singleLink(info os.FileInfo) bool {
+// singleLinkFile reports whether file refers to a single-link regular file
+// using its already-open descriptor. It fails closed on any stat or metadata
+// error.
+func singleLinkFile(file *os.File) bool {
+	return checkSingleLinkFile(file, inspectUnixFileLinkState)
+}
+
+func inspectUnixFileLinkState(file *os.File) (openFileLinkState, error) {
+	info, err := file.Stat()
+	if err != nil {
+		return openFileLinkState{}, err
+	}
 	stat, ok := info.Sys().(*syscall.Stat_t)
-	return ok && stat.Nlink == 1
+	if !ok || stat == nil {
+		return openFileLinkState{}, errors.New("unix file link count is unavailable")
+	}
+	return openFileLinkState{
+		regular:      info.Mode().IsRegular(),
+		reparsePoint: info.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0,
+		linkCount:    toLinkCount(stat.Nlink),
+	}, nil
 }

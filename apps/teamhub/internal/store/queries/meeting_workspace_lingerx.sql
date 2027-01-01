@@ -1,6 +1,7 @@
 -- name: AuthorizeMeetingWorkspaceCapture :one
--- Authorizes a Human actor in tenant_id to access a capture session when they
--- created it or actively belong to its Room.
+-- Authorizes an active Human actor in tenant_id to access a non-hidden capture
+-- session in an active root Room or depth-1 Thread when they own the personal
+-- Room as creator or hold active non-departed membership above any rejoin floor.
 SELECT
     capture.id,
     capture.tenant_id,
@@ -48,23 +49,142 @@ JOIN public.rooms room
   ON room.id = capture.room_id
  AND room.tenant_id = capture.tenant_id
  AND room.deleted_at IS NULL
+ AND room.deletion_started_at IS NULL
+JOIN public.rooms access_room
+  ON access_room.id = COALESCE(room.parent_room_id, room.id)
+ AND access_room.tenant_id = room.tenant_id
+ AND access_room.parent_room_id IS NULL
+ AND access_room.deleted_at IS NULL
+ AND access_room.deletion_started_at IS NULL
 WHERE capture.id = sqlc.arg(capture_session_id)::text
   AND capture.tenant_id = sqlc.arg(tenant_id)::text
+  AND capture.hidden_at IS NULL
+  AND EXISTS (
+      SELECT 1
+      FROM public.actors owner_actor
+      WHERE owner_actor.id = sqlc.arg(owner_actor_id)::text
+        AND owner_actor.tenant_id = capture.tenant_id
+        AND owner_actor.kind = 'human'
+        AND NOT EXISTS (
+            SELECT 1
+            FROM public.enterprise_memberships em
+            WHERE em.tenant_id = owner_actor.tenant_id
+              AND em.account_id = owner_actor.account_id
+              AND em.status IN ('suspended', 'offboarded')
+        )
+  )
   AND (
-      capture.created_by_actor_id = sqlc.arg(owner_actor_id)::text
+      (
+          capture.created_by_actor_id = sqlc.arg(owner_actor_id)::text
+          AND (
+              access_room.direct_human_actor_id = sqlc.arg(owner_actor_id)::text
+              OR access_room.channel_human_actor_id = sqlc.arg(owner_actor_id)::text
+              OR (
+                  access_room.side_chat_kind = 'btw'
+                  AND access_room.owner_human_actor_id = sqlc.arg(owner_actor_id)::text
+              )
+          )
+          AND NOT EXISTS (
+              SELECT 1
+              FROM public.room_member_states departed_personal
+              WHERE departed_personal.room_id = access_room.id
+                AND departed_personal.actor_id = sqlc.arg(owner_actor_id)::text
+                AND departed_personal.left_at IS NOT NULL
+                AND NOT EXISTS (
+                    SELECT 1
+                    FROM public.room_members active_personal
+                    WHERE active_personal.tenant_id = capture.tenant_id
+                      AND active_personal.room_id = access_room.id
+                      AND active_personal.actor_id = sqlc.arg(owner_actor_id)::text
+                      AND active_personal.membership_epoch_id <> departed_personal.participation_epoch_id
+                )
+          )
+      )
       OR EXISTS (
           SELECT 1
           FROM public.room_members membership
+          LEFT JOIN public.room_membership_event_floors parent_floor
+            ON parent_floor.membership_epoch_id = membership.membership_epoch_id
+           AND parent_floor.room_id = access_room.id
+          LEFT JOIN public.room_membership_event_floors room_floor
+            ON room_floor.membership_epoch_id = membership.membership_epoch_id
+           AND room_floor.room_id = room.id
           WHERE membership.tenant_id = capture.tenant_id
-            AND membership.room_id = public.collaboration_membership_room_id(capture.room_id)
+            AND membership.room_id = access_room.id
             AND membership.actor_id = sqlc.arg(owner_actor_id)::text
             AND NOT EXISTS (
                 SELECT 1
                 FROM public.room_member_states departed
-                WHERE departed.room_id = capture.room_id
+                WHERE departed.room_id = membership.room_id
                   AND departed.actor_id = membership.actor_id
                   AND departed.participation_epoch_id = membership.membership_epoch_id
                   AND departed.left_at IS NOT NULL
+            )
+            AND (
+                (
+                    coalesce(parent_floor.floor_room_seq, 0) = 0
+                    AND coalesce(room_floor.floor_room_seq, 0) = 0
+                )
+                OR (
+                    NOT EXISTS (
+                        SELECT 1
+                        FROM public.room_member_states prior_departure
+                        WHERE prior_departure.room_id = membership.room_id
+                          AND prior_departure.actor_id = membership.actor_id
+                          AND prior_departure.left_at IS NOT NULL
+                          AND prior_departure.participation_epoch_id IS DISTINCT FROM membership.membership_epoch_id
+                    )
+                    AND NOT EXISTS (
+                        SELECT 1
+                        FROM public.room_events prior_removed
+                        WHERE prior_removed.room_id = membership.room_id
+                          AND prior_removed.tenant_id = membership.tenant_id
+                          AND prior_removed.event_type = 'room.member.removed'
+                          AND prior_removed.resource_id = membership.actor_id
+                          AND prior_removed.room_seq <= coalesce(parent_floor.floor_room_seq, 0)
+                    )
+                    AND NOT EXISTS (
+                        SELECT 1
+                        FROM public.room_events prior_left
+                        WHERE prior_left.room_id = membership.room_id
+                          AND prior_left.tenant_id = membership.tenant_id
+                          AND prior_left.event_type = 'room.participation.changed'
+                          AND prior_left.resource_id = membership.actor_id
+                          AND prior_left.payload ->> 'status' = 'left'
+                          AND prior_left.room_seq <= coalesce(parent_floor.floor_room_seq, 0)
+                    )
+                    AND NOT EXISTS (
+                        SELECT 1
+                        FROM public.room_events prior_added
+                        WHERE prior_added.room_id = membership.room_id
+                          AND prior_added.tenant_id = membership.tenant_id
+                          AND prior_added.event_type = 'room.member.added'
+                          AND prior_added.resource_id = membership.actor_id
+                        OFFSET 1
+                        LIMIT 1
+                    )
+                )
+                OR (
+                    CASE
+                        WHEN coalesce(room_floor.floor_room_seq, 0) > 0 THEN
+                            COALESCE(
+                                (
+                                    SELECT cap_ev.room_seq > coalesce(room_floor.floor_room_seq, 0)
+                                    FROM public.room_events cap_ev
+                                    WHERE cap_ev.room_id = capture.room_id
+                                      AND cap_ev.tenant_id = capture.tenant_id
+                                      AND cap_ev.event_type = 'capture.session.changed'
+                                      AND cap_ev.payload ->> 'status' = 'starting'
+                                      AND cap_ev.resource_id = capture.id
+                                    ORDER BY cap_ev.room_seq ASC
+                                    LIMIT 1
+                                ),
+                                capture.created_at >= membership.joined_at
+                            )
+                        ELSE
+                            capture.created_at >= membership.joined_at
+                    END
+                )
             )
       )
   );
@@ -428,12 +548,21 @@ WHERE tenant_id = sqlc.arg(tenant_id)::text
   AND template_id = sqlc.arg(template_id)::text;
 
 -- name: ResetSummaryConfigsForTemplate :exec
-UPDATE public.meeting_summary_configs
-SET template_id = NULL,
-    updated_at = clock_timestamp()
-WHERE tenant_id = sqlc.arg(tenant_id)::text
-  AND owner_actor_id = sqlc.arg(owner_actor_id)::text
-  AND template_id = sqlc.arg(template_id)::text;
+WITH targets AS (
+    SELECT tenant_id, owner_actor_id, capture_session_id
+    FROM public.meeting_summary_configs
+    WHERE tenant_id = sqlc.arg(tenant_id)::text
+      AND owner_actor_id = sqlc.arg(owner_actor_id)::text
+      AND template_id = sqlc.arg(template_id)::text
+    ORDER BY capture_session_id ASC
+    FOR UPDATE
+)
+UPDATE public.meeting_summary_configs cfg
+SET template_id = NULL
+FROM targets
+WHERE cfg.tenant_id = targets.tenant_id
+  AND cfg.owner_actor_id = targets.owner_actor_id
+  AND cfg.capture_session_id = targets.capture_session_id;
 
 -- name: ListMeetingSeriesTemplateDefaults :many
 SELECT *
@@ -488,7 +617,39 @@ WHERE tenant_id = sqlc.arg(tenant_id)::text
   AND owner_actor_id = sqlc.arg(owner_actor_id)::text
   AND capture_session_id = sqlc.arg(capture_session_id)::text;
 
--- name: UpsertMeetingSummaryConfig :one
+-- name: LockMeetingSummaryConfig :exec
+SELECT pg_advisory_xact_lock(
+    hashtextextended(
+        'meeting_summary_config:' || sqlc.arg(tenant_id)::text || ':' || sqlc.arg(owner_actor_id)::text || ':' || sqlc.arg(capture_session_id)::text,
+        0
+    )
+);
+
+-- name: LockMeetingSummaryTemplateForShare :exec
+SELECT 1
+FROM public.meeting_summary_templates
+WHERE tenant_id = sqlc.arg(tenant_id)::text
+  AND owner_actor_id = sqlc.arg(owner_actor_id)::text
+  AND id = sqlc.arg(template_id)::text
+FOR SHARE;
+
+-- name: ConfirmWebMeetingSummaryConfig :one
+WITH resolved AS (
+    SELECT
+        CASE
+            WHEN sqlc.narg(template_id)::text IS NULL THEN NULL::text
+            WHEN sqlc.arg(template_is_builtin)::boolean THEN sqlc.narg(template_id)::text
+            WHEN EXISTS (
+                SELECT 1
+                FROM public.meeting_summary_templates tpl
+                WHERE tpl.tenant_id = sqlc.arg(tenant_id)::text
+                  AND tpl.owner_actor_id = sqlc.arg(owner_actor_id)::text
+                  AND tpl.id = sqlc.narg(template_id)::text
+            ) THEN sqlc.narg(template_id)::text
+            ELSE NULL::text
+        END AS template_id,
+        COALESCE(sqlc.narg(accepted_at)::timestamptz, clock_timestamp()) AS insert_at
+)
 INSERT INTO public.meeting_summary_configs (
     tenant_id,
     owner_actor_id,
@@ -499,56 +660,77 @@ INSERT INTO public.meeting_summary_configs (
     manual_requested_at,
     last_summary_memo_fused,
     updated_at
+)
+SELECT
+    sqlc.arg(tenant_id)::text,
+    sqlc.arg(owner_actor_id)::text,
+    sqlc.arg(capture_session_id)::text,
+    resolved.template_id,
+    sqlc.narg(length_mode)::text,
+    sqlc.narg(calendar_series_id)::text,
+    resolved.insert_at,
+    sqlc.arg(last_summary_memo_fused)::boolean,
+    resolved.insert_at
+FROM resolved
+ON CONFLICT (tenant_id, owner_actor_id, capture_session_id) DO UPDATE
+SET template_id = CASE
+        WHEN sqlc.narg(accepted_at)::timestamptz IS NULL
+          OR sqlc.narg(accepted_at)::timestamptz > public.meeting_summary_configs.updated_at
+        THEN EXCLUDED.template_id
+        ELSE public.meeting_summary_configs.template_id
+    END,
+    length_mode = CASE
+        WHEN sqlc.narg(accepted_at)::timestamptz IS NULL
+          OR sqlc.narg(accepted_at)::timestamptz > public.meeting_summary_configs.updated_at
+        THEN EXCLUDED.length_mode
+        ELSE public.meeting_summary_configs.length_mode
+    END,
+    calendar_series_id = CASE
+        WHEN sqlc.narg(accepted_at)::timestamptz IS NULL
+          OR sqlc.narg(accepted_at)::timestamptz > public.meeting_summary_configs.updated_at
+        THEN EXCLUDED.calendar_series_id
+        ELSE public.meeting_summary_configs.calendar_series_id
+    END,
+    manual_requested_at = GREATEST(
+        COALESCE(public.meeting_summary_configs.manual_requested_at, '-infinity'::timestamptz),
+        COALESCE(
+            sqlc.narg(accepted_at)::timestamptz,
+            GREATEST(clock_timestamp(), public.meeting_summary_configs.updated_at + interval '1 microsecond')
+        )
+    ),
+    last_summary_memo_fused = public.meeting_summary_configs.last_summary_memo_fused OR EXCLUDED.last_summary_memo_fused,
+    updated_at = CASE
+        WHEN sqlc.narg(accepted_at)::timestamptz IS NULL
+        THEN GREATEST(clock_timestamp(), public.meeting_summary_configs.updated_at + interval '1 microsecond')
+        WHEN sqlc.narg(accepted_at)::timestamptz > public.meeting_summary_configs.updated_at
+        THEN sqlc.narg(accepted_at)::timestamptz
+        ELSE public.meeting_summary_configs.updated_at
+    END
+RETURNING *;
+
+-- name: ConfirmAgentMeetingSummaryConfig :one
+INSERT INTO public.meeting_summary_configs (
+    tenant_id,
+    owner_actor_id,
+    capture_session_id,
+    manual_requested_at,
+    last_summary_memo_fused,
+    updated_at
 ) VALUES (
     sqlc.arg(tenant_id)::text,
     sqlc.arg(owner_actor_id)::text,
     sqlc.arg(capture_session_id)::text,
-    sqlc.narg(template_id)::text,
-    sqlc.narg(length_mode)::text,
-    sqlc.narg(calendar_series_id)::text,
-    sqlc.narg(manual_requested_at)::timestamptz,
+    COALESCE(sqlc.narg(accepted_at)::timestamptz, clock_timestamp()),
     sqlc.arg(last_summary_memo_fused)::boolean,
-    clock_timestamp()
+    'epoch'::timestamptz
 )
 ON CONFLICT (tenant_id, owner_actor_id, capture_session_id) DO UPDATE
-SET template_id = EXCLUDED.template_id,
-    length_mode = EXCLUDED.length_mode,
-    calendar_series_id = EXCLUDED.calendar_series_id,
-    manual_requested_at = COALESCE(EXCLUDED.manual_requested_at, public.meeting_summary_configs.manual_requested_at),
-    last_summary_memo_fused = public.meeting_summary_configs.last_summary_memo_fused OR EXCLUDED.last_summary_memo_fused,
-    updated_at = clock_timestamp()
+SET manual_requested_at = GREATEST(
+        COALESCE(public.meeting_summary_configs.manual_requested_at, '-infinity'::timestamptz),
+        COALESCE(sqlc.narg(accepted_at)::timestamptz, clock_timestamp())
+    ),
+    last_summary_memo_fused = public.meeting_summary_configs.last_summary_memo_fused OR EXCLUDED.last_summary_memo_fused
 RETURNING *;
-
--- name: RestoreMeetingSummaryConfig :exec
-UPDATE public.meeting_summary_configs
-SET template_id = sqlc.narg(template_id)::text,
-    length_mode = sqlc.narg(length_mode)::text,
-    calendar_series_id = sqlc.narg(calendar_series_id)::text,
-    manual_requested_at = sqlc.narg(manual_requested_at)::timestamptz,
-    last_summary_memo_fused = public.meeting_summary_configs.last_summary_memo_fused OR sqlc.arg(last_summary_memo_fused)::boolean,
-    updated_at = sqlc.arg(updated_at)::timestamptz
-WHERE tenant_id = sqlc.arg(tenant_id)::text
-  AND owner_actor_id = sqlc.arg(owner_actor_id)::text
-  AND capture_session_id = sqlc.arg(capture_session_id)::text;
-
--- name: ClearUncommittedMeetingSummaryConfig :exec
-UPDATE public.meeting_summary_configs
-SET template_id = NULL,
-    length_mode = NULL,
-    calendar_series_id = NULL,
-    manual_requested_at = NULL,
-    updated_at = clock_timestamp()
-WHERE tenant_id = sqlc.arg(tenant_id)::text
-  AND owner_actor_id = sqlc.arg(owner_actor_id)::text
-  AND capture_session_id = sqlc.arg(capture_session_id)::text
-  AND last_summary_memo_fused = true;
-
--- name: DeleteUntaintedMeetingSummaryConfig :exec
-DELETE FROM public.meeting_summary_configs
-WHERE tenant_id = sqlc.arg(tenant_id)::text
-  AND owner_actor_id = sqlc.arg(owner_actor_id)::text
-  AND capture_session_id = sqlc.arg(capture_session_id)::text
-  AND last_summary_memo_fused = false;
 
 -- name: MarkMeetingSummaryMemoFused :exec
 INSERT INTO public.meeting_summary_configs (
@@ -562,11 +744,10 @@ INSERT INTO public.meeting_summary_configs (
     sqlc.arg(owner_actor_id)::text,
     sqlc.arg(capture_session_id)::text,
     sqlc.arg(last_summary_memo_fused)::boolean,
-    clock_timestamp()
+    'epoch'::timestamptz
 )
 ON CONFLICT (tenant_id, owner_actor_id, capture_session_id) DO UPDATE
-SET last_summary_memo_fused = public.meeting_summary_configs.last_summary_memo_fused OR EXCLUDED.last_summary_memo_fused,
-    updated_at = clock_timestamp();
+SET last_summary_memo_fused = public.meeting_summary_configs.last_summary_memo_fused OR EXCLUDED.last_summary_memo_fused;
 
 -- name: SettleCaptureQuickNotesWithMemoFlag :one
 UPDATE public.capture_sessions
@@ -579,15 +760,28 @@ WHERE id = sqlc.arg(id)::text
 RETURNING status;
 
 -- name: ForceMarkCaptureQuickNotesPending :one
--- Strictly scoped to a finalized, non-hidden capture in tenant_id that the
--- caller owns or actively belongs to.
+-- Strictly scoped to a finalized, non-hidden capture in tenant_id inside an
+-- active root Room or depth-1 Thread where an active Human caller owns the
+-- personal Room as creator or holds active non-departed membership above any
+-- rejoin floor.
 UPDATE public.capture_sessions capture
 SET quick_notes_state = 'pending',
     quick_notes = NULL,
     quick_notes_memo_fused = false,
     updated_at = clock_timestamp()
+FROM public.rooms room
+JOIN public.rooms access_room
+  ON access_room.id = COALESCE(room.parent_room_id, room.id)
+ AND access_room.tenant_id = room.tenant_id
+ AND access_room.parent_room_id IS NULL
+ AND access_room.deleted_at IS NULL
+ AND access_room.deletion_started_at IS NULL
 WHERE capture.id = sqlc.arg(id)::text
   AND capture.tenant_id = sqlc.arg(tenant_id)::text
+  AND room.id = capture.room_id
+  AND room.tenant_id = capture.tenant_id
+  AND room.deleted_at IS NULL
+  AND room.deletion_started_at IS NULL
   AND capture.status = 'finalized'
   AND capture.hidden_at IS NULL
   AND NOT EXISTS (
@@ -597,21 +791,132 @@ WHERE capture.id = sqlc.arg(id)::text
         AND hidden.owner_actor_id = sqlc.arg(owner_actor_id)::text
         AND hidden.capture_session_id = capture.id
   )
+  AND EXISTS (
+      SELECT 1
+      FROM public.actors owner_actor
+      WHERE owner_actor.id = sqlc.arg(owner_actor_id)::text
+        AND owner_actor.tenant_id = capture.tenant_id
+        AND owner_actor.kind = 'human'
+        AND NOT EXISTS (
+            SELECT 1
+            FROM public.enterprise_memberships em
+            WHERE em.tenant_id = owner_actor.tenant_id
+              AND em.account_id = owner_actor.account_id
+              AND em.status IN ('suspended', 'offboarded')
+        )
+  )
   AND (
-      capture.created_by_actor_id = sqlc.arg(owner_actor_id)::text
+      (
+          capture.created_by_actor_id = sqlc.arg(owner_actor_id)::text
+          AND (
+              access_room.direct_human_actor_id = sqlc.arg(owner_actor_id)::text
+              OR access_room.channel_human_actor_id = sqlc.arg(owner_actor_id)::text
+              OR (
+                  access_room.side_chat_kind = 'btw'
+                  AND access_room.owner_human_actor_id = sqlc.arg(owner_actor_id)::text
+              )
+          )
+          AND NOT EXISTS (
+              SELECT 1
+              FROM public.room_member_states departed_personal
+              WHERE departed_personal.room_id = access_room.id
+                AND departed_personal.actor_id = sqlc.arg(owner_actor_id)::text
+                AND departed_personal.left_at IS NOT NULL
+                AND NOT EXISTS (
+                    SELECT 1
+                    FROM public.room_members active_personal
+                    WHERE active_personal.tenant_id = capture.tenant_id
+                      AND active_personal.room_id = access_room.id
+                      AND active_personal.actor_id = sqlc.arg(owner_actor_id)::text
+                      AND active_personal.membership_epoch_id <> departed_personal.participation_epoch_id
+                )
+          )
+      )
       OR EXISTS (
           SELECT 1
           FROM public.room_members membership
+          LEFT JOIN public.room_membership_event_floors parent_floor
+            ON parent_floor.membership_epoch_id = membership.membership_epoch_id
+           AND parent_floor.room_id = access_room.id
+          LEFT JOIN public.room_membership_event_floors room_floor
+            ON room_floor.membership_epoch_id = membership.membership_epoch_id
+           AND room_floor.room_id = room.id
           WHERE membership.tenant_id = capture.tenant_id
-            AND membership.room_id = public.collaboration_membership_room_id(capture.room_id)
+            AND membership.room_id = access_room.id
             AND membership.actor_id = sqlc.arg(owner_actor_id)::text
             AND NOT EXISTS (
                 SELECT 1
                 FROM public.room_member_states departed
-                WHERE departed.room_id = capture.room_id
+                WHERE departed.room_id = membership.room_id
                   AND departed.actor_id = membership.actor_id
                   AND departed.participation_epoch_id = membership.membership_epoch_id
                   AND departed.left_at IS NOT NULL
+            )
+            AND (
+                (
+                    coalesce(parent_floor.floor_room_seq, 0) = 0
+                    AND coalesce(room_floor.floor_room_seq, 0) = 0
+                )
+                OR (
+                    NOT EXISTS (
+                        SELECT 1
+                        FROM public.room_member_states prior_departure
+                        WHERE prior_departure.room_id = membership.room_id
+                          AND prior_departure.actor_id = membership.actor_id
+                          AND prior_departure.left_at IS NOT NULL
+                          AND prior_departure.participation_epoch_id IS DISTINCT FROM membership.membership_epoch_id
+                    )
+                    AND NOT EXISTS (
+                        SELECT 1
+                        FROM public.room_events prior_removed
+                        WHERE prior_removed.room_id = membership.room_id
+                          AND prior_removed.tenant_id = membership.tenant_id
+                          AND prior_removed.event_type = 'room.member.removed'
+                          AND prior_removed.resource_id = membership.actor_id
+                          AND prior_removed.room_seq <= coalesce(parent_floor.floor_room_seq, 0)
+                    )
+                    AND NOT EXISTS (
+                        SELECT 1
+                        FROM public.room_events prior_left
+                        WHERE prior_left.room_id = membership.room_id
+                          AND prior_left.tenant_id = membership.tenant_id
+                          AND prior_left.event_type = 'room.participation.changed'
+                          AND prior_left.resource_id = membership.actor_id
+                          AND prior_left.payload ->> 'status' = 'left'
+                          AND prior_left.room_seq <= coalesce(parent_floor.floor_room_seq, 0)
+                    )
+                    AND NOT EXISTS (
+                        SELECT 1
+                        FROM public.room_events prior_added
+                        WHERE prior_added.room_id = membership.room_id
+                          AND prior_added.tenant_id = membership.tenant_id
+                          AND prior_added.event_type = 'room.member.added'
+                          AND prior_added.resource_id = membership.actor_id
+                        OFFSET 1
+                        LIMIT 1
+                    )
+                )
+                OR (
+                    CASE
+                        WHEN coalesce(room_floor.floor_room_seq, 0) > 0 THEN
+                            COALESCE(
+                                (
+                                    SELECT cap_ev.room_seq > coalesce(room_floor.floor_room_seq, 0)
+                                    FROM public.room_events cap_ev
+                                    WHERE cap_ev.room_id = capture.room_id
+                                      AND cap_ev.tenant_id = capture.tenant_id
+                                      AND cap_ev.event_type = 'capture.session.changed'
+                                      AND cap_ev.payload ->> 'status' = 'starting'
+                                      AND cap_ev.resource_id = capture.id
+                                    ORDER BY cap_ev.room_seq ASC
+                                    LIMIT 1
+                                ),
+                                capture.created_at >= membership.joined_at
+                            )
+                        ELSE
+                            capture.created_at >= membership.joined_at
+                    END
+                )
             )
       )
   )

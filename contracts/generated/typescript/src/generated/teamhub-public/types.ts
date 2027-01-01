@@ -1696,6 +1696,66 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v0/tenants/{tenantId}/local-computers/{computerId}/mcp-tools-baselines": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /** List approved MCP tool baselines and pending tool-change diffs on an owned Local Computer. */
+    get: operations["getLocalComputerMcpToolsBaselines"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/local-computers/{computerId}/mcp-tools-baselines/approve": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Create a Tier C cli_action_confirmation card to approve an exact reviewed MCP tools/list digest on an owned Local Computer (anti-TOCTOU). */
+    post: operations["approveLocalComputerMcpToolsBaseline"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/local-computers/{computerId}/mcp-tools-baselines/reject": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Reject a drifted MCP tools/list snapshot, preserving the prior baseline and keeping the server blocked. */
+    post: operations["rejectLocalComputerMcpToolsBaseline"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v0/tenants/{tenantId}/local-computers/{computerId}/dsh-extensions": {
     parameters: {
       query?: never;
@@ -2083,6 +2143,27 @@ export interface paths {
     put?: never;
     /** Switch a Local Computer between local models, subscriptions, and BYOK on Bifrost. */
     post: operations["switchLocalComputerModelSource"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/local-computers/{computerId}/local-plugins/{pluginId}": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        computerId: components["parameters"]["ComputerId"];
+        pluginId: components["parameters"]["PluginId"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Configure allowlisted environment keys or enabled state for a locally trusted ACP 1.0 plugin on an owned Local Computer. */
+    post: operations["configureLocalComputerPlugin"];
     delete?: never;
     options?: never;
     head?: never;
@@ -11273,6 +11354,117 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v0/tenants/{tenantId}/ops-canvas/handoff-wires/{wireId}/send-back": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        wireId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Send a deliverable paused at a you_review gate back to the upstream step with structured feedback.
+     * @description Human-owner-only review decision. Atomically increments durable sendBackCount under per-tenant locking, dispatches revision feedback to the upstream step, supports idempotent replay via sendBackOperationId or Idempotency-Key (including while a zone is paused), and trips the hard circuit breaker into needs_you_escalated (409 OPS_CANVAS_SEND_BACK_LIMIT_REACHED) once sendBackLimit (default 3, hard ceiling 5) is reached.
+     */
+    post: operations["sendBackOpsCanvasHandoffWire"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/ops-canvas/workflow/export": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /**
+     * Export the signed-in owner's Ops Canvas workflow as a deterministic .linger-workflow.yaml document.
+     * @description Exports an everyday-collaboration .linger-workflow.yaml document (<= 256 KiB) capturing the caller's active workflow steps, you_review gates, send_back_limit settings, and live handoff wires with deterministic round-trip safe formatting and strict secret/path redaction.
+     */
+    get: operations["exportOpsCanvasWorkflow"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/ops-canvas/workflow/validate": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Strictly validate a .linger-workflow.yaml template without mutating Ops Canvas state.
+     * @description Validates YAML size (<= 256 KiB), rejects anchors/aliases/merge keys/bombs, rejects unknown or non-everyday fields, enforces tool/permission allowlists, checks send_back_limit (1..5), checks DAG acyclicity and chain depth (<= 5 hops), and returns structured validation errors.
+     */
+    post: operations["validateOpsCanvasWorkflow"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/ops-canvas/workflow/import": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Validate and atomically instantiate a .linger-workflow.yaml template onto Ops Canvas wires.
+     * @description Parses and validates the declarative workflow template fail-closed, authorizes all bound room/agent/task endpoints against caller visibility, checks tenant-wide DAG acyclicity atomically before mutating any wire, instantiates live handoff wires with you_review and send_back_limit metadata, and supports idempotency via operationId or Idempotency-Key.
+     */
+    post: operations["importOpsCanvasWorkflow"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/ops-canvas/workflow/diff": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Compute a risk-tiered diff between two .linger-workflow.yaml templates (or current canvas vs proposed update).
+     * @description Compares previousYaml (or the signed-in owner's exported Ops Canvas workflow when previousYaml is omitted) against nextYaml. Forces riskLevel elevated whenever any you_review gate is removed, any tool or permission is added, privilege scope increases, send_back_limit or max_hops rises, an unreviewed handoff is added, or an external URI is added to a prompt; harmless wording/description/prompt-only edits yield riskLevel low.
+     */
+    post: operations["diffOpsCanvasWorkflow"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v0/tenants/{tenantId}/ops-canvas/zones": {
     parameters: {
       query?: never;
@@ -14377,7 +14569,8 @@ export interface components {
       | "cursor"
       | "opencode"
       | "hermes"
-      | "dsh";
+      | "dsh"
+      | "acp";
     /** @description Agents run on one of the Sponsor's Local Computers. Placement requires computer_id, runtime_type, and workspace_grant_id; TeamHub validates that invariant before persistence. */
     AgentRuntimePlacement: {
       /** @enum {string} */
@@ -14772,20 +14965,8 @@ export interface components {
        */
       runtime_temperature?: number | null;
     };
-    /**
-     * @description External messaging channel bridged to this Room.
-     * @enum {string}
-     */
-    RoomChannel:
-      | "imessage"
-      | "wechat"
-      | "telegram"
-      | "discord"
-      | "feishu"
-      | "slack"
-      | "dingtalk"
-      | "matrix"
-      | "mattermost";
+    /** @description External messaging channel bridged to this Room. */
+    RoomChannel: string;
     /**
      * @description Personal Room participation; leaving preserves membership and its role.
      * @enum {string}
@@ -15943,6 +16124,152 @@ export interface components {
       available_commands?: components["schemas"]["RuntimeCommand"][];
       health?: components["schemas"]["LocalRuntimeHealth"];
     };
+    /** @description Stable identifier of a curated or locally registered plugin. */
+    PluginId: string;
+    /**
+     * @description Where the Computer loaded this executable plugin definition from: builtin (curated in the Daemon) or local (an owner-only manifest in ~/.lingerx/plugins/). Executable commands never come from the network.
+     * @enum {string}
+     */
+    PluginSource: "builtin" | "local";
+    /**
+     * @description A disabled package has not been probed. Discovered means an HTTP server advertised tools without authenticating an account. Ready reports a successful probe, not permission for every operation.
+     * @enum {string}
+     */
+    LocalPluginStatus:
+      | "disabled"
+      | "discovered"
+      | "not_installed"
+      | "authentication_required"
+      | "ready"
+      | "incompatible"
+      | "error"
+      | "unknown";
+    /** @description Byte-level download progress reported while installing a runtime. */
+    RuntimeSetupProgress: {
+      /** Format: int64 */
+      completed: number;
+      /** Format: int64 */
+      total?: number;
+    };
+    /** @description The npm packages this plugin still needs on its Computer. Absent when nothing is left to install. */
+    PluginInstall: {
+      /** @enum {string} */
+      state: "available" | "installing" | "failed";
+      packages: string[];
+      progress?: components["schemas"]["RuntimeSetupProgress"];
+      /** @description Why the last install failed. */
+      message?: string;
+    };
+    /** @description One allowlisted business environment variable declared by a trusted local local plugin. */
+    PluginEnvKeySpec: {
+      key: string;
+      label: string;
+      secret: boolean;
+      required?: boolean;
+      placeholder?: string;
+    };
+    /**
+     * @description Product capability aspect provided by a local plugin bundle.
+     * @enum {string}
+     */
+    PluginCapability: "runtime" | "connector" | "skill" | "channel";
+    /** @description Metadata of one Agent Skill bundled inside a local plugin. */
+    PluginSkill: {
+      name: string;
+      description: string;
+      has_scripts?: boolean;
+    };
+    /**
+     * @description Transport used by a plugin MCP connector.
+     * @enum {string}
+     */
+    PluginConnectorTransport: "stdio" | "http";
+    /** @description Redacted status and discovered tool count for one plugin MCP connector. */
+    PluginConnector: {
+      id: components["schemas"]["PluginId"];
+      name: string;
+      description?: string;
+      transport: components["schemas"]["PluginConnectorTransport"];
+      status: components["schemas"]["LocalPluginStatus"];
+      /**
+       * @description Owner-only browser authorization state for stdio or remote HTTP MCP.
+       * @enum {string}
+       */
+      authorization?:
+        | "required"
+        | "expired"
+        | "partial"
+        | "unverified"
+        | "ready";
+      /**
+       * @description Current or last unsuccessful sign-in on this Computer, independent of an existing login.
+       * @enum {string}
+       */
+      authorization_attempt?: "pending" | "failed";
+      /** @description A local OAuth grant can be forgotten even when the server cannot be reached. */
+      has_saved_grant?: boolean;
+      tool_count: number;
+      message?: string;
+    };
+    /** @enum {string} */
+    LocalPluginDiagnosticErrorCode:
+      | "RUNTIME_NOT_INSTALLED"
+      | "RUNTIME_AUTHENTICATION_REQUIRED"
+      | "RUNTIME_INCOMPATIBLE"
+      | "RUNTIME_DIAGNOSTIC_FAILED"
+      | "PLUGIN_CREDENTIALS_LOCKED"
+      | "PLUGIN_PACKAGE_UNVERIFIED";
+    /** @description Redacted status of a local plugin and its runtime, connectors and Skills. Secret values and executable arguments are never included. */
+    LocalComputerPlugin: {
+      id: components["schemas"]["PluginId"];
+      name: string;
+      description?: string;
+      source: components["schemas"]["PluginSource"];
+      enabled: boolean;
+      installed: boolean;
+      status: components["schemas"]["LocalPluginStatus"];
+      version?: string;
+      fingerprint?: string;
+      plugin_version?: string;
+      icon_svg?: string;
+      uninstalled?: boolean;
+      /** @description True when this plugin may run local programs whatever the Computer-wide switch says, as an unmodified plugin from the official marketplace may. Otherwise the switch decides. */
+      allow_unverified?: boolean;
+      install_hint?: string;
+      /** @description Exact HTTPS origins declared for the plugin's CLI sign-in links. */
+      authorization_origins?: string[];
+      /** @description Optional public HTTPS page for subscribing to or managing a runtime plan. */
+      subscription_url?: string;
+      /**
+       * @description State of the plugin's own browser sign-in. Absent when the plugin declares none or its Computer cannot run one.
+       * @enum {string}
+       */
+      sign_in?: "available" | "pending" | "failed" | "signed_in";
+      install?: components["schemas"]["PluginInstall"];
+      docs_url?: string;
+      allowed_env: components["schemas"]["PluginEnvKeySpec"][];
+      configured_env_keys: string[];
+      models: components["schemas"]["AgentModel"][];
+      channels?: {
+        id: components["schemas"]["PluginId"];
+        name: string;
+        /** @enum {string} */
+        status?:
+          | "pairable"
+          | "disabled"
+          | "blocked"
+          | "authentication_required"
+          | "not_installed"
+          | "error";
+        capabilities?: ("text" | "typing" | "image" | "file")[];
+        max_text_chars?: number;
+      }[];
+      capabilities?: components["schemas"]["PluginCapability"][];
+      skills?: components["schemas"]["PluginSkill"][];
+      connectors?: components["schemas"]["PluginConnector"][];
+      error_code?: components["schemas"]["LocalPluginDiagnosticErrorCode"];
+      message?: string;
+    };
     LocalComputerWorkspaceGrant: {
       grant_id: components["schemas"]["Id"];
       label: string;
@@ -15970,6 +16297,10 @@ export interface components {
       active_operations: number;
       /** @description Runtimes and models as the Computer last reported them, kept while it is offline so an Agent can be placed there. */
       runtimes: components["schemas"]["LocalComputerRuntime"][];
+      /** @description Redacted Computer plugin inventory. An empty list means no plugins are installed. Omitted until the Computer reports its inventory. */
+      local_plugins?: components["schemas"]["LocalComputerPlugin"][];
+      /** @description Whether the owner enabled execution of unverified community local plugins on this Computer. */
+      allow_unverified_plugins?: boolean;
       workspace_grants: components["schemas"]["LocalComputerWorkspaceGrant"][];
     };
     LocalComputerPage: {
@@ -16857,6 +17188,112 @@ export interface components {
       computer_id: string;
       platform: string;
       apps: components["schemas"]["RunningCuaApp"][];
+    };
+    McpToolBaselineApprovedSummary: {
+      server_key: string;
+      server_id: string;
+      display_name: string;
+      transport: string;
+      endpoint_fingerprint: string;
+      tools_list_digest: string;
+      approved_at: string;
+      tool_count: number;
+    };
+    McpToolBaselineDiffEntry: {
+      name: string;
+      /** @enum {string} */
+      risk_level: "low" | "high";
+      risk_reasons?: string[];
+      claims_confirmation_exempt?: boolean;
+      change_kinds?: string[];
+      before_summary?: string;
+      after_summary?: string;
+    };
+    McpToolBaselineDiff: {
+      added?: components["schemas"]["McpToolBaselineDiffEntry"][];
+      modified?: components["schemas"]["McpToolBaselineDiffEntry"][];
+      removed?: components["schemas"]["McpToolBaselineDiffEntry"][];
+      high_risk_count: number;
+      exempt_claim_count: number;
+      plain_summary: string;
+      initial_unverified?: boolean;
+    };
+    McpToolBaselinePendingView: {
+      server_key: string;
+      server_id: string;
+      display_name: string;
+      transport: string;
+      endpoint_fingerprint: string;
+      baseline_digest?: string;
+      pending_digest: string;
+      reason: string;
+      rejected: boolean;
+      observed_at: string;
+      diff: components["schemas"]["McpToolBaselineDiff"];
+    };
+    LocalMcpToolsBaselinesView: {
+      computer_id: string;
+      online: boolean;
+      unsupported?: boolean;
+      updated_at?: string;
+      fail_closed: boolean;
+      fail_closed_reason?: string;
+      approved: components["schemas"]["McpToolBaselineApprovedSummary"][];
+      pending: components["schemas"]["McpToolBaselinePendingView"][];
+    };
+    LocalMcpToolsBaselineDecisionRequest: {
+      server_key: string;
+      expected_digest: string;
+    };
+    /** @description One server-computed before/after field transition frozen on a cli_action_confirmation card. field uses a stable English key for client localization. */
+    CliActionDiffItem: {
+      field: string;
+      before?: string;
+      after?: string;
+    };
+    /**
+     * @description Server-assigned risk qualifiers driving danger styling and two-step confirmation arming across Web, Desktop, and Mobile clients.
+     * @enum {string}
+     */
+    CliActionRiskFlag: "security_downgrade" | "irreversible";
+    /** @description Sponsor-facing view of a cli_action_confirmation Typed Card. Only the Agent's Sponsor may decide it, can_remember is always false, and agent_rationale is untrusted plain text. */
+    CliActionConfirmationDecisionView: {
+      action_code: string;
+      domain: string;
+      /** @enum {string} */
+      risk_level: "high" | "critical";
+      frozen_diff?: components["schemas"]["CliActionDiffItem"][];
+      agent_rationale?: string;
+      target_summary?: string;
+      action_digest: string;
+      can_remember: boolean;
+      /** @description Sanitized command preview with host paths stripped. */
+      command_preview?: string;
+      risk_flags?: components["schemas"]["CliActionRiskFlag"][];
+    };
+    /** @description Tier C cli_action_confirmation card created for a human Computer owner to review and approve an exact MCP tools/list baseline digest. */
+    McpToolsBaselineApprovalConfirmationView: {
+      decision_id: components["schemas"]["Id"];
+      room_id: components["schemas"]["Id"];
+      message_id: components["schemas"]["Id"];
+      /** Format: int64 */
+      card_version: number;
+      /** @enum {string} */
+      status:
+        | "pending"
+        | "approved"
+        | "executing"
+        | "succeeded"
+        | "failed"
+        | "denied"
+        | "expired"
+        | "unknown";
+      /** Format: date-time */
+      expires_at?: string;
+      payload_digest?: string;
+      server_key: string;
+      expected_digest: string;
+      cli_action_confirmation: components["schemas"]["CliActionConfirmationDecisionView"];
     };
     /** @description One managed or catalog DeepSeek Harness extension entry. */
     LocalDshExtensionEntry: {
@@ -18202,25 +18639,6 @@ export interface components {
       accounts: components["schemas"]["AntigravityNativeAccount"][];
     };
     /**
-     * @description Active model source mode on a Local Computer.
-     * @enum {string}
-     */
-    ModelSourceMode: "local" | "subscription" | "byok";
-    /**
-     * @description Agent runtime harness driving turns on the Computer.
-     * @enum {string}
-     */
-    ModelSourceRuntime:
-      | "claude"
-      | "codex"
-      | "pi"
-      | "antigravity"
-      | "gemini"
-      | "cursor"
-      | "opencode"
-      | "hermes"
-      | "dsh";
-    /**
      * @description Wire format of a BYOK upstream endpoint. The owner's client derives it from the end of the request address, else from the Runtime's own format; the Computer does not probe for it.
      * @enum {string}
      */
@@ -18240,8 +18658,35 @@ export interface components {
       context_window?: number;
       key_saved: boolean;
     };
+    /** @description Redacted saved connection, present only on Computers supporting self-hosted discovery. */
+    SelfHostedStatus: {
+      active: boolean;
+      kit: boolean;
+      audio: boolean;
+      endpoint: components["schemas"]["ByokSummary"];
+    };
+    /**
+     * @description Active model source mode on a Local Computer.
+     * @enum {string}
+     */
+    ModelSourceMode: "local" | "subscription" | "byok";
+    /**
+     * @description Agent runtime harness driving turns on the Computer.
+     * @enum {string}
+     */
+    ModelSourceRuntime:
+      | "claude"
+      | "codex"
+      | "pi"
+      | "antigravity"
+      | "gemini"
+      | "cursor"
+      | "opencode"
+      | "hermes"
+      | "dsh";
     /** @description Active model source and redacted BYOK metadata on one Local Computer. */
     ModelSourceStatus: {
+      self_hosted?: components["schemas"]["SelfHostedStatus"];
       mode: components["schemas"]["ModelSourceMode"];
       runtime: components["schemas"]["ModelSourceRuntime"];
       /** @description After a switch, the model the Computer's Agents run: the target model when the active Runtime offers it, else that Runtime's default. */
@@ -18358,6 +18803,12 @@ export interface components {
       /** @description Optional explicit target model ID for subscription mode; omitted uses the Runtime's default model. */
       model?: string;
       reasoning_effort?: components["schemas"]["AgentReasoningEffort"];
+      /** @description Explicit self-hosted endpoint. Local requires Kit, byok requires a standard endpoint. */
+      self_hosted?: components["schemas"]["ByokInput"];
+      /** @description Remove the saved connection without reassigning Agents. Send alone with mode byok. */
+      forget_self_hosted?: boolean;
+      /** @description Explicitly grant the selected Kit access to speech and synthesis requests. */
+      kit_audio?: boolean;
       local_model_id?: components["schemas"]["LocalModelId"];
       byok?: components["schemas"]["ByokInput"];
       agent_scope?: components["schemas"]["ModelSourceAgentScope"];
@@ -18367,8 +18818,62 @@ export interface components {
       /** @description Backward-compatible alias for on_busy=terminate; true ends running work on targeted Agents. */
       force_terminate?: boolean;
     };
+    /** @description Owner data-only configuration update for a locally trusted local plugin. Never carries executable commands, arguments, or archive payloads; secret values are persisted only on the target Computer in a private 0600 file. */
+    PluginConfigureRequest: {
+      fingerprint?: string;
+      /** @description Forget the local OAuth grant for one HTTP connector, with the reviewed fingerprint and no other change. */
+      disconnect_connector?: components["schemas"]["PluginId"];
+      /** @description Start browser authorization for this enabled connector, with the reviewed fingerprint and no other change. */
+      authorize_connector?: components["schemas"]["PluginId"];
+      /** @description Run the plugin's own browser sign-in on the Computer first. Enabling and the env values of this request apply once it succeeds. A running sign-in continues. False cancels it, with no other change. */
+      sign_in?: boolean;
+      /** @description Download and install the plugin's npm packages on the Computer, with the reviewed fingerprint and no other change. A running install continues. False cancels it. */
+      install?: boolean;
+      enabled?: boolean;
+      allow_unverified?: boolean;
+      uninstall?: boolean;
+      env?: {
+        [key: string]: string;
+      };
+      clear_env_keys?: string[];
+    };
+    /** @description Updated local plugin state on one Local Computer after an owner configuration request. */
+    PluginConfigureView: {
+      computer_id: components["schemas"]["Id"];
+      viewer_is_owner: boolean;
+      online: boolean;
+      /** @description The Computer-wide switch, only in reply to a change of it. */
+      allow_unverified?: boolean;
+      plugin: components["schemas"]["LocalComputerPlugin"];
+    };
+    /**
+     * @description error.code of a refused local plugin configuration request (403, 404, 409, 502, 503, 504); 400 and 401 use the common codes.
+     * @enum {string}
+     */
+    PluginErrorCode:
+      | "LOCAL_COMPUTER_OFFLINE"
+      | "LOCAL_PLUGIN_FORBIDDEN"
+      | "LOCAL_PLUGIN_UNAVAILABLE"
+      | "LOCAL_PLUGIN_NOT_FOUND"
+      | "LOCAL_PLUGIN_INVALID_CONFIG"
+      | "LOCAL_PLUGIN_AUTH_FAILED"
+      | "LOCAL_PLUGIN_PROBE_FAILED"
+      | "LOCAL_PLUGIN_SERVICE_UNAVAILABLE"
+      | "LOCAL_PLUGIN_UNCONFIRMED";
+    /** @description The common error body with error.code narrowed to PluginErrorCode. */
+    PluginError: {
+      code: components["schemas"]["PluginErrorCode"];
+      message: string;
+      request_id: string;
+      details?: components["schemas"]["ErrorDetail"][];
+    };
+    PluginErrorResponse: {
+      error: components["schemas"]["PluginError"];
+    };
     /** @description A BYOK endpoint address and key, enough to list its models at base_url + path + /models with protocol's key header. The API key is never persisted in TeamHub or Agent Service. */
     ByokEndpointInput: {
+      /** @description Discover a self-hosted endpoint from this Computer without saving it. */
+      self_hosted?: boolean;
       base_url: string;
       path: components["schemas"]["ByokUrlPath"];
       endpoint: components["schemas"]["ByokUrlPath"];
@@ -18388,6 +18893,7 @@ export interface components {
     ByokModelState: "loaded" | "not_loaded";
     /** @description A model a BYOK endpoint lists, enriched with native local backend metadata when available. */
     ByokModel: {
+      concurrency?: number;
       id: string;
       /** @description The endpoint's display name, when it differs from id. */
       name?: string;
@@ -18411,6 +18917,8 @@ export interface components {
     };
     /** @description The models a BYOK endpoint lists, sorted by id. */
     ByokModelList: {
+      kit?: boolean;
+      audio?: boolean;
       /** @description The address that listed them. */
       url: string;
       detected_backend?: components["schemas"]["ByokDetectedBackend"];
@@ -20047,13 +20555,6 @@ export interface components {
       | "completing"
       | "ready"
       | "failed";
-    /** @description Byte-level download progress reported while installing a runtime. */
-    RuntimeSetupProgress: {
-      /** Format: int64 */
-      completed: number;
-      /** Format: int64 */
-      total?: number;
-    };
     /** @description Structured failure reported by the Local Computer during runtime setup. */
     RuntimeSetupError: {
       code: string;
@@ -20618,15 +21119,36 @@ export interface components {
       before?: string;
       after: string;
     };
-    /** @description The view of an agent_change decision: an Agent asked to create an Agent or to change an Agent's name, description, or prompt, which requires the Sponsor to approve it. */
+    /** @enum {string} */
+    SkillReviewAction: "publish" | "install";
+    /** @enum {string} */
+    SkillAllowedToolsStatus: "declared" | "empty" | "elevated";
+    /** @description Security review details for an Agent-triggered Skill publish or install confirmation card. */
+    AgentSkillReviewView: {
+      action: components["schemas"]["SkillReviewAction"];
+      skill_name: string;
+      description?: string;
+      manifest_version?: string;
+      /** @description Sanitized Skill source or origin without credentials or sensitive local paths. */
+      source: string;
+      /** @description Pre-allowed tools declared in SKILL.md allowed-tools frontmatter. */
+      allowed_tools: string[];
+      allowed_tools_status: components["schemas"]["SkillAllowedToolsStatus"];
+      /** @description Subset of allowed_tools that grant broad shell, desktop, filesystem, or wildcard access. */
+      elevated_tools?: string[];
+      package_sha256: string;
+      file_count: number;
+    };
+    /** @description The view of an agent_change decision: an Agent asked to create an Agent, change an Agent's name, description, or prompt, or publish/install a Skill package, which requires the Sponsor to approve it. */
     AgentChangeDecisionView: {
       /** @enum {string} */
-      action: "create" | "update";
+      action: "create" | "update" | "skill_publish" | "skill_install";
       /** @description The Agent being changed; absent when creating one. */
       target_actor_id?: components["schemas"]["Id"];
       /** @description The changed Agent's current name, or the new Agent's name. */
       agent_name: string;
       changes: components["schemas"]["AgentChangeConfirmationChange"][];
+      skill_review?: components["schemas"]["AgentSkillReviewView"];
     };
     /** @enum {string} */
     DecisionQuestionInput: "radio" | "checkbox";
@@ -20760,32 +21282,6 @@ export interface components {
       external_url?: string;
       message_preview?: string;
     };
-    /** @description One server-computed before/after field transition frozen on a cli_action_confirmation card. field uses a stable English key for client localization. */
-    CliActionDiffItem: {
-      field: string;
-      before?: string;
-      after?: string;
-    };
-    /**
-     * @description Server-assigned risk qualifiers driving danger styling and two-step confirmation arming across Web, Desktop, and Mobile clients.
-     * @enum {string}
-     */
-    CliActionRiskFlag: "security_downgrade" | "irreversible";
-    /** @description Sponsor-facing view of a cli_action_confirmation Typed Card. Only the Agent's Sponsor may decide it, can_remember is always false, and agent_rationale is untrusted plain text. */
-    CliActionConfirmationDecisionView: {
-      action_code: string;
-      domain: string;
-      /** @enum {string} */
-      risk_level: "high" | "critical";
-      frozen_diff?: components["schemas"]["CliActionDiffItem"][];
-      agent_rationale?: string;
-      target_summary?: string;
-      action_digest: string;
-      can_remember: boolean;
-      /** @description Sanitized command preview with host paths stripped. */
-      command_preview?: string;
-      risk_flags?: components["schemas"]["CliActionRiskFlag"][];
-    };
     /** @enum {string} */
     SecureFormVaultKind: "login" | "totp" | "contact";
     /** @enum {string} */
@@ -20843,8 +21339,10 @@ export interface components {
       status: components["schemas"]["DecisionStatus"];
       /** @description What the run returned or why it did not run, after it finished. */
       outcome?: string;
-      /** @description Optional structured terminal reason code when status is expired (for example withdrawn_by_agent or stopped_by_user). */
+      /** @description Optional structured terminal reason code. approved_no_op is a successful (status=succeeded) approval with no applied change. Other examples include withdrawn_by_agent and stopped_by_user. */
       outcome_code?: string;
+      /** @description Optional structured reason for an outcome code. For approved_no_op, this is one of no_changes_needed, precondition_skipped, dry_run_only, or aborted_before_apply. */
+      outcome_reason_code?: string;
       /** @description When a pending card expires; absent for a card that waits until it is answered. For an approved runtime_permission, when the approval lapses. */
       expires_at?: components["schemas"]["Timestamp"];
       /** @description Canonical SHA-256 hash over the exact visible payload text and critical execution parameters shown on this approval card. */
@@ -20952,6 +21450,8 @@ export interface components {
       agent?: components["schemas"]["ActorRef"];
       runtime_type?: components["schemas"]["LocalRuntimeType"];
       model?: string;
+      /** @description The explicitly selected fallback model used after the primary compaction model was rate limited. */
+      fallback_model?: string;
       /**
        * Format: int64
        * @description Observed context token count immediately before compaction, when reported by the Runtime.
@@ -21056,6 +21556,8 @@ export interface components {
       run_id?: string;
     };
     Message: {
+      /** @description Explicit Local Computer required for this Message. Never substitute another Computer when unavailable. Omission keeps normal Agent delivery. */
+      target_computer_id?: components["schemas"]["Id"];
       id: components["schemas"]["Id"];
       tenant_id: components["schemas"]["Id"];
       room_id: components["schemas"]["Id"];
@@ -21249,6 +21751,38 @@ export interface components {
       | "background_check"
       | "background_proactive"
       | "background_routine";
+    /**
+     * @description degraded when one or more bound MCP servers failed; healthy clears prior stale diagnosis.
+     * @enum {string}
+     */
+    AgentRuntimeMcpDiagnosisStatus: "degraded" | "healthy";
+    /**
+     * @description Structured cause of a bound MCP server failure; never derived from prose matching.
+     * @enum {string}
+     */
+    AgentRuntimeMcpFailureReason:
+      | "start_failed"
+      | "timeout"
+      | "credentials_missing"
+      | "policy_blocked"
+      | "tools_changed";
+    /** @description Sanitized per-server MCP failure diagnosis without tokens, secrets, or local file paths. */
+    AgentRuntimeMcpServerDiagnosis: {
+      server_id: string;
+      display_name: string;
+      reason: components["schemas"]["AgentRuntimeMcpFailureReason"];
+      detail?: string;
+      retryable: boolean;
+    };
+    /** @description Bounded, sanitized MCP availability diagnosis scoped to the active Room and Agent. */
+    AgentRuntimeMcpDiagnosis: {
+      status: components["schemas"]["AgentRuntimeMcpDiagnosisStatus"];
+      servers?: components["schemas"]["AgentRuntimeMcpServerDiagnosis"][];
+      retryable: boolean;
+      /** @description Safe relative Tenant settings route/anchor for inspecting this Agent's MCP configuration. */
+      settings_route?: string;
+      agent_actor_id?: components["schemas"]["Id"];
+    };
     /** @description Public classified failure; contains no credentials, raw secrets, or task input. Each code is set where the failure is observed, from structured signals only. detail is an optional redacted, single-line diagnostic summary for Activity display. byok_authentication_failed means a BYOK model endpoint rejected the Computer's configured API key, so the person can check or update the API key in Settings > Models rather than signing in to the AI app again. model_unavailable means the model service refused the selected model for the Runtime's account, so the Agent needs another model or another sign-in. model_not_offered means the Agent's Computer does not offer the selected model for its Runtime, or the model does not support the selected reasoning effort, so the Runtime could not start; the Agent needs a model and reasoning effort that Computer offers. local_model_unavailable means the Agent's Computer could not load the Agent's local model (not enough free memory, not fully downloaded, or loading took too long), so the Runtime did not start; the person can manage it on the Computer's Models page or choose another model. model_gateway_unavailable means the Agent's Computer could not start or reach its local model gateway (such as Bifrost for BYOK), so the Runtime did not start; the person can check the Computer's Models page or Local Computer diagnostics before retrying. airgap_cloud_model_blocked means local Air-Gapped Mode refused a cloud model or external gateway before starting the Runtime, so the person can switch to a local model or disable Air-Gapped Mode. context_too_long means the conversation no longer fits the model's context window. model_service_error means the model service reported a server-side error. timeout means the Runtime hit its local execution deadline. waiting_background_timeout means the Run remained in waiting_background with no substantive progress beyond its configured idle timeout and was terminated to unblock subsequent queued work. execution_outcome_unknown means a command was dispatched but no validated exit was observed before unexpected transport or Runtime failure. Intentional cancellation, authorization loss or unavailability, and normal retirement do not create this classification. Authorization loss or unavailability includes explicit revocation, authorization checks that fail or time out, and authorization expiry. This code does not currently cover unknown effects caused by control-plane disconnection. It remains a failed Run and must not be automatically replayed; verify its effects before starting another Run. reply_undelivered means a Room Run finished while a Human who mentioned the Agent waited for its reply, every message write the Agent tried to post failed, and no reply reached the Room. reply_not_sent means a Room Run finished while a Human who mentioned the Agent waited for its reply and no reply reached the Room without any failed message write attempt (for instance, the Runtime ended the turn in text nobody sees, which is not posted for it). interrupted means the Run stopped before it finished for a reason other than a user cancellation, such as a restart or a Runner stopped on its Computer; part of its work may have taken effect and it is not replayed. computer_unavailable means the Agent's Computer could not run it: the Computer is unreachable, the Agent's Runner is stopped there, or the Runtime is not enabled. cleanup_unconfirmed means the Runtime process could not be confirmed stopped. response_too_large means the reply exceeded the Room's size limit. unclassified means no structured signal identified the cause. runtime_type is present when the failure belongs to a selected Runtime; it is absent for failures the Agent Service or TeamHub observes without one. */
     AgentRuntimeExecutionFailure: {
       /** @enum {string} */
@@ -21293,6 +21827,7 @@ export interface components {
       /** @description Optional home-redacted executable path when the failing Runtime used an explicit custom override. */
       executable_override?: string;
       executable_override_source?: components["schemas"]["ExecutableOverrideSource"];
+      mcp_diagnosis?: components["schemas"]["AgentRuntimeMcpDiagnosis"];
     };
     TenantFailedRoomRun: {
       /** @description Visible parent Room ID that this failure belongs to (matching failed_room_ids). */
@@ -21337,6 +21872,11 @@ export interface components {
       /** @enum {string} */
       status: "running" | "waiting_for_approval";
     };
+    /**
+     * @description Strict bounded execution category of a running Room's currently active tool call (shell command or Python script).
+     * @enum {string}
+     */
+    RoomRunningActivityKind: "shell" | "python";
     TenantRoomActivity: {
       /** @description Room IDs with at least one visible active (queued or running) Local Run in an active Room Agent membership that has not replied (see RoomRunStatus.replied). Work in a Thread counts for its parent Room. An empty array means no visible Room is working. */
       running_room_ids: string[];
@@ -21346,6 +21886,10 @@ export interface components {
       failed_rooms?: components["schemas"]["TenantFailedRoomRun"][];
       /** @description Non-quiet background Tasks currently running (or waiting for approval) for visible Rooms in this Tenant, oldest first. Optional for backward compatibility with older clients. */
       running_tasks?: components["schemas"]["TenantRunningTask"][];
+      /** @description Optional map of authorized running Room ID to its currently active bounded tool execution category (shell or python), derived server-side without exposing raw commands or arguments. Rooms currently thinking or running other tools are omitted. Optional for backward compatibility with tolerant OpenAPI clients. */
+      running_room_activities?: {
+        [key: string]: components["schemas"]["RoomRunningActivityKind"];
+      };
     };
     DismissTenantFailedRoomRunsRequest: {
       /** @description Specific failed Local Run IDs to dismiss for the signed-in Human in this Tenant. */
@@ -21486,6 +22030,53 @@ export interface components {
       failure_code?: string;
       created_at: components["schemas"]["Timestamp"];
     };
+    TenantUsageHeatmapDay: {
+      /** @description UTC calendar day in YYYY-MM-DD format. */
+      date: string;
+      /** Format: int64 */
+      tokens: number;
+      /** Format: int64 */
+      runs: number;
+      /** Format: double */
+      estimated_cost_usd: number;
+      /**
+       * Format: int32
+       * @description Relative daily activity intensity bucket from 0 (none) to 4 (highest).
+       */
+      level: number;
+    };
+    TenantUsageTokenComposition: {
+      /**
+       * Format: int64
+       * @description Uncached prompt input tokens in the selected period.
+       */
+      input_tokens: number;
+      /**
+       * Format: int64
+       * @description Completion output tokens in the selected period.
+       */
+      output_tokens: number;
+      /**
+       * Format: int64
+       * @description Thinking and reasoning tokens in the selected period.
+       */
+      reasoning_tokens: number;
+      /**
+       * Format: int64
+       * @description Prompt tokens served from provider or local prefix cache.
+       */
+      cache_read_tokens: number;
+      /**
+       * Format: int64
+       * @description Prompt tokens written to create or refresh prompt cache entries.
+       */
+      cache_write_tokens: number;
+      /**
+       * Format: double
+       * @description Estimated USD saved by prompt cache reads versus uncached input pricing for catalog-matched cloud models; null when pricing is unavailable.
+       */
+      cache_savings_usd?: number | null;
+    };
     TenantUsageSummary: {
       tenant_id: components["schemas"]["Id"];
       range: components["schemas"]["TenantUsageSummaryRange"];
@@ -21496,6 +22087,9 @@ export interface components {
       by_model: components["schemas"]["TenantUsageModelBreakdown"][];
       by_failure_code: components["schemas"]["TenantUsageFailureCodeCount"][];
       recent_runs?: components["schemas"]["TenantUsageRecentRun"][];
+      /** @description Bounded 53-week (371-day) daily activity heatmap across UTC days, oldest to newest. */
+      activity_heatmap?: components["schemas"]["TenantUsageHeatmapDay"][];
+      token_composition?: components["schemas"]["TenantUsageTokenComposition"];
       /** @description Version tag of the reference cloud pricing catalog used for cost and savings estimates. */
       pricing_catalog_version?: string;
     };
@@ -21611,6 +22205,8 @@ export interface components {
       status: "canceled" | "not_running";
     };
     RoomQueuedMessage: {
+      /** @description Explicit Local Computer required for this Message. Never substitute another Computer when unavailable. Omission keeps normal Agent delivery. */
+      target_computer_id?: components["schemas"]["Id"];
       message_id: components["schemas"]["Id"];
       room_id: components["schemas"]["Id"];
       raw_message: string;
@@ -21792,6 +22388,23 @@ export interface components {
       instruction_tier: components["schemas"]["RoomContextInstructionTier"];
       is_local: boolean;
       estimated_context_breakdown?: components["schemas"]["RoomContextEstimatedBreakdown"];
+      /**
+       * Format: date-time
+       * @description Optional RFC 3339 UTC timestamp when the provider's prompt cache is expected to expire. Omitted for local models, unknown providers, or when cached prompt tokens are zero.
+       */
+      prompt_cache_expires_at?: string | null;
+      /** @description True when prompt_cache_expires_at is derived from a documented provider minimum TTL rather than an exact server-reported expiry. */
+      prompt_cache_estimated?: boolean;
+      /**
+       * Format: int64
+       * @description Cached prompt token count currently covered by the warm prompt cache.
+       */
+      prompt_cache_tokens?: number;
+      /**
+       * Format: int32
+       * @description Prompt cache TTL window in seconds (for example 300 for 5m or 3600 for 1h).
+       */
+      prompt_cache_ttl_seconds?: number;
       updated_at?: components["schemas"]["Timestamp"];
     };
     RoomContextTelemetryList: {
@@ -22144,6 +22757,8 @@ export interface components {
     };
     /** @description context_message_ids are optional context and never satisfy the Message content requirement by themselves. raw_message and segments may be empty only when attachment_upload_ids or context_document_version_ids is non-empty. */
     MessageCreateRequest: {
+      /** @description Explicit Local Computer required for this Message. Never substitute another Computer when unavailable. Omission keeps normal Agent delivery. */
+      target_computer_id?: components["schemas"]["Id"];
       /** @description Optional reviewed group roster. A change before commit rejects the send with ROOM_MEMBERS_CHANGED. */
       expected_membership?: {
         actor_id: components["schemas"]["Id"];
@@ -22839,6 +23454,7 @@ export interface components {
       /** @description Optional public queue label for queued, or the full provider-visible reasoning summary title for thinking. Omit for working and waiting_background; raw reasoning is never allowed. */
       title?: string;
       goal_state?: components["schemas"]["GoalState"];
+      mcp_diagnosis?: components["schemas"]["AgentRuntimeMcpDiagnosis"];
     };
     AgentRuntimeStoppedStatusChangedEvent: {
       /** @constant */
@@ -22889,6 +23505,11 @@ export interface components {
       title: string;
       content?: components["schemas"]["AgentRuntimeActivityContentBlock"][];
       progress?: components["schemas"]["AgentRuntimeActivityProgress"];
+      /**
+       * @description Optional bounded tool execution category (shell or python) preserved across redacted delegated Task presentations without exposing raw command strings, arguments, or secrets.
+       * @enum {string}
+       */
+      tool_activity_kind?: "shell" | "python";
     };
     AgentRuntimeActivityUpdatedEvent: {
       /** @constant */
@@ -23041,6 +23662,17 @@ export interface components {
       final?: boolean;
       steps?: components["schemas"]["AgentRuntimeTurnMetricsStep"][];
       estimated_context_breakdown?: components["schemas"]["AgentRuntimeEstimatedContextBreakdown"];
+      /**
+       * Format: date-time
+       * @description Optional RFC 3339 UTC timestamp when the provider's prompt cache is expected to expire.
+       */
+      prompt_cache_expires_at?: string | null;
+      /** @description True when prompt_cache_expires_at is derived from a documented provider minimum TTL rather than an exact server-reported expiry. */
+      prompt_cache_estimated?: boolean;
+      /** Format: int64 */
+      prompt_cache_tokens?: number;
+      /** Format: int32 */
+      prompt_cache_ttl_seconds?: number;
     };
     AgentRuntimePersistedPresentationEvent:
       | components["schemas"]["AgentRuntimeWorkingStatusChangedEvent"]
@@ -28309,7 +28941,10 @@ export interface components {
         | "minute_quota_exceeded"
         | "hour_quota_exceeded"
         | "consecutive_429_403"
-        | "upstream_rate_limited";
+        | "upstream_rate_limited"
+        | "explicit_denial"
+        | "transient_limit"
+        | "consecutive_upstream_error";
       requests_last_minute: number;
       requests_last_hour: number;
       limit_per_minute: number;
@@ -28320,6 +28955,13 @@ export interface components {
       cooldown_until: string;
       can_manual_reset: boolean;
       source?: string;
+      /** @enum {string} */
+      state?: "halted" | "cooldown";
+      /** @enum {string} */
+      kind?: "explicit_denial" | "rate_limit_cooldown" | "transient_halt";
+      /** Format: date-time */
+      retry_after_until?: string;
+      manual_resume_required?: boolean;
     };
     AutoReviewBreakerTargetState: {
       target: string;
@@ -30511,11 +31153,21 @@ export interface components {
     OpsCanvasHandoffRunStatus:
       | "queued"
       | "awaiting_approval"
+      | "awaiting_review"
+      | "needs_you_escalated"
       | "dispatched"
       | "cancelled"
       | "blocked_max_hops"
       | "blocked_cycle"
       | "failed";
+    OpsCanvasHandoffSendBackRecord: {
+      sendBackOperationId?: string;
+      attempt: number;
+      feedback: string;
+      reason?: string;
+      /** Format: date-time */
+      sentAt: string;
+    };
     OpsCanvasHandoffRunReceipt: {
       operationId: string;
       status: components["schemas"]["OpsCanvasHandoffRunStatus"];
@@ -30526,6 +31178,12 @@ export interface components {
       /** Format: date-time */
       updatedAt: string;
       approvalRequestId?: string;
+      sendBackCount?: number;
+      sendBackLimit?: number;
+      circuitBreakerTripped?: boolean;
+      lastSendBackFeedback?: string;
+      lastSendBackReason?: string;
+      sendBackHistory?: components["schemas"]["OpsCanvasHandoffSendBackRecord"][];
     };
     OpsCanvasNullableHandoffRunReceipt:
       | components["schemas"]["OpsCanvasHandoffRunReceipt"]
@@ -30538,6 +31196,12 @@ export interface components {
       trigger: components["schemas"]["OpsCanvasHandoffTrigger"];
       handoffPromptTemplate: string;
       requireOwnerApproval: boolean;
+      youReview?: boolean;
+      sendBackLimit?: number;
+      workflowTemplateId?: string;
+      sourceStepId?: string;
+      targetStepId?: string;
+      handIn?: string;
       enabled: boolean;
       maxHops: number;
       lastRunReceipt: components["schemas"]["OpsCanvasNullableHandoffRunReceipt"];
@@ -30709,6 +31373,10 @@ export interface components {
       handoffPromptTemplate: string;
       /** @default true */
       requireOwnerApproval: boolean;
+      /** @description Optional node-level owner review pause gate (defaults to false on server when omitted). */
+      youReview?: boolean;
+      /** @description Optional durable send-back circuit-breaker limit in 1..5 (defaults to 3 on server when omitted). */
+      sendBackLimit?: number;
       /** @default true */
       enabled: boolean;
       /** @default 5 */
@@ -30731,6 +31399,8 @@ export interface components {
       trigger?: components["schemas"]["OpsCanvasHandoffTrigger"];
       handoffPromptTemplate?: string;
       requireOwnerApproval?: boolean;
+      youReview?: boolean;
+      sendBackLimit?: number;
       enabled?: boolean;
       maxHops?: number;
     };
@@ -30747,6 +31417,151 @@ export interface components {
       wire: components["schemas"]["OpsCanvasHandoffWire"];
       receipt: components["schemas"]["OpsCanvasHandoffRunReceipt"];
       idempotentReplay: boolean;
+    };
+    OpsCanvasHandoffWireSendBackRequest: {
+      operationId: string;
+      sendBackOperationId?: string;
+      /** @description Structured revision feedback sent back to the upstream step/agent. */
+      feedback: string;
+      /** @description Optional short category or reason for sending back. */
+      reason?: string;
+    };
+    OpsCanvasHandoffWireSendBackResponse: {
+      wire: components["schemas"]["OpsCanvasHandoffWire"];
+      receipt: components["schemas"]["OpsCanvasHandoffRunReceipt"];
+      sendBackCount: number;
+      sendBackLimit: number;
+      remainingSendBacks: number;
+      circuitBreakerTripped: boolean;
+      idempotentReplay: boolean;
+    };
+    /**
+     * @description Everyday collaboration deliverable kind produced by a workflow step.
+     * @enum {string}
+     */
+    OpsCanvasWorkflowHandInKind: "document" | "note" | "outcome";
+    OpsCanvasWorkflowStep: {
+      id: string;
+      name: string;
+      description?: string;
+      agentRole?: string;
+      assigneeHint?: string;
+      handIn: components["schemas"]["OpsCanvasWorkflowHandInKind"];
+      youReview: boolean;
+      sendBackLimit: number;
+      outcomes?: string[];
+      prompt: string;
+      tools?: string[];
+      permissions?: string[];
+    };
+    OpsCanvasWorkflowHandoff: {
+      from: string;
+      to: string;
+      trigger: components["schemas"]["OpsCanvasHandoffTrigger"];
+      prompt?: string;
+      youReview?: boolean;
+      sendBackLimit?: number;
+      maxHops: number;
+      whenOutcome?: string;
+    };
+    OpsCanvasWorkflowTemplate: {
+      schemaVersion: string;
+      id: string;
+      name: string;
+      description?: string;
+      steps: components["schemas"]["OpsCanvasWorkflowStep"][];
+      handoffs: components["schemas"]["OpsCanvasWorkflowHandoff"][];
+    };
+    OpsCanvasWorkflowExportResponse: {
+      filename: string;
+      sha256: string;
+      sizeBytes: number;
+      yaml: string;
+      template: components["schemas"]["OpsCanvasWorkflowTemplate"];
+    };
+    OpsCanvasWorkflowValidateRequest: {
+      yaml: string;
+    };
+    OpsCanvasWorkflowValidationIssue: {
+      field: string;
+      code: string;
+      message: string;
+    };
+    OpsCanvasWorkflowValidateResponse: {
+      valid: boolean;
+      sizeBytes: number;
+      sha256?: string;
+      normalizedYaml?: string;
+      template?: components["schemas"]["OpsCanvasWorkflowTemplate"];
+      errors: components["schemas"]["OpsCanvasWorkflowValidationIssue"][];
+    };
+    OpsCanvasWorkflowImportRequest: {
+      operationId?: string;
+      yaml: string;
+      /** @description Optional explicit mapping from workflow step IDs to visible Ops Canvas room, agent, or task endpoints. */
+      stepBindings?: {
+        [key: string]: components["schemas"]["OpsCanvasHandoffSource"];
+      };
+      /** @default false */
+      replaceExisting: boolean;
+      /** @default false */
+      dryRun: boolean;
+    };
+    OpsCanvasWorkflowImportResponse: {
+      template: components["schemas"]["OpsCanvasWorkflowTemplate"];
+      normalizedYaml: string;
+      sha256: string;
+      wires: components["schemas"]["OpsCanvasHandoffWire"][];
+      createdWireCount: number;
+      updatedWireCount: number;
+      removedWireCount: number;
+      dryRun: boolean;
+      idempotentReplay: boolean;
+    };
+    OpsCanvasWorkflowDiffRequest: {
+      /** @description Optional baseline .linger-workflow.yaml; when omitted, compares against the caller's current exported Ops Canvas workflow. */
+      previousYaml?: string;
+      nextYaml: string;
+    };
+    /**
+     * @description Risk tier computed when comparing two declarative workflow templates.
+     * @enum {string}
+     */
+    OpsCanvasWorkflowDiffRiskLevel: "low" | "elevated";
+    OpsCanvasWorkflowDiffReason: {
+      code: string;
+      severity: components["schemas"]["OpsCanvasWorkflowDiffRiskLevel"];
+      stepId?: string;
+      handoffKey?: string;
+      field?: string;
+      message: string;
+    };
+    OpsCanvasWorkflowDiffChange: {
+      kind: string;
+      stepId?: string;
+      handoffKey?: string;
+      field?: string;
+      beforeValue?: string;
+      afterValue?: string;
+      riskImpact: components["schemas"]["OpsCanvasWorkflowDiffRiskLevel"];
+      message: string;
+    };
+    OpsCanvasWorkflowDiffSummary: {
+      stepsAdded: number;
+      stepsRemoved: number;
+      stepsModified: number;
+      handoffsAdded: number;
+      handoffsRemoved: number;
+      handoffsModified: number;
+      elevatedReasonCount: number;
+    };
+    OpsCanvasWorkflowDiffResponse: {
+      riskLevel: components["schemas"]["OpsCanvasWorkflowDiffRiskLevel"];
+      previousSha256: string;
+      nextSha256: string;
+      reasons: components["schemas"]["OpsCanvasWorkflowDiffReason"][];
+      changes: components["schemas"]["OpsCanvasWorkflowDiffChange"][];
+      summary: components["schemas"]["OpsCanvasWorkflowDiffSummary"];
     };
     OpsCanvasProjectZoneListResponse: {
       zones: components["schemas"]["OpsCanvasProjectZone"][];
@@ -32430,19 +33245,20 @@ export interface components {
       /** @description Optional offline LGRENT1 Ed25519 entitlement token installed directly without network access. */
       token?: string;
     };
-    /**
-     * @description Network IM channel provider identifier.
-     * @enum {string}
-     */
-    IMChannelProvider:
-      | "wechat"
-      | "telegram"
-      | "discord"
-      | "feishu"
-      | "slack"
-      | "dingtalk"
-      | "matrix"
-      | "mattermost";
+    IMChannelPlugin: {
+      id: string;
+      name: string;
+      icon_svg?: string;
+      /**
+       * @description Optional instructions for the pairing dialog before the first view. The active view determines which controls are shown.
+       * @enum {string}
+       */
+      pairing_hint?: "scan";
+      capabilities: ("text" | "typing" | "image" | "file")[];
+      max_text_chars: number;
+    };
+    /** @description Network IM channel provider identifier. */
+    IMChannelProvider: string;
     /**
      * @description Live operational state of one IM channel binding.
      * @enum {string}
@@ -32456,6 +33272,8 @@ export interface components {
       | "disconnected"
       | "error";
     IMChannelBinding: {
+      computer_id?: string;
+      fingerprint?: string;
       id: components["schemas"]["Id"];
       provider: components["schemas"]["IMChannelProvider"];
       /**
@@ -32483,6 +33301,7 @@ export interface components {
     IMChannelListResponse: {
       /** @description True when secret storage and Node Services channel supervision are available. */
       available: boolean;
+      plugins?: components["schemas"]["IMChannelPlugin"][];
       supported_providers: components["schemas"]["IMChannelProvider"][];
       bindings: components["schemas"]["IMChannelBinding"][];
     };
@@ -32526,6 +33345,9 @@ export interface components {
      * @enum {string}
      */
     IMChannelPairingStatus:
+      | "waiting"
+      | "waiting_action"
+      | "waiting_browser"
       | "waiting_scan"
       | "scanned"
       | "need_verify_code"
@@ -32533,10 +33355,36 @@ export interface components {
       | "confirmed"
       | "expired"
       | "failed";
+    IMChannelPairingComponent: {
+      /** @enum {string} */
+      type: "qr" | "link" | "notice" | "input" | "confirm" | "select";
+      value?: string;
+      label?: string;
+      translations?: {
+        [key: string]: string;
+      };
+      /** @enum {string} */
+      tone?: "error" | "info";
+      secret?: boolean;
+      options?: {
+        value: string;
+        label: string;
+        translations?: {
+          [key: string]: string;
+        };
+      }[];
+    };
+    IMChannelAuthChallenge: {
+      /** @enum {string} */
+      type: "qr" | "url" | "code" | "view";
+      value?: string;
+      components?: components["schemas"]["IMChannelPairingComponent"][];
+    };
     IMChannelPairingSession: {
       pairing_id: string;
       provider: components["schemas"]["IMChannelProvider"];
       status: components["schemas"]["IMChannelPairingStatus"];
+      challenge?: components["schemas"]["IMChannelAuthChallenge"];
       qr_code_url?: string;
       error_code?: string;
       binding?: components["schemas"]["IMChannelBinding"];
@@ -33733,6 +34581,15 @@ export interface components {
         "application/json": components["schemas"]["ModelSourceErrorResponse"];
       };
     };
+    /** @description The Computer or TeamHub refused the local plugin configuration request; error.code is one of PluginErrorCode. */
+    PluginRefused: {
+      headers: {
+        [name: string]: unknown;
+      };
+      content: {
+        "application/json": components["schemas"]["PluginErrorResponse"];
+      };
+    };
     /** @description The Computer or TeamHub could not serve system telemetry; error.code is one of SystemTelemetryErrorCode. */
     SystemTelemetryRefused: {
       headers: {
@@ -33830,6 +34687,7 @@ export interface components {
     Limit: number;
     /** @description Reusing the same key with the same canonical request returns the original result. Reusing it with different input returns 409 IDEMPOTENCY_KEY_REUSED. */
     IdempotencyKey: components["schemas"]["IdempotencyKey"];
+    PluginId: components["schemas"]["PluginId"];
     /** @description Return only Room Events whose room_seq is strictly greater than this value. */
     AfterRoomSeq: number;
   };
@@ -36888,6 +37746,129 @@ export interface operations {
       };
     };
   };
+  getLocalComputerMcpToolsBaselines: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Current MCP tools baseline status and pending drift diffs. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["LocalMcpToolsBaselinesView"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      502: components["responses"]["BadGateway"];
+      503: components["responses"]["ServiceUnavailable"];
+      /** @description Local Computer request timed out. */
+      504: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorResponse"];
+        };
+      };
+    };
+  };
+  approveLocalComputerMcpToolsBaseline: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["LocalMcpToolsBaselineDecisionRequest"];
+      };
+    };
+    responses: {
+      /** @description Created or reused Tier C cli_action_confirmation card bound to the exact reviewed MCP tools/list digest. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["McpToolsBaselineApprovalConfirmationView"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      502: components["responses"]["BadGateway"];
+      503: components["responses"]["ServiceUnavailable"];
+      /** @description Local Computer request timed out. */
+      504: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorResponse"];
+        };
+      };
+    };
+  };
+  rejectLocalComputerMcpToolsBaseline: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["LocalMcpToolsBaselineDecisionRequest"];
+      };
+    };
+    responses: {
+      /** @description Updated MCP tools baseline snapshot after rejection. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["LocalMcpToolsBaselinesView"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      502: components["responses"]["BadGateway"];
+      503: components["responses"]["ServiceUnavailable"];
+      /** @description Local Computer request timed out. */
+      504: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorResponse"];
+        };
+      };
+    };
+  };
   getLocalComputerDshExtensions: {
     parameters: {
       query?: never;
@@ -37599,6 +38580,42 @@ export interface operations {
       502: components["responses"]["ModelSourceRefused"];
       503: components["responses"]["ModelSourceRefused"];
       504: components["responses"]["ModelSourceRefused"];
+    };
+  };
+  configureLocalComputerPlugin: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        computerId: components["parameters"]["ComputerId"];
+        pluginId: components["parameters"]["PluginId"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["PluginConfigureRequest"];
+      };
+    };
+    responses: {
+      /** @description Updated local plugin configuration and probed catalog view. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["PluginConfigureView"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["PluginRefused"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["PluginRefused"];
+      502: components["responses"]["PluginRefused"];
+      503: components["responses"]["PluginRefused"];
+      504: components["responses"]["PluginRefused"];
     };
   };
   listLocalComputerByokModels: {
@@ -53997,6 +55014,173 @@ export interface operations {
       503: components["responses"]["ServiceUnavailable"];
     };
   };
+  sendBackOpsCanvasHandoffWire: {
+    parameters: {
+      query?: never;
+      header?: {
+        /** @description Optional client-generated idempotency key equivalent to request body sendBackOperationId. */
+        "Idempotency-Key"?: string;
+      };
+      path: {
+        tenantId: components["schemas"]["Id"];
+        wireId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["OpsCanvasHandoffWireSendBackRequest"];
+      };
+    };
+    responses: {
+      /** @description Revision feedback dispatched upstream or idempotently replayed. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["OpsCanvasHandoffWireSendBackResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  exportOpsCanvasWorkflow: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Deterministic exported .linger-workflow.yaml payload and parsed template. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["OpsCanvasWorkflowExportResponse"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  validateOpsCanvasWorkflow: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["OpsCanvasWorkflowValidateRequest"];
+      };
+    };
+    responses: {
+      /** @description Validation result containing normalized template or structured validation errors. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["OpsCanvasWorkflowValidateResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      413: components["responses"]["PayloadTooLarge"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  importOpsCanvasWorkflow: {
+    parameters: {
+      query?: never;
+      header?: {
+        /** @description Optional client-generated idempotency key equivalent to request body operationId. */
+        "Idempotency-Key"?: string;
+      };
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["OpsCanvasWorkflowImportRequest"];
+      };
+    };
+    responses: {
+      /** @description Dry-run preview or idempotent replay of an imported workflow template. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["OpsCanvasWorkflowImportResponse"];
+        };
+      };
+      /** @description Newly instantiated Ops Canvas workflow template and wires. */
+      201: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["OpsCanvasWorkflowImportResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      413: components["responses"]["PayloadTooLarge"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  diffOpsCanvasWorkflow: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["OpsCanvasWorkflowDiffRequest"];
+      };
+    };
+    responses: {
+      /** @description Risk-tiered workflow diff result with structured reasons and changes. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["OpsCanvasWorkflowDiffResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      413: components["responses"]["PayloadTooLarge"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
   listOpsCanvasZones: {
     parameters: {
       query?: {
@@ -56348,7 +57532,10 @@ export interface operations {
   };
   startIMChannelPairing: {
     parameters: {
-      query?: never;
+      query?: {
+        computer_id?: string;
+        fingerprint?: string;
+      };
       header?: never;
       path: {
         provider: components["schemas"]["IMChannelProvider"];

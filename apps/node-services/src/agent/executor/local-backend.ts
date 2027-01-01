@@ -264,6 +264,7 @@ export function createLocalContextRuntimeBackend(
       await options.gateway.awaitInitialRuntimeDiagnostics?.(
         request.runtime.placement.computerId,
         request.signal,
+        request.runtime.placement.runtimeType,
       );
       request.signal.throwIfAborted();
       const recoveryBudget = getColdStartRecoveryBudget(request.signal);
@@ -318,6 +319,7 @@ async function resolveLocalBackendInstructionTier(options: {
   await options.gateway.awaitInitialRuntimeDiagnostics?.(
     options.runtime.placement.computerId,
     options.signal,
+    options.runtime.placement.runtimeType,
   );
   options.signal.throwIfAborted();
   let model: LocalRuntimeModelDefinition;
@@ -722,6 +724,7 @@ async function activateLocalContextRuntime(
       await options.gateway.awaitInitialRuntimeDiagnostics?.(
         request.runtime.placement.computerId,
         request.signal,
+        request.runtime.placement.runtimeType,
       );
       request.signal.throwIfAborted();
       const model = options.gateway.requireLocalPlacement(
@@ -1145,6 +1148,7 @@ async function buildExternalMcpRelayServers(
       return {
         mcpId: server.mcpId,
         name: server.name,
+        transport: server.transport,
         url: server.url,
         toolNames: server.allowedTools,
         allowAllTools: server.allowedTools.length === 0,

@@ -61,32 +61,117 @@ const MCP_META_TOOL_NAMES = new Set([
   "invoke_capability",
 ]);
 
+const MEETING_TEMPLATE_PREF_COMMANDS = [
+  "meetings preferences get",
+  "meetings preferences set",
+  "meetings series-defaults delete",
+  "meetings series-defaults set",
+  "meetings templates create",
+  "meetings templates delete",
+  "meetings templates favorite",
+  "meetings templates list",
+  "meetings templates update",
+] as const;
+
+/**
+ * Commands blocked inside a Task Context by `TaskContextAllowed: false` in
+ * `apps/teamhub/internal/agentauth/action_policy.go` (in addition to commands
+ * whose CLI `CommandDefinition` sets `unavailableInTask`).
+ */
 const TASK_CONTEXT_BLOCKED_COMMANDS = new Set([
   "agent avatar list",
+  "agent look-around run",
+  "agent look-around set",
+  "agent package export",
+  "agent package import",
+  "briefing audio",
+  "briefing context",
+  "briefing latest",
+  "crew diagnose",
+  "crew dry-run",
+  "crew resolve",
+  "crew status",
+  "docs search",
+  "docs storage",
+  "docs trash list",
+  "docs trash move",
+  "docs trash purge",
+  "docs trash restore",
+  "gallery clear",
+  "gallery hide",
+  "gallery list",
+  "gallery restore",
+  "gallery restore-all",
   "inbox list",
   "inbox snooze",
   "inbox unsnooze",
-  "wiki preview",
-  "wiki graph",
+  "jury post-verdict",
+  "jury run",
+  "meetings hide",
+  "meetings memo get",
+  "meetings memo set",
+  ...MEETING_TEMPLATE_PREF_COMMANDS,
+  "meetings speakers delete",
+  "meetings speakers set",
+  "meetings transcript edit",
+  "meetings transcript get",
+  "models accel set",
+  "models byok list",
+  "models byok test",
+  "models cancel",
+  "models custom import",
+  "models custom install",
+  "models custom remove",
+  "models download",
+  "models kit apply",
+  "models load",
+  "models magpie restore",
+  "models magpie takeover",
+  "models mirror redetect",
+  "models mirror set",
+  "models multimodal install",
+  "models multimodal remove",
+  "models refresh",
+  "models remove",
+  "models switch",
+  "models unload",
+  "privacy glossary add",
+  "privacy glossary clear",
+  "privacy glossary remove",
+  "privacy policy set",
+  "privacy savings set-reference",
+  "privacy vault clear",
+  "proactive subscriptions",
+  "proactive unsubscribe",
+  "profile skill publish",
+  "web config",
   "wiki annotations list",
-  "wiki memory list",
+  "wiki export-garden",
+  "wiki graph",
   "wiki memory get",
+  "wiki memory list",
+  "wiki preview",
+  "wiki sync",
 ]);
 
 /**
- * Fail-closed allowlist of CLI commands permitted under server external
+ * Fail-closed allowlist of online CLI commands permitted under server external
  * non-Owner taint (`whoami.policy.external_taint === true`). Mirrors
  * `ExternalNonOwnerAllowed: true` in
- * `apps/teamhub/internal/agentauth/action_policy.go` plus pure-offline Tier A
- * CLI commands that require no server authorization.
+ * `apps/teamhub/internal/agentauth/action_policy.go` (excluding `connector_*`
+ * commands whose `/api/agent/v1/apps/account` prelude enforces
+ * `list_connected_apps` with `ExternalNonOwnerAllowed: false`), plus `"whoami"`
+ * because live preflight itself just received this payload from
+ * `GET /api/agent/v1/whoami/capabilities`.
  */
 const EXTERNAL_TAINT_ALLOWED_COMMANDS = new Set([
-  "whoami",
   "agent avatar list",
   "agent templates",
-  "apps search",
+  "apps cancel-confirmation",
   "apps execute",
+  "apps search",
   "automation list",
+  "automation show",
   "channel reply-prepare",
   "computer permissions status",
   "docs comment get",
@@ -99,66 +184,409 @@ const EXTERNAL_TAINT_ALLOWED_COMMANDS = new Set([
   "message send",
   "message sequence",
   "routine list",
+  "routine show",
   "task create",
+  "web connect",
+  "web list",
+  "web open",
   "web search",
-  "capabilities search",
-  "doctor",
-  "skills preflight",
+  "whoami",
 ]);
 
 /**
- * Commands whose TeamHub server `ActionPolicy` uses `ActionTierLegacy` with
- * `ExternalNonOwnerAllowed: true` while their CLI risk tier is B or C.
- * Under `whoami.policy.external_taint === true`, TeamHub grants
- * `allowed_tiers: ["tier_a", "legacy"]` (blocking Tier B/C actions) while
- * permitting these Legacy actions subject to `read_only_sweep`, actor kind,
- * and Task Context checks.
+ * Online CLI commands whose TeamHub server `ActionPolicy` and route policy use
+ * `ActionTierLegacy` with effective `ReadOnlySweepAllowed: true` (see
+ * `apps/teamhub/internal/agentauth/action_policy.go` and
+ * `apps/teamhub/internal/app/agent_api_route_policy.go`). They require
+ * `"legacy"` in `whoami.policy.allowed_tiers` and remain permitted during
+ * `read_only_sweep: true`.
  */
-const LEGACY_SERVER_TIER_EXTERNAL_TAINT_COMMANDS = new Set([
+const LEGACY_SWEEP_ALLOWED_COMMANDS = new Set([
+  "account-profile show",
+  "agent get",
+  "agent list",
+  "agent look-around get",
+  "agent look-around list",
+  "agent suggest",
+  "agent templates",
+  "apps list",
+  "apps search",
+  "automation list",
+  "automation show",
+  "channel askers list",
+  "channel bindings list",
+  "channel threads list",
+  "computer hc file-read",
+  "computer hc get",
+  "computer hc ls",
+  "computer hc machines",
+  "computer hc read",
+  "computer hc status",
+  "computer hc templates",
+  "computer permissions status",
+  "docs comment get",
+  "docs file get",
+  "docs get",
+  "docs image get",
+  "docs list",
+  "knowledge read",
+  "knowledge search",
+  "mcp list",
+  "meetings list",
+  "message read",
+  "message search",
+  "personal-profile show",
+  "proactive subscriptions",
+  "pulse goals",
+  "routine list",
+  "routine show",
+  "tracking-items list",
+  "web list",
+  "web open",
+  "web search",
+  "webhook deliveries",
+  "webhook get",
+  "webhook list",
+]);
+
+/**
+ * Online non-connector CLI commands whose TeamHub server `ActionPolicy` or
+ * route policy uses `ActionTierLegacy` with effective
+ * `ReadOnlySweepAllowed: false` (see
+ * `apps/teamhub/internal/agentauth/action_policy.go` and
+ * `apps/teamhub/internal/app/agent_api_route_policy.go`). They require
+ * `"legacy"` in `whoami.policy.allowed_tiers` and are blocked during
+ * `read_only_sweep: true` even when `"legacy"` is present.
+ */
+const LEGACY_NON_SWEEP_COMMANDS = new Set([
+  "account-profile update",
+  "agent avatar reset",
+  "agent avatar set",
+  "agent create",
+  "agent dispatch",
+  "agent look-around run",
+  "agent look-around set",
+  "agent package export",
+  "agent package import",
+  "agent update",
+  "apps auto-reminders list",
+  "apps auto-reminders set",
+  "apps cancel-confirmation",
+  "apps connect",
   "apps execute",
+  "automation cancel-run",
+  "automation create",
+  "automation delete",
+  "automation enable",
+  "automation pause",
+  "automation report-source-failure",
+  "automation run",
+  "automation update",
+  "automation watch-pr",
+  "automation watch-pr stop",
+  "browser connect",
+  "browser secure-form",
+  "channel askers allow",
+  "channel askers revoke",
+  "channel bindings add",
+  "channel bindings remove",
   "channel reply-prepare",
+  "channel threads bind",
+  "channel threads leave",
+  "computer hc ask",
+  "computer hc exec",
+  "computer hc file-edit",
+  "computer hc file-write",
+  "computer hc interrupt",
+  "computer hc keys",
+  "computer hc kill",
+  "computer hc rm",
+  "computer hc run",
+  "computer hc send",
+  "computer herdr ask",
+  "computer permissions request",
   "docs comment reply",
   "docs comment replace",
   "docs create",
+  "docs file put",
+  "docs image put",
+  "docs replace",
   "docs update",
+  "meetings regenerate",
+  "memory tidy",
+  "message ask-user",
   "message card",
+  "message direct",
   "message emoji",
   "message send",
   "message sequence",
+  "personal-profile start",
+  "personal-profile write",
+  "proactive act",
+  "proactive shadow-divergence",
+  "proactive unsubscribe",
+  "profile skill publish",
+  "room collaborate",
+  "room create",
+  "room handoff",
+  "room invite",
+  "routine cancel-run",
+  "routine create",
+  "routine delete",
+  "routine enable",
+  "routine pause",
+  "routine report-source-failure",
+  "routine run",
+  "routine update",
+  "routine watch-pr",
+  "routine watch-pr stop",
+  "task check",
   "task create",
+  "task send",
+  "task stop",
+  "task update",
+  "tracking-items add",
+  "tracking-items done",
+  "tracking-items update",
+  "web config",
+  "web connect",
+  "webhook create",
+  "webhook delete",
+  "webhook rotate-secret",
+  "webhook update",
+  "wiki export-garden",
+  "wiki propose",
+  "wiki sync",
+  "work-item close",
+  "work-item create",
+  "work-item update",
 ]);
 
+/**
+ * CLI Tier A commands whose TeamHub server `ActionPolicy` uses `ActionTierA`
+ * with `ReadOnlySweepAllowed: false` (see
+ * `apps/teamhub/internal/agentauth/action_policy.go`). They require `"tier_a"`
+ * in `whoami.policy.allowed_tiers`, but are blocked under `read_only_sweep: true`.
+ */
+const TIER_A_NON_SWEEP_COMMANDS = new Set([
+  "briefing asr refresh",
+  "briefing audio",
+  "briefing context",
+  "briefing latest",
+  "briefing tts refresh",
+  "models byok list",
+  "models byok test",
+]);
+
+/**
+ * Online CLI commands restricted to AnotherMe identities
+ * (`GeneralAgentAllowed: false` or `ActionTierB` in `action_policy.go`, or
+ * `AgentType == "anotherme"` in Legacy `businessCapabilityForPolicy` in
+ * `apps/teamhub/internal/agentauth/agentauth.go`).
+ */
 const ANOTHERME_ONLY_COMMANDS = new Set([
-  "message sequence",
-  "pulse goals",
-  "personal-profile show",
-  "personal-profile build",
-  "personal-profile write",
   "account-profile show",
   "account-profile update",
+  "agent package import",
+  "alchemy flashback act",
+  "alchemy tickets generate",
+  "alchemy tickets update",
+  "alchemy undercurrents act",
+  "briefing asr action",
+  "briefing audio",
+  "briefing barge-in",
+  "briefing context",
+  "briefing dj speak",
+  "briefing generate",
+  "briefing latest",
+  "briefing transcribe",
+  "briefing tts action",
+  "briefing tts speak",
+  "computer hc ask",
+  "computer herdr ask",
+  "crew diagnose",
+  "crew dry-run",
+  "crew resolve",
+  "crew status",
+  "docs search",
+  "docs storage",
+  "docs trash list",
+  "docs trash move",
+  "docs trash purge",
+  "docs trash restore",
+  "gallery clear",
+  "gallery hide",
+  "gallery list",
+  "gallery restore",
+  "gallery restore-all",
   "inbox list",
   "inbox snooze",
   "inbox unsnooze",
-  "wiki preview",
-  "wiki graph",
-  "wiki annotations list",
+  "jury post-verdict",
+  "jury run",
+  "meetings hide",
+  "meetings memo get",
+  "meetings memo set",
+  ...MEETING_TEMPLATE_PREF_COMMANDS,
+  "meetings speakers delete",
+  "meetings speakers set",
+  "meetings transcript edit",
+  "meetings transcript get",
+  "memory forget",
+  "message pin",
+  "message sequence",
+  "message unpin",
+  "models accel set",
+  "models byok list",
+  "models byok test",
+  "models cancel",
+  "models custom import",
+  "models custom install",
+  "models custom remove",
+  "models download",
+  "models kit apply",
+  "models load",
+  "models magpie restore",
+  "models magpie takeover",
+  "models mirror redetect",
+  "models mirror set",
+  "models multimodal install",
+  "models multimodal remove",
+  "models refresh",
+  "models remove",
+  "models switch",
+  "models unload",
+  "personal-profile show",
+  "personal-profile start",
+  "personal-profile write",
+  "privacy glossary add",
+  "privacy glossary clear",
+  "privacy glossary remove",
+  "privacy policy set",
+  "privacy savings set-reference",
+  "privacy vault clear",
+  "proactive act",
+  "proactive shadow-divergence",
+  "proactive subscriptions",
+  "proactive unsubscribe",
+  "pulse goals",
+  "room archive",
+  "room delete",
+  "room unarchive",
+  "room update",
+  "side-chat create",
+  "side-chat delete",
+  "side-chat recap",
+  "side-chat update",
+  "sidebar collapse",
+  "sidebar group add",
+  "sidebar group create",
+  "sidebar group delete",
+  "sidebar group remove",
+  "sidebar group rename",
+  "sidebar pin",
+  "sidebar sort",
+  "widgets create",
+  "widgets delete",
+  "widgets update",
   "wiki annotations add",
-  "wiki annotations update",
   "wiki annotations delete",
-  "wiki memory list",
+  "wiki annotations list",
+  "wiki annotations update",
+  "wiki graph",
   "wiki memory get",
+  "wiki memory list",
+  "wiki preview",
+  "wiki refresh",
+]);
+
+/**
+ * Online CLI commands whose TeamHub server authorization requires a bound
+ * Human artifact owner (`UserArtifactOwnerActorID != ""`, via
+ * `userArtifactOwnerAction` or Legacy `businessCapabilityForPolicy` in
+ * `apps/teamhub/internal/agentauth/agentauth.go`). Blocked whenever
+ * `whoami.policy.restricted_reasons` includes `"unbound_human_owner"`.
+ */
+const HUMAN_OWNER_REQUIRED_COMMANDS = new Set([
+  "account-profile show",
+  "account-profile update",
+  "alchemy flashback act",
   "alchemy status",
   "alchemy tickets generate",
   "alchemy tickets update",
-  "alchemy flashback act",
   "alchemy undercurrents act",
-  "briefing context",
-  "briefing latest",
-  "briefing generate",
   "briefing audio",
   "briefing barge-in",
-  "briefing transcribe",
-  "briefing dj speak",
+  "briefing context",
+  "briefing generate",
+  "briefing latest",
+  "computer hc ask",
+  "computer herdr ask",
+  "docs search",
+  "docs storage",
+  "docs trash list",
+  "docs trash move",
+  "docs trash purge",
+  "docs trash restore",
+  "gallery clear",
+  "gallery hide",
+  "gallery list",
+  "gallery restore",
+  "gallery restore-all",
+  "inbox list",
+  "inbox snooze",
+  "inbox unsnooze",
+  "knowledge read",
+  "knowledge search",
+  "meetings list",
+  "meetings hide",
+  "meetings memo get",
+  "meetings memo set",
+  ...MEETING_TEMPLATE_PREF_COMMANDS,
+  "meetings regenerate",
+  "meetings speakers delete",
+  "meetings speakers set",
+  "meetings transcript edit",
+  "meetings transcript get",
+  "personal-profile show",
+  "personal-profile start",
+  "personal-profile write",
+  "proactive act",
+  "proactive shadow-divergence",
+  "proactive subscriptions",
+  "proactive unsubscribe",
+  "pulse goals",
+  "studio snapshot",
+  "studio timelapse",
+  "tracking-items add",
+  "tracking-items done",
+  "tracking-items list",
+  "tracking-items update",
+  "webhook create",
+  "webhook delete",
+  "webhook deliveries",
+  "webhook get",
+  "webhook list",
+  "webhook rotate-secret",
+  "webhook update",
+  "widgets create",
+  "widgets delete",
+  "widgets list",
+  "widgets update",
+  "wiki annotations add",
+  "wiki annotations delete",
+  "wiki annotations list",
+  "wiki annotations update",
+  "wiki export-garden",
+  "wiki graph",
+  "wiki memory get",
+  "wiki memory list",
+  "wiki preview",
+  "wiki propose",
+  "wiki refresh",
+  "wiki related",
+  "wiki status",
+  "wiki sync",
 ]);
 
 const TIER_RANK: Readonly<Record<CommandTier, number>> = {
@@ -167,17 +595,82 @@ const TIER_RANK: Readonly<Record<CommandTier, number>> = {
   C: 3,
 };
 
-const TIER_TO_POLICY_KEY: Readonly<Record<CommandTier, string>> = {
+type LivePolicyKey = "tier_a" | "tier_b" | "tier_c" | "legacy";
+
+const TIER_TO_POLICY_KEY: Readonly<Record<CommandTier, LivePolicyKey>> = {
   A: "tier_a",
   B: "tier_b",
   C: "tier_c",
 };
 
-function resolveLivePolicyKey(command: string, tier: CommandTier): string {
-  if (LEGACY_SERVER_TIER_EXTERNAL_TAINT_COMMANDS.has(command)) {
-    return "legacy";
+const VALID_LIVE_POLICY_KEYS = new Set<string>([
+  "tier_a",
+  "tier_b",
+  "tier_c",
+  "legacy",
+]);
+
+interface ServerCommandPolicy {
+  readonly policyKey: LivePolicyKey;
+  readonly readOnlySweepAllowed: boolean;
+  readonly externalTaintAllowed: boolean;
+  readonly anotherMeOnly: boolean;
+  readonly requiresBoundHumanOwner: boolean;
+  readonly taskContextBlocked: boolean;
+}
+
+function resolveServerCommandPolicy(
+  command: string,
+  def: CommandDefinition,
+  tier: CommandTier,
+): ServerCommandPolicy {
+  if (def.offline) {
+    return {
+      policyKey: TIER_TO_POLICY_KEY[tier],
+      readOnlySweepAllowed: tier === "A",
+      externalTaintAllowed: tier === "A",
+      anotherMeOnly: false,
+      requiresBoundHumanOwner: false,
+      taskContextBlocked: Boolean(def.unavailableInTask),
+    };
   }
-  return TIER_TO_POLICY_KEY[tier];
+  if (def.toolName.startsWith("connector_")) {
+    return {
+      policyKey: "legacy",
+      readOnlySweepAllowed: false,
+      externalTaintAllowed: false,
+      anotherMeOnly: false,
+      requiresBoundHumanOwner: false,
+      taskContextBlocked: Boolean(def.unavailableInTask),
+    };
+  }
+
+  let policyKey: LivePolicyKey;
+  let readOnlySweepAllowed: boolean;
+  if (LEGACY_SWEEP_ALLOWED_COMMANDS.has(command)) {
+    policyKey = "legacy";
+    readOnlySweepAllowed = true;
+  } else if (LEGACY_NON_SWEEP_COMMANDS.has(command)) {
+    policyKey = "legacy";
+    readOnlySweepAllowed = false;
+  } else if (TIER_A_NON_SWEEP_COMMANDS.has(command)) {
+    policyKey = "tier_a";
+    readOnlySweepAllowed = false;
+  } else {
+    policyKey = TIER_TO_POLICY_KEY[tier];
+    readOnlySweepAllowed = tier === "A";
+  }
+
+  return {
+    policyKey,
+    readOnlySweepAllowed,
+    externalTaintAllowed: EXTERNAL_TAINT_ALLOWED_COMMANDS.has(command),
+    anotherMeOnly: ANOTHERME_ONLY_COMMANDS.has(command),
+    requiresBoundHumanOwner: HUMAN_OWNER_REQUIRED_COMMANDS.has(command),
+    taskContextBlocked:
+      Boolean(def.unavailableInTask) ||
+      TASK_CONTEXT_BLOCKED_COMMANDS.has(command),
+  };
 }
 
 function sanitizeSingleLine(value: unknown, maxLength = 240): string {
@@ -947,7 +1440,7 @@ export const skillsCommandDefinitions: readonly CommandDefinition[] = [
         readonly command: string;
         readonly def: CommandDefinition;
         readonly tier: CommandTier;
-        readonly livePolicyKey: string;
+        readonly serverPolicy: ServerCommandPolicy;
         readonly isResource: boolean;
       }> = [];
 
@@ -974,9 +1467,9 @@ export const skillsCommandDefinitions: readonly CommandDefinition[] = [
           continue;
         }
         const tier = resolveCommandTier(def, resolveCommandApproval(def));
-        const livePolicyKey = resolveLivePolicyKey(normalized, tier);
+        const serverPolicy = resolveServerCommandPolicy(normalized, def, tier);
         requiredMaxTier = maxTier(requiredMaxTier, tier);
-        if (livePolicyKey !== "legacy") {
+        if (serverPolicy.policyKey !== "legacy") {
           requiredLiveTier = maxTier(requiredLiveTier, tier);
         }
         resolvedPolicyTargets.push({
@@ -984,7 +1477,7 @@ export const skillsCommandDefinitions: readonly CommandDefinition[] = [
           command: normalized,
           def,
           tier,
-          livePolicyKey,
+          serverPolicy,
           isResource: false,
         });
         checks.push({
@@ -1010,9 +1503,13 @@ export const skillsCommandDefinitions: readonly CommandDefinition[] = [
               backingDef,
               resolveCommandApproval(backingDef),
             );
-            const livePolicyKey = resolveLivePolicyKey(backingCommand, tier);
+            const serverPolicy = resolveServerCommandPolicy(
+              backingCommand,
+              backingDef,
+              tier,
+            );
             requiredMaxTier = maxTier(requiredMaxTier, tier);
-            if (livePolicyKey !== "legacy") {
+            if (serverPolicy.policyKey !== "legacy") {
               requiredLiveTier = maxTier(requiredLiveTier, tier);
             }
             resolvedPolicyTargets.push({
@@ -1020,7 +1517,7 @@ export const skillsCommandDefinitions: readonly CommandDefinition[] = [
               command: backingCommand,
               def: backingDef,
               tier,
-              livePolicyKey,
+              serverPolicy,
               isResource: true,
             });
             checks.push({
@@ -1175,37 +1672,102 @@ export const skillsCommandDefinitions: readonly CommandDefinition[] = [
               );
             }
 
-            const allowedTiers = new Set<string>(
-              whoami.policy?.allowed_tiers ?? [],
+            const livePolicy = whoami.policy as
+              | {
+                  readonly mode?: unknown;
+                  readonly allowed_tiers?: unknown;
+                  readonly read_only_sweep?: unknown;
+                  readonly external_taint?: unknown;
+                  readonly restricted_reasons?: unknown;
+                }
+              | undefined;
+            const rawPolicyMode =
+              typeof livePolicy?.mode === "string"
+                ? livePolicy.mode.trim().toLowerCase()
+                : undefined;
+            const isLockedMode = rawPolicyMode === "locked";
+            const rawAllowedTiers = livePolicy?.allowed_tiers;
+            const hasExplicitAllowedTiers = rawAllowedTiers !== undefined;
+            const allowedTiers = new Set<string>();
+            if (Array.isArray(rawAllowedTiers)) {
+              for (const tierEntry of rawAllowedTiers) {
+                if (typeof tierEntry !== "string") continue;
+                const normalizedTier = tierEntry.trim().toLowerCase();
+                if (VALID_LIVE_POLICY_KEYS.has(normalizedTier)) {
+                  allowedTiers.add(normalizedTier);
+                }
+              }
+            }
+            const restrictedReasons = new Set<string>();
+            if (Array.isArray(livePolicy?.restricted_reasons)) {
+              for (const reasonEntry of livePolicy.restricted_reasons) {
+                if (typeof reasonEntry !== "string") continue;
+                const normalizedReason = reasonEntry.trim().toLowerCase();
+                if (normalizedReason) {
+                  restrictedReasons.add(normalizedReason);
+                }
+              }
+            }
+            const readOnlySweep =
+              livePolicy?.read_only_sweep === true ||
+              rawPolicyMode === "read_only_sweep";
+            const externalTaint = livePolicy?.external_taint === true;
+            const unboundHumanOwner = restrictedReasons.has(
+              "unbound_human_owner",
             );
-            const readOnlySweep = whoami.policy?.read_only_sweep === true;
-            const externalTaint = whoami.policy?.external_taint === true;
             const actorKind = whoami.actor?.kind ?? "general";
             const taskContext = whoami.actor?.task_context === true;
+            const emptyOrLockedPolicy =
+              isLockedMode ||
+              (hasExplicitAllowedTiers && allowedTiers.size === 0);
 
             let policyBlockedCount = 0;
             for (const entry of resolvedPolicyTargets) {
               const label = entry.isResource
                 ? `Resource "${entry.target}" (backed by "${entry.command}")`
                 : `Command "${entry.command}"`;
-              const policyKey = entry.livePolicyKey;
+              const {
+                policyKey,
+                readOnlySweepAllowed,
+                externalTaintAllowed,
+                anotherMeOnly,
+                requiresBoundHumanOwner,
+                taskContextBlocked,
+              } = entry.serverPolicy;
+              const blockedByLockedMode = isLockedMode;
+              const blockedByReadOnlySweep =
+                readOnlySweep && !readOnlySweepAllowed;
+              const blockedByAllowedTiers =
+                hasExplicitAllowedTiers && !allowedTiers.has(policyKey);
               if (
-                (readOnlySweep && entry.tier !== "A") ||
-                (allowedTiers.size > 0 && !allowedTiers.has(policyKey))
+                blockedByLockedMode ||
+                blockedByReadOnlySweep ||
+                blockedByAllowedTiers
               ) {
                 policyBlockedCount += 1;
+                let reason: string;
+                if (blockedByLockedMode) {
+                  reason =
+                    hasExplicitAllowedTiers && allowedTiers.size === 0
+                      ? `Live policy mode "locked" with empty allowed_tiers blocks ${label.toLowerCase()}.`
+                      : `Live policy mode "locked" blocks ${label.toLowerCase()}.`;
+                } else if (blockedByReadOnlySweep) {
+                  reason =
+                    entry.tier === "A"
+                      ? `Current policy mode read_only_sweep does not allow ${label.toLowerCase()}.`
+                      : `Current policy mode read_only_sweep blocks Tier ${entry.tier} ${label.toLowerCase()}.`;
+                } else if (hasExplicitAllowedTiers && allowedTiers.size === 0) {
+                  reason = `Effective policy allowed_tiers permits no capabilities and blocks ${label.toLowerCase()}.`;
+                } else if (policyKey === "legacy") {
+                  reason = `Effective policy does not allow legacy action ${label.toLowerCase()}.`;
+                } else {
+                  reason = `Effective policy does not allow Tier ${entry.tier} ${label.toLowerCase()}.`;
+                }
                 checks.push({
                   category: "live_policy",
                   target: entry.target,
                   status: "fail",
-                  reason: sanitizeSingleLine(
-                    readOnlySweep
-                      ? `Current policy mode read_only_sweep blocks Tier ${entry.tier} ${label.toLowerCase()}.`
-                      : policyKey === "legacy"
-                        ? `Effective policy does not allow legacy action ${label.toLowerCase()}.`
-                        : `Effective policy does not allow Tier ${entry.tier} ${label.toLowerCase()}.`,
-                    MAX_CHECK_REASON_LEN,
-                  ),
+                  reason: sanitizeSingleLine(reason, MAX_CHECK_REASON_LEN),
                   next_action: "check_capabilities",
                 });
                 missingCapabilities.push(
@@ -1213,10 +1775,7 @@ export const skillsCommandDefinitions: readonly CommandDefinition[] = [
                 );
                 continue;
               }
-              if (
-                externalTaint &&
-                !EXTERNAL_TAINT_ALLOWED_COMMANDS.has(entry.command)
-              ) {
+              if (externalTaint && !externalTaintAllowed) {
                 policyBlockedCount += 1;
                 checks.push({
                   category: "live_policy",
@@ -1233,10 +1792,7 @@ export const skillsCommandDefinitions: readonly CommandDefinition[] = [
                 );
                 continue;
               }
-              if (
-                ANOTHERME_ONLY_COMMANDS.has(entry.command) &&
-                actorKind !== "anotherme"
-              ) {
+              if (anotherMeOnly && actorKind !== "anotherme") {
                 policyBlockedCount += 1;
                 checks.push({
                   category: "live_policy",
@@ -1253,11 +1809,24 @@ export const skillsCommandDefinitions: readonly CommandDefinition[] = [
                 );
                 continue;
               }
-              if (
-                taskContext &&
-                (Boolean(entry.def.unavailableInTask) ||
-                  TASK_CONTEXT_BLOCKED_COMMANDS.has(entry.command))
-              ) {
+              if (requiresBoundHumanOwner && unboundHumanOwner) {
+                policyBlockedCount += 1;
+                checks.push({
+                  category: "live_policy",
+                  target: entry.target,
+                  status: "fail",
+                  reason: sanitizeSingleLine(
+                    `${label} requires a bound Human owner (blocked by unbound_human_owner).`,
+                    MAX_CHECK_REASON_LEN,
+                  ),
+                  next_action: "check_capabilities",
+                });
+                missingCapabilities.push(
+                  formatMissingCapability("policy", entry.target),
+                );
+                continue;
+              }
+              if (taskContext && taskContextBlocked) {
                 policyBlockedCount += 1;
                 checks.push({
                   category: "live_policy",
@@ -1278,26 +1847,55 @@ export const skillsCommandDefinitions: readonly CommandDefinition[] = [
             if (
               requiredLiveTier !== null &&
               policyBlockedCount === 0 &&
-              ((readOnlySweep && requiredLiveTier !== "A") ||
+              (isLockedMode ||
+                (readOnlySweep && requiredLiveTier !== "A") ||
                 (externalTaint && requiredLiveTier !== "A") ||
-                (allowedTiers.size > 0 &&
+                (hasExplicitAllowedTiers &&
                   !allowedTiers.has(TIER_TO_POLICY_KEY[requiredLiveTier])))
             ) {
               policyBlockedCount += 1;
+              let reason: string;
+              if (isLockedMode) {
+                reason =
+                  hasExplicitAllowedTiers && allowedTiers.size === 0
+                    ? `Live policy mode "locked" with empty allowed_tiers blocks required Tier ${requiredLiveTier}.`
+                    : `Live policy mode "locked" blocks required Tier ${requiredLiveTier}.`;
+              } else if (readOnlySweep && requiredLiveTier !== "A") {
+                reason = `Current policy mode read_only_sweep blocks required Tier ${requiredLiveTier}.`;
+              } else if (externalTaint && requiredLiveTier !== "A") {
+                reason = `External non-Owner taint (external_taint) blocks required Tier ${requiredLiveTier}.`;
+              } else if (hasExplicitAllowedTiers && allowedTiers.size === 0) {
+                reason = `Effective policy allowed_tiers permits no capabilities and blocks required Tier ${requiredLiveTier}.`;
+              } else {
+                reason = `Effective policy does not allow required Tier ${requiredLiveTier}.`;
+              }
               checks.push({
                 category: "live_policy",
                 target: `tier_${requiredLiveTier.toLowerCase()}`,
                 status: "fail",
-                reason: readOnlySweep
-                  ? `Current policy mode read_only_sweep blocks required Tier ${requiredLiveTier}.`
-                  : externalTaint && requiredLiveTier !== "A"
-                    ? `External non-Owner taint (external_taint) blocks required Tier ${requiredLiveTier}.`
-                    : `Effective policy does not allow required Tier ${requiredLiveTier}.`,
+                reason: sanitizeSingleLine(reason, MAX_CHECK_REASON_LEN),
                 next_action: "check_capabilities",
               });
               missingCapabilities.push(
                 `policy:tier_${requiredLiveTier.toLowerCase()}`,
               );
+            }
+
+            if (policyBlockedCount === 0 && emptyOrLockedPolicy) {
+              policyBlockedCount += 1;
+              checks.push({
+                category: "live_policy",
+                target: "whoami/capabilities",
+                status: "fail",
+                reason: sanitizeSingleLine(
+                  isLockedMode
+                    ? 'Live policy mode "locked" blocks capability execution.'
+                    : "Effective policy allowed_tiers permits no capabilities.",
+                  MAX_CHECK_REASON_LEN,
+                ),
+                next_action: "check_capabilities",
+              });
+              missingCapabilities.push("live_policy");
             }
 
             if (policyBlockedCount === 0) {
@@ -1306,7 +1904,7 @@ export const skillsCommandDefinitions: readonly CommandDefinition[] = [
                 target: "whoami/capabilities",
                 status: "ok",
                 reason: sanitizeSingleLine(
-                  `Live policy mode "${whoami.policy?.mode ?? "default"}" permits requested capabilities.`,
+                  `Live policy mode "${typeof livePolicy?.mode === "string" && livePolicy.mode.trim() ? livePolicy.mode.trim() : "default"}" permits requested capabilities.`,
                   MAX_CHECK_REASON_LEN,
                 ),
               });

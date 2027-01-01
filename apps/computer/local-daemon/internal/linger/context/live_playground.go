@@ -11,6 +11,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -135,17 +136,13 @@ func (s *ViewStore) OpenPlaygroundFile(ctx context.Context, tenantID, agentID st
 	if err != nil {
 		return nil, nil, err
 	}
-	file, err := openPlaygroundPath(directory, relative)
+	file, info, err := openPlaygroundPathInfo(directory, relative)
 	if err != nil {
 		return nil, nil, err
 	}
-	info, err := file.Stat()
-	if err == nil && (!info.Mode().IsRegular() || !singleLink(info)) {
-		err = ErrPlaygroundNotFile
-	}
-	if err != nil {
+	if !info.Mode().IsRegular() || !singleLinkFile(file) {
 		_ = file.Close()
-		return nil, nil, err
+		return nil, nil, ErrPlaygroundNotFile
 	}
 	return file, info, nil
 }
@@ -162,62 +159,161 @@ func (s *ViewStore) PlaygroundFilePath(ctx context.Context, tenantID, agentID st
 	if err != nil {
 		return "", err
 	}
-	return filepath.Join(directory, filepath.FromSlash(strings.Trim(relative, "/"))), nil
+	return filepath.Join(directory, filepath.FromSlash(strings.TrimRight(relative, "/"))), nil
+}
+
+func hasWindowsDrivePrefix(relative string) bool {
+	if len(relative) < 2 || relative[1] != ':' {
+		return false
+	}
+	ch := relative[0]
+	return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')
+}
+
+type openFileLinkState struct {
+	regular      bool
+	reparsePoint bool
+	linkCount    uint64
+}
+
+func toLinkCount[T ~uint16 | ~uint32 | ~uint64](n T) uint64 {
+	return uint64(n)
+}
+
+func isSingleLinkFileState(state openFileLinkState, err error) bool {
+	return err == nil && state.regular && !state.reparsePoint && state.linkCount == 1
+}
+
+func checkSingleLinkFile(file *os.File, inspect func(*os.File) (openFileLinkState, error)) bool {
+	if file == nil || inspect == nil {
+		return false
+	}
+	state, err := inspect(file)
+	return isSingleLinkFileState(state, err)
 }
 
 func openPlaygroundPath(directory, relative string) (*os.File, error) {
-	relative = filepath.FromSlash(strings.Trim(relative, "/"))
-	if relative == "" || relative == "." {
-		return os.Open(directory)
-	}
-	if _, err := safeJoin(directory, relative); err != nil {
-		return nil, ErrPlaygroundPath
-	}
-	file, err := openContextFile(directory, relative)
-	if err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return nil, ErrPlaygroundPath
-	}
+	file, _, err := openPlaygroundPathInfo(directory, relative)
 	return file, err
 }
 
+func openPlaygroundPathInfo(directory, relative string) (*os.File, os.FileInfo, error) {
+	if strings.ContainsAny(relative, "\\\x00") || strings.HasPrefix(relative, "/") || hasWindowsDrivePrefix(relative) {
+		return nil, nil, ErrPlaygroundPath
+	}
+	if slices.Contains(strings.Split(relative, "/"), "..") {
+		return nil, nil, ErrPlaygroundPath
+	}
+	relative = strings.TrimRight(relative, "/")
+	if relative == "" || relative == "." {
+		file, err := os.Open(directory)
+		if err != nil {
+			return nil, nil, err
+		}
+		info, err := file.Stat()
+		if err != nil {
+			_ = file.Close()
+			return nil, nil, ErrPlaygroundPath
+		}
+		return file, info, nil
+	}
+	if _, err := safeJoin(directory, relative); err != nil {
+		return nil, nil, ErrPlaygroundPath
+	}
+	file, err := openContextFile(directory, relative)
+	if err != nil {
+		if !errors.Is(err, fs.ErrNotExist) {
+			return nil, nil, ErrPlaygroundPath
+		}
+		return nil, nil, err
+	}
+	info, err := file.Stat()
+	if err != nil {
+		_ = file.Close()
+		return nil, nil, ErrPlaygroundPath
+	}
+	if directoryLink(info) {
+		_ = file.Close()
+		return nil, nil, ErrPlaygroundPath
+	}
+	if !info.IsDir() && (!info.Mode().IsRegular() || !singleLinkFile(file)) {
+		_ = file.Close()
+		return nil, nil, ErrPlaygroundNotFile
+	}
+	return file, info, nil
+}
+
+// inspectPlaygroundListEntry opens a direct child entry under parentRelative
+// through openPlaygroundPathInfo, verifies link and single-link invariants on
+// the opened handle, and closes the handle immediately before returning.
+func inspectPlaygroundListEntry(directory, parentRelative, name string) (os.FileInfo, bool) {
+	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, "/\\\x00") {
+		return nil, false
+	}
+	entryRelative := name
+	if parentRelative != "" && parentRelative != "." {
+		entryRelative = parentRelative + "/" + name
+	}
+	entryFile, info, err := openPlaygroundPathInfo(directory, entryRelative)
+	if err != nil {
+		return nil, false
+	}
+	defer entryFile.Close()
+	if directoryLink(info) {
+		return nil, false
+	}
+	return info, true
+}
+
 // ListPlayground lists one folder: name, whether it is a folder, size and
-// modification time of up to 100 entries. Links are left out.
+// modification time of up to 100 entries. Links (including symlinks,
+// junctions, reparse points, and multi-link hard links) are left out.
 func (s *ViewStore) ListPlayground(ctx context.Context, tenantID, agentID string, folder PlaygroundFolder, relative string) (map[string]any, error) {
 	directory, err := s.PlaygroundDirectory(ctx, tenantID, agentID, folder)
 	if err != nil {
 		return nil, err
 	}
-	file, err := openPlaygroundPath(directory, relative)
+	file, info, err := openPlaygroundPathInfo(directory, relative)
 	if err != nil {
+		if errors.Is(err, ErrPlaygroundNotFile) {
+			return nil, ErrPlaygroundNotFolder
+		}
 		return nil, err
 	}
 	defer file.Close()
-	if info, err := file.Stat(); err != nil {
-		return nil, err
-	} else if !info.IsDir() {
+	if !realDirectory(info) {
 		return nil, ErrPlaygroundNotFolder
 	}
 	entries, err := file.ReadDir(-1)
 	if err != nil {
 		return nil, err
 	}
+	parentRelative := strings.TrimRight(relative, "/")
 	items := make([]map[string]any, 0, min(len(entries), maxPlaygroundEntries))
 	total := 0
 	for _, entry := range entries {
-		if entry.Type()&(os.ModeSymlink|os.ModeIrregular) != 0 {
+		entryType := entry.Type()
+		if entryType&(os.ModeSymlink|os.ModeIrregular) != 0 {
+			continue
+		}
+		if !entry.IsDir() && !entryType.IsRegular() {
+			continue
+		}
+		entryInfo, ok := inspectPlaygroundListEntry(directory, parentRelative, entry.Name())
+		if !ok {
 			continue
 		}
 		total++
 		if len(items) == maxPlaygroundEntries {
 			continue
 		}
-		info, err := entry.Info()
-		if err != nil {
-			continue
+		item := map[string]any{
+			"name":        entry.Name(),
+			"directory":   entryInfo.IsDir(),
+			"modified_ns": strconv.FormatInt(entryInfo.ModTime().UnixNano(), 10),
 		}
-		item := map[string]any{"name": entry.Name(), "directory": entry.IsDir(), "modified_ns": strconv.FormatInt(info.ModTime().UnixNano(), 10)}
-		if !entry.IsDir() {
-			item["size"] = info.Size()
+		if !entryInfo.IsDir() {
+			item["size"] = entryInfo.Size()
 		}
 		items = append(items, item)
 	}

@@ -252,6 +252,8 @@ func (a *App) writeDecisionRequestError(c *gin.Context, err error) bool {
 		return false
 	case errors.Is(err, typedcard.ErrIdempotencyConflict):
 		a.writeAgentAPIError(c, http.StatusConflict, api.AgentApiErrorCodeIdempotencyConflict, "This operation already requested a different confirmation")
+	case errors.Is(err, typedcard.ErrConflict):
+		a.writeAgentAPIError(c, http.StatusConflict, api.AgentApiErrorCodeConflict, "Confirmation request is no longer pending")
 	case errors.Is(err, typedcard.ErrForbidden), errors.Is(err, typedcard.ErrNotFound), errors.Is(err, typedcard.ErrInvalid):
 		a.writeAgentAPIError(c, http.StatusForbidden, api.AgentApiErrorCodeForbidden, "Confirmation is unavailable in this chat")
 	default:

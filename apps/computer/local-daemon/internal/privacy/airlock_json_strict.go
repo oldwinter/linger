@@ -55,6 +55,9 @@ func (m *strictJSONMeta) recordDuplicateEntry(key string, firstDup bool, prev, c
 // preserves exact numbers via json.Number, and records every string inside
 // duplicate-key entries so shadowed secrets can never evade Airlock inspection.
 func decodeStrictJSONObject(raw []byte) (map[string]any, strictJSONMeta, error) {
+	if len(raw) >= fastStrictJSONMinBytes3338 {
+		return decodeStrictJSONObjectFast3338(raw)
+	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.UseNumber()
 
@@ -226,6 +229,9 @@ func extractNonBlankTail(raw string, offset int) string {
 }
 
 func encodeCanonicalJSON(v any) ([]byte, error) {
+	if encoded, ok, err := encodeCanonicalJSONFast3338(v); ok || err != nil {
+		return encoded, err
+	}
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
 	enc.SetEscapeHTML(false)
@@ -241,6 +247,10 @@ func harvestAllJSONStrings(v any, jsonDepth int, emit func(string)) {
 		emit(typed)
 		if jsonDepth < maxNestedJSONStringDepth {
 			harvestEmbeddedStringSecrets(typed, jsonDepth+1, emit)
+		}
+	case json.Number:
+		if emitJSONNumberInspectionStringsWithOverflow3378(typed.String(), emit) {
+			emit(strictJSONNumberCapOverflowMarker3386)
 		}
 	case map[string]any:
 		keys := make([]string, 0, len(typed))
@@ -276,7 +286,7 @@ func harvestEmbeddedStringSecrets(s string, jsonDepth int, emit func(string)) {
 		}
 		harvestAllJSONStrings(seg.value, jsonDepth, emit)
 	}
-	if stream.tail != "" {
+	if stream.tail != "" && !(len(stream.segments) == 0 && stream.tail == s) {
 		emit(stream.tail)
 		if unescaped, changed := unescapeJSONUnicodeEscapes(stream.tail); changed {
 			emit(unescaped)
@@ -285,19 +295,35 @@ func harvestEmbeddedStringSecrets(s string, jsonDepth int, emit func(string)) {
 }
 
 func looksLikeJSONContainerOrString(s string) bool {
+	if len(s) > 4096 && strings.IndexByte(s, '{') < 0 && strings.IndexByte(s, '[') < 0 && strings.IndexByte(s, '"') < 0 {
+		return false
+	}
 	trimmed := strings.TrimSpace(s)
 	if len(trimmed) < 2 {
 		return false
 	}
 	switch trimmed[0] {
-	case '{', '[', '"':
+	case '{', '[':
+		return true
+	case '"':
+		// Large (>4 KiB) unescaped multi-quote prose/wrapped-token streams
+		// without JSON escapes or containers (e.g. `"word" "word" ...`) reveal
+		// no hidden JSON structure beyond what raw/wrapped scanners inspect,
+		// whereas running json.NewDecoder on 70k string literals amplifies CPU.
+		if len(trimmed) > 4096 &&
+			strings.IndexByte(trimmed, '\\') < 0 &&
+			strings.IndexByte(trimmed, '{') < 0 &&
+			strings.IndexByte(trimmed, '[') < 0 &&
+			strings.IndexByte(trimmed[1:len(trimmed)-1], '"') >= 0 {
+			return false
+		}
 		return true
 	default:
 		return false
 	}
 }
 
-func registerJSONEncodedStringKey(m map[string]any, key string, slots *[]textSlot) {
+func registerJSONEncodedStringKey(m map[string]any, key string, trusted opaqueTokenChecker, slots *[]textSlot) {
 	raw, ok := m[key].(string)
 	if !ok || raw == "" {
 		return
@@ -311,6 +337,7 @@ func registerJSONEncodedStringKey(m map[string]any, key string, slots *[]textSlo
 			m[key] = v
 		},
 		0,
+		trusted,
 		slots,
 		nil,
 	)
@@ -320,6 +347,7 @@ func registerJSONEncodedStringSlots(
 	getRaw func() string,
 	setRaw func(string),
 	depth int,
+	trusted opaqueTokenChecker,
 	slots *[]textSlot,
 	onCanonicalize func(),
 ) {
@@ -329,7 +357,7 @@ func registerJSONEncodedStringSlots(
 	}
 	stream := decodeStrictJSONStream(raw)
 	if stream.malformedOnly {
-		registerRawOrUnescapedSlot(getRaw, setRaw, slots)
+		registerRawOrUnescapedSlot(getRaw, setRaw, trusted, slots)
 		return
 	}
 
@@ -371,7 +399,7 @@ func registerJSONEncodedStringSlots(
 	}
 
 	for _, seg := range stream.segments {
-		appendReadOnlyInspectionSlots(seg.meta.shadowedStrings, slots)
+		appendReadOnlyInspectionSlots(seg.meta.shadowedStrings, slots, trusted)
 	}
 
 	for i := range segValues {
@@ -388,20 +416,28 @@ func registerJSONEncodedStringSlots(
 					reencodeAll()
 				},
 				depth+1,
+				trusted,
 				slots,
 				propagateCanonical,
 			)
+		case json.Number:
+			appendJSONNumberInspectionSlotWithTracker(segVal, trusted, slots)
 		case map[string]any, []any:
 			var subSlots []textSlot
-			collectPromptAllStrings(segVal, depth+1, &subSlots, propagateCanonical)
+			collectPromptAllStrings(segVal, depth+1, &subSlots, propagateCanonical, trusted)
 			for _, sub := range subSlots {
 				s := sub
-				*slots = append(*slots, textSlot{
-					get: s.get,
-					set: func(nv string) {
+				var setFn func(string)
+				if s.set != nil {
+					setFn = func(nv string) {
 						s.set(nv)
 						reencodeAll()
-					},
+					}
+				}
+				*slots = append(*slots, textSlot{
+					get:            s.get,
+					set:            setFn,
+					structuredOnly: s.structuredOnly,
 				})
 			}
 		}
@@ -414,12 +450,13 @@ func registerJSONEncodedStringSlots(
 				tailVal = nv
 				reencodeAll()
 			},
+			trusted,
 			slots,
 		)
 	}
 }
 
-func registerRawOrUnescapedSlot(getRaw func() string, setRaw func(string), slots *[]textSlot) {
+func registerRawOrUnescapedSlot(getRaw func() string, setRaw func(string), trusted opaqueTokenChecker, slots *[]textSlot) {
 	raw := getRaw()
 	if raw == "" {
 		return
@@ -429,18 +466,21 @@ func registerRawOrUnescapedSlot(getRaw func() string, setRaw func(string), slots
 			get: func() string { return unescaped },
 			set: func(nv string) { setRaw(nv) },
 		})
+		appendStringEncodedInspectionSlots(unescaped, trusted, slots)
 		return
 	}
 	*slots = append(*slots, textSlot{
 		get: getRaw,
 		set: setRaw,
 	})
+	appendStringEncodedInspectionSlots(raw, trusted, slots)
 }
 
 func registerPromptStringValue(
 	getVal func() string,
 	setVal func(string),
 	depth int,
+	trusted opaqueTokenChecker,
 	slots *[]textSlot,
 	onCanonicalize func(),
 ) {
@@ -448,18 +488,67 @@ func registerPromptStringValue(
 	if val == "" {
 		return
 	}
-	if depth < maxNestedJSONStringDepth && looksLikeJSONContainerOrString(val) {
-		registerJSONEncodedStringSlots(getVal, setVal, depth, slots, onCanonicalize)
-		return
+	if looksLikeJSONContainerOrString(val) {
+		if depth < maxNestedJSONStringDepth {
+			registerJSONEncodedStringSlots(getVal, setVal, depth, trusted, slots, onCanonicalize)
+			return
+		}
+		if _, ok := decodeNestedJSONForStrict(val, depth); ok && trusted != nil {
+			trusted(strictNestedDepthRecordKind, "nested_json_depth_exceeded")
+		}
 	}
 	*slots = append(*slots, textSlot{
 		get: getVal,
 		set: setVal,
 	})
+	if unescaped, changed := unescapeJSONUnicodeEscapes(val); changed {
+		appendReadOnlyTextSlot(unescaped, false, slots)
+		appendStringEncodedInspectionSlots(unescaped, trusted, slots)
+	}
+	appendStringEncodedInspectionSlots(val, trusted, slots)
 }
 
-func collectPromptAllStrings(v any, depth int, slots *[]textSlot, onCanonicalize func()) {
+func appendScalarInspectionSlots(raw string, depth int, trusted opaqueTokenChecker, slots *[]textSlot) {
+	if raw == "" {
+		return
+	}
+	appendReadOnlyTextSlot(raw, false, slots)
+	appendStringEncodedInspectionSlots(raw, trusted, slots)
+	appendNestedJSONReadOnlySlots(raw, depth, trusted, slots)
+}
+
+func appendNestedJSONReadOnlySlots(raw string, depth int, trusted opaqueTokenChecker, slots *[]textSlot) {
+	if !looksLikeJSONContainerOrString(raw) || (trusted != nil && trusted(strictDoSAbortedQueryKind, "")) {
+		return
+	}
+	if depth >= maxNestedJSONStringDepth {
+		if _, ok := decodeNestedJSONForStrict(raw, depth); ok && trusted != nil {
+			trusted(strictNestedDepthRecordKind, "nested_json_depth_exceeded")
+		}
+		return
+	}
+	harvestEmbeddedStringSecrets(raw, depth+1, func(s string) {
+		if s == strictJSONNumberCapOverflowMarker3386 {
+			if trusted != nil {
+				trusted(strictOversizedBase64RecordKind, "oversized_base64")
+			}
+			return
+		}
+		appendReadOnlyTextSlot(s, false, slots)
+		appendStringEncodedInspectionSlots(s, trusted, slots)
+	})
+}
+
+func collectPromptAllStrings(v any, depth int, slots *[]textSlot, onCanonicalize func(), trustedOpt ...opaqueTokenChecker) {
+	var trusted opaqueTokenChecker
+	if len(trustedOpt) > 0 {
+		trusted = trustedOpt[0]
+	}
 	switch typed := v.(type) {
+	case string:
+		appendScalarInspectionSlots(typed, depth, trusted, slots)
+	case json.Number:
+		appendJSONNumberInspectionSlotWithTracker(typed, trusted, slots)
 	case map[string]any:
 		keys := make([]string, 0, len(typed))
 		for k := range typed {
@@ -479,13 +568,14 @@ func collectPromptAllStrings(v any, depth int, slots *[]textSlot, onCanonicalize
 						typed[currentKey] = nv
 					},
 					depth,
+					trusted,
 					slots,
 					onCanonicalize,
 				)
 			} else {
-				collectPromptAllStrings(val, depth, slots, onCanonicalize)
+				collectPromptAllStrings(val, depth, slots, onCanonicalize, trusted)
 			}
-			registerMapKeyRenameSlot(typed, &currentKey, depth, slots, onCanonicalize)
+			registerMapKeyRenameSlot(typed, &currentKey, depth, trusted, slots, onCanonicalize)
 		}
 	case []any:
 		for i, item := range typed {
@@ -500,11 +590,12 @@ func collectPromptAllStrings(v any, depth int, slots *[]textSlot, onCanonicalize
 						typed[idx] = nv
 					},
 					depth,
+					trusted,
 					slots,
 					onCanonicalize,
 				)
 			} else {
-				collectPromptAllStrings(item, depth, slots, onCanonicalize)
+				collectPromptAllStrings(item, depth, slots, onCanonicalize, trusted)
 			}
 		}
 	}
@@ -514,6 +605,7 @@ func registerMapKeyRenameSlot(
 	m map[string]any,
 	currentKey *string,
 	depth int,
+	trusted opaqueTokenChecker,
 	slots *[]textSlot,
 	onCanonicalize func(),
 ) {
@@ -537,97 +629,56 @@ func registerMapKeyRenameSlot(
 		m[targetKey] = entryVal
 		*currentKey = targetKey
 	}
-	registerPromptStringValue(getKey, setKey, depth, slots, onCanonicalize)
+	registerPromptStringValue(getKey, setKey, depth, trusted, slots, onCanonicalize)
 }
 
-func appendReadOnlyInspectionSlots(values []string, slots *[]textSlot) {
+func appendReadOnlyInspectionSlots(values []string, slots *[]textSlot, trustedOpt ...opaqueTokenChecker) {
+	var trusted opaqueTokenChecker
+	if len(trustedOpt) > 0 {
+		trusted = trustedOpt[0]
+	}
+	var shadowedSet func(string)
+	if trusted == nil || !trusted(strictModeQueryKind3386, "") {
+		shadowedSet = func(string) {}
+	}
+	startIdx := len(*slots)
 	for _, s := range values {
 		if s == "" {
+			continue
+		}
+		if s == strictJSONNumberCapOverflowMarker3386 {
+			if trusted != nil {
+				trusted(strictOversizedBase64RecordKind, "oversized_base64")
+			}
 			continue
 		}
 		text := s
 		*slots = append(*slots, textSlot{
 			get: func() string { return text },
-			set: func(string) {},
+			set: shadowedSet,
 		})
+		if unescaped, changed := unescapeJSONUnicodeEscapes(text); changed {
+			u := unescaped
+			*slots = append(*slots, textSlot{
+				get: func() string { return u },
+				set: shadowedSet,
+			})
+			appendStringEncodedInspectionSlots(u, trusted, slots)
+		}
+		appendStringEncodedInspectionSlots(text, trusted, slots)
+		appendNestedJSONReadOnlySlots(text, 0, trusted, slots)
+		if trusted != nil && stringHasStrictOpaqueDataURI(text) {
+			trusted(strictDataURIRecordKind, "data_uri")
+		}
 	}
-}
-
-func collectExtraTopLevelSlots(doc map[string]any, handled map[string]struct{}, slots *[]textSlot) {
-	keys := make([]string, 0, len(doc))
-	for k := range doc {
-		if _, done := handled[k]; done {
-			continue
-		}
-		if isKnownOpaqueTopLevelKey(k) {
-			continue
-		}
-		keys = append(keys, k)
-	}
-	slices.Sort(keys)
-	for _, origKey := range keys {
-		currentKey := origKey
-		val := doc[origKey]
-		if _, ok := val.(string); ok {
-			registerPromptStringValue(
-				func() string {
-					s, _ := doc[currentKey].(string)
-					return s
-				},
-				func(nv string) {
-					doc[currentKey] = nv
-				},
-				0,
-				slots,
-				nil,
-			)
-		} else {
-			collectPromptAllStrings(val, 0, slots, nil)
-		}
-		if !isKnownTopLevelUserTextKey(origKey) && !isKnownNumericOrBoolTopLevelKey(origKey) {
-			registerMapKeyRenameSlot(doc, &currentKey, 0, slots, nil)
-		}
+	if trusted != nil && startIdx < len(*slots) {
+		recordStrictOpaqueDataURIs((*slots)[startIdx:], trusted)
 	}
 }
 
 func isKnownTopLevelUserTextKey(key string) bool {
 	switch key {
 	case "user", "stop", "stop_sequences", "extra_body", "prediction", "developer", "prompt":
-		return true
-	default:
-		return false
-	}
-}
-
-func isKnownOpaqueTopLevelKey(key string) bool {
-	switch key {
-	case "model",
-		"previous_response_id",
-		"prompt_cache_key",
-		"conversation",
-		"conversation_id",
-		"safety_identifier",
-		"tools",
-		"functions",
-		"tool_choice",
-		"response_format",
-		"container",
-		"thinking",
-		"reasoning",
-		"reasoning_effort",
-		"audio",
-		"text",
-		"include",
-		"service_tier",
-		"truncation",
-		"modalities",
-		"verbosity",
-		"prompt_cache_retention",
-		"output_config",
-		"context_management",
-		"web_search_options",
-		"betas",
-		"anthropic_version":
 		return true
 	default:
 		return false
@@ -661,6 +712,11 @@ func isKnownNumericOrBoolTopLevelKey(key string) bool {
 	}
 }
 
+// isKnownContentObjectMetadataKey lists protocol keys whose values are
+// explicitly inspected by walkContentObject, collectContentMultimodalSlots, or
+// collectContentMetadataSlots so collectExtraContentObjectSlots does not
+// double-scan or rename schema key names. Every key listed here must have its
+// value scanned by one of those collectors.
 func isKnownContentObjectMetadataKey(key string) bool {
 	switch key {
 	case "text",
@@ -681,6 +737,7 @@ func isKnownContentObjectMetadataKey(key string) bool {
 		"function",
 		"tool_calls",
 		"audio",
+		"input_audio",
 		"input",
 		"metadata",
 		"role",
@@ -702,6 +759,10 @@ func isKnownContentObjectMetadataKey(key string) bool {
 		"image_url",
 		"file",
 		"file_data",
+		"file_url",
+		"fileUrl",
+		"audio_url",
+		"audioUrl",
 		"url",
 		"cache_control",
 		"citations",
@@ -712,6 +773,17 @@ func isKnownContentObjectMetadataKey(key string) bool {
 		"detail",
 		"media_type",
 		"mime_type",
+		"mimeType",
+		"mediaType",
+		"content_type",
+		"contentType",
+		"inlineData",
+		"inline_data",
+		"fileData",
+		"b64_json",
+		"b64Json",
+		"thoughtSignature",
+		"thought_signature",
 		"output_index",
 		"content_index",
 		"finish_reason",
@@ -724,10 +796,10 @@ func isKnownContentObjectMetadataKey(key string) bool {
 	}
 }
 
-func collectExtraContentObjectSlots(m map[string]any, slots *[]textSlot) {
+func collectExtraContentObjectSlots(m map[string]any, trusted opaqueTokenChecker, slots *[]textSlot) {
 	keys := make([]string, 0, len(m))
 	for k := range m {
-		if isKnownContentObjectMetadataKey(k) {
+		if isKnownContentObjectMetadataKey(k) || isMediaTypeFieldKey(k) || isThoughtSignatureFieldKey(k) {
 			continue
 		}
 		keys = append(keys, k)
@@ -749,13 +821,14 @@ func collectExtraContentObjectSlots(m map[string]any, slots *[]textSlot) {
 					m[currentKey] = nv
 				},
 				0,
+				trusted,
 				slots,
 				nil,
 			)
 		} else {
-			collectPromptAllStrings(val, 0, slots, nil)
+			collectDeepPromptStrings(val, 0, trusted, slots)
 		}
-		registerMapKeyRenameSlot(m, &currentKey, 0, slots, nil)
+		registerMapKeyRenameSlot(m, &currentKey, 0, trusted, slots, nil)
 	}
 }
 
@@ -763,40 +836,53 @@ func collectExtraContentObjectSlots(m map[string]any, slots *[]textSlot) {
 // surrogate pairs) in malformed or non-JSON text so unicode-escaped secrets
 // cannot evade deterministic detection.
 func unescapeJSONUnicodeEscapes(s string) (string, bool) {
-	if !strings.Contains(s, `\u`) {
+	first := strings.Index(s, `\u`)
+	if first < 0 {
 		return s, false
 	}
 	var b strings.Builder
-	b.Grow(len(s))
 	changed := false
-	for i := 0; i < len(s); {
-		if s[i] == '\\' && i+5 < len(s) && s[i+1] == 'u' {
-			r1, ok := parseHex4(s[i+2 : i+6])
-			if ok {
-				changed = true
-				if utf16.IsSurrogate(r1) && r1 >= 0xD800 && r1 <= 0xDBFF &&
-					i+11 < len(s) && s[i+6] == '\\' && s[i+7] == 'u' {
-					if r2, ok2 := parseHex4(s[i+8 : i+12]); ok2 && r2 >= 0xDC00 && r2 <= 0xDFFF {
-						b.WriteRune(utf16.DecodeRune(r1, r2))
-						i += 12
-						continue
-					}
-				}
-				if utf16.IsSurrogate(r1) {
-					b.WriteRune(utf8.RuneError)
-				} else {
-					b.WriteRune(r1)
-				}
-				i += 6
+	written := 0
+	for i := first; i+5 < len(s); {
+		rel := strings.Index(s[i:], `\u`)
+		if rel < 0 {
+			break
+		}
+		pos := i + rel
+		if pos+5 >= len(s) {
+			break
+		}
+		r1, ok := parseHex4(s[pos+2 : pos+6])
+		if !ok {
+			i = pos + 2
+			continue
+		}
+		if !changed {
+			b.Grow(len(s))
+			changed = true
+		}
+		b.WriteString(s[written:pos])
+		if utf16.IsSurrogate(r1) && r1 >= 0xD800 && r1 <= 0xDBFF &&
+			pos+11 < len(s) && s[pos+6] == '\\' && s[pos+7] == 'u' {
+			if r2, ok2 := parseHex4(s[pos+8 : pos+12]); ok2 && r2 >= 0xDC00 && r2 <= 0xDFFF {
+				b.WriteRune(utf16.DecodeRune(r1, r2))
+				written = pos + 12
+				i = written
 				continue
 			}
 		}
-		b.WriteByte(s[i])
-		i++
+		if utf16.IsSurrogate(r1) {
+			b.WriteRune(utf8.RuneError)
+		} else {
+			b.WriteRune(r1)
+		}
+		written = pos + 6
+		i = written
 	}
 	if !changed {
 		return s, false
 	}
+	b.WriteString(s[written:])
 	return b.String(), true
 }
 

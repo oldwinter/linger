@@ -1,4 +1,3 @@
-import fs from "node:fs/promises";
 import { sha256Hex } from "@linger/service-kit/node";
 import type { GenerateMeetingSummary } from "../meeting-summary.js";
 import { readIndexedWiki } from "./wiki-index.js";
@@ -7,12 +6,16 @@ import { applyMemoryUpdate, validateMemoryUpdate } from "./apply.js";
 import { collectDaily, loadAnotherMeSubjects } from "./collector.js";
 import { concurrencyLimit, createSubjectLane } from "./concurrency.js";
 import { assertDateString, localTimeZone } from "./date.js";
+import { memoryDatabaseConfigured } from "./database.js";
+import { withDirectoryLock } from "./filesystem-lock.js";
 import {
-  ensureDir,
+  collectionJsonOptions,
+  ensureSafeMemoryDirectory,
   markMemoryChanged,
-  readJsonFile,
+  readRecoverableJsonFile,
+  readSafeTextFile,
   writeAtomicJsonFile,
-  writeJsonFile,
+  writeAtomicTextFile,
 } from "./fs-utils.js";
 import { runValidatedMemoryModelUpdate } from "./llm.js";
 import {
@@ -23,12 +26,14 @@ import {
 } from "./options.js";
 import { logicalMemoryPath, memoryFilePath } from "./paths.js";
 import { weeklyLlmOutputPath, writeWeeklyPrompt } from "./prompt.js";
+import { queryMeetingSummaryActivity } from "./ready-meetings.js";
 import {
   collectRecordingSession,
   getTransientCustomVocabulary,
   getTransientOwnerMemo,
   loadRecordingCandidates,
   recordingSourceVersion,
+  type RecordingCandidate,
 } from "./recording-collector.js";
 import { ensureMemoryScaffold } from "./scaffold.js";
 import {
@@ -51,6 +56,7 @@ import { memoryOutputPrefixes } from "./sync-policy.js";
 import { filesystemMemoryTaskState } from "./task-state.js";
 import type {
   AnotherMeSubject,
+  BoundRecordingSummaryOptions,
   DailyCollection,
   ExistingMemoryFile,
   MemoryUpdateOutput,
@@ -66,9 +72,9 @@ import {
   weeklyReportSchema,
   type WeeklyReportOutput,
 } from "./weekly-report.js";
-import { isNodeError } from "@linger/service-kit";
+import { isNodeError, isRecord } from "@linger/service-kit";
 import { syncWeeklyMemory } from "./user-memory-sync.js";
-import { writeMemoryLog } from "./run-telemetry.js";
+import { memoryLogger, writeMemoryLog } from "./run-telemetry.js";
 import {
   isSessionTrackingCompleted,
   recordSessionTrackingCompleted,
@@ -82,6 +88,7 @@ type SyncAction = "collect" | "prompt" | "run" | "apply";
 
 export interface SessionlyRunResult {
   updatedSessionCount: number;
+  deferredForQuickNotes?: boolean;
 }
 
 export interface StagedMeeting {
@@ -91,22 +98,47 @@ export interface StagedMeeting {
   evidenceVersion?: string;
 }
 
+export interface RecordingRegenerateOverrides {
+  summaryOptions?: BoundRecordingSummaryOptions;
+  forceRegenerate?: boolean;
+  deferredForQuickNotes?: boolean;
+}
+
 export async function runWikiSessionSources(
   argv: string[],
   generateMeetingSummary?: GenerateMeetingSummary,
   onMeeting?: (meeting: StagedMeeting) => void,
+  recordingOverrides?: RecordingRegenerateOverrides,
 ): Promise<SessionlyRunResult> {
-  const { action, options } = parseSyncInvocation(argv, "run");
+  const { action, options: parsedOptions } = parseSyncInvocation(argv, "run");
   if (action !== "run") {
     throw new Error("Wiki Session source collection supports only run");
   }
+  const options: CliOptions = recordingOverrides
+    ? {
+        ...parsedOptions,
+        ...(recordingOverrides.summaryOptions
+          ? { summaryOptions: recordingOverrides.summaryOptions }
+          : {}),
+        ...(recordingOverrides.forceRegenerate
+          ? { forceRegenerate: true }
+          : {}),
+        ...(recordingOverrides.deferredForQuickNotes
+          ? { deferredForQuickNotes: true }
+          : {}),
+      }
+    : parsedOptions;
   const subjects = await prepareAnotherMeSubjects(options);
   const meetings: StagedMeeting[] = [];
-  const collections = await collectSessionlyCommand(
+  const collected = await collectSessionlyCommand(
     options,
     subjects,
     (unchanged) => meetings.push(unchanged),
   );
+  if (collected.deferredForQuickNotes) {
+    return { updatedSessionCount: 0, deferredForQuickNotes: true };
+  }
+  const collections = collected.collections;
   for (const collection of collections) {
     const staged = await stageSessionRawForWiki(
       options,
@@ -238,6 +270,7 @@ export async function stageSessionRawForWiki(
       : undefined;
     const rawSha256 = sha256Hex(transcript);
     if (
+      !options.forceRegenerate &&
       checkpoint?.summary?.rawSha256 === rawSha256 &&
       checkpoint.lastMessage.messageId === recording.documentVersionId
     ) {
@@ -318,8 +351,9 @@ export async function stageSessionRawForWiki(
     }
   }
   const content = `---\ntype: Session Evidence\ntitle: ${JSON.stringify(title)}\ndate: ${collection.date}\nsource_kind: ${collection.recording ? "meeting" : "room"}\nsession_identity:\n  represented_human_actor_id: ${JSON.stringify(subject.representedHumanActorId)}\n  represented_human_display_name: ${JSON.stringify(subject.representedHumanDisplayName)}\n  attribution_basis: ${collection.recording ? "unknown_transcript_speakers" : "message_author_actor_id"}\n  attachment_attribution_basis: unknown_transcript_speakers\nsources:\n  - resource: ${sessionSourceUri(collection)}\n---\n\n# ${title.replace(/[\r\n]/gu, " ")}\n\n## Authoritative Raw Evidence\n\n${transcript.trimEnd()}\n`;
-  await ensureDir(path.dirname(targetPath));
-  await fs.writeFile(targetPath, content);
+  await writeAtomicTextFile(targetPath, content, {
+    rootDir: options.memoryRoot,
+  });
   await markMemoryChanged(options.memoryRoot, subjectKey);
   await storeSessionSource(options.memoryRoot, collection);
   await filesystemMemoryTaskState.markWikiPending(
@@ -370,9 +404,7 @@ export async function runWeeklyCli(
     const subjectOptions = { ...weekOptions, memorySubjectKey };
     const collection =
       action === "run" || action === "collect"
-        ? await readJsonFile<WeeklyCollection>(
-            await collectWeeklyCommand(subjectOptions, memorySubjectKey),
-          )
+        ? await collectWeeklyCommand(subjectOptions, memorySubjectKey)
         : await ensureWeeklyCollection(subjectOptions, memorySubjectKey);
     // Missing upstream reports are pending work, not evidence of an empty week.
     const dailyPaths = new Set(
@@ -442,7 +474,7 @@ export async function writeWeeklyReport(
   ): Promise<MemoryUpdateOutput> => {
     const catalog = weeklySourceCatalog(collection);
     const report = parseReportOutput<WeeklyReportOutput>(
-      await fs.readFile(outputPath, "utf8"),
+      await readSafeTextFile(outputPath, { rootDir: options.memoryRoot }),
       weeklyReportSchema(catalog.map(({ sourceRef }) => sourceRef)),
       "Weekly",
     );
@@ -455,6 +487,7 @@ export async function writeWeeklyReport(
         {
           path: `${memorySubjectKey}/timeline/weekly/${weekStart}.md`,
           content: renderWeeklyReport(report, {
+            reportLanguage: subject.reportLanguage,
             weekStart,
             memorySubjectKey,
             hasPreviousWeekly: collection.existingMemoryFiles.some(({ path }) =>
@@ -512,15 +545,20 @@ async function collectSessionlyCommand(
   options: CliOptions,
   subjects: readonly AnotherMeSubject[],
   onMeeting: (meeting: StagedMeeting) => void,
-): Promise<SessionlyCollection[]> {
+): Promise<{
+  collections: SessionlyCollection[];
+  deferredForQuickNotes?: boolean;
+}> {
   if (options.recordingId) {
     const collections: SessionlyCollection[] = [];
+    let matchedCandidates = 0;
     for (const subject of subjects) {
       const candidates = await loadRecordingCandidates(
         subject,
         new Date(0).toISOString(),
         options.recordingId,
       );
+      matchedCandidates += candidates.length;
       for (const candidate of candidates) {
         if (options.roomId && candidate.roomId !== options.roomId)
           throw new Error("Recording does not belong to the requested Room");
@@ -528,27 +566,47 @@ async function collectSessionlyCommand(
           throw new Error(
             "Recording business date does not match the requested Session",
           );
+        const effectiveCandidate = options.summaryOptions
+          ? applyBoundSummaryOptions(candidate, options.summaryOptions)
+          : candidate;
         const collection = await collectRecordingSession(
           options,
           subject,
-          candidate,
+          effectiveCandidate,
           (file) =>
             onMeeting({
               ...file,
               memorySubjectKey: subject.memorySubjectKey,
-              evidenceVersion: recordingSourceVersion(candidate),
+              evidenceVersion: recordingSourceVersion(effectiveCandidate),
             }),
         );
         if (collection) {
           await writeAtomicJsonFile(
             sessionlyCollectionPath(options, collection),
             collection,
+            collectionJsonOptions(options.memoryRoot),
           );
           collections.push(collection);
         }
       }
     }
-    return collections;
+    if (matchedCandidates === 0) {
+      if (options.deferredForQuickNotes) {
+        return { collections: [], deferredForQuickNotes: true };
+      }
+      if (memoryDatabaseConfigured()) {
+        for (const subject of subjects) {
+          const [activity] = await queryMeetingSummaryActivity(
+            subject.agentManagementId,
+            [{ captureId: options.recordingId, targetKey: "" }],
+          );
+          if (activity?.eligible_recording && !activity.ready_for_trigger) {
+            return { collections: [], deferredForQuickNotes: true };
+          }
+        }
+      }
+    }
+    return { collections };
   }
   const dayCollection = await collectDaily(
     { ...options, includeExistingMemoryFiles: false },
@@ -559,34 +617,163 @@ async function collectSessionlyCommand(
     await writeAtomicJsonFile(
       sessionlyCollectionPath(options, collection),
       collection,
+      collectionJsonOptions(options.memoryRoot),
     );
   }
-  return collections;
+  return { collections };
 }
 
-async function collectWeeklyCommand(
+function applyBoundSummaryOptions(
+  candidate: RecordingCandidate,
+  bound: BoundRecordingSummaryOptions,
+): RecordingCandidate {
+  // Replace all template/length fields atomically so stale DB values from a
+  // prior custom template never bleed into a built-in or reset regeneration.
+  const next: RecordingCandidate = { ...candidate };
+  delete next.summaryTemplateId;
+  delete next.summaryLengthMode;
+  delete next.summaryTemplateName;
+  delete next.summaryTemplateSections;
+  delete next.summaryTemplatePromptInstructions;
+  delete next.summaryTemplateAllowedVariables;
+  if (bound.templateId) next.summaryTemplateId = bound.templateId;
+  if (bound.lengthMode) next.summaryLengthMode = bound.lengthMode;
+  if (bound.templateNameEn) next.summaryTemplateName = bound.templateNameEn;
+  if (bound.templateSections && bound.templateSections.length > 0) {
+    next.summaryTemplateSections = bound.templateSections;
+  }
+  if (bound.templatePromptInstructions) {
+    next.summaryTemplatePromptInstructions = bound.templatePromptInstructions;
+  }
+  if (
+    bound.templateAllowedVariables &&
+    bound.templateAllowedVariables.length > 0
+  ) {
+    next.summaryTemplateAllowedVariables = bound.templateAllowedVariables;
+  }
+  return next;
+}
+
+async function collectWeeklyUnlocked(
   options: CliOptions & { weekStart: string },
   memorySubjectKey: string,
-): Promise<string> {
+): Promise<WeeklyCollection> {
   const collection = await collectWeekly(options, memorySubjectKey);
   const collectionPath = weeklyCollectionPath(options, memorySubjectKey);
-  await writeJsonFile(collectionPath, collection);
-  return collectionPath;
+  await writeAtomicJsonFile(
+    collectionPath,
+    collection,
+    collectionJsonOptions(options.memoryRoot),
+  );
+  return collection;
 }
 
-async function ensureWeeklyCollection(
+export async function collectWeeklyCommand(
   options: CliOptions & { weekStart: string },
   memorySubjectKey: string,
 ): Promise<WeeklyCollection> {
   const collectionPath = weeklyCollectionPath(options, memorySubjectKey);
-  try {
-    const collection = await readJsonFile<WeeklyCollection>(collectionPath);
-    if (collection.memorySubjectKey === memorySubjectKey) return collection;
-  } catch {
-    // Fall through and replace an unavailable collection.
+  const collectionDir = await ensureSafeMemoryDirectory(
+    options.memoryRoot,
+    path.dirname(collectionPath),
+  );
+  return withDirectoryLock(collectionDir, () =>
+    collectWeeklyUnlocked(options, memorySubjectKey),
+  );
+}
+
+function allowedWeeklyEvidencePaths(
+  memorySubjectKey: string,
+  weekStart: string,
+): Set<string> {
+  const allowed = new Set<string>();
+  for (let offset = 0; offset < 7; offset += 1) {
+    allowed.add(
+      `${memorySubjectKey}/timeline/daily/${addDays(weekStart, offset)}.md`,
+    );
   }
-  await collectWeeklyCommand(options, memorySubjectKey);
-  return readJsonFile<WeeklyCollection>(collectionPath);
+  allowed.add(
+    `${memorySubjectKey}/timeline/weekly/${addDays(weekStart, -7)}.md`,
+  );
+  return allowed;
+}
+
+function isValidWeeklyCollection(
+  value: unknown,
+  memorySubjectKey: string,
+  weekStart: string,
+): value is WeeklyCollection {
+  if (
+    !isRecord(value) ||
+    value.schemaVersion !== 1 ||
+    value.weekStart !== weekStart ||
+    value.weekEnd !== addDays(weekStart, 6) ||
+    typeof value.timeZone !== "string" ||
+    typeof value.generatedAt !== "string" ||
+    !isRecord(value.source) ||
+    typeof value.source.memoryRoot !== "string" ||
+    value.memorySubjectKey !== memorySubjectKey ||
+    !Array.isArray(value.existingMemoryFiles)
+  ) {
+    return false;
+  }
+  const allowedPaths = allowedWeeklyEvidencePaths(memorySubjectKey, weekStart);
+  const seenPaths = new Set<string>();
+  for (const entry of value.existingMemoryFiles) {
+    if (
+      !isRecord(entry) ||
+      typeof entry.path !== "string" ||
+      typeof entry.content !== "string" ||
+      !allowedPaths.has(entry.path) ||
+      seenPaths.has(entry.path)
+    ) {
+      return false;
+    }
+    seenPaths.add(entry.path);
+  }
+  return true;
+}
+
+export async function ensureWeeklyCollection(
+  options: CliOptions & { weekStart: string },
+  memorySubjectKey: string,
+): Promise<WeeklyCollection> {
+  const collectionPath = weeklyCollectionPath(options, memorySubjectKey);
+  const validate = (raw: unknown): WeeklyCollection | undefined =>
+    isValidWeeklyCollection(raw, memorySubjectKey, options.weekStart)
+      ? raw
+      : undefined;
+  const opts = collectionJsonOptions(options.memoryRoot);
+  const initial = await readRecoverableJsonFile(collectionPath, validate, opts);
+  if (initial.status === "valid") {
+    return initial.value;
+  }
+  const collectionDir = await ensureSafeMemoryDirectory(
+    options.memoryRoot,
+    path.dirname(collectionPath),
+  );
+  return withDirectoryLock(collectionDir, async () => {
+    const rechecked = await readRecoverableJsonFile(
+      collectionPath,
+      validate,
+      opts,
+    );
+    if (rechecked.status === "valid") {
+      return rechecked.value;
+    }
+    if (rechecked.status === "corrupt") {
+      memoryLogger().log("warn", "memory.weekly_collection_corrupt", {
+        memory_subject_key: memorySubjectKey,
+        week_start: options.weekStart,
+        reason: rechecked.reason,
+        quarantined: rechecked.quarantinedPath !== undefined,
+        ...(rechecked.quarantinedPath
+          ? { quarantine_file: path.basename(rechecked.quarantinedPath) }
+          : {}),
+      });
+    }
+    return collectWeeklyUnlocked(options, memorySubjectKey);
+  });
 }
 
 async function toSessionlyCollections(
@@ -680,7 +867,7 @@ async function readExistingSessionFile(
   try {
     return {
       path: logicalMemoryPath(memoryRoot, input.memorySubjectKey, filePath),
-      content: await fs.readFile(filePath, "utf8"),
+      content: await readSafeTextFile(filePath, { rootDir: memoryRoot }),
     };
   } catch (error) {
     if (isNodeError(error, "ENOENT")) return undefined;
@@ -744,6 +931,8 @@ export async function loadWeeklyMemoryFiles(
     });
   };
 
+  const read = (filePath: string) =>
+    readSafeTextFile(filePath, { rootDir: memoryRoot });
   const dailyRoot = memoryFilePath(
     memoryRoot,
     memorySubjectKey,
@@ -753,12 +942,11 @@ export async function loadWeeklyMemoryFiles(
   for (const date of weekDates) {
     const filePath = path.join(dailyRoot, `${date}.md`);
     try {
-      await append(filePath, await fs.readFile(filePath, "utf8"));
+      await append(filePath, await read(filePath));
     } catch (error) {
       if (!isNodeError(error, "ENOENT")) throw error;
     }
   }
-
   const previousDynamicPath = memoryFilePath(
     memoryRoot,
     memorySubjectKey,
@@ -767,10 +955,7 @@ export async function loadWeeklyMemoryFiles(
     `${previousWeekStart}.md`,
   );
   try {
-    await append(
-      previousDynamicPath,
-      await fs.readFile(previousDynamicPath, "utf8"),
-    );
+    await append(previousDynamicPath, await read(previousDynamicPath));
   } catch (error) {
     if (!isNodeError(error, "ENOENT")) throw error;
   }

@@ -92,5 +92,18 @@
   "round47_p0_taint_idor_sql_legacy_gaps": [],
   "round47_mesh_enterprise_airgap_legacy_gaps": [],
   "round48_offline_excerpt_redaction_legacy_gaps": [],
-  "round49_model_queue_concurrency_legacy_gaps": []
+  "round49_model_queue_concurrency_legacy_gaps": [],
+  "web_voice_close_never_legacy_sites": {
+    "apps/web/src/features/pinned-widgets/pinned-widgets-page.tsx": 2,
+    "apps/web/src/features/rooms/side-chat/another-me-channels-lingerx/another-me-subitems-tree.tsx": 1,
+    "apps/web/src/features/rooms/side-chat/side-chat-strip.tsx": 1,
+    "apps/web/src/features/rooms/side-chat/sidebar-side-chat-tree.tsx": 1
+  },
+  "zh_cn_banned_glossary_legacy_counts": {
+    "apps/web/src/i18n/locales/zh-CN.json": {
+      "routine_legacy": 8,
+      "tts_model": 11,
+      "proxy_delivery": 1
+    }
+  }
 }

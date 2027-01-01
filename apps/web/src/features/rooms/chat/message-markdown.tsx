@@ -1,3 +1,4 @@
+import { authorizationLink } from "@linger/service-kit";
 import { GlanceLink } from "../glance-preview-lingerx";
 import {
   Alert02Icon,
@@ -43,6 +44,7 @@ import { ActorAvatar } from "@/features/rooms/members/actor-avatar";
 
 import type {
   TeamHubActorRef,
+  TeamHubLocalComputer,
   TeamHubMessage,
   TeamHubMessageDocumentSegment,
   TeamHubMessageSegment,
@@ -99,6 +101,8 @@ const VAULT_CITE_RE = new RegExp(
 const HIGHLIGHT_LANGUAGE_PATTERN =
   /^(?:tsx?|jsx?|typescript|javascript|[mc]js|py|python|go|golang|sh|bash|zsh|shell|jsonc?|ya?ml|sql|s?css|html|xml|svg|rs|rust)$/i;
 
+const MCPConnection = lazy(() => import("./mcp-connection"));
+
 const mentionUrlPrefix = "linger-actor:";
 const documentUrlPrefix = "linger-document:";
 const skillUrlPrefix = "linger-skill:";
@@ -146,6 +150,7 @@ export interface MessageSkillReference {
 }
 
 interface MessageMarkdownProps {
+  authorizationComputer?: TeamHubLocalComputer;
   streaming?: boolean;
   quoteSourceStart?: number;
   variant?: "activity-thought" | "activity-output";
@@ -186,6 +191,7 @@ export function MessageSkillOpenProvider({
 const MarkdownActionsContext = createContext<
   Pick<
     MessageMarkdownProps,
+    | "authorizationComputer"
     | "documentTitles"
     | "onOpenActor"
     | "onOpenDocument"
@@ -204,6 +210,7 @@ export function MessageMarkdown({
   onOpenSkill,
   onOpenUrl,
   readOnlyReferences,
+  authorizationComputer,
   ...content
 }: MessageMarkdownProps) {
   const inheritedOnOpenSkill = useContext(MessageSkillOpenContext);
@@ -216,6 +223,7 @@ export function MessageMarkdown({
       onOpenSkill: resolvedOnOpenSkill,
       onOpenUrl,
       readOnlyReferences,
+      authorizationComputer,
     }),
     [
       documentTitles,
@@ -224,6 +232,7 @@ export function MessageMarkdown({
       resolvedOnOpenSkill,
       onOpenUrl,
       readOnlyReferences,
+      authorizationComputer,
     ],
   );
   return (
@@ -246,6 +255,7 @@ const MemoizedMarkdownContent = memo(function MarkdownContent({
   variant,
 }: Omit<
   MessageMarkdownProps,
+  | "authorizationComputer"
   | "documentTitles"
   | "onOpenActor"
   | "onOpenDocument"
@@ -319,6 +329,7 @@ const MemoizedMarkdownContent = memo(function MarkdownContent({
   const vaultCites = cites.join("\n");
   const links = {
     authorKind,
+    inActivity: Boolean(variant),
     mentionsByUrl,
     documentsByUrl,
     skillsByUrl,
@@ -403,6 +414,7 @@ interface QuoteSource {
 export const BlockQuoteSource = createContext<QuoteSource | null>(null);
 
 const MarkdownLinksContext = createContext<{
+  inActivity: boolean;
   quote?: ReturnType<typeof mapQuoteLines>;
   authorKind: "agent" | "human";
   mentionsByUrl: ReadonlyMap<string, MentionToken>;
@@ -411,6 +423,7 @@ const MarkdownLinksContext = createContext<{
   streaming?: boolean;
 }>({
   authorKind: "human",
+  inActivity: false,
   mentionsByUrl: new Map(),
   documentsByUrl: new Map(),
   skillsByUrl: new Map(),
@@ -421,8 +434,12 @@ const MarkdownLinksContext = createContext<{
 // types, so a renderer created per render remounts its whole subtree (and
 // leaves the replaced DOM to whatever still references it).
 const markdownComponents: Components = {
-  a({ children, href }) {
-    return <MarkdownLink href={href}>{children}</MarkdownLink>;
+  a({ children, href, title }) {
+    return (
+      <MarkdownLink href={href} title={title}>
+        {children}
+      </MarkdownLink>
+    );
   },
   blockquote({ children }) {
     return <blockquote>{children}</blockquote>;
@@ -445,8 +462,19 @@ const markdownComponents: Components = {
   ol({ children }) {
     return <ol>{children}</ol>;
   },
-  p({ children }) {
-    return <p>{children}</p>;
+  p({ children, node }) {
+    return (
+      <p
+        data-single-link={
+          (node?.children.length === 1 &&
+            node.children[0]?.type === "element" &&
+            node.children[0].tagName === "a") ||
+          undefined
+        }
+      >
+        {children}
+      </p>
+    );
   },
   pre({ children, node }) {
     return (
@@ -621,11 +649,13 @@ function BlockQuoteButton({
 function MarkdownLink({
   children,
   href,
+  title,
 }: {
+  title?: string;
   children?: ReactNode;
   href?: string;
 }) {
-  const { authorKind, mentionsByUrl, documentsByUrl, skillsByUrl } =
+  const { authorKind, mentionsByUrl, documentsByUrl, skillsByUrl, inActivity } =
     useContext(MarkdownLinksContext);
   const {
     documentTitles = {},
@@ -633,6 +663,7 @@ function MarkdownLink({
     onOpenDocument,
     onOpenSkill,
     readOnlyReferences,
+    authorizationComputer,
   } = useContext(MarkdownActionsContext);
   const t = useT();
 
@@ -742,6 +773,66 @@ function MarkdownLink({
     } catch {
       return <span>{children}</span>;
     }
+  }
+  const cliAuthorization =
+    authorKind === "agent" &&
+    (title === "linger:authorize" || title?.startsWith("linger:authorize/"));
+  if (title === "linger:connect" || cliAuthorization) {
+    if (
+      authorKind !== "agent" ||
+      readOnlyReferences ||
+      inActivity ||
+      authorizationComputer?.status !== "online"
+    )
+      return <span>{children}</span>;
+    if (title === "linger:connect") {
+      const target =
+        /^\/mcp\/([a-zA-Z0-9_-]{1,128})\/([a-z0-9_-]{1,32})\/([a-z0-9_-]{1,32})\/([a-f0-9]{64})$/u.exec(
+          href,
+        );
+      if (!target || target[1] !== authorizationComputer.computer_id)
+        return <span>{children}</span>;
+      return (
+        <Suspense fallback={<span>{children}</span>}>
+          <MCPConnection
+            computer={authorizationComputer}
+            pluginId={target[2]!}
+            connectorId={target[3]!}
+            fingerprint={target[4]!}
+          />
+        </Suspense>
+      );
+    }
+    if (typeof children !== "string" || !children.trim()) {
+      return <span>{children}</span>;
+    }
+    const id = title?.slice("linger:authorize/".length);
+    const plugin = authorizationComputer.local_plugins?.find(
+      (item) =>
+        item.id === id &&
+        item.enabled &&
+        item.fingerprint &&
+        item.skills?.length,
+    );
+    const target = authorizationLink(href, window.location.hostname);
+    if (!target) return <span>{children}</span>;
+    if (!plugin?.authorization_origins?.includes(target.origin)) {
+      return (
+        <MarkdownExternalLink href={href}>{target.host}</MarkdownExternalLink>
+      );
+    }
+    // An allowed origin does not authenticate a particular OAuth request.
+    return (
+      <a
+        className="underline underline-offset-2 [overflow-wrap:anywhere]"
+        data-authorization-link=""
+        href={target.href}
+        target="_blank"
+        rel="noopener noreferrer"
+      >
+        <bdi dir="ltr">{target.href}</bdi>
+      </a>
+    );
   }
   if (authorKind === "agent" && isLocalFileReference(href)) {
     return (

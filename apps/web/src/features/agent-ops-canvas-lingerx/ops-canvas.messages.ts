@@ -80,6 +80,7 @@ export const opsCanvasMessages = defineMessages("agentOpsCanvas", {
   groupDeleteEmpty: "Delete empty group",
   groupMemberCount: "{count} items",
   groupMoveAria: "Move group {label}",
+  groupResizeAria: "Resize group {label}",
   fallbackBannerEveryday:
     "Live board sync is temporarily unavailable. Showing a read-only overview.",
   fallbackBannerEngineering:
@@ -128,7 +129,8 @@ export const opsCanvasMessages = defineMessages("agentOpsCanvas", {
   errUnavailable: "Canvas sync is temporarily unavailable.",
   errGeneric: "Canvas action failed. Please try again.",
   stageAriaLabel: "Interactive operations canvas stage",
-  keyboardHint: "Drag to pan · Scroll to zoom · N jumps to next approval",
+  keyboardHint:
+    "Drag, Space+drag, or trackpad scroll to pan · Pinch, wheel, or Ctrl/Cmd+scroll to zoom · N jumps to next approval",
   runBadge: "Run {id}",
   approvalFallbackRole: "Pending decision",
   // Wave A2a Live Handoff Wire UI
@@ -319,8 +321,12 @@ export const opsCanvasMessages = defineMessages("agentOpsCanvas", {
   zoneInspectorMembersTitle: "Dynamic members ({count})",
   zoneInspectorAddMemberLabel: "Add member to zone",
   zoneInspectorAddMemberAction: "Mount",
+  zoneInspectorMountMemberAria: "Mount {member}",
   zoneInspectorRemoveMemberAction: "Revoke",
-  zoneInspectorInspectContextAction: "Inspect context",
+  zoneInspectorRevokeMemberAria: "Revoke {member}",
+  zoneInspectorInspectMemberContextAria: "Inspect context for {member}",
+  zoneInspectorRemoveDocAria: "Remove document {doc}",
+  zoneInspectorRemoveWikiPageAria: "Remove Wiki page {key}",
   zoneInspectorNoMembers:
     "Drag a Room or Agent into this zone, or add one below.",
   zoneInspectorNoMembersEveryday:
@@ -329,7 +335,7 @@ export const opsCanvasMessages = defineMessages("agentOpsCanvas", {
   zoneInspectorArchivedLoading: "Loading archived zones…",
   zoneInspectorArchivedEmpty: "No archived zones.",
   zoneInspectorArchivedSlots: "0 mounted slots",
-  zoneInspectorDeletePermanent: "Delete permanently",
+  zoneInspectorDeleteArchivedAria: "Delete zone {zone} permanently",
   zonePauseConfirmTitle: "Pause this project zone?",
   zonePauseConfirmDescription:
     "Only your account's handoff wires and automations inside this zone will pause. Any tasks already running continue untouched, and teammates are unaffected.",

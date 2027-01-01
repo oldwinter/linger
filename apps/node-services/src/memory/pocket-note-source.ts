@@ -1,6 +1,9 @@
-import { ensureDir, markMemoryChanged } from "./fs-utils.js";
-import fs from "node:fs/promises";
-import path from "node:path";
+import { UnsafeDirectoryError } from "./filesystem-lock.js";
+import {
+  markMemoryChanged,
+  removeSafeRegularFile,
+  writeAtomicTextFile,
+} from "./fs-utils.js";
 import { memoryDatabase } from "./database.js";
 import { memoryFilePath } from "./paths.js";
 import { storePocketNoteSource } from "./search/source-store.js";
@@ -60,16 +63,27 @@ export async function stagePocketNote(
   try {
     const text = (await load(subject, date))?.trim();
     if (!text) {
-      await fs.rm(targetPath, { force: true });
+      await removeSafeRegularFile(targetPath, {
+        rootDir: memoryRoot,
+        ignoreMissing: true,
+      });
       await markMemoryChanged(memoryRoot, subject.memorySubjectKey);
       return false;
     }
-    await ensureDir(path.dirname(targetPath));
-    await fs.writeFile(targetPath, pocketNoteSessionContent(date, text));
+    await writeAtomicTextFile(
+      targetPath,
+      pocketNoteSessionContent(date, text),
+      {
+        rootDir: memoryRoot,
+      },
+    );
     await markMemoryChanged(memoryRoot, subject.memorySubjectKey);
     await storePocketNoteSource(memoryRoot, subject, date, text);
     return true;
   } catch (error) {
+    if (error instanceof UnsafeDirectoryError) {
+      throw error;
+    }
     memoryLogger().log("warn", "memory.pocket_note_skipped", {
       memory_subject_key: subject.memorySubjectKey,
       date,

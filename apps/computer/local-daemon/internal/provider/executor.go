@@ -35,14 +35,26 @@ const operationProviderPrepareKind = "internal.provider.prepare"
 // heading before publishing buffered single-line thinking as its title.
 const reasoningFlushDelay = 1500 * time.Millisecond
 
+// PluginSkills is a snapshot of successfully mounted Computer-local Skills.
+type PluginSkills struct {
+	Root   string
+	Prompt string
+	Digest string
+}
+
+// ErrUIAdvisorKVUnsafe indicates that an out-of-band UI Advisor model call was
+// intentionally skipped so a single-slot local inference engine does not evict
+// the active Operation's conversation KV cache.
+var ErrUIAdvisorKVUnsafe = errors.New("UI advisor skipped to preserve single-slot KV cache")
+
 // OperationSpec binds one admitted operation to its runtime and negotiated features.
 type OperationSpec struct {
+	PluginSkills  PluginSkills
 	Communication *runcommunication.Client `json:"-"`
 	// PrepareRunCommunicationShape marks a Room provider prepare whose eventual
 	// run.start is eligible for the managed run-communication MCP shape.
 	PrepareRunCommunicationShape  bool         `json:"-"`
 	OnAntigravityCredentialPinned func(string) `json:"-"`
-
 	// A continuation prompt requires the exact native history of the interrupted Task.
 	ResumeAfterYield  bool
 	HumanInteractions bool
@@ -64,6 +76,9 @@ type OperationSpec struct {
 	// SupportsModelResponseTruncation enables optional truncated_reason on
 	// model.responded wire events when negotiated via service_features.
 	SupportsModelResponseTruncation bool
+	// SupportsModelResponsePromptCache enables optional prompt_cache_ttl_seconds
+	// and prompt_cache_expires_at on model.responded wire events when negotiated.
+	SupportsModelResponsePromptCache bool
 	// TeamHubCLIBin is the bundled TeamHub CLI directory; its command manifest
 	// names the TeamHub commands that run without review.
 	TeamHubCLIBin                           string
@@ -82,11 +97,16 @@ type OperationSpec struct {
 	WorkingDirectory, CLIWorkspaceDirectory string
 	WorktreeIsolation                       *WorktreeBinding
 	Model                                   string
+	RequestedModel                          string
 	DefaultModel                            string
 	OfferedModels                           []string
 	LocalEngine                             string
 	PrefillProgress                         string
 	PiUIBudget                              string
+	PluginID                                string
+	PluginName                              string
+	PluginArgs                              []string
+	CheckPluginGrant                        func(newProcess bool) bool `json:"-"`
 	IsLocalPiProxy                          func(string) bool
 	Prompt                                  string
 	RuntimeDirectives                       *RuntimeDirectives
@@ -100,6 +120,9 @@ type OperationSpec struct {
 	LocalVaultIDs                           []string
 	MCPReady                                func(context.Context) error
 	TrustedLocalMCPTools                    []string
+	// InferencePriority optionally tags managed Kit Pi requests with
+	// X-Skydive-Priority ("foreground" or "background").
+	InferencePriority string
 	// ColdCachePreviousContext applies only to a fresh retry requested by this Daemon.
 	ColdCachePreviousContext bool
 	// OnSessionStarted observes native turn starts and successful results, including
@@ -165,6 +188,10 @@ type OperationSpec struct {
 	// OMLXController bridges a managed loopback oMLX backend into Pi turns for
 	// per-request prefill progress polling and single-request abort.
 	OMLXController native.OMLXRequestController `json:"-"`
+	// UIAdvisor runs a bounded, stateless out-of-band reasoning escalation for
+	// Computer-Use and Browser-Use when an Operation hits a complex fork or
+	// repeated impasse.
+	UIAdvisor func(ctx context.Context, instructions, input string) (string, error) `json:"-"`
 }
 
 // ExternalGatewayBinding holds the capability-scoped loopback proxy endpoints
@@ -350,27 +377,32 @@ type Result struct {
 	// the Runtime started. The cause is this Computer's resources, not a
 	// provider refusing the model, so the model is not rejected.
 	ModelLoadFailed bool
+	// Retryable reports that a failed operation encountered transient local
+	// resource contention (such as MemoryArbiter admission refusal) and is
+	// safe to retry shortly.
+	Retryable bool
 	// ModelRejected says the Runtime explicitly rejected the requested model
 	// ID itself, so the Daemon can evict stale catalog entries.
 	ModelRejected bool
 	// OfferedModelsCount records the offered-model count observed by the
 	// Runtime when FailureCode is model_not_offered, if known.
-	OfferedModelsCount   *int
-	NativeResume         *native.NativeResumeMeasurement
-	LastUsage            map[string]native.TokenCount
-	CompactionCount      *int64
-	CompactionPreTokens  *int64
-	CompactionPostTokens *int64
-	CleanupConfirmed     bool
-	CleanupUnconfirmed   bool
-	Status               string
-	Output               string
-	Error                string
-	PublicDetail         string
-	Warnings             []string
-	SessionID            string
-	Usage                map[string]native.TokenCount
-	TurnID               string
+	OfferedModelsCount      *int
+	NativeResume            *native.NativeResumeMeasurement
+	LastUsage               map[string]native.TokenCount
+	CompactionCount         *int64
+	CompactionPreTokens     *int64
+	CompactionPostTokens    *int64
+	CompactionFallbackModel string
+	CleanupConfirmed        bool
+	CleanupUnconfirmed      bool
+	Status                  string
+	Output                  string
+	Error                   string
+	PublicDetail            string
+	Warnings                []string
+	SessionID               string
+	Usage                   map[string]native.TokenCount
+	TurnID                  string
 	// PreparedParked reports whether a Provider prepare left its process parked.
 	PreparedParked bool
 	// QuotaLimit is populated when a subscription runtime hits quota/rate limits
@@ -449,14 +481,18 @@ type SteerError struct {
 	Message      string
 }
 
+func (spec OperationSpec) reportsTurnStart() bool {
+	return native.Supports(spec.Provider)
+}
+
 // PrepareProvider is the run.start of spec without input: it parks a Codex,
 // Claude, Pi, or Antigravity process for the spec's session without submitting
 // a turn. The Run's attachments, its MCP servers and prompt, are connected
 // when the Run adopts the process, so a prepare carries none. A compatible
 // resident is left parked as it is.
 func (e Executor) PrepareProvider(ctx context.Context, spec OperationSpec) (Result, error) {
-	if spec.Provider != "codex" && spec.Provider != "claude" && spec.Provider != "pi" && spec.Provider != "antigravity" {
-		return Result{}, errors.New("provider prepare is supported only for Codex, Claude, Pi, and Antigravity")
+	if spec.Provider != "codex" && spec.Provider != "claude" && spec.Provider != "pi" && spec.Provider != "antigravity" && spec.Provider != "acp" {
+		return Result{}, errors.New("provider prepare is supported only for Codex, Claude, Pi, Antigravity, and ACP")
 	}
 	spec.OperationKind = operationProviderPrepareKind
 	spec.Prompt = ""
@@ -679,8 +715,7 @@ func (e Executor) checkQuotaCooldown(ctx context.Context, spec OperationSpec, pi
 func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit EmitFunc, pinned pinnedOperationIdentity) (*Execution, error) {
 	var ownedPiOverlayDir string
 	var piExtGwOverlayDir string
-	var ownedDSHOverlayDir string
-	var releaseDSHOverlayDir func() error
+	var dshOverlayStage *dshReadOnlyStage
 	var dshManagedProfileLease *localworkspace.DSHManagedProfileLease
 	var keepDSHLeaseForUnconfirmedExit atomic.Bool
 	var dshOverlayPatchPath string
@@ -693,17 +728,6 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 			}
 			if spec.GitGateway != nil && spec.GitGateway.Release != nil {
 				spec.GitGateway.Release()
-			}
-			if dshOverlayPatchPath != "" {
-				_ = os.Remove(dshOverlayPatchPath)
-			}
-			if dshBridgeModulePath != "" {
-				_ = os.Remove(dshBridgeModulePath)
-			}
-			if releaseDSHOverlayDir != nil {
-				_ = releaseDSHOverlayDir()
-			} else if ownedDSHOverlayDir != "" {
-				_ = os.RemoveAll(ownedDSHOverlayDir)
 			}
 			// If shutdown ended with ExitUnconfirmed, ownership of the active
 			// generation lease was handed off to the native exit reaper so GC
@@ -720,6 +744,9 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 	defer func() {
 		if !startedSuccessfully {
 			releaseGateway()
+			if dshOverlayStage != nil {
+				_ = dshOverlayStage.Close()
+			}
 		}
 	}()
 
@@ -841,10 +868,17 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 			}
 			return nil, err
 		}
-		runtimeHome, err = localworkspace.PrepareCodexRuntimeHomeForWorkingDir(ctx, e.RuntimeHomeRoot, sharedHome, localworkspace.RuntimeHomeIdentity{
+		runtimeHome, err = localworkspace.PrepareCodexRuntimeHome(ctx, e.RuntimeHomeRoot, localworkspace.RuntimeHomeIdentity{
 			TenantID: spec.TenantID, OwnerActorID: spec.OwnerActorID, AgentID: spec.AgentID,
 			ScopeID: spec.ScopeID, ProviderType: spec.Provider,
-		}, spec.CodexVersion, readOnlySweep, spec.WorkingDirectory, logger, environment["HOME"], e.CodexModelSessionHome)
+		}, localworkspace.CodexHomeOptions{
+			SharedHome:       sharedHome,
+			UserHome:         environment["HOME"],
+			CodexVersion:     spec.CodexVersion,
+			ReadOnlySweep:    readOnlySweep,
+			WorkingDirectory: spec.WorkingDirectory,
+			PluginSkillRoot:  spec.PluginSkills.Root,
+		}, logger, e.CodexModelSessionHome)
 		if err != nil {
 			if operationTemp != nil {
 				_ = operationTemp.Close()
@@ -947,7 +981,8 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 		for k := range environment {
 			if strings.EqualFold(k, native.PiPrefillProgressEnvKey) ||
 				strings.EqualFold(k, native.PiUIBudgetEnvKey) ||
-				strings.EqualFold(k, native.PiOMLXCacheOffEnvKey) {
+				strings.EqualFold(k, native.PiOMLXCacheOffEnvKey) ||
+				strings.EqualFold(k, native.PiSkydivePriorityEnvKey) {
 				delete(environment, k)
 			}
 		}
@@ -958,9 +993,33 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 			if spec.PiUIBudget != "" {
 				environment[native.PiUIBudgetEnvKey] = spec.PiUIBudget
 			}
+			effectiveModel := strings.TrimSpace(spec.Model)
+			if effectiveModel == "" || effectiveModel == "default" || effectiveModel == "pi-default" {
+				effectiveModel = strings.TrimSpace(spec.DefaultModel)
+			}
+			if priority := native.NormalizeSkydivePriority(spec.InferencePriority); priority != "" && native.IsManagedLocalKitModel(effectiveModel) {
+				environment[native.PiSkydivePriorityEnvKey] = priority
+			}
 		}
 		if spec.Ephemeral && (native.IsOMLXLocalEngine(spec.LocalEngine) || native.IsOMLXPiModel(spec.Model)) {
 			environment[native.PiOMLXCacheOffEnvKey] = "1"
+		}
+		localModel := native.IsLocalOMLXModel(spec.Model, spec.LocalEngine) ||
+			strings.HasPrefix(strings.ToLower(strings.TrimSpace(spec.Model)), "localmodels-")
+		privacy := map[string]any{
+			"local_only":      localModel,
+			"memory_excluded": spec.Ephemeral,
+		}
+		if spec.ExternalGateway != nil {
+			privacy["airlock"] = spec.ExternalGateway.AirlockActive
+			privacy["boundary"] = "airlock"
+		} else if localModel {
+			privacy["boundary"] = "local_only"
+		} else {
+			privacy["boundary"] = "cloud"
+		}
+		if encoded, marshalErr := json.Marshal(privacy); marshalErr == nil {
+			environment["LINGER_PI_COMPACTION_PRIVACY"] = string(encoded)
 		}
 	}
 	if e.RuntimeHomeRoot != "" && spec.Provider == "antigravity" {
@@ -997,21 +1056,19 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 				}
 			}
 			byorOpts.DSHOuterOSSandbox = operationUsesRunSandbox(spec.OperationKind) && (runtime.GOOS == "darwin" || e.SandboxHelper != "")
-			if operationTemp != nil && operationTemp.Path != "" {
-				byorOpts.DSHOverlayPatchDir = operationTemp.Path
-			} else {
-				overlayBase := ""
-				if strings.TrimSpace(e.StateDirectory) != "" {
-					overlayBase = filepath.Join(e.StateDirectory, "operation-tmp")
-				}
-				overlayDir, releaseOverlay, mkErr := localworkspace.PrivateTempRoot(overlayBase, "linger-dsh-overlay-*")
-				if mkErr != nil {
-					return nil, mkErr
-				}
-				ownedDSHOverlayDir = overlayDir
-				releaseDSHOverlayDir = releaseOverlay
-				byorOpts.DSHOverlayPatchDir = overlayDir
+			var opTempPath string
+			if operationTemp != nil {
+				opTempPath = operationTemp.Path
 			}
+			stage, stageErr := prepareDSHReadOnlyStage(opTempPath, e.TempBase, e.StateDirectory)
+			if stageErr != nil {
+				if operationTemp != nil {
+					_ = operationTemp.Close()
+				}
+				return nil, stageErr
+			}
+			dshOverlayStage = stage
+			byorOpts.DSHOverlayPatchDir = stage.Path()
 		}
 		if spec.ExternalGateway != nil {
 			switch spec.Provider {
@@ -1088,6 +1145,13 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 		if spec.Provider == "dsh" {
 			dshOverlayPatchPath = localworkspace.EnvLookup(byorOverrides, localworkspace.DSHOverlayPatchEnvKey)
 			dshBridgeModulePath = localworkspace.EnvLookup(byorOverrides, localworkspace.DSHBridgeModuleEnvKey)
+			if hardenErr := hardenDSHReadOnlyStageFiles(dshOverlayPatchPath, dshBridgeModulePath); hardenErr != nil {
+				_ = runtimeHome.Close()
+				if operationTemp != nil {
+					_ = operationTemp.Close()
+				}
+				return nil, hardenErr
+			}
 		}
 		environment = localworkspace.ApplyIsolatedVars(environment, byorOverrides)
 	}
@@ -1141,7 +1205,7 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 
 		case "claude":
 			var inherited []string
-			inherited, capabilityErr = localworkspace.ConfigureClaudeContextHome(runtimeHome.Path, spec.ContextWorkspaceDir(), environment, func() error {
+			inherited, capabilityErr = localworkspace.ConfigureClaudeContextHome(ctx, runtimeHome.Path, spec.ContextWorkspaceDir(), spec.PluginSkills.Root, environment, func() error {
 				return retireClaudeResident(runtimeHome.Path)
 			})
 			if capabilityErr == nil && spec.ExternalGateway != nil && strings.TrimSpace(spec.ExternalGateway.AnthropicBaseURL) != "" {
@@ -1175,12 +1239,11 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 		logger = localDiagnosticLogger(runtimeHome.Path, spec, environment)
 	}
 	logger.Info("runtime.operation.start", "operation_id", spec.TaskID, "kind", spec.OperationKind)
-	var retainProcessTemp func() (func() error, error)
 	operationTempPath := ""
 	if operationTemp != nil {
-		retainProcessTemp = operationTemp.Retain
 		operationTempPath = operationTemp.Path
 	}
+	retainProcessTemp := combineRetainProcessTemps(operationTemp, dshOverlayStage)
 	runtimeHomePathForProfile := ""
 	if runtimeHome != nil {
 		runtimeHomePathForProfile = runtimeHome.Path
@@ -1234,13 +1297,8 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 		}
 	}
 	sandboxPolicy, sandboxOpts := buildOperationSandboxPolicy(spec, readOnlySweep, hostHome, runtimeHomePathForProfile, operationTempPath, e.SandboxHelper, e.StateDirectory, e.DesktopBridgeSocket, logger)
-	if spec.Provider == "dsh" && sandboxPolicy != nil {
-		if dshOverlayPatchPath != "" {
-			sandboxPolicy.ReadOnlyPaths = appendUniqueSandboxPath(sandboxPolicy.ReadOnlyPaths, dshOverlayPatchPath)
-		}
-		if dshBridgeModulePath != "" {
-			sandboxPolicy.ReadOnlyPaths = appendUniqueSandboxPath(sandboxPolicy.ReadOnlyPaths, dshBridgeModulePath)
-		}
+	if spec.Provider == "dsh" {
+		sealDSHReadOnlyStagePaths(sandboxPolicy, dshOverlayStage, dshOverlayPatchPath, dshBridgeModulePath)
 	}
 	if spec.Provider == "pi" && sandboxPolicy != nil {
 		if piSourceAgentDir != "" {
@@ -1279,6 +1337,8 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 		dshProfileLeaseRelease = lease.Close
 	}
 	backend, err := newBackend(spec.Provider, native.Profile{
+		PluginSkillPrompt:          spec.PluginSkills.Prompt,
+		PluginSkillRoot:            spec.PluginSkills.Root,
 		AntigravityCredential:      pinned.credFingerprint,
 		AntigravityFileWrapper:     pinned.fileWrapper,
 		AntigravityUseHostKeychain: antigravityUseHostKeychain,
@@ -1310,6 +1370,10 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 		SandboxPolicy:              sandboxPolicy,
 		SandboxApplyOptions:        sandboxOpts,
 		OnSandboxCleanup:           registerSandboxCleanup,
+		PluginID:                   spec.PluginID,
+		PluginName:                 spec.PluginName,
+		PluginArgs:                 slices.Clone(spec.PluginArgs),
+		CheckPluginGrant:           spec.CheckPluginGrant,
 	})
 	if err != nil {
 		runSandboxCleanups()
@@ -1318,6 +1382,9 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 		}
 		if operationTemp != nil {
 			_ = operationTemp.Close()
+		}
+		if dshOverlayStage != nil {
+			_ = dshOverlayStage.Close()
 		}
 		return nil, fmt.Errorf("create %s provider: %w", spec.Provider, err)
 	}
@@ -1351,6 +1418,11 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 			if operationTemp != nil {
 				if err := operationTemp.Close(); err != nil {
 					logger.Warn("Operation temp cleanup failed", "path", operationTemp.Path, "error", err)
+				}
+			}
+			if dshOverlayStage != nil {
+				if err := dshOverlayStage.Close(); err != nil {
+					logger.Warn("DSH overlay stage cleanup failed", "path", dshOverlayStage.Path(), "error", err)
 				}
 			}
 			resultCh <- result
@@ -1536,7 +1608,8 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 		execution.mu.Unlock()
 		execution.markReady()
 		var executionFailure string
-		if spec.OperationKind == "run.start" && !native.Supports(spec.Provider) {
+		nativeRunStarted := spec.OperationKind == "run.start" && spec.reportsTurnStart()
+		if spec.OperationKind == "run.start" && !nativeRunStarted {
 			payload, marshalErr := json.Marshal(map[string]any{
 				"type": "run.started", "turn_id": stableEventID("turn", spec.TaskID),
 			})
@@ -1549,16 +1622,16 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 			}
 		}
 		emittedResponseText := false
-		nativeRunStarted := spec.OperationKind == "run.start" && (spec.Provider == "codex" || spec.Provider == "claude" || spec.Provider == "pi" || spec.Provider == "antigravity")
 		projection := eventProjection{
-			operationID:                     spec.TaskID,
-			canYield:                        spec.OperationKind == "run.start",
-			supportsBackgroundWait:          spec.SupportsBackgroundWait,
-			supportsPrestartRuntimeStages:   spec.SupportsPrestartRuntimeStages,
-			supportsActivityProgress:        spec.SupportsActivityProgress,
-			supportsModelResponseTelemetry:  spec.SupportsModelResponseTelemetry,
-			supportsModelResponseTruncation: spec.SupportsModelResponseTruncation,
-			requireRunStarted:               nativeRunStarted,
+			operationID:                      spec.TaskID,
+			canYield:                         spec.OperationKind == "run.start",
+			supportsBackgroundWait:           spec.SupportsBackgroundWait,
+			supportsPrestartRuntimeStages:    spec.SupportsPrestartRuntimeStages,
+			supportsActivityProgress:         spec.SupportsActivityProgress,
+			supportsModelResponseTelemetry:   spec.SupportsModelResponseTelemetry,
+			supportsModelResponseTruncation:  spec.SupportsModelResponseTruncation,
+			supportsModelResponsePromptCache: spec.SupportsModelResponsePromptCache,
+			requireRunStarted:                nativeRunStarted,
 		}
 		openActivities := make(map[string]bool)
 		emitEvent := func(emitCtx context.Context, event map[string]any) error {
@@ -1811,26 +1884,27 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 			}
 		}
 		result := Result{
-			Diagnostics:          providerResult.Diagnostics,
-			FailureCode:          providerResult.FailureCode,
-			ModelRejected:        providerResult.ModelRejected,
-			OfferedModelsCount:   providerResult.OfferedModelsCount,
-			CleanupConfirmed:     cleanupConfirmed,
-			CleanupUnconfirmed:   providerResult.ExitUnconfirmed,
-			Status:               providerResult.Status,
-			Output:               providerResult.Output,
-			Error:                providerResult.Error,
-			PublicDetail:         providerResult.PublicDetail,
-			Warnings:             mergedWarnings,
-			SessionID:            providerResult.SessionID,
-			Usage:                providerResult.Usage,
-			LastUsage:            providerResult.LastUsage,
-			NativeResume:         providerResult.NativeResume,
-			CompactionCount:      providerResult.CompactionCount,
-			CompactionPreTokens:  providerResult.CompactionPreTokens,
-			CompactionPostTokens: providerResult.CompactionPostTokens,
-			TurnID:               providerResult.TurnID,
-			PreparedParked:       spec.OperationKind == operationProviderPrepareKind && providerResult.Parked,
+			Diagnostics:             providerResult.Diagnostics,
+			FailureCode:             providerResult.FailureCode,
+			ModelRejected:           providerResult.ModelRejected,
+			OfferedModelsCount:      providerResult.OfferedModelsCount,
+			CleanupConfirmed:        cleanupConfirmed,
+			CleanupUnconfirmed:      providerResult.ExitUnconfirmed,
+			Status:                  providerResult.Status,
+			Output:                  providerResult.Output,
+			Error:                   providerResult.Error,
+			PublicDetail:            providerResult.PublicDetail,
+			Warnings:                mergedWarnings,
+			SessionID:               providerResult.SessionID,
+			Usage:                   providerResult.Usage,
+			LastUsage:               providerResult.LastUsage,
+			NativeResume:            providerResult.NativeResume,
+			CompactionCount:         providerResult.CompactionCount,
+			CompactionPreTokens:     providerResult.CompactionPreTokens,
+			CompactionPostTokens:    providerResult.CompactionPostTokens,
+			CompactionFallbackModel: providerResult.CompactionFallbackModel,
+			TurnID:                  providerResult.TurnID,
+			PreparedParked:          spec.OperationKind == operationProviderPrepareKind && providerResult.Parked,
 		}
 		if blockedByLogin != nil {
 			blockedByLogin.CleanupConfirmed, blockedByLogin.CleanupUnconfirmed = cleanupConfirmed, providerResult.ExitUnconfirmed

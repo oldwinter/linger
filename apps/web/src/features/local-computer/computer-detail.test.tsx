@@ -42,6 +42,37 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+it.each(["upgrading_v2", "constructor", { id: "ready" }])(
+  "falls back to the unknown runtime label online and offline for %j",
+  (status) => {
+    const computer: TeamHubLocalComputerPage["items"][number] = {
+      computer_id: "studio",
+      display_name: "Studio",
+      status: "offline",
+      active_operations: 0,
+      upgrade_required: false,
+      workspace_grants: [],
+      runtimes: [{ type: "codex", status: status as "unknown", models: [] }],
+    };
+    const props = { agents: [], tenantId: "tenant-1", onRemove: vi.fn() };
+    const { rerender } = render(
+      <ComputerDetail {...props} computer={computer} />,
+    );
+    expect(screen.getByText("Not checked yet")).toBeVisible();
+    rerender(
+      <ComputerDetail
+        {...props}
+        computer={{
+          ...computer,
+          computer_id: "online-studio",
+          status: "online",
+        }}
+      />,
+    );
+    expect(screen.getByText("Couldn't check")).toBeVisible();
+  },
+);
+
 it("uses the target Computer platform for the required update", async () => {
   vi.spyOn(navigator, "platform", "get").mockReturnValue("MacIntel");
   const computer: TeamHubLocalComputerPage["items"][number] = {
@@ -883,4 +914,43 @@ it("renders runtime health probes and offers a manual re-check", () => {
     screen.getByRole("button", { name: "Re-check Codex health" }),
   );
   expect(onRefreshStatus).toHaveBeenCalledOnce();
+});
+
+it("shows locked credentials before prompting for setup", () => {
+  render(
+    <ComputerDetail
+      agents={[]}
+      onRemove={vi.fn()}
+      tenantId="tenant-1"
+      computer={{
+        computer_id: "desktop",
+        display_name: "Desktop",
+        status: "online",
+        upgrade_required: false,
+        active_operations: 0,
+        workspace_grants: [],
+        runtimes: [],
+        local_plugins: [
+          {
+            id: "sample",
+            name: "Sample",
+            capabilities: ["runtime"],
+            enabled: false,
+            installed: true,
+            status: "error",
+            source: "local",
+            error_code: "PLUGIN_CREDENTIALS_LOCKED",
+            allowed_env: [
+              { key: "TOKEN", label: "Token", secret: true, required: true },
+            ],
+            configured_env_keys: [],
+            models: [],
+          },
+        ],
+      }}
+    />,
+  );
+  expect(screen.getByTitle("Sample")).toHaveTextContent(
+    "Credentials unavailable",
+  );
 });

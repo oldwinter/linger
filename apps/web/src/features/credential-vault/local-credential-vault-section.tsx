@@ -12,16 +12,18 @@ import {
   ViewIcon,
   ViewOffIcon,
 } from "@hugeicons/core-free-icons";
-import { errorMessage } from "@linger/service-kit";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
+import { navigationScrollBehavior } from "@/app/scroll-behavior";
 import { Button } from "@/components/ui/button";
 import { FormFeedback } from "@/components/ui/form-feedback";
 import { Icon } from "@/components/ui/icon";
 import { StatusPill } from "@/components/ui/status-pill";
+import type { Message } from "@/i18n/messages";
 import { useT } from "@/i18n/use-translation";
 import { uxA11yW1Messages as a11y } from "@/i18n/ux-a11y-w1.messages";
 import { uxA11yW2Messages as uxa } from "@/i18n/ux-a11y-w2.messages";
+import { uxResilienceSecurityMessages as uxr } from "@/i18n/ux-resilience-security.messages";
 import { compactAriaTarget } from "@/lib/aria-target";
 import { cn } from "@/lib/cn";
 
@@ -29,7 +31,6 @@ import { CredentialVaultEntryDialog } from "./credential-vault-entry-dialog";
 import { credentialVaultMessages as m } from "./credential-vault.messages";
 import {
   desktopCredentialVault,
-  type CredentialVaultBackend,
   type CredentialVaultEntrySummary,
   type CredentialVaultKind,
   type CredentialVaultRevealedSecret,
@@ -37,6 +38,26 @@ import {
   type CredentialVaultStatus,
   type DesktopCredentialVaultBridge,
 } from "./desktop-bridge";
+import { vaultErrorMessage } from "./vault-error";
+import {
+  bridgeInstanceKey,
+  canonicalVaultRef,
+  createRevealEpochTracker,
+  filterVaultEntries,
+  isBridgeActionRefused,
+  isValidSavedVaultEntry,
+  isValidVaultSaveInput,
+  liveTotpRemainingSeconds,
+  normalizeRevealedSecret,
+  normalizeVaultEntries,
+  normalizeVaultStatus,
+  omitRevealedRef,
+  rawEntryAvailableFields,
+  type RevealEpochTracker,
+  vaultBackendLabelMessage,
+  vaultContactFieldLabel,
+  vaultKindMessage,
+} from "./vault-normalize";
 
 const AUTO_HIDE_REVEALED_MS = 30_000;
 
@@ -44,19 +65,6 @@ export interface LocalCredentialVaultSectionProps {
   /** Optional injected bridge for unit tests. */
   readonly bridgeOverride?: DesktopCredentialVaultBridge | null;
   readonly highlight?: boolean;
-}
-
-function backendLabelMessage(backend: CredentialVaultBackend) {
-  switch (backend) {
-    case "safe_storage":
-      return m.backendSafeStorage;
-    case "keychain":
-      return m.backendKeychain;
-    case "privatefs":
-      return m.backendPrivateFS;
-    default:
-      return m.backendUnavailable;
-  }
 }
 
 function kindIcon(kind: string) {
@@ -72,70 +80,29 @@ function kindIcon(kind: string) {
   }
 }
 
-function kindMessage(kind: string) {
-  switch (kind) {
-    case "login":
-      return m.kindLogin;
-    case "totp":
-      return m.kindTotp;
-    case "contact":
-      return m.kindContact;
-    default:
-      return m.kindUnknown;
-  }
-}
-
-const CONTACT_FIELD_LABEL_MAP = {
-  full_name: m.contactFullName,
-  email: m.contactEmail,
-  phone: m.contactPhone,
-  address: m.contactAddress,
-  company: m.contactCompany,
-  postal_code: m.contactPostalCode,
-  city: m.contactCity,
-  country: m.contactCountry,
-} as const;
-
-function contactFieldLabel(key: string, t: ReturnType<typeof useT>): string {
-  if (Object.prototype.hasOwnProperty.call(CONTACT_FIELD_LABEL_MAP, key)) {
-    return t(
-      CONTACT_FIELD_LABEL_MAP[key as keyof typeof CONTACT_FIELD_LABEL_MAP],
-    );
-  }
-  return key;
-}
-
-function normalizeVaultEntries(
-  raw: unknown,
-): readonly CredentialVaultEntrySummary[] {
-  if (!Array.isArray(raw)) return [];
-  return raw
-    .filter(
-      (entry): entry is CredentialVaultEntrySummary =>
-        Boolean(entry) &&
-        typeof entry === "object" &&
-        typeof (entry as Partial<CredentialVaultEntrySummary>).vault_ref ===
-          "string",
-    )
-    .map((entry) => ({
-      ...entry,
-      title: typeof entry.title === "string" ? entry.title : "",
-      domains: Array.isArray(entry.domains)
-        ? entry.domains.filter((d): d is string => typeof d === "string")
-        : [],
-      tags: Array.isArray(entry.tags)
-        ? entry.tags.filter((tag): tag is string => typeof tag === "string")
-        : undefined,
-    }));
-}
-
 export function LocalCredentialVaultSection({
   bridgeOverride,
   highlight = false,
 }: LocalCredentialVaultSectionProps = {}) {
-  const t = useT();
   const bridge =
     bridgeOverride !== undefined ? bridgeOverride : desktopCredentialVault();
+  return (
+    <LocalCredentialVaultSectionBody
+      bridge={bridge}
+      highlight={highlight}
+      key={bridgeInstanceKey(bridge)}
+    />
+  );
+}
+
+function LocalCredentialVaultSectionBody({
+  bridge,
+  highlight,
+}: {
+  readonly bridge: DesktopCredentialVaultBridge | null | undefined;
+  readonly highlight: boolean;
+}) {
+  const t = useT();
   const sectionRef = useRef<HTMLElement>(null);
 
   const [status, setStatus] = useState<CredentialVaultStatus | null>(null);
@@ -143,7 +110,7 @@ export function LocalCredentialVaultSection({
     readonly CredentialVaultEntrySummary[]
   >([]);
   const [loading, setLoading] = useState(Boolean(bridge));
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<Message<string> | null>(null);
 
   const [searchQuery, setSearchQuery] = useState("");
   const [kindFilter, setKindFilter] = useState<CredentialVaultKind | "all">(
@@ -164,6 +131,7 @@ export function LocalCredentialVaultSection({
   const [revealingRef, setRevealingRef] = useState<string | null>(null);
 
   const [dialogOpen, setDialogOpen] = useState(false);
+  const [dialogSessionId, setDialogSessionId] = useState(0);
   const [editingEntry, setEditingEntry] =
     useState<CredentialVaultEntrySummary | null>(null);
   const [editingSecret, setEditingSecret] =
@@ -172,35 +140,69 @@ export function LocalCredentialVaultSection({
   const [confirmDeleteRef, setConfirmDeleteRef] = useState<string | null>(null);
   const [confirmClearAll, setConfirmClearAll] = useState(false);
   const [mutating, setMutating] = useState(false);
+  const mountedRef = useRef(true);
+  const loadingRef = useRef(false);
+  const loadSeqRef = useRef(0);
+  const dialogSessionRef = useRef(0);
+  const editIntentRef = useRef(0);
+  const revealEpochsRef = useRef<RevealEpochTracker | null>(null);
   const revealingIdsRef = useRef<Set<string>>(new Set());
-  const openingEditRef = useRef(false);
+  const openingEditRef = useRef<number | null>(null);
   const mutatingRef = useRef(false);
 
-  const loadVault = useCallback(async () => {
-    if (!bridge) {
-      setLoading(false);
-      return;
-    }
-    setLoading(true);
-    setError(null);
-    try {
-      const [st, list] = await Promise.all([bridge.status(), bridge.list()]);
-      setStatus(st ?? null);
-      setEntries(normalizeVaultEntries(list));
-    } catch (cause) {
-      setError(errorMessage(cause) || t(m.loadError));
-    } finally {
-      setLoading(false);
-    }
-  }, [bridge, t]);
+  function revealEpochs(): RevealEpochTracker {
+    revealEpochsRef.current ??= createRevealEpochTracker();
+    return revealEpochsRef.current;
+  }
+
+  const loadVault = useCallback(
+    async (options?: { readonly force?: boolean }) => {
+      if (!bridge || !mountedRef.current) {
+        loadSeqRef.current += 1;
+        loadingRef.current = false;
+        setLoading(false);
+        return;
+      }
+      if (loadingRef.current && !options?.force) return;
+      loadingRef.current = true;
+      const seq = loadSeqRef.current + 1;
+      loadSeqRef.current = seq;
+      setLoading(true);
+      setError(null);
+      try {
+        const [st, list] = await Promise.all([bridge.status(), bridge.list()]);
+        if (!mountedRef.current || loadSeqRef.current !== seq) return;
+        setStatus(normalizeVaultStatus(st));
+        setEntries(normalizeVaultEntries(list));
+      } catch (cause) {
+        if (!mountedRef.current || loadSeqRef.current !== seq) return;
+        setError(vaultErrorMessage(cause, m.loadError));
+      } finally {
+        if (loadSeqRef.current === seq) {
+          loadingRef.current = false;
+        }
+        setLoading(loadingRef.current);
+      }
+    },
+    [bridge],
+  );
 
   useEffect(() => {
-    void loadVault();
+    mountedRef.current = true;
+    void loadVault({ force: true });
+    return () => {
+      mountedRef.current = false;
+      loadSeqRef.current += 1;
+      loadingRef.current = false;
+    };
   }, [loadVault]);
 
   useEffect(() => {
     if (highlight && sectionRef.current?.scrollIntoView) {
-      sectionRef.current.scrollIntoView({ behavior: "smooth", block: "start" });
+      sectionRef.current.scrollIntoView({
+        behavior: navigationScrollBehavior(),
+        block: "start",
+      });
     }
   }, [highlight]);
 
@@ -238,117 +240,211 @@ export function LocalCredentialVaultSection({
     };
   }, []);
 
-  const filteredEntries = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
-    return entries.filter((entry) => {
-      if (kindFilter !== "all" && entry.kind !== kindFilter) return false;
-      if (!q) return true;
-      return (
-        entry.title.toLowerCase().includes(q) ||
-        entry.vault_ref.toLowerCase().includes(q) ||
-        entry.domains.some((d) => d.toLowerCase().includes(q)) ||
-        (entry.tags?.some((tag) => tag.toLowerCase().includes(q)) ?? false)
-      );
-    });
-  }, [entries, kindFilter, searchQuery]);
+  const filteredEntries = useMemo(
+    () => filterVaultEntries(entries, kindFilter, searchQuery),
+    [entries, kindFilter, searchQuery],
+  );
 
-  async function handleToggleReveal(vaultRef: string) {
+  async function handleToggleReveal(entry: CredentialVaultEntrySummary) {
+    const vaultRef = canonicalVaultRef(entry.vault_ref);
     if (!bridge || revealingIdsRef.current.has(vaultRef)) return;
     if (revealed[vaultRef]) {
-      setRevealed((prev) => {
-        const next = { ...prev };
-        delete next[vaultRef];
-        return next;
-      });
+      setRevealed((prev) => omitRevealedRef(prev, vaultRef));
       return;
     }
     revealingIdsRef.current.add(vaultRef);
+    const revealEpoch = revealEpochs().snapshot(vaultRef);
     setRevealingRef(vaultRef);
     setError(null);
     try {
-      const secret = await bridge.reveal(vaultRef);
-      if (secret && typeof secret === "object") {
+      const rawSecret: unknown = await bridge.reveal(vaultRef);
+      if (
+        !mountedRef.current ||
+        !revealEpochs().isCurrent(vaultRef, revealEpoch)
+      ) {
+        return;
+      }
+      const secret = normalizeRevealedSecret(rawSecret, {
+        vaultRef,
+        kind: entry.kind,
+        availableFields: rawEntryAvailableFields(entry),
+      });
+      if (secret) {
         const revealedAt = Date.now();
         setTotpNowMs(revealedAt);
         setRevealed((prev) => ({
           ...prev,
           [vaultRef]: { secret, revealedAt },
         }));
+      } else {
+        setError(vaultErrorMessage(rawSecret, m.actionError));
       }
     } catch (cause) {
-      setError(errorMessage(cause));
+      if (
+        mountedRef.current &&
+        revealEpochs().isCurrent(vaultRef, revealEpoch)
+      ) {
+        setError(vaultErrorMessage(cause));
+      }
     } finally {
       revealingIdsRef.current.delete(vaultRef);
-      setRevealingRef((current) => (current === vaultRef ? null : current));
+      if (mountedRef.current) {
+        setRevealingRef((current) => (current === vaultRef ? null : current));
+      }
     }
   }
 
   async function handleOpenEdit(entry: CredentialVaultEntrySummary) {
-    if (!bridge || openingEditRef.current) return;
-    openingEditRef.current = true;
+    if (!bridge || openingEditRef.current !== null || mutatingRef.current) {
+      return;
+    }
+    const intent = editIntentRef.current + 1;
+    editIntentRef.current = intent;
+    openingEditRef.current = intent;
     setError(null);
     try {
-      const secret = await bridge.reveal(entry.vault_ref);
-      setEditingSecret(secret ?? null);
+      const rawSecret: unknown = await bridge.reveal(entry.vault_ref);
+      if (
+        !mountedRef.current ||
+        editIntentRef.current !== intent ||
+        mutatingRef.current
+      ) {
+        return;
+      }
+      const secret = normalizeRevealedSecret(rawSecret, {
+        vaultRef: entry.vault_ref,
+        kind: entry.kind,
+        availableFields: rawEntryAvailableFields(entry),
+        requireDeclaredFields: true,
+      });
+      if (!secret) {
+        setError(vaultErrorMessage(rawSecret, m.actionError));
+        return;
+      }
+      setEditingSecret(secret);
       setEditingEntry(entry);
+      dialogSessionRef.current += 1;
+      setDialogSessionId(dialogSessionRef.current);
       setDialogOpen(true);
     } catch (cause) {
-      setError(errorMessage(cause));
+      if (mountedRef.current && editIntentRef.current === intent) {
+        setError(vaultErrorMessage(cause));
+      }
     } finally {
-      openingEditRef.current = false;
+      if (openingEditRef.current === intent) {
+        openingEditRef.current = null;
+      }
     }
   }
 
   async function handleSaveEntry(input: CredentialVaultSaveInput) {
-    if (!bridge) throw new Error("Local Secure Vault bridge unavailable");
-    const saved = await bridge.save(input);
-    setRevealed((prev) => {
-      if (!prev[saved.vault_ref]) return prev;
-      const next = { ...prev };
-      delete next[saved.vault_ref];
-      return next;
-    });
-    await loadVault();
+    if (!bridge) throw new Error(t(m.serviceUnavailable));
+    if (!isValidVaultSaveInput(input)) {
+      throw new Error(t(uxr.vaultSaveFailedFallback));
+    }
+    const inputRef =
+      typeof input.vault_ref === "string"
+        ? canonicalVaultRef(input.vault_ref)
+        : "";
+    if (inputRef.length > 0) {
+      revealEpochs().invalidate(inputRef);
+    }
+    let saved: CredentialVaultEntrySummary;
+    try {
+      const candidate: unknown = await bridge.save(input);
+      if (!isValidSavedVaultEntry(candidate)) {
+        throw new Error(
+          t(vaultErrorMessage(candidate, uxr.vaultSaveFailedFallback)),
+        );
+      }
+      saved = candidate;
+    } catch (cause) {
+      throw new Error(
+        t(vaultErrorMessage(cause, uxr.vaultSaveFailedFallback)),
+        { cause },
+      );
+    }
+    if (!mountedRef.current) return saved;
+    const savedRef = canonicalVaultRef(saved.vault_ref);
+    revealEpochs().invalidate(savedRef);
+    setRevealed((prev) => omitRevealedRef(prev, savedRef));
+    await loadVault({ force: true });
     return saved;
+  }
+
+  function invalidatePendingEdits(targetVaultRef?: string) {
+    editIntentRef.current += 1;
+    openingEditRef.current = null;
+    revealEpochs().invalidate(targetVaultRef);
+    const shouldClose =
+      dialogOpen &&
+      editingEntry !== null &&
+      (targetVaultRef === undefined ||
+        canonicalVaultRef(editingEntry.vault_ref) ===
+          canonicalVaultRef(targetVaultRef));
+    if (shouldClose) {
+      dialogSessionRef.current += 1;
+      setDialogOpen(false);
+      setEditingEntry(null);
+      setEditingSecret(null);
+    }
   }
 
   async function handleDelete(vaultRef: string) {
     if (!bridge || mutatingRef.current || mutating) return;
     mutatingRef.current = true;
+    invalidatePendingEdits(vaultRef);
     setMutating(true);
     setError(null);
     try {
-      await bridge.delete(vaultRef);
+      const result: unknown = await bridge.delete(vaultRef);
+      if (!mountedRef.current) return;
+      if (isBridgeActionRefused(result)) {
+        setError(vaultErrorMessage(result, m.actionError));
+        return;
+      }
+      invalidatePendingEdits(vaultRef);
       setConfirmDeleteRef(null);
-      setRevealed((prev) => {
-        const next = { ...prev };
-        delete next[vaultRef];
-        return next;
-      });
-      await loadVault();
+      setRevealed((prev) => omitRevealedRef(prev, vaultRef));
+      await loadVault({ force: true });
     } catch (cause) {
-      setError(errorMessage(cause));
+      if (mountedRef.current) {
+        setError(vaultErrorMessage(cause));
+      }
     } finally {
       mutatingRef.current = false;
-      setMutating(false);
+      if (mountedRef.current) {
+        setMutating(false);
+      }
     }
   }
 
   async function handleClearAll() {
     if (!bridge || mutatingRef.current || mutating) return;
     mutatingRef.current = true;
+    invalidatePendingEdits();
     setMutating(true);
     setError(null);
     try {
-      await bridge.clearAll();
+      const result: unknown = await bridge.clearAll();
+      if (!mountedRef.current) return;
+      if (isBridgeActionRefused(result)) {
+        setError(vaultErrorMessage(result, m.actionError));
+        return;
+      }
+      invalidatePendingEdits();
       setConfirmClearAll(false);
       setRevealed({});
-      await loadVault();
+      await loadVault({ force: true });
     } catch (cause) {
-      setError(errorMessage(cause));
+      if (mountedRef.current) {
+        setError(vaultErrorMessage(cause));
+      }
     } finally {
       mutatingRef.current = false;
-      setMutating(false);
+      if (mountedRef.current) {
+        setMutating(false);
+      }
     }
   }
 
@@ -393,8 +489,12 @@ export function LocalCredentialVaultSection({
             <Button
               data-voice-risk="never"
               onClick={() => {
+                editIntentRef.current += 1;
+                openingEditRef.current = null;
                 setEditingEntry(null);
                 setEditingSecret(null);
+                dialogSessionRef.current += 1;
+                setDialogSessionId(dialogSessionRef.current);
                 setDialogOpen(true);
               }}
               size="compact"
@@ -443,14 +543,16 @@ export function LocalCredentialVaultSection({
                   status.storageBackend === "unavailable" ? "danger" : "neutral"
                 }
               >
-                <span>{t(backendLabelMessage(status.storageBackend))}</span>
+                <span>
+                  {t(vaultBackendLabelMessage(status.storageBackend))}
+                </span>
               </StatusPill>
               <span className="tabular-nums">
                 {t(m.entryCount, { count: entries.length })}
               </span>
               {status.degradedReason ? (
                 <span className="text-destructive">
-                  {status.degradedReason}
+                  {t(vaultErrorMessage(status.degradedReason, m.degraded))}
                 </span>
               ) : null}
             </div>
@@ -458,8 +560,9 @@ export function LocalCredentialVaultSection({
 
           {error ? (
             <div className="flex items-center justify-between gap-2">
-              <FormFeedback tone="danger">{error}</FormFeedback>
+              <FormFeedback tone="danger">{t(error)}</FormFeedback>
               <Button
+                disabled={loading}
                 onClick={() => void loadVault()}
                 size="compact"
                 tone="secondary"
@@ -586,19 +689,11 @@ export function LocalCredentialVaultSection({
                 const isRevealed = Boolean(secret);
                 const isConfirmingDelete = confirmDeleteRef === entry.vault_ref;
                 const entryTitle = compactAriaTarget(entry.title);
-                const liveTotpRemaining =
-                  secret?.kind === "totp" &&
-                  typeof secret.totp_remaining_seconds === "number" &&
-                  revealedRecord
-                    ? Math.max(
-                        0,
-                        Math.ceil(
-                          secret.totp_remaining_seconds -
-                            Math.max(0, totpNowMs - revealedRecord.revealedAt) /
-                              1000,
-                        ),
-                      )
-                    : null;
+                const liveTotpRemaining = liveTotpRemainingSeconds(
+                  secret,
+                  revealedRecord?.revealedAt,
+                  totpNowMs,
+                );
 
                 return (
                   <li
@@ -626,7 +721,7 @@ export function LocalCredentialVaultSection({
                             {entry.vault_ref}
                           </code>
                           <StatusPill tone="neutral">
-                            <span>{t(kindMessage(entry.kind))}</span>
+                            <span>{t(vaultKindMessage(entry.kind))}</span>
                           </StatusPill>
                           {entry.kind === "contact" ? (
                             <StatusPill
@@ -687,9 +782,7 @@ export function LocalCredentialVaultSection({
                           aria-pressed={isRevealed}
                           data-voice-risk="never"
                           loading={revealingRef === entry.vault_ref}
-                          onClick={() =>
-                            void handleToggleReveal(entry.vault_ref)
-                          }
+                          onClick={() => void handleToggleReveal(entry)}
                           size="compact"
                           tone="secondary"
                           type="button"
@@ -850,7 +943,7 @@ export function LocalCredentialVaultSection({
                               ([k, v]) => (
                                 <div className="contents" key={k}>
                                   <dt className="text-muted-foreground">
-                                    {contactFieldLabel(k, t)}
+                                    {vaultContactFieldLabel(k, t)}
                                   </dt>
                                   <dd className="min-w-0 text-foreground select-all [overflow-wrap:anywhere]">
                                     {v}
@@ -881,7 +974,12 @@ export function LocalCredentialVaultSection({
           initialContactFields={editingSecret?.contact_fields}
           initialNotes={editingSecret?.notes}
           initialUsername={editingSecret?.username}
+          key={dialogSessionId}
           onClose={() => {
+            if (dialogSessionRef.current !== dialogSessionId) return;
+            dialogSessionRef.current += 1;
+            editIntentRef.current += 1;
+            openingEditRef.current = null;
             setDialogOpen(false);
             setEditingEntry(null);
             setEditingSecret(null);

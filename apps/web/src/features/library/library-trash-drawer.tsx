@@ -4,7 +4,7 @@ import {
   useQuery,
   useQueryClient,
 } from "@tanstack/react-query";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
@@ -25,6 +25,7 @@ import { useTranslation } from "@/i18n/use-translation";
 import { uxA11yW1Messages as a11y } from "@/i18n/ux-a11y-w1.messages";
 import { formatDateTime, formatUpdatedAt } from "@/lib/date-format";
 import { formatBytes } from "@/lib/format-bytes";
+import { formatSafeUiError } from "@/lib/safe-error-detail";
 
 import {
   libraryDocumentsTenantQueryKey,
@@ -61,6 +62,28 @@ function isTrashSnapshotConflict(cause: unknown): boolean {
   if (!cause || typeof cause !== "object") return false;
   const record = cause as { status?: unknown; code?: unknown };
   return record.status === 409 || record.code === "LIBRARY_TRASH_CHANGED";
+}
+
+function purgeCounts(result: unknown): {
+  freed: number;
+  purged: number;
+  skipped: number;
+} | null {
+  if (!result || typeof result !== "object") return null;
+  const record = result as {
+    freed_bytes?: unknown;
+    purged_documents?: unknown;
+    skipped_documents?: unknown;
+  };
+  if (typeof record.purged_documents !== "number") return null;
+  return {
+    freed: typeof record.freed_bytes === "number" ? record.freed_bytes : 0,
+    purged: record.purged_documents,
+    skipped:
+      typeof record.skipped_documents === "number"
+        ? record.skipped_documents
+        : 0,
+  };
 }
 
 function trashItemVersionKey(item: TeamHubLibraryTrashDocument): string {
@@ -180,6 +203,14 @@ export function LibraryTrashDrawer({
   const [selectionNotice, setSelectionNotice] = useState<string | null>(null);
   const [restoringId, setRestoringId] = useState<string | null>(null);
   const [bulkBusy, setBulkBusy] = useState(false);
+  const mutationInFlightRef = useRef(false);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
   const [confirmState, setConfirmState] = useState<PurgeConfirmState>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -248,7 +279,8 @@ export function LibraryTrashDrawer({
   }
 
   async function restoreSingle(item: TeamHubLibraryTrashDocument) {
-    if (restoringId || bulkBusy) return;
+    if (mutationInFlightRef.current || restoringId || bulkBusy) return;
+    mutationInFlightRef.current = true;
     setRestoringId(item.id);
     setError(null);
     setSelectionNotice(null);
@@ -258,6 +290,7 @@ export function LibraryTrashDrawer({
           params: { path: { documentId: item.id } },
         }),
       );
+      if (!mountedRef.current) return;
       setSelectedById((prev) => {
         if (!prev.has(item.id)) return prev;
         const next = new Map(prev);
@@ -265,23 +298,27 @@ export function LibraryTrashDrawer({
         return next;
       });
       await invalidateAll();
+      if (!mountedRef.current) return;
       showToast({
         message: t(m.restoredToast, { title: item.title }),
         tone: "success",
       });
     } catch (cause) {
+      if (!mountedRef.current) return;
       setError(
-        cause instanceof Error
-          ? cause.message
-          : t(m.restoreFailed, { title: item.title }),
+        formatSafeUiError(cause, t(m.restoreFailed, { title: item.title })),
       );
     } finally {
-      setRestoringId(null);
+      mutationInFlightRef.current = false;
+      if (mountedRef.current) setRestoringId(null);
     }
   }
 
   async function restoreSelected() {
-    if (selectedItems.length === 0 || bulkBusy) return;
+    if (selectedItems.length === 0 || mutationInFlightRef.current || bulkBusy) {
+      return;
+    }
+    mutationInFlightRef.current = true;
     setBulkBusy(true);
     setError(null);
     setSelectionNotice(null);
@@ -309,6 +346,7 @@ export function LibraryTrashDrawer({
           if (results[index]?.status === "fulfilled") restored.push(item);
         });
       }
+      if (!mountedRef.current) return;
       setSelectedById((prev) => {
         const next = new Map(prev);
         for (const item of restored) next.delete(item.id);
@@ -324,7 +362,7 @@ export function LibraryTrashDrawer({
           tone: "success",
         });
       }
-      if (restored.length < selectedItems.length) {
+      if (restored.length < selectedItems.length && mountedRef.current) {
         setError(
           t(m.restoreManyFailed, {
             failed: selectedItems.length - restored.length,
@@ -334,12 +372,14 @@ export function LibraryTrashDrawer({
         );
       }
     } finally {
-      setBulkBusy(false);
+      mutationInFlightRef.current = false;
+      if (mountedRef.current) setBulkBusy(false);
     }
   }
 
   async function executePurge(state: Exclude<PurgeConfirmState, null>) {
-    if (bulkBusy) return;
+    if (mutationInFlightRef.current || bulkBusy) return;
+    mutationInFlightRef.current = true;
     setBulkBusy(true);
     setError(null);
     setSelectionNotice(null);
@@ -360,9 +400,13 @@ export function LibraryTrashDrawer({
             },
           }),
         );
-        purgedTotal = result.purged_documents;
-        freedTotal = result.freed_bytes;
-        skippedTotal = result.skipped_documents;
+        const counts = purgeCounts(result);
+        if (!counts) {
+          throw new Error(t(m.trashPurgeFailed));
+        }
+        purgedTotal = counts.purged;
+        freedTotal = counts.freed;
+        skippedTotal = counts.skipped;
       } else {
         for (
           let offset = 0;
@@ -384,9 +428,13 @@ export function LibraryTrashDrawer({
               },
             }),
           );
-          purgedTotal += result.purged_documents;
-          freedTotal += result.freed_bytes;
-          skippedTotal += result.skipped_documents;
+          const counts = purgeCounts(result);
+          if (!counts) {
+            throw new Error(t(m.trashPurgeFailed));
+          }
+          purgedTotal += counts.purged;
+          freedTotal += counts.freed;
+          skippedTotal += counts.skipped;
           for (const item of chunk) processedIds.add(item.documentId);
           setSelectedById((prev) => {
             const next = new Map(prev);
@@ -398,8 +446,10 @@ export function LibraryTrashDrawer({
     } catch (cause) {
       failureCause = cause;
     } finally {
-      setConfirmState(null);
-      setSelectedById(new Map());
+      if (mountedRef.current) {
+        setConfirmState(null);
+        setSelectedById(new Map());
+      }
       try {
         await invalidateAll();
         const refetchResult = await trash.refetch();
@@ -409,8 +459,11 @@ export function LibraryTrashDrawer({
       } catch {
         refreshFailed = true;
       }
-      setBulkBusy(false);
+      mutationInFlightRef.current = false;
+      if (mountedRef.current) setBulkBusy(false);
     }
+
+    if (!mountedRef.current) return;
 
     if (failureCause !== null) {
       if (isTrashSnapshotConflict(failureCause)) {
@@ -430,10 +483,7 @@ export function LibraryTrashDrawer({
               : t(m.trashSnapshotChanged),
         );
       } else {
-        const reason =
-          failureCause instanceof Error
-            ? failureCause.message
-            : t(m.trashPurgeFailed);
+        const reason = formatSafeUiError(failureCause, t(m.trashPurgeFailed));
         setError(
           purgedTotal > 0 || processedIds.size > 0
             ? t(
@@ -499,7 +549,8 @@ export function LibraryTrashDrawer({
   return (
     <>
       <ModalDialog
-        closeOnBackdrop={!busy}
+        closeDisabled={busy}
+        closeOnBackdrop
         description={summaryDescription}
         footer={
           <div className="flex w-full flex-wrap items-center justify-between gap-2">
@@ -518,7 +569,8 @@ export function LibraryTrashDrawer({
                   <Button
                     data-voice-risk="never"
                     disabled={busy}
-                    onClick={() =>
+                    onClick={() => {
+                      if (mutationInFlightRef.current || busy) return;
                       setConfirmState({
                         kind: "selected",
                         targets: selectedItems.map((item) => ({
@@ -526,8 +578,8 @@ export function LibraryTrashDrawer({
                           trashedAt:
                             selectedById.get(item.id) ?? item.trashed_at,
                         })),
-                      })
-                    }
+                      });
+                    }}
                     size="compact"
                     tone="danger"
                   >
@@ -542,14 +594,15 @@ export function LibraryTrashDrawer({
                 <Button
                   data-voice-risk="never"
                   disabled={busy || !snapshotToken || trash.isFetching}
-                  onClick={() =>
+                  onClick={() => {
+                    if (mutationInFlightRef.current || busy) return;
                     setConfirmState({
                       kind: "all",
                       snapshotToken,
                       totalCount,
                       totalSizeBytes,
-                    })
-                  }
+                    });
+                  }}
                   tone="danger"
                 >
                   <Icon icon={Delete02Icon} size={14} />
@@ -569,9 +622,7 @@ export function LibraryTrashDrawer({
             </div>
           </div>
         }
-        onClose={() => {
-          if (!busy) onClose();
-        }}
+        onClose={onClose}
         size="lg"
         title={t(m.trashTitle)}
       >
@@ -605,7 +656,7 @@ export function LibraryTrashDrawer({
               className="py-10 text-center text-sm text-app-danger"
               role="alert"
             >
-              {trash.error.message || t(m.trashUnavailable)}
+              {formatSafeUiError(trash.error, t(m.trashUnavailable))}
             </p>
           ) : items.length === 0 ? (
             <div className="flex flex-col items-center justify-center gap-2 py-12 text-center">
@@ -787,7 +838,8 @@ export function LibraryTrashDrawer({
       </ModalDialog>
       {confirmState ? (
         <ModalDialog
-          closeOnBackdrop={!bulkBusy}
+          closeDisabled={bulkBusy}
+          closeOnBackdrop
           description={
             confirmState.kind === "all"
               ? t(m.trashEmptyConfirmBody, {
@@ -817,9 +869,7 @@ export function LibraryTrashDrawer({
               </Button>
             </>
           }
-          onClose={() => {
-            if (!bulkBusy) setConfirmState(null);
-          }}
+          onClose={() => setConfirmState(null)}
           size="sm"
           title={
             confirmState.kind === "all"

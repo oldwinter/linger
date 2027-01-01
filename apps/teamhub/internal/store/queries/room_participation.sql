@@ -37,3 +37,123 @@ WHERE child.side_chat_of_room_id=sqlc.arg(room_id)::text
   AND child.side_chat_kind='standard'
   AND child.deleted_at IS NULL
 ON CONFLICT (room_id,actor_id) DO UPDATE SET left_room_seq=excluded.left_room_seq,left_at=excluded.left_at,participation_epoch_id=excluded.participation_epoch_id,read_through_room_seq=greatest(room_member_states.read_through_room_seq,excluded.read_through_room_seq);
+
+-- name: SetBtwSideChatParticipationReadStates :exec
+INSERT INTO public.room_member_states(room_id,actor_id,read_through_room_seq,left_at,left_room_seq,participation_epoch_id)
+SELECT child.id,sqlc.arg(actor_id),child.next_room_seq,CASE WHEN sqlc.arg(has_left)::boolean THEN clock_timestamp() ELSE NULL END,child.next_room_seq,membership.membership_epoch_id
+FROM public.rooms child
+JOIN public.room_members membership ON membership.room_id=child.id AND membership.actor_id=sqlc.arg(actor_id)
+WHERE child.side_chat_of_room_id=sqlc.arg(room_id)::text
+  AND child.side_chat_kind='btw'
+  AND child.owner_human_actor_id=sqlc.arg(human_actor_id)::text
+  AND child.deleted_at IS NULL
+  AND child.deletion_started_at IS NULL
+ON CONFLICT (room_id,actor_id) DO UPDATE SET left_room_seq=excluded.left_room_seq,left_at=excluded.left_at,participation_epoch_id=excluded.participation_epoch_id,read_through_room_seq=greatest(room_member_states.read_through_room_seq,excluded.read_through_room_seq);
+
+-- name: ListActiveSideChatIDsForParticipation :many
+SELECT id
+FROM public.rooms
+WHERE side_chat_of_room_id = sqlc.arg(parent_room_id)::text
+  AND deleted_at IS NULL
+  AND deletion_started_at IS NULL
+  AND (
+    side_chat_kind = 'standard'
+    OR (side_chat_kind = 'btw' AND owner_human_actor_id = sqlc.arg(human_actor_id)::text)
+  )
+ORDER BY id ASC;
+
+-- name: ListHumanAnotherMeActorIDs :many
+SELECT reg.actor_id
+FROM public.agent_registrations reg
+WHERE reg.tenant_id = sqlc.arg(tenant_id)::text
+  AND reg.agent_type = 'anotherme'
+  AND reg.represented_human_actor_id = sqlc.arg(human_actor_id)::text
+  AND (
+    reg.status = 'active'
+    OR EXISTS (
+      SELECT 1 FROM public.room_members m
+      WHERE m.tenant_id = reg.tenant_id AND m.actor_id = reg.actor_id
+    )
+  )
+ORDER BY reg.actor_id ASC;
+
+-- name: RefreshRoomMemberJoinedAtForParticipation :exec
+UPDATE public.room_members
+SET joined_at = GREATEST(joined_at, clock_timestamp()),
+    updated_at = GREATEST(updated_at, clock_timestamp())
+WHERE actor_id = sqlc.arg(actor_id)::text
+  AND (
+    room_id = sqlc.arg(room_id)::text
+    OR room_id IN (
+      SELECT sc.id
+      FROM public.rooms sc
+      WHERE sc.side_chat_of_room_id = sqlc.arg(room_id)::text
+        AND sc.deleted_at IS NULL
+        AND sc.deletion_started_at IS NULL
+        AND (
+          sc.side_chat_kind = 'standard'
+          OR (sc.side_chat_kind = 'btw' AND sc.owner_human_actor_id = sqlc.arg(human_actor_id)::text)
+        )
+    )
+  );
+
+-- name: AdvanceRoomParticipationEventFloors :exec
+INSERT INTO public.room_membership_event_floors(membership_epoch_id, room_id, floor_room_seq, updated_at)
+SELECT membership.membership_epoch_id,
+       target.id,
+       CASE
+         WHEN target.id = sqlc.arg(room_id)::text THEN
+           GREATEST(
+             sqlc.arg(room_seq)::bigint,
+             coalesce((SELECT max(e.room_seq) FROM public.room_events e WHERE e.room_id = target.id AND e.tenant_id = target.tenant_id), 0)::bigint
+           )
+         ELSE
+           coalesce((SELECT max(e.room_seq) FROM public.room_events e WHERE e.room_id = target.id AND e.tenant_id = target.tenant_id), 0)::bigint
+       END,
+       clock_timestamp()
+FROM public.room_members membership
+JOIN public.rooms target
+  ON (
+    target.id = membership.room_id
+    OR (
+      target.parent_room_id = membership.room_id
+      AND target.tenant_id = membership.tenant_id
+      AND target.deleted_at IS NULL
+      AND target.side_chat_kind <> 'btw'
+    )
+  )
+WHERE membership.actor_id = sqlc.arg(actor_id)::text
+  AND (
+    membership.room_id = sqlc.arg(room_id)::text
+    OR membership.room_id IN (
+      SELECT sc.id
+      FROM public.rooms sc
+      WHERE sc.side_chat_of_room_id = sqlc.arg(room_id)::text
+        AND sc.deleted_at IS NULL
+        AND sc.deletion_started_at IS NULL
+        AND (
+          sc.side_chat_kind = 'standard'
+          OR (sc.side_chat_kind = 'btw' AND sc.owner_human_actor_id = sqlc.arg(human_actor_id)::text)
+        )
+    )
+  )
+ON CONFLICT (membership_epoch_id, room_id) DO UPDATE
+SET floor_room_seq = GREATEST(
+      public.room_membership_event_floors.floor_room_seq,
+      EXCLUDED.floor_room_seq
+    ),
+    updated_at = GREATEST(
+      COALESCE(public.room_membership_event_floors.updated_at, '-infinity'::timestamptz),
+      clock_timestamp()
+    );
+
+-- name: ReactivateSuspendedMetaContextsForParticipation :exec
+UPDATE public.agent_execution_contexts
+SET target_residency = 'active',
+    state_revision = state_revision + 1,
+    updated_at = clock_timestamp()
+WHERE agent_actor_id = sqlc.arg(agent_actor_id)::text
+  AND context_kind = 'meta'
+  AND room_id = ANY(sqlc.arg(room_ids)::text[])
+  AND target_residency = 'suspended'
+  AND terminal_reason IS NULL;

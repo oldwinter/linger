@@ -12,7 +12,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { TeamHubError } from "@/features/teamhub/teamhub-error";
 import { resetLanguageForTest, setLanguage } from "@/i18n/language";
 import zhCN from "@/i18n/locales/zh-CN.json";
-import { formatDateTime } from "@/lib/date-format";
+import zhCNOutbound from "@/i18n/locales/lingerx/autoreview-outbound.zh-CN.json";
+import { formatDateTime, parseValidTimestamp } from "@/lib/date-format";
 
 import type { AutoReviewClient, AutoReviewOverviewResponse } from "./api";
 import { AutoreviewConsoleSection } from "./autoreview-console-section";
@@ -52,12 +53,16 @@ function makeOverview(
         can_manual_reset: true,
         consecutive_errors: 0,
         cooldown_until: "2026-12-15T12:00:00Z",
+        kind: "transient_halt",
         limit_per_hour: 80,
         limit_per_minute: 15,
+        manual_resume_required: true,
         reason: "hour_quota_exceeded",
         requests_last_hour: 81,
         requests_last_minute: 12,
+        retry_after_until: "2026-12-15T12:00:00Z",
         source: "local_daemon",
+        state: "halted",
         target: "resy.com",
         tripped_at: "2026-12-15T11:45:00Z",
       },
@@ -129,6 +134,9 @@ function makeOverview(
 function makeClient(
   overview: AutoReviewOverviewResponse = makeOverview(),
 ): AutoReviewClient {
+  let activeAlerts = Array.isArray(overview.circuit_breaker_alerts)
+    ? [...overview.circuit_breaker_alerts]
+    : [];
   return {
     deleteRule: vi.fn().mockResolvedValue({
       deleted: true,
@@ -151,12 +159,21 @@ function makeClient(
       risk_tier: "high",
       suggest_auto_allow: false,
     }),
-    getOverview: vi.fn().mockResolvedValue(overview),
-    resetBreaker: vi.fn().mockResolvedValue({
-      circuit_breaker_alerts: [],
-      circuit_breaker_targets: [],
-      cleared: 1,
-      target: "resy.com",
+    getOverview: vi.fn().mockImplementation(async () => ({
+      ...overview,
+      circuit_breaker_alerts: [...activeAlerts],
+    })),
+    resetBreaker: vi.fn().mockImplementation(async (target?: string) => {
+      const before = activeAlerts.length;
+      activeAlerts = target
+        ? activeAlerts.filter((alert) => alert?.target !== target)
+        : [];
+      return {
+        circuit_breaker_alerts: activeAlerts,
+        circuit_breaker_targets: [],
+        cleared: Math.max(1, before - activeAlerts.length),
+        target: target ?? "resy.com",
+      };
     }),
     revokeAutonomy: vi.fn().mockResolvedValue({
       autonomy_categories: overview.autonomy_categories,
@@ -325,12 +342,16 @@ describe("AutoreviewConsoleSection", () => {
           can_manual_reset: true,
           consecutive_errors: 2,
           cooldown_until: "2026-12-15T12:00:00Z",
+          kind: "transient_halt",
           limit_per_hour: 80,
           limit_per_minute: 15,
+          manual_resume_required: true,
           reason: "burst_anomaly_v2" as never,
           requests_last_hour: 4,
           requests_last_minute: 4,
+          retry_after_until: "2026-12-15T12:00:00Z",
           source: "daemon",
+          state: "halted",
           target: "api.github.com",
           tripped_at: "2026-12-15T11:45:00Z",
         },
@@ -387,7 +408,7 @@ describe("AutoreviewConsoleSection", () => {
 
     const banner = await screen.findByTestId("outbound-breaker-alert-banner");
     expect(banner).toHaveTextContent(
-      "Automated rate-limit protection triggered",
+      "Repeated temporary failures paused automatic access",
     );
     expect(banner.textContent).not.toContain("{reason}");
 
@@ -525,66 +546,302 @@ describe("AutoreviewConsoleSection", () => {
   });
 
   it("formats OutboundBreakerAlertBanner cooldown_until in active locale and fails closed on invalid timestamps (#2171)", async () => {
-    const cooldownIso = "2026-12-15T12:00:00Z";
-    const baseAlert = {
-      can_manual_reset: true,
-      consecutive_errors: 0,
-      cooldown_until: cooldownIso,
-      limit_per_hour: 80,
-      limit_per_minute: 15,
-      reason: "hour_quota_exceeded" as const,
-      requests_last_hour: 81,
-      requests_last_minute: 12,
-      source: "local_daemon" as const,
-      target: "api.example.com",
-      tripped_at: "2026-12-15T11:45:00Z",
-    };
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-15T11:30:00Z"));
+    try {
+      const cooldownIso = "2026-12-15T12:00:00Z";
+      const baseAlert = {
+        can_manual_reset: true,
+        consecutive_errors: 0,
+        cooldown_until: cooldownIso,
+        kind: "rate_limit_cooldown" as const,
+        limit_per_hour: 80,
+        limit_per_minute: 15,
+        manual_resume_required: false,
+        reason: "hour_quota_exceeded" as const,
+        requests_last_hour: 81,
+        requests_last_minute: 12,
+        retry_after_until: cooldownIso,
+        source: "local_daemon" as const,
+        state: "cooldown" as const,
+        target: "api.example.com",
+        tripped_at: "2026-12-15T11:45:00Z",
+      };
 
-    const { rerender } = render(
-      <OutboundBreakerAlertBanner
-        alerts={[baseAlert]}
-        isResetting={false}
-        onResetAll={vi.fn()}
-        onResetTarget={vi.fn()}
-      />,
-    );
-    expect(
-      screen.getByTestId("breaker-alert-api.example.com"),
-    ).toHaveTextContent(formatDateTime(cooldownIso, undefined, "en-US"));
+      const { rerender, unmount } = render(
+        <OutboundBreakerAlertBanner
+          alerts={[baseAlert]}
+          isResetting={false}
+          onResetAll={vi.fn()}
+          onResetTarget={vi.fn()}
+        />,
+      );
+      const enAlert = screen.getByTestId("breaker-alert-api.example.com");
+      expect(enAlert).toHaveTextContent(
+        formatDateTime(cooldownIso, undefined, "en-US"),
+      );
+      expect(enAlert).toHaveTextContent("30m 0s");
+      expect(
+        parseValidTimestamp("2026-12-30T01:00:00+08:00")?.toISOString(),
+      ).toBe("2026-12-29T17:00:00.000Z");
+      expect(parseValidTimestamp("0")).toBeNull();
 
-    await setLanguage("zh-CN");
-    rerender(
-      <OutboundBreakerAlertBanner
-        alerts={[baseAlert]}
-        isResetting={false}
-        onResetAll={vi.fn()}
-        onResetTarget={vi.fn()}
-      />,
-    );
-    const zhAlert = screen.getByTestId("breaker-alert-api.example.com");
-    expect(zhAlert).toHaveTextContent(
-      formatDateTime(cooldownIso, undefined, "zh-CN"),
-    );
-    expect(zhAlert.textContent).not.toContain("Dec");
-
-    // Invalid/empty/null cooldown_until fails closed to em dash without throwing or leaking Invalid Date.
-    for (const bad of ["", "not-a-date", "2026-02-30T01:02:03Z", null]) {
+      await setLanguage("zh-CN");
       rerender(
         <OutboundBreakerAlertBanner
+          alerts={[baseAlert]}
+          isResetting={false}
+          onResetAll={vi.fn()}
+          onResetTarget={vi.fn()}
+        />,
+      );
+      const zhAlert = screen.getByTestId("breaker-alert-api.example.com");
+      expect(zhAlert).toHaveTextContent(
+        formatDateTime(cooldownIso, undefined, "zh-CN"),
+      );
+      expect(zhAlert).toHaveTextContent("30 \u5206 0 \u79d2");
+      expect(zhAlert.textContent).not.toContain("Dec");
+
+      vi.setSystemTime(new Date("2026-12-15T12:00:01Z"));
+      unmount();
+      const { rerender: rerenderExpired } = render(
+        <OutboundBreakerAlertBanner
+          alerts={[baseAlert]}
+          isResetting={false}
+          onResetAll={vi.fn()}
+          onResetTarget={vi.fn()}
+        />,
+      );
+      const expiredAlert = screen.getByTestId("breaker-alert-api.example.com");
+      expect(expiredAlert).toHaveTextContent(
+        zhCNOutbound.autoreviewOutbound.noResumeTime,
+      );
+      expect(expiredAlert.textContent).not.toContain(
+        formatDateTime(cooldownIso, undefined, "zh-CN"),
+      );
+
+      // Invalid/empty/null cooldown_until fails closed without throwing or leaking Invalid Date.
+      for (const bad of ["", "not-a-date", "2026-02-30T01:02:03Z", null]) {
+        rerenderExpired(
+          <OutboundBreakerAlertBanner
+            alerts={[
+              {
+                ...baseAlert,
+                cooldown_until: bad as unknown as string,
+                retry_after_until: bad as unknown as string,
+              },
+            ]}
+            isResetting={false}
+            onResetAll={vi.fn()}
+            onResetTarget={vi.fn()}
+          />,
+        );
+        const item = screen.getByTestId("breaker-alert-api.example.com");
+        expect(item.textContent).toContain("api.example.com");
+        expect(item.textContent).not.toContain("Invalid Date");
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("formats cooldown hours with and without minute remainders", () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-15T11:30:00Z"));
+    try {
+      const makeAlert = (target: string, cooldownIso: string) => ({
+        can_manual_reset: true,
+        consecutive_errors: 0,
+        cooldown_until: cooldownIso,
+        kind: "rate_limit_cooldown" as const,
+        limit_per_hour: 80,
+        limit_per_minute: 15,
+        manual_resume_required: false,
+        reason: "hour_quota_exceeded" as const,
+        requests_last_hour: 81,
+        requests_last_minute: 12,
+        retry_after_until: cooldownIso,
+        source: "local_daemon" as const,
+        state: "cooldown" as const,
+        target,
+        tripped_at: "2026-12-15T11:00:00Z",
+      });
+      const view = render(
+        <OutboundBreakerAlertBanner
           alerts={[
-            {
-              ...baseAlert,
-              cooldown_until: bad as unknown as string,
-            },
+            makeAlert("hour-and-minute.example.com", "2026-12-15T13:00:00Z"),
           ]}
           isResetting={false}
           onResetAll={vi.fn()}
           onResetTarget={vi.fn()}
         />,
       );
-      const item = screen.getByTestId("breaker-alert-api.example.com");
-      expect(item.textContent).toContain("\u2014");
-      expect(item.textContent).not.toContain("Invalid Date");
+      expect(
+        screen.getByTestId("breaker-alert-hour-and-minute.example.com"),
+      ).toHaveTextContent("1h 30m");
+
+      view.unmount();
+      render(
+        <OutboundBreakerAlertBanner
+          alerts={[makeAlert("whole-hour.example.com", "2026-12-15T12:30:00Z")]}
+          isResetting={false}
+          onResetAll={vi.fn()}
+          onResetTarget={vi.fn()}
+        />,
+      );
+      expect(
+        screen.getByTestId("breaker-alert-whole-hour.example.com"),
+      ).toHaveTextContent("1h");
+    } finally {
+      vi.useRealTimers();
     }
+  });
+
+  it("keeps halted denial and transient-halt rows actionable without an automatic resume line", async () => {
+    const makeHaltedAlert = (
+      target: string,
+      kind: "explicit_denial" | "transient_halt",
+      reason: "explicit_denial" | "transient_limit",
+    ) => ({
+      can_manual_reset: true,
+      consecutive_errors: 3,
+      cooldown_until: "2026-12-30T13:00:00Z",
+      kind,
+      limit_per_hour: 80,
+      limit_per_minute: 15,
+      manual_resume_required: false,
+      reason,
+      requests_last_hour: 4,
+      requests_last_minute: 4,
+      retry_after_until: "2026-12-30T13:00:00Z",
+      source: "local_daemon" as const,
+      state: "halted" as const,
+      target,
+      tripped_at: "2026-12-30T12:45:00Z",
+    });
+
+    render(
+      <OutboundBreakerAlertBanner
+        alerts={[
+          makeHaltedAlert(
+            "docs.northstar.example",
+            "explicit_denial",
+            "explicit_denial",
+          ),
+          makeHaltedAlert(
+            "api.northstar.example",
+            "transient_halt",
+            "transient_limit",
+          ),
+        ]}
+        isResetting={false}
+        onResetAll={vi.fn()}
+        onResetTarget={vi.fn()}
+      />,
+    );
+
+    for (const target of ["docs.northstar.example", "api.northstar.example"]) {
+      const row = screen.getByTestId(`breaker-alert-${target}`);
+      expect(row).not.toHaveTextContent("Expected to resume");
+      expect(within(row).getByTestId(`breaker-reset-${target}`)).toBeVisible();
+    }
+  });
+
+  it("keeps breaker reset errors in one banner and preserves their reason", async () => {
+    const client = makeClient();
+    client.resetBreaker = vi.fn().mockRejectedValue(
+      new TeamHubError({
+        code: "FORBIDDEN",
+        message: "Only organization administrators can change this setting.",
+        status: 403,
+      }),
+    );
+    renderConsole(client);
+
+    fireEvent.click(await screen.findByTestId("breaker-reset-resy.com"));
+    const error = await screen.findByTestId("breaker-reset-error");
+    expect(error).toHaveTextContent(
+      "Only organization administrators can change this Auto-review setting.",
+    );
+    expect(
+      screen.getAllByText(/Only organization administrators/),
+    ).toHaveLength(1);
+
+    fireEvent.change(
+      screen.getByRole("textbox", { name: "Natural-language rule" }),
+      { target: { value: "Ask before deploying" } },
+    );
+    fireEvent.click(screen.getByTestId("autoreview-add-rule-button"));
+    expect(await screen.findByTestId("breaker-reset-error")).toBeVisible();
+  });
+
+  it("renders the autoreviewOutbound Chinese shard and isolates batch recovery from cooldown", async () => {
+    await setLanguage("zh-CN");
+    const halted = makeOverview().circuit_breaker_alerts[0];
+    if (!halted) throw new Error("missing halted alert fixture");
+    const cooldown = {
+      ...halted,
+      can_manual_reset: false,
+      cooldown_until: "2026-12-30T13:15:00Z",
+      kind: "rate_limit_cooldown" as const,
+      manual_resume_required: false,
+      reason: "upstream_rate_limited" as const,
+      retry_after_until: "2026-12-30T13:15:00Z",
+      state: "cooldown" as const,
+      target: "api.northstar.example",
+    };
+
+    render(
+      <OutboundBreakerAlertBanner
+        alerts={[halted, cooldown]}
+        isResetting={false}
+        onResetAll={vi.fn()}
+        onResetTarget={vi.fn()}
+      />,
+    );
+    expect(
+      screen.getByTestId("outbound-breaker-alert-banner"),
+    ).toHaveTextContent(zhCNOutbound.autoreviewOutbound.heading);
+    expect(
+      screen.queryByTestId("breaker-reset-all-button"),
+    ).not.toBeInTheDocument();
+    cleanup();
+
+    const secondHalted = {
+      ...halted,
+      target: "admin.northstar.example",
+    };
+    const client = makeClient(
+      makeOverview({
+        circuit_breaker_alerts: [halted, cooldown, secondHalted],
+      }),
+    );
+    renderConsole(client);
+    fireEvent.click(await screen.findByTestId("breaker-reset-all-button"));
+    await waitFor(() => {
+      expect(client.resetBreaker).toHaveBeenCalledTimes(2);
+    });
+    expect(client.resetBreaker).toHaveBeenCalledWith("resy.com");
+    expect(client.resetBreaker).toHaveBeenCalledWith("admin.northstar.example");
+    expect(client.resetBreaker).not.toHaveBeenCalledWith(
+      "api.northstar.example",
+    );
+    expect(client.resetBreaker).not.toHaveBeenCalledWith("*");
+
+    // Verify invalidation GET settles with the evolved server overview (only cooldown alert remains).
+    await waitFor(() => {
+      expect(
+        screen.queryByTestId("breaker-alert-resy.com"),
+      ).not.toBeInTheDocument();
+      expect(
+        screen.queryByTestId("breaker-alert-admin.northstar.example"),
+      ).not.toBeInTheDocument();
+      expect(
+        screen.getByTestId("breaker-alert-api.northstar.example"),
+      ).toBeVisible();
+    });
+    expect(
+      screen.queryByTestId("breaker-reset-all-button"),
+    ).not.toBeInTheDocument();
   });
 });

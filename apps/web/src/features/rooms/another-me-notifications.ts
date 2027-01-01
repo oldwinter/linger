@@ -243,7 +243,7 @@ export function useAnotherMeNotifications({
   const room = roomId ? rooms?.find((item) => item.id === roomId) : undefined;
 
   useEffect(() => {
-    if (!rooms || !roomId) return;
+    if (!rooms || !roomId || !room) return;
     if (held && seen.current !== undefined) return;
     const notice = anotherMeNotice(
       room,
@@ -258,7 +258,7 @@ export function useAnotherMeNotifications({
         subsessionOriginsByRoomId,
       },
     );
-    seen.current = room?.latest_message?.id ?? null;
+    seen.current = room.latest_message?.id ?? null;
     if (held) return;
     if (
       !notice ||

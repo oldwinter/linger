@@ -74,6 +74,9 @@ func (s *Service) decideCard(ctx context.Context, step *decisionAnswerStep) (Cre
 	if err := tx.Commit(ctx); err != nil {
 		return CreateResult{}, err
 	}
+	if outcome.status == "denied" {
+		_, _ = s.runDecisionCleanup(ctx, step.authority.Kind, location.TenantID, step.id, outcome.status, step.authority.Request)
+	}
 	s.notifyDecisionSettled(ctx, DecisionSettledEvent{
 		TenantID:           location.TenantID,
 		DecisionID:         step.id,

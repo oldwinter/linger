@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import base64
+import errno
 import http.client
+import io
 import json
+import socket
 import sys
 import tempfile
 import threading
@@ -265,7 +268,11 @@ class TestONNXWorkerHelpers(unittest.TestCase):
             self.assertEqual(rebuilt_paths, [det_path])
             self.assertEqual(bundle["det_provider"], "CPUExecutionProvider")
             self.assertEqual(bundle["rec_provider"], "CoreMLExecutionProvider")
-            self.assertEqual(bundle["provider"], "CPUExecutionProvider")
+            self.assertEqual(
+                bundle["provider"],
+                "CPUExecutionProvider+CoreMLExecutionProvider",
+            )
+            self.assertTrue(bundle["mixed_providers"])
 
             # Case 2: rec fails on CoreML -> only rec rebuilt on CPU (det=1, rec=2).
             det_calls_2 = [0]
@@ -300,7 +307,11 @@ class TestONNXWorkerHelpers(unittest.TestCase):
             self.assertEqual(rebuilt_paths_2, [rec_path])
             self.assertEqual(bundle2["det_provider"], "CoreMLExecutionProvider")
             self.assertEqual(bundle2["rec_provider"], "CPUExecutionProvider")
-            self.assertEqual(bundle2["provider"], "CPUExecutionProvider")
+            self.assertEqual(
+                bundle2["provider"],
+                "CoreMLExecutionProvider+CPUExecutionProvider",
+            )
+            self.assertTrue(bundle2["mixed_providers"])
 
             # Case 3: CPU session failure must not retry endlessly.
             cpu_calls = [0]
@@ -402,7 +413,13 @@ class TestONNXWorkerHelpers(unittest.TestCase):
                         [f"{stage}_cpu_ok:req-1", f"{stage}_cpu_ok:req-2"],
                     )
                     self.assertEqual(bundle[f"{stage}_provider"], "CPUExecutionProvider")
-                    self.assertEqual(bundle["provider"], "CPUExecutionProvider")
+                    expected_mixed = (
+                        "CPUExecutionProvider+CoreMLExecutionProvider"
+                        if stage == "det"
+                        else "CoreMLExecutionProvider+CPUExecutionProvider"
+                    )
+                    self.assertEqual(bundle["provider"], expected_mixed)
+                    self.assertTrue(bundle["mixed_providers"])
 
 
 class TestONNXServerSecurityBoundary(unittest.TestCase):
@@ -528,6 +545,407 @@ class TestONNXServerSecurityBoundary(unittest.TestCase):
         self.assertIsInstance(err_obj, dict)
         assert isinstance(err_obj, dict)
         self.assertEqual(err_obj.get("code"), "UNKNOWN_OCR_MODEL")
+
+    def test_is_loopback_host_strict_validation(self) -> None:
+        rejected = [
+            "[127.0.0.1]evil.com",
+            "[::1].attacker.com",
+            "[localhost]evil.com:8080",
+            "[127.0.0.1]",
+            "[127.0.0.1]:8080",
+            "[localhost]",
+            "[localhost]:8080",
+            "[::1]:0",
+            "[::1]:65536",
+            "[::1]:abc",
+            "[::1]:8080:9090",
+            "[::1]:",
+            "[::1]extra",
+            "[::1%lo0]",
+            "[::ffff:127.0.0.1]",
+            "::ffff:127.0.0.1",
+            "127.0.0.1:0",
+            "127.0.0.1:65536",
+            "127.0.0.1:" + ("9" * 5000),
+            "127.0.0.1:" + ("0" * 5000) + "80",
+            "[::1]:" + ("1" * 5000),
+            "127.0.0.1:abc",
+            "127.0.0.1:",
+            "localhost.evil.com",
+            "127.0.0.1.evil.com",
+            "127.0.0.1@evil.com",
+            "evil.com@127.0.0.1",
+            "127.0.0.1/path",
+            "127.0.0.1?q=1",
+            "127.0.0.1#frag",
+            "127.0.0.1\r\nX-Injected: 1",
+            "127.0.0.1\x00",
+            "0.0.0.0",
+            "::",
+            "::1",
+            "0:0:0:0:0:0:0:1",
+            "[]",
+            "[::1",
+            "::1]",
+            "",
+            "   ",
+        ]
+        for host in rejected:
+            with self.subTest(rejected=host):
+                self.assertFalse(onnx_server._is_loopback_host(host))
+        self.assertFalse(onnx_server._is_loopback_host(None))  # type: ignore[arg-type]
+
+        accepted = [
+            "localhost",
+            "LOCALHOST",
+            "localhost:8080",
+            "127.0.0.1",
+            "127.0.0.1:8080",
+            "127.0.1.1:1234",
+            "[::1]",
+            "[::1]:8080",
+            "[0:0:0:0:0:0:0:1]",
+            "[0:0:0:0:0:0:0:1]:8080",
+        ]
+        for host in accepted:
+            with self.subTest(accepted=host):
+                self.assertTrue(onnx_server._is_loopback_host(host))
+
+    def test_host_header_rejects_bracket_spoofing_and_accepts_loopback(self) -> None:
+        spoofed_hosts = [
+            "[127.0.0.1]evil.com",
+            "[::1].attacker.com",
+            "[localhost]evil.com:8080",
+            "[127.0.0.1]:8080",
+            "[::1]:0",
+            "127.0.0.1:65536",
+            "127.0.0.1:" + ("9" * 5000),
+            "127.0.0.1:" + ("0" * 5000) + "80",
+            "[::1]:" + ("1" * 5000),
+            "::1",
+            "0:0:0:0:0:0:0:1",
+        ]
+        for host in spoofed_hosts:
+            with self.subTest(spoofed_host=host):
+                status, payload = self._request(
+                    "GET",
+                    "/health",
+                    headers={
+                        "Host": host,
+                        "Authorization": f"Bearer {self.token}",
+                    },
+                )
+                self.assertEqual(status, 403)
+                err_obj = payload.get("error")
+                self.assertIsInstance(err_obj, dict)
+                assert isinstance(err_obj, dict)
+                self.assertEqual(err_obj.get("code"), "FORBIDDEN_HOST")
+
+        valid_hosts = [
+            f"127.0.0.1:{self.port}",
+            f"[::1]:{self.port}",
+            f"[0:0:0:0:0:0:0:1]:{self.port}",
+            f"localhost:{self.port}",
+        ]
+        for host in valid_hosts:
+            with self.subTest(valid_host=host):
+                status, payload = self._request(
+                    "GET",
+                    "/health",
+                    headers={
+                        "Host": host,
+                        "Authorization": f"Bearer {self.token}",
+                    },
+                )
+                self.assertEqual(status, 200)
+                self.assertEqual(payload.get("status"), "ok")
+
+    def test_bind_host_validation_and_server_address_family(self) -> None:
+        self.assertEqual(
+            onnx_server._normalize_loopback_bind_host("127.0.0.1"),
+            ("127.0.0.1", socket.AF_INET),
+        )
+        self.assertEqual(
+            onnx_server._normalize_loopback_bind_host("LOCALHOST"),
+            ("localhost", socket.AF_INET),
+        )
+        if socket.has_ipv6:
+            self.assertEqual(
+                onnx_server._normalize_loopback_bind_host("0:0:0:0:0:0:0:1"),
+                ("::1", socket.AF_INET6),
+            )
+            self.assertEqual(
+                onnx_server._normalize_loopback_bind_host("::1"),
+                ("::1", socket.AF_INET6),
+            )
+
+        invalid_bind_hosts = [
+            "0.0.0.0",
+            "::",
+            "[::1]",
+            "[::1]:8080",
+            "127.0.0.1:8080",
+            "localhost:8080",
+            "example.com",
+            "::ffff:127.0.0.1",
+            "::1%lo0",
+            "",
+            "   ",
+        ]
+        for bad_host in invalid_bind_hosts:
+            with self.subTest(bad_bind_host=bad_host):
+                with self.assertRaises(ValueError):
+                    onnx_server._normalize_loopback_bind_host(bad_host)
+                stderr_buf = io.StringIO()
+                with mock.patch.object(sys, "stderr", stderr_buf):
+                    rc = onnx_server.main(["--host", bad_host, "--models-root", self.td.name])
+                self.assertEqual(rc, 2)
+                self.assertIn("Refusing to bind ONNX server", stderr_buf.getvalue())
+
+        # IPv4 helper bind succeeds cleanly on AF_INET.
+        srv4 = onnx_server._create_onnx_http_server(
+            "127.0.0.1", 0, self.runtime, self.token
+        )
+        try:
+            self.assertEqual(srv4.address_family, socket.AF_INET)
+            self.assertEqual(srv4.server_address[0], "127.0.0.1")
+        finally:
+            srv4.server_close()
+
+        # Explicit IPv6-disabled runtime raises ValueError cleanly (no socket.gaierror).
+        with mock.patch.object(socket, "has_ipv6", False):
+            with self.assertRaises(ValueError):
+                onnx_server._normalize_loopback_bind_host("0:0:0:0:0:0:0:1")
+            stderr_buf = io.StringIO()
+            with mock.patch.object(sys, "stderr", stderr_buf):
+                rc = onnx_server.main(
+                    ["--host", "0:0:0:0:0:0:0:1", "--models-root", self.td.name]
+                )
+            self.assertEqual(rc, 2)
+            self.assertIn("IPv6 is not supported", stderr_buf.getvalue())
+
+        # Host-level IPv6 socket bind rejection converts to ValueError cleanly
+        # even when tested on hosts where socket.has_ipv6 is False.
+        with (
+            mock.patch.object(socket, "has_ipv6", True),
+            mock.patch.object(
+                onnx_server.ThreadingHTTPServer,
+                "__init__",
+                side_effect=socket.gaierror(-9, "Address family for hostname not supported"),
+            ),
+        ):
+            with self.assertRaises(ValueError):
+                onnx_server._create_onnx_http_server(
+                    "0:0:0:0:0:0:0:1", 0, self.runtime, self.token
+                )
+            stderr_buf = io.StringIO()
+            with (
+                mock.patch.dict(
+                    onnx_server.os.environ, {"LINGER_ONNX_AUTH_TOKEN": self.token}
+                ),
+                mock.patch.object(sys, "stderr", stderr_buf),
+            ):
+                rc = onnx_server.main(
+                    ["--host", "0:0:0:0:0:0:0:1", "--models-root", self.td.name]
+                )
+            self.assertEqual(rc, 2)
+            self.assertIn("Failed to bind ONNX server", stderr_buf.getvalue())
+        if hasattr(errno, "EAFNOSUPPORT"):
+            with (
+                mock.patch.object(socket, "has_ipv6", True),
+                mock.patch.object(
+                    onnx_server.ThreadingHTTPServer,
+                    "__init__",
+                    side_effect=OSError(errno.EAFNOSUPPORT, "Address family not supported"),
+                ),
+            ):
+                with self.assertRaises(ValueError):
+                    onnx_server._create_onnx_http_server(
+                        "::1", 0, self.runtime, self.token
+                    )
+
+        # Live IPv6 loopback bind test when host supports AF_INET6 ::1.
+        ipv6_ready = False
+        if socket.has_ipv6:
+            probe = None
+            try:
+                probe = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+                probe.bind(("::1", 0))
+                ipv6_ready = True
+            except OSError:
+                ipv6_ready = False
+            finally:
+                if probe is not None:
+                    probe.close()
+
+        if ipv6_ready:
+            for bind_arg in ("0:0:0:0:0:0:0:1", "::1"):
+                with self.subTest(ipv6_bind_host=bind_arg):
+                    srv6 = onnx_server._create_onnx_http_server(
+                        bind_arg, 0, self.runtime, self.token
+                    )
+                    t6 = threading.Thread(target=srv6.serve_forever, daemon=True)
+                    t6.start()
+                    try:
+                        self.assertEqual(srv6.address_family, socket.AF_INET6)
+                        bound_host, bound_port = srv6.server_address[:2]
+                        self.assertEqual(bound_host, "::1")
+
+                        conn = http.client.HTTPConnection("::1", bound_port, timeout=5)
+                        try:
+                            conn.request(
+                                "GET",
+                                "/health",
+                                headers={
+                                    "Host": f"[::1]:{bound_port}",
+                                    "Authorization": f"Bearer {self.token}",
+                                },
+                            )
+                            resp = conn.getresponse()
+                            payload = json.loads(resp.read().decode("utf-8"))
+                            self.assertEqual(resp.status, 200)
+                            self.assertEqual(payload.get("status"), "ok")
+                        finally:
+                            conn.close()
+
+                        conn = http.client.HTTPConnection("::1", bound_port, timeout=5)
+                        try:
+                            conn.request(
+                                "GET",
+                                "/health",
+                                headers={
+                                    "Host": "[127.0.0.1]evil.com",
+                                    "Authorization": f"Bearer {self.token}",
+                                },
+                            )
+                            resp = conn.getresponse()
+                            payload = json.loads(resp.read().decode("utf-8"))
+                            self.assertEqual(resp.status, 403)
+                            err_obj = payload.get("error")
+                            self.assertIsInstance(err_obj, dict)
+                            assert isinstance(err_obj, dict)
+                            self.assertEqual(err_obj.get("code"), "FORBIDDEN_HOST")
+                        finally:
+                            conn.close()
+                    finally:
+                        srv6.shutdown()
+                        srv6.server_close()
+                        t6.join(timeout=2)
+
+    def test_ipv6_disabled_and_socket_creation_eafnosupport_fail_cleanly(self) -> None:
+        # 1. socket.has_ipv6=False fails cleanly in normalization, server creation, and CLI main.
+        with mock.patch.object(socket, "has_ipv6", False):
+            for bind_arg in ("::1", "0:0:0:0:0:0:0:1"):
+                with self.subTest(has_ipv6_false_host=bind_arg):
+                    with self.assertRaises(ValueError):
+                        onnx_server._normalize_loopback_bind_host(bind_arg)
+                    with self.assertRaises(ValueError):
+                        onnx_server._create_onnx_http_server(
+                            bind_arg, 0, self.runtime, self.token
+                        )
+                    stderr_buf = io.StringIO()
+                    with (
+                        mock.patch.dict(
+                            onnx_server.os.environ, {"LINGER_ONNX_AUTH_TOKEN": self.token}
+                        ),
+                        mock.patch.object(sys, "stderr", stderr_buf),
+                    ):
+                        rc = onnx_server.main(
+                            ["--host", bind_arg, "--models-root", self.td.name]
+                        )
+                    self.assertEqual(rc, 2)
+                    self.assertIn("IPv6 is not supported", stderr_buf.getvalue())
+
+        # 2. Kernel-level EAFNOSUPPORT during socket.socket(AF_INET6, ...) before bind()
+        # converts cleanly into ValueError and CLI exit 2.
+        eafnosupport = getattr(errno, "EAFNOSUPPORT", 97)
+        real_socket = socket.socket
+
+        def _reject_af_inet6(family: int = socket.AF_INET, *args: object, **kwargs: object) -> socket.socket:
+            if family == socket.AF_INET6:
+                raise OSError(eafnosupport, "Address family not supported by protocol")
+            return real_socket(family, *args, **kwargs)  # type: ignore[arg-type]
+
+        with (
+            mock.patch.object(socket, "has_ipv6", True),
+            mock.patch.object(socket, "socket", side_effect=_reject_af_inet6),
+        ):
+            for bind_arg in ("::1", "0:0:0:0:0:0:0:1"):
+                with self.subTest(socket_creation_eafnosupport_host=bind_arg):
+                    with self.assertRaises(ValueError) as ctx:
+                        onnx_server._create_onnx_http_server(
+                            bind_arg, 0, self.runtime, self.token
+                        )
+                    self.assertIn("IPv6 loopback host", str(ctx.exception))
+                    stderr_buf = io.StringIO()
+                    with (
+                        mock.patch.dict(
+                            onnx_server.os.environ, {"LINGER_ONNX_AUTH_TOKEN": self.token}
+                        ),
+                        mock.patch.object(sys, "stderr", stderr_buf),
+                    ):
+                        rc = onnx_server.main(
+                            ["--host", bind_arg, "--models-root", self.td.name]
+                        )
+                    self.assertEqual(rc, 2)
+                    self.assertIn("Failed to bind ONNX server", stderr_buf.getvalue())
+
+        # 3. server_bind() raising EADDRNOTAVAIL on AF_INET6 closes the created socket
+        # and fails cleanly with ValueError / CLI exit 2.
+        eaddrnotavail = getattr(errno, "EADDRNOTAVAIL", 99)
+        closed_count = 0
+
+        class _FailingBindSocket:
+            def setsockopt(self, *_args: object) -> None:
+                return
+
+            def bind(self, _addr: object) -> None:
+                raise OSError(eaddrnotavail, "Cannot assign requested address")
+
+            def close(self) -> None:
+                nonlocal closed_count
+                closed_count += 1
+
+        with (
+            mock.patch.object(socket, "has_ipv6", True),
+            mock.patch.object(socket, "socket", return_value=_FailingBindSocket()),
+        ):
+            with self.assertRaises(ValueError) as ctx:
+                onnx_server._create_onnx_http_server("::1", 0, self.runtime, self.token)
+            self.assertIn("IPv6 loopback host", str(ctx.exception))
+            self.assertEqual(closed_count, 1)
+
+            stderr_buf = io.StringIO()
+            with (
+                mock.patch.dict(
+                    onnx_server.os.environ, {"LINGER_ONNX_AUTH_TOKEN": self.token}
+                ),
+                mock.patch.object(sys, "stderr", stderr_buf),
+            ):
+                rc = onnx_server.main(["--host", "::1", "--models-root", self.td.name])
+            self.assertEqual(rc, 2)
+            self.assertIn("Failed to bind ONNX server", stderr_buf.getvalue())
+            self.assertEqual(closed_count, 2)
+
+        # 4. Generic IPv4 bind OSError (for example EADDRINUSE) exits 2 cleanly in main().
+        eaddrinuse = getattr(errno, "EADDRINUSE", 98)
+        with mock.patch.object(
+            onnx_server._ONNXHTTPServer,
+            "server_bind",
+            side_effect=OSError(eaddrinuse, "Address already in use"),
+        ):
+            stderr_buf = io.StringIO()
+            with (
+                mock.patch.dict(
+                    onnx_server.os.environ, {"LINGER_ONNX_AUTH_TOKEN": self.token}
+                ),
+                mock.patch.object(sys, "stderr", stderr_buf),
+            ):
+                rc = onnx_server.main(
+                    ["--host", "127.0.0.1", "--models-root", self.td.name]
+                )
+            self.assertEqual(rc, 2)
+            self.assertIn("Failed to bind ONNX server", stderr_buf.getvalue())
 
 
 if __name__ == "__main__":

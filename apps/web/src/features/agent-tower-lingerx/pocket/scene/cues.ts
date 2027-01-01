@@ -69,6 +69,9 @@ export class DeskCues {
   private baseline = -Infinity;
   private completed = new Map<string, number>();
   private fallbacks = new Set<T.Group>();
+  get active() {
+    return this.bows.size > 0 || this.pair !== undefined;
+  }
   clear() {
     this.bows.clear();
     this.pair = undefined;
@@ -192,6 +195,7 @@ export class DeskCues {
       if (person?.group.visible) {
         const nod = 0.32 * Math.sin(Math.PI * u) ** 2;
         person.body?.pivot.getObjectByName("Head")?.rotateX(nod);
+        if (person.figurePivot) person.figurePivot.rotation.x += nod;
         person.fallback.rotation.x = nod;
         this.fallbacks.add(person.fallback);
       }

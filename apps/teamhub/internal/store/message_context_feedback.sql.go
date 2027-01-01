@@ -12,7 +12,17 @@ import (
 )
 
 const listMessageContextsForCreate = `-- name: ListMessageContextsForCreate :many
-SELECT message.id AS context_message_id,message.body,message.segments,message.created_at,
+SELECT (EXISTS (
+    SELECT 1 FROM agent_runtime_inputs withdrawn
+    WHERE withdrawn.source_kind='inbox' AND withdrawn.source_message_id=message.id
+      AND withdrawn.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb
+      AND NOT EXISTS (
+          SELECT 1 FROM agent_runtime_inputs remaining
+          WHERE remaining.source_kind='inbox' AND remaining.source_message_id=withdrawn.source_message_id
+            AND (remaining.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb) IS NOT TRUE
+      )
+))::boolean AS withdrawn,
+       message.id AS context_message_id,message.body,message.segments,message.created_at,
        author.id AS author_actor_id,author.tenant_id AS author_tenant_id,
        author.kind AS author_kind,author.display_name AS author_display_name,
        author.account_id AS author_account_id,author.handle AS author_handle,
@@ -20,18 +30,22 @@ SELECT message.id AS context_message_id,message.body,message.segments,message.cr
 FROM messages message
 JOIN actors author
   ON author.id=message.author_actor_id AND author.tenant_id=message.tenant_id
-WHERE message.room_id=$1::text
-  AND message.id=ANY($2::text[])
-  AND message.message_kind<>'room_notice'
-ORDER BY array_position($2::text[],message.id)
+WHERE message.tenant_id=$1::text
+  AND message.room_id=$2::text
+  AND message.id=ANY($3::text[])
+  AND message.message_kind NOT IN ('room_notice','agent_runtime','task_terminal_notice')
+
+ORDER BY array_position($3::text[],message.id)
 `
 
 type ListMessageContextsForCreateParams struct {
+	TenantID          string   `json:"tenant_id"`
 	RoomID            string   `json:"room_id"`
 	ContextMessageIds []string `json:"context_message_ids"`
 }
 
 type ListMessageContextsForCreateRow struct {
+	Withdrawn         bool               `json:"withdrawn"`
 	ContextMessageID  string             `json:"context_message_id"`
 	Body              string             `json:"body"`
 	Segments          []byte             `json:"segments"`
@@ -46,7 +60,7 @@ type ListMessageContextsForCreateRow struct {
 }
 
 func (q *Queries) ListMessageContextsForCreate(ctx context.Context, arg ListMessageContextsForCreateParams) ([]ListMessageContextsForCreateRow, error) {
-	rows, err := q.db.Query(ctx, listMessageContextsForCreate, arg.RoomID, arg.ContextMessageIds)
+	rows, err := q.db.Query(ctx, listMessageContextsForCreate, arg.TenantID, arg.RoomID, arg.ContextMessageIds)
 	if err != nil {
 		return nil, err
 	}
@@ -55,6 +69,7 @@ func (q *Queries) ListMessageContextsForCreate(ctx context.Context, arg ListMess
 	for rows.Next() {
 		var i ListMessageContextsForCreateRow
 		if err := rows.Scan(
+			&i.Withdrawn,
 			&i.ContextMessageID,
 			&i.Body,
 			&i.Segments,
@@ -94,6 +109,17 @@ JOIN messages source
 JOIN actors author
   ON author.id=source.author_actor_id AND author.tenant_id=source.tenant_id
 WHERE message.id=ANY($1::text[])
+  AND source.message_kind NOT IN ('room_notice','agent_runtime','task_terminal_notice')
+  AND NOT EXISTS (
+      SELECT 1 FROM agent_runtime_inputs withdrawn
+      WHERE withdrawn.source_kind='inbox' AND withdrawn.source_message_id=source.id
+        AND withdrawn.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb
+        AND NOT EXISTS (
+            SELECT 1 FROM agent_runtime_inputs remaining
+            WHERE remaining.source_kind='inbox' AND remaining.source_message_id=withdrawn.source_message_id
+              AND (remaining.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb) IS NOT TRUE
+        )
+  )
 ORDER BY array_position($1::text[],message.id),context.ordinality
 `
 
@@ -147,4 +173,351 @@ func (q *Queries) ListMessageContextsForMessages(ctx context.Context, messageIds
 		return nil, err
 	}
 	return items, nil
+}
+
+const listRevisedQuoteInputs = `-- name: ListRevisedQuoteInputs :many
+SELECT i.context_key,i.input_id,jsonb_set(i.payload,'{acceptedNotification,messages}',(
+    SELECT jsonb_agg(CASE WHEN item.value->'contextMessageIds' ? $1::text
+        THEN jsonb_set(item.value,'{contextMessageIds}',(item.value->'contextMessageIds') - $1::text)
+        ELSE item.value END ORDER BY item.ord)
+    FROM jsonb_array_elements(i.payload#>'{acceptedNotification,messages}') WITH ORDINALITY item(value,ord)
+))::jsonb AS body
+FROM agent_runtime_inputs i
+WHERE i.context_key=ANY($2::text[]) AND i.source_kind='inbox'
+  AND i.payload#>'{acceptedNotification,messages}' @> jsonb_build_array(jsonb_build_object(
+      'contextMessageIds',jsonb_build_array($1::text)))
+ORDER BY i.context_key,i.input_id FOR NO KEY UPDATE
+`
+
+type ListRevisedQuoteInputsParams struct {
+	MessageID   string   `json:"message_id"`
+	ContextKeys []string `json:"context_keys"`
+}
+
+type ListRevisedQuoteInputsRow struct {
+	ContextKey string `json:"context_key"`
+	InputID    string `json:"input_id"`
+	Body       []byte `json:"body"`
+}
+
+// A batch can reference the withdrawn Message from any element, even if
+// the input's source_message_id belongs to a different Message.
+func (q *Queries) ListRevisedQuoteInputs(ctx context.Context, arg ListRevisedQuoteInputsParams) ([]ListRevisedQuoteInputsRow, error) {
+	rows, err := q.db.Query(ctx, listRevisedQuoteInputs, arg.MessageID, arg.ContextKeys)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListRevisedQuoteInputsRow{}
+	for rows.Next() {
+		var i ListRevisedQuoteInputsRow
+		if err := rows.Scan(&i.ContextKey, &i.InputID, &i.Body); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listRoomQuoteContextKeys = `-- name: ListRoomQuoteContextKeys :many
+SELECT c.context_key
+FROM agent_execution_contexts c
+JOIN messages source ON source.tenant_id=c.tenant_id
+WHERE source.id=$1::text AND source.room_id=$2::text
+  AND source.tenant_id=$3::text
+  AND (c.room_id IN (source.room_id,collaboration_membership_room_id(source.room_id))
+       OR EXISTS (
+         SELECT 1 FROM agent_runtime_inputs i
+         WHERE i.context_key=c.context_key AND i.source_kind='inbox'
+           AND (i.source_message_id=source.id OR i.source_inbox_id IN ('room:'||source.room_id,'thread:'||source.room_id))
+       ))
+ORDER BY c.context_key
+`
+
+type ListRoomQuoteContextKeysParams struct {
+	MessageID string `json:"message_id"`
+	RoomID    string `json:"room_id"`
+	TenantID  string `json:"tenant_id"`
+}
+
+// Include every Room member Context, even before the first delivery to it.
+// A Thread delivers to Contexts of its collaboration Room.
+func (q *Queries) ListRoomQuoteContextKeys(ctx context.Context, arg ListRoomQuoteContextKeysParams) ([]string, error) {
+	rows, err := q.db.Query(ctx, listRoomQuoteContextKeys, arg.MessageID, arg.RoomID, arg.TenantID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []string{}
+	for rows.Next() {
+		var context_key string
+		if err := rows.Scan(&context_key); err != nil {
+			return nil, err
+		}
+		items = append(items, context_key)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const removeWithdrawnMessageReferences = `-- name: RemoveWithdrawnMessageReferences :exec
+WITH target_message AS MATERIALIZED (
+    SELECT m.id,
+           m.tenant_id,
+           m.room_id,
+           collaboration_membership_room_id(m.room_id) AS membership_room_id,
+           m.author_actor_id,
+           m.created_at,
+           m.room_seq,
+           m.attachments,
+           m.segments
+    FROM messages m
+    WHERE m.id = $3::text
+      AND m.room_id = $2::text
+      AND m.tenant_id = $1::text
+), withdrawn_msg_docs AS MATERIALIZED (
+    SELECT DISTINCT tm.id AS message_id,
+           tm.tenant_id,
+           tm.room_id AS message_room_id,
+           tm.membership_room_id,
+           tm.created_at AS message_created_at,
+           tm.room_seq AS message_room_seq,
+           doc_ref.document_id
+    FROM target_message tm
+    CROSS JOIN LATERAL (
+        SELECT elem->>'document_id' AS document_id
+        FROM jsonb_array_elements(tm.attachments) elem
+        WHERE tm.attachments <> '[]'::jsonb
+          AND COALESCE(elem->>'document_id', '') <> ''
+        UNION
+        SELECT seg->>'document_id' AS document_id
+        FROM jsonb_array_elements(tm.segments) seg
+        WHERE COALESCE(seg->>'document_id', '') <> ''
+    ) doc_ref
+), revoked_bindings AS (
+    UPDATE document_context_bindings b
+    SET status = 'suspended',
+        access_epoch = b.access_epoch + 1,
+        updated_at = clock_timestamp()
+    FROM withdrawn_msg_docs wmd
+    WHERE b.tenant_id = wmd.tenant_id
+      AND b.document_id = wmd.document_id
+      AND b.binding_kind = 'room'
+      AND b.status = 'active'
+      AND b.room_id IN (wmd.message_room_id, wmd.membership_room_id)
+      AND b.role <> 'viewer'
+      AND NOT EXISTS (
+          SELECT 1
+          FROM document_events de
+          WHERE de.tenant_id = b.tenant_id
+            AND de.document_id = b.document_id
+            AND de.event_type = 'document.binding_updated'
+            AND de.resource_kind = 'binding_context'
+            AND de.resource_id LIKE ('room_standalone:' || b.room_id || '|%')
+            AND NOT EXISTS (
+                SELECT 1
+                FROM document_events rev
+                WHERE rev.tenant_id = de.tenant_id
+                  AND rev.document_id = de.document_id
+                  AND rev.sequence > de.sequence
+                  AND (
+                      rev.event_type = 'document.trashed'
+                      OR (
+                          rev.event_type = 'document.binding_updated'
+                          AND rev.resource_kind = 'binding_context'
+                          AND rev.resource_id LIKE ('room_removed:' || b.room_id || '|%')
+                      )
+                  )
+            )
+      )
+      AND NOT (
+          b.access_epoch = 1
+          AND b.updated_at < wmd.message_created_at
+          AND (
+              b.role = 'editor'
+              OR EXISTS (
+                  SELECT 1 FROM documents d
+                  WHERE d.id = b.document_id
+                    AND d.tenant_id = b.tenant_id
+                    AND d.owner_actor_kind = 'agent'
+              )
+          )
+          AND EXISTS (
+              SELECT 1 FROM document_events de
+              WHERE de.tenant_id = b.tenant_id
+                AND de.document_id = b.document_id
+                AND de.event_type = 'document.created'
+                AND de.occurred_at < wmd.message_created_at
+          )
+          AND NOT EXISTS (
+              SELECT 1
+              FROM room_events upload_evt
+              JOIN rooms upload_room
+                ON upload_room.id = upload_evt.room_id
+               AND upload_room.tenant_id = upload_evt.tenant_id
+              WHERE upload_evt.tenant_id = b.tenant_id
+                AND upload_evt.event_type = 'document.created'
+                AND upload_evt.resource_id = b.document_id
+                AND (upload_room.id = b.room_id OR upload_room.parent_room_id = b.room_id)
+          )
+          AND NOT EXISTS (
+              SELECT 1 FROM document_events msg_bind
+              WHERE msg_bind.tenant_id = b.tenant_id
+                AND msg_bind.document_id = b.document_id
+                AND msg_bind.event_type = 'document.binding_updated'
+                AND msg_bind.resource_kind = 'binding_context'
+                AND msg_bind.resource_id LIKE ('room_message_attachment:' || b.room_id || '|%')
+          )
+          AND NOT EXISTS (
+              SELECT 1 FROM document_events tr
+              WHERE tr.tenant_id = b.tenant_id
+                AND tr.document_id = b.document_id
+                AND tr.event_type = 'document.trashed'
+          )
+      )
+      AND NOT EXISTS (
+          SELECT 1
+          FROM rooms scope_room
+          JOIN messages other
+            ON other.tenant_id = b.tenant_id
+           AND other.room_id = scope_room.id
+           AND other.id <> wmd.message_id
+          WHERE scope_room.tenant_id = b.tenant_id
+            AND (scope_room.id = b.room_id OR scope_room.parent_room_id = b.room_id)
+            AND (
+                (other.attachments <> '[]'::jsonb
+                 AND other.attachments @> jsonb_build_array(jsonb_build_object('document_id', b.document_id)))
+                OR other.segments @> jsonb_build_array(jsonb_build_object('document_id', b.document_id))
+            )
+            AND NOT EXISTS (
+                SELECT 1 FROM agent_runtime_inputs withdrawn
+                WHERE withdrawn.source_kind = 'inbox'
+                  AND withdrawn.source_message_id = other.id
+                  AND withdrawn.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb
+                  AND NOT EXISTS (
+                      SELECT 1 FROM agent_runtime_inputs remaining
+                      WHERE remaining.source_kind = 'inbox'
+                        AND remaining.source_message_id = withdrawn.source_message_id
+                        AND (remaining.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb) IS NOT TRUE
+                  )
+            )
+      )
+    RETURNING b.document_id
+), bumped_permission_counts AS (
+    UPDATE document_permission_counts counts
+    SET permission_count = counts.permission_count + 1
+    WHERE counts.document_id IN (SELECT DISTINCT document_id FROM revoked_bindings)
+), affected AS (
+    UPDATE messages m
+    SET context_message_ids=array_remove(m.context_message_ids, $3::text),
+        reply_to_message_id=nullif(m.reply_to_message_id, $3::text)
+    WHERE m.tenant_id=$1::text AND m.room_id=$2::text
+      AND ($3::text=ANY(m.context_message_ids) OR m.reply_to_message_id=$3::text)
+    RETURNING m.id
+), events AS (
+    UPDATE room_events e
+    SET payload=jsonb_set(e.payload,'{message}',
+        ((e.payload->'message') - 'context_messages' - 'reply_to_message_id')
+        || CASE WHEN e.payload#>>'{message,reply_to_message_id}'<>$3::text
+                THEN jsonb_build_object('reply_to_message_id', e.payload#>>'{message,reply_to_message_id}') ELSE '{}'::jsonb END
+        || coalesce((SELECT jsonb_build_object('context_messages',jsonb_agg(item.value ORDER BY item.ord))
+            FROM jsonb_array_elements(e.payload#>'{message,context_messages}') WITH ORDINALITY item(value,ord)
+            WHERE item.value->>'message_id'<>$3::text HAVING count(*)>0),'{}'::jsonb))
+    WHERE e.event_type='message.created' AND e.room_id=$2::text
+      AND e.tenant_id=$1::text AND e.resource_id IN (SELECT id FROM affected)
+), uploads AS (
+    -- Hide upload announcement events created in the same transaction as this
+    -- Message while preserving the owner's Document and version rows.
+    UPDATE room_events e SET payload='{"kind":"message.hidden"}'::jsonb
+    FROM target_message m
+    JOIN room_events published ON published.room_id=m.room_id AND published.room_seq=m.room_seq
+    WHERE e.room_id=m.room_id AND e.tenant_id=m.tenant_id AND e.actor_id=m.author_actor_id
+      AND e.event_type='document.created' AND e.occurred_at=published.occurred_at
+      AND m.attachments @> jsonb_build_array(jsonb_build_object('document_id',e.resource_id))
+), pins AS (
+    DELETE FROM message_pins WHERE tenant_id=$1::text
+      AND room_id=$2::text AND message_id=$3::text
+), reactions AS (
+    DELETE FROM message_reactions WHERE tenant_id=$1::text
+      AND room_id=$2::text AND message_id=$3::text
+)
+UPDATE room_events SET payload='{"kind":"message.hidden"}'::jsonb
+WHERE tenant_id=$1::text AND room_id=$2::text
+  AND event_type IN ('message.created','message.reactions.changed')
+  AND resource_id=$3::text
+`
+
+type RemoveWithdrawnMessageReferencesParams struct {
+	TenantID  string `json:"tenant_id"`
+	RoomID    string `json:"room_id"`
+	MessageID string `json:"message_id"`
+}
+
+// Serialized with new Messages by the delivery Room lock. Frozen Inbox
+// notifications carry only context IDs. Event replay also has inline previews.
+// Room document bindings backed solely by the withdrawn Message are suspended
+// so other Room members lose access, while the Document, its versions, and
+// bindings backed by another visible Message or standalone Room share stay.
+func (q *Queries) RemoveWithdrawnMessageReferences(ctx context.Context, arg RemoveWithdrawnMessageReferencesParams) error {
+	_, err := q.db.Exec(ctx, removeWithdrawnMessageReferences, arg.TenantID, arg.RoomID, arg.MessageID)
+	return err
+}
+
+const replaceRoomQuoteInput = `-- name: ReplaceRoomQuoteInput :exec
+UPDATE agent_runtime_inputs SET payload=$1::jsonb,
+    payload_hash=$2::bytea,updated_at=clock_timestamp()
+WHERE context_key=$3::text AND input_id=$4::text
+`
+
+type ReplaceRoomQuoteInputParams struct {
+	Payload     []byte `json:"payload"`
+	PayloadHash []byte `json:"payload_hash"`
+	ContextKey  string `json:"context_key"`
+	InputID     string `json:"input_id"`
+}
+
+func (q *Queries) ReplaceRoomQuoteInput(ctx context.Context, arg ReplaceRoomQuoteInputParams) error {
+	_, err := q.db.Exec(ctx, replaceRoomQuoteInput,
+		arg.Payload,
+		arg.PayloadHash,
+		arg.ContextKey,
+		arg.InputID,
+	)
+	return err
+}
+
+const visibleReplyTarget = `-- name: VisibleReplyTarget :one
+SELECT EXISTS (
+    SELECT 1 FROM messages m
+    WHERE m.id=$1::text AND m.room_id=$2::text
+      AND m.tenant_id=$3::text AND m.message_kind<>'room_notice'
+      AND NOT EXISTS (
+          SELECT 1 FROM agent_runtime_inputs withdrawn
+          WHERE withdrawn.source_kind='inbox' AND withdrawn.source_message_id=m.id
+            AND withdrawn.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb
+            AND NOT EXISTS (
+                SELECT 1 FROM agent_runtime_inputs remaining
+                WHERE remaining.source_kind='inbox' AND remaining.source_message_id=withdrawn.source_message_id
+                  AND (remaining.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb) IS NOT TRUE
+            )
+      )
+)::boolean
+`
+
+type VisibleReplyTargetParams struct {
+	MessageID string `json:"message_id"`
+	RoomID    string `json:"room_id"`
+	TenantID  string `json:"tenant_id"`
+}
+
+func (q *Queries) VisibleReplyTarget(ctx context.Context, arg VisibleReplyTargetParams) (bool, error) {
+	row := q.db.QueryRow(ctx, visibleReplyTarget, arg.MessageID, arg.RoomID, arg.TenantID)
+	var column_1 bool
+	err := row.Scan(&column_1)
+	return column_1, err
 }

@@ -1,8 +1,11 @@
 package meetingworkspace
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
+	"math/bits"
 	"slices"
 	"strings"
 	"time"
@@ -16,6 +19,20 @@ import (
 const (
 	// MaxSegmentTextRunes bounds a single transcript segment's text length.
 	MaxSegmentTextRunes = 20_000
+	// MaxTranscriptSegments bounds the total number of segments a transcript
+	// revision may grow to via split_segment operations.
+	MaxTranscriptSegments = 2_000
+	// MaxTranscriptTotalRunes bounds total text runes across all segments in a
+	// transcript revision to prevent edit/split amplification DoS.
+	MaxTranscriptTotalRunes = 1_000_000
+	// MaxTranscriptTotalSourceRefs bounds total source_segment_ids entries across
+	// all segments to prevent merge-then-split metadata amplification DoS.
+	MaxTranscriptTotalSourceRefs = 20_000
+	// MaxMergeSegments bounds how many segments one merge_segments request may combine.
+	MaxMergeSegments = 200
+	// MaxTranscriptRevisionBytes bounds the serialized JSON size of a stored
+	// transcript revision as defense-in-depth before persistence.
+	MaxTranscriptRevisionBytes = 4 << 20
 )
 
 // ErrInvalidTranscriptEdit reports a structurally invalid transcript edit,
@@ -220,15 +237,20 @@ func ApplyTranscriptEdit(
 	original []StoredSegment,
 	input TranscriptEditInput,
 ) ([]StoredSegment, bool, error) {
-	working := make([]StoredSegment, len(current))
-	for i, seg := range current {
-		copied := seg
-		copied.SourceSegmentIDs = append([]string(nil), seg.SourceSegmentIDs...)
-		if len(seg.MergedFromIDs) > 0 {
-			copied.MergedFromIDs = append([]string(nil), seg.MergedFromIDs...)
-		}
-		working[i] = copied
+	if input.Operation == "split_segment" && len(current) >= MaxTranscriptSegments {
+		return nil, false, fmt.Errorf("%w: transcript segment limit (%d) reached", ErrInvalidTranscriptEdit, MaxTranscriptSegments)
 	}
+	if input.Operation == "merge_segments" && (len(input.SegmentIDs) < 2 || len(input.SegmentIDs) > MaxMergeSegments || len(input.SegmentIDs) > len(current)) {
+		return nil, false, fmt.Errorf("%w: merge requires between 2 and %d adjacent segment_ids", ErrInvalidTranscriptEdit, MaxMergeSegments)
+	}
+	if input.Operation == "reset_to_original" {
+		if err := validateTranscriptAggregateCaps(original); err != nil {
+			return nil, false, err
+		}
+		return cloneStoredSegments(original), false, nil
+	}
+
+	working := cloneStoredSegments(current)
 
 	switch input.Operation {
 	case "edit_text":
@@ -237,8 +259,14 @@ func ApplyTranscriptEdit(
 			return nil, false, fmt.Errorf("%w: segment %q not found", ErrInvalidTranscriptEdit, input.SegmentID)
 		}
 		text := strings.TrimSpace(input.Text)
-		if text == "" || utf8.RuneCountInString(text) > MaxSegmentTextRunes {
+		newRunes := utf8.RuneCountInString(text)
+		if text == "" || newRunes > MaxSegmentTextRunes {
 			return nil, false, fmt.Errorf("%w: text must be 1..%d characters", ErrInvalidTranscriptEdit, MaxSegmentTextRunes)
+		}
+		totalRunes, _ := transcriptTotals(working)
+		oldRunes := utf8.RuneCountInString(working[idx].Text)
+		if totalRunes-oldRunes+newRunes > MaxTranscriptTotalRunes {
+			return nil, false, fmt.Errorf("%w: transcript total text limit (%d characters) exceeded", ErrInvalidTranscriptEdit, MaxTranscriptTotalRunes)
 		}
 		working[idx].Text = text
 		working[idx].Edited = true
@@ -251,30 +279,38 @@ func ApplyTranscriptEdit(
 		}
 		firstText := strings.TrimSpace(input.FirstText)
 		secondText := strings.TrimSpace(input.SecondText)
+		firstRunes := utf8.RuneCountInString(firstText)
+		secondRunes := utf8.RuneCountInString(secondText)
 		if firstText == "" || secondText == "" ||
-			utf8.RuneCountInString(firstText) > MaxSegmentTextRunes ||
-			utf8.RuneCountInString(secondText) > MaxSegmentTextRunes {
+			firstRunes > MaxSegmentTextRunes ||
+			secondRunes > MaxSegmentTextRunes {
 			return nil, false, fmt.Errorf("%w: split requires non-empty first_text and second_text", ErrInvalidTranscriptEdit)
 		}
 		target := working[idx]
-		if target.EndOffsetMS-target.StartOffsetMS < 2 {
+		totalRunes, totalSourceRefs := transcriptTotals(working)
+		targetRunes := utf8.RuneCountInString(target.Text)
+		if totalRunes-targetRunes+firstRunes+secondRunes > MaxTranscriptTotalRunes {
+			return nil, false, fmt.Errorf("%w: transcript total text limit (%d characters) exceeded", ErrInvalidTranscriptEdit, MaxTranscriptTotalRunes)
+		}
+		if totalSourceRefs+len(target.SourceSegmentIDs) > MaxTranscriptTotalSourceRefs {
+			return nil, false, fmt.Errorf("%w: transcript source reference limit (%d) exceeded", ErrInvalidTranscriptEdit, MaxTranscriptTotalSourceRefs)
+		}
+		if target.StartOffsetMS < 0 || target.EndOffsetMS < 0 || target.EndOffsetMS <= target.StartOffsetMS {
+			return nil, false, fmt.Errorf("%w: segment timestamps are invalid", ErrInvalidTranscriptEdit)
+		}
+		duration := uint64(target.EndOffsetMS) - uint64(target.StartOffsetMS)
+		if duration < 2 {
 			return nil, false, fmt.Errorf("%w: segment duration is too short to split", ErrInvalidTranscriptEdit)
 		}
 		var splitMS int64
 		if input.SplitOffsetMS != nil {
 			splitMS = *input.SplitOffsetMS
 		} else {
-			firstLen := int64(utf8.RuneCountInString(firstText))
-			totalLen := firstLen + int64(utf8.RuneCountInString(secondText))
-			duration := target.EndOffsetMS - target.StartOffsetMS
-			offset := (duration * firstLen) / totalLen
-			if offset <= 0 {
-				offset = 1
-			}
-			if offset >= duration {
-				offset = duration - 1
-			}
-			splitMS = target.StartOffsetMS + offset
+			firstLen := uint64(firstRunes)
+			totalLen := firstLen + uint64(secondRunes)
+			offset := proportionalSplitOffset(duration, firstLen, totalLen)
+			// Safe because 1 <= offset < duration and StartOffsetMS + duration == EndOffsetMS <= math.MaxInt64.
+			splitMS = int64(uint64(target.StartOffsetMS) + offset)
 		}
 		if splitMS <= target.StartOffsetMS || splitMS >= target.EndOffsetMS {
 			return nil, false, fmt.Errorf("%w: split_offset_ms must be strictly between %d and %d", ErrInvalidTranscriptEdit, target.StartOffsetMS, target.EndOffsetMS)
@@ -324,13 +360,16 @@ func ApplyTranscriptEdit(
 		return next, true, nil
 
 	case "merge_segments":
-		if len(input.SegmentIDs) < 2 {
-			return nil, false, fmt.Errorf("%w: merge requires at least two adjacent segment_ids", ErrInvalidTranscriptEdit)
+		indexByID := make(map[string]int, len(working))
+		for i, seg := range working {
+			if _, exists := indexByID[seg.ID]; !exists {
+				indexByID[seg.ID] = i
+			}
 		}
 		indices := make([]int, len(input.SegmentIDs))
 		for i, id := range input.SegmentIDs {
-			idx := findSegmentIndex(working, id)
-			if idx < 0 {
+			idx, ok := indexByID[id]
+			if !ok {
 				return nil, false, fmt.Errorf("%w: segment %q not found", ErrInvalidTranscriptEdit, id)
 			}
 			indices[i] = idx
@@ -346,11 +385,22 @@ func ApplyTranscriptEdit(
 		speakerID := working[firstIdx].SpeakerID
 		captureSegID := working[firstIdx].CaptureSegmentID
 		captureSegIdx := working[firstIdx].CaptureSegmentIndex
+		mergedStart := working[firstIdx].StartOffsetMS
+		mergedEnd := working[firstIdx].EndOffsetMS
 		var textParts []string
 		var sourceIDs []string
 		var mergedIDs []string
 		for idx := firstIdx; idx <= lastIdx; idx++ {
 			seg := working[idx]
+			if seg.StartOffsetMS < 0 || seg.EndOffsetMS < 0 || seg.EndOffsetMS < seg.StartOffsetMS {
+				return nil, false, fmt.Errorf("%w: segment %q has invalid timestamps", ErrInvalidTranscriptEdit, seg.ID)
+			}
+			if idx > firstIdx && seg.StartOffsetMS < working[idx-1].StartOffsetMS {
+				return nil, false, fmt.Errorf("%w: merged segment timestamps must be monotonic", ErrInvalidTranscriptEdit)
+			}
+			if seg.EndOffsetMS > mergedEnd {
+				mergedEnd = seg.EndOffsetMS
+			}
 			if seg.SpeakerID != speakerID {
 				return nil, false, fmt.Errorf("%w: cannot merge segments with different speakers (%q vs %q)", ErrInvalidTranscriptEdit, speakerID, seg.SpeakerID)
 			}
@@ -365,6 +415,9 @@ func ApplyTranscriptEdit(
 				}
 			}
 		}
+		if mergedStart < 0 || mergedEnd < mergedStart {
+			return nil, false, fmt.Errorf("%w: merged segment timestamps are invalid", ErrInvalidTranscriptEdit)
+		}
 		mergedText := strings.TrimSpace(strings.Join(textParts, " "))
 		if utf8.RuneCountInString(mergedText) > MaxSegmentTextRunes {
 			return nil, false, fmt.Errorf("%w: merged segment exceeds max text length", ErrInvalidTranscriptEdit)
@@ -372,8 +425,8 @@ func ApplyTranscriptEdit(
 		merged := StoredSegment{
 			ID:                  idgen.New("tseg"),
 			SourceSegmentIDs:    sourceIDs,
-			StartOffsetMS:       working[firstIdx].StartOffsetMS,
-			EndOffsetMS:         working[lastIdx].EndOffsetMS,
+			StartOffsetMS:       mergedStart,
+			EndOffsetMS:         mergedEnd,
 			SpeakerID:           speakerID,
 			Text:                mergedText,
 			Edited:              true,
@@ -400,18 +453,70 @@ func ApplyTranscriptEdit(
 		working[idx].Edited = true
 		return working, true, nil
 
-	case "reset_to_original":
-		reset := make([]StoredSegment, len(original))
-		for i, seg := range original {
-			copied := seg
-			copied.SourceSegmentIDs = append([]string(nil), seg.SourceSegmentIDs...)
-			reset[i] = copied
-		}
-		return reset, false, nil
-
 	default:
 		return nil, false, fmt.Errorf("%w: unsupported operation %q", ErrInvalidTranscriptEdit, input.Operation)
 	}
+}
+
+func cloneStoredSegments(segments []StoredSegment) []StoredSegment {
+	out := make([]StoredSegment, len(segments))
+	for i, seg := range segments {
+		copied := seg
+		copied.SourceSegmentIDs = append([]string(nil), seg.SourceSegmentIDs...)
+		if len(seg.MergedFromIDs) > 0 {
+			copied.MergedFromIDs = append([]string(nil), seg.MergedFromIDs...)
+		}
+		out[i] = copied
+	}
+	return out
+}
+
+func validateTranscriptAggregateCaps(segments []StoredSegment) error {
+	if len(segments) > MaxTranscriptSegments {
+		return fmt.Errorf("%w: transcript segment limit (%d) exceeded", ErrInvalidTranscriptEdit, MaxTranscriptSegments)
+	}
+	totalRunes, totalSourceRefs := transcriptTotals(segments)
+	if totalRunes > MaxTranscriptTotalRunes {
+		return fmt.Errorf("%w: transcript total text limit (%d characters) exceeded", ErrInvalidTranscriptEdit, MaxTranscriptTotalRunes)
+	}
+	if totalSourceRefs > MaxTranscriptTotalSourceRefs {
+		return fmt.Errorf("%w: transcript source reference limit (%d) exceeded", ErrInvalidTranscriptEdit, MaxTranscriptTotalSourceRefs)
+	}
+	return nil
+}
+
+// proportionalSplitOffset computes floor((duration * firstLen) / totalLen)
+// using 128-bit unsigned arithmetic and clamps the result into [1, duration-1].
+// Callers must pass duration >= 2 and 1 <= firstLen < totalLen.
+func proportionalSplitOffset(duration, firstLen, totalLen uint64) uint64 {
+	hi, lo := bits.Mul64(duration, firstLen)
+	quo, _ := bits.Div64(hi, lo, totalLen)
+	if quo == 0 {
+		return 1
+	}
+	if quo >= duration {
+		return duration - 1
+	}
+	return quo
+}
+
+func transcriptTotals(segments []StoredSegment) (totalRunes int, totalSourceRefs int) {
+	for _, seg := range segments {
+		totalRunes += utf8.RuneCountInString(seg.Text)
+		totalSourceRefs += len(seg.SourceSegmentIDs)
+	}
+	return totalRunes, totalSourceRefs
+}
+
+func saturatingSubNonNegative(value, base int64) int64 {
+	if value <= base {
+		return 0
+	}
+	diff := uint64(value) - uint64(base)
+	if diff > math.MaxInt64 {
+		return math.MaxInt64
+	}
+	return int64(diff)
 }
 
 func findSegmentIndex(segments []StoredSegment, id string) int {
@@ -440,8 +545,8 @@ func RenderResolvedTranscriptMarkdown(segments []ResolvedSegment, baseOffsetMS i
 			fmt.Fprintf(&out, "--- Resumed Capture Segment %d ---\n\n", seg.CaptureSegmentIndex)
 		}
 		prevCaptureSeg = seg.CaptureSegmentIndex
-		startMS := max(int64(0), seg.StartOffsetMS-baseOffsetMS)
-		endMS := max(startMS, seg.EndOffsetMS-baseOffsetMS)
+		startMS := saturatingSubNonNegative(seg.StartOffsetMS, baseOffsetMS)
+		endMS := max(startMS, saturatingSubNonNegative(seg.EndOffsetMS, baseOffsetMS))
 		out.WriteString(formatTranscriptRange(startMS, endMS))
 		out.WriteString(" ")
 		if label := strings.TrimSpace(seg.SpeakerName); label != "" {
@@ -473,8 +578,8 @@ func RenderOriginalTranscriptMarkdown(segments []StoredSegment, baseOffsetMS int
 			fmt.Fprintf(&out, "--- Resumed Capture Segment %d ---\n\n", seg.CaptureSegmentIndex)
 		}
 		prevCaptureSeg = seg.CaptureSegmentIndex
-		startMS := max(int64(0), seg.StartOffsetMS-baseOffsetMS)
-		endMS := max(startMS, seg.EndOffsetMS-baseOffsetMS)
+		startMS := saturatingSubNonNegative(seg.StartOffsetMS, baseOffsetMS)
+		endMS := max(startMS, saturatingSubNonNegative(seg.EndOffsetMS, baseOffsetMS))
 		out.WriteString(formatTranscriptRange(startMS, endMS))
 		out.WriteString(" ")
 		if label := voicetranscription.SpeakerLabel(seg.SpeakerID); label != "" {
@@ -488,6 +593,58 @@ func RenderOriginalTranscriptMarkdown(segments []StoredSegment, baseOffsetMS int
 		out.WriteString("No speech was recognized.\n")
 	}
 	return strings.TrimRight(out.String(), "\n") + "\n"
+}
+
+// EncodeTranscriptRevisionSegments encodes transcript revision segments to
+// JSON and enforces the 4 MiB payload cap (accounting for JSON escaping such
+// as HTML-escaped `<`, `>`, and `&`).
+func EncodeTranscriptRevisionSegments(segments []StoredSegment) ([]byte, error) {
+	encoded, err := json.Marshal(segments)
+	if err != nil {
+		return nil, fmt.Errorf("encode transcript revision: %w", err)
+	}
+	if len(encoded) > MaxTranscriptRevisionBytes {
+		return nil, fmt.Errorf("%w: transcript revision exceeds max payload size", ErrInvalidTranscriptEdit)
+	}
+	return encoded, nil
+}
+
+// IsResetToOriginalNoOp reports whether reset_to_original is a true no-op.
+// When revisionVersion == 0, no persisted revision row exists so reads already
+// serve live original segments directly. When a persisted clean revision row
+// exists (revisionVersion > 0 && !hasEdits), reset_to_original is a no-op ONLY
+// when the persisted segments still deeply equal the live original segments
+// (otherwise appended speech or ASR recovery requires refreshing the snapshot).
+func IsResetToOriginalNoOp(revisionVersion int, hasEdits bool, current, original []StoredSegment) bool {
+	if revisionVersion == 0 {
+		return true
+	}
+	if hasEdits {
+		return false
+	}
+	return storedSegmentsEqual(current, original)
+}
+
+func storedSegmentsEqual(a, b []StoredSegment) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].ID != b[i].ID ||
+			a[i].StartOffsetMS != b[i].StartOffsetMS ||
+			a[i].EndOffsetMS != b[i].EndOffsetMS ||
+			a[i].SpeakerID != b[i].SpeakerID ||
+			a[i].Text != b[i].Text ||
+			a[i].Edited != b[i].Edited ||
+			a[i].SplitFromID != b[i].SplitFromID ||
+			a[i].CaptureSegmentID != b[i].CaptureSegmentID ||
+			a[i].CaptureSegmentIndex != b[i].CaptureSegmentIndex ||
+			!slices.Equal(a[i].SourceSegmentIDs, b[i].SourceSegmentIDs) ||
+			!slices.Equal(a[i].MergedFromIDs, b[i].MergedFromIDs) {
+			return false
+		}
+	}
+	return true
 }
 
 func transcriptHeading(generatedAt time.Time) string {

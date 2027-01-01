@@ -110,9 +110,16 @@ func (s *Service) ConnectLocalComputer(ctx context.Context, input ConnectLocalCo
 		}
 		placements := make([]RunnerPlacement, len(rows))
 		for index, placement := range rows {
+			ownerActorID := placement.CreatedByActorID
+			if placement.RepresentedHumanActorID.Valid && placement.RepresentedHumanActorID.String != "" {
+				ownerActorID = placement.RepresentedHumanActorID.String
+			}
+			if placement.UserArtifactOwnerActorID.Valid && placement.UserArtifactOwnerActorID.String != "" {
+				ownerActorID = placement.UserArtifactOwnerActorID.String
+			}
 			placements[index] = RunnerPlacement{
 				AgentID: placement.AgentManagementID, ActorID: placement.ActorID, TenantID: placement.TenantID,
-				OwnerActorID: placement.CreatedByActorID, RuntimeType: placement.LocalRuntimeType,
+				OwnerActorID: ownerActorID, RuntimeType: placement.LocalRuntimeType,
 				Model: placement.RuntimeModel, ReasoningEffort: placement.RuntimeReasoningEffort.String,
 				WorkspaceGrantID: placement.WorkspaceGrantID, AssignmentRevision: placement.AssignmentRevision,
 			}
@@ -136,6 +143,9 @@ func (s *Service) TouchLocalComputer(ctx context.Context, input TouchLocalComput
 	if s == nil || s.pool == nil || !validComputerID(input.ComputerID) ||
 		!slices.Contains([]string{"online", "offline", "upgrade_required"}, input.Status) || input.SeenAt.IsZero() ||
 		len(input.DaemonVersion) > 64 || len(input.RecommendedVersion) > 64 {
+		return LocalComputer{}, ErrInvalid
+	}
+	if len(input.PluginInventory) > 0 && len(input.RuntimeDiagnostics) == 0 {
 		return LocalComputer{}, ErrInvalid
 	}
 	var runtimes, diagnostics []byte
@@ -163,7 +173,8 @@ func (s *Service) TouchLocalComputer(ctx context.Context, input TouchLocalComput
 			return computer, nil, err
 		}
 		row, err := queries.TouchAgentRuntimeLocalComputer(ctx, store.TouchAgentRuntimeLocalComputerParams{
-			Status: input.Status, RuntimeInventory: runtimes, RuntimeDiagnostics: diagnostics,
+			Status: input.Status, RuntimeInventory: runtimes,
+			RuntimeDiagnostics: diagnostics, PluginInventory: input.PluginInventory,
 			DaemonVersion: optionalText(input.DaemonVersion), RecommendedVersion: optionalText(input.RecommendedVersion),
 			ActiveOperations: optionalInt4(input.ActiveOperations), LastSeenAt: timestamptz(input.SeenAt),
 			ComputerID: input.ComputerID,
@@ -214,6 +225,7 @@ func localComputerChanged(previous, current store.RuntimeLocalComputer) (bool, e
 		}
 	}
 	return previous.DisplayName != current.DisplayName || previous.Status != current.Status ||
+		!bytes.Equal(previous.PluginInventory, current.PluginInventory) ||
 		previous.Platform != current.Platform ||
 		previous.DaemonVersion != current.DaemonVersion || previous.RecommendedVersion != current.RecommendedVersion ||
 		previous.ActiveOperations != current.ActiveOperations, nil
@@ -221,16 +233,18 @@ func localComputerChanged(previous, current store.RuntimeLocalComputer) (bool, e
 
 // markLocalComputersOffline records that no Computer is connected: a newly
 // started Agent Service process holds no Runner connection.
-func markLocalComputersOffline(ctx context.Context, queries *store.Queries) error {
+func markLocalComputersOffline(ctx context.Context, queries *store.Queries) ([]string, error) {
 	computers, err := queries.MarkAgentRuntimeLocalComputersOffline(ctx)
 	if err != nil {
-		return err
+		return nil, err
 	}
+	ids := make([]string, len(computers))
 	owners := make([]LocalComputerOwner, len(computers))
 	for index, computer := range computers {
+		ids[index] = computer.ComputerID
 		owners[index] = LocalComputerOwner{TenantID: computer.OwnerTenantID, OwnerActorID: computer.OwnerActorID}
 	}
-	return publishLocalComputerChanges(ctx, queries, owners...)
+	return ids, publishLocalComputerChanges(ctx, queries, owners...)
 }
 
 func (s *Service) RemoveLocalComputer(ctx context.Context, input LocalComputerCredentialInput) (string, error) {
@@ -412,8 +426,10 @@ func purgeAndRemoveLocalComputer(ctx context.Context, queries *store.Queries, co
 	if err := queries.DeleteLocalComputerTtsSnapshot(ctx, computerID); err != nil {
 		return err
 	}
-	_, err := queries.RemoveAgentRuntimeLocalComputer(ctx, computerID)
-	return err
+	if _, err := queries.RemoveAgentRuntimeLocalComputer(ctx, computerID); err != nil {
+		return err
+	}
+	return queries.RetireComputerChannels(ctx, computerID)
 }
 
 func (s *Service) ConsumeLocalComputerEnrollment(ctx context.Context, input ConsumeLocalComputerEnrollmentInput) (ConsumeLocalComputerEnrollmentResult, error) {
@@ -670,7 +686,7 @@ func canonicalJSONArray(raw json.RawMessage) ([]byte, error) {
 
 // IsSupportedLocalRuntimeType excludes historical providers from active reads and admission.
 func IsSupportedLocalRuntimeType(runtimeType string) bool {
-	return slices.Contains([]string{"codex", "claude", "pi", "antigravity", "gemini", "cursor", "opencode", "hermes", "dsh"}, runtimeType)
+	return slices.Contains([]string{"codex", "claude", "pi", "antigravity", "gemini", "cursor", "opencode", "hermes", "dsh", "acp"}, runtimeType)
 }
 
 func localComputerEnrollmentFromRow(row store.LocalComputerEnrollment) (LocalComputerEnrollment, error) {

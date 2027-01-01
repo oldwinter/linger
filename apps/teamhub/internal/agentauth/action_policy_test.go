@@ -16,8 +16,8 @@ func TestActionPolicyTableInvariantsAndDefensiveCopy(t *testing.T) {
 	t.Parallel()
 
 	all := AllActionPolicies()
-	if len(all) != 235 {
-		t.Fatalf("expected 235 actions in policy table, got %d", len(all))
+	if len(all) != 262 {
+		t.Fatalf("expected 262 actions in policy table, got %d", len(all))
 	}
 	if policy, ok := LookupActionPolicy("whoami_capabilities"); !ok || policy.Tier != ActionTierA || !policy.ReadOnlySweepAllowed || !policy.TaskContextAllowed || policy.ExternalNonOwnerAllowed || !policy.GeneralAgentAllowed || policy.RequiresConfirmationCard || policy.Stage1SensitiveWrite {
 		t.Fatalf("unexpected whoami_capabilities policy: ok=%v policy=%+v", ok, policy)
@@ -87,6 +87,10 @@ func TestActionPolicyTableInvariantsAndDefensiveCopy(t *testing.T) {
 	for _, anotherMeOnlyRead := range []string{
 		"inbox_needs_you_list",
 		"wiki_preview", "wiki_graph", "wiki_annotations_list", "wiki_memory_list", "wiki_memory_get",
+		"gallery_list",
+		"library_docs_search", "library_storage_summary", "library_trash_list",
+		"meetings_memo_get", "meetings_transcript_get",
+		"meetings_preferences_get", "meetings_templates_list",
 	} {
 		if policy, ok := LookupActionPolicy(anotherMeOnlyRead); !ok || policy.Tier != ActionTierA || !policy.ReadOnlySweepAllowed || policy.TaskContextAllowed || policy.ExternalNonOwnerAllowed || policy.GeneralAgentAllowed || policy.RequiresConfirmationCard {
 			t.Fatalf("unexpected AnotherMe-only Tier A policy for %q: ok=%v policy=%+v", anotherMeOnlyRead, ok, policy)
@@ -142,12 +146,16 @@ func TestActionPolicyTableInvariantsAndDefensiveCopy(t *testing.T) {
 		"wiki_refresh", "wiki_annotations_add", "wiki_annotations_update",
 		"alchemy_tickets_generate", "alchemy_tickets_update", "alchemy_flashback_act", "alchemy_undercurrents_act",
 		"briefing_tts_speak", "briefing_barge_in", "briefing_generate", "briefing_transcribe", "briefing_dj_speak",
+		"gallery_hide", "gallery_restore", "gallery_restore_all",
+		"library_trash_move", "library_trash_restore",
+		"meetings_preferences_set", "meetings_templates_create", "meetings_templates_update",
+		"meetings_templates_favorite", "meetings_series_defaults_set", "meetings_series_defaults_delete",
 	} {
 		if policy, ok := LookupActionPolicy(writeAction); !ok || policy.Tier != ActionTierB || policy.ReadOnlySweepAllowed || policy.TaskContextAllowed || policy.ExternalNonOwnerAllowed || policy.GeneralAgentAllowed || !policy.Stage1SensitiveWrite || policy.RequiresConfirmationCard {
 			t.Fatalf("unexpected Tier B policy for %q: ok=%v policy=%+v", writeAction, ok, policy)
 		}
 	}
-	for _, confirmAction := range []string{"room_delete", "side_chat_delete", "wiki_annotations_delete", "widgets_create", "widgets_update", "widgets_delete", "briefing_asr_action", "briefing_tts_action"} {
+	for _, confirmAction := range []string{"room_delete", "side_chat_delete", "wiki_annotations_delete", "widgets_create", "widgets_update", "widgets_delete", "briefing_asr_action", "briefing_tts_action", "gallery_clear", "library_trash_purge", "meetings_templates_delete"} {
 		if policy, ok := LookupActionPolicy(confirmAction); !ok || policy.Tier != ActionTierC || policy.ReadOnlySweepAllowed || policy.TaskContextAllowed || policy.ExternalNonOwnerAllowed || policy.GeneralAgentAllowed || !policy.Stage1SensitiveWrite || !policy.RequiresConfirmationCard {
 			t.Fatalf("unexpected Tier C policy for %q: ok=%v policy=%+v", confirmAction, ok, policy)
 		}
@@ -962,6 +970,17 @@ func TestPersonalArtifactOwnerIsolationAndExternalNonOwnerGates(t *testing.T) {
 		"studio_snapshot", "studio_timelapse",
 		"widgets_list", "widgets_create", "widgets_update", "widgets_delete",
 		"inbox_needs_you_list", "inbox_needs_you_snooze", "inbox_needs_you_unsnooze",
+		"gallery_list", "gallery_hide", "gallery_restore", "gallery_restore_all", "gallery_clear",
+		"library_docs_search", "library_storage_summary", "library_trash_list",
+		"library_trash_move", "library_trash_restore",
+		"meetings_preferences_set", "meetings_templates_create", "meetings_templates_update",
+		"meetings_templates_favorite", "meetings_series_defaults_set", "meetings_series_defaults_delete", "library_trash_purge",
+		"meetings_memo_get", "meetings_memo_set", "meetings_transcript_get", "meetings_transcript_edit",
+		"meetings_speaker_set", "meetings_speaker_delete", "meetings_hide",
+		"meetings_preferences_get", "meetings_preferences_set",
+		"meetings_templates_list", "meetings_templates_create", "meetings_templates_update",
+		"meetings_templates_delete", "meetings_templates_favorite",
+		"meetings_series_defaults_set", "meetings_series_defaults_delete",
 	}
 	for _, action := range personalActions {
 		policy, ok := LookupActionPolicy(action)

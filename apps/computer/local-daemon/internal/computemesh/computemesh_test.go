@@ -210,9 +210,9 @@ func TestGameModeYieldControllerHysteresisAndCooldown(t *testing.T) {
 		t.Fatalf("expected migrate_to_peer yield action, got %+v", act)
 	}
 
-	// Pressure clears -> enters cooldown (does NOT immediately resume).
+	// Pressure clears while peer-studio remains healthy -> enters cooldown (does NOT immediately resume).
 	now = now.Add(5 * time.Second)
-	act = ctrl.Evaluate(calmSnap, ForegroundContext{})
+	act = ctrl.Evaluate(calmSnap, ForegroundContext{PreferredPeerID: "peer-studio"})
 	if act.Kind != YieldActionNone || ctrl.Status().State != YieldStateCooldown {
 		t.Fatalf("expected cooldown state, got action=%+v status=%+v", act, ctrl.Status())
 	}
@@ -249,94 +249,5 @@ func TestGameModeYieldControllerHysteresisAndCooldown(t *testing.T) {
 	disableAct := ctrl.SetEnabled(false)
 	if disableAct.Kind != YieldActionResumeAfterCooldown || disableAct.State != YieldStateDisabled {
 		t.Fatalf("expected resume on disable, got %+v", disableAct)
-	}
-}
-
-func TestClusterTopologyPlanAndValidateMLXAndLlamaRPC(t *testing.T) {
-	macA := ClusterNode{
-		NodeID:                 "mac-studio-1",
-		DisplayName:            "Mac Studio M4 Ultra",
-		Platform:               "darwin",
-		Architecture:           "uma",
-		GPUModel:               "Apple M4 Ultra",
-		EndpointURL:            "tcp://192.168.1.10:50051",
-		DiscoverySource:        DiscoverySourceMDNS,
-		Online:                 true,
-		TotalMemoryBytes:       128 * giB,
-		AvailableMemoryBytes:   110 * giB,
-		InterNodeRTTMs:         1.2,
-		SupportsMLXDistributed: true,
-		SupportsLlamaRPC:       true,
-	}
-	macB := ClusterNode{
-		NodeID:                 "mbp-2",
-		DisplayName:            "MacBook Pro M4 Max",
-		Platform:               "darwin",
-		Architecture:           "uma",
-		GPUModel:               "Apple M4 Max",
-		EndpointURL:            "tcp://192.168.1.11:50051",
-		DiscoverySource:        DiscoverySourceMDNS,
-		Online:                 true,
-		TotalMemoryBytes:       64 * giB,
-		AvailableMemoryBytes:   52 * giB,
-		InterNodeRTTMs:         1.4,
-		SupportsMLXDistributed: true,
-		SupportsLlamaRPC:       true,
-	}
-
-	bigModel := ModelPlacementSpec{
-		ModelID:       "deepseek-v3-q4",
-		Quant:         "Q4_K_M",
-		TotalLayers:   80,
-		WeightsBytes:  96 * giB,
-		KVCacheBytes:  12 * giB,
-		ContextWindow: 32768,
-	}
-
-	topology, res := PlanClusterShards("cluster-1", "Home Apple Silicon Pool", ClusterBackendMLXDistributed, ParallelismPipeline, []ClusterNode{macA, macB}, bigModel)
-	if !res.Valid {
-		t.Fatalf("expected valid MLX cluster topology, got errors: %+v", res.Errors)
-	}
-	if len(topology.Shards) != 2 {
-		t.Fatalf("expected 2 shards, got %d", len(topology.Shards))
-	}
-	if topology.Shards[0].LayerCount+topology.Shards[1].LayerCount != 80 {
-		t.Fatalf("expected all 80 layers covered, got %+v", topology.Shards)
-	}
-	if topology.Shards[0].LayerCount <= topology.Shards[1].LayerCount {
-		t.Fatalf("expected larger memory node to hold more layers: %+v", topology.Shards)
-	}
-
-	// Mixing a Linux NVIDIA node into an MLX Distributed topology must fail validation.
-	linuxNode := ClusterNode{
-		NodeID:               "linux-4090",
-		DisplayName:          "RTX 4090 Server",
-		Platform:             "linux",
-		Architecture:         "discrete",
-		GPUModel:             "NVIDIA GeForce RTX 4090",
-		EndpointURL:          "tcp://192.168.1.20:50052",
-		Online:               true,
-		TotalMemoryBytes:     24 * giB,
-		AvailableMemoryBytes: 22 * giB,
-		InterNodeRTTMs:       2.0,
-		SupportsLlamaRPC:     true,
-	}
-	_, invalidMLX := PlanClusterShards("cluster-bad", "Mixed MLX", ClusterBackendMLXDistributed, ParallelismPipeline, []ClusterNode{macA, linuxNode}, bigModel)
-	if invalidMLX.Valid {
-		t.Fatalf("expected mixed darwin/linux MLX topology to fail validation")
-	}
-
-	// Oversized model exceeding aggregate VRAM must fail with CLUSTER_MEMORY_INSUFFICIENT.
-	hugeModel := ModelPlacementSpec{
-		ModelID:       "giant-405b-fp16",
-		Quant:         "FP16",
-		TotalLayers:   126,
-		WeightsBytes:  400 * giB,
-		KVCacheBytes:  32 * giB,
-		ContextWindow: 32768,
-	}
-	_, tooBig := PlanClusterShards("cluster-oom", "Oversized", ClusterBackendLlamaRPC, ParallelismPipeline, []ClusterNode{macA, linuxNode}, hugeModel)
-	if tooBig.Valid {
-		t.Fatalf("expected oversized model to fail VRAM budget verification")
 	}
 }

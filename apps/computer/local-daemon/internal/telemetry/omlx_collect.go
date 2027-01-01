@@ -70,10 +70,12 @@ func (c *Collector) sampleOMLXModelTelemetry(
 		return nil
 	}
 	apiKey := c.loopbackAPIKey(model)
+	key := baseURL + "|" + apiKey
 	client := c.getOrCreateOMLXClient(baseURL, apiKey)
 	if client == nil {
 		return nil
 	}
+	defer c.closeOMLXClientIfEvicted(key, client)
 
 	scrapeCtx, cancel := context.WithTimeout(ctx, omlxScrapeTimeout)
 	defer cancel()
@@ -98,6 +100,10 @@ func (c *Collector) sampleOMLXModelTelemetry(
 func (c *Collector) getOrCreateOMLXClient(baseURL, apiKey string) *omlxClient {
 	key := baseURL + "|" + apiKey
 	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return nil
+	}
 	if existing, ok := c.omlxClients[key]; ok {
 		c.mu.Unlock()
 		return existing
@@ -114,17 +120,50 @@ func (c *Collector) getOrCreateOMLXClient(baseURL, apiKey string) *omlxClient {
 	if err != nil {
 		return nil
 	}
+
+	var evicted []*omlxClient
 	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		client.CloseIdleConnections()
+		return nil
+	}
 	if existing, ok := c.omlxClients[key]; ok {
 		c.mu.Unlock()
+		client.CloseIdleConnections()
 		return existing
 	}
+	if c.omlxClients == nil {
+		c.omlxClients = make(map[string]*omlxClient)
+	}
 	if len(c.omlxClients) >= 16 {
+		evicted = make([]*omlxClient, 0, len(c.omlxClients))
+		for _, old := range c.omlxClients {
+			if old != nil {
+				evicted = append(evicted, old)
+			}
+		}
 		clear(c.omlxClients)
 	}
 	c.omlxClients[key] = client
 	c.mu.Unlock()
+
+	for _, old := range evicted {
+		old.CloseIdleConnections()
+	}
 	return client
+}
+
+func (c *Collector) closeOMLXClientIfEvicted(key string, client *omlxClient) {
+	if c == nil || client == nil {
+		return
+	}
+	c.mu.Lock()
+	stillCached := !c.closed && c.omlxClients[key] == client
+	c.mu.Unlock()
+	if !stillCached {
+		client.CloseIdleConnections()
+	}
 }
 
 func extractOMLXSampleFromEngineSnapshot(

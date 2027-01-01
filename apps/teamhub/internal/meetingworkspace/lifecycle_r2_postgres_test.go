@@ -994,50 +994,50 @@ func TestP2_7_8_9PreBriefHashSkipCacheSeriesInheritanceAndGuardedRestorePostgres
 	if _, err := svc.PutSeriesDefault(ctx, tenantID, actorID, seriesA, "decisions_actions", "concise", ""); err != nil {
 		t.Fatal(err)
 	}
-	// Verify BOTH ValidateManualSummaryGeneration AND ResolveQuickNotesContext inherit decisions_actions + concise!
-	prep, err := svc.ValidateManualSummaryGeneration(ctx, tenantID, actorID, meetingID, "", "", "")
+	// Verify BOTH PrepareWebSummaryRegenerateOptions AND ResolveQuickNotesContext inherit decisions_actions + concise!
+	prep, err := svc.PrepareWebSummaryRegenerateOptions(ctx, tenantID, actorID, meetingID, "", "", "")
 	if err != nil || prep.TemplateID != "decisions_actions" || prep.LengthMode != meetingworkspace.LengthModeConcise {
-		t.Fatalf("P2-8 ValidateManualSummaryGeneration failed to inherit capture.calendar_series_id: prep=%+v err=%v", prep, err)
+		t.Fatalf("P2-8 PrepareWebSummaryRegenerateOptions failed to inherit capture.calendar_series_id: prep=%+v err=%v", prep, err)
 	}
 	qnCtx, err := svc.ResolveQuickNotesContext(ctx, tenantID, actorID, meetingID)
 	if err != nil || qnCtx.Template.ID != "decisions_actions" || qnCtx.LengthMode != meetingworkspace.LengthModeConcise {
 		t.Fatalf("P2-8 ResolveQuickNotesContext failed to inherit capture.calendar_series_id without config row: tpl=%q len=%q err=%v", qnCtx.Template.ID, qnCtx.LengthMode, err)
 	}
 
-	// [P2-9] SnapshotAndCommitManualSummaryConfig updates BOTH meeting_summary_configs and capture_sessions.calendar_series_id
-	// atomically; RestoreSummaryConfig restores BOTH back to seriesA when enqueue fails!
-	prepB, err := svc.ValidateManualSummaryGeneration(ctx, tenantID, actorID, meetingID, "one_on_one", "detailed", seriesB)
-	if err != nil {
-		t.Fatal(err)
-	}
-	snap1, err := svc.SnapshotAndCommitManualSummaryConfig(ctx, tenantID, actorID, meetingID, prepB)
+	// [P2-9] PrepareWebSummaryRegenerateOptions performs ZERO DB writes (so a failed
+	// Memory enqueue never mutates capture_sessions.calendar_series_id or summary config);
+	// ConfirmWebSummaryConfig commits both atomically on pending, and out-of-order
+	// older confirms NEVER clobber a newer series.
+	prepB, err := svc.PrepareWebSummaryRegenerateOptions(ctx, tenantID, actorID, meetingID, "one_on_one", "detailed", seriesB)
 	if err != nil {
 		t.Fatal(err)
 	}
 	var curSeries string
-	if err := pool.QueryRow(ctx, `SELECT COALESCE(calendar_series_id, '') FROM capture_sessions WHERE id=$1`, meetingID).Scan(&curSeries); err != nil || curSeries != seriesB {
-		t.Fatalf("expected capture.calendar_series_id=%q after commit, got %q err=%v", seriesB, curSeries, err)
+	if err := pool.QueryRow(ctx, `SELECT COALESCE(calendar_series_id, '') FROM capture_sessions WHERE id=$1`, meetingID).Scan(&curSeries); err != nil || curSeries != seriesA {
+		t.Fatalf("P2-9 expected capture.calendar_series_id=%q unchanged after read-only prepare, got %q err=%v", seriesA, curSeries, err)
 	}
-	if err := svc.RestoreSummaryConfig(ctx, tenantID, actorID, meetingID, snap1); err != nil {
+	newerAt := time.Now().UTC().Truncate(time.Microsecond)
+	if _, err := svc.ConfirmWebSummaryConfig(ctx, tenantID, actorID, meetingID, prepB, &newerAt); err != nil {
 		t.Fatal(err)
 	}
-	if err := pool.QueryRow(ctx, `SELECT COALESCE(calendar_series_id, '') FROM capture_sessions WHERE id=$1`, meetingID).Scan(&curSeries); err != nil || curSeries != seriesA {
-		t.Fatalf("P2-9 expected capture.calendar_series_id restored to %q after rollback, got %q err=%v", seriesA, curSeries, err)
+	if err := pool.QueryRow(ctx, `SELECT COALESCE(calendar_series_id, '') FROM capture_sessions WHERE id=$1`, meetingID).Scan(&curSeries); err != nil || curSeries != seriesB {
+		t.Fatalf("expected capture.calendar_series_id=%q after confirm, got %q err=%v", seriesB, curSeries, err)
 	}
 
-	// Guarded restore MUST NOT clobber a concurrent SetMeetingSeries change!
-	snap2, err := svc.SnapshotAndCommitManualSummaryConfig(ctx, tenantID, actorID, meetingID, prepB)
-	if err != nil {
-		t.Fatal(err)
-	}
+	// Stale out-of-order confirm MUST NOT clobber a concurrent SetMeetingSeries change!
 	if _, err := svc.SetMeetingSeries(ctx, tenantID, actorID, meetingID, seriesC); err != nil {
 		t.Fatal(err)
 	}
-	if err := svc.RestoreSummaryConfig(ctx, tenantID, actorID, meetingID, snap2); err != nil {
+	olderAt := newerAt.Add(-30 * time.Second)
+	prepStale, err := svc.PrepareWebSummaryRegenerateOptions(ctx, tenantID, actorID, meetingID, "one_on_one", "detailed", seriesA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.ConfirmWebSummaryConfig(ctx, tenantID, actorID, meetingID, prepStale, &olderAt); err != nil {
 		t.Fatal(err)
 	}
 	if err := pool.QueryRow(ctx, `SELECT COALESCE(calendar_series_id, '') FROM capture_sessions WHERE id=$1`, meetingID).Scan(&curSeries); err != nil || curSeries != seriesC {
-		t.Fatalf("P2-9 guarded restore clobbered concurrent SetMeetingSeries: got %q want %q", curSeries, seriesC)
+		t.Fatalf("P2-9 stale out-of-order confirm clobbered concurrent SetMeetingSeries: got %q want %q", curSeries, seriesC)
 	}
 
 	// [P2-7] Pre-brief hash includes scheduled_for & output_language, and skipped/no-history results persist & hit cache!

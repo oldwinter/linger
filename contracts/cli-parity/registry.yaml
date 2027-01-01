@@ -724,16 +724,26 @@ operations:
     path: /v0/documents/batch-trash
     operation_id: batchTrashDocuments
     domain: docs
-    status: exempt
-    exemption_reason: ui_workflow_only
-    notes: Human library folder organization, history UI, or document editor workflow plumbing.
+    status: mapped
+    tier: B
+    mapped_cli:
+      - docs
+      - trash
+      - move
+    server_action: library_trash_move
+    notes: AnotherMe-only Tenant-pinned soft-trash via POST /api/agent/v1/library/trash/move with --dry-run, --expected-version, and shared transactional idempotency.
   - method: DELETE
     path: /v0/documents/{documentId}
     operation_id: trashDocument
     domain: docs
-    status: exempt
-    exemption_reason: ui_workflow_only
-    notes: Human library folder organization, history UI, or document editor workflow plumbing.
+    status: mapped
+    tier: B
+    mapped_cli:
+      - docs
+      - trash
+      - move
+    server_action: library_trash_move
+    notes: AnotherMe-only Tenant-pinned soft-trash via POST /api/agent/v1/library/trash/move (single or batch 1..200 document IDs).
   - method: GET
     path: /v0/documents/{documentId}
     operation_id: getDocument
@@ -887,9 +897,14 @@ operations:
     path: /v0/documents/{documentId}/restore
     operation_id: restoreDocument
     domain: docs
-    status: exempt
-    exemption_reason: ui_workflow_only
-    notes: Human library folder organization, history UI, or document editor workflow plumbing.
+    status: mapped
+    tier: B
+    mapped_cli:
+      - docs
+      - trash
+      - restore
+    server_action: library_trash_restore
+    notes: AnotherMe-only Tenant-pinned restore from Library Trash via POST /api/agent/v1/library/trash/restore with --dry-run and optimistic concurrency.
   - method: POST
     path: /v0/documents/{documentId}/room-bindings/{roomId}/remove
     operation_id: removeDocumentFromRoom
@@ -1084,9 +1099,13 @@ operations:
     path: /v0/library/documents/search
     operation_id: searchLibraryDocuments
     domain: docs
-    status: exempt
-    exemption_reason: ui_workflow_only
-    notes: Human library folder organization, history UI, or document editor workflow plumbing.
+    status: mapped
+    tier: A
+    mapped_cli:
+      - docs
+      - search
+    server_action: library_docs_search
+    notes: AnotherMe-only Tenant-pinned full-text search via GET /api/agent/v1/library/documents/search with Cache-Control no-store and sanitized snippets.
   - method: POST
     path: /v0/local-arena/debates
     operation_id: runLocalArenaDebate
@@ -2609,38 +2628,53 @@ operations:
   - method: GET
     path: /v0/tenants/{tenantId}/library/gallery
     operation_id: listLibraryGalleryImages
-    domain: docs
-    status: exempt
-    exemption_reason: ui_workflow_only
-    notes: Human Library masonry image gallery browse and filter surface.
+    domain: gallery
+    status: mapped
+    tier: A
+    mapped_cli:
+      - gallery
+      - list
+    server_action: gallery_list
   - method: POST
     path: /v0/tenants/{tenantId}/library/gallery/clear
     operation_id: clearLibraryGalleryImages
-    domain: docs
-    status: exempt
-    exemption_reason: ui_workflow_only
-    notes: Per-account Library gallery UI soft-hide batch action; source messages remain untouched.
+    domain: gallery
+    status: mapped
+    tier: C
+    mapped_cli:
+      - gallery
+      - clear
+    server_action: gallery_clear
   - method: POST
     path: /v0/tenants/{tenantId}/library/gallery/restore-all
     operation_id: restoreAllLibraryGalleryImages
-    domain: docs
-    status: exempt
-    exemption_reason: ui_workflow_only
-    notes: Per-account Library gallery UI batch restore action removing all soft-hide tombstones in one Tenant.
+    domain: gallery
+    status: mapped
+    tier: B
+    mapped_cli:
+      - gallery
+      - restore-all
+    server_action: gallery_restore_all
   - method: DELETE
     path: /v0/tenants/{tenantId}/library/gallery/{documentVersionId}
     operation_id: hideLibraryGalleryImage
-    domain: docs
-    status: exempt
-    exemption_reason: ui_workflow_only
-    notes: Per-account Library gallery UI soft-hide action; source message and document remain untouched.
+    domain: gallery
+    status: mapped
+    tier: B
+    mapped_cli:
+      - gallery
+      - hide
+    server_action: gallery_hide
   - method: POST
     path: /v0/tenants/{tenantId}/library/gallery/{documentVersionId}/restore
     operation_id: restoreLibraryGalleryImage
-    domain: docs
-    status: exempt
-    exemption_reason: ui_workflow_only
-    notes: Per-account Library gallery UI restore action removing one soft-hide tombstone.
+    domain: gallery
+    status: mapped
+    tier: B
+    mapped_cli:
+      - gallery
+      - restore
+    server_action: gallery_restore
   - method: POST
     path: /v0/tenants/{tenantId}/life-alchemy/flashback/action
     operation_id: recordLifeAlchemyFlashbackAction
@@ -2811,6 +2845,30 @@ operations:
     exemption_reason: human_decider_only
     hard_deny: true
     notes: "Hard DENY: Human Settings picker for local running apps used to configure assistant privacy exclusions must never be exposed to Agent API or CLI."
+  - method: GET
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/mcp-tools-baselines
+    operation_id: getLocalComputerMcpToolsBaselines
+    domain: computer
+    status: exempt
+    exemption_reason: human_decider_only
+    hard_deny: true
+    notes: "Hard DENY: Human owner MCP tools/list baseline review surface must never be self-inspected or bypassed via Agent API or CLI."
+  - method: POST
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/mcp-tools-baselines/approve
+    operation_id: approveLocalComputerMcpToolsBaseline
+    domain: computer
+    status: exempt
+    exemption_reason: human_decider_only
+    hard_deny: true
+    notes: "Hard DENY: Only the human owner may approve a drifted MCP server tools/list digest; Agents must never self-approve MCP tool changes."
+  - method: POST
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/mcp-tools-baselines/reject
+    operation_id: rejectLocalComputerMcpToolsBaseline
+    domain: computer
+    status: exempt
+    exemption_reason: human_decider_only
+    hard_deny: true
+    notes: "Hard DENY: Only the human owner may reject or keep blocked a drifted MCP server tools/list baseline."
   - method: GET
     path: /v0/tenants/{tenantId}/local-computers/{computerId}/local-gateway
     operation_id: getLocalComputerLocalGateway
@@ -3332,6 +3390,13 @@ operations:
     status: exempt
     exemption_reason: human_decider_only
     notes: Human owner trust-boundary change (read_only vs controlled append_inbox subpath) must never be escalated by agent sidecar CLI.
+  - method: POST
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/local-plugins/{pluginId}
+    operation_id: configureLocalComputerPlugin
+    domain: computer
+    status: exempt
+    exemption_reason: human_auth_or_credentials
+    notes: Human owner configures allowlisted credentials/env keys and enables locally trusted executable plugins on an owned Local Computer; agents must never self-enable local plugins or write owner plugin secrets.
   - method: GET
     path: /v0/tenants/{tenantId}/local-computers/{computerId}/model-source
     operation_id: getLocalComputerModelSource
@@ -3607,86 +3672,145 @@ operations:
     path: /v0/tenants/{tenantId}/me/meetings/preferences
     operation_id: getMeetingWorkspacePreferences
     domain: personal-wiki
-    status: exempt
-    exemption_reason: ui_workflow_only
-    notes: Human Meeting Workspace preferences UI endpoint.
+    status: mapped
+    tier: A
+    mapped_cli:
+      - meetings
+      - preferences
+      - get
+    server_action: meetings_preferences_get
+    notes: Reads the bound Human owner's Meeting Workspace preferences (auto-summarize, default template/length, Auto format, and self speaker profile) with state_version.
   - method: PUT
     path: /v0/tenants/{tenantId}/me/meetings/preferences
     operation_id: updateMeetingWorkspacePreferences
     domain: personal-wiki
-    status: exempt
-    exemption_reason: ui_workflow_only
-    notes: Human Meeting Workspace preferences UI endpoint.
+    status: mapped
+    tier: B
+    mapped_cli:
+      - meetings
+      - preferences
+      - set
+    server_action: meetings_preferences_set
+    notes: Updates the bound Human owner's Meeting Workspace preferences with --dry-run, --expected-version TOCTOU checks, and --operation-id idempotency.
   - method: GET
     path: /v0/tenants/{tenantId}/me/meetings/templates
     operation_id: listMeetingSummaryTemplates
     domain: personal-wiki
-    status: exempt
-    exemption_reason: ui_workflow_only
-    notes: Human Meeting Workspace summary templates UI endpoint.
+    status: mapped
+    tier: A
+    mapped_cli:
+      - meetings
+      - templates
+      - list
+    server_action: meetings_templates_list
+    notes: Lists built-in bilingual summary templates, custom owner templates, and recurring calendar series defaults with deterministic state_version tokens.
   - method: POST
     path: /v0/tenants/{tenantId}/me/meetings/templates
     operation_id: createMeetingSummaryTemplate
     domain: personal-wiki
-    status: exempt
-    exemption_reason: ui_workflow_only
-    notes: Human Meeting Workspace custom summary template creation UI endpoint.
+    status: mapped
+    tier: B
+    mapped_cli:
+      - meetings
+      - templates
+      - create
+    server_action: meetings_templates_create
+    notes: Creates an owner-scoped custom meeting summary template with allowlisted variable validation, --dry-run, --expected-version, and --operation-id.
   - method: PATCH
     path: /v0/tenants/{tenantId}/me/meetings/templates/{templateId}
     operation_id: updateMeetingSummaryTemplate
     domain: personal-wiki
-    status: exempt
-    exemption_reason: ui_workflow_only
-    notes: Human Meeting Workspace custom summary template update UI endpoint.
+    status: mapped
+    tier: B
+    mapped_cli:
+      - meetings
+      - templates
+      - update
+    server_action: meetings_templates_update
+    notes: Updates an owner-scoped custom meeting summary template (built-in templates immutable) with --dry-run, --expected-version, and --operation-id.
   - method: DELETE
     path: /v0/tenants/{tenantId}/me/meetings/templates/{templateId}
     operation_id: deleteMeetingSummaryTemplate
     domain: personal-wiki
-    status: exempt
-    exemption_reason: ui_workflow_only
-    notes: Human Meeting Workspace custom summary template deletion UI endpoint.
+    status: mapped
+    tier: C
+    mapped_cli:
+      - meetings
+      - templates
+      - delete
+    server_action: meetings_templates_delete
+    notes: Requests Sponsor cli_action_confirmation (meetings.templates.delete, exit code 6) to permanently delete a custom summary template with TOCTOU verification and cascading reference cleanup.
   - method: PUT
     path: /v0/tenants/{tenantId}/me/meetings/templates/{templateId}/favorite
     operation_id: setMeetingSummaryTemplateFavorite
     domain: personal-wiki
-    status: exempt
-    exemption_reason: ui_workflow_only
-    notes: Human Meeting Workspace template pin/favorite UI endpoint.
+    status: mapped
+    tier: B
+    mapped_cli:
+      - meetings
+      - templates
+      - favorite
+    server_action: meetings_templates_favorite
+    notes: Pins or unpins a built-in or custom meeting summary template as favorite with --dry-run, --expected-version, and --operation-id.
   - method: PUT
     path: /v0/tenants/{tenantId}/me/meetings/series-defaults/{calendarSeriesId}
     operation_id: putMeetingSeriesTemplateDefault
     domain: personal-wiki
-    status: exempt
-    exemption_reason: ui_workflow_only
-    notes: Human Meeting Workspace recurring calendar series default template UI endpoint.
+    status: mapped
+    tier: B
+    mapped_cli:
+      - meetings
+      - series-defaults
+      - set
+    server_action: meetings_series_defaults_set
+    notes: Sets the default summary template and optional length mode for a recurring calendar series with --dry-run, --expected-version, and --operation-id.
   - method: DELETE
     path: /v0/tenants/{tenantId}/me/meetings/series-defaults/{calendarSeriesId}
     operation_id: deleteMeetingSeriesTemplateDefault
     domain: personal-wiki
-    status: exempt
-    exemption_reason: ui_workflow_only
-    notes: Human Meeting Workspace recurring calendar series default template UI endpoint.
+    status: mapped
+    tier: B
+    mapped_cli:
+      - meetings
+      - series-defaults
+      - delete
+    server_action: meetings_series_defaults_delete
+    notes: Removes a recurring calendar series default summary template override with --dry-run, --expected-version, and --operation-id.
   - method: DELETE
     path: /v0/tenants/{tenantId}/me/meetings/{captureSessionId}
     operation_id: hideMeeting
     domain: personal-wiki
-    status: exempt
-    exemption_reason: ui_workflow_only
-    notes: Human Personal Wiki UI workflow endpoint.
+    status: mapped
+    tier: C
+    mapped_cli:
+      - meetings
+      - hide
+    server_action: meetings_hide
+    notes: Requests Sponsor confirmation to hide one meeting from the bound Human owner's Meetings view without deleting capture artifacts.
   - method: GET
     path: /v0/tenants/{tenantId}/me/meetings/{captureSessionId}/memo
     operation_id: getMeetingMemo
     domain: personal-wiki
-    status: exempt
-    exemption_reason: ui_workflow_only
-    notes: Human owner-private meeting memo editor UI endpoint.
+    status: mapped
+    tier: A
+    mapped_cli:
+      - meetings
+      - memo
+      - get
+    server_action: meetings_memo_get
+    notes: Reads the bound Human owner's private Markdown memo and optimistic-locking version for one meeting capture.
   - method: PUT
     path: /v0/tenants/{tenantId}/me/meetings/{captureSessionId}/memo
     operation_id: putMeetingMemo
     domain: personal-wiki
-    status: exempt
-    exemption_reason: ui_workflow_only
-    notes: Human owner-private meeting memo autosave UI endpoint.
+    status: mapped
+    tier: B
+    mapped_cli:
+      - meetings
+      - memo
+      - set
+    server_action: meetings_memo_set
+    notes: Saves the bound Human owner's private meeting memo using atomic CAS optimistic locking and dry-run planning.
   - method: POST
     path: /v0/tenants/{tenantId}/me/meetings/{captureSessionId}/share
     operation_id: shareMeetingSummary
@@ -3698,30 +3822,50 @@ operations:
     path: /v0/tenants/{tenantId}/me/meetings/{captureSessionId}/transcript
     operation_id: getMeetingTranscript
     domain: personal-wiki
-    status: exempt
-    exemption_reason: ui_workflow_only
-    notes: Human meeting transcript workspace viewer UI endpoint.
+    status: mapped
+    tier: A
+    mapped_cli:
+      - meetings
+      - transcript
+      - get
+    server_action: meetings_transcript_get
+    notes: Reads the revised meeting transcript segments, resolved speaker bindings, and optional immutable original ASR segments.
   - method: POST
     path: /v0/tenants/{tenantId}/me/meetings/{captureSessionId}/transcript/edits
     operation_id: applyMeetingTranscriptEdit
     domain: personal-wiki
-    status: exempt
-    exemption_reason: ui_workflow_only
-    notes: Human meeting transcript text correction, split, merge, and speaker assignment UI endpoint.
+    status: mapped
+    tier: B
+    mapped_cli:
+      - meetings
+      - transcript
+      - edit
+    server_action: meetings_transcript_edit
+    notes: Applies an optimistic-locked non-destructive edit, split, merge, speaker assignment, or reset to a meeting transcript.
   - method: PUT
     path: /v0/tenants/{tenantId}/me/meetings/{captureSessionId}/speakers/{speakerId}
     operation_id: upsertMeetingSpeaker
     domain: personal-wiki
-    status: exempt
-    exemption_reason: ui_workflow_only
-    notes: Human meeting speaker rename, Wiki contact link, and self-speaker binding UI endpoint.
+    status: mapped
+    tier: B
+    mapped_cli:
+      - meetings
+      - speakers
+      - set
+    server_action: meetings_speaker_set
+    notes: Saves a per-meeting speaker display name, optional Personal Wiki contact link, or self-speaker binding.
   - method: DELETE
     path: /v0/tenants/{tenantId}/me/meetings/{captureSessionId}/speakers/{speakerId}
     operation_id: deleteMeetingSpeaker
     domain: personal-wiki
-    status: exempt
-    exemption_reason: ui_workflow_only
-    notes: Human meeting speaker binding reset UI endpoint.
+    status: mapped
+    tier: B
+    mapped_cli:
+      - meetings
+      - speakers
+      - delete
+    server_action: meetings_speaker_delete
+    notes: Removes a custom per-meeting speaker binding so it reverts to its fallback diarized speaker label.
   - method: POST
     path: /v0/tenants/{tenantId}/me/meetings/{captureSessionId}/summary/regenerate
     operation_id: regenerateMeetingSummary
@@ -3836,23 +3980,37 @@ operations:
     path: /v0/tenants/{tenantId}/library/trash
     operation_id: listLibraryTrashDocuments
     domain: docs
-    status: exempt
-    exemption_reason: ui_workflow_only
-    notes: Human library folder organization, history UI, or document editor workflow plumbing.
+    status: mapped
+    tier: A
+    mapped_cli:
+      - docs
+      - trash
+      - list
+    server_action: library_trash_list
+    notes: AnotherMe-only Tenant-pinned Library Trash listing via GET /api/agent/v1/library/trash with snapshot_token and reclaimable bytes.
   - method: POST
     path: /v0/tenants/{tenantId}/library/trash/purge
     operation_id: purgeLibraryTrashDocuments
     domain: docs
-    status: exempt
-    exemption_reason: ui_workflow_only
-    notes: Human library folder organization, history UI, or document editor workflow plumbing.
+    status: mapped
+    tier: C
+    mapped_cli:
+      - docs
+      - trash
+      - purge
+    server_action: library_trash_purge
+    notes: AnotherMe-only irreversible Trash purge gated by critical Sponsor cli_action_confirmation card (docs.trash.purge) with anti-TOCTOU snapshot/timestamp binding.
   - method: GET
     path: /v0/tenants/{tenantId}/storage/summary
     operation_id: getTenantStorageSummary
     domain: docs
-    status: exempt
-    exemption_reason: ui_workflow_only
-    notes: Human Storage Manager UI breakdown of accessible Library documents, Trash reclaimable footprint, and helper attribution.
+    status: mapped
+    tier: A
+    mapped_cli:
+      - docs
+      - storage
+    server_action: library_storage_summary
+    notes: AnotherMe-only Tenant-pinned storage summary via GET /api/agent/v1/library/storage/summary with IncludeDatabaseSize hardcoded false.
   - method: GET
     path: /v0/tenants/{tenantId}/me/shared-document-tree
     operation_id: getMySharedDocumentTree
@@ -6502,3 +6660,39 @@ operations:
     status: exempt
     exemption_reason: ui_workflow_only
     notes: Non-blocking browser UI lookup and background summary queue for collapsed Room activity groups.
+  - method: POST
+    path: /v0/tenants/{tenantId}/ops-canvas/handoff-wires/{wireId}/send-back
+    operation_id: sendBackOpsCanvasHandoffWire
+    domain: ops-canvas
+    status: exempt
+    exemption_reason: human_decider_only
+    hard_deny: true
+    notes: Human-owner-only review send-back gate with durable send_back_limit circuit breaker; agents must never bypass owner review.
+  - method: GET
+    path: /v0/tenants/{tenantId}/ops-canvas/workflow/export
+    operation_id: exportOpsCanvasWorkflow
+    domain: ops-canvas
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human-owned Agent Operations Canvas declarative .linger-workflow.yaml export.
+  - method: POST
+    path: /v0/tenants/{tenantId}/ops-canvas/workflow/validate
+    operation_id: validateOpsCanvasWorkflow
+    domain: ops-canvas
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Stateless fail-closed validation of declarative .linger-workflow.yaml templates for canvas authoring.
+  - method: POST
+    path: /v0/tenants/{tenantId}/ops-canvas/workflow/import
+    operation_id: importOpsCanvasWorkflow
+    domain: ops-canvas
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human-driven atomic instantiation of declarative .linger-workflow.yaml templates onto Ops Canvas handoff wires.
+  - method: POST
+    path: /v0/tenants/{tenantId}/ops-canvas/workflow/diff
+    operation_id: diffOpsCanvasWorkflow
+    domain: ops-canvas
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Risk-tiered template update diff preview surfacing review gate removals and privilege expansions before import.

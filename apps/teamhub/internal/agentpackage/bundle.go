@@ -51,13 +51,14 @@ func BuildBundleArchive(source BundleExportSource) (ExportResult, error) {
 				baseSlug = "another-me"
 			}
 		}
+		// A generated suffix can also be part of another Agent's name.
+		// Reserve every final slug and remember the last suffix tried per base.
 		slug := baseSlug
-		if count, exists := usedSlugs[baseSlug]; exists {
-			usedSlugs[baseSlug] = count + 1
-			slug = fmt.Sprintf("%s-%d", baseSlug, count+1)
-		} else {
-			usedSlugs[baseSlug] = 1
+		for usedSlugs[slug] != 0 {
+			usedSlugs[baseSlug]++
+			slug = fmt.Sprintf("%s-%d", baseSlug, usedSlugs[baseSlug])
 		}
+		usedSlugs[slug] = 1
 
 		prefix := "agents/" + slug + "/"
 		for relPath, content := range built.files {

@@ -369,6 +369,12 @@ func (s *Service) authorizations(ctx context.Context, a authority) ([]Authorizat
  FROM agent_history_messages h
  LEFT JOIN messages m ON h.message_kind='agent_runtime' AND m.id=h.message_id AND m.tenant_id=h.tenant_id
  WHERE h.tenant_id=$1 AND h.inbox_id=$2 AND h.message_kind IN ('conversation','agent_runtime')
+   AND NOT EXISTS (
+     SELECT 1 FROM agent_runtime_inputs withdrawn
+     WHERE withdrawn.source_kind='inbox' AND withdrawn.source_message_id=h.message_id
+       AND withdrawn.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb
+       AND NOT EXISTS (SELECT 1 FROM agent_runtime_inputs remaining WHERE remaining.source_kind='inbox' AND remaining.source_message_id=withdrawn.source_message_id AND (remaining.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb) IS NOT TRUE)
+   )
  ORDER BY h.source_sequence DESC LIMIT $3`, a.tenantID, a.evidenceInbox, maxAuthorizationMessages)
 	if err != nil {
 		return nil, err

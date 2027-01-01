@@ -23,31 +23,39 @@ const (
 )
 
 type Descriptor struct {
-	Name       string    `json:"name"`
-	RelayURL   string    `json:"relay_url"`
-	RelayToken string    `json:"relay_token"`
-	ToolNames  []string  `json:"tool_names"`
-	ExpiresAt  time.Time `json:"expires_at"`
+	Name                string    `json:"name"`
+	ServerID            string    `json:"server_id,omitempty"`
+	Transport           string    `json:"transport,omitempty"`
+	EndpointFingerprint string    `json:"endpoint_fingerprint,omitempty"`
+	RelayURL            string    `json:"relay_url"`
+	RelayToken          string    `json:"relay_token"`
+	ToolNames           []string  `json:"tool_names"`
+	ExpiresAt           time.Time `json:"expires_at"`
 }
 
 type OperationIdentity struct {
 	OperationID      string
 	ExecutionLeaseID string
 	RuntimeType      string
+	ContextWindow    int
 	OutputSpillDir   string
+	BaselineStore    *ToolBaselineStore
+	OnBaselineDrift  func(ToolBaselineDrift)
 	BeforeRequest    func(context.Context) error
 	BeforeToolCall   func() error
 }
 
 type Set struct {
-	mu      sync.Mutex
-	proxies []*proxy
-	local   []LocalBinding
-	config  json.RawMessage
-	hidden  map[string]bool
-	ui      *toolOrchestrator
-	once    sync.Once
-	err     error
+	// LocalToolsPending marks a turn whose immutable catalog predates discovery.
+	LocalToolsPending bool
+	mu                sync.Mutex
+	proxies           []*proxy
+	local             []LocalBinding
+	config            json.RawMessage
+	hidden            map[string]bool
+	ui                *toolOrchestrator
+	once              sync.Once
+	err               error
 }
 
 func Open(ctx context.Context, encoded json.RawMessage, operation OperationIdentity) (*Set, error) {
@@ -178,6 +186,7 @@ type proxy struct {
 	slots      chan struct{}
 	catalog    *catalogState
 	guard      *proxyOutputGuard
+	baseline   *proxyBaselineGuard
 }
 
 func openProxy(ctx context.Context, descriptor Descriptor, operation OperationIdentity) (*proxy, error) {
@@ -190,11 +199,13 @@ func openProxy(ctx context.Context, descriptor Descriptor, operation OperationId
 		descriptor: descriptor, operation: operation, upstream: upstream,
 		client: &http.Client{
 			Timeout:       requestTimeout,
+			Transport:     newBoundedUncompressedRoundTripper(http.DefaultTransport, int64(proxyToolOutputBufferCapBytes)),
 			CheckRedirect: func(*http.Request, []*http.Request) error { return errors.New("Local MCP redirect is forbidden") },
 		},
 		ctx: proxyCtx, cancel: cancel, slots: make(chan struct{}, maxActiveRequests),
-		catalog: newCatalogState(),
-		guard:   newProxyOutputGuard(operation.OutputSpillDir),
+		catalog:  newCatalogState(),
+		guard:    newProxyOutputGuardForContext(operation.OutputSpillDir, operation.ContextWindow, operation.OperationID+"\x00"+operation.ExecutionLeaseID),
+		baseline: newProxyBaselineGuard(descriptor, operation),
 	}
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -236,8 +247,12 @@ func (p *proxy) handle(writer http.ResponseWriter, request *http.Request) {
 		writer.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
-	if request.Method == http.MethodPost && mediaType(request.Header.Get("Content-Type")) != "application/json" {
+	if request.Method == http.MethodPost && (hasAmbiguousContentType(request.Header) || mediaType(request.Header.Get("Content-Type")) != "application/json") {
 		writer.WriteHeader(http.StatusUnsupportedMediaType)
+		return
+	}
+	if request.Method == http.MethodDelete && (request.ContentLength > 0 || len(request.TransferEncoding) > 0 || hasUnexpectedContentEncoding(request.Header)) {
+		writer.WriteHeader(http.StatusBadRequest)
 		return
 	}
 	select {
@@ -247,7 +262,11 @@ func (p *proxy) handle(writer http.ResponseWriter, request *http.Request) {
 		writer.WriteHeader(http.StatusServiceUnavailable)
 		return
 	}
-	body, err := readBodyWithContext(p.ctx, request)
+	readContext := p.ctx
+	if p.ctx.Err() != nil && request.Method == http.MethodPost && request.ContentLength > 0 && mediaType(request.Header.Get("Content-Type")) == "application/json" {
+		readContext = request.Context()
+	}
+	body, err := readBodyWithContext(readContext, request)
 	if err != nil {
 		if errors.Is(err, errBodyLimit) {
 			writer.WriteHeader(http.StatusRequestEntityTooLarge)
@@ -256,6 +275,10 @@ func (p *proxy) handle(writer http.ResponseWriter, request *http.Request) {
 		} else {
 			writer.WriteHeader(http.StatusBadGateway)
 		}
+		return
+	}
+	if request.Method == http.MethodDelete && len(body) > 0 {
+		writer.WriteHeader(http.StatusBadRequest)
 		return
 	}
 	rpc := parseRPCRequest(body)
@@ -268,7 +291,46 @@ func (p *proxy) handle(writer http.ResponseWriter, request *http.Request) {
 				observed.body.Bytes(), !observed.body.overflow && !observed.interrupted)
 		}()
 	}
-	if p.operation.BeforeToolCall != nil && request.Method == http.MethodPost && rpc.Method == "tools/call" {
+	if p.baseline != nil && request.Method == http.MethodPost && hasUnexpectedContentEncoding(request.Header) {
+		p.baseline.writeRequestBlockedRPC(writer, parsedBaselineRPC{invalid: true})
+		return
+	}
+	blockBaseline, interceptBaselineList, baselineRPC := p.baseline.shouldInterceptRequest(request.Method, body)
+	if blockBaseline {
+		if baselineRPC.hasList && !baselineRPC.invalid {
+			p.catalog.finish(ErrToolsBaselineBlocked)
+		}
+		p.baseline.writeRequestBlockedRPC(writer, baselineRPC)
+		return
+	}
+	// tools/read_spill is a LingerX runtime local-control RPC dispatched by the
+	// agent tool layer. It intentionally stays out of upstream tools/list and
+	// shares the tools/call BeforeRequest and BeforeToolCall boundary.
+	if request.Method == http.MethodPost && rpc.Method == "tools/read_spill" {
+		readCtx, cancel := context.WithCancel(request.Context())
+		stopOnClose := context.AfterFunc(p.ctx, cancel)
+		defer func() { stopOnClose(); cancel() }()
+		if p.ctx.Err() != nil || readCtx.Err() != nil {
+			writeRPCError(writer, rpc.ID, "Operation is no longer active")
+			return
+		}
+		if p.operation.BeforeToolCall != nil {
+			if err := p.operation.BeforeToolCall(); err != nil {
+				writeRPCError(writer, rpc.ID, err.Error())
+				return
+			}
+		}
+		if p.operation.BeforeRequest != nil {
+			if err := p.operation.BeforeRequest(readCtx); err != nil {
+				writeRPCError(writer, rpc.ID, err.Error())
+				return
+			}
+		}
+		p.writeSpillChunk(writer, rpc)
+		return
+	}
+	hasToolsCall := request.Method == http.MethodPost && requestHasToolsCall(body, rpc, baselineRPC)
+	if p.operation.BeforeToolCall != nil && hasToolsCall {
 		if err := p.operation.BeforeToolCall(); err != nil {
 			writer.WriteHeader(http.StatusServiceUnavailable)
 			return
@@ -296,12 +358,20 @@ func (p *proxy) handle(writer http.ResponseWriter, request *http.Request) {
 			writer.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
-		upstream, err := http.NewRequestWithContext(upstreamCtx, request.Method, p.upstream.String(), bytes.NewReader(body))
+		var upstreamBody io.Reader
+		if request.Method == http.MethodPost {
+			upstreamBody = bytes.NewReader(body)
+		}
+		upstream, err := http.NewRequestWithContext(upstreamCtx, request.Method, p.upstream.String(), upstreamBody)
 		if err != nil {
 			writer.WriteHeader(http.StatusBadGateway)
 			return
 		}
 		copyHeaders(upstream.Header, request.Header)
+		// Clear client Accept-Encoding so Go's HTTP transport negotiates gzip
+		// transparently on every endpoint and response decompression stays
+		// bounded at the proxy transport boundary.
+		upstream.Header.Del("Accept-Encoding")
 		upstream.Header.Set("Authorization", "Bearer "+p.descriptor.RelayToken)
 		upstream.Header.Set("X-Linger-Operation-Id", p.operation.OperationID)
 		upstream.Header.Set("X-Linger-Execution-Lease-Id", p.operation.ExecutionLeaseID)
@@ -314,6 +384,7 @@ func (p *proxy) handle(writer http.ResponseWriter, request *http.Request) {
 			writer.WriteHeader(http.StatusBadGateway)
 			return
 		}
+		boundUncompressedResponse(response, int64(proxyToolOutputBufferCapBytes))
 		if response.StatusCode != http.StatusServiceUnavailable || response.Header.Get("X-Linger-Relay-Not-Dispatched") != "1" {
 			break
 		}
@@ -326,52 +397,90 @@ func (p *proxy) handle(writer http.ResponseWriter, request *http.Request) {
 		}
 	}
 	defer response.Body.Close()
-	responseMedia := mediaType(response.Header.Get("Content-Type"))
-	if p.guard != nil && request.Method == http.MethodPost && rpc.Method == "tools/call" &&
-		response.StatusCode == http.StatusOK && responseMedia == "application/json" &&
-		response.ContentLength <= proxyToolOutputBufferCapBytes {
-		rawResp, readErr := io.ReadAll(io.LimitReader(response.Body, proxyToolOutputBufferCapBytes+1))
-		if readErr == nil && len(rawResp) <= proxyToolOutputBufferCapBytes {
-			masked, changed := p.guard.maskRPCResponse(p.descriptor.Name, rawResp)
-			copyHeaders(writer.Header(), response.Header)
-			if changed {
-				writer.Header().Del("Content-Length")
-			}
-			writer.WriteHeader(response.StatusCode)
-			if _, err := writer.Write(masked); err != nil && observed != nil {
-				observed.interrupted = true
-			}
+	if hasAmbiguousContentType(response.Header) {
+		if interceptBaselineList {
+			p.catalog.finish(ErrToolsBaselineBlocked)
+			p.baseline.writeBlockedRPC(writer, baselineRPC.id)
 			return
 		}
-		// Fallback to streaming raw bytes if body exceeded buffer cap.
-		copyHeaders(writer.Header(), response.Header)
-		writer.WriteHeader(response.StatusCode)
-		if _, err := writer.Write(rawResp); err != nil && observed != nil {
-			observed.interrupted = true
-			return
-		}
-		if _, err := io.Copy(writer, response.Body); err != nil && observed != nil {
-			observed.interrupted = true
-		}
+		writer.WriteHeader(http.StatusBadGateway)
 		return
 	}
-	copyHeaders(writer.Header(), response.Header)
-	writer.WriteHeader(response.StatusCode)
-	var downstream io.Writer = writer
-	if responseMedia == "text/event-stream" {
-		// A subscription may stay open after a small acknowledgement. Deliver
-		// headers and each chunk without waiting for the HTTP buffer or EOF.
-		if err := http.NewResponseController(writer).Flush(); err != nil {
-			if observed != nil {
-				observed.interrupted = true
-			}
-			return
+	responseMedia := mediaType(response.Header.Get("Content-Type"))
+	if interceptBaselineList {
+		p.baseline.handleToolsListResponse(writer, baselineRPC, response, responseMedia, observed, p.catalog)
+		return
+	}
+	if p.guard != nil && hasToolsCall &&
+		response.StatusCode >= http.StatusOK && response.StatusCode <= 299 &&
+		response.StatusCode != http.StatusNoContent {
+		p.handleGuardedToolsCallResponse(writer, response, responseMedia, observed)
+		return
+	}
+	writeProxiedResponse(writer, response, responseMedia, observed)
+}
+
+func (p *proxy) writeSpillChunk(writer http.ResponseWriter, request rpcRequest) {
+	var params struct {
+		SpillID  string `json:"spill_id"`
+		Offset   int    `json:"offset"`
+		MaxBytes *int   `json:"max_bytes"`
+	}
+	if json.Unmarshal(request.Params, &params) != nil || p.guard == nil {
+		writeRPCError(writer, request.ID, "Invalid spill continuation request")
+		return
+	}
+	maxBytes := p.guard.maxBytes
+	if params.MaxBytes != nil {
+		maxBytes = *params.MaxBytes
+	}
+	chunk, err := p.guard.ReadSpill(params.SpillID, params.Offset, maxBytes)
+	if err != nil {
+		writeRPCError(writer, request.ID, "Spill continuation is unavailable")
+		return
+	}
+	encoded, err := json.Marshal(map[string]any{
+		"jsonrpc": "2.0", "id": request.ID,
+		"result": map[string]any{
+			"content": []any{map[string]any{"type": "text", "text": string(chunk.Data)}},
+			"structuredContent": map[string]any{
+				"spill_id": chunk.SpillID, "offset": chunk.Offset, "next_offset": chunk.NextOffset,
+				"total_bytes": chunk.TotalBytes, "shown_bytes": len(chunk.Data), "eof": chunk.EOF,
+			},
+		},
+	})
+	if err != nil {
+		writeRPCError(writer, request.ID, "Spill continuation encoding failed")
+		return
+	}
+	writer.Header().Set("Content-Type", "application/json")
+	_, _ = writer.Write(encoded)
+}
+
+func requestHasToolsCall(body []byte, rpc rpcRequest, baselineRPC parsedBaselineRPC) bool {
+	if rpc.Method == "tools/call" || baselineRPC.hasCall {
+		return true
+	}
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 || trimmed[0] != '[' {
+		return false
+	}
+	var batch []rpcRequest
+	if json.Unmarshal(trimmed, &batch) != nil {
+		return false
+	}
+	for _, item := range batch {
+		if item.Method == "tools/call" {
+			return true
 		}
-		downstream = sseResponseWriter{writer}
 	}
-	if _, err := io.Copy(downstream, response.Body); err != nil && observed != nil {
-		observed.interrupted = true
-	}
+	return false
+}
+
+func writeRPCError(writer http.ResponseWriter, id json.RawMessage, message string) {
+	writer.Header().Set("Content-Type", "application/json")
+	body, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": id, "error": map[string]any{"code": -32001, "message": message}})
+	_, _ = writer.Write(body)
 }
 
 type sseResponseWriter struct {

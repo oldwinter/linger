@@ -150,7 +150,7 @@ func reportedRunUsage(spec provider.OperationSpec, result provider.Result, featu
 			providerName = spec.Provider
 		}
 	}
-	includeReasoning := spec.Provider == "codex" || spec.Provider == "antigravity" || spec.Provider == "pi" || spec.Provider == "claude" ||
+	includeReasoning := spec.Provider == "codex" || spec.Provider == "antigravity" || spec.Provider == "pi" || spec.Provider == "claude" || spec.Provider == "acp" ||
 		spec.Provider == "gemini" || spec.Provider == "cursor" || spec.Provider == "opencode" || spec.Provider == "hermes" || spec.Provider == "dsh"
 	modelSet := make(map[string]struct{}, len(result.Usage)+len(result.LastUsage))
 	for model := range result.Usage {
@@ -190,6 +190,9 @@ func reportedRunUsage(spec provider.OperationSpec, result provider.Result, featu
 				}
 				if result.CompactionPostTokens != nil && *result.CompactionPostTokens > 0 {
 					value["compaction_post_tokens"] = *result.CompactionPostTokens
+				}
+				if result.CompactionFallbackModel != "" && reportedModelPattern.MatchString(result.CompactionFallbackModel) {
+					value["compaction_fallback_model"] = result.CompactionFallbackModel
 				}
 			}
 		}
@@ -308,6 +311,10 @@ func downgradeUsageProviderArray(raw json.RawMessage, targetProvider string, str
 			}
 			if _, ok := items[i]["compaction_post_tokens"]; ok {
 				delete(items[i], "compaction_post_tokens")
+				changed = true
+			}
+			if _, ok := items[i]["compaction_fallback_model"]; ok && stripCompactionDetails {
+				delete(items[i], "compaction_fallback_model")
 				changed = true
 			}
 		}

@@ -17,7 +17,10 @@ import type {
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 import { teamHubErrorResponse } from "@/test/teamhub-test-server";
 
-import { WikiProposalsPanel } from "./wiki-proposals-panel";
+import {
+  WikiProposalsPanel,
+  wikiProposalsQueryOptions,
+} from "./wiki-proposals-panel";
 
 function makeProposal(
   overrides: Partial<TeamHubWikiProposal> = {},
@@ -45,10 +48,10 @@ function makeProposal(
 function renderPanel(
   runtime: ReturnType<typeof createTestTeamHubRuntime>,
   pageHrefs?: Map<string, string>,
-) {
-  const queryClient = new QueryClient({
+  queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false } },
-  });
+  }),
+) {
   return render(
     <MemoryRouter>
       <QueryClientProvider client={queryClient}>
@@ -64,6 +67,71 @@ function renderPanel(
 }
 
 describe("WikiProposalsPanel", () => {
+  it("counts and renders the valid proposal beside a null item", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const proposal = makeProposal();
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/personal-wiki/proposals",
+      () => ({
+        items: [null, proposal],
+        pending_count: 2,
+      }),
+    );
+    renderPanel(runtime);
+    expect(await screen.findByText(proposal.title)).toBeVisible();
+    expect(screen.getByText("1")).toBeVisible();
+    expect(screen.getAllByRole("listitem")).toHaveLength(1);
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("hides an all-null pending list after loading", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/personal-wiki/proposals",
+      () => ({
+        items: [null],
+        pending_count: 1,
+      }),
+    );
+    const queryClient = new QueryClient();
+    await queryClient.fetchQuery(
+      wikiProposalsQueryOptions(runtime.client, "tenant-northstar"),
+    );
+    const { container } = renderPanel(runtime, undefined, queryClient);
+    expect(container).toBeEmptyDOMElement();
+  });
+
+  it("skips unusable identities and tolerates malformed optional fields", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/personal-wiki/proposals",
+      () => ({
+        items: [
+          false,
+          "proposal",
+          {},
+          { id: " ", page_key: "missing-id" },
+          { id: "missing-page", page_key: 23 },
+          {
+            ...makeProposal(),
+            title: {},
+            content: [],
+            status: {},
+            source_refs: [null, {}, "Notes"],
+          },
+        ],
+      }),
+    );
+    renderPanel(runtime);
+    expect(await screen.findByText("adrs/river-queue")).toBeVisible();
+    expect(screen.getByText("Notes")).toBeVisible();
+    expect(screen.getByText("1")).toBeVisible();
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
   it("renders nothing when no pending proposals exist", async () => {
     const runtime = createTestTeamHubRuntime();
     renderPanel(runtime);

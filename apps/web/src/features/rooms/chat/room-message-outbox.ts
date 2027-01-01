@@ -1,15 +1,16 @@
-import type { Audience } from "../privacy-hold-lingerx/membership";
+import {
+  cleanIntent,
+  emptyAfterWithdrawal,
+  intentQuoteIds,
+} from "./retracted-quote-lingerx/quotes";
+import type { PendingRoomMessage } from "./pending-room-message";
+import { clearSyncDeliveryReceiptsForAccount } from "./room-message-delivery-receipts";
 import type {
-  TeamHubMessageDeliveryMode,
-  TeamHubRuntimeDirectives,
-  TeamHubVoiceLiveTurnMarker,
-} from "@/features/teamhub/teamhub-types";
-import type { TeamHubCompositionAttachmentInput } from "@/features/teamhub/teamhub-runtime";
-import type {
-  TeamHubMessageDocumentReference,
-  TeamHubMessageSkillReference,
-} from "@/features/teamhub/teamhub-message-content";
-import type { PendingRoomMessage } from "./message-row";
+  PersistedRoomMessageIntent,
+  RoomMessageOutboxScope,
+} from "./room-message-intent";
+
+export type { PersistedRoomMessageIntent, RoomMessageOutboxScope };
 
 const databaseName = "linger-room-message-outbox-v1";
 const databaseVersion = 2;
@@ -19,35 +20,6 @@ const createdAtIndex = "created-at";
 // An unsent intent is dropped after seven days, so its idempotency key never
 // outlives TeamHub's replay record and a late retry cannot post it twice.
 const intentRetentionMs = 7 * 24 * 60 * 60 * 1000;
-
-export interface RoomMessageOutboxScope {
-  accountId: string;
-  roomId: string;
-  tenantId: string;
-}
-
-export type PersistedRoomMessageIntent = PendingRoomMessage & {
-  expectedMembership?: Audience;
-  reviewRequired?: boolean;
-  /** Random lock name shared only by tabs handling this intent. */
-  deliveryLock?: string;
-  /** Only needed when Web Locks are unavailable. Never changes createdAt. */
-  deliveryLease?: { owner: string; until: number };
-  /** Upload key suffixes in attachment order. Never persist upload credentials. */
-  uploadAttempts?: number[];
-  /** After a successful POST, only local cleanup is allowed. */
-  confirmedMessageId?: string;
-  deliveryMode?: TeamHubMessageDeliveryMode;
-  runtimeDirectives?: TeamHubRuntimeDirectives;
-  voiceLiveTurn?: TeamHubVoiceLiveTurnMarker;
-  attachmentInputs: TeamHubCompositionAttachmentInput[];
-  contextDocumentVersionIds: string[];
-  documentReferences: TeamHubMessageDocumentReference[];
-  idempotencyKey: string;
-  scope: RoomMessageOutboxScope;
-  skillReferences: TeamHubMessageSkillReference[];
-  wireBody: string;
-};
 
 // Replace this exact intent before deletion. A reload between the two writes
 // can finish cleanup without retaining the text, reply context or files.
@@ -78,7 +50,25 @@ export function roomMessageReceipt(
 
 type Guard = PendingRoomMessage["status"] | PersistedRoomMessageIntent;
 
+/** Atomic receipt cleanup guard: deletes only when stored idempotencyKey matches. */
+export interface ReceiptRemovalGuard {
+  readonly idempotencyKey: string;
+  readonly kind: "receipt";
+}
+
+function isReceiptRemovalGuard(
+  expected: Guard | ReceiptRemovalGuard | "update" | undefined,
+): expected is ReceiptRemovalGuard {
+  return (
+    typeof expected === "object" &&
+    expected !== null &&
+    "kind" in expected &&
+    expected.kind === "receipt"
+  );
+}
+
 export interface RoomMessageOutbox {
+  expireQuote?(scope: RoomMessageOutboxScope, id: string): Promise<void>;
   clearAccount(accountId: string): Promise<void>;
   list(scope: RoomMessageOutboxScope): Promise<PersistedRoomMessageIntent[]>;
   get?(
@@ -87,15 +77,15 @@ export interface RoomMessageOutbox {
   ): Promise<PersistedRoomMessageIntent | undefined>;
   put(
     intent: PersistedRoomMessageIntent,
-    guard?: "update" | Guard,
+    guard?: "update" | Guard | ReceiptRemovalGuard,
   ): Promise<void>;
   remove(
     scope: RoomMessageOutboxScope,
     clientId: string,
-    expected?: Guard,
+    expected?: Guard | ReceiptRemovalGuard,
     /** Synchronously accept a draft while the deletion can still be rolled back. */
     takeDraft?: () => boolean,
-  ): Promise<void>;
+  ): Promise<boolean | void>;
   renew?(intent: PersistedRoomMessageIntent, until: number): Promise<void>;
   onRemoval?(listener: () => void): () => void;
 }
@@ -130,10 +120,20 @@ function checkIntent(
 export function createMemoryRoomMessageOutbox(): RoomMessageOutbox {
   const intents = new Map<string, PersistedRoomMessageIntent>();
   return {
+    async expireQuote(scope, id) {
+      for (const [key, item] of intents)
+        if (sameScope(scope, item.scope)) {
+          const clean = cleanIntent(item, new Set([id]));
+          if (clean === item) continue;
+          if (emptyAfterWithdrawal(clean)) intents.delete(key);
+          else intents.set(key, clean);
+        }
+    },
     async clearAccount(accountId) {
       for (const [key, intent] of intents) {
         if (intent.scope.accountId === accountId) intents.delete(key);
       }
+      clearSyncDeliveryReceiptsForAccount(accountId);
     },
     async list(scope) {
       const cutoff = expiryCutoff();
@@ -149,23 +149,68 @@ export function createMemoryRoomMessageOutbox(): RoomMessageOutbox {
       return intent && cloneIntent(intent);
     },
     async put(intent, guard) {
-      if (guard)
+      const key = intentKey(intent.scope, intent.clientId);
+      const saved = intents.get(key);
+      if (guard) {
         checkIntent(
-          intents.get(intentKey(intent.scope, intent.clientId)),
-          guard === "update" ? undefined : guard,
+          saved,
+          guard === "update" || isReceiptRemovalGuard(guard)
+            ? undefined
+            : guard,
         );
-      intents.set(
-        intentKey(intent.scope, intent.clientId),
-        cloneIntent(intent),
-      );
+        if (
+          saved!.idempotencyKey !== intent.idempotencyKey ||
+          (isReceiptRemovalGuard(guard) &&
+            saved!.idempotencyKey !== guard.idempotencyKey)
+        ) {
+          throw new StaleRoomMessageIntent();
+        }
+        if (
+          guard === "update" &&
+          !intent.confirmedMessageId &&
+          saved!.deliveryLease?.owner !== intent.deliveryLease?.owner
+        ) {
+          throw new StaleRoomMessageIntent();
+        }
+        intents.set(key, cloneIntent(retainRemovals(intent, saved!)));
+        return;
+      }
+      if (
+        intent.confirmedMessageId &&
+        saved &&
+        saved.idempotencyKey !== intent.idempotencyKey
+      ) {
+        throw new StaleRoomMessageIntent();
+      }
+      intents.set(key, cloneIntent(intent));
     },
     async remove(scope, clientId, expected, takeDraft) {
-      if (expected || takeDraft)
-        checkIntent(intents.get(intentKey(scope, clientId)), expected);
+      const key = intentKey(scope, clientId);
+      if (isReceiptRemovalGuard(expected)) {
+        const saved = intents.get(key);
+        if (!saved) return true;
+        if (saved.idempotencyKey !== expected.idempotencyKey) return false;
+        intents.delete(key);
+        return true;
+      }
+      if (expected || takeDraft) checkIntent(intents.get(key), expected);
       if (takeDraft && !takeDraft()) throw new StaleRoomMessageIntent();
-      intents.delete(intentKey(scope, clientId));
+      intents.delete(key);
     },
   };
+}
+
+// A delayed upload callback or failed POST must not restore a quote
+// that another tab removed from this immutable intent.
+function retainRemovals(
+  intent: PersistedRoomMessageIntent,
+  saved: PersistedRoomMessageIntent,
+) {
+  const allowed = new Set(intentQuoteIds(saved));
+  return cleanIntent(
+    intent,
+    new Set(intentQuoteIds(intent).filter((id) => !allowed.has(id))),
+  );
 }
 
 export function createBrowserRoomMessageOutbox(): RoomMessageOutbox {
@@ -182,6 +227,34 @@ export function createBrowserRoomMessageOutbox(): RoomMessageOutbox {
     // Restricted browser contexts can deny the channel but allow IndexedDB.
   }
   return {
+    async expireQuote(scope, id) {
+      const tx = await transaction("readwrite");
+      let changed = false;
+      await new Promise<void>((resolve, reject) => {
+        const cursor = tx
+          .objectStore(intentStore)
+          .index(accountIndex)
+          .openCursor(IDBKeyRange.only(scope.accountId));
+        cursor.onsuccess = () => {
+          const row = cursor.result;
+          if (!row) return;
+          const item = row.value as StoredIntent;
+          if (sameScope(scope, item.scope)) {
+            const clean = cleanIntent(item, new Set([id]));
+            if (clean !== item) {
+              if (emptyAfterWithdrawal(clean)) row.delete();
+              else row.update(clean);
+              changed = true;
+            }
+          }
+          row.continue();
+        };
+        tx.oncomplete = () => resolve();
+        tx.onabort = () =>
+          reject(tx.error ?? new Error("IndexedDB transaction aborted"));
+      });
+      if (changed) changes?.postMessage(null);
+    },
     onRemoval(listener) {
       changes?.addEventListener("message", listener);
       return () => changes?.removeEventListener("message", listener);
@@ -192,6 +265,7 @@ export function createBrowserRoomMessageOutbox(): RoomMessageOutbox {
         accountIndex,
         IDBKeyRange.only(accountId),
       );
+      clearSyncDeliveryReceiptsForAccount(accountId);
       changes?.postMessage(null);
     },
     async list(scope) {
@@ -243,17 +317,30 @@ export function createBrowserRoomMessageOutbox(): RoomMessageOutbox {
         await changeExisting(
           transaction,
           key,
-          guard === "update" ? undefined : guard,
+          guard === "update" || isReceiptRemovalGuard(guard)
+            ? undefined
+            : guard,
           (store, saved) => {
+            if (
+              saved.idempotencyKey !== intent.idempotencyKey ||
+              (isReceiptRemovalGuard(guard) &&
+                saved.idempotencyKey !== guard.idempotencyKey)
+            )
+              throw new StaleRoomMessageIntent();
             if (
               guard === "update" &&
               !intent.confirmedMessageId &&
               saved.deliveryLease?.owner !== intent.deliveryLease?.owner
             )
               throw new StaleRoomMessageIntent();
-            write(store);
+            store.put({
+              ...retainRemovals(intent, saved),
+              key,
+            } satisfies StoredIntent);
           },
         );
+      } else if (intent.confirmedMessageId) {
+        await putReceiptIfMatching(transaction, key, intent);
       } else {
         await runRequest(transaction("readwrite"), write);
       }
@@ -261,6 +348,15 @@ export function createBrowserRoomMessageOutbox(): RoomMessageOutbox {
     },
     async remove(scope, clientId, expected, takeDraft) {
       const key = intentKey(scope, clientId);
+      if (isReceiptRemovalGuard(expected)) {
+        const removed = await removeMatchingIdempotencyKey(
+          transaction,
+          key,
+          expected.idempotencyKey,
+        );
+        if (removed) changes?.postMessage(null);
+        return removed;
+      }
       const remove = (store: IDBObjectStore) => {
         const request = store.delete(key);
         if (takeDraft) {
@@ -286,6 +382,66 @@ export function createBrowserRoomMessageOutbox(): RoomMessageOutbox {
 }
 
 export const browserRoomMessageOutbox = createBrowserRoomMessageOutbox();
+
+// Atomically write a receipt only if no newer intent with a different
+// idempotencyKey now owns this clientId.
+async function putReceiptIfMatching(
+  transaction: OutboxTransactionFactory,
+  key: string,
+  intent: PersistedRoomMessageIntent,
+): Promise<void> {
+  const tx = await transaction("readwrite");
+  await new Promise<void>((resolve, reject) => {
+    const store = tx.objectStore(intentStore);
+    const read = store.get(key);
+    read.onsuccess = () => {
+      const saved = read.result as StoredIntent | undefined;
+      if (saved && saved.idempotencyKey !== intent.idempotencyKey) {
+        reject(new StaleRoomMessageIntent());
+        return;
+      }
+      store.put({ ...intent, key } satisfies StoredIntent);
+    };
+    read.onerror = () =>
+      reject(read.error ?? tx.error ?? new Error("IndexedDB request failed"));
+    tx.onabort = () =>
+      reject(tx.error ?? new Error("IndexedDB transaction aborted"));
+    tx.oncomplete = () => resolve();
+  });
+}
+
+// Atomically delete a durable intent only if its stored idempotencyKey matches.
+// Returns true if the row was deleted or already absent, and false if a newer
+// intent with a different idempotencyKey now owns this clientId.
+async function removeMatchingIdempotencyKey(
+  transaction: OutboxTransactionFactory,
+  key: string,
+  expectedIdempotencyKey: string,
+): Promise<boolean> {
+  const tx = await transaction("readwrite");
+  return new Promise<boolean>((resolve, reject) => {
+    let removed = true;
+    const store = tx.objectStore(intentStore);
+    const read = store.get(key);
+    read.onsuccess = () => {
+      const saved = read.result as StoredIntent | undefined;
+      if (!saved) {
+        removed = true;
+        return;
+      }
+      if (saved.idempotencyKey !== expectedIdempotencyKey) {
+        removed = false;
+        return;
+      }
+      store.delete(key);
+    };
+    read.onerror = () =>
+      reject(read.error ?? tx.error ?? new Error("IndexedDB request failed"));
+    tx.onabort = () =>
+      reject(tx.error ?? new Error("IndexedDB transaction aborted"));
+    tx.oncomplete = () => resolve(removed);
+  });
+}
 
 // Read and mutate in one transaction. An old snapshot cannot recreate a
 // deleted row, overwrite a receipt, or cancel another tab's active retry.

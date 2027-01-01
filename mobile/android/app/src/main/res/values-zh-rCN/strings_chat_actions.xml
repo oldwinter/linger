@@ -53,4 +53,34 @@
     <string name="chat_actions_archived_banner">此房间已归档，当前为只读状态。</string>
     <string name="chat_actions_left_banner">你已退出此房间，重新加入后可继续接收更新。</string>
     <string name="chat_actions_mention_inline_label">提及成员</string>
+
+    <!-- Retracted quote guard & inline reply-quote composer -->
+    <string name="chat_actions_quote_reply">引用回复</string>
+    <string name="chat_composer_replying_to">正在回复 %1$s</string>
+    <string name="chat_composer_clear_reply_a11y">清除引用回复</string>
+    <string name="chat_retracted_quote_cleared_notice">原消息已撤回，已从草稿中清除对应引用。</string>
+    <string name="chat_retracted_outbox_cleared_notice">原消息已撤回，已从待发送消息中移除对应引用。</string>
+    <string name="chat_retracted_outbox_dropped_notice">原消息已撤回，已取消一条仅含引用的待发送消息。</string>
+    <string name="chat_retracted_notice_dismiss_a11y">关闭撤回引用提示</string>
+
+    <!-- Paired-computer target disambiguation & offline draft retention -->
+    <string name="chat_target_computer_choose">选择电脑</string>
+    <string name="chat_target_computer_word">电脑</string>
+    <string name="chat_target_computer_automatic">使用助手所在的电脑</string>
+    <string name="chat_target_computer_online">在线</string>
+    <string name="chat_target_computer_offline">离线</string>
+    <string name="chat_target_computer_upgrade_required">需要升级</string>
+    <string name="chat_target_computer_switch_action">改选电脑</string>
+    <string name="chat_target_computer_retry_action">重试</string>
+    <string name="chat_target_computer_keep_draft_action">保留草稿</string>
+    <string name="chat_target_computer_notice_offline">所选电脑当前离线，草稿已保留。可等待重连或手动改选目标电脑。</string>
+    <string name="chat_target_computer_notice_unavailable">这台电脑已取消配对或无权访问。草稿已保留，请改选电脑。</string>
+    <string name="chat_target_computer_notice_checking">暂时无法确认这台电脑是否可用。草稿已保留，请稍后重试或改选电脑。</string>
+    <string name="chat_target_computer_notice_mismatch">当前助手在另一台电脑上运行。请选择助手所在的电脑后再发送。</string>
+    <string name="chat_target_computer_switch_confirm_title">切换目标电脑？</string>
+    <string name="chat_target_computer_switch_confirm_body">此草稿包含与当前电脑关联的附件、引用或本机路径。切换电脑后请重新核对这些内容。</string>
+    <string name="chat_target_computer_switch_confirm_action">仍要切换</string>
+    <string name="chat_target_computer_switch_cancel_action">保持当前</string>
+    <string name="chat_target_computer_picker_a11y">目标电脑选择器</string>
+    <string name="chat_target_computer_picker_title">目标电脑</string>
 </resources>

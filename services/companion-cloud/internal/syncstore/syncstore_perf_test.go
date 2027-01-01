@@ -53,7 +53,7 @@ func TestMissingBlobs2000OrderPreservationAndDeduplication(t *testing.T) {
 		t.Fatalf("register: %v", err)
 	}
 	const vaultID = "vault_order_01"
-	if _, err := syncSvc.PutHeader(ctx, reg.User.ID, vaultID, VaultHeaderRequest{
+	if _, err := syncSvc.PutHeader(ctx, reg.User.ID, reg.User.Plan, vaultID, VaultHeaderRequest{
 		HeaderVersion:        1,
 		WrappedVMKPassphrase: "wrapped-pass",
 		WrappedVMKRecovery:   "wrapped-rec",
@@ -145,7 +145,7 @@ func BenchmarkMissingBlobs2000(b *testing.B) {
 		b.Fatalf("register: %v", err)
 	}
 	const vaultID = "vault_bench_01"
-	if _, err := syncSvc.PutHeader(ctx, reg.User.ID, vaultID, VaultHeaderRequest{
+	if _, err := syncSvc.PutHeader(ctx, reg.User.ID, reg.User.Plan, vaultID, VaultHeaderRequest{
 		HeaderVersion:        1,
 		WrappedVMKPassphrase: "wrapped-pass",
 		WrappedVMKRecovery:   "wrapped-rec",

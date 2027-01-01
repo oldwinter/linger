@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -30,7 +31,8 @@ func TestStreamRedirectRetryAndMinimization(t *testing.T) {
 		_, _ = io.WriteString(w, "world")
 	}))
 	defer srv.Close()
-	l := &Ledger{}
+	nextID, issuedIDs := newDeterministicTestIDs("cafebabe")
+	l := &Ledger{newID: nextID}
 	ctx := l.WithScope(context.Background(), Scope{Owner: "account", Room: "r", Turn: "turn"}, nil)
 	c := &http.Client{Transport: ServerTransport(nil, "model", "prompt")}
 	for i := 0; i < 2; i++ {
@@ -59,12 +61,11 @@ func TestStreamRedirectRetryAndMinimization(t *testing.T) {
 	if up != sent.Load() || down != 20 || len(ids) != 4 {
 		t.Fatalf("got %d/%d over %d, expected %d/20 over four sends", up, down, len(ids), sent.Load())
 	}
-	b, _ := json.Marshal(events)
-	for _, canary := range []string{"secret", "private", "prompt text", "hello", "Authorization", "account", "second", "pdf"} {
-		if strings.Contains(string(b), canary) {
-			t.Errorf("retained %s", canary)
-		}
+	b, err := json.Marshal(events)
+	if err != nil {
+		t.Fatal(err)
 	}
+	assertNoSensitiveLeaks(t, b, []string{"secret", "private", "prompt text", "hello", "Authorization", "account", "second", "pdf"}, 0, issuedIDs())
 	if len(l.Snapshot("other")) != 0 {
 		t.Error("leaked account activity")
 	}
@@ -130,7 +131,7 @@ func TestBoundedConcurrentCaptureAndClear(t *testing.T) {
 	for i := 0; i < 8; i++ {
 		wg.Go(func() {
 			for j := 0; j < 380; j++ {
-				l.record(Event{ID: time.Now().String(), owner: "a", Received: 1})
+				l.record(Event{ID: fmt.Sprintf("ev-%d-%d", i, j), owner: "a", Received: 1})
 				if j%100 == 0 {
 					l.Snapshot("a")
 				}

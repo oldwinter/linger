@@ -1,7 +1,6 @@
 package native
 
 import (
-	"bytes"
 	"context"
 	_ "embed"
 	"encoding/json"
@@ -11,6 +10,7 @@ import (
 	"maps"
 	"path/filepath"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/privatefs"
 )
@@ -42,7 +42,7 @@ func IsOMLXLocalEngine(engine string) bool {
 // oMLX headers (X-oMLX-Cache-Store: off) are never sent through external gateways.
 func IsOMLXPiModel(model string) bool {
 	lower := strings.ToLower(strings.TrimSpace(model))
-	if lower == "" || IsExternalGatewayPiModel(lower) {
+	if lower == "" || IsExternalGatewayPiModel(lower) || IsByokPiModel(lower) {
 		return false
 	}
 	lower = strings.TrimPrefix(lower, "localmodels-library/")
@@ -70,36 +70,156 @@ func WritePiOMLXCacheStoreOffExtension(scratchDir string) (string, error) {
 	return extPath, nil
 }
 
+// PiSamplingDefaults carries family-level sampling fallbacks applied only when
+// neither the caller nor Pi's saved model settings (samplingParams /
+// samplingParamsByThinkingLevel) already specify a field.
+type PiSamplingDefaults struct {
+	Temperature       *float64 `json:"temperature,omitempty"`
+	TopP              *float64 `json:"top_p,omitempty"`
+	TopK              *int     `json:"top_k,omitempty"`
+	MinP              *float64 `json:"min_p,omitempty"`
+	PresencePenalty   *float64 `json:"presence_penalty,omitempty"`
+	RepetitionPenalty *float64 `json:"repetition_penalty,omitempty"`
+}
+
+func (d *PiSamplingDefaults) hasAny() bool {
+	return d != nil && (d.Temperature != nil ||
+		d.TopP != nil ||
+		d.TopK != nil ||
+		d.MinP != nil ||
+		d.PresencePenalty != nil ||
+		d.RepetitionPenalty != nil)
+}
+
 // PiRequestOptions configures outbound provider request overrides injected by
 // the embedded before_provider_request Pi extension.
 type PiRequestOptions struct {
 	Schema                json.RawMessage     `json:"schema,omitempty"`
 	Messages              []map[string]string `json:"messages,omitempty"`
 	ReasoningBudgetTokens int                 `json:"reasoning_budget_tokens,omitempty"`
+	ReasoningBudgetField  string              `json:"reasoning_budget_field,omitempty"`
 	Temperature           *float64            `json:"temperature,omitempty"`
+	TopP                  *float64            `json:"top_p,omitempty"`
+	TopK                  *int                `json:"top_k,omitempty"`
+	MinP                  *float64            `json:"min_p,omitempty"`
+	PresencePenalty       *float64            `json:"presence_penalty,omitempty"`
+	RepetitionPenalty     *float64            `json:"repetition_penalty,omitempty"`
+	SamplingDefaults      *PiSamplingDefaults `json:"sampling_defaults,omitempty"`
 	MaxTokens             int                 `json:"max_tokens,omitempty"`
 	DisableThinking       bool                `json:"disable_thinking,omitempty"`
+	LocalModel            bool                `json:"local_model,omitempty"`
+	LoRAAdapter           string              `json:"lora_adapter,omitempty"`
 }
 
 // NeedsExtension reports whether any request override requires loading the
 // before_provider_request Pi extension.
 func (o PiRequestOptions) NeedsExtension() bool {
-	return len(bytes.TrimSpace(o.Schema)) > 0 ||
+	return o.Schema != nil ||
 		len(o.Messages) > 0 ||
 		o.ReasoningBudgetTokens > 0 ||
 		o.Temperature != nil ||
+		o.TopP != nil ||
+		o.TopK != nil ||
+		o.MinP != nil ||
+		o.PresencePenalty != nil ||
+		o.RepetitionPenalty != nil ||
+		o.SamplingDefaults.hasAny() ||
 		o.MaxTokens > 0 ||
-		o.DisableThinking
+		o.DisableThinking ||
+		strings.TrimSpace(o.LoRAAdapter) != ""
 }
 
 // WritePiStructuredOutputExtension writes the request options and the embedded minimal
 // before_provider_request extension into scratchDir and returns the extension
 // path to pass to `pi --extension`.
 func WritePiStructuredOutputExtension(scratchDir string, schema json.RawMessage, reasoningBudget int) (string, error) {
+	if err := ValidatePiNativeOutputSchema(schema); err != nil {
+		return "", err
+	}
 	return WritePiRequestOptionsExtension(scratchDir, PiRequestOptions{
 		Schema:                schema,
 		ReasoningBudgetTokens: reasoningBudget,
 	})
+}
+
+// ErrPiInvalidOutputSchema reports that a caller supplied an empty, invalid
+// UTF-8, or malformed native JSON output schema that is not a valid JSON object.
+var ErrPiInvalidOutputSchema = errors.New("Pi native output schema is invalid JSON")
+
+// ErrPiInvalidOMLXLoRAAdapter reports that a per-request oMLX LoRA adapter
+// identifier failed strict safety validation.
+var ErrPiInvalidOMLXLoRAAdapter = errors.New("invalid per-request oMLX LoRA adapter identifier")
+
+// ValidatePiOMLXLoRAAdapter validates an optional per-request oMLX LoRA
+// adapter identifier, forbidding whitespace, path traversal (".."), absolute
+// paths, leading "-", backslashes, query/fragment/percent characters, and
+// control characters.
+func ValidatePiOMLXLoRAAdapter(raw string) (string, error) {
+	if raw == "" {
+		return "", nil
+	}
+	if raw != strings.TrimSpace(raw) || len(raw) > 160 {
+		return "", ErrPiInvalidOMLXLoRAAdapter
+	}
+	if strings.HasPrefix(raw, "/") || strings.HasSuffix(raw, "/") || strings.HasPrefix(raw, "-") ||
+		strings.Contains(raw, "..") || strings.Contains(raw, "//") ||
+		(len(raw) >= 2 && raw[1] == ':' && ((raw[0] >= 'a' && raw[0] <= 'z') || (raw[0] >= 'A' && raw[0] <= 'Z'))) {
+		return "", ErrPiInvalidOMLXLoRAAdapter
+	}
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		isAlphaNum := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+		if !isAlphaNum && c != '.' && c != '_' && c != '-' && c != ':' && c != '/' {
+			return "", ErrPiInvalidOMLXLoRAAdapter
+		}
+	}
+	return raw, nil
+}
+
+func isJSONWhitespaceByte(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+func trimJSONWhitespace(raw []byte) []byte {
+	start := 0
+	for start < len(raw) && isJSONWhitespaceByte(raw[start]) {
+		start++
+	}
+	end := len(raw)
+	for end > start && isJSONWhitespaceByte(raw[end-1]) {
+		end--
+	}
+	return raw[start:end]
+}
+
+func hasPiNativeOutputSchema(raw json.RawMessage) bool {
+	return len(trimJSONWhitespace(raw)) > 0
+}
+
+// ValidatePiNativeOutputSchema validates an explicitly required native JSON
+// output schema. The exact raw bytes must be valid UTF-8 encoding a single
+// valid RFC 8259 JSON object (optional RFC 8259 whitespace around it only),
+// never empty or whitespace-only.
+func ValidatePiNativeOutputSchema(raw json.RawMessage) error {
+	trimmed := trimJSONWhitespace(raw)
+	if len(trimmed) == 0 || !utf8.Valid(raw) || !json.Valid(raw) || trimmed[0] != '{' {
+		return ErrPiInvalidOutputSchema
+	}
+	return nil
+}
+
+// validateOptionalPiNativeOutputSchema validates PiRequestOptions.Schema when
+// populated. Nil keeps schema omitted for plain-text calls; any explicitly
+// supplied non-nil value (including empty or whitespace-only bytes) must be a
+// valid UTF-8 JSON object.
+func validateOptionalPiNativeOutputSchema(raw json.RawMessage) (json.RawMessage, error) {
+	if raw == nil {
+		return nil, nil
+	}
+	if err := ValidatePiNativeOutputSchema(raw); err != nil {
+		return nil, err
+	}
+	return raw, nil
 }
 
 // WritePiRequestOptionsExtension writes outbound request options (optional JSON
@@ -107,9 +227,22 @@ func WritePiStructuredOutputExtension(scratchDir string, schema json.RawMessage,
 // enable_thinking=false disable) and the embedded before_provider_request
 // extension into scratchDir.
 func WritePiRequestOptionsExtension(scratchDir string, opts PiRequestOptions) (string, error) {
+	schema, err := validateOptionalPiNativeOutputSchema(opts.Schema)
+	if err != nil {
+		return "", err
+	}
+	opts.Schema = schema
+	if opts.LoRAAdapter != "" {
+		validLoRA, loraErr := ValidatePiOMLXLoRAAdapter(opts.LoRAAdapter)
+		if loraErr != nil {
+			return "", loraErr
+		}
+		opts.LoRAAdapter = validLoRA
+	}
 	if err := privatefs.EnsureDir(scratchDir); err != nil {
 		return "", err
 	}
+	opts = sanitizePiRequestOptionsSampling(opts)
 	data, err := json.Marshal(opts)
 	if err != nil {
 		return "", err
@@ -127,11 +260,29 @@ func WritePiRequestOptionsExtension(scratchDir string, opts PiRequestOptions) (s
 // An explicit message list excludes Pi's runtime metadata (including its
 // working directory) from requests that produce public text.
 func writePiStructuredOutputExtension(scratchDir string, schema json.RawMessage, messages []map[string]string, reasoningBudget int) (string, error) {
+	if err := ValidatePiNativeOutputSchema(schema); err != nil {
+		return "", err
+	}
 	return WritePiRequestOptionsExtension(scratchDir, PiRequestOptions{
 		Schema:                schema,
 		Messages:              messages,
 		ReasoningBudgetTokens: reasoningBudget,
 	})
+}
+
+// WritePiPriorityExtension writes only the embedded minimal Pi extension
+// without structured.json so plain-text and prompt-guided tool-free calls can
+// propagate opt-in X-Skydive-Priority headers to managed Kits without forcing
+// response_format json_schema.
+func WritePiPriorityExtension(scratchDir string) (string, error) {
+	if err := privatefs.EnsureDir(scratchDir); err != nil {
+		return "", err
+	}
+	extPath := filepath.Join(scratchDir, "pi_structured_output.mjs")
+	if err := privatefs.WriteFile(extPath, piStructuredOutputExtensionSource, true); err != nil {
+		return "", err
+	}
+	return extPath, nil
 }
 
 // InvokePiModel runs a single tool-free RPC turn on Pi, using model when
@@ -249,7 +400,12 @@ func invokePiModelStreaming(ctx context.Context, profile Profile, dir, scratchDi
 	proc.res.bindLive(residencyKey, profile, "", proc.pid, "pi", proc.alive)
 	proc.run()
 	defer func() {
-		confirmed := proc.stop()
+		var confirmed bool
+		if ctx.Err() != nil {
+			confirmed = proc.stopAfterAbort()
+		} else {
+			confirmed = proc.stop()
+		}
 		if confirmed {
 			piResidents.forget(proc)
 		} else {

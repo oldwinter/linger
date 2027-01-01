@@ -26,7 +26,34 @@ const (
 	maxPlanDueTextRunes = 200
 )
 
-var planDelimiterTagPattern = regexp.MustCompile(`(?i)<\s*/?\s*(items|part-1)\b[^<>\r\n]*>?`)
+var planDelimiterTagPattern = regexp.MustCompile(
+	`(?i)<\s*/?\s*(items|part-1|rules|mandate_rules|open_items|triage_summary|follow_up_event)\b[^<>\r\n]*>?`,
+)
+
+var followUpDelimiterTagPattern = regexp.MustCompile(
+	`(?i)<\s*/?\s*follow_up_event\b[^<>\r\n]*>?`,
+)
+
+var angleBracketEscaper = strings.NewReplacer("<", "&lt;", ">", "&gt;")
+
+func neutralizePlanDelimiterTags(raw string) string {
+	cleaned := fence.NeutralizeTags(raw)
+	return planDelimiterTagPattern.ReplaceAllStringFunc(cleaned, angleBracketEscaper.Replace)
+}
+
+// neutralizeAndTruncate repeats tag neutralization and rune truncation until
+// reaching a fixed point so a rune cut never exposes a newly matching tag at
+// the boundary (for example "< / system-remindera" truncated to 19 runes).
+func neutralizeAndTruncate(raw string, maxRunes int, neutralize func(string) string) string {
+	out := raw
+	for {
+		truncated := truncateRunes(neutralize(out), maxRunes)
+		if truncated == out {
+			return out
+		}
+		out = truncated
+	}
+}
 
 // ErrNotAnotherMeRoom means the Agent is not the active AnotherMe of the Room.
 var ErrNotAnotherMeRoom = errors.New("not an active AnotherMe direct Room")
@@ -44,10 +71,24 @@ type WindowMessage struct {
 
 // OpenItem is one current Tracking Item given to the review.
 type OpenItem struct {
-	ID      string     `json:"id"`
-	Kind    string     `json:"kind"`
-	Content string     `json:"content"`
-	DueAt   *time.Time `json:"due_at,omitempty"`
+	ID         string     `json:"id"`
+	Kind       string     `json:"kind"`
+	Content    string     `json:"content"`
+	DueAt      *time.Time `json:"due_at,omitempty"`
+	DueText    *string    `json:"due_text,omitempty"`
+	SourceDate *string    `json:"source_date,omitempty"`
+}
+
+// Keep the original wording and reference date for unresolved timing.
+func previewItem(item store.ListProactiveTrackingItemsRow) OpenItem {
+	open := OpenItem{ID: item.ID, Kind: item.Kind, Content: item.Content}
+	if item.DueAt.Valid {
+		open.DueAt = &item.DueAt.Time
+	} else if item.DueText.Valid {
+		open.DueText = &item.DueText.String
+		open.SourceDate = &item.SourceDate
+	}
+	return open
 }
 
 // Window is the next unjudged window of twenty, when one is complete, with what
@@ -106,12 +147,7 @@ func (s *Service) NextWindow(ctx context.Context, agentManagementID, roomID stri
 		window.Messages = append(window.Messages, WindowMessage{ID: row.ID, Author: author, Text: row.Body, CreatedAt: row.CreatedAt.Time})
 	}
 	for _, item := range items {
-		open := OpenItem{ID: item.ID, Kind: item.Kind, Content: item.Content}
-		if item.DueAt.Valid {
-			due := item.DueAt.Time
-			open.DueAt = &due
-		}
-		window.OpenItems = append(window.OpenItems, open)
+		window.OpenItems = append(window.OpenItems, previewItem(item))
 	}
 	return window, nil
 }
@@ -247,7 +283,7 @@ func sanitizePlanLine(raw string, maxRunes int) string {
 	b.Grow(len(trimmed))
 	for _, r := range trimmed {
 		switch {
-		case r == '\r' || r == '\n' || r == '\t':
+		case unicode.IsSpace(r):
 			b.WriteByte(' ')
 		case unicode.IsControl(r):
 			continue
@@ -255,11 +291,11 @@ func sanitizePlanLine(raw string, maxRunes int) string {
 			b.WriteRune(r)
 		}
 	}
-	cleaned := fence.NeutralizeTags(strings.TrimSpace(b.String()))
-	cleaned = planDelimiterTagPattern.ReplaceAllStringFunc(cleaned, func(match string) string {
-		return strings.NewReplacer("<", "&lt;", ">", "&gt;").Replace(match)
-	})
-	return truncateRunes(cleaned, maxRunes)
+	out := strings.TrimSpace(b.String())
+	if out == "" {
+		return ""
+	}
+	return strings.TrimSpace(neutralizeAndTruncate(out, maxRunes, neutralizePlanDelimiterTags))
 }
 
 func (s *Service) anotherMeRoom(ctx context.Context, queries *store.Queries, agentManagementID, roomID string) (store.GetAnotherMeRoomForAgentRow, error) {

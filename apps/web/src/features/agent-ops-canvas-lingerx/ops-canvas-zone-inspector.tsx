@@ -219,11 +219,16 @@ function ZoneInspectorWikiSection({
                     )}
                   </span>
                   <button
-                    aria-label={t(m.zoneInspectorRemoveMemberAction)}
+                    aria-label={t(m.zoneInspectorRemoveDocAria, {
+                      doc: mountedDocTitleById.get(docId) ?? docId,
+                    })}
                     className="shrink-0 text-app-muted hover:text-app-ink"
                     data-testid={`ops-canvas-zone-inspector-remove-doc-${docId}`}
-                    data-voice-risk="confirm"
+                    data-voice-risk="never"
                     onClick={() => onToggleDocId(docId)}
+                    title={t(m.zoneInspectorRemoveDocAria, {
+                      doc: mountedDocTitleById.get(docId) ?? docId,
+                    })}
                     type="button"
                   >
                     <Icon icon={Cancel01Icon} size={10} />
@@ -237,6 +242,7 @@ function ZoneInspectorWikiSection({
             <div className="space-y-1">
               <div className="flex items-center gap-1.5">
                 <input
+                  aria-label={t(m.zoneWikiPageKeyToggle)}
                   className="h-7 min-w-0 flex-1 rounded-lg border border-border bg-app-surface-soft px-2 text-2xs text-app-ink placeholder:text-app-placeholder focus:outline-none focus:ring-2 focus:ring-ring"
                   data-testid="ops-canvas-zone-inspector-page-key-input"
                   onChange={(event) => onPageKeyDraftChange(event.target.value)}
@@ -245,11 +251,13 @@ function ZoneInspectorWikiSection({
                   value={pageKeyDraft}
                 />
                 <Button
+                  aria-label={t(m.zoneWikiPageKeyAdd)}
                   data-testid="ops-canvas-zone-inspector-page-key-add"
                   data-voice-readonly=""
                   disabled={atRefLimit}
                   onClick={onAddWikiPageKey}
                   size="compact"
+                  title={t(m.zoneWikiPageKeyAdd)}
                   tone="secondary"
                   type="button"
                 >
@@ -274,11 +282,12 @@ function ZoneInspectorWikiSection({
                 >
                   <span className="truncate">{key}</span>
                   <button
-                    aria-label={t(m.zoneInspectorRemoveMemberAction)}
+                    aria-label={t(m.zoneInspectorRemoveWikiPageAria, { key })}
                     className="shrink-0 text-app-muted hover:text-app-ink"
                     data-testid={`ops-canvas-zone-inspector-remove-page-key-${key}`}
-                    data-voice-risk="confirm"
+                    data-voice-risk="never"
                     onClick={() => onRemoveWikiPageKey(key)}
+                    title={t(m.zoneInspectorRemoveWikiPageAria, { key })}
                     type="button"
                   >
                     <Icon icon={Cancel01Icon} size={10} />
@@ -369,7 +378,9 @@ function ZoneInspectorMembersSection({
                 </span>
                 <div className="flex shrink-0 items-center gap-1">
                   <button
-                    aria-label={t(m.zoneInspectorInspectContextAction)}
+                    aria-label={t(m.zoneInspectorInspectMemberContextAria, {
+                      member: member.title,
+                    })}
                     className="inline-flex size-6 items-center justify-center rounded-md text-app-muted hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                     data-testid={`ops-canvas-zone-inspect-context-${member.kind}-${member.id}`}
                     data-voice-readonly=""
@@ -379,13 +390,18 @@ function ZoneInspectorMembersSection({
                         member.title,
                       )
                     }
-                    title={t(m.zoneInspectorInspectContextAction)}
+                    title={t(m.zoneInspectorInspectMemberContextAria, {
+                      member: member.title,
+                    })}
                     type="button"
                   >
                     <Icon icon={ViewIcon} size={12} />
                   </button>
                   {!readOnly ? (
                     <button
+                      aria-label={t(m.zoneInspectorRevokeMemberAria, {
+                        member: member.title,
+                      })}
                       className="rounded-md px-1.5 py-0.5 font-medium text-(--app-status-danger-text) hover:bg-app-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                       data-testid={`ops-canvas-zone-remove-member-${member.kind}-${member.id}`}
                       data-voice-risk="never"
@@ -426,6 +442,9 @@ function ZoneInspectorMembersSection({
                     {truncateCodePoints(member.title, 26)}
                   </span>
                   <button
+                    aria-label={t(m.zoneInspectorMountMemberAria, {
+                      member: member.title,
+                    })}
                     className="shrink-0 rounded-md border border-border bg-app-surface-soft px-2 py-0.5 font-medium text-app-ink hover:bg-app-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                     data-testid={`ops-canvas-zone-add-member-${member.kind}-${member.id}`}
                     data-voice-risk="confirm"
@@ -528,12 +547,16 @@ function ZoneInspectorArchivedSection({
                     </p>
                   </div>
                   <button
-                    aria-label={t(m.zoneInspectorDeletePermanent)}
+                    aria-label={t(m.zoneInspectorDeleteArchivedAria, {
+                      zone: archived.title || archived.zoneId,
+                    })}
                     className="inline-flex size-6 shrink-0 items-center justify-center rounded-md text-app-muted hover:bg-app-hover hover:text-(--app-status-danger-text) focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                     data-testid={`ops-canvas-zone-delete-${archived.zoneId}`}
                     data-voice-risk="never"
                     onClick={() => onRequestDeleteZone(archived)}
-                    title={t(m.zoneInspectorDeletePermanent)}
+                    title={t(m.zoneInspectorDeleteArchivedAria, {
+                      zone: archived.title || archived.zoneId,
+                    })}
                     type="button"
                   >
                     <Icon icon={Delete02Icon} size={13} />

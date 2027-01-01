@@ -5,9 +5,8 @@ import {
   ShieldAlertIcon,
   ShieldCheckIcon,
 } from "@hugeicons/core-free-icons";
-import { errorMessage } from "@linger/service-kit";
-import { useQuery } from "@tanstack/react-query";
-import { useMemo, useRef, useState } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Link, useParams, useSearchParams } from "react-router";
 
 import { Button, buttonClassName } from "@/components/ui/button";
@@ -29,11 +28,19 @@ import { useActiveComputer } from "@/features/settings/use-active-computer";
 import { useOptionalTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { settingsDeclutterMessages as dm } from "@/i18n/settings-declutter-lingerx.messages";
 import { useT } from "@/i18n/use-translation";
+import { formatSafeUiError } from "@/lib/safe-error-detail";
 
 import { AirlockDryRunTester } from "./airlock-dry-run-tester";
 import { AutoreviewConsoleSection } from "@/features/autoreview/autoreview-console-section";
+import { OutboundBreakerAlertHost } from "@/features/autoreview/outbound-breaker-alert-host";
+import {
+  autoreviewOverviewQueryKey,
+  getAutoreviewSourceId,
+} from "@/features/autoreview/queries";
 import {
   createPrivacyRouterClient,
+  sanitizeGlossaryEntries,
+  sanitizePendingAirlockDecisions,
   type DecisionChoice,
   type GlossaryEntry,
   type PrivacyPolicyMode,
@@ -54,6 +61,15 @@ import {
   useUpdatePrivacyPolicyMutation,
 } from "./queries";
 import { SavingsCockpitCard } from "./savings-cockpit-card";
+import {
+  buildPrivacyRouterScopeKey,
+  clearScopeFeedback,
+  createPrivacyRouterScopeLocks,
+  EMPTY_PRIVACY_SCOPE_UI_STATE,
+  patchScopeUiState,
+  type PrivacyRouterScopeLocks,
+  type PrivacyRouterScopeUiState,
+} from "./scope-isolation";
 
 export interface PrivacyRouterPageProps {
   readonly tenantId?: string;
@@ -75,16 +91,37 @@ export function PrivacyRouterPage({
   tenantId: tenantIdProp,
 }: PrivacyRouterPageProps = {}) {
   const t = useT();
+  const queryClient = useQueryClient();
   const interfaceMode = useInterfaceMode();
   const isEveryday = Boolean(interfaceMode?.simple);
   const [searchParams, setSearchParams] = useSearchParams();
-  const [mutationError, setMutationError] = useState<string | null>(null);
-  const [decisionNotice, setDecisionNotice] = useState<string | null>(null);
-  const submittingDecisionIdsRef = useRef<Set<string>>(new Set());
-  const dryRunPendingRef = useRef(false);
-  const policyInFlightRef = useRef(false);
-  const glossaryInFlightRef = useRef(false);
-  const purgeInFlightRef = useRef(false);
+  const [scopeUiByKey, setScopeUiByKey] = useState<
+    Record<string, PrivacyRouterScopeUiState>
+  >({});
+  const locksRef = useRef<PrivacyRouterScopeLocks | null>(null);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  function getLocks(): PrivacyRouterScopeLocks {
+    if (locksRef.current === null) {
+      locksRef.current = createPrivacyRouterScopeLocks();
+    }
+    return locksRef.current;
+  }
+
+  function updateScopeUi(
+    targetScopeKey: string,
+    updater: (prev: PrivacyRouterScopeUiState) => PrivacyRouterScopeUiState,
+  ) {
+    if (!mountedRef.current) return;
+    setScopeUiByKey((prev) => patchScopeUiState(prev, targetScopeKey, updater));
+  }
 
   const queryComputerId = searchParams.get("computer")?.trim() || undefined;
   const highlightVault = searchParams.get("section") === "vault";
@@ -105,9 +142,12 @@ export function PrivacyRouterPage({
   });
 
   const tenantId = activeComputer.tenantId ?? "default";
+  const realComputerId = activeComputer.computerId;
   const computerId =
-    activeComputer.computerId ?? (clientOverride ? "injected" : undefined);
+    realComputerId ?? (clientOverride ? "injected" : undefined);
   const queryComputerScope = computerId ?? "";
+  const scopeKey = buildPrivacyRouterScopeKey(tenantId, queryComputerScope);
+  const activeScopeUi = scopeUiByKey[scopeKey] ?? EMPTY_PRIVACY_SCOPE_UI_STATE;
 
   const client = useMemo(
     () =>
@@ -158,22 +198,20 @@ export function PrivacyRouterPage({
   );
 
   const overview = overviewQuery.data;
-  const pendingDecisions = Array.isArray(overview?.pending_decisions)
-    ? overview.pending_decisions.filter((decision) =>
-        Boolean(decision && typeof decision.decision_id === "string"),
-      )
-    : [];
+  const pendingDecisions = sanitizePendingAirlockDecisions(
+    overview?.pending_decisions,
+  );
   const pendingDecisionCount = pendingDecisions.length;
   const policyMode = overview?.policy?.mode;
-  const totalMasked = overview?.session_audit?.total_masked ?? 0;
+  const totalMasked =
+    typeof overview?.session_audit?.total_masked === "number" &&
+    Number.isFinite(overview.session_audit.total_masked)
+      ? overview.session_audit.total_masked
+      : 0;
   const pricingModels = Array.isArray(overview?.pricing_models)
     ? overview.pricing_models
     : [];
-  const glossaryEntries = Array.isArray(overview?.glossary)
-    ? overview.glossary.filter((entry) =>
-        Boolean(entry && typeof entry.term === "string"),
-      )
-    : [];
+  const glossaryEntries = sanitizeGlossaryEntries(overview?.glossary);
 
   const routeTenantId = useParams().tenantId;
   const resolvedTenantId = activeComputer.tenantId || routeTenantId;
@@ -202,89 +240,156 @@ export function PrivacyRouterPage({
     ? `/t/${encodeURIComponent(resolvedTenantId)}/settings/system-models#token-saving-preset`
     : undefined;
 
-  function reportMutationError(error: unknown) {
-    setMutationError(errorMessage(error));
+  function reportScopedMutationError(targetScopeKey: string, error: unknown) {
+    const safeMessage = formatSafeUiError(error, t(m.loadErrorTitle));
+    updateScopeUi(targetScopeKey, (prev) => ({
+      ...prev,
+      mutationError: safeMessage,
+    }));
   }
 
   function handlePolicyModeChange(mode: PrivacyPolicyMode) {
-    if (policyInFlightRef.current || updatePolicy.isPending) return;
-    setMutationError(null);
+    const targetScopeKey = scopeKey;
+    const locks = getLocks();
+    if (locks.policy.has(targetScopeKey)) return;
     if (
       enterpriseLock?.active &&
       (enterpriseLock.privacyAirlockLocked ||
         !isPrivacyModeAllowedByOrgFloor(mode, enterpriseLock.minMode))
     ) {
-      setMutationError(
-        t(enterpriseMessages.privacyLockDowngradeBlocked, {
+      updateScopeUi(targetScopeKey, (prev) => ({
+        ...prev,
+        mutationError: t(enterpriseMessages.privacyLockDowngradeBlocked, {
           floor: enterpriseLock.minMode,
         }),
-      );
+      }));
       return;
     }
-    policyInFlightRef.current = true;
-    updatePolicy.mutate(
-      { mode },
-      {
-        onError: reportMutationError,
-        onSettled: () => {
-          policyInFlightRef.current = false;
-        },
-      },
-    );
+    locks.policy.add(targetScopeKey);
+    updateScopeUi(targetScopeKey, (prev) => ({
+      ...prev,
+      mutationError: null,
+      policyInFlight: true,
+    }));
+    void (async () => {
+      try {
+        await updatePolicy.mutateAsync({ mode });
+      } catch (error) {
+        reportScopedMutationError(targetScopeKey, error);
+      } finally {
+        locks.policy.delete(targetScopeKey);
+        updateScopeUi(targetScopeKey, (prev) => ({
+          ...prev,
+          policyInFlight: false,
+        }));
+      }
+    })();
   }
 
   function handleLocalClassifierChange(enabled: boolean) {
-    if (policyInFlightRef.current || updatePolicy.isPending) return;
-    policyInFlightRef.current = true;
-    setMutationError(null);
-    updatePolicy.mutate(
-      {
-        local_classifier_enabled: enabled,
-        classifier_engine: enabled ? "hot_llm" : "l1_only",
-      },
-      {
-        onError: reportMutationError,
-        onSettled: () => {
-          policyInFlightRef.current = false;
-        },
-      },
-    );
+    const targetScopeKey = scopeKey;
+    const locks = getLocks();
+    if (locks.policy.has(targetScopeKey)) return;
+    locks.policy.add(targetScopeKey);
+    updateScopeUi(targetScopeKey, (prev) => ({
+      ...prev,
+      mutationError: null,
+      policyInFlight: true,
+    }));
+    void (async () => {
+      try {
+        await updatePolicy.mutateAsync({
+          local_classifier_enabled: enabled,
+          classifier_engine: enabled ? "hot_llm" : "l1_only",
+        });
+      } catch (error) {
+        reportScopedMutationError(targetScopeKey, error);
+      } finally {
+        locks.policy.delete(targetScopeKey);
+        updateScopeUi(targetScopeKey, (prev) => ({
+          ...prev,
+          policyInFlight: false,
+        }));
+      }
+    })();
   }
 
   function handlePurgeSession(sessionId: string) {
-    if (purgeInFlightRef.current || purgeSession.isPending) return;
-    purgeInFlightRef.current = true;
-    setMutationError(null);
-    purgeSession.mutate(sessionId, {
-      onError: reportMutationError,
-      onSettled: () => {
-        purgeInFlightRef.current = false;
-      },
-    });
+    const targetScopeKey = scopeKey;
+    const locks = getLocks();
+    if (locks.purge.has(targetScopeKey)) return;
+    locks.purge.add(targetScopeKey);
+    updateScopeUi(targetScopeKey, (prev) => ({
+      ...prev,
+      mutationError: null,
+      purgeInFlight: true,
+    }));
+    void (async () => {
+      try {
+        await purgeSession.mutateAsync(sessionId);
+      } catch (error) {
+        reportScopedMutationError(targetScopeKey, error);
+      } finally {
+        locks.purge.delete(targetScopeKey);
+        updateScopeUi(targetScopeKey, (prev) => ({
+          ...prev,
+          purgeInFlight: false,
+        }));
+      }
+    })();
   }
 
   function handleSubmitDecision(decisionId: string, choice: DecisionChoice) {
-    if (submittingDecisionIdsRef.current.has(decisionId)) return;
-    submittingDecisionIdsRef.current.add(decisionId);
-    setMutationError(null);
-    setDecisionNotice(null);
-    submitDecision.mutate(
-      { decisionId, choice },
-      {
-        onError: reportMutationError,
-        onSettled: () => {
-          submittingDecisionIdsRef.current.delete(decisionId);
-        },
-        onSuccess: () => setDecisionNotice(t(m.decisionRecordedNotice)),
-      },
-    );
+    const targetScopeKey = scopeKey;
+    const locks = getLocks();
+    let decisionSet = locks.decisionsByScope.get(targetScopeKey);
+    if (decisionSet?.has(decisionId)) return;
+    if (!decisionSet) {
+      decisionSet = new Set<string>();
+      locks.decisionsByScope.set(targetScopeKey, decisionSet);
+    }
+    decisionSet.add(decisionId);
+    const nextSubmittingCount = decisionSet.size;
+    updateScopeUi(targetScopeKey, (prev) => ({
+      ...prev,
+      decisionNotice: null,
+      mutationError: null,
+      submittingDecisionCount: nextSubmittingCount,
+    }));
+    void (async () => {
+      try {
+        await submitDecision.mutateAsync({ decisionId, choice });
+        updateScopeUi(targetScopeKey, (prev) => ({
+          ...prev,
+          decisionNotice: t(m.decisionRecordedNotice),
+        }));
+      } catch (error) {
+        reportScopedMutationError(targetScopeKey, error);
+      } finally {
+        const currentSet = locks.decisionsByScope.get(targetScopeKey);
+        currentSet?.delete(decisionId);
+        const remaining = currentSet?.size ?? 0;
+        if (remaining === 0) {
+          locks.decisionsByScope.delete(targetScopeKey);
+        }
+        updateScopeUi(targetScopeKey, (prev) => ({
+          ...prev,
+          submittingDecisionCount: remaining,
+        }));
+      }
+    })();
   }
 
   async function handleUpdateGlossary(
     entries: readonly GlossaryEntry[],
   ): Promise<boolean> {
-    if (glossaryInFlightRef.current || updateGlossary.isPending) return false;
-    setMutationError(null);
+    const targetScopeKey = scopeKey;
+    const locks = getLocks();
+    if (locks.glossary.has(targetScopeKey)) return false;
+    updateScopeUi(targetScopeKey, (prev) => ({
+      ...prev,
+      mutationError: null,
+    }));
     if (enterpriseLock?.active && enterpriseLock.orgGlossary.length > 0) {
       const lockedTerms = new Set(
         enterpriseLock.orgGlossary.map((entry) => entry.term.toLowerCase()),
@@ -296,35 +401,91 @@ export function PrivacyRouterPage({
         (term) => !nextTerms.has(term),
       );
       if (droppedLockedTerm) {
-        setMutationError(t(enterpriseMessages.privacyLockGlossaryLockedHint));
+        updateScopeUi(targetScopeKey, (prev) => ({
+          ...prev,
+          mutationError: t(enterpriseMessages.privacyLockGlossaryLockedHint),
+        }));
         return false;
       }
     }
-    glossaryInFlightRef.current = true;
+    locks.glossary.add(targetScopeKey);
+    updateScopeUi(targetScopeKey, (prev) => ({
+      ...prev,
+      glossaryInFlight: true,
+    }));
     try {
       await updateGlossary.mutateAsync(entries);
       return true;
     } catch (error) {
-      reportMutationError(error);
+      reportScopedMutationError(targetScopeKey, error);
       return false;
     } finally {
-      glossaryInFlightRef.current = false;
+      locks.glossary.delete(targetScopeKey);
+      updateScopeUi(targetScopeKey, (prev) => ({
+        ...prev,
+        glossaryInFlight: false,
+      }));
     }
   }
 
   function handleSelectReferenceModel(modelId: string) {
-    setMutationError(null);
-    setReferenceModel.mutate(modelId, { onError: reportMutationError });
+    const targetScopeKey = scopeKey;
+    const locks = getLocks();
+    if (locks.referenceModel.has(targetScopeKey)) return;
+    locks.referenceModel.add(targetScopeKey);
+    updateScopeUi(targetScopeKey, (prev) => ({
+      ...prev,
+      mutationError: null,
+      referenceModelInFlight: true,
+    }));
+    void (async () => {
+      try {
+        await setReferenceModel.mutateAsync(modelId);
+      } catch (error) {
+        reportScopedMutationError(targetScopeKey, error);
+      } finally {
+        locks.referenceModel.delete(targetScopeKey);
+        updateScopeUi(targetScopeKey, (prev) => ({
+          ...prev,
+          referenceModelInFlight: false,
+        }));
+      }
+    })();
   }
 
   function handleRunDryRun(text: string) {
-    if (dryRunPendingRef.current || compareClassifiers.isPending) return;
-    dryRunPendingRef.current = true;
-    compareClassifiers.mutate(text, {
-      onSettled: () => {
-        dryRunPendingRef.current = false;
-      },
-    });
+    const targetScopeKey = scopeKey;
+    const locks = getLocks();
+    if (locks.compare.has(targetScopeKey)) return;
+    locks.compare.add(targetScopeKey);
+    updateScopeUi(targetScopeKey, (prev) => ({
+      ...prev,
+      compareError: null,
+      compareInFlight: true,
+    }));
+    void (async () => {
+      try {
+        const result = await compareClassifiers.mutateAsync(text);
+        updateScopeUi(targetScopeKey, (prev) => ({
+          ...prev,
+          compareError: null,
+          compareResult: result,
+        }));
+      } catch (error) {
+        const safeMessage = formatSafeUiError(error, t(m.loadErrorTitle));
+        updateScopeUi(targetScopeKey, (prev) => ({
+          ...prev,
+          compareError: safeMessage,
+          compareResult: null,
+        }));
+      } finally {
+        locks.compare.delete(targetScopeKey);
+        updateScopeUi(targetScopeKey, (prev) => ({
+          ...prev,
+          compareInFlight: false,
+        }));
+      }
+    })();
   }
 
   return (
@@ -344,8 +505,13 @@ export function PrivacyRouterPage({
           {activeComputer.pickerOptions.length > 0 && computerId ? (
             <ComputerPicker
               onSelect={(nextId) => {
-                setMutationError(null);
-                setDecisionNotice(null);
+                const nextScopeKey = buildPrivacyRouterScopeKey(
+                  tenantId,
+                  nextId,
+                );
+                setScopeUiByKey((prev) =>
+                  clearScopeFeedback(prev, nextScopeKey),
+                );
                 activeComputer.selectComputer(nextId);
               }}
               options={activeComputer.pickerOptions}
@@ -392,9 +558,21 @@ export function PrivacyRouterPage({
             disabled={!computerId}
             loading={overviewQuery.isFetching}
             onClick={() => {
-              setMutationError(null);
-              setDecisionNotice(null);
+              const targetScopeKey = scopeKey;
+              setScopeUiByKey((prev) =>
+                clearScopeFeedback(prev, targetScopeKey),
+              );
               void overviewQuery.refetch();
+              if (teamHubRuntime && resolvedTenantId && realComputerId) {
+                void queryClient.invalidateQueries({
+                  exact: true,
+                  queryKey: autoreviewOverviewQueryKey(
+                    resolvedTenantId,
+                    realComputerId,
+                    getAutoreviewSourceId(teamHubRuntime.client),
+                  ),
+                });
+              }
             }}
             size="compact"
             tone="secondary"
@@ -415,7 +593,7 @@ export function PrivacyRouterPage({
           >
             <span>{t(m.policyOffBanner)}</span>
             <Button
-              loading={updatePolicy.isPending}
+              loading={activeScopeUi.policyInFlight}
               onClick={() => handlePolicyModeChange("standard")}
               size="compact"
               tone="secondary"
@@ -426,8 +604,15 @@ export function PrivacyRouterPage({
         </FormFeedback>
       ) : null}
 
-      {mutationError ? (
-        <FormFeedback tone="danger">{mutationError}</FormFeedback>
+      {activeScopeUi.mutationError ? (
+        <FormFeedback tone="danger">{activeScopeUi.mutationError}</FormFeedback>
+      ) : null}
+
+      {teamHubRuntime && resolvedTenantId && realComputerId ? (
+        <OutboundBreakerAlertHost
+          computerId={realComputerId}
+          tenantId={resolvedTenantId}
+        />
       ) : null}
 
       {activeComputer.isLoading || (computerId && overviewQuery.isLoading) ? (
@@ -445,7 +630,7 @@ export function PrivacyRouterPage({
       ) : activeComputer.isError && !computerId ? (
         <div className="flex flex-col gap-3">
           <FormFeedback tone="danger">
-            {errorMessage(activeComputer.error) || t(m.computersLoadError)}
+            {formatSafeUiError(activeComputer.error, t(m.computersLoadError))}
           </FormFeedback>
           <div>
             <Button
@@ -483,9 +668,7 @@ export function PrivacyRouterPage({
       ) : overviewQuery.isError || !overview ? (
         <div className="flex flex-col gap-3">
           <FormFeedback tone="danger">
-            {overviewQuery.error instanceof Error
-              ? overviewQuery.error.message
-              : t(m.loadErrorTitle)}
+            {formatSafeUiError(overviewQuery.error, t(m.loadErrorTitle))}
           </FormFeedback>
           <div>
             <Button
@@ -557,17 +740,17 @@ export function PrivacyRouterPage({
             classifierStatus={
               isEveryday ? undefined : overview.classifier_status
             }
-            decisionNotice={decisionNotice}
+            decisionNotice={activeScopeUi.decisionNotice}
             enterpriseLock={enterpriseLock}
             glossary={glossaryEntries}
-            isPurging={purgeSession.isPending}
-            isSubmittingDecision={submitDecision.isPending}
-            isUpdatingGlossary={updateGlossary.isPending}
+            isPurging={activeScopeUi.purgeInFlight}
+            isSubmittingDecision={activeScopeUi.submittingDecisionCount > 0}
+            isUpdatingGlossary={activeScopeUi.glossaryInFlight}
             isUpdatingPolicy={
-              updatePolicy.isPending ||
+              activeScopeUi.policyInFlight ||
               Boolean(enterpriseLock?.privacyAirlockLocked)
             }
-            key={`airlock-panel:${tenantId}:${computerId ?? ""}`}
+            key={`airlock-panel:${scopeKey}`}
             onLocalClassifierChange={
               isEveryday ? undefined : handleLocalClassifierChange
             }
@@ -592,22 +775,18 @@ export function PrivacyRouterPage({
                 <div className="mt-4 flex flex-col gap-4">
                   <AirlockDryRunTester
                     classifierStatus={overview.classifier_status}
-                    compareError={
-                      compareClassifiers.isError
-                        ? errorMessage(compareClassifiers.error)
-                        : null
-                    }
-                    compareResult={compareClassifiers.data ?? null}
-                    isComparing={compareClassifiers.isPending}
-                    key={`dry-run:${tenantId}:${computerId ?? ""}`}
+                    compareError={activeScopeUi.compareError}
+                    compareResult={activeScopeUi.compareResult}
+                    isComparing={activeScopeUi.compareInFlight}
+                    key={`dry-run:${scopeKey}`}
                     onRunTest={handleRunDryRun}
                     policy={overview.policy}
                   />
 
-                  {teamHubRuntime && resolvedTenantId && computerId ? (
+                  {teamHubRuntime && resolvedTenantId && realComputerId ? (
                     <AutoreviewConsoleSection
-                      computerId={computerId}
-                      key={`autoreview:${resolvedTenantId}:${computerId}`}
+                      computerId={realComputerId}
+                      showBreakerAlerts={false}
                       tenantId={resolvedTenantId}
                     />
                   ) : null}
@@ -627,8 +806,10 @@ export function PrivacyRouterPage({
                   </div>
                 ) : null}
                 <SavingsCockpitCard
-                  isUpdatingReferenceModel={setReferenceModel.isPending}
-                  key={`savings:${tenantId}:${computerId ?? ""}`}
+                  isUpdatingReferenceModel={
+                    activeScopeUi.referenceModelInFlight
+                  }
+                  key={`savings:${scopeKey}`}
                   onSelectReferenceModel={handleSelectReferenceModel}
                   pricingModels={pricingModels}
                   snapshot={overview.savings}

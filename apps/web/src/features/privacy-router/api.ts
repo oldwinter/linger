@@ -393,19 +393,313 @@ function buildRouteBase(
   return new URL(path, base).toString().replace(/\/+$/, "");
 }
 
+const VALID_DECISION_CHOICES: ReadonlySet<DecisionChoice> = new Set([
+  "pseudonymize_and_send",
+  "fallback_local",
+  "abort",
+]);
+
+const VALID_POLICY_MODES: ReadonlySet<PrivacyPolicyMode> = new Set(
+  PRIVACY_POLICY_MODES,
+);
+
+const VALID_ENTITY_CATEGORIES: ReadonlySet<string> = new Set(ENTITY_CATEGORIES);
+
+export function isPlainObject(
+  value: unknown,
+): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+export function createInvalidPrivacyResponseError(
+  status = 502,
+): PrivacyRouterApiError {
+  return new PrivacyRouterApiError({
+    status,
+    code: "INVALID_RESPONSE",
+    message: "",
+  });
+}
+
+function nonNegativeFiniteNumber(value: unknown): number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0
+    ? value
+    : 0;
+}
+
+function nonNegativeFiniteInt(value: unknown): number {
+  return Math.floor(nonNegativeFiniteNumber(value));
+}
+
+function sanitizeEntityCountsMap(
+  raw: unknown,
+): Partial<Record<EntityCategory, number>> {
+  if (!isPlainObject(raw)) return {};
+  const counts: Partial<Record<EntityCategory, number>> = {};
+  for (const [key, value] of Object.entries(raw)) {
+    if (!VALID_ENTITY_CATEGORIES.has(key)) continue;
+    if (typeof value === "number" && Number.isFinite(value) && value > 0) {
+      counts[key as EntityCategory] = Math.floor(value);
+    }
+  }
+  return counts;
+}
+
+function sanitizeRecordNumberMap(raw: unknown): Record<string, number> {
+  if (!isPlainObject(raw)) return {};
+  const counts: Record<string, number> = {};
+  for (const [key, value] of Object.entries(raw)) {
+    if (typeof value === "number" && Number.isFinite(value) && value > 0) {
+      counts[key] = Math.floor(value);
+    }
+  }
+  return counts;
+}
+
+export function normalizePrivacyPolicyState(raw: unknown): PrivacyPolicyState {
+  const record = isPlainObject(raw) ? raw : {};
+  const mode: PrivacyPolicyMode =
+    typeof record.mode === "string" &&
+    VALID_POLICY_MODES.has(record.mode as PrivacyPolicyMode)
+      ? (record.mode as PrivacyPolicyMode)
+      : "standard";
+  const blockCategories = Array.isArray(record.block_categories)
+    ? record.block_categories.filter(
+        (cat): cat is EntityCategory =>
+          typeof cat === "string" && VALID_ENTITY_CATEGORIES.has(cat),
+      )
+    : [];
+  const rawEngine = record.classifier_engine;
+  const classifierEngine: PrivacyClassifierEngine | undefined =
+    rawEngine === "l1_only" || rawEngine === "hot_llm" ? rawEngine : undefined;
+  return {
+    block_categories: blockCategories,
+    ...(classifierEngine ? { classifier_engine: classifierEngine } : {}),
+    local_classifier_enabled: record.local_classifier_enabled === true,
+    max_high_risk_before_block: nonNegativeFiniteInt(
+      record.max_high_risk_before_block,
+    ),
+    mode,
+  };
+}
+
+export function normalizePrivacyClassifierStatus(
+  raw: unknown,
+): PrivacyClassifierStatus | undefined {
+  if (!isPlainObject(raw)) return undefined;
+  const activeEngine: PrivacyClassifierEngine =
+    raw.active_engine === "hot_llm" ? "hot_llm" : "l1_only";
+  const hotModel = nonEmptyTrimmed(raw.hot_llm_model);
+  const hotEndpoint = nonEmptyTrimmed(raw.hot_llm_endpoint);
+  return {
+    active_engine: activeEngine,
+    hot_llm_available: raw.hot_llm_available === true,
+    ...(hotModel ? { hot_llm_model: hotModel } : {}),
+    ...(hotEndpoint ? { hot_llm_endpoint: hotEndpoint } : {}),
+  };
+}
+
+export function sanitizeGlossaryEntries(raw: unknown): GlossaryEntry[] {
+  if (!Array.isArray(raw)) return [];
+  const entries: GlossaryEntry[] = [];
+  for (const item of raw) {
+    if (!isPlainObject(item)) continue;
+    const term = nonEmptyTrimmed(item.term);
+    if (!term || typeof item.category !== "string") continue;
+    const normalizedCat = item.category.trim().toUpperCase();
+    const category: EntityCategory = VALID_ENTITY_CATEGORIES.has(normalizedCat)
+      ? (normalizedCat as EntityCategory)
+      : "CUSTOM_TERM";
+    entries.push({
+      category,
+      ...(typeof item.case_sensitive === "boolean"
+        ? { case_sensitive: item.case_sensitive }
+        : {}),
+      term,
+      ...(typeof item.whole_word === "boolean"
+        ? { whole_word: item.whole_word }
+        : {}),
+    });
+  }
+  return entries;
+}
+
+/**
+ * Validates pending Airlock decision items: requires plain objects with string
+ * `decision_id` and string `endpoint`, strips non-string `room_id` (marking
+ * origin unverified), and sanitizes nested fields so malformed payloads can
+ * never throw during rendering.
+ */
+export function sanitizePendingAirlockDecisions(
+  raw: unknown,
+): PendingAirlockDecision[] {
+  if (!Array.isArray(raw)) return [];
+  const decisions: PendingAirlockDecision[] = [];
+  for (const item of raw) {
+    if (!isPlainObject(item)) continue;
+    const decisionId = nonEmptyTrimmed(item.decision_id);
+    if (!decisionId || typeof item.endpoint !== "string") continue;
+    const roomId = nonEmptyTrimmed(item.room_id);
+    const runId = nonEmptyTrimmed(item.run_id);
+    const taskId = nonEmptyTrimmed(item.task_id);
+    const choices = Array.isArray(item.choices)
+      ? item.choices.filter(
+          (choice): choice is DecisionChoice =>
+            typeof choice === "string" &&
+            VALID_DECISION_CHOICES.has(choice as DecisionChoice),
+        )
+      : [];
+    decisions.push({
+      choices,
+      created_at: typeof item.created_at === "string" ? item.created_at : "",
+      decision_id: decisionId,
+      endpoint: item.endpoint,
+      entity_counts: sanitizeEntityCountsMap(item.entity_counts),
+      ...(typeof item.in_flight === "boolean"
+        ? { in_flight: item.in_flight }
+        : {}),
+      origin_verified: Boolean(roomId) && item.origin_verified === true,
+      reason: typeof item.reason === "string" ? item.reason : "",
+      ...(roomId ? { room_id: roomId } : {}),
+      ...(runId ? { run_id: runId } : {}),
+      session_id: typeof item.session_id === "string" ? item.session_id : "",
+      ...(taskId ? { task_id: taskId } : {}),
+    });
+  }
+  return decisions;
+}
+
+function normalizePrivacyClassifierCompareTrack(
+  raw: unknown,
+  fallbackEngine: PrivacyClassifierEngine,
+): PrivacyClassifierCompareTrack | undefined {
+  if (!isPlainObject(raw)) return undefined;
+  const engine: PrivacyClassifierEngine =
+    raw.engine === "hot_llm" || raw.engine === "l1_only"
+      ? raw.engine
+      : fallbackEngine;
+  const modelId = nonEmptyTrimmed(raw.model_id);
+  const detail = typeof raw.detail === "string" ? raw.detail : undefined;
+  const spans: PrivacyClassifierCompareSpan[] = Array.isArray(raw.spans)
+    ? raw.spans.filter((span): span is PrivacyClassifierCompareSpan =>
+        isPlainObject(span),
+      )
+    : [];
+  return {
+    available: raw.available === true,
+    degraded: raw.degraded === true,
+    ...(detail !== undefined ? { detail } : {}),
+    engine,
+    entity_counts: sanitizeRecordNumberMap(raw.entity_counts),
+    finding_count: nonNegativeFiniteInt(raw.finding_count),
+    latency_ms: nonNegativeFiniteNumber(raw.latency_ms),
+    masked_text: typeof raw.masked_text === "string" ? raw.masked_text : "",
+    ...(modelId ? { model_id: modelId } : {}),
+    spans,
+  };
+}
+
+/**
+ * Normalizes dry-run classifier compare responses so `200 OK null`, non-object
+ * bodies, or object-typed `tracks.*.masked_text` never throw V8 errors or
+ * React child crashes.
+ */
+export function normalizePrivacyClassifierCompareResponse(
+  raw: unknown,
+): PrivacyClassifierCompareResponse | null {
+  if (!isPlainObject(raw)) return null;
+  const rawTracks = isPlainObject(raw.tracks) ? raw.tracks : {};
+  const l1Only = normalizePrivacyClassifierCompareTrack(
+    rawTracks.l1_only,
+    "l1_only",
+  );
+  const hotLlm = normalizePrivacyClassifierCompareTrack(
+    rawTracks.hot_llm,
+    "hot_llm",
+  );
+  const tracks: Partial<
+    Record<PrivacyClassifierEngine, PrivacyClassifierCompareTrack>
+  > = {
+    ...(l1Only ? { l1_only: l1Only } : {}),
+    ...(hotLlm ? { hot_llm: hotLlm } : {}),
+  };
+  const rawDiff = isPlainObject(raw.diff) ? raw.diff : {};
+  const classifierStatus = normalizePrivacyClassifierStatus(
+    raw.classifier_status,
+  ) ?? {
+    active_engine: "l1_only",
+    hot_llm_available: false,
+  };
+  return {
+    classifier_status: classifierStatus,
+    diff: {
+      hot_llm_count: nonNegativeFiniteInt(rawDiff.hot_llm_count),
+      l1_baseline_count: nonNegativeFiniteInt(rawDiff.l1_baseline_count),
+      only_hot_llm_count: nonNegativeFiniteInt(rawDiff.only_hot_llm_count),
+    },
+    input_chars: nonNegativeFiniteInt(raw.input_chars),
+    tracks,
+  };
+}
+
+/**
+ * Safely merges an updated savings snapshot into a cached overview without
+ * crashing when either `updatedSavings` or `current.savings` is nullish or
+ * malformed.
+ */
+export function mergeUpdatedSavingsSnapshot(
+  current: PrivacyRouterOverview,
+  updatedSavings: unknown,
+): PrivacyRouterOverview {
+  if (!isPlainObject(updatedSavings)) return current;
+  const nextSavings = {
+    ...(updatedSavings as unknown as SavingsCockpitSnapshot),
+    per_task: Array.isArray(updatedSavings.per_task)
+      ? (updatedSavings.per_task as SavingsCockpitSnapshot["per_task"])
+      : [],
+  };
+  const existing = isPlainObject(current.savings) ? current.savings : null;
+  if (!existing) {
+    return { ...current, savings: nextSavings };
+  }
+  const incomingEmpty =
+    nonNegativeFiniteNumber(nextSavings.total_local_calls) === 0 &&
+    nonNegativeFiniteNumber(nextSavings.total_cloud_calls) === 0 &&
+    nonNegativeFiniteNumber(nextSavings.total_saved_tokens) === 0 &&
+    nonNegativeFiniteNumber(nextSavings.month_saved_usd) === 0;
+  const existingHasData =
+    nonNegativeFiniteNumber(existing.total_local_calls) > 0 ||
+    nonNegativeFiniteNumber(existing.total_cloud_calls) > 0 ||
+    nonNegativeFiniteNumber(existing.total_saved_tokens) > 0 ||
+    nonNegativeFiniteNumber(existing.month_saved_usd) > 0;
+  if (incomingEmpty && existingHasData) {
+    return {
+      ...current,
+      savings: {
+        ...current.savings,
+        referenceModelId:
+          typeof nextSavings.referenceModelId === "string"
+            ? nextSavings.referenceModelId
+            : current.savings.referenceModelId,
+      },
+    };
+  }
+  return { ...current, savings: nextSavings };
+}
+
 async function parseJsonOrThrow<T>(response: Response): Promise<T> {
   if (!response.ok) {
     let code: string | undefined;
     let message = `Request failed with HTTP ${String(response.status)}`;
     try {
-      const payload = (await response.json()) as {
-        readonly error?: { readonly code?: string; readonly message?: string };
-      };
-      if (payload.error?.message) {
-        message = payload.error.message;
-      }
-      if (payload.error?.code) {
-        code = payload.error.code;
+      const payload: unknown = await response.json();
+      if (isPlainObject(payload) && isPlainObject(payload.error)) {
+        if (typeof payload.error.message === "string") {
+          message = payload.error.message;
+        }
+        if (typeof payload.error.code === "string") {
+          code = payload.error.code;
+        }
       }
     } catch {
       // Fall back to status-based message when error body is not JSON.
@@ -419,37 +713,42 @@ async function parseJsonOrThrow<T>(response: Response): Promise<T> {
   if (response.status === 204) {
     return undefined as T;
   }
-  return (await response.json()) as T;
+  try {
+    return (await response.json()) as T;
+  } catch {
+    throw createInvalidPrivacyResponseError(response.status);
+  }
 }
 
 export function normalizePrivacyRouterOverview(
   raw: PrivacyRouterOverview | null | undefined,
 ): PrivacyRouterOverview {
-  const policy = raw?.policy;
-  const savings = raw?.savings;
+  const safeRaw: Record<string, unknown> = isPlainObject(raw) ? raw : {};
+  const savings = isPlainObject(safeRaw.savings)
+    ? (safeRaw.savings as unknown as SavingsCockpitSnapshot)
+    : undefined;
+  const classifierStatus = normalizePrivacyClassifierStatus(
+    safeRaw.classifier_status,
+  );
   return {
-    ...(raw ?? {}),
-    computer_id: typeof raw?.computer_id === "string" ? raw.computer_id : "",
-    glossary: Array.isArray(raw?.glossary) ? raw.glossary.filter(Boolean) : [],
-    pending_decisions: Array.isArray(raw?.pending_decisions)
-      ? raw.pending_decisions.filter(Boolean)
+    ...safeRaw,
+    ...(classifierStatus ? { classifier_status: classifierStatus } : {}),
+    computer_id:
+      typeof safeRaw.computer_id === "string" ? safeRaw.computer_id : "",
+    glossary: sanitizeGlossaryEntries(safeRaw.glossary),
+    pending_decisions: sanitizePendingAirlockDecisions(
+      safeRaw.pending_decisions,
+    ),
+    policy: normalizePrivacyPolicyState(safeRaw.policy),
+    pricing_models: Array.isArray(safeRaw.pricing_models)
+      ? safeRaw.pricing_models.filter((item): item is ModelPricingRate =>
+          isPlainObject(item),
+        )
       : [],
-    policy: {
-      ...(policy ?? {
-        block_categories: [],
-        local_classifier_enabled: false,
-        max_high_risk_before_block: 0,
-        mode: "standard",
-      }),
-      block_categories: Array.isArray(policy?.block_categories)
-        ? policy.block_categories
-        : [],
-    },
-    pricing_models: Array.isArray(raw?.pricing_models)
-      ? raw.pricing_models.filter(Boolean)
-      : [],
-    recent_events: Array.isArray(raw?.recent_events)
-      ? raw.recent_events.filter(Boolean)
+    recent_events: Array.isArray(safeRaw.recent_events)
+      ? safeRaw.recent_events.filter((item): item is AirlockAuditEvent =>
+          isPlainObject(item),
+        )
       : [],
     savings: savings
       ? {
@@ -457,7 +756,7 @@ export function normalizePrivacyRouterOverview(
           per_task: Array.isArray(savings.per_task) ? savings.per_task : [],
         }
       : savings,
-  } as PrivacyRouterOverview;
+  } as unknown as PrivacyRouterOverview;
 }
 
 export function createPrivacyRouterClient(
@@ -487,24 +786,36 @@ export function createPrivacyRouterClient(
 
   return {
     async getOverview(signal?: AbortSignal) {
+      const raw = await requestJson<unknown>("", {
+        method: "GET",
+        signal,
+      });
+      if (!isPlainObject(raw)) {
+        throw createInvalidPrivacyResponseError(200);
+      }
       return normalizePrivacyRouterOverview(
-        await requestJson<PrivacyRouterOverview>("", {
-          method: "GET",
-          signal,
-        }),
+        raw as unknown as PrivacyRouterOverview,
       );
     },
-    updatePrivacyPolicy(patch: Partial<PrivacyPolicyState>) {
-      return requestJson<PrivacyPolicyState>("/policy", {
+    async updatePrivacyPolicy(patch: Partial<PrivacyPolicyState>) {
+      const raw = await requestJson<unknown>("/policy", {
         method: "PATCH",
         body: JSON.stringify(patch),
       });
+      if (!isPlainObject(raw)) {
+        throw createInvalidPrivacyResponseError(200);
+      }
+      return normalizePrivacyPolicyState(raw);
     },
-    updateGlossary(entries: readonly GlossaryEntry[]) {
-      return requestJson<readonly GlossaryEntry[]>("/glossary", {
+    async updateGlossary(entries: readonly GlossaryEntry[]) {
+      const raw = await requestJson<unknown>("/glossary", {
         method: "PUT",
         body: JSON.stringify({ entries }),
       });
+      if (!Array.isArray(raw)) {
+        throw createInvalidPrivacyResponseError(200);
+      }
+      return sanitizeGlossaryEntries(raw);
     },
     async purgeSessionVault(sessionId: string) {
       await requestJson<void>(
@@ -546,17 +857,31 @@ export function createPrivacyRouterClient(
       }
       return normalizeAirlockDecisionReceipt(raw, { decisionId, choice });
     },
-    setReferenceModel(modelId: string) {
-      return requestJson<SavingsCockpitSnapshot>("/savings/reference-model", {
+    async setReferenceModel(modelId: string) {
+      const raw = await requestJson<unknown>("/savings/reference-model", {
         method: "PUT",
         body: JSON.stringify({ model_id: modelId }),
       });
+      if (!isPlainObject(raw)) {
+        throw createInvalidPrivacyResponseError(200);
+      }
+      return {
+        ...(raw as unknown as SavingsCockpitSnapshot),
+        per_task: Array.isArray(raw.per_task)
+          ? (raw.per_task as SavingsCockpitSnapshot["per_task"])
+          : [],
+      };
     },
-    compareClassifiers(text: string) {
-      return requestJson<PrivacyClassifierCompareResponse>("/compare", {
+    async compareClassifiers(text: string) {
+      const raw = await requestJson<unknown>("/compare", {
         method: "POST",
         body: JSON.stringify({ text }),
       });
+      const normalized = normalizePrivacyClassifierCompareResponse(raw);
+      if (!normalized) {
+        throw createInvalidPrivacyResponseError(200);
+      }
+      return normalized;
     },
   };
 }

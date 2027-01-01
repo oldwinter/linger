@@ -1,10 +1,15 @@
 import { type Context, Hono } from "hono";
 import * as AgentManagementRoutes from "@linger/wire-contracts/node-services-internal/server";
-import type { ByokConfigInput } from "@linger/wire-contracts/runner-gateway/types";
+import type {
+  PluginEnvEntry,
+  ByokConfigInput,
+} from "@linger/wire-contracts/runner-gateway/types";
 import {
   isManagedSetupRuntime,
   isSupportedLocalRuntimeType,
   LocalAiControlError,
+  projectPluginDiagnostic,
+  LocalPluginError,
   LocalComputerBusyError,
   LocalComputerHasAgentsError,
   LocalComputerCapabilityError,
@@ -18,6 +23,7 @@ import {
   LocalModelSourceError,
   LocalRoutinePrecheckError,
   LocalRuntimeSetupError,
+  LocalRuntimeUnavailableError,
   LocalSkillOperationError,
   LocalSystemTelemetryError,
   type LocalAiControlActionName,
@@ -167,6 +173,7 @@ export interface LocalComputerRouteHandlers {
   ): Promise<Response> | Response;
   probeLocalComputerLookAround(context: Context): Promise<Response> | Response;
   runLocalComputerLookAround(context: Context): Promise<Response> | Response;
+  configureLocalComputerPlugin(context: Context): Promise<Response> | Response;
 }
 
 export const createLocalComputerRouteHandlers = (options: {
@@ -818,6 +825,9 @@ export const createLocalComputerRouteHandlers = (options: {
         ...(body.runtime ? { runtime: body.runtime } : {}),
         ...(body.local_model_id ? { localModelId: body.local_model_id } : {}),
         ...(body.byok ? { byok: body.byok } : {}),
+        ...(body.forget_self_hosted ? { forgetSelfHosted: true } : {}),
+        ...(body.self_hosted ? { selfHosted: body.self_hosted } : {}),
+        ...(body.kit_audio !== undefined ? { kitAudio: body.kit_audio } : {}),
         signal: context.req.raw.signal,
       });
       if (!status) {
@@ -862,14 +872,17 @@ export const createLocalComputerRouteHandlers = (options: {
     const management = requireModelSourceManagement(
       options.localComputerManagement,
     );
-    const byok = parseByokEndpointInput(await options.readJsonBody(context));
+    const input = await options.readJsonBody(context);
+    const byok = parseByokEndpointInput(input);
     try {
       const { modelList } = await management.modelSource({
         tenantId: options.pathId(context, "tenantId"),
         ownerActorId: options.pathId(context, "ownerActorId"),
         computerId: options.pathId(context, "computerId"),
         action: "models",
-        byok,
+        ...(isRecord(input) && input.self_hosted === true
+          ? { selfHosted: byok }
+          : { byok }),
         signal: context.req.raw.signal,
       });
       if (!modelList) {
@@ -1186,6 +1199,31 @@ export const createLocalComputerRouteHandlers = (options: {
       throw localModelsStaticMetricsRequestError(error);
     }
   },
+  configureLocalComputerPlugin: async (context) => {
+    const management = requirePluginManagement(options.localComputerManagement);
+    const pluginId = options.pathId(context, "pluginId");
+    if (!LOCAL_PLUGIN_ID_PATTERN.test(pluginId)) {
+      throw new LocalComputerHttpError(
+        400,
+        "LOCAL_PLUGIN_INVALID_CONFIG",
+        "local plugin id is invalid",
+      );
+    }
+    const body = parsePluginConfigureBody(await options.readJsonBody(context));
+    try {
+      const plugin = await management.configurePlugin({
+        tenantId: options.pathId(context, "tenantId"),
+        ownerActorId: options.pathId(context, "ownerActorId"),
+        computerId: options.pathId(context, "computerId"),
+        pluginId,
+        ...body,
+        signal: context.req.raw.signal,
+      });
+      return writeJson(context, 200, projectPluginDiagnostic(plugin));
+    } catch (error) {
+      throw localPluginRequestError(error);
+    }
+  },
 });
 
 const MAX_ALLOWED_AGENT_IDS_BODY = 500;
@@ -1357,6 +1395,192 @@ const localModelsStaticMetricsRequestError = (error: unknown): Error => {
     : new Error("Local model static metrics request failed");
 };
 
+const LOCAL_PLUGIN_ID_PATTERN = /^[a-z0-9][a-z0-9_-]{0,31}$/u;
+const LOCAL_PLUGIN_ENV_KEY_PATTERN = /^[A-Z][A-Z0-9_]{0,63}$/u;
+
+const requirePluginManagement = (
+  management: LocalComputerManagement | undefined,
+): LocalComputerManagement &
+  Required<Pick<LocalComputerManagement, "configurePlugin">> => {
+  const available = requireLocalComputerManagement(management);
+  if (!available.configurePlugin) {
+    throw new LocalComputerHttpError(
+      503,
+      "LOCAL_PLUGIN_UNAVAILABLE",
+      "External local plugin management is unavailable",
+    );
+  }
+  return available as LocalComputerManagement &
+    Required<Pick<LocalComputerManagement, "configurePlugin">>;
+};
+
+// Never echo or serialize the request body in an error; it carries secret keys.
+const parsePluginConfigureBody = (
+  value: unknown,
+): {
+  readonly fingerprint?: string;
+  readonly enabled?: boolean;
+  readonly allowUnverified?: boolean;
+  readonly uninstall?: boolean;
+  readonly envEntries?: readonly PluginEnvEntry[];
+  readonly authorizeConnector?: string;
+  readonly signIn?: boolean;
+  readonly install?: boolean;
+  readonly disconnectConnector?: string;
+  readonly clearEnvKeys?: readonly string[];
+} => {
+  if (
+    !isRecord(value) ||
+    Object.keys(value).some(
+      (key) =>
+        ![
+          "enabled",
+          "fingerprint",
+          "allow_unverified",
+          "uninstall",
+          "env",
+          "clear_env_keys",
+          "authorize_connector",
+          "disconnect_connector",
+          "sign_in",
+          "install",
+        ].includes(key),
+    ) ||
+    [value.authorize_connector, value.disconnect_connector].some(
+      (id) =>
+        id !== undefined &&
+        (typeof id !== "string" ||
+          !LOCAL_PLUGIN_ID_PATTERN.test(id) ||
+          !value.fingerprint ||
+          Object.keys(value).length !== 2),
+    ) ||
+    (value.enabled !== undefined && typeof value.enabled !== "boolean") ||
+    (value.fingerprint !== undefined &&
+      (typeof value.fingerprint !== "string" ||
+        !/^[a-f0-9]{64}$/u.test(value.fingerprint))) ||
+    (value.allow_unverified !== undefined &&
+      typeof value.allow_unverified !== "boolean") ||
+    (value.uninstall !== undefined && typeof value.uninstall !== "boolean") ||
+    (value.sign_in !== undefined && typeof value.sign_in !== "boolean") ||
+    (value.install !== undefined && typeof value.install !== "boolean")
+  ) {
+    throw new LocalComputerHttpError(
+      400,
+      "LOCAL_PLUGIN_INVALID_CONFIG",
+      "local plugin configuration request is invalid",
+    );
+  }
+  let envEntries: PluginEnvEntry[] | undefined;
+  if (value.env !== undefined) {
+    if (!isRecord(value.env) || Object.keys(value.env).length > 16) {
+      throw new LocalComputerHttpError(
+        400,
+        "LOCAL_PLUGIN_INVALID_CONFIG",
+        "local plugin env map is invalid",
+      );
+    }
+    envEntries = [];
+    for (const [key, rawVal] of Object.entries(value.env)) {
+      if (
+        !LOCAL_PLUGIN_ENV_KEY_PATTERN.test(key) ||
+        typeof rawVal !== "string" ||
+        rawVal.length > 4096
+      ) {
+        throw new LocalComputerHttpError(
+          400,
+          "LOCAL_PLUGIN_INVALID_CONFIG",
+          "local plugin env entry is invalid",
+        );
+      }
+      envEntries.push({ key, value: rawVal });
+    }
+  }
+  let clearEnvKeys: string[] | undefined;
+  if (value.clear_env_keys !== undefined) {
+    if (
+      !Array.isArray(value.clear_env_keys) ||
+      value.clear_env_keys.length > 16 ||
+      value.clear_env_keys.some(
+        (key) =>
+          typeof key !== "string" || !LOCAL_PLUGIN_ENV_KEY_PATTERN.test(key),
+      )
+    ) {
+      throw new LocalComputerHttpError(
+        400,
+        "LOCAL_PLUGIN_INVALID_CONFIG",
+        "local plugin clear_env_keys list is invalid",
+      );
+    }
+    clearEnvKeys = [...value.clear_env_keys];
+  }
+  return {
+    ...(value.fingerprint ? { fingerprint: value.fingerprint } : {}),
+    ...(value.enabled !== undefined ? { enabled: value.enabled } : {}),
+    ...(value.allow_unverified !== undefined
+      ? { allowUnverified: value.allow_unverified }
+      : {}),
+    ...(value.uninstall ? { uninstall: true } : {}),
+    ...(envEntries ? { envEntries } : {}),
+    ...(typeof value.disconnect_connector === "string"
+      ? { disconnectConnector: value.disconnect_connector }
+      : {}),
+    ...(typeof value.authorize_connector === "string"
+      ? { authorizeConnector: value.authorize_connector }
+      : {}),
+    ...(typeof value.sign_in === "boolean" ? { signIn: value.sign_in } : {}),
+    ...(typeof value.install === "boolean" ? { install: value.install } : {}),
+    ...(clearEnvKeys ? { clearEnvKeys } : {}),
+  };
+};
+
+const localPluginRequestError = (error: unknown): Error => {
+  if (error instanceof LocalComputerNotFoundError) {
+    return new LocalComputerHttpError(
+      404,
+      "LOCAL_COMPUTER_NOT_FOUND",
+      error.message,
+    );
+  }
+  if (error instanceof LocalComputerOfflineError) {
+    return new LocalComputerHttpError(
+      503,
+      "LOCAL_COMPUTER_OFFLINE",
+      error.message,
+    );
+  }
+  if (error instanceof LocalComputerCapabilityError) {
+    return new LocalComputerHttpError(
+      409,
+      "LOCAL_PLUGIN_UNAVAILABLE",
+      error.message,
+    );
+  }
+  if (error instanceof LocalPluginError) {
+    if (
+      error.code === "LOCAL_PLUGIN_TIMEOUT" ||
+      error.code === "LOCAL_PLUGIN_EXPIRED"
+    ) {
+      return new LocalComputerHttpError(503, error.code, error.message);
+    }
+    if (error.code === "LOCAL_PLUGIN_NOT_FOUND") {
+      return new LocalComputerHttpError(404, error.code, error.message);
+    }
+    if (error.code === "LOCAL_PLUGIN_INVALID_CONFIG") {
+      return new LocalComputerHttpError(400, error.code, error.message);
+    }
+    if (
+      error.code === "LOCAL_PLUGIN_UNAVAILABLE" ||
+      error.code === "RUNTIME_NOT_ENABLED"
+    ) {
+      return new LocalComputerHttpError(409, error.code, error.message);
+    }
+    return new LocalComputerHttpError(502, error.code, error.message);
+  }
+  return error instanceof Error
+    ? error
+    : new Error("local plugin configuration failed");
+};
+
 const requireModelSourceManagement = (
   management: LocalComputerManagement | undefined,
 ): LocalComputerManagement &
@@ -1469,8 +1693,15 @@ const parseByokEndpointInput = (value: unknown): ByokConfigInput => {
     !address ||
     Object.keys(value).some(
       (key) =>
-        ![...BYOK_ADDRESS_KEYS, "api_key", "reuse_saved_key"].includes(key),
+        ![
+          ...BYOK_ADDRESS_KEYS,
+          "api_key",
+          "reuse_saved_key",
+          "self_hosted",
+        ].includes(key),
     ) ||
+    (value.self_hosted !== undefined &&
+      typeof value.self_hosted !== "boolean") ||
     (value.api_key !== undefined &&
       (typeof value.api_key !== "string" || value.api_key.length > 4096)) ||
     (value.reuse_saved_key !== undefined &&
@@ -1520,14 +1751,42 @@ interface ModelSourceApplyBody {
   readonly runtime?: LocalModelSourceCommand["runtime"];
   readonly local_model_id?: string;
   readonly byok?: ByokConfigInput;
+  readonly self_hosted?: ByokConfigInput;
+  readonly forget_self_hosted?: boolean;
+  readonly kit_audio?: boolean;
 }
 
 const parseModelSourceApplyCommand = (value: unknown): ModelSourceApplyBody => {
   if (
     !isRecord(value) ||
     Object.keys(value).some(
-      (key) => !["mode", "runtime", "local_model_id", "byok"].includes(key),
+      (key) =>
+        ![
+          "mode",
+          "runtime",
+          "local_model_id",
+          "byok",
+          "self_hosted",
+          "forget_self_hosted",
+          "kit_audio",
+        ].includes(key),
     ) ||
+    (value.self_hosted !== undefined &&
+      (value.byok !== undefined ||
+        value.local_model_id !== undefined ||
+        value.mode === "subscription" ||
+        (value.runtime !== undefined && value.runtime !== "pi"))) ||
+    (value.forget_self_hosted !== undefined &&
+      (value.forget_self_hosted !== true ||
+        value.mode !== "byok" ||
+        value.byok !== undefined ||
+        value.self_hosted !== undefined ||
+        value.local_model_id !== undefined ||
+        value.runtime !== undefined)) ||
+    (value.kit_audio !== undefined &&
+      (typeof value.kit_audio !== "boolean" ||
+        value.self_hosted === undefined ||
+        value.mode !== "local")) ||
     (value.mode !== "local" &&
       value.mode !== "subscription" &&
       value.mode !== "byok") ||
@@ -1548,6 +1807,11 @@ const parseModelSourceApplyCommand = (value: unknown): ModelSourceApplyBody => {
       ? { local_model_id: value.local_model_id }
       : {}),
     ...(value.byok !== undefined ? { byok: parseByokInput(value.byok) } : {}),
+    ...(value.forget_self_hosted ? { forget_self_hosted: true } : {}),
+    ...(value.self_hosted !== undefined
+      ? { self_hosted: parseByokInput(value.self_hosted) }
+      : {}),
+    ...(value.kit_audio !== undefined ? { kit_audio: value.kit_audio } : {}),
   };
 };
 
@@ -1853,6 +2117,9 @@ const LOCAL_AI_CONTROL_ACTION_REGISTRY = {
   update_org_policy: true,
   org_policy_status: true,
   flush_enterprise_audit: true,
+  mcp_tools_baseline_list: true,
+  mcp_tools_baseline_approve: true,
+  mcp_tools_baseline_reject: true,
 } as const satisfies Record<LocalAiControlActionName, true>;
 
 export const VALID_LOCAL_AI_CONTROL_ACTIONS: ReadonlySet<LocalAiControlActionName> =
@@ -1911,7 +2178,7 @@ const LOCAL_AI_CONTROL_400_CODES = new Set(
   ),
 );
 const LOCAL_AI_CONTROL_409_CODES = new Set(
-  "CLI_TOOLS_UNSUPPORTED_DAEMON CLI_TOOL_JOB_CONFLICT LOCAL_AI_CONTROL_UNSUPPORTED EXTGW_UNSUPPORTED_PROTOCOL PRIVACY_AIRLOCK_UNSUPPORTED_PROTOCOL EXTGW_HERMES_IGNORE_USER_CONFIG EXTGW_UPSTREAM_UNAVAILABLE EXTGW_AIRLOCK_PROXY_REQUIRED AIRGAP_BLOCKED JOB_RUNNING EXTERNAL_ENGINE_UNMANAGED EXTERNAL_MODEL_UNMANAGED PLATFORM_UNSUPPORTED DISK_INSUFFICIENT ENGINE_NOT_INSTALLED ONNX_ENGINE_NOT_INSTALLED OCR_UNAVAILABLE OCR_MODEL_NOT_INSTALLED MODEL_FILES_MISSING MANAGER_UNAVAILABLE PYTHON_NOT_FOUND LOCAL_BENCHMARK_ALREADY_RUNNING LOCAL_BENCHMARK_MODEL_NOT_LOADED LOCAL_BENCHMARK_MEMORY_PRESSURE LOCAL_BENCHMARK_NOT_RUNNING LOCAL_HEALTH_UNSUPPORTED APPLY_IN_PROGRESS CONFIG_DRIFTED MANUAL_DRIFT_DETECTED ROLLBACK_IN_PROGRESS HUB_SEARCH_AIRGAP_BLOCKED PACKAGE_MANAGER_MISSING CONFIRMATION_REQUIRED INCOMPATIBLE_RUNTIME UNSUPPORTED_PLATFORM DSH_NOT_INSTALLED PROTECTED_BUNDLE EXTENSION_NOT_INSTALLED BUILD_SCRIPTS_BLOCKED EXTENSION_UNINSTALL_FAILED EXTENSION_COMMIT_FAILED EXTENSION_STATE_CORRUPT BUILTIN_MODEL_PROTECTED CUSTOM_MODEL_EXISTS CUSTOM_REGISTRY_FULL CUSTOM_REGISTRY_TOO_LARGE CUSTOM_MODEL_CONFLICT".split(
+  "CLI_TOOLS_UNSUPPORTED_DAEMON CLI_TOOL_JOB_CONFLICT LOCAL_AI_CONTROL_UNSUPPORTED EXTGW_UNSUPPORTED_PROTOCOL PRIVACY_AIRLOCK_UNSUPPORTED_PROTOCOL EXTGW_HERMES_IGNORE_USER_CONFIG EXTGW_UPSTREAM_UNAVAILABLE EXTGW_AIRLOCK_PROXY_REQUIRED AIRGAP_BLOCKED JOB_RUNNING EXTERNAL_ENGINE_UNMANAGED EXTERNAL_MODEL_UNMANAGED PLATFORM_UNSUPPORTED DISK_INSUFFICIENT ENGINE_NOT_INSTALLED ONNX_ENGINE_NOT_INSTALLED OCR_UNAVAILABLE OCR_MODEL_NOT_INSTALLED MODEL_FILES_MISSING MANAGER_UNAVAILABLE PYTHON_NOT_FOUND LOCAL_BENCHMARK_ALREADY_RUNNING LOCAL_BENCHMARK_MODEL_NOT_LOADED LOCAL_BENCHMARK_MEMORY_PRESSURE LOCAL_BENCHMARK_NOT_RUNNING LOCAL_HEALTH_UNSUPPORTED APPLY_IN_PROGRESS CONFIG_DRIFTED MANUAL_DRIFT_DETECTED ROLLBACK_IN_PROGRESS HUB_SEARCH_AIRGAP_BLOCKED PACKAGE_MANAGER_MISSING CONFIRMATION_REQUIRED INCOMPATIBLE_RUNTIME UNSUPPORTED_PLATFORM DSH_NOT_INSTALLED PROTECTED_BUNDLE EXTENSION_NOT_INSTALLED BUILD_SCRIPTS_BLOCKED EXTENSION_UNINSTALL_FAILED EXTENSION_COMMIT_FAILED EXTENSION_STATE_CORRUPT BUILTIN_MODEL_PROTECTED CUSTOM_MODEL_EXISTS CUSTOM_REGISTRY_FULL CUSTOM_REGISTRY_TOO_LARGE CUSTOM_MODEL_CONFLICT MCP_BASELINE_DIGEST_MISMATCH".split(
     " ",
   ),
 );
@@ -1931,7 +2198,10 @@ const localAiControlErrorStatus = (code: string): LocalComputerHttpStatus => {
     code === "HUB_SEARCH_RATE_LIMITED" ||
     code === "IDEMPOTENCY_STORE_FULL" ||
     code === "LOCAL_MEDIA_NOT_INSTALLED" ||
-    code === "AIRLOCK_PERSIST_FAILED"
+    code === "AIRLOCK_PERSIST_FAILED" ||
+    code === "MCP_BASELINE_STORE_CORRUPTED" ||
+    code === "BASELINE_PERSIST_FAILED" ||
+    code === "MCP_BASELINE_UNAVAILABLE"
   )
     return 503;
   if (code === "CLI_TOOL_JOB_NOT_FOUND") return 404;
@@ -2268,6 +2538,15 @@ export function registerLocalComputerLookAroundRoutes(
   app.all(path, (context) => methodNotAllowed(context, "POST"));
 }
 
+export function registerLocalComputerPluginRoutes(
+  app: Hono,
+  handlers: Pick<LocalComputerRouteHandlers, "configureLocalComputerPlugin">,
+): void {
+  const harnessPath =
+    "/v1/tenants/:tenantId/owners/:ownerActorId/local-computers/:computerId/local-plugins/:pluginId";
+  app.post(harnessPath, handlers.configureLocalComputerPlugin);
+  app.all(harnessPath, (context) => methodNotAllowed(context, "POST"));
+}
 const computerPermissions = async (
   options: {
     readonly localComputerManagement: LocalComputerManagement | undefined;
@@ -3637,10 +3916,17 @@ const localSkillRequestError = (error: unknown): Error => {
       error.message,
     );
   }
+  if (error instanceof LocalRuntimeUnavailableError) {
+    return new LocalComputerHttpError(
+      409,
+      "LOCAL_RUNTIME_UNAVAILABLE",
+      error.message,
+    );
+  }
   if (error instanceof LocalComputerCapabilityError) {
     return new LocalComputerHttpError(
       409,
-      "local_skill_capability_unavailable",
+      "LOCAL_SKILL_CAPABILITY_UNAVAILABLE",
       error.message,
     );
   }

@@ -266,3 +266,53 @@ func TestClientRegenerateMeetingSummaryMapsResponses(t *testing.T) {
 		}
 	}
 }
+
+func TestClientRegenerateMeetingSummaryWithOptionsEncodesCustomTemplateAndAcceptedAt(t *testing.T) {
+	var seenBody map[string]any
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := json.NewDecoder(r.Body).Decode(&seenBody); err != nil {
+			t.Errorf("decode body: %v", err)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"capture_id":"capture_1","summary_status":"pending","template_id":"tpl_custom","length_mode":"detailed","accepted_at":"2026-12-29T10:00:00.123456Z"}`))
+	}))
+	defer server.Close()
+
+	client, err := New(server.URL, "token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	guidance := "Lead with risks"
+	result, err := client.RegenerateMeetingSummaryWithOptions(
+		t.Context(),
+		"tenant_a",
+		"owner_a",
+		"capture_1",
+		MeetingSummaryRegenerateOptions{
+			OptionsExplicit: true,
+			TemplateID:      "tpl_custom",
+			LengthMode:      "detailed",
+			TemplateNameEn:  "Exec Brief",
+			TemplateSections: []MeetingSummaryTemplateSection{
+				{Key: "risks", HeadingEn: "Risks", Guidance: &guidance},
+			},
+			TemplatePromptInstructions: "Summarize {{meeting_title}}.",
+			TemplateAllowedVariables:   []string{"meeting_title"},
+			Force:                      true,
+		},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if seenBody["options_explicit"] != true ||
+		seenBody["template_id"] != "tpl_custom" ||
+		seenBody["length_mode"] != "detailed" ||
+		seenBody["template_name_en"] != "Exec Brief" ||
+		seenBody["template_prompt_instructions"] != "Summarize {{meeting_title}}." ||
+		seenBody["force"] != true {
+		t.Fatalf("unexpected encoded request body: %+v", seenBody)
+	}
+	if result.AcceptedAt == nil || result.AcceptedAt.UTC().Format("2006-01-02T15:04:05.000000Z") != "2026-12-29T10:00:00.123456Z" {
+		t.Fatalf("unexpected AcceptedAt: %v", result.AcceptedAt)
+	}
+}

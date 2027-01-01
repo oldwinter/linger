@@ -236,6 +236,7 @@ var agentShapes = map[string]func() wire.Shape{
 	"CapabilityRuntimeSetup":              func() wire.Shape { return &wire.CapabilityRuntimeSetup{} },
 	"CapabilityRoutinePrecheck":           func() wire.Shape { return &wire.CapabilityRoutinePrecheck{} },
 	"CapabilityLookAroundProbe":           func() wire.Shape { return &wire.CapabilityLookAroundProbe{} },
+	"CapabilityPlugin":                    func() wire.Shape { return &wire.CapabilityPlugin{} },
 	"OperationPrepare":                    func() wire.Shape { return &wire.OperationPrepare{} },
 	"ProviderPrepare":                     func() wire.Shape { return &wire.ProviderPrepare{} },
 	"SessionCompact":                      func() wire.Shape { return &wire.SessionCompact{} },
@@ -266,6 +267,11 @@ func decodeGatewayCommand(encoded []byte) (protocol.Command, error) {
 		return protocol.Command{}, fmt.Errorf("decode Runner Gateway command: %w", err)
 	}
 	command.Type = protocol.Route(message)
+	if command.Type == protocol.CommandCapabilityLocalModels {
+		if err := validateGatewayLocalModelsSelectedFiles(encoded); err != nil {
+			return protocol.Command{}, err
+		}
+	}
 	if command.Type == protocol.CommandDebugInspect {
 		var inspection struct {
 			DetachedHistory *bool `json:"detached_history"`
@@ -380,7 +386,7 @@ func decodeGatewayCommand(encoded []byte) (protocol.Command, error) {
 		protocol.CommandCapabilitySystemTelemetry, protocol.CommandCapabilityLocalAiControl,
 		protocol.CommandCapabilityAntigravityVault, protocol.CommandCapabilityGoogleDirect,
 		protocol.CommandCapabilityRuntimeSetup, protocol.CommandCapabilityRoutinePrecheck,
-		protocol.CommandCapabilityLookAroundProbe:
+		protocol.CommandCapabilityLookAroundProbe, protocol.CommandCapabilityPlugin:
 		// Their handlers decode the generated shape from the frame itself.
 		command.Payload = append(json.RawMessage(nil), encoded...)
 	}
@@ -538,6 +544,11 @@ func (s *gatewayStream) Send(ctx context.Context, event protocol.Event) error {
 			enabled := *event.DshExtensionsSupported
 			dshExtensionsSupported = &enabled
 		}
+		var mcpToolsBaselineSupported *bool
+		if event.McpToolsBaselineSupported != nil {
+			enabled := *event.McpToolsBaselineSupported
+			mcpToolsBaselineSupported = &enabled
+		}
 		var byokDisplayName *bool
 		if event.ByokDisplayName != nil {
 			enabled := *event.ByokDisplayName
@@ -549,8 +560,10 @@ func (s *gatewayStream) Send(ctx context.Context, event protocol.Event) error {
 			Revision: event.Revision, RuntimeDiagnostics: diagnostics,
 			RuntimeDiagnosticsPending: event.RuntimeDiagnosticsPending,
 			WindowsGitBash:            windowsGitBash,
+			PluginInventory:           event.PluginInventory,
 			CLIToolsSupported:         event.CLIToolsSupported,
 			DshExtensionsSupported:    dshExtensionsSupported,
+			MCPToolsBaselineSupported: mcpToolsBaselineSupported,
 			ByokDisplayName:           byokDisplayName,
 		}
 		if len(event.ActiveOperations) > 0 {
@@ -566,16 +579,17 @@ func (s *gatewayStream) Send(ctx context.Context, event protocol.Event) error {
 		value = frame
 	case event.Type == protocol.EventRunnerHeartbeat:
 		var payload struct {
-			ActiveOperationIDs       []string                       `json:"active_operation_ids"`
-			ManagedServices          []wire.ManagedService          `json:"managed_services"`
-			Draining                 *bool                          `json:"draining,omitempty"`
-			HostMemoryPressure       string                         `json:"host_memory_pressure,omitempty"`
-			HostSwapUsedBytes        *uint64                        `json:"host_swap_used_bytes,omitempty"`
-			HostRAMTotalBytes        *uint64                        `json:"host_ram_total_bytes,omitempty"`
-			HostRAMAvailableBytes    *uint64                        `json:"host_ram_available_bytes,omitempty"`
-			HostMemoryPressurePolicy *wire.HostMemoryPressurePolicy `json:"host_memory_pressure_policy,omitempty"`
-			CLIToolsSupported        *bool                          `json:"cli_tools_supported,omitempty"`
-			DshExtensionsSupported   *bool                          `json:"dsh_extensions_supported,omitempty"`
+			ActiveOperationIDs        []string                       `json:"active_operation_ids"`
+			ManagedServices           []wire.ManagedService          `json:"managed_services"`
+			Draining                  *bool                          `json:"draining,omitempty"`
+			HostMemoryPressure        string                         `json:"host_memory_pressure,omitempty"`
+			HostSwapUsedBytes         *uint64                        `json:"host_swap_used_bytes,omitempty"`
+			HostRAMTotalBytes         *uint64                        `json:"host_ram_total_bytes,omitempty"`
+			HostRAMAvailableBytes     *uint64                        `json:"host_ram_available_bytes,omitempty"`
+			HostMemoryPressurePolicy  *wire.HostMemoryPressurePolicy `json:"host_memory_pressure_policy,omitempty"`
+			CLIToolsSupported         *bool                          `json:"cli_tools_supported,omitempty"`
+			DshExtensionsSupported    *bool                          `json:"dsh_extensions_supported,omitempty"`
+			McpToolsBaselineSupported *bool                          `json:"mcp_tools_baseline_supported,omitempty"`
 		}
 		if err := json.Unmarshal(event.Payload, &payload); err != nil {
 			return fmt.Errorf("decode Runner heartbeat payload: %w", err)
@@ -587,14 +601,15 @@ func (s *gatewayStream) Send(ctx context.Context, event protocol.Event) error {
 			Type: wire.TypeRunnerHeartbeat, ProtocolVersion: protocol.Version,
 			RunnerID: event.RunnerID, SentAt: event.SentAt.Format(time.RFC3339Nano),
 			ActiveOperationIDs: payload.ActiveOperationIDs, ManagedServices: payload.ManagedServices,
-			Draining:                 payload.Draining,
-			HostMemoryPressure:       payload.HostMemoryPressure,
-			HostSwapUsedBytes:        payload.HostSwapUsedBytes,
-			HostRamTotalBytes:        payload.HostRAMTotalBytes,
-			HostRamAvailableBytes:    payload.HostRAMAvailableBytes,
-			HostMemoryPressurePolicy: payload.HostMemoryPressurePolicy,
-			CLIToolsSupported:        payload.CLIToolsSupported,
-			DshExtensionsSupported:   payload.DshExtensionsSupported,
+			Draining:                  payload.Draining,
+			HostMemoryPressure:        payload.HostMemoryPressure,
+			HostSwapUsedBytes:         payload.HostSwapUsedBytes,
+			HostRamTotalBytes:         payload.HostRAMTotalBytes,
+			HostRamAvailableBytes:     payload.HostRAMAvailableBytes,
+			HostMemoryPressurePolicy:  payload.HostMemoryPressurePolicy,
+			CLIToolsSupported:         payload.CLIToolsSupported,
+			DshExtensionsSupported:    payload.DshExtensionsSupported,
+			MCPToolsBaselineSupported: payload.McpToolsBaselineSupported,
 		}
 	case replyShapes[event.Type] != nil:
 		frame, err := replyFrame(event)
@@ -623,6 +638,7 @@ func (s *gatewayStream) Send(ctx context.Context, event protocol.Event) error {
 		event.Type == protocol.EventCapabilityRuntimeSetupSucceeded || event.Type == protocol.EventCapabilityRuntimeSetupFailed ||
 		event.Type == protocol.EventCapabilityRoutinePrecheckSucceeded || event.Type == protocol.EventCapabilityRoutinePrecheckFailed ||
 		event.Type == protocol.EventCapabilityLookAroundProbeSucceeded || event.Type == protocol.EventCapabilityLookAroundProbeFailed ||
+		event.Type == protocol.EventCapabilityPluginSucceeded || event.Type == protocol.EventCapabilityPluginFailed ||
 		event.Type == protocol.EventLocalModels || event.Type == protocol.EventLocalModelsKit || event.Type == protocol.EventLocalSpeech || event.Type == protocol.EventLocalTts ||
 		event.Type == protocol.EventProviderPrepared || event.Type == protocol.EventSessionCompacted ||
 		event.Type == protocol.EventModelInvokeDelta || event.Type == protocol.EventModelInvoked || event.Type == protocol.EventComputerToolResult ||
@@ -632,7 +648,7 @@ func (s *gatewayStream) Send(ctx context.Context, event protocol.Event) error {
 	default:
 		return fmt.Errorf("Runner Gateway event %s has no wire shape", event.Type)
 	}
-	encoded, err := json.Marshal(value)
+	encoded, err := marshalGatewayEvent(value)
 	if err != nil {
 		return fmt.Errorf("encode Runner Gateway event: %w", err)
 	}

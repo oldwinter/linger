@@ -96,6 +96,12 @@ WHERE message.tenant_id = $2
   AND room.deleted_at IS NULL
   AND NOT room.memory_excluded
   AND octet_length(btrim(message.body)) >= $4::integer
+  AND NOT EXISTS (
+    SELECT 1 FROM agent_runtime_inputs withdrawn
+    WHERE withdrawn.source_kind='inbox' AND withdrawn.source_message_id=message.id
+      AND withdrawn.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb
+      AND NOT EXISTS (SELECT 1 FROM agent_runtime_inputs remaining WHERE remaining.source_kind='inbox' AND remaining.source_message_id=withdrawn.source_message_id AND (remaining.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb) IS NOT TRUE)
+  )
   AND message.created_at > $5::timestamptz
 `
 
@@ -259,6 +265,12 @@ WHERE message.tenant_id = $1
   AND room.deleted_at IS NULL
   AND NOT room.memory_excluded
   AND octet_length(btrim(message.body)) >= $3::integer
+  AND NOT EXISTS (
+    SELECT 1 FROM agent_runtime_inputs withdrawn
+    WHERE withdrawn.source_kind='inbox' AND withdrawn.source_message_id=message.id
+      AND withdrawn.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb
+      AND NOT EXISTS (SELECT 1 FROM agent_runtime_inputs remaining WHERE remaining.source_kind='inbox' AND remaining.source_message_id=withdrawn.source_message_id AND (remaining.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb) IS NOT TRUE)
+  )
   AND message.created_at > $4::timestamptz
   AND message.created_at <= $5::timestamptz
 ORDER BY message.created_at DESC, message.id DESC
@@ -364,6 +376,12 @@ WHERE registration.agent_type = 'anotherme'
             AND room.deleted_at IS NULL
             AND NOT room.memory_excluded
             AND octet_length(btrim(message.body)) >= $3::integer
+            AND NOT EXISTS (
+              SELECT 1 FROM agent_runtime_inputs withdrawn
+              WHERE withdrawn.source_kind='inbox' AND withdrawn.source_message_id=message.id
+                AND withdrawn.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb
+                AND NOT EXISTS (SELECT 1 FROM agent_runtime_inputs remaining WHERE remaining.source_kind='inbox' AND remaining.source_message_id=withdrawn.source_message_id AND (remaining.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb) IS NOT TRUE)
+            )
             AND message.created_at > coalesce(
                   state.synced_style_at,
                   clock_timestamp() - make_interval(secs => $4::double precision)

@@ -72,73 +72,137 @@ func (q *Queries) CheckInboxTrackingItemAccess(ctx context.Context, arg CheckInb
 }
 
 const checkInboxWorkItemAccess = `-- name: CheckInboxWorkItemAccess :one
+WITH caller AS MATERIALIZED (
+    SELECT a.id, a.tenant_id
+    FROM actors a
+    WHERE a.id = $2::text
+      AND a.tenant_id = $3::text
+      AND a.kind = 'human'
+      AND NOT EXISTS (
+          SELECT 1
+          FROM enterprise_memberships em
+          WHERE em.tenant_id = a.tenant_id
+            AND (em.actor_id = a.id OR (a.account_id IS NOT NULL AND em.account_id = a.account_id))
+            AND em.status IN ('suspended', 'offboarded')
+      )
+),
+owned_agents AS MATERIALIZED (
+    SELECT registration.actor_id
+    FROM caller
+    JOIN agent_registrations registration
+      ON registration.tenant_id = caller.tenant_id
+     AND COALESCE(registration.user_artifact_owner_actor_id, registration.represented_human_actor_id, registration.created_by_actor_id) = caller.id
+)
 SELECT wi.id
-FROM work_items wi
-WHERE wi.tenant_id = $1::text
-  AND wi.id = $2::text
-  AND wi.archived_at IS NULL
+FROM caller
+JOIN work_items wi
+  ON wi.tenant_id = caller.tenant_id
+ AND wi.id = $1::text
+WHERE wi.archived_at IS NULL
   AND (
-      wi.created_by_actor_id = $3::text
+      wi.created_by_actor_id = caller.id
       OR EXISTS (
           SELECT 1 FROM work_item_assignments assignment
           WHERE assignment.work_item_id = wi.id
-            AND assignment.actor_id = $3::text
+            AND assignment.tenant_id = wi.tenant_id
+            AND assignment.actor_id = caller.id
+      )
+      OR EXISTS (
+          SELECT 1
+          FROM owned_agents oa
+          WHERE oa.actor_id = wi.created_by_actor_id
       )
       OR EXISTS (
           SELECT 1
           FROM work_item_assignments sponsored_assignment
-          JOIN agent_registrations registration
-            ON registration.actor_id = sponsored_assignment.actor_id
-           AND registration.tenant_id = wi.tenant_id
+          JOIN owned_agents oa
+            ON oa.actor_id = sponsored_assignment.actor_id
           WHERE sponsored_assignment.work_item_id = wi.id
-            AND registration.created_by_actor_id = $3::text
+            AND sponsored_assignment.tenant_id = wi.tenant_id
       )
       OR EXISTS (
           SELECT 1 FROM message_cards card
           WHERE card.work_item_id = wi.id
-            AND card.decision_owner_actor_id = $3::text
+            AND card.tenant_id = wi.tenant_id
+            AND card.decision_owner_actor_id = caller.id
       )
       OR EXISTS (
           SELECT 1
           FROM work_item_room_links origin_link
           JOIN rooms origin_room
             ON origin_room.id = origin_link.room_id
-          LEFT JOIN rooms parent_room
-            ON parent_room.id = origin_room.parent_room_id
-           AND parent_room.deleted_at IS NULL
+           AND origin_room.tenant_id = wi.tenant_id
+           AND origin_room.deleted_at IS NULL
+           AND origin_room.deletion_started_at IS NULL
+           AND (origin_room.side_chat_kind <> 'btw' OR origin_room.owner_human_actor_id = caller.id)
+          JOIN rooms access_room
+            ON access_room.id = COALESCE(origin_room.parent_room_id, origin_room.id)
+           AND access_room.tenant_id = wi.tenant_id
+           AND access_room.deleted_at IS NULL
+           AND access_room.deletion_started_at IS NULL
+           AND access_room.parent_room_id IS NULL
           JOIN active_room_members membership
-            ON membership.room_id = COALESCE(parent_room.id, origin_room.id)
-           AND membership.actor_id = $3::text
+            ON membership.room_id = access_room.id
+           AND membership.tenant_id = wi.tenant_id
+           AND membership.actor_id = caller.id
           WHERE origin_link.work_item_id = wi.id
+            AND origin_link.tenant_id = wi.tenant_id
             AND origin_link.link_type = 'origin'
+            AND room_actor_participating(access_room.id, caller.id)
       )
-      OR NOT EXISTS (
-          SELECT 1 FROM work_item_room_links origin_link
-          WHERE origin_link.work_item_id = wi.id
-            AND origin_link.link_type = 'origin'
+      OR (
+          wi.kind <> 'task'
+          AND NOT EXISTS (
+              SELECT 1 FROM work_item_room_links origin_link
+              WHERE origin_link.work_item_id = wi.id
+                AND origin_link.link_type = 'origin'
+          )
       )
   )
 `
 
 type CheckInboxWorkItemAccessParams struct {
-	TenantID      string `json:"tenant_id"`
 	WorkItemID    string `json:"work_item_id"`
 	CallerActorID string `json:"caller_actor_id"`
+	TenantID      string `json:"tenant_id"`
 }
 
 func (q *Queries) CheckInboxWorkItemAccess(ctx context.Context, arg CheckInboxWorkItemAccessParams) (string, error) {
-	row := q.db.QueryRow(ctx, checkInboxWorkItemAccess, arg.TenantID, arg.WorkItemID, arg.CallerActorID)
+	row := q.db.QueryRow(ctx, checkInboxWorkItemAccess, arg.WorkItemID, arg.CallerActorID, arg.TenantID)
 	var id string
 	err := row.Scan(&id)
 	return id, err
 }
 
 const countNeedsYouInboxForHuman = `-- name: CountNeedsYouInboxForHuman :one
-WITH decision_counts AS (
+WITH caller AS MATERIALIZED (
+    SELECT a.id, a.tenant_id
+    FROM actors a
+    WHERE a.id = $1::text
+      AND a.tenant_id = $2::text
+      AND a.kind = 'human'
+      AND NOT EXISTS (
+          SELECT 1
+          FROM enterprise_memberships em
+          WHERE em.tenant_id = a.tenant_id
+            AND (em.actor_id = a.id OR (a.account_id IS NOT NULL AND em.account_id = a.account_id))
+            AND em.status IN ('suspended', 'offboarded')
+      )
+),
+owned_agents AS MATERIALIZED (
+    SELECT registration.actor_id
+    FROM caller
+    JOIN agent_registrations registration
+      ON registration.tenant_id = caller.tenant_id
+     AND COALESCE(registration.user_artifact_owner_actor_id, registration.represented_human_actor_id, registration.created_by_actor_id) = caller.id
+),
+decision_counts AS (
     SELECT
-        count(*) FILTER (WHERE snooze.snoozed_until IS NULL OR snooze.snoozed_until <= $1::timestamptz)::bigint AS active_decisions,
-        count(*) FILTER (WHERE snooze.snoozed_until > $1::timestamptz)::bigint AS snoozed_decisions
-    FROM decisions decision
+        count(*) FILTER (WHERE snooze.snoozed_until IS NULL OR snooze.snoozed_until <= $3::timestamptz)::bigint AS active_decisions,
+        count(*) FILTER (WHERE snooze.snoozed_until > $3::timestamptz)::bigint AS snoozed_decisions
+    FROM caller
+    JOIN decisions decision
+      ON decision.tenant_id = caller.tenant_id
     JOIN message_cards mc
       ON mc.message_id = decision.message_id
      AND mc.tenant_id = decision.tenant_id
@@ -150,24 +214,30 @@ WITH decision_counts AS (
      AND room.deletion_started_at IS NULL
      AND room.archived_at IS NULL
      AND NOT room.mute_notifications
-    LEFT JOIN rooms parent_room
-      ON parent_room.id = room.parent_room_id
-     AND parent_room.deleted_at IS NULL
+     AND (room.side_chat_kind <> 'btw' OR room.owner_human_actor_id = caller.id)
+    JOIN rooms access_room
+      ON access_room.id = COALESCE(room.parent_room_id, room.id)
+     AND access_room.tenant_id = decision.tenant_id
+     AND access_room.deleted_at IS NULL
+     AND access_room.deletion_started_at IS NULL
+     AND access_room.parent_room_id IS NULL
+     AND access_room.archived_at IS NULL
+     AND NOT access_room.mute_notifications
     JOIN active_room_members membership
-      ON membership.room_id = COALESCE(parent_room.id, room.id)
-     AND membership.actor_id = $2::text
+      ON membership.room_id = access_room.id
+     AND membership.tenant_id = decision.tenant_id
+     AND membership.actor_id = caller.id
     LEFT JOIN agent_registrations registration
       ON registration.actor_id = decision.requested_by_actor_id
      AND registration.tenant_id = decision.tenant_id
     LEFT JOIN needs_you_inbox_snoozes snooze
       ON snooze.tenant_id = decision.tenant_id
-     AND snooze.actor_id = $2::text
+     AND snooze.actor_id = caller.id
      AND snooze.item_kind = 'decision'
      AND snooze.item_id = decision.id
-    WHERE decision.tenant_id = $3::text
-      AND (parent_room.id IS NULL OR (parent_room.archived_at IS NULL AND NOT parent_room.mute_notifications))
+    WHERE room_actor_participating(access_room.id, caller.id)
       AND (decision.status = 'pending' OR (decision.kind = 'connection_auth' AND decision.status = 'authorizing'))
-      AND (decision.expires_at IS NULL OR decision.expires_at > $1::timestamptz)
+      AND (decision.expires_at IS NULL OR decision.expires_at > $3::timestamptz)
       AND decision.kind = ANY (ARRAY[
           'connector_write'::text,
           'agent_change'::text,
@@ -186,22 +256,23 @@ WITH decision_counts AS (
           'secure_form'::text
       ])
       AND (
-          decision.decider_actor_id = $2::text
+          decision.decider_actor_id = caller.id
           OR (decision.kind = 'room_creation' AND coalesce(registration.visibility_scope, '') = 'workspace')
       )
 ),
 work_item_counts AS (
     SELECT
-        count(*) FILTER (WHERE snooze.snoozed_until IS NULL OR snooze.snoozed_until <= $1::timestamptz)::bigint AS active_work_items,
-        count(*) FILTER (WHERE snooze.snoozed_until > $1::timestamptz)::bigint AS snoozed_work_items
-    FROM work_items wi
+        count(*) FILTER (WHERE snooze.snoozed_until IS NULL OR snooze.snoozed_until <= $3::timestamptz)::bigint AS active_work_items,
+        count(*) FILTER (WHERE snooze.snoozed_until > $3::timestamptz)::bigint AS snoozed_work_items
+    FROM caller
+    JOIN work_items wi
+      ON wi.tenant_id = caller.tenant_id
     LEFT JOIN needs_you_inbox_snoozes snooze
       ON snooze.tenant_id = wi.tenant_id
-     AND snooze.actor_id = $2::text
+     AND snooze.actor_id = caller.id
      AND snooze.item_kind = 'work_item'
      AND snooze.item_id = wi.id
-    WHERE wi.tenant_id = $3::text
-      AND wi.archived_at IS NULL
+    WHERE wi.archived_at IS NULL
       AND wi.state <> 'resolved'
       AND (wi.state = 'waiting' OR wi.task_execution_status = 'waiting_for_approval')
       AND NOT EXISTS (
@@ -215,52 +286,74 @@ work_item_counts AS (
             AND muted_room.mute_notifications
       )
       AND (
-          wi.created_by_actor_id = $2::text
+          wi.created_by_actor_id = caller.id
           OR EXISTS (
               SELECT 1 FROM work_item_assignments assignment
               WHERE assignment.work_item_id = wi.id
-                AND assignment.actor_id = $2::text
+                AND assignment.tenant_id = wi.tenant_id
+                AND assignment.actor_id = caller.id
+          )
+          OR EXISTS (
+              SELECT 1
+              FROM owned_agents oa
+              WHERE oa.actor_id = wi.created_by_actor_id
           )
           OR EXISTS (
               SELECT 1
               FROM work_item_assignments sponsored_assignment
-              JOIN agent_registrations registration
-                ON registration.actor_id = sponsored_assignment.actor_id
-               AND registration.tenant_id = wi.tenant_id
+              JOIN owned_agents oa
+                ON oa.actor_id = sponsored_assignment.actor_id
               WHERE sponsored_assignment.work_item_id = wi.id
-                AND registration.created_by_actor_id = $2::text
+                AND sponsored_assignment.tenant_id = wi.tenant_id
           )
           OR EXISTS (
               SELECT 1 FROM message_cards card
               WHERE card.work_item_id = wi.id
-                AND card.decision_owner_actor_id = $2::text
+                AND card.tenant_id = wi.tenant_id
+                AND card.decision_owner_actor_id = caller.id
           )
           OR EXISTS (
               SELECT 1
               FROM work_item_room_links origin_link
               JOIN rooms origin_room
                 ON origin_room.id = origin_link.room_id
-              LEFT JOIN rooms parent_room
-                ON parent_room.id = origin_room.parent_room_id
-               AND parent_room.deleted_at IS NULL
+               AND origin_room.tenant_id = wi.tenant_id
+               AND origin_room.deleted_at IS NULL
+               AND origin_room.deletion_started_at IS NULL
+               AND (origin_room.side_chat_kind <> 'btw' OR origin_room.owner_human_actor_id = caller.id)
+              JOIN rooms access_room
+                ON access_room.id = COALESCE(origin_room.parent_room_id, origin_room.id)
+               AND access_room.tenant_id = wi.tenant_id
+               AND access_room.deleted_at IS NULL
+               AND access_room.deletion_started_at IS NULL
+               AND access_room.parent_room_id IS NULL
               JOIN active_room_members membership
-                ON membership.room_id = COALESCE(parent_room.id, origin_room.id)
-               AND membership.actor_id = $2::text
+                ON membership.room_id = access_room.id
+               AND membership.tenant_id = wi.tenant_id
+               AND membership.actor_id = caller.id
               WHERE origin_link.work_item_id = wi.id
+                AND origin_link.tenant_id = wi.tenant_id
                 AND origin_link.link_type = 'origin'
+                AND room_actor_participating(access_room.id, caller.id)
           )
-          OR NOT EXISTS (
-              SELECT 1 FROM work_item_room_links origin_link
-              WHERE origin_link.work_item_id = wi.id
-                AND origin_link.link_type = 'origin'
+          OR (
+              wi.kind <> 'task'
+              AND NOT EXISTS (
+                  SELECT 1 FROM work_item_room_links origin_link
+                  WHERE origin_link.work_item_id = wi.id
+                    AND origin_link.link_type = 'origin'
+              )
           )
       )
 ),
 terminal_counts AS (
     SELECT
-        count(*) FILTER (WHERE snooze.snoozed_until IS NULL OR snooze.snoozed_until <= $1::timestamptz)::bigint AS active_terminals,
-        count(*) FILTER (WHERE snooze.snoozed_until > $1::timestamptz)::bigint AS snoozed_terminals
-    FROM herdr_core_terminal_alerts alert
+        count(*) FILTER (WHERE snooze.snoozed_until IS NULL OR snooze.snoozed_until <= $3::timestamptz)::bigint AS active_terminals,
+        count(*) FILTER (WHERE snooze.snoozed_until > $3::timestamptz)::bigint AS snoozed_terminals
+    FROM caller
+    JOIN herdr_core_terminal_alerts alert
+      ON alert.tenant_id = caller.tenant_id
+     AND alert.owner_actor_id = caller.id
     JOIN local_computers computer
       ON computer.computer_id = alert.computer_id
      AND computer.removed_at IS NULL
@@ -268,26 +361,25 @@ terminal_counts AS (
      AND computer.owner_actor_id = alert.owner_actor_id
     LEFT JOIN needs_you_inbox_snoozes snooze
       ON snooze.tenant_id = alert.tenant_id
-     AND snooze.actor_id = $2::text
+     AND snooze.actor_id = caller.id
      AND snooze.item_kind = 'herdr_terminal'
      AND snooze.computer_id = alert.computer_id
      AND snooze.address = alert.address
-    WHERE alert.tenant_id = $3::text
-      AND alert.owner_actor_id = $2::text
 ),
 tracking_item_counts AS (
     SELECT
-        count(*) FILTER (WHERE snooze.snoozed_until IS NULL OR snooze.snoozed_until <= $1::timestamptz)::bigint AS active_tracking_items,
-        count(*) FILTER (WHERE snooze.snoozed_until > $1::timestamptz)::bigint AS snoozed_tracking_items
-    FROM memory_index.tracking_items ti
+        count(*) FILTER (WHERE snooze.snoozed_until IS NULL OR snooze.snoozed_until <= $3::timestamptz)::bigint AS active_tracking_items,
+        count(*) FILTER (WHERE snooze.snoozed_until > $3::timestamptz)::bigint AS snoozed_tracking_items
+    FROM caller
+    JOIN memory_index.tracking_items ti
+      ON ti.tenant_id = caller.tenant_id
+     AND ti.owner_actor_id = caller.id
     LEFT JOIN needs_you_inbox_snoozes snooze
       ON snooze.tenant_id = ti.tenant_id
-     AND snooze.actor_id = $2::text
+     AND snooze.actor_id = caller.id
      AND snooze.item_kind = 'tracking_item'
      AND snooze.item_id = ti.id
-    WHERE ti.tenant_id = $3::text
-      AND ti.owner_actor_id = $2::text
-      AND ti.status = 'open'
+    WHERE ti.status = 'open'
       AND ti.due_at IS NOT NULL
       AND ti.due_at <= $4::timestamptz
 )
@@ -304,9 +396,9 @@ FROM decision_counts, work_item_counts, terminal_counts, tracking_item_counts
 `
 
 type CountNeedsYouInboxForHumanParams struct {
-	Now           pgtype.Timestamptz `json:"now"`
 	CallerActorID string             `json:"caller_actor_id"`
 	TenantID      string             `json:"tenant_id"`
+	Now           pgtype.Timestamptz `json:"now"`
 	DueBefore     pgtype.Timestamptz `json:"due_before"`
 }
 
@@ -326,9 +418,9 @@ type CountNeedsYouInboxForHumanRow struct {
 // aggregation (FILTER) per category instead of duplicate active/snoozed scans.
 func (q *Queries) CountNeedsYouInboxForHuman(ctx context.Context, arg CountNeedsYouInboxForHumanParams) (CountNeedsYouInboxForHumanRow, error) {
 	row := q.db.QueryRow(ctx, countNeedsYouInboxForHuman,
-		arg.Now,
 		arg.CallerActorID,
 		arg.TenantID,
+		arg.Now,
 		arg.DueBefore,
 	)
 	var i CountNeedsYouInboxForHumanRow
@@ -387,12 +479,29 @@ func (q *Queries) DeleteNeedsYouInboxSnooze(ctx context.Context, arg DeleteNeeds
 }
 
 const getInboxDecisionAccess = `-- name: GetInboxDecisionAccess :one
+WITH caller AS MATERIALIZED (
+    SELECT a.id, a.tenant_id
+    FROM actors a
+    WHERE a.id = $2::text
+      AND a.tenant_id = $3::text
+      AND a.kind = 'human'
+      AND NOT EXISTS (
+          SELECT 1
+          FROM enterprise_memberships em
+          WHERE em.tenant_id = a.tenant_id
+            AND (em.actor_id = a.id OR (a.account_id IS NOT NULL AND em.account_id = a.account_id))
+            AND em.status IN ('suspended', 'offboarded')
+      )
+)
 SELECT decision.id,
        (
-           decision.decider_actor_id = $1::text
+           decision.decider_actor_id = caller.id
            OR (decision.kind = 'room_creation' AND coalesce(registration.visibility_scope, '') = 'workspace')
        )::boolean AS can_decide
-FROM decisions decision
+FROM caller
+JOIN decisions decision
+  ON decision.tenant_id = caller.tenant_id
+ AND decision.id = $1::text
 JOIN message_cards mc
   ON mc.message_id = decision.message_id
  AND mc.tenant_id = decision.tenant_id
@@ -402,23 +511,27 @@ JOIN rooms room
  AND room.tenant_id = decision.tenant_id
  AND room.deleted_at IS NULL
  AND room.deletion_started_at IS NULL
-LEFT JOIN rooms parent_room
-  ON parent_room.id = room.parent_room_id
- AND parent_room.deleted_at IS NULL
+ AND (room.side_chat_kind <> 'btw' OR room.owner_human_actor_id = caller.id)
+JOIN rooms access_room
+  ON access_room.id = COALESCE(room.parent_room_id, room.id)
+ AND access_room.tenant_id = decision.tenant_id
+ AND access_room.deleted_at IS NULL
+ AND access_room.deletion_started_at IS NULL
+ AND access_room.parent_room_id IS NULL
 JOIN active_room_members membership
-  ON membership.room_id = COALESCE(parent_room.id, room.id)
- AND membership.actor_id = $1::text
+  ON membership.room_id = access_room.id
+ AND membership.tenant_id = decision.tenant_id
+ AND membership.actor_id = caller.id
 LEFT JOIN agent_registrations registration
   ON registration.actor_id = decision.requested_by_actor_id
  AND registration.tenant_id = decision.tenant_id
-WHERE decision.tenant_id = $2::text
-  AND decision.id = $3::text
+WHERE room_actor_participating(access_room.id, caller.id)
 `
 
 type GetInboxDecisionAccessParams struct {
+	DecisionID    string `json:"decision_id"`
 	CallerActorID string `json:"caller_actor_id"`
 	TenantID      string `json:"tenant_id"`
-	DecisionID    string `json:"decision_id"`
 }
 
 type GetInboxDecisionAccessRow struct {
@@ -427,7 +540,7 @@ type GetInboxDecisionAccessRow struct {
 }
 
 func (q *Queries) GetInboxDecisionAccess(ctx context.Context, arg GetInboxDecisionAccessParams) (GetInboxDecisionAccessRow, error) {
-	row := q.db.QueryRow(ctx, getInboxDecisionAccess, arg.CallerActorID, arg.TenantID, arg.DecisionID)
+	row := q.db.QueryRow(ctx, getInboxDecisionAccess, arg.DecisionID, arg.CallerActorID, arg.TenantID)
 	var i GetInboxDecisionAccessRow
 	err := row.Scan(&i.ID, &i.CanDecide)
 	return i, err
@@ -643,6 +756,20 @@ func (q *Queries) ListHerdrCoreTerminalAlertsForHuman(ctx context.Context, arg L
 }
 
 const listInboxRoomDisplayNames = `-- name: ListInboxRoomDisplayNames :many
+WITH caller AS MATERIALIZED (
+    SELECT a.id, a.tenant_id
+    FROM actors a
+    WHERE a.id = $2::text
+      AND a.tenant_id = $3::text
+      AND a.kind = 'human'
+      AND NOT EXISTS (
+          SELECT 1
+          FROM enterprise_memberships em
+          WHERE em.tenant_id = a.tenant_id
+            AND (em.actor_id = a.id OR (a.account_id IS NOT NULL AND em.account_id = a.account_id))
+            AND em.status IN ('suspended', 'offboarded')
+      )
+)
 SELECT room.id,
        CASE
            WHEN room.direct_agent_actor_id IS NOT NULL THEN 'direct'
@@ -656,23 +783,37 @@ SELECT room.id,
                FROM actors peer_actor
                WHERE peer_actor.tenant_id = room.tenant_id
                  AND peer_actor.id = CASE
-                     WHEN room.direct_human_actor_id = $1::text THEN room.direct_agent_actor_id
+                     WHEN room.direct_human_actor_id = caller.id THEN room.direct_agent_actor_id
                      ELSE room.direct_human_actor_id
                  END
                LIMIT 1
            ) END,
            ''
        )::text AS direct_peer_name
-FROM rooms room
-WHERE room.tenant_id = $2::text
-  AND room.id = ANY($3::text[])
-  AND room.deleted_at IS NULL
+FROM caller
+JOIN rooms room
+  ON room.tenant_id = caller.tenant_id
+ AND room.id = ANY($1::text[])
+ AND room.deleted_at IS NULL
+ AND room.deletion_started_at IS NULL
+ AND (room.side_chat_kind <> 'btw' OR room.owner_human_actor_id = caller.id)
+JOIN rooms access_room
+  ON access_room.id = COALESCE(room.parent_room_id, room.id)
+ AND access_room.tenant_id = caller.tenant_id
+ AND access_room.deleted_at IS NULL
+ AND access_room.deletion_started_at IS NULL
+ AND access_room.parent_room_id IS NULL
+JOIN active_room_members membership
+  ON membership.room_id = access_room.id
+ AND membership.tenant_id = caller.tenant_id
+ AND membership.actor_id = caller.id
+WHERE room_actor_participating(access_room.id, caller.id)
 `
 
 type ListInboxRoomDisplayNamesParams struct {
+	RoomIds       []string `json:"room_ids"`
 	CallerActorID string   `json:"caller_actor_id"`
 	TenantID      string   `json:"tenant_id"`
-	RoomIds       []string `json:"room_ids"`
 }
 
 type ListInboxRoomDisplayNamesRow struct {
@@ -683,7 +824,7 @@ type ListInboxRoomDisplayNamesRow struct {
 }
 
 func (q *Queries) ListInboxRoomDisplayNames(ctx context.Context, arg ListInboxRoomDisplayNamesParams) ([]ListInboxRoomDisplayNamesRow, error) {
-	rows, err := q.db.Query(ctx, listInboxRoomDisplayNames, arg.CallerActorID, arg.TenantID, arg.RoomIds)
+	rows, err := q.db.Query(ctx, listInboxRoomDisplayNames, arg.RoomIds, arg.CallerActorID, arg.TenantID)
 	if err != nil {
 		return nil, err
 	}
@@ -708,9 +849,25 @@ func (q *Queries) ListInboxRoomDisplayNames(ctx context.Context, arg ListInboxRo
 }
 
 const listOpenDecisionIDsByAlterEgoTasks = `-- name: ListOpenDecisionIDsByAlterEgoTasks :many
+WITH caller AS MATERIALIZED (
+    SELECT a.id, a.tenant_id
+    FROM actors a
+    WHERE a.id = $3::text
+      AND a.tenant_id = $4::text
+      AND a.kind = 'human'
+      AND NOT EXISTS (
+          SELECT 1
+          FROM enterprise_memberships em
+          WHERE em.tenant_id = a.tenant_id
+            AND (em.actor_id = a.id OR (a.account_id IS NOT NULL AND em.account_id = a.account_id))
+            AND em.status IN ('suspended', 'offboarded')
+      )
+)
 SELECT decision.alter_ego_task_id::text AS task_id,
        decision.id AS decision_id
-FROM decisions decision
+FROM caller
+JOIN decisions decision
+  ON decision.tenant_id = caller.tenant_id
 JOIN message_cards mc
   ON mc.message_id = decision.message_id
  AND mc.tenant_id = decision.tenant_id
@@ -722,32 +879,38 @@ JOIN rooms room
  AND room.deletion_started_at IS NULL
  AND room.archived_at IS NULL
  AND NOT room.mute_notifications
-LEFT JOIN rooms parent_room
-  ON parent_room.id = room.parent_room_id
- AND parent_room.deleted_at IS NULL
+ AND (room.side_chat_kind <> 'btw' OR room.owner_human_actor_id = caller.id)
+JOIN rooms access_room
+  ON access_room.id = COALESCE(room.parent_room_id, room.id)
+ AND access_room.tenant_id = decision.tenant_id
+ AND access_room.deleted_at IS NULL
+ AND access_room.deletion_started_at IS NULL
+ AND access_room.parent_room_id IS NULL
+ AND access_room.archived_at IS NULL
+ AND NOT access_room.mute_notifications
 JOIN active_room_members membership
-  ON membership.room_id = COALESCE(parent_room.id, room.id)
- AND membership.actor_id = $1::text
+  ON membership.room_id = access_room.id
+ AND membership.tenant_id = decision.tenant_id
+ AND membership.actor_id = caller.id
 LEFT JOIN agent_registrations registration
   ON registration.actor_id = decision.requested_by_actor_id
  AND registration.tenant_id = decision.tenant_id
-WHERE decision.tenant_id = $2::text
-  AND (parent_room.id IS NULL OR (parent_room.archived_at IS NULL AND NOT parent_room.mute_notifications))
-  AND decision.alter_ego_task_id = ANY($3::text[])
+WHERE room_actor_participating(access_room.id, caller.id)
+  AND decision.alter_ego_task_id = ANY($1::text[])
   AND (decision.status = 'pending' OR (decision.kind = 'connection_auth' AND decision.status = 'authorizing'))
-  AND (decision.expires_at IS NULL OR decision.expires_at > $4::timestamptz)
+  AND (decision.expires_at IS NULL OR decision.expires_at > $2::timestamptz)
   AND (
-      decision.decider_actor_id = $1::text
+      decision.decider_actor_id = caller.id
       OR (decision.kind = 'room_creation' AND coalesce(registration.visibility_scope, '') = 'workspace')
   )
 ORDER BY decision.created_at DESC, decision.id DESC
 `
 
 type ListOpenDecisionIDsByAlterEgoTasksParams struct {
-	CallerActorID string             `json:"caller_actor_id"`
-	TenantID      string             `json:"tenant_id"`
 	TaskIds       []string           `json:"task_ids"`
 	Now           pgtype.Timestamptz `json:"now"`
+	CallerActorID string             `json:"caller_actor_id"`
+	TenantID      string             `json:"tenant_id"`
 }
 
 type ListOpenDecisionIDsByAlterEgoTasksRow struct {
@@ -757,10 +920,10 @@ type ListOpenDecisionIDsByAlterEgoTasksRow struct {
 
 func (q *Queries) ListOpenDecisionIDsByAlterEgoTasks(ctx context.Context, arg ListOpenDecisionIDsByAlterEgoTasksParams) ([]ListOpenDecisionIDsByAlterEgoTasksRow, error) {
 	rows, err := q.db.Query(ctx, listOpenDecisionIDsByAlterEgoTasks,
-		arg.CallerActorID,
-		arg.TenantID,
 		arg.TaskIds,
 		arg.Now,
+		arg.CallerActorID,
+		arg.TenantID,
 	)
 	if err != nil {
 		return nil, err
@@ -781,6 +944,20 @@ func (q *Queries) ListOpenDecisionIDsByAlterEgoTasks(ctx context.Context, arg Li
 }
 
 const listOpenInboxDecisionsForHuman = `-- name: ListOpenInboxDecisionsForHuman :many
+WITH caller AS MATERIALIZED (
+    SELECT a.id, a.tenant_id
+    FROM actors a
+    WHERE a.id = $4::text
+      AND a.tenant_id = $5::text
+      AND a.kind = 'human'
+      AND NOT EXISTS (
+          SELECT 1
+          FROM enterprise_memberships em
+          WHERE em.tenant_id = a.tenant_id
+            AND (em.actor_id = a.id OR (a.account_id IS NOT NULL AND em.account_id = a.account_id))
+            AND em.status IN ('suspended', 'offboarded')
+      )
+)
 SELECT decision.id AS decision_id,
        decision.message_id,
        decision.room_id,
@@ -797,7 +974,7 @@ SELECT decision.id AS decision_id,
                FROM actors peer_actor
                WHERE peer_actor.tenant_id = room.tenant_id
                  AND peer_actor.id = CASE
-                     WHEN room.direct_human_actor_id = $1::text THEN room.direct_agent_actor_id
+                     WHEN room.direct_human_actor_id = caller.id THEN room.direct_agent_actor_id
                      ELSE room.direct_human_actor_id
                  END
                LIMIT 1
@@ -808,7 +985,9 @@ SELECT decision.id AS decision_id,
        decision.created_at,
        snooze.snoozed_until,
        (decision.kind = 'room_creation' AND coalesce(registration.visibility_scope, '') = 'workspace')::boolean AS room_member_decision_allowed
-FROM decisions decision
+FROM caller
+JOIN decisions decision
+  ON decision.tenant_id = caller.tenant_id
 JOIN message_cards mc
   ON mc.message_id = decision.message_id
  AND mc.tenant_id = decision.tenant_id
@@ -820,24 +999,30 @@ JOIN rooms room
  AND room.deletion_started_at IS NULL
  AND room.archived_at IS NULL
  AND NOT room.mute_notifications
-LEFT JOIN rooms parent_room
-  ON parent_room.id = room.parent_room_id
- AND parent_room.deleted_at IS NULL
+ AND (room.side_chat_kind <> 'btw' OR room.owner_human_actor_id = caller.id)
+JOIN rooms access_room
+  ON access_room.id = COALESCE(room.parent_room_id, room.id)
+ AND access_room.tenant_id = decision.tenant_id
+ AND access_room.deleted_at IS NULL
+ AND access_room.deletion_started_at IS NULL
+ AND access_room.parent_room_id IS NULL
+ AND access_room.archived_at IS NULL
+ AND NOT access_room.mute_notifications
 JOIN active_room_members membership
-  ON membership.room_id = COALESCE(parent_room.id, room.id)
- AND membership.actor_id = $1::text
+  ON membership.room_id = access_room.id
+ AND membership.tenant_id = decision.tenant_id
+ AND membership.actor_id = caller.id
 LEFT JOIN agent_registrations registration
   ON registration.actor_id = decision.requested_by_actor_id
  AND registration.tenant_id = decision.tenant_id
 LEFT JOIN needs_you_inbox_snoozes snooze
   ON snooze.tenant_id = decision.tenant_id
- AND snooze.actor_id = $1::text
+ AND snooze.actor_id = caller.id
  AND snooze.item_kind = 'decision'
  AND snooze.item_id = decision.id
-WHERE decision.tenant_id = $2::text
-  AND (parent_room.id IS NULL OR (parent_room.archived_at IS NULL AND NOT parent_room.mute_notifications))
+WHERE room_actor_participating(access_room.id, caller.id)
   AND (decision.status = 'pending' OR (decision.kind = 'connection_auth' AND decision.status = 'authorizing'))
-  AND (decision.expires_at IS NULL OR decision.expires_at > $3::timestamptz)
+  AND (decision.expires_at IS NULL OR decision.expires_at > $1::timestamptz)
   AND decision.kind = ANY (ARRAY[
       'connector_write'::text,
       'agent_change'::text,
@@ -856,24 +1041,24 @@ WHERE decision.tenant_id = $2::text
       'secure_form'::text
   ])
   AND (
-      decision.decider_actor_id = $1::text
+      decision.decider_actor_id = caller.id
       OR (decision.kind = 'room_creation' AND coalesce(registration.visibility_scope, '') = 'workspace')
   )
   AND (
-      $4::boolean
+      $2::boolean
       OR snooze.snoozed_until IS NULL
-      OR snooze.snoozed_until <= $3::timestamptz
+      OR snooze.snoozed_until <= $1::timestamptz
   )
 ORDER BY decision.created_at DESC, decision.id DESC
-LIMIT $5::int
+LIMIT $3::int
 `
 
 type ListOpenInboxDecisionsForHumanParams struct {
-	CallerActorID  string             `json:"caller_actor_id"`
-	TenantID       string             `json:"tenant_id"`
 	Now            pgtype.Timestamptz `json:"now"`
 	IncludeSnoozed bool               `json:"include_snoozed"`
 	PageLimit      int32              `json:"page_limit"`
+	CallerActorID  string             `json:"caller_actor_id"`
+	TenantID       string             `json:"tenant_id"`
 }
 
 type ListOpenInboxDecisionsForHumanRow struct {
@@ -894,11 +1079,11 @@ type ListOpenInboxDecisionsForHumanRow struct {
 // in this Tenant, together with Room context and per-Human snooze state.
 func (q *Queries) ListOpenInboxDecisionsForHuman(ctx context.Context, arg ListOpenInboxDecisionsForHumanParams) ([]ListOpenInboxDecisionsForHumanRow, error) {
 	rows, err := q.db.Query(ctx, listOpenInboxDecisionsForHuman,
-		arg.CallerActorID,
-		arg.TenantID,
 		arg.Now,
 		arg.IncludeSnoozed,
 		arg.PageLimit,
+		arg.CallerActorID,
+		arg.TenantID,
 	)
 	if err != nil {
 		return nil, err
@@ -931,6 +1116,27 @@ func (q *Queries) ListOpenInboxDecisionsForHuman(ctx context.Context, arg ListOp
 }
 
 const listWaitingWorkItemsForHuman = `-- name: ListWaitingWorkItemsForHuman :many
+WITH caller AS MATERIALIZED (
+    SELECT a.id, a.tenant_id
+    FROM actors a
+    WHERE a.id = $4::text
+      AND a.tenant_id = $5::text
+      AND a.kind = 'human'
+      AND NOT EXISTS (
+          SELECT 1
+          FROM enterprise_memberships em
+          WHERE em.tenant_id = a.tenant_id
+            AND (em.actor_id = a.id OR (a.account_id IS NOT NULL AND em.account_id = a.account_id))
+            AND em.status IN ('suspended', 'offboarded')
+      )
+),
+owned_agents AS MATERIALIZED (
+    SELECT registration.actor_id
+    FROM caller
+    JOIN agent_registrations registration
+      ON registration.tenant_id = caller.tenant_id
+     AND COALESCE(registration.user_artifact_owner_actor_id, registration.represented_human_actor_id, registration.created_by_actor_id) = caller.id
+)
 SELECT wi.id, wi.tenant_id, wi.number, wi.kind, wi.title, wi.description, wi.priority,
        wi.state, wi.resolution, wi.version, wi.created_by_actor_id, wi.updated_by_actor_id,
        wi.archived_at, wi.created_at, wi.updated_at,
@@ -943,14 +1149,15 @@ SELECT wi.id, wi.tenant_id, wi.number, wi.kind, wi.title, wi.description, wi.pri
        wi.task_lease_token_hash, wi.task_lease_generation, wi.task_lease_expires_at, wi.quiet,
        wi.wait_reason, wi.wake_source, snooze.snoozed_until AS snoozed_until, wi.external_links, wi.external_taint, wi.goal_id,
        wi.parent_work_item_id, wi.deliverables_json, wi.waiting_watchdog_notified_at
-FROM work_items wi
+FROM caller
+JOIN work_items wi
+  ON wi.tenant_id = caller.tenant_id
 LEFT JOIN needs_you_inbox_snoozes snooze
   ON snooze.tenant_id = wi.tenant_id
- AND snooze.actor_id = $1::text
+ AND snooze.actor_id = caller.id
  AND snooze.item_kind = 'work_item'
  AND snooze.item_id = wi.id
-WHERE wi.tenant_id = $2::text
-  AND wi.archived_at IS NULL
+WHERE wi.archived_at IS NULL
   AND wi.state <> 'resolved'
   AND (wi.state = 'waiting' OR wi.task_execution_status = 'waiting_for_approval')
   AND NOT EXISTS (
@@ -964,61 +1171,80 @@ WHERE wi.tenant_id = $2::text
         AND muted_room.mute_notifications
   )
   AND (
-      wi.created_by_actor_id = $1::text
+      wi.created_by_actor_id = caller.id
       OR EXISTS (
           SELECT 1 FROM work_item_assignments assignment
           WHERE assignment.work_item_id = wi.id
-            AND assignment.actor_id = $1::text
+            AND assignment.tenant_id = wi.tenant_id
+            AND assignment.actor_id = caller.id
+      )
+      OR EXISTS (
+          SELECT 1
+          FROM owned_agents oa
+          WHERE oa.actor_id = wi.created_by_actor_id
       )
       OR EXISTS (
           SELECT 1
           FROM work_item_assignments sponsored_assignment
-          JOIN agent_registrations registration
-            ON registration.actor_id = sponsored_assignment.actor_id
-           AND registration.tenant_id = wi.tenant_id
+          JOIN owned_agents oa
+            ON oa.actor_id = sponsored_assignment.actor_id
           WHERE sponsored_assignment.work_item_id = wi.id
-            AND registration.created_by_actor_id = $1::text
+            AND sponsored_assignment.tenant_id = wi.tenant_id
       )
       OR EXISTS (
           SELECT 1 FROM message_cards card
           WHERE card.work_item_id = wi.id
-            AND card.decision_owner_actor_id = $1::text
+            AND card.tenant_id = wi.tenant_id
+            AND card.decision_owner_actor_id = caller.id
       )
       OR EXISTS (
           SELECT 1
           FROM work_item_room_links origin_link
           JOIN rooms origin_room
             ON origin_room.id = origin_link.room_id
-          LEFT JOIN rooms parent_room
-            ON parent_room.id = origin_room.parent_room_id
-           AND parent_room.deleted_at IS NULL
+           AND origin_room.tenant_id = wi.tenant_id
+           AND origin_room.deleted_at IS NULL
+           AND origin_room.deletion_started_at IS NULL
+           AND (origin_room.side_chat_kind <> 'btw' OR origin_room.owner_human_actor_id = caller.id)
+          JOIN rooms access_room
+            ON access_room.id = COALESCE(origin_room.parent_room_id, origin_room.id)
+           AND access_room.tenant_id = wi.tenant_id
+           AND access_room.deleted_at IS NULL
+           AND access_room.deletion_started_at IS NULL
+           AND access_room.parent_room_id IS NULL
           JOIN active_room_members membership
-            ON membership.room_id = COALESCE(parent_room.id, origin_room.id)
-           AND membership.actor_id = $1::text
+            ON membership.room_id = access_room.id
+           AND membership.tenant_id = wi.tenant_id
+           AND membership.actor_id = caller.id
           WHERE origin_link.work_item_id = wi.id
+            AND origin_link.tenant_id = wi.tenant_id
             AND origin_link.link_type = 'origin'
+            AND room_actor_participating(access_room.id, caller.id)
       )
-      OR NOT EXISTS (
-          SELECT 1 FROM work_item_room_links origin_link
-          WHERE origin_link.work_item_id = wi.id
-            AND origin_link.link_type = 'origin'
+      OR (
+          wi.kind <> 'task'
+          AND NOT EXISTS (
+              SELECT 1 FROM work_item_room_links origin_link
+              WHERE origin_link.work_item_id = wi.id
+                AND origin_link.link_type = 'origin'
+          )
       )
   )
   AND (
-      $3::boolean
+      $1::boolean
       OR snooze.snoozed_until IS NULL
-      OR snooze.snoozed_until <= $4::timestamptz
+      OR snooze.snoozed_until <= $2::timestamptz
   )
 ORDER BY wi.updated_at DESC, wi.id DESC
-LIMIT $5::int
+LIMIT $3::int
 `
 
 type ListWaitingWorkItemsForHumanParams struct {
-	CallerActorID  string             `json:"caller_actor_id"`
-	TenantID       string             `json:"tenant_id"`
 	IncludeSnoozed bool               `json:"include_snoozed"`
 	Now            pgtype.Timestamptz `json:"now"`
 	PageLimit      int32              `json:"page_limit"`
+	CallerActorID  string             `json:"caller_actor_id"`
+	TenantID       string             `json:"tenant_id"`
 }
 
 type ListWaitingWorkItemsForHumanRow struct {
@@ -1074,11 +1300,11 @@ type ListWaitingWorkItemsForHumanRow struct {
 // joined with per-Human snooze state so snoozes never leak across Humans.
 func (q *Queries) ListWaitingWorkItemsForHuman(ctx context.Context, arg ListWaitingWorkItemsForHumanParams) ([]ListWaitingWorkItemsForHumanRow, error) {
 	rows, err := q.db.Query(ctx, listWaitingWorkItemsForHuman,
-		arg.CallerActorID,
-		arg.TenantID,
 		arg.IncludeSnoozed,
 		arg.Now,
 		arg.PageLimit,
+		arg.CallerActorID,
+		arg.TenantID,
 	)
 	if err != nil {
 		return nil, err

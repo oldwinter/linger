@@ -118,6 +118,8 @@ type App struct {
 	closeDone                       chan struct{}
 	cfg                             config.Config
 	pool                            *pgxpool.Pool
+	riverPool                       *pgxpool.Pool
+	queryTracer                     pgx.QueryTracer
 	queries                         *store.Queries
 	handler                         http.Handler
 	documentPreviewHandler          http.Handler
@@ -254,6 +256,7 @@ type App struct {
 	agentEventStreamHeartbeatOverride time.Duration
 	agentEventStreamTimeoutOverride   time.Duration
 	cliCreateDecision                 func(ctx context.Context, roomID, agentID, key string, digest []byte, command typedcard.DecisionCommand) (typedcard.CreateResult, error)
+	humanCliActionCreator             func(ctx context.Context, tenantID, humanActorID, computerID string, confirmation typedcard.CliActionConfirmationDecision) (typedcard.HumanCliActionConfirmationResult, error)
 	cliConfirmationRoom               func(ctx context.Context, auth agentauth.Authorization) (string, error)
 	cliComputerRuntimeSwitcher        func(ctx context.Context, input agentregistry.ComputerRuntimeSwitch) (agentregistry.ComputerRuntimeSwitchResult, error)
 	memory                            *memoryclient.Client
@@ -265,6 +268,10 @@ type App struct {
 	agentMessagePins                  agentMessagePinsService
 	agentSideChats                    agentSideChatService
 	agentWikiPersonal                 agentWikiPersonalService
+	agentLibraryGallery               agentLibraryGalleryService
+	agentLibraryDocs                  agentLibraryDocsService
+	agentMeetingWorkspace             agentMeetingWorkspaceService
+	agentMeetingTemplates             agentMeetingTemplatesService
 	agentWikiMemory                   agentWikiMemoryService
 	agentStudio                       agentStudioService
 	agentLifeAlchemy                  agentLifeAlchemyService
@@ -275,6 +282,8 @@ type App struct {
 	benchmarkHandler                  *benchmark.Handler
 	localAiLab                        *localailab.Service
 	localHealthOrchestrator           *localhealth.Orchestrator
+	localHealthDefaultOnce            sync.Once
+	localHealthDefault                *localhealth.Orchestrator
 	localMedia                        *localmedia.Service
 	localMediaPlacement               func(ctx context.Context, tenantID, agentActorID string) (computerID, ownerID string, err error)
 	mobileGateway                     *mobilegateway.Gateway
@@ -452,16 +461,6 @@ const (
 	ExternalChannelTunnel
 )
 
-const defaultDatabaseMaxConnections int32 = 16
-
-// PostgreSQL releases a backend's catalog cache and plans only when the backend
-// exits, so pooled connections are recycled instead of growing for hours.
-const (
-	defaultDatabaseMaxConnLifetime       = 10 * time.Minute
-	defaultDatabaseMaxConnLifetimeJitter = 2 * time.Minute
-	defaultDatabaseMaxConnIdleTime       = time.Minute
-)
-
 // New builds a servable App from a complete Config (config.Load or
 // config.ForTest): the database pool, the domain services, the routes and the
 // realtime Listener. It starts no background work; call StartWorkers.
@@ -469,6 +468,8 @@ func New(ctx context.Context, cfg config.Config, deps Deps) (*App, error) {
 	if err := validateConfig(cfg); err != nil {
 		return nil, err
 	}
+	a := &App{}
+	a.configureAirgap(cfg)
 	if err := linkAgentService(cfg, &deps); err != nil {
 		return nil, err
 	}
@@ -485,14 +486,7 @@ func New(ctx context.Context, cfg config.Config, deps Deps) (*App, error) {
 		pool.Close()
 		return nil, err
 	}
-	a := newApp(cfg, deps, pool, signingKey, core)
-	if cfg.AirgapHome != "" {
-		airgap.InitFromEnvOrFile(cfg.AirgapHome)
-	}
-	if cfg.AirgapMode && !airgap.Enabled() {
-		_, _ = airgap.SetEnabled(true, "env", false)
-	}
-	airgap.InstallDefaultTransportGuard(&a.activity.ledger, "sync", "unknown")
+	a.initCore(cfg, deps, pool, signingKey, core)
 	if err := a.registerFeatures(ctx, cfg, deps, core); err != nil {
 		a.closeBuilt()
 		return nil, err
@@ -574,22 +568,6 @@ func newSigningKey(cfg config.Config) ([]byte, error) {
 		}
 	}
 	return signingKey, nil
-}
-
-func openDatabasePool(ctx context.Context, cfg config.Config, tracer pgx.QueryTracer) (*pgxpool.Pool, error) {
-	poolConfig, err := newDatabasePoolConfig(cfg, tracer)
-	if err != nil {
-		return nil, err
-	}
-	pool, err := pgxpool.NewWithConfig(ctx, poolConfig)
-	if err != nil {
-		return nil, err
-	}
-	if err := pool.Ping(ctx); err != nil {
-		pool.Close()
-		return nil, err
-	}
-	return pool, nil
 }
 
 func newCoreServices(cfg config.Config, deps Deps, pool *pgxpool.Pool) (coreServices, error) {
@@ -699,8 +677,19 @@ func newDocumentTextNormalizer(cfg config.Config, injected documenttext.Normaliz
 	return normalizer, nil
 }
 
-// newApp assembles the App around the core services; it builds no feature.
-func newApp(cfg config.Config, deps Deps, pool *pgxpool.Pool, signingKey []byte, core coreServices) *App {
+func (a *App) configureAirgap(cfg config.Config) {
+	if cfg.AirgapHome != "" {
+		airgap.InitFromEnvOrFile(cfg.AirgapHome)
+	}
+	if cfg.AirgapMode && !airgap.Enabled() {
+		_, _ = airgap.SetEnabled(true, "env", false)
+	}
+	airgap.InstallDefaultTransportGuard(&a.activity.ledger, "sync", "unknown")
+}
+
+// initCore wires the core services onto an already-allocated App without
+// moving its activity ledger; it builds no feature.
+func (a *App) initCore(cfg config.Config, deps Deps, pool *pgxpool.Pool, signingKey []byte, core coreServices) {
 	streamsDone, stopStreams := context.WithCancel(context.Background())
 	broker := deps.RealtimeBroker
 	if broker == nil {
@@ -708,33 +697,33 @@ func newApp(cfg config.Config, deps Deps, pool *pgxpool.Pool, signingKey []byte,
 	}
 	workerContext, stopWorkers := context.WithCancel(context.Background())
 	queries := store.New(pool)
-	application := &App{
-		cfg: cfg, pool: pool, queries: queries, logger: slog.Default(),
-		broker: broker, streamsDone: streamsDone, stopStreams: stopStreams,
-		workerContext: workerContext, stopWorkers: stopWorkers,
-		artifacts: core.artifacts, documentPreviews: document.NewPreviewService(pool, core.artifacts, cfg.DocumentPreviewPublicOrigin, signingKey, previewLinkTTL(cfg)), signingKey: signingKey, agentManagement: deps.AgentManagement,
-		localComputers:         deps.LocalComputers,
-		memory:                 core.memory,
-		documents:              core.documents,
-		documentComments:       document.NewCommentService(pool, core.commentRuntime),
-		documentRuntime:        core.documentRuntime,
-		documentTextNormalizer: core.documentTextNormalizer,
-		wikiDispatch:           core.wikiDispatch,
-		wikiGardenSnapshots:    wikisync.NewPostgresSnapshotStore(pool),
-		localSessionNonces:     localidentity.NewNonceCache(),
-		benchmarkHandler:       benchmark.NewHandler(benchmark.NewService(benchmark.NewPostgresRepository(queries))),
-		localAiLab:             localailab.NewService(queries),
-		outboundGuard:          outboundguard.New(nil),
-		cliActions:             NewCliActionRegistry(),
-	}
-	application.registerW1ACliActionHandlers()
-	application.registerRoomCliActionHandlers()
-	application.registerSideChatCliActionHandlers()
-	application.registerWikiPersonalCliActionHandlers()
-	application.registerWidgetCliActionHandlers()
-	application.registerBriefingCliActionHandlers()
-	broker.SetRoomTenantLookup(application.roomTenants.Lookup)
-	return application
+	a.cfg, a.pool, a.queryTracer, a.queries, a.logger = cfg, pool, deps.QueryTracer, queries, slog.Default()
+	a.broker, a.streamsDone, a.stopStreams = broker, streamsDone, stopStreams
+	a.workerContext, a.stopWorkers = workerContext, stopWorkers
+	a.artifacts = core.artifacts
+	a.documentPreviews = document.NewPreviewService(pool, core.artifacts, cfg.DocumentPreviewPublicOrigin, signingKey, previewLinkTTL(cfg))
+	a.signingKey, a.agentManagement, a.localComputers = signingKey, deps.AgentManagement, deps.LocalComputers
+	a.memory, a.documents = core.memory, core.documents
+	a.documentComments = document.NewCommentService(pool, core.commentRuntime)
+	a.documentRuntime, a.documentTextNormalizer = core.documentRuntime, core.documentTextNormalizer
+	a.wikiDispatch, a.wikiGardenSnapshots = core.wikiDispatch, wikisync.NewPostgresSnapshotStore(pool)
+	a.localSessionNonces = localidentity.NewNonceCache()
+	a.benchmarkHandler = benchmark.NewHandler(benchmark.NewService(benchmark.NewPostgresRepository(queries)))
+	a.localAiLab = localailab.NewService(queries)
+	a.outboundGuard = outboundguard.New(nil)
+	a.cliActions = NewCliActionRegistry()
+	a.registerW1ACliActionHandlers()
+	a.registerRoomCliActionHandlers()
+	a.registerSideChatCliActionHandlers()
+	a.registerWikiPersonalCliActionHandlers()
+	a.registerLibraryGalleryCliActionHandlers()
+	a.registerLibraryTrashCliActionHandlers()
+	a.registerMeetingWorkspaceCliActionHandlers()
+	a.registerMeetingTemplateCliActionHandlers()
+	a.registerWidgetCliActionHandlers()
+	a.registerBriefingCliActionHandlers()
+	a.localHealthOrchestrator = a.newLocalHealthOrchestrator()
+	broker.SetRoomTenantLookup(a.roomTenants.Lookup)
 }
 
 // registerFeatures builds every domain feature in dependency order; a
@@ -1121,6 +1110,12 @@ func (a *App) closeBuilt() {
 	if a.restartResume != nil {
 		a.restartResume.Close()
 	}
+	if a.imChannels != nil {
+		a.imChannels.Close()
+	}
+	if a.agentRuntimeState != nil {
+		a.agentRuntimeState.Close()
+	}
 	if a.enterpriseActivityUnreg != nil {
 		a.enterpriseActivityUnreg()
 	}
@@ -1318,7 +1313,17 @@ func (a *App) startJobs(ctx context.Context, runs func(Worker) bool, push *mobil
 		Workers: riverWorkers, Queues: features.queues, Periodic: features.periodic,
 		PersonalWikiConcurrency: config.PersonalWikiDispatchConcurrency, PollInterval: a.cfg.Jobs.PollInterval, TestOnly: a.cfg.Jobs.RiverTestOnly, Logger: a.logger,
 	}
-	riverClient, err := jobs.NewClient(a.pool, riverOptions)
+	riverPool, err := openRiverDatabasePool(ctx, a.cfg, a.queryTracer)
+	if err != nil {
+		return fmt.Errorf("configure TeamHub jobs pool: %w", err)
+	}
+	closeRiverPool := true
+	defer func() {
+		if closeRiverPool {
+			riverPool.Close()
+		}
+	}()
+	riverClient, err := jobs.NewClient(riverPool, riverOptions)
 	if err != nil {
 		return fmt.Errorf("configure TeamHub jobs: %w", err)
 	}
@@ -1335,10 +1340,12 @@ func (a *App) startJobs(ctx context.Context, runs func(Worker) bool, push *mobil
 	if err := riverClient.Start(context.Background()); err != nil {
 		return fmt.Errorf("start TeamHub jobs: %w", err)
 	}
+	a.riverPool = riverPool
 	a.riverClient = riverClient
+	closeRiverPool = false
 	// River's queues poll rarely, so jobs that fall due later need this
 	// notifier; it is woken on commit and sleeps until the next due time.
-	dueNotifier := jobs.NewDueNotifier(a.pool, riverOptions, nil)
+	dueNotifier := jobs.NewDueNotifier(riverPool, riverOptions, nil)
 	a.broker.SetWorkWake(realtime.WorkRiverDueTopic, dueNotifier.Wake)
 	a.spawnWorker(func(workerCtx context.Context) {
 		dueNotifier.Run(workerCtx)
@@ -1402,43 +1409,6 @@ func (a *App) probeSkillPackageStorage(ctx context.Context) {
 	}
 }
 
-func newDatabasePoolConfig(cfg config.Config, tracer pgx.QueryTracer) (*pgxpool.Config, error) {
-	connectionConfig, err := pgx.ParseConfig(cfg.DatabaseURL)
-	if err != nil {
-		return nil, err
-	}
-	configured := func(name string) bool {
-		_, ok := connectionConfig.RuntimeParams[name]
-		return ok
-	}
-
-	poolConfig, err := pgxpool.ParseConfig(cfg.DatabaseURL)
-	if err != nil {
-		return nil, err
-	}
-	if !configured("pool_max_conns") {
-		poolConfig.MaxConns = defaultDatabaseMaxConnections
-	}
-	if !configured("pool_max_conn_lifetime") {
-		poolConfig.MaxConnLifetime = defaultDatabaseMaxConnLifetime
-	}
-	if !configured("pool_max_conn_lifetime_jitter") {
-		poolConfig.MaxConnLifetimeJitter = defaultDatabaseMaxConnLifetimeJitter
-	}
-	if !configured("pool_max_conn_idle_time") {
-		poolConfig.MaxConnIdleTime = defaultDatabaseMaxConnIdleTime
-	}
-	// Named server-side statements would keep up to 512 plans per backend;
-	// describing on the client keeps parameter typing without that memory.
-	// pgx consumes default_query_exec_mode while parsing, so an explicit choice
-	// is only visible in the connection string itself.
-	if !strings.Contains(cfg.DatabaseURL, "default_query_exec_mode") {
-		poolConfig.ConnConfig.DefaultQueryExecMode = pgx.QueryExecModeCacheDescribe
-	}
-	poolConfig.ConnConfig.Tracer = tracer
-	return poolConfig, nil
-}
-
 // Handler returns the HTTP handler with the public routes and authentication middleware.
 func (a *App) Handler() http.Handler { return a.handler }
 
@@ -1493,6 +1463,15 @@ func (a *App) CloseContext(ctx context.Context) error {
 		if a.stopWorkers != nil {
 			a.stopWorkers()
 		}
+		if closer, ok := a.vaultMirror.(interface{ BeginClose() }); ok {
+			closer.BeginClose()
+		}
+		if a.imChannels != nil {
+			a.imChannels.BeginClose()
+		}
+		if a.agentRuntimeState != nil {
+			a.agentRuntimeState.BeginClose()
+		}
 		go func() {
 			defer close(a.closeDone)
 			a.stopRiverJobs()
@@ -1531,7 +1510,14 @@ func (a *App) CloseContext(ctx context.Context) error {
 			if a.crew != nil {
 				a.crew.Close()
 			}
+			if a.imChannels != nil {
+				a.imChannels.Close()
+			}
+			if a.agentRuntimeState != nil {
+				a.agentRuntimeState.Close()
+			}
 			a.closeNodeServicesLoopbackClient()
+			a.closeRiverPool()
 			if a.pool != nil {
 				a.pool.Close()
 			}
@@ -1545,9 +1531,18 @@ func (a *App) CloseContext(ctx context.Context) error {
 	}
 }
 
+func (a *App) agentLibraryGalleryNoStoreMiddleware() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		if c.Request != nil && c.Request.URL != nil && isStrictAgentAPINoStorePath(c.Request.URL.Path) {
+			c.Header("Cache-Control", "no-store")
+		}
+		c.Next()
+	}
+}
+
 func (a *App) routes() *gin.Engine {
 	engine := gin.New()
-	engine.Use(a.requestContext(), a.cors(), gin.Recovery(), a.rejectURLNULMiddleware(), a.writeFenceMiddleware())
+	engine.Use(a.requestContext(), a.agentLibraryGalleryNoStoreMiddleware(), a.cors(), gin.Recovery(), a.rejectURLNULMiddleware(), a.writeFenceMiddleware())
 	// health, login, and idempotent logout are the only routes that bypass requireSession;
 	// all other resource APIs must be mounted under the authenticated group, and queries narrow permissions for Tenant/Room scopes.
 	engine.GET("/healthz", a.healthz)

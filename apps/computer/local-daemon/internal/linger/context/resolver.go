@@ -23,7 +23,21 @@ import (
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/worktree"
 )
 
+// HarnessExecution binds a locally registered external ACP 1.0 CLI plugin for
+// one Operation without accepting executable commands over the wire.
+type HarnessExecution struct {
+	CheckPluginGrant func(newProcess bool) bool
+	PluginID         string
+	PluginName       string
+	ExecutablePath   string
+	EntryPath        string
+	LaunchArgs       []string
+	Environment      map[string]string
+	RawModel         string
+}
+
 type ProviderInstallation struct {
+	PluginSkills             func() provider.PluginSkills `json:"-"`
 	Type                     string
 	ExecutablePath           string
 	EntryPath                string
@@ -57,6 +71,9 @@ type ProviderInstallation struct {
 	// web search may not run there, so its Agents are told to search with the
 	// TeamHub CLI. Codex and Claude reach every model through one link.
 	APILink bool
+	// ResolveModelHarness resolves the trusted binary, fixed argv, isolated
+	// environment, and raw model ID for a namespaced external ACP model.
+	ResolveModelHarness func(model string) (HarnessExecution, bool) `json:"-"`
 }
 
 type WorkspaceGrant struct {
@@ -300,6 +317,41 @@ var codexLocalDefaultArgs = []string{
 	"--config", "hide_agent_reasoning=false",
 }
 
+type allowLegacyACLRepairContextKey struct{}
+
+// WithLegacyACLRepair opts a writable ExecutionResolver.Resolve call into
+// on-demand Windows ACL self-healing for unreadable .teamhub/cli/config.json.
+// Read-only callers (such as parked provider compose) omit this opt-in so
+// Resolve never mutates the Context View on disk.
+func WithLegacyACLRepair(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, allowLegacyACLRepairContextKey{}, true)
+}
+
+func legacyACLRepairAllowed(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	allowed, _ := ctx.Value(allowLegacyACLRepairContextKey{}).(bool)
+	return allowed
+}
+
+// staticCauseError keeps a stable, path-free error message for wire envelopes
+// and logs while preserving sentinel matching via errors.Is.
+type staticCauseError struct {
+	message string
+	cause   error
+}
+
+func newStaticCauseError(message string, cause error) error {
+	return staticCauseError{message: message, cause: cause}
+}
+
+func (e staticCauseError) Error() string { return e.message }
+func (e staticCauseError) Unwrap() error { return e.cause }
+
 func (r ExecutionResolver) Resolve(ctx context.Context, command protocol.Command, encoded json.RawMessage) (provider.OperationSpec, error) {
 	if command.RegistrationID == "" || command.AssignmentRevision == 0 {
 		return provider.OperationSpec{}, errors.New("Operation lacks an Agent Runtime Assignment")
@@ -336,7 +388,7 @@ func (r ExecutionResolver) Resolve(ctx context.Context, command protocol.Command
 	}
 	view, err := r.Views.ValidatedView(ctx, command.ExecutionContextKey, command.ContextViewRef)
 	if err != nil {
-		return provider.OperationSpec{}, err
+		return provider.OperationSpec{}, newStaticCauseError("Context View is unavailable", err)
 	}
 	workingDirectory := view.WorkspacePath
 	var worktreeBinding *provider.WorktreeBinding
@@ -458,9 +510,36 @@ func (r ExecutionResolver) Resolve(ctx context.Context, command protocol.Command
 			contextWindow = installation.ContextWindows[effectiveModel]
 		}
 	}
+	resolvedExecutable := installation.ExecutablePath
+	resolvedModel := request.Runtime.Model
+	resolvedEnv := cloneEnvironment(installation.Environment)
+	var pluginID, pluginName string
+	var pluginArgs []string
+	var checkPluginGrant func(newProcess bool) bool
+	if installation.ResolveModelHarness != nil {
+		pluginExec, resolvedOK := installation.ResolveModelHarness(request.Runtime.Model)
+		if !resolvedOK || pluginExec.ExecutablePath == "" {
+			return provider.OperationSpec{}, errors.New("selected local plugin or model is unavailable on this Computer")
+		}
+		if pluginExec.EntryPath != "" {
+			if err := provider.ValidateRuntimeExecutable(pluginExec.EntryPath, pluginExec.ExecutablePath); err != nil {
+				return provider.OperationSpec{}, err
+			}
+		}
+		resolvedExecutable = pluginExec.ExecutablePath
+		resolvedModel = pluginExec.RawModel
+		resolvedEnv = cloneEnvironment(pluginExec.Environment)
+		pluginID = pluginExec.PluginID
+		pluginName = pluginExec.PluginName
+		pluginArgs = slices.Clone(pluginExec.LaunchArgs)
+		checkPluginGrant = pluginExec.CheckPluginGrant
+		if contextWindow == 0 && pluginID != "" && resolvedModel != "" {
+			contextWindow = installation.ContextWindows[pluginID+"/"+resolvedModel]
+		}
+	}
 	spec := provider.OperationSpec{
 		OperationKind: request.Kind, Provider: command.RuntimeType,
-		ExecutablePath:           installation.ExecutablePath,
+		ExecutablePath:           resolvedExecutable,
 		AccountEmail:             installation.AccountEmail,
 		AccountKeyHash:           installation.AccountKeyHash,
 		AccountIdentityKnown:     installation.AccountIdentityKnown,
@@ -472,8 +551,12 @@ func (r ExecutionResolver) Resolve(ctx context.Context, command protocol.Command
 		WorkingDirectory:         workingDirectory,
 		CLIWorkspaceDirectory:    view.WorkspacePath,
 		WorktreeIsolation:        worktreeBinding,
-		Model:                    request.Runtime.Model, DefaultModel: installation.DefaultModel,
+		Model:                    resolvedModel, RequestedModel: request.Runtime.Model, DefaultModel: installation.DefaultModel,
 		OfferedModels:     offeredModels,
+		PluginID:          pluginID,
+		PluginName:        pluginName,
+		PluginArgs:        pluginArgs,
+		CheckPluginGrant:  checkPluginGrant,
 		Prompt:            request.Input.Text,
 		RuntimeDirectives: request.RuntimeDirectives.Clone(),
 		ExecutionRunRef:   strings.TrimSpace(request.RunContext.ExecutionRunRef),
@@ -484,7 +567,7 @@ func (r ExecutionResolver) Resolve(ctx context.Context, command protocol.Command
 		TeamHubCLIBin:     r.TeamHubCLIBin,
 		ThinkingLevel:     request.Runtime.ReasoningEffort,
 		ContextWindow:     contextWindow,
-		ResumeSessionID:   resumeSessionID, Environment: cloneEnvironment(installation.Environment),
+		ResumeSessionID:   resumeSessionID, Environment: resolvedEnv,
 		ThreadName: request.SessionOptions.ThreadName, SystemPrompt: systemPrompt,
 		StaticPrefixBytes:     staticPrefixBytes,
 		BaseInstructions:      request.SessionOptions.BaseInstructions,
@@ -560,17 +643,28 @@ func (r ExecutionResolver) Resolve(ctx context.Context, command protocol.Command
 		spec.Environment["LINGER_CONTEXT_WORKSPACE"] = view.WorkspacePath
 	}
 	configuration := filepath.Join(view.WorkspacePath, ".teamhub", "cli", "config.json")
-	if info, err := os.Lstat(configuration); err == nil {
+	info, statErr := os.Lstat(configuration)
+	if errors.Is(statErr, os.ErrPermission) && legacyACLRepairAllowed(ctx) {
+		if repaired, repairErr := repairLegacyCLIDirectory(view.WorkspacePath, true); repairErr == nil && repaired {
+			info, statErr = os.Lstat(configuration)
+		}
+	}
+	if statErr == nil {
 		if !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 {
 			return provider.OperationSpec{}, errors.New("TeamHub CLI configuration or installation is unavailable; upgrade Local Computer")
 		}
 		checked, err := openContextFile(view.WorkspacePath, ".teamhub/cli/config.json")
+		if err != nil && errors.Is(err, os.ErrPermission) && legacyACLRepairAllowed(ctx) {
+			if repaired, repairErr := repairLegacyCLIDirectory(view.WorkspacePath, true); repairErr == nil && repaired {
+				checked, err = openContextFile(view.WorkspacePath, ".teamhub/cli/config.json")
+			}
+		}
 		if err != nil {
-			return provider.OperationSpec{}, errors.New("TeamHub CLI configuration path is invalid")
+			return provider.OperationSpec{}, newStaticCauseError("TeamHub CLI configuration path is invalid", err)
 		}
 		_ = checked.Close()
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return provider.OperationSpec{}, errors.New("TeamHub CLI configuration is unavailable")
+	} else if !errors.Is(statErr, os.ErrNotExist) {
+		return provider.OperationSpec{}, newStaticCauseError("TeamHub CLI configuration is unavailable", statErr)
 	}
 	if cliInstalled {
 		if r.TeamHubCLIBin == "" {
@@ -629,6 +723,12 @@ func (r ExecutionResolver) Resolve(ctx context.Context, command protocol.Command
 		spec.ClaudeSkillNames = authorizedClaudeSkillNames(view.View.Mappings)
 	}
 	spec.ContextSkillDigest = contextSkillDigest(view.View.Mappings)
+	if installation.PluginSkills != nil {
+		spec.PluginSkills = installation.PluginSkills()
+		if spec.PluginSkills.Digest != "" {
+			spec.ContextSkillDigest += ":" + spec.PluginSkills.Digest
+		}
+	}
 	if (command.RuntimeType == "claude" || command.RuntimeType == "pi") && resumeSessionID != "" && !spec.ResumeAfterYield && !request.Session.materialized() {
 		spec.CreateProviderSessionID = resumeSessionID
 		spec.ResumeSessionID = ""
@@ -656,7 +756,7 @@ func (r ExecutionResolver) cliCredentialInstalled(tenantID, agentID string) (boo
 	case errors.Is(err, clicredential.ErrNotInstalled):
 		return false, nil
 	default:
-		return false, errors.New("TeamHub CLI credential is unavailable")
+		return false, newStaticCauseError("TeamHub CLI credential is unavailable", err)
 	}
 }
 

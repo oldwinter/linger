@@ -22,6 +22,7 @@ import {
 } from "@/features/rooms/room-queries";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
+import { teamHubErrorMessages } from "@/features/teamhub/teamhub-error.messages";
 import type {
   TeamHubAccountProfile,
   TeamHubAccountProfileUpdate,
@@ -32,6 +33,7 @@ import { useT } from "@/i18n/use-translation";
 import { writeClipboardText } from "@/lib/clipboard";
 import { cn } from "@/lib/cn";
 import { isImeComposition } from "@/lib/ime";
+import { formatSafeUiError } from "@/lib/safe-error-detail";
 
 import { accountProfileQueryKey } from "./account-profile-queries";
 import { accountSettingsMessages } from "./account-settings.messages";
@@ -63,7 +65,7 @@ export function AccountProfileHero({
   onChangePasswordClick,
   tenantId,
 }: {
-  account: TeamHubAccountProfile;
+  account: TeamHubAccountProfile | null | undefined;
   client: TeamHubClient;
   hideCredentials?: boolean;
   onChangeAccountClick: () => void;
@@ -81,6 +83,7 @@ export function AccountProfileHero({
   const avatarInput = useRef<HTMLInputElement>(null);
   const backgroundInput = useRef<HTMLInputElement>(null);
   const copyTimerRef = useRef<number | undefined>(undefined);
+  const updateInFlightRef = useRef(false);
   const [processing, setProcessing] = useState(false);
   const [imageError, setImageError] = useState("");
   const [copiedEmail, setCopiedEmail] = useState(false);
@@ -103,7 +106,9 @@ export function AccountProfileHero({
         }),
       ),
     onSuccess: async (next) => {
-      queryClient.setQueryData(accountProfileQueryKey(tenantId), next);
+      if (next && typeof next === "object" && !Array.isArray(next)) {
+        queryClient.setQueryData(accountProfileQueryKey(tenantId), next);
+      }
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: teamHubIdentityQueryKey }),
         queryClient.invalidateQueries({
@@ -111,10 +116,23 @@ export function AccountProfileHero({
         }),
       ]);
     },
+    onSettled: () => {
+      updateInFlightRef.current = false;
+    },
   });
 
-  const accountName = typeof account?.name === "string" ? account.name : "";
-  const accountEmail = typeof account?.email === "string" ? account.email : "";
+  const safeAccount =
+    account && typeof account === "object" && !Array.isArray(account)
+      ? account
+      : null;
+  const accountName =
+    typeof safeAccount?.name === "string" ? safeAccount.name : "";
+  const accountEmail =
+    typeof safeAccount?.email === "string" ? safeAccount.email : "";
+  const accountAvatarImage =
+    typeof safeAccount?.avatar_image === "string"
+      ? safeAccount.avatar_image
+      : "";
   const busy = processing || update.isPending;
   const [editing, setEditing] = useState(false);
   const [name, setName] = useState(accountName);
@@ -122,24 +140,27 @@ export function AccountProfileHero({
   const editHintId = useId();
 
   function startEditing() {
-    if (busy) return;
+    if (busy || updateInFlightRef.current) return;
     setName(accountName);
     setEditing(true);
     update.reset();
   }
 
   function saveName() {
+    if (updateInFlightRef.current || update.isPending) return;
     const next = name.trim();
     if (!next || next === accountName) {
       setName(accountName);
       setEditing(false);
       return;
     }
+    updateInFlightRef.current = true;
     update.mutate({ name: next }, { onSuccess: () => setEditing(false) });
   }
 
   async function upload(file: File | undefined, avatar: boolean) {
-    if (!file) return;
+    if (!file || updateInFlightRef.current || busy) return;
+    updateInFlightRef.current = true;
     setImageError("");
     update.reset();
     setProcessing(true);
@@ -150,11 +171,13 @@ export function AccountProfileHero({
       );
     } catch (error) {
       setImageError(
-        error instanceof Error
-          ? error.message
-          : translate(accountSettingsMessages.imageUploadFailed),
+        formatSafeUiError(
+          error,
+          translate(accountSettingsMessages.imageUploadFailed),
+        ),
       );
     } finally {
+      updateInFlightRef.current = false;
       setProcessing(false);
     }
   }
@@ -190,11 +213,11 @@ export function AccountProfileHero({
               label={t(accountSettingsMessages.uploadProfilePhoto)}
               onClick={() => avatarInput.current?.click()}
             >
-              {account.avatar_image ? (
+              {accountAvatarImage ? (
                 <img
                   alt={t(commonMessages.avatar, { name: accountName })}
                   className="size-11 rounded-[22%] object-cover"
-                  src={account.avatar_image}
+                  src={accountAvatarImage}
                 />
               ) : (
                 <ActorAvatar
@@ -304,7 +327,11 @@ export function AccountProfileHero({
               className="text-sm text-(--app-status-danger-text) [overflow-wrap:anywhere]"
               role="alert"
             >
-              {imageError || update.error?.message}
+              {imageError ||
+                formatSafeUiError(
+                  update.error,
+                  t(teamHubErrorMessages.internal),
+                )}
             </p>
           ) : null}
         </div>

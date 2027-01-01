@@ -61,10 +61,10 @@ func TestBuiltinTemplatesAreBilingualAndComplete(t *testing.T) {
 func TestValidateTemplateVariablesRejectsDisallowedAndMalformedPlaceholders(t *testing.T) {
 	t.Parallel()
 
-	// Valid allowlisted placeholders pass.
+	// Valid allowlisted placeholders pass when declared in AllowedVariables.
 	if err := meetingworkspace.ValidateTemplateVariables(
 		"Summarize {{meeting_title}} on {{meeting_date}} for {{attendees}} ({{length_mode}}) using {{memo_outline}}.",
-		[]string{"meeting_title", "attendees", "memo_outline"},
+		[]string{"meeting_title", "meeting_date", "attendees", "length_mode", "memo_outline"},
 	); err != nil {
 		t.Fatalf("expected allowlisted placeholders to pass, got %v", err)
 	}

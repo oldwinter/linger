@@ -59,6 +59,7 @@ type Draft struct {
 	// RuntimeDirectives carries normalized JSON runtime slash-command directives
 	// for runtimes such as Antigravity (e.g. /goal).
 	RuntimeDirectives json.RawMessage
+	TargetComputerID  *string
 	// CancelGoal marks a steer Message requesting soft-cancel of an active Goal Run.
 	CancelGoal bool
 	// ExternalTrigger marks a Message injected by an external bridge or inbound
@@ -140,7 +141,9 @@ type Card struct {
 
 // Persisted is a stored Message that Publish has not announced yet.
 type Persisted struct {
-	Message Message
+	// ContextMessageIDs contains the validated sources retained on the Message.
+	ContextMessageIDs []string
+	Message           Message
 	// Card is the projected card that message.created carries.
 	Card json.RawMessage
 	// AfterEvent runs right after message.created and returns the Room
@@ -148,6 +151,7 @@ type Persisted struct {
 	// Room input there.
 	AfterEvent func(ctx context.Context, roomSeq int64) (int64, error)
 
+	targetComputerID       *string
 	tenantID               string
 	thread                 *store.GetThreadRoomByRoomIDRow
 	body                   string
@@ -256,13 +260,41 @@ func Persist(ctx context.Context, queries *store.Queries, draft Draft) (Persiste
 	if err != nil {
 		return Persisted{}, err
 	}
-	contexts, contextMessageIDs, err := resolveContexts(ctx, queries, draft.RoomID, draft.ContextMessageIDs)
+	contexts, contextMessageIDs, err := resolveContexts(ctx, queries, draft.TenantID, draft.RoomID, draft.ContextMessageIDs)
 	if err != nil {
 		return Persisted{}, err
+	}
+	if draft.ReplyToMessageID != "" {
+		visible, err := queries.VisibleReplyTarget(ctx, store.VisibleReplyTargetParams{TenantID: draft.TenantID, RoomID: draft.RoomID, MessageID: draft.ReplyToMessageID})
+		if err != nil {
+			return Persisted{}, err
+		}
+		if !visible {
+			draft.ReplyToMessageID = ""
+		}
 	}
 	storedAttachments, err := encodeAttachments(attachments)
 	if err != nil {
 		return Persisted{}, err
+	}
+	// The existing JSON column travels into every accepted Inbox notification.
+	// Keep the public target separate from slash commands, including on replay.
+	directives := draft.RuntimeDirectives
+	if draft.TargetComputerID != nil {
+		fields := make(map[string]json.RawMessage)
+		if len(directives) > 0 {
+			if err := json.Unmarshal(directives, &fields); err != nil {
+				return Persisted{}, err
+			}
+		}
+		fields["target_computer_id"], err = json.Marshal(*draft.TargetComputerID)
+		if err != nil {
+			return Persisted{}, err
+		}
+		directives, err = json.Marshal(fields)
+		if err != nil {
+			return Persisted{}, err
+		}
 	}
 	message, err := queries.CreateMessage(ctx, store.CreateMessageParams{
 		ID: messageID, TenantID: draft.TenantID, RoomID: draft.RoomID,
@@ -282,7 +314,7 @@ func Persist(ctx context.Context, queries *store.Queries, draft Draft) (Persiste
 		ExternalTrigger:         draft.ExternalTrigger,
 		ExternalNonOwner:        draft.ExternalNonOwner,
 		MentionEveryone:         draft.MentionEveryone,
-		RuntimeDirectives:       draft.RuntimeDirectives,
+		RuntimeDirectives:       directives,
 		CancelGoal:              draft.CancelGoal,
 	})
 	if err != nil {
@@ -303,15 +335,16 @@ func Persist(ctx context.Context, queries *store.Queries, draft Draft) (Persiste
 		mentionIDs = append(mentionIDs, target.ID)
 	}
 	return Persisted{
+		ContextMessageIDs: contextMessageIDs,
 		Message: Message{
 			ID: message.ID, RoomID: message.RoomID, Author: draft.Author, MessageKind: kind,
 			DeliveryMode: message.DeliveryMode,
 			RawMessage:   message.Body, Segments: append([]Segment(nil), content.Segments...),
 			CreatedAt: message.CreatedAt.Time, ReplyToMessageID: draft.ReplyToMessageID,
 			LocalRunID: message.LocalRunID.String, MentionEveryone: message.MentionEveryone,
-			RuntimeDirectives: message.RuntimeDirectives, CancelGoal: message.CancelGoal,
+			RuntimeDirectives: draft.RuntimeDirectives, CancelGoal: message.CancelGoal,
 		},
-		tenantID: draft.TenantID, thread: threadRoom, body: message.Body, segments: segments,
+		targetComputerID: draft.TargetComputerID, tenantID: draft.TenantID, thread: threadRoom, body: message.Body, segments: segments,
 		attachments: visible, contexts: contexts, mentionIDs: mentionIDs,
 		suppressMentionSignals: draft.SuppressMentionSignals, cardContextMessageID: draft.CardContextMessageID,
 		notice:    draft.Notice,
@@ -392,6 +425,7 @@ type payloadMessage struct {
 	Author               actorRef         `json:"author"`
 	MessageKind          string           `json:"message_kind"`
 	DeliveryMode         string           `json:"delivery_mode,omitempty"`
+	TargetComputerID     *string          `json:"target_computer_id,omitempty"`
 	RuntimeDirectives    json.RawMessage  `json:"runtime_directives,omitempty"`
 	CancelGoal           bool             `json:"cancel_goal,omitempty"`
 	RawMessage           string           `json:"raw_message"`
@@ -431,7 +465,7 @@ func (message Persisted) payload() payloadMessage {
 		ID: message.Message.ID, TenantID: message.tenantID, RoomID: message.Message.RoomID,
 		Author:      actorRef{ID: author.ID, TenantID: author.TenantID, Kind: author.Kind, DisplayName: author.DisplayName},
 		MessageKind: message.Message.MessageKind, DeliveryMode: deliveryMode,
-		RuntimeDirectives: message.Message.RuntimeDirectives, CancelGoal: message.Message.CancelGoal,
+		TargetComputerID: message.targetComputerID, RuntimeDirectives: message.Message.RuntimeDirectives, CancelGoal: message.Message.CancelGoal,
 		RawMessage: message.body,
 		Segments:   message.segments, Attachments: attachments, ContextMessages: message.contexts,
 		ReplyToMessageID: message.Message.ReplyToMessageID, CardContextMessageID: message.cardContextMessageID,
@@ -544,17 +578,18 @@ func mentionsMatch(segments []Segment, mentions []store.Actor, allowExtraAgents 
 // resolveContexts checks the quoted Messages before the Message exists: each
 // a committed Message of the same Room, in the caller's order, within the
 // quoted text budget. It returns their payloads and IDs.
-func resolveContexts(ctx context.Context, queries *store.Queries, roomID string, contextMessageIDs []string) ([]contextMessage, []string, error) {
+func resolveContexts(ctx context.Context, queries *store.Queries, tenantID, roomID string, contextMessageIDs []string) ([]contextMessage, []string, error) {
 	if len(contextMessageIDs) == 0 {
 		return nil, []string{}, nil
 	}
 	rows, err := queries.ListMessageContextsForCreate(ctx, store.ListMessageContextsForCreateParams{
-		RoomID: roomID, ContextMessageIds: contextMessageIDs,
+		TenantID: tenantID, RoomID: roomID, ContextMessageIds: contextMessageIDs,
 	})
 	if err != nil {
 		return nil, nil, err
 	}
-	// Unknown, other-Room and repeated IDs return fewer rows.
+	// Only a confirmed withdrawal may be dropped. Missing, out-of-scope,
+	// repeated and non-conversation IDs are still invalid.
 	if len(rows) != len(contextMessageIDs) {
 		return nil, nil, ErrInvalidContext
 	}
@@ -562,6 +597,9 @@ func resolveContexts(ctx context.Context, queries *store.Queries, roomID string,
 	ids := make([]string, 0, len(rows))
 	characters := 0
 	for _, row := range rows {
+		if row.Withdrawn {
+			continue
+		}
 		characters += utf8.RuneCountInString(row.Body)
 		if characters > maxContextCharacters {
 			return nil, nil, ErrInvalidContext

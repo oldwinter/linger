@@ -97,10 +97,7 @@ SELECT (
               ON reg.actor_id = ctx.agent_actor_id
              AND reg.tenant_id = $2::text
              AND reg.status = 'active'
-             AND (
-                 reg.created_by_actor_id = $3::text
-                 OR (reg.agent_type = 'anotherme' AND reg.represented_human_actor_id = $3::text)
-             )
+             AND COALESCE(reg.user_artifact_owner_actor_id, reg.represented_human_actor_id, reg.created_by_actor_id) = $3::text
         )
         AND NOT EXISTS (
             SELECT 1
@@ -512,6 +509,16 @@ JOIN actors author ON author.id=m.author_actor_id AND author.tenant_id=m.tenant_
 LEFT JOIN message_cards card ON card.message_id=m.id
 WHERE m.id=$1 AND m.room_id=$2
   AND m.message_kind NOT IN ('agent_runtime','task_terminal_notice')
+  AND NOT EXISTS (
+      SELECT 1 FROM agent_runtime_inputs withdrawn
+      WHERE withdrawn.source_kind='inbox' AND withdrawn.source_message_id=m.id
+        AND withdrawn.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb
+        AND NOT EXISTS (
+            SELECT 1 FROM agent_runtime_inputs remaining
+            WHERE remaining.source_kind='inbox' AND remaining.source_message_id=withdrawn.source_message_id
+              AND (remaining.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb) IS NOT TRUE
+        )
+  )
   AND EXISTS (
       SELECT 1 FROM actors caller
       JOIN active_room_members membership
@@ -845,6 +852,27 @@ func (q *Queries) GetRoomTenantID(ctx context.Context, id string) (string, error
 	return tenant_id, err
 }
 
+const hasAnyWorkRoomLinkForRooms = `-- name: HasAnyWorkRoomLinkForRooms :one
+SELECT EXISTS(
+    SELECT 1 FROM work_item_room_links
+    WHERE tenant_id = $1::text
+      AND room_id = ANY($2::text[])
+      AND link_type='work'
+)
+`
+
+type HasAnyWorkRoomLinkForRoomsParams struct {
+	TenantID string   `json:"tenant_id"`
+	RoomIds  []string `json:"room_ids"`
+}
+
+func (q *Queries) HasAnyWorkRoomLinkForRooms(ctx context.Context, arg HasAnyWorkRoomLinkForRoomsParams) (bool, error) {
+	row := q.db.QueryRow(ctx, hasAnyWorkRoomLinkForRooms, arg.TenantID, arg.RoomIds)
+	var exists bool
+	err := row.Scan(&exists)
+	return exists, err
+}
+
 const hasMessageByID = `-- name: HasMessageByID :one
 SELECT EXISTS(
     SELECT 1
@@ -867,6 +895,12 @@ SELECT EXISTS(
     WHERE tenant_id=$1::text
       AND room_id=$2::text
       AND message_kind='conversation'
+      AND NOT EXISTS (
+        SELECT 1 FROM agent_runtime_inputs withdrawn
+        WHERE withdrawn.source_kind='inbox' AND withdrawn.source_message_id=messages.id
+          AND withdrawn.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb
+          AND NOT EXISTS (SELECT 1 FROM agent_runtime_inputs remaining WHERE remaining.source_kind='inbox' AND remaining.source_message_id=withdrawn.source_message_id AND (remaining.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb) IS NOT TRUE)
+      )
 )
 `
 
@@ -1037,135 +1071,6 @@ func (q *Queries) ListMessageReplyTelemetry(ctx context.Context, arg ListMessage
 	return items, nil
 }
 
-const listMessagesForRoomAccount = `-- name: ListMessagesForRoomAccount :many
-WITH message_page AS (
-  SELECT m.id
-  FROM messages m
-  JOIN rooms r ON r.id=m.room_id
-  WHERE m.room_id=$1::text
-    AND m.message_kind NOT IN ('agent_runtime','task_terminal_notice')
-    AND EXISTS (
-        SELECT 1 FROM actors caller
-        JOIN active_room_members membership
-          ON membership.actor_id=caller.id
-         AND membership.room_id=collaboration_membership_room_id(r.id)
-        WHERE caller.tenant_id=r.tenant_id AND caller.account_id=$2::text AND caller.kind='human'
-          AND (r.side_chat_kind <> 'btw' OR r.owner_human_actor_id = caller.id)
-          AND (room_actor_participating(r.id,caller.id) OR EXISTS (
-            SELECT 1 FROM room_member_states frozen JOIN room_events saved ON saved.room_id=frozen.room_id
-            WHERE frozen.room_id=r.id AND frozen.actor_id=caller.id
-              AND frozen.participation_epoch_id=membership.membership_epoch_id
-              AND frozen.left_at IS NOT NULL AND saved.resource_id=m.id AND saved.event_type='message.created'
-              AND saved.room_seq<=frozen.left_room_seq
-          ))
-    )
-    AND ($3::text = '' OR (m.created_at, m.id) < (
-        SELECT created_at, id FROM messages WHERE id=$3::text AND room_id=$1::text
-    ))
-  ORDER BY m.created_at DESC, m.id DESC
-  LIMIT $4::int
-)
-SELECT m.id, m.tenant_id, m.room_id, m.room_seq, m.author_actor_id, m.body, m.segments,
-       m.card_context_message_id, m.message_kind, m.delivery_mode, m.notice, m.card_title, m.card_kind,
-       m.created_at,
-       m.reply_to_message_id, m.mention_everyone, m.continues, m.runtime_directives, m.cancel_goal,
-       (card.message_id IS NOT NULL)::boolean AS has_card,
-       author.kind AS author_kind,author.display_name AS author_display_name,
-       author.account_id AS author_account_id,author.handle AS author_handle,
-       author.created_at AS author_created_at
-FROM message_page page
-JOIN messages m ON m.id=page.id
-JOIN actors author ON author.id=m.author_actor_id AND author.tenant_id=m.tenant_id
-LEFT JOIN message_cards card ON card.message_id=m.id
-ORDER BY m.created_at, m.id
-`
-
-type ListMessagesForRoomAccountParams struct {
-	RoomID    string `json:"room_id"`
-	AccountID string `json:"account_id"`
-	Cursor    string `json:"cursor"`
-	PageLimit int32  `json:"page_limit"`
-}
-
-type ListMessagesForRoomAccountRow struct {
-	ID                   string             `json:"id"`
-	TenantID             string             `json:"tenant_id"`
-	RoomID               string             `json:"room_id"`
-	RoomSeq              pgtype.Int8        `json:"room_seq"`
-	AuthorActorID        string             `json:"author_actor_id"`
-	Body                 string             `json:"body"`
-	Segments             []byte             `json:"segments"`
-	CardContextMessageID pgtype.Text        `json:"card_context_message_id"`
-	MessageKind          string             `json:"message_kind"`
-	DeliveryMode         string             `json:"delivery_mode"`
-	Notice               []byte             `json:"notice"`
-	CardTitle            pgtype.Text        `json:"card_title"`
-	CardKind             pgtype.Text        `json:"card_kind"`
-	CreatedAt            pgtype.Timestamptz `json:"created_at"`
-	ReplyToMessageID     pgtype.Text        `json:"reply_to_message_id"`
-	MentionEveryone      bool               `json:"mention_everyone"`
-	Continues            bool               `json:"continues"`
-	RuntimeDirectives    []byte             `json:"runtime_directives"`
-	CancelGoal           bool               `json:"cancel_goal"`
-	HasCard              bool               `json:"has_card"`
-	AuthorKind           string             `json:"author_kind"`
-	AuthorDisplayName    string             `json:"author_display_name"`
-	AuthorAccountID      pgtype.Text        `json:"author_account_id"`
-	AuthorHandle         pgtype.Text        `json:"author_handle"`
-	AuthorCreatedAt      pgtype.Timestamptz `json:"author_created_at"`
-}
-
-func (q *Queries) ListMessagesForRoomAccount(ctx context.Context, arg ListMessagesForRoomAccountParams) ([]ListMessagesForRoomAccountRow, error) {
-	rows, err := q.db.Query(ctx, listMessagesForRoomAccount,
-		arg.RoomID,
-		arg.AccountID,
-		arg.Cursor,
-		arg.PageLimit,
-	)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	items := []ListMessagesForRoomAccountRow{}
-	for rows.Next() {
-		var i ListMessagesForRoomAccountRow
-		if err := rows.Scan(
-			&i.ID,
-			&i.TenantID,
-			&i.RoomID,
-			&i.RoomSeq,
-			&i.AuthorActorID,
-			&i.Body,
-			&i.Segments,
-			&i.CardContextMessageID,
-			&i.MessageKind,
-			&i.DeliveryMode,
-			&i.Notice,
-			&i.CardTitle,
-			&i.CardKind,
-			&i.CreatedAt,
-			&i.ReplyToMessageID,
-			&i.MentionEveryone,
-			&i.Continues,
-			&i.RuntimeDirectives,
-			&i.CancelGoal,
-			&i.HasCard,
-			&i.AuthorKind,
-			&i.AuthorDisplayName,
-			&i.AuthorAccountID,
-			&i.AuthorHandle,
-			&i.AuthorCreatedAt,
-		); err != nil {
-			return nil, err
-		}
-		items = append(items, i)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return items, nil
-}
-
 const listRoomBoundDocumentIDsForLock = `-- name: ListRoomBoundDocumentIDsForLock :many
 SELECT document_id FROM document_context_bindings
 WHERE room_id=$1::text AND binding_kind='room'
@@ -1318,6 +1223,122 @@ func (q *Queries) ListRoomMembersForDeletion(ctx context.Context, roomID string)
 	return items, nil
 }
 
+const listRoomMembersForDeletionByRooms = `-- name: ListRoomMembersForDeletionByRooms :many
+SELECT membership.room_id, membership.actor_id, actor.kind AS actor_kind
+FROM active_room_members membership
+JOIN actors actor
+  ON actor.id=membership.actor_id
+ AND actor.tenant_id=membership.tenant_id
+WHERE membership.tenant_id = $1::text
+  AND membership.room_id = ANY($2::text[])
+ORDER BY membership.room_id, membership.actor_id
+`
+
+type ListRoomMembersForDeletionByRoomsParams struct {
+	TenantID string   `json:"tenant_id"`
+	RoomIds  []string `json:"room_ids"`
+}
+
+type ListRoomMembersForDeletionByRoomsRow struct {
+	RoomID    string `json:"room_id"`
+	ActorID   string `json:"actor_id"`
+	ActorKind string `json:"actor_kind"`
+}
+
+func (q *Queries) ListRoomMembersForDeletionByRooms(ctx context.Context, arg ListRoomMembersForDeletionByRoomsParams) ([]ListRoomMembersForDeletionByRoomsRow, error) {
+	rows, err := q.db.Query(ctx, listRoomMembersForDeletionByRooms, arg.TenantID, arg.RoomIds)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListRoomMembersForDeletionByRoomsRow{}
+	for rows.Next() {
+		var i ListRoomMembersForDeletionByRoomsRow
+		if err := rows.Scan(&i.RoomID, &i.ActorID, &i.ActorKind); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listRoomMembersForUpdateByPairs = `-- name: ListRoomMembersForUpdateByPairs :many
+SELECT membership.room_id,membership.tenant_id,membership.actor_id,membership.role,
+       membership.added_by_actor_id,membership.joined_at,membership.updated_at,
+       membership.membership_epoch_id,
+       member.kind AS actor_kind,member.display_name AS actor_display_name,
+       adder.kind AS adder_kind,adder.display_name AS adder_display_name
+FROM (
+    SELECT unnest($1::text[]) AS room_id,
+           unnest($2::text[]) AS actor_id
+) pair
+JOIN room_members membership
+  ON membership.tenant_id=$3::text
+ AND membership.room_id=pair.room_id
+ AND membership.actor_id=pair.actor_id
+JOIN actors member ON member.id=membership.actor_id AND member.tenant_id=membership.tenant_id
+JOIN actors adder ON adder.id=membership.added_by_actor_id AND adder.tenant_id=membership.tenant_id
+ORDER BY membership.room_id, membership.actor_id
+FOR UPDATE OF membership
+`
+
+type ListRoomMembersForUpdateByPairsParams struct {
+	RoomIds  []string `json:"room_ids"`
+	ActorIds []string `json:"actor_ids"`
+	TenantID string   `json:"tenant_id"`
+}
+
+type ListRoomMembersForUpdateByPairsRow struct {
+	RoomID            string             `json:"room_id"`
+	TenantID          string             `json:"tenant_id"`
+	ActorID           string             `json:"actor_id"`
+	Role              string             `json:"role"`
+	AddedByActorID    string             `json:"added_by_actor_id"`
+	JoinedAt          pgtype.Timestamptz `json:"joined_at"`
+	UpdatedAt         pgtype.Timestamptz `json:"updated_at"`
+	MembershipEpochID string             `json:"membership_epoch_id"`
+	ActorKind         string             `json:"actor_kind"`
+	ActorDisplayName  string             `json:"actor_display_name"`
+	AdderKind         string             `json:"adder_kind"`
+	AdderDisplayName  string             `json:"adder_display_name"`
+}
+
+func (q *Queries) ListRoomMembersForUpdateByPairs(ctx context.Context, arg ListRoomMembersForUpdateByPairsParams) ([]ListRoomMembersForUpdateByPairsRow, error) {
+	rows, err := q.db.Query(ctx, listRoomMembersForUpdateByPairs, arg.RoomIds, arg.ActorIds, arg.TenantID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListRoomMembersForUpdateByPairsRow{}
+	for rows.Next() {
+		var i ListRoomMembersForUpdateByPairsRow
+		if err := rows.Scan(
+			&i.RoomID,
+			&i.TenantID,
+			&i.ActorID,
+			&i.Role,
+			&i.AddedByActorID,
+			&i.JoinedAt,
+			&i.UpdatedAt,
+			&i.MembershipEpochID,
+			&i.ActorKind,
+			&i.ActorDisplayName,
+			&i.AdderKind,
+			&i.AdderDisplayName,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listRoomsForTenantAccount = `-- name: ListRoomsForTenantAccount :many
 WITH caller AS MATERIALIZED (
   SELECT a.id, a.tenant_id
@@ -1332,12 +1353,21 @@ SELECT r.id, r.tenant_id, r.name, r.description, r.created_by_actor_id,
          FROM room_events visible_event
          WHERE visible_event.room_id=r.id
            AND (participation.left_at IS NULL OR visible_event.room_seq<=participation.left_room_seq)
+           AND visible_event.payload->>'kind' IS DISTINCT FROM 'message.hidden'
            AND NOT (
              visible_event.event_type='message.created' AND EXISTS (
                SELECT 1 FROM messages hidden_message
                WHERE hidden_message.id=visible_event.resource_id
                  AND hidden_message.room_id=visible_event.room_id
-                 AND hidden_message.message_kind='task_terminal_notice'
+                 AND (
+                   hidden_message.message_kind='task_terminal_notice'
+                   OR EXISTS (
+                     SELECT 1 FROM agent_runtime_inputs withdrawn
+                     WHERE withdrawn.source_kind='inbox' AND withdrawn.source_message_id=hidden_message.id
+                       AND withdrawn.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb
+                       AND NOT EXISTS (SELECT 1 FROM agent_runtime_inputs remaining WHERE remaining.source_kind='inbox' AND remaining.source_message_id=withdrawn.source_message_id AND (remaining.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb) IS NOT TRUE)
+                   )
+                 )
              )
            )
        ),0)::bigint AS next_room_seq,
@@ -1353,7 +1383,13 @@ SELECT r.id, r.tenant_id, r.name, r.description, r.created_by_actor_id,
            SELECT count(*)
            FROM room_events message_event
            JOIN LATERAL (
-             SELECT m.room_id, m.tenant_id, m.message_kind
+             SELECT m.room_id, m.tenant_id, m.message_kind,
+                    NOT EXISTS (
+                      SELECT 1 FROM agent_runtime_inputs withdrawn
+                      WHERE withdrawn.source_kind='inbox' AND withdrawn.source_message_id=m.id
+                        AND withdrawn.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb
+                        AND NOT EXISTS (SELECT 1 FROM agent_runtime_inputs remaining WHERE remaining.source_kind='inbox' AND remaining.source_message_id=withdrawn.source_message_id AND (remaining.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb) IS NOT TRUE)
+                    ) AS visible
              FROM messages m
              WHERE m.id = message_event.resource_id
              LIMIT 1
@@ -1365,6 +1401,7 @@ SELECT r.id, r.tenant_id, r.name, r.description, r.created_by_actor_id,
              AND unread_message.room_id = message_event.room_id
              AND unread_message.tenant_id = r.tenant_id
              AND unread_message.message_kind = 'conversation'
+             AND unread_message.visible
          )::bigint
        END AS unread_message_count,
        CASE
@@ -1373,7 +1410,13 @@ SELECT r.id, r.tenant_id, r.name, r.description, r.created_by_actor_id,
          ELSE ((SELECT count(*) FROM messages mentioning
                 WHERE mentioning.room_id=r.id AND mentioning.mentioned_actor_ids<>'{}'
                   AND caller.id=ANY(mentioning.mentioned_actor_ids) AND participation.left_at IS NULL
-                  AND mentioning.room_seq>coalesce(state.read_through_room_seq,0)) +
+                  AND mentioning.room_seq>coalesce(state.read_through_room_seq,0)
+                  AND NOT EXISTS (
+                    SELECT 1 FROM agent_runtime_inputs withdrawn
+                    WHERE withdrawn.source_kind='inbox' AND withdrawn.source_message_id=mentioning.id
+                      AND withdrawn.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb
+                      AND NOT EXISTS (SELECT 1 FROM agent_runtime_inputs remaining WHERE remaining.source_kind='inbox' AND remaining.source_message_id=withdrawn.source_message_id AND (remaining.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb) IS NOT TRUE)
+                  )) +
                (SELECT count(*) FROM room_events comment_event
                 WHERE comment_event.room_id=r.id AND comment_event.event_type='document.comment.changed'
                   AND participation.left_at IS NULL
@@ -1438,7 +1481,13 @@ LEFT JOIN LATERAL (
     FROM room_events event
     JOIN LATERAL (
       SELECT m.id,m.room_id,m.tenant_id,m.body,m.created_at,
-             m.author_actor_id,m.message_kind,m.card_context_message_id
+             m.author_actor_id,m.message_kind,m.card_context_message_id,
+             NOT EXISTS (
+               SELECT 1 FROM agent_runtime_inputs withdrawn
+               WHERE withdrawn.source_kind='inbox' AND withdrawn.source_message_id=m.id
+                 AND withdrawn.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb
+                 AND NOT EXISTS (SELECT 1 FROM agent_runtime_inputs remaining WHERE remaining.source_kind='inbox' AND remaining.source_message_id=withdrawn.source_message_id AND (remaining.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb) IS NOT TRUE)
+             ) AS visible
       FROM messages m
       WHERE m.id=event.resource_id
       LIMIT 1
@@ -1449,6 +1498,7 @@ LEFT JOIN LATERAL (
       AND message.tenant_id=r.tenant_id
       AND message.message_kind='conversation'
       AND message.card_context_message_id IS NULL
+      AND message.visible
     ORDER BY event.room_seq DESC
     LIMIT 1
 ) latest ON true
@@ -1480,9 +1530,19 @@ LEFT JOIN LATERAL (
 WHERE r.tenant_id=$1::text
   AND r.deleted_at IS NULL
   AND r.side_chat_of_room_id IS NULL
-  AND (r.parent_room_id IS NULL OR (participation.left_at IS NULL AND EXISTS (
-      SELECT 1 FROM thread_room_list_actors listed
-      WHERE listed.thread_room_id=r.id AND listed.actor_id=caller.id
+  AND (r.parent_room_id IS NULL OR (participation.left_at IS NULL AND (
+      EXISTS (SELECT 1 FROM room_member_states opened WHERE opened.room_id=r.id AND opened.actor_id=caller.id AND opened.thread_opened_at IS NOT NULL)
+      OR EXISTS (
+          SELECT 1 FROM messages thread_msg
+          WHERE thread_msg.room_id=r.id AND thread_msg.message_kind='conversation' AND thread_msg.room_seq IS NOT NULL
+            AND (thread_msg.author_actor_id=caller.id OR (thread_msg.mentioned_actor_ids<>'{}' AND caller.id=ANY(thread_msg.mentioned_actor_ids)))
+            AND NOT EXISTS (
+              SELECT 1 FROM agent_runtime_inputs withdrawn
+              WHERE withdrawn.source_kind='inbox' AND withdrawn.source_message_id=thread_msg.id
+                AND withdrawn.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb
+                AND NOT EXISTS (SELECT 1 FROM agent_runtime_inputs remaining WHERE remaining.source_kind='inbox' AND remaining.source_message_id=withdrawn.source_message_id AND (remaining.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb) IS NOT TRUE)
+            )
+      )
   )))
   AND NOT EXISTS (
     SELECT 1 FROM work_item_room_links work_room
@@ -1597,93 +1657,6 @@ func (q *Queries) ListRoomsForTenantAccount(ctx context.Context, arg ListRoomsFo
 			&i.MemberPreviewKinds,
 			&i.MemberPreviewNames,
 		); err != nil {
-			return nil, err
-		}
-		items = append(items, i)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return items, nil
-}
-
-const listRoutineMessageNames = `-- name: ListRoutineMessageNames :many
-WITH output_runs AS (
-    SELECT message.id AS message_id,message.local_run_id AS run_id
-    FROM messages message
-    WHERE message.room_id=$1::text AND message.id=ANY($2::text[])
-      AND message.local_run_id IS NOT NULL
-),
-routine_sources AS (
-    SELECT output.message_id,fired.resource_id AS routine_id,fired.room_seq AS fired_seq,
-           fired.payload->>'routine_name' AS routine_name
-    FROM output_runs output
-    JOIN messages reply ON reply.id=output.message_id
-    JOIN agent_local_run_inputs relation
-      ON relation.run_id=output.run_id AND relation.relation='initial'
-    JOIN agent_runtime_inputs input
-      ON input.context_key=relation.context_key AND input.input_id=relation.input_id
-    JOIN LATERAL (
-      SELECT jsonb_array_elements_text(
-        CASE WHEN input.source_kind='inbox'
-          AND jsonb_typeof(input.payload->'invocationMessageIds')='array'
-          THEN input.payload->'invocationMessageIds'
-          ELSE '[]'::jsonb END) AS id
-    ) source_ref ON true
-    JOIN messages source ON source.id=source_ref.id
-      AND source.room_id=$1::text AND source.message_kind='agent_runtime'
-      AND source.mentioned_actor_ids<>'{}'
-    JOIN room_events fired ON fired.tenant_id=source.tenant_id
-      AND fired.room_id=source.room_id AND fired.room_seq=source.room_seq+1
-      AND fired.event_type='routine.changed'
-      AND fired.payload->>'change_kind'='fired'
-    LEFT JOIN room_reminders routine ON routine.id=fired.resource_id
-      AND routine.tenant_id=fired.tenant_id AND routine.room_id=fired.room_id
-    WHERE NOT (
-      routine.template_routine_key IS NULL
-      AND (routine.id IS NULL OR routine.cadence_kind='once')
-      AND EXISTS (
-        SELECT 1 FROM room_events created
-        WHERE created.room_id=fired.room_id AND created.room_seq<fired.room_seq
-          AND created.tenant_id=fired.tenant_id AND created.resource_id=fired.resource_id
-          AND created.event_type='routine.changed'
-          AND created.payload->>'change_kind'='created'
-          AND created.actor_id=reply.author_actor_id
-      )
-    )
-)
-SELECT message_id::text AS message_id,
-       ((array_agg(routine_name ORDER BY fired_seq DESC)
-         FILTER (WHERE routine_name IS NOT NULL))[1])::text AS routine_name
-FROM routine_sources
-GROUP BY message_id
-HAVING count(DISTINCT routine_id)=1 AND count(routine_name)>0
-`
-
-type ListRoutineMessageNamesParams struct {
-	RoomID     string   `json:"room_id"`
-	MessageIds []string `json:"message_ids"`
-}
-
-type ListRoutineMessageNamesRow struct {
-	MessageID   string `json:"message_id"`
-	RoutineName string `json:"routine_name"`
-}
-
-// Routine provenance is projected only into Human Message responses. A
-// one-shot follow-up the replying Agent scheduled for itself carries no label:
-// its created event names that Agent, it is not a template Routine, and its
-// row is cadence 'once' or already gone.
-func (q *Queries) ListRoutineMessageNames(ctx context.Context, arg ListRoutineMessageNamesParams) ([]ListRoutineMessageNamesRow, error) {
-	rows, err := q.db.Query(ctx, listRoutineMessageNames, arg.RoomID, arg.MessageIds)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	items := []ListRoutineMessageNamesRow{}
-	for rows.Next() {
-		var i ListRoutineMessageNamesRow
-		if err := rows.Scan(&i.MessageID, &i.RoutineName); err != nil {
 			return nil, err
 		}
 		items = append(items, i)

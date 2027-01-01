@@ -1,7 +1,7 @@
-import fs from "node:fs/promises";
 import crypto from "node:crypto";
 import path from "node:path";
 import type postgres from "postgres";
+import { isNodeError } from "@linger/service-kit";
 import { memoryDatabase } from "./database.js";
 import {
   fetchTeamHubDocumentVersionContent,
@@ -9,7 +9,7 @@ import {
 } from "./teamhub-content.js";
 import { localDateWindow, localTimeZone } from "./date.js";
 import { compareSessionlyMessages } from "./sessionly-checkpoint.js";
-import { walkFiles } from "./fs-utils.js";
+import { readSafeTextFile, walkFiles } from "./fs-utils.js";
 import { ensureMemoryScaffold } from "./scaffold.js";
 import { assertSafeMemorySubjectKey, memorySubjectKey } from "./subject.js";
 import { agentMemoryRoot, logicalMemoryPath } from "./paths.js";
@@ -36,6 +36,7 @@ interface SubjectRow {
   represented_human_actor_id: string;
   represented_human_display_name: string;
   represented_human_account_id: string | null;
+  report_language?: AnotherMeSubject["reportLanguage"] | null;
   user_profile_revision_id: string | null;
   user_profile_markdown: string | null;
 }
@@ -96,7 +97,7 @@ export async function collectDaily(
   const sql = memoryDatabase();
   const subjects = suppliedSubjects
     ? [...suppliedSubjects]
-    : await queryAnotherMeSubjects(sql);
+    : await loadAnotherMeSubjects(sql);
   const subjectKeys = subjects.map((subject) => subject.memorySubjectKey);
   await ensureMemoryScaffold(options.memoryRoot, subjects);
   const rooms = await loadMemoryRooms(
@@ -111,6 +112,7 @@ export async function collectDaily(
   for (const room of rooms) {
     const messages = await loadRoomMessages(
       sql,
+      room.agent_management_id,
       room.room_id,
       startIso,
       endIso,
@@ -160,10 +162,6 @@ export async function collectDaily(
   };
 }
 
-export async function loadAnotherMeSubjects(): Promise<AnotherMeSubject[]> {
-  return queryAnotherMeSubjects(memoryDatabase());
-}
-
 export async function loadWikiGraphSubjectsForActor(
   representedHumanActorId: string,
 ): Promise<WikiGraphSubject[]> {
@@ -181,16 +179,20 @@ export async function loadWikiGraphSubjectsForActor(
   }));
 }
 
-async function queryAnotherMeSubjects(
-  sql: postgres.Sql,
+export async function loadAnotherMeSubjects(
+  sql: postgres.Sql = memoryDatabase(),
 ): Promise<AnotherMeSubject[]> {
   const rows = await sql<SubjectRow[]>`
-    SELECT tenant_id, agent_actor_id, agent_management_id, agent_display_name,
-      represented_human_actor_id, represented_human_display_name,
-      represented_human_account_id, user_profile_revision_id, user_profile_markdown
-    FROM memory_source.another_me_subjects
+    SELECT * FROM memory_source.report_subjects
     ORDER BY tenant_id, represented_human_display_name
-  `;
+  `.catch((error: unknown) => {
+    // During a rolling upgrade TeamHub may not have installed the view yet.
+    if (!isNodeError(error, "42P01")) throw error;
+    return sql<SubjectRow[]>`
+      SELECT * FROM memory_source.another_me_subjects
+      ORDER BY tenant_id, represented_human_display_name
+    `;
+  });
   return rows.map((row) => {
     const subject = {
       tenantId: row.tenant_id,
@@ -200,6 +202,7 @@ async function queryAnotherMeSubjects(
       representedHumanActorId: row.represented_human_actor_id,
       representedHumanDisplayName: row.represented_human_display_name,
       representedHumanAccountId: row.represented_human_account_id,
+      ...(row.report_language ? { reportLanguage: row.report_language } : {}),
       ...(row.user_profile_revision_id && row.user_profile_markdown
         ? {
             userProfileRevisionId: row.user_profile_revision_id,
@@ -240,8 +243,9 @@ export async function loadMemoryRooms(
       AND (${roomId ?? null}::text IS NULL OR room.room_id = ${roomId ?? null})
       AND EXISTS (
         SELECT 1
-        FROM memory_source.conversation_messages message
-        WHERE message.room_id = room.room_id
+        FROM memory_source.subject_conversation_messages message
+        WHERE message.agent_management_id = room.agent_management_id
+          AND message.room_id = room.room_id
           AND message.tenant_id = room.tenant_id
           AND message.created_at >= ${startIso}
           AND message.created_at < ${endIso}
@@ -256,6 +260,7 @@ export async function loadMemoryRooms(
 
 async function loadRoomMessages(
   sql: postgres.Sql,
+  agentManagementId: string,
   roomId: string,
   startIso: string,
   endIso: string,
@@ -263,8 +268,9 @@ async function loadRoomMessages(
   const rows = await sql<MessageRow[]>`
     SELECT id, room_id, author_actor_id, author_display_name, author_kind,
       message_kind, body, created_at
-    FROM memory_source.conversation_messages
-    WHERE room_id = ${roomId}
+    FROM memory_source.subject_conversation_messages
+    WHERE agent_management_id = ${agentManagementId}
+      AND room_id = ${roomId}
       AND created_at >= ${startIso}
       AND created_at < ${endIso}
     ORDER BY created_at, id
@@ -376,7 +382,7 @@ async function loadExistingMemoryFiles(
       ) {
         continue;
       }
-      const content = await fs.readFile(filePath, "utf8");
+      const content = await readSafeTextFile(filePath, { rootDir: memoryRoot });
       totalBytes += Buffer.byteLength(content);
       if (totalBytes > maxBytes) return result;
       result.push({

@@ -44,7 +44,7 @@ func (a *App) getPersonalWikiDocumentRevision(c *gin.Context) {
 	etag := `"` + hex.EncodeToString(digest[:]) + `"`
 	c.Header("ETag", etag)
 	c.Header("Cache-Control", "private, no-cache")
-	if matchesIfNoneMatch(c.GetHeader("If-None-Match"), etag) {
+	if matchesIfNoneMatch(c.Request.Header.Values("If-None-Match"), etag) {
 		c.Status(http.StatusNotModified)
 		return
 	}
@@ -285,15 +285,4 @@ func (a *App) writeWikiDocumentQueryError(
 		a.internalError(c, action, err)
 	}
 	return true
-}
-
-// If-None-Match uses weak comparison for GET, including lists and wildcard.
-func matchesIfNoneMatch(header, etag string) bool {
-	for _, candidate := range strings.Split(header, ",") {
-		candidate = strings.TrimSpace(candidate)
-		if candidate == "*" || strings.TrimPrefix(candidate, "W/") == etag {
-			return true
-		}
-	}
-	return false
 }

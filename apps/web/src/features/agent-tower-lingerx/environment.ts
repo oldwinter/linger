@@ -1,5 +1,6 @@
 import * as T from "three";
-import { Batch, plane, randomSeries, surface } from "./geometry";
+import { mergeGeometries } from "three/examples/jsm/utils/BufferGeometryUtils.js";
+import { Batch, randomSeries, surface } from "./geometry";
 import { rise, type Plan } from "./plan";
 
 export const themes = {
@@ -168,7 +169,8 @@ function trees(
       );
     }
   }
-  crown.castShadow = crown.receiveShadow = true;
+  crown.castShadow = false;
+  crown.receiveShadow = true;
   root.add(crown);
 }
 function weather(root: T.Group, plan: Plan, season: Season) {
@@ -348,6 +350,7 @@ export function environment(
   }
   trees(root, b, plan, theme, season);
   const skyline = surface("windows", night ? "#192339" : "#60768b", night);
+  const windowPlanes: T.BufferGeometry[] = [];
   for (let i = 0; i < 62; i++) {
     const angle = (i / 62) * Math.PI * 2;
     const distance = w + 19 + random() * 20;
@@ -366,34 +369,33 @@ export function environment(
       s * 0.72,
       night ? "#1a2340" : "#8696a9",
     );
-    const front = plane(
-      root,
-      x,
-      h / 2 - 5,
-      z + s * 0.5 + 0.03,
-      s * 0.93,
-      h * 0.97,
-      skyline,
-      false,
-      true,
-    );
-    front.rotation.y = 0;
-    const face = plane(
-      root,
-      x - Math.sign(x) * (s * 0.5 + 0.03),
-      h / 2 - 5,
-      z,
-      s * 0.93,
-      h * 0.97,
-      skyline,
-      false,
-      true,
-    );
-    face.rotation.y = Math.PI / 2;
+    const frontGeo = new T.PlaneGeometry(s * 0.93, h * 0.97);
+    frontGeo.translate(x, h / 2 - 5, z + s * 0.5 + 0.03);
+    windowPlanes.push(frontGeo);
+    const faceGeo = new T.PlaneGeometry(s * 0.93, h * 0.97);
+    faceGeo.rotateY(Math.PI / 2);
+    faceGeo.translate(x - Math.sign(x) * (s * 0.5 + 0.03), h / 2 - 5, z);
+    windowPlanes.push(faceGeo);
     if (i % 4 === 0) {
       b.tube(x, h - 3, z, 0.043, 3, p.trim);
       b.ball(x, h - 1.5, z, 0.1, 0.1, 0.1, "#ff6957", "light");
     }
+  }
+  if (windowPlanes.length) {
+    const mergedWindows = mergeGeometries(windowPlanes);
+    for (const geo of windowPlanes) geo.dispose();
+    const windowsMesh = new T.Mesh(
+      mergedWindows,
+      new T.MeshBasicMaterial({
+        map: skyline,
+        side: T.DoubleSide,
+        toneMapped: false,
+      }),
+    );
+    windowsMesh.receiveShadow = false;
+    root.add(windowsMesh);
+  } else {
+    skyline.dispose();
   }
   b.finish();
   return weather(root, plan, season);

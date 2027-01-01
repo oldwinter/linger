@@ -1,5 +1,9 @@
 import type { PromptArtifacts, SplitMemoryPrompt } from "./prompt.js";
-import fs from "node:fs/promises";
+import {
+  readJsonFile,
+  readSafeTextFile,
+  writeAtomicTextFile,
+} from "./fs-utils.js";
 import type {
   ModelCall,
   ModelCallEffort,
@@ -107,7 +111,7 @@ export async function runValidatedMemoryModelUpdate(
     } = {},
 ): Promise<string> {
   const write = (output: Record<string, unknown>) =>
-    fs.writeFile(
+    writeAtomicTextFile(
       artifacts.outputPath,
       `${JSON.stringify(sanitizeMemoryOutput("memory_update", output), null, 2)}\n`,
     );
@@ -116,10 +120,12 @@ export async function runValidatedMemoryModelUpdate(
       owner,
       ...(prompt
         ? { instructions: prompt.instructions, input: prompt.input }
-        : { input: await fs.readFile(artifacts.promptPath, "utf8") }),
+        : { input: await readSafeTextFile(artifacts.promptPath) }),
       timeoutMs,
       schemaName: "memory_update",
-      outputSchema: JSON.parse(await fs.readFile(artifacts.schemaPath, "utf8")),
+      outputSchema: await readJsonFile<Record<string, unknown>>(
+        artifacts.schemaPath,
+      ),
       validate: async (candidate) => {
         await write(candidate);
         try {

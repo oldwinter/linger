@@ -216,6 +216,36 @@
     <string name="sdepth_edge_toast_bridge_ready">桥接已连接（%1$s）</string>
     <string name="sdepth_edge_toast_bridge_fallback">桥接不可达，继续使用内置引擎</string>
     <string name="sdepth_edge_toast_reindexed">已重建 %1$d 条缓存向量</string>
+    <string name="sdepth_edge_stream_title">离线应急问答</string>
+    <string name="sdepth_edge_stream_subtitle">本地流式生成基于缓存的回答，并支持随时立即停止。</string>
+    <string name="sdepth_edge_stream_prompt_label">询问本地缓存</string>
+    <string name="sdepth_edge_stream_prompt_placeholder">询问已缓存的笔记、例程、记忆或知识库…</string>
+    <string name="sdepth_edge_stream_source_all">全部</string>
+    <string name="sdepth_edge_stream_source_memory">记忆</string>
+    <string name="sdepth_edge_stream_source_wiki">知识库</string>
+    <string name="sdepth_edge_stream_source_routine">例程</string>
+    <string name="sdepth_edge_stream_source_note">笔记</string>
+    <string name="sdepth_edge_stream_ask_btn">离线提问</string>
+    <string name="sdepth_edge_stream_stop_btn">停止</string>
+    <string name="sdepth_edge_stream_retry_btn">重试</string>
+    <string name="sdepth_edge_stream_clear_btn">清空</string>
+    <string name="sdepth_edge_stream_status_starting">正在启动本地流式推理…</string>
+    <string name="sdepth_edge_stream_status_streaming">本地流式生成中…</string>
+    <string name="sdepth_edge_stream_status_stopped">已停止</string>
+    <string name="sdepth_edge_stream_status_completed">已完成</string>
+    <string name="sdepth_edge_stream_status_failed">流式输出中断</string>
+    <string name="sdepth_edge_stream_stopped_note">已立即停止生成，当前已输出内容已保留。</string>
+    <string name="sdepth_edge_stream_engine_bridge">端侧模型（%1$s）</string>
+    <string name="sdepth_edge_stream_engine_fallback">内置离线回退</string>
+    <string name="sdepth_edge_stream_citations_title">本地缓存来源（%1$d）</string>
+    <string name="sdepth_edge_stream_latency_meta">%1$d 字符 · %2$d 毫秒</string>
+    <string name="sdepth_edge_stream_disabled_hint">开启上方“离线应急问答”开关即可使用本地流式问答。</string>
+    <string name="sdepth_edge_stream_err_incomplete">本地模型流在完成前意外中断。</string>
+    <string name="sdepth_edge_stream_err_line_too_large">本地模型单行输出超出安全大小上限。</string>
+    <string name="sdepth_edge_stream_err_timeout">等待本地模型输出令牌超时。</string>
+    <string name="sdepth_edge_stream_err_aborted">本地模型流式推理异常中止。</string>
+    <string name="sdepth_edge_stream_err_unavailable">本地推理运行时暂不可用。</string>
+    <string name="sdepth_edge_stream_err_generic">离线流式回答未能完成，请重试。</string>
 
     <!-- 5. Privacy Router -->
     <string name="sdepth_privacy_title">隐私路由</string>

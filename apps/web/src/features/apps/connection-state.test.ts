@@ -3,12 +3,18 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { TeamHubExternalConnection } from "@/features/teamhub/teamhub-types";
 
 import {
+  externalAppFallbackIcon,
+  externalAppLogoUrl,
+  isDarkInkBrandLogo,
+} from "./app-icon-registry";
+import {
   accountIdentityText,
   activeExternalConnections,
   connectLinkOpen,
   establishedExternalConnections,
   externalConnectionUnconfirmed,
   openPendingExternalConnection,
+  reauthorizationConnectUrl,
   usableConnectUrl,
 } from "./connection-state";
 
@@ -85,6 +91,54 @@ describe("Connect Link reuse", () => {
     expect(usableConnectUrl(undefined)).toBeUndefined();
   });
 
+  it("accepts valid http/https connect URLs and rejects malicious, relative, control-char, or credentialed URLs", () => {
+    expect(
+      usableConnectUrl({
+        connect_url: "  https://connect.composio.dev/link/abc?state=1  ",
+        connect_expires_at: "2999-01-01T00:00:00Z",
+      }),
+    ).toBe("https://connect.composio.dev/link/abc?state=1");
+    expect(
+      usableConnectUrl({
+        connect_url: "http://127.0.0.1:8080/callback",
+        connect_expires_at: "2999-01-01T00:00:00Z",
+      }),
+    ).toBe("http://127.0.0.1:8080/callback");
+
+    for (const badUrl of [
+      "",
+      "   ",
+      "javascript:window.__oauth_xss='PWNED'",
+      "JaVaScRiPt:alert(1)",
+      "java\tscript:alert(1)",
+      "data:text/html,<script>alert(1)</script>",
+      "file:///etc/passwd",
+      "blob:https://example.com/1",
+      "vbscript:msgbox(1)",
+      "ftp://example.com",
+      "//evil.example/oauth",
+      "/oauth/start",
+      "https://user:pass@example.com/oauth",
+      "https://user@example.com/oauth",
+      "https://example.com/oauth\r\n",
+      "https://example.com/oauth\u0085",
+    ]) {
+      expect(
+        usableConnectUrl({
+          connect_url: badUrl,
+          connect_expires_at: "2999-01-01T00:00:00Z",
+        }),
+      ).toBeUndefined();
+      expect(
+        reauthorizationConnectUrl({
+          reauthorizing: true,
+          reauthorization_connect_url: badUrl,
+          reauthorization_connect_expires_at: "2999-01-01T00:00:00Z",
+        }),
+      ).toBeUndefined();
+    }
+  });
+
   it("treats a pending attempt without an expiry as open", () => {
     expect(connectLinkOpen({})).toBe(true);
     expect(
@@ -132,6 +186,33 @@ describe("accountIdentityText", () => {
       "me@example.com",
     );
     expect(accountIdentityText("outlook", "")).toBeUndefined();
+    expect(accountIdentityText("outlook", "   ")).toBeUndefined();
     expect(accountIdentityText("outlook", undefined)).toBeUndefined();
+    expect(accountIdentityText("gmail", null)).toBeUndefined();
+    expect(
+      accountIdentityText("notion", { bad: true } as unknown as string),
+    ).toBeUndefined();
+    expect(
+      accountIdentityText("gmail", 123 as unknown as string),
+    ).toBeUndefined();
+  });
+});
+
+describe("app-icon-registry malformed input guards", () => {
+  it("ignores non-string catalogLogoUrl and appKey values without throwing", () => {
+    expect(externalAppLogoUrl("notion", 123 as unknown as string)).toBe(
+      "https://logos.composio.dev/api/notion",
+    );
+    expect(
+      externalAppLogoUrl("notion", { bad: true } as unknown as string),
+    ).toBe("https://logos.composio.dev/api/notion");
+    expect(
+      externalAppLogoUrl(123 as unknown as string, 456 as unknown as string),
+    ).toBeUndefined();
+    expect(externalAppLogoUrl("toString", undefined)).toBeUndefined();
+    expect(externalAppFallbackIcon("toString")).toBeUndefined();
+    expect(externalAppFallbackIcon(123 as unknown as string)).toBeUndefined();
+    expect(isDarkInkBrandLogo(123 as unknown as string)).toBe(false);
+    expect(isDarkInkBrandLogo("github")).toBe(true);
   });
 });

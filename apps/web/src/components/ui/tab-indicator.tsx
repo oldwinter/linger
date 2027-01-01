@@ -16,7 +16,15 @@ export function useTabIndicator<K>(selected: K | undefined) {
       return;
     }
     const measure = () => {
-      const next = { left: tab.offsetLeft + 12, width: tab.offsetWidth - 24 };
+      const computed = getComputedStyle(tab);
+      const parsedLeft = Number.parseFloat(computed.paddingLeft);
+      const parsedRight = Number.parseFloat(computed.paddingRight);
+      const padLeft = Number.isFinite(parsedLeft) ? parsedLeft : 0;
+      const padRight = Number.isFinite(parsedRight) ? parsedRight : 0;
+      const next = {
+        left: tab.offsetLeft + padLeft,
+        width: Math.max(0, tab.offsetWidth - padLeft - padRight),
+      };
       setPosition((current) =>
         current?.left === next.left && current?.width === next.width
           ? current

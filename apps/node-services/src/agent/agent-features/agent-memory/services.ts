@@ -1,4 +1,7 @@
-import type { ModelCall } from "../../../runtime-model-call.js";
+import type {
+  ModelCall,
+  LocalRuntimeType,
+} from "../../../runtime-model-call.js";
 import type { AgentLogger } from "../../observability/agent-log.js";
 import type { TeamHubRuntimeStateClient } from "../../executor/teamhub-runtime-state-client.js";
 import type { MemoryClient } from "./client.js";
@@ -40,16 +43,7 @@ export interface AgentMemoryServicesOptions {
    */
   readonly canReadHistory?: (
     computerId: string,
-    runtimeType:
-      | "codex"
-      | "claude"
-      | "pi"
-      | "antigravity"
-      | "gemini"
-      | "cursor"
-      | "opencode"
-      | "hermes"
-      | "dsh",
+    runtimeType: LocalRuntimeType,
   ) => boolean;
   readonly now?: () => number;
   /** Optional pre-configured turn-level memory guardrail; created automatically when omitted. */
@@ -79,6 +73,11 @@ export interface AgentMemoryServices {
   start(host: AgentMemoryHost): void;
   /** Manually trigger one Ops-Diff memory consolidation pass for an Agent. */
   tidy(agentId: string): MemoryTidyResult;
+  /** Wake passes deferred while initial Runtime diagnostics were pending. */
+  notifyRuntimeReady(
+    computerId: string,
+    readyRuntimeTypes?: readonly LocalRuntimeType[],
+  ): void;
   /** Stop shared maintenance and drain in-flight work; concurrent calls share one completion. */
   close(): Promise<void>;
 }
@@ -165,6 +164,10 @@ export const createAgentMemoryServices = (
         };
       }
       return coordinator.tidy(agentId);
+    },
+    notifyRuntimeReady(computerId, readyRuntimeTypes) {
+      if (closed || !started) return;
+      coordinator?.notifyRuntimeReady(computerId, readyRuntimeTypes);
     },
     close: () =>
       (closePromise ??= (async () => {

@@ -1,0 +1,24 @@
+{
+  "en": {
+    "title": "Panel display",
+    "cursor": "Follow cursor",
+    "focused": "Follow focused display",
+    "fixed": "Fixed display",
+    "display": "Display",
+    "primary": "Primary",
+    "offline": "Disconnected",
+    "fallback": "Temporarily using another display. Your choice is saved.",
+    "failed": "Couldn’t save the display preference."
+  },
+  "zh-CN": {
+    "title": "面板位置",
+    "cursor": "跟随鼠标",
+    "focused": "跟随焦点窗口",
+    "fixed": "固定显示器",
+    "display": "显示器",
+    "primary": "主显示器",
+    "offline": "已断开",
+    "fallback": "临时换屏，已保留原选择。",
+    "failed": "无法保存显示器偏好。"
+  }
+}

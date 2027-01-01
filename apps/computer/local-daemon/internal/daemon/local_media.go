@@ -22,6 +22,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels"
@@ -124,6 +125,8 @@ type LocalMediaOptions struct {
 // owner-authenticated loopback HTTP gateway.
 type LocalMediaService struct {
 	arbiter                *multimodal.MemoryArbiter
+	yieldPublisher         *localmodels.MemoryArbiterYieldPublisher
+	arbiterEventSink       atomic.Pointer[func(multimodal.ArbiterEvent)]
 	mflux                  *multimodal.MFluxAdapter
 	wanVideo               *multimodal.WanVideoAdapter
 	onnx                   *multimodal.ONNXAdapter
@@ -172,6 +175,14 @@ type localModelPythonProvider interface {
 
 type localModelEngineTelemetryScraper interface {
 	ScrapeEngineTelemetry(ctx context.Context) (localmodels.EngineTelemetrySnapshot, error)
+}
+
+type localModelPinnedChecker interface {
+	IsModelPinned(modelID string) bool
+}
+
+type localModelAuxiliaryFootprintProvider interface {
+	LoadedAuxiliaryModels() []localmodels.AuxiliaryModelFootprint
 }
 
 // NewLocalMediaService builds a LocalMediaService with safe 24 GiB defaults.
@@ -245,10 +256,13 @@ func NewLocalMediaService(opts LocalMediaOptions) (*LocalMediaService, error) {
 			BaseDirectory:  modelBaseDir,
 			ToolsDirectory: opts.ToolsDirectory,
 			ExtraPathDirs:  extraPathDirs,
+			Arbiter:        arbiter,
 		})
 		if err != nil {
 			return nil, err
 		}
+	} else if arbiter != nil {
+		onnxAdapter.AttachArbiter(arbiter)
 	}
 	listenAddr := strings.TrimSpace(opts.ListenAddress)
 	if listenAddr == "" {
@@ -318,6 +332,19 @@ func NewLocalMediaService(opts LocalMediaOptions) (*LocalMediaService, error) {
 			svc.SyncONNXRetrievalFallback()
 		})
 	}
+	if arbiter != nil {
+		if strings.TrimSpace(opts.StateDirectory) != "" {
+			svc.yieldPublisher = localmodels.NewDaemonMemoryArbiterYieldPublisher(opts.StateDirectory, func() bool {
+				return arbiter.AllowModelExecution("", true) == nil && !arbiter.AllowSpeculativeWarmup()
+			})
+		}
+		arbiter.SetOnEvent(func(ev multimodal.ArbiterEvent) {
+			svc.yieldPublisher.ObserveArbiterYield(localmodels.MemoryArbiterYieldStrategy(ev.Kind), "")
+			if fnPtr := svc.arbiterEventSink.Load(); fnPtr != nil && *fnPtr != nil {
+				(*fnPtr)(ev)
+			}
+		})
+	}
 	return svc, nil
 }
 
@@ -329,10 +356,11 @@ func resolveDefaultLocalMedia(explicit *LocalMediaService, stateDirectory string
 		return nil
 	}
 	hostTotal, hostMetal := localmodels.DetectHostUnifiedMemory()
+	var arbiter *multimodal.MemoryArbiter
 	var llmCtrl multimodal.LLMController
 	if lib != nil {
 		snapReader, hasSnap := lib.(localModelSnapshotReader)
-		llmCtrl = multimodal.NewSnapshotLLMController(
+		snapCtrl := multimodal.NewSnapshotLLMController(
 			func() *wire.LocalModelsSnapshot {
 				if !hasSnap {
 					return nil
@@ -340,6 +368,9 @@ func resolveDefaultLocalMedia(explicit *LocalMediaService, stateDirectory string
 				return snapReader.Snapshot()
 			},
 			func(ctx context.Context, modelID string) error {
+				if arbiter != nil && arbiter.HasActiveModelUseLease(modelID, localmodels.NormalizeOMLXModelID(modelID)) {
+					return fmt.Errorf("local LLM unload refused (%s): model has active inference requests", localmodels.CodeModelBusy)
+				}
 				deadline := time.Now().Add(localMediaUnloadActionTimeout)
 				if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
 					deadline = d
@@ -357,8 +388,31 @@ func resolveDefaultLocalMedia(explicit *LocalMediaService, stateDirectory string
 				return nil
 			},
 		)
+		if pinnedChecker, ok := lib.(localModelPinnedChecker); ok {
+			snapCtrl.WithPinnedCheck(pinnedChecker.IsModelPinned)
+		}
+		if auxProv, ok := lib.(localModelAuxiliaryFootprintProvider); ok {
+			snapCtrl.WithAuxiliaryModels(func() []multimodal.LoadedModelInfo {
+				auxList := auxProv.LoadedAuxiliaryModels()
+				if len(auxList) == 0 {
+					return nil
+				}
+				out := make([]multimodal.LoadedModelInfo, 0, len(auxList))
+				for _, aux := range auxList {
+					out = append(out, multimodal.LoadedModelInfo{
+						ID:          aux.ID,
+						Engine:      aux.Engine,
+						MemoryBytes: aux.MemoryBytes,
+						Pinned:      aux.Pinned,
+						State:       aux.State,
+					})
+				}
+				return out
+			})
+		}
+		llmCtrl = snapCtrl
 	}
-	arbiter := multimodal.NewMemoryArbiter(multimodal.ArbiterConfig{
+	arbiter = multimodal.NewMemoryArbiter(multimodal.ArbiterConfig{
 		HostTotalMemoryBytes:     hostTotal,
 		HostMetalWorkingSetBytes: hostMetal,
 		PinnedBytes:              multimodal.DefaultPinnedReserveBytes,
@@ -583,6 +637,15 @@ func (s *LocalMediaService) StatusPayload() map[string]any {
 	return s.StatusPayloadContext(context.Background())
 }
 
+// Arbiter returns the MemoryArbiter coordinating unified memory for this
+// local media service, or nil when unconfigured.
+func (s *LocalMediaService) Arbiter() *multimodal.MemoryArbiter {
+	if s == nil {
+		return nil
+	}
+	return s.arbiter
+}
+
 // ArbiterStatus returns the current multimodal MemoryArbiter snapshot without
 // performing any subprocess or network I/O.
 func (s *LocalMediaService) ArbiterStatus() (multimodal.ArbiterStatus, bool) {
@@ -738,7 +801,11 @@ func (s *LocalMediaService) SetArbiterEventSink(fn func(multimodal.ArbiterEvent)
 	if s == nil || s.arbiter == nil {
 		return
 	}
-	s.arbiter.SetOnEvent(fn)
+	if fn == nil {
+		s.arbiterEventSink.Store(nil)
+		return
+	}
+	s.arbiterEventSink.Store(&fn)
 }
 
 // HardwareAccelStatus returns the current hardware acceleration preference and
@@ -798,28 +865,43 @@ func (s *LocalMediaService) statusPayloadWithManagerStatus(ctx context.Context, 
 	mf := s.mflux.Status()
 	wv := s.wanVideo.Status()
 	ox := s.onnx.Status()
+	// Capture one consistent arbiter snapshot generation containing live LLMs,
+	// active reservations, ONNX, and Audio resident providers together so
+	// TotalResidentBytes and all breakdown fields come from a single generation.
 	arb := s.arbiter.Status()
 	var onnxBreakdown multimodal.ONNXResidentMemoryBreakdown
-	if s.onnx != nil {
+	if s.arbiter.HasResidentProviderForModality(multimodal.ModalityONNX) {
+		onnxBreakdown = multimodal.ONNXBreakdownFromActiveModels(arb.ONNXActiveModels, arb.ONNXResidentBytes)
+	} else if s.onnx != nil {
 		onnxBreakdown = s.onnx.ResidentMemoryBreakdown()
 		arb.ONNXResidentBytes = onnxBreakdown.TotalBytes
 		arb.ONNXActiveModels = onnxBreakdown.ActiveModels
+		arb.TotalResidentBytes = multimodal.ComputeArbiterTotalResidentBytes(arb, 0)
 	}
-	s.mu.Lock()
-	audioProbe := s.audioMemoryProbe
-	s.mu.Unlock()
-	if audioProbe != nil {
-		audioBytes, audioModels := audioProbe()
-		arb.AudioResidentBytes = audioBytes
-		arb.AudioActiveModels = audioModels
-	}
-	// Deduplicate MLX Audio arbiter leases from the generic active_multimodal_bytes
-	// bucket so Audio memory is counted exactly once across dedicated audio + media segments.
-	if arb.ActiveModality == string(multimodal.ModalityAudio) && arb.ActiveMultimodalBytes > 0 {
-		if arb.ActiveMultimodalBytes > arb.AudioResidentBytes {
-			arb.AudioResidentBytes = arb.ActiveMultimodalBytes
+	if !s.arbiter.HasResidentProviderForModality(multimodal.ModalityAudio) {
+		s.mu.Lock()
+		audioProbe := s.audioMemoryProbe
+		s.mu.Unlock()
+		if audioProbe != nil {
+			audioBytes, audioModels := audioProbe()
+			arb.AudioResidentBytes = audioBytes
+			arb.AudioActiveModels = audioModels
+			if arb.ActiveModality == string(multimodal.ModalityAudio) && arb.ActiveMultimodalBytes > 0 {
+				arb.ActiveAudioOverlapBytes = multimodal.EstimateAudioLeaseOverlapBytes(audioBytes, audioModels)
+			}
+			arb.TotalResidentBytes = multimodal.ComputeArbiterTotalResidentBytes(arb, 0)
 		}
+	}
+	// Merge an active Audio lease into audio_resident_bytes ONLY against its
+	// matching audio provider overlap, preserving distinct resident audio
+	// engines (such as Sherpa-ONNX alongside MLX Audio) without changing
+	// TotalResidentBytes.
+	if arb.ActiveModality == string(multimodal.ModalityAudio) && arb.ActiveMultimodalBytes > 0 {
+		overlap := min(arb.ActiveAudioOverlapBytes, arb.AudioResidentBytes)
+		nonOverlapping := arb.AudioResidentBytes - overlap
+		arb.AudioResidentBytes = nonOverlapping + max(arb.ActiveMultimodalBytes, overlap)
 		arb.ActiveMultimodalBytes = 0
+		arb.ActiveAudioOverlapBytes = 0
 	}
 	if arb.ONNXResidentBytes > 0 || arb.AudioResidentBytes > 0 {
 		arb.ResidentMemoryEstimated = true
@@ -1007,10 +1089,10 @@ func (s *LocalMediaService) OCR(ctx context.Context, rawPayload json.RawMessage)
 		Model:      strings.TrimSpace(body.Model),
 	})
 	if err != nil {
-		_, code := classifyLocalMediaError(err)
+		_, code, msg := safeLocalMediaError(err)
 		return nil, &multimodal.ManagerActionError{
 			Code:    code,
-			Message: err.Error(),
+			Message: msg,
 		}
 	}
 	return map[string]any{
@@ -1193,6 +1275,9 @@ func (s *LocalMediaService) Close(ctx context.Context) error {
 	if s.arbiter != nil {
 		s.arbiter.Close()
 	}
+	if s.yieldPublisher != nil {
+		_ = s.yieldPublisher.Close(ctx)
+	}
 	done := make(chan struct{})
 	go func() {
 		s.videoWG.Wait()
@@ -1325,8 +1410,8 @@ func (s *LocalMediaService) handleGenerateImage(w http.ResponseWriter, r *http.R
 
 	res, err := s.mflux.Generate(r.Context(), req)
 	if err != nil {
-		status, code := classifyLocalMediaError(err)
-		writeLocalMediaError(w, status, code, err.Error())
+		status, code, msg := safeLocalMediaError(err)
+		writeLocalMediaError(w, status, code, msg)
 		return
 	}
 
@@ -1387,8 +1472,8 @@ func (s *LocalMediaService) handleOCR(w http.ResponseWriter, r *http.Request) {
 	}
 	res, err := s.onnx.OCR(r.Context(), req)
 	if err != nil {
-		status, code := classifyLocalMediaError(err)
-		writeLocalMediaError(w, status, code, err.Error())
+		status, code, msg := safeLocalMediaError(err)
+		writeLocalMediaError(w, status, code, msg)
 		return
 	}
 	writeLocalMediaJSON(w, http.StatusOK, res)
@@ -1581,8 +1666,8 @@ func (s *LocalMediaService) handleGenerateVideo(w http.ResponseWriter, r *http.R
 	// synchronously BEFORE queueing or unloading any resident LLM.
 	normalized, preset, err := s.wanVideo.Preflight(req)
 	if err != nil {
-		status, code := classifyLocalMediaError(err)
-		writeLocalMediaError(w, status, code, err.Error())
+		status, code, msg := safeLocalMediaError(err)
+		writeLocalMediaError(w, status, code, msg)
 		return
 	}
 
@@ -1649,10 +1734,11 @@ func (s *LocalMediaService) runAsyncVideoJob(requestID string, req multimodal.Vi
 
 	res, err := s.wanVideo.Generate(s.serviceCtx, req)
 	if err != nil {
+		_, _, safeMsg := safeLocalMediaError(err)
 		s.mu.Lock()
 		if rec, ok := s.jobs[requestID]; ok {
 			rec.Status = "failed"
-			rec.Error = err.Error()
+			rec.Error = safeMsg
 			rec.DurationMs = max(int64(0), s.now().UTC().Sub(startedAt).Milliseconds())
 			s.jobs[requestID] = rec
 		}
@@ -2008,7 +2094,27 @@ func parseGenerateImageHTTPRequest(w http.ResponseWriter, r *http.Request) (mult
 	}, nil
 }
 
+func safeLocalMediaError(err error) (int, string, string) {
+	if arbCode, _, isArb := localmodels.IsMemoryArbiterError(err); isArb {
+		return http.StatusServiceUnavailable, arbCode, localmodels.MemoryArbiterSafeMessage(arbCode)
+	}
+	if arbCode, _, isArb := multimodal.ArbiterErrorCode(err); isArb {
+		return http.StatusServiceUnavailable, arbCode, localmodels.MemoryArbiterSafeMessage(arbCode)
+	}
+	if errors.Is(err, multimodal.ErrArbiterClosed) {
+		return http.StatusServiceUnavailable, "LOCAL_MEDIA_UNAVAILABLE", "Local media service is shutting down."
+	}
+	status, code := classifyLocalMediaError(err)
+	return status, code, err.Error()
+}
+
 func classifyLocalMediaError(err error) (int, string) {
+	if arbCode, _, isArb := localmodels.IsMemoryArbiterError(err); isArb {
+		return http.StatusServiceUnavailable, arbCode
+	}
+	if arbCode, _, isArb := multimodal.ArbiterErrorCode(err); isArb {
+		return http.StatusServiceUnavailable, arbCode
+	}
 	switch {
 	case errors.Is(err, multimodal.ErrONNXAirgapBlocked):
 		return http.StatusConflict, airgap.ErrorCodeBlocked
@@ -2026,13 +2132,10 @@ func classifyLocalMediaError(err error) (int, string) {
 		errors.Is(err, multimodal.ErrONNXNotInstalled),
 		errors.Is(err, multimodal.ErrONNXModelNotInstalled):
 		return http.StatusServiceUnavailable, "LOCAL_MEDIA_NOT_INSTALLED"
-	case errors.Is(err, multimodal.ErrExceedsMemoryBudget),
-		errors.Is(err, multimodal.ErrUnsupportedHeavyVideoModel):
+	case errors.Is(err, multimodal.ErrUnsupportedHeavyVideoModel):
 		return http.StatusConflict, "MEMORY_BUDGET_EXCEEDED"
-	case errors.Is(err, multimodal.ErrSoftYieldDisallowed):
-		return http.StatusConflict, "SOFT_YIELD_DISALLOWED"
-	case errors.Is(err, multimodal.ErrSoftYieldFailed):
-		return http.StatusServiceUnavailable, "SOFT_YIELD_FAILED"
+	case errors.Is(err, multimodal.ErrArbiterClosed):
+		return http.StatusServiceUnavailable, "LOCAL_MEDIA_UNAVAILABLE"
 	case errors.Is(err, context.DeadlineExceeded):
 		return http.StatusGatewayTimeout, "LOCAL_MEDIA_TIMEOUT"
 	default:
@@ -2099,10 +2202,18 @@ func writeLocalMediaJSON(w http.ResponseWriter, status int, payload any) {
 }
 
 func writeLocalMediaError(w http.ResponseWriter, status int, code, message string) {
+	errObj := map[string]any{
+		"code":    code,
+		"message": message,
+	}
+	if status == http.StatusServiceUnavailable &&
+		(localmodels.IsMemoryArbiterRefusalCode(code) || strings.EqualFold(strings.TrimSpace(code), "SOFT_YIELD_FAILED")) {
+		w.Header().Set("Retry-After", "2")
+		errObj["retryable"] = true
+	} else if status == http.StatusServiceUnavailable || status == http.StatusTooManyRequests {
+		w.Header().Set("Retry-After", "2")
+	}
 	writeLocalMediaJSON(w, status, map[string]any{
-		"error": map[string]any{
-			"code":    code,
-			"message": message,
-		},
+		"error": errObj,
 	})
 }

@@ -15,13 +15,26 @@ Go service owning Human HTTP/SSE, Agent callbacks, and active product state.
 - `make -C apps/teamhub test-integration-process` and
   `make -C apps/teamhub test-integration-migrations`: run the build-tagged
   process and fresh-install migration suites. CI runs neither suite; its
-  `check (teamhub-migrations)` job runs only `TestFreshPostgresMigration`.
+  `check (teamhub-migrations)` job checks fresh installs and local plugin upgrades.
 - `make -C apps/teamhub generate`: regenerate OpenAPI and sqlc outputs after source changes.
 
 ## Structure
 
 - `internal/app`: routing, authentication, request decoding, response encoding,
   and error mapping. `app.go` and `feature*.go` build the domain services.
+  `POST /v0/tenants/:tenantId/local-computers/:computerId/local-plugins/:pluginId`
+  forwards the owner's reviewed package `fingerprint` with enable, credential
+  and uninstall changes to the target Computer through Agent Management.
+  An empty request refreshes discovery. `local-policy` accepts only the
+  Computer-wide execution policy, and only its reply reports that policy. Keep secret values out of storage and logs.
+  Check that the owner retains the target Computer before reopening a paused
+  plugin Channel Room. A removed target requires a new pairing.
+  Reject duplicate credential clear keys before dispatch. On reload, omit
+  channels and connectors with unknown enum values from the public inventory.
+  Store the redacted `plugin_inventory` on the Computer in the same update
+  as its Runtime diagnostics. A new hello resets it, heartbeats preserve it.
+  Expose `local_plugins: []` for an empty snapshot and omit the property until
+  reported. Connector-only and Skill-only packages cannot create a placement.
 - Document previews (`internal/app/handlers_document_preview.go`,
   `cmd/teamhub/shutdown.go`, `internal/config/config.go`): when
   `TEAMHUB_DOCUMENT_PREVIEW_HTTP_ADDRESS` is configured (bound synchronously
@@ -127,8 +140,18 @@ Go service owning Human HTTP/SSE, Agent callbacks, and active product state.
   package tests: `collaboration` (Human Rooms and Messages),
   `agentregistry` (Agents, starter Agents, Skill bindings, Another Me),
   `voice` (voice features), `imchannel` (network IM channel bindings, sealed
-  credentials via `secretbox`, interactive pairing, and inbound/outbound Another
-  Me routing), and the older feature packages.
+  credentials via `secretbox`, server plugin manifests from the channels
+  role, owner-bound pairing challenges, and inbound/outbound Another Me
+  routing), and the older feature packages. Local pairing reserves a single
+  owner/provider slot and a sealed cleanup record before contacting the
+  Computer. Confirmation consumes both in the binding write. Lock the
+  Computer before the existing binding and the binding before the pairing,
+  including concurrent pause and disconnect operations. Abandoned
+  attempts become eligible for cleanup after the pairing deadline, even if
+  a start response was lost. Replacing or deleting a binding queues its sealed
+  session handle for cleanup, independent of the new binding. Only a successful
+  toggle or disconnect cancels pending pairing. Removing a Computer pauses
+  its local bindings and retires its pairing reservations in the same transaction.
 - `internal/document` owns Library batch moves and trash. The caller supplies
   one view, the expected folder (omitted for root), and 1–500 unique Document
   IDs. Recheck the entire selection in a single transaction. Personal moves
@@ -255,9 +278,17 @@ Go service owning Human HTTP/SSE, Agent callbacks, and active product state.
 - Tracking Item lists, proactive previews and plan lookups select open items
   regardless of age or due date. Lists and idle review count only enabled
   Routines in active Rooms.
+  For outside events TeamHub sends the trimmed summary's Unicode code point
+  count in the optional `X-Linger-Event-Summary-Runes` header. The Agent
+  Service reserves that space when previewing open items. Without the header
+  it reserves 12,000 characters. TeamHub keeps the final wake within 20,000
+  characters by marking any truncation inside the event data fences.
   A change to kind, content, due time or due text on an open item, or a status
   change, advances `updated_at`. A vague deadline includes the source date
   and timezone. A citation change alone leaves the clock unchanged.
+  Proactive previews and planning use `due_at` when present. Otherwise pair
+  `due_text` with its original `source_date` and omit the date if the item
+  has no timing words.
   Treat `revision` as an opaque version. Use the value returned by TeamHub
   for the next change. PostgreSQL assigns revisions from a shared sequence
   on creation and versioned writes, including writes from older instances.
@@ -386,6 +417,14 @@ Go service owning Human HTTP/SSE, Agent callbacks, and active product state.
   publishing the flushed object. A cancelled upload removes its staging file
   instead of returning an object; an already-blocked source read still has to
   return before cancellation can be observed.
+- Room Message attachments use `GET` and `HEAD` on
+  `/v0/document-versions/{documentVersionId}/content`. Check Document access
+  and current participation for Room grants before evaluating validators.
+  The strong ETag is the quoted lowercase SHA-256. Check `If-None-Match`
+  before opening storage. A single byte range on GET can resume with that
+  exact `If-Range` tag. Repeated ranges, multipart ranges, unknown units and
+  mismatched validators select the full response. Return 416 for invalid
+  single byte ranges. Both 304 and 416 use only authorized metadata.
 - PostgreSQL is recovery authority; SSE is a low-latency wake signal.
 - Realtime subscribers may close while a full queue disconnects them;
   concurrent shutdown must not block delivery to other Topics. The Done
@@ -433,12 +472,12 @@ Go service owning Human HTTP/SSE, Agent callbacks, and active product state.
   deployment has already applied a branch's version, provide a new forward
   repair rather than editing its recorded history.
 - The `check (teamhub-migrations)` CI job applies every migration to an empty
-  PostgreSQL service container. It runs `TestFreshPostgresMigration` through
+  PostgreSQL service container. It checks fresh installs, plugin upgrades and Channel sessions through
   `scripts/with-test-database.sh` with a caller-managed `TEST_DATABASE_URL`.
-  It runs when `migrations/`, the migration runner, its test harness,
+  It runs when `migrations/`, the migration runner, channel SQL, the test harness,
   `with-test-database.sh`, or `go.mod` change; `scripts/check-plan.mjs` holds
   the paths. Run the same test locally before pushing a migration:
-  `./scripts/with-test-database.sh go test -tags=integration_migration_history ./tests/integration -count=1 -run '^TestFreshPostgresMigration$'`
+  `./scripts/with-test-database.sh go test -tags=integration_migration_history ./tests/integration -count=1 -run '^Test(FreshPostgresMigration|LocalPluginMigrationUpgrade|ChannelPluginMigrationUpgrade|ChannelSessionLifecycle)$'`
   from `apps/teamhub`.
 - Do not add an empty-database goose UpTo/DownTo integration test for every
   migration. Prove current behavior on the template clone. Fresh-install
@@ -754,6 +793,12 @@ registrable domain)` in `web_site_authorizations` (migration `00928`):
   non-owner error details/paths.
 - A Computer's model source lives on the Computer
   (`internal/app/handlers_model_source.go`); TeamHub never stores a BYOK key.
+  Self-hosted endpoints share the owner's model-source routes. Pass the
+  address and key only to the chosen Computer. Require its direct Pi and
+  self-hosted support before applying a selection. Use local mode for Kit and
+  BYOK mode for an ordinary OpenAI-compatible service. Reject a mismatched
+  private selector before reassigning Agents. The owner can forget a saved
+  connection without changing any Agent's model or terminating work.
   On direct-Pi Computers (`ModelSourceStatus.direct_pi == true`), BYOK and
   local model switches target `pi` Agents plus any legacy BYOK sentinel Agents
   (`localmodels-byok` / `*/localmodels-byok`) via `OnlyRuntimeType: "pi"` in
@@ -870,7 +915,10 @@ registrable domain)` in `web_site_authorizations` (migration `00928`):
   `personal-profile show` use the owner's choice (English by default).
   Wiki dispatch sends the Wiki owner's explicit choice to Node Services in
   `X-Linger-Output-Language`. An unset preference leaves Wiki generation in
-  the source language. Changing the setting starts no jobs or revisions.
+  the source language. The `memory_source.report_subjects` view exposes
+  the same optional choice for new Daily and Weekly reports. An unset
+  choice keeps source-language inference. Changing the setting starts
+  no jobs or revisions.
   Each generated Profile revision records its output language separately from
   the Account setting. A substantive update preserves unaffected prose if the
   tags match and translates the full Profile if they differ. For an untagged
@@ -886,6 +934,9 @@ registrable domain)` in `web_site_authorizations` (migration `00928`):
   setting. Published pages keep their language on subsequent updates.
   Shared Quick Notes use the recording creator's setting at generation time
   for the title, headings and bullets, falling back to the meeting language.
+  For `zh-CN`, TeamHub uses Hanconv with the OpenCC T2S dictionaries on new
+  Quick Notes before saving. It preserves paired quotations, code and links.
+  Reading a recording leaves stored notes and transcripts unchanged.
 - Temporary legacy Personal Profile timeline backfill
   (`internal/personalprofile/timeline_backfill.go`) runs a 10-minute sweep over
   online Another Me owners whose current revision has untyped timeline entries

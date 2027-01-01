@@ -6,9 +6,11 @@ import { Button } from "@/components/ui/button";
 import { ModalDialog } from "@/components/ui/modal-dialog";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import { TeamHubError } from "@/features/teamhub/teamhub-client";
+import { teamHubErrorText } from "@/features/teamhub/teamhub-error-text";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
+import { formatSafeUiError } from "@/lib/safe-error-detail";
 
 import { roomDialogMessages as m } from "./room-dialogs.messages";
 import { requireRoomScope, tenantRoomsQueryOptions } from "./room-queries";
@@ -34,6 +36,7 @@ export function RoomCreator({
   const queryClient = useQueryClient();
   const navigate = useNavigate();
   const startedRef = useRef(false);
+  const creatingRef = useRef(false);
   const [failed, setFailed] = useState(false);
   // The numbered name the last request sent. After an outcome TeamHub never
   // confirmed, the retry sends that same name, so ROOM_NAME_TAKEN then means
@@ -77,6 +80,9 @@ export function RoomCreator({
       throw taken;
     },
     onError: () => setFailed(true),
+    onSettled: () => {
+      creatingRef.current = false;
+    },
     onSuccess: async (room) => {
       await queryClient.invalidateQueries({
         queryKey: tenantRoomsQueryOptions(client, tenantId).queryKey,
@@ -94,8 +100,25 @@ export function RoomCreator({
     // Strict Mode runs effects twice; one click creates one Room.
     if (startedRef.current) return;
     startedRef.current = true;
-    createRoom.mutate();
+    creatingRef.current = true;
+    try {
+      createRoom.mutate();
+    } catch (cause) {
+      creatingRef.current = false;
+      throw cause;
+    }
   }, [createRoom]);
+
+  function handleRetryCreate() {
+    if (creatingRef.current || createRoom.isPending) return;
+    creatingRef.current = true;
+    try {
+      createRoom.mutate();
+    } catch (cause) {
+      creatingRef.current = false;
+      throw cause;
+    }
+  }
 
   if (!failed) return null;
   const error = createRoom.error;
@@ -108,7 +131,9 @@ export function RoomCreator({
             ? t(m.createUnconfirmed)
             : error instanceof TeamHubError && error.code === "ROOM_NAME_TAKEN"
               ? t(m.defaultNamesTaken)
-              : error.message
+              : error instanceof TeamHubError
+                ? teamHubErrorText(error, t)
+                : formatSafeUiError(error, t(m.createUnconfirmed))
       }
       onClose={onClose}
       size="sm"
@@ -118,7 +143,7 @@ export function RoomCreator({
           <Button onClick={onClose}>{t(commonMessages.cancel)}</Button>
           <Button
             loading={createRoom.isPending}
-            onClick={() => createRoom.mutate()}
+            onClick={handleRetryCreate}
             tone="primary"
           >
             {t(commonMessages.retry)}

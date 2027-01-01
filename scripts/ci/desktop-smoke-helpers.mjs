@@ -526,6 +526,7 @@ async function terminateProcess(child, platform) {
 
 export async function runPackagedInstallerPiSmoke({
   nodeExecutable,
+  daemonExecutable,
   installerEntry,
   home,
   bundledPi,
@@ -534,10 +535,20 @@ export async function runPackagedInstallerPiSmoke({
   platform = process.platform,
   prepTimeoutMs = 780_000,
 }) {
+  const resolvedDaemonExecutable =
+    typeof daemonExecutable === "string" ? daemonExecutable.trim() : "";
+  if (!resolvedDaemonExecutable) {
+    throw new Error(
+      "Expected a non-empty daemonExecutable path for LINGER_COMPUTER_DAEMON",
+    );
+  }
   await mkdir(home, { recursive: true });
   const source = join(home, "unused-source");
   await mkdir(source, { recursive: true });
-  const managerEnv = { ...process.env };
+  const managerEnv = {
+    ...process.env,
+    LINGER_COMPUTER_DAEMON: resolvedDaemonExecutable,
+  };
   delete managerEnv.ELECTRON_RUN_AS_NODE;
   delete managerEnv.NODE_PATH;
   delete managerEnv.NODE_OPTIONS;

@@ -168,6 +168,11 @@ func (d *Daemon) modelInvokeBlockedWithCode(command protocol.Command, request mo
 	}
 	if request.Model == "" && d.modelInvokeUnready != nil && d.modelInvokeUnready(command.RuntimeType) {
 		if !request.wakeLocalModel() {
+			if command.RuntimeType == "pi" {
+				if arbErr := d.checkLocalModelArbiterExecution(""); arbErr != nil {
+					return localModelInvokeFailure(context.Background(), "", arbErr), "runtime_unavailable"
+				}
+			}
 			return provider.ModelInvokeResult{Outcome: provider.ModelInvokeUnavailable, Reason: "Local model is on standby"}, "local_model_standby"
 		}
 		// When wake_local_model=true and a wakeable default local model (or an
@@ -248,13 +253,18 @@ func (d *Daemon) runModelInvoke(ctx context.Context, stream transport.Stream, co
 		// Take the use lease before checking health so an idle sweeper tick
 		// cannot start unloading the model between IsLoadedHealthy and Invoke,
 		// and pin the leased concrete local model ID so Pi never drifts to a
-		// different default model.
-		leasedModel, releaseLocalModel, healthy := d.acquireLocalModelUseForHealthyCheck(ctx, command.RuntimeType, request.Model)
+		// different default model. Distinguish MemoryArbiter denials from
+		// standby so active exclusive workloads are not misclassified as standby.
+		leasedModel, releaseLocalModel, healthy, arbiterErr := d.acquireLocalModelUseForHealthyCheckWithArbiter(ctx, command.RuntimeType, request.Model)
 		effectiveModel := request.Model
 		if leasedModel != "" {
 			effectiveModel = leasedModel
 		}
-		if !healthy {
+		if arbiterErr != nil {
+			releaseLocalModel()
+			result = localModelInvokeFailure(ctx, "", arbiterErr)
+			invokeFailureCode = localModelArbiterFailureCode(ctx)
+		} else if !healthy {
 			releaseLocalModel()
 			result = provider.ModelInvokeResult{Outcome: provider.ModelInvokeUnavailable, Reason: "Local model is on standby"}
 			invokeFailureCode = "local_model_standby"
@@ -278,6 +288,8 @@ func (d *Daemon) runModelInvoke(ctx context.Context, stream transport.Stream, co
 			result = localModelInvokeFailure(ctx, failureCode, err)
 			if failureCode == airgap.FailureCodeCloudModelBlocked {
 				invokeFailureCode = failureCode
+			} else if _, _, isArb := localmodels.IsMemoryArbiterError(err); isArb {
+				invokeFailureCode = localModelArbiterFailureCode(ctx)
 			} else {
 				invokeFailureCode = localModelLoadFailureCode(ctx)
 			}
@@ -398,6 +410,14 @@ func (d *Daemon) invokeModelWithLease(ctx context.Context, stream transport.Stre
 		deltaClosed = true
 		deltaMu.Unlock()
 	}()
+	if command.RuntimeType == "pi" && !request.StreamDeltas && request.ExpectedSessionInstanceID == "" {
+		if waitErr := d.WaitForLocalUnifiedMemoryIdle(invokeCtx, model); waitErr != nil {
+			if ctx.Err() != nil {
+				return provider.ModelInvokeResult{Outcome: provider.ModelInvokeCanceled, Reason: "Model invocation was canceled"}
+			}
+			return provider.ModelInvokeResult{Outcome: provider.ModelInvokeTimedOut, Reason: "Model invocation timed out"}
+		}
+	}
 	var onDelta func(string)
 	if request.StreamDeltas && d.modelInvokeDelta.Load() && stream != nil {
 		var seq atomic.Int64
@@ -445,6 +465,14 @@ func (d *Daemon) invokeModelWithLease(ctx context.Context, stream transport.Stre
 			}
 		}
 	}
+	var inferencePriority string
+	if command.RuntimeType == "pi" && native.IsManagedLocalKitModel(model) {
+		if request.StreamDeltas || request.ExpectedSessionInstanceID != "" {
+			inferencePriority = native.SkydivePriorityForeground
+		} else {
+			inferencePriority = native.SkydivePriorityBackground
+		}
+	}
 	invokeReq := provider.ModelInvokeRequest{
 		RuntimeType: command.RuntimeType, Model: model, Mode: request.Mode, ReasoningEffort: reasoningEffort,
 		Instructions: request.Instructions, Input: request.Input, OutputSchema: request.OutputSchema,
@@ -458,6 +486,7 @@ func (d *Daemon) invokeModelWithLease(ctx context.Context, stream transport.Stre
 		LocalOnly:          command.RuntimeType == "pi" && native.IsLocalManagedPiModel(model),
 		OMLXCacheOff:       request.isEphemeralChat(),
 		OMLXController:     d.omlxRequestController(),
+		InferencePriority:  inferencePriority,
 		Environment:        envOverrides,
 		StreamDeltas:       request.StreamDeltas,
 		Warmup:             request.Warmup,
@@ -537,6 +566,12 @@ func localModelInvokeFailure(ctx context.Context, _ string, err error) provider.
 			Reason:  airgap.ErrorCodeCloudModelBlocked + ": " + err.Error(),
 		}
 	}
+	if arbCode, _, isArb := localmodels.IsMemoryArbiterError(err); isArb {
+		return provider.ModelInvokeResult{
+			Outcome: provider.ModelInvokeRuntimeUnavailable,
+			Reason:  localmodels.MemoryArbiterSafeMessage(arbCode) + " (" + arbCode + ")",
+		}
+	}
 	if errors.Is(err, errLocalModelLeaseUnavailable) {
 		return provider.ModelInvokeResult{
 			Outcome: provider.ModelInvokeRuntimeUnavailable,
@@ -559,6 +594,12 @@ func localModelInvokeFailure(ctx context.Context, _ string, err error) provider.
 func modelGatewayInvokeFailure(ctx context.Context, failureCode string, err error) provider.ModelInvokeResult {
 	if ctx.Err() != nil {
 		return provider.ModelInvokeResult{Outcome: provider.ModelInvokeCanceled, Reason: "Model invocation was canceled"}
+	}
+	if arbCode, _, isArb := localmodels.IsMemoryArbiterError(err); isArb {
+		return provider.ModelInvokeResult{
+			Outcome: provider.ModelInvokeRuntimeUnavailable,
+			Reason:  localmodels.MemoryArbiterSafeMessage(arbCode) + " (" + arbCode + ")",
+		}
 	}
 	reason := "The model gateway could not be started"
 	var sourceErr *localmodels.ModelSourceError
@@ -736,6 +777,13 @@ func localModelLoadFailureCode(ctx context.Context) string {
 		return "canceled"
 	}
 	return "local_model_load_failed"
+}
+
+func localModelArbiterFailureCode(ctx context.Context) string {
+	if ctx.Err() != nil {
+		return "canceled"
+	}
+	return "runtime_unavailable"
 }
 
 func modelBasenameLower(model string) string {

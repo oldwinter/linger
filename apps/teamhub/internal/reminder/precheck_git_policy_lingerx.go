@@ -1,7 +1,6 @@
 package reminder
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"os"
@@ -55,6 +54,14 @@ var allowedReadOnlyGitSubcommands = []string{
 	"cat-file",
 }
 
+// isAllowedReadOnlyGitBranchArgs permits only the exact read-only
+// `git branch --show-current` tuple. `branch` is intentionally excluded from
+// allowedReadOnlyGitSubcommands so create/delete/rename/upstream mutations can
+// never slip through as general read-only subcommands.
+func isAllowedReadOnlyGitBranchArgs(subArgs []string) bool {
+	return len(subArgs) == 1 && subArgs[0] == "--show-current"
+}
+
 var bannedGitLongFlags = []string{
 	"--config",
 	"--config-env",
@@ -89,6 +96,34 @@ var bannedGitLongFlags = []string{
 	"--filters",
 	"--show-signature",
 	"--recurse-submodules",
+	"--submodule",
+	"--ignore-submodules",
+	"--no-ignore-submodules",
+	"--with-tree",
+	"--untracked",
+	"--no-exclude-standard",
+	"--batch",
+	"--batch-check",
+	"--batch-all-objects",
+	"--batch-command",
+	"--full-diff",
+	"--indexed-objects",
+	"--objects",
+	"--objects-edge",
+	"--objects-edge-aggressive",
+	"--notes",
+	"--show-notes",
+	"--standard-notes",
+	"--remerge-diff",
+	"--diff-merges",
+	"--alternate-refs",
+	"--bisect-vars",
+	"--bisect-all",
+	"--stdin",
+	"--end-of-options",
+	"--reflog",
+	"--walk-reflogs",
+	"--default",
 }
 
 func buildValidatedPrecheckClause(op precheckChainOp, argv []string) (precheckClause, bool) {
@@ -127,10 +162,16 @@ func validateReadOnlyPrecheckProgram(program string, args []string) bool {
 	switch program {
 	case "true", "false":
 		return len(args) == 0
-	case "ls", "stat", "test", "jq":
-		return true
+	case "ls":
+		return validateReadOnlyLSArgs(args)
+	case "stat":
+		return validateReadOnlyStatArgs(args)
+	case "test":
+		return validateReadOnlyTestArgs(args)
 	case "[":
-		return len(args) > 0 && args[len(args)-1] == "]"
+		return len(args) > 0 && args[len(args)-1] == "]" && validateReadOnlyTestArgs(args[:len(args)-1])
+	case "jq":
+		return validateReadOnlyJQArgs(args)
 	case "git":
 		return validateReadOnlyGitArgs(args)
 	case "gh":
@@ -166,14 +207,14 @@ func gitSubcommandIndex(args []string) int {
 	for idx < len(args) && strings.HasPrefix(args[idx], "-") {
 		flag := args[idx]
 		switch flag {
-		case "--no-pager", "--literal-pathspecs":
+		case "--no-pager":
 			idx++
 		case "-C":
 			if idx+2 >= len(args) {
 				return -1
 			}
 			dir := args[idx+1]
-			if dir == "" || strings.HasPrefix(dir, "-") || isUnsafeGitPathOperand(dir) {
+			if dir == "" || strings.HasPrefix(dir, "-") || !validateGitPathOperandLexical(dir) {
 				return -1
 			}
 			idx += 2
@@ -188,58 +229,72 @@ func gitSubcommandIndex(args []string) int {
 }
 
 func validateReadOnlyGitArgs(args []string) bool {
-	idx := gitSubcommandIndex(args)
-	if idx < 0 {
+	_, ok := parseReadOnlyGitInvocation(args)
+	return ok
+}
+
+func isAllowedExactReadOnlyGitLongFlag(subcommand, flagName string) bool {
+	switch flagName {
+	case "--exclude":
+		// Exact ref-exclusion filter on revision-walking subcommands; all
+		// prefixes of --exclude-from / --exclude-per-directory (including
+		// --exclude-f, --exclude-p, --exclude-, --exc) and ls-files --exclude
+		// remain rejected fail-closed.
+		return subcommand == "log" || subcommand == "rev-list" || subcommand == "shortlog"
+	case "--text":
+		// Exact equivalent of -a on diff/log/show/grep; --textc..--textconv
+		// remain rejected fail-closed.
+		return subcommand == "diff" || subcommand == "log" || subcommand == "show" || subcommand == "grep"
+	case "--ignore-rev":
+		// Commit-OID-only blame filter (never reads a file from disk);
+		// --ignore-revs..--ignore-revs-file remain rejected fail-closed.
+		return subcommand == "blame"
+	default:
 		return false
 	}
-	subcommand := args[idx]
-	if !slices.Contains(allowedReadOnlyGitSubcommands, subcommand) {
-		return false
-	}
-	subArgs := args[idx+1:]
-	checkPaths := slices.Contains([]string{"diff", "status", "ls-files", "ls-tree", "blame", "grep"}, subcommand)
-	afterDoubleDash := false
-	expectPathVal := false
-	for _, arg := range subArgs {
-		if expectPathVal {
-			expectPathVal = false
-			if strings.HasPrefix(arg, "-") || isUnsafeGitPathOperand(arg) {
-				return false
-			}
-			continue
-		}
-		if !afterDoubleDash && arg == "--" {
-			afterDoubleDash = true
-			continue
-		}
-		if !afterDoubleDash && strings.HasPrefix(arg, "-") {
-			if isBannedReadOnlyGitFlag(subcommand, arg) {
-				return false
-			}
-			if name, eqVal, hasEq := strings.Cut(arg, "="); hasEq {
-				if isGitPathFlag(name) && isUnsafeGitPathOperand(eqVal) {
-					return false
-				}
-			} else if isGitPathFlag(arg) {
-				expectPathVal = true
-			}
-			continue
-		}
-		if (checkPaths || afterDoubleDash) && isUnsafeGitPathOperand(arg) {
-			return false
-		}
-	}
-	return !expectPathVal
 }
 
 func isBannedReadOnlyGitFlag(subcommand, arg string) bool {
 	flagName, _, _ := strings.Cut(arg, "=")
 	if strings.HasPrefix(flagName, "--") {
-		// Git accepts unique prefixes. The shortest one depends on the
-		// subcommand and Git version, so reject every prefix of a banned name.
-		for _, banned := range bannedGitLongFlags {
-			if strings.HasPrefix(banned, flagName) {
+		// Exact `--merge` (and `--merge=...`) implicitly loads `.git/MERGE_HEAD`
+		// without a CLI revision argument, bypassing outside-symlink history checks.
+		// Match exact flagName so benign `--merges` and `--merge-base` stay allowed.
+		if flagName == "--merge" {
+			return true
+		}
+		if subcommand == "status" && len(flagName) > 2 {
+			verboseFlag := "--verbose"
+			if strings.HasPrefix(verboseFlag, flagName) {
 				return true
+			}
+		}
+		if subcommand == "ls-tree" && len(flagName) > 2 {
+			for _, banned := range []string{"--object-only", "--format"} {
+				if strings.HasPrefix(banned, flagName) {
+					return true
+				}
+			}
+		}
+		if subcommand == "describe" && len(flagName) > 2 {
+			for _, banned := range []string{"--dirty", "--broken"} {
+				if strings.HasPrefix(banned, flagName) {
+					return true
+				}
+			}
+		}
+		if (subcommand == "show" || subcommand == "blame") && len(flagName) > 2 {
+			if isBannedGitShowOrBlameLongFlag(subcommand, flagName) {
+				return true
+			}
+		}
+		if !isAllowedExactReadOnlyGitLongFlag(subcommand, flagName) {
+			// Git accepts unique prefixes. The shortest one depends on the
+			// subcommand and Git version, so reject every prefix of a banned name.
+			for _, banned := range bannedGitLongFlags {
+				if strings.HasPrefix(banned, flagName) {
+					return true
+				}
 			}
 		}
 		return false
@@ -252,20 +307,34 @@ func isBannedReadOnlyGitFlag(subcommand, arg string) bool {
 		return true
 	}
 	switch subcommand {
-	case "grep":
-		if hasBundledShortFlag(arg, 'O', "efABCm") || hasBundledShortFlag(arg, 'f', "eOABCm") {
+	case "status":
+		if hasBundledShortFlag(arg, 'v', "u") || hasBundledShortFlag(arg, 'g', "u") {
 			return true
 		}
-	case "diff", "log", "show":
-		if hasBundledShortFlag(arg, 'O', "SGILCMUln") {
+	case "grep":
+		if hasBundledShortFlag(arg, 'O', "efABCm") ||
+			hasBundledShortFlag(arg, 'f', "eOABCm") ||
+			hasBundledShortFlag(arg, 'g', "efABCm") {
+			return true
+		}
+	case "diff", "log", "show", "rev-list", "shortlog":
+		if hasBundledShortFlag(arg, 'O', "SGILCMUln") ||
+			hasBundledShortFlag(arg, 'g', "SGILCMBUlnO") {
 			return true
 		}
 	case "blame":
-		if hasBundledShortFlag(arg, 'S', "LCMGIU") {
+		if hasBundledShortFlag(arg, 'S', "LCM") ||
+			hasBundledShortFlag(arg, 'C', "LS") ||
+			hasBundledShortFlag(arg, 'M', "LS") ||
+			hasBundledShortFlag(arg, 'g', "LSCM") {
 			return true
 		}
 	case "ls-files":
-		if hasBundledShortFlag(arg, 'X', "x") {
+		if hasBundledShortFlag(arg, 'X', "x") || hasBundledShortFlag(arg, 'g', "xX") {
+			return true
+		}
+	default:
+		if hasBundledShortFlag(arg, 'g', "") {
 			return true
 		}
 	}
@@ -291,22 +360,13 @@ func hasBundledShortFlag(arg string, target byte, valueTakingFlags string) bool 
 	return false
 }
 
-func isGitPathFlag(name string) bool {
-	switch name {
-	case "--relative", "--skip-to", "--rotate-to", "--prefix", "--git-path":
-		return true
-	default:
-		return false
-	}
-}
-
 func isUnsafeGitPathOperand(arg string) bool {
 	trimmed := strings.TrimSpace(arg)
 	if trimmed == "" || strings.ContainsRune(trimmed, '\x00') {
 		return true
 	}
 	normalized := strings.ReplaceAll(trimmed, "\\", "/")
-	if strings.HasPrefix(normalized, "/") || strings.HasPrefix(normalized, "~") {
+	if strings.HasPrefix(normalized, "/") || strings.HasPrefix(normalized, "~") || strings.HasPrefix(normalized, "-") {
 		return true
 	}
 	if len(normalized) >= 2 && normalized[1] == ':' &&
@@ -323,37 +383,101 @@ func isUnsafeGitPathOperand(arg string) bool {
 
 var gitPrecheckConfig = []string{
 	"core.fsmonitor=false", "diff.external=", "core.pager=cat", "pager.grep=false",
-	"log.showSignature=false", "gpg.program=false", "gpg.ssh.program=false", "gpg.x509.program=false",
-	"core.sshCommand=false", "core.attributesFile=" + os.DevNull, "core.hooksPath=" + os.DevNull,
+	"log.showSignature=false", "gpg.program=false", "gpg.openpgp.program=false",
+	"gpg.ssh.program=false", "gpg.x509.program=false",
+	"core.sshCommand=false", "core.askPass=false", "core.editor=true",
+	"core.attributesFile=" + os.DevNull, "core.hooksPath=" + os.DevNull,
 	"credential.helper=", "submodule.recurse=false",
+	"diff.submodule=short", "status.submoduleSummary=false", "diff.ignoreSubmodules=all",
+	"blame.ignoreRevsFile=", "mailmap.file=", "mailmap.blob=", "log.mailmap=false",
+	"core.notesRef=", "notes.displayRef=",
+	"log.diffMerges=none", "merge.default=", "merge.tool=",
+	"core.alternateRefsCommand=", "core.alternateRefsPrefixes=",
+	"attr.tree=", "diff.renameLimit=1000", "grep.fallbackToNoIndex=false",
+	"diff.orderFile=" + os.DevNull, "core.excludesFile=" + os.DevNull, "commit.template=",
+	"core.quotePath=false",
+}
+
+type gitPrecheckHardenOptions struct {
+	confirmedBlobOperandsOnly bool
+}
+
+func hardenGitPrecheckBaseArgs(args []string) []string {
+	hardened := make([]string, 0, 3+2*len(gitPrecheckConfig)+len(args))
+	hardened = append(hardened, "--no-pager", "--no-optional-locks", "--no-replace-objects")
+	for _, setting := range gitPrecheckConfig {
+		hardened = append(hardened, "-c", setting)
+	}
+	return append(hardened, args...)
 }
 
 func hardenGitPrecheckArgs(args []string) []string {
-	hardened := []string{"--no-pager", "--no-optional-locks"}
+	return hardenGitPrecheckArgsWithOptions(args, gitPrecheckHardenOptions{})
+}
+
+func hardenGitPrecheckArgsWithOptions(args []string, opts gitPrecheckHardenOptions) []string {
+	hardened := make([]string, 0, 3+2*len(gitPrecheckConfig)+len(args)+3)
+	hardened = append(hardened, "--no-pager", "--no-optional-locks", "--no-replace-objects")
 	for _, setting := range gitPrecheckConfig {
 		hardened = append(hardened, "-c", setting)
 	}
 	idx := gitSubcommandIndex(args)
 	hardened = append(hardened, args[:idx+1]...)
-	switch args[idx] {
-	case "diff", "log", "show":
+	subcmd := args[idx]
+	switch subcmd {
+	case "diff":
 		// Repository attributes still select local drivers even when the
-		// global attributes file and diff.external are disabled.
-		hardened = append(hardened, "--no-ext-diff", "--no-textconv")
-	case "blame":
+		// global attributes file and diff.external are disabled, and
+		// .gitmodules `ignore = none` overrides diff.ignoreSubmodules=all
+		// unless --ignore-submodules=all is passed on the command line.
+		hardened = append(hardened, "--no-ext-diff", "--no-textconv", "--ignore-submodules=all")
+	case "log", "show":
+		hardened = append(hardened, "--no-ext-diff", "--no-textconv", "--ignore-submodules=all", "--no-notes")
+	case "status":
+		hardened = append(hardened, "--ignore-submodules=all")
+	case "blame", "grep":
 		hardened = append(hardened, "--no-textconv")
 	}
-	return append(hardened, args[idx+1:]...)
+	hardened = append(hardened, args[idx+1:]...)
+	inv, parsed := parseReadOnlyGitInvocation(args)
+	switch subcmd {
+	case "grep", "status", "ls-files":
+		hardened = append(hardened, gitProtectedExcludePathspecs()...)
+	case "show":
+		if !parsed || (len(inv.lineRangeSpecs) == 0 && !opts.confirmedBlobOperandsOnly && !gitShowIsPureMetadataNoPatch(inv)) {
+			hardened = append(hardened, gitProtectedExcludePathspecs()...)
+		}
+	case "log":
+		hasFollow, _, _, followValid := gitLogFollowPathspec(inv)
+		if !parsed || (len(inv.lineRangeSpecs) == 0 && !(hasFollow && followValid) && !gitLogIsPureMetadata(inv)) {
+			hardened = append(hardened, gitProtectedExcludePathspecs()...)
+		}
+	case "diff":
+		if !parsed || !opts.confirmedBlobOperandsOnly {
+			hardened = append(hardened, gitProtectedExcludePathspecs()...)
+		}
+	case "rev-list":
+		if !parsed || !gitRevListIsPureMetadata(inv) {
+			hardened = append(hardened, gitProtectedExcludePathspecs()...)
+		}
+	case "shortlog":
+		if !parsed || !gitShortlogIsPureMetadata(inv) {
+			hardened = append(hardened, gitProtectedExcludePathspecs()...)
+		}
+	}
+	return hardened
 }
 
 func applyHardenedGitPrecheckEnv(kept map[string]string) {
 	kept["GIT_PAGER"] = "cat"
 	kept["PAGER"] = "cat"
 	kept["GIT_TERMINAL_PROMPT"] = "0"
+	kept["GIT_CONFIG_NOSYSTEM"] = "1"
 	kept["GIT_CONFIG_GLOBAL"] = os.DevNull
 	kept["GIT_CONFIG_SYSTEM"] = os.DevNull
 	kept["GIT_ATTR_NOSYSTEM"] = "1"
 	kept["GIT_NO_LAZY_FETCH"] = "1"
+	kept["GIT_NO_REPLACE_OBJECTS"] = "1"
 	kept["GIT_ALLOW_PROTOCOL"] = ""
 	kept["GIT_CONFIG_COUNT"] = strconv.Itoa(len(gitPrecheckConfig))
 	for i, setting := range gitPrecheckConfig {
@@ -363,25 +487,35 @@ func applyHardenedGitPrecheckEnv(kept map[string]string) {
 	}
 }
 
-// Clean and process filters can run even during status. Inspect only key
-// names in the same repository, including -C and config includes, before
-// allowing Git to inspect the working tree. Never expose config in Detail.
+// Clean and process filters and file-reading repository configs can execute or
+// disclose outside files even during read-only commands. Pre-scan repo-local
+// config files with --no-includes before repo discovery so include.path /
+// includeIf.*.path pointing to a FIFO fails closed immediately without hanging,
+// then verify the target is a real Git repository (--local fails closed outside
+// a repo) and inspect all effective key names and scopes with --no-includes.
+// Never expose config in Detail.
 func gitPrecheckFiltersSafe(ctx, parent context.Context, executable string, args, env []string, dir string) bool {
-	idx := gitSubcommandIndex(args)
-	probe := append(slices.Clone(args[:idx]), "config", "--includes", "--null", "--list", "--name-only")
-	cmd := buildDirectPrecheckCommand(executable, hardenGitPrecheckArgs(probe))
-	cmd.Dir, cmd.Env = dir, env
-	out := &limitedPrecheckBuffer{limit: 64 << 10}
-	code, timedOut, canceled, err := executePrecheckProcess(ctx, parent, cmd, precheckStderrDiscard, out)
-	if err != nil || code != 0 || timedOut || canceled || out.Truncated() {
+	if parent != nil && parent.Err() != nil {
 		return false
 	}
-	for name := range bytes.SplitSeq(out.Bytes(), []byte{0}) {
-		if bytes.HasPrefix(name, []byte("filter.")) {
-			return false
-		}
+	idx := gitSubcommandIndex(args)
+	if idx < 0 {
+		return false
 	}
-	return true
+	if !verifyConfinedGitLocalConfigFilesNoIncludes(ctx, executable, args[:idx], env, dir, isSafeGitPrecheckConfigEntry) {
+		return false
+	}
+	localProbe := append(slices.Clone(args[:idx]), "config", "--local", "--no-includes", "--null", "--list", "--name-only")
+	localCmd := buildDirectPrecheckCommand(executable, hardenGitPrecheckBaseArgs(localProbe))
+	localCmd.Dir, localCmd.Env = dir, env
+	if !runGitLocalConfigRepoCheck(ctx, localCmd) {
+		return false
+	}
+
+	probe := append(slices.Clone(args[:idx]), "config", "--show-scope", "--no-includes", "--null", "--list", "--name-only")
+	cmd := buildDirectPrecheckCommand(executable, hardenGitPrecheckBaseArgs(probe))
+	cmd.Dir, cmd.Env = dir, env
+	return streamInspectGitConfigScopeKeys(ctx, cmd)
 }
 
 func resolvePrecheckExecutable(program, pathEnv string) string {
@@ -413,9 +547,13 @@ func extractEnvValue(vars []string, key string) string {
 
 func hasUnsafeRawGitInvocation(command string) bool {
 	// Only reached after policy parsing failed. Keep Git out of the legacy
-	// shell fallback even in chains, subshells and split quoted words.
+	// shell fallback even in chains, subshells, split quoted words, globs,
+	// and brace expansions.
 	unquoted := strings.NewReplacer("'", "", "\"", "", "\\", "").Replace(command)
-	return strings.Contains(strings.ToLower(unquoted), "git")
+	if strings.Contains(strings.ToLower(unquoted), "git") {
+		return true
+	}
+	return hasGlobbedOrBracedRawGitCommand(command, 0)
 }
 
 func runValidatedPrecheckClauses(
@@ -424,7 +562,21 @@ func runValidatedPrecheckClauses(
 	timeout time.Duration,
 	procVars []string,
 	workDir string,
+	confinedWorkDir string,
 ) (PrecheckResult, error) {
+	resolvedConfinedDir, policyErr := validateServerFallbackClauses(clauses, confinedWorkDir)
+	if policyErr != nil {
+		return PrecheckResult{
+			Passed:           false,
+			ExitCode:         -1,
+			RejectedByPolicy: true,
+			Detail:           sanitizePrecheckDetail([]byte("precheck rejected by read-only policy: "+policyErr.Error()), false),
+		}, nil
+	}
+	if resolvedConfinedDir != "" {
+		workDir = resolvedConfinedDir
+	}
+
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
@@ -474,22 +626,61 @@ func runValidatedPrecheckClauses(
 
 		args := clause.args
 		execPath := resolvePrecheckExecutable(clause.program, pathEnv)
+		clauseEnv := procVars
+		isGitLsTree := false
 		if clause.program == "git" {
-			if !gitPrecheckFiltersSafe(runCtx, ctx, execPath, args, procVars, workDir) {
+			clauseEnv = withGitCeilingEnv(procVars, resolvedConfinedDir)
+			if !gitPrecheckFiltersSafe(runCtx, ctx, execPath, args, clauseEnv, workDir) {
 				if ctx.Err() != nil {
 					return PrecheckResult{ExitCode: -1, Detail: "precheck canceled"}, ctx.Err()
 				}
 				return PrecheckResult{ExitCode: -1, RejectedByPolicy: true, Detail: "precheck git filter policy check failed"}, nil
 			}
-			args = hardenGitPrecheckArgs(args)
+			runtimeRes := verifyConfinedGitRuntimePolicy(runCtx, ctx, execPath, args, clauseEnv, workDir, resolvedConfinedDir)
+			if runtimeRes.canceled {
+				return PrecheckResult{Passed: false, ExitCode: -1, Detail: "precheck canceled"}, ctx.Err()
+			}
+			if runtimeRes.timedOut {
+				prefix := "precheck timed out after " + timeout.String()
+				if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+					prefix = "precheck timed out"
+				}
+				return PrecheckResult{
+					Passed:   false,
+					ExitCode: -1,
+					Detail:   formatPrecheckDetail(prefix, out.Bytes(), out.Truncated()),
+				}, nil
+			}
+			if !runtimeRes.allowed {
+				return PrecheckResult{ExitCode: -1, RejectedByPolicy: true, Detail: "precheck git confinement policy check failed"}, nil
+			}
+			if idx := gitSubcommandIndex(args); idx >= 0 && args[idx] == "ls-tree" {
+				isGitLsTree = true
+			}
+			args = hardenGitPrecheckArgsWithOptions(args, gitPrecheckHardenOptions{
+				confirmedBlobOperandsOnly: runtimeRes.confirmedBlobOperandsOnly,
+			})
 		}
 		cmd := buildDirectPrecheckCommand(execPath, args)
-		cmd.Env = procVars
+		cmd.Env = clauseEnv
 		if workDir != "" {
 			cmd.Dir = workDir
 		}
 
-		exitCode, timedOut, canceled, startErr := executePrecheckProcess(runCtx, ctx, cmd, clause.stderr, out)
+		clauseOut := out
+		if isGitLsTree {
+			clauseOut = &limitedPrecheckBuffer{limit: maxGitLsTreeCaptureBytes}
+		}
+		exitCode, timedOut, canceled, startErr := executePrecheckProcess(runCtx, ctx, cmd, clause.stderr, clauseOut)
+		if isGitLsTree {
+			filtered := filterProtectedGitLsTreeOutput(clauseOut.Bytes(), clauseOut.Truncated(), clause.args, resolvedConfinedDir)
+			if len(filtered) > 0 {
+				_, _ = out.Write(filtered)
+			}
+			if clauseOut.Truncated() {
+				out.truncated = true
+			}
+		}
 		if canceled {
 			return PrecheckResult{
 				Passed:   false,

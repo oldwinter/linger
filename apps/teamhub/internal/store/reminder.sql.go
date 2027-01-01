@@ -1679,6 +1679,12 @@ WHERE message.room_id=$1::text
   AND message.message_kind='conversation'
   AND actor.kind='human'
   AND message.created_at<=$3::timestamptz
+  AND NOT EXISTS (
+    SELECT 1 FROM agent_runtime_inputs withdrawn
+    WHERE withdrawn.source_kind='inbox' AND withdrawn.source_message_id=message.id
+      AND withdrawn.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb
+      AND NOT EXISTS (SELECT 1 FROM agent_runtime_inputs remaining WHERE remaining.source_kind='inbox' AND remaining.source_message_id=withdrawn.source_message_id AND (remaining.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb) IS NOT TRUE)
+  )
 ORDER BY message.created_at DESC, message.id DESC
 LIMIT 1
 `
@@ -7093,6 +7099,40 @@ func (q *Queries) RoutineRunMessageCancellationExists(ctx context.Context, arg R
 	var column_1 bool
 	err := row.Scan(&column_1)
 	return column_1, err
+}
+
+const skipUndispatchedRoutineRuns = `-- name: SkipUndispatchedRoutineRuns :exec
+UPDATE routine_runs
+SET status = 'skipped_inactive',
+    finished_at = $1::timestamptz,
+    summary = $2::text,
+    updated_at = clock_timestamp()
+WHERE tenant_id = $3::text
+  AND room_id = $4::text
+  AND routine_id = $5::text
+  AND status = 'running'
+  AND message_id IS NULL
+`
+
+type SkipUndispatchedRoutineRunsParams struct {
+	FinishedAt pgtype.Timestamptz `json:"finished_at"`
+	Summary    string             `json:"summary"`
+	TenantID   string             `json:"tenant_id"`
+	RoomID     string             `json:"room_id"`
+	RoutineID  string             `json:"routine_id"`
+}
+
+// An archive may already have removed the wake envelopes. Only settle
+// undispatched runs, never a run that already handed off a message.
+func (q *Queries) SkipUndispatchedRoutineRuns(ctx context.Context, arg SkipUndispatchedRoutineRunsParams) error {
+	_, err := q.db.Exec(ctx, skipUndispatchedRoutineRuns,
+		arg.FinishedAt,
+		arg.Summary,
+		arg.TenantID,
+		arg.RoomID,
+		arg.RoutineID,
+	)
+	return err
 }
 
 const stopWatchPRReminder = `-- name: StopWatchPRReminder :one

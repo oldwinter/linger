@@ -139,6 +139,8 @@ export interface LocalDecisionConfig {
   descriptorRefreshIntervalMs?: number;
   fetch?: typeof globalThis.fetch;
   now?: () => number;
+  /** Live MemoryArbiter yield probe (`<100ms`); skips oMLX forward passes without tripping circuit breaker. */
+  isMemoryArbiterYielded?: () => boolean;
 }
 
 export interface MemoryDecisionInput {
@@ -514,6 +516,7 @@ export class LocalDecisionClient {
   readonly #breakerCooldownMs: number;
   readonly #fetch: typeof globalThis.fetch;
   readonly #now: () => number;
+  readonly #isYielded: () => boolean;
 
   #enabled = false;
   #baseUrl: string | undefined;
@@ -526,6 +529,7 @@ export class LocalDecisionClient {
   constructor(config: LocalDecisionConfig) {
     this.#now = config.now ?? Date.now;
     this.#fetch = config.fetch ?? globalThis.fetch;
+    this.#isYielded = config.isMemoryArbiterYielded ?? (() => false);
     this.#configEnabled = Boolean(config.enabled);
     const allowRemoteHost = config.allowRemoteHost === true;
     this.#hasStaticBaseUrl = Boolean(config.baseUrl?.trim());
@@ -682,7 +686,12 @@ export class LocalDecisionClient {
     const baseUrl = this.#baseUrl;
     const apiKey = this.#apiKey;
     const decisionModel = this.#decisionModel;
-    if (!this.#enabled || !baseUrl || this.isCircuitOpen()) {
+    if (
+      !this.#enabled ||
+      !baseUrl ||
+      this.isCircuitOpen() ||
+      this.#isYielded()
+    ) {
       return null;
     }
     const questionNames = Object.keys(request.questions);
@@ -987,6 +996,7 @@ export class LocalDecisionClient {
  */
 export function createLocalDecisionClientFromEnvironment(
   environment: NodeJS.ProcessEnv = process.env,
+  options?: { readonly isMemoryArbiterYielded?: () => boolean },
 ): LocalDecisionClient | undefined {
   if (isExplicitlyDisabledFlag(environment.MEMORY_LOCAL_DECISION_ENABLED)) {
     return undefined;
@@ -1015,6 +1025,9 @@ export function createLocalDecisionClientFromEnvironment(
       apiKey,
       decisionModel: environment.MEMORY_LOCAL_DECISION_MODEL,
       timeoutMs,
+      ...(options?.isMemoryArbiterYielded
+        ? { isMemoryArbiterYielded: options.isMemoryArbiterYielded }
+        : {}),
     });
     return client.enabled ? client : undefined;
   }
@@ -1027,6 +1040,9 @@ export function createLocalDecisionClientFromEnvironment(
       apiKey,
       decisionModel: environment.MEMORY_LOCAL_DECISION_MODEL,
       timeoutMs,
+      ...(options?.isMemoryArbiterYielded
+        ? { isMemoryArbiterYielded: options.isMemoryArbiterYielded }
+        : {}),
     });
   }
 

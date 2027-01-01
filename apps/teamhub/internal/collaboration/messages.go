@@ -105,7 +105,7 @@ func (s *Service) CreateMessageWithTxGuard(
 			return idempotency.Result{}, err
 		}
 	}
-	if replay, found, err := idempotency.Replay(ctx, tx, idempotency.AccountKey(accountID, operation, key), requestHash); err != nil {
+	if replay, found, err := replayRoomMessage(ctx, tx, queries, idempotency.AccountKey(accountID, operation, key), hashInput, requestHash, tenantID, roomID); err != nil {
 		return idempotency.Result{}, err
 	} else if found {
 		return replay, tx.Commit(ctx)
@@ -119,6 +119,15 @@ func (s *Service) CreateMessageWithTxGuard(
 	taskInputTarget, err := taskexecution.LockHumanTaskRoomInputTarget(ctx, queries, room.TenantID, room.ID)
 	if err != nil {
 		return idempotency.Result{}, err
+	}
+	if id := request.TargetComputerId; id != nil {
+		if err := lockMessageComputer(ctx, queries, actor, *id); err != nil {
+			return idempotency.Result{}, err
+		}
+		// Task promotion and Live turns have independent execution authorities.
+		if taskInputTarget != nil || content.voiceLiveTurn != nil {
+			return idempotency.Result{}, ErrTargetComputerMismatch
+		}
 	}
 	// Canonical order: Room memberships of the Actors this Message names, then
 	// the Room, then every existing Document this Message references or
@@ -277,6 +286,7 @@ func (s *Service) CreateMessageWithTxGuard(
 		ID: messageID, TenantID: room.TenantID, RoomID: room.ID, Author: actor,
 		DeliveryMode:      deliveryMode,
 		RuntimeDirectives: content.runtimeDirectives,
+		TargetComputerID:  request.TargetComputerId,
 		CancelGoal:        cancelGoal,
 		Content:           messagecreation.Content{RawMessage: content.rawMessage, Segments: segments},
 		ContextMessageIDs: content.contextMessageIDs, Attachments: attachments,
@@ -334,8 +344,36 @@ func (s *Service) CreateMessageWithTxGuard(
 	if err != nil {
 		return idempotency.Result{}, err
 	}
+	// Flush the deferred Room Event trigger to resolve all intended and implicit recipients.
+	// Roll back the entire event and its queue if even one would run elsewhere.
+	if id := request.TargetComputerId; id != nil {
+		if err := queries.FlushRoomMessageRecipients(ctx); err != nil {
+			return idempotency.Result{}, err
+		}
+		matched, err := queries.MessageDeliveredOnlyToComputer(ctx, store.MessageDeliveredOnlyToComputerParams{
+			TenantID: room.TenantID, OwnerActorID: actor.ID, ComputerID: *id, MessageID: messageID,
+		})
+		if err != nil {
+			return idempotency.Result{}, err
+		}
+		if !matched {
+			return idempotency.Result{}, ErrTargetComputerMismatch
+		}
+	}
 	if err := maybeAutoTitleSideChat(ctx, queries, room, actor, content.rawMessage); err != nil {
 		return idempotency.Result{}, err
+	}
+	// The original request may already have lost a withdrawn quote before
+	// publication. Bind the one admissible cleaned retry to this same receipt.
+	if key != "" && len(message.ContextMessageIDs) < len(content.contextMessageIDs) {
+		cleaned := hashInput
+		cleaned.ContextMessageIds = nil
+		if len(message.ContextMessageIDs) > 0 {
+			cleaned.ContextMessageIds = &message.ContextMessageIDs
+		}
+		if err := idempotency.Save(ctx, tx, idempotency.AccountKey(accountID, cleanedQuoteOperation(roomID), key), idempotency.HashRequest(cleaned), idempotency.Record{ResourceID: message.Message.ID, Status: http.StatusCreated, Body: []byte("{}")}); err != nil {
+			return idempotency.Result{}, err
+		}
 	}
 	if err := idempotency.Save(ctx, tx, idempotency.AccountKey(accountID, operation, key), requestHash, idempotency.Record{ResourceID: message.Message.ID, Status: http.StatusCreated, Body: published.Payload}); err != nil {
 		return idempotency.Result{}, err

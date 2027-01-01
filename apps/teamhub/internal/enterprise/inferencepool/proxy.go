@@ -1,7 +1,6 @@
 package inferencepool
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"crypto/tls"
@@ -10,11 +9,12 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/enterprise/inferencepool/quotamath"
 )
 
 const (
@@ -33,41 +33,6 @@ const (
 	maxSSELineBytes            = 4 << 20
 	sseReaderBufferSize        = 32 * 1024
 )
-
-var (
-	// ErrSSELineTooLarge indicates an upstream SSE node emitted a single line
-	// exceeding maxSSELineBytes without a newline delimiter.
-	ErrSSELineTooLarge = errors.New("inferencepool: upstream SSE line exceeds size limit")
-
-	sseReaderPool = sync.Pool{
-		New: func() any {
-			return bufio.NewReaderSize(nil, sseReaderBufferSize)
-		},
-	}
-)
-
-type clientWriteError struct {
-	err error
-}
-
-func (e *clientWriteError) Error() string {
-	if e == nil || e.err == nil {
-		return "downstream SSE write failed"
-	}
-	return e.err.Error()
-}
-
-func (e *clientWriteError) Unwrap() error {
-	if e == nil {
-		return nil
-	}
-	return e.err
-}
-
-func isClientWriteError(err error) bool {
-	var cwErr *clientWriteError
-	return errors.As(err, &cwErr)
-}
 
 // CallerContext identifies the member making an inference request.
 type CallerContext struct {
@@ -337,7 +302,9 @@ func (p *Pool) ProxyChatCompletions(ctx context.Context, caller CallerContext, r
 	committed := false
 	defer func() {
 		if !committed {
-			_ = p.quotaStore.ReleaseReservation(context.Background(), reservation)
+			releaseCtx, cancelRelease := detachedCommitContext(ctx)
+			defer cancelRelease()
+			_ = p.quotaStore.ReleaseReservation(releaseCtx, reservation)
 		}
 	}()
 
@@ -358,8 +325,15 @@ func (p *Pool) ProxyChatCompletions(ctx context.Context, caller CallerContext, r
 
 	for attempt := 0; attempt < maxAttempts; attempt++ {
 		dispatchStart := p.now()
-		resp, reqErr := p.sendUpstreamChatRequest(ctx, lease, forwardBody, stream)
+		var guard *upstreamStreamGuard
+		reqCtx := ctx
+		if stream {
+			guard = newUpstreamStreamGuard(ctx, defaultStreamUsageDrainTimeout)
+			reqCtx = guard.Context()
+		}
+		resp, reqErr := p.sendUpstreamChatRequest(reqCtx, lease, forwardBody, stream)
 		if reqErr != nil {
+			guard.Close()
 			if ctx.Err() != nil {
 				return CompletionMetrics{}, ctx.Err()
 			}
@@ -381,6 +355,7 @@ func (p *Pool) ProxyChatCompletions(ctx context.Context, caller CallerContext, r
 		if resp.StatusCode >= http.StatusInternalServerError {
 			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 			_ = resp.Body.Close()
+			guard.Close()
 			lastErr = fmt.Errorf("upstream node %q returned HTTP %d", lease.nodeID, resp.StatusCode)
 			p.recordNodeFailure(lease.nodeID, lease.halfOpen, lastErr)
 			excluded[lease.nodeID] = true
@@ -397,8 +372,9 @@ func (p *Pool) ProxyChatCompletions(ctx context.Context, caller CallerContext, r
 		}
 
 		if stream && resp.StatusCode >= 200 && resp.StatusCode < 300 {
-			usage, ttft, wroteClient, streamErr := p.streamSSEResponse(resp, w, lease.nodeID, dispatchStart)
+			usage, ttft, wroteClient, streamErr := p.streamSSEResponseWithAccounting(ctx, guard, resp, w, lease.nodeID, dispatchStart, int64(len(forwardBody)))
 			_ = resp.Body.Close()
+			guard.Close()
 			if !wroteClient && streamErr != nil {
 				if ctx.Err() != nil {
 					return CompletionMetrics{}, ctx.Err()
@@ -430,7 +406,6 @@ func (p *Pool) ProxyChatCompletions(ctx context.Context, caller CallerContext, r
 				// record node failure rather than falsely recording success.
 				p.recordNodeFailure(lease.nodeID, lease.halfOpen, streamErr)
 			}
-			_ = p.quotaStore.CommitUsage(ctx, reservation, usage)
 
 			metrics := CompletionMetrics{
 				AccountID:        accountID,
@@ -446,11 +421,7 @@ func (p *Pool) ProxyChatCompletions(ctx context.Context, caller CallerContext, r
 				FailoverAttempts: attempt,
 				Usage:            usage,
 			}
-			p.releaseSlot(lease)
-			lease = nil
-			if p.cfg.UsageCallback != nil {
-				p.cfg.UsageCallback(ctx, metrics)
-			}
+			p.commitStreamCompletion(ctx, reservation, &lease, metrics)
 			if streamErr != nil {
 				if ctx.Err() != nil {
 					return metrics, ctx.Err()
@@ -464,6 +435,7 @@ func (p *Pool) ProxyChatCompletions(ctx context.Context, caller CallerContext, r
 		// downstream writer so transport resets before delivery can still fail over.
 		respBody, readErr := io.ReadAll(io.LimitReader(resp.Body, maxChatResponseBytes+1))
 		_ = resp.Body.Close()
+		guard.Close()
 		if readErr != nil {
 			if ctx.Err() != nil {
 				return CompletionMetrics{}, ctx.Err()
@@ -495,16 +467,6 @@ func (p *Pool) ProxyChatCompletions(ctx context.Context, caller CallerContext, r
 		usage := extractUsageFromJSON(respBody)
 		committed = true
 		p.recordNodeSuccess(lease.nodeID, lease.halfOpen, ttft)
-		_ = p.quotaStore.CommitUsage(ctx, reservation, usage)
-
-		if ct := resp.Header.Get("Content-Type"); ct != "" {
-			w.Header().Set("Content-Type", ct)
-		} else {
-			w.Header().Set("Content-Type", "application/json")
-		}
-		w.Header().Set("X-Linger-Pool-Node", lease.nodeID)
-		w.WriteHeader(resp.StatusCode)
-		_, _ = w.Write(respBody)
 
 		metrics := CompletionMetrics{
 			AccountID:        accountID,
@@ -520,11 +482,7 @@ func (p *Pool) ProxyChatCompletions(ctx context.Context, caller CallerContext, r
 			FailoverAttempts: attempt,
 			Usage:            usage,
 		}
-		p.releaseSlot(lease)
-		lease = nil
-		if p.cfg.UsageCallback != nil {
-			p.cfg.UsageCallback(ctx, metrics)
-		}
+		p.commitBufferedCompletion(ctx, reservation, &lease, resp, respBody, w, metrics)
 		return metrics, nil
 	}
 
@@ -536,6 +494,44 @@ func (p *Pool) ProxyChatCompletions(ctx context.Context, caller CallerContext, r
 		Message:    lastErr.Error(),
 		HTTPStatus: http.StatusBadGateway,
 		Err:        fmt.Errorf("%w: %w", ErrUpstreamFailed, lastErr),
+	}
+}
+
+func (p *Pool) commitStreamCompletion(ctx context.Context, reservation QuotaReservation, lease **slotLease, metrics CompletionMetrics) {
+	commitCtx, cancelCommit := detachedCommitContext(ctx)
+	defer cancelCommit()
+
+	_ = p.quotaStore.CommitUsage(commitCtx, reservation, metrics.Usage)
+	if lease != nil && *lease != nil {
+		p.releaseSlot(*lease)
+		*lease = nil
+	}
+	if p.cfg.UsageCallback != nil {
+		p.cfg.UsageCallback(commitCtx, metrics)
+	}
+}
+
+func (p *Pool) commitBufferedCompletion(ctx context.Context, reservation QuotaReservation, lease **slotLease, resp *http.Response, respBody []byte, w http.ResponseWriter, metrics CompletionMetrics) {
+	commitCtx, cancelCommit := detachedCommitContext(ctx)
+	defer cancelCommit()
+
+	_ = p.quotaStore.CommitUsage(commitCtx, reservation, metrics.Usage)
+
+	if ct := resp.Header.Get("Content-Type"); ct != "" {
+		w.Header().Set("Content-Type", ct)
+	} else {
+		w.Header().Set("Content-Type", "application/json")
+	}
+	w.Header().Set("X-Linger-Pool-Node", metrics.NodeID)
+	w.WriteHeader(resp.StatusCode)
+	_, _ = w.Write(respBody)
+
+	if lease != nil && *lease != nil {
+		p.releaseSlot(*lease)
+		*lease = nil
+	}
+	if p.cfg.UsageCallback != nil {
+		p.cfg.UsageCallback(commitCtx, metrics)
 	}
 }
 
@@ -559,138 +555,6 @@ func (p *Pool) sendUpstreamChatRequest(ctx context.Context, lease *slotLease, bo
 	return p.proxyClient.Do(req)
 }
 
-func readBoundedSSELine(reader *bufio.Reader, maxBytes int) ([]byte, error) {
-	if maxBytes <= 0 {
-		maxBytes = maxSSELineBytes
-	}
-	frag, err := reader.ReadSlice('\n')
-	if !errors.Is(err, bufio.ErrBufferFull) {
-		if len(frag) > maxBytes {
-			return nil, fmt.Errorf("%w (%d bytes)", ErrSSELineTooLarge, maxBytes)
-		}
-		return frag, err
-	}
-	if len(frag) > maxBytes {
-		return nil, fmt.Errorf("%w (%d bytes)", ErrSSELineTooLarge, maxBytes)
-	}
-	buf := make([]byte, 0, min(len(frag)*2, maxBytes))
-	buf = append(buf, frag...)
-	for {
-		frag, err = reader.ReadSlice('\n')
-		if len(buf)+len(frag) > maxBytes {
-			return nil, fmt.Errorf("%w (%d bytes)", ErrSSELineTooLarge, maxBytes)
-		}
-		buf = append(buf, frag...)
-		if !errors.Is(err, bufio.ErrBufferFull) {
-			return buf, err
-		}
-	}
-}
-
-func (p *Pool) streamSSEResponse(resp *http.Response, w http.ResponseWriter, nodeID string, dispatchStart time.Time) (TokenUsage, time.Duration, bool, error) {
-	reader := sseReaderPool.Get().(*bufio.Reader)
-	reader.Reset(resp.Body)
-	defer func() {
-		reader.Reset(nil)
-		sseReaderPool.Put(reader)
-	}()
-
-	// Read the first SSE line/chunk before committing response headers so an
-	// upstream crash or oversized line before the first byte can still trigger clean failover.
-	firstChunk, firstErr := readBoundedSSELine(reader, maxSSELineBytes)
-	if len(firstChunk) == 0 && firstErr != nil {
-		return TokenUsage{}, 0, false, firstErr
-	}
-
-	ttft := p.now().Sub(dispatchStart)
-	ct := resp.Header.Get("Content-Type")
-	if ct == "" {
-		ct = "text/event-stream"
-	}
-
-	rc := http.NewResponseController(w)
-	writeTimeout := p.cfg.SSEWriteTimeout
-	if writeTimeout <= 0 {
-		writeTimeout = defaultSSEWriteTimeout
-	}
-	deadlineSupported := true
-	setWriteDeadline := func() error {
-		if !deadlineSupported {
-			return nil
-		}
-		if err := rc.SetWriteDeadline(time.Now().Add(writeTimeout)); err != nil {
-			if errors.Is(err, http.ErrNotSupported) {
-				deadlineSupported = false
-				return nil
-			}
-			return &clientWriteError{err: err}
-		}
-		return nil
-	}
-
-	w.Header().Set("Content-Type", ct)
-	w.Header().Set("Cache-Control", "no-cache")
-	w.Header().Set("Connection", "keep-alive")
-	w.Header().Set("X-Accel-Buffering", "no")
-	w.Header().Set("X-Linger-Pool-Node", nodeID)
-	if err := setWriteDeadline(); err != nil {
-		return TokenUsage{}, ttft, false, err
-	}
-	w.WriteHeader(resp.StatusCode)
-	defer func() {
-		if deadlineSupported {
-			_ = rc.SetWriteDeadline(time.Time{})
-		}
-	}()
-
-	flusher, canFlush := w.(http.Flusher)
-	var usage TokenUsage
-
-	processChunk := func(chunk []byte) error {
-		if len(chunk) == 0 {
-			return nil
-		}
-		if parsed, ok := parseSSEUsageLine(chunk); ok {
-			usage = parsed
-		}
-		if err := setWriteDeadline(); err != nil {
-			return err
-		}
-		if _, err := w.Write(chunk); err != nil {
-			return &clientWriteError{err: err}
-		}
-		if canFlush {
-			flusher.Flush()
-		}
-		return nil
-	}
-
-	if err := processChunk(firstChunk); err != nil {
-		return usage, ttft, true, err
-	}
-	if errors.Is(firstErr, io.EOF) {
-		return usage, ttft, true, nil
-	}
-	if firstErr != nil {
-		return usage, ttft, true, firstErr
-	}
-
-	for {
-		chunk, err := readBoundedSSELine(reader, maxSSELineBytes)
-		if len(chunk) > 0 {
-			if writeErr := processChunk(chunk); writeErr != nil {
-				return usage, ttft, true, writeErr
-			}
-		}
-		if err != nil {
-			if errors.Is(err, io.EOF) {
-				return usage, ttft, true, nil
-			}
-			return usage, ttft, true, err
-		}
-	}
-}
-
 func (p *Pool) extractCaller(r *http.Request) (CallerContext, error) {
 	if p.cfg.CallerExtractor != nil {
 		return p.cfg.CallerExtractor(r)
@@ -706,137 +570,6 @@ func (p *Pool) extractCaller(r *http.Request) (CallerContext, error) {
 		Role:             strings.TrimSpace(r.Header.Get("X-Linger-Role")),
 		PriorityOverride: prio,
 	}, nil
-}
-
-func prepareChatRequest(rawBody []byte) (model string, stream bool, forwardBody []byte, err error) {
-	var payload map[string]json.RawMessage
-	if unmarshalErr := json.Unmarshal(rawBody, &payload); unmarshalErr != nil {
-		return "", false, nil, &PoolError{
-			Code:       ErrCodeInvalidRequest,
-			Message:    fmt.Sprintf("invalid JSON body: %v", unmarshalErr),
-			HTTPStatus: http.StatusBadRequest,
-			Err:        ErrInvalidRequest,
-		}
-	}
-	if payload == nil {
-		return "", false, nil, &PoolError{
-			Code:       ErrCodeInvalidRequest,
-			Message:    "model field is required",
-			HTTPStatus: http.StatusBadRequest,
-			Err:        ErrInvalidRequest,
-		}
-	}
-	var rawModel string
-	if modelJSON, ok := payload["model"]; !ok || json.Unmarshal(modelJSON, &rawModel) != nil || strings.TrimSpace(rawModel) == "" {
-		return "", false, nil, &PoolError{
-			Code:       ErrCodeInvalidRequest,
-			Message:    "model field is required",
-			HTTPStatus: http.StatusBadRequest,
-			Err:        ErrInvalidRequest,
-		}
-	}
-	model = strings.TrimSpace(rawModel)
-	if rawStreamJSON, exists := payload["stream"]; exists {
-		var b bool
-		if json.Unmarshal(rawStreamJSON, &b) == nil {
-			stream = b
-		}
-	}
-	if !stream {
-		return model, false, rawBody, nil
-	}
-
-	// Ensure stream_options.include_usage is enabled so upstream servers emit
-	// exact token usage in the final SSE chunk while preserving caller options
-	// and forwarding heavy nested fields (messages, tools, attachments) as raw JSON.
-	var streamOpts map[string]json.RawMessage
-	if optsJSON, exists := payload["stream_options"]; exists {
-		if json.Unmarshal(optsJSON, &streamOpts) == nil && streamOpts != nil {
-			if incJSON, ok := streamOpts["include_usage"]; ok {
-				var inc bool
-				if json.Unmarshal(incJSON, &inc) == nil && inc {
-					return model, true, rawBody, nil
-				}
-			}
-		}
-	}
-	if streamOpts == nil {
-		streamOpts = make(map[string]json.RawMessage, 1)
-	}
-	streamOpts["include_usage"] = json.RawMessage("true")
-	encodedOpts, marshalErr := json.Marshal(streamOpts)
-	if marshalErr != nil {
-		return "", false, nil, &PoolError{
-			Code:       ErrCodeInvalidRequest,
-			Message:    fmt.Sprintf("re-encode streaming request: %v", marshalErr),
-			HTTPStatus: http.StatusBadRequest,
-			Err:        ErrInvalidRequest,
-		}
-	}
-	payload["stream_options"] = json.RawMessage(encodedOpts)
-
-	encoded, marshalErr := marshalRawJSONObject(payload)
-	if marshalErr != nil {
-		return "", false, nil, &PoolError{
-			Code:       ErrCodeInvalidRequest,
-			Message:    fmt.Sprintf("re-encode streaming request: %v", marshalErr),
-			HTTPStatus: http.StatusBadRequest,
-			Err:        ErrInvalidRequest,
-		}
-	}
-	return model, true, encoded, nil
-}
-
-// marshalRawJSONObject encodes a map of already-validated json.RawMessage values
-// into a single pre-sized buffer without re-parsing or compacting large nested
-// values such as messages, tools, or base64 attachments.
-func marshalRawJSONObject(payload map[string]json.RawMessage) ([]byte, error) {
-	keys := make([]string, 0, len(payload))
-	total := 2 // '{' and '}'
-	for k, v := range payload {
-		keys = append(keys, k)
-		total += len(k) + len(v) + 4 // '"', '"', ':', ','
-	}
-	slices.Sort(keys)
-
-	buf := make([]byte, 0, total)
-	buf = append(buf, '{')
-	for i, k := range keys {
-		if i > 0 {
-			buf = append(buf, ',')
-		}
-		var err error
-		buf, err = appendJSONKey(buf, k)
-		if err != nil {
-			return nil, err
-		}
-		buf = append(buf, ':')
-		buf = append(buf, payload[k]...)
-	}
-	buf = append(buf, '}')
-	return buf, nil
-}
-
-func appendJSONKey(buf []byte, s string) ([]byte, error) {
-	simple := true
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if c < 0x20 || c >= 0x7f || c == '"' || c == '\\' || c == '<' || c == '>' || c == '&' {
-			simple = false
-			break
-		}
-	}
-	if simple {
-		buf = append(buf, '"')
-		buf = append(buf, s...)
-		buf = append(buf, '"')
-		return buf, nil
-	}
-	encoded, err := json.Marshal(s)
-	if err != nil {
-		return nil, err
-	}
-	return append(buf, encoded...), nil
 }
 
 type usagePayloadJSON struct {
@@ -857,33 +590,7 @@ func extractUsageFromJSON(body []byte) TokenUsage {
 	}
 	u := *parsed.Usage
 	if u.TotalTokens == 0 {
-		u.TotalTokens = u.PromptTokens + u.CompletionTokens
+		u.TotalTokens = quotamath.EffectiveTokenTotal(u.PromptTokens, u.CompletionTokens, 0)
 	}
 	return u
-}
-
-func parseSSEUsageLine(line []byte) (TokenUsage, bool) {
-	trimmed := bytes.TrimSpace(line)
-	if !bytes.HasPrefix(trimmed, []byte("data:")) {
-		return TokenUsage{}, false
-	}
-	data := bytes.TrimSpace(bytes.TrimPrefix(trimmed, []byte("data:")))
-	if len(data) == 0 || bytes.Equal(data, []byte("[DONE]")) {
-		return TokenUsage{}, false
-	}
-	if !bytes.Contains(data, []byte(`"usage"`)) {
-		return TokenUsage{}, false
-	}
-	var parsed usagePayloadJSON
-	if err := json.Unmarshal(data, &parsed); err != nil || parsed.Usage == nil {
-		return TokenUsage{}, false
-	}
-	u := *parsed.Usage
-	if u.TotalTokens == 0 {
-		u.TotalTokens = u.PromptTokens + u.CompletionTokens
-	}
-	if u.EffectiveTotal() <= 0 && u.PromptTokens == 0 && u.CompletionTokens == 0 {
-		return TokenUsage{}, false
-	}
-	return u, true
 }

@@ -19,6 +19,8 @@ import {
   roomRoutinesQueryKey,
   tenantRoutinesQueryKey,
 } from "@/features/rooms/room-queries";
+import { submitWhenReady } from "@/features/rooms/task-sidebar/routine-preflight-test-runtime";
+import * as teachTask from "@/features/teach-task/entry";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import type {
   TeamHubRoomListItem,
@@ -265,10 +267,25 @@ function renderRoutinesPage({
           display_name: "Another Me",
         },
         agent_management_id: "mgmt-1",
+        created_by: { id: "actor-human", tenant_id: TENANT_ID },
+        runtime: { placement: { type: "local", computer_id: "ops-mac" } },
         status: "active",
       },
     ],
     page: { has_more: false },
+  }));
+  runtime.server.on("GET", "/v0/tenants/{tenantId}/local-computers", () => ({
+    items: [
+      {
+        computer_id: "ops-mac",
+        display_name: "Ops Mac",
+        status: "online",
+        upgrade_required: false,
+      },
+    ],
+  }));
+  runtime.server.on("GET", "/v0/external-connections", () => ({
+    connections: [{ id: "github", provider: "github", status: "active" }],
   }));
   runtime.server.on("GET", "/v0/rooms/{roomId}/members", ({ params }) => ({
     items:
@@ -885,7 +902,9 @@ describe("RoutinesPage", () => {
     fireEvent.change(within(editDialog).getByLabelText("Name (optional)"), {
       target: { value: "Executive Morning Briefing" },
     });
-    fireEvent.click(within(editDialog).getByRole("button", { name: "Save" }));
+    await submitWhenReady(
+      within(editDialog).getByRole("button", { name: "Save" }),
+    );
 
     await waitFor(() => expect(patchCalls).toHaveLength(1));
     expect((patchCalls[0]!.body as { name?: string }).name).toBe(
@@ -919,7 +938,7 @@ describe("RoutinesPage", () => {
     fireEvent.change(within(createDialog).getByLabelText("Instruction"), {
       target: { value: "Review open PRs every morning" },
     });
-    fireEvent.click(
+    await submitWhenReady(
       within(createDialog).getByRole("button", { name: "Create" }),
     );
 
@@ -1190,6 +1209,49 @@ describe("RoutinesPage", () => {
     expect(openLink.className).toContain("min-w-0");
     const linkLabel = within(openLink).getByText(`Open ${ultraLongRoomName}`);
     expect(linkLabel.className).toContain("truncate");
+  });
+
+  it("wraps all three header actions and keeps Look Around keyboard accessible in the narrow grid", async () => {
+    vi.spyOn(teachTask, "useOptionalTeachTask").mockReturnValue({
+      isOpen: false,
+      openStudio: vi.fn(),
+      closeStudio: vi.fn(),
+    });
+    renderRoutinesPage();
+    await screen.findByText("Morning Briefing");
+
+    const group = screen.getByTestId("routines-group-room-ops");
+    const title = within(group).getByRole("heading", { name: "Release Ops" });
+    const identity = title.parentElement!.parentElement!;
+    expect(identity).not.toHaveClass("flex-1");
+    expect(identity.parentElement).toHaveClass("flex-wrap");
+    expect(within(group).getByText("Add automation")).toBeVisible();
+    expect(within(group).getByText("Open chat")).toBeVisible();
+
+    const header = within(screen.getByTestId("routines-page-header"));
+    const actions = header.getByTestId(
+      "global-new-routine-button",
+    ).parentElement;
+    expect(actions).toContainElement(
+      header.getByTestId("teach-task-automations-entry"),
+    );
+    expect(actions).toContainElement(
+      header.getByRole("button", { name: "Refresh automations" }),
+    );
+    expect.soft(actions).toHaveClass("flex-wrap");
+    expect.soft(actions).not.toHaveClass("shrink-0");
+
+    const tabs = within(screen.getByTestId("automations-section-tabs"));
+    expect.soft(tabs.getByRole("tablist")).toHaveClass("grid", "grid-cols-2");
+    const first = tabs.getByRole("tab", { name: "Automations" });
+    const last = tabs.getByRole("tab", { name: "Look Around" });
+    first.focus();
+    fireEvent.keyDown(first, { key: "End" });
+    expect(last).toHaveFocus();
+    expect(last).toHaveAttribute("aria-selected", "true");
+    fireEvent.keyDown(last, { key: "Home" });
+    expect(first).toHaveFocus();
+    expect(first).toHaveAttribute("aria-selected", "true");
   });
 
   it("keeps the multi-row page header inside main content rather than portaling into Electron's 44px DesktopBarSlot", async () => {
@@ -1468,7 +1530,9 @@ describe("RoutinesPage", () => {
       { target: { value: "45" } },
     );
 
-    fireEvent.click(within(editDialog).getByRole("button", { name: "Save" }));
+    await submitWhenReady(
+      within(editDialog).getByRole("button", { name: "Save" }),
+    );
     await waitFor(() => expect(patchCalls).toHaveLength(1));
     expect(patchCalls[0]!.body).toMatchObject({
       missed_run_grace_minutes: 45,

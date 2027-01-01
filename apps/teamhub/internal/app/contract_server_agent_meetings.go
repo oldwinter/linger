@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"regexp"
@@ -9,6 +10,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentauth"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/meetingworkspace"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/memoryclient"
+	"github.com/simplexai-labs/linger/contracts-go/nodeservicesinternal"
 	teamhubapi "github.com/simplexai-labs/linger/contracts-go/teamhubagentapi"
 )
 
@@ -17,7 +19,7 @@ var (
 	agentMeetingCaptureIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`)
 )
 
-func (a *App) authorizeAgentMeetings(c *gin.Context, tool string) (agentauth.Authorization, bool) {
+func (a *App) authorizeAgentMeetingsAccess(c *gin.Context, tool string) (agentauth.Authorization, bool) {
 	token, ok := a.agentCommandBearer(c)
 	if !ok {
 		return agentauth.Authorization{}, false
@@ -27,6 +29,14 @@ func (a *App) authorizeAgentMeetings(c *gin.Context, tool string) (agentauth.Aut
 		err = agentauth.ErrForbidden
 	}
 	if a.writeAgentAuthError(c, "authorize meetings command", err) {
+		return agentauth.Authorization{}, false
+	}
+	return auth, true
+}
+
+func (a *App) authorizeAgentMeetings(c *gin.Context, tool string) (agentauth.Authorization, bool) {
+	auth, ok := a.authorizeAgentMeetingsAccess(c, tool)
+	if !ok {
 		return agentauth.Authorization{}, false
 	}
 	if a.memory == nil {
@@ -98,7 +108,7 @@ func (a *App) listAgentMeetings(c *gin.Context) {
 // regenerateAgentMeetingSummary queues regeneration of one unavailable meeting
 // summary for the Agent's owner.
 func (a *App) regenerateAgentMeetingSummary(c *gin.Context) {
-	auth, ok := a.authorizeAgentMeetings(c, "regenerate_meeting_summary")
+	auth, ok := a.authorizeAgentMeetingsAccess(c, "regenerate_meeting_summary")
 	if !ok {
 		return
 	}
@@ -111,19 +121,14 @@ func (a *App) regenerateAgentMeetingSummary(c *gin.Context) {
 		a.writeAgentAPIError(c, http.StatusBadRequest, teamhubapi.AgentApiErrorCodeInvalidInput, "Meeting capture_id is invalid")
 		return
 	}
-	var (
-		snapshot  meetingworkspace.SummaryConfigSnapshot
-		committed bool
-	)
+	var memoFused bool
 	if a.meetingWorkspace != nil {
-		prepared, prepErr := a.meetingWorkspace.ValidateManualSummaryGeneration(
+		var prepErr error
+		memoFused, prepErr = a.meetingWorkspace.PrepareAgentSummaryRegenerate(
 			c.Request.Context(),
 			auth.TenantID,
 			auth.UserArtifactOwnerActorID,
 			input.CaptureId,
-			"",
-			"",
-			"",
 		)
 		switch {
 		case errors.Is(prepErr, meetingworkspace.ErrInvalidInput):
@@ -136,36 +141,22 @@ func (a *App) regenerateAgentMeetingSummary(c *gin.Context) {
 			a.writeAgentAPIError(c, http.StatusConflict, teamhubapi.AgentApiErrorCodeConflict, "Meeting summary cannot be regenerated for this recording")
 			return
 		case prepErr != nil:
+			if code := databaseFailureCode(prepErr); code != "" {
+				a.log().Warn("database unavailable", "action", "validate agent meeting summary regeneration", "code", code, "request_id", c.GetString("request_id"))
+				a.writeAgentAPIError(c, http.StatusServiceUnavailable, teamhubapi.AgentApiErrorCodeDependencyUnavailable, "Database is temporarily unavailable")
+				return
+			}
+			a.log().Error("validate agent meeting summary regeneration", "request_id", c.GetString("request_id"), "error", safeErrorLogValue(prepErr))
 			a.writeAgentAPIError(c, http.StatusServiceUnavailable, teamhubapi.AgentApiErrorCodeDependencyUnavailable, "Meeting summary regeneration could not complete")
 			return
 		}
-		var commitErr error
-		snapshot, commitErr = a.meetingWorkspace.SnapshotAndCommitManualSummaryConfig(
-			c.Request.Context(),
-			auth.TenantID,
-			auth.UserArtifactOwnerActorID,
-			input.CaptureId,
-			prepared,
-		)
-		if commitErr != nil {
-			a.writeAgentAPIError(c, http.StatusServiceUnavailable, teamhubapi.AgentApiErrorCodeDependencyUnavailable, "Meeting summary regeneration could not complete")
-			return
-		}
-		committed = true
+	}
+	if a.memory == nil {
+		a.writeAgentAPIError(c, http.StatusServiceUnavailable, teamhubapi.AgentApiErrorCodeDependencyUnavailable, "Personal Memory is not configured")
+		return
 	}
 	result, err := a.memory.RegenerateMeetingSummary(c.Request.Context(), auth.TenantID, auth.UserArtifactOwnerActorID, input.CaptureId)
 	if err != nil {
-		if a.meetingWorkspace != nil && committed {
-			if rbErr := a.meetingWorkspace.RestoreSummaryConfig(
-				c.Request.Context(),
-				auth.TenantID,
-				auth.UserArtifactOwnerActorID,
-				input.CaptureId,
-				snapshot,
-			); rbErr != nil && a.logger != nil {
-				a.logger.Warn("rollback agent meeting summary config after memory failure", "capture_session_id", input.CaptureId, "error", rbErr)
-			}
-		}
 		switch {
 		case errors.Is(err, memoryclient.ErrInvalidMeetingRequest):
 			a.writeAgentAPIError(c, http.StatusBadRequest, teamhubapi.AgentApiErrorCodeInvalidInput, "Meeting capture_id is invalid")
@@ -177,6 +168,27 @@ func (a *App) regenerateAgentMeetingSummary(c *gin.Context) {
 			a.writeAgentAPIError(c, http.StatusServiceUnavailable, teamhubapi.AgentApiErrorCodeDependencyUnavailable, "Meeting summary regeneration could not complete")
 		}
 		return
+	}
+	if a.meetingWorkspace != nil && result.SummaryStatus == nodeservicesinternal.MeetingSummaryStatusPending {
+		confirmCtx, cancel := context.WithTimeout(context.WithoutCancel(c.Request.Context()), meetingSummaryConfirmTimeout)
+		defer cancel()
+		if _, confirmErr := a.meetingWorkspace.ConfirmAgentSummaryConfig(
+			confirmCtx,
+			auth.TenantID,
+			auth.UserArtifactOwnerActorID,
+			input.CaptureId,
+			memoFused,
+			result.AcceptedAt,
+		); confirmErr != nil {
+			if code := databaseFailureCode(confirmErr); code != "" {
+				a.log().Warn("database unavailable", "action", "confirm agent meeting summary config", "code", code, "request_id", c.GetString("request_id"))
+				a.writeAgentAPIError(c, http.StatusServiceUnavailable, teamhubapi.AgentApiErrorCodeDependencyUnavailable, "Database is temporarily unavailable")
+				return
+			}
+			a.log().Error("confirm agent meeting summary config", "request_id", c.GetString("request_id"), "error", safeErrorLogValue(confirmErr))
+			a.writeAgentAPIError(c, http.StatusInternalServerError, teamhubapi.AgentApiErrorCodeInternalError, "Meeting summary regeneration could not complete")
+			return
+		}
 	}
 	c.Header("Cache-Control", "no-store")
 	c.JSON(http.StatusOK, teamhubapi.MeetingSummaryRegenerateResult{

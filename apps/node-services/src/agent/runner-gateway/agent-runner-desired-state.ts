@@ -108,6 +108,7 @@ export class AgentRunnerDesiredState {
       tenantId: string,
       agentId: string,
     ) => boolean,
+    deferredIdentities?: readonly AgentRunnerIdentity[],
   ): void {
     const previous = new Map(
       [...this.#records].filter(
@@ -124,6 +125,9 @@ export class AgentRunnerDesiredState {
         this.#deferredReportedSnapshots.delete(key);
       }
     }
+    const deferredKeys = new Set(
+      (deferredIdentities ?? []).map((identity) => agentRunnerKey(identity)),
+    );
     const reportedByKey = new Map(
       reported.map((snapshot) => [
         agentRunnerKey({
@@ -158,6 +162,27 @@ export class AgentRunnerDesiredState {
     }
     for (const [key, snapshot] of reportedByKey) {
       this.#noteRevisionFloor(key, snapshot.runner_revision);
+      if (deferredKeys.has(key) && snapshot.state === "ready") {
+        const deferredRevision = Math.max(
+          snapshot.runner_revision,
+          previous.get(key)?.runnerRevision ?? 0,
+          this.#observedRevisionFloor.get(key) ?? 0,
+        );
+        this.#noteRevisionFloor(key, deferredRevision);
+        this.#records.set(key, {
+          computerId,
+          tenantId: snapshot.tenant_id,
+          agentId: snapshot.agent_id,
+          runtime: structuredClone(snapshot.runtime),
+          workspaceGrantId: snapshot.workspace_grant_id,
+          registrationId: snapshot.registration_id,
+          assignmentRevision: snapshot.assignment_revision,
+          runnerRevision: deferredRevision,
+          desiredMode: "ready",
+          observedMode: "ready",
+        });
+        continue;
+      }
       if (
         isAssignedPlacement?.(computerId, snapshot.tenant_id, snapshot.agent_id)
       ) {

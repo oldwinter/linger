@@ -201,6 +201,11 @@ export const privacyRouterStrings = defineMessages("privacyRouter", {
 export const privacyPausedBadgeStrings = defineMessages(
   "privacyPausedBadgeLingerx",
   {
+    hotLlmPausedBadge: "Protection paused",
     shieldPaused: "Paused",
+    shieldVolatileNoticeActive:
+      "Masked entity mappings for this session are kept only in volatile local RAM and are never written to disk or logged.",
+    shieldVolatileNoticePaused:
+      "Protection is paused; new requests pass through as-is. If this session already has masked mappings, they remain only in volatile local RAM and are never written to disk or logged.",
   },
 );

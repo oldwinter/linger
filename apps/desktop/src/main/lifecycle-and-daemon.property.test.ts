@@ -32,7 +32,6 @@ import {
   resolveIsolatedExecutableSpawn,
   resolveIsolatedNodeSpawn,
 } from "./isolated-spawn.js";
-import { moveLegacyUserData, RENAME_ATTEMPTS } from "./legacy-user-data.js";
 import {
   applyLocalServerDefaults,
   followHttps,
@@ -736,7 +735,7 @@ describe("ComputerDaemon SIGKILL fallback, LocalServer sanitizeChildEnv/followHt
   });
 });
 
-describe("Update state signature, legacy move, enrollment, status, isolated spawn, stop-tasks, and voice window [ad100a0b6, 8d51ee489, f68b64e51, 4706918f4, 4fc2b2e5b, a08f9dc81]", () => {
+describe("Update state signature, enrollment, status, isolated spawn, stop-tasks, and voice window [ad100a0b6, f68b64e51, 4706918f4, 4fc2b2e5b, a08f9dc81]", () => {
   it("keeps trayUpdateSignature invariant to download byte progress while reflecting rendered fields", () => {
     const verArb = fc.stringMatching(/^\d{1,2}\.\d{1,2}\.\d{1,2}$/u);
     const bytesArb = fc.integer({ min: 0, max: 50_000_000 });
@@ -795,67 +794,6 @@ describe("Update state signature, legacy move, enrollment, status, isolated spaw
           }),
         ).toEqual(shellReady);
       }),
-      { numRuns: 80 },
-    );
-  });
-
-  it("retries transient Windows lock errors up to RENAME_ATTEMPTS and preserves existing credentials in moveLegacyUserData", () => {
-    const lockCodeArb = fc.constantFrom(
-      "EPERM",
-      "EBUSY",
-      "EACCES",
-      "ENOTEMPTY",
-    );
-
-    fc.assert(
-      fc.property(
-        lockCodeArb,
-        fc.integer({ min: 0, max: RENAME_ATTEMPTS + 1 }),
-        fc.boolean(),
-        (code, failCount, hasCredential) => {
-          let attempts = 0;
-          let sleeps = 0;
-          const io = {
-            exists: (target: string) => {
-              if (target === "/legacy") return true;
-              if (
-                target === path.join("/user", "computer", "credential.json")
-              ) {
-                return hasCredential;
-              }
-              return false;
-            },
-            rename: () => {
-              attempts += 1;
-              if (attempts <= failCount) {
-                const err = new Error("locked") as NodeJS.ErrnoException;
-                err.code = code;
-                throw err;
-              }
-            },
-            sleep: () => {
-              sleeps += 1;
-            },
-          };
-
-          if (hasCredential) {
-            const res = moveLegacyUserData("/legacy", "/user", io);
-            expect(res?.outcome).toBe("kept");
-            expect(attempts).toBe(0);
-          } else if (failCount < RENAME_ATTEMPTS) {
-            const res = moveLegacyUserData("/legacy", "/user", io);
-            expect(res?.outcome).toBe("moved");
-            expect(attempts).toBe(failCount + 1);
-            expect(sleeps).toBe(failCount);
-          } else {
-            expect(() => moveLegacyUserData("/legacy", "/user", io)).toThrow(
-              /program is using a file/iu,
-            );
-            expect(attempts).toBe(RENAME_ATTEMPTS);
-            expect(sleeps).toBe(RENAME_ATTEMPTS - 1);
-          }
-        },
-      ),
       { numRuns: 80 },
     );
   });

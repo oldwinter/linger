@@ -49,6 +49,14 @@ import {
 } from "./ws-client.js";
 
 const MATTERMOST_WS_HEALTHY_DWELL_MS = 5_000;
+const MATTERMOST_MAX_COMPLETED_ENTRIES = 2_000;
+export const MATTERMOST_MAX_RETRY_ATTEMPTS_ENTRIES = 2_000;
+export const MATTERMOST_RETRY_ATTEMPTS_TTL_MS = 15 * 60_000;
+
+interface RetryAttemptEntry {
+  readonly count: number;
+  readonly updatedAtMs: number;
+}
 
 export interface MattermostAdapterOptions {
   readonly bindingId: string;
@@ -91,7 +99,7 @@ export class MattermostAdapter implements ChannelAdapter {
   #ws: MattermostWebSocketClient | undefined;
   readonly #inFlight = new Set<string>();
   readonly #completed = new Set<string>();
-  readonly #retryAttempts = new Map<string, number>();
+  readonly #retryAttempts = new Map<string, RetryAttemptEntry>();
   readonly #verifiedDirectChannels = new Set<string>();
 
   constructor(options: MattermostAdapterOptions) {
@@ -336,6 +344,7 @@ export class MattermostAdapter implements ChannelAdapter {
       this.#ws?.close();
       this.#ws = undefined;
       this.#runSignal = undefined;
+      this.#retryAttempts.clear();
       if (ctx.signal.aborted || isNodeAirgapBlockingOutbound())
         this.#clearRuntimeState();
     }
@@ -352,14 +361,50 @@ export class MattermostAdapter implements ChannelAdapter {
     this.#retryAttempts.clear();
   }
 
+  #markCompleted(externalId: string): void {
+    this.#completed.delete(externalId);
+    this.#completed.add(externalId);
+    while (this.#completed.size > MATTERMOST_MAX_COMPLETED_ENTRIES) {
+      const oldest = this.#completed.values().next().value;
+      if (oldest === undefined) break;
+      this.#completed.delete(oldest);
+    }
+  }
+
+  #evictExpiredRetryAttempts(nowMs: number): void {
+    // Entries are re-inserted on every update, so Map iteration order matches
+    // insertion recency and stops at the first non-expired entry.
+    for (const [id, entry] of this.#retryAttempts) {
+      if (nowMs - entry.updatedAtMs < MATTERMOST_RETRY_ATTEMPTS_TTL_MS) {
+        break;
+      }
+      this.#retryAttempts.delete(id);
+    }
+  }
+
   #transientEventResult(externalId: string, markCompleted = true): boolean {
-    const attempts = (this.#retryAttempts.get(externalId) ?? 0) + 1;
+    const now = this.#nowMs();
+    this.#evictExpiredRetryAttempts(now);
+    const existing = this.#retryAttempts.get(externalId);
+    const priorCount =
+      existing && now - existing.updatedAtMs < MATTERMOST_RETRY_ATTEMPTS_TTL_MS
+        ? existing.count
+        : 0;
+    const attempts = priorCount + 1;
+    this.#retryAttempts.delete(externalId);
     if (attempts >= 3) {
-      this.#retryAttempts.delete(externalId);
-      if (markCompleted) this.#completed.add(externalId);
+      if (markCompleted) this.#markCompleted(externalId);
       return true;
     }
-    this.#retryAttempts.set(externalId, attempts);
+    while (this.#retryAttempts.size >= MATTERMOST_MAX_RETRY_ATTEMPTS_ENTRIES) {
+      const oldest = this.#retryAttempts.keys().next().value;
+      if (oldest === undefined) break;
+      this.#retryAttempts.delete(oldest);
+    }
+    this.#retryAttempts.set(externalId, {
+      count: attempts,
+      updatedAtMs: now,
+    });
     return false;
   }
 
@@ -413,13 +458,13 @@ export class MattermostAdapter implements ChannelAdapter {
     if (this.#channelId && post.channel_id !== this.#channelId) return;
     if (this.#remoteUserId && post.user_id !== this.#remoteUserId) return;
     this.#inFlight.add(externalId);
+    let retryExhausted = false;
     try {
-      let transientFailure = false;
       const text = post.message || "";
       const code = extractMattermostPairingCode(text);
       if (!this.#remoteUserId) {
         if (!code || !ctx.onClaimPairing) {
-          this.#completed.add(externalId);
+          this.#markCompleted(externalId);
           return;
         }
         const claimed = await ctx.onClaimPairing({
@@ -448,11 +493,11 @@ export class MattermostAdapter implements ChannelAdapter {
                   : "conflict",
             });
         }
-        this.#completed.add(externalId);
+        this.#markCompleted(externalId);
         return;
       }
       if (!text && !post.file_ids?.length) {
-        this.#completed.add(externalId);
+        this.#markCompleted(externalId);
         return;
       }
       let attachments: InboundChannelAttachment[] | undefined;
@@ -475,8 +520,10 @@ export class MattermostAdapter implements ChannelAdapter {
               !(error instanceof MattermostPermanentError) &&
               (!(error instanceof MattermostApiError) || error.retryable)
             ) {
-              transientFailure = true;
-              if (!this.#transientEventResult(externalId, false)) return;
+              if (!retryExhausted) {
+                if (!this.#transientEventResult(externalId, false)) return;
+                retryExhausted = true;
+              }
             }
             // Preserve the media marker and body without allowing a caption to
             // become an approval response when the download is unavailable.
@@ -497,16 +544,23 @@ export class MattermostAdapter implements ChannelAdapter {
         ...(attachments?.length ? { attachments } : {}),
       };
       if (!(await ctx.onInbound(message))) {
-        this.#transientEventResult(externalId, false);
+        if (retryExhausted) {
+          this.#retryAttempts.delete(externalId);
+          this.#markCompleted(externalId);
+        } else {
+          this.#transientEventResult(externalId, true);
+        }
         return;
       }
-      if (transientFailure) return;
       this.#retryAttempts.delete(externalId);
-      this.#completed.add(externalId);
-      while (this.#completed.size > 2_000)
-        this.#completed.delete(this.#completed.values().next().value!);
+      this.#markCompleted(externalId);
     } catch {
-      this.#transientEventResult(externalId, false);
+      if (retryExhausted) {
+        this.#retryAttempts.delete(externalId);
+        this.#markCompleted(externalId);
+      } else {
+        this.#transientEventResult(externalId, true);
+      }
       this.#logger.log("warn", "channels.mattermost_inbound_failed", {
         binding_id: this.#bindingId,
         error_code: "MATTERMOST_INBOUND_ERROR",

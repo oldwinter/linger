@@ -83,6 +83,12 @@ type localModelTuningLibrary interface {
 	OMLXBackend() *healthlm.OMLXBackend
 }
 
+type localModelIdleTTLOverrideProvider interface {
+	HasIdleTTLOverride(modelID string) bool
+}
+
+type localModelJITOriginProvider interface{ IsJITModelOriginAuto(modelID string) bool }
+
 type modelErrorRecorder interface {
 	RecordModelError(modelID, engine string)
 }
@@ -255,6 +261,34 @@ func (d *Daemon) recordHealthStandbyReject(modelID, engine, workloadGroup string
 	if svc := d.LocalHealth(); svc != nil {
 		if rec := svc.Recorder(); rec != nil {
 			rec.RecordStandbyReject(modelID, engine, workloadGroup, time.Time{})
+		}
+	}
+}
+
+func (d *Daemon) recordHealthOMLXMetalOOM(modelID, engine string, cls healthlm.OMLXInferenceErrorClassification) {
+	slog.Warn("local_models.omlx_metal_oom",
+		"model", modelID,
+		"engine", engine,
+		"code", cls.Code,
+		"http_status", cls.StatusCode,
+		"suggested_actions", cls.SuggestedActions,
+	)
+	if !isLocalHealthEligibleEngine(engine, modelID) {
+		return
+	}
+	if svc := d.LocalHealth(); svc != nil {
+		if rec := svc.Recorder(); rec != nil {
+			rec.RecordIncident(lh.IncidentSample{
+				Kind:     lh.IncidentOOMStepdown,
+				Severity: lh.FindingSeverityCritical,
+				ModelID:  modelID,
+				Engine:   engine,
+				Detail: map[string]any{
+					"code":              cls.Code,
+					"http_status":       cls.StatusCode,
+					"suggested_actions": cls.SuggestedActions,
+				},
+			})
 		}
 	}
 }

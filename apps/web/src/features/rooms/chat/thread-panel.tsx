@@ -47,7 +47,10 @@ import { commonMessages } from "@/i18n/common.messages";
 import { translate } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
 
-import { AgentAvatarStatusContext } from "../members/agent-avatar-status-context";
+import {
+  AgentAvatarStatusContext,
+  type AgentAvatarStatusContextValue,
+} from "../members/agent-avatar-status-context";
 import { useInterfaceMode } from "../interface-mode/workspace-context";
 import { RoomArchivedBanner } from "../room-archived-banner";
 import {
@@ -119,6 +122,7 @@ import { createLocalMessageId } from "./use-room-message-delivery";
 import { useRoomTimelineScroll } from "./use-room-timeline-scroll";
 import { useDocumentCardMetadata } from "../files/use-document-card-metadata";
 import { readRoomComposerDraft, writeRoomComposerDraft } from "../room-drafts";
+import { QuoteExpiredNotice } from "./retracted-quote-lingerx/notice";
 import { roomChatPath } from "../room-routes";
 import { panelTabTitle } from "../task-sidebar/panel-tab-title";
 import {
@@ -296,6 +300,7 @@ function ThreadPanelContent({
     rowContext.agents,
     rowContext.members,
     skillManifests.data ?? [],
+    localComputers.data?.items ?? [],
     tenantId,
   );
   const localSkillOptions = useRoomLocalSkillOptions({
@@ -368,6 +373,9 @@ function ThreadPanelContent({
   );
   const draftScope = {
     accountId,
+    memoryOnly:
+      parentRoom.data?.memory_excluded === true ||
+      parentRoom.data?.side_chat_kind === "btw",
     roomId: parentRoomId,
     tenantId,
     threadId: rootMessage.id,
@@ -387,6 +395,10 @@ function ThreadPanelContent({
     [messagesQuery.data, threadRoomId],
   );
   const conversation = useRoomConversation({
+    draftScope,
+    onQuoteExpired: (_id, body) => {
+      if (body !== undefined) composerRef.current?.replaceBody(body);
+    },
     client,
     composition,
     currentActorId,
@@ -415,7 +427,14 @@ function ThreadPanelContent({
         focusActivityId,
       ),
     membershipRoomId: parentRoomId,
-    outboxScope: { accountId, roomId: threadRoomId ?? "", tenantId },
+    outboxScope: {
+      accountId,
+      memoryOnly:
+        parentRoom.data?.memory_excluded === true ||
+        parentRoom.data?.side_chat_kind === "btw",
+      roomId: threadRoomId ?? "",
+      tenantId,
+    },
     roomId: threadRoomId ?? "",
     tenantId,
   });
@@ -773,6 +792,7 @@ function ThreadPanelContent({
     [conversation.pendingMessages],
   );
   const queuedMessages = useRoomQueuedMessages({
+    draftScope,
     client,
     enabled: participating && Boolean(threadRoomId),
     roomId: threadRoomId ?? "",
@@ -796,6 +816,33 @@ function ThreadPanelContent({
       }
     : undefined;
 
+  const avatarStatus = useMemo(() => {
+    function forRoom(roomId: string): AgentAvatarStatusContextValue {
+      return {
+        statuses: emptyAgentStatuses,
+        onOpenProfile,
+        onOpenActivityLog: (id) =>
+          navigation.openAgentActivity(
+            { id, display_name: rowContext.actorDisplayNames[id] ?? "Agent" },
+            roomId,
+          ),
+      };
+    }
+    return {
+      root: forRoom(parentRoomId),
+      replies: forRoom(threadRoomId ?? parentRoomId),
+    };
+  }, [
+    navigation,
+    onOpenProfile,
+    parentRoomId,
+    rowContext.actorDisplayNames,
+    threadRoomId,
+  ]);
+  const mentionAuthor = useCallback((actor: TeamHubActorRef) => {
+    composerRef.current?.insertMention(actor);
+  }, []);
+
   function renderMessage(
     message: TeamHubMessage,
     showAuthor: boolean,
@@ -803,18 +850,7 @@ function ThreadPanelContent({
   ) {
     return (
       <AgentAvatarStatusContext.Provider
-        value={{
-          statuses: emptyAgentStatuses,
-          onOpenProfile,
-          onOpenActivityLog: (actorId) =>
-            navigation.openAgentActivity(
-              {
-                id: actorId,
-                display_name: rowContext.actorDisplayNames[actorId] ?? "Agent",
-              },
-              message.room_id,
-            ),
-        }}
+        value={reply ? avatarStatus.replies : avatarStatus.root}
       >
         <MessageRow
           actorDisplayNames={rowContext.actorDisplayNames}
@@ -840,11 +876,7 @@ function ThreadPanelContent({
           isAuthorMember={rowContext.memberIds.has(message.author.id)}
           message={message}
           onCardDecision={decideCard}
-          onMentionAuthor={
-            participating
-              ? (actor) => composerRef.current?.insertMention(actor)
-              : undefined
-          }
+          onMentionAuthor={participating ? mentionAuthor : undefined}
           onOpenArtifact={navigation.previewArtifact}
           onOpenMessageFile={previewMessageFile}
           onOpenProfile={onOpenProfile}
@@ -1026,7 +1058,13 @@ function ThreadPanelContent({
             privacy={privacy}
             delivery={conversation.delivery}
             composer={composerRef}
+            draftScope={draftScope}
           />
+          {conversation.delivery.quoteExpired && (
+            <QuoteExpiredNotice
+              onDismiss={conversation.delivery.dismissQuoteNotice}
+            />
+          )}
           {privacy.banner}
           {participating &&
           !parentRoom.data?.archived_at &&
@@ -1102,6 +1140,7 @@ function ThreadPanelContent({
               const stored = readRoomComposerDraft(draftScope);
               writeRoomComposerDraft(draftScope, {
                 ...draft,
+                inlineQuotes: stored.inlineQuotes,
                 contextMessages: stored.contextMessages,
                 voiceMaterials: stored.voiceMaterials,
               });

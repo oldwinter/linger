@@ -174,7 +174,7 @@ type SpeechLibrary struct {
 	stop             context.CancelFunc
 
 	refreshMu sync.Mutex
-	startMu   sync.Mutex
+	startMu   sidecarStartGate
 	probeMu   sync.Mutex
 	wg        sync.WaitGroup
 	publisher sidecarProgressPublisher[wire.LocalSpeechSnapshot]
@@ -439,7 +439,7 @@ func (s *SpeechLibrary) Refresh(ctx context.Context) wire.LocalSpeechSnapshot {
 func (s *SpeechLibrary) RefreshRuntime(ctx context.Context) wire.LocalSpeechSnapshot {
 	s.refreshMu.Lock()
 	defer s.refreshMu.Unlock()
-	if s.library != nil && (s.library.remoteAudioSelector() != "" || s.currentTool().hasModelServer()) {
+	if s.library != nil && (s.library.RemoteAudioSelector() != "" || s.currentTool().hasModelServer()) {
 		return s.refreshLocked(ctx)
 	}
 	if s.currentTool() == nil {
@@ -465,7 +465,7 @@ func (s *SpeechLibrary) RefreshRuntime(ctx context.Context) wire.LocalSpeechSnap
 }
 
 func (s *SpeechLibrary) refreshLocked(ctx context.Context) wire.LocalSpeechSnapshot {
-	if selector := s.library.remoteAudioSelector(); selector != "" {
+	if selector := s.library.RemoteAudioSelector(); selector != "" {
 		return s.refreshRemote(ctx, selector)
 	}
 	tool, toolGen := s.currentToolSnapshot()
@@ -808,7 +808,7 @@ func (s *SpeechLibrary) hasAdoptedJobLocked(snapshot wire.LocalSpeechSnapshot) b
 // Act executes one owner-chosen speech action (download, cancel, remove, load,
 // unload, configure, refresh) and returns nil when accepted or a refusal.
 func (s *SpeechLibrary) Act(ctx context.Context, action SpeechAction, deadline time.Time) (refusal *wire.LocalSpeechActionRefusal, answered bool) {
-	if s.library.remoteAudioSelector() != "" {
+	if s.library.RemoteAudioSelector() != "" {
 		if action.Name == SpeechActionRefresh {
 			s.Refresh(ctx)
 			return nil, true
@@ -816,7 +816,7 @@ func (s *SpeechLibrary) Act(ctx context.Context, action SpeechAction, deadline t
 		return &wire.LocalSpeechActionRefusal{Code: CodeToolFailed, Detail: "Manage the audio deployment on its Kit host."}, true
 	}
 	if err := s.toolHandle.activate(ctx, false); err != nil {
-		return &wire.LocalSpeechActionRefusal{Code: CodeToolFailed, Detail: "Could not prepare the LocalModels Kit."}, true
+		return &wire.LocalSpeechActionRefusal{Code: CodeToolFailed, Detail: "Could not prepare Linger Model Runtime."}, true
 	}
 	if s.currentTool() == nil {
 		return &wire.LocalSpeechActionRefusal{Code: CodeToolNotInstalled}, true
@@ -835,12 +835,16 @@ func (s *SpeechLibrary) Act(ctx context.Context, action SpeechAction, deadline t
 		return s.loadSpeechModel(ctx, action, deadline)
 	}
 	if action.Name == SpeechActionUnload {
-		s.startMu.Lock()
+		if err := s.startMu.lockWithDeadline(ctx, deadline); err != nil {
+			return nil, false
+		}
 		defer s.startMu.Unlock()
 		return s.unloadWhileHoldingStartMu(ctx, deadline)
 	}
 	if action.Name == SpeechActionConfigure {
-		s.startMu.Lock()
+		if err := s.startMu.lockWithDeadline(ctx, deadline); err != nil {
+			return nil, false
+		}
 		defer s.startMu.Unlock()
 		if s.requestExpired(ctx, deadline) {
 			return nil, false
@@ -979,7 +983,9 @@ func (s *SpeechLibrary) requestExpired(ctx context.Context, deadline time.Time) 
 // load, and confirms the previous model unloaded before starting the new load
 // so switching engines cannot leave duplicate sidecars.
 func (s *SpeechLibrary) loadSpeechModel(ctx context.Context, action SpeechAction, deadline time.Time) (*wire.LocalSpeechActionRefusal, bool) {
-	s.startMu.Lock()
+	if err := s.startMu.lockWithDeadline(ctx, deadline); err != nil {
+		return nil, false
+	}
 	defer s.startMu.Unlock()
 	if s.requestExpired(ctx, deadline) {
 		return nil, false
@@ -1414,7 +1420,9 @@ func (s *SpeechLibrary) ensureSidecar(ctx context.Context, forceRestart bool) (b
 		if err := s.waitForActiveLoad(ctx); err != nil {
 			return "", "", err
 		}
-		s.startMu.Lock()
+		if err := s.startMu.LockContext(ctx); err != nil {
+			return "", "", err
+		}
 		s.mu.Lock()
 		active := s.activeLoad
 		s.mu.Unlock()
@@ -1464,6 +1472,9 @@ func (s *SpeechLibrary) ensureSidecar(ctx context.Context, forceRestart bool) (b
 		}
 	}
 
+	if err := ctx.Err(); err != nil {
+		return "", "", err
+	}
 	if tool == nil {
 		return "", "", &SpeechTranscribeError{
 			Code:    CodeToolNotInstalled,
@@ -1482,6 +1493,9 @@ func (s *SpeechLibrary) ensureSidecar(ctx context.Context, forceRestart bool) (b
 	args := []string{"-P", "-s", "-m", "localmodels", "speech", "start", "--base-dir", tool.BaseDirectory, "--standby", "--json"}
 	stdout, stderr, runErr := s.runToolWith(startCtx, tool, args)
 	if runErr != nil {
+		if ctx.Err() != nil {
+			return "", "", ctx.Err()
+		}
 		if detail, unsupported := s.checkSpeechUnsupported(startCtx); unsupported {
 			return "", "", &SpeechTranscribeError{
 				Code:    CodeSpeechUnsupported,
@@ -1638,14 +1652,16 @@ func (s *SpeechLibrary) tryDirectUnload(
 // ShutdownSidecar asks the installed Kit to stop its local worker.
 // Only legacy Kits permit direct loopback control.
 func (s *SpeechLibrary) ShutdownSidecar(ctx context.Context) error {
-	if s.library.remoteAudioSelector() != "" {
+	if s.library.RemoteAudioSelector() != "" {
 		return nil
 	}
 	tool := s.currentTool()
 	if tool == nil {
 		return errors.New("localmodels tool is not installed")
 	}
-	s.startMu.Lock()
+	if err := s.startMu.LockContext(ctx); err != nil {
+		return err
+	}
 	defer s.startMu.Unlock()
 	if !s.stopSupersededLoad(ctx, time.Time{}) {
 		return ctx.Err()
@@ -1914,6 +1930,9 @@ func (s *SpeechLibrary) postKitTranscription(ctx context.Context, c *KitClient, 
 	defer func() { _ = resp.Body.Close() }()
 	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, maxSpeechResponseBytes+1))
 	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return SpeechTranscribeResult{}, ctxErr
+		}
 		return SpeechTranscribeResult{}, &SpeechTranscribeError{
 			Code:      "TRANSCRIBE_READ_FAILED",
 			Message:   err.Error(),
