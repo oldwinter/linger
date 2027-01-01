@@ -3367,6 +3367,202 @@ func formatLocalModelSlotDiag(row *wire.LocalModel) string {
 		row.ID, row.State, row.Engine, row.EngineLabel, concurrency, probing, engineUpdate)
 }
 
+type postTransitionPublishTracker struct {
+	mu           sync.Mutex
+	postCommit   []wire.LocalModelsSnapshot
+	isPostCommit func() bool
+}
+
+func (p *postTransitionPublishTracker) record(snap wire.LocalModelsSnapshot) {
+	// Classify post-commit publications strictly from independent transition
+	// commit state at callback entry, never from snapshot payload fields.
+	postCommit := p.isPostCommit != nil && p.isPostCommit()
+	if !postCommit {
+		return
+	}
+	p.mu.Lock()
+	p.postCommit = append(p.postCommit, cloneSnapshot(snap))
+	p.mu.Unlock()
+}
+
+func (p *postTransitionPublishTracker) hasPostCommit() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return len(p.postCommit) > 0
+}
+
+func (p *postTransitionPublishTracker) postCommitSnapshots() []wire.LocalModelsSnapshot {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return append([]wire.LocalModelsSnapshot(nil), p.postCommit...)
+}
+
+func awaitPostTransitionPublishedSnapshots(mode string, tracker *postTransitionPublishTracker, waitTimeout time.Duration) ([]wire.LocalModelsSnapshot, error) {
+	// forced_upgrade clears its swap lease barrier under l.mu right before
+	// publishSafely runs outside l.mu, so the spinning lease waiter can wake
+	// before Publish delivers the first post-commit snapshot.
+	// supervised_reload finishes Publish synchronously BEFORE clearing its
+	// barrier, so it must already be recorded without polling.
+	if mode == "forced_upgrade" {
+		deadline := time.Now().Add(waitTimeout)
+		for !tracker.hasPostCommit() {
+			if time.Now().After(deadline) {
+				return nil, fmt.Errorf("%s timed out waiting for first post-commit published snapshot", mode)
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}
+	return tracker.postCommitSnapshots(), nil
+}
+
+func validatePostTransitionPublishedSnapshots(mode, modelID string, snaps []wire.LocalModelsSnapshot) error {
+	if len(snaps) == 0 {
+		return fmt.Errorf("%s recorded no post-commit published snapshot", mode)
+	}
+	for idx, snap := range snaps {
+		row := modelState(snap, modelID)
+		if row == nil {
+			return fmt.Errorf("%s post-commit published snapshot[%d] missing model %q", mode, idx, modelID)
+		}
+		if row.State != "loaded" {
+			return fmt.Errorf("%s post-commit published snapshot[%d] row = %s, want State=\"loaded\"",
+				mode, idx, formatLocalModelSlotDiag(row))
+		}
+		if row.Concurrency == nil || *row.Concurrency != 1 {
+			return fmt.Errorf("%s post-commit published snapshot[%d] row = %s, want Concurrency=1 (must never publish stale 4)",
+				mode, idx, formatLocalModelSlotDiag(row))
+		}
+		if row.ConcurrencyProbing != nil {
+			return fmt.Errorf("%s post-commit published snapshot[%d] row = %s, want ConcurrencyProbing=<nil>",
+				mode, idx, formatLocalModelSlotDiag(row))
+		}
+		if row.EngineUpdate == nil || row.EngineUpdate.Available {
+			return fmt.Errorf("%s post-commit published snapshot[%d] row = %s, want EngineUpdate.Available=false",
+				mode, idx, formatLocalModelSlotDiag(row))
+		}
+	}
+	return nil
+}
+
+func TestPostTransitionPublishValidatorRejectsStaleFirstPublication(t *testing.T) {
+	t.Parallel()
+	const modelID = "m1-live-slots"
+	makeSnap := func(available bool, concurrency uint64, probing *bool) wire.LocalModelsSnapshot {
+		c := concurrency
+		return wire.LocalModelsSnapshot{
+			Available: true,
+			Models: []wire.LocalModel{
+				{
+					ID:                 modelID,
+					State:              "loaded",
+					Engine:             "polystrata",
+					Concurrency:        &c,
+					ConcurrencyProbing: probing,
+					EngineUpdate: &wire.LocalModelEngineUpdate{
+						Available:   available,
+						Upgradeable: available,
+					},
+				},
+			},
+		}
+	}
+
+	t.Run("complete_stale_row_first_publication_rejected", func(t *testing.T) {
+		for _, mode := range []string{"forced_upgrade", "supervised_reload"} {
+			t.Run(mode, func(t *testing.T) {
+				var committed atomic.Bool
+				tracker := &postTransitionPublishTracker{
+					isPostCommit: committed.Load,
+				}
+				// Pre-commit progress snapshot is legitimately ignored.
+				tracker.record(makeSnap(true, 4, nil))
+
+				committed.Store(true)
+				// First post-commit publication leaks complete stale row,
+				// immediately followed by a natural probe refresh carrying the clean row.
+				tracker.record(makeSnap(true, 4, nil))
+				tracker.record(makeSnap(false, 1, nil))
+
+				snaps, err := awaitPostTransitionPublishedSnapshots(mode, tracker, time.Second)
+				if err != nil {
+					t.Fatalf("awaitPostTransitionPublishedSnapshots unexpected error: %v", err)
+				}
+				err = validatePostTransitionPublishedSnapshots(mode, modelID, snaps)
+				if err == nil {
+					t.Fatalf("%s falsely passed when first post-commit publication leaked complete stale row", mode)
+				}
+				if !strings.Contains(err.Error(), "snapshot[0]") || !strings.Contains(err.Error(), "Concurrency:4") {
+					t.Fatalf("%s error = %q, want snapshot[0] and Concurrency:4 diagnostic", mode, err.Error())
+				}
+			})
+		}
+	})
+
+	t.Run("slot_only_stale_first_publication_rejected", func(t *testing.T) {
+		for _, mode := range []string{"forced_upgrade", "supervised_reload"} {
+			t.Run(mode, func(t *testing.T) {
+				var committed atomic.Bool
+				tracker := &postTransitionPublishTracker{
+					isPostCommit: committed.Load,
+				}
+				committed.Store(true)
+				// First post-commit publication carries Available=false but stale Concurrency=4,
+				// immediately followed by Concurrency=1.
+				tracker.record(makeSnap(false, 4, nil))
+				tracker.record(makeSnap(false, 1, nil))
+
+				snaps, err := awaitPostTransitionPublishedSnapshots(mode, tracker, time.Second)
+				if err != nil {
+					t.Fatalf("awaitPostTransitionPublishedSnapshots unexpected error: %v", err)
+				}
+				err = validatePostTransitionPublishedSnapshots(mode, modelID, snaps)
+				if err == nil {
+					t.Fatalf("%s falsely passed when first post-commit publication leaked stale Concurrency=4", mode)
+				}
+				if !strings.Contains(err.Error(), "snapshot[0]") || !strings.Contains(err.Error(), "Concurrency:4") {
+					t.Fatalf("%s error = %q, want snapshot[0] and Concurrency:4 diagnostic", mode, err.Error())
+				}
+			})
+		}
+	})
+
+	t.Run("valid_delayed_first_publication_accepted", func(t *testing.T) {
+		var committed atomic.Bool
+		tracker := &postTransitionPublishTracker{
+			isPostCommit: committed.Load,
+		}
+		committed.Store(true)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			time.Sleep(15 * time.Millisecond)
+			tracker.record(makeSnap(false, 1, nil))
+		}()
+
+		snaps, err := awaitPostTransitionPublishedSnapshots("forced_upgrade", tracker, time.Second)
+		if err != nil {
+			t.Fatalf("forced_upgrade await failed on valid delayed first publication: %v", err)
+		}
+		if err := validatePostTransitionPublishedSnapshots("forced_upgrade", modelID, snaps); err != nil {
+			t.Fatalf("forced_upgrade validation failed on valid delayed first publication: %v", err)
+		}
+		<-done
+
+		// supervised_reload must fail immediately without polling if no
+		// post-commit snapshot was already published synchronously.
+		syncTracker := &postTransitionPublishTracker{
+			isPostCommit: func() bool { return true },
+		}
+		syncSnaps, err := awaitPostTransitionPublishedSnapshots("supervised_reload", syncTracker, time.Second)
+		if err != nil {
+			t.Fatalf("supervised_reload await returned unexpected error: %v", err)
+		}
+		if err := validatePostTransitionPublishedSnapshots("supervised_reload", modelID, syncSnaps); err == nil {
+			t.Fatal("supervised_reload falsely passed without synchronous post-commit publication")
+		}
+	})
+}
+
 func TestPostUpgradeAndPostReloadPublishLiveServingSlotsBeforeLeaseRelease(t *testing.T) {
 	for _, mode := range []string{"forced_upgrade", "supervised_reload"} {
 		t.Run(mode, func(t *testing.T) {
@@ -3426,14 +3622,46 @@ func TestPostUpgradeAndPostReloadPublishLiveServingSlotsBeforeLeaseRelease(t *te
 			})
 
 			record := &recorder{}
+			var (
+				libPtr          atomic.Pointer[Library]
+				transitionArmed atomic.Bool
+				epochBefore     atomic.Uint64
+			)
+			tracker := &postTransitionPublishTracker{
+				isPostCommit: func() bool {
+					if !transitionArmed.Load() {
+						return false
+					}
+					l := libPtr.Load()
+					if l == nil {
+						return false
+					}
+					l.mu.Lock()
+					epoch := l.loadCommitEpoch[modelID]
+					ended, hasEnded := l.jobEnded[modelID]
+					commits := l.commits
+					hasJob := l.jobs[modelID] != nil
+					hasOverlay := l.engineUpgrades[modelID] != nil
+					hasPendingUnload := l.isUnloadingLocked(modelID)
+					l.mu.Unlock()
+					if mode == "forced_upgrade" {
+						return epoch > epochBefore.Load() && hasEnded && !hasJob && !hasOverlay && (commits > ended || !hasPendingUnload)
+					}
+					return epoch > epochBefore.Load() && hasEnded && commits > ended && !hasJob && !hasOverlay
+				},
+			}
 			lib := New(Options{
-				Tool:             &fake.tool,
-				Environment:      map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "GORACE": "atexit_sleep_ms=0", "PATH": os.Getenv("PATH")},
-				JobDirectory:     filepath.Join(t.TempDir(), "jobs"),
-				Publish:          record.publish,
+				Tool:         &fake.tool,
+				Environment:  map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "GORACE": "atexit_sleep_ms=0", "PATH": os.Getenv("PATH")},
+				JobDirectory: filepath.Join(t.TempDir(), "jobs"),
+				Publish: func(snap wire.LocalModelsSnapshot) {
+					record.publish(snap)
+					tracker.record(snap)
+				},
 				RuntimeChanged:   record.runtimeChanged,
 				ProgressInterval: 10 * time.Millisecond,
 			})
+			libPtr.Store(lib)
 			t.Cleanup(lib.Close)
 
 			initial := lib.Refresh(t.Context())
@@ -3443,6 +3671,11 @@ func TestPostUpgradeAndPostReloadPublishLiveServingSlotsBeforeLeaseRelease(t *te
 			if row := modelState(initial, modelID); row == nil || row.Concurrency == nil || *row.Concurrency != 4 {
 				t.Fatalf("initial row concurrency = %s, want 4", formatLocalModelSlotDiag(row))
 			}
+
+			lib.mu.Lock()
+			epochBefore.Store(lib.loadCommitEpoch[modelID])
+			lib.mu.Unlock()
+			transitionArmed.Store(true)
 
 			reloadErrCh := make(chan error, 1)
 			if mode == "forced_upgrade" {
@@ -3523,35 +3756,16 @@ func TestPostUpgradeAndPostReloadPublishLiveServingSlotsBeforeLeaseRelease(t *te
 				t.Fatalf("%s timed out waiting for post-transition lease", mode)
 			}
 
-			// forced_upgrade intentionally clears its swap lease barrier under l.mu
-			// right before publishSafely runs outside l.mu, so the spinning lease
-			// waiter can wake before Publish delivers the post-transition snapshot.
-			waitFor(t, mode+" post-transition snapshot published", func() bool {
-				row := modelState(record.last(), modelID)
-				return row != nil && row.State == "loaded" && row.EngineUpdate != nil && !row.EngineUpdate.Available
-			})
+			postCommitSnaps, err := awaitPostTransitionPublishedSnapshots(mode, tracker, 20*time.Second)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := validatePostTransitionPublishedSnapshots(mode, modelID, postCommitSnaps); err != nil {
+				t.Fatal(err)
+			}
 
 			if row := modelState(record.last(), modelID); row == nil || row.Concurrency == nil || *row.Concurrency != 1 {
 				t.Fatalf("%s published snapshot row = %s, want Concurrency=1", mode, formatLocalModelSlotDiag(row))
-			}
-
-			record.mu.Lock()
-			publishedSnapshots := append([]wire.LocalModelsSnapshot(nil), record.snapshots...)
-			record.mu.Unlock()
-			postTransitionCount := 0
-			for idx, snap := range publishedSnapshots {
-				row := modelState(snap, modelID)
-				if row == nil || row.State != "loaded" || row.EngineUpdate == nil || row.EngineUpdate.Available {
-					continue
-				}
-				postTransitionCount++
-				if row.Concurrency == nil || *row.Concurrency != 1 {
-					t.Fatalf("%s published post-transition snapshot[%d] row = %s, want Concurrency=1 (must never publish stale 4)",
-						mode, idx, formatLocalModelSlotDiag(row))
-				}
-			}
-			if postTransitionCount == 0 {
-				t.Fatalf("%s recorded no post-transition published snapshot", mode)
 			}
 		})
 	}

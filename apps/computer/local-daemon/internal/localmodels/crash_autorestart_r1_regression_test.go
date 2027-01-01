@@ -5,11 +5,13 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"strconv"
@@ -31,10 +33,28 @@ func withFakeGoRaceSlice(env []string) []string {
 	return testgorace.WithSlice(env)
 }
 
+func isFakeOMLXAddrInUseErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	const wsaeAddrInUse = syscall.Errno(10048)
+	if errors.Is(err, syscall.EADDRINUSE) || errors.Is(err, wsaeAddrInUse) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "address already in use") ||
+		strings.Contains(msg, "only one usage of each socket address")
+}
+
 // runFakeOMLXServer is the test binary re-exec mode for a managed oMLX
 // process (LINGER_FAKE_OMLX_SERVER=1): it serves just enough of the oMLX
 // loopback API on --port for backend snapshot/load/unload/health flows.
 func runFakeOMLXServer(args []string) int {
+	if codeStr := strings.TrimSpace(os.Getenv("LINGER_FAKE_OMLX_PREBIND_EXIT_CODE")); codeStr != "" {
+		if code, err := strconv.Atoi(codeStr); err == nil {
+			return code
+		}
+	}
 	port := 0
 	argAPIKey := ""
 	for i, arg := range args {
@@ -279,8 +299,34 @@ func runFakeOMLXServer(args []string) int {
 		}
 		os.Exit(0)
 	}()
-	server := &http.Server{Addr: net.JoinHostPort("127.0.0.1", strconv.Itoa(port)), Handler: mux}
-	if err := server.ListenAndServe(); err != nil {
+	bindStatusFile := strings.TrimSpace(os.Getenv("FAKE_OMLX_BIND_STATUS_FILE"))
+	writeBindStatus := func(status string) {
+		if bindStatusFile == "" {
+			return
+		}
+		tmp := bindStatusFile + ".tmp"
+		data := []byte(status + "\n")
+		if err := os.WriteFile(tmp, data, 0o600); err == nil {
+			if err := os.Rename(tmp, bindStatusFile); err == nil {
+				return
+			}
+			_ = os.Remove(tmp)
+		}
+		_ = os.WriteFile(bindStatusFile, data, 0o600)
+	}
+	addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		if isFakeOMLXAddrInUseErr(err) {
+			writeBindStatus("addr_in_use:" + err.Error())
+		} else {
+			writeBindStatus("listen_err:" + err.Error())
+		}
+		return 1
+	}
+	writeBindStatus(fmt.Sprintf("listening:%d", os.Getpid()))
+	server := &http.Server{Addr: addr, Handler: mux}
+	if err := server.Serve(ln); err != nil {
 		return 1
 	}
 	return 0
@@ -300,7 +346,7 @@ func newFakeOMLXAPIKey() string {
 	return fmt.Sprintf("fake-omlx-%d-%d-%d", os.Getpid(), fakeOMLXKeySeq.Add(1), time.Now().UnixNano())
 }
 
-func freeLoopbackPort(t *testing.T) int {
+func reserveLoopbackPort(t *testing.T) (int, func()) {
 	t.Helper()
 	var rejected []net.Listener
 	defer func() {
@@ -321,12 +367,16 @@ func freeLoopbackPort(t *testing.T) int {
 			activeLoopbackPorts[port] = struct{}{}
 			activeLoopbackPortsMu.Unlock()
 			_ = listener.Close()
-			t.Cleanup(func() {
-				activeLoopbackPortsMu.Lock()
-				delete(activeLoopbackPorts, port)
-				activeLoopbackPortsMu.Unlock()
-			})
-			return port
+			var releaseOnce sync.Once
+			release := func() {
+				releaseOnce.Do(func() {
+					activeLoopbackPortsMu.Lock()
+					delete(activeLoopbackPorts, port)
+					activeLoopbackPortsMu.Unlock()
+				})
+			}
+			t.Cleanup(release)
+			return port, release
 		}
 		activeLoopbackPortsMu.Unlock()
 		// Keep duplicate listeners bound until retry finishes so the kernel
@@ -334,13 +384,40 @@ func freeLoopbackPort(t *testing.T) int {
 		rejected = append(rejected, listener)
 	}
 	t.Fatalf("allocate unique free loopback port after %d attempts", maxAttempts)
-	return 0
+	return 0, func() {}
 }
 
-func fakeOMLXSettingsIdentity(ctx context.Context, baseURL string) (pid int, instanceKey string, ok bool) {
+func freeLoopbackPort(t *testing.T) int {
+	t.Helper()
+	port, _ := reserveLoopbackPort(t)
+	return port
+}
+
+func readFakeOMLXBindStatus(path string) string {
+	if strings.TrimSpace(path) == "" {
+		return ""
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(data))
+}
+
+func formatFakeOMLXProcessExit(cmd *exec.Cmd) string {
+	if cmd == nil {
+		return "exit_code=unknown(exited_before_pid_capture)"
+	}
+	if cmd.ProcessState == nil {
+		return "exit_code=unknown"
+	}
+	return fmt.Sprintf("exit_code=%d(%s)", cmd.ProcessState.ExitCode(), cmd.ProcessState.String())
+}
+
+func fakeOMLXSettingsIdentity(ctx context.Context, baseURL string) (pid int, instanceKey string, statusCode int, responded bool, ok bool) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/__control__/settings", nil)
 	if err != nil {
-		return 0, "", false
+		return 0, "", 0, false, false
 	}
 	tr := &http.Transport{
 		Proxy:             nil,
@@ -348,52 +425,86 @@ func fakeOMLXSettingsIdentity(ctx context.Context, baseURL string) (pid int, ins
 	}
 	defer tr.CloseIdleConnections()
 	client := &http.Client{
-		Timeout:   time.Second,
+		Timeout:   500 * time.Millisecond,
 		Transport: tr,
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return 0, "", false
+		return 0, "", 0, false, false
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return 0, "", false
+		return 0, "", resp.StatusCode, true, false
 	}
 	var payload struct {
 		PID         int    `json:"pid"`
 		InstanceKey string `json:"instance_key"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
-		return 0, "", false
+		return 0, "", resp.StatusCode, true, false
 	}
-	return payload.PID, payload.InstanceKey, true
+	return payload.PID, payload.InstanceKey, resp.StatusCode, true, true
 }
 
-func waitFakeManagedOMLXReady(backend *OMLXBackend, expectedPID int, expectedKey string, timeout time.Duration) (ready bool, collision bool) {
+func waitFakeManagedOMLXReady(
+	backend *OMLXBackend,
+	cmd *exec.Cmd,
+	expectedPID int,
+	expectedKey string,
+	bindStatusFile string,
+	timeout time.Duration,
+) (ready bool, collision bool, running bool, cause string) {
 	deadline := time.Now().Add(timeout)
 	for {
-		if !backend.Running() || expectedPID <= 0 {
-			return false, true
-		}
-		probeCtx, cancel := context.WithTimeout(context.Background(), time.Second)
-		pid, key, ctrlOK := fakeOMLXSettingsIdentity(probeCtx, backend.BaseURL())
-		healthy := false
-		if ctrlOK {
-			if pid != expectedPID || (expectedKey != "" && key != expectedKey) {
-				cancel()
-				return false, true
+		if !backend.Running() {
+			// Read bindStatus strictly AFTER observing !backend.Running() so
+			// child writeBindStatus -> exit -> Wait -> running=false happens-before.
+			bindStatus := readFakeOMLXBindStatus(bindStatusFile)
+			exitDiag := formatFakeOMLXProcessExit(cmd)
+			if strings.HasPrefix(bindStatus, "addr_in_use:") {
+				return false, true, false, fmt.Sprintf("child_exited %s bind_status=%q", exitDiag, bindStatus)
 			}
-			healthy = backend.Healthy(probeCtx)
+			return false, false, false, fmt.Sprintf("child_exited %s bind_status=%q", exitDiag, bindStatus)
 		}
+		bindStatus := readFakeOMLXBindStatus(bindStatusFile)
+		if expectedPID <= 0 {
+			return false, false, true, fmt.Sprintf("missing_child_pid bind_status=%q", bindStatus)
+		}
+		if strings.HasPrefix(bindStatus, "addr_in_use:") {
+			// Child positively recorded EADDRINUSE and is exiting; avoid stalling
+			// on a non-HTTP listener while waiting for exit to complete.
+			if time.Now().After(deadline) {
+				return false, false, backend.Running(), fmt.Sprintf("addr_in_use_exit_timeout bind_status=%q", bindStatus)
+			}
+			time.Sleep(10 * time.Millisecond)
+			continue
+		}
+		if strings.HasPrefix(bindStatus, "listen_err:") {
+			return false, false, backend.Running(), fmt.Sprintf("child_listen_error bind_status=%q", bindStatus)
+		}
+		probeCtx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+		pid, key, statusCode, responded, ctrlOK := fakeOMLXSettingsIdentity(probeCtx, backend.BaseURL())
 		cancel()
-		if ctrlOK && healthy {
-			if !backend.Running() {
-				return false, true
+		if responded {
+			if !ctrlOK || pid != expectedPID || (expectedKey != "" && key != expectedKey) {
+				return false, true, backend.Running(), fmt.Sprintf(
+					"foreign_listener status=%d got_pid=%d expected_pid=%d key_match=%t",
+					statusCode, pid, expectedPID, key == expectedKey,
+				)
 			}
-			return true, false
+			healthCtx, healthCancel := context.WithTimeout(context.Background(), time.Second)
+			healthy := backend.Healthy(healthCtx)
+			healthCancel()
+			if healthy {
+				if !backend.Running() {
+					exitDiag := formatFakeOMLXProcessExit(cmd)
+					return false, false, false, fmt.Sprintf("child_exited_after_healthy %s bind_status=%q", exitDiag, readFakeOMLXBindStatus(bindStatusFile))
+				}
+				return true, false, true, ""
+			}
 		}
 		if time.Now().After(deadline) {
-			return false, false
+			return false, false, backend.Running(), fmt.Sprintf("readiness_timeout bind_status=%q", readFakeOMLXBindStatus(bindStatusFile))
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
@@ -401,16 +512,31 @@ func waitFakeManagedOMLXReady(backend *OMLXBackend, expectedPID int, expectedKey
 
 func startFakeManagedOMLXBackendEnv(t *testing.T, extraEnv map[string]string) *OMLXBackend {
 	t.Helper()
-	return startFakeManagedOMLXBackendEnvWithPorts(t, extraEnv, func() int {
-		return freeLoopbackPort(t)
+	backend, err := tryStartFakeManagedOMLXBackendEnv(t, extraEnv, func() (int, func()) {
+		return reserveLoopbackPort(t)
 	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return backend
 }
 
 func startFakeManagedOMLXBackendEnvWithPorts(t *testing.T, extraEnv map[string]string, nextPort func() int) *OMLXBackend {
 	t.Helper()
+	backend, err := tryStartFakeManagedOMLXBackendEnv(t, extraEnv, func() (int, func()) {
+		return nextPort(), nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return backend
+}
+
+func tryStartFakeManagedOMLXBackendEnv(t *testing.T, extraEnv map[string]string, nextPort func() (int, func())) (*OMLXBackend, error) {
+	t.Helper()
 	exe, err := os.Executable()
 	if err != nil {
-		t.Fatalf("os.Executable: %v", err)
+		return nil, fmt.Errorf("os.Executable: %w", err)
 	}
 	apiKey := newFakeOMLXAPIKey()
 	if v, ok := extraEnv["LINGER_FAKE_OMLX_API_KEY"]; ok {
@@ -418,7 +544,12 @@ func startFakeManagedOMLXBackendEnvWithPorts(t *testing.T, extraEnv map[string]s
 	}
 	const maxStartAttempts = 3
 	for attempt := 1; attempt <= maxStartAttempts; attempt++ {
-		port := nextPort()
+		port, releasePort := nextPort()
+		releaseAttemptPort := func() {
+			if releasePort != nil {
+				releasePort()
+			}
+		}
 		backend, err := NewOMLXBackend(OMLXConfig{
 			BinaryPath:       exe,
 			BasePath:         t.TempDir(),
@@ -430,10 +561,12 @@ func startFakeManagedOMLXBackendEnvWithPorts(t *testing.T, extraEnv map[string]s
 			TotalMemoryBytes: 24 << 30,
 		})
 		if err != nil {
-			t.Fatalf("NewOMLXBackend: %v", err)
+			releaseAttemptPort()
+			return nil, fmt.Errorf("NewOMLXBackend (attempt=%d port=%d): %w", attempt, port, err)
 		}
 		backend.readyPollInterval = 10 * time.Millisecond
 		backend.loadPollInterval = 20 * time.Millisecond
+		bindStatusFile := filepath.Join(t.TempDir(), fmt.Sprintf("fake-omlx-bind-status-attempt-%d.txt", attempt))
 		env := map[string]string{"LINGER_FAKE_OMLX_SERVER": "1", "PATH": os.Getenv("PATH")}
 		if apiKey != "" {
 			env["LINGER_FAKE_OMLX_API_KEY"] = apiKey
@@ -441,28 +574,37 @@ func startFakeManagedOMLXBackendEnvWithPorts(t *testing.T, extraEnv map[string]s
 		for k, v := range extraEnv {
 			env[k] = v
 		}
+		env["FAKE_OMLX_BIND_STATUS_FILE"] = bindStatusFile
 		if err := backend.Start(context.Background(), withFakeGoRace(env)); err != nil {
 			_ = backend.Close(context.Background())
-			t.Fatalf("backend.Start: %v", err)
+			releaseAttemptPort()
+			return nil, fmt.Errorf("backend.Start (attempt=%d port=%d): %w", attempt, port, err)
 		}
 		backend.mu.Lock()
+		cmd := backend.cmd
 		expectedPID := 0
-		if backend.cmd != nil && backend.cmd.Process != nil {
-			expectedPID = backend.cmd.Process.Pid
+		if cmd != nil && cmd.Process != nil {
+			expectedPID = cmd.Process.Pid
 		}
 		backend.mu.Unlock()
-		ready, collision := waitFakeManagedOMLXReady(backend, expectedPID, apiKey, 20*time.Second)
+		ready, collision, running, cause := waitFakeManagedOMLXReady(backend, cmd, expectedPID, apiKey, bindStatusFile, 20*time.Second)
 		if ready {
-			t.Cleanup(func() { _ = backend.Close(context.Background()) })
-			return backend
+			t.Cleanup(func() {
+				_ = backend.Close(context.Background())
+				releaseAttemptPort()
+			})
+			return backend, nil
 		}
 		_ = backend.Close(context.Background())
+		releaseAttemptPort()
 		if !collision || attempt == maxStartAttempts {
-			t.Fatalf("fake managed omlx failed readiness on port %d after %d attempt(s) (collision=%v)", port, attempt, collision)
+			return nil, fmt.Errorf(
+				"fake managed omlx failed readiness (attempt=%d port=%d pid=%d running=%t collision=%t cause=%s)",
+				attempt, port, expectedPID, running, collision, cause,
+			)
 		}
 	}
-	t.Fatal("unreachable fake managed omlx start loop")
-	return nil
+	return nil, errors.New("unreachable fake managed omlx start loop")
 }
 
 func startFakeManagedOMLXBackend(t *testing.T) *OMLXBackend {
@@ -518,7 +660,7 @@ func TestFreeLoopbackPortAndFakeOMLXInstanceIsolation(t *testing.T) {
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
-		gotPID, gotKey, ok := fakeOMLXSettingsIdentity(ctx, b.BaseURL())
+		gotPID, gotKey, _, _, ok := fakeOMLXSettingsIdentity(ctx, b.BaseURL())
 		if !ok || gotPID != ownPID || gotKey != ownKey {
 			t.Fatalf("settings identity = (pid=%d key=%q ok=%v), want (pid=%d key=%q ok=true)",
 				gotPID, gotKey, ok, ownPID, ownKey)
@@ -546,6 +688,147 @@ func TestFreeLoopbackPortAndFakeOMLXInstanceIsolation(t *testing.T) {
 			_ = resp.Body.Close()
 			if resp.StatusCode != http.StatusUnauthorized {
 				t.Fatalf("%s %s with wrong bearer token status = %d, want 401", method, path, resp.StatusCode)
+			}
+		}
+	})
+
+	t.Run("unrelated_prebind_child_exit_fails_fast_without_retry_and_releases_port", func(t *testing.T) {
+		var calls atomic.Int32
+		var triedPort int
+		b, err := tryStartFakeManagedOMLXBackendEnv(
+			t,
+			map[string]string{
+				"LINGER_FAKE_OMLX_PREBIND_EXIT_CODE": "42",
+				"GORACE":                             "atexit_sleep_ms=0",
+			},
+			func() (int, func()) {
+				calls.Add(1)
+				p, release := reserveLoopbackPort(t)
+				triedPort = p
+				return p, release
+			},
+		)
+		if b != nil {
+			_ = b.Close(context.Background())
+			t.Fatal("expected nil backend on unrelated pre-bind child exit 42")
+		}
+		if err == nil {
+			t.Fatal("expected error on unrelated pre-bind child exit 42")
+		}
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("startup attempts = %d, want 1 (must not retry unrelated pre-bind exit)", got)
+		}
+		msg := err.Error()
+		for _, want := range []string{
+			"attempt=1",
+			fmt.Sprintf("port=%d", triedPort),
+			"pid=",
+			"running=false",
+			"collision=false",
+			"cause=child_exited",
+		} {
+			if !strings.Contains(msg, want) {
+				t.Fatalf("failure diagnostic = %q, missing %q", msg, want)
+			}
+		}
+		activeLoopbackPortsMu.Lock()
+		_, stillReserved := activeLoopbackPorts[triedPort]
+		activeLoopbackPortsMu.Unlock()
+		if stillReserved {
+			t.Fatalf("port %d remained reserved in activeLoopbackPorts after fatal attempt 1 failure", triedPort)
+		}
+	})
+
+	t.Run("confirmed_addr_in_use_raw_tcp_listener_retries_and_succeeds", func(t *testing.T) {
+		rawLn, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen raw tcp blocker: %v", err)
+		}
+		defer func() { _ = rawLn.Close() }()
+		blockedPort := rawLn.Addr().(*net.TCPAddr).Port
+
+		var calls atomic.Int32
+		b, err := tryStartFakeManagedOMLXBackendEnv(
+			t,
+			map[string]string{"GORACE": "atexit_sleep_ms=0"},
+			func() (int, func()) {
+				if calls.Add(1) == 1 {
+					return blockedPort, nil
+				}
+				return reserveLoopbackPort(t)
+			},
+		)
+		if err != nil {
+			t.Fatalf("expected retry past raw TCP EADDRINUSE blocker to succeed, got: %v", err)
+		}
+		if got := calls.Load(); got != 2 {
+			t.Fatalf("startup attempts = %d, want 2 (retry past confirmed addr_in_use)", got)
+		}
+		if b.Config().Port == blockedPort {
+			t.Fatalf("backend kept raw-TCP-occupied port %d", blockedPort)
+		}
+		b.mu.Lock()
+		ownPID := 0
+		if b.cmd != nil && b.cmd.Process != nil {
+			ownPID = b.cmd.Process.Pid
+		}
+		ownKey := b.apiKey
+		b.mu.Unlock()
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		gotPID, gotKey, _, _, ok := fakeOMLXSettingsIdentity(ctx, b.BaseURL())
+		if !ok || gotPID != ownPID || gotKey != ownKey {
+			t.Fatalf("settings identity = (pid=%d key=%q ok=%v), want (pid=%d key=%q ok=true)",
+				gotPID, gotKey, ok, ownPID, ownKey)
+		}
+	})
+
+	t.Run("missing_pid_and_addr_in_use_classifier_controls", func(t *testing.T) {
+		b, err := NewOMLXBackend(OMLXConfig{
+			BinaryPath:       "/nonexistent/omlx",
+			BasePath:         t.TempDir(),
+			ModelDir:         t.TempDir(),
+			Host:             "127.0.0.1",
+			Port:             freeLoopbackPort(t),
+			NoHFCache:        true,
+			TotalMemoryBytes: 24 << 30,
+		})
+		if err != nil {
+			t.Fatalf("NewOMLXBackend: %v", err)
+		}
+		// Simulate running backend with missing PID (expectedPID == 0): must never report collision=true.
+		b.mu.Lock()
+		b.running = true
+		b.mu.Unlock()
+		ready, collision, running, cause := waitFakeManagedOMLXReady(b, nil, 0, "k", filepath.Join(t.TempDir(), "missing.txt"), time.Second)
+		if ready || collision || !running || !strings.Contains(cause, "missing_child_pid") {
+			t.Fatalf("missing PID result = (ready=%t collision=%t running=%t cause=%q), want (false, false, true, missing_child_pid)",
+				ready, collision, running, cause)
+		}
+		// Simulate exited backend without addr_in_use status: must never report collision=true.
+		b.mu.Lock()
+		b.running = false
+		b.mu.Unlock()
+		ready, collision, running, cause = waitFakeManagedOMLXReady(b, nil, 12345, "k", filepath.Join(t.TempDir(), "empty.txt"), time.Second)
+		if ready || collision || running || !strings.Contains(cause, "child_exited") {
+			t.Fatalf("exited without addr_in_use result = (ready=%t collision=%t running=%t cause=%q), want (false, false, false, child_exited)",
+				ready, collision, running, cause)
+		}
+
+		for _, tc := range []struct {
+			name string
+			err  error
+			want bool
+		}{
+			{name: "posix_eaddrinuse", err: syscall.EADDRINUSE, want: true},
+			{name: "windows_wsaeaddrinuse", err: syscall.Errno(10048), want: true},
+			{name: "text_address_already_in_use", err: errors.New("listen tcp 127.0.0.1:9999: bind: address already in use"), want: true},
+			{name: "text_windows_socket_usage", err: errors.New("listen tcp 127.0.0.1:9999: bind: Only one usage of each socket address (protocol/network address/port) is normally permitted."), want: true},
+			{name: "permission_denied", err: syscall.EACCES, want: false},
+			{name: "unrelated_error", err: errors.New("listen tcp: permission denied"), want: false},
+		} {
+			if got := isFakeOMLXAddrInUseErr(tc.err); got != tc.want {
+				t.Fatalf("isFakeOMLXAddrInUseErr(%s) = %t, want %t", tc.name, got, tc.want)
 			}
 		}
 	})
