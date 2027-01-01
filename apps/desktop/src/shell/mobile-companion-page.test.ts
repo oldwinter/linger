@@ -1091,4 +1091,36 @@ describe("mobile-companion.html UX, accessibility, security, and dark mode", () 
       expect(consoleErrorSpy).not.toHaveBeenCalled();
     },
   );
+
+  it.each(["en", "zh-CN"] as const)(
+    "ignores malformed pushed states and filters null devices (%s)",
+    async (language) => {
+      const mounted = await mountPage({ language });
+      const errors: unknown[] = [];
+      const onError = (event: ErrorEvent) =>
+        errors.push(event.error ?? event.message);
+      window.addEventListener("error", onError);
+      const push = mounted.pushState as unknown as (state: unknown) => void;
+      for (const malformed of [
+        null,
+        [null],
+        { bad: true },
+        { config: null, devices: [] },
+      ]) {
+        expect(() => push(malformed)).not.toThrow();
+      }
+      expect(() =>
+        (document.getElementById("refresh-btn") as HTMLButtonElement).click(),
+      ).not.toThrow();
+      await flushMicrotasks();
+      expect(
+        (document.getElementById("toggle-enabled") as HTMLInputElement)
+          .disabled,
+      ).toBe(false);
+      expect(() => push(makeState({ devices: [null as never] }))).not.toThrow();
+      expect(document.getElementById("devices-count")?.textContent).toBe("0");
+      window.removeEventListener("error", onError);
+      expect(errors).toEqual([]);
+    },
+  );
 });
