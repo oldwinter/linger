@@ -110,14 +110,37 @@ export function isTokenSavingPresetActive(
   });
 }
 
-function defaultModelForRuntime(
-  runtime: LocalComputer["runtimes"][number] | undefined,
-): string {
-  const models = Array.isArray(runtime?.models) ? runtime.models : [];
-  const defaultModel = models.find((item) => item.is_default && item.id.trim());
+type RuntimeEntry = LocalComputer["runtimes"][number];
+type RuntimeModelEntry = RuntimeEntry["models"][number];
+
+function safeRuntimes(computer: LocalComputer | undefined): RuntimeEntry[] {
+  if (!Array.isArray(computer?.runtimes)) return [];
+  return computer.runtimes.filter(
+    (runtime): runtime is RuntimeEntry =>
+      Boolean(runtime) &&
+      typeof runtime === "object" &&
+      typeof runtime.type === "string",
+  );
+}
+
+function safeRuntimeModels(
+  runtime: RuntimeEntry | undefined,
+): RuntimeModelEntry[] {
+  if (!Array.isArray(runtime?.models)) return [];
+  return runtime.models.filter(
+    (item): item is RuntimeModelEntry =>
+      Boolean(item) &&
+      typeof item === "object" &&
+      typeof item.id === "string" &&
+      item.id.trim().length > 0,
+  );
+}
+
+function defaultModelForRuntime(runtime: RuntimeEntry | undefined): string {
+  const models = safeRuntimeModels(runtime);
+  const defaultModel = models.find((item) => item.is_default === true);
   if (defaultModel) return defaultModel.id;
-  const firstModel = models.find((item) => item.id.trim());
-  return firstModel?.id ?? RUNTIME_DEFAULT_SENTINEL;
+  return models[0]?.id ?? RUNTIME_DEFAULT_SENTINEL;
 }
 
 function pickDefaultPresetDraft(
@@ -127,7 +150,7 @@ function pickDefaultPresetDraft(
   // (local oMLX / Ollama / LM Studio or Pi BYOK), then any ready runtime.
   for (const computer of computers) {
     if (computer.status !== "online") continue;
-    const readyPi = (computer.runtimes ?? []).find(
+    const readyPi = safeRuntimes(computer).find(
       (runtime) => runtime.type === "pi" && runtime.status === "ready",
     );
     if (readyPi) {
@@ -140,9 +163,10 @@ function pickDefaultPresetDraft(
   }
   const fallbackComputer =
     computers.find((computer) => computer.status === "online") ?? computers[0];
+  const fallbackRuntimes = safeRuntimes(fallbackComputer);
   const fallbackRuntime =
-    fallbackComputer?.runtimes.find((runtime) => runtime.status === "ready") ??
-    fallbackComputer?.runtimes[0];
+    fallbackRuntimes.find((runtime) => runtime.status === "ready") ??
+    fallbackRuntimes[0];
   return {
     computerId: fallbackComputer?.computer_id ?? "",
     model: defaultModelForRuntime(fallbackRuntime),
@@ -211,12 +235,10 @@ export function TokenSavingPresetCard({
     draft.runtimeType,
     t,
   );
-  const selectedRuntime = (selectedComputer?.runtimes ?? []).find(
+  const selectedRuntime = safeRuntimes(selectedComputer).find(
     (runtime) => runtime.type === draft.runtimeType,
   );
-  const discoveredModels = Array.isArray(selectedRuntime?.models)
-    ? selectedRuntime.models
-    : [];
+  const discoveredModels = safeRuntimeModels(selectedRuntime);
   const hasSelectedModel =
     draft.model === RUNTIME_DEFAULT_SENTINEL ||
     discoveredModels.some((model) => model.id === draft.model);
@@ -232,8 +254,12 @@ export function TokenSavingPresetCard({
   const defaultModelLabel = isSimple
     ? t(m.runtimeDefaultModelSimple)
     : t(m.runtimeDefaultModel);
+  const selectedModelLabel =
+    typeof selectedModelMeta?.label === "string"
+      ? selectedModelMeta.label.trim()
+      : "";
   const effectiveModelLabel =
-    selectedModelMeta?.label?.trim() || effectiveModelId || defaultModelLabel;
+    selectedModelLabel || effectiveModelId || defaultModelLabel;
   const localModelSelected = isLocalPiTarget(
     draft.runtimeType,
     effectiveModelId,
@@ -332,9 +358,7 @@ export function TokenSavingPresetCard({
     const nextComputer = computers.find(
       (computer) => computer.computer_id === nextComputerId,
     );
-    const nextRuntimes = Array.isArray(nextComputer?.runtimes)
-      ? nextComputer.runtimes
-      : [];
+    const nextRuntimes = safeRuntimes(nextComputer);
     const keepsRuntime = nextRuntimes.some(
       (runtime) => runtime.type === draft.runtimeType,
     );
@@ -356,7 +380,7 @@ export function TokenSavingPresetCard({
 
   function handleRuntimeChange(nextRuntimeValue: string) {
     const nextRuntimeType = nextRuntimeValue as TeamHubLocalRuntimeType;
-    const nextRuntime = (selectedComputer?.runtimes ?? []).find(
+    const nextRuntime = safeRuntimes(selectedComputer).find(
       (runtime) => runtime.type === nextRuntimeType,
     );
     setCustomDraft({
@@ -581,7 +605,8 @@ export function TokenSavingPresetCard({
             </SelectItem>
             {discoveredModels.map((model) => (
               <SelectItem key={model.id} value={model.id}>
-                {model.label || model.id}
+                {(typeof model.label === "string" && model.label.trim()) ||
+                  model.id}
               </SelectItem>
             ))}
             {!hasSelectedModel ? (

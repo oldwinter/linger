@@ -228,7 +228,8 @@ const EXACT_CLOUD_TEMPERATURE_MAX_BY_MODEL: Readonly<Record<string, number>> = {
 };
 
 function canonicalModelBasenameLower(modelId?: string): string {
-  const trimmed = modelId?.trim().toLowerCase() ?? "";
+  const trimmed =
+    typeof modelId === "string" ? modelId.trim().toLowerCase() : "";
   if (!trimmed) return "";
   const slashIdx = trimmed.lastIndexOf("/");
   return slashIdx >= 0 && slashIdx < trimmed.length - 1
@@ -447,14 +448,14 @@ function modelNameCandidates(
   modelLabel?: string,
 ): readonly string[] {
   const candidates: string[] = [];
-  const trimmedId = modelId?.trim() ?? "";
+  const trimmedId = typeof modelId === "string" ? modelId.trim() : "";
   if (trimmedId) {
     const slashIdx = trimmedId.lastIndexOf("/");
     if (slashIdx >= 0 && slashIdx < trimmedId.length - 1) {
       candidates.push(trimmedId.slice(slashIdx + 1));
     }
   }
-  const trimmedLabel = modelLabel?.trim() ?? "";
+  const trimmedLabel = typeof modelLabel === "string" ? modelLabel.trim() : "";
   if (trimmedLabel) {
     candidates.push(trimmedLabel);
   }
@@ -590,7 +591,7 @@ export function isTrustedLocalModelTarget(
 ): boolean {
   if (runtimeType !== "pi") return false;
   if (modelLink === "subscription") return false;
-  const trimmed = modelId?.trim() ?? "";
+  const trimmed = typeof modelId === "string" ? modelId.trim() : "";
   if (!trimmed || trimmed === "__runtime_default__") return false;
   const source = managedPiModelSource(trimmed);
   if (source === "byok") return false;
@@ -624,7 +625,7 @@ export function isLocalModelTarget(
  * Strictly evaluates canonical `modelId` only (never display labels).
  */
 export function isFixedTemperatureReasoningModel(modelId?: string): boolean {
-  const canonical = modelId?.trim();
+  const canonical = typeof modelId === "string" ? modelId.trim() : "";
   if (!canonical) return false;
   return FIXED_TEMPERATURE_REASONING_MODEL_PATTERN.test(canonical);
 }
@@ -640,7 +641,7 @@ export function isFixedTemperatureReasoningModel(modelId?: string): boolean {
 export function resolveCloudTemperatureMax(
   modelId?: string,
 ): number | undefined {
-  const canonical = modelId?.trim();
+  const canonical = typeof modelId === "string" ? modelId.trim() : "";
   if (!canonical || isFixedTemperatureReasoningModel(canonical)) {
     return undefined;
   }
@@ -666,7 +667,9 @@ export function isKnownTemperatureCapableCloudModel(modelId?: string): boolean {
 export function normalizeAllowedReasoningEfforts(
   allowedEfforts?: readonly string[],
 ): readonly BackgroundReasoningEffort[] | undefined {
-  if (!allowedEfforts || allowedEfforts.length === 0) return undefined;
+  if (!Array.isArray(allowedEfforts) || allowedEfforts.length === 0) {
+    return undefined;
+  }
   const order: readonly BackgroundReasoningEffort[] = [
     "none",
     "low",
@@ -675,6 +678,7 @@ export function normalizeAllowedReasoningEfforts(
   ];
   const present = new Set<BackgroundReasoningEffort>();
   for (const entry of allowedEfforts) {
+    if (typeof entry !== "string") continue;
     const normalized = entry.trim().toLowerCase();
     if (normalized === "off" || normalized === "none") {
       present.add("none");

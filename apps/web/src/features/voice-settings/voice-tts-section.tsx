@@ -47,6 +47,7 @@ import {
   sortLocalTtsVoices,
   resolveSelectedTtsModel,
   ttsActionErrorCopy,
+  ttsRuntimeErrorCopy,
 } from "./voice-tts-copy";
 import { TtsModelDialogs, VoiceTtsModelRow } from "./voice-tts-model-row";
 import {
@@ -644,7 +645,7 @@ export function VoiceTtsSection({
               // A model carrying its own error already shows it on its row.
               <div className="mb-2.5">
                 <FormFeedback tone="danger">
-                  {ttsRuntime?.fallback_detail || t(m.statusLoadFailed)}
+                  {ttsRuntimeErrorCopy(ttsRuntime?.fallback_reason, t)}
                 </FormFeedback>
               </div>
             ) : null}

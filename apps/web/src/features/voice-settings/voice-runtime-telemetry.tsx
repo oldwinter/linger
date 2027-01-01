@@ -81,6 +81,9 @@ function effectiveDeviceLabel(
 }
 
 function formatIdleDuration(seconds: number): string {
+  if (typeof seconds !== "number" || !Number.isFinite(seconds) || seconds < 0) {
+    return "";
+  }
   const safe = Math.max(0, Math.round(seconds));
   if (safe < 60) return `${safe}s`;
   const mins = Math.floor(safe / 60);
@@ -113,12 +116,20 @@ export function VoiceRuntimeTelemetryBar({
     runtime.state === "loaded" ||
     runtime.state === "loading" ||
     runtime.state === "standby";
+  const keepLoadedSeconds =
+    typeof runtime.keep_loaded_seconds === "number" &&
+    Number.isFinite(runtime.keep_loaded_seconds)
+      ? runtime.keep_loaded_seconds
+      : 0;
+  const idleRemainingSeconds =
+    typeof runtime.idle_remaining_seconds === "number" &&
+    Number.isFinite(runtime.idle_remaining_seconds) &&
+    runtime.idle_remaining_seconds >= 0
+      ? runtime.idle_remaining_seconds
+      : undefined;
   const hasCountdown =
-    runtime.keep_loaded_seconds < 0 ||
-    (runtime.keep_loaded_seconds > 0 &&
-      runtime.idle_remaining_seconds !== undefined &&
-      runtime.idle_remaining_seconds !== null &&
-      runtime.idle_remaining_seconds >= 0);
+    keepLoadedSeconds < 0 ||
+    (keepLoadedSeconds > 0 && idleRemainingSeconds !== undefined);
 
   if (!deviceLabel && !hasMemory && !isActiveState && !hasCountdown) {
     return null;
@@ -141,13 +152,13 @@ export function VoiceRuntimeTelemetryBar({
         ? "danger"
         : "neutral";
 
-  const isPinned = runtime.keep_loaded_seconds < 0;
+  const isPinned = keepLoadedSeconds < 0;
   const idleText = isPinned
     ? t(m.runtimeKeepLoadedPinned)
-    : runtime.keep_loaded_seconds === 0
+    : keepLoadedSeconds === 0
       ? t(m.runtimeKeepLoadedImmediate)
-      : runtime.idle_remaining_seconds != null
-        ? formatIdleDuration(runtime.idle_remaining_seconds)
+      : idleRemainingSeconds !== undefined
+        ? formatIdleDuration(idleRemainingSeconds)
         : undefined;
 
   return (
@@ -198,8 +209,7 @@ export function VoiceRuntimeTelemetryBar({
         ) : null}
 
         {isPinned ||
-        (runtime.keep_loaded_seconds > 0 &&
-          runtime.idle_remaining_seconds != null) ? (
+        (keepLoadedSeconds > 0 && idleRemainingSeconds !== undefined) ? (
           <CountdownRing
             ariaLabel={
               isPinned
@@ -208,11 +218,11 @@ export function VoiceRuntimeTelemetryBar({
             }
             displayText={idleText}
             pinned={isPinned}
-            remainingSeconds={runtime.idle_remaining_seconds}
+            remainingSeconds={idleRemainingSeconds}
             size={20}
-            totalSeconds={runtime.keep_loaded_seconds}
+            totalSeconds={keepLoadedSeconds}
           />
-        ) : runtime.keep_loaded_seconds === 0 && isActiveState ? (
+        ) : keepLoadedSeconds === 0 && isActiveState ? (
           <span className="town-badge town-badge-neutral">
             {t(m.runtimeKeepLoadedImmediate)}
           </span>

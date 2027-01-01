@@ -13,7 +13,10 @@ import {
   normalizeLocalTtsVoices,
 } from "./voice-inventory-normalize";
 import { voiceSettingsMessages as m } from "./voice-settings.messages";
-import { fallbackReasonCopy } from "./voice-speech-copy";
+import {
+  fallbackReasonCopy,
+  knownFallbackReasonCopy,
+} from "./voice-speech-copy";
 
 type KnownTtsErrorCode =
   | TeamHubLocalTtsErrorCode
@@ -59,6 +62,21 @@ export function ttsFallbackReasonCopy(
     return t(m.ttsFallbackYieldedToStt);
   }
   return fallbackReasonCopy(reason, t);
+}
+
+/**
+ * Maps a structured TTS runtime fallback_reason to safe localized error copy,
+ * falling back to `statusLoadFailed` for unrecognized or missing reasons.
+ * Raw daemon `fallback_detail` strings are never surfaced in the UI.
+ */
+export function ttsRuntimeErrorCopy(
+  reason: TeamHubLocalTtsFallbackReason | undefined,
+  t: Translate,
+): string {
+  if (reason === "yielded_to_stt") {
+    return t(m.ttsFallbackYieldedToStt);
+  }
+  return knownFallbackReasonCopy(reason, t) ?? t(m.statusLoadFailed);
 }
 
 export function ttsActionErrorCopy(

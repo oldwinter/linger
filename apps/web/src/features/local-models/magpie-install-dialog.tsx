@@ -1,5 +1,5 @@
 import { ArrowUpRight01Icon } from "@hugeicons/core-free-icons";
-import { useEffect, useId, useMemo, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 
 import { isDesktopShell } from "@/app/desktop-shell";
 import { Button } from "@/components/ui/button";
@@ -10,9 +10,11 @@ import { commonMessages } from "@/i18n/common.messages";
 import type { Translate } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
+import { useScopedActionLock } from "@/lib/use-scoped-action-lock";
 
 import {
   canUseDesktopHomebrewInstall,
+  type DesktopLocalGatewayInstallResult,
   type DesktopLocalGatewayInstallSpec,
   getDefaultMagpieInstallSpec,
   getDesktopLocalGatewayApi,
@@ -58,15 +60,19 @@ function disclosureCopy(
 }
 
 export function MagpieInstallDialog({
+  computerId,
   isLocalDesktop,
   onClose,
   onStartedWaiting,
   status,
+  tenantId,
 }: {
+  readonly computerId?: string;
   readonly isLocalDesktop: boolean;
   readonly onClose: () => void;
   readonly onStartedWaiting: () => void;
   readonly status: LocalGatewayStatus | undefined;
+  readonly tenantId?: string;
 }) {
   const t = useT();
   const desktopApi = useMemo(
@@ -79,7 +85,29 @@ export function MagpieInstallDialog({
   );
   const inDesktopViewingRemote = isDesktopShell() && !isLocalDesktop;
 
+  const lockTenantId = tenantId ?? "magpie-install";
+  const lockScopeId = `${computerId ?? ""}:${isLocalDesktop ? "desktop" : "web"}`;
+  const scopeKey = `${lockTenantId}\0${lockScopeId}`;
+  const installLock = useScopedActionLock(lockTenantId, lockScopeId);
+  const mountedRef = useRef(false);
+  const scopeGenerationRef = useRef(0);
+  const activeScopeKeyRef = useRef<string | null>(null);
+  const activeRequestSeqRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    activeScopeKeyRef.current = scopeKey;
+    scopeGenerationRef.current += 1;
+    activeRequestSeqRef.current = null;
+    return () => {
+      mountedRef.current = false;
+      scopeGenerationRef.current += 1;
+      activeRequestSeqRef.current = null;
+    };
+  }, [scopeKey]);
+
   const disclosureIdPrefix = useId();
+  const [stateScopeKey, setStateScopeKey] = useState(scopeKey);
   const [desktopSpec, setDesktopSpec] =
     useState<DesktopLocalGatewayInstallSpec | null>(null);
   const [acknowledged, setAcknowledged] = useState<
@@ -91,6 +119,12 @@ export function MagpieInstallDialog({
   });
   const [installing, setInstalling] = useState(false);
   const [feedback, setFeedback] = useState<string | null>(null);
+
+  if (stateScopeKey !== scopeKey) {
+    setStateScopeKey(scopeKey);
+    setInstalling(false);
+    setFeedback(null);
+  }
 
   useEffect(() => {
     if (!desktopApi) return;
@@ -135,65 +169,168 @@ export function MagpieInstallDialog({
     (id) => acknowledged[id],
   );
 
+  function beginScopedRequest() {
+    const token = installLock.tryAcquire(lockTenantId, lockScopeId, "install");
+    if (!token) return null;
+    if (activeScopeKeyRef.current !== scopeKey) {
+      activeScopeKeyRef.current = scopeKey;
+      scopeGenerationRef.current += 1;
+    }
+    const generation = scopeGenerationRef.current;
+    activeRequestSeqRef.current = token.seq;
+    return {
+      generation,
+      scopeAtStart: scopeKey,
+      seq: token.seq,
+    };
+  }
+
+  function isCurrentRequest(
+    generation: number,
+    requestSeq: number,
+    scopeAtStart: string,
+  ): boolean {
+    return (
+      mountedRef.current &&
+      activeScopeKeyRef.current === scopeAtStart &&
+      scopeGenerationRef.current === generation &&
+      activeRequestSeqRef.current === requestSeq
+    );
+  }
+
+  function releaseLockDeferred(requestSeq: number) {
+    queueMicrotask(() => {
+      installLock.release(requestSeq, "install");
+      if (activeRequestSeqRef.current === requestSeq) {
+        activeRequestSeqRef.current = null;
+      }
+    });
+  }
+
   async function runHomebrewInstall() {
     if (!desktopApi || !canBrew || !allAcknowledged || installing) return;
+    const req = beginScopedRequest();
+    if (!req) return;
     setInstalling(true);
     setFeedback(null);
+    let threwSynchronously = false;
     try {
-      const result = await desktopApi.installMagpie({
-        acknowledgedDisclosures: [...REQUIRED_MAGPIE_DISCLOSURE_IDS],
-        method: "homebrew_cask",
-        sponsorConfirmed: true,
-      });
-      if (result.ok && result.status === "installed") {
+      let pending: Promise<DesktopLocalGatewayInstallResult>;
+      try {
+        pending = desktopApi.installMagpie({
+          acknowledgedDisclosures: [...REQUIRED_MAGPIE_DISCLOSURE_IDS],
+          method: "homebrew_cask",
+          sponsorConfirmed: true,
+        });
+      } catch (error) {
+        threwSynchronously = true;
+        throw error;
+      }
+      const result = await pending;
+      if (!isCurrentRequest(req.generation, req.seq, req.scopeAtStart)) return;
+      const ok = Boolean(result && typeof result === "object" && result.ok);
+      const statusValue =
+        result && typeof result === "object" ? result.status : undefined;
+      const codeValue =
+        result && typeof result === "object" ? result.code : undefined;
+      if (ok && statusValue === "installed") {
         onStartedWaiting();
         return;
       }
-      if (result.status === "cancelled") {
+      if (statusValue === "cancelled") {
         setFeedback(t(m.installCancelledNotice));
         return;
       }
-      if (result.status === "unsupported_platform") {
+      if (statusValue === "unsupported_platform") {
         setFeedback(t(m.installUnsupportedNotice));
         return;
       }
-      if (result.code === "INSTALL_ALREADY_IN_PROGRESS") {
+      if (codeValue === "INSTALL_ALREADY_IN_PROGRESS") {
         setFeedback(t(m.installInProgressNotice));
         return;
       }
       setFeedback(t(m.installFailedFallback));
     } catch {
-      setFeedback(t(m.installFailedFallback));
+      if (isCurrentRequest(req.generation, req.seq, req.scopeAtStart)) {
+        setFeedback(t(m.installFailedFallback));
+      }
     } finally {
-      setInstalling(false);
+      if (threwSynchronously) {
+        if (isCurrentRequest(req.generation, req.seq, req.scopeAtStart)) {
+          setInstalling(false);
+        }
+        releaseLockDeferred(req.seq);
+      } else {
+        installLock.release(req.seq, "install");
+        if (isCurrentRequest(req.generation, req.seq, req.scopeAtStart)) {
+          activeRequestSeqRef.current = null;
+          setInstalling(false);
+        }
+      }
     }
   }
 
   async function openOfficialReleases() {
     if (!allAcknowledged || installing) return;
+    const req = beginScopedRequest();
+    if (!req) return;
     setFeedback(null);
     if (desktopApi) {
       setInstalling(true);
+      let threwSynchronously = false;
       try {
-        const result = await desktopApi.installMagpie({
-          acknowledgedDisclosures: [...REQUIRED_MAGPIE_DISCLOSURE_IDS],
-          method: "open_releases",
-          sponsorConfirmed: true,
-        });
-        if (result.ok) {
+        let pending: Promise<DesktopLocalGatewayInstallResult>;
+        try {
+          pending = desktopApi.installMagpie({
+            acknowledgedDisclosures: [...REQUIRED_MAGPIE_DISCLOSURE_IDS],
+            method: "open_releases",
+            sponsorConfirmed: true,
+          });
+        } catch (error) {
+          threwSynchronously = true;
+          throw error;
+        }
+        const result = await pending;
+        if (!isCurrentRequest(req.generation, req.seq, req.scopeAtStart)) {
+          return;
+        }
+        if (result && typeof result === "object" && result.ok) {
           onStartedWaiting();
           return;
         }
         setFeedback(t(m.releasesOpenFailed));
       } catch {
-        setFeedback(t(m.releasesOpenFailed));
+        if (isCurrentRequest(req.generation, req.seq, req.scopeAtStart)) {
+          setFeedback(t(m.releasesOpenFailed));
+        }
       } finally {
-        setInstalling(false);
+        if (threwSynchronously) {
+          if (isCurrentRequest(req.generation, req.seq, req.scopeAtStart)) {
+            setInstalling(false);
+          }
+          releaseLockDeferred(req.seq);
+        } else {
+          installLock.release(req.seq, "install");
+          if (isCurrentRequest(req.generation, req.seq, req.scopeAtStart)) {
+            activeRequestSeqRef.current = null;
+            setInstalling(false);
+          }
+        }
       }
       return;
     }
-    window.open(releasesUrl, "_blank", "noopener,noreferrer");
-    onStartedWaiting();
+    try {
+      window.open(releasesUrl, "_blank", "noopener,noreferrer");
+      if (isCurrentRequest(req.generation, req.seq, req.scopeAtStart)) {
+        onStartedWaiting();
+      }
+    } catch {
+      if (isCurrentRequest(req.generation, req.seq, req.scopeAtStart)) {
+        setFeedback(t(m.releasesOpenFailed));
+      }
+    } finally {
+      releaseLockDeferred(req.seq);
+    }
   }
 
   return (

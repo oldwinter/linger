@@ -7,6 +7,11 @@ import {
 } from "@tanstack/react-query";
 
 import { runtimeLabels } from "@/features/rooms/members/agent-move-target";
+import {
+  confirmSystemModelRoute,
+  normalizeSystemModelRouteList,
+  normalizeSystemModelRoutePresetResponse,
+} from "@/features/teamhub/teamhub-agent-client";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type {
@@ -111,7 +116,10 @@ export function systemModelRoutesQueryOptions(
   tenantId: string,
 ) {
   return queryOptions({
-    queryFn: () => client.listSystemModelRoutes(tenantId),
+    queryFn: async () =>
+      normalizeSystemModelRouteList(
+        await client.listSystemModelRoutes(tenantId),
+      ),
     queryKey: systemModelRoutesQueryKey(tenantId),
     retry: false,
     staleTime: 10_000,
@@ -132,18 +140,28 @@ export function useUpdateSystemModelRoute(tenantId: string) {
   const { client } = useTeamHubRuntime();
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: (variables: {
+    mutationFn: async (variables: {
       input: TeamHubUpdateSystemModelRouteRequest;
       workloadKind: TeamHubSystemWorkloadKind;
-    }) =>
-      client.putSystemModelRoute(
+    }) => {
+      const updated = await client.putSystemModelRoute(
         tenantId,
         variables.workloadKind,
         variables.input,
-      ),
+      );
+      return confirmSystemModelRoute(
+        updated,
+        variables.workloadKind,
+        variables.input,
+      );
+    },
     onMutate: (variables) => ({
       seq: advanceRouteSeq(queryClient, tenantId, variables.workloadKind),
     }),
+    onError: () =>
+      queryClient.invalidateQueries({
+        queryKey: systemModelRoutesQueryKey(tenantId),
+      }),
     onSuccess: (updated: TeamHubSystemModelRouteItem, _variables, context) => {
       if (
         context &&
@@ -177,8 +195,10 @@ export function useApplySystemModelRoutePreset(tenantId: string) {
   const { client } = useTeamHubRuntime();
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: (input: TeamHubApplySystemModelRoutePresetRequest) =>
-      client.applySystemModelRoutePreset(tenantId, input),
+    mutationFn: async (input: TeamHubApplySystemModelRoutePresetRequest) =>
+      normalizeSystemModelRoutePresetResponse(
+        await client.applySystemModelRoutePreset(tenantId, input),
+      ),
     onMutate: (input) => {
       const affected = new Set(affectedPresetWorkloads(input));
       const seqByKind = new Map<TeamHubSystemWorkloadKind, number>();

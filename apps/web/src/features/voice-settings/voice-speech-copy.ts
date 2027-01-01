@@ -67,13 +67,20 @@ export const speechUnavailableMessages: Record<
   TOOL_NOT_INSTALLED: m.unavailableToolNotInstalled,
 };
 
+export function knownFallbackReasonCopy(
+  reason: unknown,
+  t: Translate,
+): string | undefined {
+  return typeof reason === "string" && Object.hasOwn(fallbackMessages, reason)
+    ? t(fallbackMessages[reason as TeamHubLocalSpeechFallbackReason])
+    : undefined;
+}
+
 export function fallbackReasonCopy(
   reason: TeamHubLocalSpeechFallbackReason,
   t: Translate,
 ): string {
-  return typeof reason === "string" && Object.hasOwn(fallbackMessages, reason)
-    ? t(fallbackMessages[reason])
-    : t(m.fallbackUnknown);
+  return knownFallbackReasonCopy(reason, t) ?? t(m.fallbackUnknown);
 }
 
 export function speechActionErrorCopy(

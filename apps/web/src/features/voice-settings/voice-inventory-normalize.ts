@@ -51,6 +51,16 @@ export function normalizeLocalTtsVoices(
   return out;
 }
 
+function asFinite(value: unknown, fallback = 0): number {
+  return typeof value === "number" && Number.isFinite(value) ? value : fallback;
+}
+
+function asOptionalFiniteNonNeg(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0
+    ? value
+    : undefined;
+}
+
 function normalizeVoiceRuntime<
   TRuntime extends TeamHubLocalSpeechRuntime | TeamHubLocalTtsRuntime,
 >(raw: unknown): TRuntime | undefined {
@@ -58,8 +68,10 @@ function normalizeVoiceRuntime<
   const activeModel = asOptionalTrimmed(raw.active_model);
   const effectiveDevice = asOptionalTrimmed(raw.effective_device);
   const engine = asOptionalTrimmed(raw.engine);
-  const fallbackDetail = asOptionalTrimmed(raw.fallback_detail);
   const fallbackReason = asOptionalTrimmed(raw.fallback_reason);
+  const idleRemainingSeconds = asOptionalFiniteNonNeg(
+    raw.idle_remaining_seconds,
+  );
   const requestedDevice = asOptionalTrimmed(raw.requested_device);
   return {
     ...(raw as unknown as TRuntime),
@@ -71,12 +83,14 @@ function normalizeVoiceRuntime<
       ? { effective_device: effectiveDevice as TRuntime["effective_device"] }
       : { effective_device: undefined }),
     ...(engine !== undefined ? { engine } : { engine: undefined }),
-    ...(fallbackDetail !== undefined
-      ? { fallback_detail: fallbackDetail }
-      : { fallback_detail: undefined }),
+    // Strip raw daemon/sidecar fallback_detail so host paths, Unix socket
+    // addresses, and raw stack traces never reach the UI layer.
+    fallback_detail: undefined,
     ...(fallbackReason !== undefined
       ? { fallback_reason: fallbackReason as TRuntime["fallback_reason"] }
       : { fallback_reason: undefined }),
+    idle_remaining_seconds: idleRemainingSeconds,
+    keep_loaded_seconds: asFinite(raw.keep_loaded_seconds),
     ram_used_bytes: asFiniteNonNeg(raw.ram_used_bytes),
     ...(requestedDevice !== undefined
       ? { requested_device: requestedDevice as TRuntime["requested_device"] }
