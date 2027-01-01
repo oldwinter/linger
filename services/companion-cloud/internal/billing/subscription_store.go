@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -223,8 +224,7 @@ func selectSubscriptionByColumnSQL(column, forUpdateSuffix string) string {
 		 FROM subscriptions
 		 WHERE provider = ? AND %s = ?
 		   AND status NOT IN ('refunded', 'expired')
-		 ORDER BY updated_at DESC
-		 LIMIT 2%s`,
+		 ORDER BY id ASC%s`,
 		column,
 		forUpdateSuffix,
 	)
@@ -240,8 +240,7 @@ func selectTerminalSubscriptionByColumnSQL(column, forUpdateSuffix string) strin
 		 FROM subscriptions
 		 WHERE provider = ? AND %s = ?
 		   AND status IN ('refunded', 'expired')
-		 ORDER BY updated_at DESC
-		 LIMIT 2%s`,
+		 ORDER BY id ASC%s`,
 		column,
 		forUpdateSuffix,
 	)
@@ -297,20 +296,164 @@ func querySubscriptionsByQueryTx(ctx context.Context, tx *storage.Tx, query, pro
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
 
 	var matches []*existingSubscription
 	for rows.Next() {
 		rec, scanErr := scanSubscriptionRow(rows)
 		if scanErr != nil {
+			_ = rows.Close()
 			return nil, scanErr
 		}
 		matches = append(matches, rec)
 	}
 	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, err
+	}
+	if err := rows.Close(); err != nil {
 		return nil, err
 	}
 	return matches, nil
+}
+
+func collectSubscriptionUserIDsByColumnTx(ctx context.Context, tx *storage.Tx, provider, column, value string, seen map[string]struct{}) error {
+	trimmed := strings.TrimSpace(value)
+	if trimmed == "" {
+		return nil
+	}
+	query := fmt.Sprintf(
+		`SELECT DISTINCT user_id FROM subscriptions WHERE provider = ? AND %s = ?`,
+		column,
+	)
+	rows, err := tx.Query(ctx, query, provider, trimmed)
+	if err != nil {
+		return err
+	}
+	for rows.Next() {
+		var uid string
+		if scanErr := rows.Scan(&uid); scanErr != nil {
+			_ = rows.Close()
+			return scanErr
+		}
+		if uid = strings.TrimSpace(uid); uid != "" {
+			seen[uid] = struct{}{}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	return rows.Close()
+}
+
+// collectCandidateUserIDsForEventTx performs unlocked read-only discovery of
+// every user_id that an event may touch so HandleWebhook can acquire row locks
+// in the global companion-cloud order: users(id ASC) -> subscriptions(id ASC).
+func collectCandidateUserIDsForEventTx(ctx context.Context, tx *storage.Tx, event *WebhookEvent, extraUserIDs []string) ([]string, error) {
+	seen := make(map[string]struct{}, 4)
+	if uid := strings.TrimSpace(event.UserID); uid != "" {
+		seen[uid] = struct{}{}
+	}
+	for _, uid := range extraUserIDs {
+		if uid = strings.TrimSpace(uid); uid != "" {
+			seen[uid] = struct{}{}
+		}
+	}
+
+	if subID := strings.TrimSpace(event.SubscriptionID); subID != "" {
+		if err := collectSubscriptionUserIDsByColumnTx(ctx, tx, event.Provider, "external_id", subID, seen); err != nil {
+			return nil, err
+		}
+	} else {
+		if !event.IsStateTransition {
+			if err := collectSubscriptionUserIDsByColumnTx(ctx, tx, event.Provider, "external_id", event.ExternalID, seen); err != nil {
+				return nil, err
+			}
+		}
+		linkageChecks := []struct {
+			column string
+			value  string
+		}{
+			{column: "latest_charge_id", value: event.ChargeID},
+			{column: "latest_payment_intent_id", value: event.PaymentIntentID},
+			{column: "latest_invoice_id", value: event.InvoiceID},
+			{column: "latest_order_id", value: event.OrderID},
+		}
+		for _, check := range linkageChecks {
+			if err := collectSubscriptionUserIDsByColumnTx(ctx, tx, event.Provider, check.column, check.value, seen); err != nil {
+				return nil, err
+			}
+		}
+		if canFallbackToCustomerID(event) {
+			if err := collectSubscriptionUserIDsByColumnTx(ctx, tx, event.Provider, "provider_customer_id", event.CustomerID, seen); err != nil {
+				return nil, err
+			}
+		}
+	}
+
+	if len(seen) == 0 {
+		return nil, nil
+	}
+	out := make([]string, 0, len(seen))
+	for uid := range seen {
+		out = append(out, uid)
+	}
+	sort.Strings(out)
+	return out, nil
+}
+
+// lockUsersOrderedTx locks the specified user rows in strictly ascending id
+// order (matching companion-cloud's global users -> child-table lock DAG).
+func lockUsersOrderedTx(ctx context.Context, tx *storage.Tx, userIDs []string) (map[string]bool, error) {
+	locked := make(map[string]bool, len(userIDs))
+	if len(userIDs) == 0 {
+		return locked, nil
+	}
+	sorted := make([]string, 0, len(userIDs))
+	seen := make(map[string]struct{}, len(userIDs))
+	for _, uid := range userIDs {
+		uid = strings.TrimSpace(uid)
+		if uid == "" {
+			continue
+		}
+		if _, dup := seen[uid]; dup {
+			continue
+		}
+		seen[uid] = struct{}{}
+		sorted = append(sorted, uid)
+	}
+	if len(sorted) == 0 {
+		return locked, nil
+	}
+	sort.Strings(sorted)
+
+	placeholders := make([]string, len(sorted))
+	args := make([]any, len(sorted))
+	for i, uid := range sorted {
+		placeholders[i] = "?"
+		args[i] = uid
+	}
+	query := `SELECT id FROM users WHERE id IN (` + strings.Join(placeholders, ", ") + `) ORDER BY id ASC` + tx.ForUpdateSuffix()
+	rows, err := tx.Query(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	for rows.Next() {
+		var id string
+		if scanErr := rows.Scan(&id); scanErr != nil {
+			_ = rows.Close()
+			return nil, scanErr
+		}
+		locked[id] = true
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, err
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	return locked, nil
 }
 
 func loadUniqueSubscriptionByColumnTx(ctx context.Context, tx *storage.Tx, provider, column, value string) (*existingSubscription, bool, error) {
@@ -318,8 +461,9 @@ func loadUniqueSubscriptionByColumnTx(ctx context.Context, tx *storage.Tx, provi
 	if trimmed == "" {
 		return nil, false, nil
 	}
-	// Filter non-terminal rows directly in SQL before LIMIT 2 so terminal rows
-	// never hide a second active subscription or crowd out the sole active one.
+	// Lock all non-terminal candidate rows deterministically by immutable primary
+	// key (ORDER BY id ASC FOR UPDATE) so concurrent updates to mutable columns
+	// such as updated_at can never invert row-lock acquisition order.
 	nonTerminal, err := querySubscriptionsByQueryTx(ctx, tx, selectSubscriptionByColumnSQL(column, tx.ForUpdateSuffix()), provider, trimmed)
 	if err != nil {
 		return nil, false, err
@@ -655,13 +799,12 @@ func syncUserPlanTx(ctx context.Context, tx *storage.Tx, userID string, now time
 		`SELECT plan, status, current_period_end, grace_until, updated_at
 		 FROM subscriptions
 		 WHERE user_id = ?
-		 ORDER BY updated_at DESC`,
+		 ORDER BY id ASC`,
 		userID,
 	)
 	if err != nil {
 		return err
 	}
-	defer rows.Close()
 
 	bestPlan := config.PlanFree
 	for rows.Next() {
@@ -673,6 +816,7 @@ func syncUserPlanTx(ctx context.Context, tx *storage.Tx, userID string, now time
 			updatedAtStr sql.NullString
 		)
 		if scanErr := rows.Scan(&plan, &status, &periodEndStr, &graceStr, &updatedAtStr); scanErr != nil {
+			_ = rows.Close()
 			return scanErr
 		}
 		effPlan, _ := evaluateEffectiveSubscriptionState(
@@ -689,6 +833,10 @@ func syncUserPlanTx(ctx context.Context, tx *storage.Tx, userID string, now time
 		}
 	}
 	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	if err := rows.Close(); err != nil {
 		return err
 	}
 

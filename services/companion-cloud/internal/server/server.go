@@ -96,7 +96,7 @@ func New(ctx context.Context, cfg config.Config) (*App, error) {
 		txtResolver = gardenhost.NewUDPResolver(cfg.DNSResolverAddr)
 	}
 	gardenSvc := gardenhost.NewService(db, blobs, cfg, txtResolver)
-	peerRelaySvc := peerrelay.NewService(db)
+	peerRelaySvc := peerrelay.NewService(db, cfg)
 
 	relaySvc, err := relay.New(relay.Options{
 		Identity:             relayID,
