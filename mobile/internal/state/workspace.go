@@ -74,6 +74,7 @@ func (s *AppStore) resetWorkspaceLocked() {
 	s.pendingQuickAsks = 0
 	s.pendingHandoffs = 0
 	s.cacheStats = cache.CacheStats{}
+	s.cacheStatsAppliedTicket = s.cacheStatsTicketGen.Add(1)
 	s.companionStatus = nil
 	s.identity = nil
 	s.tenants = nil
@@ -305,18 +306,10 @@ func (s *AppStore) bindWorkspaceSession(
 			s.roomDraftMeta = draftMeta
 			delete(s.workspaceDraftMeta, scope)
 		}
-		if pendingScrubs := s.workspacePendingCacheScrubs[scope]; len(pendingScrubs) > 0 {
-			s.pendingCacheScrubs = pendingScrubs
-			delete(s.workspacePendingCacheScrubs, scope)
-			for rid, idSet := range pendingScrubs {
-				for id := range idSet {
-					s.recordRetractedIDLocked(rid, id)
-				}
-			}
-		}
 	} else if s.identity == nil && me != nil {
 		s.advanceWorkspaceLocked()
 	}
+	s.restorePendingScrubsForScopeLocked(scope)
 	s.identity = me
 	if me != nil && seq >= s.observedIdentitySeq {
 		s.observedIdentitySeq = seq
@@ -621,9 +614,16 @@ func (s *AppStore) CacheFor(ctx context.Context) *cache.Store { return s.Session
 // RefreshCacheStats publishes queue counts only for the visit that changed them.
 // Callers notify their own observers after the rest of the mutation is complete.
 func (s *AppStore) RefreshCacheStats(ctx context.Context, session OutboxSession) {
-	if session.Cache == nil || s.SessionFor(ctx) != session {
+	if session.Cache == nil {
 		return
 	}
+	s.mu.RLock()
+	if sessionFor(ctx, s.outboxSessionLocked()) != session {
+		s.mu.RUnlock()
+		return
+	}
+	statsGuard := s.snapshotCacheStatsGuardLocked(session.Cache)
+	s.mu.RUnlock()
 	stats, err := session.Cache.Stats(ctx)
 	if err != nil {
 		return
@@ -631,8 +631,7 @@ func (s *AppStore) RefreshCacheStats(ctx context.Context, session OutboxSession)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.sameWorkspaceSessionLocked(session) {
-		s.cacheStats = stats
-		s.cacheStatsSeq++
+		s.applyCacheStatsIfCurrentLocked(statsGuard, stats)
 	}
 }
 
@@ -703,4 +702,103 @@ func (s *AppStore) acceptReplayResultNoNotify(session OutboxSession, err error) 
 func (s *AppStore) invalidateRefreshLocked() {
 	s.refreshSeq++
 	s.appliedRefreshSeq = s.refreshSeq
+}
+
+// IsBiometricLocked reports whether the app overlay is currently biometric-locked.
+func (s *AppStore) IsBiometricLocked() bool {
+	s.mu.RLock()
+	locked := s.biometricLocked
+	s.mu.RUnlock()
+	return locked
+}
+
+func (s *AppStore) setBiometricLockedLocked(locked bool) {
+	if s.biometricLocked == locked {
+		return
+	}
+	if locked && s.workspaceScope != "" {
+		s.preservePendingScrubsForScopeLocked(s.workspaceScope)
+	}
+	s.biometricLocked = locked
+	if locked {
+		s.pauseRoomOrgLocked()
+		s.recheckIdentity = s.workspaceScope != ""
+		s.liveHandoff = nil
+		if s.pushMgr != nil {
+			s.pushMgr.ResetLiveActivityState()
+		}
+	} else if s.workspaceScope != "" {
+		s.restorePendingScrubsForScopeLocked(s.workspaceScope)
+	}
+	s.invalidateRefreshLocked()
+	s.advanceWorkspaceLocked()
+}
+
+// SetBiometricLocked locks or unlocks the app overlay.
+func (s *AppStore) SetBiometricLocked(locked bool) {
+	s.mu.Lock()
+	lockScope := ""
+	if locked {
+		lockScope = s.workspaceScope
+	}
+	s.setBiometricLockedLocked(locked)
+	var (
+		unlockSession OutboxSession
+		unlockCache   *cache.Store
+	)
+	if !locked && s.workspaceScope != "" && s.cacheStore != nil {
+		unlockSession = s.outboxSessionLocked()
+		unlockCache = s.cacheStore
+	}
+	resume := !locked && s.client != nil && s.online && s.identityHostID != ""
+	ctx := s.connSessionCtx
+	if resume && ctx != nil {
+		s.beginBackgroundDrainLocked()
+	}
+	var (
+		reconcileClient *api.Client
+		reconcileGen    uint64
+		reconcileEpoch  uint64
+		reconcileCtx    context.Context
+	)
+	if !locked && !s.suspended && s.client != nil &&
+		s.phase != PhaseExpired && s.relayPendingCode == "" &&
+		s.activeRouteTier != "" && s.activeRouteTier != relaytransport.RouteLAN {
+		reconcileClient = s.client
+		reconcileGen = s.connGen
+		reconcileEpoch = s.resumeEpoch
+		if s.connSessionCtx != nil {
+			reconcileCtx = s.connSessionCtx
+		} else {
+			reconcileCtx = context.Background()
+		}
+	}
+	s.mu.Unlock()
+	if locked && lockScope != "" {
+		s.snapshotAndSyncPendingCacheScrubsFile(lockScope)
+	}
+	if !locked && unlockCache != nil {
+		s.reconcilePendingCacheScrubsOnMount(s.closeContext(), unlockSession, unlockCache)
+	}
+	if reconcileClient != nil && reconcileCtx.Err() == nil {
+		s.publishUpgradedRoute(
+			reconcileGen,
+			reconcileEpoch,
+			reconcileClient,
+			reconcileCtx,
+			reconcileCtx,
+			func() bool {
+				return reconcileCtx.Err() == nil &&
+					!s.suspendedAtomic.Load() &&
+					s.resumeEpochAtomic.Load() == reconcileEpoch
+			},
+		)
+	}
+	if resume && ctx != nil {
+		s.bgWG.Go(func() {
+			defer s.endBackgroundDrain()
+			s.resumeWorkspace(ctx)
+		})
+	}
+	s.notify()
 }

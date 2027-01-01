@@ -91,12 +91,12 @@ func (s *AppStore) ReindexCacheEmbeddings(ctx context.Context) (int, error) {
 	if err != nil {
 		return 0, err
 	}
+	s.mu.RLock()
+	statsGuard := s.snapshotCacheStatsGuardLocked(cs)
+	s.mu.RUnlock()
 	if st, sErr := cs.Stats(ctx); sErr == nil {
 		s.mu.Lock()
-		if s.cacheStore == cs {
-			s.cacheStats = st
-			s.cacheStatsSeq++
-		}
+		s.applyCacheStatsIfCurrentLocked(statsGuard, st)
 		s.mu.Unlock()
 	}
 	s.notify()
@@ -455,24 +455,25 @@ func (s *AppStore) DrainEdgeHandoffOutbox(ctx context.Context) (int, error) {
 }
 
 func (s *AppStore) refreshEdgeHandoffCount(ctx context.Context) {
-	cs := s.CacheFor(ctx)
+	s.mu.RLock()
+	cs := sessionFor(ctx, s.outboxSessionLocked()).Cache
 	if cs == nil {
+		s.mu.RUnlock()
 		return
 	}
+	statsGuard := s.snapshotCacheStatsGuardLocked(cs)
+	s.mu.RUnlock()
 	items, err := cs.ListOutboxByKind(ctx, OutboxKindEdgeHandoff)
 	if err != nil {
 		return
 	}
 	st, stErr := cs.Stats(ctx)
 	s.mu.Lock()
-	if s.cacheStore != cs {
-		s.mu.Unlock()
-		return
-	}
-	s.pendingHandoffs = countEdgeHandoffs(items, s.tenantID)
-	if stErr == nil {
-		s.cacheStats = st
-		s.cacheStatsSeq++
+	if s.isCacheStatsGuardCurrentLocked(statsGuard) {
+		s.pendingHandoffs = countEdgeHandoffs(items, s.tenantID)
+		if stErr == nil {
+			s.applyCacheStatsIfCurrentLocked(statsGuard, st)
+		}
 	}
 	s.mu.Unlock()
 }

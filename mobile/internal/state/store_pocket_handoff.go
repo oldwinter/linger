@@ -583,24 +583,25 @@ func (s *AppStore) DrainQuickAskOutbox(ctx context.Context) (int, error) {
 }
 
 func (s *AppStore) refreshQuickAskCount(ctx context.Context) {
-	cs := s.CacheFor(ctx)
+	s.mu.RLock()
+	cs := sessionFor(ctx, s.outboxSessionLocked()).Cache
 	if cs == nil {
+		s.mu.RUnlock()
 		return
 	}
+	statsGuard := s.snapshotCacheStatsGuardLocked(cs)
+	s.mu.RUnlock()
 	items, err := cs.ListOutboxByKind(ctx, OutboxKindQuickAsk)
 	if err != nil {
 		return
 	}
 	st, stErr := cs.Stats(ctx)
 	s.mu.Lock()
-	if s.cacheStore != cs {
-		s.mu.Unlock()
-		return
-	}
-	s.pendingQuickAsks = countQuickAsks(items, s.tenantID)
-	if stErr == nil {
-		s.cacheStats = st
-		s.cacheStatsSeq++
+	if s.isCacheStatsGuardCurrentLocked(statsGuard) {
+		s.pendingQuickAsks = countQuickAsks(items, s.tenantID)
+		if stErr == nil {
+			s.applyCacheStatsIfCurrentLocked(statsGuard, st)
+		}
 	}
 	s.mu.Unlock()
 }

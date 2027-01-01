@@ -856,11 +856,13 @@ func (s *AppStore) refreshHost(ctx context.Context, targets routineRooms, rechec
 		if localModels != nil {
 			_ = cs.SaveLocalModelsSnapshot(ctx, localModels.Computer.ComputerID, *localModels)
 		}
+		s.mu.RLock()
+		statsGuard := s.snapshotCacheStatsGuardLocked(cs)
+		s.mu.RUnlock()
 		if st, err := cs.Stats(ctx); err == nil {
 			s.mu.Lock()
-			if s.connGen == connGen && s.client == client && s.cacheStore == cs && myRefreshSeq >= s.appliedRefreshSeq && s.outboxSessionLocked().Generation == session.Generation {
-				s.cacheStats = st
-				s.cacheStatsSeq++
+			if s.connGen == connGen && s.client == client && myRefreshSeq >= s.appliedRefreshSeq && s.outboxSessionLocked().Generation == session.Generation {
+				s.applyCacheStatsIfCurrentLocked(statsGuard, st)
 			}
 			s.mu.Unlock()
 		}

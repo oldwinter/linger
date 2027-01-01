@@ -34,6 +34,11 @@ type messageOutboxPayload struct {
 	CommittedOnServer         bool          `json:"committed_on_server,omitempty"`
 }
 
+// Notify triggers a UI repaint callback when child screen controllers mutate state.
+func (s *AppStore) Notify() {
+	s.notify()
+}
+
 func (s *AppStore) emitNavigate(tab int, path string) {
 	if s.onNavigate != nil {
 		s.onNavigate(tab, path)

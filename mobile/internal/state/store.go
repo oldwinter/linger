@@ -884,7 +884,10 @@ func (s *AppStore) ClearCache(ctx context.Context) error {
 	if err := cs.Clear(ctx); err != nil {
 		return err
 	}
-	st, _ := cs.Stats(ctx)
+	s.mu.RLock()
+	statsGuard := s.snapshotCacheStatsGuardLocked(cs)
+	s.mu.RUnlock()
+	st, stErr := cs.Stats(ctx)
 	s.mu.Lock()
 	if s.cacheStore == cs && s.routineSession == session {
 		if session != nil {
@@ -892,17 +895,13 @@ func (s *AppStore) ClearCache(ctx context.Context) error {
 			session.retry = nil
 		}
 		s.routines = nil
-		s.cacheStats = st
-		s.cacheStatsSeq++
+		if stErr == nil {
+			s.applyCacheStatsIfCurrentLocked(statsGuard, st)
+		}
 	}
 	s.mu.Unlock()
 	s.notify()
 	return nil
-}
-
-// Notify triggers a UI repaint callback when child screen controllers mutate state.
-func (s *AppStore) Notify() {
-	s.notify()
 }
 
 // SetActiveTab switches the active bottom tab.
@@ -996,82 +995,6 @@ func (s *AppStore) ConsumePendingPairURI() string {
 	s.pendingPairURI = ""
 	s.mu.Unlock()
 	return u
-}
-
-// IsBiometricLocked reports whether the app overlay is currently biometric-locked.
-func (s *AppStore) IsBiometricLocked() bool {
-	s.mu.RLock()
-	locked := s.biometricLocked
-	s.mu.RUnlock()
-	return locked
-}
-
-func (s *AppStore) setBiometricLockedLocked(locked bool) {
-	if s.biometricLocked == locked {
-		return
-	}
-	s.biometricLocked = locked
-	if locked {
-		s.pauseRoomOrgLocked()
-		s.recheckIdentity = s.workspaceScope != ""
-		s.liveHandoff = nil
-		if s.pushMgr != nil {
-			s.pushMgr.ResetLiveActivityState()
-		}
-	}
-	s.invalidateRefreshLocked()
-	s.advanceWorkspaceLocked()
-}
-
-// SetBiometricLocked locks or unlocks the app overlay.
-func (s *AppStore) SetBiometricLocked(locked bool) {
-	s.mu.Lock()
-	s.setBiometricLockedLocked(locked)
-	resume := !locked && s.client != nil && s.online && s.identityHostID != ""
-	ctx := s.connSessionCtx
-	if resume && ctx != nil {
-		s.beginBackgroundDrainLocked()
-	}
-	var (
-		reconcileClient *api.Client
-		reconcileGen    uint64
-		reconcileEpoch  uint64
-		reconcileCtx    context.Context
-	)
-	if !locked && !s.suspended && s.client != nil &&
-		s.phase != PhaseExpired && s.relayPendingCode == "" &&
-		s.activeRouteTier != "" && s.activeRouteTier != relaytransport.RouteLAN {
-		reconcileClient = s.client
-		reconcileGen = s.connGen
-		reconcileEpoch = s.resumeEpoch
-		if s.connSessionCtx != nil {
-			reconcileCtx = s.connSessionCtx
-		} else {
-			reconcileCtx = context.Background()
-		}
-	}
-	s.mu.Unlock()
-	if reconcileClient != nil && reconcileCtx.Err() == nil {
-		s.publishUpgradedRoute(
-			reconcileGen,
-			reconcileEpoch,
-			reconcileClient,
-			reconcileCtx,
-			reconcileCtx,
-			func() bool {
-				return reconcileCtx.Err() == nil &&
-					!s.suspendedAtomic.Load() &&
-					s.resumeEpochAtomic.Load() == reconcileEpoch
-			},
-		)
-	}
-	if resume && ctx != nil {
-		s.bgWG.Go(func() {
-			defer s.endBackgroundDrain()
-			s.resumeWorkspace(ctx)
-		})
-	}
-	s.notify()
 }
 
 // UpdatePreferences persists new AppPreferences and fires theme/language callbacks when changed.
@@ -1997,7 +1920,9 @@ func (s *AppStore) disconnectLocked() {
 	s.client = nil
 	cs := s.cacheStore
 	s.cacheStore = nil
+	prevScope := s.workspaceScope
 	s.resetWorkspaceLocked()
+	hasSavedPending := prevScope != "" && len(s.workspacePendingCacheScrubs[prevScope]) > 0
 	s.workspaceKey = config.CredentialBinding{}
 	s.phase = PhaseDisconnected
 	s.sseState = realtime.StateDisconnected
@@ -2009,6 +1934,9 @@ func (s *AppStore) disconnectLocked() {
 	s.relayPendingCode = ""
 	s.mu.Unlock()
 
+	if hasSavedPending {
+		s.snapshotAndSyncPendingCacheScrubsFile(prevScope)
+	}
 	invokeCancelFuncs(orgCancels)
 	if connectCancel != nil {
 		connectCancel()
@@ -2407,7 +2335,10 @@ func (s *AppStore) hydrateFromCache(ctx context.Context, cs *cache.Store, tenant
 		cachedHelpers, _ = cs.ListHelpers(ctx, tenantID)
 		recoveredDrafts, _ = cs.ListRecoveredDrafts(ctx, tenantID)
 	}
-	stats, _ := cs.Stats(ctx)
+	s.mu.RLock()
+	statsGuard := s.snapshotCacheStatsGuardLocked(cs)
+	s.mu.RUnlock()
+	stats, statsErr := cs.Stats(ctx)
 	handoffs, _ := cs.ListOutboxByKind(ctx, OutboxKindEdgeHandoff)
 	quickAsks, _ := cs.ListOutboxByKind(ctx, OutboxKindQuickAsk)
 	persistedDraftMeta, _ := cs.ListRoomDraftMeta(ctx)
@@ -2437,8 +2368,9 @@ func (s *AppStore) hydrateFromCache(ctx context.Context, cs *cache.Store, tenant
 		s.helpers = cachedHelpers
 		s.attachRecoveredDraftsLocked()
 	}
-	s.cacheStats = stats
-	s.cacheStatsSeq++
+	if statsErr == nil {
+		s.applyCacheStatsIfCurrentLocked(statsGuard, stats)
+	}
 	s.pendingHandoffs = countEdgeHandoffs(handoffs, tenantID)
 	s.pendingQuickAsks = countQuickAsks(quickAsks, tenantID)
 	s.mu.Unlock()

@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/oldwinter/linger/mobile/internal/cache"
 )
@@ -15,18 +16,125 @@ import (
 const maxExhaustedOutboxItems = 512
 
 // outboxRuntimeState groups workspace-scoped outbox exhaustion fences,
-// monotonic cache-stats sequencing, write-ahead in-flight retraction scrubs,
+// monotonic cache-stats ticket ordering, write-ahead in-flight retraction scrubs,
 // and per-scope pending cache scrubs that survive resetWorkspaceLocked across
-// 401/SSE expiry cycles. All map/counter fields are guarded by s.mu;
-// pendingScrubFileMu serializes disk sidecar writes strictly outside s.mu
+// 401/SSE expiry cycles. All map/counter fields are guarded by s.mu (except
+// cacheStatsTicketGen which is atomic); pendingScrubFileMu serializes disk
+// sidecar writes strictly outside s.mu
 // (lock order: messageDrainMu -> cacheWriteMu -> pendingScrubFileMu -> s.mu).
 type outboxRuntimeState struct {
 	exhaustedOutboxItems        map[int64]error
 	exhaustedOutboxOrder        []int64
-	cacheStatsSeq               uint64
+	cacheStatsTicketGen         atomic.Uint64
+	cacheStatsAppliedTicket     uint64
 	workspacePendingCacheScrubs map[string]map[string]map[string]bool
 	inFlightCacheScrubs         map[string]map[string]int
 	pendingScrubFileMu          sync.Mutex
+}
+
+// cacheStatsGuard snapshots workspace ownership, generation counters, and a
+// strictly monotonic read-start ticket before an unlocked cs.Stats(ctx) call.
+// Comparing g.ticket > s.cacheStatsAppliedTicket linearizes concurrent stats
+// refreshes without false rejections when an older read finishes while a newer
+// post-mutation read is in flight.
+type cacheStatsGuard struct {
+	scope      string
+	tenantID   string
+	cs         *cache.Store
+	gen        uint64
+	connGen    uint64
+	offlineGen uint64
+	ticket     uint64
+}
+
+func (s *AppStore) snapshotCacheStatsGuardLocked(cs *cache.Store) cacheStatsGuard {
+	return cacheStatsGuard{
+		scope:      s.workspaceScope,
+		tenantID:   s.tenantID,
+		cs:         cs,
+		gen:        s.workspaceGen,
+		connGen:    s.connGen,
+		offlineGen: s.offlineGen,
+		ticket:     s.cacheStatsTicketGen.Add(1),
+	}
+}
+
+func (s *AppStore) isCacheStatsGuardCurrentLocked(g cacheStatsGuard) bool {
+	if !s.sameWorkspaceCacheLocked(g.scope, g.tenantID, g.cs, g.gen) {
+		return false
+	}
+	return s.workspaceGen == g.gen &&
+		s.connGen == g.connGen &&
+		s.offlineGen == g.offlineGen &&
+		g.ticket > s.cacheStatsAppliedTicket
+}
+
+func (s *AppStore) applyCacheStatsIfCurrentLocked(g cacheStatsGuard, stats cache.CacheStats) bool {
+	if !s.isCacheStatsGuardCurrentLocked(g) {
+		return false
+	}
+	s.cacheStats = stats
+	s.cacheStatsAppliedTicket = g.ticket
+	return true
+}
+
+func (s *AppStore) preservePendingScrubsForScopeLocked(scope string) bool {
+	if strings.TrimSpace(scope) == "" {
+		return false
+	}
+	merged := mergePendingScrubMaps(nil, s.pendingCacheScrubs)
+	merged = mergeInFlightScrubsInto(merged, s.inFlightCacheScrubs)
+	if len(merged) == 0 {
+		return len(s.workspacePendingCacheScrubs[scope]) > 0
+	}
+	if s.workspacePendingCacheScrubs == nil {
+		s.workspacePendingCacheScrubs = make(map[string]map[string]map[string]bool)
+	}
+	s.workspacePendingCacheScrubs[scope] = mergePendingScrubMaps(s.workspacePendingCacheScrubs[scope], merged)
+	return true
+}
+
+func (s *AppStore) restorePendingScrubsForScopeLocked(scope string) {
+	if strings.TrimSpace(scope) == "" {
+		return
+	}
+	saved := s.workspacePendingCacheScrubs[scope]
+	if len(saved) == 0 {
+		return
+	}
+	delete(s.workspacePendingCacheScrubs, scope)
+	for rid, idSet := range saved {
+		ids := sortedIDsFromSet(idSet)
+		if len(ids) == 0 {
+			continue
+		}
+		s.recordPendingCacheScrubLocked(rid, ids)
+		for _, id := range ids {
+			s.recordRetractedIDLocked(rid, id)
+		}
+		allWithdrawn := mergeRetractedSets(s.retractedSetForRoomLocked(rid), idSet)
+		curDraft := s.roomDrafts[rid]
+		curMeta := s.roomDraftMeta[rid]
+		if curDraft != "" || curMeta.ReplyToID != "" || len(curMeta.InlineQuotes) > 0 || curMeta.TargetComputerID != "" {
+			nextDraft, nextMeta, bodyCh, replyCh := CleanDraftForRetracted(curDraft, curMeta, allWithdrawn)
+			if bodyCh || replyCh {
+				if nextDraft == "" {
+					delete(s.roomDrafts, rid)
+				} else {
+					s.roomDrafts[rid] = nextDraft
+				}
+				if nextMeta.ReplyToID == "" && len(nextMeta.InlineQuotes) == 0 && nextMeta.TargetComputerID == "" {
+					delete(s.roomDraftMeta, rid)
+				} else {
+					if s.roomDraftMeta == nil {
+						s.roomDraftMeta = map[string]RoomDraftMeta{}
+					}
+					s.roomDraftMeta[rid] = nextMeta
+				}
+				s.roomDraftSeq[rid]++
+			}
+		}
+	}
 }
 
 // outboxAttemptAccountedError marks a preflight/send failure whose SQLite
@@ -288,9 +396,20 @@ func (s *AppStore) recordOutboxItemFailure(
 	s.outboxMu.Lock()
 	liveItem, exists, getErr := cs.GetOutboxItem(opCtx, item.ID)
 	if getErr != nil {
+		// GetOutboxItem SELECT failed transiently; never leave the failed
+		// attempt uncharged (a nested drain may have already bumped SQLite
+		// attempts to MaxOutboxAttempts-1). Atomically increment SQLite
+		// attempts via UPDATE without requiring a SELECT, and fence if the
+		// known snapshot already reached MaxOutboxAttempts or UPDATE also fails.
+		errMsg := "outbox attempt failed"
+		if sendErr != nil && strings.TrimSpace(sendErr.Error()) != "" {
+			errMsg = sendErr.Error()
+		}
 		if item.Attempts+1 >= cache.MaxOutboxAttempts {
 			s.recordExhaustedOutboxItem(cs, item.ID, sendErr)
 			s.persistExhaustedOutboxAttemptsLocked(opCtx, cs, item.ID, item.Attempts, sendErr)
+		} else if markErr := cs.MarkOutboxAttempt(opCtx, item.ID, errMsg); markErr != nil {
+			s.recordExhaustedOutboxItem(cs, item.ID, sendErr)
 		}
 		s.outboxMu.Unlock()
 		return false, getErr

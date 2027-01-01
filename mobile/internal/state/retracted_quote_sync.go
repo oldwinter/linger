@@ -291,10 +291,9 @@ func (s *AppStore) recordPendingCacheScrubLocked(roomID string, ids []string) {
 	if s.pendingCacheScrubs[roomID] == nil {
 		s.pendingCacheScrubs[roomID] = map[string]bool{}
 	}
+	// Never silently evict unflushed pending scrub IDs at a fixed cap; keep
+	// every ID until SQLite confirms scrub completion (cache queries chunk by 500).
 	for _, id := range ids {
-		if len(s.pendingCacheScrubs[roomID]) >= maxRetractedPerRoom {
-			break
-		}
 		s.pendingCacheScrubs[roomID][id] = true
 	}
 }
@@ -667,19 +666,21 @@ func (s *AppStore) applyRetractionsPhase1And2Only(
 
 		if !phase2Aborted {
 			s.mu.RLock()
-			statsSeq := s.cacheStatsSeq
-			stillSameGen := s.sameWorkspaceCacheLocked(scope, tenantID, cs, gen) &&
-				s.workspaceGen == gen && s.connGen == connGen && s.offlineGen == offlineGen
+			statsGuard := cacheStatsGuard{
+				scope:      scope,
+				tenantID:   tenantID,
+				cs:         cs,
+				gen:        gen,
+				connGen:    connGen,
+				offlineGen: offlineGen,
+				ticket:     s.cacheStatsTicketGen.Add(1),
+			}
+			stillSameGen := s.isCacheStatsGuardCurrentLocked(statsGuard)
 			s.mu.RUnlock()
 			if stillSameGen {
 				if stats, err := cs.Stats(phase2ScrubCtx); err == nil {
 					s.mu.Lock()
-					if s.sameWorkspaceCacheLocked(scope, tenantID, cs, gen) &&
-						s.workspaceGen == gen && s.connGen == connGen && s.offlineGen == offlineGen &&
-						s.cacheStatsSeq == statsSeq {
-						s.cacheStats = stats
-						s.cacheStatsSeq++
-					}
+					s.applyCacheStatsIfCurrentLocked(statsGuard, stats)
 					s.mu.Unlock()
 				}
 			}
