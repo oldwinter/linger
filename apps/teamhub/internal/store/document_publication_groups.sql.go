@@ -263,41 +263,152 @@ func (q *Queries) ListIndexedDocumentPublicationGroupItems(ctx context.Context, 
 }
 
 const listLegacyDocumentPublicationGroupItemsByAccount = `-- name: ListLegacyDocumentPublicationGroupItemsByAccount :many
-SELECT d.id AS document_id,
-       v.id AS document_version_id,
-       v.filename,
-       v.media_type,
-       v.size_bytes,
-       v.content_object_id,
-       v.sha256,
-       v.created_by_actor_id,
-       v.source_invocation_id
-FROM actors a
-JOIN documents d
-  ON d.tenant_id = a.tenant_id
-JOIN document_versions v
-  ON v.document_id = d.id AND v.tenant_id = d.tenant_id AND v.version_number = 1
-JOIN LATERAL resolve_human_document_access_v2($1::text, d.id) access ON true
-WHERE a.account_id = $1::text
-  AND a.kind = 'human'
-  AND NOT EXISTS (
-    SELECT 1 FROM enterprise_memberships em
-    WHERE em.tenant_id = a.tenant_id
-      AND em.status <> 'active'
-      AND (em.actor_id = a.id OR (a.account_id IS NOT NULL AND em.account_id = a.account_id))
-  )
-  AND d.status = 'active'
-  AND access.tenant_id = d.tenant_id
+WITH caller AS MATERIALIZED (
+  SELECT a.id,
+         a.tenant_id
+  FROM actors a
+  WHERE a.account_id = $1::text
+    AND a.kind = 'human'
+    AND NOT EXISTS (
+      SELECT 1 FROM enterprise_memberships em
+      WHERE em.tenant_id = a.tenant_id
+        AND em.status <> 'active'
+        AND (em.actor_id = a.id OR (a.account_id IS NOT NULL AND em.account_id = a.account_id))
+    )
+),
+tenant_doc_probe AS MATERIALIZED (
+  SELECT d.id, d.tenant_id
+  FROM caller a
+  JOIN LATERAL (
+    SELECT d.id, d.tenant_id
+    FROM documents d
+    WHERE d.tenant_id = a.tenant_id
+      AND d.status = 'active'
+    ORDER BY d.owner_actor_id, d.id
+    LIMIT 201
+  ) d ON true
+),
+tenant_size AS MATERIALIZED (
+  SELECT (count(*) > 200) AS is_large_tenant
+  FROM tenant_doc_probe
+),
+candidates AS MATERIALIZED (
+  SELECT d.id AS document_id,
+         d.tenant_id,
+         v.id AS document_version_id,
+         v.filename,
+         v.media_type,
+         v.size_bytes,
+         v.content_object_id,
+         v.sha256,
+         v.created_by_actor_id,
+         v.source_invocation_id
+  FROM tenant_doc_probe d
+  JOIN LATERAL (
+    SELECT v.id,
+           v.filename,
+           v.media_type,
+           v.size_bytes,
+           v.content_object_id,
+           v.sha256,
+           v.created_by_actor_id,
+           v.source_invocation_id
+    FROM document_versions v
+    WHERE v.document_id = d.id
+      AND v.tenant_id = d.tenant_id
+      AND v.version_number = 1
+      AND v.source = 'agent_publication'
+      AND v.source_invocation_id LIKE 'message-tree:%'
+    LIMIT 1
+  ) v ON true
+  WHERE (SELECT NOT ts.is_large_tenant FROM tenant_size ts)
+    AND NOT EXISTS (
+      SELECT 1
+      FROM document_publication_group_items pgi
+      WHERE pgi.tenant_id = d.tenant_id
+        AND pgi.document_id = d.id
+        AND pgi.document_version_id = v.id
+    )
+  UNION ALL
+  SELECT d.id AS document_id,
+         d.tenant_id,
+         v.id AS document_version_id,
+         v.filename,
+         v.media_type,
+         v.size_bytes,
+         v.content_object_id,
+         v.sha256,
+         v.created_by_actor_id,
+         v.source_invocation_id
+  FROM caller a
+  JOIN documents d
+    ON d.tenant_id = a.tenant_id
+   AND d.status = 'active'
+  JOIN document_versions v
+    ON v.document_id = d.id
+   AND v.tenant_id = d.tenant_id
+   AND v.version_number = 1
+  WHERE (SELECT ts.is_large_tenant FROM tenant_size ts)
+    AND v.source = 'agent_publication'
+    AND v.source_invocation_id LIKE 'message-tree:%'
+    AND NOT EXISTS (
+      SELECT 1
+      FROM document_publication_group_items pgi
+      WHERE pgi.tenant_id = d.tenant_id
+        AND pgi.document_id = d.id
+        AND pgi.document_version_id = v.id
+    )
+),
+candidate_summary AS MATERIALIZED (
+  SELECT count(*) AS cnt,
+         array_agg(c.document_id) AS ids
+  FROM candidates c
+)
+SELECT c.document_id,
+       c.document_version_id,
+       c.filename,
+       c.media_type,
+       c.size_bytes,
+       c.content_object_id,
+       c.sha256,
+       c.created_by_actor_id,
+       c.source_invocation_id
+FROM (
+  SELECT c.document_id,
+         c.tenant_id,
+         c.document_version_id,
+         c.filename,
+         c.media_type,
+         c.size_bytes,
+         c.content_object_id,
+         c.sha256,
+         c.created_by_actor_id,
+         c.source_invocation_id
+  FROM candidates c
+  WHERE (SELECT cs.cnt BETWEEN 1 AND 64 FROM candidate_summary cs)
+  LIMIT 64
+) c
+JOIN LATERAL resolve_human_document_access_v2($1::text, c.document_id) access ON true
+WHERE access.tenant_id = c.tenant_id
   AND access.can_read
-  AND v.source = 'agent_publication'
-  AND v.source_invocation_id LIKE 'message-tree:%'
-  AND NOT EXISTS (
-    SELECT 1
-    FROM document_publication_group_items pgi
-    WHERE pgi.tenant_id = d.tenant_id
-      AND pgi.document_id = d.id
-      AND pgi.document_version_id = v.id
-  )
+UNION ALL
+SELECT c.document_id,
+       c.document_version_id,
+       c.filename,
+       c.media_type,
+       c.size_bytes,
+       c.content_object_id,
+       c.sha256,
+       c.created_by_actor_id,
+       c.source_invocation_id
+FROM candidate_summary cs
+CROSS JOIN LATERAL resolve_human_documents_access_v2($1::text, cs.ids) access
+JOIN candidates c
+  ON c.document_id = access.document_id
+ AND c.tenant_id = access.tenant_id
+WHERE (SELECT cs2.cnt > 64 FROM candidate_summary cs2)
+  AND cs.cnt > 64
+  AND access.can_read
 `
 
 type ListLegacyDocumentPublicationGroupItemsByAccountRow struct {
@@ -312,6 +423,11 @@ type ListLegacyDocumentPublicationGroupItemsByAccountRow struct {
 	SourceInvocationID pgtype.Text `json:"source_invocation_id"`
 }
 
+// Filter unindexed legacy v1 agent_publication candidates before access checks
+// (with a <= 200 active-document small-tenant indexed fast path to avoid full
+// multi-tenant document_versions scans), then dispatch access resolution via a
+// hybrid gate (<= 64 inlined single-doc SQL capped with LIMIT 64 to prevent
+// JIT cost inflation; > 64 single set-based resolve_human_documents_access_v2).
 func (q *Queries) ListLegacyDocumentPublicationGroupItemsByAccount(ctx context.Context, accountID string) ([]ListLegacyDocumentPublicationGroupItemsByAccountRow, error) {
 	rows, err := q.db.Query(ctx, listLegacyDocumentPublicationGroupItemsByAccount, accountID)
 	if err != nil {
@@ -343,70 +459,182 @@ func (q *Queries) ListLegacyDocumentPublicationGroupItemsByAccount(ctx context.C
 }
 
 const listLegacyDocumentPublicationGroupItemsByRoom = `-- name: ListLegacyDocumentPublicationGroupItemsByRoom :many
-SELECT DISTINCT
-       d.id AS document_id,
-       v.id AS document_version_id,
-       v.filename,
-       v.media_type,
-       v.size_bytes,
-       v.content_object_id,
-       v.sha256,
-       v.created_by_actor_id,
-       v.source_invocation_id
-FROM actors a
-JOIN rooms req_room
-  ON req_room.id = $1::text
- AND req_room.tenant_id = a.tenant_id
- AND req_room.deleted_at IS NULL
- AND req_room.deletion_started_at IS NULL
- AND (req_room.side_chat_kind <> 'btw' OR req_room.owner_human_actor_id = a.id)
-JOIN rooms access_room
-  ON access_room.id = COALESCE(req_room.parent_room_id, req_room.id)
- AND access_room.tenant_id = req_room.tenant_id
- AND access_room.parent_room_id IS NULL
- AND access_room.deleted_at IS NULL
- AND access_room.deletion_started_at IS NULL
- AND (access_room.side_chat_kind <> 'btw' OR access_room.owner_human_actor_id = a.id)
-JOIN active_room_members member
-  ON member.room_id = access_room.id
- AND member.tenant_id = access_room.tenant_id
- AND member.actor_id = a.id
-LEFT JOIN room_member_states rms
-  ON rms.room_id = access_room.id
- AND rms.actor_id = a.id
- AND rms.participation_epoch_id = member.membership_epoch_id
- AND rms.left_at IS NOT NULL
-JOIN document_context_bindings b
-  ON b.tenant_id = a.tenant_id
- AND b.binding_kind = 'room'
- AND b.status = 'active'
- AND b.room_id IN (req_room.id, access_room.id)
-JOIN documents d
-  ON d.id = b.document_id AND d.tenant_id = b.tenant_id
-JOIN document_versions v
-  ON v.document_id = d.id AND v.tenant_id = d.tenant_id AND v.version_number = 1
-JOIN LATERAL resolve_human_document_access_v2($2::text, d.id) access ON true
-WHERE a.account_id = $2::text
-  AND a.kind = 'human'
-  AND rms.room_id IS NULL
-  AND NOT EXISTS (
-    SELECT 1 FROM enterprise_memberships em
-    WHERE em.tenant_id = a.tenant_id
-      AND em.status <> 'active'
-      AND (em.actor_id = a.id OR (a.account_id IS NOT NULL AND em.account_id = a.account_id))
-  )
-  AND d.status = 'active'
-  AND access.tenant_id = d.tenant_id
-  AND access.can_read
-  AND v.source = 'agent_publication'
-  AND v.source_invocation_id LIKE 'message-tree:%'
-  AND NOT EXISTS (
+WITH authorized_room AS MATERIALIZED (
+  SELECT a.tenant_id,
+         req_room.id AS req_room_id,
+         access_room.id AS access_room_id
+  FROM actors a
+  JOIN rooms req_room
+    ON req_room.id = $1::text
+   AND req_room.tenant_id = a.tenant_id
+   AND req_room.deleted_at IS NULL
+   AND req_room.deletion_started_at IS NULL
+   AND (req_room.side_chat_kind <> 'btw' OR req_room.owner_human_actor_id = a.id)
+  JOIN rooms access_room
+    ON access_room.id = COALESCE(req_room.parent_room_id, req_room.id)
+   AND access_room.tenant_id = req_room.tenant_id
+   AND access_room.parent_room_id IS NULL
+   AND access_room.deleted_at IS NULL
+   AND access_room.deletion_started_at IS NULL
+   AND (access_room.side_chat_kind <> 'btw' OR access_room.owner_human_actor_id = a.id)
+  JOIN active_room_members member
+    ON member.room_id = access_room.id
+   AND member.tenant_id = access_room.tenant_id
+   AND member.actor_id = a.id
+  LEFT JOIN room_member_states rms
+    ON rms.room_id = access_room.id
+   AND rms.actor_id = a.id
+   AND rms.participation_epoch_id = member.membership_epoch_id
+   AND rms.left_at IS NOT NULL
+  WHERE a.account_id = $2::text
+    AND a.kind = 'human'
+    AND rms.room_id IS NULL
+    AND NOT EXISTS (
+      SELECT 1 FROM enterprise_memberships em
+      WHERE em.tenant_id = a.tenant_id
+        AND em.status <> 'active'
+        AND (em.actor_id = a.id OR (a.account_id IS NOT NULL AND em.account_id = a.account_id))
+    )
+),
+bound_docs AS MATERIALIZED (
+  SELECT ar.tenant_id, b.document_id
+  FROM authorized_room ar
+  JOIN document_context_bindings b
+    ON b.room_id = ar.req_room_id
+   AND b.binding_kind = 'room'
+   AND b.status = 'active'
+  UNION
+  SELECT ar.tenant_id, b.document_id
+  FROM authorized_room ar
+  JOIN document_context_bindings b
+    ON b.room_id = ar.access_room_id
+   AND b.binding_kind = 'room'
+   AND b.status = 'active'
+  WHERE ar.access_room_id <> ar.req_room_id
+),
+raw_candidates AS MATERIALIZED (
+  SELECT v.document_id,
+         v.tenant_id,
+         v.id AS document_version_id,
+         v.filename,
+         v.media_type,
+         v.size_bytes,
+         v.content_object_id,
+         v.sha256,
+         v.created_by_actor_id,
+         v.source_invocation_id
+  FROM bound_docs bd
+  JOIN LATERAL (
+    SELECT v.document_id,
+           v.tenant_id,
+           v.id,
+           v.filename,
+           v.media_type,
+           v.size_bytes,
+           v.content_object_id,
+           v.sha256,
+           v.created_by_actor_id,
+           v.source_invocation_id
+    FROM document_versions v
+    WHERE v.document_id = bd.document_id
+      AND v.tenant_id = bd.tenant_id
+      AND v.version_number = 1
+      AND v.source = 'agent_publication'
+      AND v.source_invocation_id LIKE 'message-tree:%'
+    LIMIT 1
+  ) v ON true
+),
+unindexed_candidates AS MATERIALIZED (
+  SELECT rc.document_id,
+         rc.tenant_id,
+         rc.document_version_id,
+         rc.filename,
+         rc.media_type,
+         rc.size_bytes,
+         rc.content_object_id,
+         rc.sha256,
+         rc.created_by_actor_id,
+         rc.source_invocation_id
+  FROM raw_candidates rc
+  WHERE NOT EXISTS (
     SELECT 1
     FROM document_publication_group_items pgi
-    WHERE pgi.tenant_id = d.tenant_id
-      AND pgi.document_id = d.id
-      AND pgi.document_version_id = v.id
+    WHERE pgi.tenant_id = rc.tenant_id
+      AND pgi.document_id = rc.document_id
+      AND pgi.document_version_id = rc.document_version_id
   )
+),
+candidates AS MATERIALIZED (
+  SELECT uc.document_id,
+         uc.tenant_id,
+         uc.document_version_id,
+         uc.filename,
+         uc.media_type,
+         uc.size_bytes,
+         uc.content_object_id,
+         uc.sha256,
+         uc.created_by_actor_id,
+         uc.source_invocation_id
+  FROM unindexed_candidates uc
+  JOIN LATERAL (
+    SELECT 1
+    FROM documents d
+    WHERE d.id = uc.document_id
+      AND d.tenant_id = uc.tenant_id
+      AND d.status = 'active'
+    LIMIT 1
+  ) active_doc ON true
+),
+candidate_summary AS MATERIALIZED (
+  SELECT count(*) AS cnt,
+         array_agg(c.document_id) AS ids
+  FROM candidates c
+)
+SELECT c.document_id,
+       c.document_version_id,
+       c.filename,
+       c.media_type,
+       c.size_bytes,
+       c.content_object_id,
+       c.sha256,
+       c.created_by_actor_id,
+       c.source_invocation_id
+FROM (
+  SELECT c.document_id,
+         c.tenant_id,
+         c.document_version_id,
+         c.filename,
+         c.media_type,
+         c.size_bytes,
+         c.content_object_id,
+         c.sha256,
+         c.created_by_actor_id,
+         c.source_invocation_id
+  FROM candidates c
+  WHERE (SELECT cs.cnt BETWEEN 1 AND 64 FROM candidate_summary cs)
+  LIMIT 64
+) c
+JOIN LATERAL resolve_human_document_access_v2($2::text, c.document_id) access ON true
+WHERE access.tenant_id = c.tenant_id
+  AND access.can_read
+UNION ALL
+SELECT c.document_id,
+       c.document_version_id,
+       c.filename,
+       c.media_type,
+       c.size_bytes,
+       c.content_object_id,
+       c.sha256,
+       c.created_by_actor_id,
+       c.source_invocation_id
+FROM candidate_summary cs
+CROSS JOIN LATERAL resolve_human_documents_access_v2($2::text, cs.ids) access
+JOIN candidates c
+  ON c.document_id = access.document_id
+ AND c.tenant_id = access.tenant_id
+WHERE (SELECT cs2.cnt > 64 FROM candidate_summary cs2)
+  AND cs.cnt > 64
+  AND access.can_read
 `
 
 type ListLegacyDocumentPublicationGroupItemsByRoomParams struct {
@@ -426,6 +654,11 @@ type ListLegacyDocumentPublicationGroupItemsByRoomRow struct {
 	SourceInvocationID pgtype.Text `json:"source_invocation_id"`
 }
 
+// Authorize the requested Room once, probe document_bindings_room_list_idx per
+// Room (avoiding tenant-wide scans on document_context_bindings), filter legacy
+// unindexed v1 agent_publication rows before access checks, and dispatch access
+// resolution via a hybrid gate (<= 64 inlined single-doc SQL to avoid PL/pgSQL
+// custom-plan re-plan overhead; > 64 single set-based batch call).
 func (q *Queries) ListLegacyDocumentPublicationGroupItemsByRoom(ctx context.Context, arg ListLegacyDocumentPublicationGroupItemsByRoomParams) ([]ListLegacyDocumentPublicationGroupItemsByRoomRow, error) {
 	rows, err := q.db.Query(ctx, listLegacyDocumentPublicationGroupItemsByRoom, arg.RoomID, arg.AccountID)
 	if err != nil {
