@@ -1,9 +1,6 @@
-import { randomBytes } from "node:crypto";
-import { createWriteStream } from "node:fs";
-import { lstat, mkdir, readdir, rename, rm, stat } from "node:fs/promises";
+import { lstat, readdir } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { pipeline } from "node:stream/promises";
 
 import {
   parseDenylistState,
@@ -13,6 +10,7 @@ import { ZipFile } from "yazl";
 
 import { canonicalizeSegmentForSecurityCheck } from "./companion/workspace-path-guard.js";
 import type { ComputerDaemonModule } from "./computer-daemon.js";
+import type { PinnedConfinedDirectory } from "./confined-dirfd-fs.js";
 import {
   hasNoSymlinkBelow,
   isFileBelow,
@@ -20,8 +18,12 @@ import {
   listFilesBelow,
   MAX_DIAGNOSTICS_FILE_BYTES,
   newestRegularFiles,
+  pinDiagnosticsOutputDirectory,
   readBoundedRegularFile,
   readDiagnosticsTail,
+  removeConfinedOutbox,
+  removeConfinedOutboxFile,
+  writeConfinedDiagnosticsArchive,
 } from "./diagnostics-fs.js";
 import { redactDiagnostics } from "./diagnostics-redaction.js";
 import {
@@ -476,6 +478,9 @@ export interface DiagnosticsOptions {
   readonly homes: readonly string[];
   // The folder the zip is saved in.
   readonly output: string;
+  // Optional pre-pinned output handle used by DiagnosticsModule.prepare() to
+  // eliminate TOCTOU windows between outbox creation and archive write.
+  readonly pinnedOutputDir?: PinnedConfinedDirectory;
   // Shown first in the bundle: version, platform and the setup state.
   readonly summary: Record<string, unknown>;
   readonly now?: Date;
@@ -660,167 +665,163 @@ export async function redactDiagnosticPayloadText(
   return redactText(text);
 }
 
+async function readV2UpdateSummary(
+  home: string,
+): Promise<Record<string, unknown> | undefined> {
+  const readBoundedJsonBelow = async <T>(
+    file: string,
+    parse: (value: unknown) => T,
+  ): Promise<T | undefined> => {
+    if (!(await hasNoSymlinkBelow(home, file))) return undefined;
+    const raw = await readBoundedRegularFile(file, MAX_STATE_JSON_BYTES, home);
+    if (!raw) return undefined;
+    return parse(JSON.parse(raw));
+  };
+  const [current, denylist, rollbacks] = await Promise.all([
+    readBoundedJsonBelow(
+      path.join(home, "state", "current.json"),
+      parseReleasePointer,
+    ).catch(() => undefined),
+    readBoundedJsonBelow(
+      path.join(home, "state", "denylist.json"),
+      parseDenylistState,
+    ).catch(() => undefined),
+    readRollbackHistory(home, 5).catch(() => []),
+  ]);
+  if (
+    !current &&
+    !(denylist && denylist.entries.length > 0) &&
+    rollbacks.length === 0
+  ) {
+    return undefined;
+  }
+  return {
+    ...(current ? { currentVersion: current.appVersion } : {}),
+    denylistedVersions:
+      denylist?.entries.map((entry) => entry.appVersion) ?? [],
+    recentRollbacks: rollbacks.map((record) => ({
+      timestamp: record.timestamp,
+      failedVersion: record.failedVersion,
+      restoredVersion: record.restoredVersion,
+      stage: record.stage,
+      failedServices: record.failedServices,
+      reason: redactServiceLogText(record.reason),
+      dbRestored: record.dbRestored,
+      ...(record.manualRecoveryRequired
+        ? { manualRecoveryRequired: true }
+        : {}),
+    })),
+  };
+}
+
 // Writes linger-diagnostics-<time>.zip with every text redacted and
 // returns its path, entries and size.
 export const collectDiagnostics = async (
   options: DiagnosticsOptions,
 ): Promise<PreparedDiagnostics> => {
-  const zip = new ZipFile();
-  const added = new Set<string>();
-  const homes = [...new Set(options.homes.map((home) => path.resolve(home)))];
-  // The saved keys themselves, wherever a service printed them. Sort longest
-  // first so a shorter key never shadows a longer key containing it.
-  const [providerSecrets, localModelSecrets] = await Promise.all([
-    Promise.all(
-      homes.map((home) => savedSecretValuesAsync(home, LOCAL_INSTANCE)),
-    ),
-    Promise.all(homes.map((home) => localmodelsSecretValues(home))),
-  ]);
-  const keys = [
-    ...new Set([...providerSecrets.flat(), ...localModelSecrets.flat()]),
-  ].sort((a, b) => b.length - a.length);
-  const withoutHome = homeRedactor(options.userHome ?? os.homedir());
-  let remainingTotalBytes = MAX_TOTAL_DIAGNOSTICS_BYTES;
-  const addText = (
-    entry: string,
-    text: string,
-    options?: { readonly enforceBudget?: boolean },
-  ): boolean => {
-    if (added.has(entry)) return false;
-    for (const key of keys) text = text.replaceAll(key, "[REDACTED]");
-    const redacted = Buffer.from(
-      withoutHome(redactServiceLogText(redactDiagnostics(text))),
-      "utf8",
+  const ownedOutputDir = options.pinnedOutputDir
+    ? undefined
+    : await pinDiagnosticsOutputDirectory(options.output);
+  const pinnedOutput = options.pinnedOutputDir ?? ownedOutputDir!;
+  try {
+    const zip = new ZipFile();
+    const added = new Set<string>();
+    const homes = [...new Set(options.homes.map((home) => path.resolve(home)))];
+    const [providerSecrets, localModelSecrets] = await Promise.all([
+      Promise.all(
+        homes.map((home) => savedSecretValuesAsync(home, LOCAL_INSTANCE)),
+      ),
+      Promise.all(homes.map((home) => localmodelsSecretValues(home))),
+    ]);
+    const keys = [
+      ...new Set([...providerSecrets.flat(), ...localModelSecrets.flat()]),
+    ].sort((a, b) => b.length - a.length);
+    const withoutHome = homeRedactor(options.userHome ?? os.homedir());
+    let remainingTotalBytes = MAX_TOTAL_DIAGNOSTICS_BYTES;
+    const addText = (
+      entry: string,
+      text: string,
+      addOptions?: { readonly enforceBudget?: boolean },
+    ): boolean => {
+      if (added.has(entry)) return false;
+      for (const key of keys) text = text.replaceAll(key, "[REDACTED]");
+      const redacted = Buffer.from(
+        withoutHome(redactServiceLogText(redactDiagnostics(text))),
+        "utf8",
+      );
+      if (addOptions?.enforceBudget) {
+        if (redacted.byteLength > remainingTotalBytes) return false;
+        remainingTotalBytes -= redacted.byteLength;
+      }
+      added.add(entry);
+      zip.addBuffer(redacted, entry);
+      return true;
+    };
+    const files: Array<{ item: DiagnosticsFile; root: string }> = (
+      await desktopFiles(options.userData)
+    ).map((item) => ({ item, root: options.userData }));
+    let v2UpdateSummary: Record<string, unknown> | undefined;
+    for (const [index, home] of homes.entries()) {
+      const prefix = index === 0 ? "linger-home" : `linger-home-${index + 1}`;
+      for (const item of await installationFiles(home, prefix)) {
+        files.push({ item, root: home });
+      }
+      v2UpdateSummary ??= await readV2UpdateSummary(home);
+    }
+    const cappedFiles = files.slice(0, MAX_DIAGNOSTICS_FILES);
+    const skippedByCount = files.length - cappedFiles.length;
+    addText(
+      "summary.json",
+      JSON.stringify(
+        {
+          ...options.summary,
+          ...(v2UpdateSummary ? { v2Update: v2UpdateSummary } : {}),
+          os: `${os.type()} ${os.release()} ${os.arch()}`,
+          homes,
+          files: cappedFiles.map(({ item }) => item.entry),
+          ...(skippedByCount > 0 ? { omittedFiles: skippedByCount } : {}),
+        },
+        null,
+        2,
+      ),
     );
-    if (options?.enforceBudget) {
-      if (redacted.byteLength > remainingTotalBytes) return false;
-      remainingTotalBytes -= redacted.byteLength;
-    }
-    added.add(entry);
-    zip.addBuffer(redacted, entry);
-    return true;
-  };
-  const files: Array<{ item: DiagnosticsFile; root: string }> = (
-    await desktopFiles(options.userData)
-  ).map((item) => ({
-    item,
-    root: options.userData,
-  }));
-  let v2UpdateSummary: Record<string, unknown> | undefined;
-  for (const [index, home] of homes.entries()) {
-    const prefix = index === 0 ? "linger-home" : `linger-home-${index + 1}`;
-    for (const item of await installationFiles(home, prefix)) {
-      files.push({ item, root: home });
-    }
-    if (!v2UpdateSummary) {
-      const readBoundedJsonBelow = async <T>(
-        file: string,
-        parse: (value: unknown) => T,
-      ): Promise<T | undefined> => {
-        if (!(await hasNoSymlinkBelow(home, file))) return undefined;
-        const raw = await readBoundedRegularFile(
-          file,
-          MAX_STATE_JSON_BYTES,
-          home,
+    for (const { item, root } of cappedFiles) {
+      if (remainingTotalBytes <= 0) break;
+      try {
+        if (!(await isFileBelow(root, item.file))) continue;
+        const cap = Math.min(
+          item.maxBytes ?? MAX_FILE_BYTES,
+          remainingTotalBytes,
         );
-        if (!raw) return undefined;
-        return parse(JSON.parse(raw));
-      };
-      const [current, denylist, rollbacks] = await Promise.all([
-        readBoundedJsonBelow(
-          path.join(home, "state", "current.json"),
-          parseReleasePointer,
-        ).catch(() => undefined),
-        readBoundedJsonBelow(
-          path.join(home, "state", "denylist.json"),
-          parseDenylistState,
-        ).catch(() => undefined),
-        readRollbackHistory(home, 5).catch(() => []),
-      ]);
-      if (
-        current ||
-        (denylist && denylist.entries.length > 0) ||
-        rollbacks.length > 0
-      ) {
-        v2UpdateSummary = {
-          ...(current ? { currentVersion: current.appVersion } : {}),
-          denylistedVersions:
-            denylist?.entries.map((entry) => entry.appVersion) ?? [],
-          recentRollbacks: rollbacks.map((record) => ({
-            timestamp: record.timestamp,
-            failedVersion: record.failedVersion,
-            restoredVersion: record.restoredVersion,
-            stage: record.stage,
-            failedServices: record.failedServices,
-            reason: redactServiceLogText(record.reason),
-            dbRestored: record.dbRestored,
-            ...(record.manualRecoveryRequired
-              ? { manualRecoveryRequired: true }
-              : {}),
-          })),
-        };
+        const tail = await readDiagnosticsTail(item.file, cap, root);
+        if (tail === undefined) continue;
+        addText(item.entry, tail, { enforceBudget: true });
+      } catch (error) {
+        addText(`${item.entry}.error.txt`, String(error), {
+          enforceBudget: true,
+        });
       }
     }
-  }
-  const cappedFiles = files.slice(0, MAX_DIAGNOSTICS_FILES);
-  const skippedByCount = files.length - cappedFiles.length;
-  addText(
-    "summary.json",
-    JSON.stringify(
-      {
-        ...options.summary,
-        ...(v2UpdateSummary ? { v2Update: v2UpdateSummary } : {}),
-        os: `${os.type()} ${os.release()} ${os.arch()}`,
-        homes,
-        files: cappedFiles.map(({ item }) => item.entry),
-        ...(skippedByCount > 0 ? { omittedFiles: skippedByCount } : {}),
-      },
-      null,
-      2,
-    ),
-  );
-  for (const { item, root } of cappedFiles) {
-    if (remainingTotalBytes <= 0) break;
-    try {
-      if (!(await isFileBelow(root, item.file))) continue;
-      const cap = Math.min(
-        item.maxBytes ?? MAX_FILE_BYTES,
-        remainingTotalBytes,
-      );
-      const tail = await readDiagnosticsTail(item.file, cap, root);
-      if (tail === undefined) continue;
-      addText(item.entry, tail, {
-        enforceBudget: true,
-      });
-    } catch (error) {
-      addText(`${item.entry}.error.txt`, String(error), {
-        enforceBudget: true,
-      });
-    }
-  }
-  zip.end();
-  const stamp = (options.now ?? new Date())
-    .toISOString()
-    .replace(/\..*$/, "")
-    .replaceAll(/[-:]/g, "")
-    .replace("T", "-");
-  const target = path.join(options.output, `linger-diagnostics-${stamp}.zip`);
-  const partial = `${target}.${randomBytes(4).toString("hex")}.partial`;
-  await mkdir(options.output, { recursive: true });
-  try {
-    await pipeline(
+    zip.end();
+    const stamp = (options.now ?? new Date())
+      .toISOString()
+      .replace(/\..*$/, "")
+      .replaceAll(/[-:]/g, "")
+      .replace("T", "-");
+    const filename = `linger-diagnostics-${stamp}.zip`;
+    const bytes = await writeConfinedDiagnosticsArchive(
+      pinnedOutput,
+      filename,
       zip.outputStream,
-      createWriteStream(partial, { flags: "wx", mode: 0o600 }),
     );
-    await rename(partial, target);
+    return {
+      file: path.join(options.output, filename),
+      entries: [...added],
+      bytes,
+    };
   } finally {
-    await rm(partial, { force: true });
+    if (ownedOutputDir) await ownedOutputDir.close();
   }
-  return {
-    file: target,
-    entries: [...added],
-    bytes: (await stat(target)).size,
-  };
 };
 
 export interface DiagnosticsModuleOptions {
@@ -855,19 +856,15 @@ export class DiagnosticsModule implements Module {
       endpoint: () => this.uploadUrl(),
       prepare: async () => {
         await this.#outboxCleanup;
-        const existingOutbox = await lstat(options.outbox).catch(
-          () => undefined,
+        const pinnedOutbox = await pinDiagnosticsOutputDirectory(
+          options.outbox,
+          { mode: 0o700, enforceMode: true },
         );
-        if (
-          existingOutbox &&
-          (existingOutbox.isSymbolicLink() || !existingOutbox.isDirectory())
-        ) {
-          throw new Error(
-            "Diagnostics outbox path must be a regular directory",
-          );
+        try {
+          return await this.#collect(options.outbox, pinnedOutbox);
+        } finally {
+          await pinnedOutbox.close();
         }
-        await mkdir(options.outbox, { recursive: true, mode: 0o700 });
-        return this.#collect(options.outbox);
       },
       upload: (endpoint, bundle, onProgress) =>
         uploadDiagnostics({
@@ -881,7 +878,8 @@ export class DiagnosticsModule implements Module {
           },
           onProgress,
         }),
-      discard: (file) => rm(file, { force: true }),
+      discard: (file) =>
+        removeConfinedOutboxFile(options.userData, options.outbox, file),
       onChange: (state) => {
         if (state.phase === "sent")
           this.#ctx?.log.info("diagnostics.sent", {
@@ -902,10 +900,10 @@ export class DiagnosticsModule implements Module {
     // Remove any bundle left behind by a previous interrupted send off the
     // synchronous startup critical path; `sender.prepare` and `stop()` wait
     // on this promise so there is no race with a new send or teardown.
-    const cleanup = rm(this.#options.outbox, {
-      recursive: true,
-      force: true,
-    }).catch((error: unknown) => {
+    const cleanup = removeConfinedOutbox(
+      this.#options.userData,
+      this.#options.outbox,
+    ).catch((error: unknown) => {
       ctx.log.warn("diagnostics.outbox_cleanup_failed", {
         error: String(error),
       });
@@ -967,7 +965,10 @@ export class DiagnosticsModule implements Module {
     return file;
   }
 
-  #collect(output: string): Promise<PreparedDiagnostics> {
+  #collect(
+    output: string,
+    pinnedOutputDir?: PinnedConfinedDirectory,
+  ): Promise<PreparedDiagnostics> {
     const local =
       this.#optionalModule<LocalServerStatusReader>("LocalServer")?.status();
     const daemon = this.#optionalModule<ComputerDaemonModule>("ComputerDaemon");
@@ -977,6 +978,7 @@ export class DiagnosticsModule implements Module {
       userData: this.#options.userData,
       homes: [this.#options.home, ...(local ? [local.location.path] : [])],
       output,
+      ...(pinnedOutputDir ? { pinnedOutputDir } : {}),
       summary: {
         version: this.#options.version,
         platform: `${process.platform}-${process.arch}`,
