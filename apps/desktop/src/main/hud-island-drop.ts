@@ -13,9 +13,11 @@ import path from "node:path";
 import {
   canonicalizeSegmentForSecurityCheck,
   hasWindowsAdsPath,
+  hasWindowsReservedDeviceSegment,
   isHardlinkedRegularFile,
   isValidOpenedRegularFileIdentity,
   isValidPreOpenRegularFileIdentity,
+  SENSITIVE_EXACT_NAMES,
   validateBigIntFileSize,
 } from "./companion/workspace-path-guard.js";
 import {
@@ -36,23 +38,7 @@ const DROP_READ_CHUNK_BYTES = 64 * 1024;
 const BLOCKED_DROP_BASENAMES = new Set<string>([
   ".",
   "..",
-  "credential.json",
-  "credentials.json",
-  "owner.json",
-  "user.env",
-  "private.env",
-  ".env",
-  ".envrc",
-  ".netrc",
-  ".npmrc",
-  ".pypirc",
-  ".git-credentials",
-  "id_rsa",
-  "id_ed25519",
-  "id_ecdsa",
-  "id_dsa",
-  "shadow",
-  "master.passwd",
+  ...SENSITIVE_EXACT_NAMES,
 ]);
 
 const BLOCKED_DROP_EXTENSIONS = new Set<string>([
@@ -126,6 +112,8 @@ export interface ReadValidatedDropOptions {
   readonly expectedIdentity?: DropFileIdentity;
   readonly homeDir?: string;
   readonly userDataDir?: string;
+  readonly localServerRootDir?: string;
+  readonly extraBlockedRoots?: readonly string[];
   readonly platform?: NodeJS.Platform;
   readonly env?: Readonly<Record<string, string | undefined>>;
   readonly readlink?: (filePath: string) => Promise<string>;
@@ -149,7 +137,8 @@ function hasUnsafeDropPathSyntax(
     (platform === "win32" &&
       (isWindowsDeviceNamespacePath(filePath) ||
         isWindowsUncPath(filePath) ||
-        hasWindowsAdsPath(filePath, "win32")))
+        hasWindowsAdsPath(filePath, "win32") ||
+        hasWindowsReservedDeviceSegment(filePath)))
   );
 }
 
@@ -261,11 +250,19 @@ async function verifyNoSymlinkAncestors(
 function collectBlockedDropRoots(options: {
   readonly homeDir: string;
   readonly userDataDir?: string;
+  readonly localServerRootDir?: string;
+  readonly extraBlockedRoots?: readonly string[];
   readonly platform: NodeJS.Platform;
   readonly env?: Readonly<Record<string, string | undefined>>;
 }): readonly string[] {
-  const { homeDir, userDataDir, platform, env } = options;
-  const platformPath = platform === "win32" ? path.win32 : path;
+  const {
+    homeDir,
+    userDataDir,
+    localServerRootDir,
+    extraBlockedRoots,
+    platform,
+    env,
+  } = options;
   const homePath =
     platform === "win32" && isAbsolutePlatformPath(homeDir, "win32")
       ? path.win32
@@ -289,16 +286,21 @@ function collectBlockedDropRoots(options: {
     "/var/root",
     "/private/var/root",
   ];
-  if (env?.LINGER_HOME) {
-    blockedRoots.push(env.LINGER_HOME);
+  const lingerHomeEnv = env?.LINGER_HOME?.trim();
+  if (lingerHomeEnv && isAbsoluteForDropHost(lingerHomeEnv, platform)) {
+    blockedRoots.push(lingerHomeEnv);
   }
   if (platform === "win32" && env) {
     for (const appRoot of [env.APPDATA, env.LOCALAPPDATA]) {
-      if (appRoot && isAbsolutePlatformPath(appRoot, "win32")) {
+      const trimmed = appRoot?.trim();
+      if (trimmed && isAbsoluteForDropHost(trimmed, "win32")) {
+        const appPathApi = isAbsolutePlatformPath(trimmed, "win32")
+          ? path.win32
+          : path;
         blockedRoots.push(
-          platformPath.join(appRoot, "Linger"),
-          platformPath.join(appRoot, "LingerX"),
-          platformPath.join(appRoot, "SimplexAI"),
+          appPathApi.join(trimmed, "Linger"),
+          appPathApi.join(trimmed, "LingerX"),
+          appPathApi.join(trimmed, "SimplexAI"),
         );
       }
     }
@@ -306,7 +308,22 @@ function collectBlockedDropRoots(options: {
   if (userDataDir) {
     blockedRoots.push(userDataDir);
   }
-  return blockedRoots;
+  const trimmedLocalServerRoot = localServerRootDir?.trim();
+  if (
+    trimmedLocalServerRoot &&
+    isAbsoluteForDropHost(trimmedLocalServerRoot, platform)
+  ) {
+    blockedRoots.push(trimmedLocalServerRoot);
+  }
+  if (extraBlockedRoots) {
+    for (const extraRoot of extraBlockedRoots) {
+      const trimmed = extraRoot?.trim();
+      if (trimmed && isAbsoluteForDropHost(trimmed, platform)) {
+        blockedRoots.push(trimmed);
+      }
+    }
+  }
+  return [...new Set(blockedRoots)];
 }
 
 function hasBlockedDropBasename(
@@ -337,16 +354,19 @@ async function isBlockedDropTargetAsync(
   options: {
     readonly homeDir?: string;
     readonly userDataDir?: string;
+    readonly localServerRootDir?: string;
+    readonly extraBlockedRoots?: readonly string[];
     readonly platform: NodeJS.Platform;
     readonly env?: Readonly<Record<string, string | undefined>>;
   },
 ): Promise<boolean> {
   const homeDir = options.homeDir ?? os.homedir();
-  const env =
-    options.env ?? (options.homeDir === undefined ? process.env : undefined);
+  const env = options.env ?? process.env;
   const blockedRoots = collectBlockedDropRoots({
     homeDir,
     userDataDir: options.userDataDir,
+    localServerRootDir: options.localServerRootDir,
+    extraBlockedRoots: options.extraBlockedRoots,
     platform: options.platform,
     env,
   });
@@ -431,10 +451,13 @@ export async function readValidatedDropFile(
     (targetPlatform === "win32" &&
       (isWindowsDeviceNamespacePath(realBefore) ||
         isWindowsUncPath(realBefore) ||
-        hasWindowsAdsPath(realBefore, "win32"))) ||
+        hasWindowsAdsPath(realBefore, "win32") ||
+        hasWindowsReservedDeviceSegment(realBefore))) ||
     (await isBlockedDropTargetAsync(resolvedPath, realBefore, {
       homeDir: options.homeDir,
       userDataDir: options.userDataDir,
+      localServerRootDir: options.localServerRootDir,
+      extraBlockedRoots: options.extraBlockedRoots,
       platform: targetPlatform,
       env: options.env,
     }))
@@ -615,6 +638,8 @@ export function validateDropFilePath(
   options: {
     readonly homeDir?: string;
     readonly userDataDir?: string;
+    readonly localServerRootDir?: string;
+    readonly extraBlockedRoots?: readonly string[];
     readonly maxBytes?: number;
     readonly platform?: NodeJS.Platform;
     readonly env?: Readonly<Record<string, string | undefined>>;
@@ -662,16 +687,18 @@ export function validateDropFilePath(
     platform === "win32" &&
     (isWindowsDeviceNamespacePath(resolvedPath) ||
       isWindowsUncPath(resolvedPath) ||
-      hasWindowsAdsPath(resolvedPath, "win32"))
+      hasWindowsAdsPath(resolvedPath, "win32") ||
+      hasWindowsReservedDeviceSegment(resolvedPath))
   ) {
     return { ok: false, reason: "unsafe_path" };
   }
 
-  const env =
-    options.env ?? (options.homeDir === undefined ? process.env : undefined);
+  const env = options.env ?? process.env;
   const blockedRoots = collectBlockedDropRoots({
     homeDir,
     userDataDir: options.userDataDir,
+    localServerRootDir: options.localServerRootDir,
+    extraBlockedRoots: options.extraBlockedRoots,
     platform,
     env,
   });

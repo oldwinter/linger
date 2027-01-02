@@ -1,15 +1,6 @@
 import { randomBytes } from "node:crypto";
-import { constants as fsConstants, createWriteStream } from "node:fs";
-import {
-  lstat,
-  mkdir,
-  open,
-  readdir,
-  realpath,
-  rename,
-  rm,
-  stat,
-} from "node:fs/promises";
+import { createWriteStream } from "node:fs";
+import { lstat, mkdir, readdir, rename, rm, stat } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { pipeline } from "node:stream/promises";
@@ -20,7 +11,18 @@ import {
 } from "@linger/local-installation/release-descriptor";
 import { ZipFile } from "yazl";
 
+import { canonicalizeSegmentForSecurityCheck } from "./companion/workspace-path-guard.js";
 import type { ComputerDaemonModule } from "./computer-daemon.js";
+import {
+  hasNoSymlinkBelow,
+  isFileBelow,
+  listFiles,
+  listFilesBelow,
+  MAX_DIAGNOSTICS_FILE_BYTES,
+  newestRegularFiles,
+  readBoundedRegularFile,
+  readDiagnosticsTail,
+} from "./diagnostics-fs.js";
 import { redactDiagnostics } from "./diagnostics-redaction.js";
 import {
   DiagnosticsSender,
@@ -28,7 +30,6 @@ import {
   uploadDiagnostics,
   type PreparedDiagnostics,
 } from "./diagnostics-upload.js";
-import { isPathWithinRoot } from "./local-models-storage.js";
 import { LOCAL_INSTANCE, type Module, type ModuleContext } from "./modules.js";
 import { savedSecretValues, savedSecretValuesAsync } from "./provider-keys.js";
 import type { StatusModule } from "./status.js";
@@ -98,10 +99,23 @@ export const EXCLUDED_NAMES: ReadonlySet<string> = new Set([
   ".git-credentials",
 ]);
 
+const EXTRA_EXCLUDED_CREDENTIAL_NAMES: ReadonlySet<string> = new Set([
+  "oauth_creds.json",
+  "owner.json",
+  "service-account.json",
+  "kubeconfig",
+  "shadow",
+  "master.passwd",
+  "credentials",
+]);
+
 export const excludedFromDiagnostics = (file: string): boolean => {
-  const name = path.win32.basename(file).toLowerCase();
+  const name = canonicalizeSegmentForSecurityCheck(
+    path.win32.basename(file),
+  ).toLowerCase();
   return (
     EXCLUDED_NAMES.has(name) ||
+    EXTRA_EXCLUDED_CREDENTIAL_NAMES.has(name) ||
     // .env, services.env, compose.env, native.env, .env.local…
     name.startsWith(".env") ||
     name.endsWith(".env") ||
@@ -157,7 +171,7 @@ export const homeRedactor = (home: string): ((text: string) => string) => {
 };
 
 // Logs keep their newest part; the bundle stays small enough to send.
-const MAX_FILE_BYTES = 8 * 1024 * 1024;
+const MAX_FILE_BYTES = MAX_DIAGNOSTICS_FILE_BYTES;
 export const MAX_TOTAL_DIAGNOSTICS_BYTES = 48 * 1024 * 1024;
 export const MAX_DIAGNOSTICS_FILES = 200;
 // Localmodels stack run records, deployment records, and engine logs are
@@ -168,124 +182,6 @@ export const MAX_LOCALMODELS_BYTES = 256 * 1024;
 export const MAX_V2_ROLLBACK_HISTORY_BYTES = 256 * 1024;
 
 const MAX_STATE_JSON_BYTES = 256 * 1024;
-
-const readOnlyNoFollowFlags = (): number =>
-  fsConstants.O_RDONLY |
-  (process.platform === "win32" ? 0 : (fsConstants.O_NOFOLLOW ?? 0));
-
-// Verifies that `root` is a non-symlink directory, every path segment from
-// `root` down to `targetPath` is a non-symlink, and `realpath(targetPath)`
-// remains contained within `realpath(root)`.
-const hasNoSymlinkBelow = async (
-  root: string,
-  targetPath: string,
-): Promise<boolean> => {
-  const resolvedRoot = path.resolve(root);
-  const resolvedTarget = path.resolve(targetPath);
-  const rel = path.relative(resolvedRoot, resolvedTarget);
-  if (rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
-    return false;
-  }
-  const rootInfo = await lstat(resolvedRoot).catch(() => undefined);
-  if (!rootInfo || rootInfo.isSymbolicLink() || !rootInfo.isDirectory()) {
-    return false;
-  }
-  const segments = rel.split(path.sep).filter(Boolean);
-  let cursor = resolvedRoot;
-  for (const segment of segments) {
-    cursor = path.join(cursor, segment);
-    const info = await lstat(cursor).catch(() => undefined);
-    if (!info || info.isSymbolicLink()) return false;
-  }
-  const [rootReal, targetReal] = await Promise.all([
-    realpath(resolvedRoot).catch(() => undefined),
-    realpath(resolvedTarget).catch(() => undefined),
-  ]);
-  if (!rootReal || !targetReal) return false;
-  return isPathWithinRoot(rootReal, targetReal, process.platform);
-};
-
-// Reads a bounded regular file using O_NOFOLLOW + fstat to prevent symlink
-// TOCTOU escapes and unbounded memory reads.
-const readBoundedRegularFile = async (
-  file: string,
-  maxBytes: number,
-): Promise<string | undefined> => {
-  let handle: Awaited<ReturnType<typeof open>>;
-  try {
-    handle = await open(file, readOnlyNoFollowFlags());
-  } catch {
-    return undefined;
-  }
-  try {
-    const info = await handle.stat();
-    if (!info.isFile() || info.size === 0 || info.size > maxBytes) {
-      return undefined;
-    }
-    const buffer = Buffer.alloc(info.size);
-    const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
-    return buffer.subarray(0, bytesRead).toString("utf8");
-  } finally {
-    await handle.close();
-  }
-};
-
-const readTail = async (
-  file: string,
-  maxBytes: number = MAX_FILE_BYTES,
-): Promise<string> => {
-  const limit = Number.isFinite(maxBytes)
-    ? Math.max(0, Math.floor(maxBytes))
-    : MAX_FILE_BYTES;
-  const handle = await open(file, readOnlyNoFollowFlags());
-  try {
-    const info = await handle.stat();
-    if (!info.isFile()) {
-      throw new Error("Diagnostics entry is not a regular file");
-    }
-    const { size } = info;
-    const start = Math.max(0, size - limit);
-    const buffer = Buffer.alloc(size - start);
-    const { bytesRead } = await handle.read(buffer, 0, buffer.length, start);
-    const text = buffer.subarray(0, bytesRead).toString("utf8");
-    return start > 0
-      ? `[first ${start} bytes left out]\n${text.slice(text.indexOf("\n") + 1)}`
-      : text;
-  } finally {
-    await handle.close();
-  }
-};
-
-const isFileBelow = async (root: string, file: string): Promise<boolean> => {
-  if (!(await hasNoSymlinkBelow(root, file))) return false;
-  return lstat(file).then(
-    (info) => !info.isSymbolicLink() && info.isFile(),
-    () => false,
-  );
-};
-
-const newestRegularFiles = async (
-  candidates: readonly string[],
-  limit: number,
-  root?: string,
-): Promise<string[]> => {
-  const dated = await Promise.all(
-    candidates.map(async (file) => {
-      const info = await lstat(file).catch(() => undefined);
-      if (!info || info.isSymbolicLink() || !info.isFile()) return undefined;
-      if (root !== undefined && !(await hasNoSymlinkBelow(root, file))) {
-        return undefined;
-      }
-      return { file, mtimeMs: info.mtimeMs };
-    }),
-  );
-  return dated
-    .filter((item): item is { file: string; mtimeMs: number } => Boolean(item))
-    .sort((a, b) => b.mtimeMs - a.mtimeMs || b.file.localeCompare(a.file))
-    .slice(0, limit)
-    .map((item) => item.file)
-    .sort();
-};
 
 const MAX_SECRET_FILE_BYTES = 4 * 1024;
 const MAX_ENDPOINT_STATE_BYTES = 64 * 1024;
@@ -307,7 +203,11 @@ const localmodelsSecretValues = async (home: string): Promise<string[]> => {
   const secrets = await Promise.all(
     keyFiles.map(async (file) => {
       if (!(await hasNoSymlinkBelow(home, file))) return undefined;
-      const raw = await readBoundedRegularFile(file, MAX_SECRET_FILE_BYTES);
+      const raw = await readBoundedRegularFile(
+        file,
+        MAX_SECRET_FILE_BYTES,
+        home,
+      );
       const value = raw?.trim() ?? "";
       return value.length >= 4 ? value : undefined;
     }),
@@ -325,7 +225,11 @@ const localmodelsSecretValues = async (home: string): Promise<string[]> => {
     ...connections,
   ]) {
     if (!(await hasNoSymlinkBelow(home, file))) continue;
-    const raw = await readBoundedRegularFile(file, MAX_ENDPOINT_STATE_BYTES);
+    const raw = await readBoundedRegularFile(
+      file,
+      MAX_ENDPOINT_STATE_BYTES,
+      home,
+    );
     if (!raw) continue;
     try {
       const record = JSON.parse(raw) as {
@@ -424,44 +328,6 @@ const localmodelsFiles = async (
     entry: diagnosticsEntry(prefix, home, file),
     maxBytes: MAX_LOCALMODELS_BYTES,
   }));
-};
-
-const listFiles = async (
-  directory: string,
-  depth: number,
-  keep: (file: string) => boolean,
-  skip: ReadonlySet<string> = new Set(),
-): Promise<string[]> => {
-  const dirInfo = await lstat(directory).catch(() => undefined);
-  if (!dirInfo || dirInfo.isSymbolicLink() || !dirInfo.isDirectory()) {
-    return [];
-  }
-  const entries = await readdir(directory, { withFileTypes: true }).catch(
-    () => [],
-  );
-  const files: string[] = [];
-  for (const entry of entries) {
-    if (entry.isSymbolicLink()) continue;
-    const file = path.join(directory, entry.name);
-    if (entry.isDirectory()) {
-      if (depth > 0 && !skip.has(entry.name))
-        files.push(...(await listFiles(file, depth - 1, keep, skip)));
-    } else if (entry.isFile() && keep(file)) {
-      files.push(file);
-    }
-  }
-  return files.sort();
-};
-
-const listFilesBelow = async (
-  root: string,
-  directory: string,
-  depth: number,
-  keep: (file: string) => boolean,
-  skip: ReadonlySet<string> = new Set(),
-): Promise<string[]> => {
-  if (!(await hasNoSymlinkBelow(root, directory))) return [];
-  return listFiles(directory, depth, keep, skip);
 };
 
 // What an installation home holds that explains a failure: the installer's
@@ -643,7 +509,7 @@ export const readRecentRedactedLogs = async (
     .filter((name) => name.toLowerCase().endsWith(".log"))
     .map((name) => path.join(logsDir, name))
     .filter((file) => !excludedFromDiagnostics(file));
-  const recentFiles = await newestRegularFiles(candidates, maxFiles);
+  const recentFiles = await newestRegularFiles(candidates, maxFiles, logsDir);
   if (recentFiles.length === 0) return null;
 
   const homes = [
@@ -666,12 +532,13 @@ export const readRecentRedactedLogs = async (
   const sections: string[] = [];
   for (const file of recentFiles) {
     if (!(await isFileBelow(logsDir, file))) continue;
-    let raw: string;
+    let raw: string | undefined;
     try {
-      raw = await readTail(file, perFileBudget);
+      raw = await readDiagnosticsTail(file, perFileBudget, logsDir);
     } catch {
       continue;
     }
+    if (raw === undefined) continue;
     const trimmed = raw.trim();
     if (!trimmed) continue;
     let sanitized = trimmed;
@@ -848,7 +715,11 @@ export const collectDiagnostics = async (
         parse: (value: unknown) => T,
       ): Promise<T | undefined> => {
         if (!(await hasNoSymlinkBelow(home, file))) return undefined;
-        const raw = await readBoundedRegularFile(file, MAX_STATE_JSON_BYTES);
+        const raw = await readBoundedRegularFile(
+          file,
+          MAX_STATE_JSON_BYTES,
+          home,
+        );
         if (!raw) return undefined;
         return parse(JSON.parse(raw));
       };
@@ -913,7 +784,9 @@ export const collectDiagnostics = async (
         item.maxBytes ?? MAX_FILE_BYTES,
         remainingTotalBytes,
       );
-      addText(item.entry, await readTail(item.file, cap), {
+      const tail = await readDiagnosticsTail(item.file, cap, root);
+      if (tail === undefined) continue;
+      addText(item.entry, tail, {
         enforceBudget: true,
       });
     } catch (error) {
