@@ -1,6 +1,6 @@
 import * as T from "three";
 import { mergeGeometries } from "three/examples/jsm/utils/BufferGeometryUtils.js";
-import { Batch, randomSeries, surface } from "./geometry";
+import { Batch, disposeTree, randomSeries, surface } from "./geometry";
 import { rise, type Plan } from "./plan";
 
 export const themes = {
@@ -348,8 +348,27 @@ export function environment(
       b.box(x + side * 7, -3.86, z, 1.55, 0.76, 2.1, "#394963", 0.27);
     }
   }
-  trees(root, b, plan, theme, season);
-  const skyline = surface("windows", night ? "#192339" : "#60768b", night);
+  const foliageGroup = new T.Group();
+  root.add(foliageGroup);
+  const buildFoliage = (activeSeason: Season) => {
+    for (const child of [...foliageGroup.children]) disposeTree(child);
+    const treeBatch = new Batch(foliageGroup);
+    trees(foliageGroup, treeBatch, plan, theme, activeSeason);
+    treeBatch.finish();
+  };
+  buildFoliage(season);
+
+  const skylineGroup = new T.Group();
+  root.add(skylineGroup);
+  let windowsMesh: T.Mesh<T.BufferGeometry, T.MeshBasicMaterial> | undefined;
+  let skylineBuildings: T.Group | undefined;
+  const skylinePositions: {
+    x: number;
+    z: number;
+    h: number;
+    s: number;
+    antenna: boolean;
+  }[] = [];
   const windowPlanes: T.BufferGeometry[] = [];
   for (let i = 0; i < 62; i++) {
     const angle = (i / 62) * Math.PI * 2;
@@ -359,16 +378,7 @@ export function environment(
     const h = 3 + random() * Math.max(13, plan.roof * rise * 0.91);
     const s = 2.9 + random() * 4.2;
     if (z > 4) continue;
-    b.box(x, h / 2 - 5, z, s, h, s, night ? "#202c4b" : "#93a4b5");
-    b.box(
-      x,
-      h - 4.5,
-      z,
-      s * 0.72,
-      1.2,
-      s * 0.72,
-      night ? "#1a2340" : "#8696a9",
-    );
+    skylinePositions.push({ x, z, h, s, antenna: i % 4 === 0 });
     const frontGeo = new T.PlaneGeometry(s * 0.93, h * 0.97);
     frontGeo.translate(x, h / 2 - 5, z + s * 0.5 + 0.03);
     windowPlanes.push(frontGeo);
@@ -376,15 +386,54 @@ export function environment(
     faceGeo.rotateY(Math.PI / 2);
     faceGeo.translate(x - Math.sign(x) * (s * 0.5 + 0.03), h / 2 - 5, z);
     windowPlanes.push(faceGeo);
-    if (i % 4 === 0) {
-      b.tube(x, h - 3, z, 0.043, 3, p.trim);
-      b.ball(x, h - 1.5, z, 0.1, 0.1, 0.1, "#ff6957", "light");
-    }
   }
+  const buildSkylineShell = (isNight: boolean) => {
+    if (skylineBuildings) disposeTree(skylineBuildings);
+    skylineBuildings = new T.Group();
+    skylineGroup.add(skylineBuildings);
+    const sb = new Batch(skylineBuildings);
+    for (const item of skylinePositions) {
+      sb.box(
+        item.x,
+        item.h / 2 - 5,
+        item.z,
+        item.s,
+        item.h,
+        item.s,
+        isNight ? "#202c4b" : "#93a4b5",
+      );
+      sb.box(
+        item.x,
+        item.h - 4.5,
+        item.z,
+        item.s * 0.72,
+        1.2,
+        item.s * 0.72,
+        isNight ? "#1a2340" : "#8696a9",
+      );
+      if (item.antenna) {
+        sb.tube(item.x, item.h - 3, item.z, 0.043, 3, p.trim);
+        sb.ball(
+          item.x,
+          item.h - 1.5,
+          item.z,
+          0.1,
+          0.1,
+          0.1,
+          "#ff6957",
+          "light",
+        );
+      }
+    }
+    sb.finish();
+  };
+  buildSkylineShell(night);
+
   if (windowPlanes.length) {
     const mergedWindows = mergeGeometries(windowPlanes);
     for (const geo of windowPlanes) geo.dispose();
-    const windowsMesh = new T.Mesh(
+    const skyline = surface("windows", night ? "#192339" : "#60768b", night);
+    windowsMesh = new T.Mesh(
       mergedWindows,
       new T.MeshBasicMaterial({
         map: skyline,
@@ -393,10 +442,46 @@ export function environment(
       }),
     );
     windowsMesh.receiveShadow = false;
-    root.add(windowsMesh);
-  } else {
-    skyline.dispose();
+    skylineGroup.add(windowsMesh);
   }
   b.finish();
-  return weather(root, plan, season);
+
+  const weatherGroup = new T.Group();
+  root.add(weatherGroup);
+  let weatherUniform = weather(weatherGroup, plan, season);
+  let currentNight = night;
+  let currentSeason = season;
+
+  return {
+    get value() {
+      return weatherUniform.value;
+    },
+    set value(v: number) {
+      weatherUniform.value = v;
+    },
+    setNight(nextNight: boolean) {
+      if (nextNight === currentNight) return;
+      currentNight = nextNight;
+      buildSkylineShell(nextNight);
+      if (windowsMesh) {
+        const prevMap = windowsMesh.material.map;
+        windowsMesh.material.map = surface(
+          "windows",
+          nextNight ? "#192339" : "#60768b",
+          nextNight,
+        );
+        windowsMesh.material.needsUpdate = true;
+        prevMap?.dispose();
+      }
+    },
+    setSeason(nextSeason: Season) {
+      if (nextSeason === currentSeason) return;
+      currentSeason = nextSeason;
+      buildFoliage(nextSeason);
+      const prevTime = weatherUniform.value;
+      for (const child of [...weatherGroup.children]) disposeTree(child);
+      weatherUniform = weather(weatherGroup, plan, nextSeason);
+      weatherUniform.value = prevTime;
+    },
+  };
 }

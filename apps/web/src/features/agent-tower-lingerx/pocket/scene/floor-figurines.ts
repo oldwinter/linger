@@ -64,6 +64,7 @@ export class FloorDeskFigurines {
     roughness: 0.34,
   });
   private disposed = false;
+  private lastSyncSignature = "";
 
   constructor(
     private figureCache: FigureCache,
@@ -85,6 +86,25 @@ export class FloorDeskFigurines {
 
   sync(input: FloorFigurinesSyncInput): boolean {
     if (this.disposed) return false;
+    const isEligibleMode =
+      input.characterMode === "bots" &&
+      !input.detailActive &&
+      input.focusFloor !== null &&
+      input.focusFloor >= 2;
+    let sig: string;
+    if (!isEligibleMode) {
+      sig = "off";
+    } else {
+      let floorFigures = "";
+      for (let i = 0; i < input.plan.slots.length; i++) {
+        const s = input.plan.slots[i]!;
+        if (s.floor !== input.focusFloor) continue;
+        floorFigures += `${s.key}:${s.state}:${s.figure ?? ""}:${input.stowed?.has(s.id) ? 1 : 0}|`;
+      }
+      sig = `${input.plan.structureSignature}|${input.focusFloor}|${input.focusRoom ?? ""}|${input.selected ?? ""}|${floorFigures}`;
+    }
+    if (sig === this.lastSyncSignature) return false;
+    this.lastSyncSignature = sig;
     const desired = this.selectTargetSlots(input);
     const desiredMap = new Map<
       string,
@@ -263,6 +283,7 @@ export class FloorDeskFigurines {
   }
 
   detachAll() {
+    this.lastSyncSignature = "";
     for (const entry of this.slots.values()) {
       this.teardownEntry(entry);
     }

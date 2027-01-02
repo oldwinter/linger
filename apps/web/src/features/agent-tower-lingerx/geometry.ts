@@ -198,6 +198,7 @@ interface Part {
 export class Batch {
   private parts = new Map<Finish, Part[]>();
   private lights: T.Vector3[] = [];
+  private glows: { x: number; y: number; z: number; r: number }[] = [];
   constructor(
     readonly parent: T.Object3D,
     readonly maps: {
@@ -307,34 +308,75 @@ export class Batch {
   }
   glow(x: number, y: number, z: number, r = 2) {
     this.lights.push(new T.Vector3(x, y, z));
-    const map = (this.maps.glow ??= texture(96, 96, (c) => {
-      const g = c.createRadialGradient(48, 48, 0, 48, 48, 48);
-      g.addColorStop(0, "#ffe8ae99");
-      g.addColorStop(0.5, "#ffab562a");
-      g.addColorStop(1, "#ff994400");
-      c.fillStyle = g;
-      c.fillRect(0, 0, 96, 96);
-    }));
-    const light = new T.Sprite(
-      new T.SpriteMaterial({
-        map,
-        blending: T.AdditiveBlending,
-        opacity: 0.58,
-        depthWrite: false,
-        toneMapped: false,
-      }),
-    );
-    light.position.set(x, y + 0.18, z);
-    light.scale.setScalar(r * 1.08);
-    this.parent.add(light);
-    const pool = plane(this.parent, x, 0.035, z, r * 2, r * 2, map, true, true);
-    Object.assign(pool.material, {
-      transparent: true,
-      depthWrite: false,
-      blending: T.AdditiveBlending,
-    });
+    this.glows.push({ x, y, z, r });
   }
   finish() {
+    if (this.glows.length) {
+      const map = (this.maps.glow ??= texture(96, 96, (c) => {
+        const g = c.createRadialGradient(48, 48, 0, 48, 48, 48);
+        g.addColorStop(0, "#ffe8ae99");
+        g.addColorStop(0.5, "#ffab562a");
+        g.addColorStop(1, "#ff994400");
+        c.fillStyle = g;
+        c.fillRect(0, 0, 96, 96);
+      }));
+      const count = this.glows.length;
+      const haloGeo = new T.PlaneGeometry(1, 1);
+      const haloMat = new T.ShaderMaterial({
+        uniforms: { glowMap: { value: map } },
+        vertexShader: `varying vec2 vUv;
+void main() {
+  vUv = uv;
+  vec4 mvCenter = modelViewMatrix * instanceMatrix * vec4(0.0, 0.0, 0.0, 1.0);
+  float scale = length(instanceMatrix[0].xyz);
+  mvCenter.xy += position.xy * scale;
+  gl_Position = projectionMatrix * mvCenter;
+}`,
+        fragmentShader: `uniform sampler2D glowMap;
+varying vec2 vUv;
+void main() {
+  vec4 tex = texture2D(glowMap, vUv);
+  gl_FragColor = vec4(tex.rgb, tex.a * 0.58);
+}`,
+        blending: T.AdditiveBlending,
+        transparent: true,
+        depthWrite: false,
+        toneMapped: false,
+      });
+      const halos = new T.InstancedMesh(haloGeo, haloMat, count);
+      halos.frustumCulled = false;
+
+      const poolGeo = new T.PlaneGeometry(1, 1);
+      poolGeo.rotateX(-Math.PI / 2);
+      const poolMat = new T.MeshBasicMaterial({
+        map,
+        side: T.DoubleSide,
+        transparent: true,
+        depthWrite: false,
+        blending: T.AdditiveBlending,
+        toneMapped: false,
+      });
+      const pools = new T.InstancedMesh(poolGeo, poolMat, count);
+      pools.frustumCulled = false;
+
+      const dummy = new T.Object3D();
+      for (let i = 0; i < count; i++) {
+        const g = this.glows[i]!;
+        dummy.position.set(g.x, g.y + 0.18, g.z);
+        dummy.scale.setScalar(g.r * 1.08);
+        dummy.updateMatrix();
+        halos.setMatrixAt(i, dummy.matrix);
+
+        dummy.position.set(g.x, 0.035, g.z);
+        dummy.scale.set(g.r * 2, 1, g.r * 2);
+        dummy.updateMatrix();
+        pools.setMatrixAt(i, dummy.matrix);
+      }
+      halos.instanceMatrix.needsUpdate = true;
+      pools.instanceMatrix.needsUpdate = true;
+      this.parent.add(halos, pools);
+      this.glows.length = 0;
+    }
     for (const [kind, parts] of this.parts) {
       const p = new T.Vector3();
       for (const { geometry, color } of parts) {

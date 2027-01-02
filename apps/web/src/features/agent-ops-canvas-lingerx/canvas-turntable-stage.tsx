@@ -1,5 +1,5 @@
 import { Rotate360Icon } from "@hugeicons/core-free-icons";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 
 import { Icon } from "@/components/ui/icon";
 import PocketMini from "@/features/agent-tower-lingerx/pocket/album/mini";
@@ -39,7 +39,7 @@ export default function CanvasTurntableStage({
   visible,
 }: CanvasTurntableStageProps) {
   const t = useT();
-  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const stageHostRef = useRef<HTMLDivElement>(null);
   const stageRef = useRef<Turntable | null>(null);
   const angleRef = useRef<number>(INITIAL_YAW_DEG);
   const draggingRef = useRef<{
@@ -57,10 +57,11 @@ export default function CanvasTurntableStage({
 
   const active = stageReady && !webglUnavailable && loadedFigureId === figureId;
 
-  // Mount ONE WebGL2 turntable per popover lifetime; dispose synchronously on unmount.
-  useEffect(() => {
-    const canvas = canvasRef.current;
-    if (!canvas || typeof WebGL2RenderingContext === "undefined") {
+  // Mount ONE pooled WebGL2 turntable synchronously before paint so the initial
+  // figure load starts in the same commit without an extra render round-trip.
+  useLayoutEffect(() => {
+    const host = stageHostRef.current;
+    if (!host || typeof WebGL2RenderingContext === "undefined") {
       setWebglUnavailable(true);
       return undefined;
     }
@@ -77,7 +78,10 @@ export default function CanvasTurntableStage({
     };
 
     try {
-      instance = createTurntable(canvas, handleLost, { useSharedCache: true });
+      instance = createTurntable(host, handleLost, {
+        pooled: true,
+        useSharedCache: true,
+      });
       stageRef.current = instance;
       setStageReady(true);
     } catch {
@@ -95,7 +99,7 @@ export default function CanvasTurntableStage({
   // Swap target figure inside the single WebGL2 turntable when figureId changes.
   useEffect(() => {
     const stage = stageRef.current;
-    if (!stageReady || !stage) return undefined;
+    if (!stage) return undefined;
     const controller = new AbortController();
     setLoadFailed(false);
     setLoadedFigureId(null);
@@ -180,7 +184,7 @@ export default function CanvasTurntableStage({
         </div>
       ) : null}
 
-      <canvas
+      <div
         aria-hidden={!active}
         aria-label={t(m.turntableRotateAria, { name: figureLabel })}
         aria-valuemax={359}
@@ -235,7 +239,7 @@ export default function CanvasTurntableStage({
             draggingRef.current = null;
           }
         }}
-        ref={canvasRef}
+        ref={stageHostRef}
         role="slider"
         style={{ visibility: active ? "visible" : "hidden" }}
         tabIndex={active ? 0 : -1}

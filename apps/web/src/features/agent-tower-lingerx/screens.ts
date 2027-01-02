@@ -17,6 +17,20 @@ export const channels = [
 
 const DRAW_HZ = 2.5;
 
+export function applyScreenChannelUv(
+  uv: T.BufferAttribute | T.InterleavedBufferAttribute,
+  vertexOffset: number,
+  index: number,
+) {
+  for (let i = 0; i < 4; i++)
+    uv.setXY(
+      vertexOffset + i,
+      ((index % 4) + 0.01 + (i % 2) * 0.98) / 4,
+      (2 - Math.floor(index / 4) + 0.01 + (i < 2 ? 0.98 : 0)) / 3,
+    );
+  uv.needsUpdate = true;
+}
+
 export class Screens {
   readonly atlas = markSharedTexture(texture(1024, 432, () => {}));
   private last = -1;
@@ -46,14 +60,7 @@ export class Screens {
   channel(mesh: T.Mesh, index: number) {
     if (this.targets.get(mesh) === index) return;
     this.targets.set(mesh, index);
-    const uv = mesh.geometry.getAttribute("uv");
-    for (let i = 0; i < 4; i++)
-      uv.setXY(
-        i,
-        ((index % 4) + 0.01 + (i % 2) * 0.98) / 4,
-        (2 - Math.floor(index / 4) + 0.01 + (i < 2 ? 0.98 : 0)) / 3,
-      );
-    uv.needsUpdate = true;
+    applyScreenChannelUv(mesh.geometry.getAttribute("uv"), 0, index);
   }
 
   draw(time: number, visible = true) {

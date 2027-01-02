@@ -1,9 +1,10 @@
-import { memo } from "react";
+import { memo, useEffect, useRef } from "react";
 
 import PocketMini from "@/features/agent-tower-lingerx/pocket/album/mini";
 import { useT } from "@/i18n/use-translation";
 
 import type { CanvasAgentFigureInfo } from "./canvas-figure-sync";
+import { scheduleTurntablePreload } from "./canvas-turntable-preload";
 import { opsCanvasMessages as m } from "./ops-canvas.messages";
 
 export interface CanvasFigureBadgeProps {
@@ -27,10 +28,29 @@ export const CanvasFigureBadge = memo(function CanvasFigureBadge({
   title,
 }: CanvasFigureBadgeProps) {
   const t = useT();
+  const cancelPreloadRef = useRef<(() => void) | null>(null);
   const label = t(m.figureBadgeInspectAria, {
     figure: `#${figureInfo.number}`,
     title,
   });
+
+  useEffect(
+    () => () => {
+      cancelPreloadRef.current?.();
+      cancelPreloadRef.current = null;
+    },
+    [],
+  );
+
+  const startPreload = () => {
+    cancelPreloadRef.current?.();
+    cancelPreloadRef.current = scheduleTurntablePreload(figureInfo.figure);
+  };
+
+  const stopPreload = () => {
+    cancelPreloadRef.current?.();
+    cancelPreloadRef.current = null;
+  };
 
   if (compact) {
     return (
@@ -58,13 +78,18 @@ export const CanvasFigureBadge = memo(function CanvasFigureBadge({
       data-figure-number={`#${figureInfo.number}`}
       data-testid={`ops-canvas-figure-badge-${nodeId}`}
       data-voice-readonly=""
+      onBlur={stopPreload}
       onClick={(event) => {
+        stopPreload();
         event.stopPropagation();
         onInspect?.(nodeId);
       }}
+      onFocus={startPreload}
       onPointerDown={(event) => {
         event.stopPropagation();
       }}
+      onPointerEnter={startPreload}
+      onPointerLeave={stopPreload}
       style={{ height: 34, width: 34 }}
       title={label}
       type="button"
