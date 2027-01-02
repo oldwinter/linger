@@ -8,9 +8,11 @@ import {
   useCallback,
   useEffect,
   useId,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
+  type ReactNode,
 } from "react";
 
 import { navigationScrollBehavior } from "@/app/scroll-behavior";
@@ -33,6 +35,7 @@ import {
   triggerRoomApprovalCooldown,
   type RegisteredApprovalCard,
 } from "./approval-ux-store";
+import type { DockedApprovalAvailability } from "./docked-approval-slot";
 import {
   extractDockedApprovalSummary,
   useDockedApprovalCard,
@@ -104,6 +107,7 @@ const kbdClass =
 
 export interface DockedApprovalCardProps {
   readonly card: DecisionMessageCard;
+  readonly eaveControls?: ReactNode;
   readonly keyboardEligible?: boolean;
   readonly onDismiss: () => void;
   readonly onViewInThread?: () => void;
@@ -120,6 +124,7 @@ export interface DockedApprovalCardProps {
  */
 export function DockedApprovalCard({
   card,
+  eaveControls,
   keyboardEligible = false,
   onDismiss,
   onViewInThread,
@@ -326,6 +331,7 @@ export function DockedApprovalCard({
                 </p>
               </div>
               <div className="flex shrink-0 items-center gap-1">
+                {eaveControls}
                 {onViewInThread ? (
                   <button
                     className={cn(quietButtonClass, "h-6 gap-1 px-1.5")}
@@ -516,13 +522,19 @@ export function DockedApprovalCard({
 export interface DockedApprovalSlotProps {
   readonly actions: RoomChatTimelineActions;
   readonly data: RoomChatData;
+  readonly eaveControls?: ReactNode;
+  readonly onAvailabilityChange?: (next: DockedApprovalAvailability) => void;
   readonly state: RoomChatConversationState;
+  readonly visible?: boolean;
 }
 
 export function DockedApprovalSlotView({
   actions,
   data,
+  eaveControls,
+  onAvailabilityChange,
   state,
+  visible = true,
 }: DockedApprovalSlotProps) {
   const atBottom = Boolean(state.timeline && !state.timeline.awayFromLatest);
   const {
@@ -541,6 +553,19 @@ export function DockedApprovalSlotView({
     workspaceAgentIds: actions.workspaceAgentIds,
   });
 
+  const decisionKey = active && candidate ? candidate.decisionKey : null;
+
+  useLayoutEffect(() => {
+    onAvailabilityChange?.({ active: Boolean(decisionKey), decisionKey });
+  }, [decisionKey, onAvailabilityChange]);
+
+  useLayoutEffect(
+    () => () => {
+      onAvailabilityChange?.({ active: false, decisionKey: null });
+    },
+    [onAvailabilityChange],
+  );
+
   const handleViewInThread = useCallback(() => {
     if (!candidate) return;
     dismiss();
@@ -553,7 +578,7 @@ export function DockedApprovalSlotView({
     });
   }, [candidate, dismiss, state.timeline]);
 
-  if (!active || !candidate) return null;
+  if (!visible || !active || !candidate) return null;
 
   const requester = candidate.card.requester ?? candidate.message.author;
   const requesterName =
@@ -562,7 +587,8 @@ export function DockedApprovalSlotView({
   return (
     <DockedApprovalCard
       card={candidate.card}
-      key={candidate.decisionKey}
+      eaveControls={eaveControls}
+      key={`${scopeKey}:${candidate.decisionKey}`}
       keyboardEligible={keyboardEligible}
       onDismiss={dismiss}
       onViewInThread={handleViewInThread}

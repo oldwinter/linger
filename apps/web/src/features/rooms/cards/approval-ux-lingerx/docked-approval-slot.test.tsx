@@ -4,10 +4,15 @@ import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import type {
   TeamHubActorRef,
   TeamHubMessage,
+  TeamHubRoomQueuedMessage,
 } from "@/features/teamhub/teamhub-types";
 import { resetLanguageForTest, setLanguage, translate } from "@/i18n/language";
 import approvalUxZhCnShard from "@/i18n/locales/lingerx/approval-ux-lingerx.zh-CN.json";
 
+import {
+  arbitrateRoomComposerEave,
+  ComposerEaveHost,
+} from "../../chat/composer-arbiter-lingerx/composer-eave-host";
 import { RoomMessageCard } from "../room-message-card";
 import type {
   DecisionMessageCard,
@@ -23,7 +28,10 @@ import {
   upsertPendingApprovalCard,
   type ApprovalShortcutAction,
 } from "./approval-ux-store";
-import { DockedApprovalSlot } from "./docked-approval-slot";
+import {
+  DockedApprovalSlot,
+  useDockedApprovalEaveAvailability,
+} from "./docked-approval-slot";
 import { DockedApprovalCard } from "./docked-approval-view";
 import {
   extractDockedApprovalSummary,
@@ -54,6 +62,7 @@ beforeAll(async () => {
     import("../decision-runtime-permission-view"),
     import("../decision-cli-action-view"),
     import("./approval-keyboard-shortcuts"),
+    import("./docked-approval-view"),
   ]);
 });
 
@@ -966,5 +975,295 @@ describe("DockedApprovalCard inline visibility, shortcut gating & room scope", (
     fireEvent.keyDown(dockB, { key: "Enter" });
     expect(approveB).toHaveBeenCalledTimes(1);
     expect(approveA).not.toHaveBeenCalled();
+  });
+
+  it("arbitrates DockedApprovalSlot inside ComposerEaveHost with zero double-stacking, +N more count, and fresh cooldown after Tier-1 safety clears", async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal("IntersectionObserver", FakeIntersectionObserver);
+    stubPointerMedia(false);
+
+    const card = makeApprovalCard({
+      runtime_permission: {
+        input: '{"command":"pnpm test"}',
+        kind: "code",
+        rationale: "Short safe test run.",
+        title: "Run tests",
+        tool: "Bash",
+      },
+    });
+    const msg = makeApprovalMessage("msg-arbiter-1", card);
+    const queuedItem: TeamHubRoomQueuedMessage = {
+      author: HUMAN,
+      can_steer: true,
+      created_at: "2026-12-20T10:01:00Z",
+      message_id: "queued-1",
+      raw_message: "Follow-up task once tests finish",
+      room_id: ROOM_ID,
+      run_ids: [],
+      target_agents: [AGENT],
+    };
+
+    function ArbiterHarness({
+      hasOutboxReview = false,
+      hasQueued = true,
+    }: {
+      readonly hasOutboxReview?: boolean;
+      readonly hasQueued?: boolean;
+    }) {
+      const scopeKey = `${TENANT_ID}:${ROOM_ID}`;
+      const availability = useDockedApprovalEaveAvailability(scopeKey);
+      const dockedActive = Boolean(availability.reported?.active);
+      const arbitration = arbitrateRoomComposerEave({
+        activeGoalError: null,
+        agentDirectoryErrorUpdatedAt: 0,
+        canComposeInRoom: true,
+        computerNoticeActive: false,
+        computerNoticeKey: "",
+        cycleOffset: 0,
+        deferredDraftBody: "",
+        dismissedTokens: new Set(),
+        dockedApprovalActive: dockedActive,
+        dockedApprovalDecisionKey: dockedActive
+          ? availability.reported?.decisionKey
+          : null,
+        hasActiveGoal: false,
+        hasAirlockDecision: false,
+        hasHighRiskSendGuard: false,
+        hasLocalQueueItems: false,
+        hasMeetingRoutine: false,
+        hasModelRecovery: false,
+        hasModelSetup: false,
+        hasQueuedMessages: hasQueued,
+        highRiskSendMessage: null,
+        highRiskSendNoticeActive: false,
+        manualContinueActive: false,
+        pendingOutboxReviewClientId: hasOutboxReview
+          ? "outbox-client-1"
+          : undefined,
+        privacyChannelKind: "local",
+        privacyHoldActive: false,
+        queuedActionError: null,
+        queuedMessageIds: hasQueued ? [queuedItem.message_id] : [],
+        quoteExpiredActive: false,
+        recoveredEditActive: false,
+        runtimeSlashNotice: null,
+        savedRoutineId: null,
+        shareableDocumentsErrorUpdatedAt: 0,
+        showAgentDirectoryError: false,
+        showLiveAirlockBar: false,
+        showShareableDocumentsError: false,
+      });
+
+      const slotActions = {
+        actorDisplayNames: { [AGENT.id]: AGENT.display_name },
+        workspaceAgentIds: new Set([AGENT.id]),
+      } as never;
+      const slotData = { roomId: ROOM_ID, tenantId: TENANT_ID } as never;
+      const slotState = {
+        currentActorId: HUMAN.id,
+        orderedMessages: [msg],
+        timeline: { awayFromLatest: false, timelineElement: null },
+      } as never;
+
+      return (
+        <ApprovalKeyboardHost roomId={ROOM_ID} tenantId={TENANT_ID}>
+          <RoomMessageCard
+            card={card}
+            currentActorId={HUMAN.id}
+            messageId={msg.id}
+            onDecision={vi.fn()}
+            roomId={ROOM_ID}
+            roomMemberDecisionAllowed
+            tenantId={TENANT_ID}
+          />
+          <ComposerEaveHost
+            accountId="acc-1"
+            activeEave={arbitration.activeEave}
+            activeGoal={{
+              activeGoal: null,
+              dismissErrorNotice: vi.fn(),
+              dismissTerminalState: vi.fn(),
+              errorNotice: null,
+              forceStopEscalated: false,
+              forceStopPending: false,
+              requestForceStop: vi.fn(),
+              requestSoftCancel: vi.fn(),
+              showForceStop: false,
+              softCancelPending: false,
+            }}
+            actorDisplayNames={{
+              [AGENT.id]: AGENT.display_name,
+              [HUMAN.id]: HUMAN.display_name,
+            }}
+            agentDirectoryError={{
+              dismissed: false,
+              errorKey: 0,
+              isError: false,
+              onDismiss: vi.fn(),
+              onRetry: vi.fn(),
+            }}
+            airlockOverview={undefined}
+            busy={false}
+            client={{} as never}
+            computerNotice={null}
+            currentActorId={HUMAN.id}
+            deferredDraftBody=""
+            directAgentPeer={AGENT}
+            hasCorrectionRule={false}
+            highRiskSendNotice={null}
+            isDirectRoom
+            isRoomOwner
+            liveDraftBody=""
+            localQueueScopeKey={scopeKey}
+            manualContinueNotice={null}
+            meetingRoutine={{
+              busy: false,
+              enabled: false,
+              onDismiss: vi.fn(),
+              onEditingChange: vi.fn(),
+              onSavedIdChange: vi.fn(),
+              roomName: "Nova",
+              suggest: false,
+            }}
+            modelRecoveryHasPrivacyReview={false}
+            modelRecoveryNode={null}
+            onAutoResumeAfterDecision={vi.fn(async () => ({ resumed: false }))}
+            onConfirmHighRiskSend={vi.fn()}
+            onCycleNextEave={vi.fn()}
+            onDeferCurrentEave={vi.fn()}
+            onDismissManualContinue={vi.fn()}
+            onDismissQuoteExpired={vi.fn()}
+            onDismissShareableDocumentsError={vi.fn()}
+            onEditHighRiskDraft={vi.fn()}
+            onManualContinueRequired={vi.fn()}
+            onNavigateToRoom={vi.fn()}
+            onReplaceDraftBody={vi.fn()}
+            onRetryShareableDocuments={vi.fn()}
+            orderedMessages={[msg]}
+            outboxReviewNode={
+              <div data-testid="mock-outbox-review">
+                Review recipient change
+              </div>
+            }
+            pendingAirlockDecisions={[]}
+            pendingHighRiskSend={null}
+            privacyBannerNode={null}
+            privacyChannel={{ kind: "local" } as never}
+            privacyHeld={false}
+            queuedCount={arbitration.queuedCount}
+            queuedMessages={{
+              actionError: null,
+              cancelMessage: vi.fn(),
+              dismissError: vi.fn(),
+              pendingActionByMessageId: {},
+              steerMessage: vi.fn(),
+              visibleItems: hasQueued ? [queuedItem] : [],
+            }}
+            recoveredEditBanner={null}
+            renderDockedApproval={(controls) => (
+              <DockedApprovalSlot
+                actions={slotActions}
+                data={slotData}
+                eaveControls={controls}
+                onAvailabilityChange={availability.onAvailabilityChange}
+                state={slotState}
+                visible={arbitration.activeEave?.kind === "docked_approval"}
+              />
+            )}
+            roomId={ROOM_ID}
+            roomSharingText=""
+            runtimeSlash={{
+              confirmFreshChat: vi.fn(),
+              dismissNotice: vi.fn(),
+              notice: null,
+            }}
+            shouldMountRecovery={false}
+            showRoomSharing={false}
+            simpleMode={false}
+            suggestionBusy
+            tenantId={TENANT_ID}
+          />
+        </ApprovalKeyboardHost>
+      );
+    }
+
+    const { container, rerender } = render(<ArbiterHarness />);
+    await flushLazyShortcuts();
+
+    // 1. Inline card visible: queued_messages owns the single slot, no dock, no empty strip.
+    act(() => FakeIntersectionObserver.report(0.8));
+    expect(screen.getAllByTestId("composer-eave-strip")).toHaveLength(1);
+    expect(screen.getByTestId("composer-eave-strip")).toHaveAttribute(
+      "data-composer-eave-kind",
+      "queued_messages",
+    );
+    expect(
+      container.querySelector('[data-docked-approval-card="true"]'),
+    ).toBeNull();
+
+    // 2. Inline card scrolled away: docked_approval wins the single slot with +1 more and zero stacking.
+    act(() => FakeIntersectionObserver.report(0));
+    expect(screen.getAllByTestId("composer-eave-strip")).toHaveLength(1);
+    const activeStrip = screen.getByTestId("composer-eave-strip");
+    expect(activeStrip).toHaveAttribute(
+      "data-composer-eave-kind",
+      "docked_approval",
+    );
+    expect(activeStrip).toHaveAttribute("data-composer-eave-queued-count", "1");
+    expect(
+      container.querySelector('[data-docked-approval-card="true"]'),
+    ).not.toBeNull();
+    expect(
+      screen.getByTestId("composer-eave-queued-indicator"),
+    ).toHaveTextContent("+1 more");
+    expect(screen.queryByText("Follow-up task once tests finish")).toBeNull();
+
+    // 3. Higher Tier-1 safety gate (outbox_review) preempts dock and counts both waiting eaves (+2 more).
+    rerender(<ArbiterHarness hasOutboxReview />);
+    expect(screen.getAllByTestId("composer-eave-strip")).toHaveLength(1);
+    expect(screen.getByTestId("composer-eave-strip")).toHaveAttribute(
+      "data-composer-eave-kind",
+      "outbox_review",
+    );
+    expect(screen.getByTestId("mock-outbox-review")).toBeInTheDocument();
+    expect(
+      screen.getByTestId("composer-eave-queued-indicator"),
+    ).toHaveTextContent("+2 more");
+    expect(
+      container.querySelector('[data-docked-approval-card="true"]'),
+    ).toBeNull();
+
+    // 4. Outbox review clears: dock resurfaces with a fresh 500ms cooldown.
+    rerender(<ArbiterHarness hasOutboxReview={false} />);
+    expect(screen.getAllByTestId("composer-eave-strip")).toHaveLength(1);
+    expect(screen.getByTestId("composer-eave-strip")).toHaveAttribute(
+      "data-composer-eave-kind",
+      "docked_approval",
+    );
+    // Expand inline so Approve button is gated only on the dock's fresh 500ms cooldown.
+    fireEvent.click(screen.getByTestId("approval-expand-to-review-btn"));
+    const dockedApprove = container.querySelector(
+      '[data-docked-approval-approve="true"]',
+    ) as HTMLButtonElement;
+    expect(dockedApprove).toBeDisabled();
+    act(() => {
+      vi.advanceTimersByTime(APPROVAL_COOLDOWN_MS + 50);
+    });
+    expect(dockedApprove).toBeEnabled();
+
+    // 5. Dismissing dock immediately restores queued_messages in the single slot.
+    fireEvent.click(
+      container.querySelector(
+        '[data-docked-approval-dismiss="true"]',
+      ) as HTMLButtonElement,
+    );
+    expect(screen.getAllByTestId("composer-eave-strip")).toHaveLength(1);
+    expect(screen.getByTestId("composer-eave-strip")).toHaveAttribute(
+      "data-composer-eave-kind",
+      "queued_messages",
+    );
+    expect(
+      container.querySelector('[data-docked-approval-card="true"]'),
+    ).toBeNull();
   });
 });

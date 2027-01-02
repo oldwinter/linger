@@ -7,6 +7,8 @@
  *   Tier 1 (High-risk Privacy / Airlock):
  *     high_risk_send_guard > airlock_manual_continue > airlock_decision
  *     > outbox_review > privacy_hold > live_airlock_bar > high_risk_send_notice
+ *   Tier 1b (Docked Approval Card):
+ *     docked_approval (non-deferrable offscreen pending approval)
  *   Tier 2 (Queued Messages):
  *     queued_messages
  *   Tier 3 (Active Goal):
@@ -21,6 +23,7 @@
 
 export type ComposerEaveTier =
   | "privacy_airlock"
+  | "approval"
   | "queued_messages"
   | "active_goal"
   | "recovery"
@@ -34,6 +37,7 @@ export type ComposerEaveKind =
   | "privacy_hold"
   | "live_airlock_bar"
   | "high_risk_send_notice"
+  | "docked_approval"
   | "queued_messages"
   | "active_goal"
   | "recovered_edit_draft"
@@ -102,6 +106,14 @@ export const COMPOSER_EAVE_CATALOG: Readonly<
     priority: 140,
     tier: "privacy_airlock",
     deferrable: true,
+  },
+
+  // Tier 1b: Non-deferrable offscreen pending approval card
+  docked_approval: {
+    kind: "docked_approval",
+    priority: 150,
+    tier: "approval",
+    deferrable: false,
   },
 
   // Tier 2: Queued Messages

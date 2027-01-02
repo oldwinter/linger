@@ -28,7 +28,13 @@ export function ComposerEaveQueueControls({
   const canDismiss = activeEave.deferrable && Boolean(onDeferCurrent);
   if (!canCycle && !canDismiss) {
     return (
-      <div className="flex shrink-0 items-center gap-1 self-start pt-0.5">
+      <div
+        className={
+          activeEave.kind === "docked_approval"
+            ? "flex shrink-0 items-center gap-1"
+            : "flex shrink-0 items-center gap-1 self-start pt-0.5"
+        }
+      >
         <span
           aria-label={t(m.eaveQueuedCount, { count: queuedCount })}
           className="inline-flex h-6 shrink-0 items-center rounded-md px-1.5 text-[11px] font-medium tabular-nums text-app-muted"
@@ -77,6 +83,20 @@ export interface ComposerEaveStripProps extends ComposerEaveQueueControlsProps {
   readonly children: ReactNode;
 }
 
+export function composerEaveRegionProps(
+  activeEave: ComposerEaveWinner,
+  queuedCount: number,
+  regionLabel: string,
+) {
+  return {
+    "aria-label": regionLabel,
+    "data-composer-eave-kind": activeEave.kind,
+    "data-composer-eave-queued-count": queuedCount,
+    "data-composer-eave-tier": activeEave.tier,
+    "data-testid": "composer-eave-strip",
+  } as const;
+}
+
 /**
  * Indented single-slot eave docked along the top edge of the composer box.
  * Hosts strictly one prioritized notice at a time with a subtle warm-neutral
@@ -94,12 +114,12 @@ export function ComposerEaveStrip({
 
   return (
     <div
-      aria-label={t(m.eaveRegionLabel)}
+      {...composerEaveRegionProps(
+        activeEave,
+        queuedCount,
+        t(m.eaveRegionLabel),
+      )}
       className="room-readable relative mb-1.5 transition-opacity duration-150 motion-reduce:transition-none"
-      data-composer-eave-kind={activeEave.kind}
-      data-composer-eave-tier={activeEave.tier}
-      data-composer-eave-queued-count={queuedCount}
-      data-testid="composer-eave-strip"
     >
       <div
         className={cn(
