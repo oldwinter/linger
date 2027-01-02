@@ -442,8 +442,9 @@ export class ArtifactFiles implements ArtifactFilesHost {
 
       const fetched = await this.#fetchToFile(
         url.href,
-        pinnedStaging.entryPath(validated.safeFilename),
+        validated.safeFilename,
         {
+          pinnedDir: pinnedStaging,
           rejectExecutables: true,
           requestFilename: validated.safeFilename,
           requestMediaType: validated.mediaType,
@@ -650,6 +651,7 @@ export class ArtifactFiles implements ArtifactFilesHost {
     url: string,
     destPath: string,
     options?: {
+      readonly pinnedDir?: PinnedConfinedDirectory;
       readonly rejectExecutables?: boolean;
       readonly requestFilename?: string;
       readonly requestMediaType?: string;
@@ -712,6 +714,7 @@ export class ArtifactFiles implements ArtifactFilesHost {
           response,
           destPath,
           MAX_ARTIFACT_FILE_BYTES,
+          { pinnedDir: options?.pinnedDir, platform: this.#platform },
         );
         return {
           ok: true,

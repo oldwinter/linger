@@ -24,20 +24,26 @@ import {
   ensureAndPinConfinedDirectory,
   ensureChildDirectory,
   pinExistingConfinedDirectory,
+  pinParentDirectoryForTarget,
   type EnsureConfinedDirOptions,
 } from "./confined-dirfd-pin.js";
 import { normalizePlatformPath } from "./local-models-storage.js";
 
 export {
+  codeOfErrno,
   ensureAndPinConfinedDirectory,
   ensureChildDirectory,
+  EXCL_CREATE_FLAGS,
   isSafeSingleBasename,
   isSingleLinkRegularFile,
   linuxFdMatches,
+  lstatBigInt,
+  lstatBigIntOrNull,
   matchesEntryIdentity,
   openPinnedConfinedDirectory,
   pinExistingConfinedDirectory,
   PinnedConfinedDirectory,
+  pinParentDirectoryForTarget,
   READ_NOFOLLOW_FLAGS,
   readEntryIdentity,
   safeRegularFileSize,
@@ -221,15 +227,16 @@ export async function removeConfinedEntryRecursive(
 }
 
 /**
- * Atomically writes a private regular file inside pinned `dir` via exclusive
- * temp creation, fd-based `fchmod` + `sync`, pre-rename staging identity
- * verification (keeping the handle open across rename on POSIX), and
- * post-rename target identity verification.
+ * Atomically writes a private regular file inside pinned `dir` by streaming
+ * bytes through `writePayload` into an `O_CREAT | O_EXCL | O_NOFOLLOW` staging
+ * handle, applying fd-based `fchmod` + `sync`, keeping the POSIX staging handle
+ * open across rename, rejecting symlinks/directories/hardlinks (`nlink > 1`) at
+ * target, and verifying BigInt `(dev, ino)` before and after rename.
  */
-export async function writeFileAtomicInPinnedDir(
+export async function writeStreamedFileAtomicInPinnedDir(
   dir: PinnedConfinedDirectory,
   filename: string,
-  content: string | Buffer,
+  writePayload: (handle: fsp.FileHandle) => Promise<void>,
   options?: WriteFileAtomicOptions,
 ): Promise<void> {
   if (!isSafeSingleBasename(filename)) {
@@ -241,10 +248,14 @@ export async function writeFileAtomicInPinnedDir(
   if (!(await dir.verifyStillConfined())) {
     throw new Error("Directory failed confinement before write");
   }
+  const targetPath = dir.entryPath(filename);
+  const initialTarget = await lstatBigIntOrNull(targetPath);
+  if (initialTarget && !isSingleLinkRegularFile(initialTarget)) {
+    throw new Error("Target file is not a single-link regular file");
+  }
   const tag = randomBytes(8).toString("hex");
   const tmpName = `.${filename}.${process.pid}.${tag}.tmp`;
   const tmpPath = dir.entryPath(tmpName);
-  const targetPath = dir.entryPath(filename);
 
   let h: fsp.FileHandle | undefined;
   let tmpIdentity: EntryIdentity | null = null;
@@ -263,10 +274,7 @@ export async function writeFileAtomicInPinnedDir(
     if (!tmpIdentity) {
       throw new Error("Temp file has invalid inode identity");
     }
-    await h.writeFile(
-      content,
-      typeof content === "string" ? "utf8" : undefined,
-    );
+    await writePayload(h);
     if (plat !== "win32" && host !== "win32") await h.chmod(mode);
     await h.sync();
 
@@ -322,6 +330,27 @@ export async function writeFileAtomicInPinnedDir(
       }
     }
   }
+}
+
+/**
+ * Atomically writes a private regular file inside pinned `dir` via exclusive
+ * temp creation, fd-based `fchmod` + `sync`, pre-rename staging identity
+ * verification (keeping the handle open across rename on POSIX), and
+ * post-rename target identity verification.
+ */
+export async function writeFileAtomicInPinnedDir(
+  dir: PinnedConfinedDirectory,
+  filename: string,
+  content: string | Buffer,
+  options?: WriteFileAtomicOptions,
+): Promise<void> {
+  return writeStreamedFileAtomicInPinnedDir(
+    dir,
+    filename,
+    (h) =>
+      h.writeFile(content, typeof content === "string" ? "utf8" : undefined),
+    options,
+  );
 }
 
 /** Opens a single-link regular file inside an already-pinned `dir`. */

@@ -9,9 +9,11 @@ import {
   isSafeSingleBasename,
   matchesEntryIdentity,
   openRegularFileInPinnedDir,
+  pinParentDirectoryForTarget,
   readEntryIdentity,
   readRegularFileInPinnedDir,
   removeConfinedEntryRecursive,
+  writeStreamedFileAtomicInPinnedDir,
   type EntryIdentity,
   type PinnedConfinedDirectory,
 } from "./confined-dirfd-fs.js";
@@ -167,62 +169,70 @@ export async function placeFileWithoutClobber(
   throw new Error("TOO_MANY_COPIES");
 }
 
+async function writeAllBytes(
+  handle: fs.FileHandle,
+  bytes: Uint8Array,
+): Promise<void> {
+  let written = 0;
+  while (written < bytes.byteLength) {
+    const res = await handle.write(bytes, written, bytes.byteLength - written);
+    written += res.bytesWritten;
+  }
+}
+
 /**
- * Streams an HTTP `Response` body to `destPath` with `0o600` permissions while
- * enforcing a strict `maxBytes` ceiling. Throws `ARCHIVE_TOO_LARGE` if the
- * `Content-Length` header or streamed byte count exceeds `maxBytes`.
+ * Streams an HTTP `Response` body atomically into a confined `0o600` regular
+ * file via exclusive staging (`O_CREAT | O_EXCL | O_NOFOLLOW | O_NONBLOCK`),
+ * rejecting symlinks, directories, hardlinks (`nlink > 1`), and payloads
+ * exceeding `maxBytes` (`ARCHIVE_TOO_LARGE`).
  */
 export async function writeBoundedResponseToFile(
   response: Response,
   destPath: string,
   maxBytes: number,
+  options?: {
+    readonly pinnedDir?: PinnedConfinedDirectory;
+    readonly platform?: NodeJS.Platform;
+  },
 ): Promise<void> {
   const contentLength = Number(response.headers.get("content-length") ?? "");
   if (Number.isFinite(contentLength) && contentLength > maxBytes) {
     throw new Error("ARCHIVE_TOO_LARGE");
   }
-  const openFlags =
-    fsConstants.O_WRONLY |
-    fsConstants.O_CREAT |
-    fsConstants.O_TRUNC |
-    (process.platform === "win32" ? 0 : (fsConstants.O_NOFOLLOW ?? 0)) |
-    (fsConstants.O_NONBLOCK ?? 0);
-  if (!response.body) {
-    const buf = new Uint8Array(await response.arrayBuffer());
-    if (buf.byteLength > maxBytes) throw new Error("ARCHIVE_TOO_LARGE");
-    const h = await fs.open(destPath, openFlags, 0o600);
-    try {
-      await h.writeFile(buf);
-    } finally {
-      await h.close();
-    }
-    return;
-  }
-  const handle = await fs.open(destPath, openFlags, 0o600);
-  const reader = response.body.getReader();
-  let total = 0;
+  const dest = await pinParentDirectoryForTarget(destPath, options?.pinnedDir);
+  if (!dest) throw new Error("Destination directory failed confinement");
   try {
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      total += value.byteLength;
-      if (total > maxBytes) {
-        await reader.cancel();
-        throw new Error("ARCHIVE_TOO_LARGE");
-      }
-      let written = 0;
-      while (written < value.byteLength) {
-        const result = await handle.write(
-          value,
-          written,
-          value.byteLength - written,
-        );
-        written += result.bytesWritten;
-      }
-    }
+    await writeStreamedFileAtomicInPinnedDir(
+      dest.dir,
+      dest.filename,
+      async (handle) => {
+        if (!response.body) {
+          const buf = new Uint8Array(await response.arrayBuffer());
+          if (buf.byteLength > maxBytes) throw new Error("ARCHIVE_TOO_LARGE");
+          await writeAllBytes(handle, buf);
+          return;
+        }
+        const reader = response.body.getReader();
+        let total = 0;
+        try {
+          for (;;) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            total += value.byteLength;
+            if (total > maxBytes) {
+              await reader.cancel();
+              throw new Error("ARCHIVE_TOO_LARGE");
+            }
+            await writeAllBytes(handle, value);
+          }
+        } finally {
+          reader.releaseLock();
+        }
+      },
+      { mode: 0o600, platform: options?.platform },
+    );
   } finally {
-    reader.releaseLock();
-    await handle.close();
+    if (dest.owned) await dest.dir.close();
   }
 }
 
@@ -274,52 +284,6 @@ export async function readConfinedArtifactFileCache(
     return null;
   } finally {
     await openedDir.dir.close();
-  }
-}
-
-/**
- * Reads a completed artifact folder cache entry via pinned dirfd and bounded
- * `.complete.json` verification, rejecting symlinks, hardlinks, and FIFOs.
- */
-export async function readConfinedArtifactFolderCache(
-  cacheRoot: PinnedConfinedDirectory,
-  groupId: string,
-  platform: NodeJS.Platform,
-  isPackageDir: (name: string) => boolean,
-): Promise<{
-  readonly folderPath: string;
-  readonly revealOnly: boolean;
-} | null> {
-  const openedGroup = await cacheRoot.openChildDirectory(groupId);
-  if (openedGroup.kind !== "ok") return null;
-  try {
-    const marker = await readRegularFileInPinnedDir(
-      openedGroup.dir,
-      COMPLETE_MARKER,
-      MAX_ARTIFACT_COMPLETE_MARKER_BYTES,
-    );
-    if (!marker.ok) return null;
-    const parsed = JSON.parse(marker.data.toString("utf8")) as {
-      folderName?: unknown;
-      revealOnly?: unknown;
-    };
-    if (typeof parsed.folderName !== "string") return null;
-    const safe = sanitizeFolderSegment(parsed.folderName);
-    if (!safe || safe !== parsed.folderName || !isSafeSingleBasename(safe)) {
-      return null;
-    }
-    const openedFolder = await openedGroup.dir.openChildDirectory(safe);
-    if (openedFolder.kind !== "ok") return null;
-    const folderPath = openedFolder.dir.expectedDir;
-    await openedFolder.dir.close();
-    const revealOnly =
-      Boolean(parsed.revealOnly) ||
-      (platform === "darwin" && isPackageDir(safe));
-    return { folderPath, revealOnly };
-  } catch {
-    return null;
-  } finally {
-    await openedGroup.dir.close();
   }
 }
 
@@ -404,6 +368,7 @@ export async function openPinnedArtifactStaging(
 } | null> {
   const dir = await ensureChildDirectory(cacheRoot, stagingName, {
     mode: 0o700,
+    exclusive: true,
     platform,
   });
   if (!dir) return null;

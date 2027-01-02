@@ -9,6 +9,8 @@ import {
   isSafeSingleBasename,
   matchesEntryIdentity,
   openPinnedConfinedDirectory,
+  readEntryIdentity,
+  type EntryIdentity,
   type PinnedConfinedDirectory,
 } from "./confined-dirfd-core.js";
 
@@ -16,6 +18,7 @@ export interface EnsureConfinedDirOptions {
   readonly rootDir?: string;
   readonly mode?: number;
   readonly enforceMode?: boolean;
+  readonly exclusive?: boolean;
   readonly platform?: NodeJS.Platform;
 }
 
@@ -111,12 +114,15 @@ export async function ensureChildDirectory(
   const mode = options?.mode ?? 0o700;
   const platform = options?.platform ?? process.platform;
   let st = await parentDir.lstatEntry(name);
+  if (options?.exclusive && st) return null;
   if (!st) {
     const mkErr = await fsp.mkdir(parentDir.entryPath(name), { mode }).then(
       () => null,
       (e: unknown) => e,
     );
-    if (mkErr && codeOfErrno(mkErr) !== "EEXIST") return null;
+    if (mkErr && (options?.exclusive || codeOfErrno(mkErr) !== "EEXIST")) {
+      return null;
+    }
     if (!(await parentDir.verifyStillConfined())) return null;
     st = await parentDir.lstatEntry(name);
   }
@@ -193,4 +199,49 @@ export async function ensureAndPinConfinedDirectory(
     cur = next;
   }
   return cur;
+}
+
+/**
+ * Resolves a pinned parent directory + safe single basename for `destPath`,
+ * verifying `/proc/self/fd/<fd>` inode parity on Linux when no explicit
+ * `pinnedDir` is provided.
+ */
+export async function pinParentDirectoryForTarget(
+  destPath: string,
+  pinnedDir?: PinnedConfinedDirectory,
+): Promise<{
+  readonly dir: PinnedConfinedDirectory;
+  readonly filename: string;
+  readonly owned: boolean;
+} | null> {
+  const filename = path.basename(destPath);
+  if (!isSafeSingleBasename(filename)) return null;
+  if (pinnedDir) {
+    const allowed =
+      destPath === filename ||
+      destPath === pinnedDir.entryPath(filename) ||
+      path.resolve(destPath) === path.resolve(pinnedDir.expectedDir, filename);
+    return allowed ? { dir: pinnedDir, filename, owned: false } : null;
+  }
+  const rawDir = path.dirname(destPath);
+  let targetDir = path.resolve(rawDir);
+  let procfdId: EntryIdentity | null = null;
+  if (process.platform === "linux" && rawDir.startsWith("/proc/self/fd/")) {
+    const link = await fsp.readlink(rawDir).catch(() => null);
+    if (!link || link.endsWith(" (deleted)")) return null;
+    const rawStat = await fsp.stat(rawDir, { bigint: true }).catch(() => null);
+    procfdId = rawStat?.isDirectory() ? readEntryIdentity(rawStat) : null;
+    if (!procfdId) return null;
+    targetDir = link;
+  }
+  const dir = await pinExistingConfinedDirectory(targetDir);
+  if (!dir) return null;
+  if (procfdId) {
+    const pinnedStat = await dir.stat();
+    if (!pinnedStat || !matchesEntryIdentity(pinnedStat, procfdId)) {
+      await dir.close();
+      return null;
+    }
+  }
+  return { dir, filename, owned: true };
 }

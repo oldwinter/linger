@@ -22,7 +22,14 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { ArtifactFiles } from "./artifact-files.js";
 import { ArtifactFolders } from "./artifact-folders.js";
-import { pruneConfinedSiblingCopies } from "./artifact-fs.js";
+import {
+  pruneConfinedSiblingCopies,
+  writeBoundedResponseToFile,
+} from "./artifact-fs.js";
+import {
+  extractSafeZipArchive,
+  extractSafeZipArchiveFromFile,
+} from "./artifact-zip-extract.js";
 import { openPinnedConfinedDirectory } from "./confined-dirfd-fs.js";
 import { createRearviewLocalStore } from "./desktop-ipc-rearview-lingerx.js";
 import { readLocalImageStoreFile } from "./herdr-core/conversation-v2.js";
@@ -1069,6 +1076,230 @@ describe("P1-7 (#3742): herdr-core/conversation-v2 readLocalImageStoreFile confi
 
       expect(flips).toBeGreaterThanOrEqual(2_000);
       expect(leaked).toBe(0);
+      expect(countOpenFdsUnder(root)).toBe(0);
+    },
+  );
+});
+
+describe("R2 (#3742): writeBoundedResponseToFile hardlink guard & extractSafeZipFromSource pinned-dirfd confinement", () => {
+  it.skipIf(process.platform !== "linux")(
+    "rejects pre-planted hardlink (nlink=2) at destination in writeBoundedResponseToFile via both pinnedDir and procfd paths without mutating victim",
+    async () => {
+      const root = realpathSync(createTempDir("linger-3742-r2-p1-1-"));
+      const stageDir = path.join(root, "stage");
+      const victimDir = path.join(root, "victim");
+      mkdirSync(stageDir, { recursive: true });
+      mkdirSync(victimDir, { recursive: true });
+
+      const victimFile = path.join(victimDir, "outside-secret.txt");
+      writeFileSync(victimFile, "ORIGINAL-VICTIM-CONTENT-3742", "utf8");
+      const targetFile = path.join(stageDir, "notes.txt");
+      linkSync(victimFile, targetFile);
+      expect(statSync(victimFile).nlink).toBe(2);
+
+      const pinned = await openPinnedConfinedDirectory(root, stageDir);
+      expect(pinned).not.toBeNull();
+      try {
+        // 1. Direct procfd path without explicit pinnedDir option.
+        await expect(
+          writeBoundedResponseToFile(
+            new Response("CLOBBERED-VIA-PROCFD", { status: 200 }),
+            pinned!.entryPath("notes.txt"),
+            1024,
+          ),
+        ).rejects.toThrow(/single-link regular file/i);
+        expect(readFileSync(victimFile, "utf8")).toBe(
+          "ORIGINAL-VICTIM-CONTENT-3742",
+        );
+
+        // 2. Explicit pinnedDir option (production caller path).
+        await expect(
+          writeBoundedResponseToFile(
+            new Response("CLOBBERED-VIA-PINNED", { status: 200 }),
+            "notes.txt",
+            1024,
+            { pinnedDir: pinned! },
+          ),
+        ).rejects.toThrow(/single-link regular file/i);
+        expect(readFileSync(victimFile, "utf8")).toBe(
+          "ORIGINAL-VICTIM-CONTENT-3742",
+        );
+
+        // 3. Plain filesystem path.
+        await expect(
+          writeBoundedResponseToFile(
+            new Response("CLOBBERED-VIA-PATH", { status: 200 }),
+            targetFile,
+            1024,
+          ),
+        ).rejects.toThrow(/single-link regular file/i);
+        expect(readFileSync(victimFile, "utf8")).toBe(
+          "ORIGINAL-VICTIM-CONTENT-3742",
+        );
+
+        // 4. Benign fresh write into pinned dir succeeds with 0o600 and nlink=1.
+        await writeBoundedResponseToFile(
+          new Response("BENIGN-STREAMED-BODY", { status: 200 }),
+          "benign.txt",
+          1024,
+          { pinnedDir: pinned! },
+        );
+        const benignPath = path.join(stageDir, "benign.txt");
+        expect(readFileSync(benignPath, "utf8")).toBe("BENIGN-STREAMED-BODY");
+        expect(statSync(benignPath).mode & 0o777).toBe(0o600);
+        expect(statSync(benignPath).nlink).toBe(1);
+        // No orphaned staging temp files left behind.
+        expect(readdirSync(stageDir).sort()).toEqual([
+          "benign.txt",
+          "notes.txt",
+        ]);
+      } finally {
+        await pinned!.close();
+      }
+      expect(countOpenFdsUnder(root)).toBe(0);
+    },
+  );
+
+  it.skipIf(process.platform !== "linux")(
+    "rejects static symlink destDir and symlink subdirs in extractSafeZipArchive / extractSafeZipArchiveFromFile with 0 writes to victimDir",
+    async () => {
+      const root = realpathSync(createTempDir("linger-3742-r2-p1-2-sym-"));
+      const victimDir = path.join(root, "victim");
+      const zipDir = path.join(root, "zips");
+      mkdirSync(victimDir, { recursive: true });
+      mkdirSync(zipDir, { recursive: true });
+
+      const zipBytes = buildStoredZip([
+        { name: "pack/pwned.txt", content: "PWNED-ZIP" },
+        { name: "pack/sub/deep.txt", content: "PWNED-DEEP" },
+      ]);
+      const zipPath = path.join(zipDir, "payload.zip");
+      writeFileSync(zipPath, zipBytes);
+
+      // 1. Static symlink destDir -> victimDir.
+      const symDest = path.join(root, "sym-dest");
+      symlinkSync(victimDir, symDest);
+      await expect(extractSafeZipArchive(zipBytes, symDest)).rejects.toThrow(
+        "UNSAFE_ARCHIVE_PATH",
+      );
+      await expect(
+        extractSafeZipArchiveFromFile(zipPath, symDest),
+      ).rejects.toThrow("UNSAFE_ARCHIVE_PATH");
+      expect(readdirSync(victimDir)).toEqual([]);
+
+      // 2. Pre-planted symlink subdirectory inside real destDir.
+      const nestedDest = path.join(root, "real-dest");
+      mkdirSync(nestedDest, { recursive: true });
+      symlinkSync(victimDir, path.join(nestedDest, "sub"));
+      await expect(
+        extractSafeZipArchive(
+          buildStoredZip([
+            { name: "pack/sub/pwned.txt", content: "PWNED-SUB" },
+          ]),
+          nestedDest,
+        ),
+      ).rejects.toThrow("UNSAFE_ARCHIVE_PATH");
+      expect(readdirSync(victimDir)).toEqual([]);
+
+      // 3. Benign extraction into a real non-symlink dir succeeds.
+      const cleanDest = path.join(root, "clean-dest");
+      const ok = await extractSafeZipArchiveFromFile(zipPath, cleanDest);
+      expect(ok.fileCount).toBe(2);
+      expect(readFileSync(path.join(cleanDest, "pwned.txt"), "utf8")).toBe(
+        "PWNED-ZIP",
+      );
+      expect(
+        readFileSync(path.join(cleanDest, "sub", "deep.txt"), "utf8"),
+      ).toBe("PWNED-DEEP");
+      expect(countOpenFdsUnder(root)).toBe(0);
+    },
+  );
+
+  it.skipIf(process.platform !== "linux")(
+    "writes 0 files into victim inode under live compiled C renameat2(RENAME_EXCHANGE) swapping staging directory with victim directory and symlink",
+    async () => {
+      const root = realpathSync(createTempDir("linger-3742-r2-p1-2-race-"));
+      const stageParent = path.join(root, "cache");
+      const stagingDir = path.join(stageParent, "staging");
+      const victimDir = path.join(root, "victim");
+      const zipDir = path.join(root, "zips");
+      const swapWorkDir = path.join(root, "swapper-bin");
+      mkdirSync(stagingDir, { recursive: true });
+      mkdirSync(victimDir, { recursive: true });
+      mkdirSync(zipDir, { recursive: true });
+      mkdirSync(swapWorkDir, { recursive: true });
+
+      const zipBytes = buildStoredZip([
+        { name: "pack/pwned.txt", content: "PWNED-RACE" },
+        { name: "pack/nested/a.txt", content: "PWNED-RACE-NESTED" },
+      ]);
+      const zipPath = path.join(zipDir, "race.zip");
+      writeFileSync(zipPath, zipBytes);
+
+      // Part A: real directory <-> real victim directory RENAME_EXCHANGE while
+      // extracting through pinned staging parent dirfd (ArtifactFolders path).
+      const pinnedZipDir = await openPinnedConfinedDirectory(root, zipDir);
+      const pinnedStaging = await openPinnedConfinedDirectory(
+        stageParent,
+        stagingDir,
+      );
+      expect(pinnedZipDir).not.toBeNull();
+      expect(pinnedStaging).not.toBeNull();
+      const victimInode = statSync(victimDir).ino;
+      const stopDirSwap = path.join(root, "stop-dir-swap");
+      const dirSwapper = await startLinuxRenameExchangeSwapper(
+        stagingDir,
+        victimDir,
+        stopDirSwap,
+        swapWorkDir,
+      );
+      let dirFlips: number;
+      try {
+        for (let i = 0; i < 60; i += 1) {
+          await extractSafeZipArchiveFromFile("race.zip", `run-${i}`, {
+            pinnedZipDir: pinnedZipDir!,
+            pinnedParentDir: pinnedStaging!,
+          }).catch(() => undefined);
+        }
+      } finally {
+        dirFlips = await dirSwapper.stop();
+        await pinnedStaging!.close();
+        await pinnedZipDir!.close();
+      }
+      expect(dirFlips).toBeGreaterThanOrEqual(100);
+      // Locate whichever path currently holds victimInode after swapper stops.
+      const finalVictimPath =
+        statSync(victimDir).ino === victimInode ? victimDir : stagingDir;
+      expect(readdirSync(finalVictimPath)).toEqual([]);
+
+      // Part B: direct extractSafeZipArchive(zipBytes, path) under real dir <->
+      // symlink-to-victim RENAME_EXCHANGE.
+      const symVictim = path.join(root, "victim-sym-target");
+      const symStage = path.join(stageParent, "direct-stage");
+      const symSwapLink = path.join(root, "stage-swap-link");
+      mkdirSync(symVictim, { recursive: true });
+      mkdirSync(symStage, { recursive: true });
+      symlinkSync(symVictim, symSwapLink);
+      const stopSymSwap = path.join(root, "stop-sym-swap");
+      const symSwapper = await startLinuxRenameExchangeSwapper(
+        symStage,
+        symSwapLink,
+        stopSymSwap,
+        swapWorkDir,
+      );
+      let symFlips: number;
+      try {
+        for (let i = 0; i < 60; i += 1) {
+          await extractSafeZipArchive(
+            zipBytes,
+            path.join(symStage, `sub-${i}`),
+          ).catch(() => undefined);
+        }
+      } finally {
+        symFlips = await symSwapper.stop();
+      }
+      expect(symFlips).toBeGreaterThanOrEqual(100);
+      expect(readdirSync(symVictim)).toEqual([]);
       expect(countOpenFdsUnder(root)).toBe(0);
     },
   );
