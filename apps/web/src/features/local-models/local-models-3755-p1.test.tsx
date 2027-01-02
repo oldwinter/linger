@@ -17,10 +17,14 @@ describe("Chaos QA #3755 P1-1 & P1-3: BYOK/LocalModel error sanitization and non
     const unsafeSamples = [
       "\u001b[31m/Users/qa_host/Library/Application Support/LingerX/tts-sidecar\u001b[0m",
       "\u001b[31m/tmp/linger-daemon/ipc\u001b[0m",
+      "\ufffd31m/Users/qa_host/secret\ufffdm",
+      "\ufffd31m/etc/passwd",
+      "\u009b31m/Users/qa_host/secret\u009bm",
       "\u001b[31mhttps://:sk_live_qa_synthetic_999@api.example.invalid/v1\u001b[0m rejected (HTTP 401)",
       "postgres://:qa_synthetic_pass@db.example.invalid:5432/prod",
       "https://tok_secret@host.example.invalid/path",
       'Traceback (most recent call last): File "loader.py", line 42, in load',
+      "at <anonymous> (eval)",
     ];
 
     for (const sample of unsafeSamples) {

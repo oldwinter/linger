@@ -167,8 +167,17 @@ function confirmsPresetWorkloads(
   const workloadModels = isRecord(rawWorkloadModels)
     ? rawWorkloadModels
     : undefined;
+  const hasWorkloadModels = Boolean(
+    workloadModels &&
+    Object.values(workloadModels).some((model) =>
+      Boolean(optionalTrimmedString(model)),
+    ),
+  );
   const hasExplicitTarget = Boolean(
-    requestedComputerId || requestedRuntimeType,
+    requestedComputerId ||
+    requestedRuntimeType ||
+    requestedModel ||
+    hasWorkloadModels,
   );
 
   // Legitimate Go auto-select no-op when no explicit target was supplied and no
@@ -176,7 +185,7 @@ function confirmsPresetWorkloads(
   if (!hasExplicitTarget && seenUpdated.size === 0) {
     return true;
   }
-  if (hasExplicitTarget && requestedWorkloads && seenUpdated.size === 0) {
+  if (hasExplicitTarget && seenUpdated.size === 0) {
     return false;
   }
 

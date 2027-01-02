@@ -227,6 +227,84 @@ describe("Chaos QA #3755 P1-4: confirmSystemModelRoutePreset strict validation",
     );
   });
 
+  it("rejects explicit-target token_saving responses with empty updated_workloads even when input.workloads is omitted or empty, while preserving auto-select no-op", () => {
+    const routes = makeRoutes();
+    const explicitInputs: TeamHubApplySystemModelRoutePresetRequest[] = [
+      {
+        computer_id: COMP_ID,
+        local_runtime_type: "pi",
+        preset: "token_saving",
+      },
+      {
+        computer_id: COMP_ID,
+        local_runtime_type: "pi",
+        preset: "token_saving",
+        workloads: [],
+      },
+      {
+        preset: "token_saving",
+        runtime_model: "localmodels-lib-qwen3-4b/Qwen3-4B",
+      },
+      {
+        preset: "token_saving",
+        workload_models: { triage: "localmodels-lib-qwen3-4b/Qwen3-4B" },
+      } as unknown as TeamHubApplySystemModelRoutePresetRequest,
+    ];
+    for (const explicitInput of explicitInputs) {
+      expect(() =>
+        confirmSystemModelRoutePreset(
+          {
+            preset: "token_saving",
+            routes,
+            updated_workloads: [],
+          },
+          explicitInput,
+        ),
+      ).toThrowError(TeamHubError);
+    }
+
+    // Legitimate Go auto-select no-op (no explicit target) still passes and is idempotent.
+    const autoNoopResponse: TeamHubApplySystemModelRoutePresetResponse = {
+      preset: "token_saving",
+      routes,
+      updated_workloads: [],
+    };
+    const autoNoopInput: TeamHubApplySystemModelRoutePresetRequest = {
+      preset: "token_saving",
+    };
+    const confirmedNoop = confirmSystemModelRoutePreset(
+      autoNoopResponse,
+      autoNoopInput,
+    );
+    expect(confirmedNoop).toEqual(autoNoopResponse);
+    expect(confirmSystemModelRoutePreset(confirmedNoop, autoNoopInput)).toEqual(
+      confirmedNoop,
+    );
+
+    // Legitimate Go explicit-target response with omitted workloads returns all 9 updated workloads.
+    const allCustomRoutes = makeRoutes(
+      Object.fromEntries(
+        TOKEN_SAVING_BACKGROUND_WORKLOADS.map((kind) => [
+          kind,
+          makeCustomItem(kind),
+        ]),
+      ),
+    );
+    const validExplicitResponse: TeamHubApplySystemModelRoutePresetResponse = {
+      preset: "token_saving",
+      routes: allCustomRoutes,
+      updated_workloads: [...TOKEN_SAVING_BACKGROUND_WORKLOADS],
+    };
+    const confirmedExplicit = confirmSystemModelRoutePreset(
+      validExplicitResponse,
+      explicitInputs[0]!,
+    );
+    expect(confirmedExplicit).toEqual(validExplicitResponse);
+    expect(
+      confirmSystemModelRoutePreset(confirmedExplicit, explicitInputs[0]!),
+    ).toEqual(confirmedExplicit);
+  });
+
   it("shows role=alert and refetches routes in UI when Reset returns empty updated_workloads while wiki stays custom", async () => {
     const initialRoutes = makeRoutes({ wiki: makeCustomItem("wiki") });
     const getRoutes = vi.fn(() => initialRoutes);

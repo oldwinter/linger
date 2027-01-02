@@ -287,11 +287,7 @@ func localModelsView(record agentruntimestate.LocalModelsRecord, viewerID string
 			if model.EngineUpdate != nil && model.EngineUpdate.Error != nil && model.EngineUpdate.Error.Detail != nil {
 				copied := *model.EngineUpdate
 				errCopy := *copied.Error
-				if scrubbed := clipLocalModelString(scrubComputerMessage(*errCopy.Detail), 512); scrubbed != "" {
-					errCopy.Detail = &scrubbed
-				} else {
-					errCopy.Detail = nil
-				}
+				errCopy.Detail = sanitizeOptionalLocalDiagnosticDetail(errCopy.Detail, 512)
 				copied.Error = &errCopy
 				model.EngineUpdate = &copied
 			}
@@ -919,7 +915,7 @@ func sanitizeLocalModelEngineUpdate(raw *teamhubinternal.LocalModelEngineUpdate)
 			errCopy.Path = nil
 		}
 		if errCopy.Detail != nil {
-			if scrubbed := clipLocalModelString(scrubComputerMessage(*errCopy.Detail), 512); scrubbed != "" {
+			if scrubbed := clipLocalModelString(safeComputerMessage(*errCopy.Detail), 512); scrubbed != "" {
 				errCopy.Detail = &scrubbed
 			} else {
 				errCopy.Detail = nil

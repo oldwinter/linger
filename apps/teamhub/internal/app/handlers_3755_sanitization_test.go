@@ -429,3 +429,167 @@ func TestChaosQA3755P12SanitizesAndRedactsFallbackDetailModelErrorDetailAndRefus
 		}
 	})
 }
+
+func TestChaosQA3755R2CorruptedC1BareRootsAnonymousFrameAndEngineUpdateDetail(t *testing.T) {
+	t.Parallel()
+	now := time.Now().UTC()
+	seen := now.Add(-10 * time.Second)
+
+	// R1 P1: raw C1 byte 0x9B unmarshaled from JSON to U+FFFD must never bypass sanitizers.
+	var decoded struct {
+		D string `json:"d"`
+	}
+	if err := json.Unmarshal([]byte("{\"d\":\"\x9b31m/Users/qa_host/secret\x9bm\"}"), &decoded); err != nil {
+		t.Fatalf("json.Unmarshal raw C1 payload: %v", err)
+	}
+	if !strings.ContainsRune(decoded.D, '\ufffd') {
+		t.Fatalf("expected raw 0x9B JSON byte to unmarshal with U+FFFD, got %q", decoded.D)
+	}
+
+	r2RejectCases := []struct {
+		name  string
+		input string
+	}{
+		{name: "json unmarshaled raw 0x9b csi", input: decoded.D},
+		{name: "ufffd csi etc passwd", input: "\ufffd31m/etc/passwd"},
+		{name: "valid utf8 c1 u+009b csi", input: "\u009b31m/Users/qa_host/secret\u009bm"},
+		{name: "bare /etc root", input: "/etc"},
+		{name: "bare /opt root", input: "/opt"},
+		{name: "bare /srv root", input: "/srv"},
+		{name: "bare /mnt root", input: "/mnt"},
+		{name: "bare /data-ssd root", input: "/data-ssd"},
+		{name: "bare /Volumes root", input: "/Volumes"},
+		{name: "bare /Applications root", input: "/Applications"},
+		{name: "anonymous frame without line col", input: "at <anonymous> (eval)"},
+		{name: "anonymous frame empty parens", input: "at <anonymous> ()"},
+		{name: "async anonymous frame without line col", input: "at async <anonymous> (vm)"},
+	}
+	for _, tc := range r2RejectCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := sanitizeLocalDiagnosticDetail(tc.input); got != "" {
+				t.Fatalf("sanitizeLocalDiagnosticDetail(%q) = %q, want empty", tc.input, got)
+			}
+			if got := sanitizeVoiceModelErrorMessage(tc.input); got != "" {
+				t.Fatalf("sanitizeVoiceModelErrorMessage(%q) = %q, want empty", tc.input, got)
+			}
+			if got := safeComputerMessage(tc.input); got != "" {
+				t.Fatalf("safeComputerMessage(%q) = %q, want empty", tc.input, got)
+			}
+		})
+	}
+
+	// Prefix-glued corrupted C1 CSI is rejected by diagnostic sanitizers and scrubbed of host path in safeComputerMessage.
+	prefixGlued := "err\ufffd31m/Users/qa_host/secret\ufffdm"
+	if got := sanitizeLocalDiagnosticDetail(prefixGlued); got != "" {
+		t.Fatalf("sanitizeLocalDiagnosticDetail(%q) = %q, want empty", prefixGlued, got)
+	}
+	if got := sanitizeVoiceModelErrorMessage(prefixGlued); got != "" {
+		t.Fatalf("sanitizeVoiceModelErrorMessage(%q) = %q, want empty", prefixGlued, got)
+	}
+	if safe := safeComputerMessage(prefixGlued); strings.Contains(safe, "/Users") || strings.Contains(safe, "qa_host") || strings.Contains(safe, "secret") || strings.ContainsRune(safe, '\ufffd') {
+		t.Fatalf("safeComputerMessage(%q) leaked path or replacement rune: %q", prefixGlued, safe)
+	}
+
+	// Bare roots inside prose are scrubbed in scrubComputerMessage and rejected by sanitizeLocalDiagnosticDetail.
+	for _, root := range []string{"/etc", "/opt", "/srv", "/mnt", "/data-ssd", "/Volumes", "/Applications"} {
+		prose := "cannot access " + root + " during boot"
+		if got := sanitizeLocalDiagnosticDetail(prose); got != "" {
+			t.Fatalf("sanitizeLocalDiagnosticDetail(%q) = %q, want empty", prose, got)
+		}
+		if scrubbed := scrubComputerMessage(prose); strings.Contains(scrubbed, root) {
+			t.Fatalf("scrubComputerMessage(%q) leaked %q in %q", prose, root, scrubbed)
+		}
+	}
+
+	// R1 P3-3: EngineUpdate.Error.Detail must drop traceback/panic/goroutine/go-line on both write and owner read,
+	// keep benign owner detail intact, and strip Detail/Path for non-owners.
+	unsafeDetails := []string{
+		`Traceback (most recent call last): File "loader.py", line 42, in load`,
+		"panic: runtime error: invalid memory address",
+		"goroutine 12 [running]: main.startUpgrade()",
+		"engine failed at main.go:42",
+		"at <anonymous> (eval)",
+	}
+	for _, bad := range unsafeDetails {
+		var snap teamhubinternal.LocalModelsSnapshot
+		if err := json.Unmarshal([]byte(storedLocalModelsSnapshotJSON), &snap); err != nil {
+			t.Fatal(err)
+		}
+		badCopy := bad
+		snap.Models[0].EngineUpdate = &teamhubinternal.LocalModelEngineUpdate{
+			Available:   true,
+			Upgradeable: true,
+			Error: &teamhubinternal.LocalModelError{
+				Code:   teamhubinternal.HEALTHCHECKFAILED,
+				Detail: &badCopy,
+			},
+		}
+		sanitizeLocalModelsSnapshot(&snap)
+		if snap.Models[0].EngineUpdate == nil || snap.Models[0].EngineUpdate.Error == nil || snap.Models[0].EngineUpdate.Error.Detail != nil {
+			t.Fatalf("write path leaked EngineUpdate.Error.Detail for %q: %+v", bad, snap.Models[0].EngineUpdate)
+		}
+
+		// Legacy stored JSON read path for owner and non-owner.
+		var rawSnap map[string]any
+		if err := json.Unmarshal([]byte(storedLocalModelsSnapshotJSON), &rawSnap); err != nil {
+			t.Fatal(err)
+		}
+		models := rawSnap["models"].([]any)
+		models[0].(map[string]any)["engine_update"] = map[string]any{
+			"available":   true,
+			"upgradeable": true,
+			"error":       map[string]any{"code": "HEALTH_CHECK_FAILED", "detail": bad},
+		}
+		encoded, err := json.Marshal(rawSnap)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rec := agentruntimestate.LocalModelsRecord{
+			ComputerID: "comp_1", DisplayName: "Mac QA", Status: "online", LastSeenAt: &seen,
+			Owner:    agentruntimestate.LocalComputerOwner{TenantID: "t1", OwnerActorID: "owner_1"},
+			Snapshot: encoded,
+		}
+		ownerView, err := localModelsView(rec, "owner_1", now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ownerView.Models[0].Model.EngineUpdate == nil || ownerView.Models[0].Model.EngineUpdate.Error == nil || ownerView.Models[0].Model.EngineUpdate.Error.Detail != nil {
+			t.Fatalf("owner read path leaked EngineUpdate.Error.Detail for %q: %+v", bad, ownerView.Models[0].Model.EngineUpdate)
+		}
+	}
+
+	// Benign owner EngineUpdate.Error.Detail is preserved for owner and stripped for non-owner.
+	const benignUpgradeDetail = "Engine checksum verification failed; retry upgrade."
+	var rawBenign map[string]any
+	if err := json.Unmarshal([]byte(storedLocalModelsSnapshotJSON), &rawBenign); err != nil {
+		t.Fatal(err)
+	}
+	rawBenign["models"].([]any)[0].(map[string]any)["engine_update"] = map[string]any{
+		"available":   true,
+		"upgradeable": true,
+		"error":       map[string]any{"code": "HEALTH_CHECK_FAILED", "detail": benignUpgradeDetail, "path": "/Users/qa_host/.linger/engine"},
+	}
+	benignEncoded, err := json.Marshal(rawBenign)
+	if err != nil {
+		t.Fatal(err)
+	}
+	benignRec := agentruntimestate.LocalModelsRecord{
+		ComputerID: "comp_1", DisplayName: "Mac QA", Status: "online", LastSeenAt: &seen,
+		Owner:    agentruntimestate.LocalComputerOwner{TenantID: "t1", OwnerActorID: "owner_1"},
+		Snapshot: benignEncoded,
+	}
+	ownerBenignView, err := localModelsView(benignRec, "owner_1", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if eu := ownerBenignView.Models[0].Model.EngineUpdate; eu == nil || eu.Error == nil || eu.Error.Detail == nil || *eu.Error.Detail != benignUpgradeDetail {
+		t.Fatalf("owner read path lost benign EngineUpdate.Error.Detail: %+v", eu)
+	}
+	memberBenignView, err := localModelsView(benignRec, "member_2", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if eu := memberBenignView.Models[0].Model.EngineUpdate; eu == nil || eu.Error == nil || eu.Error.Detail != nil || eu.Error.Path != nil {
+		t.Fatalf("non-owner read path leaked EngineUpdate.Error Detail/Path: %+v", eu)
+	}
+}

@@ -621,26 +621,19 @@ export interface ModelSourceFailure {
   serverMessage?: string;
 }
 
-const BYOK_SYSCALL_TAIL_RE =
-  /\b(?:connect|dial|listen|bind|accept|read|write|open|stat|unlink|mkdir|rename):\s+(?:no such file or directory|connection refused|connection reset by peer|permission denied|broken pipe|network is unreachable|host is down|no route to host|operation timed out|i\/o timeout|address already in use|not a socket|file exists|is a directory|not a directory|invalid argument)\b/iu;
-
 function sanitizeLocalModelDetail(rawDetail: unknown): string {
   if (typeof rawDetail !== "string") return "";
-  const stripped = stripAnsiEscapes(rawDetail).trim();
-  if (!stripped || BYOK_SYSCALL_TAIL_RE.test(stripped)) return "";
-  return formatSafeUiError({ message: stripped }, "");
+  return formatSafeUiError({ message: rawDetail }, "");
 }
 
 function sanitizeByokGatewayDetail(rawDetail: string): string {
-  const trimmed = stripAnsiEscapes(rawDetail).trim();
-  if (!trimmed) return "";
   // TeamHub's scrubComputerMessage explicitly preserves the benign system
   // binary token '/bin/ps' in Bifrost identity errors; validate every other
-  // token strictly through formatSafeUiError and BYOK_SYSCALL_TAIL_RE so
-  // sockets, host paths, pipes, errno tails, and stack frames are rejected.
-  const candidate = trimmed.replaceAll("'/bin/ps'", "'ps'");
-  if (BYOK_SYSCALL_TAIL_RE.test(candidate)) return "";
-  return formatSafeUiError({ message: candidate }, "") ? trimmed : "";
+  // token strictly through formatSafeUiError so sockets, host paths, pipes,
+  // errno tails, ANSI/U+FFFD escapes, and stack frames are rejected.
+  const candidate = rawDetail.replaceAll("'/bin/ps'", "'ps'");
+  if (!formatSafeUiError({ message: candidate }, "")) return "";
+  return stripAnsiEscapes(rawDetail).trim();
 }
 
 /**
