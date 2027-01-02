@@ -1,5 +1,5 @@
 import { constants as fsConstants, type BigIntStats } from "node:fs";
-import * as fsp from "node:fs/promises";
+import fsp from "node:fs/promises";
 import path from "node:path";
 
 import {
@@ -90,7 +90,7 @@ const samePath = (a: string, b: string, plat: NodeJS.Platform) => {
     ? na.toLowerCase() === nb.toLowerCase()
     : na === nb;
 };
-const dirId = (s: BigIntStats | null): EntryIdentity | null =>
+export const dirId = (s: BigIntStats | null): EntryIdentity | null =>
   s && !s.isSymbolicLink() && s.isDirectory() ? readEntryIdentity(s) : null;
 const eqDir = (s: BigIntStats | null, exp: EntryIdentity) =>
   Boolean(dirId(s) && matchesEntryIdentity(s, exp));

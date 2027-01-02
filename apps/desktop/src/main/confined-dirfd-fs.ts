@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import type { BigIntStats } from "node:fs";
-import * as fsp from "node:fs/promises";
+import fsp from "node:fs/promises";
 import path from "node:path";
 
 import {
@@ -20,14 +20,34 @@ import {
   type EntryIdentity,
   type OpenChildDirectoryResult,
 } from "./confined-dirfd-core.js";
+import {
+  ensureAndPinConfinedDirectory,
+  ensureChildDirectory,
+  pinExistingConfinedDirectory,
+  pinParentDirectoryForTarget,
+  type EnsureConfinedDirOptions,
+} from "./confined-dirfd-pin.js";
 import { normalizePlatformPath } from "./local-models-storage.js";
 
 export {
+  codeOfErrno,
+  ensureAndPinConfinedDirectory,
+  ensureChildDirectory,
+  EXCL_CREATE_FLAGS,
   isSafeSingleBasename,
+  isSingleLinkRegularFile,
+  linuxFdMatches,
+  lstatBigInt,
+  lstatBigIntOrNull,
   matchesEntryIdentity,
   openPinnedConfinedDirectory,
+  pinExistingConfinedDirectory,
   PinnedConfinedDirectory,
+  pinParentDirectoryForTarget,
+  READ_NOFOLLOW_FLAGS,
   readEntryIdentity,
+  safeRegularFileSize,
+  type EnsureConfinedDirOptions,
   type EntryIdentity,
   type OpenChildDirectoryResult,
 };
@@ -70,6 +90,15 @@ export type OpenConfinedRegularFileResult =
         | "hardlinked"
         | "too_large";
     };
+
+export type ReadConfinedRegularFileResult =
+  | {
+      readonly ok: true;
+      readonly data: Buffer;
+      readonly stat: BigIntStats;
+      readonly realPath: string;
+    }
+  | Extract<OpenConfinedRegularFileResult, { readonly ok: false }>;
 
 const rmRes = (
   removed: boolean,
@@ -198,15 +227,16 @@ export async function removeConfinedEntryRecursive(
 }
 
 /**
- * Atomically writes a private regular file inside pinned `dir` via exclusive
- * temp creation, fd-based `fchmod` + `sync`, pre-rename staging identity
- * verification (keeping the handle open across rename on POSIX), and
- * post-rename target identity verification.
+ * Atomically writes a private regular file inside pinned `dir` by streaming
+ * bytes through `writePayload` into an `O_CREAT | O_EXCL | O_NOFOLLOW` staging
+ * handle, applying fd-based `fchmod` + `sync`, keeping the POSIX staging handle
+ * open across rename, rejecting symlinks/directories/hardlinks (`nlink > 1`) at
+ * target, and verifying BigInt `(dev, ino)` before and after rename.
  */
-export async function writeFileAtomicInPinnedDir(
+export async function writeStreamedFileAtomicInPinnedDir(
   dir: PinnedConfinedDirectory,
   filename: string,
-  content: string | Buffer,
+  writePayload: (handle: fsp.FileHandle) => Promise<void>,
   options?: WriteFileAtomicOptions,
 ): Promise<void> {
   if (!isSafeSingleBasename(filename)) {
@@ -218,10 +248,14 @@ export async function writeFileAtomicInPinnedDir(
   if (!(await dir.verifyStillConfined())) {
     throw new Error("Directory failed confinement before write");
   }
+  const targetPath = dir.entryPath(filename);
+  const initialTarget = await lstatBigIntOrNull(targetPath);
+  if (initialTarget && !isSingleLinkRegularFile(initialTarget)) {
+    throw new Error("Target file is not a single-link regular file");
+  }
   const tag = randomBytes(8).toString("hex");
   const tmpName = `.${filename}.${process.pid}.${tag}.tmp`;
   const tmpPath = dir.entryPath(tmpName);
-  const targetPath = dir.entryPath(filename);
 
   let h: fsp.FileHandle | undefined;
   let tmpIdentity: EntryIdentity | null = null;
@@ -240,10 +274,7 @@ export async function writeFileAtomicInPinnedDir(
     if (!tmpIdentity) {
       throw new Error("Temp file has invalid inode identity");
     }
-    await h.writeFile(
-      content,
-      typeof content === "string" ? "utf8" : undefined,
-    );
+    await writePayload(h);
     if (plat !== "win32" && host !== "win32") await h.chmod(mode);
     await h.sync();
 
@@ -301,6 +332,27 @@ export async function writeFileAtomicInPinnedDir(
   }
 }
 
+/**
+ * Atomically writes a private regular file inside pinned `dir` via exclusive
+ * temp creation, fd-based `fchmod` + `sync`, pre-rename staging identity
+ * verification (keeping the handle open across rename on POSIX), and
+ * post-rename target identity verification.
+ */
+export async function writeFileAtomicInPinnedDir(
+  dir: PinnedConfinedDirectory,
+  filename: string,
+  content: string | Buffer,
+  options?: WriteFileAtomicOptions,
+): Promise<void> {
+  return writeStreamedFileAtomicInPinnedDir(
+    dir,
+    filename,
+    (h) =>
+      h.writeFile(content, typeof content === "string" ? "utf8" : undefined),
+    options,
+  );
+}
+
 /** Opens a single-link regular file inside an already-pinned `dir`. */
 export async function openRegularFileInPinnedDir(
   dir: PinnedConfinedDirectory,
@@ -315,15 +367,30 @@ export async function openRegularFileInPinnedDir(
     path.join(dir.expectedDir, filename),
     host,
   );
+  const entryPath = dir.entryPath(filename);
   let h: fsp.FileHandle | undefined;
   let keep = false;
   try {
-    h = await fsp.open(dir.entryPath(filename), READ_NOFOLLOW_FLAGS);
+    const linfo = await lstatBigIntOrNull(entryPath);
+    if (!linfo) return { ok: false, reason: "not_found" };
+    if (linfo.isSymbolicLink() || !linfo.isFile()) {
+      return { ok: false, reason: "not_regular_file" };
+    }
+    if (linfo.nlink !== 1n) return { ok: false, reason: "hardlinked" };
+    const preId = readEntryIdentity(linfo);
+    if (!preId || !isSingleLinkRegularFile(linfo)) {
+      return { ok: false, reason: "unconfined" };
+    }
+    if (maxBytes !== undefined && linfo.size > BigInt(maxBytes)) {
+      return { ok: false, reason: "too_large" };
+    }
+    h = await fsp.open(entryPath, READ_NOFOLLOW_FLAGS);
     const stat = await h.stat({ bigint: true });
     if (!stat.isFile()) return { ok: false, reason: "not_regular_file" };
     if (stat.nlink !== 1n) return { ok: false, reason: "hardlinked" };
-    if (!isSingleLinkRegularFile(stat))
+    if (!isSingleLinkRegularFile(stat) || !matchesEntryIdentity(stat, preId)) {
       return { ok: false, reason: "unconfined" };
+    }
     if (maxBytes !== undefined && stat.size > BigInt(maxBytes)) {
       return { ok: false, reason: "too_large" };
     }
@@ -345,5 +412,79 @@ export async function openRegularFileInPinnedDir(
     return { ok: false, reason: r };
   } finally {
     if (!keep && h) await h.close().catch(() => undefined);
+  }
+}
+
+/**
+ * Reads a bounded single-link regular file strictly through a verified handle
+ * inside `dir`, reading at most `maxBytes + 1` bytes in chunks and re-verifying
+ * inode identity, size, and confinement after the final chunk.
+ */
+export async function readRegularFileInPinnedDir(
+  dir: PinnedConfinedDirectory,
+  filename: string,
+  maxBytes: number,
+  options?: { readonly allowGrowWithinLimit?: boolean },
+): Promise<ReadConfinedRegularFileResult> {
+  const limit = Math.max(0, Math.floor(maxBytes));
+  const opened = await openRegularFileInPinnedDir(dir, filename, limit);
+  if (!opened.ok) return opened;
+  const { handle, stat: openStat, realPath } = opened;
+  const openId = readEntryIdentity(openStat);
+  if (!openId) {
+    await handle.close().catch(() => undefined);
+    return { ok: false, reason: "unconfined" };
+  }
+  const limitBig = BigInt(limit);
+  const chunkCap = Math.min(
+    64 * 1024,
+    Math.max(1024, safeRegularFileSize(openStat) + 1),
+  );
+  try {
+    const chunks: Buffer[] = [];
+    let totalRead = 0;
+    for (;;) {
+      const remaining = limit + 1 - totalRead;
+      if (remaining <= 0) return { ok: false, reason: "too_large" };
+      const toRead = Math.min(chunkCap, remaining);
+      const buf = Buffer.allocUnsafe(toRead);
+      const { bytesRead } = await handle.read(buf, 0, toRead, totalRead);
+      if (bytesRead <= 0) break;
+      totalRead += bytesRead;
+      if (totalRead > limit) return { ok: false, reason: "too_large" };
+      chunks.push(bytesRead === buf.length ? buf : buf.subarray(0, bytesRead));
+    }
+    const postStat = await handle.stat({ bigint: true });
+    if (
+      !isSingleLinkRegularFile(postStat) ||
+      !matchesEntryIdentity(postStat, openId)
+    ) {
+      return { ok: false, reason: "unconfined" };
+    }
+    if (postStat.size > limitBig) return { ok: false, reason: "too_large" };
+    if (
+      !options?.allowGrowWithinLimit &&
+      (postStat.size !== openStat.size || postStat.size !== BigInt(totalRead))
+    ) {
+      return { ok: false, reason: "unconfined" };
+    }
+    const stillConfined =
+      process.platform === "linux"
+        ? await linuxFdMatches(handle.fd, realPath, dir.baseReal)
+        : await dir.verifyStillConfined();
+    if (!stillConfined || !(await dir.verifyStillConfined())) {
+      return { ok: false, reason: "unconfined" };
+    }
+    const data =
+      chunks.length === 0
+        ? Buffer.alloc(0)
+        : chunks.length === 1
+          ? chunks[0]!
+          : Buffer.concat(chunks, totalRead);
+    return { ok: true, data, stat: postStat, realPath };
+  } catch {
+    return { ok: false, reason: "unconfined" };
+  } finally {
+    await handle.close().catch(() => undefined);
   }
 }
