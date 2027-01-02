@@ -1,0 +1,138 @@
+{
+  "issue": "oldwinter/linger#3748",
+  "branch": "oldwinter/fix-3748-web-bridge-races-6p1",
+  "baselineRef": "oldwinter/main (2abe018a70444f6107ba25c2b9ace6f70efa1735)",
+  "before": {
+    "phase": "before",
+    "scenarios": {
+      "p1a": {
+        "file": "p1a-tailscale-dialog-en-light-before.png",
+        "pageErrors": [],
+        "externalRequests": 0,
+        "hasLiveInviteToken": true,
+        "hasHubLive": true,
+        "hasHubOff": true
+      },
+      "p1b": {
+        "file": "p1b-desktop-computer-en-light-before.png",
+        "pageErrors": [],
+        "externalRequests": 0,
+        "hasThisComputer": false,
+        "hasReconnectBtn": false,
+        "hasCheckStatusBtn": false
+      },
+      "p1c": {
+        "file": "p1c-general-dock-haptics-zh-CN-dark-before.png",
+        "pageErrors": [
+          "Error: sync haptics.setMode failure /Users/demo/secret.key",
+          "Error: sync dockVisibility.update failure /Users/demo/secret.key"
+        ],
+        "navPageErrors": 0,
+        "externalRequests": 0,
+        "hapticsDisabled": true,
+        "dockDisabled": true,
+        "alerts": [
+          "无法加载重启恢复设置。重试",
+          "无法从 LingerX 桌面端读取开发者模式配置。重试"
+        ],
+        "hapticsSetModeCalls": 1,
+        "dockUpdateCalls": 1
+      },
+      "p1dRoot": {
+        "file": "p1d-root-devmode-en-light-before.png",
+        "pageErrors": [],
+        "externalRequests": 0,
+        "crashedCantReach": true,
+        "hasChatMessage": false
+      },
+      "p1dGeneral": {
+        "file": "p1d-general-cdpruntime-zh-CN-dark-before.png",
+        "pageErrors": [],
+        "externalRequests": 0,
+        "hasDevSection": false,
+        "crashedErrorBoundary": true
+      },
+      "p1e": {
+        "file": "p1e-shortcuts-en-light-before.png",
+        "pageErrors": [],
+        "externalRequests": 0,
+        "hasShortcutsHeading": false,
+        "crashedErrorBoundary": true
+      },
+      "p1f": {
+        "file": "p1f-computers-localserver-zh-CN-dark-before.png",
+        "pageErrors": [],
+        "externalRequests": 0,
+        "hasStudioMac": false,
+        "crashedErrorBoundary": true
+      }
+    },
+    "totalExternalRequests": 0
+  },
+  "after": {
+    "phase": "after",
+    "scenarios": {
+      "p1a": {
+        "file": "p1a-tailscale-dialog-en-light-after.png",
+        "pageErrors": [],
+        "externalRequests": 0,
+        "hasLiveInviteToken": true,
+        "hasHubLive": true,
+        "hasHubOff": false
+      },
+      "p1b": {
+        "file": "p1b-desktop-computer-en-light-after.png",
+        "pageErrors": [],
+        "externalRequests": 0,
+        "hasThisComputer": true,
+        "hasReconnectBtn": true,
+        "hasCheckStatusBtn": true
+      },
+      "p1c": {
+        "file": "p1c-general-dock-haptics-zh-CN-dark-after.png",
+        "pageErrors": [],
+        "navPageErrors": 0,
+        "externalRequests": 0,
+        "hapticsDisabled": false,
+        "dockDisabled": false,
+        "alerts": [
+          "无法更新程序坞图标设置，请重试。",
+          "无法更新触控板轻触反馈设置，请重试。",
+          "无法加载重启恢复设置。重试",
+          "无法从 LingerX 桌面端读取开发者模式配置。重试"
+        ],
+        "hapticsSetModeCalls": 1,
+        "dockUpdateCalls": 1
+      },
+      "p1dRoot": {
+        "file": "p1d-root-devmode-en-light-after.png",
+        "pageErrors": [],
+        "externalRequests": 0,
+        "crashedCantReach": false,
+        "hasDevLoadErrorBanner": true
+      },
+      "p1dGeneral": {
+        "file": "p1d-general-cdpruntime-zh-CN-dark-after.png",
+        "pageErrors": [],
+        "externalRequests": 0,
+        "hasDevSection": true,
+        "crashedErrorBoundary": false
+      },
+      "p1e": {
+        "file": "p1e-shortcuts-en-light-after.png",
+        "pageErrors": [],
+        "externalRequests": 0,
+        "hasShortcutsHeading": true,
+        "crashedErrorBoundary": false
+      },
+      "p1f": {
+        "file": "p1f-computers-localserver-zh-CN-dark-after.png",
+        "pageErrors": [],
+        "externalRequests": 0,
+        "hasStudioMac": true,
+        "crashedErrorBoundary": false
+      }
+    },
+    "totalExternalRequests": 0
+  }
+}
