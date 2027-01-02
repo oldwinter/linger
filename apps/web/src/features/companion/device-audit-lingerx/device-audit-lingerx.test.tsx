@@ -1,0 +1,490 @@
+// @vitest-environment jsdom
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import {
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+import { resetLanguageForTest, setLanguage } from "@/i18n/language";
+import auditZhShard from "@/i18n/locales/lingerx/device-audit-lingerx.zh-CN.json";
+import relayZhShard from "@/i18n/locales/lingerx/relay-chain-lingerx.zh-CN.json";
+import { defineGlobalProperty } from "@/test/global-properties";
+
+import type {
+  DesktopRelayChainBridge,
+  RelayChainResult,
+  RelayChainSnapshot,
+} from "../relay-chain-lingerx/relay-chain-bridge";
+import { RelayChainCard } from "../relay-chain-lingerx/relay-chain-card-lingerx";
+import {
+  evaluateLocalInactivity,
+  type DesktopDeviceAuditBridge,
+  type DeviceAuditResult,
+  type DeviceAuditSnapshot,
+  type DeviceAuditSweepResult,
+  type RelayImpactPreview,
+  type RelayImpactResult,
+} from "./device-audit-bridge";
+import { DeviceAuditCard } from "./device-audit-card-lingerx";
+import { DeviceInactivityBadge } from "./device-inactivity-badge-lingerx";
+
+const m = auditZhShard.deviceAuditLingerx;
+const rm = relayZhShard.relayChainLingerx;
+
+beforeEach(async () => {
+  await setLanguage("zh-CN");
+});
+
+afterEach(() => {
+  cleanup();
+  resetLanguageForTest();
+  delete (window as { lingerDesktop?: unknown }).lingerDesktop;
+});
+
+function sampleAuditSnapshot(
+  overrides: Partial<DeviceAuditSnapshot> = {},
+): DeviceAuditSnapshot {
+  return {
+    retentionDays: 30,
+    maxEntries: 500,
+    inactivityAutoRevokeDays: 90,
+    inactivityWarningLeadDays: 7,
+    devices: [
+      {
+        deviceId: "phone_1",
+        deviceName: "My Phone",
+        connected: true,
+        route: "relay",
+        relayId: "relay_1",
+        relayLabel: "Home Primary",
+        lastActiveAt: "2027-01-02T10:00:00Z",
+        inactiveDays: 0,
+        warning: false,
+        daysUntilAutoRevoke: 90,
+      },
+      {
+        deviceId: "phone_warn",
+        deviceName: "Backup Tablet",
+        connected: false,
+        route: "",
+        lastActiveAt: "2026-10-08T10:00:00Z",
+        inactiveDays: 86,
+        warning: true,
+        daysUntilAutoRevoke: 4,
+      },
+    ],
+    entries: [
+      {
+        id: "daudit_1",
+        occurredAt: "2027-01-02T10:00:00Z",
+        deviceId: "phone_1",
+        deviceName: "My Phone",
+        eventType: "device_connected",
+        outcome: "ok",
+        relayLabel: "Home Primary",
+      },
+      {
+        id: "daudit_2",
+        occurredAt: "2027-01-01T08:30:00Z",
+        deviceId: "phone_old",
+        deviceName: "Old Device",
+        eventType: "device_revoked_inactive_90d",
+        outcome: "warning",
+        inactiveDays: 91,
+      },
+      {
+        id: "daudit_3",
+        occurredAt: "2026-12-30T09:15:00Z",
+        eventType: "relay_disabled",
+        outcome: "ok",
+        relayLabel: "Tokyo Backup",
+      },
+    ],
+    ...overrides,
+  };
+}
+
+describe("Device inactivity evaluation and pre-expiry warning badge", () => {
+  it("computes exact 82d healthy, 83..89d warning, and 90d expired boundaries", () => {
+    const nowMs = Date.parse("2027-01-02T12:00:00Z");
+    const dayMs = 86_400_000;
+    const pairedAt = new Date(nowMs - 140 * dayMs).toISOString();
+
+    const s82 = evaluateLocalInactivity(
+      "p82",
+      "Phone 82",
+      new Date(nowMs - 82 * dayMs).toISOString(),
+      pairedAt,
+      false,
+      nowMs,
+    );
+    expect(s82).toMatchObject({
+      inactiveDays: 82,
+      warning: false,
+      daysUntilAutoRevoke: 8,
+    });
+
+    for (let days = 83; days <= 89; days += 1) {
+      const st = evaluateLocalInactivity(
+        `p${days}`,
+        "Warn Phone",
+        new Date(nowMs - days * dayMs).toISOString(),
+        pairedAt,
+        false,
+        nowMs,
+      );
+      expect(st).toMatchObject({
+        inactiveDays: days,
+        warning: true,
+        daysUntilAutoRevoke: 90 - days,
+      });
+    }
+
+    const s90 = evaluateLocalInactivity(
+      "p90",
+      "Old Phone",
+      new Date(nowMs - 90 * dayMs).toISOString(),
+      pairedAt,
+      false,
+      nowMs,
+    );
+    expect(s90).toMatchObject({
+      inactiveDays: 90,
+      warning: false,
+      daysUntilAutoRevoke: 0,
+    });
+  });
+
+  it("renders calm pre-expiry warning badge only when warning is active", () => {
+    const { rerender } = render(
+      <DeviceInactivityBadge
+        status={{
+          deviceId: "phone_ok",
+          deviceName: "Active Phone",
+          connected: true,
+          lastActiveAt: "2027-01-02T10:00:00Z",
+          inactiveDays: 82,
+          warning: false,
+          daysUntilAutoRevoke: 8,
+        }}
+      />,
+    );
+    expect(
+      screen.queryByTestId("device-inactivity-warning-phone_ok"),
+    ).toBeNull();
+
+    rerender(
+      <DeviceInactivityBadge
+        status={{
+          deviceId: "phone_warn",
+          deviceName: "Spare Tablet",
+          connected: false,
+          lastActiveAt: "2026-10-08T10:00:00Z",
+          inactiveDays: 86,
+          warning: true,
+          daysUntilAutoRevoke: 4,
+        }}
+      />,
+    );
+    const badge = screen.getByTestId("device-inactivity-warning-phone_warn");
+    expect(badge.textContent).toContain(
+      m.inactivityWarningBadge.replace("{days}", "4"),
+    );
+    expect(badge.textContent).toContain(m.inactivityWarningHint);
+  });
+});
+
+describe("DeviceAuditCard", () => {
+  it("renders privacy guarantee, retention cap badge, filters, sweep action, and degrades gracefully when remote", async () => {
+    const snapshot = sampleAuditSnapshot();
+    const bridge: DesktopDeviceAuditBridge = {
+      get: vi.fn(
+        async (): Promise<DeviceAuditResult> => ({ ok: true, snapshot }),
+      ),
+      sweep: vi.fn(
+        async (): Promise<DeviceAuditSweepResult> => ({
+          ok: true,
+          snapshot,
+          revokedCount: 1,
+        }),
+      ),
+      previewRelayImpact: vi.fn(
+        async (): Promise<RelayImpactResult> => ({
+          ok: false,
+          reason: "unavailable",
+        }),
+      ),
+    };
+    defineGlobalProperty(window, "lingerDesktop", {
+      value: { deviceAudit: bridge },
+    });
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={queryClient}>
+        <DeviceAuditCard airGapped={false} localClient tenantId="tenant-1" />
+      </QueryClientProvider>,
+    );
+
+    expect(await screen.findByTestId("device-audit-list")).toBeTruthy();
+    expect(
+      screen.getByTestId("device-audit-privacy-note").textContent,
+    ).toContain(m.privacyGuarantee);
+    expect(screen.getByTestId("device-audit-retention").textContent).toContain(
+      "30",
+    );
+    expect(screen.getByTestId("device-audit-retention").textContent).toContain(
+      "500",
+    );
+    expect(
+      screen.getByText(m.eventRevokedInactive90d.replace("{days}", "91")),
+    ).toBeTruthy();
+
+    // Filter to security revocations only.
+    fireEvent.click(screen.getByRole("tab", { name: m.filterSecurity }));
+    expect(screen.queryByText(m.eventConnected)).toBeNull();
+    expect(
+      screen.getByText(m.eventRevokedInactive90d.replace("{days}", "91")),
+    ).toBeTruthy();
+
+    // Trigger manual inactivity sweep check.
+    const checkBtn = screen.getByRole("button", { name: m.checkAction });
+    expect(checkBtn).toHaveAttribute("data-voice-risk", "never");
+    fireEvent.click(checkBtn);
+    await waitFor(() => expect(bridge.sweep).toHaveBeenCalledOnce());
+    expect(
+      await screen.findByText(m.sweepRevokedNotice.replace("{count}", "1")),
+    ).toBeTruthy();
+
+    // Remote / absent desktop bridge degrades gracefully to hostOnly notice.
+    cleanup();
+    render(
+      <QueryClientProvider client={queryClient}>
+        <DeviceAuditCard
+          airGapped={false}
+          localClient={false}
+          tenantId="tenant-1"
+        />
+      </QueryClientProvider>,
+    );
+    expect(screen.getByText(m.hostOnly)).toBeTruthy();
+  });
+});
+
+describe("RelayChainCard disable/remove offline-device impact warning", () => {
+  it("shows exact offline-device warning before confirming disable or remove and enforces data-voice-risk=never", async () => {
+    let relayState: RelayChainSnapshot = {
+      selectionPolicy: "priority",
+      activeRelayId: "relay_1",
+      maxStoredRelays: 8,
+      maxEnabledRelays: 5,
+      storedCount: 1,
+      enabledCount: 1,
+      perHostTimeoutMs: 15_000,
+      failbackCooldownSec: 30,
+      relays: [
+        {
+          id: "relay_1",
+          label: "Home Primary",
+          url: "wss://home.example.com",
+          enabled: true,
+          priority: 0,
+          bareIp: false,
+          pinned: false,
+          hasAuthToken: true,
+          active: true,
+          connected: true,
+          health: "healthy",
+          rttMs: 22,
+        },
+      ],
+    };
+
+    const relayBridge: DesktopRelayChainBridge = {
+      get: vi.fn(
+        async (): Promise<RelayChainResult> => ({
+          ok: true,
+          snapshot: relayState,
+        }),
+      ),
+      add: vi.fn(
+        async (): Promise<RelayChainResult> => ({
+          ok: true,
+          snapshot: relayState,
+        }),
+      ),
+      remove: vi.fn(async ({ id }): Promise<RelayChainResult> => {
+        relayState = {
+          ...relayState,
+          storedCount: 0,
+          enabledCount: 0,
+          relays: relayState.relays.filter((r) => r.id !== id),
+        };
+        return { ok: true, snapshot: relayState };
+      }),
+      setEnabled: vi.fn(async ({ id, enabled }): Promise<RelayChainResult> => {
+        relayState = {
+          ...relayState,
+          enabledCount: enabled ? 1 : 0,
+          relays: relayState.relays.map((r) =>
+            r.id === id ? { ...r, enabled, active: enabled } : r,
+          ),
+        };
+        return { ok: true, snapshot: relayState };
+      }),
+      reorder: vi.fn(
+        async (): Promise<RelayChainResult> => ({
+          ok: true,
+          snapshot: relayState,
+        }),
+      ),
+      setPolicy: vi.fn(
+        async (): Promise<RelayChainResult> => ({
+          ok: true,
+          snapshot: relayState,
+        }),
+      ),
+      updateEndpoint: vi.fn(
+        async (): Promise<RelayChainResult> => ({
+          ok: true,
+          snapshot: relayState,
+        }),
+      ),
+      probe: vi.fn(
+        async (): Promise<RelayChainResult> => ({
+          ok: true,
+          snapshot: relayState,
+        }),
+      ),
+    };
+
+    const previewResponse = (
+      action: "disable" | "remove",
+    ): RelayImpactPreview => ({
+      relayId: "relay_1",
+      relayLabel: "Home Primary",
+      action,
+      remainingEnabledRelays: 0,
+      wouldLeaveNoEnabledRelays: true,
+      connectedViaRelayCount: 1,
+      affectedCount: 2,
+      affectedDevices: [
+        {
+          deviceId: "phone_1",
+          deviceName: "My Phone",
+          connectedViaRelay: true,
+          remoteOnlyRisk: true,
+        },
+        {
+          deviceId: "phone_2",
+          deviceName: "Backup Tablet",
+          connectedViaRelay: false,
+          remoteOnlyRisk: true,
+        },
+      ],
+    });
+
+    const auditBridge: DesktopDeviceAuditBridge = {
+      get: vi.fn(
+        async (): Promise<DeviceAuditResult> => ({
+          ok: true,
+          snapshot: sampleAuditSnapshot(),
+        }),
+      ),
+      sweep: vi.fn(
+        async (): Promise<DeviceAuditSweepResult> => ({
+          ok: true,
+          snapshot: sampleAuditSnapshot(),
+          revokedCount: 0,
+        }),
+      ),
+      previewRelayImpact: vi.fn(
+        async ({ action }): Promise<RelayImpactResult> => ({
+          ok: true,
+          preview: previewResponse(action),
+        }),
+      ),
+    };
+
+    defineGlobalProperty(window, "lingerDesktop", {
+      value: { relayChain: relayBridge, deviceAudit: auditBridge },
+    });
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={queryClient}>
+        <RelayChainCard
+          airGapped={false}
+          localClient
+          pairedDevices={[
+            { id: "phone_1", name: "My Phone", connected: true },
+            { id: "phone_2", name: "Backup Tablet", connected: false },
+          ]}
+          tenantId="tenant-1"
+        />
+      </QueryClientProvider>,
+    );
+
+    await screen.findByText("Home Primary");
+
+    // 1. Toggling off the only enabled relay does NOT mutate immediately; shows exact affected devices warning!
+    fireEvent.click(
+      screen.getByRole("switch", {
+        name: rm.enableToggleLabel.replace("{name}", "Home Primary"),
+      }),
+    );
+    const disableWarning = await screen.findByTestId("relay-impact-warning");
+    expect(disableWarning.textContent).toContain("2");
+    expect(disableWarning.textContent).toContain("My Phone");
+    expect(disableWarning.textContent).toContain("Backup Tablet");
+    expect(relayBridge.setEnabled).not.toHaveBeenCalled();
+
+    const confirmDisableBtn = screen.getByRole("button", {
+      name: `${m.confirmDisableAction} Home Primary`,
+    });
+    expect(confirmDisableBtn).toHaveAttribute("data-voice-risk", "never");
+
+    // Cancel clears confirmation without disabling.
+    fireEvent.click(
+      screen.getByRole("button", { name: `${m.cancelAction} Home Primary` }),
+    );
+    expect(screen.queryByTestId("relay-impact-warning")).toBeNull();
+    expect(relayBridge.setEnabled).not.toHaveBeenCalled();
+
+    // 2. Clicking Remove shows offline-device warning inside inline remove confirmation.
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: `${rm.removeAction} Home Primary`,
+      }),
+    );
+    const removeWarning = await screen.findByTestId("relay-impact-warning");
+    expect(removeWarning.textContent).toContain("My Phone");
+    expect(removeWarning.textContent).toContain("Backup Tablet");
+    expect(relayBridge.remove).not.toHaveBeenCalled();
+
+    // Confirming disable works via two-step flow.
+    fireEvent.click(
+      screen.getByRole("switch", {
+        name: rm.enableToggleLabel.replace("{name}", "Home Primary"),
+      }),
+    );
+    const confirmDisableBtn2 = await screen.findByRole("button", {
+      name: `${m.confirmDisableAction} Home Primary`,
+    });
+    fireEvent.click(confirmDisableBtn2);
+    await waitFor(() =>
+      expect(relayBridge.setEnabled).toHaveBeenCalledWith({
+        id: "relay_1",
+        enabled: false,
+      }),
+    );
+  });
+});
