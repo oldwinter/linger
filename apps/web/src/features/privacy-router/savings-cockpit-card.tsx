@@ -93,25 +93,28 @@ export function SavingsCockpitCard({
   snapshot,
 }: SavingsCockpitCardProps) {
   const { language, t } = useTranslation();
+  const safeSnapshot = normalizeSavingsCockpitSnapshot(snapshot);
+  if (!safeSnapshot) {
+    return null;
+  }
   const locale = formatLocale(language);
   const tokenUnit = t(m.tokenUnit);
-  const safeSnapshot = normalizeSavingsCockpitSnapshot(snapshot);
-  const totalLocalCalls = safeNonNegativeCount(safeSnapshot?.total_local_calls);
-  const totalCloudCalls = safeNonNegativeCount(safeSnapshot?.total_cloud_calls);
+  const totalLocalCalls = safeNonNegativeCount(safeSnapshot.total_local_calls);
+  const totalCloudCalls = safeNonNegativeCount(safeSnapshot.total_cloud_calls);
   const totalEscalatedCalls = safeNonNegativeCount(
-    safeSnapshot?.total_escalated_calls,
+    safeSnapshot.total_escalated_calls,
   );
   const hasTrackedCalls =
     totalLocalCalls + totalCloudCalls + totalEscalatedCalls > 0;
   const localPct = hasTrackedCalls
-    ? Math.min(100, Math.max(0, safeSnapshot?.local_offload_ratio_pct ?? 0))
+    ? Math.min(100, Math.max(0, safeSnapshot.local_offload_ratio_pct))
     : 0;
   const cloudPct = hasTrackedCalls ? Math.round((100 - localPct) * 10) / 10 : 0;
-  const safeMonthKey = safeSnapshot?.monthKey ?? "";
+  const safeMonthKey = safeSnapshot.monthKey;
 
-  const perTask = safeSnapshot?.per_task ?? [];
+  const perTask = safeSnapshot.per_task;
   const safePricingModels = normalizeModelPricingRates(pricingModels);
-  const requestedReferenceModelId = safeSnapshot?.referenceModelId ?? "";
+  const requestedReferenceModelId = safeSnapshot.referenceModelId;
   const matchedReferenceModel = safePricingModels.find(
     (model) => model.modelId === requestedReferenceModelId,
   );
@@ -171,7 +174,7 @@ export function SavingsCockpitCard({
               className="text-3xl font-semibold tracking-tight tabular-nums text-app-ink"
               data-savings-usd="true"
             >
-              {formatUsdAmount(safeSnapshot?.month_saved_usd ?? 0)}
+              {formatUsdAmount(safeSnapshot.month_saved_usd)}
             </span>
             <span
               className="inline-flex tabular-nums"
@@ -180,7 +183,7 @@ export function SavingsCockpitCard({
               <StatusPill tone="success">
                 {t(m.savingsTokensOffloaded, {
                   tokens: formatTokenVolume(
-                    safeSnapshot?.total_saved_tokens ?? 0,
+                    safeSnapshot.total_saved_tokens,
                     tokenUnit,
                   ),
                 })}
@@ -290,7 +293,7 @@ export function SavingsCockpitCard({
             {t(m.savingsCloudSpendLabel)}
           </p>
           <p className="mt-0.5 text-base font-semibold tabular-nums text-app-ink">
-            {formatUsdAmount(safeSnapshot?.month_cloud_spent_usd ?? 0)}
+            {formatUsdAmount(safeSnapshot.month_cloud_spent_usd)}
           </p>
         </div>
       </div>

@@ -1041,4 +1041,86 @@ describe("issue #3684: privacy-router, local-jury, and settings P1 resilience", 
     await waitFor(() => expect(updateGlossary).toHaveBeenCalledTimes(2));
     await waitFor(() => expect(termInput).toHaveValue(""));
   });
+
+  it("P1-1 follow-up: hides SavingsCockpitCard on non-object savings in direct callers and PrivacyRouterPage while preserving genuine $0 snapshots", async () => {
+    const pricingModels = makeOverview().pricing_models;
+
+    // 1. Direct SavingsCockpitCard returns null on non-object snapshots (zero fake $0.00 card)
+    for (const invalidSnapshot of ["invalid", [], null, undefined] as const) {
+      const { container, unmount } = render(
+        <SavingsCockpitCard
+          pricingModels={pricingModels}
+          snapshot={invalidSnapshot as unknown as SavingsCockpitSnapshot}
+        />,
+      );
+      expect(container.firstChild).toBeNull();
+      expect(
+        container.querySelector('[data-savings-cockpit-card="true"]'),
+      ).toBeNull();
+      expect(container.textContent).not.toContain("$0.00");
+      unmount();
+    }
+
+    // 2. Direct SavingsCockpitCard keeps rendering genuine $0 plain-object snapshots
+    const genuineZeroSnapshot: SavingsCockpitSnapshot = {
+      local_offload_ratio_pct: 0,
+      monthKey: "2026-12",
+      month_cloud_spent_usd: 0,
+      month_saved_usd: 0,
+      per_task: [],
+      referenceModelId: "claude-sonnet-4-5",
+      total_cloud_calls: 0,
+      total_escalated_calls: 0,
+      total_local_calls: 0,
+      total_saved_tokens: 0,
+      updated_at: "2026-12-30T10:00:00Z",
+    };
+    render(
+      <SavingsCockpitCard
+        pricingModels={pricingModels}
+        snapshot={genuineZeroSnapshot}
+      />,
+    );
+    expect(
+      document.querySelector('[data-savings-cockpit-card="true"]'),
+    ).not.toBeNull();
+    expect(
+      document.querySelector('[data-savings-usd="true"]'),
+    ).toHaveTextContent("$0.00");
+    cleanup();
+
+    // 3. Non-everyday PrivacyRouterPage receiving non-object savings renders unavailable hint, zero fake $0.00 card
+    for (const invalidSavings of ["invalid", [], null] as const) {
+      const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(
+        new Response(
+          JSON.stringify({
+            ...makeOverview(),
+            savings: invalidSavings,
+          }),
+          {
+            headers: { "Content-Type": "application/json" },
+            status: 200,
+          },
+        ),
+      );
+      const httpClient = createPrivacyRouterClient({
+        baseUrl: "http://127.0.0.1:8080",
+        computerId: "comp-qa",
+        fetchImpl: fetchMock,
+        tenantId: "tenant-qa",
+      });
+
+      renderPrivacyRouterPage(httpClient);
+      expect(
+        await screen.findByText(
+          /Live SavingsLedger telemetry isn't available/i,
+        ),
+      ).toBeVisible();
+      expect(
+        document.querySelector('[data-savings-cockpit-card="true"]'),
+      ).toBeNull();
+      expect(document.body.textContent).not.toContain("$0.00");
+      cleanup();
+    }
+  });
 });
