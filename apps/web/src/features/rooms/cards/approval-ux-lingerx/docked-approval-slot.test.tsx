@@ -1,6 +1,7 @@
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 
+import type { PrivacyRouterOverview } from "@/features/privacy-router/api";
 import type {
   TeamHubActorRef,
   TeamHubMessage,
@@ -12,13 +13,19 @@ import approvalUxZhCnShard from "@/i18n/locales/lingerx/approval-ux-lingerx.zh-C
 import {
   arbitrateRoomComposerEave,
   ComposerEaveHost,
+  useComposerEaveControls,
 } from "../../chat/composer-arbiter-lingerx/composer-eave-host";
+import { ComposerEaveStrip } from "../../chat/composer-arbiter-lingerx/composer-eave-strip";
 import { RoomMessageCard } from "../room-message-card";
 import type {
   DecisionMessageCard,
   RoomCardDecision,
 } from "../room-message-card-contract";
-import { ApprovalKeyboardHost } from "./approval-keyboard-host";
+import {
+  ApprovalKeyboardHost,
+  DockedApprovalSlot,
+  useDockedApprovalEaveAvailability,
+} from "./approval-keyboard-host";
 import { approvalUxMessages } from "./approval-ux.messages";
 import {
   APPROVAL_COOLDOWN_MS,
@@ -28,10 +35,6 @@ import {
   upsertPendingApprovalCard,
   type ApprovalShortcutAction,
 } from "./approval-ux-store";
-import {
-  DockedApprovalSlot,
-  useDockedApprovalEaveAvailability,
-} from "./docked-approval-slot";
 import { DockedApprovalCard } from "./docked-approval-view";
 import {
   extractDockedApprovalSummary,
@@ -58,6 +61,7 @@ const AGENT = {
 
 beforeAll(async () => {
   await Promise.all([
+    import("@/features/local-jury/composer-privacy-shield"),
     import("../decision-card"),
     import("../decision-runtime-permission-view"),
     import("../decision-cli-action-view"),
@@ -1266,5 +1270,294 @@ describe("DockedApprovalCard inline visibility, shortcut gating & room scope", (
     expect(
       container.querySelector('[data-docked-approval-card="true"]'),
     ).toBeNull();
+  });
+
+  it("renders a read-only +N more count paired with dismiss when ComposerEaveStrip sits directly above a blocking item (canCycle=false)", () => {
+    const onCycle = vi.fn();
+    const onDefer = vi.fn();
+    render(
+      <ComposerEaveStrip
+        activeEave={{
+          deferrable: true,
+          kind: "live_airlock_bar",
+          tier: "privacy_airlock",
+          token: "live_airlock_bar:live-1",
+        }}
+        canCycle={false}
+        onCycleNext={onCycle}
+        onDeferCurrent={onDefer}
+        queuedCount={1}
+      >
+        <span>Privacy masking available</span>
+      </ComposerEaveStrip>,
+    );
+
+    expect(screen.queryByTestId("composer-eave-next")).toBeNull();
+    expect(
+      screen.getByTestId("composer-eave-queued-indicator"),
+    ).toHaveTextContent("+1 more");
+    const dismissBtn = screen.getByTestId("composer-eave-defer");
+    expect(dismissBtn).toHaveAttribute("data-voice-close", "");
+    fireEvent.click(dismissBtn);
+    expect(onDefer).toHaveBeenCalledTimes(1);
+    expect(onCycle).not.toHaveBeenCalled();
+  });
+
+  it("keeps live_airlock_bar non-cyclable above docked_approval + queued_messages and reveals docked_approval with a fresh 500ms cooldown on defer", async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal("IntersectionObserver", FakeIntersectionObserver);
+    stubPointerMedia(false);
+
+    const card = makeApprovalCard({
+      runtime_permission: {
+        input: '{"command":"pnpm test"}',
+        kind: "code",
+        rationale: "Short safe test run.",
+        title: "Run tests",
+        tool: "Bash",
+      },
+    });
+    const msg = makeApprovalMessage("msg-live-airlock-1", card);
+    const queuedItem: TeamHubRoomQueuedMessage = {
+      author: HUMAN,
+      can_steer: true,
+      created_at: "2026-12-20T10:02:00Z",
+      message_id: "queued-live-airlock-1",
+      raw_message: "Queued follow-up after approval",
+      room_id: ROOM_ID,
+      run_ids: [],
+      target_agents: [AGENT],
+    };
+    const airlockOverview = {
+      policy: { mode: "standard" },
+    } as PrivacyRouterOverview;
+    const draftBody = "Email alex@example.com with the deployment details";
+
+    function LiveAirlockHarness() {
+      const scopeKey = `${TENANT_ID}:${ROOM_ID}`;
+      const availability = useDockedApprovalEaveAvailability(scopeKey);
+      const eaveControls = useComposerEaveControls(scopeKey);
+      const dockedActive = Boolean(availability.reported?.active);
+      const arbitration = arbitrateRoomComposerEave({
+        activeGoalError: null,
+        agentDirectoryErrorUpdatedAt: 0,
+        airlockPolicyMode: "standard",
+        canComposeInRoom: true,
+        computerNoticeActive: false,
+        computerNoticeKey: "",
+        cycleOffset: eaveControls.cycleOffset,
+        deferredDraftBody: draftBody,
+        dismissedTokens: eaveControls.dismissedTokens,
+        dockedApprovalActive: dockedActive,
+        dockedApprovalDecisionKey: dockedActive
+          ? availability.reported?.decisionKey
+          : null,
+        hasActiveGoal: false,
+        hasAirlockDecision: false,
+        hasHighRiskSendGuard: false,
+        hasLocalQueueItems: false,
+        hasMeetingRoutine: false,
+        hasModelRecovery: false,
+        hasModelSetup: false,
+        hasQueuedMessages: true,
+        highRiskSendMessage: null,
+        highRiskSendNoticeActive: false,
+        manualContinueActive: false,
+        privacyChannelKind: "protected",
+        privacyHoldActive: false,
+        queuedActionError: null,
+        queuedMessageIds: [queuedItem.message_id],
+        quoteExpiredActive: false,
+        recoveredEditActive: false,
+        runtimeSlashNotice: null,
+        savedRoutineId: null,
+        shareableDocumentsErrorUpdatedAt: 0,
+        showAgentDirectoryError: false,
+        showLiveAirlockBar: true,
+        showShareableDocumentsError: false,
+      });
+
+      const slotActions = {
+        actorDisplayNames: { [AGENT.id]: AGENT.display_name },
+        workspaceAgentIds: new Set([AGENT.id]),
+      } as never;
+      const slotData = { roomId: ROOM_ID, tenantId: TENANT_ID } as never;
+      const slotState = {
+        currentActorId: HUMAN.id,
+        orderedMessages: [msg],
+        timeline: { awayFromLatest: false, timelineElement: null },
+      } as never;
+
+      return (
+        <ApprovalKeyboardHost roomId={ROOM_ID} tenantId={TENANT_ID}>
+          <RoomMessageCard
+            card={card}
+            currentActorId={HUMAN.id}
+            messageId={msg.id}
+            onDecision={vi.fn()}
+            roomId={ROOM_ID}
+            roomMemberDecisionAllowed
+            tenantId={TENANT_ID}
+          />
+          <ComposerEaveHost
+            accountId="acc-1"
+            activeEave={arbitration.activeEave}
+            activeGoal={{
+              activeGoal: null,
+              dismissErrorNotice: vi.fn(),
+              dismissTerminalState: vi.fn(),
+              errorNotice: null,
+              forceStopEscalated: false,
+              forceStopPending: false,
+              requestForceStop: vi.fn(),
+              requestSoftCancel: vi.fn(),
+              showForceStop: false,
+              softCancelPending: false,
+            }}
+            actorDisplayNames={{
+              [AGENT.id]: AGENT.display_name,
+              [HUMAN.id]: HUMAN.display_name,
+            }}
+            agentDirectoryError={{
+              dismissed: false,
+              errorKey: 0,
+              isError: false,
+              onDismiss: vi.fn(),
+              onRetry: vi.fn(),
+            }}
+            airlockOverview={airlockOverview}
+            busy={false}
+            canCycleEave={arbitration.canCycle}
+            client={{} as never}
+            computerNotice={null}
+            currentActorId={HUMAN.id}
+            deferredDraftBody={draftBody}
+            directAgentPeer={AGENT}
+            hasCorrectionRule={false}
+            highRiskSendNotice={null}
+            isDirectRoom
+            isRoomOwner
+            liveDraftBody={draftBody}
+            localQueueScopeKey={scopeKey}
+            manualContinueNotice={null}
+            meetingRoutine={{
+              busy: false,
+              enabled: false,
+              onDismiss: vi.fn(),
+              onEditingChange: vi.fn(),
+              onSavedIdChange: vi.fn(),
+              roomName: "Nova",
+              suggest: false,
+            }}
+            modelRecoveryHasPrivacyReview={false}
+            modelRecoveryNode={null}
+            onAutoResumeAfterDecision={vi.fn(async () => ({ resumed: false }))}
+            onConfirmHighRiskSend={vi.fn()}
+            onCycleNextEave={eaveControls.cycleNext}
+            onDeferCurrentEave={eaveControls.deferCurrent}
+            onDismissManualContinue={vi.fn()}
+            onDismissQuoteExpired={vi.fn()}
+            onDismissShareableDocumentsError={vi.fn()}
+            onEditHighRiskDraft={vi.fn()}
+            onManualContinueRequired={vi.fn()}
+            onNavigateToRoom={vi.fn()}
+            onReplaceDraftBody={vi.fn()}
+            onRetryShareableDocuments={vi.fn()}
+            orderedMessages={[msg]}
+            outboxReviewNode={null}
+            pendingAirlockDecisions={[]}
+            pendingHighRiskSend={null}
+            privacyBannerNode={null}
+            privacyChannel={{ kind: "protected", via: "byok" }}
+            privacyHeld={false}
+            queuedCount={arbitration.queuedCount}
+            queuedMessages={{
+              actionError: null,
+              cancelMessage: vi.fn(),
+              dismissError: vi.fn(),
+              pendingActionByMessageId: {},
+              steerMessage: vi.fn(),
+              visibleItems: [queuedItem],
+            }}
+            recoveredEditBanner={null}
+            renderDockedApproval={(controls) => (
+              <DockedApprovalSlot
+                actions={slotActions}
+                data={slotData}
+                eaveControls={controls}
+                onAvailabilityChange={availability.onAvailabilityChange}
+                state={slotState}
+                visible={arbitration.activeEave?.kind === "docked_approval"}
+              />
+            )}
+            roomId={ROOM_ID}
+            roomSharingText=""
+            runtimeSlash={{
+              confirmFreshChat: vi.fn(),
+              dismissNotice: vi.fn(),
+              notice: null,
+            }}
+            shouldMountRecovery={false}
+            showRoomSharing={false}
+            simpleMode={false}
+            suggestionBusy
+            tenantId={TENANT_ID}
+          />
+        </ApprovalKeyboardHost>
+      );
+    }
+
+    const { container } = render(<LiveAirlockHarness />);
+    await flushLazyShortcuts();
+
+    // Scroll inline approval card offscreen so docked_approval queues behind live_airlock_bar.
+    act(() => FakeIntersectionObserver.report(0));
+    await flushLazyShortcuts();
+
+    expect(screen.getAllByTestId("composer-eave-strip")).toHaveLength(1);
+    const liveStrip = screen.getByTestId("composer-eave-strip");
+    expect(liveStrip).toHaveAttribute(
+      "data-composer-eave-kind",
+      "live_airlock_bar",
+    );
+    expect(screen.queryByTestId("composer-eave-next")).toBeNull();
+    expect(
+      screen.getByTestId("composer-eave-queued-indicator"),
+    ).toHaveTextContent("+2 more");
+    expect(
+      container.querySelector('[data-docked-approval-card="true"]'),
+    ).toBeNull();
+
+    // Advance past an initial cooldown window while live_airlock_bar is covering the slot.
+    act(() => {
+      vi.advanceTimersByTime(APPROVAL_COOLDOWN_MS + 100);
+    });
+
+    // Deferring live_airlock_bar reveals docked_approval with a fresh 500ms cooldown.
+    const deferBtn = screen.getByTestId("composer-eave-defer");
+    expect(deferBtn).toHaveAttribute("data-voice-close", "");
+    fireEvent.click(deferBtn);
+
+    expect(screen.getAllByTestId("composer-eave-strip")).toHaveLength(1);
+    expect(screen.getByTestId("composer-eave-strip")).toHaveAttribute(
+      "data-composer-eave-kind",
+      "docked_approval",
+    );
+    expect(
+      screen.getByTestId("composer-eave-queued-indicator"),
+    ).toHaveTextContent("+1 more");
+    fireEvent.click(screen.getByTestId("approval-expand-to-review-btn"));
+    const dockedApprove = container.querySelector(
+      '[data-docked-approval-approve="true"]',
+    ) as HTMLButtonElement;
+    expect(dockedApprove).toBeDisabled();
+    act(() => {
+      vi.advanceTimersByTime(APPROVAL_COOLDOWN_MS - 1);
+    });
+    expect(dockedApprove).toBeDisabled();
+    act(() => {
+      vi.advanceTimersByTime(1);
+    });
+    expect(dockedApprove).toBeEnabled();
   });
 });

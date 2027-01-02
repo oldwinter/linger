@@ -1,6 +1,6 @@
 import "@/app/room-chat-surface.css";
-import { CalmProgressRing } from "../reading-flow-lingerx/calm-progress-ring";
-import { useRegisterLiveActivityGroup } from "../reading-flow-lingerx/live-narration-sync";
+import { CalmProgressRing } from "../reading-flow-lingerx/collapsible-user-prompt";
+import { useRegisterLiveActivityGroup } from "../reading-flow-lingerx/reading-flow-mode";
 import {
   AiBrain02Icon,
   ArrowRight01Icon,

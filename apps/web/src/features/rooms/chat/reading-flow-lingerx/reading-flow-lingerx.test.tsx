@@ -28,16 +28,14 @@ beforeAll(async () => {
   // Pre-warm lazy fold chunk so Suspense resolves synchronously inside jsdom tests.
   await import("./collapsible-user-prompt-body");
 });
+import { resolvePromptFoldHeightPx } from "./collapsible-user-prompt-body";
 import {
   getThreadTailActivitySnapshot,
   isDockRunRepresentedInThread,
   makeLiveNarrationRoomKey,
   resetLiveNarrationSyncForTest,
-  setThreadTailActivityGroup,
-} from "./live-narration-sync";
-import { resolvePromptFoldHeightPx } from "./collapsible-user-prompt-body";
-import {
   resolveMessageReadingMode,
+  setThreadTailActivityGroup,
   shouldFoldUserPromptByText,
 } from "./reading-flow-mode";
 import { readingFlowMessages } from "./reading-flow.messages";
@@ -346,6 +344,45 @@ describe("Package C: Long user prompt auto-fold", () => {
       "aria-label",
       readingFlowZhCnShard.readingFlowLingerx.collapsePromptAria,
     );
+  });
+
+  it("renders long prompts pre-folded while the lazy fold chunk loads and leaves short prompts untouched", async () => {
+    vi.resetModules();
+    vi.doMock("./collapsible-user-prompt-body", () => new Promise(() => {}));
+    try {
+      const { CollapsibleUserPrompt: PendingCollapsibleUserPrompt } =
+        await import("./collapsible-user-prompt");
+      const firstPaintPrompt = Array.from(
+        { length: 9 },
+        (_, index) => `Line ${index + 1}: keep the first paint folded.`,
+      ).join("\n");
+
+      const longView = render(
+        <PendingCollapsibleUserPrompt plainText={firstPaintPrompt}>
+          <div className="message-row-body">{firstPaintPrompt}</div>
+        </PendingCollapsibleUserPrompt>,
+      );
+      const viewport = longView.container.querySelector(
+        '[data-clamped="true"]',
+      );
+      expect(viewport).not.toBeNull();
+      expect(viewport).toHaveClass("overflow-hidden");
+      expect(viewport).not.toHaveAttribute("inert");
+      expect(screen.getByText(/Line 1: keep the first paint folded\./)).toBe(
+        longView.container.querySelector(".message-row-body"),
+      );
+      longView.unmount();
+
+      const shortView = render(
+        <PendingCollapsibleUserPrompt plainText="Summarize today's commits.">
+          <div className="message-row-body">Summarize today's commits.</div>
+        </PendingCollapsibleUserPrompt>,
+      );
+      expect(shortView.container.querySelector("[data-clamped]")).toBeNull();
+    } finally {
+      vi.doUnmock("./collapsible-user-prompt-body");
+      vi.resetModules();
+    }
   });
 });
 

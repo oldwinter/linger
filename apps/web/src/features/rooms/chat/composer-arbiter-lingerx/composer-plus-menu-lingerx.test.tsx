@@ -378,37 +378,6 @@ describe("ComposerEaveStrip", () => {
     expect(screen.queryByTestId("composer-eave-defer")).toBeNull();
   });
 
-  it("renders a read-only +N more count paired with dismiss when a deferrable notice sits directly above a blocking item (canCycle=false)", () => {
-    const onCycle = vi.fn();
-    const onDefer = vi.fn();
-    render(
-      <ComposerEaveStrip
-        activeEave={{
-          deferrable: true,
-          kind: "live_airlock_bar",
-          tier: "privacy_airlock",
-          token: "live_airlock_bar:live-1",
-        }}
-        canCycle={false}
-        onCycleNext={onCycle}
-        onDeferCurrent={onDefer}
-        queuedCount={1}
-      >
-        <span>Privacy masking available</span>
-      </ComposerEaveStrip>,
-    );
-
-    expect(screen.queryByTestId("composer-eave-next")).toBeNull();
-    expect(
-      screen.getByTestId("composer-eave-queued-indicator"),
-    ).toHaveTextContent("+1 more");
-    const dismissBtn = screen.getByTestId("composer-eave-defer");
-    expect(dismissBtn).toHaveAttribute("data-voice-close", "");
-    fireEvent.click(dismissBtn);
-    expect(onDefer).toHaveBeenCalledTimes(1);
-    expect(onCycle).not.toHaveBeenCalled();
-  });
-
   it("removes the composer-eave-strip completely when a dismissible child notice is dismissed (zero empty eave strips)", () => {
     function Harness() {
       const [dismissedKey, setDismissedKey] = useState<number | undefined>();

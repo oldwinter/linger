@@ -1,7 +1,7 @@
 import { SparklesIcon } from "@hugeicons/core-free-icons";
 
 import { CollapsibleSpoiler } from "@/components/ui/collapsible-spoiler";
-import { CalmProgressRing } from "../chat/reading-flow-lingerx/calm-progress-ring";
+import { CalmProgressRing } from "../chat/reading-flow-lingerx/collapsible-user-prompt";
 import { Icon } from "@/components/ui/icon";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";

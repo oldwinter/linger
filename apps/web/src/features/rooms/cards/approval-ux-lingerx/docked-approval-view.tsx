@@ -35,7 +35,7 @@ import {
   triggerRoomApprovalCooldown,
   type RegisteredApprovalCard,
 } from "./approval-ux-store";
-import type { DockedApprovalAvailability } from "./docked-approval-slot";
+import type { DockedApprovalAvailability } from "./approval-keyboard-host";
 import {
   extractDockedApprovalSummary,
   useDockedApprovalCard,

@@ -107,7 +107,7 @@ import {
   DockedApprovalSlot,
   hasPendingCardCandidate,
   useDockedApprovalEaveAvailability,
-} from "../cards/approval-ux-lingerx/docked-approval-slot";
+} from "../cards/approval-ux-lingerx/approval-keyboard-host";
 import {
   arbitrateRoomComposerEave,
   buildComposerActiveChipsNode,

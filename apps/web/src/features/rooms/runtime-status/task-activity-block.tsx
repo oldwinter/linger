@@ -17,7 +17,7 @@ import type { Message } from "@/i18n/messages";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
-import { CalmProgressRing } from "../chat/reading-flow-lingerx/calm-progress-ring";
+import { CalmProgressRing } from "../chat/reading-flow-lingerx/collapsible-user-prompt";
 import { runtimeActivityOutcomeLabel } from "./runtime-live-status";
 import type { RuntimeActivityPresentation } from "./runtime-presentation-events";
 import { runtimeStatusMessages as m } from "./runtime-status.messages";

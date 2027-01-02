@@ -122,7 +122,7 @@ import {
   useLocalPrefillProgress,
 } from "./local-prefill-progress-lingerx/local-prefill-progress-pill";
 import { TerminalRunNoticeRows } from "./terminal-run-notice-rows";
-import { useLiveNarrationDedupe } from "./reading-flow-lingerx/live-narration-sync";
+import { useLiveNarrationDedupe } from "./reading-flow-lingerx/reading-flow-mode";
 
 const LiveRunDetailsPanel = lazy(async () => ({
   default: (await import("./live-run-capsule")).LiveRunDetailsPanel,
