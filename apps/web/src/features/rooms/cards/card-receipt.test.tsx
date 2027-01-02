@@ -287,7 +287,7 @@ describe("SettledCardReceipt", () => {
     ).not.toHaveTextContent("requested@acme.test");
   });
 
-  it("renders the Composio brand logo on provider_key receipts", () => {
+  it("renders the Composio brand logo on provider_key receipts", async () => {
     const { container } = render(
       <SettledCardReceipt
         card={{
@@ -310,9 +310,11 @@ describe("SettledCardReceipt", () => {
         tenantId="tenant-1"
       />,
     );
-    expect(
-      container.querySelector(`img[src="${COMPOSIO_LOGO_URL}"]`),
-    ).not.toBeNull();
+    await waitFor(() => {
+      expect(
+        container.querySelector(`img[src="${COMPOSIO_LOGO_URL}"]`),
+      ).not.toBeNull();
+    });
   });
 
   it("expands a settled question receipt read-only with its note and collapses back", async () => {

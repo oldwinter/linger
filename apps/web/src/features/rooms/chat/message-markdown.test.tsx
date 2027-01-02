@@ -869,7 +869,7 @@ describe("Message Markdown", () => {
     ],
   ] satisfies [string, string, typeof calendar][])(
     "uses ordinary external link handling for %s with %s",
-    (host, title, plugin) => {
+    async (host, title, plugin) => {
       const url = "https://" + host + "/verify";
       const onOpenUrl = vi.fn();
       render(
@@ -888,7 +888,9 @@ describe("Message Markdown", () => {
 
       fireEvent.contextMenu(link, { clientX: 120, clientY: 160 });
       fireEvent.click(
-        screen.getByRole("menuitem", { name: "Open in built-in preview" }),
+        await screen.findByRole("menuitem", {
+          name: "Open in built-in preview",
+        }),
       );
       expect(onOpenUrl).toHaveBeenCalledWith(url);
     },
@@ -923,7 +925,7 @@ describe("Message Markdown", () => {
     expect(screen.getAllByRole("link")).toHaveLength(2);
   });
 
-  it("leaves plain external link clicks to native browser navigation and offers built-in preview via context menu", () => {
+  it("leaves plain external link clicks to native browser navigation and offers built-in preview via context menu", async () => {
     const onOpenUrl = vi.fn();
     render(
       <MessageMarkdown
@@ -945,7 +947,7 @@ describe("Message Markdown", () => {
     expect(onOpenUrl).not.toHaveBeenCalled();
 
     fireEvent.contextMenu(link, { clientX: 120, clientY: 160 });
-    const previewItem = screen.getByRole("menuitem", {
+    const previewItem = await screen.findByRole("menuitem", {
       name: "Open in built-in preview",
     });
     fireEvent.click(previewItem);

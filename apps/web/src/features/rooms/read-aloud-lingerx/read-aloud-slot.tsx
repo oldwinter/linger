@@ -1,7 +1,10 @@
 import {
   Component,
+  type ComponentProps,
+  type ComponentType,
   memo,
   type ReactNode,
+  useCallback,
   useEffect,
   useId,
   useRef,
@@ -13,8 +16,12 @@ import type { TeamHubMessage } from "@/features/teamhub/teamhub-types";
 import { translate } from "@/i18n/language";
 
 import { messageBodyBlocks } from "../chat/message-body-blocks";
+import {
+  createDeferredComponentLoader,
+  useDeferredComponent,
+} from "../room-lazy-boundary";
 import { readAloudMessages as m } from "./read-aloud.messages";
-import { ReadAloudBar } from "./read-aloud-bar";
+import type { ReadAloudBar } from "./read-aloud-bar";
 import {
   getReadAloudSessionToken,
   registerReadAloudMessageHost,
@@ -24,6 +31,34 @@ import {
   useMessageReadAloudPrimaryState,
   useReadAloudSession,
 } from "./read-aloud-store";
+
+type ReadAloudBarProps = ComponentProps<typeof ReadAloudBar>;
+
+const readAloudBarLoader = createDeferredComponentLoader<ReadAloudBarProps>(
+  async () => (await import("./read-aloud-bar")).ReadAloudBar,
+);
+
+export function setReadAloudBarLoaderForTest(
+  loader: (() => Promise<ComponentType<ReadAloudBarProps>>) | null,
+): void {
+  readAloudBarLoader.setLoaderForTest(loader);
+}
+
+function DeferredReadAloudBar(props: ReadAloudBarProps) {
+  const handleLoadError = useCallback(() => {
+    stopReadAloud();
+    showToast({
+      message: translate(m.playbackFailedToast),
+      tone: "neutral",
+    });
+  }, []);
+  const { Component: LoadedReadAloudBar } = useDeferredComponent(
+    readAloudBarLoader,
+    { onLoadError: handleLoadError },
+  );
+  if (!LoadedReadAloudBar) return null;
+  return <LoadedReadAloudBar {...props} />;
+}
 
 export interface ResolveReadableAssistantTextOptions {
   readonly hasCardPayload?: boolean;
@@ -183,7 +218,7 @@ export const MessageReadAloudSlot = memo(function MessageReadAloudSlot({
   return (
     <div className="min-w-0 max-w-full" ref={slotRef}>
       <ReadAloudErrorBoundary key={getReadAloudSessionToken()}>
-        <ReadAloudBar session={session} variant="inline" />
+        <DeferredReadAloudBar session={session} variant="inline" />
       </ReadAloudErrorBoundary>
     </div>
   );
@@ -233,7 +268,7 @@ export const ReadAloudRoomDock = memo(function ReadAloudRoomDock({
   return (
     <div className="px-4 pb-2 md:px-6">
       <ReadAloudErrorBoundary key={getReadAloudSessionToken()}>
-        <ReadAloudBar
+        <DeferredReadAloudBar
           onJumpToMessage={handleJumpToMessage}
           session={session}
           variant="dock"

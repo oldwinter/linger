@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, render, screen } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type {
@@ -56,11 +56,15 @@ function makeNoticeMessage(
   };
 }
 
-function renderNotice(message: TeamHubMessage) {
+async function renderNotice(message: TeamHubMessage) {
+  const beforeCount = screen.queryAllByRole("note").length;
   render(
     <QueryClientProvider client={new QueryClient()}>
       <RoomNoticeRow message={message} onOpenProfile={vi.fn()} />
     </QueryClientProvider>,
+  );
+  await waitFor(() =>
+    expect(screen.queryAllByRole("note").length).toBeGreaterThan(beforeCount),
   );
   return screen.getAllByRole("note").at(-1)!;
 }
@@ -90,7 +94,7 @@ describe("ChatTimelineDividerNotice", () => {
     });
 
     expect(isRoomNotice(msg)).toBe(true);
-    const row = renderNotice(msg);
+    const row = await renderNotice(msg);
 
     expect(row).toHaveAttribute("data-notice-type", "context_compacted");
     expect(row).toHaveTextContent("Context compacted");
@@ -111,7 +115,7 @@ describe("ChatTimelineDividerNotice", () => {
   });
 
   it("gracefully degrades context compaction divider when token counts are partial or absent", async () => {
-    const beforeOnly = renderNotice(
+    const beforeOnly = await renderNotice(
       makeNoticeMessage(agentActor, {
         runtime_type: "claude",
         tokens_before: 142_600,
@@ -147,7 +151,9 @@ describe("ChatTimelineDividerNotice", () => {
         />
       </QueryClientProvider>,
     );
-    const notes = screen.getAllByTestId("chat-divider-context-compacted");
+    const notes = await screen.findAllByTestId(
+      "chat-divider-context-compacted",
+    );
     const degraded = notes.at(-1)!;
     expect(degraded).toHaveTextContent("Context compacted");
     expect(degraded.textContent).not.toContain("tokens");
@@ -155,8 +161,8 @@ describe("ChatTimelineDividerNotice", () => {
     unmount();
   });
 
-  it("only shows the busy fallback copy when fallback_model is explicit", () => {
-    const normal = renderNotice(
+  it("only shows the busy fallback copy when fallback_model is explicit", async () => {
+    const normal = await renderNotice(
       makeNoticeMessage(agentActor, {
         model: "gpt-5.4",
         runtime_type: "codex",
@@ -165,7 +171,7 @@ describe("ChatTimelineDividerNotice", () => {
     );
     expect(normal).toHaveTextContent("Context compacted");
     expect(normal).not.toHaveTextContent("primary model is busy");
-    renderNotice(
+    const latest = await renderNotice(
       makeNoticeMessage(agentActor, {
         fallback_model: "gpt-5.4-mini",
         model: "gpt-5.4",
@@ -173,13 +179,12 @@ describe("ChatTimelineDividerNotice", () => {
         type: "context_compacted",
       }),
     );
-    const latest = screen.getAllByRole("note").at(-1)!;
     expect(latest).toHaveTextContent("primary model is busy");
     expect(latest).toHaveTextContent("GPT-5.4 Mini");
   });
 
   it("renders runtime switch divider with before/after icons, model labels, scope, and localization", async () => {
-    const row = renderNotice(
+    const row = await renderNotice(
       makeNoticeMessage(humanActor, {
         agent: agentActor,
         from_model: "gpt-5.4",
@@ -243,7 +248,7 @@ describe("ChatTimelineDividerNotice", () => {
   });
 
   it("surfaces reasoning effort when only effort changes on the same model and supports all scopes", async () => {
-    const row = renderNotice(
+    const row = await renderNotice(
       makeNoticeMessage(humanActor, {
         agent: agentActor,
         from_model: "gpt-5.4",
@@ -283,7 +288,9 @@ describe("ChatTimelineDividerNotice", () => {
         />
       </QueryClientProvider>,
     );
-    expect(screen.getByRole("note")).toHaveTextContent("Computer default");
+    expect(await screen.findByRole("note")).toHaveTextContent(
+      "Computer default",
+    );
     await act(() => setLanguage("zh-CN"));
     expect(screen.getByRole("note")).toHaveTextContent(
       zhCN.chatDividers.noticeRuntimeScopeComputer,
@@ -344,9 +351,9 @@ describe("ChatTimelineDividerNotice", () => {
           />
         </QueryClientProvider>,
       );
-      expect(screen.getByRole("note").querySelector("time")?.textContent).toBe(
-        "2:15 PM",
-      );
+      expect(
+        (await screen.findByRole("note")).querySelector("time")?.textContent,
+      ).toBe("2:15 PM");
 
       rerender(
         <QueryClientProvider client={new QueryClient()}>

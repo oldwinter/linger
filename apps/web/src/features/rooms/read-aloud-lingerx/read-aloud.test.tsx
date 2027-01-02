@@ -2048,7 +2048,7 @@ describe("Round 1 blind-review regressions (P1-1 through P1-10, P2-1, P2-2)", ()
     );
     await Promise.resolve();
     expect(getReadAloudSnapshot().status).toBe("playing");
-    expect(screen.getAllByTestId("read-aloud-bar")).toHaveLength(1);
+    expect(await screen.findAllByTestId("read-aloud-bar")).toHaveLength(1);
 
     // Mount duplicate slot (simulating Thread panel showing the same root message).
     const threadView = render(
@@ -2065,7 +2065,7 @@ describe("Round 1 blind-review regressions (P1-1 through P1-10, P2-1, P2-2)", ()
     threadView.unmount();
     await Promise.resolve();
     expect(getReadAloudSnapshot().status).toBe("playing");
-    expect(screen.getAllByTestId("read-aloud-bar")).toHaveLength(1);
+    expect(await screen.findAllByTestId("read-aloud-bar")).toHaveLength(1);
 
     // Unmounting the last remaining host stops playback cleanly after microtask.
     mainView.unmount();

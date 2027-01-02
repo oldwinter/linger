@@ -3,7 +3,14 @@ import {
   UserAdd01Icon,
   UserEdit01Icon,
 } from "@hugeicons/core-free-icons";
-import { lazy, Suspense, useId, useState, type ReactNode } from "react";
+import {
+  lazy,
+  Suspense,
+  useId,
+  useState,
+  type ComponentType,
+  type ReactNode,
+} from "react";
 import { Link, useInRouterContext } from "react-router";
 
 import { Icon } from "@/components/ui/icon";
@@ -22,11 +29,33 @@ import type {
 import type { Message } from "@/i18n/messages";
 import { RichMessage, useT } from "@/i18n/use-translation";
 
+import {
+  createDeferredComponentLoader,
+  RoomLazyErrorBoundary,
+  useDeferredComponent,
+} from "../room-lazy-boundary";
 import { ActorAvatar } from "../members/actor-avatar";
 import { chatMessages } from "./chat.messages";
-import { ChatTimelineDividerNotice } from "./chat-timeline-divider-notice";
+import type { ChatTimelineDividerNoticeData } from "./chat-timeline-divider-notice";
 import { parseAnsweredReceiptToData } from "./decision-answer-receipt";
 import { DecisionAnswerReceiptBubble } from "./decision-answer-receipt-bubble";
+
+interface DividerNoticeProps {
+  readonly entering?: boolean;
+  readonly message: TeamHubMessage;
+  readonly notice: ChatTimelineDividerNoticeData;
+}
+
+const dividerNoticeLoader = createDeferredComponentLoader<DividerNoticeProps>(
+  async () =>
+    (await import("./chat-timeline-divider-notice")).ChatTimelineDividerNotice,
+);
+
+export function setDividerNoticeLoaderForTest(
+  loader: (() => Promise<ComponentType<DividerNoticeProps>>) | null,
+): void {
+  dividerNoticeLoader.setLoaderForTest(loader);
+}
 
 const LazyAgentChangeFields = lazy(async () => ({
   default: (await import("../cards/agent-change-fields")).AgentChangeFields,
@@ -69,7 +98,7 @@ export function RoomNoticeRow({
     notice?.type === "runtime_switched"
   ) {
     return (
-      <ChatTimelineDividerNotice
+      <DeferredTimelineDividerNotice
         entering={entering}
         message={message}
         notice={notice}
@@ -470,4 +499,36 @@ function Separator() {
  * pill's gap does the visual spacing. */
 function Words({ children }: { children: ReactNode }) {
   return <span> {children} </span>;
+}
+
+function DeferredTimelineDividerNotice({
+  entering = false,
+  message,
+  notice,
+}: DividerNoticeProps) {
+  const { Component: DividerNotice, failed } = useDeferredComponent(
+    dividerNoticeLoader,
+    { retryOnOnline: true },
+  );
+
+  const fallback = (
+    <div
+      className="room-notice-row flex flex-col items-center gap-2 py-1"
+      data-entering={entering}
+      data-message-kind="room_notice"
+      data-notice-type={notice.type}
+      role="note"
+    >
+      <span className={pillClass}>{message.raw_message}</span>
+    </div>
+  );
+
+  if (failed) return fallback;
+  if (!DividerNotice) return null;
+
+  return (
+    <RoomLazyErrorBoundary fallback={fallback} key={message.id}>
+      <DividerNotice entering={entering} message={message} notice={notice} />
+    </RoomLazyErrorBoundary>
+  );
 }
