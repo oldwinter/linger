@@ -6,6 +6,7 @@ import type {
   Session,
   WebContents,
   WebContentsView,
+  WebContentsViewConstructorOptions,
 } from "electron";
 
 import type { ArtifactClipboardWriteRequest } from "../shared/api.js";
@@ -49,6 +50,12 @@ export interface ArtifactPreviewViewsHost {
   proxyEnv?: Readonly<Record<string, string | undefined>>;
   /** Optional login-shell environment for Dock/Finder launches on macOS/Linux. */
   loginShellEnv?: Promise<Readonly<Record<string, string>> | undefined>;
+  /** Optional factory for the shared transparent hover overlay `WebContentsView`. */
+  createOverlayView?(
+    options: WebContentsViewConstructorOptions,
+  ): WebContentsView;
+  /** Optional cursor screen-point reader for hover overlay presence polling. */
+  cursorPoint?(): Electron.Point | undefined;
   /** Optional native clipboard writer override (defaults to Electron clipboard). */
   writeClipboard?(request: ArtifactClipboardWriteRequest): Promise<void>;
   warn(event: string, fields: Record<string, unknown>): void;

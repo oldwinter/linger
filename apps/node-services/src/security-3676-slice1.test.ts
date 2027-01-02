@@ -608,6 +608,12 @@ describe("Security 3676 Slice 1 - Zero-mock POSIX filesystem confinement", () =>
         symRoot,
         key,
         "memory-state",
+        "single-character-reports-v2.json",
+      );
+      const symLegacyState = path.join(
+        symRoot,
+        key,
+        "memory-state",
         "single-character-reports.json",
       );
 
@@ -620,6 +626,7 @@ describe("Security 3676 Slice 1 - Zero-mock POSIX filesystem confinement", () =>
         ),
       ).rejects.toThrow(UnsafeDirectoryError);
       expect(existsSync(symState)).toBe(false);
+      expect(existsSync(symLegacyState)).toBe(false);
 
       // 2. Hardlinked .md (nlink === 2)
       const hardRoot = createTempDir("sec3676-p1-4-hard-");
@@ -629,6 +636,12 @@ describe("Security 3676 Slice 1 - Zero-mock POSIX filesystem confinement", () =>
       linkSync(outsideReport, hardReport);
       expect(lstatSync(hardReport, { bigint: true }).nlink).toBe(2n);
       const hardState = path.join(
+        hardRoot,
+        key,
+        "memory-state",
+        "single-character-reports-v2.json",
+      );
+      const hardLegacyState = path.join(
         hardRoot,
         key,
         "memory-state",
@@ -644,6 +657,7 @@ describe("Security 3676 Slice 1 - Zero-mock POSIX filesystem confinement", () =>
         ),
       ).rejects.toThrow(UnsafeDirectoryError);
       expect(existsSync(hardState)).toBe(false);
+      expect(existsSync(hardLegacyState)).toBe(false);
 
       // 3. FIFO .md fails fast without hanging
       if (process.platform === "linux") {
@@ -652,6 +666,12 @@ describe("Security 3676 Slice 1 - Zero-mock POSIX filesystem confinement", () =>
         mkdirSync(fifoDailyDir, { recursive: true });
         createFifo(path.join(fifoDailyDir, `${date}.md`));
         const fifoState = path.join(
+          fifoRoot,
+          key,
+          "memory-state",
+          "single-character-reports-v2.json",
+        );
+        const fifoLegacyState = path.join(
           fifoRoot,
           key,
           "memory-state",
@@ -669,6 +689,7 @@ describe("Security 3676 Slice 1 - Zero-mock POSIX filesystem confinement", () =>
         ).rejects.toThrow(UnsafeDirectoryError);
         expect(Date.now() - startMs).toBeLessThan(1_000);
         expect(existsSync(fifoState)).toBe(false);
+        expect(existsSync(fifoLegacyState)).toBe(false);
       }
 
       expect(readFileSync(outsideReport, "utf8")).toBe(collapsedDailyContent);
@@ -739,7 +760,7 @@ describe("Security 3676 Slice 1 - Zero-mock POSIX filesystem confinement", () =>
         root,
         key,
         "memory-state",
-        "single-character-reports.json",
+        "single-character-reports-v2.json",
       );
       expect(JSON.parse(readFileSync(stateFile, "utf8"))).toEqual({});
     });

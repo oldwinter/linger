@@ -658,6 +658,8 @@ export class WindowManagerModule implements Module {
         this.#screenPicker.pick(filename, id),
       dismissDisplayMediaPicker: (previewId) =>
         this.#screenPicker.dismiss(previewId),
+      createOverlayView: (options) => new WebContentsView(options),
+      cursorPoint: () => screen?.getCursorScreenPoint?.(),
       warn: (event, fields) => this.#ctx?.log.warn(event, fields),
     });
   }
@@ -686,7 +688,7 @@ export class WindowManagerModule implements Module {
       () => screen?.off?.("display-removed", onDisplayChange),
       () => screen?.off?.("display-metrics-changed", onDisplayChange),
       this.#previews.register(),
-      this.#artifactPreviews.register(),
+      this.#artifactPreviews.register(ipcMain),
       () => ipcMain.removeHandler(SHELL_IPC.state),
       () => {
         if (typeof ipcMain.removeListener === "function") {

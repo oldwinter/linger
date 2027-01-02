@@ -52,7 +52,7 @@ vi.mock("electron", () => ({
   },
 }));
 
-import type { BaseWindow } from "electron";
+import type { BaseWindow, WebContentsView } from "electron";
 
 import {
   ArtifactPreviewOverlay,
@@ -201,6 +201,8 @@ describe("ArtifactPreviewOverlay", () => {
     const overlay = new ArtifactPreviewOverlay({
       window: () => win,
       onAction: (id, action) => actions.push({ id, action }),
+      createView: () => new state.MockView() as unknown as WebContentsView,
+      cursorPoint: () => state.cursor,
     });
     const spec = parseArtifactPreviewOverlaySpec({
       buttons: [
@@ -390,6 +392,8 @@ describe("ArtifactPreviewOverlay", () => {
     const overlay = new ArtifactPreviewOverlay({
       window: () => win,
       onAction: vi.fn(),
+      createView: () => new state.MockView() as unknown as WebContentsView,
+      cursorPoint: () => state.cursor,
     });
     const spec = parseArtifactPreviewOverlaySpec({
       buttons: [

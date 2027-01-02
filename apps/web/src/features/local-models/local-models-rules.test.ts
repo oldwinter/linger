@@ -2229,4 +2229,41 @@ describe("hostBlocker, RAM reclaimability, and diagnostics copy", () => {
       ["spark-x2.6-4b:Q4_K_M", undefined],
     ]);
   });
+
+  it("orders grouped variants safely when model availability is omitted or null", () => {
+    const missingAvailability = {
+      ...localModel({
+        fit: "none",
+        group_id: "g-legacy",
+        id: "legacy-a:Q4",
+        name: "Legacy Model (Q4)",
+        pool: undefined,
+        state: "absent",
+        suitability_rank: 2,
+      }),
+      availability: undefined,
+    };
+    const nullAvailability = {
+      ...localModel({
+        fit: "none",
+        group_id: "g-legacy",
+        id: "legacy-b:Q8",
+        name: "Legacy Model (Q8)",
+        pool: undefined,
+        state: "absent",
+        suitability_rank: 1,
+      }),
+      availability: null as never,
+    };
+    const entries = modelEntries(
+      labView({
+        models: [modelView(missingAvailability), modelView(nullAvailability)],
+      }),
+    );
+    const grouped = buildModelGroups(entries);
+    expect(grouped.blocked).toHaveLength(1);
+    expect(
+      grouped.blocked[0]!.variants.map((variant) => variant.model.id),
+    ).toEqual(["legacy-b:Q8", "legacy-a:Q4"]);
+  });
 });

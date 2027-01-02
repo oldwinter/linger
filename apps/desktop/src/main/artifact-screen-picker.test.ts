@@ -226,11 +226,18 @@ describe("artifact screen picker", () => {
             label: "Window 12: Bad Image",
             thumbnailDataUrl: "javascript:alert(1)",
           },
+          {
+            index: 12,
+            id: "window:12:0",
+            kind: "window",
+            label: "Window 13: Missing Base64 Marker",
+            thumbnailDataUrl: "data:image/pngA",
+          },
         ],
       });
 
       const cards = document.querySelectorAll<HTMLButtonElement>(".card");
-      expect(cards).toHaveLength(12);
+      expect(cards).toHaveLength(13);
       const eleventh = document.querySelector<HTMLButtonElement>(
         '[data-source-index="10"]',
       )!;
@@ -257,6 +264,12 @@ describe("artifact screen picker", () => {
       )!;
       expect(hostileImgCard.querySelector("img")).toBeNull();
       expect(hostileImgCard.querySelector(".thumb--empty")).not.toBeNull();
+
+      const missingBase64Card = document.querySelector<HTMLButtonElement>(
+        '[data-source-index="12"]',
+      )!;
+      expect(missingBase64Card.querySelector("img")).toBeNull();
+      expect(missingBase64Card.querySelector(".thumb--empty")).not.toBeNull();
 
       // Clicking a card, Cancel, or pressing Escape navigates with the expected URL.
       eleventh.click();
@@ -311,10 +324,14 @@ describe("artifact screen picker", () => {
 
   it("rejects non-image thumbnail data URLs and invalid navigation targets", () => {
     const items = buildScreenPickerItems(
-      [fakeSource("window:1:0", "Malicious", "javascript:alert(1)")],
+      [
+        fakeSource("window:1:0", "Malicious", "javascript:alert(1)"),
+        fakeSource("window:2:0", "Truncated", "data:image/pngA"),
+      ],
       enFormat,
     );
     expect(items[0]!.thumbnailDataUrl).toBe("");
+    expect(items[1]!.thumbnailDataUrl).toBe("");
     expect(parseScreenPickerNavigation("app-picker://select/0", 2)).toEqual({
       kind: "select",
       index: 0,

@@ -189,7 +189,11 @@ export function renderScreenPickerShellHtml(): string {
   </footer>
   <script>
     (function() {
-      const isSafeImgUrl = (u) => typeof u === "string" && ["data:image/png", "data:image/jpeg", "data:image/webp"].includes(u.slice(0, u.indexOf(";base64,"))) && u.length > u.indexOf(";base64,") + 8 && !/[^A-Za-z0-9+/=]/.test(u.slice(u.indexOf(";base64,") + 8));
+      const isSafeImgUrl = (u) => {
+        if (typeof u !== "string") return false;
+        const sep = u.indexOf(";base64,");
+        return sep > 0 && ["data:image/png", "data:image/jpeg", "data:image/webp"].includes(u.slice(0, sep)) && u.length > sep + 8 && !/[^A-Za-z0-9+/=]/.test(u.slice(sep + 8));
+      };
       const titleEl = document.getElementById("picker-title");
       const detailEl = document.getElementById("picker-detail");
       const gridEl = document.getElementById("picker-grid");

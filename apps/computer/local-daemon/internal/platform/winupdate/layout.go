@@ -27,8 +27,11 @@ const (
 	// subsequent idle startup GC.
 	LegacyExePrefix = ".LingerX-legacy-exe-"
 
+	// CurrentPointerSchema is the supported schema version for current.json.
 	CurrentPointerSchema = 1
-	ApplyResultSchema    = 1
+	// ApplyResultSchema is the supported schema version for
+	// update-apply-result.json.
+	ApplyResultSchema = 1
 
 	// LegacyInstallerStubContent is the 1-line marker left at
 	// resources/app/dist/installer/installer.js for pre-versioned uninstallers

@@ -11,7 +11,11 @@
 // (matching `ActionMenu` / `DocumentActionsMenu` tokens across Light and Black
 // Dark themes, with zero whiteout and zero OS native menu chrome).
 
-import { WebContentsView, screen, type BaseWindow } from "electron";
+import type {
+  BaseWindow,
+  WebContentsView,
+  WebContentsViewConstructorOptions,
+} from "electron";
 
 import type {
   ArtifactPreviewMenuItem,
@@ -208,6 +212,7 @@ export function computeArtifactOverlayBounds(
 export interface ArtifactPreviewOverlayHost {
   window(): BaseWindow | undefined;
   onAction(previewId: string, actionId: string): void;
+  createView(options: WebContentsViewConstructorOptions): WebContentsView;
   restoreFocus?(): void;
   cursorPoint?(): Electron.Point | undefined;
 }
@@ -407,7 +412,7 @@ export class ArtifactPreviewOverlay {
       return;
     }
 
-    const view = new WebContentsView({
+    const view = this.#host.createView({
       webPreferences: {
         sandbox: true,
         contextIsolation: true,
@@ -544,9 +549,7 @@ export class ArtifactPreviewOverlay {
     }
     let pt: Electron.Point | undefined;
     try {
-      pt = this.#host.cursorPoint
-        ? this.#host.cursorPoint()
-        : screen?.getCursorScreenPoint?.();
+      pt = this.#host.cursorPoint?.();
     } catch {
       pt = undefined;
     }

@@ -187,7 +187,7 @@ vi.mock("electron", () => ({
   session: { fromPartition: state.fromPartition },
 }));
 
-import type { DesktopCapturerSource } from "electron";
+import { ipcMain, type DesktopCapturerSource } from "electron";
 
 import { IPC } from "../shared/api.js";
 import type { ArtifactPermissionScope } from "./artifact-preview-policy.js";
@@ -278,7 +278,7 @@ function setup(options?: {
     proxyEnv: {},
     warn,
   });
-  const remove = previews.register();
+  const remove = previews.register(ipcMain);
   cleanups.push(remove);
   const call = (channel: string, ...args: unknown[]) =>
     state.handlers.get(channel)!(

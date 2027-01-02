@@ -2,7 +2,6 @@ import {
   ClipboardItem as ElectronClipboardItem,
   WebContentsView,
   clipboard,
-  ipcMain,
   type IpcMainInvokeEvent,
   type WebContents,
 } from "electron";
@@ -39,6 +38,15 @@ import { sameOrigin } from "./navigation.js";
 import { windowBounds } from "./preview-views.js";
 
 export type { ArtifactPreviewViewsHost } from "./artifact-preview-types.js";
+
+/** Minimal IPC registrar passed by vetted Electron IPC host modules (e.g. `window-manager.ts`). */
+export interface ArtifactPreviewIpcRegistrar {
+  handle(
+    channel: string,
+    listener: (event: IpcMainInvokeEvent, ...args: unknown[]) => unknown,
+  ): void;
+  removeHandler(channel: string): void;
+}
 
 // Maximum simultaneous native HTML artifact preview views per window.
 const MAX_VIEWS = 8;
@@ -175,7 +183,12 @@ export class ArtifactPreviewViews {
     this.#overlay = new ArtifactPreviewOverlay({
       window: () => this.#host.window(),
       onAction: (id, actionId) => this.#emitAction(id, actionId),
+      createView: (options) =>
+        this.#host.createOverlayView
+          ? this.#host.createOverlayView(options)
+          : new WebContentsView(options),
       restoreFocus: () => this.#focusMainPage(),
+      cursorPoint: () => this.#host.cursorPoint?.(),
     });
     this.#sessions = new ArtifactPreviewSessionController(
       host,
@@ -183,13 +196,13 @@ export class ArtifactPreviewViews {
     );
   }
 
-  /** Registers the preload IPC handlers and returns their teardown callback. */
-  register(): () => void {
+  /** Registers the preload IPC handlers on the caller-supplied vetted `ipcMain` and returns their teardown callback. */
+  register(ipc: ArtifactPreviewIpcRegistrar): () => void {
     const handle = (
       channel: string,
       run: (...args: unknown[]) => unknown,
     ): void => {
-      ipcMain.handle(channel, (event, ...args: unknown[]) => {
+      ipc.handle(channel, (event, ...args: unknown[]) => {
         if (!this.#fromPage(event)) throw new Error("Not allowed");
         return run(...args);
       });
@@ -233,7 +246,7 @@ export class ArtifactPreviewViews {
         IPC.artifactPreviewSetOverlay,
         IPC.artifactPreviewWriteClipboard,
       ]) {
-        ipcMain.removeHandler(channel);
+        ipc.removeHandler(channel);
       }
       this.closeAll();
       this.#overlay.dispose();
