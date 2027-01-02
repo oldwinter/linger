@@ -398,8 +398,14 @@ export function ManagedSetupSection({
     return null;
   }
 
-  const errorMessage = setup?.error
-    ? managedSetupErrorMessage(setup.error.code, t, name)
+  const setupError =
+    setup?.error && typeof setup.error === "object" ? setup.error : undefined;
+  const errorMessage = setupError
+    ? managedSetupErrorMessage(
+        typeof setupError.code === "string" ? setupError.code : undefined,
+        t,
+        name,
+      )
     : requestError;
   if (errorMessage) {
     return (
@@ -424,6 +430,10 @@ export function ManagedSetupSection({
   }
 
   const safeAuthUrl = sanitizeCompanionPublicUrl(setup?.auth_url);
+  const safeUserCode =
+    typeof setup?.user_code === "string" && setup.user_code.trim()
+      ? setup.user_code.trim()
+      : undefined;
   if (phase === "awaiting_oauth" && safeAuthUrl) {
     return (
       <ManagedOAuthPanel
@@ -438,7 +448,7 @@ export function ManagedSetupSection({
         onSwitchMethod={(method) => void runAction("login", { method })}
         starting={starting}
         submittingCode={submittingCode}
-        userCode={setup?.user_code}
+        userCode={safeUserCode}
       />
     );
   }
@@ -488,7 +498,11 @@ function ManagedOAuthPanel({
 }: ManagedOAuthPanelProps) {
   const t = useT();
   const codeRef = useRef<HTMLElement>(null);
-  const isDeviceCode = Boolean(userCode);
+  const safeUserCode =
+    typeof userCode === "string" && userCode.trim()
+      ? userCode.trim()
+      : undefined;
+  const isDeviceCode = Boolean(safeUserCode);
 
   return (
     <div className="mt-4 space-y-3 rounded-xl bg-muted p-4">
@@ -505,7 +519,7 @@ function ManagedOAuthPanel({
           <Icon icon={Link01Icon} size={14} />
           {t(computersMessages.openSignInPage, { app: name })}
         </Button>
-        {userCode ? (
+        {safeUserCode ? (
           <div className="inline-flex items-center gap-2 rounded-lg bg-card px-3 py-1.5 shadow-sm">
             <span className="text-xs text-muted-foreground">
               {t(computersMessages.deviceCodeLabel)}:
@@ -514,9 +528,12 @@ function ManagedOAuthPanel({
               className="font-mono text-xs font-semibold tracking-wider text-foreground"
               ref={codeRef}
             >
-              {userCode}
+              {safeUserCode}
             </code>
-            <CopyValueButton selectionTargetRef={codeRef} value={userCode} />
+            <CopyValueButton
+              selectionTargetRef={codeRef}
+              value={safeUserCode}
+            />
           </div>
         ) : null}
         {app === "codex" ? (

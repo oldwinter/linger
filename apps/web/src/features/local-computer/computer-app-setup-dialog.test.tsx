@@ -1382,4 +1382,91 @@ describe("AppSetupDialog zero-terminal setup", () => {
     fireEvent.click(retryButton);
     expect(retryCalls).toBe(1);
   });
+
+  it.each([
+    {
+      label: "non-string user_code object",
+      payload: {
+        runtime: "codex",
+        phase: "awaiting_oauth",
+        auth_url: "https://auth.openai.com/codex/device",
+        user_code: { bad: true },
+      },
+    },
+    {
+      label: "non-string auth_url object",
+      payload: {
+        runtime: "codex",
+        phase: "awaiting_oauth",
+        auth_url: { bad: true },
+        user_code: "ABCD-1234",
+      },
+    },
+    {
+      label: "malformed non-object error field",
+      payload: {
+        runtime: "codex",
+        phase: "failed",
+        error: "raw string error",
+      },
+    },
+  ])(
+    "transitions to a retryable error state without crashing on $label (#3664 P1-2)",
+    async ({ payload }) => {
+      const post = vi
+        .fn()
+        .mockResolvedValueOnce({ data: payload })
+        .mockResolvedValueOnce({
+          data: {
+            runtime: "codex",
+            phase: "awaiting_oauth",
+            auth_url: "https://auth.openai.com/codex/device",
+            user_code: "SAFE-4321",
+          },
+        });
+      const client = {
+        api: { GET: vi.fn(), POST: post },
+      } as unknown as TeamHubClient;
+      const signedOutCodex: TeamHubLocalComputerPage["items"][number] = {
+        ...baseComputer,
+        runtimes: [
+          {
+            type: "codex",
+            status: "authentication_required",
+            version: "0.171.0",
+            models: [],
+          },
+        ],
+      };
+
+      render(
+        <MemoryRouter>
+          <QueryClientProvider client={new QueryClient()}>
+            <TeamHubRuntimeProvider
+              runtime={{ client } as unknown as TeamHubRuntime}
+            >
+              <AppSetupDialog
+                app="codex"
+                computer={signedOutCodex}
+                onClose={vi.fn()}
+                tenantId="tenant-1"
+              />
+            </TeamHubRuntimeProvider>
+          </QueryClientProvider>
+        </MemoryRouter>,
+      );
+
+      await act(async () => {
+        await Promise.resolve();
+      });
+      expect(screen.getByRole("alert")).toHaveTextContent(
+        "Couldn't check Codex",
+      );
+      fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+      await act(async () => {
+        await Promise.resolve();
+      });
+      expect(screen.getByText("SAFE-4321")).toBeVisible();
+    },
+  );
 });

@@ -286,6 +286,167 @@ describe("DesktopPowerAwakeSettings", () => {
       /Follow your computer's standard sleep settings at all times/i,
     );
   });
+
+  it("blocks same-frame double-clicks on mode update and temporary pause via synchronous ref lock and unlocks after settlement (#3664 P1-5)", async () => {
+    let resolveUpdate!: (state: DesktopPowerAwakeStateSnapshot) => void;
+    let rejectUpdate!: (error: Error) => void;
+    let resolvePause!: (state: DesktopPowerAwakeStateSnapshot) => void;
+    let updateCalls = 0;
+    let pauseCalls = 0;
+
+    let current = makeState({
+      mode: "prevent-app-suspension",
+      effectiveState: "blocking",
+      blocking: true,
+      blockingMode: "prevent-app-suspension",
+      activeRunCount: 1,
+    });
+    const listeners = new Set<(s: DesktopPowerAwakeStateSnapshot) => void>();
+
+    const update = vi.fn((patch: DesktopPowerAwakePreferencesPatch) => {
+      updateCalls += 1;
+      if (updateCalls === 1) {
+        return new Promise<DesktopPowerAwakeStateSnapshot>((resolve) => {
+          resolveUpdate = resolve;
+        });
+      }
+      if (updateCalls === 2) {
+        return new Promise<DesktopPowerAwakeStateSnapshot>(
+          (_resolve, reject) => {
+            rejectUpdate = reject;
+          },
+        );
+      }
+      if (updateCalls === 3) {
+        throw new Error("sync powerAwake failure");
+      }
+      current = {
+        ...current,
+        mode: patch.mode ?? current.mode,
+        blockingMode:
+          patch.mode === "off" ? null : (patch.mode ?? current.blockingMode),
+      };
+      return Promise.resolve(current);
+    });
+
+    const setTemporaryPause = vi.fn((paused: boolean) => {
+      pauseCalls += 1;
+      if (pauseCalls === 1) {
+        return new Promise<DesktopPowerAwakeStateSnapshot>((resolve) => {
+          resolvePause = resolve;
+        });
+      }
+      current = {
+        ...current,
+        temporarilyPaused: paused,
+        effectiveState: paused ? "paused_manual" : "blocking",
+        blocking: !paused,
+      };
+      return Promise.resolve(current);
+    });
+
+    const bridge: DesktopPowerAwakeBridge = {
+      getState: vi.fn(async () => current),
+      update,
+      setTemporaryPause,
+      syncActiveRuns: vi.fn(async () => current),
+      onState: (cb) => {
+        listeners.add(cb);
+        return () => listeners.delete(cb);
+      },
+    };
+    (window as WindowWithDesktop).lingerDesktop = { powerAwake: bridge };
+
+    render(
+      <MemoryRouter>
+        <DesktopPowerAwakeSettings />
+      </MemoryRouter>,
+    );
+
+    const displayRadio = await screen.findByTestId(
+      "power-awake-mode-prevent-display-sleep",
+    );
+
+    // Same-frame double-click emits strictly 1x IPC call.
+    act(() => {
+      displayRadio.click();
+      displayRadio.click();
+    });
+    expect(update).toHaveBeenCalledTimes(1);
+    expect(update).toHaveBeenCalledWith({ mode: "prevent-display-sleep" });
+
+    // Resolving unlocks cleanly for the next action.
+    current = {
+      ...current,
+      mode: "prevent-display-sleep",
+      blockingMode: "prevent-display-sleep",
+    };
+    await act(async () => {
+      resolveUpdate(current);
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(displayRadio).toBeEnabled());
+
+    // Rejection releases the lock in finally.
+    const sleepRadio = screen.getByTestId(
+      "power-awake-mode-prevent-app-suspension",
+    );
+    act(() => {
+      sleepRadio.click();
+      sleepRadio.click();
+    });
+    expect(update).toHaveBeenCalledTimes(2);
+    await act(async () => {
+      rejectUpdate(new Error("ipc rejected"));
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(sleepRadio).toBeEnabled());
+    expect(screen.getByRole("alert")).toBeVisible();
+
+    // Synchronous throw also releases the lock cleanly.
+    act(() => {
+      sleepRadio.click();
+    });
+    expect(update).toHaveBeenCalledTimes(3);
+    await waitFor(() => expect(sleepRadio).toBeEnabled());
+
+    // Subsequent mode update works cleanly.
+    act(() => {
+      sleepRadio.click();
+    });
+    expect(update).toHaveBeenCalledTimes(4);
+    await waitFor(() =>
+      expect(sleepRadio).toHaveAttribute("aria-checked", "true"),
+    );
+
+    // Same-frame double-click on temporary pause button emits strictly 1x IPC call.
+    const pauseButton = screen.getByTestId("power-awake-settings-toggle-pause");
+    act(() => {
+      pauseButton.click();
+      pauseButton.click();
+    });
+    expect(setTemporaryPause).toHaveBeenCalledTimes(1);
+    expect(setTemporaryPause).toHaveBeenCalledWith(true);
+
+    current = {
+      ...current,
+      temporarilyPaused: true,
+      effectiveState: "paused_manual",
+      blocking: false,
+    };
+    await act(async () => {
+      resolvePause(current);
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(pauseButton).toBeEnabled());
+
+    // After settlement, clicking again resumes cleanly.
+    act(() => {
+      pauseButton.click();
+    });
+    expect(setTemporaryPause).toHaveBeenCalledTimes(2);
+    expect(setTemporaryPause).toHaveBeenCalledWith(false);
+  });
 });
 
 describe("DesktopPowerAwakeSync", () => {

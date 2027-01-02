@@ -82,6 +82,7 @@ export function DesktopPowerAwakeSettings({
     event: KeyboardEvent<HTMLButtonElement>,
     index: number,
   ) {
+    if (saving) return;
     let nextIndex: number | undefined;
     if (event.key === "ArrowRight" || event.key === "ArrowDown") {
       nextIndex = (index + 1) % MODE_OPTIONS.length;

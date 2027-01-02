@@ -2,6 +2,10 @@
 // Multi-Device Hub-and-Spoke networking). Absent in browsers and older desktop
 // builds; callers fall back gracefully.
 
+import type { Message } from "@/i18n/messages";
+
+import { tailscaleMeshMessages as m } from "./tailscale-mesh.messages";
+
 export interface DesktopTailscaleMeshConfigState {
   readonly enabled: boolean;
   readonly port: number;
@@ -339,6 +343,48 @@ export function resolveMeshEndpoints(
 /** Whether LAN peer connections are currently enabled on this Hub. */
 export function meshAllowsLan(state: DesktopTailscaleMeshState): boolean {
   return state.config?.allowLan === true;
+}
+
+const TAILSCALE_MESH_ERROR_CODES: Record<string, Message<string>> = {
+  INVALID_PORT: m.invalidPort,
+  JOIN_TARGET_REQUIRED: m.joinTargetRequired,
+  MESH_LOAD_FAILED: m.loadFailed,
+  MESH_ACTION_FAILED: m.actionFailed,
+};
+
+function readMeshErrorCode(error: unknown): string | undefined {
+  if (!isRecord(error)) return undefined;
+  return typeof error.code === "string" && error.code.trim()
+    ? error.code.trim()
+    : undefined;
+}
+
+/**
+ * Maps an Electron IPC or bridge error to a localized message via a strict
+ * structured error-code allowlist so raw `error.message` strings (host paths,
+ * loopback URLs, Bearer tokens, or Electron IPC prefixes) never reach UI alerts.
+ */
+export function resolveTailscaleMeshError(
+  error: unknown,
+  fallback: "load" | "action",
+): Message<string> {
+  const code = readMeshErrorCode(error);
+  if (code && Object.hasOwn(TAILSCALE_MESH_ERROR_CODES, code)) {
+    return TAILSCALE_MESH_ERROR_CODES[code]!;
+  }
+  return fallback === "load" ? m.loadFailed : m.actionFailed;
+}
+
+export function resolveTailscaleMeshHubError(
+  hubError: unknown,
+): Message<string> {
+  if (
+    typeof hubError === "string" &&
+    Object.hasOwn(TAILSCALE_MESH_ERROR_CODES, hubError.trim())
+  ) {
+    return TAILSCALE_MESH_ERROR_CODES[hubError.trim()]!;
+  }
+  return m.actionFailed;
 }
 
 /** Returns the Electron Desktop Multi-Device Mesh bridge when running inside LingerX Desktop. */

@@ -5,7 +5,10 @@ import type { TeamHubPluginConnector } from "@/features/teamhub/teamhub-types";
 import {
   canDisconnect,
   connectorAction,
+  connectorLabel,
+  connectorLabels,
   connectorState,
+  type ConnectorState,
 } from "./plugin-status";
 
 const plugin = { enabled: true, status: "ready" as const, allowed_env: [] };
@@ -108,4 +111,23 @@ describe("connectorState", () => {
     expect(connectorAction("discovered", "http")).toBeUndefined();
     expect(connectorAction("offline", "http")).toBeUndefined();
   });
+
+  it.each([
+    ["future_state_v2", "discovered"],
+    ["toString", "discovered"],
+    [{}, "discovered"],
+  ])(
+    "safely degrades unknown or non-string connector.authorization (%j)",
+    (badAuthorization, expectedState) => {
+      const state = connectorState(true, plugin, {
+        ...connector,
+        authorization: badAuthorization as never,
+      });
+      expect(state).toBe(expectedState);
+      expect(connectorLabel(state)).toBe(connectorLabels.discovered);
+      expect(connectorLabel(badAuthorization as ConnectorState)).toBe(
+        connectorLabels.unavailable,
+      );
+    },
+  );
 });
