@@ -400,7 +400,8 @@ public final class LingerAppStore {
         lockStorage: any KeyValueStorage = UserDefaultsKeyValueStorage(suiteName: "dev.oldwinter.lingerx.ios.applock_v1"),
         draftsSecretStore: any SecretStore = KeychainSecretStore(service: "dev.oldwinter.lingerx.ios.drafts"),
         bonjourBrowser: BonjourHostBrowser = BonjourHostBrowser(),
-        apnsManager: APNsNotificationManager? = nil
+        apnsManager: APNsNotificationManager? = nil,
+        lockMonotonicNow: @escaping () -> TimeInterval = AppLockController.monotonicNowSeconds
     ) {
         self.bridge = bridge
         self.launchConfig = launchConfig
@@ -442,6 +443,7 @@ public final class LingerAppStore {
         self.lockController = AppLockController(
             authenticator: lockAuthenticator,
             storage: lockStorage,
+            monotonicNow: lockMonotonicNow,
             initiallyEnabled: launchConfig.startBiometricLocked,
             initiallyLocked: launchConfig.startBiometricLocked
         )
@@ -2209,7 +2211,47 @@ public final class LingerAppStore {
         )
     }
 
+    /// Synchronously enforces an expired deferred biometric lock before any foreground
+    /// entry point (deep link, APNs tap, shortcut, or `.inactive`) can dispatch into Go core.
+    @discardableResult
+    public func enforceDeferredBiometricLockIfNeeded() -> Bool {
+        let locked = lockController.enforceTimeoutIfNeeded()
+        guard locked else { return false }
+        let needsCoreSync = !core.biometricLocked || workspaceLease != nil || !attachmentDownloads.transfers.isEmpty
+        revokeAttachmentAccess()
+        helpersController.invalidateReads()
+        core.biometricLocked = true
+        if needsCoreSync {
+            Task { [weak self] in
+                guard let self else { return }
+                _ = await self.bridge.dispatch(
+                    type: "lifecycle.setBiometricLocked",
+                    payload: .object(["locked": .bool(true)])
+                )
+            }
+        }
+        return true
+    }
+
+    @discardableResult
+    internal func enforceDeferredBiometricLockAndSync() async -> Bool {
+        let locked = lockController.enforceTimeoutIfNeeded()
+        guard locked else { return false }
+        let needsCoreSync = !core.biometricLocked || workspaceLease != nil || !attachmentDownloads.transfers.isEmpty
+        revokeAttachmentAccess()
+        helpersController.invalidateReads()
+        core.biometricLocked = true
+        if needsCoreSync {
+            _ = await bridge.dispatch(
+                type: "lifecycle.setBiometricLocked",
+                payload: .object(["locked": .bool(true)])
+            )
+        }
+        return true
+    }
+
     public func handleScenePhase(_ phase: ScenePhase) async {
+        let wasCoreLocked = core.biometricLocked
         let shouldAutoUnlock = lockController.handleScenePhase(phase)
         if lockController.isLocked {
             revokeAttachmentAccess()
@@ -2217,8 +2259,15 @@ public final class LingerAppStore {
             core.biometricLocked = true
         }
         switch phase {
+        case .inactive:
+            if lockController.isLocked && !wasCoreLocked {
+                _ = await bridge.dispatch(
+                    type: "lifecycle.setBiometricLocked",
+                    payload: .object(["locked": .bool(true)])
+                )
+            }
         case .background:
-            let deferLock = lockController.isEnabled && !lockController.isLocked
+            let deferLock = lockController.isEnabled && lockController.timeout != .immediate && !lockController.isLocked
             if !lockController.isLocked {
                 attachmentDownloads.enterBackground(store: self)
             }
@@ -2297,6 +2346,7 @@ public final class LingerAppStore {
     }
 
     public func handleIncomingDeepLink(_ rawUri: String) {
+        _ = enforceDeferredBiometricLockIfNeeded()
         let decision = deepLinkGate.offer(
             rawUri: rawUri,
             coreReady: started,
@@ -2306,6 +2356,7 @@ public final class LingerAppStore {
     }
 
     public func flushDeepLinksIfReady() async {
+        _ = await enforceDeferredBiometricLockAndSync()
         let decision = deepLinkGate.flushIfReady(
             coreReady: started,
             biometricLocked: lockController.isLocked || core.biometricLocked,
@@ -2324,6 +2375,7 @@ public final class LingerAppStore {
     }
 
     public func confirmPendingPair() async {
+        _ = await enforceDeferredBiometricLockAndSync()
         guard let confirmed = deepLinkGate.confirmPendingPair(biometricLocked: lockController.isLocked || core.biometricLocked) else {
             return
         }

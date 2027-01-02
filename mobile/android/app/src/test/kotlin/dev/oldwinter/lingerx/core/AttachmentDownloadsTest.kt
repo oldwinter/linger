@@ -368,19 +368,21 @@ class AttachmentDownloadsTest {
     }
 
     @Test fun missingWriterExceptionNeverMasksAccessRevocationOnStop() = runBlocking {
-        for (code in listOf("UNAUTHORIZED", "401", "4403", "WORKSPACE_CHANGED", "FORBIDDEN", "NOT_FOUND", "403", "404")) {
-            book.clear()
-            book.begin(file, AttachmentCommand.DOWNLOAD)
-            book.accept(progress)
-            CoreBridge.attachForTests({ live }) {
-                CoreBridgeJson.encodeToString(ActionResponseDto(ok = false, code = code)).encodeToByteArray()
-            }
-            try {
-                coroutineScope { AttachmentDownloadSession(book, this) { true }.send(file, AttachmentCommand.CANCEL) }
-                assertTrue(code, book.snapshot.value.transfers.isEmpty())
-                assertEquals(code in listOf("FORBIDDEN", "NOT_FOUND", "403", "404"), "v1" in book.snapshot.value.revoked)
-            } finally {
-                CoreBridge.resetForTests()
+        for (code in listOf("UNAUTHORIZED", "BIOMETRIC_LOCKED", "401", "4403", "WORKSPACE_CHANGED", "FORBIDDEN", "NOT_FOUND", "403", "404")) {
+            for (command in listOf(AttachmentCommand.PAUSE, AttachmentCommand.CANCEL)) {
+                book.clear()
+                book.begin(file, AttachmentCommand.DOWNLOAD)
+                book.accept(progress)
+                CoreBridge.attachForTests({ live }) {
+                    CoreBridgeJson.encodeToString(ActionResponseDto(ok = false, code = code)).encodeToByteArray()
+                }
+                try {
+                    coroutineScope { AttachmentDownloadSession(book, this) { true }.send(file, command) }
+                    assertTrue("$code/${command.name}", book.snapshot.value.transfers.isEmpty())
+                    assertEquals(code in listOf("FORBIDDEN", "NOT_FOUND", "403", "404"), "v1" in book.snapshot.value.revoked)
+                } finally {
+                    CoreBridge.resetForTests()
+                }
             }
         }
     }
@@ -569,8 +571,39 @@ class AttachmentDownloadsTest {
         )
         val huge = "a".repeat(100_000) + ".apk"
         val sanitized = sanitizeAttachmentFilename(huge)
-        assertTrue(sanitized.length <= 180)
+        assertTrue(sanitized.toByteArray(Charsets.UTF_8).size <= 180)
         assertTrue(sanitized.endsWith(".apk"))
         assertFalse(sanitized.contains('\u202e'))
+
+        // Mn combining-mark bypass must be bounded by UTF-8 byte length (<= 180 bytes).
+        val combining = sanitizeAttachmentFilename("a" + "\u0301".repeat(100_000) + ".apk")
+        assertTrue(combining.toByteArray(Charsets.UTF_8).size <= 180)
+        assertTrue(combining.endsWith(".apk"))
+
+        // 100 CJK chars (304 UTF-8 bytes) must be truncated to <= 180 valid UTF-8 bytes preserving .pdf.
+        val cjk = sanitizeAttachmentFilename("\u4e2d".repeat(100) + ".pdf")
+        val cjkBytes = cjk.toByteArray(Charsets.UTF_8)
+        assertTrue(cjkBytes.size <= 180)
+        assertEquals(cjk, String(cjkBytes, Charsets.UTF_8))
+        assertTrue(cjk.endsWith(".pdf"))
+
+        // Surrogate-pair emoji truncation must never split a surrogate pair and must stay <= 180 UTF-8 bytes.
+        val emoji = sanitizeAttachmentFilename("a" + "\uD83D\uDE00".repeat(60) + ".png")
+        val emojiBytes = emoji.toByteArray(Charsets.UTF_8)
+        assertTrue(emojiBytes.size <= 180)
+        assertEquals(emoji, String(emojiBytes, Charsets.UTF_8))
+        assertTrue(emoji.endsWith(".png"))
+        for (i in emoji.indices) {
+            if (Character.isHighSurrogate(emoji[i])) {
+                assertTrue(i + 1 < emoji.length && Character.isLowSurrogate(emoji[i + 1]))
+            }
+        }
+
+        // Degenerate alternating dot/whitespace inputs collapse cleanly without leaving spaces or leading dots.
+        assertEquals("attachment", sanitizeAttachmentFilename(". ."))
+        assertEquals("attachment", sanitizeAttachmentFilename(" . . "))
+        assertEquals("attachment", sanitizeAttachmentFilename("." + " ".repeat(300) + "."))
+        assertEquals("pdf", sanitizeAttachmentFilename("." + " ".repeat(300) + ".pdf"))
+        assertEquals("a.pdf", sanitizeAttachmentFilename("a" + " ".repeat(300) + ".pdf"))
     }
 }

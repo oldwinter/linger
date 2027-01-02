@@ -72,6 +72,27 @@ func TestAttachmentFilenameSpoofingAndLengthCap(t *testing.T) {
 	if err := ok.ValidateDownload(); err != nil {
 		t.Fatalf("sanitized filename failed ValidateDownload: %v", err)
 	}
+
+	// Degenerate alternating dot/whitespace inputs collapse cleanly to fallback or safe basename.
+	for _, degenerate := range []string{". .", " . . ", ".." + strings.Repeat(" ", 300) + "..", "." + strings.Repeat(" ", 300) + "."} {
+		if got := SanitizeAttachmentFilename(degenerate); got != "attachment" {
+			t.Fatalf("SanitizeAttachmentFilename(%q) = %q, want %q", degenerate, got, "attachment")
+		}
+	}
+	if got := SanitizeAttachmentFilename("." + strings.Repeat(" ", 300) + ".pdf"); got != "pdf" {
+		t.Fatalf("SanitizeAttachmentFilename leading dot+spaces+.pdf = %q, want %q", got, "pdf")
+	}
+	if got := SanitizeAttachmentFilename("a" + strings.Repeat(" ", 300) + ".pdf"); got != "a.pdf" {
+		t.Fatalf("SanitizeAttachmentFilename stem+spaces+.pdf = %q, want %q", got, "a.pdf")
+	}
+	combining := SanitizeAttachmentFilename("a" + strings.Repeat("\u0301", 100*1024) + ".apk")
+	if len(combining) > MaxAttachmentFilenameBytes || !strings.HasSuffix(combining, ".apk") {
+		t.Fatalf("combining mark filename len=%d suffix=%q", len(combining), combining[max(0, len(combining)-8):])
+	}
+	cjk := SanitizeAttachmentFilename(strings.Repeat("\u4e2d", 100) + ".pdf")
+	if len(cjk) > MaxAttachmentFilenameBytes || !strings.HasSuffix(cjk, ".pdf") {
+		t.Fatalf("cjk filename len=%d", len(cjk))
+	}
 }
 
 type revokedAttachmentTransport struct{}

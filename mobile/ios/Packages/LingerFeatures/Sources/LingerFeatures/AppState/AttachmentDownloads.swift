@@ -270,7 +270,7 @@ final class AttachmentDownloads {
 
     private static func isRevocationCode(_ code: String?) -> Bool {
         switch code {
-        case "UNAUTHORIZED", "WORKSPACE_CHANGED", "401", "4403", "FORBIDDEN", "NOT_FOUND", "403", "404":
+        case "UNAUTHORIZED", "WORKSPACE_CHANGED", "BIOMETRIC_LOCKED", "401", "4403", "FORBIDDEN", "NOT_FOUND", "403", "404":
             return true
         default:
             return false
@@ -292,7 +292,7 @@ final class AttachmentDownloads {
         let key = row.file.documentVersionId
         guard transfers[key]?.attempt == row.attempt else { return }
         switch code {
-        case "UNAUTHORIZED", "WORKSPACE_CHANGED", "401", "4403":
+        case "UNAUTHORIZED", "WORKSPACE_CHANGED", "BIOMETRIC_LOCKED", "401", "4403":
             reset()
         case "FORBIDDEN", "NOT_FOUND", "403", "404":
             let blocked = revoked.union([key])

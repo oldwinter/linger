@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import LocalAuthentication
 import os
@@ -225,19 +226,25 @@ public final class AppLockController {
 
     private let authenticator: any BiometricAuthenticating
     private let storage: any KeyValueStorage
-    private let now: () -> Date
-    private var backgroundedAt: Date?
+    private let monotonicNow: () -> TimeInterval
+    private var backgroundedAt: TimeInterval?
+
+    /// Returns sleep-advancing monotonic seconds (`CLOCK_MONOTONIC` on Darwin),
+    /// immune to wall-clock NTP adjustments or manual time rollback.
+    nonisolated public static func monotonicNowSeconds() -> TimeInterval {
+        TimeInterval(clock_gettime_nsec_np(CLOCK_MONOTONIC)) / 1_000_000_000.0
+    }
 
     public init(
         authenticator: any BiometricAuthenticating = LocalAuthenticationAuthenticator(),
         storage: any KeyValueStorage = UserDefaultsKeyValueStorage(suiteName: "dev.oldwinter.lingerx.ios.applock_v1"),
-        now: @escaping () -> Date = Date.init,
+        monotonicNow: @escaping () -> TimeInterval = AppLockController.monotonicNowSeconds,
         initiallyEnabled: Bool = false,
         initiallyLocked: Bool = false
     ) {
         self.authenticator = authenticator
         self.storage = storage
-        self.now = now
+        self.monotonicNow = monotonicNow
         self.isEnabled = initiallyEnabled
         self.timeout = storage.string(forKey: Self.timeoutStorageKey)
             .flatMap(BiometricLockTimeout.init(rawValue:)) ?? .immediate
@@ -274,6 +281,33 @@ public final class AppLockController {
         lastError = nil
     }
 
+    /// Synchronously enforces an elapsed background lock timeout before any foreground
+    /// entry point (deep link, APNs tap, shortcut, or `.inactive`) can interact with the core.
+    /// Fails closed whenever the monotonic delta is negative or has reached `timeout.seconds`.
+    @discardableResult
+    public func enforceTimeoutIfNeeded() -> Bool {
+        guard isEnabled else {
+            backgroundedAt = nil
+            return false
+        }
+        if isLocked {
+            isPrivacyShieldVisible = true
+            backgroundedAt = nil
+            return true
+        }
+        guard let startedAt = backgroundedAt else {
+            return false
+        }
+        let elapsed = monotonicNow() - startedAt
+        if elapsed < 0 || elapsed >= timeout.seconds {
+            isLocked = true
+            isPrivacyShieldVisible = true
+            backgroundedAt = nil
+            return true
+        }
+        return false
+    }
+
     /// Handles iOS `ScenePhase` transitions for multitasking privacy shield and timeout locking.
     /// - Returns `true` when the caller should auto-trigger biometric authentication upon returning to foreground.
     @discardableResult
@@ -287,22 +321,25 @@ public final class AppLockController {
 
         switch phase {
         case .inactive:
-            // Immediately cover screen before iOS captures multitasking switcher snapshot.
+            // Immediately cover screen before iOS captures multitasking switcher snapshot,
+            // and enforce any expired background lock timeout before `.active` arrives.
             isPrivacyShieldVisible = true
+            _ = enforceTimeoutIfNeeded()
             return false
         case .background:
             isPrivacyShieldVisible = true
             if backgroundedAt == nil {
-                backgroundedAt = now()
+                backgroundedAt = monotonicNow()
             }
             if timeout == .immediate {
                 isLocked = true
+                backgroundedAt = nil
             }
             return false
         case .active:
-            let elapsed = backgroundedAt.map { now().timeIntervalSince($0) } ?? 0
+            let lockedNow = enforceTimeoutIfNeeded()
             backgroundedAt = nil
-            if isLocked || elapsed >= timeout.seconds {
+            if lockedNow {
                 isLocked = true
                 isPrivacyShieldVisible = true
                 return availability.isAvailable

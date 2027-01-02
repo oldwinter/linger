@@ -139,7 +139,7 @@ internal class AttachmentBook(
         val current = state.value.transfers[key] ?: return
         if (current.attempt !== row.attempt) return
         when (code) {
-            "UNAUTHORIZED", "WORKSPACE_CHANGED", "401", "4403" -> clear()
+            "UNAUTHORIZED", "WORKSPACE_CHANGED", "BIOMETRIC_LOCKED", "401", "4403" -> clear()
             "FORBIDDEN", "NOT_FOUND", "403", "404" -> clear(state.value.revoked + key)
             else -> if (current.phase.active || current === row) {
                 put(current.copy(id = id ?: current.id, phase = TransferPhase.FAILED, path = null))
@@ -186,7 +186,7 @@ internal fun verifiedAttachment(cache: File, scope: String, row: AttachmentTrans
 }
 
 private fun isAttachmentRevocationCode(code: String?): Boolean = when (code) {
-    "UNAUTHORIZED", "WORKSPACE_CHANGED", "401", "4403", "FORBIDDEN", "NOT_FOUND", "403", "404" -> true
+    "UNAUTHORIZED", "WORKSPACE_CHANGED", "BIOMETRIC_LOCKED", "401", "4403", "FORBIDDEN", "NOT_FOUND", "403", "404" -> true
     else -> false
 }
 

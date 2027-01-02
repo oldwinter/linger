@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/oldwinter/linger/mobile/internal/relaytransport"
 )
@@ -52,6 +53,10 @@ func isUnsafeAttachmentFilenameRune(r rune) bool {
 	return unicode.IsControl(r) || unicode.Is(unicode.Cf, r)
 }
 
+func isAttachmentFilenameTrimRune(r rune) bool {
+	return unicode.IsSpace(r) || r == '.'
+}
+
 // SanitizeAttachmentFilename strips path separators, control characters, and
 // Unicode Format/Bidi override characters (category Cf), and bounds the result
 // to MaxAttachmentFilenameBytes UTF-8 bytes while preserving the extension.
@@ -72,7 +77,7 @@ func SanitizeAttachmentFilename(raw string) string {
 		}
 		b.WriteRune(r)
 	}
-	cleaned := strings.Trim(strings.TrimSpace(b.String()), ".")
+	cleaned := strings.TrimFunc(b.String(), isAttachmentFilenameTrimRune)
 	if cleaned == "" {
 		return "attachment"
 	}
@@ -83,7 +88,7 @@ func SanitizeAttachmentFilename(raw string) string {
 	stem := cleaned
 	if dot := strings.LastIndexByte(cleaned, '.'); dot > 0 {
 		candidate := cleaned[dot:]
-		if len(candidate) <= 32 && len(candidate) < MaxAttachmentFilenameBytes {
+		if len(candidate) >= 2 && len(candidate) <= 32 && len(candidate) < MaxAttachmentFilenameBytes {
 			ext = candidate
 			stem = cleaned[:dot]
 		}
@@ -92,12 +97,19 @@ func SanitizeAttachmentFilename(raw string) string {
 	var out strings.Builder
 	out.Grow(MaxAttachmentFilenameBytes)
 	for _, r := range stem {
-		if out.Len()+len(string(r)) > maxStem {
+		rLen := utf8.RuneLen(r)
+		if rLen < 0 || out.Len()+rLen > maxStem {
 			break
 		}
 		out.WriteRune(r)
 	}
-	res := strings.TrimRight(out.String(), ". ") + ext
+	trimmedStem := strings.TrimRightFunc(out.String(), isAttachmentFilenameTrimRune)
+	var res string
+	if trimmedStem != "" {
+		res = trimmedStem + ext
+	} else {
+		res = strings.TrimFunc(ext, isAttachmentFilenameTrimRune)
+	}
 	if res == "" || res == "." || res == ".." {
 		return "attachment"
 	}
