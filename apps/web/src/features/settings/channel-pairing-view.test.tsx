@@ -207,7 +207,8 @@ describe("ChannelPairingView defensive payload and URL sanitization", () => {
     expect(submit).toHaveBeenCalledWith("allow_i18n");
   });
 
-  it("renders duplicate select and confirm option values without React duplicate-key errors (P3-1)", () => {
+  it("deduplicates duplicate select and confirm option values without React duplicate-key errors even when SelectPopup opens (P3-1)", async () => {
+    await import("@/components/ui/select-popup");
     const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
     try {
       render(
@@ -228,6 +229,7 @@ describe("ChannelPairingView defensive payload and URL sanitization", () => {
                     type: "select",
                     label: "Workspace",
                     options: [
+                      { value: "dup" },
                       { value: "dup", label: "Alpha" },
                       { value: "dup", label: "Beta" },
                     ],
@@ -248,12 +250,74 @@ describe("ChannelPairingView defensive payload and URL sanitization", () => {
         />,
       );
 
+      fireEvent.click(screen.getByRole("combobox", { name: "Workspace" }));
+      const options = await screen.findAllByRole("option");
+      expect(options).toHaveLength(1);
+      expect(options[0]).toHaveTextContent("Alpha");
+      expect(screen.queryByRole("option", { name: "Beta" })).toBeNull();
+
       expect(screen.getByRole("button", { name: "First" })).toBeVisible();
-      expect(screen.getByRole("button", { name: "Second" })).toBeVisible();
+      expect(screen.queryByRole("button", { name: "Second" })).toBeNull();
       expect(errorSpy).not.toHaveBeenCalled();
     } finally {
       errorSpy.mockRestore();
     }
+  });
+
+  it("submits padded opaque option values raw across select and confirm while trimming non-secret typed input (P3-2)", async () => {
+    await import("@/components/ui/select-popup");
+    const submit = vi.fn(async () => true);
+    render(
+      <ChannelPairingView
+        busy={false}
+        error={undefined}
+        name="Sample"
+        onEdit={vi.fn()}
+        session={
+          {
+            pairing_id: "p_opaque_values",
+            provider: "sample",
+            status: "waiting_action",
+            challenge: {
+              type: "view",
+              components: [
+                {
+                  type: "select",
+                  label: "Workspace",
+                  options: [{ value: "  opaque-1  ", label: "Opaque option" }],
+                },
+                {
+                  type: "confirm",
+                  label: "Approve?",
+                  options: [{ value: "  opaque-1  ", label: "Confirm opaque" }],
+                },
+                {
+                  type: "input",
+                  label: "Verification code",
+                },
+              ],
+            },
+          } as never
+        }
+        submit={submit}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("combobox", { name: "Workspace" }));
+    fireEvent.click(
+      await screen.findByRole("option", { name: "Opaque option" }),
+    );
+    const continueButtons = screen.getAllByRole("button", { name: "Continue" });
+    fireEvent.click(continueButtons[0]!);
+    expect(submit).toHaveBeenNthCalledWith(1, "  opaque-1  ");
+
+    fireEvent.click(screen.getByRole("button", { name: "Confirm opaque" }));
+    expect(submit).toHaveBeenNthCalledWith(2, "  opaque-1  ");
+
+    const input = screen.getByLabelText("Verification code");
+    fireEvent.change(input, { target: { value: "  123456  " } });
+    fireEvent.click(continueButtons[1]!);
+    expect(submit).toHaveBeenNthCalledWith(3, "123456");
   });
 
   it("matches QrCodeGraphic Version 40-M UTF-8 capacity at 2331 vs 2332 bytes (P2-2)", () => {

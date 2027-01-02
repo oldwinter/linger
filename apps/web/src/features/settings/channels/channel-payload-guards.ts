@@ -160,19 +160,14 @@ export function isValidChannelBinding(
   const provider = nonEmptyString(raw.provider);
   if (nonEmptyString(raw.id) === undefined || provider === undefined)
     return false;
-  if (
-    ![raw.runtime_status, raw.created_at, raw.updated_at].every(
-      (v) => v === undefined || typeof v === "string",
-    )
-  ) {
+  const optionalStrings = [raw.runtime_status, raw.created_at, raw.updated_at];
+  if (!optionalStrings.every((v) => v === undefined || typeof v === "string"))
     return false;
-  }
   if (
     expected?.expectedProvider !== undefined &&
     provider.trim() !== expected.expectedProvider.trim()
-  ) {
+  )
     return false;
-  }
   return (
     expected?.expectedEnabled === undefined ||
     raw.enabled === expected.expectedEnabled
@@ -184,9 +179,8 @@ export function assertValidChannelBinding(
   raw: unknown,
   expected?: ChannelBindingExpectation,
 ): IMChannelBinding {
-  if (!isValidChannelBinding(raw, expected)) {
+  if (!isValidChannelBinding(raw, expected))
     throw new Error("Invalid channel binding response");
-  }
   return raw;
 }
 
@@ -203,9 +197,8 @@ export function isValidChannelConfigureResponse(
   hasExistingBinding = false,
 ): raw is IMChannelPairingChallengeResponse {
   if (!isRecord(raw)) return false;
-  if (isRecord(raw.binding) && nonEmptyString(raw.binding.id) !== undefined) {
+  if (isRecord(raw.binding) && nonEmptyString(raw.binding.id) !== undefined)
     return true;
-  }
   return (
     hasExistingBinding &&
     raw.binding === undefined &&
@@ -224,24 +217,26 @@ function hasPartText(part: {
   label?: unknown;
   translations?: unknown;
 }): boolean {
-  if (nonEmptyString(part.label) !== undefined) return true;
   return (
-    isRecord(part.translations) &&
-    Object.values(part.translations).some(
-      (e) => nonEmptyString(e) !== undefined,
-    )
+    nonEmptyString(part.label) !== undefined ||
+    (isRecord(part.translations) &&
+      Object.values(part.translations).some(
+        (e) => nonEmptyString(e) !== undefined,
+      ))
   );
 }
 
-/** Filters pairing select/confirm options to non-empty values with readable text. */
+/** Filters pairing select/confirm options to unique non-empty values with readable text. */
 export function safePairingOptions(options: unknown): IMChannelPairingOption[] {
   if (!Array.isArray(options)) return [];
-  return options.filter(
-    (opt): opt is IMChannelPairingOption =>
-      isRecord(opt) &&
-      nonEmptyString(opt.value) !== undefined &&
-      hasPartText(opt),
-  );
+  const seen = new Set<string>();
+  return options.filter((opt): opt is IMChannelPairingOption => {
+    if (!isRecord(opt) || !hasPartText(opt)) return false;
+    const value = nonEmptyString(opt.value);
+    if (value === undefined || seen.has(value)) return false;
+    seen.add(value);
+    return true;
+  });
 }
 
 function isSubmittablePairingPart(part: IMChannelPairingComponent): boolean {
@@ -297,9 +292,8 @@ export function pairingPartsFor(
     challenge.value !== undefined &&
     challenge.value !== null &&
     (typeof challenge.value !== "string" || challenge.value.trim().length > 0)
-  ) {
+  )
     parts.push({ type: "link", value: challenge.value });
-  }
   if (status === "need_verify_code") parts.push({ type: "input" });
   return parts;
 }
@@ -316,7 +310,13 @@ export function hasRenderablePairingChallenge(
       p.type === "link" &&
       isRejectedPairingLink(p.value, safePairingLink(p.value, currentHost)),
   );
-  if (hasRejectedLink) return false;
+  const hasOverflowQr = parts.some(
+    (p) =>
+      p.type === "qr" &&
+      nonEmptyString(p.value) !== undefined &&
+      !isRenderableQrValue(p.value),
+  );
+  if (hasRejectedLink || hasOverflowQr) return false;
   const hasSubmittable = parts.some(isSubmittablePairingPart);
   const hasBrokenChoice = parts.some(
     (p) =>
@@ -338,9 +338,8 @@ export function isValidChannelPairingSession(
     nonEmptyString(raw.pairing_id) === undefined ||
     typeof raw.status !== "string" ||
     !VALID_PAIRING_STATUSES.has(raw.status as IMChannelPairingSession["status"])
-  ) {
+  )
     return false;
-  }
   const session = raw as unknown as IMChannelPairingSession;
   return (
     !CHALLENGE_REQUIRED_PAIRING_STATUSES.has(session.status) ||

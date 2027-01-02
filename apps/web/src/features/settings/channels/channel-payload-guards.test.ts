@@ -638,6 +638,20 @@ describe("channel-payload-guards", () => {
       { value: "valid_i18n", translations: { de: "Bestaetigen" } },
     ]);
 
+    expect(
+      safePairingOptions([
+        { value: "dup" },
+        { value: "dup", label: "   " },
+        { value: "dup", label: "First valid" },
+        { value: "dup", label: "Second duplicate" },
+        { value: "  dup  ", label: "Padded opaque" },
+        { value: "  dup  ", label: "Padded duplicate" },
+      ]),
+    ).toEqual([
+      { value: "dup", label: "First valid" },
+      { value: "  dup  ", label: "Padded opaque" },
+    ]);
+
     for (const invalidComponents of [
       [{ type: "select", options: [{ value: "   ", label: "Blank" }] }],
       [{ type: "select", options: [{ value: "", label: "Empty" }] }],
@@ -739,5 +753,33 @@ describe("channel-payload-guards", () => {
         },
       }),
     ).toBe(false);
+    expect(
+      hasRenderablePairingChallenge({
+        pairing_id: "p_qr_mixed_overflow",
+        provider: "wechat",
+        status: "waiting_action",
+        challenge: {
+          type: "view",
+          components: [
+            { type: "notice", label: "Scan" },
+            { type: "qr", value: ascii2332 },
+          ],
+        },
+      } as never),
+    ).toBe(false);
+    expect(
+      hasRenderablePairingChallenge({
+        pairing_id: "p_qr_mixed_ok",
+        provider: "wechat",
+        status: "waiting_action",
+        challenge: {
+          type: "view",
+          components: [
+            { type: "notice", label: "Scan" },
+            { type: "qr", value: ascii2331 },
+          ],
+        },
+      } as never),
+    ).toBe(true);
   });
 });

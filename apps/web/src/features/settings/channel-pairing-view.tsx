@@ -109,9 +109,11 @@ function PairingField({
       onSubmit={(event) => {
         event.preventDefault();
         if (!value.trim() || busy) return;
-        void submit(part.secret ? value : value.trim()).then((acknowledged) => {
-          if (code && acknowledged) setValue("");
-        });
+        void submit(select || part.secret ? value : value.trim())
+          .then((acknowledged) => {
+            if (code && acknowledged) setValue("");
+          })
+          .catch(() => undefined);
       }}
     >
       <label
@@ -134,11 +136,8 @@ function PairingField({
             placeholder={t(messages.pairingChoose)}
             value={value}
           >
-            {options.map((option, index) => (
-              <SelectItem
-                key={`${option.value}-${String(index)}`}
-                value={option.value}
-              >
+            {options.map((option) => (
+              <SelectItem key={option.value} value={option.value}>
                 {textFor(option, language) ?? option.value.trim()}
               </SelectItem>
             ))}
@@ -265,7 +264,7 @@ export function ChannelPairingView({ session, ...actions }: ViewProps) {
                   <div className="flex flex-row-reverse flex-wrap justify-center gap-2">
                     {confirmOptions.map((option, i) => (
                       <Button
-                        key={`${option.value}-${String(i)}`}
+                        key={option.value}
                         type="button"
                         disabled={busy}
                         tone={i === 0 ? "primary" : "ghost"}
