@@ -49,6 +49,41 @@ export class Backdrop {
     return this.blur;
   }
 
+  /**
+   * Asynchronously precompile the blur quad shader and the scene's offscreen
+   * render-target material variants during an idle slice so entering the first
+   * desk or cabinet closeup never blocks the main thread on shader links.
+   */
+  warmup(renderer: T.WebGLRenderer, scene: T.Scene, camera: T.Camera) {
+    const blur = this.ensureBlur();
+    const canSwapTarget =
+      typeof renderer.getRenderTarget === "function" &&
+      typeof renderer.setRenderTarget === "function";
+    const prevTarget = canSwapTarget ? renderer.getRenderTarget() : null;
+    const tempTarget = canSwapTarget ? new T.WebGLRenderTarget(1, 1) : null;
+    try {
+      if (tempTarget) renderer.setRenderTarget(tempTarget);
+      if (typeof renderer.compileAsync === "function") {
+        void renderer.compileAsync(blur, camera).catch(() => {
+          // Ignore transient context loss or mock renderer rejections.
+        });
+        void renderer.compileAsync(scene, camera).catch(() => {
+          // Ignore transient context loss or mock renderer rejections.
+        });
+      } else if (typeof renderer.compile === "function") {
+        try {
+          renderer.compile(blur, camera);
+          renderer.compile(scene, camera);
+        } catch {
+          // Ignore mock renderer limitations in unit tests.
+        }
+      }
+    } finally {
+      if (canSwapTarget) renderer.setRenderTarget(prevTarget);
+      tempTarget?.dispose();
+    }
+  }
+
   render(
     renderer: T.WebGLRenderer,
     scene: T.Scene,

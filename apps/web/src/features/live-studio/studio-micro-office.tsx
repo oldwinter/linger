@@ -401,24 +401,40 @@ export function StudioMicroOffice({
     );
   }, []);
 
+  const cardLayoutSignature = useMemo(() => {
+    let sig = selectedActorId ? "1:" : "0:";
+    for (let i = 0; i < agents.length; i++) {
+      sig += agents[i]!.actor_id + "\0";
+    }
+    return sig;
+  }, [agents, selectedActorId]);
+
   useEffect(() => {
     measureCardAnchors();
     const container = gridStageRef.current;
     if (!container) return;
 
-    let observer: ResizeObserver | null = null;
-    if (typeof ResizeObserver !== "undefined") {
-      observer = new ResizeObserver(() => {
+    let rafId: number | null = null;
+    const scheduleMeasure = () => {
+      if (rafId !== null) return;
+      rafId = window.requestAnimationFrame(() => {
+        rafId = null;
         measureCardAnchors();
       });
+    };
+
+    let observer: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== "undefined") {
+      observer = new ResizeObserver(scheduleMeasure);
       observer.observe(container);
     }
-    window.addEventListener("resize", measureCardAnchors);
+    window.addEventListener("resize", scheduleMeasure);
     return () => {
+      if (rafId !== null) window.cancelAnimationFrame(rafId);
       observer?.disconnect();
-      window.removeEventListener("resize", measureCardAnchors);
+      window.removeEventListener("resize", scheduleMeasure);
     };
-  }, [agents, measureCardAnchors, selectedActorId]);
+  }, [cardLayoutSignature, measureCardAnchors]);
 
   const fallbackCols = selectedActorId ? 2 : 3;
   const fallbackRows = Math.max(

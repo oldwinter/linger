@@ -177,6 +177,13 @@ interface Person {
   pause: number;
   channel: number;
   badge: T.Group;
+  posedOnce: boolean;
+  lastPoseTime: number;
+  lastPosX: number;
+  lastPosY: number;
+  lastPosZ: number;
+  lastRotY: number;
+  lastPivotY: number;
 }
 
 export class Crew {
@@ -280,7 +287,28 @@ export class Crew {
       back: false,
       pause: 0,
       channel: 0,
+      posedOnce: false,
+      lastPoseTime: -Infinity,
+      lastPosX: s.x,
+      lastPosY: elevation(s.floor),
+      lastPosZ: s.z,
+      lastRotY: 0,
+      lastPivotY: 0,
     };
+  }
+
+  /**
+   * Rebind all live crew instances onto a newly themed tower shell without
+   * disposing or re-decoding Office Bot GLBs or Music Minis.
+   */
+  rebindTower(nextTower: Tower) {
+    this.tower = nextTower;
+    for (const p of this.people.values()) {
+      const desk = nextTower.desks.get(p.slot.key);
+      if (!desk) continue;
+      desk.setLamp(statusColor(p.slot.state), 1);
+      desk.setChannel(p.channel);
+    }
   }
 
   private clearPersonFigure(person: Person) {
@@ -415,7 +443,7 @@ export class Crew {
       person.slot = slot;
       const desk = this.tower.desks.get(slot.key);
       if (desk) {
-        desk.lamp.material.color.set(statusColor(slot.state));
+        desk.setLamp(statusColor(slot.state), 1);
         person.channel =
           slot.state === "needs_you"
             ? 4
@@ -424,8 +452,7 @@ export class Crew {
               : slot.state === "working"
                 ? desk.index % 4
                 : 5 + (desk.index % 6);
-        this.screens.channel(desk.monitor, person.channel);
-        this.screens.channel(desk.back, person.channel);
+        desk.setChannel(person.channel);
       }
 
       if (nextMode === "minis" && this.figureCache) {
@@ -540,6 +567,8 @@ export class Crew {
           person.body = body;
           person.baseScale = body.pivot.scale.x;
           person.reveal = 0;
+          person.posedOnce = false;
+          person.lastPoseTime = -Infinity;
           person.fallback.visible = false;
           person.settledOutfit = true;
           person.group.add(body.pivot);
@@ -690,6 +719,7 @@ export class Crew {
         reduce ? 1 : Math.min(1, dt * 7),
       );
       chair.position.x = s.x + chair.rotation.y * 0.53;
+      chair.sync();
 
       const onVisibleFloor =
         !floorVisible || p.path !== undefined || floorVisible(s.floor);
@@ -771,17 +801,50 @@ export class Crew {
         }
       } else {
         // Gentle scale-in reveal when a streamed Office Bot GLTF body arrives.
+        let scaleRevealing = false;
         if (p.body && p.reveal < 1) {
           p.reveal = reduce ? 1 : Math.min(1, p.reveal + dt * 4.5);
           const eased = 1 - (1 - p.reveal) ** 3;
           p.body.pivot.scale.setScalar(p.baseScale * (0.84 + 0.16 * eased));
+          scaleRevealing = true;
           if (p.reveal < 1) moving = true;
         }
-        p.body?.animate(action, t, p.phase, dt);
-        if (p.body) p.body.pivot.position.y += beat;
+        if (p.body) {
+          const movedRoot =
+            scaleRevealing ||
+            Math.abs(pos.x - p.lastPosX) > 0.0005 ||
+            Math.abs(pos.y - p.lastPosY) > 0.0005 ||
+            Math.abs(pos.z - p.lastPosZ) > 0.0005 ||
+            Math.abs(group.rotation.y - p.lastRotY) > 0.0005 ||
+            beat > 0;
+          const highPriority =
+            detail ||
+            s.key === selected ||
+            !!p.path ||
+            s.state === "needs_you" ||
+            !!treat ||
+            !p.posedOnce;
+          const shouldAnimate = reduce
+            ? !p.posedOnce || movedRoot
+            : highPriority || t - p.lastPoseTime >= 0.066;
+          if (shouldAnimate) {
+            p.body.animate(action, t, p.phase, dt);
+            p.body.pivot.position.y += beat;
+            p.posedOnce = true;
+            p.lastPoseTime = t;
+          } else if (movedRoot) {
+            p.body.markDirty?.();
+          }
+          p.lastPosX = pos.x;
+          p.lastPosY = pos.y;
+          p.lastPosZ = pos.z;
+          p.lastRotY = group.rotation.y;
+          p.lastPivotY = p.body.pivot.position.y;
+        }
       }
       p.fallback.rotation.z = reduce ? 0 : Math.sin(t * 2) * 0.043;
-      desk.lamp.scale.setScalar(
+      desk.setLamp(
+        statusColor(s.state),
         s.state === "needs_you"
           ? 1.32 + Math.sin(t * 4) * 0.38
           : s.state === "waiting_quota"

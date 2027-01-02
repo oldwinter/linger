@@ -11,32 +11,162 @@ import {
 
 export interface TurntableOptions {
   readonly useSharedCache?: boolean;
+  readonly pooled?: boolean;
+}
+
+interface TurntableGpuRig {
+  readonly canvas: HTMLCanvasElement;
+  readonly gl: WebGL2RenderingContext;
+  readonly renderer: T.WebGLRenderer;
+  readonly scene: T.Scene;
+  readonly camera: T.PerspectiveCamera;
+  readonly lightMap: T.WebGLRenderTarget;
+}
+
+const POOLED_IDLE_DISPOSE_MS = 180_000;
+
+let pooledRig: TurntableGpuRig | undefined;
+let pooledInUse = false;
+let pooledIdleTimer: number | undefined;
+let pagehideRegistered = false;
+
+function detachAndClearCanvas(canvas: HTMLCanvasElement) {
+  canvas.width = 0;
+  canvas.height = 0;
+  if (typeof canvas.remove === "function") {
+    canvas.remove();
+  }
+}
+
+function createGpuRig(canvas: HTMLCanvasElement): TurntableGpuRig {
+  const context = canvas.getContext("webgl2", { alpha: true, antialias: true });
+  if (!context) throw Error("WebGL unavailable");
+  const renderer = new T.WebGLRenderer({
+    canvas,
+    context,
+    alpha: true,
+    antialias: true,
+  });
+  const scene = new T.Scene();
+  const camera = new T.PerspectiveCamera(32, 1, 0.05, 16);
+  const environment = new RoomEnvironment();
+  const pmrem = new T.PMREMGenerator(renderer);
+  let lightMap: T.WebGLRenderTarget | undefined;
+  try {
+    renderer.toneMapping = T.ACESFilmicToneMapping;
+    renderer.toneMappingExposure = 0.965;
+    lightMap = pmrem.fromScene(environment, 0.03);
+    scene.environment = lightMap.texture;
+    scene.environmentIntensity = 0.405;
+    for (const [color, intensity, x, y, z] of [
+      [0xfff1de, 1.73, -3, 5, 4],
+      [0xe2edff, 0.76, 4, 1.75, 3.5],
+      [0xffe9cf, 2.05, 1.3, 3, -4.1],
+      [0xc8dfff, 3.85, -3, 2, -6],
+      [0xffebd1, 2.6, 4, 1, -6],
+    ] as const) {
+      const light = new T.DirectionalLight(color, intensity);
+      light.position.set(x, y, z);
+      scene.add(light);
+    }
+    const map = texture(128, 128, (c) => {
+      const shadow = c.createRadialGradient(64, 64, 0, 64, 64, 64);
+      shadow.addColorStop(0, "#25162a99");
+      shadow.addColorStop(0.48, "#25162a40");
+      shadow.addColorStop(1, "#25162a00");
+      c.fillStyle = shadow;
+      c.fillRect(0, 0, 128, 128);
+    });
+    const ground = new T.Mesh(
+      new T.PlaneGeometry(1.8, 1.5),
+      new T.MeshBasicMaterial({
+        map,
+        transparent: true,
+        depthWrite: false,
+        toneMapped: false,
+      }),
+    );
+    ground.rotation.x = -Math.PI / 2;
+    ground.position.y = -0.002;
+    scene.add(ground);
+  } catch (error) {
+    disposeTree(scene);
+    lightMap?.dispose();
+    renderer.dispose();
+    if (!context.isContextLost()) renderer.forceContextLoss();
+    throw error;
+  } finally {
+    environment.dispose();
+    pmrem.dispose();
+  }
+  return { canvas, gl: context, renderer, scene, camera, lightMap };
+}
+
+function destroyGpuRig(rig: TurntableGpuRig) {
+  disposeTree(rig.scene);
+  rig.lightMap.dispose();
+  rig.renderer.dispose();
+  if (!rig.gl.isContextLost()) rig.renderer.forceContextLoss();
+  detachAndClearCanvas(rig.canvas);
+}
+
+/**
+ * Destroy the shared pooled Turntable WebGLRenderer immediately (called on
+ * pagehide, context loss, idle timeout, or tests).
+ */
+export function disposePooledTurntable(): void {
+  if (pooledIdleTimer !== undefined) {
+    if (
+      typeof window !== "undefined" &&
+      typeof window.clearTimeout === "function"
+    ) {
+      window.clearTimeout(pooledIdleTimer);
+    }
+    pooledIdleTimer = undefined;
+  }
+  pooledInUse = false;
+  if (!pooledRig) return;
+  const rig = pooledRig;
+  pooledRig = undefined;
+  destroyGpuRig(rig);
+}
+
+function ensurePagehideCleanup() {
+  if (
+    pagehideRegistered ||
+    typeof window === "undefined" ||
+    typeof window.addEventListener !== "function"
+  ) {
+    return;
+  }
+  pagehideRegistered = true;
+  window.addEventListener("pagehide", disposePooledTurntable);
 }
 
 // One renderer per open sleeve or canvas inspector. Paints on selection, resize, or input.
 // R2 pieces face +Z, stand on y=0 and share a height of 1.6.
 export function createTurntable(
-  canvas: HTMLCanvasElement,
+  target: HTMLCanvasElement | HTMLElement,
   onLost: () => void,
   options?: TurntableOptions,
 ) {
-  const context = canvas.getContext("webgl2", { alpha: true, antialias: true });
-  if (!context) throw Error("WebGL unavailable");
-  const gl = context;
+  const wantPooled = Boolean(options?.pooled) && !pooledInUse;
+  const isHostContainer =
+    typeof (target as Partial<HTMLCanvasElement>).getContext !== "function";
+  const usePooled = wantPooled && isHostContainer;
   const useSharedCache = Boolean(options?.useSharedCache);
   const sharedCache: FigureCache | undefined = useSharedCache
     ? acquireSharedFigureCache()
     : undefined;
   let cacheReleased = false;
-  let renderer: T.WebGLRenderer | undefined;
-  let scene: T.Scene | undefined;
-  let lightMap: T.WebGLRenderTarget | undefined;
+  let rig: TurntableGpuRig | undefined;
   let current: T.Group | undefined;
   let currentInstance: FigureInstance | undefined;
   let angle = 0;
   let closed = false;
   let showSeq = 0;
   let resize: ResizeObserver | undefined;
+  let hostEl: HTMLElement | undefined;
 
   const releaseCacheOnce = () => {
     if (sharedCache && !cacheReleased) {
@@ -54,107 +184,122 @@ export function createTurntable(
       disposeTree(current);
       current = undefined;
     }
-    renderer?.renderLists.dispose();
+    rig?.renderer.renderLists.dispose();
   }
+
+  const handleContextLost = () => {
+    if (usePooled) {
+      disposePooledTurntable();
+      rig = undefined;
+    }
+    onLost();
+  };
 
   function dispose() {
     if (closed) return;
     closed = true;
     showSeq += 1;
     resize?.disconnect();
-    canvas.removeEventListener("webglcontextlost", onLost);
+    resize = undefined;
+    if (rig) {
+      rig.canvas.removeEventListener("webglcontextlost", handleContextLost);
+    }
     clear();
-    if (scene) disposeTree(scene);
-    lightMap?.dispose();
-    renderer?.dispose();
-    if (renderer && !gl.isContextLost()) renderer.forceContextLoss();
+    if (usePooled && rig) {
+      // Detach the pooled canvas from the closing popover DOM tree and shrink
+      // its framebuffer while preserving the warm WebGL2 context + PMREM.
+      if (!rig.gl.isContextLost()) {
+        rig.renderer.setDrawingBufferSize(1, 1, 1);
+      }
+      if (typeof rig.canvas.remove === "function") {
+        rig.canvas.remove();
+      }
+      pooledInUse = false;
+      if (
+        typeof window !== "undefined" &&
+        typeof window.setTimeout === "function" &&
+        pooledIdleTimer === undefined
+      ) {
+        pooledIdleTimer = window.setTimeout(() => {
+          pooledIdleTimer = undefined;
+          if (!pooledInUse) disposePooledTurntable();
+        }, POOLED_IDLE_DISPOSE_MS);
+      }
+      rig = undefined;
+    } else if (rig) {
+      const owned = rig;
+      rig = undefined;
+      destroyGpuRig(owned);
+    }
+    hostEl = undefined;
     releaseCacheOnce();
   }
 
   try {
-    renderer = new T.WebGLRenderer({
-      canvas,
-      context,
-      alpha: true,
-      antialias: true,
-    });
-    scene = new T.Scene();
-    const camera = new T.PerspectiveCamera(32, 1, 0.05, 16);
-    const environment = new RoomEnvironment();
-    const pmrem = new T.PMREMGenerator(renderer);
+    if (usePooled) {
+      if (pooledIdleTimer !== undefined) {
+        window.clearTimeout(pooledIdleTimer);
+        pooledIdleTimer = undefined;
+      }
+      if (pooledRig && pooledRig.gl.isContextLost()) {
+        disposePooledTurntable();
+      }
+      if (!pooledRig) {
+        const doc = target.ownerDocument ?? document;
+        const pooledCanvas = doc.createElement("canvas");
+        pooledCanvas.className = "pointer-events-none block size-full";
+        pooledRig = createGpuRig(pooledCanvas);
+        ensurePagehideCleanup();
+      }
+      pooledInUse = true;
+      rig = pooledRig;
+      hostEl = target;
+      hostEl.append(rig.canvas);
+    } else {
+      const canvas = isHostContainer
+        ? (target.ownerDocument ?? document).createElement("canvas")
+        : (target as HTMLCanvasElement);
+      if (isHostContainer) {
+        canvas.className = "pointer-events-none block size-full";
+        target.append(canvas);
+        hostEl = target;
+      }
+      rig = createGpuRig(canvas);
+    }
+
+    const activeRig = rig;
+    const measureEl = hostEl ?? activeRig.canvas;
 
     const draw = () => {
-      const { clientWidth: w, clientHeight: h } = canvas;
-      if (closed || !current || !w || !h || !renderer || !scene) return;
+      const { clientWidth: w, clientHeight: h } = measureEl;
+      if (closed || !current || !w || !h || !rig) return;
       try {
         const dpr = Math.min(2, window.devicePixelRatio || 1);
         if (
-          canvas.width !== Math.floor(w * dpr) ||
-          canvas.height !== Math.floor(h * dpr)
+          activeRig.canvas.width !== Math.floor(w * dpr) ||
+          activeRig.canvas.height !== Math.floor(h * dpr)
         ) {
-          renderer.setDrawingBufferSize(w, h, dpr);
+          activeRig.renderer.setDrawingBufferSize(w, h, dpr);
         }
-        camera.aspect = w / h;
-        camera.updateProjectionMatrix();
-        const distance = 3.96 / Math.min(1, camera.aspect);
-        camera.position.setFromSphericalCoords(
+        activeRig.camera.aspect = w / h;
+        activeRig.camera.updateProjectionMatrix();
+        const distance = 3.96 / Math.min(1, activeRig.camera.aspect);
+        activeRig.camera.position.setFromSphericalCoords(
           distance,
           Math.PI / 2 - 0.175,
           T.MathUtils.degToRad(angle),
         );
-        camera.position.y += 0.8;
-        camera.lookAt(0, 0.8, 0);
-        renderer.render(scene, camera);
+        activeRig.camera.position.y += 0.8;
+        activeRig.camera.lookAt(0, 0.8, 0);
+        activeRig.renderer.render(activeRig.scene, activeRig.camera);
       } catch {
-        onLost();
+        handleContextLost();
       }
     };
 
     resize = new ResizeObserver(draw);
-
-    try {
-      renderer.toneMapping = T.ACESFilmicToneMapping;
-      renderer.toneMappingExposure = 0.965;
-      lightMap = pmrem.fromScene(environment, 0.03);
-      scene.environment = lightMap.texture;
-      scene.environmentIntensity = 0.405;
-      for (const [color, intensity, x, y, z] of [
-        [0xfff1de, 1.73, -3, 5, 4],
-        [0xe2edff, 0.76, 4, 1.75, 3.5],
-        [0xffe9cf, 2.05, 1.3, 3, -4.1],
-        [0xc8dfff, 3.85, -3, 2, -6],
-        [0xffebd1, 2.6, 4, 1, -6],
-      ] as const) {
-        const light = new T.DirectionalLight(color, intensity);
-        light.position.set(x, y, z);
-        scene.add(light);
-      }
-      const map = texture(128, 128, (c) => {
-        const shadow = c.createRadialGradient(64, 64, 0, 64, 64, 64);
-        shadow.addColorStop(0, "#25162a99");
-        shadow.addColorStop(0.48, "#25162a40");
-        shadow.addColorStop(1, "#25162a00");
-        c.fillStyle = shadow;
-        c.fillRect(0, 0, 128, 128);
-      });
-      const ground = new T.Mesh(
-        new T.PlaneGeometry(1.8, 1.5),
-        new T.MeshBasicMaterial({
-          map,
-          transparent: true,
-          depthWrite: false,
-          toneMapped: false,
-        }),
-      );
-      ground.rotation.x = -Math.PI / 2;
-      ground.position.y = -0.002;
-      scene.add(ground);
-      canvas.addEventListener("webglcontextlost", onLost);
-      resize.observe(canvas);
-    } finally {
-      environment.dispose();
-      pmrem.dispose();
-    }
+    activeRig.canvas.addEventListener("webglcontextlost", handleContextLost);
+    resize.observe(measureEl);
 
     return {
       async show(id: string, yaw: number, signal: AbortSignal) {
@@ -163,27 +308,28 @@ export function createTurntable(
           const instance = await sharedCache.instantiate(id, {
             priority: 10,
             signal,
+            useByteCache: usePooled,
           });
-          if (signal.aborted || closed || seq !== showSeq || !scene) {
+          if (signal.aborted || closed || seq !== showSeq || !rig) {
             instance.release();
             return;
           }
           clear();
           currentInstance = instance;
           current = instance.root;
-          scene.add(instance.root);
+          activeRig.scene.add(instance.root);
           angle = yaw;
           draw();
           return;
         }
         const model = await loadFigure(id);
-        if (signal.aborted || closed || seq !== showSeq || !scene) {
+        if (signal.aborted || closed || seq !== showSeq || !rig) {
           disposeTree(model);
           return;
         }
         clear();
         current = model;
-        scene.add(model);
+        activeRig.scene.add(model);
         angle = yaw;
         draw();
       },

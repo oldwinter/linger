@@ -32,6 +32,7 @@ import { FloorDeskFigurines } from "./pocket/scene/floor-figurines";
 import { DeskCues } from "./pocket/scene/cues";
 import { Lighting } from "./pocket/scene/lighting";
 import { Backdrop } from "./pocket/scene/backdrop";
+import { StagePointerInput } from "./stage-pointer-input";
 
 export interface SceneInput {
   plan: Plan;
@@ -71,8 +72,15 @@ interface World {
   effects: Effects;
   display: DeskDisplay;
   floorFigurines: FloorDeskFigurines;
+  shell: T.Group;
+  crewRoot: T.Group;
   outside: T.Group;
   root: T.Group;
+  structureSignature: string;
+  simple: boolean;
+  theme: Theme;
+  season: Season;
+  night: boolean;
 }
 interface CachedRect {
   left: number;
@@ -154,6 +162,7 @@ export class AgentTowerStageController {
   private resize?: ResizeObserver;
   private abort = new AbortController();
   private intersecting = true;
+  private parked = false;
   private closed = false;
   private width = 0;
   private height = 0;
@@ -161,23 +170,15 @@ export class AgentTowerStageController {
   private clock = 0;
   private last = 0;
   private dirty = false;
+  private themeDirty = false;
+  private seasonDirty = false;
+  private nightDirty = false;
   private pendingData = false;
+  private warmupHandle: number | null = null;
+  private warmupUsesIdle = false;
+  private shadersWarmed = false;
   private hover: string | null = null;
-  private hoverFrame: number | null = null;
-  private pendingHoverX = 0;
-  private pendingHoverY = 0;
-  private lastTrackpadPan = -Infinity;
   private lastSlotSig = "";
-  private activeTouches = new Map<number, { x: number; y: number }>();
-  private pinchDistance: number | null = null;
-  private hadMultitouch = false;
-  private drag?: {
-    id: number;
-    x: number;
-    y: number;
-    distance: number;
-    mode: "orbit" | "pan";
-  };
   private links = new T.Group();
   private connected?: string;
   private arcs = new Map<string, Resonance>();
@@ -220,7 +221,9 @@ export class AgentTowerStageController {
       this.fail();
     }
   });
+  private pendingCleanup: Array<() => void> = [];
   private pinOverlay: PinOverlay;
+  private pointerInput: StagePointerInput<Hit>;
   private controlBounds: Bounds[] = [];
   private peek?: HTMLCanvasElement | null;
   rebuilds = 0;
@@ -230,6 +233,25 @@ export class AgentTowerStageController {
     private events: Events,
   ) {
     this.pinOverlay = new PinOverlay(events.overflow);
+    this.pointerInput = new StagePointerInput<Hit>(this.camera, this.power, {
+      isSuspended: () =>
+        this.closed || this.parked || Boolean(this.state?.pocket?.suspended),
+      isDetail: () => Boolean(this.detail),
+      getHostRect: () => this.getHostRect(),
+      getHeight: () => this.height,
+      hitAt: (x, y) => this.hitAt(x, y),
+      onHover: (hit) => this.highlight(hit?.kind === "person" ? hit.id : null),
+      onClick: (hit) => {
+        if (hit?.kind === "pocket") this.events.pocket?.(hit.target);
+        else if (this.detail) return;
+        else if (hit?.kind === "room")
+          this.events.focus({ floor: hit.floor, room: hit.id });
+        else if (hit?.kind === "energy")
+          this.events.focus({ floor: 0, room: null });
+        else this.events.select(hit?.id ?? null);
+      },
+      onReset: () => this.reset(),
+    });
     try {
       const surface = host.ownerDocument.createElement("canvas");
       const attributes = {
@@ -268,336 +290,188 @@ export class AgentTowerStageController {
       );
       const canvas = renderer.domElement;
       canvas.className = "block h-full w-full touch-none";
-      host.append(canvas);
-      const options = { signal: this.abort.signal };
-      canvas.addEventListener(
-        "webglcontextlost",
-        (event) => {
-          event.preventDefault();
-          if (this.lost) return;
-          this.lost = true;
-          this.cancelDrag();
-          this.power.show(false);
-          this.recovery = window.setTimeout(this.fail, 10000);
-        },
-        options,
-      );
-      canvas.addEventListener(
-        "webglcontextrestored",
-        () => {
-          if (!this.lost) return;
-          window.clearTimeout(this.recovery);
-          try {
-            this.reflect(renderer);
-            this.backdrop.dispose();
-            this.shadowDirty = true;
-            this.lost = false;
-            this.measure();
-          } catch {
-            this.fail();
-          }
-        },
-        options,
-      );
-      canvas.addEventListener(
-        "contextmenu",
-        (e) => {
-          e.preventDefault();
-        },
-        options,
-      );
-      canvas.addEventListener(
-        "pointerdown",
-        (e) => {
-          if (this.state?.pocket?.suspended) return;
-          if (e.pointerType === "touch") {
-            this.activeTouches.set(e.pointerId, { x: e.clientX, y: e.clientY });
-            try {
-              canvas.setPointerCapture(e.pointerId);
-            } catch {
-              /* Synthetic test events may not have active pointers. */
-            }
-            if (this.activeTouches.size >= 2) {
-              this.hadMultitouch = true;
-              this.drag = undefined;
-              this.pinchDistance = this.touchSpan()?.distance ?? null;
-              this.camera.interrupt();
-              this.power.interact();
-              return;
-            }
-          }
-          if (this.drag || (e.button !== 0 && e.button !== 1 && e.button !== 2))
-            return;
-          const mode: "orbit" | "pan" =
-            e.button === 2 || e.button === 1 || e.shiftKey ? "pan" : "orbit";
-          if (this.hoverFrame !== null) {
-            cancelAnimationFrame(this.hoverFrame);
-            this.hoverFrame = null;
-          }
-          try {
-            canvas.setPointerCapture(e.pointerId);
-          } catch {
-            /* Synthetic test events may not have active pointers. */
-          }
-          this.drag = {
-            id: e.pointerId,
-            x: e.clientX,
-            y: e.clientY,
-            distance: 0,
-            mode,
-          };
-          canvas.style.cursor = mode === "pan" ? "move" : "grabbing";
-          this.camera.interrupt();
-          this.power.interact();
-        },
-        options,
-      );
-      canvas.addEventListener(
-        "pointermove",
-        (e) => {
-          if (
-            e.pointerType === "touch" &&
-            this.activeTouches.has(e.pointerId)
-          ) {
-            this.activeTouches.set(e.pointerId, { x: e.clientX, y: e.clientY });
-            if (this.activeTouches.size >= 2) {
-              const span = this.touchSpan();
-              if (
-                span &&
-                this.pinchDistance !== null &&
-                this.pinchDistance > 0 &&
-                span.distance > 0
-              ) {
-                const scale = span.distance / this.pinchDistance;
-                const box = this.getHostRect();
-                const ndcX =
-                  box.width > 0
-                    ? ((span.midX - box.left) * 2) / box.width - 1
-                    : 0;
-                const ndcY =
-                  box.height > 0
-                    ? 1 - ((span.midY - box.top) * 2) / box.height
-                    : 0;
-                this.camera.dollyAt(-Math.log(scale) * 1000, ndcX, ndcY, 0.001);
-              }
-              this.pinchDistance = span?.distance ?? null;
-              this.power.interact();
-              return;
-            }
-          }
-          if (!this.drag) {
-            this.pendingHoverX = e.clientX;
-            this.pendingHoverY = e.clientY;
-            if (this.hoverFrame === null) {
-              this.hoverFrame = requestAnimationFrame(() => {
-                this.hoverFrame = null;
-                if (this.closed || this.drag || this.state?.pocket?.suspended)
-                  return;
-                const hit = this.hitAt(this.pendingHoverX, this.pendingHoverY);
-                this.highlight(hit?.kind === "person" ? hit.id : null);
-                canvas.style.cursor = hit ? "pointer" : "grab";
-              });
-            }
-            return;
-          }
-          if (e.pointerId !== this.drag.id) return;
-          const dx = e.clientX - this.drag.x,
-            dy = e.clientY - this.drag.y;
-          const mode = this.drag.mode === "pan" || e.shiftKey ? "pan" : "orbit";
-          this.drag = {
-            id: e.pointerId,
-            x: e.clientX,
-            y: e.clientY,
-            distance: this.drag.distance + Math.hypot(dx, dy),
-            mode,
-          };
-          if (mode === "pan") this.camera.pan(dx, dy, this.height);
-          else this.camera.orbit(dx, dy);
-          this.power.interact();
-        },
-        options,
-      );
-      canvas.addEventListener(
-        "pointerleave",
-        () => {
-          if (this.hoverFrame !== null) {
-            cancelAnimationFrame(this.hoverFrame);
-            this.hoverFrame = null;
-          }
-          this.highlight(null);
-        },
-        options,
-      );
-      canvas.addEventListener(
-        "pointercancel",
-        (e) => {
-          this.activeTouches.delete(e.pointerId);
-          if (this.activeTouches.size < 2) this.pinchDistance = null;
-          if (this.activeTouches.size === 0) this.hadMultitouch = false;
-          if (this.drag?.id === e.pointerId) {
-            this.drag = undefined;
-            canvas.style.cursor = "grab";
-          }
-        },
-        options,
-      );
-      canvas.addEventListener(
-        "lostpointercapture",
-        (e) => {
-          this.activeTouches.delete(e.pointerId);
-          if (this.activeTouches.size < 2) this.pinchDistance = null;
-          if (this.activeTouches.size === 0) this.hadMultitouch = false;
-          if (this.drag?.id === e.pointerId) {
-            this.drag = undefined;
-            canvas.style.cursor = "grab";
-          }
-        },
-        options,
-      );
-      canvas.addEventListener(
-        "pointerup",
-        (e) => {
-          if (e.pointerType === "touch") {
-            this.activeTouches.delete(e.pointerId);
-            if (this.activeTouches.size < 2) this.pinchDistance = null;
-            if (this.hadMultitouch) {
-              this.drag = undefined;
-              canvas.style.cursor = "grab";
-              if (this.activeTouches.size === 0) this.hadMultitouch = false;
-              return;
-            }
-          }
-          if (!this.drag || this.drag.id !== e.pointerId) return;
-          const wasOrbit = this.drag.mode === "orbit" && e.button === 0;
-          const click =
-            wasOrbit &&
-            this.drag.distance +
-              Math.hypot(e.clientX - this.drag.x, e.clientY - this.drag.y) <
-              5;
-          this.drag = undefined;
-          canvas.style.cursor = "grab";
-          if (!click) return;
-          const hit = this.hitAt(e.clientX, e.clientY);
-          if (hit?.kind === "pocket") this.events.pocket?.(hit.target);
-          else if (this.detail) return;
-          else if (hit?.kind === "room")
-            this.events.focus({ floor: hit.floor, room: hit.id });
-          else if (hit?.kind === "energy")
-            this.events.focus({ floor: 0, room: null });
-          else this.events.select(hit?.id ?? null);
-        },
-        options,
-      );
-      canvas.addEventListener(
-        "dblclick",
-        () => {
-          if (!this.detail && !this.state?.pocket?.suspended) this.reset();
-        },
-        options,
-      );
-      canvas.addEventListener(
-        "wheel",
-        (e) => {
-          e.preventDefault();
-          if (this.state?.pocket?.suspended) return;
-          const now = performance.now();
-          const box = this.getHostRect();
-          const ndcX =
-            box.width > 0 ? ((e.clientX - box.left) * 2) / box.width - 1 : 0;
-          const ndcY =
-            box.height > 0 ? 1 - ((e.clientY - box.top) * 2) / box.height : 0;
-          if (e.ctrlKey) {
-            this.camera.dollyAt(e.deltaY, ndcX, ndcY, 0.01);
-          } else if (e.shiftKey) {
-            const dx = e.deltaX !== 0 ? -e.deltaX : -e.deltaY;
-            const dy = e.deltaX !== 0 ? -e.deltaY : 0;
-            this.camera.pan(dx, dy, this.height);
-          } else if (
-            e.deltaMode === 0 &&
-            (e.deltaX !== 0 || now - this.lastTrackpadPan < 250)
-          ) {
-            this.lastTrackpadPan = now;
-            this.camera.pan(-e.deltaX, -e.deltaY, this.height);
-          } else {
-            this.camera.dollyAt(e.deltaY, ndcX, ndcY, 0.001);
-          }
-          this.power.interact();
-        },
-        { ...options, passive: false },
-      );
-      window.addEventListener(
-        "keydown",
-        (e) => {
-          if (!this.state?.pocket?.suspended && resetKey(e)) this.reset();
-        },
-        options,
-      );
-      window.addEventListener(
-        "scroll",
-        () => {
-          this.hostRect = null;
-        },
-        { ...options, capture: true, passive: true },
-      );
-      window.addEventListener(
-        "blur",
-        () => {
-          this.cancelDrag();
-          this.power.blur(true);
-        },
-        options,
-      );
-      window.addEventListener("focus", () => this.power.blur(false), options);
-      document.addEventListener("visibilitychange", this.measure, options);
-      this.resize = new ResizeObserver((entries = []) => {
-        if (!entries.length || entries.some((entry) => entry.target === host))
-          this.measure();
-        if (!this.pinOverlay.size) return;
-        // Cache HTML measurements on resize, never force layout in the render loop.
-        this.measureControls();
-        this.pinOverlay.recordResize(entries);
-        this.power.invalidate();
-      });
-      this.resize.observe(host);
-      if (typeof IntersectionObserver !== "undefined") {
-        this.observer = new IntersectionObserver((entries) => {
-          this.intersecting = !!entries.at(-1)?.isIntersecting;
-          this.measure();
-        });
-        this.observer.observe(host);
-      }
-      this.measure();
+      this.bindDom();
     } catch (error) {
       this.dispose();
       throw error;
     }
   }
 
-  private touchSpan() {
-    if (this.activeTouches.size < 2) return null;
-    let first: { x: number; y: number } | undefined;
-    let second: { x: number; y: number } | undefined;
-    for (const pt of this.activeTouches.values()) {
-      if (!first) first = pt;
-      else {
-        second = pt;
-        break;
-      }
+  private cancelWarmup() {
+    if (this.warmupHandle === null) return;
+    const handle = this.warmupHandle;
+    const usesIdle = this.warmupUsesIdle;
+    this.warmupHandle = null;
+    this.warmupUsesIdle = false;
+    if (usesIdle && typeof window.cancelIdleCallback === "function") {
+      window.cancelIdleCallback(handle);
+    } else {
+      window.clearTimeout(handle);
     }
-    if (!first || !second) return null;
-    return {
-      distance: Math.hypot(second.x - first.x, second.y - first.y),
-      midX: (first.x + second.x) * 0.5,
-      midY: (first.y + second.y) * 0.5,
+  }
+
+  private scheduleWarmup() {
+    if (
+      this.shadersWarmed ||
+      this.warmupHandle !== null ||
+      this.closed ||
+      this.parked ||
+      !this.renderer ||
+      !this.world
+    ) {
+      return;
+    }
+    const run = () => {
+      this.warmupHandle = null;
+      this.warmupUsesIdle = false;
+      if (this.closed || this.parked || this.lost || !this.renderer) return;
+      this.shadersWarmed = true;
+      this.backdrop.warmup(this.renderer, this.scene, this.camera.current);
+      if (typeof this.renderer.compileAsync === "function") {
+        void this.renderer
+          .compileAsync(this.scene, this.camera.current)
+          .catch(() => {});
+      }
     };
+    if (typeof window.requestIdleCallback === "function") {
+      this.warmupUsesIdle = true;
+      this.warmupHandle = window.requestIdleCallback(run, { timeout: 600 });
+    } else {
+      this.warmupUsesIdle = false;
+      this.warmupHandle = window.setTimeout(run, 120);
+    }
+  }
+
+  private bindDom() {
+    const renderer = this.renderer;
+    if (!renderer) return;
+    const host = this.host;
+    const canvas = renderer.domElement;
+    host.append(canvas);
+    this.abort = new AbortController();
+    const options = { signal: this.abort.signal };
+    canvas.addEventListener(
+      "webglcontextlost",
+      (event) => {
+        event.preventDefault();
+        if (this.lost) return;
+        this.lost = true;
+        this.shadersWarmed = false;
+        this.cancelWarmup();
+        this.cancelDrag();
+        this.power.show(false);
+        this.recovery = window.setTimeout(this.fail, 10000);
+      },
+      options,
+    );
+    canvas.addEventListener(
+      "webglcontextrestored",
+      () => {
+        if (!this.lost) return;
+        window.clearTimeout(this.recovery);
+        try {
+          this.reflect(renderer);
+          this.backdrop.dispose();
+          this.shadersWarmed = false;
+          this.shadowDirty = true;
+          this.lost = false;
+          this.measure();
+        } catch {
+          this.fail();
+        }
+      },
+      options,
+    );
+    this.pointerInput.bind(canvas, this.abort.signal);
+    window.addEventListener(
+      "keydown",
+      (e) => {
+        if (!this.parked && !this.state?.pocket?.suspended && resetKey(e))
+          this.reset();
+      },
+      options,
+    );
+    window.addEventListener(
+      "scroll",
+      () => {
+        this.hostRect = null;
+      },
+      { ...options, capture: true, passive: true },
+    );
+    window.addEventListener(
+      "blur",
+      () => {
+        this.cancelDrag();
+        this.power.blur(true);
+      },
+      options,
+    );
+    window.addEventListener("focus", () => this.power.blur(false), options);
+    document.addEventListener("visibilitychange", this.measure, options);
+    this.resize = new ResizeObserver((entries = []) => {
+      if (!entries.length || entries.some((entry) => entry.target === host))
+        this.measure();
+      if (!this.pinOverlay.size) return;
+      // Cache HTML measurements on resize, never force layout in the render loop.
+      this.measureControls();
+      this.pinOverlay.recordResize(entries);
+      this.power.invalidate();
+    });
+    this.resize.observe(host);
+    if (typeof IntersectionObserver !== "undefined") {
+      this.observer = new IntersectionObserver((entries) => {
+        this.intersecting = !!entries.at(-1)?.isIntersecting;
+        this.measure();
+      });
+      this.observer.observe(host);
+    }
+    this.measure();
+  }
+
+  /**
+   * Suspend the live 3D stage at 0 FPS when switching to 2D views inside
+   * `/studio` while keeping the WebGL2 context, PMREM, shaders, and Crew warm.
+   */
+  park() {
+    if (this.closed || this.parked) return;
+    this.parked = true;
+    this.cancelWarmup();
+    this.cancelDrag();
+    this.power.show(false);
+    this.abort.abort();
+    this.observer?.disconnect();
+    this.observer = undefined;
+    this.resize?.disconnect();
+    this.resize = undefined;
+    this.backdrop.release();
+    this.cues.clear();
+    this.pinOverlay.clear();
+    this.controlBounds = [];
+    this.peek = null;
+    this.hover = null;
+    this.hostRect = null;
+    this.renderer?.domElement.remove();
+  }
+
+  /**
+   * Reattach a parked 3D stage onto a newly mounted Tower host with zero
+   * WebGL context recreation or shader recompilation.
+   */
+  attach(newHost: HTMLDivElement, newEvents: Events) {
+    if (this.closed) return;
+    this.parked = false;
+    this.host = newHost;
+    this.events = newEvents;
+    this.intersecting = true;
+    this.pinOverlay = new PinOverlay(newEvents.overflow);
+    this.state = undefined;
+    this.bindDom();
+    this.power.interact();
+    this.scheduleWarmup();
   }
 
   private cancelDrag() {
-    this.drag = undefined;
-    this.activeTouches.clear();
-    this.pinchDistance = null;
-    this.hadMultitouch = false;
-    if (this.renderer) this.renderer.domElement.style.cursor = "grab";
+    this.pointerInput.cancel(this.renderer?.domElement);
   }
 
   private getHostRect(): CachedRect {
@@ -636,6 +510,7 @@ export class AgentTowerStageController {
     this.hostRect = null;
     const visible =
       !this.closed &&
+      !this.parked &&
       !this.lost &&
       !this.state?.pocket?.suspended &&
       !document.hidden &&
@@ -680,18 +555,18 @@ export class AgentTowerStageController {
   updateScene(input: SceneInput) {
     const old = this.state;
     this.state = input;
-    if (
-      old?.controls?.length !== input.controls?.length ||
-      input.controls?.some(
-        (control, index) => control !== old?.controls?.[index],
-      )
-    ) {
+    const controlsChanged =
+      (old?.controls?.length ?? 0) !== (input.controls?.length ?? 0) ||
+      Boolean(
+        input.controls?.some(
+          (control, index) => control !== old?.controls?.[index],
+        ),
+      );
+    if (controlsChanged) {
       for (const el of old?.controls ?? []) this.resize?.unobserve(el);
       for (const el of input.controls ?? []) this.resize?.observe(el);
+      if (!input.pocket?.suspended) this.measureControls();
     }
-    // A panel can move or disappear without resizing any surviving element.
-    if (old?.controls !== input.controls && !input.pocket?.suspended)
-      this.measureControls();
     if (!!input.pocket?.suspended !== !!old?.pocket?.suspended) this.measure();
     this.cues.observe(
       this.power.state() === "hidden" ? undefined : old,
@@ -699,19 +574,25 @@ export class AgentTowerStageController {
       performance.now(),
     );
     if (old?.pocket?.closeup !== input.pocket?.closeup) this.hover = null;
-    const changed =
-      old?.plan.structureSignature !== input.plan.structureSignature;
-    this.dirty ||=
-      changed ||
-      old?.simple !== input.simple ||
-      old?.theme !== input.theme ||
-      old?.season !== input.season ||
-      litWindows(old.day) !== litWindows(input.day);
+    const prevStructSig =
+      old?.plan.structureSignature ?? this.world?.structureSignature;
+    const prevSimple = old?.simple ?? this.world?.simple;
+    const prevTheme = old?.theme ?? this.world?.theme;
+    const prevSeason = old?.season ?? this.world?.season;
+    const prevNight = old ? litWindows(old.day) : this.world?.night;
+    const nextNight = litWindows(input.day);
+    const changed = prevStructSig !== input.plan.structureSignature;
+    this.dirty ||= !this.world || changed || prevSimple !== input.simple;
+    if (!this.dirty && prevTheme !== input.theme) this.themeDirty = true;
+    if (!this.dirty && !this.themeDirty) {
+      if (prevSeason !== input.season) this.seasonDirty = true;
+      if (prevNight !== nextNight) this.nightDirty = true;
+    }
     this.camera.perspective = input.perspective;
     const focusChanged =
       changed ||
       old?.focus.room !== input.focus.room ||
-      old.focus.floor !== input.focus.floor;
+      old?.focus.floor !== input.focus.floor;
     if (focusChanged) {
       this.camera.reset(input.focus);
       this.shadowDirty = true;
@@ -723,18 +604,25 @@ export class AgentTowerStageController {
     const modeChanged =
       (old?.characterMode ?? "bots") !== (input.characterMode ?? "bots");
     const stowedChanged = old?.stowed !== input.stowed;
+    const visualRebuild =
+      this.dirty || this.themeDirty || this.seasonDirty || this.nightDirty;
     const urgentVisualChange =
+      visualRebuild ||
       slotStateChanged ||
       focusChanged ||
       modeChanged ||
       stowedChanged ||
       old?.selected !== input.selected ||
-      old?.pocket?.closeup !== input.pocket?.closeup;
+      old?.pocket?.closeup !== input.pocket?.closeup ||
+      old?.day !== input.day ||
+      old?.quota !== input.quota;
     this.power.invalidate(input.reduce);
     if (urgentVisualChange && !input.reduce) {
       this.power.wake();
+    } else if (visualRebuild && input.reduce) {
+      this.power.wake();
     }
-    if (modeChanged || stowedChanged) this.shadowDirty = true;
+    if (modeChanged || stowedChanged || visualRebuild) this.shadowDirty = true;
     this.pendingData ||= old?.plan !== input.plan || modeChanged;
   }
   private refresh(input: SceneInput) {
@@ -764,24 +652,81 @@ export class AgentTowerStageController {
       plaque.userData.signature = signature;
     }
   }
-  private rebuild(input: SceneInput) {
-    this.clearWorld();
-    this.rebuilds++;
+  private drainPendingCleanup() {
+    if (this.pendingCleanup.length === 0) return;
+    const tasks = this.pendingCleanup;
+    this.pendingCleanup = [];
+    for (const cleanup of tasks) cleanup();
+  }
+  private rebuildTheme(input: SceneInput) {
+    const w = this.world;
+    if (!w) {
+      this.rebuild(input);
+      return;
+    }
     const { theme, plan, season, day, simple } = input;
-    const root = new T.Group(),
-      screens = new Screens();
-    this.scene.add(root);
+    const night = litWindows(day);
+    // Detach displays/figurines before replacing the themed shell.
+    if (w.display.root.parent) w.display.root.removeFromParent();
+    w.floorFigurines.detachAll();
+    // Defer disposal of the previous shell/outside until immediately after the
+    // next render so Three.js's programCache keeps shader refcounts > 0 across
+    // the swap and avoids synchronous D3D11/WebGL shader recompilation.
+    const oldShell = w.shell;
+    const oldOutside = w.outside;
+    const oldCabinet = w.tower.cabinet;
+    oldShell.removeFromParent();
+    oldOutside.removeFromParent();
+    this.pendingCleanup.push(() => {
+      oldCabinet.dispose();
+      disposeTree(oldShell);
+      disposeTree(oldOutside);
+    });
+
     const outside = new T.Group();
-    root.add(outside);
-    const weather = environment(outside, plan, theme, season, litWindows(day));
+    const shell = new T.Group();
+    w.root.add(outside, shell);
+    const weather = environment(outside, plan, theme, season, night);
     const invalidate = () => {
       this.shadowDirty = true;
       this.power.invalidate();
     };
-    const tower = buildTower(root, plan, theme, simple, screens, invalidate);
+    const tower = buildTower(shell, plan, theme, simple, w.screens, invalidate);
+    w.outside = outside;
+    w.shell = shell;
+    w.weather = weather;
+    w.tower = tower;
+    w.theme = theme;
+    w.season = season;
+    w.night = night;
+    w.crew.rebindTower(tower);
+    this.themeDirty = false;
+    this.seasonDirty = false;
+    this.nightDirty = false;
+    this.shadowDirty = true;
+    this.sky.set(themes[theme].sky);
+  }
+  private rebuild(input: SceneInput) {
+    this.clearWorld();
+    this.rebuilds++;
+    const { theme, plan, season, day, simple } = input;
+    const night = litWindows(day);
+    const root = new T.Group(),
+      screens = new Screens();
+    this.scene.add(root);
+    const outside = new T.Group();
+    const shell = new T.Group();
+    const crewRoot = new T.Group();
+    root.add(outside, shell, crewRoot);
+    const weather = environment(outside, plan, theme, season, night);
+    const invalidate = () => {
+      this.shadowDirty = true;
+      this.power.invalidate();
+    };
+    const tower = buildTower(shell, plan, theme, simple, screens, invalidate);
     const figureCache = (this.figureCache ??= acquireSharedFigureCache());
     const crew = new Crew(
-      root,
+      crewRoot,
       this.models,
       tower,
       screens,
@@ -793,6 +738,8 @@ export class AgentTowerStageController {
     );
     this.world = {
       root,
+      shell,
+      crewRoot,
       weather,
       tower,
       crew,
@@ -801,10 +748,19 @@ export class AgentTowerStageController {
       outside,
       screens,
       effects: new Effects(root, () => this.power.invalidate()),
+      structureSignature: plan.structureSignature,
+      simple,
+      theme,
+      season,
+      night,
     };
     this.dirty = false;
+    this.themeDirty = false;
+    this.seasonDirty = false;
+    this.nightDirty = false;
     this.shadowDirty = true;
     this.sky.set(themes[theme].sky);
+    this.scheduleWarmup();
   }
   private hitAt(clientX: number, clientY: number): Hit | undefined {
     const w = this.world;
@@ -887,11 +843,29 @@ export class AgentTowerStageController {
       ? w.tower.desks.get(this.state.selected)
       : undefined;
     if (desk && desk.cup.parent?.visible) {
-      const deskStand =
-        w.floorFigurines.getStand(this.state.selected!) ?? w.display.stand;
-      const toy = hitObject(desk.cup.visible ? desk.cup : deskStand);
-      if (toy && toy.distance < nearest)
-        return { kind: "pocket", target: "desk" };
+      if (desk.cup.visible) {
+        const selectedSlot = w.crew.people.get(this.state.selected!)?.slot;
+        if (selectedSlot) {
+          sphere.center.set(
+            desk.cup.position.x - 0.53,
+            elevation(selectedSlot.floor) + 1.18,
+            desk.cup.position.z + 0.82,
+          );
+          sphere.radius = 0.26;
+          if (
+            this.ray.ray.intersectSphere(sphere, intersection) &&
+            intersection.distanceTo(this.ray.ray.origin) < nearest
+          ) {
+            return { kind: "pocket", target: "desk" };
+          }
+        }
+      } else {
+        const deskStand =
+          w.floorFigurines.getStand(this.state.selected!) ?? w.display.stand;
+        const toy = hitObject(deskStand);
+        if (toy && toy.distance < nearest)
+          return { kind: "pocket", target: "desk" };
+      }
     }
     if (w.tower.floors[1]?.visible) {
       const first = hitObject(cabinet.wide);
@@ -951,14 +925,32 @@ export class AgentTowerStageController {
   private tick(now: number) {
     if (
       this.closed ||
+      this.parked ||
       document.hidden ||
       this.power.state(now) === "hidden" ||
       !this.state
     )
       return;
     const input = this.state;
-    if (this.dirty) this.rebuild(input);
-    else if (this.pendingData) this.refresh(input);
+    if (this.dirty) {
+      this.rebuild(input);
+    } else if (this.themeDirty) {
+      this.rebuildTheme(input);
+      if (this.pendingData) this.refresh(input);
+    } else {
+      if (this.seasonDirty && this.world) {
+        this.world.weather.setSeason(input.season);
+        this.world.season = input.season;
+        this.seasonDirty = false;
+      }
+      if (this.nightDirty && this.world) {
+        const night = litWindows(input.day);
+        this.world.weather.setNight(night);
+        this.world.night = night;
+        this.nightDirty = false;
+      }
+      if (this.pendingData) this.refresh(input);
+    }
     this.pendingData = false;
     const world = this.world!;
     const { plan, day, quota, focus, reduce, selected, online } = input;
@@ -1011,6 +1003,7 @@ export class AgentTowerStageController {
       seat?.state === "conference" ? undefined : input.pocket?.figure,
     );
     if (before !== display.stand.visible) this.shadowDirty = true;
+    tower.syncCups();
     const dt = Math.min(0.1, (now - this.last) / 1000);
     this.last = now;
     this.clock += reduce ? 0 : dt;
@@ -1107,13 +1100,14 @@ export class AgentTowerStageController {
       sign.scale.setScalar(id === focus.room ? 1.08 : 1);
     }
     world.weather.value = t;
-    // Skip 1024x432 monitor atlas uploads in distant overview when screens are tiny.
+    // Skip 1024x432 monitor atlas uploads & back monitor draws in distant overview.
     const screensVisible =
       !!this.peek ||
       !!detail ||
       focus.floor !== null ||
       this.camera.zoomLevel >= 1.35 ||
       this.camera.viewSize <= 18;
+    tower.setBackScreensVisible(screensVisible);
     screens.draw(t, screensVisible);
     effects.tick(dt, crew.people.values(), reduce);
     tower.cabinet.update(
@@ -1153,13 +1147,13 @@ export class AgentTowerStageController {
       this.shadowDirty = false;
     }
     this.moving = moving;
-    this.power.setBusy(
+    const busy =
       moving ||
-        !this.camera.settled ||
-        !!effects.current ||
-        this.cues.active ||
-        skyDelta > 0.005,
-    );
+      !this.camera.settled ||
+      !!effects.current ||
+      this.cues.active ||
+      skyDelta > 0.005;
+    this.power.setBusy(busy);
     this.tether(detail ? null : (this.hover ?? selected));
     if (this.peek && selected)
       screens.peek(this.peek, crew.people.get(selected)?.channel ?? 0);
@@ -1189,6 +1183,7 @@ export class AgentTowerStageController {
       this.backdrop.release();
       this.renderer!.render(this.scene, c);
     }
+    this.drainPendingCleanup();
   }
   bind(key: string, pin: HTMLElement | null) {
     this.pinOverlay.bind(key, pin, this.resize);
@@ -1233,6 +1228,7 @@ export class AgentTowerStageController {
     };
   }
   private clearWorld() {
+    this.drainPendingCleanup();
     this.backdrop.release();
     this.pinOverlay.resetOverflow();
     const w = this.world;
@@ -1253,17 +1249,16 @@ export class AgentTowerStageController {
   dispose() {
     if (this.closed) return;
     this.closed = true;
+    this.parked = false;
+    this.cancelWarmup();
     window.clearTimeout(this.recovery);
-    if (this.hoverFrame !== null) {
-      cancelAnimationFrame(this.hoverFrame);
-      this.hoverFrame = null;
-    }
     this.cancelDrag();
     this.power.show(false);
     this.abort.abort();
     this.observer?.disconnect();
     this.resize?.disconnect();
     this.clearWorld();
+    this.drainPendingCleanup();
     this.backdrop.dispose();
     this.models.dispose();
     if (this.figureCache) {
@@ -1272,9 +1267,14 @@ export class AgentTowerStageController {
     }
     disposeTree(this.scene);
     this.reflections?.dispose();
-    this.renderer?.domElement.remove();
+    const canvas = this.renderer?.domElement;
     this.renderer?.dispose();
     this.renderer?.forceContextLoss();
+    if (canvas) {
+      canvas.width = 0;
+      canvas.height = 0;
+      canvas.remove();
+    }
     this.pinOverlay.clear();
   }
 }

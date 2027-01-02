@@ -80,7 +80,7 @@ vi.mock("../figure-model", () => ({
   releaseSharedFigureCache: releaseSharedFigureCacheMock,
 }));
 
-import { createTurntable } from "./turntable";
+import { createTurntable, disposePooledTurntable } from "./turntable";
 
 interface Deferred<TValue> {
   readonly promise: Promise<TValue>;
@@ -248,5 +248,79 @@ describe("createTurntable(..., { useSharedCache: true }) concurrency and ref-cou
     expect(lateInstance.releaseMock).toHaveBeenCalledTimes(1);
     expect(sceneInstances[0]!.children).not.toContain(lateInstance.root);
     expect(releaseSharedFigureCacheMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("reuses a single pooled WebGLRenderer across open/close cycles and severs detached canvas from closing host", async () => {
+    const appendChildren: unknown[] = [];
+    const removeMock = vi.fn(() => {
+      appendChildren.length = 0;
+    });
+    const mockGl = {
+      isContextLost: vi.fn(() => false),
+    } as unknown as WebGL2RenderingContext;
+    const mockPooledCanvas = {
+      addEventListener: vi.fn(),
+      className: "",
+      clientHeight: 180,
+      clientWidth: 260,
+      getContext: vi.fn((type: string) => (type === "webgl2" ? mockGl : null)),
+      height: 180,
+      remove: removeMock,
+      removeEventListener: vi.fn(),
+      width: 260,
+    };
+    const makeHost = () =>
+      ({
+        append: vi.fn((child: unknown) => {
+          appendChildren.push(child);
+        }),
+        clientHeight: 180,
+        clientWidth: 260,
+        ownerDocument: {
+          createElement: vi.fn(() => mockPooledCanvas),
+        },
+      }) as unknown as HTMLElement;
+
+    const instA = makeFigureInstance("band_01");
+    const instB = makeFigureInstance("beat_12");
+    instantiateMock.mockResolvedValueOnce(instA).mockResolvedValueOnce(instB);
+
+    try {
+      const host1 = makeHost();
+      const t1 = createTurntable(host1, vi.fn(), {
+        pooled: true,
+        useSharedCache: true,
+      });
+      await t1.show("band_01", 18, new AbortController().signal);
+      expect(rendererInstances).toHaveLength(1);
+      expect(appendChildren).toHaveLength(1);
+
+      // Closing first popover detaches pooled canvas without destroying WebGL2.
+      t1.dispose();
+      expect(instA.releaseMock).toHaveBeenCalledTimes(1);
+      expect(removeMock).toHaveBeenCalledTimes(1);
+      expect(appendChildren).toHaveLength(0);
+      expect(rendererInstances[0]!.dispose).toHaveBeenCalledTimes(0);
+
+      // Re-opening second popover reuses the exact same pooled WebGLRenderer.
+      const host2 = makeHost();
+      const t2 = createTurntable(host2, vi.fn(), {
+        pooled: true,
+        useSharedCache: true,
+      });
+      await t2.show("beat_12", 24, new AbortController().signal);
+      expect(rendererInstances).toHaveLength(1);
+      expect(appendChildren).toHaveLength(1);
+
+      t2.dispose();
+      expect(instB.releaseMock).toHaveBeenCalledTimes(1);
+      expect(removeMock).toHaveBeenCalledTimes(2);
+    } finally {
+      disposePooledTurntable();
+    }
+    expect(rendererInstances[0]!.dispose).toHaveBeenCalledTimes(1);
+    expect(rendererInstances[0]!.forceContextLoss).toHaveBeenCalledTimes(1);
+    expect(mockPooledCanvas.width).toBe(0);
+    expect(mockPooledCanvas.height).toBe(0);
   });
 });

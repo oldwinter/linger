@@ -2,7 +2,6 @@ import { useQueryClient } from "@tanstack/react-query";
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import { tenantRoomsQueryOptions } from "@/features/rooms/bootstrap-queries";
-import { roomMessageSender } from "@/features/rooms/chat/room-message-sender";
 import { createTeamHubIdempotencyKey } from "@/features/teamhub/teamhub-client";
 import { useOptionalTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type {
@@ -587,6 +586,8 @@ export function useStudioWhip({
         }
 
         const payload = buildWhipNudgePayload(agent, resolution, tenantId, t);
+        const { roomMessageSender } =
+          await import("@/features/rooms/chat/room-message-sender");
         const sender = roomMessageSender(runtime.client);
 
         await sender.createMessage({

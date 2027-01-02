@@ -1,4 +1,11 @@
-import { type CSSProperties, useEffect, useMemo, useState } from "react";
+import {
+  type CSSProperties,
+  type ReactNode,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { Link } from "react-router";
 
 import { useT } from "@/i18n/use-translation";
@@ -31,6 +38,90 @@ function computeFlightTiming(
     delaySec: -(phase * durationSec),
     durationSec,
   };
+}
+
+function buildQuadBezierKeyframes(
+  geo: HandoffLaneGeometry,
+  scale = 1,
+  rotate = true,
+): Keyframe[] {
+  const steps = 16;
+  const frames: Keyframe[] = [];
+  for (let i = 0; i <= steps; i++) {
+    const t = i / steps;
+    const p = evalQuadBezier(geo.start, geo.control, geo.end, t);
+    const deg = rotate
+      ? (evalQuadBezierTangentRad(geo.start, geo.control, geo.end, t) * 180) /
+        Math.PI
+      : 0;
+    const rot = rotate ? ` rotate(${deg.toFixed(1)}deg)` : "";
+    const scl = scale !== 1 ? ` scale(${scale})` : "";
+    frames.push({
+      transform: `translate3d(${p.x.toFixed(1)}px, ${p.y.toFixed(1)}px, 0) translate(-50%, -50%)${rot}${scl}`,
+    });
+  }
+  return frames;
+}
+
+/**
+ * GPU-composited motion element driven by Web Animations API `transform`
+ * keyframes sampled along the quadratic Bézier curve so live paper-plane
+ * flights run with zero per-frame Blink layout or main-thread style recalc.
+ */
+function CompositedFlightElement({
+  children,
+  className,
+  delaySec,
+  durationSec,
+  geo,
+  paused,
+  rotate,
+  scale = 1,
+  style,
+  testId,
+}: {
+  readonly children?: ReactNode;
+  readonly className: string;
+  readonly delaySec: number;
+  readonly durationSec: number;
+  readonly geo: HandoffLaneGeometry;
+  readonly paused: boolean;
+  readonly rotate: boolean;
+  readonly scale?: number;
+  readonly style?: CSSProperties;
+  readonly testId?: string;
+}) {
+  const ref = useRef<HTMLDivElement>(null);
+  const animRef = useRef<Animation | null>(null);
+
+  useEffect(() => {
+    const el = ref.current;
+    if (!el || typeof el.animate !== "function") return;
+    const anim = el.animate(buildQuadBezierKeyframes(geo, scale, rotate), {
+      delay: delaySec * 1000,
+      duration: durationSec * 1000,
+      easing: "linear",
+      iterations: Number.POSITIVE_INFINITY,
+    });
+    animRef.current = anim;
+    return () => {
+      anim.cancel();
+      animRef.current = null;
+    };
+  }, [delaySec, durationSec, geo, rotate, scale]);
+
+  useEffect(() => {
+    const anim = animRef.current;
+    if (!anim) return;
+    if (paused) anim.pause();
+    else anim.play();
+  }, [delaySec, durationSec, geo, paused, rotate, scale]);
+
+  return (
+    <div className={className} data-testid={testId} ref={ref} style={style}>
+      {children}
+    </div>
+  );
 }
 
 export interface HandoffCardBounds {
@@ -380,7 +471,7 @@ export function StudioHandoffOverlay({
         preserveAspectRatio="none"
         viewBox={`0 0 ${safeWidth} ${safeHeight}`}
       >
-        {resolvedLanes.map((lane, visualIdx) => {
+        {resolvedLanes.map((lane) => {
           const isLive = lane.edge.kind === "recent_handoff";
           const isPinned = activeLaneIndex === lane.edgeIndex;
           const isSelected = effectiveLaneIndex === lane.edgeIndex;
@@ -391,10 +482,6 @@ export function StudioHandoffOverlay({
           const isLowKeyProtocol =
             !isLive && laneMode === "smart" && !isConnected && !isSelected;
           const isProminent = isSelected || isConnected || laneMode === "xray";
-
-          const speedHz = isSelected ? 0.08 : 0.24 + lane.heat * 0.22;
-          const planeTiming = computeFlightTiming(visualIdx, speedHz);
-          const motionPath = `path("${lane.geo.pathD}")`;
 
           const laneOpacity = isDimmed
             ? 0.12
@@ -487,71 +574,110 @@ export function StudioHandoffOverlay({
                 />
               ) : null}
 
-              {/* Live paper-plane flight + subtle trail + target landing ripple */}
+              {/* Target landing ripple (0-layout SVG transform animation) */}
               {isLive && !reducedMotion ? (
-                <>
-                  {PAPER_PLANE_TAIL_LAGS.map((lag, dotIdx) => {
-                    const tailTiming = computeFlightTiming(
-                      visualIdx,
-                      speedHz,
-                      lag,
-                    );
-                    return (
-                      <circle
-                        className="live-studio-handoff-tail live-studio-paper-plane-motion"
-                        cx={0}
-                        cy={0}
-                        key={`tail-${dotIdx}`}
-                        opacity={0.68 - dotIdx * 0.2}
-                        r={2.5 - dotIdx * 0.55}
-                        style={
-                          {
-                            "--handoff-flight-delay": `${tailTiming.delaySec.toFixed(3)}s`,
-                            "--handoff-flight-dur": `${tailTiming.durationSec.toFixed(3)}s`,
-                            offsetPath: motionPath,
-                          } as CSSProperties
-                        }
-                      />
-                    );
-                  })}
-                  <g
-                    className="live-studio-paper-plane-motion"
-                    data-testid="handoff-paper-plane"
-                    style={
-                      {
-                        "--handoff-flight-delay": `${planeTiming.delaySec.toFixed(3)}s`,
-                        "--handoff-flight-dur": `${planeTiming.durationSec.toFixed(3)}s`,
-                        offsetPath: motionPath,
-                      } as CSSProperties
-                    }
-                  >
-                    <g transform={isSelected ? "scale(1.2)" : undefined}>
-                      <polygon
-                        className="live-studio-paper-plane-wing"
-                        points="9,0 -6,-5.2 -3.2,0 -6,5.2"
-                        strokeLinejoin="round"
-                      />
-                      <line
-                        className="live-studio-paper-plane-fold"
-                        x1="-3.2"
-                        x2="7.5"
-                        y1="0"
-                        y2="0"
-                      />
-                    </g>
-                  </g>
-                  <circle
-                    className="live-studio-ripple-ring"
-                    cx={lane.geo.end.x}
-                    cy={lane.geo.end.y}
-                    r="14"
-                  />
-                </>
+                <circle
+                  className="live-studio-ripple-ring"
+                  cx={lane.geo.end.x}
+                  cy={lane.geo.end.y}
+                  r="14"
+                />
               ) : null}
             </g>
           );
         })}
       </svg>
+
+      {/* Compositor-threaded HTML flight layer for live paper planes + trail
+          dots: uses transform-only Web Animations along the exact Bézier path
+          so flying planes never trigger Blink layout or style recalcs. */}
+      {!reducedMotion &&
+      resolvedLanes.some((lane) => lane.edge.kind === "recent_handoff") ? (
+        <div
+          aria-hidden="true"
+          className="live-studio-handoff-flight-layer"
+          data-paused={animationsPaused ? "true" : "false"}
+        >
+          {resolvedLanes.map((lane, visualIdx) => {
+            if (lane.edge.kind !== "recent_handoff") return null;
+            const isSelected = effectiveLaneIndex === lane.edgeIndex;
+            const isConnected = connectedEdgeIndices.has(lane.edgeIndex);
+            const isDimmed =
+              (spotlightActive && !isConnected && !isSelected) ||
+              (effectiveLaneIndex !== null && !isSelected);
+            const speedHz = isSelected ? 0.08 : 0.24 + lane.heat * 0.22;
+            const planeTiming = computeFlightTiming(visualIdx, speedHz);
+            const laneOpacity = isDimmed
+              ? 0.12
+              : isSelected
+                ? 1
+                : isConnected
+                  ? 0.94
+                  : 0.42 + lane.heat * 0.24;
+            const laneKey = `${lane.edge.from_actor_id}-${lane.edge.to_actor_id}-${lane.edgeIndex}`;
+
+            return (
+              <div key={`flight-${laneKey}`} style={{ opacity: laneOpacity }}>
+                {PAPER_PLANE_TAIL_LAGS.map((lag, dotIdx) => {
+                  const tailTiming = computeFlightTiming(
+                    visualIdx,
+                    speedHz,
+                    lag,
+                  );
+                  const diameter = (2.5 - dotIdx * 0.55) * 2;
+                  return (
+                    <CompositedFlightElement
+                      className="live-studio-handoff-tail live-studio-paper-plane-motion"
+                      delaySec={tailTiming.delaySec}
+                      durationSec={tailTiming.durationSec}
+                      geo={lane.geo}
+                      key={`tail-${dotIdx}`}
+                      paused={animationsPaused}
+                      rotate={false}
+                      style={{
+                        height: `${diameter}px`,
+                        opacity: 0.68 - dotIdx * 0.2,
+                        width: `${diameter}px`,
+                      }}
+                    />
+                  );
+                })}
+                <CompositedFlightElement
+                  className="live-studio-paper-plane-motion live-studio-paper-plane-node"
+                  delaySec={planeTiming.delaySec}
+                  durationSec={planeTiming.durationSec}
+                  geo={lane.geo}
+                  paused={animationsPaused}
+                  rotate
+                  scale={isSelected ? 1.2 : 1}
+                  testId="handoff-paper-plane"
+                >
+                  <svg
+                    aria-hidden="true"
+                    className="overflow-visible"
+                    height="14"
+                    viewBox="-9.5 -7 19 14"
+                    width="19"
+                  >
+                    <polygon
+                      className="live-studio-paper-plane-wing"
+                      points="9,0 -6,-5.2 -3.2,0 -6,5.2"
+                      strokeLinejoin="round"
+                    />
+                    <line
+                      className="live-studio-paper-plane-fold"
+                      x1="-3.2"
+                      x2="7.5"
+                      y1="0"
+                      y2="0"
+                    />
+                  </svg>
+                </CompositedFlightElement>
+              </div>
+            );
+          })}
+        </div>
+      ) : null}
 
       {/* Accessible native <button> midpoint hotspots (>= 36x36px) & X-Ray micro-tags,
           each paired with its Living Flight Pill inside a shared focus container so

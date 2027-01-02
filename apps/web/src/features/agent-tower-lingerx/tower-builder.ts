@@ -1,4 +1,5 @@
 import * as T from "three";
+import { mergeGeometries } from "three/examples/jsm/utils/BufferGeometryUtils.js";
 import { Batch, disposeTree, plane, surface, texture } from "./geometry";
 import {
   gardenTree,
@@ -8,7 +9,7 @@ import {
   type Palette,
 } from "./environment";
 import { rise, type Plan, type Suite, type State, type Slot } from "./plan";
-import { Screens } from "./screens";
+import { applyScreenChannelUv, Screens } from "./screens";
 import { Cabinet } from "./pocket/scene/cabinet";
 
 const ivory = "#fff1d9",
@@ -90,25 +91,69 @@ function sofa(b: Batch, x: number, z: number, p: Palette) {
     );
   }
 }
-function chair(parent: T.Group, x: number, z: number, p: Palette) {
-  const group = new T.Group();
-  parent.add(group);
-  group.position.set(x, 0, z);
-  const b = new Batch(group);
-  b.tube(0, 0.38, 0, 0.11, 0.62, ink, "brass");
-  for (let i = 0; i < 5; i++)
-    b.rod(
-      [0, 0.19, 0],
-      [0.54 * Math.cos(i * 1.257), 0.1, 0.54 * Math.sin(i * 1.257)],
-      0.053,
-      ink,
-    );
-  b.box(0, 0.68, 0, 1.19, 0.24, 1.08, p.cloth, 0.11);
-  b.box(0, 1.08, -0.49, 1.23, 1.18, 0.22, p.cloth, 0.1);
-  b.finish();
-  return group;
+export interface DeskChairHandle {
+  readonly position: T.Vector3;
+  readonly rotation: { y: number };
+  sync: () => void;
 }
-function desk(b: Batch, s: Slot, p: Palette, screens: Screens, index: number) {
+
+export interface DeskEntry {
+  readonly cup: T.Group;
+  readonly chair: DeskChairHandle;
+  readonly setLamp: (color: string, scale: number) => void;
+  readonly setChannel: (channel: number) => void;
+  index: number;
+}
+
+function buildMergedBatchGeometry(paint: (b: Batch) => void): T.BufferGeometry {
+  const temp = new T.Group();
+  const batch = new Batch(temp);
+  paint(batch);
+  batch.finish();
+  const geos: T.BufferGeometry[] = [];
+  temp.traverse((node) => {
+    if (node instanceof T.Mesh && node.geometry) {
+      geos.push(node.geometry);
+    }
+  });
+  const merged = geos.length === 1 ? geos[0]! : mergeGeometries(geos);
+  if (geos.length > 1) {
+    for (const g of geos) g.dispose();
+  }
+  temp.traverse((node) => {
+    if (node instanceof T.Mesh) {
+      const mats = Array.isArray(node.material)
+        ? node.material
+        : [node.material];
+      for (const m of mats) m.dispose();
+    }
+  });
+  return merged;
+}
+
+function buildChairGeometry(p: Palette): T.BufferGeometry {
+  return buildMergedBatchGeometry((b) => {
+    b.tube(0, 0.38, 0, 0.11, 0.62, ink);
+    for (let i = 0; i < 5; i++)
+      b.rod(
+        [0, 0.19, 0],
+        [0.54 * Math.cos(i * 1.257), 0.1, 0.54 * Math.sin(i * 1.257)],
+        0.053,
+        ink,
+      );
+    b.box(0, 0.68, 0, 1.19, 0.24, 1.08, p.cloth, 0.11);
+    b.box(0, 1.08, -0.49, 1.23, 1.18, 0.22, p.cloth, 0.1);
+  });
+}
+
+function buildCupGeometry(): T.BufferGeometry {
+  return buildMergedBatchGeometry((b) => {
+    b.tube(-0.53, 1.18, 0.82, 0.107, 0.22, ivory);
+    b.tube(-0.53, 1.3, 0.82, 0.088, 0.015, "#704333");
+  });
+}
+
+function deskFurniture(b: Batch, s: Slot, p: Palette) {
   const { x, z } = s;
   const color = s.lead ? p.metal : p.oak;
   b.box(x, 1, z + 0.86, 2.32, 0.14, 0.86, color, 0.068);
@@ -121,26 +166,6 @@ function desk(b: Batch, s: Slot, p: Palette, screens: Screens, index: number) {
     mz = z + 0.94;
   b.box(mx, 1.22, mz, 0.09, 0.31, 0.08, p.trim);
   b.box(mx, 1.48, mz, 0.84, 0.57, 0.1, ink, 0.048, "matte", -0.31);
-  const monitor = screens.add(
-    b.parent,
-    mx - 0.023,
-    1.48,
-    mz + 0.059,
-    0.76,
-    0.49,
-    index % 11,
-    -0.31,
-  );
-  const back = screens.add(
-    b.parent,
-    mx + 0.023,
-    1.48,
-    mz - 0.059,
-    0.76,
-    0.49,
-    index % 11,
-    Math.PI - 0.31,
-  );
   b.tube(x - 0.91, 1.15, z + 0.93, 0.14, 0.15, p.trim);
   b.rod(
     [x - 0.91, 1.14, z + 0.93],
@@ -157,28 +182,7 @@ function desk(b: Batch, s: Slot, p: Palette, screens: Screens, index: number) {
     "brass",
   );
   b.tube(x - 0.82, 1.78, z + 0.97, 0.09, 0.22, p.metal, "brass", 0.22);
-  const lamp = new T.Mesh(
-    new T.SphereGeometry(0.139, 12, 9),
-    new T.MeshBasicMaterial({ color: statusColor(s.state), toneMapped: false }),
-  );
-  lamp.position.set(x - 0.82, 1.66, z + 0.97);
-  b.parent.add(lamp);
   b.glow(x - 0.8, 1.35, z + 0.94, 1.32);
-  const cup = new T.Group();
-  cup.position.set(x, 0, z);
-  b.parent.add(cup);
-  const ceramic = new Batch(cup);
-  ceramic.tube(-0.53, 1.18, 0.82, 0.107, 0.22, ivory);
-  ceramic.tube(-0.53, 1.3, 0.82, 0.088, 0.015, "#704333");
-  ceramic.finish();
-  return {
-    cup,
-    lamp,
-    chair: chair(b.parent as T.Group, x, z, p),
-    monitor,
-    back,
-    index,
-  };
 }
 function meeting(b: Batch, s: Suite, d: number, p: Palette, war: boolean) {
   const { x, width: w } = s,
@@ -358,18 +362,17 @@ function terrace(b: Batch, w: number, d: number, p: Palette) {
     plant(b, -w + 1.2 + (i * (w * 2 - 2.4)) / 13, -d + 0.52, p, 0, 0.72);
 }
 function vault(b: Batch, w: number, p: Palette, simple: boolean) {
-  const lamps: T.Mesh<T.BoxGeometry, T.MeshBasicMaterial>[] = [];
+  const lampGeo = new T.BoxGeometry(simple ? 0.4 : 0.17, 2.73, 0.06);
+  const lampMat = new T.MeshBasicMaterial({ toneMapped: false });
+  const lampMesh = new T.InstancedMesh(lampGeo, lampMat, 10);
+  const dummy = new T.Object3D();
   for (let i = 0; i < 10; i++) {
     const x = ((i - 4.5) * (w * 2 - 2)) / 10;
     b.box(x, 1.64, -0.3, 1.2, 3.28, 1.25, p.trim, 0.1);
     b.box(x, 1.64, 0.38, 1.12, 3.18, 0.05, "#9ddaff", 0, "glass");
-    const lamp = new T.Mesh(
-      new T.BoxGeometry(simple ? 0.4 : 0.17, 2.73, 0.06),
-      new T.MeshBasicMaterial({ toneMapped: false }),
-    );
-    lamp.position.set(x - 0.29, 1.68, 0.43);
-    b.parent.add(lamp);
-    lamps.push(lamp);
+    dummy.position.set(x - 0.29, 1.68, 0.43);
+    dummy.updateMatrix();
+    lampMesh.setMatrixAt(i, dummy.matrix);
     for (let k = 0; k < 9; k++)
       b.box(
         x + 0.16,
@@ -384,6 +387,9 @@ function vault(b: Batch, w: number, p: Palette, simple: boolean) {
       );
     if (i % 2) b.glow(x, 1, 0.8, 1.74);
   }
+  lampMesh.instanceMatrix.needsUpdate = true;
+  b.parent.add(lampMesh);
+  const lamps = [lampMesh];
   const dial = new T.Mesh(
     new T.TorusGeometry(0.98, 0.09, 8, 48),
     new T.MeshBasicMaterial({ color: warm }),
@@ -411,15 +417,18 @@ export function buildTower(
     d = plan.depth / 2;
   const floors: T.Group[] = [],
     signs = new Map<string, ReturnType<typeof suite>>(),
-    desks = new Map<string, ReturnType<typeof desk>>();
+    desks = new Map<string, DeskEntry>();
   const floorDeskLayers = new Map<
     number,
     {
       layer: T.Group;
       signature: string;
-      entries: ReturnType<typeof desk>[];
+      entries: DeskEntry[];
+      backMonitors?: T.Mesh;
+      syncCups: () => void;
     }
   >();
+  let backScreensVisible = false;
   let energy: ReturnType<typeof vault> | undefined;
   const maps = {};
   const oak = surface("oak", p.oak);
@@ -473,7 +482,12 @@ export function buildTower(
       if (floor >= 2) {
         const layer = new T.Group();
         group.add(layer);
-        floorDeskLayers.set(floor, { layer, signature: "", entries: [] });
+        floorDeskLayers.set(floor, {
+          layer,
+          signature: "",
+          entries: [],
+          syncCups: () => {},
+        });
       }
     }
     b.finish();
@@ -481,7 +495,9 @@ export function buildTower(
   function syncDesks(nextPlan: Plan): boolean {
     let geometryChanged = false;
     let deskIndex = 0;
-    const nextDesks = new Map<string, ReturnType<typeof desk>>();
+    const nextDesks = new Map<string, DeskEntry>();
+    const scratchDummy = new T.Object3D();
+    const scratchColor = new T.Color();
     for (const [floor, state] of floorDeskLayers) {
       const floorSlots: Slot[] = [];
       for (const s of nextPlan.suites) {
@@ -506,22 +522,202 @@ export function buildTower(
         continue;
       }
       geometryChanged = true;
-      for (const old of state.entries) {
-        screens.remove(old.monitor);
-        screens.remove(old.back);
-      }
       for (const child of [...state.layer.children]) {
         disposeTree(child);
       }
+      state.backMonitors = undefined;
+      state.syncCups = () => {};
+
+      const count = floorSlots.length;
+      if (count === 0) {
+        state.entries = [];
+        state.signature = sig;
+        continue;
+      }
+
       // Keep desk-layer glow textures local to this layer so rebuilding one
       // floor's desks never disposes shared textures used by other floors.
       const deskBatch = new Batch(state.layer);
-      const entries: ReturnType<typeof desk>[] = [];
-      for (const slot of floorSlots) {
-        const entry = desk(deskBatch, slot, p, screens, deskIndex++);
+      const lampMesh = new T.InstancedMesh(
+        new T.SphereGeometry(0.139, 12, 9),
+        new T.MeshBasicMaterial({ color: 0xffffff, toneMapped: false }),
+        count,
+      );
+      const chairMesh = new T.InstancedMesh(
+        buildChairGeometry(p),
+        new T.MeshStandardMaterial({
+          vertexColors: true,
+          roughness: 0.62,
+          metalness: 0.14,
+        }),
+        count,
+      );
+      chairMesh.castShadow = true;
+      chairMesh.receiveShadow = true;
+      const cupMesh = new T.InstancedMesh(
+        buildCupGeometry(),
+        new T.MeshLambertMaterial({ vertexColors: true }),
+        count,
+      );
+      cupMesh.castShadow = true;
+      cupMesh.receiveShadow = true;
+
+      const frontGeos: T.BufferGeometry[] = [];
+      const backGeos: T.BufferGeometry[] = [];
+      const cupAnchors: {
+        cup: T.Group;
+        x: number;
+        z: number;
+        lastVis: boolean;
+      }[] = [];
+      const slotDeskIndices: number[] = [];
+
+      for (let i = 0; i < count; i++) {
+        const slot = floorSlots[i]!;
+        const dIndex = deskIndex++;
+        slotDeskIndices.push(dIndex);
+        deskFurniture(deskBatch, slot, p);
+
+        const mx = slot.x + 0.87,
+          mz = slot.z + 0.94;
+        const fg = new T.PlaneGeometry(0.76, 0.49);
+        fg.rotateY(-0.31);
+        fg.translate(mx - 0.023, 1.48, mz + 0.059);
+        applyScreenChannelUv(fg.getAttribute("uv"), 0, dIndex % 11);
+        frontGeos.push(fg);
+
+        const bg = new T.PlaneGeometry(0.76, 0.49);
+        bg.rotateY(Math.PI - 0.31);
+        bg.translate(mx + 0.023, 1.48, mz - 0.059);
+        applyScreenChannelUv(bg.getAttribute("uv"), 0, dIndex % 11);
+        backGeos.push(bg);
+
+        scratchDummy.position.set(slot.x - 0.82, 1.66, slot.z + 0.97);
+        scratchDummy.rotation.set(0, 0, 0);
+        scratchDummy.scale.setScalar(1);
+        scratchDummy.updateMatrix();
+        lampMesh.setMatrixAt(i, scratchDummy.matrix);
+        lampMesh.setColorAt(i, scratchColor.set(statusColor(slot.state)));
+
+        scratchDummy.position.set(slot.x, 0, slot.z);
+        scratchDummy.rotation.set(0, 0, 0);
+        scratchDummy.scale.setScalar(1);
+        scratchDummy.updateMatrix();
+        chairMesh.setMatrixAt(i, scratchDummy.matrix);
+        cupMesh.setMatrixAt(i, scratchDummy.matrix);
+
+        const cup = new T.Group();
+        cup.position.set(slot.x, 0, slot.z);
+        state.layer.add(cup);
+        cupAnchors.push({ cup, x: slot.x, z: slot.z, lastVis: true });
+      }
+      lampMesh.instanceMatrix.needsUpdate = true;
+      if (lampMesh.instanceColor) lampMesh.instanceColor.needsUpdate = true;
+      chairMesh.instanceMatrix.needsUpdate = true;
+      cupMesh.instanceMatrix.needsUpdate = true;
+      state.layer.add(lampMesh, chairMesh, cupMesh);
+
+      const frontGeo =
+        frontGeos.length === 1 ? frontGeos[0]! : mergeGeometries(frontGeos);
+      const backGeo =
+        backGeos.length === 1 ? backGeos[0]! : mergeGeometries(backGeos);
+      if (frontGeos.length > 1) for (const g of frontGeos) g.dispose();
+      if (backGeos.length > 1) for (const g of backGeos) g.dispose();
+      const monitorMat = new T.MeshBasicMaterial({
+        map: screens.atlas,
+        side: T.DoubleSide,
+        toneMapped: false,
+      });
+      const frontMonitors = new T.Mesh(frontGeo, monitorMat);
+      frontMonitors.receiveShadow = true;
+      const backMonitors = new T.Mesh(backGeo, monitorMat.clone());
+      backMonitors.receiveShadow = true;
+      backMonitors.visible = backScreensVisible;
+      state.layer.add(frontMonitors, backMonitors);
+      state.backMonitors = backMonitors;
+
+      const frontUv = frontGeo.getAttribute("uv");
+      const backUv = backGeo.getAttribute("uv");
+      const entries: DeskEntry[] = [];
+
+      for (let i = 0; i < count; i++) {
+        const slot = floorSlots[i]!;
+        const anchor = cupAnchors[i]!;
+        const chairPos = new T.Vector3(slot.x, 0, slot.z);
+        const chairRot = { y: 0 };
+        let lastChairX = slot.x;
+        let lastChairY = 0;
+        let lastLampColor = statusColor(slot.state);
+        let lastLampScale = 1;
+        let lastChannel = slotDeskIndices[i]! % 11;
+
+        const entry: DeskEntry = {
+          cup: anchor.cup,
+          chair: {
+            position: chairPos,
+            rotation: chairRot,
+            sync() {
+              if (
+                Math.abs(chairPos.x - lastChairX) < 0.0005 &&
+                Math.abs(chairRot.y - lastChairY) < 0.0005
+              ) {
+                return;
+              }
+              lastChairX = chairPos.x;
+              lastChairY = chairRot.y;
+              scratchDummy.position.set(chairPos.x, 0, chairPos.z);
+              scratchDummy.rotation.set(0, chairRot.y, 0);
+              scratchDummy.scale.setScalar(1);
+              scratchDummy.updateMatrix();
+              chairMesh.setMatrixAt(i, scratchDummy.matrix);
+              chairMesh.instanceMatrix.needsUpdate = true;
+            },
+          },
+          setLamp(color: string, scale: number) {
+            if (color !== lastLampColor) {
+              lastLampColor = color;
+              lampMesh.setColorAt(i, scratchColor.set(color));
+              if (lampMesh.instanceColor)
+                lampMesh.instanceColor.needsUpdate = true;
+            }
+            if (Math.abs(scale - lastLampScale) > 0.002) {
+              lastLampScale = scale;
+              scratchDummy.position.set(slot.x - 0.82, 1.66, slot.z + 0.97);
+              scratchDummy.rotation.set(0, 0, 0);
+              scratchDummy.scale.setScalar(scale);
+              scratchDummy.updateMatrix();
+              lampMesh.setMatrixAt(i, scratchDummy.matrix);
+              lampMesh.instanceMatrix.needsUpdate = true;
+            }
+          },
+          setChannel(channel: number) {
+            if (channel === lastChannel) return;
+            lastChannel = channel;
+            applyScreenChannelUv(frontUv, i * 4, channel);
+            applyScreenChannelUv(backUv, i * 4, channel);
+          },
+          index: slotDeskIndices[i]!,
+        };
         entries.push(entry);
         nextDesks.set(slot.key, entry);
       }
+
+      state.syncCups = () => {
+        let dirty = false;
+        for (let i = 0; i < cupAnchors.length; i++) {
+          const a = cupAnchors[i]!;
+          if (a.cup.visible === a.lastVis) continue;
+          a.lastVis = a.cup.visible;
+          scratchDummy.position.set(a.x, 0, a.z);
+          scratchDummy.rotation.set(0, 0, 0);
+          scratchDummy.scale.setScalar(a.lastVis ? 1 : 0);
+          scratchDummy.updateMatrix();
+          cupMesh.setMatrixAt(i, scratchDummy.matrix);
+          dirty = true;
+        }
+        if (dirty) cupMesh.instanceMatrix.needsUpdate = true;
+      };
+
       deskBatch.finish();
       state.entries = entries;
       state.signature = sig;
@@ -529,6 +725,18 @@ export function buildTower(
     desks.clear();
     for (const [key, entry] of nextDesks) desks.set(key, entry);
     return geometryChanged;
+  }
+  function setBackScreensVisible(visible: boolean) {
+    if (visible === backScreensVisible) return;
+    backScreensVisible = visible;
+    for (const state of floorDeskLayers.values()) {
+      if (state.backMonitors) state.backMonitors.visible = visible;
+    }
+  }
+  function syncCups() {
+    for (const state of floorDeskLayers.values()) {
+      state.syncCups();
+    }
   }
   syncDesks(plan);
   const lift = new T.Group();
@@ -550,5 +758,16 @@ export function buildTower(
         o.material.transparent,
     ),
   );
-  return { floors, signs, desks, syncDesks, lift, energy, cabinet, glazing };
+  return {
+    floors,
+    signs,
+    desks,
+    syncDesks,
+    setBackScreensVisible,
+    syncCups,
+    lift,
+    energy,
+    cabinet,
+    glazing,
+  };
 }

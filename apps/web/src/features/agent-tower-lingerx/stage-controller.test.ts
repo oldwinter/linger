@@ -1558,4 +1558,145 @@ describe("Stage lifecycle with real geometry and a recording renderer", () => {
     expect(activeListeners.length).toBeGreaterThanOrEqual(16);
     expect(activeListeners.every((count) => count === 0)).toBe(true);
   });
+
+  it("parks at 0 FPS without disposing WebGL and reattaches cleanly on return with 0 rebuilds", () => {
+    const controller = new AgentTowerStageController(host, events);
+    const host2 = document.createElement("div");
+    Object.defineProperties(host2, {
+      clientWidth: { configurable: true, value: 1120 },
+      clientHeight: { configurable: true, value: 800 },
+    });
+    const events2 = { select: vi.fn(), fail: vi.fn(), focus: vi.fn() };
+    try {
+      controller.updateScene(scene);
+      vi.advanceTimersByTime(32);
+      const canvas = host.querySelector("canvas");
+      expect(canvas).not.toBeNull();
+      expect(controller.rebuilds).toBe(1);
+      expect(gpu.environment).toHaveBeenCalledTimes(1);
+
+      // Park controller: 0 draws, 0 dispose, canvas detached, reset hotkey ignored.
+      controller.park();
+      expect(host.childElementCount).toBe(0);
+      expect(gpu.release).not.toHaveBeenCalled();
+      gpu.render.mockClear();
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "0" }));
+      vi.advanceTimersByTime(3000);
+      expect(gpu.render).not.toHaveBeenCalled();
+      expect(events.focus).not.toHaveBeenCalled();
+
+      // Reattach to new host: reuses exact same canvas + WebGL2 + PMREM with 0 rebuilds.
+      controller.attach(host2, events2);
+      controller.updateScene(scene);
+      vi.advanceTimersByTime(32);
+      expect(host2.querySelector("canvas")).toBe(canvas);
+      expect(controller.rebuilds).toBe(1);
+      expect(gpu.environment).toHaveBeenCalledTimes(1);
+      expect(gpu.render).toHaveBeenCalled();
+    } finally {
+      controller.dispose();
+    }
+    expect(gpu.release).toHaveBeenCalledOnce();
+    expect(gpu.loss).toHaveBeenCalledOnce();
+  });
+
+  it("preserves Crew on theme, season, and night window switches and avoids redundant measureControls on identical elements", async () => {
+    const office = plan(
+      {
+        people: [{ id: "a", name: "Ada", outfit: "codex" }],
+        home: "Studio",
+        rooms: [{ id: "r0", title: "Lab", state: "working", members: ["a"] }],
+        signals: [{ actor: "a", room: "r0", state: "working", task: "t1" }],
+      },
+      "auto",
+    );
+    const model = { pivot: new T.Group(), animate: vi.fn(), stride: 1 };
+    const instanceSpy = vi
+      .spyOn(Models.prototype, "instance")
+      .mockResolvedValue(model);
+    const overlayEl = document.createElement("div");
+    const rectSpy = vi.spyOn(overlayEl, "getBoundingClientRect");
+
+    const controller = new AgentTowerStageController(host, events);
+    try {
+      const baseInput: SceneInput = {
+        ...scene,
+        plan: office,
+        controls: [overlayEl],
+        reduce: true,
+      };
+      controller.updateScene(baseInput);
+      vi.advanceTimersByTime(32);
+      await Promise.resolve();
+      expect(controller.rebuilds).toBe(1);
+      expect(instanceSpy).toHaveBeenCalledTimes(1);
+      expect(rectSpy).toHaveBeenCalledTimes(1);
+
+      // Fresh array with same control node must NOT trigger measureControls().
+      controller.updateScene({ ...baseInput, controls: [overlayEl] });
+      expect(rectSpy).toHaveBeenCalledTimes(1);
+
+      // Night window switch & season switch must NOT trigger full tower rebuild or Crew reload.
+      controller.updateScene({
+        ...baseInput,
+        day: "night",
+        controls: [overlayEl],
+      });
+      vi.advanceTimersByTime(32);
+      controller.updateScene({
+        ...baseInput,
+        day: "night",
+        season: "spring",
+        controls: [overlayEl],
+      });
+      vi.advanceTimersByTime(32);
+      expect(controller.rebuilds).toBe(1);
+      expect(instanceSpy).toHaveBeenCalledTimes(1);
+
+      // Theme switch rebuilds shell incrementally while keeping Crew body mounted,
+      // and defers disposing the previous theme's rendered materials until after
+      // the next render so Three.js programCache refcounts never hit 0 mid-swap.
+      const prevScene = gpu.render.mock.calls.at(-1)?.[0] as
+        | T.Scene
+        | undefined;
+      const oldMaterials = new Set<T.Material>();
+      prevScene?.traverse((node) => {
+        if (node instanceof T.Mesh) {
+          const mats = Array.isArray(node.material)
+            ? node.material
+            : [node.material];
+          for (const m of mats) oldMaterials.add(m);
+        }
+      });
+      expect(oldMaterials.size).toBeGreaterThan(0);
+
+      const disposeOrder: string[] = [];
+      const renderImpl = gpu.render.getMockImplementation();
+      gpu.render.mockImplementation((...args) => {
+        disposeOrder.push("render");
+        return renderImpl?.(...args);
+      });
+      const matDisposeSpy = vi
+        .spyOn(T.Material.prototype, "dispose")
+        .mockImplementation(function (this: T.Material) {
+          if (oldMaterials.has(this)) disposeOrder.push("old-dispose");
+        });
+      controller.updateScene({
+        ...baseInput,
+        day: "night",
+        season: "spring",
+        theme: "midnight",
+        controls: [overlayEl],
+      });
+      vi.advanceTimersByTime(32);
+      expect(controller.rebuilds).toBe(1);
+      expect(instanceSpy).toHaveBeenCalledTimes(1);
+      expect(model.pivot.parent).not.toBeNull();
+      expect(disposeOrder[0]).toBe("render");
+      expect(disposeOrder.includes("old-dispose")).toBe(true);
+      matDisposeSpy.mockRestore();
+    } finally {
+      controller.dispose();
+    }
+  });
 });

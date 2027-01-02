@@ -264,7 +264,14 @@ export function bakeRig(pivot: T.Group, source: GLTF): BakedRig {
   };
 }
 
-export function bindRig(pivot: T.Group, baked: BakedRig) {
+export function bindRig(
+  pivot: T.Group,
+  baked: BakedRig,
+): {
+  stride: number;
+  markDirty?: () => void;
+  animate: (action: Action, t: number, phase: number, dt: number) => void;
+} {
   const collected = collectBones(pivot);
   let bones = collected;
   if (
@@ -283,10 +290,28 @@ export function bindRig(pivot: T.Group, baked: BakedRig) {
   const current = baked.rest.map((q) => q.clone());
   const base = baked.origin.clone();
   const { tracks, duration, soles, poses, baseline, stride } = baked;
+  const skeletons: { dirty: boolean }[] = [];
+  pivot.traverse((node) => {
+    if (!(node instanceof T.SkinnedMesh) || !node.skeleton) return;
+    const skeleton = node.skeleton;
+    const rawUpdate = skeleton.update.bind(skeleton);
+    const state = { dirty: true };
+    skeletons.push(state);
+    skeleton.update = () => {
+      if (!state.dirty && skeleton.boneTexture !== null) return;
+      state.dirty = false;
+      rawUpdate();
+    };
+  });
+  const markDirty = () => {
+    for (let i = 0; i < skeletons.length; i++) skeletons[i]!.dirty = true;
+  };
   let first = true;
   return {
     stride,
+    markDirty,
     animate(action: Action, t: number, phase: number, dt: number) {
+      markDirty();
       const p = poses.get(action) ?? poses.get("idle")!;
       const alpha = first ? 1 : 1 - Math.exp(-dt * 8);
       first = false;
