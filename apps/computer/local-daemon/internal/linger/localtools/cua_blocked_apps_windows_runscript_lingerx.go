@@ -874,7 +874,8 @@ func (op *operation) collectWindowsRunScriptShellCandidates(cleaned map[string]a
 
 func isPurePosixRunScriptShellCommand(raw string) bool {
 	if segs := splitPosixShellSegments(raw); len(segs) > 0 && len(segs[0].argv) > 0 {
-		if _, cmdArgv, _ := splitPosixLeadingAssignsForBuiltin(segs[0].argv, segs[0].tokFlags); len(cmdArgv) > 0 {
+		argv, flags := skipLeadingPosixRedirsAll(segs[0].argv, segs[0].tokFlags)
+		if _, cmdArgv, _ := splitPosixLeadingAssignsForBuiltin(argv, flags); len(cmdArgv) > 0 {
 			h := asciiLowerString(strings.TrimSpace(cmdArgv[0]))
 			return isWindowsPosixShellWrapper(h) || h == "mapfile" || h == "readarray" || h == "enable" || h == "read" || h == "printf" || h == "builtin" || h == "command"
 		}
@@ -883,7 +884,7 @@ func isPurePosixRunScriptShellCommand(raw string) bool {
 }
 
 func analyzeRunScriptShellPosixCandidates(raw string) []*permission.Desktop {
-	if isPurePosixRunScriptShellCommand(raw) || strings.Contains(raw, "<(") || strings.Contains(raw, ">(") || strings.Contains(raw, "<<<") || strings.Contains(raw, "$(") || strings.Count(raw, "`") >= 2 || strings.Contains(raw, "mapfile") || strings.Contains(raw, "readarray") || strings.Contains(raw, "enable") {
+	if isPurePosixRunScriptShellCommand(raw) || strings.Contains(raw, "<(") || strings.Contains(raw, ">(") || strings.Contains(raw, "<<<") || strings.Contains(raw, "$(") || strings.Contains(raw, "${") || strings.Count(raw, "`") >= 2 || strings.Contains(raw, "mapfile") || strings.Contains(raw, "readarray") || strings.Contains(raw, "enable") {
 		if pc, ok := analyzePosixShellCommandStringWithFallback(raw, 0, true); ok {
 			return pc
 		}

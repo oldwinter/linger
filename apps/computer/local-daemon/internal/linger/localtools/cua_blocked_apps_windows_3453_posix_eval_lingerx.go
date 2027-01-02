@@ -15,7 +15,7 @@ func extractPosixHereStringsDetailed(argv []string, quoted []bool, flags []uint8
 	hasHere := false
 	for i, tok := range argv {
 		if !(i < len(quoted) && quoted[i]) {
-			if _, ok := cutPosixHereStringToken(tok); ok {
+			if _, ok := cutPosixHereStringTokenAnyFD(tok); ok {
 				hasHere = true
 				break
 			}
@@ -40,7 +40,7 @@ func extractPosixHereStringsDetailed(argv []string, quoted []bool, flags []uint8
 	for i := 0; i < len(argv); i++ {
 		isQ := i < len(quoted) && quoted[i]
 		if !isQ {
-			if attached, ok := cutPosixHereStringToken(argv[i]); ok {
+			if attached, ok := cutPosixHereStringTokenAnyFD(argv[i]); ok {
 				if attached != "" {
 					hereStrings, hereStringFlags = append(hereStrings, attached), append(hereStringFlags, flagAt(i))
 				} else if i+1 < len(argv) {
@@ -76,6 +76,11 @@ func parsePosixMapfileArgs(argv []string, flags []uint8) posixMapfileParseResult
 	var res posixMapfileParseResult
 	endOfOpts := false
 	for i := 1; i < len(argv); i++ {
+		if nextI, ok, fail := consumePosixRedirArg(argv, flags, i); ok || fail {
+			res.hasDynamicOption = res.hasDynamicOption || fail
+			i = nextI
+			continue
+		}
 		rawTok := argv[i]
 		if rawTok == "" {
 			continue
@@ -90,9 +95,6 @@ func parsePosixMapfileArgs(argv []string, flags []uint8) posixMapfileParseResult
 			if rawTok == "--" {
 				endOfOpts = true
 				continue
-			}
-			if tokFlag&posixTokQuoted == 0 && (strings.HasPrefix(strings.TrimSpace(rawTok), "<") || strings.HasPrefix(strings.TrimSpace(rawTok), ">")) {
-				break
 			}
 			if strings.HasPrefix(rawTok, "-") && rawTok != "-" {
 				for j := 1; j < len(rawTok); j++ {
@@ -154,7 +156,7 @@ func extractPosixHereDocMarkerWithFlags(argv []string, quoted []bool, flags []ui
 		if i < len(quoted) && quoted[i] {
 			continue
 		}
-		if isPosixHereDocToken(tok) {
+		if isPosixHereDocTokenAnyFD(tok) {
 			found = true
 			break
 		}
@@ -172,7 +174,7 @@ func extractPosixHereDocMarkerWithFlags(argv []string, quoted []bool, flags []ui
 	for i := 0; i < len(argv); i++ {
 		tok := argv[i]
 		isQ := i < len(quoted) && quoted[i]
-		if !isQ && isPosixHereDocToken(tok) {
+		if !isQ && isPosixHereDocTokenAnyFD(tok) {
 			hasHereDoc = true
 			if i+1 < len(argv) {
 				i++
@@ -843,7 +845,7 @@ func analyzePosixShellCommandStringWithFallback(raw string, depth int, allowTail
 			if len(mf.callbacks) > 0 || mf.hasDynamicOption {
 				out = append(out, windowsFailClosedBlockedAppDesktop("POSIX mapfile/readarray -C callback or dynamic option"))
 			}
-			if srcCands := analyzePosixSourceOrProcSub(argv, seg.rawText, curPrevPipedOut, hasHereDoc, len(hereStrings) > 0, hadInputRedir || shellStdinRedirected); len(srcCands) > 0 {
+			if srcCands := analyzePosixSourceOrProcSub(argv, argvFlags, seg.rawText, curPrevPipedOut, hasHereDoc, len(hereStrings) > 0, hadInputRedir || shellStdinRedirected); len(srcCands) > 0 {
 				out = append(out, srcCands...)
 			}
 			if redirCands := inspectPosixMapfileRedirs(hereStrings, hereStringFlags); len(redirCands) > 0 {
@@ -886,7 +888,7 @@ func analyzePosixShellCommandStringWithFallback(raw string, depth int, allowTail
 			out = append(out, analyzePosixXargsSegment(argv, curPrevPipedOut || len(hereStrings) > 0 || hasHereDoc || shellStdinRedirected, depth, allowTailFallback)...)
 			return
 		}
-		if srcCands := analyzePosixSourceOrProcSub(argv, seg.rawText, curPrevPipedOut, hasHereDoc, len(hereStrings) > 0, hadInputRedir || shellStdinRedirected); len(srcCands) > 0 {
+		if srcCands := analyzePosixSourceOrProcSub(argv, argvFlags, seg.rawText, curPrevPipedOut, hasHereDoc, len(hereStrings) > 0, hadInputRedir || shellStdinRedirected); len(srcCands) > 0 {
 			out = append(out, srcCands...)
 		}
 		if len(hereStrings) > 0 {

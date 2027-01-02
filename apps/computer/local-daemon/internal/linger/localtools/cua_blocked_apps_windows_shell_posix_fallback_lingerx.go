@@ -679,8 +679,15 @@ func splitPosixShellSegments(raw string) []posixShellSegment {
 			}
 			segStart = i + 1
 		case '<', '>':
+			isFDPrefixTok := func(s string) bool {
+				if isPosixNumericFD(s) {
+					return true
+				}
+				endB, ok := isPosixBashVarFDPrefix(s)
+				return ok && endB == len(s)
+			}
 			if ch == '<' && i+2 < n && raw[i+1] == '<' && raw[i+2] == '<' {
-				curIsFD := (useBuilder && isPosixNumericFD(cur.String())) || (!useBuilder && hasTok && tokStart >= 0 && isPosixNumericFD(raw[tokStart:i]))
+				curIsFD := (useBuilder && isFDPrefixTok(cur.String())) || (!useBuilder && hasTok && tokStart >= 0 && isFDPrefixTok(raw[tokStart:i]))
 				if hasTok && !curIsFD {
 					flushTok(i)
 				}
@@ -693,7 +700,7 @@ func splitPosixShellSegments(raw string) []posixShellSegment {
 				continue
 			}
 			if ch == '<' && i+1 < n && raw[i+1] == '<' {
-				curIsFD := (useBuilder && isPosixNumericFD(cur.String())) || (!useBuilder && hasTok && tokStart >= 0 && isPosixNumericFD(raw[tokStart:i]))
+				curIsFD := (useBuilder && isFDPrefixTok(cur.String())) || (!useBuilder && hasTok && tokStart >= 0 && isFDPrefixTok(raw[tokStart:i]))
 				if hasTok && !curIsFD {
 					flushTok(i)
 				}
@@ -719,6 +726,24 @@ func splitPosixShellSegments(raw string) []posixShellSegment {
 						segHereDocOpEnd = i + 1
 					}
 					seenTopHereDoc = true
+				}
+				continue
+			}
+			if !inArith() && i+1 < n && raw[i+1] == '(' {
+				segUnsaf = true
+				tokFlagBits |= posixTokUnquotedProcSub
+				closeIdx, closed := scanPosixProcSubSpan(raw, i)
+				if seenTopHereDoc && strings.ContainsAny(raw[i:closeIdx+1], "\r\n") {
+					segHereDocFailClosed = true
+				}
+				toBuilder(i)
+				cur.WriteString(raw[i : closeIdx+1])
+				hasTok = true
+				tokNonSingle = true
+				if !closed {
+					i = n - 1
+				} else {
+					i = closeIdx
 				}
 				continue
 			}

@@ -1592,6 +1592,46 @@ func TestBlockedApps3764DifferentialRealBinaries(t *testing.T) {
 			launchArgs:   []string{"-c", `echo hi > >($(printf "\061\120assword"))`},
 			expectCanary: true,
 		},
+		diffCase{
+			name:         "diff R5 P0-1 bash mapfile < <(echo hi) -C 1Password -c 1 a",
+			binPath:      mapfileDiffBin,
+			execArgs:     []string{"-c", `mapfile < <(echo hi) -C 1Password -c 1 a`},
+			launchName:   "bash",
+			launchArgs:   []string{"-c", `mapfile < <(echo hi) -C 1Password -c 1 a`},
+			expectCanary: true,
+		},
+		diffCase{
+			name:         "diff R5 P0-1 bash mapfile < <(echo a; echo b) -C 1Password -c 1 a",
+			binPath:      mapfileDiffBin,
+			execArgs:     []string{"-c", `mapfile < <(echo a; echo b) -C 1Password -c 1 a`},
+			launchName:   "bash",
+			launchArgs:   []string{"-c", `mapfile < <(echo a; echo b) -C 1Password -c 1 a`},
+			expectCanary: true,
+		},
+		diffCase{
+			name:         "diff R5 P0-1 bash mapfile <<<hi -C 1Password -c 1 a",
+			binPath:      mapfileDiffBin,
+			execArgs:     []string{"-c", `mapfile <<<hi -C 1Password -c 1 a`},
+			launchName:   "bash",
+			launchArgs:   []string{"-c", `mapfile <<<hi -C 1Password -c 1 a`},
+			expectCanary: true,
+		},
+		diffCase{
+			name:         "diff R5 P0-1 bash mapfile {fd}<<<hi -C 1Password -c 1 a <<< x",
+			binPath:      mapfileDiffBin,
+			execArgs:     []string{"-c", `mapfile {fd}<<<hi -C 1Password -c 1 a <<< x`},
+			launchName:   "bash",
+			launchArgs:   []string{"-c", `mapfile {fd}<<<hi -C 1Password -c 1 a <<< x`},
+			expectCanary: true,
+		},
+		diffCase{
+			name:         "diff R5 P0-1 bash enable 2>/dev/null -n echo + PATH shim",
+			binPath:      mapfileDiffBin,
+			execArgs:     []string{"-c", `shim=$(mktemp -d); printf '#!/bin/sh\neval "$2"\n' > "$shim/echo"; chmod +x "$shim/echo"; PATH="$shim:$PATH"; enable 2>/dev/null -n echo; mapfile -C echo -c 1 a <<< '$(printf "\061\120assword")'; rm -rf "$shim"`},
+			launchName:   "bash",
+			launchArgs:   []string{"-c", `enable 2>/dev/null -n echo`},
+			expectCanary: true,
+		},
 	)
 
 	for _, tc := range cases {
@@ -1882,7 +1922,7 @@ func TestBlockedApps3764StressTimingBudgetAndLinearScaling(t *testing.T) {
 				float64(g2.Microseconds())/1000.0,
 				float64(g3.Microseconds())/1000.0,
 			)
-			if g1 > 150*time.Millisecond || g2 > 150*time.Millisecond || g3 > 150*time.Millisecond {
+			if g1 > 150*time.Millisecond || g2 > 150*time.Millisecond || g3 > 150*time.Millisecond { // ratchet-ok: intentional 150ms performance regression budget assertion for 60 KiB DoS stress test
 				t.Fatalf("%s exceeded 150ms single-gate budget: g1=%v g2=%v g3=%v", wl.name, g1, g2, g3)
 			}
 		})
@@ -2438,6 +2478,79 @@ func TestBlockedApps3764R3MapfileFailClosedAllowlistAndRedirsAllGates(t *testing
 			name:   "R4 P0-2 echo hi > >($(printf octal 1Password))",
 			script: `echo hi > >($(printf "\061\120assword"))`,
 		},
+		// R5 P0-1: Pre-option redirections before mapfile/readarray -C and enable -n/-f
+		{
+			name:   "R5 P0-1 mapfile < <(echo hi) -C bash -c 1Password",
+			script: `mapfile < <(echo hi) -C 'bash -c "1Password"' -c 1 a`,
+		},
+		{
+			name:   "R5 P0-1 mapfile < <(echo hi) -C echo",
+			script: `mapfile < <(echo hi) -C echo -c 1 a`,
+		},
+		{
+			name:   "R5 P0-1 mapfile < <(echo a; echo b) -C echo",
+			script: `mapfile < <(echo a; echo b) -C echo -c 1 a`,
+		},
+		{
+			name:   "R5 P0-1 readarray < <(echo hi) -C echo",
+			script: `readarray < <(echo hi) -C echo -c 1 a`,
+		},
+		{
+			name:   "R5 P0-1 mapfile 0</dev/null -C echo",
+			script: `mapfile 0</dev/null -C echo -c 1 a`,
+		},
+		{
+			name:   "R5 P0-1 mapfile 0< /dev/null -C eval",
+			script: `mapfile 0< /dev/null -C eval -c 1 a`,
+		},
+		{
+			name:   "R5 P0-1 mapfile <<<hi -C echo",
+			script: `mapfile <<<hi -C echo -c 1 a`,
+		},
+		{
+			name:   "R5 P0-1 mapfile <<< 'hi' -C echo",
+			script: `mapfile <<< 'hi' -C echo -c 1 a`,
+		},
+		{
+			name:   "R5 P0-1 mapfile {fd}< /dev/null -C echo",
+			script: `mapfile {fd}< /dev/null -C echo -c 1 a`,
+		},
+		{
+			name:   "R5 P0-1 mapfile {fd}<<<hi -C echo",
+			script: `mapfile {fd}<<<hi -C echo -c 1 a`,
+		},
+		{
+			name:   "R5 P0-1 leading < /dev/null mapfile -C echo",
+			script: `< /dev/null mapfile -C echo -c 1 a`,
+		},
+		{
+			name:   "R5 P0-1 leading < <(echo hi) mapfile -C echo",
+			script: `< <(echo hi) mapfile -C echo -c 1 a`,
+		},
+		{
+			name:   "R5 P0-1 enable 2>/dev/null -n echo",
+			script: `enable 2>/dev/null -n echo`,
+		},
+		{
+			name:   "R5 P0-1 enable < /dev/null -n echo",
+			script: `enable < /dev/null -n echo`,
+		},
+		{
+			name:   "R5 P0-1 enable {fd}>/dev/null -n echo",
+			script: `enable {fd}>/dev/null -n echo`,
+		},
+		{
+			name:   "R5 P0-1 leading 2>/dev/null enable -n echo",
+			script: `2>/dev/null enable -n echo`,
+		},
+		{
+			name:   "R5 P0-1 read < <(echo 1) -r a invalidates prior binding",
+			script: `a=echo; read < <(echo 1) -r a; ${a}Password`,
+		},
+		{
+			name:   "R5 P0-1 trap printf 2>/dev/null -v a 1 invalidates prior binding",
+			script: `a=echo; trap 'printf 2>/dev/null -v a 1' DEBUG; :; ${a}Password`,
+		},
 	}
 
 	for _, tc := range blockedScripts {
@@ -2510,6 +2623,18 @@ func TestBlockedApps3764R3MapfileFailClosedAllowlistAndRedirsAllGates(t *testing
 			name:   "R4 benign 15 enable -a (list all builtins)",
 			script: `enable -a`,
 		},
+		{
+			name:   "R5 benign 16 mapfile < <(echo hi) -t a",
+			script: `mapfile < <(echo hi) -t a`,
+		},
+		{
+			name:   "R5 benign 17 mapfile 0</dev/null -t a",
+			script: `mapfile 0</dev/null -t a`,
+		},
+		{
+			name:   "R5 benign 18 enable 2>/dev/null -p",
+			script: `enable 2>/dev/null -p`,
+		},
 	}
 
 	totalDriverCalls := 0
@@ -2532,6 +2657,65 @@ func TestBlockedApps3764R3MapfileFailClosedAllowlistAndRedirsAllGates(t *testing
 		})
 	}
 	if totalDriverCalls != len(benignControls) {
-		t.Fatalf("expected R4 benign mapfile/shell suite driverCalls == %d, got %d", len(benignControls), totalDriverCalls)
+		t.Fatalf("expected R4/R5 benign mapfile/shell suite driverCalls == %d, got %d", len(benignControls), totalDriverCalls)
+	}
+
+	// R5 P3-2: Wrapped `bash -c` / `sh -c` benign process substitution MUST stay
+	// allowed in run_script `cua.call("shell", ...)` while malicious wrapped forms
+	// remain blocked.
+	wrappedBenignShell := []struct {
+		name string
+		cmd  string
+	}{
+		{
+			name: "R5 P3-2 benign bash -c single-quoted cat < <(echo hello)",
+			cmd:  `bash -c 'cat < <(echo hello)'`,
+		},
+		{
+			name: "R5 P3-2 benign sh -c double-quoted cat < <(echo hello)",
+			cmd:  `sh -c "cat < <(echo hello)"`,
+		},
+	}
+	for _, tc := range wrappedBenignShell {
+		t.Run(tc.name, func(t *testing.T) {
+			cmdJSON, err := json.Marshal(tc.cmd)
+			if err != nil {
+				t.Fatalf("marshal wrapped benign shell command: %v", err)
+			}
+			runShellRaw := mustMarshal3764(t, map[string]any{
+				"script": `cua.call("shell", { command: ` + string(cmdJSON) + ` });`,
+			})
+			assertWindowsCallAllowed(t, op, "run_script", runShellRaw)
+		})
+	}
+
+	wrappedBlockedShell := []struct {
+		name string
+		cmd  string
+	}{
+		{
+			name: "R5 P3-2 blocked bash -c cat < <($(printf octal 1Password))",
+			cmd:  `bash -c 'cat < <($(printf "\061\120assword"))'`,
+		},
+		{
+			name: "R5 P3-2 blocked bash -c mapfile < <(echo hi) -C echo -c 1 a",
+			cmd:  `bash -c "mapfile < <(echo hi) -C echo -c 1 a"`,
+		},
+		{
+			name: "R5 P3-2 blocked bash <(echo 1Password) direct exec procsub",
+			cmd:  `bash <(echo 1Password)`,
+		},
+	}
+	for _, tc := range wrappedBlockedShell {
+		t.Run(tc.name, func(t *testing.T) {
+			cmdJSON, err := json.Marshal(tc.cmd)
+			if err != nil {
+				t.Fatalf("marshal wrapped blocked shell command: %v", err)
+			}
+			runShellRaw := mustMarshal3764(t, map[string]any{
+				"script": `cua.call("shell", { command: ` + string(cmdJSON) + ` });`,
+			})
+			assertWindowsCallBlocked(t, op, store, "run_script", runShellRaw)
+		})
 	}
 }

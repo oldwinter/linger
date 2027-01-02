@@ -13,8 +13,14 @@ func isPosixStdinDevicePath(raw string) bool {
 	return isPosixStdinDevicePathCanonical(raw)
 }
 
-func hasPosixProcessSubArg(argv []string) bool {
-	for _, tok := range argv {
+func hasPosixProcessSubArg(argv []string, flags []uint8) bool {
+	for i, tok := range argv {
+		if i < len(flags) {
+			if flags[i]&posixTokUnquotedProcSub != 0 {
+				return true
+			}
+			continue
+		}
 		if strings.Contains(tok, "<(") {
 			return true
 		}
@@ -34,7 +40,7 @@ func hasPosixInputFileRedir(argv []string) bool {
 // analyzePosixSourceOrProcSub fails closed when `source`/`.` or any shell/
 // script interpreter consumes a process substitution `<(...)`, stdin/FD device
 // path, or dynamic file path.
-func analyzePosixSourceOrProcSub(argv []string, rawSeg string, curPrevPipedOut bool, hasHereDoc bool, hasHereStr bool, hadInputRedir bool) []*permission.Desktop {
+func analyzePosixSourceOrProcSub(argv []string, argvFlags []uint8, rawSeg string, curPrevPipedOut bool, hasHereDoc bool, hasHereStr bool, hadInputRedir bool) []*permission.Desktop {
 	if len(argv) == 0 {
 		return nil
 	}
@@ -42,6 +48,10 @@ func analyzePosixSourceOrProcSub(argv []string, rawSeg string, curPrevPipedOut b
 	head := strings.TrimSpace(argv[0])
 	base := normalizeWindowsLauncherBase(head)
 	rawHasProcSub := strings.Contains(rawSeg, "<(")
+	var argFlags []uint8
+	if len(argvFlags) == len(argv) {
+		argFlags = argvFlags[1:]
+	}
 
 	if head == "source" || head == "." {
 		if rawHasProcSub || hasHereDoc || hasHereStr || curPrevPipedOut {
@@ -61,7 +71,7 @@ func analyzePosixSourceOrProcSub(argv []string, rawSeg string, curPrevPipedOut b
 		isWindowsCmdLauncher(head) ||
 		isWindowsPowerShellLauncher(head) ||
 		isWindowsWSLWrapper(head)
-	if isExecConsumer && rawHasProcSub && hasPosixProcessSubArg(argv[1:]) {
+	if isExecConsumer && rawHasProcSub && hasPosixProcessSubArg(argv[1:], argFlags) {
 		out = append(out, windowsFailClosedBlockedAppDesktop("dynamic POSIX process substitution execution"))
 	}
 	if hasHereDoc && isStdinExecutingCommand(argv) {
@@ -121,19 +131,22 @@ func extractPosixVarMutations(segArgv []string) (tainted []string, appends map[s
 		return nil, nil, false, false
 	case "getopts":
 		tainted = []string{"OPTARG", "OPTIND"}
-		idx := 1
-		if idx < len(segArgv) && strings.TrimSpace(segArgv[idx]) == "--" {
-			idx++
+		var posArgs []string
+		for i := 1; i < len(segArgv); i++ {
+			if nextI, ok, _ := consumePosixRedirArg(segArgv, nil, i); ok {
+				i = nextI
+				continue
+			}
+			t := strings.TrimSpace(segArgv[i])
+			if len(posArgs) == 0 && t == "--" {
+				continue
+			}
+			posArgs = append(posArgs, t)
 		}
 		// `getopts optstring name [arg ...]`
-		if idx+1 < len(segArgv) {
-			target := strings.TrimSpace(segArgv[idx+1])
-			if isValidPosixVarName(target) {
-				tainted = append(tainted, target)
-				if target == "HOME" {
-					mutatedHome = true
-				}
-			}
+		if len(posArgs) >= 2 && isValidPosixVarName(posArgs[1]) {
+			tainted = append(tainted, posArgs[1])
+			mutatedHome = posArgs[1] == "HOME"
 		}
 		return tainted, nil, mutatedHome, true
 	case "let":
@@ -147,31 +160,36 @@ func extractPosixVarMutations(segArgv []string) (tainted []string, appends map[s
 		}
 		return tainted, nil, mutatedHome, len(tainted) > 0
 	case "printf":
-		if len(segArgv) < 2 {
+		for i := 1; i < len(segArgv); i++ {
+			if nextI, ok, _ := consumePosixRedirArg(segArgv, nil, i); ok {
+				i = nextI
+				continue
+			}
+			t := strings.TrimSpace(segArgv[i])
+			var targetVar string
+			if t == "-v" && i+1 < len(segArgv) {
+				targetVar = strings.TrimSpace(segArgv[i+1])
+			} else if strings.HasPrefix(t, "-v") && len(t) > 2 {
+				targetVar = strings.TrimSpace(t[2:])
+			}
+			if idx := strings.IndexByte(targetVar, '['); idx > 0 {
+				targetVar = targetVar[:idx]
+			}
+			if isValidPosixVarName(targetVar) {
+				return []string{targetVar}, nil, targetVar == "HOME", true
+			}
 			return nil, nil, false, false
-		}
-		t := strings.TrimSpace(segArgv[1])
-		var targetVar string
-		if t == "-v" && len(segArgv) >= 3 {
-			targetVar = strings.TrimSpace(segArgv[2])
-		} else if strings.HasPrefix(t, "-v") && len(t) > 2 {
-			targetVar = strings.TrimSpace(t[2:])
-		}
-		if idx := strings.IndexByte(targetVar, '['); idx > 0 {
-			targetVar = targetVar[:idx]
-		}
-		if isValidPosixVarName(targetVar) {
-			return []string{targetVar}, nil, targetVar == "HOME", true
 		}
 		return nil, nil, false, false
 	case "read":
 		for i := 1; i < len(segArgv); i++ {
+			if nextI, ok, _ := consumePosixRedirArg(segArgv, nil, i); ok {
+				i = nextI
+				continue
+			}
 			t := strings.TrimSpace(segArgv[i])
 			if t == "" || t == "--" {
 				continue
-			}
-			if strings.HasPrefix(t, "<") || strings.HasPrefix(t, ">") {
-				break
 			}
 			if strings.HasPrefix(t, "-") && t != "-" {
 				for j := 1; j < len(t); j++ {
@@ -216,21 +234,27 @@ func extractPosixVarMutations(segArgv []string) (tainted []string, appends map[s
 		return mf.tainted, nil, mf.mutatedHome, false
 	case "unset":
 		for i := 1; i < len(segArgv); i++ {
+			if nextI, ok, _ := consumePosixRedirArg(segArgv, nil, i); ok {
+				i = nextI
+				continue
+			}
 			t := strings.TrimSpace(segArgv[i])
 			if t == "" || t == "--" || strings.HasPrefix(t, "-") {
 				continue
 			}
 			if isValidPosixVarName(t) {
 				tainted = append(tainted, t)
-				if t == "HOME" {
-					mutatedHome = true
-				}
+				mutatedHome = mutatedHome || t == "HOME"
 			}
 		}
 		return tainted, nil, mutatedHome, len(tainted) > 0
 	case "export", "local", "declare", "typeset", "readonly":
 		idx := 1
 		for idx < len(segArgv) {
+			if nextI, ok, _ := consumePosixRedirArg(segArgv, nil, idx); ok {
+				idx = nextI + 1
+				continue
+			}
 			t := strings.TrimSpace(segArgv[idx])
 			if t == "--" {
 				idx++
@@ -463,34 +487,4 @@ func hexNibble(c byte) (byte, bool) {
 	default:
 		return 0, false
 	}
-}
-
-// isUnsafePosixEnableArgs reports whether bash `enable` uses `-n` (disable
-// builtin for PATH shadowing), `-f` (`dlopen`), or dynamic options before `--`.
-func isUnsafePosixEnableArgs(argv []string, flags []uint8) bool {
-	for i := 1; i < len(argv); i++ {
-		tok := argv[i]
-		if tok == "" {
-			continue
-		}
-		if tok == "--" {
-			return false
-		}
-		var f uint8
-		if i < len(flags) {
-			f = flags[i]
-		}
-		dynOK := f&posixTokSingleQuotedOnly == 0
-		hasBrace := tokenHasBraceExpansionSyntax(tok) && (len(flags) == 0 || f&posixTokUnquotedBrace != 0)
-		if strings.HasPrefix(tok, "-") && tok != "-" {
-			for j := 1; j < len(tok); j++ {
-				if tok[j] == 'n' || tok[j] == 'f' || (dynOK && (tok[j] == '$' || tok[j] == '`' || (tok[j] == '{' && hasBrace))) {
-					return true
-				}
-			}
-			continue
-		}
-		return (dynOK && strings.ContainsAny(tok, "$`")) || hasBrace
-	}
-	return false
 }
