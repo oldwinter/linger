@@ -13,9 +13,10 @@ import (
 
 // verifyConfinedGitLocalConfigFilesNoIncludes inspects repo-controlled Git
 // config files (config, config.worktree, and commondir equivalents) before
-// running any repo-discovering `git config` command so include.path or
-// includeIf.*.path pointing to a FIFO fails closed immediately instead of
-// hanging during Git's early setup_git_directory config load.
+// running any repo-discovering `git config` command so include.path /
+// includeIf.*.path FIFOs, non-allowlisted extensions.* keys, and Git 2.54.0+
+// extensions.refStorage URI payloads (e.g. reftable:///outside) fail closed
+// immediately before setup_git_directory opens any ref backend or include file.
 func verifyConfinedGitLocalConfigFilesNoIncludes(
 	runCtx context.Context,
 	execPath string,
@@ -85,29 +86,45 @@ func verifyConfinedGitDirConfigFilesNoIncludes(
 		}
 		for _, baseName := range []string{"config", "config.worktree"} {
 			cfgPath := filepath.Join(cfgDir, baseName)
-			info, lerr := os.Lstat(cfgPath)
-			if errors.Is(lerr, os.ErrNotExist) {
+			raw, readErr := readBoundedRegularSingleLinkFile(cfgPath, maxGitConfigStreamBytes)
+			if errors.Is(readErr, os.ErrNotExist) {
 				continue
 			}
-			if lerr != nil || !precheckVerifyRegularSingleLinkControlFile(cfgPath, info) {
-				return false
-			}
-			raw, readErr := readBoundedFile(cfgPath, maxGitConfigStreamBytes)
 			if readErr != nil {
 				return false
 			}
-			if !containsASCIIFold(raw, "include") {
+			needsScan := containsASCIIFold(raw, "include") ||
+				containsASCIIFold(raw, "extension") ||
+				containsASCIIFold(raw, "refstorage") ||
+				containsASCIIFold(raw, "objectformat")
+			if !needsScan {
 				continue
 			}
 			if fileEnv == nil {
 				fileEnv = withIsolatedGitConfigFileEnv(env)
 			}
+			var sawRefStorage, sawObjectFormat bool
 			probeArgs := []string{"config", "--file", cfgPath, "--no-includes", "--null", "--list", "--name-only"}
 			cmd := buildDirectPrecheckCommand(execPath, hardenGitPrecheckBaseArgs(probeArgs))
 			cmd.Dir, cmd.Env = resolvedRoot, fileEnv
 			if !streamInspectGitConfigFileKeysWithPolicy(runCtx, cmd, func(name string) bool {
+				if strings.EqualFold(name, "extensions.refstorage") {
+					sawRefStorage = true
+				} else if strings.EqualFold(name, "extensions.objectformat") {
+					sawObjectFormat = true
+				}
 				return entryAllowed("local", name)
 			}) {
+				return false
+			}
+			if sawRefStorage && !verifyConfinedGitConfigFileValuesAllowed(
+				runCtx, execPath, fileEnv, resolvedRoot, cfgPath, "extensions.refstorage", isAllowedGitRefStorageValue,
+			) {
+				return false
+			}
+			if sawObjectFormat && !verifyConfinedGitConfigFileValuesAllowed(
+				runCtx, execPath, fileEnv, resolvedRoot, cfgPath, "extensions.objectformat", isAllowedGitObjectFormatValue,
+			) {
 				return false
 			}
 		}
@@ -115,21 +132,35 @@ func verifyConfinedGitDirConfigFilesNoIncludes(
 	return true
 }
 
+func isAllowedGitRefStorageValue(val string) bool {
+	return val == "files" || val == "reftable"
+}
+
+func isAllowedGitObjectFormatValue(val string) bool {
+	return val == "sha1" || val == "sha256"
+}
+
+func verifyConfinedGitConfigFileValuesAllowed(
+	runCtx context.Context,
+	execPath string,
+	fileEnv []string,
+	resolvedRoot, cfgPath, key string,
+	valueAllowed func(val string) bool,
+) bool {
+	probeArgs := []string{"config", "--file", cfgPath, "--no-includes", "--null", "--get-all", key}
+	cmd := buildDirectPrecheckCommand(execPath, hardenGitPrecheckBaseArgs(probeArgs))
+	cmd.Dir, cmd.Env = resolvedRoot, fileEnv
+	return streamInspectGitConfigFileNulTokens(runCtx, cmd, true, valueAllowed)
+}
+
 func resolveConfinedGitCommonDir(resolvedRoot, gitDir string) (commonDir string, present bool, err error) {
 	commonFile := filepath.Join(gitDir, "commondir")
-	info, lerr := os.Lstat(commonFile)
-	if errors.Is(lerr, os.ErrNotExist) {
+	raw, readErr := readBoundedRegularSingleLinkFile(commonFile, maxGitMetadataFileBytes)
+	if errors.Is(readErr, os.ErrNotExist) {
 		return "", false, nil
 	}
-	if lerr != nil || info.Mode()&os.ModeSymlink != 0 || isPrecheckReparsePoint(commonFile, info) || !info.Mode().IsRegular() {
-		return "", false, errors.New("git commondir metadata is unsafe")
-	}
-	if err := rejectHardLinkPrecheckFile(commonFile); err != nil {
-		return "", false, errors.New("git commondir hardlink is forbidden")
-	}
-	raw, readErr := readBoundedFile(commonFile, maxGitMetadataFileBytes)
 	if readErr != nil {
-		return "", false, errors.New("git commondir metadata cannot be read")
+		return "", false, errors.New("git commondir metadata is unsafe")
 	}
 	target, ok := parseSingleLineGitMetadata(raw)
 	if !ok || target == "" || target != strings.TrimSpace(target) {
@@ -195,6 +226,15 @@ func streamInspectGitConfigFileKeysWithPolicy(
 	cmd *exec.Cmd,
 	nameAllowed func(name string) bool,
 ) bool {
+	return streamInspectGitConfigFileNulTokens(runCtx, cmd, false, nameAllowed)
+}
+
+func streamInspectGitConfigFileNulTokens(
+	runCtx context.Context,
+	cmd *exec.Cmd,
+	requireNonEmpty bool,
+	tokenAllowed func(tok string) bool,
+) bool {
 	r, w, err := os.Pipe()
 	if err != nil {
 		return false
@@ -224,14 +264,14 @@ func streamInspectGitConfigFileKeysWithPolicy(
 	_ = w.Close()
 
 	scanSafe := true
+	entries := 0
 	scanDone := make(chan struct{})
 	go func() {
 		defer close(scanDone)
 		reader := bufio.NewReaderSize(r, 32<<10)
 		var totalBytes int64
-		entries := 0
 		for {
-			name, eof, ok := readBoundedNulToken(reader, &totalBytes)
+			tok, eof, ok := readBoundedNulToken(reader, &totalBytes)
 			if !ok {
 				scanSafe = false
 				closeRead()
@@ -241,7 +281,7 @@ func streamInspectGitConfigFileKeysWithPolicy(
 				return
 			}
 			entries++
-			if entries > maxGitConfigEntries || !nameAllowed(name) {
+			if entries > maxGitConfigEntries || !tokenAllowed(tok) {
 				scanSafe = false
 				closeRead()
 				return
@@ -260,7 +300,7 @@ func streamInspectGitConfigFileKeysWithPolicy(
 	select {
 	case res := <-waitDone:
 		<-scanDone
-		return res.err == nil && scanSafe
+		return res.err == nil && scanSafe && (!requireNonEmpty || entries > 0)
 	case <-runCtx.Done():
 		killProcessGroup(cmd.Process)
 		closeRead()

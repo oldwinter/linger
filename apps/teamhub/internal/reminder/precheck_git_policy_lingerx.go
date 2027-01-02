@@ -405,6 +405,7 @@ var gitPrecheckConfig = []string{
 	"attr.tree=", "diff.renameLimit=1000", "grep.fallbackToNoIndex=false",
 	"diff.orderFile=" + os.DevNull, "core.excludesFile=" + os.DevNull, "commit.template=",
 	"core.quotePath=false", "log.follow=false",
+	"core.multiPackIndex=false", "core.commitGraph=false",
 }
 
 type gitPrecheckHardenOptions struct {
