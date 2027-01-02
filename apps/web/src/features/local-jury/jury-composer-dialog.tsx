@@ -39,6 +39,7 @@ import {
   MIN_JURY_PERSONAS,
   normalizeJuryMemoryGuardStatus,
   normalizeVerdictCardForRoom,
+  parseStrictVerdictCard,
   runeLength,
   sanitizeAndClipRunes,
   type JuryDebateProgressEvent,
@@ -359,7 +360,19 @@ export function JuryComposerDialog({
         setErrorText(t(m.juryErrorMissingCard));
         return;
       }
-      const normalized = normalizeVerdictCardForRoom(response.verdict_card);
+      const normalized = parseStrictVerdictCard(response.verdict_card);
+      if (!normalized) {
+        setErrorText(
+          formatError(
+            new LocalJuryApiError({
+              status: 502,
+              code: "invalid_response",
+            }),
+            resolvedMode,
+          ),
+        );
+        return;
+      }
       setVerdictCard(normalized);
       setPostIdempotencyKey(createIdempotencyKey());
     } catch (error: unknown) {

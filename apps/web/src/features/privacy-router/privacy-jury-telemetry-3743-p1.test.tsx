@@ -661,7 +661,10 @@ describe("issue #3743: privacy-router, local-jury, and room context telemetry P1
     assertSanitized(document.body.textContent ?? "");
     cleanup();
 
-    // Live JuryComposerDialog receiving poisoned /guard and SSE event: result
+    // Live JuryComposerDialog receiving poisoned /guard and SSE event: result:
+    // 1. Non-string verdict_label fails closed with a sanitized alert (0 fake card, 0 Post button).
+    // 2. Valid string verdict_label with poisoned numeric sub-fields normalizes safely with 0 crash.
+    let sseAttempt = 0;
     const fetchImpl = vi.fn<typeof fetch>().mockImplementation(async (url) => {
       const target =
         typeof url === "string"
@@ -675,11 +678,16 @@ describe("issue #3743: privacy-router, local-jury, and room context telemetry P1
           status: 200,
         });
       }
+      sseAttempt += 1;
+      const cardForAttempt =
+        sseAttempt === 1
+          ? poisonedCard
+          : { ...poisonedCard, verdict_label: "caution" };
       return new Response(
         `event: result\ndata: ${JSON.stringify({
           debateId: "deb-poison",
           topic: "Malformed verdict resilience",
-          verdict_card: poisonedCard,
+          verdict_card: cardForAttempt,
         })}\n\n`,
         {
           headers: { "Content-Type": "text/event-stream" },
@@ -703,7 +711,18 @@ describe("issue #3743: privacy-router, local-jury, and room context telemetry P1
     expect(
       await screen.findByText(/24 GB guard · max 1 active · concurrency 1/i),
     ).toBeVisible();
-    fireEvent.click(screen.getByRole("button", { name: /^Run jury$/i }));
+    const runBtn = screen.getByRole("button", { name: /^Run jury$/i });
+    fireEvent.click(runBtn);
+    const invalidAlert = await screen.findByRole("alert");
+    assertSanitized(invalidAlert.textContent ?? "");
+    expect(
+      document.querySelector('[data-jury-verdict-card="true"]'),
+    ).toBeNull();
+    expect(
+      screen.queryByRole("button", { name: /Post single card to room/i }),
+    ).toBeNull();
+
+    fireEvent.click(runBtn);
     expect(await screen.findByText("Resilient Juror")).toBeVisible();
     assertSanitized(document.body.textContent ?? "");
   });

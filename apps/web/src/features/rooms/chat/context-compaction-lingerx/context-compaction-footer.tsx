@@ -11,11 +11,13 @@ import { TeamHubError } from "@/features/teamhub/teamhub-error";
 import type { TeamHubRoomAgentContextTelemetry } from "@/features/teamhub/teamhub-types";
 import { useT, useTranslation } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
+import { formatSafeUiError } from "@/lib/safe-error-detail";
 
 import {
   roomContextTelemetryQueryKey,
   roomMessagesQueryKey,
 } from "../../room-queries";
+import { parseStrictContextCompactResult } from "./context-compact-guard";
 import { compactionKeys } from "./use-pi-threshold";
 import { contextCompactionMessages as m } from "./context-compaction.messages";
 
@@ -108,8 +110,8 @@ function CompactionControls({
   const hasWindow = Boolean(entry.context_window && entry.model);
   const { mutationKey, inspectKey } = compactionKeys(tenantId, room, entry);
   const pending = useIsMutating({ mutationKey }) > 0;
-  const request = (action: "compact" | "configure", percent?: Preset) =>
-    teamHubData(
+  const request = async (action: "compact" | "configure", percent?: Preset) => {
+    const raw = await teamHubData(
       client.api.POST("/v0/rooms/{roomId}/context-compact", {
         params: { path: { roomId: room } },
         body: {
@@ -122,6 +124,12 @@ function CompactionControls({
         },
       }),
     );
+    const parsed = parseStrictContextCompactResult(raw);
+    if (!parsed) {
+      throw new Error("");
+    }
+    return parsed;
+  };
   const selected = pi
     ? entry.threshold_percent
     : (entry.threshold_percent ?? 0);
@@ -133,7 +141,14 @@ function CompactionControls({
       target === "compact" ? request("compact") : request("configure", target),
     onSuccess: async (result) => {
       if (result.status === "configured" && pi) {
-        cache.setQueryData(inspectKey, result);
+        if (
+          result.compaction_threshold_tokens !== undefined &&
+          result.threshold_percent !== undefined
+        ) {
+          cache.setQueryData(inspectKey, result);
+        } else {
+          await cache.invalidateQueries({ queryKey: inspectKey });
+        }
         return;
       }
       if (result.status !== "compacted" && result.status !== "configured")
@@ -165,6 +180,7 @@ function CompactionControls({
   const paused = pi && until > expired && until > Date.now();
   const disabled = working || pending || !available;
   const canSet = hasWindow && (!pi || selected !== undefined);
+  const showingError = available && !working && update.isError;
   function triggerUpdate(target: Preset | "compact") {
     if (disabled || inFlightTokenByScopeRef.current.has(scopeKey)) return;
     if (
@@ -186,15 +202,20 @@ function CompactionControls({
   }
   function feedback() {
     if (!available) return t(m.unsupported);
+    if (working) return t(m.busy);
+    if (update.isError) {
+      const isProxyFail =
+        update.error instanceof TeamHubError &&
+        update.error.code === "DAEMON_PROXY_FAILED";
+      return isProxyFail
+        ? t(m.failed)
+        : formatSafeUiError(update.error, t(m.failed));
+    }
     if (status === "unsupported")
       return t(
         update.variables?.target === "compact" ? m.unsupported : m.noThreshold,
       );
-    if (working || status === "busy") return t(m.busy);
-    if (update.isError)
-      return update.error instanceof TeamHubError
-        ? update.error.message
-        : t(m.failed);
+    if (status === "busy") return t(m.busy);
     switch (status) {
       case "compacted":
         return t(paused ? m.model : m.compacted);
@@ -272,7 +293,13 @@ function CompactionControls({
             ? copy.retry
             : t(m.compact)}
       </button>
-      <p role="status" className="text-[11px] leading-4 text-muted-foreground">
+      <p
+        role={showingError ? "alert" : "status"}
+        className={cn(
+          "text-[11px] leading-4",
+          showingError ? "text-destructive" : "text-muted-foreground",
+        )}
+      >
         {feedback()}
       </p>
     </div>
