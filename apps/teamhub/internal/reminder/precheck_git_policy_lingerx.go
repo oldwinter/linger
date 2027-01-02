@@ -99,6 +99,8 @@ var bannedGitLongFlags = []string{
 	"--submodule",
 	"--ignore-submodules",
 	"--no-ignore-submodules",
+	"--ignore-missing",
+	"--no-ignore-missing",
 	"--with-tree",
 	"--untracked",
 	"--no-exclude-standard",
@@ -447,6 +449,13 @@ func hardenGitPrecheckArgsWithOptions(args []string, opts gitPrecheckHardenOptio
 	}
 	hardened = append(hardened, args[idx+1:]...)
 	inv, parsed := parseReadOnlyGitInvocation(args)
+	// Appended protected exclude pathspecs intentionally omit a synthetic `--`
+	// separator because benign invocations may pass unseparated pathspecs
+	// (for example `git diff HEAD README.md`), where appending `--` causes Git
+	// to resolve those pathspecs as revisions and fail. Banned revision options
+	// (`--ignore-missing`, `--no-ignore-missing`, `--end-of-options`,
+	// `--no-index`, `--stdin`, `--default`) are blocked in bannedGitLongFlags
+	// so setup_revisions cannot drop or reinterpret appended exclude pathspecs.
 	switch subcmd {
 	case "grep", "status", "ls-files":
 		hardened = append(hardened, gitProtectedExcludePathspecs()...)

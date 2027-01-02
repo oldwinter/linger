@@ -299,11 +299,13 @@ func parseReadOnlyTestArgs(args []string) ([]string, bool) {
 // empty, git, jq file operands, ls, stat, and file-probing test/[ expressions
 // fail closed so ServerFallback cannot read or probe host server files.
 func validateServerFallbackClauses(clauses []precheckClause, confinedWorkDir string) (string, error) {
-	trimmedRoot := strings.TrimSpace(confinedWorkDir)
 	var resolvedRoot string
-	if trimmedRoot != "" {
+	if confinedWorkDir != "" {
+		if strings.TrimSpace(confinedWorkDir) == "" {
+			return "", errors.New("confined precheck root directory is unavailable")
+		}
 		var err error
-		resolvedRoot, err = resolveConfinedPrecheckRoot(trimmedRoot)
+		resolvedRoot, err = resolveConfinedPrecheckRoot(confinedWorkDir)
 		if err != nil {
 			return "", err
 		}
@@ -467,6 +469,9 @@ func rejectHardLinkPrecheckFile(target string) error {
 	}
 	if info.Mode()&os.ModeSymlink != 0 || isPrecheckReparsePoint(target, info) {
 		return errors.New("symlink target cannot be verified safely")
+	}
+	if !info.Mode().IsRegular() {
+		return errors.New("special file access is forbidden in confined workspace")
 	}
 	links, err := precheckFileLinkCount(target, info)
 	if errors.Is(err, os.ErrNotExist) {

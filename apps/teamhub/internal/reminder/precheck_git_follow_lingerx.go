@@ -171,7 +171,7 @@ func verifyConfinedGitFollowTarget(
 	if topErr != nil || topCode != 0 || topOut.Truncated() {
 		return false, false, false
 	}
-	topLevel, err := resolveNonProtectedDirectoryInsideRoot(resolvedRoot, strings.TrimSpace(string(topOut.Bytes())))
+	topLevel, err := resolveNonProtectedDirectoryInsideRoot(resolvedRoot, strings.TrimRight(string(topOut.Bytes()), "\r\n"))
 	if err != nil {
 		return false, false, false
 	}

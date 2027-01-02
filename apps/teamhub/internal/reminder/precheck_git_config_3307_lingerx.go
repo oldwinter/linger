@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -128,9 +129,8 @@ func resolveConfinedGitCommonDir(resolvedRoot, gitDir string) (commonDir string,
 	if readErr != nil {
 		return "", false, errors.New("git commondir metadata cannot be read")
 	}
-	line, _, _ := strings.Cut(strings.TrimSpace(string(raw)), "\n")
-	target := strings.TrimSpace(strings.TrimSuffix(line, "\r"))
-	if target == "" || strings.ContainsRune(target, '\x00') {
+	target, ok := parseSingleLineGitMetadata(raw)
+	if !ok || target == "" || target != strings.TrimSpace(target) {
 		return "", false, errors.New("git commondir target is invalid")
 	}
 	if !filepath.IsAbs(target) {
@@ -138,7 +138,7 @@ func resolveConfinedGitCommonDir(resolvedRoot, gitDir string) (commonDir string,
 	}
 	resolvedCommon, dirErr := resolveDirectoryInsideRoot(resolvedRoot, target)
 	if dirErr != nil {
-		return "", false, dirErr
+		return "", false, fmt.Errorf("git commondir escapes confined workspace: %w", dirErr)
 	}
 	return filepath.Clean(resolvedCommon), true, nil
 }

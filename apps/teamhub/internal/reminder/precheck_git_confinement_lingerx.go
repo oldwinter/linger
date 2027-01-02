@@ -1,6 +1,7 @@
 package reminder
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -251,8 +252,10 @@ func parseReadOnlyGitInvocation(args []string) (parsedReadOnlyGitInvocation, boo
 		return parsedReadOnlyGitInvocation{}, false
 	}
 	if subcommand == "log" {
-		if hasFollow, _, _, _ := gitLogFollowPathspec(inv); hasFollow && hasDisallowedGitFollowRefFlag(subcommand, inv.subArgs) {
-			return parsedReadOnlyGitInvocation{}, false
+		if hasFollow, _, _, followOK := gitLogFollowPathspec(inv); hasFollow {
+			if !followOK || hasDisallowedGitFollowRefFlag(subcommand, inv.subArgs) {
+				return parsedReadOnlyGitInvocation{}, false
+			}
 		}
 	}
 	return inv, true
@@ -486,18 +489,41 @@ func verifyConfinedGitRepositoryDetailed(resolvedRoot, effectiveDir string) (rep
 	return repoRoot, gitDir, nil
 }
 
+// parseSingleLineGitMetadata decodes a single-line Git metadata file (such as
+// `.git` or `.git/commondir`), rejecting NUL bytes and multi-line content while
+// stripping at most one trailing LF or CRLF line ending so significant path
+// whitespace is preserved verbatim for strict validation.
+func parseSingleLineGitMetadata(raw []byte) (string, bool) {
+	if bytes.IndexByte(raw, 0) >= 0 {
+		return "", false
+	}
+	line := string(raw)
+	if strings.HasSuffix(line, "\r\n") {
+		line = line[:len(line)-2]
+	} else if strings.HasSuffix(line, "\n") {
+		line = line[:len(line)-1]
+	}
+	if strings.ContainsAny(line, "\r\n") {
+		return "", false
+	}
+	return line, true
+}
+
 func resolveConfinedGitDirPointer(resolvedRoot, repoDir, dotGitFile string) (string, error) {
 	raw, err := readBoundedFile(dotGitFile, maxGitMetadataFileBytes)
 	if err != nil {
 		return "", errors.New("gitdir pointer file cannot be read safely")
 	}
-	line, _, _ := strings.Cut(strings.TrimSpace(string(raw)), "\n")
-	line = strings.TrimSpace(strings.TrimSuffix(line, "\r"))
-	if !strings.HasPrefix(line, "gitdir:") {
+	line, ok := parseSingleLineGitMetadata(raw)
+	if !ok {
 		return "", errors.New("git metadata file is not a valid gitdir pointer")
 	}
-	target := strings.TrimSpace(strings.TrimPrefix(line, "gitdir:"))
-	if target == "" || strings.ContainsRune(target, '\x00') {
+	// Git's read_gitfile_gently requires the exact literal "gitdir: " prefix
+	// (single ASCII space) and treats any additional leading or trailing
+	// whitespace as part of the target path. Reject any extra whitespace so Go
+	// confinement cannot desync from Git onto a space-padded symlink.
+	target, hasPrefix := strings.CutPrefix(line, "gitdir: ")
+	if !hasPrefix || target == "" || target != strings.TrimSpace(target) {
 		return "", errors.New("gitdir pointer target is invalid")
 	}
 	if !filepath.IsAbs(target) {
@@ -528,30 +554,11 @@ func verifyConfinedGitDirMetadata(resolvedRoot, gitDir string) error {
 		return err
 	}
 
-	commonFile := filepath.Join(gitDir, "commondir")
-	if info, err := os.Lstat(commonFile); err == nil {
-		if info.Mode()&os.ModeSymlink != 0 || isPrecheckReparsePoint(commonFile, info) || !info.Mode().IsRegular() {
-			return errors.New("git commondir metadata is unsafe")
-		}
-		if err := rejectHardLinkPrecheckFile(commonFile); err != nil {
-			return errors.New("git commondir hardlink is forbidden")
-		}
-		raw, readErr := readBoundedFile(commonFile, maxGitMetadataFileBytes)
-		if readErr != nil {
-			return errors.New("git commondir metadata cannot be read")
-		}
-		line, _, _ := strings.Cut(strings.TrimSpace(string(raw)), "\n")
-		target := strings.TrimSpace(strings.TrimSuffix(line, "\r"))
-		if target == "" || strings.ContainsRune(target, '\x00') {
-			return errors.New("git commondir target is invalid")
-		}
-		if !filepath.IsAbs(target) {
-			target = filepath.Join(gitDir, target)
-		}
-		resolvedCommon, dirErr := resolveDirectoryInsideRoot(resolvedRoot, target)
-		if dirErr != nil {
-			return fmt.Errorf("git commondir escapes confined workspace: %w", dirErr)
-		}
+	resolvedCommon, hasCommon, commonErr := resolveConfinedGitCommonDir(resolvedRoot, gitDir)
+	if commonErr != nil {
+		return commonErr
+	}
+	if hasCommon {
 		if err := verifyConfinedGitDirTree(resolvedCommon, false, visited); err != nil {
 			return err
 		}
@@ -734,15 +741,20 @@ func verifyConfinedGitObjectsAlternates(
 	if err != nil {
 		return errors.New("git alternates metadata cannot be read")
 	}
+	if bytes.IndexByte(raw, 0) >= 0 {
+		return errors.New("git alternates entry is invalid")
+	}
 	for _, line := range strings.Split(string(raw), "\n") {
-		trimmed := strings.TrimSpace(strings.TrimSuffix(line, "\r"))
-		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
-		if strings.ContainsRune(trimmed, '\x00') || strings.HasPrefix(trimmed, "\"") {
+		// Git's alternates parser splits strictly on LF and preserves CR
+		// literally in entry paths, so reject any CR, C-quoted entry, or
+		// leading/trailing whitespace fail-closed.
+		if strings.ContainsRune(line, '\r') || strings.HasPrefix(line, "\"") || line != strings.TrimSpace(line) {
 			return errors.New("git alternates entry is invalid")
 		}
-		target := trimmed
+		target := line
 		if !filepath.IsAbs(target) {
 			target = filepath.Join(cleanObjectsDir, target)
 		}
