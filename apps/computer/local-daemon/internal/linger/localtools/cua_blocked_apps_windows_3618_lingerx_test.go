@@ -1035,6 +1035,22 @@ func TestBlockedApps3618StressTimingBudget(t *testing.T) {
 			}),
 			expectBlocked: false,
 		},
+		{
+			name: "P1-R4 bash 2000x compound heredocs (34KB)",
+			args: mustMarshal(map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", strings.Repeat("{ cat; } <<'EOF'\n", 2000)},
+			}),
+			expectBlocked: true,
+		},
+		{
+			name: "P1-R4 bash 2000x backslash-delim heredocs (28KB)",
+			args: mustMarshal(map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", strings.Repeat("cat <<\\EOF\n", 2000)},
+			}),
+			expectBlocked: true,
+		},
 	}
 
 	for _, wl := range workloads {
@@ -1113,13 +1129,6 @@ func TestBlockedApps3618R2HeredocQuotedBenignAndUnquotedSecurityAll3Gates(t *tes
 			args: mustMarshal(map[string]any{
 				"name":                 "bash",
 				"additional_arguments": []string{"-c", "cat <<\"EOF\"\n$((a=1))\nEOF\necho hi"},
-			}),
-		},
-		{
-			name: "R2 quoted backslash-escaped heredoc cat <<\\EOF with $((a=1))",
-			args: mustMarshal(map[string]any{
-				"name":                 "bash",
-				"additional_arguments": []string{"-c", "cat <<\\EOF\n$((a=1))\nEOF\necho hi"},
 			}),
 		},
 		{
@@ -1251,6 +1260,13 @@ func TestBlockedApps3618R2HeredocQuotedBenignAndUnquotedSecurityAll3Gates(t *tes
 			args: mustMarshal(map[string]any{
 				"name":                 "bash",
 				"additional_arguments": []string{"-c", "cat <<'EOF' | bash\n1Password\nEOF"},
+			}),
+		},
+		{
+			name: "R4 Option A backslash-escaped heredoc delimiter cat <<\\EOF fails closed",
+			args: mustMarshal(map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", "cat <<\\EOF\n$((a=1))\nEOF\necho hi"},
 			}),
 		},
 	}
@@ -1660,17 +1676,34 @@ func TestBlockedApps3618R3RealBashDifferentialCanaryAll3Gates(t *testing.T) {
 			expectCanaryHit: true,
 		},
 		{
-			name:               "R3 arith with 2-branch case + bitwise shift << EOF (Bash 4+/dash)",
+			name:               "R3 arith with 2-branch case + bitwise shift << EOF (dash)",
 			script:             "echo $(( $(case x in x) echo 1 ;; y) echo 2 ;; esac) << EOF ))\n1Password\nEOF",
 			expectBlocked:      true,
-			expectCanaryBashV4: true,
 			expectCanaryInDash: true,
 		},
 		{
-			name:               "R3 standalone (( with 2-branch case + bitwise shift << EOF (Bash 4+)",
-			script:             "(( $(case x in x) echo 1 ;; y) echo 2 ;; esac) << EOF ))\n1Password\nEOF",
+			name:               "R4 arith with paramexp parens + bitwise shift << EOF (Bash 3.2+/5.x/dash)",
+			script:             "x=1; echo $(( $(echo \"${x:-)}\") + $(echo \"${x:-)}\") << EOF ))\n1Password\nEOF",
 			expectBlocked:      true,
-			expectCanaryBashV4: true,
+			expectCanaryHit:    true,
+			expectCanaryInDash: true,
+		},
+		{
+			name:            "R4 deprecated arith $[...] with balanced 2-branch case + bitwise shift << EOF",
+			script:          "echo $[ $(case x in (x) echo 1 ;; (y) echo 2 ;; esac) << EOF ]\n1Password\nEOF",
+			expectBlocked:   true,
+			expectCanaryHit: true,
+		},
+		{
+			name:            "R4 standalone (( with balanced 2-branch case + bitwise shift << EOF",
+			script:          "(( $(case x in (x) echo 1 ;; (y) echo 2 ;; esac) << EOF ))\n1Password\nEOF",
+			expectBlocked:   true,
+			expectCanaryHit: true,
+		},
+		{
+			name:          "R3 standalone (( with unbalanced 2-branch case + bitwise shift << EOF (parser guard)",
+			script:        "(( $(case x in x) echo 1 ;; y) echo 2 ;; esac) << EOF ))\n1Password\nEOF",
+			expectBlocked: true,
 		},
 		{
 			name:               "R3 cmdsub with case branch + cat <<EOF (dash)",
@@ -1761,6 +1794,249 @@ func TestBlockedApps3618R3RealBashDifferentialCanaryAll3Gates(t *testing.T) {
 			expectCanaryInDash: true,
 		},
 
+		// R4 Option A P0-1 compound-command heredoc & here-string differential canaries (real Bash & dash!)
+		{
+			name:            "R4-P0-1 brace group { bash; } <<'EOF'",
+			script:          "{ bash; } <<'EOF'\n1Password\nEOF",
+			expectBlocked:   true,
+			expectCanaryHit: true,
+		},
+		{
+			name:               "R4-P0-1 brace group { sh; } <<'EOF' (bash+dash)",
+			script:             "{ sh; } <<'EOF'\n1Password\nEOF",
+			expectBlocked:      true,
+			expectCanaryHit:    true,
+			expectCanaryInDash: true,
+		},
+		{
+			name:               "R4-P0-1 multiline brace group { nl sh nl } <<'EOF'",
+			script:             "{\n  sh\n} <<'EOF'\n1Password\nEOF",
+			expectBlocked:      true,
+			expectCanaryHit:    true,
+			expectCanaryInDash: true,
+		},
+		{
+			name:               "R4-P0-1 if-then-fi <<'EOF' (bash+dash)",
+			script:             "if true; then sh; fi <<'EOF'\n1Password\nEOF",
+			expectBlocked:      true,
+			expectCanaryHit:    true,
+			expectCanaryInDash: true,
+		},
+		{
+			name:            "R4-P0-1 if true; then bash; fi <<'EOF'",
+			script:          "if true; then bash; fi <<'EOF'\n1Password\nEOF",
+			expectBlocked:   true,
+			expectCanaryHit: true,
+		},
+		{
+			name:               "R4-P0-1 multiline if-then-fi <<'EOF'",
+			script:             "if true; then\n  sh\nfi <<'EOF'\n1Password\nEOF",
+			expectBlocked:      true,
+			expectCanaryHit:    true,
+			expectCanaryInDash: true,
+		},
+		{
+			name:               "R4-P0-1 while ... done <<'EOF' (bash+dash)",
+			script:             "while sh; do break; done <<'EOF'\n1Password\nEOF",
+			expectBlocked:      true,
+			expectCanaryHit:    true,
+			expectCanaryInDash: true,
+		},
+		{
+			name:            "R4-P0-1 while bash; do break; done <<'EOF'",
+			script:          "while bash; do break; done <<'EOF'\n1Password\nEOF",
+			expectBlocked:   true,
+			expectCanaryHit: true,
+		},
+		{
+			name:               "R4-P0-1 until ... done <<'EOF' (bash+dash)",
+			script:             "until sh; do break; done <<'EOF'\n1Password\nEOF",
+			expectBlocked:      true,
+			expectCanaryHit:    true,
+			expectCanaryInDash: true,
+		},
+		{
+			name:               "R4-P0-1 for ... done <<'EOF' (bash+dash)",
+			script:             "for x in 1; do sh; done <<'EOF'\n1Password\nEOF",
+			expectBlocked:      true,
+			expectCanaryHit:    true,
+			expectCanaryInDash: true,
+		},
+		{
+			name:            "R4-P0-1 for x in 1; do bash; done <<'EOF'",
+			script:          "for x in 1; do bash; done <<'EOF'\n1Password\nEOF",
+			expectBlocked:   true,
+			expectCanaryHit: true,
+		},
+		{
+			name:               "R4-P0-1 case ... esac <<'EOF' (bash+dash)",
+			script:             "case x in x) sh ;; esac <<'EOF'\n1Password\nEOF",
+			expectBlocked:      true,
+			expectCanaryHit:    true,
+			expectCanaryInDash: true,
+		},
+		{
+			name:            "R4-P0-1 case x in x) bash ;; esac <<'EOF'",
+			script:          "case x in x) bash ;; esac <<'EOF'\n1Password\nEOF",
+			expectBlocked:   true,
+			expectCanaryHit: true,
+		},
+		{
+			name:               "R4-P0-1 single-line subshell (sh) <<'EOF' (bash+dash)",
+			script:             "(sh) <<'EOF'\n1Password\nEOF",
+			expectBlocked:      true,
+			expectCanaryHit:    true,
+			expectCanaryInDash: true,
+		},
+		{
+			name:               "R4-P0-1 multiline subshell ( nl sh nl ) <<'EOF' (bash+dash)",
+			script:             "(\n  sh\n) <<'EOF'\n1Password\nEOF",
+			expectBlocked:      true,
+			expectCanaryHit:    true,
+			expectCanaryInDash: true,
+		},
+		{
+			name:               "R4-P0-1 function def f() { sh; } <<'EOF'",
+			script:             "f() { sh; } <<'EOF'\n1Password\nEOF\nf",
+			expectBlocked:      true,
+			expectCanaryHit:    true,
+			expectCanaryInDash: true,
+		},
+		{
+			name:               "R4-P0-1 function shadow cat() { sh; } then cat <<'EOF'",
+			script:             "cat() { sh; }\ncat <<'EOF'\n1Password\nEOF",
+			expectBlocked:      true,
+			expectCanaryHit:    true,
+			expectCanaryInDash: true,
+		},
+		{
+			name:               "R4-P0-1 spaced-paren function shadow cat ( ) { sh; } then cat <<'EOF'",
+			script:             "cat ( ) { sh; }\ncat <<'EOF'\n1Password\nEOF",
+			expectBlocked:      true,
+			expectCanaryHit:    true,
+			expectCanaryInDash: true,
+		},
+		{
+			name:               "R4-P0-1 eval function shadow then cat <<'EOF'",
+			script:             "eval 'cat() { sh; }'\ncat <<'EOF'\n1Password\nEOF",
+			expectBlocked:      true,
+			expectCanaryHit:    true,
+			expectCanaryInDash: true,
+		},
+		{
+			name:               "R4-P0-1 trailing pipe newline cat <<'EOF' | nl ... sh",
+			script:             "cat <<'EOF' |\n1Password\nEOF\nsh",
+			expectBlocked:      true,
+			expectCanaryHit:    true,
+			expectCanaryInDash: true,
+		},
+		{
+			name:               "R4-P0-1 assignment-only VAR=1 <<'EOF' quote-desync",
+			script:             "VAR=1 <<'EOF'\n'\nEOF\n1Password\n# '",
+			expectBlocked:      true,
+			expectCanaryHit:    true,
+			expectCanaryInDash: true,
+		},
+		{
+			name:            "R4-P0-1 compound closer here-string { bash; } <<< '1Password'",
+			script:          "{ bash; } <<< '1Password'",
+			expectBlocked:   true,
+			expectCanaryHit: true,
+		},
+		{
+			name:            "R4-P0-1 compound closer here-string if true; then bash; fi <<< '1Password'",
+			script:          "if true; then bash; fi <<< '1Password'",
+			expectBlocked:   true,
+			expectCanaryHit: true,
+		},
+
+		// R4 Option A P0-2 backslash-escaped & exotic delimiter fail-closed canaries (real Bash & dash!)
+		{
+			name:               "R4-P0-2 double-quoted backslash delimiter cat <<\"EO\\\\\"F",
+			script:             "cat <<\"EO\\\\\"F\nEO\\F\n1Password\nEOF",
+			expectBlocked:      true,
+			expectCanaryHit:    true,
+			expectCanaryInDash: true,
+		},
+		{
+			name:               "R4-P0-2 double-quoted escaped-quote delimiter cat <<\"EO\\\"F\" quote-desync",
+			script:             "cat <<\"EO\\\"F\"\nEO\"F\n1Password\n# \"",
+			expectBlocked:      true,
+			expectCanaryHit:    true,
+			expectCanaryInDash: true,
+		},
+		{
+			name:               "R4-P0-2 double-quoted embedded-single-quote delimiter cat <<\"EO'F\" quote-desync",
+			script:             "cat <<\"EO'F\"\nEO'F\n1Password\n# '",
+			expectBlocked:      true,
+			expectCanaryHit:    true,
+			expectCanaryInDash: true,
+		},
+		{
+			name:               "R4-P0-2 unquoted backslash delimiter cat <<\\EOF quote-desync",
+			script:             "cat <<\\EOF\n'\nEOF\n1Password\n# '",
+			expectBlocked:      true,
+			expectCanaryHit:    true,
+			expectCanaryInDash: true,
+		},
+		{
+			name:          "R4-P0-2 unquoted backslash delimiter cat <<\\EOF fails closed under Option A",
+			script:        "cat <<\\EOF\n$((a=1))\nEOF\necho hi",
+			expectBlocked: true,
+		},
+		{
+			name:               "R4-P0-2 mid-word backslash delimiter cat <<E\\OF quote-desync",
+			script:             "cat <<E\\OF\n'\nEOF\n1Password\n# '",
+			expectBlocked:      true,
+			expectCanaryHit:    true,
+			expectCanaryInDash: true,
+		},
+		{
+			name:               "R4-P0-2 mixed adjacent quotes delimiter cat <<'E''O''F' quote-desync",
+			script:             "cat <<'E''O''F'\n'\nEOF\n1Password\n# '",
+			expectBlocked:      true,
+			expectCanaryHit:    true,
+			expectCanaryInDash: true,
+		},
+		{
+			name:               "R4-P0-2 partial quotes delimiter cat <<\"EO\"F quote-desync",
+			script:             "cat <<\"EO\"F\n'\nEOF\n1Password\n# '",
+			expectBlocked:      true,
+			expectCanaryHit:    true,
+			expectCanaryInDash: true,
+		},
+		{
+			name:            "R4-P0-2 locale quote delimiter cat <<$\"EOF\" quote-desync",
+			script:          "cat <<$\"EOF\"\n'\nEOF\n1Password\n# '",
+			expectBlocked:   true,
+			expectCanaryHit: true,
+		},
+		{
+			name:               "R4-P0-2 dynamic var delimiter cat <<$d quote-desync",
+			script:             "cat <<$d\n'\n$d\n1Password\n# '",
+			expectBlocked:      true,
+			expectCanaryHit:    true,
+			expectCanaryInDash: true,
+		},
+		{
+			name:            "R4-P0-2 unquoted heredoc line-cont delimiter split quote-desync",
+			script:          "cat <<EOF\n'\nEO\\\nF\n1Password\n# '",
+			expectBlocked:   true,
+			expectCanaryHit: true,
+		},
+		{
+			name:            "R4-P0-2 unclosed unquoted heredoc single-quoted cmdsub $(1Password)",
+			script:          "cat <<MISSING\n'\n$(1Password)\n# '",
+			expectBlocked:   true,
+			expectCanaryHit: true,
+		},
+		{
+			name:            "R4 arith nested cmdsub with proc-sub $(( $(cat <(1Password)) ))",
+			script:          "echo $(( $(cat <(1Password >&2; echo 1)) ))",
+			expectBlocked:   true,
+			expectCanaryHit: true,
+		},
+
 		// Benign positive controls — real bash must NOT hit canary AND all 3 CUA gates must ALLOW!
 		{
 			name:          "R3 benign quoted single-quote heredoc",
@@ -1773,13 +2049,53 @@ func TestBlockedApps3618R3RealBashDifferentialCanaryAll3Gates(t *testing.T) {
 			expectBlocked: false,
 		},
 		{
-			name:          "R3 benign quoted backslash heredoc",
-			script:        "cat <<\\EOF\n$((a=1))\nEOF\necho hi",
+			name:          "R4 benign tab-stripped unquoted heredoc cat <<-EOF",
+			script:        "cat <<-EOF\n\t$((a=1))\n\tEOF\necho hi",
 			expectBlocked: false,
 		},
 		{
 			name:          "R3 benign tab-stripped quoted heredoc",
 			script:        "cat <<-'EOF'\n\t$((a=1))\n\tEOF\necho hi",
+			expectBlocked: false,
+		},
+		{
+			name:          "R4 benign tab-stripped double-quoted heredoc cat <<-\"EOF\"",
+			script:        "cat <<-\"EOF\"\n\t$((a=1))\n\tEOF\necho hi",
+			expectBlocked: false,
+		},
+		{
+			name:          "R4 benign pure-ASCII delimiter with dots, hyphens, digits",
+			script:        "cat <<'END_1.2-ok'\n$((a=1))\nEND_1.2-ok\necho ok",
+			expectBlocked: false,
+		},
+		{
+			name:          "R4 benign piped heredoc to data filter grep",
+			script:        "cat <<'EOF' | grep foo\nfoo $((a=1))\nEOF",
+			expectBlocked: false,
+		},
+		{
+			name:          "R4 benign bitwise shift << inside if block",
+			script:        "if true; then echo $((1 << 2)); fi",
+			expectBlocked: false,
+		},
+		{
+			name:          "R4 benign bitwise shift << inside bash for ((...))",
+			script:        "for ((i=0; i<(1<<2); i++)); do echo $i; done",
+			expectBlocked: false,
+		},
+		{
+			name:          "R4 benign arith less-than plus grouped bitwise shift $((1 < (2 << 3)))",
+			script:        "echo $((1 < (2 << 3)))",
+			expectBlocked: false,
+		},
+		{
+			name:          "R4 benign closed if block followed by simple command heredoc",
+			script:        "if true; then echo ok; fi\ncat <<'EOF'\n$((a=1))\nEOF\necho ok",
+			expectBlocked: false,
+		},
+		{
+			name:          "R4 benign keyword as argument before simple command heredoc",
+			script:        "echo if\ncat <<'EOF'\n$((a=1))\nEOF\necho ok",
 			expectBlocked: false,
 		},
 		{

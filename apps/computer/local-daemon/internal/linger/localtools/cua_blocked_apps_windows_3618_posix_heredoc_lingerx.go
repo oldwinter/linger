@@ -9,165 +9,6 @@ type posixHereDoc struct {
 	rawEnd   int
 }
 
-type posixPendingHereDoc struct {
-	delim     string
-	quoted    bool
-	stripTabs bool
-	segIdx    int
-}
-
-type posixHereDocLineState struct {
-	awaitingDelim   bool
-	awaitingTabs    bool
-	awaitingSegIdx  int
-	delimInvalid    bool
-	lineInvalid     bool
-	poisoned        bool
-	pending         []posixPendingHereDoc
-	unmatchedDelims map[string]struct{}
-	scanBudget      int
-	inBacktick      bool
-	parenDepth      int
-	braceExpDepth   int
-	bracketDepth    int
-	expOpenedOnLine bool
-}
-
-func (s *posixHereDocLineState) startOperator(stripTabs bool, segIdx int) {
-	if s.poisoned || s.lineInvalid || s.inBacktick || s.parenDepth > 0 || s.braceExpDepth > 0 || s.bracketDepth > 0 {
-		s.lineInvalid = true
-		return
-	}
-	s.awaitingDelim = true
-	s.awaitingTabs = stripTabs
-	s.awaitingSegIdx = segIdx
-	s.delimInvalid = false
-}
-
-func (s *posixHereDocLineState) markDelimInvalid() {
-	if s.awaitingDelim {
-		s.delimInvalid = true
-	}
-}
-
-func (s *posixHereDocLineState) onDoubleQuoteDollar(raw string, i int) {
-	if i+1 >= len(raw) {
-		return
-	}
-	next := raw[i+1]
-	if next == '(' || next == '\\' {
-		// Double-quoted `$(...)` or line-continued `$\<nl>(...)` can nest fresh
-		// double quotes across multiple lines and desync flat `inQuote` state.
-		s.poisoned = true
-		return
-	}
-	if next == '{' && !isSimplePosixBraceVar(raw, i+2) {
-		// Double-quoted `${var:-"..."}` can nest double quotes across lines.
-		s.poisoned = true
-	}
-}
-
-func (s *posixHereDocLineState) onDoubleQuoteBacktick() {
-	// Double-quoted backticks can contain escaped quotes and desync `inQuote`.
-	s.poisoned = true
-}
-
-func (s *posixHereDocLineState) onToken(tokVal string, tokQuoted, tokEscaped bool, flags uint8) {
-	// An unquoted `alias` definition can remap subsequent command heads to `#`
-	// or a stdin-executing shell (`alias c='#'` / `alias c=bash`), so refuse
-	// heredoc body skipping for the remainder of the script (fail-closed).
-	if !tokQuoted && !tokEscaped && tokVal == "alias" {
-		s.poisoned = true
-	}
-	if !s.awaitingDelim {
-		return
-	}
-	if !s.delimInvalid && isSafePosixHereDocDelimiter(tokVal, flags) {
-		s.pending = append(s.pending, posixPendingHereDoc{
-			delim:     tokVal,
-			quoted:    tokQuoted || tokEscaped,
-			stripTabs: s.awaitingTabs,
-			segIdx:    s.awaitingSegIdx,
-		})
-	} else {
-		s.lineInvalid = true
-	}
-	s.awaitingDelim = false
-	s.awaitingTabs = false
-	s.delimInvalid = false
-}
-
-func (s *posixHereDocLineState) onControlSep() {
-	if s.awaitingDelim {
-		s.lineInvalid = true
-		s.awaitingDelim = false
-		s.delimInvalid = false
-	}
-}
-
-func (s *posixHereDocLineState) onBareCR() {
-	s.lineInvalid = true
-	s.awaitingDelim = false
-	s.delimInvalid = false
-}
-
-func (s *posixHereDocLineState) onNewline(raw string, startPos int, segments []posixShellSegment) (int, bool) {
-	s.onControlSep()
-	if s.inBacktick || s.braceExpDepth > 0 || s.bracketDepth > 0 || (s.parenDepth > 0 && s.expOpenedOnLine) {
-		s.poisoned = true
-	}
-	canConsume := !s.poisoned && !s.lineInvalid && len(s.pending) > 0
-	s.lineInvalid = false
-	s.expOpenedOnLine = false
-	if canConsume {
-		if s.unmatchedDelims == nil {
-			s.unmatchedDelims = make(map[string]struct{}, 4)
-		}
-		if nextPos, ok := consumePosixHereDocs(raw, startPos, s.pending, segments, s.unmatchedDelims, &s.scanBudget); ok {
-			s.pending = s.pending[:0]
-			return nextPos, true
-		}
-	}
-	s.pending = s.pending[:0]
-	return startPos, false
-}
-
-func (s *posixHereDocLineState) onMetaChar(raw string, i int) {
-	ch := raw[i]
-	n := len(raw)
-	switch ch {
-	case '`':
-		s.lineInvalid = true
-		s.inBacktick = !s.inBacktick
-	case '(':
-		s.lineInvalid = true
-		s.parenDepth++
-		if (i > 0 && (raw[i-1] == '$' || raw[i-1] == '=')) || (i+1 < n && raw[i+1] == '(') {
-			s.expOpenedOnLine = true
-		}
-	case ')':
-		if s.parenDepth > 0 {
-			s.parenDepth--
-		}
-	case '[':
-		s.lineInvalid = true
-		s.bracketDepth++
-	case ']':
-		if s.bracketDepth > 0 {
-			s.bracketDepth--
-		}
-	case '{':
-		if i > 0 && raw[i-1] == '$' {
-			s.lineInvalid = true
-			s.braceExpDepth++
-		}
-	case '}':
-		if s.braceExpDepth > 0 {
-			s.braceExpDepth--
-		}
-	}
-}
-
 // isSimplePosixBraceVar reports whether raw[start:] begins with a plain ASCII
 // identifier immediately terminated by `}` (e.g. `${HOME}` or `${FOO}`), which
 // cannot contain nested double quotes or expansion operators.
@@ -185,30 +26,6 @@ func isSimplePosixBraceVar(raw string, start int) bool {
 		i++
 	}
 	return i < n && raw[i] == '}'
-}
-
-// isSafePosixHereDocDelimiter reports whether delim is a simple, non-empty,
-// literal POSIX heredoc delimiter free of shell metacharacters, expansions,
-// whitespace, or control bytes. Any non-simple delimiter refuses body skipping
-// (fail-closed) so dynamic or malformed `<<$d` / `<<$(...)` / `<<""` can never
-// swallow following commands.
-func isSafePosixHereDocDelimiter(delim string, tokFlags uint8) bool {
-	if delim == "" {
-		return false
-	}
-	if tokFlags&(posixTokActiveDollar|posixTokUnquotedBrace|posixTokUnquotedGlob) != 0 {
-		return false
-	}
-	for i := range len(delim) {
-		c := delim[i]
-		if c <= 0x20 || c >= 0x7f {
-			return false
-		}
-		if strings.IndexByte("$`(){};&|<>*?[]'\"\\#!~", c) >= 0 {
-			return false
-		}
-	}
-	return true
 }
 
 // hasPosixExecRedirPrefix reports whether segArgv starts with `exec` (optionally
@@ -270,9 +87,9 @@ func consumePosixHereDocs(
 	segments []posixShellSegment,
 	unmatchedDelims map[string]struct{},
 	scanBudget *int,
-) (int, bool) {
+) (int, posixHereDocConsumeStatus) {
 	if len(pending) == 0 || *scanBudget <= 0 {
-		return startPos, false
+		return startPos, posixHereDocUnclosed
 	}
 	n := len(raw)
 	pos := startPos
@@ -284,7 +101,7 @@ func consumePosixHereDocs(
 		}
 		key := keyPrefix + hd.delim
 		if _, knownUnmatched := unmatchedDelims[key]; knownUnmatched {
-			return startPos, false
+			return startPos, posixHereDocUnclosed
 		}
 		bodyStart := pos
 		bodyEnd := -1
@@ -347,7 +164,7 @@ func consumePosixHereDocs(
 						if !logicalOverflow && string(logicalBuf) == hd.delim {
 							// Unquoted `EO\<nl>F` / `EOF\<nl><nl>` closes the
 							// heredoc in Bash; fail closed so trailing lines stay live.
-							return startPos, false
+							return startPos, posixHereDocLineContSplit
 						}
 						continuing = false
 						logicalOverflow = false
@@ -356,12 +173,12 @@ func consumePosixHereDocs(
 				}
 			}
 			if *scanBudget <= 0 {
-				return startPos, false
+				return startPos, posixHereDocUnclosed
 			}
 		}
 		if bodyEnd < 0 {
 			unmatchedDelims[key] = struct{}{}
-			return startPos, false
+			return startPos, posixHereDocUnclosed
 		}
 		matched = append(matched, posixHereDoc{
 			body:     raw[bodyStart:bodyEnd],
@@ -376,7 +193,7 @@ func consumePosixHereDocs(
 			segments[hd.segIdx].hereDocs = append(segments[hd.segIdx].hereDocs, matched[idx])
 		}
 	}
-	return pos, true
+	return pos, posixHereDocConsumed
 }
 
 // stripPosixHereDocBodiesFromRaw removes heredoc body+delimiter byte ranges
