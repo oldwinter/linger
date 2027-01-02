@@ -236,46 +236,58 @@ private struct OpsAgentRowView: View {
         let statusText = opsAgentStatusLabel(statusCode, customLabel: availability?.availability.label, language: language)
 
         HStack(spacing: 12) {
-            TownAgentAvatarView(spec: avatarSpec, size: 42)
+            Button(action: onOpenDetail) {
+                HStack(spacing: 12) {
+                    TownAgentAvatarView(spec: avatarSpec, size: TownSpacing.rowIconWell)
+                        .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
 
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 8) {
-                    Text(agent.displayName)
-                        .font(TownTypography.rowTitle.weight(.semibold))
-                        .foregroundStyle(colors.ink)
-                        .lineLimit(1)
-                    TownBadge(label: statusText, dotColor: dotColor)
-                }
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 8) {
+                            Text(agent.displayName)
+                                .font(TownTypography.rowTitle.weight(.semibold))
+                                .foregroundStyle(colors.ink)
+                                .lineLimit(1)
+                            TownBadge(
+                                label: statusText,
+                                dotColor: dotColor,
+                                borderColor: colors.borderHairline
+                            )
+                        }
 
-                if !agent.description.isEmpty {
-                    Text(agent.description)
-                        .font(TownTypography.meta)
-                        .foregroundStyle(colors.inkMuted)
-                        .lineLimit(1)
-                }
+                        if !agent.description.isEmpty {
+                            Text(agent.description)
+                                .font(TownTypography.meta)
+                                .foregroundStyle(colors.inkMuted)
+                                .lineLimit(1)
+                        }
 
-                let metaParts: [String] = {
-                    var parts: [String] = []
-                    if !agent.runtime.model.isEmpty {
-                        let clean = agent.runtime.model.hasPrefix("localmodels/")
-                            ? String(agent.runtime.model.dropFirst("localmodels/".count))
-                            : agent.runtime.model
-                        parts.append(clean)
+                        let metaParts: [String] = {
+                            var parts: [String] = []
+                            if !agent.runtime.model.isEmpty {
+                                let clean = agent.runtime.model.hasPrefix("localmodels/")
+                                    ? String(agent.runtime.model.dropFirst("localmodels/".count))
+                                    : agent.runtime.model
+                                parts.append(clean)
+                            }
+                            if agent.enabledSkillCount > 0 {
+                                parts.append(TownL10n.format("ops_agents_skills_count", language: language, Int64(agent.enabledSkillCount)))
+                            }
+                            return parts
+                        }()
+                        if !metaParts.isEmpty {
+                            Text(metaParts.joined(separator: " · "))
+                                .font(TownTypography.badge)
+                                .monospacedDigit()
+                                .foregroundStyle(colors.inkMuted)
+                                .lineLimit(1)
+                        }
                     }
-                    if agent.enabledSkillCount > 0 {
-                        parts.append(TownL10n.format("ops_agents_skills_count", language: language, Int64(agent.enabledSkillCount)))
-                    }
-                    return parts
-                }()
-                if !metaParts.isEmpty {
-                    Text(metaParts.joined(separator: " · "))
-                        .font(TownTypography.badge)
-                        .monospacedDigit()
-                        .foregroundStyle(colors.inkSubtle)
-                        .lineLimit(1)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
+                .padding(.vertical, 10)
+                .contentShape(Rectangle())
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .buttonStyle(TownRowPressButtonStyle())
 
             Button(action: onOpenDm) {
                 HStack(spacing: 4) {
@@ -291,7 +303,7 @@ private struct OpsAgentRowView: View {
                         .fill(colors.muted)
                         .overlay(
                             RoundedRectangle(cornerRadius: TownRadius.control, style: .continuous)
-                                .stroke(colors.borderHairline, lineWidth: 0.75)
+                                .stroke(colors.borderHairline, lineWidth: 0.5)
                         )
                 )
                 .frame(minHeight: TownSpacing.touchTarget)
@@ -302,9 +314,6 @@ private struct OpsAgentRowView: View {
         }
         .padding(.leading, 16)
         .padding(.trailing, 10)
-        .padding(.vertical, 10)
-        .contentShape(Rectangle())
-        .onTapGesture(perform: onOpenDetail)
     }
 }
 

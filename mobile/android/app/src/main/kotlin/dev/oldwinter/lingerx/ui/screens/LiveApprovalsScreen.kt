@@ -5,6 +5,7 @@ import dev.oldwinter.lingerx.ui.components.WorkspaceHeader
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -214,6 +215,7 @@ fun LiveApprovalsScreen(
     var stopTaskTarget by remember { mutableStateOf<TenantRunningTaskDto?>(null) }
     var destructiveTerminalConfirm by remember { mutableStateOf<PendingTerminalKeyConfirm?>(null) }
     var sendingTerminals by remember { mutableStateOf<Map<String, Long>>(emptyMap()) }
+    var resumingRunIds by remember { mutableStateOf<Set<String>>(emptySet()) }
     var snoozedExpanded by rememberSaveable { mutableStateOf(false) }
 
     LaunchedEffect(scope.blockedTerminals) {
@@ -234,8 +236,22 @@ fun LiveApprovalsScreen(
     val unsnoozedToast = stringResource(R.string.runwatch_unsnoozed_toast)
     val stopRequestedToast = stringResource(R.string.runwatch_stop_requested_toast)
     val taskStoppedToast = stringResource(R.string.runwatch_live_task_stopped_toast)
+    val resumedRunToast = stringResource(R.string.runwatch_recovery_resumed_toast)
+    val resumeRunFailedToast = stringResource(R.string.runwatch_recovery_resume_failed_toast)
     fun report(okMessage: String): (ActionResponseDto) -> Unit = { resp ->
         if (resp.ok) onShowToast(okMessage) else resp.message?.takeIf { it.isNotBlank() }?.let(onShowToast)
+    }
+    fun handleResumeRun(run: RoomRunStatusDto) {
+        if (run.runId in resumingRunIds) return
+        resumingRunIds = resumingRunIds + run.runId
+        ops.resumeRun(run.roomId, run.runId) { resp ->
+            resumingRunIds = resumingRunIds - run.runId
+            if (resp.ok) {
+                onShowToast(resumedRunToast)
+            } else {
+                onShowToast(resp.message?.takeIf { it.isNotBlank() } ?: resumeRunFailedToast)
+            }
+        }
     }
 
     val triggerRefresh: () -> Unit = {
@@ -342,6 +358,7 @@ fun LiveApprovalsScreen(
             key = "needs_you",
             label = stringResource(R.string.ops_live_tab_needs_you),
             count = totalPending.takeIf { it > 0 },
+            isAttention = true,
         ),
         TownTabItem(
             key = "runs",
@@ -466,7 +483,9 @@ fun LiveApprovalsScreen(
                 LiveOverview(
                     scope, roomNames, onReview = onReview, onTaskSource = onTaskSource,
                     onInbox = { activeFilter = "needs_you" }, onOpenRoom = onOpenRoom,
-                    onWatchRun = onWatchRun, onStopRun = { stopRunTarget = it }, onStopTask = { stopTaskTarget = it },
+                    onWatchRun = onWatchRun, onStopRun = { stopRunTarget = it },
+                    onResumeRun = ::handleResumeRun, resumingRunIds = resumingRunIds,
+                    onStopTask = { stopTaskTarget = it },
                 )
             } else if (resolvedFilter == "runs") {
                 LiveRunsList(
@@ -478,6 +497,8 @@ fun LiveApprovalsScreen(
                     onWatchRun = onWatchRun,
                     onOpenRoom = onOpenRoom,
                     onStopRun = { stopRunTarget = it },
+                    onResumeRun = ::handleResumeRun,
+                    resumingRunIds = resumingRunIds,
                     onStopTask = { stopTaskTarget = it },
                 )
             } else if (resolvedFilter == "agents") {
@@ -587,6 +608,8 @@ fun LiveApprovalsScreen(
                         val headerLabels = remember(decoded, item.roomName) {
                             resolveApprovalHeaderLabels(decoded, item.roomName)
                         }
+                        val headerInteraction = remember { MutableInteractionSource() }
+                        val headerBg = rememberRowPressBackground(headerInteraction)
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -597,14 +620,19 @@ fun LiveApprovalsScreen(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .heightIn(min = TownTheme.spacing.touchTarget)
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .clickable(role = Role.Button) {
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(headerBg)
+                                    .clickable(
+                                        interactionSource = headerInteraction,
+                                        indication = null,
+                                        role = Role.Button,
+                                    ) {
                                         haptics?.tick()
                                         onReview(item)
                                     }
-                                    .padding(vertical = 4.dp),
+                                    .padding(horizontal = 4.dp, vertical = 4.dp),
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
                             ) {
                                 TownAgentAvatar(
                                     resolved = scope.actorAvatars[item.card.requester.id],
@@ -612,8 +640,8 @@ fun LiveApprovalsScreen(
                                         headerLabels.roomLabel.ifBlank { item.roomId }
                                     },
                                     contentDescription = headerLabels.requesterName.ifBlank { headerLabels.roomLabel },
-                                    size = 24.dp,
-                                    cornerRadius = 6.dp,
+                                    size = 28.dp,
+                                    cornerRadius = 8.dp,
                                 )
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(
@@ -627,13 +655,14 @@ fun LiveApprovalsScreen(
                                 Text(
                                     text = formatCompactTimestamp(item.createdAt, justNowLabel = justNowLabel),
                                     style = TownTheme.typography.badge.tabular().copy(fontWeight = FontWeight.Normal),
-                                    color = colors.inkSubtle,
+                                    color = colors.inkMuted,
                                 )
                                 Row(
                                     modifier = Modifier
                                         .clip(RoundedCornerShape(6.dp))
                                         .background(colors.muted)
-                                        .padding(horizontal = 7.dp, vertical = 3.dp),
+                                        .border(TownTheme.spacing.hairline, colors.borderHairline, RoundedCornerShape(6.dp))
+                                        .padding(horizontal = 8.dp, vertical = 4.dp),
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(2.dp),
                                 ) {
@@ -908,7 +937,10 @@ private fun BlockedTerminalRow(
             }
             TownBadge(
                 label = stringResource(R.string.live_terminal_waiting),
-                dotColor = colors.warn,
+                dotColor = colors.needsYouInk,
+                backgroundColor = colors.needsYouBg,
+                textColor = colors.needsYouInk,
+                borderColor = colors.needsYouBorder,
             )
             TownIcon(
                 resId = R.drawable.ic_town_chevron_right,
@@ -987,7 +1019,7 @@ private fun BlockedTerminalRow(
             Text(
                 text = stringResource(R.string.live_terminal_risk_hint),
                 style = TownTheme.typography.badge.copy(fontWeight = FontWeight.Normal),
-                color = colors.inkSubtle,
+                color = colors.inkMuted,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
