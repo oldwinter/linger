@@ -2,11 +2,14 @@ import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   chmodSync,
+  closeSync,
   existsSync,
+  fsyncSync,
   linkSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
+  openSync,
   readdirSync,
   readFileSync,
   readlinkSync,
@@ -16,6 +19,7 @@ import {
   symlinkSync,
   utimesSync,
   writeFileSync,
+  writeSync,
 } from "node:fs";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
@@ -25,6 +29,12 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 
 import { BundleStoreModule } from "./bundle-store.js";
+import {
+  openPinnedConfinedDirectory,
+  readEntryIdentity,
+  removeConfinedEntryRecursive,
+  writeFileAtomicInPinnedDir,
+} from "./confined-dirfd-fs.js";
 import {
   DIAGNOSTICS_UPLOAD_SCHEMA,
   DiagnosticsUploadError,
@@ -863,6 +873,209 @@ describe("P1-8 (#3742): BundleStoreModule.gc() renameat2 dirfd recursive deletio
       expect(modVictimFiles.every((f) => existsSync(f))).toBe(true);
       expect(depVictimFiles.every((f) => existsSync(f))).toBe(true);
 
+      expect(countOpenFdsUnder(root)).toBe(0);
+    },
+    30_000,
+  );
+});
+
+describe("R2 (#3742): deterministic intra-operation identity, staging rename, and same-size pwrite guards", () => {
+  it.skipIf(process.platform !== "linux")(
+    "P1-A: aborts removeConfinedEntryRecursive and openChildDirectory fail-closed when RENAME_EXCHANGE swaps target dir with outside victim dir",
+    async () => {
+      const root = realpathSync(createTempDir("linger-3742-r2-p1a-"));
+      const parent = path.join(root, "parent");
+      const staleDir = path.join(parent, "stale-dir");
+      const outside = path.join(root, "outside");
+      const victimDir = path.join(outside, "victim-dir");
+      mkdirSync(staleDir, { recursive: true });
+      mkdirSync(victimDir, { recursive: true });
+      writeFileSync(path.join(staleDir, "stale.bin"), "stale-payload");
+      const victimPrecious = path.join(victimDir, "precious.bin");
+      writeFileSync(victimPrecious, "VICTIM_DIR_PRECIOUS_3742");
+
+      const pinnedParent = await openPinnedConfinedDirectory(root, parent);
+      expect(pinnedParent).not.toBeNull();
+      try {
+        const discoveredStat = await pinnedParent!.lstatEntry("stale-dir");
+        const expectedIdentity = readEntryIdentity(discoveredStat);
+        expect(expectedIdentity).not.toBeNull();
+
+        // Atomically exchange stale-dir with outside victim-dir after discovery!
+        exchangePathsOnce(staleDir, victimDir);
+
+        const openMismatch = await pinnedParent!.openChildDirectory(
+          "stale-dir",
+          expectedIdentity!,
+        );
+        expect(openMismatch).toEqual({ kind: "identity_mismatch" });
+
+        const outcome = await removeConfinedEntryRecursive(
+          pinnedParent!,
+          "stale-dir",
+          {
+            expectedIdentity: expectedIdentity!,
+            unlinkTopLevelSymlink: false,
+            unlinkNestedSymlinks: false,
+          },
+        );
+        expect(outcome).toEqual({
+          removed: false,
+          freedBytes: 0,
+          skippedSymlink: false,
+          aborted: true,
+        });
+        // Victim precious file (now sitting at staleDir/precious.bin) is 100% intact.
+        expect(readFileSync(path.join(staleDir, "precious.bin"), "utf8")).toBe(
+          "VICTIM_DIR_PRECIOUS_3742",
+        );
+      } finally {
+        await pinnedParent!.close();
+      }
+      expect(countOpenFdsUnder(root)).toBe(0);
+    },
+  );
+
+  it.skipIf(process.platform !== "linux")(
+    "P2-A: rejects writeFileAtomicInPinnedDir when RENAME_EXCHANGE swaps staging temp file with outside victim file and preserves victim untouched",
+    async () => {
+      const root = realpathSync(createTempDir("linger-3742-r2-p2a-"));
+      const stateDir = path.join(root, "state");
+      const outside = path.join(root, "outside");
+      mkdirSync(stateDir, { recursive: true });
+      mkdirSync(outside, { recursive: true });
+
+      const targetPath = path.join(stateDir, "rollback-history.jsonl");
+      writeFileSync(targetPath, "ORIGINAL_TARGET_CONTENT\n");
+      const victimFile = path.join(outside, "victim.txt");
+      writeFileSync(victimFile, "VICTIM_OUTSIDE_FILE_3742_DO_NOT_COMMIT");
+
+      const pinnedState = await openPinnedConfinedDirectory(root, stateDir);
+      expect(pinnedState).not.toBeNull();
+      let swappedTmpName = "";
+      try {
+        await expect(
+          writeFileAtomicInPinnedDir(
+            pinnedState!,
+            "rollback-history.jsonl",
+            "NEW_SAFE_CONTENT\n",
+            {
+              mode: 0o600,
+              beforeRename: (tmpName) => {
+                swappedTmpName = tmpName;
+                exchangePathsOnce(path.join(stateDir, tmpName), victimFile);
+              },
+            },
+          ),
+        ).rejects.toThrow(/identity mismatch before rename/i);
+
+        expect(swappedTmpName).not.toBe("");
+        // Target must still hold original content (victim was NEVER committed as target).
+        expect(readFileSync(targetPath, "utf8")).toBe(
+          "ORIGINAL_TARGET_CONTENT\n",
+        );
+        // Swapped victim sitting at stateDir/swappedTmpName must NOT be unlinked by cleanup!
+        expect(readFileSync(path.join(stateDir, swappedTmpName), "utf8")).toBe(
+          "VICTIM_OUTSIDE_FILE_3742_DO_NOT_COMMIT",
+        );
+
+        // Also verify absent target is never created when staging file is swapped.
+        const victimFile2 = path.join(outside, "victim2.txt");
+        writeFileSync(victimFile2, "VICTIM_TWO_3742");
+        let swappedTmpName2 = "";
+        await expect(
+          writeFileAtomicInPinnedDir(
+            pinnedState!,
+            "absent-target.jsonl",
+            "NEW_CONTENT\n",
+            {
+              mode: 0o600,
+              beforeRename: (tmpName) => {
+                swappedTmpName2 = tmpName;
+                exchangePathsOnce(path.join(stateDir, tmpName), victimFile2);
+              },
+            },
+          ),
+        ).rejects.toThrow(/identity mismatch before rename/i);
+        expect(existsSync(path.join(stateDir, "absent-target.jsonl"))).toBe(
+          false,
+        );
+        expect(readFileSync(path.join(stateDir, swappedTmpName2), "utf8")).toBe(
+          "VICTIM_TWO_3742",
+        );
+      } finally {
+        await pinnedState!.close();
+      }
+      expect(countOpenFdsUnder(root)).toBe(0);
+    },
+  );
+
+  it.skipIf(process.platform !== "linux")(
+    "P2-B: rejects uploadDiagnostics with 0 PUT calls on real same-length pwrite mutation during POST callback",
+    async () => {
+      const root = realpathSync(createTempDir("linger-3742-r2-p2b-"));
+      const outbox = path.join(root, "outbox");
+      mkdirSync(outbox, { recursive: true });
+
+      const benign = Buffer.from("BENIGN_BUNDLE_PAYLOAD_FOR_PWRITE_3742!");
+      const poisoned = Buffer.from("POISON_SAME_LEN_PWRITE_PAYLOAD_3742!!!");
+      expect(benign.length).toBe(poisoned.length);
+
+      const bundlePath = path.join(outbox, "bundle.zip");
+      writeFileSync(bundlePath, benign);
+      // Advance past coarse filesystem timestamp granularity before POST pwrite.
+      await new Promise((resolve) => setTimeout(resolve, 25));
+
+      let putCalls = 0;
+      const attackerFd = openSync(bundlePath, "r+");
+      try {
+        const server = http.createServer((req, res) => {
+          req.resume();
+          req.on("end", () => {
+            const port = (server.address() as AddressInfo).port;
+            if (req.method === "POST") {
+              writeSync(attackerFd, poisoned, 0, poisoned.length, 0);
+              fsyncSync(attackerFd);
+              res.writeHead(201, { "content-type": "application/json" });
+              res.end(
+                JSON.stringify({
+                  schema: DIAGNOSTICS_UPLOAD_SCHEMA,
+                  reportId: "LD-3742PWRITE",
+                  upload: {
+                    method: "PUT",
+                    url: `http://127.0.0.1:${String(port)}/blob`,
+                    headers: { "content-type": "application/zip" },
+                  },
+                }),
+              );
+              return;
+            }
+            if (req.method === "PUT") putCalls += 1;
+            res.writeHead(200).end();
+          });
+        });
+        await new Promise<void>((resolve) =>
+          server.listen(0, "127.0.0.1", resolve),
+        );
+        activeServers.push(server);
+        const port = (server.address() as AddressInfo).port;
+
+        await expect(
+          uploadDiagnostics({
+            endpoint: `http://127.0.0.1:${String(port)}/v1/reports`,
+            file: bundlePath,
+            bytes: benign.length,
+            allowedRootDir: outbox,
+            client: { version: "0.18.0", platform: "linux-x64" },
+          }),
+        ).rejects.toMatchObject({
+          name: "DiagnosticsUploadError",
+          retryable: false,
+        });
+        expect(putCalls).toBe(0);
+      } finally {
+        closeSync(attackerFd);
+      }
       expect(countOpenFdsUnder(root)).toBe(0);
     },
     30_000,

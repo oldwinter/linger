@@ -44,6 +44,7 @@ import {
 import {
   isSafeSingleBasename,
   openPinnedConfinedDirectory,
+  readEntryIdentity,
   removeConfinedEntryRecursive,
   type PinnedConfinedDirectory,
 } from "./confined-dirfd-fs.js";
@@ -1387,78 +1388,81 @@ export class BundleStoreModule implements Module {
       }
     }
 
-    const prunePinnedDir = async (
+    const pruneDir = async (
       dir: PinnedConfinedDirectory,
       isPinned: (name: string) => boolean,
-      formatKey: (name: string) => string = (name) => name,
+      fmt: (name: string) => string = (n) => n,
     ): Promise<string[]> => {
       const removed: string[] = [];
       for (const name of await dir.readdir()) {
         if (!isSafeSingleBasename(name) || isPinned(name)) continue;
         const info = await dir.lstatEntry(name);
-        if (!info || nowMs - Number(info.mtimeMs) < minAgeMs) continue;
-        const outcome = await removeConfinedEntryRecursive(dir, name, {
+        const expectedIdentity = info ? readEntryIdentity(info) : null;
+        if (
+          !info ||
+          !expectedIdentity ||
+          nowMs - Number(info.mtimeMs) < minAgeMs
+        )
+          continue;
+        const res = await removeConfinedEntryRecursive(dir, name, {
+          expectedIdentity,
           unlinkTopLevelSymlink: true,
           unlinkNestedSymlinks: true,
         }).catch(() => undefined);
-        if (outcome?.removed) removed.push(formatKey(name));
+        if (res?.removed) removed.push(fmt(name));
       }
       return removed;
     };
 
-    const pruneUnderHome = async (
-      targetDir: string,
-      isPinned: (name: string) => boolean,
-    ): Promise<string[]> => {
-      const dir = await openPinnedConfinedDirectory(this.home, targetDir);
+    const pruneUnder = async (dirPath: string, pinned: ReadonlySet<string>) => {
+      const dir = await openPinnedConfinedDirectory(this.home, dirPath);
       if (!dir) return [];
       try {
-        return await prunePinnedDir(dir, isPinned);
+        return await pruneDir(dir, (n) => pinned.has(n));
       } finally {
         await dir.close();
       }
     };
 
-    const removedReleases = await pruneUnderHome(this.releasesDir, (v) =>
-      pinnedReleases.has(v),
-    );
-
+    const removedReleases = await pruneUnder(this.releasesDir, pinnedReleases);
     const removedModules: string[] = [];
-    const pinnedStoreDir = await openPinnedConfinedDirectory(
+    const storeDir = await openPinnedConfinedDirectory(
       this.home,
       this.storeDir,
     );
-    if (pinnedStoreDir) {
+    if (storeDir) {
       try {
-        for (const modId of await pinnedStoreDir.readdir()) {
-          // `<home>/store/runtime/` holds content-addressed detached daemon,
-          // computer-tools, and teamhub-cli assets managed with live-process
-          // leases by `pruneStagedRuntimes()` — never blindly swept here.
+        for (const modId of await storeDir.readdir()) {
+          // `<home>/store/runtime/` is lease-managed by `pruneStagedRuntimes()`.
           if (modId === "runtime" || !isSafeSingleBasename(modId)) continue;
-          const openedMod = await pinnedStoreDir.openChildDirectory(modId);
-          if (openedMod.kind !== "ok") continue;
+          const modInfo = await storeDir.lstatEntry(modId);
+          const id =
+            modInfo && !modInfo.isSymbolicLink() && modInfo.isDirectory()
+              ? readEntryIdentity(modInfo)
+              : null;
+          const mod = id ? await storeDir.openChildDirectory(modId, id) : null;
+          if (!mod || mod.kind !== "ok") continue;
           try {
+            const pfx = `${modId}/`;
             removedModules.push(
-              ...(await prunePinnedDir(
-                openedMod.dir,
-                (artifactId) => pinnedModules.has(`${modId}/${artifactId}`),
-                (artifactId) => `${modId}/${artifactId}`,
+              ...(await pruneDir(
+                mod.dir,
+                (a) => pinnedModules.has(`${pfx}${a}`),
+                (a) => `${pfx}${a}`,
               )),
             );
           } finally {
-            await openedMod.dir.close();
+            await mod.dir.close();
           }
         }
       } finally {
-        await pinnedStoreDir.close();
+        await storeDir.close();
       }
     }
-
-    const removedNodeDeps = await pruneUnderHome(
+    const removedNodeDeps = await pruneUnder(
       path.join(this.infraDir, "node-deps"),
-      (shortId) => pinnedNodeDeps.has(shortId),
+      pinnedNodeDeps,
     );
-
     return { removedReleases, removedModules, removedNodeDeps };
   }
 }

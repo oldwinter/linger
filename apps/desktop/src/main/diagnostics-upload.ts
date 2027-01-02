@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import type { BigIntStats } from "node:fs";
 import type { FileHandle } from "node:fs/promises";
 import http from "node:http";
 import https from "node:https";
@@ -42,6 +43,7 @@ export const HOSTED_DIAGNOSTICS_UPLOAD_URL: string | undefined =
 
 // Receivers may accept less; this keeps a runaway log from leaving at all.
 export const MAX_DIAGNOSTICS_UPLOAD_BYTES = 50 * 1024 * 1024;
+const MAX_BUFFERED_DIAGNOSTICS_UPLOAD_BYTES = 16 * 1024 * 1024;
 const MAX_TICKET_RESPONSE_BYTES = 64 * 1024;
 const MAX_UPLOAD_HEADERS = 32;
 const MAX_UPLOAD_HEADER_VALUE_BYTES = 4096;
@@ -207,24 +209,54 @@ export async function openRegularBundleFile(
   }
 }
 
-const sha256Handle = async (
+interface VerifiedBundleSnapshot {
+  readonly dev: bigint;
+  readonly ino: bigint;
+  readonly size: bigint;
+  readonly mtimeNs: bigint;
+  readonly ctimeNs: bigint;
+}
+
+const matchesBundleSnapshot = (
+  stat: BigIntStats,
+  snap: VerifiedBundleSnapshot,
+): boolean =>
+  stat.isFile() &&
+  stat.nlink === 1n &&
+  stat.dev === snap.dev &&
+  BigInt.asUintN(64, stat.ino) === snap.ino &&
+  stat.size === snap.size &&
+  stat.size <= BigInt(MAX_DIAGNOSTICS_UPLOAD_BYTES) &&
+  stat.mtimeNs === snap.mtimeNs &&
+  stat.ctimeNs === snap.ctimeNs;
+
+const readAndHashHandle = async (
   handle: FileHandle,
   expectedBytes: number,
-): Promise<string> => {
+  snapshot: VerifiedBundleSnapshot,
+): Promise<{ readonly sha256: string; readonly buffered?: Buffer }> => {
   const hash = createHash("sha256");
-  const chunkSize = Math.min(64 * 1024, Math.max(1, expectedBytes));
-  const buf = Buffer.allocUnsafe(chunkSize);
+  const shouldBuffer = expectedBytes <= MAX_BUFFERED_DIAGNOSTICS_UPLOAD_BYTES;
+  const buffered = shouldBuffer ? Buffer.allocUnsafe(expectedBytes) : undefined;
+  const scratch = shouldBuffer
+    ? undefined
+    : Buffer.allocUnsafe(Math.min(64 * 1024, Math.max(1, expectedBytes)));
   let offset = 0;
   while (offset < expectedBytes) {
-    const toRead = Math.min(buf.length, expectedBytes - offset);
-    const { bytesRead } = await handle.read(buf, 0, toRead, offset);
+    const toRead = Math.min(64 * 1024, expectedBytes - offset);
+    const { bytesRead } = buffered
+      ? await handle.read(buffered, offset, toRead, offset)
+      : await handle.read(scratch!, 0, toRead, offset);
     if (bytesRead <= 0) {
       throw new DiagnosticsUploadError(
         "The diagnostics bundle changed while reading",
         false,
       );
     }
-    hash.update(buf.subarray(0, bytesRead));
+    const slice = buffered
+      ? buffered.subarray(offset, offset + bytesRead)
+      : scratch!.subarray(0, bytesRead);
+    hash.update(slice);
     offset += bytesRead;
   }
   const extraProbe = Buffer.allocUnsafe(1);
@@ -240,7 +272,16 @@ const sha256Handle = async (
       false,
     );
   }
-  return hash.digest("hex");
+  const postHashStat = await handle.stat({ bigint: true });
+  if (!matchesBundleSnapshot(postHashStat, snapshot)) {
+    throw new DiagnosticsUploadError(
+      "The diagnostics bundle changed while reading",
+      false,
+    );
+  }
+  return buffered
+    ? { sha256: hash.digest("hex"), buffered }
+    : { sha256: hash.digest("hex") };
 };
 
 const readBoundedJson = async (
@@ -374,7 +415,19 @@ export const uploadDiagnostics = async (
       );
     }
 
-    const sha256 = await sha256Handle(handle, options.bytes);
+    const initialSnap: VerifiedBundleSnapshot = {
+      dev: initialStat.dev,
+      ino: initialIno,
+      size: initialStat.size,
+      mtimeNs: initialStat.mtimeNs,
+      ctimeNs: initialStat.ctimeNs,
+    };
+
+    const { sha256, buffered } = await readAndHashHandle(
+      handle,
+      options.bytes,
+      initialSnap,
+    );
     let response: Response;
     try {
       response = await fetch(options.endpoint, {
@@ -441,41 +494,41 @@ export const uploadDiagnostics = async (
     }
 
     const prePutStat = await handle.stat({ bigint: true });
-    if (
-      !prePutStat.isFile() ||
-      prePutStat.nlink !== 1n ||
-      prePutStat.dev !== initialStat.dev ||
-      BigInt.asUintN(64, prePutStat.ino) !== initialIno ||
-      prePutStat.size !== initialStat.size ||
-      prePutStat.size > BigInt(MAX_DIAGNOSTICS_UPLOAD_BYTES)
-    ) {
+    if (!matchesBundleSnapshot(prePutStat, initialSnap)) {
       throw new DiagnosticsUploadError(
         "The diagnostics bundle changed before upload",
         false,
       );
     }
 
-    await put(
-      ticket.data.upload.url,
-      headers,
-      options,
-      endpointIsPublic,
+    await put(ticket.data.upload.url, headers, options, endpointIsPublic, {
       handle,
-    );
+      snapshot: initialSnap,
+      expectedSha256: sha256,
+      ...(buffered !== undefined ? { buffered } : {}),
+    });
     return ticket.data.reportId;
   } finally {
     await handle.close().catch(() => undefined);
   }
 };
 
-// Streams from the already-opened verified handle starting at offset 0 with a
-// Content-Length, which object stores require of a presigned PUT.
+interface VerifiedPutSource {
+  readonly handle: FileHandle;
+  readonly snapshot: VerifiedBundleSnapshot;
+  readonly expectedSha256: string;
+  readonly buffered?: Buffer;
+}
+
+// Streams from the immutable verified Buffer (<= 16 MiB) or from the
+// already-opened verified handle (> 16 MiB, verifying streaming SHA-256 and
+// post-stream BigInt fstat) with a Content-Length for presigned PUT.
 const put = async (
   url: string,
   headers: Record<string, string>,
   options: DiagnosticsUploadOptions,
   enforcePublicDialGuard: boolean,
-  handle: FileHandle,
+  source: VerifiedPutSource,
 ): Promise<void> => {
   if (isDesktopAirgapEnabled() && !isAirgapPermittedUrl(url)) {
     recordDesktopAirgapBlocked("sync", "diagnostics", url);
@@ -546,13 +599,52 @@ const put = async (
         ),
       );
 
+      const writeChunkWithBackpressure = async (
+        chunk: Buffer,
+      ): Promise<void> => {
+        if (!request.write(chunk) && !aborted) {
+          await new Promise<void>((res) => {
+            const done = () => {
+              wakeDrain = undefined;
+              request.off("drain", done);
+              request.off("close", done);
+              request.off("error", done);
+              res();
+            };
+            wakeDrain = done;
+            request.once("drain", done);
+            request.once("close", done);
+            request.once("error", done);
+          });
+        }
+      };
+
       pumpPromise = (async () => {
+        if (source.buffered !== undefined) {
+          let offset = 0;
+          while (!aborted && offset < source.buffered.length) {
+            const end = Math.min(offset + 64 * 1024, source.buffered.length);
+            const chunk = source.buffered.subarray(offset, end);
+            offset = end;
+            options.onProgress?.(offset);
+            await writeChunkWithBackpressure(chunk);
+          }
+          if (!aborted) request.end();
+          return;
+        }
+
         const chunkSize = Math.min(64 * 1024, Math.max(1, options.bytes));
         const buf = Buffer.allocUnsafe(chunkSize);
+        const putHash = createHash("sha256");
         let offset = 0;
         while (!aborted && offset < options.bytes) {
           const toRead = Math.min(buf.length, options.bytes - offset);
-          const { bytesRead } = await handle.read(buf, 0, toRead, offset);
+          const { bytesRead } = await source.handle.read(
+            buf,
+            0,
+            toRead,
+            offset,
+          );
           if (aborted) return;
           if (bytesRead <= 0) {
             const err = new Error(
@@ -563,23 +655,23 @@ const put = async (
             return;
           }
           const chunk = Buffer.from(buf.subarray(0, bytesRead));
+          putHash.update(chunk);
           offset += bytesRead;
           options.onProgress?.(offset);
-          if (!request.write(chunk) && !aborted) {
-            await new Promise<void>((res) => {
-              const done = () => {
-                wakeDrain = undefined;
-                request.off("drain", done);
-                request.off("close", done);
-                request.off("error", done);
-                res();
-              };
-              wakeDrain = done;
-              request.once("drain", done);
-              request.once("close", done);
-              request.once("error", done);
-            });
-          }
+          await writeChunkWithBackpressure(chunk);
+        }
+        if (aborted) return;
+        const postStreamStat = await source.handle.stat({ bigint: true });
+        if (
+          putHash.digest("hex") !== source.expectedSha256 ||
+          !matchesBundleSnapshot(postStreamStat, source.snapshot)
+        ) {
+          const err = new Error(
+            "Diagnostics bundle digest or metadata mutated during upload",
+          );
+          fail("The diagnostics bundle changed during upload", false);
+          request.destroy(err);
+          return;
         }
         if (!aborted) request.end();
       })().catch((error: unknown) => {

@@ -5,8 +5,10 @@ import type { BundleModuleId } from "@linger/local-installation/release-descript
 
 import { isValidPreOpenRegularFileIdentity } from "./companion/workspace-path-guard.js";
 import {
+  matchesEntryIdentity,
   openPinnedConfinedDirectory,
   openRegularFileInPinnedDir,
+  readEntryIdentity,
   writeFileAtomicInPinnedDir,
   type PinnedConfinedDirectory,
 } from "./confined-dirfd-fs.js";
@@ -289,24 +291,70 @@ export async function appendRollbackHistory(
       if (!(await pinnedHome.verifyStillConfined())) {
         throw new Error(homeErr);
       }
-      try {
-        await mkdir(pinnedHome.entryPath("state"), { mode: 0o700 });
-      } catch (err) {
-        const code = (err as NodeJS.ErrnoException)?.code;
-        if (code !== "EEXIST") {
-          if (code === "ELOOP" || code === "ENOTDIR") {
-            throw new Error(stateErr, { cause: err });
+      let stateStat = await pinnedHome.lstatEntry("state");
+      if (!stateStat) {
+        try {
+          await mkdir(pinnedHome.entryPath("state"), { mode: 0o700 });
+        } catch (err) {
+          const code = (err as NodeJS.ErrnoException)?.code;
+          if (code !== "EEXIST") {
+            if (code === "ELOOP" || code === "ENOTDIR") {
+              throw new Error(stateErr, { cause: err });
+            }
+            throw err;
           }
-          throw err;
         }
+        if (!(await pinnedHome.verifyStillConfined())) {
+          throw new Error(homeErr);
+        }
+        stateStat = await pinnedHome.lstatEntry("state");
       }
-      const openedState = await pinnedHome.openChildDirectory("state");
+      if (
+        !stateStat ||
+        stateStat.isSymbolicLink() ||
+        !stateStat.isDirectory()
+      ) {
+        throw new Error(stateErr);
+      }
+      const expectedStateId = readEntryIdentity(stateStat);
+      if (!expectedStateId) {
+        throw new Error(stateErr);
+      }
+      if (!(await pinnedHome.verifyStillConfined())) {
+        throw new Error(homeErr);
+      }
+      const openedState = await pinnedHome.openChildDirectory(
+        "state",
+        expectedStateId,
+      );
       if (openedState.kind !== "ok") {
         throw new Error(stateErr);
       }
       pinnedState = openedState.dir;
-      await pinnedState.chmod(0o700, platform);
 
+      if (!(await pinnedState.verifyStillConfined())) {
+        throw new Error(stateErr);
+      }
+      const openedStateStat = await pinnedState.stat();
+      if (
+        !openedStateStat ||
+        !matchesEntryIdentity(openedStateStat, expectedStateId)
+      ) {
+        throw new Error(stateErr);
+      }
+      if (
+        platform !== "win32" &&
+        Number(openedStateStat.mode & 0o777n) !== 0o700
+      ) {
+        if (!(await pinnedState.verifyStillConfined())) {
+          throw new Error(stateErr);
+        }
+        await pinnedState.chmod(0o700, platform);
+      }
+
+      if (!(await pinnedState.verifyStillConfined())) {
+        throw new Error(stateErr);
+      }
       const existing = await readExistingHistoryInPinnedDir(
         pinnedState,
         maxEntries,
@@ -315,6 +363,10 @@ export async function appendRollbackHistory(
         -maxEntries,
       );
       const payload = `${next.map((item) => JSON.stringify(item)).join("\n")}\n`;
+
+      if (!(await pinnedState.verifyStillConfined())) {
+        throw new Error(stateErr);
+      }
       await writeFileAtomicInPinnedDir(
         pinnedState,
         ROLLBACK_HISTORY_FILENAME,

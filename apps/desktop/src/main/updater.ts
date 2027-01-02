@@ -38,7 +38,9 @@ import type { ComputerDaemonModule } from "./computer-daemon.js";
 import {
   isSafeSingleBasename,
   openPinnedConfinedDirectory,
+  readEntryIdentity,
   removeConfinedEntryRecursive,
+  type EntryIdentity,
   type PinnedConfinedDirectory,
 } from "./confined-dirfd-fs.js";
 import {
@@ -1371,7 +1373,9 @@ async function measureConfinedEntryBytes(
     return { bytes: size, truncated: false };
   }
   if (!info.isDirectory()) return { bytes: 0, truncated: false };
-  const opened = await parentDir.openChildDirectory(entryName);
+  const dirId = readEntryIdentity(info);
+  if (!dirId) return { bytes: 0, truncated: false };
+  const opened = await parentDir.openChildDirectory(entryName, dirId);
   if (opened.kind !== "ok") return { bytes: 0, truncated: false };
   let total = 0;
   let truncated = false;
@@ -5836,6 +5840,7 @@ export class UpdaterModule implements Module {
       readonly name: string;
       readonly targetPath: string;
       readonly bytes: number;
+      readonly identity: EntryIdentity;
     }[];
     readonly protectedItems: number;
     readonly truncated: boolean;
@@ -5844,6 +5849,7 @@ export class UpdaterModule implements Module {
       readonly name: string;
       readonly targetPath: string;
       readonly bytes: number;
+      readonly identity: EntryIdentity;
     }> = [];
     let protectedItems = 0;
     let truncated = false;
@@ -5892,7 +5898,8 @@ export class UpdaterModule implements Module {
           break;
         }
         const info = await pinnedDir.lstatEntry(name);
-        if (!info || info.isSymbolicLink()) {
+        const identity = info ? readEntryIdentity(info) : null;
+        if (!info || info.isSymbolicLink() || !identity) {
           protectedItems += 1;
           continue;
         }
@@ -5915,7 +5922,7 @@ export class UpdaterModule implements Module {
             truncated = true;
           }
         }
-        cleanable.push({ name, targetPath: candidate, bytes });
+        cleanable.push({ name, targetPath: candidate, bytes, identity });
       }
     } finally {
       if (ownedDir) await ownedDir.close();
@@ -6012,6 +6019,7 @@ export class UpdaterModule implements Module {
               pinnedDir,
               item.name,
               {
+                expectedIdentity: item.identity,
                 shouldContinue,
                 unlinkTopLevelSymlink: false,
                 unlinkNestedSymlinks: isReplacedBundle,
@@ -6067,19 +6075,29 @@ export class UpdaterModule implements Module {
       readonly name: string;
       readonly path: string;
       readonly isReplacedBundle: boolean;
+      readonly identity: EntryIdentity;
     }> = [];
-    const collect = (
+    const collect = async (
       dir: PinnedConfinedDirectory,
       name: string,
       candidate: string,
       isReplacedBundle: boolean,
-    ): void => {
+    ): Promise<void> => {
       const normalized = this.#normalizeCleanupPath(candidate);
       if (seen.has(normalized) || this.#isProtectedCleanupPath(candidate)) {
         return;
       }
+      const info = await dir.lstatEntry(name);
+      const identity = info ? readEntryIdentity(info) : null;
+      if (!identity) return;
       seen.add(normalized);
-      leftovers.push({ dir, name, path: candidate, isReplacedBundle });
+      leftovers.push({
+        dir,
+        name,
+        path: candidate,
+        isReplacedBundle,
+        identity,
+      });
     };
     const install = this.#options.install;
     const isWindows = this.#options.platform === "win32";
@@ -6147,7 +6165,7 @@ export class UpdaterModule implements Module {
             this.#preservedStaged = true;
             continue;
           }
-          collect(
+          await collect(
             pinnedDownloadDir,
             name,
             path.join(this.#options.downloadDirectory, name),
@@ -6164,7 +6182,12 @@ export class UpdaterModule implements Module {
               this.#deferredReplacedCleanup = true;
               continue;
             }
-            collect(pinnedSwapParent, name, path.join(swapParent, name), true);
+            await collect(
+              pinnedSwapParent,
+              name,
+              path.join(swapParent, name),
+              true,
+            );
           } else if (
             stagedPrefixes.some((prefix) => normalized.startsWith(prefix))
           ) {
@@ -6176,7 +6199,12 @@ export class UpdaterModule implements Module {
               this.#preservedStaged = true;
               continue;
             }
-            collect(pinnedSwapParent, name, path.join(swapParent, name), false);
+            await collect(
+              pinnedSwapParent,
+              name,
+              path.join(swapParent, name),
+              false,
+            );
           }
         }
       }
@@ -6204,6 +6232,7 @@ export class UpdaterModule implements Module {
             return true;
           };
           await removeConfinedEntryRecursive(leftover.dir, leftover.name, {
+            expectedIdentity: leftover.identity,
             shouldContinue,
             unlinkTopLevelSymlink: true,
             unlinkNestedSymlinks: true,
