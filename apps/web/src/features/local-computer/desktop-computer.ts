@@ -97,17 +97,17 @@ export function useDesktopComputer(): DesktopComputer | undefined {
     import.meta.env.MODE === "test" ? desktopComputerOverrideForTest : null;
   const [api] = useState(override ? undefined : desktopComputerApi);
   const [state, setState] = useState<DesktopComputerHookState>(INITIAL_STATE);
-  const refs = useRef<DesktopComputerActionLocks>({ m: true });
+  const refs = useRef<DesktopComputerActionLocks>({ m: true, rev: 0 });
 
   useEffect(() => {
     if (!api) return;
     let active = true;
     let cleanup: (() => void) | undefined;
-    const locks: DesktopComputerActionLocks = { m: true };
+    const locks: DesktopComputerActionLocks = { m: true, rev: 0 };
     refs.current = locks;
     void loadActions()
       .then((mod) => {
-        if (active) cleanup = mod.mount(api, setState);
+        if (active) cleanup = mod.mount(api, setState, locks);
       })
       .catch(() => {
         if (active) setState((cur) => ({ ...cur, settled: true }));
@@ -134,6 +134,7 @@ export function useDesktopComputer(): DesktopComputer | undefined {
       return isRecheck ? false : undefined;
     }
     locks[key] = true;
+    const startRev = locks.rev;
     let outcome: Promise<unknown>;
     try {
       outcome = Promise.resolve((fn as () => unknown).call(api));
@@ -150,14 +151,15 @@ export function useDesktopComputer(): DesktopComputer | undefined {
         locks,
         setState,
         desktopComputerMessages,
+        startRev,
       );
     } catch {
       locks[key] = false;
       if (locks.m) {
         setState((cur) => ({
           ...cur,
-          connecting: false,
-          refreshing: false,
+          connecting: key === "enroll" ? false : cur.connecting,
+          refreshing: key === "getStatus" ? false : cur.refreshing,
           error:
             key === "enroll"
               ? desktopComputerMessages.couldNotConnect

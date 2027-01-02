@@ -1,5 +1,6 @@
 import type { Dispatch, SetStateAction } from "react";
 
+import { invokeBridge, subscribeBridge } from "@/app/desktop-shell";
 import type { Message } from "@/i18n/messages";
 
 export interface DesktopComputerStatus {
@@ -19,6 +20,7 @@ export interface DesktopComputerHookState {
 
 export interface DesktopComputerActionLocks {
   m: boolean;
+  rev: number;
   enroll?: boolean;
   getStatus?: boolean;
   recheckRuntimeHealth?: boolean;
@@ -37,6 +39,10 @@ export type DesktopComputerActionKey =
 interface DesktopComputerMountApi {
   getStatus?: () => Promise<DesktopComputerStatus>;
   onStatus?: (callback: (status: DesktopComputerStatus) => void) => () => void;
+}
+
+function isPlainStatusObject(value: unknown): value is DesktopComputerStatus {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
 
 /**
@@ -61,48 +67,42 @@ export function resolveDesktopComputerError(
 export function mount(
   api: DesktopComputerMountApi,
   setState: Dispatch<SetStateAction<DesktopComputerHookState>>,
+  locks: DesktopComputerActionLocks = { m: true, rev: 0 },
 ): () => void {
   let active = true;
-  let off: unknown;
   const finish = () => {
     clearTimeout(settleTimer);
     if (active) setState((cur) => ({ ...cur, settled: true }));
   };
-  const apply = (next: unknown) => {
-    if (active && next && typeof next === "object") {
-      setState((cur) => ({ ...cur, status: next as DesktopComputerStatus }));
+  const applyPush = (next: unknown) => {
+    if (active && isPlainStatusObject(next)) {
+      locks.rev += 1;
+      setState((cur) => ({ ...cur, status: next }));
     }
   };
   // A status read that never answers must not hold the page back for long.
   const settleTimer = setTimeout(finish, 2_000);
+  const reqRev = locks.rev;
+  const off = subscribeBridge(() => api.onStatus?.(applyPush));
   if (typeof api.getStatus === "function") {
-    try {
-      void Promise.resolve(api.getStatus())
-        .then(apply, () => undefined)
-        .finally(finish);
-    } catch {
-      finish();
-    }
+    void invokeBridge(() => api.getStatus!())
+      .then(
+        (next) => {
+          if (active && locks.rev === reqRev && isPlainStatusObject(next)) {
+            locks.rev += 1;
+            setState((cur) => ({ ...cur, status: next }));
+          }
+        },
+        () => undefined,
+      )
+      .finally(finish);
   } else {
     finish();
-  }
-  if (typeof api.onStatus === "function") {
-    try {
-      off = api.onStatus(apply);
-    } catch {
-      // Degrade cleanly if preload onStatus throws synchronously.
-    }
   }
   return () => {
     active = false;
     clearTimeout(settleTimer);
-    if (typeof off === "function") {
-      try {
-        (off as () => void)();
-      } catch {
-        // Ignore preload unsubscribe errors on unmount.
-      }
-    }
+    off();
   };
 }
 
@@ -113,6 +113,7 @@ export async function run(
   locks: DesktopComputerActionLocks,
   setState: Dispatch<SetStateAction<DesktopComputerHookState>>,
   messages: DesktopComputerErrorMessages,
+  startRev = locks.rev,
 ): Promise<unknown> {
   const busyKey =
     key === "enroll"
@@ -127,26 +128,38 @@ export async function run(
   try {
     const result = await outcome;
     if (key === "getStatus") {
-      if (result && typeof result === "object") {
-        patch({ status: result as DesktopComputerStatus });
+      if (isPlainStatusObject(result) && locks.rev === startRev) {
+        locks.rev += 1;
+        patch({ status: result });
       }
       return result;
     }
     if (key === "enroll") {
-      const computerId = (result as { computerId?: string } | undefined)
-        ?.computerId;
-      if (locks.m && computerId) {
+      const computerId =
+        result && typeof result === "object" && !Array.isArray(result)
+          ? (result as { computerId?: unknown }).computerId
+          : undefined;
+      const validComputerId =
+        typeof computerId === "string" && computerId ? computerId : undefined;
+      if (locks.m && validComputerId) {
+        locks.rev += 1;
         setState((cur) =>
-          cur.status ? { ...cur, status: { ...cur.status, computerId } } : cur,
+          cur.status
+            ? { ...cur, status: { ...cur.status, computerId: validComputerId } }
+            : cur,
         );
       }
       if (typeof api.getStatus === "function") {
+        const followUpRev = locks.rev;
         try {
-          const next = await api.getStatus();
-          if (next && typeof next === "object") {
+          const next = await invokeBridge(() => api.getStatus!());
+          if (isPlainStatusObject(next) && locks.rev === followUpRev) {
+            locks.rev += 1;
             patch({
               status:
-                computerId && !next.computerId ? { ...next, computerId } : next,
+                validComputerId && !next.computerId
+                  ? { ...next, computerId: validComputerId }
+                  : next,
             });
           }
         } catch {

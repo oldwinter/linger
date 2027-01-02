@@ -1,8 +1,16 @@
 import type { ContextType } from "react";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { InterfaceContext } from "@/features/rooms/interface-mode/workspace-context";
+import { resetLanguageForTest, setLanguage } from "@/i18n/language";
+import zhCN from "@/i18n/locales/zh-CN.json";
 
 import { DeveloperModeProvider } from "./developer-mode-context";
 import { DeveloperModeSettingsSection } from "./developer-mode-settings-section";
@@ -40,6 +48,7 @@ describe("DeveloperModeSettingsSection", () => {
   afterEach(() => {
     delete (window as { lingerDesktop?: unknown }).lingerDesktop;
     resetDeveloperModeStoreForTest();
+    resetLanguageForTest();
   });
 
   it("renders honest Web-only state for CDP and gates Debug Panel Open button behind Developer Mode (P1-9)", async () => {
@@ -238,5 +247,223 @@ describe("DeveloperModeSettingsSection", () => {
         screen.getByTestId("developer-mode-cdp-cli-banner"),
       ).toHaveTextContent(/Quit and relaunch LingerX without that flag/i);
     });
+  });
+
+  it("renders cleanly without crashing on { cdpRuntime: null } and sync bridge throws in en and zh-CN (#3748 P1-D)", async () => {
+    (window as { lingerDesktop?: unknown }).lingerDesktop = {
+      developerMode: {
+        getState: vi.fn(async () => ({
+          enabled: true,
+          cdpEnabled: false,
+          cdpPort: 9222,
+          savedCdpAddress: "127.0.0.1:9222",
+          clientId: "desktop-null-cdp-uuid",
+          cdpRuntime: null,
+          restartRequired: false,
+          devToolsAvailable: true,
+        })),
+        update: vi.fn(),
+        onState: () => () => {},
+        openDevTools: vi.fn(async () => ({ ok: true })),
+      },
+    };
+
+    const { unmount } = render(
+      <InterfaceContext value={makeInterfaceMode("expert")}>
+        <DeveloperModeProvider>
+          <DeveloperModeSettingsSection />
+        </DeveloperModeProvider>
+      </InterfaceContext>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId("developer-mode-client-id")).toHaveTextContent(
+        "desktop-null-cdp-uuid",
+      );
+    });
+    expect(screen.getByTestId("developer-mode-toggle")).toBeChecked();
+
+    await act(async () => {
+      await setLanguage("zh-CN");
+    });
+    expect(screen.getByText(zhCN.developerMode.sectionTitle)).toBeVisible();
+    unmount();
+
+    // Sync throws on getState and onState degrade cleanly to Retry banner in zh-CN and en.
+    resetDeveloperModeStoreForTest();
+    (window as { lingerDesktop?: unknown }).lingerDesktop = {
+      developerMode: {
+        getState: vi.fn(() => {
+          throw new Error("sync getState boom");
+        }),
+        update: vi.fn(),
+        onState: vi.fn(() => {
+          throw new Error("sync onState boom");
+        }),
+        openDevTools: vi.fn(),
+      },
+    };
+
+    render(
+      <InterfaceContext value={makeInterfaceMode("simple")}>
+        <DeveloperModeProvider>
+          <DeveloperModeSettingsSection />
+        </DeveloperModeProvider>
+      </InterfaceContext>,
+    );
+    await waitFor(() => {
+      expect(screen.getByTestId("developer-mode-load-error")).toHaveTextContent(
+        zhCN.developerMode.desktopLoadError,
+      );
+    });
+    await act(async () => {
+      await setLanguage("en");
+    });
+    expect(screen.getByRole("button", { name: /Retry/i })).toBeVisible();
+  });
+
+  it("deduplicates same-frame Restart LingerX clicks and shows localized alert on failure without leaking raw error (#3748 R2 P3)", async () => {
+    let rejectFirstRestart!: (reason: unknown) => void;
+    let callCount = 0;
+    const restartApp = vi.fn(() => {
+      callCount += 1;
+      if (callCount === 1) {
+        return new Promise<boolean>((_, reject) => {
+          rejectFirstRestart = reject;
+        });
+      }
+      throw new Error("raw-sync-secret-restart-error");
+    });
+
+    (window as { lingerDesktop?: unknown }).lingerDesktop = {
+      about: { restartApp },
+      developerMode: {
+        getState: vi.fn(async () => ({
+          enabled: true,
+          cdpEnabled: true,
+          cdpPort: 9222,
+          savedCdpAddress: "127.0.0.1:9222",
+          clientId: "desktop-restart-test-uuid",
+          cdpRuntime: {
+            active: false,
+            host: "127.0.0.1" as const,
+            source: "disabled" as const,
+            bindState: "inactive" as const,
+          },
+          restartRequired: true,
+          devToolsAvailable: true,
+        })),
+        update: vi.fn(),
+        onState: () => () => {},
+        openDevTools: vi.fn(async () => ({ ok: true })),
+      },
+    };
+
+    const { unmount } = render(
+      <InterfaceContext value={makeInterfaceMode("expert")}>
+        <DeveloperModeProvider>
+          <DeveloperModeSettingsSection />
+        </DeveloperModeProvider>
+      </InterfaceContext>,
+    );
+
+    const restartBtn = await screen.findByRole("button", {
+      name: /Restart LingerX/i,
+    });
+
+    // Same-frame double-click invokes about.restartApp() strictly 1x.
+    fireEvent.click(restartBtn);
+    fireEvent.click(restartBtn);
+    expect(restartApp).toHaveBeenCalledTimes(1);
+
+    // Rejection unlocks the button and surfaces a safe localized alert without raw error leakage.
+    await act(async () => {
+      rejectFirstRestart(new Error("raw-async-secret-restart-error"));
+      await Promise.resolve();
+    });
+
+    await waitFor(() => {
+      expect(
+        screen.getByRole("button", { name: /Restart LingerX/i }),
+      ).toBeEnabled();
+    });
+    const alert = screen.getByRole("alert");
+    expect(alert).toHaveTextContent(/Could not save developer mode setting/i);
+    expect(document.body.textContent).not.toContain(
+      "raw-async-secret-restart-error",
+    );
+
+    // Synchronous throw also unlocks cleanly and never leaks raw error text.
+    fireEvent.click(screen.getByRole("button", { name: /Restart LingerX/i }));
+    await waitFor(() => {
+      expect(restartApp).toHaveBeenCalledTimes(2);
+      expect(
+        screen.getByRole("button", { name: /Restart LingerX/i }),
+      ).toBeEnabled();
+    });
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      /Could not save developer mode setting/i,
+    );
+    expect(document.body.textContent).not.toContain(
+      "raw-sync-secret-restart-error",
+    );
+    unmount();
+
+    // Unmounting while restartApp() is pending produces 0 React state-update warnings.
+    resetDeveloperModeStoreForTest();
+    let rejectAfterUnmount!: (reason: unknown) => void;
+    const pendingRestart = vi.fn(
+      () =>
+        new Promise<boolean>((_, reject) => {
+          rejectAfterUnmount = reject;
+        }),
+    );
+    (window as { lingerDesktop?: unknown }).lingerDesktop = {
+      about: { restartApp: pendingRestart },
+      developerMode: {
+        getState: vi.fn(async () => ({
+          enabled: true,
+          cdpEnabled: true,
+          cdpPort: 9222,
+          savedCdpAddress: "127.0.0.1:9222",
+          clientId: "desktop-restart-unmount-uuid",
+          cdpRuntime: {
+            active: false,
+            host: "127.0.0.1" as const,
+            source: "disabled" as const,
+            bindState: "inactive" as const,
+          },
+          restartRequired: true,
+          devToolsAvailable: true,
+        })),
+        update: vi.fn(),
+        onState: () => () => {},
+        openDevTools: vi.fn(async () => ({ ok: true })),
+      },
+    };
+
+    const consoleErrorSpy = vi
+      .spyOn(console, "error")
+      .mockImplementation(() => {});
+    try {
+      const rendered = render(
+        <InterfaceContext value={makeInterfaceMode("expert")}>
+          <DeveloperModeProvider>
+            <DeveloperModeSettingsSection />
+          </DeveloperModeProvider>
+        </InterfaceContext>,
+      );
+      const btn = await screen.findByRole("button", {
+        name: /Restart LingerX/i,
+      });
+      fireEvent.click(btn);
+      expect(pendingRestart).toHaveBeenCalledTimes(1);
+      rendered.unmount();
+      rejectAfterUnmount(new Error("unmounted-restart-fail"));
+      await Promise.resolve();
+      expect(consoleErrorSpy).not.toHaveBeenCalled();
+    } finally {
+      consoleErrorSpy.mockRestore();
+    }
   });
 });

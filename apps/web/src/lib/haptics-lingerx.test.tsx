@@ -259,6 +259,62 @@ describe("haptics runtime gating and cadence", () => {
       "level",
     ]);
   });
+
+  it("survives synchronous bridge throws, non-function/throwing unsubscribes, and stale getState() after live onState() (#3748 P1-C)", async () => {
+    mockReducedMotion(false);
+    for (const offReturn of [
+      undefined,
+      {},
+      () => {
+        throw new Error("haptics off boom");
+      },
+    ]) {
+      setDesktopMock({
+        platform: "darwin",
+        haptics: {
+          getState: vi.fn(() => {
+            throw new Error("sync getState boom");
+          }),
+          setMode: vi.fn(),
+          tick: vi.fn(() => {
+            throw new Error("sync tick boom");
+          }),
+          onState: vi.fn(() => offReturn as () => void),
+        },
+      });
+      expect(() => primeHaptics()).not.toThrow();
+      expect(() => resetHapticsForTest()).not.toThrow();
+    }
+
+    let resolveInitial!: (s: DesktopHapticsStateSnapshot) => void;
+    const listeners = new Set<(s: DesktopHapticsStateSnapshot) => void>();
+    const tick = vi.fn();
+    setDesktopMock({
+      platform: "darwin",
+      haptics: {
+        getState: vi.fn(
+          () =>
+            new Promise<DesktopHapticsStateSnapshot>((resolve) => {
+              resolveInitial = resolve;
+            }),
+        ),
+        setMode: vi.fn(),
+        tick,
+        onState: vi.fn((cb) => {
+          listeners.add(cb);
+          return () => listeners.delete(cb);
+        }),
+      },
+    });
+    primeHaptics();
+    for (const listener of listeners) {
+      listener({ supported: true, mode: "off" });
+    }
+    resolveInitial({ supported: true, mode: "edc" });
+    await Promise.resolve();
+    expect(triggerHistoryTick(false, 2000)).toBeNull();
+    expect(tick).not.toHaveBeenCalled();
+  });
 });
 
 describe("HistoryRailTickStrip immediate hover highlight and haptics synchronization", () => {

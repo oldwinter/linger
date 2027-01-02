@@ -426,4 +426,125 @@ describe("useDesktopComputer resilience and redaction (#3689)", () => {
     expect(() => unmount()).not.toThrow();
     expect(errorSpy).not.toHaveBeenCalled();
   });
+
+  it("ignores stale initial getStatus(), stale refreshStatus(), and array payloads after live onStatus() or enroll() in en and zh-CN (#3748 P1-B)", async () => {
+    let resolveInitialGetStatus!: (status: DesktopComputerStatus) => void;
+    let resolveRefreshStatus!: (status: DesktopComputerStatus) => void;
+    let getStatusCalls = 0;
+    const listeners = new Set<(status: DesktopComputerStatus) => void>();
+
+    const getStatus = vi.fn(() => {
+      getStatusCalls += 1;
+      if (getStatusCalls === 1) {
+        return new Promise<DesktopComputerStatus>((resolve) => {
+          resolveInitialGetStatus = resolve;
+        });
+      }
+      return new Promise<DesktopComputerStatus>((resolve) => {
+        resolveRefreshStatus = resolve;
+      });
+    });
+
+    Object.assign(window, {
+      lingerDesktop: {
+        computer: {
+          enroll: vi.fn(async () => ({ computerId: "this-mac" })),
+          getStatus,
+          onStatus: vi.fn((cb: (status: DesktopComputerStatus) => void) => {
+            listeners.add(cb);
+            return () => listeners.delete(cb);
+          }),
+        },
+      },
+    });
+
+    renderWithProviders(
+      <ComputerDetail
+        agents={[]}
+        computer={OFFLINE_COMPUTER}
+        tenantId="tenant-1"
+      />,
+    );
+
+    await waitFor(() => expect(listeners.size).toBe(1));
+
+    // Live onStatus pushes computerId before initial getStatus resolves.
+    act(() => {
+      for (const listener of listeners) {
+        listener({
+          activeOperations: 0,
+          bridge: "disconnected",
+          computerId: "this-mac",
+          runtime: "ready",
+        });
+      }
+    });
+    expect(await screen.findByText("This computer")).toBeVisible();
+    expect(
+      screen.getByRole("button", { name: "Reconnect this computer" }),
+    ).toBeVisible();
+    expect(screen.getByRole("button", { name: "Check status" })).toBeVisible();
+
+    // Out-of-order stale initial getStatus missing computerId must NOT wipe controls.
+    await act(async () => {
+      resolveInitialGetStatus({
+        activeOperations: 0,
+        bridge: "disconnected",
+        runtime: "ready",
+      });
+      await Promise.resolve();
+    });
+    expect(screen.getByText("This computer")).toBeVisible();
+    expect(
+      screen.getByRole("button", { name: "Reconnect this computer" }),
+    ).toBeVisible();
+
+    // Malformed array payload on onStatus must be rejected.
+    act(() => {
+      for (const listener of listeners) {
+        listener([] as unknown as DesktopComputerStatus);
+      }
+    });
+    expect(screen.getByText("This computer")).toBeVisible();
+
+    // Trigger refreshStatus(), push live onStatus with computerId before refreshStatus resolves,
+    // then resolve stale refreshStatus without computerId -> live computerId remains intact.
+    fireEvent.click(screen.getByRole("button", { name: "Check status" }));
+    await waitFor(() => expect(getStatus).toHaveBeenCalledTimes(2));
+    act(() => {
+      for (const listener of listeners) {
+        listener({
+          activeOperations: 0,
+          bridge: "disconnected",
+          computerId: "this-mac",
+          runtime: "ready",
+        });
+      }
+    });
+    await act(async () => {
+      resolveRefreshStatus({
+        activeOperations: 0,
+        bridge: "disconnected",
+        runtime: "ready",
+      });
+      await Promise.resolve();
+    });
+    expect(screen.getByText("This computer")).toBeVisible();
+    expect(
+      screen.getByRole("button", { name: "Reconnect this computer" }),
+    ).toBeVisible();
+
+    await act(async () => {
+      await setLanguage("zh-CN");
+    });
+    expect(screen.getByText(zhCN.computers.thisComputerBadge)).toBeVisible();
+    expect(
+      screen.getByRole("button", {
+        name: zhCN.computers.reconnectThisComputer,
+      }),
+    ).toBeVisible();
+    expect(
+      screen.getByRole("button", { name: zhCN.computers.checkStatus }),
+    ).toBeVisible();
+  });
 });

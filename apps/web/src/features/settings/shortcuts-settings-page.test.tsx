@@ -645,4 +645,149 @@ describe("Shortcuts settings page", () => {
       }),
     ).toHaveAttribute("aria-checked", "false");
   });
+
+  it("handles sync bridge throws, non-function unsubscribes, stale get(), and same-frame double-clicks without deadlock in en and zh-CN (#3748 P1-E)", async () => {
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    for (const offReturn of [
+      undefined,
+      {},
+      () => {
+        throw new Error("shortcuts unsubscribe boom");
+      },
+    ]) {
+      (window as { lingerDesktop?: unknown }).lingerDesktop = {
+        platform: "darwin",
+        shortcuts: {
+          get: vi.fn(() => {
+            throw new Error("sync shortcuts.get boom");
+          }),
+          set: vi.fn(),
+          onChange: vi.fn(() => offReturn),
+        },
+      };
+      const { unmount } = render(<ShortcutsSettingsPage />);
+      expect(
+        screen.getByRole("heading", { level: 1, name: "Shortcuts" }),
+      ).toBeVisible();
+      expect(() => unmount()).not.toThrow();
+    }
+
+    // Stale get() after live onChange() + same-frame double-click 1x set() + sync throw unlock.
+    let resolveInitial!: (state: DesktopQuickNoteShortcutState) => void;
+    let resolveFirstSet!: (state: DesktopQuickNoteShortcutState) => void;
+    let setCalls = 0;
+    const listeners = new Set<(state: DesktopQuickNoteShortcutState) => void>();
+    const set = vi.fn(() => {
+      setCalls += 1;
+      if (setCalls === 1) {
+        return new Promise<DesktopQuickNoteShortcutState>((resolve) => {
+          resolveFirstSet = resolve;
+        });
+      }
+      throw new Error("sync shortcuts.set /Users/demo/secret.key");
+    });
+
+    (window as { lingerDesktop?: unknown }).lingerDesktop = {
+      platform: "darwin",
+      shortcuts: {
+        get: vi.fn(
+          () =>
+            new Promise<DesktopQuickNoteShortcutState>((resolve) => {
+              resolveInitial = resolve;
+            }),
+        ),
+        set,
+        onChange: vi.fn((cb: (s: DesktopQuickNoteShortcutState) => void) => {
+          listeners.add(cb);
+          return () => {
+            listeners.delete(cb);
+            throw new Error("unmount shortcuts boom");
+          };
+        }),
+      },
+    };
+
+    const { unmount } = render(<ShortcutsSettingsPage />);
+    act(() => {
+      for (const listener of listeners) {
+        listener({
+          enabled: true,
+          accelerator: "CommandOrControl+Alt+Shift+N",
+          defaultAccelerator: "CommandOrControl+Alt+Shift+N",
+          registered: true,
+          conflict: false,
+        });
+      }
+    });
+    const toggle = await screen.findByRole("switch", {
+      name: "Enable Quick Note global shortcut",
+    });
+    expect(toggle).toHaveAttribute("aria-checked", "true");
+
+    // Stale initial get() with enabled:false must not overwrite live enabled:true.
+    await act(async () => {
+      resolveInitial({
+        enabled: false,
+        accelerator: "CommandOrControl+Alt+Shift+N",
+        defaultAccelerator: "CommandOrControl+Alt+Shift+N",
+        registered: false,
+        conflict: false,
+      });
+      await Promise.resolve();
+    });
+    expect(toggle).toHaveAttribute("aria-checked", "true");
+
+    // Same-frame double-click emits strictly 1x shortcuts.set() IPC.
+    act(() => {
+      toggle.click();
+      toggle.click();
+    });
+    expect(set).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      resolveFirstSet({
+        enabled: false,
+        accelerator: "CommandOrControl+Alt+Shift+N",
+        defaultAccelerator: "CommandOrControl+Alt+Shift+N",
+        registered: false,
+        conflict: false,
+      });
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(toggle).toBeEnabled());
+
+    // Sync throw in shortcuts.set() releases lock and shows localized alert.
+    fireEvent.click(toggle);
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("Could not update the desktop shortcut.");
+    expect(alert.textContent).not.toContain("/Users/demo/secret.key");
+    expect(toggle).toBeEnabled();
+
+    // Key-recording save path also unlocks on sync throw without deadlock.
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: "Change shortcut for Quick Note global shortcut",
+      }),
+    );
+    fireEvent.keyDown(window, {
+      altKey: true,
+      code: "KeyK",
+      key: "˚",
+      metaKey: true,
+    });
+    await waitFor(() => expect(set).toHaveBeenCalledTimes(3));
+    expect(toggle).toBeEnabled();
+
+    await act(async () => {
+      await setLanguage("zh-CN");
+    });
+    expect(
+      screen.getByRole("heading", {
+        level: 1,
+        name: zhCN.shortcutsSettings.title,
+      }),
+    ).toBeVisible();
+    expect(() => unmount()).not.toThrow();
+    expect(errorSpy).not.toHaveBeenCalled();
+    errorSpy.mockRestore();
+  });
 });

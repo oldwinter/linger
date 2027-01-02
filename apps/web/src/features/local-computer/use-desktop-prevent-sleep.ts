@@ -1,39 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
-/**
- * Invokes a synchronous-or-async Electron preload bridge method safely,
- * converting synchronous throws into rejected promises so callers share one
- * async error and cleanup path without duplicating try/catch blocks.
- */
-export function invokeBridge<T>(fn: () => Promise<T> | T): Promise<T> {
-  try {
-    return Promise.resolve(fn());
-  } catch (error) {
-    return Promise.reject(error);
-  }
-}
+import { invokeBridge, subscribeBridge } from "@/app/desktop-shell";
 
-/**
- * Subscribes to an Electron preload bridge listener safely and returns an
- * idempotent cleanup that ignores non-function or throwing unsubscribes.
- */
-export function subscribeBridge(fn: () => unknown): () => void {
-  let off: unknown;
-  try {
-    off = fn();
-  } catch {
-    // Degrade cleanly if preload subscription throws synchronously.
-  }
-  return () => {
-    if (typeof off === "function") {
-      try {
-        (off as () => void)();
-      } catch {
-        // Ignore preload unsubscribe errors on unmount.
-      }
-    }
-  };
-}
+export { invokeBridge, subscribeBridge };
 
 // The desktop app's settings bridge (`window.lingerDesktop.settings`); absent
 // in a browser and missing `preventSleep` in desktop builds that predate it.

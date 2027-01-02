@@ -7,6 +7,8 @@
 
 import {
   desktopHaptics,
+  invokeBridge,
+  subscribeBridge,
   type DesktopHapticsBridge,
   type DesktopHapticsMode,
   type DesktopHapticsStateSnapshot,
@@ -76,14 +78,13 @@ let boundBridge: DesktopHapticsBridge | undefined;
 let boundUnsubscribe: (() => void) | undefined;
 let cachedState: DesktopHapticsStateSnapshot | undefined;
 let lastCrossingEmittedAtMs: number | null = null;
+let stateRevision = 0;
 
 function ensureBoundBridge(): DesktopHapticsBridge | undefined {
   const bridge = desktopHaptics();
   if (!bridge) {
-    if (boundUnsubscribe) {
-      boundUnsubscribe();
-      boundUnsubscribe = undefined;
-    }
+    boundUnsubscribe?.();
+    boundUnsubscribe = undefined;
     boundBridge = undefined;
     cachedState = undefined;
     return undefined;
@@ -96,17 +97,26 @@ function ensureBoundBridge(): DesktopHapticsBridge | undefined {
     cachedState = undefined;
     lastCrossingEmittedAtMs = null;
 
-    let receivedPush = false;
-    if (typeof bridge.onState === "function") {
-      boundUnsubscribe = bridge.onState((next) => {
-        if (boundBridge !== bridge || !next) return;
-        receivedPush = true;
+    stateRevision += 1;
+    const reqRev = stateRevision;
+    boundUnsubscribe = subscribeBridge(() =>
+      bridge.onState?.((next) => {
+        if (boundBridge !== bridge || !next || typeof next !== "object") return;
+        stateRevision += 1;
         cachedState = next;
-      });
-    }
-    void Promise.resolve(bridge.getState())
+      }),
+    );
+    void invokeBridge(() => bridge.getState())
       .then((initial) => {
-        if (boundBridge !== bridge || receivedPush || !initial) return;
+        if (
+          boundBridge !== bridge ||
+          stateRevision !== reqRev ||
+          !initial ||
+          typeof initial !== "object"
+        ) {
+          return;
+        }
+        stateRevision += 1;
         cachedState = initial;
       })
       .catch(() => undefined);
@@ -129,11 +139,7 @@ function dispatchSequence(
   bridge: DesktopHapticsBridge,
   sequence: string,
 ): string {
-  try {
-    void Promise.resolve(bridge.tick(sequence)).catch(() => undefined);
-  } catch {
-    // Haptics must never interrupt UI interaction flows.
-  }
+  void invokeBridge(() => bridge.tick(sequence)).catch(() => undefined);
   return sequence;
 }
 
@@ -157,6 +163,7 @@ export function primeHaptics(): void {
  */
 export function syncHapticsState(state: DesktopHapticsStateSnapshot): void {
   if (ensureBoundBridge()) {
+    stateRevision += 1;
     cachedState = state;
   }
 }
@@ -238,4 +245,5 @@ export function resetHapticsForTest(): void {
   boundBridge = undefined;
   cachedState = undefined;
   lastCrossingEmittedAtMs = null;
+  stateRevision = 0;
 }

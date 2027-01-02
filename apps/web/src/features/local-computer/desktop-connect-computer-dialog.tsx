@@ -92,6 +92,7 @@ export function DesktopConnectComputerDialog({
   const mountedRef = useRef(true);
   const copiedTimerRef = useRef<number | null>(null);
   const runInFlightRef = useRef(false);
+  const revisionRef = useRef(0);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -108,14 +109,31 @@ export function DesktopConnectComputerDialog({
   useEffect(() => {
     let active = true;
     setLoadError(null);
+    const reqRev = revisionRef.current;
+    const off = subscribeBridge(() =>
+      bridge.onState?.((next) => {
+        if (!active) return;
+        const normalized = normalizeDesktopTailscaleMeshState(next);
+        if (!normalized) return;
+        revisionRef.current += 1;
+        setLoadError(null);
+        setState(normalized);
+        if (!tabInitializedRef.current) {
+          tabInitializedRef.current = true;
+          setTab(normalized.mode === "remote_spoke" ? "join" : "add");
+        }
+      }),
+    );
+
     void invokeBridge(() => bridge.getState())
       .then((initial) => {
-        if (!active) return;
+        if (!active || revisionRef.current !== reqRev) return;
         const normalized = normalizeDesktopTailscaleMeshState(initial);
         if (!normalized) {
           setLoadError(m.loadFailed);
           return;
         }
+        revisionRef.current += 1;
         setLoadError(null);
         setState(normalized);
         if (!tabInitializedRef.current) {
@@ -124,20 +142,10 @@ export function DesktopConnectComputerDialog({
         }
       })
       .catch((error: unknown) => {
-        if (!active) return;
+        if (!active || revisionRef.current !== reqRev) return;
         setLoadError(resolveTailscaleMeshError(error, "load"));
       });
 
-    const off = subscribeBridge(() =>
-      bridge.onState?.((next) => {
-        if (!active) return;
-        const normalized = normalizeDesktopTailscaleMeshState(next);
-        if (normalized) {
-          setLoadError(null);
-          setState(normalized);
-        }
-      }),
-    );
     return () => {
       active = false;
       off();
@@ -191,10 +199,12 @@ export function DesktopConnectComputerDialog({
     runInFlightRef.current = true;
     setBusy(true);
     setErrorMessage(null);
+    const reqRev = revisionRef.current;
     try {
-      const rawNext = await Promise.resolve(bridge.run(command));
+      const rawNext = await invokeBridge(() => bridge.run(command));
       const next = normalizeDesktopTailscaleMeshState(rawNext);
-      if (mountedRef.current && next) {
+      if (mountedRef.current && next && revisionRef.current === reqRev) {
+        revisionRef.current += 1;
         setState(next);
       }
       return Boolean(next);
@@ -300,6 +310,7 @@ export function DesktopConnectComputerDialog({
     const nextEntry = CONNECT_TABS[nextIndex];
     if (!nextEntry) return;
     setErrorMessage(null);
+    tabInitializedRef.current = true;
     setTab(nextEntry[0]);
     tabRefs.current[nextIndex]?.focus();
   }
@@ -345,6 +356,7 @@ export function DesktopConnectComputerDialog({
                 key={id}
                 onClick={() => {
                   setErrorMessage(null);
+                  tabInitializedRef.current = true;
                   setTab(id);
                 }}
                 onKeyDown={(event) => handleTabKeyDown(event, index)}

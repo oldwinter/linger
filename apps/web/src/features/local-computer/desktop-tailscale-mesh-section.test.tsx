@@ -748,4 +748,94 @@ describe("DesktopTailscaleMeshSection", () => {
     expect(errorSpy).not.toHaveBeenCalled();
     errorSpy.mockRestore();
   });
+
+  it("ignores stale initial getState() and stale run() responses that resolve after a newer live onState() push in en and zh-CN (#3748 P1-A)", async () => {
+    let resolveInitialGetState!: (state: DesktopTailscaleMeshState) => void;
+    let resolveRun!: (state: DesktopTailscaleMeshState) => void;
+    const listeners = new Set<(state: DesktopTailscaleMeshState) => void>();
+
+    const staleOffState = makeState({
+      hubRunning: false,
+      config: { enabled: false, port: 48220, allowLan: true },
+      invite: undefined,
+    });
+    const liveInviteState = makeState({
+      hubRunning: true,
+      config: { enabled: true, port: 48220, allowLan: true },
+      invite: {
+        inviteToken: "linger-mesh-v1.liveToken3748",
+        hubUrl: "http://192.168.1.10:48220",
+        expiresAt: Date.now() + 300_000,
+      },
+    });
+    const newerLiveState = makeState({
+      hubRunning: true,
+      config: { enabled: true, port: 48220, allowLan: true },
+      invite: {
+        inviteToken: "linger-mesh-v1.newerPush3748",
+        hubUrl: "http://192.168.1.10:48220",
+        expiresAt: Date.now() + 300_000,
+      },
+    });
+
+    const bridge: DesktopTailscaleMeshBridge = {
+      getState: vi.fn(
+        () =>
+          new Promise<DesktopTailscaleMeshState>((resolve) => {
+            resolveInitialGetState = resolve;
+          }),
+      ),
+      onState: vi.fn((cb) => {
+        listeners.add(cb);
+        return () => listeners.delete(cb);
+      }),
+      run: vi.fn(
+        () =>
+          new Promise<DesktopTailscaleMeshState>((resolve) => {
+            resolveRun = resolve;
+          }),
+      ),
+    };
+
+    render(<DesktopTailscaleMeshSection bridge={bridge} />);
+
+    // Live onState push lands before initial getState settles.
+    act(() => {
+      for (const listener of listeners) listener(liveInviteState);
+    });
+    expect(
+      await screen.findByText("linger-mesh-v1.liveToken3748"),
+    ).toBeTruthy();
+    expect(screen.getByText("Hub Live")).toBeTruthy();
+
+    // Out-of-order stale initial getState resolves later and must be discarded.
+    await act(async () => {
+      resolveInitialGetState(staleOffState);
+      await Promise.resolve();
+    });
+    expect(screen.getByText("linger-mesh-v1.liveToken3748")).toBeTruthy();
+    expect(screen.getByText("Hub Live")).toBeTruthy();
+
+    // Start a write run(), emit a newer onState push before run() resolves, then resolve run() with stale state.
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    act(() => {
+      for (const listener of listeners) listener(newerLiveState);
+    });
+    expect(
+      await screen.findByText("linger-mesh-v1.newerPush3748"),
+    ).toBeTruthy();
+
+    await act(async () => {
+      resolveRun(staleOffState);
+      await Promise.resolve();
+    });
+    expect(screen.getByText("linger-mesh-v1.newerPush3748")).toBeTruthy();
+    expect(screen.getByText("Hub Live")).toBeTruthy();
+
+    await act(async () => {
+      await setLanguage("zh-CN");
+    });
+    expect(screen.getByText("linger-mesh-v1.newerPush3748")).toBeTruthy();
+    expect(screen.getByText(zhCN.tailscaleMesh.statusHubActive)).toBeTruthy();
+  });
 });
