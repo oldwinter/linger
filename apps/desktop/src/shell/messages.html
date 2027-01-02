@@ -115,22 +115,27 @@ script in front of the page's own, with the messages in a JSON block. -->
   };
   // Static text names its message: data-t for the text, data-t-<attribute>
   // for an attribute.
-  const renderStaticMessages = (payload) => {
-    if (
-      isPlainMessageObject(payload) &&
-      isValidBcp47Tag(payload.language) &&
-      isValidMessageCatalog(payload.messages)
-    ) {
-      const language = canonicalBcp47Tag(payload.language);
-      MESSAGES.language = language;
-      MESSAGES.messages = payload.messages;
-      document.documentElement.lang = language;
-    }
+  const applyStaticDomMessages = () => {
     for (const el of document.querySelectorAll("[data-t]"))
       el.textContent = t(el.dataset.t);
     for (const attribute of ["title", "aria-label", "placeholder", "alt"])
       for (const el of document.querySelectorAll(`[data-t-${attribute}]`))
         el.setAttribute(attribute, t(el.getAttribute(`data-t-${attribute}`)));
   };
-  renderStaticMessages();
+  const renderStaticMessages = (payload) => {
+    if (
+      !isPlainMessageObject(payload) ||
+      !isValidBcp47Tag(payload.language) ||
+      !isValidMessageCatalog(payload.messages)
+    ) {
+      return false;
+    }
+    const language = canonicalBcp47Tag(payload.language);
+    MESSAGES.language = language;
+    MESSAGES.messages = payload.messages;
+    document.documentElement.lang = language;
+    applyStaticDomMessages();
+    return true;
+  };
+  applyStaticDomMessages();
 </script>

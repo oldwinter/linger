@@ -117,6 +117,8 @@ function mountCapsulePage(options?: {
       stateListener?.(payload as GlobalDictationCapsulePayload),
     pushLanguage: (lang: "en" | "zh-CN") =>
       langListener?.(resolvePageMessages(globalDictationCapsuleMessages, lang)),
+    pushRawLanguage: (payload: unknown) =>
+      langListener?.(payload as ResolvedPageMessages),
     reinitScript: () => {
       // Re-run only the capsule controller IIFE without redeclaring messages.html top-level consts.
       const capsuleScript =
@@ -538,4 +540,82 @@ describe("#3600 dictation notice sanitization", () => {
       );
     },
   );
+});
+
+describe("#3710 global dictation capsule BCP-47 and non-empty catalog hardening", () => {
+  it.each(["en", "zh-CN"] as const)(
+    "rejects POSIX zh_CN, empty, null-proto, and malformed catalogs in localized mode (%s)",
+    (language) => {
+      const otherLanguage = language === "zh-CN" ? "en" : "zh-CN";
+      const page = mountCapsulePage({ language });
+      page.pushState(samplePayload({ expanded: false }));
+
+      const expectedExpand =
+        language === "zh-CN"
+          ? zhCN.globalDictationCapsule.expandAction
+          : "Expand";
+      const validOther = resolvePageMessages(
+        globalDictationCapsuleMessages,
+        otherLanguage,
+      ).messages;
+
+      for (const bad of [
+        null,
+        { language: "zh_CN", messages: validOther },
+        { language: otherLanguage, messages: {} },
+        { language: otherLanguage, messages: Object.create(null) },
+        {
+          language: otherLanguage,
+          messages: { expandAction: ["zh_CN", "Expand"] },
+        },
+      ]) {
+        expect(() => page.pushRawLanguage(bad)).not.toThrow();
+      }
+
+      expect(document.documentElement.lang).toBe(language);
+      expect(document.getElementById("expand-btn")?.textContent).toBe(
+        expectedExpand,
+      );
+
+      page.pushRawLanguage({
+        language: otherLanguage === "zh-CN" ? "zh-cn" : "EN",
+        messages: validOther,
+      });
+      expect(document.documentElement.lang).toBe(otherLanguage);
+      expect(document.getElementById("expand-btn")?.textContent).toBe(
+        otherLanguage === "zh-CN"
+          ? zhCN.globalDictationCapsule.expandAction
+          : "Expand",
+      );
+    },
+  );
+
+  it("enforces identical BCP-47 and non-empty catalog guards in standalone mode", () => {
+    const page = mountCapsulePage({ standalone: true, language: "en" });
+    page.pushState(samplePayload({ expanded: false }));
+
+    const validZh = resolvePageMessages(
+      globalDictationCapsuleMessages,
+      "zh-CN",
+    ).messages;
+    for (const bad of [
+      null,
+      { language: "zh_CN", messages: validZh },
+      { language: "zh-CN", messages: {} },
+      { language: "zh-CN", messages: Object.create(null) },
+      { language: "zh-CN", messages: { expandAction: ["zh_CN", "Expand"] } },
+      { language: "zh-CN", messages: { expandAction: 42 } },
+    ]) {
+      expect(() => page.pushRawLanguage(bad)).not.toThrow();
+    }
+
+    expect(document.documentElement.lang).toBe("en");
+    expect(document.getElementById("expand-btn")?.textContent).toBe("Expand");
+
+    page.pushRawLanguage({ language: "zh-cn", messages: validZh });
+    expect(document.documentElement.lang).toBe("zh-CN");
+    expect(document.getElementById("expand-btn")?.textContent).toBe(
+      zhCN.globalDictationCapsule.expandAction,
+    );
+  });
 });

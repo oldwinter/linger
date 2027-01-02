@@ -150,7 +150,7 @@ describe("titlebar.html malformed state handling", () => {
           name: string,
           values?: Record<string, unknown>,
         ) => unknown;
-        renderStaticMessages: (payload?: unknown) => void;
+        renderStaticMessages: (payload?: unknown) => boolean;
         t: (name: string) => string;
       };
 
@@ -168,7 +168,7 @@ describe("titlebar.html malformed state handling", () => {
         { language: "", messages: {} },
         { language: "   ", messages: {} },
       ]) {
-        expect(() => harness.renderStaticMessages(bad)).not.toThrow();
+        expect(harness.renderStaticMessages(bad)).toBe(false);
         expect(harness.MESSAGES.messages).toBe(originalMessages);
         expect(harness.MESSAGES.language).toBe(initialLanguage);
         expect(document.documentElement.lang).toBe(initialLanguage);
@@ -316,7 +316,7 @@ describe("titlebar.html malformed state handling", () => {
           picked: { language: string; text: string },
           values?: Record<string, unknown>,
         ) => string;
-        renderStaticMessages: (payload?: unknown) => void;
+        renderStaticMessages: (payload?: unknown) => boolean;
         t: (name: string, values?: Record<string, unknown>) => string;
       };
 
@@ -337,16 +337,25 @@ describe("titlebar.html malformed state handling", () => {
         otherLanguage,
       ).messages;
       for (const badPayload of [
+        undefined,
         { language: "zh_CN", messages: validOther },
         { language: otherLanguage, messages: {} },
         { language: otherLanguage, messages: Object.create(null) },
         { language: otherLanguage, messages: { bogus: 123 } },
       ]) {
-        expect(() => harness.renderStaticMessages(badPayload)).not.toThrow();
+        expect(harness.renderStaticMessages(badPayload)).toBe(false);
         expect(harness.MESSAGES.messages).toBe(originalMessages);
         expect(harness.MESSAGES.language).toBe(initialLanguage);
         expect(document.documentElement.lang).toBe(initialLanguage);
       }
+      expect(
+        harness.renderStaticMessages({
+          language: otherLanguage === "zh-CN" ? "zh-cn" : "EN",
+          messages: validOther,
+        }),
+      ).toBe(true);
+      expect(harness.MESSAGES.language).toBe(otherLanguage);
+      expect(document.documentElement.lang).toBe(otherLanguage);
 
       // Invalid POSIX entry language tags fall back safely in Intl.PluralRules and Intl.NumberFormat.
       harness.MESSAGES.messages = {

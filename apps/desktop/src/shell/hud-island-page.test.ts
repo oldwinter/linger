@@ -138,6 +138,7 @@ function mountHudIsland(options: MountOptions = {}) {
   expect(scriptMatches.length).toBeGreaterThanOrEqual(1);
 
   document.body.innerHTML = body.replace(/<script[\s\S]*?<\/script>/gu, "");
+  document.documentElement.lang = language;
   const json = document.createElement("script");
   json.type = "application/json";
   json.id = "linger-messages";
@@ -163,6 +164,9 @@ function mountHudIsland(options: MountOptions = {}) {
     pushState: (snap: HudSnapshot) => stateListener?.(snap),
     pushLanguage: (nextLang: "en" | "zh-CN") => {
       langListener?.(resolvePageMessages(hudIslandMessages, nextLang));
+    },
+    pushRawLanguage: (payload: unknown) => {
+      langListener?.(payload as ResolvedPageMessages);
     },
   };
 }
@@ -1558,11 +1562,11 @@ describe("#3672 nested malformed HUD dropTargets and worldRadio hardening", () =
   );
 });
 
-describe("#3710 BCP-47 Intl fallback hardening in messages.html", () => {
+describe("#3710 BCP-47 and non-empty catalog hardening in hud-island.html", () => {
   it.each(["en", "zh-CN"] as const)(
-    "handles POSIX zh_CN language tags without throwing RangeError and keeps updating #pill-meta-dot (%s)",
+    "rejects POSIX zh_CN partial catalogs, empty catalogs, and malformed entries without degrading HUD labels (%s)",
     async (language) => {
-      let langListener: ((payload: unknown) => void) | undefined;
+      const otherLanguage = language === "zh-CN" ? "en" : "zh-CN";
       const hud = mountHudIsland({
         language,
         initialSnapshot: defaultSnapshot({
@@ -1570,119 +1574,128 @@ describe("#3710 BCP-47 Intl fallback hardening in messages.html", () => {
           blockedTerminalsCount: 2,
         }),
       });
-      // Re-hook onLanguageChanged via a fresh mount capturing raw unknown payload.
-      const originalOnLanguageChanged = (
-        window as unknown as {
-          lingerHudIsland: {
-            onLanguageChanged: (cb: (payload: unknown) => void) => () => void;
-          };
-        }
-      ).lingerHudIsland.onLanguageChanged;
-      expect(typeof originalOnLanguageChanged).toBe("function");
       await Promise.resolve();
       await Promise.resolve();
 
-      const expectedTwo =
+      const expected =
         language === "zh-CN"
-          ? zhCN.hudIsland.blockedBadge.replace("{count}", "2")
-          : "2 blocked";
-      const expectedFive =
-        language === "zh-CN"
-          ? zhCN.hudIsland.blockedBadge.replace("{count}", "5")
-          : "5 blocked";
+          ? {
+              two: zhCN.hudIsland.blockedBadge.replace("{count}", "2"),
+              five: zhCN.hudIsland.blockedBadge.replace("{count}", "5"),
+              expand: zhCN.hudIsland.expandHud,
+              openDrop: zhCN.hudIsland.openDropPanel,
+              hide: zhCN.hudIsland.hideHud,
+              openInLinger: zhCN.hudIsland.openInLinger,
+            }
+          : {
+              two: "2 blocked",
+              five: "5 blocked",
+              expand: "Expand",
+              openDrop: "Drop files",
+              hide: "Hide HUD",
+              openInLinger: "Open in LingerX",
+            };
+
+      expect(document.documentElement.lang).toBe(language);
       expect(document.getElementById("pill-meta-dot")?.textContent).toBe(
-        expectedTwo,
+        expected.two,
       );
 
-      const resolved = resolvePageMessages(hudIslandMessages, language);
-      const posixEntries = Object.fromEntries(
-        Object.entries(resolved.messages).map(([key, [, source]]) => [
-          key,
-          ["zh_CN", source],
-        ]),
-      );
-
-      // Mount a dedicated instance where we push a raw POSIX zh_CN locale payload.
-      document.body.innerHTML = "";
-      let stateListener: ((snapshot: HudSnapshot) => void) | undefined;
-      Object.defineProperty(window, "lingerHudIsland", {
-        configurable: true,
-        value: {
-          platform: "darwin",
-          getSnapshot: vi.fn(async () =>
-            defaultSnapshot({ state: "ambient", blockedTerminalsCount: 2 }),
-          ),
-          onStateChanged: (cb: (snap: HudSnapshot) => void) => {
-            stateListener = cb;
-            return () => {
-              stateListener = undefined;
-            };
+      const badPayloads: unknown[] = [
+        null,
+        undefined,
+        // P1-2: POSIX zh_CN partial catalog
+        {
+          language: "zh_CN",
+          messages: {
+            blockedBadge: ["zh_CN", "{count} blocked"],
+            ambientIdle: ["zh_CN", "Idle"],
           },
-          onLanguageChanged: (cb: (payload: unknown) => void) => {
-            langListener = cb;
-            return () => {
-              langListener = undefined;
-            };
-          },
-          setExpanded: vi.fn(),
-          setDropActive: vi.fn(),
-          focusSelf: vi.fn(),
-          hide: vi.fn(),
-          resetPosition: vi.fn(),
-          openInLinger: vi.fn(),
-          openQuickPanel: vi.fn(),
-          decide: vi.fn(async () => ({ ok: true })),
-          handoffFiles: vi.fn(async () => ({
-            ok: true,
-            targetName: "Another Me",
-            count: 1,
-          })),
-          resolveFilePaths: vi.fn(() => []),
-          worldRadioAction: vi.fn(),
         },
-      });
-      const page = localizePage(
-        rawPage,
-        messagesRuntime,
-        hudIslandMessages,
-        language,
-      );
-      const body = /<body[^>]*>([\s\S]*)<\/body>/u.exec(page)![1]!;
-      const jsonText =
-        /<script type="application\/json" id="linger-messages">([\s\S]*?)<\/script>/u.exec(
-          body,
-        )![1]!;
-      const scripts = [...body.matchAll(/<script>([\s\S]*?)<\/script>/gu)];
-      document.body.innerHTML = body.replace(/<script[\s\S]*?<\/script>/gu, "");
-      const jsonEl = document.createElement("script");
-      jsonEl.type = "application/json";
-      jsonEl.id = "linger-messages";
-      jsonEl.textContent = jsonText;
-      document.body.appendChild(jsonEl);
-      for (const match of scripts) {
-        new Function(match[1]!)();
-      }
-      await Promise.resolve();
-      await Promise.resolve();
-      expect(document.getElementById("pill-meta-dot")?.textContent).toBe(
-        expectedTwo,
-      );
+        // P1-3: empty and null-proto empty catalogs
+        { language: otherLanguage, messages: {} },
+        { language: otherLanguage, messages: Object.create(null) },
+        // Malformed entries
+        { language: otherLanguage, messages: { bogus: 123 } },
+        {
+          language: otherLanguage,
+          messages: { expandHud: ["zh_CN", "Expand"] },
+        },
+      ];
 
-      // Push malformed POSIX zh_CN tag + entries; Intl.NumberFormat and Intl.PluralRules must fall back safely.
+      for (const bad of badPayloads) {
+        expect(() => hud.pushRawLanguage(bad)).not.toThrow();
+      }
+
+      expect(document.documentElement.lang).toBe(language);
+      expect(
+        document.getElementById("toggle-expand-btn")?.getAttribute("title"),
+      ).toBe(expected.expand);
+      expect(
+        document
+          .getElementById("toggle-expand-btn")
+          ?.getAttribute("aria-label"),
+      ).toBe(expected.expand);
+      expect(
+        document.getElementById("open-drop-btn")?.getAttribute("title"),
+      ).toBe(expected.openDrop);
+      expect(
+        document.getElementById("open-drop-btn")?.getAttribute("aria-label"),
+      ).toBe(expected.openDrop);
+      expect(document.getElementById("hide-btn")?.getAttribute("title")).toBe(
+        expected.hide,
+      );
+      expect(
+        document.getElementById("hide-btn")?.getAttribute("aria-label"),
+      ).toBe(expected.hide);
+      expect(
+        document.querySelector('[data-t="openInLinger"]')?.textContent,
+      ).toBe(expected.openInLinger);
+
+      for (const rawKey of [
+        "expandHud",
+        "openDropPanel",
+        "openInLinger",
+        "hideHud",
+        "blockedBadge",
+      ]) {
+        expect(
+          document.getElementById("toggle-expand-btn")?.getAttribute("title"),
+        ).not.toBe(rawKey);
+        expect(
+          document.getElementById("hide-btn")?.getAttribute("title"),
+        ).not.toBe(rawKey);
+        expect(
+          document.querySelector('[data-t="openInLinger"]')?.textContent,
+        ).not.toBe(rawKey);
+      }
+
       expect(() =>
-        langListener?.({ language: "zh_CN", messages: posixEntries }),
-      ).not.toThrow();
-      expect(() =>
-        stateListener?.(
+        hud.pushState(
           defaultSnapshot({ state: "ambient", blockedTerminalsCount: 5 }),
         ),
       ).not.toThrow();
       expect(document.getElementById("pill-meta-dot")?.textContent).toBe(
-        expectedFive,
+        expected.five,
       );
 
-      // Keep the earlier mounted reference cleanly exercised.
-      expect(hud.setExpanded).toHaveBeenCalled();
+      // Subsequent valid canonicalizable BCP-47 payload still switches cleanly.
+      const validOther = resolvePageMessages(hudIslandMessages, otherLanguage);
+      hud.pushRawLanguage({
+        language: otherLanguage === "zh-CN" ? "zh-cn" : "en-US",
+        messages: validOther.messages,
+      });
+      expect(document.documentElement.lang).toBe(
+        otherLanguage === "zh-CN" ? "zh-CN" : "en-US",
+      );
+      expect(
+        document.getElementById("toggle-expand-btn")?.getAttribute("title"),
+      ).toBe(otherLanguage === "zh-CN" ? zhCN.hudIsland.expandHud : "Expand");
+      expect(document.getElementById("pill-meta-dot")?.textContent).toBe(
+        otherLanguage === "zh-CN"
+          ? zhCN.hudIsland.blockedBadge.replace("{count}", "5")
+          : "5 blocked",
+      );
     },
   );
 });

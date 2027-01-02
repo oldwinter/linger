@@ -87,6 +87,7 @@ function mountQuickNote(options: MountOptions = {}) {
   expect(scriptMatches.length).toBeGreaterThanOrEqual(1);
 
   document.body.innerHTML = body.replace(/<script[\s\S]*?<\/script>/gu, "");
+  document.documentElement.lang = language;
   const json = document.createElement("script");
   json.type = "application/json";
   json.id = "linger-messages";
@@ -112,6 +113,9 @@ function mountQuickNote(options: MountOptions = {}) {
       }),
     pushLanguage: (nextLang: "en" | "zh-CN") => {
       langListener?.(resolvePageMessages(quickNoteMessages, nextLang));
+    },
+    pushRawLanguage: (payload: unknown) => {
+      langListener?.(payload as ResolvedPageMessages);
     },
   };
 }
@@ -1035,6 +1039,46 @@ describe("#3600 quick-note error surface sanitization", () => {
       expect(getContext).toHaveBeenCalled();
       expect(askStart).toHaveBeenCalled();
       expect(dispatch).toHaveBeenCalled();
+    },
+  );
+});
+
+describe("#3710 quick-note BCP-47 and non-empty catalog hardening", () => {
+  it.each(["en", "zh-CN"] as const)(
+    "rejects POSIX zh_CN, empty, null-proto, and malformed catalogs without corrupting labels (%s)",
+    (language) => {
+      const otherLanguage = language === "zh-CN" ? "en" : "zh-CN";
+      const mounted = mountQuickNote({ language });
+      const expectedTabAsk =
+        language === "zh-CN" ? zhCN.quickNote.modeAsk : "Ask";
+      const validOther = resolvePageMessages(
+        quickNoteMessages,
+        otherLanguage,
+      ).messages;
+
+      for (const bad of [
+        null,
+        { language: "zh_CN", messages: validOther },
+        { language: otherLanguage, messages: {} },
+        { language: otherLanguage, messages: Object.create(null) },
+        { language: otherLanguage, messages: { modeAsk: ["zh_CN", "Ask"] } },
+      ]) {
+        expect(() => mounted.pushRawLanguage(bad)).not.toThrow();
+      }
+
+      expect(document.documentElement.lang).toBe(language);
+      expect(document.getElementById("tab-ask")?.textContent).toBe(
+        expectedTabAsk,
+      );
+
+      mounted.pushRawLanguage({
+        language: otherLanguage === "zh-CN" ? "zh-cn" : "EN",
+        messages: validOther,
+      });
+      expect(document.documentElement.lang).toBe(otherLanguage);
+      expect(document.getElementById("tab-ask")?.textContent).toBe(
+        otherLanguage === "zh-CN" ? zhCN.quickNote.modeAsk : "Ask",
+      );
     },
   );
 });

@@ -6669,11 +6669,13 @@
         answer?.code === "LOCALMODELS_STATE_OWNER_UNSAFE"
           ? t("byokRuntimeStateOwner")
           : safeSetupError(answer, "noAnswer");
+      const isValidByokModelEntry = (entry) =>
+        isPlainSetupObject(entry) &&
+        typeof entry.id === "string" &&
+        (entry.name === undefined || typeof entry.name === "string");
       const validByokModels = (answer) =>
         answer?.state === "ready" && Array.isArray(answer.models)
-          ? answer.models.filter(
-              (item) => isPlainSetupObject(item) && typeof item.id === "string",
-            )
+          ? answer.models.filter(isValidByokModelEntry)
           : null;
       const isValidSetupState = (next) => {
         if (!isPlainSetupObject(next)) return false;
@@ -6737,10 +6739,7 @@
           if (
             local.byokModels.state === "ready" &&
             (!Array.isArray(local.byokModels.models) ||
-              !local.byokModels.models.every(
-                (entry) =>
-                  isPlainSetupObject(entry) && typeof entry.id === "string",
-              ))
+              !local.byokModels.models.every(isValidByokModelEntry))
           )
             return false;
         }
@@ -7366,7 +7365,9 @@
               ...readyModels.map((model) => ({
                 value: model.id,
                 label: [
-                  model.name !== model.id && model.name,
+                  typeof model.name === "string" &&
+                    model.name !== model.id &&
+                    model.name,
                   model.contextWindow &&
                     t("contextSize", {
                       size: contextLabel(model.contextWindow),
@@ -7736,7 +7737,8 @@
           return list.filter(
             (item) =>
               item.id.toLowerCase().includes(query) ||
-              Boolean(item.name && item.name.toLowerCase().includes(query)),
+              (typeof item.name === "string" &&
+                item.name.toLowerCase().includes(query)),
           );
         };
 

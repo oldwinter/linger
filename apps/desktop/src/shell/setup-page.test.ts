@@ -3001,6 +3001,16 @@ describe("#3710 deep nested setup state validation and defensive consumers", () 
         { state: "ready" },
         { state: "ready", models: "bad" },
         { state: "ready", models: [null] },
+        {
+          state: "ready",
+          url: "https://api.example.com/v1/models",
+          models: [{ id: "gpt-4o", name: 123 }],
+        },
+        {
+          state: "ready",
+          url: "https://api.example.com/v1/models",
+          models: [{ id: "gpt-4o", name: null }],
+        },
       ]) {
         mounted.run.mockResolvedValueOnce({
           ...base,
@@ -3014,7 +3024,45 @@ describe("#3710 deep nested setup state validation and defensive consumers", () 
           expect($("byok-model-note").textContent).toBe(expectedNoAnswer),
         );
         expect($("byok-model-toggle").hidden).toBe(true);
+        // Typing into the model filter input must never throw item.name.toLowerCase TypeError.
+        expect(() => setField("byok-model", "gpt")).not.toThrow();
       }
+
+      // Reject non-string byokModels entry name in live pushed state too, then accept valid models & filter cleanly.
+      const pushRaw = mounted.push as unknown as (value: unknown) => void;
+      expect(() =>
+        pushRaw({
+          ...base,
+          localServer: {
+            ...base.localServer,
+            byokModels: {
+              state: "ready",
+              url: "https://api.example.com/v1/models",
+              models: [{ id: "gpt-4o", name: 123 }],
+            },
+          },
+        }),
+      ).not.toThrow();
+      expect(() => setField("byok-model", "gpt-4")).not.toThrow();
+
+      mounted.run.mockResolvedValueOnce({
+        ...base,
+        localServer: {
+          ...base.localServer,
+          byokModels: {
+            state: "ready",
+            url: "https://api.example.com/v1/models",
+            models: [{ id: "gpt-4o", name: "GPT-4o" }, { id: "claude-sonnet" }],
+          },
+        },
+      });
+      $("byok-list").click();
+      await vi.waitFor(() => expect($("byok-model-toggle").hidden).toBe(false));
+      expect(() => setField("byok-model", "gpt")).not.toThrow();
+      const options = [
+        ...document.querySelectorAll('#byok-model-menu [role="option"]'),
+      ].map((el) => el.textContent?.trim());
+      expect(options).toEqual(["gpt-4o"]);
 
       expect(() => $("source-back").click()).not.toThrow();
       expect(stage()).toBe("choose");

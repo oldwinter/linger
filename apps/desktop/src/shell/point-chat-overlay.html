@@ -1383,23 +1383,8 @@
       };
 
       const applyLanguagePayload = (payload) => {
-        if (!payload || typeof payload !== "object" || !payload.messages)
-          return;
-        MESSAGES.language = payload.language || MESSAGES.language;
-        MESSAGES.messages = payload.messages;
+        if (!renderStaticMessages(payload)) return;
         lastPillKey = "";
-        document.documentElement.lang = MESSAGES.language;
-        for (const el of document.querySelectorAll("[data-t]")) {
-          el.textContent = t(el.dataset.t);
-        }
-        for (const attribute of ["title", "aria-label", "placeholder", "alt"]) {
-          for (const el of document.querySelectorAll(`[data-t-${attribute}]`)) {
-            el.setAttribute(
-              attribute,
-              t(el.getAttribute(`data-t-${attribute}`)),
-            );
-          }
-        }
         renderStage();
       };
 
