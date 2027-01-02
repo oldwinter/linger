@@ -1,0 +1,151 @@
+{
+  "beforeSha": "98ee0b3e18da2edc2e4ee19f1be62e8a90272e28",
+  "afterSha": "a8b61c2788d2b851ce84888be9338282cf5d3ea7",
+  "externalRequests": 0,
+  "scenarios": {
+    "p1-1-setup-en-light-before": {
+      "stage": "settings",
+      "modelName": "qwen3-8b",
+      "locPath": "~/.lingerx",
+      "pageErrors": [
+        "TypeError: Cannot read properties of undefined (reading 'length')",
+        "TypeError: Cannot read properties of undefined (reading '1')",
+        "TypeError: Cannot read properties of undefined (reading 'map')",
+        "TypeError: (intermediate value)(intermediate value)(intermediate value).map is not a function"
+      ]
+    },
+    "p1-1-setup-zh-CN-dark-before": {
+      "stage": "settings",
+      "modelName": "qwen3-8b",
+      "locPath": "~/.lingerx",
+      "pageErrors": [
+        "TypeError: Cannot read properties of undefined (reading 'length')",
+        "TypeError: Cannot read properties of undefined (reading '1')",
+        "TypeError: Cannot read properties of undefined (reading 'map')",
+        "TypeError: (intermediate value)(intermediate value)(intermediate value).map is not a function"
+      ]
+    },
+    "p1-1-setup-en-light-after": {
+      "stage": "settings",
+      "modelName": "qwen3-8b",
+      "locPath": "~/.lingerx",
+      "pageErrors": []
+    },
+    "p1-1-setup-zh-CN-dark-after": {
+      "stage": "settings",
+      "modelName": "qwen3-8b",
+      "locPath": "~/.lingerx",
+      "pageErrors": []
+    },
+    "p1-2-hud-en-light-before": {
+      "afterPosix": {
+        "lang": "zh_CN",
+        "pillMetaDot": "2 blocked",
+        "expandTitle": "expandHud"
+      },
+      "finalDom": {
+        "htmlLang": "zh-CN",
+        "pillMetaDot": "blockedBadge",
+        "expandTitle": "expandHud",
+        "expandAria": "expandHud",
+        "openDropTitle": "openDropPanel",
+        "hideTitle": "hideHud",
+        "openInLinger": "openInLinger"
+      },
+      "pageErrors": [
+        "RangeError: Invalid language tag: zh_CN",
+        "RangeError: Invalid language tag: zh_CN"
+      ]
+    },
+    "p1-2-hud-zh-CN-dark-before": {
+      "afterPosix": {
+        "lang": "zh_CN",
+        "pillMetaDot": "2 阻塞",
+        "expandTitle": "expandHud"
+      },
+      "finalDom": {
+        "htmlLang": "en",
+        "pillMetaDot": "blockedBadge",
+        "expandTitle": "expandHud",
+        "expandAria": "expandHud",
+        "openDropTitle": "openDropPanel",
+        "hideTitle": "hideHud",
+        "openInLinger": "openInLinger"
+      },
+      "pageErrors": [
+        "RangeError: Invalid language tag: zh_CN",
+        "RangeError: Invalid language tag: zh_CN"
+      ]
+    },
+    "p1-2-hud-en-light-after": {
+      "afterPosix": {
+        "lang": "en",
+        "pillMetaDot": "5 blocked",
+        "expandTitle": "Expand"
+      },
+      "finalDom": {
+        "htmlLang": "en",
+        "pillMetaDot": "5 blocked",
+        "expandTitle": "Expand",
+        "expandAria": "Expand",
+        "openDropTitle": "Drop files",
+        "hideTitle": "Hide HUD",
+        "openInLinger": "Open in LingerX"
+      },
+      "pageErrors": []
+    },
+    "p1-2-hud-zh-CN-dark-after": {
+      "afterPosix": {
+        "lang": "zh-CN",
+        "pillMetaDot": "5 阻塞",
+        "expandTitle": "展开"
+      },
+      "finalDom": {
+        "htmlLang": "zh-CN",
+        "pillMetaDot": "5 阻塞",
+        "expandTitle": "展开",
+        "expandAria": "展开",
+        "openDropTitle": "投喂文件",
+        "hideTitle": "隐藏灵动岛",
+        "openInLinger": "在 LingerX 中打开"
+      },
+      "pageErrors": []
+    },
+    "p1-3-titlebar-en-light-before": {
+      "htmlLang": "zh-CN",
+      "maximizeTitle": "restore",
+      "maximizeAria": "restore",
+      "minimizeTitle": "minimize",
+      "closeTitle": "close",
+      "companionTitle": "mobileCompanion",
+      "pageErrors": []
+    },
+    "p1-3-titlebar-zh-CN-dark-before": {
+      "htmlLang": "en",
+      "maximizeTitle": "restore",
+      "maximizeAria": "restore",
+      "minimizeTitle": "minimize",
+      "closeTitle": "close",
+      "companionTitle": "mobileCompanion",
+      "pageErrors": []
+    },
+    "p1-3-titlebar-en-light-after": {
+      "htmlLang": "en",
+      "maximizeTitle": "Restore",
+      "maximizeAria": "Restore",
+      "minimizeTitle": "Minimize",
+      "closeTitle": "Close",
+      "companionTitle": "Mobile Companion",
+      "pageErrors": []
+    },
+    "p1-3-titlebar-zh-CN-dark-after": {
+      "htmlLang": "zh-CN",
+      "maximizeTitle": "还原",
+      "maximizeAria": "还原",
+      "minimizeTitle": "最小化",
+      "closeTitle": "关闭",
+      "companionTitle": "移动端伴侣",
+      "pageErrors": []
+    }
+  }
+}
