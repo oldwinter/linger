@@ -73,6 +73,49 @@ function formatAuditTimestamp(rawIso: string): string {
   return `${date.getFullYear()}-${monthDay} ${time}`;
 }
 
+function formatAuditEventLabel(
+  entry: DeviceAuditEntry,
+  t: ReturnType<typeof useT>,
+): string {
+  switch (entry.eventType) {
+    case "device_paired":
+      return t(m.eventPaired);
+    case "device_connected":
+      return t(m.eventConnected);
+    case "device_disconnected":
+      return t(m.eventDisconnected);
+    case "device_revoked_manual":
+      return t(m.eventRevokedManual);
+    case "device_revoked_inactive_90d":
+      return entry.inactiveDays && entry.inactiveDays > 0
+        ? t(m.eventRevokedInactive90d, { days: entry.inactiveDays })
+        : t(m.eventRevokedInactiveGeneric);
+    case "relay_switched":
+      return t(m.eventRelaySwitched);
+    case "relay_disabled":
+      return t(m.eventRelayDisabled);
+    case "relay_removed":
+      return t(m.eventRelayRemoved);
+  }
+}
+
+function getAuditOutcomeBadge(
+  entry: DeviceAuditEntry,
+  t: ReturnType<typeof useT>,
+): {
+  readonly text: string;
+  readonly tone: "success" | "warning" | "danger";
+} {
+  switch (entry.outcome) {
+    case "warning":
+      return { text: t(m.outcomeWarning), tone: "warning" };
+    case "blocked":
+      return { text: t(m.outcomeBlocked), tone: "danger" };
+    default:
+      return { text: t(m.outcomeOk), tone: "success" };
+  }
+}
+
 export function DeviceAuditCard({
   airGapped,
   localClient,
@@ -161,43 +204,6 @@ export function DeviceAuditCard({
   const visibleEntries = showAll
     ? filteredEntries
     : filteredEntries.slice(0, DEFAULT_VISIBLE_ENTRIES);
-
-  function eventLabel(entry: DeviceAuditEntry): string {
-    switch (entry.eventType) {
-      case "device_paired":
-        return t(m.eventPaired);
-      case "device_connected":
-        return t(m.eventConnected);
-      case "device_disconnected":
-        return t(m.eventDisconnected);
-      case "device_revoked_manual":
-        return t(m.eventRevokedManual);
-      case "device_revoked_inactive_90d":
-        return entry.inactiveDays && entry.inactiveDays > 0
-          ? t(m.eventRevokedInactive90d, { days: entry.inactiveDays })
-          : t(m.eventRevokedInactiveGeneric);
-      case "relay_switched":
-        return t(m.eventRelaySwitched);
-      case "relay_disabled":
-        return t(m.eventRelayDisabled);
-      case "relay_removed":
-        return t(m.eventRelayRemoved);
-    }
-  }
-
-  function outcomeBadge(entry: DeviceAuditEntry): {
-    readonly label: string;
-    readonly tone: "success" | "warning" | "danger";
-  } {
-    switch (entry.outcome) {
-      case "warning":
-        return { label: t(m.outcomeWarning), tone: "warning" };
-      case "blocked":
-        return { label: t(m.outcomeBlocked), tone: "danger" };
-      default:
-        return { label: t(m.outcomeOk), tone: "success" };
-    }
-  }
 
   const retentionDays = snapshot?.retentionDays ?? DEVICE_AUDIT_RETENTION_DAYS;
   const maxEntries = snapshot?.maxEntries ?? DEVICE_AUDIT_MAX_ENTRIES;
@@ -321,7 +327,7 @@ export function DeviceAuditCard({
                 data-testid="device-audit-list"
               >
                 {visibleEntries.map((entry) => {
-                  const badge = outcomeBadge(entry);
+                  const badge = getAuditOutcomeBadge(entry, t);
                   const resolvedDeviceName =
                     entry.deviceName ||
                     (entry.deviceId
@@ -345,10 +351,10 @@ export function DeviceAuditCard({
                       <div className="min-w-0 flex-1 space-y-0.5">
                         <div className="flex flex-wrap items-center gap-1.5">
                           <span className="text-xs font-medium text-foreground">
-                            {eventLabel(entry)}
+                            {formatAuditEventLabel(entry, t)}
                           </span>
                           <StatusPill tone={badge.tone}>
-                            {badge.label}
+                            {badge.text}
                           </StatusPill>
                         </div>
                         {subject || relayDetail ? (

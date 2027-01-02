@@ -1,6 +1,6 @@
 import { Alert02Icon } from "@hugeicons/core-free-icons";
 import type { QueryClient } from "@tanstack/react-query";
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
@@ -24,6 +24,7 @@ export interface PendingRelayConfirm {
 }
 
 export function useRelayImpactConfirm({
+  airGapped,
   auditBridge,
   auditKey,
   onDisableImmediate,
@@ -31,6 +32,7 @@ export function useRelayImpactConfirm({
   queryClient,
   relays,
 }: {
+  readonly airGapped: boolean;
   readonly auditBridge: DesktopDeviceAuditBridge | undefined;
   readonly auditKey: readonly unknown[];
   readonly onDisableImmediate: (relayId: string) => void;
@@ -43,6 +45,33 @@ export function useRelayImpactConfirm({
 }) {
   const [pendingConfirm, setPendingConfirm] =
     useState<PendingRelayConfirm | null>(null);
+  const [confirmEpoch, setConfirmEpoch] = useState(0);
+  const [prevAirGapped, setPrevAirGapped] = useState(airGapped);
+  if (prevAirGapped !== airGapped) {
+    setPrevAirGapped(airGapped);
+    if (airGapped) {
+      setConfirmEpoch((epoch) => epoch + 1);
+      setPendingConfirm(null);
+    }
+  }
+
+  const relayIdsKey = relays.map((item) => item.id).join("\0");
+  const [prevRelayIdsKey, setPrevRelayIdsKey] = useState(relayIdsKey);
+  if (prevRelayIdsKey !== relayIdsKey) {
+    setPrevRelayIdsKey(relayIdsKey);
+    setConfirmEpoch((epoch) => epoch + 1);
+    setPendingConfirm(null);
+  }
+
+  const scopeKey = `${confirmEpoch}\0${relayIdsKey}`;
+  const activeScopeRef = useRef<string | null>(scopeKey);
+  useEffect(() => {
+    activeScopeRef.current = scopeKey;
+    return () => {
+      activeScopeRef.current = null;
+    };
+  }, [scopeKey]);
+
   const seqRef = useRef(0);
 
   function clearPendingConfirm() {
@@ -58,6 +87,7 @@ export function useRelayImpactConfirm({
     },
     action: "disable" | "remove",
   ) {
+    if (airGapped) return;
     const remainingEnabledRelays = relays.filter(
       (item) => item.enabled && item.id !== entry.id,
     ).length;
@@ -73,6 +103,7 @@ export function useRelayImpactConfirm({
     });
     const fallbackNeedsWarning =
       fallback.affectedCount > 0 || fallback.wouldLeaveNoEnabledRelays;
+    const requestScope = scopeKey;
     const seq = ++seqRef.current;
 
     if (action === "remove") {
@@ -101,7 +132,9 @@ export function useRelayImpactConfirm({
       resolved: RelayImpactPreview,
       previewUnavailable: boolean,
     ) => {
-      if (seqRef.current !== seq) return;
+      if (seqRef.current !== seq || activeScopeRef.current !== requestScope) {
+        return;
+      }
       const needsWarning =
         resolved.affectedCount > 0 || resolved.wouldLeaveNoEnabledRelays;
       if (action === "remove") {
@@ -134,7 +167,11 @@ export function useRelayImpactConfirm({
       .catch(() => settle(fallback, true));
   }
 
-  return { clearPendingConfirm, pendingConfirm, requestImpactConfirm };
+  return {
+    clearPendingConfirm,
+    pendingConfirm: airGapped ? null : pendingConfirm,
+    requestImpactConfirm,
+  };
 }
 
 function formatDeviceNames(
@@ -142,8 +179,7 @@ function formatDeviceNames(
   separator: string,
 ): string {
   return devices
-    .map((item) => item.deviceName)
-    .filter(Boolean)
+    .flatMap((item) => (item.deviceName ? [item.deviceName] : []))
     .join(separator);
 }
 

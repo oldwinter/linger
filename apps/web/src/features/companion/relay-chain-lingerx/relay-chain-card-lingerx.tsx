@@ -113,6 +113,7 @@ export function RelayChainCard({
 
   const { clearPendingConfirm, pendingConfirm, requestImpactConfirm } =
     useRelayImpactConfirm({
+      airGapped,
       auditBridge,
       auditKey,
       onDisableImmediate: (relayId) =>
@@ -121,21 +122,6 @@ export function RelayChainCard({
       queryClient,
       relays: snapshot?.relays ?? [],
     });
-
-  const [prevAirGapped, setPrevAirGapped] = useState(airGapped);
-  if (prevAirGapped !== airGapped) {
-    setPrevAirGapped(airGapped);
-    if (airGapped) {
-      clearPendingConfirm();
-    }
-  }
-
-  const relayIdsKey = snapshot?.relays.map((item) => item.id).join("\0") ?? "";
-  const [prevRelayIdsKey, setPrevRelayIdsKey] = useState(relayIdsKey);
-  if (prevRelayIdsKey !== relayIdsKey) {
-    setPrevRelayIdsKey(relayIdsKey);
-    clearPendingConfirm();
-  }
 
   function applyResult(
     result: RelayChainResult,
