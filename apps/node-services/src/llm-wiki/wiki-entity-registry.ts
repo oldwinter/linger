@@ -1,12 +1,24 @@
-import { readdir, readFile } from "node:fs/promises";
-import { join, relative } from "node:path";
 import { parseOkfFrontmatter } from "@linger/knowledge-format";
 import { isNodeError } from "@linger/service-kit";
+import {
+  assertSafeSingleSegment,
+  PinnedDirFd,
+  withPinnedDirFd,
+} from "../confined-dirfd-core.js";
+import {
+  assertNoSymlinkAncestors,
+  pinParentDir,
+  type PinnedParentDir,
+} from "../confined-file-io.js";
+import { MAX_WIKI_PAGE_BYTES } from "./actor-wiki/wiki-workspace.js";
 import {
   PERSONAL_WIKI_ENTITY_TYPES,
   type PersonalWikiNodeTypeId,
 } from "./personal-wiki-node-types.js";
+import { readConfinedTextInDirFd } from "./wiki-confined-fs.js";
 import { truncateUtf16WithEllipsis } from "../text-truncate.js";
+
+const MAX_ENTITY_TREE_DEPTH = 64;
 
 /**
  * A read-only index of the existing durable pages: routing tasks see it (or
@@ -30,29 +42,51 @@ export interface WikiEntityEntry {
 export async function readEntityIndex(
   wikiRoot: string,
 ): Promise<WikiEntityEntry[]> {
-  const entries: WikiEntityEntry[] = [];
-  for (const definition of PERSONAL_WIKI_ENTITY_TYPES) {
-    const pages = await markdownPages(join(wikiRoot, definition.directory));
-    for (const page of pages.sort()) {
-      const content = await readFile(page, "utf8");
-      const fields = parseOkfFrontmatter(content).fields ?? {};
-      entries.push({
-        path: relative(wikiRoot, page).replaceAll("\\", "/"),
-        type: definition.id,
-        name:
-          text(fields[definition.nameField]) ||
-          text(fields.title) ||
-          (/^# (.+)$/mu.exec(content)?.[1] ?? "").trim() ||
-          "unknown",
-        aliases: Array.isArray(fields.aliases)
-          ? fields.aliases.map(text).filter(Boolean)
-          : [],
-        parts: entityParts(content, definition.partsSection),
-        updated: latestChangeDate(content),
-        description: clip(text(fields.description)),
-      });
-    }
+  await assertNoSymlinkAncestors(wikiRoot, "Wiki entity registry");
+  let pinnedRoot: PinnedParentDir;
+  try {
+    pinnedRoot = await pinParentDir(wikiRoot, "Wiki entity registry");
+  } catch (error) {
+    if (isNodeError(error, "ENOENT")) return [];
+    throw error;
   }
+  const entries: WikiEntityEntry[] = [];
+  await withPinnedDirFd(pinnedRoot, "Wiki entity registry", async (rootFd) => {
+    for (const definition of PERSONAL_WIKI_ENTITY_TYPES) {
+      const defFd = await rootFd.openChildDirFd(
+        definition.directory,
+        "Wiki entity registry",
+      );
+      if (!defFd) continue;
+      let pages: { readonly path: string; readonly content: string }[];
+      try {
+        pages = await readMarkdownPagesInDirFd(defFd, definition.directory, 0);
+      } finally {
+        await defFd.close();
+      }
+      pages.sort((left, right) =>
+        left.path < right.path ? -1 : left.path > right.path ? 1 : 0,
+      );
+      for (const { path: pagePath, content } of pages) {
+        const fields = parseOkfFrontmatter(content).fields ?? {};
+        entries.push({
+          path: pagePath,
+          type: definition.id,
+          name:
+            text(fields[definition.nameField]) ||
+            text(fields.title) ||
+            (/^# (.+)$/mu.exec(content)?.[1] ?? "").trim() ||
+            "unknown",
+          aliases: Array.isArray(fields.aliases)
+            ? fields.aliases.map(text).filter(Boolean)
+            : [],
+          parts: entityParts(content, definition.partsSection),
+          updated: latestChangeDate(content),
+          description: clip(text(fields.description)),
+        });
+      }
+    }
+  });
   return entries;
 }
 
@@ -90,25 +124,54 @@ export function renderEntityRegistry(
   return `${lines.join("\n")}\n`;
 }
 
-async function markdownPages(directory: string): Promise<string[]> {
-  let entries;
-  try {
-    entries = await readdir(directory, {
-      withFileTypes: true,
-      recursive: true,
-    });
-  } catch (error) {
-    if (isNodeError(error, "ENOENT")) return [];
-    throw error;
+async function readMarkdownPagesInDirFd(
+  dirFd: PinnedDirFd,
+  relativePrefix: string,
+  depth: number,
+): Promise<{ readonly path: string; readonly content: string }[]> {
+  if (depth > MAX_ENTITY_TREE_DEPTH) {
+    throw new Error("Wiki entity registry nesting exceeds maximum depth");
   }
-  return entries
-    .filter(
-      (entry) =>
-        entry.isFile() &&
-        entry.name.endsWith(".md") &&
-        entry.name !== "index.md",
-    )
-    .map((entry) => join(entry.parentPath, entry.name));
+  const pages: { readonly path: string; readonly content: string }[] = [];
+  for (const name of await dirFd.readdirNames("Wiki entity registry")) {
+    assertSafeSingleSegment(name, "Wiki entity registry");
+    const stat = await dirFd.lstatEntry(name, "Wiki entity registry");
+    if (!stat) continue;
+    if (stat.isSymbolicLink()) {
+      throw new Error("Wiki entity registry must not contain a symlink");
+    }
+    const relativePath = `${relativePrefix}/${name}`;
+    if (stat.isDirectory()) {
+      const childFd = await dirFd.openChildDirFd(name, "Wiki entity registry", {
+        dev: stat.dev,
+        ino: stat.ino,
+      });
+      if (!childFd) continue;
+      try {
+        pages.push(
+          ...(await readMarkdownPagesInDirFd(childFd, relativePath, depth + 1)),
+        );
+      } finally {
+        await childFd.close();
+      }
+    } else if (stat.isFile()) {
+      if (stat.nlink !== 1n) {
+        throw new Error(
+          "Wiki entity registry must not contain a hard-linked file",
+        );
+      }
+      if (name.endsWith(".md") && name !== "index.md") {
+        const content = await readConfinedTextInDirFd(dirFd, name, {
+          label: `Wiki entity page (${relativePath})`,
+          maxBytes: MAX_WIKI_PAGE_BYTES,
+        });
+        pages.push({ path: relativePath, content });
+      }
+    } else {
+      throw new Error("Wiki entity registry must not contain a special file");
+    }
+  }
+  return pages;
 }
 
 /** Subheadings inside one H2 section: the entity's recorded parts. */

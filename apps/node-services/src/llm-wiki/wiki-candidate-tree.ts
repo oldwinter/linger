@@ -1,22 +1,23 @@
-import {
-  access,
-  chmod,
-  readdir,
-  readFile,
-  rm,
-  writeFile,
-} from "node:fs/promises";
-import { join, posix } from "node:path";
+import { posix } from "node:path";
 
 import { parseFrontmatterFields } from "openwiki/dist/okf/frontmatter.js";
-import { isNodeError, isRecord } from "@linger/service-kit";
+import { isRecord } from "@linger/service-kit";
 
+import {
+  assertSafeSingleSegment,
+  PinnedDirFd,
+  unlinkConfinedEntryInDirFd,
+  withPinnedDirFd,
+} from "../confined-dirfd-core.js";
+import { writeConfinedFileInDirFd } from "../confined-dirfd-ops.js";
+import { pinParentDir } from "../confined-file-io.js";
 import { isComputerOffline, ModelCallError } from "../runtime-model-call.js";
 import { redactSensitiveText } from "../sensitive-text.js";
 import { truncateUtf16 } from "../text-truncate.js";
 import {
   checkpointTree,
   isPublishableWikiMarkdownPath,
+  MAX_WIKI_PAGE_BYTES,
 } from "./actor-wiki/wiki-workspace.js";
 import { ActorAssetError } from "./actor-wiki/actor-asset-client.js";
 import { wikiLogger } from "./log.js";
@@ -30,6 +31,14 @@ import {
   normalizeRegisteredNodeMetadata,
   WikiCandidateValidationError,
 } from "./wiki-candidate-validation.js";
+import {
+  pathExistsConfined,
+  readConfinedTextInDirFd,
+  readConfinedWikiFile,
+  removeConfinedWikiPath,
+  writeConfinedWikiFile,
+} from "./wiki-confined-fs.js";
+import { makeConfinedTreeWritableStrict } from "./wiki-confined-tree-ops.js";
 
 /**
  * The candidate Wiki tree a generation builds in its operation directory:
@@ -38,6 +47,7 @@ import {
  */
 
 const INDEX_EXCLUDED_FILES = new Set(["index.md", "log.md", "INSTRUCTIONS.md"]);
+const MAX_INDEX_TREE_DEPTH = 64;
 
 /**
  * Writes every directory's index.md from its pages' titles and descriptions
@@ -45,42 +55,73 @@ const INDEX_EXCLUDED_FILES = new Set(["index.md", "log.md", "INSTRUCTIONS.md"]);
  * directory without pages gets none.
  */
 export async function synchronizeWikiIndexes(directory: string): Promise<void> {
-  const visit = async (relativeDirectory: string): Promise<boolean> => {
-    const absolute = join(directory, relativeDirectory);
+  const pinnedRoot = await pinParentDir(directory, "Wiki index");
+  const visit = async (
+    dirFd: PinnedDirFd,
+    isRoot: boolean,
+    depth: number,
+  ): Promise<boolean> => {
+    if (depth > MAX_INDEX_TREE_DEPTH) {
+      throw new Error("Wiki index directory nesting exceeds maximum depth");
+    }
     const files: { href: string; label: string; description?: string }[] = [];
     const directories: { href: string; label: string }[] = [];
-    for (const entry of await readdir(absolute, { withFileTypes: true })) {
-      if (entry.name.startsWith(".")) continue;
-      if (entry.isDirectory()) {
-        if (await visit(posix.join(relativeDirectory, entry.name)))
+    for (const name of await dirFd.readdirNames("Wiki index")) {
+      if (name.startsWith(".")) continue;
+      assertSafeSingleSegment(name, "Wiki index");
+      const stat = await dirFd.lstatEntry(name, "Wiki index");
+      if (!stat) continue;
+      if (stat.isSymbolicLink()) {
+        throw new Error("Wiki index directory must not contain a symlink");
+      }
+      if (stat.isDirectory()) {
+        const childFd = await dirFd.openChildDirFd(name, "Wiki index", {
+          dev: stat.dev,
+          ino: stat.ino,
+        });
+        if (!childFd) continue;
+        let hasContent: boolean;
+        try {
+          hasContent = await visit(childFd, false, depth + 1);
+        } finally {
+          await childFd.close();
+        }
+        if (hasContent) {
           directories.push({
-            href: `${encodeURIComponent(entry.name)}/`,
-            label: entry.name,
+            href: `${encodeURIComponent(name)}/`,
+            label: name,
           });
+        }
         continue;
       }
-      if (
-        !entry.isFile() ||
-        !entry.name.endsWith(".md") ||
-        INDEX_EXCLUDED_FILES.has(entry.name)
-      )
+      if (!stat.isFile()) {
+        throw new Error("Wiki index directory must not contain a special file");
+      }
+      if (stat.nlink !== 1n) {
+        throw new Error(
+          "Wiki index directory must not contain a hard-linked file",
+        );
+      }
+      if (!name.endsWith(".md") || INDEX_EXCLUDED_FILES.has(name)) {
         continue;
-      const fields =
-        parseFrontmatterFields(
-          await readFile(join(absolute, entry.name), "utf8"),
-        ) ?? {};
+      }
+      const raw = await readConfinedTextInDirFd(dirFd, name, {
+        label: `Wiki index page (${name})`,
+        maxBytes: MAX_WIKI_PAGE_BYTES,
+      });
+      const fields = parseFrontmatterFields(raw) ?? {};
       const title = usableString(fields.title);
       const description = usableString(fields.description);
       files.push({
-        href: encodeURIComponent(entry.name),
-        label: title ?? posix.basename(entry.name, ".md"),
+        href: encodeURIComponent(name),
+        label: title ?? posix.basename(name, ".md"),
         ...(description ? { description } : {}),
       });
     }
-    const root = relativeDirectory === "";
-    const indexPath = join(absolute, "index.md");
-    if (!root && files.length + directories.length === 0) {
-      await rm(indexPath, { force: true });
+    if (!isRoot && files.length + directories.length === 0) {
+      await unlinkConfinedEntryInDirFd(dirFd, "index.md", {
+        label: "Wiki index",
+      });
       return false;
     }
     const sections = [
@@ -89,11 +130,18 @@ export async function synchronizeWikiIndexes(directory: string): Promise<void> {
     ]
       .filter(Boolean)
       .join("\n\n");
-    const version = root ? '---\nokf_version: "0.2"\n---\n\n' : "";
-    await writeFile(indexPath, `${version}${sections || "# Files"}\n`);
+    const version = isRoot ? '---\nokf_version: "0.2"\n---\n\n' : "";
+    await writeConfinedFileInDirFd(
+      dirFd,
+      "index.md",
+      `${version}${sections || "# Files"}\n`,
+      { label: "Wiki index", fileMode: 0o600 },
+    );
     return true;
   };
-  await visit("");
+  await withPinnedDirFd(pinnedRoot, "Wiki index", (rootFd) =>
+    visit(rootFd, true, 0),
+  );
 }
 
 function renderIndexLinks(
@@ -203,11 +251,12 @@ export function safeRunError(error: unknown): string {
 export async function removeOmittedPersonalPages(
   directory: string,
 ): Promise<void> {
-  await Promise.all(
-    OMITTED_PERSONAL_PAGES.map((relativePath) =>
-      rm(join(directory, relativePath), { force: true, recursive: true }),
-    ),
-  );
+  for (const relativePath of OMITTED_PERSONAL_PAGES) {
+    await removeConfinedWikiPath(directory, relativePath, {
+      label: "Wiki omitted page",
+      recursive: true,
+    });
+  }
 }
 
 export async function existingTeamHubSourceUrlsByPage(
@@ -221,7 +270,12 @@ export async function existingTeamHubSourceUrlsByPage(
       isIndexPage(relativePath)
     )
       continue;
-    const content = await readFile(join(directory, relativePath), "utf8");
+    const content = await readConfinedWikiFile(
+      directory,
+      relativePath,
+      "Wiki page",
+      MAX_WIKI_PAGE_BYTES,
+    );
     const resources = new Set(
       rawSourceUrlsIn(content).map(canonicalRawSourceUrl),
     );
@@ -250,10 +304,18 @@ export async function normalizeChangedMemoryNodeMetadata(
     ) {
       continue;
     }
-    const path = join(directory, relativePath);
-    const content = await readFile(path, "utf8");
+    const content = await readConfinedWikiFile(
+      directory,
+      relativePath,
+      "Wiki page",
+      MAX_WIKI_PAGE_BYTES,
+    );
     const normalized = normalizeRegisteredNodeMetadata(relativePath, content);
-    if (normalized !== content) await writeFile(path, normalized, "utf8");
+    if (normalized !== content) {
+      await writeConfinedWikiFile(directory, relativePath, normalized, {
+        label: "Wiki page",
+      });
+    }
   }
 }
 
@@ -262,23 +324,14 @@ export function isIndexPage(path: string): boolean {
 }
 
 export async function pathExists(path: string): Promise<boolean> {
-  try {
-    await access(path);
-    return true;
-  } catch (error) {
-    if (isNodeError(error, "ENOENT")) {
-      return false;
-    }
-    throw error;
-  }
+  return pathExistsConfined(path, "Wiki path");
 }
 
 export async function makeTreeWritable(directory: string): Promise<void> {
-  await chmod(directory, 0o750);
-  for (const entry of await readdir(directory, { withFileTypes: true })) {
-    const target = join(directory, entry.name);
-    if (entry.isDirectory()) await makeTreeWritable(target);
-    else if (entry.isFile()) await chmod(target, 0o640);
-    else throw new Error("Wiki candidate baseline contains a special file");
-  }
+  await makeConfinedTreeWritableStrict(
+    directory,
+    "Wiki candidate baseline",
+    0o750,
+    0o640,
+  );
 }

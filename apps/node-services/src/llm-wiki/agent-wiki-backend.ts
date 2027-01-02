@@ -1,13 +1,25 @@
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 
 import { degradeInvalidMermaidFences } from "openwiki/dist/mermaid/validate.js";
 import { parse as parseYaml } from "yaml";
 import { isRecord } from "@linger/service-kit";
 
+import {
+  readConfinedWikiFile,
+  readConfinedWikiFileSync,
+  removeConfinedWikiPath,
+  writeConfinedWikiFile,
+} from "./wiki-confined-fs.js";
+import {
+  copyConfinedDirTree,
+  createConfinedTempDir,
+  removeConfinedTempDir,
+  type ConfinedTempDir,
+} from "./wiki-confined-tree-ops.js";
+import { ensureConfinedParentDir } from "../confined-file-io.js";
 import {
   agentInstructions,
   estimateTokens,
@@ -314,7 +326,7 @@ export class AgentWikiBackend implements LlmWikiBackend {
   ): Promise<LlmWikiGenerateResult> {
     const startedAt = Date.now();
     const runId = randomUUID();
-    let isolatedRoot: string | undefined;
+    let isolatedRoot: ConfinedTempDir | undefined;
     let generation: Generation | undefined;
     try {
       request.signal?.throwIfAborted();
@@ -325,15 +337,13 @@ export class AgentWikiBackend implements LlmWikiBackend {
           "Wiki generation needs the agent role in this process",
           "retryable",
         );
-      isolatedRoot = await mkdtemp(join(tmpdir(), "llm-wiki-agent-"));
-      const directory = join(isolatedRoot, "wiki");
+      isolatedRoot = await createConfinedTempDir(tmpdir(), "llm-wiki-agent-");
+      const directory = join(isolatedRoot.path, "wiki");
       if (await pathExists(request.existingOutputDirectory)) {
-        await cp(request.existingOutputDirectory, directory, {
-          recursive: true,
-        });
+        await copyConfinedDirTree(request.existingOutputDirectory, directory);
         await makeTreeWritable(directory);
-      }
-      await mkdir(directory, { recursive: true });
+      } else
+        await ensureConfinedParentDir(directory, "Wiki working dir", 0o700);
       // Links to pages that are gone (such as deleted chat Session pages) are
       // dropped before the baseline is taken, so dropping them does not count
       // as changing a page this run did not write.
@@ -371,8 +381,7 @@ export class AgentWikiBackend implements LlmWikiBackend {
         throw new Error(
           `Wiki candidate output already exists: ${request.outputDirectory}`,
         );
-      await mkdir(dirname(request.outputDirectory), { recursive: true });
-      await cp(directory, request.outputDirectory, { recursive: true });
+      await copyConfinedDirTree(directory, request.outputDirectory);
       wikiLogger().log("info", "wiki.generation_phase", {
         phase: "complete",
         duration_ms: Date.now() - startedAt,
@@ -400,8 +409,7 @@ export class AgentWikiBackend implements LlmWikiBackend {
       throw mapped;
     } finally {
       generation?.dispose();
-      if (isolatedRoot)
-        await rm(isolatedRoot, { recursive: true, force: true });
+      if (isolatedRoot) await removeConfinedTempDir(isolatedRoot);
     }
   }
 }
@@ -650,9 +658,7 @@ ${task.instructions}`,
       // Check a reused page against the frozen citations and published
       // baseline in the same validation pass as a new write.
       this.#meetings.set(task.path, task);
-      const file = join(this.directory, task.path);
-      await mkdir(dirname(file), { recursive: true });
-      await writeFile(file, summary);
+      await writeConfinedWikiFile(this.directory, task.path, summary);
       this.request.onPreviewPage?.(task.path, summary);
     }
     await this.#each(
@@ -1072,7 +1078,7 @@ ${evidence}`;
   /** The published page this run updates; corrections compare against it too. */
   #previous(path: string): string | undefined {
     return this.baseline.has(path)
-      ? readFileSync(join(this.request.existingOutputDirectory, path), "utf8")
+      ? readConfinedWikiFileSync(this.request.existingOutputDirectory, path)
       : undefined;
   }
 
@@ -1088,7 +1094,7 @@ ${evidence}`;
     const current = this.#current(path) ?? "";
     if (!includeStaged) return current;
     try {
-      const raw = readFileSync(join(this.directory, path), "utf8");
+      const raw = readConfinedWikiFileSync(this.directory, path);
       let staged = raw;
       try {
         staged = wikiPageForModel(path, raw, this.references);
@@ -1585,8 +1591,6 @@ ${evidenceText}${this.#batchIssuesSuffix(batch.pages, issues)}`;
         compilerModel,
         deletedRefs,
       );
-      const file = join(this.directory, path);
-      await mkdir(dirname(file), { recursive: true });
       const content = (await degradeInvalidMermaidFences(markdown)).content;
       const pinnedFacts = this.#pinnedFactsByPage.get(
         normalizeWikiAnnotationPageKey(path),
@@ -1601,7 +1605,7 @@ ${evidenceText}${this.#batchIssuesSuffix(batch.pages, issues)}`;
           };
         }
       }
-      await writeFile(file, content);
+      await writeConfinedWikiFile(this.directory, path, content);
       if (this.request.onPreviewPage) {
         // Final normalization and correction can still repair this page.
         let preview: string | null = content;
@@ -1636,7 +1640,7 @@ ${evidenceText}${this.#batchIssuesSuffix(batch.pages, issues)}`;
         ok: true,
         content: wikiPageForModel(
           path,
-          await readFile(join(this.directory, path), "utf8"),
+          await readConfinedWikiFile(this.directory, path),
           this.references,
         ),
       };
@@ -1683,13 +1687,9 @@ ${evidenceText}${this.#batchIssuesSuffix(batch.pages, issues)}`;
     ) => {
       const disposition =
         details.disposition ?? (reason === "budget" ? "deferred" : "unsettled");
-      const target = join(this.directory, task.path);
-      if (previous !== undefined) {
-        await mkdir(dirname(target), { recursive: true });
-        await writeFile(target, previous);
-      } else {
-        await rm(target, { force: true });
-      }
+      if (previous !== undefined)
+        await writeConfinedWikiFile(this.directory, task.path, previous);
+      else await removeConfinedWikiPath(this.directory, task.path);
       this.request.onPreviewPage?.(task.path, null);
       this.#meetings.delete(task.path);
       if (issues !== undefined) {
@@ -2202,7 +2202,7 @@ ${evidenceText}${this.#batchIssuesSuffix(batch.pages, issues)}`;
       try {
         validateWikiPageTemplate(
           path,
-          await readFile(join(this.directory, path), "utf8"),
+          await readConfinedWikiFile(this.directory, path),
           this.references,
         );
       } catch (error) {
@@ -2988,9 +2988,9 @@ async function readEvidence(
   inputsDirectory: string,
   input: WikiInput,
 ): Promise<EvidenceSource> {
-  const markdown = await readFile(
-    join(inputsDirectory, input.contentPath),
-    "utf8",
+  const markdown = await readConfinedWikiFile(
+    inputsDirectory,
+    input.contentPath,
   );
   if (!input.session) {
     const ref = rawSourceReference(input.sourceUrl);
