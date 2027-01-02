@@ -67,7 +67,7 @@ import {
   readRoomComposerDraft,
   type RoomDraftScope,
 } from "../room-drafts";
-import { appendRoomMessage } from "./room-projection";
+import { appendRoomMessage } from "./room-message-cache";
 import { rememberOwnSend } from "./recent-own-sends";
 import type { RoomMessageSender } from "./room-message-sender";
 import { isVoiceTurnIdempotencyKey } from "./voice-mode/voice-turn-key";
