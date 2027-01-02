@@ -61,6 +61,18 @@ const (
 	DefaultSummaryOutputLanguage = "auto_dominant"
 )
 
+// Audio retention policy tiers control automatic raw-audio deletion; the default
+// retains audio indefinitely so upgrades never delete recordings silently.
+const (
+	AudioRetentionDontSave      = "dont_save"
+	AudioRetention1D            = "1d"
+	AudioRetention3D            = "3d"
+	AudioRetention7D            = "7d"
+	AudioRetention30D           = "30d"
+	AudioRetentionForever       = "forever"
+	DefaultAudioRetentionPolicy = AudioRetentionForever
+)
+
 var (
 	// ErrInvalidVoiceSettings reports an invalid voice settings request field.
 	ErrInvalidVoiceSettings = errors.New("voice settings are invalid")
@@ -224,6 +236,7 @@ type Settings struct {
 	SpokenLanguages               []string
 	SummaryOutputLanguage         string
 	SummaryOutputLanguageExplicit bool
+	AudioRetentionPolicy          string
 	UpdatedAt                     *time.Time
 }
 
@@ -254,6 +267,7 @@ type SettingsUpdate struct {
 	SetSpokenLanguages    bool
 	SpokenLanguages       []string
 	SummaryOutputLanguage *string
+	AudioRetentionPolicy  *string
 }
 
 // SpeechResolution is the effective transcription backend for one Human Actor
@@ -298,7 +312,21 @@ func defaultVoiceSettings() Settings {
 		CustomVocabulary:      []string{},
 		SpokenLanguages:       []string{},
 		SummaryOutputLanguage: DefaultSummaryOutputLanguage,
+		AudioRetentionPolicy:  DefaultAudioRetentionPolicy,
 	}
+}
+
+// ValidAudioRetentionPolicy reports whether policy is one of the 6 retention tiers.
+func ValidAudioRetentionPolicy(p string) bool {
+	return p == AudioRetentionDontSave || p == AudioRetention1D || p == AudioRetention3D || p == AudioRetention7D || p == AudioRetention30D || p == AudioRetentionForever
+}
+
+// NormalizeAudioRetentionPolicy validates and trims an audio_retention_policy value.
+func NormalizeAudioRetentionPolicy(raw string) (string, error) {
+	if p := strings.TrimSpace(raw); ValidAudioRetentionPolicy(p) {
+		return p, nil
+	}
+	return "", ErrInvalidVoiceSettings
 }
 
 func decodeJSONStringArray(raw []byte) []string {
@@ -396,6 +424,10 @@ func settingsFromRow(row store.VoiceSetting) Settings {
 		SpokenLanguages:               spokenLanguages,
 		SummaryOutputLanguage:         summaryOutputLanguage,
 		SummaryOutputLanguageExplicit: summaryOutputLanguageExplicit,
+		AudioRetentionPolicy:          row.AudioRetentionPolicy,
+	}
+	if !ValidAudioRetentionPolicy(settings.AudioRetentionPolicy) {
+		settings.AudioRetentionPolicy = DefaultAudioRetentionPolicy
 	}
 	if row.LocalComputerID.Valid && row.LocalComputerID.String != "" {
 		v := row.LocalComputerID.String
@@ -433,10 +465,11 @@ func settingsFromRow(row store.VoiceSetting) Settings {
 // VoiceSettings reads the caller's voice settings in tenantID, returning defaults
 // when no row has been saved yet.
 func (s *Service) VoiceSettings(ctx context.Context, accountID, tenantID string) (Settings, error) {
-	row, err := s.queries.GetVoiceSettings(ctx, store.GetVoiceSettingsParams{
-		AccountID: accountID,
-		TenantID:  tenantID,
-	})
+	return voiceSettingsWithQueries(ctx, s.queries, accountID, tenantID)
+}
+
+func voiceSettingsWithQueries(ctx context.Context, q *store.Queries, accountID, tenantID string) (Settings, error) {
+	row, err := q.GetVoiceSettings(ctx, store.GetVoiceSettingsParams{AccountID: accountID, TenantID: tenantID})
 	if errors.Is(err, pgx.ErrNoRows) {
 		return defaultVoiceSettings(), nil
 	}
@@ -446,9 +479,26 @@ func (s *Service) VoiceSettings(ctx context.Context, accountID, tenantID string)
 	return settingsFromRow(row), nil
 }
 
-// UpdateVoiceSettings validates and saves the caller's voice settings in tenantID.
+// UpdateVoiceSettings validates and saves voice settings under the retention advisory lock.
 func (s *Service) UpdateVoiceSettings(ctx context.Context, accountID, tenantID string, update SettingsUpdate) (Settings, error) {
-	current, err := s.VoiceSettings(ctx, accountID, tenantID)
+	if s.pool == nil {
+		return s.updateVoiceSettingsTx(ctx, s.queries, accountID, tenantID, update)
+	}
+	var updated Settings
+	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		q := s.queries.WithTx(tx)
+		if err := q.AcquireAdvisoryTransactionLock(ctx, "voice_audio_retention_policy:"+tenantID+":"+accountID); err != nil {
+			return err
+		}
+		var txErr error
+		updated, txErr = s.updateVoiceSettingsTx(ctx, q, accountID, tenantID, update)
+		return txErr
+	})
+	return updated, err
+}
+
+func (s *Service) updateVoiceSettingsTx(ctx context.Context, q *store.Queries, accountID, tenantID string, update SettingsUpdate) (Settings, error) {
+	current, err := voiceSettingsWithQueries(ctx, q, accountID, tenantID)
 	if err != nil {
 		return Settings{}, err
 	}
@@ -584,6 +634,12 @@ func (s *Service) UpdateVoiceSettings(ctx context.Context, accountID, tenantID s
 		current.SummaryOutputLanguage = outLang
 		current.SummaryOutputLanguageExplicit = true
 	}
+	if update.AudioRetentionPolicy != nil {
+		var retErr error
+		if current.AudioRetentionPolicy, retErr = NormalizeAudioRetentionPolicy(*update.AudioRetentionPolicy); retErr != nil {
+			return Settings{}, retErr
+		}
+	}
 	if current.CustomVocabulary == nil {
 		current.CustomVocabulary = []string{}
 	}
@@ -594,26 +650,15 @@ func (s *Service) UpdateVoiceSettings(ctx context.Context, accountID, tenantID s
 		current.SummaryOutputLanguage = DefaultSummaryOutputLanguage
 	}
 
-	var localComputerID pgtype.Text
-	if current.LocalComputerID != nil {
-		localComputerID = pgtype.Text{String: *current.LocalComputerID, Valid: true}
+	textPtr := func(p *string) pgtype.Text {
+		if p == nil {
+			return pgtype.Text{}
+		}
+		return pgtype.Text{String: *p, Valid: true}
 	}
-	var localModelID pgtype.Text
-	if current.LocalModelID != nil {
-		localModelID = pgtype.Text{String: *current.LocalModelID, Valid: true}
-	}
-	var ttsModelID pgtype.Text
-	if current.TtsModelID != nil {
-		ttsModelID = pgtype.Text{String: *current.TtsModelID, Valid: true}
-	}
-	var ttsVoice pgtype.Text
-	if current.TtsVoice != nil {
-		ttsVoice = pgtype.Text{String: *current.TtsVoice, Valid: true}
-	}
-	var summaryOutputLanguage pgtype.Text
-	if current.SummaryOutputLanguageExplicit {
-		summaryOutputLanguage = pgtype.Text{String: current.SummaryOutputLanguage, Valid: true}
-	}
+	localComputerID, localModelID := textPtr(current.LocalComputerID), textPtr(current.LocalModelID)
+	ttsModelID, ttsVoice := textPtr(current.TtsModelID), textPtr(current.TtsVoice)
+	summaryOutputLanguage := pgtype.Text{String: current.SummaryOutputLanguage, Valid: current.SummaryOutputLanguageExplicit}
 	vocabJSON, err := json.Marshal(current.CustomVocabulary)
 	if err != nil {
 		return Settings{}, err
@@ -622,7 +667,7 @@ func (s *Service) UpdateVoiceSettings(ctx context.Context, accountID, tenantID s
 	if err != nil {
 		return Settings{}, err
 	}
-	row, err := s.queries.UpsertVoiceSettings(ctx, store.UpsertVoiceSettingsParams{
+	row, err := q.UpsertVoiceSettingsWithRetention(ctx, store.UpsertVoiceSettingsWithRetentionParams{
 		AccountID:             accountID,
 		TenantID:              tenantID,
 		SpeechProvider:        current.SpeechProvider,
@@ -643,6 +688,7 @@ func (s *Service) UpdateVoiceSettings(ctx context.Context, accountID, tenantID s
 		CustomVocabulary:      vocabJSON,
 		SpokenLanguages:       spokenJSON,
 		SummaryOutputLanguage: summaryOutputLanguage,
+		AudioRetentionPolicy:  current.AudioRetentionPolicy,
 	})
 	if err != nil {
 		return Settings{}, err

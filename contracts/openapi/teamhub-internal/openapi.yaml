@@ -968,6 +968,55 @@ paths:
           $ref: ../components/common.yaml#/components/responses/NotFound
         "503":
           $ref: ../components/common.yaml#/components/responses/ServiceUnavailable
+  /v0/memory/fetch_session/tenants/{tenantId}/captures/{captureSessionId}/transcript:
+    parameters:
+      - $ref: "#/components/parameters/TenantId"
+      - name: captureSessionId
+        in: path
+        required: true
+        schema:
+          $ref: ../components/common.yaml#/components/schemas/Id
+    get:
+      tags:
+        - Personal Knowledge Projection
+      operationId: fetchEffectiveMeetingTranscript
+      summary: Fetch the effective owner transcript Markdown for one meeting capture for the trusted Memory service.
+      description:
+        Returns the owner's authoritative effective meeting transcript including Resume Listening continuations,
+        non-destructive transcript edits, speaker labels, and confirmed re-transcriptions.
+      security:
+        - memoryServiceBearer: []
+      parameters:
+        - name: owner_actor_id
+          in: query
+          required: true
+          schema:
+            $ref: ../components/common.yaml#/components/schemas/Id
+      responses:
+        "200":
+          description: Effective meeting transcript Markdown bytes and SHA-256 digest.
+          headers:
+            ETag:
+              description: Strong quoted SHA-256 digest.
+              schema:
+                type: string
+            X-Content-SHA256:
+              schema:
+                type: string
+                pattern: ^[a-f0-9]{64}$
+          content:
+            text/markdown:
+              schema:
+                type: string
+                format: binary
+        "400":
+          $ref: ../components/common.yaml#/components/responses/BadRequest
+        "401":
+          $ref: ../components/common.yaml#/components/responses/Unauthenticated
+        "404":
+          $ref: ../components/common.yaml#/components/responses/NotFound
+        "503":
+          $ref: ../components/common.yaml#/components/responses/ServiceUnavailable
   /internal/agents/{agentId}/mcp-context/actions/resolve:
     parameters:
       - $ref: "#/components/parameters/McpAgentId"

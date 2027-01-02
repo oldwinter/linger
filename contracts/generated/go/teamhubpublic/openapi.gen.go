@@ -11489,6 +11489,30 @@ func (e McpToolsBaselineApprovalConfirmationViewStatus) Valid() bool {
 	}
 }
 
+// Defines values for MeetingCaptureSegmentStatus.
+const (
+	MeetingCaptureSegmentStatusFailed     MeetingCaptureSegmentStatus = "failed"
+	MeetingCaptureSegmentStatusFinalized  MeetingCaptureSegmentStatus = "finalized"
+	MeetingCaptureSegmentStatusFinalizing MeetingCaptureSegmentStatus = "finalizing"
+	MeetingCaptureSegmentStatusRecording  MeetingCaptureSegmentStatus = "recording"
+)
+
+// Valid indicates whether the value is a known member of the MeetingCaptureSegmentStatus enum.
+func (e MeetingCaptureSegmentStatus) Valid() bool {
+	switch e {
+	case MeetingCaptureSegmentStatusFailed:
+		return true
+	case MeetingCaptureSegmentStatusFinalized:
+		return true
+	case MeetingCaptureSegmentStatusFinalizing:
+		return true
+	case MeetingCaptureSegmentStatusRecording:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for MeetingPreBriefGenerationMode.
 const (
 	MeetingPreBriefGenerationModeDeterministic MeetingPreBriefGenerationMode = "deterministic"
@@ -17699,6 +17723,36 @@ func (e VaultMirrorFileSyncStatus) Valid() bool {
 	}
 }
 
+// Defines values for VoiceAudioRetentionPolicy.
+const (
+	VoiceAudioRetentionPolicy1d       VoiceAudioRetentionPolicy = "1d"
+	VoiceAudioRetentionPolicy30d      VoiceAudioRetentionPolicy = "30d"
+	VoiceAudioRetentionPolicy3d       VoiceAudioRetentionPolicy = "3d"
+	VoiceAudioRetentionPolicy7d       VoiceAudioRetentionPolicy = "7d"
+	VoiceAudioRetentionPolicyDontSave VoiceAudioRetentionPolicy = "dont_save"
+	VoiceAudioRetentionPolicyForever  VoiceAudioRetentionPolicy = "forever"
+)
+
+// Valid indicates whether the value is a known member of the VoiceAudioRetentionPolicy enum.
+func (e VoiceAudioRetentionPolicy) Valid() bool {
+	switch e {
+	case VoiceAudioRetentionPolicy1d:
+		return true
+	case VoiceAudioRetentionPolicy30d:
+		return true
+	case VoiceAudioRetentionPolicy3d:
+		return true
+	case VoiceAudioRetentionPolicy7d:
+		return true
+	case VoiceAudioRetentionPolicyDontSave:
+		return true
+	case VoiceAudioRetentionPolicyForever:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for VoiceCaptureTranscriptRecoveryStatus.
 const (
 	VoiceCaptureTranscriptRecoveryStatusFailed    VoiceCaptureTranscriptRecoveryStatus = "failed"
@@ -23076,6 +23130,28 @@ type CompleteExternalConnectionAuthorizationRequest struct {
 	ConnectedAccountId *string `json:"connected_account_id,omitempty"`
 }
 
+// CompleteResumedMeetingCaptureRequest defines model for CompleteResumedMeetingCaptureRequest.
+type CompleteResumedMeetingCaptureRequest struct {
+	// AudioDocumentId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	AudioDocumentId *Id `json:"audio_document_id,omitempty"`
+
+	// AudioDocumentVersionId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	AudioDocumentVersionId *Id     `json:"audio_document_version_id,omitempty"`
+	AudioFilename          *string `json:"audio_filename,omitempty"`
+	AudioMediaType         *string `json:"audio_media_type,omitempty"`
+	AudioObjectKey         *string `json:"audio_object_key,omitempty"`
+	AudioSha256            *string `json:"audio_sha256,omitempty"`
+	AudioSizeBytes         *int64  `json:"audio_size_bytes,omitempty"`
+
+	// ContinuationCaptureSessionId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	ContinuationCaptureSessionId *Id    `json:"continuation_capture_session_id,omitempty"`
+	DurationMs                   *int64 `json:"duration_ms,omitempty"`
+
+	// IdempotencyKey Optional body fallback when Idempotency-Key HTTP header is omitted.
+	IdempotencyKey     *string                         `json:"idempotency_key,omitempty"`
+	TranscriptSegments *[]MeetingContinuationUtterance `json:"transcript_segments,omitempty"`
+}
+
 // ComputeMeshGameModeRequest defines model for ComputeMeshGameModeRequest.
 type ComputeMeshGameModeRequest struct {
 	Enabled bool `json:"enabled"`
@@ -26064,6 +26140,25 @@ type ExportEnterpriseAuditReportRequest struct {
 	FromSeq   *int64 `json:"from_seq,omitempty"`
 	MaxEvents *int   `json:"max_events,omitempty"`
 	ToSeq     *int64 `json:"to_seq,omitempty"`
+}
+
+// ExportMeetingAudioClipRequest defines model for ExportMeetingAudioClipRequest.
+type ExportMeetingAudioClipRequest struct {
+	Ranges []MeetingAudioTrimRange `json:"ranges"`
+}
+
+// ExportMeetingAudioClipResult defines model for ExportMeetingAudioClipResult.
+type ExportMeetingAudioClipResult struct {
+	Channels   int   `json:"channels"`
+	DurationMs int64 `json:"duration_ms"`
+
+	// MeetingId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	MeetingId  Id                        `json:"meeting_id"`
+	SampleRate int                       `json:"sample_rate"`
+	Slices     []MeetingAudioExportSlice `json:"slices"`
+	WavBase64  string                    `json:"wav_base64"`
+	WavSha256  string                    `json:"wav_sha256"`
+	Webvtt     string                    `json:"webvtt"`
 }
 
 // ExternalAccessRequestDecisionView An unauthorized external asker who tried to trigger an Agent from Slack, GitHub, or Linear. Only the Agent's Sponsor may grant or decline access.
@@ -32832,10 +32927,85 @@ type McpToolsBaselineApprovalConfirmationView struct {
 // McpToolsBaselineApprovalConfirmationViewStatus defines model for McpToolsBaselineApprovalConfirmationView.Status.
 type McpToolsBaselineApprovalConfirmationViewStatus string
 
+// MeetingAudioExportSlice defines model for MeetingAudioExportSlice.
+type MeetingAudioExportSlice struct {
+	LocalEndMs     int64  `json:"local_end_ms"`
+	LocalStartMs   int64  `json:"local_start_ms"`
+	MeetingEndMs   int64  `json:"meeting_end_ms"`
+	MeetingStartMs int64  `json:"meeting_start_ms"`
+	SegmentId      string `json:"segment_id"`
+	SegmentIndex   int    `json:"segment_index"`
+}
+
+// MeetingAudioRetentionStatus defines model for MeetingAudioRetentionStatus.
+type MeetingAudioRetentionStatus struct {
+	// AudioDeletedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	AudioDeletedAt        *Timestamp `json:"audio_deleted_at,omitempty"`
+	AudioDeletionAttempts int        `json:"audio_deletion_attempts"`
+
+	// AudioDeletionFailedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	AudioDeletionFailedAt  *Timestamp `json:"audio_deletion_failed_at,omitempty"`
+	AudioDeletionLastError *string    `json:"audio_deletion_last_error,omitempty"`
+	AudioRetained          bool       `json:"audio_retained"`
+
+	// MeetingId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	MeetingId Id `json:"meeting_id"`
+
+	// Policy Local raw audio retention tier (defaults to forever; deleting raw audio always preserves memo_markdown, AI summary, and transcripts).
+	Policy               VoiceAudioRetentionPolicy `json:"policy"`
+	RetainedSegmentCount int                       `json:"retained_segment_count"`
+	SegmentCount         int                       `json:"segment_count"`
+}
+
+// MeetingAudioTrimRange defines model for MeetingAudioTrimRange.
+type MeetingAudioTrimRange struct {
+	EndOffsetMs   int64   `json:"end_offset_ms"`
+	StartOffsetMs int64   `json:"start_offset_ms"`
+	Text          *string `json:"text,omitempty"`
+}
+
 // MeetingAutoFormatPreference defines model for MeetingAutoFormatPreference.
 type MeetingAutoFormatPreference struct {
 	Instructions string   `json:"instructions"`
 	Variables    []string `json:"variables"`
+}
+
+// MeetingCaptureSegment defines model for MeetingCaptureSegment.
+type MeetingCaptureSegment struct {
+	// AudioDeletedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	AudioDeletedAt *Timestamp `json:"audio_deleted_at,omitempty"`
+
+	// AudioDocumentId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	AudioDocumentId *Id `json:"audio_document_id,omitempty"`
+
+	// AudioDocumentVersionId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	AudioDocumentVersionId *Id     `json:"audio_document_version_id,omitempty"`
+	AudioFilename          *string `json:"audio_filename,omitempty"`
+	AudioObjectKey         *string `json:"audio_object_key,omitempty"`
+	AudioRetained          bool    `json:"audio_retained"`
+	DurationMs             int64   `json:"duration_ms"`
+
+	// EndedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	EndedAt      *Timestamp `json:"ended_at,omitempty"`
+	SegmentId    string     `json:"segment_id"`
+	SegmentIndex int        `json:"segment_index"`
+
+	// StartedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	StartedAt         Timestamp                   `json:"started_at"`
+	Status            MeetingCaptureSegmentStatus `json:"status"`
+	TimelineOffsetMs  int64                       `json:"timeline_offset_ms"`
+	TranscriptEntries int                         `json:"transcript_entries"`
+}
+
+// MeetingCaptureSegmentStatus defines model for MeetingCaptureSegmentStatus.
+type MeetingCaptureSegmentStatus string
+
+// MeetingContinuationUtterance defines model for MeetingContinuationUtterance.
+type MeetingContinuationUtterance struct {
+	EndOffsetMs   int64   `json:"end_offset_ms"`
+	SpeakerId     *string `json:"speaker_id,omitempty"`
+	StartOffsetMs int64   `json:"start_offset_ms"`
+	Text          string  `json:"text"`
 }
 
 // MeetingFiles defines model for MeetingFiles.
@@ -33180,24 +33350,29 @@ type MeetingTranscriptEditRequest struct {
 
 // MeetingTranscriptSegment defines model for MeetingTranscriptSegment.
 type MeetingTranscriptSegment struct {
-	ContactDocumentId *string   `json:"contact_document_id,omitempty"`
-	Edited            bool      `json:"edited"`
-	EndOffsetMs       int64     `json:"end_offset_ms"`
-	Id                string    `json:"id"`
-	MergedFromIds     *[]string `json:"merged_from_ids,omitempty"`
-	SourceSegmentIds  []string  `json:"source_segment_ids"`
-	SpeakerId         *string   `json:"speaker_id,omitempty"`
-	SpeakerIsSelf     bool      `json:"speaker_is_self"`
-	SpeakerName       *string   `json:"speaker_name,omitempty"`
-	SplitFromId       *string   `json:"split_from_id,omitempty"`
-	StartOffsetMs     int64     `json:"start_offset_ms"`
-	Text              string    `json:"text"`
-	WikiContactId     *string   `json:"wiki_contact_id,omitempty"`
+	// CaptureSegmentIndex Zero-based monotonic capture segment index (0 for initial recording, 1..N for Resume Listening continuations).
+	CaptureSegmentIndex *int      `json:"capture_segment_index,omitempty"`
+	ContactDocumentId   *string   `json:"contact_document_id,omitempty"`
+	Edited              bool      `json:"edited"`
+	EndOffsetMs         int64     `json:"end_offset_ms"`
+	Id                  string    `json:"id"`
+	MergedFromIds       *[]string `json:"merged_from_ids,omitempty"`
+	SourceSegmentIds    []string  `json:"source_segment_ids"`
+	SpeakerId           *string   `json:"speaker_id,omitempty"`
+	SpeakerIsSelf       bool      `json:"speaker_is_self"`
+	SpeakerName         *string   `json:"speaker_name,omitempty"`
+	SplitFromId         *string   `json:"split_from_id,omitempty"`
+	StartOffsetMs       int64     `json:"start_offset_ms"`
+	Text                string    `json:"text"`
+	WikiContactId       *string   `json:"wiki_contact_id,omitempty"`
 }
 
 // MeetingTranscriptWorkspace defines model for MeetingTranscriptWorkspace.
 type MeetingTranscriptWorkspace struct {
 	BaseOffsetMs int64 `json:"base_offset_ms"`
+
+	// CaptureSegments Immutable capture segments composing this meeting timeline (segment 0 plus any Resume Listening continuations).
+	CaptureSegments *[]MeetingCaptureSegment `json:"capture_segments,omitempty"`
 
 	// CaptureSessionId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	CaptureSessionId   Id                                 `json:"capture_session_id"`
@@ -37001,6 +37176,77 @@ type RestartResumeShutdownHintResult struct {
 
 	// ReportedAt UTC timestamp in RFC 3339 format with an explicit offset.
 	ReportedAt Timestamp `json:"reported_at"`
+}
+
+// ResumeMeetingCaptureRequest defines model for ResumeMeetingCaptureRequest.
+type ResumeMeetingCaptureRequest struct {
+	// AudioDocumentId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	AudioDocumentId *Id `json:"audio_document_id,omitempty"`
+
+	// AudioDocumentVersionId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	AudioDocumentVersionId *Id     `json:"audio_document_version_id,omitempty"`
+	AudioFilename          *string `json:"audio_filename,omitempty"`
+	AudioMediaType         *string `json:"audio_media_type,omitempty"`
+	AudioObjectKey         *string `json:"audio_object_key,omitempty"`
+	AudioSha256            *string `json:"audio_sha256,omitempty"`
+	AudioSizeBytes         *int64  `json:"audio_size_bytes,omitempty"`
+
+	// Complete When true, immediately seals and merges the supplied audio metadata and transcript_segments atomically.
+	Complete *bool `json:"complete,omitempty"`
+
+	// ContinuationCaptureSessionId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	ContinuationCaptureSessionId *Id    `json:"continuation_capture_session_id,omitempty"`
+	DurationMs                   *int64 `json:"duration_ms,omitempty"`
+
+	// IdempotencyKey Optional body fallback when Idempotency-Key HTTP header is omitted.
+	IdempotencyKey     *string                         `json:"idempotency_key,omitempty"`
+	TranscriptSegments *[]MeetingContinuationUtterance `json:"transcript_segments,omitempty"`
+}
+
+// ResumeMeetingCaptureResult defines model for ResumeMeetingCaptureResult.
+type ResumeMeetingCaptureResult struct {
+	CaptureSegments []MeetingCaptureSegment `json:"capture_segments"`
+
+	// MeetingId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	MeetingId                 Id                    `json:"meeting_id"`
+	MeetingTimelineDurationMs int64                 `json:"meeting_timeline_duration_ms"`
+	MergedTranscriptSegments  int                   `json:"merged_transcript_segments"`
+	Segment                   MeetingCaptureSegment `json:"segment"`
+	SummaryRefreshTriggered   bool                  `json:"summary_refresh_triggered"`
+	TotalSegmentCount         int                   `json:"total_segment_count"`
+}
+
+// RetranscribeMeetingRequest defines model for RetranscribeMeetingRequest.
+type RetranscribeMeetingRequest struct {
+	// ConfirmReplaceTranscript Must be explicitly true to replace the meeting transcript; private memo_markdown is always preserved untouched.
+	ConfirmReplaceTranscript bool `json:"confirm_replace_transcript"`
+
+	// IdempotencyKey Optional body fallback when Idempotency-Key HTTP header is omitted.
+	IdempotencyKey *string `json:"idempotency_key,omitempty"`
+}
+
+// RetranscribeMeetingResult defines model for RetranscribeMeetingResult.
+type RetranscribeMeetingResult struct {
+	CustomVocabularyCount int `json:"custom_vocabulary_count"`
+
+	// MeetingId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	MeetingId Id `json:"meeting_id"`
+
+	// MemoPreserved Always true; re-transcription never overwrites or mutates private memo_markdown.
+	MemoPreserved     bool `json:"memo_preserved"`
+	RetranscribeCount int  `json:"retranscribe_count"`
+
+	// RetranscribedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	RetranscribedAt Timestamp `json:"retranscribed_at"`
+	RevisionVersion int       `json:"revision_version"`
+	SegmentCount    int       `json:"segment_count"`
+	SpokenLanguages []string  `json:"spoken_languages"`
+	SttModelId      *string   `json:"stt_model_id,omitempty"`
+	SttProvider     string    `json:"stt_provider"`
+	SummaryStatus   *string   `json:"summary_status,omitempty"`
+
+	// SummaryTriggered True when auto_summarize_meetings is enabled and a fresh AI summary run was triggered.
+	SummaryTriggered bool `json:"summary_triggered"`
 }
 
 // ReviewTeamBotKnowledgeContributionRequest defines model for ReviewTeamBotKnowledgeContributionRequest.
@@ -41355,6 +41601,9 @@ type UpdateTeamBotRequest struct {
 
 // UpdateVoiceSettingsRequest defines model for UpdateVoiceSettingsRequest.
 type UpdateVoiceSettingsRequest struct {
+	// AudioRetentionPolicy Local raw audio retention tier (defaults to forever; deleting raw audio always preserves memo_markdown, AI summary, and transcripts).
+	AudioRetentionPolicy *VoiceAudioRetentionPolicy `json:"audio_retention_policy,omitempty"`
+
 	// CustomVocabulary Personal ASR and summary proper-noun/jargon vocabulary hints (1..64 Unicode runes each, no control characters, deduplicated preserving first-seen casing/order). Omitted preserves existing; [] or null clears.
 	CustomVocabulary  *[]string `json:"custom_vocabulary,omitempty"`
 	KeepLoadedSeconds *int      `json:"keep_loaded_seconds,omitempty"`
@@ -41639,6 +41888,9 @@ type VaultMirrorTreeResponse struct {
 	Entries []VaultMirrorTreeEntry `json:"entries"`
 	Status  VaultMirrorStatus      `json:"status"`
 }
+
+// VoiceAudioRetentionPolicy Local raw audio retention tier (defaults to forever; deleting raw audio always preserves memo_markdown, AI summary, and transcripts).
+type VoiceAudioRetentionPolicy string
 
 // VoiceCapture defines model for VoiceCapture.
 type VoiceCapture struct {
@@ -42113,6 +42365,9 @@ type VoiceSessionStatus string
 
 // VoiceSettings defines model for VoiceSettings.
 type VoiceSettings struct {
+	// AudioRetentionPolicy Local raw audio retention tier (defaults to forever; deleting raw audio always preserves memo_markdown, AI summary, and transcripts).
+	AudioRetentionPolicy *VoiceAudioRetentionPolicy `json:"audio_retention_policy,omitempty"`
+
 	// CustomVocabulary Personal ASR and summary proper-noun/jargon vocabulary hints (1..64 Unicode runes each, no control characters, deduplicated preserving first-seen casing/order).
 	CustomVocabulary *VoiceCustomVocabulary `json:"custom_vocabulary,omitempty"`
 
@@ -44677,6 +44932,21 @@ type GetMeetingSeriesHistoryParams struct {
 	Limit  *int    `form:"limit,omitempty" json:"limit,omitempty"`
 }
 
+// ResumeMeetingCaptureParams defines parameters for ResumeMeetingCapture.
+type ResumeMeetingCaptureParams struct {
+	IdempotencyKey *string `json:"Idempotency-Key,omitempty"`
+}
+
+// CompleteResumedMeetingCaptureParams defines parameters for CompleteResumedMeetingCapture.
+type CompleteResumedMeetingCaptureParams struct {
+	IdempotencyKey *string `json:"Idempotency-Key,omitempty"`
+}
+
+// RetranscribeMeetingParams defines parameters for RetranscribeMeeting.
+type RetranscribeMeetingParams struct {
+	IdempotencyKey *string `json:"Idempotency-Key,omitempty"`
+}
+
 // ListPersonalMemoryEntriesParams defines parameters for ListPersonalMemoryEntries.
 type ListPersonalMemoryEntriesParams struct {
 	Cursor *Cursor          `form:"cursor,omitempty" json:"cursor,omitempty"`
@@ -45957,6 +46227,18 @@ type MoveMySharedDocumentJSONRequestBody = SharedDocumentMoveRequest
 
 // GenerateMeetingPreBriefJSONRequestBody defines body for GenerateMeetingPreBrief for application/json ContentType.
 type GenerateMeetingPreBriefJSONRequestBody = GenerateMeetingPreBriefRequest
+
+// ExportMeetingAudioClipJSONRequestBody defines body for ExportMeetingAudioClip for application/json ContentType.
+type ExportMeetingAudioClipJSONRequestBody = ExportMeetingAudioClipRequest
+
+// ResumeMeetingCaptureJSONRequestBody defines body for ResumeMeetingCapture for application/json ContentType.
+type ResumeMeetingCaptureJSONRequestBody = ResumeMeetingCaptureRequest
+
+// CompleteResumedMeetingCaptureJSONRequestBody defines body for CompleteResumedMeetingCapture for application/json ContentType.
+type CompleteResumedMeetingCaptureJSONRequestBody = CompleteResumedMeetingCaptureRequest
+
+// RetranscribeMeetingJSONRequestBody defines body for RetranscribeMeeting for application/json ContentType.
+type RetranscribeMeetingJSONRequestBody = RetranscribeMeetingRequest
 
 // SetMeetingSeriesJSONRequestBody defines body for SetMeetingSeries for application/json ContentType.
 type SetMeetingSeriesJSONRequestBody = SetMeetingSeriesRequest
