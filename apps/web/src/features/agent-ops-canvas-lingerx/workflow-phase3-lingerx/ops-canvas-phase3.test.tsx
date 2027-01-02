@@ -2105,7 +2105,7 @@ describe("OpsCanvasView end-to-end Phase 3 integration under React.StrictMode", 
     try {
       // Direct helper coverage across tools, permissions, hand_in, triggers, booleans, scope badges, and free-form text
       expect(
-        formatWorkflowDiffValue("read_notes, send_message", translate),
+        formatWorkflowDiffValue("read_notes, send_message", translate, "tools"),
       ).toBe(`${zh.diffToolReadNotes}, ${zh.diffToolSendMessage}`);
       expect(
         formatWorkflowDiffValue(
@@ -2123,10 +2123,10 @@ describe("OpsCanvasView end-to-end Phase 3 integration under React.StrictMode", 
       expect(formatWorkflowDiffValue("outcome", translate, "hand_in")).toBe(
         zh.diffHandInOutcome,
       );
-      expect(formatWorkflowDiffValue("on_complete", translate)).toBe(
+      expect(formatWorkflowDiffValue("on_complete", translate, "trigger")).toBe(
         zh.diffTriggerOnComplete,
       );
-      expect(formatWorkflowDiffValue("on_approval", translate)).toBe(
+      expect(formatWorkflowDiffValue("on_approval", translate, "trigger")).toBe(
         zh.diffTriggerOnApproval,
       );
       expect(
@@ -2248,6 +2248,165 @@ describe("OpsCanvasView end-to-end Phase 3 integration under React.StrictMode", 
         expect(view.textContent).not.toContain("send_message");
         expect(view.textContent).not.toContain("send_external_message");
         expect(view.textContent).not.toContain("read_notes");
+      } finally {
+        unmount();
+      }
+    } finally {
+      await setLanguage("en");
+    }
+  });
+
+  it("R4 P1-1 & P3-1: resists prototype-key lookups, preserves free-text booleans and empty-field step names, and renders safely in DiffView", async () => {
+    const zh = opsCanvasPhase3ZhCN.opsCanvasPhase3Lingerx;
+    await setLanguage("zh-CN");
+    try {
+      const protoKeys = [
+        "constructor",
+        "toString",
+        "valueOf",
+        "__proto__",
+        "hasOwnProperty",
+      ] as const;
+      const fields = [
+        "",
+        "tools",
+        "permissions",
+        "hand_in",
+        "trigger",
+        "name",
+        "you_review",
+      ] as const;
+
+      // 1. Prototype keys never throw and always render verbatim across every field & scope
+      for (const key of protoKeys) {
+        for (const field of fields) {
+          expect(formatWorkflowDiffValue(key, translate, field)).toBe(key);
+        }
+        expect(formatWorkflowDiffScope(`a->b:${key}`, translate)).toBe(
+          `a->b:${key}`,
+        );
+      }
+
+      expect(
+        formatWorkflowDiffValue(
+          "send_message, constructor, __proto__",
+          translate,
+          "tools",
+        ),
+      ).toBe(`${zh.diffToolSendMessage}, constructor, __proto__`);
+
+      // 2. Booleans localize ONLY for `you_review`, never for free-text fields or empty/unknown fields
+      expect(formatWorkflowDiffValue("true", translate, "name")).toBe("true");
+      expect(formatWorkflowDiffValue("false", translate, "prompt")).toBe(
+        "false",
+      );
+      expect(formatWorkflowDiffValue("false", translate, "description")).toBe(
+        "false",
+      );
+      expect(formatWorkflowDiffValue("true", translate, "")).toBe("true");
+      expect(formatWorkflowDiffValue("true", translate, "you_review")).toBe(
+        zh.diffValueEnabled,
+      );
+      expect(formatWorkflowDiffValue("false", translate, "you_review")).toBe(
+        zh.diffValueDisabled,
+      );
+
+      // 3. Empty `field` (step_added / step_removed step names) preserves enum-like words verbatim
+      //    while `hand_in` and `handoff_added` handoff keys localize cleanly
+      expect(formatWorkflowDiffValue("summarize", translate, "")).toBe(
+        "summarize",
+      );
+      expect(formatWorkflowDiffValue("note", translate, "")).toBe("note");
+      expect(formatWorkflowDiffValue("document", translate, "")).toBe(
+        "document",
+      );
+      expect(formatWorkflowDiffValue("outcome", translate, "")).toBe("outcome");
+      expect(formatWorkflowDiffValue("constructor", translate, "")).toBe(
+        "constructor",
+      );
+      expect(formatWorkflowDiffValue("note", translate, "hand_in")).toBe(
+        zh.diffHandInNote,
+      );
+      expect(
+        formatWorkflowDiffValue("draft->review:on_complete", translate, ""),
+      ).toBe(`draft → review · ${zh.diffTriggerOnComplete}`);
+
+      // 4. Rendered OpsCanvasWorkflowDiffView handles prototype keys & step names cleanly without crashing
+      const diff: OpsCanvasWorkflowDiffResponse = {
+        changes: [
+          {
+            afterValue: "constructor",
+            field: "",
+            kind: "step_added",
+            message: "Added step constructor",
+            riskImpact: "low",
+            stepId: "step_ctor",
+          },
+          {
+            afterValue: "toString",
+            field: "",
+            kind: "step_added",
+            message: "Added step toString",
+            riskImpact: "low",
+            stepId: "step_tostr",
+          },
+          {
+            afterValue: "a->b:constructor",
+            field: "",
+            handoffKey: "a->b:constructor",
+            kind: "handoff_added",
+            message: "Added handoff a->b:constructor",
+            riskImpact: "elevated",
+            stepId: "a",
+          },
+          {
+            afterValue: "constructor, toString",
+            beforeValue: "read_notes",
+            field: "tools",
+            kind: "step_modified",
+            message: "Updated tools",
+            riskImpact: "elevated",
+            stepId: "step_tools",
+          },
+        ],
+        nextSha256: "b".repeat(64),
+        previousSha256: "a".repeat(64),
+        reasons: [
+          {
+            code: "unreviewed_handoff_added",
+            field: "you_review",
+            handoffKey: "a->b:constructor",
+            message: "Added unreviewed handoff",
+            severity: "elevated",
+            stepId: "a",
+          },
+        ],
+        riskLevel: "elevated",
+        summary: {
+          elevatedReasonCount: 1,
+          handoffsAdded: 1,
+          handoffsModified: 0,
+          handoffsRemoved: 0,
+          stepsAdded: 2,
+          stepsModified: 1,
+          stepsRemoved: 0,
+        },
+      };
+
+      const { unmount } = render(
+        <OpsCanvasWorkflowDiffView
+          diff={diff}
+          elevatedConfirmed={false}
+          onElevatedConfirmedChange={vi.fn()}
+        />,
+      );
+      try {
+        const view = screen.getByTestId("ops-canvas-workflow-diff-view");
+        expect(view).toHaveTextContent("constructor");
+        expect(view).toHaveTextContent("toString");
+        expect(view).toHaveTextContent("a->b:constructor");
+        expect(view).toHaveTextContent("constructor, toString");
+        expect(view).toHaveTextContent(zh.diffToolReadNotes);
       } finally {
         unmount();
       }
