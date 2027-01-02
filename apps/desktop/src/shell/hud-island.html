@@ -2933,8 +2933,15 @@
           (radio.sourceMode === "local-ambient"
             ? t("radioSourceLocalAmbient")
             : "");
+        const stationText =
+          (typeof radio.stationName === "string"
+            ? radio.stationName.trim()
+            : "") ||
+          (radio.buffering
+            ? t("radioBuffering")
+            : t("radioSourceLocalAmbient"));
         radioCardCity.textContent = cityText;
-        radioCardCity.hidden = !cityText;
+        radioCardCity.hidden = !cityText || cityText === stationText;
 
         const clockWeather = [
           typeof radio.localTime === "string" ? radio.localTime.trim() : "",
@@ -2945,13 +2952,7 @@
         radioCardClockWeather.textContent = clockWeather;
         radioCardClockWeather.hidden = !clockWeather;
 
-        radioCardStation.textContent =
-          (typeof radio.stationName === "string"
-            ? radio.stationName.trim()
-            : "") ||
-          (radio.buffering
-            ? t("radioBuffering")
-            : t("radioSourceLocalAmbient"));
+        radioCardStation.textContent = stationText;
         applyRadioWaveState(radioCardWave, radio);
 
         const icy =
@@ -3067,10 +3068,16 @@
       };
 
       const syncDropTargets = () => {
-        const targets = validObjectList(snapshot.dropTargets).slice(
-          0,
-          MAX_DROP_TARGET_PILLS,
-        );
+        const targets = validObjectList(snapshot.dropTargets)
+          .slice(0, MAX_DROP_TARGET_PILLS)
+          .map((target) => ({
+            ...target,
+            roomId: typeof target.roomId === "string" ? target.roomId : "",
+            label:
+              typeof target.label === "string" && target.label.trim()
+                ? target.label.trim()
+                : "Another Me",
+          }));
         const list =
           targets.length > 0
             ? targets

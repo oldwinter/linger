@@ -1217,6 +1217,13 @@ describe("#3672 nested malformed mobile companion payload hardening", () => {
       expect(addressesText).not.toContain("12345");
       expect(addressesText).not.toContain("[object Object]");
       expect(document.getElementById("pin-display")?.textContent).toBe("");
+      const pinRow = document.getElementById("pin-display")?.parentElement;
+      const copyPinBtn = document.getElementById(
+        "copy-pin-btn",
+      ) as HTMLButtonElement;
+      expect(pinRow?.classList.contains("hidden")).toBe(true);
+      expect(copyPinBtn.classList.contains("hidden")).toBe(true);
+      expect(copyPinBtn.disabled).toBe(true);
       expect(
         (document.getElementById("input-custom-host") as HTMLInputElement)
           .value,
@@ -1237,11 +1244,14 @@ describe("#3672 nested malformed mobile companion payload hardening", () => {
         document.getElementById("toggle-enabled")?.hasAttribute("disabled"),
       ).toBe(false);
 
-      // Recovery with a valid state restores PIN formatting and customHost.
+      // Recovery with a valid state restores PIN formatting, PIN row visibility, and customHost.
       expect(() => mounted.pushState(makeState())).not.toThrow();
       expect(document.getElementById("pin-display")?.textContent).toBe(
         "482 910",
       );
+      expect(pinRow?.classList.contains("hidden")).toBe(false);
+      expect(copyPinBtn.classList.contains("hidden")).toBe(false);
+      expect(copyPinBtn.disabled).toBe(false);
       expect(consoleErrors).toHaveLength(0);
       consoleError.mockRestore();
     },

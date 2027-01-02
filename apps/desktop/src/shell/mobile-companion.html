@@ -1641,7 +1641,12 @@
             ? t("closingPairing")
             : t("closePairing");
 
-        copyPinBtn.disabled = !livePairing || copyPinInFlight;
+        const hasPin = Boolean(livePairing && currentState?.pairing?.pin);
+        if (pinDisplay.parentElement) {
+          pinDisplay.parentElement.classList.toggle("hidden", !hasPin);
+        }
+        copyPinBtn.classList.toggle("hidden", !hasPin);
+        copyPinBtn.disabled = !hasPin || copyPinInFlight;
         copyUriBtn.disabled = !livePairing || copyUriInFlight || busy;
         syncCopyButtonLabels();
 

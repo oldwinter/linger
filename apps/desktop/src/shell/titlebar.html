@@ -205,6 +205,8 @@
           state.locale &&
           typeof state.locale === "object" &&
           !Array.isArray(state.locale) &&
+          typeof state.locale.language === "string" &&
+          state.locale.language.trim() !== "" &&
           state.locale.messages &&
           typeof state.locale.messages === "object" &&
           !Array.isArray(state.locale.messages)

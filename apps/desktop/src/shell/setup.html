@@ -6664,11 +6664,22 @@
         answer?.code === "LOCALMODELS_STATE_OWNER_UNSAFE"
           ? t("byokRuntimeStateOwner")
           : safeSetupError(answer, "noAnswer");
+      const isPlainSetupObject = (value) =>
+        Boolean(value) && typeof value === "object" && !Array.isArray(value);
+      const isValidSetupState = (next) =>
+        isPlainSetupObject(next) &&
+        isPlainSetupObject(next.localServer) &&
+        isPlainSetupObject(next.localServer.localModels) &&
+        Array.isArray(next.localServer.steps) &&
+        isPlainSetupObject(next.localServer.location);
       // Asks the main process to test or list an endpoint. The answer comes
       // back in the state the command returns; nothing else waits for it.
       const byokAsk = async (command, field) => {
         try {
-          state = await setup.run(command);
+          const next = await setup.run(command);
+          if (!isValidSetupState(next))
+            return { state: "failed", message: t("noAnswer") };
+          state = next;
           return (
             state.localServer[field] ?? {
               state: "failed",
@@ -10234,15 +10245,6 @@
         );
       };
 
-      const isPlainSetupObject = (value) =>
-        Boolean(value) && typeof value === "object" && !Array.isArray(value);
-      const isValidSetupState = (next) =>
-        isPlainSetupObject(next) &&
-        isPlainSetupObject(next.localServer) &&
-        isPlainSetupObject(next.localServer.localModels) &&
-        Array.isArray(next.localServer.steps) &&
-        isPlainSetupObject(next.localServer.location);
-
       // Send Diagnostics, while a diagnostics server is set up.
       const fileSize = (bytes) =>
         bytes < 1024 ** 2
@@ -10254,7 +10256,9 @@
         const phase = send?.phase ?? "idle";
         $("send-modal").hidden = phase === "idle";
         if (phase === "idle") return;
-        const sendFiles = Array.isArray(send.files) ? send.files : [];
+        const sendFiles = Array.isArray(send.files)
+          ? send.files.filter((file) => typeof file === "string")
+          : [];
         const sendBytes = Number.isFinite(send.bytes) ? send.bytes : 0;
         const title = {
           preparing: "sendPreparing",
@@ -10287,7 +10291,7 @@
                   ? t("sendSentLead")
                   : "";
         const files = $("send-files");
-        files.hidden = phase !== "confirm";
+        files.hidden = phase !== "confirm" || sendFiles.length === 0;
         if (
           phase === "confirm" &&
           files.dataset.shown !== sendFiles.join("\n")

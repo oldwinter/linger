@@ -73,14 +73,15 @@ script in front of the page's own, with the messages in a JSON block. -->
   // Static text names its message: data-t for the text, data-t-<attribute>
   // for an attribute.
   const renderStaticMessages = (payload) => {
-    if (isPlainMessageObject(payload)) {
-      if (typeof payload.language === "string") {
-        MESSAGES.language = payload.language;
-        document.documentElement.lang = payload.language;
-      }
-      if (isPlainMessageObject(payload.messages)) {
-        MESSAGES.messages = payload.messages;
-      }
+    if (
+      isPlainMessageObject(payload) &&
+      typeof payload.language === "string" &&
+      payload.language.trim() !== "" &&
+      isPlainMessageObject(payload.messages)
+    ) {
+      MESSAGES.language = payload.language;
+      MESSAGES.messages = payload.messages;
+      document.documentElement.lang = payload.language;
     }
     for (const el of document.querySelectorAll("[data-t]"))
       el.textContent = t(el.dataset.t);
