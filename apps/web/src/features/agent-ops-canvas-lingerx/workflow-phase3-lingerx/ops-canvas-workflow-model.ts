@@ -1,0 +1,399 @@
+import type { Message } from "@/i18n/messages";
+
+import type {
+  OpsCanvasHandoffRunReceipt,
+  OpsCanvasHandoffSendBackRecord,
+  OpsCanvasWorkflowDiffChange,
+  OpsCanvasWorkflowDiffReason,
+  OpsCanvasWorkflowDiffResponse,
+  OpsCanvasWorkflowValidationIssue,
+} from "../ops-canvas-types";
+import { opsCanvasPhase3Messages as p3 } from "./ops-canvas-phase3.messages";
+
+export type Phase3Translator = (
+  message: Message,
+  values?: Record<string, number | string>,
+) => string;
+
+export const OPS_CANVAS_WORKFLOW_MAX_BYTES = 262_144;
+export const OPS_CANVAS_SEND_BACK_LIMIT_MIN = 1;
+export const OPS_CANVAS_SEND_BACK_LIMIT_MAX = 5;
+export const OPS_CANVAS_SEND_BACK_LIMIT_DEFAULT = 3;
+export const OPS_CANVAS_SEND_BACK_FEEDBACK_MIN = 1;
+export const OPS_CANVAS_SEND_BACK_FEEDBACK_MAX = 2_000;
+export const OPS_CANVAS_SEND_BACK_REASON_MAX = 240;
+
+export const OPS_CANVAS_HIGH_RISK_DIFF_REASON_CODES = [
+  "review_gate_removed",
+  "tool_added",
+  "permission_added",
+  "privilege_scope_expanded",
+  "send_back_limit_raised",
+  "max_hops_raised",
+  "unreviewed_handoff_added",
+  "external_egress_added",
+] as const;
+
+export type OpsCanvasHighRiskDiffReasonCode =
+  (typeof OPS_CANVAS_HIGH_RISK_DIFF_REASON_CODES)[number];
+
+let phase3OpSeq = 0;
+
+/** Computes exact UTF-8 byte length of a string (matches Go server 256 KiB cap). */
+export function utf8ByteLength(text: string): number {
+  if (!text) return 0;
+  if (typeof TextEncoder !== "undefined") {
+    return new TextEncoder().encode(text).length;
+  }
+  let bytes = 0;
+  for (const ch of text) {
+    const cp = ch.codePointAt(0) ?? 0;
+    if (cp <= 0x7f) bytes += 1;
+    else if (cp <= 0x7ff) bytes += 2;
+    else if (cp <= 0xffff) bytes += 3;
+    else bytes += 4;
+  }
+  return bytes;
+}
+
+export function isWorkflowYamlWithinLimit(yaml: string): boolean {
+  return utf8ByteLength(yaml) <= OPS_CANVAS_WORKFLOW_MAX_BYTES;
+}
+
+/** Clamps a send-back circuit-breaker limit strictly into integer `[1, 5]`, defaulting to `3`. */
+export function clampSendBackLimit(value: unknown): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    return OPS_CANVAS_SEND_BACK_LIMIT_DEFAULT;
+  }
+  const rounded = Math.round(value);
+  if (rounded < OPS_CANVAS_SEND_BACK_LIMIT_MIN) {
+    return OPS_CANVAS_SEND_BACK_LIMIT_MIN;
+  }
+  if (rounded > OPS_CANVAS_SEND_BACK_LIMIT_MAX) {
+    return OPS_CANVAS_SEND_BACK_LIMIT_MAX;
+  }
+  return rounded;
+}
+
+/** True when a run has tripped the send-back circuit breaker and escalated to the owner. */
+export function isEscalatedHandoffRun(
+  run: OpsCanvasHandoffRunReceipt | null | undefined,
+): boolean {
+  if (!run || typeof run !== "object") return false;
+  return (
+    run.status === "needs_you_escalated" || Boolean(run.circuitBreakerTripped)
+  );
+}
+
+/** True when a run is paused at a node-level `you_review` gate (and not yet tripped). */
+export function isAwaitingReviewRun(
+  run: OpsCanvasHandoffRunReceipt | null | undefined,
+): boolean {
+  if (!run || typeof run !== "object") return false;
+  return run.status === "awaiting_review" && !run.circuitBreakerTripped;
+}
+
+/**
+ * Unified 3-state actionable check covering:
+ * - Wave A2a `awaiting_approval`
+ * - Phase 3 `awaiting_review` (`you_review` pause gate)
+ * - Phase 3 `needs_you_escalated` (tripped send-back circuit breaker)
+ */
+export function isActionableReviewOrApprovalRun(
+  run: OpsCanvasHandoffRunReceipt | null | undefined,
+): boolean {
+  if (!run || typeof run !== "object") return false;
+  return (
+    run.status === "awaiting_approval" ||
+    run.status === "awaiting_review" ||
+    run.status === "needs_you_escalated" ||
+    Boolean(run.circuitBreakerTripped)
+  );
+}
+
+/** Single-pass UTF-16 surrogate-pair-safe Unicode codepoint counter. */
+export function countUnicodeCodePoints(raw: unknown): number {
+  if (typeof raw !== "string") return 0;
+  let count = 0;
+  for (const _ch of raw) {
+    count += 1;
+  }
+  return count;
+}
+
+export interface SendBackFeedbackValidationResult {
+  readonly ok: boolean;
+  readonly trimmed: string;
+  readonly codePoints: number;
+  readonly error?: "empty" | "too_long";
+}
+
+/** Validates revision send-back feedback against Phase 3's `1..2000` Unicode codepoint bounds. */
+export function validateSendBackFeedback(
+  raw: unknown,
+): SendBackFeedbackValidationResult {
+  const trimmed = typeof raw === "string" ? raw.trim() : "";
+  const codePoints = countUnicodeCodePoints(trimmed);
+  if (codePoints < OPS_CANVAS_SEND_BACK_FEEDBACK_MIN) {
+    return { codePoints, error: "empty", ok: false, trimmed };
+  }
+  if (codePoints > OPS_CANVAS_SEND_BACK_FEEDBACK_MAX) {
+    return { codePoints, error: "too_long", ok: false, trimmed };
+  }
+  return { codePoints, ok: true, trimmed };
+}
+
+/** Generates an OpenAPI-compliant idempotency key for send-back requests. */
+export function generateSendBackOperationId(): string {
+  phase3OpSeq += 1;
+  const ts = Date.now().toString(36);
+  const rand = Math.floor(Math.random() * 0xfffff)
+    .toString(36)
+    .padStart(4, "0");
+  return `hwsb_${ts}_${phase3OpSeq}_${rand}`;
+}
+
+/** Generates an OpenAPI-compliant idempotency key for workflow import requests. */
+export function generateWorkflowImportOperationId(): string {
+  phase3OpSeq += 1;
+  const ts = Date.now().toString(36);
+  const rand = Math.floor(Math.random() * 0xfffff)
+    .toString(36)
+    .padStart(4, "0");
+  return `wfimp_${ts}_${phase3OpSeq}_${rand}`;
+}
+
+/** Safely normalizes `sendBackHistory` (guards against Go `null` slices and malformed rows). */
+export function safeSendBackHistory(
+  raw: unknown,
+): OpsCanvasHandoffSendBackRecord[] {
+  if (!Array.isArray(raw)) return [];
+  const out: OpsCanvasHandoffSendBackRecord[] = [];
+  for (const entry of raw) {
+    if (!entry || typeof entry !== "object") continue;
+    const rec = entry as Partial<OpsCanvasHandoffSendBackRecord>;
+    if (typeof rec.feedback !== "string" || !rec.feedback.trim()) continue;
+    out.push({
+      attempt:
+        typeof rec.attempt === "number" && Number.isFinite(rec.attempt)
+          ? Math.max(1, Math.min(5, Math.round(rec.attempt)))
+          : out.length + 1,
+      feedback: rec.feedback,
+      ...(typeof rec.reason === "string" && rec.reason.trim()
+        ? { reason: rec.reason }
+        : {}),
+      ...(typeof rec.sendBackOperationId === "string" &&
+      rec.sendBackOperationId.trim()
+        ? { sendBackOperationId: rec.sendBackOperationId }
+        : {}),
+      sentAt: typeof rec.sentAt === "string" ? rec.sentAt : "",
+    });
+  }
+  return out;
+}
+
+/** Safely normalizes workflow validation issues (guards against Go `null` slices). */
+export function safeWorkflowValidationIssues(
+  raw: unknown,
+): OpsCanvasWorkflowValidationIssue[] {
+  if (!Array.isArray(raw)) return [];
+  const out: OpsCanvasWorkflowValidationIssue[] = [];
+  for (const entry of raw) {
+    if (!entry || typeof entry !== "object") continue;
+    const issue = entry as Partial<OpsCanvasWorkflowValidationIssue>;
+    if (typeof issue.code !== "string" && typeof issue.message !== "string") {
+      continue;
+    }
+    out.push({
+      code: typeof issue.code === "string" ? issue.code : "invalid_workflow",
+      field: typeof issue.field === "string" ? issue.field : "yaml",
+      message: typeof issue.message === "string" ? issue.message : "",
+    });
+  }
+  return out;
+}
+
+/** Safely normalizes workflow diff reasons (guards against Go `null` slices). */
+export function safeWorkflowDiffReasons(
+  raw: unknown,
+): OpsCanvasWorkflowDiffReason[] {
+  if (!Array.isArray(raw)) return [];
+  const out: OpsCanvasWorkflowDiffReason[] = [];
+  for (const entry of raw) {
+    if (!entry || typeof entry !== "object") continue;
+    const reason = entry as Partial<OpsCanvasWorkflowDiffReason>;
+    if (typeof reason.code !== "string" || !reason.code.trim()) continue;
+    out.push({
+      code: reason.code.trim(),
+      ...(typeof reason.field === "string" ? { field: reason.field } : {}),
+      ...(typeof reason.handoffKey === "string"
+        ? { handoffKey: reason.handoffKey }
+        : {}),
+      message: typeof reason.message === "string" ? reason.message : "",
+      severity: reason.severity === "low" ? "low" : "elevated",
+      ...(typeof reason.stepId === "string" ? { stepId: reason.stepId } : {}),
+    });
+  }
+  return out;
+}
+
+/** Safely normalizes workflow diff changes (guards against Go `null` slices). */
+export function safeWorkflowDiffChanges(
+  raw: unknown,
+): OpsCanvasWorkflowDiffChange[] {
+  if (!Array.isArray(raw)) return [];
+  const out: OpsCanvasWorkflowDiffChange[] = [];
+  for (const entry of raw) {
+    if (!entry || typeof entry !== "object") continue;
+    const change = entry as Partial<OpsCanvasWorkflowDiffChange>;
+    if (typeof change.kind !== "string" || !change.kind.trim()) continue;
+    out.push({
+      ...(typeof change.afterValue === "string"
+        ? { afterValue: change.afterValue }
+        : {}),
+      ...(typeof change.beforeValue === "string"
+        ? { beforeValue: change.beforeValue }
+        : {}),
+      ...(typeof change.field === "string" ? { field: change.field } : {}),
+      ...(typeof change.handoffKey === "string"
+        ? { handoffKey: change.handoffKey }
+        : {}),
+      kind: change.kind.trim(),
+      message: typeof change.message === "string" ? change.message : "",
+      riskImpact: change.riskImpact === "elevated" ? "elevated" : "low",
+      ...(typeof change.stepId === "string" ? { stepId: change.stepId } : {}),
+    });
+  }
+  return out;
+}
+
+export interface DescribedDiffReason {
+  readonly title: string;
+  readonly description: string;
+  readonly isElevated: boolean;
+}
+
+/**
+ * Maps all 8 Phase 3 high-risk diff reason codes (covering all 11 hard-escalation
+ * conditions in docs/ops-canvas-phase3-contract.md) into plain everyday language.
+ */
+export function describeWorkflowDiffReason(
+  reason: OpsCanvasWorkflowDiffReason,
+  t: Phase3Translator,
+): DescribedDiffReason {
+  const isElevated = reason.severity !== "low";
+  switch (reason.code) {
+    case "review_gate_removed":
+      return {
+        description: t(p3.diffReasonReviewGateRemovedDesc),
+        isElevated: true,
+        title: t(p3.diffReasonReviewGateRemovedTitle),
+      };
+    case "tool_added":
+      return {
+        description: t(p3.diffReasonToolAddedDesc),
+        isElevated: true,
+        title: t(p3.diffReasonToolAddedTitle),
+      };
+    case "permission_added":
+      return {
+        description: t(p3.diffReasonPermissionAddedDesc),
+        isElevated: true,
+        title: t(p3.diffReasonPermissionAddedTitle),
+      };
+    case "privilege_scope_expanded":
+      return {
+        description: t(p3.diffReasonPrivilegeScopeExpandedDesc),
+        isElevated: true,
+        title: t(p3.diffReasonPrivilegeScopeExpandedTitle),
+      };
+    case "send_back_limit_raised":
+      return {
+        description: t(p3.diffReasonSendBackLimitRaisedDesc),
+        isElevated: true,
+        title: t(p3.diffReasonSendBackLimitRaisedTitle),
+      };
+    case "max_hops_raised":
+      return {
+        description: t(p3.diffReasonMaxHopsRaisedDesc),
+        isElevated: true,
+        title: t(p3.diffReasonMaxHopsRaisedTitle),
+      };
+    case "unreviewed_handoff_added":
+      return {
+        description: t(p3.diffReasonUnreviewedHandoffAddedDesc),
+        isElevated: true,
+        title: t(p3.diffReasonUnreviewedHandoffAddedTitle),
+      };
+    case "external_egress_added":
+      return {
+        description: t(p3.diffReasonExternalEgressAddedDesc),
+        isElevated: true,
+        title: t(p3.diffReasonExternalEgressAddedTitle),
+      };
+    default:
+      return {
+        description: reason.message || t(p3.diffReasonGenericDesc),
+        isElevated,
+        title: t(p3.diffReasonGenericTitle),
+      };
+  }
+}
+
+/** Translates structured workflow validation codes into plain everyday guidance. */
+export function describeWorkflowValidationIssue(
+  issue: OpsCanvasWorkflowValidationIssue,
+  t: Phase3Translator,
+): string {
+  switch (issue.code) {
+    case "forbidden_vocabulary":
+      return t(p3.valIssueForbiddenVocabulary);
+    case "review_gate_bypass_forbidden":
+      return t(p3.valIssueReviewGateBypass);
+    case "workflow_cycle":
+      return t(p3.valIssueWorkflowCycle);
+    case "max_hops_exceeded":
+      return t(p3.valIssueMaxHopsExceeded);
+    case "payload_too_large":
+    case "OPS_CANVAS_PAYLOAD_TOO_LARGE":
+      return t(p3.valIssuePayloadTooLarge);
+    default:
+      return issue.message || t(p3.valIssueGeneric);
+  }
+}
+
+/**
+ * Hard UI gate for applying a workflow template:
+ * - Always requires a completed diff result;
+ * - When `diff.riskLevel === "elevated"` or any elevated reason exists, requires
+ *   explicit human confirmation (`elevatedConfirmed === true`).
+ */
+export function isElevatedWorkflowDiff(
+  diff: OpsCanvasWorkflowDiffResponse | null | undefined,
+): boolean {
+  if (!diff || typeof diff !== "object") return false;
+  if (diff.riskLevel === "elevated") return true;
+  if ((diff.summary?.elevatedReasonCount ?? 0) > 0) return true;
+  return safeWorkflowDiffReasons(diff.reasons).some(
+    (reason) => reason.severity === "elevated",
+  );
+}
+
+export function canApplyWorkflowDiff(
+  diff: OpsCanvasWorkflowDiffResponse | null | undefined,
+  elevatedConfirmed: boolean,
+): boolean {
+  if (!diff) return false;
+  if (isElevatedWorkflowDiff(diff)) {
+    return elevatedConfirmed;
+  }
+  return true;
+}
+
+/** Formats byte lengths cleanly in B / KiB for template size indicators. */
+export function formatWorkflowByteSize(bytes: number): string {
+  const safe = Number.isFinite(bytes) && bytes >= 0 ? Math.round(bytes) : 0;
+  if (safe < 1024) return `${safe} B`;
+  const kib = safe / 1024;
+  return `${kib >= 100 ? kib.toFixed(0) : kib.toFixed(1)} KiB`;
+}

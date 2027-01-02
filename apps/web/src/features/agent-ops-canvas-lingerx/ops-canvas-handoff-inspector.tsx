@@ -37,15 +37,26 @@ import type {
   OpsCanvasNode,
   UpdateOpsCanvasHandoffWireRequest,
 } from "./ops-canvas-types";
+import { opsCanvasPhase3Messages as p3 } from "./workflow-phase3-lingerx/ops-canvas-phase3.messages";
+import {
+  clampSendBackLimit,
+  isActionableReviewOrApprovalRun,
+  isAwaitingReviewRun,
+  isEscalatedHandoffRun,
+  safeSendBackHistory,
+} from "./workflow-phase3-lingerx/ops-canvas-workflow-model";
 
 const MAX_HOPS_OPTIONS = [1, 2, 3, 4, 5] as const;
+const SEND_BACK_LIMIT_OPTIONS = [1, 2, 3, 4, 5] as const;
 
 function wireStatusPillTone(
   state: HandoffWireVisualState,
 ): "danger" | "info" | "neutral" | "success" | "warning" {
   switch (state) {
+    case "awaiting_review":
     case "awaiting_approval":
       return "warning";
+    case "escalated":
     case "blocked":
     case "failed":
       return "danger";
@@ -60,6 +71,10 @@ function wireStatusPillTone(
 
 function wireStatusLabelMessage(state: HandoffWireVisualState) {
   switch (state) {
+    case "escalated":
+      return p3.stateEscalated;
+    case "awaiting_review":
+      return p3.stateAwaitingReview;
     case "awaiting_approval":
       return m.handoffStateAwaitingApproval;
     case "blocked":
@@ -143,7 +158,7 @@ function HandoffInspectorReceiptAndPending({
   for (const run of pendingRuns) {
     if (
       !pendingApproval &&
-      run.status === "awaiting_approval" &&
+      isActionableReviewOrApprovalRun(run) &&
       Boolean(run.approvalRequestId)
     ) {
       pendingApproval = run;
@@ -152,40 +167,106 @@ function HandoffInspectorReceiptAndPending({
     }
   }
 
+  const pendingIsEscalated = isEscalatedHandoffRun(pendingApproval);
+  const pendingIsReview = isAwaitingReviewRun(pendingApproval);
+  const pendingSendBackCount = pendingApproval?.sendBackCount ?? 0;
+  const pendingSendBackLimit = clampSendBackLimit(
+    pendingApproval?.sendBackLimit ?? wire.sendBackLimit,
+  );
+  const pendingHistory = safeSendBackHistory(pendingApproval?.sendBackHistory);
+  const latestSendBack =
+    pendingHistory.length > 0
+      ? pendingHistory[pendingHistory.length - 1]
+      : null;
+
   return (
     <>
       {pendingApproval ? (
         <section
-          className="mt-3 rounded-xl border border-(--app-status-warning-border) bg-(--app-status-warning-surface) p-3 text-xs"
+          className={cn(
+            "mt-3 rounded-xl border p-3 text-xs",
+            pendingIsEscalated
+              ? "border-(--app-status-danger-border) bg-(--app-status-danger-surface)"
+              : "border-(--app-status-warning-border) bg-(--app-status-warning-surface)",
+          )}
           data-testid="ops-canvas-handoff-inspector-pending-approval"
         >
           <div className="flex items-center justify-between gap-2">
-            <h3 className="text-2xs font-semibold uppercase tracking-wide text-(--app-status-warning-text)">
-              {t(m.handoffPendingAwaitingApproval)}
+            <h3
+              className={cn(
+                "text-2xs font-semibold uppercase tracking-wide",
+                pendingIsEscalated
+                  ? "text-(--app-status-danger-text)"
+                  : "text-(--app-status-warning-text)",
+              )}
+            >
+              {t(
+                pendingIsEscalated
+                  ? p3.escalatedStatusBadge
+                  : pendingIsReview
+                    ? p3.reviewStatusBadge
+                    : m.handoffPendingAwaitingApproval,
+              )}
             </h3>
-            <span className="text-2xs tabular-nums text-(--app-status-warning-text)">
-              {t(m.handoffHopBadge, {
-                hop: pendingApproval.hopCount,
-                max: wire.maxHops,
-              })}
+            <span
+              className={cn(
+                "text-2xs tabular-nums",
+                pendingIsEscalated
+                  ? "text-(--app-status-danger-text)"
+                  : "text-(--app-status-warning-text)",
+              )}
+            >
+              {pendingIsEscalated || pendingIsReview
+                ? t(p3.sendBackCountBadge, {
+                    count: pendingSendBackCount,
+                    limit: pendingSendBackLimit,
+                  })
+                : t(m.handoffHopBadge, {
+                    hop: pendingApproval.hopCount,
+                    max: wire.maxHops,
+                  })}
             </span>
           </div>
-          <p className="mt-1.5 leading-4 text-(--app-status-warning-text)">
+          <p
+            className={cn(
+              "mt-1.5 leading-4",
+              pendingIsEscalated
+                ? "text-(--app-status-danger-text)"
+                : "text-(--app-status-warning-text)",
+            )}
+          >
             {formatHandoffReasonCode(
               pendingApproval.reasonCode,
               t,
               pendingApproval.status,
             )}
           </p>
+          {latestSendBack ? (
+            <p
+              className="mt-1.5 line-clamp-2 rounded-lg border border-border bg-app-surface px-2 py-1 text-2xs text-app-muted"
+              data-testid="ops-canvas-handoff-inspector-latest-sendback"
+            >
+              {t(p3.sendBackHistoryAttempt, {
+                attempt: latestSendBack.attempt,
+              })}
+              : {latestSendBack.feedback}
+            </p>
+          ) : null}
           <Button
             className="mt-2 w-full"
             data-testid={`ops-canvas-handoff-inspector-review-${pendingApproval.operationId}`}
             data-voice-readonly=""
             onClick={() => onOpenApproval(wire, pendingApproval, targetNodeId)}
             size="compact"
-            tone="primary"
+            tone={pendingIsEscalated ? "danger" : "primary"}
           >
-            {t(m.handoffOpenApprovalCard)}
+            {t(
+              pendingIsEscalated
+                ? p3.pillEscalatedAction
+                : pendingIsReview
+                  ? p3.pillReviewAction
+                  : m.handoffOpenApprovalCard,
+            )}
           </Button>
         </section>
       ) : null}
@@ -264,9 +345,13 @@ function HandoffInspectorReceiptAndPending({
                 <div className="min-w-0">
                   <p className="truncate font-medium text-app-ink">
                     {t(
-                      run.status === "awaiting_approval"
-                        ? m.handoffPendingAwaitingApproval
-                        : m.handoffPendingQueued,
+                      isEscalatedHandoffRun(run)
+                        ? p3.escalatedStatusBadge
+                        : isAwaitingReviewRun(run)
+                          ? p3.reviewStatusBadge
+                          : run.status === "awaiting_approval"
+                            ? m.handoffPendingAwaitingApproval
+                            : m.handoffPendingQueued,
                     )}
                   </p>
                   <p className="text-2xs tabular-nums text-app-muted">
@@ -276,15 +361,22 @@ function HandoffInspectorReceiptAndPending({
                     })}
                   </p>
                 </div>
-                {run.status === "awaiting_approval" && run.approvalRequestId ? (
+                {isActionableReviewOrApprovalRun(run) &&
+                run.approvalRequestId ? (
                   <Button
                     data-testid={`ops-canvas-handoff-inspector-review-${run.operationId}`}
                     data-voice-readonly=""
                     onClick={() => onOpenApproval(wire, run, targetNodeId)}
                     size="compact"
-                    tone="primary"
+                    tone={isEscalatedHandoffRun(run) ? "danger" : "primary"}
                   >
-                    {t(m.handoffOpenApprovalCard)}
+                    {t(
+                      isEscalatedHandoffRun(run)
+                        ? p3.pillEscalatedAction
+                        : isAwaitingReviewRun(run)
+                          ? p3.pillReviewAction
+                          : m.handoffOpenApprovalCard,
+                    )}
                   </Button>
                 ) : null}
               </li>
@@ -397,6 +489,7 @@ function HandoffInspectorMaxHopsField({
 function HandoffInspectorEditForm({
   approvalToggleId,
   codePoints,
+  hasActiveReviewRun,
   isDirty,
   maxHops,
   onSave,
@@ -407,12 +500,16 @@ function HandoffInspectorEditForm({
   readOnly,
   requireOwnerApproval,
   saving,
+  sendBackLimit,
   showMaxHopsSelector,
   simple,
   trigger,
+  youReview,
+  youReviewToggleId,
 }: {
   readonly approvalToggleId: string;
   readonly codePoints: number;
+  readonly hasActiveReviewRun: boolean;
   readonly isDirty: boolean;
   readonly maxHops: number;
   readonly onSave: () => void;
@@ -421,6 +518,8 @@ function HandoffInspectorEditForm({
       readonly trigger: OpsCanvasHandoffTrigger;
       readonly prompt: string;
       readonly requireOwnerApproval: boolean;
+      readonly youReview: boolean;
+      readonly sendBackLimit: number;
       readonly maxHops: number;
     }>,
   ) => void;
@@ -430,9 +529,12 @@ function HandoffInspectorEditForm({
   readonly readOnly: boolean;
   readonly requireOwnerApproval: boolean;
   readonly saving: boolean;
+  readonly sendBackLimit: number;
   readonly showMaxHopsSelector: boolean;
   readonly simple: boolean;
   readonly trigger: OpsCanvasHandoffTrigger;
+  readonly youReview: boolean;
+  readonly youReviewToggleId: string;
 }) {
   const t = useT();
   return (
@@ -500,6 +602,72 @@ function HandoffInspectorEditForm({
         />
       </label>
 
+      <div className="rounded-xl border border-border bg-app-surface-soft px-3 py-2">
+        <label
+          className="flex cursor-pointer items-center justify-between gap-2 text-xs font-medium text-app-ink"
+          htmlFor={youReviewToggleId}
+        >
+          <span>
+            {t(
+              simple
+                ? p3.youReviewToggleEveryday
+                : p3.youReviewToggleEngineering,
+            )}
+          </span>
+          <input
+            checked={youReview}
+            className="size-4 accent-primary"
+            data-testid="ops-canvas-handoff-inspector-you-review"
+            disabled={readOnly}
+            id={youReviewToggleId}
+            onChange={(event) =>
+              onUpdateDraft({ youReview: event.target.checked })
+            }
+            type="checkbox"
+          />
+        </label>
+        {youReview ? (
+          <div className="mt-2 border-t border-border pt-2">
+            <span className="block text-xs font-medium text-app-ink">
+              {t(p3.sendBackLimitLabel)}
+            </span>
+            <div
+              aria-label={t(p3.sendBackLimitLabel)}
+              className="mt-1 grid grid-cols-5 gap-1"
+              role="group"
+            >
+              {SEND_BACK_LIMIT_OPTIONS.map((limit) => (
+                <button
+                  aria-pressed={sendBackLimit === limit}
+                  className={cn(
+                    "rounded-lg border py-1 text-xs font-medium tabular-nums transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                    sendBackLimit === limit
+                      ? "border-app-info bg-app-surface text-app-info"
+                      : "border-border bg-app-surface-soft text-app-muted hover:text-app-ink",
+                  )}
+                  data-testid={`ops-canvas-handoff-inspector-send-back-limit-${limit}`}
+                  data-voice-readonly=""
+                  disabled={readOnly}
+                  key={limit}
+                  onClick={() => onUpdateDraft({ sendBackLimit: limit })}
+                  type="button"
+                >
+                  {limit}
+                </button>
+              ))}
+            </div>
+            {hasActiveReviewRun ? (
+              <p
+                className="mt-1.5 text-2xs leading-4 text-app-muted"
+                data-testid="ops-canvas-handoff-inspector-limit-locked-note"
+              >
+                {t(p3.sendBackLimitLockedNote)}
+              </p>
+            ) : null}
+          </div>
+        ) : null}
+      </div>
+
       <HandoffInspectorMaxHopsField
         maxHops={maxHops}
         onSelect={(next) => onUpdateDraft({ maxHops: next })}
@@ -552,11 +720,17 @@ export function OpsCanvasHandoffInspector({
   const t = useT();
   const promptFieldId = useId();
   const approvalToggleId = useId();
+  const youReviewToggleId = useId();
+
+  const savedYouReview = Boolean(wire.youReview);
+  const savedSendBackLimit = clampSendBackLimit(wire.sendBackLimit);
 
   const [draft, setDraft] = useState<{
     readonly trigger: OpsCanvasHandoffTrigger;
     readonly prompt: string;
     readonly requireOwnerApproval: boolean;
+    readonly youReview: boolean;
+    readonly sendBackLimit: number;
     readonly maxHops: number;
   } | null>(null);
   const [localError, setLocalError] = useState<string | null>(null);
@@ -570,6 +744,8 @@ export function OpsCanvasHandoffInspector({
   const requireOwnerApproval = draft
     ? draft.requireOwnerApproval
     : wire.requireOwnerApproval;
+  const youReview = draft ? draft.youReview : savedYouReview;
+  const sendBackLimit = draft ? draft.sendBackLimit : savedSendBackLimit;
   const maxHops = draft ? draft.maxHops : wire.maxHops;
 
   const updateDraft = (
@@ -577,6 +753,8 @@ export function OpsCanvasHandoffInspector({
       readonly trigger: OpsCanvasHandoffTrigger;
       readonly prompt: string;
       readonly requireOwnerApproval: boolean;
+      readonly youReview: boolean;
+      readonly sendBackLimit: number;
       readonly maxHops: number;
     }>,
   ) => {
@@ -586,7 +764,9 @@ export function OpsCanvasHandoffInspector({
       requireOwnerApproval: prev
         ? prev.requireOwnerApproval
         : wire.requireOwnerApproval,
+      sendBackLimit: prev ? prev.sendBackLimit : savedSendBackLimit,
       trigger: prev ? prev.trigger : wire.trigger,
+      youReview: prev ? prev.youReview : savedYouReview,
       ...patch,
     }));
   };
@@ -599,7 +779,13 @@ export function OpsCanvasHandoffInspector({
     (trigger !== wire.trigger ||
       prompt.trim() !== savedPrompt.trim() ||
       requireOwnerApproval !== wire.requireOwnerApproval ||
+      youReview !== savedYouReview ||
+      sendBackLimit !== savedSendBackLimit ||
       maxHops !== wire.maxHops);
+
+  const hasActiveReviewRun = safeWirePendingRuns(wire).some(
+    (run) => isAwaitingReviewRun(run) || isEscalatedHandoffRun(run),
+  );
 
   const isBlockedMaxHops = wire.lastRunReceipt?.status === "blocked_max_hops";
   const showMaxHopsSelector = !simple || isBlockedMaxHops;
@@ -658,7 +844,9 @@ export function OpsCanvasHandoffInspector({
         handoffPromptTemplate: validation.trimmed,
         maxHops: clampMaxHops(maxHops),
         requireOwnerApproval,
+        sendBackLimit: clampSendBackLimit(sendBackLimit),
         trigger,
+        youReview,
       },
       () => setDraft(null),
     );
@@ -691,6 +879,16 @@ export function OpsCanvasHandoffInspector({
               {truncateCodePoints(targetTitle, 20)}
             </span>
           </p>
+          {wire.workflowTemplateId ? (
+            <p
+              className="mt-1 truncate text-2xs text-app-muted"
+              data-testid="ops-canvas-handoff-inspector-template-provenance"
+            >
+              {t(p3.templateProvenanceBadge, {
+                templateId: wire.workflowTemplateId,
+              })}
+            </p>
+          ) : null}
         </div>
         <button
           aria-label={t(m.handoffInspectorCloseAria)}
@@ -747,6 +945,7 @@ export function OpsCanvasHandoffInspector({
       <HandoffInspectorEditForm
         approvalToggleId={approvalToggleId}
         codePoints={codePoints}
+        hasActiveReviewRun={hasActiveReviewRun}
         isDirty={isDirty}
         maxHops={maxHops}
         onSave={handleSave}
@@ -757,9 +956,12 @@ export function OpsCanvasHandoffInspector({
         readOnly={readOnly}
         requireOwnerApproval={requireOwnerApproval}
         saving={saving}
+        sendBackLimit={sendBackLimit}
         showMaxHopsSelector={showMaxHopsSelector}
         simple={simple}
         trigger={trigger}
+        youReview={youReview}
+        youReviewToggleId={youReviewToggleId}
       />
 
       {!readOnly ? (

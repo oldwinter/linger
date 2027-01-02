@@ -31,8 +31,14 @@ import type {
   OpsCanvasHandoffWire,
   OpsCanvasNode,
 } from "./ops-canvas-types";
+import { opsCanvasPhase3Messages as p3 } from "./workflow-phase3-lingerx/ops-canvas-phase3.messages";
+import {
+  OPS_CANVAS_SEND_BACK_LIMIT_DEFAULT,
+  clampSendBackLimit,
+} from "./workflow-phase3-lingerx/ops-canvas-workflow-model";
 
 const MAX_HOPS_OPTIONS = [1, 2, 3, 4, 5] as const;
+const SEND_BACK_LIMIT_OPTIONS = [1, 2, 3, 4, 5] as const;
 
 export interface OpsCanvasHandoffConfigPopoverProps {
   readonly draft: OpsCanvasHandoffDraft;
@@ -154,6 +160,169 @@ function HandoffMaxHopsField({
   );
 }
 
+function HandoffYouReviewField({
+  onSelectLimit,
+  onToggleYouReview,
+  sendBackLimit,
+  simple,
+  youReview,
+  youReviewToggleId,
+}: {
+  readonly youReview: boolean;
+  readonly sendBackLimit: number;
+  readonly simple: boolean;
+  readonly youReviewToggleId: string;
+  readonly onToggleYouReview: (next: boolean) => void;
+  readonly onSelectLimit: (limit: number) => void;
+}) {
+  const t = useT();
+  return (
+    <div className="rounded-xl border border-border bg-app-surface-soft px-3 py-2.5">
+      <label
+        className="flex cursor-pointer items-center justify-between gap-2 text-xs font-medium text-app-ink"
+        htmlFor={youReviewToggleId}
+      >
+        <span>
+          {t(
+            simple ? p3.youReviewToggleEveryday : p3.youReviewToggleEngineering,
+          )}
+        </span>
+        <input
+          checked={youReview}
+          className="size-4 accent-primary"
+          data-testid="ops-canvas-handoff-you-review"
+          id={youReviewToggleId}
+          onChange={(event) => onToggleYouReview(event.target.checked)}
+          type="checkbox"
+        />
+      </label>
+      <p className="mt-1 text-2xs leading-4 text-app-muted">
+        {t(p3.youReviewHint)}
+      </p>
+
+      {youReview ? (
+        <div className="mt-2.5 border-t border-border pt-2.5">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-xs font-medium text-app-ink">
+              {t(p3.sendBackLimitLabel)}
+            </span>
+            <span className="text-2xs tabular-nums text-app-muted">1–5</span>
+          </div>
+          <div
+            aria-label={t(p3.sendBackLimitLabel)}
+            className="mt-1.5 grid grid-cols-5 gap-1"
+            role="group"
+          >
+            {SEND_BACK_LIMIT_OPTIONS.map((limit) => (
+              <button
+                aria-pressed={sendBackLimit === limit}
+                className={cn(
+                  "rounded-lg border py-1 text-xs font-medium tabular-nums transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                  sendBackLimit === limit
+                    ? "border-app-info bg-app-surface text-app-info"
+                    : "border-border bg-app-surface-soft text-app-muted hover:text-app-ink",
+                )}
+                data-testid={`ops-canvas-handoff-send-back-limit-${limit}`}
+                data-voice-readonly=""
+                key={limit}
+                onClick={() => onSelectLimit(limit)}
+                type="button"
+              >
+                {limit}
+              </button>
+            ))}
+          </div>
+          <p className="mt-1 text-2xs leading-4 text-app-muted">
+            {t(p3.sendBackLimitHint)}
+          </p>
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+function HandoffConfigHeaderAndMode({
+  canAlsoQueueAfter,
+  displaySource,
+  displayTarget,
+  fromNodeId,
+  onCancel,
+  onSwitchToQueueAfter,
+  titleId,
+  toNodeId,
+}: {
+  readonly canAlsoQueueAfter: boolean;
+  readonly displaySource: string;
+  readonly displayTarget: string;
+  readonly fromNodeId: string;
+  readonly onCancel: () => void;
+  readonly onSwitchToQueueAfter: (
+    waitForNodeId: string,
+    queuedNodeId: string,
+  ) => void;
+  readonly titleId: string;
+  readonly toNodeId: string;
+}) {
+  const t = useT();
+  return (
+    <>
+      <div className="flex items-start justify-between gap-2">
+        <div className="min-w-0">
+          <h2 className="text-sm font-semibold text-app-ink" id={titleId}>
+            {t(m.handoffConfigTitle)}
+          </h2>
+          <p className="mt-0.5 flex items-center gap-1.5 text-xs text-app-muted">
+            <span className="truncate font-medium text-app-ink">
+              {displaySource}
+            </span>
+            <Icon className="shrink-0" icon={ArrowRight01Icon} size={12} />
+            <span className="truncate font-medium text-app-ink">
+              {displayTarget}
+            </span>
+          </p>
+        </div>
+        <button
+          aria-label={t(m.handoffCancel)}
+          className="inline-flex size-7 shrink-0 items-center justify-center rounded-lg text-app-muted hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          data-voice-close=""
+          onClick={onCancel}
+          type="button"
+        >
+          <Icon icon={Cancel01Icon} size={14} />
+        </button>
+      </div>
+
+      {canAlsoQueueAfter ? (
+        <div
+          aria-label={t(m.handoffConfigModeGroupAria)}
+          className="mt-3 grid grid-cols-2 gap-1 rounded-xl border border-border bg-app-surface-soft p-1"
+          role="group"
+        >
+          <button
+            aria-pressed="true"
+            className="rounded-lg bg-primary px-2.5 py-1.5 text-xs font-medium text-primary-foreground"
+            data-testid="ops-canvas-handoff-mode-persistent"
+            data-voice-readonly=""
+            type="button"
+          >
+            {t(m.handoffConfigModePersistent)}
+          </button>
+          <button
+            aria-pressed="false"
+            className="rounded-lg px-2.5 py-1.5 text-xs font-medium text-app-muted hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            data-testid="ops-canvas-handoff-mode-queue"
+            data-voice-readonly=""
+            onClick={() => onSwitchToQueueAfter(fromNodeId, toNodeId)}
+            type="button"
+          >
+            {t(m.handoffConfigModeOneTimeQueue)}
+          </button>
+        </div>
+      ) : null}
+    </>
+  );
+}
+
 /**
  * Floating creation dialog for persistent Track B2 live handoff wires.
  * Preserves draft text across validation/409 cycle rejections and rotates the
@@ -178,11 +347,16 @@ export function OpsCanvasHandoffConfigPopover({
   const titleId = useId();
   const promptFieldId = useId();
   const approvalToggleId = useId();
+  const youReviewToggleId = useId();
 
   const [trigger, setTrigger] =
     useState<OpsCanvasHandoffTrigger>("on_complete");
   const [prompt, setPrompt] = useState("");
   const [requireOwnerApproval, setRequireOwnerApproval] = useState(true);
+  const [youReview, setYouReview] = useState(false);
+  const [sendBackLimit, setSendBackLimit] = useState(
+    OPS_CANVAS_SEND_BACK_LIMIT_DEFAULT,
+  );
   const [maxHops, setMaxHops] = useState(OPS_CANVAS_HANDOFF_DEFAULT_MAX_HOPS);
   const [localError, setLocalError] = useState<string | null>(null);
 
@@ -248,9 +422,11 @@ export function OpsCanvasHandoffConfigPopover({
       maxHops: clampMaxHops(maxHops),
       operationId: opId,
       requireOwnerApproval,
+      sendBackLimit: clampSendBackLimit(sendBackLimit),
       source: draft.source,
       target: draft.target,
       trigger,
+      youReview,
     });
   };
 
@@ -263,61 +439,16 @@ export function OpsCanvasHandoffConfigPopover({
       data-voice-closable="true"
       open
     >
-      <div className="flex items-start justify-between gap-2">
-        <div className="min-w-0">
-          <h2 className="text-sm font-semibold text-app-ink" id={titleId}>
-            {t(m.handoffConfigTitle)}
-          </h2>
-          <p className="mt-0.5 flex items-center gap-1.5 text-xs text-app-muted">
-            <span className="truncate font-medium text-app-ink">
-              {displaySource}
-            </span>
-            <Icon className="shrink-0" icon={ArrowRight01Icon} size={12} />
-            <span className="truncate font-medium text-app-ink">
-              {displayTarget}
-            </span>
-          </p>
-        </div>
-        <button
-          aria-label={t(m.handoffCancel)}
-          className="inline-flex size-7 shrink-0 items-center justify-center rounded-lg text-app-muted hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-          data-voice-close=""
-          onClick={onCancel}
-          type="button"
-        >
-          <Icon icon={Cancel01Icon} size={14} />
-        </button>
-      </div>
-
-      {draft.canAlsoQueueAfter ? (
-        <div
-          aria-label={t(m.handoffConfigModeGroupAria)}
-          className="mt-3 grid grid-cols-2 gap-1 rounded-xl border border-border bg-app-surface-soft p-1"
-          role="group"
-        >
-          <button
-            aria-pressed="true"
-            className="rounded-lg bg-primary px-2.5 py-1.5 text-xs font-medium text-primary-foreground"
-            data-testid="ops-canvas-handoff-mode-persistent"
-            data-voice-readonly=""
-            type="button"
-          >
-            {t(m.handoffConfigModePersistent)}
-          </button>
-          <button
-            aria-pressed="false"
-            className="rounded-lg px-2.5 py-1.5 text-xs font-medium text-app-muted hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-            data-testid="ops-canvas-handoff-mode-queue"
-            data-voice-readonly=""
-            onClick={() =>
-              onSwitchToQueueAfter(draft.fromNodeId, draft.toNodeId)
-            }
-            type="button"
-          >
-            {t(m.handoffConfigModeOneTimeQueue)}
-          </button>
-        </div>
-      ) : null}
+      <HandoffConfigHeaderAndMode
+        canAlsoQueueAfter={draft.canAlsoQueueAfter}
+        displaySource={displaySource}
+        displayTarget={displayTarget}
+        fromNodeId={draft.fromNodeId}
+        onCancel={onCancel}
+        onSwitchToQueueAfter={onSwitchToQueueAfter}
+        titleId={titleId}
+        toNodeId={draft.toNodeId}
+      />
 
       <div className="mt-3 space-y-3">
         <HandoffTriggerField
@@ -395,6 +526,23 @@ export function OpsCanvasHandoffConfigPopover({
             {t(m.handoffRequireApprovalHint)}
           </p>
         </div>
+
+        <HandoffYouReviewField
+          onSelectLimit={(limit) => {
+            if (sendBackLimit !== limit) {
+              setSendBackLimit(limit);
+              rotateOperationId();
+            }
+          }}
+          onToggleYouReview={(next) => {
+            setYouReview(next);
+            rotateOperationId();
+          }}
+          sendBackLimit={sendBackLimit}
+          simple={simple}
+          youReview={youReview}
+          youReviewToggleId={youReviewToggleId}
+        />
 
         <HandoffMaxHopsField
           maxHops={maxHops}
