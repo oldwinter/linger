@@ -18,8 +18,10 @@ name: CI
 # job is skipped, which GitHub reports as success for its required check; a
 # failed path filter makes every app check fail instead of skipping. A
 # merge-queue build checks the paths its whole group changes, on top of the
-# latest main. Pushes to main run every check. scripts/check-plan.mjs maps
-# paths to checks, here and in `make check`. Only jobs that use BASE check out
+# latest main. Pushes to main diff cumulatively against the last successful CI
+# main push run via scripts/ci/resolve-push-base.mjs (failing closed to ALL
+# whenever history or API lookup cannot confirm a safe baseline).
+# scripts/check-plan.mjs maps paths to checks, here and in `make check`. Only jobs that use BASE check out
 # full history. CI runs the computer daemon's Go format, lint, core -race, and
 # unit tests plus the @linger/computer TypeScript suite, and on Windows runs
 # its Windows launcher, CLI, config, local-model, and process tests plus a
@@ -61,11 +63,16 @@ env:
 jobs:
   changes:
     if: github.event_name != 'pull_request' || github.event.pull_request.draft != true
-    # Use ubuntu-latest rather than ubuntu-slim so transient slim-runner
-    # abandonment cannot fail-close every downstream check.
-    runs-on: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'merge_group' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
+    permissions:
+      contents: read
+      actions: read
+    # Lightweight control-plane diff/filter job: run on ubuntu-slim so it never
+    # queues behind heavy builds on the 2-slot self-hosted 185 runners.
+    runs-on: ubuntu-slim
     timeout-minutes: 10
     outputs:
+      base: ${{ steps.filter.outputs.base }}
+      force-scripts-fast: ${{ steps.filter.outputs['force-scripts-fast'] }}
       web: ${{ steps.filter.outputs.web }}
       node-services: ${{ steps.filter.outputs['node-services'] }}
       packages: ${{ steps.filter.outputs.packages }}
@@ -80,6 +87,7 @@ jobs:
       companion-cloud: ${{ steps.filter.outputs['companion-cloud'] }}
       computer-go: ${{ steps.filter.outputs.computer-go }}
       tear: ${{ steps.filter.outputs.tear }}
+      formal: ${{ steps.filter.outputs.formal }}
       teamhub-migrations: ${{ steps.filter.outputs.teamhub-migrations }}
       p0-agent-runtime: ${{ steps.filter.outputs['p0-agent-runtime'] }}
     steps:
@@ -89,25 +97,95 @@ jobs:
           filter: blob:none
       - id: filter
         shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+          MERGE_GROUP_BASE_SHA: ${{ github.event.merge_group.base_sha }}
+          GH_TOKEN: ${{ github.token }}
+          API_URL: ${{ github.api_url }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          REF_NAME: ${{ github.ref_name }}
+          HEAD_SHA: ${{ github.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          DISPATCH_BASE: ${{ inputs.base }}
         run: |
           set -euo pipefail
-          if [ "${{ github.event_name }}" = pull_request ]; then
-            changed=$(git diff --name-only "origin/${{ github.base_ref }}...HEAD")
-          elif [ "${{ github.event_name }}" = merge_group ]; then
-            # Everything the queued group changes on top of the main it builds on.
-            changed=$(git diff --name-only "${{ github.event.merge_group.base_sha }}" HEAD)
-          else
-            changed=ALL
-          fi
           # scripts/check-plan.mjs maps paths to checks for CI and `make
           # check`; it uses only Node builtins, so the runner's Node runs it.
-          printf '%s\n' "$changed" | node scripts/check-plan.mjs --files-from - --format github >>"$GITHUB_OUTPUT"
+          # Stream NUL-delimited paths directly so Git never quotes non-ASCII
+          # filenames and bash never strips NUL bytes.
+          plan_from_diff() {
+            git diff -z --name-only --no-renames "$@" \
+              | node scripts/check-plan.mjs --files-from - -z --format github >>"$GITHUB_OUTPUT"
+          }
+          plan_all() {
+            printf 'ALL\0' \
+              | node scripts/check-plan.mjs --files-from - -z --format github >>"$GITHUB_OUTPUT"
+          }
+          if [ "$EVENT_NAME" = pull_request ]; then
+            plan_from_diff "origin/${BASE_REF}...HEAD"
+          elif [ "$EVENT_NAME" = merge_group ]; then
+            # Everything the queued group changes on top of the main it builds on.
+            plan_from_diff "$MERGE_GROUP_BASE_SHA" HEAD
+          elif [ "$EVENT_NAME" = push ]; then
+            # Diff cumulatively from the last successful main push run so
+            # coalesced or failed intermediate merges never drop checks or
+            # cache updates; fail closed to ALL on missing history or API error.
+            push_plan=$(node scripts/ci/resolve-push-base.mjs --fallback-all)
+            mode=""
+            base=""
+            while IFS='=' read -r key value; do
+              case "$key" in
+                mode) mode="$value" ;;
+                base) base="$value" ;;
+              esac
+            done <<<"$push_plan"
+            if [ -n "$base" ]; then
+              echo "base=$base" >>"$GITHUB_OUTPUT"
+            fi
+            if [ "$mode" = diff ] && [ -n "$base" ]; then
+              plan_from_diff "$base" HEAD
+            elif [ "$mode" = all ]; then
+              echo "force-scripts-fast=true" >>"$GITHUB_OUTPUT"
+              plan_all
+            else
+              echo "::warning::resolve-push-base.mjs returned an unexpected mode ($mode) or base ($base); failing closed to ALL checks." >&2
+              echo "force-scripts-fast=true" >>"$GITHUB_OUTPUT"
+              plan_all
+            fi
+          else
+            echo "force-scripts-fast=true" >>"$GITHUB_OUTPUT"
+            if [ -n "$DISPATCH_BASE" ]; then
+              if dispatch_base=$(git rev-parse --verify "${DISPATCH_BASE}^{commit}" 2>/dev/null) \
+                && git merge-base --is-ancestor "$dispatch_base" HEAD 2>/dev/null; then
+                echo "base=$dispatch_base" >>"$GITHUB_OUTPUT"
+              elif dispatch_base=$(git rev-parse --verify "origin/${DISPATCH_BASE}^{commit}" 2>/dev/null) \
+                && git merge-base --is-ancestor "$dispatch_base" HEAD 2>/dev/null; then
+                echo "base=$dispatch_base" >>"$GITHUB_OUTPUT"
+              else
+                echo "::error::workflow_dispatch input base ($DISPATCH_BASE) is not a valid ancestor commit of HEAD." >&2
+                exit 1
+              fi
+            elif git rev-parse --verify "HEAD~1^{commit}" >/dev/null 2>&1; then
+              echo "base=$(git rev-parse --verify 'HEAD~1^{commit}')" >>"$GITHUB_OUTPUT"
+            else
+              echo "base=$(git rev-parse --verify 'HEAD^{commit}')" >>"$GITHUB_OUTPUT"
+            fi
+            plan_all
+          fi
 
   repository-gate:
-    if: github.event_name != 'pull_request' || github.event.pull_request.draft != true
+    needs: changes
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || github.event.pull_request.draft != true) }}
     runs-on: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'merge_group' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && vars.CI_HEAVY_LINUX_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 20
     steps:
+      - name: Use cumulative diff base
+        if: needs.changes.outputs.base != ''
+        env:
+          CHANGES_BASE: ${{ needs.changes.outputs.base }}
+        run: echo "BASE=$CHANGES_BASE" >>"$GITHUB_ENV"
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
@@ -119,14 +197,24 @@ jobs:
           save-node-modules: ${{ github.event_name == 'push' }}
       - name: Lint GitHub Actions workflows (actionlint + shellcheck)
         run: bash scripts/ci/check-workflows.sh
-      - run: make check-repository-gate BASE="$BASE"
+      - env:
+          REPOSITORY_GATE_FORCE_SCRIPTS_FAST: ${{ needs.changes.outputs['force-scripts-fast'] }}
+        run: make check-repository-gate BASE="$BASE"
 
   formal_check:
     name: check (formal)
-    if: github.event_name != 'pull_request' || github.event.pull_request.draft != true
+    needs: changes
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || github.event.pull_request.draft != true) && (needs.changes.result != 'success' || needs.changes.outputs.formal == 'true' || github.event_name == 'workflow_dispatch') }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
+      - name: Fail when the path filter failed
+        if: needs.changes.result != 'success'
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+        run: |
+          echo "::error::The changes job did not succeed ($CHANGES_RESULT); no check can be skipped."
+          exit 1
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup
         with:
@@ -247,6 +335,11 @@ jobs:
     runs-on: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'merge_group' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && vars.CI_HEAVY_LINUX_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 20
     steps:
+      - name: Use cumulative diff base
+        if: needs.changes.outputs.base != ''
+        env:
+          CHANGES_BASE: ${{ needs.changes.outputs.base }}
+        run: echo "BASE=$CHANGES_BASE" >>"$GITHUB_ENV"
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
@@ -358,7 +451,19 @@ jobs:
       - uses: ./.github/actions/setup
         with:
           go: false
+      - id: node-services-tsbuildinfo
+        uses: actions/cache/restore@v6
+        with:
+          path: apps/node-services/tsconfig.tsbuildinfo
+          key: node-services-tsbuildinfo-${{ runner.os }}-${{ hashFiles('tsconfig.base.json', 'apps/node-services/tsconfig.json', 'pnpm-lock.yaml') }}-${{ github.sha }}
+          restore-keys: |
+            node-services-tsbuildinfo-${{ runner.os }}-${{ hashFiles('tsconfig.base.json', 'apps/node-services/tsconfig.json', 'pnpm-lock.yaml') }}-
       - run: make check-node-services-static
+      - uses: actions/cache/save@v6
+        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.node-services-tsbuildinfo.outputs.cache-hit != 'true'
+        with:
+          path: apps/node-services/tsconfig.tsbuildinfo
+          key: ${{ steps.node-services-tsbuildinfo.outputs.cache-primary-key }}
 
   node_services_tests:
     name: node-services tests (${{ matrix.group }})
@@ -626,6 +731,11 @@ jobs:
     runs-on: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'merge_group' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && vars.CI_HEAVY_LINUX_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 25
     steps:
+      - name: Use cumulative diff base
+        if: needs.changes.outputs.base != ''
+        env:
+          CHANGES_BASE: ${{ needs.changes.outputs.base }}
+        run: echo "BASE=$CHANGES_BASE" >>"$GITHUB_ENV"
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
@@ -915,6 +1025,11 @@ jobs:
     runs-on: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'merge_group' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && vars.CI_HEAVY_LINUX_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 25
     steps:
+      - name: Use cumulative diff base
+        if: needs.changes.outputs.base != ''
+        env:
+          CHANGES_BASE: ${{ needs.changes.outputs.base }}
+        run: echo "BASE=$CHANGES_BASE" >>"$GITHUB_ENV"
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
@@ -1425,6 +1540,7 @@ jobs:
       - formal_check
       - web-lint
       - web-typecheck-doctor
+      - node_services_static
       - packages
       - desktop
       - contracts
@@ -1468,6 +1584,7 @@ jobs:
             --keep-latest golangci-lint-daemon-Linux- \
             --keep-latest web-eslint-Linux- \
             --keep-latest web-tsbuildinfo-Linux- \
+            --keep-latest node-services-tsbuildinfo-Linux- \
             --keep-latest gomod-Linux-X64- \
             --keep-latest gomod-macOS-X64- \
             --keep-latest gomod-macOS-ARM64- \

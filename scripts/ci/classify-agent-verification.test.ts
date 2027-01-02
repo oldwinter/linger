@@ -76,6 +76,10 @@ interface WorkflowJob {
 
 interface WorkflowDoc {
   name?: string;
+  concurrency?: {
+    group?: string;
+    "cancel-in-progress"?: unknown;
+  };
   on?: {
     pull_request?: {
       paths?: string[];
@@ -1086,37 +1090,31 @@ describe("public-repo self-hosted runner defense-in-depth & workflow fast-track 
       }
     }
 
-    // Pool distribution across all 39 gated jobs (37 Linux + 2 macOS):
-    // - CI_LINUX_RUNNER: 18 (11 ci.yml + 2 evolution-ratchet
-    //   + 1 agent-contract-review + 4 mobile-ci)
+    // Pool distribution across all 37 gated jobs (35 Linux + 2 macOS):
+    // - CI_LINUX_RUNNER: 16 (10 ci.yml + 2 evolution-ratchet + 4 mobile-ci;
+    //   ci.yml:changes and agent-contract-review.yml:review run on ubuntu-slim)
     // - CI_DOCKER_LINUX_RUNNER: 3 (2 ci.yml + 1 p0-agent-runtime-gate)
     // - CI_HEAVY_LINUX_RUNNER: 14 (12 ci.yml heavy/OS/CPU-latency-sensitive
     //   + 2 agent-verification classify-and-quick & verify-full)
     // - CI_ANDROID_LINUX_RUNNER: 2 (2 mobile-ci Android SDK jobs)
     // - CI_MACOS_RUNNER: 2 (1 p0-agent-runtime-gate + 1 web-installer)
-    expect(checkedRunnerJobs).toBe(39);
+    expect(checkedRunnerJobs).toBe(37);
     expect([...seenUbuntu2404RunnerJobs].sort()).toEqual(
       [...expectedUbuntu2404RunnerJobs].sort(),
     );
   });
 
-  it("routes agent-contract-review.yml same-repo pull_request_target to CI_LINUX_RUNNER while keeping forks on hosted", () => {
+  it("runs agent-contract-review.yml on ubuntu-slim with draft guard and cancel-in-progress concurrency", () => {
     const wf = readWorkflow(".github/workflows/agent-contract-review.yml");
-    const runsOn = String(wf.jobs?.review?.["runs-on"] ?? "");
-    expect(
-      evaluateRunsOnExpression(runsOn, {
-        ...runnerContextBase,
-        eventName: "pull_request_target",
-        headRepoFullName: "oldwinter/linger",
-      }),
-    ).toBe("self-hosted-185");
-    expect(
-      evaluateRunsOnExpression(runsOn, {
-        ...runnerContextBase,
-        eventName: "pull_request_target",
-        headRepoFullName: "fork-owner/linger",
-      }),
-    ).toBe("ubuntu-latest");
+    expect(wf.jobs?.review?.["runs-on"]).toBe("ubuntu-slim");
+    expect(String(wf.jobs?.review?.if ?? "")).toContain("draft != true");
+    expect(wf.on?.pull_request_target?.types).toEqual(
+      expect.arrayContaining(["ready_for_review", "converted_to_draft"]),
+    );
+    expect(wf.concurrency?.["cancel-in-progress"]).toBe(true);
+    expect(String(wf.concurrency?.group ?? "")).toContain(
+      "agent-contract-review-",
+    );
   });
 
   it("separates Docker, Android SDK, heavy Linux, and macOS pools while leaving Windows untouched", () => {
@@ -1184,9 +1182,14 @@ describe("public-repo self-hosted runner defense-in-depth & workflow fast-track 
       expect(runsOn, `ci.yml:${jobId}`).toContain("'ubuntu-latest'");
     }
 
+    // Control-plane path filter runs on ubuntu-slim off the 185 self-hosted pool.
+    expect(ci.jobs?.changes?.["runs-on"]).toBe("ubuntu-slim");
+    expect(ci.jobs?.changes?.outputs?.formal).toBe(
+      "${{ steps.filter.outputs.formal }}",
+    );
+
     // Lightweight / backend / gate ci.yml jobs stay on CI_LINUX_RUNNER.
     for (const jobId of [
-      "changes",
       "node_services_static",
       "node_services_tests",
       "tear",
@@ -1228,7 +1231,7 @@ describe("public-repo self-hosted runner defense-in-depth & workflow fast-track 
     }
 
     // Exact 5-pool count across all 7 routed workflows:
-    // 37 Linux (18 + 3 + 14 + 2) + 2 macOS = 39.
+    // 35 Linux (16 + 3 + 14 + 2) + 2 macOS = 37.
     const counts: Record<(typeof RUNNER_VARS)[number], number> = {
       CI_LINUX_RUNNER: 0,
       CI_DOCKER_LINUX_RUNNER: 0,
@@ -1245,7 +1248,7 @@ describe("public-repo self-hosted runner defense-in-depth & workflow fast-track 
       }
     }
     expect(counts).toEqual({
-      CI_LINUX_RUNNER: 18,
+      CI_LINUX_RUNNER: 16,
       CI_DOCKER_LINUX_RUNNER: 3,
       CI_HEAVY_LINUX_RUNNER: 14,
       CI_ANDROID_LINUX_RUNNER: 2,
@@ -1516,12 +1519,17 @@ describe("public-repo self-hosted runner defense-in-depth & workflow fast-track 
     expect(fastJob).toBeDefined();
     expect(fullJob).toBeDefined();
     expect(aggregator).toBeDefined();
+    expect(wf.on?.pull_request?.types).toEqual(
+      expect.arrayContaining(["ready_for_review", "converted_to_draft"]),
+    );
+    expect(String(fastJob?.if ?? "")).toContain("draft != true");
+    expect(String(aggregator?.if ?? "")).toContain("draft != true");
     expect(aggregator?.name).toBeUndefined();
     expect(aggregator?.["runs-on"]).toBe("ubuntu-slim");
     expect(aggregator?.needs).toEqual(["classify-and-quick", "verify-full"]);
     expect(fullJob?.needs).toBe("classify-and-quick");
     expect(fullJob?.if).toBe(
-      "needs.classify-and-quick.outputs.mode != 'skip' && needs.classify-and-quick.outputs.mode != 'quick'",
+      "(github.event_name != 'pull_request' || github.event.pull_request.draft != true) && needs.classify-and-quick.outputs.mode != 'skip' && needs.classify-and-quick.outputs.mode != 'quick'",
     );
 
     const fastSteps = fastJob?.steps ?? [];
@@ -1546,13 +1554,16 @@ describe("public-repo self-hosted runner defense-in-depth & workflow fast-track 
     expect(quickIndex).toBeLessThan(quickEvidenceIndex);
 
     expect(fastSteps[setupIndex]?.if).toBe(
-      "steps.classify.outputs.mode != 'skip'",
+      "steps.classify.outputs.mode == 'quick'",
+    );
+    expect(fastSteps[e2eInstallIndex]?.if).toBe(
+      "steps.classify.outputs.mode == 'quick'",
     );
     expect(fastSteps[quickIndex]?.if).toBe(
-      "steps.classify.outputs.mode != 'skip'",
+      "steps.classify.outputs.mode == 'quick'",
     );
     expect(fastSteps[quickEvidenceIndex]?.if).toBe(
-      "always() && steps.classify.outputs.mode != 'skip'",
+      "always() && steps.classify.outputs.mode == 'quick'",
     );
 
     // P3-1: ldd glob covers modern chrome-headless-shell-linux64 layout and runs
@@ -1605,13 +1616,19 @@ describe("public-repo self-hosted runner defense-in-depth & workflow fast-track 
     );
   });
 
-  it("keeps evolution-ratchet.yml pull_request unfiltered so live-repo ratchets cover all PRs", () => {
+  it("keeps evolution-ratchet.yml pull_request unfiltered with draft guard so live-repo ratchets cover all ready PRs", () => {
     const wf = readWorkflow(".github/workflows/evolution-ratchet.yml");
     expect(wf.on?.schedule).toBeDefined();
     expect(wf.on?.workflow_dispatch).toBeDefined();
     expect(wf.on?.merge_group).toBeDefined();
     expect(wf.on?.pull_request).toBeDefined();
     expect(wf.on?.pull_request?.paths).toBeUndefined();
+    expect(wf.on?.pull_request?.types).toEqual(
+      expect.arrayContaining(["ready_for_review", "converted_to_draft"]),
+    );
+    expect(String(wf.jobs?.["evolution-tests"]?.if ?? "")).toContain(
+      "draft != true",
+    );
   });
 
   it("respects runner-provided NODE_OPTIONS heap limits in workflows and run-with-env.mjs", () => {

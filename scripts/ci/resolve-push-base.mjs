@@ -21,12 +21,16 @@ function defaultGit(args) {
 }
 
 // Resolves `{ mode: "diff" | "all", base: "<40-hex-sha>" }` for a push run.
-// Fails closed by throwing when a trustworthy cumulative baseline cannot be
-// confirmed from GitHub Actions, preventing a subsequent push from advancing
-// the baseline over an earlier failed or coalesced merge.
+// By default fails closed by throwing when a trustworthy cumulative baseline
+// cannot be confirmed from GitHub Actions, preventing a subsequent push from
+// advancing the baseline over an earlier failed or coalesced merge. When
+// `fallbackAll` is true, API/lookup failures fail closed by returning
+// `{ mode: "all", base: canonicalBefore, fallbackReason }` so main pushes run
+// every check instead of aborting without coverage.
 export async function resolvePushBase({
   apiUrl,
   before,
+  fallbackAll = false,
   fetchImpl = globalThis.fetch,
   git = defaultGit,
   headSha,
@@ -59,8 +63,8 @@ export async function resolvePushBase({
     }
   };
 
-  // Brand-new branch or force-push where no ancestor `before` commit exists in
-  // git: run every check with base=HEAD.
+  // Brand-new branch, shallow clone missing `before`, or force-push where no
+  // ancestor `before` commit exists in git: run every check with base=HEAD.
   if (!before || before === ZERO_SHA || !isAncestor(before)) {
     return { mode: "all", base: head };
   }
@@ -71,8 +75,15 @@ export async function resolvePushBase({
     `${before}^{commit}`,
   ]).trim();
 
+  const lookupError = (message, cause) => {
+    if (fallbackAll) {
+      return { mode: "all", base: canonicalBefore, fallbackReason: message };
+    }
+    throw cause ? new Error(message, { cause }) : new Error(message);
+  };
+
   if (!token || !apiUrl || !repo || !refName) {
-    throw new Error(
+    return lookupError(
       "Missing GitHub Actions API environment for cumulative push baseline lookup",
     );
   }
@@ -104,9 +115,9 @@ export async function resolvePushBase({
           await sleep(retryDelayMs * attempt);
           continue;
         }
-        throw new Error(
+        return lookupError(
           `GitHub Actions workflow runs lookup failed after ${attempts} attempts: ${error instanceof Error ? error.message : String(error)}`,
-          { cause: error },
+          error,
         );
       }
 
@@ -121,7 +132,7 @@ export async function resolvePushBase({
     }
 
     if (!response || !response.ok) {
-      throw new Error(
+      return lookupError(
         `GitHub Actions workflow runs lookup failed with HTTP ${response?.status ?? "unknown"}`,
       );
     }
@@ -130,14 +141,14 @@ export async function resolvePushBase({
     try {
       data = await response.json();
     } catch (error) {
-      throw new Error(
+      return lookupError(
         `GitHub Actions workflow runs lookup returned invalid JSON: ${error instanceof Error ? error.message : String(error)}`,
-        { cause: error },
+        error,
       );
     }
 
     if (!Array.isArray(data?.workflow_runs)) {
-      throw new Error(
+      return lookupError(
         "GitHub Actions workflow runs lookup returned a payload without a workflow_runs array",
       );
     }
@@ -171,30 +182,88 @@ export async function resolvePushBase({
     }
 
     // All successful push runs on this branch have been exhausted without an
-    // ancestor success (first CI run, recovery after an initial failure, or
-    // all prior successes predating a force-push): run every check while
-    // preserving the verified `before` ancestor for changed-file gates.
+    // ancestor success (first CI run, shallow history missing prior success,
+    // recovery after an initial failure, or all prior successes predating a
+    // force-push): run every check while preserving the verified `before`
+    // ancestor for changed-file gates.
     if (runs.length < perPage) {
       return { mode: "all", base: canonicalBefore };
     }
   }
 
-  throw new Error(
+  return lookupError(
     `No prior successful ancestor push run found across ${pageLimit} full pages (${pageLimit * perPage} runs); refusing to advance the baseline`,
   );
 }
 
+export function parseCliArgs(argv, env = process.env) {
+  const options = {
+    apiUrl: env.API_URL,
+    before: env.PUSH_BEFORE,
+    fallbackAll: false,
+    headSha: env.HEAD_SHA,
+    refName: env.REF_NAME,
+    repo: env.REPO,
+    runId: env.RUN_ID,
+    token: env.GH_TOKEN,
+  };
+  for (let index = 0; index < argv.length; index += 1) {
+    const arg = argv[index];
+    const nextValue = () => {
+      index += 1;
+      if (index >= argv.length) {
+        throw new Error(`${arg} requires a value`);
+      }
+      return argv[index];
+    };
+    switch (arg) {
+      case "--api-url":
+        options.apiUrl = nextValue();
+        break;
+      case "--before":
+        options.before = nextValue();
+        break;
+      case "--head-sha":
+        options.headSha = nextValue();
+        break;
+      case "--ref-name":
+        options.refName = nextValue();
+        break;
+      case "--repo":
+        options.repo = nextValue();
+        break;
+      case "--run-id":
+        options.runId = nextValue();
+        break;
+      case "--token":
+        options.token = nextValue();
+        break;
+      case "--fallback-all":
+        options.fallbackAll = true;
+        break;
+      default:
+        throw new Error(`Unknown argument: ${arg}`);
+    }
+  }
+  return options;
+}
+
 async function main() {
+  let options;
   try {
-    const result = await resolvePushBase({
-      apiUrl: process.env.API_URL,
-      before: process.env.PUSH_BEFORE,
-      headSha: process.env.HEAD_SHA,
-      refName: process.env.REF_NAME,
-      repo: process.env.REPO,
-      runId: process.env.RUN_ID,
-      token: process.env.GH_TOKEN,
-    });
+    options = parseCliArgs(process.argv.slice(2));
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    process.stderr.write(`::error::${message}\n`);
+    process.exit(2);
+  }
+  try {
+    const result = await resolvePushBase(options);
+    if (result.fallbackReason) {
+      process.stderr.write(
+        `::warning::${result.fallbackReason}; failing closed to mode=all\n`,
+      );
+    }
     process.stdout.write(`mode=${result.mode}\nbase=${result.base}\n`);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
