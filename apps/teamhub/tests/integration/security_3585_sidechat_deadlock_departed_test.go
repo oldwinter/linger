@@ -829,7 +829,8 @@ func TestSecurity3585P1_4DepartedSideChatLeaksMutationsAndThreads(t *testing.T) 
 		t.Fatalf("GetSideChatSummaryForAccount latest=%q want %q", summaryRow.LatestMessageRawMessage, preScMsg)
 	}
 
-	// 4. Departed Bob blocked with 403 ROOM_LEFT on PATCH /v0/rooms/:id/side-chats/:scId.
+	// 4. Departed Bob blocked with 403 ROOM_LEFT on PATCH /v0/rooms/:id/side-chats/:scId
+	// and POST /v0/rooms/:id/side-chats/:scId/recap.
 	st, _, body = env.request(bob, http.MethodPatch, "/v0/rooms/"+groupRoomID+"/side-chats/"+sc.ID, map[string]any{
 		"title": "Hijacked by Bob",
 	}, "")
@@ -842,6 +843,17 @@ func TestSecurity3585P1_4DepartedSideChatLeaksMutationsAndThreads(t *testing.T) 
 	}
 	if currentTitle != "Shared Group Thread" {
 		t.Fatalf("departed Bob mutated side chat title to %q", currentTitle)
+	}
+
+	parentMsgsBeforeRecap := countRows(t, env, `SELECT count(*) FROM messages WHERE room_id=$1`, groupRoomID)
+	st, _, body = env.request(bob, http.MethodPost, "/v0/rooms/"+groupRoomID+"/side-chats/"+sc.ID+"/recap", map[string]any{
+		"summary": "Departed Bob recap attempt",
+	}, "")
+	if st != http.StatusForbidden || !bytes.Contains(body, []byte("ROOM_LEFT")) {
+		t.Fatalf("departed Bob POST side-chat recap status=%d body=%s, want 403 ROOM_LEFT", st, body)
+	}
+	if parentMsgsAfterRecap := countRows(t, env, `SELECT count(*) FROM messages WHERE room_id=$1`, groupRoomID); parentMsgsAfterRecap != parentMsgsBeforeRecap {
+		t.Fatalf("departed Bob recap leaked into parent room: messages %d -> %d", parentMsgsBeforeRecap, parentMsgsAfterRecap)
 	}
 
 	// 5. Departed Bob blocked with 403 ROOM_LEFT on POST /v0/rooms/:id/messages/:msgId/thread.

@@ -220,6 +220,27 @@ func TestDepartedMemberBlockedFromUpdateDeleteSideChatAndCreateThread3585(t *tes
 		}
 	})
 
+	t.Run("recapSideChat rejects departed member with ErrRoomParticipationLeft", func(t *testing.T) {
+		t.Parallel()
+		db := &security3585FakeDB{
+			humanActor: store.Actor{ID: "actor_bob", TenantID: "t1", Kind: "human"},
+			roomsByID: map[string]store.Room{
+				"room_parent": {ID: "room_parent", TenantID: "t1", SideChatKind: "standard"},
+				"room_sc": {
+					ID:               "room_sc",
+					TenantID:         "t1",
+					SideChatOfRoomID: pgtype.Text{String: "room_parent", Valid: true},
+					SideChatKind:     "standard",
+				},
+			},
+			hasLeftByRoomID: map[string]bool{"room_parent": true},
+		}
+		_, _, _, _, _, err := lockAndAuthorizeSideChatRecap(t.Context(), store.New(db), "acct_bob", "room_parent", "room_sc", false)
+		if !errors.Is(err, ErrRoomParticipationLeft) {
+			t.Fatalf("err=%v want ErrRoomParticipationLeft", err)
+		}
+	})
+
 	t.Run("CreateOrGetMessageThread rejects departed parent member before reading root message", func(t *testing.T) {
 		t.Parallel()
 		db := &security3585FakeDB{

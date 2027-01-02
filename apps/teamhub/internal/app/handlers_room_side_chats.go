@@ -203,7 +203,7 @@ func (a *App) recapRoomSideChat(c *gin.Context) {
 	case errors.Is(err, collaboration.ErrDirectRoomPeerInactive):
 		a.writeError(c, http.StatusConflict, "DIRECT_ROOM_PEER_INACTIVE", "The Direct Room Agent is unavailable")
 	case errors.Is(err, collaboration.ErrRoomParticipationLeft):
-		a.writeError(c, http.StatusConflict, "ROOM_PARTICIPATION_LEFT", "Rejoin this Room before posting a recap")
+		a.writeError(c, http.StatusForbidden, "ROOM_LEFT", "Rejoin this Room before posting a recap.")
 	case errors.Is(err, collaboration.ErrRoomArchived):
 		a.writeError(c, http.StatusConflict, "ROOM_ARCHIVED", "Restore this Room before posting a recap")
 	case errors.Is(err, collaboration.ErrSideChatEmpty):
