@@ -1,8 +1,10 @@
+import crypto from "node:crypto";
 import postgres from "postgres";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   loadAnotherMeSubjects,
   loadMemoryRooms,
+  loadRoomMessages,
 } from "../../src/memory/collector.js";
 import { queryMeetingSummaryActivity } from "../../src/memory/ready-meetings.js";
 import {
@@ -459,6 +461,162 @@ describe.runIf(Boolean(testDatabase))(
       expect(byId.get("capture_1")?.triggers_activated_at?.toISOString()).toBe(
         "2026-09-14T00:00:00.000Z",
       );
+    });
+
+    it("excludes withdrawn queued messages, revoked room-binding attachments, and trashed attachments without crashing collection", async () => {
+      const subject2: AnotherMeSubject = {
+        tenantId: "tenant_1",
+        agentActorId: "agent_actor_2",
+        agentManagementId: "agent_2",
+        agentDisplayName: "Agent 2",
+        representedHumanActorId: "human_2",
+        representedHumanDisplayName: "Bob",
+        representedHumanAccountId: "account_2",
+        memorySubjectKey: "agent_2",
+      };
+      const activeBytes = Buffer.from("# active shared attachment", "utf8");
+      const activeSha = crypto
+        .createHash("sha256")
+        .update(activeBytes)
+        .digest("hex");
+      const revokedBytes = Buffer.from("# revoked room attachment", "utf8");
+      const revokedSha = crypto
+        .createHash("sha256")
+        .update(revokedBytes)
+        .digest("hex");
+      const trashedBytes = Buffer.from("# trashed attachment", "utf8");
+      const trashedSha = crypto
+        .createHash("sha256")
+        .update(trashedBytes)
+        .digest("hex");
+      const att = (
+        docId: string,
+        verId: string,
+        filename: string,
+        size: number,
+        sha: string,
+      ) =>
+        JSON.stringify([
+          {
+            id: `att_${verId}`,
+            document_id: docId,
+            document_version_id: verId,
+            filename,
+            media_type: "text/markdown",
+            size_bytes: size,
+            sha256: sha,
+          },
+        ]).replaceAll("'", "''");
+
+      await sql.unsafe(`
+        INSERT INTO rooms(id,tenant_id,name,created_by_actor_id) VALUES
+          ('room_sec_att','tenant_1','Sec Att','human_1'),
+          ('room_withdrawn_only','tenant_1','Withdrawn Only','human_1');
+        INSERT INTO room_members(room_id,tenant_id,actor_id,role,added_by_actor_id,membership_epoch_id) VALUES
+          ('room_sec_att','tenant_1','human_1','owner','human_1','ep_sec_h1'),
+          ('room_sec_att','tenant_1','human_2','member','human_1','ep_sec_h2'),
+          ('room_sec_att','tenant_1','agent_actor','member','human_1','ep_sec_a1'),
+          ('room_withdrawn_only','tenant_1','human_1','owner','human_1','ep_wo_h1'),
+          ('room_withdrawn_only','tenant_1','human_2','member','human_1','ep_wo_h2'),
+          ('room_withdrawn_only','tenant_1','agent_actor','member','human_1','ep_wo_a1');
+        INSERT INTO documents(id,tenant_id,title,format,owner_actor_id,owner_actor_kind,creator_actor_id,creator_actor_kind,status) VALUES
+          ('doc_active_att','tenant_1','Active','markdown','human_1','human','human_1','human','active'),
+          ('doc_revoked_att','tenant_1','Revoked','markdown','human_1','human','human_1','human','active'),
+          ('doc_trashed_att','tenant_1','Trashed','markdown','human_1','human','human_1','human','active');
+        INSERT INTO document_versions(id,tenant_id,document_id,version_number,filename,representation_format,media_type,size_bytes,sha256,content_object_id,source,created_by_actor_id) VALUES
+          ('ver_active_att','tenant_1','doc_active_att',1,'active.md','markdown','text/markdown',${activeBytes.byteLength},'${activeSha}','obj_active_att','ordinary_upload','human_1'),
+          ('ver_revoked_att','tenant_1','doc_revoked_att',1,'revoked.md','markdown','text/markdown',${revokedBytes.byteLength},'${revokedSha}','obj_revoked_att','ordinary_upload','human_1'),
+          ('ver_trashed_att','tenant_1','doc_trashed_att',1,'trashed.md','markdown','text/markdown',${trashedBytes.byteLength},'${trashedSha}','obj_trashed_att','ordinary_upload','human_1');
+        UPDATE documents SET current_version_id='ver_active_att' WHERE id='doc_active_att';
+        UPDATE documents SET current_version_id='ver_revoked_att' WHERE id='doc_revoked_att';
+        UPDATE documents SET current_version_id='ver_trashed_att' WHERE id='doc_trashed_att';
+        UPDATE documents SET status='trashed', trashed_at=GREATEST(updated_at, now()), updated_at=GREATEST(updated_at, now()) WHERE id='doc_trashed_att';
+        INSERT INTO document_context_bindings(id,tenant_id,document_id,binding_kind,room_id,role,status) VALUES
+          ('bnd_active_att','tenant_1','doc_active_att','room','room_sec_att','editor','active'),
+          ('bnd_revoked_att','tenant_1','doc_revoked_att','room','room_sec_att','editor','suspended'),
+          ('bnd_trashed_att','tenant_1','doc_trashed_att','room','room_sec_att','editor','active');
+        INSERT INTO messages(id,tenant_id,room_id,author_actor_id,body,segments,attachments,created_at,message_kind) VALUES
+          ('msg_att_ok','tenant_1','room_sec_att','human_1','Normal ok','${segments("Normal ok")}','${att("doc_active_att", "ver_active_att", "active.md", activeBytes.byteLength, activeSha)}','2026-09-18T10:00:00+08:00','conversation'),
+          ('msg_att_revoked','tenant_1','room_sec_att','human_1','Revoked shared','${segments("Revoked shared")}','${att("doc_revoked_att", "ver_revoked_att", "revoked.md", revokedBytes.byteLength, revokedSha)}','2026-09-18T10:05:00+08:00','conversation'),
+          ('msg_att_trashed','tenant_1','room_sec_att','human_1','Trashed shared','${segments("Trashed shared")}','${att("doc_trashed_att", "ver_trashed_att", "trashed.md", trashedBytes.byteLength, trashedSha)}','2026-09-18T10:06:00+08:00','conversation'),
+          ('msg_att_withdrawn','tenant_1','room_sec_att','human_1','WITHDRAWN SECRET','${segments("WITHDRAWN SECRET")}','${att("doc_active_att", "ver_active_att", "active.md", activeBytes.byteLength, activeSha)}','2026-09-18T10:10:00+08:00','conversation'),
+          ('msg_only_withdrawn','tenant_1','room_withdrawn_only','human_1','ONLY WITHDRAWN','${segments("ONLY WITHDRAWN")}','[]'::jsonb,'2026-09-18T10:12:00+08:00','conversation');
+        INSERT INTO agent_execution_contexts(context_key,tenant_id,agent_actor_id,agent_management_id,context_kind,target_residency,room_id,membership_epoch_id,room_kind) VALUES
+          ('ctx_sec_1','tenant_1','agent_actor','agent_1','meta','active','room_sec_att','ep_sec_a1','collaboration'),
+          ('ctx_sec_2','tenant_1','agent_actor','agent_1','meta','active','room_withdrawn_only','ep_wo_a1','collaboration');
+        INSERT INTO agent_runtime_inputs(context_key,input_id,payload,payload_hash,created_at,source_kind,source_message_id,source_inbox_id,status,selection_result) VALUES
+          ('ctx_sec_1','inp_w1','{}'::jsonb,decode(repeat('0',64),'hex'),'2026-09-18T10:10:00+08:00','inbox','msg_att_withdrawn','room:room_sec_att','handled','{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb),
+          ('ctx_sec_2','inp_w2','{}'::jsonb,decode(repeat('0',64),'hex'),'2026-09-18T10:12:00+08:00','inbox','msg_only_withdrawn','room:room_withdrawn_only','handled','{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb);
+      `);
+
+      const activity = await queryRoomActivity(
+        sql,
+        subject2,
+        "2026-09-18T00:00:00+08:00",
+      );
+      expect(activity.map((a) => [a.roomId, a.messageId])).toEqual([
+        ["room_sec_att", "msg_att_trashed"],
+      ]);
+
+      const rooms = await loadMemoryRooms(sql, [subject2], "2026-09-18");
+      expect(rooms.map((r) => r.room_id)).toEqual(["room_sec_att"]);
+
+      const fetchedUrls: string[] = [];
+      const contentAccess = {
+        baseUrl: "http://teamhub.test",
+        token: "tok",
+        fetch: vi.fn(async (input: string | URL | Request) => {
+          const url =
+            typeof input === "string"
+              ? input
+              : input instanceof URL
+                ? input.toString()
+                : input.url;
+          fetchedUrls.push(url);
+          if (url.includes("ver_active_att"))
+            return new Response(activeBytes, { status: 200 });
+          if (url.includes("ver_revoked_att"))
+            return new Response(revokedBytes, { status: 200 });
+          return new Response(null, { status: 404 });
+        }),
+      };
+
+      const bobMsgs = await loadRoomMessages(
+        sql,
+        subject2.agentManagementId,
+        subject2.representedHumanActorId,
+        "room_sec_att",
+        "2026-09-18T00:00:00+08:00",
+        "2026-09-19T00:00:00+08:00",
+        contentAccess,
+      );
+      expect(bobMsgs.map((m) => m.id)).toEqual([
+        "msg_att_ok",
+        "msg_att_revoked",
+        "msg_att_trashed",
+      ]);
+      expect(
+        bobMsgs.flatMap((m) => m.attachments.map((a) => a.documentId)),
+      ).toEqual(["doc_active_att"]);
+      expect(fetchedUrls.some((u) => u.includes("ver_revoked_att"))).toBe(
+        false,
+      );
+      expect(fetchedUrls.some((u) => u.includes("ver_trashed_att"))).toBe(
+        false,
+      );
+
+      const aliceMsgs = await loadRoomMessages(
+        sql,
+        subject.agentManagementId,
+        subject.representedHumanActorId,
+        "room_sec_att",
+        "2026-09-18T00:00:00+08:00",
+        "2026-09-19T00:00:00+08:00",
+        contentAccess,
+      );
+      expect(
+        aliceMsgs.flatMap((m) => m.attachments.map((a) => a.documentId)),
+      ).toEqual(["doc_active_att", "doc_revoked_att"]);
     });
   },
 );

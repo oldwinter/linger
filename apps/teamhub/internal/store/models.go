@@ -2504,6 +2504,23 @@ type MemorySourceSubjectConversationMessage struct {
 	CreatedAt               pgtype.Timestamptz `json:"created_at"`
 }
 
+type MemorySourceSubjectMessageAttachment struct {
+	AgentManagementID       pgtype.Text `json:"agent_management_id"`
+	AgentActorID            string      `json:"agent_actor_id"`
+	RepresentedHumanActorID pgtype.Text `json:"represented_human_actor_id"`
+	MessageID               string      `json:"message_id"`
+	Position                int32       `json:"position"`
+	TenantID                string      `json:"tenant_id"`
+	DocumentID              string      `json:"document_id"`
+	DocumentVersionID       string      `json:"document_version_id"`
+	Filename                string      `json:"filename"`
+	RepresentationFormat    string      `json:"representation_format"`
+	MediaType               string      `json:"media_type"`
+	SizeBytes               int64       `json:"size_bytes"`
+	Sha256                  string      `json:"sha256"`
+	IsRecordingTranscript   bool        `json:"is_recording_transcript"`
+}
+
 type MemorySourceSubjectRecording struct {
 	AgentManagementID      pgtype.Text        `json:"agent_management_id"`
 	CaptureID              string             `json:"capture_id"`
