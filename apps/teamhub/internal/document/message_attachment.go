@@ -105,10 +105,51 @@ func (s *Service) createAgentMessageAttachmentWithIdentityTx(ctx context.Context
 		 AND registration.status='active'
 		JOIN rooms room
 		  ON room.id=$3 AND room.tenant_id=agent.tenant_id
-		 AND room.deletion_started_at IS NULL
+		 AND room.deleted_at IS NULL AND room.deletion_started_at IS NULL
+		JOIN rooms access_room
+		  ON access_room.id=COALESCE(room.parent_room_id, room.id)
+		 AND access_room.tenant_id=room.tenant_id
+		 AND access_room.parent_room_id IS NULL
+		 AND access_room.deleted_at IS NULL
+		 AND access_room.deletion_started_at IS NULL
 		JOIN active_room_members agent_member
-		  ON agent_member.room_id=room.id AND agent_member.tenant_id=room.tenant_id AND agent_member.actor_id=agent.id
+		  ON agent_member.room_id=access_room.id AND agent_member.tenant_id=room.tenant_id AND agent_member.actor_id=agent.id
 		WHERE agent.id=$1 AND agent.tenant_id=$2 AND agent.kind='agent'
+		  AND room_actor_participating(access_room.id, agent.id)
+		  AND (
+		      room.side_chat_kind <> 'btw'
+		      OR (
+		          agent_member.room_id = room.id
+		          AND (registration.agent_type <> 'anotherme' OR room.owner_human_actor_id = registration.represented_human_actor_id)
+		      )
+		  )
+		  AND (
+		      access_room.side_chat_kind <> 'btw'
+		      OR registration.agent_type <> 'anotherme'
+		      OR access_room.owner_human_actor_id = registration.represented_human_actor_id
+		  )
+		  AND (
+		      registration.agent_type <> 'anotherme'
+		      OR (
+		          registration.represented_human_actor_id IS NOT NULL
+		          AND EXISTS (
+		              SELECT 1
+		              FROM active_room_members owner_member
+		              WHERE owner_member.room_id=access_room.id
+		                AND owner_member.tenant_id=room.tenant_id
+		                AND owner_member.actor_id=registration.represented_human_actor_id
+		          )
+		          AND room_actor_participating(access_room.id, registration.represented_human_actor_id)
+		      )
+		  )
+		  AND (
+		      registration.visibility_scope <> 'sponsor'
+		      OR COALESCE(registration.user_artifact_owner_actor_id, registration.represented_human_actor_id, registration.created_by_actor_id) IS NULL
+		      OR room_actor_participating(
+		          access_room.id,
+		          COALESCE(registration.user_artifact_owner_actor_id, registration.represented_human_actor_id, registration.created_by_actor_id)
+		      )
+		  )
 	)`, input.AgentActorID, input.TenantID, input.RoomID).Scan(&authorized); err != nil {
 		return MessageAttachmentDocument{}, err
 	}

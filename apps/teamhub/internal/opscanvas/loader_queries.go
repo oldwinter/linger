@@ -1,5 +1,158 @@
 package opscanvas
 
+// loadRoomsQuery loads visible active Rooms (and depth-1 Threads) in which the
+// caller is an actively participating Human with an active enterprise
+// membership (if the tenant has enterprise memberships).
+const loadRoomsQuery = `
+SELECT rm.id,
+       rm.name,
+       coalesce(rm.side_chat_of_room_id, '')::text AS side_chat_of_room_id,
+       coalesce(rm.side_chat_kind, '')::text AS side_chat_kind,
+       coalesce(rm.direct_agent_actor_id, '')::text AS direct_agent_actor_id,
+       coalesce((
+           SELECT link.work_item_id
+           FROM work_item_room_links link
+           WHERE link.tenant_id = rm.tenant_id AND link.room_id = rm.id
+           ORDER BY (link.link_type = 'work') DESC, link.created_at ASC
+           LIMIT 1
+       ), '')::text AS bound_work_item_id,
+       (rm.archived_at IS NOT NULL)::boolean AS archived,
+       rm.updated_at
+FROM rooms rm
+JOIN actors caller
+  ON caller.tenant_id = rm.tenant_id
+ AND caller.id = $3
+ AND caller.account_id = $2
+ AND caller.kind = 'human'
+JOIN rooms access_room
+  ON access_room.id = COALESCE(rm.parent_room_id, rm.id)
+ AND access_room.tenant_id = rm.tenant_id
+ AND access_room.parent_room_id IS NULL
+ AND access_room.deleted_at IS NULL
+ AND access_room.deletion_started_at IS NULL
+JOIN active_room_members membership
+  ON membership.room_id = access_room.id
+ AND membership.tenant_id = rm.tenant_id
+ AND membership.actor_id = caller.id
+WHERE rm.tenant_id = $1
+  AND rm.deleted_at IS NULL
+  AND rm.deletion_started_at IS NULL
+  AND (
+      coalesce(rm.side_chat_kind, '') <> 'btw'
+      OR rm.owner_human_actor_id = caller.id
+  )
+  AND (
+      coalesce(access_room.side_chat_kind, '') <> 'btw'
+      OR access_room.owner_human_actor_id = caller.id
+  )
+  AND room_actor_participating(access_room.id, caller.id)
+  AND NOT EXISTS (
+      SELECT 1
+      FROM enterprise_memberships em
+      WHERE em.tenant_id = caller.tenant_id
+        AND em.actor_id = caller.id
+        AND em.status <> 'active'
+  )
+  AND NOT EXISTS (
+      SELECT 1
+      FROM enterprise_memberships em
+      WHERE em.tenant_id = caller.tenant_id
+        AND caller.account_id IS NOT NULL
+        AND em.account_id = caller.account_id
+        AND em.status <> 'active'
+  )
+ORDER BY rm.updated_at DESC, rm.id ASC
+LIMIT $4`
+
+// loadAgentsQuery loads visible active Agents for an active (non-suspended,
+// non-offboarded) Human, ensuring room-only private Agents are visible only
+// through live non-/btw Rooms where both caller and Agent actively participate.
+const loadAgentsQuery = `
+SELECT reg.actor_id,
+       agent.display_name,
+       reg.agent_type,
+       coalesce(reg.description, '')::text AS description,
+       coalesce(reg.computer_id, '')::text AS computer_id,
+       coalesce(comp.display_name, '')::text AS computer_name,
+       (coalesce(comp.status, '') = 'online')::boolean AS computer_online,
+       coalesce(reg.workspace_grant_id, '')::text AS workspace_grant_id,
+       coalesce(comp.workspace_grants, '[]'::jsonb) AS workspace_grants,
+       coalesce(reg.local_runtime_type, '')::text AS local_runtime_type,
+       coalesce(reg.runtime_model, '')::text AS runtime_model,
+       reg.updated_at,
+       (
+           reg.agent_type IN ('general', 'anotherme')
+           AND (
+               reg.created_by_actor_id = caller.id
+               OR reg.user_artifact_owner_actor_id = caller.id
+               OR (reg.agent_type = 'anotherme' AND reg.represented_human_actor_id = caller.id)
+               OR (reg.agent_type = 'general' AND reg.visibility_scope = 'workspace')
+           )
+       )::boolean AS authorized_owner
+FROM agent_registrations reg
+JOIN actors agent
+  ON agent.id = reg.actor_id
+ AND agent.tenant_id = reg.tenant_id
+JOIN actors caller
+  ON caller.tenant_id = reg.tenant_id
+ AND caller.id = $3
+ AND caller.account_id = $2
+ AND caller.kind = 'human'
+LEFT JOIN runtime_local_computers comp
+  ON comp.computer_id = reg.computer_id
+ AND comp.status <> 'removed'
+WHERE reg.tenant_id = $1
+  AND reg.status = 'active'
+  AND NOT EXISTS (
+      SELECT 1
+      FROM enterprise_memberships em
+      WHERE em.tenant_id = caller.tenant_id
+        AND em.actor_id = caller.id
+        AND em.status <> 'active'
+  )
+  AND NOT EXISTS (
+      SELECT 1
+      FROM enterprise_memberships em
+      WHERE em.tenant_id = caller.tenant_id
+        AND caller.account_id IS NOT NULL
+        AND em.account_id = caller.account_id
+        AND em.status <> 'active'
+  )
+  AND (
+      reg.visibility_scope = 'workspace'
+      OR reg.created_by_actor_id = caller.id
+      OR (reg.agent_type = 'anotherme' AND reg.represented_human_actor_id = caller.id)
+      OR EXISTS (
+          SELECT 1
+          FROM active_room_members caller_membership
+          JOIN rooms shared_room
+            ON shared_room.id = caller_membership.room_id
+           AND shared_room.tenant_id = reg.tenant_id
+           AND shared_room.parent_room_id IS NULL
+           AND shared_room.deleted_at IS NULL
+           AND shared_room.deletion_started_at IS NULL
+           AND (
+               coalesce(shared_room.side_chat_kind, '') <> 'btw'
+               OR shared_room.owner_human_actor_id = caller.id
+           )
+          JOIN active_room_members agent_membership
+            ON agent_membership.room_id = shared_room.id
+           AND agent_membership.tenant_id = reg.tenant_id
+           AND agent_membership.actor_id = reg.actor_id
+          WHERE caller_membership.actor_id = caller.id
+            AND caller_membership.tenant_id = reg.tenant_id
+            AND room_actor_participating(shared_room.id, caller.id)
+            AND room_actor_participating(shared_room.id, reg.actor_id)
+            AND (
+                reg.agent_type <> 'anotherme'
+                OR reg.represented_human_actor_id IS NULL
+                OR room_actor_participating(shared_room.id, reg.represented_human_actor_id)
+            )
+      )
+  )
+ORDER BY reg.created_at ASC, reg.actor_id ASC
+LIMIT $4`
+
 // nodeSucceededAgentQuery relies on agent_local_runs_check (running and queued
 // runs have finished_at IS NULL; terminal runs have finished_at IS NOT NULL)
 // so each branch hits its partial index instead of scanning agent_local_runs.

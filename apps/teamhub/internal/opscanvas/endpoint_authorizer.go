@@ -91,10 +91,13 @@ JOIN actors caller
  AND caller.kind = 'human'
 JOIN rooms access_room
   ON access_room.id = COALESCE(rm.parent_room_id, rm.id)
+ AND access_room.tenant_id = rm.tenant_id
+ AND access_room.parent_room_id IS NULL
  AND access_room.deleted_at IS NULL
  AND access_room.deletion_started_at IS NULL
 JOIN active_room_members membership
   ON membership.room_id = access_room.id
+ AND membership.tenant_id = rm.tenant_id
  AND membership.actor_id = caller.id
 WHERE rm.tenant_id = $1
   AND rm.id = ANY($4::text[])
@@ -103,6 +106,26 @@ WHERE rm.tenant_id = $1
   AND (
       coalesce(rm.side_chat_kind, '') <> 'btw'
       OR rm.owner_human_actor_id = caller.id
+  )
+  AND (
+      coalesce(access_room.side_chat_kind, '') <> 'btw'
+      OR access_room.owner_human_actor_id = caller.id
+  )
+  AND room_actor_participating(access_room.id, caller.id)
+  AND NOT EXISTS (
+      SELECT 1
+      FROM enterprise_memberships em
+      WHERE em.tenant_id = caller.tenant_id
+        AND em.actor_id = caller.id
+        AND em.status <> 'active'
+  )
+  AND NOT EXISTS (
+      SELECT 1
+      FROM enterprise_memberships em
+      WHERE em.tenant_id = caller.tenant_id
+        AND caller.account_id IS NOT NULL
+        AND em.account_id = caller.account_id
+        AND em.status <> 'active'
   )`
 
 	lookupCtx, cancel := withBoundedInLockLookupTimeout(ctx)
@@ -144,6 +167,21 @@ JOIN actors caller
 WHERE reg.tenant_id = $1
   AND reg.actor_id = ANY($4::text[])
   AND reg.status = 'active'
+  AND NOT EXISTS (
+      SELECT 1
+      FROM enterprise_memberships em
+      WHERE em.tenant_id = caller.tenant_id
+        AND em.actor_id = caller.id
+        AND em.status <> 'active'
+  )
+  AND NOT EXISTS (
+      SELECT 1
+      FROM enterprise_memberships em
+      WHERE em.tenant_id = caller.tenant_id
+        AND caller.account_id IS NOT NULL
+        AND em.account_id = caller.account_id
+        AND em.status <> 'active'
+  )
   AND (
       reg.visibility_scope = 'workspace'
       OR reg.created_by_actor_id = caller.id
@@ -151,10 +189,29 @@ WHERE reg.tenant_id = $1
       OR EXISTS (
           SELECT 1
           FROM active_room_members caller_membership
+          JOIN rooms shared_room
+            ON shared_room.id = caller_membership.room_id
+           AND shared_room.tenant_id = reg.tenant_id
+           AND shared_room.parent_room_id IS NULL
+           AND shared_room.deleted_at IS NULL
+           AND shared_room.deletion_started_at IS NULL
+           AND (
+               coalesce(shared_room.side_chat_kind, '') <> 'btw'
+               OR shared_room.owner_human_actor_id = caller.id
+           )
           JOIN active_room_members agent_membership
-            ON agent_membership.room_id = caller_membership.room_id
+            ON agent_membership.room_id = shared_room.id
+           AND agent_membership.tenant_id = reg.tenant_id
            AND agent_membership.actor_id = reg.actor_id
           WHERE caller_membership.actor_id = caller.id
+            AND caller_membership.tenant_id = reg.tenant_id
+            AND room_actor_participating(shared_room.id, caller.id)
+            AND room_actor_participating(shared_room.id, reg.actor_id)
+            AND (
+                reg.agent_type <> 'anotherme'
+                OR reg.represented_human_actor_id IS NULL
+                OR room_actor_participating(shared_room.id, reg.represented_human_actor_id)
+            )
       )
   )`
 
@@ -220,6 +277,21 @@ CROSS JOIN auth_agent_ids
 WHERE wi.tenant_id = $1
   AND wi.id = ANY($4::text[])
   AND wi.archived_at IS NULL
+  AND NOT EXISTS (
+      SELECT 1
+      FROM enterprise_memberships em
+      WHERE em.tenant_id = caller.tenant_id
+        AND em.actor_id = caller.id
+        AND em.status <> 'active'
+  )
+  AND NOT EXISTS (
+      SELECT 1
+      FROM enterprise_memberships em
+      WHERE em.tenant_id = caller.tenant_id
+        AND caller.account_id IS NOT NULL
+        AND em.account_id = caller.account_id
+        AND em.status <> 'active'
+  )
   AND ` + taskVisibilitySQL("wi", "caller.id", "auth_agent_ids.ids")
 
 	lookupCtx, cancel := withBoundedInLockLookupTimeout(ctx)
