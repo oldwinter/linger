@@ -23,37 +23,13 @@ import {
 } from "@hugeicons/core-free-icons";
 import Layers01Icon from "@hugeicons/core-free-icons/Layers01Icon";
 
-import type { IconSvgElement } from "@/components/ui/icon";
-import type { Message } from "@/i18n/messages";
-
 import { settingsIaMessages as ia } from "../settings-ia-lingerx.messages";
 import { settingsMessages } from "../settings.messages";
+import type {
+  SettingsNavGroupSchema,
+  SettingsNavItemSchema,
+} from "./settings-nav-modes";
 import { settingsToolsMessages as tm } from "./settings-tools.messages";
-
-export interface SettingsNavItemSchema {
-  readonly icon: IconSvgElement;
-  readonly label: Message<string>;
-  readonly to: string;
-  /** Optional bilingual keywords to enrich inline Settings search. */
-  readonly keywords?: readonly string[];
-  /** When true, marks the item active for nested child paths (e.g. `/settings/tools/*`). */
-  readonly matchSubpaths?: boolean;
-  /** When true, only shown in the sidebar inside the LingerX Desktop shell. */
-  readonly desktopOnly?: boolean;
-  /**
-   * When set, this legacy route stays indexed for search, Cmd+K derivation,
-   * and deep links while folding under its converged parent item in the
-   * 4-group Settings sidebar.
-   */
-  readonly foldedInto?: string;
-}
-
-export interface SettingsNavGroupSchema {
-  readonly id: "core" | "extensions" | "devices" | "system" | "enterprise";
-  /** Omit for the ungrouped top core block. */
-  readonly label?: Message<string>;
-  readonly items: readonly SettingsNavItemSchema[];
-}
 
 export function isPrimarySettingsSidebarItem(
   item: SettingsNavItemSchema,
@@ -79,15 +55,12 @@ export const SETTINGS_NAV_GROUPS: readonly SettingsNavGroupSchema[] = [
           "account",
           "appearance",
           "theme",
-          "palette",
-          "botanical",
           "language",
           "notifications",
           "sub-session",
           "\u4e2a\u4eba\u8d44\u6599",
           "\u5916\u89c2",
           "\u4e3b\u9898",
-          "\u8272\u677f",
           "\u8bed\u8a00",
           "\u901a\u77e5",
           "\u5b50\u4f1a\u8bdd",
@@ -458,5 +431,7 @@ export {
   resolveEngineeringSiblingTabs,
   SETTINGS_ENTERPRISE_ITEM_SCHEMA,
   SETTINGS_EVERYDAY_NAV_GROUPS,
+  type SettingsNavGroupSchema,
+  type SettingsNavItemSchema,
   type SettingsSiblingTabDescriptor,
 } from "./settings-nav-modes";

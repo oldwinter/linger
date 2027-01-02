@@ -10,12 +10,37 @@ import {
   UserIcon,
 } from "@hugeicons/core-free-icons";
 
+import type { IconSvgElement } from "@/components/ui/icon";
 import { interfaceLayoutMessages as lm } from "@/features/rooms/interface-mode/interface-layout.messages";
 import type { Message } from "@/i18n/messages";
 
 import { settingsIaMessages as ia } from "../settings-ia-lingerx.messages";
 import { settingsMessages } from "../settings.messages";
-import type { SettingsNavItemSchema } from "./settings-nav-schema";
+
+export interface SettingsNavItemSchema {
+  readonly icon: IconSvgElement;
+  readonly label: Message<string>;
+  readonly to: string;
+  /** Optional bilingual keywords to enrich inline Settings search. */
+  readonly keywords?: readonly string[];
+  /** When true, marks the item active for nested child paths (e.g. `/settings/tools/*`). */
+  readonly matchSubpaths?: boolean;
+  /** When true, only shown in the sidebar inside the LingerX Desktop shell. */
+  readonly desktopOnly?: boolean;
+  /**
+   * When set, this legacy route stays indexed for search, Cmd+K derivation,
+   * and deep links while folding under its converged parent item in the
+   * 4-group Settings sidebar.
+   */
+  readonly foldedInto?: string;
+}
+
+export interface SettingsNavGroupSchema {
+  readonly id: "core" | "extensions" | "devices" | "system" | "enterprise";
+  /** Omit for the ungrouped top core block. */
+  readonly label?: Message<string>;
+  readonly items: readonly SettingsNavItemSchema[];
+}
 
 export interface SettingsSiblingTabDescriptor {
   readonly active: boolean;

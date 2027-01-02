@@ -5,7 +5,7 @@ import {
   Search01Icon,
 } from "@hugeicons/core-free-icons";
 import { lazy, type ReactNode, Suspense, useState } from "react";
-import { Link, useParams, useSearchParams } from "react-router";
+import { Link, useParams } from "react-router";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
@@ -27,6 +27,7 @@ import {
   type ExtensionsHubTab,
   parseExtensionsHubTab,
   resolveExtensionsHubSection,
+  useExtensionsHubSearchParams,
   useExtensionsHubSummary,
 } from "./extensions-hub-tabs";
 import { getVisibleSettingsTools } from "./tools-registry";
@@ -308,10 +309,13 @@ export function ExtensionsHubPage() {
   const t = useT();
   const tenantId = requireRoomRouteParam(useParams().tenantId, "Tenant");
   const coreModules = useCoreModules();
-  const [searchParams, setSearchParams] = useSearchParams();
   const externalConnectorsEnabled = coreModules.isEnabled(
     "external-connectors",
   );
+  const [searchParams, setSearchParams] = useExtensionsHubSearchParams({
+    externalConnectorsEnabled,
+    hydrated: coreModules.hydrated,
+  });
   const activeTab = resolveExtensionsHubSection(searchParams, {
     externalConnectorsEnabled,
   });

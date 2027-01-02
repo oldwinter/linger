@@ -7,7 +7,14 @@ import {
   Wrench01Icon,
 } from "@hugeicons/core-free-icons";
 import { useQuery } from "@tanstack/react-query";
-import { Component, type ErrorInfo, type ReactNode, useMemo } from "react";
+import {
+  Component,
+  type ErrorInfo,
+  type ReactNode,
+  useEffect,
+  useMemo,
+} from "react";
+import { useSearchParams } from "react-router";
 
 import { Button } from "@/components/ui/button";
 import { Icon, type IconSvgElement } from "@/components/ui/icon";
@@ -81,6 +88,46 @@ export function resolveExtensionsHubSection(
     return parseExtensionsHubTab(legacyTab, options);
   }
   return "enabled";
+}
+
+/**
+ * Reads Extensions Hub search params and canonicalizes legacy
+ * `/settings/extensions?tab=<section>` links into `?section=<section>` on
+ * mount (via replace) so subsequent inner `?tab=` interactions inside MCP,
+ * Skills, or Connected Apps never collide.
+ */
+export function useExtensionsHubSearchParams(options: {
+  readonly externalConnectorsEnabled: boolean;
+  readonly hydrated: boolean;
+}) {
+  const { externalConnectorsEnabled, hydrated } = options;
+  const [searchParams, setSearchParams] = useSearchParams();
+  useEffect(() => {
+    if (searchParams.get("section") !== null) return;
+    const legacyTab = searchParams.get("tab");
+    if (!legacyTab || !EXTENSIONS_TAB_SET.has(legacyTab)) return;
+    if (legacyTab === "connected-apps" && !hydrated) return;
+    const resolved = parseExtensionsHubTab(legacyTab, {
+      externalConnectorsEnabled,
+    });
+    setSearchParams(
+      (prev) => {
+        if (prev.get("section") !== null) return prev;
+        const currentLegacy = prev.get("tab");
+        if (!currentLegacy || !EXTENSIONS_TAB_SET.has(currentLegacy)) {
+          return prev;
+        }
+        const next = new URLSearchParams(prev);
+        next.delete("tab");
+        if (resolved !== "enabled") {
+          next.set("section", resolved);
+        }
+        return next;
+      },
+      { replace: true },
+    );
+  }, [externalConnectorsEnabled, hydrated, searchParams, setSearchParams]);
+  return [searchParams, setSearchParams] as const;
 }
 
 function buildEnabledCategories(

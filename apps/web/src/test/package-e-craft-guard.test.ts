@@ -391,10 +391,8 @@ describe("Package E (Slice E1) - Craft, IA, #2165 & Extensions Hub guardrails", 
       waitFor(() =>
         expect(screen.getByTestId("loc")).toHaveTextContent(expected),
       );
-    renderExtensionsRoute(
-      runtime,
-      `/t/${TENANT}/settings/extensions?section=mcp`,
-    );
+    renderExtensionsRoute(runtime, `/t/${TENANT}/settings/extensions?tab=mcp`);
+    await assertLoc(`/t/${TENANT}/settings/extensions?section=mcp`);
     fireEvent.click(await screen.findByRole("tab", { name: "By Agent" }));
     await assertLoc(`/t/${TENANT}/settings/extensions?section=mcp&tab=agents`);
     expect(screen.getByTestId("settings-mcp-page")).toBeVisible();
