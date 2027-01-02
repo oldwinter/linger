@@ -5,6 +5,7 @@ import {
   render,
   screen,
   waitFor,
+  within,
 } from "@testing-library/react";
 import { MemoryRouter, Route, Routes } from "react-router";
 import { describe, expect, it, vi } from "vitest";
@@ -1601,6 +1602,480 @@ describe("ChannelsSettingsPage", () => {
 
     expect(
       await screen.findByText("Confirmer sur votre appareil"),
+    ).toBeVisible();
+  });
+
+  it("preserves live QR on unsafe-URL poll responses and stops polling with Refresh after 5 invalid polls (P1-A Poll)", async () => {
+    vi.useFakeTimers();
+    try {
+      let pollCount = 0;
+      const api = {
+        GET: vi.fn(async (path: string) => {
+          if (path === "/v0/channels/pairings/{pairingId}") {
+            pollCount += 1;
+            return {
+              data: {
+                pairing_id: "pair_p1a_poll",
+                provider: "wechat",
+                status: "waiting_browser",
+                challenge: { type: "url", value: "javascript:alert(1)" },
+              },
+            };
+          }
+          return {
+            data: {
+              available: true,
+              supported_providers: ["wechat"],
+              plugins: [
+                {
+                  id: "wechat",
+                  name: "WeChat",
+                  pairing_hint: "scan",
+                  capabilities: ["text"],
+                  max_text_chars: 3800,
+                },
+              ],
+              bindings: [],
+            },
+          };
+        }),
+        POST: vi.fn(async () => ({
+          data: {
+            pairing_id: "pair_p1a_poll",
+            provider: "wechat",
+            status: "waiting_scan",
+            qr_code_url: "https://ilinkai.weixin.qq.com/qr/live-safe",
+          },
+        })),
+      };
+
+      renderPage(api);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      fireEvent.click(screen.getByRole("switch", { name: "Use WeChat" }));
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+
+      expect(
+        screen.getByRole("img", { name: "WeChat pairing QR code" }),
+      ).toBeVisible();
+
+      // Polls #1..#4 preserve the live QR code.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1_600);
+      });
+      expect(pollCount).toBe(1);
+      expect(
+        screen.getByRole("img", { name: "WeChat pairing QR code" }),
+      ).toBeVisible();
+
+      for (let i = 2; i <= 4; i += 1) {
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(3_100);
+        });
+        expect(pollCount).toBe(i);
+        expect(
+          screen.getByRole("img", { name: "WeChat pairing QR code" }),
+        ).toBeVisible();
+      }
+
+      // Poll #5 stops polling cleanly and exposes Refresh recovery.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(3_100);
+      });
+      expect(pollCount).toBe(5);
+      expect(
+        screen.getByText("Pairing failed. Refresh the QR code to try again."),
+      ).toBeVisible();
+      expect(
+        screen.getByRole("button", { name: "Refresh QR code" }),
+      ).toBeVisible();
+
+      // Confirm polling has stopped (no infinite polling).
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(10_000);
+      });
+      expect(pollCount).toBe(5);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("rejects unsafe URL init payloads with sanitized error, Refresh button, and zero links (P1-A Init)", async () => {
+    const unsafeInitPayloads = [
+      {
+        pairing_id: "p_js",
+        provider: "wechat",
+        status: "waiting_browser",
+        challenge: { type: "url", value: "javascript:alert(1)" },
+      },
+      {
+        pairing_id: "p_http",
+        provider: "wechat",
+        status: "waiting_browser",
+        challenge: { type: "url", value: "http://example.com/auth" },
+      },
+      {
+        pairing_id: "p_data_standalone",
+        provider: "wechat",
+        status: "waiting_action",
+        challenge: {
+          type: "view",
+          components: [
+            {
+              type: "link",
+              value: "data:text/html,<script>alert(1)</script>",
+            },
+          ],
+        },
+      },
+      {
+        pairing_id: "p_data_with_notice",
+        provider: "wechat",
+        status: "waiting_action",
+        challenge: {
+          type: "view",
+          components: [
+            { type: "notice", label: "Continue in browser" },
+            {
+              type: "link",
+              value: "data:text/html,<script>alert(1)</script>",
+            },
+          ],
+        },
+      },
+    ];
+
+    for (const payload of unsafeInitPayloads) {
+      const api = {
+        GET: vi.fn(async () => ({
+          data: {
+            available: true,
+            supported_providers: ["wechat"],
+            plugins: [
+              {
+                id: "wechat",
+                name: "WeChat",
+                pairing_hint: "scan",
+                capabilities: ["text"],
+                max_text_chars: 3800,
+              },
+            ],
+            bindings: [],
+          },
+        })),
+        POST: vi.fn(async () => ({ data: payload })),
+      };
+
+      const view = renderPage(api);
+      const toggle = await screen.findByRole("switch", { name: "Use WeChat" });
+      await waitFor(() => expect(toggle).toBeEnabled());
+      fireEvent.click(toggle);
+
+      const dialog = await screen.findByRole("dialog", {
+        name: "Connect WeChat",
+      });
+      expect(
+        await within(dialog).findByText(
+          "Pairing failed. Refresh the QR code to try again.",
+        ),
+      ).toBeVisible();
+      expect(
+        within(dialog).getByRole("button", { name: "Refresh QR code" }),
+      ).toBeVisible();
+      expect(dialog.querySelectorAll("a[href]")).toHaveLength(0);
+      view.unmount();
+    }
+  });
+
+  it("rejects need_verify_code notice-only views on Init and preserves live QR on Poll (P1-B)", async () => {
+    const noticeOnlyVerify = {
+      pairing_id: "pair_p1b_notice",
+      provider: "wechat",
+      status: "need_verify_code",
+      challenge: {
+        type: "view",
+        components: [{ type: "notice", label: "Check your device." }],
+      },
+    };
+
+    const initApi = {
+      GET: vi.fn(async () => ({
+        data: {
+          available: true,
+          supported_providers: ["wechat"],
+          plugins: [
+            {
+              id: "wechat",
+              name: "WeChat",
+              pairing_hint: "scan",
+              capabilities: ["text"],
+              max_text_chars: 3800,
+            },
+          ],
+          bindings: [],
+        },
+      })),
+      POST: vi.fn(async () => ({ data: noticeOnlyVerify })),
+    };
+
+    const initView = renderPage(initApi);
+    const toggle = await screen.findByRole("switch", { name: "Use WeChat" });
+    await waitFor(() => expect(toggle).toBeEnabled());
+    fireEvent.click(toggle);
+
+    expect(
+      await screen.findByText(
+        "Pairing failed. Refresh the QR code to try again.",
+      ),
+    ).toBeVisible();
+    expect(
+      screen.getByRole("button", { name: "Refresh QR code" }),
+    ).toBeVisible();
+    initView.unmount();
+
+    vi.useFakeTimers();
+    try {
+      let pollCount = 0;
+      const pollApi = {
+        GET: vi.fn(async (path: string) => {
+          if (path === "/v0/channels/pairings/{pairingId}") {
+            pollCount += 1;
+            return { data: noticeOnlyVerify };
+          }
+          return {
+            data: {
+              available: true,
+              supported_providers: ["wechat"],
+              plugins: [
+                {
+                  id: "wechat",
+                  name: "WeChat",
+                  pairing_hint: "scan",
+                  capabilities: ["text"],
+                  max_text_chars: 3800,
+                },
+              ],
+              bindings: [],
+            },
+          };
+        }),
+        POST: vi.fn(async () => ({
+          data: {
+            pairing_id: "pair_p1b_notice",
+            provider: "wechat",
+            status: "waiting_scan",
+            qr_code_url: "https://ilinkai.weixin.qq.com/qr/p1b-live",
+          },
+        })),
+      };
+
+      renderPage(pollApi);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      fireEvent.click(screen.getByRole("switch", { name: "Use WeChat" }));
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(
+        screen.getByRole("img", { name: "WeChat pairing QR code" }),
+      ).toBeVisible();
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1_600);
+      });
+      expect(pollCount).toBe(1);
+      expect(
+        screen.getByRole("img", { name: "WeChat pairing QR code" }),
+      ).toBeVisible();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("rejects whitespace select and unlabeled confirm options on Init and preserves live QR on Poll (P1-C)", async () => {
+    const brokenChoicePayloads = [
+      {
+        pairing_id: "pair_p1c_select",
+        provider: "wechat",
+        status: "waiting_action",
+        challenge: {
+          type: "view",
+          components: [
+            {
+              type: "select",
+              label: "Workspace",
+              options: [{ value: "   ", label: "Blank Workspace" }],
+            },
+          ],
+        },
+      },
+      {
+        pairing_id: "pair_p1c_confirm",
+        provider: "wechat",
+        status: "waiting_action",
+        challenge: {
+          type: "view",
+          components: [
+            {
+              type: "confirm",
+              label: "Approve login?",
+              options: [{ value: "   " }],
+            },
+          ],
+        },
+      },
+    ];
+
+    for (const payload of brokenChoicePayloads) {
+      const api = {
+        GET: vi.fn(async () => ({
+          data: {
+            available: true,
+            supported_providers: ["wechat"],
+            plugins: [
+              {
+                id: "wechat",
+                name: "WeChat",
+                pairing_hint: "scan",
+                capabilities: ["text"],
+                max_text_chars: 3800,
+              },
+            ],
+            bindings: [],
+          },
+        })),
+        POST: vi.fn(async () => ({ data: payload })),
+      };
+
+      const view = renderPage(api);
+      const toggle = await screen.findByRole("switch", { name: "Use WeChat" });
+      await waitFor(() => expect(toggle).toBeEnabled());
+      fireEvent.click(toggle);
+
+      const dialog = await screen.findByRole("dialog", {
+        name: "Connect WeChat",
+      });
+      expect(
+        await within(dialog).findByText(
+          "Pairing failed. Refresh the QR code to try again.",
+        ),
+      ).toBeVisible();
+      expect(
+        within(dialog).getByRole("button", { name: "Refresh QR code" }),
+      ).toBeVisible();
+      expect(
+        within(dialog).queryByRole("button", { name: "Continue" }),
+      ).toBeNull();
+      view.unmount();
+    }
+
+    vi.useFakeTimers();
+    try {
+      let pollCount = 0;
+      const pollApi = {
+        GET: vi.fn(async (path: string) => {
+          if (path === "/v0/channels/pairings/{pairingId}") {
+            pollCount += 1;
+            return { data: brokenChoicePayloads[0] };
+          }
+          return {
+            data: {
+              available: true,
+              supported_providers: ["wechat"],
+              plugins: [
+                {
+                  id: "wechat",
+                  name: "WeChat",
+                  pairing_hint: "scan",
+                  capabilities: ["text"],
+                  max_text_chars: 3800,
+                },
+              ],
+              bindings: [],
+            },
+          };
+        }),
+        POST: vi.fn(async () => ({
+          data: {
+            pairing_id: "pair_p1c_select",
+            provider: "wechat",
+            status: "waiting_scan",
+            qr_code_url: "https://ilinkai.weixin.qq.com/qr/p1c-live",
+          },
+        })),
+      };
+
+      renderPage(pollApi);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      fireEvent.click(screen.getByRole("switch", { name: "Use WeChat" }));
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(
+        screen.getByRole("img", { name: "WeChat pairing QR code" }),
+      ).toBeVisible();
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1_600);
+      });
+      expect(pollCount).toBe(1);
+      expect(
+        screen.getByRole("img", { name: "WeChat pairing QR code" }),
+      ).toBeVisible();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("rejects oversized 3000-byte QR payloads on Init with error and Refresh instead of a blank modal (P2-2)", async () => {
+    const api = {
+      GET: vi.fn(async () => ({
+        data: {
+          available: true,
+          supported_providers: ["wechat"],
+          plugins: [
+            {
+              id: "wechat",
+              name: "WeChat",
+              pairing_hint: "scan",
+              capabilities: ["text"],
+              max_text_chars: 3800,
+            },
+          ],
+          bindings: [],
+        },
+      })),
+      POST: vi.fn(async () => ({
+        data: {
+          pairing_id: "pair_p2_2_oversized_qr",
+          provider: "wechat",
+          status: "waiting_action",
+          challenge: {
+            type: "view",
+            components: [{ type: "qr", value: "q".repeat(3000) }],
+          },
+        },
+      })),
+    };
+
+    renderPage(api);
+    const toggle = await screen.findByRole("switch", { name: "Use WeChat" });
+    await waitFor(() => expect(toggle).toBeEnabled());
+    fireEvent.click(toggle);
+
+    expect(
+      await screen.findByText(
+        "Pairing failed. Refresh the QR code to try again.",
+      ),
+    ).toBeVisible();
+    expect(
+      screen.getByRole("button", { name: "Refresh QR code" }),
     ).toBeVisible();
   });
 });

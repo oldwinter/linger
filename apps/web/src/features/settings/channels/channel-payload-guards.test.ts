@@ -4,6 +4,8 @@ import {
   assertValidChannelBinding,
   buildPairedChannelTargets,
   hasRenderablePairingChallenge,
+  isRejectedPairingLink,
+  isRenderableQrValue,
   isValidChannelBinding,
   isValidChannelConfigureResponse,
   isValidChannelPairingSession,
@@ -12,6 +14,8 @@ import {
   normalizeChannelPlugins,
   normalizeSupportedProviders,
   normalizeTrimmedString,
+  safePairingLink,
+  safePairingOptions,
 } from "./channel-payload-guards";
 
 describe("channel-payload-guards", () => {
@@ -261,12 +265,32 @@ describe("channel-payload-guards", () => {
       { id: "imc_1", provider: "discord" },
       { id: "imc_1", provider: "discord", enabled: "false" },
       { id: "imc_1", provider: "discord", enabled: 0 },
+      {
+        id: "imc_1",
+        provider: "discord",
+        enabled: true,
+        runtime_status: 12345,
+      },
+      { id: "imc_1", provider: "discord", enabled: true, runtime_status: null },
+      { id: "imc_1", provider: "discord", enabled: true, created_at: {} },
+      { id: "imc_1", provider: "discord", enabled: true, updated_at: 42 },
     ]) {
       expect(isValidChannelBinding(invalid)).toBe(false);
       expect(() => assertValidChannelBinding(invalid)).toThrow(
         "Invalid channel binding response",
       );
     }
+
+    expect(
+      isValidChannelBinding({
+        id: "imc_3",
+        provider: "discord",
+        enabled: true,
+        runtime_status: "connected",
+        created_at: "2026-01-01T00:00:00Z",
+        updated_at: "2026-01-02T00:00:00Z",
+      }),
+    ).toBe(true);
   });
 
   it("rejects waiting pairing sessions lacking renderable challenge content while accepting valid sessions", () => {
@@ -410,6 +434,349 @@ describe("channel-payload-guards", () => {
               type: "confirm",
               options: [{ label: "Allow", value: "allow" }],
             },
+          ],
+        },
+      } as never),
+    ).toBe(true);
+  });
+
+  it("rejects unsafe pairing URLs in legacy url challenges and view components (P1-A)", () => {
+    const currentHost = "app.linger.example";
+    const unsafeLinks: unknown[] = [
+      "javascript:alert(1)",
+      "http://example.com/auth",
+      "data:text/html,<script>alert(1)</script>",
+      "//evil.example/auth",
+      "https://user:pass@evil.example/auth",
+      "https://good.example\\@evil.example/auth",
+      "https://evil.example/auth\n",
+      `https://${currentHost}/auth`,
+      123,
+      { href: "https://example.org/login" },
+    ];
+
+    for (const badLink of unsafeLinks) {
+      expect(safePairingLink(badLink, currentHost)).toBeUndefined();
+      expect(isRejectedPairingLink(badLink, undefined)).toBe(true);
+
+      // Legacy challenge.type === "url"
+      expect(
+        isValidChannelPairingSession(
+          {
+            pairing_id: "p_legacy_bad_url",
+            provider: "sample",
+            status: "waiting_browser",
+            challenge: { type: "url", value: badLink },
+          },
+          currentHost,
+        ),
+      ).toBe(false);
+
+      // Standalone link inside view.components
+      expect(
+        isValidChannelPairingSession(
+          {
+            pairing_id: "p_view_bad_url",
+            provider: "sample",
+            status: "waiting_action",
+            challenge: {
+              type: "view",
+              components: [{ type: "link", value: badLink }],
+            },
+          },
+          currentHost,
+        ),
+      ).toBe(false);
+
+      // Poisoned link bundled alongside a valid notice inside view.components
+      expect(
+        isValidChannelPairingSession(
+          {
+            pairing_id: "p_view_notice_and_bad_url",
+            provider: "sample",
+            status: "waiting_action",
+            challenge: {
+              type: "view",
+              components: [
+                { type: "notice", label: "Open the browser to continue" },
+                { type: "link", value: badLink },
+              ],
+            },
+          },
+          currentHost,
+        ),
+      ).toBe(false);
+    }
+
+    // Valid external HTTPS URLs (including surrounding whitespace) pass.
+    for (const validUrl of [
+      "https://example.org/login",
+      "  https://example.org/login?step=2  ",
+    ]) {
+      const parsed = safePairingLink(validUrl, currentHost);
+      expect(parsed?.hostname).toBe("example.org");
+      expect(isRejectedPairingLink(validUrl, parsed)).toBe(false);
+      expect(
+        isValidChannelPairingSession(
+          {
+            pairing_id: "p_ok_url",
+            provider: "sample",
+            status: "waiting_browser",
+            challenge: { type: "url", value: validUrl },
+          },
+          currentHost,
+        ),
+      ).toBe(true);
+      expect(
+        isValidChannelPairingSession(
+          {
+            pairing_id: "p_ok_view_url",
+            provider: "sample",
+            status: "waiting_action",
+            challenge: {
+              type: "view",
+              components: [
+                { type: "notice", label: "Continue in browser" },
+                { type: "link", value: validUrl },
+              ],
+            },
+          },
+          currentHost,
+        ),
+      ).toBe(true);
+    }
+  });
+
+  it("requires a submittable control for need_verify_code view challenges (P1-B)", () => {
+    for (const nonSubmittableView of [
+      [{ type: "notice", label: "Check your device" }],
+      [{ type: "qr", value: "https://example.org/qr" }],
+      [{ type: "link", value: "https://example.org/login" }],
+      [
+        { type: "notice", label: "Pick one" },
+        { type: "select", options: [{ value: "   ", label: "Blank" }] },
+      ],
+      [
+        { type: "notice", label: "Confirm" },
+        { type: "confirm", label: "Approve?", options: [] },
+      ],
+    ]) {
+      expect(
+        isValidChannelPairingSession({
+          pairing_id: "p_verify_dead_end",
+          provider: "wechat",
+          status: "need_verify_code",
+          challenge: { type: "view", components: nonSubmittableView },
+        }),
+      ).toBe(false);
+    }
+
+    for (const submittableSession of [
+      {
+        pairing_id: "p_verify_legacy",
+        provider: "wechat",
+        status: "need_verify_code",
+      },
+      {
+        pairing_id: "p_verify_input",
+        provider: "wechat",
+        status: "need_verify_code",
+        challenge: {
+          type: "view",
+          components: [{ type: "input", label: "Code" }],
+        },
+      },
+      {
+        pairing_id: "p_verify_select",
+        provider: "wechat",
+        status: "need_verify_code",
+        challenge: {
+          type: "view",
+          components: [
+            {
+              type: "select",
+              label: "Account",
+              options: [{ value: "acc_1", label: "Primary" }],
+            },
+          ],
+        },
+      },
+      {
+        pairing_id: "p_verify_confirm",
+        provider: "wechat",
+        status: "need_verify_code",
+        challenge: {
+          type: "view",
+          components: [
+            {
+              type: "confirm",
+              label: "Trust this device?",
+              options: [{ value: "yes", label: "Approve" }],
+            },
+          ],
+        },
+      },
+    ]) {
+      expect(isValidChannelPairingSession(submittableSession)).toBe(true);
+    }
+  });
+
+  it("rejects whitespace or unlabeled select/confirm options and actionless confirms (P1-C)", () => {
+    expect(
+      safePairingOptions([
+        null,
+        { value: "   ", label: "Blank" },
+        { value: "", label: "Empty" },
+        { value: "   " },
+        { value: "ok" },
+        { value: "ok", label: "   " },
+        { value: "valid_label", label: "Allow" },
+        { value: "valid_i18n", translations: { de: "Bestaetigen" } },
+      ]),
+    ).toEqual([
+      { value: "valid_label", label: "Allow" },
+      { value: "valid_i18n", translations: { de: "Bestaetigen" } },
+    ]);
+
+    expect(
+      safePairingOptions([
+        { value: "dup" },
+        { value: "dup", label: "   " },
+        { value: "dup", label: "First valid" },
+        { value: "dup", label: "Second duplicate" },
+        { value: "  dup  ", label: "Padded opaque" },
+        { value: "  dup  ", label: "Padded duplicate" },
+      ]),
+    ).toEqual([
+      { value: "dup", label: "First valid" },
+      { value: "  dup  ", label: "Padded opaque" },
+    ]);
+
+    for (const invalidComponents of [
+      [{ type: "select", options: [{ value: "   ", label: "Blank" }] }],
+      [{ type: "select", options: [{ value: "", label: "Empty" }] }],
+      [{ type: "select", options: [{ value: "   " }] }],
+      [{ type: "select", options: [{ value: "ok" }] }],
+      [{ type: "select", options: [{ value: "ok", label: "   " }] }],
+      [{ type: "confirm", label: "Approve?", options: [] }],
+      [{ type: "confirm", label: "Approve?", options: [{ value: "   " }] }],
+      [
+        {
+          type: "confirm",
+          label: "Approve?",
+          options: [{ value: "ok", label: "   " }],
+        },
+      ],
+      [
+        { type: "notice", label: "Select a workspace" },
+        { type: "select", options: [{ value: "   ", label: "Blank" }] },
+      ],
+      [
+        { type: "notice", label: "Confirm login" },
+        { type: "confirm", label: "Approve?", options: [{ value: "   " }] },
+      ],
+    ]) {
+      expect(
+        isValidChannelPairingSession({
+          pairing_id: "p_invalid_choice",
+          provider: "sample",
+          status: "waiting_action",
+          challenge: { type: "view", components: invalidComponents },
+        }),
+      ).toBe(false);
+    }
+
+    for (const validComponents of [
+      [
+        {
+          type: "select",
+          label: "Workspace",
+          options: [{ value: "ws_1", label: "Design" }],
+        },
+      ],
+      [
+        {
+          type: "confirm",
+          label: "Continue?",
+          options: [{ value: "ok", translations: { de: "Bestaetigen" } }],
+        },
+      ],
+    ]) {
+      expect(
+        isValidChannelPairingSession({
+          pairing_id: "p_valid_choice",
+          provider: "sample",
+          status: "waiting_action",
+          challenge: { type: "view", components: validComponents },
+        }),
+      ).toBe(true);
+    }
+  });
+
+  it("enforces the Version 40-M 2331 UTF-8 byte boundary for QR payloads (P2-2)", () => {
+    const ascii2331 = "a".repeat(2331);
+    const ascii2332 = "a".repeat(2332);
+    const utf8Bytes2331 = "\u4e2d".repeat(777);
+    const utf8Bytes2332 = `${"\u4e2d".repeat(777)}a`;
+
+    expect(isRenderableQrValue(ascii2331)).toBe(true);
+    expect(isRenderableQrValue(utf8Bytes2331)).toBe(true);
+    expect(isRenderableQrValue(ascii2332)).toBe(false);
+    expect(isRenderableQrValue(utf8Bytes2332)).toBe(false);
+    expect(isRenderableQrValue("x".repeat(3000))).toBe(false);
+    expect(isRenderableQrValue("   ")).toBe(false);
+
+    expect(
+      isValidChannelPairingSession({
+        pairing_id: "p_qr_max_ok",
+        provider: "wechat",
+        status: "waiting_scan",
+        qr_code_url: ascii2331,
+      }),
+    ).toBe(true);
+    expect(
+      isValidChannelPairingSession({
+        pairing_id: "p_qr_overflow",
+        provider: "wechat",
+        status: "waiting_scan",
+        qr_code_url: ascii2332,
+      }),
+    ).toBe(false);
+    expect(
+      isValidChannelPairingSession({
+        pairing_id: "p_qr_view_overflow",
+        provider: "wechat",
+        status: "waiting_action",
+        challenge: {
+          type: "view",
+          components: [{ type: "qr", value: "x".repeat(3000) }],
+        },
+      }),
+    ).toBe(false);
+    expect(
+      hasRenderablePairingChallenge({
+        pairing_id: "p_qr_mixed_overflow",
+        provider: "wechat",
+        status: "waiting_action",
+        challenge: {
+          type: "view",
+          components: [
+            { type: "notice", label: "Scan" },
+            { type: "qr", value: ascii2332 },
+          ],
+        },
+      } as never),
+    ).toBe(false);
+    expect(
+      hasRenderablePairingChallenge({
+        pairing_id: "p_qr_mixed_ok",
+        provider: "wechat",
+        status: "waiting_action",
+        challenge: {
+          type: "view",
+          components: [
+            { type: "notice", label: "Scan" },
+            { type: "qr", value: ascii2331 },
           ],
         },
       } as never),

@@ -1,4 +1,4 @@
-import { isRecord } from "@linger/service-kit";
+import { authorizationLink, isRecord } from "@linger/service-kit";
 import type { components } from "@linger/wire-contracts/teamhub-public/types";
 
 import { localExecutionBlocked } from "@/features/local-computer/local-plugin";
@@ -12,7 +12,11 @@ type IMChannelPairingChallengeResponse =
   components["schemas"]["IMChannelPairingChallengeResponse"];
 type IMChannelPairingComponent =
   components["schemas"]["IMChannelPairingComponent"];
+type IMChannelPairingOption = NonNullable<
+  IMChannelPairingComponent["options"]
+>[number];
 type IMChannelPairingSession = components["schemas"]["IMChannelPairingSession"];
+type PairingStatus = IMChannelPairingSession["status"];
 type IMChannelPlugin = components["schemas"]["IMChannelPlugin"];
 type IMChannelTestResponse = components["schemas"]["IMChannelTestResponse"];
 type LocalPluginChannel = NonNullable<
@@ -25,19 +29,18 @@ export interface ActiveChannelCodeState {
   readonly expiresAtIso: string;
 }
 
-const VALID_PAIRING_STATUSES: ReadonlySet<IMChannelPairingSession["status"]> =
-  new Set([
-    "waiting",
-    "waiting_action",
-    "waiting_browser",
-    "waiting_scan",
-    "scanned",
-    "need_verify_code",
-    "verify_code_blocked",
-    "confirmed",
-    "expired",
-    "failed",
-  ]);
+const VALID_PAIRING_STATUSES: ReadonlySet<PairingStatus> = new Set([
+  "waiting",
+  "waiting_action",
+  "waiting_browser",
+  "waiting_scan",
+  "scanned",
+  "need_verify_code",
+  "verify_code_blocked",
+  "confirmed",
+  "expired",
+  "failed",
+]);
 
 export interface PairingTarget {
   provider: string;
@@ -75,26 +78,32 @@ export interface BuildPairedChannelTargetsOptions {
   ) => boolean;
 }
 
-const AWAITING_CONFIRMATION_STATUSES: ReadonlySet<
-  IMChannelPairingSession["status"]
-> = new Set(["waiting", "waiting_scan", "scanned", "waiting_browser"]);
+const AWAITING_CONFIRMATION_STATUSES: ReadonlySet<PairingStatus> = new Set([
+  "waiting",
+  "waiting_scan",
+  "scanned",
+  "waiting_browser",
+]);
 
 /** Returns true while the pairing dialog should continue polling the server. */
 export function awaitingPairingConfirmation(
-  status: IMChannelPairingSession["status"] | undefined,
+  status: PairingStatus | undefined,
 ): boolean {
   return status !== undefined && AWAITING_CONFIRMATION_STATUSES.has(status);
 }
 
-const CHALLENGE_REQUIRED_PAIRING_STATUSES: ReadonlySet<
-  IMChannelPairingSession["status"]
-> = new Set([
-  "waiting",
-  "waiting_action",
-  "waiting_browser",
-  "waiting_scan",
-  "need_verify_code",
-]);
+const CHALLENGE_REQUIRED_PAIRING_STATUSES: ReadonlySet<PairingStatus> = new Set(
+  [
+    "waiting",
+    "waiting_action",
+    "waiting_browser",
+    "waiting_scan",
+    "need_verify_code",
+  ],
+);
+
+const MAX_PAIRING_QR_UTF8_BYTES = 2331;
+const utf8Encoder = new TextEncoder();
 
 /** Returns a trimmed string when the wire value is a string, else empty string. */
 export function normalizeTrimmedString(value: unknown): string {
@@ -108,6 +117,35 @@ export function nonEmptyString(value: unknown): string | undefined {
     : undefined;
 }
 
+/** Validates an external HTTPS pairing link against the current host. */
+export function safePairingLink(
+  value: unknown,
+  currentHost?: string,
+): URL | undefined {
+  const host =
+    currentHost ??
+    (typeof window !== "undefined" ? window.location?.hostname : undefined);
+  return authorizationLink(value, host);
+}
+
+/** Returns true when a raw pairing link value was present but rejected as unsafe. */
+export function isRejectedPairingLink(
+  rawValue: unknown,
+  safeUrl: URL | undefined,
+): boolean {
+  if (safeUrl || rawValue === undefined || rawValue === null) return false;
+  return typeof rawValue === "string" ? rawValue.length > 0 : true;
+}
+
+/** Returns true when a QR value fits qrcode-generator Version 40-M UTF-8 capacity. */
+export function isRenderableQrValue(value: unknown): boolean {
+  const text = nonEmptyString(value);
+  return (
+    text !== undefined &&
+    utf8Encoder.encode(text).byteLength <= MAX_PAIRING_QR_UTF8_BYTES
+  );
+}
+
 export interface ChannelBindingExpectation {
   readonly expectedProvider?: string;
   readonly expectedEnabled?: boolean;
@@ -118,24 +156,22 @@ export function isValidChannelBinding(
   raw: unknown,
   expected?: ChannelBindingExpectation,
 ): raw is IMChannelBinding {
-  if (!isRecord(raw)) return false;
-  if (nonEmptyString(raw.id) === undefined) return false;
+  if (!isRecord(raw) || typeof raw.enabled !== "boolean") return false;
   const provider = nonEmptyString(raw.provider);
-  if (provider === undefined) return false;
-  if (typeof raw.enabled !== "boolean") return false;
+  if (nonEmptyString(raw.id) === undefined || provider === undefined)
+    return false;
+  const optionalStrings = [raw.runtime_status, raw.created_at, raw.updated_at];
+  if (!optionalStrings.every((v) => v === undefined || typeof v === "string"))
+    return false;
   if (
     expected?.expectedProvider !== undefined &&
     provider.trim() !== expected.expectedProvider.trim()
-  ) {
+  )
     return false;
-  }
-  if (
-    expected?.expectedEnabled !== undefined &&
-    raw.enabled !== expected.expectedEnabled
-  ) {
-    return false;
-  }
-  return true;
+  return (
+    expected?.expectedEnabled === undefined ||
+    raw.enabled === expected.expectedEnabled
+  );
 }
 
 /** Returns a validated IMChannelBinding or throws on malformed PATCH payloads. */
@@ -143,9 +179,8 @@ export function assertValidChannelBinding(
   raw: unknown,
   expected?: ChannelBindingExpectation,
 ): IMChannelBinding {
-  if (!isValidChannelBinding(raw, expected)) {
+  if (!isValidChannelBinding(raw, expected))
     throw new Error("Invalid channel binding response");
-  }
   return raw;
 }
 
@@ -162,9 +197,8 @@ export function isValidChannelConfigureResponse(
   hasExistingBinding = false,
 ): raw is IMChannelPairingChallengeResponse {
   if (!isRecord(raw)) return false;
-  if (isRecord(raw.binding) && nonEmptyString(raw.binding.id) !== undefined) {
+  if (isRecord(raw.binding) && nonEmptyString(raw.binding.id) !== undefined)
     return true;
-  }
   return (
     hasExistingBinding &&
     raw.binding === undefined &&
@@ -179,41 +213,53 @@ export function isValidChannelRefreshCodeResponse(
   return isRecord(raw) && nonEmptyString(raw.pairing_code) !== undefined;
 }
 
-function hasPartText(part: IMChannelPairingComponent): boolean {
-  if (nonEmptyString(part.label) !== undefined) return true;
-  if (!isRecord(part.translations)) return false;
-  return Object.values(part.translations).some(
-    (entry) => nonEmptyString(entry) !== undefined,
-  );
-}
-
-function hasValidPartOptions(options: unknown): boolean {
+function hasPartText(part: {
+  label?: unknown;
+  translations?: unknown;
+}): boolean {
   return (
-    Array.isArray(options) &&
-    options.some((opt) => isRecord(opt) && typeof opt.value === "string")
+    nonEmptyString(part.label) !== undefined ||
+    (isRecord(part.translations) &&
+      Object.values(part.translations).some(
+        (e) => nonEmptyString(e) !== undefined,
+      ))
   );
 }
 
-function isRenderablePairingPart(part: IMChannelPairingComponent): boolean {
+/** Filters pairing select/confirm options to unique non-empty values with readable text. */
+export function safePairingOptions(options: unknown): IMChannelPairingOption[] {
+  if (!Array.isArray(options)) return [];
+  const seen = new Set<string>();
+  return options.filter((opt): opt is IMChannelPairingOption => {
+    if (!isRecord(opt) || !hasPartText(opt)) return false;
+    const value = nonEmptyString(opt.value);
+    if (value === undefined || seen.has(value)) return false;
+    seen.add(value);
+    return true;
+  });
+}
+
+function isSubmittablePairingPart(part: IMChannelPairingComponent): boolean {
+  if (part.type === "input") return true;
+  return (
+    (part.type === "select" || part.type === "confirm") &&
+    safePairingOptions(part.options).length > 0
+  );
+}
+
+function isRenderablePairingPart(
+  part: IMChannelPairingComponent,
+  currentHost?: string,
+): boolean {
   switch (part.type) {
     case "qr":
-      return nonEmptyString(part.value) !== undefined;
+      return isRenderableQrValue(part.value);
     case "link":
-      return (
-        part.value !== undefined &&
-        part.value !== null &&
-        (typeof part.value !== "string" || part.value.trim().length > 0)
-      );
+      return safePairingLink(part.value, currentHost) !== undefined;
     case "input":
-      return true;
     case "select":
-      return hasValidPartOptions(part.options);
     case "confirm":
-      return (
-        hasPartText(part) ||
-        nonEmptyString(part.value) !== undefined ||
-        hasValidPartOptions(part.options)
-      );
+      return isSubmittablePairingPart(part);
     case "notice":
       return hasPartText(part) || nonEmptyString(part.value) !== undefined;
     default:
@@ -246,9 +292,8 @@ export function pairingPartsFor(
     challenge.value !== undefined &&
     challenge.value !== null &&
     (typeof challenge.value !== "string" || challenge.value.trim().length > 0)
-  ) {
+  )
     parts.push({ type: "link", value: challenge.value });
-  }
   if (status === "need_verify_code") parts.push({ type: "input" });
   return parts;
 }
@@ -256,27 +301,50 @@ export function pairingPartsFor(
 /** Returns true when a pairing session exposes at least one renderable challenge part. */
 export function hasRenderablePairingChallenge(
   session: IMChannelPairingSession,
+  currentHost?: string,
 ): boolean {
-  return pairingPartsFor(session).some(isRenderablePairingPart);
+  const parts = pairingPartsFor(session);
+  if (parts.length === 0) return false;
+  const hasRejectedLink = parts.some(
+    (p) =>
+      p.type === "link" &&
+      isRejectedPairingLink(p.value, safePairingLink(p.value, currentHost)),
+  );
+  const hasOverflowQr = parts.some(
+    (p) =>
+      p.type === "qr" &&
+      nonEmptyString(p.value) !== undefined &&
+      !isRenderableQrValue(p.value),
+  );
+  if (hasRejectedLink || hasOverflowQr) return false;
+  const hasSubmittable = parts.some(isSubmittablePairingPart);
+  const hasBrokenChoice = parts.some(
+    (p) =>
+      (p.type === "select" || p.type === "confirm") &&
+      safePairingOptions(p.options).length === 0,
+  );
+  if (hasBrokenChoice && !hasSubmittable) return false;
+  if (session.status === "need_verify_code") return hasSubmittable;
+  return parts.some((p) => isRenderablePairingPart(p, currentHost));
 }
 
 /** Validates IMChannelPairingSession payloads across init, polling, and verify-code. */
 export function isValidChannelPairingSession(
   raw: unknown,
+  currentHost?: string,
 ): raw is IMChannelPairingSession {
   if (
     !isRecord(raw) ||
     nonEmptyString(raw.pairing_id) === undefined ||
     typeof raw.status !== "string" ||
     !VALID_PAIRING_STATUSES.has(raw.status as IMChannelPairingSession["status"])
-  ) {
+  )
     return false;
-  }
   const session = raw as unknown as IMChannelPairingSession;
-  if (CHALLENGE_REQUIRED_PAIRING_STATUSES.has(session.status)) {
-    return hasRenderablePairingChallenge(session);
-  }
-  return true;
+  return (
+    !CHALLENGE_REQUIRED_PAIRING_STATUSES.has(session.status) ||
+    hasRenderablePairingChallenge(session, currentHost)
+  );
 }
 
 /** Extracts an active pairing code record when both binding ID and code are valid. */
@@ -371,29 +439,23 @@ export function buildPairedChannelTargets(
       ...(plugin?.icon_svg ? { icon: plugin.icon_svg } : {}),
     });
   }
-  for (const rawComputer of Array.isArray(opts.computers)
-    ? opts.computers
-    : []) {
+  const computers = Array.isArray(opts.computers) ? opts.computers : [];
+  for (const rawComputer of computers) {
     if (!isRecord(rawComputer)) continue;
     const computer = rawComputer as unknown as TeamHubLocalComputer;
     const computerId = nonEmptyString(computer.computer_id);
     if (!computerId || computer.status !== "online") continue;
-    for (const plugin of Array.isArray(computer.local_plugins)
+    const localPlugins = Array.isArray(computer.local_plugins)
       ? computer.local_plugins
-      : []) {
+      : [];
+    for (const plugin of localPlugins) {
       if (!isRecord(plugin)) continue;
       const pluginId = nonEmptyString(plugin.id);
       const fingerprint = nonEmptyString(plugin.fingerprint);
-      if (
-        !pluginId ||
-        !fingerprint ||
-        localExecutionBlocked(computer, plugin)
-      ) {
+      if (!pluginId || !fingerprint || localExecutionBlocked(computer, plugin))
         continue;
-      }
-      for (const channel of Array.isArray(plugin.channels)
-        ? plugin.channels
-        : []) {
+      const channels = Array.isArray(plugin.channels) ? plugin.channels : [];
+      for (const channel of channels) {
         if (!isRecord(channel)) continue;
         const channelId = nonEmptyString(channel.id);
         if (!channelId || !opts.canPairLocalChannel(plugin, channel)) continue;
