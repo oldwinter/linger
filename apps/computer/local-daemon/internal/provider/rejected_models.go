@@ -33,6 +33,7 @@ type RejectedModels struct {
 	customFingerprints  map[string]func() string
 	checkedFingerprints map[string]func() (string, bool)
 	generations         map[string]uint64
+	mutationRevs        map[string]uint64
 	switchLineages      map[string]rejectedSwitchLineage
 	rejected            map[string]map[string]modelRejection
 }
@@ -46,9 +47,21 @@ type RejectionSnapshot struct {
 	Generation   uint64
 }
 
+// ObservedRuntimeFingerprint holds a single off-lock credential fingerprint
+// sample paired with the rejection generation and monotonic mutation revision
+// observed before the sample.
+type ObservedRuntimeFingerprint struct {
+	Fingerprint  string
+	Inconclusive bool
+	GenBefore    uint64
+	RevBefore    uint64
+	Configured   bool
+}
+
 type modelRejection struct {
 	at          time.Time
 	fingerprint string
+	rev         uint64
 }
 
 // NewRejectedModels fingerprints each Runtime's login by the metadata of its
@@ -71,6 +84,7 @@ func NewRejectedModels(credentialFiles map[string]string) *RejectedModels {
 		customFingerprints:  make(map[string]func() string),
 		checkedFingerprints: make(map[string]func() (string, bool)),
 		generations:         make(map[string]uint64),
+		mutationRevs:        make(map[string]uint64),
 		switchLineages:      make(map[string]rejectedSwitchLineage),
 	}
 }
@@ -113,32 +127,6 @@ func (r *RejectedModels) SetCheckedFingerprint(runtimeType string, fn func() (st
 		return
 	}
 	r.checkedFingerprints[runtimeType] = fn
-}
-
-// readFingerprintUnlocked invokes any registered fingerprint callback strictly
-// outside r.mu so slow Keychain / Orca IPC probes for one runtime never block
-// admission, filtering, or rejection checks for unrelated runtimes (e.g. Codex
-// or Claude). It returns the generation captured before the probe so callers
-// can validate atomicity under r.mu before mutating state.
-func (r *RejectedModels) readFingerprintUnlocked(runtimeType string) (fp string, inconclusive bool, genBefore uint64) {
-	r.mu.Lock()
-	checkedFn := r.checkedFingerprints[runtimeType]
-	customFn := r.customFingerprints[runtimeType]
-	defaultFn := r.fingerprint
-	genBefore = r.generations[runtimeType]
-	r.mu.Unlock()
-
-	if checkedFn != nil {
-		fp, inconclusive = checkedFn()
-		return fp, inconclusive, genBefore
-	}
-	if customFn != nil {
-		return customFn(), false, genBefore
-	}
-	if defaultFn != nil {
-		return defaultFn(runtimeType), false, genBefore
-	}
-	return "", false, genBefore
 }
 
 func (r *RejectedModels) generationMatchesStartLocked(runtimeType string, start RejectionSnapshot) bool {
@@ -275,7 +263,11 @@ func (r *RejectedModels) Reject(runtimeType, modelID string) {
 	if r.rejected[runtimeType] == nil {
 		r.rejected[runtimeType] = make(map[string]modelRejection)
 	}
-	r.rejected[runtimeType][modelID] = modelRejection{at: r.now(), fingerprint: fp}
+	if r.mutationRevs == nil {
+		r.mutationRevs = make(map[string]uint64)
+	}
+	r.mutationRevs[runtimeType]++
+	r.rejected[runtimeType][modelID] = modelRejection{at: r.now(), fingerprint: fp, rev: r.mutationRevs[runtimeType]}
 }
 
 // RejectIfCurrent records a model refusal using the operation's start-time
@@ -304,7 +296,11 @@ func (r *RejectedModels) RejectIfCurrent(runtimeType, modelID string, start Reje
 	if r.rejected[runtimeType] == nil {
 		r.rejected[runtimeType] = make(map[string]modelRejection)
 	}
-	r.rejected[runtimeType][modelID] = modelRejection{at: r.now(), fingerprint: start.Fingerprint}
+	if r.mutationRevs == nil {
+		r.mutationRevs = make(map[string]uint64)
+	}
+	r.mutationRevs[runtimeType]++
+	r.rejected[runtimeType][modelID] = modelRejection{at: r.now(), fingerprint: start.Fingerprint, rev: r.mutationRevs[runtimeType]}
 	return true
 }
 
@@ -346,130 +342,4 @@ func (r *RejectedModels) ReconcileOffered(runtimeType string, observedAt time.Ti
 	}
 	slices.Sort(reconciled)
 	return reconciled
-}
-
-type observedRuntimeFingerprint struct {
-	fingerprint  string
-	inconclusive bool
-	genBefore    uint64
-}
-
-// Filter returns the diagnostics without models the current login refused. A
-// known empty catalog remains empty; Agent Service must not refill it.
-// Fingerprint probes run strictly outside r.mu so one slow runtime never
-// stalls concurrent operations on unrelated runtimes.
-func (r *RejectedModels) Filter(diagnostics []RuntimeDiagnostic) []RuntimeDiagnostic {
-	filtered := append([]RuntimeDiagnostic(nil), diagnostics...)
-	if r == nil || len(filtered) == 0 {
-		return filtered
-	}
-	r.mu.Lock()
-	var runtimeTypes []string
-	seen := make(map[string]struct{}, len(filtered))
-	for _, diagnostic := range filtered {
-		if _, dup := seen[diagnostic.Type]; dup {
-			continue
-		}
-		if len(r.rejected[diagnostic.Type]) > 0 {
-			seen[diagnostic.Type] = struct{}{}
-			runtimeTypes = append(runtimeTypes, diagnostic.Type)
-		}
-	}
-	r.mu.Unlock()
-	if len(runtimeTypes) == 0 {
-		return filtered
-	}
-	observed := make(map[string]observedRuntimeFingerprint, len(runtimeTypes))
-	for _, rt := range runtimeTypes {
-		fp, inc, genBefore := r.readFingerprintUnlocked(rt)
-		observed[rt] = observedRuntimeFingerprint{
-			fingerprint:  fp,
-			inconclusive: inc,
-			genBefore:    genBefore,
-		}
-	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	for index, diagnostic := range filtered {
-		obs, hasObs := observed[diagnostic.Type]
-		if !hasObs {
-			continue
-		}
-		rejected := r.currentWithFingerprintLocked(diagnostic.Type, obs)
-		if len(rejected) == 0 {
-			continue
-		}
-		models := make([]RuntimeModel, 0, len(diagnostic.Models))
-		for _, model := range diagnostic.Models {
-			if !rejected[model.ID] {
-				models = append(models, model)
-			}
-		}
-		filtered[index].Models = models
-	}
-	return filtered
-}
-
-// Expire forgets refusals from an earlier login or past the time limit and
-// reports whether any model became selectable again.
-func (r *RejectedModels) Expire() bool {
-	if r == nil {
-		return false
-	}
-	r.mu.Lock()
-	runtimeTypes := make([]string, 0, len(r.rejected))
-	for runtimeType, entries := range r.rejected {
-		if len(entries) > 0 {
-			runtimeTypes = append(runtimeTypes, runtimeType)
-		}
-	}
-	r.mu.Unlock()
-	if len(runtimeTypes) == 0 {
-		return false
-	}
-	observed := make(map[string]observedRuntimeFingerprint, len(runtimeTypes))
-	for _, rt := range runtimeTypes {
-		fp, inc, genBefore := r.readFingerprintUnlocked(rt)
-		observed[rt] = observedRuntimeFingerprint{
-			fingerprint:  fp,
-			inconclusive: inc,
-			genBefore:    genBefore,
-		}
-	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	expired := false
-	for _, runtimeType := range runtimeTypes {
-		entries := r.rejected[runtimeType]
-		before := len(entries)
-		if before == 0 {
-			continue
-		}
-		expired = len(r.currentWithFingerprintLocked(runtimeType, observed[runtimeType])) < before || expired
-	}
-	return expired
-}
-
-func (r *RejectedModels) currentWithFingerprintLocked(runtimeType string, obs observedRuntimeFingerprint) map[string]bool {
-	entries := r.rejected[runtimeType]
-	if len(entries) == 0 {
-		return nil
-	}
-	// If generation advanced while reading the fingerprint off-lock, treat
-	// the off-lock fingerprint as inconclusive so we never expire entries
-	// belonging to the newer generation; TTL expiry still applies.
-	inconclusive := obs.inconclusive || r.generations[runtimeType] != obs.genBefore
-	now := r.now()
-	current := make(map[string]bool, len(entries))
-	for modelID, rejection := range entries {
-		if (!inconclusive && rejection.fingerprint != obs.fingerprint) || now.Sub(rejection.at) >= rejectedModelTTL {
-			delete(entries, modelID)
-			continue
-		}
-		current[modelID] = true
-	}
-	if len(entries) == 0 {
-		delete(r.rejected, runtimeType)
-	}
-	return current
 }

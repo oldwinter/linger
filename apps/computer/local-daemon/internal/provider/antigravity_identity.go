@@ -8,7 +8,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/native"
 	ws "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/workspace"
 )
 
@@ -145,29 +144,7 @@ type pinnedOperationIdentity struct {
 // PreserveInconclusiveIdentity carries a previous ready observation only
 // within the same login store. A confirmed store can lack a public account.
 func (d *RuntimeDiagnostic) PreserveInconclusiveIdentity(previous RuntimeDiagnostic) {
-	if !d.AccountIdentityInconclusive || previous.Status != "ready" || d.ExecutablePath != previous.ExecutablePath ||
-		d.Version != "" && previous.Version != "" && d.Version != previous.Version {
-		return
-	}
-	if d.Status == "error" {
-		*d = previous
-		d.AvailableCommands = native.CloneRuntimeCommands(previous.AvailableCommands)
-		d.authProbeDegraded, d.AccountIdentityInconclusive, d.AccountObservationCached = true, true, true
-		return
-	}
-	d.authProbeDegraded = true
-	if d.AntigravityLoginSource == "" {
-		d.AntigravityFileLogin = previous.AntigravityFileLogin
-		d.AntigravityLoginSource, d.AntigravityFileRetry = previous.AntigravityLoginSource, previous.AntigravityFileRetry
-	} else if d.AntigravityLoginSource != previous.AntigravityLoginSource {
-		return
-	}
-	if d.AccountEmail == "" && d.AccountKeyHash == "" && !d.AccountIdentityKnown {
-		d.AccountEmail, d.AccountKeyHash, d.AccountIdentityKnown = previous.AccountEmail, previous.AccountKeyHash, previous.AccountIdentityKnown
-	}
-	if len(d.AvailableCommands) == 0 && len(previous.AvailableCommands) > 0 {
-		d.AvailableCommands = native.CloneRuntimeCommands(previous.AvailableCommands)
-	}
+	preserveInconclusiveAntigravityIdentity(d, previous)
 }
 
 func (d *RuntimeDiagnostic) applyReadyIdentity(outcome runtimeProbeOutcome) {
@@ -755,6 +732,9 @@ func antigravityObservationAccepted(rawObserved, final []RuntimeDiagnostic, prob
 			return false
 		}
 	}
+	if curr.Status == "error" && (curr.authProbeTimedOut || curr.AccountIdentityInconclusive || isUnidentifiedAntigravityError(*curr)) {
+		return false
+	}
 	return true
 }
 
@@ -779,10 +759,10 @@ func withAntigravityObservationCached(result DiscoveryResult, cached bool) Disco
 		inst.AccountObservationCached = cached
 		installations["antigravity"] = inst
 	}
-	return DiscoveryResult{
-		Diagnostics:   diagnostics,
-		Installations: installations,
-	}
+	out := result
+	out.Diagnostics = diagnostics
+	out.Installations = installations
+	return out
 }
 
 // antigravityMonitorTracker tracks fresh Antigravity identity observations and
@@ -907,7 +887,13 @@ func antigravityObservedAccountConflicts(next []RuntimeDiagnostic, freshObservat
 		return false
 	}
 	curr := findRuntimeDiagnostic(next, "antigravity")
-	if curr == nil || curr.Status != "ready" || curr.AccountObservationCached {
+	if curr == nil || curr.AccountObservationCached {
+		return false
+	}
+	if curr.Status != "ready" {
+		if curr.Status == "error" && strings.TrimSpace(curr.AccountKeyHash) != "" {
+			return tracker.HasConflictingObservedAccount("antigravity", curr.AccountKeyHash)
+		}
 		return false
 	}
 	return tracker.HasConflictingObservedAccount("antigravity", curr.AccountKeyHash)
@@ -936,7 +922,11 @@ func notifyAntigravityAccountSwitch(
 		return true
 	}
 	if !antigravityDiagnosticAccountChanged(previous, next) {
-		return false
+		prev := findRuntimeDiagnostic(previous, "antigravity")
+		curr := findRuntimeDiagnostic(next, "antigravity")
+		if prev == nil || curr == nil || !antigravityIdentityConflictsWithPrevious(*prev, *curr) {
+			return false
+		}
 	}
 	if tracker != nil {
 		if curr := findRuntimeDiagnostic(next, "antigravity"); curr != nil &&

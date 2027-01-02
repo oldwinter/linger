@@ -80,6 +80,11 @@ type RuntimeDiagnostic struct {
 	// or Orca IPC timeout) so callers preserve the previously confirmed identity
 	// and never clear rejected models or wipe Daemon identity state.
 	AccountIdentityInconclusive bool `json:"-"`
+	// Local-only provenance fields for single-owner verification and executable
+	// withdrawal detection; never serialized on the wire.
+	AntigravityObservedFingerprint string `json:"-"`
+	AntigravityExecFingerprint     string `json:"-"`
+	AntigravityExecutableWithdrawn bool   `json:"-"`
 	// searchPath is the PATH this observation searched and executable the
 	// file it probed, so the monitor can notice an install or upgrade
 	// without a full discovery (changedInstallations).
@@ -189,9 +194,28 @@ func StripRuntimeCatalogDiagnosticCodes(observations []RuntimeDiagnostic) ([]Run
 }
 
 type DiscoveryResult struct {
-	PluginInventory *wire.PluginInventory
-	Diagnostics     []RuntimeDiagnostic
-	Installations   map[string]RuntimeDiagnostic
+	PluginInventory              *wire.PluginInventory
+	Diagnostics                  []RuntimeDiagnostic
+	Installations                map[string]RuntimeDiagnostic
+	AntigravitySourceOwnerGen    uint64 `json:"-"`
+	HasAntigravitySourceOwnerGen bool   `json:"-"`
+}
+
+// WithDiagnostics returns a copy of r with Diagnostics replaced and
+// Installations rebuilt while faithfully preserving PluginInventory and
+// Antigravity ownership generation metadata.
+func (r DiscoveryResult) WithDiagnostics(diagnostics []RuntimeDiagnostic) DiscoveryResult {
+	out := r
+	out.Diagnostics = diagnostics
+	out.Installations = InstallationsFromDiagnostics(diagnostics)
+	return out
+}
+
+// MergeDiscoveryResult merges additions into base while preserving base's
+// PluginInventory and Antigravity ownership generation metadata.
+func MergeDiscoveryResult(base DiscoveryResult, additions []RuntimeDiagnostic) DiscoveryResult {
+	merged := MergeRuntimeDiagnostics(base.Diagnostics, additions)
+	return base.WithDiagnostics(merged.Diagnostics)
 }
 
 type DiscoveryOptions struct {
@@ -867,6 +891,12 @@ func diagnoseCandidate(ctx context.Context, kind, protocol string, candidate exe
 		}
 	}
 	observation.executable, _ = os.Stat(candidate.canonical)
+	if kind == "antigravity" {
+		if inspected := localworkspace.InspectAntigravityExecutable(candidate.canonical, observation.ExecutableOverride); inspected.RegularFile {
+			observation.executable = inspected.Info
+			observation.AntigravityExecFingerprint = inspected.Fingerprint
+		}
+	}
 	reject := func(status, code, message string) RuntimeDiagnostic {
 		observation.Status = status
 		if status == "error" {
@@ -960,8 +990,7 @@ func diagnoseCandidate(ctx context.Context, kind, protocol string, candidate exe
 	if outcome.Status == "ready" {
 		observation.applyReadyIdentity(outcome)
 	} else {
-		observation.AccountEmail, observation.AccountKeyHash, observation.AccountIdentityKnown = "", "", false
-		observation.AccountIdentityInconclusive = outcome.accountIdentityInconclusive
+		observation.applyNonReadyIdentity(outcome)
 		observation.Error = &DiagnosticError{Code: outcome.Code, Message: outcome.Message}
 	}
 	// Catalogs use live protocol exchanges. Preserve a failed protocol/auth
