@@ -227,4 +227,96 @@ describe("CrystalStore compaction hysteresis and anchor cache", () => {
     expect(bounded.materials()).toEqual([large]);
     expect(statSync(ledger).size).toBeLessThanOrEqual(budget);
   });
+
+  it("never drops a newer legal row in favor of an older smaller row during watermark compaction", async () => {
+    const oldTiny = sampleMaterial("ref-old-tiny", "a");
+    const newLarge = sampleMaterial("ref-new-large", "b".repeat(390));
+    const oldTinyBytes = Buffer.byteLength(
+      JSON.stringify(oldTiny) + "\n",
+      "utf8",
+    );
+    const newLargeBytes = Buffer.byteLength(
+      JSON.stringify(newLarge) + "\n",
+      "utf8",
+    );
+    // Budget fits newLarge (with 20B margin) while the 80% watermark is smaller than newLarge
+    // but still large enough to fit oldTiny.
+    const budget = newLargeBytes + 20;
+    const lowWatermark = Math.floor(budget * 0.8);
+    expect(oldTinyBytes).toBeLessThanOrEqual(lowWatermark);
+    expect(newLargeBytes).toBeGreaterThan(lowWatermark);
+    expect(newLargeBytes).toBeLessThanOrEqual(budget);
+    expect(oldTinyBytes + newLargeBytes).toBeGreaterThan(budget);
+
+    const bounded = new CrystalStore(
+      root,
+      { tenantId: "tenant-hyst", accountId: "mat-mixed-empty" },
+      { maxMaterialsBytes: budget },
+    );
+    await bounded.locked(() => undefined);
+    const ledger = join(bounded.dir, "materials.jsonl");
+    writeFileSync(
+      ledger,
+      JSON.stringify(oldTiny) + "\n" + JSON.stringify(newLarge) + "\n",
+      { mode: 0o600 },
+    );
+
+    // Calling addMaterials([]) or adding only duplicates must keep newLarge, never oldTiny.
+    await bounded.locked(() => bounded.addMaterials([]));
+    expect(bounded.materials()).toEqual([newLarge]);
+    expect(statSync(ledger).size).toBeLessThanOrEqual(budget);
+
+    // Re-seed over budget and invoke addMaterials with a duplicate of oldTiny.
+    writeFileSync(
+      ledger,
+      JSON.stringify(oldTiny) + "\n" + JSON.stringify(newLarge) + "\n",
+      { mode: 0o600 },
+    );
+    await bounded.locked(() => bounded.addMaterials([oldTiny]));
+    expect(bounded.materials()).toEqual([newLarge]);
+    expect(statSync(ledger).size).toBeLessThanOrEqual(budget);
+  });
+
+  it("stops watermark walk contiguously without skipping a mid-large row to keep an oldest-tiny row", async () => {
+    const oldestTiny = sampleMaterial("ref-oldest", "a");
+    const midLarge = sampleMaterial("ref-mid", "m".repeat(820));
+    const newestTiny = sampleMaterial("ref-newest", "z");
+    const oldestBytes = Buffer.byteLength(
+      JSON.stringify(oldestTiny) + "\n",
+      "utf8",
+    );
+    const midBytes = Buffer.byteLength(JSON.stringify(midLarge) + "\n", "utf8");
+    const newestBytes = Buffer.byteLength(
+      JSON.stringify(newestTiny) + "\n",
+      "utf8",
+    );
+
+    // Budget holds all three legal rows, while midLarge alone exceeds the 80% watermark
+    // so a skipping walk would drop midLarge and keep [oldestTiny, newestTiny].
+    const budget = oldestBytes + midBytes + newestBytes;
+    const lowWatermark = Math.floor(budget * 0.8);
+    expect(midBytes).toBeGreaterThan(lowWatermark);
+    expect(newestBytes + oldestBytes).toBeLessThanOrEqual(lowWatermark);
+
+    const bounded = new CrystalStore(
+      root,
+      { tenantId: "tenant-hyst", accountId: "mat-mixed-three" },
+      { maxMaterialsBytes: budget },
+    );
+    await bounded.locked(() => undefined);
+    const ledger = join(bounded.dir, "materials.jsonl");
+    const evicted = sampleMaterial("ref-evicted", "e");
+    writeFileSync(
+      ledger,
+      [evicted, oldestTiny, midLarge, newestTiny]
+        .map((row) => JSON.stringify(row))
+        .join("\n") + "\n",
+      { mode: 0o600 },
+    );
+
+    await bounded.locked(() => bounded.addMaterials([]));
+    // Must break at midLarge and keep only [newestTiny], never skipping midLarge to retain oldestTiny.
+    expect(bounded.materials()).toEqual([newestTiny]);
+    expect(statSync(ledger).size).toBeLessThanOrEqual(budget);
+  });
 });

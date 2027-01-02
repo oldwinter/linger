@@ -492,6 +492,23 @@ function fitNewestMaterials(
   return { kept: keptReversed, totalBytes, dropped };
 }
 
+function trimNewestMaterialsToWatermark(
+  rows: readonly Material[],
+  targetBytes: number,
+): Material[] {
+  const keptReversed: Material[] = [];
+  let totalBytes = 0;
+  for (let i = rows.length - 1; i >= 0; i--) {
+    const row = rows[i]!;
+    const lineBytes = Buffer.byteLength(JSON.stringify(row) + "\n", "utf8");
+    if (totalBytes + lineBytes > targetBytes) break;
+    keptReversed.push(row);
+    totalBytes += lineBytes;
+  }
+  keptReversed.reverse();
+  return keptReversed;
+}
+
 const key = (m: Material) => m.crystalId + "/" + materialTag(m);
 
 const STALE_LOCK_MS = 30_000;
@@ -737,8 +754,9 @@ export class CrystalStore {
     const shouldCompact =
       overBudget || needsRepair || rawCount - existingLive.length >= 64;
     if (shouldCompact) {
-      let compactBudget = this.maxMaterialsBytes;
-      if (liveOverBudget) {
+      const allLive = [...live.values()];
+      let { kept } = fitNewestMaterials(allLive, this.maxMaterialsBytes);
+      if (liveOverBudget && kept.length > 0) {
         const lowWatermark = Math.floor(
           this.maxMaterialsBytes * MATERIALS_COMPACT_WATERMARK,
         );
@@ -746,19 +764,14 @@ export class CrystalStore {
           accepted,
           this.maxMaterialsBytes,
         ).totalBytes;
-        compactBudget = Math.min(
+        const compactBudget = Math.min(
           this.maxMaterialsBytes,
           Math.max(lowWatermark, incomingBytes),
         );
-      }
-      const allLive = [...live.values()];
-      let { kept } = fitNewestMaterials(allLive, compactBudget);
-      if (
-        !kept.length &&
-        allLive.length > 0 &&
-        compactBudget < this.maxMaterialsBytes
-      ) {
-        kept = fitNewestMaterials(allLive, this.maxMaterialsBytes).kept;
+        if (compactBudget < this.maxMaterialsBytes) {
+          const trimmed = trimNewestMaterialsToWatermark(kept, compactBudget);
+          kept = trimmed.length > 0 ? trimmed : kept.slice(-1);
+        }
       }
       compact(file, kept);
       return;
