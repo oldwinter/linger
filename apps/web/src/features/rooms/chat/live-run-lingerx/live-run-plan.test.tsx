@@ -335,4 +335,49 @@ describe("live run plan navigation", () => {
     expect(list.querySelector("[aria-current]")).toBeNull();
     expect(back()).toBeNull();
   });
+
+  it("renders expanded LiveRunPlan safely when plan.updated carries object explanation and step content (#3813 P1-6)", () => {
+    const { client } = createTestTeamHubRuntime();
+    const queryClient = new QueryClient();
+    const run: TeamHubRunStatus = {
+      agent: { display_name: "Atlas", id: "atlas", kind: "agent" },
+      created_at: "2026-01-01T00:00:00Z",
+      id: "run-malformed-plan",
+      replied: false,
+      revision: 1,
+      room_id: "room-qa",
+      run_id: "run-malformed-plan",
+      status: "active",
+      updated_at: "2026-01-01T00:00:01Z",
+    };
+    const malformedRecords = [
+      {
+        event: {
+          explanation: { bad: 2 },
+          steps: [{ content: { bad: 1 }, status: "in_progress" }],
+          type: "plan.updated",
+        },
+        event_ordinal: "1",
+        segment_id: "run-malformed-plan",
+      },
+    ] as unknown as TeamHubRuntimePresentationEventRecord[];
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <LiveRunDetailsPanel
+          client={client}
+          onSendSteer={vi.fn()}
+          roomId="room-qa"
+          run={run}
+          streamedEvents={malformedRecords}
+          tenantId="ten_qa"
+        />
+      </QueryClientProvider>,
+    );
+
+    const list = screen.getByRole("list", { name: "Run plan" });
+    expect(list).toBeVisible();
+    expect(list.children).toHaveLength(1);
+    expect(document.body.textContent).not.toContain("[object Object]");
+  });
 });

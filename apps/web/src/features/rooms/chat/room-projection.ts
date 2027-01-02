@@ -21,7 +21,9 @@ import {
   type TeamHubClient,
 } from "@/features/teamhub/teamhub-client";
 import { tenantWorkItemsDashboardQueryPrefix } from "@/features/work-items/work-item-query-keys";
+import { isPlainRecord } from "@/lib/payload-records";
 
+import { normalizeRoomBootstrapRecord } from "../bootstrap-normalize";
 import {
   captureQuickNotesQueryKey,
   readRoomMessage,
@@ -342,16 +344,21 @@ async function projectEvent(
       return;
     case "room.created":
     case "room.updated": {
+      if (!isPlainRecord(payload.room)) {
+        return;
+      }
+      const normalizedRoom = normalizeRoomBootstrapRecord(payload.room);
       const previousRoom = queryClient.getQueryData<TeamHubRoom>(
         roomQueryKey(tenantId, roomId),
       );
       queryClient.setQueryData<TeamHubRoom>(
         roomQueryKey(tenantId, roomId),
-        (current) => ({
-          ...withRoomCapabilities(payload.room, current),
-          archived_at: payload.room.archived_at,
-          participation: current?.participation,
-        }),
+        (current) =>
+          normalizeRoomBootstrapRecord({
+            ...withRoomCapabilities(normalizedRoom, current),
+            archived_at: normalizedRoom.archived_at,
+            participation: current?.participation,
+          }),
       );
       queryClient.setQueryData<TeamHubRoomPage>(
         tenantRoomsQueryKey(tenantId),
@@ -359,32 +366,34 @@ async function projectEvent(
           current
             ? {
                 ...current,
-                items: current.items.map((room) => {
-                  if (room.id === payload.room.id) {
-                    return {
-                      ...room,
-                      ...payload.room,
-                      archived_at: payload.room.archived_at,
-                      ...(payload.room.archived_at
-                        ? { unread_mention_count: 0, unread_message_count: 0 }
-                        : {}),
-                    };
-                  }
-                  if (room.parent_room_id === payload.room.id) {
-                    return {
-                      ...room,
-                      archived_at: payload.room.archived_at,
-                      ...(payload.room.archived_at
-                        ? { unread_mention_count: 0, unread_message_count: 0 }
-                        : {}),
-                    };
-                  }
-                  return room;
-                }),
+                items: (Array.isArray(current.items) ? current.items : []).map(
+                  (room) => {
+                    if (room.id === normalizedRoom.id) {
+                      return normalizeRoomBootstrapRecord({
+                        ...room,
+                        ...normalizedRoom,
+                        archived_at: normalizedRoom.archived_at,
+                        ...(normalizedRoom.archived_at
+                          ? { unread_mention_count: 0, unread_message_count: 0 }
+                          : {}),
+                      });
+                    }
+                    if (room.parent_room_id === normalizedRoom.id) {
+                      return normalizeRoomBootstrapRecord({
+                        ...room,
+                        archived_at: normalizedRoom.archived_at,
+                        ...(normalizedRoom.archived_at
+                          ? { unread_mention_count: 0, unread_message_count: 0 }
+                          : {}),
+                      });
+                    }
+                    return room;
+                  },
+                ),
               }
             : current,
       );
-      if (previousRoom?.archived_at !== payload.room.archived_at) {
+      if (previousRoom?.archived_at !== normalizedRoom.archived_at) {
         await Promise.all([
           refreshQueriesInBackground(queryClient, {
             queryKey: roomRoutinesQueryKey(tenantId, roomId),

@@ -696,13 +696,14 @@ describe("DesktopMobileCompanionSection lifecycle", () => {
     first!.onState((next) => pushed.push(next));
     rawPush?.(rawPayload);
     rawPush?.(null as unknown as DesktopMobileCompanionState);
+    rawPush?.({} as unknown as DesktopMobileCompanionState);
     rawPush?.("malformed" as unknown as DesktopMobileCompanionState);
     expect(pushed).toHaveLength(1);
     expect(pushed[0]?.devices[0]?.platform).toBe("");
 
-    const afterRun = await first!.run({ op: "pairing.close" });
-    expect(afterRun.devices).toEqual([]);
-    expect(afterRun.config.port).toBe(48210);
+    await expect(first!.run({ op: "pairing.close" })).rejects.toThrow(
+      TypeError,
+    );
     expect(normalizeDesktopMobileCompanionState(undefined).devices).toEqual([]);
   });
 
@@ -841,5 +842,125 @@ describe("DesktopMobileCompanionSection lifecycle", () => {
     });
     expect(document.body.textContent).not.toContain("[object Object]");
     expect(screen.getByText("Active Paired iPhone")).toBeVisible();
+  });
+
+  it("ignores onState({}), preserves active paired state on run() -> null/{} with sanitized error, and survives non-function onState unsubscribe (#3813 P1-1/P1-2)", async () => {
+    let rawPush: ((next: unknown) => void) | undefined;
+    const activeState = makeCompanionState({
+      devices: [
+        {
+          activeConnections: 1,
+          activeSse: true,
+          createdAt: "2026-12-01T00:00:00Z",
+          deviceId: "dev-qa-1",
+          deviceName: "QA Synthetic iPhone",
+          lastSeenAt: "2026-12-02T00:00:00Z",
+          platform: "ios",
+          sessionMode: "dedicated",
+        },
+      ],
+    });
+    defineGlobalProperty(window, "lingerDesktop", {
+      value: {
+        mobileCompanion: {
+          getState: vi.fn(async () => activeState),
+          onState: vi.fn((cb: (next: unknown) => void) => {
+            rawPush = cb;
+            return undefined as unknown as () => void;
+          }),
+          openWindow: vi.fn(async () => undefined),
+          run: vi.fn().mockResolvedValueOnce(null).mockResolvedValueOnce({}),
+        },
+      },
+    });
+    const bridge = desktopMobileCompanion()!;
+    const { unmount } = render(
+      <DesktopMobileCompanionSection bridge={bridge} />,
+    );
+    expect(await screen.findByText("QA Synthetic iPhone")).toBeVisible();
+
+    await act(async () => {
+      rawPush?.({});
+      rawPush?.(null);
+      await Promise.resolve();
+    });
+    expect(screen.getByText("QA Synthetic iPhone")).toBeVisible();
+    expect(screen.queryByText("Disabled")).toBeNull();
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Open Pairing" }));
+      await Promise.resolve();
+    });
+    expect(screen.getByText("QA Synthetic iPhone")).toBeVisible();
+    expect(screen.queryByText("Disabled")).toBeNull();
+    expect(
+      screen.getByText("Could not load Mobile Companion status."),
+    ).toBeVisible();
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Open Pairing" }));
+      await Promise.resolve();
+    });
+    expect(screen.getByText("QA Synthetic iPhone")).toBeVisible();
+
+    expect(() => unmount()).not.toThrow();
+  });
+
+  it("ignores a stale initial getState() resolution once a newer onState push has already arrived (#3813 P2/P3)", async () => {
+    let pushState: ((next: DesktopMobileCompanionState) => void) | undefined;
+    let resolveInitial:
+      | ((value: DesktopMobileCompanionState) => void)
+      | undefined;
+    const staleInitial = makeCompanionState({
+      running: false,
+      config: { ...makeCompanionState().config, enabled: false },
+      devices: [],
+    });
+    const freshPush = makeCompanionState({
+      running: true,
+      devices: [
+        {
+          activeConnections: 1,
+          activeSse: true,
+          createdAt: "2026-12-01T00:00:00Z",
+          deviceId: "dev-fresh-1",
+          deviceName: "Freshly Paired Phone",
+          lastSeenAt: "2026-12-02T00:00:00Z",
+          platform: "ios",
+          sessionMode: "dedicated",
+        },
+      ],
+    });
+    const bridge: DesktopMobileCompanionBridge = {
+      getState: vi.fn(
+        () =>
+          new Promise<DesktopMobileCompanionState>((resolve) => {
+            resolveInitial = resolve;
+          }),
+      ),
+      onState: vi.fn((cb) => {
+        pushState = cb;
+        return () => undefined;
+      }),
+      openWindow: vi.fn(async () => undefined),
+      run: vi.fn(async () => freshPush),
+    };
+
+    render(<DesktopMobileCompanionSection bridge={bridge} />);
+
+    // Invalid empty push must not block valid initial state, whereas valid push wins.
+    await act(async () => {
+      pushState?.({} as unknown as DesktopMobileCompanionState);
+      pushState?.(freshPush);
+      await Promise.resolve();
+    });
+    expect(screen.getByText("Freshly Paired Phone")).toBeVisible();
+
+    await act(async () => {
+      resolveInitial?.(staleInitial);
+      await Promise.resolve();
+    });
+    expect(screen.getByText("Freshly Paired Phone")).toBeVisible();
+    expect(screen.queryByText("Disabled")).toBeNull();
   });
 });

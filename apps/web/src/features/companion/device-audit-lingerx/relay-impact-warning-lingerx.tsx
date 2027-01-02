@@ -12,6 +12,7 @@ import {
   type DeviceAuditResult,
   type PairedDeviceLite,
   type RelayImpactPreview,
+  type RelayImpactResult,
 } from "./device-audit-bridge";
 import { deviceAuditLingerxMessages as m } from "./device-audit.messages";
 
@@ -65,17 +66,19 @@ export function useRelayImpactConfirm({
 
   const scopeKey = `${confirmEpoch}\0${relayIdsKey}`;
   const activeScopeRef = useRef<string | null>(scopeKey);
+  const seqRef = useRef(0);
+  const inFlightKeyRef = useRef<string | null>(null);
   useEffect(() => {
     activeScopeRef.current = scopeKey;
     return () => {
       activeScopeRef.current = null;
+      inFlightKeyRef.current = null;
     };
   }, [scopeKey]);
 
-  const seqRef = useRef(0);
-
   function clearPendingConfirm() {
     seqRef.current += 1;
+    inFlightKeyRef.current = null;
     setPendingConfirm(null);
   }
 
@@ -88,6 +91,11 @@ export function useRelayImpactConfirm({
     action: "disable" | "remove",
   ) {
     if (airGapped) return;
+    const requestScope = scopeKey;
+    const requestKey = `${requestScope}\0${action}\0${entry.id}`;
+    if (auditBridge && inFlightKeyRef.current === requestKey) {
+      return;
+    }
     const remainingEnabledRelays = relays.filter(
       (item) => item.enabled && item.id !== entry.id,
     ).length;
@@ -103,7 +111,6 @@ export function useRelayImpactConfirm({
     });
     const fallbackNeedsWarning =
       fallback.affectedCount > 0 || fallback.wouldLeaveNoEnabledRelays;
-    const requestScope = scopeKey;
     const seq = ++seqRef.current;
 
     if (action === "remove") {
@@ -159,12 +166,28 @@ export function useRelayImpactConfirm({
       }
     };
 
-    void auditBridge
-      .previewRelayImpact({ action, relayId: entry.id })
+    const releaseInFlight = () => {
+      if (inFlightKeyRef.current === requestKey) {
+        inFlightKeyRef.current = null;
+      }
+    };
+    inFlightKeyRef.current = requestKey;
+    let previewPromise: Promise<RelayImpactResult>;
+    try {
+      previewPromise = Promise.resolve(
+        auditBridge.previewRelayImpact({ action, relayId: entry.id }),
+      );
+    } catch {
+      releaseInFlight();
+      settle(fallback, true);
+      return;
+    }
+    void previewPromise
       .then((res) =>
-        res.ok ? settle(res.preview, false) : settle(fallback, true),
+        res && res.ok ? settle(res.preview, false) : settle(fallback, true),
       )
-      .catch(() => settle(fallback, true));
+      .catch(() => settle(fallback, true))
+      .finally(releaseInFlight);
   }
 
   return {

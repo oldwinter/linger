@@ -19,10 +19,12 @@ import { useCoreModuleEnabled } from "@/features/core-modules";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { commonMessages } from "@/i18n/common.messages";
 import { useT, useTranslation } from "@/i18n/use-translation";
-import { isPlainRecord } from "@/lib/payload-records";
 import { formatSafeUiError } from "@/lib/safe-error-detail";
 
-import { desktopMobileCompanion } from "./desktop-mobile-companion";
+import {
+  desktopMobileCompanion,
+  parseDesktopMobileCompanionState,
+} from "./desktop-mobile-companion";
 import { DesktopMobileCompanionSection } from "./desktop-mobile-companion-section";
 import { SameWifiSection } from "./direct-connection-section";
 import { pairedPhoneLabel, pairedPhoneRows } from "./paired-phone-label";
@@ -68,17 +70,18 @@ export function PhonesSettingsPage() {
       return undefined;
     }
     let active = true;
-    const updateCount = (next: unknown) => {
-      if (!active || !isPlainRecord(next)) return;
-      setCompanionPairedCount(
-        Array.isArray(next.devices) ? next.devices.length : 0,
-      );
-    };
     let receivedPush = false;
-    const unsubscribe = companion.onState((next) => {
-      if (!isPlainRecord(next)) return;
-      receivedPush = true;
-      updateCount(next);
+    const updateCount = (rawNext: unknown): boolean => {
+      if (!active) return false;
+      const next = parseDesktopMobileCompanionState(rawNext);
+      if (!next) return false;
+      setCompanionPairedCount(next.devices.length);
+      return true;
+    };
+    const unsubscribe: unknown = companion.onState((next) => {
+      if (updateCount(next)) {
+        receivedPush = true;
+      }
     });
     void companion
       .getState()
@@ -86,11 +89,11 @@ export function PhonesSettingsPage() {
         if (!receivedPush) updateCount(next);
       })
       .catch(() => {
-        // The companion section owns the detailed error state. Keep the tab count at zero.
+        // The companion section owns the detailed error state. Keep the tab count intact.
       });
     return () => {
       active = false;
-      unsubscribe();
+      if (typeof unsubscribe === "function") (unsubscribe as () => void)();
     };
   }, [companion]);
   if (companion) {
@@ -332,6 +335,7 @@ function PhoneRow({
 }) {
   const translation = useTranslation();
   const { t } = translation;
+  const [approveError, setApproveError] = useState<string | null>(null);
   const { pairing, target } = pairedPhoneLabel(t, phone, code);
   const removeLabel = t(labels.remove, { target });
   return (
@@ -392,7 +396,11 @@ function PhoneRow({
       </div>
       <div className="ml-auto flex items-center gap-3">
         {phone.status === "pending" ? (
-          <ApprovePhoneButton phone={phone} target={target} />
+          <ApprovePhoneButton
+            onError={setApproveError}
+            phone={phone}
+            target={target}
+          />
         ) : null}
         <button
           aria-label={removeLabel}
@@ -405,14 +413,21 @@ function PhoneRow({
           <Icon icon={Delete02Icon} size={14} />
         </button>
       </div>
+      {phone.status === "pending" && approveError ? (
+        <div className="basis-full">
+          <FormFeedback tone="danger">{approveError}</FormFeedback>
+        </div>
+      ) : null}
     </li>
   );
 }
 
 function ApprovePhoneButton({
+  onError,
   phone,
   target,
 }: {
+  onError: (message: string | null) => void;
   phone: PairedPhone;
   target: string;
 }) {
@@ -422,6 +437,12 @@ function ApprovePhoneButton({
   const approvingRef = useRef(false);
   const approve = useMutation({
     mutationFn: () => approvePairedPhone(client, phone.id),
+    onError: (error) => {
+      onError(formatSafeUiError(error, t(m.unreachable)));
+    },
+    onSuccess: () => {
+      onError(null);
+    },
     onSettled: () => {
       approvingRef.current = false;
       return queryClient.invalidateQueries({
@@ -437,6 +458,7 @@ function ApprovePhoneButton({
       onClick={() => {
         if (approvingRef.current || approve.isPending) return;
         approvingRef.current = true;
+        onError(null);
         approve.mutate();
       }}
       size="compact"

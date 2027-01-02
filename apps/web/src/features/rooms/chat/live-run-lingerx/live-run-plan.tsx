@@ -4,6 +4,7 @@ import {
   useEffect,
   useEffectEvent,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
 } from "react";
@@ -11,6 +12,7 @@ import {
 import { Icon } from "@/components/ui/icon";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
+import { isPlainRecord, safeString } from "@/lib/payload-records";
 
 import type { SteerPlanStep } from "../../steer-run";
 import { steerRunMessages } from "../../steer-run.messages";
@@ -59,6 +61,18 @@ function revealStep(list: HTMLOListElement, row: Element) {
   if (above > 0 && below > 0) list.scrollTop += Math.min(above, below);
 }
 
+function normalizeStepStatus(value: unknown): SteerPlanStep["status"] {
+  if (
+    value === "completed" ||
+    value === "in_progress" ||
+    value === "canceled" ||
+    value === "pending"
+  ) {
+    return value;
+  }
+  return "pending";
+}
+
 export function LiveRunPlan({
   active,
   steps,
@@ -68,16 +82,28 @@ export function LiveRunPlan({
   steps: readonly SteerPlanStep[];
 }) {
   const t = useT();
+  const safeSteps = useMemo<SteerPlanStep[]>(
+    () =>
+      Array.isArray(steps)
+        ? steps
+            .filter((step) => isPlainRecord(step))
+            .map((step) => ({
+              content: safeString(step.content),
+              status: normalizeStepStatus(step.status),
+            }))
+        : [],
+    [steps],
+  );
   const listRef = useRef<HTMLOListElement>(null);
   const expectedTop = useRef(0);
   const measuredHeight = useRef(0);
   const [scrollable, setScrollable] = useState(false);
   const [paused, setPaused] = useState(false);
-  const current = active ? currentStep(steps) : -1;
-  const hasPlan = steps.length > 0;
+  const current = active ? currentStep(safeSteps) : -1;
+  const hasPlan = safeSteps.length > 0;
   const reviewable =
     active &&
-    steps.some(
+    safeSteps.some(
       ({ status }) => status === "pending" || status === "in_progress",
     );
 
@@ -106,7 +132,7 @@ export function LiveRunPlan({
     expectedTop.current = list.scrollTop;
   });
 
-  useLayoutEffect(measure, [steps]);
+  useLayoutEffect(measure, [safeSteps]);
   useLayoutEffect(() => {
     followCurrent();
   }, [current, paused]);
@@ -217,7 +243,7 @@ export function LiveRunPlan({
             pause();
           }}
         >
-          {steps.map((step, index) => (
+          {safeSteps.map((step, index) => (
             <li
               className={cn(
                 "flex items-start gap-2 rounded-lg px-2 py-1 text-xs",
@@ -236,7 +262,7 @@ export function LiveRunPlan({
                   step.status === "canceled" && "line-through opacity-60",
                 )}
               >
-                {step.content}
+                {safeString(step.content)}
               </span>
               <span className="shrink-0 text-2xs text-app-subtle">
                 {t(stepStatusMessage(step.status))}

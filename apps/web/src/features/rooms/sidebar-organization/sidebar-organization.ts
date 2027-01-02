@@ -49,8 +49,18 @@ export function customSectionKey(sectionId: string): string {
   return `custom:${sectionId}`;
 }
 
+function parseIsoTimestamp(value: unknown): number {
+  if (typeof value !== "string" || value.length === 0) return Number.NaN;
+  return Date.parse(value);
+}
+
 export function activityTimestamp(room: TeamHubRoomListItem): number {
-  const value = Date.parse(room.latest_message?.created_at ?? room.created_at);
+  const latestCreatedAt = room.latest_message?.created_at;
+  const raw =
+    typeof latestCreatedAt === "string" && latestCreatedAt.length > 0
+      ? latestCreatedAt
+      : room.created_at;
+  const value = parseIsoTimestamp(raw);
   return Number.isFinite(value) ? value : 0;
 }
 
@@ -90,8 +100,9 @@ function compareByPinnedOrder(
   if (leftRank === undefined && rightRank !== undefined) return -1;
   if (leftRank !== undefined && rightRank === undefined) return 1;
   return (
-    (right.pinned_at ?? "").localeCompare(left.pinned_at ?? "") ||
-    compareByRecentActivity(left, right, latestActivityByRoomId)
+    (typeof right.pinned_at === "string" ? right.pinned_at : "").localeCompare(
+      typeof left.pinned_at === "string" ? left.pinned_at : "",
+    ) || compareByRecentActivity(left, right, latestActivityByRoomId)
   );
 }
 

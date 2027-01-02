@@ -17,13 +17,12 @@ import { commonMessages } from "@/i18n/common.messages";
 import { useTranslation } from "@/i18n/use-translation";
 import { uxA11yW1Messages as a11y } from "@/i18n/ux-a11y-w1.messages";
 import { cn } from "@/lib/cn";
-import { isPlainRecord } from "@/lib/payload-records";
 import { formatSafeUiError } from "@/lib/safe-error-detail";
 
 import {
   computeCompanionReachableUrls,
   normalizeCompanionDevices,
-  normalizeDesktopMobileCompanionState,
+  parseDesktopMobileCompanionState,
   type DesktopMobileCompanionBridge,
   type DesktopMobileCompanionCommand,
   type DesktopMobileCompanionDeviceState,
@@ -188,6 +187,7 @@ export function DesktopMobileCompanionSection({
   }, [draftPort, draftCustomHost, draftTls, draftMdns]);
   const mountedRef = useRef(true);
   const busyRef = useRef(false);
+  const stateVersionRef = useRef(0);
   const copiedTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
@@ -203,14 +203,18 @@ export function DesktopMobileCompanionSection({
 
   useEffect(() => {
     let active = true;
+    const initVersion = ++stateVersionRef.current;
     draftInitializedRef.current = false;
     setLoading(true);
     setLocalError(null);
 
-    const applyNext = (rawNext: unknown) => {
-      if (!active || !isPlainRecord(rawNext)) return;
-      const next = normalizeDesktopMobileCompanionState(rawNext);
+    const applyNext = (rawNext: unknown): boolean => {
+      if (!active) return false;
+      const next = parseDesktopMobileCompanionState(rawNext);
+      if (!next) return false;
+      stateVersionRef.current += 1;
       setState(next);
+      setLoading(false);
       setNowMs(Date.now());
       const nextCfg = {
         port: String(next.config.port),
@@ -234,21 +238,22 @@ export function DesktopMobileCompanionSection({
         setDraftTls(nextCfg.tls);
         setDraftMdns(nextCfg.advertiseMdns);
       }
+      return true;
     };
 
-    const unsubscribe = bridge.onState(applyNext);
+    const unsubscribe: unknown = bridge.onState((rawNext) => {
+      applyNext(rawNext);
+    });
     void bridge
       .getState()
       .then((initial) => {
-        if (!active) return;
-        if (!isPlainRecord(initial)) {
+        if (!active || stateVersionRef.current !== initVersion) return;
+        if (!applyNext(initial)) {
           setLocalError(t(m.companionLoadFailed));
-          return;
         }
-        applyNext(initial);
       })
       .catch((error: unknown) => {
-        if (!active) return;
+        if (!active || stateVersionRef.current !== initVersion) return;
         setLocalError(formatSafeUiError(error, t(m.companionLoadFailed)));
       })
       .finally(() => {
@@ -257,7 +262,7 @@ export function DesktopMobileCompanionSection({
 
     return () => {
       active = false;
-      unsubscribe();
+      if (typeof unsubscribe === "function") (unsubscribe as () => void)();
     };
     // Depend only on bridge identity; UI copy helper stays outside subscription lifecycle.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -310,11 +315,12 @@ export function DesktopMobileCompanionSection({
     try {
       const rawNext: unknown = await bridge.run(command);
       if (!mountedRef.current) return;
-      if (!isPlainRecord(rawNext)) {
+      const next = parseDesktopMobileCompanionState(rawNext);
+      if (!next) {
         setLocalError(t(m.companionLoadFailed));
         return;
       }
-      const next = normalizeDesktopMobileCompanionState(rawNext);
+      stateVersionRef.current += 1;
       setState(next);
       setNowMs(Date.now());
       if (command.op === "config.update") {
@@ -348,11 +354,12 @@ export function DesktopMobileCompanionSection({
     try {
       const rawNext: unknown = await bridge.getState();
       if (!mountedRef.current) return;
-      if (!isPlainRecord(rawNext)) {
+      const next = parseDesktopMobileCompanionState(rawNext);
+      if (!next) {
         setLocalError(t(m.companionLoadFailed));
         return;
       }
-      const next = normalizeDesktopMobileCompanionState(rawNext);
+      stateVersionRef.current += 1;
       setState(next);
       setNowMs(Date.now());
     } catch (error) {
@@ -399,8 +406,10 @@ export function DesktopMobileCompanionSection({
     try {
       const rawNext: unknown = await bridge.run({ op: "pairing.copyUri" });
       if (!mountedRef.current) return;
-      if (isPlainRecord(rawNext)) {
-        setState(normalizeDesktopMobileCompanionState(rawNext));
+      const next = parseDesktopMobileCompanionState(rawNext);
+      if (next) {
+        stateVersionRef.current += 1;
+        setState(next);
       }
       markCopied("uri");
     } catch (error) {

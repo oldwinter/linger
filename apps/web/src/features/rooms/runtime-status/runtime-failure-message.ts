@@ -56,8 +56,9 @@ const effortDetailPattern =
 const modelMissingDetailPattern =
   /\bmodel\b[^\n]*\b(?:unavailable|not\s+(?:found|offered|available)|missing)\b/i;
 
-function isReasoningEffortNotOfferedDetail(detail?: string): boolean {
-  const trimmed = detail?.trim();
+function isReasoningEffortNotOfferedDetail(detail?: unknown): boolean {
+  if (typeof detail !== "string") return false;
+  const trimmed = detail.trim();
   if (!trimmed) return false;
   return (
     effortDetailPattern.test(trimmed) &&
@@ -72,7 +73,13 @@ export function runtimeFailureReason(
   t: Translate,
   failure?: RuntimeExecutionFailure,
 ): string | undefined {
-  if (!failure || !Object.hasOwn(messages, failure.code)) return undefined;
+  if (
+    !failure ||
+    typeof failure.code !== "string" ||
+    !Object.hasOwn(messages, failure.code)
+  ) {
+    return undefined;
+  }
   if (
     failure.code === "model_not_offered" &&
     isReasoningEffortNotOfferedDetail(failure.detail)
@@ -92,9 +99,12 @@ export function runtimeFailureDiagnostic(
 ): string | undefined {
   if (!failure) return undefined;
   const runtime = [failure.runtime_type, failure.runtime_version]
-    .filter(Boolean)
+    .filter(
+      (part): part is string => typeof part === "string" && part.length > 0,
+    )
     .join(" ");
-  return [runtime, failure.code].filter(Boolean).join(" \u00b7 ");
+  const code = typeof failure.code === "string" ? failure.code : "";
+  return [runtime, code].filter(Boolean).join(" \u00b7 ") || undefined;
 }
 
 /** Formats an ISO timestamp for diagnostic display, returning undefined when invalid. */
@@ -102,7 +112,7 @@ export function formatFailureTimestamp(
   iso: string | undefined,
   locale: string,
 ): string | undefined {
-  if (!iso) return undefined;
+  if (typeof iso !== "string" || !iso) return undefined;
   const parsed = Date.parse(iso);
   if (Number.isNaN(parsed)) return undefined;
   return formatDateTime(
@@ -127,7 +137,7 @@ export function isQuotaResetInPast(
   iso: string | undefined,
   nowMs: number = Date.now(),
 ): boolean {
-  if (!iso) return false;
+  if (typeof iso !== "string" || !iso) return false;
   const targetMs = Date.parse(iso);
   return Number.isFinite(targetMs) && targetMs <= nowMs;
 }
@@ -177,7 +187,7 @@ export function formatQuotaResetRemaining(
   t: Translate,
   nowMs: number = Date.now(),
 ): string | undefined {
-  if (!iso) return undefined;
+  if (typeof iso !== "string" || !iso) return undefined;
   const targetMs = Date.parse(iso);
   if (!Number.isFinite(targetMs) || targetMs <= nowMs) return undefined;
   const diffMs = targetMs - nowMs;
@@ -217,7 +227,7 @@ const executableOverrideEnvVars: Readonly<Record<string, string>> = {
 export function runtimeExecutableOverrideEnvVar(
   runtimeType?: string,
 ): string | undefined {
-  if (!runtimeType) return undefined;
+  if (typeof runtimeType !== "string" || !runtimeType) return undefined;
   return Object.hasOwn(executableOverrideEnvVars, runtimeType)
     ? executableOverrideEnvVars[runtimeType]
     : undefined;
@@ -231,7 +241,12 @@ export function runtimeExecutableOverrideHint(
     "executable_override" | "executable_override_source" | "runtime_type"
   >,
 ): string | undefined {
-  if (!failure?.executable_override?.trim()) return undefined;
+  if (
+    typeof failure?.executable_override !== "string" ||
+    !failure.executable_override.trim()
+  ) {
+    return undefined;
+  }
   if (failure.executable_override_source === "env") {
     const envVar = runtimeExecutableOverrideEnvVar(failure.runtime_type);
     if (envVar) {
@@ -250,7 +265,8 @@ export function runtimeRunTriggerLabel(
   visibilityKind?: TeamHubRunVisibilityKind,
   visibilityTitle?: string,
 ): string | undefined {
-  const title = visibilityTitle?.trim();
+  const title =
+    typeof visibilityTitle === "string" ? visibilityTitle.trim() : undefined;
   switch (visibilityKind) {
     case "background_proactive":
       return t(m.failureTriggerProactive);
@@ -330,19 +346,31 @@ export function formatRuntimeFailureDiagnostics(
   if (input.reason) {
     lines.push(`Reason: ${input.reason}`);
   }
-  if (input.failure?.detail?.trim()) {
+  if (
+    typeof input.failure?.detail === "string" &&
+    input.failure.detail.trim()
+  ) {
     lines.push(`Detail: ${input.failure.detail.trim()}`);
   }
-  if (input.stopReason?.trim()) {
+  if (typeof input.stopReason === "string" && input.stopReason.trim()) {
     lines.push(`Stop reason: ${input.stopReason.trim()}`);
   }
-  if (input.failure?.account_email?.trim()) {
+  if (
+    typeof input.failure?.account_email === "string" &&
+    input.failure.account_email.trim()
+  ) {
     lines.push(`Account: ${input.failure.account_email.trim()}`);
   }
-  if (input.failure?.quota_resets_at) {
+  if (
+    typeof input.failure?.quota_resets_at === "string" &&
+    input.failure.quota_resets_at
+  ) {
     lines.push(`Quota resets at: ${input.failure.quota_resets_at}`);
   }
-  if (input.failure?.executable_override?.trim()) {
+  if (
+    typeof input.failure?.executable_override === "string" &&
+    input.failure.executable_override.trim()
+  ) {
     const envVar =
       input.failure.executable_override_source === "env"
         ? runtimeExecutableOverrideEnvVar(input.failure.runtime_type)
@@ -359,10 +387,13 @@ export function formatRuntimeFailureDiagnostics(
       `Executable override: ${input.failure.executable_override.trim()}${sourceTag}`,
     );
   }
-  if (input.failure?.profile_id) {
+  if (
+    typeof input.failure?.profile_id === "string" &&
+    input.failure.profile_id
+  ) {
     lines.push(`Profile ID: ${input.failure.profile_id}`);
   }
-  if (input.latestActivity?.trim()) {
+  if (typeof input.latestActivity === "string" && input.latestActivity.trim()) {
     lines.push(`Last step: ${input.latestActivity.trim()}`);
   }
   return lines.join("\n");

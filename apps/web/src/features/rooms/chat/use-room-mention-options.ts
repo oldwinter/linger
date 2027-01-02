@@ -6,6 +6,7 @@ import type {
   TeamHubActorRef,
   TeamHubRoomMemberPage,
 } from "@/features/teamhub/teamhub-types";
+import { safeString } from "@/lib/payload-records";
 
 import { roomCatalogRetry } from "./room-catalog-retry";
 
@@ -44,20 +45,24 @@ export function useRoomMentionOptions({
   });
   const { admittableAgentIds, memberMentionOptions, mentionOptions } =
     useMemo(() => {
+      const safeActor = (actor: TeamHubActorRef): TeamHubActorRef =>
+        typeof actor.display_name === "string"
+          ? actor
+          : { ...actor, display_name: safeString(actor.display_name) };
       const agents = new Map(
         (agentDirectory.data?.items ?? [])
           .filter((agent) => Boolean(agent?.actor?.id))
           .map((agent) => [agent.actor.id, agent]),
       );
       const availabilityByActorId = new Map(
-        (agentAvailability.data?.items ?? []).map((snapshot) => [
-          snapshot.actor_id,
-          snapshot,
-        ]),
+        (agentAvailability.data?.items ?? [])
+          .filter((snapshot) => Boolean(snapshot?.actor_id))
+          .map((snapshot) => [snapshot.actor_id, snapshot]),
       );
       const memberIds = new Set<string>();
       const blockedAgentIds = new Set<string>();
       for (const member of members.items) {
+        if (!member?.actor?.id) continue;
         memberIds.add(member.actor.id);
         if (member.actor.kind !== "agent") continue;
         const agent = agents.get(member.actor.id);
@@ -73,9 +78,9 @@ export function useRoomMentionOptions({
 
       const memberActors: TeamHubActorRef[] = [];
       for (const member of members.items) {
-        if (member.actor.id === currentActorId) continue;
+        if (!member?.actor?.id || member.actor.id === currentActorId) continue;
         if (!blockedAgentIds.has(member.actor.id)) {
-          memberActors.push(member.actor);
+          memberActors.push(safeActor(member.actor));
         }
       }
 
@@ -114,10 +119,12 @@ export function useRoomMentionOptions({
           continue;
         }
         const computerId =
-          placement?.computer_id ?? runtimeStatus?.computer_id ?? "";
+          safeString(placement?.computer_id) ||
+          safeString(runtimeStatus?.computer_id);
         admittableCandidates.push({
-          actor,
-          computerName: runtimeStatus?.display_name?.trim() || computerId || "",
+          actor: safeActor(actor),
+          computerName:
+            safeString(runtimeStatus?.display_name).trim() || computerId || "",
           isThisComputer: Boolean(
             thisComputerId && computerId && computerId === thisComputerId,
           ),
@@ -130,8 +137,10 @@ export function useRoomMentionOptions({
         }
         return (
           left.computerName.localeCompare(right.computerName) ||
-          left.actor.display_name.localeCompare(right.actor.display_name) ||
-          left.actor.id.localeCompare(right.actor.id)
+          safeString(left.actor.display_name).localeCompare(
+            safeString(right.actor.display_name),
+          ) ||
+          safeString(left.actor.id).localeCompare(safeString(right.actor.id))
         );
       });
 

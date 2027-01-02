@@ -435,4 +435,82 @@ describe("useRoomMentionOptions", () => {
     unmount();
     queryClient.clear();
   });
+
+  it("normalizes object actor.display_name payloads without throwing in localeCompare (#3813 P1-3)", async () => {
+    const runtime = setupMentionRuntime();
+    const template = runtime.seed.tenantAgents[0]!;
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/agents", () => ({
+      items: [
+        {
+          ...template,
+          actor: {
+            ...template.actor,
+            display_name: { bad: 1 } as unknown as string,
+            id: "actor-bad-name-1",
+            kind: "agent",
+            tenant_id: tenantId,
+          },
+          agent_management_id: "management-bad-1",
+          runtime: { ...template.runtime, placement: undefined },
+          visibility_scope: "workspace",
+        },
+        {
+          ...template,
+          actor: {
+            ...template.actor,
+            display_name: { toString: null } as unknown as string,
+            id: "actor-bad-name-2",
+            kind: "agent",
+            tenant_id: tenantId,
+          },
+          agent_management_id: "management-bad-2",
+          runtime: { ...template.runtime, placement: undefined },
+          visibility_scope: "workspace",
+        },
+      ],
+      page: { has_more: false },
+    }));
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false, gcTime: Infinity } },
+    });
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+    );
+    const members = makeMembers([
+      jenny,
+      {
+        ...maya,
+        display_name: { toString: null } as unknown as string,
+      },
+    ]);
+
+    const { result, unmount } = renderHook(
+      () =>
+        useRoomMentionOptions({
+          client: runtime.client,
+          currentActorId: jenny.id,
+          includeAdmittableAgents: true,
+          members,
+          tenantId,
+        }),
+      { wrapper },
+    );
+
+    await waitFor(() => {
+      expect(result.current.agentDirectory.isSuccess).toBe(true);
+    });
+
+    expect(result.current.mentionOptions.map((actor) => actor.id)).toEqual([
+      maya.id,
+      "actor-bad-name-1",
+      "actor-bad-name-2",
+    ]);
+    for (const actor of result.current.mentionOptions) {
+      expect(typeof actor.display_name).toBe("string");
+    }
+
+    unmount();
+    queryClient.clear();
+  });
 });
