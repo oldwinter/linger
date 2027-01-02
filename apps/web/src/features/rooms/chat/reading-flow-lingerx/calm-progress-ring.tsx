@@ -1,8 +1,8 @@
 import { cn } from "@/lib/cn";
 
 /**
- * Quiet 14px progress ring for active timeline steps. `animate-spin` already
- * stops under `prefers-reduced-motion` (via `motion-reduce`) and power saving.
+ * Quiet 14px progress ring for active timeline steps; it stops spinning under
+ * reduced motion and power saving.
  */
 export function CalmProgressRing({
   className,

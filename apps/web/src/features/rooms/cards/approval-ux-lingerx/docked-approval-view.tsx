@@ -448,7 +448,7 @@ export function DockedApprovalCard({
               onClick={handleDeny}
               type="button"
             >
-              {registeredDeny?.label ?? t(m.dockedDenyAction)}
+              {registeredDeny?.caption ?? t(m.dockedDenyAction)}
             </button>
             <button
               className={primaryButtonClass}
@@ -469,7 +469,7 @@ export function DockedApprovalCard({
             >
               {reviewInThread || requiresSecondConfirm
                 ? t(m.dockedReviewInThreadAction)
-                : (registeredApprove?.label ?? t(m.dockedApproveAction))}
+                : (registeredApprove?.caption ?? t(m.dockedApproveAction))}
             </button>
           </div>
         </div>

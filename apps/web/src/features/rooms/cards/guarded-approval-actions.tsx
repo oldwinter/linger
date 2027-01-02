@@ -386,7 +386,7 @@ function useGuardedDecisionShortcutRegistration({
         id: "approve",
         invoke: () => latestHandlersRef.current.triggerApprove(),
         kind: "approve",
-        label: approveLabel,
+        caption: approveLabel,
         opensSecondConfirm: requireSecondConfirm,
       },
     ];
@@ -396,7 +396,7 @@ function useGuardedDecisionShortcutRegistration({
         id: "remember",
         invoke: () => latestHandlersRef.current.triggerRemember(),
         kind: "approve_remember",
-        label: rememberLabel,
+        caption: rememberLabel,
       });
     }
     actions.push({
@@ -404,7 +404,7 @@ function useGuardedDecisionShortcutRegistration({
       id: "deny",
       invoke: () => latestHandlersRef.current.deny(),
       kind: "deny",
-      label: denyLabel,
+      caption: denyLabel,
     });
     approvalUx.registerActions(actions);
     return () => {

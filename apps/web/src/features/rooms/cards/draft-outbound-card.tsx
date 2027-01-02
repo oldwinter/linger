@@ -673,7 +673,7 @@ export function DraftOutboundActions({
         id: "send",
         invoke: () => latestDraftHandlersRef.current.handleSendClick(),
         kind: "approve",
-        label: sendLabel,
+        caption: sendLabel,
       },
       {
         disabled,
@@ -686,7 +686,7 @@ export function DraftOutboundActions({
         id: "discard",
         invoke: () => latestDraftHandlersRef.current.handleDiscardClick(),
         kind: "deny",
-        label: discardLabel,
+        caption: discardLabel,
       },
     ];
     approvalUx.registerActions(actions);

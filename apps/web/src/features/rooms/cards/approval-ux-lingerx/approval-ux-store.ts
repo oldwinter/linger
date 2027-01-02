@@ -23,7 +23,7 @@ export interface ApprovalShortcutAction {
   readonly disabled: boolean;
   readonly invoke: () => void;
   /** Visible button text on the inline card, mirrored by the docked card. */
-  readonly label?: string;
+  readonly caption?: string;
   readonly opensSecondConfirm?: boolean;
 }
 

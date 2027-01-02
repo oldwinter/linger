@@ -198,14 +198,14 @@ export function DecisionActions({
         id: "approve",
         invoke: () => latestHandlersRef.current.triggerPrimaryApprove(),
         kind: "approve",
-        label: effectiveApproveLabel,
+        caption: effectiveApproveLabel,
       },
       {
         disabled,
         id: "deny",
         invoke: () => latestHandlersRef.current.triggerDenyAction(),
         kind: "deny",
-        label: denyLabel,
+        caption: denyLabel,
       },
     ];
     approvalUx.registerActions(actions);

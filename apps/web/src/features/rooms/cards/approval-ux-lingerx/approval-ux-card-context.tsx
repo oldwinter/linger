@@ -174,7 +174,7 @@ function useApprovalCardRegistration({
             actionsRef.current[index]?.invoke();
           },
           kind: action.kind,
-          label: action.label,
+          caption: action.caption,
           opensSecondConfirm: action.opensSecondConfirm,
         }))
       : [];
@@ -462,7 +462,7 @@ export function ApprovalUxCardProvider({
       const nextSignature = actions
         .map(
           (action) =>
-            `${action.id}|${action.kind}|${action.disabled ? "1" : "0"}|${action.opensSecondConfirm ? "1" : "0"}|${action.label ?? ""}`,
+            `${action.id}|${action.kind}|${action.disabled ? "1" : "0"}|${action.opensSecondConfirm ? "1" : "0"}|${action.caption ?? ""}`,
         )
         .join("\0");
       setActionsSignature((prev) =>

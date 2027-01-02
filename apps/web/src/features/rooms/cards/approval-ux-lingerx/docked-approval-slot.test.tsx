@@ -125,7 +125,7 @@ function registerMockInlineCard(
       id: "approve",
       invoke: options.approveSpy ?? vi.fn(),
       kind: "approve",
-      label: "Allow once",
+      caption: "Allow once",
       opensSecondConfirm: options.opensSecondConfirm,
     },
     {
@@ -133,7 +133,7 @@ function registerMockInlineCard(
       id: "deny",
       invoke: options.denySpy ?? vi.fn(),
       kind: "deny",
-      label: "Don't allow",
+      caption: "Don't allow",
     },
   ];
   upsertPendingApprovalCard({
