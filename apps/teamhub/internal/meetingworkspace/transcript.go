@@ -744,7 +744,13 @@ func ResolveMultiSegmentAudioTrimRanges(
 			continue
 		}
 		segStart := seg.TimelineOffsetMS
-		segEnd := seg.TimelineOffsetMS + seg.DurationMS
+		if segStart < 0 {
+			return nil, fmt.Errorf("%w: invalid negative capture segment timeline offset", ErrInvalidInput)
+		}
+		segEnd, ok := checkedAddInt64(segStart, seg.DurationMS)
+		if !ok {
+			return nil, fmt.Errorf("%w: capture segment timeline overflows int64 bounds", ErrInvalidInput)
+		}
 		if segStart < prevEnd {
 			return nil, fmt.Errorf("%w: overlapping capture segment timeline (%d < %d)", ErrInvalidInput, segStart, prevEnd)
 		}
@@ -788,17 +794,15 @@ func (s *Service) ExportMeetingAudioClip(ctx context.Context, input ExportAudioC
 		if r.StartOffsetMS < 0 || r.EndOffsetMS <= r.StartOffsetMS {
 			return ExportAudioClipResult{}, fmt.Errorf("%w: each trim range must satisfy 0 <= start_offset_ms < end_offset_ms", ErrInvalidInput)
 		}
-		totalRequestedMS += r.EndOffsetMS - r.StartOffsetMS
-		if totalRequestedMS > MaxExportAudioTotalMS {
+		segDur := r.EndOffsetMS - r.StartOffsetMS
+		if segDur > MaxExportAudioTotalMS || segDur > MaxExportAudioTotalMS-totalRequestedMS {
 			return ExportAudioClipResult{}, fmt.Errorf("%w: total exported duration exceeds limit", ErrInvalidInput)
 		}
+		totalRequestedMS += segDur
 	}
 	capture, err := s.authorizeLifecycleCapture(ctx, input.TenantID, input.OwnerActorID, input.MeetingID)
 	if err != nil {
 		return ExportAudioClipResult{}, err
-	}
-	if capture.AudioDeletedAt.Valid {
-		return ExportAudioClipResult{}, ErrAudioNotRetained
 	}
 	if s.decodeAudioSegmentSlice == nil {
 		return ExportAudioClipResult{}, ErrSTTUnavailable
@@ -826,7 +830,10 @@ func (s *Service) ExportMeetingAudioClip(ctx context.Context, input ExportAudioC
 	allSlices := make([]AudioSegmentTrimSlice, 0, len(input.Ranges))
 	vttCues := make([]string, 0, len(input.Ranges))
 	var vttCursorMS int64
-	const pcmBytesPerMS = int64(ExportAudioSampleRate * ExportAudioChannels * 2 / 1000)
+	const (
+		pcmBytesPerMS     = int64(ExportAudioSampleRate * ExportAudioChannels * 2 / 1000)
+		maxExportPCMBytes = int64(MaxExportAudioTotalMS) * pcmBytesPerMS
+	)
 
 	for idx, r := range input.Ranges {
 		trimSlices, trimErr := ResolveMultiSegmentAudioTrimRanges(segments, r.StartOffsetMS, r.EndOffsetMS)
@@ -855,8 +862,11 @@ func (s *Service) ExportMeetingAudioClip(ctx context.Context, input ExportAudioC
 			if len(pcm)%2 != 0 {
 				return ExportAudioClipResult{}, fmt.Errorf("decoded audio slice has odd PCM byte count (%d)", len(pcm))
 			}
-			if len(pcm) == 0 && (sl.LocalEndMS-sl.LocalStartMS)*pcmBytesPerMS > 0 {
+			if len(pcm) == 0 && sl.LocalEndMS > sl.LocalStartMS {
 				return ExportAudioClipResult{}, ErrAudioNotRetained
+			}
+			if int64(len(pcm)) > maxExportPCMBytes || int64(combinedPCM.Len()) > maxExportPCMBytes-int64(len(pcm)) {
+				return ExportAudioClipResult{}, fmt.Errorf("%w: total exported audio bytes exceed limit", ErrInvalidInput)
 			}
 			_, _ = combinedPCM.Write(pcm)
 			rangePCMBytes += int64(len(pcm))
@@ -881,6 +891,9 @@ func (s *Service) ExportMeetingAudioClip(ctx context.Context, input ExportAudioC
 	pcmBytes := combinedPCM.Bytes()
 	if len(pcmBytes) == 0 {
 		return ExportAudioClipResult{}, ErrAudioNotRetained
+	}
+	if uint64(len(pcmBytes)) > uint64(math.MaxUint32-44) {
+		return ExportAudioClipResult{}, fmt.Errorf("%w: exported WAV exceeds 4 GiB RIFF limit", ErrInvalidInput)
 	}
 	wavBytes := EncodePCM16WAV(pcmBytes, ExportAudioSampleRate, ExportAudioChannels)
 	digest := sha256.Sum256(wavBytes)
@@ -930,8 +943,8 @@ func EncodePCM16WAV(pcm []byte, sampleRate, channels int) []byte {
 func overlappingCueText(segments []ResolvedSegment, baseOffsetMS, startMS, endMS int64) string {
 	parts := make([]string, 0, 4)
 	for _, seg := range segments {
-		relStart := max(int64(0), seg.StartOffsetMS-baseOffsetMS)
-		relEnd := max(relStart, seg.EndOffsetMS-baseOffsetMS)
+		relStart := saturatingSubNonNegative(seg.StartOffsetMS, baseOffsetMS)
+		relEnd := max(relStart, saturatingSubNonNegative(seg.EndOffsetMS, baseOffsetMS))
 		if relEnd <= startMS || relStart >= endMS {
 			continue
 		}

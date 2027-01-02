@@ -122,9 +122,11 @@ func (s *Service) SweepAudioRetentionAt(ctx context.Context, now time.Time) (Aud
 		return AudioRetentionSweepReport{}, nil
 	}
 	nowUTC := now.UTC()
+	staleBefore := pgtype.Timestamptz{Time: nowUTC.Add(-DefaultActiveCaptureSegmentTTL), Valid: true}
 	candidates, err := s.queries.ListAudioRetentionCandidates(ctx, store.ListAudioRetentionCandidatesParams{
-		Now:       pgtype.Timestamptz{Time: nowUTC, Valid: true},
-		LimitRows: DefaultAudioRetentionSweepBatch,
+		StaleBefore: staleBefore,
+		Now:         pgtype.Timestamptz{Time: nowUTC, Valid: true},
+		LimitRows:   DefaultAudioRetentionSweepBatch,
 	})
 	if err != nil {
 		return AudioRetentionSweepReport{}, fmt.Errorf("list audio retention candidates: %w", err)
@@ -197,7 +199,10 @@ func (s *Service) sweepSingleAudioRetentionCandidate(
 				return lockErr
 			}
 		}
-		target, err := q.GetAudioRetentionTargetForUpdate(ctx, cand.ID)
+		target, err := q.GetAudioRetentionTargetForUpdate(ctx, store.GetAudioRetentionTargetForUpdateParams{
+			StaleBefore:      pgtype.Timestamptz{Time: now.UTC().Add(-DefaultActiveCaptureSegmentTTL), Valid: true},
+			CaptureSessionID: cand.ID,
+		})
 		if errors.Is(err, pgx.ErrNoRows) {
 			outcome = sweepOutcomeSkipped
 			return nil
@@ -214,6 +219,18 @@ func (s *Service) sweepSingleAudioRetentionCandidate(
 		})
 		if err != nil {
 			return fmt.Errorf("lock capture segments for %s: %w", target.ID, err)
+		}
+		if hasReclaimableActiveSegment(lockedSegments, target.CreatedByActorID, now, false) {
+			if err := reclaimBlockingActiveSegmentsTx(ctx, q, target.TenantID, target.ID, target.CreatedByActorID, now, false); err != nil {
+				return fmt.Errorf("reclaim stale capture segments for %s: %w", target.ID, err)
+			}
+			lockedSegments, err = q.ListMeetingCaptureSegmentsForUpdate(ctx, store.ListMeetingCaptureSegmentsForUpdateParams{
+				TenantID:                target.TenantID,
+				MeetingCaptureSessionID: target.ID,
+			})
+			if err != nil {
+				return fmt.Errorf("re-lock capture segments for %s: %w", target.ID, err)
+			}
 		}
 
 		// Snapshot original locked segments BEFORE any external delete or lock release
@@ -441,7 +458,10 @@ func (s *Service) reconcileAudioDeletionCommittedDetached(
 				return lockErr
 			}
 		}
-		target, err := q.GetAudioRetentionTargetForUpdate(persistCtx, captureID)
+		target, err := q.GetAudioRetentionTargetForUpdate(persistCtx, store.GetAudioRetentionTargetForUpdateParams{
+			StaleBefore:      pgtype.Timestamptz{Time: now.UTC().Add(-DefaultActiveCaptureSegmentTTL), Valid: true},
+			CaptureSessionID: captureID,
+		})
 		if errors.Is(err, pgx.ErrNoRows) || (err == nil && target.AudioDeletedAt.Valid) {
 			resultOutcome = sweepOutcomeDeleted
 			return nil
@@ -484,7 +504,9 @@ func (s *Service) reconcileAudioDeletionCommittedDetached(
 		unmodifiedOriginalSegs := make([]store.MeetingCaptureSegment, 0, len(currentSegments))
 		for _, seg := range currentSegments {
 			if seg.Status == "recording" || seg.Status == "finalizing" {
-				hasNewOrActiveSegment = true
+				if seg.OwnerActorID == target.CreatedByActorID && !isActiveSegmentExpired(seg, now) {
+					hasNewOrActiveSegment = true
+				}
 				continue
 			}
 			snap, existed := origSegSnapshot[seg.ID]
@@ -628,7 +650,7 @@ func (s *Service) GetAudioRetentionStatus(
 	status := MeetingAudioRetentionStatus{
 		MeetingID:              capture.ID,
 		Policy:                 policy,
-		AudioRetained:          !capture.AudioDeletedAt.Valid && retainedCount > 0,
+		AudioRetained:          retainedCount > 0,
 		AudioDeletionLastError: capture.AudioDeletionLastError.String,
 		AudioDeletionAttempts:  int(capture.AudioDeletionAttempts),
 		SegmentCount:           len(segments),
@@ -719,8 +741,15 @@ func isLockedAudioRetentionTargetDue(
 	hasActiveSeg := target.HasActiveReferencingSegment
 	hasNonFinalizedSeg := false
 	for _, seg := range segments {
+		if target.CreatedByActorID != "" && seg.OwnerActorID != "" && seg.OwnerActorID != target.CreatedByActorID {
+			continue
+		}
 		if seg.Status == "recording" || seg.Status == "finalizing" {
-			hasActiveSeg = true
+			if !isActiveSegmentExpired(seg, now) {
+				hasActiveSeg = true
+				hasNonFinalizedSeg = true
+			}
+			continue
 		}
 		if seg.Status != "finalized" {
 			hasNonFinalizedSeg = true

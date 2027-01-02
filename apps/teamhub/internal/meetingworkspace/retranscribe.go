@@ -7,16 +7,13 @@ import (
 	"fmt"
 	"net/http"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/idempotency"
-	idgen "github.com/simplexai-labs/linger/apps/teamhub/internal/ids"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 )
 
@@ -261,12 +258,20 @@ func (s *Service) RetranscribeMeeting(ctx context.Context, input RetranscribeMee
 
 	committedDB := false
 	lease := s.startPreBriefLease(ctx, idemKey, acq.OwnerToken, acq.AcquiredAt)
+	workCtx := lease.WorkCtx()
 	defer lease.Close()
 	defer func() {
 		if acq.Reserved && !committedDB {
 			s.releaseIdempotencyReservationDetached(ctx, idemKey, acq.OwnerToken)
 		}
 	}()
+	handleLeaseLoss := func(err error) (RetranscribeMeetingResult, error) {
+		if acq.Reserved && (errors.Is(err, ErrIdempotencyOwnershipLost) || errors.Is(context.Cause(workCtx), ErrIdempotencyOwnershipLost)) {
+			lease.Stop()
+			return s.resolveRetranscribeOwnershipLoss(ctx, input.TenantID, input.OwnerActorID, capture.ID, idemKey, reqHash)
+		}
+		return RetranscribeMeetingResult{}, err
+	}
 
 	var (
 		snapshot     retranscribePreSnapshot
@@ -295,6 +300,23 @@ func (s *Service) RetranscribeMeeting(ctx context.Context, input RetranscribeMee
 		})
 		if segErr != nil {
 			return fmt.Errorf("list capture segments for retranscribe: %w", segErr)
+		}
+		now := time.Now().UTC()
+		evictNonCreator := input.OwnerActorID == capture.CreatedByActorID
+		if hasReclaimableActiveSegment(segRows, capture.CreatedByActorID, now, evictNonCreator) {
+			if _, lockErr := lockCaptureSessionsAscendingTx(ctx, tx, capture.ID); lockErr != nil {
+				return lockErr
+			}
+			if recErr := reclaimBlockingActiveSegmentsTx(ctx, q, capture.TenantID, capture.ID, capture.CreatedByActorID, now, evictNonCreator); recErr != nil {
+				return fmt.Errorf("reclaim stale capture segments for retranscribe: %w", recErr)
+			}
+			segRows, segErr = q.ListMeetingCaptureSegments(ctx, store.ListMeetingCaptureSegmentsParams{
+				TenantID:                capture.TenantID,
+				MeetingCaptureSessionID: capture.ID,
+			})
+			if segErr != nil {
+				return fmt.Errorf("re-list capture segments for retranscribe: %w", segErr)
+			}
 		}
 		for _, seg := range segRows {
 			if seg.Status == "recording" || seg.Status == "finalizing" {
@@ -373,9 +395,9 @@ func (s *Service) RetranscribeMeeting(ctx context.Context, input RetranscribeMee
 	effectiveVocab := slices.Clone(voiceCfg.CustomVocabulary)
 
 	if err := lease.RevalidateBeforeProviderCall(); err != nil {
-		return RetranscribeMeetingResult{}, err
+		return handleLeaseLoss(err)
 	}
-	transcribed, err := s.retranscribeAudio(lease.WorkCtx(), RetranscribeAudioRequest{
+	transcribed, err := s.retranscribeAudio(workCtx, RetranscribeAudioRequest{
 		AccountID:        input.AccountID,
 		TenantID:         input.TenantID,
 		OwnerActorID:     input.OwnerActorID,
@@ -390,7 +412,11 @@ func (s *Service) RetranscribeMeeting(ctx context.Context, input RetranscribeMee
 		AirgapEnabled:    airgapActive,
 	})
 	if err != nil {
-		return RetranscribeMeetingResult{}, err
+		return handleLeaseLoss(err)
+	}
+	lease.Stop()
+	if err := lease.CheckAlive(); err != nil {
+		return handleLeaseLoss(err)
 	}
 
 	segIDByIndex := make(map[int]string, len(retainedRefs))
@@ -440,6 +466,20 @@ func (s *Service) RetranscribeMeeting(ctx context.Context, input RetranscribeMee
 		if segErr != nil {
 			return fmt.Errorf("recheck capture segments under lock: %w", segErr)
 		}
+		nowCommit := time.Now().UTC()
+		evictNonCreator := input.OwnerActorID == lockedCapture.CreatedByActorID
+		if hasReclaimableActiveSegment(lockedSegs, lockedCapture.CreatedByActorID, nowCommit, evictNonCreator) {
+			if recErr := reclaimBlockingActiveSegmentsTx(ctx, q, lockedCapture.TenantID, lockedCapture.ID, lockedCapture.CreatedByActorID, nowCommit, evictNonCreator); recErr != nil {
+				return fmt.Errorf("reclaim stale capture segments under lock: %w", recErr)
+			}
+			lockedSegs, segErr = q.ListMeetingCaptureSegmentsForUpdate(ctx, store.ListMeetingCaptureSegmentsForUpdateParams{
+				TenantID:                lockedCapture.TenantID,
+				MeetingCaptureSessionID: lockedCapture.ID,
+			})
+			if segErr != nil {
+				return fmt.Errorf("re-lock capture segments after reclaim: %w", segErr)
+			}
+		}
 		for _, seg := range lockedSegs {
 			if seg.Status == "recording" || seg.Status == "finalizing" {
 				return ErrMeetingCaptureInProgress
@@ -486,24 +526,27 @@ func (s *Service) RetranscribeMeeting(ctx context.Context, input RetranscribeMee
 			}
 		}
 
-		recRow, recErr := q.RecordCaptureRetranscribed(ctx, store.RecordCaptureRetranscribedParams{
-			CaptureSessionID: capture.ID,
-			TenantID:         input.TenantID,
-		})
-		if errors.Is(recErr, pgx.ErrNoRows) {
-			return ErrAudioNotRetained
-		}
-		if recErr != nil {
-			return fmt.Errorf("record capture retranscribe metadata: %w", recErr)
-		}
-
+		retranscribeCount := int(lockedCapture.RetranscribeCount)
 		retranscribedAt := time.Now().UTC()
-		if recRow.LastRetranscribedAt.Valid {
-			retranscribedAt = recRow.LastRetranscribedAt.Time.UTC()
+		if lockedCapture.CreatedByActorID == input.OwnerActorID {
+			recRow, recErr := q.RecordCaptureRetranscribed(ctx, store.RecordCaptureRetranscribedParams{
+				CaptureSessionID: capture.ID,
+				TenantID:         input.TenantID,
+			})
+			if errors.Is(recErr, pgx.ErrNoRows) {
+				return ErrAudioNotRetained
+			}
+			if recErr != nil {
+				return fmt.Errorf("record capture retranscribe metadata: %w", recErr)
+			}
+			retranscribeCount = int(recRow.RetranscribeCount)
+			if recRow.LastRetranscribedAt.Valid {
+				retranscribedAt = recRow.LastRetranscribedAt.Time.UTC()
+			}
 		}
 		result = RetranscribeMeetingResult{
 			MeetingID:             capture.ID,
-			RetranscribeCount:     int(recRow.RetranscribeCount),
+			RetranscribeCount:     retranscribeCount,
 			RetranscribedAt:       retranscribedAt,
 			STTProvider:           strings.TrimSpace(transcribed.STTProvider),
 			STTModelID:            strings.TrimSpace(transcribed.STTModelID),
@@ -549,7 +592,7 @@ func (s *Service) RetranscribeMeeting(ctx context.Context, input RetranscribeMee
 		})
 	})
 	if err != nil {
-		return RetranscribeMeetingResult{}, err
+		return handleLeaseLoss(err)
 	}
 	committedDB = true
 
@@ -877,88 +920,4 @@ func (p pgTextAdapter) ValidValue() (string, bool) {
 
 func isVerifiedAudioOutput(out store.CaptureMediaOutput) bool {
 	return validAudioObjectKey(out.ObjectKey) && isAudioMediaType(out.MediaType)
-}
-
-func captureSegmentsFingerprint(rows []store.MeetingCaptureSegment) string {
-	var sb strings.Builder
-	sb.WriteString(strconv.Itoa(len(rows)))
-	for _, r := range rows {
-		sb.WriteByte('|')
-		sb.WriteString(r.ID)
-		sb.WriteByte(':')
-		sb.WriteString(strconv.Itoa(int(r.SegmentIndex)))
-		sb.WriteByte(':')
-		sb.WriteString(r.Status)
-		sb.WriteByte(':')
-		sb.WriteString(strconv.FormatInt(r.TimelineOffsetMs, 10))
-		sb.WriteByte(':')
-		sb.WriteString(strconv.FormatInt(r.DurationMs, 10))
-		sb.WriteByte(':')
-		if r.AudioDeletedAt.Valid {
-			sb.WriteString("del")
-		} else {
-			sb.WriteString("ret")
-		}
-		if r.UpdatedAt.Valid {
-			sb.WriteByte(':')
-			sb.WriteString(strconv.FormatInt(r.UpdatedAt.Time.UTC().UnixNano(), 10))
-		}
-	}
-	return sb.String()
-}
-
-func normalizeRetranscribedSegments(
-	baseOffsetMS int64,
-	utterances []RetranscribedUtterance,
-	segIDByIndex map[int]string,
-) []StoredSegment {
-	sorted := slices.Clone(utterances)
-	slices.SortFunc(sorted, func(a, b RetranscribedUtterance) int {
-		if a.CaptureSegmentIndex != b.CaptureSegmentIndex {
-			return a.CaptureSegmentIndex - b.CaptureSegmentIndex
-		}
-		if a.StartOffsetMS != b.StartOffsetMS {
-			if a.StartOffsetMS < b.StartOffsetMS {
-				return -1
-			}
-			return 1
-		}
-		if a.EndOffsetMS < b.EndOffsetMS {
-			return -1
-		}
-		if a.EndOffsetMS > b.EndOffsetMS {
-			return 1
-		}
-		return 0
-	})
-	out := make([]StoredSegment, 0, len(sorted))
-	for _, u := range sorted {
-		text := strings.TrimSpace(u.Text)
-		if text == "" {
-			continue
-		}
-		if utf8.RuneCountInString(text) > MaxSegmentTextRunes {
-			text = clipMeetingRunes(text, MaxSegmentTextRunes)
-		}
-		localStart := max(int64(0), u.StartOffsetMS)
-		localEnd := max(localStart+1, u.EndOffsetMS)
-		segIdx := max(0, u.CaptureSegmentIndex)
-		capSegID := strings.TrimSpace(u.CaptureSegmentID)
-		if capSegID == "" && segIdx > 0 {
-			capSegID = segIDByIndex[segIdx]
-		}
-		id := idgen.New("rseg")
-		out = append(out, StoredSegment{
-			ID:                  id,
-			SourceSegmentIDs:    []string{id},
-			StartOffsetMS:       baseOffsetMS + localStart,
-			EndOffsetMS:         baseOffsetMS + localEnd,
-			SpeakerID:           strings.TrimSpace(u.SpeakerID),
-			Text:                text,
-			Edited:              false,
-			CaptureSegmentID:    capSegID,
-			CaptureSegmentIndex: segIdx,
-		})
-	}
-	return out
 }

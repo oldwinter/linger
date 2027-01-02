@@ -97,6 +97,7 @@ func PreferencesStateVersion(prefs WorkspacePreferences) string {
 	payload, _ := json.Marshal(struct {
 		UpdatedNano int64    `json:"u"`
 		AutoSum     bool     `json:"a"`
+		AutoPrep    bool     `json:"ap"`
 		DefaultTpl  string   `json:"t"`
 		DefaultLen  string   `json:"l"`
 		AutoInstr   string   `json:"i"`
@@ -108,6 +109,7 @@ func PreferencesStateVersion(prefs WorkspacePreferences) string {
 	}{
 		UpdatedNano: updatedNano,
 		AutoSum:     prefs.AutoSummarizeMeetings,
+		AutoPrep:    prefs.AutoPrepareMeetingBriefs,
 		DefaultTpl:  prefs.DefaultTemplateID,
 		DefaultLen:  string(prefs.DefaultLengthMode),
 		AutoInstr:   prefs.AutoFormatInstructions,
@@ -143,10 +145,11 @@ func SeriesDefaultStateVersion(seriesID string, def *SeriesTemplateDefault) stri
 		return prefix + "absent"
 	}
 	payload := fmt.Sprintf(
-		"%s\x00%s\x00%s\x00%d",
+		"%s\x00%s\x00%s\x00%s\x00%d",
 		def.CalendarSeriesID,
 		def.TemplateID,
 		string(def.LengthMode),
+		def.DefaultFolderID,
 		def.UpdatedAt.UTC().UnixNano(),
 	)
 	sum := sha256.Sum256([]byte(payload))
@@ -231,6 +234,7 @@ type UpdatePreferencesAgentInput struct {
 
 func preferencesEqualForWrite(a, b WorkspacePreferences) bool {
 	if a.AutoSummarizeMeetings != b.AutoSummarizeMeetings ||
+		a.AutoPrepareMeetingBriefs != b.AutoPrepareMeetingBriefs ||
 		a.DefaultTemplateID != b.DefaultTemplateID ||
 		a.DefaultLengthMode != b.DefaultLengthMode ||
 		a.AutoFormatInstructions != b.AutoFormatInstructions ||
@@ -371,6 +375,9 @@ func (s *Service) applyPreferencesPatchTx(
 	next := current
 	if input.AutoSummarizeMeetings != nil {
 		next.AutoSummarizeMeetings = *input.AutoSummarizeMeetings
+	}
+	if input.AutoPrepareMeetingBriefs != nil {
+		next.AutoPrepareMeetingBriefs = *input.AutoPrepareMeetingBriefs
 	}
 	if input.DefaultTemplateID != nil {
 		tplID := strings.TrimSpace(*input.DefaultTemplateID)
