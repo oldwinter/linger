@@ -69,12 +69,119 @@ func verifyConfinedGitDirConfigFilesNoIncludes(
 	resolvedRoot, gitDir string,
 	entryAllowed func(scope, name string) bool,
 ) bool {
-	if resolvedRoot == "" || gitDir == "" {
+	_, ok := verifyConfinedGitDirConfigFilesInternal(runCtx, execPath, env, resolvedRoot, gitDir, false, entryAllowed)
+	return ok
+}
+
+func verifyConfinedNestedDotGitEntry(resolvedRoot, parentDir, childPath string, budget *gitMetadataWalkBudget) bool {
+	if resolvedRoot == "" || parentDir == "" || childPath == "" || budget == nil {
 		return false
 	}
-	configDirs := []string{filepath.Clean(gitDir)}
-	if commonDir, hasCommon, commonErr := resolveConfinedGitCommonDir(resolvedRoot, gitDir); commonErr != nil {
+	budget.nestedCount++
+	if budget.nestedCount > maxGitNestedDotGitCount {
 		return false
+	}
+	linfo, lerr := os.Lstat(childPath)
+	if lerr != nil || linfo.Mode()&os.ModeSymlink != 0 || isPrecheckReparsePoint(childPath, linfo) {
+		return false
+	}
+	var gitDir string
+	switch {
+	case linfo.IsDir():
+		resolvedDir, dirErr := resolveDirectoryInsideRoot(resolvedRoot, childPath)
+		if dirErr != nil {
+			return false
+		}
+		gitDir = resolvedDir
+	case linfo.Mode().IsRegular():
+		resolvedTarget, ptrErr := resolveConfinedGitDirPointer(resolvedRoot, parentDir, childPath)
+		if ptrErr != nil {
+			return false
+		}
+		gitDir = resolvedTarget
+	default:
+		return false
+	}
+	if err := verifyConfinedGitDirMetadataWithBudget(resolvedRoot, gitDir, budget); err != nil {
+		return false
+	}
+	budget.nestedRepos = append(budget.nestedRepos, confinedNestedGitRepo{
+		repoDir: parentDir,
+		gitDir:  gitDir,
+	})
+	return true
+}
+
+func isSamePrecheckRootDotGit(topLevel, candidatePath string) bool {
+	rootInfo, err := os.Lstat(filepath.Join(topLevel, ".git"))
+	if err != nil {
+		return false
+	}
+	candInfo, err := os.Lstat(candidatePath)
+	if err != nil {
+		return false
+	}
+	return os.SameFile(rootInfo, candInfo)
+}
+
+func verifyConfinedNestedGitDirConfigs(
+	runCtx, parentCtx context.Context,
+	execPath string,
+	env []string,
+	resolvedRoot string,
+	repos []confinedNestedGitRepo,
+) (ok, timedOut, canceled bool) {
+	if len(repos) == 0 {
+		return true, false, false
+	}
+	if parentCtx != nil && parentCtx.Err() != nil {
+		return false, false, errors.Is(parentCtx.Err(), context.Canceled)
+	}
+	cache := make(map[string][]string, len(repos))
+	for _, repo := range repos {
+		resolvedRepoDir, dirErr := resolveDirectoryInsideRoot(resolvedRoot, repo.repoDir)
+		if dirErr != nil {
+			return false, false, false
+		}
+		cleanGitDir := filepath.Clean(repo.gitDir)
+		worktreeDirs, cached := cache[cleanGitDir]
+		if !cached {
+			var cfgOK bool
+			worktreeDirs, cfgOK = verifyConfinedGitDirConfigFilesInternal(
+				runCtx, execPath, env, resolvedRoot, cleanGitDir, true,
+				func(scope, name string) bool {
+					return isSafeGitSubmoduleConfigEntry(scope, name, nil)
+				},
+			)
+			if !cfgOK {
+				return checkGitRunCtxOutcome(runCtx, parentCtx)
+			}
+			cache[cleanGitDir] = worktreeDirs
+		}
+		for _, wt := range worktreeDirs {
+			if wt != resolvedRepoDir {
+				return false, false, false
+			}
+		}
+	}
+	return true, false, false
+}
+
+func verifyConfinedGitDirConfigFilesInternal(
+	runCtx context.Context,
+	execPath string,
+	env []string,
+	resolvedRoot, gitDir string,
+	scanAllKeys bool,
+	entryAllowed func(scope, name string) bool,
+) (worktreeTargets []string, ok bool) {
+	if resolvedRoot == "" || gitDir == "" {
+		return nil, false
+	}
+	cleanGitDir := filepath.Clean(gitDir)
+	configDirs := []string{cleanGitDir}
+	if commonDir, hasCommon, commonErr := resolveConfinedGitCommonDir(resolvedRoot, cleanGitDir); commonErr != nil {
+		return nil, false
 	} else if hasCommon && commonDir != configDirs[0] {
 		configDirs = append(configDirs, commonDir)
 	}
@@ -82,7 +189,7 @@ func verifyConfinedGitDirConfigFilesNoIncludes(
 	var fileEnv []string
 	for _, cfgDir := range configDirs {
 		if err := verifyConfinedGitReftableTablesList(resolvedRoot, cfgDir); err != nil {
-			return false
+			return nil, false
 		}
 		for _, baseName := range []string{"config", "config.worktree"} {
 			cfgPath := filepath.Join(cfgDir, baseName)
@@ -91,19 +198,21 @@ func verifyConfinedGitDirConfigFilesNoIncludes(
 				continue
 			}
 			if readErr != nil {
-				return false
+				return nil, false
 			}
-			needsScan := containsASCIIFold(raw, "include") ||
-				containsASCIIFold(raw, "extension") ||
-				containsASCIIFold(raw, "refstorage") ||
-				containsASCIIFold(raw, "objectformat")
-			if !needsScan {
-				continue
+			if !scanAllKeys {
+				needsScan := containsASCIIFold(raw, "include") ||
+					containsASCIIFold(raw, "extension") ||
+					containsASCIIFold(raw, "refstorage") ||
+					containsASCIIFold(raw, "objectformat")
+				if !needsScan {
+					continue
+				}
 			}
 			if fileEnv == nil {
 				fileEnv = withIsolatedGitConfigFileEnv(env)
 			}
-			var sawRefStorage, sawObjectFormat bool
+			var sawRefStorage, sawObjectFormat, sawWorktree bool
 			probeArgs := []string{"config", "--file", cfgPath, "--no-includes", "--null", "--list", "--name-only"}
 			cmd := buildDirectPrecheckCommand(execPath, hardenGitPrecheckBaseArgs(probeArgs))
 			cmd.Dir, cmd.Env = resolvedRoot, fileEnv
@@ -112,24 +221,44 @@ func verifyConfinedGitDirConfigFilesNoIncludes(
 					sawRefStorage = true
 				} else if strings.EqualFold(name, "extensions.objectformat") {
 					sawObjectFormat = true
+				} else if scanAllKeys && strings.EqualFold(name, "core.worktree") {
+					sawWorktree = true
 				}
 				return entryAllowed("local", name)
 			}) {
-				return false
+				return nil, false
 			}
 			if sawRefStorage && !verifyConfinedGitConfigFileValuesAllowed(
 				runCtx, execPath, fileEnv, resolvedRoot, cfgPath, "extensions.refstorage", isAllowedGitRefStorageValue,
 			) {
-				return false
+				return nil, false
 			}
 			if sawObjectFormat && !verifyConfinedGitConfigFileValuesAllowed(
 				runCtx, execPath, fileEnv, resolvedRoot, cfgPath, "extensions.objectformat", isAllowedGitObjectFormatValue,
 			) {
-				return false
+				return nil, false
+			}
+			if sawWorktree {
+				if !verifyConfinedGitConfigFileValuesAllowed(
+					runCtx, execPath, fileEnv, resolvedRoot, cfgPath, "core.worktree",
+					func(target string) bool {
+						if target == "" || target != strings.TrimSpace(target) || strings.ContainsRune(target, '\x00') {
+							return false
+						}
+						resolvedTarget, dirErr := resolveConfinedDirectoryNoLexicalClean(resolvedRoot, cleanGitDir, target)
+						if dirErr != nil {
+							return false
+						}
+						worktreeTargets = append(worktreeTargets, resolvedTarget)
+						return true
+					},
+				) {
+					return nil, false
+				}
 			}
 		}
 	}
-	return true
+	return worktreeTargets, true
 }
 
 func isAllowedGitRefStorageValue(val string) bool {
