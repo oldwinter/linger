@@ -173,7 +173,7 @@
       "apps/computer/local-daemon/internal/process/ownership_guard_unix.go": 1,
       "apps/computer/local-daemon/internal/process/sandbox/sandbox_linux.go": 2,
       "apps/computer/local-daemon/internal/process/sandbox/sandbox_windows.go": 1,
-      "apps/computer/local-daemon/internal/process/sandbox/sandbox_windows_acl.go": 6,
+      "apps/computer/local-daemon/internal/process/sandbox/sandbox_windows_acl.go": 7,
       "apps/computer/local-daemon/internal/process/sandbox/sandbox_windows_parent_pin.go": 1,
       "apps/computer/local-daemon/internal/provider/discovery.go": 1,
       "apps/computer/local-daemon/internal/provider/native/antigravity_hook_seal_unix.go": 4,

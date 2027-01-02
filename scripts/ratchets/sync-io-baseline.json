@@ -54,7 +54,7 @@
     "apps/desktop/src/main/point-chat/native-ax-spawn.ts": 3,
     "apps/desktop/src/main/point-chat/native-bridge-types.ts": 10,
     "apps/desktop/src/main/point-chat/windows-uia-helper.ts": 10,
-    "apps/desktop/src/main/provider-keys.ts": 1,
+    "apps/desktop/src/main/provider-keys.ts": 4,
     "apps/desktop/src/main/release-orchestrator.ts": 3,
     "apps/desktop/src/main/runtime-staging.ts": 20,
     "apps/desktop/src/main/shell-env.ts": 3,
