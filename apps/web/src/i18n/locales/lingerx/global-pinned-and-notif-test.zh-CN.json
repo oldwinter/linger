@@ -1,0 +1,28 @@
+{
+  "globalPinnedAndNotifTestLingerx": {
+    "pinSectionToTop": "置顶到顶部",
+    "unpinSectionFromTop": "取消置顶",
+    "pinnedTypeGroup": "群组 Room",
+    "pinnedTypeAgent": "Agent",
+    "pinnedTypeSection": "分组",
+    "pinnedSectionExpand": "展开已置顶分组 {name}",
+    "pinnedSectionCollapse": "折叠已置顶分组 {name}",
+    "sendTestNotification": "测试通知",
+    "testNotificationTitle": "LingerX 测试通知",
+    "testNotificationBody": "通知通道工作正常。有需要你处理的新消息时，会在这里提醒你。",
+    "testResultSent": "测试通知已发送。若未看到弹窗，请检查系统专注模式或免打扰设置。",
+    "testResultSentWhilePaused": "测试通知已发送，但常规通知目前暂停至 {time}。结束暂停前普通提醒不会弹出。",
+    "testResultResumeNow": "结束暂停",
+    "testResultPromptDismissed": "尚未获得通知权限。请在弹窗中选择允许后再试。",
+    "testResultRetryPermission": "重试请求",
+    "testResultDeniedDarwin": "通知权限已被关闭。请前往 macOS 系统设置 › 通知 › LingerX 开启允许通知，然后重新检测。",
+    "testResultDeniedWin32": "通知权限已被关闭。请前往 Windows 设置 › 系统 › 通知 › LingerX 开启通知，然后重新检测。",
+    "testResultDeniedLinux": "通知权限已被关闭。请在桌面环境的通知设置中允许 LingerX 发送通知，然后重新检测。",
+    "testResultDeniedWeb": "浏览器已关闭此站点的通知权限。请点击地址栏左侧的站点设置图标，将通知改为允许后重新检测。",
+    "testResultRecheckPermission": "重新检测权限",
+    "testResultRecheckGranted": "已检测到通知权限开启，可点击测试通知验证弹窗。",
+    "testResultBlocked": "测试通知被当前系统或浏览器拦截，请检查专注模式或免打扰设置后重试。",
+    "testResultRetry": "重试",
+    "testResultUnsupported": "当前浏览器或运行环境不支持系统桌面通知。"
+  }
+}

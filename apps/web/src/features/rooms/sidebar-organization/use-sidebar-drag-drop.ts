@@ -1,5 +1,6 @@
 import { type DragEvent, useCallback, useRef, useState } from "react";
 
+import { isPinnedCustomSectionKey } from "./global-pinned-lingerx";
 import type { SidebarSection } from "./sidebar-organization";
 
 const ROOM_DRAG_MIME = "application/x-linger-room-id";
@@ -16,6 +17,38 @@ export type SidebarDropTarget =
       sectionId: string;
     };
 
+export interface SidebarDragDropController {
+  readonly draggingRoomId: string | null;
+  readonly dropTarget: SidebarDropTarget | null;
+  readonly handleDragEnd: () => void;
+  readonly handleRowDragOver: (
+    event: DragEvent<HTMLElement>,
+    section: SidebarSection,
+    targetRoomId: string,
+  ) => void;
+  readonly handleRowDragStart: (
+    event: DragEvent<HTMLElement>,
+    roomId: string,
+  ) => void;
+  readonly handleRowDrop: (
+    event: DragEvent<HTMLElement>,
+    section: SidebarSection,
+    targetRoomId: string,
+  ) => void;
+  readonly handleSectionDragLeave: (
+    event: DragEvent<HTMLElement>,
+    sectionId: string,
+  ) => void;
+  readonly handleSectionDragOver: (
+    event: DragEvent<HTMLElement>,
+    section: SidebarSection,
+  ) => void;
+  readonly handleSectionDrop: (
+    event: DragEvent<HTMLElement>,
+    section: SidebarSection,
+  ) => void;
+}
+
 export function useSidebarDragDrop({
   onDropOnRow,
   onDropOnSection,
@@ -30,7 +63,7 @@ export function useSidebarDragDrop({
     section: SidebarSection;
     sourceRoomId: string;
   }) => void;
-}) {
+}): SidebarDragDropController {
   const [draggingRoomId, setDraggingRoomId] = useState<string | null>(null);
   const [dropTarget, setDropTarget] = useState<SidebarDropTarget | null>(null);
   const draggingRoomRef = useRef<string | null>(null);
@@ -93,6 +126,9 @@ export function useSidebarDragDrop({
     ) => {
       const sourceRoomId = resolveDraggedRoomId(event);
       if (!sourceRoomId || sourceRoomId === targetRoomId) return;
+      if (isPinnedCustomSectionKey(sourceRoomId) && section.kind !== "pinned") {
+        return;
+      }
       event.preventDefault();
       if (event.dataTransfer) {
         event.dataTransfer.dropEffect = "move";
@@ -123,6 +159,10 @@ export function useSidebarDragDrop({
         clearDrag();
         return;
       }
+      if (isPinnedCustomSectionKey(sourceRoomId) && section.kind !== "pinned") {
+        clearDrag();
+        return;
+      }
       event.preventDefault();
       event.stopPropagation();
       const currentTarget = dropTargetRef.current;
@@ -150,7 +190,13 @@ export function useSidebarDragDrop({
   const handleSectionDragOver = useCallback(
     (event: DragEvent<HTMLElement>, section: SidebarSection) => {
       const sourceRoomId = resolveDraggedRoomId(event);
-      if (!sourceRoomId || section.kind === "running") return;
+      if (
+        !sourceRoomId ||
+        section.kind === "running" ||
+        isPinnedCustomSectionKey(sourceRoomId)
+      ) {
+        return;
+      }
       event.preventDefault();
       if (event.dataTransfer) {
         event.dataTransfer.dropEffect = "move";
@@ -179,7 +225,11 @@ export function useSidebarDragDrop({
   const handleSectionDrop = useCallback(
     (event: DragEvent<HTMLElement>, section: SidebarSection) => {
       const sourceRoomId = resolveDraggedRoomId(event);
-      if (!sourceRoomId || section.kind === "running") {
+      if (
+        !sourceRoomId ||
+        section.kind === "running" ||
+        isPinnedCustomSectionKey(sourceRoomId)
+      ) {
         clearDrag();
         return;
       }
