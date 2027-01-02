@@ -21,6 +21,11 @@ import {
   type DesktopNotificationPermission,
   requestDesktopNotificationPermission,
 } from "./desktop-notification-permission";
+import {
+  DesktopNotificationTestButton,
+  DesktopNotificationTestDiagnosticBanner,
+  useDesktopNotificationTestController,
+} from "./desktop-notification-test-panel";
 import { formatLocale } from "@/i18n/language";
 import type { Message } from "@/i18n/messages";
 import { useTranslation } from "@/i18n/use-translation";
@@ -75,9 +80,20 @@ export function DesktopNotificationsSettings({
   const positionRadioRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const subsessionLabelId = useId();
   const subsessionDescId = useId();
-  const [permission, setPermission] = useState<DesktopNotificationPermission>(
-    desktopNotificationPermission,
-  );
+  const [permissionState, setPermissionState] = useState<{
+    readonly accountId: string | undefined;
+    readonly value: DesktopNotificationPermission;
+  }>(() => ({
+    accountId,
+    value: desktopNotificationPermission(),
+  }));
+  const permission =
+    permissionState.accountId === accountId
+      ? permissionState.value
+      : desktopNotificationPermission();
+  const setPermission = (next: DesktopNotificationPermission) => {
+    setPermissionState({ accountId, value: next });
+  };
   const [requesting, setRequesting] = useState(false);
   const arrivalPosition = useArrivalNotificationPosition(accountId);
   const pauseUntil = useDesktopNotificationPause(accountId);
@@ -92,12 +108,23 @@ export function DesktopNotificationsSettings({
     subsessionCompletionNotifications,
   } = useAccountNotificationPreferences(accountId);
 
+  const testController = useDesktopNotificationTestController({
+    accountId,
+    pausedUntil,
+    setPermission,
+  });
+
   async function enable() {
     setRequesting(true);
     try {
-      setPermission(await requestDesktopNotificationPermission());
+      const next = await requestDesktopNotificationPermission();
+      if (!testController.mountedRef.current) return;
+      setPermission(next);
+      if (next === "granted") {
+        testController.clearDismissedPromptNotice();
+      }
     } finally {
-      setRequesting(false);
+      if (testController.mountedRef.current) setRequesting(false);
     }
   }
 
@@ -125,6 +152,23 @@ export function DesktopNotificationsSettings({
         {t(m.enable)}
       </Button>
     ) : null;
+
+  const actionControls = (
+    <div className="flex flex-wrap items-center gap-2">
+      {enableButton}
+      <DesktopNotificationTestButton
+        controller={testController}
+        requesting={requesting}
+      />
+    </div>
+  );
+
+  const testDiagnosticBanner = (
+    <DesktopNotificationTestDiagnosticBanner
+      controller={testController}
+      embedded={embedded}
+    />
+  );
 
   const pauseControls =
     permission === "granted" ? (
@@ -351,6 +395,7 @@ export function DesktopNotificationsSettings({
         description={statusText}
         footer={
           <>
+            {testDiagnosticBanner}
             {pauseControls}
             <p className="mt-2 text-xs text-muted-foreground">
               {t(m.desktopNotificationsFooter)}
@@ -361,20 +406,21 @@ export function DesktopNotificationsSettings({
         }
         label={t(m.desktopNotifications)}
       >
-        {enableButton}
+        {actionControls}
       </SettingRow>
     );
   }
 
   return (
     <section className="rounded-2xl border border-border/70 bg-card p-6 shadow-outline">
-      <div className="flex min-h-7 items-center justify-between gap-3">
+      <div className="flex min-h-7 flex-wrap items-center justify-between gap-3">
         <h2 className="text-sm font-medium text-app-ink">
           {t(m.desktopNotifications)}
         </h2>
-        {enableButton}
+        {actionControls}
       </div>
       <p className="mt-3 text-sm text-muted-foreground">{statusText}</p>
+      {testDiagnosticBanner}
       {pauseControls}
       <p className="mt-2 text-xs text-muted-foreground">
         {t(m.desktopNotificationsFooter)}

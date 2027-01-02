@@ -365,9 +365,14 @@ export function buildSidebarSections({
     );
   }
 
+  let hasPinnedCustomSections = false;
   for (const custom of organization.customSections) {
     const bucket = customBuckets.get(custom.id) ?? [];
     if (isFiltered && bucket.length === 0) continue;
+    if (pinnedIndex.has(customSectionKey(custom.id))) {
+      hasPinnedCustomSections = true;
+      continue;
+    }
     const roomIndex = new Map(custom.roomIds.map((id, index) => [id, index]));
     bucket.sort((left, right) => {
       const manualCompare = (a: TeamHubRoomListItem, b: TeamHubRoomListItem) =>
@@ -397,7 +402,7 @@ export function buildSidebarSections({
     );
   }
 
-  const hasOtherSectionsAbove = sections.length > 0;
+  const hasOtherSectionsAbove = sections.length > 0 || hasPinnedCustomSections;
   const hasBothDefaultKinds = groupRooms.length > 0 && agentRooms.length > 0;
 
   if (hasBothDefaultKinds) {
@@ -557,14 +562,16 @@ export function deleteCustomSection(
   organization: RoomSidebarOrganization,
   sectionId: string,
 ): RoomSidebarOrganization {
+  const sectionKey = customSectionKey(sectionId);
   const nextCollapsed = { ...organization.collapsedSections };
-  delete nextCollapsed[customSectionKey(sectionId)];
+  delete nextCollapsed[sectionKey];
   return {
     ...organization,
     collapsedSections: nextCollapsed,
     customSections: organization.customSections.filter(
       (section) => section.id !== sectionId,
     ),
+    pinnedOrder: organization.pinnedOrder.filter((key) => key !== sectionKey),
   };
 }
 

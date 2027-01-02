@@ -2,8 +2,10 @@ import {
   ArrowDown01Icon,
   Delete02Icon,
   PencilEdit02Icon,
+  PinIcon,
+  PinOffIcon,
 } from "@hugeicons/core-free-icons";
-import type { DragEvent, ReactNode } from "react";
+import type { DragEvent, MouseEvent, ReactNode } from "react";
 
 import { ActionMenu } from "@/components/ui/action-menu";
 import { Icon } from "@/components/ui/icon";
@@ -12,29 +14,36 @@ import { cn } from "@/lib/cn";
 
 import { CalmStatusDot } from "../calm-status-lingerx/calm-status-dot";
 import { roomListMessages as m } from "../room-list.messages";
+import { globalPinnedAndNotifTestMessages as gm } from "./global-pinned-and-notif-test.messages";
 import type { SidebarSection } from "./sidebar-organization";
 
 export function SidebarSectionHeader({
   dropActive = false,
   needsYouBadge,
+  onContextMenu,
   onDelete,
   onDragLeave,
   onDragOver,
   onDrop,
   onRename,
   onToggleCollapse,
+  onTogglePin,
+  pinned = false,
   section,
   title,
   trailing,
 }: {
   dropActive?: boolean;
   needsYouBadge?: ReactNode;
+  onContextMenu?: (event: MouseEvent<HTMLDivElement>) => void;
   onDelete?: () => void;
   onDragLeave?: (event: DragEvent<HTMLDivElement>) => void;
   onDragOver?: (event: DragEvent<HTMLDivElement>) => void;
   onDrop?: (event: DragEvent<HTMLDivElement>) => void;
   onRename?: () => void;
   onToggleCollapse: () => void;
+  onTogglePin?: () => void;
+  pinned?: boolean;
   section: SidebarSection;
   title: string;
   trailing?: ReactNode;
@@ -53,6 +62,7 @@ export function SidebarSectionHeader({
         dropActive ? "bg-app-hover/90 ring-2 ring-ring" : "hover:bg-muted/50",
       )}
       data-section-header={section.id}
+      onContextMenu={onContextMenu}
       onDragLeave={onDragLeave}
       onDragOver={onDragOver}
       onDrop={onDrop}
@@ -141,6 +151,22 @@ export function SidebarSectionHeader({
           <ActionMenu
             buttonClassName="flex size-5 items-center justify-center rounded-md text-app-muted transition-colors hover:bg-foreground/5 hover:text-foreground aria-expanded:bg-foreground/5 aria-expanded:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
             items={[
+              ...(onTogglePin
+                ? [
+                    {
+                      icon: (
+                        <Icon icon={pinned ? PinOffIcon : PinIcon} size={14} />
+                      ),
+                      label: t(
+                        pinned ? gm.unpinSectionFromTop : gm.pinSectionToTop,
+                      ),
+                      onSelect: onTogglePin,
+                      testId: pinned
+                        ? "custom-section-action-unpin"
+                        : "custom-section-action-pin",
+                    },
+                  ]
+                : []),
               {
                 icon: <Icon icon={PencilEdit02Icon} size={14} />,
                 label: t(m.renameSection),
