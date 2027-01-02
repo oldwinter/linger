@@ -37,7 +37,7 @@ export function DesktopComputerSetup({
         </Button>
         {desktop.error ? (
           <p role="alert" className="text-xs text-app-danger">
-            {desktop.error}
+            {t(desktop.error)}
           </p>
         ) : null}
       </div>

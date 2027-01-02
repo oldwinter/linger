@@ -86,38 +86,56 @@ export function DesktopTailscaleMeshSection({
 
   useEffect(() => {
     let active = true;
-    void bridge
-      .getState()
-      .then((initial) => {
-        if (!active) return;
-        const normalized = normalizeDesktopTailscaleMeshState(initial);
-        if (!normalized) {
-          setLoadError(m.loadFailed);
-          return;
-        }
-        setLoadError(null);
-        setState(normalized);
-        if (!draftInitializedRef.current) {
-          draftInitializedRef.current = true;
-          setDraftPort(String(normalized.config.port));
-          setDraftCustomHost(normalized.config.customHost ?? "");
-        }
-      })
-      .catch((error: unknown) => {
-        if (!active) return;
+    try {
+      void Promise.resolve(bridge.getState())
+        .then((initial) => {
+          if (!active) return;
+          const normalized = normalizeDesktopTailscaleMeshState(initial);
+          if (!normalized) {
+            setLoadError(m.loadFailed);
+            return;
+          }
+          setLoadError(null);
+          setState(normalized);
+          if (!draftInitializedRef.current) {
+            draftInitializedRef.current = true;
+            setDraftPort(String(normalized.config.port));
+            setDraftCustomHost(normalized.config.customHost ?? "");
+          }
+        })
+        .catch((error: unknown) => {
+          if (!active) return;
+          setLoadError(resolveTailscaleMeshError(error, "load"));
+        });
+    } catch (error: unknown) {
+      if (active) {
         setLoadError(resolveTailscaleMeshError(error, "load"));
-      });
+      }
+    }
 
-    const off = bridge.onState((next) => {
-      if (!active) return;
-      const normalized = normalizeDesktopTailscaleMeshState(next);
-      if (!normalized) return;
-      setLoadError(null);
-      setState(normalized);
-    });
+    let off: unknown;
+    if (typeof bridge.onState === "function") {
+      try {
+        off = bridge.onState((next) => {
+          if (!active) return;
+          const normalized = normalizeDesktopTailscaleMeshState(next);
+          if (!normalized) return;
+          setLoadError(null);
+          setState(normalized);
+        });
+      } catch {
+        // Degrade cleanly if preload onState throws synchronously.
+      }
+    }
     return () => {
       active = false;
-      off();
+      if (typeof off === "function") {
+        try {
+          (off as () => void)();
+        } catch {
+          // Ignore preload unsubscribe errors on unmount.
+        }
+      }
     };
   }, [bridge]);
 
@@ -167,7 +185,7 @@ export function DesktopTailscaleMeshSection({
     retryingLoadRef.current = true;
     setRetryingLoad(true);
     try {
-      const initial = await bridge.getState();
+      const initial = await Promise.resolve(bridge.getState());
       if (!mountedRef.current) return;
       const normalized = normalizeDesktopTailscaleMeshState(initial);
       if (!normalized) {
@@ -233,7 +251,7 @@ export function DesktopTailscaleMeshSection({
     setBusy(true);
     setErrorMessage(null);
     try {
-      const rawNext = await bridge.run(command);
+      const rawNext = await Promise.resolve(bridge.run(command));
       const next = normalizeDesktopTailscaleMeshState(rawNext);
       if (mountedRef.current && next) {
         setState(next);

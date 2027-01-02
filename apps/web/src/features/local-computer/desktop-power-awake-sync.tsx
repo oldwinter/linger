@@ -172,37 +172,60 @@ export function DesktopPowerAwakeSync({
     const computer = desktopComputer();
     if (!computer) return;
     let active = true;
-    void computer
-      .getStatus()
-      .then((status) => {
-        if (!active) return;
-        const id =
-          typeof status?.computerId === "string" && status.computerId.trim()
-            ? status.computerId.trim()
-            : undefined;
-        setLocalComputerId(id);
-      })
-      .catch(() => undefined);
-    const off =
-      typeof computer.onStatus === "function"
-        ? computer.onStatus((status) => {
-            if (!active) return;
-            const id =
-              typeof status?.computerId === "string" && status.computerId.trim()
-                ? status.computerId.trim()
-                : undefined;
-            setLocalComputerId(id);
-          })
-        : undefined;
+    try {
+      void Promise.resolve(computer.getStatus())
+        .then((status) => {
+          if (!active) return;
+          const id =
+            typeof status?.computerId === "string" && status.computerId.trim()
+              ? status.computerId.trim()
+              : undefined;
+          setLocalComputerId(id);
+        })
+        .catch(() => undefined);
+    } catch {
+      // Degrade cleanly if preload computer.getStatus throws synchronously.
+    }
+    let off: unknown;
+    if (typeof computer.onStatus === "function") {
+      try {
+        off = computer.onStatus((status) => {
+          if (!active) return;
+          const id =
+            typeof status?.computerId === "string" && status.computerId.trim()
+              ? status.computerId.trim()
+              : undefined;
+          setLocalComputerId(id);
+        });
+      } catch {
+        // Degrade cleanly if preload computer.onStatus throws synchronously.
+      }
+    }
     return () => {
       active = false;
-      off?.();
+      if (typeof off === "function") {
+        try {
+          (off as () => void)();
+        } catch {
+          // Ignore preload unsubscribe errors on unmount.
+        }
+      }
     };
   }, [canSync]);
 
   useEffect(() => {
     if (!canSync || !bridge?.syncActiveRuns) return;
     let lastSerialized: string | undefined;
+
+    const pushIds = (ids: readonly string[]) => {
+      try {
+        void Promise.resolve(bridge.syncActiveRuns?.(ids)).catch(
+          () => undefined,
+        );
+      } catch {
+        // Degrade cleanly if preload syncActiveRuns throws synchronously.
+      }
+    };
 
     const pushIfChanged = (force = false) => {
       const ids = readPassiveActiveRunIds(
@@ -214,7 +237,7 @@ export function DesktopPowerAwakeSync({
       const serialized = ids.join("\n");
       if (!force && serialized === lastSerialized) return;
       lastSerialized = serialized;
-      void bridge.syncActiveRuns?.(ids).catch(() => undefined);
+      pushIds(ids);
     };
 
     pushIfChanged(true);
@@ -235,7 +258,7 @@ export function DesktopPowerAwakeSync({
       const serialized = ids.join("\n");
       if (ids.length > 0 || serialized !== lastSerialized) {
         lastSerialized = serialized;
-        void bridge.syncActiveRuns?.(ids).catch(() => undefined);
+        pushIds(ids);
       }
     }, HEARTBEAT_INTERVAL_MS);
 
@@ -248,7 +271,13 @@ export function DesktopPowerAwakeSync({
   useEffect(() => {
     if (!bridge || typeof bridge.syncActiveRuns !== "function") return;
     return () => {
-      void bridge.syncActiveRuns?.([]).catch(() => undefined);
+      try {
+        void Promise.resolve(bridge.syncActiveRuns?.([])).catch(
+          () => undefined,
+        );
+      } catch {
+        // Ignore preload sync errors on unmount.
+      }
     };
   }, [bridge]);
 

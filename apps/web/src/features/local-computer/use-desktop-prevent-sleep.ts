@@ -42,8 +42,18 @@ export function useDesktopPreventSleep() {
   const [api] = useState(desktopSettingsApi);
   const [settings, setSettings] = useState<DesktopSettingsSnapshot>();
   const revision = useRef(0);
+  const savingRef = useRef(false);
+  const mountedRef = useRef(true);
   const [saving, setSaving] = useState(false);
   const [failed, setFailed] = useState(false);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      savingRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     if (typeof api?.get !== "function" || typeof api.set !== "function") return;
@@ -64,43 +74,67 @@ export function useDesktopPreventSleep() {
     }
     listeners.add(applyUpdate);
 
-    void api
-      .get()
-      .then((next) => {
-        if (
-          active &&
-          !receivedUpdate &&
-          typeof next?.preventSleep === "boolean"
-        ) {
-          setSettings(next);
-        }
-      })
-      .catch(() => undefined);
+    try {
+      void Promise.resolve(api.get())
+        .then((next) => {
+          if (
+            active &&
+            !receivedUpdate &&
+            typeof next?.preventSleep === "boolean"
+          ) {
+            setSettings(next);
+          }
+        })
+        .catch(() => undefined);
+    } catch {
+      // Degrade cleanly if preload settings.get throws synchronously.
+    }
 
-    const off =
-      typeof api.onChange === "function"
-        ? api.onChange((next) => {
-            if (typeof next?.preventSleep === "boolean") {
-              applyUpdate(next);
-            }
-          })
-        : undefined;
+    let off: unknown;
+    if (typeof api.onChange === "function") {
+      try {
+        off = api.onChange((next) => {
+          if (typeof next?.preventSleep === "boolean") {
+            applyUpdate(next);
+          }
+        });
+      } catch {
+        // Degrade cleanly if preload settings.onChange throws synchronously.
+      }
+    }
 
     return () => {
       active = false;
       listeners.delete(applyUpdate);
-      off?.();
+      if (typeof off === "function") {
+        try {
+          (off as () => void)();
+        } catch {
+          // Ignore preload unsubscribe errors on unmount.
+        }
+      }
     };
   }, [api]);
 
   const toggle = useCallback(
     (next: boolean) => {
-      if (typeof api?.set !== "function") return;
+      if (typeof api?.set !== "function" || savingRef.current) return;
+      savingRef.current = true;
       setFailed(false);
       setSaving(true);
       const before = revision.current;
-      api
-        .set({ preventSleep: next })
+      let pending: Promise<DesktopSettingsSnapshot>;
+      try {
+        pending = Promise.resolve(api.set({ preventSleep: next }));
+      } catch {
+        savingRef.current = false;
+        if (mountedRef.current) {
+          setFailed(true);
+          setSaving(false);
+        }
+        return;
+      }
+      void pending
         .then((updated) => {
           if (revision.current !== before) return;
           notifyLocalListeners(
@@ -110,8 +144,13 @@ export function useDesktopPreventSleep() {
               : { preventSleep: next },
           );
         })
-        .catch(() => setFailed(true))
-        .finally(() => setSaving(false));
+        .catch(() => {
+          if (mountedRef.current) setFailed(true);
+        })
+        .finally(() => {
+          savingRef.current = false;
+          if (mountedRef.current) setSaving(false);
+        });
     },
     [api],
   );

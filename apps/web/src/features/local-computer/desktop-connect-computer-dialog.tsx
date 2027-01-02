@@ -107,38 +107,56 @@ export function DesktopConnectComputerDialog({
   useEffect(() => {
     let active = true;
     setLoadError(null);
-    void bridge
-      .getState()
-      .then((initial) => {
-        if (!active) return;
-        const normalized = normalizeDesktopTailscaleMeshState(initial);
-        if (!normalized) {
-          setLoadError(m.loadFailed);
-          return;
-        }
-        setLoadError(null);
-        setState(normalized);
-        if (!tabInitializedRef.current) {
-          tabInitializedRef.current = true;
-          setTab(normalized.mode === "remote_spoke" ? "join" : "add");
-        }
-      })
-      .catch((error: unknown) => {
-        if (!active) return;
+    try {
+      void Promise.resolve(bridge.getState())
+        .then((initial) => {
+          if (!active) return;
+          const normalized = normalizeDesktopTailscaleMeshState(initial);
+          if (!normalized) {
+            setLoadError(m.loadFailed);
+            return;
+          }
+          setLoadError(null);
+          setState(normalized);
+          if (!tabInitializedRef.current) {
+            tabInitializedRef.current = true;
+            setTab(normalized.mode === "remote_spoke" ? "join" : "add");
+          }
+        })
+        .catch((error: unknown) => {
+          if (!active) return;
+          setLoadError(resolveTailscaleMeshError(error, "load"));
+        });
+    } catch (error: unknown) {
+      if (active) {
         setLoadError(resolveTailscaleMeshError(error, "load"));
-      });
-
-    const off = bridge.onState((next) => {
-      if (!active) return;
-      const normalized = normalizeDesktopTailscaleMeshState(next);
-      if (normalized) {
-        setLoadError(null);
-        setState(normalized);
       }
-    });
+    }
+
+    let off: unknown;
+    if (typeof bridge.onState === "function") {
+      try {
+        off = bridge.onState((next) => {
+          if (!active) return;
+          const normalized = normalizeDesktopTailscaleMeshState(next);
+          if (normalized) {
+            setLoadError(null);
+            setState(normalized);
+          }
+        });
+      } catch {
+        // Degrade cleanly if preload onState throws synchronously.
+      }
+    }
     return () => {
       active = false;
-      off();
+      if (typeof off === "function") {
+        try {
+          (off as () => void)();
+        } catch {
+          // Ignore preload unsubscribe errors on unmount.
+        }
+      }
     };
   }, [bridge, reloadNonce]);
 
@@ -190,7 +208,7 @@ export function DesktopConnectComputerDialog({
     setBusy(true);
     setErrorMessage(null);
     try {
-      const rawNext = await bridge.run(command);
+      const rawNext = await Promise.resolve(bridge.run(command));
       const next = normalizeDesktopTailscaleMeshState(rawNext);
       if (mountedRef.current && next) {
         setState(next);

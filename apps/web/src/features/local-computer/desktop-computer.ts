@@ -1,7 +1,7 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 import { useDesktopLocalWorkspaceState } from "@/app/desktop-shell";
-import { translate } from "@/i18n/language";
+import type { Message } from "@/i18n/messages";
 
 import { desktopComputerMessages } from "./desktop-computer.messages";
 
@@ -48,10 +48,42 @@ export interface DesktopComputer {
   readonly settled: boolean;
   readonly connecting: boolean;
   readonly refreshing: boolean;
-  readonly error: string | undefined;
+  readonly error: Message<string> | null;
   connect(): void;
   refreshStatus(): Promise<DesktopComputerStatus | undefined>;
   recheckRuntimeHealth(): Promise<boolean>;
+}
+
+const DESKTOP_COMPUTER_ERROR_CODES: Record<string, Message<string>> = {
+  COMPUTER_CONNECT_FAILED: desktopComputerMessages.couldNotConnect,
+  COMPUTER_STATUS_CHECK_FAILED: desktopComputerMessages.couldNotCheck,
+};
+
+function readDesktopComputerErrorCode(error: unknown): string | undefined {
+  if (!error || typeof error !== "object" || Array.isArray(error)) {
+    return undefined;
+  }
+  const code = (error as { code?: unknown }).code;
+  return typeof code === "string" && code.trim() ? code.trim() : undefined;
+}
+
+/**
+ * Maps an Electron IPC error from `window.lingerDesktop.computer` to a
+ * localized message via a strict structured error-code allowlist so raw
+ * `error.message` strings (host paths, loopback URLs, Bearer tokens, or
+ * Electron IPC prefixes) never reach UI alerts.
+ */
+export function resolveDesktopComputerError(
+  error: unknown,
+  fallback: "connect" | "check",
+): Message<string> {
+  const code = readDesktopComputerErrorCode(error);
+  if (code && Object.hasOwn(DESKTOP_COMPUTER_ERROR_CODES, code)) {
+    return DESKTOP_COMPUTER_ERROR_CODES[code]!;
+  }
+  return fallback === "connect"
+    ? desktopComputerMessages.couldNotConnect
+    : desktopComputerMessages.couldNotCheck;
 }
 
 let desktopComputerOverrideForTest: (() => DesktopComputer | undefined) | null =
@@ -80,90 +112,168 @@ export function useDesktopComputer(): DesktopComputer | undefined {
   const [settled, setSettled] = useState(false);
   const [connecting, setConnecting] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
-  const [error, setError] = useState<string>();
+  const [error, setError] = useState<Message<string> | null>(null);
+  const mountedRef = useRef(true);
+  const connectingRef = useRef(false);
+  const refreshingRef = useRef(false);
+  const recheckingRef = useRef(false);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      connectingRef.current = false;
+      refreshingRef.current = false;
+      recheckingRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     if (!api) return;
     let active = true;
     // A status read that never answers must not hold the page back for long.
-    const settleTimer = setTimeout(() => setSettled(true), 2_000);
-    void api
-      .getStatus()
-      .then((next) => {
-        if (active) setStatus(next);
-      })
-      .catch(() => undefined)
-      .finally(() => {
+    const settleTimer = setTimeout(() => {
+      if (active) setSettled(true);
+    }, 2_000);
+    if (typeof api.getStatus === "function") {
+      try {
+        void Promise.resolve(api.getStatus())
+          .then((next) => {
+            if (active && next && typeof next === "object") setStatus(next);
+          })
+          .catch(() => undefined)
+          .finally(() => {
+            clearTimeout(settleTimer);
+            if (active) setSettled(true);
+          });
+      } catch {
         clearTimeout(settleTimer);
         if (active) setSettled(true);
-      });
-    const off = api.onStatus((next) => setStatus(next));
+      }
+    } else {
+      clearTimeout(settleTimer);
+      setSettled(true);
+    }
+
+    let off: unknown;
+    if (typeof api.onStatus === "function") {
+      try {
+        off = api.onStatus((next) => {
+          if (active && next && typeof next === "object") setStatus(next);
+        });
+      } catch {
+        // Degrade cleanly if preload onStatus throws synchronously.
+      }
+    }
     return () => {
       active = false;
       clearTimeout(settleTimer);
-      off();
+      if (typeof off === "function") {
+        try {
+          (off as () => void)();
+        } catch {
+          // Ignore preload unsubscribe errors on unmount.
+        }
+      }
     };
   }, [api]);
 
   const refreshStatus = useCallback(async () => {
-    if (!api) return undefined;
+    if (!api || typeof api.getStatus !== "function" || refreshingRef.current) {
+      return undefined;
+    }
+    refreshingRef.current = true;
     setRefreshing(true);
-    setError(undefined);
+    setError(null);
     try {
-      const next = await api.getStatus();
-      setStatus(next);
+      const next = await Promise.resolve(api.getStatus());
+      if (mountedRef.current && next && typeof next === "object") {
+        setStatus(next);
+      }
       return next;
     } catch (reason: unknown) {
-      setError(
-        reason instanceof Error
-          ? reason.message
-          : translate(desktopComputerMessages.couldNotCheck),
-      );
+      if (mountedRef.current) {
+        setError(resolveDesktopComputerError(reason, "check"));
+      }
       return undefined;
     } finally {
-      setRefreshing(false);
+      refreshingRef.current = false;
+      if (mountedRef.current) setRefreshing(false);
     }
   }, [api]);
 
   const connect = useCallback(() => {
-    if (!api) return;
+    if (!api || typeof api.enroll !== "function" || connectingRef.current) {
+      return;
+    }
+    connectingRef.current = true;
     setConnecting(true);
-    setError(undefined);
-    api
-      .enroll()
-      .then(async ({ computerId }) => {
-        setStatus((current) =>
-          current ? { ...current, computerId } : current,
-        );
-        try {
-          const next = await api.getStatus();
-          setStatus({ ...next, computerId: next.computerId ?? computerId });
-        } catch {
-          // Keep the enrolled computerId even if an immediate status read fails.
+    setError(null);
+    let pending: Promise<{ computerId: string }>;
+    try {
+      pending = Promise.resolve(api.enroll());
+    } catch (reason: unknown) {
+      connectingRef.current = false;
+      if (mountedRef.current) {
+        setError(resolveDesktopComputerError(reason, "connect"));
+        setConnecting(false);
+      }
+      return;
+    }
+    void pending
+      .then(async (enrolled) => {
+        const computerId = enrolled?.computerId;
+        if (mountedRef.current && computerId) {
+          setStatus((current) =>
+            current ? { ...current, computerId } : current,
+          );
+        }
+        if (typeof api.getStatus === "function") {
+          try {
+            const next = await Promise.resolve(api.getStatus());
+            if (mountedRef.current && next && typeof next === "object") {
+              setStatus({
+                ...next,
+                ...(computerId
+                  ? { computerId: next.computerId ?? computerId }
+                  : {}),
+              });
+            }
+          } catch {
+            // Keep the enrolled computerId even if an immediate status read fails.
+          }
         }
       })
-      .catch((reason: unknown) =>
-        setError(
-          reason instanceof Error
-            ? reason.message
-            : translate(desktopComputerMessages.couldNotConnect),
-        ),
-      )
-      .finally(() => setConnecting(false));
+      .catch((reason: unknown) => {
+        if (mountedRef.current) {
+          setError(resolveDesktopComputerError(reason, "connect"));
+        }
+      })
+      .finally(() => {
+        connectingRef.current = false;
+        if (mountedRef.current) setConnecting(false);
+      });
   }, [api]);
 
   const recheckRuntimeHealth = useCallback(async () => {
-    if (!api?.recheckRuntimeHealth) return false;
-    try {
-      const result = await api.recheckRuntimeHealth();
-      return result.queued === true;
-    } catch (reason: unknown) {
-      setError(
-        reason instanceof Error
-          ? reason.message
-          : translate(desktopComputerMessages.couldNotCheck),
-      );
+    if (
+      !api ||
+      typeof api.recheckRuntimeHealth !== "function" ||
+      recheckingRef.current
+    ) {
       return false;
+    }
+    recheckingRef.current = true;
+    try {
+      const result = await Promise.resolve(api.recheckRuntimeHealth());
+      return result?.queued === true;
+    } catch (reason: unknown) {
+      if (mountedRef.current) {
+        setError(resolveDesktopComputerError(reason, "check"));
+      }
+      return false;
+    } finally {
+      recheckingRef.current = false;
     }
   }, [api]);
 
