@@ -17,6 +17,7 @@ import type {
 import { commonMessages } from "@/i18n/common.messages";
 import { translate } from "@/i18n/language";
 import { writeClipboardText } from "@/lib/clipboard";
+import { formatSafeUiError } from "@/lib/safe-error-detail";
 
 import {
   type LibraryFolder,
@@ -373,11 +374,12 @@ export function useLibraryBulkActions({
       setOutcome(describeOutcome(active.kind, documentIds.length, []));
     } catch (cause) {
       setConflictError(
-        cause instanceof Error
-          ? cause.message
-          : translate(
-              active.kind === "move" ? m.itemNotMoved : m.documentNotDeleted,
-            ),
+        formatSafeUiError(
+          cause,
+          translate(
+            active.kind === "move" ? m.itemNotMoved : m.documentNotDeleted,
+          ),
+        ),
       );
     } finally {
       try {
@@ -454,13 +456,57 @@ export function useLibraryBulkActions({
             body: { document_ids: chunk.map((doc) => doc.id) },
           }),
         );
-        for (const id of res.succeeded ?? []) {
+        if (!res || typeof res !== "object" || Array.isArray(res)) {
+          failed.push(...chunk);
+          continue;
+        }
+        const rawSucceeded = res.succeeded;
+        const rawFailed = res.failed;
+        const hasValidSucceeded =
+          rawSucceeded === undefined ||
+          rawSucceeded === null ||
+          (Array.isArray(rawSucceeded) &&
+            rawSucceeded.every((id) => typeof id === "string"));
+        const hasValidFailed =
+          rawFailed === undefined ||
+          rawFailed === null ||
+          (Array.isArray(rawFailed) &&
+            rawFailed.every(
+              (failure) =>
+                failure !== null &&
+                typeof failure === "object" &&
+                !Array.isArray(failure) &&
+                "document_id" in failure &&
+                typeof failure.document_id === "string",
+            ));
+        if (!hasValidSucceeded || !hasValidFailed) {
+          failed.push(...chunk);
+          continue;
+        }
+        const chunkSucceeded = new Set<string>();
+        for (const id of rawSucceeded ?? []) {
+          if (!byId.has(id)) continue;
+          chunkSucceeded.add(id);
           succeeded.add(id);
           removeRecentDocument(accountId, tenantId, id);
         }
-        for (const failure of res.failed ?? []) {
+        const chunkFailedIds = new Set<string>();
+        for (const failure of rawFailed ?? []) {
           const doc = byId.get(failure.document_id);
-          if (doc) failed.push(doc);
+          if (
+            doc &&
+            !chunkSucceeded.has(doc.id) &&
+            !chunkFailedIds.has(doc.id)
+          ) {
+            chunkFailedIds.add(doc.id);
+            failed.push(doc);
+          }
+        }
+        for (const doc of chunk) {
+          if (!chunkSucceeded.has(doc.id) && !chunkFailedIds.has(doc.id)) {
+            chunkFailedIds.add(doc.id);
+            failed.push(doc);
+          }
         }
       } catch (err) {
         // Mixed-version compatibility: fall back to single-DELETE if an older

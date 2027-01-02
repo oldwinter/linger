@@ -844,4 +844,87 @@ describe("SettingsMcpPage", () => {
     );
     expect(screen.getByTestId("mcp-shared-create-form")).toBeVisible();
   });
+
+  it("redacts ENOENT on shared load, agents load, create, and delete failures", async () => {
+    const enoent = "ENOENT: open /var/run/secret.sock";
+    const runtime = createTestTeamHubRuntime();
+    let listMode: "enoent" | "valid" = "enoent";
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/mcp-servers", () => {
+      if (listMode === "enoent") {
+        return teamHubErrorResponse(500, "STORAGE_UNAVAILABLE", enoent);
+      }
+      return {
+        servers: [
+          {
+            mcp_server_id: "mcp_shared_1",
+            scope: "tenant_shared" as const,
+            name: "github-mcp",
+            transport: "streamable_http" as const,
+            url: "https://api.githubcopilot.com/mcp/",
+            args: [],
+            allowed_tools: [],
+            auth_configured: false,
+            secret_previews: [],
+            enabled: true,
+            created_at: "2026-12-21T00:00:00Z",
+            updated_at: "2026-12-21T00:00:00Z",
+          },
+        ],
+      };
+    });
+    runtime.server.on("POST", "/v0/tenants/{tenantId}/mcp-servers", () =>
+      teamHubErrorResponse(500, "STORAGE_UNAVAILABLE", enoent),
+    );
+    runtime.server.on(
+      "DELETE",
+      "/v0/tenants/{tenantId}/mcp-servers/{mcpServerId}",
+      () => teamHubErrorResponse(500, "STORAGE_UNAVAILABLE", enoent),
+    );
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/agents", () =>
+      teamHubErrorResponse(500, "STORAGE_UNAVAILABLE", enoent),
+    );
+
+    // 1. Shared list 500 ENOENT -> redacted localized fallback.
+    renderMcpPage(runtime);
+    const loadAlert = await screen.findByRole("alert");
+    expect(loadAlert).toHaveTextContent("Could not load shared MCP servers.");
+    expect(loadAlert.textContent).not.toMatch(/ENOENT|secret\.sock/i);
+
+    // 2. Agents tab 500 ENOENT -> redacted localized fallback.
+    fireEvent.click(screen.getByRole("tab", { name: "By Agent" }));
+    const agentsAlert = await screen.findByRole("alert");
+    expect(agentsAlert).toHaveTextContent("Could not load workspace Agents.");
+    expect(agentsAlert.textContent).not.toMatch(/ENOENT|secret\.sock/i);
+    cleanup();
+
+    // 3. Create & Delete 500 ENOENT -> redacted localized fallbacks.
+    listMode = "valid";
+    renderMcpPage(runtime);
+    expect(await screen.findByText("github-mcp")).toBeVisible();
+
+    fireEvent.click(await screen.findByTestId("mcp-add-shared-btn"));
+    fireEvent.change(screen.getByLabelText("Server name"), {
+      target: { value: "linear-mcp" },
+    });
+    fireEvent.change(screen.getByLabelText("Server URL"), {
+      target: { value: "https://mcp.linear.app/mcp" },
+    });
+    fireEvent.click(screen.getByTestId("mcp-shared-submit-btn"));
+    const createAlert = await screen.findByRole("alert");
+    expect(createAlert).toHaveTextContent(
+      "Something went wrong on the server.",
+    );
+    expect(createAlert.textContent).not.toMatch(/ENOENT|secret\.sock/i);
+
+    fireEvent.click(screen.getByTestId("mcp-shared-delete-mcp_shared_1"));
+    const confirmDialog = await screen.findByRole("dialog");
+    fireEvent.click(
+      within(confirmDialog).getByRole("button", { name: "Delete server" }),
+    );
+    const deleteAlert = await within(confirmDialog).findByRole("alert");
+    expect(deleteAlert).toHaveTextContent(
+      "Something went wrong on the server.",
+    );
+    expect(deleteAlert.textContent).not.toMatch(/ENOENT|secret\.sock/i);
+  });
 });

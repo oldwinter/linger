@@ -27,6 +27,7 @@ import { PluginLogo } from "@/features/local-computer/local-plugin-brand";
 import { localComputersQueryOptions } from "@/features/local-computer/local-computer-queries";
 import { teamHubIdentityQueryOptions } from "@/features/rooms/room-queries";
 import { cn } from "@/lib/cn";
+import { formatSafeUiError } from "@/lib/safe-error-detail";
 import { ApiKeysSettings } from "@/features/settings/api-keys-settings";
 import { useWorkspaceMode } from "@/features/onboarding-lx/context";
 import { interfaceLayoutMessages as lm } from "@/features/rooms/interface-mode/interface-layout.messages";
@@ -502,9 +503,10 @@ export function ConnectedAppsPage() {
         ) : !searchFilter && (apps.error || connections.error) ? (
           <div className="py-10 text-center" role="alert">
             <p className="text-sm text-app-danger">
-              {apps.error?.message ??
-                connections.error?.message ??
-                t(m.connectorsUnavailable)}
+              {formatSafeUiError(
+                apps.error ?? connections.error,
+                t(m.connectorsUnavailable),
+              )}
             </p>
             <Button
               className="mt-3"
@@ -863,7 +865,12 @@ function CatalogAppCard({
   const safeConnections = Array.isArray(connections)
     ? connections.filter(Boolean)
     : [];
-  const displayName = app.display_name ?? "";
+  const appKey = typeof app.key === "string" ? app.key : undefined;
+  const displayName =
+    typeof app.display_name === "string" && app.display_name.trim()
+      ? app.display_name
+      : (appKey ?? "");
+  const logoUrl = typeof app.logo_url === "string" ? app.logo_url : undefined;
   const active = activeExternalConnections(safeConnections);
   const pending = openPendingExternalConnection(safeConnections, app.key);
   const canConnect = app.availability === "available";
@@ -918,11 +925,7 @@ function CatalogAppCard({
         type="button"
       >
         <span className="flex size-10 shrink-0 items-center justify-center text-foreground">
-          <AppLogo
-            appKey={app.key}
-            name={app.display_name}
-            url={app.logo_url}
-          />
+          <AppLogo appKey={appKey} name={displayName} url={logoUrl} />
         </span>
         <span className="min-w-0 flex-1">
           <span className="block truncate text-sm font-medium text-foreground">

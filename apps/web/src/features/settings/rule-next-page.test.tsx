@@ -224,4 +224,60 @@ describe("RuleNextPage", () => {
     expect(await screen.findByText("This rule already decides.")).toBeVisible();
     expect(promote).toHaveBeenCalledTimes(1);
   });
+
+  it("redacts ENOENT on both rules load failure and promote failure", async () => {
+    const enoent = "ENOENT: open /var/run/secret.sock";
+    const runtime = createTestTeamHubRuntime();
+    let getCalls = 0;
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/me/proactive-rules",
+      () => {
+        getCalls += 1;
+        if (getCalls === 1) {
+          return teamHubErrorResponse(500, "STORAGE_UNAVAILABLE", enoent);
+        }
+        return book("shadow");
+      },
+    );
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/me/proactive-rules/{ruleId}/promotion",
+      () => teamHubErrorResponse(500, "STORAGE_UNAVAILABLE", enoent),
+    );
+    const router = createMemoryRouter(
+      [
+        {
+          element: <RuleNextPage />,
+          path: "/t/:tenantId/settings/rule-changes/:ruleId",
+        },
+      ],
+      {
+        initialEntries: [
+          `/t/tenant-northstar/settings/rule-changes/${shadowId}`,
+        ],
+      },
+    );
+    render(
+      <QueryClientProvider
+        client={
+          new QueryClient({ defaultOptions: { queries: { retry: false } } })
+        }
+      >
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <RouterProvider router={router} />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    const loadAlert = await screen.findByRole("alert");
+    expect(loadAlert.textContent).not.toMatch(/ENOENT|secret\.sock/i);
+
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Let this rule decide" }),
+    );
+    const promoteAlert = await screen.findByRole("alert");
+    expect(promoteAlert.textContent).not.toMatch(/ENOENT|secret\.sock/i);
+  });
 });
