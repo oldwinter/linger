@@ -470,19 +470,24 @@ func decodeAudioReaderToPCMFile(
 		}
 	}
 
+	if _, sniffErr := voicemedia.SniffSingleFileAudioContainerFile(inPath); sniffErr != nil {
+		return nil, fmt.Errorf("%w: %w", meetingworkspace.ErrInvalidInput, sniffErr)
+	}
+
 	ffmpegPath, lookErr := resolveFFmpegBinary(mediaToolsBin)
 	if lookErr != nil {
 		return nil, meetingworkspace.ErrSTTUnavailable
 	}
 	outPath := filepath.Join(dir, "output.pcm")
-	pcmSize, cmdErr := voicemedia.DecodeFFmpegBoundedPCMToFile(
-		ctx, ffmpegPath, outPath, maxPCMBytes, meetingRetranscribeDecodeTimeout,
-		"-hide_banner", "-loglevel", "error",
-		"-i", inPath, "-map", "0:a:0", "-ac", "1", "-ar", "16000", "-f", "s16le",
+	pcmSize, cmdErr := voicemedia.DecodeSingleFileAudioToPCMFile(
+		ctx, ffmpegPath, inPath, outPath, maxPCMBytes, meetingRetranscribeDecodeTimeout, 0, 0,
 	)
 	if cmdErr != nil {
 		if errors.Is(cmdErr, voicemedia.ErrDecodedPCMExceedsLimit) {
 			return nil, fmt.Errorf("%w: %w", errRetainedAudioTruncated, cmdErr)
+		}
+		if errors.Is(cmdErr, voicemedia.ErrUnsupportedAudioContainer) {
+			return nil, fmt.Errorf("%w: %w", meetingworkspace.ErrInvalidInput, cmdErr)
 		}
 		return nil, fmt.Errorf("decode meeting audio via ffmpeg: %w", cmdErr)
 	}
@@ -580,22 +585,25 @@ func (a *App) decodeMeetingAudioSegmentSlice(
 		}
 	}
 
+	if _, sniffErr := voicemedia.SniffSingleFileAudioContainerFile(inPath); sniffErr != nil {
+		return nil, fmt.Errorf("%w: %w", meetingworkspace.ErrInvalidInput, sniffErr)
+	}
+
 	ffmpegPath, lookErr := resolveFFmpegBinary(a.cfg.Voice.MediaToolsBin)
 	if lookErr != nil {
 		return nil, meetingworkspace.ErrSTTUnavailable
 	}
 	outPath := filepath.Join(dir, "slice.pcm")
 	maxSlicePCMBytes := min(wantBytes+(64<<10), int64(meetingworkspace.MaxExportAudioTotalMS)*meetingPCMBytesPerMS+(64<<10))
-	if _, cmdErr := voicemedia.DecodeFFmpegBoundedPCMToFile(
-		ctx, ffmpegPath, outPath, maxSlicePCMBytes, meetingRetranscribeDecodeTimeout,
-		"-hide_banner", "-loglevel", "error",
-		"-ss", fmt.Sprintf("%.3f", float64(slice.LocalStartMS)/1000.0),
-		"-t", fmt.Sprintf("%.3f", float64(durationMS)/1000.0),
-		"-i", inPath,
-		"-map", "0:a:0", "-ac", "1", "-ar", "16000", "-f", "s16le",
+	if _, cmdErr := voicemedia.DecodeSingleFileAudioToPCMFile(
+		ctx, ffmpegPath, inPath, outPath, maxSlicePCMBytes, meetingRetranscribeDecodeTimeout,
+		slice.LocalStartMS, durationMS,
 	); cmdErr != nil {
 		if errors.Is(cmdErr, voicemedia.ErrDecodedPCMExceedsLimit) {
 			return nil, fmt.Errorf("%w: %w", errRetainedAudioTruncated, cmdErr)
+		}
+		if errors.Is(cmdErr, voicemedia.ErrUnsupportedAudioContainer) {
+			return nil, fmt.Errorf("%w: %w", meetingworkspace.ErrInvalidInput, cmdErr)
 		}
 		return nil, fmt.Errorf("slice segment audio via ffmpeg: %w", cmdErr)
 	}

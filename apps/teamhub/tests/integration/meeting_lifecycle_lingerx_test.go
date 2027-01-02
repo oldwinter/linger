@@ -795,8 +795,8 @@ func TestMeetingLifecycleSlice2HTTPAndPostgres(t *testing.T) {
 	mustExec(`
 		INSERT INTO voice_sessions(id, tenant_id, room_id, created_by_actor_id, status, purpose, provider_room_name, participant_identity, closed_at)
 		VALUES ('vs_s2_main', $1, $2, $3, 'closed', 'hardware_control', 's2-main', 's2-pub', now() - interval '10 days'),
-		       ('vs_s2_f3', $1, $2, $3, 'closed', 'hardware_control', 's2-f3', 's2-f3-pub', now() - interval '2 hours')
-	`, acmeTenant, roomID, aliceActorID)
+		       ('vs_s2_f3', $1, $2, $4, 'closed', 'hardware_control', 's2-f3', 's2-f3-pub', now() - interval '2 hours')
+	`, acmeTenant, roomID, aliceActorID, bobActorID)
 	mustExec(`
 		INSERT INTO documents(id, tenant_id, title, format, owner_actor_id, owner_actor_kind, creator_actor_id, creator_actor_kind, status)
 		VALUES
@@ -849,7 +849,7 @@ func TestMeetingLifecycleSlice2HTTPAndPostgres(t *testing.T) {
 			0, 0, 15000,
 			'doc_s2_f3_tr', 'dver_s2_f3_tr', now() - interval '2 hours', now() - interval '2 hours'
 		)
-	`, meetingF3, acmeTenant, roomID, aliceActorID)
+	`, meetingF3, acmeTenant, roomID, bobActorID)
 	mustExec(`
 		INSERT INTO capture_media_outputs(
 			id, capture_session_id, purpose, range_digest, object_key,
