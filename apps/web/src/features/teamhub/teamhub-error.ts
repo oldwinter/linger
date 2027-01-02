@@ -1,6 +1,7 @@
 import { translate } from "@/i18n/language";
 
 import { teamHubErrorMessages } from "./teamhub-error.messages";
+import { teamHubErrorText } from "./teamhub-error-text";
 import type { TeamHubErrorResponse } from "./teamhub-types";
 
 export class TeamHubError extends Error {
@@ -46,29 +47,112 @@ export class TeamHubTransportError extends Error {
   }
 }
 
-export async function readTeamHubError(response: Response) {
-  let parseTeamHubErrorFields:
-    | (typeof import("./teamhub-error-reader"))["parseTeamHubErrorFields"]
-    | undefined;
-  try {
-    ({ parseTeamHubErrorFields } = await import("./teamhub-error-reader"));
-  } catch {
-    const status = response.status;
-    const fallbackMessage =
-      status === 401 || status === 403
-        ? translate(teamHubErrorMessages.refused)
-        : status === 429
-          ? translate(teamHubErrorMessages.rateLimited)
-          : status >= 500
-            ? translate(teamHubErrorMessages.unavailable)
-            : translate(teamHubErrorMessages.notCompleted, {
-                status: String(status),
-              });
-    return new TeamHubError({
-      code: `HTTP_${status}`,
-      message: fallbackMessage,
-      status,
-    });
+type TeamHubErrorDetailItem = NonNullable<
+  TeamHubErrorResponse["error"]["details"]
+>[number];
+
+const asString = (value: unknown) =>
+  typeof value === "string" ? value : undefined;
+
+const asNonEmptyString = (value: unknown) =>
+  typeof value === "string" && value.trim() ? value : undefined;
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    return false;
   }
-  return new TeamHubError(await parseTeamHubErrorFields(response));
+  const proto = Object.getPrototypeOf(value);
+  return proto === null || proto === Object.prototype;
+}
+
+function normalizeTeamHubErrorDetails(
+  raw: unknown,
+): TeamHubErrorResponse["error"]["details"] {
+  if (!Array.isArray(raw)) return undefined;
+  const normalized: TeamHubErrorDetailItem[] = [];
+  for (const entry of raw) {
+    if (!isPlainRecord(entry)) continue;
+    const { code, field, limit_bytes: rawLimit, reason } = entry;
+    if (
+      (field !== undefined && typeof field !== "string") ||
+      (reason !== undefined && typeof reason !== "string")
+    ) {
+      continue;
+    }
+    const limitBytes =
+      typeof rawLimit === "number" && Number.isFinite(rawLimit) && rawLimit >= 0
+        ? rawLimit
+        : undefined;
+    if (reason === undefined && limitBytes === undefined) continue;
+    const item: TeamHubErrorDetailItem = {
+      field: field ?? "",
+      reason: reason ?? "",
+    };
+    if (typeof code === "string") item.code = code;
+    if (limitBytes !== undefined) item.limit_bytes = limitBytes;
+    normalized.push(item);
+  }
+  return normalized;
+}
+
+export async function readTeamHubError(response: Response) {
+  let raw: unknown;
+
+  try {
+    raw = await response.clone().json();
+  } catch {
+    raw = undefined;
+  }
+
+  const root = isPlainRecord(raw) ? raw : undefined;
+  const bodyError = root && isPlainRecord(root.error) ? root.error : undefined;
+  const blockedPayload =
+    response.status === 422 && root?.blocked === true
+      ? (root as {
+          blocked: true;
+          code?: string;
+          message?: string;
+        })
+      : undefined;
+
+  const code =
+    asNonEmptyString(bodyError?.code) ??
+    asNonEmptyString(blockedPayload?.code) ??
+    `HTTP_${response.status}`;
+  const serverMessage =
+    asString(bodyError?.message) ?? asString(blockedPayload?.message);
+  const blockedMessage = asString(blockedPayload?.message);
+  const rawDrifted = bodyError?.drifted_keys;
+
+  return new TeamHubError({
+    code,
+    details:
+      (blockedPayload as unknown as TeamHubErrorResponse["error"]["details"]) ??
+      normalizeTeamHubErrorDetails(bodyError?.details),
+    driftedKeys: Array.isArray(rawDrifted)
+      ? rawDrifted.filter((item): item is string => typeof item === "string")
+      : undefined,
+    message: blockedMessage
+      ? blockedMessage
+      : teamHubErrorText(
+          { code, message: serverMessage, status: response.status },
+          translate,
+        ),
+    requestId: asString(bodyError?.request_id),
+    retryAfterSeconds: parseRetryAfterSeconds(
+      response.headers.get("Retry-After"),
+    ),
+    retryable:
+      typeof bodyError?.retryable === "boolean"
+        ? bodyError.retryable
+        : undefined,
+    serverMessage,
+    status: response.status,
+  });
+}
+
+function parseRetryAfterSeconds(value: string | null) {
+  if (value === null || !/^\d+$/.test(value.trim())) return undefined;
+  const seconds = Number(value);
+  return Number.isSafeInteger(seconds) ? seconds : undefined;
 }
