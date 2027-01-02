@@ -215,7 +215,7 @@ func (c *airlockCore) roundTripLocalFallback(
 	}
 
 	if strings.Contains(ct, "application/json") || isJSONContentType(ct) {
-		rawResp, readErr := io.ReadAll(io.LimitReader(guardedBody, c.maxPayloadBytes+1))
+		rawResp, readErr := io.ReadAll(io.LimitReader(guardedBody, boundedPayloadReadLimit3668(c.maxPayloadBytes)))
 		if readErr != nil {
 			_ = guardedBody.Close()
 			if err := ctx.Err(); err != nil {
