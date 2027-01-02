@@ -125,7 +125,6 @@ func TestMeetingPreBriefSkippedAndNoHistoryMarshalEmptyArraysNeverNull(t *testin
 
 func TestResolveOptionalIdempotencyKeyHeaderAndBodyMatrix(t *testing.T) {
 	t.Parallel()
-	gin.SetMode(gin.TestMode)
 
 	strPtr := func(s string) *string { return &s }
 
