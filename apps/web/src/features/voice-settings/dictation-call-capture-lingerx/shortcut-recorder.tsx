@@ -25,6 +25,25 @@ export interface ShortcutRecorderProps {
 
 type ShortcutErrorState = DictationShortcutErrorCode | "SAVE_FAILED" | null;
 
+function isEditableElement(target: EventTarget | null): boolean {
+  if (!(target instanceof Element)) return false;
+  if (target instanceof HTMLElement && target.isContentEditable) return true;
+  return Boolean(
+    target.closest(
+      'input, textarea, select, [contenteditable=""], [contenteditable="true"], [role="textbox"], [role="searchbox"]',
+    ),
+  );
+}
+
+function isInteractiveControl(target: EventTarget | null): boolean {
+  if (!(target instanceof Element)) return false;
+  return Boolean(
+    target.closest(
+      'button, a[href], [role="button"], [role="switch"], [role="radio"], [role="checkbox"], [role="tab"], [role="menuitem"], summary',
+    ),
+  );
+}
+
 export function ShortcutRecorder({
   defaultShortcut,
   disabled = false,
@@ -37,6 +56,7 @@ export function ShortcutRecorder({
   const [recording, setRecording] = useState(false);
   const [busy, setBusy] = useState(false);
   const [errorState, setErrorState] = useState<ShortcutErrorState>(null);
+  const rootRef = useRef<HTMLDivElement>(null);
   const inFlightRef = useRef(false);
   const mountedRef = useRef(true);
 
@@ -48,8 +68,96 @@ export function ShortcutRecorder({
   }, []);
 
   useEffect(() => {
+    if (!disabled || !recording) return;
+    setRecording(false);
+    setErrorState((current) => (current === "SAVE_FAILED" ? current : null));
+  }, [disabled, recording]);
+
+  useEffect(() => {
     if (!recording || disabled) return;
+
+    function cancelRecording() {
+      setErrorState(null);
+      setRecording(false);
+    }
+
+    function onWindowBlur() {
+      cancelRecording();
+    }
+
+    function onVisibilityChange() {
+      if (document.visibilityState === "hidden" || document.hidden) {
+        cancelRecording();
+      }
+    }
+
+    function onOutsidePointerDown(event: Event) {
+      const target = event.target;
+      if (target instanceof Node && rootRef.current?.contains(target)) return;
+      cancelRecording();
+    }
+
+    function onFocusIn(event: FocusEvent) {
+      const target = event.target;
+      if (target instanceof Node && rootRef.current?.contains(target)) return;
+      cancelRecording();
+    }
+
     function onKeyDown(event: KeyboardEvent) {
+      const hasPrimaryModifier = Boolean(
+        event.metaKey || event.ctrlKey || event.altKey,
+      );
+
+      // WCAG 2.1.2: never trap keyboard navigation with Tab / Shift+Tab.
+      if (
+        (event.key === "Tab" || event.code === "Tab") &&
+        !hasPrimaryModifier
+      ) {
+        cancelRecording();
+        return;
+      }
+
+      // Never hijack typing in other inputs, textareas, selects, or editors.
+      const eventTarget = event.target;
+      const activeTarget =
+        typeof document !== "undefined" ? document.activeElement : null;
+      if (isEditableElement(eventTarget) || isEditableElement(activeTarget)) {
+        cancelRecording();
+        return;
+      }
+
+      const isBareActivationKey =
+        !hasPrimaryModifier &&
+        (event.key === "Enter" ||
+          event.code === "Enter" ||
+          event.key === " " ||
+          event.code === "Space");
+
+      if (isBareActivationKey) {
+        const cancelBtn = rootRef.current?.querySelector(
+          '[data-testid="global-dictation-shortcut-change"]',
+        );
+        const onCancelBtn =
+          Boolean(cancelBtn) &&
+          ((eventTarget instanceof Node && cancelBtn?.contains(eventTarget)) ||
+            (activeTarget instanceof Node &&
+              cancelBtn?.contains(activeTarget)));
+        if (onCancelBtn) {
+          event.preventDefault();
+          event.stopPropagation();
+          event.stopImmediatePropagation();
+          cancelRecording();
+          return;
+        }
+        if (
+          isInteractiveControl(eventTarget) ||
+          isInteractiveControl(activeTarget)
+        ) {
+          cancelRecording();
+          return;
+        }
+      }
+
       const captured = captureDictationShortcutEvent(event, platform);
       if (captured.kind === "ignored") return;
       event.preventDefault();
@@ -57,8 +165,7 @@ export function ShortcutRecorder({
       event.stopImmediatePropagation();
 
       if (captured.kind === "cancel") {
-        setErrorState(null);
-        setRecording(false);
+        cancelRecording();
         return;
       }
       if (captured.kind === "error") {
@@ -83,7 +190,19 @@ export function ShortcutRecorder({
     }
 
     window.addEventListener("keydown", onKeyDown, true);
-    return () => window.removeEventListener("keydown", onKeyDown, true);
+    window.addEventListener("blur", onWindowBlur);
+    window.addEventListener("pointerdown", onOutsidePointerDown, true);
+    window.addEventListener("mousedown", onOutsidePointerDown, true);
+    document.addEventListener("focusin", onFocusIn, true);
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown, true);
+      window.removeEventListener("blur", onWindowBlur);
+      window.removeEventListener("pointerdown", onOutsidePointerDown, true);
+      window.removeEventListener("mousedown", onOutsidePointerDown, true);
+      document.removeEventListener("focusin", onFocusIn, true);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
   }, [disabled, onSaveShortcut, platform, recording]);
 
   const display = formatDictationShortcutDisplay(shortcut, platform);
@@ -138,7 +257,10 @@ export function ShortcutRecorder({
   })();
 
   return (
-    <div className="flex min-w-0 max-w-full flex-col items-end gap-2">
+    <div
+      className="flex min-w-0 max-w-full flex-col items-end gap-2"
+      ref={rootRef}
+    >
       <div className="flex flex-wrap items-center justify-end gap-2">
         <span
           aria-label={display.text}
