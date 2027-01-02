@@ -499,13 +499,23 @@ func (a *App) writeMeetingWorkspaceError(c *gin.Context, action string, err erro
 		a.writeError(c, http.StatusConflict, "MEETING_SUMMARY_REGENERATION_UNAVAILABLE", "Meeting summary cannot be regenerated for this recording")
 	case errors.Is(err, meetingworkspace.ErrMeetingArchived):
 		a.writeError(c, http.StatusConflict, "MEETING_ARCHIVED", "Meeting is archived or hidden and cannot be modified")
+	case errors.Is(err, meetingworkspace.ErrMeetingCaptureInProgress):
+		a.writeError(c, http.StatusConflict, "MEETING_CAPTURE_IN_PROGRESS", "Meeting capture is currently in progress")
+	case errors.Is(err, meetingworkspace.ErrAudioNotRetained):
+		a.writeError(c, http.StatusConflict, "AUDIO_NOT_RETAINED", "Meeting raw audio is no longer retained")
 	case errors.Is(err, meetingworkspace.ErrIdempotencyConflict):
 		a.writeError(c, http.StatusConflict, "IDEMPOTENCY_KEY_REUSED", "Idempotency key was reused with different input")
 	case errors.Is(err, meetingworkspace.ErrIdempotencyInProgress), errors.Is(err, meetingworkspace.ErrIdempotencyOwnershipLost):
 		c.Header("Retry-After", "2")
-		a.writeError(c, http.StatusConflict, "IDEMPOTENCY_IN_PROGRESS", "An identical pre-meeting brief request is currently in progress; retry shortly")
+		a.writeError(c, http.StatusConflict, "IDEMPOTENCY_IN_PROGRESS", "An identical meeting request is currently in progress; retry shortly")
 	case errors.Is(err, meetingworkspace.ErrInvalidIdempotencyKey):
 		a.writeError(c, http.StatusBadRequest, "INVALID_IDEMPOTENCY_KEY", "Idempotency-Key is invalid")
+	case errors.Is(err, meetingworkspace.ErrConfirmationRequired):
+		a.writeError(c, http.StatusBadRequest, "CONFIRMATION_REQUIRED", "Explicit confirm_replace_transcript confirmation is required")
+	case errors.Is(err, meetingworkspace.ErrAirgapBlocked):
+		a.writeError(c, http.StatusForbidden, "AIRGAP_BLOCKED", "Cloud model or cloud speech is blocked in Air-Gap offline mode")
+	case errors.Is(err, meetingworkspace.ErrSTTUnavailable):
+		a.writeError(c, http.StatusServiceUnavailable, "STT_PROVIDER_UNAVAILABLE", "Speech-to-text provider is currently unavailable")
 	case errors.Is(err, meetingworkspace.ErrBuiltinTemplateImmutable):
 		a.writeError(c, http.StatusForbidden, "BUILTIN_TEMPLATE_IMMUTABLE", "Built-in summary templates cannot be modified or deleted")
 	case errors.Is(err, meetingworkspace.ErrInvalidTemplateVariable):
@@ -576,7 +586,7 @@ func meetingTranscriptWorkspaceModel(ws meetingworkspace.TranscriptWorkspace) ht
 	for _, seg := range ws.Segments {
 		item := httpapi.MeetingTranscriptSegment{
 			Id:               seg.ID,
-			SourceSegmentIds: seg.SourceSegmentIDs,
+			SourceSegmentIds: nonNilStringSlice(seg.SourceSegmentIDs),
 			StartOffsetMs:    seg.StartOffsetMS,
 			EndOffsetMs:      seg.EndOffsetMS,
 			Text:             seg.Text,
@@ -607,6 +617,8 @@ func meetingTranscriptWorkspaceModel(ws meetingworkspace.TranscriptWorkspace) ht
 			cp := append([]string(nil), seg.MergedFromIDs...)
 			item.MergedFromIds = &cp
 		}
+		capSegIdx := seg.CaptureSegmentIndex
+		item.CaptureSegmentIndex = &capSegIdx
 		segments = append(segments, item)
 	}
 	originals := make([]httpapi.MeetingOriginalTranscriptSegment, 0, len(ws.OriginalSegments))
@@ -627,6 +639,14 @@ func meetingTranscriptWorkspaceModel(ws meetingworkspace.TranscriptWorkspace) ht
 	for _, spk := range ws.Speakers {
 		speakers = append(speakers, meetingSpeakerBindingModel(spk))
 	}
+	var captureSegmentsPtr *[]httpapi.MeetingCaptureSegment
+	if len(ws.CaptureSegments) > 0 {
+		capSegs := make([]httpapi.MeetingCaptureSegment, 0, len(ws.CaptureSegments))
+		for _, cs := range ws.CaptureSegments {
+			capSegs = append(capSegs, meetingCaptureSegmentModel(cs))
+		}
+		captureSegmentsPtr = &capSegs
+	}
 	return httpapi.MeetingTranscriptWorkspace{
 		CaptureSessionId:   ws.CaptureSessionID,
 		RevisionVersion:    ws.RevisionVersion,
@@ -635,6 +655,7 @@ func meetingTranscriptWorkspaceModel(ws meetingworkspace.TranscriptWorkspace) ht
 		HasEdits:           ws.HasEdits,
 		Segments:           segments,
 		OriginalSegments:   originals,
+		CaptureSegments:    captureSegmentsPtr,
 		Speakers:           speakers,
 		SelfSpeakerProfile: meetingSelfSpeakerProfileModel(ws.SelfSpeakerProfile),
 		RenderedMarkdown:   ws.RenderedMarkdown,

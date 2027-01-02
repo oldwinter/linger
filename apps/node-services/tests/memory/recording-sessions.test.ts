@@ -22,7 +22,10 @@ import {
   listRawSourcesForAgent,
   readRawSource,
 } from "../../src/memory/search/source-store.js";
-import { readSessionlyCheckpoint } from "../../src/memory/sessionly-checkpoint.js";
+import {
+  readSessionlyCheckpoint,
+  sourceVersionCoversTranscript,
+} from "../../src/memory/sessionly-checkpoint.js";
 import { isSessionTrackingCompleted } from "../../src/memory/tracking-checkpoint.js";
 import type { AnotherMeSubject } from "../../src/memory/types.js";
 import { SessionTriggerMonitor } from "../../src/memory/session-triggers.js";
@@ -605,5 +608,67 @@ describe("independent Recording Wiki sources", () => {
     );
     expect(value.recording?.captureId).toBe("capture_1");
     expect(value.rooms[0]!.messages).toHaveLength(1);
+  });
+
+  it("consumes and versions the effective owner transcript after continuations or retranscriptions", async () => {
+    const baseCandidate = candidate();
+    const updatedCandidate = {
+      ...baseCandidate,
+      effectiveTranscriptVersion: "r2-rt1-seg1-t1700000000000",
+    };
+
+    const baseVer = recordingSourceVersion(baseCandidate);
+    const updatedVer = recordingSourceVersion(updatedCandidate);
+    expect(updatedVer).not.toBe(baseVer);
+    expect(
+      sourceVersionCoversTranscript(
+        updatedVer,
+        baseCandidate.documentVersionId,
+        baseCandidate.sha256,
+      ),
+    ).toBe(true);
+
+    const effectiveMarkdown =
+      "# Meeting Transcript\n\n[00:00:01 - 00:00:10] Alice: Retranscribed opening.\n\n--- Resumed Capture Segment 1 ---\n[00:01:05 - 00:01:15] Bob: Continuation decision.\n";
+    const effectiveBytes = new TextEncoder().encode(effectiveMarkdown);
+    const effectiveSha = createHash("sha256")
+      .update(effectiveBytes)
+      .digest("hex");
+
+    const requestedUrls: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        requestedUrls.push(url);
+        return new Response(effectiveBytes, {
+          status: 200,
+          headers: { "X-Content-SHA256": effectiveSha },
+        });
+      }),
+    );
+
+    const collected = await collectRecordingSession(
+      options(),
+      subject,
+      updatedCandidate,
+    );
+    expect(collected).toBeDefined();
+    expect(requestedUrls).toHaveLength(1);
+    expect(requestedUrls[0]).toContain(
+      `/v0/memory/fetch_session/tenants/${subject.tenantId}/captures/${updatedCandidate.captureId}/transcript?owner_actor_id=${subject.representedHumanActorId}`,
+    );
+    expect(collected?.recording?.sourceVersion).toBe(updatedVer);
+    expect(collected?.rooms[0]?.messages[0]?.body).toContain(
+      "Retranscribed opening.",
+    );
+    expect(collected?.rooms[0]?.messages[0]?.body).toContain(
+      "Continuation decision.",
+    );
   });
 });

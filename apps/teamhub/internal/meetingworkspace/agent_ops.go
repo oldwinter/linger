@@ -621,16 +621,15 @@ func (s *Service) ApplyTranscriptEditAgent(
 			return fmt.Errorf("authorize meeting capture: %w", err)
 		}
 
-		origRows, err := q.ListMeetingOriginalTranscriptSegments(ctx, input.CaptureID)
-		if err != nil {
-			return fmt.Errorf("list original transcript segments: %w", err)
-		}
 		var clipEnd *int64
 		if capture.TranscriptEndOffsetMs.Valid {
 			v := capture.TranscriptEndOffsetMs.Int64
 			clipEnd = &v
 		}
-		original := SegmentsFromOriginal(origRows, clipEnd)
+		original, err := s.loadOriginalTranscriptSegments(ctx, q, input.CaptureID, clipEnd)
+		if err != nil {
+			return err
+		}
 
 		revRow, revErr := q.GetMeetingTranscriptRevision(ctx, store.GetMeetingTranscriptRevisionParams{
 			TenantID:         input.TenantID,
@@ -656,7 +655,7 @@ func (s *Service) ApplyTranscriptEditAgent(
 			if err := json.Unmarshal(revRow.Segments, &decoded); err != nil {
 				return fmt.Errorf("decode transcript revision: %w", err)
 			}
-			currentSegments = decoded
+			currentSegments = OverlayMissingContinuationSegments(decoded, original)
 		}
 
 		if input.ExpectedStateVersion != "" {

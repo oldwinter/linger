@@ -11,6 +11,316 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+const advanceCaptureTranscriptEndOffset = `-- name: AdvanceCaptureTranscriptEndOffset :exec
+UPDATE public.capture_sessions
+SET transcript_start_offset_ms = COALESCE(transcript_start_offset_ms, requested_transcript_start_offset_ms, 0),
+    transcript_end_offset_ms = GREATEST(
+        COALESCE(transcript_end_offset_ms, COALESCE(transcript_start_offset_ms, requested_transcript_start_offset_ms, 0)),
+        $1::bigint
+    ),
+    updated_at = clock_timestamp()
+WHERE id = $2::text
+  AND tenant_id = $3::text
+`
+
+type AdvanceCaptureTranscriptEndOffsetParams struct {
+	MinEndOffsetMs   int64  `json:"min_end_offset_ms"`
+	CaptureSessionID string `json:"capture_session_id"`
+	TenantID         string `json:"tenant_id"`
+}
+
+func (q *Queries) AdvanceCaptureTranscriptEndOffset(ctx context.Context, arg AdvanceCaptureTranscriptEndOffsetParams) error {
+	_, err := q.db.Exec(ctx, advanceCaptureTranscriptEndOffset, arg.MinEndOffsetMs, arg.CaptureSessionID, arg.TenantID)
+	return err
+}
+
+const authorizeMeetingLifecycleCapture = `-- name: AuthorizeMeetingLifecycleCapture :one
+SELECT
+    capture.id,
+    capture.tenant_id,
+    capture.room_id,
+    room.name AS room_name,
+    capture.created_by_actor_id,
+    capture.status,
+    capture.voice_session_id,
+    capture.document_id,
+    capture.document_version_id,
+    capture.source_audio_document_id,
+    capture.source_audio_document_version_id,
+    capture.transcript_document_id,
+    capture.transcript_document_version_id,
+    capture.transcript_start_offset_ms,
+    capture.transcript_end_offset_ms,
+    capture.requested_transcript_start_offset_ms,
+    capture.transcript_recovery_status,
+    capture.transcript_recovered_at,
+    capture.quick_notes_state,
+    capture.quick_notes,
+    capture.quick_notes_memo_fused,
+    capture.calendar_series_id,
+    capture.calendar_series_version,
+    capture.calendar_series_updated_at,
+    capture.base_timeline_duration_ms,
+    capture.hidden_at,
+    capture.audio_deleted_at,
+    capture.audio_deletion_last_error,
+    capture.audio_deletion_failed_at,
+    capture.audio_deletion_next_retry_at,
+    capture.audio_deletion_attempts,
+    capture.audio_deleted_object_keys,
+    capture.retranscribe_count,
+    capture.last_retranscribed_at,
+    capture.created_at,
+    capture.updated_at,
+    EXISTS (
+        SELECT 1
+        FROM public.hidden_meetings hidden
+        WHERE hidden.tenant_id = capture.tenant_id
+          AND hidden.owner_actor_id = $1::text
+          AND hidden.capture_session_id = capture.id
+    )::boolean AS is_hidden
+FROM public.capture_sessions capture
+JOIN public.rooms room
+  ON room.id = capture.room_id
+ AND room.tenant_id = capture.tenant_id
+ AND room.deleted_at IS NULL
+ AND room.deletion_started_at IS NULL
+JOIN public.rooms access_room
+  ON access_room.id = COALESCE(room.parent_room_id, room.id)
+ AND access_room.tenant_id = room.tenant_id
+ AND access_room.parent_room_id IS NULL
+ AND access_room.deleted_at IS NULL
+ AND access_room.deletion_started_at IS NULL
+WHERE capture.id = $2::text
+  AND capture.tenant_id = $3::text
+  AND capture.hidden_at IS NULL
+  AND EXISTS (
+      SELECT 1
+      FROM public.actors owner_actor
+      WHERE owner_actor.id = $1::text
+        AND owner_actor.tenant_id = capture.tenant_id
+        AND owner_actor.kind = 'human'
+        AND NOT EXISTS (
+            SELECT 1
+            FROM public.enterprise_memberships em
+            WHERE em.tenant_id = owner_actor.tenant_id
+              AND (
+                  em.actor_id = owner_actor.id
+                  OR (owner_actor.account_id IS NOT NULL AND em.account_id = owner_actor.account_id)
+              )
+              AND em.status IN ('suspended', 'offboarded')
+        )
+  )
+  AND (
+      (
+          capture.created_by_actor_id = $1::text
+          AND (
+              access_room.direct_human_actor_id = $1::text
+              OR access_room.channel_human_actor_id = $1::text
+              OR (
+                  access_room.side_chat_kind = 'btw'
+                  AND access_room.owner_human_actor_id = $1::text
+              )
+          )
+          AND NOT EXISTS (
+              SELECT 1
+              FROM public.room_member_states departed_personal
+              WHERE departed_personal.room_id = access_room.id
+                AND departed_personal.actor_id = $1::text
+                AND departed_personal.left_at IS NOT NULL
+                AND NOT EXISTS (
+                    SELECT 1
+                    FROM public.room_members active_personal
+                    WHERE active_personal.tenant_id = capture.tenant_id
+                      AND active_personal.room_id = access_room.id
+                      AND active_personal.actor_id = $1::text
+                      AND active_personal.membership_epoch_id <> departed_personal.participation_epoch_id
+                )
+          )
+      )
+      OR EXISTS (
+          SELECT 1
+          FROM public.room_members membership
+          LEFT JOIN public.room_membership_event_floors parent_floor
+            ON parent_floor.membership_epoch_id = membership.membership_epoch_id
+           AND parent_floor.room_id = access_room.id
+          LEFT JOIN public.room_membership_event_floors room_floor
+            ON room_floor.membership_epoch_id = membership.membership_epoch_id
+           AND room_floor.room_id = room.id
+          WHERE membership.tenant_id = capture.tenant_id
+            AND membership.room_id = access_room.id
+            AND membership.actor_id = $1::text
+            AND NOT EXISTS (
+                SELECT 1
+                FROM public.room_member_states departed
+                WHERE departed.room_id = membership.room_id
+                  AND departed.actor_id = membership.actor_id
+                  AND departed.participation_epoch_id = membership.membership_epoch_id
+                  AND departed.left_at IS NOT NULL
+            )
+            AND (
+                (
+                    coalesce(parent_floor.floor_room_seq, 0) = 0
+                    AND coalesce(room_floor.floor_room_seq, 0) = 0
+                )
+                OR (
+                    NOT EXISTS (
+                        SELECT 1
+                        FROM public.room_member_states prior_departure
+                        WHERE prior_departure.room_id = membership.room_id
+                          AND prior_departure.actor_id = membership.actor_id
+                          AND prior_departure.left_at IS NOT NULL
+                          AND prior_departure.participation_epoch_id IS DISTINCT FROM membership.membership_epoch_id
+                    )
+                    AND NOT EXISTS (
+                        SELECT 1
+                        FROM public.room_events prior_removed
+                        WHERE prior_removed.room_id = membership.room_id
+                          AND prior_removed.tenant_id = membership.tenant_id
+                          AND prior_removed.event_type = 'room.member.removed'
+                          AND prior_removed.resource_id = membership.actor_id
+                          AND prior_removed.room_seq <= coalesce(parent_floor.floor_room_seq, 0)
+                    )
+                    AND NOT EXISTS (
+                        SELECT 1
+                        FROM public.room_events prior_left
+                        WHERE prior_left.room_id = membership.room_id
+                          AND prior_left.tenant_id = membership.tenant_id
+                          AND prior_left.event_type = 'room.participation.changed'
+                          AND prior_left.resource_id = membership.actor_id
+                          AND prior_left.payload ->> 'status' = 'left'
+                          AND prior_left.room_seq <= coalesce(parent_floor.floor_room_seq, 0)
+                    )
+                    AND NOT EXISTS (
+                        SELECT 1
+                        FROM public.room_events prior_added
+                        WHERE prior_added.room_id = membership.room_id
+                          AND prior_added.tenant_id = membership.tenant_id
+                          AND prior_added.event_type = 'room.member.added'
+                          AND prior_added.resource_id = membership.actor_id
+                        OFFSET 1
+                        LIMIT 1
+                    )
+                )
+                OR (
+                    CASE
+                        WHEN coalesce(room_floor.floor_room_seq, 0) > 0 THEN
+                            COALESCE(
+                                (
+                                    SELECT cap_ev.room_seq > coalesce(room_floor.floor_room_seq, 0)
+                                    FROM public.room_events cap_ev
+                                    WHERE cap_ev.room_id = capture.room_id
+                                      AND cap_ev.tenant_id = capture.tenant_id
+                                      AND cap_ev.event_type = 'capture.session.changed'
+                                      AND cap_ev.payload ->> 'status' = 'starting'
+                                      AND cap_ev.resource_id = capture.id
+                                    ORDER BY cap_ev.room_seq ASC
+                                    LIMIT 1
+                                ),
+                                capture.created_at >= membership.joined_at
+                            )
+                        ELSE
+                            capture.created_at >= membership.joined_at
+                    END
+                )
+            )
+      )
+  )
+`
+
+type AuthorizeMeetingLifecycleCaptureParams struct {
+	OwnerActorID     string `json:"owner_actor_id"`
+	CaptureSessionID string `json:"capture_session_id"`
+	TenantID         string `json:"tenant_id"`
+}
+
+type AuthorizeMeetingLifecycleCaptureRow struct {
+	ID                               string             `json:"id"`
+	TenantID                         string             `json:"tenant_id"`
+	RoomID                           string             `json:"room_id"`
+	RoomName                         string             `json:"room_name"`
+	CreatedByActorID                 string             `json:"created_by_actor_id"`
+	Status                           string             `json:"status"`
+	VoiceSessionID                   pgtype.Text        `json:"voice_session_id"`
+	DocumentID                       pgtype.Text        `json:"document_id"`
+	DocumentVersionID                pgtype.Text        `json:"document_version_id"`
+	SourceAudioDocumentID            pgtype.Text        `json:"source_audio_document_id"`
+	SourceAudioDocumentVersionID     pgtype.Text        `json:"source_audio_document_version_id"`
+	TranscriptDocumentID             pgtype.Text        `json:"transcript_document_id"`
+	TranscriptDocumentVersionID      pgtype.Text        `json:"transcript_document_version_id"`
+	TranscriptStartOffsetMs          pgtype.Int8        `json:"transcript_start_offset_ms"`
+	TranscriptEndOffsetMs            pgtype.Int8        `json:"transcript_end_offset_ms"`
+	RequestedTranscriptStartOffsetMs int64              `json:"requested_transcript_start_offset_ms"`
+	TranscriptRecoveryStatus         pgtype.Text        `json:"transcript_recovery_status"`
+	TranscriptRecoveredAt            pgtype.Timestamptz `json:"transcript_recovered_at"`
+	QuickNotesState                  pgtype.Text        `json:"quick_notes_state"`
+	QuickNotes                       []byte             `json:"quick_notes"`
+	QuickNotesMemoFused              bool               `json:"quick_notes_memo_fused"`
+	CalendarSeriesID                 pgtype.Text        `json:"calendar_series_id"`
+	CalendarSeriesVersion            int64              `json:"calendar_series_version"`
+	CalendarSeriesUpdatedAt          pgtype.Timestamptz `json:"calendar_series_updated_at"`
+	BaseTimelineDurationMs           pgtype.Int8        `json:"base_timeline_duration_ms"`
+	HiddenAt                         pgtype.Timestamptz `json:"hidden_at"`
+	AudioDeletedAt                   pgtype.Timestamptz `json:"audio_deleted_at"`
+	AudioDeletionLastError           pgtype.Text        `json:"audio_deletion_last_error"`
+	AudioDeletionFailedAt            pgtype.Timestamptz `json:"audio_deletion_failed_at"`
+	AudioDeletionNextRetryAt         pgtype.Timestamptz `json:"audio_deletion_next_retry_at"`
+	AudioDeletionAttempts            int32              `json:"audio_deletion_attempts"`
+	AudioDeletedObjectKeys           []byte             `json:"audio_deleted_object_keys"`
+	RetranscribeCount                int32              `json:"retranscribe_count"`
+	LastRetranscribedAt              pgtype.Timestamptz `json:"last_retranscribed_at"`
+	CreatedAt                        pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt                        pgtype.Timestamptz `json:"updated_at"`
+	IsHidden                         bool               `json:"is_hidden"`
+}
+
+// Authorizes an active Human actor in tenant_id to access a non-hidden capture
+// session with full lifecycle, audio retention, continuation, and recovery metadata.
+func (q *Queries) AuthorizeMeetingLifecycleCapture(ctx context.Context, arg AuthorizeMeetingLifecycleCaptureParams) (AuthorizeMeetingLifecycleCaptureRow, error) {
+	row := q.db.QueryRow(ctx, authorizeMeetingLifecycleCapture, arg.OwnerActorID, arg.CaptureSessionID, arg.TenantID)
+	var i AuthorizeMeetingLifecycleCaptureRow
+	err := row.Scan(
+		&i.ID,
+		&i.TenantID,
+		&i.RoomID,
+		&i.RoomName,
+		&i.CreatedByActorID,
+		&i.Status,
+		&i.VoiceSessionID,
+		&i.DocumentID,
+		&i.DocumentVersionID,
+		&i.SourceAudioDocumentID,
+		&i.SourceAudioDocumentVersionID,
+		&i.TranscriptDocumentID,
+		&i.TranscriptDocumentVersionID,
+		&i.TranscriptStartOffsetMs,
+		&i.TranscriptEndOffsetMs,
+		&i.RequestedTranscriptStartOffsetMs,
+		&i.TranscriptRecoveryStatus,
+		&i.TranscriptRecoveredAt,
+		&i.QuickNotesState,
+		&i.QuickNotes,
+		&i.QuickNotesMemoFused,
+		&i.CalendarSeriesID,
+		&i.CalendarSeriesVersion,
+		&i.CalendarSeriesUpdatedAt,
+		&i.BaseTimelineDurationMs,
+		&i.HiddenAt,
+		&i.AudioDeletedAt,
+		&i.AudioDeletionLastError,
+		&i.AudioDeletionFailedAt,
+		&i.AudioDeletionNextRetryAt,
+		&i.AudioDeletionAttempts,
+		&i.AudioDeletedObjectKeys,
+		&i.RetranscribeCount,
+		&i.LastRetranscribedAt,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+		&i.IsHidden,
+	)
+	return i, err
+}
+
 const checkActiveHumanActorInTenant = `-- name: CheckActiveHumanActorInTenant :one
 SELECT EXISTS (
     SELECT 1
@@ -43,6 +353,287 @@ func (q *Queries) CheckActiveHumanActorInTenant(ctx context.Context, arg CheckAc
 	var active bool
 	err := row.Scan(&active)
 	return active, err
+}
+
+const checkAudioObjectExternalReferenceCount = `-- name: CheckAudioObjectExternalReferenceCount :one
+WITH owned_captures AS (
+    SELECT c.id, c.tenant_id, c.document_version_id, c.source_audio_document_version_id, c.transcript_document_version_id
+    FROM public.capture_sessions c
+    WHERE c.id = $2::text
+    UNION
+    SELECT cont.id, cont.tenant_id, cont.document_version_id, cont.source_audio_document_version_id, cont.transcript_document_version_id
+    FROM public.meeting_capture_segments seg
+    JOIN public.capture_sessions cont
+      ON cont.id = seg.continuation_capture_session_id
+     AND cont.tenant_id = seg.tenant_id
+    WHERE seg.meeting_capture_session_id = $2::text
+),
+owned_audio_doc_versions AS (
+    SELECT oc.document_version_id AS version_id FROM owned_captures oc WHERE oc.document_version_id IS NOT NULL
+    UNION
+    SELECT oc.source_audio_document_version_id AS version_id FROM owned_captures oc WHERE oc.source_audio_document_version_id IS NOT NULL
+    UNION
+    SELECT seg.audio_document_version_id AS version_id
+    FROM public.meeting_capture_segments seg
+    WHERE seg.meeting_capture_session_id = $2::text
+      AND seg.audio_document_version_id IS NOT NULL
+)
+SELECT (
+    (
+        SELECT COUNT(*)
+        FROM public.document_versions dv
+        WHERE dv.content_object_id = $1::text
+          AND (
+              dv.id NOT IN (SELECT version_id FROM owned_audio_doc_versions)
+              OR dv.media_type NOT LIKE 'audio/%'
+              OR dv.id IN (SELECT oc.transcript_document_version_id FROM owned_captures oc WHERE oc.transcript_document_version_id IS NOT NULL)
+          )
+    ) +
+    (
+        SELECT COUNT(*)
+        FROM public.capture_media_outputs cmo
+        WHERE cmo.object_key = $1::text
+          AND (
+              cmo.capture_session_id NOT IN (SELECT id FROM owned_captures)
+              OR cmo.media_type NOT LIKE 'audio/%'
+          )
+    ) +
+    (
+        SELECT COUNT(*)
+        FROM public.meeting_capture_segments other_seg
+        WHERE other_seg.meeting_capture_session_id <> $2::text
+          AND (
+              other_seg.audio_object_key = $1::text
+              OR EXISTS (
+                  SELECT 1
+                  FROM public.document_versions dv2
+                  WHERE dv2.id = other_seg.audio_document_version_id
+                    AND dv2.content_object_id = $1::text
+              )
+          )
+    ) +
+    (
+        SELECT COUNT(*)
+        FROM public.document_assets da
+        WHERE da.content_object_id = $1::text
+          AND da.deleted_at IS NULL
+    ) +
+    (
+        SELECT COUNT(*)
+        FROM public.document_latest_projections dlp
+        WHERE dlp.content_object_id = $1::text
+    ) +
+    (
+        SELECT COUNT(*)
+        FROM public.voice_media_epochs vme
+        WHERE vme.playlist_object_key = $1::text
+    ) +
+    (
+        SELECT COUNT(*)
+        FROM public.skill_manifests sm,
+             jsonb_array_elements(sm.files) AS f
+        WHERE f->>'object_key' = $1::text
+    )
+)::bigint AS external_ref_count
+`
+
+type CheckAudioObjectExternalReferenceCountParams struct {
+	ObjectKey        string `json:"object_key"`
+	CaptureSessionID string `json:"capture_session_id"`
+}
+
+// Counts live references to object_key outside the given meeting capture and
+// its bound continuation captures for bind, export, and re-transcription checks.
+func (q *Queries) CheckAudioObjectExternalReferenceCount(ctx context.Context, arg CheckAudioObjectExternalReferenceCountParams) (int64, error) {
+	row := q.db.QueryRow(ctx, checkAudioObjectExternalReferenceCount, arg.ObjectKey, arg.CaptureSessionID)
+	var external_ref_count int64
+	err := row.Scan(&external_ref_count)
+	return external_ref_count, err
+}
+
+const checkCaptureOwnedAudioExternalReferenceCount = `-- name: CheckCaptureOwnedAudioExternalReferenceCount :one
+WITH self_capture AS (
+    SELECT c.id, c.tenant_id, c.created_by_actor_id, c.document_version_id, c.source_audio_document_version_id, c.transcript_document_version_id
+    FROM public.capture_sessions c
+    WHERE c.id = $2::text
+),
+owned_audio_doc_versions AS (
+    SELECT sc.document_version_id AS version_id FROM self_capture sc WHERE sc.document_version_id IS NOT NULL
+    UNION
+    SELECT sc.source_audio_document_version_id AS version_id FROM self_capture sc WHERE sc.source_audio_document_version_id IS NOT NULL
+    UNION
+    SELECT seg.audio_document_version_id AS version_id
+    FROM self_capture sc
+    JOIN public.meeting_capture_segments seg
+      ON seg.meeting_capture_session_id = sc.id
+     AND seg.tenant_id = sc.tenant_id
+     AND seg.continuation_capture_session_id IS NULL
+     AND seg.audio_document_version_id IS NOT NULL
+    JOIN public.document_versions dv
+      ON dv.id = seg.audio_document_version_id
+     AND dv.tenant_id = sc.tenant_id
+    JOIN public.documents doc
+      ON doc.id = dv.document_id
+     AND doc.tenant_id = dv.tenant_id
+     AND doc.owner_actor_id = sc.created_by_actor_id
+)
+SELECT (
+    (
+        SELECT COUNT(*)
+        FROM public.document_versions dv
+        WHERE dv.content_object_id = $1::text
+          AND (
+              dv.id NOT IN (SELECT version_id FROM owned_audio_doc_versions)
+              OR dv.media_type NOT LIKE 'audio/%'
+              OR dv.id IN (SELECT sc.transcript_document_version_id FROM self_capture sc WHERE sc.transcript_document_version_id IS NOT NULL)
+          )
+    ) +
+    (
+        SELECT COUNT(*)
+        FROM public.capture_media_outputs cmo
+        WHERE cmo.object_key = $1::text
+          AND (
+              cmo.capture_session_id <> $2::text
+              OR cmo.media_type NOT LIKE 'audio/%'
+          )
+    ) +
+    (
+        SELECT COUNT(*)
+        FROM public.meeting_capture_segments other_seg
+        WHERE other_seg.meeting_capture_session_id <> $2::text
+          AND other_seg.continuation_capture_session_id IS DISTINCT FROM $2::text
+          AND (
+              other_seg.audio_object_key = $1::text
+              OR EXISTS (
+                  SELECT 1
+                  FROM public.document_versions dv2
+                  WHERE dv2.id = other_seg.audio_document_version_id
+                    AND dv2.content_object_id = $1::text
+              )
+          )
+    ) +
+    (
+        SELECT COUNT(*)
+        FROM public.document_assets da
+        WHERE da.content_object_id = $1::text
+          AND da.deleted_at IS NULL
+    ) +
+    (
+        SELECT COUNT(*)
+        FROM public.document_latest_projections dlp
+        WHERE dlp.content_object_id = $1::text
+    ) +
+    (
+        SELECT COUNT(*)
+        FROM public.voice_media_epochs vme
+        WHERE vme.playlist_object_key = $1::text
+    ) +
+    (
+        SELECT COUNT(*)
+        FROM public.skill_manifests sm,
+             jsonb_array_elements(sm.files) AS f
+        WHERE f->>'object_key' = $1::text
+    )
+)::bigint AS external_ref_count
+`
+
+type CheckCaptureOwnedAudioExternalReferenceCountParams struct {
+	ObjectKey        string `json:"object_key"`
+	CaptureSessionID string `json:"capture_session_id"`
+}
+
+// Deletion-only external reference guard: counts ANY reference to object_key
+// outside capture_session_id itself and its creator-owned non-capture segments,
+// strictly preserving independent continuation capture ownership across accounts.
+func (q *Queries) CheckCaptureOwnedAudioExternalReferenceCount(ctx context.Context, arg CheckCaptureOwnedAudioExternalReferenceCountParams) (int64, error) {
+	row := q.db.QueryRow(ctx, checkCaptureOwnedAudioExternalReferenceCount, arg.ObjectKey, arg.CaptureSessionID)
+	var external_ref_count int64
+	err := row.Scan(&external_ref_count)
+	return external_ref_count, err
+}
+
+const completeMeetingCaptureSegment = `-- name: CompleteMeetingCaptureSegment :one
+UPDATE public.meeting_capture_segments
+SET status = 'finalized',
+    continuation_capture_session_id = $1::text,
+    duration_ms = $2::bigint,
+    audio_object_key = $3::text,
+    audio_document_id = $4::text,
+    audio_document_version_id = $5::text,
+    audio_filename = $6::text,
+    audio_media_type = $7::text,
+    audio_size_bytes = $8::bigint,
+    audio_sha256 = $9::text,
+    transcript_segments = $10::jsonb,
+    ended_at = clock_timestamp(),
+    updated_at = clock_timestamp()
+WHERE id = $11::text
+  AND tenant_id = $12::text
+  AND meeting_capture_session_id = $13::text
+  AND status IN ('recording', 'finalizing')
+RETURNING id, tenant_id, owner_actor_id, meeting_capture_session_id, continuation_capture_session_id, segment_index, status, timeline_offset_ms, duration_ms, audio_object_key, audio_document_id, audio_document_version_id, audio_filename, audio_media_type, audio_size_bytes, audio_sha256, audio_deleted_at, transcript_segments, started_at, ended_at, created_at, updated_at
+`
+
+type CompleteMeetingCaptureSegmentParams struct {
+	ContinuationCaptureSessionID pgtype.Text `json:"continuation_capture_session_id"`
+	DurationMs                   int64       `json:"duration_ms"`
+	AudioObjectKey               pgtype.Text `json:"audio_object_key"`
+	AudioDocumentID              pgtype.Text `json:"audio_document_id"`
+	AudioDocumentVersionID       pgtype.Text `json:"audio_document_version_id"`
+	AudioFilename                pgtype.Text `json:"audio_filename"`
+	AudioMediaType               pgtype.Text `json:"audio_media_type"`
+	AudioSizeBytes               pgtype.Int8 `json:"audio_size_bytes"`
+	AudioSha256                  pgtype.Text `json:"audio_sha256"`
+	TranscriptSegments           []byte      `json:"transcript_segments"`
+	ID                           string      `json:"id"`
+	TenantID                     string      `json:"tenant_id"`
+	MeetingCaptureSessionID      string      `json:"meeting_capture_session_id"`
+}
+
+// Writes the exact server-validated effective continuation source columns on
+// completion rather than silently preserving unvalidated prior columns via COALESCE.
+func (q *Queries) CompleteMeetingCaptureSegment(ctx context.Context, arg CompleteMeetingCaptureSegmentParams) (MeetingCaptureSegment, error) {
+	row := q.db.QueryRow(ctx, completeMeetingCaptureSegment,
+		arg.ContinuationCaptureSessionID,
+		arg.DurationMs,
+		arg.AudioObjectKey,
+		arg.AudioDocumentID,
+		arg.AudioDocumentVersionID,
+		arg.AudioFilename,
+		arg.AudioMediaType,
+		arg.AudioSizeBytes,
+		arg.AudioSha256,
+		arg.TranscriptSegments,
+		arg.ID,
+		arg.TenantID,
+		arg.MeetingCaptureSessionID,
+	)
+	var i MeetingCaptureSegment
+	err := row.Scan(
+		&i.ID,
+		&i.TenantID,
+		&i.OwnerActorID,
+		&i.MeetingCaptureSessionID,
+		&i.ContinuationCaptureSessionID,
+		&i.SegmentIndex,
+		&i.Status,
+		&i.TimelineOffsetMs,
+		&i.DurationMs,
+		&i.AudioObjectKey,
+		&i.AudioDocumentID,
+		&i.AudioDocumentVersionID,
+		&i.AudioFilename,
+		&i.AudioMediaType,
+		&i.AudioSizeBytes,
+		&i.AudioSha256,
+		&i.AudioDeletedAt,
+		&i.TranscriptSegments,
+		&i.StartedAt,
+		&i.EndedAt,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+	)
+	return i, err
 }
 
 const completeOwnedPreBriefCommandReplay = `-- name: CompleteOwnedPreBriefCommandReplay :execrows
@@ -117,6 +708,163 @@ func (q *Queries) DeleteOwnedReservedPreBriefCommandReplay(ctx context.Context, 
 	return result.RowsAffected(), nil
 }
 
+const freezeCaptureBaseTimelineDuration = `-- name: FreezeCaptureBaseTimelineDuration :exec
+UPDATE public.capture_sessions
+SET base_timeline_duration_ms = COALESCE(base_timeline_duration_ms, $1::bigint)
+WHERE id = $2::text
+  AND tenant_id = $3::text
+`
+
+type FreezeCaptureBaseTimelineDurationParams struct {
+	BaseDurationMs   int64  `json:"base_duration_ms"`
+	CaptureSessionID string `json:"capture_session_id"`
+	TenantID         string `json:"tenant_id"`
+}
+
+// Freezes the original recording segment 0 duration immutably before any
+// continuation segment extends transcript_end_offset_ms.
+func (q *Queries) FreezeCaptureBaseTimelineDuration(ctx context.Context, arg FreezeCaptureBaseTimelineDurationParams) error {
+	_, err := q.db.Exec(ctx, freezeCaptureBaseTimelineDuration, arg.BaseDurationMs, arg.CaptureSessionID, arg.TenantID)
+	return err
+}
+
+const getActorAudioRetentionPolicy = `-- name: GetActorAudioRetentionPolicy :one
+SELECT COALESCE(vs.audio_retention_policy, 'forever')::text AS audio_retention_policy
+FROM public.actors a
+LEFT JOIN public.voice_settings vs
+  ON vs.account_id = a.account_id
+ AND vs.tenant_id = a.tenant_id
+WHERE a.tenant_id = $1::text
+  AND a.id = $2::text
+`
+
+type GetActorAudioRetentionPolicyParams struct {
+	TenantID     string `json:"tenant_id"`
+	OwnerActorID string `json:"owner_actor_id"`
+}
+
+func (q *Queries) GetActorAudioRetentionPolicy(ctx context.Context, arg GetActorAudioRetentionPolicyParams) (string, error) {
+	row := q.db.QueryRow(ctx, getActorAudioRetentionPolicy, arg.TenantID, arg.OwnerActorID)
+	var audio_retention_policy string
+	err := row.Scan(&audio_retention_policy)
+	return audio_retention_policy, err
+}
+
+const getAudioRetentionTargetForUpdate = `-- name: GetAudioRetentionTargetForUpdate :one
+SELECT
+    capture.id,
+    capture.tenant_id,
+    capture.created_by_actor_id,
+    creator.account_id AS creator_account_id,
+    capture.status,
+    capture.audio_deleted_at,
+    capture.document_id,
+    capture.document_version_id,
+    capture.source_audio_document_id,
+    capture.source_audio_document_version_id,
+    capture.transcript_document_id,
+    capture.transcript_document_version_id,
+    capture.transcript_recovery_status,
+    capture.transcript_recovered_at,
+    capture.audio_deletion_attempts,
+    capture.audio_deleted_object_keys,
+    capture.created_at,
+    capture.updated_at,
+    COALESCE(vs.audio_retention_policy, 'forever')::text AS audio_retention_policy,
+    EXISTS (
+        SELECT 1
+        FROM public.meeting_capture_segments ref_seg
+        WHERE ref_seg.continuation_capture_session_id = capture.id
+          AND ref_seg.status IN ('recording', 'finalizing')
+    )::boolean AS has_active_referencing_segment,
+    GREATEST(
+        capture.created_at,
+        COALESCE(capture.transcript_recovered_at, capture.created_at),
+        COALESCE(
+            (
+                SELECT MAX(mo.created_at)
+                FROM public.capture_media_outputs mo
+                WHERE mo.capture_session_id = capture.id
+            ),
+            capture.created_at
+        ),
+        COALESCE(
+            (
+                SELECT MAX(COALESCE(seg.ended_at, seg.updated_at))
+                FROM public.meeting_capture_segments seg
+                WHERE seg.meeting_capture_session_id = capture.id
+                  AND seg.status = 'finalized'
+            ),
+            capture.created_at
+        )
+    )::timestamptz AS audio_completed_at
+FROM public.capture_sessions capture
+JOIN public.actors creator
+  ON creator.id = capture.created_by_actor_id
+ AND creator.tenant_id = capture.tenant_id
+LEFT JOIN public.voice_settings vs
+  ON vs.account_id = creator.account_id
+ AND vs.tenant_id = capture.tenant_id
+WHERE capture.id = $1::text
+FOR UPDATE OF capture
+`
+
+type GetAudioRetentionTargetForUpdateRow struct {
+	ID                           string             `json:"id"`
+	TenantID                     string             `json:"tenant_id"`
+	CreatedByActorID             string             `json:"created_by_actor_id"`
+	CreatorAccountID             pgtype.Text        `json:"creator_account_id"`
+	Status                       string             `json:"status"`
+	AudioDeletedAt               pgtype.Timestamptz `json:"audio_deleted_at"`
+	DocumentID                   pgtype.Text        `json:"document_id"`
+	DocumentVersionID            pgtype.Text        `json:"document_version_id"`
+	SourceAudioDocumentID        pgtype.Text        `json:"source_audio_document_id"`
+	SourceAudioDocumentVersionID pgtype.Text        `json:"source_audio_document_version_id"`
+	TranscriptDocumentID         pgtype.Text        `json:"transcript_document_id"`
+	TranscriptDocumentVersionID  pgtype.Text        `json:"transcript_document_version_id"`
+	TranscriptRecoveryStatus     pgtype.Text        `json:"transcript_recovery_status"`
+	TranscriptRecoveredAt        pgtype.Timestamptz `json:"transcript_recovered_at"`
+	AudioDeletionAttempts        int32              `json:"audio_deletion_attempts"`
+	AudioDeletedObjectKeys       []byte             `json:"audio_deleted_object_keys"`
+	CreatedAt                    pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt                    pgtype.Timestamptz `json:"updated_at"`
+	AudioRetentionPolicy         string             `json:"audio_retention_policy"`
+	HasActiveReferencingSegment  bool               `json:"has_active_referencing_segment"`
+	AudioCompletedAt             pgtype.Timestamptz `json:"audio_completed_at"`
+}
+
+// Locks the capture row and re-reads its current creator audio_retention_policy
+// and completion state inside the sweep transaction to serialize cleanly with
+// policy switches (forever) and Resume Listening continuations.
+func (q *Queries) GetAudioRetentionTargetForUpdate(ctx context.Context, captureSessionID string) (GetAudioRetentionTargetForUpdateRow, error) {
+	row := q.db.QueryRow(ctx, getAudioRetentionTargetForUpdate, captureSessionID)
+	var i GetAudioRetentionTargetForUpdateRow
+	err := row.Scan(
+		&i.ID,
+		&i.TenantID,
+		&i.CreatedByActorID,
+		&i.CreatorAccountID,
+		&i.Status,
+		&i.AudioDeletedAt,
+		&i.DocumentID,
+		&i.DocumentVersionID,
+		&i.SourceAudioDocumentID,
+		&i.SourceAudioDocumentVersionID,
+		&i.TranscriptDocumentID,
+		&i.TranscriptDocumentVersionID,
+		&i.TranscriptRecoveryStatus,
+		&i.TranscriptRecoveredAt,
+		&i.AudioDeletionAttempts,
+		&i.AudioDeletedObjectKeys,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+		&i.AudioRetentionPolicy,
+		&i.HasActiveReferencingSegment,
+		&i.AudioCompletedAt,
+	)
+	return i, err
+}
+
 const getCachedMeetingPreBriefByHash = `-- name: GetCachedMeetingPreBriefByHash :one
 SELECT id, tenant_id, owner_actor_id, calendar_series_id, target_meeting_id, scheduled_for, headline, brief_markdown, sections, suggested_agenda, open_action_items, attendee_context, source_capture_ids, generation_mode, model_name, trigger_kind, skipped, skip_reason, request_hash, created_at, updated_at
 FROM public.meeting_pre_briefs
@@ -171,6 +919,64 @@ func (q *Queries) GetCachedMeetingPreBriefByHash(ctx context.Context, arg GetCac
 	return i, err
 }
 
+const getMeetingCaptureSegmentForUpdate = `-- name: GetMeetingCaptureSegmentForUpdate :one
+SELECT id, tenant_id, owner_actor_id, meeting_capture_session_id, continuation_capture_session_id, segment_index, status, timeline_offset_ms, duration_ms, audio_object_key, audio_document_id, audio_document_version_id, audio_filename, audio_media_type, audio_size_bytes, audio_sha256, audio_deleted_at, transcript_segments, started_at, ended_at, created_at, updated_at
+FROM public.meeting_capture_segments
+WHERE id = $1::text
+  AND tenant_id = $2::text
+  AND meeting_capture_session_id = $3::text
+FOR UPDATE
+`
+
+type GetMeetingCaptureSegmentForUpdateParams struct {
+	ID                      string `json:"id"`
+	TenantID                string `json:"tenant_id"`
+	MeetingCaptureSessionID string `json:"meeting_capture_session_id"`
+}
+
+func (q *Queries) GetMeetingCaptureSegmentForUpdate(ctx context.Context, arg GetMeetingCaptureSegmentForUpdateParams) (MeetingCaptureSegment, error) {
+	row := q.db.QueryRow(ctx, getMeetingCaptureSegmentForUpdate, arg.ID, arg.TenantID, arg.MeetingCaptureSessionID)
+	var i MeetingCaptureSegment
+	err := row.Scan(
+		&i.ID,
+		&i.TenantID,
+		&i.OwnerActorID,
+		&i.MeetingCaptureSessionID,
+		&i.ContinuationCaptureSessionID,
+		&i.SegmentIndex,
+		&i.Status,
+		&i.TimelineOffsetMs,
+		&i.DurationMs,
+		&i.AudioObjectKey,
+		&i.AudioDocumentID,
+		&i.AudioDocumentVersionID,
+		&i.AudioFilename,
+		&i.AudioMediaType,
+		&i.AudioSizeBytes,
+		&i.AudioSha256,
+		&i.AudioDeletedAt,
+		&i.TranscriptSegments,
+		&i.StartedAt,
+		&i.EndedAt,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+	)
+	return i, err
+}
+
+const getMeetingCaptureSegmentMaxIndex = `-- name: GetMeetingCaptureSegmentMaxIndex :one
+SELECT COALESCE(MAX(segment_index), 0)::integer
+FROM public.meeting_capture_segments
+WHERE meeting_capture_session_id = $1::text
+`
+
+func (q *Queries) GetMeetingCaptureSegmentMaxIndex(ctx context.Context, meetingCaptureSessionID string) (int32, error) {
+	row := q.db.QueryRow(ctx, getMeetingCaptureSegmentMaxIndex, meetingCaptureSessionID)
+	var column_1 int32
+	err := row.Scan(&column_1)
+	return column_1, err
+}
+
 const getPreBriefCommandReplay = `-- name: GetPreBriefCommandReplay :one
 SELECT
     request_hash,
@@ -222,6 +1028,202 @@ func (q *Queries) GetPreBriefCommandReplay(ctx context.Context, arg GetPreBriefC
 		&i.State,
 		&i.CreatedAt,
 		&i.IsStale,
+	)
+	return i, err
+}
+
+const getVerifiedAudioDocumentVersion = `-- name: GetVerifiedAudioDocumentVersion :one
+SELECT
+    dv.id,
+    dv.document_id,
+    dv.content_object_id,
+    dv.filename,
+    dv.media_type,
+    dv.size_bytes,
+    dv.sha256
+FROM public.document_versions dv
+JOIN public.documents doc
+  ON doc.id = dv.document_id
+ AND doc.tenant_id = dv.tenant_id
+ AND doc.status = 'active'
+WHERE dv.id = $1::text
+  AND dv.tenant_id = $2::text
+  AND dv.media_type LIKE 'audio/%'
+  AND dv.content_object_id ~ '^object_[a-f0-9]{32}$'
+`
+
+type GetVerifiedAudioDocumentVersionParams struct {
+	DocumentVersionID string `json:"document_version_id"`
+	TenantID          string `json:"tenant_id"`
+}
+
+type GetVerifiedAudioDocumentVersionRow struct {
+	ID              string `json:"id"`
+	DocumentID      string `json:"document_id"`
+	ContentObjectID string `json:"content_object_id"`
+	Filename        string `json:"filename"`
+	MediaType       string `json:"media_type"`
+	SizeBytes       int64  `json:"size_bytes"`
+	Sha256          string `json:"sha256"`
+}
+
+// Reads a single active capture-bound audio/* document version inside tenant_id,
+// explicitly rejecting non-audio media types and invalid object key prefixes.
+func (q *Queries) GetVerifiedAudioDocumentVersion(ctx context.Context, arg GetVerifiedAudioDocumentVersionParams) (GetVerifiedAudioDocumentVersionRow, error) {
+	row := q.db.QueryRow(ctx, getVerifiedAudioDocumentVersion, arg.DocumentVersionID, arg.TenantID)
+	var i GetVerifiedAudioDocumentVersionRow
+	err := row.Scan(
+		&i.ID,
+		&i.DocumentID,
+		&i.ContentObjectID,
+		&i.Filename,
+		&i.MediaType,
+		&i.SizeBytes,
+		&i.Sha256,
+	)
+	return i, err
+}
+
+const getVoiceSessionMaxMediaEpoch = `-- name: GetVoiceSessionMaxMediaEpoch :one
+SELECT COALESCE(MAX(media_epoch), 0)::integer
+FROM public.voice_transcript_segments
+WHERE voice_session_id = $1::text
+`
+
+func (q *Queries) GetVoiceSessionMaxMediaEpoch(ctx context.Context, voiceSessionID string) (int32, error) {
+	row := q.db.QueryRow(ctx, getVoiceSessionMaxMediaEpoch, voiceSessionID)
+	var column_1 int32
+	err := row.Scan(&column_1)
+	return column_1, err
+}
+
+const hasActiveMeetingCaptureSegment = `-- name: HasActiveMeetingCaptureSegment :one
+SELECT EXISTS (
+    SELECT 1
+    FROM public.meeting_capture_segments
+    WHERE meeting_capture_session_id = $1::text
+      AND status IN ('recording', 'finalizing')
+)::boolean
+`
+
+func (q *Queries) HasActiveMeetingCaptureSegment(ctx context.Context, meetingCaptureSessionID string) (bool, error) {
+	row := q.db.QueryRow(ctx, hasActiveMeetingCaptureSegment, meetingCaptureSessionID)
+	var column_1 bool
+	err := row.Scan(&column_1)
+	return column_1, err
+}
+
+const insertMeetingCaptureSegment = `-- name: InsertMeetingCaptureSegment :one
+INSERT INTO public.meeting_capture_segments (
+    id,
+    tenant_id,
+    owner_actor_id,
+    meeting_capture_session_id,
+    continuation_capture_session_id,
+    segment_index,
+    status,
+    timeline_offset_ms,
+    duration_ms,
+    audio_object_key,
+    audio_document_id,
+    audio_document_version_id,
+    audio_filename,
+    audio_media_type,
+    audio_size_bytes,
+    audio_sha256,
+    transcript_segments,
+    started_at,
+    ended_at
+) VALUES (
+    $1::text,
+    $2::text,
+    $3::text,
+    $4::text,
+    $5::text,
+    $6::integer,
+    $7::text,
+    $8::bigint,
+    $9::bigint,
+    $10::text,
+    $11::text,
+    $12::text,
+    $13::text,
+    $14::text,
+    $15::bigint,
+    $16::text,
+    $17::jsonb,
+    clock_timestamp(),
+    $18::timestamptz
+)
+RETURNING id, tenant_id, owner_actor_id, meeting_capture_session_id, continuation_capture_session_id, segment_index, status, timeline_offset_ms, duration_ms, audio_object_key, audio_document_id, audio_document_version_id, audio_filename, audio_media_type, audio_size_bytes, audio_sha256, audio_deleted_at, transcript_segments, started_at, ended_at, created_at, updated_at
+`
+
+type InsertMeetingCaptureSegmentParams struct {
+	ID                           string             `json:"id"`
+	TenantID                     string             `json:"tenant_id"`
+	OwnerActorID                 string             `json:"owner_actor_id"`
+	MeetingCaptureSessionID      string             `json:"meeting_capture_session_id"`
+	ContinuationCaptureSessionID pgtype.Text        `json:"continuation_capture_session_id"`
+	SegmentIndex                 int32              `json:"segment_index"`
+	Status                       string             `json:"status"`
+	TimelineOffsetMs             int64              `json:"timeline_offset_ms"`
+	DurationMs                   int64              `json:"duration_ms"`
+	AudioObjectKey               pgtype.Text        `json:"audio_object_key"`
+	AudioDocumentID              pgtype.Text        `json:"audio_document_id"`
+	AudioDocumentVersionID       pgtype.Text        `json:"audio_document_version_id"`
+	AudioFilename                pgtype.Text        `json:"audio_filename"`
+	AudioMediaType               pgtype.Text        `json:"audio_media_type"`
+	AudioSizeBytes               pgtype.Int8        `json:"audio_size_bytes"`
+	AudioSha256                  pgtype.Text        `json:"audio_sha256"`
+	TranscriptSegments           []byte             `json:"transcript_segments"`
+	EndedAt                      pgtype.Timestamptz `json:"ended_at"`
+}
+
+func (q *Queries) InsertMeetingCaptureSegment(ctx context.Context, arg InsertMeetingCaptureSegmentParams) (MeetingCaptureSegment, error) {
+	row := q.db.QueryRow(ctx, insertMeetingCaptureSegment,
+		arg.ID,
+		arg.TenantID,
+		arg.OwnerActorID,
+		arg.MeetingCaptureSessionID,
+		arg.ContinuationCaptureSessionID,
+		arg.SegmentIndex,
+		arg.Status,
+		arg.TimelineOffsetMs,
+		arg.DurationMs,
+		arg.AudioObjectKey,
+		arg.AudioDocumentID,
+		arg.AudioDocumentVersionID,
+		arg.AudioFilename,
+		arg.AudioMediaType,
+		arg.AudioSizeBytes,
+		arg.AudioSha256,
+		arg.TranscriptSegments,
+		arg.EndedAt,
+	)
+	var i MeetingCaptureSegment
+	err := row.Scan(
+		&i.ID,
+		&i.TenantID,
+		&i.OwnerActorID,
+		&i.MeetingCaptureSessionID,
+		&i.ContinuationCaptureSessionID,
+		&i.SegmentIndex,
+		&i.Status,
+		&i.TimelineOffsetMs,
+		&i.DurationMs,
+		&i.AudioObjectKey,
+		&i.AudioDocumentID,
+		&i.AudioDocumentVersionID,
+		&i.AudioFilename,
+		&i.AudioMediaType,
+		&i.AudioSizeBytes,
+		&i.AudioSha256,
+		&i.AudioDeletedAt,
+		&i.TranscriptSegments,
+		&i.StartedAt,
+		&i.EndedAt,
+		&i.CreatedAt,
+		&i.UpdatedAt,
 	)
 	return i, err
 }
@@ -340,6 +1342,345 @@ func (q *Queries) InsertMeetingPreBrief(ctx context.Context, arg InsertMeetingPr
 		&i.UpdatedAt,
 	)
 	return i, err
+}
+
+const insertMergedVoiceTranscriptSegment = `-- name: InsertMergedVoiceTranscriptSegment :one
+INSERT INTO public.voice_transcript_segments (
+    id,
+    event_id,
+    voice_session_id,
+    capture_session_id,
+    capture_segment_id,
+    media_epoch,
+    lane,
+    start_offset_ms,
+    end_offset_ms,
+    text,
+    normalized_text,
+    kind,
+    speaker_id,
+    seq
+) VALUES (
+    $1::text,
+    $2::text,
+    $3::text,
+    $4::text,
+    $5::text,
+    $6::integer,
+    'live',
+    $7::bigint,
+    $8::bigint,
+    $9::text,
+    $10::text,
+    'speech',
+    $11::text,
+    nextval('public.voice_transcript_segment_seq')
+)
+RETURNING id, event_id, voice_session_id, capture_session_id, media_epoch, lane, start_offset_ms, end_offset_ms, text, normalized_text, kind, accepted_at, speaker_id, seq, superseded_at, capture_segment_id
+`
+
+type InsertMergedVoiceTranscriptSegmentParams struct {
+	ID               string      `json:"id"`
+	EventID          string      `json:"event_id"`
+	VoiceSessionID   string      `json:"voice_session_id"`
+	CaptureSessionID string      `json:"capture_session_id"`
+	CaptureSegmentID string      `json:"capture_segment_id"`
+	MediaEpoch       int32       `json:"media_epoch"`
+	StartOffsetMs    int64       `json:"start_offset_ms"`
+	EndOffsetMs      int64       `json:"end_offset_ms"`
+	Text             string      `json:"text"`
+	NormalizedText   string      `json:"normalized_text"`
+	SpeakerID        pgtype.Text `json:"speaker_id"`
+}
+
+func (q *Queries) InsertMergedVoiceTranscriptSegment(ctx context.Context, arg InsertMergedVoiceTranscriptSegmentParams) (VoiceTranscriptSegment, error) {
+	row := q.db.QueryRow(ctx, insertMergedVoiceTranscriptSegment,
+		arg.ID,
+		arg.EventID,
+		arg.VoiceSessionID,
+		arg.CaptureSessionID,
+		arg.CaptureSegmentID,
+		arg.MediaEpoch,
+		arg.StartOffsetMs,
+		arg.EndOffsetMs,
+		arg.Text,
+		arg.NormalizedText,
+		arg.SpeakerID,
+	)
+	var i VoiceTranscriptSegment
+	err := row.Scan(
+		&i.ID,
+		&i.EventID,
+		&i.VoiceSessionID,
+		&i.CaptureSessionID,
+		&i.MediaEpoch,
+		&i.Lane,
+		&i.StartOffsetMs,
+		&i.EndOffsetMs,
+		&i.Text,
+		&i.NormalizedText,
+		&i.Kind,
+		&i.AcceptedAt,
+		&i.SpeakerID,
+		&i.Seq,
+		&i.SupersededAt,
+		&i.CaptureSegmentID,
+	)
+	return i, err
+}
+
+const listAudioRetentionCandidates = `-- name: ListAudioRetentionCandidates :many
+WITH enriched AS (
+    SELECT
+        capture.id,
+        capture.tenant_id,
+        capture.created_by_actor_id,
+        creator.account_id AS creator_account_id,
+        capture.status,
+        capture.document_id,
+        capture.document_version_id,
+        capture.source_audio_document_id,
+        capture.source_audio_document_version_id,
+        capture.transcript_document_id,
+        capture.transcript_document_version_id,
+        capture.transcript_recovery_status,
+        capture.transcript_recovered_at,
+        capture.quick_notes_state,
+        capture.audio_deletion_attempts,
+        capture.audio_deletion_failed_at,
+        capture.audio_deletion_next_retry_at,
+        capture.audio_deleted_object_keys,
+        capture.created_at,
+        capture.updated_at,
+        vs.audio_retention_policy,
+        GREATEST(
+            capture.created_at,
+            COALESCE(capture.transcript_recovered_at, capture.created_at),
+            COALESCE(
+                (
+                    SELECT MAX(mo.created_at)
+                    FROM public.capture_media_outputs mo
+                    WHERE mo.capture_session_id = capture.id
+                ),
+                capture.created_at
+            ),
+            COALESCE(
+                (
+                    SELECT MAX(COALESCE(seg.ended_at, seg.updated_at))
+                    FROM public.meeting_capture_segments seg
+                    WHERE seg.meeting_capture_session_id = capture.id
+                      AND seg.status = 'finalized'
+                ),
+                capture.created_at
+            )
+        )::timestamptz AS audio_completed_at
+    FROM public.capture_sessions capture
+    JOIN public.actors creator
+      ON creator.id = capture.created_by_actor_id
+     AND creator.tenant_id = capture.tenant_id
+     AND creator.account_id IS NOT NULL
+    JOIN public.voice_settings vs
+      ON vs.account_id = creator.account_id
+     AND vs.tenant_id = capture.tenant_id
+    WHERE capture.status = 'finalized'
+      AND capture.audio_deleted_at IS NULL
+      AND vs.audio_retention_policy <> 'forever'
+      AND (
+          capture.audio_deletion_next_retry_at IS NULL
+          OR capture.audio_deletion_next_retry_at <= $1::timestamptz
+      )
+      AND NOT EXISTS (
+          SELECT 1
+          FROM public.meeting_capture_segments active_seg
+          WHERE (
+              active_seg.meeting_capture_session_id = capture.id
+              OR active_seg.continuation_capture_session_id = capture.id
+          )
+            AND active_seg.status IN ('recording', 'finalizing')
+      )
+      AND (
+          jsonb_array_length(COALESCE(capture.audio_deleted_object_keys, '[]'::jsonb)) > 0
+          OR EXISTS (
+              SELECT 1
+              FROM public.capture_media_outputs mo
+              WHERE mo.capture_session_id = capture.id
+                AND mo.media_type LIKE 'audio/%'
+                AND mo.object_key ~ '^object_[a-f0-9]{32}$'
+                AND NOT EXISTS (
+                    SELECT 1
+                    FROM public.document_versions tdv
+                    WHERE tdv.tenant_id = capture.tenant_id
+                      AND tdv.id = capture.transcript_document_version_id
+                      AND tdv.content_object_id = mo.object_key
+                )
+          )
+          OR EXISTS (
+              SELECT 1
+              FROM public.document_versions dv
+              JOIN public.documents doc
+                ON doc.id = dv.document_id
+               AND doc.tenant_id = dv.tenant_id
+               AND doc.status = 'active'
+              WHERE dv.tenant_id = capture.tenant_id
+                AND dv.id IN (capture.document_version_id, capture.source_audio_document_version_id)
+                AND dv.media_type LIKE 'audio/%'
+                AND dv.content_object_id ~ '^object_[a-f0-9]{32}$'
+                AND (capture.transcript_document_version_id IS NULL OR dv.id <> capture.transcript_document_version_id)
+                AND (capture.transcript_document_id IS NULL OR dv.document_id <> capture.transcript_document_id)
+                AND NOT EXISTS (
+                    SELECT 1
+                    FROM public.document_versions tdv
+                    WHERE tdv.tenant_id = capture.tenant_id
+                      AND tdv.id = capture.transcript_document_version_id
+                      AND tdv.content_object_id = dv.content_object_id
+                )
+          )
+          OR EXISTS (
+              SELECT 1
+              FROM public.meeting_capture_segments seg
+              JOIN public.document_versions dv
+                ON dv.tenant_id = capture.tenant_id
+               AND dv.id = seg.audio_document_version_id
+              JOIN public.documents doc
+                ON doc.id = dv.document_id
+               AND doc.tenant_id = dv.tenant_id
+               AND doc.status = 'active'
+              WHERE seg.meeting_capture_session_id = capture.id
+                AND seg.tenant_id = capture.tenant_id
+                AND seg.audio_deleted_at IS NULL
+                AND seg.continuation_capture_session_id IS NULL
+                AND doc.owner_actor_id = capture.created_by_actor_id
+                AND dv.media_type LIKE 'audio/%'
+                AND dv.content_object_id ~ '^object_[a-f0-9]{32}$'
+                AND (capture.transcript_document_version_id IS NULL OR dv.id <> capture.transcript_document_version_id)
+                AND (capture.transcript_document_id IS NULL OR dv.document_id <> capture.transcript_document_id)
+                AND NOT EXISTS (
+                    SELECT 1
+                    FROM public.document_versions tdv
+                    WHERE tdv.tenant_id = capture.tenant_id
+                      AND tdv.id = capture.transcript_document_version_id
+                      AND tdv.content_object_id = dv.content_object_id
+                )
+          )
+      )
+)
+SELECT id, tenant_id, created_by_actor_id, creator_account_id, status, document_id, document_version_id, source_audio_document_id, source_audio_document_version_id, transcript_document_id, transcript_document_version_id, transcript_recovery_status, transcript_recovered_at, quick_notes_state, audio_deletion_attempts, audio_deletion_failed_at, audio_deletion_next_retry_at, audio_deleted_object_keys, created_at, updated_at, audio_retention_policy, audio_completed_at
+FROM enriched e
+WHERE (
+    (
+        e.audio_retention_policy = 'dont_save'
+        AND e.transcript_document_id IS NOT NULL
+        AND e.transcript_document_version_id IS NOT NULL
+        AND (
+            e.transcript_recovery_status IS NULL
+            OR (e.transcript_recovery_status = 'succeeded' AND e.transcript_recovered_at IS NOT NULL)
+        )
+        AND NOT EXISTS (
+            SELECT 1
+            FROM public.meeting_capture_segments bad_seg
+            WHERE bad_seg.meeting_capture_session_id = e.id
+              AND bad_seg.status <> 'finalized'
+        )
+    )
+    OR (
+        e.audio_retention_policy IN ('1d', '3d', '7d', '30d')
+        AND (
+            e.transcript_recovery_status IS NULL
+            OR e.transcript_recovery_status IN ('succeeded', 'failed')
+        )
+        AND e.audio_completed_at + (
+            CASE e.audio_retention_policy
+                WHEN '1d' THEN interval '1 day'
+                WHEN '3d' THEN interval '3 days'
+                WHEN '7d' THEN interval '7 days'
+                WHEN '30d' THEN interval '30 days'
+            END
+        ) <= $1::timestamptz
+    )
+)
+ORDER BY
+    (e.audio_deletion_failed_at IS NOT NULL) ASC,
+    COALESCE(e.audio_deletion_failed_at, 'epoch'::timestamptz) ASC,
+    e.audio_completed_at ASC,
+    e.id ASC
+LIMIT $2::integer
+`
+
+type ListAudioRetentionCandidatesParams struct {
+	Now       pgtype.Timestamptz `json:"now"`
+	LimitRows int32              `json:"limit_rows"`
+}
+
+type ListAudioRetentionCandidatesRow struct {
+	ID                           string             `json:"id"`
+	TenantID                     string             `json:"tenant_id"`
+	CreatedByActorID             string             `json:"created_by_actor_id"`
+	CreatorAccountID             pgtype.Text        `json:"creator_account_id"`
+	Status                       string             `json:"status"`
+	DocumentID                   pgtype.Text        `json:"document_id"`
+	DocumentVersionID            pgtype.Text        `json:"document_version_id"`
+	SourceAudioDocumentID        pgtype.Text        `json:"source_audio_document_id"`
+	SourceAudioDocumentVersionID pgtype.Text        `json:"source_audio_document_version_id"`
+	TranscriptDocumentID         pgtype.Text        `json:"transcript_document_id"`
+	TranscriptDocumentVersionID  pgtype.Text        `json:"transcript_document_version_id"`
+	TranscriptRecoveryStatus     pgtype.Text        `json:"transcript_recovery_status"`
+	TranscriptRecoveredAt        pgtype.Timestamptz `json:"transcript_recovered_at"`
+	QuickNotesState              pgtype.Text        `json:"quick_notes_state"`
+	AudioDeletionAttempts        int32              `json:"audio_deletion_attempts"`
+	AudioDeletionFailedAt        pgtype.Timestamptz `json:"audio_deletion_failed_at"`
+	AudioDeletionNextRetryAt     pgtype.Timestamptz `json:"audio_deletion_next_retry_at"`
+	AudioDeletedObjectKeys       []byte             `json:"audio_deleted_object_keys"`
+	CreatedAt                    pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt                    pgtype.Timestamptz `json:"updated_at"`
+	AudioRetentionPolicy         string             `json:"audio_retention_policy"`
+	AudioCompletedAt             pgtype.Timestamptz `json:"audio_completed_at"`
+}
+
+// Selects strictly DUE, eligible finalized captures that hold at least one
+// verified creator-owned raw audio target (or partial deletion progress awaiting
+// reconciliation) BEFORE LIMIT so non-audio Markdown rows or retrying-with-backoff
+// rows can never starve newer due audio deletions.
+func (q *Queries) ListAudioRetentionCandidates(ctx context.Context, arg ListAudioRetentionCandidatesParams) ([]ListAudioRetentionCandidatesRow, error) {
+	rows, err := q.db.Query(ctx, listAudioRetentionCandidates, arg.Now, arg.LimitRows)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListAudioRetentionCandidatesRow{}
+	for rows.Next() {
+		var i ListAudioRetentionCandidatesRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.TenantID,
+			&i.CreatedByActorID,
+			&i.CreatorAccountID,
+			&i.Status,
+			&i.DocumentID,
+			&i.DocumentVersionID,
+			&i.SourceAudioDocumentID,
+			&i.SourceAudioDocumentVersionID,
+			&i.TranscriptDocumentID,
+			&i.TranscriptDocumentVersionID,
+			&i.TranscriptRecoveryStatus,
+			&i.TranscriptRecoveredAt,
+			&i.QuickNotesState,
+			&i.AudioDeletionAttempts,
+			&i.AudioDeletionFailedAt,
+			&i.AudioDeletionNextRetryAt,
+			&i.AudioDeletedObjectKeys,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+			&i.AudioRetentionPolicy,
+			&i.AudioCompletedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const listAuthorizedVisibleMeetingCaptureIDs = `-- name: ListAuthorizedVisibleMeetingCaptureIDs :many
@@ -523,6 +1864,252 @@ func (q *Queries) ListAuthorizedVisibleMeetingCaptureIDs(ctx context.Context, ar
 			return nil, err
 		}
 		items = append(items, capture_id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listCaptureMediaOutputsForMeeting = `-- name: ListCaptureMediaOutputsForMeeting :many
+SELECT id, capture_session_id, purpose, range_digest, object_key, filename, media_type, duration_ms, size_bytes, sha256, document_id, document_version_id, created_at
+FROM public.capture_media_outputs
+WHERE capture_session_id = $1::text
+ORDER BY CASE WHEN purpose = 'final' THEN 0 ELSE 1 END, created_at DESC
+`
+
+func (q *Queries) ListCaptureMediaOutputsForMeeting(ctx context.Context, captureSessionID string) ([]CaptureMediaOutput, error) {
+	rows, err := q.db.Query(ctx, listCaptureMediaOutputsForMeeting, captureSessionID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []CaptureMediaOutput{}
+	for rows.Next() {
+		var i CaptureMediaOutput
+		if err := rows.Scan(
+			&i.ID,
+			&i.CaptureSessionID,
+			&i.Purpose,
+			&i.RangeDigest,
+			&i.ObjectKey,
+			&i.Filename,
+			&i.MediaType,
+			&i.DurationMs,
+			&i.SizeBytes,
+			&i.Sha256,
+			&i.DocumentID,
+			&i.DocumentVersionID,
+			&i.CreatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listMeetingCaptureSegments = `-- name: ListMeetingCaptureSegments :many
+SELECT id, tenant_id, owner_actor_id, meeting_capture_session_id, continuation_capture_session_id, segment_index, status, timeline_offset_ms, duration_ms, audio_object_key, audio_document_id, audio_document_version_id, audio_filename, audio_media_type, audio_size_bytes, audio_sha256, audio_deleted_at, transcript_segments, started_at, ended_at, created_at, updated_at
+FROM public.meeting_capture_segments
+WHERE tenant_id = $1::text
+  AND meeting_capture_session_id = $2::text
+ORDER BY segment_index ASC
+`
+
+type ListMeetingCaptureSegmentsParams struct {
+	TenantID                string `json:"tenant_id"`
+	MeetingCaptureSessionID string `json:"meeting_capture_session_id"`
+}
+
+func (q *Queries) ListMeetingCaptureSegments(ctx context.Context, arg ListMeetingCaptureSegmentsParams) ([]MeetingCaptureSegment, error) {
+	rows, err := q.db.Query(ctx, listMeetingCaptureSegments, arg.TenantID, arg.MeetingCaptureSessionID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []MeetingCaptureSegment{}
+	for rows.Next() {
+		var i MeetingCaptureSegment
+		if err := rows.Scan(
+			&i.ID,
+			&i.TenantID,
+			&i.OwnerActorID,
+			&i.MeetingCaptureSessionID,
+			&i.ContinuationCaptureSessionID,
+			&i.SegmentIndex,
+			&i.Status,
+			&i.TimelineOffsetMs,
+			&i.DurationMs,
+			&i.AudioObjectKey,
+			&i.AudioDocumentID,
+			&i.AudioDocumentVersionID,
+			&i.AudioFilename,
+			&i.AudioMediaType,
+			&i.AudioSizeBytes,
+			&i.AudioSha256,
+			&i.AudioDeletedAt,
+			&i.TranscriptSegments,
+			&i.StartedAt,
+			&i.EndedAt,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listMeetingCaptureSegmentsForUpdate = `-- name: ListMeetingCaptureSegmentsForUpdate :many
+SELECT id, tenant_id, owner_actor_id, meeting_capture_session_id, continuation_capture_session_id, segment_index, status, timeline_offset_ms, duration_ms, audio_object_key, audio_document_id, audio_document_version_id, audio_filename, audio_media_type, audio_size_bytes, audio_sha256, audio_deleted_at, transcript_segments, started_at, ended_at, created_at, updated_at
+FROM public.meeting_capture_segments
+WHERE tenant_id = $1::text
+  AND meeting_capture_session_id = $2::text
+ORDER BY segment_index ASC
+FOR UPDATE
+`
+
+type ListMeetingCaptureSegmentsForUpdateParams struct {
+	TenantID                string `json:"tenant_id"`
+	MeetingCaptureSessionID string `json:"meeting_capture_session_id"`
+}
+
+func (q *Queries) ListMeetingCaptureSegmentsForUpdate(ctx context.Context, arg ListMeetingCaptureSegmentsForUpdateParams) ([]MeetingCaptureSegment, error) {
+	rows, err := q.db.Query(ctx, listMeetingCaptureSegmentsForUpdate, arg.TenantID, arg.MeetingCaptureSessionID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []MeetingCaptureSegment{}
+	for rows.Next() {
+		var i MeetingCaptureSegment
+		if err := rows.Scan(
+			&i.ID,
+			&i.TenantID,
+			&i.OwnerActorID,
+			&i.MeetingCaptureSessionID,
+			&i.ContinuationCaptureSessionID,
+			&i.SegmentIndex,
+			&i.Status,
+			&i.TimelineOffsetMs,
+			&i.DurationMs,
+			&i.AudioObjectKey,
+			&i.AudioDocumentID,
+			&i.AudioDocumentVersionID,
+			&i.AudioFilename,
+			&i.AudioMediaType,
+			&i.AudioSizeBytes,
+			&i.AudioSha256,
+			&i.AudioDeletedAt,
+			&i.TranscriptSegments,
+			&i.StartedAt,
+			&i.EndedAt,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listMeetingJoinedOriginalTranscriptSegments = `-- name: ListMeetingJoinedOriginalTranscriptSegments :many
+SELECT
+    segment.id,
+    segment.event_id,
+    segment.voice_session_id,
+    segment.capture_session_id,
+    segment.media_epoch,
+    segment.lane,
+    segment.start_offset_ms,
+    segment.end_offset_ms,
+    segment.text,
+    segment.normalized_text,
+    segment.kind,
+    segment.accepted_at,
+    segment.speaker_id,
+    segment.seq,
+    segment.superseded_at,
+    segment.capture_segment_id,
+    COALESCE(mcs.segment_index, 0)::integer AS capture_segment_index
+FROM public.voice_transcript_segments segment
+JOIN public.capture_sessions session
+  ON session.id = segment.capture_session_id
+LEFT JOIN public.meeting_capture_segments mcs
+  ON mcs.id = segment.capture_segment_id
+ AND mcs.meeting_capture_session_id = session.id
+WHERE session.id = $1::text
+  AND segment.superseded_at IS NULL
+  AND segment.start_offset_ms >= session.requested_transcript_start_offset_ms
+ORDER BY segment.start_offset_ms ASC, segment.end_offset_ms ASC, segment.seq ASC, segment.id ASC
+`
+
+type ListMeetingJoinedOriginalTranscriptSegmentsRow struct {
+	ID                  string             `json:"id"`
+	EventID             string             `json:"event_id"`
+	VoiceSessionID      string             `json:"voice_session_id"`
+	CaptureSessionID    pgtype.Text        `json:"capture_session_id"`
+	MediaEpoch          int32              `json:"media_epoch"`
+	Lane                string             `json:"lane"`
+	StartOffsetMs       int64              `json:"start_offset_ms"`
+	EndOffsetMs         int64              `json:"end_offset_ms"`
+	Text                string             `json:"text"`
+	NormalizedText      string             `json:"normalized_text"`
+	Kind                string             `json:"kind"`
+	AcceptedAt          pgtype.Timestamptz `json:"accepted_at"`
+	SpeakerID           pgtype.Text        `json:"speaker_id"`
+	Seq                 int64              `json:"seq"`
+	SupersededAt        pgtype.Timestamptz `json:"superseded_at"`
+	CaptureSegmentID    pgtype.Text        `json:"capture_segment_id"`
+	CaptureSegmentIndex int32              `json:"capture_segment_index"`
+}
+
+// Reads immutable raw ASR segments for a capture session together with each
+// utterance's explicit capture_segment_index (0 for the original recording
+// across runtime restart media_epochs; 1..N strictly for resumed capture segments).
+func (q *Queries) ListMeetingJoinedOriginalTranscriptSegments(ctx context.Context, captureSessionID string) ([]ListMeetingJoinedOriginalTranscriptSegmentsRow, error) {
+	rows, err := q.db.Query(ctx, listMeetingJoinedOriginalTranscriptSegments, captureSessionID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListMeetingJoinedOriginalTranscriptSegmentsRow{}
+	for rows.Next() {
+		var i ListMeetingJoinedOriginalTranscriptSegmentsRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.EventID,
+			&i.VoiceSessionID,
+			&i.CaptureSessionID,
+			&i.MediaEpoch,
+			&i.Lane,
+			&i.StartOffsetMs,
+			&i.EndOffsetMs,
+			&i.Text,
+			&i.NormalizedText,
+			&i.Kind,
+			&i.AcceptedAt,
+			&i.SpeakerID,
+			&i.Seq,
+			&i.SupersededAt,
+			&i.CaptureSegmentID,
+			&i.CaptureSegmentIndex,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
@@ -1538,6 +3125,105 @@ func (q *Queries) ListVerifiedAudioObjectKeysForCaptures(ctx context.Context, ar
 	return items, nil
 }
 
+const listVerifiedCaptureAudioDeletionTargets = `-- name: ListVerifiedCaptureAudioDeletionTargets :many
+WITH verified_targets AS (
+    SELECT
+        mo.object_key::text AS object_key,
+        ''::text AS segment_id
+    FROM public.capture_sessions c
+    JOIN public.capture_media_outputs mo
+      ON mo.capture_session_id = c.id
+    WHERE c.id = $1::text
+      AND mo.media_type LIKE 'audio/%'
+      AND mo.object_key ~ '^object_[a-f0-9]{32}$'
+    UNION
+    SELECT
+        dv.content_object_id::text AS object_key,
+        ''::text AS segment_id
+    FROM public.capture_sessions c
+    JOIN public.document_versions dv
+      ON dv.tenant_id = c.tenant_id
+     AND dv.id IN (c.document_version_id, c.source_audio_document_version_id)
+    JOIN public.documents doc
+      ON doc.id = dv.document_id
+     AND doc.tenant_id = dv.tenant_id
+     AND doc.status = 'active'
+    WHERE c.id = $1::text
+      AND dv.media_type LIKE 'audio/%'
+      AND dv.content_object_id ~ '^object_[a-f0-9]{32}$'
+      AND (c.transcript_document_version_id IS NULL OR dv.id <> c.transcript_document_version_id)
+      AND (c.transcript_document_id IS NULL OR dv.document_id <> c.transcript_document_id)
+    UNION
+    SELECT
+        dv.content_object_id::text AS object_key,
+        seg.id::text AS segment_id
+    FROM public.capture_sessions c
+    JOIN public.meeting_capture_segments seg
+      ON seg.meeting_capture_session_id = c.id
+     AND seg.tenant_id = c.tenant_id
+    JOIN public.document_versions dv
+      ON dv.tenant_id = c.tenant_id
+     AND dv.id = seg.audio_document_version_id
+    JOIN public.documents doc
+      ON doc.id = dv.document_id
+     AND doc.tenant_id = dv.tenant_id
+     AND doc.status = 'active'
+    WHERE c.id = $1::text
+      AND seg.audio_deleted_at IS NULL
+      AND seg.continuation_capture_session_id IS NULL
+      AND doc.owner_actor_id = c.created_by_actor_id
+      AND dv.media_type LIKE 'audio/%'
+      AND dv.content_object_id ~ '^object_[a-f0-9]{32}$'
+      AND (c.transcript_document_version_id IS NULL OR dv.id <> c.transcript_document_version_id)
+      AND (c.transcript_document_id IS NULL OR dv.document_id <> c.transcript_document_id)
+),
+transcript_keys AS (
+    SELECT dv.content_object_id AS object_key
+    FROM public.capture_sessions c
+    JOIN public.document_versions dv
+      ON dv.tenant_id = c.tenant_id
+     AND dv.id = c.transcript_document_version_id
+    WHERE c.id = $1::text
+)
+SELECT
+    vt.object_key::text,
+    vt.segment_id::text
+FROM verified_targets vt
+WHERE vt.object_key NOT IN (SELECT tk.object_key FROM transcript_keys tk)
+ORDER BY vt.segment_id ASC, vt.object_key ASC
+`
+
+type ListVerifiedCaptureAudioDeletionTargetsRow struct {
+	VtObjectKey string `json:"vt_object_key"`
+	VtSegmentID string `json:"vt_segment_id"`
+}
+
+// Derives immutable raw-audio object keys STRICTLY owned by capture_session_id
+// (its own capture_media_outputs, its own active audio/* document_versions, and
+// non-capture continuation segments whose active audio/* document is owned by
+// the main capture's creator). Independent continuation source captures and
+// other creators' room-shared audio documents retain their own retention lifecycle
+// and are NEVER included in another capture's deletion set.
+func (q *Queries) ListVerifiedCaptureAudioDeletionTargets(ctx context.Context, captureSessionID string) ([]ListVerifiedCaptureAudioDeletionTargetsRow, error) {
+	rows, err := q.db.Query(ctx, listVerifiedCaptureAudioDeletionTargets, captureSessionID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListVerifiedCaptureAudioDeletionTargetsRow{}
+	for rows.Next() {
+		var i ListVerifiedCaptureAudioDeletionTargetsRow
+		if err := rows.Scan(&i.VtObjectKey, &i.VtSegmentID); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const lockCaptureSeriesStateForUpdate = `-- name: LockCaptureSeriesStateForUpdate :one
 SELECT id, calendar_series_id, calendar_series_version, calendar_series_updated_at
 FROM public.capture_sessions
@@ -1574,6 +3260,137 @@ func (q *Queries) LockCaptureSeriesStateForUpdate(ctx context.Context, arg LockC
 	return i, err
 }
 
+const markCaptureAudioDeleted = `-- name: MarkCaptureAudioDeleted :exec
+UPDATE public.capture_sessions
+SET audio_deleted_at = $1::timestamptz,
+    audio_deleted_object_keys = $2::jsonb,
+    audio_deletion_last_error = NULL,
+    audio_deletion_failed_at = NULL,
+    audio_deletion_next_retry_at = NULL
+WHERE id = $3::text
+  AND audio_deleted_at IS NULL
+`
+
+type MarkCaptureAudioDeletedParams struct {
+	DeletedAt         pgtype.Timestamptz `json:"deleted_at"`
+	DeletedObjectKeys []byte             `json:"deleted_object_keys"`
+	CaptureSessionID  string             `json:"capture_session_id"`
+}
+
+// Marks raw audio deleted ONLY after every owned backing audio object has been
+// removed. Preserves memo_markdown, quick_notes, transcript documents, and
+// transcript segments untouched.
+func (q *Queries) MarkCaptureAudioDeleted(ctx context.Context, arg MarkCaptureAudioDeletedParams) error {
+	_, err := q.db.Exec(ctx, markCaptureAudioDeleted, arg.DeletedAt, arg.DeletedObjectKeys, arg.CaptureSessionID)
+	return err
+}
+
+const markLinkedContinuationSegmentsAudioDeleted = `-- name: MarkLinkedContinuationSegmentsAudioDeleted :exec
+UPDATE public.meeting_capture_segments
+SET audio_deleted_at = $1::timestamptz,
+    updated_at = clock_timestamp()
+WHERE tenant_id = $2::text
+  AND continuation_capture_session_id = $3::text
+  AND status NOT IN ('recording', 'finalizing')
+  AND audio_deleted_at IS NULL
+`
+
+type MarkLinkedContinuationSegmentsAudioDeletedParams struct {
+	DeletedAt                    pgtype.Timestamptz `json:"deleted_at"`
+	TenantID                     string             `json:"tenant_id"`
+	ContinuationCaptureSessionID string             `json:"continuation_capture_session_id"`
+}
+
+// Syncs finalized continuation segment links pointing at an independent
+// continuation capture once that capture's own retention sweep deletes its audio.
+func (q *Queries) MarkLinkedContinuationSegmentsAudioDeleted(ctx context.Context, arg MarkLinkedContinuationSegmentsAudioDeletedParams) error {
+	_, err := q.db.Exec(ctx, markLinkedContinuationSegmentsAudioDeleted, arg.DeletedAt, arg.TenantID, arg.ContinuationCaptureSessionID)
+	return err
+}
+
+const markMeetingCaptureSegmentsAudioDeletedByIDs = `-- name: MarkMeetingCaptureSegmentsAudioDeletedByIDs :exec
+UPDATE public.meeting_capture_segments
+SET audio_deleted_at = $1::timestamptz,
+    updated_at = clock_timestamp()
+WHERE meeting_capture_session_id = $2::text
+  AND id = ANY($3::text[])
+  AND audio_deleted_at IS NULL
+`
+
+type MarkMeetingCaptureSegmentsAudioDeletedByIDsParams struct {
+	DeletedAt        pgtype.Timestamptz `json:"deleted_at"`
+	CaptureSessionID string             `json:"capture_session_id"`
+	SegmentIds       []string           `json:"segment_ids"`
+}
+
+// Marks ONLY the exact snapshot of deleted segment IDs as audio_deleted_at so
+// a concurrently appended continuation segment can never be falsely marked deleted.
+func (q *Queries) MarkMeetingCaptureSegmentsAudioDeletedByIDs(ctx context.Context, arg MarkMeetingCaptureSegmentsAudioDeletedByIDsParams) error {
+	_, err := q.db.Exec(ctx, markMeetingCaptureSegmentsAudioDeletedByIDs, arg.DeletedAt, arg.CaptureSessionID, arg.SegmentIds)
+	return err
+}
+
+const recordCaptureAudioDeletionFailure = `-- name: RecordCaptureAudioDeletionFailure :exec
+UPDATE public.capture_sessions
+SET audio_deletion_last_error = $1::text,
+    audio_deletion_failed_at = $2::timestamptz,
+    audio_deletion_next_retry_at = $3::timestamptz,
+    audio_deletion_attempts = audio_deletion_attempts + 1,
+    audio_deleted_object_keys = $4::jsonb
+WHERE id = $5::text
+  AND audio_deleted_at IS NULL
+`
+
+type RecordCaptureAudioDeletionFailureParams struct {
+	LastError         string             `json:"last_error"`
+	FailedAt          pgtype.Timestamptz `json:"failed_at"`
+	NextRetryAt       pgtype.Timestamptz `json:"next_retry_at"`
+	DeletedObjectKeys []byte             `json:"deleted_object_keys"`
+	CaptureSessionID  string             `json:"capture_session_id"`
+}
+
+// Persists an honest failure state, backoff retry timestamp, and partial
+// deleted_object_keys progress without setting audio_deleted_at and without
+// resetting updated_at.
+func (q *Queries) RecordCaptureAudioDeletionFailure(ctx context.Context, arg RecordCaptureAudioDeletionFailureParams) error {
+	_, err := q.db.Exec(ctx, recordCaptureAudioDeletionFailure,
+		arg.LastError,
+		arg.FailedAt,
+		arg.NextRetryAt,
+		arg.DeletedObjectKeys,
+		arg.CaptureSessionID,
+	)
+	return err
+}
+
+const recordCaptureRetranscribed = `-- name: RecordCaptureRetranscribed :one
+UPDATE public.capture_sessions
+SET retranscribe_count = retranscribe_count + 1,
+    last_retranscribed_at = clock_timestamp(),
+    updated_at = clock_timestamp()
+WHERE id = $1::text
+  AND tenant_id = $2::text
+  AND audio_deleted_at IS NULL
+RETURNING retranscribe_count, last_retranscribed_at
+`
+
+type RecordCaptureRetranscribedParams struct {
+	CaptureSessionID string `json:"capture_session_id"`
+	TenantID         string `json:"tenant_id"`
+}
+
+type RecordCaptureRetranscribedRow struct {
+	RetranscribeCount   int32              `json:"retranscribe_count"`
+	LastRetranscribedAt pgtype.Timestamptz `json:"last_retranscribed_at"`
+}
+
+func (q *Queries) RecordCaptureRetranscribed(ctx context.Context, arg RecordCaptureRetranscribedParams) (RecordCaptureRetranscribedRow, error) {
+	row := q.db.QueryRow(ctx, recordCaptureRetranscribed, arg.CaptureSessionID, arg.TenantID)
+	var i RecordCaptureRetranscribedRow
+	err := row.Scan(&i.RetranscribeCount, &i.LastRetranscribedAt)
+	return i, err
+}
+
 const renewOwnedPreBriefCommandReplay = `-- name: RenewOwnedPreBriefCommandReplay :execrows
 UPDATE public.command_replays
 SET created_at = clock_timestamp()
@@ -1604,6 +3421,443 @@ func (q *Queries) RenewOwnedPreBriefCommandReplay(ctx context.Context, arg Renew
 		return 0, err
 	}
 	return result.RowsAffected(), nil
+}
+
+const resolveAuthorizedAudioDocumentVersion = `-- name: ResolveAuthorizedAudioDocumentVersion :one
+SELECT
+    dv.document_id::text AS audio_document_id,
+    dv.id::text AS audio_document_version_id,
+    dv.content_object_id::text AS audio_object_key,
+    dv.filename::text AS audio_filename,
+    dv.media_type::text AS audio_media_type,
+    dv.size_bytes::bigint AS audio_size_bytes,
+    dv.sha256::text AS audio_sha256
+FROM public.document_versions dv
+JOIN public.documents doc
+  ON doc.id = dv.document_id
+ AND doc.tenant_id = dv.tenant_id
+ AND doc.status = 'active'
+JOIN public.rooms room
+  ON room.id = $1::text
+ AND room.tenant_id = dv.tenant_id
+ AND room.deleted_at IS NULL
+ AND room.deletion_started_at IS NULL
+JOIN public.rooms access_room
+  ON access_room.id = COALESCE(room.parent_room_id, room.id)
+ AND access_room.tenant_id = room.tenant_id
+ AND access_room.parent_room_id IS NULL
+ AND access_room.deleted_at IS NULL
+ AND access_room.deletion_started_at IS NULL
+WHERE dv.id = $2::text
+  AND dv.tenant_id = $3::text
+  AND dv.media_type LIKE 'audio/%'
+  AND dv.content_object_id ~ '^object_[a-f0-9]{32}$'
+  AND EXISTS (
+      SELECT 1
+      FROM public.actors owner_actor
+      WHERE owner_actor.id = $4::text
+        AND owner_actor.tenant_id = dv.tenant_id
+        AND owner_actor.kind = 'human'
+        AND NOT EXISTS (
+            SELECT 1
+            FROM public.enterprise_memberships em
+            WHERE em.tenant_id = owner_actor.tenant_id
+              AND (
+                  em.actor_id = owner_actor.id
+                  OR (owner_actor.account_id IS NOT NULL AND em.account_id = owner_actor.account_id)
+              )
+              AND em.status IN ('suspended', 'offboarded')
+        )
+  )
+  AND (
+      doc.owner_actor_id = $4::text
+      OR (
+          EXISTS (
+              SELECT 1
+              FROM public.document_context_bindings dcb
+              WHERE dcb.tenant_id = doc.tenant_id
+                AND dcb.document_id = doc.id
+                AND dcb.binding_kind = 'room'
+                AND dcb.room_id = room.id
+                AND dcb.status = 'active'
+          )
+          AND EXISTS (
+              SELECT 1
+              FROM public.room_members membership
+              LEFT JOIN public.room_membership_event_floors parent_floor
+                ON parent_floor.membership_epoch_id = membership.membership_epoch_id
+               AND parent_floor.room_id = access_room.id
+              LEFT JOIN public.room_membership_event_floors room_floor
+                ON room_floor.membership_epoch_id = membership.membership_epoch_id
+               AND room_floor.room_id = room.id
+              WHERE membership.tenant_id = dv.tenant_id
+                AND membership.room_id = access_room.id
+                AND membership.actor_id = $4::text
+                AND NOT EXISTS (
+                    SELECT 1
+                    FROM public.room_member_states departed
+                    WHERE departed.room_id = membership.room_id
+                      AND departed.actor_id = membership.actor_id
+                      AND departed.participation_epoch_id = membership.membership_epoch_id
+                      AND departed.left_at IS NOT NULL
+                )
+                AND (
+                    (
+                        coalesce(parent_floor.floor_room_seq, 0) = 0
+                        AND coalesce(room_floor.floor_room_seq, 0) = 0
+                    )
+                    OR (
+                        NOT EXISTS (
+                            SELECT 1
+                            FROM public.room_member_states prior_departure
+                            WHERE prior_departure.room_id = membership.room_id
+                              AND prior_departure.actor_id = membership.actor_id
+                              AND prior_departure.left_at IS NOT NULL
+                              AND prior_departure.participation_epoch_id IS DISTINCT FROM membership.membership_epoch_id
+                        )
+                        AND NOT EXISTS (
+                            SELECT 1
+                            FROM public.room_events prior_removed
+                            WHERE prior_removed.room_id = membership.room_id
+                              AND prior_removed.tenant_id = membership.tenant_id
+                              AND prior_removed.event_type = 'room.member.removed'
+                              AND prior_removed.resource_id = membership.actor_id
+                              AND prior_removed.room_seq <= coalesce(parent_floor.floor_room_seq, 0)
+                        )
+                        AND NOT EXISTS (
+                            SELECT 1
+                            FROM public.room_events prior_left
+                            WHERE prior_left.room_id = membership.room_id
+                              AND prior_left.tenant_id = membership.tenant_id
+                              AND prior_left.event_type = 'room.participation.changed'
+                              AND prior_left.resource_id = membership.actor_id
+                              AND prior_left.payload ->> 'status' = 'left'
+                              AND prior_left.room_seq <= coalesce(parent_floor.floor_room_seq, 0)
+                        )
+                        AND NOT EXISTS (
+                            SELECT 1
+                            FROM public.room_events prior_added
+                            WHERE prior_added.room_id = membership.room_id
+                              AND prior_added.tenant_id = membership.tenant_id
+                              AND prior_added.event_type = 'room.member.added'
+                              AND prior_added.resource_id = membership.actor_id
+                            OFFSET 1
+                            LIMIT 1
+                        )
+                    )
+                    OR dv.created_at >= membership.joined_at
+                )
+          )
+      )
+  )
+  AND NOT EXISTS (
+      SELECT 1
+      FROM public.capture_sessions other_cap
+      WHERE other_cap.id <> $5::text
+        AND (
+            other_cap.document_version_id = dv.id
+            OR other_cap.source_audio_document_version_id = dv.id
+            OR other_cap.transcript_document_version_id = dv.id
+        )
+  )
+  AND NOT EXISTS (
+      SELECT 1
+      FROM public.capture_sessions self_cap
+      WHERE self_cap.id = $5::text
+        AND (
+            self_cap.transcript_document_version_id = dv.id
+            OR self_cap.transcript_document_id = dv.document_id
+            OR self_cap.document_version_id = dv.id
+            OR self_cap.source_audio_document_version_id = dv.id
+        )
+  )
+  AND NOT EXISTS (
+      SELECT 1
+      FROM public.meeting_capture_segments other_seg
+      WHERE other_seg.audio_document_version_id = dv.id
+        AND other_seg.meeting_capture_session_id <> $5::text
+  )
+`
+
+type ResolveAuthorizedAudioDocumentVersionParams struct {
+	RoomID                  string `json:"room_id"`
+	DocumentVersionID       string `json:"document_version_id"`
+	TenantID                string `json:"tenant_id"`
+	OwnerActorID            string `json:"owner_actor_id"`
+	MeetingCaptureSessionID string `json:"meeting_capture_session_id"`
+}
+
+type ResolveAuthorizedAudioDocumentVersionRow struct {
+	AudioDocumentID        string `json:"audio_document_id"`
+	AudioDocumentVersionID string `json:"audio_document_version_id"`
+	AudioObjectKey         string `json:"audio_object_key"`
+	AudioFilename          string `json:"audio_filename"`
+	AudioMediaType         string `json:"audio_media_type"`
+	AudioSizeBytes         int64  `json:"audio_size_bytes"`
+	AudioSha256            string `json:"audio_sha256"`
+}
+
+// Resolves immutable server-owned audio metadata exclusively from an authorized
+// active audio/* document_versions row in the same tenant bound to an active
+// meeting room (respecting departed/rejoined membership floors) or owned by
+// the calling active Human actor, and not shared with any other capture or doc.
+func (q *Queries) ResolveAuthorizedAudioDocumentVersion(ctx context.Context, arg ResolveAuthorizedAudioDocumentVersionParams) (ResolveAuthorizedAudioDocumentVersionRow, error) {
+	row := q.db.QueryRow(ctx, resolveAuthorizedAudioDocumentVersion,
+		arg.RoomID,
+		arg.DocumentVersionID,
+		arg.TenantID,
+		arg.OwnerActorID,
+		arg.MeetingCaptureSessionID,
+	)
+	var i ResolveAuthorizedAudioDocumentVersionRow
+	err := row.Scan(
+		&i.AudioDocumentID,
+		&i.AudioDocumentVersionID,
+		&i.AudioObjectKey,
+		&i.AudioFilename,
+		&i.AudioMediaType,
+		&i.AudioSizeBytes,
+		&i.AudioSha256,
+	)
+	return i, err
+}
+
+const resolveAuthorizedContinuationCaptureAudio = `-- name: ResolveAuthorizedContinuationCaptureAudio :one
+SELECT
+    cont.id AS continuation_capture_id,
+    COALESCE(mo.object_key, dv.content_object_id)::text AS audio_object_key,
+    COALESCE(mo.document_id, dv.document_id, cont.source_audio_document_id, cont.document_id, '')::text AS audio_document_id,
+    COALESCE(mo.document_version_id, dv.id, cont.source_audio_document_version_id, cont.document_version_id, '')::text AS audio_document_version_id,
+    COALESCE(mo.filename, dv.filename, 'continuation.m4a')::text AS audio_filename,
+    COALESCE(mo.media_type, dv.media_type, '')::text AS audio_media_type,
+    COALESCE(mo.size_bytes, dv.size_bytes, 0)::bigint AS audio_size_bytes,
+    COALESCE(mo.sha256, dv.sha256, '')::text AS audio_sha256,
+    COALESCE(mo.duration_ms, 0)::bigint AS duration_ms
+FROM public.capture_sessions cont
+JOIN public.rooms room
+  ON room.id = cont.room_id
+ AND room.tenant_id = cont.tenant_id
+ AND room.deleted_at IS NULL
+ AND room.deletion_started_at IS NULL
+JOIN public.rooms access_room
+  ON access_room.id = COALESCE(room.parent_room_id, room.id)
+ AND access_room.tenant_id = room.tenant_id
+ AND access_room.parent_room_id IS NULL
+ AND access_room.deleted_at IS NULL
+ AND access_room.deletion_started_at IS NULL
+LEFT JOIN LATERAL (
+    SELECT cmo.object_key, cmo.document_id, cmo.document_version_id, cmo.filename, cmo.media_type, cmo.size_bytes, cmo.sha256, cmo.duration_ms
+    FROM public.capture_media_outputs cmo
+    WHERE cmo.capture_session_id = cont.id
+      AND cmo.media_type LIKE 'audio/%'
+      AND cmo.object_key ~ '^object_[a-f0-9]{32}$'
+    ORDER BY CASE WHEN cmo.purpose = 'source' THEN 0 ELSE 1 END, cmo.created_at DESC
+    LIMIT 1
+) mo ON true
+LEFT JOIN public.document_versions dv
+  ON dv.tenant_id = cont.tenant_id
+ AND dv.id = COALESCE(cont.source_audio_document_version_id, cont.document_version_id)
+ AND dv.media_type LIKE 'audio/%'
+ AND dv.content_object_id ~ '^object_[a-f0-9]{32}$'
+ AND (cont.transcript_document_version_id IS NULL OR dv.id <> cont.transcript_document_version_id)
+WHERE cont.id = $1::text
+  AND cont.tenant_id = $2::text
+  AND cont.room_id = $3::text
+  AND cont.id <> $4::text
+  AND cont.status = 'finalized'
+  AND cont.hidden_at IS NULL
+  AND cont.audio_deleted_at IS NULL
+  AND COALESCE(mo.object_key, dv.content_object_id) IS NOT NULL
+  AND NOT EXISTS (
+      SELECT 1
+      FROM public.hidden_meetings hidden
+      WHERE hidden.tenant_id = cont.tenant_id
+        AND hidden.owner_actor_id = $5::text
+        AND hidden.capture_session_id = cont.id
+  )
+  AND EXISTS (
+      SELECT 1
+      FROM public.actors owner_actor
+      WHERE owner_actor.id = $5::text
+        AND owner_actor.tenant_id = cont.tenant_id
+        AND owner_actor.kind = 'human'
+        AND NOT EXISTS (
+            SELECT 1
+            FROM public.enterprise_memberships em
+            WHERE em.tenant_id = owner_actor.tenant_id
+              AND (
+                  em.actor_id = owner_actor.id
+                  OR (owner_actor.account_id IS NOT NULL AND em.account_id = owner_actor.account_id)
+              )
+              AND em.status IN ('suspended', 'offboarded')
+        )
+  )
+  AND (
+      (
+          cont.created_by_actor_id = $5::text
+          AND (
+              access_room.direct_human_actor_id = $5::text
+              OR access_room.channel_human_actor_id = $5::text
+              OR (
+                  access_room.side_chat_kind = 'btw'
+                  AND access_room.owner_human_actor_id = $5::text
+              )
+          )
+          AND NOT EXISTS (
+              SELECT 1
+              FROM public.room_member_states departed_personal
+              WHERE departed_personal.room_id = access_room.id
+                AND departed_personal.actor_id = $5::text
+                AND departed_personal.left_at IS NOT NULL
+                AND NOT EXISTS (
+                    SELECT 1
+                    FROM public.room_members active_personal
+                    WHERE active_personal.tenant_id = cont.tenant_id
+                      AND active_personal.room_id = access_room.id
+                      AND active_personal.actor_id = $5::text
+                      AND active_personal.membership_epoch_id <> departed_personal.participation_epoch_id
+                )
+          )
+      )
+      OR EXISTS (
+          SELECT 1
+          FROM public.room_members membership
+          LEFT JOIN public.room_membership_event_floors parent_floor
+            ON parent_floor.membership_epoch_id = membership.membership_epoch_id
+           AND parent_floor.room_id = access_room.id
+          LEFT JOIN public.room_membership_event_floors room_floor
+            ON room_floor.membership_epoch_id = membership.membership_epoch_id
+           AND room_floor.room_id = room.id
+          WHERE membership.tenant_id = cont.tenant_id
+            AND membership.room_id = access_room.id
+            AND membership.actor_id = $5::text
+            AND NOT EXISTS (
+                SELECT 1
+                FROM public.room_member_states departed
+                WHERE departed.room_id = membership.room_id
+                  AND departed.actor_id = membership.actor_id
+                  AND departed.participation_epoch_id = membership.membership_epoch_id
+                  AND departed.left_at IS NOT NULL
+            )
+            AND (
+                (
+                    coalesce(parent_floor.floor_room_seq, 0) = 0
+                    AND coalesce(room_floor.floor_room_seq, 0) = 0
+                )
+                OR (
+                    NOT EXISTS (
+                        SELECT 1
+                        FROM public.room_member_states prior_departure
+                        WHERE prior_departure.room_id = membership.room_id
+                          AND prior_departure.actor_id = membership.actor_id
+                          AND prior_departure.left_at IS NOT NULL
+                          AND prior_departure.participation_epoch_id IS DISTINCT FROM membership.membership_epoch_id
+                    )
+                    AND NOT EXISTS (
+                        SELECT 1
+                        FROM public.room_events prior_removed
+                        WHERE prior_removed.room_id = membership.room_id
+                          AND prior_removed.tenant_id = membership.tenant_id
+                          AND prior_removed.event_type = 'room.member.removed'
+                          AND prior_removed.resource_id = membership.actor_id
+                          AND prior_removed.room_seq <= coalesce(parent_floor.floor_room_seq, 0)
+                    )
+                    AND NOT EXISTS (
+                        SELECT 1
+                        FROM public.room_events prior_left
+                        WHERE prior_left.room_id = membership.room_id
+                          AND prior_left.tenant_id = membership.tenant_id
+                          AND prior_left.event_type = 'room.participation.changed'
+                          AND prior_left.resource_id = membership.actor_id
+                          AND prior_left.payload ->> 'status' = 'left'
+                          AND prior_left.room_seq <= coalesce(parent_floor.floor_room_seq, 0)
+                    )
+                    AND NOT EXISTS (
+                        SELECT 1
+                        FROM public.room_events prior_added
+                        WHERE prior_added.room_id = membership.room_id
+                          AND prior_added.tenant_id = membership.tenant_id
+                          AND prior_added.event_type = 'room.member.added'
+                          AND prior_added.resource_id = membership.actor_id
+                        OFFSET 1
+                        LIMIT 1
+                    )
+                )
+                OR (
+                    CASE
+                        WHEN coalesce(room_floor.floor_room_seq, 0) > 0 THEN
+                            COALESCE(
+                                (
+                                    SELECT cap_ev.room_seq > coalesce(room_floor.floor_room_seq, 0)
+                                    FROM public.room_events cap_ev
+                                    WHERE cap_ev.room_id = cont.room_id
+                                      AND cap_ev.tenant_id = cont.tenant_id
+                                      AND cap_ev.event_type = 'capture.session.changed'
+                                      AND cap_ev.payload ->> 'status' = 'starting'
+                                      AND cap_ev.resource_id = cont.id
+                                    ORDER BY cap_ev.room_seq ASC
+                                    LIMIT 1
+                                ),
+                                cont.created_at >= membership.joined_at
+                            )
+                        ELSE
+                            cont.created_at >= membership.joined_at
+                    END
+                )
+            )
+      )
+  )
+  AND NOT EXISTS (
+      SELECT 1
+      FROM public.meeting_capture_segments existing_seg
+      WHERE existing_seg.continuation_capture_session_id = cont.id
+        AND existing_seg.meeting_capture_session_id <> $4::text
+  )
+`
+
+type ResolveAuthorizedContinuationCaptureAudioParams struct {
+	ContinuationCaptureSessionID string `json:"continuation_capture_session_id"`
+	TenantID                     string `json:"tenant_id"`
+	RoomID                       string `json:"room_id"`
+	MeetingCaptureSessionID      string `json:"meeting_capture_session_id"`
+	OwnerActorID                 string `json:"owner_actor_id"`
+}
+
+type ResolveAuthorizedContinuationCaptureAudioRow struct {
+	ContinuationCaptureID  string `json:"continuation_capture_id"`
+	AudioObjectKey         string `json:"audio_object_key"`
+	AudioDocumentID        string `json:"audio_document_id"`
+	AudioDocumentVersionID string `json:"audio_document_version_id"`
+	AudioFilename          string `json:"audio_filename"`
+	AudioMediaType         string `json:"audio_media_type"`
+	AudioSizeBytes         int64  `json:"audio_size_bytes"`
+	AudioSha256            string `json:"audio_sha256"`
+	DurationMs             int64  `json:"duration_ms"`
+}
+
+// Resolves immutable server-owned audio metadata exclusively from an authorized,
+// finalized continuation capture_sessions row in the same tenant and room.
+func (q *Queries) ResolveAuthorizedContinuationCaptureAudio(ctx context.Context, arg ResolveAuthorizedContinuationCaptureAudioParams) (ResolveAuthorizedContinuationCaptureAudioRow, error) {
+	row := q.db.QueryRow(ctx, resolveAuthorizedContinuationCaptureAudio,
+		arg.ContinuationCaptureSessionID,
+		arg.TenantID,
+		arg.RoomID,
+		arg.MeetingCaptureSessionID,
+		arg.OwnerActorID,
+	)
+	var i ResolveAuthorizedContinuationCaptureAudioRow
+	err := row.Scan(
+		&i.ContinuationCaptureID,
+		&i.AudioObjectKey,
+		&i.AudioDocumentID,
+		&i.AudioDocumentVersionID,
+		&i.AudioFilename,
+		&i.AudioMediaType,
+		&i.AudioSizeBytes,
+		&i.AudioSha256,
+		&i.DurationMs,
+	)
+	return i, err
 }
 
 const setCaptureCalendarSeriesID = `-- name: SetCaptureCalendarSeriesID :one
@@ -1760,6 +4014,146 @@ func (q *Queries) UpdateMeetingSummaryConfigCalendarSeriesID(ctx context.Context
 		arg.CaptureSessionID,
 	)
 	return err
+}
+
+const upsertVoiceSettingsWithRetention = `-- name: UpsertVoiceSettingsWithRetention :one
+INSERT INTO public.voice_settings(
+  account_id, tenant_id, speech_provider, local_computer_id, local_model_id,
+  language, silence_timeout_seconds, use_gpu, keep_loaded_seconds, updated_at,
+  tts_show_read_button, tts_auto_read_reply, tts_engine, tts_model_id,
+  tts_voice, tts_speed, tts_volume, tts_coexist_policy,
+  custom_vocabulary, spoken_languages, summary_output_language,
+  audio_retention_policy
+) VALUES (
+  $1::text,
+  $2::text,
+  $3::text,
+  $4::text,
+  $5::text,
+  $6::text,
+  $7::integer,
+  $8::boolean,
+  $9::integer,
+  clock_timestamp(),
+  $10::boolean,
+  $11::boolean,
+  $12::text,
+  $13::text,
+  $14::text,
+  $15::double precision,
+  $16::integer,
+  $17::text,
+  $18::jsonb,
+  $19::jsonb,
+  $20::text,
+  $21::text
+)
+ON CONFLICT (account_id, tenant_id) DO UPDATE
+SET speech_provider = EXCLUDED.speech_provider,
+    local_computer_id = EXCLUDED.local_computer_id,
+    local_model_id = EXCLUDED.local_model_id,
+    language = EXCLUDED.language,
+    silence_timeout_seconds = EXCLUDED.silence_timeout_seconds,
+    use_gpu = EXCLUDED.use_gpu,
+    keep_loaded_seconds = EXCLUDED.keep_loaded_seconds,
+    updated_at = EXCLUDED.updated_at,
+    tts_show_read_button = EXCLUDED.tts_show_read_button,
+    tts_auto_read_reply = EXCLUDED.tts_auto_read_reply,
+    tts_engine = EXCLUDED.tts_engine,
+    tts_model_id = EXCLUDED.tts_model_id,
+    tts_voice = EXCLUDED.tts_voice,
+    tts_speed = EXCLUDED.tts_speed,
+    tts_volume = EXCLUDED.tts_volume,
+    tts_coexist_policy = EXCLUDED.tts_coexist_policy,
+    custom_vocabulary = EXCLUDED.custom_vocabulary,
+    spoken_languages = EXCLUDED.spoken_languages,
+    summary_output_language = EXCLUDED.summary_output_language,
+    audio_retention_policy = EXCLUDED.audio_retention_policy
+RETURNING account_id, tenant_id, speech_provider, local_computer_id, local_model_id,
+          language, silence_timeout_seconds, use_gpu, keep_loaded_seconds, updated_at,
+          tts_show_read_button, tts_auto_read_reply, tts_engine, tts_model_id,
+          tts_voice, tts_speed, tts_volume, tts_coexist_policy,
+          custom_vocabulary, spoken_languages, summary_output_language,
+          audio_retention_policy
+`
+
+type UpsertVoiceSettingsWithRetentionParams struct {
+	AccountID             string      `json:"account_id"`
+	TenantID              string      `json:"tenant_id"`
+	SpeechProvider        string      `json:"speech_provider"`
+	LocalComputerID       pgtype.Text `json:"local_computer_id"`
+	LocalModelID          pgtype.Text `json:"local_model_id"`
+	Language              string      `json:"language"`
+	SilenceTimeoutSeconds int32       `json:"silence_timeout_seconds"`
+	UseGpu                bool        `json:"use_gpu"`
+	KeepLoadedSeconds     int32       `json:"keep_loaded_seconds"`
+	TtsShowReadButton     bool        `json:"tts_show_read_button"`
+	TtsAutoReadReply      bool        `json:"tts_auto_read_reply"`
+	TtsEngine             string      `json:"tts_engine"`
+	TtsModelID            pgtype.Text `json:"tts_model_id"`
+	TtsVoice              pgtype.Text `json:"tts_voice"`
+	TtsSpeed              float64     `json:"tts_speed"`
+	TtsVolume             int32       `json:"tts_volume"`
+	TtsCoexistPolicy      string      `json:"tts_coexist_policy"`
+	CustomVocabulary      []byte      `json:"custom_vocabulary"`
+	SpokenLanguages       []byte      `json:"spoken_languages"`
+	SummaryOutputLanguage pgtype.Text `json:"summary_output_language"`
+	AudioRetentionPolicy  string      `json:"audio_retention_policy"`
+}
+
+// Upserts caller-owned voice settings including the 6-tier audio_retention_policy.
+// Workspace imports MUST keep using UpsertVoiceSettings, which preserves any
+// existing audio_retention_policy and defaults new rows to 'forever'.
+func (q *Queries) UpsertVoiceSettingsWithRetention(ctx context.Context, arg UpsertVoiceSettingsWithRetentionParams) (VoiceSetting, error) {
+	row := q.db.QueryRow(ctx, upsertVoiceSettingsWithRetention,
+		arg.AccountID,
+		arg.TenantID,
+		arg.SpeechProvider,
+		arg.LocalComputerID,
+		arg.LocalModelID,
+		arg.Language,
+		arg.SilenceTimeoutSeconds,
+		arg.UseGpu,
+		arg.KeepLoadedSeconds,
+		arg.TtsShowReadButton,
+		arg.TtsAutoReadReply,
+		arg.TtsEngine,
+		arg.TtsModelID,
+		arg.TtsVoice,
+		arg.TtsSpeed,
+		arg.TtsVolume,
+		arg.TtsCoexistPolicy,
+		arg.CustomVocabulary,
+		arg.SpokenLanguages,
+		arg.SummaryOutputLanguage,
+		arg.AudioRetentionPolicy,
+	)
+	var i VoiceSetting
+	err := row.Scan(
+		&i.AccountID,
+		&i.TenantID,
+		&i.SpeechProvider,
+		&i.LocalComputerID,
+		&i.LocalModelID,
+		&i.Language,
+		&i.SilenceTimeoutSeconds,
+		&i.UseGpu,
+		&i.KeepLoadedSeconds,
+		&i.UpdatedAt,
+		&i.TtsShowReadButton,
+		&i.TtsAutoReadReply,
+		&i.TtsEngine,
+		&i.TtsModelID,
+		&i.TtsVoice,
+		&i.TtsSpeed,
+		&i.TtsVolume,
+		&i.TtsCoexistPolicy,
+		&i.CustomVocabulary,
+		&i.SpokenLanguages,
+		&i.SummaryOutputLanguage,
+		&i.AudioRetentionPolicy,
+	)
+	return i, err
 }
 
 const verifyOwnerDocumentFolder = `-- name: VerifyOwnerDocumentFolder :one

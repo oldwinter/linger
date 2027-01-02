@@ -73,6 +73,9 @@ const (
 	// personalPulseSynthesisSweepInterval checks nightly/local-morning schedules
 	// and 6h throttled incremental refreshes for async Personal Pulse synthesis.
 	personalPulseSynthesisSweepInterval = 15 * time.Minute
+	// meetingAudioRetentionSweepInterval runs the independent 6-tier meeting
+	// raw-audio retention sweeper (preserving memo/summary/transcripts).
+	meetingAudioRetentionSweepInterval = 15 * time.Minute
 	// proactiveListenerSweepInterval installs missing app listeners.
 	proactiveListenerSweepInterval = 10 * time.Minute
 	agentCredentialGCInterval      = time.Hour
@@ -117,6 +120,7 @@ type (
 	lookAroundSweepArgs              struct{}
 	personalPulseGoalHealthSweepArgs struct{}
 	personalPulseSynthesisSweepArgs  struct{}
+	meetingAudioRetentionSweepArgs   struct{}
 	quotaWatchdogSweepArgs           struct{}
 	interruptWatchdogSweepArgs       struct{}
 	restartResumeSweepArgs           struct{}
@@ -180,6 +184,11 @@ func (personalPulseSynthesisSweepArgs) Kind() string {
 	return "maintenance.personal_pulse_synthesis_sweep"
 }
 func (personalPulseSynthesisSweepArgs) InsertOpts() river.InsertOpts { return maintenanceInsertOpts }
+
+func (meetingAudioRetentionSweepArgs) Kind() string {
+	return "maintenance.meeting_audio_retention_sweep"
+}
+func (meetingAudioRetentionSweepArgs) InsertOpts() river.InsertOpts { return maintenanceInsertOpts }
 
 func (quotaWatchdogSweepArgs) Kind() string                 { return "maintenance.quota_watchdog_sweep" }
 func (quotaWatchdogSweepArgs) InsertOpts() river.InsertOpts { return maintenanceInsertOpts }
@@ -321,6 +330,13 @@ func (a *App) maintenanceJobs(workers *river.Workers, lifecycleWorkers bool) []*
 		_, err := a.personalPulse.EnqueueDueSynthesisJobs(ctx)
 		return err
 	})
+	addSweepWorker[meetingAudioRetentionSweepArgs](workers, func(ctx context.Context) error {
+		if a.meetingWorkspace == nil {
+			return nil
+		}
+		_, err := a.meetingWorkspace.SweepAudioRetention(ctx)
+		return err
+	})
 	personalpulse.AddSynthesisWorker(workers, a.personalPulse)
 	addSweepWorker[quotaWatchdogSweepArgs](workers, func(ctx context.Context) error {
 		if a.taskExecutions == nil {
@@ -365,6 +381,7 @@ func (a *App) maintenanceJobs(workers *river.Workers, lifecycleWorkers bool) []*
 		sweepSchedule[lookAroundSweepArgs](lookAroundSweepInterval),
 		sweepSchedule[personalPulseGoalHealthSweepArgs](personalPulseGoalHealthSweepInterval),
 		sweepSchedule[personalPulseSynthesisSweepArgs](personalPulseSynthesisSweepInterval),
+		sweepSchedule[meetingAudioRetentionSweepArgs](meetingAudioRetentionSweepInterval),
 		sweepSchedule[retentionArgs](retentionInterval),
 	)
 }

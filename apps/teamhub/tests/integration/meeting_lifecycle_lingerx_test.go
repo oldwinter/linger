@@ -2,6 +2,11 @@ package integration_test
 
 import (
 	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -12,8 +17,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/app"
 	artifactstore "github.com/simplexai-labs/linger/apps/teamhub/internal/artifact"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/config"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/meetingworkspace"
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
 )
 
@@ -632,5 +640,381 @@ func TestMeetingLifecycleSlice1BPreBriefHTTPAndPostgres(t *testing.T) {
 	var fallbackResp httpapi.MeetingPreBriefResult
 	if status != http.StatusOK || json.Unmarshal(body, &fallbackResp) != nil || !fallbackResp.OfflineEnforced || fallbackResp.GenerationMode != httpapi.MeetingPreBriefGenerationModeDeterministic {
 		t.Fatalf("P3-03 forced local failure expected deterministic offline fallback, got status=%d resp=%+v body=%s", status, fallbackResp, body)
+	}
+}
+
+// TestMeetingLifecycleSlice2HTTPAndPostgres verifies Anarlog Wave 2 B1 Slice 2
+// end-to-end over real HTTP + PostgreSQL 17:
+//   - voice_settings 6-tier audio_retention_policy (default forever, PATCH, invalid 400)
+//   - Resume Listening start/complete + F3 revoked two-step completion 403 rejection
+//   - F4 unauthorized continuation source metadata redaction on GET /transcript and POST /resume-capture
+//   - Real #1937 POST /audio-export cross-segment [50s, 75s) exact 25,000 ms WAV + WebVTT
+//   - Internal Memory effective transcript GET with verified X-Content-SHA256
+//   - Confirmed POST /retranscribe preserving private memo_markdown + 400 CONFIRMATION_REQUIRED
+//   - Audio retention sweep via SweepMeetingAudioRetentionAtForTest + 409 AUDIO_NOT_RETAINED
+func newSlice2LifecycleEnv(t *testing.T, appOptions ...appOption) (*testEnv, *app.App) {
+	t.Helper()
+	databaseURL := newIntegrationDatabase(t)
+	ctx := context.Background()
+	pool, err := pgxpool.New(ctx, databaseURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
+	artifactRoot := copyTemplateSkillObjects(t, pool)
+	appConfig := config.ForTest(func(c *config.Config) {
+		c.DatabaseURL = databaseURL
+		c.SessionTTL = time.Hour
+		c.CookieName = "teamhub_session"
+		c.SSEHeartbeatInterval = 50 * time.Millisecond
+		c.TeamHubInternalToken = teamHubInternalToken
+		c.NodeServicesInternalToken = nodeServicesInternalToken
+		c.AgentRunTokenSecret = agentRunTokenSecret
+		c.ArtifactStorageRoot = artifactRoot
+		c.ArtifactMaxBytes = 50 << 20
+	})
+	appOptions = append([]appOption{skipping(app.SkillInstall)}, appOptions...)
+	application, err := newTestApp(ctx, appConfig, appOptions...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(application.Close)
+	server := httptest.NewServer(application.Handler())
+	registerIntegrationServerCleanup(t, server)
+	return &testEnv{t: t, databaseURL: databaseURL, pool: pool, server: server, artifactRoot: artifactRoot}, application
+}
+
+func TestMeetingLifecycleSlice2HTTPAndPostgres(t *testing.T) {
+	allowParallelIntegrationTest(t)
+
+	var sttCalls atomic.Int32
+	var lastVocabCount atomic.Int32
+	var lastSpokenCount atomic.Int32
+
+	env, application := newSlice2LifecycleEnv(t)
+	application.SetMeetingLifecycleTestHooksForTest(app.MeetingLifecycleTestHooks{
+		RetranscribeAudio: func(_ context.Context, req meetingworkspace.RetranscribeAudioRequest) (meetingworkspace.RetranscribeAudioResult, error) {
+			sttCalls.Add(1)
+			lastVocabCount.Store(int32(len(req.CustomVocabulary)))
+			lastSpokenCount.Store(int32(len(req.SpokenLanguages)))
+			return meetingworkspace.RetranscribeAudioResult{
+				STTProvider: "local",
+				STTModelID:  "sensevoice-small",
+				Utterances: []meetingworkspace.RetranscribedUtterance{
+					{StartOffsetMS: 1000, EndOffsetMS: 5000, SpeakerID: "spk_1", Text: "Retranscribed with LingerX custom vocabulary.", CaptureSegmentIndex: 0},
+				},
+			}, nil
+		},
+	})
+
+	alice := env.login("alice", alicePassword)
+	bob := seedPeerHuman(t, env)
+	ctx := t.Context()
+
+	var aliceActorID string
+	if err := env.pool.QueryRow(ctx, `SELECT id FROM actors WHERE tenant_id=$1 AND account_id='account_alice' AND kind='human'`, acmeTenant).Scan(&aliceActorID); err != nil {
+		t.Fatal(err)
+	}
+	const bobActorID = "actor_acme_bob"
+
+	mustExec := func(sql string, args ...any) {
+		t.Helper()
+		if _, err := env.pool.Exec(ctx, sql, args...); err != nil {
+			t.Fatalf("exec %q: %v", sql, err)
+		}
+	}
+
+	// 1. Default voice_settings audio_retention_policy MUST be "forever".
+	status, _, body := env.request(alice, http.MethodGet, "/v0/tenants/"+acmeTenant+"/voice-settings", nil, "")
+	if status != http.StatusOK {
+		t.Fatalf("GET voice-settings status=%d body=%s", status, body)
+	}
+	var vs httpapi.VoiceSettings
+	if err := json.Unmarshal(body, &vs); err != nil || vs.AudioRetentionPolicy == nil || *vs.AudioRetentionPolicy != httpapi.VoiceAudioRetentionPolicyForever {
+		t.Fatalf("expected default audio_retention_policy=forever, got %+v err=%v", vs, err)
+	}
+
+	// Update voice_settings with custom_vocabulary, spoken_languages, and 7d retention.
+	status, _, body = env.request(alice, http.MethodPatch, "/v0/tenants/"+acmeTenant+"/voice-settings", map[string]any{
+		"custom_vocabulary":      []string{"LingerX", "Anarlog"},
+		"spoken_languages":       []string{"zh", "en"},
+		"audio_retention_policy": "7d",
+	}, "")
+	if status != http.StatusOK || json.Unmarshal(body, &vs) != nil || vs.AudioRetentionPolicy == nil || *vs.AudioRetentionPolicy != httpapi.VoiceAudioRetentionPolicy7d {
+		t.Fatalf("PATCH voice-settings 7d failed: status=%d vs=%+v body=%s", status, vs, body)
+	}
+
+	// Invalid retention tier fails closed with 400.
+	if status, _, _ := env.request(alice, http.MethodPatch, "/v0/tenants/"+acmeTenant+"/voice-settings", map[string]any{
+		"audio_retention_policy": "99d",
+	}, ""); status != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid audio_retention_policy, got %d", status)
+	}
+
+	// 2. Seed shared room + real 60s and 45s WAV artifacts with distinct PCM markers (0x11 vs 0x22).
+	const (
+		roomID      = "rm_s2_http_shared"
+		meetingID   = "cap_s2_http_60_45"
+		meetingF3   = "cap_s2_http_f3"
+		seg0Key     = "object_11112222333344445555666677778888"
+		seg1Key     = "object_88887777666655554444333322221111"
+		f3Seg0Key   = "object_12121212121212121212121212121212"
+		f3DocObjKey = "object_34343434343434343434343434343434"
+		secretFile  = "alice-private-board-audio.wav"
+	)
+
+	seg0PCM := bytes.Repeat([]byte{0x11, 0x00}, 60*meetingworkspace.ExportAudioSampleRate)
+	seg1PCM := bytes.Repeat([]byte{0x22, 0x00}, 45*meetingworkspace.ExportAudioSampleRate)
+	seg0WAV := meetingworkspace.EncodePCM16WAV(seg0PCM, meetingworkspace.ExportAudioSampleRate, 1)
+	seg1WAV := meetingworkspace.EncodePCM16WAV(seg1PCM, meetingworkspace.ExportAudioSampleRate, 1)
+	f3WAV := meetingworkspace.EncodePCM16WAV(bytes.Repeat([]byte{0x33, 0x00}, 5*meetingworkspace.ExportAudioSampleRate), meetingworkspace.ExportAudioSampleRate, 1)
+
+	objects, err := artifactstore.NewLocalStore(env.artifactRoot, 16<<20)
+	if err != nil {
+		t.Fatalf("open artifact store: %v", err)
+	}
+	putObj := func(key string, data []byte) string {
+		t.Helper()
+		sum := sha256.Sum256(data)
+		if _, _, err := objects.PutIfAbsent(ctx, key, bytes.NewReader(data), int64(len(data)), sum); err != nil {
+			t.Fatalf("put artifact %s: %v", key, err)
+		}
+		return hex.EncodeToString(sum[:])
+	}
+	seg0Hex := putObj(seg0Key, seg0WAV)
+	seg1Hex := putObj(seg1Key, seg1WAV)
+	f3Seg0Hex := putObj(f3Seg0Key, f3WAV)
+	f3DocHex := putObj(f3DocObjKey, f3WAV)
+
+	mustExec(`INSERT INTO rooms(id, tenant_id, name, created_by_actor_id) VALUES ($1, $2, 'Slice 2 Shared Room', $3)`, roomID, acmeTenant, aliceActorID)
+	mustExec(`
+		INSERT INTO room_members(room_id, tenant_id, actor_id, role, added_by_actor_id, joined_at, membership_epoch_id)
+		VALUES ($1, $2, $3, 'owner', $3, now() - interval '20 days', 'ep_alice_s2'),
+		       ($1, $2, $4, 'member', $3, now() - interval '20 days', 'ep_bob_s2')
+	`, roomID, acmeTenant, aliceActorID, bobActorID)
+	mustExec(`
+		INSERT INTO voice_sessions(id, tenant_id, room_id, created_by_actor_id, status, purpose, provider_room_name, participant_identity, closed_at)
+		VALUES ('vs_s2_main', $1, $2, $3, 'closed', 'hardware_control', 's2-main', 's2-pub', now() - interval '10 days'),
+		       ('vs_s2_f3', $1, $2, $3, 'closed', 'hardware_control', 's2-f3', 's2-f3-pub', now() - interval '2 hours')
+	`, acmeTenant, roomID, aliceActorID)
+	mustExec(`
+		INSERT INTO documents(id, tenant_id, title, format, owner_actor_id, owner_actor_kind, creator_actor_id, creator_actor_kind, status)
+		VALUES
+			('doc_s2_tr', $1, 'Transcript', 'markdown', $2, 'human', $2, 'human', 'active'),
+			('doc_s2_seg0', $1, 'Seg 0 WAV', 'file', $2, 'human', $2, 'human', 'active'),
+			('doc_s2_seg1_priv', $1, $3, 'file', $2, 'human', $2, 'human', 'active'),
+			('doc_s2_f3_tr', $1, 'F3 Transcript', 'markdown', $2, 'human', $2, 'human', 'active'),
+			('doc_s2_f3_room', $1, 'F3 Room Audio', 'file', $2, 'human', $2, 'human', 'active')
+	`, acmeTenant, aliceActorID, secretFile)
+	mustExec(`
+		INSERT INTO document_versions(
+			id, tenant_id, document_id, version_number, filename, representation_format,
+			media_type, size_bytes, sha256, content_object_id, source, created_by_actor_id
+		) VALUES
+			('dver_s2_tr', $1, 'doc_s2_tr', 1, 'transcript.md', 'markdown', 'text/markdown', 64, repeat('a', 64), 'object_77777777777777777777777777777777', 'ordinary_upload', $2),
+			('dver_s2_seg0', $1, 'doc_s2_seg0', 1, 'segment-0-60s.wav', 'file', 'audio/wav', $3, $4, $5, 'ordinary_upload', $2),
+			('dver_s2_seg1_priv', $1, 'doc_s2_seg1_priv', 1, $6, 'file', 'audio/wav', $7, $8, $9, 'ordinary_upload', $2),
+			('dver_s2_f3_tr', $1, 'doc_s2_f3_tr', 1, 'f3.md', 'markdown', 'text/markdown', 64, repeat('b', 64), 'object_66666666666666666666666666666666', 'ordinary_upload', $2),
+			('dver_s2_f3_room', $1, 'doc_s2_f3_room', 1, 'f3-room.wav', 'file', 'audio/wav', $10, $11, $12, 'ordinary_upload', $2)
+	`, acmeTenant, aliceActorID,
+		int64(len(seg0WAV)), seg0Hex, seg0Key,
+		secretFile, int64(len(seg1WAV)), seg1Hex, seg1Key,
+		int64(len(f3WAV)), f3DocHex, f3DocObjKey)
+	mustExec(`
+		INSERT INTO document_context_bindings(id, tenant_id, document_id, binding_kind, room_id, status)
+		VALUES ('dcb_s2_f3_room', $1, 'doc_s2_f3_room', 'room', $2, 'active')
+	`, acmeTenant, roomID)
+
+	oldAt := time.Now().UTC().Add(-10 * 24 * time.Hour)
+	mustExec(`
+		INSERT INTO capture_sessions(
+			id, tenant_id, room_id, created_by_actor_id, status, voice_session_id,
+			requested_transcript_start_offset_ms, transcript_start_offset_ms, transcript_end_offset_ms,
+			source_audio_document_id, source_audio_document_version_id,
+			transcript_document_id, transcript_document_version_id, created_at, updated_at
+		) VALUES (
+			$1, $2, $3, $4, 'finalized', 'vs_s2_main',
+			0, 0, 60000,
+			'doc_s2_seg0', 'dver_s2_seg0',
+			'doc_s2_tr', 'dver_s2_tr', $5, $5
+		)
+	`, meetingID, acmeTenant, roomID, aliceActorID, oldAt)
+	mustExec(`
+		INSERT INTO capture_sessions(
+			id, tenant_id, room_id, created_by_actor_id, status, voice_session_id,
+			requested_transcript_start_offset_ms, transcript_start_offset_ms, transcript_end_offset_ms,
+			transcript_document_id, transcript_document_version_id, created_at, updated_at
+		) VALUES (
+			$1, $2, $3, $4, 'finalized', 'vs_s2_f3',
+			0, 0, 15000,
+			'doc_s2_f3_tr', 'dver_s2_f3_tr', now() - interval '2 hours', now() - interval '2 hours'
+		)
+	`, meetingF3, acmeTenant, roomID, aliceActorID)
+	mustExec(`
+		INSERT INTO capture_media_outputs(
+			id, capture_session_id, purpose, range_digest, object_key,
+			filename, media_type, duration_ms, size_bytes, sha256
+		) VALUES ('cmo_s2_f3_0', $1, 'final', $2, $3, 'f3.m4a', 'audio/mp4', 15000, $4, $2)
+	`, meetingF3, f3Seg0Hex, f3Seg0Key, int64(len(f3WAV)))
+	mustExec(`
+		INSERT INTO voice_transcript_segments(
+			id, event_id, voice_session_id, capture_session_id, media_epoch, lane,
+			start_offset_ms, end_offset_ms, text, normalized_text, kind, speaker_id, seq
+		) VALUES (
+			'vseg_s2_0', 'ev_s2_0', 'vs_s2_main', $1, 0, 'live',
+			50000, 59000, 'Tail of original sixty second recording.', 'tail of original sixty second recording.', 'speech', 'spk_1',
+			nextval('public.voice_transcript_segment_seq')
+		)
+	`, meetingID)
+
+	const privateMemo = "SLICE2_PRIVATE_MEMO_MUST_SURVIVE_9911"
+	status, _, body = env.request(alice, http.MethodPut, "/v0/tenants/"+acmeTenant+"/me/meetings/"+meetingID+"/memo", map[string]any{
+		"memo_markdown":    privateMemo,
+		"expected_version": 0,
+	}, "")
+	if status != http.StatusOK {
+		t.Fatalf("PUT memo status=%d body=%s", status, body)
+	}
+
+	// 3. Alice resumes & completes 45s continuation segment using Alice's private audio doc.
+	status, _, body = env.request(alice, http.MethodPost, "/v0/tenants/"+acmeTenant+"/meetings/"+meetingID+"/resume-capture", map[string]any{
+		"complete":                  true,
+		"duration_ms":               45000,
+		"audio_document_version_id": "dver_s2_seg1_priv",
+		"transcript_segments": []map[string]any{
+			{"start_offset_ms": 1000, "end_offset_ms": 14000, "speaker_id": "spk_2", "text": "Opening of forty-five second continuation."},
+		},
+	}, "s2-http-resume-60-45")
+	if status != http.StatusOK {
+		t.Fatalf("POST resume-capture 45s status=%d body=%s", status, body)
+	}
+	var resumeRes httpapi.ResumeMeetingCaptureResult
+	if err := json.Unmarshal(body, &resumeRes); err != nil || len(resumeRes.CaptureSegments) != 2 || resumeRes.MeetingTimelineDurationMs != 105_000 {
+		t.Fatalf("unexpected resume response: %+v err=%v", resumeRes, err)
+	}
+
+	// 4. F4 HTTP verification: Bob can read GET /transcript and start a resume on meetingID,
+	// but MUST NEVER see Alice's private continuation filename or doc/version IDs!
+	status, _, bobTrBody := env.request(bob, http.MethodGet, "/v0/tenants/"+acmeTenant+"/me/meetings/"+meetingID+"/transcript", nil, "")
+	if status != http.StatusOK {
+		t.Fatalf("Bob GET transcript status=%d body=%s", status, bobTrBody)
+	}
+	if strings.Contains(string(bobTrBody), secretFile) || strings.Contains(string(bobTrBody), "doc_s2_seg1_priv") || strings.Contains(string(bobTrBody), "dver_s2_seg1_priv") {
+		t.Fatalf("F4 HTTP METADATA LEAK on GET /transcript for Bob: %s", bobTrBody)
+	}
+
+	// 5. F3 HTTP verification: Bob binds room audio doc in step 1 -> room binding revoked -> step 2 omitting audio -> 403 FORBIDDEN!
+	status, _, f3StartBody := env.request(bob, http.MethodPost, "/v0/tenants/"+acmeTenant+"/meetings/"+meetingF3+"/resume-capture", map[string]any{
+		"audio_document_version_id": "dver_s2_f3_room",
+		"duration_ms":               5000,
+	}, "s2-http-f3-step1")
+	if status != http.StatusOK {
+		t.Fatalf("F3 step 1 status=%d body=%s", status, f3StartBody)
+	}
+	var f3StartRes httpapi.ResumeMeetingCaptureResult
+	if err := json.Unmarshal(f3StartBody, &f3StartRes); err != nil {
+		t.Fatal(err)
+	}
+	mustExec(`UPDATE document_context_bindings SET status='suspended', access_epoch = access_epoch + 1 WHERE id='dcb_s2_f3_room'`)
+	status, _, f3CompBody := env.request(bob, http.MethodPost, "/v0/tenants/"+acmeTenant+"/meetings/"+meetingF3+"/resume-capture/"+f3StartRes.Segment.SegmentId+"/complete", map[string]any{
+		"transcript_segments": []map[string]any{
+			{"start_offset_ms": 1000, "end_offset_ms": 3000, "speaker_id": "spk_1", "text": "F3_SHOULD_REJECT"},
+		},
+	}, "s2-http-f3-step2")
+	if status != http.StatusForbidden {
+		t.Fatalf("F3 HTTP expected 403 Forbidden after room binding revoked, got status=%d body=%s", status, f3CompBody)
+	}
+
+	// 6. Real #1937 POST /audio-export trimming [50s, 75s) across seg 0 (60s) + seg 1 (45s) -> exact 25,000 ms WAV + WebVTT!
+	status, _, body = env.request(alice, http.MethodPost, "/v0/tenants/"+acmeTenant+"/meetings/"+meetingID+"/audio-export", map[string]any{
+		"ranges": []map[string]any{{"start_offset_ms": 50000, "end_offset_ms": 75000}},
+	}, "")
+	if status != http.StatusOK {
+		t.Fatalf("POST audio-export status=%d body=%s", status, body)
+	}
+	var exportRes httpapi.ExportMeetingAudioClipResult
+	if err := json.Unmarshal(body, &exportRes); err != nil || exportRes.DurationMs != 25_000 || len(exportRes.Slices) != 2 {
+		t.Fatalf("unexpected audio-export response: %+v err=%v", exportRes, err)
+	}
+	wavBytes, err := base64.StdEncoding.DecodeString(exportRes.WavBase64)
+	if err != nil {
+		t.Fatalf("decode wav_base64: %v", err)
+	}
+	wantPCMBytes := 25 * meetingworkspace.ExportAudioSampleRate * 2
+	if len(wavBytes) != 44+wantPCMBytes || int(binary.LittleEndian.Uint32(wavBytes[40:44])) != wantPCMBytes {
+		t.Fatalf("unexpected exported WAV size: len=%d want=%d", len(wavBytes), 44+wantPCMBytes)
+	}
+	pcmOut := wavBytes[44:]
+	boundary := 10 * meetingworkspace.ExportAudioSampleRate * 2
+	if pcmOut[0] != 0x11 || pcmOut[boundary-2] != 0x11 || pcmOut[boundary] != 0x22 || pcmOut[len(pcmOut)-2] != 0x22 {
+		t.Fatalf("cross-segment PCM boundary mismatch at byte %d", boundary)
+	}
+	if !strings.Contains(exportRes.Webvtt, "WEBVTT") || !strings.Contains(exportRes.Webvtt, "00:00.000 --> 00:25.000") {
+		t.Fatalf("unexpected aligned WebVTT:\n%s", exportRes.Webvtt)
+	}
+
+	// 7. Internal Memory effective transcript endpoint returns merged transcript + verified X-Content-SHA256.
+	effReq, err := http.NewRequestWithContext(ctx, http.MethodGet,
+		env.server.URL+"/v0/memory/fetch_session/tenants/"+acmeTenant+"/captures/"+meetingID+"/transcript?owner_actor_id="+aliceActorID, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	effReq.Header.Set("Authorization", "Bearer "+teamHubInternalToken)
+	effResp, err := env.server.Client().Do(effReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = effResp.Body.Close() }()
+	if effResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET effective transcript status=%d", effResp.StatusCode)
+	}
+	effBytes, _ := io.ReadAll(effResp.Body)
+	effSum := sha256.Sum256(effBytes)
+	if gotSha := effResp.Header.Get("X-Content-SHA256"); gotSha != hex.EncodeToString(effSum[:]) {
+		t.Fatalf("X-Content-SHA256 mismatch: got=%q want=%q", gotSha, hex.EncodeToString(effSum[:]))
+	}
+	if !strings.Contains(string(effBytes), "--- Resumed Capture Segment 1 ---") {
+		t.Fatalf("effective transcript missing continuation divider:\n%s", string(effBytes))
+	}
+
+	// 8. Retranscribe: unconfirmed -> 400 CONFIRMATION_REQUIRED; confirmed -> 200 preserving private memo!
+	if status, _, body := env.request(alice, http.MethodPost, "/v0/tenants/"+acmeTenant+"/meetings/"+meetingID+"/retranscribe", map[string]any{
+		"confirm_replace_transcript": false,
+	}, "s2-http-retranscribe-01"); status != http.StatusBadRequest || !strings.Contains(string(body), "CONFIRMATION_REQUIRED") {
+		t.Fatalf("expected 400 CONFIRMATION_REQUIRED, got status=%d body=%s", status, body)
+	}
+	status, _, body = env.request(alice, http.MethodPost, "/v0/tenants/"+acmeTenant+"/meetings/"+meetingID+"/retranscribe", map[string]any{
+		"confirm_replace_transcript": true,
+	}, "s2-http-retranscribe-01")
+	if status != http.StatusOK {
+		t.Fatalf("POST retranscribe status=%d body=%s", status, body)
+	}
+	var retResp httpapi.RetranscribeMeetingResult
+	if err := json.Unmarshal(body, &retResp); err != nil || !retResp.MemoPreserved || retResp.RetranscribeCount != 1 || sttCalls.Load() != 1 || lastVocabCount.Load() != 2 || lastSpokenCount.Load() != 2 {
+		t.Fatalf("unexpected retranscribe response: %+v stt=%d vocab=%d spoken=%d err=%v", retResp, sttCalls.Load(), lastVocabCount.Load(), lastSpokenCount.Load(), err)
+	}
+	status, _, memoBody := env.request(alice, http.MethodGet, "/v0/tenants/"+acmeTenant+"/me/meetings/"+meetingID+"/memo", nil, "")
+	if status != http.StatusOK || !strings.Contains(string(memoBody), privateMemo) {
+		t.Fatalf("private memo corrupted after retranscribe: status=%d body=%s", status, memoBody)
+	}
+
+	// 9. Run real audio retention sweep after backdating segment 1 past 7d -> deletes audio & triggers 409 AUDIO_NOT_RETAINED!
+	mustExec(`UPDATE meeting_capture_segments SET ended_at=$2, updated_at=$2 WHERE meeting_capture_session_id=$1`, meetingID, oldAt.Add(time.Hour))
+	sweepRep, sweepErr := application.SweepMeetingAudioRetentionAtForTest(ctx, time.Now().UTC())
+	if sweepErr != nil || sweepRep.Deleted < 1 {
+		t.Fatalf("SweepMeetingAudioRetentionAtForTest failed: report=%+v err=%v", sweepRep, sweepErr)
+	}
+	status, _, retStatusBody := env.request(alice, http.MethodGet, "/v0/tenants/"+acmeTenant+"/meetings/"+meetingID+"/audio-retention", nil, "")
+	var arStatus httpapi.MeetingAudioRetentionStatus
+	if status != http.StatusOK || json.Unmarshal(retStatusBody, &arStatus) != nil || arStatus.AudioRetained || arStatus.AudioDeletedAt == nil {
+		t.Fatalf("expected audio deleted after sweep: status=%d body=%s", status, retStatusBody)
+	}
+	if status, _, body := env.request(alice, http.MethodPost, "/v0/tenants/"+acmeTenant+"/meetings/"+meetingID+"/retranscribe", map[string]any{
+		"confirm_replace_transcript": true,
+	}, "s2-http-retranscribe-after-del"); status != http.StatusConflict || !strings.Contains(string(body), "AUDIO_NOT_RETAINED") {
+		t.Fatalf("expected 409 AUDIO_NOT_RETAINED after sweep, got status=%d body=%s", status, body)
+	}
+	if status, _, body := env.request(alice, http.MethodPost, "/v0/tenants/"+acmeTenant+"/meetings/"+meetingID+"/resume-capture", map[string]any{}, "s2-http-resume-after-del"); status != http.StatusConflict || !strings.Contains(string(body), "AUDIO_NOT_RETAINED") {
+		t.Fatalf("expected 409 AUDIO_NOT_RETAINED on resume after sweep, got status=%d body=%s", status, body)
 	}
 }
