@@ -355,7 +355,9 @@ public func sanitizeAttachmentFilename(_ raw: String?, fallback: String = "attac
         .last.map(String.init) ?? ""
     let forbidden = CharacterSet(charactersIn: "<>:\"/|?*")
     let cleanedScalars = base.unicodeScalars.filter { scalar in
-        scalar.value >= 0x20 && scalar.value != 0x7F
+        scalar.value >= 0x20 && scalar.value != 0x7F &&
+            scalar.properties.generalCategory != .control &&
+            scalar.properties.generalCategory != .format
     }.map { scalar -> UnicodeScalar in
         forbidden.contains(scalar) ? "_" : scalar
     }
@@ -363,7 +365,21 @@ public func sanitizeAttachmentFilename(_ raw: String?, fallback: String = "attac
         .trimmingCharacters(in: .whitespacesAndNewlines)
         .trimmingCharacters(in: CharacterSet(charactersIn: "."))
     if cleaned.isEmpty { cleaned = fallback }
-    if cleaned.count > 180 { cleaned = String(cleaned.prefix(180)) }
+    if cleaned.count > 180 {
+        if let dot = cleaned.lastIndex(of: "."), dot > cleaned.startIndex {
+            let ext = String(cleaned[dot...])
+            if ext.count >= 2, ext.count <= 32, ext.count < 180 {
+                let stem = String(cleaned[..<dot].prefix(180 - ext.count))
+                    .trimmingCharacters(in: CharacterSet(charactersIn: ". "))
+                cleaned = stem + ext
+            } else {
+                cleaned = String(cleaned.prefix(180))
+            }
+        } else {
+            cleaned = String(cleaned.prefix(180))
+        }
+        if cleaned.isEmpty || cleaned == "." || cleaned == ".." { cleaned = fallback }
+    }
     return cleaned
 }
 

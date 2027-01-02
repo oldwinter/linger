@@ -185,15 +185,34 @@ fun applyOptimisticReaction(
     return mutable.toList()
 }
 
-/** Strips path separators and control characters so staged cache files stay safe and readable. */
+/** Strips path separators, control characters, and Unicode Format/Bidi overrides so staged cache files stay safe. */
 fun sanitizeAttachmentFilename(raw: String?, fallback: String = "attachment"): String {
-    val cleaned = raw.orEmpty()
+    val base = raw.orEmpty()
         .replace('\\', '/')
         .substringAfterLast('/')
-        .filter { ch -> ch >= ' ' && ch != '\u007f' }
-        .replace(Regex("""[<>:"/|?*]"""), "_")
+    val cleaned = buildString(base.length.coerceAtMost(256)) {
+        var i = 0
+        while (i < base.length) {
+            val cp = base.codePointAt(i)
+            val count = Character.charCount(cp)
+            val type = Character.getType(cp).toByte()
+            if (!Character.isISOControl(cp) && type != Character.FORMAT) {
+                if (cp < 0x80 && cp.toChar() in "<>:\"/|?*") append('_')
+                else appendCodePoint(cp)
+            }
+            i += count
+        }
+    }
         .trim()
         .trim('.')
     if (cleaned.isEmpty()) return fallback
-    return if (cleaned.length > 180) cleaned.take(180) else cleaned
+    if (cleaned.length <= 180) return cleaned
+    val dot = cleaned.lastIndexOf('.')
+    val ext = if (dot > 0) cleaned.substring(dot).takeIf { it.length in 2..32 && it.length < 180 } else null
+    val maxStem = if (ext != null) 180 - ext.length else 180
+    val stem = cleaned.substring(0, if (ext != null) dot else cleaned.length)
+    var cut = maxStem.coerceAtMost(stem.length)
+    if (cut > 0 && cut < stem.length && Character.isHighSurrogate(stem[cut - 1])) cut--
+    val truncated = stem.substring(0, cut).trimEnd('.', ' ') + ext.orEmpty()
+    return truncated.ifEmpty { fallback }
 }

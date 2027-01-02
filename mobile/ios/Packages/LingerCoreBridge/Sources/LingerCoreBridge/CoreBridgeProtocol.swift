@@ -489,8 +489,18 @@ public actor MockCoreBridge: CoreBridgeClient {
         case "lifecycle.setSuspended":
             if let next = payload?.objectValue?["suspended"]?.boolValue {
                 suspended = next
-                if next && prefs.biometricLock { biometricLocked = true }
+                let deferLock = payload?.objectValue?["defer_lock"]?.boolValue ?? false
+                if next && !deferLock && prefs.biometricLock { biometricLocked = true }
             }
+            return ActionResponseDTO(
+                id: id,
+                ok: true,
+                rev: rev,
+                data: .object([
+                    "suspended": .bool(suspended),
+                    "biometric_locked": .bool(biometricLocked),
+                ])
+            )
         case "lifecycle.openUrl":
             let url = payload?.objectValue?["url"]?.stringValue ?? ""
             if url.lowercased().contains("://pair") {

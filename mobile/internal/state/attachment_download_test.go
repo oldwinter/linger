@@ -17,6 +17,7 @@ import (
 	"github.com/oldwinter/linger/mobile/internal/api"
 	"github.com/oldwinter/linger/mobile/internal/cache"
 	"github.com/oldwinter/linger/mobile/internal/config"
+	"github.com/oldwinter/linger/mobile/internal/discovery"
 	"github.com/oldwinter/linger/mobile/internal/relaytransport"
 	"github.com/oldwinter/linger/mobile/internal/testutil"
 )
@@ -527,4 +528,383 @@ func TestAttachmentTenantChangeDuringVerification(t *testing.T) {
 	if p := next(); p.State != "completed" || p.WorkspaceScope == first.Scope || p.Percent != 100 || p.Downloaded != 0 || calls.Load() != 2 {
 		t.Fatalf("new tenant did not fetch and verify the empty document: %+v", p)
 	}
+}
+
+func TestPairWithRelayURIAttachmentCacheIsolation(t *testing.T) {
+	t.Run("inactive_replaced_new_account", func(t *testing.T) {
+		hostKey, err := relaytransport.GenerateKeyPair()
+		if err != nil {
+			t.Fatal(err)
+		}
+		gw := &pendingTestGateway{
+			key:        hostKey,
+			approved:   true,
+			apiHandler: testTeamHubMux(0),
+		}
+		srv := gw.start(t)
+		wsURL := "ws" + srv.URL[len("http"):]
+		hostID := relaytransport.HostIDOf(hostKey.Public)
+		profileID := "relay_" + hostID[:min(len(hostID), 12)]
+
+		cfg := config.NewStore(config.NewMemoryPreferencesBackend(), config.NewMemorySecretsBackend())
+		s := NewAppStore(Options{ConfigStore: cfg, DataDir: t.TempDir()})
+		defer s.Close()
+
+		oldInactive := config.HostProfile{
+			ID:            profileID,
+			Name:          "Old Account Host",
+			Mode:          config.HostModeRelay,
+			RelayURL:      "wss://relay.example.test",
+			HostPublicKey: relaytransport.EncodeKey(hostKey.Public),
+			RelayHostID:   hostID,
+			AccountID:     "old-account",
+			TenantID:      "old-tenant",
+		}
+		activeOther := config.HostProfile{
+			ID:         "other_active",
+			Name:       "Other Active",
+			Mode:       config.HostModeCompanion,
+			PrimaryURL: "http://127.0.0.1:1",
+			AccountID:  "other-account",
+			TenantID:   "other-tenant",
+		}
+		if err := cfg.UpsertHost(oldInactive); err != nil {
+			t.Fatal(err)
+		}
+		if err := cfg.UpsertHost(activeOther); err != nil {
+			t.Fatal(err)
+		}
+		if err := cfg.SetActiveHost(activeOther.ID); err != nil {
+			t.Fatal(err)
+		}
+		_, _, oldInactivePath := seedAttachment(t, s, oldInactive)
+		_, _, activeOtherPath := seedAttachment(t, s, activeOther)
+
+		pairURI, err := discovery.FormatRelayPairingURI(discovery.RelayPairingPayload{
+			Version: 1,
+			Name:    "Replaced Host",
+			HostKey: relaytransport.EncodeKey(hostKey.Public),
+			Invite:  "inv_replace_inactive",
+			LAN:     []string{wsURL},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.PairWithRelayURI(t.Context(), pairURI); err != nil {
+			t.Fatalf("PairWithRelayURI: %v", err)
+		}
+		requireAttachmentRemoved(t, oldInactivePath)
+		requireAttachmentRemoved(t, activeOtherPath)
+
+		if err := s.UnpairHost(t.Context(), profileID); err != nil {
+			t.Fatalf("UnpairHost: %v", err)
+		}
+		requireAttachmentRemoved(t, oldInactivePath)
+	})
+
+	t.Run("inactive_replaced_failed_secret", func(t *testing.T) {
+		hostKey, err := relaytransport.GenerateKeyPair()
+		if err != nil {
+			t.Fatal(err)
+		}
+		gw := &pendingTestGateway{
+			key:        hostKey,
+			approved:   true,
+			apiHandler: testTeamHubMux(0),
+		}
+		srv := gw.start(t)
+		wsURL := "ws" + srv.URL[len("http"):]
+		hostID := relaytransport.HostIDOf(hostKey.Public)
+		profileID := "relay_" + hostID[:min(len(hostID), 12)]
+
+		secrets := unavailableAttachmentSecrets{config.NewMemorySecretsBackend()}
+		cfg := config.NewStore(config.NewMemoryPreferencesBackend(), secrets)
+		s := NewAppStore(Options{ConfigStore: cfg, DataDir: t.TempDir()})
+		defer s.Close()
+
+		oldInactive := config.HostProfile{
+			ID:            profileID,
+			Name:          "Old Account Host",
+			Mode:          config.HostModeRelay,
+			RelayURL:      "wss://relay.example.test",
+			HostPublicKey: relaytransport.EncodeKey(hostKey.Public),
+			RelayHostID:   hostID,
+			AccountID:     "old-account",
+			TenantID:      "old-tenant",
+		}
+		activeOther := config.HostProfile{
+			ID:         "other_active",
+			Name:       "Other Active",
+			Mode:       config.HostModeCompanion,
+			PrimaryURL: "http://127.0.0.1:1",
+			AccountID:  "other-account",
+			TenantID:   "other-tenant",
+		}
+		if err := cfg.UpsertHost(oldInactive); err != nil {
+			t.Fatal(err)
+		}
+		if err := cfg.UpsertHost(activeOther); err != nil {
+			t.Fatal(err)
+		}
+		if err := cfg.SetActiveHost(activeOther.ID); err != nil {
+			t.Fatal(err)
+		}
+		_, _, oldInactivePath := seedAttachment(t, s, oldInactive)
+		_, _, activeOtherPath := seedAttachment(t, s, activeOther)
+
+		pairURI, err := discovery.FormatRelayPairingURI(discovery.RelayPairingPayload{
+			Version: 1,
+			Name:    "Replaced Host",
+			HostKey: relaytransport.EncodeKey(hostKey.Public),
+			Invite:  "inv_replace_fail_secret",
+			LAN:     []string{wsURL},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.PairWithRelayURI(t.Context(), pairURI); !errors.Is(err, os.ErrPermission) {
+			t.Fatalf("expected os.ErrPermission on secret save failure, got %v", err)
+		}
+		requireAttachmentRemoved(t, oldInactivePath)
+		if active, ok := cfg.ActiveHost(); !ok || active.ID != activeOther.ID {
+			t.Fatalf("expected unrelated active host %q preserved, got %+v ok=%v", activeOther.ID, active, ok)
+		}
+		for _, name := range []string{activeOtherPath, activeOtherPath + ".part"} {
+			if _, err := os.Stat(name); err != nil {
+				t.Fatalf("unrelated active host file %s removed on failed inactive replacement: %v", name, err)
+			}
+		}
+	})
+
+	t.Run("failed_pair_wipes_unrelated_active_host", func(t *testing.T) {
+		s, activeHost := attachmentTestStore(t, http.NotFound, true)
+		_, _, activePath := seedAttachment(t, s, activeHost)
+
+		hostKey, err := relaytransport.GenerateKeyPair()
+		if err != nil {
+			t.Fatal(err)
+		}
+		gw := &pendingTestGateway{
+			key:         hostKey,
+			refusedCode: "INVITE_EXPIRED",
+			apiHandler:  testTeamHubMux(0),
+		}
+		srv := gw.start(t)
+		wsURL := "ws" + srv.URL[len("http"):]
+		pairURI, err := discovery.FormatRelayPairingURI(discovery.RelayPairingPayload{
+			Version: 1,
+			Name:    "Rejected Host",
+			HostKey: relaytransport.EncodeKey(hostKey.Public),
+			Invite:  "inv_rejected",
+			LAN:     []string{wsURL},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.PairWithRelayURI(t.Context(), pairURI); err == nil {
+			t.Fatal("expected rejected PairWithRelayURI to fail")
+		}
+		if snap := s.Snapshot(); snap.Phase != PhaseConnected {
+			t.Fatalf("unrelated active host phase mutated to %q", snap.Phase)
+		}
+		if active, ok := s.cfg.ActiveHost(); !ok || active.ID != activeHost.ID {
+			t.Fatalf("unrelated active host changed: %+v ok=%v", active, ok)
+		}
+		for _, name := range []string{activePath, activePath + ".part"} {
+			if _, err := os.Stat(name); err != nil {
+				t.Fatalf("failed PairWithRelayURI wiped unrelated active host attachment %s: %v", name, err)
+			}
+		}
+	})
+}
+
+func TestUnpairHostCanceledClearsUnpairingGuardForDownloads(t *testing.T) {
+	unpairEntered := make(chan struct{})
+	releaseUnpair := make(chan struct{})
+	defer close(releaseUnpair)
+	content := []byte("still-connected-payload")
+	s, h := attachmentTestStore(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/companion/v1/unpair":
+			close(unpairEntered)
+			select {
+			case <-r.Context().Done():
+			case <-releaseUnpair:
+			}
+		case r.URL.Path == "/v0/document-versions/v_live/content":
+			w.Header().Set("Content-Length", fmt.Sprintf("%d", len(content)))
+			_, _ = w.Write(content)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}, true)
+
+	unpairCtx, cancelUnpair := context.WithCancel(t.Context())
+	unpairErrCh := make(chan error, 1)
+	go func() {
+		unpairErrCh <- s.UnpairHost(unpairCtx, h.ID)
+	}()
+
+	select {
+	case <-unpairEntered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("UnpairHost did not reach remote unpair RPC")
+	}
+	cancelUnpair()
+
+	select {
+	case err := <-unpairErrCh:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled from UnpairHost, got %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("UnpairHost did not return after cancel")
+	}
+
+	if sess := s.OutboxSession(); !sess.Verified || !sess.Online {
+		t.Fatalf("expected live verified session after canceled unpair, got %+v", sess)
+	}
+	a := api.MessageAttachment{
+		DocumentVersionID: "v_live",
+		Available:         true,
+		SizeBytes:         int64(len(content)),
+		SHA256:            fmt.Sprintf("%x", sha256.Sum256(content)),
+	}
+	done := make(chan AttachmentProgress, 1)
+	if _, err := s.DownloadAttachment(t.Context(), a, func(p AttachmentProgress) {
+		if p.State == "completed" || p.State == "failed" || p.State == "canceled" {
+			done <- p
+		}
+	}); err != nil {
+		t.Fatalf("DownloadAttachment deadlocked after canceled UnpairHost: %v", err)
+	}
+	select {
+	case p := <-done:
+		if p.State != "completed" {
+			t.Fatalf("expected completed download, got %+v", p)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("download did not complete after canceled UnpairHost")
+	}
+}
+
+func TestAttachmentCanceledDispatchWithoutJoinerAbortsBackgroundDownload(t *testing.T) {
+	var requests atomic.Int32
+	s, _ := attachmentTestStore(t, func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		fmt.Fprint(w, "data")
+	}, true)
+	a := api.MessageAttachment{
+		DocumentVersionID: "solo-cancel",
+		Available:         true,
+		SizeBytes:         4,
+		SHA256:            fmt.Sprintf("%x", sha256.Sum256([]byte("data"))),
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	lookup := func(files *cache.AttachmentFiles, run context.Context) (bool, error) {
+		cancel()
+		return files.Cached(run)
+	}
+	if _, err := s.downloadAttachment(ctx, a, func(AttachmentProgress) {}, lookup); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+	s.mu.RLock()
+	remaining := s.attachments.jobs[a.DocumentVersionID]
+	s.mu.RUnlock()
+	if remaining != nil {
+		t.Fatalf("expected canceled solo job removed from map, got %+v", remaining)
+	}
+	s.Close()
+	if got := requests.Load(); got != 0 {
+		t.Fatalf("canceled solo dispatch leaked %d background HTTP requests", got)
+	}
+}
+
+func TestAttachmentSetSuspendedDeferLockAndForcedLockEvent(t *testing.T) {
+	t.Run("defer_lock_preserves_download", func(t *testing.T) {
+		started, release := make(chan struct{}), make(chan struct{})
+		content := []byte("background-transfer")
+		s, _ := attachmentTestStore(t, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Length", fmt.Sprintf("%d", len(content)))
+			_, _ = w.Write(content[:4])
+			w.(http.Flusher).Flush()
+			close(started)
+			<-release
+			_, _ = w.Write(content[4:])
+		}, true)
+		if err := s.SetBiometricPreference(true); err != nil {
+			t.Fatal(err)
+		}
+		a := api.MessageAttachment{
+			DocumentVersionID: "v_bg_defer",
+			Available:         true,
+			SizeBytes:         int64(len(content)),
+			SHA256:            fmt.Sprintf("%x", sha256.Sum256(content)),
+		}
+		done := make(chan AttachmentProgress, 1)
+		if _, err := s.DownloadAttachment(t.Context(), a, func(p AttachmentProgress) {
+			if p.State == "completed" || p.State == "failed" || p.State == "canceled" {
+				done <- p
+			}
+		}); err != nil {
+			t.Fatal(err)
+		}
+		<-started
+		s.SetSuspendedWithLock(true, false)
+		if s.IsBiometricLocked() {
+			t.Fatal("deferred-lock suspend unexpectedly forced biometric lock")
+		}
+		close(release)
+		select {
+		case p := <-done:
+			if p.State != "completed" {
+				t.Fatalf("expected completed download during deferred-lock suspend, got %+v", p)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("download did not complete during deferred-lock suspend")
+		}
+	})
+
+	t.Run("forced_lock_emits_terminal_canceled_event", func(t *testing.T) {
+		started := make(chan struct{})
+		content := []byte("locked-transfer")
+		s, _ := attachmentTestStore(t, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Length", fmt.Sprintf("%d", len(content)))
+			_, _ = w.Write(content[:4])
+			w.(http.Flusher).Flush()
+			close(started)
+			<-r.Context().Done()
+		}, true)
+		if err := s.SetBiometricPreference(true); err != nil {
+			t.Fatal(err)
+		}
+		a := api.MessageAttachment{
+			DocumentVersionID: "v_bg_lock",
+			Available:         true,
+			SizeBytes:         int64(len(content)),
+			SHA256:            fmt.Sprintf("%x", sha256.Sum256(content)),
+		}
+		done := make(chan AttachmentProgress, 1)
+		if _, err := s.DownloadAttachment(t.Context(), a, func(p AttachmentProgress) {
+			if p.State == "canceled" || p.State == "failed" || p.State == "completed" {
+				done <- p
+			}
+		}); err != nil {
+			t.Fatal(err)
+		}
+		<-started
+		s.SetSuspended(true)
+		if !s.IsBiometricLocked() {
+			t.Fatal("expected forced suspend lock with BiometricLock enabled")
+		}
+		select {
+		case p := <-done:
+			if p.State != "canceled" || p.Code != "BIOMETRIC_LOCKED" {
+				t.Fatalf("expected canceled/BIOMETRIC_LOCKED event, got %+v", p)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("forced biometric lock silently dropped active download with 0 terminal events")
+		}
+	})
 }

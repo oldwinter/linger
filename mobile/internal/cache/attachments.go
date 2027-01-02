@@ -30,7 +30,15 @@ func OpenAttachmentFiles(base, scope string, a api.MessageAttachment) (*Attachme
 	if base == "" || scope == "" || a.ValidateDownload() != nil {
 		return nil, api.ErrInvalidAttachment
 	}
-	if err := os.MkdirAll(base, 0o700); err != nil {
+	if info, err := os.Lstat(base); err == nil {
+		if !info.IsDir() {
+			return nil, os.ErrPermission
+		}
+	} else if errors.Is(err, os.ErrNotExist) {
+		if err := os.MkdirAll(base, 0o700); err != nil {
+			return nil, err
+		}
+	} else {
 		return nil, err
 	}
 	parent, err := os.OpenRoot(base)
@@ -38,6 +46,9 @@ func OpenAttachmentFiles(base, scope string, a api.MessageAttachment) (*Attachme
 		return nil, err
 	}
 	defer parent.Close()
+	if err := parent.Chmod(".", 0o700); err != nil {
+		return nil, err
+	}
 	dir := attachmentDir(scope)
 	for _, name := range []string{"media", dir} {
 		if err := parent.Mkdir(name, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
@@ -47,6 +58,15 @@ func OpenAttachmentFiles(base, scope string, a api.MessageAttachment) (*Attachme
 		if err != nil || !info.IsDir() {
 			return nil, os.ErrPermission
 		}
+	}
+	mediaRoot, err := parent.OpenRoot("media")
+	if err != nil {
+		return nil, err
+	}
+	mediaErr := mediaRoot.Chmod(".", 0o700)
+	mediaRoot.Close()
+	if mediaErr != nil {
+		return nil, mediaErr
 	}
 	root, err := parent.OpenRoot(dir)
 	if err != nil {
@@ -84,16 +104,12 @@ func (f *AttachmentFiles) RelativePath() string {
 	return filepath.Join("media", filepath.Base(f.root.Name()), f.key)
 }
 
-// Discard removes the unfinished copy, if any.
+// Discard removes the unfinished copy (including any colliding non-empty directory), if any.
 func (f *AttachmentFiles) Discard() error {
-	err := f.root.Remove(f.key + ".part")
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
-	return err
+	return f.root.RemoveAll(f.key + ".part")
 }
 
-// Cached evicts a bad final file and any stale prefix before a fresh GET.
+// Cached evicts a bad final file (or colliding directory) and any stale prefix before a fresh GET.
 func (f *AttachmentFiles) Cached(ctx context.Context) (bool, error) {
 	err := f.verify(ctx, f.key)
 	switch {
@@ -102,7 +118,7 @@ func (f *AttachmentFiles) Cached(ctx context.Context) (bool, error) {
 	case errors.Is(err, os.ErrNotExist):
 		return false, nil
 	case errors.Is(err, api.ErrAttachmentIntegrity):
-		if err := f.root.Remove(f.key); err != nil {
+		if err := f.root.RemoveAll(f.key); err != nil {
 			return false, err
 		}
 		return false, f.Discard()
@@ -116,23 +132,37 @@ func (f *AttachmentFiles) Cached(ctx context.Context) (bool, error) {
 func (f *AttachmentFiles) Partial() (*os.File, int64, error) {
 	name := f.key + ".part"
 	info, err := f.root.Lstat(name)
-	if err == nil && (!info.Mode().IsRegular() || info.Mode().Perm() != 0o600 || info.Size() >= f.metadata.SizeBytes) {
+	if err == nil && (!isSafeAttachmentFileInfo(info) || info.Size() >= f.metadata.SizeBytes) {
 		if err := f.Discard(); err != nil {
 			return nil, 0, err
 		}
 	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, 0, err
 	}
-	file, err := f.root.OpenFile(name, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
-	if err != nil {
-		return nil, 0, err
+	for attempt := range 2 {
+		file, err := f.root.OpenFile(name, os.O_CREATE|os.O_WRONLY|os.O_APPEND|attachmentOpenFlags, 0o600)
+		if err != nil {
+			if attempt == 0 && f.Discard() == nil {
+				continue
+			}
+			return nil, 0, err
+		}
+		fi, statErr := file.Stat()
+		if statErr != nil || !isSafeAttachmentFileInfo(fi) || (fi.Size() > 0 && fi.Size() >= f.metadata.SizeBytes) {
+			file.Close()
+			if attempt == 0 && f.Discard() == nil {
+				continue
+			}
+			return nil, 0, api.ErrAttachmentIntegrity
+		}
+		offset, err := file.Seek(0, io.SeekEnd)
+		if err != nil {
+			file.Close()
+			return nil, 0, err
+		}
+		return file, offset, nil
 	}
-	offset, err := file.Seek(0, io.SeekEnd)
-	if err != nil {
-		file.Close()
-		return nil, 0, err
-	}
-	return file, offset, nil
+	return nil, 0, api.ErrAttachmentIntegrity
 }
 
 // VerifyPartial streams the closed file back from disk before publication.
@@ -145,14 +175,24 @@ func (f *AttachmentFiles) verify(ctx context.Context, name string) error {
 	if err != nil {
 		return err
 	}
-	if !info.Mode().IsRegular() || info.Mode().Perm() != 0o600 || info.Size() != f.metadata.SizeBytes {
+	if !isSafeAttachmentFileInfo(info) || info.Size() != f.metadata.SizeBytes {
 		return api.ErrAttachmentIntegrity
 	}
-	file, err := f.root.Open(name)
+	file, err := f.root.OpenFile(name, os.O_RDONLY|attachmentOpenFlags, 0)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		return api.ErrAttachmentIntegrity
+	}
+	defer file.Close()
+	fi, err := file.Stat()
 	if err != nil {
 		return err
 	}
-	defer file.Close()
+	if !isSafeAttachmentFileInfo(fi) || fi.Size() != f.metadata.SizeBytes {
+		return api.ErrAttachmentIntegrity
+	}
 	h := sha256.New()
 	buf := make([]byte, 64<<10)
 	for {

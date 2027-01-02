@@ -805,18 +805,22 @@ func (r *Runtime) dispatchAction(ctx context.Context, actionType string, payload
 	case "lifecycle.setSuspended":
 		var p struct {
 			Suspended bool `json:"suspended"`
+			DeferLock bool `json:"defer_lock"`
 		}
 		if err := decodePayload(payload, &p); err != nil {
 			return nil, "INVALID_PAYLOAD", err
 		}
-		r.store.SetSuspended(p.Suspended)
+		r.store.SetSuspendedWithLock(p.Suspended, !p.DeferLock)
 		if !p.Suspended {
 			if upd := r.store.Updater(); upd != nil {
 				go upd.OnAppResumed(r.baseCtx)
 			}
 		}
 		r.coalescer.MarkDirty("core")
-		return map[string]any{"suspended": p.Suspended}, "", nil
+		return map[string]any{
+			"suspended":        p.Suspended,
+			"biometric_locked": r.store.IsBiometricLocked(),
+		}, "", nil
 
 	case "lifecycle.setLocale":
 		var p struct {

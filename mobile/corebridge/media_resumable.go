@@ -57,7 +57,8 @@ func (r *Runtime) emitAttachmentProgress(p state.AttachmentProgress) {
 	}
 	session := r.store.OutboxSession()
 	expired := p.Code == "UNAUTHORIZED" && session.Scope == "" && session.Generation == p.WorkspaceGeneration+1
-	if !expired && (session.Scope != p.WorkspaceScope || session.Generation != p.WorkspaceGeneration) {
+	locked := p.Code == "BIOMETRIC_LOCKED" && session.Scope == "" && session.Generation == p.WorkspaceGeneration+1
+	if !expired && !locked && (session.Scope != p.WorkspaceScope || session.Generation != p.WorkspaceGeneration) {
 		return
 	}
 	r.emitEvent(EventEnvelope{Type: "attachment.progress", Rev: r.coalescer.Rev(), Data: p})

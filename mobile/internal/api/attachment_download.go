@@ -18,6 +18,9 @@ import (
 // MaxAttachmentDownloadBytes matches TeamHub's 512 MiB document limit.
 const MaxAttachmentDownloadBytes = 512 << 20
 
+// MaxAttachmentFilenameBytes bounds attachment filenames to POSIX NAME_MAX.
+const MaxAttachmentFilenameBytes = 255
+
 var (
 	ErrInvalidAttachment   = errors.New("INVALID_ATTACHMENT")
 	ErrAttachmentRange     = errors.New("RANGE_NOT_SATISFIABLE")
@@ -37,11 +40,68 @@ func (a MessageAttachment) ValidateDownload() error {
 	if _, err := hex.DecodeString(a.SHA256); err != nil {
 		return ErrInvalidAttachment
 	}
-	if a.Filename == "." || a.Filename == ".." || strings.ContainsAny(a.Filename, "/\\") ||
-		strings.IndexFunc(a.Filename, unicode.IsControl) >= 0 {
+	if len(a.Filename) > MaxAttachmentFilenameBytes ||
+		a.Filename == "." || a.Filename == ".." || strings.ContainsAny(a.Filename, "/\\") ||
+		strings.IndexFunc(a.Filename, isUnsafeAttachmentFilenameRune) >= 0 {
 		return ErrInvalidAttachment
 	}
 	return nil
+}
+
+func isUnsafeAttachmentFilenameRune(r rune) bool {
+	return unicode.IsControl(r) || unicode.Is(unicode.Cf, r)
+}
+
+// SanitizeAttachmentFilename strips path separators, control characters, and
+// Unicode Format/Bidi override characters (category Cf), and bounds the result
+// to MaxAttachmentFilenameBytes UTF-8 bytes while preserving the extension.
+func SanitizeAttachmentFilename(raw string) string {
+	base := strings.ReplaceAll(raw, "\\", "/")
+	if idx := strings.LastIndexByte(base, '/'); idx >= 0 {
+		base = base[idx+1:]
+	}
+	var b strings.Builder
+	b.Grow(min(len(base), MaxAttachmentFilenameBytes))
+	for _, r := range base {
+		if isUnsafeAttachmentFilenameRune(r) {
+			continue
+		}
+		if strings.ContainsRune(`<>:"/|?*`, r) {
+			b.WriteByte('_')
+			continue
+		}
+		b.WriteRune(r)
+	}
+	cleaned := strings.Trim(strings.TrimSpace(b.String()), ".")
+	if cleaned == "" {
+		return "attachment"
+	}
+	if len(cleaned) <= MaxAttachmentFilenameBytes {
+		return cleaned
+	}
+	ext := ""
+	stem := cleaned
+	if dot := strings.LastIndexByte(cleaned, '.'); dot > 0 {
+		candidate := cleaned[dot:]
+		if len(candidate) <= 32 && len(candidate) < MaxAttachmentFilenameBytes {
+			ext = candidate
+			stem = cleaned[:dot]
+		}
+	}
+	maxStem := MaxAttachmentFilenameBytes - len(ext)
+	var out strings.Builder
+	out.Grow(MaxAttachmentFilenameBytes)
+	for _, r := range stem {
+		if out.Len()+len(string(r)) > maxStem {
+			break
+		}
+		out.WriteRune(r)
+	}
+	res := strings.TrimRight(out.String(), ". ") + ext
+	if res == "" || res == "." || res == ".." {
+		return "attachment"
+	}
+	return res
 }
 
 // OpenAttachment returns the authenticated stream and its actual start offset.

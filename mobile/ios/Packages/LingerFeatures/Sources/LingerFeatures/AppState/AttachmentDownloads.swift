@@ -209,7 +209,15 @@ final class AttachmentDownloads {
             if response.ok, let progress = try? response.data?.decode(AttachmentProgress.self) {
                 accept(progress, store: store)
             } else if !response.ok, response.code == "DOWNLOAD_NOT_FOUND", isStop {
-                // Go removed the writer before the terminal progress event reached the UI.
+                if current.phase.active {
+                    // Go removed the writer before the terminal progress event reached the UI.
+                    return
+                }
+                if command == .cancel && current.phase == .paused {
+                    cancel(current)
+                }
+            } else if command == .pause, current.phase.active, !Self.isRevocationCode(response.code) {
+                // Transient pause failure leaves the Go writer running; keep active tracking alive.
                 return
             } else if current.phase.active || current.phase == .paused && command == .cancel {
                 fail(current, code: response.code)
@@ -258,6 +266,26 @@ final class AttachmentDownloads {
         } else {
             finish(row)
         }
+    }
+
+    private static func isRevocationCode(_ code: String?) -> Bool {
+        switch code {
+        case "UNAUTHORIZED", "WORKSPACE_CHANGED", "401", "4403", "FORBIDDEN", "NOT_FOUND", "403", "404":
+            return true
+        default:
+            return false
+        }
+    }
+
+    private func cancel(_ row: AttachmentTransfer) {
+        let key = row.file.documentVersionId
+        guard transfers[key]?.attempt == row.attempt else { return }
+        var canceled = row
+        canceled.phase = .canceled
+        canceled.path = nil
+        canceled.pendingStop = nil
+        transfers[key] = canceled
+        finish(canceled)
     }
 
     func fail(_ row: AttachmentTransfer, code: String?) {

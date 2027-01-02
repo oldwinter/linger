@@ -446,4 +446,131 @@ class AttachmentDownloadsTest {
         assertEquals(R.string.attachment_transfer_source, online.hostingLabel)
         assertEquals(online.hostingLabel, offline.hostingLabel)
     }
+
+    @Test fun pausedCancelClearsStateAndNotificationsOnDownloadNotFound() = runBlocking {
+        book.begin(file, AttachmentCommand.DOWNLOAD)
+        book.accept(progress)
+        book.accept(progress.copy(state = "paused"))
+        assertEquals(TransferPhase.PAUSED, row?.phase)
+        assertNull(published.last())
+        CoreBridge.attachForTests({ live }) {
+            CoreBridgeJson.encodeToString(ActionResponseDto(ok = false, code = "DOWNLOAD_NOT_FOUND")).encodeToByteArray()
+        }
+        try {
+            coroutineScope { AttachmentDownloadSession(book, this) { true }.send(file, AttachmentCommand.CANCEL) }
+            assertEquals(TransferPhase.CANCELED, row?.phase)
+            assertNull(published.last())
+            assertNotNull(book.begin(file, AttachmentCommand.DOWNLOAD))
+        } finally {
+            CoreBridge.resetForTests()
+        }
+    }
+
+    @Test fun transientPauseErrorKeepsActiveDownloadAndAcceptsCompletion() = runBlocking {
+        for (code in listOf("TIMEOUT", "INTERNAL_ERROR", "EMPTY_RESPONSE", "IO")) {
+            book.clear()
+            published.clear()
+            now += 2000
+            book.begin(file, AttachmentCommand.DOWNLOAD)
+            book.accept(progress)
+            assertEquals(TransferPhase.DOWNLOADING, row?.phase)
+            assertNotNull(published.last())
+            CoreBridge.attachForTests({ live }) {
+                CoreBridgeJson.encodeToString(ActionResponseDto(ok = false, code = code)).encodeToByteArray()
+            }
+            try {
+                coroutineScope { AttachmentDownloadSession(book, this) { true }.send(file, AttachmentCommand.PAUSE) }
+                assertEquals(code, TransferPhase.DOWNLOADING, row?.phase)
+                assertNotNull(code, published.last())
+                now += 2000
+                book.accept(progress.copy(downloaded = 80, percent = 80))
+                assertEquals(code, 80L, row?.downloaded)
+                book.accept(progress.copy(state = "completed", downloaded = 100, percent = 100, path = path))
+                assertEquals(code, TransferPhase.CACHED, row?.phase)
+                assertEquals(code, path, row?.path)
+                assertNull(code, published.last())
+            } finally {
+                CoreBridge.resetForTests()
+            }
+        }
+    }
+
+    @Test fun transientBusyDuringFailedPairingPreservesActiveDownloadsAndNotice() {
+        val scope = CoroutineScope(Dispatchers.Unconfined)
+        val ui = MutableStateFlow(live)
+        val downloads = AttachmentDownloads(scope, ui) { notices.update(it, now) }
+        try {
+            val session = requireNotNull(downloads.session.value)
+            session.book.begin(file, AttachmentCommand.DOWNLOAD)
+            session.receive(progress)
+            assertEquals(TransferPhase.DOWNLOADING, session.book.snapshot.value.transfers["v1"]?.phase)
+            assertNotNull(published.last())
+
+            // Simulate a failed pairing attempt to another host toggling transient busy=true -> false.
+            ui.value = live.copy(busy = true)
+            assertTrue(downloads.session.value === session)
+            now += 2000
+            downloads.event(CoreBridgeJson.encodeToJsonElement(progress.copy(downloaded = 70, percent = 70)))
+            assertEquals(70L, session.book.snapshot.value.transfers["v1"]?.downloaded)
+            assertNotNull(published.last())
+
+            ui.value = live.copy(busy = false)
+            assertTrue(downloads.session.value === session)
+            downloads.event(CoreBridgeJson.encodeToJsonElement(progress.copy(state = "completed", downloaded = 100, percent = 100, path = path)))
+            assertEquals(TransferPhase.CACHED, session.book.snapshot.value.transfers["v1"]?.phase)
+
+            // Real host/account/lock transitions must still wipe immediately.
+            ui.value = live.copy(core = core.copy(biometricLocked = true))
+            assertTrue(session.book.snapshot.value.transfers.isEmpty())
+            assertNull(published.last())
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test fun zeroByteAttachmentDoesNotCollapseConcurrentAggregateProgress() {
+        val bigFile = file.copy(documentVersionId = "big", sizeBytes = 500L * 1024 * 1024)
+        val emptyFile = file.copy(documentVersionId = "empty", sizeBytes = 0L)
+        val unknownTotal = AttachmentTransfer(
+            file = file.copy(documentVersionId = "unknown", sizeBytes = 0L),
+            phase = TransferPhase.DOWNLOADING,
+            downloaded = 1024L,
+            total = -1L,
+        )
+        val activeBig = AttachmentTransfer(
+            file = bigFile,
+            phase = TransferPhase.DOWNLOADING,
+            downloaded = 250L * 1024 * 1024,
+            total = 500L * 1024 * 1024,
+            percent = 50,
+        )
+        val activeEmpty = AttachmentTransfer(
+            file = emptyFile,
+            phase = TransferPhase.DOWNLOADING,
+            downloaded = 0L,
+            total = 0L,
+        )
+        val emitted = mutableListOf<TransferNotice?>()
+        val agg = TransferNotices { emitted.add(it) }
+        agg.update(listOf(activeBig, activeEmpty), now = 1000L)
+        assertEquals(TransferNotice(250L * 1024 * 1024, 500L * 1024 * 1024), emitted.last())
+        assertEquals(50, emitted.last()?.percent)
+
+        agg.update(listOf(activeBig, unknownTotal), now = 3000L)
+        assertTrue(requireNotNull(emitted.last()).total < 0L)
+        assertEquals(0, emitted.last()?.percent)
+    }
+
+    @Test fun sanitizeAttachmentFilenameStripsBidiOverridesAndCapsOversizedNames() {
+        assertEquals("invoicefdp.apk", sanitizeAttachmentFilename("invoice\u202efdp.apk"))
+        assertEquals(
+            "clean.pdf",
+            sanitizeAttachmentFilename("\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069\u200e\u200f\u061cclean.pdf"),
+        )
+        val huge = "a".repeat(100_000) + ".apk"
+        val sanitized = sanitizeAttachmentFilename(huge)
+        assertTrue(sanitized.length <= 180)
+        assertTrue(sanitized.endsWith(".apk"))
+        assertFalse(sanitized.contains('\u202e'))
+    }
 }

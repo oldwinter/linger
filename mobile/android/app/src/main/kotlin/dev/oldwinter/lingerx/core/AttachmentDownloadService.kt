@@ -31,7 +31,7 @@ internal class TransferNotices(private val deliver: (TransferNotice?) -> Unit) {
         val active = rows.filter { it.phase.active }
         val next = if (active.isEmpty()) null else TransferNotice(
             downloaded = active.sumOf { it.downloaded },
-            total = if (active.any { it.total <= 0 }) 0 else active.sumOf { it.total },
+            total = if (active.any { it.total < 0 }) -1L else active.sumOf { it.total },
         )
         if (visible == next && (!retry || next == null)) return
         if (next != null && visible != null && now - lastPosted < 1000) return

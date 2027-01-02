@@ -2218,13 +2218,31 @@ public final class LingerAppStore {
         }
         switch phase {
         case .background:
-            attachmentDownloads.enterBackground(store: self)
-            _ = await bridge.dispatch(
+            let deferLock = lockController.isEnabled && !lockController.isLocked
+            if !lockController.isLocked {
+                attachmentDownloads.enterBackground(store: self)
+            }
+            let suspendResp = await bridge.dispatch(
                 type: "lifecycle.setSuspended",
-                payload: .object(["suspended": .bool(true)])
+                payload: .object([
+                    "suspended": .bool(true),
+                    "defer_lock": .bool(deferLock),
+                ])
             )
+            if suspendResp.data?.objectValue?["biometric_locked"]?.boolValue == true {
+                lockController.lockNow()
+                revokeAttachmentAccess()
+                helpersController.invalidateReads()
+                core.biometricLocked = true
+            }
         case .active:
             attachmentDownloads.enterForeground()
+            if lockController.isLocked {
+                _ = await bridge.dispatch(
+                    type: "lifecycle.setBiometricLocked",
+                    payload: .object(["locked": .bool(true)])
+                )
+            }
             _ = await bridge.dispatch(
                 type: "lifecycle.setSuspended",
                 payload: .object(["suspended": .bool(false)])

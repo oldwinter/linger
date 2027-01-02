@@ -41,6 +41,7 @@ type attachmentJob struct {
 	metadata api.MessageAttachment
 	progress AttachmentProgress
 	cancel   context.CancelFunc
+	joiners  int
 	paused   bool
 	canceled bool
 }
@@ -94,10 +95,12 @@ func (s *AppStore) downloadAttachment(ctx context.Context, a api.MessageAttachme
 		}
 		if existing.progress.State != "paused" {
 			p := existing.progress
-			s.mu.Unlock()
 			if p.WorkspaceGeneration != session.Generation {
+				s.mu.Unlock()
 				return AttachmentProgress{}, errors.New("WORKSPACE_CHANGED")
 			}
+			existing.joiners++
+			s.mu.Unlock()
 			return p, nil
 		}
 	}
@@ -134,6 +137,13 @@ func (s *AppStore) downloadAttachment(ctx context.Context, a api.MessageAttachme
 		files.Close()
 		cancel()
 		return AttachmentProgress{}, errors.New("WORKSPACE_CHANGED")
+	}
+	if ctx.Err() != nil && job.joiners == 0 {
+		delete(d.jobs, a.DocumentVersionID)
+		s.mu.Unlock()
+		files.Close()
+		cancel()
+		return AttachmentProgress{}, ctx.Err()
 	}
 	if hit && run.Err() == nil {
 		delete(d.jobs, a.DocumentVersionID)
@@ -232,7 +242,12 @@ func (s *AppStore) runAttachment(ctx context.Context, session OutboxSession, job
 	}
 	delete(d.jobs, a.DocumentVersionID)
 	if !s.sameWorkspaceSessionLocked(session) {
+		lockedStop := s.biometricLocked && s.connGen == session.connGen && s.workspaceGen == session.Generation+1
 		s.mu.Unlock()
+		if lockedStop {
+			p.State, p.Code = "canceled", "BIOMETRIC_LOCKED"
+			emit(p)
+		}
 		return
 	}
 	var stopStream context.CancelFunc

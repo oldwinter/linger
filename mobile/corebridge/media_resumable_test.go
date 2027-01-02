@@ -561,3 +561,64 @@ func TestAttachmentDownloadInvalidPayload(t *testing.T) {
 		t.Fatal("invalid metadata reached cache or HTTP")
 	}
 }
+
+func TestCoreBridgeSetSuspendedDeferLockAndForcedLockEvent(t *testing.T) {
+	t.Run("defer_lock_allows_background_download", func(t *testing.T) {
+		f := newDownloadFixture(t)
+		started, release := make(chan struct{}), make(chan struct{})
+		f.serve(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Length", strconv.Itoa(len(attachmentBody)))
+			fmt.Fprint(w, attachmentBody[:prefixLen])
+			w.(http.Flusher).Flush()
+			close(started)
+			<-release
+			fmt.Fprint(w, attachmentBody[prefixLen:])
+		})
+		if err := f.rt.store.SetBiometricPreference(true); err != nil {
+			t.Fatal(err)
+		}
+		a := downloadMetadata("v_defer_lock")
+		job := f.action(t, "download", a)
+		<-started
+		resp := dispatchWorkTestAction[map[string]bool](t, f.rt, "lifecycle.setSuspended", map[string]any{
+			"suspended":  true,
+			"defer_lock": true,
+		})
+		if resp["biometric_locked"] {
+			t.Fatalf("expected biometric_locked=false with defer_lock=true, got %+v", resp)
+		}
+		close(release)
+		done := f.wait(t, job.DownloadID, "completed")
+		if done.State != "completed" {
+			t.Fatalf("expected completed download under deferred lock, got %+v", done)
+		}
+	})
+
+	t.Run("forced_lock_emits_terminal_canceled_across_lock_boundary", func(t *testing.T) {
+		f := newDownloadFixture(t)
+		started := make(chan struct{})
+		f.serve(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Length", strconv.Itoa(len(attachmentBody)))
+			fmt.Fprint(w, attachmentBody[:prefixLen])
+			w.(http.Flusher).Flush()
+			close(started)
+			<-r.Context().Done()
+		})
+		if err := f.rt.store.SetBiometricPreference(true); err != nil {
+			t.Fatal(err)
+		}
+		a := downloadMetadata("v_force_lock")
+		job := f.action(t, "download", a)
+		<-started
+		resp := dispatchWorkTestAction[map[string]bool](t, f.rt, "lifecycle.setSuspended", map[string]any{
+			"suspended": true,
+		})
+		if !resp["biometric_locked"] {
+			t.Fatalf("expected biometric_locked=true without defer_lock, got %+v", resp)
+		}
+		done := f.wait(t, job.DownloadID, "canceled")
+		if done.Code != "BIOMETRIC_LOCKED" {
+			t.Fatalf("expected BIOMETRIC_LOCKED terminal event, got %+v", done)
+		}
+	})
+}
