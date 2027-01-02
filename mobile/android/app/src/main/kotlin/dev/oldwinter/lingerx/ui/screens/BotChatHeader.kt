@@ -76,20 +76,32 @@ internal fun BotChatHeader(
             restoreFocus = false
         }
     }
-    Row(
+    val canWrite = state.canWriteRoom(detail.roomId)
+    val leadingSlots = if (showBack) 1 else 0
+    val trailingSlots = (if (canWrite) 1 else 0) + (if (tabs.isNotEmpty()) 1 else 0)
+    val symmetricClearance = TownTheme.spacing.touchTarget * maxOf(leadingSlots, trailingSlots)
+    val titleStartClearance = if (TownTheme.adaptive.isNarrowCover) TownTheme.spacing.touchTarget * leadingSlots else symmetricClearance
+    val titleEndClearance = if (TownTheme.adaptive.isNarrowCover) TownTheme.spacing.touchTarget * trailingSlots else symmetricClearance
+    Box(
         Modifier
             .fillMaxWidth()
             .background(colors.canvasChat)
             .statusBarsPadding()
             .heightIn(min = 56.dp)
             .padding(horizontal = 4.dp),
-        verticalAlignment = Alignment.CenterVertically,
     ) {
-        if (showBack) BotButton(R.drawable.ic_town_back, R.string.chat_back_a11y) { vm.navigateBack() }
-        if (showBack && tabs.isNotEmpty() && !TownTheme.adaptive.isNarrowCover) Spacer(Modifier.width(48.dp))
+        if (showBack) {
+            BotButton(
+                icon = R.drawable.ic_town_back,
+                label = R.string.chat_back_a11y,
+                modifier = Modifier.align(Alignment.CenterStart),
+            ) { vm.navigateBack() }
+        }
         Column(
             Modifier
-                .weight(1f)
+                .align(Alignment.Center)
+                .fillMaxWidth()
+                .padding(start = titleStartClearance, end = titleEndClearance)
                 .heightIn(min = TownTheme.spacing.touchTarget)
                 .clickable(role = Role.Button) {
                     if (peer == null) vm.openRoomInspector(detail.roomId) else profileId = peer.id
@@ -113,38 +125,43 @@ internal fun BotChatHeader(
                 overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
             )
         }
-        if (state.canWriteRoom(detail.roomId)) {
-            BotButton(R.drawable.ic_town_more_horiz, R.string.chat_more_a11y, action = options)
-        } else {
-            Spacer(Modifier.width(48.dp))
-        }
-        if (tabs.isNotEmpty()) {
-            val label = stringResource(R.string.bot_open_sessions, tabs.size)
-            val badgeShape = RoundedCornerShape(7.dp)
-            Box(
-                Modifier
-                    .size(TownTheme.spacing.touchTarget)
-                    .focusRequester(focus)
-                    .clip(CircleShape)
-                    .clickable(role = Role.Button) { restoreFocus = true; drawer = true }
-                    .semantics { contentDescription = label },
-                contentAlignment = Alignment.Center,
+        if (canWrite || tabs.isNotEmpty()) {
+            Row(
+                modifier = Modifier.align(Alignment.CenterEnd),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                Box(
-                    Modifier
-                        .sizeIn(minWidth = 24.dp, minHeight = 24.dp)
-                        .clip(badgeShape)
-                        .background(colors.muted)
-                        .border(0.75.dp, colors.borderStrong, badgeShape)
-                        .padding(horizontal = 5.dp),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    androidx.compose.material3.Text(
-                        text = tabs.size.toString(),
-                        style = TownTheme.typography.badge.tabular().copy(fontWeight = FontWeight.SemiBold),
-                        color = colors.ink,
-                        maxLines = 1,
-                    )
+                if (canWrite) {
+                    BotButton(R.drawable.ic_town_more_horiz, R.string.chat_more_a11y, action = options)
+                }
+                if (tabs.isNotEmpty()) {
+                    val label = stringResource(R.string.bot_open_sessions, tabs.size)
+                    val badgeShape = RoundedCornerShape(7.dp)
+                    Box(
+                        Modifier
+                            .size(TownTheme.spacing.touchTarget)
+                            .focusRequester(focus)
+                            .clip(CircleShape)
+                            .clickable(role = Role.Button) { restoreFocus = true; drawer = true }
+                            .semantics { contentDescription = label },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Box(
+                            Modifier
+                                .sizeIn(minWidth = 24.dp, minHeight = 24.dp)
+                                .clip(badgeShape)
+                                .background(colors.muted)
+                                .border(0.75.dp, colors.borderStrong, badgeShape)
+                                .padding(horizontal = 5.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            androidx.compose.material3.Text(
+                                text = tabs.size.toString(),
+                                style = TownTheme.typography.badge.tabular().copy(fontWeight = FontWeight.SemiBold),
+                                color = colors.ink,
+                                maxLines = 1,
+                            )
+                        }
+                    }
                 }
             }
         }

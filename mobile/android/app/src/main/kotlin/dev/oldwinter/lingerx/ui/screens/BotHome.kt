@@ -1,6 +1,7 @@
 package dev.oldwinter.lingerx.ui.screens
 
 import androidx.compose.foundation.*
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.*
 import androidx.compose.foundation.shape.CircleShape
@@ -246,11 +247,18 @@ private fun ColumnScope.BotFeed(
                     horizontalArrangement = Arrangement.spacedBy(2.dp),
                 ) {
                     items(index.bots, key = { it.id }) { bot ->
+                        val tileInteraction = remember { MutableInteractionSource() }
+                        val tilePressedBg = rememberRowPressBackground(tileInteraction)
                         Column(
                             Modifier
                                 .width(84.dp)
                                 .clip(RoundedCornerShape(12.dp))
-                                .clickable(role = Role.Button) { showBot(bot) }
+                                .background(tilePressedBg)
+                                .clickable(
+                                    interactionSource = tileInteraction,
+                                    indication = null,
+                                    role = Role.Button,
+                                ) { showBot(bot) }
                                 .padding(vertical = 5.dp, horizontal = 4.dp),
                             horizontalAlignment = Alignment.CenterHorizontally,
                             verticalArrangement = Arrangement.spacedBy(6.dp),

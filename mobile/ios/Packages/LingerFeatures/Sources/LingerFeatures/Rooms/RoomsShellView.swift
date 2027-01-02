@@ -132,6 +132,7 @@ struct HubSessionRow: View {
     let hub: BotHub
     let room: RoomListItemDTO
     var showHost = false
+    var horizontalPadding: CGFloat? = nil
     var selectedBot: HubBot?
 
     var body: some View {
@@ -181,7 +182,7 @@ struct HubSessionRow: View {
                     }
                 }
             }
-            .padding(.horizontal, showHost ? 16 : 0)
+            .padding(.horizontal, horizontalPadding ?? (showHost ? 16 : 0))
             .contentShape(Rectangle())
         }
         .buttonStyle(TownRowPressButtonStyle())
@@ -567,12 +568,12 @@ private struct SessionsView: View {
 
     private func sessionRow(_ room: RoomListItemDTO, hub: BotHub, workspace: WorkspaceLease?, showDivider: Bool = false) -> some View {
         VStack(spacing: 0) {
-            HubSessionRow(store: store, hub: hub, room: room)
+            HubSessionRow(store: store, hub: hub, room: room, horizontalPadding: 16)
             if showDivider {
-                TownHairline(startInset: TownSpacing.rowIconWell + 12)
+                TownHairline(startInset: TownSpacing.rowDividerWellInset)
             }
         }
-            .listRowInsets(EdgeInsets(top: 0, leading: 16, bottom: 0, trailing: 16))
+            .listRowInsets(EdgeInsets())
             .listRowBackground(Color.clear).listRowSeparator(.hidden)
             .contextMenu { roomContextMenu(for: room, workspace: workspace) }
             .swipeActions(edge: .leading) {

@@ -1398,7 +1398,7 @@ public struct RoomChatView: View {
                         Text(TownTimestampFormatter.formatCompact(message.createdAt, justNowLabel: justNow))
                             .font(TownTypography.badge)
                             .monospacedDigit()
-                            .foregroundStyle(colors.inkSubtle)
+                            .foregroundStyle(colors.inkMuted)
                     }
                 }
             }
@@ -1526,7 +1526,7 @@ public struct RoomChatView: View {
                     Text(TownTimestampFormatter.formatCompact(message.createdAt, justNowLabel: justNow))
                         .font(TownTypography.badge)
                         .monospacedDigit()
-                        .foregroundStyle(colors.inkSubtle)
+                        .foregroundStyle(colors.inkMuted)
                         .padding(.trailing, 2)
                 }
             }
@@ -1546,9 +1546,9 @@ public struct RoomChatView: View {
                         .foregroundStyle(colors.inkSecondary)
                     if !message.createdAt.isEmpty {
                         Text(TownTimestampFormatter.formatCompact(message.createdAt, justNowLabel: justNow))
-                            .font(.system(size: 11))
+                            .font(TownTypography.badge)
                             .monospacedDigit()
-                            .foregroundStyle(colors.inkSubtle)
+                            .foregroundStyle(colors.inkMuted)
                     }
                 }
 

@@ -1,6 +1,7 @@
 package dev.oldwinter.lingerx.ui.screens
 
 import androidx.compose.foundation.*
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.*
 import androidx.compose.foundation.shape.CircleShape
@@ -199,10 +200,18 @@ internal fun ColumnScope.ActivityList(state: LingerUiState, vm: LingerAppViewMod
             if (events.isEmpty()) item { BotEmpty(if (unreadOnly) R.string.bot_no_unread else R.string.bot_no_activity) }
             itemsIndexed(events, key = { _, it -> "${it.source.roomId}:${it.source.messageId}" }) { idx, event ->
                 val label = stringResource(R.string.bot_unread)
+                val rowInteraction = remember { MutableInteractionSource() }
+                val rowPressedBg = rememberRowPressBackground(rowInteraction)
                 Row(
                     Modifier
                         .fillMaxWidth()
-                        .clickable {
+                        .heightIn(min = 56.dp)
+                        .background(rowPressedBg)
+                        .clickable(
+                            interactionSource = rowInteraction,
+                            indication = null,
+                            role = Role.Button,
+                        ) {
                             if (!state.core.demoMode && !state.canUseBotOperations()) {
                                 vm.openRoom(event.room.id, focusMessageId = event.source.messageId, sourceTab = RootTab.ACTIVITY)
                             } else vm.openSource(event.source, state)
@@ -236,7 +245,7 @@ internal fun ColumnScope.ActivityList(state: LingerUiState, vm: LingerAppViewMod
                             androidx.compose.material3.Text(
                                 text = formatCompactTimestamp(event.timestamp),
                                 style = TownTheme.typography.badge.tabular().copy(fontWeight = FontWeight.Normal),
-                                color = colors.inkSubtle,
+                                color = colors.inkMuted,
                                 maxLines = 1,
                             )
                         }
@@ -252,7 +261,7 @@ internal fun ColumnScope.ActivityList(state: LingerUiState, vm: LingerAppViewMod
                         androidx.compose.material3.Text(
                             text = event.room.title(),
                             style = TownTheme.typography.badge.copy(fontWeight = FontWeight.Normal),
-                            color = colors.inkSubtle,
+                            color = colors.inkMuted,
                             maxLines = 1,
                             overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
                         )

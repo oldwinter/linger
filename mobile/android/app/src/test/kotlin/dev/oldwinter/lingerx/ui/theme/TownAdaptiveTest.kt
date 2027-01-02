@@ -311,7 +311,52 @@ class TownAdaptiveTest {
     }
 
     @Test
-    fun composerPrimaryAction_resolvesVoiceSendAndStopStates() {
+    fun timestampInk_meetsWcagAAAcrossLightDarkAndOled() {
+        val oled = OledThemePolicy.resolveTownColors(darkTheme = true, oledTrueBlackEnabled = true)
+        val cases = listOf(
+            "Light" to (TownLightColors.inkMuted to listOf(
+                TownLightColors.canvasFlush, // #FDFDFC
+                Color(0xFFF8F8F6),
+                TownLightColors.canvasChat, // #FFFFFF
+                TownLightColors.rowPressed,
+            )),
+            "Dark" to (TownDarkColors.inkMuted to listOf(
+                TownDarkColors.canvasFlush, // #07080A
+                TownDarkColors.sidebar, // #0D0E11
+                TownDarkColors.surface, // #121316
+                TownDarkColors.rowPressed,
+            )),
+            "OLED" to (oled.inkMuted to listOf(
+                oled.canvasFlush, // #000000
+                oled.surface, // #0A0A0D
+                oled.rowPressed,
+            )),
+        )
+        for ((label, pair) in cases) {
+            val (ink, surfaces) = pair
+            for (surface in surfaces) {
+                val ratio = BotBubbleTheme.contrastRatio(ink, surface)
+                assertTrue("$label timestamp ink $ink on $surface has contrast $ratio (< 4.5)", ratio >= 4.5)
+            }
+        }
+        assertTrue(TownLightColors.rowPressed != TownLightColors.canvasFlush)
+        assertTrue(TownDarkColors.rowPressed != TownDarkColors.canvasFlush)
+        assertTrue(oled.rowPressed != oled.canvasFlush)
+    }
+
+    @Test
+    fun composerPrimaryAction_resolvesExclusiveVoiceSendAndStopStates() {
+        val stopModes = setOf(
+            ComposerPrimaryActionMode.STOP_IDLE,
+            ComposerPrimaryActionMode.STOPPING,
+            ComposerPrimaryActionMode.STOP_RETRY,
+        )
+        val sendOrVoiceModes = setOf(
+            ComposerPrimaryActionMode.SEND,
+            ComposerPrimaryActionMode.VOICE,
+        )
+
+        // Without stop control, trailing slot switches strictly between VOICE and SEND.
         assertEquals(
             ComposerPrimaryActionMode.VOICE,
             resolveComposerPrimaryAction(canSend = false, hasStopControl = false, stopPhase = null),
@@ -320,17 +365,31 @@ class TownAdaptiveTest {
             ComposerPrimaryActionMode.SEND,
             resolveComposerPrimaryAction(canSend = true, hasStopControl = false, stopPhase = null),
         )
-        assertEquals(
-            ComposerPrimaryActionMode.STOP_IDLE,
-            resolveComposerPrimaryAction(canSend = true, hasStopControl = true, stopPhase = RunStopPhase.IDLE),
-        )
-        assertEquals(
-            ComposerPrimaryActionMode.STOPPING,
-            resolveComposerPrimaryAction(canSend = false, hasStopControl = true, stopPhase = RunStopPhase.STOPPING),
-        )
-        assertEquals(
-            ComposerPrimaryActionMode.STOP_RETRY,
-            resolveComposerPrimaryAction(canSend = false, hasStopControl = true, stopPhase = RunStopPhase.RETRY_REQUIRED),
-        )
+
+        // With active stop control (bare onStop or active RunStopPhase), Stop exclusively replaces Send/Voice.
+        for (canSend in listOf(false, true)) {
+            val bareStop = resolveComposerPrimaryAction(canSend = canSend, hasStopControl = true, stopPhase = null)
+            assertEquals(ComposerPrimaryActionMode.STOP_IDLE, bareStop)
+            assertTrue(bareStop in stopModes)
+            assertFalse(bareStop in sendOrVoiceModes)
+
+            val idleStop = resolveComposerPrimaryAction(canSend = canSend, hasStopControl = true, stopPhase = RunStopPhase.IDLE)
+            assertEquals(ComposerPrimaryActionMode.STOP_IDLE, idleStop)
+            assertTrue(idleStop in stopModes)
+
+            val stopping = resolveComposerPrimaryAction(canSend = canSend, hasStopControl = true, stopPhase = RunStopPhase.STOPPING)
+            assertEquals(ComposerPrimaryActionMode.STOPPING, stopping)
+            assertTrue(stopping in stopModes)
+
+            val retry = resolveComposerPrimaryAction(canSend = canSend, hasStopControl = true, stopPhase = RunStopPhase.RETRY_REQUIRED)
+            assertEquals(ComposerPrimaryActionMode.STOP_RETRY, retry)
+            assertTrue(retry in stopModes)
+
+            // Once STOPPED, trailing slot cleanly returns exclusively to SEND or VOICE.
+            val afterStopped = resolveComposerPrimaryAction(canSend = canSend, hasStopControl = true, stopPhase = RunStopPhase.STOPPED)
+            assertEquals(if (canSend) ComposerPrimaryActionMode.SEND else ComposerPrimaryActionMode.VOICE, afterStopped)
+            assertTrue(afterStopped in sendOrVoiceModes)
+            assertFalse(afterStopped in stopModes)
+        }
     }
 }

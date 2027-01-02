@@ -17,6 +17,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -1086,7 +1087,11 @@ private fun FlushRoomRow(
     onLongClick: () -> Unit,
 ) {
     val colors = TownTheme.colors
-    val rowBg = if (selected) colors.selectedRow else colors.canvasFlush
+    val interactionSource = remember { MutableInteractionSource() }
+    val rowBg = rememberRowPressBackground(
+        interactionSource = interactionSource,
+        baseColor = if (selected) colors.selectedRow else colors.canvasFlush,
+    )
     val hasUnread = room.unreadMessageCount > 0L
     val previewText = when {
         hidePreview -> room.description.orEmpty()
@@ -1120,6 +1125,8 @@ private fun FlushRoomRow(
                 .fillMaxWidth()
                 .heightIn(min = 64.dp)
                 .combinedClickable(
+                    interactionSource = interactionSource,
+                    indication = null,
                     role = Role.Button,
                     onClick = onClick,
                     onLongClickLabel = stringResource(R.string.participation_actions_title),
@@ -1170,7 +1177,7 @@ private fun FlushRoomRow(
                         justNowLabel = justNowLabel,
                     ),
                     style = TownTheme.typography.badge.tabular().copy(fontWeight = FontWeight.Normal),
-                    color = colors.inkSubtle,
+                    color = colors.inkMuted,
                     maxLines = 1,
                 )
             }
@@ -1192,7 +1199,7 @@ private fun FlushRoomRow(
                     Text(
                         text = stringResource(R.string.participation_left_label),
                         style = TownTheme.typography.badge,
-                        color = colors.inkSubtle,
+                        color = colors.inkMuted,
                         maxLines = 1,
                     )
                 }

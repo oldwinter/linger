@@ -293,109 +293,110 @@ fun DesktopMinimalComposer(
                 )
             }
 
-            if (stopControl != null) {
-                when (stopControl.phase) {
-                    RunStopPhase.STOPPING -> {
-                        val stoppingA11y = stringResource(R.string.run_stop_stopping_a11y)
+            val primaryAction = resolveComposerPrimaryAction(
+                canSend = canSend,
+                hasStopControl = stopControl != null || onStop != null,
+                stopPhase = stopControl?.phase,
+            )
+            when (primaryAction) {
+                ComposerPrimaryActionMode.STOPPING -> {
+                    val stoppingA11y = stringResource(R.string.run_stop_stopping_a11y)
+                    Box(
+                        modifier = Modifier
+                            .size(TownTheme.spacing.touchTarget)
+                            .clip(CircleShape)
+                            .semantics {
+                                contentDescription = stoppingA11y
+                            },
+                        contentAlignment = Alignment.Center,
+                    ) {
                         Box(
                             modifier = Modifier
-                                .size(TownTheme.spacing.touchTarget)
+                                .size(36.dp)
                                 .clip(CircleShape)
-                                .semantics {
-                                    contentDescription = stoppingA11y
-                                },
+                                .background(colors.ink.copy(alpha = 0.65f)),
                             contentAlignment = Alignment.Center,
                         ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(36.dp)
-                                    .clip(CircleShape)
-                                    .background(colors.ink.copy(alpha = 0.65f)),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(15.dp),
-                                    strokeWidth = 2.dp,
-                                    color = colors.onPrimary,
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(15.dp),
+                                strokeWidth = 2.dp,
+                                color = colors.onPrimary,
+                            )
+                        }
+                    }
+                }
+                ComposerPrimaryActionMode.STOP_RETRY -> {
+                    val retryEnabled = stopControl?.enabled ?: true
+                    ComposerCircleButton(
+                        iconRes = R.drawable.ic_town_stop,
+                        contentDescription = stringResource(R.string.run_stop_retry_a11y),
+                        containerColor = if (retryEnabled) colors.danger else colors.danger.copy(alpha = 0.45f),
+                        tint = colors.onFill,
+                        enabled = retryEnabled,
+                        onClick = { stopControl?.onRetryStop?.invoke() ?: onStop?.invoke() },
+                    )
+                }
+                ComposerPrimaryActionMode.STOP_IDLE -> {
+                    val stopEnabled = stopControl?.enabled ?: true
+                    ComposerCircleButton(
+                        iconRes = R.drawable.ic_town_stop,
+                        contentDescription = stringResource(R.string.bot_stop),
+                        containerColor = if (stopEnabled) colors.ink else colors.ink.copy(alpha = 0.45f),
+                        tint = colors.onPrimary,
+                        enabled = stopEnabled,
+                        onClick = { stopControl?.onRequestStop?.invoke() ?: onStop?.invoke() },
+                    )
+                }
+                ComposerPrimaryActionMode.SEND,
+                ComposerPrimaryActionMode.VOICE,
+                -> {
+                    val isSend = primaryAction == ComposerPrimaryActionMode.SEND
+                    Box(
+                        modifier = Modifier
+                            .size(TownTheme.spacing.touchTarget)
+                            .clip(CircleShape)
+                            .clickable(role = Role.Button) {
+                                haptics?.tick()
+                                if (isSend) onSend() else onStartVoice()
+                            },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(36.dp)
+                                .clip(CircleShape)
+                                .background(if (isSend) colors.composerSendBg else colors.composerActionBg)
+                                .then(
+                                    if (isSend) {
+                                        Modifier
+                                    } else {
+                                        Modifier.border(TownTheme.spacing.hairline, colors.borderHairline, CircleShape)
+                                    },
+                                ),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            AnimatedContent(
+                                targetState = isSend,
+                                transitionSpec = {
+                                    if (reduceMotion) {
+                                        fadeIn(tween(60)).togetherWith(fadeOut(tween(60)))
+                                    } else {
+                                        (fadeIn(tween(130)) + scaleIn(initialScale = 0.84f, animationSpec = tween(130)))
+                                            .togetherWith(fadeOut(tween(100)) + scaleOut(targetScale = 0.84f, animationSpec = tween(100)))
+                                    }
+                                },
+                                label = "composer_primary_action",
+                            ) { sending ->
+                                TownIcon(
+                                    resId = if (sending) R.drawable.ic_town_send_up else R.drawable.ic_town_mic,
+                                    contentDescription = stringResource(
+                                        if (sending) R.string.chat_send_a11y else R.string.chat_voice_a11y,
+                                    ),
+                                    size = 16.dp,
+                                    tint = if (sending) colors.composerSendInk else colors.ink,
                                 )
                             }
                         }
-                    }
-                    RunStopPhase.RETRY_REQUIRED -> {
-                        ComposerCircleButton(
-                            iconRes = R.drawable.ic_town_stop,
-                            contentDescription = stringResource(R.string.run_stop_retry_a11y),
-                            containerColor = if (stopControl.enabled) colors.danger else colors.danger.copy(alpha = 0.45f),
-                            tint = colors.onFill,
-                            enabled = stopControl.enabled,
-                            onClick = stopControl.onRetryStop,
-                        )
-                    }
-                    RunStopPhase.IDLE -> {
-                        ComposerCircleButton(
-                            iconRes = R.drawable.ic_town_stop,
-                            contentDescription = stringResource(R.string.bot_stop),
-                            containerColor = if (stopControl.enabled) colors.ink else colors.ink.copy(alpha = 0.45f),
-                            tint = colors.onPrimary,
-                            enabled = stopControl.enabled,
-                            onClick = stopControl.onRequestStop,
-                        )
-                    }
-                    RunStopPhase.STOPPED -> Unit
-                }
-            } else if (onStop != null) {
-                ComposerCircleButton(
-                    iconRes = R.drawable.ic_town_stop,
-                    contentDescription = stringResource(R.string.bot_stop),
-                    containerColor = colors.ink,
-                    tint = colors.onPrimary,
-                    onClick = onStop,
-                )
-            }
-            Box(
-                modifier = Modifier
-                    .size(TownTheme.spacing.touchTarget)
-                    .clip(CircleShape)
-                    .clickable(role = Role.Button) {
-                        haptics?.tick()
-                        if (canSend) onSend() else onStartVoice()
-                    },
-                contentAlignment = Alignment.Center,
-            ) {
-                Box(
-                    modifier = Modifier
-                        .size(36.dp)
-                        .clip(CircleShape)
-                        .background(if (canSend) colors.composerSendBg else colors.composerActionBg)
-                        .then(
-                            if (canSend) {
-                                Modifier
-                            } else {
-                                Modifier.border(TownTheme.spacing.hairline, colors.borderHairline, CircleShape)
-                            },
-                        ),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    AnimatedContent(
-                        targetState = canSend,
-                        transitionSpec = {
-                            if (reduceMotion) {
-                                fadeIn(tween(60)).togetherWith(fadeOut(tween(60)))
-                            } else {
-                                (fadeIn(tween(130)) + scaleIn(initialScale = 0.84f, animationSpec = tween(130)))
-                                    .togetherWith(fadeOut(tween(100)) + scaleOut(targetScale = 0.84f, animationSpec = tween(100)))
-                            }
-                        },
-                        label = "composer_primary_action",
-                    ) { sending ->
-                        TownIcon(
-                            resId = if (sending) R.drawable.ic_town_send_up else R.drawable.ic_town_mic,
-                            contentDescription = stringResource(
-                                if (sending) R.string.chat_send_a11y else R.string.chat_voice_a11y,
-                            ),
-                            size = 16.dp,
-                            tint = if (sending) colors.composerSendInk else colors.ink,
-                        )
                     }
                 }
             }
@@ -445,19 +446,26 @@ private fun RunStopStatusStrip(stopControl: RoomStopControlState) {
             val haptics = TownTheme.haptics
             Box(
                 modifier = Modifier
+                    .heightIn(min = TownTheme.spacing.touchTarget)
                     .clip(RoundedCornerShape(12.dp))
-                    .background(if (stopControl.enabled) colors.danger else colors.danger.copy(alpha = 0.45f))
                     .clickable(enabled = stopControl.enabled, role = Role.Button) {
                         haptics?.confirm()
                         stopControl.onRetryStop()
-                    }
-                    .padding(horizontal = 10.dp, vertical = 5.dp),
+                    },
+                contentAlignment = Alignment.Center,
             ) {
-                Text(
-                    text = stringResource(R.string.run_stop_retry_action),
-                    style = TownTheme.typography.badge,
-                    color = Color.White,
-                )
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(if (stopControl.enabled) colors.danger else colors.danger.copy(alpha = 0.45f))
+                        .padding(horizontal = 10.dp, vertical = 5.dp),
+                ) {
+                    Text(
+                        text = stringResource(R.string.run_stop_retry_action),
+                        style = TownTheme.typography.badge,
+                        color = Color.White,
+                    )
+                }
             }
         }
     }

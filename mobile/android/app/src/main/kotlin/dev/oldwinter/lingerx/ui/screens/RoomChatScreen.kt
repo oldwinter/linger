@@ -799,7 +799,7 @@ fun RoomChatScreen(
                                 if (showTimeDivider && receipt != null) {
                                     Box(Modifier.fillMaxWidth().padding(vertical = 6.dp), contentAlignment = Alignment.Center) {
                                         Text(formatCompactTimestamp(msg.createdAt, justNowLabel = justNowLabel),
-                                            style = TownTheme.typography.badge.tabular(), color = colors.inkSubtle)
+                                            style = TownTheme.typography.badge.tabular(), color = colors.inkMuted)
                                     }
                                 }
                                 when {
@@ -939,6 +939,7 @@ fun RoomChatScreen(
                         val pillShape = TownTheme.shapes.pill
                         Box(
                             modifier = Modifier
+                                .widthIn(min = TownTheme.spacing.touchTarget)
                                 .heightIn(min = TownTheme.spacing.touchTarget)
                                 .clip(pillShape)
                                 .clickable(
@@ -1918,7 +1919,7 @@ private fun OwnMessageBubble(
                         fontWeight = FontWeight.Normal,
                         fontSize = 10.5.sp,
                     ),
-                    color = colors.inkSubtle,
+                    color = colors.inkMuted,
                     modifier = Modifier.padding(end = 2.dp),
                 )
             }
@@ -1988,7 +1989,7 @@ private fun PeerMessageRow(
                                 fontWeight = FontWeight.Normal,
                                 fontSize = 11.sp,
                             ),
-                            color = colors.inkSubtle,
+                            color = colors.inkMuted,
                         )
                     }
                 }
@@ -2154,7 +2155,7 @@ fun InlineApprovalMessageRow(
                         fontWeight = FontWeight.Normal,
                         fontSize = 11.sp,
                     ),
-                    color = colors.inkSubtle,
+                    color = colors.inkMuted,
                 )
             }
 
@@ -2339,7 +2340,7 @@ private fun DirectReplyRecoveryBanner(
                 ) {
                     Box(
                         modifier = Modifier
-                            .heightIn(min = 36.dp)
+                            .heightIn(min = TownTheme.spacing.touchTarget)
                             .clip(TownTheme.shapes.control)
                             .border(1.dp, colors.borderHairline, TownTheme.shapes.control)
                             .clickable(role = Role.Button) {
@@ -2356,7 +2357,7 @@ private fun DirectReplyRecoveryBanner(
                     }
                     Box(
                         modifier = Modifier
-                            .heightIn(min = 36.dp)
+                            .heightIn(min = TownTheme.spacing.touchTarget)
                             .clip(TownTheme.shapes.control)
                             .border(1.dp, colors.borderHairline, TownTheme.shapes.control)
                             .clickable(role = Role.Button, onClick = onDiscard)
@@ -2389,7 +2390,7 @@ private fun DirectReplyRecoveryBanner(
                 ) {
                     Box(
                         modifier = Modifier
-                            .heightIn(min = 36.dp)
+                            .heightIn(min = TownTheme.spacing.touchTarget)
                             .clip(TownTheme.shapes.control)
                             .border(1.dp, colors.borderHairline, TownTheme.shapes.control)
                             .clickable(role = Role.Button, onClick = onDiscard)
@@ -2404,7 +2405,7 @@ private fun DirectReplyRecoveryBanner(
                     }
                     Box(
                         modifier = Modifier
-                            .heightIn(min = 36.dp)
+                            .heightIn(min = TownTheme.spacing.touchTarget)
                             .clip(TownTheme.shapes.control)
                             .background(colors.bubbleOwn)
                             .clickable(role = Role.Button, onClick = onConfirmSend)

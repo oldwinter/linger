@@ -1,6 +1,10 @@
 package dev.oldwinter.lingerx.ui.screens
 
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.*
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.*
 import androidx.compose.foundation.shape.CircleShape
@@ -36,6 +40,26 @@ import dev.oldwinter.lingerx.ui.theme.tabular
 internal val LocalBotWorkspace = staticCompositionLocalOf { BotWorkspace() }
 
 internal val requestOrange @Composable get() = TownTheme.colors.needsYouInk
+
+/**
+ * Tactile pressed-row background wash mirroring iOS `TownRowPressButtonStyle` using
+ * `TownTheme.colors.rowPressed` and respecting reduced-motion power preferences.
+ */
+@Composable
+internal fun rememberRowPressBackground(
+    interactionSource: MutableInteractionSource,
+    baseColor: Color = Color.Transparent,
+): Color {
+    val pressed by interactionSource.collectIsPressedAsState()
+    val target = if (pressed) TownTheme.colors.rowPressed else baseColor
+    if (TownTheme.powerState.reduceMotion) return target
+    val animated by animateColorAsState(
+        targetValue = target,
+        animationSpec = tween(durationMillis = 120),
+        label = "town_row_pressed",
+    )
+    return animated
+}
 
 @Composable
 internal fun BotText(
@@ -186,14 +210,21 @@ internal fun BotSection(title: String, count: Int, open: Boolean = true, total: 
     val colors = TownTheme.colors
     val haptics = TownTheme.haptics
     val state = stringResource(if (open) R.string.bot_expanded else R.string.bot_collapsed)
+    val sectionInteraction = remember { MutableInteractionSource() }
+    val sectionBg = if (toggle != null) rememberRowPressBackground(sectionInteraction) else Color.Transparent
     Row(
         Modifier
             .fillMaxWidth()
+            .background(sectionBg)
             .then(
                 if (toggle != null) {
                     Modifier
                         .semantics { stateDescription = state }
-                        .clickable(role = Role.Button) {
+                        .clickable(
+                            interactionSource = sectionInteraction,
+                            indication = null,
+                            role = Role.Button,
+                        ) {
                             haptics?.tick()
                             toggle()
                         }
@@ -201,7 +232,7 @@ internal fun BotSection(title: String, count: Int, open: Boolean = true, total: 
                     Modifier
                 },
             )
-            .heightIn(min = 44.dp)
+            .heightIn(min = if (toggle != null) TownTheme.spacing.touchTarget else 44.dp)
             .padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(7.dp),
@@ -224,7 +255,7 @@ internal fun BotSection(title: String, count: Int, open: Boolean = true, total: 
             Text(
                 text = count.toString(),
                 style = TownTheme.typography.meta.tabular(),
-                color = colors.inkSubtle,
+                color = colors.inkMuted,
                 maxLines = 1,
             )
         }
@@ -264,10 +295,24 @@ internal fun BotRow(
     click: (() -> Unit)? = null,
 ) {
     val colors = TownTheme.colors
+    val interactionSource = remember { MutableInteractionSource() }
+    val pressedBg = if (click != null) rememberRowPressBackground(interactionSource) else Color.Transparent
     Row(
         modifier
             .fillMaxWidth()
-            .then(if (click == null) Modifier else Modifier.clickable(role = Role.Button, onClick = click))
+            .background(pressedBg)
+            .then(
+                if (click == null) {
+                    Modifier
+                } else {
+                    Modifier.clickable(
+                        interactionSource = interactionSource,
+                        indication = null,
+                        role = Role.Button,
+                        onClick = click,
+                    )
+                },
+            )
             .heightIn(min = 56.dp)
             .padding(horizontal = 16.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -301,7 +346,7 @@ internal fun BotRow(
                     Text(
                         text = formatCompactTimestamp(time),
                         style = TownTheme.typography.badge.tabular().copy(fontWeight = FontWeight.Normal),
-                        color = colors.inkSubtle,
+                        color = colors.inkMuted,
                         maxLines = 1,
                     )
                 }
@@ -327,7 +372,7 @@ internal fun BotRow(
                 Text(
                     text = contextLine,
                     style = TownTheme.typography.badge.copy(fontWeight = FontWeight.Normal),
-                    color = colors.inkSubtle,
+                    color = colors.inkMuted,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
@@ -357,9 +402,20 @@ internal fun RequestRow(
         time = request.createdAt,
         boldTitle = true,
         leading = {
-            if (showBot != null && bot != null) BotFace(bot.id, 44.dp, modifier = Modifier
-                .semantics { contentDescription = bot.name }.clickable(role = Role.Button) { showBot(bot) })
-            else BotFace(who.id, 40.dp)
+            if (showBot != null && bot != null) {
+                Box(
+                    Modifier
+                        .size(TownTheme.spacing.touchTarget)
+                        .clip(CircleShape)
+                        .semantics { contentDescription = bot.name }
+                        .clickable(role = Role.Button) { showBot(bot) },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    BotFace(bot.id, 40.dp)
+                }
+            } else {
+                BotFace(who.id, 40.dp)
+            }
         },
         trailing = if (showBot == null || bot == null) null else {
             { BotNeedsYouPill(count = bot.requests.size) }
@@ -390,7 +446,7 @@ internal fun BotSegments(labels: List<Int>, active: Int, onSelect: (Int) -> Unit
             Box(
                 Modifier
                     .weight(1f)
-                    .heightIn(min = 42.dp)
+                    .heightIn(min = TownTheme.spacing.touchTarget)
                     .clip(thumbShape)
                     .background(if (isSelected) colors.surfaceElevated else Color.Transparent)
                     .then(
@@ -466,8 +522,22 @@ internal fun RowScope.BotSearch(value: String, label: Int, onValue: (String) -> 
 @Composable
 internal fun BotExpand(count: Int, expanded: Boolean, flip: () -> Unit) {
     if (count <= 3) return
-    Box(Modifier.fillMaxWidth().heightIn(min = TownTheme.spacing.touchTarget).clickable(role = Role.Button, onClick = flip).padding(horizontal = 16.dp),
-        contentAlignment = Alignment.CenterStart) {
+    val interactionSource = remember { MutableInteractionSource() }
+    val pressedBg = rememberRowPressBackground(interactionSource)
+    Box(
+        Modifier
+            .fillMaxWidth()
+            .background(pressedBg)
+            .heightIn(min = TownTheme.spacing.touchTarget)
+            .clickable(
+                interactionSource = interactionSource,
+                indication = null,
+                role = Role.Button,
+                onClick = flip,
+            )
+            .padding(horizontal = 16.dp),
+        contentAlignment = Alignment.CenterStart,
+    ) {
         Text(
             text = if (expanded) stringResource(R.string.bot_less) else stringResource(R.string.bot_more, count),
             style = TownTheme.typography.button,

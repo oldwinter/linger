@@ -189,7 +189,7 @@ struct HubTime: View {
                 .environment(\.locale, language.locale)
                 .font(TownTypography.badge)
                 .monospacedDigit()
-                .foregroundStyle(colors.inkSubtle)
+                .foregroundStyle(colors.inkMuted)
                 .lineLimit(1)
                 .fixedSize(horizontal: true, vertical: false)
         }
@@ -243,7 +243,7 @@ struct HubLines: View {
             if let source, !source.isEmpty {
                 Text(source)
                     .font(TownTypography.badge)
-                    .foregroundStyle(colors.inkSubtle)
+                    .foregroundStyle(colors.inkMuted)
                     .lineLimit(1)
             }
         }
@@ -356,7 +356,7 @@ struct HubDisclosure: View {
                 Text(count.formatted())
                     .font(TownTypography.meta)
                     .monospacedDigit()
-                    .foregroundStyle(colors.inkSubtle)
+                    .foregroundStyle(colors.inkMuted)
                 Spacer()
                 TownIcon(expanded ? .townChevronDown : .townChevronRight, size: 13, tint: colors.inkSubtle)
             }

@@ -172,7 +172,7 @@ struct FeedView: View {
                     Text(count.formatted())
                         .font(TownTypography.meta)
                         .monospacedDigit()
-                        .foregroundStyle(colors.inkSubtle)
+                        .foregroundStyle(colors.inkMuted)
                 }
             }
         }

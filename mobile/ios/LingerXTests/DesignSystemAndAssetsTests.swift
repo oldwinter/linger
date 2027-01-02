@@ -127,7 +127,46 @@ final class DesignSystemAndAssetsTests: XCTestCase {
         XCTAssertGreaterThan(TownChatRhythm.turnGap, TownChatRhythm.groupedGap)
     }
 
+    func testTimestampInkMeetsWcagAAAcrossLightAndDark() {
+        func rgb(_ color: Color) -> (Int, Int, Int) {
+            let resolved = color.resolve(in: EnvironmentValues())
+            return (
+                Int((resolved.red * 255).rounded()),
+                Int((resolved.green * 255).rounded()),
+                Int((resolved.blue * 255).rounded())
+            )
+        }
+
+        let lightSurfaces: [(String, Color)] = [
+            ("canvasFlush #FDFDFC", TownColors.light.canvasFlush),
+            ("warm paper #F8F8F6", Color(sRGBHex: 0xF8F8F6)),
+            ("canvasChat #FFFFFF", TownColors.light.canvasChat),
+            ("rowPressed #F0F0EA", TownColors.light.rowPressed),
+        ]
+        for (name, bg) in lightSurfaces {
+            let ratio = BotBubbleTheme.contrastRatio(bg: rgb(bg), fg: rgb(TownColors.light.inkMuted))
+            XCTAssertGreaterThanOrEqual(ratio, 4.5, "Light timestamp inkMuted on \(name) contrast \(ratio) < 4.5")
+        }
+
+        let darkSurfaces: [(String, Color)] = [
+            ("canvasFlush #07080A", TownColors.dark.canvasFlush),
+            ("sidebar #0D0E11", TownColors.dark.sidebar),
+            ("surface #121316", TownColors.dark.surface),
+            ("rowPressed #191B20", TownColors.dark.rowPressed),
+        ]
+        for (name, bg) in darkSurfaces {
+            let ratio = BotBubbleTheme.contrastRatio(bg: rgb(bg), fg: rgb(TownColors.dark.inkMuted))
+            XCTAssertGreaterThanOrEqual(ratio, 4.5, "Dark timestamp inkMuted on \(name) contrast \(ratio) < 4.5")
+        }
+
+        XCTAssertNotEqual(TownColors.light.rowPressed, TownColors.light.canvasFlush)
+        XCTAssertNotEqual(TownColors.dark.rowPressed, TownColors.dark.canvasFlush)
+    }
+
     func testComposerPrimaryActionResolution() {
+        let stopModes: Set<ComposerPrimaryAction> = [.stopIdle, .stopping, .stopRetry]
+        let idleModes: Set<ComposerPrimaryAction> = [.voice, .send]
+
         XCTAssertEqual(
             ComposerPrimaryAction.resolve(canSend: false, isStreaming: false, stopPhase: .idle),
             .voice
@@ -136,17 +175,26 @@ final class DesignSystemAndAssetsTests: XCTestCase {
             ComposerPrimaryAction.resolve(canSend: true, isStreaming: false, stopPhase: .idle),
             .send
         )
-        XCTAssertEqual(
-            ComposerPrimaryAction.resolve(canSend: true, isStreaming: true, stopPhase: .idle),
-            .stopIdle
-        )
-        XCTAssertEqual(
-            ComposerPrimaryAction.resolve(canSend: false, isStreaming: true, stopPhase: .stopping),
-            .stopping
-        )
-        XCTAssertEqual(
-            ComposerPrimaryAction.resolve(canSend: false, isStreaming: true, stopPhase: .retryRequired),
-            .stopRetry
-        )
+
+        // When streaming, Stop states exclusively replace Send/Voice regardless of draft readiness.
+        for canSend in [false, true] {
+            let idle = ComposerPrimaryAction.resolve(canSend: canSend, isStreaming: true, stopPhase: .idle)
+            XCTAssertEqual(idle, .stopIdle)
+            XCTAssertTrue(stopModes.contains(idle))
+            XCTAssertFalse(idleModes.contains(idle))
+
+            let stopping = ComposerPrimaryAction.resolve(canSend: canSend, isStreaming: true, stopPhase: .stopping)
+            XCTAssertEqual(stopping, .stopping)
+            XCTAssertTrue(stopModes.contains(stopping))
+
+            let retry = ComposerPrimaryAction.resolve(canSend: canSend, isStreaming: true, stopPhase: .retryRequired)
+            XCTAssertEqual(retry, .stopRetry)
+            XCTAssertTrue(stopModes.contains(retry))
+
+            let notStreaming = ComposerPrimaryAction.resolve(canSend: canSend, isStreaming: false, stopPhase: .stopped)
+            XCTAssertEqual(notStreaming, canSend ? .send : .voice)
+            XCTAssertTrue(idleModes.contains(notStreaming))
+            XCTAssertFalse(stopModes.contains(notStreaming))
+        }
     }
 }
