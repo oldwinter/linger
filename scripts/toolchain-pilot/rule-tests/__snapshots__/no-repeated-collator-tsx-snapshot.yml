@@ -1,0 +1,36 @@
+id: no-repeated-collator-tsx
+snapshots:
+  "export function List({ items }: { items: string[] }) {\n  const sorted = items.sort((a, b) =>\n    a.localeCompare(b, \"en\", { numeric: true }),\n  );\n  return <div>{sorted.join(\",\")}</div>;\n}\n":
+    labels:
+      - source: 'a.localeCompare(b, "en", { numeric: true })'
+        style: primary
+        start: 97
+        end: 140
+      - source: sort
+        style: secondary
+        start: 78
+        end: 82
+      - source: items.sort
+        style: secondary
+        start: 72
+        end: 82
+      - source: |-
+          items.sort((a, b) =>
+              a.localeCompare(b, "en", { numeric: true }),
+            )
+        style: secondary
+        start: 72
+        end: 145
+      - source: |-
+          ((a, b) =>
+              a.localeCompare(b, "en", { numeric: true }),
+            )
+        style: secondary
+        start: 82
+        end: 145
+      - source: |-
+          (a, b) =>
+              a.localeCompare(b, "en", { numeric: true })
+        style: secondary
+        start: 83
+        end: 140

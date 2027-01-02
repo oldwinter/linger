@@ -1,0 +1,16 @@
+id: no-zero-arg-zustand-store-tsx
+snapshots:
+  "export function Badge() {\n  const { unreadCount } = useRoomStore();\n  return <span>{unreadCount}</span>;\n}\n":
+    labels:
+      - source: useRoomStore()
+        style: primary
+        start: 52
+        end: 66
+      - source: useRoomStore
+        style: secondary
+        start: 52
+        end: 64
+      - source: ()
+        style: secondary
+        start: 64
+        end: 66

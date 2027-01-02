@@ -1,0 +1,59 @@
+id: no-zero-arg-zustand-store
+valid:
+  - |
+    const count = useSessionStore((state) => state.count);
+  - |
+    const ctxStore = useResolvedStore();
+  - |
+    const scoped = useContextThemeStore();
+  - |
+    export function useSessionStore() {
+      return { count: 0 };
+    }
+  - |
+    export interface StoreRegistry {
+      useSessionStore(): { count: number };
+    }
+  - |
+    export type StoreHooks = {
+      useRoomStore(): void;
+    };
+  - |
+    class StoreAdapter {
+      useRoomStore() {
+        return null;
+      }
+    }
+  - |
+    // Avoid useSessionStore() in production components.
+    const doc = "useRoomStore()";
+invalid:
+  - |
+    const store = useSessionStore();
+  - |
+    const { pendingAsk } = useDeepLinkStore();
+  - |
+    const state = cond ? useRoomStore() : fallback;
+---
+id: no-zero-arg-zustand-store-tsx
+valid:
+  - |
+    export function Badge() {
+      const count = useRoomStore((s) => s.unreadCount);
+      return <span>{count}</span>;
+    }
+  - |
+    export function Panel() {
+      const ctx = useResolvedStore();
+      return <span>{String(ctx)}</span>;
+    }
+  - |
+    export function usePanelStore() {
+      return { open: false };
+    }
+invalid:
+  - |
+    export function Badge() {
+      const { unreadCount } = useRoomStore();
+      return <span>{unreadCount}</span>;
+    }

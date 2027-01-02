@@ -11,6 +11,7 @@
     "start": "node static-host.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "lint": "node ../../scripts/lint-web.mjs --max-warnings=0",
+    "pilot:toolchain": "node ../../scripts/toolchain-pilot/run-web-pilot.mjs",
     "test": "node ../../scripts/run-with-env.mjs NODE_OPTIONS=--no-experimental-webstorage -- node ./node_modules/vitest/vitest.mjs run --config vitest.config.ts",
     "test:build": "vitest run --config vitest.build.config.ts",
     "audit:buttons": "node --import tsx scripts/ui-button-audit.ts",
@@ -91,6 +92,7 @@
     "yjs": "13.6.31"
   },
   "devDependencies": {
+    "@ast-grep/cli": "0.51.4",
     "@testing-library/dom": "10.4.1",
     "@testing-library/jest-dom": "6.9.1",
     "@testing-library/react": "16.3.2",
@@ -105,8 +107,10 @@
     "fake-indexeddb": "6.2.5",
     "fast-check": "4.11.0",
     "jsdom": "29.1.1",
+    "knip": "6.58.0",
     "micromark-util-types": "2.0.2",
     "motion-utils": "^13.0.0",
+    "oxlint": "1.99.0",
     "typescript": "6.0.3",
     "vite": "8.1.5",
     "vitest": "4.1.9"

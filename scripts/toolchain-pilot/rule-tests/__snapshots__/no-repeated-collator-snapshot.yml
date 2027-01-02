@@ -1,0 +1,115 @@
+id: no-repeated-collator
+snapshots:
+  "items.sort((a, b) => a.id.localeCompare(b.id, undefined, { numeric: true }));\n":
+    labels:
+      - source: "a.id.localeCompare(b.id, undefined, { numeric: true })"
+        style: primary
+        start: 21
+        end: 75
+      - source: sort
+        style: secondary
+        start: 6
+        end: 10
+      - source: items.sort
+        style: secondary
+        start: 0
+        end: 10
+      - source: "items.sort((a, b) => a.id.localeCompare(b.id, undefined, { numeric: true }))"
+        style: secondary
+        start: 0
+        end: 76
+      - source: "((a, b) => a.id.localeCompare(b.id, undefined, { numeric: true }))"
+        style: secondary
+        start: 10
+        end: 76
+      - source: "(a, b) => a.id.localeCompare(b.id, undefined, { numeric: true })"
+        style: secondary
+        start: 11
+        end: 75
+  "items.sort((a, b) => new Intl.Collator(\"en\").compare(a, b));\n":
+    labels:
+      - source: new Intl.Collator("en")
+        style: primary
+        start: 21
+        end: 44
+      - source: sort
+        style: secondary
+        start: 6
+        end: 10
+      - source: items.sort
+        style: secondary
+        start: 0
+        end: 10
+      - source: items.sort((a, b) => new Intl.Collator("en").compare(a, b))
+        style: secondary
+        start: 0
+        end: 59
+      - source: ((a, b) => new Intl.Collator("en").compare(a, b))
+        style: secondary
+        start: 10
+        end: 59
+      - source: (a, b) => new Intl.Collator("en").compare(a, b)
+        style: secondary
+        start: 11
+        end: 58
+  "items.toSorted((a, b) => new Intl.Collator(\"en\", { numeric: true }).compare(a, b));\n":
+    labels:
+      - source: 'new Intl.Collator("en", { numeric: true })'
+        style: primary
+        start: 25
+        end: 67
+      - source: toSorted
+        style: secondary
+        start: 6
+        end: 14
+      - source: items.toSorted
+        style: secondary
+        start: 0
+        end: 14
+      - source: 'items.toSorted((a, b) => new Intl.Collator("en", { numeric: true }).compare(a, b))'
+        style: secondary
+        start: 0
+        end: 82
+      - source: '((a, b) => new Intl.Collator("en", { numeric: true }).compare(a, b))'
+        style: secondary
+        start: 14
+        end: 82
+      - source: '(a, b) => new Intl.Collator("en", { numeric: true }).compare(a, b)'
+        style: secondary
+        start: 15
+        end: 81
+  "items.toSorted(function (a, b) {\n  return a.version.localeCompare(b.version, \"en\", { numeric: true });\n});\n":
+    labels:
+      - source: 'a.version.localeCompare(b.version, "en", { numeric: true })'
+        style: primary
+        start: 42
+        end: 101
+      - source: toSorted
+        style: secondary
+        start: 6
+        end: 14
+      - source: items.toSorted
+        style: secondary
+        start: 0
+        end: 14
+      - source: |-
+          items.toSorted(function (a, b) {
+            return a.version.localeCompare(b.version, "en", { numeric: true });
+          })
+        style: secondary
+        start: 0
+        end: 105
+      - source: |-
+          (function (a, b) {
+            return a.version.localeCompare(b.version, "en", { numeric: true });
+          })
+        style: secondary
+        start: 14
+        end: 105
+      - source: |-
+          function (a, b) {
+            return a.version.localeCompare(b.version, "en", { numeric: true });
+          }
+        style: secondary
+        start: 15
+        end: 104

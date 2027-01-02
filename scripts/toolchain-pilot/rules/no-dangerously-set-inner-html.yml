@@ -1,0 +1,10 @@
+id: no-dangerously-set-inner-html
+language: Tsx
+severity: error
+message: Avoid JSX dangerouslySetInnerHTML; render structured React elements or sanitized markdown components instead.
+note: Structural JSX attribute match avoids false positives in comments, strings, and type declarations.
+rule:
+  kind: jsx_attribute
+  has:
+    kind: property_identifier
+    regex: ^dangerouslySetInnerHTML$

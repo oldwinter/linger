@@ -1,0 +1,39 @@
+{
+  "$schema": "https://unpkg.com/knip@6/schema.json",
+  "entry": [
+    "src/main.tsx!",
+    "src/features/rooms/mermaid-preview-runtime.ts!",
+    "src/features/rooms/chat/infographic-lingerx/infographic-preview-runtime.ts!",
+    "src/**/*.tear.{ts,tsx}",
+    "panel-url-preview.mjs!",
+    "scripts/**/*.{ts,tsx,mjs}",
+    "e2e/**/*.{ts,tsx}"
+  ],
+  "project": [
+    "src/**/*.{ts,tsx,js,jsx,mjs,mts,css}",
+    "e2e/**/*.{ts,tsx}",
+    "scripts/**/*.{ts,tsx,mjs}"
+  ],
+  "ignore": ["src/**/*.d.mts"],
+  "ignoreDependencies": [
+    "@anomaly/tear",
+    "@ast-grep/cli",
+    "@playwright/test",
+    "oxlint"
+  ],
+  "ignoreUnresolved": ["apps/web/e2e/doctor.sh"],
+  "ignoreExportsUsedInFile": {
+    "interface": true,
+    "type": true
+  },
+  "vitest": {
+    "config": ["vitest.config.ts", "vitest.build.config.ts"]
+  },
+  "vite": {
+    "config": [
+      "vite.config.ts",
+      "vite.mermaid-preview.config.ts",
+      "vite.infographic-preview.config.ts"
+    ]
+  }
+}

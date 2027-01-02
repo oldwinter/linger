@@ -1,0 +1,42 @@
+id: no-repeated-collator
+valid:
+  - |
+    const collator = new Intl.Collator("en", { numeric: true });
+    items.sort((a, b) => collator.compare(a.name, b.name));
+  - |
+    items.sort(new Intl.Collator("en", { numeric: true }).compare);
+  - |
+    items.sort((a, b) => a.name.localeCompare(b.name));
+  - |
+    items.toSorted((a, b) => a.id.localeCompare(b.id, "en"));
+  - |
+    const c = new Intl.Collator("zh-CN-u-co-pinyin");
+    c.compare("a", "b");
+invalid:
+  - |
+    items.sort((a, b) => new Intl.Collator("en").compare(a, b));
+  - |
+    items.toSorted((a, b) => new Intl.Collator("en", { numeric: true }).compare(a, b));
+  - |
+    items.sort((a, b) => a.id.localeCompare(b.id, undefined, { numeric: true }));
+  - |
+    items.toSorted(function (a, b) {
+      return a.version.localeCompare(b.version, "en", { numeric: true });
+    });
+---
+id: no-repeated-collator-tsx
+valid:
+  - |
+    const collator = new Intl.Collator("en", { numeric: true });
+    export function List({ items }: { items: string[] }) {
+      const sorted = items.toSorted((a, b) => collator.compare(a, b));
+      return <div>{sorted.join(",")}</div>;
+    }
+invalid:
+  - |
+    export function List({ items }: { items: string[] }) {
+      const sorted = items.sort((a, b) =>
+        a.localeCompare(b, "en", { numeric: true }),
+      );
+      return <div>{sorted.join(",")}</div>;
+    }
