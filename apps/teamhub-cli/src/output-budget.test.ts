@@ -959,9 +959,29 @@ describe("output budget flags (--fields, --compact, --max-tokens)", () => {
       for (let i = 0; i < 2_000; i += 1) {
         siblings[`k_${i}`] = [1, 2];
       }
-      const startedAt = performance.now();
-      const siblingsOut = applyMaxTokens(siblings, 64);
-      const elapsedMs = performance.now() - startedAt;
+      // Operation-count contract: O(1) byte-delta tracking must avoid quadratic
+      // per-item root JSON.stringify calls across Pass 1, Pass 3, and Pass 4.
+      const origStringify = JSON.stringify;
+      let rootStringifyCount = 0;
+      const stringifySpy = vi.spyOn(JSON, "stringify").mockImplementation(((
+        value: unknown,
+        ...rest: unknown[]
+      ) => {
+        if (typeof value === "object" && value !== null) {
+          rootStringifyCount += 1;
+        }
+        return origStringify.call(
+          JSON,
+          value,
+          ...(rest as [undefined, undefined]),
+        );
+      }) as typeof JSON.stringify);
+      let siblingsOut: ReturnType<typeof applyMaxTokens>;
+      try {
+        siblingsOut = applyMaxTokens(siblings, 64);
+      } finally {
+        stringifySpy.mockRestore();
+      }
       const siblingsParsed = JSON.parse(siblingsOut.serialized) as Record<
         string,
         unknown
@@ -984,7 +1004,8 @@ describe("output budget flags (--fields, --compact, --max-tokens)", () => {
       expect(siblingsParsed._budget.omitted_items).toBe(
         4_000 + (2_000 - survivingKeys),
       );
-      expect(elapsedMs).toBeLessThan(250);
+      expect(rootStringifyCount).toBeGreaterThan(0);
+      expect(rootStringifyCount).toBeLessThanOrEqual(40);
 
       // Lone UTF-16 surrogates normalize to U+FFFD while literal \ud800 text and valid emoji remain intact.
       const loneHighShort = applyMaxTokens({ text: "a\uD800b" }, 64);
@@ -1142,12 +1163,91 @@ describe("output budget flags (--fields, --compact, --max-tokens)", () => {
     });
 
     it("scans long backslash runs before literal \\ud800 linearly without regex backtracking (Round 2 P2-3)", () => {
-      const payload = { text: `${"\\".repeat(8_000)}x\\ud800` };
-      const startedAt = performance.now();
-      const serialized = formatJsonWithBudget(payload);
-      const elapsedMs = performance.now() - startedAt;
-      expect(JSON.parse(serialized)).toEqual(payload);
-      expect(elapsedMs).toBeLessThan(100);
+      const measureBackslashScan = (backslashes: number, lone: boolean) => {
+        const input = {
+          text: `${"\\".repeat(backslashes)}${lone ? "\uD800" : "x\\ud800"}`,
+        };
+        const origCharCodeAt = String.prototype.charCodeAt;
+        const origSlice = String.prototype.slice;
+        let charCodeAtCount = 0;
+        let sliceCount = 0;
+        const regexExecSpy = vi.spyOn(RegExp.prototype, "exec");
+        const stringReplaceSpy = vi.spyOn(String.prototype, "replace");
+        const charCodeAtSpy = vi
+          .spyOn(String.prototype, "charCodeAt")
+          .mockImplementation(function (this: string, index: number) {
+            charCodeAtCount += 1;
+            return origCharCodeAt.call(this, index);
+          });
+        const sliceSpy = vi
+          .spyOn(String.prototype, "slice")
+          .mockImplementation(function (
+            this: string,
+            start?: number,
+            end?: number,
+          ) {
+            sliceCount += 1;
+            return origSlice.call(this, start, end);
+          });
+        let output: string;
+        let regexExecCount: number;
+        let stringReplaceCount: number;
+        try {
+          output = formatJsonWithBudget(input);
+          regexExecCount = regexExecSpy.mock.calls.length;
+          stringReplaceCount = stringReplaceSpy.mock.calls.length;
+        } finally {
+          charCodeAtSpy.mockRestore();
+          sliceSpy.mockRestore();
+          regexExecSpy.mockRestore();
+          stringReplaceSpy.mockRestore();
+        }
+        return {
+          input,
+          output,
+          charCodeAtCount,
+          sliceCount,
+          regexExecCount,
+          stringReplaceCount,
+        };
+      };
+
+      const literalSmall = measureBackslashScan(2_000, false);
+      const literalLarge = measureBackslashScan(8_000, false);
+      const loneSmall = measureBackslashScan(2_000, true);
+      const loneLarge = measureBackslashScan(8_000, true);
+
+      expect(JSON.parse(literalSmall.output)).toEqual(literalSmall.input);
+      expect(JSON.parse(literalLarge.output)).toEqual(literalLarge.input);
+      expect(JSON.parse(loneSmall.output)).toEqual({
+        text: `${"\\".repeat(2_000)}\uFFFD`,
+      });
+      expect(JSON.parse(loneLarge.output)).toEqual({
+        text: `${"\\".repeat(8_000)}\uFFFD`,
+      });
+
+      // Deterministic O(N) operation-count contract: zero regex backtracking,
+      // O(1) slice allocations, and strictly linear charCodeAt scan work across 4x input growth.
+      for (const sample of [literalSmall, literalLarge, loneSmall, loneLarge]) {
+        expect(sample.regexExecCount).toBe(0);
+        expect(sample.stringReplaceCount).toBe(0);
+      }
+      expect(literalSmall.sliceCount).toBe(0);
+      expect(literalLarge.sliceCount).toBe(0);
+      expect(loneSmall.sliceCount).toBe(2);
+      expect(loneLarge.sliceCount).toBe(2);
+      expect(literalLarge.charCodeAtCount).toBeLessThanOrEqual(
+        literalLarge.output.length * 2,
+      );
+      expect(loneLarge.charCodeAtCount).toBeLessThanOrEqual(
+        loneLarge.output.length * 3,
+      );
+      expect(literalLarge.charCodeAtCount).toBeLessThan(
+        literalSmall.charCodeAtCount * 5,
+      );
+      expect(loneLarge.charCodeAtCount).toBeLessThan(
+        loneSmall.charCodeAtCount * 5,
+      );
     });
 
     it("preserves distinct lone-surrogate and replacement-char object keys without duplicate JSON keys (Round 2 P3)", () => {
@@ -1192,11 +1292,9 @@ describe("output budget flags (--fields, --compact, --max-tokens)", () => {
       };
       cyclicRoot.self = cyclicRoot;
 
-      const t0 = performance.now();
       const rootOut = applyMaxTokens(cyclicRoot, 64);
-      const rootMs = performance.now() - t0;
+      expect(rootCalls).toBeGreaterThanOrEqual(1);
       expect(rootCalls).toBeLessThanOrEqual(2);
-      expect(rootMs).toBeLessThan(50);
       expect(JSON.parse(rootOut.serialized)).toEqual({
         id: "i",
         self: "[Circular]",
@@ -1213,11 +1311,9 @@ describe("output budget flags (--fields, --compact, --max-tokens)", () => {
       };
       cyclicNested.self = cyclicNested;
 
-      const t1 = performance.now();
       const nestedOut = applyMaxTokens({ n: 1n, item: cyclicNested }, 64);
-      const nestedMs = performance.now() - t1;
+      expect(nestedCalls).toBeGreaterThanOrEqual(1);
       expect(nestedCalls).toBeLessThanOrEqual(2);
-      expect(nestedMs).toBeLessThan(50);
       expect(JSON.parse(nestedOut.serialized)).toEqual({
         n: "1",
         item: { id: "i", self: "[Circular]" },
