@@ -41,6 +41,9 @@ const (
 	// extraImageBytesPerMegapixel accounts for MLX DiT sequence attention and
 	// full-resolution VAE decode working-set growth above baseline 1024x1024.
 	extraImageBytesPerMegapixel uint64 = 1 << 30
+	// extraImageNoVAEBytesPerMegapixel accounts for pixel-space diffusion models
+	// (such as Iris-3B) that have no separate VAE decode spike above 1024x1024.
+	extraImageNoVAEBytesPerMegapixel uint64 = 512 << 20
 	// extraImageEditReferenceBytes accounts for VAE encoding and concatenated
 	// reference-image latent tokens during instruction-based image editing.
 	extraImageEditReferenceBytes uint64 = 512 << 20
@@ -50,6 +53,13 @@ const (
 // reservation for preset and req, scaling above the preset's baseline pixel
 // area and charging edit-mode reference latent overhead.
 func EstimateImagePeakBytes(preset ImagePreset, req ImageGenerateRequest) (uint64, error) {
+	return EstimateImagePeakBytesWithPlan(preset, req, MFluxExecutionPlan{})
+}
+
+// EstimateImagePeakBytesWithPlan computes an overflow-safe UMA peak-memory
+// reservation incorporating resolved quantization tier, --small-text-encoder
+// savings, no-VAE pixel-space scaling, and edit-mode reference overhead.
+func EstimateImagePeakBytesWithPlan(preset ImagePreset, req ImageGenerateRequest, plan MFluxExecutionPlan) (uint64, error) {
 	if req.Width <= 0 || req.Height <= 0 || req.Steps <= 0 {
 		return 0, fmt.Errorf("%w: image dimensions and steps must be positive", ErrInvalidImageRequest)
 	}
@@ -65,9 +75,16 @@ func EstimateImagePeakBytes(preset ImagePreset, req ImageGenerateRequest) (uint6
 	}
 
 	peak := preset.EstimatedPeakBytes
+	if plan.EffectivePeakBytes > 0 {
+		peak = plan.EffectivePeakBytes
+	}
 	if reqPixels > basePixels {
 		extraPixels := reqPixels - basePixels
-		resExtra := mulDivCeilUint64(extraPixels, extraImageBytesPerMegapixel, basePixels)
+		perMP := extraImageBytesPerMegapixel
+		if preset.NoVAE {
+			perMP = extraImageNoVAEBytesPerMegapixel
+		}
+		resExtra := mulDivCeilUint64(extraPixels, perMP, basePixels)
 		peak = saturatingAddPeakBytes(peak, resExtra)
 	}
 	if len(req.ReferenceImageBytes) > 0 {

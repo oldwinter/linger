@@ -25,6 +25,7 @@ from .engines import (
     probe_all_engines,
     uninstall_engine,
 )
+from .mflux_preflight import preflight_mflux_model
 from .models import (
     cancel_model,
     download_model,
@@ -182,6 +183,20 @@ def build_parser() -> argparse.ArgumentParser:
     custom_cancel = custom_sub.add_parser("cancel")
     custom_cancel.add_argument("model_id")
     _add_common_flags(custom_cancel)
+
+    preflight_cmd = sub.add_parser(
+        "mflux-preflight",
+        help="Check local huggingface_hub cache readiness and memory-tier quantization for an mflux model.",
+    )
+    preflight_cmd.add_argument("model_id")
+    preflight_cmd.add_argument("--host-memory-bytes", type=int, default=0)
+    preflight_cmd.add_argument("--quant-bits", type=int, default=0)
+    preflight_cmd.add_argument("--small-text-encoder", choices=("auto", "true", "false"), default="auto")
+    preflight_cmd.add_argument("--mflux-v025-capable", choices=("true", "false"), default="true")
+    preflight_cmd.add_argument("--offline", action="store_true")
+    preflight_cmd.add_argument("--managed-model-path", default="")
+    preflight_cmd.add_argument("--cache-dir", default="")
+    _add_common_flags(preflight_cmd)
 
     return parser
 
@@ -393,6 +408,33 @@ def main(argv: Optional[List[str]] = None) -> int:
                     }
                 )
                 return 0
+
+        if args.command == "mflux-preflight":
+            ste_opt: Optional[bool] = None
+            if args.small_text_encoder == "true":
+                ste_opt = True
+            elif args.small_text_encoder == "false":
+                ste_opt = False
+            quant_opt = int(args.quant_bits) if int(args.quant_bits) > 0 else None
+            preflight_res = preflight_mflux_model(
+                args.model_id,
+                host_memory_bytes=max(0, int(args.host_memory_bytes)),
+                requested_quant_bits=quant_opt,
+                small_text_encoder=ste_opt,
+                mflux_v025_capable=(args.mflux_v025_capable == "true"),
+                offline=bool(args.offline),
+                managed_model_path=args.managed_model_path or "",
+                cache_dir=args.cache_dir or None,
+            )
+            _emit_json(
+                {
+                    "schema": SCHEMA_ACTION,
+                    "ok": True,
+                    "action": "mflux-preflight",
+                    "preflight": preflight_res,
+                }
+            )
+            return 0
 
         raise MultimodalError("INVALID_COMMAND", "Unsupported command.")
     except MultimodalError as exc:

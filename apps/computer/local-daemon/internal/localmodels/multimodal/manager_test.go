@@ -83,6 +83,8 @@ func TestManagerStatusAndModelDownloadRemoveRoundtrip(t *testing.T) {
 		"qwen3-reranker-0.6b",
 		"flux2-klein-4b",
 		"z-image-turbo",
+		"qwen-image-2.1",
+		"iris-3b",
 		"wan2.1-t2v-1.3b",
 		ONNXModelEmbeddingID,
 		ONNXModelRerankerID,
@@ -197,11 +199,17 @@ func TestBuildMFluxCLIArgsUsesLocalPathWithoutDoubleQuantize(t *testing.T) {
 	}, "/tmp/out.png", "", "/tmp/managed/flux2-klein-4b", nil)
 
 	joined := strings.Join(args, " ")
-	if !strings.Contains(joined, "--path /tmp/managed/flux2-klein-4b") {
-		t.Fatalf("expected --path flag in %q", joined)
+	if strings.Contains(joined, "--path") {
+		t.Fatalf("mflux-generate-* must never emit --path (mflux-save only): %q", joined)
+	}
+	if !strings.Contains(joined, "--model /tmp/managed/flux2-klein-4b") {
+		t.Fatalf("expected --model <local_dir> flag in %q", joined)
+	}
+	if !strings.Contains(joined, "--base-model flux2-klein-4b") {
+		t.Fatalf("expected --base-model flux2-klein-4b flag in %q", joined)
 	}
 	if strings.Contains(joined, " -q ") {
-		t.Fatalf("did not expect -q when loading pre-quantized local --path: %q", joined)
+		t.Fatalf("did not expect -q when loading pre-quantized local --model dir: %q", joined)
 	}
 }
 

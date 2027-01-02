@@ -398,14 +398,24 @@ type MFluxSecurityFloorStatus struct {
 // status, and estimated peak memory (including +0.5 GiB reference latent
 // overhead for edit mode).
 type MFluxPresetCapability struct {
-	MFluxVersion        string `json:"mflux_version,omitempty"`
-	PythonVersion       string `json:"python_version,omitempty"`
-	PillowVersion       string `json:"pillow_version,omitempty"`
-	MFluxV025Capable    *bool  `json:"mflux_v025_capable,omitempty"`
-	RuntimeInstalled    *bool  `json:"runtime_installed,omitempty"`
-	SecurityFloorOK     *bool  `json:"security_floor_ok,omitempty"`
-	SecurityFloorReason string `json:"security_floor_reason,omitempty"`
-	EstimatedPeakBytes  uint64 `json:"estimated_peak_bytes,omitempty"`
+	MFluxVersion              string  `json:"mflux_version,omitempty"`
+	PythonVersion             string  `json:"python_version,omitempty"`
+	PillowVersion             string  `json:"pillow_version,omitempty"`
+	MFluxV025Capable          *bool   `json:"mflux_v025_capable,omitempty"`
+	RuntimeInstalled          *bool   `json:"runtime_installed,omitempty"`
+	SecurityFloorOK           *bool   `json:"security_floor_ok,omitempty"`
+	SecurityFloorReason       string  `json:"security_floor_reason,omitempty"`
+	EstimatedPeakBytes        uint64  `json:"estimated_peak_bytes,omitempty"`
+	PrequantQuantBits         int     `json:"prequant_quant_bits,omitempty"`
+	RecommendedQuantBits      int     `json:"recommended_quant_bits,omitempty"`
+	PrequantRepo              string  `json:"prequant_repo,omitempty"`
+	SupportsSmallTextEncoder  bool    `json:"supports_small_text_encoder,omitempty"`
+	SmallTextEncoderActive    bool    `json:"small_text_encoder_active,omitempty"`
+	SmallTextEncoderSavingsGB float64 `json:"small_text_encoder_savings_gb,omitempty"`
+	DefaultSteps              int     `json:"default_steps,omitempty"`
+	NoVAE                     bool    `json:"no_vae,omitempty"`
+	OfflineCacheReady         *bool   `json:"offline_cache_ready,omitempty"`
+	CachePreflightSource      string  `json:"cache_preflight_source,omitempty"`
 }
 
 // MFluxRuntimeCapabilities is the additive Track B status payload describing
@@ -673,6 +683,22 @@ func buildPresetCapability(
 		pc.MFluxV025Capable = optionalBoolPtr(floor.MFluxV025Capable)
 	}
 	return pc
+}
+
+func applyPresetFeaturesToCapability(pc *MFluxPresetCapability, p ImagePreset) {
+	if pc == nil {
+		return
+	}
+	pc.PrequantQuantBits = p.PrequantQuantBits
+	pc.RecommendedQuantBits = p.RecommendedQuantBits
+	pc.PrequantRepo = p.PrequantRepo
+	pc.SupportsSmallTextEncoder = p.SupportsSmallTextEncoder
+	pc.SmallTextEncoderActive = p.SmallTextEncoderActive
+	pc.SmallTextEncoderSavingsGB = p.SmallTextEncoderSavingsGB
+	pc.DefaultSteps = p.DefaultSteps
+	pc.NoVAE = p.NoVAE
+	pc.OfflineCacheReady = p.OfflineCacheReady
+	pc.CachePreflightSource = p.CachePreflightSource
 }
 
 type aggregateMFluxFloorTracker struct {

@@ -338,6 +338,36 @@ func openAIModelObject(m ModelInfo, created int64) map[string]any {
 			lingerMeta["security_remediation"] = sf.SecurityRemediation
 		}
 	}
+	if imf := m.ImageModelFeatures; imf != nil {
+		if imf.PrequantQuantBits > 0 {
+			lingerMeta["prequant_quant_bits"] = imf.PrequantQuantBits
+		}
+		if imf.RecommendedQuantBits > 0 {
+			lingerMeta["recommended_quant_bits"] = imf.RecommendedQuantBits
+		}
+		if imf.PrequantRepo != "" {
+			lingerMeta["prequant_repo"] = imf.PrequantRepo
+		}
+		if imf.SupportsSmallTextEncoder {
+			lingerMeta["supports_small_text_encoder"] = true
+			lingerMeta["small_text_encoder_active"] = imf.SmallTextEncoderActive
+			if imf.SmallTextEncoderSavingsGB > 0 {
+				lingerMeta["small_text_encoder_savings_gb"] = imf.SmallTextEncoderSavingsGB
+			}
+		}
+		if imf.DefaultSteps > 0 {
+			lingerMeta["default_steps"] = imf.DefaultSteps
+		}
+		if imf.NoVAE {
+			lingerMeta["no_vae"] = true
+		}
+		if imf.OfflineCacheReady != nil {
+			lingerMeta["offline_cache_ready"] = *imf.OfflineCacheReady
+		}
+		if imf.CachePreflightSource != "" {
+			lingerMeta["cache_preflight_source"] = imf.CachePreflightSource
+		}
+	}
 	obj["linger"] = lingerMeta
 	return obj
 }

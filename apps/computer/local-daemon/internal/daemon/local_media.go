@@ -63,27 +63,29 @@ type LocalMediaGatewayDescriptor struct {
 // image or video generation job. Raw media bytes live in the bounded artifact
 // store and are fetched separately via GET /v1/local-media/artifacts/{artifactId}.
 type LocalMediaJobRecord struct {
-	RequestID       string              `json:"request_id"`
-	Modality        string              `json:"modality,omitempty"`
-	Model           string              `json:"model"`
-	Status          string              `json:"status"`
-	Width           int                 `json:"width,omitempty"`
-	Height          int                 `json:"height,omitempty"`
-	FPS             int                 `json:"fps,omitempty"`
-	DurationSeconds int                 `json:"duration_seconds,omitempty"`
-	NumFrames       int                 `json:"num_frames,omitempty"`
-	Steps           int                 `json:"steps,omitempty"`
-	Seed            *int64              `json:"seed,omitempty"`
-	SizeBytes       int                 `json:"size_bytes,omitempty"`
-	SHA256          string              `json:"sha256,omitempty"`
-	ContentType     string              `json:"content_type,omitempty"`
-	ArtifactID      string              `json:"artifact_id,omitempty"`
-	ArbiterStrategy multimodal.Strategy `json:"arbiter_strategy,omitempty"`
-	YieldedModels   []string            `json:"yielded_models,omitempty"`
-	YieldReason     string              `json:"yield_reason,omitempty"`
-	DurationMs      int64               `json:"duration_ms,omitempty"`
-	Error           string              `json:"error,omitempty"`
-	CreatedAt       string              `json:"created_at"`
+	RequestID              string              `json:"request_id"`
+	Modality               string              `json:"modality,omitempty"`
+	Model                  string              `json:"model"`
+	Status                 string              `json:"status"`
+	Width                  int                 `json:"width,omitempty"`
+	Height                 int                 `json:"height,omitempty"`
+	FPS                    int                 `json:"fps,omitempty"`
+	DurationSeconds        int                 `json:"duration_seconds,omitempty"`
+	NumFrames              int                 `json:"num_frames,omitempty"`
+	Steps                  int                 `json:"steps,omitempty"`
+	Seed                   *int64              `json:"seed,omitempty"`
+	SizeBytes              int                 `json:"size_bytes,omitempty"`
+	SHA256                 string              `json:"sha256,omitempty"`
+	ContentType            string              `json:"content_type,omitempty"`
+	ArtifactID             string              `json:"artifact_id,omitempty"`
+	ArbiterStrategy        multimodal.Strategy `json:"arbiter_strategy,omitempty"`
+	YieldedModels          []string            `json:"yielded_models,omitempty"`
+	YieldReason            string              `json:"yield_reason,omitempty"`
+	DurationMs             int64               `json:"duration_ms,omitempty"`
+	PrequantQuantBits      int                 `json:"prequant_quant_bits,omitempty"`
+	SmallTextEncoderActive bool                `json:"small_text_encoder_active,omitempty"`
+	Error                  string              `json:"error,omitempty"`
+	CreatedAt              string              `json:"created_at"`
 }
 
 type cachedLocalMediaArtifact struct {
@@ -1401,6 +1403,9 @@ type localMediaGenerateBody struct {
 	Steps                int      `json:"steps,omitempty"`
 	Guidance             *float64 `json:"guidance,omitempty"`
 	Seed                 *int64   `json:"seed,omitempty"`
+	QuantBits            int      `json:"quant_bits,omitempty"`
+	SmallTextEncoder     *bool    `json:"small_text_encoder,omitempty"`
+	LocalFilesOnly       bool     `json:"local_files_only,omitempty"`
 	ReferenceImageBase64 string   `json:"reference_image_base64,omitempty"`
 	DisallowSoftYield    bool     `json:"disallow_soft_yield,omitempty"`
 }
@@ -1435,23 +1440,25 @@ func (s *LocalMediaService) handleGenerateImage(w http.ResponseWriter, r *http.R
 	}
 
 	record := LocalMediaJobRecord{
-		RequestID:       requestID,
-		Modality:        string(multimodal.ModalityImage),
-		Model:           res.Model,
-		Status:          "completed",
-		Width:           res.Width,
-		Height:          res.Height,
-		Steps:           res.Steps,
-		Seed:            res.Seed,
-		SizeBytes:       res.SizeBytes,
-		SHA256:          res.SHA256,
-		ContentType:     res.ContentType,
-		ArtifactID:      artifactID,
-		ArbiterStrategy: res.ArbiterStrategy,
-		YieldedModels:   res.YieldedModels,
-		YieldReason:     res.YieldReason,
-		DurationMs:      res.DurationMs,
-		CreatedAt:       res.CreatedAt.UTC().Format(time.RFC3339),
+		RequestID:              requestID,
+		Modality:               string(multimodal.ModalityImage),
+		Model:                  res.Model,
+		Status:                 "completed",
+		Width:                  res.Width,
+		Height:                 res.Height,
+		Steps:                  res.Steps,
+		Seed:                   res.Seed,
+		SizeBytes:              res.SizeBytes,
+		SHA256:                 res.SHA256,
+		ContentType:            res.ContentType,
+		ArtifactID:             artifactID,
+		ArbiterStrategy:        res.ArbiterStrategy,
+		YieldedModels:          res.YieldedModels,
+		YieldReason:            res.YieldReason,
+		DurationMs:             res.DurationMs,
+		PrequantQuantBits:      res.PrequantQuantBits,
+		SmallTextEncoderActive: res.SmallTextEncoderActive,
+		CreatedAt:              res.CreatedAt.UTC().Format(time.RFC3339),
 	}
 	s.storeResult(record, cachedLocalMediaArtifact{
 		id:          artifactID,
@@ -2097,6 +2104,9 @@ func parseGenerateImageHTTPRequest(w http.ResponseWriter, r *http.Request) (mult
 		Steps:               body.Steps,
 		Guidance:            body.Guidance,
 		Seed:                body.Seed,
+		QuantBits:           body.QuantBits,
+		SmallTextEncoder:    body.SmallTextEncoder,
+		LocalFilesOnly:      body.LocalFilesOnly,
 		ReferenceImageBytes: refBytes,
 		DisallowSoftYield:   body.DisallowSoftYield,
 	}, nil

@@ -250,10 +250,10 @@ func TestMFluxMissingBinaryReturnsActionableHintWithoutUnloadingLLM(t *testing.T
 		t.Fatal("expected Installed() == false when no mflux CLIs are present")
 	}
 	status := adapter.Status()
-	if status.Installed || status.InstallHint == "" || len(status.Presets) != 2 {
+	if status.Installed || status.InstallHint == "" || len(status.Presets) != len(BuiltinImagePresets()) {
 		t.Fatalf("unexpected missing-mflux status: %+v", status)
 	}
-	if status.PresetAvailability[PresetFlux2Klein4BID] || status.PresetAvailability[PresetZImageTurboID] {
+	if status.PresetAvailability[PresetFlux2Klein4BID] || status.PresetAvailability[PresetZImageTurboID] || status.PresetAvailability[PresetQwenImage21ID] || status.PresetAvailability[PresetIris3BID] {
 		t.Fatalf("expected all presets unavailable, got %+v", status.PresetAvailability)
 	}
 

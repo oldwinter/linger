@@ -1353,3 +1353,238 @@ func TestUnifiedGatewayMFluxAttachedRemotePeerBypassesLocalProbes(t *testing.T) 
 			lookPathCalls.Load(), probeCalls.Load())
 	}
 }
+
+func TestUnifiedGatewayMFluxPrequantQwenIrisAndOffline503ZeroEviction(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell stub binary test")
+	}
+	t.Parallel()
+
+	tmp := t.TempDir()
+	pngBytes := minimalValidTestPNG(t)
+	fixturePNG := filepath.Join(tmp, "fixture.png")
+	if err := os.WriteFile(fixturePNG, pngBytes, 0o600); err != nil {
+		t.Fatalf("write fixture png: %v", err)
+	}
+	qwenBin := filepath.Join(tmp, multimodal.MFluxQwenImage21CLI)
+	irisBin := filepath.Join(tmp, multimodal.MFluxIris3BCLI)
+	writeCopyPNGStub(t, qwenBin, fixturePNG)
+	writeCopyPNGStub(t, irisBin, fixturePNG)
+
+	var unloadCount atomic.Int32
+	var cacheReady atomic.Bool
+	cacheReady.Store(true)
+
+	llmCtrl := multimodal.NewSnapshotLLMController(
+		func() *wire.LocalModelsSnapshot {
+			return &wire.LocalModelsSnapshot{
+				Available: true,
+				Models: []wire.LocalModel{
+					{ID: "resident-9b-llm", Engine: localmodels.EngineOMLX, State: "loaded", MemoryBytes: 7 << 30},
+				},
+			}
+		},
+		func(context.Context, string) error {
+			unloadCount.Add(1)
+			return nil
+		},
+	)
+	arbiter := multimodal.NewMemoryArbiter(multimodal.ArbiterConfig{
+		HostTotalMemoryBytes: 24 << 30,
+		SafeBudgetBytes:      multimodal.Default24GBSafeBudgetBytes,
+		PinnedBytes:          multimodal.DefaultPinnedReserveBytes,
+		LLM:                  llmCtrl,
+	})
+	defer arbiter.Close()
+
+	mfluxAdapter, err := multimodal.NewMFluxAdapter(multimodal.MFluxConfig{
+		LookPath: func(file string) (string, error) {
+			switch file {
+			case multimodal.MFluxQwenImage21CLI:
+				return qwenBin, nil
+			case multimodal.MFluxIris3BCLI:
+				return irisBin, nil
+			default:
+				return "", errors.New("not found")
+			}
+		},
+		Arbiter:                      arbiter,
+		HostTotalMemoryBytes:         24 << 30,
+		LocalFilesOnly:               true,
+		RequireVerifiedSecurityFloor: true,
+		RuntimeProbe: func(context.Context, string) (multimodal.MFluxRuntimeProbe, error) {
+			return multimodal.MFluxRuntimeProbe{
+				MFluxVersion:  "0.25.0",
+				PythonVersion: "3.12.8",
+				PillowVersion: "13.0.0",
+				Source:        "injected",
+			}, nil
+		},
+		CachePreflight: func(_ context.Context, _ string, req multimodal.MFluxCachePreflightRequest) (multimodal.MFluxCachePreflightResult, error) {
+			ready := cacheReady.Load()
+			repo := ""
+			variant := "upstream_full"
+			if len(req.Candidates) > 0 {
+				repo = req.Candidates[0].RepoID
+				variant = req.Candidates[0].Variant
+			}
+			return multimodal.MFluxCachePreflightResult{
+				Source:                  multimodal.MFluxCachePreflightSource,
+				HuggingFaceHubAvailable: true,
+				OfflineCacheReady:       ready,
+				SelectedVariant:         variant,
+				SelectedQuantBits:       4,
+				SelectedRepo:            repo,
+				UseQuantFlag:            true,
+				SmallTextEncoderCached:  ready,
+				Reason:                  "not_cached_locally",
+			}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewMFluxAdapter: %v", err)
+	}
+	mediaSvc, err := daemon.NewLocalMediaService(daemon.LocalMediaOptions{
+		Arbiter:        arbiter,
+		MFlux:          mfluxAdapter,
+		StateDirectory: t.TempDir(),
+	})
+	if err != nil {
+		t.Fatalf("NewLocalMediaService: %v", err)
+	}
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = mediaSvc.Close(ctx)
+	}()
+
+	_, ctrlHandler, snap, apiKey := startTestUnifiedGatewayWithMedia(t, mediaSvc, map[string]bool{
+		multimodal.PresetQwenImage21ID: true,
+		multimodal.PresetIris3BID:      true,
+	})
+	client := &http.Client{Timeout: 5 * time.Second}
+
+	// 1. GET /v1/models/qwen-image-2.1 and /v1/models/iris-3b expose additive Track B->A contract fields
+	// and omit prequant_repo because mflux 0.25.0 sets mflux_repo_stem=None for both models.
+	for _, tc := range []struct {
+		id     string
+		wants  []string
+		forbid []string
+	}{
+		{
+			id: multimodal.PresetQwenImage21ID,
+			wants: []string{
+				`"prequant_quant_bits":4`,
+				`"recommended_quant_bits":4`,
+				`"supports_small_text_encoder":true`,
+				`"small_text_encoder_active":true`,
+				`"small_text_encoder_savings_gb":15.4`,
+				`"default_steps":20`,
+				`"offline_cache_ready":true`,
+				`"cache_preflight_source":"huggingface_hub_local_files_only"`,
+			},
+			forbid: []string{`"prequant_repo"`},
+		},
+		{
+			id: multimodal.PresetIris3BID,
+			wants: []string{
+				`"prequant_quant_bits":4`,
+				`"default_steps":4`,
+				`"no_vae":true`,
+				`"offline_cache_ready":true`,
+				`"cache_preflight_source":"huggingface_hub_local_files_only"`,
+			},
+			forbid: []string{`"prequant_repo"`},
+		},
+	} {
+		req, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, snap.BaseURL+"/models/"+tc.id, nil)
+		req.Header.Set("Authorization", "Bearer "+apiKey)
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("GET /v1/models/%s: %v", tc.id, err)
+		}
+		raw, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET /v1/models/%s status = %d body=%s", tc.id, resp.StatusCode, string(raw))
+		}
+		body := string(raw)
+		for _, want := range tc.wants {
+			if !strings.Contains(body, want) {
+				t.Fatalf("/v1/models/%s missing %s in %s", tc.id, want, body)
+			}
+		}
+		for _, bad := range tc.forbid {
+			if strings.Contains(body, bad) {
+				t.Fatalf("/v1/models/%s must not contain %s in %s", tc.id, bad, body)
+			}
+		}
+	}
+
+	// 2. Control /v1/unified-gateway/catalog surfaces image_model_features.
+	catRec := httptest.NewRecorder()
+	ctrlHandler.ServeHTTP(catRec, httptest.NewRequest(http.MethodGet, "/v1/unified-gateway/catalog", nil))
+	if catRec.Code != http.StatusOK || !strings.Contains(catRec.Body.String(), `"image_model_features"`) {
+		t.Fatalf("control catalog = (%d, %s), want 200 with image_model_features", catRec.Code, catRec.Body.String())
+	}
+
+	// 3. POST /v1/images/generations succeeds for Iris-3B with 0 LLM evictions (coexists with 9B LLM).
+	genReq, _ := http.NewRequestWithContext(
+		t.Context(),
+		http.MethodPost,
+		snap.Endpoints.ImagesGenerations,
+		strings.NewReader(`{"model":"iris-3b","prompt":"fast 4-step pixel space","response_format":"b64_json"}`),
+	)
+	genReq.Header.Set("Authorization", "Bearer "+apiKey)
+	genReq.Header.Set("Content-Type", "application/json")
+	genResp, err := client.Do(genReq)
+	if err != nil {
+		t.Fatalf("POST /v1/images/generations iris-3b: %v", err)
+	}
+	genRaw, _ := io.ReadAll(genResp.Body)
+	_ = genResp.Body.Close()
+	if genResp.StatusCode != http.StatusOK || !strings.Contains(string(genRaw), `"b64_json"`) {
+		t.Fatalf("iris-3b POST = (%d, %s), want 200", genResp.StatusCode, string(genRaw))
+	}
+	if unloadCount.Load() != 0 {
+		t.Fatalf("iris-3b evicted resident 9B LLM %d times, want 0", unloadCount.Load())
+	}
+
+	// 4. Concurrent offline cache misses return HTTP 503 image_offline_cache_miss with 0 LLM evictions.
+	cacheReady.Store(false)
+	const workers = 4
+	var wg sync.WaitGroup
+	errCh := make(chan string, workers)
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			req, _ := http.NewRequestWithContext(
+				t.Context(),
+				http.MethodPost,
+				snap.Endpoints.ImagesGenerations,
+				strings.NewReader(`{"model":"qwen-image-2.1","prompt":"offline cache miss","response_format":"b64_json"}`),
+			)
+			req.Header.Set("Authorization", "Bearer "+apiKey)
+			req.Header.Set("Content-Type", "application/json")
+			resp, doErr := client.Do(req)
+			if doErr != nil {
+				errCh <- doErr.Error()
+				return
+			}
+			raw, _ := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusServiceUnavailable || !strings.Contains(string(raw), multimodal.CodeImageOfflineCacheMiss) {
+				errCh <- string(raw)
+			}
+		}()
+	}
+	wg.Wait()
+	close(errCh)
+	for failure := range errCh {
+		t.Fatalf("expected 503 %s on offline cache miss, got: %s", multimodal.CodeImageOfflineCacheMiss, failure)
+	}
+	if unloadCount.Load() != 0 {
+		t.Fatalf("offline cache miss evicted resident LLM %d times, want 0", unloadCount.Load())
+	}
+}

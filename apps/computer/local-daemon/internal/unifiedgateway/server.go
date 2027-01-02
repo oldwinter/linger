@@ -145,6 +145,7 @@ type ModelEntry struct {
 	Exposed            bool                    `json:"exposed"`
 	ActiveRequests     int                     `json:"active_requests"`
 	ImageSecurityFloor *ImageSecurityFloorInfo `json:"image_security_floor,omitempty"`
+	ImageModelFeatures *ImageModelFeatures     `json:"image_model_features,omitempty"`
 }
 
 // RequestMetric stores one secret-free call telemetry record in memory.

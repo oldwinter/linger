@@ -146,7 +146,7 @@ class CustomModelsTests(unittest.TestCase):
 
     def test_builtin_catalog_counts_and_protection(self) -> None:
         self.assertEqual(len(ENGINES), 6)
-        self.assertEqual(len(MODELS), 12)
+        self.assertEqual(len(MODELS), 14)
         for spec in MODELS:
             with self.assertRaises(MultimodalError) as ctx:
                 custom_models.validate_custom_model_id(spec.id)

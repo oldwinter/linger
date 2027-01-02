@@ -182,6 +182,7 @@ func (s *Service) Models(ctx context.Context) []ModelEntry {
 			Exposed:            cfg.IsModelExposed(m.ID),
 			ActiveRequests:     s.limiter.ActiveFor(m.ID),
 			ImageSecurityFloor: m.ImageSecurityFloor,
+			ImageModelFeatures: m.ImageModelFeatures,
 		})
 	}
 	return entries
@@ -226,6 +227,7 @@ func (s *Service) Catalog(ctx context.Context, refresh bool) CatalogSnapshot {
 			Reasoning:          m.Reasoning,
 			Exposed:            cfg.IsModelExposed(m.ID),
 			ImageSecurityFloor: m.ImageSecurityFloor,
+			ImageModelFeatures: m.ImageModelFeatures,
 		})
 	}
 	return CatalogSnapshot{

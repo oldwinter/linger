@@ -45,6 +45,22 @@ type ImageSecurityFloorInfo struct {
 	SecurityRemediation string                             `json:"security_remediation,omitempty"`
 }
 
+// ImageModelFeatures carries strictly additive Track B->A metadata for local
+// mflux v0.25.0+ image presets (pre-quantized tier, --small-text-encoder,
+// 4-step no-VAE, and huggingface_hub local_files_only=True cache readiness).
+type ImageModelFeatures struct {
+	PrequantQuantBits         int     `json:"prequant_quant_bits,omitempty"`
+	RecommendedQuantBits      int     `json:"recommended_quant_bits,omitempty"`
+	PrequantRepo              string  `json:"prequant_repo,omitempty"`
+	SupportsSmallTextEncoder  bool    `json:"supports_small_text_encoder,omitempty"`
+	SmallTextEncoderActive    bool    `json:"small_text_encoder_active,omitempty"`
+	SmallTextEncoderSavingsGB float64 `json:"small_text_encoder_savings_gb,omitempty"`
+	DefaultSteps              int     `json:"default_steps,omitempty"`
+	NoVAE                     bool    `json:"no_vae,omitempty"`
+	OfflineCacheReady         *bool   `json:"offline_cache_ready,omitempty"`
+	CachePreflightSource      string  `json:"cache_preflight_source,omitempty"`
+}
+
 // ModelInfo describes one locally installed model surfaced by the Daemon's
 // localmodels library, pluggable backends (such as oMLX), or speech/TTS libraries.
 type ModelInfo struct {
@@ -71,6 +87,7 @@ type ModelInfo struct {
 	MaxConcurrency     int                     `json:"max_concurrency"`
 	Installed          bool                    `json:"installed"`
 	ImageSecurityFloor *ImageSecurityFloorInfo `json:"image_security_floor,omitempty"`
+	ImageModelFeatures *ImageModelFeatures     `json:"image_model_features,omitempty"`
 }
 
 // EffectiveKind returns the normalized model kind, defaulting to llm for
@@ -356,6 +373,7 @@ type CatalogModelEntry struct {
 	Download           *CatalogModelDownload   `json:"download,omitempty"`
 	Error              *CatalogModelError      `json:"error,omitempty"`
 	ImageSecurityFloor *ImageSecurityFloorInfo `json:"image_security_floor,omitempty"`
+	ImageModelFeatures *ImageModelFeatures     `json:"image_model_features,omitempty"`
 }
 
 // CatalogSnapshot summarizes the full local model catalog available to the

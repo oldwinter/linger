@@ -91,6 +91,58 @@ func buildImageSecurityFloorInfo(st multimodal.MFluxStatus, presetID string) *un
 	return info
 }
 
+func buildImageModelFeatures(st multimodal.MFluxStatus, preset multimodal.ImagePreset) *unifiedgateway.ImageModelFeatures {
+	feat := &unifiedgateway.ImageModelFeatures{
+		PrequantQuantBits:         preset.PrequantQuantBits,
+		RecommendedQuantBits:      preset.RecommendedQuantBits,
+		PrequantRepo:              preset.PrequantRepo,
+		SupportsSmallTextEncoder:  preset.SupportsSmallTextEncoder,
+		SmallTextEncoderActive:    preset.SmallTextEncoderActive,
+		SmallTextEncoderSavingsGB: preset.SmallTextEncoderSavingsGB,
+		DefaultSteps:              preset.DefaultSteps,
+		NoVAE:                     preset.NoVAE,
+		CachePreflightSource:      preset.CachePreflightSource,
+	}
+	if preset.OfflineCacheReady != nil {
+		v := *preset.OfflineCacheReady
+		feat.OfflineCacheReady = &v
+	}
+	if st.Capabilities != nil {
+		if pc, ok := st.Capabilities.PresetCapabilities[preset.ID]; ok {
+			if pc.PrequantQuantBits > 0 {
+				feat.PrequantQuantBits = pc.PrequantQuantBits
+			}
+			if pc.RecommendedQuantBits > 0 {
+				feat.RecommendedQuantBits = pc.RecommendedQuantBits
+			}
+			if pc.PrequantRepo != "" {
+				feat.PrequantRepo = pc.PrequantRepo
+			}
+			if pc.SupportsSmallTextEncoder {
+				feat.SupportsSmallTextEncoder = true
+				feat.SmallTextEncoderActive = pc.SmallTextEncoderActive
+				if pc.SmallTextEncoderSavingsGB > 0 {
+					feat.SmallTextEncoderSavingsGB = pc.SmallTextEncoderSavingsGB
+				}
+			}
+			if pc.DefaultSteps > 0 {
+				feat.DefaultSteps = pc.DefaultSteps
+			}
+			if pc.NoVAE {
+				feat.NoVAE = true
+			}
+			if pc.OfflineCacheReady != nil {
+				v := *pc.OfflineCacheReady
+				feat.OfflineCacheReady = &v
+			}
+			if pc.CachePreflightSource != "" {
+				feat.CachePreflightSource = pc.CachePreflightSource
+			}
+		}
+	}
+	return feat
+}
+
 // ResolveImageModels implements unifiedgateway.ImageModelResolver so routing
 // checks avoid launching live Python runtime probes while /v1/models and
 // /v1/models/{id} propagate ctx and surface additive Track B floor telemetry.
@@ -125,8 +177,10 @@ func (a *imageGatewayAdapter) ResolveImageModels(ctx context.Context, requestedI
 			vram = preset.EstimatedPeakBytes
 		}
 		var floorInfo *unifiedgateway.ImageSecurityFloorInfo
+		var modelFeatures *unifiedgateway.ImageModelFeatures
 		if includeStatus {
 			floorInfo = buildImageSecurityFloorInfo(st, preset.ID)
+			modelFeatures = buildImageModelFeatures(st, preset)
 		}
 		out = append(out, unifiedgateway.ModelInfo{
 			ID:                 preset.ID,
@@ -140,9 +194,42 @@ func (a *imageGatewayAdapter) ResolveImageModels(ctx context.Context, requestedI
 			MaxConcurrency:     1,
 			Installed:          true,
 			ImageSecurityFloor: floorInfo,
+			ImageModelFeatures: modelFeatures,
 		})
 	}
 	return out
+}
+
+func mapMFluxOfflineCacheMissGatewayErr(err error) *unifiedgateway.GatewayError {
+	var missErr *multimodal.MFluxOfflineCacheMissError
+	msg := "Local image model weights are not cached locally for offline execution."
+	if errors.As(err, &missErr) && missErr != nil {
+		if missErr.SmallTextEncoderMissing {
+			msg = fmt.Sprintf("Local image generation is blocked offline: small text encoder for %s is not cached locally.", missErr.PresetID)
+		} else if missErr.PresetID != "" {
+			msg = fmt.Sprintf("Local image generation is blocked offline: weights for %s are not cached locally.", missErr.PresetID)
+		}
+	}
+	return &unifiedgateway.GatewayError{
+		Code:    multimodal.CodeImageOfflineCacheMiss,
+		Message: msg,
+		Status:  http.StatusServiceUnavailable,
+	}
+}
+
+func mapMFluxVersionUnsupportedGatewayErr(err error) *unifiedgateway.GatewayError {
+	var verErr *multimodal.MFluxVersionUnsupportedError
+	msg := fmt.Sprintf("Local image model requires mflux >= %s. Upgrade with %s and %s.",
+		multimodal.MinMFluxV025Version, multimodal.MFluxRecommendedPackageSpec, multimodal.MFluxRecommendedPillowSpec)
+	if errors.As(err, &verErr) && verErr != nil && verErr.PresetID != "" {
+		msg = fmt.Sprintf("Local image model %s requires mflux >= %s. Upgrade with %s and %s.",
+			verErr.PresetID, verErr.MinimumVersion, multimodal.MFluxRecommendedPackageSpec, multimodal.MFluxRecommendedPillowSpec)
+	}
+	return &unifiedgateway.GatewayError{
+		Code:    multimodal.CodeImageVersionUnsupported,
+		Message: msg,
+		Status:  http.StatusServiceUnavailable,
+	}
 }
 
 func mapMFluxSecurityFloorGatewayErr(err error) *unifiedgateway.GatewayError {

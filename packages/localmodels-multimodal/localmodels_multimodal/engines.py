@@ -1266,3 +1266,49 @@ def cancel_engine(
                     pass
     clear_job_record(paths, "engine", spec.id)
     return probe_engine(spec, paths, platform_info)
+
+
+def build_mflux_generate_argv(
+    model_id: str,
+    *,
+    prompt: str,
+    output_path: str,
+    width: int = 1024,
+    height: int = 1024,
+    steps: Optional[int] = None,
+    quant_bits: Optional[int] = None,
+    host_memory_bytes: int = 0,
+    small_text_encoder: Optional[bool] = None,
+    mflux_v025_capable: bool = True,
+    managed_model_path: str = "",
+    ref_image_path: str = "",
+    negative_prompt: str = "",
+    guidance: Optional[float] = None,
+    seed: Optional[int] = None,
+    extra_args: Tuple[str, ...] = (),
+) -> List[str]:
+    """Build validated mflux v0.25.0+ CLI arguments for a catalog image model."""
+    from .catalog import MODELS_BY_ID
+    from .mflux_preflight import build_mflux_cli_args
+
+    spec = MODELS_BY_ID.get((model_id or "").strip().lower())
+    if spec is None or spec.engine != "mflux":
+        raise MultimodalError("MODEL_UNKNOWN", f"Unknown mflux model: {model_id}")
+    return build_mflux_cli_args(
+        spec,
+        prompt=prompt,
+        output_path=output_path,
+        width=width,
+        height=height,
+        steps=steps,
+        quant_bits=quant_bits,
+        host_memory_bytes=host_memory_bytes,
+        small_text_encoder=small_text_encoder,
+        mflux_v025_capable=mflux_v025_capable,
+        managed_model_path=managed_model_path,
+        ref_image_path=ref_image_path,
+        negative_prompt=negative_prompt,
+        guidance=guidance,
+        seed=seed,
+        extra_args=extra_args,
+    )
