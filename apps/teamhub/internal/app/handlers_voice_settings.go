@@ -38,6 +38,7 @@ type voiceSettingsPatchBody struct {
 	CustomVocabulary      json.RawMessage `json:"custom_vocabulary"`
 	SpokenLanguages       json.RawMessage `json:"spoken_languages"`
 	SummaryOutputLanguage *string         `json:"summary_output_language"`
+	AudioRetentionPolicy  *string         `json:"audio_retention_policy"`
 }
 
 // getVoiceSettings returns the caller's voice transcription settings in one Tenant.
@@ -85,6 +86,7 @@ func (a *App) updateVoiceSettings(c *gin.Context) {
 		"custom_vocabulary":       true,
 		"spoken_languages":        true,
 		"summary_output_language": true,
+		"audio_retention_policy":  true,
 	}
 	for key := range raw {
 		if !allowed[key] {
@@ -115,6 +117,7 @@ func (a *App) updateVoiceSettings(c *gin.Context) {
 		TtsVolume:             body.TtsVolume,
 		TtsCoexistPolicy:      body.TtsCoexistPolicy,
 		SummaryOutputLanguage: body.SummaryOutputLanguage,
+		AudioRetentionPolicy:  body.AudioRetentionPolicy,
 	}
 	if _, hasComputer := raw["local_computer_id"]; hasComputer {
 		update.SetLocalComputerID = true
@@ -174,6 +177,13 @@ func (a *App) updateVoiceSettings(c *gin.Context) {
 		trimmed := bytes.TrimSpace(rawOutLang)
 		if len(trimmed) == 0 || trimmed[0] != '"' {
 			a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "summary_output_language must be a string")
+			return
+		}
+	}
+	if rawRetention, hasRetention := raw["audio_retention_policy"]; hasRetention {
+		trimmed := bytes.TrimSpace(rawRetention)
+		if len(trimmed) == 0 || trimmed[0] != '"' {
+			a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "audio_retention_policy must be a string")
 			return
 		}
 	}
@@ -342,6 +352,10 @@ func voiceSettingsModel(settings voice.Settings) httpapi.VoiceSettings {
 	if summaryOutLang == "" {
 		summaryOutLang = voice.DefaultSummaryOutputLanguage
 	}
+	audioRetention := httpapi.VoiceAudioRetentionPolicy(settings.AudioRetentionPolicy)
+	if !audioRetention.Valid() {
+		audioRetention = httpapi.VoiceAudioRetentionPolicyForever
+	}
 	return httpapi.VoiceSettings{
 		SpeechProvider:        httpapi.VoiceSpeechProvider(settings.SpeechProvider),
 		LocalComputerId:       settings.LocalComputerID,
@@ -361,6 +375,7 @@ func voiceSettingsModel(settings voice.Settings) httpapi.VoiceSettings {
 		CustomVocabulary:      &customVocab,
 		SpokenLanguages:       &spokenLangs,
 		SummaryOutputLanguage: &summaryOutLang,
+		AudioRetentionPolicy:  &audioRetention,
 		UpdatedAt:             settings.UpdatedAt,
 	}
 }

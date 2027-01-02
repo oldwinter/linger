@@ -1,7 +1,9 @@
+import crypto from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
 
 import {
   fetchTeamHubDocumentVersionContent,
+  fetchTeamHubEffectiveMeetingTranscriptContent,
   teamHubContentAccess,
 } from "../../src/memory/teamhub-content.js";
 import { serviceCredential } from "@linger/service-kit/node";
@@ -115,5 +117,80 @@ describe("TeamHub content access", () => {
     await expect(
       fetchTeamHubDocumentVersionContent(access, "tenant", "version"),
     ).rejects.toThrow("TeamHub content read failed with HTTP 404");
+  });
+
+  it("reads the owner effective meeting transcript and verifies X-Content-SHA256", async () => {
+    let request: Request | undefined;
+    const body =
+      "# Effective Meeting Transcript\n\n--- Resumed Capture Segment 1 ---\n[00:01:05 - 00:01:12] Alice: Continued decision.\n";
+    const payload = new TextEncoder().encode(body);
+    const sha256 = crypto.createHash("sha256").update(payload).digest("hex");
+    const access = teamHubContentAccess({
+      TEAMHUB_BASE_URL: "https://teamhub.example/base",
+      LINGER_SECRET_SEED: seed,
+    });
+    access.fetch = vi.fn(async (input, init) => {
+      request = new Request(input, init);
+      return new Response(payload, {
+        status: 200,
+        headers: { "X-Content-SHA256": sha256 },
+      });
+    });
+
+    const result = await fetchTeamHubEffectiveMeetingTranscriptContent(
+      access,
+      "tenant_a",
+      "cap_123",
+      "actor_owner",
+    );
+    expect(Buffer.from(result.bytes).toString("utf8")).toBe(body);
+    expect(result.sha256).toBe(sha256);
+    expect(request?.url).toBe(
+      "https://teamhub.example/base/v0/memory/fetch_session/tenants/tenant_a/captures/cap_123/transcript?owner_actor_id=actor_owner",
+    );
+
+    access.fetch = vi.fn(
+      async () =>
+        new Response(payload, {
+          status: 200,
+          headers: { "X-Content-SHA256": "0".repeat(64) },
+        }),
+    );
+    await expect(
+      fetchTeamHubEffectiveMeetingTranscriptContent(
+        access,
+        "tenant_a",
+        "cap_123",
+        "actor_owner",
+      ),
+    ).rejects.toThrow("integrity check failed");
+
+    access.fetch = vi.fn(async () => new Response(payload, { status: 200 }));
+    await expect(
+      fetchTeamHubEffectiveMeetingTranscriptContent(
+        access,
+        "tenant_a",
+        "cap_123",
+        "actor_owner",
+      ),
+    ).rejects.toThrow("integrity header is missing or malformed");
+
+    for (const badHeader of ["", "not-a-sha", "abc123", "z".repeat(64)]) {
+      access.fetch = vi.fn(
+        async () =>
+          new Response(payload, {
+            status: 200,
+            headers: { "X-Content-SHA256": badHeader },
+          }),
+      );
+      await expect(
+        fetchTeamHubEffectiveMeetingTranscriptContent(
+          access,
+          "tenant_a",
+          "cap_123",
+          "actor_owner",
+        ),
+      ).rejects.toThrow("integrity header is missing or malformed");
+    }
   });
 });

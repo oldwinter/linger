@@ -70,6 +70,16 @@ var (
 	ErrMeetingNotEligible = errors.New("meeting summary cannot be regenerated for this recording")
 	// ErrMeetingArchived reports an operation rejected because the meeting is hidden or archived.
 	ErrMeetingArchived = errors.New("meeting is archived or hidden")
+	// ErrMeetingCaptureInProgress reports an operation rejected because recording or continuation is active.
+	ErrMeetingCaptureInProgress = errors.New("meeting capture is currently in progress")
+	// ErrAudioNotRetained reports that raw audio has already been deleted or is unavailable.
+	ErrAudioNotRetained = errors.New("meeting audio is no longer retained")
+	// ErrConfirmationRequired reports that a transcript-replacing call lacked explicit confirmation.
+	ErrConfirmationRequired = errors.New("explicit confirmation is required")
+	// ErrAirgapBlocked reports an operation blocked because Air-Gap / offline mode prohibits cloud calls.
+	ErrAirgapBlocked = errors.New("operation blocked in Air-Gap offline mode")
+	// ErrSTTUnavailable reports that no configured speech-to-text backend is currently ready.
+	ErrSTTUnavailable = errors.New("speech-to-text provider is unavailable")
 )
 
 // RoomMessagePublisher publishes a formatted meeting summary into an authorized Room.
@@ -80,15 +90,22 @@ type SummaryLoader func(ctx context.Context, tenantID, ownerActorID, captureSess
 
 // Service implements Anarlog Wave 1 & Wave 2 meeting workspace and lifecycle operations.
 type Service struct {
-	pool              *pgxpool.Pool
-	queries           *store.Queries
-	logger            *slog.Logger
-	publishToRoom     RoomMessagePublisher
-	loadMemorySummary SummaryLoader
-	preBrief          preBriefRuntime
-	audioObjectExists AudioObjectChecker
-	confirmLockHook   func(stage string)
-	beginTx           func(ctx context.Context, fn func(pgx.Tx) error) error
+	pool                              *pgxpool.Pool
+	queries                           *store.Queries
+	logger                            *slog.Logger
+	publishToRoom                     RoomMessagePublisher
+	loadMemorySummary                 SummaryLoader
+	preBrief                          preBriefRuntime
+	deleteAudioObject                 AudioObjectDeleter
+	audioObjectExists                 AudioObjectChecker
+	retranscribeAudio                 AudioRetranscriber
+	decodeAudioSegmentSlice           AudioSegmentSliceDecoder
+	triggerSummaryRefresh             SummaryRefreshTrigger
+	loadVoiceSettings                 VoiceSettingsLoader
+	confirmLockHook                   func(stage string)
+	updateCompletedReplayBodyHook     func(ctx context.Context, scope, operation, key string, body []byte) error
+	audioRetentionBeforeReconcileHook func(captureID string)
+	beginTx                           func(ctx context.Context, fn func(pgx.Tx) error) error
 }
 
 func (s *Service) canBeginTx() bool {
@@ -112,7 +129,12 @@ type Config struct {
 	IsCloudBlocked             func(ctx context.Context, tenantID string) bool
 	PreBriefLocalSynthesizer   PreBriefSynthesizer
 	PreBriefRuntimeSynthesizer PreBriefSynthesizer
+	DeleteAudioObject          AudioObjectDeleter
 	AudioObjectExists          AudioObjectChecker
+	RetranscribeAudio          AudioRetranscriber
+	DecodeAudioSegmentSlice    AudioSegmentSliceDecoder
+	TriggerSummaryRefresh      SummaryRefreshTrigger
+	LoadVoiceSettings          VoiceSettingsLoader
 }
 
 // New constructs a meetingworkspace Service backed by PostgreSQL.
@@ -126,13 +148,18 @@ func New(cfg Config) *Service {
 		logger = slog.Default()
 	}
 	return &Service{
-		pool:              cfg.Pool,
-		queries:           q,
-		logger:            logger,
-		publishToRoom:     cfg.PublishToRoom,
-		loadMemorySummary: cfg.LoadMemorySummary,
-		preBrief:          newPreBriefRuntime(cfg),
-		audioObjectExists: cfg.AudioObjectExists,
+		pool:                    cfg.Pool,
+		queries:                 q,
+		logger:                  logger,
+		publishToRoom:           cfg.PublishToRoom,
+		loadMemorySummary:       cfg.LoadMemorySummary,
+		preBrief:                newPreBriefRuntime(cfg),
+		deleteAudioObject:       cfg.DeleteAudioObject,
+		audioObjectExists:       cfg.AudioObjectExists,
+		retranscribeAudio:       cfg.RetranscribeAudio,
+		decodeAudioSegmentSlice: cfg.DecodeAudioSegmentSlice,
+		triggerSummaryRefresh:   cfg.TriggerSummaryRefresh,
+		loadVoiceSettings:       cfg.LoadVoiceSettings,
 	}
 }
 
@@ -172,6 +199,7 @@ type TranscriptWorkspace struct {
 	HasEdits           bool
 	Segments           []ResolvedSegment
 	OriginalSegments   []StoredSegment
+	CaptureSegments    []CaptureSegmentSummary
 	Speakers           []SpeakerBinding
 	SelfSpeakerProfile *SelfSpeakerProfile
 	RenderedMarkdown   string
@@ -603,16 +631,15 @@ func (s *Service) ApplyTranscriptEdit(
 		if err := q.AcquireAdvisoryTransactionLock(ctx, MutationLockKey(tenantID, ownerActorID, captureID)); err != nil {
 			return err
 		}
-		origRows, err := q.ListMeetingOriginalTranscriptSegments(ctx, captureID)
-		if err != nil {
-			return fmt.Errorf("list original transcript segments: %w", err)
-		}
 		var clipEnd *int64
 		if capture.TranscriptEndOffsetMs.Valid {
 			v := capture.TranscriptEndOffsetMs.Int64
 			clipEnd = &v
 		}
-		original := SegmentsFromOriginal(origRows, clipEnd)
+		original, err := s.loadOriginalTranscriptSegments(ctx, q, captureID, clipEnd)
+		if err != nil {
+			return err
+		}
 
 		revRow, revErr := q.GetMeetingTranscriptRevision(ctx, store.GetMeetingTranscriptRevisionParams{
 			TenantID:         tenantID,
@@ -631,7 +658,7 @@ func (s *Service) ApplyTranscriptEdit(
 			if err := json.Unmarshal(revRow.Segments, &decoded); err != nil {
 				return fmt.Errorf("decode transcript revision: %w", err)
 			}
-			currentSegments = decoded
+			currentSegments = OverlayMissingContinuationSegments(decoded, original)
 		}
 		if currentVersion != input.ExpectedVersion {
 			return ErrTranscriptConflict
@@ -1466,7 +1493,7 @@ func (s *Service) ResolveQuickNotesContext(ctx context.Context, tenantID, ownerA
 			durationLabel = formatDurationLabel(capture.TranscriptEndOffsetMs.Int64 - capture.TranscriptStartOffsetMs.Int64)
 		}
 		if ws, wsErr := s.buildTranscriptWorkspace(ctx, s.queries, capture, tenantID, ownerActorID); wsErr == nil {
-			if ws.HasEdits || len(ws.Speakers) > 0 {
+			if ws.HasEdits || ws.RevisionVersion > 0 || len(ws.Speakers) > 0 || len(ws.CaptureSegments) > 1 {
 				effectiveTranscript = ws.RenderedMarkdown
 			}
 			for _, spk := range ws.Speakers {
@@ -1558,22 +1585,36 @@ func (s *Service) authorizeCapture(ctx context.Context, tenantID, ownerActorID, 
 	return row, nil
 }
 
+func (s *Service) loadOriginalTranscriptSegments(ctx context.Context, q *store.Queries, captureID string, clipEnd *int64) ([]StoredSegment, error) {
+	if s.pool != nil {
+		rows, err := q.ListMeetingJoinedOriginalTranscriptSegments(ctx, captureID)
+		if err != nil {
+			return nil, fmt.Errorf("list joined original transcript segments: %w", err)
+		}
+		return SegmentsFromJoinedOriginal(rows, clipEnd), nil
+	}
+	rows, err := q.ListMeetingOriginalTranscriptSegments(ctx, captureID)
+	if err != nil {
+		return nil, fmt.Errorf("list original transcript segments: %w", err)
+	}
+	return SegmentsFromOriginal(rows, clipEnd), nil
+}
+
 func (s *Service) buildTranscriptWorkspace(
 	ctx context.Context,
 	q *store.Queries,
 	capture store.AuthorizeMeetingWorkspaceCaptureRow,
 	tenantID, ownerActorID string,
 ) (TranscriptWorkspace, error) {
-	origRows, err := q.ListMeetingOriginalTranscriptSegments(ctx, capture.ID)
-	if err != nil {
-		return TranscriptWorkspace{}, fmt.Errorf("list original transcript segments: %w", err)
-	}
 	var clipEnd *int64
 	if capture.TranscriptEndOffsetMs.Valid {
 		v := capture.TranscriptEndOffsetMs.Int64
 		clipEnd = &v
 	}
-	original := SegmentsFromOriginal(origRows, clipEnd)
+	original, err := s.loadOriginalTranscriptSegments(ctx, q, capture.ID, clipEnd)
+	if err != nil {
+		return TranscriptWorkspace{}, err
+	}
 
 	effective := original
 	revVersion := 0
@@ -1595,7 +1636,7 @@ func (s *Service) buildTranscriptWorkspace(
 		if err := json.Unmarshal(revRow.Segments, &decoded); err != nil {
 			return TranscriptWorkspace{}, fmt.Errorf("decode transcript revision: %w", err)
 		}
-		effective = decoded
+		effective = OverlayMissingContinuationSegments(decoded, original)
 	} else if !errors.Is(revErr, pgx.ErrNoRows) {
 		return TranscriptWorkspace{}, fmt.Errorf("read transcript revision: %w", revErr)
 	}
@@ -1664,6 +1705,8 @@ func (s *Service) buildTranscriptWorkspace(
 	}
 	speakers := ResolveEffectiveSpeakers(speakerOrder, speakerCounts, explicitBindings, selfProfile)
 
+	captureSegments := s.loadCaptureSegmentsForWorkspaceTx(ctx, q, tenantID, ownerActorID, capture.ID)
+
 	baseOffsetMS := capture.RequestedTranscriptStartOffsetMs
 	if capture.TranscriptStartOffsetMs.Valid {
 		baseOffsetMS = capture.TranscriptStartOffsetMs.Int64
@@ -1678,6 +1721,7 @@ func (s *Service) buildTranscriptWorkspace(
 		HasEdits:           hasEdits,
 		Segments:           resolved,
 		OriginalSegments:   original,
+		CaptureSegments:    captureSegments,
 		Speakers:           speakers,
 		SelfSpeakerProfile: selfProfile,
 		RenderedMarkdown:   RenderResolvedTranscriptMarkdown(resolved, baseOffsetMS, generatedAt),
