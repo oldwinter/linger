@@ -465,256 +465,32 @@ func hexNibble(c byte) (byte, bool) {
 	}
 }
 
-type posixMapfileParseResult struct {
-	tainted          []string
-	mutatedHome      bool
-	callbacks        []string
-	callbackFlags    []uint8
-	hasDynamicOption bool
-	hasDynamicTarget bool
-}
-
-// extractPosixHereStringsDetailed extracts unquoted `<<<` here-string
-// operands from a tokenized POSIX segment while preserving each operand's
-// quoting flags so callers can distinguish single-quoted literals from
-// double-quoted or unquoted strings that perform command substitution.
-func extractPosixHereStringsDetailed(argv []string, quoted []bool, flags []uint8) (cleanArgv []string, cleanQuoted []bool, cleanFlags []uint8, hereStrings []string, hereStringFlags []uint8) {
-	hasHere := false
-	for i, tok := range argv {
-		if i < len(quoted) && quoted[i] {
-			continue
-		}
-		if _, matched := cutPosixHereStringToken(tok); matched {
-			hasHere = true
-			break
-		}
-	}
-	if !hasHere {
-		return argv, quoted, flags, nil, nil
-	}
-	cleanArgv = make([]string, 0, len(argv))
-	if len(quoted) > 0 {
-		cleanQuoted = make([]bool, 0, len(quoted))
-	}
-	if len(flags) > 0 {
-		cleanFlags = make([]uint8, 0, len(flags))
-	}
-	for i := 0; i < len(argv); i++ {
-		tok := argv[i]
-		isQ := i < len(quoted) && quoted[i]
-		if !isQ {
-			if attached, matched := cutPosixHereStringToken(tok); matched {
-				if attached != "" {
-					var hf uint8
-					if i < len(flags) {
-						hf = flags[i]
-					}
-					hereStrings = append(hereStrings, attached)
-					hereStringFlags = append(hereStringFlags, hf)
-				} else if i+1 < len(argv) {
-					var hf uint8
-					if i+1 < len(flags) {
-						hf = flags[i+1]
-					}
-					hereStrings = append(hereStrings, argv[i+1])
-					hereStringFlags = append(hereStringFlags, hf)
-					i++
-				}
-				continue
-			}
-		}
-		cleanArgv = append(cleanArgv, tok)
-		if len(quoted) > 0 {
-			cleanQuoted = append(cleanQuoted, isQ)
-		}
-		if len(flags) > 0 && i < len(flags) {
-			cleanFlags = append(cleanFlags, flags[i])
-		}
-	}
-	return cleanArgv, cleanQuoted, cleanFlags, hereStrings, hereStringFlags
-}
-
-// parsePosixMapfileArgs parses bash `mapfile` / `readarray` options and target
-// array variables, capturing every `-C <callback>` argument (including attached
-// `-C<cb>` and bundled short flags like `-tC <cb>` / `-tC<cb>` while respecting
-// `--` end-of-options and option arguments such as `-dC` or `-d' '`).
-func parsePosixMapfileArgs(argv []string, flags []uint8) posixMapfileParseResult {
-	var res posixMapfileParseResult
-	endOfOpts := false
+// isUnsafePosixEnableArgs reports whether bash `enable` uses `-n` (disable
+// builtin for PATH shadowing), `-f` (`dlopen`), or dynamic options before `--`.
+func isUnsafePosixEnableArgs(argv []string, flags []uint8) bool {
 	for i := 1; i < len(argv); i++ {
-		rawTok := argv[i]
-		if rawTok == "" {
+		tok := argv[i]
+		if tok == "" {
 			continue
 		}
-		var tokFlag uint8
+		if tok == "--" {
+			return false
+		}
+		var f uint8
 		if i < len(flags) {
-			tokFlag = flags[i]
+			f = flags[i]
 		}
-		isQuoted := tokFlag&posixTokQuoted != 0
-		isSingleOnly := tokFlag&posixTokSingleQuotedOnly != 0
-		if !endOfOpts {
-			if rawTok == "--" {
-				endOfOpts = true
-				continue
-			}
-			trimmed := strings.TrimSpace(rawTok)
-			if !isQuoted && (strings.HasPrefix(trimmed, "<") || strings.HasPrefix(trimmed, ">")) {
-				break
-			}
-			if strings.HasPrefix(rawTok, "-") && rawTok != "-" {
-				for j := 1; j < len(rawTok); j++ {
-					switch rawTok[j] {
-					case 'C':
-						var cb string
-						cbFlag := tokFlag
-						if j+1 < len(rawTok) {
-							cb = rawTok[j+1:]
-						} else if i+1 < len(argv) {
-							i++
-							cb = argv[i]
-							if i < len(flags) {
-								cbFlag = flags[i]
-							} else {
-								cbFlag = 0
-							}
-						}
-						res.callbacks = append(res.callbacks, cb)
-						res.callbackFlags = append(res.callbackFlags, cbFlag)
-						j = len(rawTok)
-					case 'd', 'n', 'O', 's', 'u', 'c':
-						if j+1 >= len(rawTok) && i+1 < len(argv) {
-							i++
-						}
-						j = len(rawTok)
-					case 't':
-						// No-argument flag; continue scanning bundled short flags.
-					case '$', '`':
-						if !isSingleOnly {
-							res.hasDynamicOption = true
-						}
-						j = len(rawTok)
-					default:
-						if !isSingleOnly && rawTok[j] == '{' && tokenHasBraceExpansionSyntax(rawTok) && (len(flags) == 0 || tokFlag&posixTokUnquotedBrace != 0) {
-							res.hasDynamicOption = true
-							j = len(rawTok)
-						}
-					}
+		dynOK := f&posixTokSingleQuotedOnly == 0
+		hasBrace := tokenHasBraceExpansionSyntax(tok) && (len(flags) == 0 || f&posixTokUnquotedBrace != 0)
+		if strings.HasPrefix(tok, "-") && tok != "-" {
+			for j := 1; j < len(tok); j++ {
+				if tok[j] == 'n' || tok[j] == 'f' || (dynOK && (tok[j] == '$' || tok[j] == '`' || (tok[j] == '{' && hasBrace))) {
+					return true
 				}
-				continue
 			}
-			if !isSingleOnly && strings.ContainsAny(rawTok, "$`") {
-				res.hasDynamicOption = true
-				continue
-			}
-			if tokenHasBraceExpansionSyntax(rawTok) && (len(flags) == 0 || tokFlag&posixTokUnquotedBrace != 0) {
-				res.hasDynamicOption = true
-				continue
-			}
-			endOfOpts = true
-		}
-		target := strings.TrimSpace(rawTok)
-		if isValidPosixVarName(target) {
-			res.tainted = append(res.tainted, target)
-			if target == "HOME" {
-				res.mutatedHome = true
-			}
-		} else if !isSingleOnly && strings.ContainsAny(target, "$`") {
-			res.hasDynamicTarget = true
-		}
-	}
-	if len(res.tainted) == 0 {
-		res.tainted = []string{"MAPFILE"}
-	}
-	return res
-}
-
-func isPosixInertMapfileCallbackHead(head string) bool {
-	switch head {
-	case "echo", "true", "false", ":":
-		return true
-	default:
-		return false
-	}
-}
-
-// extractPosixShadowedInertFuncDef detects bash function definitions that
-// shadow one of the inert mapfile callback builtins (`echo`, `true`, `false`,
-// `:`), including compact `echo(){` and non-identifier `:()` forms not matched
-// by identifier-only function header checks.
-func extractPosixShadowedInertFuncDef(argv []string) string {
-	if len(argv) == 0 {
-		return ""
-	}
-	first := strings.TrimSpace(argv[0])
-	if first == "function" && len(argv) > 1 {
-		cand := strings.TrimSpace(argv[1])
-		cand = strings.TrimSuffix(cand, "{")
-		cand = strings.TrimSuffix(cand, "()")
-		if isPosixInertMapfileCallbackHead(cand) {
-			return cand
-		}
-		return ""
-	}
-	if idx := strings.Index(first, "()"); idx > 0 {
-		cand := first[:idx]
-		if isPosixInertMapfileCallbackHead(cand) {
-			return cand
-		}
-	}
-	if len(argv) > 1 && strings.HasPrefix(strings.TrimSpace(argv[1]), "()") && isPosixInertMapfileCallbackHead(first) {
-		return first
-	}
-	return ""
-}
-
-// analyzePosixMapfileCallback enforces a strict fail-closed positive allowlist
-// on bash `mapfile`/`readarray -C <callback>` strings. Because bash executes
-// `"<callback> <index> '<line>'"` via `evalstring()`, only non-empty,
-// metacharacter-free callbacks whose unshadowed command head is strictly one of
-// `echo`, `true`, `false`, or `:` are allowed; everything else fails closed.
-func analyzePosixMapfileCallback(cb string, shadowedCmds map[string]bool, aliases map[string]string, forceFailClosed bool) []*permission.Desktop {
-	if forceFailClosed {
-		return []*permission.Desktop{windowsFailClosedBlockedAppDesktop("dynamic or shadowed POSIX mapfile/readarray -C callback")}
-	}
-	trimmed := strings.Trim(cb, " \t")
-	if trimmed == "" {
-		return []*permission.Desktop{windowsFailClosedBlockedAppDesktop("empty POSIX mapfile/readarray -C callback")}
-	}
-	for i := 0; i < len(trimmed); i++ {
-		b := trimmed[i]
-		if (b < 0x20 && b != '\t') || b == 0x7f {
-			return []*permission.Desktop{windowsFailClosedBlockedAppDesktop("non-inert POSIX mapfile/readarray -C callback")}
-		}
-		switch b {
-		case '`', '$', ';', '|', '&', '(', ')', '{', '}', '<', '>', '*', '?', '[', ']', '~', '\\', '\'', '"':
-			return []*permission.Desktop{windowsFailClosedBlockedAppDesktop("non-inert POSIX mapfile/readarray -C callback")}
-		}
-	}
-	headEnd := strings.IndexAny(trimmed, " \t")
-	head := trimmed
-	if headEnd >= 0 {
-		head = trimmed[:headEnd]
-	}
-	if !isPosixInertMapfileCallbackHead(head) {
-		return []*permission.Desktop{windowsFailClosedBlockedAppDesktop("non-inert POSIX mapfile/readarray -C callback")}
-	}
-	if (shadowedCmds != nil && shadowedCmds[head]) || (aliases != nil && aliases[head] != "") {
-		return []*permission.Desktop{windowsFailClosedBlockedAppDesktop("shadowed POSIX mapfile/readarray -C callback")}
-	}
-	return nil
-}
-
-// inspectPosixMapfileRedirs fails closed when a `mapfile`/`readarray`
-// here-string operand is not single-quoted and contains active command or
-// arithmetic substitution syntax (`$(...)` or backticks).
-func inspectPosixMapfileRedirs(hereStrings []string, hereStringFlags []uint8) []*permission.Desktop {
-	for i, hs := range hereStrings {
-		if i < len(hereStringFlags) && hereStringFlags[i]&posixTokSingleQuotedOnly != 0 {
 			continue
 		}
-		if strings.Contains(hs, "$(") || strings.ContainsRune(hs, '`') {
-			return []*permission.Desktop{windowsFailClosedBlockedAppDesktop("dynamic POSIX mapfile here-string command substitution")}
-		}
+		return (dynOK && strings.ContainsAny(tok, "$`")) || hasBrace
 	}
-	return nil
+	return false
 }

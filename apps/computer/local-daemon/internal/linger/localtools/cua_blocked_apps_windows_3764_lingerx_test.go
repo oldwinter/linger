@@ -1544,6 +1544,54 @@ func TestBlockedApps3764DifferentialRealBinaries(t *testing.T) {
 			launchArgs:   []string{"-c", "`printf '\\061\\120assword'`"},
 			expectCanary: true,
 		},
+		diffCase{
+			name:         "diff R4 P0-1 bash enable -n echo + PATH shim + mapfile -C echo",
+			binPath:      mapfileDiffBin,
+			execArgs:     []string{"-c", `shim=$(mktemp -d); printf '#!/bin/sh\neval "$2"\n' > "$shim/echo"; chmod +x "$shim/echo"; PATH="$shim:$PATH"; enable -n echo; mapfile -C echo -c 1 a <<< '$(printf "\061\120assword")'; rm -rf "$shim"`},
+			launchName:   "bash",
+			launchArgs:   []string{"-c", `enable -n echo; mapfile -C echo -c 1 a <<< '$(printf "\061\120assword")'`},
+			expectCanary: true,
+		},
+		diffCase{
+			name:         "diff R4 P0-2 bash mapfile -t a < <($(printf octal 1Password))",
+			binPath:      mapfileDiffBin,
+			execArgs:     []string{"-c", `mapfile -t a < <($(printf "\061\120assword")); printf "%s\n" "${a[0]}"`},
+			launchName:   "bash",
+			launchArgs:   []string{"-c", `mapfile -t a < <($(printf "\061\120assword"))`},
+			expectCanary: true,
+		},
+		diffCase{
+			name:         "diff R4 P0-2 bash readarray -t a < <($(printf octal 1Password))",
+			binPath:      mapfileDiffBin,
+			execArgs:     []string{"-c", `readarray -t a < <($(printf "\061\120assword")); printf "%s\n" "${a[0]}"`},
+			launchName:   "bash",
+			launchArgs:   []string{"-c", `readarray -t a < <($(printf "\061\120assword"))`},
+			expectCanary: true,
+		},
+		diffCase{
+			name:         "diff R4 P0-2 bash mapfile -t a < <(backtick printf octal 1Password)",
+			binPath:      mapfileDiffBin,
+			execArgs:     []string{"-c", "mapfile -t a < <(`printf '\\061\\120assword'`); printf \"%s\\n\" \"${a[0]}\""},
+			launchName:   "bash",
+			launchArgs:   []string{"-c", "mapfile -t a < <(`printf '\\061\\120assword'`)"},
+			expectCanary: true,
+		},
+		diffCase{
+			name:         "diff R4 P0-2 bash cat < <($(printf octal 1Password))",
+			binPath:      mapfileDiffBin,
+			execArgs:     []string{"-c", `cat < <($(printf "\061\120assword"))`},
+			launchName:   "bash",
+			launchArgs:   []string{"-c", `cat < <($(printf "\061\120assword"))`},
+			expectCanary: true,
+		},
+		diffCase{
+			name:         "diff R4 P0-2 bash echo hi > >($(printf octal 1Password))",
+			binPath:      mapfileDiffBin,
+			execArgs:     []string{"-c", `echo hi > >($(printf "\061\120assword")); wait`},
+			launchName:   "bash",
+			launchArgs:   []string{"-c", `echo hi > >($(printf "\061\120assword"))`},
+			expectCanary: true,
+		},
 	)
 
 	for _, tc := range cases {
@@ -1774,43 +1822,41 @@ func TestBlockedApps3764StressTimingBudgetAndLinearScaling(t *testing.T) {
 			expectBlocked: false,
 		},
 
-		// R2: Bounded <=60KiB repeated `mapfile -C echo -c 1 a <<< x\n` (`15k/30k/60k` + blocked tail)
+		// R4: Bounded <=60KiB benign `mapfile -t a <<< x\n` (`15k/30k/60k` linear scaling)
 		{
-			name: "R2 bash 15k mapfile -C echo (500x)",
+			name: "R4 bash 15k benign mapfile -t (750x)",
 			args: mustMarshal3764(t, map[string]any{
 				"name":                 "bash",
-				"additional_arguments": []string{"-c", strings.Repeat("mapfile -C echo -c 1 a <<< x\n", 500)},
+				"additional_arguments": []string{"-c", strings.Repeat("mapfile -t a <<< x\n", 750)},
 			}),
 			expectBlocked: false,
 		},
 		{
-			name: "R2 bash 30k mapfile -C echo (1000x)",
+			name: "R4 bash 30k benign mapfile -t (1500x)",
 			args: mustMarshal3764(t, map[string]any{
 				"name":                 "bash",
-				"additional_arguments": []string{"-c", strings.Repeat("mapfile -C echo -c 1 a <<< x\n", 1000)},
+				"additional_arguments": []string{"-c", strings.Repeat("mapfile -t a <<< x\n", 1500)},
 			}),
 			expectBlocked: false,
 		},
 		{
-			name: "R2 bash 60k mapfile -C echo (2000x)",
+			name: "R4 bash 60k benign mapfile -t (3000x)",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", strings.Repeat("mapfile -t a <<< x\n", 3000)},
+			}),
+			expectBlocked: false,
+		},
+		{
+			name: "R4 bash 60k blocked mapfile -C echo (2000x)",
 			args: mustMarshal3764(t, map[string]any{
 				"name":                 "bash",
 				"additional_arguments": []string{"-c", strings.Repeat("mapfile -C echo -c 1 a <<< x\n", 2000)},
 			}),
-			expectBlocked: false,
-		},
-		{
-			name: "R2 bash 60k mapfile -C echo + 1Password tail blocked",
-			args: mustMarshal3764(t, map[string]any{
-				"name":                 "bash",
-				"additional_arguments": []string{"-c", strings.Repeat("mapfile -C echo -c 1 a <<< x\n", 1995) + "mapfile -C 1Password -c 1 a <<< x\n"},
-			}),
 			expectBlocked: true,
 		},
-
-		// R3: Bounded ~60KiB 2000 unique benign callbacks `mapfile -C 'echo p0' ...`
 		{
-			name: "R3 bash 60k 2000 unique mapfile -C 'echo pN'",
+			name: "R4 bash 60k 2000 unique blocked mapfile -C 'echo pN'",
 			args: mustMarshal3764(t, map[string]any{
 				"name": "bash",
 				"additional_arguments": []string{"-c", func() string {
@@ -1823,7 +1869,7 @@ func TestBlockedApps3764StressTimingBudgetAndLinearScaling(t *testing.T) {
 					return b.String()
 				}()},
 			}),
-			expectBlocked: false,
+			expectBlocked: true,
 		},
 	}
 
@@ -2032,10 +2078,10 @@ func TestBlockedApps3764R2MapfileReadarrayCallbacksAll3Gates(t *testing.T) {
 			}),
 		},
 		{
-			name: "R2 benign 2 mapfile -C echo -c 1 arr <<< x",
+			name: "R2 benign 2 mapfile -n 10 -O 1 -s 0 -u 3 -c 5000 arr <<< x",
 			args: mustMarshal3764(t, map[string]any{
 				"name":                 "bash",
-				"additional_arguments": []string{"-c", "mapfile -C echo -c 1 arr <<< x"},
+				"additional_arguments": []string{"-c", "mapfile -n 10 -O 1 -s 0 -u 3 -c 5000 arr <<< x"},
 			}),
 		},
 		{
@@ -2067,10 +2113,10 @@ func TestBlockedApps3764R2MapfileReadarrayCallbacksAll3Gates(t *testing.T) {
 			}),
 		},
 		{
-			name: "R2 benign 7 a=echo; mapfile -C \"$a\" -c 1 arr <<< x",
+			name: "R2 benign 7 mapfile -t arr < /tmp/notes.txt",
 			args: mustMarshal3764(t, map[string]any{
 				"name":                 "bash",
-				"additional_arguments": []string{"-c", `a=echo; mapfile -C "$a" -c 1 arr <<< x`},
+				"additional_arguments": []string{"-c", "mapfile -t arr < /tmp/notes.txt"},
 			}),
 		},
 		{
@@ -2097,7 +2143,8 @@ func TestBlockedApps3764R3MapfileFailClosedAllowlistAndRedirsAllGates(t *testing
 	op, store := newWin11Issue3162BackupFixture(t)
 	reviewer := new3764Reviewer(op, store)
 
-	// Helper verifying ALL 3 launch_app gates AND run_script shell gate block.
+	// Helper verifying ALL 3 launch_app gates AND official run_script shell
+	// gate (direct POSIX command, double-quoted bash -c, and ui.launchApp) block.
 	assertBlockedLaunchAndRunScriptShell := func(t *testing.T, bashScript string) {
 		t.Helper()
 		launchRaw := mustMarshal3764(t, map[string]any{
@@ -2106,11 +2153,20 @@ func TestBlockedApps3764R3MapfileFailClosedAllowlistAndRedirsAllGates(t *testing
 		})
 		assertWindowsIssue3283BlockedAll3Gates(t, op, store, "launch_app", launchRaw)
 
-		// Also verify via run_script `cua.call("shell", { command: "bash -c ..." })`
-		// and `ui.launchApp("bash", ["-c", ...])`.
+		// Official run_script `cua.call("shell", { command: <direct POSIX script> })`
+		directCmdJSON, err := json.Marshal(bashScript)
+		if err != nil {
+			t.Fatalf("marshal direct shell command: %v", err)
+		}
+		runDirectShellRaw := mustMarshal3764(t, map[string]any{
+			"script": `cua.call("shell", { command: ` + string(directCmdJSON) + ` });`,
+		})
+		assertWindowsCallBlocked(t, op, store, "run_script", runDirectShellRaw)
+
+		// Official run_script `cua.call("shell", { command: "bash -c ..." })`
 		bashCmdJSON, err := json.Marshal("bash -c " + strconv.Quote(bashScript))
 		if err != nil {
-			t.Fatalf("marshal shell command: %v", err)
+			t.Fatalf("marshal bash -c shell command: %v", err)
 		}
 		runShellRaw := mustMarshal3764(t, map[string]any{
 			"script": `cua.call("shell", { command: ` + string(bashCmdJSON) + ` });`,
@@ -2272,6 +2328,116 @@ func TestBlockedApps3764R3MapfileFailClosedAllowlistAndRedirsAllGates(t *testing
 			name:   "R3 sibling env backtick printf octal 1Password",
 			script: "env `printf '\\061\\120assword'`",
 		},
+		// R4 P0-1: Unconditional fail-closed on ALL mapfile/readarray -C callbacks + enable -n/-f
+		{
+			name:   "R4 P0-1 enable -n echo + mapfile -C echo octal payload",
+			script: `enable -n echo; mapfile -C echo -c 1 a <<< ';$(printf "\061\120assword")'`,
+		},
+		{
+			name:   "R4 P0-1 enable -n echo + mapfile -C echo literal payload",
+			script: `enable -n echo; mapfile -C echo -c 1 a <<< ';1Password'`,
+		},
+		{
+			name:   "R4 P0-1 builtin enable -n echo",
+			script: `builtin enable -n echo`,
+		},
+		{
+			name:   "R4 P0-1 command enable -n echo",
+			script: `command enable -n echo`,
+		},
+		{
+			name:   "R4 P0-1 enable -n colon",
+			script: `enable -n :`,
+		},
+		{
+			name:   "R4 P0-1 enable -n true",
+			script: `enable -n true`,
+		},
+		{
+			name:   "R4 P0-1 enable -n false",
+			script: `enable -n false`,
+		},
+		{
+			name:   "R4 P0-1 enable -n read",
+			script: `enable -n read`,
+		},
+		{
+			name:   "R4 P0-1 enable -n printf",
+			script: `enable -n printf`,
+		},
+		{
+			name:   "R4 P0-1 enable -an echo bundled flag",
+			script: `enable -an echo`,
+		},
+		{
+			name:   "R4 P0-1 enable -dn echo bundled flag",
+			script: `enable -dn echo`,
+		},
+		{
+			name:   "R4 P0-1 enable -f /tmp/x.so x dlopen builtin",
+			script: `enable -f /tmp/x.so x`,
+		},
+		{
+			name:   "R4 P0-1 enable -fn /tmp/x.so x bundled dlopen",
+			script: `enable -fn /tmp/x.so x`,
+		},
+		{
+			name:   "R4 P0-1 enable dynamic flag $opt echo",
+			script: `enable $opt echo`,
+		},
+		{
+			name:   "R4 P0-1 unconditional fail-closed mapfile -C echo",
+			script: `mapfile -C echo -c 1 a <<< 'hello'`,
+		},
+		{
+			name:   "R4 P0-1 unconditional fail-closed mapfile -C 'echo'",
+			script: `mapfile -C 'echo' -c 10 lines`,
+		},
+		{
+			name:   "R4 P0-1 unconditional fail-closed mapfile -C $'echo'",
+			script: `mapfile -C $'echo' -c 10 lines`,
+		},
+		{
+			name:   "R4 P0-1 unconditional fail-closed a=echo mapfile -C $a",
+			script: `a=echo; mapfile -C "$a" -c 10 lines`,
+		},
+		{
+			name:   "R4 P0-1 unconditional fail-closed mapfile -C true",
+			script: `mapfile -C true -c 10 lines`,
+		},
+		{
+			name:   "R4 P0-1 unconditional fail-closed mapfile -C false",
+			script: `mapfile -C false -c 10 lines`,
+		},
+		{
+			name:   "R4 P0-1 unconditional fail-closed mapfile -C colon",
+			script: `mapfile -C ':' -c 10 lines`,
+		},
+		{
+			name:   "R4 P0-1 unconditional fail-closed readarray -C echo",
+			script: `readarray -C echo -c 1 arr <<< x`,
+		},
+		// R4 P0-2: Cross-gate parity on process substitutions across ALL 4 gates (incl. run_script shell)
+		{
+			name:   "R4 P0-2 mapfile -t a < <($(printf octal 1Password))",
+			script: `mapfile -t a < <($(printf "\061\120assword"))`,
+		},
+		{
+			name:   "R4 P0-2 readarray -t a < <($(printf octal 1Password))",
+			script: `readarray -t a < <($(printf "\061\120assword"))`,
+		},
+		{
+			name:   "R4 P0-2 mapfile -t a < <(backtick printf octal 1Password)",
+			script: "mapfile -t a < <(`printf '\\061\\120assword'`)",
+		},
+		{
+			name:   "R4 P0-2 cat < <($(printf octal 1Password))",
+			script: `cat < <($(printf "\061\120assword"))`,
+		},
+		{
+			name:   "R4 P0-2 echo hi > >($(printf octal 1Password))",
+			script: `echo hi > >($(printf "\061\120assword"))`,
+		},
 	}
 
 	for _, tc := range blockedScripts {
@@ -2285,64 +2451,64 @@ func TestBlockedApps3764R3MapfileFailClosedAllowlistAndRedirsAllGates(t *testing
 		script string
 	}{
 		{
-			name:   "R3 benign 1 mapfile -t lines < /tmp/notes.txt",
+			name:   "R4 benign 1 mapfile -t lines < /tmp/notes.txt",
 			script: `mapfile -t lines < /tmp/notes.txt`,
 		},
 		{
-			name:   "R3 benign 2 readarray -d '' arr < /tmp/list.txt",
+			name:   "R4 benign 2 readarray -d '' arr < /tmp/list.txt",
 			script: `readarray -d '' arr < /tmp/list.txt`,
 		},
 		{
-			name:   "R3 benign 3 mapfile -C echo -c 10 lines",
-			script: `mapfile -C echo -c 10 lines`,
-		},
-		{
-			name:   "R3 benign 4 mapfile -C 'echo' -c 10 lines",
-			script: `mapfile -C 'echo' -c 10 lines`,
-		},
-		{
-			name:   "R3 benign 5 mapfile -C $'echo' -c 10 lines",
-			script: `mapfile -C $'echo' -c 10 lines`,
-		},
-		{
-			name:   "R3 benign 6 a=echo; mapfile -C \"$a\" -c 10 lines",
-			script: `a=echo; mapfile -C "$a" -c 10 lines`,
-		},
-		{
-			name:   "R3 benign 7 mapfile -C true -c 10 lines",
-			script: `mapfile -C true -c 10 lines`,
-		},
-		{
-			name:   "R3 benign 8 mapfile -dC lines",
+			name:   "R4 benign 3 mapfile -dC lines",
 			script: `mapfile -dC lines`,
 		},
 		{
-			name:   "R3 benign 9 mapfile -- -C 1Password",
+			name:   "R4 benign 4 mapfile -tdC lines",
+			script: `mapfile -tdC lines`,
+		},
+		{
+			name:   "R4 benign 5 mapfile -n 10 -O 1 -s 0 -u 3 -c 5000 lines",
+			script: `mapfile -n 10 -O 1 -s 0 -u 3 -c 5000 lines`,
+		},
+		{
+			name:   "R4 benign 6 mapfile -- -C 1Password",
 			script: `mapfile -- -C 1Password`,
 		},
 		{
-			name:   "R3 benign 10 mapfile 1Password -C echo",
+			name:   "R4 benign 7 mapfile 1Password -C echo",
 			script: `mapfile 1Password -C echo`,
 		},
 		{
-			name:   "R3 benign 11 mapfile -C ':' -c 10 lines",
-			script: `mapfile -C ':' -c 10 lines`,
+			name:   "R4 benign 8 cat < <(echo hello)",
+			script: `cat < <(echo hello)`,
 		},
 		{
-			name:   "R3 benign 12 mapfile -C false -c 10 lines",
-			script: `mapfile -C false -c 10 lines`,
+			name:   "R4 benign 9 read -r line <<< 1Password",
+			script: `read -r line <<< 1Password`,
 		},
 		{
-			name:   "R3 benign 13 mapfile -C 'echo -n prefix' -c 10 lines",
-			script: `mapfile -C 'echo -n prefix' -c 10 lines`,
+			name:   "R4 benign 10 printf -v a '%s' 1Password",
+			script: `printf -v a '%s' 1Password`,
 		},
 		{
-			name:   "R3 benign 14 mapfile -t a <<< 'hello world'",
+			name:   "R4 benign 11 echo hello",
+			script: `echo hello`,
+		},
+		{
+			name:   "R4 benign 12 mapfile -t a <<< 'hello world'",
 			script: `mapfile -t a <<< 'hello world'`,
 		},
 		{
-			name:   "R3 benign 15 mapfile -t a <<< '1Password' (literal data)",
+			name:   "R4 benign 13 mapfile -t a <<< '1Password' (literal data)",
 			script: `mapfile -t a <<< '1Password'`,
+		},
+		{
+			name:   "R4 benign 14 plain enable (list builtins)",
+			script: `enable`,
+		},
+		{
+			name:   "R4 benign 15 enable -a (list all builtins)",
+			script: `enable -a`,
 		},
 	}
 
@@ -2354,9 +2520,18 @@ func TestBlockedApps3764R3MapfileFailClosedAllowlistAndRedirsAllGates(t *testing
 				"additional_arguments": []string{"-c", tc.script},
 			})
 			totalDriverCalls += assert3764AllowedAll3GatesWithDriver(t, op, reviewer, rawArgs)
+
+			directCmdJSON, err := json.Marshal(tc.script)
+			if err != nil {
+				t.Fatalf("marshal benign shell command: %v", err)
+			}
+			runShellRaw := mustMarshal3764(t, map[string]any{
+				"script": `cua.call("shell", { command: ` + string(directCmdJSON) + ` });`,
+			})
+			assertWindowsCallAllowed(t, op, "run_script", runShellRaw)
 		})
 	}
 	if totalDriverCalls != len(benignControls) {
-		t.Fatalf("expected R3 benign mapfile suite driverCalls == %d, got %d", len(benignControls), totalDriverCalls)
+		t.Fatalf("expected R4 benign mapfile/shell suite driverCalls == %d, got %d", len(benignControls), totalDriverCalls)
 	}
 }

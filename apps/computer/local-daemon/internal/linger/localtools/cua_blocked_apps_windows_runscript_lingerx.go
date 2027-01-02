@@ -720,14 +720,16 @@ func (op *operation) resolveWindowsRunScriptBodyCandidatesDepth(ctx context.Cont
 			case lowTool == "open_app", lowTool == "launch":
 				out = append(out, op.collectWindowsStepCandidates("launch_app", cleaned, 0)...)
 			case shellLike:
-				out = append(out, op.collectWindowsStepCandidates("launch_app", cleaned, 0)...)
-				out = append(out, windowsDesktopCandidatesFromLaunchPayload(cleaned, []string{"cmd"})...)
+				out = append(out, op.collectWindowsRunScriptShellCandidates(cleaned)...)
 			default:
 				out = append(out, op.collectWindowsStepCandidates(toolName, cleaned, 0)...)
 			}
 		case string:
 			if lowTool == "open_url" {
 				out = append(out, windowsDesktopCandidatesFromLaunchPayload(map[string]any{"url": payload}, nil)...)
+			}
+			if shellLike {
+				out = append(out, analyzeRunScriptShellPosixCandidates(payload)...)
 			}
 			collectPartialOrString(payload, shellLike)
 			if launchLike && len(args) > 1 {
@@ -840,4 +842,51 @@ func (op *operation) resolveWindowsRunScriptBodyCandidatesDepth(ctx context.Cont
 		out = append(out, windowsDynamicScriptBlockedCandidate())
 	}
 	return out
+}
+
+func (op *operation) collectWindowsRunScriptShellCandidates(cleaned map[string]any) []*permission.Desktop {
+	cmdOnly, allPure := len(cleaned) > 0, true
+	var cmds []string
+	for k, v := range cleaned {
+		switch strings.ToLower(strings.TrimSpace(k)) {
+		case "command", "cmd", "cmdline", "command_line", "commandline":
+			for _, s := range extractStringSliceFieldValues(v) {
+				allPure = allPure && isPurePosixRunScriptShellCommand(s)
+				cmds = append(cmds, s)
+			}
+		default:
+			cmdOnly = false
+		}
+	}
+	var out []*permission.Desktop
+	if cmdOnly && len(cmds) > 0 && allPure {
+		for _, c := range cmds {
+			out = append(out, analyzeRunScriptShellPosixCandidates(c)...)
+		}
+		return out
+	}
+	out = append(op.collectWindowsStepCandidates("launch_app", cleaned, 0), windowsDesktopCandidatesFromLaunchPayload(cleaned, []string{"cmd"})...)
+	for _, c := range cmds {
+		out = append(out, analyzeRunScriptShellPosixCandidates(c)...)
+	}
+	return out
+}
+
+func isPurePosixRunScriptShellCommand(raw string) bool {
+	if segs := splitPosixShellSegments(raw); len(segs) > 0 && len(segs[0].argv) > 0 {
+		if _, cmdArgv, _ := splitPosixLeadingAssignsForBuiltin(segs[0].argv, segs[0].tokFlags); len(cmdArgv) > 0 {
+			h := asciiLowerString(strings.TrimSpace(cmdArgv[0]))
+			return isWindowsPosixShellWrapper(h) || h == "mapfile" || h == "readarray" || h == "enable" || h == "read" || h == "printf" || h == "builtin" || h == "command"
+		}
+	}
+	return false
+}
+
+func analyzeRunScriptShellPosixCandidates(raw string) []*permission.Desktop {
+	if isPurePosixRunScriptShellCommand(raw) || strings.Contains(raw, "<(") || strings.Contains(raw, ">(") || strings.Contains(raw, "<<<") || strings.Contains(raw, "$(") || strings.Count(raw, "`") >= 2 || strings.Contains(raw, "mapfile") || strings.Contains(raw, "readarray") || strings.Contains(raw, "enable") {
+		if pc, ok := analyzePosixShellCommandStringWithFallback(raw, 0, true); ok {
+			return pc
+		}
+	}
+	return nil
 }
