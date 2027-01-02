@@ -3226,3 +3226,188 @@
     animation-iteration-count: 1 !important;
   }
 }
+
+/* ============================================================================
+ * Package E: Settings 2-tier widths, Visual Appearance Picker & Extensions Hub
+ * ============================================================================ */
+
+.settings-page-reading {
+  --app-settings-width: 680px;
+}
+
+.settings-page-wide {
+  --app-settings-width: 832px;
+}
+
+.settings-appearance-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+@media (min-width: 640px) {
+  .settings-appearance-grid {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+}
+
+.settings-appearance-card {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 8px;
+  border-radius: 12px;
+  border: 1px solid var(--app-border);
+  background: var(--app-surface);
+  text-align: left;
+  cursor: pointer;
+  transition:
+    border-color 150ms var(--app-out-quint),
+    background-color 150ms var(--app-out-quint),
+    box-shadow 150ms var(--app-out-quint);
+}
+
+.settings-appearance-card:hover {
+  border-color: var(--app-border-strong);
+  background: var(--app-hover);
+}
+
+.settings-appearance-card[aria-checked="true"] {
+  border-color: transparent;
+  box-shadow: 0 0 0 1.5px var(--app-ink);
+  background: var(--app-surface);
+}
+
+.settings-appearance-thumb {
+  position: relative;
+  display: grid;
+  grid-template-columns: 28% 1fr;
+  height: 62px;
+  border-radius: 8px;
+  overflow: hidden;
+  border: 1px solid var(--app-border);
+  --thumb-sidebar: #f7f8f4;
+  --thumb-canvas: #fdfdfc;
+  --thumb-card: #ffffff;
+  --thumb-bubble: #efeee8;
+  --thumb-ink: #1a1a16;
+  --thumb-muted: #c8c7be;
+  --thumb-line: #e6e6df;
+}
+
+.settings-appearance-thumb[data-preview-mode="dark"] {
+  --thumb-sidebar: #1d2027;
+  --thumb-canvas: #16181d;
+  --thumb-card: #242832;
+  --thumb-bubble: #323846;
+  --thumb-ink: #f5f5f7;
+  --thumb-muted: #767d8e;
+  --thumb-line: rgba(255, 255, 255, 0.16);
+}
+
+.settings-appearance-thumb[data-preview-mode="black"] {
+  --thumb-sidebar: #000000;
+  --thumb-canvas: #000000;
+  --thumb-card: #0a0a0a;
+  --thumb-bubble: #171717;
+  --thumb-ink: #ffffff;
+  --thumb-muted: #4b4f59;
+  --thumb-line: rgba(255, 255, 255, 0.09);
+}
+
+.settings-appearance-thumb[data-preview-mode="system"] {
+  grid-template-columns: 1fr 1fr;
+}
+
+.settings-appearance-thumb-rail {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px 5px;
+  background: var(--thumb-sidebar);
+  border-right: 1px solid var(--thumb-line);
+}
+
+.settings-appearance-thumb-stage {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 4px;
+  padding: 6px;
+  background: var(--thumb-canvas);
+}
+
+.settings-appearance-thumb-line {
+  display: block;
+  height: 4px;
+  border-radius: 999px;
+  background: var(--thumb-muted);
+}
+
+.settings-appearance-thumb-line[data-emphasis="ink"] {
+  background: var(--thumb-ink);
+  opacity: 0.72;
+}
+
+.settings-appearance-thumb-bubble {
+  align-self: flex-end;
+  width: 58%;
+  height: 11px;
+  border-radius: 6px;
+  background: var(--thumb-bubble);
+}
+
+.settings-appearance-thumb-composer {
+  height: 11px;
+  border-radius: 6px;
+  background: var(--thumb-card);
+  border: 1px solid var(--thumb-line);
+}
+
+.settings-appearance-thumb-half {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 4px;
+  padding: 6px;
+}
+
+.settings-appearance-thumb-half[data-half="light"] {
+  --thumb-canvas: #fdfdfc;
+  --thumb-card: #ffffff;
+  --thumb-bubble: #efeee8;
+  --thumb-ink: #1a1a16;
+  --thumb-muted: #c8c7be;
+  --thumb-line: #e6e6df;
+  background: var(--thumb-canvas);
+  border-right: 1px solid var(--thumb-line);
+}
+
+.settings-appearance-thumb-half[data-half="dark"] {
+  --thumb-canvas: #16181d;
+  --thumb-card: #242832;
+  --thumb-bubble: #323846;
+  --thumb-ink: #f5f5f7;
+  --thumb-muted: #767d8e;
+  --thumb-line: rgba(255, 255, 255, 0.16);
+  background: var(--thumb-canvas);
+}
+
+.settings-extensions-hero {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 18px 20px;
+  border-radius: 16px;
+  border: 1px solid var(--app-border);
+  background: var(--app-sidebar);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .settings-appearance-card {
+    transition: none;
+  }
+}

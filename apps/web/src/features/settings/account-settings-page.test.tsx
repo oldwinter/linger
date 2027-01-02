@@ -206,10 +206,13 @@ describe("AccountSettingsPage appearance", () => {
     const appearanceGroup = within(card).getByRole("radiogroup", {
       name: "Appearance",
     });
-    expect(appearanceGroup).toHaveClass("bg-muted", "p-[3px]");
+    expect(appearanceGroup).toHaveClass("settings-appearance-grid");
+    expect(within(appearanceGroup).getAllByRole("radio")).toHaveLength(4);
+    expect(appearanceGroup.querySelectorAll("img")).toHaveLength(0);
     expect(
       within(appearanceGroup).getByRole("radio", { name: "System" }),
-    ).toHaveClass("min-h-7");
+    ).toHaveClass("settings-appearance-card");
+    expect(within(card).queryByTestId("botanical-palette-swatches")).toBeNull();
     expect(within(card).getByText("Left navigation")).toBeVisible();
     expect(
       within(card).getByRole("button", { name: "Customize" }),

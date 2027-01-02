@@ -101,12 +101,26 @@ function formatTransportLabel(
  * and Per-Agent MCP servers (`<AgentMcpServersSection />`) under one clean
  * two-tab hub while surfacing Enterprise external-MCP policies and RBAC.
  */
-export function SettingsMcpPage() {
+export function SettingsMcpPage({
+  embedded = false,
+}: { embedded?: boolean } = {}) {
   const tenantId = requireRoomRouteParam(useParams().tenantId, "Tenant");
-  return <SettingsMcpPageBody key={tenantId} tenantId={tenantId} />;
+  return (
+    <SettingsMcpPageBody
+      embedded={embedded}
+      key={tenantId}
+      tenantId={tenantId}
+    />
+  );
 }
 
-function SettingsMcpPageBody({ tenantId }: { tenantId: string }) {
+function SettingsMcpPageBody({
+  embedded,
+  tenantId,
+}: {
+  embedded: boolean;
+  tenantId: string;
+}) {
   const t = useT();
   const { client } = useTeamHubRuntime();
   const queryClient = useQueryClient();
@@ -484,41 +498,47 @@ function SettingsMcpPageBody({ tenantId }: { tenantId: string }) {
   const showArgsSecretWarning =
     transport === "stdio" && hasSuspiciousSecretArgs(argsList);
 
+  const addServerAction =
+    activeTab === "shared" && canAddSharedServer ? (
+      <Button
+        data-testid="mcp-add-shared-btn"
+        disabled={showAddForm && createSharedMutation.isPending}
+        onClick={() => {
+          if (showAddForm) {
+            if (!createSharedMutation.isPending) resetAddForm();
+          } else {
+            openAddForm();
+          }
+        }}
+        size="compact"
+        tone={showAddForm ? "secondary" : "primary"}
+        type="button"
+      >
+        {showAddForm ? (
+          t(tm.mcpCancelAdd)
+        ) : (
+          <>
+            <Icon icon={PlusSignIcon} size={14} />
+            {t(tm.mcpAddServer)}
+          </>
+        )}
+      </Button>
+    ) : null;
+
   return (
     <SettingsPage
-      actions={
-        activeTab === "shared" && canAddSharedServer ? (
-          <Button
-            data-testid="mcp-add-shared-btn"
-            disabled={showAddForm && createSharedMutation.isPending}
-            onClick={() => {
-              if (showAddForm) {
-                if (!createSharedMutation.isPending) resetAddForm();
-              } else {
-                openAddForm();
-              }
-            }}
-            size="compact"
-            tone={showAddForm ? "secondary" : "primary"}
-            type="button"
-          >
-            {showAddForm ? (
-              t(tm.mcpCancelAdd)
-            ) : (
-              <>
-                <Icon icon={PlusSignIcon} size={14} />
-                {t(tm.mcpAddServer)}
-              </>
-            )}
-          </Button>
-        ) : null
-      }
+      embedded={embedded}
+      width="wide"
+      actions={embedded ? undefined : addServerAction}
       data-testid="settings-mcp-page"
       tabs={
         <div className="space-y-4">
-          <p className="text-sm text-muted-foreground">
-            {t(tm.mcpPageDescription)}
-          </p>
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <p className="min-w-0 flex-1 text-sm text-muted-foreground">
+              {t(tm.mcpPageDescription)}
+            </p>
+            {embedded ? addServerAction : null}
+          </div>
           <UnderlineTabs
             className="border-b border-border"
             items={tabs}

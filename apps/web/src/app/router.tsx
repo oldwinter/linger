@@ -1199,6 +1199,8 @@ function createSettingsRoute(): RouteObject {
       { lazy: lazySettingsRoute("resources"), path: "resources" },
       { lazy: lazySettingsRoute("privacy-router"), path: "privacy-router" },
       { lazy: lazySettingsRoute("enterprise"), path: "enterprise" },
+      { lazy: lazySettingsRoute("extensions"), path: "extensions" },
+      { lazy: lazySettingsRoute("connected-apps"), path: "connected-apps" },
       { lazy: lazySettingsRoute("mcp"), path: "mcp" },
       { lazy: lazySettingsRoute("plugins"), path: "plugins" },
       {

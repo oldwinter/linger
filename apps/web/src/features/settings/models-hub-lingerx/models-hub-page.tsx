@@ -1,3 +1,4 @@
+import "@/app/library-surface.css";
 import { LayoutTwoColumnIcon } from "@hugeicons/core-free-icons";
 import { lazy, Suspense, useEffect } from "react";
 import { useSearchParams } from "react-router";
@@ -50,7 +51,7 @@ function ModelsHubFallback({ label }: { readonly label: string }) {
     <main
       aria-busy="true"
       aria-label={label}
-      className="mx-auto flex w-full max-w-(--app-settings-width) flex-col gap-4 pb-10"
+      className="settings-page-wide mx-auto flex w-full max-w-(--app-settings-width) flex-col gap-4 pb-10"
       role="status"
     >
       <span className="sr-only">{label}</span>
@@ -102,7 +103,7 @@ export function ModelsHubPage() {
       <div data-models-hub-mode="everyday" data-testid="models-hub-page">
         {requestedEngineeringTab ? (
           <div
-            className="mx-auto mb-5 flex w-full max-w-(--app-settings-width) flex-wrap items-center justify-between gap-2 rounded-xl border border-border/80 bg-app-surface-soft px-4 py-2.5 text-xs text-foreground"
+            className="settings-page-wide mx-auto mb-5 flex w-full max-w-(--app-settings-width) flex-wrap items-center justify-between gap-2 rounded-xl border border-border/80 bg-app-surface-soft px-4 py-2.5 text-xs text-foreground"
             data-testid="models-hub-everyday-engineering-banner"
             role="status"
           >
@@ -157,7 +158,7 @@ export function ModelsHubPage() {
   return (
     <div data-models-hub-mode="engineering" data-testid="models-hub-page">
       <div
-        className="mx-auto mb-5 flex w-full max-w-(--app-settings-width) items-center"
+        className="settings-page-wide mx-auto mb-5 flex w-full max-w-(--app-settings-width) items-center"
         data-testid="models-hub-tabs"
       >
         <SegmentedTabs

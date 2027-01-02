@@ -88,23 +88,13 @@ const EXPECTED_EXPERT_HREFS = [
   "/t/tenant-northstar/settings/general",
   "/t/tenant-northstar/settings/models",
   "/t/tenant-northstar/settings/voice",
-  "/t/tenant-northstar/settings/mcp",
-  "/t/tenant-northstar/settings/skills",
-  "/t/tenant-northstar/settings/plugins",
-  "/t/tenant-northstar/settings/tools",
+  "/t/tenant-northstar/settings/extensions",
   "/t/tenant-northstar/settings/computers",
-  "/t/tenant-northstar/settings/phones",
   "/t/tenant-northstar/settings/channels",
   "/t/tenant-northstar/settings/companion",
-  "/t/tenant-northstar/settings/trust-network",
-  "/t/tenant-northstar/settings/shortcuts",
   "/t/tenant-northstar/settings/my-rules",
-  "/t/tenant-northstar/settings/privacy-router",
-  "/t/tenant-northstar/settings/modules",
-  "/t/tenant-northstar/settings/labs",
+  "/t/tenant-northstar/settings/shortcuts",
   "/t/tenant-northstar/settings/system",
-  "/t/tenant-northstar/settings/data",
-  "/t/tenant-northstar/settings/recovery",
   "/t/tenant-northstar/settings/about",
 ];
 
@@ -350,12 +340,11 @@ describe("Settings surfaces", () => {
     });
     expect(within(settingsNav).getByText("Extensions")).toBeInTheDocument();
     expect(
-      within(settingsNav).getByText("Devices & Channels"),
+      within(settingsNav).getByText("Devices & Connections"),
     ).toBeInTheDocument();
     expect(
-      within(settingsNav).getByText("Preferences & Privacy"),
+      within(settingsNav).getByText("Rules, Privacy & System"),
     ).toBeInTheDocument();
-    expect(within(settingsNav).getByText("System & Data")).toBeInTheDocument();
     expect(
       within(settingsNav)
         .getAllByRole("link")
@@ -900,42 +889,36 @@ describe("Browser preferences", () => {
     const settingsNav = await screen.findByRole("complementary", {
       name: "Settings navigation",
     });
-    const extensions =
-      within(settingsNav).getByText("Extensions").parentElement!;
+    const extensions = settingsNav.querySelector<HTMLElement>(
+      '[data-settings-group="extensions"]',
+    )!;
     expect(
       within(extensions)
         .getAllByRole("link")
-        .map((link) => link.textContent),
-    ).toEqual(["MCP", "Skills", "Plugins", "Tools"]);
+        .map((link) => link.getAttribute("href")),
+    ).toEqual(["/t/tenant-northstar/settings/extensions"]);
 
-    const devices =
-      within(settingsNav).getByText("Devices & Channels").parentElement!;
+    const devices = within(settingsNav).getByText(
+      "Devices & Connections",
+    ).parentElement!;
     expect(
       within(devices)
         .getAllByRole("link")
         .map((link) => link.getAttribute("href")),
     ).toEqual([
       "/t/tenant-northstar/settings/computers",
-      "/t/tenant-northstar/settings/phones",
       "/t/tenant-northstar/settings/channels",
       "/t/tenant-northstar/settings/companion",
-      "/t/tenant-northstar/settings/trust-network",
     ]);
 
-    const preferences = within(settingsNav).getByText(
-      "Preferences & Privacy",
+    const systemGroup = within(settingsNav).getByText(
+      "Rules, Privacy & System",
     ).parentElement!;
     expect(
-      within(preferences)
+      within(systemGroup)
         .getAllByRole("link")
         .map((link) => link.textContent),
-    ).toEqual([
-      "Shortcuts",
-      "My Rules",
-      "Privacy Airlock",
-      "Core Modules",
-      "Experimental features",
-    ]);
+    ).toEqual(["My Rules", "Shortcuts", "System", "About"]);
     expect(
       within(settingsNav).queryByRole("link", { name: "Services" }),
     ).toBeNull();
@@ -1124,9 +1107,13 @@ describe("Account API keys", () => {
     const nav = await screen.findByRole("navigation", {
       name: "Settings sections",
     });
+    expect(within(nav).getByRole("link", { name: "My Rules" })).toBeVisible();
+    const box = screen.getByRole("searchbox", { name: "Find settings" });
+    fireEvent.change(box, { target: { value: "Privacy Airlock" } });
     expect(
       within(nav).getByRole("link", { name: "Privacy Airlock" }),
     ).toBeVisible();
+    fireEvent.change(box, { target: { value: "" } });
     expect(
       within(nav).queryByRole("button", { name: /Local AI Lab/i }),
     ).toBeNull();
@@ -1203,12 +1190,12 @@ describe("Account API keys", () => {
     expect(darkRadio).toHaveFocus();
 
     fireEvent.keyDown(darkRadio, { key: "Home" });
+    expect(lightRadio).toHaveAttribute("aria-checked", "true");
+    expect(lightRadio).toHaveFocus();
+
+    fireEvent.keyDown(lightRadio, { key: "End" });
     expect(systemRadio).toHaveAttribute("aria-checked", "true");
     expect(systemRadio).toHaveFocus();
-
-    fireEvent.keyDown(systemRadio, { key: "End" });
-    expect(blackRadio).toHaveAttribute("aria-checked", "true");
-    expect(blackRadio).toHaveFocus();
   });
 
   it("renders SettingsLayout safely when GET /v0/me/phones returns Go null items (#1214)", async () => {
@@ -1225,7 +1212,7 @@ describe("Account API keys", () => {
       name: "Settings navigation",
     });
     expect(
-      within(settingsNav).getByRole("link", { name: "Phones" }),
+      within(settingsNav).getByRole("link", { name: "Computers" }),
     ).toBeVisible();
   });
 

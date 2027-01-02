@@ -134,7 +134,7 @@ function pluginImportErrorText(error: unknown, t: Translate): string {
 const filters = ["all", "runtime", "connector", "skill", "channel"] as const;
 type PluginFilter = "all" | "markets" | TeamHubPluginCapability;
 
-export function PluginsPage() {
+export function PluginsPage({ embedded = false }: { embedded?: boolean } = {}) {
   const t = useT();
   const { client } = useTeamHubRuntime();
   const queryClient = useQueryClient();
@@ -389,7 +389,11 @@ export function PluginsPage() {
 
   if (!selectedComputer) {
     return (
-      <SettingsPage title={t(pluginsMessages.title)}>
+      <SettingsPage
+        embedded={embedded}
+        title={t(pluginsMessages.title)}
+        width="wide"
+      >
         <SettingsCard className="p-5 space-y-3">
           <div className="text-sm font-medium text-foreground">
             {t(pluginsMessages.noComputersTitle)}
@@ -467,7 +471,7 @@ export function PluginsPage() {
 
   if (detail) {
     return (
-      <SettingsPage>
+      <SettingsPage embedded={embedded} width="wide">
         <nav className="flex items-center gap-3 text-sm">
           <Link
             className="shrink-0 text-muted-foreground hover:text-foreground"
@@ -564,95 +568,110 @@ export function PluginsPage() {
         )),
   );
 
-  return (
-    <SettingsPage>
-      <SettingsPageHeader
-        title={t(catalog ? pluginsMessages.catalog : pluginsMessages.title)}
-        actions={
-          <>
-            {computers.length > 1 ? (
-              <Select
-                aria-label={t(pluginsMessages.computerLabel)}
-                className="h-7 text-xs"
-                onValueChange={(nextId) => {
-                  setConfigurePluginId(null);
-                  setBrowsing(false);
-                  setFilter("all");
-                  setSearch("");
-                  market.show();
-                  setSearchParams(
-                    (prev) => {
-                      const next = new URLSearchParams(prev);
-                      next.set("computer", nextId);
-                      next.delete("plugin");
-                      return next;
-                    },
-                    { replace: true },
-                  );
-                }}
-                value={selectedComputer.computer_id}
-                variant="pill"
-              >
-                {computers.map((computer) => (
-                  <SelectItem
-                    key={computer.computer_id}
-                    value={computer.computer_id}
-                  >
-                    {computer.display_name}
-                  </SelectItem>
-                ))}
-              </Select>
-            ) : null}
-            {hasMarket ? (
-              <MarketActions
-                market={market}
-                browsing={catalog}
-                toggle={() => {
-                  if (!catalog) browse("");
-                  else {
-                    setBrowsing(false);
-                    setFilter("all");
-                    setSearch("");
-                  }
-                }}
-                disabled={!online || !plugins || busy}
-                onImport={runImport}
-              />
-            ) : (
-              <Hint
-                align="end"
-                placement="bottom"
-                focusable
-                text={
-                  online && !local
-                    ? t(pluginsMessages.desktopOnlyHint, {
-                        computer: selectedComputer.display_name,
-                      })
-                    : undefined
-                }
-              >
-                <Button
-                  disabled={!online || !local || !plugins || busy}
-                  loading={importMutation.isPending}
-                  onClick={runImport}
-                  size="compact"
-                  tone="primary"
-                >
-                  <Icon icon={Add01Icon} size={14} />
-                  {t(
-                    importMutation.isPending
-                      ? pluginsMessages.importingPlugin
-                      : pluginsMessages.importPlugin,
-                  )}
-                </Button>
-              </Hint>
+  const headerActions = (
+    <>
+      {computers.length > 1 ? (
+        <Select
+          aria-label={t(pluginsMessages.computerLabel)}
+          className="h-7 text-xs"
+          onValueChange={(nextId) => {
+            setConfigurePluginId(null);
+            setBrowsing(false);
+            setFilter("all");
+            setSearch("");
+            market.show();
+            setSearchParams(
+              (prev) => {
+                const next = new URLSearchParams(prev);
+                next.set("computer", nextId);
+                next.delete("plugin");
+                return next;
+              },
+              { replace: true },
+            );
+          }}
+          value={selectedComputer.computer_id}
+          variant="pill"
+        >
+          {computers.map((computer) => (
+            <SelectItem key={computer.computer_id} value={computer.computer_id}>
+              {computer.display_name}
+            </SelectItem>
+          ))}
+        </Select>
+      ) : null}
+      {hasMarket ? (
+        <MarketActions
+          market={market}
+          browsing={catalog}
+          toggle={() => {
+            if (!catalog) browse("");
+            else {
+              setBrowsing(false);
+              setFilter("all");
+              setSearch("");
+            }
+          }}
+          disabled={!online || !plugins || busy}
+          onImport={runImport}
+        />
+      ) : (
+        <Hint
+          align="end"
+          placement="bottom"
+          focusable
+          text={
+            online && !local
+              ? t(pluginsMessages.desktopOnlyHint, {
+                  computer: selectedComputer.display_name,
+                })
+              : undefined
+          }
+        >
+          <Button
+            disabled={!online || !local || !plugins || busy}
+            loading={importMutation.isPending}
+            onClick={runImport}
+            size="compact"
+            tone="primary"
+          >
+            <Icon icon={Add01Icon} size={14} />
+            {t(
+              importMutation.isPending
+                ? pluginsMessages.importingPlugin
+                : pluginsMessages.importPlugin,
             )}
-          </>
-        }
-      />
-      <p className="mt-1 text-sm text-muted-foreground">
-        {t(pluginsMessages.subtitle)}
-      </p>
+          </Button>
+        </Hint>
+      )}
+    </>
+  );
+
+  return (
+    <SettingsPage embedded={embedded} width="wide">
+      {embedded ? (
+        <div
+          className="flex flex-wrap items-center justify-between gap-3"
+          data-testid="plugins-embedded-header"
+        >
+          <p className="min-w-0 flex-1 text-sm text-muted-foreground">
+            {t(pluginsMessages.subtitle)}
+          </p>
+          <div className="flex flex-wrap items-center gap-2">
+            {headerActions}
+          </div>
+        </div>
+      ) : (
+        <>
+          <SettingsPageHeader
+            title={t(catalog ? pluginsMessages.catalog : pluginsMessages.title)}
+            actions={headerActions}
+          />
+          <p className="mt-1 text-sm text-muted-foreground">
+            {t(pluginsMessages.subtitle)}
+          </p>
+        </>
+      )}
       <SettingsPageBody
         tabs={
           plugins?.length || hasMarket ? (

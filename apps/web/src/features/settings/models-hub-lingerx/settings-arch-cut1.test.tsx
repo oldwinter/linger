@@ -34,6 +34,7 @@ import {
   type useInterfaceMode,
 } from "@/features/rooms/interface-mode/workspace-context";
 import { SettingsLayout } from "@/features/settings/settings-page";
+import { ExtensionsHubPage } from "@/features/settings/tools-lingerx/extensions-hub-page";
 import { SettingsToolDetailPage } from "@/features/settings/tools-lingerx/settings-tool-detail-page";
 import { SettingsToolsLayout } from "@/features/settings/tools-lingerx/settings-tools-layout";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
@@ -42,6 +43,7 @@ import { teamHubErrorResponse } from "@/test/teamhub-test-server";
 
 import { ModelsHubPage, parseModelsHubTab } from "./models-hub-page";
 import {
+  ConnectedAppsExtensionsRedirect,
   GatewayHubRedirect,
   SystemModelsHubRedirect,
   TeamBotsEnterpriseRedirect,
@@ -281,6 +283,9 @@ function renderArchCut1(
       teamHubErrorResponse(500, "INTERNAL_ERROR", "agents down"),
     );
   }
+  runtime.server.on("GET", "/v0/tenants/{tenantId}/mcp-servers", () => ({
+    servers: [],
+  }));
 
   if (options?.failConnectorQueries) {
     vi.spyOn(runtime.client, "listExternalApps").mockRejectedValue(
@@ -338,6 +343,11 @@ function renderArchCut1(
         ),
         children: [
           { path: "general", element: <main>General body</main> },
+          { path: "extensions", element: <ExtensionsHubPage /> },
+          {
+            path: "connected-apps",
+            element: <ConnectedAppsExtensionsRedirect />,
+          },
           { path: "models", element: <ModelsHubPage /> },
           { path: "system-models", element: <SystemModelsHubRedirect /> },
           { path: "gateway", element: <GatewayHubRedirect /> },
@@ -1156,5 +1166,35 @@ describe("Arch Cut 1: Settings & Tools consolidation, Enterprise Team Bots gate,
       ),
     );
     expect(await screen.findByTestId("tool-panel-web-search")).toBeVisible();
+  });
+
+  it("redirects legacy /settings/connected-apps into Extensions Hub using ?section=connected-apps while preserving inbound ?tab= category filters, hash, single replace history, and external-connectors core-module gating (Slice E1)", async () => {
+    const { router } = renderArchCut1([
+      "/previous",
+      `/t/${TENANT}/settings/connected-apps?tab=calendar&source=bookmark#oauth`,
+    ]);
+    await waitFor(() =>
+      expect(screen.getByTestId("location")).toHaveTextContent(
+        `/t/${TENANT}/settings/extensions?tab=calendar&source=bookmark&section=connected-apps#oauth`,
+      ),
+    );
+    expect(await screen.findByTestId("extensions-hub-page")).toBeVisible();
+    await router.navigate(-1);
+    expect(await screen.findByText("Previous route")).toBeVisible();
+
+    // When external-connectors core module is disabled, /settings/connected-apps
+    // falls back to Extensions Enabled and never bypasses the gate.
+    cleanup();
+    renderArchCut1([`/t/${TENANT}/settings/connected-apps?source=bookmark`], {
+      disabledCoreModules: ["external-connectors"],
+    });
+    await waitFor(() =>
+      expect(screen.getByTestId("location")).toHaveTextContent(
+        `/t/${TENANT}/settings/extensions?source=bookmark`,
+      ),
+    );
+    expect(
+      await screen.findByTestId("extensions-hub-enabled-panel"),
+    ).toBeVisible();
   });
 });

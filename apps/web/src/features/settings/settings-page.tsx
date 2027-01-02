@@ -1,14 +1,4 @@
-import {
-  AiChipIcon,
-  BubbleChatIcon,
-  Idea01Icon,
-  InformationCircleIcon,
-  KeyboardIcon,
-  LayoutTwoColumnIcon,
-  Mic01Icon,
-  Shield01Icon,
-  UserIcon,
-} from "@hugeicons/core-free-icons";
+import { LayoutTwoColumnIcon } from "@hugeicons/core-free-icons";
 import { useQuery } from "@tanstack/react-query";
 import {
   Suspense,
@@ -61,11 +51,15 @@ import { isImeComposition } from "@/lib/ime";
 import { desktopMobileCompanion } from "./desktop-mobile-companion";
 import { pairedPhonesQueryOptions } from "./phone-queries";
 import { searchSettings, type SettingsNavItem } from "./settings-search";
+import { settingsIaMessages as ia } from "./settings-ia-lingerx.messages";
 import { settingsMessages } from "./settings.messages";
 import { SidebarQuotaTail } from "@/features/usage-telemetry/usage-insights-lingerx/sidebar-quota-tail";
 import { useSidebarQuotaBadgeMode } from "@/features/usage-telemetry/usage-insights-lingerx/sidebar-quota-preference";
 import {
+  isPrimarySettingsSidebarItem,
+  resolveEngineeringSiblingTabs,
   SETTINGS_ENTERPRISE_ITEM_SCHEMA,
+  SETTINGS_EVERYDAY_NAV_GROUPS,
   SETTINGS_NAV_GROUPS,
   type SettingsNavItemSchema,
 } from "./tools-lingerx/settings-nav-schema";
@@ -108,6 +102,7 @@ const ROUTES_WITH_OWN_MAIN = new Set([
   "modules",
   "labs",
   "point-chat",
+  "extensions",
   "mcp",
   "plugins",
   "tools",
@@ -311,7 +306,10 @@ export function SettingsLayout() {
 
   const desktopShell = isDesktopShell();
   const materializeItem = (schema: SettingsNavItemSchema): SettingsNavItem => ({
-    count: schema.to === "phones" ? phoneCount : undefined,
+    count:
+      schema.to === "phones" || (isEverydaySettings && schema.to === "channels")
+        ? phoneCount
+        : undefined,
     icon: <Icon icon={schema.icon} size={14} />,
     keywords: schema.keywords,
     label: t(schema.label),
@@ -320,183 +318,30 @@ export function SettingsLayout() {
     to: schema.to,
   });
 
-  const everydayGroups: ReadonlyArray<{
-    readonly id: string;
-    readonly label: string;
-    readonly items: readonly SettingsNavItem[];
-  }> = [
-    {
-      id: "everyday-appearance",
-      label: t(lm.settingsGroupAppearanceAndHabits),
-      items: [
-        {
-          icon: <Icon icon={UserIcon} size={14} />,
-          keywords: [
-            "general",
-            "profile",
-            "account",
-            "appearance",
-            "theme",
-            "language",
-            "layout",
-            "\u901a\u7528",
-            "\u5916\u89c2",
-            "\u4e3b\u9898",
-            "\u8bed\u8a00",
-            "\u754c\u9762\u5e03\u5c40",
-          ],
-          label: t(settingsMessages.general),
-          to: "general",
-        },
-        {
-          icon: <Icon icon={KeyboardIcon} size={14} />,
-          keywords: [
-            "shortcuts",
-            "hotkeys",
-            "keyboard",
-            "\u5feb\u6377\u952e",
-            "\u70ed\u952e",
-            "\u952e\u76d8",
-          ],
-          label: t(settingsMessages.shortcuts),
-          to: "shortcuts",
-        },
-      ],
-    },
-    {
-      id: "everyday-ai-voice",
-      label: t(lm.settingsGroupAiAndVoice),
-      items: [
-        {
-          icon: <Icon icon={AiChipIcon} size={14} />,
-          keywords: [
-            "models",
-            "local models",
-            "byok",
-            "subscription",
-            "ai",
-            "\u6a21\u578b",
-            "\u672c\u5730\u6a21\u578b",
-          ],
-          label: t(settingsMessages.models),
-          statusDot: modelsStatusDot,
-          to: "models",
-        },
-        {
-          icon: <Icon icon={Mic01Icon} size={14} />,
-          keywords: [
-            "voice",
-            "speech",
-            "read aloud",
-            "dictation",
-            "microphone",
-            "tts",
-            "asr",
-            "\u8bed\u97f3",
-            "\u6717\u8bfb",
-            "\u542c\u5199",
-            "\u9ea6\u514b\u98ce",
-          ],
-          label: t(lm.settingsItemVoiceAndSpeech),
-          to: "voice",
-        },
-        {
-          icon: <Icon icon={Idea01Icon} size={14} />,
-          keywords: [
-            "rules",
-            "my rules",
-            "proactive",
-            "quiet",
-            "\u89c4\u5219",
-            "\u6211\u7684\u89c4\u5219",
-          ],
-          label: t(settingsMessages.myRules),
-          to: "my-rules",
-        },
-      ],
-    },
-    {
-      id: "everyday-devices-privacy",
-      label: t(lm.settingsGroupDevicesFilesPrivacy),
-      items: [
-        {
-          count: phoneCount,
-          icon: <Icon icon={BubbleChatIcon} size={14} />,
-          keywords: [
-            "phone",
-            "phones",
-            "mobile",
-            "pairing",
-            "channels",
-            "wechat",
-            "feishu",
-            "lark",
-            "slack",
-            "telegram",
-            "discord",
-            "\u624b\u673a",
-            "\u914d\u5bf9",
-            "\u6d88\u606f\u6e20\u9053",
-            "\u6e20\u9053",
-            "\u5fae\u4fe1",
-            "\u98de\u4e66",
-          ],
-          label: t(lm.settingsItemPhoneAndChannels),
-          to: "channels",
-        },
-        {
-          icon: <Icon icon={Shield01Icon} size={14} />,
-          keywords: [
-            "privacy",
-            "storage",
-            "cleanup",
-            "folders",
-            "working folder",
-            "airlock",
-            "local",
-            "\u9690\u79c1",
-            "\u5b58\u50a8",
-            "\u6e05\u7406",
-            "\u5de5\u4f5c\u6587\u4ef6\u5939",
-            "\u8131\u654f",
-            "\u7eaf\u672c\u5730",
-          ],
-          label: t(lm.settingsItemPrivacyAndStorage),
-          to: "system",
-        },
-        {
-          icon: <Icon icon={InformationCircleIcon} size={14} />,
-          keywords: [
-            "about",
-            "updates",
-            "update",
-            "version",
-            "changelog",
-            "\u5173\u4e8e",
-            "\u66f4\u65b0",
-            "\u7248\u672c",
-          ],
-          label: t(lm.settingsItemAboutAndUpdates),
-          to: "about",
-        },
-      ],
-    },
-  ];
+  const everydayGroups = SETTINGS_EVERYDAY_NAV_GROUPS.map((group) => ({
+    id: group.id,
+    items: group.items.map(materializeItem),
+    label: t(group.label),
+  }));
 
   const resolvedGroups = SETTINGS_NAV_GROUPS.map((group) => ({
     id: group.id,
     items: group.items
       .filter((schema) => !schema.desktopOnly || desktopShell)
+      .filter(isPrimarySettingsSidebarItem)
       .map(materializeItem),
     label: group.label ? t(group.label) : undefined,
   }));
+  const allEngineeringSchemas = SETTINGS_NAV_GROUPS.flatMap((group) =>
+    group.items.filter((schema) => !schema.desktopOnly || desktopShell),
+  );
   const enterpriseItems: readonly SettingsNavItem[] = showEnterpriseNav
     ? [materializeItem(SETTINGS_ENTERPRISE_ITEM_SCHEMA)]
     : [];
 
   const visible = (item: SettingsNavItem) => isJumpPlaceVisible(item.to);
   const engineeringItems = [
-    ...resolvedGroups.flatMap((group) => group.items),
+    ...allEngineeringSchemas.map(materializeItem),
     ...enterpriseItems,
   ].filter(visible);
   const everydayItems = everydayGroups
@@ -533,17 +378,52 @@ export function SettingsLayout() {
     }
   };
 
+  const isExtensionsSectionActive =
+    !isEverydaySettings &&
+    (sectionSegment === "extensions" ||
+      sectionSegment === "mcp" ||
+      sectionSegment === "skills" ||
+      sectionSegment === "plugins" ||
+      sectionSegment === "tools");
+  const isComputersSectionActive =
+    !isEverydaySettings &&
+    (sectionSegment === "computers" || sectionSegment === "phones");
+  const isChannelsSectionActive = isEverydaySettings
+    ? sectionSegment === "channels" || sectionSegment === "phones"
+    : sectionSegment === "channels" || sectionSegment === "trust-network";
+  const isRulesSectionActive =
+    !isEverydaySettings &&
+    (sectionSegment === "my-rules" || sectionSegment === "privacy-router");
+  const isShortcutsSectionActive =
+    !isEverydaySettings &&
+    (sectionSegment === "shortcuts" || sectionSegment === "point-chat");
   const isSystemSectionActive = isEverydaySettings
     ? sectionSegment === "system" ||
       sectionSegment === "resources" ||
       sectionSegment === "privacy-router"
-    : sectionSegment === "system" || sectionSegment === "resources";
+    : sectionSegment === "system" ||
+      sectionSegment === "resources" ||
+      sectionSegment === "data" ||
+      sectionSegment === "recovery" ||
+      sectionSegment === "modules" ||
+      sectionSegment === "labs";
   const isPhoneChannelsActive =
     isEverydaySettings &&
     (sectionSegment === "channels" || sectionSegment === "phones");
   const isAboutSectionActive =
     isEverydaySettings &&
     (sectionSegment === "about" || sectionSegment === "data");
+
+  const engineeringSiblingTabs = isEverydaySettings
+    ? []
+    : resolveEngineeringSiblingTabs(sectionSegment, {
+        companionMeshEnabled,
+        desktopShell,
+      }).map((tab) => ({
+        active: tab.active,
+        label: t(tab.label),
+        to: tab.to,
+      }));
 
   const link = (
     item: SettingsNavItem,
@@ -555,8 +435,12 @@ export function SettingsLayout() {
   ) => (
     <SettingsLink
       forceActive={
+        (item.to === "extensions" && isExtensionsSectionActive) ||
+        (item.to === "computers" && isComputersSectionActive) ||
+        (item.to === "channels" && isChannelsSectionActive) ||
+        (item.to === "my-rules" && isRulesSectionActive) ||
+        (item.to === "shortcuts" && isShortcutsSectionActive) ||
         (item.to === "system" && isSystemSectionActive) ||
-        (item.to === "channels" && isPhoneChannelsActive) ||
         (item.to === "about" && isAboutSectionActive)
       }
       highlighted={options?.highlighted}
@@ -820,6 +704,31 @@ export function SettingsLayout() {
                 </div>
               </div>
             ) : null}
+            {engineeringSiblingTabs.length > 0 ? (
+              <nav
+                aria-label={t(ia.siblingNavLabel)}
+                className="mx-auto mb-5 flex w-full max-w-(--app-settings-width) items-center gap-1 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+                data-testid="settings-sibling-tabs"
+              >
+                <div className="inline-flex items-center gap-0.5 rounded-lg border border-border/80 bg-muted/50 p-0.5">
+                  {engineeringSiblingTabs.map((tab) => (
+                    <Link
+                      aria-current={tab.active ? "location" : undefined}
+                      className={cn(
+                        "shrink-0 whitespace-nowrap rounded-md px-3 py-1 text-xs font-medium transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none",
+                        tab.active
+                          ? "bg-card text-foreground shadow-xs"
+                          : "text-muted-foreground hover:text-foreground",
+                      )}
+                      key={tab.to}
+                      to={tab.to}
+                    >
+                      {tab.label}
+                    </Link>
+                  ))}
+                </div>
+              </nav>
+            ) : null}
             <Suspense
               fallback={
                 <SettingsSectionLoading
@@ -886,7 +795,7 @@ function SettingsSectionLoading({ computers }: { computers: boolean }) {
       className="mx-auto w-full max-w-(--app-settings-width) space-y-4"
       role="status"
     >
-      <span className="sr-only">{label}...</span>
+      <span className="sr-only">{`${label}\u2026`}</span>
       <Skeleton className="h-6 w-40" />
       <Skeleton className="h-40 w-full" />
     </div>

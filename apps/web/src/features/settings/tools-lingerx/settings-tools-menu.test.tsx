@@ -186,10 +186,10 @@ describe("Settings Extensions & Tools horizontal single-column navigation", () =
     expect(
       within(primaryNav).queryByRole("button", { expanded: false }),
     ).toBeNull();
-    expect(within(primaryNav).getByText("Extensions")).toBeVisible();
-    expect(within(primaryNav).getByText("Devices & Channels")).toBeVisible();
-    expect(within(primaryNav).getByText("Preferences & Privacy")).toBeVisible();
-    expect(within(primaryNav).getByText("System & Data")).toBeVisible();
+    expect(within(primaryNav).getByText("Devices & Connections")).toBeVisible();
+    expect(
+      within(primaryNav).getByText("Rules, Privacy & System"),
+    ).toBeVisible();
 
     const extensionsGroup = primaryNav.querySelector<HTMLElement>(
       '[data-settings-group="extensions"]',
@@ -198,10 +198,10 @@ describe("Settings Extensions & Tools horizontal single-column navigation", () =
     expect(
       within(extensionsGroup!)
         .getAllByRole("link")
-        .map((link) => link.textContent),
-    ).toEqual(["MCP", "Skills", "Plugins", "Tools"]);
+        .map((link) => link.getAttribute("href")),
+    ).toEqual(["/t/tenant-northstar/settings/extensions"]);
     expect(
-      within(extensionsGroup!).getByRole("link", { name: "Tools" }),
+      within(extensionsGroup!).getByRole("link", { name: "Extensions Hub" }),
     ).toHaveAttribute("aria-current", "page");
 
     const subnav = await screen.findByTestId("settings-tools-subnav");
