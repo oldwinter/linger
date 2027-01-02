@@ -453,35 +453,53 @@ func scanClosedDelimDataURILarge3502(
 		}
 		j++
 	}
-	for j < n {
-		c := s[j]
-		if c > ' ' && c != closeDelim && (!trackBracket || c != prev) {
-			j++
-			continue
-		}
-		if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v' {
-			return j, commaIdx, seenComma, strictWrap
-		}
-		if trackBracket {
+	if trackBracket {
+		for j < n {
+			c := s[j]
+			if c > ' ' && c != closeDelim && c != prev {
+				j++
+				continue
+			}
 			if c == prev {
 				nestedDepth++
 				j++
 				continue
 			}
-			if c == closeDelim && nestedDepth > 0 {
-				nestedDepth--
-				j++
-				continue
+			if c == closeDelim {
+				if nestedDepth > 0 {
+					nestedDepth--
+					j++
+					continue
+				}
+				if prev == '[' || prev == '{' {
+					strictWrap = prev
+				}
+				return j, commaIdx, seenComma, strictWrap
 			}
+			if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v' {
+				return j, commaIdx, seenComma, strictWrap
+			}
+			j++
+		}
+		return n, commaIdx, seenComma, strictWrap
+	}
+	for j < n {
+		c := s[j]
+		if c > ' ' && c != closeDelim {
+			j++
+			continue
 		}
 		if c == closeDelim {
 			if closeDelim == '\'' && !canCloseSingleQuotedCandidate(s, j, true) {
 				j++
 				continue
 			}
-			if prev == '[' || prev == '{' || prev == '`' || prev == '|' || prev == '^' {
+			if prev == '`' || prev == '|' || prev == '^' {
 				strictWrap = prev
 			}
+			return j, commaIdx, seenComma, strictWrap
+		}
+		if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v' {
 			return j, commaIdx, seenComma, strictWrap
 		}
 		j++

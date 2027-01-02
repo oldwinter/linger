@@ -191,7 +191,7 @@ func (c *multilinePassCtx3502) flushLines(lines []string, totalLen int, hadBlank
 	}
 }
 
-func scanMultilineWrappedBase64Pass3502(raw string, allowBlankLines bool, depth int, trusted opaqueTokenChecker, slots *[]textSlot) bool {
+func scanMultilineWrappedBase64Pass3502(raw string, allowBlankLines bool, depth int, trusted opaqueTokenChecker, slots *[]textSlot, mask *bytePresenceMask3668) bool {
 	maxEncoded := base64.StdEncoding.EncodedLen(maxMultimodalBase64InspectBytes)
 	var ctx *multilinePassCtx3502
 	var run []string
@@ -210,13 +210,24 @@ func scanMultilineWrappedBase64Pass3502(raw string, allowBlankLines bool, depth 
 	var onTableOverflow func()
 	var skipTableTok func(string) bool
 
-	hasCR := strings.IndexByte(raw, '\r') >= 0
-	hasPipe := strings.IndexByte(raw, '|') >= 0
-	hasTab := strings.IndexByte(raw, '\t') >= 0
-	hasBoxDrawing := strings.IndexByte(raw, 0xe2) >= 0 && (strings.Contains(raw, "\xe2\x94") || strings.Contains(raw, "\xe2\x95"))
-	hasComma := strings.IndexByte(raw, ',') >= 0
-	hasSemi := strings.IndexByte(raw, ';') >= 0
-	hasDoubleSpace := strings.IndexByte(raw, ' ') >= 0 && strings.Contains(raw, "  ")
+	var hasCR, hasPipe, hasTab, hasBoxDrawing, hasComma, hasSemi, hasDoubleSpace bool
+	if mask != nil {
+		hasCR = mask.hasByte('\r')
+		hasPipe = mask.hasByte('|')
+		hasTab = mask.hasByte('\t')
+		hasBoxDrawing = mask.hasByte(0xe2) && (strings.Contains(raw, "\xe2\x94") || strings.Contains(raw, "\xe2\x95"))
+		hasComma = mask.hasByte(',')
+		hasSemi = mask.hasByte(';')
+		hasDoubleSpace = mask.hasByte(' ') && strings.Contains(raw, "  ")
+	} else {
+		hasCR = strings.IndexByte(raw, '\r') >= 0
+		hasPipe = strings.IndexByte(raw, '|') >= 0
+		hasTab = strings.IndexByte(raw, '\t') >= 0
+		hasBoxDrawing = strings.IndexByte(raw, 0xe2) >= 0 && (strings.Contains(raw, "\xe2\x94") || strings.Contains(raw, "\xe2\x95"))
+		hasComma = strings.IndexByte(raw, ',') >= 0
+		hasSemi = strings.IndexByte(raw, ';') >= 0
+		hasDoubleSpace = strings.IndexByte(raw, ' ') >= 0 && strings.Contains(raw, "  ")
+	}
 	sameUnwrapped := ""
 	sameUnwrappedStreak := 0
 	sameUnwrappedSkipped := 0

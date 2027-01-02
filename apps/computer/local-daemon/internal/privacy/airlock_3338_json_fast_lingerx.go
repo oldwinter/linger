@@ -36,113 +36,17 @@ var (
 // matches at most one distinct value, sum(count(c)) == len(b) is a 100% exact
 // proof of zero escapes, zero control characters, and zero non-ASCII bytes.
 func isAllCleanJSONStringASCII3338(b []byte) bool {
-	n := len(b)
-	if n < simdASCIIProveMinBytes3338 {
+	if len(b) < simdASCIIProveMinBytes3338 {
 		return false
 	}
-	var seen [128]bool
-	var alphabet [96]byte
-	alphaLen := 0
-	sampleSpan := func(start, end int) bool {
-		for i := start; i < end; i++ {
-			c := b[i]
-			if c < 0x20 || c >= 0x7f || c == '"' || c == '\\' {
-				return false
-			}
-			if !seen[c] {
-				seen[c] = true
-				alphabet[alphaLen] = c
-				alphaLen++
-			}
-		}
-		return true
-	}
-	if n <= simdASCIIAlphabetSampleCap3338 {
-		if !sampleSpan(0, n) {
-			return false
-		}
-	} else {
-		if !sampleSpan(0, 256) || !sampleSpan(n/2-64, n/2+64) || !sampleSpan(n-128, n) {
-			return false
-		}
-	}
-	covered := 0
-	for i := 0; i < alphaLen; i++ {
-		c := alphabet[i]
-		covered += bytes.Count(b, allBytesTable3338[c:c+1])
-		if covered == n {
-			return true
-		}
-	}
-	if n < fastStrictJSONMinBytes3338 {
-		return false
-	}
-	for c := byte(0x20); c < 0x7f; c++ {
-		if seen[c] || c == '"' || c == '\\' {
-			continue
-		}
-		covered += bytes.Count(b, allBytesTable3338[c:c+1])
-		if covered == n {
-			return true
-		}
-	}
-	return false
+	return isAllCleanJSONStringASCIIBytes3668(b)
 }
 
-// isAllCleanJSONStringASCIIString3338 is the string-typed counterpart of
-// isAllCleanJSONStringASCII3338 using uninstrumented SIMD strings.Count.
 func isAllCleanJSONStringASCIIString3338(s string) bool {
-	n := len(s)
-	if n < simdASCIIProveMinBytes3338 {
+	if len(s) < simdASCIIProveMinBytes3338 {
 		return false
 	}
-	var seen [128]bool
-	var alphabet [96]byte
-	alphaLen := 0
-	sampleSpan := func(start, end int) bool {
-		for i := start; i < end; i++ {
-			c := s[i]
-			if c < 0x20 || c >= 0x7f || c == '"' || c == '\\' {
-				return false
-			}
-			if !seen[c] {
-				seen[c] = true
-				alphabet[alphaLen] = c
-				alphaLen++
-			}
-		}
-		return true
-	}
-	if n <= simdASCIIAlphabetSampleCap3338 {
-		if !sampleSpan(0, n) {
-			return false
-		}
-	} else {
-		if !sampleSpan(0, 256) || !sampleSpan(n/2-64, n/2+64) || !sampleSpan(n-128, n) {
-			return false
-		}
-	}
-	covered := 0
-	for i := 0; i < alphaLen; i++ {
-		c := alphabet[i]
-		covered += strings.Count(s, allBytesString3338[c:c+1])
-		if covered == n {
-			return true
-		}
-	}
-	if n < fastStrictJSONMinBytes3338 {
-		return false
-	}
-	for c := byte(0x20); c < 0x7f; c++ {
-		if seen[c] || c == '"' || c == '\\' {
-			continue
-		}
-		covered += strings.Count(s, allBytesString3338[c:c+1])
-		if covered == n {
-			return true
-		}
-	}
-	return false
+	return isAllCleanJSONStringASCIIString3668(s)
 }
 
 // isAllCleanASCIIAndWS3338 proves via SIMD strings.Count that every byte in s
@@ -278,6 +182,33 @@ func findNextDataSchemeASCII3338(s string, from int) int {
 	n := len(s)
 	if from < 0 {
 		from = 0
+	}
+	if from+5 > n {
+		return -1
+	}
+	// When uppercase 'A'/'T' (and optionally 'D') are absent in a large string,
+	// use >=3-byte SIMD strings.Index ("data:" or "ta:") instead of scanning
+	// every benign colon or 2-byte IndexByte loop on common letters.
+	if from == 0 && n >= byteMaskMinBytes3668 && strings.IndexByte(s, 'A') < 0 && strings.IndexByte(s, 'T') < 0 {
+		if strings.IndexByte(s, 'D') < 0 {
+			return strings.Index(s, "data:")
+		}
+		pos := 2
+		for pos < n {
+			rel := strings.Index(s[pos:], "ta:")
+			if rel < 0 {
+				return -1
+			}
+			colon := pos + rel + 2
+			start := colon - 4
+			if start >= 0 &&
+				s[colon-3] == 'a' &&
+				(s[colon-4]|0x20) == 'd' {
+				return start
+			}
+			pos = colon + 1
+		}
+		return -1
 	}
 	pos := from + 4
 	for pos < n {
@@ -803,8 +734,8 @@ func estimateCanonicalJSONSize3338(v any, depth int) int {
 	}
 	switch typed := v.(type) {
 	case string:
-		if len(typed) >= simdNormalizeCheckMinBytes3338 && !isAllCleanJSONStringASCIIString3338(typed) {
-			return len(typed) + len(typed)/2 + 16
+		if len(typed) >= fastStrictJSONMinBytes3338 {
+			return len(typed) + len(typed)/4 + 16
 		}
 		return len(typed) + 2
 	case json.Number:

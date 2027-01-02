@@ -75,6 +75,7 @@ func splitMultilineTableCells3464(rawLine string, cells *[maxMultilineTableCols3
 
 type multilineTableTracker3464 struct {
 	cols            [maxMultilineTableCols3464][]string
+	colSlab         []string
 	colBytes        [maxMultilineTableCols3464]int
 	colPeeked       [maxMultilineTableCols3464]bool
 	colHasNonBenign [maxMultilineTableCols3464]bool
@@ -162,6 +163,15 @@ func (t *multilineTableTracker3464) feedRow(
 		}
 	}
 	if nCells > t.usedCols {
+		if nCells >= 4 && t.colSlab == nil {
+			const initColCap = 32
+			t.colSlab = make([]string, nCells*initColCap)
+			for c := 0; c < nCells; c++ {
+				if len(t.cols[c]) == 0 && cap(t.cols[c]) == 0 {
+					t.cols[c] = t.colSlab[c*initColCap : c*initColCap : (c+1)*initColCap]
+				}
+			}
+		}
 		t.usedCols = nCells
 	}
 	for c := nCells; c < t.usedCols; c++ {
@@ -212,7 +222,25 @@ func (t *multilineTableTracker3464) feedRow(
 							qLen = 0
 							b0, b1, b2 := byte(qPack>>16), byte(qPack>>8), byte(qPack)
 							qPack = 0
-							if b0 <= 0x7e && b0 >= 0x20 {
+							if b0 > 0x7e {
+								if pLen == 6 {
+									s.printLen, s.printSmall = pLen, pSmall
+									s.emitPrintable(t.outSlots)
+								}
+								pLen, pSmall = 0, 0
+								if b2 > 0x7e || b2 < 0x20 {
+									continue
+								}
+								if (b1 >= 0x20 && b1 <= 0x7e) || b1 == '\t' || b1 == '\n' || b1 == '\r' {
+									pSmall = uint64(b1) | (uint64(b2) << 8)
+									pLen = 2
+								} else {
+									pSmall = uint64(b2)
+									pLen = 1
+								}
+								continue
+							}
+							if b0 >= 0x20 {
 								if pLen < 6 {
 									pSmall |= uint64(b0) << uint(pLen*8)
 									pLen++
@@ -301,18 +329,7 @@ func (t *multilineTableTracker3464) feedRow(
 							}
 						}
 						if !fellBack {
-							if s.qPack != qPack {
-								s.qPack = qPack
-							}
-							if s.qLen != qLen {
-								s.qLen = qLen
-							}
-							if s.printLen != pLen {
-								s.printLen = pLen
-							}
-							if s.printSmall != pSmall {
-								s.printSmall = pSmall
-							}
+							s.qPack, s.qLen, s.printLen, s.printSmall = qPack, qLen, pLen, pSmall
 						}
 						continue
 					}

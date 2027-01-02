@@ -9,9 +9,27 @@ import (
 // Base64 reassembly with leading-word trimming on benign '+' chains, trailing
 // assignment token stripping (x="1"), HTTP header tail inspection, fast-abort
 // on large DoS payloads, and zero-allocation benign run memoization.
-func appendSpaceSplitBase64Slots3464(raw string, depth int, trusted opaqueTokenChecker, slots *[]textSlot) {
-	if len(raw) < 13 || (strings.IndexByte(raw, ' ') < 0 && strings.IndexByte(raw, '\t') < 0) {
+func appendSpaceSplitBase64Slots3464(raw string, depth int, trusted opaqueTokenChecker, slots *[]textSlot, masks ...*bytePresenceMask3668) {
+	if len(raw) < 13 {
 		return
+	}
+	mask := firstByteMask3668(masks)
+	var hasSpace, hasTab bool
+	if mask != nil {
+		hasSpace = mask.hasByte(' ')
+		hasTab = mask.hasByte('\t')
+	} else {
+		hasSpace = strings.IndexByte(raw, ' ') >= 0
+		hasTab = strings.IndexByte(raw, '\t') >= 0
+	}
+	if !hasSpace && !hasTab {
+		return
+	}
+	singleSep := byte(0)
+	if hasSpace && !hasTab {
+		singleSep = ' '
+	} else if hasTab && !hasSpace {
+		singleSep = '\t'
 	}
 	maxEncoded := base64.StdEncoding.EncodedLen(maxMultimodalBase64InspectBytes)
 	var runBacking [16]string
@@ -569,6 +587,16 @@ func appendSpaceSplitBase64Slots3464(raw string, depth int, trusted opaqueTokenC
 	pendingSimple := false
 	n := len(raw)
 	for i := 0; i < n && !localExhausted; {
+		if singleSep != 0 && !hasPendingTok && len(run) == 0 && (simpleStream == nil || !simpleStream.active) {
+			nextI, found := fastAdvanceIdleSpaceSplit3668(raw, i, singleSep)
+			if !found {
+				break
+			}
+			if nextI > i {
+				lineDirty = true
+				i = nextI
+			}
+		}
 		c := raw[i]
 		if c == ' ' || c == '\t' {
 			i++
@@ -682,6 +710,7 @@ func appendSpaceSplitBase64Slots3464(raw string, depth int, trusted opaqueTokenC
 			} else if len(run) > 0 {
 				run, runBytes, runNextByte, runHasPlus, runHasSepTok, runAllSimple, runStartPos, runEndPos = run[:0], 0, 0, false, false, true, -1, 0
 			}
+			i++
 			continue
 		}
 		inRun := hasPendingTok || len(run) > 0 || (simpleStream != nil && simpleStream.active)

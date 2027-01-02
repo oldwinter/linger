@@ -614,18 +614,19 @@ func looksLikeStandaloneBase643236(raw string) bool {
 // prose-prefixed, space/tab-indented, Markdown/code-prefixed, and
 // blank-line-separated wrapped base64 blocks) for runs of >=2 base64 lines,
 // joining and decoding each run with fail-closed bounded budgets.
-func appendMultilineWrappedBase64Slots(raw string, depth int, trusted opaqueTokenChecker, slots *[]textSlot) {
-	if strings.IndexByte(raw, '\n') < 0 && strings.IndexByte(raw, '\r') < 0 {
+func appendMultilineWrappedBase64Slots(raw string, depth int, trusted opaqueTokenChecker, slots *[]textSlot, masks ...*bytePresenceMask3668) {
+	mask := firstByteMask3668(masks)
+	if mask != nil {
+		if !mask.hasNewline() {
+			return
+		}
+	} else if strings.IndexByte(raw, '\n') < 0 && strings.IndexByte(raw, '\r') < 0 {
 		return
 	}
-	if sawBlank := scanMultilineWrappedBase64Pass3338(raw, false, depth, trusted, slots); sawBlank {
+	if sawBlank := scanMultilineWrappedBase64Pass3502(raw, false, depth, trusted, slots, mask); sawBlank {
 		if trusted != nil && trusted(strictDoSAbortedQueryKind, "") {
 			return
 		}
-		scanMultilineWrappedBase64Pass3338(raw, true, depth, trusted, slots)
+		scanMultilineWrappedBase64Pass3502(raw, true, depth, trusted, slots, mask)
 	}
-}
-
-func scanMultilineWrappedBase64Pass3338(raw string, allowBlankLines bool, depth int, trusted opaqueTokenChecker, slots *[]textSlot) bool {
-	return scanMultilineWrappedBase64Pass3502(raw, allowBlankLines, depth, trusted, slots)
 }

@@ -1,17 +1,14 @@
 package privacy
 
 import (
-	"bytes"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -778,17 +775,7 @@ func TestAirlockIssue3595StressTimingBudget(t *testing.T) {
 
 	for _, tc := range workloads {
 		t.Run(tc.name, func(t *testing.T) {
-			runtime.GC()
-			req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(tc.body))
-			req.Header.Set("Content-Type", "application/json")
-			rec := httptest.NewRecorder()
-			start := time.Now()
-			handler.ServeHTTP(rec, req)
-			elapsed := time.Since(start)
-			t.Logf("%s: wire=%dB status=%d elapsed=%v", tc.name, len(tc.body), rec.Code, elapsed)
-			if rec.Code != tc.want || elapsed > tc.maxBudget {
-				t.Fatalf("%s: status=%d elapsed=%v, want %d/<=%v (body=%s)", tc.name, rec.Code, elapsed, tc.want, tc.maxBudget, rec.Body.String())
-			}
+			assertAirlockStressTimingBudget3668(t, handler, tc.name, tc.body, tc.want, tc.maxBudget)
 		})
 	}
 }

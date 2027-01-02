@@ -199,7 +199,27 @@ func (s *simpleLowerWordDigitStream3595) feed(tok string, slots *[]textSlot) {
 			b1 := byte(qPack >> 8)
 			b2 := byte(qPack)
 			qPack = 0
-			if b0 <= 0x7e && b0 >= 0x20 {
+			if b0 > 0x7e {
+				if pLen >= 6 {
+					s.printLen = pLen
+					s.printSmall = pSmall
+					s.emitPrintable(slots)
+				}
+				pLen = 0
+				pSmall = 0
+				if b2 > 0x7e || b2 < 0x20 {
+					continue
+				}
+				if (b1 >= 0x20 && b1 <= 0x7e) || b1 == '\t' || b1 == '\n' || b1 == '\r' {
+					pSmall = uint64(b1) | (uint64(b2) << 8)
+					pLen = 2
+				} else {
+					pSmall = uint64(b2)
+					pLen = 1
+				}
+				continue
+			}
+			if b0 >= 0x20 {
 				if pLen < 6 {
 					pSmall |= uint64(b0) << uint(pLen*8)
 					pLen++
@@ -527,106 +547,7 @@ func inspectSimpleLowerWordDigitSpansInline3595(raw string, spans []uint64, tota
 // inspectSimpleLowerWordDigitSpansInline3595 for space-split lines such as
 // 64-column TSV rows (flat zero-call loop, zero heap allocs under -race).
 func inspectSimpleLowerWordDigitSliceFast3595(parts []string, totalLen int, slots *[]textSlot) bool {
-	if totalLen < 12 || totalLen%4 == 1 {
-		return true
-	}
-	var qPack uint32
-	qLen := 0
-	var headDec [18]byte
-	headLen := 0
-	utf8Ok := true
-	utf8Need := 0
-	var printBuf [64]byte
-	pLen := 0
-	for _, tok := range parts {
-		for i := 0; i < len(tok); i++ {
-			v := b64ValConst3502[tok[i]]
-			if v >= 64 {
-				return false
-			}
-			qPack = (qPack << 6) | uint32(v)
-			qLen++
-			if qLen != 4 {
-				continue
-			}
-			qLen = 0
-			b0 := byte(qPack >> 16)
-			b1 := byte(qPack >> 8)
-			b2 := byte(qPack)
-			qPack = 0
-			if headLen < 18 {
-				headDec[headLen] = b0
-				headLen++
-				if headLen < 18 {
-					headDec[headLen] = b1
-					headLen++
-				}
-				if headLen < 18 {
-					headDec[headLen] = b2
-					headLen++
-				}
-			}
-			if utf8Ok {
-				for _, b := range [3]byte{b0, b1, b2} {
-					if utf8Need > 0 {
-						if b < 0x80 || b > 0xbf {
-							utf8Ok = false
-							break
-						}
-						utf8Need--
-					} else if b >= 0x80 {
-						if b < 0xc2 || b > 0xf4 {
-							utf8Ok = false
-							break
-						} else if b <= 0xdf {
-							utf8Need = 1
-						} else if b <= 0xef {
-							utf8Need = 2
-						} else {
-							utf8Need = 3
-						}
-					}
-				}
-			}
-			for _, b := range [3]byte{b0, b1, b2} {
-				if (b >= 0x20 && b <= 0x7e) || b == '\t' || b == '\n' || b == '\r' {
-					if pLen >= len(printBuf) {
-						cand := string(printBuf[:])
-						if authTokenHasDirectLowRatioSecretOrPII3378(cand) {
-							appendReadOnlyTextSlot(cand, true, slots)
-						}
-						copy(printBuf[:24], printBuf[len(printBuf)-24:])
-						pLen = 24
-					}
-					if pLen >= 0 && pLen < len(printBuf) {
-						printBuf[pLen] = b
-						pLen++
-					}
-				} else if pLen > 0 {
-					if pLen >= 6 {
-						cand := string(printBuf[:pLen])
-						if authTokenHasDirectLowRatioSecretOrPII3378(cand) {
-							appendReadOnlyTextSlot(cand, true, slots)
-						}
-					}
-					pLen = 0
-				}
-			}
-		}
-	}
-	if pLen >= 6 {
-		cand := string(printBuf[:pLen])
-		if authTokenHasDirectLowRatioSecretOrPII3378(cand) {
-			appendReadOnlyTextSlot(cand, true, slots)
-		}
-	}
-	if headLen >= 4 && hasBinaryFileMagic(headDec[:headLen]) {
-		return false
-	}
-	if utf8Ok && utf8Need == 0 {
-		return false
-	}
-	return true
+	return inspectSimpleLowerWordDigitSliceFast3668(parts, totalLen, slots)
 }
 
 // shouldEarlyAbortLongNonBenignRun3595 checks a 256-token prefix of an
