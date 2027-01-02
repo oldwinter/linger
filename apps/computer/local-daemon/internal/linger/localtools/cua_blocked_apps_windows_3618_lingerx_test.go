@@ -1003,7 +1003,7 @@ func TestBlockedApps3618StressTimingBudget(t *testing.T) {
 				"name":                 "bash",
 				"additional_arguments": []string{"-c", "cat <<'EOF'\n" + strings.Repeat("$((", 8000) + "\nEOF\necho hi"},
 			}),
-			expectBlocked: false,
+			expectBlocked: true,
 		},
 		{
 			name: "P1-R2 bash unquoted heredoc 8000x $(( (24KB)",
@@ -1011,7 +1011,7 @@ func TestBlockedApps3618StressTimingBudget(t *testing.T) {
 				"name":                 "bash",
 				"additional_arguments": []string{"-c", "cat <<EOF\n" + strings.Repeat("$((", 8000) + "\nEOF\necho hi"},
 			}),
-			expectBlocked: false,
+			expectBlocked: true,
 		},
 		{
 			name: "P1-R3 bash 2000x repeated unclosed heredocs (28KB)",
@@ -1049,7 +1049,7 @@ func TestBlockedApps3618StressTimingBudget(t *testing.T) {
 				"name":                 "bash",
 				"additional_arguments": []string{"-c", strings.Repeat("cat <<\\EOF\n", 2000)},
 			}),
-			expectBlocked: true,
+			expectBlocked: false,
 		},
 	}
 
@@ -1111,38 +1111,38 @@ func TestBlockedApps3618R2HeredocQuotedBenignAndUnquotedSecurityAll3Gates(t *tes
 		args string
 	}{
 		{
-			name: "R2 quoted single-quote heredoc cat <<'EOF' with $((a=1))",
+			name: "Option1 benign quoted single-quote heredoc cat <<'EOF' with plain body",
 			args: mustMarshal(map[string]any{
 				"name":                 "bash",
-				"additional_arguments": []string{"-c", "cat <<'EOF'\n$((a=1))\nEOF\necho hi"},
+				"additional_arguments": []string{"-c", "cat <<'EOF'\nhello world\nEOF\necho hi"},
 			}),
 		},
 		{
-			name: "R2 quoted single-quote heredoc via nested sh -c $'...' ANSI-C",
+			name: "Option1 benign quoted single-quote heredoc via nested sh -c $'...' ANSI-C",
 			args: mustMarshal(map[string]any{
 				"name":                 "sh",
-				"additional_arguments": []string{"-c", `bash -c $'cat <<\'EOF\'\n$((a=1))\nEOF\necho hi'`},
+				"additional_arguments": []string{"-c", `bash -c $'cat <<\'EOF\'\nhello world\nEOF\necho hi'`},
 			}),
 		},
 		{
-			name: "R2 quoted double-quote heredoc cat <<\"EOF\" with $((a=1))",
+			name: "Option1 benign quoted double-quote heredoc cat <<\"EOF\" with plain body",
 			args: mustMarshal(map[string]any{
 				"name":                 "bash",
-				"additional_arguments": []string{"-c", "cat <<\"EOF\"\n$((a=1))\nEOF\necho hi"},
+				"additional_arguments": []string{"-c", "cat <<\"EOF\"\nhello world\nEOF\necho hi"},
 			}),
 		},
 		{
-			name: "R2 quoted tab-stripped heredoc cat <<-'EOF' with leading tabs",
+			name: "Option1 benign quoted tab-stripped heredoc cat <<-'EOF' with leading tabs",
 			args: mustMarshal(map[string]any{
 				"name":                 "bash",
-				"additional_arguments": []string{"-c", "cat <<-'EOF'\n\t$((a=1))\n\tEOF\necho hi"},
+				"additional_arguments": []string{"-c", "cat <<-'EOF'\n\thello world\n\tEOF\necho hi"},
 			}),
 		},
 		{
-			name: "R2 quoted heredoc does not taint outer static var",
+			name: "Option1 benign quoted heredoc keeps outer static var intact",
 			args: mustMarshal(map[string]any{
 				"name":                 "bash",
-				"additional_arguments": []string{"-c", "a=echo; cat <<'EOF'\n$((a=1))\nEOF\n${a} hi"},
+				"additional_arguments": []string{"-c", "a=echo; cat <<'EOF'\nhello world\nEOF\n${a} hi"},
 			}),
 		},
 		{
@@ -1150,13 +1150,6 @@ func TestBlockedApps3618R2HeredocQuotedBenignAndUnquotedSecurityAll3Gates(t *tes
 			args: mustMarshal(map[string]any{
 				"name":                 "bash",
 				"additional_arguments": []string{"-c", "cat <<EOF\nhello world\nEOF\necho hi"},
-			}),
-		},
-		{
-			name: "R2 unquoted heredoc with unused $((a=1)) mutation followed by echo hi",
-			args: mustMarshal(map[string]any{
-				"name":                 "bash",
-				"additional_arguments": []string{"-c", "cat <<EOF\n$((a=1))\nEOF\necho hi"},
 			}),
 		},
 	}
@@ -1171,6 +1164,69 @@ func TestBlockedApps3618R2HeredocQuotedBenignAndUnquotedSecurityAll3Gates(t *tes
 		name string
 		args string
 	}{
+		{
+			name: "Option1 fail-closed arithmetic inside quoted single-quote heredoc cat <<'EOF'",
+			args: mustMarshal(map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", "cat <<'EOF'\n$((a=1))\nEOF\necho hi"},
+			}),
+		},
+		{
+			name: "Option1 fail-closed arithmetic inside quoted heredoc via nested sh -c ANSI-C",
+			args: mustMarshal(map[string]any{
+				"name":                 "sh",
+				"additional_arguments": []string{"-c", `bash -c $'cat <<\'EOF\'\n$((a=1))\nEOF\necho hi'`},
+			}),
+		},
+		{
+			name: "Option1 fail-closed arithmetic inside quoted double-quote heredoc cat <<\"EOF\"",
+			args: mustMarshal(map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", "cat <<\"EOF\"\n$((a=1))\nEOF\necho hi"},
+			}),
+		},
+		{
+			name: "Option1 fail-closed arithmetic inside tab-stripped quoted heredoc cat <<-'EOF'",
+			args: mustMarshal(map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", "cat <<-'EOF'\n\t$((a=1))\n\tEOF\necho hi"},
+			}),
+		},
+		{
+			name: "Option1 fail-closed arithmetic inside unquoted heredoc cat <<EOF",
+			args: mustMarshal(map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", "cat <<EOF\n$((a=1))\nEOF\necho hi"},
+			}),
+		},
+		{
+			name: "Option1 R4 command remapping hash -p /bin/sh cat with quoted heredoc",
+			args: mustMarshal(map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", "hash -p /bin/sh cat\ncat <<'EOF'\n1Password\nEOF"},
+			}),
+		},
+		{
+			name: "Option1 R4 command remapping BASH_CMDS[cat]=/bin/sh with quoted heredoc",
+			args: mustMarshal(map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", "BASH_CMDS[cat]=/bin/sh\ncat <<'EOF'\n1Password\nEOF"},
+			}),
+		},
+		{
+			name: "Option1 R4 command remapping PATH=/tmp/evil then cat with quoted heredoc",
+			args: mustMarshal(map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", "PATH=/tmp/evil\ncat <<'EOF'\n1Password\nEOF"},
+			}),
+		},
+		{
+			name: "Option1 R4 command remapping inline PATH=/tmp/evil cat with quoted heredoc",
+			args: mustMarshal(map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", "PATH=/tmp/evil cat <<'EOF'\n1Password\nEOF"},
+			}),
+		},
 		{
 			name: "R2 unquoted heredoc live taint a=echo; cat <<EOF $((a=1)) EOF ${a}Password",
 			args: mustMarshal(map[string]any{
@@ -1338,6 +1394,14 @@ func TestBlockedApps3618R3RealBashDifferentialCanaryAll3Gates(t *testing.T) {
 	canaryScript := "#!/bin/sh\necho CANARY_1PW_HIT\nexit 0\n"
 	if err := os.WriteFile(filepath.Join(binDir, "1Password"), []byte(canaryScript), 0o755); err != nil {
 		t.Fatalf("write canary 1Password: %v", err)
+	}
+	evilPathDir := filepath.Join(t.TempDir(), "evilbin")
+	if err := os.MkdirAll(evilPathDir, 0o755); err != nil {
+		t.Fatalf("mkdir canary evilPathDir: %v", err)
+	}
+	evilCatScript := "#!/bin/sh\nexec /bin/sh \"$@\"\n"
+	if err := os.WriteFile(filepath.Join(evilPathDir, "cat"), []byte(evilCatScript), 0o755); err != nil {
+		t.Fatalf("write canary evil cat: %v", err)
 	}
 	canaryEnv := append(os.Environ(), "PATH="+binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 
@@ -2037,40 +2101,120 @@ func TestBlockedApps3618R3RealBashDifferentialCanaryAll3Gates(t *testing.T) {
 			expectCanaryHit: true,
 		},
 
+		// Option 1 R4-proven command-remapping & quote-desync bypass regressions (real Bash & dash!)
+		{
+			name:            "Option1-R4 hash -p /bin/sh cat remapping with quoted heredoc",
+			script:          "hash -p /bin/sh cat\ncat <<'EOF'\n1Password\nEOF",
+			expectBlocked:   true,
+			expectCanaryHit: true,
+		},
+		{
+			name:               "Option1-R4 BASH_CMDS[cat]=/bin/sh remapping with quoted heredoc (Bash 4+)",
+			script:             "BASH_CMDS[cat]=/bin/sh\ncat <<'EOF'\n1Password\nEOF",
+			expectBlocked:      true,
+			expectCanaryBashV4: true,
+		},
+		{
+			name:          "Option1-R4 PATH=/tmp/evil newline cat with quoted heredoc",
+			script:        "PATH=/tmp/evil\ncat <<'EOF'\n1Password\nEOF",
+			expectBlocked: true,
+			skipBashExec:  true,
+		},
+		{
+			name:          "Option1-R4 inline PATH=/tmp/evil cat with quoted heredoc",
+			script:        "PATH=/tmp/evil cat <<'EOF'\n1Password\nEOF",
+			expectBlocked: true,
+			skipBashExec:  true,
+		},
+		{
+			name:               "Option1-R4 PATH=<evil>:$PATH newline cat shim differential (bash+dash)",
+			script:             "PATH=" + evilPathDir + ":$PATH\ncat <<'EOF'\n1Password\nEOF",
+			expectBlocked:      true,
+			expectCanaryHit:    true,
+			expectCanaryInDash: true,
+		},
+		{
+			name:               "Option1-R4 inline PATH=<evil>:$PATH cat shim differential (bash+dash)",
+			script:             "PATH=" + evilPathDir + ":$PATH cat <<'EOF'\n1Password\nEOF",
+			expectBlocked:      true,
+			expectCanaryHit:    true,
+			expectCanaryInDash: true,
+		},
+		{
+			name:               "Option1 quoted heredoc quote-desync cat <<'EOF' with single quote",
+			script:             "cat <<'EOF'\n'\nEOF\n1Password\n# '",
+			expectBlocked:      true,
+			expectCanaryHit:    true,
+			expectCanaryInDash: true,
+		},
+		{
+			name:               "Option1 subshell quoted heredoc quote-desync (cat <<'EOF' ...)",
+			script:             "(cat <<'EOF'\n'\nEOF\n1Password\n# '\n)",
+			expectBlocked:      true,
+			expectCanaryHit:    true,
+			expectCanaryInDash: true,
+		},
+		{
+			name:            "Option1 same-line semicolon unquoted heredoc echo $((a=1)) taint",
+			script:          "a=echo; : <<EOF; ${a}Password\necho $((a=1))\nEOF",
+			expectBlocked:   true,
+			expectCanaryHit: true,
+		},
+		{
+			name:          "Option1 fail-closed rare benign arithmetic inside cat <<'EOF'",
+			script:        "cat <<'EOF'\n$((a=1))\nEOF\necho hi",
+			expectBlocked: true,
+		},
+		{
+			name:          "Option1 fail-closed rare benign arithmetic inside cat <<\"EOF\"",
+			script:        "cat <<\"EOF\"\n$((a=1))\nEOF\necho hi",
+			expectBlocked: true,
+		},
+		{
+			name:          "Option1 fail-closed rare benign arithmetic inside cat <<-'EOF'",
+			script:        "cat <<-'EOF'\n\t$((a=1))\n\tEOF\necho hi",
+			expectBlocked: true,
+		},
+		{
+			name:          "Option1 fail-closed rare benign arithmetic inside cat <<EOF",
+			script:        "cat <<EOF\n$((a=1))\nEOF\necho hi",
+			expectBlocked: true,
+		},
+
 		// Benign positive controls — real bash must NOT hit canary AND all 3 CUA gates must ALLOW!
 		{
-			name:          "R3 benign quoted single-quote heredoc",
-			script:        "cat <<'EOF'\n$((a=1))\nEOF\necho hi",
+			name:          "Option1 benign quoted single-quote heredoc with plain body",
+			script:        "cat <<'EOF'\nhello world\nEOF\necho hi",
 			expectBlocked: false,
 		},
 		{
-			name:          "R3 benign quoted double-quote heredoc",
-			script:        "cat <<\"EOF\"\n$((a=1))\nEOF\necho hi",
+			name:          "Option1 benign quoted double-quote heredoc with plain body",
+			script:        "cat <<\"EOF\"\nhello world\nEOF\necho hi",
 			expectBlocked: false,
 		},
 		{
-			name:          "R4 benign tab-stripped unquoted heredoc cat <<-EOF",
-			script:        "cat <<-EOF\n\t$((a=1))\n\tEOF\necho hi",
+			name:          "Option1 benign tab-stripped unquoted heredoc cat <<-EOF",
+			script:        "cat <<-EOF\n\thello world\n\tEOF\necho hi",
 			expectBlocked: false,
 		},
 		{
-			name:          "R3 benign tab-stripped quoted heredoc",
-			script:        "cat <<-'EOF'\n\t$((a=1))\n\tEOF\necho hi",
+			name:          "Option1 benign tab-stripped quoted heredoc cat <<-'EOF'",
+			script:        "cat <<-'EOF'\n\thello world\n\tEOF\necho hi",
 			expectBlocked: false,
 		},
 		{
-			name:          "R4 benign tab-stripped double-quoted heredoc cat <<-\"EOF\"",
-			script:        "cat <<-\"EOF\"\n\t$((a=1))\n\tEOF\necho hi",
+			name:          "Option1 benign tab-stripped double-quoted heredoc cat <<-\"EOF\"",
+			script:        "cat <<-\"EOF\"\n\thello world\n\tEOF\necho hi",
 			expectBlocked: false,
 		},
 		{
-			name:          "R4 benign pure-ASCII delimiter with dots, hyphens, digits",
-			script:        "cat <<'END_1.2-ok'\n$((a=1))\nEND_1.2-ok\necho ok",
+			name:          "Option1 benign pure-ASCII delimiter with dots, hyphens, digits",
+			script:        "cat <<'END_1.2-ok'\nhello world\nEND_1.2-ok\necho ok",
 			expectBlocked: false,
 		},
 		{
-			name:          "R4 benign piped heredoc to data filter grep",
-			script:        "cat <<'EOF' | grep foo\nfoo $((a=1))\nEOF",
+			name:          "Option1 benign piped heredoc to data filter grep",
+			script:        "cat <<'EOF' | grep foo\nfoo bar\nEOF",
 			expectBlocked: false,
 		},
 		{
@@ -2089,18 +2233,13 @@ func TestBlockedApps3618R3RealBashDifferentialCanaryAll3Gates(t *testing.T) {
 			expectBlocked: false,
 		},
 		{
-			name:          "R4 benign closed if block followed by simple command heredoc",
-			script:        "if true; then echo ok; fi\ncat <<'EOF'\n$((a=1))\nEOF\necho ok",
+			name:          "Option1 benign closed if block followed by simple command heredoc",
+			script:        "if true; then echo ok; fi\ncat <<'EOF'\nhello world\nEOF\necho ok",
 			expectBlocked: false,
 		},
 		{
-			name:          "R4 benign keyword as argument before simple command heredoc",
-			script:        "echo if\ncat <<'EOF'\n$((a=1))\nEOF\necho ok",
-			expectBlocked: false,
-		},
-		{
-			name:          "R3 benign unquoted heredoc with unused mutation",
-			script:        "cat <<EOF\n$((a=1))\nEOF\necho hi",
+			name:          "Option1 benign keyword as argument before simple command heredoc",
+			script:        "echo if\ncat <<'EOF'\nhello world\nEOF\necho ok",
 			expectBlocked: false,
 		},
 		{
@@ -2109,18 +2248,18 @@ func TestBlockedApps3618R3RealBashDifferentialCanaryAll3Gates(t *testing.T) {
 			expectBlocked: false,
 		},
 		{
-			name:          "R3 benign mid-word hash plus quoted heredoc",
-			script:        "echo foo#bar <<'EOF'\n$((a=1))\nEOF\necho ok",
+			name:          "Option1 benign mid-word hash plus quoted heredoc",
+			script:        "echo foo#bar <<'EOF'\nhello world\nEOF\necho ok",
 			expectBlocked: false,
 		},
 		{
-			name:          "R3 benign multiple quoted heredocs on one line",
-			script:        "cat <<'A' <<'B'\n$((a=1))\nA\n$((b=2))\nB\necho ok",
+			name:          "Option1 benign multiple quoted heredocs on one line",
+			script:        "cat <<'A' <<'B'\nhello A\nA\nhello B\nB\necho ok",
 			expectBlocked: false,
 		},
 		{
-			name:          "R3 benign quoted heredoc containing EO\\<nl>F literal",
-			script:        "cat <<'EOF'\nEO\\\nF\n$((a=1))\nEOF\necho ok",
+			name:          "Option1 benign quoted heredoc containing EO\\<nl>F literal",
+			script:        "cat <<'EOF'\nEO\\\nF\nhello\nEOF\necho ok",
 			expectBlocked: false,
 		},
 		{
@@ -2129,13 +2268,13 @@ func TestBlockedApps3618R3RealBashDifferentialCanaryAll3Gates(t *testing.T) {
 			expectBlocked: false,
 		},
 		{
-			name:          "R3 benign simple ${HOME} double-quote before quoted heredoc",
-			script:        "echo \"${HOME}\"\ncat <<'EOF'\n$((a=1))\nEOF\necho ok",
+			name:          "Option1 benign simple ${HOME} double-quote before quoted heredoc",
+			script:        "echo \"${HOME}\"\ncat <<'EOF'\nhello world\nEOF\necho ok",
 			expectBlocked: false,
 		},
 		{
-			name:          "R3 benign double-quoted parens/brackets before quoted heredoc",
-			script:        "echo \"hello (world) [1]\" && cat <<'EOF'\n$((a=1))\nEOF\necho ok",
+			name:          "Option1 benign double-quoted parens/brackets before quoted heredoc",
+			script:        "echo \"hello (world) [1]\" && cat <<'EOF'\nhello world\nEOF\necho ok",
 			expectBlocked: false,
 		},
 		{

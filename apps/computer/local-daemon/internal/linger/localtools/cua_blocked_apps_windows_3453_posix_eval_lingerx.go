@@ -252,8 +252,7 @@ func analyzePosixShellCommandStringWithFallback(raw string, depth int, allowTail
 		return nil, false
 	}
 	var out []*permission.Desktop
-	segs := splitPosixShellSegments(raw)
-	cmdSubSource := stripPosixLineContinuationsOutsideSingleQuotes(stripPosixHereDocBodiesFromRaw(raw, segs))
+	cmdSubSource := stripPosixLineContinuationsOutsideSingleQuotes(raw)
 	for _, sub := range extractPosixCommandSubstitutions(cmdSubSource) {
 		if subCands, ok := analyzePosixShellCommandStringWithFallback(sub, depth+1, allowTailFallback); ok {
 			out = append(out, subCands...)
@@ -261,6 +260,7 @@ func analyzePosixShellCommandStringWithFallback(raw string, depth int, allowTail
 			out = append(out, extractWindowsCommandArgCandidatesPlainWithFallback(sub, true, 0, allowTailFallback)...)
 		}
 	}
+	segs := splitPosixShellSegments(raw)
 	if len(segs) == 0 {
 		return out, len(out) > 0
 	}
@@ -282,6 +282,7 @@ func analyzePosixShellCommandStringWithFallback(raw string, depth int, allowTail
 	homeMutated := false
 	ifsTainted := false
 	shellStdinRedirected := false
+	scannedHereDocTail := false
 	prevPipedOut := false
 	condDepth := 0
 	caseDepth := 0
@@ -396,7 +397,7 @@ func analyzePosixShellCommandStringWithFallback(raw string, depth int, allowTail
 		}()
 
 		var dedupKey posixSegDedupKey
-		if seenStaticSeg != nil && seg.rawText != "" && !seg.hereDocFailClosed && len(seg.hereDocs) == 0 && !shellStdinRedirected && condDepth == 0 && caseDepth == 0 && funcBraceDepth == 0 && subshellDepth == 0 && len(aliases) == 0 && len(activeEnvVars) == 0 {
+		if seenStaticSeg != nil && seg.rawText != "" && !seg.hereDocFailClosed && !seg.hasTopHereDoc && !shellStdinRedirected && condDepth == 0 && caseDepth == 0 && funcBraceDepth == 0 && subshellDepth == 0 && len(aliases) == 0 && len(activeEnvVars) == 0 {
 			var flags uint8
 			if curPrevPipedOut {
 				flags |= 1
@@ -435,25 +436,28 @@ func analyzePosixShellCommandStringWithFallback(raw string, depth int, allowTail
 				}
 			}
 		}
-		for _, hd := range seg.hereDocs {
-			if hd.quoted {
-				continue
-			}
-			hdVars, hdAll, hdCmdSubs := extractPosixUnquotedHereDocEffects(hd.body)
-			if hdAll {
-				segMutatedVars = true
-				taintAllVars()
-			} else if len(hdVars) > 0 {
-				segMutatedVars = true
-				for _, v := range hdVars {
-					taintVar(v)
-				}
-			}
-			for _, sub := range hdCmdSubs {
-				if subCands, ok := analyzePosixShellCommandStringWithFallback(sub, depth+1, allowTailFallback); ok {
-					out = append(out, subCands...)
-				} else {
-					out = append(out, extractWindowsCommandArgCandidatesPlainWithFallback(sub, true, 0, allowTailFallback)...)
+		if !scannedHereDocTail && seg.hereDocOpEnd >= 0 && seg.hereDocOpEnd < len(raw) {
+			scannedHereDocTail = true
+			if nl := strings.IndexByte(raw[seg.hereDocOpEnd:], '\n'); nl >= 0 {
+				tailStart := seg.hereDocOpEnd + nl + 1
+				if tailStart < len(raw) {
+					hdVars, hdAll, hdCmdSubs := extractPosixUnquotedHereDocEffects(raw[tailStart:])
+					if hdAll {
+						segMutatedVars = true
+						taintAllVars()
+					} else if len(hdVars) > 0 {
+						segMutatedVars = true
+						for _, v := range hdVars {
+							taintVar(v)
+						}
+					}
+					for _, sub := range hdCmdSubs {
+						if subCands, ok := analyzePosixShellCommandStringWithFallback(sub, depth+1, allowTailFallback); ok {
+							out = append(out, subCands...)
+						} else {
+							out = append(out, extractWindowsCommandArgCandidatesPlainWithFallback(sub, true, 0, allowTailFallback)...)
+						}
+					}
 				}
 			}
 		}
@@ -505,7 +509,7 @@ func analyzePosixShellCommandStringWithFallback(raw string, depth int, allowTail
 		inIsolatedSubshell := seg.pipedOut || seg.backgrounded
 		// Zero-allocation fast path for simple single-token `VAR=VAL` assignments
 		// (e.g. `a=42; echo hi | ...`) without clearing static segment dedup.
-		if len(groupArgv) == 1 && !seg.unsafe && !seg.hasTopHereDoc && len(seg.hereDocs) == 0 && !strings.Contains(seg.rawText, "<<") && !seg.conditional && !inIsolatedSubshell && !curPrevPipedOut && condDepth == 0 && caseDepth == 0 && funcBraceDepth == 0 && subshellDepth == 0 && !hadSubshellGroup && isPosixEnvAssignment(groupArgv[0]) {
+		if len(groupArgv) == 1 && !seg.unsafe && !seg.hasTopHereDoc && !strings.Contains(seg.rawText, "<<") && !seg.conditional && !inIsolatedSubshell && !curPrevPipedOut && condDepth == 0 && caseDepth == 0 && funcBraceDepth == 0 && subshellDepth == 0 && !hadSubshellGroup && isPosixEnvAssignment(groupArgv[0]) {
 			if name, val, ok := extractPosixAssignmentBinding(groupArgv[0]); ok {
 				if name == "HOME" {
 					homeMutated = true
@@ -935,7 +939,7 @@ func analyzePosixShellCommandStringWithFallback(raw string, depth int, allowTail
 
 	for _, seg := range segs {
 		if seg.hereDocFailClosed {
-			return []*permission.Desktop{windowsFailClosedBlockedAppDesktop("non-allowlisted POSIX here-doc")}, true
+			return []*permission.Desktop{windowsFailClosedBlockedAppDesktop("multiline quote after POSIX here-doc")}, true
 		}
 		processSeg(seg)
 	}

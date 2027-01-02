@@ -1,32 +1,10 @@
 package localtools
 
-import "strings"
+import (
+	"strings"
 
-type posixHereDoc struct {
-	body     string
-	quoted   bool
-	rawStart int
-	rawEnd   int
-}
-
-// isSimplePosixBraceVar reports whether raw[start:] begins with a plain ASCII
-// identifier immediately terminated by `}` (e.g. `${HOME}` or `${FOO}`), which
-// cannot contain nested double quotes or expansion operators.
-func isSimplePosixBraceVar(raw string, start int) bool {
-	n := len(raw)
-	if start >= n {
-		return false
-	}
-	c0 := raw[start]
-	if !((c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z') || c0 == '_') {
-		return false
-	}
-	i := start + 1
-	for i < n && isASCIIIdentChar(raw[i]) {
-		i++
-	}
-	return i < n && raw[i] == '}'
-}
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/permission"
+)
 
 // hasPosixExecRedirPrefix reports whether segArgv starts with `exec` (optionally
 // preceded by inline `VAR=VAL` assignments or `builtin`/`command` prefixes),
@@ -65,169 +43,99 @@ func isPosixCommentStart(raw string, i int, hasTok bool) bool {
 	}
 }
 
-func hasTrailingUnescapedBackslash(line string) bool {
-	bs := 0
-	for i := len(line) - 1; i >= 0 && line[i] == '\\'; i-- {
-		bs++
+func isPosixHereDocCompoundKeyword(low string) bool {
+	switch low {
+	case "if", "then", "elif", "else", "fi",
+		"while", "until", "for", "select", "do", "done",
+		"case", "esac", "in", "function", "coproc",
+		"{", "}", "(", ")", "[[", "]]", "!", "time":
+		return true
+	default:
+		return false
 	}
-	return bs%2 == 1
 }
 
-// consumePosixHereDocs reads queued heredoc bodies in FIFO order starting right
-// after a command-line newline at startPos ONLY if EVERY queued heredoc finds
-// an exact matching closing delimiter line before EOF (strict all-or-nothing
-// fail-closed invariant). If any heredoc is unclosed, exceeds scanBudget, or
-// closes ambiguously via unquoted `\<newline>` line continuation (which Bash
-// joins before delimiter matching while dash does not), it returns
-// (startPos, false) without mutating segments so trailing lines stay live.
-func consumePosixHereDocs(
-	raw string,
-	startPos int,
-	pending []posixPendingHereDoc,
-	segments []posixShellSegment,
-	unmatchedDelims map[string]struct{},
-	scanBudget *int,
-) (int, posixHereDocConsumeStatus) {
-	if len(pending) == 0 || *scanBudget <= 0 {
-		return startPos, posixHereDocUnclosed
+func isPosixCompoundCloserToken(tok string) bool {
+	switch asciiLowerString(strings.TrimSpace(tok)) {
+	case "}", ")", "fi", "done", "esac":
+		return true
+	default:
+		return false
 	}
-	n := len(raw)
-	pos := startPos
-	matched := make([]posixHereDoc, 0, len(pending))
-	for _, hd := range pending {
-		keyPrefix := "0:"
-		if hd.stripTabs {
-			keyPrefix = "1:"
-		}
-		key := keyPrefix + hd.delim
-		if _, knownUnmatched := unmatchedDelims[key]; knownUnmatched {
-			return startPos, posixHereDocUnclosed
-		}
-		bodyStart := pos
-		bodyEnd := -1
-		nextPos := n
-		var (
-			continuing      bool
-			logicalOverflow bool
-			logicalBuf      []byte
-			delimCap        = len(hd.delim)
-		)
-		for pos < n {
-			lineStart := pos
-			nl := strings.IndexByte(raw[pos:], '\n')
-			var lineEnd int
-			if nl < 0 {
-				lineEnd = n
-				pos = n
-			} else {
-				lineEnd = lineStart + nl
-				pos = lineEnd + 1
-			}
-			*scanBudget -= pos - lineStart
-			rawNoCR := strings.TrimSuffix(raw[lineStart:lineEnd], "\r")
-			line := rawNoCR
-			if hd.stripTabs {
-				line = strings.TrimLeft(line, "\t")
-			}
-			if line == hd.delim {
-				bodyEnd = lineStart
-				nextPos = pos
-				break
-			}
-			if !hd.quoted {
-				hasCont := nl >= 0 && hasTrailingUnescapedBackslash(rawNoCR)
-				if !continuing {
-					if hasCont {
-						frag := line[:len(line)-1]
-						continuing = true
-						logicalBuf = logicalBuf[:0]
-						if len(frag) > delimCap {
-							logicalOverflow = true
-						} else {
-							logicalOverflow = false
-							logicalBuf = append(logicalBuf, frag...)
-						}
-					}
-				} else {
-					frag := rawNoCR
-					if hasCont {
-						frag = frag[:len(frag)-1]
-					}
-					if !logicalOverflow {
-						if len(logicalBuf)+len(frag) > delimCap {
-							logicalOverflow = true
-						} else {
-							logicalBuf = append(logicalBuf, frag...)
-						}
-					}
-					if !hasCont {
-						if !logicalOverflow && string(logicalBuf) == hd.delim {
-							// Unquoted `EO\<nl>F` / `EOF\<nl><nl>` closes the
-							// heredoc in Bash; fail closed so trailing lines stay live.
-							return startPos, posixHereDocLineContSplit
-						}
-						continuing = false
-						logicalOverflow = false
-						logicalBuf = logicalBuf[:0]
-					}
-				}
-			}
-			if *scanBudget <= 0 {
-				return startPos, posixHereDocUnclosed
-			}
-		}
-		if bodyEnd < 0 {
-			unmatchedDelims[key] = struct{}{}
-			return startPos, posixHereDocUnclosed
-		}
-		matched = append(matched, posixHereDoc{
-			body:     raw[bodyStart:bodyEnd],
-			quoted:   hd.quoted,
-			rawStart: bodyStart,
-			rawEnd:   nextPos,
-		})
-		pos = nextPos
-	}
-	for idx, hd := range pending {
-		if hd.segIdx >= 0 && hd.segIdx < len(segments) {
-			segments[hd.segIdx].hereDocs = append(segments[hd.segIdx].hereDocs, matched[idx])
-		}
-	}
-	return pos, posixHereDocConsumed
 }
 
-// stripPosixHereDocBodiesFromRaw removes heredoc body+delimiter byte ranges
-// from raw in O(N) so top-level command-substitution scanning never inspects
-// quoted heredoc bodies (while unquoted heredoc bodies are scanned per-segment
-// under POSIX unquoted-heredoc expansion rules). Zero allocations when no
-// heredocs are present.
-func stripPosixHereDocBodiesFromRaw(raw string, segs []posixShellSegment) string {
-	hasAny := false
-	for i := range segs {
-		if len(segs[i].hereDocs) > 0 {
-			hasAny = true
+func isPosixCompoundSegmentForHereRedir(seg posixShellSegment, condDepth, caseDepth, funcBraceDepth, subshellDepth int, hadSubshellGroup bool) bool {
+	if hadSubshellGroup || condDepth > 0 || caseDepth > 0 || funcBraceDepth > 0 || subshellDepth > 0 {
+		return true
+	}
+	if len(seg.argv) == 0 {
+		return false
+	}
+	firstQuoted := len(seg.quoted) > 0 && seg.quoted[0]
+	if !firstQuoted {
+		t0 := strings.TrimSpace(seg.argv[0])
+		if t0 != "" && (t0[0] == '{' || t0[0] == '(' || isPosixHereDocCompoundKeyword(asciiLowerString(t0))) {
+			return true
+		}
+	}
+	for i, tok := range seg.argv {
+		if i < len(seg.quoted) && seg.quoted[i] {
+			continue
+		}
+		t := strings.TrimSpace(tok)
+		if t == "" {
+			continue
+		}
+		if isPosixHereDocToken(t) {
 			break
 		}
-	}
-	if !hasAny {
-		return raw
-	}
-	var b strings.Builder
-	b.Grow(len(raw))
-	cursor := 0
-	for i := range segs {
-		for _, hd := range segs[i].hereDocs {
-			if hd.rawStart < cursor || hd.rawEnd < hd.rawStart || hd.rawEnd > len(raw) {
-				continue
-			}
-			b.WriteString(raw[cursor:hd.rawStart])
-			cursor = hd.rawEnd
+		if t[len(t)-1] == ')' || t[len(t)-1] == '}' {
+			return true
 		}
 	}
-	if cursor < len(raw) {
-		b.WriteString(raw[cursor:])
+	return false
+}
+
+// inspectPosixCompoundHereRedirs enforces fail-closed compound-command heredoc
+// and here-string inspection inside processSeg before any early return:
+//   - Any top-level heredoc on a compound command (`{ ... } <<`, `( ... ) <<`,
+//     `if ... fi <<`, `while/until/for ... done <<`, `case ... esac <<`) fails
+//     closed immediately.
+//   - Any here-string attached to a compound closer (`} <<<`, `) <<<`,
+//     `fi <<<`, `done <<<`, `esac <<<`) inspects every here-string payload.
+func inspectPosixCompoundHereRedirs(
+	seg posixShellSegment,
+	condDepth, caseDepth, funcBraceDepth, subshellDepth int,
+	hadSubshellGroup, homeMutated bool,
+	depth int,
+	allowTailFallback bool,
+) []*permission.Desktop {
+	if !seg.hasTopHereDoc && !strings.Contains(seg.rawText, "<<<") {
+		return nil
 	}
-	return b.String()
+	var out []*permission.Desktop
+	if seg.hasTopHereDoc && isPosixCompoundSegmentForHereRedir(seg, condDepth, caseDepth, funcBraceDepth, subshellDepth, hadSubshellGroup) {
+		out = append(out, windowsFailClosedBlockedAppDesktop("dynamic POSIX compound-command here-doc execution"))
+	}
+	if strings.Contains(seg.rawText, "<<<") && len(seg.argv) > 0 && (len(seg.quoted) == 0 || !seg.quoted[0]) && isPosixCompoundCloserToken(seg.argv[0]) {
+		_, _, _, hsList := extractPosixHereStringsWithFlags(seg.argv, seg.quoted, seg.tokFlags)
+		for _, hs := range hsList {
+			trimmed := strings.TrimSpace(hs)
+			if trimmed == "" {
+				continue
+			}
+			if hasUnsafePosixVarInLauncherArg(trimmed, homeMutated) {
+				out = append(out, windowsFailClosedBlockedAppDesktop("dynamic POSIX compound-command here-string execution"))
+				continue
+			}
+			if subCands, ok := analyzePosixShellCommandStringWithFallback(trimmed, depth+1, allowTailFallback); ok {
+				out = append(out, subCands...)
+			} else {
+				out = append(out, extractWindowsCommandArgCandidatesPlainWithFallback(trimmed, true, 0, allowTailFallback)...)
+			}
+		}
+	}
+	return out
 }
 
 // stripPosixLineContinuationsOutsideSingleQuotes removes unescaped POSIX
