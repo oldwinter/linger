@@ -119,6 +119,35 @@ query($owner: String!, $name: String!, $number: Int!, $cursor: String) {
 }
 `;
 
+export const PR_REVIEWS_QUERY = `
+query($owner: String!, $name: String!, $number: Int!, $cursor: String) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      reviews(first: 100, after: $cursor) {
+        pageInfo {
+          hasNextPage
+          endCursor
+        }
+        nodes {
+          id
+          databaseId
+          url
+          state
+          body
+          submittedAt
+          commit {
+            oid
+          }
+          author {
+            login
+          }
+        }
+      }
+    }
+  }
+}
+`;
+
 export function parseRepoSlug(repo) {
   const trimmed = String(repo ?? "").trim();
   const match = /^([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)$/.exec(trimmed);
@@ -190,9 +219,23 @@ function normalizeComment(raw) {
   };
 }
 
+function normalizeReview(raw) {
+  return {
+    id: raw?.id ?? "",
+    databaseId: raw?.databaseId ?? null,
+    url: raw?.url ?? "",
+    state: raw?.state ?? "COMMENTED",
+    author: raw?.author?.login ?? "ghost",
+    body: String(raw?.body ?? ""),
+    submittedAt: raw?.submittedAt ?? "",
+    commitOid: raw?.commit?.oid ?? "",
+  };
+}
+
 /**
- * Paginates all reviewThreads (including multi-page thread comment histories)
- * and top-level PR comments via an injectable GraphQL runner.
+ * Paginates all reviewThreads (including multi-page thread comment histories),
+ * top-level PR comments, and top-level PR reviews via an injectable GraphQL
+ * runner.
  */
 export async function collectPaginatedReviewData({
   owner,
@@ -335,13 +378,48 @@ export async function collectPaginatedReviewData({
     if (!commentCursor) break;
   }
 
+  const reviews = [];
+  const seenReviewCursors = new Set();
+  let reviewCursor = null;
+  let reviewPages = 0;
+
+  while (true) {
+    reviewPages += 1;
+    if (reviewPages > maxPages) {
+      throw new Error(
+        `Exceeded maxPages (${maxPages}) while paginating PR reviews for PR #${prNumber}`,
+      );
+    }
+
+    const response = await runGraphql(PR_REVIEWS_QUERY, {
+      owner,
+      name,
+      number: prNumber,
+      cursor: reviewCursor,
+    });
+    const connection = response?.data?.repository?.pullRequest?.reviews;
+    const nodes = Array.isArray(connection?.nodes) ? connection.nodes : [];
+    for (const node of nodes) {
+      if (node) reviews.push(normalizeReview(node));
+    }
+
+    reviewCursor = advanceCursor(
+      connection?.pageInfo,
+      seenReviewCursors,
+      `PR #${prNumber} reviews`,
+    );
+    if (!reviewCursor) break;
+  }
+
   return {
     pullRequest,
     reviewThreads: rawThreads,
     issueComments,
+    reviews,
     pagination: {
       threadPages,
       commentPages,
+      reviewPages,
     },
   };
 }
@@ -406,6 +484,37 @@ export function filterIssueComments(comments, options = {}) {
   return comments.filter((comment) => includeMinimized || !comment.isMinimized);
 }
 
+export function filterTopLevelReviews(reviews, options = {}) {
+  const { includeDismissed = false, includeEmpty = false } = options;
+  return (Array.isArray(reviews) ? reviews : []).filter((review) => {
+    if (review.state === "PENDING") return false;
+    if (!includeDismissed && review.state === "DISMISSED") return false;
+    if (includeEmpty) return true;
+    return (
+      String(review.body ?? "").trim().length > 0 ||
+      review.state === "CHANGES_REQUESTED"
+    );
+  });
+}
+
+function countActiveChangesRequestedAuthors(reviews) {
+  const latestDecisionByAuthor = new Map();
+  for (const review of Array.isArray(reviews) ? reviews : []) {
+    if (
+      review.state === "APPROVED" ||
+      review.state === "CHANGES_REQUESTED" ||
+      review.state === "DISMISSED"
+    ) {
+      latestDecisionByAuthor.set(review.author ?? "ghost", review.state);
+    }
+  }
+  let count = 0;
+  for (const state of latestDecisionByAuthor.values()) {
+    if (state === "CHANGES_REQUESTED") count += 1;
+  }
+  return count;
+}
+
 /**
  * Generates a read-only `gh pr merge --match-head-commit <sha>` command preview
  * plus merge-readiness blockers. Never executes any mutating command.
@@ -417,7 +526,9 @@ export function buildAtomicMergePreview({
   state = "OPEN",
   isDraft = false,
   mergeable = "MERGEABLE",
+  reviewDecision = null,
   unresolvedCount = 0,
+  activeChangesRequestedReviews = 0,
   mergeMethod = "squash",
 }) {
   if (!ALLOWED_MERGE_METHODS.has(mergeMethod)) {
@@ -436,11 +547,31 @@ export function buildAtomicMergePreview({
   if (isDraft) {
     blockers.push("PR is still marked as Draft");
   }
+  if (reviewDecision === "CHANGES_REQUESTED") {
+    blockers.push("Review decision is CHANGES_REQUESTED");
+  } else if (reviewDecision === "REVIEW_REQUIRED") {
+    blockers.push(
+      "Review decision is REVIEW_REQUIRED (approving review required before merge)",
+    );
+  } else if (
+    reviewDecision !== "APPROVED" &&
+    activeChangesRequestedReviews > 0
+  ) {
+    blockers.push(
+      `${activeChangesRequestedReviews} reviewer(s) have an active CHANGES_REQUESTED review`,
+    );
+  }
   if (unresolvedCount > 0) {
     blockers.push(`${unresolvedCount} unresolved review thread(s) remain`);
   }
   if (mergeable === "CONFLICTING") {
     blockers.push("PR has merge conflicts against the base branch");
+  } else if (mergeable === "UNKNOWN") {
+    blockers.push(
+      "PR mergeability is UNKNOWN (GitHub has not confirmed a clean merge yet)",
+    );
+  } else if (mergeable !== "MERGEABLE") {
+    blockers.push(`PR mergeable state is ${mergeable} (expected MERGEABLE)`);
   }
   if (!hasValidSha) {
     blockers.push("Missing a valid 40-character head commit SHA");
@@ -487,6 +618,10 @@ export function buildReviewReport(data, options = {}) {
   const issueComments = filterIssueComments(data.issueComments, {
     includeMinimized,
   });
+  const rawReviews = Array.isArray(data.reviews) ? data.reviews : [];
+  const reviews = filterTopLevelReviews(rawReviews);
+  const activeChangesRequestedReviews =
+    countActiveChangesRequestedAuthors(rawReviews);
   const mergePreview = buildAtomicMergePreview({
     repo,
     prNumber: data.pullRequest.number,
@@ -494,7 +629,9 @@ export function buildReviewReport(data, options = {}) {
     state: data.pullRequest.state,
     isDraft: data.pullRequest.isDraft,
     mergeable: data.pullRequest.mergeable,
+    reviewDecision: data.pullRequest.reviewDecision ?? null,
     unresolvedCount: summary.unresolvedCount,
+    activeChangesRequestedReviews,
     mergeMethod,
   });
 
@@ -503,11 +640,15 @@ export function buildReviewReport(data, options = {}) {
     pullRequest: data.pullRequest,
     summary: {
       ...summary,
+      reviewCount: reviews.length,
+      totalReviewCount: rawReviews.length,
+      changesRequestedReviewCount: activeChangesRequestedReviews,
       issueCommentCount: issueComments.length,
       totalIssueCommentCount: data.issueComments.length,
     },
     pagination: data.pagination,
     threads,
+    reviews,
     issueComments,
     mergePreview,
   };
@@ -517,13 +658,17 @@ export function formatReviewMarkdown(report, options = {}) {
   const { includeMergePreview = false, includeResolved = false } = options;
   const pr = report.pullRequest;
   const s = report.summary;
+  const reviews = Array.isArray(report.reviews) ? report.reviews : [];
+  const reviewCount = s.reviewCount ?? reviews.length;
+  const totalReviewCount = s.totalReviewCount ?? reviews.length;
   const lines = [
     `# PR #${pr.number}: ${pr.title}`,
     "",
     `- **Repository**: \`${report.repo}\``,
     `- **URL**: ${pr.url || "(unavailable)"}`,
-    `- **State**: \`${pr.state}\`${pr.isDraft ? " (draft)" : ""} | **Mergeable**: \`${pr.mergeable}\` | **Head SHA**: \`${pr.headRefOid}\``,
+    `- **State**: \`${pr.state}\`${pr.isDraft ? " (draft)" : ""} | **Mergeable**: \`${pr.mergeable}\` | **Review decision**: \`${pr.reviewDecision ?? "NONE"}\` | **Head SHA**: \`${pr.headRefOid}\``,
     `- **Review threads**: ${s.unresolvedCount} unresolved (${s.unresolvedActiveCount} active, ${s.unresolvedOutdatedCount} outdated) / ${s.totalThreads} total`,
+    `- **Top-level reviews**: ${reviewCount} non-empty/actionable (${totalReviewCount} total)`,
     `- **PR comments**: ${s.issueCommentCount} active (${s.totalIssueCommentCount} total)`,
     "",
     includeResolved
@@ -547,6 +692,22 @@ export function formatReviewMarkdown(report, options = {}) {
         thread.commentCount > 1 ? ` [${thread.commentCount} comments]` : "";
       lines.push(
         `- [${box}] \`${location}\` (${tag}, @${thread.firstAuthor}${repliesNote}): ${snippet}${linkSuffix}`,
+      );
+    }
+  }
+
+  lines.push("", "## Top-Level Reviews", "");
+  if (reviews.length === 0) {
+    lines.push("- None.");
+  } else {
+    for (const review of reviews) {
+      const snippet = review.body.trim()
+        ? summarizeSnippet(review.body)
+        : "(changes requested with no summary text)";
+      const linkSuffix = review.url ? ` ([review](${review.url}))` : "";
+      const prefix = review.state === "CHANGES_REQUESTED" ? "- [ ]" : "-";
+      lines.push(
+        `${prefix} \`${review.state}\` (@${review.author}): ${snippet}${linkSuffix}`,
       );
     }
   }

@@ -1,5 +1,11 @@
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -9,7 +15,9 @@ import { parse as parseYaml } from "yaml";
 
 import {
   DEFAULT_MAX_VISIBLE_CHARS,
+  PERF_SENSITIVE_PATH_PATTERNS,
   REQUIRED_SECTIONS,
+  UI_PATH_PATTERNS,
   fetchPrChangedFiles,
   formatMarkdownReport,
   isPerformanceSensitiveFile,
@@ -152,6 +160,40 @@ describe("check-pr-sections: parsing comments, fences, and headings", () => {
     expect(result.sections["What Changed"].status).toBe("missing");
     expect(result.sections["Visual Proof"].status).toBe("ok");
   });
+
+  it("preserves inline backtick <!-- tokens without stripping subsequent PR sections", () => {
+    const body = buildValidPrBody({
+      "What Changed": [
+        "- Handle unclosed `<!--` tokens inside inline code spans.",
+        "- Also support double-backtick `` `<!--` `` mentions alongside <!-- stripped comment --> prose.",
+      ].join("\n"),
+    });
+
+    const stripped = stripHtmlComments(body);
+    expect(stripped).toContain("Handle unclosed `<!--` tokens");
+    expect(stripped).toContain("`` `<!--` ``");
+    expect(stripped).not.toContain("stripped comment");
+
+    const result = validatePrBody(body);
+    expect(result.ok).toBe(true);
+    expect(result.errors).toEqual([]);
+  });
+
+  it("does not open a backtick fence when a leading triple-backtick line contains another backtick", () => {
+    const body = buildValidPrBody({
+      "What Changed": [
+        "```ts` inline mention at start of line should not open an unclosed fence.",
+        "- Verified subsequent sections still parse cleanly.",
+      ].join("\n"),
+    });
+
+    const parsed = parsePrSections(body);
+    expect(Object.keys(parsed)).toEqual(REQUIRED_SECTIONS);
+
+    const result = validatePrBody(body);
+    expect(result.ok).toBe(true);
+    expect(result.errors).toEqual([]);
+  });
 });
 
 describe("check-pr-sections: placeholder and contract validation", () => {
@@ -210,15 +252,30 @@ describe("check-pr-sections: placeholder and contract validation", () => {
     expect(okResult.ok).toBe(true);
   });
 
-  it("enforces specific non-visual rationale or visual evidence when UI/renderer files change", () => {
+  it("enforces specific non-visual rationale or visual evidence when real UI/shell files change", () => {
     expect(isUiFile("apps/web/src/components/Button.tsx")).toBe(true);
-    expect(isUiFile("apps/desktop/src/renderer/App.tsx")).toBe(true);
+    expect(isUiFile("apps/web/index.html")).toBe(true);
+    expect(isUiFile("apps/desktop/src/shell/setup.html")).toBe(true);
+    expect(isUiFile("apps/desktop/src/shell/titlebar.html")).toBe(true);
+    expect(isUiFile("apps/homepage/public/index.html")).toBe(true);
+    expect(isUiFile("apps/chrome-extension/src/ui/popup.ts")).toBe(true);
+    expect(isUiFile("apps/chrome-extension/static/popup.html")).toBe(true);
+    expect(isUiFile("apps/web-installer/internal/ui/ui.go")).toBe(true);
+
     expect(isUiFile("apps/web/src/components/Button.test.tsx")).toBe(false);
+    expect(isUiFile("apps/desktop/src/shell/setup-page.test.ts")).toBe(false);
+    expect(isUiFile("apps/desktop/src/shell/setup-page-test-helpers.ts")).toBe(
+      false,
+    );
+    expect(isUiFile("apps/web-installer/internal/ui/ui_test.go")).toBe(false);
+    expect(isUiFile("apps/chrome-extension/tests/tab-overlay.test.ts")).toBe(
+      false,
+    );
     expect(isUiFile("scripts/ci/check-pr-sections.mjs")).toBe(false);
 
     const uiFiles = [
       "apps/web/src/features/rooms/Header.tsx",
-      "apps/desktop/src/renderer/TitleBar.tsx",
+      "apps/desktop/src/shell/setup.html",
     ];
 
     const withScreenshot = validatePrBody(
@@ -237,9 +294,7 @@ describe("check-pr-sections: placeholder and contract validation", () => {
     );
     expect(vagueNa.ok).toBe(false);
     expect(vagueNa.sections["Visual Proof"].status).toBe("invalid");
-    expect(vagueNa.errors[0]).toContain(
-      "apps/desktop/src/renderer/TitleBar.tsx",
-    );
+    expect(vagueNa.errors[0]).toContain("apps/desktop/src/shell/setup.html");
 
     const concreteNonVisualNa = validatePrBody(
       buildValidPrBody({
@@ -254,7 +309,7 @@ describe("check-pr-sections: placeholder and contract validation", () => {
 
     const plainTextNoLink = validatePrBody(
       buildValidPrBody({
-        "Visual Proof": "Checked the header layout locally in Electron.",
+        "Visual Proof": "Checked the setup window layout locally in Electron.",
       }),
       { changedFiles: uiFiles },
     );
@@ -262,18 +317,48 @@ describe("check-pr-sections: placeholder and contract validation", () => {
     expect(plainTextNoLink.warnings).toHaveLength(1);
   });
 
-  it("checks critical performance paths for overly brief None, because lines", () => {
+  it("checks real critical performance paths for overly brief None, because lines", () => {
     expect(
       isPerformanceSensitiveFile("apps/node-services/src/agent/run.ts"),
+    ).toBe(true);
+    expect(
+      isPerformanceSensitiveFile("apps/node-services/src/hybrid-router/r.ts"),
+    ).toBe(true);
+    expect(
+      isPerformanceSensitiveFile(
+        "apps/computer/local-daemon/internal/provider/client.go",
+      ),
     ).toBe(true);
     expect(
       isPerformanceSensitiveFile("apps/teamhub/migrations/00100_idx.sql"),
     ).toBe(true);
     expect(
+      isPerformanceSensitiveFile(
+        "apps/teamhub/internal/messagecreation/service.go",
+      ),
+    ).toBe(true);
+    expect(
+      isPerformanceSensitiveFile(
+        "apps/teamhub/internal/mobilegateway/gateway.go",
+      ),
+    ).toBe(true);
+    expect(
+      isPerformanceSensitiveFile("apps/teamhub/internal/roomagent/dispatch.go"),
+    ).toBe(true);
+
+    expect(
       isPerformanceSensitiveFile("apps/node-services/src/agent/run.test.ts"),
     ).toBe(false);
+    expect(
+      isPerformanceSensitiveFile(
+        "apps/teamhub/internal/mobilegateway/relay_chain_lingerx_test.go",
+      ),
+    ).toBe(false);
 
-    const perfFiles = ["apps/node-services/src/agent/provider-ready.ts"];
+    const perfFiles = [
+      "apps/node-services/src/agent/provider-ready.ts",
+      "apps/teamhub/internal/messagecreation/service.go",
+    ];
     const brief = validatePrBody(
       buildValidPrBody({ Performance: "None, because small." }),
       { changedFiles: perfFiles },
@@ -290,6 +375,63 @@ describe("check-pr-sections: placeholder and contract validation", () => {
     );
     expect(detailed.ok).toBe(true);
     expect(detailed.warnings).toHaveLength(1);
+  });
+
+  it("grounds UI and performance path patterns in real repository directories", () => {
+    const realUiSamples = [
+      "apps/web/src",
+      "apps/web/index.html",
+      "apps/desktop/src/shell/setup.html",
+      "apps/homepage/public/index.html",
+      "apps/chrome-extension/src/ui/popup.ts",
+      "apps/chrome-extension/src/tab-overlay.ts",
+      "apps/chrome-extension/static/popup.html",
+      "apps/web-installer/internal/ui/ui.go",
+    ];
+    const realPerfSamples = [
+      "apps/node-services/src/agent",
+      "apps/node-services/src/hybrid-router",
+      "apps/computer/local-daemon/internal/provider",
+      "apps/computer/local-daemon/internal/daemon",
+      "apps/computer/local-daemon/internal/runcommunication",
+      "apps/teamhub/migrations",
+      "apps/teamhub/internal/app",
+      "apps/teamhub/internal/store",
+      "apps/teamhub/internal/messagecreation",
+      "apps/teamhub/internal/roomcreation",
+      "apps/teamhub/internal/roomagent",
+      "apps/teamhub/internal/roomevent",
+      "apps/teamhub/internal/roomdocument",
+      "apps/teamhub/internal/realtime",
+      "apps/teamhub/internal/mobilegateway",
+      "apps/teamhub/internal/enterprise",
+      "apps/teamhub/internal/reminder",
+      "apps/teamhub/internal/agentmessages",
+      "apps/teamhub/internal/agentsendmessage",
+      "apps/teamhub/internal/runcommunication",
+    ];
+
+    expect(UI_PATH_PATTERNS.length).toBeGreaterThan(0);
+    expect(PERF_SENSITIVE_PATH_PATTERNS.length).toBeGreaterThan(0);
+
+    for (const rel of realUiSamples) {
+      expect(existsSync(path.join(REPO_ROOT, rel)), `Missing ${rel}`).toBe(
+        true,
+      );
+      const probe = rel.includes(".") ? rel : `${rel}/sample.tsx`;
+      expect(isUiFile(probe), `Expected UI match for ${probe}`).toBe(true);
+    }
+
+    for (const rel of realPerfSamples) {
+      expect(existsSync(path.join(REPO_ROOT, rel)), `Missing ${rel}`).toBe(
+        true,
+      );
+      const probe = `${rel}/sample.go`;
+      expect(
+        isPerformanceSensitiveFile(probe),
+        `Expected perf match for ${probe}`,
+      ).toBe(true);
+    }
   });
 
   it("emits a non-blocking readability warning when visible text exceeds 6,000 chars without <details>", () => {
@@ -345,7 +487,9 @@ describe("check-pr-sections: API pagination, CLI, template, and workflow", () =>
       return {
         ok: true,
         status: 200,
-        json: async () => [{ filename: "apps/desktop/src/renderer/b.tsx" }],
+        json: async () => [
+          { filename: "apps/desktop/src/shell/titlebar.html" },
+        ],
       };
     };
 
@@ -359,7 +503,7 @@ describe("check-pr-sections: API pagination, CLI, template, and workflow", () =>
 
     expect(requestedUrls).toHaveLength(2);
     expect(files).toEqual([
-      "apps/desktop/src/renderer/b.tsx",
+      "apps/desktop/src/shell/titlebar.html",
       "apps/web/src/a.tsx",
       "scripts/ci/check-pr-sections.mjs",
     ]);

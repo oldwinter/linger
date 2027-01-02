@@ -9,6 +9,7 @@ import { parse as parseYaml } from "yaml";
 import {
   DEFAULT_REPO,
   PR_COMMENTS_QUERY,
+  PR_REVIEWS_QUERY,
   REVIEW_THREADS_QUERY,
   THREAD_COMMENTS_QUERY,
   buildAtomicMergePreview,
@@ -16,6 +17,7 @@ import {
   collectPaginatedReviewData,
   filterIssueComments,
   filterReviewThreads,
+  filterTopLevelReviews,
   formatReviewMarkdown,
   parseCliArgs,
   parseRepoSlug,
@@ -310,6 +312,67 @@ describe("pr-review-threads: pagination, filtering, formatting, and atomic merge
         };
       }
 
+      if (query === PR_REVIEWS_QUERY) {
+        if (!variables.cursor) {
+          return {
+            data: {
+              repository: {
+                pullRequest: {
+                  reviews: {
+                    pageInfo: { hasNextPage: true, endCursor: "rev-cursor-1" },
+                    nodes: [
+                      {
+                        id: "PRR_1",
+                        databaseId: 301,
+                        url: "https://github.com/oldwinter/linger/pull/3720#pullrequestreview-301",
+                        state: "COMMENTED",
+                        body: "",
+                        submittedAt: "2027-01-02T05:00:00Z",
+                        commit: { oid: VALID_SHA },
+                        author: { login: "reviewer-a" },
+                      },
+                      {
+                        id: "PRR_2",
+                        databaseId: 302,
+                        url: "https://github.com/oldwinter/linger/pull/3720#pullrequestreview-302",
+                        state: "CHANGES_REQUESTED",
+                        body: "Please cover desktop shell paths in check-pr-sections.",
+                        submittedAt: "2027-01-02T05:18:00Z",
+                        commit: { oid: VALID_SHA },
+                        author: { login: "reviewer-d" },
+                      },
+                    ],
+                  },
+                },
+              },
+            },
+          };
+        }
+        return {
+          data: {
+            repository: {
+              pullRequest: {
+                reviews: {
+                  pageInfo: { hasNextPage: false, endCursor: null },
+                  nodes: [
+                    {
+                      id: "PRR_3",
+                      databaseId: 303,
+                      url: "https://github.com/oldwinter/linger/pull/3720#pullrequestreview-303",
+                      state: "DISMISSED",
+                      body: "Old dismissed review.",
+                      submittedAt: "2027-01-02T04:50:00Z",
+                      commit: { oid: VALID_SHA },
+                      author: { login: "reviewer-old" },
+                    },
+                  ],
+                },
+              },
+            },
+          },
+        };
+      }
+
       throw new Error("Unexpected query");
     };
 
@@ -320,12 +383,17 @@ describe("pr-review-threads: pagination, filtering, formatting, and atomic merge
       runGraphql,
     });
 
-    expect(calls).toHaveLength(5);
-    expect(data.pagination).toEqual({ threadPages: 2, commentPages: 2 });
+    expect(calls).toHaveLength(7);
+    expect(data.pagination).toEqual({
+      threadPages: 2,
+      commentPages: 2,
+      reviewPages: 2,
+    });
     expect(data.reviewThreads).toHaveLength(3);
     expect(data.reviewThreads[0].comments).toHaveLength(2);
     expect(data.reviewThreads[1].line).toBe(28);
     expect(data.issueComments).toHaveLength(2);
+    expect(data.reviews).toHaveLength(3);
 
     const report = buildReviewReport(data, { repo: "oldwinter/linger" });
     expect(report.summary).toEqual({
@@ -335,6 +403,9 @@ describe("pr-review-threads: pagination, filtering, formatting, and atomic merge
       unresolvedOutdatedCount: 1,
       resolvedCount: 1,
       resolvedOutdatedCount: 0,
+      reviewCount: 1,
+      totalReviewCount: 3,
+      changesRequestedReviewCount: 1,
       issueCommentCount: 1,
       totalIssueCommentCount: 2,
     });
@@ -343,6 +414,7 @@ describe("pr-review-threads: pagination, filtering, formatting, and atomic merge
       "unresolved",
       "unresolved-outdated",
     ]);
+    expect(report.reviews.map((r) => r.id)).toEqual(["PRR_2"]);
     expect(report.issueComments.map((c) => c.id)).toEqual(["IC_1"]);
 
     const md = formatReviewMarkdown(report, { includeMergePreview: true });
@@ -351,6 +423,10 @@ describe("pr-review-threads: pagination, filtering, formatting, and atomic merge
     expect(md).toContain("(active, @reviewer-a [2 comments])");
     expect(md).toContain("`.github/workflows/pr-contract.yml:28`");
     expect(md).toContain("(outdated, @reviewer-b)");
+    expect(md).toContain("## Top-Level Reviews");
+    expect(md).toContain(
+      "- [ ] `CHANGES_REQUESTED` (@reviewer-d): Please cover desktop shell paths in check-pr-sections.",
+    );
     expect(md).toContain(
       `gh pr merge 3720 --repo oldwinter/linger --squash --match-head-commit ${VALID_SHA}`,
     );
@@ -469,13 +545,148 @@ describe("pr-review-threads: pagination, filtering, formatting, and atomic merge
       state: "CLOSED",
       isDraft: true,
       mergeable: "CONFLICTING",
+      reviewDecision: "CHANGES_REQUESTED",
       unresolvedCount: 3,
       mergeMethod: "rebase",
     });
     expect(blocked.readOnly).toBe(true);
     expect(blocked.ready).toBe(false);
     expect(blocked.command).toBeNull();
-    expect(blocked.blockers).toHaveLength(5);
+    expect(blocked.blockers).toHaveLength(6);
+    expect(blocked.blockers.some((b) => b.includes("CHANGES_REQUESTED"))).toBe(
+      true,
+    );
+
+    const unknownMergeability = buildAtomicMergePreview({
+      repo: "oldwinter/linger",
+      prNumber: 42,
+      headRefOid: VALID_SHA,
+      state: "OPEN",
+      isDraft: false,
+      mergeable: "UNKNOWN",
+      reviewDecision: null,
+      unresolvedCount: 0,
+    });
+    expect(unknownMergeability.ready).toBe(false);
+    expect(unknownMergeability.blockers).toEqual([
+      "PR mergeability is UNKNOWN (GitHub has not confirmed a clean merge yet)",
+    ]);
+  });
+
+  it("blocks merge preview via buildReviewReport on CHANGES_REQUESTED, UNKNOWN mergeable, or un-superseded top-level reviews", () => {
+    const basePr = {
+      number: 3720,
+      title: "Test PR",
+      url: "https://github.com/oldwinter/linger/pull/3720",
+      state: "OPEN",
+      isDraft: false,
+      mergeable: "MERGEABLE",
+      reviewDecision: null as string | null,
+      headRefName: "feat/test",
+      headRefOid: VALID_SHA,
+      baseRefName: "main",
+    };
+
+    const changesRequestedDecision = buildReviewReport(
+      {
+        pullRequest: { ...basePr, reviewDecision: "CHANGES_REQUESTED" },
+        reviewThreads: [],
+        issueComments: [],
+        reviews: [
+          {
+            id: "PRR_10",
+            state: "CHANGES_REQUESTED",
+            author: "reviewer-x",
+            body: "Top-level blocker without inline threads.",
+            url: "https://github.com/oldwinter/linger/pull/3720#pullrequestreview-10",
+          },
+        ],
+        pagination: { threadPages: 1, commentPages: 1, reviewPages: 1 },
+      },
+      { repo: "oldwinter/linger" },
+    );
+    expect(changesRequestedDecision.mergePreview.ready).toBe(false);
+    expect(changesRequestedDecision.mergePreview.blockers).toContain(
+      "Review decision is CHANGES_REQUESTED",
+    );
+    expect(changesRequestedDecision.reviews).toHaveLength(1);
+
+    const unknownMergeableReport = buildReviewReport(
+      {
+        pullRequest: { ...basePr, mergeable: "UNKNOWN" },
+        reviewThreads: [],
+        issueComments: [],
+        reviews: [],
+        pagination: { threadPages: 1, commentPages: 1, reviewPages: 1 },
+      },
+      { repo: "oldwinter/linger" },
+    );
+    expect(unknownMergeableReport.mergePreview.ready).toBe(false);
+    expect(
+      unknownMergeableReport.mergePreview.blockers.some((b) =>
+        b.includes("UNKNOWN"),
+      ),
+    ).toBe(true);
+
+    // Without branch protection, reviewDecision can be null while a reviewer
+    // still has an active CHANGES_REQUESTED review; a later APPROVED review by
+    // the same author clears the blocker.
+    const activeReviewNoBranchProtection = buildReviewReport(
+      {
+        pullRequest: basePr,
+        reviewThreads: [],
+        issueComments: [],
+        reviews: [
+          {
+            id: "PRR_11",
+            state: "CHANGES_REQUESTED",
+            author: "reviewer-y",
+            body: "",
+            url: "",
+          },
+        ],
+        pagination: { threadPages: 1, commentPages: 1, reviewPages: 1 },
+      },
+      { repo: "oldwinter/linger" },
+    );
+    expect(activeReviewNoBranchProtection.mergePreview.ready).toBe(false);
+    expect(activeReviewNoBranchProtection.reviews).toHaveLength(1);
+
+    const clearedByFollowupApproval = buildReviewReport(
+      {
+        pullRequest: basePr,
+        reviewThreads: [],
+        issueComments: [],
+        reviews: [
+          {
+            id: "PRR_11",
+            state: "CHANGES_REQUESTED",
+            author: "reviewer-y",
+            body: "Fix edge case.",
+            url: "",
+          },
+          {
+            id: "PRR_12",
+            state: "APPROVED",
+            author: "reviewer-y",
+            body: "LGTM now.",
+            url: "",
+          },
+        ],
+        pagination: { threadPages: 1, commentPages: 1, reviewPages: 1 },
+      },
+      { repo: "oldwinter/linger" },
+    );
+    expect(clearedByFollowupApproval.mergePreview.ready).toBe(true);
+    expect(
+      filterTopLevelReviews([
+        { id: "r1", state: "PENDING", body: "draft" },
+        { id: "r2", state: "COMMENTED", body: "   " },
+        { id: "r3", state: "COMMENTED", body: "Good summary." },
+        { id: "r4", state: "CHANGES_REQUESTED", body: "" },
+        { id: "r5", state: "DISMISSED", body: "Dismissed." },
+      ]).map((r) => r.id),
+    ).toEqual(["r3", "r4"]);
   });
 
   it("parses CLI arguments strictly and exposes read-only --help output", () => {

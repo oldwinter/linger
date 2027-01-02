@@ -51,25 +51,87 @@ const NON_VISUAL_DISMISSAL_PATTERN =
 const VISUAL_EVIDENCE_PATTERN =
   /!\[[^\]]*]\(\s*[^)\s]+\s*\)|<(?:img|video|source)\b[^>]*\bsrc\s*=|https?:\/\/[^\s)>]+/i;
 
-const UI_PATH_PATTERNS = [
+export const UI_PATH_PATTERNS = [
   /^apps\/web\/src\//,
-  /^apps\/web\/index\.html$/,
-  /^apps\/desktop\/src\/renderer\//,
-  /^apps\/desktop\/src\/main\/(?:setup|offline)\.html$/,
-  /^apps\/linger-installer\/src\/web\//,
-  /^apps\/homepage\/src\//,
-  /^apps\/chrome-extension\/src\//,
+  /^apps\/web\/[^/]+\.html$/,
+  /^apps\/desktop\/src\/shell\//,
+  /^apps\/homepage\/public\//,
+  /^apps\/chrome-extension\/(?:src\/ui\/|src\/tab-overlay\.ts$|static\/)/,
+  /^apps\/web-installer\/internal\/ui\//,
 ];
 
 const TEST_OR_FIXTURE_PATH_PATTERN =
-  /(?:^|\/)(?:__tests__|__mocks__|testdata|test-fixtures|test)\/|\.(?:test|spec)\.[^/]+$/i;
+  /(?:^|\/)(?:__tests__|__mocks__|testdata|test-fixtures|tests?|e2e)\/|(?:(?:\.(?:test|spec)|[.-]test[.-]helpers?)\.[^/]+|_test\.go)$/i;
 
-const PERF_SENSITIVE_PATH_PATTERNS = [
-  /^apps\/node-services\/src\/agent\//,
-  /^apps\/computer\/local-daemon\/internal\/provider\//,
+export const PERF_SENSITIVE_PATH_PATTERNS = [
+  /^apps\/node-services\/src\/(?:agent|hybrid-router)\//,
+  /^apps\/computer\/local-daemon\/internal\/(?:provider|daemon|runcommunication)\//,
   /^apps\/teamhub\/migrations\//,
-  /^apps\/teamhub\/internal\/(?:app|store|repository|db|proxy|room|chat|message)\//,
+  /^apps\/teamhub\/internal\/(?:app|store|messagecreation|roomcreation|roomagent|roomevent|roomdocument|realtime|mobilegateway|enterprise|reminder|agentmessages|agentsendmessage|runcommunication)\//,
 ];
+
+// CommonMark fenced code blocks: backtick fence info strings may not contain
+// backticks, while tilde fences allow any info string.
+const FENCE_OPEN_PATTERN = /^ {0,3}(?:(`{3,})[^`]*$|(~{3,}))/;
+const FENCE_CLOSE_PATTERN = /^ {0,3}(`{3,}|~{3,})[ \t]*$/;
+
+function matchFenceOpen(line) {
+  const match = FENCE_OPEN_PATTERN.exec(line);
+  if (!match) return null;
+  const marker = match[1] ?? match[2];
+  return { char: marker[0], length: marker.length };
+}
+
+function isFenceClose(line, fence) {
+  const match = FENCE_CLOSE_PATTERN.exec(line);
+  return Boolean(
+    match && match[1][0] === fence.char && match[1].length >= fence.length,
+  );
+}
+
+function findExactClosingBackticks(text, startPos, runLen) {
+  let pos = startPos;
+  while (pos < text.length) {
+    const nextTick = text.indexOf("`", pos);
+    if (nextTick === -1) return -1;
+    let nextEnd = nextTick;
+    while (nextEnd < text.length && text[nextEnd] === "`") {
+      nextEnd += 1;
+    }
+    if (nextEnd - nextTick === runLen) {
+      return nextEnd;
+    }
+    pos = nextEnd;
+  }
+  return -1;
+}
+
+function maskInlineCodeSpans(line, makeToken) {
+  let out = "";
+  let cursor = 0;
+  while (cursor < line.length) {
+    const tickIdx = line.indexOf("`", cursor);
+    if (tickIdx === -1) {
+      out += line.slice(cursor);
+      break;
+    }
+    let runEnd = tickIdx;
+    while (runEnd < line.length && line[runEnd] === "`") {
+      runEnd += 1;
+    }
+    const runLen = runEnd - tickIdx;
+    const closeEnd = findExactClosingBackticks(line, runEnd, runLen);
+    if (closeEnd !== -1) {
+      out += line.slice(cursor, tickIdx);
+      out += makeToken(line.slice(tickIdx, closeEnd));
+      cursor = closeEnd;
+    } else {
+      out += line.slice(cursor, runEnd);
+      cursor = runEnd;
+    }
+  }
+  return out;
+}
 
 function normalizeHeadingKey(raw) {
   return String(raw ?? "")
@@ -86,8 +148,8 @@ function defaultSleep(ms) {
 }
 
 /**
- * Strips HTML comments outside fenced code blocks while preserving line count
- * and keeping fenced code blocks intact.
+ * Strips HTML comments outside fenced code blocks and inline backtick code
+ * spans while preserving line count and keeping code intact.
  */
 export function stripHtmlComments(markdown) {
   const input = String(markdown ?? "").replace(/\r\n?/g, "\n");
@@ -98,12 +160,7 @@ export function stripHtmlComments(markdown) {
 
   for (const line of lines) {
     if (fence) {
-      const closeMatch = /^ {0,3}(`{3,}|~{3,})[ \t]*$/.exec(line);
-      if (
-        closeMatch &&
-        closeMatch[1][0] === fence.char &&
-        closeMatch[1].length >= fence.length
-      ) {
+      if (isFenceClose(line, fence)) {
         fence = null;
       }
       outputLines.push(line);
@@ -111,9 +168,9 @@ export function stripHtmlComments(markdown) {
     }
 
     if (!inComment) {
-      const openMatch = /^ {0,3}(`{3,}|~{3,})/.exec(line);
-      if (openMatch) {
-        fence = { char: openMatch[1][0], length: openMatch[1].length };
+      const opened = matchFenceOpen(line);
+      if (opened) {
+        fence = opened;
         outputLines.push(line);
         continue;
       }
@@ -131,14 +188,30 @@ export function stripHtmlComments(markdown) {
           cursor = endIdx + 3;
         }
       } else {
+        const tickIdx = line.indexOf("`", cursor);
         const startIdx = line.indexOf("<!--", cursor);
-        if (startIdx === -1) {
+
+        if (tickIdx === -1 && startIdx === -1) {
           result += line.slice(cursor);
           cursor = line.length;
-        } else {
+        } else if (startIdx !== -1 && (tickIdx === -1 || startIdx < tickIdx)) {
           result += line.slice(cursor, startIdx);
           inComment = true;
           cursor = startIdx + 4;
+        } else {
+          let runEnd = tickIdx;
+          while (runEnd < line.length && line[runEnd] === "`") {
+            runEnd += 1;
+          }
+          const runLen = runEnd - tickIdx;
+          const closeEnd = findExactClosingBackticks(line, runEnd, runLen);
+          if (closeEnd !== -1) {
+            result += line.slice(cursor, closeEnd);
+            cursor = closeEnd;
+          } else {
+            result += line.slice(cursor, runEnd);
+            cursor = runEnd;
+          }
         }
       }
     }
@@ -168,12 +241,7 @@ function maskMarkdownCode(markdown) {
   for (const line of lines) {
     if (fence) {
       fenceLines.push(line);
-      const closeMatch = /^ {0,3}(`{3,}|~{3,})[ \t]*$/.exec(line);
-      if (
-        closeMatch &&
-        closeMatch[1][0] === fence.char &&
-        closeMatch[1].length >= fence.length
-      ) {
+      if (isFenceClose(line, fence)) {
         outLines.push(makeToken(fenceLines.join("\n")));
         fence = null;
         fenceLines = [];
@@ -181,25 +249,21 @@ function maskMarkdownCode(markdown) {
       continue;
     }
 
-    const openMatch = /^ {0,3}(`{3,}|~{3,})/.exec(line);
-    if (openMatch) {
-      fence = { char: openMatch[1][0], length: openMatch[1].length };
+    const opened = matchFenceOpen(line);
+    if (opened) {
+      fence = opened;
       fenceLines = [line];
       continue;
     }
 
-    outLines.push(line);
+    outLines.push(maskInlineCodeSpans(line, makeToken));
   }
 
   if (fenceLines.length > 0) {
     outLines.push(makeToken(fenceLines.join("\n")));
   }
 
-  const masked = outLines
-    .join("\n")
-    .replace(/(`+)[\s\S]*?\1/g, (match) => makeToken(match));
-
-  return { masked, placeholders, tokenPrefix };
+  return { masked: outLines.join("\n"), placeholders, tokenPrefix };
 }
 
 function restoreMarkdownCode(text, placeholders, tokenPrefix) {
@@ -225,22 +289,17 @@ function stripFenceDelimiters(text) {
   const kept = [];
   let fence = null;
   for (const line of String(text ?? "").split("\n")) {
-    const match = /^ {0,3}(`{3,}|~{3,})/.exec(line);
     if (fence) {
-      if (
-        match &&
-        match[1][0] === fence.char &&
-        match[1].length >= fence.length &&
-        line.trim() === match[1]
-      ) {
+      if (isFenceClose(line, fence)) {
         fence = null;
       } else {
         kept.push(line);
       }
       continue;
     }
-    if (match) {
-      fence = { char: match[1][0], length: match[1].length };
+    const opened = matchFenceOpen(line);
+    if (opened) {
+      fence = opened;
       continue;
     }
     kept.push(line);
@@ -265,21 +324,16 @@ export function parsePrSections(markdown) {
 
   for (const line of lines) {
     if (fence) {
-      const closeMatch = /^ {0,3}(`{3,}|~{3,})[ \t]*$/.exec(line);
-      if (
-        closeMatch &&
-        closeMatch[1][0] === fence.char &&
-        closeMatch[1].length >= fence.length
-      ) {
+      if (isFenceClose(line, fence)) {
         fence = null;
       }
       if (current) current.lines.push(line);
       continue;
     }
 
-    const openMatch = /^ {0,3}(`{3,}|~{3,})/.exec(line);
-    if (openMatch) {
-      fence = { char: openMatch[1][0], length: openMatch[1].length };
+    const opened = matchFenceOpen(line);
+    if (opened) {
+      fence = opened;
       if (current) current.lines.push(line);
       continue;
     }
