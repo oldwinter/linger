@@ -1,8 +1,13 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import { useDesktopLocalWorkspaceState } from "@/app/desktop-shell";
 import type { Message } from "@/i18n/messages";
 
+import type {
+  DesktopComputerActionKey,
+  DesktopComputerActionLocks,
+  DesktopComputerHookState,
+} from "./desktop-computer-actions";
 import { desktopComputerMessages } from "./desktop-computer.messages";
 
 // The part of the desktop shell API (`window.lingerDesktop`, exposed by the
@@ -25,11 +30,20 @@ interface DesktopComputerApi {
   }>;
 }
 
-export const desktopComputerApi = (): DesktopComputerApi | undefined =>
+const readDesktopHost = () =>
   typeof window === "undefined"
     ? undefined
-    : (window as { lingerDesktop?: { computer?: DesktopComputerApi } })
-        .lingerDesktop?.computer;
+    : (
+        window as {
+          lingerDesktop?: {
+            computer?: DesktopComputerApi;
+            permissions?: DesktopPermissions;
+          };
+        }
+      ).lingerDesktop;
+
+export const desktopComputerApi = (): DesktopComputerApi | undefined =>
+  readDesktopHost()?.computer;
 
 /**
  * Whether the active server ships a downloadable CLI Computer release.
@@ -54,37 +68,7 @@ export interface DesktopComputer {
   recheckRuntimeHealth(): Promise<boolean>;
 }
 
-const DESKTOP_COMPUTER_ERROR_CODES: Record<string, Message<string>> = {
-  COMPUTER_CONNECT_FAILED: desktopComputerMessages.couldNotConnect,
-  COMPUTER_STATUS_CHECK_FAILED: desktopComputerMessages.couldNotCheck,
-};
-
-function readDesktopComputerErrorCode(error: unknown): string | undefined {
-  if (!error || typeof error !== "object" || Array.isArray(error)) {
-    return undefined;
-  }
-  const code = (error as { code?: unknown }).code;
-  return typeof code === "string" && code.trim() ? code.trim() : undefined;
-}
-
-/**
- * Maps an Electron IPC error from `window.lingerDesktop.computer` to a
- * localized message via a strict structured error-code allowlist so raw
- * `error.message` strings (host paths, loopback URLs, Bearer tokens, or
- * Electron IPC prefixes) never reach UI alerts.
- */
-export function resolveDesktopComputerError(
-  error: unknown,
-  fallback: "connect" | "check",
-): Message<string> {
-  const code = readDesktopComputerErrorCode(error);
-  if (code && Object.hasOwn(DESKTOP_COMPUTER_ERROR_CODES, code)) {
-    return DESKTOP_COMPUTER_ERROR_CODES[code]!;
-  }
-  return fallback === "connect"
-    ? desktopComputerMessages.couldNotConnect
-    : desktopComputerMessages.couldNotCheck;
-}
+const loadActions = () => import("./desktop-computer-actions");
 
 let desktopComputerOverrideForTest: (() => DesktopComputer | undefined) | null =
   null;
@@ -103,196 +87,101 @@ if (import.meta.env.MODE === "test") {
   });
 }
 
+const INITIAL_STATE: DesktopComputerHookState = {
+  status: undefined,
+  settled: false,
+  connecting: false,
+  refreshing: false,
+  error: null,
+};
+
 // The computer this desktop app runs on, or undefined in a browser.
 export function useDesktopComputer(): DesktopComputer | undefined {
   const override =
     import.meta.env.MODE === "test" ? desktopComputerOverrideForTest : null;
-  const [api] = useState(() => (override ? undefined : desktopComputerApi()));
-  const [status, setStatus] = useState<DesktopComputerStatus>();
-  const [settled, setSettled] = useState(false);
-  const [connecting, setConnecting] = useState(false);
-  const [refreshing, setRefreshing] = useState(false);
-  const [error, setError] = useState<Message<string> | null>(null);
-  const mountedRef = useRef(true);
-  const connectingRef = useRef(false);
-  const refreshingRef = useRef(false);
-  const recheckingRef = useRef(false);
-
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-      connectingRef.current = false;
-      refreshingRef.current = false;
-      recheckingRef.current = false;
-    };
-  }, []);
+  const [api] = useState(override ? undefined : desktopComputerApi);
+  const [state, setState] = useState<DesktopComputerHookState>(INITIAL_STATE);
+  const refs = useRef<DesktopComputerActionLocks>({ m: true });
 
   useEffect(() => {
     if (!api) return;
     let active = true;
-    // A status read that never answers must not hold the page back for long.
-    const settleTimer = setTimeout(() => {
-      if (active) setSettled(true);
-    }, 2_000);
-    if (typeof api.getStatus === "function") {
-      try {
-        void Promise.resolve(api.getStatus())
-          .then((next) => {
-            if (active && next && typeof next === "object") setStatus(next);
-          })
-          .catch(() => undefined)
-          .finally(() => {
-            clearTimeout(settleTimer);
-            if (active) setSettled(true);
-          });
-      } catch {
-        clearTimeout(settleTimer);
-        if (active) setSettled(true);
-      }
-    } else {
-      clearTimeout(settleTimer);
-      setSettled(true);
-    }
-
-    let off: unknown;
-    if (typeof api.onStatus === "function") {
-      try {
-        off = api.onStatus((next) => {
-          if (active && next && typeof next === "object") setStatus(next);
-        });
-      } catch {
-        // Degrade cleanly if preload onStatus throws synchronously.
-      }
-    }
+    let cleanup: (() => void) | undefined;
+    const locks: DesktopComputerActionLocks = { m: true };
+    refs.current = locks;
+    void loadActions()
+      .then((mod) => {
+        if (active) cleanup = mod.mount(api, setState);
+      })
+      .catch(() => {
+        if (active) setState((cur) => ({ ...cur, settled: true }));
+      });
     return () => {
       active = false;
-      clearTimeout(settleTimer);
-      if (typeof off === "function") {
-        try {
-          (off as () => void)();
-        } catch {
-          // Ignore preload unsubscribe errors on unmount.
-        }
-      }
+      locks.m = false;
+      cleanup?.();
     };
-  }, [api]);
-
-  const refreshStatus = useCallback(async () => {
-    if (!api || typeof api.getStatus !== "function" || refreshingRef.current) {
-      return undefined;
-    }
-    refreshingRef.current = true;
-    setRefreshing(true);
-    setError(null);
-    try {
-      const next = await Promise.resolve(api.getStatus());
-      if (mountedRef.current && next && typeof next === "object") {
-        setStatus(next);
-      }
-      return next;
-    } catch (reason: unknown) {
-      if (mountedRef.current) {
-        setError(resolveDesktopComputerError(reason, "check"));
-      }
-      return undefined;
-    } finally {
-      refreshingRef.current = false;
-      if (mountedRef.current) setRefreshing(false);
-    }
-  }, [api]);
-
-  const connect = useCallback(() => {
-    if (!api || typeof api.enroll !== "function" || connectingRef.current) {
-      return;
-    }
-    connectingRef.current = true;
-    setConnecting(true);
-    setError(null);
-    let pending: Promise<{ computerId: string }>;
-    try {
-      pending = Promise.resolve(api.enroll());
-    } catch (reason: unknown) {
-      connectingRef.current = false;
-      if (mountedRef.current) {
-        setError(resolveDesktopComputerError(reason, "connect"));
-        setConnecting(false);
-      }
-      return;
-    }
-    void pending
-      .then(async (enrolled) => {
-        const computerId = enrolled?.computerId;
-        if (mountedRef.current && computerId) {
-          setStatus((current) =>
-            current ? { ...current, computerId } : current,
-          );
-        }
-        if (typeof api.getStatus === "function") {
-          try {
-            const next = await Promise.resolve(api.getStatus());
-            if (mountedRef.current && next && typeof next === "object") {
-              setStatus({
-                ...next,
-                ...(computerId
-                  ? { computerId: next.computerId ?? computerId }
-                  : {}),
-              });
-            }
-          } catch {
-            // Keep the enrolled computerId even if an immediate status read fails.
-          }
-        }
-      })
-      .catch((reason: unknown) => {
-        if (mountedRef.current) {
-          setError(resolveDesktopComputerError(reason, "connect"));
-        }
-      })
-      .finally(() => {
-        connectingRef.current = false;
-        if (mountedRef.current) setConnecting(false);
-      });
-  }, [api]);
-
-  const recheckRuntimeHealth = useCallback(async () => {
-    if (
-      !api ||
-      typeof api.recheckRuntimeHealth !== "function" ||
-      recheckingRef.current
-    ) {
-      return false;
-    }
-    recheckingRef.current = true;
-    try {
-      const result = await Promise.resolve(api.recheckRuntimeHealth());
-      return result?.queued === true;
-    } catch (reason: unknown) {
-      if (mountedRef.current) {
-        setError(resolveDesktopComputerError(reason, "check"));
-      }
-      return false;
-    } finally {
-      recheckingRef.current = false;
-    }
   }, [api]);
 
   if (override) {
     return override();
   }
+  if (!api) {
+    return undefined;
+  }
 
-  return api
-    ? {
-        status,
-        settled,
-        connecting,
-        refreshing,
-        error,
-        connect,
-        refreshStatus,
-        recheckRuntimeHealth,
+  const dispatch = async (key: DesktopComputerActionKey) => {
+    const fn = api[key];
+    const locks = refs.current;
+    const isRecheck = key === "recheckRuntimeHealth";
+    if (typeof fn !== "function" || locks[key]) {
+      return isRecheck ? false : undefined;
+    }
+    locks[key] = true;
+    let outcome: Promise<unknown>;
+    try {
+      outcome = Promise.resolve((fn as () => unknown).call(api));
+    } catch (error: unknown) {
+      outcome = Promise.reject(error);
+    }
+    outcome.catch(() => undefined);
+    try {
+      const mod = await loadActions();
+      return await mod.run(
+        api,
+        key,
+        outcome,
+        locks,
+        setState,
+        desktopComputerMessages,
+      );
+    } catch {
+      locks[key] = false;
+      if (locks.m) {
+        setState((cur) => ({
+          ...cur,
+          connecting: false,
+          refreshing: false,
+          error:
+            key === "enroll"
+              ? desktopComputerMessages.couldNotConnect
+              : desktopComputerMessages.couldNotCheck,
+        }));
       }
-    : undefined;
+      return isRecheck ? false : undefined;
+    }
+  };
+
+  return {
+    ...state,
+    connect: () => {
+      void dispatch("enroll");
+    },
+    refreshStatus: () =>
+      dispatch("getStatus") as Promise<DesktopComputerStatus | undefined>,
+    recheckRuntimeHealth: () =>
+      dispatch("recheckRuntimeHealth") as Promise<boolean>,
+  };
 }
 
 export type DesktopPermissionId =
@@ -366,8 +255,5 @@ export interface DesktopPermissions {
 
 // The desktop app's permission steps, or undefined in a browser or off macOS.
 export function desktopPermissions(): DesktopPermissions | undefined {
-  return typeof window === "undefined"
-    ? undefined
-    : (window as { lingerDesktop?: { permissions?: DesktopPermissions } })
-        .lingerDesktop?.permissions;
+  return readDesktopHost()?.permissions;
 }

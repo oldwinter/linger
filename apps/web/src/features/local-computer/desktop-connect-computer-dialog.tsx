@@ -27,6 +27,7 @@ import { useT } from "@/i18n/use-translation";
 import { writeClipboardText } from "@/lib/clipboard";
 import { cn } from "@/lib/cn";
 
+import { invokeBridge, subscribeBridge } from "./use-desktop-prevent-sleep";
 import {
   type DesktopTailscaleMeshBridge,
   type DesktopTailscaleMeshCommand,
@@ -107,56 +108,39 @@ export function DesktopConnectComputerDialog({
   useEffect(() => {
     let active = true;
     setLoadError(null);
-    try {
-      void Promise.resolve(bridge.getState())
-        .then((initial) => {
-          if (!active) return;
-          const normalized = normalizeDesktopTailscaleMeshState(initial);
-          if (!normalized) {
-            setLoadError(m.loadFailed);
-            return;
-          }
+    void invokeBridge(() => bridge.getState())
+      .then((initial) => {
+        if (!active) return;
+        const normalized = normalizeDesktopTailscaleMeshState(initial);
+        if (!normalized) {
+          setLoadError(m.loadFailed);
+          return;
+        }
+        setLoadError(null);
+        setState(normalized);
+        if (!tabInitializedRef.current) {
+          tabInitializedRef.current = true;
+          setTab(normalized.mode === "remote_spoke" ? "join" : "add");
+        }
+      })
+      .catch((error: unknown) => {
+        if (!active) return;
+        setLoadError(resolveTailscaleMeshError(error, "load"));
+      });
+
+    const off = subscribeBridge(() =>
+      bridge.onState?.((next) => {
+        if (!active) return;
+        const normalized = normalizeDesktopTailscaleMeshState(next);
+        if (normalized) {
           setLoadError(null);
           setState(normalized);
-          if (!tabInitializedRef.current) {
-            tabInitializedRef.current = true;
-            setTab(normalized.mode === "remote_spoke" ? "join" : "add");
-          }
-        })
-        .catch((error: unknown) => {
-          if (!active) return;
-          setLoadError(resolveTailscaleMeshError(error, "load"));
-        });
-    } catch (error: unknown) {
-      if (active) {
-        setLoadError(resolveTailscaleMeshError(error, "load"));
-      }
-    }
-
-    let off: unknown;
-    if (typeof bridge.onState === "function") {
-      try {
-        off = bridge.onState((next) => {
-          if (!active) return;
-          const normalized = normalizeDesktopTailscaleMeshState(next);
-          if (normalized) {
-            setLoadError(null);
-            setState(normalized);
-          }
-        });
-      } catch {
-        // Degrade cleanly if preload onState throws synchronously.
-      }
-    }
+        }
+      }),
+    );
     return () => {
       active = false;
-      if (typeof off === "function") {
-        try {
-          (off as () => void)();
-        } catch {
-          // Ignore preload unsubscribe errors on unmount.
-        }
-      }
+      off();
     };
   }, [bridge, reloadNonce]);
 

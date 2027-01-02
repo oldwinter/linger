@@ -19,6 +19,7 @@ import { cn } from "@/lib/cn";
 
 import { virtualLanDirectLingerxMessages as vl } from "@/features/remote-relay/virtual-lan-direct-lingerx.messages";
 
+import { invokeBridge, subscribeBridge } from "./use-desktop-prevent-sleep";
 import {
   DEFAULT_MESH_PORT,
   type DesktopTailscaleMeshBridge,
@@ -86,56 +87,39 @@ export function DesktopTailscaleMeshSection({
 
   useEffect(() => {
     let active = true;
-    try {
-      void Promise.resolve(bridge.getState())
-        .then((initial) => {
-          if (!active) return;
-          const normalized = normalizeDesktopTailscaleMeshState(initial);
-          if (!normalized) {
-            setLoadError(m.loadFailed);
-            return;
-          }
-          setLoadError(null);
-          setState(normalized);
-          if (!draftInitializedRef.current) {
-            draftInitializedRef.current = true;
-            setDraftPort(String(normalized.config.port));
-            setDraftCustomHost(normalized.config.customHost ?? "");
-          }
-        })
-        .catch((error: unknown) => {
-          if (!active) return;
-          setLoadError(resolveTailscaleMeshError(error, "load"));
-        });
-    } catch (error: unknown) {
-      if (active) {
+    void invokeBridge(() => bridge.getState())
+      .then((initial) => {
+        if (!active) return;
+        const normalized = normalizeDesktopTailscaleMeshState(initial);
+        if (!normalized) {
+          setLoadError(m.loadFailed);
+          return;
+        }
+        setLoadError(null);
+        setState(normalized);
+        if (!draftInitializedRef.current) {
+          draftInitializedRef.current = true;
+          setDraftPort(String(normalized.config.port));
+          setDraftCustomHost(normalized.config.customHost ?? "");
+        }
+      })
+      .catch((error: unknown) => {
+        if (!active) return;
         setLoadError(resolveTailscaleMeshError(error, "load"));
-      }
-    }
+      });
 
-    let off: unknown;
-    if (typeof bridge.onState === "function") {
-      try {
-        off = bridge.onState((next) => {
-          if (!active) return;
-          const normalized = normalizeDesktopTailscaleMeshState(next);
-          if (!normalized) return;
-          setLoadError(null);
-          setState(normalized);
-        });
-      } catch {
-        // Degrade cleanly if preload onState throws synchronously.
-      }
-    }
+    const off = subscribeBridge(() =>
+      bridge.onState?.((next) => {
+        if (!active) return;
+        const normalized = normalizeDesktopTailscaleMeshState(next);
+        if (!normalized) return;
+        setLoadError(null);
+        setState(normalized);
+      }),
+    );
     return () => {
       active = false;
-      if (typeof off === "function") {
-        try {
-          (off as () => void)();
-        } catch {
-          // Ignore preload unsubscribe errors on unmount.
-        }
-      }
+      off();
     };
   }, [bridge]);
 

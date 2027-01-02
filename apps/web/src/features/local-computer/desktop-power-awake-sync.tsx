@@ -9,6 +9,8 @@ import {
 import { roomBackgroundTasksQueryKey } from "@/features/rooms/room-queries";
 import type { TeamHubRoomBackgroundTask } from "@/features/teamhub/teamhub-types";
 
+import { invokeBridge, subscribeBridge } from "./use-desktop-prevent-sleep";
+
 const HEARTBEAT_INTERVAL_MS = 20_000;
 const CACHE_FRESHNESS_MS = 60_000;
 const ACTIVE_BACKGROUND_TASK_LIVE_STATUSES = new Set([
@@ -172,44 +174,23 @@ export function DesktopPowerAwakeSync({
     const computer = desktopComputer();
     if (!computer) return;
     let active = true;
-    try {
-      void Promise.resolve(computer.getStatus())
-        .then((status) => {
-          if (!active) return;
-          const id =
-            typeof status?.computerId === "string" && status.computerId.trim()
-              ? status.computerId.trim()
-              : undefined;
-          setLocalComputerId(id);
-        })
-        .catch(() => undefined);
-    } catch {
-      // Degrade cleanly if preload computer.getStatus throws synchronously.
-    }
-    let off: unknown;
-    if (typeof computer.onStatus === "function") {
-      try {
-        off = computer.onStatus((status) => {
-          if (!active) return;
-          const id =
-            typeof status?.computerId === "string" && status.computerId.trim()
-              ? status.computerId.trim()
-              : undefined;
-          setLocalComputerId(id);
-        });
-      } catch {
-        // Degrade cleanly if preload computer.onStatus throws synchronously.
-      }
-    }
+    const applyStatus = (
+      status: { readonly computerId?: unknown } | undefined,
+    ) => {
+      if (!active) return;
+      const id =
+        typeof status?.computerId === "string" && status.computerId.trim()
+          ? status.computerId.trim()
+          : undefined;
+      setLocalComputerId(id);
+    };
+    void invokeBridge(() => computer.getStatus())
+      .then(applyStatus)
+      .catch(() => undefined);
+    const off = subscribeBridge(() => computer.onStatus?.(applyStatus));
     return () => {
       active = false;
-      if (typeof off === "function") {
-        try {
-          (off as () => void)();
-        } catch {
-          // Ignore preload unsubscribe errors on unmount.
-        }
-      }
+      off();
     };
   }, [canSync]);
 
@@ -218,13 +199,9 @@ export function DesktopPowerAwakeSync({
     let lastSerialized: string | undefined;
 
     const pushIds = (ids: readonly string[]) => {
-      try {
-        void Promise.resolve(bridge.syncActiveRuns?.(ids)).catch(
-          () => undefined,
-        );
-      } catch {
-        // Degrade cleanly if preload syncActiveRuns throws synchronously.
-      }
+      void invokeBridge(() => bridge.syncActiveRuns?.(ids)).catch(
+        () => undefined,
+      );
     };
 
     const pushIfChanged = (force = false) => {
@@ -271,13 +248,9 @@ export function DesktopPowerAwakeSync({
   useEffect(() => {
     if (!bridge || typeof bridge.syncActiveRuns !== "function") return;
     return () => {
-      try {
-        void Promise.resolve(bridge.syncActiveRuns?.([])).catch(
-          () => undefined,
-        );
-      } catch {
-        // Ignore preload sync errors on unmount.
-      }
+      void invokeBridge(() => bridge.syncActiveRuns?.([])).catch(
+        () => undefined,
+      );
     };
   }, [bridge]);
 

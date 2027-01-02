@@ -10,6 +10,8 @@ import {
   type DesktopPowerAwakeStateSnapshot,
 } from "@/app/desktop-shell";
 
+import { invokeBridge, subscribeBridge } from "./use-desktop-prevent-sleep";
+
 interface BridgeRecord {
   state: DesktopPowerAwakeStateSnapshot;
   blockingSessionSeq: number;
@@ -172,44 +174,29 @@ export function useDesktopPowerAwake() {
     }
     listeners.add(applyRecord);
 
-    try {
-      void Promise.resolve(bridge.getState())
-        .then((initial) => {
-          if (!mounted || receivedPush) return;
-          const normalized = normalizeDesktopPowerAwakeState(initial);
-          if (!normalized) return;
-          const initialRecord = recordState(bridge, normalized);
-          setRecord(initialRecord);
-        })
-        .catch(() => undefined);
-    } catch {
-      // Degrade cleanly if preload getState throws synchronously.
-    }
+    void invokeBridge(() => bridge.getState())
+      .then((initial) => {
+        if (!mounted || receivedPush) return;
+        const normalized = normalizeDesktopPowerAwakeState(initial);
+        if (!normalized) return;
+        const initialRecord = recordState(bridge, normalized);
+        setRecord(initialRecord);
+      })
+      .catch(() => undefined);
 
-    let off: unknown;
-    if (typeof bridge.onState === "function") {
-      try {
-        off = bridge.onState((next) => {
-          const normalized = normalizeDesktopPowerAwakeState(next);
-          if (!normalized) return;
-          const nextRecord = recordState(bridge, normalized);
-          applyRecord(nextRecord);
-        });
-      } catch {
-        // Degrade cleanly if preload onState throws synchronously.
-      }
-    }
+    const off = subscribeBridge(() =>
+      bridge.onState?.((next) => {
+        const normalized = normalizeDesktopPowerAwakeState(next);
+        if (!normalized) return;
+        const nextRecord = recordState(bridge, normalized);
+        applyRecord(nextRecord);
+      }),
+    );
 
     return () => {
       mounted = false;
       listeners.delete(applyRecord);
-      if (typeof off === "function") {
-        try {
-          (off as () => void)();
-        } catch {
-          // Ignore preload unsubscribe errors on unmount.
-        }
-      }
+      off();
     };
   }, [bridge]);
 
@@ -224,18 +211,7 @@ export function useDesktopPowerAwake() {
       setFailed(false);
       setSaving(true);
       const before = revision.current;
-      let pending: Promise<DesktopPowerAwakeStateSnapshot>;
-      try {
-        pending = Promise.resolve(task(bridge));
-      } catch {
-        savingRef.current = false;
-        if (mountedRef.current) {
-          setFailed(true);
-          setSaving(false);
-        }
-        return;
-      }
-      void pending
+      void invokeBridge(() => task(bridge))
         .then((next) => {
           if (revision.current !== before) return;
           const normalized = normalizeDesktopPowerAwakeState(next);

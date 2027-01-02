@@ -1,5 +1,40 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
+/**
+ * Invokes a synchronous-or-async Electron preload bridge method safely,
+ * converting synchronous throws into rejected promises so callers share one
+ * async error and cleanup path without duplicating try/catch blocks.
+ */
+export function invokeBridge<T>(fn: () => Promise<T> | T): Promise<T> {
+  try {
+    return Promise.resolve(fn());
+  } catch (error) {
+    return Promise.reject(error);
+  }
+}
+
+/**
+ * Subscribes to an Electron preload bridge listener safely and returns an
+ * idempotent cleanup that ignores non-function or throwing unsubscribes.
+ */
+export function subscribeBridge(fn: () => unknown): () => void {
+  let off: unknown;
+  try {
+    off = fn();
+  } catch {
+    // Degrade cleanly if preload subscription throws synchronously.
+  }
+  return () => {
+    if (typeof off === "function") {
+      try {
+        (off as () => void)();
+      } catch {
+        // Ignore preload unsubscribe errors on unmount.
+      }
+    }
+  };
+}
+
 // The desktop app's settings bridge (`window.lingerDesktop.settings`); absent
 // in a browser and missing `preventSleep` in desktop builds that predate it.
 export interface DesktopSettingsSnapshot {
@@ -74,45 +109,30 @@ export function useDesktopPreventSleep() {
     }
     listeners.add(applyUpdate);
 
-    try {
-      void Promise.resolve(api.get())
-        .then((next) => {
-          if (
-            active &&
-            !receivedUpdate &&
-            typeof next?.preventSleep === "boolean"
-          ) {
-            setSettings(next);
-          }
-        })
-        .catch(() => undefined);
-    } catch {
-      // Degrade cleanly if preload settings.get throws synchronously.
-    }
+    void invokeBridge(() => api.get())
+      .then((next) => {
+        if (
+          active &&
+          !receivedUpdate &&
+          typeof next?.preventSleep === "boolean"
+        ) {
+          setSettings(next);
+        }
+      })
+      .catch(() => undefined);
 
-    let off: unknown;
-    if (typeof api.onChange === "function") {
-      try {
-        off = api.onChange((next) => {
-          if (typeof next?.preventSleep === "boolean") {
-            applyUpdate(next);
-          }
-        });
-      } catch {
-        // Degrade cleanly if preload settings.onChange throws synchronously.
-      }
-    }
+    const off = subscribeBridge(() =>
+      api.onChange?.((next) => {
+        if (typeof next?.preventSleep === "boolean") {
+          applyUpdate(next);
+        }
+      }),
+    );
 
     return () => {
       active = false;
       listeners.delete(applyUpdate);
-      if (typeof off === "function") {
-        try {
-          (off as () => void)();
-        } catch {
-          // Ignore preload unsubscribe errors on unmount.
-        }
-      }
+      off();
     };
   }, [api]);
 
@@ -123,18 +143,7 @@ export function useDesktopPreventSleep() {
       setFailed(false);
       setSaving(true);
       const before = revision.current;
-      let pending: Promise<DesktopSettingsSnapshot>;
-      try {
-        pending = Promise.resolve(api.set({ preventSleep: next }));
-      } catch {
-        savingRef.current = false;
-        if (mountedRef.current) {
-          setFailed(true);
-          setSaving(false);
-        }
-        return;
-      }
-      void pending
+      void invokeBridge(() => api.set({ preventSleep: next }))
         .then((updated) => {
           if (revision.current !== before) return;
           notifyLocalListeners(
