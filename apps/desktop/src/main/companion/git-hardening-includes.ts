@@ -1,20 +1,22 @@
-import fs, {
-  constants as fsConstants,
-  lstatSync,
-  type BigIntStats,
-} from "node:fs";
+import fs, { lstatSync, type BigIntStats } from "node:fs";
 import * as fsp from "node:fs/promises";
 
 import {
   isAbsolutePlatformPath,
   isCaseInsensitivePlatform,
   isPathWithinRoot,
-  isWindowsDeviceNamespacePath,
   normalizePlatformPath,
 } from "../local-models-storage.js";
 import {
-  CONTROL_CHAR_RE,
+  decodeProbeEntries,
+  isAbsWorktreeAnchored,
   parseAndValidateRepoLocalConfigText,
+  probeSessionCacheKey,
+  resolveVerifiedLinkedMainRoot,
+  statKind,
+  validateConfinedIncludeTarget,
+  validateGitmodulesEntries,
+  validateSubmoduleConfigTree,
 } from "./git-hardening-config-parse.js";
 import {
   MAX_INTERNAL_POINTER_BYTES,
@@ -27,6 +29,7 @@ import {
   isStrictDescendant,
   pathApiFor,
   sameCanon,
+  validateGitDirInternals,
   type GitInternalsCheckResult,
   type GitInternalsFailure,
 } from "./git-hardening-internals.js";
@@ -43,17 +46,22 @@ import {
   resolvePointerPathNoLexicalCollapseSync,
 } from "./git-hardening-pointer-resolve.js";
 import {
-  CONFIG_AFFECTING_ENV_KEYS,
   MAX_DYNAMIC_GIT_DRIVERS,
-  STRICT_UTF8_DECODER,
   UNTRUSTED_GIT_CONFIG_REJECTED_MESSAGE,
 } from "./git-hardening-policy.js";
 import {
-  hasWindowsAdsPath,
   isHardlinkedRegularFile,
   isValidPreOpenRegularFileIdentity,
   readConfinedRegularFileAsync,
 } from "./workspace-path-guard.js";
+
+export {
+  decodeProbeEntries,
+  probeSessionCacheKey,
+  resolveVerifiedLinkedMainRoot,
+  statKind,
+  validateConfinedIncludeTarget,
+};
 
 const MAX_CONFIG_FILE_BYTES = 256 * 1024;
 const MAX_INCLUDE_DEPTH = 10;
@@ -66,78 +74,6 @@ export interface ValidateRepoLocalConfigFilesOptions {
   readonly commonDirReal: string;
   readonly isVerifiedLinkedWorktree?: boolean;
   readonly platform: NodeJS.Platform;
-}
-
-/**
- * Returns the verified main worktree root for a linked worktree whose shared
- * `commonDirReal` is a non-symlink `<mainRoot>/.git` directory, so repo-local
- * `[include]` paths relative to `<mainRoot>/.git/config` (such as `../.gitconfig`)
- * remain valid inside linked worktrees without ever trusting non-`.git` parents.
- */
-export function resolveVerifiedLinkedMainRoot(
-  commonDirReal: string,
-  isVerifiedLinkedWorktree: boolean | undefined,
-  platform: NodeJS.Platform,
-): string | undefined {
-  if (!isVerifiedLinkedWorktree) return undefined;
-  const pathApi = pathApiFor(platform);
-  const normCommon = normalizePlatformPath(commonDirReal, platform);
-  const base = pathApi.basename(normCommon);
-  if (
-    (isCaseInsensitivePlatform(platform) ? base.toLowerCase() : base) !== ".git"
-  ) {
-    return undefined;
-  }
-  const parent = normalizePlatformPath(pathApi.dirname(normCommon), platform);
-  return parent && !sameCanon(parent, normCommon, platform)
-    ? parent
-    : undefined;
-}
-
-export function decodeProbeEntries(
-  rawStdout: Buffer | string,
-):
-  | { readonly ok: true; readonly entries: readonly string[] }
-  | { readonly ok: false; readonly reason: string } {
-  const buf = Buffer.isBuffer(rawStdout)
-    ? rawStdout
-    : Buffer.from(rawStdout, "utf8");
-  const entries: string[] = [];
-  let start = 0;
-  for (let i = 0; i <= buf.byteLength; i += 1) {
-    if (i < buf.byteLength && buf[i] !== 0) continue;
-    if (i === buf.byteLength && start === buf.byteLength) break;
-    const slice = buf.subarray(start, i);
-    start = i + 1;
-    if (slice.byteLength === 0) {
-      return {
-        ok: false,
-        reason: "Git config safety probe returned an empty config key.",
-      };
-    }
-    try {
-      entries.push(STRICT_UTF8_DECODER.decode(slice));
-    } catch {
-      return {
-        ok: false,
-        reason:
-          "Git config contains non-UTF-8 driver bytes that cannot be neutralized safely.",
-      };
-    }
-  }
-  return { ok: true, entries };
-}
-
-export async function statKind(
-  p: string,
-  kind: "dir" | "file",
-): Promise<boolean> {
-  try {
-    const st = await fsp.stat(p);
-    return kind === "dir" ? st.isDirectory() : st.isFile();
-  } catch {
-    return false;
-  }
 }
 
 export async function resolveConfigOriginFile(
@@ -197,207 +133,11 @@ export async function resolveConfigOriginFile(
   }
 }
 
-export function probeSessionCacheKey(
-  cwd: string,
-  platform: NodeJS.Platform,
-  env: NodeJS.ProcessEnv,
-  timeoutMs: number,
-): string {
-  const pathApi = pathApiFor(platform);
-  const normalizedCwd = pathApi.resolve(cwd);
-  const envParts: string[] = [];
-  for (const [key, value] of Object.entries(env)) {
-    const upper = key.toUpperCase();
-    if (upper.startsWith("GIT_") || CONFIG_AFFECTING_ENV_KEYS.has(upper)) {
-      envParts.push(`${key}=${value ?? ""}`);
-    }
-  }
-  envParts.sort();
-  return `${platform}\0${timeoutMs}\0${normalizedCwd}\0${envParts.join("\0")}`;
-}
-
 export interface VerifyConfinedLinkedWorktreeAdminOptions {
   readonly commonDirReal: string;
   readonly targetWorktreeReal: string;
   readonly platform: NodeJS.Platform;
   readonly requireExistingBackPointer: boolean;
-}
-
-/**
- * Validates that a repo-local `[include] path` target resolves to a readable,
- * single-link regular file strictly inside `allowedRoots` with zero symlinks
- * along any intermediate or leaf path segment. Every failure returns the exact
- * same sanitized message to prevent file existence/syntax oracles.
- */
-export async function validateConfinedIncludeTarget(
-  originFileReal: string,
-  rawIncludePath: string,
-  allowedRoots: readonly string[],
-  platform: NodeJS.Platform = process.platform,
-): Promise<
-  { readonly ok: true; readonly targetReal: string } | GitInternalsFailure
-> {
-  const reject = (): GitInternalsFailure =>
-    failInternal(UNTRUSTED_GIT_CONFIG_REJECTED_MESSAGE);
-  if (
-    !rawIncludePath ||
-    rawIncludePath.length > MAX_INTERNAL_POINTER_BYTES ||
-    rawIncludePath.startsWith("~") ||
-    CONTROL_CHAR_RE.test(rawIncludePath) ||
-    rawIncludePath.includes("\uFFFD") ||
-    hasWindowsAdsPath(rawIncludePath, platform) ||
-    (platform === "win32" && isWindowsDeviceNamespacePath(rawIncludePath))
-  ) {
-    return reject();
-  }
-
-  const pathApi = pathApiFor(platform);
-  const normRoots = dedupeDirs(allowedRoots, platform);
-  if (normRoots.length === 0) return reject();
-
-  const rawSlash =
-    platform === "win32" ? rawIncludePath.replace(/\\/gu, "/") : rawIncludePath;
-  if (rawSlash.endsWith("/")) return reject();
-
-  let leafPath: string;
-  if (!isAbsolutePlatformPath(rawIncludePath, platform)) {
-    const originDir = normalizePlatformPath(
-      pathApi.dirname(originFileReal),
-      platform,
-    );
-    if (
-      !normRoots.some((root) => isPathWithinRoot(root, originDir, platform))
-    ) {
-      return reject();
-    }
-    const rawSegs = rawSlash.split("/").filter((s) => s.length > 0);
-    if (rawSegs.length === 0) return reject();
-
-    let cur = originDir;
-    for (let i = 0; i < rawSegs.length; i += 1) {
-      const seg = rawSegs[i]!;
-      if (seg === ".") continue;
-      if (seg === "..") {
-        const next = normalizePlatformPath(pathApi.dirname(cur), platform);
-        if (!normRoots.some((root) => isPathWithinRoot(root, next, platform))) {
-          return reject();
-        }
-        cur = next;
-        continue;
-      }
-      cur = pathApi.join(cur, seg);
-      let lst: BigIntStats;
-      try {
-        lst = await fsp.lstat(cur, { bigint: true });
-      } catch {
-        return reject();
-      }
-      if (lst.isSymbolicLink()) return reject();
-      if (i < rawSegs.length - 1) {
-        if (!lst.isDirectory()) return reject();
-      } else if (
-        isHardlinkedRegularFile(lst) ||
-        !isValidPreOpenRegularFileIdentity(lst)
-      ) {
-        return reject();
-      }
-    }
-    leafPath = cur;
-  } else {
-    const rawSegs = rawSlash.split("/").filter((s) => s.length > 0);
-    if (rawSegs.some((s) => s === "..")) return reject();
-    leafPath = pathApi.normalize(rawIncludePath);
-  }
-
-  let leafStat: BigIntStats;
-  let targetReal: string;
-  try {
-    leafStat = await fsp.lstat(leafPath, { bigint: true });
-    if (
-      leafStat.isSymbolicLink() ||
-      isHardlinkedRegularFile(leafStat) ||
-      !isValidPreOpenRegularFileIdentity(leafStat)
-    ) {
-      return reject();
-    }
-    targetReal = normalizePlatformPath(await fsp.realpath(leafPath), platform);
-  } catch {
-    return reject();
-  }
-
-  const matchedRoot = normRoots.find((root) =>
-    isStrictDescendant(root, targetReal, platform),
-  );
-  if (!matchedRoot) return reject();
-
-  // Walk upward from leafPath to matchedRoot verifying zero symlink segments
-  // inside or aliasing matchedRoot (while tolerating OS temp prefixes such as
-  // macOS /tmp -> /private/tmp outside matchedRoot).
-  let walk = leafPath;
-  let reachedRoot = false;
-  for (let depth = 0; depth < 256; depth += 1) {
-    let st: BigIntStats;
-    let walkReal: string;
-    try {
-      st = await fsp.lstat(walk, { bigint: true });
-      if (st.isSymbolicLink()) return reject();
-      walkReal = normalizePlatformPath(await fsp.realpath(walk), platform);
-    } catch {
-      return reject();
-    }
-    if (sameCanon(walkReal, matchedRoot, platform)) {
-      reachedRoot = true;
-      break;
-    }
-    if (!isPathWithinRoot(matchedRoot, walkReal, platform)) {
-      return reject();
-    }
-    const parent = pathApi.dirname(walk);
-    if (parent === walk) break;
-    walk = parent;
-  }
-  if (!reachedRoot) return reject();
-
-  try {
-    await fsp.access(targetReal, fsConstants.R_OK);
-  } catch {
-    return reject();
-  }
-  return { ok: true, targetReal };
-}
-
-function isAbsWorktreeAnchored(
-  raw: string,
-  targets: readonly string[],
-  platform: NodeJS.Platform,
-): boolean {
-  const sep = platform === "win32" ? "\\" : "/";
-  const clean = (
-    platform === "win32"
-      ? raw.replace(/\//gu, "\\").replace(/\\+/gu, "\\")
-      : raw.replace(/\/+/gu, "/")
-  ).replace(/[\\/]+$/u, "");
-  const fold = (s: string) =>
-    isCaseInsensitivePlatform(platform) ? s.toLowerCase() : s;
-  const rawFold = fold(clean);
-  return targets.some((t) => {
-    const aliases =
-      platform === "darwin" && /^\/private\/(?:var|tmp|etc)\//u.test(t)
-        ? [t, t.slice("/private".length)]
-        : [t];
-    return aliases.some((a) => {
-      const af = fold(a.replace(/[\\/]+$/u, ""));
-      if (rawFold === af) return true;
-      if (!rawFold.startsWith(`${af}${sep}`)) return false;
-      let depth = 0;
-      for (const seg of rawFold.slice(af.length + 1).split(sep)) {
-        if (!seg || seg === ".") continue;
-        depth += seg === ".." ? -1 : 1;
-        if (depth < 0) return false;
-      }
-      return true;
-    });
-  });
 }
 
 async function verifyDotGitFileBackPointer(
@@ -534,6 +274,78 @@ async function validateRepoLocalCoreWorktreeEntry(
   return { ok: true };
 }
 
+async function validateSubmoduleCoreWorktreeEntry(
+  rawWorktree: string,
+  originDir: string,
+  moduleDirReal: string,
+  ownerRootReal: string | undefined,
+  gitDirs: readonly string[],
+  platform: NodeJS.Platform,
+): Promise<GitInternalsCheckResult> {
+  const failWt = (msg: string) =>
+    failInternal(`Refusing to run Git: submodule core.worktree ${msg}`);
+  if (
+    !rawWorktree.trim() ||
+    rawWorktree.startsWith("~") ||
+    isMalformedInternalLiteral(rawWorktree, platform) ||
+    isDisallowedAdminWorktreeTarget(rawWorktree, platform) ||
+    !ownerRootReal
+  ) {
+    return failWt("value is empty, malformed, or targets a disallowed path.");
+  }
+  const isAbs = isAbsolutePlatformPath(rawWorktree, platform);
+  if (isAbs && !isAbsWorktreeAnchored(rawWorktree, [ownerRootReal], platform)) {
+    return failWt("points outside the verified repository boundary.");
+  }
+  const ownerExists = await statKind(ownerRootReal, "dir");
+  const bases = isAbs
+    ? [moduleDirReal]
+    : dedupeDirs([moduleDirReal, originDir], platform);
+  for (const baseDir of bases) {
+    const wt = await resolvePointerPathNoLexicalCollapseAsync(
+      baseDir,
+      rawWorktree,
+      platform,
+      { allowMissingTail: !ownerExists },
+    );
+    if (!wt.ok) {
+      return wt.kind === "not_found"
+        ? failWt("target does not exist or cannot be resolved.")
+        : failInternal(wt.reason);
+    }
+    if (wt.leafWasSymlink || wt.traversedNonRootSymlink) {
+      return failWt("must not traverse symlinks.");
+    }
+    if (
+      isDisallowedAdminWorktreeTarget(wt.resolvedReal, platform) ||
+      !isStrictDescendant(ownerRootReal, wt.resolvedReal, platform) ||
+      gitDirs.some((gd) => isPathWithinRoot(gd, wt.resolvedReal, platform))
+    ) {
+      return failWt("points outside the verified repository boundary.");
+    }
+    if (!wt.exists) continue;
+    if (!(await statKind(wt.resolvedReal, "dir"))) {
+      return failWt("target is not a directory.");
+    }
+    const subDotGit = pathApiFor(platform).join(wt.resolvedReal, ".git");
+    if (
+      await fsp.lstat(subDotGit).then(
+        () => true,
+        () => false,
+      )
+    ) {
+      const back = await verifyDotGitFileBackPointer(
+        wt.resolvedReal,
+        moduleDirReal,
+        platform,
+        "run Git",
+      );
+      if (!back.ok) return back;
+    }
+  }
+  return { ok: true };
+}
+
 /**
  * Pure-FS recursive validator for repo-local `config` and `config.worktree`
  * files and their transitive `[include]` targets, failing closed BEFORE any
@@ -590,6 +402,7 @@ export async function validateRepoLocalConfigFiles(
 
   let processed = 0;
   let checkedWorktrees = 0;
+  let isSha256 = false;
   while (queue.length > 0) {
     const item = queue.shift()!;
     processed += 1;
@@ -610,6 +423,7 @@ export async function validateRepoLocalConfigFiles(
     const configText = readRes.bytes.toString("utf8");
     const parsed = parseAndValidateRepoLocalConfigText(configText);
     if (!parsed.ok) return reject();
+    if (parsed.isSha256) isSha256 = true;
 
     if (parsed.coreWorktreeValues.length > 0) {
       const originDir = normalizePlatformPath(
@@ -649,6 +463,170 @@ export async function validateRepoLocalConfigFiles(
       });
     }
   }
+
+  for (const dir of gitDirs) {
+    const dirOwnerRoot =
+      sameCanon(dir, commonDirReal, platform) && isVerifiedLinkedWorktree
+        ? linkedMainRoot
+        : repoRootReal;
+    const modCfgRes = await validateSubmoduleConfigTree(
+      dir,
+      dirOwnerRoot,
+      gitDirs,
+      platform,
+      validateSubmoduleCoreWorktreeEntry,
+    );
+    if (!modCfgRes.ok) return modCfgRes;
+  }
+
+  const wtDirCheck = await checkContainedOptionalDirectory(
+    commonDirReal,
+    ["worktrees"],
+    "git worktrees",
+    platform,
+  );
+  if (!wtDirCheck.ok) return wtDirCheck;
+  if (wtDirCheck.present) {
+    const api = pathApiFor(platform);
+    const wtEntries = await fsp
+      .readdir(wtDirCheck.dirReal, { withFileTypes: true })
+      .catch(() => undefined);
+    if (!wtEntries || wtEntries.length > MAX_WORKTREES_SCAN_ENTRIES) {
+      return reject();
+    }
+    for (const entry of wtEntries) {
+      const childPath = api.join(wtDirCheck.dirReal, entry.name);
+      const lst = await fsp
+        .lstat(childPath, { bigint: true })
+        .catch(() => undefined);
+      if (!lst || lst.isSymbolicLink() || !lst.isDirectory()) continue;
+      const adminReal = normalizePlatformPath(
+        await fsp.realpath(childPath).catch(() => ""),
+        platform,
+      );
+      if (
+        !adminReal ||
+        !isStrictDescendant(wtDirCheck.dirReal, adminReal, platform) ||
+        sameCanon(adminReal, gitDirReal, platform)
+      ) {
+        continue;
+      }
+      let wtOwnerRoot: string | undefined;
+      const rawGd = await readStrictPathPointerAsync(
+        api.join(adminReal, "gitdir"),
+        MAX_INTERNAL_POINTER_BYTES,
+      );
+      if (rawGd && !isMalformedInternalLiteral(rawGd, platform)) {
+        const res = await resolvePointerPathNoLexicalCollapseAsync(
+          adminReal,
+          rawGd,
+          platform,
+          { allowMissingTail: true },
+        );
+        if (res.ok && !res.leafWasSymlink && !res.traversedNonRootSymlink) {
+          wtOwnerRoot = normalizePlatformPath(
+            api.dirname(res.resolvedReal),
+            platform,
+          );
+        }
+      }
+      const wtCfgCheck = await checkContainedOptionalRegularFile(
+        adminReal,
+        ["config.worktree"],
+        "git worktree config.worktree",
+        platform,
+        UNTRUSTED_GIT_CONFIG_REJECTED_MESSAGE,
+      );
+      if (!wtCfgCheck.ok) return wtCfgCheck;
+      if (wtCfgCheck.present) {
+        const wtCfgQueue: {
+          readonly fileReal: string;
+          readonly depth: number;
+        }[] = [{ fileReal: wtCfgCheck.fileReal, depth: 0 }];
+        const wtAllowedRoots = dedupeDirs(
+          [adminReal, commonDirReal, wtOwnerRoot],
+          platform,
+        );
+        let wtProcessed = 0;
+        while (wtCfgQueue.length > 0) {
+          const item = wtCfgQueue.shift()!;
+          if (++wtProcessed > MAX_INCLUDE_FILES) return reject();
+          const rr = await readConfinedRegularFileAsync(
+            item.fileReal,
+            MAX_CONFIG_FILE_BYTES,
+          );
+          if (
+            !rr.ok ||
+            rr.sizeBytes > MAX_CONFIG_FILE_BYTES ||
+            rr.bytes.includes(0)
+          ) {
+            return reject();
+          }
+          const parsedWt = parseAndValidateRepoLocalConfigText(
+            rr.bytes.toString("utf8"),
+            { allowIncludeIf: true },
+          );
+          if (!parsedWt.ok) return reject();
+          for (const rawWt of parsedWt.coreWorktreeValues) {
+            const wtChecked = await validateRepoLocalCoreWorktreeEntry(
+              rawWt,
+              normalizePlatformPath(api.dirname(item.fileReal), platform),
+              false,
+              linkedMainRoot,
+              {
+                ...options,
+                repoRootReal: wtOwnerRoot,
+                gitDirReal: adminReal,
+                isVerifiedLinkedWorktree: true,
+              },
+            );
+            if (!wtChecked.ok) return wtChecked;
+          }
+          for (const rawInc of parsedWt.includePaths) {
+            if (item.depth >= MAX_INCLUDE_DEPTH) return reject();
+            const incRes = await validateConfinedIncludeTarget(
+              item.fileReal,
+              rawInc,
+              wtAllowedRoots,
+              platform,
+            );
+            if (!incRes.ok) return incRes;
+            wtCfgQueue.push({
+              fileReal: incRes.targetReal,
+              depth: item.depth + 1,
+            });
+          }
+        }
+      }
+      const wtModRes = await validateSubmoduleConfigTree(
+        adminReal,
+        wtOwnerRoot,
+        dedupeDirs([adminReal, commonDirReal], platform),
+        platform,
+        validateSubmoduleCoreWorktreeEntry,
+      );
+      if (!wtModRes.ok) return wtModRes;
+    }
+  }
+
+  if (repoRootReal) {
+    const gmRes = await validateGitmodulesEntries(
+      repoRootReal,
+      gitDirReal,
+      gitDirs,
+      isSha256 ? 32 : 20,
+      platform,
+      {
+        resolvePointer: resolvePointerPathNoLexicalCollapseAsync,
+        readGitDirPointer: readStrictGitDirPointerAsync,
+        validateWorktree: validateSubmoduleCoreWorktreeEntry,
+        validateInlineGitDirInternals: (subGd) =>
+          validateGitDirInternals(subGd, subGd, platform),
+      },
+    );
+    if (!gmRes.ok) return gmRes;
+  }
+
   return { ok: true };
 }
 

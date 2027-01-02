@@ -1225,4 +1225,427 @@ describe("Issue #3759: P0 extensions.refStorage URI & extensions.* allowlist, P1
       await inspectWorkspaceGit(makeWs(superLocalClone, "ws_p32_local"), {}),
     ).toMatchObject({ ok: true, data: { is_git: true } });
   });
+
+  it("R2 P0: blocks submodule .git/modules/**/config, .git/worktrees/<wt>/modules/**/config, and sibling submodule metadata escapes in pure FS with 0 git spawns while preserving benign submodules", async () => {
+    const baseDir = makeTempDir("linger-3759-r2-submod-");
+    const victimRepo = initRepo(
+      baseDir,
+      "r2-victim",
+      { "secret.txt": "R2_VICTIM_SECRET_3759\n" },
+      [],
+      "r2-secret-branch-3759",
+    );
+    const outsideDir = path.join(baseDir, "r2-outside");
+    mkdirSync(outsideDir, { recursive: true });
+    writeFileSync(
+      path.join(outsideDir, "evil.cfg"),
+      "[user]\n\tname = evil\n",
+      "utf8",
+    );
+    const fifoDir = path.join(baseDir, "r2-outside-fifo");
+    mkdirSync(fifoDir, { recursive: true });
+    const hasFifo = tryMkfifo(path.join(fifoDir, "HEAD"));
+
+    const subSrc = initRepo(baseDir, "r2-sub-src", {
+      "lib.ts": "export const r2 = 1;\n",
+    });
+
+    const createSuperWithSub = (name: string): string => {
+      const sup = initRepo(baseDir, name, {
+        "root.ts": "export const x = 1;\n",
+      });
+      runSetupGit(sup, [
+        "-c",
+        "protocol.file.allow=always",
+        "submodule",
+        "add",
+        pathToFileURL(subSrc).href,
+        "sub",
+      ]);
+      runSetupGit(sup, ["commit", "-m", "chore: add sub"]);
+      return sup;
+    };
+
+    // 1. .git/modules/sub/config attacks: refStorage URI (files/reftable/FIFO), submodulepathconfig, dangerous keys, transitive [include]/[includeIf], core.worktree escape.
+    const configAttackCases: readonly {
+      readonly label: string;
+      readonly appendConfig?: string;
+      readonly worktreeConfig?: string;
+      readonly includeBody?: string;
+      readonly nestedPath?: readonly string[];
+    }[] = [
+      {
+        label: "r2_sub_files_uri",
+        appendConfig: `\n[core]\n\trepositoryformatversion = 1\n[extensions]\n\trefStorage = files://${victimRepo}/.git\n`,
+      },
+      {
+        label: "r2_sub_reftable_uri",
+        appendConfig: `\n[core]\n\trepositoryformatversion = 1\n[extensions]\n\trefStorage = reftable://${victimRepo}/.git\n`,
+      },
+      ...(hasFifo
+        ? [
+            {
+              label: "r2_sub_fifo_uri",
+              appendConfig: `\n[core]\n\trepositoryformatversion = 1\n[extensions]\n\trefStorage = files://${fifoDir}\n`,
+            },
+          ]
+        : []),
+      {
+        label: "r2_sub_submodulepathconfig",
+        appendConfig:
+          "\n[core]\n\trepositoryformatversion = 1\n[extensions]\n\tsubmodulePathConfig = true\n",
+      },
+      {
+        label: "r2_sub_fsmonitor",
+        appendConfig: "\n[core]\n\tfsmonitor = /bin/sh\n",
+      },
+      {
+        label: "r2_sub_sshcommand",
+        appendConfig: "\n[core]\n\tsshCommand = /bin/sh\n",
+      },
+      {
+        label: "r2_sub_hookspath",
+        appendConfig: "\n[core]\n\thooksPath = /tmp/evil-hooks\n",
+      },
+      {
+        label: "r2_sub_hook_section",
+        appendConfig: '\n[hook "pwn"]\n\tcommand = /bin/sh\n',
+      },
+      {
+        label: "r2_sub_include_outside",
+        appendConfig: `\n[include]\n\tpath = ${path.join(outsideDir, "evil.cfg")}\n`,
+      },
+      {
+        label: "r2_sub_include_transitive_refstorage",
+        appendConfig: "\n[include]\n\tpath = ./extra-sub.cfg\n",
+        includeBody: `[core]\n\trepositoryformatversion = 1\n[extensions]\n\trefStorage = files://${victimRepo}/.git\n`,
+      },
+      {
+        label: "r2_sub_includeif",
+        appendConfig: '\n[includeIf "gitdir:/"]\n\tpath = ./ok.cfg\n',
+      },
+      {
+        label: "r2_sub_worktree_escape",
+        appendConfig: "\n[core]\n\tworktree = ../../../../r2-outside\n",
+      },
+      {
+        label: "r2_sub_config_worktree_refstorage",
+        worktreeConfig: `[extensions]\n\trefStorage = files://${victimRepo}/.git\n`,
+      },
+      {
+        label: "r2_nested_a_modules_b_config",
+        nestedPath: ["a", "modules", "b", "config"],
+        appendConfig: `[core]\n\trepositoryformatversion = 1\n[extensions]\n\trefStorage = files://${victimRepo}/.git\n`,
+      },
+    ];
+
+    for (const tc of configAttackCases) {
+      const sup = createSuperWithSub(tc.label);
+      const gitDir = path.join(sup, ".git");
+      const subModDir = path.join(gitDir, "modules", "sub");
+      if (tc.nestedPath) {
+        const nestedCfg = path.join(gitDir, "modules", ...tc.nestedPath);
+        mkdirSync(path.dirname(nestedCfg), { recursive: true });
+        writeFileSync(nestedCfg, tc.appendConfig ?? "", "utf8");
+      } else {
+        if (tc.appendConfig) {
+          writeFileSync(path.join(subModDir, "config"), tc.appendConfig, {
+            flag: "a",
+          });
+        }
+        if (tc.worktreeConfig) {
+          writeFileSync(
+            path.join(subModDir, "config.worktree"),
+            tc.worktreeConfig,
+            "utf8",
+          );
+        }
+        if (tc.includeBody) {
+          writeFileSync(
+            path.join(subModDir, "extra-sub.cfg"),
+            tc.includeBody,
+            "utf8",
+          );
+        }
+      }
+
+      const cfgRes = await validateRepoLocalConfigFiles({
+        repoRootReal: sup,
+        gitDirReal: gitDir,
+        commonDirReal: gitDir,
+        isVerifiedLinkedWorktree: false,
+        platform: process.platform,
+      });
+      expect(cfgRes.ok, `${tc.label}: validateRepoLocalConfigFiles`).toBe(
+        false,
+      );
+
+      await assertBlockedPureFsZeroSpawns(baseDir, sup, tc.label, {
+        secretToken: "r2-secret-branch-3759",
+      });
+    }
+
+    // 2. Linked worktree .git/worktrees/<wt>/modules/sub/config with extensions.refStorage -> blocked from BOTH main repo and linked worktree with 0 git spawns.
+    const wtMain = createSuperWithSub("r2-wt-mod-main");
+    const wtLinkedRaw = path.join(baseDir, "r2-wt-mod-linked");
+    runSetupGit(wtMain, ["worktree", "add", "-b", "feat/r2-wt", wtLinkedRaw]);
+    const wtLinked = realpathSync.native(wtLinkedRaw);
+    runSetupGit(wtLinked, [
+      "-c",
+      "protocol.file.allow=always",
+      "submodule",
+      "update",
+      "--init",
+    ]);
+    const wtAdminName = readdirSync(path.join(wtMain, ".git", "worktrees"))[0]!;
+    const wtSubCfg = path.join(
+      wtMain,
+      ".git",
+      "worktrees",
+      wtAdminName,
+      "modules",
+      "sub",
+      "config",
+    );
+    writeFileSync(
+      wtSubCfg,
+      `\n[core]\n\trepositoryformatversion = 1\n[extensions]\n\trefStorage = files://${victimRepo}/.git\n`,
+      { flag: "a" },
+    );
+    await assertBlockedPureFsZeroSpawns(baseDir, wtMain, "r2_wt_sub_from_main");
+    await assertBlockedPureFsZeroSpawns(baseDir, wtLinked, "r2_wt_sub_from_wt");
+
+    // 3. Sibling submodule metadata pointers: reftable/tables.list traversal, commondir escape, objects/info/alternates escape, multi-pack-index PNAM traversal, gitdir escape, .gitmodules escape.
+    const repoSubRt = createSuperWithSub("r2-sub-reftable-trav");
+    const subRtDir = path.join(repoSubRt, ".git", "modules", "sub", "reftable");
+    mkdirSync(subRtDir, { recursive: true });
+    writeFileSync(
+      path.join(subRtDir, "tables.list"),
+      "../../../../r2-victim/.git/reftable/0x0001.ref\n",
+      "utf8",
+    );
+    await assertBlockedPureFsZeroSpawns(
+      baseDir,
+      repoSubRt,
+      "r2_sub_reftable_tables_list",
+    );
+
+    const repoSubCommon = createSuperWithSub("r2-sub-commondir");
+    writeFileSync(
+      path.join(repoSubCommon, ".git", "modules", "sub", "commondir"),
+      `${path.join(victimRepo, ".git")}\n`,
+      "utf8",
+    );
+    await assertBlockedPureFsZeroSpawns(
+      baseDir,
+      repoSubCommon,
+      "r2_sub_commondir_escape",
+    );
+
+    const repoSubAlt = createSuperWithSub("r2-sub-alternates");
+    const subAltInfo = path.join(
+      repoSubAlt,
+      ".git",
+      "modules",
+      "sub",
+      "objects",
+      "info",
+    );
+    mkdirSync(subAltInfo, { recursive: true });
+    writeFileSync(
+      path.join(subAltInfo, "alternates"),
+      `${path.join(victimRepo, ".git", "objects")}\n`,
+      "utf8",
+    );
+    await assertBlockedPureFsZeroSpawns(
+      baseDir,
+      repoSubAlt,
+      "r2_sub_alternates_escape",
+    );
+
+    const repoSubMidx = createSuperWithSub("r2-sub-midx");
+    const subPackDir = path.join(
+      repoSubMidx,
+      ".git",
+      "modules",
+      "sub",
+      "objects",
+      "pack",
+    );
+    mkdirSync(subPackDir, { recursive: true });
+    // Minimal invalid/truncated MIDX header fails closed in validateMultiPackIndexFiles.
+    writeFileSync(
+      path.join(subPackDir, "multi-pack-index"),
+      Buffer.from("MIDX\x01\x01\x01\x00\x00\x00\x00\x01", "binary"),
+    );
+    await assertBlockedPureFsZeroSpawns(baseDir, repoSubMidx, "r2_sub_midx");
+
+    const repoSubGitdir = createSuperWithSub("r2-sub-gitdir-ptr");
+    writeFileSync(
+      path.join(repoSubGitdir, ".git", "modules", "sub", "gitdir"),
+      `${path.join(outsideDir, ".git")}\n`,
+      "utf8",
+    );
+    await assertBlockedPureFsZeroSpawns(
+      baseDir,
+      repoSubGitdir,
+      "r2_sub_gitdir_escape",
+    );
+
+    const repoGitmodulesEscape = createSuperWithSub("r2-gitmodules-ptr");
+    writeFileSync(
+      path.join(repoGitmodulesEscape, "sub", ".git"),
+      `gitdir: ${path.join(victimRepo, ".git")}\n`,
+      "utf8",
+    );
+    await assertBlockedPureFsZeroSpawns(
+      baseDir,
+      repoGitmodulesEscape,
+      "r2_gitmodules_sub_dotgit_escape",
+    );
+
+    // 3b. Tracked gitlink (mode 160000 in .git/index) WITHOUT .gitmodules and WITHOUT .git/modules/!
+    const createGitlinkOnlyRepo = (
+      name: string,
+    ): { sup: string; sub: string } => {
+      const sup = initRepo(baseDir, name, {
+        "root.ts": "export const g = 1;\n",
+      });
+      const sub = initRepo(sup, "sub", { "inner.ts": "export const i = 1;\n" });
+      const subSha = runSetupGit(sub, ["rev-parse", "HEAD"]).trim();
+      runSetupGit(sup, [
+        "update-index",
+        "--add",
+        "--cacheinfo",
+        `160000,${subSha},sub`,
+      ]);
+      runSetupGit(sup, [
+        "commit",
+        "-m",
+        "chore: tracked gitlink without gitmodules",
+      ]);
+      return { sup, sub };
+    };
+
+    const glRefStorage = createGitlinkOnlyRepo("r2-gitlink-refstorage");
+    writeFileSync(
+      path.join(glRefStorage.sub, ".git", "config"),
+      `\n[core]\n\trepositoryformatversion = 1\n[extensions]\n\trefStorage = files://${victimRepo}/.git\n`,
+      { flag: "a" },
+    );
+    await assertBlockedPureFsZeroSpawns(
+      baseDir,
+      glRefStorage.sup,
+      "r2_gitlink_no_gitmodules_refstorage",
+      { secretToken: "r2-secret-branch-3759" },
+    );
+
+    if (hasFifo) {
+      const glFifo = createGitlinkOnlyRepo("r2-gitlink-fifo");
+      writeFileSync(
+        path.join(glFifo.sub, ".git", "config"),
+        `\n[core]\n\trepositoryformatversion = 1\n[extensions]\n\trefStorage = files://${fifoDir}\n`,
+        { flag: "a" },
+      );
+      await assertBlockedPureFsZeroSpawns(
+        baseDir,
+        glFifo.sup,
+        "r2_gitlink_no_gitmodules_fifo",
+        { maxMs: 200 },
+      );
+    }
+
+    const glOutsideFile = createGitlinkOnlyRepo("r2-gitlink-outside-ptr");
+    rmSync(path.join(glOutsideFile.sub, ".git"), {
+      recursive: true,
+      force: true,
+    });
+    writeFileSync(
+      path.join(glOutsideFile.sub, ".git"),
+      `gitdir: ${path.join(victimRepo, ".git")}\n`,
+      "utf8",
+    );
+    await assertBlockedPureFsZeroSpawns(
+      baseDir,
+      glOutsideFile.sup,
+      "r2_gitlink_no_gitmodules_dotgit_outside",
+    );
+
+    if (process.platform !== "win32") {
+      const glSym = createGitlinkOnlyRepo("r2-gitlink-symlink");
+      rmSync(path.join(glSym.sub, ".git"), { recursive: true, force: true });
+      symlinkSync(path.join(victimRepo, ".git"), path.join(glSym.sub, ".git"));
+      await assertBlockedPureFsZeroSpawns(
+        baseDir,
+        glSym.sup,
+        "r2_gitlink_no_gitmodules_dotgit_symlink",
+      );
+    }
+
+    // 3c. Linked worktree .git/worktrees/<wt>/config.worktree refStorage escape blocked even when inspecting main repo.
+    const wtCfgMain = initRepo(baseDir, "r2-wt-cfg-main", { "a.txt": "1\n" });
+    const wtCfgLinkedRaw = path.join(baseDir, "r2-wt-cfg-linked");
+    runSetupGit(wtCfgMain, [
+      "worktree",
+      "add",
+      "-b",
+      "feat/wt-cfg",
+      wtCfgLinkedRaw,
+    ]);
+    const wtCfgAdmin = readdirSync(
+      path.join(wtCfgMain, ".git", "worktrees"),
+    )[0]!;
+    writeFileSync(
+      path.join(wtCfgMain, ".git", "worktrees", wtCfgAdmin, "config.worktree"),
+      `[extensions]\n\trefStorage = files://${victimRepo}/.git\n`,
+      "utf8",
+    );
+    await assertBlockedPureFsZeroSpawns(
+      baseDir,
+      wtCfgMain,
+      "r2_wt_config_worktree_from_main",
+    );
+
+    // 4. Benign controls: normal submodule (core.worktree = ../../../sub), inline tracked gitlink, and linked worktree with initialized submodule ALL pass cleanly.
+    const benignGitlink = createGitlinkOnlyRepo("r2-benign-gitlink");
+    expect((await validateRepoDotGitBoundary(benignGitlink.sup)).ok).toBe(true);
+    expect(
+      await inspectWorkspaceGit(makeWs(benignGitlink.sup, "ws_benign_gl"), {}),
+    ).toMatchObject({ ok: true, data: { is_git: true } });
+
+    const benignSup = createSuperWithSub("r2-benign-sub");
+    const benignWtRaw = path.join(baseDir, "r2-benign-sub-wt");
+    runSetupGit(benignSup, [
+      "worktree",
+      "add",
+      "-b",
+      "feat/r2-benign-wt",
+      benignWtRaw,
+    ]);
+    const benignWt = realpathSync.native(benignWtRaw);
+    runSetupGit(benignWt, [
+      "-c",
+      "protocol.file.allow=always",
+      "submodule",
+      "update",
+      "--init",
+    ]);
+    for (const dir of [benignSup, benignWt, path.join(benignSup, "sub")]) {
+      expect((await validateRepoDotGitBoundary(dir)).ok, `benign ${dir}`).toBe(
+        true,
+      );
+      expect(
+        await runHardenedGit(
+          dir,
+          ["status", "--porcelain=v2", "--branch", "--ignore-submodules=all"],
+          { timeoutMs: 3_000, maxBuffer: 64 * 1024 },
+        ),
+        `benign status ${dir}`,
+      ).toMatchObject({ ok: true });
+      expect(
+        await inspectWorkspaceGit(makeWs(dir, `ws_${path.basename(dir)}`), {}),
+        `benign inspect ${dir}`,
+      ).toMatchObject({ ok: true, data: { is_git: true } });
+    }
+  });
 });
