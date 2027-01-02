@@ -2,6 +2,8 @@ import type { components } from "@linger/wire-contracts/teamhub-public/types";
 import type { Middleware } from "openapi-fetch";
 
 export type ActivityEvent = components["schemas"]["NetworkActivityEvent"];
+export type ActivitySnapshotResponse =
+  components["schemas"]["NetworkActivitySnapshot"];
 export const activityPath = "/v0/local/network-activity";
 const clients = new WeakMap<object, boolean>();
 const records: ActivityEvent[] = [];
@@ -81,7 +83,7 @@ export function observeApi(base: URL) {
     record("active");
   }
   const middleware: Middleware = {
-    onResponse({ request, response }) {
+    async onResponse({ request, response, schemaPath }) {
       const length = Number(response.headers.get("content-length"));
       pending.get(request)?.(
         response.redirected ? "redirect" : response.ok ? "complete" : "failed",
@@ -90,6 +92,29 @@ export function observeApi(base: URL) {
         true,
       );
       if (response.status === 401) browserRecords(true);
+      if (
+        response.ok &&
+        request.method === "GET" &&
+        schemaPath === activityPath
+      ) {
+        try {
+          const raw: unknown = await response.clone().json();
+          const { normalizeNetworkActivitySnapshot } =
+            await import("./network-activity-normalize");
+          const normalized = normalizeNetworkActivitySnapshot(raw);
+          const headers = new Headers(response.headers);
+          headers.delete("content-length");
+          headers.set("content-type", "application/json");
+          return new Response(JSON.stringify(normalized), {
+            headers,
+            status: response.status,
+            statusText: response.statusText,
+          });
+        } catch {
+          // Leave non-JSON responses untouched.
+        }
+      }
+      return undefined;
     },
     onError({ request }) {
       pending.get(request)?.(

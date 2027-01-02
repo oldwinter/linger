@@ -370,7 +370,9 @@ function PhoneRow({
             <span>
               {phone.connected
                 ? t(m.connectedNow)
-                : Number.isFinite(Date.parse(phone.last_seen_at))
+                : typeof phone.last_seen_at === "string" &&
+                    phone.last_seen_at.trim().length > 0 &&
+                    Number.isFinite(Date.parse(phone.last_seen_at))
                   ? t(m.lastSeen, {
                       time: relativeTime(phone.last_seen_at, translation),
                     })

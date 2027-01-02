@@ -546,9 +546,9 @@ export async function validateDirectoryDirectEntries(
 /**
  * Bounded non-symlink workspace scan verifying that every `.gitignore` and
  * `.gitattributes` (at the repository root and in any nested non-symlink
- * subdirectory, skipping `.git`) is a regular, single-link (`nlink === 1n`),
- * non-symlink, non-FIFO file. Fails closed if directory/entry/depth budgets
- * are exceeded.
+ * subdirectory, skipping root `.git` only at depth 0) is a regular,
+ * single-link (`nlink === 1n`), non-symlink, non-FIFO file. Fails closed if
+ * directory/entry/depth budgets are exceeded.
  */
 export async function validateWorkspaceGitControlFiles(
   repoRootReal: string,
@@ -613,7 +613,7 @@ export async function validateWorkspaceGitControlFiles(
       }
 
       const folded = foldCase ? entry.name.toLowerCase() : entry.name;
-      if (folded === ".git") continue;
+      if (folded === ".git" && current.depth === 0) continue;
 
       const childPath = api.join(current.dir, entry.name);
       if (folded === ".gitignore" || folded === ".gitattributes") {

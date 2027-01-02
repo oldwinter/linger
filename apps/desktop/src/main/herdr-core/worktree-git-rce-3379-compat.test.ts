@@ -837,7 +837,8 @@ describe("Issue #3379 R2: compatibility, error consistency, and per-request prob
         path: unrelatedDir,
         force: false,
       }),
-    ).toMatchObject({ ok: false, status: 404, code: "NOT_FOUND" });
+    ).toMatchObject({ ok: false, status: 403, code: "UNSAFE_GIT_CONFIG" });
+    expect(readSpawns()).toEqual([]);
   });
 
   function initModeRepo(
@@ -960,11 +961,8 @@ describe("Issue #3379 R2: compatibility, error consistency, and per-request prob
           path: unrelated,
           force: false,
         }),
-      ).toMatchObject(
-        withCoreWorktree
-          ? { ok: false, status: 404, code: "NOT_FOUND" }
-          : { ok: false, status: 400, code: "NOT_GIT_REPO" },
-      );
+      ).toMatchObject({ ok: false, status: 403, code: "UNSAFE_GIT_CONFIG" });
+      expect(shim?.readLog() ?? []).toEqual([]);
     }
   });
 

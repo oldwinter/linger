@@ -1,6 +1,12 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { ReactNode } from "react";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import {
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import { MemoryRouter, Route, Routes } from "react-router";
 import { afterEach, describe, expect, it } from "vitest";
 
@@ -12,6 +18,10 @@ import { LivePanelCard } from "./live-panel-card";
 import { LivePanelShareDialog } from "./live-panel-share-dialog";
 import { LivePanelsSidebarTab } from "./live-panels-sidebar-tab";
 import type { LivePanelSpec } from "./live-panels-api";
+import {
+  normalizeSharedPanel,
+  normalizeWidget,
+} from "./pinned-widget-normalize";
 import {
   createPinnedWidget,
   pinnedWidgetsQueryKey,
@@ -666,6 +676,476 @@ describe("pinned widget malformed payloads (#3530)", () => {
     );
 
     expect(await screen.findByText("Pinned live cards")).toBeTruthy();
+    expect(document.body.textContent).not.toContain("[object Object]");
+  });
+
+  it("survives { toString: null } in shared panel last_refreshed_at, block.kind, and chart_type (#3688 P1-2)", async () => {
+    const brokenObj = { toString: null };
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on("POST", "/v0/shared-live-panels/read", () => ({
+      description: "Shared panel",
+      last_refreshed_at: brokenObj,
+      mode: "snapshot",
+      published_at: "2026-12-15T08:00:00Z",
+      spec: {
+        blocks: [
+          {
+            body: "Safe body",
+            id: "b1",
+            kind: brokenObj,
+            title: "Unknown kind block",
+          },
+          {
+            chart_type: brokenObj,
+            id: "b2",
+            kind: "chart",
+            points: [{ label: "Mon", value: 5 }],
+            title: "Trend",
+          },
+        ],
+        template_kind: brokenObj,
+        version: 1,
+      },
+      template_kind: brokenObj,
+      title: "Shared Resilience",
+    }));
+
+    render(
+      <QueryClientProvider client={createQueryClient()}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter initialEntries={[`/s/panel/${SHARE_TOKEN}`]}>
+            <Routes>
+              <Route element={<SharedLivePanelPage />} path="/s/panel/:token" />
+            </Routes>
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    expect(await screen.findByText("Shared Resilience")).toBeTruthy();
+    expect(
+      screen.getByTestId("live-panel-block-b1").getAttribute("data-block-kind"),
+    ).toBe("markdown_note");
+    expect(
+      screen
+        .getByTestId("live-panel-block-b2")
+        .querySelector("[data-chart-type]")
+        ?.getAttribute("data-chart-type"),
+    ).toBe("line");
+    expect(document.body.textContent).not.toContain("Can't reach LingerX");
+  });
+
+  it("survives { toString: null } in template_kind & size_preset and rejects non-plain panel_spec/spec (#3688 P1-2 + P2/P3 #1)", async () => {
+    const brokenObj = { toString: null };
+
+    // P2/P3 #1: non-plain panel_spec / spec objects are rejected
+    for (const nonPlain of [[], new Date(), "bad", 42, () => undefined]) {
+      const normalizedWidget = normalizeWidget({
+        id: "w-nonplain",
+        panel_kind: "live_panel",
+        panel_spec: nonPlain,
+        size_preset: brokenObj,
+        title: "NonPlain",
+      });
+      expect(normalizedWidget?.panel_spec).toBeUndefined();
+      expect(normalizedWidget?.size_preset).toBe("medium");
+
+      const normalizedShared = normalizeSharedPanel({
+        spec: nonPlain,
+        template_kind: brokenObj,
+        title: "Shared",
+      });
+      expect(normalizedShared.spec).toEqual(
+        expect.objectContaining({ blocks: [], template_kind: "custom" }),
+      );
+    }
+
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+    runtime.server
+      .on("GET", "/v0/tenants/{tenantId}/pinned-widgets", () => ({
+        items: [
+          makeLiveWidget({
+            id: "lp-broken-tpl",
+            panel_spec: {
+              blocks: [],
+              subtitle: "Ok",
+              template_kind:
+                brokenObj as unknown as LivePanelSpec["template_kind"],
+              version: 1,
+            },
+            template_kind:
+              brokenObj as unknown as PinnedWidget["template_kind"],
+          }),
+          makeWidget({
+            id: "pw-broken-size",
+            size_preset: brokenObj as unknown as PinnedWidget["size_preset"],
+            title: "Size Guard",
+          }),
+        ],
+      }))
+      .on("GET", "/v0/tenants/{tenantId}/skill-manifests", () => ({
+        items: [],
+        page: { has_more: false },
+      }))
+      .on("GET", "/v0/tenants/{tenantId}/rooms", () => ({ items: [] }))
+      .on("GET", "/v0/tenants/{tenantId}/routines", () => ({ items: [] }));
+
+    render(
+      <MemoryRouter initialEntries={[`/t/${tenantId}/library/pinned-cards`]}>
+        <QueryClientProvider client={createQueryClient()}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <Routes>
+              <Route
+                element={<PinnedWidgetsPage />}
+                path="/t/:tenantId/library/pinned-cards"
+              />
+            </Routes>
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </MemoryRouter>,
+    );
+
+    const liveCard = await screen.findByTestId("live-panel-card-lp-broken-tpl");
+    expect(liveCard.getAttribute("data-template-kind")).toBe("custom");
+    const tile = await screen.findByTestId("pinned-widget-card-pw-broken-size");
+    expect(tile.getAttribute("data-size-preset")).toBe("medium");
+  });
+
+  it("normalizes executeLivePanelAction object message and approval_required preview without React Error #31 (#3688 P1-3)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const widget = makeLiveWidget({
+      id: "lp-actions",
+      panel_spec: {
+        blocks: [
+          {
+            actions: [
+              {
+                action_kind: "refresh_panel",
+                id: "act-msg",
+                label: "Run status action",
+                safety_level: "read_only",
+              },
+              {
+                action_kind: "send_prompt",
+                id: "act-approve",
+                label: "Run approval action",
+                safety_level: "requires_approval",
+              },
+            ],
+            id: "blk-actions",
+            kind: "action_bar",
+            title: "Quick Actions",
+          },
+        ],
+        template_kind: "quick_actions",
+        version: 1,
+      },
+    });
+
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/pinned-widgets/{widgetId}/actions/{actionId}/execute",
+      ({ params }) => {
+        if (params.actionId === "act-msg") {
+          return {
+            action_id: "act-msg",
+            message: { bad: 1 },
+            status: "succeeded",
+            widget,
+          };
+        }
+        return {
+          action_id: "act-approve",
+          preview: {
+            action_kind: "send_prompt",
+            payload_preview: { bad: 2 },
+            safety_level: "requires_approval",
+            target_summary: { bad: 1 },
+          },
+          status: "approval_required",
+          widget,
+        };
+      },
+    );
+
+    render(
+      providers(
+        runtime,
+        <LivePanelCard
+          rooms={[]}
+          routines={[]}
+          skills={[]}
+          tenantId="tenant-1"
+          widget={widget}
+        />,
+      ),
+    );
+
+    const runButtons = screen.getAllByRole("button", { name: /Run/i });
+    fireEvent.click(runButtons[0]!);
+    await waitFor(() => expect(runButtons[0]).toBeEnabled());
+    expect(document.body.textContent).not.toContain("[object Object]");
+
+    fireEvent.click(runButtons[1]!);
+    const guardrail = await screen.findByTestId(
+      "live-panel-approval-guardrail-act-approve",
+    );
+    expect(guardrail).toBeTruthy();
+    expect(guardrail).toHaveTextContent("Target: Run approval action");
+    expect(guardrail).not.toHaveTextContent("Preview:");
+    expect(document.body.textContent).not.toContain("[object Object]");
+  });
+
+  it("hides empty approval preview container when target_summary, action label, and payload_preview are all empty or malformed (#3688 P1-3)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const widget = makeLiveWidget({
+      id: "lp-actions-empty-preview",
+      panel_spec: {
+        blocks: [
+          {
+            actions: [
+              {
+                action_kind: "send_prompt",
+                id: "act-empty-preview",
+                label: "",
+                safety_level: "requires_approval",
+              },
+            ],
+            id: "blk-actions-empty",
+            kind: "action_bar",
+            title: "Quick Actions",
+          },
+        ],
+        template_kind: "quick_actions",
+        version: 1,
+      },
+    });
+
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/pinned-widgets/{widgetId}/actions/{actionId}/execute",
+      () => ({
+        action_id: "act-empty-preview",
+        preview: {
+          action_kind: "send_prompt",
+          payload_preview: { bad: 2 },
+          safety_level: "requires_approval",
+          target_summary: { bad: 1 },
+        },
+        status: "approval_required",
+        widget,
+      }),
+    );
+
+    render(
+      providers(
+        runtime,
+        <LivePanelCard
+          rooms={[]}
+          routines={[]}
+          skills={[]}
+          tenantId="tenant-1"
+          widget={widget}
+        />,
+      ),
+    );
+
+    const actionCard = screen.getByTestId(
+      "live-panel-action-act-empty-preview",
+    );
+    fireEvent.click(within(actionCard).getByRole("button", { name: /Run/i }));
+    const guardrail = await screen.findByTestId(
+      "live-panel-approval-guardrail-act-empty-preview",
+    );
+    expect(guardrail).toBeTruthy();
+    expect(
+      screen.queryByTestId("live-panel-approval-preview-act-empty-preview"),
+    ).toBeNull();
+    expect(guardrail).not.toHaveTextContent(/Target:/i);
+    expect(guardrail).not.toHaveTextContent(/Preview:/i);
+    expect(document.body.textContent).not.toContain("[object Object]");
+  });
+
+  it("handles malformed summary_json.briefing days, missing room_ids, and object outline items (#3688 P1-4)", async () => {
+    setTearOffPreviewDelayMsForTest(0);
+    const brokenObj = { toString: null };
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+    const brokenDaysCard = makeWidget({
+      id: "pw-brief-days",
+      summary_json: {
+        briefing: {
+          days: brokenObj as unknown as number,
+          seconds: 60,
+        } as never,
+      },
+      tenant_id: tenantId,
+      title: "Broken Days Briefing",
+    });
+    const missingRoomsCard = makeWidget({
+      id: "pw-brief-rooms",
+      summary_json: {
+        briefing: { days: 3, seconds: 60 } as never,
+      },
+      tenant_id: tenantId,
+      title: "Missing Rooms Briefing",
+    });
+    const badOutlineCard = makeWidget({
+      id: "pw-brief-outline",
+      summary_json: {
+        briefing: { days: 3, room_ids: ["room-1"], seconds: 60 },
+      },
+      tenant_id: tenantId,
+      title: "Bad Outline Briefing",
+    });
+
+    runtime.server
+      .on("GET", "/v0/tenants/{tenantId}/pinned-widgets", () => ({
+        items: [brokenDaysCard, missingRoomsCard, badOutlineCard],
+      }))
+      .on(
+        "POST",
+        "/v0/tenants/{tenantId}/pinned-widgets/{widgetId}/briefing",
+        () => ({
+          outline: [{ bad: 1 }],
+          outline_id: "out_bad",
+        }),
+      )
+      .on("GET", "/v0/tenants/{tenantId}/skill-manifests", () => ({
+        items: [],
+        page: { has_more: false },
+      }))
+      .on("GET", "/v0/tenants/{tenantId}/rooms", () => ({ items: [] }))
+      .on("GET", "/v0/tenants/{tenantId}/routines", () => ({ items: [] }));
+
+    const pageView = render(
+      <MemoryRouter initialEntries={[`/t/${tenantId}/library/pinned-cards`]}>
+        <QueryClientProvider client={createQueryClient()}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <Routes>
+              <Route
+                element={<PinnedWidgetsPage />}
+                path="/t/:tenantId/library/pinned-cards"
+              />
+            </Routes>
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </MemoryRouter>,
+    );
+
+    expect(await screen.findByText("Broken Days Briefing")).toBeTruthy();
+    expect(screen.getByText("Missing Rooms Briefing")).toBeTruthy();
+    expect(document.body.textContent).not.toContain("[object Object]");
+    pageView.unmount();
+
+    const missingRoomsView = render(
+      <QueryClientProvider client={createQueryClient()}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <TearOffCard
+            rooms={[]}
+            source={{ tenantId, widgetId: "pw-brief-rooms" }}
+          />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+    expect(await screen.findByText("Missing Rooms Briefing")).toBeTruthy();
+    missingRoomsView.unmount();
+
+    render(
+      <QueryClientProvider client={createQueryClient()}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <TearOffCard
+            rooms={[]}
+            source={{ tenantId, widgetId: "pw-brief-outline" }}
+          />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+    expect(
+      await screen.findByText(/No other messages in this range/i),
+    ).toBeTruthy();
+    expect(document.body.textContent).not.toContain("[object Object]");
+  });
+
+  it("guards handleToggleTodoDone via persistPendingRef and guards LivePanelShareDialog initial state with safeString (#3688 P2/P3 #2 & #3)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    let patchCount = 0;
+    let workItemReads = 0;
+    let resolvePatch!: () => void;
+    const todoWidget = makeLiveWidget({
+      id: "lp-todo-lock",
+      panel_spec: {
+        blocks: [
+          {
+            id: "blk-todo",
+            items: [
+              {
+                done: false,
+                id: "todo-1",
+                priority: "medium",
+                text: "Ship patch",
+                work_item_id: "wi-1",
+              },
+            ],
+            kind: "todo_list",
+            sync_work_items: true,
+            title: "Tasks",
+          },
+        ],
+        subtitle: { toString: null } as unknown as string,
+        template_kind: "daily_todo",
+        version: 1,
+      },
+      title: { toString: null } as unknown as string,
+    });
+
+    runtime.server
+      .on("PATCH", "/v0/tenants/{tenantId}/pinned-widgets/{widgetId}", () => {
+        patchCount += 1;
+        return new Promise((resolve) => {
+          resolvePatch = () => resolve(todoWidget);
+        });
+      })
+      .on("GET", "/v0/work-items/{workItemId}", () => {
+        workItemReads += 1;
+        return { id: "wi-1", state: "resolved", version: 1 };
+      })
+      .on(
+        "GET",
+        "/v0/tenants/{tenantId}/pinned-widgets/{widgetId}/shares",
+        () => ({ items: [] }),
+      );
+
+    render(
+      providers(
+        runtime,
+        <>
+          <LivePanelCard
+            rooms={[]}
+            routines={[]}
+            skills={[]}
+            tenantId="tenant-1"
+            widget={todoWidget}
+          />
+          <LivePanelShareDialog
+            onClose={() => undefined}
+            open
+            tenantId="tenant-1"
+            widget={todoWidget}
+          />
+        </>,
+      ),
+    );
+
+    const checkbox = screen.getByRole("checkbox", { name: "Ship patch" });
+    fireEvent.click(checkbox);
+    fireEvent.click(checkbox);
+    await waitFor(() => expect(patchCount).toBe(1));
+    expect(workItemReads).toBe(1);
+    resolvePatch();
+
+    expect(screen.getByRole("dialog")).toBeTruthy();
     expect(document.body.textContent).not.toContain("[object Object]");
   });
 });

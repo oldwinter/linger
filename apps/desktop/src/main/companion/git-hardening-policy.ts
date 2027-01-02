@@ -9,7 +9,7 @@ export const UNTRUSTED_GIT_CONFIG_REJECTED_MESSAGE =
 export const DANGEROUS_CONFIG_PROBE_REGEX =
   "^(filter|hook|diff|merge|includeif)\\.|^(core\\.attributesfile|core\\.worktree|include\\.path|alias\\.remote-[^.]*|protocol\\..*\\.allow|remote\\..*\\.(promisor|vcs)|submodule\\..*\\.ignore)$";
 export const PROBE_STATIC_CONFIG_OVERRIDES =
-  "core.fsmonitor=false core.pager=cat core.sshCommand=false core.askPass= core.editor=false core.gitProxy= credential.helper= sequence.editor=false".split(
+  "core.fsmonitor=false core.multiPackIndex=false core.pager=cat core.sshCommand=false core.askPass= core.editor=false core.gitProxy= credential.helper= sequence.editor=false".split(
     " ",
   );
 export const REPO_LOCAL_CONFIG_SCOPES = new Set([
@@ -58,6 +58,7 @@ export function staticHardenedGitConfigPairs(
   return [
     ["core.quotepath", "false"],
     ["core.fsmonitor", "false"],
+    ["core.multiPackIndex", "false"],
     ["core.hooksPath", gitDevNullPath(platform)],
     ["core.excludesFile", gitDevNullPath(platform)],
     ["core.pager", "cat"],

@@ -30,7 +30,7 @@ import {
   statusActionMessages,
 } from "./runtime-status.messages";
 import { extractTeamHubWebOpenSite } from "./teamhub-command";
-import { commandFromActivityEntries } from "./teamhub-error";
+import { commandFromActivityEntries } from "./runtime-activity-command";
 
 const presentations = {
   command: { glyph: CommandLineIcon, label: m.toolCommand },

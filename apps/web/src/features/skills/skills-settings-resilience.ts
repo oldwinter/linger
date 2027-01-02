@@ -17,9 +17,12 @@ import { formatSafeUiError } from "@/lib/safe-error-detail";
 import {
   agentSkillBindingsQueryOptions,
   deleteAgentSkillBinding,
+  normalizeSkillManifests,
   putAgentSkillBinding,
 } from "./skills-queries";
 import { skillsMessages as m } from "./skills.messages";
+
+export { normalizeSkillManifests };
 
 export const isPlainObject = (v: unknown): v is Record<string, unknown> =>
   Boolean(v) && typeof v === "object" && !Array.isArray(v);
@@ -39,42 +42,6 @@ export const finiteNumber = (v: unknown): number =>
  */
 export function safeSkillError(error: unknown, fallback: string): string {
   return formatSafeUiError(error, fallback);
-}
-
-/**
- * Normalizes raw `skill-manifests` entries so null/missing names, versions, or
- * metadata fields never crash `.localeCompare` or JSX rendering.
- */
-export function normalizeSkillManifests(
-  items: unknown,
-): TeamHubSkillManifest[] {
-  if (!Array.isArray(items)) return [];
-  return items.flatMap((entry): TeamHubSkillManifest[] => {
-    if (!isPlainObject(entry)) return [];
-    const skillId = nonEmptyString(entry.skill_id);
-    if (!skillId) return [];
-    const packageName = nonEmptyString(entry.package_name);
-    const name = nonEmptyString(entry.name) ?? packageName ?? skillId;
-    return [
-      {
-        ...entry,
-        access_scope:
-          entry.access_scope === "platform" || entry.access_scope === "owner"
-            ? entry.access_scope
-            : "tenant",
-        availability: entry.availability === "disabled" ? "disabled" : "active",
-        created_at: safeString(entry.created_at),
-        description: safeString(entry.description),
-        file_count: finiteNumber(entry.file_count),
-        manifest_version: safeString(entry.manifest_version),
-        name,
-        package_name: packageName ?? name,
-        package_sha256: safeString(entry.package_sha256),
-        size_bytes: finiteNumber(entry.size_bytes),
-        skill_id: skillId,
-      } as TeamHubSkillManifest,
-    ];
-  });
 }
 
 /**

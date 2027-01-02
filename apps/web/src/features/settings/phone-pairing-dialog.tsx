@@ -13,6 +13,7 @@ import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type { Translate } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
 import { writeClipboardText } from "@/lib/clipboard";
+import { safeString } from "@/lib/payload-records";
 
 import { virtualLanDirectLingerxMessages as vl } from "@/features/remote-relay/virtual-lan-direct-lingerx.messages";
 
@@ -22,6 +23,7 @@ import {
   pairedPhonesQueryOptions,
   pairedPhonesQueryKey,
   phonePairingCodeQueryOptions,
+  PhonePairingPayloadError,
   relayNodesQueryOptions,
   removePairedPhone,
 } from "./phone-queries";
@@ -108,6 +110,7 @@ export function PhonePairingDialog({
   const [copyError, setCopyError] = useState(false);
   const copyTimerRef = useRef<number | null>(null);
   const pairingUri = code.data?.pairing_uri ?? "";
+  const computerName = safeString(code.data?.computer_name).trim();
 
   useEffect(() => {
     setCopiedUri(false);
@@ -175,12 +178,12 @@ export function PhonePairingDialog({
           >
             <Spinner size={20} />
           </p>
-        ) : code.isError ? (
+        ) : code.isError || !code.data ? (
           <div className="flex w-full flex-col items-start gap-3">
             <FormFeedback tone="danger">
               {pairingErrorText(code.error, t)}
             </FormFeedback>
-            {isMobileUnavailable(code.error) ? null : (
+            {code.error && isMobileUnavailable(code.error) ? null : (
               <Button onClick={newCode}>{t(m.newCode)}</Button>
             )}
           </div>
@@ -254,9 +257,11 @@ export function PhonePairingDialog({
                 ) : null}
               </>
             )}
-            <p className="text-center text-foreground">
-              {t(m.computer, { name: code.data.computer_name })}
-            </p>
+            {computerName.length > 0 ? (
+              <p className="text-center text-foreground">
+                {t(m.computer, { name: computerName })}
+              </p>
+            ) : null}
             <p className="text-center text-muted-foreground">{t(m.scanHint)}</p>
             {code.data.relay_url ? null : (
               <div className="w-full">
@@ -364,7 +369,11 @@ function PhoneApproval({
 function useNow(expiresAt: string | undefined) {
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
-    if (!expiresAt || !Number.isFinite(Date.parse(expiresAt))) {
+    if (
+      typeof expiresAt !== "string" ||
+      expiresAt.trim().length === 0 ||
+      !Number.isFinite(Date.parse(expiresAt))
+    ) {
       return undefined;
     }
     const timer = window.setInterval(() => setNow(Date.now()), 1_000);
@@ -377,9 +386,12 @@ function isMobileUnavailable(error: Error) {
   return error instanceof TeamHubError && error.code === "MOBILE_UNAVAILABLE";
 }
 
-function pairingErrorText(error: Error, t: Translate) {
+function pairingErrorText(error: Error | null, t: Translate) {
+  if (!error || error instanceof PhonePairingPayloadError) {
+    return t(m.unreachable);
+  }
   if (isMobileUnavailable(error)) return t(m.mobileUnavailable);
   return error instanceof TeamHubError
     ? teamHubErrorText(error, t)
-    : error.message;
+    : error.message || t(m.unreachable);
 }

@@ -20,6 +20,7 @@ import {
   parseStrictPathPointerString,
   validateWorkspaceGitControlFiles,
 } from "../companion/git-hardening-metadata.js";
+import { resolvePointerPathNoLexicalCollapseAsync } from "../companion/git-hardening-pointer-resolve.js";
 import {
   isHardlinkedRegularFile,
   isValidPreOpenRegularFileIdentity,
@@ -379,10 +380,15 @@ export async function resolveSafeUxV3GitDirs(
   if (!target) {
     throw new Error("Not a valid git directory: invalid .git gitdir pointer");
   }
-  const gitDirCandidate = path.isAbsolute(target)
-    ? target
-    : path.resolve(repoRootReal, target);
-  const realGitDir = await realpath(gitDirCandidate);
+  const resolvedGitDir = await resolvePointerPathNoLexicalCollapseAsync(
+    repoRootReal,
+    target,
+    process.platform,
+  );
+  if (!resolvedGitDir.ok) {
+    throw new Error(`Not a valid git directory: ${resolvedGitDir.reason}`);
+  }
+  const realGitDir = resolvedGitDir.resolvedReal;
   const gitDirInfo = await stat(realGitDir).catch(() => null);
   if (
     !gitDirInfo?.isDirectory() ||
