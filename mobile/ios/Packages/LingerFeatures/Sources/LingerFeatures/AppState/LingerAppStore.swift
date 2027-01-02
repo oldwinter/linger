@@ -1213,11 +1213,18 @@ public final class LingerAppStore {
         willLoadHelpers: Bool = false
     ) async -> ScopeRefreshResult {
         guard !connectingHost else { return ScopeRefreshResult(ownership: nil, completed: false) }
+        let wasLocked = lockController.isLocked
+        if !wasLocked, await enforceDeferredBiometricLockAndSync() {
+            return ScopeRefreshResult(ownership: nil, completed: false)
+        }
         let generation = hubGeneration
         let epoch = workspaceEpoch
         let initialWorkspace = currentWorkspace
         let control = scopes.filter { ["core", "hosts", "discovered", "settings", "diagnostics"].contains($0) }
-        var content = scopes.filter { !control.contains($0) }
+        var content = (lockController.isLocked || core.biometricLocked) ? [] : scopes.filter { !control.contains($0) }
+        if control.isEmpty && content.isEmpty {
+            return ScopeRefreshResult(ownership: nil, completed: false)
+        }
         var reloadHelpers = false
         // Discover cold starts, switches and unlocks without pinning the control
         // read to the outgoing workspace. Never take business data from it.
@@ -2195,12 +2202,18 @@ public final class LingerAppStore {
         await refreshAllScopes(scopes: ["core", "settings"])
     }
 
-    public func triggerLockNow() async {
+    private func applyLockedStateLocally() {
         revokeAttachmentAccess()
         helpersController.invalidateReads()
+        core.biometricLocked = true
+        refreshWidgetSnapshots(showToast: false)
+    }
+
+    public func triggerLockNow() async {
         lockController.lockNow()
         core.prefs.biometricLock = true
-        core.biometricLocked = true
+        applyLockedStateLocally()
+        await liveActivityController.endActivity()
         _ = await bridge.dispatch(
             type: "prefs.setBiometric",
             payload: .object(["enabled": .bool(true)])
@@ -2212,18 +2225,17 @@ public final class LingerAppStore {
     }
 
     /// Synchronously enforces an expired deferred biometric lock before any foreground
-    /// entry point (deep link, APNs tap, shortcut, or `.inactive`) can dispatch into Go core.
+    /// entry point (deep link, APNs tap, shortcut, share, or `.inactive`) can dispatch into Go core.
     @discardableResult
     public func enforceDeferredBiometricLockIfNeeded() -> Bool {
         let locked = lockController.enforceTimeoutIfNeeded()
         guard locked else { return false }
         let needsCoreSync = !core.biometricLocked || workspaceLease != nil || !attachmentDownloads.transfers.isEmpty
-        revokeAttachmentAccess()
-        helpersController.invalidateReads()
-        core.biometricLocked = true
+        applyLockedStateLocally()
         if needsCoreSync {
             Task { [weak self] in
                 guard let self else { return }
+                await self.liveActivityController.endActivity()
                 _ = await self.bridge.dispatch(
                     type: "lifecycle.setBiometricLocked",
                     payload: .object(["locked": .bool(true)])
@@ -2238,10 +2250,9 @@ public final class LingerAppStore {
         let locked = lockController.enforceTimeoutIfNeeded()
         guard locked else { return false }
         let needsCoreSync = !core.biometricLocked || workspaceLease != nil || !attachmentDownloads.transfers.isEmpty
-        revokeAttachmentAccess()
-        helpersController.invalidateReads()
-        core.biometricLocked = true
+        applyLockedStateLocally()
         if needsCoreSync {
+            await liveActivityController.endActivity()
             _ = await bridge.dispatch(
                 type: "lifecycle.setBiometricLocked",
                 payload: .object(["locked": .bool(true)])
@@ -2254,13 +2265,12 @@ public final class LingerAppStore {
         let wasCoreLocked = core.biometricLocked
         let shouldAutoUnlock = lockController.handleScenePhase(phase)
         if lockController.isLocked {
-            revokeAttachmentAccess()
-            helpersController.invalidateReads()
-            core.biometricLocked = true
+            applyLockedStateLocally()
         }
         switch phase {
         case .inactive:
             if lockController.isLocked && !wasCoreLocked {
+                await liveActivityController.endActivity()
                 _ = await bridge.dispatch(
                     type: "lifecycle.setBiometricLocked",
                     payload: .object(["locked": .bool(true)])
@@ -2280,9 +2290,8 @@ public final class LingerAppStore {
             )
             if suspendResp.data?.objectValue?["biometric_locked"]?.boolValue == true {
                 lockController.lockNow()
-                revokeAttachmentAccess()
-                helpersController.invalidateReads()
-                core.biometricLocked = true
+                applyLockedStateLocally()
+                await liveActivityController.endActivity()
             }
         case .active:
             attachmentDownloads.enterForeground()
@@ -2570,8 +2579,16 @@ public final class LingerAppStore {
             let stream = await self.bridge.eventStream()
             for await envelope in stream {
                 if Task.isCancelled { break }
+                let wasLocked = self.lockController.isLocked
+                let lockedNow = await self.enforceDeferredBiometricLockAndSync()
+                let newlyLocked = !wasLocked && lockedNow
+                let isLockedNow = lockedNow || self.lockController.isLocked || self.core.biometricLocked
                 switch envelope.type {
                 case "snapshot.changed":
+                    if newlyLocked || isLockedNow {
+                        self.refreshWidgetSnapshots(showToast: false)
+                        continue
+                    }
                     let generation = self.hubGeneration
                     let legacyDirty = envelope.data?.objectValue?["dirty"]?.arrayValue?.compactMap(\.stringValue) ?? []
                     let helpersDirty = envelope.dirty?.contains("helpers") == true || legacyDirty.contains("helpers")
@@ -2591,15 +2608,24 @@ public final class LingerAppStore {
                     await self.handleWave7DirtyScopes(legacyDirty)
                 case "attachment.progress":
                     if let progress = try? envelope.data?.decode(AttachmentProgress.self) {
-                        self.attachmentDownloads.accept(progress, store: self)
+                        if !isLockedNow || progress.code == "BIOMETRIC_LOCKED" {
+                            self.attachmentDownloads.accept(progress, store: self)
+                        }
                     }
                 case "terminals.output":
+                    if isLockedNow { continue }
                     self.handleWave7TerminalOutputEvent(envelope.data)
                 case "message.retracted":
+                    if isLockedNow { continue }
                     self.handleMessageRetractedEvent(envelope.data)
                 case "edge.stream":
+                    if isLockedNow { continue }
                     self.handleEdgeStreamEvent(envelope.data)
                 case "route.changed":
+                    if newlyLocked || isLockedNow {
+                        self.refreshWidgetSnapshots(showToast: false)
+                        continue
+                    }
                     if let ev = try? envelope.data?.decode(RouteEventDTO.self),
                        ev.kind == "upgrade",
                        ev.reason == "try_lan_upgrade"
@@ -2610,6 +2636,7 @@ public final class LingerAppStore {
                     }
                     await self.refreshAllScopes(scopes: ["core", "settings"])
                 case "nav.replace":
+                    if isLockedNow { continue }
                     if let path = envelope.data?.objectValue?["path"]?.stringValue, path == "/more/connect" {
                         self.route = .connect
                     } else if let tabIdx = envelope.data?.objectValue?["tab"]?.intValue,
@@ -2619,6 +2646,7 @@ public final class LingerAppStore {
                         self.route = .main(tab)
                     }
                 default:
+                    if isLockedNow { continue }
                     self.diagnostics = await self.bridge.diagnostics()
                 }
             }

@@ -80,9 +80,24 @@ private actor AttachmentBridge: CoreBridgeClient {
         XCTFail("The bridge did not receive the request")
     }
 
+    private var eventContinuation: AsyncStream<EventEnvelopeDTO>.Continuation?
+    private var streamEvents = false
+
+    func enableEventStream() { streamEvents = true }
+    func emitEvent(_ envelope: EventEnvelopeDTO) { eventContinuation?.yield(envelope) }
+    func finishEventStream() {
+        eventContinuation?.finish()
+        eventContinuation = nil
+    }
+
     func start(config: StartConfigDTO) async throws {}
     func stop() async -> Int32 { 0 }
-    func eventStream() async -> AsyncStream<EventEnvelopeDTO> { AsyncStream { $0.finish() } }
+    func eventStream() async -> AsyncStream<EventEnvelopeDTO> {
+        guard streamEvents else { return AsyncStream { $0.finish() } }
+        let (stream, cont) = AsyncStream.makeStream(of: EventEnvelopeDTO.self)
+        eventContinuation = cont
+        return stream
+    }
     func diagnostics() async -> CoreBridgeDiagnostics { CoreBridgeDiagnostics() }
 
     func snapshot(scopes: [String], roomId: String?, runId: String?, sinceRev: UInt64) async -> SnapshotResponseDTO {
@@ -2202,6 +2217,230 @@ final class AttachmentDownloadsTests: XCTestCase {
                 requests.contains(where: { forbiddenTypes.contains($0.type) }),
                 "Entry point \(entry) leaked privileged dispatch before unlock: \(requests.map(\.type))"
             )
+        }
+    }
+
+    private func makeExpiredDeferredLockStore(
+        enableEventStream: Bool = false
+    ) async throws -> (
+        store: LingerAppStore,
+        bridge: AttachmentBridge,
+        workspace: WorkspaceLease,
+        probe: BackgroundProbe,
+        advanceClock: (TimeInterval) -> Void
+    ) {
+        var nowSeconds: TimeInterval = 500.0
+        let bridge = AttachmentBridge()
+        await bridge.replyToStops(with: "DOWNLOAD_NOT_FOUND")
+        if enableEventStream {
+            await bridge.enableEventStream()
+        }
+        let store = LingerAppStore(
+            bridge: bridge,
+            launchConfig: LaunchConfiguration(demoMode: false),
+            modeStorage: InMemoryKeyValueStorage(),
+            hadPriorCoreDataDirectory: false,
+            lockStorage: InMemoryKeyValueStorage(),
+            draftsSecretStore: InMemorySecretStore(),
+            lockMonotonicNow: { nowSeconds }
+        )
+        await store.ensureStarted(systemDark: false)
+        var core = CoreScopeDTO(
+            activeHost: HostProfileDTO(id: "studio", accountId: "user", tenantId: "team"),
+            phase: "connected", online: true, tenantId: "team",
+            identity: CurrentIdentityDTO(account: AccountRefDTO(id: "user"))
+        )
+        core.workspaceScope = "alpha"
+        core.workspaceGeneration = 7
+        core.workspaceVerified = true
+        store.core = core
+        store.workspaceLease = core.makeWorkspace()
+        store.liveScope = LiveScopeDTO(activeRuns: [
+            RoomRunStatusDTO(runId: "run_secret", roomId: "room_secret", visibilityTitle: "Confidential Payroll Review"),
+        ])
+        store.refreshWidgetSnapshots(showToast: false)
+        XCTAssertEqual(
+            store.widgetSnapshotStore.readWorkspaceSnapshot()?.activeTasks.first?.title,
+            "Confidential Payroll Review"
+        )
+
+        let workspace = try XCTUnwrap(store.attachmentWorkspace)
+        let dlTask = try XCTUnwrap(store.attachmentDownloads.send(.download, file: file, workspace: workspace, store: store))
+        await dlTask.value
+        store.attachmentDownloads.accept(event("downloading"), store: store)
+
+        let probe = BackgroundProbe()
+        probe.start(store.attachmentDownloads, store: store)
+
+        store.lockController.isEnabled = true
+        store.lockController.timeout = .oneMinute
+        await store.handleScenePhase(.background)
+        XCTAssertFalse(store.lockController.isLocked)
+        XCTAssertFalse(store.core.biometricLocked)
+        return (store, bridge, workspace, probe, { delta in nowSeconds += delta })
+    }
+
+    func testSilentAPNsBackgroundMessageEnforcesExpiredDeferredLockAndClearsWidgets() async throws {
+        let (store, bridge, workspace, probe, advanceClock) = try await makeExpiredDeferredLockStore()
+        defer { store.widgetSnapshotStore.clearAllSnapshots() }
+
+        advanceClock(65.0)
+        let payload = NotificationRoutePayload(
+            category: .general,
+            hostId: "studio",
+            roomId: "room_secret",
+            eventId: "ev_bg_silent"
+        )
+        await store.apnsManager.handleRemoteNotificationPayload(payload)
+
+        XCTAssertTrue(store.lockController.isLocked)
+        XCTAssertTrue(store.core.biometricLocked)
+        XCTAssertFalse(workspace.isCurrent)
+        XCTAssertNil(store.workspaceLease)
+        XCTAssertTrue(store.attachmentDownloads.transfers.isEmpty)
+        XCTAssertEqual(probe.ended, [probe.token])
+        XCTAssertNil(store.widgetSnapshotStore.readWorkspaceSnapshot())
+        XCTAssertNil(store.widgetSnapshotStore.readPinnedCardsSnapshot())
+
+        let requests = await bridge.requests
+        XCTAssertTrue(
+            requests.contains(where: { $0.type == "lifecycle.setBiometricLocked" && $0.payload?.objectValue?["locked"] == .bool(true) })
+        )
+        XCTAssertFalse(requests.contains(where: { $0.type == "push.messageReceived" }))
+    }
+
+    func testBackgroundTokenRefreshEventLoopAndShareEnforceExpiredDeferredLock() async throws {
+        // 1. onTokenReady (didRegisterDeviceToken) after expired deferred lock.
+        do {
+            let (store, bridge, workspace, probe, advanceClock) = try await makeExpiredDeferredLockStore()
+            defer { store.widgetSnapshotStore.clearAllSnapshots() }
+            advanceClock(65.0)
+            store.apnsManager.didRegisterDeviceToken(Data([0xDE, 0xAD, 0xBE, 0xEF]))
+            for _ in 0..<40 {
+                if store.lockController.isLocked { break }
+                try await Task.sleep(for: .milliseconds(5))
+            }
+            XCTAssertTrue(store.lockController.isLocked)
+            XCTAssertTrue(store.core.biometricLocked)
+            XCTAssertFalse(workspace.isCurrent)
+            XCTAssertEqual(probe.ended, [probe.token])
+            XCTAssertNil(store.widgetSnapshotStore.readWorkspaceSnapshot())
+            let requests = await bridge.requests
+            XCTAssertTrue(
+                requests.contains(where: { $0.type == "lifecycle.setBiometricLocked" && $0.payload?.objectValue?["locked"] == .bool(true) })
+            )
+            XCTAssertFalse(requests.contains(where: { $0.type == "push.tokenRefreshed" }))
+        }
+
+        // 2. performRefreshAllScopes after expired deferred lock performs zero snapshot fetches.
+        do {
+            let (store, bridge, workspace, probe, advanceClock) = try await makeExpiredDeferredLockStore()
+            defer { store.widgetSnapshotStore.clearAllSnapshots() }
+            let snapshotsBefore = await bridge.snapshots.count
+            advanceClock(65.0)
+            let result = await store.performRefreshAllScopes(scopes: ["core", "rooms", "live"])
+            XCTAssertFalse(result.completed)
+            XCTAssertNil(result.ownership)
+            XCTAssertTrue(store.lockController.isLocked)
+            XCTAssertTrue(store.core.biometricLocked)
+            XCTAssertFalse(workspace.isCurrent)
+            XCTAssertEqual(probe.ended, [probe.token])
+            XCTAssertNil(store.widgetSnapshotStore.readWorkspaceSnapshot())
+            let snapshotsAfter = await bridge.snapshots.count
+            XCTAssertEqual(snapshotsAfter, snapshotsBefore)
+            let requests = await bridge.requests
+            XCTAssertTrue(
+                requests.contains(where: { $0.type == "lifecycle.setBiometricLocked" && $0.payload?.objectValue?["locked"] == .bool(true) })
+            )
+        }
+
+        // 3. startEventLoop receiving snapshot.changed and attachment.progress after expired deferred lock.
+        for eventType in ["snapshot.changed", "attachment.progress"] {
+            let (store, bridge, workspace, probe, advanceClock) = try await makeExpiredDeferredLockStore(enableEventStream: true)
+            defer {
+                store.widgetSnapshotStore.clearAllSnapshots()
+                Task { await bridge.finishEventStream() }
+            }
+            let snapshotsBefore = await bridge.snapshots.count
+            advanceClock(65.0)
+            if eventType == "snapshot.changed" {
+                await bridge.emitEvent(EventEnvelopeDTO(type: "snapshot.changed", dirty: ["core", "rooms", "live"]))
+            } else {
+                await bridge.emitEvent(
+                    EventEnvelopeDTO(
+                        type: "attachment.progress",
+                        data: .object([
+                            "workspace_scope": .string("alpha"),
+                            "workspace_generation": .integer(7),
+                            "download_id": .integer(1),
+                            "document_version_id": .string("v1"),
+                            "state": .string("downloading"),
+                            "downloaded_bytes": .integer(90),
+                            "total_bytes": .integer(100),
+                            "percent": .integer(90),
+                            "cache_hit": .bool(false),
+                        ])
+                    )
+                )
+            }
+            for _ in 0..<40 {
+                let reqs = await bridge.requests
+                if store.lockController.isLocked && reqs.contains(where: { $0.type == "lifecycle.setBiometricLocked" }) {
+                    break
+                }
+                try await Task.sleep(for: .milliseconds(5))
+            }
+            XCTAssertTrue(store.lockController.isLocked, eventType)
+            XCTAssertTrue(store.core.biometricLocked, eventType)
+            XCTAssertFalse(workspace.isCurrent, eventType)
+            XCTAssertTrue(store.attachmentDownloads.transfers.isEmpty, eventType)
+            XCTAssertEqual(probe.ended, [probe.token], eventType)
+            XCTAssertNil(store.widgetSnapshotStore.readWorkspaceSnapshot(), eventType)
+            let snapshotsAfter = await bridge.snapshots.count
+            XCTAssertEqual(snapshotsAfter, snapshotsBefore, eventType)
+        }
+
+        // 4. handleIncomingShareDeepLink after expired deferred lock locks, clears widgets, and withholds pendingSharePayload.
+        do {
+            let (store, bridge, workspace, probe, advanceClock) = try await makeExpiredDeferredLockStore()
+            defer {
+                store.widgetSnapshotStore.clearAllSnapshots()
+                store.shareHandoffStore.purgeAll()
+            }
+            advanceClock(65.0)
+            store.handleIncomingShareDeepLink("lingerx://share?title=PrivateNote&text=SensitiveBody")
+            for _ in 0..<40 {
+                let reqs = await bridge.requests
+                if reqs.contains(where: { $0.type == "lifecycle.setBiometricLocked" && $0.payload?.objectValue?["locked"] == .bool(true) }) {
+                    break
+                }
+                try await Task.sleep(for: .milliseconds(5))
+            }
+            XCTAssertTrue(store.lockController.isLocked)
+            XCTAssertTrue(store.core.biometricLocked)
+            XCTAssertFalse(workspace.isCurrent)
+            XCTAssertEqual(probe.ended, [probe.token])
+            XCTAssertNil(store.pendingSharePayload)
+            XCTAssertNil(store.widgetSnapshotStore.readWorkspaceSnapshot())
+        }
+    }
+
+    func testNonFiniteElapsedTimeFailsClosedInAppLockController() {
+        for anomalousNow in [Double.nan, Double.infinity, -Double.infinity] {
+            var clock: TimeInterval = 1_000.0
+            let controller = AppLockController(
+                authenticator: MockBiometricAuthenticator(),
+                storage: InMemoryKeyValueStorage(),
+                monotonicNow: { clock },
+                initiallyEnabled: true,
+                initiallyLocked: false
+            )
+            controller.timeout = .fifteenMinutes
+            XCTAssertFalse(controller.handleScenePhase(.background))
+            clock = anomalousNow
+            XCTAssertTrue(controller.enforceTimeoutIfNeeded(), "Expected non-finite \(anomalousNow) to fail closed")
+            XCTAssertTrue(controller.isLocked)
+            XCTAssertTrue(controller.isPrivacyShieldVisible)
         }
     }
 

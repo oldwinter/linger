@@ -299,7 +299,7 @@ public final class AppLockController {
             return false
         }
         let elapsed = monotonicNow() - startedAt
-        if elapsed < 0 || elapsed >= timeout.seconds {
+        if !elapsed.isFinite || elapsed < 0 || elapsed >= timeout.seconds {
             isLocked = true
             isPrivacyShieldVisible = true
             backgroundedAt = nil
