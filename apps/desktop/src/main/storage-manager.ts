@@ -30,6 +30,10 @@ import {
   fetchDaemonHistoryReclaimPreview,
   updateDaemonHistoryReclaimPolicy,
 } from "./storage-history-reclaim-lingerx.js";
+import {
+  cleanupConfinedLogDirectory,
+  verifyConfinedLogDirectoryPath,
+} from "./storage-manager-log-cleanup.js";
 import { LOCAL_INSTANCE } from "./modules.js";
 import type {
   UpdaterScanBudget,
@@ -193,69 +197,6 @@ function utcTodayYmd(nowMs: number): string {
   return new Date(nowMs).toISOString().slice(0, 10).replaceAll("-", "");
 }
 
-function isCaseInsensitivePlatform(platform: NodeJS.Platform): boolean {
-  return platform === "darwin" || platform === "win32";
-}
-
-function isPathStrictlyInside(
-  parentReal: string,
-  childReal: string,
-  platform: NodeJS.Platform,
-): boolean {
-  const pathImpl = platform === "win32" ? path.win32 : path.posix;
-  const normParent = pathImpl.normalize(parentReal);
-  const normChild = pathImpl.normalize(childReal);
-  const cmpParent = isCaseInsensitivePlatform(platform)
-    ? normParent.toLowerCase()
-    : normParent;
-  const cmpChild = isCaseInsensitivePlatform(platform)
-    ? normChild.toLowerCase()
-    : normChild;
-  const rel = pathImpl.relative(cmpParent, cmpChild);
-  if (rel === "" || rel === "..") return false;
-  if (rel.startsWith(`..${pathImpl.sep}`) || pathImpl.isAbsolute(rel)) {
-    return false;
-  }
-  return true;
-}
-
-async function verifyContainedRealDirectory(
-  baseDir: string,
-  targetDir: string,
-  platform: NodeJS.Platform,
-): Promise<
-  { ok: true; realTarget: string } | { ok: false; missing?: boolean }
-> {
-  let baseReal: string;
-  try {
-    baseReal = await fs.realpath(baseDir);
-  } catch {
-    return { ok: false };
-  }
-  let targetLstat;
-  try {
-    targetLstat = await fs.lstat(targetDir);
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
-      return { ok: false, missing: true };
-    }
-    return { ok: false };
-  }
-  if (targetLstat.isSymbolicLink() || !targetLstat.isDirectory()) {
-    return { ok: false };
-  }
-  let targetReal: string;
-  try {
-    targetReal = await fs.realpath(targetDir);
-  } catch {
-    return { ok: false };
-  }
-  if (!isPathStrictlyInside(baseReal, targetReal, platform)) {
-    return { ok: false };
-  }
-  return { ok: true, realTarget: targetReal };
-}
-
 /**
  * Scans a directory subtree using batched `fs.opendir` and `lstat` (never
  * following symlinks) while charging a single shared global entry/time budget.
@@ -413,7 +354,7 @@ async function listCleanableFilesInDir(
   readonly skippedActive: number;
   readonly truncated: boolean;
 }> {
-  const verified = await verifyContainedRealDirectory(
+  const verified = await verifyConfinedLogDirectoryPath(
     baseDir,
     targetDir,
     platform,
@@ -445,7 +386,7 @@ async function listCleanableFilesInDir(
       const childPath = path.join(verified.realTarget, dirent.name);
       let info;
       try {
-        info = await fs.lstat(childPath);
+        info = await fs.lstat(childPath, { bigint: true });
       } catch {
         continue;
       }
@@ -453,7 +394,13 @@ async function listCleanableFilesInDir(
         continue;
       }
       if (matcher(dirent.name)) {
-        files.push({ filePath: childPath, size: info.size });
+        if (
+          info.nlink === 1n &&
+          info.size >= 0n &&
+          info.size <= BigInt(Number.MAX_SAFE_INTEGER)
+        ) {
+          files.push({ filePath: childPath, size: Number(info.size) });
+        }
       } else {
         skippedActive += 1;
       }
@@ -1686,35 +1633,19 @@ export class StorageManagerBridge {
     for (const target of logTargets) {
       const before = await scanTreeSafe(target.dir, measureBudget(), this.#now);
       beforeBytes += before.bytes;
-      if (!before.exists) continue;
+      if (!before.exists || before.isSymlink) continue;
 
-      const listed = await listCleanableFilesInDir(
-        target.baseDir,
-        target.dir,
-        this.#platform,
-        target.matcher,
-      );
-      skippedActiveItems += listed.skippedActive;
-      skippedItems += listed.skippedActive;
-
-      for (const item of listed.files) {
-        try {
-          const info = await fs.lstat(item.filePath);
-          if (info.isSymbolicLink() || !info.isFile()) {
-            skippedItems += 1;
-            continue;
-          }
-          const size = info.size;
-          await fs.unlink(item.filePath);
-          cleanedItems += 1;
-          confirmedFreedBytes += size;
-        } catch (err) {
-          if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") {
-            skippedItems += 1;
-            errors.push(err instanceof Error ? err.message : String(err));
-          }
-        }
-      }
+      const cleaned = await cleanupConfinedLogDirectory({
+        baseDir: target.baseDir,
+        targetDir: target.dir,
+        platform: this.#platform,
+        matcher: target.matcher,
+      });
+      cleanedItems += cleaned.cleanedItems;
+      confirmedFreedBytes += cleaned.freedBytes;
+      skippedItems += cleaned.skippedItems;
+      skippedActiveItems += cleaned.skippedActiveItems;
+      errors.push(...cleaned.errors);
 
       const after = await scanTreeSafe(target.dir, measureBudget(), this.#now);
       afterBytes += after.bytes;

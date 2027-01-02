@@ -1,14 +1,13 @@
-import { constants } from "node:fs";
-import { lstat, open, realpath } from "node:fs/promises";
+import { lstat, realpath } from "node:fs/promises";
 import path from "node:path";
 import type { NativeImage } from "electron";
 import type { LocalImagePreview } from "../shared/api.js";
 import {
   isHardlinkedRegularFile,
-  isValidOpenedRegularFileIdentity,
   isValidPreOpenRegularFileIdentity,
-  validateBigIntFileSize,
+  readConfinedRegularFileAsync,
 } from "./companion/workspace-path-guard.js";
+import { normalizePlatformPath } from "./local-models-storage.js";
 
 const maxBytes = 10 * 1024 * 1024;
 const maxEdge = 640;
@@ -80,8 +79,9 @@ function contains(root: string, file: string) {
 }
 
 async function readImage(rawPath: string, roots: readonly string[]) {
-  const file = await realpath(rawPath);
-  if (!roots.some((root) => contains(root, file))) return null;
+  const file = normalizePlatformPath(await realpath(rawPath), process.platform);
+  const matchedRoot = roots.find((root) => contains(root, file));
+  if (!matchedRoot) return null;
   const info = await lstat(file, { bigint: true });
   if (
     isHardlinkedRegularFile(info) ||
@@ -91,31 +91,19 @@ async function readImage(rawPath: string, roots: readonly string[]) {
   ) {
     return null;
   }
-  const openFlags =
-    constants.O_RDONLY |
-    (typeof constants.O_NOFOLLOW === "number" ? constants.O_NOFOLLOW : 0) |
-    (typeof constants.O_NONBLOCK === "number" ? constants.O_NONBLOCK : 0);
-  const handle = await open(file, openFlags);
-  try {
-    const actual = await handle.stat({ bigint: true });
-    if (
-      !isValidOpenedRegularFileIdentity(info, actual) ||
-      actual.size !== info.size ||
-      (await realpath(file)) !== file
-    ) {
-      return null;
-    }
-    const sizeCheck = validateBigIntFileSize(actual.size);
-    if (!sizeCheck.ok) return null;
-    // Bound the read even if another process appends to the open file.
-    const data = Buffer.alloc(sizeCheck.sizeBytes + 1);
-    const { bytesRead } = await handle.read(data, 0, data.length, 0);
-    return bytesRead === sizeCheck.sizeBytes
-      ? data.subarray(0, bytesRead)
-      : null;
-  } finally {
-    await handle.close();
+  const result = await readConfinedRegularFileAsync(file, maxBytes, {
+    rootReal: matchedRoot,
+    enforceWorkspaceSensitivity: false,
+  });
+  if (
+    !result.ok ||
+    result.sizeBytes < 1 ||
+    result.sizeBytes > maxBytes ||
+    result.bytes.byteLength !== result.sizeBytes
+  ) {
+    return null;
   }
+  return result.bytes;
 }
 
 export async function previewLocalImage(
