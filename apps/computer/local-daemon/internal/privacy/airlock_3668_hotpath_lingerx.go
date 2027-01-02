@@ -1,13 +1,16 @@
 package privacy
 
 import (
+	"errors"
 	"io"
+	"math"
 	"strings"
 )
 
 const (
-	byteMaskMinBytes3668       = 2048
-	maxBoundedPreallocBody3668 = 2 * 1024 * 1024
+	byteMaskMinBytes3668        = 2048
+	initialBoundedReadCap3668   = 8 * 1024
+	defaultUnknownLengthCap3668 = 512
 
 	cleanASCIIInvLo3668 uint64 = ((uint64(1) << 32) - 1) &^ ((uint64(1) << '\t') | (uint64(1) << '\n') | (uint64(1) << '\r'))
 	cleanASCIIInvHi3668 uint64 = uint64(1) << 63
@@ -177,55 +180,104 @@ func (m *bytePresenceMask3668) hasAnyMixedDelim() bool {
 	return (m[0]&mixedDelimPrefilterLo3668) != 0 || (m[1]&mixedDelimPrefilterHi3668) != 0
 }
 
-// readBoundedRequestBody3668 reads at most maxPayloadBytes+1 bytes from body,
-// pre-sizing the slice from contentLength (capped to prevent spoofed-header OOM)
-// to eliminate repeated geometric io.ReadAll reallocations on large requests.
+// boundedPayloadReadLimit3668 computes the overflow-safe io.LimitReader bound
+// required to detect payloads exceeding maxPayloadBytes without signed int64 wrap.
+func boundedPayloadReadLimit3668(maxPayloadBytes int64) int64 {
+	if maxPayloadBytes < 0 {
+		return 0
+	}
+	if maxPayloadBytes == math.MaxInt64 {
+		return math.MaxInt64
+	}
+	return maxPayloadBytes + 1
+}
+
+// readBoundedRequestBody3668 reads at most maxPayloadBytes+1 bytes from body
+// (clamped to math.MaxInt64) using bounded progressive buffer growth so neither
+// signed int64 overflow nor spoofed large Content-Length headers can panic or
+// trigger eager heap amplification before real bytes arrive.
 func readBoundedRequestBody3668(body io.Reader, contentLength, maxPayloadBytes int64) ([]byte, error) {
-	limit := maxPayloadBytes + 1
-	lr := io.LimitReader(body, limit)
+	limit := boundedPayloadReadLimit3668(maxPayloadBytes)
+	if limit == 0 || body == nil {
+		return []byte{}, nil
+	}
+	const maxSliceCap = int64(math.MaxInt)
+	maxAllowedCap := min(limit, maxSliceCap)
+
+	var (
+		initCap   int64
+		targetCap int64
+	)
 	if contentLength <= 0 {
-		return io.ReadAll(lr)
+		initCap = min(int64(defaultUnknownLengthCap3668), maxAllowedCap)
+	} else {
+		clPlusOne := int64(math.MaxInt64)
+		if contentLength < math.MaxInt64 {
+			clPlusOne = contentLength + 1
+		}
+		initCap = min(clPlusOne, int64(initialBoundedReadCap3668), maxAllowedCap)
+		if clPlusOne <= maxAllowedCap {
+			targetCap = clPlusOne
+		}
 	}
-	prealloc := contentLength + 1
-	if prealloc > limit {
-		prealloc = limit
-	}
-	if prealloc > maxBoundedPreallocBody3668+1 {
-		prealloc = maxBoundedPreallocBody3668 + 1
-	}
-	buf := make([]byte, 0, int(prealloc))
+
+	lr := io.LimitedReader{R: body, N: limit}
+	buf := make([]byte, 0, int(initCap))
 	for {
 		if len(buf) == cap(buf) {
-			nextCap := cap(buf) * 2
-			if int64(nextCap) > limit {
-				nextCap = int(limit)
+			if int64(len(buf)) >= maxSliceCap {
+				return buf, io.ErrShortBuffer
 			}
-			if nextCap <= cap(buf) {
-				// Already at limit; probe 1 byte via LimitReader to verify EOF.
-				var extra [1]byte
-				n, err := lr.Read(extra[:])
-				if n > 0 {
-					buf = append(buf, extra[:n]...)
-				}
-				if err == io.EOF {
+			// Probe 1 byte on the stack before growing so streams ending or
+			// failing at an exact buffer boundary never trigger an extra allocation.
+			var probe [1]byte
+			pn, perr := lr.Read(probe[:])
+			if pn == 0 {
+				if errors.Is(perr, io.EOF) {
 					return buf, nil
 				}
-				if err != nil {
-					return buf, err
+				if perr != nil {
+					return buf, perr
 				}
-				return buf, nil
+				continue
 			}
-			grown := make([]byte, len(buf), nextCap)
+			if perr != nil || int64(len(buf))+1 >= limit {
+				grown := make([]byte, len(buf)+1)
+				copy(grown, buf)
+				grown[len(buf)] = probe[0]
+				if errors.Is(perr, io.EOF) {
+					return grown, nil
+				}
+				return grown, perr
+			}
+			curCap := int64(cap(buf))
+			var nextCap int64
+			if curCap > maxAllowedCap/2 {
+				nextCap = maxAllowedCap
+			} else {
+				nextCap = curCap * 2
+			}
+			if targetCap > curCap && nextCap > targetCap {
+				nextCap = targetCap
+			}
+			if nextCap <= curCap {
+				return buf, io.ErrShortBuffer
+			}
+			grown := make([]byte, len(buf)+1, int(nextCap))
 			copy(grown, buf)
+			grown[len(buf)] = probe[0]
 			buf = grown
 		}
 		n, err := lr.Read(buf[len(buf):cap(buf)])
 		buf = buf[:len(buf)+n]
-		if err == io.EOF {
+		if errors.Is(err, io.EOF) {
 			return buf, nil
 		}
 		if err != nil {
 			return buf, err
+		}
+		if int64(len(buf)) >= limit {
+			return buf, nil
 		}
 	}
 }
