@@ -871,15 +871,8 @@ export function resolveDiffAddedLines(rootDir, baseRef, opts = {}) {
   }
 
   const diffArgs = opts.head
-    ? [
-        "diff",
-        "-U0",
-        "--no-renames",
-        "--diff-filter=ACMR",
-        mergeBase,
-        opts.head,
-      ]
-    : ["diff", "-U0", "--no-renames", "--diff-filter=ACMR", mergeBase];
+    ? ["diff", "-U0", "-M", "--diff-filter=ACMR", mergeBase, opts.head]
+    : ["diff", "-U0", "-M", "--diff-filter=ACMR", mergeBase];
   const diffText = runGit(diffArgs);
   const addedByFile = parseUnifiedDiffAddedLines(diffText);
 

@@ -47,7 +47,7 @@ const GIT_BASE_ARGS = [
   "core.excludesFile=",
 ];
 const CLI_USAGE =
-  "Usage: node scripts/file-size-ratchet.mjs [--check | --prune | --update [--allow-increase]] [--root <dir>] [--baseline <path>] [--json]\n";
+  "Usage: node scripts/file-size-ratchet.mjs [--check [--base <ref> [--head <ref>]] [--strict-all] | --prune | --update [--allow-increase]] [--root <dir>] [--baseline <path>] [--json]\n";
 
 export const compareCodepoint = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
 const isObj = (v) => Boolean(v) && typeof v === "object" && !Array.isArray(v);
@@ -622,7 +622,134 @@ export function scanProductionFiles(rootDir, { scanMode = "auto" } = {}) {
   };
 }
 
-export function evaluateFileSizeRatchet(scannedFiles, rawBaseline) {
+export function resolveTouchedFiles(
+  rootDir,
+  baseRef,
+  { head = null, gitExec = null } = {},
+) {
+  const cleanedBase = String(baseRef ?? "").trim();
+  if (!cleanedBase) {
+    throw new Error("--base requires a non-empty git ref");
+  }
+  const runGit =
+    gitExec ??
+    ((args) =>
+      execFileSync("git", [...GIT_BASE_ARGS, ...args], {
+        cwd: rootDir,
+        encoding: "utf8",
+        env: buildIsolatedGitEnv(process.env),
+        stdio: ["ignore", "pipe", "pipe"],
+        maxBuffer: 64 * 1024 * 1024,
+      }));
+
+  const targetHead = head ? String(head).trim() : "HEAD";
+  let headSha;
+  let mergeBase;
+  try {
+    headSha = runGit([
+      "rev-parse",
+      "--verify",
+      `${targetHead}^{commit}`,
+    ]).trim();
+    mergeBase = runGit([
+      "merge-base",
+      `${cleanedBase}^{commit}`,
+      `${headSha}^{commit}`,
+    ]).trim();
+  } catch (err) {
+    throw new Error(
+      `Failed to resolve git merge-base for --base "${cleanedBase}" (head "${targetHead}"): ${errMsg(err)}`,
+      { cause: err },
+    );
+  }
+  if (!mergeBase) {
+    throw new Error(
+      `Unable to resolve git merge-base for --base "${cleanedBase}" (head "${targetHead}")`,
+    );
+  }
+
+  const diffArgs = head
+    ? [
+        "diff",
+        "-M",
+        "--name-only",
+        "--diff-filter=ACMR",
+        "-z",
+        mergeBase,
+        headSha,
+      ]
+    : ["diff", "-M", "--name-only", "--diff-filter=ACMR", "-z", mergeBase];
+  let diffRaw;
+  try {
+    diffRaw = runGit(diffArgs);
+  } catch (err) {
+    throw new Error(
+      `Failed to compute changed files from --base "${cleanedBase}": ${errMsg(err)}`,
+      { cause: err },
+    );
+  }
+
+  const touchedFiles = new Set();
+  for (const raw of diffRaw.split("\0")) {
+    const rel = normalizeRepoPath(raw);
+    if (rel) touchedFiles.add(rel);
+  }
+
+  if (!head) {
+    let untrackedRaw;
+    try {
+      untrackedRaw = runGit([
+        "ls-files",
+        "-z",
+        "--others",
+        "--exclude-standard",
+      ]);
+    } catch (err) {
+      throw new Error(
+        `Failed to list untracked files under "${rootDir}": ${errMsg(err)}`,
+        { cause: err },
+      );
+    }
+    for (const raw of untrackedRaw.split("\0")) {
+      const rel = normalizeRepoPath(raw);
+      if (rel) touchedFiles.add(rel);
+    }
+  }
+
+  return {
+    base: cleanedBase,
+    head: head ? headSha : null,
+    mergeBase,
+    touchedFiles,
+  };
+}
+
+export function partitionViolationsByTouched(violations, touchedFiles) {
+  if (!touchedFiles) {
+    return {
+      blocking: violations,
+      warnings: [],
+      scopeMode: "all",
+    };
+  }
+  const blocking = [];
+  const warnings = [];
+  for (const violation of violations) {
+    const rel = normalizeRepoPath(violation.path);
+    if (touchedFiles.has(rel)) {
+      blocking.push(violation);
+    } else {
+      warnings.push({ ...violation, scope: "untouched_baseline_drift" });
+    }
+  }
+  return {
+    blocking,
+    warnings,
+    scopeMode: "pr-touched",
+  };
+}
+
+export function evaluateFileSizeRatchet(scannedFiles, rawBaseline, opts = {}) {
   const baseline = validateBaseline(rawBaseline);
   const rawPairs =
     scannedFiles instanceof Map ? scannedFiles : Object.entries(scannedFiles);
@@ -630,7 +757,7 @@ export function evaluateFileSizeRatchet(scannedFiles, rawBaseline) {
     [...rawPairs].map(([k, v]) => [normalizeRepoPath(k), v]),
   );
   const frozen = new Map(Object.entries(baseline.files));
-  const [violations, ratchetDownCandidates] = [[], []];
+  const [rawViolations, ratchetDownCandidates] = [[], []];
   for (const p of [...scanned.keys()].sort(compareCodepoint)) {
     const lines = scanned.get(p);
     const baselineLines = frozen.get(p) ?? null;
@@ -642,7 +769,7 @@ export function evaluateFileSizeRatchet(scannedFiles, rawBaseline) {
       const kind = isLegacy
         ? "legacy_file_exceeds_limit"
         : "new_file_exceeds_limit";
-      violations.push({
+      rawViolations.push({
         path: p,
         kind,
         lines,
@@ -658,13 +785,19 @@ export function evaluateFileSizeRatchet(scannedFiles, rawBaseline) {
     .filter((p) => !scanned.has(p))
     .sort(compareCodepoint)
     .map((p) => ({ path: p, baselineLines: frozen.get(p) }));
+  const { blocking, warnings, scopeMode } = partitionViolationsByTouched(
+    rawViolations,
+    opts.touchedFiles ?? null,
+  );
   return {
-    ok: violations.length === 0,
+    ok: blocking.length === 0,
+    scopeMode,
     scannedCount: scanned.size,
     baselineCount: frozen.size,
     newFileMaxLines: baseline.newFileMaxLines,
     legacyGrowthMargin: baseline.legacyGrowthMargin,
-    violations,
+    violations: blocking,
+    warnings,
     ratchetDownCandidates,
     staleBaselineEntries,
   };
@@ -673,10 +806,25 @@ export function evaluateFileSizeRatchet(scannedFiles, rawBaseline) {
 export function checkFileSizeRatchet(opts = {}) {
   const rootDir = opts.rootDir ?? DEFAULT_REPO_ROOT;
   const base = loadBaseline(opts.baselinePath ?? DEFAULT_BASELINE_PATH);
+  const strictAll = Boolean(opts.strictAll);
+  let touchedInfo = null;
+  let touchedFiles = opts.touchedFiles;
+  if (touchedFiles === undefined && opts.base) {
+    touchedInfo = resolveTouchedFiles(rootDir, opts.base, {
+      head: opts.head ?? null,
+      gitExec: opts.gitExec ?? null,
+    });
+    touchedFiles = strictAll ? null : touchedInfo.touchedFiles;
+  } else if (strictAll || touchedFiles === undefined) {
+    touchedFiles = null;
+  }
   const scan = opts.scan ?? scanProductionFiles(rootDir, opts);
   assertCompleteScanForBaseline(scan, base, rootDir);
   return {
-    ...evaluateFileSizeRatchet(scan.files, base),
+    ...evaluateFileSizeRatchet(scan.files, base, { touchedFiles }),
+    base: opts.base ?? null,
+    mergeBase: opts.mergeBase ?? touchedInfo?.mergeBase ?? null,
+    strictAll,
     exemptGeneratedCount: scan.exemptGeneratedCount,
   };
 }
@@ -828,15 +976,32 @@ export function pruneFileSizeBaseline(opts = {}) {
   return updateFileSizeBaseline({ ...opts, allowIncrease: false, prune: true });
 }
 
+function formatFileSizeViolationDetail(v, r) {
+  return v.kind === "new_file_exceeds_limit"
+    ? `${v.path}: ${v.lines} lines exceeds new-file cap ${v.maxLines} (+${v.overage}). Split logic into cohesive pure sub-modules (<= ${r.newFileMaxLines} lines each).`
+    : `${v.path}: ${v.lines} lines exceeds frozen ratchet cap ${v.maxLines} (baseline ${v.baselineLines} + ${r.legacyGrowthMargin}, +${v.overage}). Extract new logic into a pure sub-module instead of growing this monolith.`;
+}
+
 export function formatCheckReport(r) {
-  if (r.ok)
-    return `file-size-ratchet: PASS (${r.scannedCount} production files scanned, ${r.baselineCount} frozen monoliths in baseline, 0 violations)\n`;
-  const rows = r.violations.map((v) =>
-    v.kind === "new_file_exceeds_limit"
-      ? `  - ${v.path}: ${v.lines} lines exceeds new-file cap ${v.maxLines} (+${v.overage}). Split logic into cohesive pure sub-modules (<= ${r.newFileMaxLines} lines each).`
-      : `  - ${v.path}: ${v.lines} lines exceeds frozen ratchet cap ${v.maxLines} (baseline ${v.baselineLines} + ${r.legacyGrowthMargin}, +${v.overage}). Extract new logic into a pure sub-module instead of growing this monolith.`,
+  const warnings = r.warnings ?? [];
+  const warnRows = warnings.map(
+    (w) =>
+      `  [WARN] ${formatFileSizeViolationDetail(w, r)} (untouched baseline drift; non-blocking in --base PR mode)`,
   );
-  return `file-size-ratchet: FAIL (${r.violations.length} violation(s) across ${r.scannedCount} scanned production files)\n${rows.join("\n")}\n`;
+  if (r.ok) {
+    if (warnRows.length === 0) {
+      return `file-size-ratchet: PASS (${r.scannedCount} production files scanned, ${r.baselineCount} frozen monoliths in baseline, 0 violations)\n`;
+    }
+    return `file-size-ratchet: PASS with ${warnRows.length} warning(s) (${r.scannedCount} production files scanned, ${r.baselineCount} frozen monoliths in baseline, 0 blocking violations, ${warnRows.length} untouched baseline drift)\n${warnRows.join("\n")}\n`;
+  }
+  const rows = r.violations.map(
+    (v) => `  - ${formatFileSizeViolationDetail(v, r)}`,
+  );
+  const warnBlock =
+    warnRows.length > 0
+      ? `\nNon-blocking warnings (${warnRows.length} untouched baseline drift):\n${warnRows.join("\n")}`
+      : "";
+  return `file-size-ratchet: FAIL (${r.violations.length} violation(s) across ${r.scannedCount} scanned production files)\n${rows.join("\n")}${warnBlock}\n`;
 }
 
 export function formatUpdateReport(r, mode = "update") {
@@ -859,6 +1024,9 @@ export function parseCliArgs(argv) {
   const opts = {
     mode: "check",
     allowIncrease: false,
+    strictAll: false,
+    base: null,
+    head: null,
     json: false,
     help: false,
     rootDir: DEFAULT_REPO_ROOT,
@@ -888,6 +1056,9 @@ export function parseCliArgs(argv) {
       seenMode = mode;
       opts.mode = mode;
     } else if (arg === "--allow-increase") opts.allowIncrease = true;
+    else if (arg === "--strict-all") opts.strictAll = true;
+    else if (arg === "--base") opts.base = next();
+    else if (arg === "--head") opts.head = next();
     else if (arg === "--json") opts.json = true;
     else if (arg === "--help" || arg === "-h") opts.help = true;
     else if (arg === "--root") opts.rootDir = path.resolve(next());
@@ -900,6 +1071,15 @@ export function parseCliArgs(argv) {
         ? "--allow-increase cannot be used with --prune"
         : "--allow-increase requires --update",
     );
+  }
+  if (opts.head && !opts.base) {
+    throw new Error("--head requires --base");
+  }
+  if (opts.base && opts.mode !== "check") {
+    throw new Error("--base requires --check");
+  }
+  if (opts.strictAll && opts.mode !== "check") {
+    throw new Error("--strict-all requires --check");
   }
   return opts;
 }

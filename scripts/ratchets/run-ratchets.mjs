@@ -28,6 +28,7 @@ import {
   hasGeneratedHeader,
   isTargetSourcePath,
   pruneFileSizeBaseline,
+  resolveTouchedFiles,
   SCAN_ROOTS,
 } from "../file-size-ratchet.mjs";
 import {
@@ -266,8 +267,23 @@ function resolveBaselinePath(rootDir, defaultPath, explicitPath) {
 export function runRatchets(opts = {}) {
   const started = performance.now();
   const mode = opts.mode ?? "check";
+  const strictAll = Boolean(opts.strictAll);
   const rootDir = path.resolve(opts.rootDir ?? DEFAULT_REPO_ROOT);
   const baselines = opts.baselines ?? {};
+
+  // Fail closed upfront when --base <ref> cannot be resolved in check mode.
+  let touchedInfo = null;
+  if (mode === "check" && opts.base) {
+    touchedInfo = resolveTouchedFiles(rootDir, opts.base, {
+      head: opts.head ?? null,
+      gitExec: opts.gitExec ?? null,
+    });
+  }
+  const touchedFiles =
+    mode === "check" && touchedInfo && !strictAll
+      ? touchedInfo.touchedFiles
+      : null;
+  const scopeMode = touchedFiles ? "pr-touched" : "all";
 
   const snapshot = buildProductionSnapshot(rootDir, {
     scanMode: opts.scanMode,
@@ -369,11 +385,18 @@ export function runRatchets(opts = {}) {
       };
     });
   } else {
+    const scopeOpts = {
+      base: opts.base ?? null,
+      mergeBase: touchedInfo?.mergeBase ?? null,
+      strictAll,
+      touchedFiles,
+    };
     runStep("file-size-ratchet", () => {
       const result = checkFileSizeRatchet({
         rootDir,
         baselinePath: fileSizeBaseline,
         scan: snapshot.fileSizeScan,
+        ...scopeOpts,
       });
       return { ok: result.ok, result, report: formatFileSizeCheck(result) };
     });
@@ -382,6 +405,7 @@ export function runRatchets(opts = {}) {
         rootDir,
         baselinePath: syncIoBaseline,
         snapshot,
+        ...scopeOpts,
       });
       return { ok: result.ok, result, report: formatSyncIoCheck(result) };
     });
@@ -390,6 +414,7 @@ export function runRatchets(opts = {}) {
         rootDir,
         baselinePath: vagueNamesBaseline,
         snapshot,
+        ...scopeOpts,
       });
       return { ok: result.ok, result, report: formatVagueNamesCheck(result) };
     });
@@ -398,6 +423,7 @@ export function runRatchets(opts = {}) {
         rootDir,
         baselinePath: codeHealthBaseline,
         snapshot,
+        ...scopeOpts,
       });
       return { ok: result.ok, result, report: formatCodeHealthCheck(result) };
     });
@@ -408,6 +434,7 @@ export function runRatchets(opts = {}) {
           rootDir,
           base: opts.base,
           head: opts.head ?? undefined,
+          gitExec: opts.gitExec ?? undefined,
         });
         return {
           ok: result.ok,
@@ -426,12 +453,26 @@ export function runRatchets(opts = {}) {
 
   const ok = checks.every((c) => c.ok);
   const failedChecks = checks.filter((c) => !c.ok).map((c) => c.id);
+  const warnings = checks.flatMap((check) =>
+    Array.isArray(check.result?.warnings)
+      ? check.result.warnings.map((warning) => ({
+          ratchet: check.id,
+          ...warning,
+        }))
+      : [],
+  );
   return {
     ok,
     mode,
+    scopeMode,
+    strictAll,
     base: opts.base ?? null,
+    mergeBase: touchedInfo?.mergeBase ?? null,
+    touchedFileCount: touchedFiles ? touchedFiles.size : null,
     durationMs: Math.round(performance.now() - started),
     failedChecks,
+    warningCount: warnings.length,
+    warnings,
     checks,
   };
 }
@@ -440,31 +481,40 @@ export function formatTextSummary(report) {
   const lines = report.checks.map((c) => c.report.trimEnd());
   const status = report.ok ? "PASS" : "FAIL";
   const suffix = report.base ? ` base=${report.base}` : "";
+  const strictSuffix = report.strictAll ? " strict-all" : "";
+  const warnSuffix =
+    (report.warningCount ?? 0) > 0 ? `, warnings=${report.warningCount}` : "";
   lines.push(
-    `ratchets (${report.mode}${suffix}): ${status} (${report.checks.length} checks in ${report.durationMs}ms, failed=${report.failedChecks.length})`,
+    `ratchets (${report.mode}${suffix}${strictSuffix}): ${status} (${report.checks.length} checks in ${report.durationMs}ms, failed=${report.failedChecks.length}${warnSuffix})`,
   );
   return `${lines.join("\n")}\n`;
 }
 
 export function formatMarkdownSummary(report) {
+  const warningCount = report.warningCount ?? 0;
   const status = report.ok ? "PASS" : "FAIL";
+  const headingSuffix = warningCount > 0 ? ` — ${warningCount} warning(s)` : "";
   const lines = [
-    `## Code Ratchets (${status})`,
+    `## Code Ratchets (${status}${headingSuffix})`,
     "",
-    `- **Mode**: \`${report.mode}\`${report.base ? ` (\`--base ${report.base}\`)` : ""}`,
+    `- **Mode**: \`${report.mode}\`${report.base ? ` (\`--base ${report.base}\`)` : ""}${report.strictAll ? " (`--strict-all`)" : ""}`,
+    `- **Scope**: \`${report.scopeMode ?? "all"}\`${report.touchedFileCount !== null && report.touchedFileCount !== undefined ? ` (${report.touchedFileCount} PR-touched file(s))` : ""}`,
     `- **Duration**: ${report.durationMs}ms`,
     "",
-    "| Ratchet | Status | Duration | Summary |",
-    "| --- | --- | ---: | --- |",
+    "| Ratchet | Status | Warnings | Duration | Summary |",
+    "| --- | --- | ---: | ---: | --- |",
   ];
   for (const check of report.checks) {
     const firstLine = (check.report ?? "")
       .trim()
       .split("\n")[0]
       .replaceAll("|", "\\|");
-    const badge = check.ok ? "PASS" : "FAIL";
+    const checkWarnCount = Array.isArray(check.result?.warnings)
+      ? check.result.warnings.length
+      : 0;
+    const badge = check.ok ? (checkWarnCount > 0 ? "WARN" : "PASS") : "FAIL";
     lines.push(
-      `| \`${check.id}\` | ${badge} | ${check.durationMs}ms | ${firstLine} |`,
+      `| \`${check.id}\` | ${badge} | ${checkWarnCount} | ${check.durationMs}ms | ${firstLine} |`,
     );
   }
   const failing = report.checks.filter((c) => !c.ok);
@@ -481,18 +531,39 @@ export function formatMarkdownSummary(report) {
       );
     }
   }
+  const warningChecks = report.checks.filter(
+    (c) => Array.isArray(c.result?.warnings) && c.result.warnings.length > 0,
+  );
+  if (warningChecks.length > 0) {
+    lines.push("", "### Non-Blocking Warnings (Untouched Baseline Drift)", "");
+    for (const check of warningChecks) {
+      const warnLines = (check.report ?? "")
+        .split("\n")
+        .filter((line) => line.includes("[WARN]"));
+      if (warnLines.length === 0) continue;
+      lines.push(
+        `#### \`${check.id}\``,
+        "",
+        "```text",
+        warnLines.join("\n"),
+        "```",
+        "",
+      );
+    }
+  }
   lines.push("");
   return lines.join("\n");
 }
 
 const CLI_USAGE =
-  "Usage: node scripts/ratchets/run-ratchets.mjs [--check | --prune] [--base <ref>] [--head <ref>] [--root <dir>] [--summary-file <path>] [--json]\n";
+  "Usage: node scripts/ratchets/run-ratchets.mjs [--check | --prune] [--base <ref>] [--head <ref>] [--strict-all] [--root <dir>] [--summary-file <path>] [--json]\n";
 
 export function parseCliArgs(argv) {
   const opts = {
     mode: "check",
     base: null,
     head: null,
+    strictAll: false,
     rootDir: DEFAULT_REPO_ROOT,
     summaryFile: null,
     json: false,
@@ -518,6 +589,7 @@ export function parseCliArgs(argv) {
       opts.mode = mode;
     } else if (arg === "--base") opts.base = next();
     else if (arg === "--head") opts.head = next();
+    else if (arg === "--strict-all") opts.strictAll = true;
     else if (arg === "--root") opts.rootDir = path.resolve(next());
     else if (arg === "--summary-file") opts.summaryFile = path.resolve(next());
     else if (arg === "--json") opts.json = true;
@@ -526,6 +598,9 @@ export function parseCliArgs(argv) {
   }
   if (opts.head && !opts.base) {
     throw new Error("--head requires --base");
+  }
+  if (opts.strictAll && opts.mode !== "check") {
+    throw new Error("--strict-all requires --check");
   }
   return opts;
 }

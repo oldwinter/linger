@@ -20,6 +20,8 @@ import {
   hasGeneratedHeader,
   normalizeRepoPath,
   parseJsonStrict,
+  partitionViolationsByTouched,
+  resolveTouchedFiles,
   SCAN_ROOTS,
   writeBaselineAtomically,
 } from "../file-size-ratchet.mjs";
@@ -209,12 +211,12 @@ export function scanVagueNames(rootDir, opts = {}) {
   return { vagueFiles, scannedCount, exemptedProductCount };
 }
 
-export function evaluateVagueNamesRatchet(scan, rawBaseline) {
+export function evaluateVagueNamesRatchet(scan, rawBaseline, opts = {}) {
   const baseline = validateBaseline(rawBaseline);
   const frozenSet = new Set(baseline.files);
   const currentSet = new Set(scan.vagueFiles);
 
-  const violations = scan.vagueFiles
+  const rawViolations = scan.vagueFiles
     .filter((relPath) => !frozenSet.has(relPath))
     .map((relPath) => ({
       path: relPath,
@@ -224,14 +226,20 @@ export function evaluateVagueNamesRatchet(scan, rawBaseline) {
   const staleBaselineEntries = baseline.files.filter(
     (relPath) => !currentSet.has(relPath),
   );
+  const { blocking, warnings, scopeMode } = partitionViolationsByTouched(
+    rawViolations,
+    opts.touchedFiles ?? null,
+  );
 
   return {
-    ok: violations.length === 0,
+    ok: blocking.length === 0,
+    scopeMode,
     scannedCount: scan.scannedCount,
     vagueCount: scan.vagueFiles.length,
     baselineCount: baseline.files.length,
     exemptedProductCount: scan.exemptedProductCount,
-    violations,
+    violations: blocking,
+    warnings,
     staleBaselineEntries,
   };
 }
@@ -239,6 +247,18 @@ export function evaluateVagueNamesRatchet(scan, rawBaseline) {
 export function checkVagueNamesRatchet(opts = {}) {
   const rootDir = opts.rootDir ?? DEFAULT_REPO_ROOT;
   const baseline = loadBaseline(opts.baselinePath ?? DEFAULT_BASELINE_PATH);
+  const strictAll = Boolean(opts.strictAll);
+  let touchedInfo = null;
+  let touchedFiles = opts.touchedFiles;
+  if (touchedFiles === undefined && opts.base) {
+    touchedInfo = resolveTouchedFiles(rootDir, opts.base, {
+      head: opts.head ?? null,
+      gitExec: opts.gitExec ?? null,
+    });
+    touchedFiles = strictAll ? null : touchedInfo.touchedFiles;
+  } else if (strictAll || touchedFiles === undefined) {
+    touchedFiles = null;
+  }
   const scan = scanVagueNames(rootDir, {
     ...opts,
     exemptPrefixes: baseline.exemptPrefixes,
@@ -248,7 +268,12 @@ export function checkVagueNamesRatchet(opts = {}) {
       `vague-names-ratchet scanned 0 production files under ${rootDir} while baseline is non-empty`,
     );
   }
-  return evaluateVagueNamesRatchet(scan, baseline);
+  return {
+    ...evaluateVagueNamesRatchet(scan, baseline, { touchedFiles }),
+    base: opts.base ?? null,
+    mergeBase: opts.mergeBase ?? touchedInfo?.mergeBase ?? null,
+    strictAll,
+  };
 }
 
 export function updateVagueNamesBaseline(opts = {}) {
@@ -320,15 +345,30 @@ export function pruneVagueNamesBaseline(opts = {}) {
   });
 }
 
+function formatVagueNameViolationDetail(v) {
+  return `${v.path}: catch-all filename (*utils*/*helpers*/*misc*/*common*) is forbidden for new production modules. Name the file after its domain responsibility instead.`;
+}
+
 export function formatCheckReport(result) {
+  const warnings = result.warnings ?? [];
+  const warnRows = warnings.map(
+    (w) =>
+      `  [WARN] ${formatVagueNameViolationDetail(w)} (untouched baseline drift; non-blocking in --base PR mode)`,
+  );
   if (result.ok) {
-    return `vague-names-ratchet: PASS (${result.scannedCount} production files scanned, ${result.baselineCount} frozen vague names, ${result.exemptedProductCount} product-exempt, 0 violations)\n`;
+    if (warnRows.length === 0) {
+      return `vague-names-ratchet: PASS (${result.scannedCount} production files scanned, ${result.baselineCount} frozen vague names, ${result.exemptedProductCount} product-exempt, 0 violations)\n`;
+    }
+    return `vague-names-ratchet: PASS with ${warnRows.length} warning(s) (${result.scannedCount} production files scanned, ${result.baselineCount} frozen vague names, ${result.exemptedProductCount} product-exempt, 0 blocking violations, ${warnRows.length} untouched baseline drift)\n${warnRows.join("\n")}\n`;
   }
   const rows = result.violations.map(
-    (v) =>
-      `  - ${v.path}: catch-all filename (*utils*/*helpers*/*misc*/*common*) is forbidden for new production modules. Name the file after its domain responsibility instead.`,
+    (v) => `  - ${formatVagueNameViolationDetail(v)}`,
   );
-  return `vague-names-ratchet: FAIL (${result.violations.length} violation(s) across ${result.scannedCount} production files)\n${rows.join("\n")}\n`;
+  const warnBlock =
+    warnRows.length > 0
+      ? `\nNon-blocking warnings (${warnRows.length} untouched baseline drift):\n${warnRows.join("\n")}`
+      : "";
+  return `vague-names-ratchet: FAIL (${result.violations.length} violation(s) across ${result.scannedCount} production files)\n${rows.join("\n")}${warnBlock}\n`;
 }
 
 export function formatUpdateReport(result, mode = "prune") {
@@ -341,12 +381,15 @@ export function formatUpdateReport(result, mode = "prune") {
 }
 
 const CLI_USAGE =
-  "Usage: node scripts/ratchets/vague-names-ratchet.mjs [--check | --prune | --update [--allow-increase]] [--root <dir>] [--baseline <path>] [--json]\n";
+  "Usage: node scripts/ratchets/vague-names-ratchet.mjs [--check [--base <ref> [--head <ref>]] [--strict-all] | --prune | --update [--allow-increase]] [--root <dir>] [--baseline <path>] [--json]\n";
 
 export function parseCliArgs(argv) {
   const opts = {
     mode: "check",
     allowIncrease: false,
+    strictAll: false,
+    base: null,
+    head: null,
     json: false,
     help: false,
     rootDir: DEFAULT_REPO_ROOT,
@@ -371,6 +414,9 @@ export function parseCliArgs(argv) {
       seenMode = mode;
       opts.mode = mode;
     } else if (arg === "--allow-increase") opts.allowIncrease = true;
+    else if (arg === "--strict-all") opts.strictAll = true;
+    else if (arg === "--base") opts.base = next();
+    else if (arg === "--head") opts.head = next();
     else if (arg === "--json") opts.json = true;
     else if (arg === "--help" || arg === "-h") opts.help = true;
     else if (arg === "--root") opts.rootDir = path.resolve(next());
@@ -383,6 +429,15 @@ export function parseCliArgs(argv) {
         ? "--allow-increase cannot be used with --prune"
         : "--allow-increase requires --update",
     );
+  }
+  if (opts.head && !opts.base) {
+    throw new Error("--head requires --base");
+  }
+  if (opts.base && opts.mode !== "check") {
+    throw new Error("--base requires --check");
+  }
+  if (opts.strictAll && opts.mode !== "check") {
+    throw new Error("--strict-all requires --check");
   }
   return opts;
 }

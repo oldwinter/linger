@@ -80,7 +80,7 @@ Never "fix" a flaky test by raising `sleep()` delays or adding retries.
 
 Every new or edited source file must pass the active repository gates:
 
-- **File size ratchet**: New production files under `apps/` and `packages/` stay `<= 1000` LOC (target `< 260` for skill scripts), enforced by `scripts/file-size-ratchet.mjs`.
+- **File size ratchet**: New production files under `apps/` and `packages/` stay `<= 500` LOC (target `< 260` for skill scripts), enforced by `scripts/file-size-ratchet.mjs`.
 - **Agent context budget**: Root `AGENTS.md`, nested `AGENTS.md`, `.agents/skills/*/SKILL.md` descriptions, and scoped `.claude/rules/*.md` stay within `scripts/ci/check-agent-context-budget.mjs`.
 - **Root cleanliness**: Top-level entries and PR binary media additions pass `scripts/ci/check-root-cleanliness.mjs`.
 - **Formatting, lint & English-only**: Zero Prettier/ESLint errors and zero CJK ideographs outside allowed locale/changelog/manual paths via `scripts/ci/check-changed-files.sh`.

@@ -20,6 +20,8 @@ import {
   hasGeneratedHeader,
   normalizeRepoPath,
   parseJsonStrict,
+  partitionViolationsByTouched,
+  resolveTouchedFiles,
   SCAN_ROOTS,
   writeBaselineAtomically,
 } from "../file-size-ratchet.mjs";
@@ -926,9 +928,9 @@ export function scanSyncIo(rootDir, opts = {}) {
   return { counts, processSyncCounts, scannedCount };
 }
 
-export function evaluateSyncIoRatchet(scan, rawBaseline) {
+export function evaluateSyncIoRatchet(scan, rawBaseline, opts = {}) {
   const baseline = validateBaseline(rawBaseline);
-  const violations = [];
+  const rawViolations = [];
   const ratchetDownCandidates = [];
   const staleBaselineEntries = [];
 
@@ -940,7 +942,7 @@ export function evaluateSyncIoRatchet(scan, rawBaseline) {
     const current = scan.counts.get(relPath) ?? 0;
     const allowed = baseline.files[relPath] ?? 0;
     if (current > allowed) {
-      violations.push({
+      rawViolations.push({
         path: relPath,
         kind:
           allowed === 0 ? "new_sync_io_file" : "sync_io_count_exceeds_baseline",
@@ -967,7 +969,7 @@ export function evaluateSyncIoRatchet(scan, rawBaseline) {
     const current = scan.processSyncCounts.get(relPath) ?? 0;
     const allowed = baseline.strictProcessSyncFiles[relPath] ?? 0;
     if (current > allowed) {
-      violations.push({
+      rawViolations.push({
         path: relPath,
         kind: "forbidden_process_sync_io",
         current,
@@ -977,15 +979,21 @@ export function evaluateSyncIoRatchet(scan, rawBaseline) {
     }
   }
 
+  const { blocking, warnings, scopeMode } = partitionViolationsByTouched(
+    rawViolations,
+    opts.touchedFiles ?? null,
+  );
   const totalCalls = [...scan.counts.values()].reduce((a, b) => a + b, 0);
   return {
-    ok: violations.length === 0,
+    ok: blocking.length === 0,
+    scopeMode,
     scannedCount: scan.scannedCount,
     totalCalls,
     baselineFileCount: Object.keys(baseline.files).length,
     strictProcessSyncFileCount: Object.keys(baseline.strictProcessSyncFiles)
       .length,
-    violations,
+    violations: blocking,
+    warnings,
     ratchetDownCandidates,
     staleBaselineEntries,
   };
@@ -994,13 +1002,30 @@ export function evaluateSyncIoRatchet(scan, rawBaseline) {
 export function checkSyncIoRatchet(opts = {}) {
   const rootDir = opts.rootDir ?? DEFAULT_REPO_ROOT;
   const baseline = loadBaseline(opts.baselinePath ?? DEFAULT_BASELINE_PATH);
+  const strictAll = Boolean(opts.strictAll);
+  let touchedInfo = null;
+  let touchedFiles = opts.touchedFiles;
+  if (touchedFiles === undefined && opts.base) {
+    touchedInfo = resolveTouchedFiles(rootDir, opts.base, {
+      head: opts.head ?? null,
+      gitExec: opts.gitExec ?? null,
+    });
+    touchedFiles = strictAll ? null : touchedInfo.touchedFiles;
+  } else if (strictAll || touchedFiles === undefined) {
+    touchedFiles = null;
+  }
   const scan = scanSyncIo(rootDir, opts);
   if (scan.scannedCount === 0 && Object.keys(baseline.files).length > 0) {
     throw new Error(
       `sync-io-ratchet scanned 0 runtime files under ${rootDir} while baseline is non-empty`,
     );
   }
-  return evaluateSyncIoRatchet(scan, baseline);
+  return {
+    ...evaluateSyncIoRatchet(scan, baseline, { touchedFiles }),
+    base: opts.base ?? null,
+    mergeBase: opts.mergeBase ?? touchedInfo?.mergeBase ?? null,
+    strictAll,
+  };
 }
 
 function updateMapMonotonic(currentMap, prevObj, allowIncrease, blockedKind) {
@@ -1118,16 +1143,32 @@ export function pruneSyncIoBaseline(opts = {}) {
   return updateSyncIoBaseline({ ...opts, allowIncrease: false, prune: true });
 }
 
+function formatSyncIoViolationDetail(v) {
+  return v.kind === "forbidden_process_sync_io"
+    ? `${v.path}: ${v.current} execFileSync/spawnSync/execSync usage(s) exceeds frozen cap ${v.allowed} (+${v.overage}). Use async execFile/spawn in desktop main and node-services.`
+    : `${v.path}: ${v.current} sync I/O call(s) exceeds frozen cap ${v.allowed} (+${v.overage}). Use async node:fs/promises or async child_process APIs.`;
+}
+
 export function formatCheckReport(result) {
-  if (result.ok) {
-    return `sync-io-ratchet: PASS (${result.scannedCount} runtime files scanned, ${result.baselineFileCount} frozen files / ${result.totalCalls} sync calls, 0 violations)\n`;
-  }
-  const rows = result.violations.map((v) =>
-    v.kind === "forbidden_process_sync_io"
-      ? `  - ${v.path}: ${v.current} execFileSync/spawnSync/execSync usage(s) exceeds frozen cap ${v.allowed} (+${v.overage}). Use async execFile/spawn in desktop main and node-services.`
-      : `  - ${v.path}: ${v.current} sync I/O call(s) exceeds frozen cap ${v.allowed} (+${v.overage}). Use async node:fs/promises or async child_process APIs.`,
+  const warnings = result.warnings ?? [];
+  const warnRows = warnings.map(
+    (w) =>
+      `  [WARN] ${formatSyncIoViolationDetail(w)} (untouched baseline drift; non-blocking in --base PR mode)`,
   );
-  return `sync-io-ratchet: FAIL (${result.violations.length} violation(s) across ${result.scannedCount} runtime files)\n${rows.join("\n")}\n`;
+  if (result.ok) {
+    if (warnRows.length === 0) {
+      return `sync-io-ratchet: PASS (${result.scannedCount} runtime files scanned, ${result.baselineFileCount} frozen files / ${result.totalCalls} sync calls, 0 violations)\n`;
+    }
+    return `sync-io-ratchet: PASS with ${warnRows.length} warning(s) (${result.scannedCount} runtime files scanned, ${result.baselineFileCount} frozen files / ${result.totalCalls} sync calls, 0 blocking violations, ${warnRows.length} untouched baseline drift)\n${warnRows.join("\n")}\n`;
+  }
+  const rows = result.violations.map(
+    (v) => `  - ${formatSyncIoViolationDetail(v)}`,
+  );
+  const warnBlock =
+    warnRows.length > 0
+      ? `\nNon-blocking warnings (${warnRows.length} untouched baseline drift):\n${warnRows.join("\n")}`
+      : "";
+  return `sync-io-ratchet: FAIL (${result.violations.length} violation(s) across ${result.scannedCount} runtime files)\n${rows.join("\n")}${warnBlock}\n`;
 }
 
 export function formatUpdateReport(result, mode = "prune") {
@@ -1142,12 +1183,15 @@ export function formatUpdateReport(result, mode = "prune") {
 }
 
 const CLI_USAGE =
-  "Usage: node scripts/ratchets/sync-io-ratchet.mjs [--check | --prune | --update [--allow-increase]] [--root <dir>] [--baseline <path>] [--json]\n";
+  "Usage: node scripts/ratchets/sync-io-ratchet.mjs [--check [--base <ref> [--head <ref>]] [--strict-all] | --prune | --update [--allow-increase]] [--root <dir>] [--baseline <path>] [--json]\n";
 
 export function parseCliArgs(argv) {
   const opts = {
     mode: "check",
     allowIncrease: false,
+    strictAll: false,
+    base: null,
+    head: null,
     json: false,
     help: false,
     rootDir: DEFAULT_REPO_ROOT,
@@ -1172,6 +1216,9 @@ export function parseCliArgs(argv) {
       seenMode = mode;
       opts.mode = mode;
     } else if (arg === "--allow-increase") opts.allowIncrease = true;
+    else if (arg === "--strict-all") opts.strictAll = true;
+    else if (arg === "--base") opts.base = next();
+    else if (arg === "--head") opts.head = next();
     else if (arg === "--json") opts.json = true;
     else if (arg === "--help" || arg === "-h") opts.help = true;
     else if (arg === "--root") opts.rootDir = path.resolve(next());
@@ -1184,6 +1231,15 @@ export function parseCliArgs(argv) {
         ? "--allow-increase cannot be used with --prune"
         : "--allow-increase requires --update",
     );
+  }
+  if (opts.head && !opts.base) {
+    throw new Error("--head requires --base");
+  }
+  if (opts.base && opts.mode !== "check") {
+    throw new Error("--base requires --check");
+  }
+  if (opts.strictAll && opts.mode !== "check") {
+    throw new Error("--strict-all requires --check");
   }
   return opts;
 }

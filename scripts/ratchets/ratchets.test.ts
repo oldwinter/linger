@@ -881,6 +881,34 @@ describe("diff-guards", () => {
       }),
     ]);
   });
+
+  it("ignores pure file renames (-M) for legacy oversized functions while still flagging newly added >120 LOC code (P2-3)", () => {
+    const repo = makeTempDir("diff-guards-rename-");
+    runIsolatedGit(repo, ["init", "-q", "-b", "main"]);
+    const legacyGiant = [
+      "export function legacyGiant(n: number) {",
+      "  let total = n;",
+      makeFunctionBody(MAX_NEW_FUNCTION_LINES + 10),
+      "  return total;",
+      "}",
+    ].join("\n");
+    writeFile(repo, "apps/web/src/legacy-giant.ts", `${legacyGiant}\n`);
+    runIsolatedGit(repo, ["add", "."]);
+    runIsolatedGit(repo, ["commit", "-q", "-m", "chore: legacy giant"]);
+    const baseSha = runIsolatedGit(repo, ["rev-parse", "HEAD"]).trim();
+
+    // Pure git mv (0 code changes) must NOT be flagged as a new oversized function.
+    runIsolatedGit(repo, [
+      "mv",
+      "apps/web/src/legacy-giant.ts",
+      "apps/web/src/legacy-giant-moved.ts",
+    ]);
+    runIsolatedGit(repo, ["commit", "-q", "-m", "refactor: pure rename"]);
+
+    const pureRename = checkDiffGuards({ rootDir: repo, base: baseSha });
+    expect(pureRename.ok).toBe(true);
+    expect(pureRename.violations).toEqual([]);
+  });
 });
 
 describe("unified run-ratchets.mjs orchestrator & live repository checks", () => {
@@ -1000,6 +1028,270 @@ describe("unified run-ratchets.mjs orchestrator & live repository checks", () =>
         path.join(repo, "scripts/ratchets/code-health-baseline.json"),
       ).metrics.eslintDisable,
     ).toEqual({});
+  });
+
+  it("enforces touched-file PR scoping with --base, non-blocking untouched warnings, fail-closed invalid --base, and strict --strict-all / full-repo checks across all 4 ratchets", () => {
+    expect(() => parseRunnerCliArgs(["--prune", "--strict-all"])).toThrow(
+      /--strict-all requires --check/,
+    );
+
+    const repo = makeTempDir("run-ratchets-anti-race-");
+    runIsolatedGit(repo, ["init", "-q", "-b", "main"]);
+
+    // Commit 1 (base main): contains untouched baseline drift across ALL 4 ratchets,
+    // plus a frozen monolith ready to test Case 3 growth.
+    writeFile(
+      repo,
+      "apps/web/src/untouched-big.ts",
+      `${Array.from({ length: 520 }, (_, i) => `export const n${i} = ${i};`).join("\n")}\n`,
+    );
+    writeFile(
+      repo,
+      "apps/web/src/frozen-monolith.ts",
+      `${Array.from({ length: 650 }, (_, i) => `export const f${i} = ${i};`).join("\n")}\n`,
+    );
+    writeFile(
+      repo,
+      "apps/desktop/src/main/untouched-sync.ts",
+      'import { existsSync } from "node:fs";\nexport const has = (p: string) => existsSync(p);\n',
+    );
+    writeFile(repo, "apps/web/src/untouched-utils.ts", "export const u = 1;\n");
+    writeFile(
+      repo,
+      "apps/web/src/untouched-health.ts",
+      "// eslint-disable-next-line no-console\nexport const h = (1 as any);\n",
+    );
+    writeFile(repo, "apps/web/src/pr-clean.ts", "export const ok = 1;\n");
+    writeFile(
+      repo,
+      "packages/service-kit/src/kit.ts",
+      "export const kit = 1;\n",
+    );
+    writeFile(
+      repo,
+      "scripts/file-size-ratchet-baseline.json",
+      formatFileSizeBaseline({
+        version: FILE_SIZE_VERSION,
+        newFileMaxLines: NEW_FILE_MAX_LINES,
+        legacyGrowthMargin: LEGACY_GROWTH_MARGIN,
+        files: { "apps/web/src/frozen-monolith.ts": 650 },
+      }),
+    );
+    writeFile(
+      repo,
+      "scripts/ratchets/sync-io-baseline.json",
+      formatSyncIoBaseline({
+        version: 1,
+        files: {},
+        strictProcessSyncFiles: {},
+      }),
+    );
+    writeFile(
+      repo,
+      "scripts/ratchets/vague-names-baseline.json",
+      formatVagueNamesBaseline({
+        version: 1,
+        exemptPrefixes: [...EXEMPT_PRODUCT_PREFIXES],
+        files: [],
+      }),
+    );
+    writeFile(
+      repo,
+      "scripts/ratchets/code-health-baseline.json",
+      formatCodeHealthBaseline({
+        version: 1,
+        metrics: {
+          dangerouslySetInnerHTML: {},
+          eslintDisable: {},
+          goNolint: {},
+          tsAny: {},
+          tsIgnore: {},
+          zeroArgStore: {},
+        },
+      }),
+    );
+    runIsolatedGit(repo, ["add", "."]);
+    runIsolatedGit(repo, ["commit", "-q", "-m", "chore: base main with drift"]);
+    const baseSha = runIsolatedGit(repo, ["rev-parse", "HEAD"]).trim();
+
+    // Case 2: PR only edits pr-clean.ts; all 4 untouched main drifts warn without blocking (exit 0).
+    writeFile(repo, "apps/web/src/pr-clean.ts", "export const ok = 2;\n");
+    const summaryPath = path.join(repo, "summary-warn.md");
+    const warnCli = spawnSync(
+      process.execPath,
+      [
+        RUN_RATCHETS_CLI,
+        "--check",
+        "--base",
+        baseSha,
+        "--root",
+        repo,
+        "--summary-file",
+        summaryPath,
+        "--json",
+      ],
+      { encoding: "utf8" },
+    );
+    expect(warnCli.status, warnCli.stderr).toBe(0);
+    const warnParsed = JSON.parse(warnCli.stdout) as {
+      ok: boolean;
+      scopeMode: string;
+      failedChecks: string[];
+      warningCount: number;
+      warnings: Array<{ ratchet: string; path: string; scope: string }>;
+    };
+    expect(warnParsed.ok).toBe(true);
+    expect(warnParsed.scopeMode).toBe("pr-touched");
+    expect(warnParsed.failedChecks).toEqual([]);
+    expect(warnParsed.warningCount).toBeGreaterThanOrEqual(4);
+    expect(new Set(warnParsed.warnings.map((w) => w.ratchet))).toEqual(
+      new Set([
+        "file-size-ratchet",
+        "sync-io-ratchet",
+        "vague-names-ratchet",
+        "code-health-ratchet",
+      ]),
+    );
+    const summaryMd = fs.readFileSync(summaryPath, "utf8");
+    expect(summaryMd).toContain(
+      "Non-Blocking Warnings (Untouched Baseline Drift)",
+    );
+    expect(summaryMd).toContain("apps/web/src/untouched-big.ts");
+    expect(summaryMd).toContain("apps/desktop/src/main/untouched-sync.ts");
+    expect(summaryMd).toContain("apps/web/src/untouched-utils.ts");
+    expect(summaryMd).toContain("apps/web/src/untouched-health.ts");
+
+    // Case 5a & 5b: without --base OR with --strict-all, untouched drift fails strictly (exit 1).
+    const fullCli = spawnSync(
+      process.execPath,
+      [RUN_RATCHETS_CLI, "--check", "--root", repo, "--json"],
+      { encoding: "utf8" },
+    );
+    expect(fullCli.status).toBe(1);
+    expect(JSON.parse(fullCli.stdout)).toMatchObject({
+      ok: false,
+      scopeMode: "all",
+      warningCount: 0,
+      failedChecks: [
+        "file-size-ratchet",
+        "sync-io-ratchet",
+        "vague-names-ratchet",
+        "code-health-ratchet",
+      ],
+    });
+
+    const strictAllCli = spawnSync(
+      process.execPath,
+      [
+        RUN_RATCHETS_CLI,
+        "--check",
+        "--base",
+        baseSha,
+        "--strict-all",
+        "--root",
+        repo,
+        "--json",
+      ],
+      { encoding: "utf8" },
+    );
+    expect(strictAllCli.status).toBe(1);
+    expect(JSON.parse(strictAllCli.stdout)).toMatchObject({
+      ok: false,
+      scopeMode: "all",
+      strictAll: true,
+      warningCount: 0,
+      failedChecks: [
+        "file-size-ratchet",
+        "sync-io-ratchet",
+        "vague-names-ratchet",
+        "code-health-ratchet",
+      ],
+    });
+
+    // Case 1: PR adds a violating file (vague name + sync IO + tsAny + >500 LOC) -> exit 1.
+    writeFile(
+      repo,
+      "apps/node-services/src/pr-bad-utils.ts",
+      [
+        'import { spawnSync } from "node:child_process";',
+        "export const bad = (x: any) => spawnSync(String(x));",
+        ...Array.from({ length: 505 }, (_, i) => `export const p${i} = ${i};`),
+      ].join("\n") + "\n",
+    );
+    const touchedFailCli = spawnSync(
+      process.execPath,
+      [
+        RUN_RATCHETS_CLI,
+        "--check",
+        "--base",
+        baseSha,
+        "--root",
+        repo,
+        "--json",
+      ],
+      { encoding: "utf8" },
+    );
+    expect(touchedFailCli.status).toBe(1);
+    const touchedFail = JSON.parse(touchedFailCli.stdout) as {
+      ok: boolean;
+      failedChecks: string[];
+      warningCount: number;
+    };
+    expect(touchedFail.ok).toBe(false);
+    expect(touchedFail.failedChecks).toEqual([
+      "file-size-ratchet",
+      "sync-io-ratchet",
+      "vague-names-ratchet",
+      "code-health-ratchet",
+    ]);
+    expect(touchedFail.warningCount).toBeGreaterThanOrEqual(4);
+    fs.rmSync(path.join(repo, "apps/node-services/src/pr-bad-utils.ts"));
+
+    // Case 3: PR edits frozen monolith past +50 margin -> exit 1.
+    writeFile(
+      repo,
+      "apps/web/src/frozen-monolith.ts",
+      `${Array.from({ length: 701 }, (_, i) => `export const f${i} = ${i};`).join("\n")}\n`,
+    );
+    const legacyGrowCli = spawnSync(
+      process.execPath,
+      [
+        RUN_RATCHETS_CLI,
+        "--check",
+        "--base",
+        baseSha,
+        "--root",
+        repo,
+        "--json",
+      ],
+      { encoding: "utf8" },
+    );
+    expect(legacyGrowCli.status).toBe(1);
+    expect(JSON.parse(legacyGrowCli.stdout)).toMatchObject({
+      ok: false,
+      failedChecks: ["file-size-ratchet"],
+    });
+    writeFile(
+      repo,
+      "apps/web/src/frozen-monolith.ts",
+      `${Array.from({ length: 650 }, (_, i) => `export const f${i} = ${i};`).join("\n")}\n`,
+    );
+
+    // Case 4: Invalid --base ref fails closed with exit 1.
+    const badBaseCli = spawnSync(
+      process.execPath,
+      [
+        RUN_RATCHETS_CLI,
+        "--check",
+        "--base",
+        "refs/heads/nonexistent-ratchet-ref",
+        "--root",
+        repo,
+      ],
+      { encoding: "utf8" },
+    );
+    expect(badBaseCli.status).toBe(1);
+    expect(badBaseCli.stderr).toContain("Failed to resolve git merge-base");
   });
 
   it("passes live repository baselines and Windows/cross-platform CLI entrypoint with zero violations", () => {

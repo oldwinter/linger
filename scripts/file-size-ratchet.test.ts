@@ -1209,6 +1209,15 @@ describe("file-size-ratchet fixture enforcement", () => {
     expect(() => parseCliArgs(["--allow-increase"])).toThrow(
       /--allow-increase requires --update/,
     );
+    expect(() => parseCliArgs(["--head", "HEAD"])).toThrow(
+      /--head requires --base/,
+    );
+    expect(() => parseCliArgs(["--base", "main", "--prune"])).toThrow(
+      /--base requires --check/,
+    );
+    expect(() => parseCliArgs(["--strict-all", "--prune"])).toThrow(
+      /--strict-all requires --check/,
+    );
 
     const dir = makeTempDir();
     const baselinePath = path.join(dir, "baseline.json");
@@ -1246,6 +1255,191 @@ describe("file-size-ratchet fixture enforcement", () => {
       runCli(["--root", dir, "--baseline", baselinePath], failRun.io),
     ).toBe(1);
     expect(failRun.stderr).toContain("apps/web/src/over.ts");
+  });
+
+  it("scopes --base PR mode to touched files, warns without blocking untouched drift, fails closed on bad refs, and enforces full repo without --base or with --strict-all", () => {
+    const repo = makeTempDir("file-size-ratchet-base-scope-");
+    const baselinePath = path.join(repo, "baseline.json");
+    runIsolatedGit(repo, ["init", "-q", "-b", "main"]);
+    runIsolatedGit(repo, ["config", "user.name", "Test"]);
+    runIsolatedGit(repo, ["config", "user.email", "test@example.invalid"]);
+
+    // Main commit already contains an untouched baseline drift (520 LOC unbaselined)
+    // plus a frozen monolith at 700 LOC.
+    writeRepoFile(repo, "apps/web/src/untouched-drift.ts", makeLines(520));
+    writeRepoFile(repo, "apps/web/src/frozen-monolith.ts", makeLines(700));
+    writeRepoFile(repo, "apps/web/src/clean.ts", makeLines(20));
+    writeBaseline(baselinePath, {
+      "apps/web/src/frozen-monolith.ts": 700,
+    });
+    runIsolatedGit(repo, ["add", "."]);
+    runIsolatedGit(repo, ["commit", "-q", "-m", "chore: base with drift"]);
+    const baseSha = runIsolatedGit(repo, ["rev-parse", "HEAD"]).trim();
+
+    // Case 2: PR touches only a clean file; untouched drift emits non-blocking WARNING and exit 0.
+    writeRepoFile(repo, "apps/web/src/clean.ts", makeLines(30));
+    const warnRun = captureIo();
+    expect(
+      runCli(
+        [
+          "--check",
+          "--base",
+          baseSha,
+          "--root",
+          repo,
+          "--baseline",
+          baselinePath,
+        ],
+        warnRun.io,
+      ),
+    ).toBe(0);
+    expect(warnRun.stdout).toContain("PASS with 1 warning(s)");
+    expect(warnRun.stdout).toContain("[WARN] apps/web/src/untouched-drift.ts");
+
+    const warnJsonRun = captureIo();
+    expect(
+      runCli(
+        [
+          "--check",
+          "--base",
+          baseSha,
+          "--root",
+          repo,
+          "--baseline",
+          baselinePath,
+          "--json",
+        ],
+        warnJsonRun.io,
+      ),
+    ).toBe(0);
+    expect(JSON.parse(warnJsonRun.stdout)).toMatchObject({
+      ok: true,
+      scopeMode: "pr-touched",
+      violations: [],
+      warnings: [
+        expect.objectContaining({
+          path: "apps/web/src/untouched-drift.ts",
+          scope: "untouched_baseline_drift",
+        }),
+      ],
+    });
+
+    // Case 5: without --base OR with --strict-all, untouched drift still strictly exits 1.
+    const fullStrict = captureIo();
+    expect(
+      runCli(
+        ["--check", "--root", repo, "--baseline", baselinePath],
+        fullStrict.io,
+      ),
+    ).toBe(1);
+    expect(fullStrict.stderr).toContain("apps/web/src/untouched-drift.ts");
+
+    const baseStrictAll = captureIo();
+    expect(
+      runCli(
+        [
+          "--check",
+          "--base",
+          baseSha,
+          "--strict-all",
+          "--root",
+          repo,
+          "--baseline",
+          baselinePath,
+          "--json",
+        ],
+        baseStrictAll.io,
+      ),
+    ).toBe(1);
+    expect(JSON.parse(baseStrictAll.stdout)).toMatchObject({
+      ok: false,
+      scopeMode: "all",
+      strictAll: true,
+      warnings: [],
+      violations: [
+        expect.objectContaining({ path: "apps/web/src/untouched-drift.ts" }),
+      ],
+    });
+
+    // Case 1: PR introduces a new >500 LOC file -> blocked (exit 1) while untouched drift remains a warning.
+    writeRepoFile(repo, "apps/web/src/pr-new-big.ts", makeLines(510));
+    const touchedNewFail = captureIo();
+    expect(
+      runCli(
+        [
+          "--check",
+          "--base",
+          baseSha,
+          "--root",
+          repo,
+          "--baseline",
+          baselinePath,
+          "--json",
+        ],
+        touchedNewFail.io,
+      ),
+    ).toBe(1);
+    expect(JSON.parse(touchedNewFail.stdout)).toMatchObject({
+      ok: false,
+      violations: [
+        expect.objectContaining({
+          path: "apps/web/src/pr-new-big.ts",
+          kind: "new_file_exceeds_limit",
+        }),
+      ],
+      warnings: [
+        expect.objectContaining({ path: "apps/web/src/untouched-drift.ts" }),
+      ],
+    });
+    fs.rmSync(path.join(repo, "apps/web/src/pr-new-big.ts"));
+
+    // Case 3: PR grows an already-frozen baseline file past +50 margin -> blocked (exit 1).
+    writeRepoFile(repo, "apps/web/src/frozen-monolith.ts", makeLines(751));
+    const touchedLegacyFail = captureIo();
+    expect(
+      runCli(
+        [
+          "--check",
+          "--base",
+          baseSha,
+          "--root",
+          repo,
+          "--baseline",
+          baselinePath,
+          "--json",
+        ],
+        touchedLegacyFail.io,
+      ),
+    ).toBe(1);
+    expect(JSON.parse(touchedLegacyFail.stdout)).toMatchObject({
+      ok: false,
+      violations: [
+        expect.objectContaining({
+          path: "apps/web/src/frozen-monolith.ts",
+          kind: "legacy_file_exceeds_limit",
+          overage: 1,
+        }),
+      ],
+    });
+    writeRepoFile(repo, "apps/web/src/frozen-monolith.ts", makeLines(700));
+
+    // Case 4: invalid --base ref fails closed with exit 1.
+    const badBaseRun = captureIo();
+    expect(
+      runCli(
+        [
+          "--check",
+          "--base",
+          "refs/heads/nonexistent-ratchet-base",
+          "--root",
+          repo,
+          "--baseline",
+          baselinePath,
+        ],
+        badBaseRun.io,
+      ),
+    ).toBe(1);
+    expect(badBaseRun.stderr).toContain("Failed to resolve git merge-base");
   });
 });
 

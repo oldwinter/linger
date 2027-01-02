@@ -24,6 +24,8 @@ import {
   hasGeneratedHeader,
   normalizeRepoPath,
   parseJsonStrict,
+  partitionViolationsByTouched,
+  resolveTouchedFiles,
   SCAN_ROOTS,
   writeBaselineAtomically,
 } from "../file-size-ratchet.mjs";
@@ -252,9 +254,9 @@ export function scanCodeHealth(rootDir, opts = {}) {
   return { metrics, scannedCount };
 }
 
-export function evaluateCodeHealthRatchet(scan, rawBaseline) {
+export function evaluateCodeHealthRatchet(scan, rawBaseline, opts = {}) {
   const baseline = validateBaseline(rawBaseline);
-  const violations = [];
+  const rawViolations = [];
   const ratchetDownCandidates = [];
   const staleBaselineEntries = [];
   const totals = {};
@@ -269,7 +271,7 @@ export function evaluateCodeHealthRatchet(scan, rawBaseline) {
       const current = currentMap.get(relPath) ?? 0;
       const allowed = allowedObj[relPath] ?? 0;
       if (current > allowed) {
-        violations.push({
+        rawViolations.push({
           metric,
           path: relPath,
           current,
@@ -289,11 +291,17 @@ export function evaluateCodeHealthRatchet(scan, rawBaseline) {
     }
   }
 
+  const { blocking, warnings, scopeMode } = partitionViolationsByTouched(
+    rawViolations,
+    opts.touchedFiles ?? null,
+  );
   return {
-    ok: violations.length === 0,
+    ok: blocking.length === 0,
+    scopeMode,
     scannedCount: scan.scannedCount,
     totals,
-    violations,
+    violations: blocking,
+    warnings,
     ratchetDownCandidates,
     staleBaselineEntries,
   };
@@ -302,6 +310,18 @@ export function evaluateCodeHealthRatchet(scan, rawBaseline) {
 export function checkCodeHealthRatchet(opts = {}) {
   const rootDir = opts.rootDir ?? DEFAULT_REPO_ROOT;
   const baseline = loadBaseline(opts.baselinePath ?? DEFAULT_BASELINE_PATH);
+  const strictAll = Boolean(opts.strictAll);
+  let touchedInfo = null;
+  let touchedFiles = opts.touchedFiles;
+  if (touchedFiles === undefined && opts.base) {
+    touchedInfo = resolveTouchedFiles(rootDir, opts.base, {
+      head: opts.head ?? null,
+      gitExec: opts.gitExec ?? null,
+    });
+    touchedFiles = strictAll ? null : touchedInfo.touchedFiles;
+  } else if (strictAll || touchedFiles === undefined) {
+    touchedFiles = null;
+  }
   const scan = scanCodeHealth(rootDir, opts);
   const hasBaselineEntries = METRIC_NAMES.some(
     (name) => Object.keys(baseline.metrics[name]).length > 0,
@@ -311,7 +331,12 @@ export function checkCodeHealthRatchet(opts = {}) {
       `code-health-ratchet scanned 0 production files under ${rootDir} while baseline is non-empty`,
     );
   }
-  return evaluateCodeHealthRatchet(scan, baseline);
+  return {
+    ...evaluateCodeHealthRatchet(scan, baseline, { touchedFiles }),
+    base: opts.base ?? null,
+    mergeBase: opts.mergeBase ?? touchedInfo?.mergeBase ?? null,
+    strictAll,
+  };
 }
 
 export function updateCodeHealthBaseline(opts = {}) {
@@ -411,18 +436,33 @@ export function pruneCodeHealthBaseline(opts = {}) {
   });
 }
 
+function formatCodeHealthViolationDetail(v) {
+  return `[${v.metric}] ${v.path}: ${v.current} exceeds frozen cap ${v.allowed} (+${v.overage}). Remove the escape hatch or selector-scope the store subscription.`;
+}
+
 export function formatCheckReport(result) {
   const summary = METRIC_NAMES.map((m) => `${m}=${result.totals[m]}`).join(
     ", ",
   );
+  const warnings = result.warnings ?? [];
+  const warnRows = warnings.map(
+    (w) =>
+      `  [WARN] ${formatCodeHealthViolationDetail(w)} (untouched baseline drift; non-blocking in --base PR mode)`,
+  );
   if (result.ok) {
-    return `code-health-ratchet: PASS (${result.scannedCount} production files scanned; ${summary}; 0 violations)\n`;
+    if (warnRows.length === 0) {
+      return `code-health-ratchet: PASS (${result.scannedCount} production files scanned; ${summary}; 0 violations)\n`;
+    }
+    return `code-health-ratchet: PASS with ${warnRows.length} warning(s) (${result.scannedCount} production files scanned; ${summary}; 0 blocking violations, ${warnRows.length} untouched baseline drift)\n${warnRows.join("\n")}\n`;
   }
   const rows = result.violations.map(
-    (v) =>
-      `  - [${v.metric}] ${v.path}: ${v.current} exceeds frozen cap ${v.allowed} (+${v.overage}). Remove the escape hatch or selector-scope the store subscription.`,
+    (v) => `  - ${formatCodeHealthViolationDetail(v)}`,
   );
-  return `code-health-ratchet: FAIL (${result.violations.length} violation(s) across ${result.scannedCount} production files)\n${rows.join("\n")}\n`;
+  const warnBlock =
+    warnRows.length > 0
+      ? `\nNon-blocking warnings (${warnRows.length} untouched baseline drift):\n${warnRows.join("\n")}`
+      : "";
+  return `code-health-ratchet: FAIL (${result.violations.length} violation(s) across ${result.scannedCount} production files)\n${rows.join("\n")}${warnBlock}\n`;
 }
 
 export function formatUpdateReport(result, mode = "prune") {
@@ -437,12 +477,15 @@ export function formatUpdateReport(result, mode = "prune") {
 }
 
 const CLI_USAGE =
-  "Usage: node scripts/ratchets/code-health-ratchet.mjs [--check | --prune | --update [--allow-increase]] [--root <dir>] [--baseline <path>] [--json]\n";
+  "Usage: node scripts/ratchets/code-health-ratchet.mjs [--check [--base <ref> [--head <ref>]] [--strict-all] | --prune | --update [--allow-increase]] [--root <dir>] [--baseline <path>] [--json]\n";
 
 export function parseCliArgs(argv) {
   const opts = {
     mode: "check",
     allowIncrease: false,
+    strictAll: false,
+    base: null,
+    head: null,
     json: false,
     help: false,
     rootDir: DEFAULT_REPO_ROOT,
@@ -467,6 +510,9 @@ export function parseCliArgs(argv) {
       seenMode = mode;
       opts.mode = mode;
     } else if (arg === "--allow-increase") opts.allowIncrease = true;
+    else if (arg === "--strict-all") opts.strictAll = true;
+    else if (arg === "--base") opts.base = next();
+    else if (arg === "--head") opts.head = next();
     else if (arg === "--json") opts.json = true;
     else if (arg === "--help" || arg === "-h") opts.help = true;
     else if (arg === "--root") opts.rootDir = path.resolve(next());
@@ -479,6 +525,15 @@ export function parseCliArgs(argv) {
         ? "--allow-increase cannot be used with --prune"
         : "--allow-increase requires --update",
     );
+  }
+  if (opts.head && !opts.base) {
+    throw new Error("--head requires --base");
+  }
+  if (opts.base && opts.mode !== "check") {
+    throw new Error("--base requires --check");
+  }
+  if (opts.strictAll && opts.mode !== "check") {
+    throw new Error("--strict-all requires --check");
   }
   return opts;
 }
