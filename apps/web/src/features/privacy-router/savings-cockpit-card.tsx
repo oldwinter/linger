@@ -7,10 +7,16 @@ import { useTranslation } from "@/i18n/use-translation";
 
 import type { Translate } from "@/i18n/language";
 
-import type { ModelPricingRate, SavingsCockpitSnapshot } from "./api";
+import {
+  normalizeModelPricingRates,
+  normalizeSavingsCockpitSnapshot,
+  type ModelPricingRate,
+  type SavingsCockpitSnapshot,
+} from "./api";
 import { privacyRouterStrings as m } from "./privacy-router.messages";
 
 export function formatWorkloadLabel(taskKind: string, t: Translate): string {
+  if (typeof taskKind !== "string") return "";
   switch (taskKind) {
     case "background_memory":
       return t(m.workloadBackgroundMemory);
@@ -31,13 +37,13 @@ export function formatWorkloadLabel(taskKind: string, t: Translate): string {
     case "task_delegation":
       return t(m.workloadTaskDelegation);
     default:
-      return String(taskKind).replace(/_/gu, " ");
+      return taskKind.trim().replace(/_/gu, " ");
   }
 }
 
-function safeNonNegativeCount(value: number | null | undefined): number {
-  return Number.isFinite(value) && (value as number) >= 0
-    ? Math.round(value as number)
+function safeNonNegativeCount(value: unknown): number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0
+    ? Math.round(value)
     : 0;
 }
 
@@ -49,7 +55,10 @@ export interface SavingsCockpitCardProps {
 }
 
 export function formatUsdAmount(amount: number): string {
-  const safe = Number.isFinite(amount) && amount >= 0 ? amount : 0;
+  const safe =
+    typeof amount === "number" && Number.isFinite(amount) && amount >= 0
+      ? amount
+      : 0;
   return new Intl.NumberFormat("en-US", {
     style: "currency",
     currency: "USD",
@@ -59,7 +68,10 @@ export function formatUsdAmount(amount: number): string {
 }
 
 export function formatTokenVolume(tokens: number, unit = "tokens"): string {
-  const safe = Number.isFinite(tokens) && tokens >= 0 ? tokens : 0;
+  const safe =
+    typeof tokens === "number" && Number.isFinite(tokens) && tokens >= 0
+      ? tokens
+      : 0;
   if (safe >= 1_000_000) {
     return `${(safe / 1_000_000).toFixed(2)}M ${unit}`;
   }
@@ -83,42 +95,23 @@ export function SavingsCockpitCard({
   const { language, t } = useTranslation();
   const locale = formatLocale(language);
   const tokenUnit = t(m.tokenUnit);
-  const totalLocalCalls = safeNonNegativeCount(snapshot?.total_local_calls);
-  const totalCloudCalls = safeNonNegativeCount(snapshot?.total_cloud_calls);
+  const safeSnapshot = normalizeSavingsCockpitSnapshot(snapshot);
+  const totalLocalCalls = safeNonNegativeCount(safeSnapshot?.total_local_calls);
+  const totalCloudCalls = safeNonNegativeCount(safeSnapshot?.total_cloud_calls);
   const totalEscalatedCalls = safeNonNegativeCount(
-    snapshot?.total_escalated_calls,
+    safeSnapshot?.total_escalated_calls,
   );
   const hasTrackedCalls =
     totalLocalCalls + totalCloudCalls + totalEscalatedCalls > 0;
   const localPct = hasTrackedCalls
-    ? Math.min(
-        100,
-        Math.max(
-          0,
-          Number.isFinite(snapshot?.local_offload_ratio_pct)
-            ? snapshot.local_offload_ratio_pct
-            : 0,
-        ),
-      )
+    ? Math.min(100, Math.max(0, safeSnapshot?.local_offload_ratio_pct ?? 0))
     : 0;
   const cloudPct = hasTrackedCalls ? Math.round((100 - localPct) * 10) / 10 : 0;
+  const safeMonthKey = safeSnapshot?.monthKey ?? "";
 
-  const perTask = Array.isArray(snapshot?.per_task) ? snapshot.per_task : [];
-  const safePricingModels = Array.isArray(pricingModels)
-    ? pricingModels.filter((model): model is ModelPricingRate =>
-        Boolean(
-          model &&
-          typeof model.modelId === "string" &&
-          model.modelId.trim().length > 0 &&
-          typeof model.displayName === "string" &&
-          model.displayName.trim().length > 0,
-        ),
-      )
-    : [];
-  const requestedReferenceModelId =
-    typeof snapshot?.referenceModelId === "string"
-      ? snapshot.referenceModelId.trim()
-      : "";
+  const perTask = safeSnapshot?.per_task ?? [];
+  const safePricingModels = normalizeModelPricingRates(pricingModels);
+  const requestedReferenceModelId = safeSnapshot?.referenceModelId ?? "";
   const matchedReferenceModel = safePricingModels.find(
     (model) => model.modelId === requestedReferenceModelId,
   );
@@ -130,19 +123,17 @@ export function SavingsCockpitCard({
   const activeRows = [...perTask]
     .filter(
       (row) =>
-        safeNonNegativeCount(row?.localCalls) > 0 ||
-        safeNonNegativeCount(row?.cloudCalls) > 0,
+        safeNonNegativeCount(row.localCalls) > 0 ||
+        safeNonNegativeCount(row.cloudCalls) > 0,
     )
     .sort(
       (a, b) =>
-        (Number.isFinite(b.savedUsd) ? b.savedUsd : 0) -
-          (Number.isFinite(a.savedUsd) ? a.savedUsd : 0) ||
+        b.savedUsd - a.savedUsd ||
         safeNonNegativeCount(b.localInputTokens) -
           safeNonNegativeCount(a.localInputTokens),
     );
   const maxRowSavedUsd = activeRows.reduce(
-    (max, row) =>
-      Math.max(max, Number.isFinite(row.savedUsd) ? row.savedUsd : 0),
+    (max, row) => Math.max(max, row.savedUsd),
     0,
   );
   const maxRowCalls = activeRows.reduce(
@@ -165,10 +156,12 @@ export function SavingsCockpitCard({
         <div className="flex min-w-0 flex-col gap-1">
           <div className="flex flex-wrap items-center gap-1.5 text-xs font-medium text-app-muted">
             <span>{t(m.savingsHeading)}</span>
-            <span className="text-muted-foreground">·</span>
-            <span>
-              {t(m.savingsMonthLabel, { month: snapshot?.monthKey ?? "" })}
-            </span>
+            {safeMonthKey ? (
+              <>
+                <span className="text-muted-foreground">·</span>
+                <span>{t(m.savingsMonthLabel, { month: safeMonthKey })}</span>
+              </>
+            ) : null}
           </div>
           <p className="text-xs text-muted-foreground">
             {t(m.savingsScopeNote)}
@@ -178,7 +171,7 @@ export function SavingsCockpitCard({
               className="text-3xl font-semibold tracking-tight tabular-nums text-app-ink"
               data-savings-usd="true"
             >
-              {formatUsdAmount(snapshot?.month_saved_usd ?? 0)}
+              {formatUsdAmount(safeSnapshot?.month_saved_usd ?? 0)}
             </span>
             <span
               className="inline-flex tabular-nums"
@@ -187,7 +180,7 @@ export function SavingsCockpitCard({
               <StatusPill tone="success">
                 {t(m.savingsTokensOffloaded, {
                   tokens: formatTokenVolume(
-                    snapshot?.total_saved_tokens ?? 0,
+                    safeSnapshot?.total_saved_tokens ?? 0,
                     tokenUnit,
                   ),
                 })}
@@ -297,7 +290,7 @@ export function SavingsCockpitCard({
             {t(m.savingsCloudSpendLabel)}
           </p>
           <p className="mt-0.5 text-base font-semibold tabular-nums text-app-ink">
-            {formatUsdAmount(snapshot?.month_cloud_spent_usd ?? 0)}
+            {formatUsdAmount(safeSnapshot?.month_cloud_spent_usd ?? 0)}
           </p>
         </div>
       </div>
@@ -333,7 +326,7 @@ export function SavingsCockpitCard({
                 </tr>
               </thead>
               <tbody className="block divide-y divide-border sm:table-row-group">
-                {activeRows.map((row) => {
+                {activeRows.map((row, index) => {
                   const localTokens =
                     safeNonNegativeCount(row.localInputTokens) +
                     safeNonNegativeCount(row.localOutputTokens);
@@ -344,31 +337,28 @@ export function SavingsCockpitCard({
                     rowTotalCalls > 0
                       ? Math.round((rowLocalCalls / rowTotalCalls) * 100)
                       : 0;
-                  const rowSavedVal = Number.isFinite(row.savedUsd)
-                    ? Math.max(0, row.savedUsd)
-                    : 0;
+                  const rowSavedVal = row.savedUsd;
                   const rowVolumePct =
                     maxRowSavedUsd > 0
                       ? Math.round((rowSavedVal / maxRowSavedUsd) * 100)
                       : maxRowCalls > 0
                         ? Math.round((rowTotalCalls / maxRowCalls) * 100)
                         : 0;
+                  const workloadLabel = formatWorkloadLabel(row.taskKind, t);
                   return (
                     <tr
                       className="grid grid-cols-2 gap-x-3 gap-y-1.5 px-3 py-2.5 sm:table-row sm:p-0"
-                      key={row.taskKind}
+                      key={`${row.taskKind}:${String(index)}`}
                     >
                       <td className="order-1 min-w-0 font-medium text-app-ink sm:order-none sm:table-cell sm:px-3 sm:py-2">
                         <div className="flex items-baseline justify-between gap-2">
-                          <span className="truncate">
-                            {formatWorkloadLabel(row.taskKind, t)}
-                          </span>
+                          <span className="truncate">{workloadLabel}</span>
                           <span className="shrink-0 font-mono text-[10px] font-normal tabular-nums text-muted-foreground">
                             {t(m.savingsWorkloadLocalPct, { pct: rowLocalPct })}
                           </span>
                         </div>
                         <div
-                          aria-label={`${formatWorkloadLabel(row.taskKind, t)} ${t(m.savingsWorkloadShareLabel)}`}
+                          aria-label={`${workloadLabel} ${t(m.savingsWorkloadShareLabel)}`}
                           aria-valuemax={100}
                           aria-valuemin={0}
                           aria-valuenow={rowLocalPct}

@@ -27,9 +27,9 @@ import { cn } from "@/lib/cn";
 
 import {
   ENTITY_CATEGORIES,
-  isPlainObject,
   normalizeClassifierEngine,
   normalizePrivacyClassifierStatus,
+  normalizeSessionAuditSummary,
   sanitizeGlossaryEntries,
   sanitizePendingAirlockDecisions,
   type DecisionChoice,
@@ -152,8 +152,16 @@ export function PrivacyAirlockControls({
   >(null);
   const [lastRemovedGlossaryEntry, setLastRemovedGlossaryEntry] =
     useState<GlossaryEntry | null>(null);
+  const mountedRef = useRef(true);
   const submittedGlossaryTermRef = useRef<string | null>(null);
   const purgeConfirmedRef = useRef(false);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     if (!isUpdatingGlossary && newTerm === "") {
@@ -165,21 +173,11 @@ export function PrivacyAirlockControls({
     policy && isPrivacyPolicyMode(policy.mode) ? policy.mode : "standard";
   const safeClassifierStatus =
     normalizePrivacyClassifierStatus(classifierStatus);
-  const totalMasked =
-    typeof sessionAudit?.total_masked === "number" &&
-    Number.isFinite(sessionAudit.total_masked)
-      ? sessionAudit.total_masked
-      : 0;
-  const totalRehydrated =
-    typeof sessionAudit?.total_rehydrated === "number" &&
-    Number.isFinite(sessionAudit.total_rehydrated)
-      ? sessionAudit.total_rehydrated
-      : 0;
-  const sessionId =
-    typeof sessionAudit?.session_id === "string" ? sessionAudit.session_id : "";
-  const entityCounts = isPlainObject(sessionAudit?.entity_counts)
-    ? (sessionAudit.entity_counts as Partial<Record<EntityCategory, number>>)
-    : {};
+  const safeSessionAudit = normalizeSessionAuditSummary(sessionAudit);
+  const totalMasked = safeSessionAudit.total_masked;
+  const totalRehydrated = safeSessionAudit.total_rehydrated;
+  const sessionId = safeSessionAudit.session_id;
+  const entityCounts = safeSessionAudit.entity_counts;
   const safePendingDecisions =
     sanitizePendingAirlockDecisions(pendingDecisions);
   const safeGlossary = sanitizeGlossaryEntries(glossary);
@@ -239,10 +237,32 @@ export function PrivacyAirlockControls({
       setLastRemovedGlossaryEntry(null);
     }
     submittedGlossaryTermRef.current = normalized;
-    void onUpdateGlossary([
+    const result = onUpdateGlossary([
       ...safeGlossary,
       { term: trimmed, category: newCategory, whole_word: true },
     ]);
+    if (result === false) {
+      submittedGlossaryTermRef.current = null;
+      return;
+    }
+    if (
+      result !== null &&
+      typeof result === "object" &&
+      typeof (result as PromiseLike<boolean>).then === "function"
+    ) {
+      void Promise.resolve(result)
+        .then((ok) => {
+          if (mountedRef.current && ok !== false) {
+            setNewTerm("");
+          }
+        })
+        .catch(() => undefined)
+        .finally(() => {
+          submittedGlossaryTermRef.current = null;
+        });
+      return;
+    }
+    submittedGlossaryTermRef.current = null;
     setNewTerm("");
   }
 
