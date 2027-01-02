@@ -153,6 +153,28 @@ class TownAdaptiveTest {
     }
 
     @Test
+    fun matteGraphiteDarkLadderAndOwnBubbles_matchCrossPlatformTownSpec() {
+        assertEquals(Color(0xFF07080A), TownDarkColors.canvasFlush)
+        assertEquals(Color(0xFF07080A), TownDarkColors.canvasChat)
+        assertEquals(Color(0xFF07080A), TownDarkColors.canvas)
+        assertEquals(Color(0xFF0D0E11), TownDarkColors.sidebar)
+        assertEquals(Color(0xFF121316), TownDarkColors.surface)
+        assertEquals(Color(0xFF191B20), TownDarkColors.surfaceElevated)
+        assertEquals(Color(0xFF1F2229), TownDarkColors.selectedRow)
+        assertEquals(Color(0xFF272A32), TownDarkColors.bubbleOwn)
+        assertEquals(Color(0xFFF5F5F7), TownDarkColors.bubbleOwnInk)
+
+        assertEquals(Color(0xFFEFEEE8), TownLightColors.bubbleOwn)
+        assertEquals(Color(0xFF1A1A16), TownLightColors.bubbleOwnInk)
+        assertTrue(
+            BotBubbleTheme.contrastRatio(TownLightColors.bubbleOwnInk, TownLightColors.bubbleOwn) >= 7.0,
+        )
+        assertTrue(
+            BotBubbleTheme.contrastRatio(TownDarkColors.bubbleOwnInk, TownDarkColors.bubbleOwn) >= 7.0,
+        )
+    }
+
+    @Test
     fun bottomTabLabelsMeetNormalTextContrastOnBothCanvases() {
         for (colors in listOf(TownLightColors, TownDarkColors)) {
             for (selected in listOf(false, true)) {

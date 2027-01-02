@@ -1426,9 +1426,8 @@ public struct RoomChatView: View {
         workspace: WorkspaceLease?,
         proxy: ScrollViewProxy
     ) -> some View {
-        let bubbleBg = colors.hubPanel
-        let bubbleInk = colors.ink
-        let isLightSurf = !colors.isDark
+        let bubbleBg = colors.bubbleOwn
+        let bubbleInk = colors.bubbleOwnInk
 
         return HStack {
             Spacer(minLength: 44)
@@ -1446,12 +1445,7 @@ public struct RoomChatView: View {
                     if !message.displayText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         TownMarkdownView(
                             markdown: message.displayText,
-                            style: .own(
-                                colors: colors,
-                                bubbleBg: bubbleBg,
-                                bubbleInk: bubbleInk,
-                                isLightSurface: isLightSurf
-                            ),
+                            style: .own(colors: colors),
                             mentions: message.mentionTokens,
                             onCopyCode: { _ in
                                 store.showToast(TownL10n.string("common_copied", language: language))

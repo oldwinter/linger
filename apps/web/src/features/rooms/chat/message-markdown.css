@@ -3,7 +3,7 @@
   color: var(--app-ink);
   font-size: 15px;
   font-weight: 400;
-  letter-spacing: 0.02em;
+  letter-spacing: var(--app-tracking-body);
   line-height: 22px;
   word-break: break-word;
   --chat-code-tok-comment: #6b7280;
@@ -50,7 +50,7 @@
   margin: 16px 0 10px;
   color: var(--app-ink);
   font-weight: 580;
-  letter-spacing: 0.0075em;
+  letter-spacing: -0.015em;
 }
 
 .message-markdown h1:first-child,
@@ -65,6 +65,7 @@
 .message-markdown h1 {
   font-size: 20px;
   line-height: 28px;
+  letter-spacing: -0.02em;
 }
 
 .message-markdown h2 {
@@ -109,6 +110,11 @@
   min-width: 0;
   margin: 0;
   line-height: 1.5;
+}
+
+:root[data-han-font="sc"] .message-markdown:not([data-variant]),
+:root[data-han-font="sc"] .message-markdown:not([data-variant]) :is(p, li) {
+  line-height: 1.62;
 }
 
 .message-markdown li::marker {
@@ -467,32 +473,6 @@
   background: hsl(var(--town-foreground) / 0.02);
 }
 
-/* On the sender's own dark message bubble, keep copy controls high-contrast. */
-.room-message-card[data-current-actor="true"]
-  .room-message-bubble
-  .message-code-action-btn,
-.room-message-card[data-current-actor="true"]
-  .room-message-bubble
-  .message-code-toggle {
-  color: rgb(255 255 255 / 72%);
-}
-
-.room-message-card[data-current-actor="true"]
-  .room-message-bubble
-  .message-code-action-btn:hover,
-.room-message-card[data-current-actor="true"]
-  .room-message-bubble
-  .message-code-toggle:hover {
-  background: rgb(255 255 255 / 14%);
-  color: inherit;
-}
-
-.room-message-card[data-current-actor="true"]
-  .room-message-bubble
-  .message-code-action-btn[data-copied="true"] {
-  color: inherit;
-}
-
 .message-markdown pre code {
   padding: 0;
   border-radius: 0;
@@ -548,6 +528,13 @@
   margin: 24px 0;
   border: none;
   border-top: 1px solid var(--app-border);
+}
+
+.room-message-card[data-current-actor="true"]
+  .room-message-bubble
+  .message-markdown
+  hr {
+  border-top-color: color-mix(in srgb, currentColor 14%, transparent);
 }
 
 .message-markdown .tiptap-table-scroll-wrapper {
@@ -678,11 +665,8 @@ button.agent-mention:focus-visible {
   outline: 2px solid var(--app-focus);
   outline-offset: 1px;
 }
-/* Lift the avatar colour on dark surfaces, including the reader's own bubble. */
-:root[data-theme="dark"] .agent-mention,
-.room-message-card[data-current-actor="true"]
-  .room-message-bubble
-  .agent-mention {
+/* Lift the avatar colour on dark surfaces (dark theme and dark-toned bot bubbles). */
+:root[data-theme="dark"] .agent-mention {
   color: color-mix(in srgb, var(--agent-mention-color) 45%, white);
 }
 
@@ -722,6 +706,17 @@ button.agent-mention:focus-visible {
 .room-message-card[data-current-actor="true"]
   .room-message-bubble
   .everyone-mention {
+  background: hsl(var(--town-foreground) / 0.08);
+  color: inherit;
+}
+
+:root[data-theme="dark"]
+  .room-message-card[data-current-actor="true"]
+  .room-message-bubble
+  .everyone-mention,
+.room-message-card[data-current-actor="true"]
+  .room-message-bubble[data-bot-bubble="true"][data-bubble-tone="dark"]
+  .everyone-mention {
   background: rgba(255, 255, 255, 0.18);
   color: inherit;
 }
@@ -733,9 +728,8 @@ button.agent-mention:focus-visible {
   color: inherit;
 }
 
-/* The writer's own bubble uses a dark surface in both light and dark themes,
-   so embedded fenced code blocks always use dark-calibrated surfaces, chrome,
-   fade masks, and high-contrast syntax tokens. */
+/* Embedded fenced code blocks inside own bubbles use a dark terminal plate
+   across themes, keeping syntax tokens, fade masks, and controls high-contrast. */
 .room-message-card[data-current-actor="true"]
   .room-message-bubble
   .message-markdown {
@@ -750,7 +744,7 @@ button.agent-mention:focus-visible {
 .room-message-card[data-current-actor="true"]
   .room-message-bubble
   .message-code-block {
-  border-color: rgba(255, 255, 255, 0.14);
+  border-color: light-dark(rgba(26, 26, 22, 0.16), rgba(255, 255, 255, 0.14));
   background: light-dark(#1c1c19, var(--app-sidebar));
   color: light-dark(#e8e7e2, var(--app-ink));
 }
@@ -784,27 +778,32 @@ button.agent-mention:focus-visible {
 
 .room-message-card[data-current-actor="true"]
   .room-message-bubble
-  .message-code-lines,
-.room-message-card[data-current-actor="true"]
-  .room-message-bubble
-  .message-code-toggle,
-.room-message-card[data-current-actor="true"]
-  .room-message-bubble
-  .message-code-action-btn,
-.room-message-card[data-current-actor="true"]
-  .room-message-bubble
-  .message-code-expand-footer {
+  .message-code-block
+  :is(
+    .message-code-lines,
+    .message-code-toggle,
+    .message-code-action-btn,
+    .message-code-expand-footer
+  ) {
   color: light-dark(#b4b3aa, var(--app-muted));
 }
 
 .room-message-card[data-current-actor="true"]
   .room-message-bubble
+  .message-code-block
   :is(
     .message-code-toggle,
     .message-code-action-btn,
     .message-code-expand-footer
   ):hover {
   background: rgba(255, 255, 255, 0.1);
+  color: light-dark(#f4f3ee, var(--app-ink));
+}
+
+.room-message-card[data-current-actor="true"]
+  .room-message-bubble
+  .message-code-block
+  .message-code-action-btn[data-copied="true"] {
   color: light-dark(#f4f3ee, var(--app-ink));
 }
 
