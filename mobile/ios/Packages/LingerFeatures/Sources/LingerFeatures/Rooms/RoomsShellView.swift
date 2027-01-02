@@ -107,14 +107,22 @@ public struct RoomsShellView: View {
     }
 
     private func header<T: View>(@ViewBuilder _ action: () -> T) -> some View {
-        HStack {
-            Text(TownL10n.string(store.homeTab.titleKey, language: language))
-                .font(.title3.bold()).accessibilityAddTraits(.isHeader)
-            Spacer()
-            action()
+        VStack(spacing: 0) {
+            HStack {
+                Text(TownL10n.string(store.homeTab.titleKey, language: language))
+                    .font(TownTypography.rootHeader)
+                    .tracking(-0.45)
+                    .foregroundStyle(colors.ink)
+                    .accessibilityAddTraits(.isHeader)
+                Spacer()
+                action()
+            }
+            .padding(.leading, 16)
+            .padding(.trailing, 6)
+            .frame(minHeight: 50)
+            .buttonStyle(.plain)
+            TownHairline(color: colors.dividerInset)
         }
-        .padding(.leading, 16).padding(.trailing, 6).frame(minHeight: 44)
-        .buttonStyle(.plain)
     }
 }
 
@@ -124,6 +132,7 @@ struct HubSessionRow: View {
     let hub: BotHub
     let room: RoomListItemDTO
     var showHost = false
+    var horizontalPadding: CGFloat? = nil
     var selectedBot: HubBot?
 
     var body: some View {
@@ -132,29 +141,52 @@ struct HubSessionRow: View {
         let bot = selectedBot ?? (room.isDirect ? hub.bot(for: room.directPeer, in: room.id) : hub.bot(in: room.id))
         let status = store.hubText(waiting ? "needs" : running ? "working" : "completed")
         let summary = MarkdownParser.stripMarkdownPreview(room.latestMessage?.rawMessage ?? room.description ?? "")
+        let hasUnread = room.unreadMessageCount > 0 && !showHost
         Button {
             store.showChat(room.id, bot: bot)
         } label: {
-            HStack(spacing: 10) {
-                Image(systemName: waiting ? "questionmark.circle" : running ? "circle.dotted" : "checkmark.circle")
-                    .foregroundStyle(waiting ? colors.hubAttention : running ? colors.hubProgress : colors.hubSuccess)
-                    .accessibilityLabel(status)
-                HubLines(title: hub.sessionTitle(room), summary: showHost ? store.headerHostLabel : summary)
-                if room.unreadMessageCount > 0 && !showHost {
-                    HubCount(count: Int(room.unreadMessageCount))
-                }
-                VStack(spacing: 3) {
+            HStack(spacing: 12) {
+                Group {
                     if let bot {
-                        HubAvatar(store: store, bot: bot, size: 20, status: false)
+                        HubAvatar(store: store, bot: bot, size: 34, status: true, requested: waiting)
                     } else {
-                        Image(systemName: room.isGroup ? "person.2" : "bubble.left").foregroundStyle(colors.hubHint)
-                            .accessibilityHidden(true)
+                        TownRowIconWell(
+                            background: waiting ? colors.needsYouBg : colors.muted,
+                            border: waiting ? colors.needsYouBorder : colors.borderHairline
+                        ) {
+                            TownIcon(
+                                room.isGroup ? .townRooms : .townBot,
+                                size: 18,
+                                tint: waiting ? colors.needsYouInk : (running ? colors.warnText : colors.inkSecondary)
+                            )
+                        }
                     }
-                    HubTime(value: room.latestMessage?.createdAt ?? room.updatedAt)
                 }
-            }.padding(.vertical, 3).contentShape(Rectangle())
+                .frame(width: TownSpacing.rowIconWell, height: TownSpacing.rowIconWell)
+                .accessibilityLabel(status)
+
+                HubLines(
+                    title: hub.sessionTitle(room),
+                    summary: showHost ? store.headerHostLabel : summary,
+                    date: room.latestMessage?.createdAt ?? room.updatedAt,
+                    unread: hasUnread || waiting,
+                    titleLines: 1,
+                    summaryLines: 2
+                )
+
+                if hasUnread {
+                    if waiting {
+                        TownNeedsYouPill(count: Int(min(room.unreadMessageCount, 99)))
+                    } else {
+                        HubCount(count: Int(min(room.unreadMessageCount, 99)))
+                    }
+                }
+            }
+            .padding(.horizontal, horizontalPadding ?? (showHost ? 16 : 0))
+            .contentShape(Rectangle())
         }
-        .buttonStyle(.plain).accessibilityIdentifier("session." + room.id)
+        .buttonStyle(TownRowPressButtonStyle())
+        .accessibilityIdentifier("session." + room.id)
     }
 }
 
@@ -253,10 +285,18 @@ private struct SessionsView: View {
         let currentWorkspace = store.currentWorkspace
         VStack(spacing: 0) {
             HStack {
-                Text(store.hubText("sessions")).font(.title3.bold()).accessibilityAddTraits(.isHeader)
+                Text(store.hubText("sessions"))
+                    .font(TownTypography.rootHeader)
+                    .tracking(-0.45)
+                    .foregroundStyle(colors.ink)
+                    .accessibilityAddTraits(.isHeader)
                 Spacer()
                 if !workspaces && store.layoutPolicy.showRoomOrganizeMenu { overflowMenu(workspace: currentWorkspace) }
-            }.padding(.leading, 16).padding(.trailing, 6).frame(minHeight: 44)
+            }
+            .padding(.leading, 16)
+            .padding(.trailing, 6)
+            .frame(minHeight: 50)
+            TownHairline(color: colors.dividerInset)
             sessions(workspace: currentWorkspace)
         }
         .onAppear {
@@ -392,37 +432,55 @@ private struct SessionsView: View {
             }
         }
         .safeAreaInset(edge: .bottom) {
-            HStack(spacing: 8) {
-                if !workspaces {
-                    Menu {
-                        ForEach(RoomsFilter.allCases.filter { store.layoutPolicy.showAdvancedRoomFilters || [.all, .unread, .working].contains($0) }) { filter in
-                            Button {
-                                selectedFilter = filter
-                            } label: {
-                                if effectiveFilter == filter {
-                                    Label(filterMenuLabel(filter), systemImage: "checkmark")
-                                } else { Text(filterMenuLabel(filter)) }
+            VStack(spacing: 0) {
+                TownHairline(color: colors.dividerInset)
+                HStack(spacing: 8) {
+                    if !workspaces {
+                        let filterActive = effectiveFilter != .all
+                        Menu {
+                            ForEach(RoomsFilter.allCases.filter { store.layoutPolicy.showAdvancedRoomFilters || [.all, .unread, .working].contains($0) }) { filter in
+                                Button {
+                                    selectedFilter = filter
+                                } label: {
+                                    if effectiveFilter == filter {
+                                        Label(filterMenuLabel(filter), systemImage: "checkmark")
+                                    } else { Text(filterMenuLabel(filter)) }
+                                }
+                                .accessibilityIdentifier("sessions.filter." + filter.rawValue)
                             }
-                            .accessibilityIdentifier("sessions.filter." + filter.rawValue)
+                        } label: {
+                            TownIcon(.townFilters, size: 17, tint: filterActive ? colors.needsYouInk : colors.ink)
+                                .frame(width: 40, height: 40)
+                                .background(
+                                    Circle()
+                                        .fill(filterActive ? colors.needsYouBg : colors.composerSurface)
+                                        .overlay(
+                                            Circle()
+                                                .stroke(
+                                                    filterActive ? colors.needsYouBorder : colors.composerBorder,
+                                                    lineWidth: colors.isDark ? 0.75 : 0.5
+                                                )
+                                        )
+                                )
+                                .frame(width: TownSpacing.touchTarget, height: TownSpacing.touchTarget)
                         }
-                    } label: {
-                        Image(systemName: "slider.horizontal.3").frame(width: 44, height: 44)
-                            .foregroundStyle(effectiveFilter == .all ? colors.ink : colors.hubAction)
-                            .background(colors.hubControl, in: Circle())
+                        .accessibilityLabel(TownL10n.string("mode_search_filter", language: language))
+                        .accessibilityValue(filterMenuLabel(effectiveFilter))
+                        .accessibilityIdentifier("sessions.filter")
                     }
-                    .accessibilityLabel(TownL10n.string("mode_search_filter", language: language))
-                    .accessibilityValue(filterMenuLabel(effectiveFilter))
-                    .accessibilityIdentifier("sessions.filter")
-                }
-                HubSearch(prompt: store.hubText(workspaces ? "searchWorkspaces" : "searchSessions"),
-                          text: workspaces ? $workspaceQuery : $searchQuery)
-                if !workspaces {
-                    HubNewButton(label: store.hubText("newSession"), primary: true) {
-                        guard let workspace, workspace === store.currentWorkspace else { return }
-                        store.createSession(workspace: workspace)
+                    HubSearch(prompt: store.hubText(workspaces ? "searchWorkspaces" : "searchSessions"),
+                              text: workspaces ? $workspaceQuery : $searchQuery)
+                    if !workspaces {
+                        HubNewButton(label: store.hubText("newSession"), primary: true) {
+                            guard let workspace, workspace === store.currentWorkspace else { return }
+                            store.createSession(workspace: workspace)
+                        }
                     }
                 }
-            }.padding(.horizontal, 12).padding(.vertical, 8).background(colors.hubCanvas)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(colors.hubCanvas)
+            }
         }
     }
 
@@ -477,13 +535,14 @@ private struct SessionsView: View {
                 if !section.collapsed {
                     let count = section.rooms.count
                     let limit = expanded.contains(section.id) ? count : 10
-                    ForEach(section.rooms.prefix(limit)) { room in
-                        sessionRow(room, hub: hub, workspace: workspace)
+                    let shownRooms = Array(section.rooms.prefix(limit))
+                    ForEach(Array(shownRooms.enumerated()), id: \.element.id) { idx, room in
+                        sessionRow(room, hub: hub, workspace: workspace, showDivider: idx < shownRooms.count - 1)
                     }
                     if count > limit {
                         Button { expanded.insert(section.id) } label: {
                             Label(TownL10n.format("ios_hub_moreCount", language: language, Int64(count - limit)),
-                                  systemImage: "chevron.down").font(.subheadline).foregroundStyle(colors.hubHint)
+                                  systemImage: "chevron.down").font(TownTypography.button).foregroundStyle(colors.inkSecondary)
                         }.listRowBackground(Color.clear).listRowSeparator(.hidden)
                     }
                 }
@@ -496,7 +555,9 @@ private struct SessionsView: View {
                         .listRowBackground(Color.clear).listRowSeparator(.hidden)
                 }
                 if show {
-                    ForEach(visibleArchivedRooms) { room in sessionRow(room, hub: hub, workspace: workspace) }
+                    ForEach(Array(visibleArchivedRooms.enumerated()), id: \.element.id) { idx, room in
+                        sessionRow(room, hub: hub, workspace: workspace, showDivider: idx < visibleArchivedRooms.count - 1)
+                    }
                 }
             }
         }
@@ -505,9 +566,14 @@ private struct SessionsView: View {
         .refreshable { await store.refreshHub() }
     }
 
-    private func sessionRow(_ room: RoomListItemDTO, hub: BotHub, workspace: WorkspaceLease?) -> some View {
-        HubSessionRow(store: store, hub: hub, room: room)
-            .listRowInsets(EdgeInsets(top: 0, leading: 16, bottom: 0, trailing: 16))
+    private func sessionRow(_ room: RoomListItemDTO, hub: BotHub, workspace: WorkspaceLease?, showDivider: Bool = false) -> some View {
+        VStack(spacing: 0) {
+            HubSessionRow(store: store, hub: hub, room: room, horizontalPadding: 16)
+            if showDivider {
+                TownHairline(startInset: TownSpacing.rowDividerWellInset)
+            }
+        }
+            .listRowInsets(EdgeInsets())
             .listRowBackground(Color.clear).listRowSeparator(.hidden)
             .contextMenu { roomContextMenu(for: room, workspace: workspace) }
             .swipeActions(edge: .leading) {

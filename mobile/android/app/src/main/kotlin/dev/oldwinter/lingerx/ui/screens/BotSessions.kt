@@ -1,6 +1,7 @@
 package dev.oldwinter.lingerx.ui.screens
 
 import androidx.compose.foundation.*
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.*
 import androidx.compose.foundation.shape.CircleShape
@@ -9,16 +10,16 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import dev.oldwinter.lingerx.R
 import dev.oldwinter.lingerx.core.*
 import dev.oldwinter.lingerx.ui.components.*
 import dev.oldwinter.lingerx.ui.theme.TownTheme
+import dev.oldwinter.lingerx.ui.theme.tabular
 
 private enum class SessionFilter(val label: Int) {
     ALL(R.string.bot_all), UNREAD(R.string.bot_unread), WAITING(R.string.bot_waiting), WORKING(R.string.bot_working),
@@ -63,13 +64,17 @@ internal fun ColumnScope.SessionList(state: LingerUiState, vm: LingerAppViewMode
             val open = group !in collapsed
             val all = group in expanded || query.isNotBlank()
             item("section:$group") {
-                BotSection(stringResource(group), rooms.size, open) {
+                BotSection(stringResource(group), rooms.size, open, total = group == R.string.bot_waiting) {
                     collapsed = if (open) collapsed + group else collapsed - group
                 }
             }
             if (open) {
-                items(if (all) rooms else rooms.take(3), key = { it.id }) { room ->
+                val visibleRooms = if (all) rooms else rooms.take(3)
+                itemsIndexed(visibleRooms, key = { _, it -> it.id }) { idx, room ->
                     SessionRow(room, group) { vm.openRoom(room.id) }
+                    if (idx < visibleRooms.lastIndex) {
+                        TownHairline(startInset = TownTheme.spacing.rowDividerWellInset)
+                    }
                 }
                 if (query.isBlank()) item {
                     BotExpand(rooms.size, all) { expanded = if (all) expanded - group else expanded + group }
@@ -77,19 +82,38 @@ internal fun ColumnScope.SessionList(state: LingerUiState, vm: LingerAppViewMode
             }
         }
     }
-    Row(Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
-        horizontalArrangement = Arrangement.spacedBy(7.dp), verticalAlignment = Alignment.CenterVertically) {
+    TownHairline(color = colors.dividerInset)
+    val filterBorderWidth = if (colors.isDark) 0.75.dp else TownTheme.spacing.hairline
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .background(colors.canvasFlush)
+            .padding(horizontal = 12.dp, vertical = 8.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
         val selection = stringResource(filter.label)
-        BotButton(R.drawable.ic_town_filters, R.string.bot_filter, modifier = Modifier
-            .background(if (filter == SessionFilter.ALL) colors.muted else colors.info.copy(alpha = .25f), CircleShape)
-            .semantics { stateDescription = selection }) { showFilter = true }
+        val filterActive = filter != SessionFilter.ALL
+        BotButton(
+            icon = R.drawable.ic_town_filters,
+            label = R.string.bot_filter,
+            modifier = Modifier
+                .clip(CircleShape)
+                .background(if (filterActive) colors.needsYouBg else colors.composerSurface)
+                .border(
+                    width = filterBorderWidth,
+                    color = if (filterActive) colors.needsYouBorder else colors.composerBorder,
+                    shape = CircleShape,
+                )
+                .semantics { stateDescription = selection },
+        ) { showFilter = true }
         BotSearch(query, R.string.bot_search_sessions) { query = it }
         BotButton(R.drawable.ic_town_plus, R.string.bot_new_session, true, action = create)
     }
     if (showFilter) TownModalSheet({ showFilter = false }, title = stringResource(R.string.bot_filter)) {
         SessionFilter.entries.forEach { option ->
             BotRow(stringResource(option.label), trailing = {
-                if (filter == option) TownIcon(R.drawable.ic_town_check, null, tint = colors.info)
+                if (filter == option) TownIcon(R.drawable.ic_town_check, null, tint = colors.ink)
             }) {
                 filter = option
                 showFilter = false
@@ -105,24 +129,64 @@ internal fun SessionRow(room: RoomListItemDto, group: Int, click: () -> Unit) {
     val actor = index.byId[room.directPeer?.id] ?: index.byId[room.latestMessage?.author?.id]
     val status = stringResource(group)
     val unread = stringResource(R.string.bot_unread)
-    BotRow(room.title(), room.summary(), room.timestamp(),
-        modifier = Modifier.semantics { stateDescription = if (room.unreadMessageCount > 0) "$status · $unread" else status },
+    val isWaiting = group == R.string.bot_waiting
+    val isWorking = group == R.string.bot_working
+    val hasUnread = room.unreadMessageCount > 0L
+    BotRow(
+        title = room.title(),
+        subtitle = stripMarkdownPreview(room.summary()),
+        time = room.timestamp(),
+        boldTitle = hasUnread || isWaiting,
+        modifier = Modifier.semantics { stateDescription = if (hasUnread) "$status · $unread" else status },
         leading = {
-            Box(Modifier.width(20.dp), contentAlignment = Alignment.Center) {
-                when (group) {
-                    R.string.bot_waiting -> BotText("?", size = 19, color = requestOrange, weight = FontWeight.Bold)
-                    R.string.bot_working -> Canvas(Modifier.size(15.dp)) {
-                        drawArc(colors.warnText, -90f, 290f, false, style = Stroke(2.dp.toPx()))
+            Box(Modifier.size(TownTheme.spacing.rowIconWell), contentAlignment = Alignment.Center) {
+                if (actor != null) {
+                    BotFace(actor.id, 40.dp, ring = isWaiting || isWorking, progress = isWorking)
+                } else {
+                    TownRoomAvatar(room, index.avatars, 40.dp)
+                }
+                if (group == R.string.bot_done) {
+                    Box(
+                        Modifier
+                            .align(Alignment.BottomEnd)
+                            .size(15.dp)
+                            .clip(CircleShape)
+                            .background(colors.canvasFlush)
+                            .padding(1.5.dp)
+                            .clip(CircleShape)
+                            .background(colors.successSoft),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        TownIcon(R.drawable.ic_town_check, null, 9.dp, colors.successText)
                     }
-                    R.string.bot_done -> TownIcon(R.drawable.ic_town_check, null, 17.dp, colors.successText)
-                    else -> Box(Modifier.size(10.dp).border(1.dp, colors.inkSubtle, CircleShape))
                 }
             }
         },
-        trailing = {
-            if (room.unreadMessageCount > 0) BotText(room.unreadMessageCount.toString(), size = 13, color = requestOrange)
-            if (actor != null) BotFace(actor.id, 26.dp, false) else TownRoomAvatar(room, index.avatars, 27.dp)
-        }, click = click)
+        trailing = if (hasUnread) {
+            {
+                if (isWaiting) {
+                    BotNeedsYouPill(count = room.unreadMessageCount.coerceAtMost(99).toInt())
+                } else {
+                    Box(
+                        Modifier
+                            .defaultMinSize(minWidth = 20.dp, minHeight = 19.dp)
+                            .clip(CircleShape)
+                            .background(colors.ink)
+                            .padding(horizontal = 6.dp, vertical = 1.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        androidx.compose.material3.Text(
+                            text = room.unreadMessageCount.coerceAtMost(99).toString(),
+                            style = TownTheme.typography.badge.tabular().copy(fontWeight = FontWeight.SemiBold),
+                            color = colors.onPrimary,
+                            maxLines = 1,
+                        )
+                    }
+                }
+            }
+        } else null,
+        click = click,
+    )
 }
 
 @Composable
@@ -134,39 +198,105 @@ internal fun ColumnScope.ActivityList(state: LingerUiState, vm: LingerAppViewMod
     Box(Modifier.weight(1f).fillMaxWidth()) {
         LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 85.dp)) {
             if (events.isEmpty()) item { BotEmpty(if (unreadOnly) R.string.bot_no_unread else R.string.bot_no_activity) }
-            items(events, key = { "${it.source.roomId}:${it.source.messageId}" }) { event ->
+            itemsIndexed(events, key = { _, it -> "${it.source.roomId}:${it.source.messageId}" }) { idx, event ->
                 val label = stringResource(R.string.bot_unread)
-                Row(Modifier.fillMaxWidth().clickable {
-                    if (!state.core.demoMode && !state.canUseBotOperations()) {
-                        vm.openRoom(event.room.id, focusMessageId = event.source.messageId, sourceTab = RootTab.ACTIVITY)
-                    } else vm.openSource(event.source, state)
-                }
-                    .padding(start = 14.dp, end = 16.dp, top = 13.dp, bottom = 13.dp),
-                    horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    if (event.authorId in index.byId) BotFace(event.authorId, 41.dp, false)
-                    else TownRoomAvatar(event.room, index.avatars, 41.dp)
-                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            BotText(event.authorName.ifBlank { event.room.title() }, Modifier.weight(1f),
-                                16, weight = FontWeight.SemiBold)
-                            if (event.unread) Box(Modifier.size(8.dp).background(requestOrange, CircleShape)
-                                .semantics { contentDescription = label })
-                            BotText(formatCompactTimestamp(event.timestamp), Modifier.widthIn(max = 78.dp), 12, colors.inkMuted)
+                val rowInteraction = remember { MutableInteractionSource() }
+                val rowPressedBg = rememberRowPressBackground(rowInteraction)
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 56.dp)
+                        .background(rowPressedBg)
+                        .clickable(
+                            interactionSource = rowInteraction,
+                            indication = null,
+                            role = Role.Button,
+                        ) {
+                            if (!state.core.demoMode && !state.canUseBotOperations()) {
+                                vm.openRoom(event.room.id, focusMessageId = event.source.messageId, sourceTab = RootTab.ACTIVITY)
+                            } else vm.openSource(event.source, state)
                         }
-                        if (event.summary.isNotBlank()) BotText(event.summary, size = 15, color = colors.inkSecondary, lines = 2)
-                        BotText(event.room.title(), size = 13, color = colors.inkMuted)
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    if (event.authorId in index.byId) BotFace(event.authorId, 40.dp, false)
+                    else TownRoomAvatar(event.room, index.avatars, 40.dp)
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            androidx.compose.material3.Text(
+                                text = event.authorName.ifBlank { event.room.title() },
+                                style = TownTheme.typography.rowTitle.copy(
+                                    fontWeight = if (event.unread) FontWeight.SemiBold else FontWeight.Medium,
+                                ),
+                                color = colors.ink,
+                                maxLines = 1,
+                                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
+                            )
+                            if (event.unread) {
+                                Box(
+                                    Modifier
+                                        .size(7.dp)
+                                        .clip(CircleShape)
+                                        .background(colors.needsYouInk)
+                                        .semantics { contentDescription = label },
+                                )
+                            }
+                            androidx.compose.material3.Text(
+                                text = formatCompactTimestamp(event.timestamp),
+                                style = TownTheme.typography.badge.tabular().copy(fontWeight = FontWeight.Normal),
+                                color = colors.inkMuted,
+                                maxLines = 1,
+                            )
+                        }
+                        if (event.summary.isNotBlank()) {
+                            androidx.compose.material3.Text(
+                                text = stripMarkdownPreview(event.summary),
+                                style = TownTheme.typography.meta.copy(lineHeight = 18.sp),
+                                color = colors.inkSecondary,
+                                maxLines = 2,
+                                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                            )
+                        }
+                        androidx.compose.material3.Text(
+                            text = event.room.title(),
+                            style = TownTheme.typography.badge.copy(fontWeight = FontWeight.Normal),
+                            color = colors.inkMuted,
+                            maxLines = 1,
+                            overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                        )
                     }
                 }
-                TownHairline(startInset = 67.dp)
+                if (idx < events.lastIndex) {
+                    TownHairline(startInset = TownTheme.spacing.rowDividerWellInset)
+                }
             }
         }
-        Row(Modifier.align(Alignment.BottomEnd).padding(16.dp).heightIn(min = 48.dp)
-            .clip(CircleShape).background(if (unreadOnly) actionBlue else colors.muted)
-            .semantics { selected = unreadOnly }.clickable(role = Role.Button) { unreadOnly = !unreadOnly }
-            .padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(7.dp)) {
-            TownIcon(R.drawable.ic_town_filters, null, 18.dp, if (unreadOnly) Color.White else colors.ink)
-            BotText(stringResource(R.string.bot_unread), size = 14, color = if (unreadOnly) Color.White else colors.ink)
+        Row(
+            Modifier
+                .align(Alignment.BottomEnd)
+                .padding(16.dp)
+                .heightIn(min = TownTheme.spacing.touchTarget)
+                .clip(CircleShape)
+                .background(if (unreadOnly) colors.ink else colors.surfaceElevated)
+                .border(
+                    width = if (colors.isDark) 0.75.dp else TownTheme.spacing.hairline,
+                    color = if (unreadOnly) colors.ink else colors.borderStrong,
+                    shape = CircleShape,
+                )
+                .semantics { selected = unreadOnly }
+                .clickable(role = Role.Button) { unreadOnly = !unreadOnly }
+                .padding(horizontal = 16.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(7.dp),
+        ) {
+            TownIcon(R.drawable.ic_town_filters, null, 17.dp, if (unreadOnly) colors.onPrimary else colors.ink)
+            androidx.compose.material3.Text(
+                text = stringResource(R.string.bot_unread),
+                style = TownTheme.typography.button,
+                color = if (unreadOnly) colors.onPrimary else colors.ink,
+                maxLines = 1,
+            )
         }
     }
 }
