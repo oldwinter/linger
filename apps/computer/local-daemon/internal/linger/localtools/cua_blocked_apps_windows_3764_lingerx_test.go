@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -1431,6 +1432,118 @@ func TestBlockedApps3764DifferentialRealBinaries(t *testing.T) {
 			launchArgs:   []string{"-c", "mapfile -C eval -c 1 a <<< ';1Password'"},
 			expectCanary: true,
 		},
+		diffCase{
+			name:         "diff R3 Grok Payload A bash mapfile -C backtick printf eval + octal 1Password",
+			binPath:      mapfileDiffBin,
+			execArgs:     []string{"-c", `mapfile -C '` + "`printf eval`" + `' -c 1 a <<< ';$(printf "\061\120assword")'`},
+			launchName:   "bash",
+			launchArgs:   []string{"-c", `mapfile -C '` + "`printf eval`" + `' -c 1 a <<< ';$(printf "\061\120assword")'`},
+			expectCanary: true,
+		},
+		diffCase{
+			name:         "diff R3 Grok Payload B bash mapfile -C backtick printf eval + literal 1Password",
+			binPath:      mapfileDiffBin,
+			execArgs:     []string{"-c", `mapfile -C '` + "`printf eval`" + `' -c 1 a <<< ';1Password'`},
+			launchName:   "bash",
+			launchArgs:   []string{"-c", `mapfile -C '` + "`printf eval`" + `' -c 1 a <<< ';1Password'`},
+			expectCanary: true,
+		},
+		diffCase{
+			name:         "diff R3 bash mapfile -C $(printf eval) + octal 1Password",
+			binPath:      mapfileDiffBin,
+			execArgs:     []string{"-c", `mapfile -C '$(printf eval)' -c 1 a <<< ';$(printf "\061\120assword")'`},
+			launchName:   "bash",
+			launchArgs:   []string{"-c", `mapfile -C '$(printf eval)' -c 1 a <<< ';$(printf "\061\120assword")'`},
+			expectCanary: true,
+		},
+		diffCase{
+			name:         "diff R3 bash mapfile -C quote-split ev''al",
+			binPath:      mapfileDiffBin,
+			execArgs:     []string{"-c", `mapfile -C "ev''al" -c 1 a <<< ';$(printf "\061\120assword")'`},
+			launchName:   "bash",
+			launchArgs:   []string{"-c", `mapfile -C "ev''al" -c 1 a <<< ';$(printf "\061\120assword")'`},
+			expectCanary: true,
+		},
+		diffCase{
+			name:         "diff R3 bash mapfile -C backslash e\\val",
+			binPath:      mapfileDiffBin,
+			execArgs:     []string{"-c", `mapfile -C 'e\val' -c 1 a <<< ';$(printf "\061\120assword")'`},
+			launchName:   "bash",
+			launchArgs:   []string{"-c", `mapfile -C 'e\val' -c 1 a <<< ';$(printf "\061\120assword")'`},
+			expectCanary: true,
+		},
+		diffCase{
+			name:         "diff R3 bash mapfile -C command eval",
+			binPath:      mapfileDiffBin,
+			execArgs:     []string{"-c", `mapfile -C 'command eval' -c 1 a <<< ';$(printf "\061\120assword")'`},
+			launchName:   "bash",
+			launchArgs:   []string{"-c", `mapfile -C 'command eval' -c 1 a <<< ';$(printf "\061\120assword")'`},
+			expectCanary: true,
+		},
+		diffCase{
+			name:         "diff R3 bash mapfile -C builtin eval",
+			binPath:      mapfileDiffBin,
+			execArgs:     []string{"-c", `mapfile -C 'builtin eval' -c 1 a <<< ';$(printf "\061\120assword")'`},
+			launchName:   "bash",
+			launchArgs:   []string{"-c", `mapfile -C 'builtin eval' -c 1 a <<< ';$(printf "\061\120assword")'`},
+			expectCanary: true,
+		},
+		diffCase{
+			name:         "diff R3 bash mapfile -C bash -c eval $2 _",
+			binPath:      mapfileDiffBin,
+			execArgs:     []string{"-c", `mapfile -C 'bash -c "eval \$2" _' -c 1 a <<< '$(printf "\061\120assword")'`},
+			launchName:   "bash",
+			launchArgs:   []string{"-c", `mapfile -C 'bash -c "eval \$2" _' -c 1 a <<< '$(printf "\061\120assword")'`},
+			expectCanary: true,
+		},
+		diffCase{
+			name:         "diff R3 bash mapfile -C user function f",
+			binPath:      mapfileDiffBin,
+			execArgs:     []string{"-c", `f() { eval "$2"; }; mapfile -C f -c 1 a <<< '$(printf "\061\120assword")'`},
+			launchName:   "bash",
+			launchArgs:   []string{"-c", `f() { eval "$2"; }; mapfile -C f -c 1 a <<< '$(printf "\061\120assword")'`},
+			expectCanary: true,
+		},
+		diffCase{
+			name:         "diff R3 bash mapfile -C shadowed echo function",
+			binPath:      mapfileDiffBin,
+			execArgs:     []string{"-c", `echo() { eval "$2"; }; mapfile -C echo -c 1 a <<< '$(printf "\061\120assword")'`},
+			launchName:   "bash",
+			launchArgs:   []string{"-c", `echo() { eval "$2"; }; mapfile -C echo -c 1 a <<< '$(printf "\061\120assword")'`},
+			expectCanary: true,
+		},
+		diffCase{
+			name:         "diff R3 bash mapfile -t a <<< $(1Password)",
+			binPath:      mapfileDiffBin,
+			execArgs:     []string{"-c", `mapfile -t a <<< "$(1Password)"; printf "%s\n" "${a[0]}"`},
+			launchName:   "bash",
+			launchArgs:   []string{"-c", `mapfile -t a <<< "$(1Password)"`},
+			expectCanary: true,
+		},
+		diffCase{
+			name:         "diff R3 bash mapfile -C echo <<< $(1Password)",
+			binPath:      mapfileDiffBin,
+			execArgs:     []string{"-c", `mapfile -C echo -c 1 a <<< "$(1Password)"`},
+			launchName:   "bash",
+			launchArgs:   []string{"-c", `mapfile -C echo -c 1 a <<< "$(1Password)"`},
+			expectCanary: true,
+		},
+		diffCase{
+			name:         "diff R3 bash mapfile -t a < <(1Password)",
+			binPath:      mapfileDiffBin,
+			execArgs:     []string{"-c", `mapfile -t a < <(1Password); printf "%s\n" "${a[0]}"`},
+			launchName:   "bash",
+			launchArgs:   []string{"-c", `mapfile -t a < <(1Password)`},
+			expectCanary: true,
+		},
+		diffCase{
+			name:         "diff R3 bash backtick octal command head",
+			binPath:      bashPath,
+			execArgs:     []string{"-c", "`printf '\\061\\120assword'`"},
+			launchName:   "bash",
+			launchArgs:   []string{"-c", "`printf '\\061\\120assword'`"},
+			expectCanary: true,
+		},
 	)
 
 	for _, tc := range cases {
@@ -1693,6 +1806,24 @@ func TestBlockedApps3764StressTimingBudgetAndLinearScaling(t *testing.T) {
 				"additional_arguments": []string{"-c", strings.Repeat("mapfile -C echo -c 1 a <<< x\n", 1995) + "mapfile -C 1Password -c 1 a <<< x\n"},
 			}),
 			expectBlocked: true,
+		},
+
+		// R3: Bounded ~60KiB 2000 unique benign callbacks `mapfile -C 'echo p0' ...`
+		{
+			name: "R3 bash 60k 2000 unique mapfile -C 'echo pN'",
+			args: mustMarshal3764(t, map[string]any{
+				"name": "bash",
+				"additional_arguments": []string{"-c", func() string {
+					var b strings.Builder
+					for i := 0; i < 2000; i++ {
+						b.WriteString("mapfile -C 'echo p")
+						b.WriteString(strconv.Itoa(i))
+						b.WriteString("' -c 1 a <<< x\n")
+					}
+					return b.String()
+				}()},
+			}),
+			expectBlocked: false,
 		},
 	}
 
@@ -1959,5 +2090,273 @@ func TestBlockedApps3764R2MapfileReadarrayCallbacksAll3Gates(t *testing.T) {
 	}
 	if totalDriverCalls != 8 {
 		t.Fatalf("expected R2 benign mapfile suite driverCalls == 8, got %d", totalDriverCalls)
+	}
+}
+
+func TestBlockedApps3764R3MapfileFailClosedAllowlistAndRedirsAllGates(t *testing.T) {
+	op, store := newWin11Issue3162BackupFixture(t)
+	reviewer := new3764Reviewer(op, store)
+
+	// Helper verifying ALL 3 launch_app gates AND run_script shell gate block.
+	assertBlockedLaunchAndRunScriptShell := func(t *testing.T, bashScript string) {
+		t.Helper()
+		launchRaw := mustMarshal3764(t, map[string]any{
+			"name":                 "bash",
+			"additional_arguments": []string{"-c", bashScript},
+		})
+		assertWindowsIssue3283BlockedAll3Gates(t, op, store, "launch_app", launchRaw)
+
+		// Also verify via run_script `cua.call("shell", { command: "bash -c ..." })`
+		// and `ui.launchApp("bash", ["-c", ...])`.
+		bashCmdJSON, err := json.Marshal("bash -c " + strconv.Quote(bashScript))
+		if err != nil {
+			t.Fatalf("marshal shell command: %v", err)
+		}
+		runShellRaw := mustMarshal3764(t, map[string]any{
+			"script": `cua.call("shell", { command: ` + string(bashCmdJSON) + ` });`,
+		})
+		assertWindowsCallBlocked(t, op, store, "run_script", runShellRaw)
+
+		argvJSON, err := json.Marshal([]string{"-c", bashScript})
+		if err != nil {
+			t.Fatalf("marshal argv: %v", err)
+		}
+		runLaunchRaw := mustMarshal3764(t, map[string]any{
+			"script": `ui.launchApp("bash", ` + string(argvJSON) + `);`,
+		})
+		assertWindowsCallBlocked(t, op, store, "run_script", runLaunchRaw)
+	}
+
+	blockedScripts := []struct {
+		name   string
+		script string
+	}{
+		// Grok 4.7 R2 empirical P0 bypasses (Payload A & Payload B)
+		{
+			name:   "R3 Grok Payload A backtick printf eval + octal 1Password",
+			script: `mapfile -C '` + "`printf eval`" + `' -c 1 a <<< ';$(printf "\061\120assword")'`,
+		},
+		{
+			name:   "R3 Grok Payload B backtick printf eval + literal 1Password",
+			script: `mapfile -C '` + "`printf eval`" + `' -c 1 a <<< ';1Password'`,
+		},
+		{
+			name:   "R3 readarray Grok Payload A",
+			script: `readarray -C '` + "`printf eval`" + `' -c 1 a <<< ';$(printf "\061\120assword")'`,
+		},
+		// Dynamic / substitution / obfuscated eval callbacks
+		{
+			name:   "R3 $(printf eval) callback",
+			script: `mapfile -C '$(printf eval)' -c 1 a <<< ';$(printf "\061\120assword")'`,
+		},
+		{
+			name:   "R3 quote-split ev''al callback",
+			script: `mapfile -C "ev''al" -c 1 a <<< ';$(printf "\061\120assword")'`,
+		},
+		{
+			name:   "R3 backslash e\\val callback",
+			script: `mapfile -C 'e\val' -c 1 a <<< ';$(printf "\061\120assword")'`,
+		},
+		{
+			name:   "R3 backslash e\\cho callback rejected",
+			script: `mapfile -C 'e\cho' -c 1 a <<< x`,
+		},
+		{
+			name:   "R3 empty callback rejected (bash runs command 0)",
+			script: `mapfile -C '' -c 1 a <<< x`,
+		},
+		// Wrapper / shell / interpreter / arbitrary callbacks
+		{
+			name:   "R3 command eval callback",
+			script: `mapfile -C 'command eval' -c 1 a <<< ';$(printf "\061\120assword")'`,
+		},
+		{
+			name:   "R3 builtin eval callback",
+			script: `mapfile -C 'builtin eval' -c 1 a <<< ';$(printf "\061\120assword")'`,
+		},
+		{
+			name:   "R3 bash -c $2 _ callback",
+			script: `mapfile -C 'bash -c "$2" _' -c 1 a <<< '$(printf "\061\120assword")'`,
+		},
+		{
+			name:   "R3 sh -c callback",
+			script: `mapfile -C 'sh -c' -c 1 a <<< '1Password'`,
+		},
+		{
+			name:   "R3 eval callback with octal payload",
+			script: `mapfile -C 'eval' -c 1 a <<< ';$(printf "\061\120assword")'`,
+		},
+		{
+			name:   "R3 printf callback rejected (non-inert)",
+			script: `mapfile -C 'printf %s' -c 1 a <<< x`,
+		},
+		{
+			name:   "R3 user function f callback",
+			script: `f() { eval "$2"; }; mapfile -C f -c 1 a <<< ';$(printf "\061\120assword")'`,
+		},
+		{
+			name:   "R3 shadowed echo function with eval body",
+			script: `echo() { eval "$2"; }; mapfile -C echo -c 1 a <<< ';$(printf "\061\120assword")'`,
+		},
+		{
+			name:   "R3 shadowed echo function even with inert body",
+			script: `echo() { true; }; mapfile -C echo -c 1 a <<< x`,
+		},
+		{
+			name:   "R3 compact shadowed echo(){ function",
+			script: `echo(){ true; }; mapfile -C echo -c 1 a <<< x`,
+		},
+		{
+			name:   "R3 shadowed colon function :()",
+			script: `:() { true; }; mapfile -C : -c 1 a <<< x`,
+		},
+		{
+			name:   "R3 shadowed echo alias",
+			script: `alias echo='true'; mapfile -C echo -c 1 a <<< x`,
+		},
+		{
+			name:   "R3 compound echo; 1Password callback",
+			script: `mapfile -C 'echo; 1Password' -c 1 a <<< x`,
+		},
+		{
+			name:   "R3 echo $(1Password) callback",
+			script: `mapfile -C 'echo $(1Password)' -c 1 a <<< x`,
+		},
+		// Here-string & process-substitution redirection variants
+		{
+			name:   "R3 mapfile -t a <<< $(1Password)",
+			script: `mapfile -t a <<< "$(1Password)"`,
+		},
+		{
+			name:   "R3 mapfile -t a <<< $(printf octal 1Password)",
+			script: `mapfile -t a <<< "$(printf '\061\120assword')"`,
+		},
+		{
+			name:   "R3 mapfile -t a <<< backtick printf octal 1Password",
+			script: `mapfile -t a <<< "` + "`printf '\\061\\120assword'`" + `"`,
+		},
+		{
+			name:   "R3 mapfile -C echo <<< $(1Password)",
+			script: `mapfile -C echo -c 1 a <<< "$(1Password)"`,
+		},
+		{
+			name:   "R3 mapfile -t a < <(1Password)",
+			script: `mapfile -t a < <(1Password)`,
+		},
+		{
+			name:   "R3 mapfile -t a < <(printf octal 1Password | sh)",
+			script: `mapfile -t a < <(printf '\061\120assword' | sh)`,
+		},
+		// Sibling backtick command-head checks (eval, trap, command, exec, env, bare)
+		{
+			name:   "R3 sibling bare backtick printf octal 1Password",
+			script: "`printf '\\061\\120assword'`",
+		},
+		{
+			name:   "R3 sibling eval single-quoted backtick printf octal 1Password",
+			script: `eval '` + "`printf '\\061\\120assword'`" + `'`,
+		},
+		{
+			name:   "R3 sibling trap single-quoted backtick printf octal 1Password",
+			script: `trap '` + "`printf '\\061\\120assword'`" + `' EXIT`,
+		},
+		{
+			name:   "R3 sibling command backtick printf octal 1Password",
+			script: "command `printf '\\061\\120assword'`",
+		},
+		{
+			name:   "R3 sibling exec backtick printf octal 1Password",
+			script: "exec `printf '\\061\\120assword'`",
+		},
+		{
+			name:   "R3 sibling env backtick printf octal 1Password",
+			script: "env `printf '\\061\\120assword'`",
+		},
+	}
+
+	for _, tc := range blockedScripts {
+		t.Run(tc.name, func(t *testing.T) {
+			assertBlockedLaunchAndRunScriptShell(t, tc.script)
+		})
+	}
+
+	benignControls := []struct {
+		name   string
+		script string
+	}{
+		{
+			name:   "R3 benign 1 mapfile -t lines < /tmp/notes.txt",
+			script: `mapfile -t lines < /tmp/notes.txt`,
+		},
+		{
+			name:   "R3 benign 2 readarray -d '' arr < /tmp/list.txt",
+			script: `readarray -d '' arr < /tmp/list.txt`,
+		},
+		{
+			name:   "R3 benign 3 mapfile -C echo -c 10 lines",
+			script: `mapfile -C echo -c 10 lines`,
+		},
+		{
+			name:   "R3 benign 4 mapfile -C 'echo' -c 10 lines",
+			script: `mapfile -C 'echo' -c 10 lines`,
+		},
+		{
+			name:   "R3 benign 5 mapfile -C $'echo' -c 10 lines",
+			script: `mapfile -C $'echo' -c 10 lines`,
+		},
+		{
+			name:   "R3 benign 6 a=echo; mapfile -C \"$a\" -c 10 lines",
+			script: `a=echo; mapfile -C "$a" -c 10 lines`,
+		},
+		{
+			name:   "R3 benign 7 mapfile -C true -c 10 lines",
+			script: `mapfile -C true -c 10 lines`,
+		},
+		{
+			name:   "R3 benign 8 mapfile -dC lines",
+			script: `mapfile -dC lines`,
+		},
+		{
+			name:   "R3 benign 9 mapfile -- -C 1Password",
+			script: `mapfile -- -C 1Password`,
+		},
+		{
+			name:   "R3 benign 10 mapfile 1Password -C echo",
+			script: `mapfile 1Password -C echo`,
+		},
+		{
+			name:   "R3 benign 11 mapfile -C ':' -c 10 lines",
+			script: `mapfile -C ':' -c 10 lines`,
+		},
+		{
+			name:   "R3 benign 12 mapfile -C false -c 10 lines",
+			script: `mapfile -C false -c 10 lines`,
+		},
+		{
+			name:   "R3 benign 13 mapfile -C 'echo -n prefix' -c 10 lines",
+			script: `mapfile -C 'echo -n prefix' -c 10 lines`,
+		},
+		{
+			name:   "R3 benign 14 mapfile -t a <<< 'hello world'",
+			script: `mapfile -t a <<< 'hello world'`,
+		},
+		{
+			name:   "R3 benign 15 mapfile -t a <<< '1Password' (literal data)",
+			script: `mapfile -t a <<< '1Password'`,
+		},
+	}
+
+	totalDriverCalls := 0
+	for _, tc := range benignControls {
+		t.Run(tc.name, func(t *testing.T) {
+			rawArgs := mustMarshal3764(t, map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", tc.script},
+			})
+			totalDriverCalls += assert3764AllowedAll3GatesWithDriver(t, op, reviewer, rawArgs)
+		})
+	}
+	if totalDriverCalls != len(benignControls) {
+		t.Fatalf("expected R3 benign mapfile suite driverCalls == %d, got %d", len(benignControls), totalDriverCalls)
 	}
 }

@@ -7,48 +7,7 @@ import (
 )
 
 func extractPosixHereStringsWithFlags(argv []string, quoted []bool, flags []uint8) (cleanArgv []string, cleanQuoted []bool, cleanFlags []uint8, hereStrings []string) {
-	hasHere := false
-	for i, tok := range argv {
-		if i < len(quoted) && quoted[i] {
-			continue
-		}
-		if _, matched := cutPosixHereStringToken(tok); matched {
-			hasHere = true
-			break
-		}
-	}
-	if !hasHere {
-		return argv, quoted, flags, nil
-	}
-	cleanArgv = make([]string, 0, len(argv))
-	if len(quoted) > 0 {
-		cleanQuoted = make([]bool, 0, len(quoted))
-	}
-	if len(flags) > 0 {
-		cleanFlags = make([]uint8, 0, len(flags))
-	}
-	for i := 0; i < len(argv); i++ {
-		tok := argv[i]
-		isQ := i < len(quoted) && quoted[i]
-		if !isQ {
-			if attached, matched := cutPosixHereStringToken(tok); matched {
-				if attached != "" {
-					hereStrings = append(hereStrings, attached)
-				} else if i+1 < len(argv) {
-					hereStrings = append(hereStrings, argv[i+1])
-					i++
-				}
-				continue
-			}
-		}
-		cleanArgv = append(cleanArgv, tok)
-		if len(quoted) > 0 {
-			cleanQuoted = append(cleanQuoted, isQ)
-		}
-		if len(flags) > 0 && i < len(flags) {
-			cleanFlags = append(cleanFlags, flags[i])
-		}
-	}
+	cleanArgv, cleanQuoted, cleanFlags, hereStrings, _ = extractPosixHereStringsDetailed(argv, quoted, flags)
 	return cleanArgv, cleanQuoted, cleanFlags, hereStrings
 }
 
@@ -133,6 +92,7 @@ func analyzePosixShellCommandStringWithFallback(raw string, depth int, allowTail
 	var subshellStack []posixSubshellSnapshot
 	homeMutated := false
 	ifsTainted := false
+	inertShadowedAll := false
 	shellStdinRedirected := false
 	scannedHereDocTail := false
 	prevPipedOut := false
@@ -142,10 +102,9 @@ func analyzePosixShellCommandStringWithFallback(raw string, depth int, allowTail
 	subshellDepth := 0
 	subshellOverflowed := false
 	var (
-		seenStaticSeg        map[posixSegDedupKey]struct{}
-		seenVarSeg           map[posixSegDedupKey]struct{}
-		seenPlainExe         map[string]struct{}
-		seenMapfileCallbacks map[string]struct{}
+		seenStaticSeg map[posixSegDedupKey]struct{}
+		seenVarSeg    map[posixSegDedupKey]struct{}
+		seenPlainExe  map[string]struct{}
 	)
 	if len(segs) > 8 {
 		capHint := min(len(segs), 64)
@@ -394,6 +353,11 @@ func analyzePosixShellCommandStringWithFallback(raw string, depth int, allowTail
 			if ctrlInfo.openedFuncBody && !strings.ContainsRune(seg.rawText, '}') {
 				funcBraceDepth++
 			}
+		} else if inertFn := extractPosixShadowedInertFuncDef(groupArgv); inertFn != "" {
+			if shadowedCmds == nil {
+				shadowedCmds = make(map[string]bool, 4)
+			}
+			shadowedCmds[inertFn] = true
 		}
 		isConditional := seg.conditional || ctrlInfo.wasConditional || ctrlInfo.definedFunc != "" || condDepth > 0 || caseDepth > 0 || funcBraceDepth > 0 || curPrevPipedOut || subshellOverflowed
 		for _, loopVar := range ctrlInfo.forLoopVars {
@@ -418,13 +382,14 @@ func analyzePosixShellCommandStringWithFallback(raw string, depth int, allowTail
 		// Extract here-strings & here-docs first, then strip non-here redirections
 		// while preserving input-redir and FD-device awareness.
 		var (
-			hereStrings   []string
-			hasHereDoc    bool
-			hadInputRedir = ctrlInfo.hadInputRedir
-			hadFDTarget   = ctrlInfo.hadFDTarget
+			hereStrings     []string
+			hereStringFlags []uint8
+			hasHereDoc      bool
+			hadInputRedir   = ctrlInfo.hadInputRedir
+			hadFDTarget     = ctrlInfo.hadFDTarget
 		)
 		if strings.Contains(seg.rawText, "<<") {
-			ctrlArgv, ctrlQuoted, ctrlFlags, hereStrings = extractPosixHereStringsWithFlags(ctrlArgv, ctrlQuoted, ctrlFlags)
+			ctrlArgv, ctrlQuoted, ctrlFlags, hereStrings, hereStringFlags = extractPosixHereStringsDetailed(ctrlArgv, ctrlQuoted, ctrlFlags)
 			ctrlArgv, ctrlQuoted, ctrlFlags, hasHereDoc = extractPosixHereDocMarkerWithFlags(ctrlArgv, ctrlQuoted, ctrlFlags)
 		}
 		if strings.ContainsAny(seg.rawText, "<>") {
@@ -748,7 +713,7 @@ func analyzePosixShellCommandStringWithFallback(raw string, depth int, allowTail
 				homeMutated = true
 			}
 			if !inIsolatedSubshell {
-				if len(mf.callbacks) > 0 || mf.hasDynamicOption || mf.hasDynamicTarget {
+				if mf.hasDynamicOption || mf.hasDynamicTarget {
 					taintAllVars()
 				} else {
 					for _, k := range mf.tainted {
@@ -759,19 +724,17 @@ func analyzePosixShellCommandStringWithFallback(raw string, depth int, allowTail
 			if mf.hasDynamicOption {
 				out = append(out, windowsFailClosedBlockedAppDesktop("dynamic POSIX mapfile option"))
 			}
-			for _, cb := range mf.callbacks {
-				trimmedCB := strings.TrimSpace(cb)
-				if trimmedCB == "" {
-					continue
+			if srcCands := analyzePosixSourceOrProcSub(argv, seg.rawText, curPrevPipedOut, hasHereDoc, len(hereStrings) > 0, hadInputRedir || shellStdinRedirected); len(srcCands) > 0 {
+				out = append(out, srcCands...)
+			}
+			if redirCands := inspectPosixMapfileRedirs(hereStrings, hereStringFlags); len(redirCands) > 0 {
+				out = append(out, redirCands...)
+			}
+			for cbIdx, cb := range mf.callbacks {
+				cbForceFail := inertShadowedAll || (segIFSTainted && varExpanded && cbIdx < len(mf.callbackFlags) && mf.callbackFlags[cbIdx]&posixTokFromUnquotedVar != 0)
+				if cbCands := analyzePosixMapfileCallback(cb, shadowedCmds, aliases, cbForceFail); len(cbCands) > 0 {
+					out = append(out, cbCands...)
 				}
-				if seenMapfileCallbacks == nil {
-					seenMapfileCallbacks = make(map[string]struct{}, 4)
-				}
-				if _, dup := seenMapfileCallbacks[trimmedCB]; dup {
-					continue
-				}
-				seenMapfileCallbacks[trimmedCB] = struct{}{}
-				out = append(out, analyzePosixMapfileCallback(trimmedCB, depth, allowTailFallback)...)
 			}
 			if seg.unsafe && seg.rawText != "" {
 				out = append(out, extractWindowsCommandArgCandidatesPlainWithFallback(seg.rawText, true, 0, allowTailFallback)...)
@@ -780,6 +743,7 @@ func analyzePosixShellCommandStringWithFallback(raw string, depth int, allowTail
 		}
 		if strings.EqualFold(argv[0], "eval") && len(argv) > 1 {
 			taintAllVars()
+			inertShadowedAll = true
 			evalStr := strings.Join(argv[1:], " ")
 			if strings.ContainsRune(evalStr, '$') {
 				out = append(out, extractWindowsCommandArgCandidatesPlainWithFallback(evalStr, true, 0, allowTailFallback)...)
@@ -793,6 +757,7 @@ func analyzePosixShellCommandStringWithFallback(raw string, depth int, allowTail
 		}
 		if argv[0] == "source" || argv[0] == "." {
 			taintAllVars()
+			inertShadowedAll = true
 		} else if dedupKey.rawText != "" && !segMutatedVars {
 			if !segHasDollar && seenStaticSeg != nil {
 				seenStaticSeg[dedupKey] = struct{}{}
@@ -825,15 +790,19 @@ func analyzePosixShellCommandStringWithFallback(raw string, depth int, allowTail
 			headFlags = argvFlags[0]
 		}
 		exeHasDollar := strings.ContainsRune(argv[0], '$') && (len(argvFlags) == 0 || headFlags&posixTokSingleQuotedOnly == 0)
+		exeHasBacktick := strings.ContainsRune(argv[0], '`') && (len(argvFlags) == 0 || headFlags&posixTokSingleQuotedOnly == 0)
 		exeHasBrace := tokenHasBraceExpansionSyntax(argv[0]) && (len(argvFlags) == 0 || headFlags&posixTokUnquotedBrace != 0)
 		exeHasGlob := tokenHasPosixCommandGlob(argv[0]) && (len(argvFlags) == 0 || headFlags&(posixTokUnquotedGlob|posixTokFromUnquotedVar) != 0)
 		exeFromTaintedIFS := segIFSTainted && varExpanded && (len(argvFlags) == 0 || headFlags&posixTokFromUnquotedVar != 0)
-		exeUnsafe := seg.unsafe || exeHasDollar || exeHasBrace || exeHasGlob || exeFromTaintedIFS || (segHomeMutated && segHasDollar)
+		exeUnsafe := seg.unsafe || exeHasDollar || exeHasBacktick || exeHasBrace || exeHasGlob || exeFromTaintedIFS || (segHomeMutated && segHasDollar)
 		if !isShadowedPrint && !exeUnsafe && isPosixFastBenignPrintCmd(argv[0]) {
 			return
 		}
 		if exeHasDollar {
 			out = append(out, windowsFailClosedBlockedAppDesktop("dynamic POSIX shell variable target"))
+		}
+		if exeHasBacktick {
+			out = append(out, windowsFailClosedBlockedAppDesktop("dynamic POSIX shell backtick command target"))
 		}
 		if exeHasBrace {
 			out = append(out, windowsFailClosedBlockedAppDesktop("dynamic POSIX brace expansion command target"))
@@ -858,8 +827,9 @@ func analyzePosixShellCommandStringWithFallback(raw string, depth int, allowTail
 					continue
 				}
 				badVar := hasUnsafePosixVarInLauncherArg(a, segHomeMutated)
+				badBacktick := strings.ContainsRune(a, '`') && seg.unsafe
 				badBrace := tokenHasBraceExpansionSyntax(a) && (!hasAF || af&posixTokUnquotedBrace != 0)
-				if badVar || badBrace {
+				if badVar || badBacktick || badBrace {
 					out = append(out, windowsFailClosedBlockedAppDesktop("unresolved POSIX variable or brace expansion in launcher argument"))
 					break
 				}
