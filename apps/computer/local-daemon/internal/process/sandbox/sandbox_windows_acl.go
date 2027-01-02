@@ -636,19 +636,132 @@ func buildUnprotectedRestoreSDDL(dacl *windows.ACL, isDir bool) (string, error) 
 	return b.String(), nil
 }
 
+var currentWindowsTokenOwnerIdentityFn = currentWindowsTokenOwnerIdentity
+
+func currentWindowsTokenOwnerIdentity() (windowsTokenOwnerIdentity, error) {
+	token := windows.GetCurrentProcessToken()
+	user, err := token.GetTokenUser()
+	if err != nil {
+		return windowsTokenOwnerIdentity{}, fmt.Errorf("query current process token user: %w", err)
+	}
+	if user == nil || user.User.Sid == nil {
+		return windowsTokenOwnerIdentity{}, errors.New("current process token user SID is nil")
+	}
+	groups, err := token.GetTokenGroups()
+	if err != nil {
+		return windowsTokenOwnerIdentity{}, fmt.Errorf("query current process token groups: %w", err)
+	}
+	allGroups := groups.AllGroups()
+	outGroups := make([]windowsTokenGroup, 0, len(allGroups))
+	for _, g := range allGroups {
+		if g.Sid == nil {
+			continue
+		}
+		outGroups = append(outGroups, windowsTokenGroup{
+			SID:        g.Sid.String(),
+			Attributes: g.Attributes,
+		})
+	}
+	return windowsTokenOwnerIdentity{
+		UserSID:        user.User.Sid.String(),
+		UserAttributes: user.User.Attributes,
+		Groups:         outGroups,
+	}, nil
+}
+
+// callerIsEffectiveWindowsOwner reports whether the current process token is
+// the effective NTFS owner of origSD (matching either TokenUser or an enabled,
+// non-deny-only SE_GROUP_OWNER group in TokenGroups).
+func callerIsEffectiveWindowsOwner(origSD *windows.SECURITY_DESCRIPTOR) (bool, error) {
+	if origSD == nil {
+		return false, errNilWindowsSD
+	}
+	ownerSID, _, err := origSD.Owner()
+	if err != nil {
+		return false, fmt.Errorf("query Windows security descriptor owner: %w", err)
+	}
+	if ownerSID == nil {
+		return false, nil
+	}
+	tokenID, err := currentWindowsTokenOwnerIdentityFn()
+	if err != nil {
+		return false, err
+	}
+	return isEffectiveWindowsOwnerToken(ownerSID.String(), tokenID), nil
+}
+
+// daclSuppressesImplicitOwnerWriteDAC reports whether origDACL contains a
+// non-inherit-only OWNER RIGHTS (S-1-3-4) allow ACE. On Windows, an applicable
+// OWNER RIGHTS ACE overrides NTFS implicit owner READ_CONTROL | WRITE_DAC with
+// only the rights in that ACE, which read-only/parent-pin attenuation strips
+// of WRITE_DAC.
+func daclSuppressesImplicitOwnerWriteDAC(origDACL *windows.ACL) (bool, error) {
+	if origDACL == nil {
+		return false, errNilWindowsDACL
+	}
+	for i := uint32(0); i < uint32(origDACL.AceCount); i++ {
+		var ace *windows.ACCESS_ALLOWED_ACE
+		if err := windows.GetAce(origDACL, i, &ace); err != nil {
+			return false, fmt.Errorf("read ACE %d: %w", i, err)
+		}
+		if ace.Header.AceType != windows.ACCESS_ALLOWED_ACE_TYPE {
+			continue
+		}
+		if ace.Header.AceFlags&windows.INHERIT_ONLY_ACE != 0 {
+			continue
+		}
+		aceSID := (*windows.SID)(unsafe.Pointer(&ace.SidStart)) //nolint:gosec // Win32 ACE stores the SID inline starting at SidStart
+		if aceSID.IsWellKnown(windows.WinCreatorOwnerRightsSid) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// shouldPreserveCallerWriteDAC reports whether sealing origSD/origDACL must
+// retain pre-existing WRITE_DAC on the current user's own allow ACE so
+// UnlockPath and journal recovery do not lose WRITE_DAC to a foreign owner or
+// an OWNER RIGHTS override.
+func shouldPreserveCallerWriteDAC(origSD *windows.SECURITY_DESCRIPTOR, origDACL *windows.ACL) (bool, error) {
+	effectiveOwner, err := callerIsEffectiveWindowsOwner(origSD)
+	if err != nil {
+		return false, err
+	}
+	if !effectiveOwner {
+		return true, nil
+	}
+	return daclSuppressesImplicitOwnerWriteDAC(origDACL)
+}
+
 // buildReadOnlySealedSDDL monotonically attenuates origDACL in its exact
 // original ACE order by whitelisting only read/execute rights on every
 // non-SYSTEM allow ACE while preserving existing deny ACEs and inheritance
-// flags. Preserving relative order prevents an inherited deny ACE that
-// followed an explicit allow ACE from being promoted ahead of it. It never
-// synthesizes new ALLOW ACEs or escalates existing rights (FR stays FR; 0-ACE
-// deny-all DACLs fail closed).
-func buildReadOnlySealedSDDL(origDACL *windows.ACL, isDir bool) (string, error) {
+// flags. When preserveCallerWriteDAC is true (because the caller will not
+// receive NTFS implicit Owner WRITE_DAC), any applicable (non-inherit-only)
+// allow ACE matching the current user SID whose pre-seal expanded access mask
+// already included WRITE_DAC retains WRITE_DAC only, while all content,
+// metadata, delete, and WRITE_OWNER bits remain stripped. Preserving relative
+// order prevents an inherited deny ACE that followed an explicit allow ACE
+// from being promoted ahead of it. It never synthesizes new ALLOW ACEs or
+// escalates existing rights (FR stays FR; 0-ACE deny-all DACLs fail closed).
+func buildReadOnlySealedSDDL(origDACL *windows.ACL, isDir, preserveCallerWriteDAC bool) (string, error) {
 	if origDACL == nil {
 		return "", errNilWindowsDACL
 	}
 	if origDACL.AceCount == 0 {
 		return "", errEmptyDenyAllDACL
+	}
+
+	var currentUserSID *windows.SID
+	if preserveCallerWriteDAC {
+		var err error
+		currentUserSID, err = currentWindowsUserSIDFn()
+		if err != nil {
+			return "", fmt.Errorf("resolve current user SID: %w", err)
+		}
+		if currentUserSID == nil {
+			return "", errors.New("current user SID is nil")
+		}
 	}
 
 	aces := make([]string, 0, origDACL.AceCount)
@@ -675,9 +788,9 @@ func buildReadOnlySealedSDDL(origDACL *windows.ACL, isDir bool) (string, error) 
 		}
 
 		origAllowCount++
-		mask := uint32(ace.Mask)
+		rawMask := uint32(ace.Mask)
 		if aceSID.IsWellKnown(windows.WinLocalSystemSid) {
-			mask = expandFileGenericRights(mask)
+			mask := expandFileGenericRights(rawMask)
 			if mask == 0 {
 				continue
 			}
@@ -685,7 +798,14 @@ func buildReadOnlySealedSDDL(origDACL *windows.ACL, isDir bool) (string, error) 
 			continue
 		}
 
-		mask = stripWindowsWriteRights(mask)
+		expanded := expandFileGenericRights(rawMask)
+		mask := expanded & windowsReadExecuteMask
+		if preserveCallerWriteDAC &&
+			ace.Header.AceFlags&windows.INHERIT_ONLY_ACE == 0 &&
+			aceSID.Equals(currentUserSID) &&
+			expanded&windows.WRITE_DAC != 0 {
+			mask |= windows.WRITE_DAC
+		}
 		if mask == 0 {
 			continue
 		}

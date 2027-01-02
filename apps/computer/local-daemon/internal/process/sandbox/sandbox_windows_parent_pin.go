@@ -50,7 +50,11 @@ func stripWindowsParentPinRights(mask uint32) uint32 {
 // with UNPROTECTED_DACL_SECURITY_INFORMATION cleanly re-inherits the restored
 // ancestor DACL.
 func snapshotWindowsDACLFromHandle(handle windows.Handle, isDir bool) (windowsDACLSnapshot, error) {
-	origSD, err := windows.GetSecurityInfo(handle, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
+	origSD, err := windows.GetSecurityInfo(
+		handle,
+		windows.SE_FILE_OBJECT,
+		windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION,
+	)
 	if err != nil {
 		return windowsDACLSnapshot{}, err
 	}
@@ -75,9 +79,9 @@ func snapshotWindowsDACLFromHandle(handle windows.Handle, isDir bool) (windowsDA
 
 	var origSDDL string
 	if wasProtected {
-		origSDDL = origSD.String()
-		if origSDDL == "" {
-			return windowsDACLSnapshot{}, errors.New("protected windows security descriptor serialized empty")
+		origSDDL = extractWindowsSDDLDACLSection(origSD.String())
+		if !strings.HasPrefix(origSDDL, "D:") {
+			return windowsDACLSnapshot{}, errors.New("protected windows security descriptor serialized without DACL")
 		}
 	} else {
 		origSDDL, err = buildUnprotectedRestoreSDDL(origDACL, isDir)
@@ -86,14 +90,19 @@ func snapshotWindowsDACLFromHandle(handle windows.Handle, isDir bool) (windowsDA
 		}
 	}
 
-	readOnlySDDL, err := buildReadOnlySealedSDDL(origDACL, isDir)
+	preserveCallerWriteDAC, err := shouldPreserveCallerWriteDAC(origSD, origDACL)
+	if err != nil {
+		return windowsDACLSnapshot{}, fmt.Errorf("check windows owner: %w", err)
+	}
+
+	readOnlySDDL, err := buildReadOnlySealedSDDL(origDACL, isDir, preserveCallerWriteDAC)
 	if err != nil {
 		return windowsDACLSnapshot{}, fmt.Errorf("build read-only DACL: %w", err)
 	}
 
 	var parentPinSDDL string
 	if isDir {
-		parentPinSDDL, err = buildParentPinSealedSDDL(origDACL)
+		parentPinSDDL, err = buildParentPinSealedSDDL(origDACL, preserveCallerWriteDAC)
 		if err != nil {
 			return windowsDACLSnapshot{}, fmt.Errorf("build parent-pin DACL: %w", err)
 		}
@@ -112,12 +121,18 @@ func snapshotWindowsDACLFromHandle(handle windows.Handle, isDir bool) (windowsDA
 // WRITE_DAC, and WRITE_OWNER (keeping FILE_ADD_FILE and FILE_ADD_SUBDIRECTORY
 // for sibling creation) plus an inherit-only (IO) ACE carrying the original
 // inheritable flags and mask so sibling files and subdirectories inherit full
-// rights including DELETE. It always guarantees the current user explicit
-// this-folder (0x001201BF) + inherit-only (OICIIO 0x001F01FF) ACEs rather than
-// freezing a transient ancestor-inherited read-only ACE from an overlapping
-// ReadOnlySweep. Existing DENY ACEs, SYSTEM ACEs, and relative ACE ordering
-// are preserved verbatim, and invalid or unsupported DACLs fail closed.
-func buildParentPinSealedSDDL(origDACL *windows.ACL) (string, error) {
+// rights including DELETE. When preserveCallerWriteDAC is true (because the
+// caller will not receive NTFS implicit Owner WRITE_DAC), any applicable
+// (non-inherit-only) allow ACE matching the current user SID whose pre-seal
+// expanded access mask already included WRITE_DAC retains WRITE_DAC only,
+// while FILE_DELETE_CHILD, DELETE, and WRITE_OWNER remain stripped. It always
+// guarantees the current user explicit this-folder (0x001201BF, or 0x001601BF
+// when pre-existing caller WRITE_DAC is preserved) + inherit-only (OICIIO
+// 0x001F01FF) ACEs rather than freezing a transient ancestor-inherited
+// read-only ACE from an overlapping ReadOnlySweep. Existing DENY ACEs, SYSTEM
+// ACEs, and relative ACE ordering are preserved verbatim, and invalid or
+// unsupported DACLs fail closed.
+func buildParentPinSealedSDDL(origDACL *windows.ACL, preserveCallerWriteDAC bool) (string, error) {
 	if origDACL == nil {
 		return "", errNilWindowsDACL
 	}
@@ -128,11 +143,15 @@ func buildParentPinSealedSDDL(origDACL *windows.ACL) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("resolve current user SID: %w", err)
 	}
+	if currentUserSID == nil {
+		return "", errors.New("current user SID is nil")
+	}
 	currentUserSIDStr := currentUserSID.String()
 
 	aces := make([]string, 0, origDACL.AceCount*2+2)
 	origAllowCount := 0
 	hasUserThisFolder := false
+	userThisFolderHasWriteDAC := false
 	hasUserInheritOnly := false
 	explicitInsertIdx := -1
 
@@ -169,16 +188,28 @@ func buildParentPinSealedSDDL(origDACL *windows.ACL) (string, error) {
 			continue
 		}
 
-		isCurrentUser := currentUserSID != nil && aceSID.Equals(currentUserSID)
+		isCurrentUser := aceSID.Equals(currentUserSID)
 		expandedMask := expandFileGenericRights(rawMask)
+		retainCallerWriteDAC := preserveCallerWriteDAC &&
+			isCurrentUser &&
+			ace.Header.AceFlags&windows.INHERIT_ONLY_ACE == 0 &&
+			expandedMask&windows.WRITE_DAC != 0
 
 		// Never freeze a transient ancestor-inherited read-only ACE (e.g. from
 		// an overlapping ReadOnlySweep on an ancestor) for the current user:
 		// upgrade it directly to the writable ParentPin split ACEs.
 		if isCurrentUser && isInherited && (expandedMask&windowsParentPinDirMask != windowsParentPinDirMask || expandedMask&fileAllAccess != fileAllAccess) {
 			if !hasUserThisFolder {
-				aces = append(aces, fmt.Sprintf("(A;;0x%08x;;;%s)", windowsParentPinDirMask, currentUserSIDStr))
+				thisMask := windowsParentPinDirMask
+				if retainCallerWriteDAC {
+					thisMask |= windows.WRITE_DAC
+					userThisFolderHasWriteDAC = true
+				}
+				aces = append(aces, fmt.Sprintf("(A;;0x%08x;;;%s)", thisMask, currentUserSIDStr))
 				hasUserThisFolder = true
+			} else if retainCallerWriteDAC && !userThisFolderHasWriteDAC {
+				aces = append(aces, fmt.Sprintf("(A;;0x%08x;;;%s)", windows.WRITE_DAC, currentUserSIDStr))
+				userThisFolderHasWriteDAC = true
 			}
 			if !hasUserInheritOnly {
 				aces = append(aces, fmt.Sprintf("(A;OICIIO;0x%08x;;;%s)", fileAllAccess, currentUserSIDStr))
@@ -189,10 +220,18 @@ func buildParentPinSealedSDDL(origDACL *windows.ACL) (string, error) {
 
 		if ace.Header.AceFlags&windows.INHERIT_ONLY_ACE == 0 {
 			thisMask := stripWindowsParentPinRights(rawMask)
+			if retainCallerWriteDAC {
+				thisMask |= windows.WRITE_DAC
+			}
 			if thisMask != 0 {
 				aces = append(aces, fmt.Sprintf("(A;;0x%08x;;;%s)", thisMask, aceSID.String()))
-				if isCurrentUser && thisMask&windowsParentPinDirMask == windowsParentPinDirMask {
-					hasUserThisFolder = true
+				if isCurrentUser {
+					if thisMask&windowsParentPinDirMask == windowsParentPinDirMask {
+						hasUserThisFolder = true
+					}
+					if thisMask&windows.WRITE_DAC != 0 {
+						userThisFolderHasWriteDAC = true
+					}
 				}
 			}
 		}
