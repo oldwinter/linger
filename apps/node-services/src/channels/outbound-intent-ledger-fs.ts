@@ -134,6 +134,7 @@ export function ensureConfinedLedgerDir(
   }
   try {
     let created = false;
+    let existingMode: number | undefined;
     try {
       assertNoSymlinkAncestorsSync(dirPath, "Outbound intent ledger");
       const stat = lstatSync(dirPath, { bigint: true });
@@ -146,6 +147,7 @@ export function ensureConfinedLedgerDir(
         });
         return { ok: false, error: err };
       }
+      existingMode = Number(stat.mode) & 0o777;
     } catch (statErr) {
       if (!isNodeError(statErr, "ENOENT")) {
         throw statErr;
@@ -157,6 +159,12 @@ export function ensureConfinedLedgerDir(
       : pinParentDirSync(dirPath, "Outbound intent ledger");
     if (created) {
       hardenConfinedDirModeSync(pinnedDir, 0o700, "Outbound intent ledger");
+    } else if (existingMode !== undefined && (existingMode & 0o077) !== 0) {
+      hardenConfinedDirModeSync(
+        pinnedDir,
+        existingMode & 0o700,
+        "Outbound intent ledger",
+      );
     }
     return { ok: true, dirPath: pinnedDir.parentDir, pinnedDir };
   } catch (err) {
@@ -183,6 +191,7 @@ export function cleanupOwnerClaimFilesByPrefixBestEffort(
         : dirOrPinned;
     let unlinkedAny = false;
     withPinnedDirFdSync(pinnedDir, "Outbound intent ledger", (dirFd) => {
+      dirFd.hardenOwnerOnlyMode("Outbound intent ledger");
       for (const name of readdirSync(dirFd.dirPath)) {
         if (
           !isSafeLedgerFilename(name) ||
@@ -396,6 +405,7 @@ export function deleteConfinedLedgerEntryFile(
       pinnedDir,
       "Outbound intent ledger",
       (dirFd): "deleted" | "already_absent" | "unsafe_entry" => {
+        dirFd.hardenOwnerOnlyMode("Outbound intent ledger");
         const stat = dirFd.lstatEntry(filename, "Outbound intent ledger entry");
         if (!stat) {
           return "already_absent";

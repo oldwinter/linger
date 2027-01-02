@@ -1,6 +1,7 @@
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
+  chmodSync,
   closeSync,
   constants as fsConstants,
   existsSync,
@@ -12,6 +13,7 @@ import {
   readdirSync,
   readFileSync,
   readlinkSync,
+  renameSync,
   rmSync,
   symlinkSync,
   utimesSync,
@@ -32,8 +34,17 @@ import { createAgentContextHost } from "../src/agent/executor/workspace.js";
 import {
   cleanupOwnerClaimFilesByPrefixBestEffort,
   deleteConfinedLedgerEntryFile,
+  ensureConfinedLedgerDir,
 } from "../src/channels/outbound-intent-ledger-fs.js";
-import { renameConfinedSiblingFile } from "../src/confined-file-io.js";
+import {
+  pinParentDir,
+  pinParentDirSync,
+  renameConfinedEntryInDirFd,
+  renameConfinedEntryInDirFdSync,
+  renameConfinedSiblingFile,
+  withPinnedDirFd,
+  withPinnedDirFdSync,
+} from "../src/confined-file-io.js";
 import {
   installModelPackage,
   readInstalledModelPackageIntegrity,
@@ -724,6 +735,96 @@ describe("Security #3765 Slice 1/2 — P1-2 Linux renameat2(RENAME_EXCHANGE) TOC
     expect(
       readFileSync(path.join(benignTenant, "registry.corrupt.json"), "utf8"),
     ).toBe("{bad");
+    expect(countOpenFdsUnder(base)).toBe(0);
+    expect(countOpenFds() - fdsBefore).toBe(0);
+  });
+
+  it("detects post-rename inode mismatch with open-fd pinning (async & sync) and enforces 0700 parent dir modes with 0 FD leaks", async () => {
+    const base = makeTempDir("linger-3765-r2-inode-mode-");
+    const fdsBefore = countOpenFds();
+
+    // 1. Async renameConfinedEntryInDirFd post-rename inode mismatch detection
+    const asyncDir = path.join(base, "async-rename");
+    mkdirSync(asyncDir, { recursive: true, mode: 0o700 });
+    const asyncSrc = path.join(asyncDir, "source.json");
+    const asyncDecoy = path.join(asyncDir, "decoy.json");
+    writeFileSync(asyncSrc, '{"orig":1}', "utf8");
+    writeFileSync(asyncDecoy, '{"swapped":2}', "utf8");
+    const pinnedAsync = await pinParentDir(asyncDir, "R2 async");
+    await expect(
+      withPinnedDirFd(pinnedAsync, "R2 async", (dirFd) =>
+        renameConfinedEntryInDirFd(dirFd, "source.json", "target.json", {
+          label: "R2 async",
+          disallowOverwrite: true,
+          beforeRename: () => {
+            renameSync(asyncDecoy, asyncSrc);
+          },
+        }),
+      ),
+    ).rejects.toThrow(/destination identity mismatch after rename/i);
+
+    // 2. Sync renameConfinedEntryInDirFdSync post-rename inode mismatch detection
+    const syncDir = path.join(base, "sync-rename");
+    mkdirSync(syncDir, { recursive: true, mode: 0o700 });
+    const syncSrc = path.join(syncDir, "source.json");
+    const syncDecoy = path.join(syncDir, "decoy.json");
+    writeFileSync(syncSrc, '{"orig":1}', "utf8");
+    writeFileSync(syncDecoy, '{"swapped":2}', "utf8");
+    const pinnedSync = pinParentDirSync(syncDir, "R2 sync");
+    expect(() =>
+      withPinnedDirFdSync(pinnedSync, "R2 sync", (dirFd) =>
+        renameConfinedEntryInDirFdSync(dirFd, "source.json", "target.json", {
+          label: "R2 sync",
+          disallowOverwrite: true,
+          beforeRename: () => {
+            renameSync(syncDecoy, syncSrc);
+          },
+        }),
+      ),
+    ).toThrow(/destination identity mismatch after rename/i);
+
+    // 3. Owner-only 0700 mode enforcement on permissive existing ledger & soul-growth dirs
+    const ledgerDir = path.join(base, "ledger-permissive");
+    mkdirSync(ledgerDir, { recursive: true, mode: 0o755 });
+    chmodSync(ledgerDir, 0o755);
+    const ensured = ensureConfinedLedgerDir(
+      path.join(base, "ledger.json"),
+      ledgerDir,
+    );
+    expect(ensured.ok).toBe(true);
+    expect(lstatSync(ledgerDir).mode & 0o777).toBe(0o700);
+
+    // Read-only owner-only 0500 ledger dir is NOT loosened to 0700.
+    const roLedgerDir = path.join(base, "ledger-ro");
+    mkdirSync(roLedgerDir, { recursive: true, mode: 0o700 });
+    chmodSync(roLedgerDir, 0o500);
+    try {
+      const roRes = ensureConfinedLedgerDir(
+        path.join(base, "ro-ledger.json"),
+        roLedgerDir,
+      );
+      expect(roRes.ok).toBe(true);
+      expect(lstatSync(roLedgerDir).mode & 0o777).toBe(0o500);
+    } finally {
+      chmodSync(roLedgerDir, 0o700);
+    }
+
+    // Soul-growth quarantineCorruptRegistrySync tightens permissive 0755 tenant dir to 0700.
+    const soulRoot = path.join(base, "soul-mode");
+    const soulTenant = path.join(soulRoot, "tenants", "t-mode");
+    mkdirSync(soulTenant, { recursive: true, mode: 0o755 });
+    chmodSync(soulTenant, 0o755);
+    writeFileSync(path.join(soulTenant, "registry.json"), "{bad", "utf8");
+    expect(
+      quarantineCorruptRegistrySync(
+        soulRoot,
+        "t-mode",
+        "registry.json",
+        "registry.corrupt.json",
+      ),
+    ).toBe(true);
+    expect(lstatSync(soulTenant).mode & 0o777).toBe(0o700);
+
     expect(countOpenFdsUnder(base)).toBe(0);
     expect(countOpenFds() - fdsBefore).toBe(0);
   });

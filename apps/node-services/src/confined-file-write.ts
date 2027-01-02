@@ -55,6 +55,9 @@ const DIR_OPEN_FLAGS_SYNC =
   NOFOLLOW |
   (fsConstants.O_NONBLOCK ?? 0);
 
+const OPEN_READ_NOFOLLOW_FLAGS_SYNC =
+  fsConstants.O_RDONLY | NOFOLLOW | (fsConstants.O_NONBLOCK ?? 0);
+
 const OPEN_EXCLUSIVE_WRITE_FLAGS =
   fsConstants.O_WRONLY |
   fsConstants.O_CREAT |
@@ -83,6 +86,10 @@ const openFdSync = (
 
 const fstatBigIntSync = (fd: number): BigIntStats =>
   fstatSync(fd, { bigint: true });
+
+const fchmodFdSync = (fd: number, mode: number): void => {
+  fchmodSync(fd, mode);
+};
 
 const closeFdBestEffortSync = (fd: number): void => {
   try {
@@ -146,6 +153,7 @@ export interface PinnedDirFdSync {
   entryPath(segment: string, label?: string): string;
   lstatEntry(segment: string, label?: string): BigIntStats | undefined;
   verifyStillConfined(label?: string): void;
+  hardenOwnerOnlyMode(label?: string): void;
 }
 
 export interface UnlinkConfinedEntrySyncOptions {
@@ -163,6 +171,8 @@ export interface RenameConfinedEntrySyncOptions {
   readonly label?: string;
   readonly expectedIdentity?: EntryIdentity;
   readonly disallowOverwrite?: boolean;
+  /** Test-only hook invoked after final pre-rename lstat, right before rename. */
+  readonly beforeRename?: () => void;
 }
 
 export interface RemoveConfinedDirTreeOptions {
@@ -270,6 +280,14 @@ export function withPinnedDirFdSync<T>(
       verifyStillConfined(checkLabel = label): void {
         verifyDirFdStillConfinedSync(fd, pinned, checkLabel);
       },
+      hardenOwnerOnlyMode(modeLabel = label): void {
+        if (process.platform === "win32" || fd === undefined) return;
+        verifyDirFdStillConfinedSync(fd, pinned, modeLabel);
+        const mode = Number(fstatBigIntSync(fd).mode) & 0o777;
+        if ((mode & 0o077) !== 0) {
+          fchmodFdSync(fd, mode & 0o700);
+        }
+      },
     };
     return fn(dirFd);
   } finally {
@@ -308,7 +326,7 @@ function assertUnlinkableRegularStat(
 /**
  * Unlinks a single-link regular file inside an already-open `PinnedDirFdSync`
  * through `/proc/self/fd/<dirfd>/<baseName>` on Linux, verifying confinement
- * and `(dev, ino)` parity right before `unlinkSync`.
+ * right before the final `lstat` so `lstat -> unlinkSync` executes back-to-back.
  */
 export function unlinkConfinedEntryInDirFdSync(
   dirFd: PinnedDirFdSync,
@@ -317,20 +335,20 @@ export function unlinkConfinedEntryInDirFdSync(
 ): "deleted" | "already_absent" {
   const label = options.label ?? "Target";
   assertSafeSingleSegment(baseName, label);
+  const entryPath = dirFd.entryPath(baseName, label);
   dirFd.verifyStillConfined(label);
-  const preStat = dirFd.lstatEntry(baseName, label);
-  if (!preStat) return "already_absent";
-  assertUnlinkableRegularStat(preStat, label, options);
-  dirFd.verifyStillConfined(label);
-  const recheck = dirFd.lstatEntry(baseName, label);
-  if (!recheck) return "already_absent";
-  assertUnlinkableRegularStat(recheck, label, options);
-  if (recheck.dev !== preStat.dev || recheck.ino !== preStat.ino) {
-    throw new Error(`${label} identity changed before unlink`);
-  }
-  dirFd.verifyStillConfined(label);
+  let finalStat: BigIntStats;
   try {
-    unlinkPathSync(dirFd.entryPath(baseName, label));
+    finalStat = lstatBigIntSync(entryPath);
+  } catch (error) {
+    if (isNodeError(error, "ENOENT") || isNodeError(error, "ENOTDIR")) {
+      return "already_absent";
+    }
+    throw error;
+  }
+  assertUnlinkableRegularStat(finalStat, label, options);
+  try {
+    unlinkPathSync(entryPath);
     return "deleted";
   } catch (error) {
     if (isNodeError(error, "ENOENT")) return "already_absent";
@@ -351,7 +369,9 @@ export function unlinkConfinedEntryInPinnedDirSync(
 
 /**
  * Renames a single-link regular file to a sibling name inside an already-open
- * `PinnedDirFdSync` through `/proc/self/fd/<dirfd>/<name>` on Linux.
+ * `PinnedDirFdSync` through `/proc/self/fd/<dirfd>/<name>` on Linux, pinning
+ * an open source fd across rename on POSIX and verifying post-rename destination
+ * `(dev, ino)` parity.
  */
 export function renameConfinedEntryInDirFdSync(
   dirFd: PinnedDirFdSync,
@@ -367,13 +387,21 @@ export function renameConfinedEntryInDirFdSync(
   ) {
     return false;
   }
+  const srcPath = dirFd.entryPath(srcBaseName, label);
+  const dstPath = dirFd.entryPath(dstBaseName, label);
   dirFd.verifyStillConfined(label);
-  const preStat = dirFd.lstatEntry(srcBaseName, label);
-  if (!preStat) return false;
+  let preStat: BigIntStats;
+  try {
+    preStat = lstatBigIntSync(srcPath);
+  } catch (error) {
+    if (isNodeError(error, "ENOENT") || isNodeError(error, "ENOTDIR")) {
+      return false;
+    }
+    throw error;
+  }
   assertRegularSingleLinkStat(preStat, label);
   if (!matchesIdentity(preStat, options.expectedIdentity)) return false;
 
-  const dstPath = dirFd.entryPath(dstBaseName, label);
   try {
     const dstStat = lstatBigIntSync(dstPath);
     if (options.disallowOverwrite) return false;
@@ -385,14 +413,65 @@ export function renameConfinedEntryInDirFdSync(
     }
   }
 
-  dirFd.verifyStillConfined(label);
-  const recheck = dirFd.lstatEntry(srcBaseName, label);
-  if (!recheck) return false;
-  assertRegularSingleLinkStat(recheck, label);
-  if (recheck.dev !== preStat.dev || recheck.ino !== preStat.ino) return false;
-  dirFd.verifyStillConfined(label);
-  renamePathSync(dirFd.entryPath(srcBaseName, label), dstPath);
-  return true;
+  let srcFd: number | undefined;
+  try {
+    let expectedId: EntryIdentity = { dev: preStat.dev, ino: preStat.ino };
+    if (process.platform !== "win32") {
+      try {
+        srcFd = openFdSync(srcPath, OPEN_READ_NOFOLLOW_FLAGS_SYNC);
+      } catch (error) {
+        if (isNodeError(error, "ENOENT")) return false;
+        if (isNodeError(error, "ELOOP")) {
+          throw new Error(`${label} must not be a symlink`, { cause: error });
+        }
+        throw error;
+      }
+      const fdStat = fstatBigIntSync(srcFd);
+      assertRegularSingleLinkStat(fdStat, label);
+      if (!matchesIdentity(fdStat, expectedId)) {
+        throw new Error(`${label} source identity changed before rename`);
+      }
+      verifyLinuxFdConfinementSync(
+        srcFd,
+        path.join(dirFd.pinned.canonicalPath, srcBaseName),
+        { mode: "exclusive_write", label },
+      );
+      expectedId = { dev: fdStat.dev, ino: fdStat.ino };
+    }
+
+    dirFd.verifyStillConfined(label);
+    let finalSrc: BigIntStats;
+    try {
+      finalSrc = lstatBigIntSync(srcPath);
+    } catch (error) {
+      if (isNodeError(error, "ENOENT") || isNodeError(error, "ENOTDIR")) {
+        return false;
+      }
+      throw error;
+    }
+    assertRegularSingleLinkStat(finalSrc, label);
+    if (!matchesIdentity(finalSrc, expectedId)) {
+      throw new Error(`${label} source identity changed before rename`);
+    }
+    options.beforeRename?.();
+    renamePathSync(srcPath, dstPath);
+
+    let postDst: BigIntStats;
+    try {
+      postDst = lstatBigIntSync(dstPath);
+    } catch (error) {
+      throw new Error(`${label} destination missing after rename`, {
+        cause: error,
+      });
+    }
+    assertRegularSingleLinkStat(postDst, `${label} destination`);
+    if (!matchesIdentity(postDst, expectedId)) {
+      throw new Error(`${label} destination identity mismatch after rename`);
+    }
+    return true;
+  } finally {
+    if (srcFd !== undefined) closeFdBestEffortSync(srcFd);
+  }
 }
 
 export function renameConfinedSiblingFileSync(
@@ -536,7 +615,7 @@ export function writeConfinedFileAtomicSync(
         }
         tmpIdentity = { dev: fdStat.dev, ino: fdStat.ino };
         if (process.platform !== "win32") {
-          fchmodSync(fd, fileMode);
+          fchmodFdSync(fd, fileMode);
         }
         let offset = 0;
         while (offset < payloadBuf.byteLength) {

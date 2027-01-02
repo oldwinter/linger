@@ -822,6 +822,7 @@ export function quarantineCorruptRegistrySync(
   return wrapSync(
     () =>
       withPinnedDirFdSync(pinnedTenant, "Soul-growth tenant", (dirFd) => {
+        dirFd.hardenOwnerOnlyMode("Soul-growth tenant");
         const corruptEntry = findExactDirEntrySync(
           dirFd.dirPath,
           registryFilename,

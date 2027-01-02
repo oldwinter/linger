@@ -14,13 +14,17 @@ import { isNodeError } from "@linger/service-kit";
 
 import {
   assertSafeSingleSegment,
+  DIR_OPEN_FLAGS,
   isSafeSingleSegment,
   matchesIdentity,
   OPEN_EXCLUSIVE_WRITE_FLAGS,
+  OPEN_READ_NOFOLLOW_FLAGS,
   openPinnedDirFd,
   PinnedDirFd,
+  unlinkConfinedEntryInDirFd,
   withPinnedDirFd,
   type EntryIdentity,
+  type UnlinkConfinedEntryOptions,
 } from "./confined-dirfd-core.js";
 import {
   assertRegularSingleLinkStat,
@@ -35,8 +39,10 @@ export {
   matchesIdentity,
   openPinnedDirFd,
   PinnedDirFd,
+  unlinkConfinedEntryInDirFd,
   withPinnedDirFd,
   type EntryIdentity,
+  type UnlinkConfinedEntryOptions,
 };
 
 const MAX_CONFINED_DIR_REMOVAL_DEPTH = 64;
@@ -46,17 +52,13 @@ export interface RemoveConfinedDirTreeDirFdOptions {
   readonly expectedIdentity?: EntryIdentity;
 }
 
-export interface UnlinkConfinedEntryOptions {
-  readonly label?: string;
-  readonly expectedIdentity?: EntryIdentity;
-  readonly allowSymlink?: boolean;
-}
-
 export interface RenameConfinedEntryOptions {
   readonly label?: string;
   readonly expectedKind?: "file" | "directory";
   readonly expectedIdentity?: EntryIdentity;
   readonly disallowOverwrite?: boolean;
+  /** Test-only hook invoked after final pre-rename lstat, right before rename. */
+  readonly beforeRename?: () => Promise<void> | void;
 }
 
 export interface WriteConfinedFileInDirFdOptions {
@@ -68,53 +70,18 @@ export interface WriteConfinedFileInDirFdOptions {
   };
 }
 
-export async function unlinkConfinedEntryInDirFd(
-  dirFd: PinnedDirFd,
-  baseName: string,
-  options: UnlinkConfinedEntryOptions = {},
-): Promise<boolean> {
-  const label = options.label ?? "Target";
-  assertSafeSingleSegment(baseName, label);
-  await dirFd.verifyStillConfined(label);
-  const target = dirFd.entryPath(baseName, label);
-  let preStat: BigIntStats;
-  try {
-    preStat = await lstat(target, { bigint: true });
-  } catch (error) {
-    if (isNodeError(error, "ENOENT")) return false;
-    throw error;
-  }
-  if (!matchesIdentity(preStat, options.expectedIdentity)) {
-    throw new Error(`${label} identity changed before unlink`);
-  }
-  if (preStat.isSymbolicLink()) {
-    if (!options.allowSymlink) {
-      throw new Error(`${label} must not be a symlink`);
+function assertExpectedRenameKindStat(
+  stat: BigIntStats,
+  expectedKind: "file" | "directory",
+  label: string,
+): void {
+  if (expectedKind === "directory") {
+    if (stat.isSymbolicLink() || !stat.isDirectory()) {
+      throw new Error(`${label} must be a real directory`);
     }
-  } else {
-    assertRegularSingleLinkStat(preStat, label);
+    return;
   }
-  await dirFd.verifyStillConfined(label);
-  const recheck = await lstat(target, { bigint: true });
-  if (recheck.dev !== preStat.dev || recheck.ino !== preStat.ino) {
-    throw new Error(`${label} identity changed before unlink`);
-  }
-  await dirFd.verifyStillConfined(label);
-  try {
-    await unlink(target);
-    return true;
-  } catch (error) {
-    if (isNodeError(error, "ENOENT")) return false;
-    if (
-      process.platform === "win32" &&
-      preStat.isSymbolicLink() &&
-      (isNodeError(error, "EPERM") || isNodeError(error, "EISDIR"))
-    ) {
-      await rmdir(target);
-      return true;
-    }
-    throw error;
-  }
+  assertRegularSingleLinkStat(stat, label);
 }
 
 export async function renameConfinedEntryInDirFd(
@@ -132,29 +99,17 @@ export async function renameConfinedEntryInDirFd(
     return false;
   }
   const expectedKind = options.expectedKind ?? "file";
-  await dirFd.verifyStillConfined(label);
   const srcPath = dirFd.entryPath(srcBaseName, label);
   const dstPath = dirFd.entryPath(dstBaseName, label);
+  await dirFd.verifyStillConfined(label);
   const preStat = await lstat(srcPath, { bigint: true });
-  if (expectedKind === "directory") {
-    if (preStat.isSymbolicLink() || !preStat.isDirectory()) {
-      throw new Error(`${label} must be a real directory`);
-    }
-  } else {
-    assertRegularSingleLinkStat(preStat, label);
-  }
+  assertExpectedRenameKindStat(preStat, expectedKind, label);
   if (!matchesIdentity(preStat, options.expectedIdentity)) return false;
 
   try {
     const dstStat = await lstat(dstPath, { bigint: true });
     if (options.disallowOverwrite) return false;
-    if (expectedKind === "directory") {
-      if (dstStat.isSymbolicLink() || !dstStat.isDirectory()) {
-        throw new Error(`${label} destination must be a real directory`);
-      }
-    } else {
-      assertRegularSingleLinkStat(dstStat, label);
-    }
+    assertExpectedRenameKindStat(dstStat, expectedKind, `${label} destination`);
   } catch (error) {
     if (!isNodeError(error, "ENOENT")) {
       if (options.disallowOverwrite) return false;
@@ -162,17 +117,61 @@ export async function renameConfinedEntryInDirFd(
     }
   }
 
-  await dirFd.verifyStillConfined(label);
-  const recheck = await lstat(srcPath, { bigint: true });
-  if (expectedKind === "directory") {
-    if (recheck.isSymbolicLink() || !recheck.isDirectory()) return false;
-  } else {
-    assertRegularSingleLinkStat(recheck, label);
+  let srcHandle: FileHandle | undefined;
+  try {
+    let expectedId: EntryIdentity = { dev: preStat.dev, ino: preStat.ino };
+    if (process.platform !== "win32") {
+      try {
+        srcHandle = await open(
+          srcPath,
+          expectedKind === "directory"
+            ? DIR_OPEN_FLAGS
+            : OPEN_READ_NOFOLLOW_FLAGS,
+        );
+      } catch (error) {
+        if (isNodeError(error, "ELOOP")) {
+          throw new Error(`${label} must not be a symlink`, { cause: error });
+        }
+        throw error;
+      }
+      const fdStat = await srcHandle.stat({ bigint: true });
+      assertExpectedRenameKindStat(fdStat, expectedKind, label);
+      if (!matchesIdentity(fdStat, expectedId)) {
+        throw new Error(`${label} source identity changed before rename`);
+      }
+      await verifyLinuxFdConfinement(
+        srcHandle.fd,
+        path.join(dirFd.pinned.canonicalPath, srcBaseName),
+        { mode: "exclusive_write", label },
+      );
+      expectedId = { dev: fdStat.dev, ino: fdStat.ino };
+    }
+
+    await dirFd.verifyStillConfined(label);
+    const finalSrc = await lstat(srcPath, { bigint: true });
+    assertExpectedRenameKindStat(finalSrc, expectedKind, label);
+    if (!matchesIdentity(finalSrc, expectedId)) {
+      throw new Error(`${label} source identity changed before rename`);
+    }
+    if (options.beforeRename) await options.beforeRename();
+    await rename(srcPath, dstPath);
+
+    let postDst: BigIntStats;
+    try {
+      postDst = await lstat(dstPath, { bigint: true });
+    } catch (error) {
+      throw new Error(`${label} destination missing after rename`, {
+        cause: error,
+      });
+    }
+    assertExpectedRenameKindStat(postDst, expectedKind, `${label} destination`);
+    if (!matchesIdentity(postDst, expectedId)) {
+      throw new Error(`${label} destination identity mismatch after rename`);
+    }
+    return true;
+  } finally {
+    await srcHandle?.close().catch(() => undefined);
   }
-  if (recheck.dev !== preStat.dev || recheck.ino !== preStat.ino) return false;
-  await dirFd.verifyStillConfined(label);
-  await rename(srcPath, dstPath);
-  return true;
 }
 
 async function assertWritableTargetInDirFd(
@@ -272,7 +271,6 @@ export async function writeConfinedFileInDirFd(
       skipCleanupUnlink = true;
       throw new Error(`${label} temporary file changed before rename`);
     }
-    await dirFd.verifyStillConfined(label);
     await rename(tmpPath, targetPath);
     tmpCreated = false;
   } catch (error) {
@@ -323,6 +321,28 @@ async function assertSubtreeSafeDirFd(
   }
 }
 
+async function rmdirVerifiedChildInDirFd(
+  dirFd: PinnedDirFd,
+  name: string,
+  expectedId: EntryIdentity,
+  label: string,
+): Promise<void> {
+  const preRmdir = await dirFd.lstatEntry(name, label);
+  if (!preRmdir) return;
+  if (
+    preRmdir.isSymbolicLink() ||
+    !preRmdir.isDirectory() ||
+    !matchesIdentity(preRmdir, expectedId)
+  ) {
+    throw new Error(`${label} directory identity changed before rmdir`);
+  }
+  try {
+    await rmdir(dirFd.entryPath(name, label));
+  } catch (error) {
+    if (!isNodeError(error, "ENOENT")) throw error;
+  }
+}
+
 async function removeSubtreeBottomUpDirFd(
   dirFd: PinnedDirFd,
   label: string,
@@ -361,23 +381,8 @@ async function removeSubtreeBottomUpDirFd(
       } finally {
         await childFd.close();
       }
-      await dirFd.verifyStillConfined(label);
-      const preRmdir = await dirFd.lstatEntry(name, label);
-      if (!preRmdir) continue;
-      if (
-        preRmdir.isSymbolicLink() ||
-        !preRmdir.isDirectory() ||
-        !matchesIdentity(preRmdir, childId)
-      ) {
-        throw new Error(`${label} subdirectory identity changed before rmdir`);
-      }
-      try {
-        await rmdir(dirFd.entryPath(name, label));
-      } catch (error) {
-        if (!isNodeError(error, "ENOENT")) throw error;
-      }
+      await rmdirVerifiedChildInDirFd(dirFd, name, childId, label);
     } else {
-      await dirFd.verifyStillConfined(label);
       const preUnlink = await dirFd.lstatEntry(name, label);
       if (!preUnlink) continue;
       if (
@@ -405,12 +410,7 @@ export async function removeConfinedDirTreeInDirFd(
   assertSafeSingleSegment(segment, label);
   const targetStat = await parentFd.lstatEntry(segment, label);
   if (!targetStat) return false;
-  if (targetStat.isSymbolicLink()) {
-    throw new Error(`${label} directory must not be a symlink`);
-  }
-  if (!targetStat.isDirectory()) {
-    throw new Error(`${label} path must be a directory`);
-  }
+  assertExpectedRenameKindStat(targetStat, "directory", label);
   if (!matchesIdentity(targetStat, options.expectedIdentity)) {
     throw new Error(`${label} directory identity changed`);
   }
@@ -424,21 +424,7 @@ export async function removeConfinedDirTreeInDirFd(
   } finally {
     await targetFd.close();
   }
-  await parentFd.verifyStillConfined(label);
-  const preRmdir = await parentFd.lstatEntry(segment, label);
-  if (!preRmdir) return true;
-  if (
-    preRmdir.isSymbolicLink() ||
-    !preRmdir.isDirectory() ||
-    !matchesIdentity(preRmdir, targetId)
-  ) {
-    throw new Error(`${label} directory identity changed before rmdir`);
-  }
-  try {
-    await rmdir(parentFd.entryPath(segment, label));
-  } catch (error) {
-    if (!isNodeError(error, "ENOENT")) throw error;
-  }
+  await rmdirVerifiedChildInDirFd(parentFd, segment, targetId, label);
   return true;
 }
 

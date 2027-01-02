@@ -1,10 +1,19 @@
 import { constants as fsConstants, type BigIntStats } from "node:fs";
-import { lstat, mkdir, open, readdir, type FileHandle } from "node:fs/promises";
+import {
+  lstat,
+  mkdir,
+  open,
+  readdir,
+  rmdir,
+  unlink,
+  type FileHandle,
+} from "node:fs/promises";
 import path from "node:path";
 
 import { isNodeError } from "@linger/service-kit";
 
 import {
+  assertRegularSingleLinkStat,
   hasAsciiControlChars,
   isCanonicalPathStrictlyInsideRoot,
   pinParentDir,
@@ -21,6 +30,9 @@ export const DIR_OPEN_FLAGS =
   (fsConstants.O_DIRECTORY ?? 0) |
   NOFOLLOW |
   (fsConstants.O_NONBLOCK ?? 0);
+
+export const OPEN_READ_NOFOLLOW_FLAGS =
+  fsConstants.O_RDONLY | NOFOLLOW | (fsConstants.O_NONBLOCK ?? 0);
 
 export const OPEN_EXCLUSIVE_WRITE_FLAGS =
   fsConstants.O_WRONLY |
@@ -326,6 +338,55 @@ export async function openPinnedDirFd(
     return new PinnedDirFd(pinned, handle, label);
   } finally {
     if (!keep) await handle.close().catch(() => undefined);
+  }
+}
+
+export interface UnlinkConfinedEntryOptions {
+  readonly label?: string;
+  readonly expectedIdentity?: EntryIdentity;
+  readonly allowSymlink?: boolean;
+}
+
+export async function unlinkConfinedEntryInDirFd(
+  dirFd: PinnedDirFd,
+  baseName: string,
+  options: UnlinkConfinedEntryOptions = {},
+): Promise<boolean> {
+  const label = options.label ?? "Target";
+  assertSafeSingleSegment(baseName, label);
+  const target = dirFd.entryPath(baseName, label);
+  await dirFd.verifyStillConfined(label);
+  let finalStat: BigIntStats;
+  try {
+    finalStat = await lstat(target, { bigint: true });
+  } catch (error) {
+    if (isNodeError(error, "ENOENT")) return false;
+    throw error;
+  }
+  if (!matchesIdentity(finalStat, options.expectedIdentity)) {
+    throw new Error(`${label} identity changed before unlink`);
+  }
+  if (finalStat.isSymbolicLink()) {
+    if (!options.allowSymlink) {
+      throw new Error(`${label} must not be a symlink`);
+    }
+  } else {
+    assertRegularSingleLinkStat(finalStat, label);
+  }
+  try {
+    await unlink(target);
+    return true;
+  } catch (error) {
+    if (isNodeError(error, "ENOENT")) return false;
+    if (
+      process.platform === "win32" &&
+      finalStat.isSymbolicLink() &&
+      (isNodeError(error, "EPERM") || isNodeError(error, "EISDIR"))
+    ) {
+      await rmdir(target);
+      return true;
+    }
+    throw error;
   }
 }
 
