@@ -593,7 +593,11 @@ Section "LingerX"
   ; Install lightweight pure-ASCII CLI wrappers + console CLI shim after
   ; verifying $INSTDIR, $INSTDIR\bin, and each target file are NOT Windows
   ; reparse points (junctions/symlinks); remove any partial wrapper if an I/O
-  ; error occurs.
+  ; error occurs. Because current.json and outer LingerX.exe are already
+  ; committed above, any failure here is logged as a non-fatal warning (leaving
+  ; NSIS errors cleared and skipping the HKCU PATH append) so Desktop can
+  ; reconcile bin\ on the next healthy startup instead of triggering
+  ; .onInstFailed.
   StrCpy $1 0
   Push "$INSTDIR"
   Call CheckPathNotReparse
@@ -601,7 +605,9 @@ Section "LingerX"
   Push "$INSTDIR\bin"
   Call CheckPathNotReparse
   IfErrors cli_bin_unsafe
+  ClearErrors
   CreateDirectory "$INSTDIR\bin"
+  IfErrors cli_bin_create_failed
   Push "$INSTDIR\bin"
   Call CheckPathNotReparse
   IfErrors cli_bin_unsafe
@@ -613,7 +619,7 @@ Section "LingerX"
   IfErrors cli_shim_failed
   IfFileExists "$INSTDIR\bin\linger-cli.exe" linger_cmd_start
   cli_shim_failed:
-  DetailPrint "Failed to install CLI shim $INSTDIR\bin\linger-cli.exe."
+  DetailPrint "Warning: Failed to install CLI shim $INSTDIR\bin\linger-cli.exe."
   StrCpy $1 1
   Goto cli_wrappers_done
 
@@ -634,7 +640,7 @@ Section "LingerX"
   FileClose $0
   Goto lingerx_cmd_start
   linger_cmd_failed:
-  DetailPrint "Failed to write CLI wrapper $INSTDIR\bin\linger.cmd."
+  DetailPrint "Warning: Failed to write CLI wrapper $INSTDIR\bin\linger.cmd."
   StrCpy $1 1
 
   lingerx_cmd_start:
@@ -654,18 +660,22 @@ Section "LingerX"
   FileClose $0
   Goto cli_wrappers_done
   lingerx_cmd_failed:
-  DetailPrint "Failed to write CLI wrapper $INSTDIR\bin\lingerx.cmd."
+  DetailPrint "Warning: Failed to write CLI wrapper $INSTDIR\bin\lingerx.cmd."
+  StrCpy $1 1
+  Goto cli_wrappers_done
+
+  cli_bin_create_failed:
+  DetailPrint "Warning: Failed to create CLI directory $INSTDIR\bin."
   StrCpy $1 1
   Goto cli_wrappers_done
 
   cli_bin_unsafe:
-  DetailPrint "Refusing to write CLI wrappers through reparse point under $INSTDIR\bin."
+  DetailPrint "Warning: Refusing to write CLI wrappers through reparse point under $INSTDIR\bin."
   StrCpy $1 1
 
   cli_wrappers_done:
   ClearErrors
-  StrCmp $1 "0" +2
-  SetErrors
+  StrCmp $1 "0" 0 cli_path_skip
   ; Idempotently append $INSTDIR\bin to HKCU\Environment\Path as REG_EXPAND_SZ
   ; without expanding %VAR% tokens or truncating PATH values longer than 1024 bytes.
   System::Call 'Kernel32::SetEnvironmentVariable(t "LINGERX_BIN_DIR", t "$INSTDIR\bin")'
@@ -673,6 +683,13 @@ Section "LingerX"
   Pop $0
   System::Call 'Kernel32::SetEnvironmentVariable(t "LINGERX_BIN_DIR", n)'
   System::Call 'User32::SendMessageTimeoutW(p 0xffff, i 0x001A, p 0, t "Environment", i 0x0002, i 5000, *p 0)'
+  Goto cli_path_done
+
+  cli_path_skip:
+  DetailPrint "Warning: LingerX desktop installation succeeded, but CLI setup in $INSTDIR\bin was incomplete; skipping user PATH update and deferring CLI wrapper reconciliation to next healthy startup."
+
+  cli_path_done:
+  ClearErrors
 SectionEnd
 
 ; Neither a silent install nor an update shows the finish page to start

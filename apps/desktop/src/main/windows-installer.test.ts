@@ -1037,12 +1037,19 @@ it("registers and cleans up $INSTDIR\\bin in HKCU user PATH as REG_EXPAND_SZ wit
     installSection,
     'FileOpen $0 "$INSTDIR\\bin\\linger.cmd" w',
     'FileOpen $0 "$INSTDIR\\bin\\lingerx.cmd" w',
+    "cli_wrappers_done:",
+    "ClearErrors",
+    'StrCmp $1 "0" 0 cli_path_skip',
     'SetEnvironmentVariable(t "LINGERX_BIN_DIR", t "$INSTDIR\\bin")',
     "DoNotExpandEnvironmentNames",
     "ExpandString",
     'SetEnvironmentVariable(t "LINGERX_BIN_DIR", n)',
     'SendMessageTimeoutW(p 0xffff, i 0x001A, p 0, t "Environment"',
+    "cli_path_skip:",
+    "cli_path_done:",
+    "ClearErrors",
   );
+  expect(extractCliWrapperCallerBlock(script)).not.toContain("SetErrors");
 
   const uninstallSection = block('Section "Uninstall"', "SectionEnd");
   order(
@@ -1282,6 +1289,7 @@ const runNsisBlockWithVfs = (options: {
   readonly reparsePaths?: ReadonlySet<string>;
   readonly initialStack?: readonly string[];
   readonly preOpenedHandles?: ReadonlyMap<string, string>;
+  readonly failCreateDirPaths?: ReadonlySet<string>;
   readonly failFileOpenPaths?: ReadonlySet<string>;
   readonly failCopyDestinations?: ReadonlySet<string>;
   readonly failRenameSources?: ReadonlySet<string>;
@@ -1333,6 +1341,10 @@ const runNsisBlockWithVfs = (options: {
   const writeChunks = new Map<string, string[]>();
   const openHandles = new Map<string, string>();
   const detailLogs: string[] = [];
+  const nsExecCommands: string[] = [];
+  const envVarCalls: string[] = [];
+  let pathUpdateCalls = 0;
+  let wmSettingChangeCalls = 0;
   let abortedMessage: string | undefined;
   let nextHandleId = 1;
   let errorFlag = false;
@@ -1457,7 +1469,12 @@ const runNsisBlockWithVfs = (options: {
           if (a1 === undefined) {
             throw new Error("CreateDirectory requires path operand");
           }
-          createdDirs.add(expandNsisTemplate(a1, vars));
+          const targetDir = expandNsisTemplate(a1, vars);
+          if (options.failCreateDirPaths?.has(targetDir)) {
+            errorFlag = true;
+          } else {
+            createdDirs.add(targetDir);
+          }
           pc += 1;
           break;
         }
@@ -1764,6 +1781,22 @@ const runNsisBlockWithVfs = (options: {
             a1 !== undefined ? expandNsisTemplate(a1, vars) : "Aborted";
           return;
         }
+        case "nsExec::Exec": {
+          if (a1 === undefined) {
+            throw new Error("nsExec::Exec requires command operand");
+          }
+          const expandedCmd = expandNsisTemplate(a1, vars);
+          nsExecCommands.push(expandedCmd);
+          if (
+            expandedCmd.includes("CreateSubKey('Environment')") &&
+            expandedCmd.includes("GetValue('Path'")
+          ) {
+            pathUpdateCalls += 1;
+          }
+          stack.push("0");
+          pc += 1;
+          break;
+        }
         case "System::Call": {
           if (a1 === undefined) {
             throw new Error("System::Call requires spec operand");
@@ -1781,6 +1814,10 @@ const runNsisBlockWithVfs = (options: {
             }
           } else if (spec.includes("GetSystemTimeAsFileTime")) {
             vars.set("$1", options.fakeFileTime ?? "134170000000000000");
+          } else if (spec.includes("SetEnvironmentVariable")) {
+            envVarCalls.push(expandNsisTemplate(spec, vars));
+          } else if (spec.includes("SendMessageTimeoutW")) {
+            wmSettingChangeCalls += 1;
           } else {
             throw new Error(`Unsupported System::Call in VM: ${spec}`);
           }
@@ -1801,6 +1838,10 @@ const runNsisBlockWithVfs = (options: {
     writeChunks,
     openHandles,
     detailLogs,
+    nsExecCommands,
+    envVarCalls,
+    pathUpdateCalls,
+    wmSettingChangeCalls,
     errorFlag,
     abortedMessage,
     fileWriteCallCount,
@@ -1830,15 +1871,9 @@ const extractCliWrapperCallerBlock = (nsisSource: string): string => {
     'WriteRegStr HKCU "Software\\Classes\\linger\\shell\\open\\command" "" \'"$INSTDIR\\LingerX.exe" -- "%1"\'';
   const startIndex = activeLines.indexOf(afterUriHandlerLine);
   expect(startIndex).toBeGreaterThanOrEqual(0);
-  const endIndex = activeLines.findIndex(
-    (line, idx) =>
-      idx > startIndex &&
-      line.startsWith(
-        'System::Call \'Kernel32::SetEnvironmentVariable(t "LINGERX_BIN_DIR"',
-      ),
-  );
-  expect(endIndex).toBeGreaterThan(startIndex + 1);
-  return activeLines.slice(startIndex + 1, endIndex).join("\n");
+  const tailLines = activeLines.slice(startIndex + 1);
+  expect(tailLines.length).toBeGreaterThan(1);
+  return tailLines.join("\n");
 };
 
 const expandCmdBatchLine = (
@@ -2254,6 +2289,16 @@ it("executes the real installer.nsi CLI wrapper caller block with reparse checks
 
     const expectedBinDir = `${testCase.instDir}\\bin`;
     expect(run.errorFlag, `${testCase.label} errorFlag`).toBe(false);
+    expect(run.pathUpdateCalls, `${testCase.label} HKCU Path update`).toBe(1);
+    expect(run.wmSettingChangeCalls, `${testCase.label} WM_SETTINGCHANGE`).toBe(
+      1,
+    );
+    expect(run.envVarCalls, `${testCase.label} env var lifecycle`).toEqual([
+      truncateNsisString(
+        `Kernel32::SetEnvironmentVariable(t "LINGERX_BIN_DIR", t "${expectedBinDir}")`,
+      ),
+      'Kernel32::SetEnvironmentVariable(t "LINGERX_BIN_DIR", n)',
+    ]);
     expect(
       run.createdDirs.has(expectedBinDir),
       `${testCase.label} bin dir`,
@@ -2334,7 +2379,7 @@ it("executes the real installer.nsi CLI wrapper caller block with reparse checks
   }
 });
 
-it("refuses CLI shim and wrapper installation through reparse points in installer.nsi (Finding 8)", () => {
+it("refuses CLI shim and wrapper installation through reparse points without triggering .onInstFailed or updating HKCU PATH (Finding 8 & R2 P2)", () => {
   const functions = parseNsisFunctions(`${script}\n${versionedHelper}`);
   const callerBlock = compileNsisBlock(extractCliWrapperCallerBlock(script));
   const instDir = "C:\\Users\\Alice\\LingerX";
@@ -2352,17 +2397,50 @@ it("refuses CLI shim and wrapper installation through reparse points in installe
     lingerCmd,
     lingerxCmd,
   ]) {
+    const initialFiles = new Map([[shimSrc, "MZ-cli-shim"]]);
+    if (
+      reparseTarget === shimDst ||
+      reparseTarget === lingerCmd ||
+      reparseTarget === lingerxCmd
+    ) {
+      initialFiles.set(reparseTarget, "REPARSE-TARGET-UNMODIFIED");
+    }
     const run = runNsisBlockWithVfs({
       entryBlock: callerBlock,
       functions,
       instDir,
       initialVars: { $TargetVersionDir: targetVersionDir },
-      initialFiles: new Map([[shimSrc, "MZ-cli-shim"]]),
+      initialFiles,
       reparsePaths: new Set([reparseTarget]),
     });
     expect(
       run.errorFlag,
-      `reparse at ${reparseTarget} must set errorFlag`,
+      `reparse at ${reparseTarget} must remain non-fatal (errorFlag === false)`,
+    ).toBe(false);
+    expect(
+      run.pathUpdateCalls,
+      `reparse at ${reparseTarget} must skip HKCU PATH update`,
+    ).toBe(0);
+    expect(
+      run.wmSettingChangeCalls,
+      `reparse at ${reparseTarget} must skip WM_SETTINGCHANGE`,
+    ).toBe(0);
+    expect(
+      run.envVarCalls,
+      `reparse at ${reparseTarget} must not set LINGERX_BIN_DIR`,
+    ).toEqual([]);
+    expect(
+      run.detailLogs.some((msg) => msg.startsWith("Warning:")),
+      `reparse at ${reparseTarget} emits warning`,
+    ).toBe(true);
+    expect(
+      run.detailLogs.some(
+        (msg) =>
+          msg.includes("desktop installation succeeded") &&
+          msg.includes("skipping user PATH update") &&
+          msg.includes("next healthy startup"),
+      ),
+      `reparse at ${reparseTarget} logs deferred reconciliation warning`,
     ).toBe(true);
     expect(run.openHandles.size, `reparse at ${reparseTarget} handles`).toBe(0);
     expect(run.remainingStack, `reparse at ${reparseTarget} stack`).toEqual([
@@ -2373,11 +2451,11 @@ it("refuses CLI shim and wrapper installation through reparse points in installe
       expect(run.files.has(lingerCmd)).toBe(false);
       expect(run.files.has(lingerxCmd)).toBe(false);
     } else if (reparseTarget === shimDst) {
-      expect(run.files.has(shimDst)).toBe(false);
+      expect(run.files.get(shimDst)).toBe("REPARSE-TARGET-UNMODIFIED");
       expect(run.files.has(lingerCmd)).toBe(false);
       expect(run.files.has(lingerxCmd)).toBe(false);
     } else {
-      expect(run.files.has(reparseTarget)).toBe(false);
+      expect(run.files.get(reparseTarget)).toBe("REPARSE-TARGET-UNMODIFIED");
     }
   }
 });
@@ -2518,16 +2596,47 @@ it("executes real installer.nsi ChooseInstallVersionDir and launcher/pointer swa
   expect(failedInstall2.files.has(`${secondDir}\\LingerX.exe`)).toBe(false);
 });
 
-it("cleans up partial CLI wrappers and sets the NSIS error flag on FileOpen or mid-stream FileWrite failures (#2827, #3031)", () => {
+it("cleans up partial CLI wrappers, warns non-fatally without setting NSIS errorFlag, and skips HKCU PATH updates on post-commit CLI failures (#2827, #3031, R2 P2)", () => {
   const functions = parseNsisFunctions(`${script}\n${versionedHelper}`);
   const callerBlock = compileNsisBlock(extractCliWrapperCallerBlock(script));
   const instDir = `C:\\Users\\Alice\\${"\u4e2d".repeat(140)}\\dir_100%OS%_test`;
   const targetVersionDir = `${instDir}\\app-0.2.9`;
   const shimSrc = `${targetVersionDir}\\resources\\launcher\\linger-cli.exe`;
-  const lingerCmd = `${instDir}\\bin\\linger.cmd`;
-  const lingerxCmd = `${instDir}\\bin\\lingerx.cmd`;
+  const binDir = `${instDir}\\bin`;
+  const shimDst = `${binDir}\\linger-cli.exe`;
+  const lingerCmd = `${binDir}\\linger.cmd`;
+  const lingerxCmd = `${binDir}\\lingerx.cmd`;
 
-  // Baseline succeeds and tells us the total FileWrite count across both wrappers.
+  const expectNonFatalCliDeferral = (
+    run: ReturnType<typeof runNsisBlockWithVfs>,
+    label: string,
+  ) => {
+    expect(run.errorFlag, `${label} errorFlag must remain false`).toBe(false);
+    expect(run.pathUpdateCalls, `${label} must skip HKCU PATH update`).toBe(0);
+    expect(
+      run.wmSettingChangeCalls,
+      `${label} must skip WM_SETTINGCHANGE`,
+    ).toBe(0);
+    expect(run.envVarCalls, `${label} must not touch LINGERX_BIN_DIR`).toEqual(
+      [],
+    );
+    expect(run.openHandles.size, `${label} open handles`).toBe(0);
+    expect(run.remainingStack, `${label} stack`).toEqual([
+      "caller-stack-sentinel",
+    ]);
+    expect(
+      run.detailLogs.some(
+        (msg) =>
+          msg.includes("Warning:") &&
+          msg.includes("desktop installation succeeded") &&
+          msg.includes("skipping user PATH update") &&
+          msg.includes("next healthy startup"),
+      ),
+      `${label} deferred CLI warning`,
+    ).toBe(true);
+  };
+
+  // Baseline succeeds, updates HKCU PATH, and tells us the total FileWrite count across both wrappers.
   const baseline = runNsisBlockWithVfs({
     entryBlock: callerBlock,
     functions,
@@ -2536,12 +2645,45 @@ it("cleans up partial CLI wrappers and sets the NSIS error flag on FileOpen or m
     initialFiles: new Map([[shimSrc, "MZ-cli-shim"]]),
   });
   expect(baseline.errorFlag).toBe(false);
+  expect(baseline.pathUpdateCalls).toBe(1);
+  expect(baseline.wmSettingChangeCalls).toBe(1);
   expect(baseline.fileWriteCallCount).toBe(
     WINDOWS_CLI_CMD_WRAPPER_LINES.length * 2,
   );
   const writesPerWrapper = baseline.fileWriteCallCount / 2;
 
-  // 1. Simulated FileOpen failure on linger.cmd: no partial linger.cmd, lingerx.cmd intact, errorFlag set.
+  // 0a. Simulated CreateDirectory failure on $INSTDIR\bin: non-fatal, no writes, PATH skipped.
+  const createBinFail = runNsisBlockWithVfs({
+    entryBlock: callerBlock,
+    functions,
+    instDir,
+    initialVars: { $TargetVersionDir: targetVersionDir },
+    initialFiles: new Map([[shimSrc, "MZ-cli-shim"]]),
+    failCreateDirPaths: new Set([binDir]),
+  });
+  expectNonFatalCliDeferral(createBinFail, "CreateDirectory bin");
+  expect(createBinFail.files.has(shimDst)).toBe(false);
+  expect(createBinFail.files.has(lingerCmd)).toBe(false);
+  expect(createBinFail.files.has(lingerxCmd)).toBe(false);
+
+  // 0b. Simulated CopyFiles failure on bin\linger-cli.exe: non-fatal, no wrappers, PATH skipped.
+  const copyShimFail = runNsisBlockWithVfs({
+    entryBlock: callerBlock,
+    functions,
+    instDir,
+    initialVars: { $TargetVersionDir: targetVersionDir },
+    initialFiles: new Map([[shimSrc, "MZ-cli-shim"]]),
+    failCopyDestinations: new Set([shimDst]),
+  });
+  expectNonFatalCliDeferral(copyShimFail, "CopyFiles linger-cli.exe");
+  expect(copyShimFail.files.has(shimDst)).toBe(false);
+  expect(copyShimFail.files.has(lingerCmd)).toBe(false);
+  expect(copyShimFail.files.has(lingerxCmd)).toBe(false);
+  expect(
+    copyShimFail.detailLogs.some((msg) => msg.includes("linger-cli.exe")),
+  ).toBe(true);
+
+  // 1. Simulated FileOpen failure on linger.cmd: no partial linger.cmd, lingerx.cmd intact, non-fatal, PATH skipped.
   const openFailLinger = runNsisBlockWithVfs({
     entryBlock: callerBlock,
     functions,
@@ -2550,13 +2692,11 @@ it("cleans up partial CLI wrappers and sets the NSIS error flag on FileOpen or m
     initialFiles: new Map([[shimSrc, "MZ-cli-shim"]]),
     failFileOpenPaths: new Set([lingerCmd]),
   });
-  expect(openFailLinger.errorFlag).toBe(true);
-  expect(openFailLinger.openHandles.size).toBe(0);
-  expect(openFailLinger.remainingStack).toEqual(["caller-stack-sentinel"]);
+  expectNonFatalCliDeferral(openFailLinger, "FileOpen linger.cmd");
   expect(openFailLinger.files.has(lingerCmd)).toBe(false);
   expect(openFailLinger.files.get(lingerxCmd)).toBe(EXPECTED_CLI_CMD_WRAPPER);
 
-  // 2. Simulated FileOpen failure on lingerx.cmd: linger.cmd intact, no lingerx.cmd, errorFlag set.
+  // 2. Simulated FileOpen failure on lingerx.cmd: linger.cmd intact, no lingerx.cmd, non-fatal, PATH skipped.
   const openFailLingerx = runNsisBlockWithVfs({
     entryBlock: callerBlock,
     functions,
@@ -2565,15 +2705,12 @@ it("cleans up partial CLI wrappers and sets the NSIS error flag on FileOpen or m
     initialFiles: new Map([[shimSrc, "MZ-cli-shim"]]),
     failFileOpenPaths: new Set([lingerxCmd]),
   });
-  expect(openFailLingerx.errorFlag).toBe(true);
-  expect(openFailLingerx.openHandles.size).toBe(0);
-  expect(openFailLingerx.remainingStack).toEqual(["caller-stack-sentinel"]);
+  expectNonFatalCliDeferral(openFailLingerx, "FileOpen lingerx.cmd");
   expect(openFailLingerx.files.get(lingerCmd)).toBe(EXPECTED_CLI_CMD_WRAPPER);
   expect(openFailLingerx.files.has(lingerxCmd)).toBe(false);
 
-  // 3. Simulated mid-stream FileWrite failures at EVERY write site of linger.cmd
-  //    (@echo off, setlocal DisableDelayedExpansion, daemon invocation line):
-  //    partial file must be closed and deleted, errorFlag set, stack clean, lingerx.cmd intact.
+  // 3. Simulated mid-stream FileWrite failures at EVERY write site of linger.cmd:
+  //    partial file closed and deleted, non-fatal warning, PATH skipped, stack clean, lingerx.cmd intact.
   for (let failAt = 1; failAt <= writesPerWrapper; failAt += 1) {
     const writeFail = runNsisBlockWithVfs({
       entryBlock: callerBlock,
@@ -2583,17 +2720,7 @@ it("cleans up partial CLI wrappers and sets the NSIS error flag on FileOpen or m
       initialFiles: new Map([[shimSrc, "MZ-cli-shim"]]),
       failOnFileWriteCall: failAt,
     });
-    expect(writeFail.errorFlag, `linger.cmd write #${failAt} errorFlag`).toBe(
-      true,
-    );
-    expect(
-      writeFail.openHandles.size,
-      `linger.cmd write #${failAt} handles`,
-    ).toBe(0);
-    expect(
-      writeFail.remainingStack,
-      `linger.cmd write #${failAt} stack`,
-    ).toEqual(["caller-stack-sentinel"]);
+    expectNonFatalCliDeferral(writeFail, `linger.cmd write #${failAt}`);
     expect(
       writeFail.files.has(lingerCmd),
       `linger.cmd write #${failAt} partial wrapper deleted`,
@@ -2609,7 +2736,7 @@ it("cleans up partial CLI wrappers and sets the NSIS error flag on FileOpen or m
   }
 
   // 4. Simulated mid-stream FileWrite failure at EVERY write site of lingerx.cmd:
-  //    linger.cmd intact, partial lingerx.cmd closed and deleted, errorFlag set.
+  //    linger.cmd intact, partial lingerx.cmd closed and deleted, non-fatal warning, PATH skipped.
   for (
     let failAt = writesPerWrapper + 1;
     failAt <= writesPerWrapper * 2;
@@ -2623,18 +2750,7 @@ it("cleans up partial CLI wrappers and sets the NSIS error flag on FileOpen or m
       initialFiles: new Map([[shimSrc, "MZ-cli-shim"]]),
       failOnFileWriteCall: failAt,
     });
-    expect(
-      writeFailLingerx.errorFlag,
-      `lingerx.cmd write #${failAt} errorFlag`,
-    ).toBe(true);
-    expect(
-      writeFailLingerx.openHandles.size,
-      `lingerx.cmd write #${failAt} handles`,
-    ).toBe(0);
-    expect(
-      writeFailLingerx.remainingStack,
-      `lingerx.cmd write #${failAt} stack`,
-    ).toEqual(["caller-stack-sentinel"]);
+    expectNonFatalCliDeferral(writeFailLingerx, `lingerx.cmd write #${failAt}`);
     expect(
       writeFailLingerx.files.get(lingerCmd),
       `lingerx.cmd write #${failAt} sibling wrapper intact`,
