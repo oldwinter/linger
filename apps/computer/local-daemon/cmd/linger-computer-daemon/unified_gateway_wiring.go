@@ -654,19 +654,20 @@ func (a *localModelsCatalogAdapter) CatalogSnapshot(ctx context.Context, refresh
 			seen[id] = struct{}{}
 			available = true
 			entries = append(entries, unifiedgateway.CatalogModelEntry{
-				ID:            id,
-				Name:          m.Name,
-				Kind:          m.EffectiveKind(),
-				Capabilities:  m.EffectiveCapabilities(),
-				State:         m.State,
-				Installed:     m.Installed,
-				Engine:        m.Engine,
-				ContextTokens: m.ContextTokens,
-				DownloadBytes: m.SizeBytes,
-				VRAMBytes:     m.VRAMBytes,
-				Downloadable:  false,
-				Vision:        m.Vision,
-				Reasoning:     m.Reasoning,
+				ID:                 id,
+				Name:               m.Name,
+				Kind:               m.EffectiveKind(),
+				Capabilities:       m.EffectiveCapabilities(),
+				State:              m.State,
+				Installed:          m.Installed,
+				Engine:             m.Engine,
+				ContextTokens:      m.ContextTokens,
+				DownloadBytes:      m.SizeBytes,
+				VRAMBytes:          m.VRAMBytes,
+				Downloadable:       false,
+				Vision:             m.Vision,
+				Reasoning:          m.Reasoning,
+				ImageSecurityFloor: m.ImageSecurityFloor,
 			})
 		}
 	}
@@ -1332,37 +1333,8 @@ type imageGatewayAdapter struct {
 	media *daemon.LocalMediaService
 }
 
-func (a *imageGatewayAdapter) ListImageModels(_ context.Context) []unifiedgateway.ModelInfo {
-	if a == nil || a.media == nil {
-		return nil
-	}
-	st := a.media.ImageStatus()
-	out := make([]unifiedgateway.ModelInfo, 0, len(st.Presets))
-	for _, preset := range st.Presets {
-		installed := st.Attached || st.PresetAvailability[preset.ID]
-		if !installed {
-			continue
-		}
-		state := "idle"
-		var vram uint64
-		if st.Running && (st.ActiveModel == preset.ID || st.Attached) {
-			state = "loaded"
-			vram = preset.EstimatedPeakBytes
-		}
-		out = append(out, unifiedgateway.ModelInfo{
-			ID:             preset.ID,
-			Name:           preset.Name,
-			Kind:           unifiedgateway.ModelKindImageGeneration,
-			Capabilities:   []string{unifiedgateway.CapabilityImageGeneration},
-			State:          state,
-			Engine:         "mflux",
-			SizeBytes:      preset.EstimatedDiskBytes,
-			VRAMBytes:      vram,
-			MaxConcurrency: 1,
-			Installed:      true,
-		})
-	}
-	return out
+func (a *imageGatewayAdapter) ListImageModels(ctx context.Context) []unifiedgateway.ModelInfo {
+	return a.ResolveImageModels(ctx, "", true)
 }
 
 func (a *imageGatewayAdapter) GenerateImages(ctx context.Context, req unifiedgateway.ImageGenerateInput) (unifiedgateway.ImageGenerateOutput, error) {
@@ -1373,6 +1345,7 @@ func (a *imageGatewayAdapter) GenerateImages(ctx context.Context, req unifiedgat
 			Status:  http.StatusServiceUnavailable,
 		}
 	}
+	ctx = multimodal.EnsureMFluxRequestProbeScope(ctx)
 	n := req.N
 	if n <= 0 {
 		n = 1
@@ -1418,6 +1391,8 @@ func mapImageGatewayErr(err error) error {
 		}
 	}
 	switch {
+	case errors.Is(err, multimodal.ErrMFluxSecurityFloorBlocked):
+		return mapMFluxSecurityFloorGatewayErr(err)
 	case errors.Is(err, multimodal.ErrMFluxNotInstalled):
 		return &unifiedgateway.GatewayError{
 			Code:    "image_engine_not_installed",

@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"context"
 	"errors"
 	"net/http"
 
@@ -48,4 +49,34 @@ func classifyMFluxSecurityError(err error) (int, string, bool) {
 		return http.StatusServiceUnavailable, multimodal.CodeImageSecurityFloorBlocked, true
 	}
 	return 0, "", false
+}
+
+// ImageAvailabilityContext reports lightweight mflux binary/attachment
+// availability for presetID (or all presets when empty) without launching
+// local Python runtime probes.
+func (s *LocalMediaService) ImageAvailabilityContext(ctx context.Context, presetID string) multimodal.MFluxStatus {
+	if s == nil || s.mflux == nil {
+		return multimodal.MFluxStatus{
+			Installed:      false,
+			InstallHint:    multimodal.MFluxInstallHint,
+			IdleTTLSeconds: int(multimodal.DefaultMFluxIdleTTL.Seconds()),
+			Presets:        multimodal.BuiltinImagePresets(),
+		}
+	}
+	return s.mflux.AvailabilityContext(ctx, presetID)
+}
+
+// ImageStatusForGatewayContext reports mflux availability and generation-mode
+// security-floor status for presetID (or all presets when empty), propagating
+// ctx so runtime probes stop immediately when the caller cancels.
+func (s *LocalMediaService) ImageStatusForGatewayContext(ctx context.Context, presetID string) multimodal.MFluxStatus {
+	if s == nil || s.mflux == nil {
+		return multimodal.MFluxStatus{
+			Installed:      false,
+			InstallHint:    multimodal.MFluxInstallHint,
+			IdleTTLSeconds: int(multimodal.DefaultMFluxIdleTTL.Seconds()),
+			Presets:        multimodal.BuiltinImagePresets(),
+		}
+	}
+	return s.mflux.StatusForGatewayContext(ctx, presetID)
 }

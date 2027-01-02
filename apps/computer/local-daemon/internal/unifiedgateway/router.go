@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels/multimodal"
 )
 
 func (s *Service) buildGatewayHandler() http.Handler {
@@ -63,6 +65,7 @@ func (s *Service) buildGatewayHandler() http.Handler {
 			return
 		}
 		r = r.WithContext(withInboundMeshHop(r.Context(), r.Header))
+		r = r.WithContext(multimodal.WithMFluxRequestProbeScope(r.Context()))
 
 		s.activeRequests.Add(1)
 		s.notifyActivityChange()
@@ -163,8 +166,16 @@ func protocolForPath(path string) apiProtocol {
 
 func (s *Service) handleListModels(w http.ResponseWriter, r *http.Request, boundary string) {
 	started := s.now()
+	if r.Context().Err() != nil {
+		s.recordRequestMetric(started, "models", "models", boundary, 499, s.now().Sub(started).Milliseconds(), 0, 0, 0, 0, "cancelled")
+		return
+	}
 	cfg := s.Config()
 	all := s.listAllModels(r.Context())
+	if r.Context().Err() != nil {
+		s.recordRequestMetric(started, "models", "models", boundary, 499, s.now().Sub(started).Milliseconds(), 0, 0, 0, 0, "cancelled")
+		return
+	}
 	created := s.now().Unix()
 	data := make([]map[string]any, 0, len(all))
 	for _, m := range all {
@@ -203,13 +214,21 @@ func (s *Service) handleListModels(w http.ResponseWriter, r *http.Request, bound
 func (s *Service) handleGetModel(w http.ResponseWriter, r *http.Request, requestedID, boundary string) {
 	started := s.now()
 	cw := newCountingResponseWriter(w, s.clientWriteTimeout, nil)
+	if r.Context().Err() != nil {
+		s.recordRequestMetric(started, "models", "cancelled", boundary, 499, 0, 0, 0, 0, cw.written, "cancelled")
+		return
+	}
 	if len(strings.TrimSpace(requestedID)) > maxModelIDBytes {
 		writeProtocolError(cw, protoOpenAIChat, http.StatusBadRequest, "invalid_request_error", "invalid_model", "Model identifier exceeds maximum length.")
 		s.recordRequestMetric(started, "models", "invalid_request", boundary, http.StatusBadRequest, 0, 0, 0, 0, cw.written, "failed")
 		return
 	}
 	cfg := s.Config()
-	all := s.listAllModels(r.Context())
+	all, _ := s.listModelsForID(r.Context(), requestedID)
+	if r.Context().Err() != nil {
+		s.recordRequestMetric(started, "models", "cancelled", boundary, 499, 0, 0, 0, 0, cw.written, "cancelled")
+		return
+	}
 	if len(all) == 0 && s.catalog == nil && s.speech == nil && s.tts == nil && s.images == nil && s.ocr == nil {
 		writeProtocolError(cw, protoOpenAIChat, http.StatusNotFound, "invalid_request_error", "model_not_found", "Model not found.")
 		s.recordRequestMetric(started, "models", "unknown", boundary, http.StatusNotFound, 0, 0, 0, 0, cw.written, "failed")
@@ -289,6 +308,35 @@ func openAIModelObject(m ModelInfo, created int64) map[string]any {
 	}
 	if m.DefaultVoice != "" {
 		lingerMeta["default_voice"] = m.DefaultVoice
+	}
+	if sf := m.ImageSecurityFloor; sf != nil {
+		if sf.SecurityFloorOK != nil {
+			lingerMeta["security_floor_ok"] = *sf.SecurityFloorOK
+		}
+		if sf.SecurityFloorReason != "" {
+			lingerMeta["security_floor_reason"] = sf.SecurityFloorReason
+		}
+		if sf.MFluxVersion != "" {
+			lingerMeta["mflux_version"] = sf.MFluxVersion
+		}
+		if sf.MFluxV025Capable != nil {
+			lingerMeta["mflux_v025_capable"] = *sf.MFluxV025Capable
+		}
+		if sf.PythonVersion != "" {
+			lingerMeta["python_version"] = sf.PythonVersion
+		}
+		if sf.PillowVersion != "" {
+			lingerMeta["pillow_version"] = sf.PillowVersion
+		}
+		if sf.PillowVulnerable != nil {
+			lingerMeta["pillow_vulnerable"] = *sf.PillowVulnerable
+		}
+		if len(sf.SecurityAdvisories) > 0 {
+			lingerMeta["security_advisories"] = sf.SecurityAdvisories
+		}
+		if sf.SecurityRemediation != "" {
+			lingerMeta["security_remediation"] = sf.SecurityRemediation
+		}
 	}
 	obj["linger"] = lingerMeta
 	return obj

@@ -126,24 +126,25 @@ type StatusSnapshot struct {
 
 // ModelEntry is returned by GET /v1/unified-gateway/models for the UI list.
 type ModelEntry struct {
-	ID             string   `json:"id"`
-	Name           string   `json:"name"`
-	Kind           string   `json:"kind,omitempty"`
-	Capabilities   []string `json:"capabilities,omitempty"`
-	PiModel        string   `json:"pi_model"`
-	State          string   `json:"state"`
-	Engine         string   `json:"engine,omitempty"`
-	ContextTokens  uint64   `json:"context_tokens,omitempty"`
-	SizeBytes      uint64   `json:"size_bytes,omitempty"`
-	VRAMBytes      uint64   `json:"vram_bytes,omitempty"`
-	Vision         bool     `json:"vision"`
-	Reasoning      bool     `json:"reasoning"`
-	Efforts        []string `json:"efforts,omitempty"`
-	Voices         []string `json:"voices,omitempty"`
-	DefaultVoice   string   `json:"default_voice,omitempty"`
-	MaxConcurrency int      `json:"max_concurrency"`
-	Exposed        bool     `json:"exposed"`
-	ActiveRequests int      `json:"active_requests"`
+	ID                 string                  `json:"id"`
+	Name               string                  `json:"name"`
+	Kind               string                  `json:"kind,omitempty"`
+	Capabilities       []string                `json:"capabilities,omitempty"`
+	PiModel            string                  `json:"pi_model"`
+	State              string                  `json:"state"`
+	Engine             string                  `json:"engine,omitempty"`
+	ContextTokens      uint64                  `json:"context_tokens,omitempty"`
+	SizeBytes          uint64                  `json:"size_bytes,omitempty"`
+	VRAMBytes          uint64                  `json:"vram_bytes,omitempty"`
+	Vision             bool                    `json:"vision"`
+	Reasoning          bool                    `json:"reasoning"`
+	Efforts            []string                `json:"efforts,omitempty"`
+	Voices             []string                `json:"voices,omitempty"`
+	DefaultVoice       string                  `json:"default_voice,omitempty"`
+	MaxConcurrency     int                     `json:"max_concurrency"`
+	Exposed            bool                    `json:"exposed"`
+	ActiveRequests     int                     `json:"active_requests"`
+	ImageSecurityFloor *ImageSecurityFloorInfo `json:"image_security_floor,omitempty"`
 }
 
 // RequestMetric stores one secret-free call telemetry record in memory.
@@ -2016,7 +2017,7 @@ func (s *Service) Status(ctx context.Context) StatusSnapshot {
 	}
 	bindAddr := formatBindAddress(running, displayPort, lanIPs)
 
-	models := s.listAllModels(ctx)
+	models, _ := s.listModelsForResolution(ctx, "")
 	modelCount := 0
 	exposedCount := 0
 	loadedCount := 0

@@ -11,12 +11,72 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process"
 )
 
 const maxMFluxLauncherReadBytes = 1024
+
+type mfluxRequestProbeCacheKey struct{}
+
+type mfluxRequestProbeKey struct {
+	adapter    *MFluxAdapter
+	binaryPath string
+}
+
+type mfluxRequestProbeEntry struct {
+	probe MFluxRuntimeProbe
+	err   error
+}
+
+type mfluxRequestProbeCache struct {
+	mu      sync.Mutex
+	entries map[mfluxRequestProbeKey]mfluxRequestProbeEntry
+}
+
+func (c *mfluxRequestProbeCache) get(key mfluxRequestProbeKey) (mfluxRequestProbeEntry, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.entries == nil {
+		return mfluxRequestProbeEntry{}, false
+	}
+	entry, ok := c.entries[key]
+	return entry, ok
+}
+
+func (c *mfluxRequestProbeCache) set(key mfluxRequestProbeKey, entry mfluxRequestProbeEntry) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.entries == nil {
+		c.entries = make(map[mfluxRequestProbeKey]mfluxRequestProbeEntry, 4)
+	}
+	c.entries[key] = entry
+}
+
+// WithMFluxRequestProbeScope binds a fresh, request-scoped probe cache to ctx
+// so multiple status/resolution/generation checks within a single HTTP request
+// probe each local mflux binary at most once, while never sharing timeouts or
+// failures across independent concurrent or subsequent requests.
+func WithMFluxRequestProbeScope(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, mfluxRequestProbeCacheKey{}, &mfluxRequestProbeCache{})
+}
+
+// EnsureMFluxRequestProbeScope returns ctx unchanged if it already carries a
+// request-scoped probe cache, or binds a fresh scope otherwise.
+func EnsureMFluxRequestProbeScope(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if _, ok := ctx.Value(mfluxRequestProbeCacheKey{}).(*mfluxRequestProbeCache); ok {
+		return ctx
+	}
+	return WithMFluxRequestProbeScope(ctx)
+}
 
 type cachedMFluxProbe struct {
 	binaryPath     string
@@ -66,6 +126,29 @@ func (a *MFluxAdapter) probeRuntimeForBinary(ctx context.Context, binaryPath str
 	if err := ctx.Err(); err != nil {
 		return MFluxRuntimeProbe{Source: "unknown"}, err
 	}
+	reqCache, _ := ctx.Value(mfluxRequestProbeCacheKey{}).(*mfluxRequestProbeCache)
+	var reqKey mfluxRequestProbeKey
+	if reqCache != nil {
+		cleanBin := strings.TrimSpace(binaryPath)
+		if cleanBin != "" {
+			cleanBin = filepath.Clean(cleanBin)
+		}
+		reqKey = mfluxRequestProbeKey{
+			adapter:    a,
+			binaryPath: cleanBin,
+		}
+		if entry, ok := reqCache.get(reqKey); ok {
+			return entry.probe, entry.err
+		}
+	}
+	probed, probeErr := a.probeRuntimeForBinaryUncached(ctx, binaryPath)
+	if reqCache != nil && ctx.Err() == nil {
+		reqCache.set(reqKey, mfluxRequestProbeEntry{probe: probed, err: probeErr})
+	}
+	return probed, probeErr
+}
+
+func (a *MFluxAdapter) probeRuntimeForBinaryUncached(ctx context.Context, binaryPath string) (MFluxRuntimeProbe, error) {
 	timeout := a.cfg.ProbeTimeout
 	if timeout <= 0 {
 		timeout = defaultMFluxProbeTimeout
@@ -166,7 +249,136 @@ func (a *MFluxAdapter) checkLocalSecurityFloor(ctx context.Context, resolvedBin 
 	return EvaluateMFluxSecurityFloor(probe, a.cfg.RequireVerifiedSecurityFloor).SecurityFloorError()
 }
 
+func selectImagePresetsForQuery(presetID string) ([]ImagePreset, bool) {
+	all := BuiltinImagePresets()
+	trimmed := strings.TrimSpace(presetID)
+	if trimmed == "" {
+		return all, true
+	}
+	for _, p := range all {
+		if strings.EqualFold(p.ID, trimmed) {
+			return []ImagePreset{p}, true
+		}
+	}
+	return nil, false
+}
+
+// AvailabilityContext reports mflux attachment and binary installation state
+// for presetID (or all built-in presets when empty) without launching Python
+// runtime security-floor probes. It aborts immediately when ctx is canceled.
+func (a *MFluxAdapter) AvailabilityContext(ctx context.Context, presetID string) MFluxStatus {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	presets, matched := selectImagePresetsForQuery(presetID)
+	if !matched {
+		return MFluxStatus{
+			Attached: a != nil && a.attachedBaseURL != "",
+		}
+	}
+	if a == nil {
+		return MFluxStatus{
+			Installed:      false,
+			InstallHint:    MFluxInstallHint,
+			IdleTTLSeconds: int(DefaultMFluxIdleTTL.Seconds()),
+			Presets:        presets,
+		}
+	}
+	st := MFluxStatus{
+		Attached:           a.attachedBaseURL != "",
+		IdleTTLSeconds:     max(1, int(a.idleTTL.Seconds())),
+		Presets:            presets,
+		PresetAvailability: make(map[string]bool, len(presets)),
+	}
+	if ctx.Err() != nil {
+		return st
+	}
+	installed := false
+	if a.attachedBaseURL != "" {
+		installed = len(presets) > 0
+		for _, p := range presets {
+			st.PresetAvailability[p.ID] = true
+		}
+	} else {
+		for _, p := range presets {
+			if ctx.Err() != nil {
+				break
+			}
+			if genBin, genErr := a.ResolveBinaryForPreset(p.ID, false); genErr == nil && strings.TrimSpace(genBin) != "" {
+				installed = true
+				st.PresetAvailability[p.ID] = true
+			}
+		}
+	}
+	a.mu.Lock()
+	running := a.cmd != nil || (!a.closed && a.attachedBaseURL != "")
+	activeModel := a.activeModel
+	a.mu.Unlock()
+
+	st.Installed = installed
+	if !installed {
+		st.InstallHint = MFluxInstallHint
+	}
+	st.Running = running
+	st.ActiveModel = activeModel
+	return st
+}
+
+// StatusForGatewayContext reports mflux availability and generation-mode
+// security-floor status for presetID (or all built-in presets when empty),
+// skipping edit-only binaries not exposed on Unified Gateway /v1/models and
+// honoring ctx cancellation immediately.
+func (a *MFluxAdapter) StatusForGatewayContext(ctx context.Context, presetID string) MFluxStatus {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	presets, matched := selectImagePresetsForQuery(presetID)
+	if !matched {
+		return MFluxStatus{
+			Attached: a != nil && a.attachedBaseURL != "",
+		}
+	}
+	if a == nil {
+		st := MFluxStatus{
+			Installed:      false,
+			InstallHint:    MFluxInstallHint,
+			IdleTTLSeconds: int(DefaultMFluxIdleTTL.Seconds()),
+			Presets:        presets,
+		}
+		_, avail := a.populateStatusFromProbesWithEdit(ctx, &st, presets, false)
+		st.PresetAvailability = avail
+		return st
+	}
+	st := MFluxStatus{
+		Attached:       a.attachedBaseURL != "",
+		IdleTTLSeconds: max(1, int(a.idleTTL.Seconds())),
+		Presets:        presets,
+	}
+	if ctx.Err() != nil {
+		return st
+	}
+	installed, presetAvail := a.populateStatusFromProbesWithEdit(ctx, &st, presets, false)
+
+	a.mu.Lock()
+	running := a.cmd != nil || (!a.closed && a.attachedBaseURL != "")
+	activeModel := a.activeModel
+	a.mu.Unlock()
+
+	st.Installed = installed
+	if !installed {
+		st.InstallHint = MFluxInstallHint
+	}
+	st.Running = running
+	st.ActiveModel = activeModel
+	st.PresetAvailability = presetAvail
+	return st
+}
+
 func (a *MFluxAdapter) populateStatusFromProbes(ctx context.Context, st *MFluxStatus, presets []ImagePreset) (bool, map[string]bool) {
+	return a.populateStatusFromProbesWithEdit(ctx, st, presets, true)
+}
+
+func (a *MFluxAdapter) populateStatusFromProbesWithEdit(ctx context.Context, st *MFluxStatus, presets []ImagePreset, includeEdit bool) (bool, map[string]bool) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -253,7 +465,7 @@ func (a *MFluxAdapter) populateStatusFromProbes(ctx context.Context, st *MFluxSt
 		if ctx.Err() != nil {
 			break
 		}
-		if p.SupportsEdit {
+		if includeEdit && p.SupportsEdit {
 			editBin, editErr := a.ResolveBinaryForPreset(p.ID, true)
 			if editErr == nil && strings.TrimSpace(editBin) != "" {
 				installed = true
@@ -324,6 +536,10 @@ func defaultProbeMFluxRuntime(ctx context.Context, binaryPath string, extraPathD
 			return manifestProbe, nil
 		}
 		return MFluxRuntimeProbe{Source: "unknown"}, nil
+	}
+
+	if ctx != nil && ctx.Err() != nil {
+		return MFluxRuntimeProbe{Source: "unknown"}, ctx.Err()
 	}
 
 	// Use -I (isolated mode: implies -E -P -s, supported since Python 3.4) so

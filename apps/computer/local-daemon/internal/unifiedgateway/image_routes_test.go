@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -330,5 +332,76 @@ func TestImagesGenerationsEndpointValidationSecurityAndActivity(t *testing.T) {
 	}
 	if imgProv.maxSeen.Load() > 1 {
 		t.Fatalf("expected exclusive concurrency <= 1, observed max=%d", imgProv.maxSeen.Load())
+	}
+}
+
+type countingImageResolver struct {
+	listCalls    atomic.Int32
+	resolveCalls atomic.Int32
+	genCalls     atomic.Int32
+}
+
+func (c *countingImageResolver) ListImageModels(_ context.Context) []ModelInfo {
+	c.listCalls.Add(1)
+	return nil
+}
+
+func (c *countingImageResolver) ResolveImageModels(_ context.Context, _ string, _ bool) []ModelInfo {
+	c.resolveCalls.Add(1)
+	return nil
+}
+
+func (c *countingImageResolver) GenerateImages(_ context.Context, _ ImageGenerateInput) (ImageGenerateOutput, error) {
+	c.genCalls.Add(1)
+	return ImageGenerateOutput{}, nil
+}
+
+func TestImagesAndModelsPreCanceledContextZeroProviderCalls(t *testing.T) {
+	t.Parallel()
+
+	prov := &countingImageResolver{}
+	svc, err := NewService(Options{
+		StateDirectory: t.TempDir(),
+		Images:         prov,
+		AirgapEnabled:  func() bool { return false },
+		DiscoverLANIPs: func() []string { return nil },
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	defer svc.Close(context.Background())
+
+	key, _ := svc.SecretAPIKey()
+	port := svc.Config().Port
+
+	preCanceled, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	routes := []struct {
+		method string
+		path   string
+		body   string
+	}{
+		{method: http.MethodPost, path: "/v1/images/generations", body: `{"model":"flux2-klein-4b","prompt":"canceled","response_format":"b64_json"}`},
+		{method: http.MethodGet, path: "/v1/models"},
+		{method: http.MethodGet, path: "/v1/models/flux2-klein-4b"},
+	}
+	hostPort := "127.0.0.1:" + strconv.Itoa(port)
+	for _, rt := range routes {
+		req := httptest.NewRequest(rt.method, "http://"+hostPort+rt.path, strings.NewReader(rt.body))
+		req.Host = hostPort
+		req.RemoteAddr = "127.0.0.1:54321"
+		req.Header.Set("Authorization", "Bearer "+key)
+		if rt.body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		req = req.WithContext(preCanceled)
+		rec := httptest.NewRecorder()
+		svc.handler.ServeHTTP(rec, req)
+	}
+
+	if prov.listCalls.Load() != 0 || prov.resolveCalls.Load() != 0 || prov.genCalls.Load() != 0 {
+		t.Fatalf("pre-canceled public requests invoked image provider (list=%d resolve=%d gen=%d), want (0, 0, 0)",
+			prov.listCalls.Load(), prov.resolveCalls.Load(), prov.genCalls.Load())
 	}
 }
