@@ -2,7 +2,7 @@ id: no-zero-arg-zustand-store
 language: TypeScript
 severity: warning
 message: Avoid zero-argument whole-store subscriptions like useFooStore(); pass a focused selector to avoid full-store rerenders.
-note: Structural call-expression match naturally ignores hook declarations, class methods, and TypeScript interface/type signatures.
+note: Structural call-expression match naturally ignores hook declarations, class methods, TypeScript interface/type signatures, and React useContext resolver wrappers (useResolvedStore / useContext*Store).
 ignores:
   - "**/*.test.*"
   - "**/*.spec.*"
@@ -13,6 +13,11 @@ rule:
         field: function
         kind: identifier
         regex: ^use[A-Z][A-Za-z0-9_]*Store$
+    - not:
+        has:
+          field: function
+          kind: identifier
+          regex: ^use(?:Resolved|Context)[A-Za-z0-9_]*Store$
     - has:
         field: arguments
         kind: arguments
@@ -22,7 +27,7 @@ id: no-zero-arg-zustand-store-tsx
 language: Tsx
 severity: warning
 message: Avoid zero-argument whole-store subscriptions like useFooStore(); pass a focused selector to avoid full-store rerenders.
-note: Structural call-expression match naturally ignores hook declarations, class methods, and TypeScript interface/type signatures.
+note: Structural call-expression match naturally ignores hook declarations, class methods, TypeScript interface/type signatures, and React useContext resolver wrappers (useResolvedStore / useContext*Store).
 ignores:
   - "**/*.test.*"
   - "**/*.spec.*"
@@ -33,6 +38,11 @@ rule:
         field: function
         kind: identifier
         regex: ^use[A-Z][A-Za-z0-9_]*Store$
+    - not:
+        has:
+          field: function
+          kind: identifier
+          regex: ^use(?:Resolved|Context)[A-Za-z0-9_]*Store$
     - has:
         field: arguments
         kind: arguments

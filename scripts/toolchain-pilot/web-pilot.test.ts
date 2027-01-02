@@ -7,9 +7,17 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { parseAllDocuments } from "yaml";
 
-import { quoteWindowsArg, summarizeNumbers } from "./process-metrics.mjs";
+import {
+  buildWindowsProbeScript,
+  parseDarwinTimeStderr,
+  parseWindowsProbeOutput,
+  quoteWindowsArg,
+  runMeasuredProcess,
+  summarizeNumbers,
+} from "./process-metrics.mjs";
 import {
   formatHumanReport,
+  parseAstGrepOutput,
   parseCliArgs,
   PILOT_CONFIGS,
   resolveWebToolBinaries,
@@ -35,7 +43,7 @@ function runAstGrepTestSuite() {
 }
 
 describe("web toolchain pilot CLI and configuration", () => {
-  it("parses valid CLI flags and rejects invalid arguments", () => {
+  it("parses valid CLI flags and rejects invalid arguments including --target with eslint", async () => {
     expect(parseCliArgs([])).toMatchObject({
       tool: "all",
       benchmark: false,
@@ -66,6 +74,24 @@ describe("web toolchain pilot CLI and configuration", () => {
     expect(() => parseCliArgs(["--tool", "biome"])).toThrow(/Invalid --tool/);
     expect(() => parseCliArgs(["--runs", "0"])).toThrow(/positive integer/);
     expect(() => parseCliArgs(["--unknown-flag"])).toThrow(/Unknown argument/);
+    expect(() =>
+      parseCliArgs(["--tool", "eslint", "--target", "apps/web/src"]),
+    ).toThrow(/--target is not supported/);
+    expect(() =>
+      parseCliArgs([
+        "--tool",
+        "all",
+        "--include-eslint",
+        "--target",
+        "apps/web/src",
+      ]),
+    ).toThrow(/--target is not supported/);
+    await expect(
+      runPilot({
+        ...parseCliArgs(["--tool", "eslint"]),
+        target: os.tmpdir(),
+      }),
+    ).rejects.toThrow(/--target is not supported/);
   });
 
   it("validates web-oxlint.json, web-knip.json, and all 4 ast-grep rule YAMLs", () => {
@@ -119,7 +145,82 @@ describe("web toolchain pilot CLI and configuration", () => {
     expect(output).toContain("0 failed");
   });
 
-  it("summarizes numeric distributions and quotes Windows arguments safely", () => {
+  it("fails explicitly on non-zero ast-grep exit with empty or malformed stdout", async () => {
+    expect(() =>
+      parseAstGrepOutput("", 3, {
+        exitCode: 6,
+        stderr: "Error: Cannot read configuration.",
+      }),
+    ).toThrow(
+      /ast-grep failed \(exit 6\) with empty stdout.*Cannot read configuration/,
+    );
+
+    expect(() =>
+      parseAstGrepOutput("not-json", 3, {
+        exitCode: 2,
+        stderr: "unexpected crash",
+      }),
+    ).toThrow(/ast-grep returned invalid JSON \(exit 2\).*unexpected crash/);
+
+    expect(
+      parseAstGrepOutput("", 3, { exitCode: 0, stderr: "" }),
+    ).toMatchObject({
+      scannedFiles: 3,
+      findingsTotal: 0,
+      errors: 0,
+      warnings: 0,
+    });
+
+    const missingConfig = path.join(PILOT_DIR, "nonexistent-sgconfig.yml");
+    await expect(
+      runPilot({
+        ...parseCliArgs(["--tool", "ast-grep", "--target", PILOT_DIR]),
+        astGrepConfig: missingConfig,
+      }),
+    ).rejects.toThrow(/ast-grep failed \(exit \d+\) with empty stdout/);
+  });
+
+  it("strips macOS /usr/bin/time -l accounting blocks without corrupting child stderr", () => {
+    const darwinStats = [
+      "        0.42 real         0.21 user         0.04 sys",
+      "           52428800  maximum resident set size",
+      "                  0  average shared memory size",
+      "              12345  page reclaims",
+      "           41943040  peak memory footprint",
+      "",
+    ].join("\n");
+
+    const normal = parseDarwinTimeStderr(
+      `warning: check failed\n${darwinStats}`,
+    );
+    expect(normal).toEqual({
+      stderr: "warning: check failed\n",
+      peakRssBytes: 52_428_800,
+    });
+
+    const noTrailingNewline = parseDarwinTimeStderr(
+      `partial error line${darwinStats}`,
+    );
+    expect(noTrailingNewline).toEqual({
+      stderr: "partial error line",
+      peakRssBytes: 52_428_800,
+    });
+
+    const emptyChildStderr = parseDarwinTimeStderr(darwinStats);
+    expect(emptyChildStderr).toEqual({
+      stderr: "",
+      peakRssBytes: 52_428_800,
+    });
+
+    const unrelatedChildText =
+      "child logged 999 maximum resident set size without header\n";
+    expect(parseDarwinTimeStderr(unrelatedChildText)).toEqual({
+      stderr: unrelatedChildText,
+      peakRssBytes: null,
+    });
+  });
+
+  it("summarizes numbers, quotes Windows args, and validates Windows probe contracts", () => {
     expect(summarizeNumbers([10, 30, 20])).toEqual({
       count: 3,
       min: 10,
@@ -144,9 +245,100 @@ describe("web toolchain pilot CLI and configuration", () => {
     expect(quoteWindowsArg("plain-arg")).toBe("plain-arg");
     expect(quoteWindowsArg("path with space")).toBe('"path with space"');
     expect(quoteWindowsArg("")).toBe('""');
+
+    const probeScript = buildWindowsProbeScript();
+    expect(probeScript).toContain("CREATE_SUSPENDED | CREATE_NO_WINDOW");
+    expect(probeScript).toContain(
+      "if (!AssignProcessToJobObject(job, pi.hProcess))",
+    );
+    expect(probeScript).toContain("Marshal.GetLastWin32Error()");
+    expect(probeScript).toContain("TerminateProcess(pi.hProcess, 1)");
+    expect(probeScript).toContain("ResumeThread(pi.hThread)");
+
+    expect(
+      parseWindowsProbeOutput({
+        exitCode: 0,
+        stdout: "0,123.4,10485760,20971520,15728640,31457280\r\n",
+        stderr: "",
+      }),
+    ).toEqual({
+      exitCode: 0,
+      durationMs: 123.4,
+      peakSelfRssBytes: 10_485_760,
+      peakTreeRssBytes: 20_971_520,
+      peakProcCommitBytes: 15_728_640,
+      peakJobCommitBytes: 31_457_280,
+    });
+    expect(() =>
+      parseWindowsProbeOutput({
+        exitCode: 1,
+        stdout: "",
+        stderr: "AssignProcessToJobObject failed: Win32 error 5",
+      }),
+    ).toThrow(/AssignProcessToJobObject failed: Win32 error 5/);
   });
 
-  it("detects deterministic issues on an isolated fixture with oxlint and ast-grep", async () => {
+  it.skipIf(process.platform !== "win32")(
+    "measures a real Windows child-process tree peak RSS via suspended Job Object and fails closed on spawn errors",
+    async () => {
+      const tempDir = fs.mkdtempSync(
+        path.join(os.tmpdir(), "linger-win-job-rss-"),
+      );
+      try {
+        const grandchildScript = path.join(tempDir, "grandchild.cjs");
+        const parentScript = path.join(tempDir, "parent.cjs");
+        fs.writeFileSync(
+          grandchildScript,
+          [
+            "const buf = Buffer.alloc(48 * 1024 * 1024, 1);",
+            "Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 120);",
+            "process.stdout.write(String(buf[0]));",
+          ].join("\n"),
+          "utf8",
+        );
+        fs.writeFileSync(
+          parentScript,
+          [
+            'const { spawnSync } = require("node:child_process");',
+            'const res = spawnSync(process.execPath, [process.argv[2]], { encoding: "utf8", windowsHide: true });',
+            'process.stdout.write(`${process.env.PILOT_TEST_MARKER}|${process.env.PILOT_EXE ?? "clean"}|${process.cwd()}|${res.stdout}`);',
+            'process.stderr.write("child-stderr-ok");',
+            "process.exit(res.status ?? 1);",
+          ].join("\n"),
+          "utf8",
+        );
+
+        const measured = await runMeasuredProcess(
+          process.execPath,
+          [parentScript, grandchildScript],
+          {
+            cwd: tempDir,
+            env: { ...process.env, PILOT_TEST_MARKER: "env-ok" },
+            measureMemory: true,
+          },
+        );
+        expect(measured.exitCode).toBe(0);
+        expect(measured.stdout).toBe(`env-ok|clean|${tempDir}|1`);
+        expect(measured.stderr).toBe("child-stderr-ok");
+        expect(measured.peakRssMiB).toBeGreaterThan(
+          measured.peakSelfRssMiB ?? 0,
+        );
+        expect(measured.peakRssMiB).toBeGreaterThanOrEqual(40);
+
+        await expect(
+          runMeasuredProcess(
+            path.join(tempDir, "missing-executable-xyz.exe"),
+            [],
+            { cwd: tempDir, measureMemory: true },
+          ),
+        ).rejects.toThrow(/CreateProcessW failed: Win32 error/);
+      } finally {
+        fs.rmSync(tempDir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it("detects deterministic issues on an isolated fixture with oxlint and ast-grep and reports exitCode", async () => {
     const fixtureDir = fs.mkdtempSync(
       path.join(os.tmpdir(), "linger-web-pilot-fixture-"),
     );
@@ -171,9 +363,12 @@ describe("web toolchain pilot CLI and configuration", () => {
           "export interface StoreContract {",
           "  useExampleStore(): string;",
           "}",
+          "declare function useResolvedStore(): string;",
+          "declare function useContextThemeStore(): string;",
           "const collator = new Intl.Collator('en', { numeric: true });",
           "export function sortNames(names: string[]): string[] {",
-          "  return names.toSorted((a, b) => collator.compare(a, b));",
+          "  const resolved = `${useResolvedStore()}-${useContextThemeStore()}`;",
+          "  return [...names, resolved].toSorted((a, b) => collator.compare(a, b));",
           "}",
           "",
         ].join("\n"),
@@ -204,6 +399,9 @@ describe("web toolchain pilot CLI and configuration", () => {
         "no-wait-for-timeout-in-tests": 1,
         "no-zero-arg-zustand-store-tsx": 1,
       });
+      const astHuman = formatHumanReport(astReport);
+      expect(astHuman).toContain("- ast-grep:");
+      expect(astHuman).toContain("exitCode=1");
 
       const oxlintReport = await runPilot(
         parseCliArgs([
@@ -219,7 +417,7 @@ describe("web toolchain pilot CLI and configuration", () => {
       const oxlintEntry = oxlintReport.results[0];
       expect(oxlintEntry.scannedFiles).toBe(3);
       expect(oxlintEntry.errors).toBeGreaterThanOrEqual(1);
-      expect(formatHumanReport(oxlintReport)).toContain("- oxlint:");
+      expect(formatHumanReport(oxlintReport)).toContain("exitCode=");
 
       let cliStdout = "";
       let cliStderr = "";

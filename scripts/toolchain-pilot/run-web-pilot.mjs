@@ -11,7 +11,14 @@ import process from "node:process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { planShards } from "../lint-web.mjs";
+import {
+  parseAstGrepOutput,
+  parseKnipOutput,
+  parseOxlintOutput,
+} from "./output-parsers.mjs";
 import { runMeasuredProcess, summarizeNumbers } from "./process-metrics.mjs";
+
+export { parseAstGrepOutput };
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 export const REPO_ROOT = path.resolve(SCRIPT_DIR, "../..");
@@ -36,16 +43,6 @@ const CODE_EXTENSIONS = new Set([
 ]);
 const KNIP_EXTENSIONS = new Set([...CODE_EXTENSIONS, ".css"]);
 const SKIPPED_DIRS = new Set(["node_modules", "dist", "coverage", ".git"]);
-const KNIP_LIST_KEYS = [
-  "dependencies",
-  "devDependencies",
-  "unlisted",
-  "unresolved",
-  "exports",
-  "types",
-  "duplicates",
-  "enumMembers",
-];
 
 const USAGE =
   "Usage: node scripts/toolchain-pilot/run-web-pilot.mjs " +
@@ -99,6 +96,13 @@ export function parseCliArgs(argv) {
     else throw new Error(`Unknown argument: ${arg}`);
   }
   opts.runs = opts.runs ?? (opts.benchmark ? 2 : 1);
+  const runsEslint =
+    opts.tool === "eslint" || (opts.tool === "all" && opts.includeEslint);
+  if (runsEslint && opts.target !== null) {
+    throw new Error(
+      "--target is not supported with --tool eslint or --include-eslint; ESLint baseline always benchmarks full apps/web shards via scripts/lint-web.mjs",
+    );
+  }
   return opts;
 }
 
@@ -177,116 +181,43 @@ function buildSample(proc, extra) {
   };
 }
 
-function parseOxlintOutput(stdout) {
-  const data = JSON.parse(stdout.trim());
-  const diagnostics = Array.isArray(data.diagnostics) ? data.diagnostics : [];
-  let errors = 0;
-  let warnings = 0;
-  const byRule = Object.create(null);
-  for (const diag of diagnostics) {
-    if (diag.severity === "error") errors += 1;
-    else warnings += 1;
-    const key = `${diag.severity}:${diag.code ?? "unknown"}`;
-    byRule[key] = (byRule[key] ?? 0) + 1;
-  }
-  const topRules = Object.entries(byRule)
-    .sort((a, b) => b[1] - a[1])
-    .slice(0, 10)
-    .map(([rule, count]) => ({ rule, count }));
-  return {
-    scannedFiles:
-      typeof data.number_of_files === "number" ? data.number_of_files : null,
-    scannedFilesSource: "oxlint-json-number_of_files",
-    findingsTotal: diagnostics.length,
-    errors,
-    warnings,
-    details: {
-      rulesCount:
-        typeof data.number_of_rules === "number" ? data.number_of_rules : null,
-      topRules,
-    },
-  };
-}
-
-function parseAstGrepOutput(stdout, scannedFiles) {
-  const items = stdout.trim() ? JSON.parse(stdout.trim()) : [];
-  const byRule = Object.create(null);
-  let errors = 0;
-  let warnings = 0;
-  for (const item of items) {
-    const ruleId = item.ruleId ?? "unknown";
-    byRule[ruleId] = (byRule[ruleId] ?? 0) + 1;
-    if (item.severity === "error") errors += 1;
-    else warnings += 1;
-  }
-  return {
-    scannedFiles,
-    scannedFilesSource: "target-tree-ts-js-file-walk",
-    findingsTotal: items.length,
-    errors,
-    warnings,
-    details: { byRule },
-  };
-}
-
-function parseKnipOutput(stdout, scannedFiles) {
-  const data = JSON.parse(stdout.trim());
-  const issues = Array.isArray(data.issues) ? data.issues : [];
-  const breakdown = { unusedFiles: 0 };
-  for (const key of KNIP_LIST_KEYS) breakdown[key] = 0;
-  for (const item of issues) {
-    if (Array.isArray(item.files)) breakdown.unusedFiles += item.files.length;
-    for (const key of KNIP_LIST_KEYS) {
-      if (Array.isArray(item[key])) breakdown[key] += item[key].length;
-    }
-  }
-  const findingsTotal = Object.values(breakdown).reduce((a, b) => a + b, 0);
-  return {
-    scannedFiles,
-    scannedFilesSource: "knip-project-scope-file-walk",
-    findingsTotal,
-    errors: findingsTotal,
-    warnings: 0,
-    details: { breakdown },
-  };
-}
-
 async function runOxlintOnce(opts, bins) {
   const targetDir = opts.target ?? path.join(WEB_DIR, "src");
-  const proc = await runMeasuredProcess(
-    process.execPath,
-    [
-      bins.oxlintScript,
-      "-c",
-      PILOT_CONFIGS.oxlint,
-      `--threads=${opts.threads}`,
-      "--format",
-      "json",
-      targetDir,
-    ],
-    { cwd: REPO_ROOT, measureMemory: opts.benchmark },
-  );
-  return buildSample(proc, parseOxlintOutput(proc.stdout));
+  const args = [
+    bins.oxlintScript,
+    "-c",
+    PILOT_CONFIGS.oxlint,
+    `--threads=${opts.threads}`,
+    "--format",
+    "json",
+    targetDir,
+  ];
+  const proc = await runMeasuredProcess(process.execPath, args, {
+    cwd: REPO_ROOT,
+    measureMemory: opts.benchmark,
+  });
+  return buildSample(proc, parseOxlintOutput(proc.stdout, proc));
 }
 
 async function runAstGrepOnce(opts, bins) {
   const targets = opts.target
     ? [opts.target]
     : [path.join(WEB_DIR, "src"), path.join(WEB_DIR, "e2e")];
+  const configPath = opts.astGrepConfig ?? PILOT_CONFIGS.astGrep;
   const scannedFiles = countMatchingFiles(targets, CODE_EXTENSIONS);
-  const proc = await runMeasuredProcess(
-    bins.astGrepCommand,
-    [
-      ...bins.astGrepPrefixArgs,
-      "scan",
-      "-c",
-      PILOT_CONFIGS.astGrep,
-      "--json=compact",
-      ...targets,
-    ],
-    { cwd: REPO_ROOT, measureMemory: opts.benchmark },
-  );
-  return buildSample(proc, parseAstGrepOutput(proc.stdout, scannedFiles));
+  const args = [
+    ...bins.astGrepPrefixArgs,
+    "scan",
+    "-c",
+    configPath,
+    "--json=compact",
+    ...targets,
+  ];
+  const proc = await runMeasuredProcess(bins.astGrepCommand, args, {
+    cwd: REPO_ROOT,
+    measureMemory: opts.benchmark,
+  });
+  return buildSample(proc, parseAstGrepOutput(proc.stdout, scannedFiles, proc));
 }
 
 async function runKnipOnce(opts, bins) {
@@ -295,24 +226,29 @@ async function runKnipOnce(opts, bins) {
     ["src", "e2e", "scripts"].map((sub) => path.join(targetDir, sub)),
     KNIP_EXTENSIONS,
   );
-  const proc = await runMeasuredProcess(
-    process.execPath,
-    [
-      bins.knipScript,
-      "--directory",
-      targetDir,
-      "--config",
-      PILOT_CONFIGS.knip,
-      "--reporter",
-      "json",
-      "--no-exit-code",
-    ],
-    { cwd: REPO_ROOT, measureMemory: opts.benchmark },
-  );
-  return buildSample(proc, parseKnipOutput(proc.stdout, scannedFiles));
+  const args = [
+    bins.knipScript,
+    "--directory",
+    targetDir,
+    "--config",
+    PILOT_CONFIGS.knip,
+    "--reporter",
+    "json",
+    "--no-exit-code",
+  ];
+  const proc = await runMeasuredProcess(process.execPath, args, {
+    cwd: REPO_ROOT,
+    measureMemory: opts.benchmark,
+  });
+  return buildSample(proc, parseKnipOutput(proc.stdout, scannedFiles, proc));
 }
 
 async function runEslintOnce(opts) {
+  if (opts.target !== null && opts.target !== undefined) {
+    throw new Error(
+      "--target is not supported with eslint; ESLint baseline always benchmarks full apps/web shards via scripts/lint-web.mjs",
+    );
+  }
   const shards = planShards(WEB_DIR);
   const scannedFiles = shards.reduce((sum, shard) => sum + shard.fileCount, 0);
   const baseNodeOpts = process.env.NODE_OPTIONS?.trim();
@@ -415,7 +351,12 @@ export function formatHumanReport(report) {
     const dur = entry.durationMs;
     const rss = entry.peakRssMiB;
     const commit = entry.peakCommitMiB;
-    const perRun = entry.runs.map((r) => `${r.durationMs}ms`).join(", ");
+    const perRun = entry.runs
+      .map((r) => `${r.durationMs}ms(exit=${r.exitCode})`)
+      .join(", ");
+    const exitCodes = entry.runs.map((r) => String(r.exitCode));
+    const exitText =
+      new Set(exitCodes).size === 1 ? exitCodes[0] : exitCodes.join(",");
     const rssText =
       rss.median !== null
         ? `peakRss=${rss.median} MiB (max ${rss.max} MiB)`
@@ -423,7 +364,7 @@ export function formatHumanReport(report) {
     const commitText =
       commit.median !== null ? `, peakCommit=${commit.median} MiB` : "";
     lines.push(
-      `- ${entry.tool}: median=${dur.median}ms mean=${dur.mean}ms [${perRun}] | ${rssText}${commitText} | files=${entry.scannedFiles ?? "n/a"} (${entry.scannedFilesSource}) | findings=${entry.findingsTotal ?? "n/a"} (errors=${entry.errors ?? "n/a"}, warnings=${entry.warnings ?? "n/a"})`,
+      `- ${entry.tool}: median=${dur.median}ms mean=${dur.mean}ms [${perRun}] | exitCode=${exitText} | ${rssText}${commitText} | files=${entry.scannedFiles ?? "n/a"} (${entry.scannedFilesSource}) | findings=${entry.findingsTotal ?? "n/a"} (errors=${entry.errors ?? "n/a"}, warnings=${entry.warnings ?? "n/a"})`,
     );
     lines.push(`  memoryMethod: ${entry.memoryMethod}`);
   }

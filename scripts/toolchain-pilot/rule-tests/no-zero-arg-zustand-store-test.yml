@@ -3,6 +3,10 @@ valid:
   - |
     const count = useSessionStore((state) => state.count);
   - |
+    const ctxStore = useResolvedStore();
+  - |
+    const scoped = useContextThemeStore();
+  - |
     export function useSessionStore() {
       return { count: 0 };
     }
@@ -37,6 +41,11 @@ valid:
     export function Badge() {
       const count = useRoomStore((s) => s.unreadCount);
       return <span>{count}</span>;
+    }
+  - |
+    export function Panel() {
+      const ctx = useResolvedStore();
+      return <span>{String(ctx)}</span>;
     }
   - |
     export function usePanelStore() {
