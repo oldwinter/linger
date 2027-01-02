@@ -33,6 +33,7 @@ export type { VoiceModeModes };
 
 export interface VoiceModeSessionTarget {
   accountId: string;
+  memoryOnly?: boolean;
   roomId: string;
   roomName: string;
   tenantId: string;

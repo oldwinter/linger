@@ -5,6 +5,7 @@ import {
   clearLocalQueuedPromptsStorage,
   getLocalQueueAuthEpoch,
   localQueueScopeStorageKey,
+  notifyLocalQueueStorageChanged,
   registerLocalQueueResetter,
 } from "@/features/rooms/room-drafts";
 import { createTeamHubIdempotencyKey } from "@/features/teamhub/teamhub-client";
@@ -268,6 +269,7 @@ export function localQueueStorageKey(scope: LocalQueueScope): string {
 }
 
 function notifyKey(key: string): void {
+  notifyLocalQueueStorageChanged(key);
   const listeners = listenersByKey.get(key);
   if (!listeners) return;
   for (const listener of listeners) {
@@ -276,6 +278,7 @@ function notifyKey(key: string): void {
 }
 
 function notifyAllKeys(): void {
+  notifyLocalQueueStorageChanged();
   for (const listeners of listenersByKey.values()) {
     for (const listener of listeners) {
       listener();
@@ -409,6 +412,7 @@ function safeRemoveKey(storage: Storage, key: string): void {
   try {
     storage.removeItem(key);
     persistedValues.set(key, null);
+    notifyLocalQueueStorageChanged(key);
   } catch {
     // Ignore restricted storage cleanup errors.
   }
@@ -676,7 +680,8 @@ function persistSnapshot(
   }
 
   try {
-    if (previousOwnerRaw !== expectedOwner) {
+    const ownerChanged = previousOwnerRaw !== expectedOwner;
+    if (ownerChanged) {
       storage.setItem(LOCAL_QUEUE_OWNER_KEY, expectedOwner);
     }
     storage.setItem(key, serialized);
@@ -685,6 +690,7 @@ function persistSnapshot(
       accountId: scope.accountId,
       tenantId: scope.tenantId,
     };
+    if (ownerChanged) notifyLocalQueueStorageChanged();
     return { ok: true };
   } catch {
     // setItem is atomic on failure. Rewriting the previous queue here could

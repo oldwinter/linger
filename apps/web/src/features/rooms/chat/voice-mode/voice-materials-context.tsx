@@ -61,9 +61,10 @@ interface VoiceMaterialsProviderProps {
 /** Room-scoped, explicit user selections; never a screen/clipboard collector. */
 export function VoiceMaterialsProvider(props: VoiceMaterialsProviderProps) {
   const { scope } = props;
+  const memoryOnly = Boolean(scope.memoryOnly);
   return (
     <ScopedVoiceMaterialsProvider
-      key={`${scope.accountId}/${scope.tenantId}/${scope.roomId}/${props.remote ? "remote" : "local"}`}
+      key={`${scope.accountId}/${scope.tenantId}/${scope.roomId}/${memoryOnly ? "memory" : "persisted"}/${props.remote ? "remote" : "local"}`}
       {...props}
     />
   );
@@ -76,9 +77,10 @@ function ScopedVoiceMaterialsProvider({
   scope,
 }: VoiceMaterialsProviderProps) {
   const { accountId, roomId, tenantId } = scope;
+  const memoryOnly = Boolean(scope.memoryOnly);
   const stableScope = useMemo(
-    () => ({ accountId, roomId, tenantId }),
-    [accountId, roomId, tenantId],
+    () => ({ accountId, memoryOnly, roomId, tenantId }),
+    [accountId, memoryOnly, roomId, tenantId],
   );
   const [materials, setMaterials] = useState(
     () => readRoomComposerDraft(stableScope).voiceMaterials ?? [],

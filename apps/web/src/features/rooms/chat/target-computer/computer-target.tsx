@@ -3,7 +3,7 @@ import {
   LaptopIcon,
   Tick02Icon,
 } from "@hugeicons/core-free-icons";
-import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { ActionMenu } from "@/components/ui/action-menu";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
@@ -12,11 +12,11 @@ import { useTranslation } from "@/i18n/use-translation";
 import type { TeamHubLocalComputerPage } from "@/features/teamhub/teamhub-types";
 import {
   readRoomComposerDraft,
-  subscribeRoomComposerDrafts,
   writeRoomComposerDraft,
   type RoomComposerDraft,
   type RoomDraftScope,
 } from "../../room-drafts";
+import { useRoomComposerDraft } from "../../use-room-draft-store";
 import { ChatComposerNotice } from "../chat-notice-bar";
 import { computerCopy } from "./computer-copy";
 
@@ -45,11 +45,12 @@ export function hasComputerBindings(
   );
 }
 
+function selectTargetComputerId(draft: RoomComposerDraft) {
+  return draft.targetComputerId;
+}
+
 export function useDraftComputer(scope: RoomDraftScope) {
-  return useSyncExternalStore(
-    subscribeRoomComposerDrafts,
-    () => readRoomComposerDraft(scope).targetComputerId,
-  );
+  return useRoomComposerDraft(scope, selectTargetComputerId);
 }
 
 export function useComputerTarget({
@@ -86,17 +87,22 @@ export function useComputerTarget({
         scope.tenantId,
         scope.roomId,
         scope.threadId ?? "",
+        scope.memoryOnly ? "1" : "0",
       ].join(":"),
-    [scope.accountId, scope.roomId, scope.tenantId, scope.threadId],
+    [
+      scope.accountId,
+      scope.memoryOnly,
+      scope.roomId,
+      scope.tenantId,
+      scope.threadId,
+    ],
   );
   useEffect(() => {
     setOpen(false);
     setReview(false);
   }, [scopeKey]);
-  const hasBindings = useSyncExternalStore(
-    subscribeRoomComposerDrafts,
-    () => hasComputerBindings(readRoomComposerDraft(scope), hasFiles),
-    () => false,
+  const hasBindings = useRoomComposerDraft(scope, (draft) =>
+    hasComputerBindings(draft, hasFiles),
   );
   const selected = computers?.find((item) => item.computer_id === id);
   const problem = !id

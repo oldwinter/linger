@@ -21,7 +21,6 @@ import {
   type CSSProperties,
   type PointerEvent as ReactPointerEvent,
   type RefObject,
-  useSyncExternalStore,
   type ReactNode,
 } from "react";
 import { createPortal } from "react-dom";
@@ -36,10 +35,7 @@ import { isRunWorking } from "@/features/teamhub/run-status";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type { TeamHubMessage } from "@/features/teamhub/teamhub-types";
 import { desktopPermissions } from "@/features/local-computer/desktop-computer";
-import {
-  readRoomComposerDraft,
-  subscribeRoomComposerDrafts,
-} from "../../room-drafts";
+import { useRoomComposerDraft } from "../../use-room-draft-store";
 import { roomMessagesInfiniteQueryOptions } from "../../room-queries";
 import { useRoomRunStatusCollection } from "../../runtime-status/use-room-run-statuses";
 import { ActorAvatar } from "../../members/actor-avatar";
@@ -213,14 +209,14 @@ function MiniWindow({
   // an Agent answer arriving between turns never reorders it.
   const transcript = session.live?.transcript;
   const soundOff = session.live?.soundOff ?? session.replySoundOff;
-  const pendingMaterials = useSyncExternalStore(
-    subscribeRoomComposerDrafts,
-    () =>
-      readRoomComposerDraft({
-        accountId: session.target.accountId,
-        roomId,
-        tenantId,
-      }).voiceMaterials?.length ?? 0,
+  const pendingMaterials = useRoomComposerDraft(
+    {
+      accountId: session.target.accountId,
+      memoryOnly: session.target.memoryOnly,
+      roomId,
+      tenantId,
+    },
+    (draft) => draft.voiceMaterials?.length ?? 0,
   );
   const notice = useVoiceNotice();
   const pip = useVoicePip("voice-mode");
