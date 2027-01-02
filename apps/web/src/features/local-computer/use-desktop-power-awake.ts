@@ -60,6 +60,16 @@ export function useDesktopPowerAwake() {
   const [saving, setSaving] = useState(false);
   const [failed, setFailed] = useState(false);
   const revision = useRef(0);
+  const savingRef = useRef(false);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      savingRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     if (!bridge) return;
@@ -106,22 +116,49 @@ export function useDesktopPowerAwake() {
     };
   }, [bridge]);
 
-  const update = useCallback(
-    (patch: DesktopPowerAwakePreferencesPatch) => {
-      if (!bridge) return;
+  const runWrite = useCallback(
+    (
+      task: (
+        activeBridge: DesktopPowerAwakeBridge,
+      ) => Promise<DesktopPowerAwakeStateSnapshot>,
+    ) => {
+      if (!bridge || savingRef.current) return;
+      savingRef.current = true;
       setFailed(false);
       setSaving(true);
       const before = revision.current;
-      bridge
-        .update(patch)
+      let pending: Promise<DesktopPowerAwakeStateSnapshot>;
+      try {
+        pending = Promise.resolve(task(bridge));
+      } catch {
+        savingRef.current = false;
+        if (mountedRef.current) {
+          setFailed(true);
+          setSaving(false);
+        }
+        return;
+      }
+      void pending
         .then((next) => {
           if (revision.current !== before) return;
           if (next) broadcast(bridge, next);
         })
-        .catch(() => setFailed(true))
-        .finally(() => setSaving(false));
+        .catch(() => {
+          if (mountedRef.current) setFailed(true);
+        })
+        .finally(() => {
+          savingRef.current = false;
+          if (mountedRef.current) setSaving(false);
+        });
     },
     [bridge],
+  );
+
+  const update = useCallback(
+    (patch: DesktopPowerAwakePreferencesPatch) => {
+      runWrite((activeBridge) => activeBridge.update(patch));
+    },
+    [runWrite],
   );
 
   const setMode = useCallback(
@@ -140,20 +177,9 @@ export function useDesktopPowerAwake() {
 
   const setTemporaryPause = useCallback(
     (paused: boolean) => {
-      if (!bridge) return;
-      setFailed(false);
-      setSaving(true);
-      const before = revision.current;
-      bridge
-        .setTemporaryPause(paused)
-        .then((next) => {
-          if (revision.current !== before) return;
-          if (next) broadcast(bridge, next);
-        })
-        .catch(() => setFailed(true))
-        .finally(() => setSaving(false));
+      runWrite((activeBridge) => activeBridge.setTemporaryPause(paused));
     },
-    [bridge],
+    [runWrite],
   );
 
   const state = record?.state;

@@ -1,6 +1,7 @@
 import type {
   TeamHubAgentReasoningEffort,
   TeamHubPluginCapability,
+  TeamHubPluginConnector,
   TeamHubPluginEnvKeySpec,
   TeamHubLocalComputer,
   TeamHubLocalComputerPlugin,
@@ -36,6 +37,27 @@ function normalizeAllowedEnvList(raw: unknown): TeamHubPluginEnvKeySpec[] {
 
 function optionalText(value: unknown): string | undefined {
   return typeof value === "string" ? value : undefined;
+}
+
+const CONNECTOR_AUTHORIZATIONS = new Set<
+  NonNullable<TeamHubPluginConnector["authorization"]>
+>(["required", "expired", "partial", "unverified", "ready"]);
+
+export function normalizeConnectorAuthorization(
+  value: unknown,
+): TeamHubPluginConnector["authorization"] {
+  return typeof value === "string" &&
+    CONNECTOR_AUTHORIZATIONS.has(
+      value as NonNullable<TeamHubPluginConnector["authorization"]>,
+    )
+    ? (value as NonNullable<TeamHubPluginConnector["authorization"]>)
+    : undefined;
+}
+
+function normalizeConnectorAuthorizationAttempt(
+  value: unknown,
+): TeamHubPluginConnector["authorization_attempt"] {
+  return value === "pending" || value === "failed" ? value : undefined;
 }
 
 export function isPluginCapability(
@@ -91,6 +113,10 @@ export function normalizeLocalPlugin(
     name: optionalText(connector.name) || connector.id,
     description: optionalText(connector.description),
     message: optionalText(connector.message),
+    authorization: normalizeConnectorAuthorization(connector.authorization),
+    authorization_attempt: normalizeConnectorAuthorizationAttempt(
+      connector.authorization_attempt,
+    ),
   }));
   const rawSkills = normalizeObjectList<
     NonNullable<TeamHubLocalComputerPlugin["skills"]>[number]

@@ -30,6 +30,7 @@ import {
   canDisconnect,
   connectorAction,
   connectorDetailAction,
+  connectorLabel,
   connectorLabels,
   connectorState,
 } from "./plugin-status";
@@ -128,7 +129,7 @@ export function PluginRow({
     : issue
       ? t(issue)
       : state && state !== "available"
-        ? t(connectorLabels[state])
+        ? t(connectorLabel(state))
         : !plugin.enabled && !setup
           ? t(pluginsMessages.statusDisabled)
           : pluginCategory(plugin, t);
@@ -380,7 +381,7 @@ export function PluginDetails({
                   }
                 >
                   <span className="text-xs text-muted-foreground">
-                    {t(connectorLabels[state])}
+                    {t(connectorLabel(state))}
                   </span>
                   {plugin.enabled && canDisconnect(connector) ? (
                     <Button

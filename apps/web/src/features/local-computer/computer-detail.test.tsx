@@ -989,3 +989,78 @@ it("renders safely when local_plugins contains null entries and null env arrays"
   );
   expect(screen.getByTitle("Broken CLI")).toBeVisible();
 });
+
+it("degrades gracefully when runtime.health is empty, partial, or non-object (#3664 P1-3)", () => {
+  const baseComputer: TeamHubLocalComputerPage["items"][number] = {
+    computer_id: "health-box",
+    display_name: "Health Box",
+    status: "online",
+    upgrade_required: false,
+    active_operations: 0,
+    workspace_grants: [],
+    runtimes: [
+      {
+        type: "codex",
+        status: "ready",
+        models: [],
+        health: {} as never,
+      },
+    ],
+  };
+  const props = { agents: [], onRemove: vi.fn(), tenantId: "tenant-1" };
+  const { rerender } = render(
+    <ComputerDetail {...props} computer={baseComputer} />,
+  );
+  const healthRegion = screen.getByLabelText("Runtime health");
+  expect(healthRegion).toHaveTextContent("Unknown");
+  expect(healthRegion).toHaveTextContent("Model");
+  expect(healthRegion).toHaveTextContent("Permissions");
+
+  rerender(
+    <ComputerDetail
+      {...props}
+      computer={{
+        ...baseComputer,
+        runtimes: [
+          {
+            type: "codex",
+            status: "ready",
+            models: [],
+            health: {
+              overall_state: "failed",
+              model: null,
+              communication: "bad",
+              execution: {
+                state: "failed",
+                next: "retry_isolated_default_execution_probe",
+              },
+              files: [],
+              permissions: 42,
+            } as never,
+          },
+        ],
+      }}
+    />,
+  );
+  expect(screen.getByLabelText("Runtime health")).toHaveTextContent(
+    "Retry the default execution probe",
+  );
+
+  rerender(
+    <ComputerDetail
+      {...props}
+      computer={{
+        ...baseComputer,
+        runtimes: [
+          {
+            type: "codex",
+            status: "ready",
+            models: [],
+            health: "malformed" as never,
+          },
+        ],
+      }}
+    />,
+  );
+  expect(screen.queryByLabelText("Runtime health")).toBeNull();
+});

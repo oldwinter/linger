@@ -2384,4 +2384,79 @@ describe("PluginsPage hardening (P1-05, P1-06, P1-07)", () => {
       expect(screen.queryByRole("alert")).toBeNull();
     }
   });
+
+  it("renders safely when connector.authorization is unknown, a prototype key, or non-string alongside healthy sibling plugins (#3664 P1-1)", async () => {
+    const fixture = createTestTeamHubRuntime();
+    const { items } =
+      await fixture.client.listTenantLocalComputers("tenant-northstar");
+    const malformedPlugins: TeamHubLocalComputerPlugin[] = [
+      {
+        ...readyDshHarness,
+        id: "future-auth",
+        name: "Future Auth Plugin",
+        capabilities: ["connector"],
+        connectors: [
+          {
+            id: "c-future",
+            name: "Future Connector",
+            transport: "http",
+            status: "ready",
+            tool_count: 2,
+            authorization: "future_state_v2" as never,
+          },
+        ],
+      },
+      {
+        ...readyDshHarness,
+        id: "proto-auth",
+        name: "Proto Auth Plugin",
+        capabilities: ["connector"],
+        connectors: [
+          {
+            id: "c-proto",
+            name: "Proto Connector",
+            transport: "http",
+            status: "ready",
+            tool_count: 1,
+            authorization: "toString" as never,
+          },
+        ],
+      },
+      {
+        ...readyDshHarness,
+        id: "obj-auth",
+        name: "Object Auth Plugin",
+        capabilities: ["connector"],
+        connectors: [
+          {
+            id: "c-obj",
+            name: "Object Connector",
+            transport: "http",
+            status: "ready",
+            tool_count: 1,
+            authorization: {} as never,
+          },
+        ],
+      },
+      readyDshHarness,
+    ];
+    fixture.server.on("GET", "/v0/tenants/{tenantId}/local-computers", () => ({
+      items: [
+        { ...items[0]!, status: "online", local_plugins: malformedPlugins },
+      ],
+    }));
+
+    renderPlugins(fixture);
+    expect(await screen.findByText("Future Auth Plugin")).toBeVisible();
+    expect(screen.getByText("Proto Auth Plugin")).toBeVisible();
+    expect(screen.getByText("Object Auth Plugin")).toBeVisible();
+    expect(screen.getByText("DeepSeek Harness")).toBeVisible();
+
+    // Opening a malformed connector plugin detail view also degrades cleanly.
+    fireEvent.click(screen.getByRole("link", { name: "Proto Auth Plugin" }));
+    expect(
+      await screen.findByRole("heading", { name: "Proto Auth Plugin" }),
+    ).toBeVisible();
+    expect(screen.getByText("Proto Connector")).toBeVisible();
+  });
 });

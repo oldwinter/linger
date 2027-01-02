@@ -10,6 +10,8 @@ import {
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
+import { setLanguage } from "@/i18n/language";
+import zhCN from "@/i18n/locales/zh-CN.json";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 
 import { DesktopConnectComputerDialog } from "./desktop-connect-computer-dialog";
@@ -18,7 +20,10 @@ import type {
   DesktopTailscaleMeshState,
 } from "./desktop-tailscale-mesh";
 
-afterEach(cleanup);
+afterEach(async () => {
+  cleanup();
+  await setLanguage("en");
+});
 
 function makeMeshState(
   overrides: Partial<DesktopTailscaleMeshState> = {},
@@ -133,13 +138,19 @@ describe("DesktopConnectComputerDialog", () => {
     });
     expect(run).toHaveBeenCalledTimes(2);
     rejectSecond(new Error("dialog bridge rejected"));
-    expect(await screen.findByText("dialog bridge rejected")).toBeTruthy();
+    const secondAlert = await screen.findByRole("alert");
+    expect(secondAlert).toHaveTextContent(
+      "Multi-device network action failed.",
+    );
+    expect(secondAlert.textContent).not.toContain("dialog bridge rejected");
     await waitFor(() => {
       expect(inviteButton).toBeEnabled();
     });
 
     fireEvent.click(inviteButton);
-    expect(await screen.findByText("sync dialog failure")).toBeTruthy();
+    const thirdAlert = await screen.findByRole("alert");
+    expect(thirdAlert).toHaveTextContent("Multi-device network action failed.");
+    expect(thirdAlert.textContent).not.toContain("sync dialog failure");
     await waitFor(() => {
       expect(inviteButton).toBeEnabled();
     });
@@ -220,5 +231,62 @@ describe("DesktopConnectComputerDialog", () => {
     fireEvent.click(reopenedInviteButton);
     expect(await screen.findByText("linger-mesh-v1.reopened")).toBeTruthy();
     expect(run).toHaveBeenCalledTimes(2);
+  });
+
+  it("redacts raw Electron IPC paths, loopback URLs, and Bearer tokens in en and zh-CN (#3664 P1-4)", async () => {
+    const rawLeakyMessage =
+      "Error invoking remote method 'desktop.tailscale-mesh.run': open /Users/demo/.lingerx/mesh.key http://127.0.0.1:48220/?token=Bearer%20sk-demo-secret123";
+    const baseState = makeMeshState({
+      hubRunning: true,
+      hubError: rawLeakyMessage,
+      config: { enabled: true, port: 48220, allowLan: true },
+    });
+    const bridge: DesktopTailscaleMeshBridge = {
+      getState: vi.fn(async () => baseState),
+      onState: vi.fn(() => () => {}),
+      run: vi.fn(async () => {
+        throw Object.assign(new Error(rawLeakyMessage), {
+          code: "constructor",
+        });
+      }),
+    };
+
+    const runtime = createTestTeamHubRuntime();
+    render(
+      <TeamHubRuntimeProvider runtime={runtime}>
+        <DesktopConnectComputerDialog
+          bridge={bridge}
+          connected={false}
+          onClose={vi.fn()}
+          tenantId="tenant-northstar"
+        />
+      </TeamHubRuntimeProvider>,
+    );
+
+    const inviteButton = await screen.findByRole("button", {
+      name: "Generate Join Invite",
+    });
+    fireEvent.click(inviteButton);
+
+    await waitFor(() => {
+      const alerts = screen.getAllByRole("alert");
+      expect(alerts.length).toBeGreaterThanOrEqual(2);
+      for (const alert of alerts) {
+        expect(alert).toHaveTextContent("Multi-device network action failed.");
+        expect(alert.textContent).not.toMatch(
+          /\/Users\/demo|mesh\.key|127\.0\.0\.1:48220|Bearer|sk-demo-secret123|Error invoking remote method/,
+        );
+      }
+    });
+
+    await act(async () => {
+      await setLanguage("zh-CN");
+    });
+    for (const alert of screen.getAllByRole("alert")) {
+      expect(alert).toHaveTextContent(zhCN.tailscaleMesh.actionFailed);
+      expect(alert.textContent).not.toMatch(
+        /\/Users\/demo|mesh\.key|127\.0\.0\.1:48220|Bearer|sk-demo-secret123|Error invoking remote method/,
+      );
+    }
   });
 });
