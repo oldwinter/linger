@@ -1163,30 +1163,91 @@ describe("output budget flags (--fields, --compact, --max-tokens)", () => {
     });
 
     it("scans long backslash runs before literal \\ud800 linearly without regex backtracking (Round 2 P2-3)", () => {
-      const payload = { text: `${"\\".repeat(8_000)}x\\ud800` };
-      const withLoneSurrogate = { text: `${"\\".repeat(8_000)}\uD800` };
-      const regexExecSpy = vi.spyOn(RegExp.prototype, "exec");
-      const stringReplaceSpy = vi.spyOn(String.prototype, "replace");
-      let serialized: string;
-      let sanitized: string;
-      let regexExecCount: number;
-      let stringReplaceCount: number;
-      try {
-        serialized = formatJsonWithBudget(payload);
-        sanitized = formatJsonWithBudget(withLoneSurrogate);
-        regexExecCount = regexExecSpy.mock.calls.length;
-        stringReplaceCount = stringReplaceSpy.mock.calls.length;
-      } finally {
-        regexExecSpy.mockRestore();
-        stringReplaceSpy.mockRestore();
-      }
-      expect(JSON.parse(serialized)).toEqual(payload);
-      expect(JSON.parse(sanitized)).toEqual({
+      const measureBackslashScan = (backslashes: number, lone: boolean) => {
+        const input = {
+          text: `${"\\".repeat(backslashes)}${lone ? "\uD800" : "x\\ud800"}`,
+        };
+        const origCharCodeAt = String.prototype.charCodeAt;
+        const origSlice = String.prototype.slice;
+        let charCodeAtCount = 0;
+        let sliceCount = 0;
+        const regexExecSpy = vi.spyOn(RegExp.prototype, "exec");
+        const stringReplaceSpy = vi.spyOn(String.prototype, "replace");
+        const charCodeAtSpy = vi
+          .spyOn(String.prototype, "charCodeAt")
+          .mockImplementation(function (this: string, index: number) {
+            charCodeAtCount += 1;
+            return origCharCodeAt.call(this, index);
+          });
+        const sliceSpy = vi
+          .spyOn(String.prototype, "slice")
+          .mockImplementation(function (
+            this: string,
+            start?: number,
+            end?: number,
+          ) {
+            sliceCount += 1;
+            return origSlice.call(this, start, end);
+          });
+        let output: string;
+        let regexExecCount: number;
+        let stringReplaceCount: number;
+        try {
+          output = formatJsonWithBudget(input);
+          regexExecCount = regexExecSpy.mock.calls.length;
+          stringReplaceCount = stringReplaceSpy.mock.calls.length;
+        } finally {
+          charCodeAtSpy.mockRestore();
+          sliceSpy.mockRestore();
+          regexExecSpy.mockRestore();
+          stringReplaceSpy.mockRestore();
+        }
+        return {
+          input,
+          output,
+          charCodeAtCount,
+          sliceCount,
+          regexExecCount,
+          stringReplaceCount,
+        };
+      };
+
+      const literalSmall = measureBackslashScan(2_000, false);
+      const literalLarge = measureBackslashScan(8_000, false);
+      const loneSmall = measureBackslashScan(2_000, true);
+      const loneLarge = measureBackslashScan(8_000, true);
+
+      expect(JSON.parse(literalSmall.output)).toEqual(literalSmall.input);
+      expect(JSON.parse(literalLarge.output)).toEqual(literalLarge.input);
+      expect(JSON.parse(loneSmall.output)).toEqual({
+        text: `${"\\".repeat(2_000)}\uFFFD`,
+      });
+      expect(JSON.parse(loneLarge.output)).toEqual({
         text: `${"\\".repeat(8_000)}\uFFFD`,
       });
-      // Single-pass charCode scanner must not invoke RegExp backtracking.
-      expect(regexExecCount).toBe(0);
-      expect(stringReplaceCount).toBe(0);
+
+      // Deterministic O(N) operation-count contract: zero regex backtracking,
+      // O(1) slice allocations, and strictly linear charCodeAt scan work across 4x input growth.
+      for (const sample of [literalSmall, literalLarge, loneSmall, loneLarge]) {
+        expect(sample.regexExecCount).toBe(0);
+        expect(sample.stringReplaceCount).toBe(0);
+      }
+      expect(literalSmall.sliceCount).toBe(0);
+      expect(literalLarge.sliceCount).toBe(0);
+      expect(loneSmall.sliceCount).toBe(2);
+      expect(loneLarge.sliceCount).toBe(2);
+      expect(literalLarge.charCodeAtCount).toBeLessThanOrEqual(
+        literalLarge.output.length * 2,
+      );
+      expect(loneLarge.charCodeAtCount).toBeLessThanOrEqual(
+        loneLarge.output.length * 3,
+      );
+      expect(literalLarge.charCodeAtCount).toBeLessThan(
+        literalSmall.charCodeAtCount * 5,
+      );
+      expect(loneLarge.charCodeAtCount).toBeLessThan(
+        loneSmall.charCodeAtCount * 5,
+      );
     });
 
     it("preserves distinct lone-surrogate and replacement-char object keys without duplicate JSON keys (Round 2 P3)", () => {

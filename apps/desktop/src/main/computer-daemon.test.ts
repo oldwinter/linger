@@ -89,9 +89,9 @@ vi.mock("@linger/local-installation/localmodels-tool", { spy: true });
 
 const TOKEN = "sr1.test-credential-0123456789abcdefghij";
 
-async function flushMicrotasks(turns = 6): Promise<void> {
+async function flushEventLoopTurns(turns = 6): Promise<void> {
   for (let i = 0; i < turns; i += 1) {
-    await Promise.resolve();
+    await new Promise<void>((resolve) => setImmediate(resolve));
   }
 }
 
@@ -4719,7 +4719,7 @@ describe("ComputerDaemonModule detached Unix socket lifecycle", () => {
     const startPromise = inst.daemon.start(inst.ctx);
 
     await homeEntered;
-    await flushMicrotasks();
+    await flushEventLoopTurns();
     expect(inst.children).toHaveLength(0);
     expect(existsSync(configPath)).toBe(false);
 
@@ -4729,7 +4729,7 @@ describe("ComputerDaemonModule detached Unix socket lifecycle", () => {
     // Now resolve the delayed home promise and settle startPromise.
     resolveHome(path.join(inst.directory, "late-home"));
     await startPromise;
-    await flushMicrotasks();
+    await flushEventLoopTurns();
 
     expect(existsSync(configPath)).toBe(false);
     expect(inst.children).toHaveLength(0);
@@ -5463,7 +5463,7 @@ describe("ComputerDaemonModule detached Unix socket lifecycle", () => {
         .then(() => {
           drainStopResolved = true;
         });
-      await flushMicrotasks();
+      await flushEventLoopTurns();
       expect(drainStopResolved).toBe(false);
 
       autoExitOnStop = true;
@@ -5743,7 +5743,7 @@ describe("ComputerDaemonModule detached Unix socket lifecycle", () => {
         .then(() => {
           secondResolved = true;
         });
-      await flushMicrotasks();
+      await flushEventLoopTurns();
       expect(secondResolved).toBe(false);
       emitOsExit(0);
       await secondStop;
@@ -5885,7 +5885,7 @@ describe("ComputerDaemonModule detached Unix socket lifecycle", () => {
           stop1Resolved = true;
         });
 
-      await flushMicrotasks();
+      await flushEventLoopTurns();
       expect(stop1Resolved).toBe(false);
 
       // Now attachSocket resolves with a live standalone daemon child whose exit is held.
@@ -6685,6 +6685,7 @@ setInterval(() => {}, 10_000);
             return result;
           });
         await vi.advanceTimersByTimeAsync(59);
+        await flushEventLoopTurns();
         expect(readiness1Settled).toBe(false);
         await vi.advanceTimersByTimeAsync(1);
         expect(await readiness1Promise).toBe("not_ready");
@@ -6692,7 +6693,7 @@ setInterval(() => {}, 10_000);
         // Resolving the stalled startup promise AFTER timeout MUST NOT spawn a late child.
         resolveHome(dir);
         await vi.advanceTimersByTimeAsync(100);
-        await flushMicrotasks();
+        await flushEventLoopTurns();
         expect(spawnSpy).not.toHaveBeenCalled();
 
         // Also verify slow attachSocket respects deadline and cancels expired launch attempt.
@@ -6766,6 +6767,7 @@ setInterval(() => {}, 10_000);
             return result;
           });
         await vi.advanceTimersByTimeAsync(59);
+        await flushEventLoopTurns();
         expect(readiness2Settled).toBe(false);
         await vi.advanceTimersByTimeAsync(1);
         expect(await readiness2Promise).toBe("not_ready");
@@ -6773,7 +6775,7 @@ setInterval(() => {}, 10_000);
         // Resolving slow attachSocket to undefined AFTER deadline must NOT spawn a late child.
         resolveSlowAttach(undefined);
         await vi.advanceTimersByTimeAsync(100);
-        await flushMicrotasks();
+        await flushEventLoopTurns();
         expect(attachSpawnSpy).not.toHaveBeenCalled();
 
         await daemon.stop("quit");
@@ -7210,6 +7212,7 @@ setInterval(() => {}, 10_000);
           return result;
         });
       await vi.advanceTimersByTimeAsync(74);
+      await flushEventLoopTurns();
       expect(readinessASettled).toBe(false);
       await vi.advanceTimersByTimeAsync(1);
       expect(await readinessAPromise).toBe("not_ready");
@@ -7218,7 +7221,7 @@ setInterval(() => {}, 10_000);
       // Resolving the expired restart's drain AFTER timeout MUST produce zero spawns.
       resolveDrain1();
       await vi.advanceTimersByTimeAsync(100);
-      await flushMicrotasks();
+      await flushEventLoopTurns();
       expect(spawnedA).toHaveLength(0);
 
       // Subsequent explicit fresh restart MUST still work cleanly!
@@ -7280,6 +7283,7 @@ setInterval(() => {}, 10_000);
           return result;
         });
       await vi.advanceTimersByTimeAsync(74);
+      await flushEventLoopTurns();
       expect(readinessBSettled).toBe(false);
       await vi.advanceTimersByTimeAsync(1);
       expect(await readinessBPromise).toBe("not_ready");
@@ -7288,7 +7292,7 @@ setInterval(() => {}, 10_000);
       // Resolving the stalled pre-spawn promise AFTER timeout MUST NOT spawn a child.
       resolveHome1(dir);
       await vi.advanceTimersByTimeAsync(100);
-      await flushMicrotasks();
+      await flushEventLoopTurns();
       expect(spawnedB).toHaveLength(0);
 
       // Fresh explicit upgrade wait / restart succeeds cleanly.
@@ -7396,6 +7400,7 @@ setInterval(() => {}, 10_000);
           return result;
         });
       await vi.advanceTimersByTimeAsync(59);
+      await flushEventLoopTurns();
       expect(startedASettled).toBe(false);
       await vi.advanceTimersByTimeAsync(1);
       expect(await startedAPromise).toBe(false);
@@ -7481,6 +7486,7 @@ setInterval(() => {}, 10_000);
           return result;
         });
       await vi.advanceTimersByTimeAsync(59);
+      await flushEventLoopTurns();
       expect(startedBSettled).toBe(false);
       await vi.advanceTimersByTimeAsync(1);
       expect(await startedBPromise).toBe(false);
@@ -7639,13 +7645,14 @@ setInterval(() => {}, 10_000);
             return result;
           });
         await vi.advanceTimersByTimeAsync(74);
+        await flushEventLoopTurns();
         expect(readinessASettled).toBe(false);
         await vi.advanceTimersByTimeAsync(1);
         expect(await readinessAPromise).toBe("not_ready");
 
         // Rotation must still be pending (neither cancelled nor prematurely resolved).
         await vi.advanceTimersByTimeAsync(50);
-        await flushMicrotasks();
+        await flushEventLoopTurns();
         expect(switchSettledA).toBe(false);
         expect(commitSeedA).not.toHaveBeenCalled();
         expect(onSwitchCompletedA).not.toHaveBeenCalled();
@@ -7771,7 +7778,7 @@ setInterval(() => {}, 10_000);
       expect(daemonB.isBridgeConnected()).toBe(false);
 
       resolveHomeB(dir);
-      await flushMicrotasks();
+      await flushEventLoopTurns();
       expect(spawnedB).toHaveLength(0);
       await coordinatorB.stop();
 
@@ -7924,7 +7931,7 @@ setInterval(() => {}, 10_000);
         // Stale Attempt 1 rejects asynchronously -> MUST NOT stop fresh driver2!
         rejectHome1(new Error("stale resolveLingerHome failure"));
         await vi.advanceTimersByTimeAsync(50);
-        await flushMicrotasks();
+        await flushEventLoopTurns();
         expect(driversA[0]!.stops).toBe(0);
         expect(daemonA.isBridgeConnected()).toBe(true);
         expect(daemonA.state()).toBe("ready");
@@ -8005,7 +8012,7 @@ setInterval(() => {}, 10_000);
 
       // Stale driver1.start() rejects asynchronously -> MUST NOT stop fresh driver2!
       rejectDriver1Start(new Error("stale driver1 start failed"));
-      await flushMicrotasks();
+      await flushEventLoopTurns();
       expect(driversB[1]!.stops).toBe(0);
       expect(daemonB.isBridgeConnected()).toBe(true);
       expect(daemonB.state()).toBe("ready");

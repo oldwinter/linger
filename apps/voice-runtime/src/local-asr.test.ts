@@ -80,9 +80,9 @@ async function sendChunked(
   }
 }
 
-async function flushMicrotasks(turns = 4): Promise<void> {
+async function flushEventLoopTurns(turns = 4): Promise<void> {
   for (let i = 0; i < turns; i += 1) {
-    await Promise.resolve();
+    await new Promise<void>((resolve) => setImmediate(resolve));
   }
 }
 
@@ -839,7 +839,7 @@ describe("LocalASRProvider", () => {
     const sending = (async () => {
       for (let i = 0; i < 40; i += 1) {
         await sendChunked(stream, makePcm(100, 8_000));
-        await flushMicrotasks();
+        await flushEventLoopTurns();
       }
     })().catch(() => undefined);
     await expect(reading).rejects.toMatchObject({
@@ -1224,7 +1224,7 @@ describe("LocalASRProvider", () => {
   });
 
   it("does not launch a partial during trailing silence on a short utterance", async () => {
-    vi.useFakeTimers();
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
     try {
       const calls: Array<{ partial: boolean; bytes: number }> = [];
       let workerBusy = false;
@@ -1497,7 +1497,7 @@ describe("LocalASRProvider", () => {
   });
 
   it("enforces a per-request hard timeout on relay and direct HTTP transcription calls", async () => {
-    vi.useFakeTimers();
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
     try {
       const relaySignals: AbortSignal[] = [];
       const relayFetch = vi.fn(
@@ -1542,6 +1542,7 @@ describe("LocalASRProvider", () => {
       await sendChunked(relayStream, makePcm(300, 0));
 
       await vi.advanceTimersByTimeAsync(39);
+      await flushEventLoopTurns();
       expect(relaySignals).toHaveLength(1);
       expect(relaySignals[0]!.aborted).toBe(false);
       await vi.advanceTimersByTimeAsync(1);
@@ -1594,6 +1595,7 @@ describe("LocalASRProvider", () => {
       await sendChunked(directStream, makePcm(300, 0));
 
       await vi.advanceTimersByTimeAsync(39);
+      await flushEventLoopTurns();
       expect(directSignals).toHaveLength(1);
       expect(directSignals[0]!.aborted).toBe(false);
       await vi.advanceTimersByTimeAsync(1);
@@ -1613,7 +1615,7 @@ describe("LocalASRProvider", () => {
   });
 
   it("times out a hung transcribeFn during warm-up and final decode without poisoning the provider", async () => {
-    vi.useFakeTimers();
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
     try {
       let warmUpCalls = 0;
       const provider = new LocalASRProvider({
@@ -1638,6 +1640,7 @@ describe("LocalASRProvider", () => {
       const first = await provider.open(new AbortController().signal);
       expect(provider.engineLoading()).toBe(true);
       await vi.advanceTimersByTimeAsync(39);
+      await flushEventLoopTurns();
       expect(provider.engineLoading()).toBe(true);
       await vi.advanceTimersByTimeAsync(1);
       await provider.engineSettled();
@@ -2151,7 +2154,7 @@ describe("LocalASRProvider", () => {
     mode = "inflight_ok";
     await sendChunked(stream, makePcm(352, 8_000));
     await sendChunked(stream, makePcm(256, 0));
-    await flushMicrotasks();
+    await flushEventLoopTurns();
     expect(finalCalls).toBe(1);
     releaseInFlightPartial!("In-flight caption");
     await vi.waitFor(() =>
@@ -2166,7 +2169,7 @@ describe("LocalASRProvider", () => {
     mode = "inflight_empty";
     await sendChunked(stream, makePcm(352, 8_000));
     await sendChunked(stream, makePcm(256, 0));
-    await flushMicrotasks();
+    await flushEventLoopTurns();
     releaseInFlightPartial!("");
     await vi.waitFor(() =>
       expect(events.filter((e) => e.kind === "final")).toHaveLength(4),

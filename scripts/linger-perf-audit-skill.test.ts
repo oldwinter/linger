@@ -458,10 +458,29 @@ describe("linger-perf-audit skill: suppressions, exclusions, CLI & metadata", ()
       rmSync(fixtureDir, { recursive: true, force: true });
     }
 
+    const walkedFiles = walkFiles(REPO_ROOT);
+    const trackedRes = spawnSync("git", ["ls-files"], {
+      cwd: REPO_ROOT,
+      encoding: "utf8",
+      maxBuffer: 32 * 1024 * 1024,
+    });
+    expect(trackedRes.status).toBe(0);
+    const trackedFileCount = trackedRes.stdout
+      .split(/\r?\n/)
+      .filter(Boolean).length;
+
     const smoke = runScan({ root: REPO_ROOT });
     expect(smoke.version).toBe(1);
     expect(smoke.mode).toBe("full");
     expect(smoke.scannedFiles).toBeGreaterThan(1000);
+    // Deterministic workload upper-bound contract: full scan must visit every
+    // eligible file at most once, never enter hard-skipped directories
+    // (node_modules, .git, dist, evolution, skills/builtin), and stay bounded
+    // by the repository's tracked file scale.
+    expect(smoke.scannedFiles).toBe(walkedFiles.length);
+    expect(new Set(walkedFiles).size).toBe(walkedFiles.length);
+    expect(walkedFiles.every((rel) => !isHardSkippedPath(rel))).toBe(true);
+    expect(smoke.scannedFiles).toBeLessThanOrEqual(trackedFileCount);
     expect(Number.isInteger(smoke.durationMs)).toBe(true);
     expect(smoke.durationMs).toBeGreaterThanOrEqual(0);
     expect(smoke.summary.error + smoke.summary.warn + smoke.summary.info).toBe(
