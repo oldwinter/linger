@@ -6,6 +6,7 @@ import { Select, SelectItem } from "@/components/ui/select";
 import {
   describeVoiceMediaError,
   discoverVoiceMicrophones,
+  isVoiceAbortError,
   listVoiceMicrophones,
   type VoiceMicrophoneDevice,
 } from "@/features/rooms/voice-control/microphone-devices";
@@ -207,6 +208,18 @@ export function MicrophoneInputRow({ tenantId }: { tenantId: string }) {
         setDeviceError(null);
       } catch (cause) {
         if (!mountedRef.current || seq !== selectSeqRef.current) return;
+        if (isVoiceAbortError(cause)) {
+          const committedDeviceId = readDeviceBinding(tenantId)?.deviceId ?? "";
+          pendingDeviceIdsRef.current.clear();
+          lastConfirmedRef.current = {
+            deviceId: committedDeviceId,
+            storageRaw: readRawDeviceStorage(tenantId),
+          };
+          setRejectedOverride(null);
+          setStoredDeviceId(committedDeviceId);
+          setDeviceError(null);
+          return;
+        }
         restoreRawDeviceStorage(tenantId, previousConfirmed.storageRaw);
         const failedDeviceIds = new Set(pendingDeviceIdsRef.current);
         failedDeviceIds.add(chosen.deviceId);

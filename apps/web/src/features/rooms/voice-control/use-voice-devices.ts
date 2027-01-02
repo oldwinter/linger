@@ -16,6 +16,24 @@ import { deviceStorageKey, writeStorage } from "./voice-control-storage";
 import { setVoiceMicrophoneMuted } from "./voice-media-connection";
 import type { VoiceControlState } from "./use-voice-control-state";
 
+function isSameBindingTarget(
+  current: VoiceMicrophoneBinding | undefined,
+  previous: VoiceMicrophoneBinding | undefined,
+): boolean {
+  if (!current && !previous) return true;
+  if (!current || !previous) return false;
+  return (
+    current.deviceId === previous.deviceId ||
+    matchBoundVoiceMicrophone([current], previous) !== undefined
+  );
+}
+
+function createSupersededSelectionError(): Error {
+  const error = new Error("Microphone selection superseded");
+  error.name = "AbortError";
+  return error;
+}
+
 /** Lists, binds, connects, mutes and disables the hardware microphone. */
 export function useVoiceDevices(
   state: VoiceControlState,
@@ -37,6 +55,50 @@ export function useVoiceDevices(
   } = state;
 
   const selectionSeqRef = useRef(0);
+  const inFlightTrackSeqsRef = useRef(new Set<number>());
+
+  const hasNewerInFlightTrackSwitch = useCallback((seq: number) => {
+    for (const otherSeq of inFlightTrackSeqsRef.current) {
+      if (otherSeq > seq) return true;
+    }
+    return false;
+  }, []);
+
+  const restoreTrackToCommitted = useCallback(
+    async (track: LocalAudioTrack, seq: number) => {
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        if (
+          !refs.mountedRef.current ||
+          refs.trackRef.current !== track ||
+          hasNewerInFlightTrackSwitch(seq)
+        ) {
+          return;
+        }
+        const committedDeviceId =
+          refs.bindingRef.current?.deviceId ?? "default";
+        try {
+          await track.setDeviceId(committedDeviceId);
+        } catch {
+          // Best-effort restore: never mask the original caller error.
+          return;
+        }
+        if (
+          !refs.mountedRef.current ||
+          refs.trackRef.current !== track ||
+          hasNewerInFlightTrackSwitch(seq)
+        ) {
+          return;
+        }
+        const latestCommittedDeviceId =
+          refs.bindingRef.current?.deviceId ?? "default";
+        if (latestCommittedDeviceId === committedDeviceId) {
+          observeTrackSilence?.(track);
+          return;
+        }
+      }
+    },
+    [hasNewerInFlightTrackSwitch, observeTrackSilence, refs],
+  );
 
   const discoverDevices = useCallback(async () => {
     const seq = ++selectionSeqRef.current;
@@ -64,13 +126,19 @@ export function useVoiceDevices(
       const seq = ++selectionSeqRef.current;
       let available =
         devices.length > 0 ? devices : await listVoiceMicrophones();
-      if (!refs.mountedRef.current || seq !== selectionSeqRef.current) return;
+      if (!refs.mountedRef.current) return;
+      if (seq !== selectionSeqRef.current) {
+        throw createSupersededSelectionError();
+      }
       let device = available.find(
         (candidate) => candidate.deviceId === deviceId,
       );
       if (!device && devices.length > 0) {
         available = await listVoiceMicrophones();
-        if (!refs.mountedRef.current || seq !== selectionSeqRef.current) return;
+        if (!refs.mountedRef.current) return;
+        if (seq !== selectionSeqRef.current) {
+          throw createSupersededSelectionError();
+        }
         device = available.find((candidate) => candidate.deviceId === deviceId);
       }
       if (!device) throw new VoiceMicrophoneError("unavailable");
@@ -84,13 +152,40 @@ export function useVoiceDevices(
           : device;
       const track = refs.trackRef.current;
       if (track) {
-        await track.setDeviceId(binding.deviceId);
-        if (
-          !refs.mountedRef.current ||
-          seq !== selectionSeqRef.current ||
-          refs.bindingRef.current !== existingBinding
-        ) {
-          return;
+        let trackError: unknown;
+        let trackFailed = false;
+        inFlightTrackSeqsRef.current.add(seq);
+        try {
+          await track.setDeviceId(binding.deviceId);
+        } catch (cause) {
+          trackFailed = true;
+          trackError = cause;
+        } finally {
+          inFlightTrackSeqsRef.current.delete(seq);
+        }
+
+        if (trackFailed) {
+          await restoreTrackToCommitted(track, seq);
+          throw trackError;
+        }
+
+        if (!refs.mountedRef.current) return;
+
+        const currentTrack = refs.trackRef.current;
+        const trackMatchesOrCleared =
+          currentTrack === undefined || currentTrack === track;
+        const stillValid =
+          seq === selectionSeqRef.current &&
+          trackMatchesOrCleared &&
+          isSameBindingTarget(refs.bindingRef.current, existingBinding);
+
+        if (!stillValid) {
+          const committedDeviceId =
+            refs.bindingRef.current?.deviceId ?? "default";
+          if (committedDeviceId !== binding.deviceId) {
+            await restoreTrackToCommitted(track, seq);
+          }
+          throw createSupersededSelectionError();
         }
       }
       refs.bindingRef.current = binding;
@@ -106,6 +201,7 @@ export function useVoiceDevices(
       devices,
       observeTrackSilence,
       refs,
+      restoreTrackToCommitted,
       setBoundDevice,
       setDevices,
       setSelectedDeviceId,
