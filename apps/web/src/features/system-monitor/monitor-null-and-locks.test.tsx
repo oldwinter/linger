@@ -13,6 +13,7 @@ import { AirgapProvider } from "@/features/airgap/airgap-context";
 import AirgapSyncController from "@/features/airgap/airgap-sync";
 import { browserRecords } from "@/features/teamhub/network-observation";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
+import { defineGlobalProperty } from "@/test/global-properties";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 
 import { IncidentTimelineStrip } from "./incident-timeline-strip";
@@ -338,5 +339,113 @@ describe("System Monitor & Network Activity [null] resilience and double-click l
     });
     await Promise.all([p1, p2]);
     expect(putSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("normalizes Desktop IPC updates[0].sent:{toString:null} and rejects HTTP 200 HTML as not Connected (#3760 P1-6 & P2/P3 #2)", async () => {
+    browserRecords(true);
+    const now = Date.now();
+    // Direct helper call with non-primitive sent/received must never throw.
+    expect(
+      totals([
+        {
+          at: now - 100,
+          boundary: "internet",
+          estimated: false,
+          id: "ipc-bad-1",
+          kind: "query",
+          received: { toString: null } as unknown as number,
+          sent: { toString: null } as unknown as number,
+          source: "search",
+          state: "complete",
+          target: "ipc.example.com",
+        },
+      ]),
+    ).toEqual({ down: 0, estimate: false, up: 0 });
+
+    // 1. Desktop IPC malformed updates payload renders cleanly with 0 crash.
+    defineGlobalProperty(window, "lingerDesktop", {
+      value: {
+        networkActivity: vi.fn(async () => ({
+          daemon: [],
+          updates: [
+            {
+              at: now - 200,
+              boundary: "internet",
+              estimated: false,
+              id: "ipc-u1",
+              kind: "query",
+              received: 64,
+              sent: { toString: null },
+              source: "update",
+              state: "complete",
+              target: "updates.example.com",
+            },
+          ],
+        })),
+      },
+    });
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+    runtime.server.on("GET", "/v0/local/network-activity", () => ({
+      confirm: false,
+      events: [],
+      pending: [],
+    }));
+
+    const qc1 = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={qc1}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <AirgapProvider initialState={{ available: false, enabled: false }}>
+            <MemoryRouter>
+              <NetworkActivityPanel
+                client={runtime.client}
+                tenantId={tenantId}
+              />
+            </MemoryRouter>
+          </AirgapProvider>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+    expect(await screen.findByText(/Request details · 1/i)).toBeInTheDocument();
+    expect(document.body.textContent).not.toContain("[object Object]");
+    cleanup();
+
+    // 2. HTTP 200 text/html must NOT falsely report Connected.
+    defineGlobalProperty(window, "lingerDesktop", { value: undefined });
+    const htmlRuntime = createTestTeamHubRuntime();
+    htmlRuntime.server.on(
+      "GET",
+      "/v0/local/network-activity",
+      () =>
+        new Response("<html><body>proxy error</body></html>", {
+          headers: { "content-type": "text/html" },
+          status: 200,
+        }),
+    );
+
+    const qc2 = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={qc2}>
+        <TeamHubRuntimeProvider runtime={htmlRuntime}>
+          <AirgapProvider initialState={{ available: false, enabled: false }}>
+            <MemoryRouter>
+              <NetworkActivityPanel
+                client={htmlRuntime.client}
+                tenantId={htmlRuntime.seed.tenant.id}
+              />
+            </MemoryRouter>
+          </AirgapProvider>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+    expect(
+      await screen.findByText(/Collection interrupted/i),
+    ).toBeInTheDocument();
+    expect(screen.queryByText("Connected")).toBeNull();
   });
 });

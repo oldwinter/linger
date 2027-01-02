@@ -24,6 +24,7 @@ import type {
   TeamHubTenantAgentPage,
 } from "@/features/teamhub/teamhub-types";
 import { translate } from "@/i18n/language";
+import { isPlainRecord, safeString } from "@/lib/payload-records";
 
 import { runTeamHubCacheCleaners } from "./teamhub-cache-cleanup";
 
@@ -213,11 +214,21 @@ export function tenantRoomsQueryOptions(
         const rawItems = Array.isArray(rooms.items) ? rooms.items : [];
         const items = rawItems.filter(
           (room): room is (typeof rawItems)[number] =>
-            Boolean(room) && typeof room === "object",
+            Boolean(room) && typeof room === "object" && !Array.isArray(room),
         );
+        let labelsNormalized = false;
+        for (let i = 0; i < items.length; i += 1) {
+          const normalized = normalizeRoomLabels(items[i]!);
+          if (normalized !== items[i]) {
+            items[i] = normalized;
+            labelsNormalized = true;
+          }
+        }
         return requireScope(
           items.every((room) => room.tenant_id === tenantId),
-          !Array.isArray(rooms.items) || items.length !== rawItems.length
+          !Array.isArray(rooms.items) ||
+            items.length !== rawItems.length ||
+            labelsNormalized
             ? { ...rooms, items }
             : rooms,
         );
@@ -345,10 +356,37 @@ export function requireRoomScope(
   tenantId: string,
   roomId: string,
 ) {
+  const safeRoom = isPlainRecord(room) ? normalizeRoomLabels(room) : room;
   return requireScope(
-    room?.id === roomId && room?.tenant_id === tenantId,
-    room,
+    safeRoom?.id === roomId && safeRoom?.tenant_id === tenantId,
+    safeRoom,
   );
+}
+
+function normalizeRoomLabels<
+  T extends {
+    readonly id?: unknown;
+    readonly name?: unknown;
+    readonly direct_peer?: unknown;
+  },
+>(room: T): T {
+  const hasValidName = typeof room.name === "string";
+  const peer = room.direct_peer;
+  const peerNeedsFix =
+    isPlainRecord(peer) && typeof peer.display_name !== "string";
+  if (hasValidName && !peerNeedsFix) return room;
+  return {
+    ...room,
+    ...(hasValidName ? {} : { name: safeString(room.id) }),
+    ...(peerNeedsFix
+      ? {
+          direct_peer: {
+            ...peer,
+            display_name: safeString(peer.id),
+          },
+        }
+      : {}),
+  };
 }
 
 export function requireScope<T>(matches: boolean, value: T): T {
@@ -405,15 +443,25 @@ function requireTenantAgentPageScope(
   const rawItems = Array.isArray(page.items) ? page.items : [];
   const items = rawItems.filter(
     (agent): agent is (typeof rawItems)[number] =>
-      Boolean(agent) && typeof agent === "object",
+      Boolean(agent) && typeof agent === "object" && !Array.isArray(agent),
   );
+  let runtimeNormalized = false;
+  for (let i = 0; i < items.length; i += 1) {
+    const agent = items[i]!;
+    if (!isPlainRecord(agent.runtime)) {
+      items[i] = { ...agent, runtime: { model: "" } };
+      runtimeNormalized = true;
+    }
+  }
   return requireScope(
     items.every(
       (agent) =>
         agent.actor?.tenant_id === tenantId &&
         agent.created_by?.tenant_id === tenantId,
     ),
-    !Array.isArray(page.items) || items.length !== rawItems.length
+    !Array.isArray(page.items) ||
+      items.length !== rawItems.length ||
+      runtimeNormalized
       ? { ...page, items }
       : page,
   );

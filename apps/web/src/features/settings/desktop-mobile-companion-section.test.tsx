@@ -618,12 +618,13 @@ describe("DesktopMobileCompanionSection lifecycle", () => {
     expect(screen.queryByText("Pixel Null Platform")).toBeNull();
     expect(screen.getByText("Legacy Phone")).toBeVisible();
 
-    // Pushing a null root state or numeric pin via onState must never crash.
+    // Pushing a null root state via onState must preserve active paired devices without wiping state (#3760 P1-5).
     await act(async () => {
       pushState?.(null as unknown as DesktopMobileCompanionState);
       await Promise.resolve();
     });
-    expect(screen.getByText("No mobile devices paired yet.")).toBeVisible();
+    expect(screen.getByText("Legacy Phone")).toBeVisible();
+    expect(screen.queryByText("No mobile devices paired yet.")).toBeNull();
 
     await act(async () => {
       pushState?.({
@@ -694,6 +695,8 @@ describe("DesktopMobileCompanionSection lifecycle", () => {
     const pushed: DesktopMobileCompanionState[] = [];
     first!.onState((next) => pushed.push(next));
     rawPush?.(rawPayload);
+    rawPush?.(null as unknown as DesktopMobileCompanionState);
+    rawPush?.("malformed" as unknown as DesktopMobileCompanionState);
     expect(pushed).toHaveLength(1);
     expect(pushed[0]?.devices[0]?.platform).toBe("");
 
@@ -765,5 +768,78 @@ describe("DesktopMobileCompanionSection lifecycle", () => {
     } finally {
       resetLanguageForTest();
     }
+  });
+
+  it("sanitizes raw socket path errors, handles { toString: null } rejections without pageerror, and preserves paired state on onState(null) (#3760 P1-5)", async () => {
+    let pushState: ((next: DesktopMobileCompanionState) => void) | undefined;
+    const activeState = makeCompanionState({
+      devices: [
+        {
+          activeConnections: 1,
+          activeSse: true,
+          createdAt: "2026-12-01T00:00:00Z",
+          deviceId: "dev-active-1",
+          deviceName: "Active Paired iPhone",
+          lastSeenAt: "2026-12-02T00:00:00Z",
+          platform: "ios",
+          sessionMode: "dedicated",
+        },
+      ],
+      error:
+        "EACCES: permission denied, open '/Users/qa-user/.lingerx/mobile-companion.sock'",
+    });
+    let runCall = 0;
+    const bridge: DesktopMobileCompanionBridge = {
+      getState: vi.fn(async () => activeState),
+      onState: vi.fn((cb) => {
+        pushState = cb;
+        return () => undefined;
+      }),
+      openWindow: vi.fn(async () => undefined),
+      run: vi.fn(async () => {
+        runCall += 1;
+        if (runCall === 1) {
+          throw new Error(
+            "EACCES: permission denied, open '/Users/qa-user/.lingerx/mobile-companion.sock'",
+          );
+        }
+        const nonPrimitiveRejection = { toString: null } as unknown as Error;
+        return Promise.reject(nonPrimitiveRejection);
+      }),
+    };
+
+    render(<DesktopMobileCompanionSection bridge={bridge} />);
+    expect(await screen.findByText("Active Paired iPhone")).toBeVisible();
+    // Raw socket path in state.error must be sanitized immediately.
+    expect(document.body.textContent).not.toContain("mobile-companion.sock");
+    expect(document.body.textContent).not.toContain("/Users/qa-user");
+    expect(
+      screen.getByText("Could not load Mobile Companion status."),
+    ).toBeVisible();
+
+    // Null push must NOT wipe active paired gateway or paired device count.
+    await act(async () => {
+      pushState?.(null as unknown as DesktopMobileCompanionState);
+      await Promise.resolve();
+    });
+    expect(screen.getByText("Active Paired iPhone")).toBeVisible();
+
+    // Trigger bridge.run rejecting with socket path error -> sanitized fallback, no leak.
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Open Pairing" }));
+      await Promise.resolve();
+    });
+    expect(document.body.textContent).not.toContain("mobile-companion.sock");
+    expect(
+      screen.getByText("Could not load Mobile Companion status."),
+    ).toBeVisible();
+
+    // Trigger bridge.run rejecting with { toString: null } -> no uncaught TypeError.
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Open Pairing" }));
+      await Promise.resolve();
+    });
+    expect(document.body.textContent).not.toContain("[object Object]");
+    expect(screen.getByText("Active Paired iPhone")).toBeVisible();
   });
 });

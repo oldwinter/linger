@@ -17,6 +17,8 @@ import { commonMessages } from "@/i18n/common.messages";
 import { useTranslation } from "@/i18n/use-translation";
 import { uxA11yW1Messages as a11y } from "@/i18n/ux-a11y-w1.messages";
 import { cn } from "@/lib/cn";
+import { isPlainRecord } from "@/lib/payload-records";
+import { formatSafeUiError } from "@/lib/safe-error-detail";
 
 import {
   computeCompanionReachableUrls,
@@ -206,7 +208,7 @@ export function DesktopMobileCompanionSection({
     setLocalError(null);
 
     const applyNext = (rawNext: unknown) => {
-      if (!active) return;
+      if (!active || !isPlainRecord(rawNext)) return;
       const next = normalizeDesktopMobileCompanionState(rawNext);
       setState(next);
       setNowMs(Date.now());
@@ -238,13 +240,16 @@ export function DesktopMobileCompanionSection({
     void bridge
       .getState()
       .then((initial) => {
+        if (!active) return;
+        if (!isPlainRecord(initial)) {
+          setLocalError(t(m.companionLoadFailed));
+          return;
+        }
         applyNext(initial);
       })
       .catch((error: unknown) => {
         if (!active) return;
-        setLocalError(
-          error instanceof Error ? error.message : t(m.companionLoadFailed),
-        );
+        setLocalError(formatSafeUiError(error, t(m.companionLoadFailed)));
       })
       .finally(() => {
         if (active) setLoading(false);
@@ -303,10 +308,13 @@ export function DesktopMobileCompanionSection({
     setBusy(true);
     setLocalError(null);
     try {
-      const next = normalizeDesktopMobileCompanionState(
-        await bridge.run(command),
-      );
+      const rawNext: unknown = await bridge.run(command);
       if (!mountedRef.current) return;
+      if (!isPlainRecord(rawNext)) {
+        setLocalError(t(m.companionLoadFailed));
+        return;
+      }
+      const next = normalizeDesktopMobileCompanionState(rawNext);
       setState(next);
       setNowMs(Date.now());
       if (command.op === "config.update") {
@@ -323,7 +331,7 @@ export function DesktopMobileCompanionSection({
       }
     } catch (error) {
       if (!mountedRef.current) return;
-      setLocalError(error instanceof Error ? error.message : String(error));
+      setLocalError(formatSafeUiError(error, t(m.companionLoadFailed)));
     } finally {
       busyRef.current = false;
       if (mountedRef.current) {
@@ -338,15 +346,18 @@ export function DesktopMobileCompanionSection({
     setBusy(true);
     setLocalError(null);
     try {
-      const next = normalizeDesktopMobileCompanionState(
-        await bridge.getState(),
-      );
+      const rawNext: unknown = await bridge.getState();
       if (!mountedRef.current) return;
+      if (!isPlainRecord(rawNext)) {
+        setLocalError(t(m.companionLoadFailed));
+        return;
+      }
+      const next = normalizeDesktopMobileCompanionState(rawNext);
       setState(next);
       setNowMs(Date.now());
     } catch (error) {
       if (!mountedRef.current) return;
-      setLocalError(error instanceof Error ? error.message : String(error));
+      setLocalError(formatSafeUiError(error, t(m.companionLoadFailed)));
     } finally {
       busyRef.current = false;
       if (mountedRef.current) {
@@ -386,15 +397,15 @@ export function DesktopMobileCompanionSection({
     setBusy(true);
     setLocalError(null);
     try {
-      const next = normalizeDesktopMobileCompanionState(
-        await bridge.run({ op: "pairing.copyUri" }),
-      );
+      const rawNext: unknown = await bridge.run({ op: "pairing.copyUri" });
       if (!mountedRef.current) return;
-      setState(next);
+      if (isPlainRecord(rawNext)) {
+        setState(normalizeDesktopMobileCompanionState(rawNext));
+      }
       markCopied("uri");
     } catch (error) {
       if (!mountedRef.current) return;
-      setLocalError(error instanceof Error ? error.message : String(error));
+      setLocalError(formatSafeUiError(error, t(m.companionCopyFailed)));
     } finally {
       busyRef.current = false;
       if (mountedRef.current) {
@@ -482,7 +493,10 @@ export function DesktopMobileCompanionSection({
     );
   }
 
-  const errorBannerText = localError ?? state?.error ?? null;
+  const safeStateError = state?.error
+    ? formatSafeUiError({ message: state.error }, t(m.companionLoadFailed))
+    : null;
+  const errorBannerText = localError ?? safeStateError;
   const statusSummary = state?.running
     ? t(m.companionStatusRunning, {
         port: String(state.listenPort ?? state.config.port),
@@ -518,7 +532,17 @@ export function DesktopMobileCompanionSection({
             {t(m.companionRefresh)}
           </Button>
           <Button
-            onClick={() => void bridge.openWindow()}
+            onClick={() =>
+              void Promise.resolve(bridge.openWindow()).catch(
+                (error: unknown) => {
+                  if (mountedRef.current) {
+                    setLocalError(
+                      formatSafeUiError(error, t(m.companionLoadFailed)),
+                    );
+                  }
+                },
+              )
+            }
             size="compact"
             tone="secondary"
           >

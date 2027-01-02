@@ -1127,8 +1127,12 @@ function ActionBarBlockBody({
     useState<LivePanelActionKind>("refresh_panel");
   const [routineId, setRoutineId] = useState("");
   const [skillId, setSkillId] = useState("");
-  const safeRooms = filterObjects<TeamHubRoomListItem>(rooms);
-  const safeRoutines = filterObjects<TeamHubRoutine>(routines);
+  const safeRooms = filterObjects<TeamHubRoomListItem>(rooms).filter(
+    (room) => safeText(room.id).trim().length > 0,
+  );
+  const safeRoutines = filterObjects<TeamHubRoutine>(routines).filter(
+    (routine) => safeText(routine.id).trim().length > 0,
+  );
   const safeSkills = filterObjects<LivePanelSkillOption>(skills);
   const [roomId, setRoomId] = useState(safeRooms[0]?.id ?? "");
   const [prompt, setPrompt] = useState("");
@@ -1387,7 +1391,7 @@ function ActionBarBlockBody({
                   <SelectItem value="">{t(m.automationNoneOption)}</SelectItem>
                   {safeRoutines.map((routine) => (
                     <SelectItem key={routine.id} value={routine.id}>
-                      {routine.name}
+                      {safeText(routine.name).trim() || routine.id}
                     </SelectItem>
                   ))}
                 </Select>
@@ -1430,7 +1434,11 @@ function ActionBarBlockBody({
                     >
                       {safeRooms.map((room) => (
                         <SelectItem key={room.id} value={room.id}>
-                          {room.direct_peer?.display_name || room.name}
+                          {(isPlainRecord(room.direct_peer)
+                            ? safeText(room.direct_peer.display_name).trim()
+                            : "") ||
+                            safeText(room.name).trim() ||
+                            room.id}
                         </SelectItem>
                       ))}
                     </Select>
