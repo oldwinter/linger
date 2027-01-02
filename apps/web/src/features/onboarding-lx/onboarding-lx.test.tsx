@@ -1075,4 +1075,145 @@ describe("Web UX fixes: emerald trust pill, Simple Settings guardrail, and Local
 
     expect(await screen.findByRole("dialog")).toBeVisible();
   });
+
+  it("survives onboardingLx sync throws, bad unsubscribes, onOpen(null), stale getState races, and partial snapshots missing radar", async () => {
+    let onOpenListener: ((req: unknown) => void) | undefined;
+    (window as { lingerDesktop?: unknown }).lingerDesktop = {
+      onboardingLx: {
+        getState: vi.fn(() => {
+          throw new Error("onboardingLx.getState sync boom");
+        }),
+        onState: vi.fn(() => ({}) as unknown as () => void),
+        onOpen: vi.fn((cb: (req: unknown) => void) => {
+          onOpenListener = cb;
+          return () => {
+            throw new Error("onboardingLx.onOpen unsub boom");
+          };
+        }),
+        updateState: vi.fn(() => {
+          throw new Error("onboardingLx.updateState sync boom");
+        }),
+      },
+    };
+
+    const runtime = createTestTeamHubRuntime();
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const first = render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter initialEntries={["/t/tenant-northstar/rooms/room-1"]}>
+            <OnboardingLxProvider
+              accountId="acct-sync-boom"
+              inChat
+              inert={false}
+              roomCount={2}
+              tenantId="tenant-northstar"
+            >
+              <div data-testid="safe-child">ok</div>
+            </OnboardingLxProvider>
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+    expect(await screen.findByTestId("safe-child")).toBeVisible();
+    expect(() => {
+      act(() => {
+        onOpenListener?.(null);
+        onOpenListener?.({ surface: "unknown" });
+      });
+    }).not.toThrow();
+    expect(screen.queryByTestId("onboarding-lx-modal")).toBeNull();
+    expect(() => first.unmount()).not.toThrow();
+
+    // Partial legacy snapshot omitting `radar` + stale getState race vs fresher onState push.
+    let resolveLateGet!: (value: unknown) => void;
+    let onStateListener: ((state: unknown) => void) | undefined;
+    const pushedState = {
+      completedAt: "2027-01-01T00:00:00.000Z",
+      milestones: { expert_preview: "2027-01-01T00:00:00.000Z" },
+      grantedFolders: [],
+      checklistDismissed: true,
+    };
+    (window as { lingerDesktop?: unknown }).lingerDesktop = {
+      onboardingLx: {
+        getState: vi.fn(
+          () =>
+            new Promise((resolve) => {
+              resolveLateGet = resolve;
+            }),
+        ),
+        onState: vi.fn((cb: (state: unknown) => void) => {
+          onStateListener = cb;
+          return () => undefined;
+        }),
+        onOpen: vi.fn(() => () => undefined),
+        updateState: vi.fn(async () => pushedState),
+      },
+    };
+
+    function Probe() {
+      const ctx = useOnboardingLx();
+      return (
+        <div>
+          <span data-testid="probe-completed">
+            {ctx.desktopState?.completedAt ?? "none"}
+          </span>
+          <ComposerNetwork
+            client={runtime.client}
+            room="room-1"
+            tenantId="tenant-northstar"
+          />
+        </div>
+      );
+    }
+
+    const second = render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter initialEntries={["/t/tenant-northstar/rooms/room-1"]}>
+            <OnboardingLxProvider
+              accountId="acct-noradar"
+              inChat
+              inert={false}
+              roomCount={2}
+              tenantId="tenant-northstar"
+            >
+              <Probe />
+            </OnboardingLxProvider>
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    // Push a fresher partial snapshot omitting `radar` before getState resolves.
+    act(() => {
+      onStateListener?.({
+        completedAt: "2027-01-01T00:00:00.000Z",
+        milestones: {},
+        grantedFolders: [],
+        checklistDismissed: true,
+      });
+    });
+    expect(screen.getByTestId("probe-completed")).toHaveTextContent(
+      "2027-01-01T00:00:00.000Z",
+    );
+    expect(screen.getByTestId("composer-network-trigger")).toBeVisible();
+
+    // Late getState must not overwrite the fresher onState push.
+    await act(async () => {
+      resolveLateGet({
+        completedAt: "2020-01-01T00:00:00.000Z",
+        milestones: {},
+        grantedFolders: [],
+        checklistDismissed: false,
+      });
+      await Promise.resolve();
+    });
+    expect(screen.getByTestId("probe-completed")).toHaveTextContent(
+      "2027-01-01T00:00:00.000Z",
+    );
+    second.unmount();
+  });
 });

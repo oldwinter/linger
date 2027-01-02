@@ -20,8 +20,10 @@ import zhCN from "@/i18n/locales/zh-CN.json";
 import {
   DEFAULT_POINT_CHAT_ACCELERATOR,
   DEFAULT_POINT_CHAT_QUICK_ACTIONS,
+  normalizePointChatSettings,
   type PointChatAgentOption,
 } from "./point-chat-settings-model";
+import { PointChatSettingsCard } from "./point-chat-settings-card";
 import { PointChatSettingsPage } from "./point-chat-settings-page";
 
 afterEach(() => {
@@ -632,5 +634,66 @@ describe("PointChatSettingsPage (/settings/point-chat)", () => {
     expect(screen.getByTestId("point-chat-preview-card")).not.toHaveTextContent(
       "Other Local Agent",
     );
+  });
+
+  it("handles empty {} settings payloads, sync bridge throws, and bad unsubscribes on PointChatSettingsPage and PointChatSettingsCard", async () => {
+    expect(
+      normalizePointChatSettings(undefined).quickActions.length,
+    ).toBeGreaterThan(0);
+
+    // 1. Empty `{}` payload resolves defaults without crashing on quickActions,
+    // and non-function `{}` unsubscribe does not crash on unmount.
+    (window as { lingerDesktop?: unknown }).lingerDesktop = {
+      platform: "darwin",
+      pointChat: {
+        getSettings: vi.fn(async () => ({})),
+        updateSettings: vi.fn(() => {
+          throw new Error("pointChat.updateSettings sync boom");
+        }),
+        startSession: vi.fn(() => {
+          throw new Error("pointChat.startSession sync boom");
+        }),
+        onSettingsChanged: vi.fn(() => ({}) as unknown as () => void),
+      },
+    };
+
+    const pageView = renderPage();
+    expect(await screen.findByTestId("point-chat-settings-page")).toBeVisible();
+    fireEvent.click(screen.getByTestId("point-chat-enable-toggle"));
+    await waitFor(() =>
+      expect(
+        screen.getByText("Could not update Point & Chat settings."),
+      ).toBeVisible(),
+    );
+    expect(() => pageView.unmount()).not.toThrow();
+
+    // 2. Synchronous throw in getSettings degrades cleanly to retry card on page
+    // and renders nothing without crashing on PointChatSettingsCard.
+    (window as { lingerDesktop?: unknown }).lingerDesktop = {
+      platform: "darwin",
+      pointChat: {
+        getSettings: vi.fn(() => {
+          throw new Error("pointChat.getSettings sync boom");
+        }),
+        updateSettings: vi.fn(),
+        onSettingsChanged: vi.fn(() => () => {
+          throw new Error("pointChat unsub boom");
+        }),
+      },
+    };
+
+    const retryView = renderPage();
+    expect(
+      await screen.findByTestId("point-chat-settings-load-error"),
+    ).toBeVisible();
+    expect(() => retryView.unmount()).not.toThrow();
+
+    const cardView = render(
+      <MemoryRouter initialEntries={["/t/tenant-demo/settings/shortcuts"]}>
+        <PointChatSettingsCard />
+      </MemoryRouter>,
+    );
+    expect(cardView.container.firstChild).toBeNull();
+    expect(() => cardView.unmount()).not.toThrow();
   });
 });

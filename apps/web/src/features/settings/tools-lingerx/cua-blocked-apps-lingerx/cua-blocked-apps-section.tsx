@@ -17,6 +17,7 @@ import { useEffect, useId, useMemo, useRef, useState } from "react";
 
 import {
   desktopPointChat,
+  invokeBridge,
   isDesktopShell,
   type DesktopPointChatPrivacyExclusion,
 } from "@/app/desktop-shell";
@@ -135,8 +136,7 @@ export function CuaBlockedAppsSection({
       return;
     }
     let active = true;
-    void bridge
-      .getSettings()
+    void invokeBridge(() => bridge.getSettings())
       .then((res) => {
         if (!active) return;
         const list = Array.isArray(res?.settings?.privacyExclusions)

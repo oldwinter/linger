@@ -33,7 +33,6 @@ import {
 
 import { DesktopBarSlot } from "@/app/desktop-frame";
 import {
-  desktopInterfaceMode,
   isDesktopShell,
   subscribeDesktopPocketNoteUpdated,
   subscribeDesktopWindowNavigate,
@@ -88,6 +87,7 @@ import { routeLayoutKey } from "./route-layout-key";
 import { RoomPanelHistory } from "./room-panel-history";
 import { pickLandingRoom, readLastRoom } from "./last-room";
 import { InterfaceContext } from "./interface-mode/workspace-context";
+import { useDesktopInterfaceModeSync } from "./interface-mode/use-desktop-interface-mode-sync";
 import { useInterfacePreferences } from "./interface-mode/use-interface-preferences";
 import { useInterfaceReturnToChat } from "./interface-mode/use-return-to-chat";
 import { ComposerTools } from "./interface-mode/mode-controls";
@@ -678,51 +678,11 @@ function RoomShellContent({
     rooms,
     tenantId,
   });
-  const desktopMode = preferences.simple ? "simple" : "expert";
   const chooseInterfaceMode = preferences.choose;
-  useEffect(() => {
-    const api = desktopInterfaceMode();
-    if (!api) return;
-    void Promise.resolve(api.report(desktopMode)).catch(() => undefined);
-  }, [desktopMode]);
-  useEffect(() => {
-    const api = desktopInterfaceMode();
-    if (!api) return;
-    let cancelled = false;
-    const unsubscribe = api.onSet((mode) => {
-      chooseInterfaceMode(mode);
-      if (typeof api.ackPending === "function") {
-        void Promise.resolve(api.ackPending(mode)).catch(() => undefined);
-      }
-    });
-    if (
-      typeof api.peekPending === "function" &&
-      typeof api.ackPending === "function"
-    ) {
-      const ackPending = api.ackPending;
-      void Promise.resolve(api.peekPending())
-        .then((pending) => {
-          if (!cancelled && (pending === "simple" || pending === "expert")) {
-            chooseInterfaceMode(pending);
-            void Promise.resolve(ackPending(pending)).catch(() => undefined);
-          }
-        })
-        .catch(() => undefined);
-    } else if (typeof api.consumePending === "function") {
-      void Promise.resolve(api.consumePending())
-        .then((pending) => {
-          if (!cancelled && (pending === "simple" || pending === "expert")) {
-            chooseInterfaceMode(pending);
-          }
-        })
-        .catch(() => undefined);
-    }
-    return () => {
-      cancelled = true;
-      unsubscribe();
-      void Promise.resolve(api.report(null)).catch(() => undefined);
-    };
-  }, [chooseInterfaceMode]);
+  useDesktopInterfaceModeSync(
+    preferences.simple ? "simple" : "expert",
+    chooseInterfaceMode,
+  );
   const openMobileNavigation = useCallback(
     () => setMobileNavigationOpen(true),
     [],

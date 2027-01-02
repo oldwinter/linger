@@ -52,4 +52,25 @@ describe("reportLanguageToDesktop", () => {
     delete (window as { lingerDesktop?: unknown }).lingerDesktop;
     expect(() => reportLanguageToDesktop()()).not.toThrow();
   });
+
+  it("absorbs synchronous throws and non-Promise returns from language.set with stored language", async () => {
+    localStorage.setItem(LANGUAGE_STORAGE_KEY, "zh-CN");
+    await restoreLanguage();
+
+    const syncBoom = vi.fn(() => {
+      throw new Error("language.set sync boom");
+    });
+    desktop(syncBoom);
+    let stop: (() => void) | undefined;
+    expect(() => {
+      stop = reportLanguageToDesktop();
+    }).not.toThrow();
+    expect(syncBoom).toHaveBeenCalledWith("zh-CN");
+    await expect(setLanguage("en")).resolves.toBeUndefined();
+    expect(syncBoom).toHaveBeenLastCalledWith("en");
+    expect(() => stop?.()).not.toThrow();
+
+    desktop(vi.fn(() => undefined as unknown as Promise<void>));
+    expect(() => reportLanguageToDesktop()()).not.toThrow();
+  });
 });

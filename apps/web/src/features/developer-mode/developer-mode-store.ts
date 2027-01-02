@@ -49,6 +49,7 @@ function hasDesktopHost(): boolean {
 // never write Web UUIDs on Desktop, and ignore stale async getState responses.
 let currentState: DeveloperModeState | undefined;
 let stateRevision = 0;
+let fetchGeneration = 0;
 let activeBridge: DesktopDeveloperModeBridge | undefined;
 let desktopUnsubscribe: (() => void) | undefined;
 let storageListenerAttached = false;
@@ -99,9 +100,14 @@ function bindDesktopBridge(bridge: DesktopDeveloperModeBridge): void {
 }
 
 function fetchDesktopState(bridge: DesktopDeveloperModeBridge): void {
+  const requestGeneration = ++fetchGeneration;
   const requestRevision = stateRevision;
   const apply = (next: DeveloperModeState) => {
-    if (stateRevision === requestRevision && activeBridge === bridge) {
+    if (
+      fetchGeneration === requestGeneration &&
+      stateRevision === requestRevision &&
+      activeBridge === bridge
+    ) {
       publishState(next);
     }
   };
@@ -115,6 +121,8 @@ function fetchDesktopState(bridge: DesktopDeveloperModeBridge): void {
 }
 
 function teardownDesktopBridge(): void {
+  stateRevision += 1;
+  fetchGeneration += 1;
   desktopUnsubscribe?.();
   desktopUnsubscribe = undefined;
   activeBridge = undefined;
@@ -225,6 +233,7 @@ export function resetDeveloperModeStoreForTest(): void {
   currentState = undefined;
   initializedForDesktop = undefined;
   stateRevision = 0;
+  fetchGeneration = 0;
   listeners.clear();
 }
 

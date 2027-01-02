@@ -1,13 +1,7 @@
 import { ArrowRight01Icon, SparklesIcon } from "@hugeicons/core-free-icons";
-import { useCallback, useEffect, useState } from "react";
 import { Link, useInRouterContext, useParams } from "react-router";
 
-import {
-  desktopPointChat,
-  isDesktopShell,
-  type DesktopPointChatSettingsPatch,
-  type DesktopPointChatSettingsState,
-} from "@/app/desktop-shell";
+import { desktopPointChat, isDesktopShell } from "@/app/desktop-shell";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { useT } from "@/i18n/use-translation";
@@ -15,11 +9,10 @@ import { cn } from "@/lib/cn";
 
 import { pointChatSettingsMessages as m } from "./point-chat-settings.messages";
 import {
-  BARE_MODIFIER_KEYS,
-  captureAcceleratorFromEvent,
   DEFAULT_POINT_CHAT_ACCELERATOR,
   formatPointChatAccelerator,
 } from "./point-chat-settings-model";
+import { usePointChatSettingsBridge } from "./use-point-chat-settings-bridge";
 
 export { DEFAULT_POINT_CHAT_ACCELERATOR };
 
@@ -35,72 +28,15 @@ export function PointChatSettingsCard() {
   const inRouter = useInRouterContext();
   const params = useParams();
 
-  const [settingsState, setSettingsState] =
-    useState<DesktopPointChatSettingsState | null>(null);
-  const [recording, setRecording] = useState(false);
-  const [saving, setSaving] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-
-  useEffect(() => {
-    if (!inDesktop || !bridge) return;
-    let active = true;
-    void bridge
-      .getSettings()
-      .then((next) => {
-        if (active) setSettingsState(next);
-      })
-      .catch(() => undefined);
-    const unsubscribe = bridge.onSettingsChanged?.((next) => {
-      if (active) setSettingsState(next);
-    });
-    return () => {
-      active = false;
-      unsubscribe?.();
-    };
-  }, [bridge, inDesktop]);
-
-  const applyPatch = useCallback(
-    async (patch: DesktopPointChatSettingsPatch) => {
-      if (!bridge) return;
-      setSaving(true);
-      setError(null);
-      try {
-        const next = await bridge.updateSettings(patch);
-        setSettingsState(next);
-      } catch {
-        setError(t(m.saveFailed));
-      } finally {
-        setSaving(false);
-      }
-    },
-    [bridge, t],
-  );
-
-  useEffect(() => {
-    if (!recording || !bridge) return;
-    function onKeyDown(event: KeyboardEvent) {
-      if (event.repeat || event.isComposing || event.keyCode === 229) return;
-      if (event.key === "Escape") {
-        event.preventDefault();
-        event.stopPropagation();
-        setError(null);
-        setRecording(false);
-        return;
-      }
-      if (BARE_MODIFIER_KEYS.has(event.key)) return;
-      event.preventDefault();
-      event.stopPropagation();
-      const accelerator = captureAcceleratorFromEvent(event);
-      if (!accelerator) {
-        setError(t(m.shortcutRequiresModifier));
-        return;
-      }
-      setRecording(false);
-      void applyPatch({ shortcut: accelerator, enabled: true });
-    }
-    window.addEventListener("keydown", onKeyDown, true);
-    return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [applyPatch, bridge, recording, t]);
+  const {
+    settingsState,
+    saving,
+    error,
+    setError,
+    recording,
+    setRecording,
+    applyPatch,
+  } = usePointChatSettingsBridge(inDesktop, bridge);
 
   if (!inDesktop || !bridge || !settingsState) {
     return null;

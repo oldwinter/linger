@@ -12,8 +12,13 @@ import { useNavigate } from "react-router";
 
 import {
   desktopOnboardingLx,
+  invokeBridge,
+  subscribeBridge,
+  type DesktopOnboardingLxApi,
   type DesktopOnboardingLxMilestoneId,
+  type DesktopOnboardingLxOpenRequest,
   type DesktopOnboardingLxState,
+  type DesktopOnboardingLxStatePatch,
 } from "@/app/desktop-shell";
 import { useInterfaceMode as useWorkspaceMode } from "@/features/rooms/interface-mode/workspace-context";
 
@@ -25,6 +30,8 @@ import {
 import {
   hasExistingOnboardingEvidence,
   mergeOnboardingLxStates,
+  normalizeDesktopOnboardingLxOpenRequest,
+  normalizeDesktopOnboardingLxState,
   ONBOARDING_LX_MILESTONE_IDS,
   readOnboardingLxState,
   shouldAutoOpenOnboardingLx,
@@ -85,6 +92,87 @@ if (import.meta.env.MODE === "test") {
   });
 }
 
+function useOnboardingLxDesktopBridge(
+  desktopApi: DesktopOnboardingLxApi | undefined,
+  onOpenRequest: (request: DesktopOnboardingLxOpenRequest) => void,
+) {
+  const [desktopState, setDesktopState] =
+    useState<DesktopOnboardingLxState | null>(null);
+  const [desktopLoaded, setDesktopLoaded] = useState(!desktopApi);
+  const mountedRef = useRef(true);
+  const stateSeqRef = useRef(0);
+  const onOpenRef = useRef(onOpenRequest);
+  useEffect(() => {
+    onOpenRef.current = onOpenRequest;
+  });
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const applyDesktopState = useCallback((raw: unknown) => {
+    const normalized = mountedRef.current
+      ? normalizeDesktopOnboardingLxState(raw)
+      : null;
+    if (!normalized) return;
+    stateSeqRef.current += 1;
+    setDesktopState(normalized);
+    setDesktopLoaded(true);
+  }, []);
+
+  const patchDesktopState = useCallback(
+    (patch: DesktopOnboardingLxStatePatch) => {
+      if (typeof desktopApi?.updateState !== "function") return;
+      void invokeBridge(() => desktopApi.updateState(patch))
+        .then(applyDesktopState)
+        .catch(() => undefined);
+    },
+    [applyDesktopState, desktopApi],
+  );
+
+  useEffect(() => {
+    if (!desktopApi) return;
+    let active = true;
+    const offState = subscribeBridge(() =>
+      desktopApi.onState((next) => {
+        if (active) applyDesktopState(next);
+      }),
+    );
+    const offOpen = subscribeBridge(() =>
+      desktopApi.onOpen((rawRequest) => {
+        const request = active
+          ? normalizeDesktopOnboardingLxOpenRequest(rawRequest)
+          : null;
+        if (request) onOpenRef.current(request);
+      }),
+    );
+    const fetchSeq = stateSeqRef.current;
+    void invokeBridge(() => desktopApi.getState())
+      .then((next) => {
+        if (!active) return;
+        const normalized =
+          stateSeqRef.current === fetchSeq
+            ? normalizeDesktopOnboardingLxState(next)
+            : null;
+        if (normalized) setDesktopState(normalized);
+        setDesktopLoaded(true);
+      })
+      .catch(() => {
+        if (active) setDesktopLoaded(true);
+      });
+    return () => {
+      active = false;
+      offState();
+      offOpen();
+    };
+  }, [applyDesktopState, desktopApi]);
+
+  return { desktopState, desktopLoaded, applyDesktopState, patchDesktopState };
+}
+
 export function OnboardingLxProvider({
   accountId,
   tenantId,
@@ -118,9 +206,6 @@ export function OnboardingLxProvider({
   const [localState, setLocalState] = useState<OnboardingLxLocalState>(() =>
     readOnboardingLxState(accountId),
   );
-  const [desktopState, setDesktopState] =
-    useState<DesktopOnboardingLxState | null>(null);
-  const [desktopLoaded, setDesktopLoaded] = useState(!isDesktop);
   // Capture brand-new eligibility BEFORE child Room routes persist `lastRoom`.
   const [eligibleAtMount] = useState<boolean>(() =>
     shouldAutoOpenOnboardingLx({
@@ -141,6 +226,20 @@ export function OnboardingLxProvider({
   const existingCompletionSyncedRef = useRef(false);
   const composerRef = useRef<OnboardingLxComposerHook | null>(null);
 
+  const { desktopState, desktopLoaded, applyDesktopState, patchDesktopState } =
+    useOnboardingLxDesktopBridge(desktopApi, (request) => {
+      setChecklistOpen(false);
+      if (request.surface === "pair_phone") {
+        setModalOpen(false);
+        setPhonePairingOpen(true);
+        return;
+      }
+      setPhonePairingOpen(false);
+      setModalMode(request.mode ?? "revisit");
+      setModalStep(request.step ?? 1);
+      setModalOpen(true);
+    });
+
   const mergedState = useMemo(
     () => mergeOnboardingLxStates(localState, desktopState),
     [desktopState, localState],
@@ -160,69 +259,19 @@ export function OnboardingLxProvider({
   const recordMilestone = useCallback(
     (id: DesktopOnboardingLxMilestoneId) => {
       const nowIso = new Date().toISOString();
-      persistLocal((current) => {
-        if (current.milestones[id]) return current;
-        return {
-          ...current,
-          milestones: { ...current.milestones, [id]: nowIso },
-        };
-      });
-      if (desktopApi) {
-        void desktopApi
-          .updateState({ milestones: { [id]: nowIso } })
-          .then(setDesktopState)
-          .catch(() => undefined);
-      }
+      persistLocal((current) =>
+        current.milestones[id]
+          ? current
+          : { ...current, milestones: { ...current.milestones, [id]: nowIso } },
+      );
+      patchDesktopState({ milestones: { [id]: nowIso } });
     },
-    [desktopApi, persistLocal],
+    [patchDesktopState, persistLocal],
   );
-
-  useEffect(() => {
-    if (!desktopApi) return;
-    let active = true;
-    void desktopApi
-      .getState()
-      .then((next) => {
-        if (!active) return;
-        setDesktopState(next);
-        setDesktopLoaded(true);
-      })
-      .catch(() => {
-        if (active) setDesktopLoaded(true);
-      });
-    const offState = desktopApi.onState((next) => {
-      if (active) setDesktopState(next);
-    });
-    const offOpen = desktopApi.onOpen((request) => {
-      if (!active) return;
-      setChecklistOpen(false);
-      if (request.surface === "pair_phone") {
-        setModalOpen(false);
-        setPhonePairingOpen(true);
-        return;
-      }
-      setPhonePairingOpen(false);
-      setModalMode(request.mode ?? "revisit");
-      setModalStep(request.step ?? 1);
-      setModalOpen(true);
-    });
-    return () => {
-      active = false;
-      offState();
-      offOpen();
-    };
-  }, [desktopApi]);
 
   // Backfill durable Desktop completion state whenever an existing user is
   // detected (e.g. upgraded from pre-onboarding builds or after localhost port
   // drift), so subsequent origin shifts never re-trigger first-run onboarding.
-  const hasDurableHistory = useMemo(
-    () =>
-      hasExistingOnboardingEvidence(localState, desktopState) ||
-      (roomsLoaded && (roomCount > 1 || hasChatHistory)) ||
-      !simple,
-    [desktopState, hasChatHistory, localState, roomCount, roomsLoaded, simple],
-  );
   useEffect(() => {
     if (
       !desktopApi ||
@@ -236,49 +285,52 @@ export function OnboardingLxProvider({
       existingCompletionSyncedRef.current = true;
       return;
     }
+    const hasDurableHistory =
+      hasExistingOnboardingEvidence(localState, desktopState) ||
+      roomCount > 1 ||
+      hasChatHistory ||
+      !simple;
     if (!hasDurableHistory) return;
     existingCompletionSyncedRef.current = true;
-    const nowIso = new Date().toISOString();
-    void desktopApi
-      .updateState({ completedAt: localState.completedAt ?? nowIso })
-      .then(setDesktopState)
-      .catch(() => undefined);
+    patchDesktopState({
+      completedAt: localState.completedAt ?? new Date().toISOString(),
+    });
   }, [
     desktopApi,
     desktopLoaded,
-    desktopState?.completedAt,
-    desktopState?.skippedAt,
-    hasDurableHistory,
-    localState.completedAt,
+    desktopState,
+    hasChatHistory,
+    localState,
+    patchDesktopState,
+    roomCount,
     roomsLoaded,
+    simple,
   ]);
 
   // Auto-open ONCE only for brand-new users landing in their Another Me Simple
   // Mode chat (zero upgrade or port-drift interruption for existing users).
   useEffect(() => {
-    if (autoOpenedRef.current) return;
     if (
+      autoOpenedRef.current ||
       !eligibleAtMount ||
       !desktopLoaded ||
       !roomsLoaded ||
       !inChat ||
       inert ||
-      !simple
+      !simple ||
+      !anotherMeRoomId ||
+      activeRoomId !== anotherMeRoomId
     ) {
-      return;
-    }
-    const onAnotherMeRoom =
-      Boolean(anotherMeRoomId) && activeRoomId === anotherMeRoomId;
-    const isFreshSpace = roomCount <= 1 && !hasChatHistory;
-    if (!onAnotherMeRoom) return;
-    if (
-      !isFreshSpace ||
-      hasExistingOnboardingEvidence(localState, desktopState)
-    ) {
-      autoOpenedRef.current = true;
       return;
     }
     autoOpenedRef.current = true;
+    if (
+      roomCount > 1 ||
+      hasChatHistory ||
+      hasExistingOnboardingEvidence(localState, desktopState)
+    ) {
+      return;
+    }
     setModalMode("first_run");
     setModalStep(isDesktop ? 1 : 2);
     setModalOpen(true);
@@ -323,21 +375,18 @@ export function OnboardingLxProvider({
     setModalOpen(false);
     setPhonePairingOpen(true);
   }, []);
-
-  const closePhonePairing = useCallback(() => {
-    setPhonePairingOpen(false);
-  }, []);
+  const closePhonePairing = useCallback(() => setPhonePairingOpen(false), []);
 
   useEffect(() => {
     if (!phonePairingOpen) return undefined;
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key !== "Escape") return;
       event.preventDefault();
-      closePhonePairing();
+      setPhonePairingOpen(false);
     };
     window.addEventListener("keydown", onKeyDown, true);
     return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [closePhonePairing, phonePairingOpen]);
+  }, [phonePairingOpen]);
 
   const closeGuide = useCallback(
     (options?: { readonly skipped?: boolean }) => {
@@ -348,93 +397,57 @@ export function OnboardingLxProvider({
         completedAt: current.completedAt ?? nowIso,
         ...(options?.skipped ? { skippedAt: current.skippedAt ?? nowIso } : {}),
       }));
-      if (desktopApi) {
-        void desktopApi
-          .updateState({
-            completedAt: mergedState.completedAt ?? nowIso,
-            ...(options?.skipped
-              ? { skippedAt: mergedState.skippedAt ?? nowIso }
-              : {}),
-          })
-          .then(setDesktopState)
-          .catch(() => undefined);
-      }
+      patchDesktopState({
+        completedAt: mergedState.completedAt ?? nowIso,
+        ...(options?.skipped
+          ? { skippedAt: mergedState.skippedAt ?? nowIso }
+          : {}),
+      });
     },
-    [desktopApi, mergedState.completedAt, mergedState.skippedAt, persistLocal],
+    [
+      mergedState.completedAt,
+      mergedState.skippedAt,
+      patchDesktopState,
+      persistLocal,
+    ],
   );
 
   const setChecklistDismissed = useCallback(
     (dismissed: boolean) => {
       if (dismissed) setChecklistOpen(false);
-      persistLocal((current) => ({
-        ...current,
-        checklistDismissed: dismissed,
-      }));
-      if (desktopApi) {
-        void desktopApi
-          .updateState({ checklistDismissed: dismissed })
-          .then(setDesktopState)
-          .catch(() => undefined);
-      }
+      persistLocal((cur) => ({ ...cur, checklistDismissed: dismissed }));
+      patchDesktopState({ checklistDismissed: dismissed });
     },
-    [desktopApi, persistLocal],
+    [patchDesktopState, persistLocal],
   );
 
-  const refreshRadar = useCallback(async () => {
-    if (!desktopApi) return;
-    const next = await desktopApi.refreshRadar();
-    setDesktopState(next);
-  }, [desktopApi]);
-
-  const setQuickPanelShortcut = useCallback(
-    async (accelerator: string | null) => {
-      if (!desktopApi) return;
-      const next = await desktopApi.setQuickPanelShortcut(accelerator);
-      setDesktopState(next);
-    },
-    [desktopApi],
-  );
-
-  const tryQuickPanel = useCallback(async () => {
-    recordMilestone("quick_panel");
-    if (!desktopApi) return;
-    const next = await desktopApi.tryQuickPanel();
-    setDesktopState(next);
-  }, [desktopApi, recordMilestone]);
-
-  const setOpenAtLogin = useCallback(
-    async (on: boolean) => {
-      if (!desktopApi) return;
-      const next = await desktopApi.setOpenAtLogin(on);
-      setDesktopState(next);
-    },
-    [desktopApi],
-  );
-
-  const setHudIsland = useCallback(
-    async (on: boolean) => {
-      if (!desktopApi) return;
-      const next = await desktopApi.setHudIsland(on);
-      setDesktopState(next);
-    },
-    [desktopApi],
-  );
-
-  const pickReadOnlyFolder = useCallback(async () => {
-    if (!desktopApi) return null;
-    const result = await desktopApi.pickReadOnlyFolder();
-    setDesktopState(result.state);
-    if (result.granted) {
-      recordMilestone("folder_grant");
-    }
-    return result.granted;
-  }, [desktopApi, recordMilestone]);
-
-  const cancelBackgroundDownload = useCallback(async () => {
-    if (!desktopApi) return;
-    const next = await desktopApi.cancelBackgroundDownload();
-    setDesktopState(next);
-  }, [desktopApi]);
+  const desktopActions = useMemo(() => {
+    const run = async (invoke: () => Promise<DesktopOnboardingLxState>) => {
+      if (desktopApi) applyDesktopState(await invokeBridge(invoke));
+    };
+    return {
+      refreshRadar: () => run(() => desktopApi!.refreshRadar()),
+      setQuickPanelShortcut: (accel: string | null) =>
+        run(() => desktopApi!.setQuickPanelShortcut(accel)),
+      tryQuickPanel: async () => {
+        recordMilestone("quick_panel");
+        await run(() => desktopApi!.tryQuickPanel());
+      },
+      setOpenAtLogin: (on: boolean) =>
+        run(() => desktopApi!.setOpenAtLogin(on)),
+      setHudIsland: (on: boolean) => run(() => desktopApi!.setHudIsland(on)),
+      pickReadOnlyFolder: async () => {
+        if (!desktopApi) return null;
+        const res = await invokeBridge(() => desktopApi.pickReadOnlyFolder());
+        if (!res || typeof res !== "object") return null;
+        applyDesktopState(res.state);
+        if (res.granted) recordMilestone("folder_grant");
+        return res.granted ?? null;
+      },
+      cancelBackgroundDownload: () =>
+        run(() => desktopApi!.cancelBackgroundDownload()),
+    };
+  }, [applyDesktopState, desktopApi, recordMilestone]);
 
   const registerComposer = useCallback(
     (hook: OnboardingLxComposerHook | null) => {
@@ -442,7 +455,6 @@ export function OnboardingLxProvider({
     },
     [],
   );
-
   const fillComposerAndClose = useCallback(
     (prompt?: string) => {
       closeGuide();
@@ -450,7 +462,6 @@ export function OnboardingLxProvider({
     },
     [closeGuide],
   );
-
   const openSettingsSection = useCallback(
     (section: string) => {
       setChecklistOpen(false);
@@ -460,7 +471,6 @@ export function OnboardingLxProvider({
     },
     [navigate, tenantId],
   );
-
   const completedCount = useMemo(
     () =>
       ONBOARDING_LX_MILESTONE_IDS.filter((id) =>
@@ -490,13 +500,7 @@ export function OnboardingLxProvider({
       setChecklistOpen,
       setChecklistDismissed,
       recordMilestone,
-      refreshRadar,
-      setQuickPanelShortcut,
-      tryQuickPanel,
-      setOpenAtLogin,
-      setHudIsland,
-      pickReadOnlyFolder,
-      cancelBackgroundDownload,
+      ...desktopActions,
       registerComposer,
       fillComposerAndClose,
       openSettingsSection,
@@ -519,13 +523,7 @@ export function OnboardingLxProvider({
       closePhonePairing,
       setChecklistDismissed,
       recordMilestone,
-      refreshRadar,
-      setQuickPanelShortcut,
-      tryQuickPanel,
-      setOpenAtLogin,
-      setHudIsland,
-      pickReadOnlyFolder,
-      cancelBackgroundDownload,
+      desktopActions,
       registerComposer,
       fillComposerAndClose,
       openSettingsSection,
@@ -535,21 +533,21 @@ export function OnboardingLxProvider({
   return (
     <OnboardingLxContext value={value}>
       {children}
-      {modalOpen ? (
+      {modalOpen && (
         <Suspense fallback={null}>
           <LazyOnboardingModal initialStep={modalStep} mode={modalMode} />
         </Suspense>
-      ) : null}
-      {checklistOpen ? (
+      )}
+      {checklistOpen && (
         <Suspense fallback={null}>
           <LazyChecklistDrawer />
         </Suspense>
-      ) : null}
-      {phonePairingOpen ? (
+      )}
+      {phonePairingOpen && (
         <Suspense fallback={null}>
           <LazyQuickPhonePairingModal />
         </Suspense>
-      ) : null}
+      )}
     </OnboardingLxContext>
   );
 }

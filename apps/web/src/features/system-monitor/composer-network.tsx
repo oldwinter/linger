@@ -8,6 +8,7 @@ import { Link } from "react-router";
 
 import {
   desktopOnboardingLx,
+  invokeBridge,
   type DesktopOnboardingLxInstallAudit,
 } from "@/app/desktop-shell";
 import { Icon } from "@/components/ui/icon";
@@ -130,10 +131,11 @@ export default function ComposerNetwork({
     const api = desktopOnboardingLx();
     if (!api) return;
     let active = true;
-    void api
-      .getState()
+    void invokeBridge(() => api.getState())
       .then((state) => {
-        if (active) setStandaloneAudit(state.radar.installAudit);
+        if (!active) return;
+        const audit = state?.radar?.installAudit;
+        setStandaloneAudit(audit && typeof audit === "object" ? audit : null);
       })
       .catch(() => undefined);
     return () => {
@@ -141,8 +143,12 @@ export default function ComposerNetwork({
     };
   }, [onboarding]);
 
+  const rawInstallAudit =
+    onboarding?.desktopState?.radar?.installAudit ?? standaloneAudit;
   const installAudit =
-    onboarding?.desktopState?.radar.installAudit ?? standaloneAudit;
+    rawInstallAudit && typeof rawInstallAudit === "object"
+      ? rawInstallAudit
+      : null;
 
   const status = pending
     ? t(m.waiting)

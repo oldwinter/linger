@@ -1,6 +1,15 @@
 import "@/app/library-surface.css";
-import { lazy, Suspense, useEffect, useId, useRef, useState } from "react";
+import {
+  lazy,
+  Suspense,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 
+import { invokeBridge, subscribeBridge } from "@/app/desktop-shell";
 import { Button } from "@/components/ui/button";
 import type {
   DesktopChangelogFeed,
@@ -54,6 +63,27 @@ interface DesktopBridgeWindow {
   };
 }
 
+function normalizeUpdateSnapshot(
+  raw: unknown,
+): DesktopUpdateSnapshot | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const record = raw as Record<string, unknown>;
+  if (typeof record.kind !== "string" || !record.kind) return undefined;
+  const scope =
+    record.scope === "shell" ||
+    record.scope === "backend" ||
+    record.scope === "web"
+      ? record.scope
+      : undefined;
+  const version =
+    typeof record.version === "string" ? record.version : undefined;
+  return {
+    kind: record.kind,
+    ...(version !== undefined ? { version } : {}),
+    ...(scope !== undefined ? { scope } : {}),
+  };
+}
+
 function readDesktopBridges(): {
   readonly settings: DesktopSettingsBridge | undefined;
   readonly update: DesktopUpdateBridge | undefined;
@@ -61,11 +91,20 @@ function readDesktopBridges(): {
   if (typeof window === "undefined") {
     return { settings: undefined, update: undefined };
   }
-  const desktop = (window as DesktopBridgeWindow).lingerDesktop;
-  return {
-    settings: desktop?.settings,
-    update: desktop?.update,
-  };
+  try {
+    const desktop = (window as DesktopBridgeWindow).lingerDesktop;
+    const settings =
+      desktop?.settings && typeof desktop.settings === "object"
+        ? desktop.settings
+        : undefined;
+    const update =
+      desktop?.update && typeof desktop.update === "object"
+        ? desktop.update
+        : undefined;
+    return { settings, update };
+  } catch {
+    return { settings: undefined, update: undefined };
+  }
 }
 
 /**
@@ -85,7 +124,32 @@ export function DesktopUpdatesSettings() {
   const [actionFailed, setActionFailed] = useState(false);
   const savingInFlightRef = useRef(false);
   const actionInFlightRef = useRef(false);
+  const settingsSeqRef = useRef(0);
+  const updateSeqRef = useRef(0);
   const mountedRef = useRef(true);
+
+  const safeTimeMachineApi = useMemo<DesktopUpdateBridge | undefined>(() => {
+    const api = bridges.update;
+    if (!api || typeof api.getGuardReport !== "function") return undefined;
+    return {
+      getGuardReport: () => invokeBridge(() => api.getGuardReport!()),
+      ...(typeof api.rollbackToPreviousVersion === "function"
+        ? {
+            rollbackToPreviousVersion: () =>
+              invokeBridge(() => api.rollbackToPreviousVersion!()),
+          }
+        : {}),
+      ...(typeof api.getChangelog === "function"
+        ? { getChangelog: () => invokeBridge(() => api.getChangelog!()) }
+        : {}),
+      ...(typeof api.markChangelogSeen === "function"
+        ? {
+            markChangelogSeen: (version: string) =>
+              invokeBridge(() => api.markChangelogSeen!(version)),
+          }
+        : {}),
+    };
+  }, [bridges.update]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -97,56 +161,68 @@ export function DesktopUpdatesSettings() {
       return;
     }
     let active = true;
-    let receivedSettings = false;
-    void settingsApi
-      .get()
+    const offSettings = subscribeBridge(() =>
+      typeof settingsApi.onChange === "function"
+        ? settingsApi.onChange((next) => {
+            if (
+              active &&
+              next &&
+              typeof next === "object" &&
+              typeof next.autoInstallUpdatesWhenIdle === "boolean"
+            ) {
+              settingsSeqRef.current += 1;
+              setAutoInstall(next.autoInstallUpdatesWhenIdle);
+              setPrefFailed(false);
+            }
+          })
+        : undefined,
+    );
+    const settingsFetchSeq = ++settingsSeqRef.current;
+    void invokeBridge(() => settingsApi.get())
       .then((next) => {
         if (
           active &&
-          !receivedSettings &&
-          typeof next?.autoInstallUpdatesWhenIdle === "boolean"
+          settingsSeqRef.current === settingsFetchSeq &&
+          next &&
+          typeof next === "object" &&
+          typeof next.autoInstallUpdatesWhenIdle === "boolean"
         ) {
           setAutoInstall(next.autoInstallUpdatesWhenIdle);
         }
       })
       .catch(() => undefined);
-    const offSettings =
-      typeof settingsApi.onChange === "function"
-        ? settingsApi.onChange((next) => {
-            if (typeof next?.autoInstallUpdatesWhenIdle === "boolean") {
-              receivedSettings = true;
-              setAutoInstall(next.autoInstallUpdatesWhenIdle);
-              setPrefFailed(false);
-            }
-          })
-        : undefined;
 
     const updateApi = bridges.update;
-    let receivedUpdate = false;
+    const offUpdate = subscribeBridge(() =>
+      typeof updateApi?.onState === "function"
+        ? updateApi.onState((next) => {
+            if (!active) return;
+            const normalized = normalizeUpdateSnapshot(next);
+            if (!normalized) return;
+            updateSeqRef.current += 1;
+            setUpdateState(normalized);
+            setActionFailed(false);
+          })
+        : undefined,
+    );
     if (typeof updateApi?.getState === "function") {
-      void updateApi
-        .getState()
+      const updateFetchSeq = ++updateSeqRef.current;
+      void invokeBridge(() => updateApi.getState!())
         .then((next) => {
-          if (active && !receivedUpdate && next) {
-            setUpdateState(next);
-          }
+          if (!active || updateSeqRef.current !== updateFetchSeq) return;
+          const normalized = normalizeUpdateSnapshot(next);
+          if (normalized) setUpdateState(normalized);
         })
         .catch(() => undefined);
     }
-    const offUpdate =
-      typeof updateApi?.onState === "function"
-        ? updateApi.onState((next) => {
-            receivedUpdate = true;
-            setUpdateState(next);
-            setActionFailed(false);
-          })
-        : undefined;
 
     return () => {
       active = false;
       mountedRef.current = false;
-      offSettings?.();
-      offUpdate?.();
+      settingsSeqRef.current += 1;
+      updateSeqRef.current += 1;
+      offSettings();
+      offUpdate();
     };
   }, [bridges]);
 
@@ -158,15 +234,22 @@ export function DesktopUpdatesSettings() {
   }
 
   const toggle = (next: boolean) => {
-    if (savingInFlightRef.current) return;
+    const settingsApi = bridges.settings;
+    if (!settingsApi || savingInFlightRef.current) return;
     savingInFlightRef.current = true;
     setPrefFailed(false);
     setSaving(true);
-    bridges.settings
-      ?.set({ autoInstallUpdatesWhenIdle: next })
+    void invokeBridge(() =>
+      settingsApi.set({ autoInstallUpdatesWhenIdle: next }),
+    )
       .then((updated) => {
         if (!mountedRef.current) return;
-        if (typeof updated?.autoInstallUpdatesWhenIdle === "boolean") {
+        settingsSeqRef.current += 1;
+        if (
+          updated &&
+          typeof updated === "object" &&
+          typeof updated.autoInstallUpdatesWhenIdle === "boolean"
+        ) {
           setAutoInstall(updated.autoInstallUpdatesWhenIdle);
         } else {
           setAutoInstall(next);
@@ -181,12 +264,12 @@ export function DesktopUpdatesSettings() {
       });
   };
 
-  const runUpdateAction = (action: (() => Promise<void>) | undefined) => {
-    if (!action || actionInFlightRef.current) return;
+  const runUpdateAction = (invoke: () => Promise<void>) => {
+    if (actionInFlightRef.current) return;
     actionInFlightRef.current = true;
     setActionFailed(false);
     setActing(true);
-    void action()
+    void invokeBridge(invoke)
       .catch(() => {
         if (mountedRef.current) setActionFailed(true);
       })
@@ -244,7 +327,9 @@ export function DesktopUpdatesSettings() {
                 <Button
                   data-voice-risk="never"
                   disabled={acting}
-                  onClick={() => runUpdateAction(bridges.update?.installNow)}
+                  onClick={() =>
+                    runUpdateAction(() => bridges.update!.installNow!())
+                  }
                   size="compact"
                   tone="secondary"
                 >
@@ -255,7 +340,9 @@ export function DesktopUpdatesSettings() {
                 <Button
                   data-voice-risk="never"
                   disabled={acting}
-                  onClick={() => runUpdateAction(bridges.update?.cancelWait)}
+                  onClick={() =>
+                    runUpdateAction(() => bridges.update!.cancelWait!())
+                  }
                   size="compact"
                   tone="ghost"
                 >
@@ -284,10 +371,10 @@ export function DesktopUpdatesSettings() {
           {t(desktopUpdateMessages.actionFailed)}
         </p>
       ) : null}
-      {typeof bridges.update?.getGuardReport === "function" ? (
+      {safeTimeMachineApi ? (
         <Suspense fallback={null}>
           <LazyDesktopUpdateTimeMachinePanel
-            updateApi={bridges.update}
+            updateApi={safeTimeMachineApi}
             updateStateKind={updateState?.kind}
           />
         </Suspense>

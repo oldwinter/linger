@@ -136,34 +136,106 @@ export function clampPointChatOpacity(value: number | undefined): number {
   );
 }
 
+function isPlainObj(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
 export function normalizePointChatSettings(
-  raw: DesktopPointChatSettings,
+  raw: Partial<DesktopPointChatSettings> | null | undefined,
 ): NormalizedPointChatSettings {
+  const src: Partial<DesktopPointChatSettings> = isPlainObj(raw) ? raw : {};
+  const rawActions = Array.isArray(src.quickActions)
+    ? src.quickActions.filter((item): item is DesktopPointChatQuickAction =>
+        isPlainObj(item),
+      )
+    : [];
   const quickActions =
-    Array.isArray(raw.quickActions) && raw.quickActions.length > 0
-      ? raw.quickActions
-      : DEFAULT_POINT_CHAT_QUICK_ACTIONS;
+    rawActions.length > 0 ? rawActions : DEFAULT_POINT_CHAT_QUICK_ACTIONS;
+  const rawSize = src.cardSize;
+  const cardSize =
+    isPlainObj(rawSize) &&
+    typeof rawSize.width === "number" &&
+    Number.isFinite(rawSize.width) &&
+    typeof rawSize.height === "number" &&
+    Number.isFinite(rawSize.height)
+      ? { width: rawSize.width, height: rawSize.height }
+      : undefined;
+  const blur = src.autoCloseOnBlur;
+  const effort = src.reasoningEffort;
   return {
-    enabled: raw.enabled,
-    shortcut: raw.shortcut || DEFAULT_POINT_CHAT_ACCELERATOR,
-    includeScreenshot: raw.includeScreenshot,
-    includeSurroundingContext: raw.includeSurroundingContext,
+    enabled: src.enabled === true,
+    shortcut:
+      typeof src.shortcut === "string" && src.shortcut.trim()
+        ? src.shortcut
+        : DEFAULT_POINT_CHAT_ACCELERATOR,
+    includeScreenshot: src.includeScreenshot !== false,
+    includeSurroundingContext: src.includeSurroundingContext !== false,
     defaultAgentActorId:
-      raw.defaultAgentActorId || DEFAULT_POINT_CHAT_AGENT_VALUE,
-    compactMode: raw.compactMode ?? false,
-    rememberWindowSize: raw.rememberWindowSize ?? true,
-    ...(raw.cardSize ? { cardSize: { ...raw.cardSize } } : {}),
-    autoPin: raw.autoPin ?? true,
-    autoCloseOnBlur: raw.autoCloseOnBlur ?? "off",
-    opacity: clampPointChatOpacity(raw.opacity),
-    opaqueOnHover: raw.opaqueOnHover ?? true,
-    reasoningEffort: raw.reasoningEffort ?? "low",
+      typeof src.defaultAgentActorId === "string" &&
+      src.defaultAgentActorId.trim()
+        ? src.defaultAgentActorId
+        : DEFAULT_POINT_CHAT_AGENT_VALUE,
+    compactMode: src.compactMode === true,
+    rememberWindowSize: src.rememberWindowSize !== false,
+    ...(cardSize ? { cardSize } : {}),
+    autoPin: src.autoPin !== false,
+    autoCloseOnBlur:
+      blur === "off" || blur === "idle-stage1" || blur === "idle-all"
+        ? blur
+        : "off",
+    opacity: clampPointChatOpacity(src.opacity),
+    opaqueOnHover: src.opaqueOnHover !== false,
+    reasoningEffort:
+      effort === "default" ||
+      effort === "low" ||
+      effort === "medium" ||
+      effort === "high"
+        ? effort
+        : "low",
     quickActions: quickActions.map((item) => ({ ...item })),
-    smartActionOrdering: raw.smartActionOrdering ?? true,
-    privacyExclusions: Array.isArray(raw.privacyExclusions)
-      ? raw.privacyExclusions.map((item) => ({ ...item }))
+    smartActionOrdering: src.smartActionOrdering !== false,
+    privacyExclusions: Array.isArray(src.privacyExclusions)
+      ? src.privacyExclusions
+          .filter((item): item is DesktopPointChatPrivacyExclusion =>
+            isPlainObj(item),
+          )
+          .map((item) => ({ ...item }))
       : [],
   };
+}
+
+export interface NormalizedPointChatSettingsState {
+  readonly settings: NormalizedPointChatSettings;
+  readonly shortcutRegistered: boolean;
+  readonly shortcutError?: string;
+  readonly coreModuleSuspended?: boolean;
+}
+
+/**
+ * Normalizes a Desktop `pointChat` settings state payload, tolerating partial
+ * or empty objects (`{}`) without crashing and rejecting non-object payloads.
+ */
+export function normalizePointChatSettingsState(
+  raw: unknown,
+): NormalizedPointChatSettingsState | null {
+  if (!isPlainObj(raw)) return null;
+  try {
+    const settings = normalizePointChatSettings(
+      raw.settings as Partial<DesktopPointChatSettings> | null | undefined,
+    );
+    const shortcutError =
+      typeof raw.shortcutError === "string" && raw.shortcutError
+        ? raw.shortcutError
+        : undefined;
+    return {
+      settings,
+      shortcutRegistered: raw.shortcutRegistered === true,
+      ...(shortcutError ? { shortcutError } : {}),
+      coreModuleSuspended: raw.coreModuleSuspended === true,
+    };
+  } catch {
+    return null;
+  }
 }
 
 export interface PreviewCaptureContext {

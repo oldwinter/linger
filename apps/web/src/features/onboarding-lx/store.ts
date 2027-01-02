@@ -1,7 +1,11 @@
 import type {
+  DesktopOnboardingLxGrantedFolder,
   DesktopOnboardingLxMilestoneId,
   DesktopOnboardingLxMilestones,
+  DesktopOnboardingLxOpenRequest,
+  DesktopOnboardingLxRadarSnapshot,
   DesktopOnboardingLxState,
+  DesktopPlatform,
 } from "@/app/desktop-shell";
 import {
   hasPreviousUse,
@@ -214,4 +218,197 @@ export function formatBytesCompact(bytes: number): string {
   return value >= 10 || index === 0
     ? `${Math.round(value)} ${units[index]}`
     : `${value.toFixed(1)} ${units[index]}`;
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function normalizePlatform(value: unknown): DesktopPlatform {
+  return value === "darwin" || value === "win32" || value === "linux"
+    ? value
+    : "darwin";
+}
+
+function normalizeRadarSnapshot(
+  raw: unknown,
+  fallbackPlatform: DesktopPlatform,
+): DesktopOnboardingLxRadarSnapshot {
+  const defaultHardware: DesktopOnboardingLxRadarSnapshot["hardware"] = {
+    platform: fallbackPlatform,
+    arch: "",
+    totalMemoryBytes: 0,
+    unifiedMemory: false,
+    tier: "cpu_only",
+    diskSufficient: true,
+  };
+  const defaultSummary: DesktopOnboardingLxRadarSnapshot["summary"] = {
+    hasReadyLocalEngine: false,
+    hasReadyHarness: false,
+    hasMagpie: false,
+    readyCount: 0,
+  };
+  if (!isPlainObject(raw)) {
+    return {
+      scannedAt: "",
+      durationMs: 0,
+      outboundBytes: 0,
+      scanning: false,
+      hardware: defaultHardware,
+      harnesses: [],
+      engines: [],
+      installAudit: null,
+      summary: defaultSummary,
+    };
+  }
+  const hardware = isPlainObject(raw.hardware)
+    ? {
+        ...defaultHardware,
+        ...(raw.hardware as Partial<
+          DesktopOnboardingLxRadarSnapshot["hardware"]
+        >),
+        platform: normalizePlatform(raw.hardware.platform ?? fallbackPlatform),
+      }
+    : defaultHardware;
+  const summary = isPlainObject(raw.summary)
+    ? {
+        ...defaultSummary,
+        ...(raw.summary as Partial<
+          DesktopOnboardingLxRadarSnapshot["summary"]
+        >),
+      }
+    : defaultSummary;
+  const installAudit = isPlainObject(raw.installAudit)
+    ? (raw.installAudit as unknown as DesktopOnboardingLxRadarSnapshot["installAudit"])
+    : null;
+  return {
+    scannedAt: typeof raw.scannedAt === "string" ? raw.scannedAt : "",
+    durationMs:
+      typeof raw.durationMs === "number" && Number.isFinite(raw.durationMs)
+        ? raw.durationMs
+        : 0,
+    outboundBytes: 0,
+    scanning: raw.scanning === true,
+    hardware,
+    harnesses: Array.isArray(raw.harnesses) ? raw.harnesses : [],
+    engines: Array.isArray(raw.engines) ? raw.engines : [],
+    installAudit,
+    summary,
+  };
+}
+
+/**
+ * Normalizes a Desktop `onboardingLx` IPC snapshot, tolerating legacy or
+ * partial payloads (for example snapshots that omit `radar`, `milestones`, or
+ * `grantedFolders`) and returning `null` for non-object/unreadable payloads.
+ */
+export function normalizeDesktopOnboardingLxState(
+  raw: unknown,
+): DesktopOnboardingLxState | null {
+  if (!isPlainObject(raw)) return null;
+  try {
+    const platform = normalizePlatform(raw.platform);
+    const rawShortcuts = isPlainObject(raw.shortcuts)
+      ? raw.shortcuts
+      : undefined;
+    const rawQuickPanel = isPlainObject(rawShortcuts?.quickPanel)
+      ? rawShortcuts.quickPanel
+      : undefined;
+    const grantedFolders: DesktopOnboardingLxGrantedFolder[] = Array.isArray(
+      raw.grantedFolders,
+    )
+      ? raw.grantedFolders.filter(
+          (item): item is DesktopOnboardingLxGrantedFolder =>
+            isPlainObject(item),
+        )
+      : [];
+    const interfaceMode =
+      raw.interfaceMode === "simple" || raw.interfaceMode === "expert"
+        ? raw.interfaceMode
+        : undefined;
+    const completedAt =
+      typeof raw.completedAt === "string" && raw.completedAt
+        ? raw.completedAt
+        : undefined;
+    const skippedAt =
+      typeof raw.skippedAt === "string" && raw.skippedAt
+        ? raw.skippedAt
+        : undefined;
+    return {
+      platform,
+      version: typeof raw.version === "string" ? raw.version : "",
+      enrolled: raw.enrolled === true,
+      openAtLogin: raw.openAtLogin === true,
+      hudIslandEnabled: raw.hudIslandEnabled === true,
+      shortcuts: {
+        quickPanel: {
+          enabled: rawQuickPanel?.enabled === true,
+          accelerator:
+            typeof rawQuickPanel?.accelerator === "string"
+              ? rawQuickPanel.accelerator
+              : "",
+          defaultAccelerator:
+            typeof rawQuickPanel?.defaultAccelerator === "string"
+              ? rawQuickPanel.defaultAccelerator
+              : "",
+          alternateAccelerator:
+            typeof rawQuickPanel?.alternateAccelerator === "string"
+              ? rawQuickPanel.alternateAccelerator
+              : "",
+          registered: rawQuickPanel?.registered === true,
+          conflict: rawQuickPanel?.conflict === true,
+        },
+        quickNoteAccelerator:
+          typeof rawShortcuts?.quickNoteAccelerator === "string"
+            ? rawShortcuts.quickNoteAccelerator
+            : "",
+        platform: normalizePlatform(rawShortcuts?.platform ?? platform),
+      },
+      radar: normalizeRadarSnapshot(raw.radar, platform),
+      backgroundResume: isPlainObject(raw.backgroundResume)
+        ? (raw.backgroundResume as unknown as DesktopOnboardingLxState["backgroundResume"])
+        : null,
+      grantedFolders,
+      ...(completedAt ? { completedAt } : {}),
+      ...(skippedAt ? { skippedAt } : {}),
+      checklistDismissed: raw.checklistDismissed === true,
+      ...(interfaceMode ? { interfaceMode } : {}),
+      milestones: sanitizeMilestones(raw.milestones),
+      ...(isPlainObject(raw.quickPhonePairing)
+        ? {
+            quickPhonePairing:
+              raw.quickPhonePairing as unknown as DesktopOnboardingLxState["quickPhonePairing"],
+          }
+        : {}),
+    };
+  } catch {
+    return null;
+  }
+}
+
+/** Validates an `onboardingLx.onOpen` IPC payload, rejecting null/malformed requests. */
+export function normalizeDesktopOnboardingLxOpenRequest(
+  raw: unknown,
+): DesktopOnboardingLxOpenRequest | null {
+  if (!isPlainObject(raw)) return null;
+  try {
+    const surface = raw.surface;
+    if (
+      surface !== undefined &&
+      surface !== "guide" &&
+      surface !== "pair_phone"
+    ) {
+      return null;
+    }
+    const mode =
+      raw.mode === "first_run" || raw.mode === "revisit" ? raw.mode : undefined;
+    const step = raw.step === 1 || raw.step === 2 ? raw.step : undefined;
+    return {
+      ...(mode ? { mode } : {}),
+      ...(step ? { step } : {}),
+      ...(surface ? { surface } : {}),
+    };
+  } catch {
+    return null;
+  }
 }

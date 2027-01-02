@@ -18,6 +18,7 @@ import {
 
 import {
   desktopOnboardingLx,
+  invokeBridge,
   type DesktopOnboardingLxQuickPhonePairingState,
 } from "@/app/desktop-shell";
 import { Button } from "@/components/ui/button";
@@ -122,22 +123,22 @@ export function OnboardingLxQuickPhonePairingModal() {
 
   // Start temporary Desktop pairing channel on mount; stop cleanly on unmount.
   useEffect(() => {
-    if (!desktopApi?.startQuickPhonePairing) return undefined;
+    const start = desktopApi?.startQuickPhonePairing;
+    if (!start) return undefined;
     let active = true;
     setStartingDesktop(true);
-    void desktopApi
-      .startQuickPhonePairing()
+    void invokeBridge(() => start.call(desktopApi))
       .then((next) => {
-        if (!active) return;
-        setDesktopQuickState(next);
+        if (active && next && typeof next === "object")
+          setDesktopQuickState(next);
       })
       .catch(() => undefined)
-      .finally(() => {
-        if (active) setStartingDesktop(false);
-      });
+      .finally(() => active && setStartingDesktop(false));
     return () => {
       active = false;
-      void desktopApi.stopQuickPhonePairing?.().catch(() => undefined);
+      const stop = desktopApi.stopQuickPhonePairing;
+      if (stop)
+        void invokeBridge(() => stop.call(desktopApi)).catch(() => undefined);
     };
   }, [desktopApi]);
 
@@ -204,18 +205,14 @@ export function OnboardingLxQuickPhonePairingModal() {
   // Auto-select optimal protocol: prefer LAN Direct on Desktop, fallback to Relay.
   const effectiveMode: QuickPairMode = useMemo(() => {
     if (manualMode) {
-      if (manualMode === "pin" && !lanPairing) {
+      if (manualMode === "pin" && !lanPairing)
         return lanReady ? "lan" : "relay";
-      }
-      if (manualMode === "lan" && !hasDesktopQuickPair) {
-        return "relay";
-      }
+      if (manualMode === "lan" && !hasDesktopQuickPair) return "relay";
       return manualMode;
     }
     if (!hasDesktopQuickPair) return "relay";
     if (lanReady || startingDesktop) return "lan";
-    if (relayReady) return "relay";
-    return "lan";
+    return relayReady ? "relay" : "lan";
   }, [
     hasDesktopQuickPair,
     lanPairing,
@@ -439,11 +436,14 @@ export function OnboardingLxQuickPhonePairingModal() {
       setRelayAttempt((value) => value + 1);
       return;
     }
-    if (!desktopApi?.startQuickPhonePairing) return;
+    const start = desktopApi?.startQuickPhonePairing;
+    if (!start) return;
     setStartingDesktop(true);
     try {
-      const next = await desktopApi.startQuickPhonePairing();
-      setDesktopQuickState(next);
+      const next = await invokeBridge(() => start.call(desktopApi));
+      if (next && typeof next === "object") setDesktopQuickState(next);
+    } catch {
+      // Keep previous state on transient desktop pairing failure.
     } finally {
       setStartingDesktop(false);
     }

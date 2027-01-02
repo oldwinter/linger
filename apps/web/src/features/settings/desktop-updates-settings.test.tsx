@@ -1057,4 +1057,90 @@ describe("DesktopUpdatesSettings", () => {
       expect(rollbackToPreviousVersion).toHaveBeenCalledOnce(),
     );
   });
+
+  it("survives sync throws, bad unsubscribes, and stale get() races on window.lingerDesktop.settings and update", async () => {
+    // 1. Sync throws in settings.get, onChange, update.getState, and onState never crash mount/unmount.
+    (window as { lingerDesktop?: unknown }).lingerDesktop = {
+      settings: {
+        get: vi.fn(() => {
+          throw new Error("settings.get sync boom");
+        }),
+        set: vi.fn(() => {
+          throw new Error("settings.set sync boom");
+        }),
+        onChange: vi.fn(() => ({}) as unknown as () => void),
+      },
+      update: {
+        getState: vi.fn(() => {
+          throw new Error("update.getState sync boom");
+        }),
+        onState: vi.fn(() => () => {
+          throw new Error("update.onState unsub boom");
+        }),
+      },
+    };
+    const broken = render(<DesktopUpdatesSettings />);
+    expect(broken.container.firstChild).toBeNull();
+    expect(() => broken.unmount()).not.toThrow();
+
+    // 2. Stale settings.get resolving after fresher onChange push must not overwrite,
+    // and sync-throwing settings.set / update.installNow show localized errors cleanly.
+    let resolveLateSettings!: (value: unknown) => void;
+    let onChangeListener: ((next: unknown) => void) | undefined;
+    (window as { lingerDesktop?: unknown }).lingerDesktop = {
+      settings: {
+        get: vi.fn(
+          () =>
+            new Promise((resolve) => {
+              resolveLateSettings = resolve;
+            }),
+        ),
+        set: vi.fn(() => {
+          throw new Error("settings.set sync boom");
+        }),
+        onChange: vi.fn((cb: (next: unknown) => void) => {
+          onChangeListener = cb;
+          return {} as unknown as () => void;
+        }),
+      },
+      update: {
+        getState: vi.fn(async () => ({ kind: "waiting", version: "0.5.0" })),
+        installNow: vi.fn(() => {
+          throw new Error("update.installNow sync boom");
+        }),
+        getGuardReport: vi.fn(() => {
+          throw new Error("update.getGuardReport sync boom");
+        }),
+      },
+    };
+
+    const live = render(<DesktopUpdatesSettings />);
+    act(() => {
+      onChangeListener?.({ autoInstallUpdatesWhenIdle: true });
+    });
+    const toggle = await screen.findByRole("switch", {
+      name: "Auto-install updates when idle",
+    });
+    expect(toggle).toBeChecked();
+
+    await act(async () => {
+      resolveLateSettings({ autoInstallUpdatesWhenIdle: false });
+      await Promise.resolve();
+    });
+    expect(toggle).toBeChecked();
+
+    fireEvent.click(toggle);
+    expect(
+      await screen.findByTestId("desktop-updates-pref-error"),
+    ).toBeVisible();
+
+    const updateNowBtn = await screen.findByRole("button", {
+      name: "Update now",
+    });
+    fireEvent.click(updateNowBtn);
+    expect(
+      await screen.findByTestId("desktop-updates-action-error"),
+    ).toBeVisible();
+    expect(() => live.unmount()).not.toThrow();
+  });
 });

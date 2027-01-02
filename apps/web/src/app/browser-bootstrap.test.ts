@@ -99,4 +99,38 @@ describe("bootstrapBrowserApp (C-23 parallel startup)", () => {
     expect(onError).toHaveBeenCalledWith(boom);
     expect(renderApp).not.toHaveBeenCalled();
   });
+
+  it("still renders the app when onLanguageReady throws synchronously or returns a rejected promise", async () => {
+    const onError = vi.fn();
+    const renderApp = vi.fn();
+
+    await expect(
+      bootstrapBrowserApp({
+        onError,
+        onLanguageReady: () => {
+          throw new Error("language.set sync boom");
+        },
+        prepareApp: () => ({ id: "app-sync" }),
+        renderApp,
+        restoreLanguage: async () => undefined,
+      }),
+    ).resolves.toBeUndefined();
+
+    expect(renderApp).toHaveBeenCalledWith({ id: "app-sync" });
+    expect(onError).not.toHaveBeenCalled();
+
+    renderApp.mockClear();
+    await expect(
+      bootstrapBrowserApp({
+        onError,
+        onLanguageReady: () => Promise.reject(new Error("language.set async")),
+        prepareApp: () => ({ id: "app-async" }),
+        renderApp,
+        restoreLanguage: async () => undefined,
+      }),
+    ).resolves.toBeUndefined();
+
+    expect(renderApp).toHaveBeenCalledWith({ id: "app-async" });
+    expect(onError).not.toHaveBeenCalled();
+  });
 });

@@ -1,6 +1,6 @@
 export interface BootstrapBrowserAppOptions<TApp> {
   readonly onError: (error: unknown) => void;
-  readonly onLanguageReady?: () => void;
+  readonly onLanguageReady?: () => unknown;
   readonly prepareApp: () => TApp | Promise<TApp>;
   readonly renderApp: (app: TApp) => void;
   readonly restoreLanguage: () => Promise<unknown>;
@@ -36,7 +36,13 @@ export async function bootstrapBrowserApp<TApp>({
   void appPromise.catch(() => undefined);
 
   await languageReady;
-  onLanguageReady?.();
+  if (onLanguageReady) {
+    try {
+      void Promise.resolve(onLanguageReady()).catch(() => undefined);
+    } catch {
+      // Never let a failing desktop language hook abort initial app mount.
+    }
+  }
 
   try {
     const app = await appPromise;

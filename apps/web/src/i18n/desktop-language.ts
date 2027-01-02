@@ -1,3 +1,5 @@
+import { invokeBridge, subscribeBridge } from "@/app/desktop-shell";
+
 import { getLanguage, storedLanguage, subscribeToLanguage } from "./language";
 
 // The desktop app's side of the language choice
@@ -6,14 +8,23 @@ import { getLanguage, storedLanguage, subscribeToLanguage } from "./language";
 interface DesktopLanguage {
   get?(): Promise<string>;
   set(language: string): Promise<void>;
+  onChange?(callback: (language: string) => void): () => void;
 }
 
 function desktopLanguage(): DesktopLanguage | undefined {
   if (typeof window === "undefined") return undefined;
-  const candidate = (
-    window as { lingerDesktop?: { language?: DesktopLanguage } }
-  ).lingerDesktop?.language;
-  return typeof candidate?.set === "function" ? candidate : undefined;
+  try {
+    const candidate = (
+      window as { lingerDesktop?: { language?: DesktopLanguage } }
+    ).lingerDesktop?.language;
+    return candidate &&
+      typeof candidate === "object" &&
+      typeof candidate.set === "function"
+      ? candidate
+      : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /**
@@ -27,10 +38,10 @@ export function reportLanguageToDesktop(): () => void {
   if (!api) return () => {};
   const report = () => {
     // An app that cannot take it keeps its current language.
-    void Promise.resolve(api.set(getLanguage())).catch(() => {});
+    void invokeBridge(() => api.set(getLanguage())).catch(() => {});
   };
   if (storedLanguage()) report();
   // Each switch on screen is a choice: Settings › Language here or in
   // another tab.
-  return subscribeToLanguage(report);
+  return subscribeBridge(() => subscribeToLanguage(report));
 }

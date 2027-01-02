@@ -673,4 +673,75 @@ describe("developer-mode-store", () => {
       }
     }
   });
+
+  it("ignores stale getState rejection and resolution from a prior mount after unmount and remount against the same bridge", async () => {
+    let rejectFirst!: (reason?: unknown) => void;
+    let resolveSecond!: (value: unknown) => void;
+    let callCount = 0;
+
+    const sameBridge = {
+      getState: vi.fn(() => {
+        callCount += 1;
+        if (callCount === 1) {
+          return new Promise((_, reject) => {
+            rejectFirst = reject;
+          });
+        }
+        return new Promise((resolve) => {
+          resolveSecond = resolve;
+        });
+      }),
+      update: vi.fn(),
+      onState: vi.fn(() => () => undefined),
+      openDevTools: vi.fn(async () => ({ ok: true as const })),
+    };
+
+    (window as { lingerDesktop?: unknown }).lingerDesktop = {
+      developerMode: sameBridge,
+    };
+
+    // Mount #1 starts getState() #1, then unmounts before it settles.
+    const first = renderHook(() => useDeveloperModeStore());
+    expect(sameBridge.getState).toHaveBeenCalledTimes(1);
+    first.unmount();
+
+    // Remount #2 against the exact same bridge starts getState() #2.
+    const second = renderHook(() => useDeveloperModeStore());
+    expect(sameBridge.getState).toHaveBeenCalledTimes(2);
+
+    // Late reject from mount #1 must NOT enter error state or poison mount #2.
+    await act(async () => {
+      rejectFirst(new Error("stale mount #1 failure"));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(second.result.current.state.loadStatus).toBe("loading");
+
+    // Fresh resolve from mount #2 must be accepted and rendered.
+    await act(async () => {
+      resolveSecond({
+        enabled: true,
+        cdpEnabled: true,
+        cdpPort: 9222,
+        savedCdpAddress: "127.0.0.1:9222",
+        clientId: "cid-fresh-mount-2",
+        cdpRuntime: {
+          active: true,
+          host: "127.0.0.1",
+          port: 9222,
+          address: "127.0.0.1:9222",
+          source: "config",
+          bindState: "listening",
+        },
+        restartRequired: false,
+        devToolsAvailable: true,
+      });
+      await Promise.resolve();
+    });
+
+    expect(second.result.current.state.loadStatus).toBe("ready");
+    expect(second.result.current.state.enabled).toBe(true);
+    expect(second.result.current.state.clientId).toBe("cid-fresh-mount-2");
+    second.unmount();
+  });
 });

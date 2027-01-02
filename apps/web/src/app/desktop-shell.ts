@@ -83,7 +83,9 @@ export interface DesktopDiagnostics {
 }
 
 export function desktopDiagnostics(): DesktopDiagnostics | undefined {
-  return desktopApiMethod("diagnostics", "save");
+  const api = desktopApiMethod<DesktopDiagnostics>("diagnostics", "save");
+  if (!api) return undefined;
+  return { save: () => invokeBridge(() => api.save()) };
 }
 
 export type DesktopCdpRuntimeSource = "cli" | "config" | "disabled";
@@ -252,10 +254,12 @@ export function desktopLocalServerCheck():
       }
     | undefined;
   if (typeof desktop?.localServer?.owned === "function") {
-    return () => desktop.localServer!.owned!();
+    return () =>
+      invokeBridge(() => desktop.localServer!.owned!()).then(Boolean);
   }
   if (typeof desktop?.localAccount?.available === "function") {
-    return () => desktop.localAccount!.available!();
+    return () =>
+      invokeBridge(() => desktop.localAccount!.available!()).then(Boolean);
   }
   return undefined;
 }

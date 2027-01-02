@@ -11,17 +11,16 @@ import {
   findRuntimeModelMatch,
   resolveVerifiedLocalModelMatch,
 } from "@linger/service-kit/local-pi-model";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Link, useInRouterContext, useParams } from "react-router";
 
 import {
   desktopPlatform,
   desktopPointChat,
+  invokeBridge,
   isDesktopShell,
   type DesktopPointChatAutoCloseOnBlur,
   type DesktopPointChatReasoningEffort,
-  type DesktopPointChatSettingsPatch,
-  type DesktopPointChatSettingsState,
 } from "@/app/desktop-shell";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
@@ -46,17 +45,15 @@ import { PointChatPrivacySection } from "./point-chat-privacy-section";
 import { PointChatQuickActionsSection } from "./point-chat-quick-actions-section";
 import { pointChatSettingsMessages as m } from "./point-chat-settings.messages";
 import {
-  BARE_MODIFIER_KEYS,
-  captureAcceleratorFromEvent,
   DEFAULT_POINT_CHAT_ACCELERATOR,
   DEFAULT_POINT_CHAT_AGENT_VALUE,
   formatPointChatAccelerator,
-  normalizePointChatSettings,
   POINT_CHAT_MAX_OPACITY,
   POINT_CHAT_MIN_OPACITY,
   resolveStrictPointChatAgent,
   type PointChatAgentOption,
 } from "./point-chat-settings-model";
+import { usePointChatSettingsBridge } from "./use-point-chat-settings-bridge";
 import {
   SettingRow,
   SettingsCard,
@@ -142,8 +139,9 @@ function EnrichedTenantAgentsLoader({
 
         const computerIds = new Set<string>();
         for (const agent of rawAgents) {
-          const cid = agent.runtime?.placement?.computer_id;
-          if (cid) computerIds.add(cid);
+          if (agent.runtime?.placement?.computer_id) {
+            computerIds.add(agent.runtime.placement.computer_id);
+          }
         }
         for (const comp of computers) {
           if (comp.status === "online" && comp.computer_id) {
@@ -151,15 +149,13 @@ function EnrichedTenantAgentsLoader({
           }
         }
 
-        const modelsByComputer = new Map<
-          string,
-          {
-            readonly id: string;
-            readonly name: string;
-            readonly vision: boolean;
-            readonly usedByAgentIds: readonly string[];
-          }[]
-        >();
+        interface ComputerLocalModelSummary {
+          readonly id: string;
+          readonly name: string;
+          readonly vision: boolean;
+          readonly usedByAgentIds: readonly string[];
+        }
+        const modelsByComputer = new Map<string, ComputerLocalModelSummary[]>();
 
         await Promise.all(
           [...computerIds].map(async (computerId) => {
@@ -167,28 +163,19 @@ function EnrichedTenantAgentsLoader({
               const view = await teamHubData(
                 runtime.client.api.GET(
                   "/v0/tenants/{tenantId}/local-computers/{computerId}/local-models",
-                  {
-                    params: { path: { tenantId, computerId } },
-                  },
+                  { params: { path: { tenantId, computerId } } },
                 ),
               );
-              const list: {
-                readonly id: string;
-                readonly name: string;
-                readonly vision: boolean;
-                readonly usedByAgentIds: readonly string[];
-              }[] = [];
-              for (const entry of view.models ?? []) {
-                if (!entry.model?.id) continue;
-                list.push({
+              const list: ComputerLocalModelSummary[] = (view.models ?? [])
+                .filter((entry) => Boolean(entry.model.id))
+                .map((entry) => ({
                   id: entry.model.id,
                   name: entry.model.name || entry.model.id,
                   vision: Boolean(entry.model.vision),
                   usedByAgentIds: (entry.used_by ?? [])
                     .map((u) => u.agent_id)
                     .filter((id): id is string => Boolean(id)),
-                });
-              }
+                }));
               modelsByComputer.set(computerId, list);
             } catch {
               // Optional local model catalog enrichment.
@@ -202,11 +189,10 @@ function EnrichedTenantAgentsLoader({
             const modelId = item.runtime?.model?.trim() || undefined;
             const computerId = item.runtime?.placement?.computer_id;
             const runtimeType = item.runtime?.placement?.runtime_type;
-            const matchedComputer = computerId
-              ? computers.find((c) => c.computer_id === computerId)
-              : undefined;
             const matchedRuntime = runtimeType
-              ? matchedComputer?.runtimes?.find((r) => r.type === runtimeType)
+              ? computers
+                  .find((c) => c.computer_id === computerId)
+                  ?.runtimes?.find((r) => r.type === runtimeType)
               : undefined;
             const matchedRuntimeModel =
               modelId && runtimeType
@@ -216,9 +202,6 @@ function EnrichedTenantAgentsLoader({
                     modelId,
                   )
                 : undefined;
-            const computerLocalModels = computerId
-              ? (modelsByComputer.get(computerId) ?? [])
-              : [];
             const resolvedLocal = resolveVerifiedLocalModelMatch({
               modelId,
               ...(matchedRuntimeModel?.id
@@ -227,13 +210,11 @@ function EnrichedTenantAgentsLoader({
               ...(runtimeType ? { runtimeType } : {}),
               actorId: item.actor.id,
               agentManagementId: item.agent_management_id,
-              localModels: computerLocalModels,
+              localModels: computerId
+                ? (modelsByComputer.get(computerId) ?? [])
+                : [],
             });
             const matchedLocal = resolvedLocal.matchedLocal;
-            const looksLocal = resolvedLocal.isLocal;
-            const supportsVision: boolean | "unknown" = matchedLocal
-              ? matchedLocal.vision
-              : "unknown";
             const modelLabel =
               matchedLocal?.name ||
               matchedRuntimeModel?.label ||
@@ -246,16 +227,20 @@ function EnrichedTenantAgentsLoader({
               isAnotherMe: item.agent_type === "anotherme",
               ...(modelId ? { modelId } : {}),
               ...(modelLabel ? { modelLabel } : {}),
-              isLocal: looksLocal,
-              supportsVision,
-              blockedByAirgap: airgapEnabled && !looksLocal,
+              isLocal: resolvedLocal.isLocal,
+              supportsVision: matchedLocal
+                ? matchedLocal.vision
+                : ("unknown" as const),
+              blockedByAirgap: airgapEnabled && !resolvedLocal.isLocal,
             };
           })
-          .sort((a, b) => {
-            if (a.isAnotherMe && !b.isAnotherMe) return -1;
-            if (!a.isAnotherMe && b.isAnotherMe) return 1;
-            return a.displayName.localeCompare(b.displayName);
-          });
+          .sort((a, b) =>
+            a.isAnotherMe !== b.isAnotherMe
+              ? a.isAnotherMe
+                ? -1
+                : 1
+              : a.displayName.localeCompare(b.displayName),
+          );
         onLoaded(mapped);
       })
       .catch(() => undefined);
@@ -284,21 +269,28 @@ export function PointChatSettingsPage({
   const { enabled: airgapEnabled } = useAirgap();
   const platform = desktopPlatform();
 
-  const [settingsState, setSettingsState] =
-    useState<DesktopPointChatSettingsState | null>(null);
-  const [loadError, setLoadError] = useState(false);
+  const {
+    settingsState,
+    loadError,
+    saving,
+    error,
+    setError,
+    recording,
+    setRecording,
+    loadSettings,
+    applyPatch,
+    mountedRef,
+  } = usePointChatSettingsBridge(inDesktop, bridge);
   const [loadedAgents, setLoadedAgents] = useState<
     readonly PointChatAgentOption[]
   >([]);
   const [loadedAgentsReady, setLoadedAgentsReady] = useState(false);
-  const [recording, setRecording] = useState(false);
-  const [saving, setSaving] = useState(false);
   const [starting, setStarting] = useState(false);
   const [guideOpen, setGuideOpen] = useState(false);
-  const [error, setError] = useState<string | null>(null);
   const [permOverview, setPermOverview] =
     useState<DesktopPermissionOverview | null>(null);
   const [permBusy, setPermBusy] = useState(false);
+  const startingRef = useRef(false);
 
   const agents = agentsProp ?? loadedAgents;
   const agentsLoaded = agentsProp !== undefined || loadedAgentsReady;
@@ -314,109 +306,31 @@ export function PointChatSettingsPage({
     setLoadedAgents([]);
     setLoadedAgentsReady(false);
     setError(null);
-  }, [tenantId]);
-
-  const loadSettings = useCallback(() => {
-    if (!inDesktop || !bridge) return;
-    setLoadError(false);
-    void bridge
-      .getSettings()
-      .then((next) => {
-        setSettingsState(next);
-        setLoadError(false);
-      })
-      .catch(() => {
-        setLoadError(true);
-      });
-  }, [bridge, inDesktop]);
-
-  useEffect(() => {
-    if (!inDesktop || !bridge) return;
-    let active = true;
-    setLoadError(false);
-    void bridge
-      .getSettings()
-      .then((next) => {
-        if (!active) return;
-        setSettingsState(next);
-        setLoadError(false);
-      })
-      .catch(() => {
-        if (active) setLoadError(true);
-      });
-    const unsubscribe = bridge.onSettingsChanged?.((next) => {
-      if (!active) return;
-      setSettingsState(next);
-      setLoadError(false);
-    });
-    return () => {
-      active = false;
-      unsubscribe?.();
-    };
-  }, [bridge, inDesktop]);
+  }, [setError, tenantId]);
 
   const refreshPermissions = useCallback(async () => {
-    if (!permissionsBridge?.getOverview) return;
+    const getOverview = permissionsBridge?.getOverview;
+    if (!getOverview) return;
     setPermBusy(true);
     try {
-      const overview = await permissionsBridge.getOverview();
-      setPermOverview(overview);
+      const overview = await invokeBridge(() =>
+        getOverview.call(permissionsBridge),
+      );
+      if (mountedRef.current && overview && typeof overview === "object") {
+        setPermOverview(overview);
+      }
     } catch {
       // Keep last known permission state on transient failure.
     } finally {
-      setPermBusy(false);
+      if (mountedRef.current) setPermBusy(false);
     }
-  }, [permissionsBridge]);
+  }, [mountedRef, permissionsBridge]);
 
   useEffect(() => {
-    if (!inDesktop || !bridge || !permissionsBridge?.getOverview) return;
-    void refreshPermissions();
+    if (inDesktop && bridge && permissionsBridge?.getOverview) {
+      void refreshPermissions();
+    }
   }, [bridge, inDesktop, permissionsBridge, refreshPermissions]);
-
-  const applyPatch = useCallback(
-    async (patch: DesktopPointChatSettingsPatch): Promise<boolean> => {
-      if (!bridge) return false;
-      setSaving(true);
-      setError(null);
-      try {
-        const next = await bridge.updateSettings(patch);
-        setSettingsState(next);
-        return true;
-      } catch {
-        setError(t(m.saveFailed));
-        return false;
-      } finally {
-        setSaving(false);
-      }
-    },
-    [bridge, t],
-  );
-
-  useEffect(() => {
-    if (!recording || !bridge) return;
-    function onKeyDown(event: KeyboardEvent) {
-      if (event.repeat || event.isComposing || event.keyCode === 229) return;
-      if (event.key === "Escape") {
-        event.preventDefault();
-        event.stopPropagation();
-        setError(null);
-        setRecording(false);
-        return;
-      }
-      if (BARE_MODIFIER_KEYS.has(event.key)) return;
-      event.preventDefault();
-      event.stopPropagation();
-      const accelerator = captureAcceleratorFromEvent(event);
-      if (!accelerator) {
-        setError(t(m.shortcutRequiresModifier));
-        return;
-      }
-      setRecording(false);
-      void applyPatch({ shortcut: accelerator, enabled: true });
-    }
-    window.addEventListener("keydown", onKeyDown, true);
-    return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [applyPatch, bridge, recording, t]);
 
   const settingsBasePath = tenantId ? `/t/${tenantId}/settings` : "/settings";
 
@@ -506,9 +420,12 @@ export function PointChatSettingsPage({
     );
   }
 
-  const normalized = normalizePointChatSettings(settingsState.settings);
-  const { shortcutRegistered, shortcutError, coreModuleSuspended } =
-    settingsState;
+  const {
+    settings: normalized,
+    shortcutRegistered,
+    shortcutError,
+    coreModuleSuspended,
+  } = settingsState;
   const activeAccel = normalized.shortcut || DEFAULT_POINT_CHAT_ACCELERATOR;
   const formattedAccel = formatPointChatAccelerator(activeAccel);
   const isCustomAccel =
@@ -544,18 +461,25 @@ export function PointChatSettingsPage({
   );
 
   async function handleTryNow() {
-    if (!bridge?.startSession) return;
+    if (!bridge?.startSession || startingRef.current) return;
+    startingRef.current = true;
     setStarting(true);
     setError(null);
     try {
-      const result = await bridge.startSession();
-      if (result && typeof result === "object" && result.ok === false) {
-        setError(result.error || t(m.startFailed));
+      const result = await invokeBridge(() => bridge.startSession!());
+      if (
+        mountedRef.current &&
+        result &&
+        typeof result === "object" &&
+        result.ok === false
+      ) {
+        setError(t(m.startFailed));
       }
     } catch {
-      setError(t(m.startFailed));
+      if (mountedRef.current) setError(t(m.startFailed));
     } finally {
-      setStarting(false);
+      startingRef.current = false;
+      if (mountedRef.current) setStarting(false);
     }
   }
 
@@ -564,31 +488,28 @@ export function PointChatSettingsPage({
     setPermBusy(true);
     setError(null);
     try {
-      if (entry.relaunch_required) {
-        await permissionsBridge.act({ action: "relaunch", subject: "linger" });
-      } else if (
-        entry.prompt === "available" &&
-        (entry.id === "accessibility" || entry.id === "screen_recording")
-      ) {
-        await permissionsBridge.act({
-          action: "prompt",
-          subject: "linger",
-          permission: entry.id,
-        });
-      } else {
-        await permissionsBridge.act({
-          action: "open_settings",
-          subject: "linger",
-          permission: entry.id,
-        });
-      }
+      const action = entry.relaunch_required
+        ? ({ action: "relaunch", subject: "linger" } as const)
+        : entry.prompt === "available" &&
+            (entry.id === "accessibility" || entry.id === "screen_recording")
+          ? ({
+              action: "prompt",
+              subject: "linger",
+              permission: entry.id,
+            } as const)
+          : ({
+              action: "open_settings",
+              subject: "linger",
+              permission: entry.id,
+            } as const);
+      await invokeBridge(() => permissionsBridge.act(action));
     } catch {
-      setError(t(m.permissionActionFailed));
+      if (mountedRef.current) setError(t(m.permissionActionFailed));
     } finally {
       try {
         await refreshPermissions();
       } finally {
-        setPermBusy(false);
+        if (mountedRef.current) setPermBusy(false);
       }
     }
   }
@@ -746,24 +667,16 @@ export function PointChatSettingsPage({
             </Button>
           </div>
           <ol className="mt-3 grid gap-2.5 text-xs leading-relaxed text-muted-foreground sm:grid-cols-3">
-            <li className="rounded-xl bg-muted/45 p-3">
-              <span className="mb-1 inline-flex size-5 items-center justify-center rounded-full bg-foreground text-[11px] font-semibold text-background">
-                1
-              </span>
-              <p className="mt-1">{t(m.usageGuideStep1)}</p>
-            </li>
-            <li className="rounded-xl bg-muted/45 p-3">
-              <span className="mb-1 inline-flex size-5 items-center justify-center rounded-full bg-foreground text-[11px] font-semibold text-background">
-                2
-              </span>
-              <p className="mt-1">{t(m.usageGuideStep2)}</p>
-            </li>
-            <li className="rounded-xl bg-muted/45 p-3">
-              <span className="mb-1 inline-flex size-5 items-center justify-center rounded-full bg-foreground text-[11px] font-semibold text-background">
-                3
-              </span>
-              <p className="mt-1">{t(m.usageGuideStep3)}</p>
-            </li>
+            {[m.usageGuideStep1, m.usageGuideStep2, m.usageGuideStep3].map(
+              (stepMsg, idx) => (
+                <li className="rounded-xl bg-muted/45 p-3" key={idx}>
+                  <span className="mb-1 inline-flex size-5 items-center justify-center rounded-full bg-foreground text-[11px] font-semibold text-background">
+                    {idx + 1}
+                  </span>
+                  <p className="mt-1">{t(stepMsg)}</p>
+                </li>
+              ),
+            )}
           </ol>
         </SettingsCard>
       ) : null}

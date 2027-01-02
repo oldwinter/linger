@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
-import { desktopOnboardingLx } from "@/app/desktop-shell";
+import { desktopOnboardingLx, invokeBridge } from "@/app/desktop-shell";
 import {
   hasStoredInterfaceMode,
   modeKey,
@@ -33,11 +33,13 @@ export function useInterfacePreferences(account: string) {
   useEffect(() => {
     if (!desktopApi) return;
     let active = true;
-    void desktopApi
-      .getState()
+    void invokeBridge(() => desktopApi.getState())
       .then((desktopState) => {
         if (!active) return;
-        const persisted = desktopState?.interfaceMode;
+        const persisted =
+          desktopState && typeof desktopState === "object"
+            ? desktopState.interfaceMode
+            : undefined;
         if (
           !hasLocalOriginMode &&
           !userChoseRef.current &&
@@ -51,9 +53,9 @@ export function useInterfacePreferences(account: string) {
           typeof desktopApi.updateState === "function"
         ) {
           const initialMode = readDiscovery(account).mode;
-          void desktopApi
-            .updateState({ interfaceMode: initialMode })
-            .catch(() => undefined);
+          void invokeBridge(() =>
+            desktopApi.updateState({ interfaceMode: initialMode }),
+          ).catch(() => undefined);
         }
         setDesktopHydrated(true);
       })
@@ -100,9 +102,9 @@ export function useInterfacePreferences(account: string) {
       setRequest(undefined);
       setState(silence(mode));
       if (typeof desktopApi?.updateState === "function") {
-        void desktopApi
-          .updateState({ interfaceMode: mode })
-          .catch(() => undefined);
+        void invokeBridge(() =>
+          desktopApi.updateState({ interfaceMode: mode }),
+        ).catch(() => undefined);
       }
     },
     [desktopApi],

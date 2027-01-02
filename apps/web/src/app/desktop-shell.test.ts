@@ -3,6 +3,8 @@ import { renderHook, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
+  desktopDiagnostics,
+  desktopLocalServerCheck,
   desktopPlatform,
   focusDesktopWindow,
   isDesktopShell,
@@ -134,5 +136,40 @@ describe("desktop shell", () => {
 
     const offPocket = subscribeDesktopPocketNoteUpdated(vi.fn());
     expect(() => offPocket()).not.toThrow();
+  });
+
+  it("wraps desktopLocalServerCheck and desktopDiagnostics thunks so sync throws become rejected promises", async () => {
+    desktop.lingerDesktop = {
+      localServer: {
+        owned: vi.fn(() => {
+          throw new Error("localServer.owned sync boom");
+        }),
+      },
+      diagnostics: {
+        save: vi.fn(() => {
+          throw new Error("diagnostics.save sync boom");
+        }),
+      },
+    };
+    const checkOwned = desktopLocalServerCheck();
+    expect(checkOwned).toBeTypeOf("function");
+    await expect(checkOwned!()).rejects.toThrow("localServer.owned sync boom");
+
+    const diag = desktopDiagnostics();
+    expect(diag).toBeDefined();
+    await expect(diag!.save()).rejects.toThrow("diagnostics.save sync boom");
+
+    desktop.lingerDesktop = {
+      localAccount: {
+        available: vi.fn(() => {
+          throw new Error("localAccount.available sync boom");
+        }),
+      },
+    };
+    const checkFallback = desktopLocalServerCheck();
+    expect(checkFallback).toBeTypeOf("function");
+    await expect(checkFallback!()).rejects.toThrow(
+      "localAccount.available sync boom",
+    );
   });
 });

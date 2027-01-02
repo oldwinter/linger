@@ -189,4 +189,52 @@ describe("RoomShell desktop tray bridges", () => {
       delete (window as { lingerDesktop?: unknown }).lingerDesktop;
     }
   });
+
+  it("survives synchronous throws, non-function unsubscribes, and invalid mode payloads on desktopInterfaceMode", async () => {
+    let setListener: ((mode: unknown) => void) | undefined;
+    const report = vi.fn(() => {
+      throw new Error("interfaceMode.report sync boom");
+    });
+    const peekPending = vi.fn(() => {
+      throw new Error("interfaceMode.peekPending sync boom");
+    });
+    const ackPending = vi.fn(() => {
+      throw new Error("interfaceMode.ackPending sync boom");
+    });
+    (window as { lingerDesktop?: unknown }).lingerDesktop = {
+      interfaceMode: {
+        report,
+        onSet: (cb: (mode: unknown) => void) => {
+          setListener = cb;
+          return {} as unknown as () => void;
+        },
+        peekPending,
+        ackPending,
+      },
+    };
+    let accountKey = "";
+    try {
+      const { identity } = await renderTrayShell();
+      accountKey = modeKey(identity.account.id);
+      await waitFor(() => expect(report).toHaveBeenCalled());
+
+      // Invalid payload is ignored without crashing or corrupting stored mode.
+      act(() => setListener?.("invalid-mode"));
+      act(() => setListener?.(null));
+      expect(JSON.parse(localStorage.getItem(accountKey)!).mode).toBe("simple");
+
+      // Valid mode applies cleanly even when ackPending throws synchronously.
+      act(() => setListener?.("expert"));
+      await waitFor(() =>
+        expect(JSON.parse(localStorage.getItem(accountKey)!).mode).toBe(
+          "expert",
+        ),
+      );
+      expect(() => cleanup()).not.toThrow();
+    } finally {
+      cleanup();
+      if (accountKey) localStorage.removeItem(accountKey);
+      delete (window as { lingerDesktop?: unknown }).lingerDesktop;
+    }
+  });
 });
