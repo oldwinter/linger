@@ -119,7 +119,7 @@ export interface PrivacyClassifierCompareResponse {
     Partial<Record<PrivacyClassifierEngine, PrivacyClassifierCompareTrack>>
   >;
   readonly diff: PrivacyClassifierCompareDiff;
-  readonly classifier_status: PrivacyClassifierStatus;
+  readonly classifier_status?: PrivacyClassifierStatus;
 }
 
 export function normalizeClassifierEngine(
@@ -421,14 +421,18 @@ export function parseStrictPrivacyPolicyState(
 export function normalizePrivacyClassifierStatus(
   raw: unknown,
 ): PrivacyClassifierStatus | undefined {
-  if (!isPlainObject(raw)) return undefined;
-  const activeEngine: PrivacyClassifierEngine =
-    raw.active_engine === "hot_llm" ? "hot_llm" : "l1_only";
+  if (
+    !isPlainObject(raw) ||
+    (raw.active_engine !== "hot_llm" && raw.active_engine !== "l1_only") ||
+    typeof raw.hot_llm_available !== "boolean"
+  ) {
+    return undefined;
+  }
   const hotModel = nonEmptyTrimmed(raw.hot_llm_model);
   const hotEndpoint = nonEmptyTrimmed(raw.hot_llm_endpoint);
   return {
-    active_engine: activeEngine,
-    hot_llm_available: raw.hot_llm_available === true,
+    active_engine: raw.active_engine,
+    hot_llm_available: raw.hot_llm_available,
     ...(hotModel ? { hot_llm_model: hotModel } : {}),
     ...(hotEndpoint ? { hot_llm_endpoint: hotEndpoint } : {}),
   };
@@ -507,8 +511,10 @@ export function sanitizePendingAirlockDecisions(
 function normalizePrivacyClassifierCompareTrack(
   raw: unknown,
   fallbackEngine: PrivacyClassifierEngine,
+  strict = false,
 ): PrivacyClassifierCompareTrack | undefined {
   if (!isPlainObject(raw)) return undefined;
+  if (strict && typeof raw.masked_text !== "string") return undefined;
   const engine: PrivacyClassifierEngine =
     raw.engine === "hot_llm" || raw.engine === "l1_only"
       ? raw.engine
@@ -534,22 +540,20 @@ function normalizePrivacyClassifierCompareTrack(
   };
 }
 
-/**
- * Normalizes dry-run classifier compare responses so `200 OK null`, non-object
- * bodies, or object-typed `tracks.*.masked_text` never throw V8 errors or
- * React child crashes.
- */
-export function normalizePrivacyClassifierCompareResponse(
+function buildPrivacyClassifierCompareResponse(
   raw: unknown,
+  strict: boolean,
 ): PrivacyClassifierCompareResponse | null {
   if (!isPlainObject(raw) || !isPlainObject(raw.tracks)) return null;
   const l1Only = normalizePrivacyClassifierCompareTrack(
     raw.tracks.l1_only,
     "l1_only",
+    strict,
   );
   const hotLlm = normalizePrivacyClassifierCompareTrack(
     raw.tracks.hot_llm,
     "hot_llm",
+    strict,
   );
   if (!l1Only && !hotLlm) return null;
   const tracks: Partial<
@@ -561,12 +565,9 @@ export function normalizePrivacyClassifierCompareResponse(
   const rawDiff = isPlainObject(raw.diff) ? raw.diff : {};
   const classifierStatus = normalizePrivacyClassifierStatus(
     raw.classifier_status,
-  ) ?? {
-    active_engine: "l1_only",
-    hot_llm_available: false,
-  };
+  );
   return {
-    classifier_status: classifierStatus,
+    ...(classifierStatus ? { classifier_status: classifierStatus } : {}),
     diff: {
       hot_llm_count: nonNegativeFiniteInt(rawDiff.hot_llm_count),
       l1_baseline_count: nonNegativeFiniteInt(rawDiff.l1_baseline_count),
@@ -575,6 +576,28 @@ export function normalizePrivacyClassifierCompareResponse(
     input_chars: nonNegativeFiniteInt(raw.input_chars),
     tracks,
   };
+}
+
+/**
+ * Normalizes dry-run classifier compare responses for defensive UI rendering so
+ * `200 OK null`, non-object bodies, or object-typed `tracks.*.masked_text`
+ * never throw V8 errors or React child crashes.
+ */
+export function normalizePrivacyClassifierCompareResponse(
+  raw: unknown,
+): PrivacyClassifierCompareResponse | null {
+  return buildPrivacyClassifierCompareResponse(raw, false);
+}
+
+/**
+ * Strict boundary parser for `POST /privacy-router/compare` responses:
+ * requires at least one track with a string `masked_text` and omits
+ * `classifier_status` whenever absent or invalid instead of fabricating one.
+ */
+export function parseStrictPrivacyClassifierCompareResponse(
+  raw: unknown,
+): PrivacyClassifierCompareResponse | null {
+  return buildPrivacyClassifierCompareResponse(raw, true);
 }
 
 /**
@@ -817,7 +840,7 @@ export function createPrivacyRouterClient(
           body: JSON.stringify({ text }),
         },
       );
-      const normalized = normalizePrivacyClassifierCompareResponse(raw);
+      const normalized = parseStrictPrivacyClassifierCompareResponse(raw);
       if (!normalized) {
         throw createInvalidPrivacyResponseError(status);
       }

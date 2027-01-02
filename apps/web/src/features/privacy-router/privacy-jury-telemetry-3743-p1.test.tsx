@@ -1145,4 +1145,297 @@ describe("issue #3743: privacy-router, local-jury, and room context telemetry P1
     });
     expect(screen.getByText("Project Aurora")).toBeVisible();
   });
+
+  it("P1-1 (R1 follow-up): rejects compare tracks with non-string masked_text, never fabricates classifier_status to flip Hot LLM off, and still updates cache on valid classifier_status", async () => {
+    // 1. Direct client checks
+    const clientFetch = vi
+      .fn<typeof fetch>()
+      // Track with non-string masked_text -> INVALID_RESPONSE
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            tracks: {
+              l1_only: {
+                available: true,
+                degraded: false,
+                engine: "l1_only",
+                entity_counts: { EMAIL: 1 },
+                finding_count: 1,
+                latency_ms: 4,
+                masked_text: { bad: true },
+                spans: [],
+              },
+            },
+          }),
+          { headers: { "Content-Type": "application/json" }, status: 200 },
+        ),
+      )
+      // Valid track with omitted classifier_status -> succeeds with classifier_status === undefined
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            diff: {
+              hot_llm_count: 0,
+              l1_baseline_count: 1,
+              only_hot_llm_count: 0,
+            },
+            input_chars: 18,
+            tracks: {
+              l1_only: {
+                available: true,
+                degraded: false,
+                engine: "l1_only",
+                entity_counts: { EMAIL: 1 },
+                finding_count: 1,
+                latency_ms: 3,
+                masked_text: "hello [EMAIL_1]",
+                spans: [],
+              },
+            },
+          }),
+          { headers: { "Content-Type": "application/json" }, status: 200 },
+        ),
+      )
+      // Valid track with invalid classifier_status: { bad: true } -> succeeds with classifier_status === undefined
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            classifier_status: { bad: true },
+            tracks: {
+              l1_only: {
+                available: true,
+                degraded: false,
+                engine: "l1_only",
+                entity_counts: { EMAIL: 1 },
+                finding_count: 1,
+                latency_ms: 3,
+                masked_text: "hello [EMAIL_1]",
+                spans: [],
+              },
+            },
+          }),
+          { headers: { "Content-Type": "application/json" }, status: 200 },
+        ),
+      )
+      // Valid track with invalid classifier_status: { toString: null } -> succeeds with classifier_status === undefined
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            classifier_status: { toString: null },
+            tracks: {
+              l1_only: {
+                available: true,
+                degraded: false,
+                engine: "l1_only",
+                entity_counts: { EMAIL: 1 },
+                finding_count: 1,
+                latency_ms: 3,
+                masked_text: "hello [EMAIL_1]",
+                spans: [],
+              },
+            },
+          }),
+          { headers: { "Content-Type": "application/json" }, status: 200 },
+        ),
+      );
+
+    const directClient = createPrivacyRouterClient({
+      baseUrl: "http://127.0.0.1:8080",
+      computerId: "comp-qa",
+      fetchImpl: clientFetch,
+      tenantId: "tenant-qa",
+    });
+
+    await expect(
+      directClient.compareClassifiers?.("hello alice@example.test"),
+    ).rejects.toMatchObject({
+      code: "INVALID_RESPONSE",
+      name: PrivacyRouterApiError.name,
+    });
+
+    const omittedStatusReport = await directClient.compareClassifiers?.(
+      "hello alice@example.test",
+    );
+    expect(omittedStatusReport?.classifier_status).toBeUndefined();
+    expect(omittedStatusReport?.tracks.l1_only?.masked_text).toBe(
+      "hello [EMAIL_1]",
+    );
+
+    const badStatusReport = await directClient.compareClassifiers?.(
+      "hello alice@example.test",
+    );
+    expect(badStatusReport?.classifier_status).toBeUndefined();
+
+    const toStringNullStatusReport = await directClient.compareClassifiers?.(
+      "hello alice@example.test",
+    );
+    expect(toStringNullStatusReport?.classifier_status).toBeUndefined();
+
+    // 2. End-to-end PrivacyRouterPage: cache integrity across bad masked_text, omitted/malformed classifier_status, and valid classifier_status
+    const strictOverview = makeStrictOverview();
+    let compareCall = 0;
+    const pageFetch = vi
+      .fn<typeof fetch>()
+      .mockImplementation(async (_url, init) => {
+        if (!init?.method || init.method === "GET") {
+          return new Response(JSON.stringify(strictOverview), {
+            headers: { "Content-Type": "application/json" },
+            status: 200,
+          });
+        }
+        compareCall += 1;
+        if (compareCall === 1) {
+          // Non-string masked_text -> INVALID_RESPONSE, sanitized alert, Hot LLM untouched
+          return new Response(
+            JSON.stringify({
+              tracks: { l1_only: { masked_text: { bad: true } } },
+            }),
+            { headers: { "Content-Type": "application/json" }, status: 200 },
+          );
+        }
+        if (compareCall === 2) {
+          // Valid track + omitted classifier_status -> renders masked text, Hot LLM stays ready
+          return new Response(
+            JSON.stringify({
+              tracks: {
+                l1_only: {
+                  available: true,
+                  degraded: false,
+                  engine: "l1_only",
+                  entity_counts: { EMAIL: 1 },
+                  finding_count: 1,
+                  latency_ms: 4,
+                  masked_text: "hello [EMAIL_1]",
+                  spans: [],
+                },
+              },
+            }),
+            { headers: { "Content-Type": "application/json" }, status: 200 },
+          );
+        }
+        if (compareCall === 3) {
+          // Valid track + malformed classifier_status: { bad: true } -> renders masked text, Hot LLM stays ready
+          return new Response(
+            JSON.stringify({
+              classifier_status: { bad: true },
+              tracks: {
+                l1_only: {
+                  available: true,
+                  degraded: false,
+                  engine: "l1_only",
+                  entity_counts: { EMAIL: 1 },
+                  finding_count: 1,
+                  latency_ms: 5,
+                  masked_text: "masked-2 [EMAIL_1]",
+                  spans: [],
+                },
+              },
+            }),
+            { headers: { "Content-Type": "application/json" }, status: 200 },
+          );
+        }
+        if (compareCall === 4) {
+          // Valid track + poisoned classifier_status: { toString: null } -> renders masked text, Hot LLM stays ready
+          return new Response(
+            JSON.stringify({
+              classifier_status: { toString: null },
+              tracks: {
+                l1_only: {
+                  available: true,
+                  degraded: false,
+                  engine: "l1_only",
+                  entity_counts: { EMAIL: 1 },
+                  finding_count: 1,
+                  latency_ms: 6,
+                  masked_text: "masked-3 [EMAIL_1]",
+                  spans: [],
+                },
+              },
+            }),
+            { headers: { "Content-Type": "application/json" }, status: 200 },
+          );
+        }
+        // Call 5: Valid track + valid classifier_status -> updates overview.classifier_status in cache
+        return new Response(
+          JSON.stringify({
+            classifier_status: {
+              active_engine: "hot_llm",
+              hot_llm_available: true,
+              hot_llm_model: "qwen3-8b-updated",
+            },
+            tracks: {
+              hot_llm: {
+                available: true,
+                degraded: false,
+                engine: "hot_llm",
+                entity_counts: { EMAIL: 1 },
+                finding_count: 1,
+                latency_ms: 9,
+                masked_text: "masked-4 [EMAIL_1]",
+                model_id: "qwen3-8b-updated",
+                spans: [],
+              },
+            },
+          }),
+          { headers: { "Content-Type": "application/json" }, status: 200 },
+        );
+      });
+
+    const pageClient = createPrivacyRouterClient({
+      baseUrl: "http://127.0.0.1:8080",
+      computerId: "comp-qa",
+      fetchImpl: pageFetch,
+      tenantId: "tenant-qa",
+    });
+
+    renderPrivacyRouterPage(pageClient);
+    await screen.findByText(/Hot model ready · qwen3-8b-qa/);
+
+    const details = screen.getByTestId<HTMLDetailsElement>(
+      "privacy-advanced-tools",
+    );
+    fireEvent.click(details.querySelector("summary")!);
+    details.open = true;
+    fireEvent.click(
+      document.querySelector('[data-airlock-sample-preset="credentials"]')!,
+    );
+    const submitBtn = document.querySelector(
+      '[data-airlock-dry-run-submit="true"]',
+    ) as HTMLButtonElement;
+    const tester = document.querySelector(
+      '[data-airlock-dry-run-tester="true"]',
+    ) as HTMLElement;
+
+    // Call 1: non-string masked_text -> alert shown, Hot LLM untouched
+    fireEvent.click(submitBtn);
+    const alert = await within(tester).findByRole("alert");
+    assertSanitized(alert.textContent ?? "");
+    expect(screen.getByText(/Hot model ready · qwen3-8b-qa/)).toBeVisible();
+    expect(screen.queryByText(/No hot model loaded/i)).toBeNull();
+
+    // Call 2: valid track + omitted classifier_status -> renders masked text, Hot LLM untouched
+    fireEvent.click(submitBtn);
+    expect(await within(tester).findByText("hello [EMAIL_1]")).toBeVisible();
+    expect(screen.getByText(/Hot model ready · qwen3-8b-qa/)).toBeVisible();
+    expect(screen.queryByText(/No hot model loaded/i)).toBeNull();
+
+    // Call 3: valid track + classifier_status: { bad: true } -> renders masked text, Hot LLM untouched
+    fireEvent.click(submitBtn);
+    expect(await within(tester).findByText("masked-2 [EMAIL_1]")).toBeVisible();
+    expect(screen.getByText(/Hot model ready · qwen3-8b-qa/)).toBeVisible();
+    expect(screen.queryByText(/No hot model loaded/i)).toBeNull();
+
+    // Call 4: valid track + classifier_status: { toString: null } -> renders masked text, Hot LLM untouched
+    fireEvent.click(submitBtn);
+    expect(await within(tester).findByText("masked-3 [EMAIL_1]")).toBeVisible();
+    expect(screen.getByText(/Hot model ready · qwen3-8b-qa/)).toBeVisible();
+    expect(screen.queryByText(/No hot model loaded/i)).toBeNull();
+
+    // Call 5: valid track + valid classifier_status -> updates overview.classifier_status in cache
+    fireEvent.click(submitBtn);
+    expect(await within(tester).findByText("masked-4 [EMAIL_1]")).toBeVisible();
+    expect(
+      await screen.findByText(/Hot model ready · qwen3-8b-updated/),
+    ).toBeVisible();
+  });
 });

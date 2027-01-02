@@ -9,9 +9,8 @@ import {
   createInvalidPrivacyResponseError,
   isPlainObject,
   mergeUpdatedSavingsSnapshot,
-  normalizePrivacyClassifierCompareResponse,
-  normalizePrivacyClassifierStatus,
   normalizePrivacyRouterOverview,
+  parseStrictPrivacyClassifierCompareResponse,
   parseStrictPrivacyPolicyState,
   parseStrictSavingsCockpitSnapshot,
   sanitizeGlossaryEntries,
@@ -213,20 +212,16 @@ export function useComparePrivacyClassifiersMutation(
         throw new Error("Privacy classifier comparison is unavailable.");
       }
       const rawReport = await client.compareClassifiers(text);
-      const report = normalizePrivacyClassifierCompareResponse(rawReport);
+      const report = parseStrictPrivacyClassifierCompareResponse(rawReport);
       if (!report) {
         throw createInvalidPrivacyResponseError(502);
       }
-      const reportedStatus = isPlainObject(rawReport)
-        ? normalizePrivacyClassifierStatus(rawReport.classifier_status)
-        : undefined;
-      if (reportedStatus) {
+      const nextStatus = report.classifier_status;
+      if (nextStatus) {
         queryClient.setQueryData<PrivacyRouterOverview>(
           capturedKey,
           (current) =>
-            current
-              ? { ...current, classifier_status: reportedStatus }
-              : current,
+            current ? { ...current, classifier_status: nextStatus } : current,
         );
       }
       return report;
