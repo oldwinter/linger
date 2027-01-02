@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import zhCN from "../i18n/locales/zh-CN.json" with { type: "json" };
 import {
   localizePage,
   resolvePageMessages,
@@ -123,6 +124,7 @@ function mountWatchPipPage(options?: {
     language,
   );
   document.documentElement.innerHTML = localized;
+  document.documentElement.lang = language;
   const scripts = [...document.querySelectorAll("script")].filter(
     (s) => !s.type || s.type === "text/javascript",
   );
@@ -135,6 +137,8 @@ function mountWatchPipPage(options?: {
     pushState: (snap: WatchPipWindowSnapshot) => stateListener?.(snap),
     pushLanguage: (lang: "en" | "zh-CN") =>
       langListener?.(resolvePageMessages(watchPipMessages, lang)),
+    pushRawLanguage: (payload: unknown) =>
+      langListener?.(payload as ResolvedPageMessages),
     focusRoom,
     takeover,
     stop,
@@ -412,4 +416,49 @@ describe("watch-pip-lingerx.html", () => {
       process.off("unhandledRejection", onUnhandled);
     }
   });
+
+  it.each(["en", "zh-CN"] as const)(
+    "rejects POSIX zh_CN, empty, null-proto, and malformed catalogs without corrupting Watch PiP labels (#3710, %s)",
+    async (language) => {
+      const otherLanguage = language === "zh-CN" ? "en" : "zh-CN";
+      const page = mountWatchPipPage({ language });
+      await Promise.resolve();
+
+      const expectedTakeOver =
+        language === "zh-CN" ? zhCN.watchPip.takeOverAction : "Take Over";
+      const validOther = resolvePageMessages(
+        watchPipMessages,
+        otherLanguage,
+      ).messages;
+
+      for (const bad of [
+        null,
+        { language: "zh_CN", messages: validOther },
+        { language: otherLanguage, messages: {} },
+        { language: otherLanguage, messages: Object.create(null) },
+        {
+          language: otherLanguage,
+          messages: { takeOverAction: ["zh_CN", "Take Over"] },
+        },
+      ]) {
+        expect(() => page.pushRawLanguage(bad)).not.toThrow();
+      }
+
+      expect(document.documentElement.lang).toBe(language);
+      expect(
+        document.getElementById("pip-btn-takeover")?.textContent?.trim(),
+      ).toBe(expectedTakeOver);
+
+      page.pushRawLanguage({
+        language: otherLanguage === "zh-CN" ? "zh-cn" : "EN",
+        messages: validOther,
+      });
+      expect(document.documentElement.lang).toBe(otherLanguage);
+      expect(
+        document.getElementById("pip-btn-takeover")?.textContent?.trim(),
+      ).toBe(
+        otherLanguage === "zh-CN" ? zhCN.watchPip.takeOverAction : "Take Over",
+      );
+    },
+  );
 });
