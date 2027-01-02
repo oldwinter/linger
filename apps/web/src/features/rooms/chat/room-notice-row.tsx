@@ -531,12 +531,13 @@ function DeferredTimelineDividerNotice({
     stateAttr: "fallback" | "loading",
   ) => (
     <div
+      aria-hidden={stateAttr === "loading" ? true : undefined}
       className="room-notice-row flex w-full items-center gap-3 py-2 [text-autospace:normal]"
       data-divider-state={stateAttr}
       data-entering={entering}
       data-message-kind="room_notice"
       data-notice-type={notice.type}
-      role="note"
+      role={stateAttr === "fallback" ? "note" : undefined}
     >
       <span aria-hidden="true" className="h-px min-w-3 flex-1 bg-border/80" />
       <div className="flex min-h-4 min-w-0 max-w-full flex-wrap items-center justify-center gap-x-1.5 gap-y-0.5 text-center text-[11px] leading-4 text-muted-foreground">

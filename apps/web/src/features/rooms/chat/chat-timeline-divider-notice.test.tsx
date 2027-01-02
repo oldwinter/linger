@@ -434,7 +434,7 @@ describe("ChatTimelineDividerNotice", () => {
     }
   });
 
-  it("renders a hairline role=note shell while pending and localized fallback without raw_message on chunk failure", async () => {
+  it("renders an aria-hidden hairline shell while pending and localized role=note fallback without raw_message on chunk failure", async () => {
     let rejectChunk!: (reason?: unknown) => void;
     setDividerNoticeLoaderForTest(
       () =>
@@ -443,7 +443,7 @@ describe("ChatTimelineDividerNotice", () => {
         }),
     );
 
-    render(
+    const { container } = render(
       <QueryClientProvider client={new QueryClient()}>
         <RoomNoticeRow
           message={makeNoticeMessage(
@@ -460,22 +460,21 @@ describe("ChatTimelineDividerNotice", () => {
       </QueryClientProvider>,
     );
 
-    const pendingRow = screen.getByRole("note");
-    expect(pendingRow).toHaveAttribute("data-divider-state", "loading");
+    const pendingRow = container.querySelector(
+      '[data-divider-state="loading"]',
+    );
+    expect(pendingRow).not.toBeNull();
+    expect(pendingRow).toHaveAttribute("aria-hidden", "true");
     expect(pendingRow).toHaveAttribute("data-notice-type", "context_compacted");
+    expect(screen.queryByRole("note")).toBeNull();
 
     await act(async () => {
       rejectChunk(new Error("offline"));
       await Promise.resolve();
     });
 
-    await waitFor(() =>
-      expect(screen.getByRole("note")).toHaveAttribute(
-        "data-divider-state",
-        "fallback",
-      ),
-    );
-    const fallbackRow = screen.getByRole("note");
+    const fallbackRow = await screen.findByRole("note");
+    expect(fallbackRow).toHaveAttribute("data-divider-state", "fallback");
     expect(fallbackRow).toHaveTextContent("Context compacted");
     expect(fallbackRow).not.toHaveTextContent(
       "Unlocalized raw compaction text",

@@ -37,7 +37,9 @@ import {
 } from "./read-aloud-lingerx/read-aloud-store";
 import {
   createDeferredComponentLoader,
+  createSingleActiveMenuCoordinator,
   useDeferredComponent,
+  useDeferredMenuGuards,
 } from "./room-lazy-boundary";
 
 function deferredPromise<T>() {
@@ -372,5 +374,31 @@ describe("room-lazy-boundary", () => {
       "Notion",
     );
     consoleErrorSpy.mockRestore();
+  });
+
+  it("ignores IME composition keydown events and restores focus with preventScroll on Escape in useDeferredMenuGuards", () => {
+    const coordinator = createSingleActiveMenuCoordinator();
+    const onClose = vi.fn();
+    const anchor = document.createElement("a");
+    anchor.href = "https://example.com";
+    document.body.append(anchor);
+    const focusSpy = vi.spyOn(anchor, "focus");
+
+    function MenuGuardHarness() {
+      useDeferredMenuGuards({ anchor, coordinator, loaded: false, onClose });
+      return null;
+    }
+
+    const view = render(<MenuGuardHarness />);
+    fireEvent.keyDown(window, { isComposing: true, key: "Escape" });
+    fireEvent.keyDown(window, { key: "Process", keyCode: 229 });
+    expect(onClose).not.toHaveBeenCalled();
+
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(focusSpy).toHaveBeenCalledWith({ preventScroll: true });
+
+    view.unmount();
+    anchor.remove();
   });
 });

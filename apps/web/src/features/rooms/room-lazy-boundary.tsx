@@ -287,12 +287,13 @@ export function useDeferredMenuGuards({
 
     const dismiss = () => onCloseRef.current();
     const onKeyDown = (event: KeyboardEvent) => {
+      if (event.isComposing || event.keyCode === 229) return;
       if (event.key === "Escape") {
         event.preventDefault();
         dismiss();
         const targetAnchor = anchorRef.current;
         if (targetAnchor?.isConnected) {
-          targetAnchor.focus();
+          targetAnchor.focus({ preventScroll: true });
         }
         return;
       }
