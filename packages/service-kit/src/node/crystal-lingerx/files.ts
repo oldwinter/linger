@@ -12,6 +12,7 @@ import {
   renameSync,
   rmSync,
   writeFileSync,
+  type BigIntStats,
 } from "node:fs";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -77,6 +78,9 @@ function atomic(file: string, text: string) {
 export const MAX_TERMS_ROWS = 5_000;
 export const MAX_TERMS_BYTES = 4 * 1024 * 1024;
 export const MAX_MATERIALS_BYTES = 8 * 1024 * 1024;
+export const MAX_PROCESSED_ANCHORS = 50_000;
+export const PROCESSED_ANCHORS_COMPACT_TRIGGER = 55_000;
+export const MATERIALS_COMPACT_WATERMARK = 0.8;
 
 export interface CrystalStoreLimits {
   readonly maxTermsRows?: number;
@@ -172,10 +176,64 @@ function parseMaterialLedgerRow(value: unknown): MaterialLedgerRow | undefined {
   return undefined;
 }
 
-function append(file: string, item: unknown) {
+function appendMany(file: string, items: readonly unknown[]) {
+  if (!items.length) return;
   if (existsSync(file) && !lstatSync(file).isFile())
     throw Error("invalid_file");
-  appendFileSync(file, JSON.stringify(item) + "\n", { mode: 0o600 });
+  appendFileSync(
+    file,
+    items.map((item) => JSON.stringify(item) + "\n").join(""),
+    { mode: 0o600 },
+  );
+}
+
+interface FileStamp {
+  dev: bigint;
+  ino: bigint;
+  size: bigint;
+  mtimeNs: bigint;
+  ctimeNs: bigint;
+}
+
+interface AnchorCache {
+  stamp: FileStamp | null;
+  seen: Set<string>;
+  lineCount: number;
+}
+
+function readFileStamp(file: string): FileStamp | null {
+  let st: BigIntStats;
+  try {
+    st = lstatSync(file, { bigint: true });
+  } catch (error) {
+    if (isNodeError(error, "ENOENT")) return null;
+    throw error;
+  }
+  if (!st.isFile()) throw Error("invalid_file");
+  return {
+    dev: st.dev,
+    ino: st.ino,
+    size: st.size,
+    mtimeNs: st.mtimeNs,
+    ctimeNs: st.ctimeNs,
+  };
+}
+
+function sameFileStamp(a: FileStamp | null, b: FileStamp | null): boolean {
+  if (a === null || b === null) return a === b;
+  return (
+    a.dev === b.dev &&
+    a.ino === b.ino &&
+    a.size === b.size &&
+    a.mtimeNs === b.mtimeNs &&
+    a.ctimeNs === b.ctimeNs
+  );
+}
+
+function parseAnchorHash(value: unknown): string | undefined {
+  return typeof value === "string" && value.length > 0 && value.length <= 128
+    ? value
+    : undefined;
 }
 
 interface ReplayResult<T> {
@@ -488,6 +546,7 @@ export class CrystalStore {
   readonly maxTermsRows: number;
   readonly maxTermsBytes: number;
   readonly maxMaterialsBytes: number;
+  private anchorCache: AnchorCache | undefined;
   constructor(root: string, scope: Scope, limits?: CrystalStoreLimits) {
     this.dir = crystalDirectory(root, scope);
     this.maxTermsRows = clampBudget(limits?.maxTermsRows, MAX_TERMS_ROWS);
@@ -573,12 +632,28 @@ export class CrystalStore {
   }
   claim(ids: string[]) {
     const file = join(this.dir, "processed-anchors.jsonl");
-    const { rows, needsRepair } = replay(file, (value) =>
-      typeof value === "string" && value.length > 0 && value.length <= 128
-        ? value
-        : undefined,
+    const cached = this.anchorCache;
+    // Drop cached state up front so any stat/replay/write error never leaves stale entries.
+    this.anchorCache = undefined;
+    const currentStamp = readFileStamp(file);
+    const cacheHit = Boolean(
+      cached && sameFileStamp(cached.stamp, currentStamp),
     );
-    const seen = new Set(rows);
+    let seen: Set<string>;
+    let lineCount: number;
+    let needsRepair = false;
+    if (cacheHit && cached) {
+      seen = cached.seen;
+      lineCount = cached.lineCount;
+    } else if (currentStamp === null) {
+      seen = new Set();
+      lineCount = 0;
+    } else {
+      const replayed = replay(file, parseAnchorHash);
+      seen = new Set(replayed.rows);
+      lineCount = replayed.rows.length;
+      needsRepair = replayed.needsRepair;
+    }
     const fresh: string[] = [];
     const addedHashes: string[] = [];
     for (const id of ids) {
@@ -588,9 +663,32 @@ export class CrystalStore {
       fresh.push(id);
       addedHashes.push(hash);
     }
-    if (needsRepair || seen.size > 50000)
-      compact(file, [...seen].slice(-50000));
-    else for (const hash of addedHashes) append(file, hash);
+    const nextLineCount = lineCount + addedHashes.length;
+    let finalStamp = currentStamp;
+    if (
+      needsRepair ||
+      seen.size > PROCESSED_ANCHORS_COMPACT_TRIGGER ||
+      nextLineCount > PROCESSED_ANCHORS_COMPACT_TRIGGER
+    ) {
+      const retained =
+        seen.size > MAX_PROCESSED_ANCHORS
+          ? [...seen].slice(-MAX_PROCESSED_ANCHORS)
+          : [...seen];
+      compact(file, retained);
+      seen = new Set(retained);
+      lineCount = retained.length;
+      finalStamp = readFileStamp(file);
+    } else if (addedHashes.length > 0) {
+      appendMany(file, addedHashes);
+      lineCount = nextLineCount;
+      finalStamp = readFileStamp(file);
+    } else if (!cacheHit) {
+      // Re-verify stat after replay() before caching a read-only miss.
+      const afterStamp = readFileStamp(file);
+      if (!sameFileStamp(currentStamp, afterStamp)) return fresh;
+      finalStamp = afterStamp;
+    }
+    this.anchorCache = { stamp: finalStamp, seen, lineCount };
     return fresh;
   }
   private readMaterialsState() {
@@ -629,22 +727,43 @@ export class CrystalStore {
       accepted.push(row);
       addedBytes += lineBytes;
     }
-    const overBudget =
-      rawBytes > this.maxMaterialsBytes ||
+    const liveOverBudget =
       liveBytes > this.maxMaterialsBytes ||
-      liveBytes + addedBytes > this.maxMaterialsBytes ||
+      liveBytes + addedBytes > this.maxMaterialsBytes;
+    const overBudget =
+      liveOverBudget ||
+      rawBytes > this.maxMaterialsBytes ||
       rawBytes + addedBytes > this.maxMaterialsBytes;
     const shouldCompact =
       overBudget || needsRepair || rawCount - existingLive.length >= 64;
     if (shouldCompact) {
-      const { kept } = fitNewestMaterials(
-        [...live.values()],
-        this.maxMaterialsBytes,
-      );
+      let compactBudget = this.maxMaterialsBytes;
+      if (liveOverBudget) {
+        const lowWatermark = Math.floor(
+          this.maxMaterialsBytes * MATERIALS_COMPACT_WATERMARK,
+        );
+        const incomingBytes = fitNewestMaterials(
+          accepted,
+          this.maxMaterialsBytes,
+        ).totalBytes;
+        compactBudget = Math.min(
+          this.maxMaterialsBytes,
+          Math.max(lowWatermark, incomingBytes),
+        );
+      }
+      const allLive = [...live.values()];
+      let { kept } = fitNewestMaterials(allLive, compactBudget);
+      if (
+        !kept.length &&
+        allLive.length > 0 &&
+        compactBudget < this.maxMaterialsBytes
+      ) {
+        kept = fitNewestMaterials(allLive, this.maxMaterialsBytes).kept;
+      }
       compact(file, kept);
       return;
     }
-    for (const row of accepted) append(file, row);
+    appendMany(file, accepted);
   }
   removeMaterials(rows: readonly (Material | string)[]) {
     const { file, live, needsRepair, rawBytes } = this.readMaterialsState();
