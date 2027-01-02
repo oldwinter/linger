@@ -111,6 +111,7 @@ export interface ModelRecoveryStripProps {
   readonly eventsByRunStatusId?: Readonly<
     Record<string, readonly TeamHubRuntimePresentationEventRecord[]>
   >;
+  readonly onHasVisibleContentChange?: (hasVisibleContent: boolean) => void;
   readonly onOpenLocalModels?: (computerId?: string) => void;
   readonly onOpenModelSwitcher?: () => void;
   readonly onResendPrompt: (
@@ -209,6 +210,7 @@ export function ModelRecoveryStrip({
   directPeerDeleted,
   directPeerUnavailable,
   eventsByRunStatusId,
+  onHasVisibleContentChange,
   onOpenLocalModels,
   onOpenModelSwitcher,
   onResendPrompt,
@@ -613,6 +615,13 @@ export function ModelRecoveryStrip({
       ).catch(() => {});
     },
   });
+
+  const hasVisibleContent = Boolean(
+    failedTurn && directAgentRegistration && turnKey,
+  );
+  useEffect(() => {
+    onHasVisibleContentChange?.(hasVisibleContent);
+  }, [hasVisibleContent, onHasVisibleContentChange]);
 
   if (!failedTurn || !directAgentRegistration || !turnKey) {
     return null;

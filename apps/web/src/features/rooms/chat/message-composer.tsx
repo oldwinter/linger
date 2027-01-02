@@ -5,22 +5,9 @@ import type { Translate } from "@/i18n/language";
 import type { Message } from "@/i18n/messages";
 import { useT } from "@/i18n/use-translation";
 import {
-  AlertCircleIcon,
   Cancel01Icon,
-  Doc02Icon,
-  File01Icon,
-  FileAudioIcon,
-  FileCodeIcon,
   FileLockedIcon,
-  FileSpreadsheetIcon,
-  FileVideoIcon,
-  FileZipIcon,
-  Image01Icon,
   LinkSquare02Icon,
-  Loading03Icon,
-  Pdf02Icon,
-  PencilEdit02Icon,
-  Ppt02Icon,
 } from "@hugeicons/core-free-icons";
 import {
   type ChangeEvent,
@@ -80,7 +67,6 @@ import {
   LazyComposerResizeHandle as ComposerResizeHandle,
   LazyComposerSlashMenu as ComposerSlashMenu,
   LazyDraftRecoveryStrip,
-  LazyImageAttachmentDialog,
   LazyRearviewComposerChips as RearviewComposerChips,
   LazyVoiceModeControls as VoiceModeControls,
 } from "./message-composer-lazy";
@@ -88,8 +74,7 @@ import { findComposerReferenceMatches } from "./composer-reference-matches";
 import { useComposerDraftRecovery } from "./draft-recovery-lingerx/use-composer-draft-recovery";
 
 import { ActorAvatar } from "../members/actor-avatar";
-import { useOptionalMediaAnnotationHost } from "../media-annotation-lingerx/media-annotation-context";
-import { mediaAnnotationEntryMessages } from "../media-annotation-lingerx/media-annotation-entry.messages";
+import { AttachmentPreviews } from "./composer-arbiter-lingerx/composer-attachment-previews";
 import type { AgentComputerIdentity } from "../agent-computer-identity";
 import { MentionOption } from "./composer-mention-option";
 import {
@@ -202,6 +187,24 @@ export interface MessageComposerHandle {
   confirmBlockQuote?: () => boolean;
 }
 
+export interface ComposerPlusMenuRenderContext {
+  readonly disabled: boolean;
+  readonly expandWritingAvailable: boolean;
+  readonly onAttachFiles: () => void;
+  readonly onExpandWriting: () => void;
+  readonly onOpenTemplates: () => void;
+  readonly onReferenceDocument: () => void;
+  readonly promptOptimize: {
+    readonly available: boolean;
+    readonly canUndo: boolean;
+    readonly disabled: boolean;
+    readonly hasDraft: boolean;
+    readonly optimizing: boolean;
+    readonly onOptimize: () => void;
+    readonly onUndo: () => void;
+  };
+}
+
 export interface MessageComposerProps {
   blockQuotes?: BlockQuoteOptions;
   voiceModeTarget?: VoiceModeTarget;
@@ -309,6 +312,10 @@ export interface MessageComposerProps {
   slashSectionLabel?: string;
   /** Compact inline strip rendered directly above the composer box (e.g. Airlock draft view). */
   composerHeaderAddon?: ReactNode;
+  /** Compact removable chips rendered along the top strip inside the composer box. */
+  composerActiveChips?: ReactNode;
+  /** Optional unified `+` composer menu replacing the bare attach button and housing secondary controls. */
+  renderPlusMenu?: (context: ComposerPlusMenuRenderContext) => ReactNode;
   /** Extra lightweight toolbar control placed next to the attach/model controls. */
   toolbarAddon?: ReactNode;
   /** Optional prompt-optimization runner override for isolated tests and visual proofs. */
@@ -353,10 +360,12 @@ const MessageComposerContent = forwardRef<
   return (
     <MessageComposerView
       agentPeek={props.agentPeek}
+      composerActiveChips={props.composerActiveChips}
       composerHeaderAddon={props.composerHeaderAddon}
       controller={useMessageComposer(props, ref)}
       hasAgentMembers={props.hasAgentMembers}
       modelSwitch={props.modelSwitch}
+      renderPlusMenu={props.renderPlusMenu}
       slashSectionLabel={props.slashSectionLabel}
       toolbarAddon={props.toolbarAddon}
     />
@@ -708,6 +717,13 @@ function useMessageComposer(
     : "";
   const slashQuery = picker.skillQuery ?? picker.slashCommandQuery;
   const [templateQuery, setTemplateQuery] = useState<typeof slashQuery>(null);
+  const [pendingTemplatesOpen, setPendingTemplatesOpen] = useState(false);
+  if (!slashQuery && pendingTemplatesOpen) {
+    setPendingTemplatesOpen(false);
+  }
+  const templateOpen = Boolean(
+    slashQuery && (templateQuery === slashQuery || pendingTemplatesOpen),
+  );
   const templateTarget =
     chatComposer &&
     !submitLabel &&
@@ -718,9 +734,11 @@ function useMessageComposer(
     !picker.skillQuery?.explicitAgent
       ? {
           query: slashQuery,
-          open: templateQuery === slashQuery,
-          setOpen: (open: boolean) =>
-            setTemplateQuery(open ? slashQuery : null),
+          open: templateOpen,
+          setOpen: (open: boolean) => {
+            setPendingTemplatesOpen(false);
+            setTemplateQuery(open ? slashQuery : null);
+          },
           remaining:
             TEAMHUB_MESSAGE_MAX_LENGTH -
             draft.body.length +
@@ -730,7 +748,11 @@ function useMessageComposer(
           textareaRef: draft.textareaRef,
           isComposing: draft.isComposing,
           editBody: draft.editBody,
-          close: picker.closePicker,
+          close: () => {
+            setPendingTemplatesOpen(false);
+            setTemplateQuery(null);
+            picker.closePicker();
+          },
         }
       : null;
   const slashPickerOpen = picker.slashPickerOpen || Boolean(templateTarget);
@@ -836,6 +858,39 @@ function useMessageComposer(
     draft.pendingCaretRef.current = prefix.length;
     draft.updateBody(prefix);
     updateMentionQuery(prefix, prefix.length);
+    draft.textareaRef.current?.focus();
+  }
+  function triggerDocumentReference() {
+    if (disabled || draft.submitting || voice.voiceMode.entered) return;
+    const current = draft.bodyRef.current;
+    const needsSpace = current.length > 0 && !/\s$/u.test(current);
+    const nextBody = `${current}${needsSpace ? " " : ""}@`;
+    const nextCaret = nextBody.length;
+    draft.pendingCaretRef.current = nextCaret;
+    draft.updateBody(nextBody);
+    updateMentionQuery(nextBody, nextCaret);
+    if (picker.availableMentionTabs.includes("docs")) {
+      picker.setMentionTab("docs");
+      picker.setMentionSelection(0);
+    }
+    draft.textareaRef.current?.focus();
+  }
+  function triggerTemplatesMenu() {
+    if (disabled || draft.submitting || voice.voiceMode.entered) return;
+    if (!draft.bodyRef.current.trim()) {
+      draft.pendingCaretRef.current = 1;
+      draft.updateBody("/");
+      updateMentionQuery("/", 1);
+    } else {
+      const current = draft.bodyRef.current;
+      const needsSpace = !/\s$/u.test(current);
+      const nextBody = `${current}${needsSpace ? " " : ""}/`;
+      const nextCaret = nextBody.length;
+      draft.pendingCaretRef.current = nextCaret;
+      draft.updateBody(nextBody);
+      updateMentionQuery(nextBody, nextCaret);
+    }
+    setPendingTemplatesOpen(true);
     draft.textareaRef.current?.focus();
   }
   const { handleKeyDown } = useComposerKeyDown({
@@ -1006,6 +1061,8 @@ function useMessageComposer(
     submitting: draft.submitting,
     textareaRef: draft.textareaRef,
     triggerCommandPrefix,
+    triggerDocumentReference,
+    triggerTemplatesMenu,
     editBody: handleEditBody,
     updateMentionQuery,
     voiceMode: voice.voiceMode,
@@ -1018,18 +1075,22 @@ type MessageComposerController = ReturnType<typeof useMessageComposer>;
 
 function MessageComposerView({
   agentPeek,
+  composerActiveChips,
   composerHeaderAddon,
   hasAgentMembers,
   modelSwitch,
+  renderPlusMenu,
   slashSectionLabel,
   toolbarAddon,
   controller,
 }: {
   agentPeek?: MessageComposerProps["agentPeek"];
+  composerActiveChips?: ReactNode;
   composerHeaderAddon?: ReactNode;
   controller: MessageComposerController;
   hasAgentMembers?: boolean;
   modelSwitch?: ReactNode;
+  renderPlusMenu?: MessageComposerProps["renderPlusMenu"];
   slashSectionLabel?: string;
   toolbarAddon?: ReactNode;
 }) {
@@ -1083,6 +1144,7 @@ function MessageComposerView({
   const effectiveAttachmentError =
     attachmentError ?? failedUploadMessage(selectedFiles, t);
   const compact =
+    !composerActiveChips &&
     !controller.blockQuote.quote &&
     documentContexts.length === 0 &&
     !rearview &&
@@ -1189,6 +1251,7 @@ function MessageComposerView({
             </Button>
           </div>
         ))}
+        {!voiceMode.entered ? composerActiveChips : null}
         <DocumentContextChips
           contexts={documentContexts}
           onOpen={onOpenDocumentContext}
@@ -1273,6 +1336,7 @@ function MessageComposerView({
         <ComposerSendControls
           controller={controller}
           modelSwitch={modelSwitch}
+          renderPlusMenu={renderPlusMenu}
           toolbarAddon={toolbarAddon}
         />
       </div>
@@ -1747,6 +1811,8 @@ function ComposerSendControls({
     setDeliveryMode,
     submitLabel,
     submitting,
+    triggerDocumentReference,
+    triggerTemplatesMenu,
     voiceHasMaterials,
     voiceMode,
     voiceModeEmpty,
@@ -1755,10 +1821,12 @@ function ComposerSendControls({
     voiceSessionActiveHere,
   },
   modelSwitch,
+  renderPlusMenu,
   toolbarAddon,
 }: {
   controller: MessageComposerController;
   modelSwitch?: ReactNode;
+  renderPlusMenu?: MessageComposerProps["renderPlusMenu"];
   toolbarAddon?: ReactNode;
 }) {
   const voicePolicy = useVoiceMediaPolicy(
@@ -1792,23 +1860,49 @@ function ComposerSendControls({
   const showDeliveryToggle = Boolean(
     deliveryMode !== undefined && hasDraftPayload,
   );
+  const toolbarDisabled = disabled || submitting || voiceMode.entered;
+  const usesUnifiedPlusMenu = Boolean(
+    renderPlusMenu && !submitLabel && !voiceMode.entered,
+  );
   const showExpandWritingButton = Boolean(
+    !usesUnifiedPlusMenu &&
     focusSheetEnabled &&
     (focusSheetState !== null ||
       body.includes("\n") ||
       body.length >= COMPOSER_EXPAND_WRITING_MIN_CHARS),
   );
   const showPromptOptimizeControls = Boolean(
+    !usesUnifiedPlusMenu &&
     promptOptimize.available &&
     (body.trim().length > 0 ||
       promptOptimize.optimizing ||
       promptOptimize.canUndo),
   );
+  const unifiedPlusMenu =
+    usesUnifiedPlusMenu && renderPlusMenu
+      ? renderPlusMenu({
+          disabled: toolbarDisabled,
+          expandWritingAvailable: Boolean(focusSheetEnabled),
+          onAttachFiles: () => fileInputRef.current?.click(),
+          onExpandWriting: openFocusSheet,
+          onOpenTemplates: triggerTemplatesMenu,
+          onReferenceDocument: triggerDocumentReference,
+          promptOptimize: {
+            available: promptOptimize.available,
+            canUndo: promptOptimize.canUndo,
+            disabled: promptOptimize.disabled,
+            hasDraft: promptOptimize.hasDraft,
+            onOptimize: promptOptimize.optimize,
+            onUndo: promptOptimize.undo,
+            optimizing: promptOptimize.optimizing,
+          },
+        })
+      : undefined;
   return (
     <ComposerToolbar
       attachmentEnabled={attachmentEnabled}
       deliveryMode={deliveryMode}
-      disabled={disabled || submitting || voiceMode.entered}
+      disabled={toolbarDisabled}
       fileInputRef={fileInputRef}
       focusSheetEnabled={showExpandWritingButton}
       onDeliveryModeChange={setDeliveryMode}
@@ -1823,6 +1917,7 @@ function ComposerSendControls({
           );
         void send(queueClick ? "queue" : undefined);
       }}
+      plusMenu={unifiedPlusMenu}
       promptOptimizeControls={
         showPromptOptimizeControls ? (
           <PromptOptimizeControls
@@ -2278,7 +2373,7 @@ function AttachmentError({
   if (!message) return null;
   return (
     <p
-      className="mb-2 border border-[var(--app-card-feedback-border)] bg-[var(--app-card-feedback-surface)] px-2.5 py-2 text-xs text-app-danger [overflow-wrap:anywhere] [border-radius:var(--app-control-radius-large)]"
+      className="mb-2 rounded-xl border border-(--app-status-danger-border) bg-(--app-status-danger-surface) px-2.5 py-2 text-xs text-app-danger [overflow-wrap:anywhere]"
       data-attachment-error-source={source}
       data-composer-attachment-error="true"
       role="alert"
@@ -2327,6 +2422,7 @@ function ComposerToolbar({
   onExpandWriting,
   onFilesChange,
   modelSwitch,
+  plusMenu,
   toolbarAddon,
   onSend,
   promptOptimizeControls,
@@ -2348,6 +2444,7 @@ function ComposerToolbar({
   onExpandWriting?: () => void;
   onFilesChange: (event: ChangeEvent<HTMLInputElement>) => void;
   modelSwitch?: ReactNode;
+  plusMenu?: ReactNode;
   toolbarAddon?: ReactNode;
   onSend: (event?: MouseEvent<HTMLButtonElement>) => void;
   promptOptimizeControls?: ReactNode;
@@ -2363,29 +2460,31 @@ function ComposerToolbar({
   const showAttach = attachmentEnabled && !voiceModeEntered;
   const showTools =
     !submitLabel && !voiceModeEntered && Boolean(modelSwitch || toolbarAddon);
-  const hasLeftTools = showAttach || showTools;
-  const leftToolbarFlexClass =
-    showTools && modelSwitch && toolbarAddon
-      ? "min-w-0 flex-1 basis-[min(100%,14rem)] sm:basis-auto sm:min-w-[min(100%,14rem)]"
-      : showTools && modelSwitch
-        ? "min-w-0 flex-1 basis-[min(100%,9.5rem)] sm:basis-auto sm:min-w-[min(100%,9.5rem)]"
-        : "min-w-0 max-w-full";
+  const hasLeftTools = showAttach || showTools || Boolean(plusMenu);
   return (
-    <div className="message-composer-toolbar mt-1.5 flex min-h-7 flex-wrap items-center justify-between gap-x-2 gap-y-2">
+    <div
+      className={cn(
+        "message-composer-toolbar mt-1.5 flex items-center justify-between gap-2",
+        voiceModeEntered ? "min-h-9 flex-wrap" : "h-9 min-h-9 flex-nowrap",
+      )}
+      data-single-row={!voiceModeEntered ? "true" : undefined}
+    >
       {hasLeftTools ? (
         <div
           className={cn(
-            "message-composer-toolbar-left flex flex-wrap items-center gap-x-1.5 gap-y-2 sm:gap-x-2",
-            leftToolbarFlexClass,
+            "message-composer-toolbar-left flex min-w-0 flex-nowrap items-center gap-1.5",
+            showTools && modelSwitch ? "flex-1" : "max-w-full",
           )}
         >
           {showAttach ? (
             <>
-              <ComposerAttachButton
-                attach={() => fileInputRef.current?.click()}
-                disabled={disabled}
-                tools={Boolean(toolbarAddon)}
-              />
+              {plusMenu ?? (
+                <ComposerAttachButton
+                  attach={() => fileInputRef.current?.click()}
+                  disabled={disabled}
+                  tools={Boolean(toolbarAddon)}
+                />
+              )}
               <input
                 aria-hidden="true"
                 aria-label={t(composerMessages.chooseAttachments)}
@@ -2398,13 +2497,18 @@ function ComposerToolbar({
                 type="file"
               />
             </>
-          ) : null}
+          ) : (
+            plusMenu
+          )}
           {showTools ? modelSwitch : null}
           {showTools ? toolbarAddon : null}
         </div>
       ) : null}
       <div
-        className={`message-composer-toolbar-right ml-auto flex max-w-full flex-wrap items-center justify-end gap-1.5 ${voiceModeEntered ? "min-w-0 flex-1" : "shrink-0"}`}
+        className={cn(
+          "message-composer-toolbar-right ml-auto flex max-w-full flex-nowrap items-center justify-end gap-1.5",
+          voiceModeEntered ? "min-w-0 flex-1" : "shrink-0",
+        )}
       >
         {submitLabel ? (
           <>
@@ -2448,295 +2552,6 @@ function ComposerToolbar({
       </div>
     </div>
   );
-}
-
-function AttachmentPreviews({
-  attachments,
-  onRemove,
-  onRetry,
-}: {
-  attachments: ComposerAttachment[];
-  onRemove: (attachment: ComposerAttachment) => void;
-  onRetry: (attachment: ComposerAttachment) => void;
-}) {
-  const t = useT();
-  if (!attachments.length) {
-    return null;
-  }
-
-  return (
-    <div
-      aria-label={t(composerMessages.pendingAttachments)}
-      className="workspace-scrollbar mb-2 flex min-w-0 items-center gap-2 overflow-x-auto px-1"
-      role="region"
-    >
-      {attachments.map((attachment) => (
-        <AttachmentPreview
-          attachment={attachment}
-          key={attachment.clientId}
-          onRemove={() => onRemove(attachment)}
-          onRetry={() => onRetry(attachment)}
-        />
-      ))}
-    </div>
-  );
-}
-
-function AttachmentPreview({
-  attachment,
-  onRemove,
-  onRetry,
-}: {
-  attachment: ComposerAttachment;
-  onRemove: () => void;
-  onRetry: () => void;
-}) {
-  const t = useT();
-  const failedErrorId = useId();
-  const mediaAnnotation = useOptionalMediaAnnotationHost();
-  const { file } = attachment;
-  const failedErrorText =
-    attachment.status === "failed"
-      ? t(composerMessages.fileError, {
-          error: attachment.error ?? t(composerMessages.uploadFailed),
-          name: file.name,
-        })
-      : undefined;
-  const [previewOpen, setPreviewOpen] = useState(false);
-  const [objectUrl, setObjectUrl] = useState<string>();
-  const isImage = file.type.startsWith("image/");
-  const isAudio = file.type.startsWith("audio/");
-  const isVideo = file.type.startsWith("video/");
-  const fileIcon = isAudio
-    ? FileAudioIcon
-    : isVideo
-      ? FileVideoIcon
-      : isImage
-        ? Image01Icon
-        : File01Icon;
-  const token = attachmentTokenPresentation(file);
-
-  useEffect(() => {
-    const nextUrl = URL.createObjectURL(file);
-    setObjectUrl(nextUrl);
-    return () => URL.revokeObjectURL(nextUrl);
-  }, [file]);
-
-  function download() {
-    if (!objectUrl) return;
-    const link = document.createElement("a");
-    link.download = file.name;
-    link.href = objectUrl;
-    link.click();
-  }
-
-  if (isImage && objectUrl && attachment.status === "ready") {
-    const handleAnnotatePending = mediaAnnotation?.canAnnotate
-      ? () => {
-          mediaAnnotation.openImageAnnotation({
-            filename: file.name,
-            replaceAttachmentClientId: attachment.clientId,
-            src: objectUrl,
-          });
-        }
-      : undefined;
-    return (
-      <div className="group flex h-10 shrink-0 items-stretch [@media(pointer:coarse)]:h-11">
-        <button
-          aria-label={t(composerMessages.previewFile, { name: file.name })}
-          className="block h-full overflow-hidden rounded-md border border-border focus-visible:outline-2 focus-visible:outline-app-focus"
-          onClick={() => setPreviewOpen(true)}
-          type="button"
-        >
-          {/* A portrait photo is far narrower than the remove control at this
-              row height, so the control keeps a slot of its own and the
-              thumbnail never grows narrower than one tappable square. */}
-          <img
-            alt=""
-            className="h-full w-auto min-w-10 max-w-none object-cover [@media(pointer:coarse)]:min-w-11"
-            src={objectUrl}
-          />
-        </button>
-        {handleAnnotatePending ? (
-          <button
-            aria-label={t(mediaAnnotationEntryMessages.annotateFile, {
-              name: file.name,
-            })}
-            className="ml-0.5 flex w-8 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-app-focus [@media(pointer:coarse)]:w-11"
-            data-testid="composer-pending-image-annotate"
-            data-voice-risk="never"
-            onClick={handleAnnotatePending}
-            title={t(mediaAnnotationEntryMessages.annotate)}
-            type="button"
-          >
-            <Icon icon={PencilEdit02Icon} size={14} />
-          </button>
-        ) : null}
-        <button
-          data-voice-risk="never"
-          aria-label={t(composerMessages.removeFile, { name: file.name })}
-          className="pointer-events-none ml-0.5 flex w-8 shrink-0 items-center justify-center rounded-md text-muted-foreground opacity-0 transition-opacity hover:bg-muted hover:text-foreground group-hover:pointer-events-auto group-hover:bg-muted/60 group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:bg-muted/60 group-focus-within:opacity-100 focus-visible:pointer-events-auto focus-visible:opacity-100 focus-visible:outline-2 focus-visible:outline-app-focus [@media(hover:none)]:pointer-events-auto [@media(hover:none)]:bg-muted/60 [@media(hover:none)]:opacity-100 [@media(pointer:coarse)]:w-11"
-          onClick={onRemove}
-          type="button"
-        >
-          <Icon icon={Cancel01Icon} size={14} />
-        </button>
-        {previewOpen ? (
-          <Suspense fallback={null}>
-            <LazyImageAttachmentDialog
-              file={file}
-              objectUrl={objectUrl}
-              onAnnotate={handleAnnotatePending}
-              onClose={() => setPreviewOpen(false)}
-            />
-          </Suspense>
-        ) : null}
-      </div>
-    );
-  }
-
-  return (
-    <div
-      className={`flex min-h-7 max-w-44 shrink-0 items-center overflow-hidden rounded-md pl-1.5 pr-0.5 py-0.5 font-(family-name:--app-header-font) text-[11px] font-medium leading-4 [@media(pointer:coarse)]:min-h-8 ${token.surface}`}
-      data-attachment-failed={
-        attachment.status === "failed" ? "true" : undefined
-      }
-      style={{
-        WebkitBackdropFilter: "blur(6px)",
-        backdropFilter: "blur(6px)",
-      }}
-    >
-      {attachment.status === "uploading" ? (
-        <span
-          aria-label={t(composerMessages.uploadingFile, { name: file.name })}
-          className="inline-flex size-4 shrink-0 animate-spin motion-reduce:animate-none"
-          role="status"
-        >
-          <Icon icon={Loading03Icon} size={16} />
-        </span>
-      ) : attachment.status === "failed" ? (
-        <Icon
-          icon={AlertCircleIcon}
-          className="size-4 shrink-0 text-app-danger"
-        />
-      ) : (
-        <Icon
-          className={`size-4 shrink-0 ${token.text}`}
-          icon={token.icon ?? fileIcon}
-        />
-      )}
-      {attachment.status === "uploading" ? (
-        <div className={`flex min-w-0 flex-1 items-center px-1 ${token.text}`}>
-          <span className="sr-only">
-            {t(composerMessages.uploadingPercent, {
-              percent: Math.round(attachment.progress * 100),
-            })}
-          </span>
-          <span className="min-w-0 flex-1 truncate">{file.name}</span>
-          <span className="shrink-0 tabular-nums">
-            {Math.round(attachment.progress * 100)}%
-          </span>
-        </div>
-      ) : attachment.status === "failed" ? (
-        <>
-          <button
-            aria-describedby={failedErrorId}
-            aria-label={t(composerMessages.retryUpload, { name: file.name })}
-            className="min-w-0 flex-1 truncate px-1 text-left text-app-danger focus-visible:outline-2 focus-visible:outline-app-focus"
-            onClick={onRetry}
-            title={failedErrorText}
-            type="button"
-          >
-            <span>{file.name}</span>
-            <span
-              data-attachment-inline-error="true"
-              style={{ display: "none" }}
-            >
-              {` · ${attachment.error ?? t(composerMessages.uploadFailed)}`}
-            </span>
-          </button>
-          <span className="sr-only" id={failedErrorId}>
-            {failedErrorText}
-          </span>
-        </>
-      ) : (
-        <button
-          aria-label={t(composerMessages.downloadFile, { name: file.name })}
-          className={`min-w-0 flex-1 truncate px-1 text-left focus-visible:outline-2 focus-visible:outline-app-focus ${token.text}`}
-          onClick={download}
-          type="button"
-        >
-          {file.name}
-        </button>
-      )}
-      <button
-        data-voice-risk="never"
-        aria-label={t(composerMessages.removeFile, { name: file.name })}
-        className="flex size-8 shrink-0 items-center justify-center rounded text-muted-foreground/70 hover:text-muted-foreground focus-visible:outline-2 focus-visible:outline-app-focus [@media(pointer:coarse)]:size-8"
-        onClick={onRemove}
-        type="button"
-      >
-        <Icon icon={Cancel01Icon} size={14} />
-      </button>
-    </div>
-  );
-}
-
-function attachmentTokenPresentation(file: File) {
-  const extension = file.name.split(".").pop()?.toLowerCase();
-  if (file.type === "application/pdf" || extension === "pdf") {
-    return {
-      icon: Pdf02Icon,
-      surface: "bg-[var(--composer-attachment-pdf-surface)]",
-      text: "text-[var(--composer-attachment-pdf-text)]",
-    };
-  }
-  if (
-    file.type.includes("javascript") ||
-    file.type.includes("json") ||
-    ["css", "html", "js", "jsx", "json", "md", "ts", "tsx"].includes(
-      extension ?? "",
-    )
-  ) {
-    return {
-      icon: FileCodeIcon,
-      surface: "bg-[var(--composer-attachment-code-surface)]",
-      text: "text-[var(--composer-attachment-code-text)]",
-    };
-  }
-  if (["key", "ppt", "pptx"].includes(extension ?? "")) {
-    return {
-      icon: Ppt02Icon,
-      surface: "bg-[var(--composer-attachment-presentation-surface)]",
-      text: "text-[var(--composer-attachment-presentation-text)]",
-    };
-  }
-  if (["doc", "docx", "rtf", "txt"].includes(extension ?? "")) {
-    return {
-      icon: Doc02Icon,
-      surface: "bg-[var(--composer-attachment-document-surface)]",
-      text: "text-[var(--composer-attachment-document-text)]",
-    };
-  }
-  if (["csv", "xls", "xlsx"].includes(extension ?? "")) {
-    return {
-      icon: FileSpreadsheetIcon,
-      surface: "bg-[var(--composer-attachment-sheet-surface)]",
-      text: "text-[var(--composer-attachment-sheet-text)]",
-    };
-  }
-  if (["7z", "gz", "rar", "tar", "zip"].includes(extension ?? "")) {
-    return {
-      icon: FileZipIcon,
-      surface: "bg-[var(--composer-attachment-compressed-surface)]",
-      text: "text-[var(--composer-attachment-compressed-text)]",
-    };
-  }
-  return {
-    icon: undefined,
-    surface: "bg-[var(--composer-attachment-universal-surface)]",
-    text: "text-[var(--composer-attachment-universal-text)]",
-  };
 }
 
 /** Starts the next Docs page about two rows before the list runs out. */
@@ -3041,7 +2856,7 @@ function MentionMenu({
       >
         <div
           aria-label={t(composerMessages.mentionPicker)}
-          className="workspace-scrollbar min-h-0 flex-1 overflow-y-auto p-[6px]"
+          className="workspace-scrollbar min-h-0 flex-1 overflow-y-auto p-1.5"
           id={listId}
           onScroll={(event) => {
             const list = event.currentTarget;

@@ -5,6 +5,7 @@ import { roomListMessages } from "./room-list.messages";
 // before their assertions; production E2E covers delayed panel code loading.
 import "./task-sidebar/room-task-sidebar";
 import {
+  cleanup,
   fireEvent,
   render,
   screen,
@@ -259,7 +260,7 @@ describe("RoomSurface command availability", () => {
     }
   });
 
-  it("keeps Watch visible beside compact actions while the Room is working", async () => {
+  it("houses Watch and Steer inside the overflow menu on compact headers while enforcing the 3+1 right control cap", async () => {
     const geometry = mockRoomHeaderWidth(320);
     try {
       const runtime = surfaceRuntime();
@@ -269,9 +270,13 @@ describe("RoomSurface command availability", () => {
       }));
       await renderRoomSurface("room-all", "", runtime);
       const header = await screen.findByRole("banner");
+      await screen.findByTestId("room-header-task-sidebar-toggle");
+      const rightControls = within(header).getByTestId(
+        "room-header-right-controls",
+      );
       expect(
-        await within(header).findByRole("link", { name: "Watch the work" }),
-      ).toHaveAttribute("href", "/t/tenant-northstar/rooms/room-all/working");
+        within(rightControls).getAllByRole("button").length,
+      ).toBeLessThanOrEqual(4);
       expect(
         within(header).queryByRole("button", { name: "Search this Room" }),
       ).not.toBeInTheDocument();
@@ -280,6 +285,9 @@ describe("RoomSurface command availability", () => {
           name: translate(roomListMessages.moreActions, { name: "all" }),
         }),
       );
+      expect(
+        screen.getByRole("menuitem", { name: "Watch the work" }),
+      ).toBeEnabled();
       expect(
         screen.getByRole("menuitem", { name: /^Steer this run/ }),
       ).toBeEnabled();
@@ -641,24 +649,23 @@ describe("RoomSurface command availability", () => {
     expect(more).toHaveFocus();
   });
 
-  it("keeps Watch visible and offers Steer in the menu only while this Room is working", async () => {
+  it("offers Watch and Steer inside the overflow menu only while this Room is working", async () => {
     const runtime = surfaceRuntime();
     runtime.server.on("GET", "/v0/tenants/{tenantId}/room-activity", () => ({
       failed_room_ids: [],
       running_room_ids: ["room-all"],
     }));
     const router = await renderRoomSurface("room-all", "", runtime);
-    const watch = await screen.findByRole("link", { name: "Watch the work" });
-    expect(watch).toHaveAttribute(
-      "href",
-      "/t/tenant-northstar/rooms/room-all/working",
-    );
-    expect(watch).toHaveAttribute("title", "Watch the work");
+    await screen.findByTestId("room-header-task-sidebar-toggle");
+    expect(screen.queryByRole("link", { name: "Watch the work" })).toBeNull();
     fireEvent.click(
       screen.getByRole("button", {
         name: translate(roomListMessages.moreActions, { name: "all" }),
       }),
     );
+    expect(
+      await screen.findByRole("menuitem", { name: "Watch the work" }),
+    ).toBeEnabled();
     const steerItem = await screen.findByRole("menuitem", {
       name: /^Steer this run/,
     });
@@ -673,8 +680,18 @@ describe("RoomSurface command availability", () => {
     );
   });
 
-  it("converges direct Agent overflow menu to 3 non-duplicated sectioned items, keeps Copy link before lifecycle, and routes Agent actions to the identity capsule", async () => {
+  it("converges direct Agent overflow menu to 3 non-duplicated sectioned items, keeps Copy link before lifecycle, and enforces <= 4 top-level header right controls", async () => {
     await renderRoomSurface("room-dm-codex");
+    const rightControls = await screen.findByTestId(
+      "room-header-right-controls",
+    );
+    const visibleTopLevelControls = Array.from(rightControls.children).filter(
+      (child) =>
+        child.tagName === "BUTTON" ||
+        child.getAttribute("data-testid") === "side-chat-split-button" ||
+        child.querySelector(":scope > button") !== null,
+    );
+    expect(visibleTopLevelControls.length).toBeLessThanOrEqual(4);
     fireEvent.click(
       await screen.findByRole("button", {
         name: translate(roomListMessages.moreActions, { name: "Codex" }),
@@ -974,7 +991,7 @@ describe("RoomSurface command availability", () => {
       await screen.findByRole("heading", { name: "Renamed Codex" }),
     ).toBeVisible();
 
-    expect(screen.getByRole("button", { name: "Archive Room" })).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Archive Room" })).toBeNull();
     fireEvent.click(
       screen.getByRole("button", {
         name: translate(roomListMessages.moreActions, {
@@ -982,6 +999,9 @@ describe("RoomSurface command availability", () => {
         }),
       }),
     );
+    expect(
+      screen.getByRole("menuitem", { name: /^Archive this Room/ }),
+    ).toBeVisible();
     fireEvent.click(
       screen.getByRole("menuitem", { name: "Delete this Room…" }),
     );
@@ -2519,6 +2539,89 @@ describe("RoomSurface command availability", () => {
     } finally {
       sideView.unmount();
       sideRouter.dispose();
+    }
+  });
+
+  it("keeps Pinned messages hidden when empty, surfaces the header trigger on desktop when pins exist, and folds it into More on compact headers", async () => {
+    const pinnedMessage: TeamHubMessage = {
+      attachments: [],
+      author: {
+        display_name: "Jenny",
+        id: "actor-jenny",
+        kind: "human",
+        tenant_id: "tenant-northstar",
+      },
+      created_at: "2026-10-10T08:00:00.000Z",
+      id: "msg-pinned-1",
+      message_kind: "conversation",
+      raw_message: "Release checklist is pinned.",
+      room_id: "room-all",
+      room_seq: 1,
+      segments: [{ content: "Release checklist is pinned.", type: "text" }],
+      tenant_id: "tenant-northstar",
+    };
+
+    const desktopGeometry = mockRoomHeaderWidth(900);
+    try {
+      const runtime = surfaceRuntime();
+      runtime.server.on("GET", "/v0/rooms/{roomId}/pins", () => ({
+        items: [
+          {
+            message: pinnedMessage,
+            pinned_at: "2026-10-10T08:00:00.000Z",
+            pinned_by_actor_id: "actor-jenny",
+          },
+        ],
+      }));
+      await renderRoomSurface("room-all", "", runtime);
+      expect(
+        await screen.findByTestId("pinned-messages-count"),
+      ).toHaveTextContent("1");
+      expect(
+        screen.getByRole("button", { name: "Pinned messages" }),
+      ).toBeVisible();
+      fireEvent.click(
+        screen.getByRole("button", {
+          name: translate(roomListMessages.moreActions, { name: "all" }),
+        }),
+      );
+      expect(
+        screen.queryByRole("menuitem", { name: "Pinned messages (1)" }),
+      ).toBeNull();
+    } finally {
+      desktopGeometry.mockRestore();
+    }
+
+    cleanup();
+    const compactGeometry = mockRoomHeaderWidth(320);
+    try {
+      const runtime = surfaceRuntime();
+      runtime.server.on("GET", "/v0/rooms/{roomId}/pins", () => ({
+        items: [
+          {
+            message: pinnedMessage,
+            pinned_at: "2026-10-10T08:00:00.000Z",
+            pinned_by_actor_id: "actor-jenny",
+          },
+        ],
+      }));
+      await renderRoomSurface("room-all", "", runtime);
+      const header = await screen.findByRole("banner");
+      await waitFor(() => {
+        expect(
+          within(header).queryByRole("button", { name: "Pinned messages" }),
+        ).toBeNull();
+      });
+      fireEvent.click(
+        within(header).getByRole("button", {
+          name: translate(roomListMessages.moreActions, { name: "all" }),
+        }),
+      );
+      expect(
+        await screen.findByRole("menuitem", { name: "Pinned messages (1)" }),
+      ).toBeVisible();
+    } finally {
+      compactGeometry.mockRestore();
     }
   });
 });

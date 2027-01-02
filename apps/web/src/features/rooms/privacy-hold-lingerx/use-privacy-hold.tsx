@@ -23,6 +23,7 @@ export function usePrivacyHold({
   members,
   hasDraft,
   composer,
+  embeddedBanner = false,
   onDismiss,
 }: {
   accountId: string;
@@ -35,6 +36,7 @@ export function usePrivacyHold({
   members: readonly TeamHubRoomMember[];
   hasDraft: boolean;
   composer: RefObject<MessageComposerHandle | null>;
+  embeddedBanner?: boolean;
   onDismiss: (action: "edit" | "cancel") => void;
 }) {
   const client = useQueryClient();
@@ -170,6 +172,7 @@ export function usePrivacyHold({
       <PrivacyBanner
         name={gate.name}
         disabled={gate.awaiting.size > 0}
+        embedded={embeddedBanner}
         onContinue={() => finish("send")}
         onEdit={() => finish("edit")}
         onCancel={() => finish("cancel")}

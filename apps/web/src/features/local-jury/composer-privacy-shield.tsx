@@ -12,8 +12,10 @@ import { useQuery } from "@tanstack/react-query";
 import {
   type CSSProperties,
   useCallback,
+  type Ref,
   useEffect,
   useId,
+  useImperativeHandle,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -94,6 +96,15 @@ import {
   type VolatileAirlockMessageRecord,
 } from "./volatile-airlock-store";
 
+import {
+  computeComposerPrivacyShieldStatus,
+  computePrivacyPopoverPosition,
+  type ComposerPrivacyShieldHandle,
+  type ComposerPrivacyShieldStatus,
+} from "./composer-privacy-shield-status";
+
+export type { ComposerPrivacyShieldStatus };
+
 export interface ComposerPrivacyShieldProps {
   readonly tenantId: string;
   readonly roomId: string;
@@ -101,6 +112,8 @@ export interface ComposerPrivacyShieldProps {
   readonly agentWorking?: boolean;
   readonly directAgentRuntime?: TeamHubTenantAgent["runtime"];
   readonly teamHubClient?: TeamHubClient;
+  readonly hideTrigger?: boolean;
+  readonly ref?: Ref<ComposerPrivacyShieldHandle>;
   readonly onReplaceDraftBody?: (nextBody: string) => void;
   readonly onOpenJury?: (seedTopic?: string) => void;
   readonly onOverviewSync?: (
@@ -115,6 +128,7 @@ export interface ComposerPrivacyShieldProps {
         ) => AirlockRedactionPreview)
       | null,
   ) => void;
+  readonly onStatusSync?: (status: ComposerPrivacyShieldStatus) => void;
   /** Optional injected client, computer ID, or channel override for tests. */
   readonly client?: PrivacyRouterClient;
   readonly computerId?: string;
@@ -586,10 +600,13 @@ export function ComposerPrivacyShield({
   computerId: computerIdProp,
   directAgentRuntime,
   draftBody,
+  hideTrigger = false,
   onChannelSync,
   onDraftCheckerSync,
   onOverviewSync,
   onReplaceDraftBody,
+  onStatusSync,
+  ref,
   roomId,
   teamHubClient,
   tenantId,
@@ -599,6 +616,7 @@ export function ComposerPrivacyShield({
   const containerRef = useRef<HTMLDivElement>(null);
   const popoverRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
+  const previousFocusRef = useRef<HTMLElement | null>(null);
 
   const [open, setOpen] = useState(false);
   const [popoverStyle, setPopoverStyle] = useState<CSSProperties | undefined>(
@@ -712,6 +730,19 @@ export function ComposerPrivacyShield({
   );
 
   const overview = overviewQuery.data;
+  useImperativeHandle(
+    ref,
+    () => ({
+      toggleOpen: () => {
+        if (!computerId || !overview) return;
+        if (!open && document.activeElement instanceof HTMLElement) {
+          previousFocusRef.current = document.activeElement;
+        }
+        setOpen(!open);
+      },
+    }),
+    [computerId, open, overview],
+  );
   useEffect(() => {
     onOverviewSync?.(overview);
   }, [onOverviewSync, overview]);
@@ -770,6 +801,18 @@ export function ComposerPrivacyShield({
   );
 
   useEffect(() => {
+    if (!onStatusSync) return;
+    onStatusSync(
+      computeComposerPrivacyShieldStatus({
+        channel,
+        draftPreview,
+        overview,
+        t,
+      }),
+    );
+  }, [channel, draftPreview, onStatusSync, overview, t]);
+
+  useEffect(() => {
     if (!open) return;
 
     function handleKeyDown(event: KeyboardEvent) {
@@ -778,7 +821,16 @@ export function ComposerPrivacyShield({
       if (event.key === "Escape" && !event.defaultPrevented) {
         event.preventDefault();
         setOpen(false);
-        triggerRef.current?.focus();
+        const focusTarget =
+          triggerRef.current ??
+          (previousFocusRef.current?.isConnected
+            ? previousFocusRef.current
+            : containerRef.current
+                ?.closest(".message-composer-box")
+                ?.querySelector<HTMLElement>(
+                  "[data-testid='composer-plus-menu-trigger']",
+                ));
+        focusTarget?.focus();
       }
     }
 
@@ -789,7 +841,11 @@ export function ComposerPrivacyShield({
         target instanceof Node &&
         containerRef.current &&
         !containerRef.current.contains(target) &&
-        !(target instanceof Element && target.closest("[data-select-portal]"))
+        !(
+          target instanceof Element &&
+          (target.closest("[data-select-portal]") ||
+            target.closest("[data-testid='composer-active-privacy-chip']"))
+        )
       ) {
         setOpen(false);
       }
@@ -810,42 +866,9 @@ export function ComposerPrivacyShield({
     }
 
     function updatePosition() {
-      if (typeof window === "undefined" || window.innerWidth < 640) {
-        setPopoverStyle(undefined);
-        return;
-      }
       const container = containerRef.current;
-      const popover = popoverRef.current;
-      if (!container || !popover) return;
-      const containerRect = container.getBoundingClientRect();
-      if (containerRect.width === 0 && containerRect.height === 0) {
-        return;
-      }
-      const viewportMargin = 16;
-      const boundaryEl = container.closest<HTMLElement>(
-        ".message-composer-box, .room-chat-column",
-      );
-      const boundaryRect = boundaryEl?.getBoundingClientRect();
-      const activeBoundary =
-        boundaryRect && boundaryRect.width > 0 ? boundaryRect : undefined;
-      const minLeft = activeBoundary
-        ? Math.max(viewportMargin, activeBoundary.left)
-        : viewportMargin;
-      const maxRight = activeBoundary
-        ? Math.min(window.innerWidth - viewportMargin, activeBoundary.right)
-        : window.innerWidth - viewportMargin;
-      const availableWidth = Math.max(240, maxRight - minLeft);
-      const targetWidth = Math.min(368, availableWidth);
-      const clampedLeft = Math.max(
-        minLeft,
-        Math.min(containerRect.left, maxRight - targetWidth),
-      );
-      const offsetLeft = Math.round(clampedLeft - containerRect.left);
-      setPopoverStyle({
-        left: `${String(offsetLeft)}px`,
-        width: `${String(Math.round(targetWidth))}px`,
-        maxWidth: `${String(Math.round(availableWidth))}px`,
-      });
+      if (!container || !popoverRef.current) return;
+      setPopoverStyle(computePrivacyPopoverPosition(container, hideTrigger));
     }
 
     updatePosition();
@@ -853,7 +876,7 @@ export function ComposerPrivacyShield({
     return () => {
       window.removeEventListener("resize", updatePosition);
     };
-  }, [open]);
+  }, [hideTrigger, open]);
 
   if (!computerId || !overview) {
     return null;
@@ -895,7 +918,7 @@ export function ComposerPrivacyShield({
     hasDanger || hasDirectDraftWarning || hasProtectedDraftMatch;
   const isExpanded = hasActiveSignal || isPausedOnProtected;
 
-  if (!open && !hasActiveSignal) {
+  if (!open && (hideTrigger || !hasActiveSignal)) {
     return null;
   }
 
@@ -1144,51 +1167,56 @@ export function ComposerPrivacyShield({
 
   return (
     <div
-      className="relative inline-flex max-w-full shrink-0"
+      className={cn(
+        "relative inline-flex max-w-full shrink-0",
+        hideTrigger && "size-0",
+      )}
       ref={containerRef}
     >
-      <button
-        aria-controls={open ? dialogId : undefined}
-        aria-expanded={open}
-        aria-haspopup="dialog"
-        aria-label={t(m.shieldTriggerAria)}
-        className={cn(
-          "inline-flex h-7 max-w-full items-center justify-center rounded-full text-[11px] font-medium whitespace-nowrap transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-          isExpanded
-            ? cn(
-                "gap-1.5 border px-2",
-                hasDanger
-                  ? "border-(--app-status-danger-border) bg-(--app-status-danger-surface) text-(--app-status-danger-text)"
-                  : hasDirectDraftWarning
-                    ? "border-(--app-status-warning-border) bg-(--app-status-warning-surface) text-(--app-status-warning-text)"
-                    : isPausedOnProtected
-                      ? "border-border bg-muted/60 text-app-muted hover:text-app-ink"
-                      : "border-(--app-status-success-border) bg-(--app-status-success-surface) text-(--app-status-success-text)",
-              )
-            : cn(
-                "w-7 border-0 bg-transparent hover:bg-muted/70",
-                open && "bg-muted/80",
-                isDirect
-                  ? "text-app-muted/75 hover:text-app-ink"
-                  : isLocal
-                    ? "text-app-muted/85 hover:text-app-ink"
-                    : "text-(--app-status-success-text)/80 hover:text-(--app-status-success-text)",
-              ),
-        )}
-        data-composer-privacy-shield-state={
-          isExpanded ? "active" : isDirect ? "ambient-direct" : "ambient"
-        }
-        data-composer-privacy-shield-trigger="true"
-        onClick={() => setOpen((current) => !current)}
-        ref={triggerRef}
-        title={triggerTooltip}
-        type="button"
-      >
-        <Icon className="shrink-0" icon={triggerIcon} size={14} />
-        {triggerLabelText ? (
-          <span className="truncate tabular-nums">{triggerLabelText}</span>
-        ) : null}
-      </button>
+      {!hideTrigger ? (
+        <button
+          aria-controls={open ? dialogId : undefined}
+          aria-expanded={open}
+          aria-haspopup="dialog"
+          aria-label={t(m.shieldTriggerAria)}
+          className={cn(
+            "inline-flex h-7 max-w-full items-center justify-center rounded-full text-[11px] font-medium whitespace-nowrap transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+            isExpanded
+              ? cn(
+                  "gap-1.5 border px-2",
+                  hasDanger
+                    ? "border-(--app-status-danger-border) bg-(--app-status-danger-surface) text-(--app-status-danger-text)"
+                    : hasDirectDraftWarning
+                      ? "border-(--app-status-warning-border) bg-(--app-status-warning-surface) text-(--app-status-warning-text)"
+                      : isPausedOnProtected
+                        ? "border-border bg-muted/60 text-app-muted hover:text-app-ink"
+                        : "border-(--app-status-success-border) bg-(--app-status-success-surface) text-(--app-status-success-text)",
+                )
+              : cn(
+                  "w-7 border-0 bg-transparent hover:bg-muted/70",
+                  open && "bg-muted/80",
+                  isDirect
+                    ? "text-app-muted/75 hover:text-app-ink"
+                    : isLocal
+                      ? "text-app-muted/85 hover:text-app-ink"
+                      : "text-(--app-status-success-text)/80 hover:text-(--app-status-success-text)",
+                ),
+          )}
+          data-composer-privacy-shield-state={
+            isExpanded ? "active" : isDirect ? "ambient-direct" : "ambient"
+          }
+          data-composer-privacy-shield-trigger="true"
+          onClick={() => setOpen((current) => !current)}
+          ref={triggerRef}
+          title={triggerTooltip}
+          type="button"
+        >
+          <Icon className="shrink-0" icon={triggerIcon} size={14} />
+          {triggerLabelText ? (
+            <span className="truncate tabular-nums">{triggerLabelText}</span>
+          ) : null}
+        </button>
+      ) : null}
 
       {open ? (
         <div

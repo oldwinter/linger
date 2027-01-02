@@ -7,25 +7,39 @@ import { composerMessages } from "./composer.messages";
 
 interface RoomChatComposerNoticesProps {
   agentDirectoryError: boolean;
+  dismissed?: boolean;
   errorKey?: number;
+  onDismiss?: () => void;
   onRetryAgents: () => void;
 }
 
 export function RoomChatComposerNotices({
   agentDirectoryError,
+  dismissed,
   errorKey = 0,
+  onDismiss,
   onRetryAgents,
 }: RoomChatComposerNoticesProps) {
   const t = useT();
-  const [dismissedKey, setDismissedKey] = useState<number | undefined>();
-  if (!agentDirectoryError && dismissedKey !== undefined) {
-    setDismissedKey(undefined);
+  const [localDismissedKey, setLocalDismissedKey] = useState<
+    number | undefined
+  >();
+  if (!agentDirectoryError && localDismissedKey !== undefined) {
+    setLocalDismissedKey(undefined);
   }
-  if (!agentDirectoryError || dismissedKey === errorKey) return null;
+  const isDismissed =
+    dismissed !== undefined ? dismissed : localDismissedKey === errorKey;
+  if (!agentDirectoryError || isDismissed) return null;
   return (
     <ChatComposerNotice
       action={<ChatNoticeRetryButton onClick={onRetryAgents} />}
-      onDismiss={() => setDismissedKey(errorKey)}
+      onDismiss={() => {
+        if (onDismiss) {
+          onDismiss();
+        } else {
+          setLocalDismissedKey(errorKey);
+        }
+      }}
       role="alert"
       tone="danger"
     >

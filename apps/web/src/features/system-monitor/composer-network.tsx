@@ -67,8 +67,22 @@ export default function ComposerNetwork({
   const onboarding = useOptionalOnboardingLx();
   const toggle = useRef<HTMLButtonElement>(null);
   const [open, setOpen] = useState(false);
+  const [isOffline, setIsOffline] = useState(
+    () => typeof navigator !== "undefined" && navigator.onLine === false,
+  );
   const [standaloneAudit, setStandaloneAudit] =
     useState<DesktopOnboardingLxInstallAudit | null>(null);
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const handleOnline = () => setIsOffline(false);
+    const handleOffline = () => setIsOffline(true);
+    window.addEventListener("online", handleOnline);
+    window.addEventListener("offline", handleOffline);
+    return () => {
+      window.removeEventListener("online", handleOnline);
+      window.removeEventListener("offline", handleOffline);
+    };
+  }, []);
   const id = useId();
   const selection = { room, turn };
   const activity = useActivity(client, tenantId, {
@@ -147,7 +161,13 @@ export default function ComposerNetwork({
               ? t(m.localModel)
               : t(coverage);
 
+  const activelySearching = Boolean(
+    recentOffDevice &&
+    (recentOffDevice.kind === "search" || recentOffDevice.kind === "web"),
+  );
   const hasNetworkAlert = Boolean(
+    isOffline ||
+    activelySearching ||
     pending ||
     otherPending ||
     activity.query.isError ||
