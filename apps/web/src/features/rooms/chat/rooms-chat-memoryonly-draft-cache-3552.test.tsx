@@ -833,8 +833,12 @@ describe("rooms/chat memoryOnly isolation and streaming draft/queue cache", () =
         expect(await screen.findByTestId("probe-room-id")).toHaveTextContent(
           roomId,
         );
+        await waitFor(() => {
+          expect(queryClient.isFetching()).toBe(0);
+        });
         await act(async () => {
-          await new Promise((resolve) => setTimeout(resolve, 25));
+          await Promise.resolve();
+          await Promise.resolve();
         });
 
         expect(
