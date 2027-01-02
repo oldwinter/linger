@@ -1,17 +1,16 @@
 import { useMutation, type QueryClient } from "@tanstack/react-query";
 import { useRef } from "react";
 
-import { isPlainRecord } from "@/lib/payload-records";
-
 import { invalidateCompanionQueries } from "../companion-queries";
-import type {
-  DesktopRelayChainBridge,
-  RelayChainAddInput,
-  RelayChainFailureCode,
-  RelayChainResult,
-  RelayChainSelectionPolicy,
-  RelayChainSnapshot,
-  RelayChainUpdateEndpointInput,
+import {
+  normalizeRelayChainResult,
+  type DesktopRelayChainBridge,
+  type RelayChainAddInput,
+  type RelayChainFailureCode,
+  type RelayChainResult,
+  type RelayChainSelectionPolicy,
+  type RelayChainSnapshot,
+  type RelayChainUpdateEndpointInput,
 } from "./relay-chain-bridge";
 
 interface ApplyResultCallbacks {
@@ -34,24 +33,23 @@ interface ApplyResultOptions {
   readonly successNotice?: string;
 }
 
+interface SequencedRelayChainResult {
+  readonly res: RelayChainResult;
+  readonly seq: number;
+}
+
 function applyRelayChainMutationResult(
   rawResult: unknown,
   callbacks: ApplyResultCallbacks,
   options?: ApplyResultOptions,
 ) {
-  const result = isPlainRecord(rawResult)
-    ? (rawResult as unknown as RelayChainResult)
-    : undefined;
-  if (!result || result.ok !== true || !isPlainRecord(result.snapshot)) {
-    const reason: RelayChainFailureCode =
-      result && result.ok === false && typeof result.reason === "string"
-        ? result.reason
-        : "unavailable";
+  const result = normalizeRelayChainResult(rawResult);
+  if (!result.ok) {
     if (options?.closeDialog) {
-      callbacks.onDialogError(reason);
+      callbacks.onDialogError(result.reason);
     } else {
       callbacks.onNotice(undefined);
-      callbacks.onProblem(reason);
+      callbacks.onProblem(result.reason);
     }
     callbacks.clearPendingConfirm();
     void callbacks.refetchChain();
@@ -97,6 +95,7 @@ function runWithSyncLock(
 
 function useBridgeMutation<TInput>(
   bridge: DesktopRelayChainBridge | undefined,
+  seqRef: { readonly current: number },
   invoke: (
     active: DesktopRelayChainBridge,
     input: TInput,
@@ -104,12 +103,15 @@ function useBridgeMutation<TInput>(
   handlers: {
     readonly onError: () => void;
     readonly onSettled: () => void;
-    readonly onSuccess: (res: RelayChainResult) => void;
+    readonly onSuccess: (outcome: SequencedRelayChainResult) => void;
   },
 ) {
   return useMutation({
-    mutationFn: (input: TInput) =>
-      callRelayChainBridge(bridge, (b) => invoke(b, input)),
+    mutationFn: async (input: TInput): Promise<SequencedRelayChainResult> => {
+      const seq = seqRef.current;
+      const res = await callRelayChainBridge(bridge, (b) => invoke(b, input));
+      return { res, seq };
+    },
     onSuccess: handlers.onSuccess,
     onError: handlers.onError,
     onSettled: handlers.onSettled,
@@ -123,7 +125,11 @@ export interface UseRelayChainMutationsParams extends ApplyResultCallbacks {
   readonly updateSuccessNotice: string;
 }
 
-function useRelayProbeMutation(params: UseRelayChainMutationsParams) {
+function useRelayProbeMutation(
+  params: UseRelayChainMutationsParams,
+  mutationSeqRef: { readonly current: number },
+  mutationLockRef: { readonly current: boolean },
+) {
   const {
     airGapped,
     bridge,
@@ -133,13 +139,29 @@ function useRelayProbeMutation(params: UseRelayChainMutationsParams) {
     snapshot,
   } = params;
   const probeLockRef = useRef(false);
-  const probeMutation = useBridgeMutation(bridge, (b) => b.probe(), {
-    onError: () => onProblem("unavailable"),
-    onSettled: () => {
-      probeLockRef.current = false;
+  const probeStartSeqRef = useRef(0);
+  const probeMutation = useBridgeMutation(
+    bridge,
+    probeStartSeqRef,
+    (b) => b.probe(),
+    {
+      onError: () => {
+        if (
+          probeStartSeqRef.current === mutationSeqRef.current &&
+          !mutationLockRef.current
+        ) {
+          onProblem("unavailable");
+        }
+      },
+      onSettled: () => {
+        probeLockRef.current = false;
+      },
+      onSuccess: ({ res, seq }) => {
+        if (seq !== mutationSeqRef.current || mutationLockRef.current) return;
+        applyRelayChainMutationResult(res, params);
+      },
     },
-    onSuccess: (res) => applyRelayChainMutationResult(res, params),
-  });
+  );
   const canProbe = Boolean(
     bridge &&
     snapshot &&
@@ -153,7 +175,10 @@ function useRelayProbeMutation(params: UseRelayChainMutationsParams) {
       runWithSyncLock(
         probeLockRef,
         canProbe,
-        () => probeMutation.mutate(undefined),
+        () => {
+          probeStartSeqRef.current = mutationSeqRef.current;
+          probeMutation.mutate(undefined);
+        },
         () => {
           clearPendingConfirm();
           onNotice(undefined);
@@ -172,9 +197,19 @@ export function useRelayChainMutations(params: UseRelayChainMutationsParams) {
     snapshot,
   } = params;
   const mutationLockRef = useRef(false);
-  const probe = useRelayProbeMutation(params);
+  const mutationSeqRef = useRef(0);
+  const probe = useRelayProbeMutation(params, mutationSeqRef, mutationLockRef);
 
+  const applySequenced = (
+    { res, seq }: SequencedRelayChainResult,
+    options?: ApplyResultOptions,
+  ) => {
+    if (seq !== mutationSeqRef.current) return;
+    mutationSeqRef.current += 1;
+    applyRelayChainMutationResult(res, params, options);
+  };
   const failMutation = () => {
+    mutationSeqRef.current += 1;
     onNotice(undefined);
     onProblem("unavailable");
   };
@@ -184,21 +219,21 @@ export function useRelayChainMutations(params: UseRelayChainMutationsParams) {
   const defaultHandlers = {
     onError: failMutation,
     onSettled: releaseMutationLock,
-    onSuccess: (res: RelayChainResult) =>
-      applyRelayChainMutationResult(res, params),
+    onSuccess: (outcome: SequencedRelayChainResult) => applySequenced(outcome),
   };
 
   const addMutation = useBridgeMutation(
     bridge,
+    mutationSeqRef,
     (b, input: RelayChainAddInput) => b.add(input),
     {
       ...defaultHandlers,
-      onSuccess: (res) =>
-        applyRelayChainMutationResult(res, params, { clearForm: true }),
+      onSuccess: (outcome) => applySequenced(outcome, { clearForm: true }),
     },
   );
   const removeMutation = useBridgeMutation(
     bridge,
+    mutationSeqRef,
     (b, id: string) => b.remove({ id }),
     {
       ...defaultHandlers,
@@ -210,28 +245,35 @@ export function useRelayChainMutations(params: UseRelayChainMutationsParams) {
   );
   const toggleMutation = useBridgeMutation(
     bridge,
+    mutationSeqRef,
     (b, input: { readonly id: string; readonly enabled: boolean }) =>
       b.setEnabled(input),
     defaultHandlers,
   );
   const reorderMutation = useBridgeMutation(
     bridge,
+    mutationSeqRef,
     (b, ids: readonly string[]) => b.reorder({ ids }),
     defaultHandlers,
   );
   const policyMutation = useBridgeMutation(
     bridge,
+    mutationSeqRef,
     (b, policy: RelayChainSelectionPolicy) => b.setPolicy({ policy }),
     defaultHandlers,
   );
   const updateEndpointMutation = useBridgeMutation(
     bridge,
+    mutationSeqRef,
     (b, input: RelayChainUpdateEndpointInput) => b.updateEndpoint(input),
     {
-      onError: () => params.onDialogError("unavailable"),
+      onError: () => {
+        mutationSeqRef.current += 1;
+        params.onDialogError("unavailable");
+      },
       onSettled: releaseMutationLock,
-      onSuccess: (res) =>
-        applyRelayChainMutationResult(res, params, {
+      onSuccess: (outcome) =>
+        applySequenced(outcome, {
           closeDialog: true,
           successNotice: params.updateSuccessNotice,
         }),
@@ -248,7 +290,15 @@ export function useRelayChainMutations(params: UseRelayChainMutationsParams) {
     updateEndpointMutation.isPending;
   const canMutate = Boolean(bridge && snapshot && !busy && !airGapped);
   const lock = (invoke: () => void, before?: () => void) =>
-    runWithSyncLock(mutationLockRef, canMutate, invoke, before);
+    runWithSyncLock(
+      mutationLockRef,
+      canMutate,
+      () => {
+        mutationSeqRef.current += 1;
+        invoke();
+      },
+      before,
+    );
 
   return {
     addPending: addMutation.isPending,

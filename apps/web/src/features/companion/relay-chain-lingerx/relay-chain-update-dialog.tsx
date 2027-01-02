@@ -1,10 +1,14 @@
 import { Shield01Icon } from "@hugeicons/core-free-icons";
-import { useId, useState } from "react";
+import { Fragment, useId, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { FormFeedback } from "@/components/ui/form-feedback";
 import { Icon } from "@/components/ui/icon";
 import { ModalDialog } from "@/components/ui/modal-dialog";
+import {
+  handleRovingKeyDown,
+  resolveRovingTabStopIndex,
+} from "@/components/ui/roving-focus";
 import { useT } from "@/i18n/use-translation";
 
 import {
@@ -14,9 +18,122 @@ import {
   validateRelayUrlInput,
   type RelayChainEntryView,
   type RelayChainFailureCode,
+  type RelayChainSelectionPolicy,
   type RelayChainUpdateEndpointInput,
 } from "./relay-chain-bridge";
 import { relayChainLingerxMessages as m } from "./relay-chain.messages";
+
+export function formatRelayChainFailureMessage(
+  t: ReturnType<typeof useT>,
+  code: RelayChainFailureCode,
+): string {
+  switch (code) {
+    case "relay_limit_exceeded":
+      return t(m.relayLimitExceeded);
+    case "enabled_relay_limit_exceeded":
+      return t(m.enabledRelayLimitExceeded);
+    case "relay_duplicate":
+      return t(m.relayDuplicate);
+    case "relay_not_found":
+      return t(m.relayNotFound);
+    case "relay_pin_invalid":
+      return t(m.relayPinInvalid);
+    case "relay_pin_required":
+      return t(m.relayPinRequired);
+    case "keychain_unavailable":
+      return t(m.keychainUnavailable);
+    case "hostOnly":
+      return t(m.hostOnly);
+    case "unavailable":
+      return t(m.unavailable);
+    default:
+      return t(m.invalid);
+  }
+}
+
+export function renderColonFingerprint(canonicalHex: string) {
+  const formatted = formatColonFingerprint(canonicalHex);
+  const segments = formatted.split(":");
+  if (segments.length <= 1) return formatted;
+  return segments.map((segment, idx) => (
+    <Fragment key={`${idx}-${segment}`}>
+      {segment}
+      {idx < segments.length - 1 ? (
+        <>
+          :<wbr />
+        </>
+      ) : null}
+    </Fragment>
+  ));
+}
+
+export function RelayChainPolicyTabs({
+  ariaLabel,
+  disabled,
+  onChange,
+  priorityLabel,
+  autoLatencyLabel,
+  value,
+}: {
+  readonly ariaLabel: string;
+  readonly disabled: boolean;
+  readonly onChange: (next: RelayChainSelectionPolicy) => void;
+  readonly priorityLabel: string;
+  readonly autoLatencyLabel: string;
+  readonly value: RelayChainSelectionPolicy;
+}) {
+  const items: readonly {
+    readonly id: RelayChainSelectionPolicy;
+    readonly label: string;
+  }[] = [
+    { id: "priority", label: priorityLabel },
+    { id: "auto_best_latency", label: autoLatencyLabel },
+  ];
+  const selectedIdx = items.findIndex((item) => item.id === value);
+  const tabStop = resolveRovingTabStopIndex(items, selectedIdx, () => disabled);
+  return (
+    <div
+      aria-label={ariaLabel}
+      className="inline-flex w-fit items-center gap-1 rounded-xl border border-border bg-muted/40 p-1"
+      role="tablist"
+    >
+      {items.map((item, idx) => {
+        const selected = value === item.id;
+        return (
+          <button
+            aria-selected={selected}
+            className={
+              selected
+                ? "rounded-lg bg-background px-3 py-1.5 text-xs font-medium text-foreground shadow-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                : "rounded-lg px-3 py-1.5 text-xs font-medium text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            }
+            data-voice-risk="never"
+            disabled={disabled}
+            key={item.id}
+            onClick={() => {
+              if (!disabled) onChange(item.id);
+            }}
+            onKeyDown={(e) =>
+              handleRovingKeyDown(e, {
+                containerSelector: '[role="tablist"]',
+                currentIndex: idx,
+                isDisabled: () => disabled,
+                itemSelector: '[role="tab"]',
+                items,
+                onSelect: (nextItem) => onChange(nextItem.id),
+              })
+            }
+            role="tab"
+            tabIndex={idx === tabStop ? 0 : -1}
+            type="button"
+          >
+            {item.label}
+          </button>
+        );
+      })}
+    </div>
+  );
+}
 
 export interface RelayChainUpdateDialogProps {
   readonly entry: RelayChainEntryView;
@@ -55,28 +172,8 @@ export function RelayChainUpdateDialog({
   const [localError, setLocalError] = useState<RelayChainFailureCode>();
 
   const bareIp = isBareIpRelayInput(url);
+  const effectiveClearPin = !bareIp && clearPin;
   const activeError = localError ?? serverError;
-
-  function errorText(code: RelayChainFailureCode): string {
-    switch (code) {
-      case "relay_duplicate":
-        return t(m.relayDuplicate);
-      case "relay_pin_invalid":
-        return t(m.relayPinInvalid);
-      case "relay_pin_required":
-        return t(m.relayPinRequired);
-      case "keychain_unavailable":
-        return t(m.keychainUnavailable);
-      case "relay_not_found":
-        return t(m.relayNotFound);
-      case "hostOnly":
-        return t(m.hostOnly);
-      case "unavailable":
-        return t(m.unavailable);
-      default:
-        return t(m.invalid);
-    }
-  }
 
   function handleSubmit(event: React.FormEvent) {
     event.preventDefault();
@@ -84,8 +181,13 @@ export function RelayChainUpdateDialog({
       setLocalError("invalid");
       return;
     }
+    if (bareIp && !certPin.trim()) {
+      setLocalError("relay_pin_required");
+      return;
+    }
     const shouldClearPin =
-      clearPin || (Boolean(entry.certPinSha256) && !certPin.trim());
+      !bareIp &&
+      (clearPin || (Boolean(entry.certPinSha256) && !certPin.trim()));
     if (!shouldClearPin && !isValidRelayCertPinInput(certPin)) {
       setLocalError("relay_pin_invalid");
       return;
@@ -168,7 +270,11 @@ export function RelayChainUpdateDialog({
             id={urlId}
             maxLength={512}
             onChange={(e) => {
-              setUrl(e.target.value);
+              const nextUrl = e.target.value;
+              setUrl(nextUrl);
+              if (isBareIpRelayInput(nextUrl)) {
+                setClearPin(false);
+              }
               setLocalError(undefined);
             }}
             placeholder={t(m.urlInputPlaceholder)}
@@ -195,7 +301,7 @@ export function RelayChainUpdateDialog({
             autoCapitalize="none"
             autoComplete="off"
             className="h-9 w-full rounded-lg border border-border bg-app-surface px-3 font-mono text-xs text-foreground focus-visible:ring-2 focus-visible:ring-ring"
-            disabled={pending || clearPin}
+            disabled={pending || effectiveClearPin}
             id={pinId}
             maxLength={128}
             onChange={(e) => {
@@ -209,10 +315,12 @@ export function RelayChainUpdateDialog({
           {entry.pinned ? (
             <label className="flex items-center gap-2 text-xs text-muted-foreground">
               <input
-                checked={clearPin}
+                checked={effectiveClearPin}
                 data-voice-risk="never"
-                disabled={pending}
-                onChange={(e) => setClearPin(e.target.checked)}
+                disabled={pending || bareIp}
+                onChange={(e) => {
+                  if (!bareIp) setClearPin(e.target.checked);
+                }}
                 type="checkbox"
               />
               <span>{t(m.clearPinLabel)}</span>
@@ -253,7 +361,9 @@ export function RelayChainUpdateDialog({
         </div>
 
         {activeError ? (
-          <FormFeedback tone="danger">{errorText(activeError)}</FormFeedback>
+          <FormFeedback tone="danger">
+            {formatRelayChainFailureMessage(t, activeError)}
+          </FormFeedback>
         ) : null}
       </form>
     </ModalDialog>

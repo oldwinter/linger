@@ -14,11 +14,14 @@ import { resetLanguageForTest, setLanguage } from "@/i18n/language";
 import zhShard from "@/i18n/locales/lingerx/relay-chain-lingerx.zh-CN.json";
 import { defineGlobalProperty } from "@/test/global-properties";
 
-import type {
-  DesktopRelayChainBridge,
-  RelayChainEntryView,
-  RelayChainResult,
-  RelayChainSnapshot,
+import {
+  isBareIpRelayInput,
+  isValidRelayCertPinInput,
+  validateRelayUrlInput,
+  type DesktopRelayChainBridge,
+  type RelayChainEntryView,
+  type RelayChainResult,
+  type RelayChainSnapshot,
 } from "./relay-chain-bridge";
 import { RelayChainCard } from "./relay-chain-card-lingerx";
 
@@ -682,5 +685,235 @@ describe("RelayChainCard", () => {
         .getByRole("button", { name: m.confirmUpdate })
         .getAttribute("form"),
     ).toBe(formId);
+  });
+
+  it("disables clearPin on bare IP endpoints and refuses submitting empty bare-IP pin (P1-6)", async () => {
+    expect(isBareIpRelayInput("https://203.0.113.10.:8443")).toBe(true);
+    expect(validateRelayUrlInput("https://203.0.113.10.:8443")).toBe(false);
+    expect(validateRelayUrlInput("https://203.0.113.10:8443")).toBe(true);
+
+    const { bridge } = mountCard(
+      makeSnapshot([
+        {
+          id: "relay_ip",
+          label: "Bare IP Node",
+          url: "https://203.0.113.10:8443",
+          enabled: true,
+          priority: 0,
+          bareIp: true,
+          pinned: true,
+          certPinSha256: "ab".repeat(32),
+          hasAuthToken: false,
+          active: true,
+          connected: true,
+          health: "healthy",
+          rttMs: 25,
+        },
+      ]),
+    );
+
+    await screen.findByText("Bare IP Node");
+    fireEvent.click(
+      screen.getByRole("button", { name: `${m.updateAction} Bare IP Node` }),
+    );
+    const dialogForm = await screen.findByTestId(
+      "relay-chain-update-dialog-form",
+    );
+    const clearPinBox = within(dialogForm).getByLabelText(m.clearPinLabel);
+    expect(clearPinBox).toBeDisabled();
+
+    fireEvent.change(within(dialogForm).getByLabelText(m.pinInputLabel), {
+      target: { value: "" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: m.confirmUpdate }));
+
+    expect(await screen.findByText(m.relayPinRequired)).toBeTruthy();
+    expect(bridge.updateEndpoint).not.toHaveBeenCalled();
+  });
+
+  it("prevents stale slow probe() from resurrecting a relay removed concurrently (P2-1)", async () => {
+    let resolveProbe!: (res: RelayChainResult) => void;
+    const initial = makeSnapshot([
+      {
+        id: "relay_1",
+        label: "Primary Node",
+        url: "wss://primary.example.com",
+        enabled: true,
+        priority: 0,
+        bareIp: false,
+        pinned: false,
+        hasAuthToken: false,
+        active: true,
+        connected: true,
+        health: "healthy",
+        rttMs: 20,
+      },
+      {
+        id: "relay_2",
+        label: "Removed Node",
+        url: "wss://removed.example.com",
+        enabled: true,
+        priority: 1,
+        bareIp: false,
+        pinned: false,
+        hasAuthToken: false,
+        active: false,
+        connected: true,
+        health: "healthy",
+        rttMs: 30,
+      },
+    ]);
+    const { bridge } = mountCard(initial);
+    vi.mocked(bridge.probe).mockImplementationOnce(
+      () =>
+        new Promise<RelayChainResult>((resolve) => {
+          resolveProbe = resolve;
+        }),
+    );
+
+    await screen.findByText("Removed Node");
+    fireEvent.click(screen.getByRole("button", { name: m.probeAction }));
+
+    fireEvent.click(
+      screen.getByRole("button", { name: `${m.removeAction} Removed Node` }),
+    );
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: `${m.confirmRemoveAction} Removed Node`,
+      }),
+    );
+    await waitFor(() => expect(screen.queryByText("Removed Node")).toBeNull());
+
+    // Resolve stale probe snapshot containing relay_2; UI must discard it.
+    resolveProbe({ ok: true, snapshot: initial });
+    await waitFor(() => expect(bridge.probe).toHaveBeenCalledTimes(1));
+    expect(screen.queryByText("Removed Node")).toBeNull();
+  });
+
+  it("clears draftPin on bare-IP to domain switch, closes update dialog on air-gap, guards all 7 controls with data-voice-risk=never, and validates malformed snapshots & sha256// pins (P2-2..P2-5, P3-1)", async () => {
+    // P3-1: base64 pin whose first digest byte >= 0xfc starts with '/' under sha256/ -> "sha256//...="
+    const highFirstBytePin = `sha256//${"A".repeat(42)}=`;
+    expect(isValidRelayCertPinInput(highFirstBytePin)).toBe(true);
+    expect(isValidRelayCertPinInput("sha256//not-valid")).toBe(false);
+
+    const { bridge, queryClient, rerender } = mountCard(
+      makeSnapshot([
+        {
+          id: "relay_1",
+          label: "Alpha Node",
+          url: "wss://alpha.example.com",
+          enabled: true,
+          priority: 0,
+          bareIp: false,
+          pinned: false,
+          hasAuthToken: false,
+          active: true,
+          connected: true,
+          health: "healthy",
+          rttMs: 15,
+        },
+        {
+          id: "relay_2",
+          label: "Beta Node",
+          url: "wss://beta.example.com",
+          enabled: true,
+          priority: 1,
+          bareIp: false,
+          pinned: false,
+          hasAuthToken: false,
+          active: false,
+          connected: true,
+          health: "healthy",
+          rttMs: 25,
+        },
+      ]),
+    );
+    await screen.findByText("Alpha Node");
+
+    // P2-4: Verify all 7 mutating controls have data-voice-risk="never".
+    expect(screen.getByRole("button", { name: m.probeAction })).toHaveAttribute(
+      "data-voice-risk",
+      "never",
+    );
+    expect(screen.getByRole("tab", { name: m.policyPriority })).toHaveAttribute(
+      "data-voice-risk",
+      "never",
+    );
+    expect(
+      screen.getByRole("tab", { name: m.policyAutoLatency }),
+    ).toHaveAttribute("data-voice-risk", "never");
+    expect(
+      screen.getByRole("button", { name: `${m.moveUp} Beta Node` }),
+    ).toHaveAttribute("data-voice-risk", "never");
+    expect(
+      screen.getByRole("button", { name: `${m.moveDown} Alpha Node` }),
+    ).toHaveAttribute("data-voice-risk", "never");
+    expect(
+      screen.getByRole("switch", {
+        name: m.enableToggleLabel.replace("{name}", "Alpha Node"),
+      }),
+    ).toHaveAttribute("data-voice-risk", "never");
+    expect(
+      screen.getByRole("button", { name: `${m.updateAction} Alpha Node` }),
+    ).toHaveAttribute("data-voice-risk", "never");
+
+    // P2-2: Enter bare IP + pin, then switch back to domain -> stale draftPin cleared and omitted.
+    const urlInput = screen.getByLabelText(m.urlInputLabel);
+    fireEvent.change(urlInput, {
+      target: { value: "https://203.0.113.10:8443" },
+    });
+    const pinInput = await screen.findByLabelText(m.pinInputLabel);
+    fireEvent.change(pinInput, { target: { value: "ab".repeat(32) } });
+    fireEvent.change(urlInput, {
+      target: { value: "wss://switched-domain.example.com" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: m.addAction }));
+    await waitFor(() =>
+      expect(bridge.add).toHaveBeenCalledWith({
+        url: "wss://switched-domain.example.com",
+        enabled: true,
+      }),
+    );
+
+    // P2-3: Open update dialog, then toggle airGapped=true -> dialog closes immediately & stays closed.
+    fireEvent.click(
+      screen.getByRole("button", { name: `${m.updateAction} Alpha Node` }),
+    );
+    expect(
+      await screen.findByTestId("relay-chain-update-dialog-form"),
+    ).toBeTruthy();
+    rerender(
+      <QueryClientProvider client={queryClient}>
+        <RelayChainCard airGapped localClient tenantId="tenant-1" />
+      </QueryClientProvider>,
+    );
+    expect(screen.queryByTestId("relay-chain-update-dialog-form")).toBeNull();
+    rerender(
+      <QueryClientProvider client={queryClient}>
+        <RelayChainCard airGapped={false} localClient tenantId="tenant-1" />
+      </QueryClientProvider>,
+    );
+    expect(screen.queryByTestId("relay-chain-update-dialog-form")).toBeNull();
+
+    // P2-5: Malformed partial `{ ok: true, snapshot: {} }` degrades safely without crashing.
+    cleanup();
+    const brokenBridge: DesktopRelayChainBridge = {
+      ...bridge,
+      get: vi.fn(
+        async () => ({ ok: true, snapshot: {} }) as unknown as RelayChainResult,
+      ),
+    };
+    defineGlobalProperty(window, "lingerDesktop", {
+      value: { relayChain: brokenBridge },
+    });
+    const qc2 = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={qc2}>
+        <RelayChainCard airGapped={false} localClient tenantId="tenant-2" />
+      </QueryClientProvider>,
+    );
+    expect(await screen.findByText(m.unavailable)).toBeTruthy();
   });
 });

@@ -63,14 +63,18 @@ func (e *RelayPinMismatchError) Unwrap() error {
 	return ErrRelayPinMismatch
 }
 
-// IsBareIPHost reports whether host (with or without IPv6 brackets) is a bare
-// IPv4 or IPv6 literal address without a zone identifier.
+// IsBareIPHost reports whether host (with or without IPv6 brackets or trailing
+// dots) is a bare IPv4 or IPv6 literal address without a zone identifier.
 func IsBareIPHost(host string) bool {
 	trimmed := strings.TrimSpace(host)
 	if trimmed == "" || strings.Contains(trimmed, "%") {
 		return false
 	}
 	trimmed = strings.TrimPrefix(strings.TrimSuffix(trimmed, "]"), "[")
+	trimmed = strings.TrimRight(trimmed, ".")
+	if trimmed == "" {
+		return false
+	}
 	addr, err := netip.ParseAddr(trimmed)
 	return err == nil && addr.IsValid() && addr.Zone() == ""
 }
@@ -239,10 +243,17 @@ func ParseRelayEndpointURL(raw string, allowInsecureLocalhost bool) (ParsedRelay
 	if host == "" || strings.Contains(host, "%") || strings.Contains(host, "..") {
 		return ParsedRelayEndpoint{}, ErrRelayChainInvalid
 	}
+	trimmedHost := strings.TrimRight(host, ".")
+	if trimmedHost == "" {
+		return ParsedRelayEndpoint{}, ErrRelayChainInvalid
+	}
+	hasTrailingDot := len(trimmedHost) != len(host)
 
 	bareIP := false
-	if addr, parseErr := netip.ParseAddr(host); parseErr == nil {
-		if !addr.IsValid() || addr.Zone() != "" {
+	if addr, parseErr := netip.ParseAddr(trimmedHost); parseErr == nil {
+		// Reject trailing-dot IP literals (e.g. "203.0.113.10.") so they can
+		// never bypass bare-IP pin enforcement or deduplication.
+		if hasTrailingDot || !addr.IsValid() || addr.Zone() != "" {
 			return ParsedRelayEndpoint{}, ErrRelayChainInvalid
 		}
 		if netaddr.IsDisallowedMetadataOrSpecial(addr) && (!allowInsecureLocalhost || !addr.IsLoopback()) {
@@ -250,8 +261,11 @@ func ParseRelayEndpointURL(raw string, allowInsecureLocalhost bool) (ParsedRelay
 		}
 		host = addr.Unmap().String()
 		bareIP = true
-	} else if netaddr.IsNonCanonicalNumericHost(host) || netaddr.ValidateHostSyntax(host) != nil {
-		return ParsedRelayEndpoint{}, ErrRelayChainInvalid
+	} else {
+		if netaddr.IsNonCanonicalNumericHost(trimmedHost) || netaddr.ValidateHostSyntax(trimmedHost) != nil {
+			return ParsedRelayEndpoint{}, ErrRelayChainInvalid
+		}
+		host = trimmedHost
 	}
 
 	isLoopback := host == "localhost"
@@ -329,6 +343,18 @@ func NewRelayTLSConfig(endpoint string, pinnedSHA256 string, extraSPKIPins []str
 	}
 	scheme := strings.ToLower(parsedURL.Scheme)
 	host := strings.ToLower(strings.TrimSpace(parsedURL.Hostname()))
+	if host == "" || strings.Contains(host, "%") || strings.Contains(host, "..") {
+		return nil, ErrRelayChainInvalid
+	}
+	trimmedHost := strings.TrimRight(host, ".")
+	if trimmedHost == "" {
+		return nil, ErrRelayChainInvalid
+	}
+	if len(trimmedHost) != len(host) {
+		if _, parseErr := netip.ParseAddr(trimmedHost); parseErr == nil {
+			return nil, ErrRelayChainInvalid
+		}
+	}
 	bareIP := IsBareIPHost(host)
 
 	var expectedPins [][]byte
@@ -351,14 +377,18 @@ func NewRelayTLSConfig(endpoint string, pinnedSHA256 string, extraSPKIPins []str
 		expectedPins = append(expectedPins, extra...)
 	}
 
-	if len(expectedPins) > 0 && scheme != "wss" && scheme != "https" {
-		return nil, fmt.Errorf("%w: %q", ErrRelayPlaintextPinned, endpoint)
+	if scheme != "wss" && scheme != "https" {
+		if len(expectedPins) > 0 {
+			return nil, fmt.Errorf("%w: %q", ErrRelayPlaintextPinned, endpoint)
+		}
+		return nil, ErrRelayChainInvalid
 	}
 
 	tlsCfg := &tls.Config{
-		MinVersion: tls.VersionTLS12,
-		RootCAs:    rootCAs,
-		ServerName: host,
+		MinVersion:         tls.VersionTLS12,
+		RootCAs:            rootCAs,
+		ServerName:         trimmedHost,
+		ClientSessionCache: nil,
 	}
 
 	if len(expectedPins) > 0 {

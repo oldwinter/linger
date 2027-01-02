@@ -145,4 +145,61 @@ func TestRelayChainLocalControlAuthLimitsAndInPlaceUpdate(t *testing.T) {
 	if reloaded.SelectionPolicy != mobilegateway.RelaySelectionAutoBestLatency || reloaded.Relays[0].ID != "r2" || reloaded.Relays[1].URL != "https://203.0.113.55:8443" {
 		t.Fatalf("reloaded state mismatch: %+v", reloaded)
 	}
+
+	// P1-2: Reloaded gateway flags auth_token_needs_reentry until host rehydrates secrets.
+	if reloaded.Relays[0].HasAuthToken || !reloaded.Relays[0].AuthTokenNeedsReentry {
+		t.Fatalf("expected auth_token_needs_reentry=true before rehydrate, got %+v", reloaded.Relays[0])
+	}
+	rehydrateBody := `{"action":"rehydrate_secrets","secrets":{"r2":"SECRET_TOKEN_RELAY_A"}}`
+	if w = invoke(http.MethodPut, mobilegateway.RelayChainControlPath, rehydrateBody, func(r *http.Request) {
+		r.Header.Set("Origin", "https://evil.example")
+	}); w.Code != http.StatusForbidden {
+		t.Fatalf("rehydrate with Origin must fail 403, got %d", w.Code)
+	}
+	w = invoke(http.MethodPut, mobilegateway.RelayChainControlPath, rehydrateBody, nil)
+	if w.Code != http.StatusOK {
+		t.Fatalf("rehydrate_secrets failed: %d %s", w.Code, w.Body.String())
+	}
+	if strings.Contains(w.Body.String(), "SECRET_TOKEN_RELAY_A") {
+		t.Fatalf("rehydrate response leaked secret token: %s", w.Body.String())
+	}
+	var hydrated mobilegateway.RelayChainStatus
+	if err := json.Unmarshal(w.Body.Bytes(), &hydrated); err != nil {
+		t.Fatalf("decode hydrated: %v", err)
+	}
+	if !hydrated.Relays[0].HasAuthToken || hydrated.Relays[0].AuthTokenNeedsReentry {
+		t.Fatalf("expected hydrated relay r2 to have active auth token, got %+v", hydrated.Relays[0])
+	}
+	activeRelays := application.mobileGateway.ActiveChainRelays()
+	foundRestored := false
+	for _, relay := range activeRelays {
+		if relay.ID == "r2" && relay.AuthToken == "SECRET_TOKEN_RELAY_A" {
+			foundRestored = true
+		}
+	}
+	if !foundRestored {
+		t.Fatalf("expected r2 AuthToken restored in ActiveChainRelays, got %+v", activeRelays)
+	}
+
+	// P1-6: Reject clear_pin on bare IP, domain->unpinned bare IP, and trailing-dot IPv4.
+	w = invoke(http.MethodPut, mobilegateway.RelayChainControlPath, `{"action":"update_endpoint","id":"r1","url":"https://203.0.113.55:8443","clear_pin":true}`, nil)
+	if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "relay_pin_required") {
+		t.Fatalf("expected 400 relay_pin_required for clear_pin on bare IP, got %d %s", w.Code, w.Body.String())
+	}
+	w = invoke(http.MethodPut, mobilegateway.RelayChainControlPath, `{"action":"update_endpoint","id":"r2","url":"https://203.0.113.77:8443"}`, nil)
+	if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "relay_pin_required") {
+		t.Fatalf("expected 400 relay_pin_required for domain->unpinned bare IP, got %d %s", w.Code, w.Body.String())
+	}
+	w = invoke(http.MethodPut, mobilegateway.RelayChainControlPath, `{"action":"update_endpoint","id":"r2","url":"https://203.0.113.10.:8443"}`, nil)
+	if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "invalid_relay_chain") {
+		t.Fatalf("expected 400 invalid_relay_chain for trailing-dot IPv4 update, got %d %s", w.Code, w.Body.String())
+	}
+	w = invoke(http.MethodPut, mobilegateway.RelayChainControlPath, `{"action":"remove","id":"r8"}`, nil)
+	if w.Code != http.StatusOK {
+		t.Fatalf("remove r8 failed: %d %s", w.Code, w.Body.String())
+	}
+	w = invoke(http.MethodPut, mobilegateway.RelayChainControlPath, `{"action":"add","url":"https://203.0.113.10.:8443","enabled":false}`, nil)
+	if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "invalid_relay_chain") {
+		t.Fatalf("expected 400 invalid_relay_chain for trailing-dot IPv4 add, got %d %s", w.Code, w.Body.String())
+	}
 }
