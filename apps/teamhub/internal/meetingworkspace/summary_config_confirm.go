@@ -253,6 +253,7 @@ func (s *Service) ConfirmWebSummaryConfig(
 				AcceptedAt:            optionalTimestamp(acceptedAt),
 				CaptureSessionID:      captureID,
 				TenantID:              tenantID,
+				OwnerActorID:          ownerActorID,
 				CheckSeriesVersion:    prepared.HasCaptureSeriesVersion,
 				ExpectedSeriesVersion: prepared.CaptureSeriesVersion,
 			}); err != nil {

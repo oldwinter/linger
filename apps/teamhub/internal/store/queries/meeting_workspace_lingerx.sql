@@ -53,7 +53,10 @@ WHERE capture.id = sqlc.arg(capture_session_id)::text
             SELECT 1
             FROM public.enterprise_memberships em
             WHERE em.tenant_id = owner_actor.tenant_id
-              AND em.account_id = owner_actor.account_id
+              AND (
+                  em.actor_id = owner_actor.id
+                  OR (owner_actor.account_id IS NOT NULL AND em.account_id = owner_actor.account_id)
+              )
               AND em.status IN ('suspended', 'offboarded')
         )
   )
@@ -807,7 +810,10 @@ WHERE capture.id = sqlc.arg(id)::text
             SELECT 1
             FROM public.enterprise_memberships em
             WHERE em.tenant_id = owner_actor.tenant_id
-              AND em.account_id = owner_actor.account_id
+              AND (
+                  em.actor_id = owner_actor.id
+                  OR (owner_actor.account_id IS NOT NULL AND em.account_id = owner_actor.account_id)
+              )
               AND em.status IN ('suspended', 'offboarded')
         )
   )

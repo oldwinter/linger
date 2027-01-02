@@ -13,6 +13,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/idempotency"
 	idgen "github.com/simplexai-labs/linger/apps/teamhub/internal/ids"
@@ -248,6 +249,18 @@ func (s *Service) GeneratePreMeetingBrief(ctx context.Context, input GeneratePre
 	meetingTitle := strings.TrimSpace(input.MeetingTitle)
 	if utf8.RuneCountInString(meetingTitle) > MaxShareTitleRunes {
 		return PreMeetingBriefResult{}, fmt.Errorf("%w: meeting_title exceeds max length", ErrInvalidInput)
+	}
+	if s.queries != nil {
+		active, actErr := s.queries.CheckActiveHumanActorInTenant(ctx, store.CheckActiveHumanActorInTenantParams{
+			TenantID:     input.TenantID,
+			OwnerActorID: input.OwnerActorID,
+		})
+		if actErr != nil {
+			return PreMeetingBriefResult{}, fmt.Errorf("verify active human actor: %w", actErr)
+		}
+		if !active {
+			return PreMeetingBriefResult{}, ErrForbidden
+		}
 	}
 	targetMeetingID := strings.TrimSpace(input.TargetMeetingID)
 	if targetMeetingID != "" {
@@ -817,6 +830,10 @@ func (s *Service) persistPreBriefResult(
 			RequestHash:      requestHashHex,
 		})
 		if insErr != nil {
+			var pgErr *pgconn.PgError
+			if errors.As(insErr, &pgErr) && pgErr.Code == "23503" && pgErr.ConstraintName == "meeting_pre_briefs_target_fkey" {
+				return ErrNotFound
+			}
 			return fmt.Errorf("persist pre-meeting brief: %w", insErr)
 		}
 		if row.CreatedAt.Valid {

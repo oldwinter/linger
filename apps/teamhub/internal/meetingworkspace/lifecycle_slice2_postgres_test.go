@@ -2592,6 +2592,12 @@ func TestF4UnauthorizedContinuationSourceMetadataRedactedOnTranscriptAndResumePo
 	seedSlice2Capture(t, pool, tenantID, roomID, aliceAct, meetingID, "vs_f4_main", "object_f4000000000000000000000000000001", "", "", now.Add(-time.Hour), true)
 	seedSlice2AudioDocVersion(t, pool, tenantID, aliceAct, privDocID, privVerID, privObjKey, "audio/wav", secretFile)
 	seedSlice2AudioDocVersion(t, pool, tenantID, bobAct, "doc_f4_bob_seg2", "dver_f4_bob_seg2", bobRoomObjKey, "audio/wav", "bob-continuation.wav")
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO document_context_bindings(id, tenant_id, document_id, binding_kind, room_id, status)
+		VALUES ('dcb_f4_bob_seg2', $1, 'doc_f4_bob_seg2', 'room', $2, 'active')
+	`, tenantID, roomID); err != nil {
+		t.Fatal(err)
+	}
 
 	svc := New(Config{Pool: pool})
 	seg1Res, err := svc.ResumeMeetingCapture(ctx, ResumeCaptureInput{
