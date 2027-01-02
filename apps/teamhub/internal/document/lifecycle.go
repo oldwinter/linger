@@ -30,13 +30,9 @@ func (s *Service) Trash(ctx context.Context, input TrashDocumentInput) error {
 	}
 	// A serialization failure aborts the entire transaction. Retry with a new
 	// snapshot so the authorization check and the trash stay atomic.
-	const attempts = 3
-	for attempt := 0; ; attempt++ {
-		err := s.trashOnce(ctx, input)
-		if err == nil || !isRetryableDocumentTransactionError(err) || attempt == attempts-1 || ctx.Err() != nil {
-			return err
-		}
-	}
+	return normalizeDocumentTransactionError(retryDocumentTransaction(ctx, documentTransactionAttempts, func() error {
+		return s.trashOnce(ctx, input)
+	}))
 }
 
 func (s *Service) trashOnce(ctx context.Context, input TrashDocumentInput) error {

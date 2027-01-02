@@ -5,7 +5,6 @@ import (
 	"crypto/sha256"
 	"errors"
 	"sort"
-	"strconv"
 
 	"github.com/jackc/pgx/v5"
 
@@ -72,6 +71,19 @@ func (s *Service) BindToRoom(ctx context.Context, input BindDocumentToRoomInput)
 	if input.AccountID == "" || input.DocumentID == "" || input.RoomID == "" {
 		return BindDocumentResult{}, ErrInvalidInput
 	}
+	var result BindDocumentResult
+	err := normalizeDocumentTransactionError(retryDocumentTransaction(ctx, documentTransactionAttempts, func() error {
+		var attemptErr error
+		result, attemptErr = s.bindToRoomOnce(ctx, input)
+		return attemptErr
+	}))
+	if err != nil {
+		return BindDocumentResult{}, err
+	}
+	return result, nil
+}
+
+func (s *Service) bindToRoomOnce(ctx context.Context, input BindDocumentToRoomInput) (BindDocumentResult, error) {
 	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.Serializable})
 	if err != nil {
 		return BindDocumentResult{}, err
@@ -142,6 +154,27 @@ func ensureRoomBindingsInTransaction(ctx context.Context, tx pgx.Tx, input Ensur
 			}
 			return nil, ErrNotFound
 		}
+		return nil, err
+	}
+
+	// Enforce canonical lock order (documents FOR KEY SHARE in id ASC ->
+	// lock_document_event_scopes -> document_context_bindings FOR UPDATE)
+	// before mutating any Room binding row.
+	docRows, err := tx.Query(ctx, `SELECT id
+		FROM documents
+		WHERE tenant_id = $1
+		  AND id = ANY($2::text[])
+		  AND status = 'active'
+		ORDER BY id ASC
+		FOR KEY SHARE`, input.TenantID, documentIDs)
+	if err != nil {
+		return nil, err
+	}
+	lockedActiveDocIDs, err := pgx.CollectRows(docRows, pgx.RowTo[string])
+	if err != nil {
+		return nil, err
+	}
+	if err := Lock(ctx, tx, lockedActiveDocIDs); err != nil {
 		return nil, err
 	}
 
@@ -362,67 +395,16 @@ func (s *Service) RemoveFromRoom(
 		input.ExpectedVersion < 1 {
 		return RoomBindingResult{}, ErrInvalidInput
 	}
-	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.Serializable})
-	if err != nil {
-		return RoomBindingResult{}, err
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
 	var result RoomBindingResult
-	var tenantID, oldStatus string
-	result.DocumentID, result.RoomID, result.Status = input.DocumentID, input.RoomID, "suspended"
-	err = tx.QueryRow(ctx, `SELECT binding.tenant_id,binding.id,binding.role,binding.status,binding.access_epoch
-		FROM document_context_bindings binding
-		JOIN documents document ON document.id=binding.document_id AND document.tenant_id=binding.tenant_id
-		 AND document.status='active'
-		WHERE binding.document_id=$1 AND binding.binding_kind='room'
-		 AND binding.room_id=$2 AND binding.status='active' FOR UPDATE OF binding`, input.DocumentID, input.RoomID).Scan(
-		&tenantID, &result.BindingID, &result.Role, &oldStatus, &result.Version,
-	)
-	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return RoomBindingResult{}, ErrNotFound
-		}
-		return RoomBindingResult{}, err
-	}
-	access, err := resolveAccessV2(ctx, tx, input.AccountID, input.DocumentID)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return RoomBindingResult{}, ErrNotFound
-	}
-	if err != nil || !canBindDocumentForAccess(access) {
-		if err != nil {
-			return RoomBindingResult{}, err
-		}
-		return RoomBindingResult{}, ErrNotFound
-	}
-	actorID, err := resolveActiveHumanActorTx(ctx, tx, input.AccountID, tenantID)
+	err := normalizeDocumentTransactionError(retryDocumentTransaction(ctx, documentTransactionAttempts, func() error {
+		var attemptErr error
+		result, attemptErr = s.removeFromRoomOnce(ctx, input)
+		return attemptErr
+	}))
 	if err != nil {
 		return RoomBindingResult{}, err
 	}
-	if result.Version != input.ExpectedVersion {
-		return RoomBindingResult{}, ErrVersionConflict
-	}
-	oldVersion := result.Version
-	result.Version++
-	command, err := tx.Exec(ctx, `UPDATE document_context_bindings
-		SET status='suspended',access_epoch=access_epoch+1,updated_at=clock_timestamp()
-		WHERE id=$1 AND tenant_id=$2 AND status='active' AND access_epoch=$3`,
-		result.BindingID, tenantID, oldVersion)
-	if err != nil {
-		return RoomBindingResult{}, err
-	}
-	if command.RowsAffected() != 1 {
-		return RoomBindingResult{}, ErrVersionConflict
-	}
-	if err := invalidateBindingAccess(ctx, tx, tenantID, input.DocumentID, "room", input.RoomID); err != nil {
-		return RoomBindingResult{}, err
-	}
-	resourceID := roomRemovedBindingResourcePrefix + input.RoomID + "|" + stableCreateID("document_binding_remove_", result.BindingID, strconv.FormatInt(result.Version, 10))
-	if err := AppendBindingUpdatedEvents(
-		ctx, tx, tenantID, actorID, resourceID, []string{input.DocumentID},
-	); err != nil {
-		return RoomBindingResult{}, err
-	}
-	return result, tx.Commit(ctx)
+	return result, nil
 }
 
 func compactUniqueStrings(values []string) []string {
@@ -512,26 +494,6 @@ func (s *Service) bindToContext(ctx context.Context, starter transactionStarter,
 	return BindDocumentResult{Document: value}, nil
 }
 
-func bindInTransaction(ctx context.Context, tx pgx.Tx, input bindingCommandInput) (string, error) {
-	tenantID, actorID, contextID, err := resolveBindingAuthority(ctx, tx, input)
-	if err != nil {
-		return "", err
-	}
-	bindingID := stableCreateID("document_binding_", input.documentID, input.kind, contextID)
-	changed, err := upsertTypedBinding(ctx, tx, tenantID, input.documentID, bindingID, input.kind, contextID, "editor")
-	if err != nil || !changed {
-		return bindingID, err
-	}
-	if err := invalidateBindingAccess(
-		ctx, tx, tenantID, input.documentID, input.kind, contextID,
-	); err != nil {
-		return "", err
-	}
-	return bindingID, AppendBindingUpdatedEvents(
-		ctx, tx, tenantID, actorID, bindingID, []string{input.documentID},
-	)
-}
-
 func resolveBindingAuthority(
 	ctx context.Context,
 	tx pgx.Tx,
@@ -568,44 +530,6 @@ func resolveBindingAuthority(
 		return "", "", "", ErrNotFound
 	}
 	return tenantID, actorID, contextID, err
-}
-
-func upsertTypedBinding(
-	ctx context.Context,
-	tx pgx.Tx,
-	tenantID, documentID, bindingID, kind, contextID, role string,
-) (bool, error) {
-	var roomID, workItemID, wikiID any
-	switch kind {
-	case "room":
-		roomID = contextID
-	case "task":
-		workItemID = contextID
-	case "wiki_source":
-		wikiID = contextID
-	}
-	var status string
-	err := tx.QueryRow(ctx, `SELECT status FROM document_context_bindings
-		WHERE id=$1 AND tenant_id=$2 AND document_id=$3 FOR UPDATE`,
-		bindingID, tenantID, documentID).Scan(&status)
-	if errors.Is(err, pgx.ErrNoRows) {
-		_, err = tx.Exec(ctx, `INSERT INTO document_context_bindings(
-			id,tenant_id,document_id,binding_kind,room_id,work_item_id,wiki_id,status,role
-		) VALUES($1,$2,$3,$4,$5,$6,$7,'active',$8)`, bindingID, tenantID, documentID,
-			kind, roomID, workItemID, wikiID, role)
-		return err == nil, err
-	}
-	if err != nil {
-		return false, err
-	}
-	if status == "active" {
-		return false, nil
-	}
-	command, err := tx.Exec(ctx, `UPDATE document_context_bindings
-		SET status='active',role=$4,access_epoch=access_epoch+1,updated_at=clock_timestamp()
-		WHERE id=$1 AND tenant_id=$2 AND document_id=$3 AND status='suspended'`,
-		bindingID, tenantID, documentID, role)
-	return err == nil && command.RowsAffected() == 1, err
 }
 
 func lookupBindingReplay(

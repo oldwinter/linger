@@ -24,14 +24,14 @@ func RevokeEnterpriseMemberDocumentAccessTx(
 	if tx == nil || tenantID == "" || (memberAccountID == "" && memberActorID == "") {
 		return nil
 	}
-	humanActorID, err := resolveEnterpriseHumanActorIDTx(ctx, tx, tenantID, memberAccountID, memberActorID)
+	humanActorIDs, err := resolveEnterpriseHumanActorIDsTx(ctx, tx, tenantID, memberAccountID, memberActorID)
 	if err != nil {
 		return err
 	}
-	if humanActorID == "" {
+	if len(humanActorIDs) == 0 {
 		return nil
 	}
-	initiatedByActorID := humanActorID
+	initiatedByActorID := humanActorIDs[0]
 	if initiatedByAccountID != "" {
 		if adminActorID, err := resolveEnterpriseHumanActorIDTx(ctx, tx, tenantID, initiatedByAccountID, ""); err != nil {
 			return err
@@ -40,7 +40,7 @@ func RevokeEnterpriseMemberDocumentAccessTx(
 		}
 	}
 
-	affectedActorIDs, err := collectEnterpriseAffectedActorIDsTx(ctx, tx, tenantID, humanActorID)
+	affectedActorIDs, err := collectEnterpriseAffectedActorIDsTx(ctx, tx, tenantID, humanActorIDs)
 	if err != nil {
 		return err
 	}
@@ -48,58 +48,91 @@ func RevokeEnterpriseMemberDocumentAccessTx(
 	if err != nil {
 		return err
 	}
-	if len(pairs) == 0 {
+	return revokeDocumentActorPairsTx(ctx, tx, tenantID, initiatedByActorID, pairs, nil)
+}
+
+func revokeDocumentActorPairsTx(
+	ctx context.Context,
+	tx pgx.Tx,
+	tenantID, initiatedByActorID string,
+	pairs []documentActorPair,
+	extraLockDocIDs []string,
+) error {
+	if len(pairs) == 0 && len(extraLockDocIDs) == 0 {
 		return nil
 	}
-
-	candidateDocIDs := make([]string, 0, len(pairs))
+	candidateDocIDs := make([]string, 0, len(pairs)+len(extraLockDocIDs))
+	pairDocSet := make(map[string]struct{}, len(pairs))
 	for _, pair := range pairs {
-		if len(candidateDocIDs) == 0 || candidateDocIDs[len(candidateDocIDs)-1] != pair.documentID {
-			candidateDocIDs = append(candidateDocIDs, pair.documentID)
+		if pair.documentID == "" {
+			continue
 		}
+		candidateDocIDs = append(candidateDocIDs, pair.documentID)
+		pairDocSet[pair.documentID] = struct{}{}
 	}
-	// Acquire FOR KEY SHARE row locks on active Documents in deterministic
+	candidateDocIDs = append(candidateDocIDs, extraLockDocIDs...)
+	candidateDocIDs = sortedUniqueNonEmpty(candidateDocIDs)
+	if len(candidateDocIDs) == 0 {
+		return nil
+	}
+	// Acquire FOR KEY SHARE row locks on Documents in deterministic
 	// document_id ASC order before advisory Document locks so concurrent
 	// lifecycle mutations (FOR UPDATE -> lock_document_event_scopes) cannot
 	// invert lock order against document_events FK checks.
-	docRows, err := tx.Query(ctx, `SELECT id
+	docRows, err := tx.Query(ctx, `SELECT id, status
 		FROM documents
 		WHERE tenant_id = $1
 		  AND id = ANY($2::text[])
-		  AND status = 'active'
 		ORDER BY id ASC
 		FOR KEY SHARE`, tenantID, candidateDocIDs)
 	if err != nil {
 		return err
 	}
-	documentIDs, err := pgx.CollectRows(docRows, pgx.RowTo[string])
-	if err != nil {
+	allLockedIDs := make([]string, 0, len(candidateDocIDs))
+	activePairDocIDs := make([]string, 0, len(pairDocSet))
+	activePairSet := make(map[string]struct{}, len(pairDocSet))
+	for docRows.Next() {
+		var docID, status string
+		if scanErr := docRows.Scan(&docID, &status); scanErr != nil {
+			docRows.Close()
+			return scanErr
+		}
+		allLockedIDs = append(allLockedIDs, docID)
+		if status == "active" {
+			if _, inPairs := pairDocSet[docID]; inPairs {
+				activePairDocIDs = append(activePairDocIDs, docID)
+				activePairSet[docID] = struct{}{}
+			}
+		}
+	}
+	if err := docRows.Err(); err != nil {
+		docRows.Close()
 		return err
 	}
-	if len(documentIDs) == 0 {
+	docRows.Close()
+	if len(allLockedIDs) == 0 {
 		return nil
 	}
-	lockedSet := make(map[string]struct{}, len(documentIDs))
-	for _, docID := range documentIDs {
-		lockedSet[docID] = struct{}{}
-	}
-	if err := Lock(ctx, tx, documentIDs); err != nil {
+	if err := Lock(ctx, tx, allLockedIDs); err != nil {
 		return err
+	}
+	if len(activePairDocIDs) == 0 {
+		return nil
 	}
 	var transactionID string
 	if err := tx.QueryRow(ctx, `SELECT txid_current()::text`).Scan(&transactionID); err != nil {
 		return err
 	}
 	if err := appendAccessInvalidatedEventsBatch(
-		ctx, tx, tenantID, initiatedByActorID, transactionID, documentIDs,
+		ctx, tx, tenantID, initiatedByActorID, transactionID, activePairDocIDs,
 	); err != nil {
 		return err
 	}
-	if err := incrementPermissionCountsBatch(ctx, tx, documentIDs); err != nil {
+	if err := incrementPermissionCountsBatch(ctx, tx, activePairDocIDs); err != nil {
 		return err
 	}
 	for _, pair := range pairs {
-		if _, ok := lockedSet[pair.documentID]; !ok {
+		if _, ok := activePairSet[pair.documentID]; !ok {
 			continue
 		}
 		if err := insertRuntimeDisconnectWithTxID(
@@ -109,6 +142,41 @@ func RevokeEnterpriseMemberDocumentAccessTx(
 		}
 	}
 	return nil
+}
+
+func resolveEnterpriseHumanActorIDsTx(
+	ctx context.Context,
+	tx pgx.Tx,
+	tenantID, accountID, actorID string,
+) ([]string, error) {
+	resolved := make([]string, 0, 2)
+	if actorID != "" {
+		var matched string
+		err := tx.QueryRow(ctx, `SELECT id
+			FROM actors
+			WHERE id = $1 AND tenant_id = $2 AND kind = 'human'`,
+			actorID, tenantID).Scan(&matched)
+		if err == nil {
+			resolved = append(resolved, matched)
+		} else if !errors.Is(err, pgx.ErrNoRows) {
+			return nil, err
+		}
+	}
+	if accountID != "" {
+		rows, err := tx.Query(ctx, `SELECT id
+			FROM actors
+			WHERE tenant_id = $1 AND account_id = $2 AND kind = 'human'
+			ORDER BY id ASC`, tenantID, accountID)
+		if err != nil {
+			return nil, err
+		}
+		accountActorIDs, err := pgx.CollectRows(rows, pgx.RowTo[string])
+		if err != nil {
+			return nil, err
+		}
+		resolved = append(resolved, accountActorIDs...)
+	}
+	return sortedUniqueNonEmpty(resolved), nil
 }
 
 func resolveEnterpriseHumanActorIDTx(
@@ -145,36 +213,6 @@ func resolveEnterpriseHumanActorIDTx(
 		return "", err
 	}
 	return resolved, nil
-}
-
-func collectEnterpriseAffectedActorIDsTx(
-	ctx context.Context,
-	tx pgx.Tx,
-	tenantID, humanActorID string,
-) ([]string, error) {
-	rows, err := tx.Query(ctx, `SELECT reg.actor_id
-		FROM agent_registrations reg
-		WHERE reg.tenant_id = $1
-		  AND (
-		      reg.created_by_actor_id = $2
-		      OR reg.represented_human_actor_id = $2
-		      OR reg.user_artifact_owner_actor_id = $2
-		      OR reg.computer_id IN (
-		          SELECT lc.computer_id
-		          FROM local_computers lc
-		          WHERE lc.owner_tenant_id = $1
-		            AND lc.owner_actor_id = $2
-		      )
-		  )
-		ORDER BY reg.actor_id`, tenantID, humanActorID)
-	if err != nil {
-		return nil, err
-	}
-	agentActorIDs, err := pgx.CollectRows(rows, pgx.RowTo[string])
-	if err != nil {
-		return nil, err
-	}
-	return sortedUniqueNonEmpty(append([]string{humanActorID}, agentActorIDs...)), nil
 }
 
 func listAccessibleDocumentActorPairsTx(
@@ -223,6 +261,39 @@ func listAccessibleDocumentActorPairsTx(
 		 AND d.status = 'active'
 		JOIN target_actors ag
 		  ON ag.actor_id <> owner_ta.actor_id
+		UNION
+		SELECT d.id AS document_id, ta.actor_id
+		FROM target_actors ta
+		JOIN agent_registrations ag
+		  ON ag.actor_id = ta.actor_id
+		 AND ag.tenant_id = $1
+		JOIN documents d
+		  ON d.tenant_id = $1
+		 AND d.status = 'active'
+		 AND d.owner_actor_id IN (
+		     ag.created_by_actor_id,
+		     ag.user_artifact_owner_actor_id,
+		     ag.represented_human_actor_id
+		 )
+		UNION
+		SELECT d.id AS document_id, ta.actor_id
+		FROM target_actors ta
+		JOIN agent_registrations ag
+		  ON ag.actor_id = ta.actor_id
+		 AND ag.tenant_id = $1
+		JOIN agent_registrations sibling_reg
+		  ON sibling_reg.tenant_id = $1
+		 AND COALESCE(sibling_reg.user_artifact_owner_actor_id,
+		              sibling_reg.represented_human_actor_id,
+		              sibling_reg.created_by_actor_id)
+		   = COALESCE(ag.user_artifact_owner_actor_id,
+		              ag.represented_human_actor_id,
+		              ag.created_by_actor_id)
+		JOIN documents d
+		  ON d.tenant_id = $1
+		 AND d.status = 'active'
+		 AND d.owner_actor_kind = 'agent'
+		 AND d.owner_actor_id = sibling_reg.actor_id
 		UNION
 		SELECT c.document_id, c.target_actor_id AS actor_id
 		FROM target_actors ta

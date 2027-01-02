@@ -220,11 +220,7 @@ func lockRoomAdmissions(ctx context.Context, tx pgx.Tx, queries *store.Queries, 
 	}); lockErr != nil {
 		return lockErr
 	}
-	roomDocumentIDs, err := queries.ListRoomBoundDocumentIDsForLock(ctx, roomID)
-	if err != nil {
-		return err
-	}
-	return document.Lock(ctx, tx, roomDocumentIDs)
+	return document.LockRoomScopeBoundDocuments(ctx, tx, tenantID, allRoomIDs)
 }
 
 // admissionActorIDs is the target and, for a Human, their active AnotherMe
@@ -370,12 +366,10 @@ func (s *Service) putRoomMemberTx(ctx context.Context, tx pgx.Tx, accountID, roo
 		return roomMemberWrite{}, lockErr
 	}
 
-	// Documents lock before the delivery Accounts that the write below takes.
-	roomDocumentIDs, lockListErr := queries.ListRoomBoundDocumentIDsForLock(ctx, roomID)
-	if lockListErr != nil {
-		return roomMemberWrite{}, lockListErr
-	}
-	if docLockErr := document.Lock(ctx, tx, roomDocumentIDs); docLockErr != nil {
+	// Acquire FOR KEY SHARE on bound Documents before advisory Document locks so
+	// concurrent Trash or UpdateMetadata (FOR UPDATE -> advisory lock) cannot
+	// invert lock order against document_events FK checks.
+	if docLockErr := document.LockRoomScopeBoundDocuments(ctx, tx, authority.TenantID, allRoomIDs); docLockErr != nil {
 		return roomMemberWrite{}, docLockErr
 	}
 

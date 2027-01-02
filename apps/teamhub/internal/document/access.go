@@ -373,6 +373,28 @@ func incrementPermissionCountsBatch(ctx context.Context, tx pgx.Tx, documentIDs 
 	return err
 }
 
+// activeAgentHostPredicateSQL denies Document access to revoked/archived Agents
+// and to Agents hosted on a local_computer whose owner has a non-active
+// enterprise membership (matching actor_id or account_id).
+const activeAgentHostPredicateSQL = `
+		  AND (ag.actor_id IS NULL OR ag.status = 'active')
+		  AND (
+		      ag.computer_id IS NULL
+		      OR NOT EXISTS (
+		          SELECT 1
+		          FROM local_computers lc
+		          JOIN actors comp_owner
+		            ON comp_owner.id = lc.owner_actor_id
+		           AND comp_owner.tenant_id = lc.owner_tenant_id
+		          JOIN enterprise_memberships em
+		            ON em.tenant_id = lc.owner_tenant_id
+		           AND em.status <> 'active'
+		           AND (em.actor_id = comp_owner.id OR (comp_owner.account_id IS NOT NULL AND em.account_id = comp_owner.account_id))
+		          WHERE lc.computer_id = ag.computer_id
+		            AND lc.owner_tenant_id = a.tenant_id
+		      )
+		  )`
+
 // actorsWithoutWriteAccess evaluates the exact same five write-access sources
 // as currentActorAccess across the full Cartesian set of (documentIDs x actorIDs)
 // in one query, returning only the pairs that no longer hold write access.
@@ -409,7 +431,7 @@ func actorsWithoutWriteAccess(
 		          WHERE em.tenant_id=ag_owner.tenant_id AND em.status <> 'active'
 		            AND (em.actor_id=ag_owner.id OR (ag_owner.account_id IS NOT NULL AND em.account_id=ag_owner.account_id))
 		      )
-		  )
+		  )`+activeAgentHostPredicateSQL+`
 	), all_requested_actors AS (
 		SELECT DISTINCT id AS actor_id FROM unnest($3::text[]) AS t(id)
 	), doc_state AS (
@@ -637,7 +659,7 @@ func currentActorAccess(
 		          WHERE em.tenant_id=ag_owner.tenant_id AND em.status <> 'active'
 		            AND (em.actor_id=ag_owner.id OR (ag_owner.account_id IS NOT NULL AND em.account_id=ag_owner.account_id))
 		      )
-		  )
+		  )`+activeAgentHostPredicateSQL+`
 	), wiki_page AS (
 		SELECT EXISTS(SELECT 1 FROM document_context_bindings binding
 		  WHERE binding.document_id=$1 AND binding.tenant_id=$2

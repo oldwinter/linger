@@ -10,6 +10,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentruntimestate"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/document"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/roomcreation"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/tenantmembership"
@@ -269,12 +270,26 @@ func (s *Service) DeleteRoomInTx(ctx context.Context, tx pgx.Tx, accountID, room
 			return err
 		}
 	}
-	if len(deleteRoomIDs) > 1 {
-		if err := queries.LockTenantDeliveryRooms(ctx, store.LockTenantDeliveryRoomsParams{
-			TenantID: room.TenantID, RoomIds: deleteRoomIDs,
-		}); err != nil {
-			return err
-		}
+	childThreadIDs, threadErr := queries.ListActiveChildThreadIDsByParentRooms(ctx, store.ListActiveChildThreadIDsByParentRoomsParams{
+		TenantID:      room.TenantID,
+		ParentRoomIds: deleteRoomIDs,
+	})
+	if threadErr != nil {
+		return threadErr
+	}
+	deliveryRoomIDs := slices.Compact(slices.Sorted(slices.Values(append(slices.Clone(deleteRoomIDs), childThreadIDs...))))
+	if err := queries.LockTenantDeliveryRooms(ctx, store.LockTenantDeliveryRoomsParams{
+		TenantID: room.TenantID, RoomIds: deliveryRoomIDs,
+	}); err != nil {
+		return err
+	}
+	// Acquire FOR KEY SHARE on bound Documents before advisory Document locks so
+	// DeleteRoomMemberForMembershipEpoch (lock_room_member_write_scope) and
+	// RecomputeRoomMemberRevocationAccess obey canonical order
+	// (rooms -> documents -> lock_document_event_scopes) against concurrent
+	// Trash, UpdateMetadata, and CommentService writes.
+	if err := document.LockRoomScopeBoundDocuments(ctx, tx, room.TenantID, deleteRoomIDs); err != nil {
+		return err
 	}
 	startedAt := time.Now().UTC()
 	// Delete child Side Chats before finalizing the parent Room so no live

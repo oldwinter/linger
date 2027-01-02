@@ -218,7 +218,7 @@ func (s *Service) CreateMessageWithTxGuard(
 			existingDocumentIDs = append(existingDocumentIDs, version.DocumentID)
 		}
 	}
-	if err := document.Lock(ctx, tx, existingDocumentIDs); err != nil {
+	if err := document.LockActiveDocuments(ctx, tx, room.TenantID, existingDocumentIDs); err != nil {
 		return idempotency.Result{}, err
 	}
 	if err := validateMessageSkills(ctx, queries, room.TenantID, collaborationRoomID, content); err != nil {

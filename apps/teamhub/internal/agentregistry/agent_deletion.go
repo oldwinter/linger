@@ -9,6 +9,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentruntimestate"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/collaboration"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/document"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/idempotency"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/reminder"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/roomcreation"
@@ -155,6 +156,44 @@ func (s *Service) revokeTenantAgentInTx(ctx context.Context, tx pgx.Tx, tenantID
 	// Context -> Room); a late callback holding a Context may still allocate
 	// Room seqs.
 	if err := agentruntimestate.LockContextsForAgentRevocation(ctx, queries, tenantID, actorID, affectedRoomIDs); err != nil {
+		return err
+	}
+	if deletingDirectRoomID != "" {
+		if err := queries.AcquireAdvisoryTransactionLock(ctx, "room-mutation|"+deletingDirectRoomID); err != nil {
+			return err
+		}
+	}
+	scopeRoomIDs := make([]string, 0, len(affectedRoomIDs))
+	for _, id := range affectedRoomIDs {
+		if id != "" {
+			scopeRoomIDs = append(scopeRoomIDs, id)
+		}
+	}
+	scopeRoomIDs = slices.Compact(slices.Sorted(slices.Values(scopeRoomIDs)))
+	if len(scopeRoomIDs) > 0 {
+		childThreadIDs, threadErr := queries.ListActiveChildThreadIDsByParentRooms(ctx, store.ListActiveChildThreadIDsByParentRoomsParams{
+			TenantID:      tenantID,
+			ParentRoomIds: scopeRoomIDs,
+		})
+		if threadErr != nil {
+			return threadErr
+		}
+		deliveryRoomIDs := slices.Compact(slices.Sorted(slices.Values(append(slices.Clone(scopeRoomIDs), childThreadIDs...))))
+		if err := queries.LockTenantDeliveryRooms(ctx, store.LockTenantDeliveryRoomsParams{
+			TenantID: tenantID,
+			RoomIds:  deliveryRoomIDs,
+		}); err != nil {
+			return err
+		}
+	}
+	// Atomically revoke all active Document access (direct collaborators,
+	// Agent-owned, sponsor/owner personal, task, wiki, and Room/nested-Thread
+	// bindings) in canonical lock order (rooms -> documents FOR KEY SHARE ->
+	// lock_document_event_scopes) before RemoveRoomMember and registration
+	// revocation run.
+	if err := document.RevokeDeletedAgentDocumentAccessTx(
+		ctx, tx, tenantID, actorID, creatorActorID, scopeRoomIDs,
+	); err != nil {
 		return err
 	}
 	for _, roomID := range roomIDs {
