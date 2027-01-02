@@ -81,6 +81,7 @@ func countPosixSubshellParenDelta(rawSeg string, inCase bool, activeSubshells in
 	if inCase {
 		return 0, 0, false
 	}
+	rawSeg = stripPosixLineContinuationsOutsideSingleQuotes(rawSeg)
 	inQuote := byte(0)
 	cmdSubDepth := 0
 	nonSubParenDepth := 0
@@ -266,9 +267,27 @@ func analyzePosixTrapCommand(argv []string, depth int, allowTailFallback bool) (
 	} else {
 		cands = append(cands, extractWindowsCommandArgCandidatesPlainWithFallback(action, true, 0, allowTailFallback)...)
 	}
+	scannedHereDocTail := false
 	for _, seg := range splitPosixShellSegments(action) {
-		if seg.rawText != "" && strings.ContainsRune(seg.rawText, '$') {
-			taintedVars = append(taintedVars, extractPosixDefaultAssignVarNames(seg.rawText)...)
+		if seg.rawText != "" && (strings.ContainsRune(seg.rawText, '$') || strings.Contains(seg.rawText, "((")) {
+			mutVars, mutAll := extractPosixEmbeddedMutations(seg.rawText)
+			if mutAll {
+				taintAll = true
+			}
+			taintedVars = append(taintedVars, mutVars...)
+		}
+		if !scannedHereDocTail && seg.hereDocOpEnd >= 0 && seg.hereDocOpEnd < len(action) {
+			scannedHereDocTail = true
+			if nl := strings.IndexByte(action[seg.hereDocOpEnd:], '\n'); nl >= 0 {
+				tailStart := seg.hereDocOpEnd + nl + 1
+				if tailStart < len(action) {
+					hdVars, hdAll, _ := extractPosixUnquotedHereDocEffects(action[tailStart:])
+					if hdAll {
+						taintAll = true
+					}
+					taintedVars = append(taintedVars, hdVars...)
+				}
+			}
 		}
 		cleaned, _, _ := stripPosixGroupingTokensWithFlags(seg.argv, seg.quoted, seg.tokFlags)
 		cleaned, _, ctrlInfo := stripPosixVarControlPrefixes(cleaned, nil)

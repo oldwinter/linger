@@ -1,6 +1,8 @@
 import { readFileSync } from "node:fs";
 import { defineConfig } from "vitest/config";
 
+import { resolveVitestMaxWorkers } from "../../scripts/vitest-max-workers.mjs";
+
 function rawScriptImportPlugin() {
   return {
     name: "lingerx-homepage-raw-scripts",
@@ -19,5 +21,6 @@ export default defineConfig({
   test: {
     include: ["src/**/*.test.ts"],
     testTimeout: 10_000,
+    maxWorkers: resolveVitestMaxWorkers(undefined),
   },
 });

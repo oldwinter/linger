@@ -468,5 +468,12 @@
       "description": "Internal parent-to-child pipe file descriptor numbers passed exclusively to the short-lived Darwin exec start-gate helper (apps/computer/local-daemon/internal/process/start_gate_darwin.go) and stripped before syscall.Exec; never user configuration settings.",
       "names": ["LINGERX_INTERNAL_EXEC_ACK_FD", "LINGERX_INTERNAL_EXEC_GATE_FD"]
     }
+  },
+  "tooling": {
+    "local-preflight": {
+      "owner": "out-of-env",
+      "description": "Repository tooling and Vitest worker cap for concurrent local multi-agent runs (read by scripts/preflight-changed.mjs and vitest.config.ts files; ignored when CI is set and not part of service runtime .env).",
+      "names": ["LINGER_LOCAL_MAX_WORKERS"]
+    }
   }
 }

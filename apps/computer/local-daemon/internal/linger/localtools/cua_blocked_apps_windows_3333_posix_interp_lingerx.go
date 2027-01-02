@@ -526,17 +526,28 @@ func analyzePosixSedScript(script string, depth int, allowTailFallback bool) []*
 		i++
 		switch cmd {
 		case 'e':
-			lineEnd := i
-			for lineEnd < n && script[lineEnd] != '\n' {
-				lineEnd++
+			var cmdBuf strings.Builder
+			for i < n {
+				if script[i] == '\\' && i+1 < n && script[i+1] == '\n' {
+					i += 2
+					continue
+				}
+				if script[i] == '\\' && i+2 < n && script[i+1] == '\r' && script[i+2] == '\n' {
+					i += 3
+					continue
+				}
+				if script[i] == '\n' {
+					break
+				}
+				cmdBuf.WriteByte(script[i])
+				i++
 			}
-			execCmd := strings.TrimSpace(script[i:lineEnd])
+			execCmd := strings.TrimSpace(cmdBuf.String())
 			if execCmd == "" {
 				out = append(out, windowsFailClosedBlockedAppDesktop("dynamic POSIX sed e pattern-space execution"))
 			} else {
 				out = append(out, analyzePosixEmbeddedCommand(execCmd, depth, allowTailFallback)...)
 			}
-			i = lineEnd
 		case 's', 'y':
 			if i >= n {
 				break
@@ -618,10 +629,19 @@ func analyzePosixSedScript(script string, depth int, allowTailFallback bool) []*
 
 func analyzePosixSedArgs(args []string, depth int, allowTailFallback bool) []*permission.Desktop {
 	var (
-		out     []*permission.Desktop
-		scripts []string
-		hasFile bool
+		out          []*permission.Desktop
+		scripts      []string
+		hasFile      bool
+		sawBareDashI bool
 	)
+	inspectSedFile := func(raw string) {
+		val := decodePosixAnsiCFragments(raw)
+		if isPosixFDOrStdinDevicePath(val) {
+			out = append(out, windowsFailClosedBlockedAppDesktop("POSIX sed stdin script execution"))
+		} else {
+			out = append(out, windowsDesktopCandidatesFromString(val, true)...)
+		}
+	}
 	for i := 0; i < len(args); i++ {
 		tok := strings.TrimSpace(args[i])
 		if tok == "" {
@@ -629,37 +649,29 @@ func analyzePosixSedArgs(args []string, depth int, allowTailFallback bool) []*pe
 		}
 		if tok == "--" {
 			if len(scripts) == 0 && !hasFile && i+1 < len(args) {
-				scripts = append(scripts, args[i+1])
+				scripts = append(scripts, decodePosixAnsiCFragments(args[i+1]))
 			}
 			break
 		}
 		if strings.HasPrefix(tok, "--") {
+			sawBareDashI = false
 			switch {
 			case tok == "--expression":
 				if i+1 < len(args) {
 					i++
-					scripts = append(scripts, args[i])
+					scripts = append(scripts, decodePosixAnsiCFragments(args[i]))
 				}
 			case strings.HasPrefix(tok, "--expression="):
-				scripts = append(scripts, strings.TrimPrefix(tok, "--expression="))
+				scripts = append(scripts, decodePosixAnsiCFragments(strings.TrimPrefix(tok, "--expression=")))
 			case tok == "--file":
 				hasFile = true
 				if i+1 < len(args) {
 					i++
-					if isPosixFDOrStdinDevicePath(args[i]) {
-						out = append(out, windowsFailClosedBlockedAppDesktop("POSIX sed stdin script execution"))
-					} else {
-						out = append(out, windowsDesktopCandidatesFromString(args[i], true)...)
-					}
+					inspectSedFile(args[i])
 				}
 			case strings.HasPrefix(tok, "--file="):
 				hasFile = true
-				val := strings.TrimPrefix(tok, "--file=")
-				if isPosixFDOrStdinDevicePath(val) {
-					out = append(out, windowsFailClosedBlockedAppDesktop("POSIX sed stdin script execution"))
-				} else {
-					out = append(out, windowsDesktopCandidatesFromString(val, true)...)
-				}
+				inspectSedFile(strings.TrimPrefix(tok, "--file="))
 			case tok == "--line-length":
 				if i+1 < len(args) {
 					i++
@@ -668,14 +680,15 @@ func analyzePosixSedArgs(args []string, depth int, allowTailFallback bool) []*pe
 			continue
 		}
 		if strings.HasPrefix(tok, "-") && tok != "-" {
+			sawBareDashI = false
 			for j := 1; j < len(tok); j++ {
 				switch tok[j] {
 				case 'e':
 					if j+1 < len(tok) {
-						scripts = append(scripts, tok[j+1:])
+						scripts = append(scripts, decodePosixAnsiCFragments(tok[j+1:]))
 					} else if i+1 < len(args) {
 						i++
-						scripts = append(scripts, args[i])
+						scripts = append(scripts, decodePosixAnsiCFragments(args[i]))
 					}
 					j = len(tok)
 				case 'f':
@@ -687,11 +700,7 @@ func analyzePosixSedArgs(args []string, depth int, allowTailFallback bool) []*pe
 						i++
 						val = args[i]
 					}
-					if isPosixFDOrStdinDevicePath(val) {
-						out = append(out, windowsFailClosedBlockedAppDesktop("POSIX sed stdin script execution"))
-					} else {
-						out = append(out, windowsDesktopCandidatesFromString(val, true)...)
-					}
+					inspectSedFile(val)
 					j = len(tok)
 				case 'l':
 					if j+1 >= len(tok) && i+1 < len(args) {
@@ -699,19 +708,28 @@ func analyzePosixSedArgs(args []string, depth int, allowTailFallback bool) []*pe
 					}
 					j = len(tok)
 				case 'i':
+					if j+1 >= len(tok) {
+						sawBareDashI = true
+					}
 					j = len(tok)
 				}
 			}
 			continue
 		}
 		if len(scripts) == 0 && !hasFile {
-			scripts = append(scripts, args[i])
+			if sawBareDashI && strings.HasPrefix(tok, ".") && !strings.ContainsRune(tok, '/') {
+				// BSD `sed -i .bak <script> <file>` backup extension operand.
+				sawBareDashI = false
+				continue
+			}
+			sawBareDashI = false
+			scripts = append(scripts, decodePosixAnsiCFragments(args[i]))
 			continue
 		}
-		break
+		sawBareDashI = false
 	}
-	for _, script := range scripts {
-		out = append(out, analyzePosixSedScript(script, depth, allowTailFallback)...)
+	if len(scripts) > 0 {
+		out = append(out, analyzePosixSedScript(strings.Join(scripts, "\n"), depth, allowTailFallback)...)
 	}
 	return out
 }

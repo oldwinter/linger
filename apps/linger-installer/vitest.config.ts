@@ -1,5 +1,7 @@
 import { defineConfig } from "vitest/config";
 
+import { resolveVitestMaxWorkers } from "../../scripts/vitest-max-workers.mjs";
+
 export default defineConfig({
   test: {
     environment: "node",
@@ -8,6 +10,6 @@ export default defineConfig({
     // Bound worker concurrency and give shared CI disks 15 s headroom while
     // keeping local runs strict at 5 s.
     testTimeout: process.env.CI ? 15_000 : 5_000,
-    maxWorkers: 2,
+    maxWorkers: resolveVitestMaxWorkers(2),
   },
 });

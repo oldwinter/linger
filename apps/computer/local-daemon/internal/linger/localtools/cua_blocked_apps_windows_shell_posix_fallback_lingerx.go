@@ -333,35 +333,58 @@ func unwrapWindowsPosixShellTarget(args []string) (posixCmd string, directExe st
 }
 
 type posixShellSegment struct {
-	argv         []string
-	quoted       []bool
-	tokFlags     []uint8
-	rawText      string
-	pipedOut     bool
-	conditional  bool
-	backgrounded bool
-	unsafe       bool
+	argv              []string
+	quoted            []bool
+	tokFlags          []uint8
+	rawText           string
+	hereDocOpEnd      int
+	hasTopHereDoc     bool
+	hereDocFailClosed bool
+	pipedOut          bool
+	conditional       bool
+	backgrounded      bool
+	unsafe            bool
 }
 
 func splitPosixShellSegments(raw string) []posixShellSegment {
 	var (
-		segments       []posixShellSegment
-		allArgv        []string
-		allQuoted      []bool
-		allFlags       []uint8
-		segArgvStart   int
-		cur            strings.Builder
-		tokStart       = -1
-		useBuilder     bool
-		hasTok         bool
-		tokQuoted      bool
-		tokNonSingle   bool
-		tokFlagBits    uint8
-		segUnsaf       bool
-		segConditional bool
-		inQuote        byte
+		segments             []posixShellSegment
+		allArgv              []string
+		allQuoted            []bool
+		allFlags             []uint8
+		segArgvStart         int
+		cur                  strings.Builder
+		tokStart             = -1
+		useBuilder           bool
+		hasTok               bool
+		tokQuoted            bool
+		tokNonSingle         bool
+		tokFlagBits          uint8
+		segUnsaf             bool
+		segConditional       bool
+		segHasTopHereDoc     bool
+		segHereDocOpEnd      = -1
+		segHereDocFailClosed bool
+		seenTopHereDoc       bool
+		inQuote              byte
+		inBacktick           bool
+		braceExpDepth        int
+		bracketDepth         int
+		arithStack           []bool
 	)
 	segStart := 0
+	inArith := func() bool {
+		return len(arithStack) > 0 && arithStack[len(arithStack)-1]
+	}
+	appendTokByte := func(idx int, b byte) {
+		if useBuilder {
+			cur.WriteByte(b)
+		} else if !hasTok {
+			tokStart = idx
+		}
+		hasTok = true
+		tokNonSingle = true
+	}
 	toBuilder := func(upTo int) {
 		if !useBuilder {
 			if tokStart >= 0 && upTo > tokStart {
@@ -372,12 +395,14 @@ func splitPosixShellSegments(raw string) []posixShellSegment {
 	}
 	flushTok := func(endIdx int) {
 		if hasTok {
+			var tokVal string
 			if !useBuilder && tokStart >= 0 {
-				allArgv = append(allArgv, raw[tokStart:endIdx])
+				tokVal = raw[tokStart:endIdx]
 			} else {
-				allArgv = append(allArgv, cur.String())
+				tokVal = cur.String()
 				cur.Reset()
 			}
+			allArgv = append(allArgv, tokVal)
 			flags := tokFlagBits
 			if tokQuoted {
 				flags |= posixTokQuoted
@@ -407,19 +432,25 @@ func splitPosixShellSegments(raw string) []posixShellSegment {
 			segFlags = allFlags[segArgvStart:len(allFlags):len(allFlags)]
 			segArgvStart = len(allArgv)
 		}
-		if len(segArgv) > 0 || rawSeg != "" {
+		if len(segArgv) > 0 || rawSeg != "" || segHereDocFailClosed {
 			segments = append(segments, posixShellSegment{
-				argv:         segArgv,
-				quoted:       segQuoted,
-				tokFlags:     segFlags,
-				rawText:      rawSeg,
-				pipedOut:     pipedOut,
-				conditional:  segConditional,
-				backgrounded: backgrounded,
-				unsafe:       segUnsaf,
+				argv:              segArgv,
+				quoted:            segQuoted,
+				tokFlags:          segFlags,
+				rawText:           rawSeg,
+				hereDocOpEnd:      segHereDocOpEnd,
+				hasTopHereDoc:     segHasTopHereDoc,
+				hereDocFailClosed: segHereDocFailClosed,
+				pipedOut:          pipedOut,
+				conditional:       segConditional,
+				backgrounded:      backgrounded,
+				unsafe:            segUnsaf,
 			})
 		}
 		segUnsaf = false
+		segHasTopHereDoc = false
+		segHereDocOpEnd = -1
+		segHereDocFailClosed = false
 		segConditional = nextCond
 	}
 
@@ -431,12 +462,18 @@ func splitPosixShellSegments(raw string) []posixShellSegment {
 				inQuote = 0
 				continue
 			}
+			if seenTopHereDoc && (ch == '\n' || ch == '\r') {
+				segHereDocFailClosed = true
+			}
 			cur.WriteByte(ch)
 			hasTok = true
 			continue
 		}
 		if inQuote == '"' {
 			if ch == '\\' && i+1 < n {
+				if seenTopHereDoc && (raw[i+1] == '\n' || raw[i+1] == '\r') {
+					segHereDocFailClosed = true
+				}
 				cur.WriteByte(raw[i+1])
 				hasTok = true
 				i++
@@ -445,6 +482,9 @@ func splitPosixShellSegments(raw string) []posixShellSegment {
 			if ch == '"' {
 				inQuote = 0
 				continue
+			}
+			if seenTopHereDoc && (ch == '\n' || ch == '\r') {
+				segHereDocFailClosed = true
 			}
 			if ch == '$' {
 				if endIdx, ok := isBenignPosixHomeVar(raw, i); ok {
@@ -463,6 +503,14 @@ func splitPosixShellSegments(raw string) []posixShellSegment {
 			continue
 		}
 		if ch == '\\' && i+1 < n {
+			if raw[i+1] == '\n' {
+				i++
+				continue
+			}
+			if raw[i+1] == '\r' && i+2 < n && raw[i+2] == '\n' {
+				i += 2
+				continue
+			}
 			toBuilder(i)
 			cur.WriteByte(raw[i+1])
 			hasTok = true
@@ -470,13 +518,29 @@ func splitPosixShellSegments(raw string) []posixShellSegment {
 			i++
 			continue
 		}
+		if ch == '#' && isPosixCommentStart(raw, i, hasTok) {
+			if hasTok {
+				flushTok(i)
+			}
+			for i+1 < n && raw[i+1] != '\n' {
+				i++
+			}
+			continue
+		}
 		// Decode POSIX ANSI-C `$'...'` literals (e.g. `$'-D1Password'`).
+		// Like `'...'`, ANSI-C quoting suppresses outer `$` and brace expansion.
 		if ch == '$' && i+1 < n && raw[i+1] == '\'' {
 			if decoded, endQ, ok := decodePosixAnsiCQuoted(raw, i); ok {
+				if seenTopHereDoc && strings.ContainsAny(raw[i:endQ+1], "\r\n") {
+					segHereDocFailClosed = true
+				}
+				if !hasTok {
+					tokFlagBits |= posixTokLeadingQuoted
+				}
 				toBuilder(i)
 				cur.WriteString(decoded)
 				hasTok = true
-				tokNonSingle = true
+				tokQuoted = true
 				i = endQ
 				continue
 			}
@@ -499,13 +563,7 @@ func splitPosixShellSegments(raw string) []posixShellSegment {
 			}
 			segUnsaf = true
 			tokFlagBits |= posixTokActiveDollar
-			if useBuilder {
-				cur.WriteByte(ch)
-			} else if !hasTok {
-				tokStart = i
-			}
-			hasTok = true
-			tokNonSingle = true
+			appendTokByte(i, ch)
 			continue
 		}
 		switch ch {
@@ -610,6 +668,15 @@ func splitPosixShellSegments(raw string) []posixShellSegment {
 					flushTok(i + 2)
 					i++
 				}
+				if !inBacktick && !inArith() && braceExpDepth == 0 && bracketDepth == 0 {
+					if len(arithStack) == 0 {
+						segHasTopHereDoc = true
+					}
+					if segHereDocOpEnd < 0 {
+						segHereDocOpEnd = i + 1
+					}
+					seenTopHereDoc = true
+				}
 				continue
 			}
 			if i+1 < n && raw[i+1] == '(' {
@@ -634,49 +701,59 @@ func splitPosixShellSegments(raw string) []posixShellSegment {
 					flushTok(i)
 				}
 			}
-			if useBuilder {
-				cur.WriteByte(ch)
-			} else if !hasTok {
-				tokStart = i
-			}
-			hasTok = true
-			tokNonSingle = true
+			appendTokByte(i, ch)
 		case '`', '(', ')', '{', '}':
 			segUnsaf = true
+			switch ch {
+			case '`':
+				inBacktick = !inBacktick
+			case '(':
+				if i > 0 && raw[i-1] == '$' {
+					arithStack = append(arithStack, i+1 < n && raw[i+1] == '(')
+				} else if !inArith() && i+1 < n && raw[i+1] == '(' {
+					arithStack = append(arithStack, true)
+				} else {
+					arithStack = append(arithStack, inArith())
+				}
+			case ')':
+				if len(arithStack) > 0 {
+					arithStack = arithStack[:len(arithStack)-1]
+				}
+			case '{':
+				if i > 0 && raw[i-1] == '$' {
+					braceExpDepth++
+				}
+			case '}':
+				if braceExpDepth > 0 {
+					braceExpDepth--
+				}
+			}
 			if ch == '{' && (i == 0 || raw[i-1] != '$') {
 				tokFlagBits |= posixTokUnquotedBrace
 			}
 			if ch == '(' && i > 0 && (raw[i-1] == '@' || raw[i-1] == '+' || raw[i-1] == '*' || raw[i-1] == '?' || raw[i-1] == '!') {
 				tokFlagBits |= posixTokUnquotedGlob
 			}
-			if useBuilder {
-				cur.WriteByte(ch)
-			} else if !hasTok {
-				tokStart = i
+			appendTokByte(i, ch)
+		case '*', '?', '[', ']':
+			if ch == '[' {
+				bracketDepth++
+			} else if ch == ']' && bracketDepth > 0 {
+				bracketDepth--
 			}
-			hasTok = true
-			tokNonSingle = true
-		case '*', '?', '[':
-			tokFlagBits |= posixTokUnquotedGlob
-			if useBuilder {
-				cur.WriteByte(ch)
-			} else if !hasTok {
-				tokStart = i
+			if ch != ']' {
+				tokFlagBits |= posixTokUnquotedGlob
 			}
-			hasTok = true
-			tokNonSingle = true
+			appendTokByte(i, ch)
 		default:
-			if useBuilder {
-				cur.WriteByte(ch)
-			} else if !hasTok {
-				tokStart = i
-			}
-			hasTok = true
-			tokNonSingle = true
+			appendTokByte(i, ch)
 		}
 	}
 	if inQuote != 0 {
 		segUnsaf = true
+		if seenTopHereDoc {
+			segHereDocFailClosed = true
+		}
 	}
 	flushSeg(n, false, false, false)
 	return segments
