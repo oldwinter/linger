@@ -3,6 +3,9 @@ import { Alert02Icon, CpuIcon } from "@hugeicons/core-free-icons";
 import { Icon } from "@/components/ui/icon";
 import { StatusPill } from "@/components/ui/status-pill";
 import { CountdownRing } from "@/features/local-models/viz";
+import { resolveLayoutPolicyFromContext } from "@/features/rooms/interface-mode/layout-policy";
+import { useInterfaceMode } from "@/features/rooms/interface-mode/workspace-context";
+import { settingsIaMessages as ia } from "@/features/settings/settings-ia-lingerx.messages";
 import type {
   TeamHubLocalSpeechEffectiveDevice,
   TeamHubLocalSpeechModel,
@@ -107,6 +110,8 @@ export function VoiceRuntimeTelemetryBar({
   readonly runtime?: VoiceRuntimeSnapshot;
 }) {
   const t = useT();
+  const showVoiceDiagnostics =
+    resolveLayoutPolicyFromContext(useInterfaceMode()).showVoiceDiagnostics;
   if (!runtime) return null;
 
   const deviceLabel = effectiveDeviceLabel(runtime.effective_device, t);
@@ -133,6 +138,39 @@ export function VoiceRuntimeTelemetryBar({
 
   if (!deviceLabel && !hasMemory && !isActiveState && !hasCountdown) {
     return null;
+  }
+
+  if (!showVoiceDiagnostics) {
+    const statusLabel =
+      runtime.state === "error"
+        ? t(ia.everydayVoiceBarError)
+        : runtime.state === "loading"
+          ? t(ia.everydayVoiceBarLoading)
+          : runtime.active_sessions > 0
+            ? t(ia.everydayVoiceBarActive, { count: runtime.active_sessions })
+            : t(ia.everydayVoiceBarReady);
+    const tone =
+      runtime.state === "error"
+        ? "danger"
+        : runtime.active_sessions > 0 ||
+            runtime.running ||
+            runtime.state === "loaded"
+          ? "success"
+          : "neutral";
+    return (
+      <div
+        aria-label={t(m.runtimeBarLabel)}
+        className={cn(
+          "flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border/70 bg-muted/25 px-3 py-2 text-xs tabular-nums",
+          className,
+        )}
+        data-voice-runtime-mode="everyday"
+        data-voice-runtime-telemetry=""
+        role="region"
+      >
+        <StatusPill tone={tone}>{statusLabel}</StatusPill>
+      </div>
+    );
   }
 
   const isGpuAccelerated =
@@ -249,6 +287,8 @@ export function VoiceFallbackBanner({
   >;
 }) {
   const t = useT();
+  const showVoiceDiagnostics =
+    resolveLayoutPolicyFromContext(useInterfaceMode()).showVoiceDiagnostics;
   const toDevice =
     effectiveDeviceLabel(runtime?.effective_device, t) ?? t(m.runtimeDeviceCpu);
   const requestedDevice =
@@ -279,8 +319,8 @@ export function VoiceFallbackBanner({
         size={14}
       />
       <div className="min-w-0 flex-1 space-y-1">
-        {showTransition && fromDevice ? (
-          <span className="inline-flex rounded-sm border border-[var(--app-status-warning-border)] bg-background/60 px-1.5 py-0.5 font-mono text-[10px] font-medium text-[var(--app-status-warning-text)]">
+        {showVoiceDiagnostics && showTransition && fromDevice ? (
+          <span className="inline-flex rounded-sm border border-[var(--app-status-warning-border)] bg-background/60 px-1.5 py-0.5 font-mono text-[11px] font-medium text-[var(--app-status-warning-text)]">
             {t(m.runtimeFallbackBadge, { from: fromDevice, to: toDevice })}
           </span>
         ) : null}
@@ -308,7 +348,9 @@ export function SpeechModelSpecStrip({
   }
   if (model.ram_estimate_bytes > 0) {
     specs.push(
-      t(m.specEstRam, { size: formatSpeechSize(model.ram_estimate_bytes, t) }),
+      t(m.specEstRam, {
+        size: formatSpeechSize(model.ram_estimate_bytes, t),
+      }),
     );
   }
   specs.push(t(model.gpu_supported ? m.specGpuSupported : m.specCpuOnly));
@@ -325,7 +367,7 @@ export function SpeechModelSpecStrip({
 
   return (
     <span
-      className="mt-1 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 font-mono text-[10px] tabular-nums text-muted-foreground/80"
+      className="mt-1 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 font-mono text-[11px] tabular-nums text-muted-foreground/80"
       data-speech-model-specs={model.id}
     >
       {specs.map((spec, idx) => (
@@ -387,7 +429,9 @@ export function TtsModelSpecStrip({
     );
   } else if (model.ram_estimate_bytes > 0) {
     specs.push(
-      t(m.specEstRam, { size: formatSpeechSize(model.ram_estimate_bytes, t) }),
+      t(m.specEstRam, {
+        size: formatSpeechSize(model.ram_estimate_bytes, t),
+      }),
     );
   }
   specs.push(t(model.gpu_supported ? m.specGpuSupported : m.specCpuOnly));
@@ -400,7 +444,7 @@ export function TtsModelSpecStrip({
 
   return (
     <span
-      className="mt-1 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 font-mono text-[10px] tabular-nums text-muted-foreground/80"
+      className="mt-1 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 font-mono text-[11px] tabular-nums text-muted-foreground/80"
       data-tts-model-specs={model.id}
     >
       {specs.map((spec, idx) => (

@@ -1,9 +1,43 @@
 import { cleanup, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 
-import { SettingRow } from "./settings-ui";
+import { SettingRow, SettingsPage, SETTINGS_PAGE_WIDTHS } from "./settings-ui";
 
 afterEach(cleanup);
+
+describe("SettingsPage two-tier width & embedded mode", () => {
+  it("defaults to 832px wide width for untouched pages and supports opt-in 680px reading width via width='reading'", () => {
+    expect(SETTINGS_PAGE_WIDTHS).toEqual({ reading: 680, wide: 832 });
+    const { rerender } = render(
+      <SettingsPage title="Channels">Body</SettingsPage>,
+    );
+    const main = screen.getByRole("main");
+    expect(main).toHaveAttribute("data-settings-width", "wide");
+    expect(main).toHaveClass("settings-page-wide");
+
+    rerender(
+      <SettingsPage title="General" width="reading">
+        Body
+      </SettingsPage>,
+    );
+    expect(screen.getByRole("main")).toHaveAttribute(
+      "data-settings-width",
+      "reading",
+    );
+    expect(screen.getByRole("main")).toHaveClass("settings-page-reading");
+  });
+
+  it("renders a div without duplicating main or h1 when embedded inside a hub", () => {
+    render(
+      <SettingsPage embedded title="MCP" width="wide">
+        <p>MCP body</p>
+      </SettingsPage>,
+    );
+    expect(screen.queryByRole("main")).toBeNull();
+    expect(screen.queryByRole("heading", { level: 1 })).toBeNull();
+    expect(screen.getByText("MCP body")).toBeVisible();
+  });
+});
 
 describe("SettingRow mobile HIG layout", () => {
   it("keeps compact controls inline on narrow mobile viewports without asymmetric selector justification", () => {

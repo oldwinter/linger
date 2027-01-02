@@ -26,6 +26,8 @@ export type SettingsRouteKey =
   | "resources"
   | "privacy-router"
   | "enterprise"
+  | "extensions"
+  | "connected-apps"
   | "modules"
   | "knowledge-vaults"
   | "mcp"
@@ -177,6 +179,18 @@ export async function loadSettingsRoute(
         Component: (
           await import("@/features/enterprise/enterprise-settings-page")
         ).EnterpriseSettingsPage,
+      };
+    case "extensions":
+      return {
+        Component: (
+          await import("@/features/settings/tools-lingerx/extensions-hub-page")
+        ).ExtensionsHubPage,
+      };
+    case "connected-apps":
+      return {
+        Component: (
+          await import("@/features/settings/models-hub-lingerx/settings-redirects")
+        ).ConnectedAppsExtensionsRedirect,
       };
     case "modules":
       return {

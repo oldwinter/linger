@@ -23,6 +23,9 @@ import { Icon } from "@/components/ui/icon";
 import { ModalDialog } from "@/components/ui/modal-dialog";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useAirgap } from "@/features/airgap/airgap-context";
+import { resolveLayoutPolicyFromContext } from "@/features/rooms/interface-mode/layout-policy";
+import { useInterfaceMode } from "@/features/rooms/interface-mode/workspace-context";
+import { settingsIaMessages as ia } from "@/features/settings/settings-ia-lingerx.messages";
 import { systemTelemetryQueryOptions } from "@/features/system-monitor/system-monitor-queries";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 import {
@@ -48,6 +51,7 @@ import {
 } from "./hub-search-normalize";
 import { localModelsMessages as m } from "./local-models.messages";
 import { localModelsUxMessages as ux } from "./locmodel-ux-lingerx/local-models-ux.messages";
+import { formatSimpleModelName } from "./locmodel-ux-lingerx/simple-mode-copy";
 import {
   localModelsHubSearchQueryOptions,
   localMultimodalStatusQueryKey,
@@ -139,6 +143,10 @@ export function HubSearchDrawer({
   tenantId,
 }: HubSearchDrawerProps) {
   const { language, t } = useTranslation();
+  const showModelEngineering =
+    resolveLayoutPolicyFromContext(
+      useInterfaceMode(),
+    ).showModelEngineeringTelemetry;
   const queryClient = useQueryClient();
   const airgap = useAirgap();
   const [draftQuery, setDraftQuery] = useState("Qwen3");
@@ -417,34 +425,40 @@ export function HubSearchDrawer({
                 ))}
               </div>
 
-              <div
-                aria-label={t(m.hubSearchFormatLabel)}
-                className={cn(
-                  "inline-flex rounded-lg border border-border",
-                  "bg-muted/60 p-0.5 text-xs",
-                )}
-                role="group"
-              >
-                {formatOptions.map((opt) => (
-                  <button
-                    aria-pressed={format === opt.id}
-                    className={cn(
-                      "rounded-md px-2 py-1 font-medium transition-colors",
-                      "focus-visible:outline-none focus-visible:ring-2",
-                      "focus-visible:ring-ring motion-reduce:transition-none",
-                      format === opt.id
-                        ? "bg-card text-foreground shadow-2xs"
-                        : "text-muted-foreground hover:text-foreground",
-                    )}
-                    data-hub-format={opt.id}
-                    key={opt.id}
-                    onClick={() => setFormat(opt.id)}
-                    type="button"
-                  >
-                    {opt.label}
-                  </button>
-                ))}
-              </div>
+              {showModelEngineering ? (
+                <div
+                  aria-label={t(m.hubSearchFormatLabel)}
+                  className={cn(
+                    "inline-flex rounded-lg border border-border",
+                    "bg-muted/60 p-0.5 text-xs",
+                  )}
+                  role="group"
+                >
+                  {formatOptions.map((opt) => (
+                    <button
+                      aria-pressed={format === opt.id}
+                      className={cn(
+                        "rounded-md px-2 py-1 font-medium transition-colors",
+                        "focus-visible:outline-none focus-visible:ring-2",
+                        "focus-visible:ring-ring motion-reduce:transition-none",
+                        format === opt.id
+                          ? "bg-card text-foreground shadow-2xs"
+                          : "text-muted-foreground hover:text-foreground",
+                      )}
+                      data-hub-format={opt.id}
+                      key={opt.id}
+                      onClick={() => setFormat(opt.id)}
+                      type="button"
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+              ) : (
+                <span className="text-xs text-muted-foreground">
+                  {t(ia.everydayHubFormatNote)}
+                </span>
+              )}
             </div>
 
             <div className="flex flex-wrap items-center gap-1">
@@ -608,8 +622,28 @@ export function HubSearchDrawer({
                   <div className="flex flex-wrap items-start justify-between gap-2">
                     <div className="min-w-0 flex-1">
                       <div className="flex flex-wrap items-center gap-1.5">
-                        <span className="truncate font-mono text-xs font-medium text-foreground">
-                          {item.repo_id}
+                        <span
+                          className={cn(
+                            "truncate text-xs font-medium text-foreground",
+                            showModelEngineering && "font-mono",
+                          )}
+                        >
+                          {showModelEngineering
+                            ? item.repo_id
+                            : formatSimpleModelName({
+                                display_name: (
+                                  item.title || item.repo_id
+                                ).replace(
+                                  /[\s·•:/_-]+(?:GGUF|ONNX|oMLX|MLX)\b/giu,
+                                  "",
+                                ),
+                                id: item.repo_id,
+                                name: (item.title || item.repo_id).replace(
+                                  /[\s·•:/_-]+(?:GGUF|ONNX|oMLX|MLX)\b/giu,
+                                  "",
+                                ),
+                                quant: item.quantization ?? "",
+                              })}
                         </span>
                         <span className="town-badge town-badge-neutral">
                           {item.hub === "modelscope"
@@ -646,18 +680,18 @@ export function HubSearchDrawer({
                             })}
                           </span>
                         ) : null}
-                        {item.quantization ? (
-                          <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] text-foreground">
+                        {showModelEngineering && item.quantization ? (
+                          <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-[11px] text-foreground">
                             {item.quantization}
                           </span>
                         ) : null}
-                        {item.format ? (
-                          <span className="font-mono uppercase text-[10px]">
+                        {showModelEngineering && item.format ? (
+                          <span className="font-mono uppercase text-[11px]">
                             {item.format}
                           </span>
                         ) : null}
-                        {item.suggested_engine ? (
-                          <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] text-foreground">
+                        {showModelEngineering && item.suggested_engine ? (
+                          <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-[11px] text-foreground">
                             {t(ch.hubResultSuggestedEngine, {
                               engine: item.suggested_engine,
                             })}

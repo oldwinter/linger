@@ -3,7 +3,6 @@ import {
   AiChipIcon,
   BeakerIcon,
   BubbleChatIcon,
-  Building03Icon,
   Clock01Icon,
   CloudIcon,
   DatabaseSync01Icon,
@@ -14,6 +13,7 @@ import {
   Mic01Icon,
   Plug01Icon,
   PlugSocketIcon,
+  PuzzleIcon,
   Shield01Icon,
   SmartPhone01Icon,
   SparklesIcon,
@@ -23,43 +23,24 @@ import {
 } from "@hugeicons/core-free-icons";
 import Layers01Icon from "@hugeicons/core-free-icons/Layers01Icon";
 
-import type { IconSvgElement } from "@/components/ui/icon";
-import type { Message } from "@/i18n/messages";
-
+import { settingsIaMessages as ia } from "../settings-ia-lingerx.messages";
 import { settingsMessages } from "../settings.messages";
+import type {
+  SettingsNavGroupSchema,
+  SettingsNavItemSchema,
+} from "./settings-nav-modes";
 import { settingsToolsMessages as tm } from "./settings-tools.messages";
 
-export interface SettingsNavItemSchema {
-  readonly icon: IconSvgElement;
-  readonly label: Message<string>;
-  readonly to: string;
-  /** Optional bilingual keywords to enrich inline Settings search. */
-  readonly keywords?: readonly string[];
-  /** When true, marks the item active for nested child paths (e.g. `/settings/tools/*`). */
-  readonly matchSubpaths?: boolean;
-  /** When true, only shown in the sidebar inside the LingerX Desktop shell. */
-  readonly desktopOnly?: boolean;
-}
-
-export interface SettingsNavGroupSchema {
-  readonly id:
-    | "core"
-    | "extensions"
-    | "devices"
-    | "preferences"
-    | "system"
-    | "enterprise";
-  /** Omit for the ungrouped top core block. */
-  readonly label?: Message<string>;
-  readonly items: readonly SettingsNavItemSchema[];
+export function isPrimarySettingsSidebarItem(
+  item: SettingsNavItemSchema,
+): boolean {
+  return item.foldedInto === undefined;
 }
 
 /**
- * Declarative flat-section schema for the Settings primary sidebar.
- *
- * Adding a new top-level settings destination (such as a future standalone
- * Point & Chat or Unified Gateway page) requires only appending one entry in
- * the appropriate group below.
+ * Converged 4-group schema for the Settings sidebar (`<= 14` visible items in
+ * Engineering mode) while retaining every legacy `to` destination for search,
+ * Cmd+K derivation, and Desktop/Mobile deep links.
  */
 export const SETTINGS_NAV_GROUPS: readonly SettingsNavGroupSchema[] = [
   {
@@ -147,6 +128,32 @@ export const SETTINGS_NAV_GROUPS: readonly SettingsNavGroupSchema[] = [
     label: tm.groupExtensions,
     items: [
       {
+        icon: PuzzleIcon,
+        label: ia.navExtensionsHub,
+        to: "extensions",
+        matchSubpaths: true,
+        keywords: [
+          "extensions",
+          "extensions hub",
+          "enabled",
+          "discover",
+          "mcp",
+          "skills",
+          "plugins",
+          "tools",
+          "connected apps",
+          "connectors",
+          "marketplace",
+          "kuozhan",
+          "\u6269\u5c55",
+          "\u6269\u5c55\u4e2d\u5fc3",
+          "\u63d2\u4ef6",
+          "\u6280\u80fd",
+          "\u5de5\u5177",
+        ],
+      },
+      {
+        foldedInto: "extensions",
         icon: PlugSocketIcon,
         label: tm.navMcp,
         to: "mcp",
@@ -163,6 +170,7 @@ export const SETTINGS_NAV_GROUPS: readonly SettingsNavGroupSchema[] = [
         ],
       },
       {
+        foldedInto: "extensions",
         icon: SparklesIcon,
         label: settingsMessages.skills,
         to: "skills",
@@ -177,6 +185,7 @@ export const SETTINGS_NAV_GROUPS: readonly SettingsNavGroupSchema[] = [
         ],
       },
       {
+        foldedInto: "extensions",
         icon: Plug01Icon,
         label: settingsMessages.plugins,
         to: "plugins",
@@ -191,6 +200,7 @@ export const SETTINGS_NAV_GROUPS: readonly SettingsNavGroupSchema[] = [
         ],
       },
       {
+        foldedInto: "extensions",
         icon: Wrench01Icon,
         label: tm.navTools,
         to: "tools",
@@ -208,15 +218,26 @@ export const SETTINGS_NAV_GROUPS: readonly SettingsNavGroupSchema[] = [
   },
   {
     id: "devices",
-    label: tm.groupDevicesAndChannels,
+    label: ia.groupDevicesAndConnections,
     items: [
       {
         icon: LaptopIcon,
         label: settingsMessages.computers,
         to: "computers",
-        keywords: ["local computer", "daemon", "runtime", "\u7535\u8111"],
+        keywords: [
+          "local computer",
+          "daemon",
+          "runtime",
+          "phones",
+          "mobile",
+          "pairing",
+          "\u7535\u8111",
+          "\u624b\u673a",
+          "\u914d\u5bf9",
+        ],
       },
       {
+        foldedInto: "computers",
         icon: SmartPhone01Icon,
         label: settingsMessages.phones,
         to: "phones",
@@ -244,35 +265,67 @@ export const SETTINGS_NAV_GROUPS: readonly SettingsNavGroupSchema[] = [
           "matrix",
           "mattermost",
           "imessage",
+          "trust network",
           "\u6e20\u9053",
           "\u5fae\u4fe1",
           "\u98de\u4e66",
           "\u9489\u9489",
+          "\u4fe1\u4efb\u7f51\u7edc",
         ],
+      },
+      {
+        foldedInto: "channels",
+        icon: UserGroupIcon,
+        label: settingsMessages.trustNetwork,
+        to: "trust-network",
       },
       {
         icon: CloudIcon,
         label: settingsMessages.companion,
         to: "companion",
       },
-      {
-        icon: UserGroupIcon,
-        label: settingsMessages.trustNetwork,
-        to: "trust-network",
-      },
     ],
   },
   {
-    id: "preferences",
-    label: tm.groupPreferencesAndPrivacy,
+    id: "system",
+    label: ia.groupRulesPrivacyAndSystem,
     items: [
+      {
+        icon: Idea01Icon,
+        label: settingsMessages.myRules,
+        to: "my-rules",
+        keywords: [
+          "rules",
+          "proactive",
+          "quiet",
+          "privacy",
+          "airlock",
+          "\u89c4\u5219",
+          "\u9690\u79c1",
+        ],
+      },
+      {
+        icon: Shield01Icon,
+        label: settingsMessages.privacyRouter,
+        to: "privacy-router",
+        keywords: ["privacy", "airlock", "pii", "\u9690\u79c1", "\u6c14\u95f8"],
+      },
       {
         icon: KeyboardIcon,
         label: settingsMessages.shortcuts,
         to: "shortcuts",
-        keywords: ["hotkeys", "keyboard", "\u5feb\u6377\u952e", "\u70ed\u952e"],
+        keywords: [
+          "hotkeys",
+          "keyboard",
+          "point & chat",
+          "point-chat",
+          "\u5feb\u6377\u952e",
+          "\u70ed\u952e",
+          "\u6307\u54ea\u95ee\u54ea",
+        ],
       },
       {
+        foldedInto: "shortcuts",
         icon: SparklesIcon,
         label: settingsMessages.pointChat,
         to: "point-chat",
@@ -293,36 +346,6 @@ export const SETTINGS_NAV_GROUPS: readonly SettingsNavGroupSchema[] = [
         ],
       },
       {
-        icon: Idea01Icon,
-        label: settingsMessages.myRules,
-        to: "my-rules",
-        keywords: ["rules", "proactive", "quiet", "\u89c4\u5219"],
-      },
-      {
-        icon: Shield01Icon,
-        label: settingsMessages.privacyRouter,
-        to: "privacy-router",
-        keywords: ["privacy", "airlock", "pii", "\u9690\u79c1", "\u6c14\u95f8"],
-      },
-      {
-        icon: Layers01Icon,
-        label: settingsMessages.modules,
-        to: "modules",
-        keywords: ["core modules", "\u6838\u5fc3\u6a21\u5757"],
-      },
-      {
-        icon: BeakerIcon,
-        label: settingsMessages.labs,
-        to: "labs",
-        keywords: ["labs", "experimental", "preview", "\u5b9e\u9a8c"],
-      },
-    ],
-  },
-  {
-    id: "system",
-    label: tm.groupSystemAndData,
-    items: [
-      {
         icon: Activity01Icon,
         label: settingsMessages.system,
         to: "system",
@@ -331,12 +354,22 @@ export const SETTINGS_NAV_GROUPS: readonly SettingsNavGroupSchema[] = [
           "resources",
           "usage",
           "network",
+          "data",
+          "migration",
+          "recovery",
+          "modules",
+          "labs",
           "\u7cfb\u7edf",
           "\u786c\u4ef6",
           "\u8d44\u6e90",
+          "\u6570\u636e",
+          "\u8fc1\u79fb",
+          "\u6a21\u5757",
+          "\u5b9e\u9a8c",
         ],
       },
       {
+        foldedInto: "system",
         icon: DatabaseSync01Icon,
         label: settingsMessages.dataMigration,
         to: "data",
@@ -356,6 +389,7 @@ export const SETTINGS_NAV_GROUPS: readonly SettingsNavGroupSchema[] = [
         ],
       },
       {
+        foldedInto: "system",
         icon: Clock01Icon,
         label: settingsMessages.recovery,
         to: "recovery",
@@ -369,6 +403,20 @@ export const SETTINGS_NAV_GROUPS: readonly SettingsNavGroupSchema[] = [
         ],
       },
       {
+        foldedInto: "system",
+        icon: Layers01Icon,
+        label: settingsMessages.modules,
+        to: "modules",
+        keywords: ["core modules", "\u6838\u5fc3\u6a21\u5757"],
+      },
+      {
+        foldedInto: "system",
+        icon: BeakerIcon,
+        label: settingsMessages.labs,
+        to: "labs",
+        keywords: ["labs", "experimental", "preview", "\u5b9e\u9a8c"],
+      },
+      {
         icon: InformationCircleIcon,
         label: settingsMessages.about,
         to: "about",
@@ -378,17 +426,11 @@ export const SETTINGS_NAV_GROUPS: readonly SettingsNavGroupSchema[] = [
   },
 ];
 
-export const SETTINGS_ENTERPRISE_ITEM_SCHEMA: SettingsNavItemSchema = {
-  icon: Building03Icon,
-  label: settingsMessages.enterprise,
-  to: "enterprise",
-  keywords: [
-    "enterprise",
-    "organization",
-    "rbac",
-    "policy",
-    "team bots",
-    "\u4f01\u4e1a",
-    "\u56e2\u961f\u673a\u5668\u4eba",
-  ],
-};
+export {
+  resolveEngineeringSiblingTabs,
+  SETTINGS_ENTERPRISE_ITEM_SCHEMA,
+  SETTINGS_EVERYDAY_NAV_GROUPS,
+  type SettingsNavGroupSchema,
+  type SettingsNavItemSchema,
+  type SettingsSiblingTabDescriptor,
+} from "./settings-nav-modes";
