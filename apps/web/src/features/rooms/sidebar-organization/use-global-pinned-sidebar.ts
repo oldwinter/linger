@@ -17,6 +17,11 @@ import {
   toggleCustomSectionPinned,
 } from "./global-pinned-lingerx";
 import {
+  buildSectionDragBinding,
+  reorderCustomSections,
+  shiftCustomSection,
+} from "./custom-section-reorder";
+import {
   assignRoomToCustomSection,
   BUILTIN_SECTION_IDS,
   reorderRoomInSection,
@@ -370,10 +375,50 @@ export function useGlobalPinnedSidebar({
     [canPinOnServer, onPinRoom, roomById, updateOrganization],
   );
 
+  const handleDropCustomSection = useCallback(
+    (params: {
+      position: "before" | "after";
+      sourceSectionId: string;
+      targetSectionId: string;
+    }) => {
+      updateOrganization((current) => reorderCustomSections(current, params));
+    },
+    [updateOrganization],
+  );
+
   const dragDrop = useSidebarDragDrop({
+    onDropCustomSection: handleDropCustomSection,
     onDropOnRow: handleDropOnRow,
     onDropOnSection: handleDropOnSection,
   });
+
+  const shiftCustomSectionOrder = useCallback(
+    (
+      sectionId: string,
+      direction: "up" | "down",
+      visibleCustomSectionIds: readonly string[],
+    ) => {
+      updateOrganization((current) =>
+        shiftCustomSection(current, {
+          direction,
+          sectionId,
+          visibleCustomSectionIds,
+        }),
+      );
+    },
+    [updateOrganization],
+  );
+
+  const getSectionDragBinding = useCallback(
+    (section: SidebarSection, visibleCustomSectionIds: readonly string[]) =>
+      buildSectionDragBinding({
+        dragDrop,
+        section,
+        shiftCustomSectionOrder,
+        visibleCustomSectionIds,
+      }),
+    [dragDrop, shiftCustomSectionOrder],
+  );
 
   const shiftRow = useCallback(
     (params: {
@@ -429,6 +474,7 @@ export function useGlobalPinnedSidebar({
     closeCustomSectionMenu,
     dragDrop,
     effectiveSections,
+    getSectionDragBinding,
     globalPinnedEntries,
     globalPinnedEntryKeys,
     globalPinnedRoomIds,
@@ -437,6 +483,7 @@ export function useGlobalPinnedSidebar({
     handleToggleCustomSectionPin,
     openCustomSectionMenu,
     roomById,
+    shiftCustomSectionOrder,
     shiftRow,
     showGlobalPinnedInStatus,
     statusDedupRoomIds,

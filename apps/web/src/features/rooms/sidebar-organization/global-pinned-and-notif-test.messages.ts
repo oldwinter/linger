@@ -14,6 +14,8 @@ export const globalPinnedAndNotifTestMessages = defineMessages(
     pinnedTypeSection: "Section",
     pinnedSectionExpand: "Expand pinned section {name}",
     pinnedSectionCollapse: "Collapse pinned section {name}",
+    reorderSectionHandle: "Reorder section {name}",
+    reorderSectionHint: "Drag to reorder, or use Up and Down arrow keys",
     sendTestNotification: "Test notification",
     testNotificationTitle: "LingerX test notification",
     testNotificationBody:

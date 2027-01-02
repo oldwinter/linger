@@ -236,7 +236,10 @@ import {
 } from "./sidebar-stream-lingerx/status-stream-model";
 import type { RoomSidebarSortMode } from "./sidebar-organization/sidebar-organization-storage";
 import { useSyncedRoomSidebarOrganization } from "./sidebar-organization/sidebar-organization-sync";
-import { SidebarSectionHeader } from "./sidebar-organization/sidebar-section-header";
+import {
+  SidebarDropIndicator,
+  SidebarSectionHeader,
+} from "./sidebar-organization/sidebar-section-header";
 import {
   SidebarActiveFilterChip,
   SidebarFilterSortMenu,
@@ -1078,6 +1081,16 @@ export function RoomSecondaryNavigation({
       streamPreferences.hiddenSectionIds,
     ],
   );
+  const visibleCustomSectionIds = useMemo(
+    () =>
+      visibilityResult.visibleSections
+        .filter(
+          (section): section is SidebarSection & { customSectionId: string } =>
+            section.kind === "custom" && Boolean(section.customSectionId),
+        )
+        .map((section) => section.customSectionId),
+    [visibilityResult.visibleSections],
+  );
   const customizePopoverData = useMemo(
     () =>
       buildSidebarCustomizePopoverData({
@@ -1279,6 +1292,9 @@ export function RoomSecondaryNavigation({
   }, [revealTarget]);
   const reorderKeyParts: string[] = [];
   for (const section of globalPinned.effectiveSections) {
+    if (section.kind === "custom") {
+      reorderKeyParts.push(`sec:${section.id}`);
+    }
     if (section.collapsed) continue;
     if (section.kind === "pinned") {
       for (const key of globalPinned.globalPinnedEntryKeys) {
@@ -2992,9 +3008,10 @@ export function RoomSecondaryNavigation({
                       const sectionRoomIndexById = new Map(
                         sectionRooms.map((item, index) => [item.id, index]),
                       );
-                      const sectionDropActive =
-                        dragDrop.dropTarget?.kind === "section" &&
-                        dragDrop.dropTarget.sectionId === section.id;
+                      const sectionDrag = globalPinned.getSectionDragBinding(
+                        section,
+                        visibleCustomSectionIds,
+                      );
                       const renderSectionRoom = (
                         room: TeamHubRoomListItem,
                         roomIndex: number,
@@ -3009,17 +3026,23 @@ export function RoomSecondaryNavigation({
 
                       return (
                         <div
-                          className={
+                          className={cn(
+                            "relative",
                             showSectionHeader
                               ? "space-y-0.5 pt-1 first:pt-0"
-                              : "space-y-1"
-                          }
+                              : "space-y-1",
+                            sectionDrag.isDragging ? "opacity-45" : "",
+                          )}
                           data-sidebar-section={section.id}
                           key={section.id}
+                          onDragLeave={sectionDrag.wrapperOnDragLeave}
                         >
+                          <SidebarDropIndicator
+                            position={sectionDrag.dropIndicator}
+                          />
                           {showSectionHeader ? (
                             <SidebarSectionHeader
-                              dropActive={sectionDropActive}
+                              {...sectionDrag.headerProps}
                               needsYouBadge={(() => {
                                 const folderSummary =
                                   folderNeedsYouBySectionId.get(section.id);
@@ -3049,18 +3072,6 @@ export function RoomSecondaryNavigation({
                                         section: customRecord,
                                       })
                                   : undefined
-                              }
-                              onDragLeave={(event) =>
-                                dragDrop.handleSectionDragLeave(
-                                  event,
-                                  section.id,
-                                )
-                              }
-                              onDragOver={(event) =>
-                                dragDrop.handleSectionDragOver(event, section)
-                              }
-                              onDrop={(event) =>
-                                dragDrop.handleSectionDrop(event, section)
                               }
                               onRename={
                                 customRecord
@@ -3105,23 +3116,12 @@ export function RoomSecondaryNavigation({
                             <div
                               className={cn(
                                 "rounded-lg border border-dashed px-2.5 py-2 text-2xs text-app-muted transition-colors",
-                                sectionDropActive
+                                sectionDrag.sectionDropActive
                                   ? "border-ring bg-app-hover/80 text-app-ink"
                                   : "border-border/70",
                               )}
                               data-testid={`custom-section-empty-${section.customSectionId}`}
-                              onDragLeave={(event) =>
-                                dragDrop.handleSectionDragLeave(
-                                  event,
-                                  section.id,
-                                )
-                              }
-                              onDragOver={(event) =>
-                                dragDrop.handleSectionDragOver(event, section)
-                              }
-                              onDrop={(event) =>
-                                dragDrop.handleSectionDrop(event, section)
-                              }
+                              {...sectionDrag.emptyDropProps}
                             >
                               {t(roomListMessages.sectionEmptyDropHint)}
                             </div>
@@ -3141,7 +3141,10 @@ export function RoomSecondaryNavigation({
                               roomIndexById={sectionRoomIndexById}
                             />
                           ) : computerGroups ? (
-                            <div className="space-y-1">
+                            <div
+                              className="space-y-1"
+                              {...sectionDrag.bodyDragProps}
+                            >
                               {computerGroups.map((group) => {
                                 if (layout.variant === "B" && !group.computer) {
                                   return group.rooms.map((room) =>
@@ -3190,7 +3193,10 @@ export function RoomSecondaryNavigation({
                               })}
                             </div>
                           ) : (
-                            <div className="space-y-1">
+                            <div
+                              className="space-y-1"
+                              {...sectionDrag.bodyDragProps}
+                            >
                               {sectionRooms.map((room, roomIndex) =>
                                 renderSectionRoom(room, roomIndex, false),
                               )}
@@ -3338,12 +3344,20 @@ export function RoomSecondaryNavigation({
         onDelete={(section) =>
           setSectionDialogIntent({ mode: "delete", section })
         }
+        onMoveSection={(sectionId, direction) =>
+          globalPinned.shiftCustomSectionOrder(
+            sectionId,
+            direction,
+            visibleCustomSectionIds,
+          )
+        }
         onRename={(section) =>
           setSectionDialogIntent({ mode: "rename", section })
         }
         onTogglePin={globalPinned.handleToggleCustomSectionPin}
         openMenu={globalPinned.openCustomSectionMenu}
         organization={organization}
+        visibleCustomSectionIds={visibleCustomSectionIds}
       />
       {deletingRoom
         ? createPortal(
@@ -3677,19 +3691,7 @@ function NavRow({
       {badge ? (
         <div className="relative z-10 ml-auto shrink-0 pr-1.5">{badge}</div>
       ) : null}
-      {dropIndicator ? (
-        <div
-          aria-hidden="true"
-          className={cn(
-            "pointer-events-none absolute inset-x-2 z-20 flex items-center",
-            dropIndicator === "before" ? "-top-0.5" : "-bottom-0.5",
-          )}
-          data-drop-indicator={dropIndicator}
-        >
-          <span className="size-1.5 shrink-0 rounded-full bg-ring" />
-          <span className="h-0.5 flex-1 rounded-full bg-ring" />
-        </div>
-      ) : null}
+      <SidebarDropIndicator position={dropIndicator} />
     </div>
   );
 }

@@ -7,6 +7,8 @@
     "pinnedTypeSection": "分组",
     "pinnedSectionExpand": "展开已置顶分组 {name}",
     "pinnedSectionCollapse": "折叠已置顶分组 {name}",
+    "reorderSectionHandle": "调整分组 {name} 排序",
+    "reorderSectionHint": "拖动排序，或按上下方向键调整顺序",
     "sendTestNotification": "测试通知",
     "testNotificationTitle": "LingerX 测试通知",
     "testNotificationBody": "通知通道工作正常。有需要你处理的新消息时，会在这里提醒你。",
