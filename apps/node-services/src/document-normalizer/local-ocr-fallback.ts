@@ -1,11 +1,17 @@
-import fs from "node:fs";
 import path from "node:path";
 import { deflateSync } from "node:zlib";
 
+import {
+  assertNoSymlinkAncestorsSync,
+  hasAsciiControlChars,
+  hasTraversalSegment,
+  readConfinedRegularFileSync,
+} from "../confined-file-io.js";
 import { combineAbortSignals } from "./document-normalizer-lingerx.js";
 
 const MAX_GATEWAY_DESCRIPTOR_BYTES = 16 * 1024;
 const MAX_LOCAL_OCR_IMAGE_BYTES = 12 * 1024 * 1024;
+const MAX_LOCAL_OCR_RESPONSE_BYTES = 2 * 1024 * 1024;
 const MAX_PDF_IMAGE_DIMENSION = 4096;
 const MAX_PDF_IMAGE_PIXELS = 16_000_000;
 const DEFAULT_LOCAL_OCR_TIMEOUT_MS = 20_000;
@@ -79,47 +85,57 @@ export function resolveLocalOcrGateway(
     candidates.push(testOverrideGatewayFile);
   } else {
     const explicit = env.TEAMHUB_LOCAL_MEDIA_GATEWAY_FILE?.trim();
-    if (explicit && !/[\r\n\0]/u.test(explicit)) {
+    if (
+      explicit &&
+      !hasAsciiControlChars(explicit) &&
+      !hasTraversalSegment(explicit)
+    ) {
       candidates.push(explicit);
     }
     const stateDir = env.LINGER_COMPUTER_STATE_DIR?.trim();
-    if (stateDir && !/[\r\n\0]/u.test(stateDir)) {
+    if (
+      stateDir &&
+      !hasAsciiControlChars(stateDir) &&
+      !hasTraversalSegment(stateDir)
+    ) {
       candidates.push(
         path.join(path.resolve(stateDir), "local-media", "gateway.json"),
       );
     }
     const omlxDescriptor = env.MEMORY_LOCAL_OMLX_DESCRIPTOR_FILE?.trim();
-    if (omlxDescriptor && !/[\r\n\0]/u.test(omlxDescriptor)) {
+    if (
+      omlxDescriptor &&
+      !hasAsciiControlChars(omlxDescriptor) &&
+      !hasTraversalSegment(omlxDescriptor)
+    ) {
       const resolvedDesc = path.resolve(omlxDescriptor);
       if (
         path.basename(resolvedDesc) === "omlx-runtime.json" &&
         path.basename(path.dirname(resolvedDesc)) === "local-models"
       ) {
-        const derivedStateDir = path.dirname(path.dirname(resolvedDesc));
-        candidates.push(
-          path.join(derivedStateDir, "local-media", "gateway.json"),
-        );
+        try {
+          assertNoSymlinkAncestorsSync(
+            path.dirname(resolvedDesc),
+            "Local OCR gateway descriptor",
+          );
+          const derivedStateDir = path.dirname(path.dirname(resolvedDesc));
+          candidates.push(
+            path.join(derivedStateDir, "local-media", "gateway.json"),
+          );
+        } catch {
+          // Reject symlinked OMLX descriptor parent or ancestors fail-closed.
+        }
       }
     }
   }
 
   for (const descriptorPath of candidates) {
     try {
-      const parentDir = path.dirname(descriptorPath);
-      const parentStat = fs.lstatSync(parentDir);
-      if (!parentStat.isDirectory() || parentStat.isSymbolicLink()) {
-        continue;
-      }
-      const stat = fs.lstatSync(descriptorPath);
-      if (
-        !stat.isFile() ||
-        stat.isSymbolicLink() ||
-        stat.size <= 0 ||
-        stat.size > MAX_GATEWAY_DESCRIPTOR_BYTES
-      ) {
-        continue;
-      }
-      const raw = fs.readFileSync(descriptorPath, "utf8");
+      const { content: raw } = readConfinedRegularFileSync(descriptorPath, {
+        maxBytes: MAX_GATEWAY_DESCRIPTOR_BYTES,
+        allowEmpty: false,
+        label: "Local OCR gateway descriptor",
+      });
       const parsed: unknown = JSON.parse(raw);
       if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
         continue;
@@ -128,7 +144,7 @@ export function resolveLocalOcrGateway(
       const rawUrl = typeof rec.url === "string" ? rec.url : "";
       const token = typeof rec.token === "string" ? rec.token.trim() : "";
       const safeUrl = isLoopbackGatewayUrl(rawUrl);
-      if (safeUrl && token) {
+      if (safeUrl && token && !hasAsciiControlChars(token)) {
         return { url: safeUrl, token };
       }
     } catch {
@@ -204,6 +220,43 @@ export interface LocalOcrOutcome {
   readonly text: string | null;
 }
 
+async function readBoundedResponseUtf8(
+  response: Response,
+  maxBytes: number,
+): Promise<string | null> {
+  const contentLength = response.headers.get("content-length");
+  if (contentLength !== null) {
+    const declared = Number(contentLength);
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      await response.body?.cancel().catch(() => undefined);
+      return null;
+    }
+  }
+  if (!response.body) {
+    const text = await response.text();
+    return Buffer.byteLength(text, "utf8") <= maxBytes ? text : null;
+  }
+  const reader = response.body.getReader();
+  const chunks: Buffer[] = [];
+  let totalBytes = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      totalBytes += value.byteLength;
+      if (totalBytes > maxBytes) {
+        await reader.cancel().catch(() => undefined);
+        return null;
+      }
+      chunks.push(Buffer.from(value));
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return Buffer.concat(chunks, totalBytes).toString("utf8");
+}
+
 /**
  * Structured on-device local OCR fallback that distinguishes unconfigured
  * environments from empty recognition results and transient unavailability.
@@ -259,6 +312,7 @@ export async function recognizeImageViaLocalOcrDetailed(
   try {
     const response = await fetch(`${gateway.url}/v1/local-media/ocr`, {
       method: "POST",
+      redirect: "error",
       headers: {
         Authorization: `Bearer ${gateway.token}`,
         "Content-Type": "application/json",
@@ -274,10 +328,14 @@ export async function recognizeImageViaLocalOcrDetailed(
       await response.body?.cancel().catch(() => undefined);
       return { status: "unavailable", text: null };
     }
-    const parsed: unknown = await response.json();
-    if (options?.signal?.aborted) {
+    const rawBody = await readBoundedResponseUtf8(
+      response,
+      MAX_LOCAL_OCR_RESPONSE_BYTES,
+    );
+    if (rawBody === null || options?.signal?.aborted) {
       return { status: "unavailable", text: null };
     }
+    const parsed: unknown = JSON.parse(rawBody);
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
       return { status: "unavailable", text: null };
     }

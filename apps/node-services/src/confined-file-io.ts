@@ -38,6 +38,7 @@ export {
   ensureConfinedParentDirSync,
   hardenConfinedDirMode,
   hardenConfinedDirModeSync,
+  hasAsciiControlChars,
   hasTraversalSegment,
   isCanonicalPathStrictlyInsideRoot,
   pinParentDir,
@@ -56,6 +57,8 @@ export {
 
 export {
   appendConfinedFile,
+  pinConfinedChildDir,
+  removeConfinedDirTree,
   renameConfinedSiblingFile,
   writeConfinedFileAtomic,
   writeConfinedFileAtomicSync,
