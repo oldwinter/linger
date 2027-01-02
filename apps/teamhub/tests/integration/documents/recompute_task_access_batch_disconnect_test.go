@@ -151,6 +151,17 @@ func assertNoNotificationWithin(t *testing.T, ctx context.Context, listener *pgx
 	}
 }
 
+func waitRiverFetchCooldownWindow(t *testing.T, ctx context.Context, window time.Duration) {
+	t.Helper()
+	timer := time.NewTimer(window)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		t.Fatalf("context canceled while waiting for River fetch cooldown window (%s): %v", window, ctx.Err())
+	case <-timer.C:
+	}
+}
+
 func TestRecomputeTaskAllActorAccessBatchDisconnectSemantics(t *testing.T) {
 	ctx := t.Context()
 	db, pool := newUnifiedDocumentDatabase(t, documentfixture.IdentitySQL)
@@ -294,7 +305,7 @@ func TestRecomputeTaskAllActorAccessBatchDisconnectSemantics(t *testing.T) {
 		tracedPool, tracer := newQueryCountingPool(t, pool)
 
 		// Clear River's 1ms FetchCooldownMin limiter window before the rollback probe.
-		time.Sleep(5 * time.Millisecond)
+		waitRiverFetchCooldownWindow(t, ctx, 5*time.Millisecond)
 
 		txRollback, err := tracedPool.Begin(ctx)
 		if err != nil {
@@ -337,7 +348,7 @@ func TestRecomputeTaskAllActorAccessBatchDisconnectSemantics(t *testing.T) {
 		}
 
 		// Clear River's 1ms FetchCooldownMin limiter window before the commit probe.
-		time.Sleep(5 * time.Millisecond)
+		waitRiverFetchCooldownWindow(t, ctx, 5*time.Millisecond)
 
 		txCommit, err := tracedPool.Begin(ctx)
 		if err != nil {
