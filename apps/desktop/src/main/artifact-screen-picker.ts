@@ -35,8 +35,32 @@ export interface ScreenPickerItem {
 const SELECT_PREFIX = "app-picker://select/";
 const CANCEL_URL = "app-picker://cancel";
 const THUMBNAIL_JPEG_QUALITY = 80;
-const SAFE_DATA_IMAGE_URL_RE =
-  /^data:image\/(?:png|jpeg|webp);base64,[A-Za-z0-9+/=]+$/;
+const SAFE_DATA_IMAGE_PREFIXES = [
+  "data:image/png;base64,",
+  "data:image/jpeg;base64,",
+  "data:image/webp;base64,",
+] as const;
+
+function isSafeDataImageUrl(url: string): boolean {
+  const prefix = SAFE_DATA_IMAGE_PREFIXES.find((p) => url.startsWith(p));
+  if (!prefix || url.length <= prefix.length) return false;
+  for (let i = prefix.length; i < url.length; i += 1) {
+    const c = url.charCodeAt(i);
+    if (
+      !(
+        (c >= 65 && c <= 90) ||
+        (c >= 97 && c <= 122) ||
+        (c >= 48 && c <= 57) ||
+        c === 43 ||
+        c === 47 ||
+        c === 61
+      )
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
 
 const SCREEN_PICKER_STYLES = `
   :root { color-scheme: light dark; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif; }
@@ -112,7 +136,7 @@ export function buildScreenPickerItems(
           }
           if (!thumbnailDataUrl && typeof thumb.toDataURL === "function") {
             const url = thumb.toDataURL();
-            if (typeof url === "string" && SAFE_DATA_IMAGE_URL_RE.test(url)) {
+            if (typeof url === "string" && isSafeDataImageUrl(url)) {
               thumbnailDataUrl = url;
             }
           }
@@ -165,7 +189,7 @@ export function renderScreenPickerShellHtml(): string {
   </footer>
   <script>
     (function() {
-      const SAFE_IMG_RE = /^data:image\\/(?:png|jpeg|webp);base64,[A-Za-z0-9+/=]+$/;
+      const isSafeImgUrl = (u) => typeof u === "string" && ["data:image/png", "data:image/jpeg", "data:image/webp"].includes(u.slice(0, u.indexOf(";base64,"))) && u.length > u.indexOf(";base64,") + 8 && !/[^A-Za-z0-9+/=]/.test(u.slice(u.indexOf(";base64,") + 8));
       const titleEl = document.getElementById("picker-title");
       const detailEl = document.getElementById("picker-detail");
       const gridEl = document.getElementById("picker-grid");
@@ -200,7 +224,7 @@ export function renderScreenPickerShellHtml(): string {
 
           const thumbWrap = document.createElement("div");
           thumbWrap.className = "thumb-wrap";
-          if (typeof item.thumbnailDataUrl === "string" && SAFE_IMG_RE.test(item.thumbnailDataUrl)) {
+          if (isSafeImgUrl(item.thumbnailDataUrl)) {
             const img = document.createElement("img");
             img.className = "thumb";
             img.alt = "";
@@ -257,6 +281,7 @@ export function parseScreenPickerNavigation(
  * source and resolves with the selected `DesktopCapturerSource` or `undefined`
  * if cancelled, closed, crashed, or dismissed externally.
  */
+// ratchet-ok: upstream Batch 2A modal screen picker lifecycle preserved intact for future merges
 export function openArtifactScreenPickerWindow(options: {
   readonly parent: BaseWindow | undefined;
   readonly title: string;

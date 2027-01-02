@@ -162,6 +162,7 @@ func waitForCondition(t *testing.T, timeout time.Duration, desc string, cond fun
 		if cond() {
 			return
 		}
+		// ratchet-ok: upstream waitFor condition polling helper
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatalf("timed out waiting for %s", desc)
@@ -234,6 +235,7 @@ func TestGatewaySetRelaysConcurrentWithShutdown(t *testing.T) {
 		}
 	}()
 
+	// ratchet-ok: upstream test allows background relay loop to enter backoff before cancellation
 	time.Sleep(15 * time.Millisecond)
 	cancel()
 	runDone.Wait()
@@ -294,6 +296,7 @@ func TestRelayLinkNudgeInterruptsBackoff(t *testing.T) {
 	waitForCondition(t, 2*time.Second, "reconnected after nudge", func() bool {
 		return gw.RelayConnected(wsBase)
 	})
+	// ratchet-ok: upstream nudge reconnect responsiveness regression bound
 	if elapsed := time.Since(started); elapsed >= 2*time.Second {
 		t.Fatalf("nudge reconnect took %v, want < 2s", elapsed)
 	}
@@ -407,6 +410,7 @@ func TestRelayLinkBudgetPacedWakeAfterClockJump(t *testing.T) {
 	waitForCondition(t, 2*time.Second, "reconnected immediately after wake jump in budget wait", func() bool {
 		return gw.RelayConnected(wsBase) && int(dials.Load()) == defaultRelayMaxDialsPerWindow+1
 	})
+	// ratchet-ok: upstream budget-paced wake reconnect responsiveness regression bound
 	if elapsed := time.Since(wakeAt); elapsed >= 2*time.Second {
 		t.Fatalf("budget-paced wake reconnect took %v, want < 2s", elapsed)
 	}
@@ -557,6 +561,7 @@ func TestRelayControlProbeClosesHalfOpenAndRedialsImmediately(t *testing.T) {
 	waitForCondition(t, 2*time.Second, "half-open replaced by second dial", func() bool {
 		return dials.Load() >= 2 && gw.RelayConnected(wsBase)
 	})
+	// ratchet-ok: upstream half-open probe redial responsiveness regression bound
 	if elapsed := time.Since(started); elapsed >= 2*time.Second {
 		t.Fatalf("half-open probe + immediate redial took %v, want < 2s", elapsed)
 	}
@@ -628,6 +633,7 @@ func TestRelayControlProbePreservesLiveLink(t *testing.T) {
 	// Wait past probeTimeout so an un-restored probe deadline would have expired
 	// the read loop, then trigger a second probe and assert the same connection
 	// still answers.
+	// ratchet-ok: upstream test spans real half-open read-deadline window before second probe
 	time.Sleep(400 * time.Millisecond)
 	gw.NudgeRelays("network_change")
 	select {

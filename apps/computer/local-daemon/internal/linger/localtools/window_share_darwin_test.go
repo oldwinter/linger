@@ -1088,6 +1088,7 @@ done
 		if raw, readErr := os.ReadFile(logPath); readErr == nil && strings.Contains(string(raw), `"watch":702`) {
 			break
 		}
+		// ratchet-ok: upstream polling wait for helper subprocess log flush
 		time.Sleep(10 * time.Millisecond)
 	}
 	raw, err := os.ReadFile(logPath)

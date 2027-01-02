@@ -191,6 +191,7 @@ func TestRelaySpareReadIdleTimeoutAndPingRefresh(t *testing.T) {
 		// confirming each echoed Pong before advancing so deadline refreshes are
 		// verified directly rather than assumed.
 		for _, payload := range []string{"keep-1", "keep-2", "keep-3"} {
+			// ratchet-ok: upstream keepalive test spaces real websocket pings across read deadline window
 			time.Sleep(150 * time.Millisecond)
 			if err := serverConn.WriteControl(websocket.PingMessage, []byte(payload), time.Now().Add(time.Second)); err != nil {
 				t.Fatalf("write ping %q: %v", payload, err)

@@ -48,7 +48,8 @@ func newRelayDialPacer(maxDials int, window, base, backoffCap time.Duration, ran
 			if n <= 0 {
 				return 0
 			}
-			return rand.N(n) //nolint:gosec // retry jitter needs no secrecy
+			// #nosec G404 -- retry jitter needs no secrecy.
+			return rand.N(n)
 		}
 	}
 	return &relayDialPacer{

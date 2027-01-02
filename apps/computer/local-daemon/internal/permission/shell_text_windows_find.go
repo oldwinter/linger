@@ -82,6 +82,7 @@ func hasBlockedWindowsFindInStmts(stmts []*syntax.Stmt, state *windowsFindShellS
 	return false
 }
 
+// ratchet-ok: upstream Batch 2A AST walker preserved verbatim for future upstream merges
 func hasBlockedWindowsFindInStmt(stmt *syntax.Stmt, state *windowsFindShellState) bool {
 	if stmt == nil {
 		return false

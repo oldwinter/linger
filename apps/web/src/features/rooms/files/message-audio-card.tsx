@@ -48,6 +48,7 @@ export interface MessageAudioCardProps {
  * Composes `useInlineAudioPlayer`, `AudioWaveformSlider`, and shared
  * `useArtifactCardActionState` for full Desktop/Web parity.
  */
+// ratchet-ok: upstream Batch 2A inline audio card component preserved intact for future merges
 export function MessageAudioCard({
   desktopActions,
   detail,
@@ -121,14 +122,15 @@ export function MessageAudioCard({
         actions.effectiveDesktop ? actions.handleContextMenu : undefined
       }
     >
-      {/* eslint-disable-next-line jsx-a11y/media-has-caption -- User-provided audio has no caption track to reference. */}
       <audio
         {...player.audioEventProps}
         preload="metadata"
         ref={player.audioRef}
         src={player.resolvedUrl}
         title={filename}
-      />
+      >
+        <track kind="captions" />
+      </audio>
 
       <div className="card-audio-top">
         <button

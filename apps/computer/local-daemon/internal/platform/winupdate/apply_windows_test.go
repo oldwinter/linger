@@ -1003,6 +1003,7 @@ func TestWinUpdateHelperSleep(t *testing.T) {
 	if os.Getenv("GO_WANT_WINUPDATE_SLEEP") != "1" {
 		return
 	}
+	// ratchet-ok: real child process hold time so Win32 WaitForSingleObject parent-exit wait can be verified
 	time.Sleep(400 * time.Millisecond)
 	os.Exit(0)
 }
@@ -1037,6 +1038,7 @@ func TestApplyWaitsForRealParentProcessExit(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Apply with ParentPID failed: %v", err)
 	}
+	// ratchet-ok: real Win32 child process exit-wait lower-bound check against 400ms helper process
 	if elapsed < 250*time.Millisecond {
 		t.Fatalf("expected Apply to wait for child process exit, returned in %s", elapsed)
 	}

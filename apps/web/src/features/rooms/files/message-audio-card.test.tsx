@@ -535,6 +535,7 @@ describe("MessageAudioCard", () => {
     // Subsequent durationchange must not re-fetch after settled silent decode.
     setMediaMetric(audio, "duration", 12.2);
     fireEvent.durationChange(audio);
+    // ratchet-ok: upstream negative-assertion settle window verifying single metadata fetch on duration change
     await new Promise((resolve) => setTimeout(resolve, 10));
     expect(fetchSpy).toHaveBeenCalledOnce();
 

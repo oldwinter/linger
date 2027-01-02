@@ -16,11 +16,6 @@ const (
 	// relayMaxMessage and relayMaxControlBytes match the Relay's per-message limits.
 	relayMaxMessage      = 70000
 	relayMaxControlBytes = 4096
-
-	// tcpNotSentLowatBytes caps unsent bytes queued in the kernel TCP send buffer
-	// on Darwin and Linux so control and interactive frames never sit behind
-	// megabytes of buffered bulk download data, and backpressure surfaces early.
-	tcpNotSentLowatBytes = 128 * 1024
 )
 
 var errPongClosed = errors.New("wsWire closed before writing pong")

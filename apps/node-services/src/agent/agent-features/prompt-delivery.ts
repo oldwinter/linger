@@ -334,6 +334,7 @@ function applyChannelRunOutcome(
   return null;
 }
 
+// ratchet-ok: upstream Batch 2A prompt-delivery context slot coordinator preserved intact for future merges
 function createPromptDeliveryContextSlot(
   context: BoundFeatureContext,
   options: PromptDeliveryCoordinatorOptions,

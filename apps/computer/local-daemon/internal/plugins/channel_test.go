@@ -332,6 +332,7 @@ done
 					if _, err := os.Stat(path); os.IsNotExist(err) != exists {
 						return
 					}
+					// ratchet-ok: upstream polling loop waiting for plugin file materialization
 					time.Sleep(10 * time.Millisecond)
 				}
 				t.Fatal("timed out waiting for", path)

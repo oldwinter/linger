@@ -797,6 +797,49 @@ type validatedRequest struct {
 	stagedTreeSHA256 string
 }
 
+func validateRequestOptionalPaths(req Request, installDir, stagedDir, wrapperDir string) (logPath, resultPath, archivePath string, err error) {
+	if strings.TrimSpace(req.LogPath) != "" {
+		cleanedLog, pathErr := validateLocalPath(req.LogPath, "logPath")
+		if pathErr != nil {
+			return "", "", "", pathErr
+		}
+		if pathWithin(cleanedLog, installDir) || pathWithin(cleanedLog, stagedDir) || (wrapperDir != "" && pathWithin(cleanedLog, wrapperDir)) {
+			return "", "", "", errors.New("logPath must lie outside installDir and stagedDir")
+		}
+		logPath = cleanedLog
+	}
+
+	if strings.TrimSpace(req.ResultPath) != "" {
+		cleanedResult, pathErr := validateLocalPath(req.ResultPath, "resultPath")
+		if pathErr != nil {
+			return "", "", "", pathErr
+		}
+		if pathWithin(cleanedResult, installDir) || pathWithin(cleanedResult, stagedDir) || (wrapperDir != "" && pathWithin(cleanedResult, wrapperDir)) {
+			return "", "", "", errors.New("resultPath must lie outside installDir and stagedDir")
+		}
+		resultPath = cleanedResult
+	}
+
+	if strings.TrimSpace(req.ArchivePath) != "" {
+		cleanedArchive, pathErr := validateLocalPath(req.ArchivePath, "archivePath")
+		if pathErr != nil {
+			return "", "", "", pathErr
+		}
+		if pathWithin(cleanedArchive, installDir) || pathWithin(cleanedArchive, stagedDir) {
+			return "", "", "", errors.New("archivePath must lie outside installDir and stagedDir")
+		}
+		if wrapperDir != "" && pathWithin(cleanedArchive, wrapperDir) && !IsCanonicalRetainedArchivePath(wrapperDir, cleanedArchive) {
+			return "", "", "", errors.New("archivePath inside staged wrapper must be the canonical archive.zip file")
+		}
+		if verifyErr := verifySingleLinkRegularFileNoReparse(cleanedArchive); verifyErr != nil {
+			return "", "", "", fmt.Errorf("archivePath invalid: %w", verifyErr)
+		}
+		archivePath = cleanedArchive
+	}
+
+	return logPath, resultPath, archivePath, nil
+}
+
 func validateRequest(req Request) (validatedRequest, error) {
 	if !versionPattern.MatchString(req.Version) {
 		return validatedRequest{}, fmt.Errorf("invalid update version %q", req.Version)
@@ -867,46 +910,9 @@ func validateRequest(req Request) (validatedRequest, error) {
 		}
 	}
 
-	var logPath string
-	if strings.TrimSpace(req.LogPath) != "" {
-		cleanedLog, err := validateLocalPath(req.LogPath, "logPath")
-		if err != nil {
-			return validatedRequest{}, err
-		}
-		if pathWithin(cleanedLog, installDir) || pathWithin(cleanedLog, stagedDir) || (wrapperDir != "" && pathWithin(cleanedLog, wrapperDir)) {
-			return validatedRequest{}, errors.New("logPath must lie outside installDir and stagedDir")
-		}
-		logPath = cleanedLog
-	}
-
-	var resultPath string
-	if strings.TrimSpace(req.ResultPath) != "" {
-		cleanedResult, err := validateLocalPath(req.ResultPath, "resultPath")
-		if err != nil {
-			return validatedRequest{}, err
-		}
-		if pathWithin(cleanedResult, installDir) || pathWithin(cleanedResult, stagedDir) || (wrapperDir != "" && pathWithin(cleanedResult, wrapperDir)) {
-			return validatedRequest{}, errors.New("resultPath must lie outside installDir and stagedDir")
-		}
-		resultPath = cleanedResult
-	}
-
-	var archivePath string
-	if strings.TrimSpace(req.ArchivePath) != "" {
-		cleanedArchive, err := validateLocalPath(req.ArchivePath, "archivePath")
-		if err != nil {
-			return validatedRequest{}, err
-		}
-		if pathWithin(cleanedArchive, installDir) || pathWithin(cleanedArchive, stagedDir) {
-			return validatedRequest{}, errors.New("archivePath must lie outside installDir and stagedDir")
-		}
-		if wrapperDir != "" && pathWithin(cleanedArchive, wrapperDir) && !IsCanonicalRetainedArchivePath(wrapperDir, cleanedArchive) {
-			return validatedRequest{}, errors.New("archivePath inside staged wrapper must be the canonical archive.zip file")
-		}
-		if err := verifySingleLinkRegularFileNoReparse(cleanedArchive); err != nil {
-			return validatedRequest{}, fmt.Errorf("archivePath invalid: %w", err)
-		}
-		archivePath = cleanedArchive
+	logPath, resultPath, archivePath, err := validateRequestOptionalPaths(req, installDir, stagedDir, wrapperDir)
+	if err != nil {
+		return validatedRequest{}, err
 	}
 
 	relaunch := true

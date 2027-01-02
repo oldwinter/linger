@@ -401,6 +401,7 @@ describe("UpdaterModule zero-interrupt Shell update survival & cleanup hold", ()
     });
     await host.start();
     try {
+      // ratchet-ok: negative-assertion settle window proving zero-delay cleanup timer stays gated
       await new Promise((resolve) => setTimeout(resolve, 40));
       // Before startup readiness clears canCleanupReplacedBundles, nothing is swept.
       expect(existsSync(path.join(installDir, "ffmpeg.dll"))).toBe(true);
@@ -523,6 +524,7 @@ describe("UpdaterModule zero-interrupt Shell update survival & cleanup hold", ()
       // timer (local-server.busy -> false) while startup is failed.
       bus.emit("local-server.busy", true);
       bus.emit("local-server.busy", false);
+      // ratchet-ok: negative-assertion settle window proving unverified startup blocks post-busy GC
       await new Promise((resolve) => setTimeout(resolve, 60));
 
       // Original flat exe and legacy files MUST survive untouched!
@@ -537,6 +539,7 @@ describe("UpdaterModule zero-interrupt Shell update survival & cleanup hold", ()
       // connection startup still remains unverified.
       localPhase = "ready";
       bus.emit("local-server.changed");
+      // ratchet-ok: negative-assertion settle window proving ready local-server without daemon bridge stays gated
       await new Promise((resolve) => setTimeout(resolve, 30));
       expect(tracker.isCurrentVersionStartupVerified()).toBe(false);
       expect(

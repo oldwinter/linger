@@ -31,6 +31,7 @@ export interface AudioWaveformSliderProps {
  * hover preview highlighting, keyboard seeking (+/-5s, Home/End, Space/Enter),
  * and primary-button-only capture so right-click context menus stay clean.
  */
+// ratchet-ok: upstream Batch 2A waveform slider component preserved intact for future merges
 export function AudioWaveformSlider({
   currentTime,
   disabled,

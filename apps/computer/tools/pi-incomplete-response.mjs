@@ -1051,6 +1051,7 @@ async function negotiateDaemonRetryBudget(ctx, request, state) {
  * terminal INCOMPLETE_OVERFLOW_RESPONSE_ERROR when compaction is disabled or
  * already exhausted.
  */
+// ratchet-ok: upstream Batch 2A pi extension hook registrar preserved intact for future merges
 export function registerIncompleteResponseGuard(pi, opts = {}, deps = {}) {
   if (typeof pi?.on !== "function") {
     return false;

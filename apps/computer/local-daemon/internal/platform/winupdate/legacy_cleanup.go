@@ -97,6 +97,152 @@ var LegacyFlatResourceSubdirs = []string{
 	"linger.ico",
 }
 
+func resolveSafeInstallRoot(installDir string, verifyDir func(string) error) (string, bool) {
+	absInstall, err := filepath.Abs(installDir)
+	if err != nil {
+		return "", false
+	}
+	cleanInstall := filepath.Clean(absInstall)
+	parentInstall := filepath.Dir(cleanInstall)
+	if parentInstall == cleanInstall {
+		return "", false
+	}
+	rootInfo, statErr := os.Lstat(cleanInstall)
+	if statErr != nil || !rootInfo.IsDir() || rootInfo.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 {
+		return "", false
+	}
+	if verifyDir != nil && verifyDir(cleanInstall) != nil {
+		return "", false
+	}
+	realParent, err := filepath.EvalSymlinks(parentInstall)
+	if err != nil {
+		return "", false
+	}
+	realInstallDir, err := filepath.EvalSymlinks(cleanInstall)
+	if err != nil {
+		return "", false
+	}
+	expectedRootReal := filepath.Join(realParent, filepath.Base(cleanInstall))
+	if !strings.EqualFold(filepath.Clean(realInstallDir), filepath.Clean(expectedRootReal)) {
+		return "", false
+	}
+	return realInstallDir, true
+}
+
+func checkLegacyDirSegment(dir, expectedReal string, verifyDir func(string) error) (exists, ok bool) {
+	info, statErr := os.Lstat(dir)
+	if statErr != nil {
+		if errors.Is(statErr, os.ErrNotExist) {
+			return false, true
+		}
+		return false, false
+	}
+	if !info.IsDir() || info.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 {
+		return true, false
+	}
+	if verifyDir != nil && verifyDir(dir) != nil {
+		return true, false
+	}
+	resolved, evalErr := filepath.EvalSymlinks(dir)
+	if evalErr != nil || !strings.EqualFold(filepath.Clean(resolved), filepath.Clean(expectedReal)) {
+		return true, false
+	}
+	return true, true
+}
+
+func isSafeLegacyFileOrMissing(filePath, expectedParentReal string) bool {
+	info, statErr := os.Lstat(filePath)
+	if statErr != nil {
+		return errors.Is(statErr, os.ErrNotExist)
+	}
+	if !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 {
+		return false
+	}
+	resolved, evalErr := filepath.EvalSymlinks(filePath)
+	if evalErr != nil {
+		return false
+	}
+	return strings.EqualFold(filepath.Clean(filepath.Dir(resolved)), filepath.Clean(expectedParentReal))
+}
+
+func preflightLegacyResourcesChain(installDir, realInstallDir string, verifyDir func(string) error) bool {
+	dirSegments := LegacyInstallerScriptRelParts[:len(LegacyInstallerScriptRelParts)-1]
+	stubName := LegacyInstallerScriptRelParts[len(LegacyInstallerScriptRelParts)-1]
+	cur := installDir
+	expectedReal := realInstallDir
+	for i, seg := range dirSegments {
+		cur = filepath.Join(cur, seg)
+		expectedReal = filepath.Join(expectedReal, seg)
+		exists, ok := checkLegacyDirSegment(cur, expectedReal, verifyDir)
+		if !ok {
+			return false
+		}
+		if !exists {
+			if i < 2 {
+				return false
+			}
+			break
+		}
+	}
+	stubParent := filepath.Join(append([]string{installDir}, dirSegments...)...)
+	expectedStubParentReal := filepath.Join(append([]string{realInstallDir}, dirSegments...)...)
+	stubPath := filepath.Join(stubParent, stubName)
+	parentExists, parentOK := checkLegacyDirSegment(stubParent, expectedStubParentReal, verifyDir)
+	if !parentOK {
+		return false
+	}
+	return !parentExists || isSafeLegacyFileOrMissing(stubPath, expectedStubParentReal)
+}
+
+func ensureLegacyInstallerStub(
+	installDir, realInstallDir string,
+	verifyDir func(string) error,
+	onErr func(relPath string, err error),
+) {
+	dirSegments := LegacyInstallerScriptRelParts[:len(LegacyInstallerScriptRelParts)-1]
+	stubName := LegacyInstallerScriptRelParts[len(LegacyInstallerScriptRelParts)-1]
+	cur := installDir
+	expectedReal := realInstallDir
+	for _, seg := range dirSegments {
+		cur = filepath.Join(cur, seg)
+		expectedReal = filepath.Join(expectedReal, seg)
+		exists, ok := checkLegacyDirSegment(cur, expectedReal, verifyDir)
+		if !ok {
+			return
+		}
+		if !exists {
+			if mkErr := os.Mkdir(cur, 0o750); mkErr != nil && !errors.Is(mkErr, os.ErrExist) {
+				if onErr != nil {
+					rel, _ := filepath.Rel(installDir, cur)
+					onErr(rel, mkErr)
+				}
+				return
+			}
+			if exists, ok = checkLegacyDirSegment(cur, expectedReal, verifyDir); !exists || !ok {
+				return
+			}
+		}
+	}
+	stubParent := filepath.Join(append([]string{installDir}, dirSegments...)...)
+	expectedStubParentReal := filepath.Join(append([]string{realInstallDir}, dirSegments...)...)
+	stubPath := filepath.Join(stubParent, stubName)
+	if !isSafeLegacyFileOrMissing(stubPath, expectedStubParentReal) {
+		return
+	}
+	if existing, readErr := os.ReadFile(stubPath); readErr == nil && string(existing) == LegacyInstallerStubContent {
+		return
+	}
+	if exists, ok := checkLegacyDirSegment(stubParent, expectedStubParentReal, verifyDir); !exists || !ok {
+		return
+	}
+	if !isSafeLegacyFileOrMissing(stubPath, expectedStubParentReal) {
+		return
+	}
+	if writeErr := os.WriteFile(stubPath, []byte(LegacyInstallerStubContent), 0o600); writeErr != nil && onErr != nil {
+		onErr(filepath.Join(LegacyInstallerScriptRelParts...), writeErr)
+	}
+}
+
 // SweepLegacyResourcesApp removes legacy flat payload files under
 // <installDir>/resources/app (such as dist/installer/native archives and
 // bundled-localmodels-kit.tgz) while preserving the single 1-line compatibility
@@ -110,102 +256,8 @@ func SweepLegacyResourcesApp(
 	verifyDir func(string) error,
 	onErr func(relPath string, err error),
 ) {
-	absInstall, err := filepath.Abs(installDir)
-	if err != nil {
-		return
-	}
-	cleanInstall := filepath.Clean(absInstall)
-	parentInstall := filepath.Dir(cleanInstall)
-	if parentInstall == cleanInstall {
-		return
-	}
-	rootInfo, statErr := os.Lstat(cleanInstall)
-	if statErr != nil || !rootInfo.IsDir() || rootInfo.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 {
-		return
-	}
-	if verifyDir != nil {
-		if err := verifyDir(cleanInstall); err != nil {
-			return
-		}
-	}
-	realParent, err := filepath.EvalSymlinks(parentInstall)
-	if err != nil {
-		return
-	}
-	realInstallDir, err := filepath.EvalSymlinks(cleanInstall)
-	if err != nil {
-		return
-	}
-	expectedRootReal := filepath.Join(realParent, filepath.Base(cleanInstall))
-	if !strings.EqualFold(filepath.Clean(realInstallDir), filepath.Clean(expectedRootReal)) {
-		return
-	}
-	checkDir := func(dir, expectedReal string) (exists bool, ok bool) {
-		info, statErr := os.Lstat(dir)
-		if statErr != nil {
-			if errors.Is(statErr, os.ErrNotExist) {
-				return false, true
-			}
-			return false, false
-		}
-		if !info.IsDir() || info.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 {
-			return true, false
-		}
-		if verifyDir != nil {
-			if err := verifyDir(dir); err != nil {
-				return true, false
-			}
-		}
-		resolved, evalErr := filepath.EvalSymlinks(dir)
-		if evalErr != nil || !strings.EqualFold(filepath.Clean(resolved), filepath.Clean(expectedReal)) {
-			return true, false
-		}
-		return true, true
-	}
-	isSafeFileOrMissing := func(filePath, expectedParentReal string) bool {
-		info, statErr := os.Lstat(filePath)
-		if statErr != nil {
-			return errors.Is(statErr, os.ErrNotExist)
-		}
-		if !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 {
-			return false
-		}
-		resolved, evalErr := filepath.EvalSymlinks(filePath)
-		if evalErr != nil {
-			return false
-		}
-		return strings.EqualFold(filepath.Clean(filepath.Dir(resolved)), filepath.Clean(expectedParentReal))
-	}
-
-	dirSegments := LegacyInstallerScriptRelParts[:len(LegacyInstallerScriptRelParts)-1]
-	stubName := LegacyInstallerScriptRelParts[len(LegacyInstallerScriptRelParts)-1]
-
-	// Phase 1: preflight-verify every existing segment from installDir -> dirname(stubPath).
-	cur := installDir
-	expectedReal := realInstallDir
-	for i, seg := range dirSegments {
-		cur = filepath.Join(cur, seg)
-		expectedReal = filepath.Join(expectedReal, seg)
-		exists, ok := checkDir(cur, expectedReal)
-		if !ok {
-			return
-		}
-		if !exists {
-			if i < 2 {
-				return
-			}
-			break
-		}
-	}
-
-	stubParent := filepath.Join(append([]string{installDir}, dirSegments...)...)
-	expectedStubParentReal := filepath.Join(append([]string{realInstallDir}, dirSegments...)...)
-	stubPath := filepath.Join(stubParent, stubName)
-	parentExists, parentOK := checkDir(stubParent, expectedStubParentReal)
-	if !parentOK {
-		return
-	}
-	if parentExists && !isSafeFileOrMissing(stubPath, expectedStubParentReal) {
+	realInstallDir, ok := resolveSafeInstallRoot(installDir, verifyDir)
+	if !ok || !preflightLegacyResourcesChain(installDir, realInstallDir, verifyDir) {
 		return
 	}
 
@@ -215,8 +267,8 @@ func SweepLegacyResourcesApp(
 	cursor := filepath.Join(installDir, "resources", "app")
 	expectedCursorReal := filepath.Join(realInstallDir, "resources", "app")
 	for depth, keepSegment := range keepChain {
-		exists, ok := checkDir(cursor, expectedCursorReal)
-		if !ok {
+		exists, segOK := checkLegacyDirSegment(cursor, expectedCursorReal, verifyDir)
+		if !segOK {
 			return
 		}
 		if !exists {
@@ -243,45 +295,5 @@ func SweepLegacyResourcesApp(
 		expectedCursorReal = filepath.Join(expectedCursorReal, keepSegment)
 	}
 
-	// Phase 3: create missing parent segments one level at a time, re-verifying
-	// each step before writing the 1-line compat stub.
-	cur = installDir
-	expectedReal = realInstallDir
-	for _, seg := range dirSegments {
-		cur = filepath.Join(cur, seg)
-		expectedReal = filepath.Join(expectedReal, seg)
-		exists, ok := checkDir(cur, expectedReal)
-		if !ok {
-			return
-		}
-		if !exists {
-			if mkErr := os.Mkdir(cur, 0o750); mkErr != nil && !errors.Is(mkErr, os.ErrExist) {
-				if onErr != nil {
-					rel, _ := filepath.Rel(installDir, cur)
-					onErr(rel, mkErr)
-				}
-				return
-			}
-			exists, ok = checkDir(cur, expectedReal)
-			if !exists || !ok {
-				return
-			}
-		}
-	}
-
-	if !isSafeFileOrMissing(stubPath, expectedStubParentReal) {
-		return
-	}
-	if existing, readErr := os.ReadFile(stubPath); readErr == nil && string(existing) == LegacyInstallerStubContent {
-		return
-	}
-	if exists, ok := checkDir(stubParent, expectedStubParentReal); !exists || !ok {
-		return
-	}
-	if !isSafeFileOrMissing(stubPath, expectedStubParentReal) {
-		return
-	}
-	if writeErr := os.WriteFile(stubPath, []byte(LegacyInstallerStubContent), 0o600); writeErr != nil && onErr != nil {
-		onErr(filepath.Join(LegacyInstallerScriptRelParts...), writeErr)
-	}
+	ensureLegacyInstallerStub(installDir, realInstallDir, verifyDir, onErr)
 }

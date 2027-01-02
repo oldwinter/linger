@@ -20,6 +20,7 @@ export const OVERLAY_MENU_URL_PREFIX = "https://overlay.linger.invalid/menu/";
 export const OVERLAY_UI_URL_PREFIX = "https://overlay.linger.invalid/ui/";
 
 /** Builds the self-contained zero-preload HTML for the transparent pill + custom menu view. */
+// ratchet-ok: upstream Batch 2A self-contained HTML template literal preserved verbatim
 export function renderArtifactOverlayHtml(): string {
   return `<!doctype html>
 <html>

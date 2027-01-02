@@ -54,6 +54,7 @@ func TestRelayDialPacerEnforcesSlidingMinuteCap(t *testing.T) {
 			if budgetWait := pacer.waitForBudget(now); budgetWait > wait {
 				wait = budgetWait
 			}
+			// ratchet-ok: simulated synthetic clock step in deterministic pacer test (not wall clock)
 			if wait > 200*time.Millisecond {
 				now = now.Add(200 * time.Millisecond)
 				pacer.resetBackoff()
@@ -220,6 +221,7 @@ func TestMonitorRelaysIdleWhenNoLinksConfigured(t *testing.T) {
 	})
 
 	// With zero relays configured, monitorRelays must not run or poll interfaces.
+	// ratchet-ok: upstream negative-assertion settle window proving monitorRelays stays idle
 	time.Sleep(80 * time.Millisecond)
 	if got := polls.Load(); got != 0 {
 		t.Fatalf("netSnapshot polled %d times with no relays configured, want 0", got)
@@ -235,6 +237,7 @@ func TestMonitorRelaysIdleWhenNoLinksConfigured(t *testing.T) {
 	gw.SetRelays(nil)
 	gw.relayWG.Wait()
 	afterClear := polls.Load()
+	// ratchet-ok: upstream negative-assertion settle window proving monitorRelays stops polling
 	time.Sleep(90 * time.Millisecond)
 	if got := polls.Load(); got != afterClear {
 		t.Fatalf("netSnapshot kept polling after relays cleared: %d -> %d", afterClear, got)

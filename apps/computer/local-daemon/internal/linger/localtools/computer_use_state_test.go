@@ -164,6 +164,7 @@ func TestCuaOverlayIdleTimerReleasesReattachesAndRespectsInFlightPausedAndClose(
 
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) && len(m.ActiveComputerUseApps()) > 0 {
+		// ratchet-ok: upstream polling loop waiting for async computer-use state cleanup
 		time.Sleep(10 * time.Millisecond)
 	}
 	if apps := m.ActiveComputerUseApps(); len(apps) != 0 {
@@ -196,6 +197,7 @@ func TestCuaOverlayIdleTimerReleasesReattachesAndRespectsInFlightPausedAndClose(
 	}
 	deadline = time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) && len(m.ActiveComputerUseApps()) > 0 {
+		// ratchet-ok: upstream polling loop waiting for async computer-use state cleanup
 		time.Sleep(10 * time.Millisecond)
 	}
 	if apps := m.ActiveComputerUseApps(); len(apps) != 0 {

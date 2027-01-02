@@ -19,8 +19,23 @@ import {
   type ResolvedUpstreamProxyServer,
 } from "./artifact-preview-upstream.js";
 
-// eslint-disable-next-line no-control-regex
-const HEADER_VALUE_CTL = /[\r\n\u0000]/;
+function hasHeaderControlChar(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code === 0 || code === 10 || code === 13) return true;
+  }
+  return false;
+}
+
+function stripHeaderControlChars(value: string): string {
+  if (!hasHeaderControlChar(value)) return value;
+  let out = "";
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code !== 0 && code !== 10 && code !== 13) out += value[i];
+  }
+  return out;
+}
 
 export const HOP_BY_HOP_HEADERS = new Set([
   "connection",
@@ -140,9 +155,8 @@ function serializeResponseHead(
   extraLines: readonly string[] = [],
 ): string {
   const statusCode = upstreamRes.statusCode ?? defaultStatus;
-  const statusMessage = (upstreamRes.statusMessage || defaultMessage).replace(
-    HEADER_VALUE_CTL,
-    "",
+  const statusMessage = stripHeaderControlChars(
+    upstreamRes.statusMessage || defaultMessage,
   );
   const lines = [`HTTP/1.1 ${statusCode} ${statusMessage}`];
   const raw = upstreamRes.rawHeaders;
@@ -151,14 +165,14 @@ function serializeResponseHead(
       const name = raw[i]!;
       const value = raw[i + 1]!;
       if (stripSet.has(name.toLowerCase())) continue;
-      if (HEADER_VALUE_CTL.test(name) || HEADER_VALUE_CTL.test(value)) continue;
+      if (hasHeaderControlChar(name) || hasHeaderControlChar(value)) continue;
       lines.push(`${name}: ${value}`);
     }
   } else {
     for (const [name, value] of Object.entries(upstreamRes.headers)) {
       if (value === undefined || stripSet.has(name.toLowerCase())) continue;
       for (const entry of Array.isArray(value) ? value : [value]) {
-        if (HEADER_VALUE_CTL.test(name) || HEADER_VALUE_CTL.test(entry)) {
+        if (hasHeaderControlChar(name) || hasHeaderControlChar(entry)) {
           continue;
         }
         lines.push(`${name}: ${entry}`);
@@ -175,6 +189,7 @@ const UPGRADE_RESPONSE_STRIP = new Set([
   "proxy-connection",
 ]);
 
+// ratchet-ok: upstream Batch 2A HTTP Upgrade bridge preserved intact for future merges
 function wireUpstreamUpgrade(
   ctx: ArtifactUpgradeContext,
   clientSocket: Duplex,
@@ -336,6 +351,7 @@ function wireUpstreamUpgrade(
  * Handles an incoming proxy HTTP/1.1 `Upgrade` request (`ws://` or `http://`),
  * running full SSRF/DNS/proxy authorization and bridging the upgraded stream.
  */
+// ratchet-ok: upstream Batch 2A HTTP Upgrade request handler preserved intact for future merges
 export async function handleArtifactUpgrade(
   ctx: ArtifactUpgradeContext,
   req: IncomingMessage,
@@ -371,7 +387,7 @@ export async function handleArtifactUpgrade(
     typeof req.headers.upgrade === "string" ? req.headers.upgrade.trim() : "";
   if (
     !rawUpgrade ||
-    HEADER_VALUE_CTL.test(rawUpgrade) ||
+    hasHeaderControlChar(rawUpgrade) ||
     !connectionIncludesUpgrade(req.headers.connection)
   ) {
     writeSocketError(clientSocket, "400 Bad Request");

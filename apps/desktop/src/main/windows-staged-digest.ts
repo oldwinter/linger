@@ -176,15 +176,14 @@ function formatCriticalDigestFromMap(
  * Fails closed on any symlink/reparse point, unsupported entry, or mid-hash
  * size change.
  */
-export async function computeWindowsStagedDigests(
+async function collectWindowsStagedTreeEntries(
   rootDir: string,
-  options?: WindowsStagedTreeHashOptions,
-): Promise<WindowsStagedDigests> {
-  const rootStat = await lstat(rootDir);
-  if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
-    throw new Error(`Staged update root is not a real directory: ${rootDir}`);
-  }
-  const concurrency = resolveTreeHashConcurrency(options);
+  concurrency: number,
+): Promise<{
+  readonly orderedEntries: StagedTreeEntry[];
+  readonly fileEntries: StagedTreeEntry[];
+  readonly totalBytes: number;
+}> {
   const orderedEntries: StagedTreeEntry[] = [];
   const fileEntries: StagedTreeEntry[] = [];
   let totalBytes = 0;
@@ -253,7 +252,13 @@ export async function computeWindowsStagedDigests(
     }
   };
   await walk(rootDir, "");
+  return { orderedEntries, fileEntries, totalBytes };
+}
 
+async function hashWindowsStagedFileEntries(
+  fileEntries: readonly StagedTreeEntry[],
+  concurrency: number,
+): Promise<readonly string[]> {
   const fileHashes = new Array<string>(fileEntries.length);
   let nextFile = 0;
   let firstError: Error | undefined;
@@ -292,6 +297,24 @@ export async function computeWindowsStagedDigests(
   if (firstError !== undefined) {
     throw firstError;
   }
+  return fileHashes;
+}
+
+export async function computeWindowsStagedDigests(
+  rootDir: string,
+  options?: WindowsStagedTreeHashOptions,
+): Promise<WindowsStagedDigests> {
+  const rootStat = await lstat(rootDir);
+  if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+    throw new Error(`Staged update root is not a real directory: ${rootDir}`);
+  }
+  const concurrency = resolveTreeHashConcurrency(options);
+  const { orderedEntries, fileEntries, totalBytes } =
+    await collectWindowsStagedTreeEntries(rootDir, concurrency);
+  const fileHashes = await hashWindowsStagedFileEntries(
+    fileEntries,
+    concurrency,
+  );
 
   const criticalRelSet = new Set<string>(
     process.platform === "win32"

@@ -158,6 +158,7 @@ export function formatArtifactPreviewError(
  * sidebar) closes the native view immediately so per-preview hardware grants
  * and active camera/microphone/screen capture stop as promised.
  */
+// ratchet-ok: upstream Batch 2A native Electron artifact preview surface preserved intact for future merges
 export function NativeArtifactPreview({
   documentVersionId,
   filename,

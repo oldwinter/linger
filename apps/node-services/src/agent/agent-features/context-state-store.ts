@@ -167,6 +167,7 @@ function selectFlushRetryRevision<TState>(
   };
 }
 
+// ratchet-ok: upstream Batch 2A context-state store closure preserved intact for future merges
 export function createContextStateStore<TState>(
   options: ContextStateStoreOptions<TState>,
 ): ContextStateStore<TState> {

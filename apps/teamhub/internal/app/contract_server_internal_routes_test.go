@@ -124,7 +124,6 @@ func TestAgentRuntimeCompactionStateHTTPValidation(t *testing.T) {
 }
 
 func TestAgentRuntimePromptDeliveryStateHTTPValidation(t *testing.T) {
-	gin.SetMode(gin.TestMode)
 	a := &App{
 		cfg: config.ForTest(func(c *config.Config) {
 			c.TeamHubInternalToken = "teamhub-internal-token"
@@ -230,7 +229,6 @@ func TestAgentRuntimePromptDeliveryStateHTTPValidation(t *testing.T) {
 }
 
 func TestWriteAgentRuntimeStateErrorMapsContextTerminalSeparatelyFromConflict(t *testing.T) {
-	gin.SetMode(gin.TestMode)
 	if !errors.Is(agentruntimestate.ErrContextTerminal, agentruntimestate.ErrConflict) {
 		t.Fatal("ErrContextTerminal must wrap ErrConflict")
 	}

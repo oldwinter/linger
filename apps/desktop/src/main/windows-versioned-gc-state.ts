@@ -15,6 +15,52 @@ const MANAGED_DESKTOP_PACKAGE_NAMES = new Set([
 
 export type SafeDirStatus = "ok" | "missing" | "unsafe";
 
+export function rmOptions(recursive = false): {
+  recursive?: boolean;
+  force: true;
+  maxRetries: number;
+  retryDelay: number;
+} {
+  return {
+    ...(recursive ? { recursive: true } : {}),
+    force: true,
+    maxRetries: 4,
+    retryDelay: 50,
+  };
+}
+
+export async function verifyInstallDirRoot(
+  installDir: string,
+  platform: NodeJS.Platform,
+): Promise<string | undefined> {
+  const resolvedInstall = path.resolve(installDir);
+  const parentDir = path.dirname(resolvedInstall);
+  if (parentDir === resolvedInstall) return undefined;
+  let info;
+  try {
+    info = await lstat(resolvedInstall);
+  } catch {
+    return undefined;
+  }
+  if (info.isSymbolicLink() || !info.isDirectory()) return undefined;
+  try {
+    const [parentReal, realInstallDir] = await Promise.all([
+      realpath(parentDir),
+      realpath(resolvedInstall),
+    ]);
+    const expectedReal = path.join(parentReal, path.basename(resolvedInstall));
+    if (
+      normalizeWindowsGcPath(realInstallDir, platform) !==
+      normalizeWindowsGcPath(expectedReal, platform)
+    ) {
+      return undefined;
+    }
+    return realInstallDir;
+  } catch {
+    return undefined;
+  }
+}
+
 export function normalizeWindowsGcPath(
   target: string,
   platform: NodeJS.Platform,

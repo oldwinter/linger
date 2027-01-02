@@ -8,6 +8,11 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// tcpNotSentLowatBytes caps unsent bytes queued in the kernel TCP send buffer
+// on Darwin and Linux so control and interactive frames never sit behind
+// megabytes of buffered bulk download data, and backpressure surfaces early.
+const tcpNotSentLowatBytes = 128 * 1024
+
 func configureTCPSendBuffer(conn *net.TCPConn) error {
 	raw, err := conn.SyscallConn()
 	if err != nil {

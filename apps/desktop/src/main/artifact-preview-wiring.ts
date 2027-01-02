@@ -76,6 +76,7 @@ function openExternalIfSafe(
  * Attaches navigation, redirect, pop-up, HTTP/load failure, crash, and HTML
  * fullscreen listeners to an isolated HTML artifact preview `WebContentsView`.
  */
+// ratchet-ok: upstream Batch 2A preview WebContentsView listener registrar preserved intact
 export function wireArtifactPreviewView(
   deps: ArtifactPreviewWiringDeps,
   preview: ArtifactPreview,

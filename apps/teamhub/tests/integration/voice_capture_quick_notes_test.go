@@ -246,6 +246,7 @@ func TestCaptureQuickNotesReadyEnqueuesMeetingSummaryPush(t *testing.T) {
 		if time.Now().After(deadline) {
 			t.Fatalf("quick notes stayed %q", state)
 		}
+		// ratchet-ok: upstream integration polling loop waiting for async quick-notes transition
 		time.Sleep(50 * time.Millisecond)
 	}
 

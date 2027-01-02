@@ -1166,6 +1166,7 @@ describe("ArtifactPreviewViews", () => {
     };
     contents.emit("will-navigate", internalNav);
     expect(internalNav.preventDefault).toHaveBeenCalled();
+    // ratchet-ok: upstream negative-assertion settle window verifying openExternal stays uncalled
     await new Promise((resolve) => setTimeout(resolve, 10));
     expect(openExternal).not.toHaveBeenCalled();
 
@@ -1569,6 +1570,7 @@ describe("ArtifactPreviewViews", () => {
     };
     view.webContents.emit("will-navigate", aliasNav);
     expect(aliasNav.preventDefault).toHaveBeenCalled();
+    // ratchet-ok: upstream negative-assertion settle window verifying openExternal stays uncalled
     await new Promise((resolve) => setTimeout(resolve, 10));
     expect(openExternal).not.toHaveBeenCalled();
   });

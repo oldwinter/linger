@@ -8707,6 +8707,7 @@ describe("PromptDeliveryPersistenceStore", () => {
 
     storeB.schedule();
     await vi.waitFor(() => expect(callsB).toEqual(["5"]));
+    // ratchet-ok: upstream negative-assertion settle window verifying no duplicate persistence flush fires
     await new Promise((resolve) => setTimeout(resolve, 10));
     expect(callsB).toEqual(["5"]);
 

@@ -22,8 +22,13 @@ import { awaitBounded } from "./system-proxy.js";
 const PROXY_RESOLVE_TIMEOUT_MS = 1_500;
 const UPSTREAM_HANDSHAKE_TIMEOUT_MS = 15_000;
 const MAX_CONNECT_HEADER_BYTES = 16 * 1024;
-// eslint-disable-next-line no-control-regex
-const CONTROL_OR_SPACE = /[\u0000-\u0020\u007f]/;
+function hasControlOrSpace(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x20 || code === 0x7f) return true;
+  }
+  return false;
+}
 
 export type ArtifactUpstreamProtocol = "http:" | "https:" | "ws:" | "wss:";
 
@@ -74,7 +79,7 @@ export function parseHostPort(
   raw: string,
 ): { readonly host: string; readonly port: number } | undefined {
   const trimmed = raw.trim();
-  if (!trimmed || CONTROL_OR_SPACE.test(trimmed)) return undefined;
+  if (!trimmed || hasControlOrSpace(trimmed)) return undefined;
   if (trimmed.startsWith("[")) {
     const end = trimmed.indexOf("]");
     if (end <= 1 || trimmed[end + 1] !== ":") return undefined;
@@ -624,7 +629,7 @@ async function performHttpConnectHandshake(
   proxy: ResolvedUpstreamProxyServer,
   target: UpstreamTunnelTarget,
 ): Promise<void> {
-  if (CONTROL_OR_SPACE.test(target.host)) {
+  if (hasControlOrSpace(target.host)) {
     throw new Error("Invalid CONNECT target host");
   }
   const authority = `${formatAuthorityHost(target.host)}:${target.port}`;

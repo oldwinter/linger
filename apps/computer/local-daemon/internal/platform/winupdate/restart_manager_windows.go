@@ -75,20 +75,22 @@ func FindLockingProcesses(filePaths []string) ([]LockingProcess, error) {
 		sessionHandle uint32
 		sessionKey    [cchRmSessionKey + 1]uint16
 	)
+	// #nosec G103 -- Win32 RmStartSession synchronously writes the session handle and UTF-16 key.
 	r1, _, _ := procRmStartSession.Call(
-		uintptr(unsafe.Pointer(&sessionHandle)), //nolint:gosec // G103: Win32 RmStartSession out parameter requires raw pointer to sessionHandle.
+		uintptr(unsafe.Pointer(&sessionHandle)),
 		0,
-		uintptr(unsafe.Pointer(&sessionKey[0])), //nolint:gosec // G103: Win32 RmStartSession writes UTF-16 session key into fixed-size array.
+		uintptr(unsafe.Pointer(&sessionKey[0])),
 	)
 	if r1 != 0 {
 		return nil, fmt.Errorf("RmStartSession failed: %w", windows.Errno(r1))
 	}
 	defer procRmEndSession.Call(uintptr(sessionHandle))
 
+	// #nosec G103 -- Win32 RmRegisterResources reads the pinned UTF-16 pointer slice synchronously.
 	r1, _, _ = procRmRegisterResources.Call(
 		uintptr(sessionHandle),
 		uintptr(len(utf16Ptrs)),
-		uintptr(unsafe.Pointer(&utf16Ptrs[0])), //nolint:gosec // G103: Win32 RmRegisterResources takes LPCWSTR* array backed by pinned Go slice.
+		uintptr(unsafe.Pointer(&utf16Ptrs[0])),
 		0,
 		0,
 		0,
@@ -107,15 +109,17 @@ func FindLockingProcesses(filePaths []string) ([]LockingProcess, error) {
 	for attempt := 0; attempt < rmMaxListAttempts; attempt++ {
 		var listPtr uintptr
 		if len(entries) > 0 {
-			listPtr = uintptr(unsafe.Pointer(&entries[0])) //nolint:gosec // G103: Win32 RmGetList writes into caller-allocated RM_PROCESS_INFO buffer.
+			// #nosec G103 -- Win32 RmGetList writes into the caller-allocated RM_PROCESS_INFO buffer synchronously.
+			listPtr = uintptr(unsafe.Pointer(&entries[0]))
 		}
 		procInfo = uint32(len(entries))
+		// #nosec G103 -- Win32 RmGetList borrows the out-parameter pointers only for the duration of the syscall.
 		r1, _, _ = procRmGetList.Call(
 			uintptr(sessionHandle),
-			uintptr(unsafe.Pointer(&procInfoNeeded)), //nolint:gosec // G103: Win32 RmGetList out parameter for required entry count.
-			uintptr(unsafe.Pointer(&procInfo)),       //nolint:gosec // G103: Win32 RmGetList in/out parameter for buffer entry count.
+			uintptr(unsafe.Pointer(&procInfoNeeded)),
+			uintptr(unsafe.Pointer(&procInfo)),
 			listPtr,
-			uintptr(unsafe.Pointer(&rebootReasons)), //nolint:gosec // G103: Win32 RmGetList out parameter for reboot reason bitmask.
+			uintptr(unsafe.Pointer(&rebootReasons)),
 		)
 		if r1 == 0 {
 			return normalizeRmProcesses(entries[:procInfo]), nil

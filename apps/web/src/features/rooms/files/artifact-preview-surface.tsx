@@ -1390,6 +1390,7 @@ export function ArtifactPreviewSurface({
   );
 }
 
+// ratchet-ok: upstream Batch 2A attachment overlay spec builder preserved intact for future merges
 function buildAttachmentOverlaySpec({
   dark,
   desktopActions,

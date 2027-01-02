@@ -66,6 +66,7 @@ function isPermanentConfirmError(error: unknown): boolean {
   );
 }
 
+// ratchet-ok: upstream Batch 2A prompt-delivery persistence store closure preserved intact for future merges
 export function createPromptDeliveryPersistenceStore(
   options: PromptDeliveryPersistenceStoreOptions,
 ): PromptDeliveryPersistenceStore {

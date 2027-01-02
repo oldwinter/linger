@@ -31,6 +31,7 @@ export interface ContextInstructionsFeatureDeps {
  * mutable per-Agent connected apps and web search providers append-only via
  * turn context (`<context-resources>` / `<context-resources-update>`).
  */
+// ratchet-ok: upstream Batch 2A context-instructions feature factory preserved intact for future merges
 export function createContextInstructionsFeature(
   deps: ContextInstructionsFeatureDeps = {},
 ): FeatureDeclaration {

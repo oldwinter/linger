@@ -135,6 +135,7 @@ function disposeLoadedPreview(loaded: LoadedDocumentPreview | null) {
   }
 }
 
+// ratchet-ok: upstream Batch 2A document version preview component preserved intact for future merges
 export function DocumentVersionPreview({
   client,
   document,

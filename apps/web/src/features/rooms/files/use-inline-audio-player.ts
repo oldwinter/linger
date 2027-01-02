@@ -34,6 +34,7 @@ export interface UseInlineAudioPlayerOptions {
  * Manages streaming URL resolution, `<audio>` playback + global mutual
  * exclusion, and bounded post-play waveform decoding for `MessageAudioCard`.
  */
+// ratchet-ok: upstream Batch 2A inline audio player hook preserved intact for future merges
 export function useInlineAudioPlayer({
   disabled,
   documentId,

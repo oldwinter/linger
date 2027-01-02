@@ -126,6 +126,62 @@ export const defaultWindowsAuthenticodeRunner: WindowsAuthenticodeRunner =
     }
   };
 
+async function assertWin32CanonicalChild(
+  targetPath: string,
+  parentReal: string,
+  fsOps: UnpatchedFsPromises,
+  errorMessage: string,
+): Promise<string> {
+  if (process.platform !== "win32") return path.resolve(targetPath);
+  try {
+    return await assertCanonicalChildPath(
+      targetPath,
+      parentReal,
+      fsOps,
+      errorMessage,
+      "win32",
+    );
+  } catch {
+    throw new UpdateVerificationError(errorMessage);
+  }
+}
+
+async function assertSafeStagedSubdir(
+  dirPath: string,
+  parentReal: string,
+  fsOps: UnpatchedFsPromises,
+  errorMessage: string,
+): Promise<string> {
+  const info = await fsOps.lstat(dirPath).catch(() => undefined);
+  if (!info || info.isSymbolicLink() || !info.isDirectory()) {
+    throw new UpdateVerificationError(errorMessage);
+  }
+  return assertWin32CanonicalChild(dirPath, parentReal, fsOps, errorMessage);
+}
+
+async function assertSafeStagedBinary(
+  filePath: string,
+  parentReal: string,
+  fsOps: UnpatchedFsPromises,
+  missingMsg: string,
+  hardLinkMsg: string,
+  optional = false,
+): Promise<boolean> {
+  const info = await fsOps.lstat(filePath).catch(() => undefined);
+  if (!info) {
+    if (optional) return false;
+    throw new UpdateVerificationError(missingMsg);
+  }
+  if (info.isSymbolicLink() || !info.isFile()) {
+    throw new UpdateVerificationError(missingMsg);
+  }
+  if (info.nlink !== 1) {
+    throw new UpdateVerificationError(hardLinkMsg);
+  }
+  await assertWin32CanonicalChild(filePath, parentReal, fsOps, missingMsg);
+  return true;
+}
+
 async function resolveWindowsSignatureTargets(
   stagedTarget: string,
   fsOps: UnpatchedFsPromises,
@@ -137,261 +193,108 @@ async function resolveWindowsSignatureTargets(
       "Staged Windows update target is missing or invalid",
     );
   }
+  const verifyRootCanonical = async (): Promise<string> => {
+    if (process.platform !== "win32") return resolvedTarget;
+    try {
+      const parentReal = await realpathNative(
+        path.dirname(resolvedTarget),
+        fsOps,
+      );
+      return await assertCanonicalChildPath(
+        resolvedTarget,
+        parentReal,
+        fsOps,
+        "Staged Windows update target is missing or invalid",
+        "win32",
+      );
+    } catch {
+      throw new UpdateVerificationError(
+        "Staged Windows update target is missing or invalid",
+      );
+    }
+  };
   if (info.isFile()) {
     if (info.nlink !== 1) {
       throw new UpdateVerificationError(
         "Staged Windows setup installer must not be hard-linked",
       );
     }
-    if (process.platform === "win32") {
-      try {
-        const parentReal = await realpathNative(
-          path.dirname(resolvedTarget),
-          fsOps,
-        );
-        await assertCanonicalChildPath(
-          resolvedTarget,
-          parentReal,
-          fsOps,
-          "Staged Windows update target is missing or invalid",
-          "win32",
-        );
-      } catch {
-        throw new UpdateVerificationError(
-          "Staged Windows update target is missing or invalid",
-        );
-      }
-    }
+    await verifyRootCanonical();
     return [{ label: "setup installer", path: stagedTarget }];
   }
-  if (info.isDirectory()) {
-    let stagedReal = resolvedTarget;
-    if (process.platform === "win32") {
-      try {
-        const parentReal = await realpathNative(
-          path.dirname(resolvedTarget),
-          fsOps,
-        );
-        stagedReal = await assertCanonicalChildPath(
-          resolvedTarget,
-          parentReal,
-          fsOps,
-          "Staged Windows update target is missing or invalid",
-          "win32",
-        );
-      } catch {
-        throw new UpdateVerificationError(
-          "Staged Windows update target is missing or invalid",
-        );
-      }
-    }
-    const resourcesDir = path.join(stagedTarget, "resources");
-    const computerDir = path.join(resourcesDir, "computer");
-    const launcherDir = path.join(resourcesDir, "launcher");
-    const resourcesInfo = await fsOps
-      .lstat(resourcesDir)
-      .catch(() => undefined);
-    if (
-      !resourcesInfo ||
-      resourcesInfo.isSymbolicLink() ||
-      !resourcesInfo.isDirectory()
-    ) {
-      throw new UpdateVerificationError(
-        "Staged Windows resources directory is missing or invalid",
-      );
-    }
-    let resourcesReal = path.resolve(resourcesDir);
-    if (process.platform === "win32") {
-      try {
-        resourcesReal = await assertCanonicalChildPath(
-          resourcesDir,
-          stagedReal,
-          fsOps,
-          "Staged Windows resources directory is missing or invalid",
-          "win32",
-        );
-      } catch {
-        throw new UpdateVerificationError(
-          "Staged Windows resources directory is missing or invalid",
-        );
-      }
-    }
-    const computerInfo = await fsOps.lstat(computerDir).catch(() => undefined);
-    if (
-      !computerInfo ||
-      computerInfo.isSymbolicLink() ||
-      !computerInfo.isDirectory()
-    ) {
-      throw new UpdateVerificationError(
-        "Staged Windows helper directory is missing or invalid",
-      );
-    }
-    let computerReal = path.resolve(computerDir);
-    if (process.platform === "win32") {
-      try {
-        computerReal = await assertCanonicalChildPath(
-          computerDir,
-          resourcesReal,
-          fsOps,
-          "Staged Windows helper directory is missing or invalid",
-          "win32",
-        );
-      } catch {
-        throw new UpdateVerificationError(
-          "Staged Windows helper directory is missing or invalid",
-        );
-      }
-    }
-    const launcherDirInfo = await fsOps
-      .lstat(launcherDir)
-      .catch(() => undefined);
-    if (
-      !launcherDirInfo ||
-      launcherDirInfo.isSymbolicLink() ||
-      !launcherDirInfo.isDirectory()
-    ) {
-      throw new UpdateVerificationError(
-        "Staged Windows launcher directory is missing or invalid",
-      );
-    }
-    let launcherDirReal = path.resolve(launcherDir);
-    if (process.platform === "win32") {
-      try {
-        launcherDirReal = await assertCanonicalChildPath(
-          launcherDir,
-          resourcesReal,
-          fsOps,
-          "Staged Windows launcher directory is missing or invalid",
-          "win32",
-        );
-      } catch {
-        throw new UpdateVerificationError(
-          "Staged Windows launcher directory is missing or invalid",
-        );
-      }
-    }
-    const exePath = path.join(stagedTarget, "LingerX.exe");
-    const helperPath = path.join(computerDir, "linger-computer-daemon.exe");
-    const launcherPath = path.join(launcherDir, "LingerX.exe");
-    const cliShimPath = path.join(launcherDir, "linger-cli.exe");
-    const [exeInfo, helperInfo, launcherInfo, cliShimInfo] = await Promise.all([
-      fsOps.lstat(exePath).catch(() => undefined),
-      fsOps.lstat(helperPath).catch(() => undefined),
-      fsOps.lstat(launcherPath).catch(() => undefined),
-      fsOps.lstat(cliShimPath).catch(() => undefined),
-    ]);
-    if (!exeInfo || exeInfo.isSymbolicLink() || !exeInfo.isFile()) {
-      throw new UpdateVerificationError(
-        "Staged Windows app executable is missing or invalid",
-      );
-    }
-    if (exeInfo.nlink !== 1) {
-      throw new UpdateVerificationError(
-        "Staged Windows app executable must not be hard-linked",
-      );
-    }
-    if (!helperInfo || helperInfo.isSymbolicLink() || !helperInfo.isFile()) {
-      throw new UpdateVerificationError(
-        "Staged Windows update helper is missing or invalid",
-      );
-    }
-    if (helperInfo.nlink !== 1) {
-      throw new UpdateVerificationError(
-        "Staged Windows update helper must not be hard-linked",
-      );
-    }
-    if (
-      !launcherInfo ||
-      launcherInfo.isSymbolicLink() ||
-      !launcherInfo.isFile()
-    ) {
-      throw new UpdateVerificationError(
-        "Staged Windows thin launcher is missing or invalid",
-      );
-    }
-    if (launcherInfo.nlink !== 1) {
-      throw new UpdateVerificationError(
-        "Staged Windows thin launcher must not be hard-linked",
-      );
-    }
-    if (cliShimInfo) {
-      if (cliShimInfo.isSymbolicLink() || !cliShimInfo.isFile()) {
-        throw new UpdateVerificationError("Staged Windows CLI shim is invalid");
-      }
-      if (cliShimInfo.nlink !== 1) {
-        throw new UpdateVerificationError(
-          "Staged Windows CLI shim must not be hard-linked",
-        );
-      }
-    }
-    if (process.platform === "win32") {
-      try {
-        await assertCanonicalChildPath(
-          exePath,
-          stagedReal,
-          fsOps,
-          "Staged Windows app executable is missing or invalid",
-          "win32",
-        );
-      } catch {
-        throw new UpdateVerificationError(
-          "Staged Windows app executable is missing or invalid",
-        );
-      }
-      try {
-        await assertCanonicalChildPath(
-          helperPath,
-          computerReal,
-          fsOps,
-          "Staged Windows update helper is missing or invalid",
-          "win32",
-        );
-      } catch {
-        throw new UpdateVerificationError(
-          "Staged Windows update helper is missing or invalid",
-        );
-      }
-      try {
-        await assertCanonicalChildPath(
-          launcherPath,
-          launcherDirReal,
-          fsOps,
-          "Staged Windows thin launcher is missing or invalid",
-          "win32",
-        );
-      } catch {
-        throw new UpdateVerificationError(
-          "Staged Windows thin launcher is missing or invalid",
-        );
-      }
-      if (cliShimInfo) {
-        try {
-          await assertCanonicalChildPath(
-            cliShimPath,
-            launcherDirReal,
-            fsOps,
-            "Staged Windows CLI shim is invalid",
-            "win32",
-          );
-        } catch {
-          throw new UpdateVerificationError(
-            "Staged Windows CLI shim is invalid",
-          );
-        }
-      }
-    }
-    return [
-      { label: "LingerX.exe", path: exePath },
-      { label: "resources/launcher/LingerX.exe", path: launcherPath },
-      ...(cliShimInfo
-        ? [{ label: "resources/launcher/linger-cli.exe", path: cliShimPath }]
-        : []),
-      { label: "update helper", path: helperPath },
-    ];
+  if (!info.isDirectory()) {
+    throw new UpdateVerificationError(
+      "Staged Windows update target is not a file or directory",
+    );
   }
-  throw new UpdateVerificationError(
-    "Staged Windows update target is not a file or directory",
+
+  const stagedReal = await verifyRootCanonical();
+  const resourcesDir = path.join(stagedTarget, "resources");
+  const computerDir = path.join(resourcesDir, "computer");
+  const launcherDir = path.join(resourcesDir, "launcher");
+
+  const resourcesReal = await assertSafeStagedSubdir(
+    resourcesDir,
+    stagedReal,
+    fsOps,
+    "Staged Windows resources directory is missing or invalid",
   );
+  const computerReal = await assertSafeStagedSubdir(
+    computerDir,
+    resourcesReal,
+    fsOps,
+    "Staged Windows helper directory is missing or invalid",
+  );
+  const launcherDirReal = await assertSafeStagedSubdir(
+    launcherDir,
+    resourcesReal,
+    fsOps,
+    "Staged Windows launcher directory is missing or invalid",
+  );
+
+  const exePath = path.join(stagedTarget, "LingerX.exe");
+  const helperPath = path.join(computerDir, "linger-computer-daemon.exe");
+  const launcherPath = path.join(launcherDir, "LingerX.exe");
+  const cliShimPath = path.join(launcherDir, "linger-cli.exe");
+
+  await assertSafeStagedBinary(
+    exePath,
+    stagedReal,
+    fsOps,
+    "Staged Windows app executable is missing or invalid",
+    "Staged Windows app executable must not be hard-linked",
+  );
+  await assertSafeStagedBinary(
+    helperPath,
+    computerReal,
+    fsOps,
+    "Staged Windows update helper is missing or invalid",
+    "Staged Windows update helper must not be hard-linked",
+  );
+  await assertSafeStagedBinary(
+    launcherPath,
+    launcherDirReal,
+    fsOps,
+    "Staged Windows thin launcher is missing or invalid",
+    "Staged Windows thin launcher must not be hard-linked",
+  );
+  const hasCliShim = await assertSafeStagedBinary(
+    cliShimPath,
+    launcherDirReal,
+    fsOps,
+    "Staged Windows CLI shim is invalid",
+    "Staged Windows CLI shim must not be hard-linked",
+    true,
+  );
+
+  return [
+    { label: "LingerX.exe", path: exePath },
+    { label: "resources/launcher/LingerX.exe", path: launcherPath },
+    ...(hasCliShim
+      ? [{ label: "resources/launcher/linger-cli.exe", path: cliShimPath }]
+      : []),
+    { label: "update helper", path: helperPath },
+  ];
 }
 
 function normalizeCertificateField(

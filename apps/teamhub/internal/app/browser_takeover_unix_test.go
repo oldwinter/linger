@@ -109,7 +109,7 @@ func TestTakeoverUsesOnlyPrivateAuthenticatedLocalSocket(t *testing.T) {
 	})
 	a := &App{cfg: config.Config{Mobile: cfg}, workerContext: t.Context()}
 	var checks []string
-	alert := func(_ context.Context, id, runID string, pending func() bool) error {
+	alert := func(_ context.Context, id, runID, _, _ string, pending func() bool) error {
 		if runID != "run" || !pending() {
 			t.Fatal("missing pending notice")
 		}
@@ -120,11 +120,11 @@ func TestTakeoverUsesOnlyPrivateAuthenticatedLocalSocket(t *testing.T) {
 		}
 		return nil
 	}
-	a.deliverTakeoverNotice(pendingTakeover(t.Context(), cfg), alert)
+	a.deliverTakeoverNoticeWithContext(pendingTakeover(t.Context(), cfg), alert)
 	notice.Store(takeoverNotice{ID: "first", RunID: "run"})
-	a.deliverTakeoverNotice(pendingTakeover(t.Context(), cfg), alert)
+	a.deliverTakeoverNoticeWithContext(pendingTakeover(t.Context(), cfg), alert)
 	notice.Store(takeoverNotice{ID: "second", RunID: "run"})
-	a.deliverTakeoverNotice(pendingTakeover(t.Context(), cfg), alert)
+	a.deliverTakeoverNoticeWithContext(pendingTakeover(t.Context(), cfg), alert)
 	if len(checks) != 3 || checks[0] != "first" || checks[1] != "first" || checks[2] != "second" {
 		t.Fatal("missing check for a late phone or a new request")
 	}

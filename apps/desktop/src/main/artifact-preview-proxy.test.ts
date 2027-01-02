@@ -1432,6 +1432,7 @@ describe("ArtifactPreviewProxy DNS-pinning SSRF guard", () => {
       // Stagger async DNS completion so concurrent https:// and wss:// on
       // dual.example:443 genuinely overlap in flight.
       await new Promise<void>((resolve) =>
+        // ratchet-ok: upstream concurrency test staggers real async DNS resolution timings
         setTimeout(resolve, resolveCount % 2 === 0 ? 15 : 5),
       );
       return resolveHost(hostname);
@@ -1720,6 +1721,7 @@ describe("ArtifactPreviewProxy DNS-pinning SSRF guard", () => {
       );
       await vi.waitFor(() => expect(resolveHost).toHaveBeenCalledTimes(1));
       s1.resetAndDestroy();
+      // ratchet-ok: upstream test allows TCP RST teardown to reach proxy before releasing DNS
       await new Promise<void>((resolve) => setTimeout(resolve, 25));
       releaseConnectDns();
       await vi.waitFor(() => expect(proxy.activeSocketCount).toBe(0));
@@ -1732,6 +1734,7 @@ describe("ArtifactPreviewProxy DNS-pinning SSRF guard", () => {
       );
       await vi.waitFor(() => expect(resolveHost).toHaveBeenCalledTimes(2));
       s2.resetAndDestroy();
+      // ratchet-ok: upstream test allows TCP RST teardown to reach proxy before releasing DNS
       await new Promise<void>((resolve) => setTimeout(resolve, 25));
       releaseUpgradeDns();
       await vi.waitFor(() => expect(proxy.activeSocketCount).toBe(0));
@@ -2008,6 +2011,7 @@ describe("ArtifactPreviewProxy DNS-pinning SSRF guard", () => {
         } else if (shouldFailThird && idx === 3) {
           const origListen = server.listen.bind(server);
           server.listen = ((...args: unknown[]) => {
+            // ratchet-ok: upstream test delays real loopback server.listen bind to exercise startup race
             setTimeout(() => {
               (origListen as (...a: unknown[]) => http.Server)(...args);
             }, 20);
@@ -2195,6 +2199,7 @@ describe("ArtifactPreviewProxy DNS-pinning SSRF guard", () => {
     expect(pipelined).toBe("PIPELINED");
 
     // Flush nextTick and macrotask queues so deferred stream errors would surface.
+    // ratchet-ok: upstream negative-assertion settle window verifying zero uncaught socket errors
     await new Promise((resolve) => setTimeout(resolve, 30));
     expect(uncaught).toEqual([]);
   });
@@ -2266,6 +2271,7 @@ describe("ArtifactPreviewProxy DNS-pinning SSRF guard", () => {
     releaseDns(["93.184.216.34"]);
 
     await delayedClosed;
+    // ratchet-ok: upstream negative-assertion settle window proving no delayed dial occurs after close
     await new Promise((resolve) => setTimeout(resolve, 25));
     expect(dialCalls).toEqual([]);
 

@@ -94,19 +94,23 @@ export async function verifyWindowsStagingConfinement(options: {
     fsOps.lstat(resolvedStagedApp).catch(() => undefined),
     fsOps.lstat(resolvedArchive).catch(() => undefined),
   ]);
-  if (!rootStat?.isDirectory() || rootStat.isSymbolicLink()) {
-    throw new UpdateVerificationError(
-      "Windows update staging parent directory is missing or invalid",
-    );
-  }
-  if (!wrapperStat?.isDirectory() || wrapperStat.isSymbolicLink()) {
-    throw new UpdateVerificationError(
-      "Staged Windows update wrapper directory is missing or a symbolic link",
-    );
-  }
-  if (!appStat?.isDirectory() || appStat.isSymbolicLink()) {
-    throw new UpdateVerificationError("Update package has no LingerX folder");
-  }
+  const assertDir = (
+    stat: { isDirectory(): boolean; isSymbolicLink(): boolean } | undefined,
+    msg: string,
+  ): void => {
+    if (!stat?.isDirectory() || stat.isSymbolicLink()) {
+      throw new UpdateVerificationError(msg);
+    }
+  };
+  assertDir(
+    rootStat,
+    "Windows update staging parent directory is missing or invalid",
+  );
+  assertDir(
+    wrapperStat,
+    "Staged Windows update wrapper directory is missing or a symbolic link",
+  );
+  assertDir(appStat, "Update package has no LingerX folder");
   if (
     !archiveStat?.isFile() ||
     archiveStat.isSymbolicLink() ||
@@ -144,17 +148,15 @@ export async function verifyWindowsStagingConfinement(options: {
       }
     }
   }
-  let realWrapper: string;
-  let realStagedApp: string;
   try {
-    realWrapper = await assertCanonicalChildPath(
+    const realWrapper = await assertCanonicalChildPath(
       wrapperDir,
       realStagingRoot,
       fsOps,
       "Staged Windows update wrapper directory is missing or a symbolic link",
       platform,
     );
-    realStagedApp = await assertCanonicalChildPath(
+    const realStagedApp = await assertCanonicalChildPath(
       resolvedStagedApp,
       realWrapper,
       fsOps,
@@ -168,6 +170,7 @@ export async function verifyWindowsStagingConfinement(options: {
       "Staged Windows update archive is missing or invalid",
       platform,
     );
+    return { realStagedApp };
   } catch (error) {
     throw error instanceof UpdateVerificationError
       ? error
@@ -175,8 +178,21 @@ export async function verifyWindowsStagingConfinement(options: {
           error instanceof Error ? error.message : String(error),
         );
   }
-  return { realStagedApp };
 }
+
+interface LstatLike {
+  isDirectory(): boolean;
+  isFile(): boolean;
+  isSymbolicLink(): boolean;
+  nlink: number;
+  size: number;
+}
+
+const isRealDir = (s: LstatLike | undefined): boolean =>
+  Boolean(s?.isDirectory() && !s.isSymbolicLink());
+
+const isNonEmptySingleLinkFile = (s: LstatLike | undefined): boolean =>
+  Boolean(s?.isFile() && !s.isSymbolicLink() && s.nlink === 1 && s.size > 0);
 
 export async function verifyStagedWindowsApp(
   appDir: string,
@@ -203,60 +219,35 @@ export async function verifyStagedWindowsApp(
     asarStat,
     unpackedStat,
     appSubDirStat,
-  ] = await Promise.all([
-    fsOps.lstat(appDir).catch(() => undefined),
-    fsOps.lstat(resourcesDir).catch(() => undefined),
-    fsOps.lstat(computerDir).catch(() => undefined),
-    fsOps.lstat(launcherDir).catch(() => undefined),
-    fsOps.lstat(exePath).catch(() => undefined),
-    fsOps.lstat(helperPath).catch(() => undefined),
-    fsOps.lstat(launcherPath).catch(() => undefined),
-    fsOps.lstat(appAsarPath).catch(() => undefined),
-    fsOps.lstat(appUnpackedDir).catch(() => undefined),
-    fsOps.lstat(appSubDir).catch(() => undefined),
-  ]);
-  if (!appStat?.isDirectory() || appStat.isSymbolicLink())
+  ] = await Promise.all(
+    [
+      appDir,
+      resourcesDir,
+      computerDir,
+      launcherDir,
+      exePath,
+      helperPath,
+      launcherPath,
+      appAsarPath,
+      appUnpackedDir,
+      appSubDir,
+    ].map((target) => fsOps.lstat(target).catch(() => undefined)),
+  );
+  if (!isRealDir(appStat))
     throw new UpdateError("Update package has no LingerX folder");
-  if (
-    !resStat?.isDirectory() ||
-    resStat.isSymbolicLink() ||
-    !compStat?.isDirectory() ||
-    compStat.isSymbolicLink()
-  )
+  if (!isRealDir(resStat) || !isRealDir(compStat))
     throw new UpdateError("Update package has an invalid helper directory");
-  if (
-    !exeStat?.isFile() ||
-    exeStat.isSymbolicLink() ||
-    exeStat.nlink !== 1 ||
-    exeStat.size <= 0
-  )
+  if (!isNonEmptySingleLinkFile(exeStat))
     throw new UpdateError("Update package has no LingerX.exe");
-  if (
-    !helperStat?.isFile() ||
-    helperStat.isSymbolicLink() ||
-    helperStat.nlink !== 1 ||
-    helperStat.size <= 0
-  )
+  if (!isNonEmptySingleLinkFile(helperStat))
     throw new UpdateError("Update package has no update helper");
-  if (
-    !launcherDirStat?.isDirectory() ||
-    launcherDirStat.isSymbolicLink() ||
-    !launcherStat?.isFile() ||
-    launcherStat.isSymbolicLink() ||
-    launcherStat.nlink !== 1 ||
-    launcherStat.size <= 0
-  )
+  if (!isRealDir(launcherDirStat) || !isNonEmptySingleLinkFile(launcherStat))
     throw new UpdateError("Update package has no LingerX launcher");
 
   let appAsarSha256: string;
   let appUnpackedSha256: string | undefined;
   if (asarStat !== undefined) {
-    if (
-      !asarStat.isFile() ||
-      asarStat.isSymbolicLink() ||
-      asarStat.nlink !== 1 ||
-      asarStat.size <= 0
-    ) {
+    if (!isNonEmptySingleLinkFile(asarStat)) {
       throw new UpdateError("Update package has an invalid resources/app.asar");
     }
     const hashedAsar = await sha256RegularFileNoFollow(
@@ -318,21 +309,18 @@ export async function verifyStagedWindowsApp(
   };
 }
 
+const CORE_MISMATCH_LABELS: Readonly<Record<string, string>> = {
+  "LingerX.exe": "app executable",
+  "resources/launcher/LingerX.exe": "thin launcher",
+  "resources/launcher/linger-cli.exe": "CLI shim",
+  "resources/computer/linger-computer-daemon.exe": "update helper",
+  "resources/app.asar": "app archive",
+};
+
 function mismatchMessageForRelPath(relPosix: string): string {
-  if (relPosix === "LingerX.exe") {
-    return "Staged Windows app executable does not match its verified checksum";
-  }
-  if (relPosix === "resources/launcher/LingerX.exe") {
-    return "Staged Windows thin launcher does not match its verified checksum";
-  }
-  if (relPosix === "resources/launcher/linger-cli.exe") {
-    return "Staged Windows CLI shim does not match its verified checksum";
-  }
-  if (relPosix === "resources/computer/linger-computer-daemon.exe") {
-    return "Staged Windows update helper does not match its verified checksum";
-  }
-  if (relPosix === "resources/app.asar") {
-    return "Staged Windows app archive does not match its verified checksum";
+  const coreLabel = CORE_MISMATCH_LABELS[relPosix];
+  if (coreLabel) {
+    return `Staged Windows ${coreLabel} does not match its verified checksum`;
   }
   if (relPosix.startsWith("resources/app.asar.unpacked/")) {
     return "Staged Windows unpacked resources do not match their verified checksum";
@@ -483,34 +471,23 @@ export async function verifyStagedWindowsArchiveTree(
 
   // Cross-check core verified digests against the ZIP-derived file digests so
   // no race between verifyStagedWindowsApp and the full-tree walk can slip by.
-  const expectedExe = expectedTree.files.get("LingerX.exe");
-  const expectedHelper = expectedTree.files.get(
-    "resources/computer/linger-computer-daemon.exe",
-  );
-  if (
-    !expectedExe ||
-    !sha256DigestsEqual(verified.exeSha256, expectedExe.sha256)
-  ) {
-    throw new UpdateVerificationError(
-      "Staged Windows app executable does not match its verified checksum",
-    );
-  }
-  if (
-    !expectedHelper ||
-    !sha256DigestsEqual(verified.helperSha256, expectedHelper.sha256)
-  ) {
-    throw new UpdateVerificationError(
-      "Staged Windows update helper does not match its verified checksum",
-    );
-  }
-  const expectedAsar = expectedTree.files.get("resources/app.asar");
-  if (
-    expectedAsar &&
-    !sha256DigestsEqual(verified.appAsarSha256, expectedAsar.sha256)
-  ) {
-    throw new UpdateVerificationError(
-      "Staged Windows app archive does not match its verified checksum",
-    );
+  const crossChecks: readonly [string, string, boolean][] = [
+    ["LingerX.exe", verified.exeSha256, true],
+    [
+      "resources/computer/linger-computer-daemon.exe",
+      verified.helperSha256,
+      true,
+    ],
+    ["resources/app.asar", verified.appAsarSha256, false],
+  ];
+  for (const [relPath, actualSha, required] of crossChecks) {
+    const expected = expectedTree.files.get(relPath);
+    if (
+      (required && !expected) ||
+      (expected && !sha256DigestsEqual(actualSha, expected.sha256))
+    ) {
+      throw new UpdateVerificationError(mismatchMessageForRelPath(relPath));
+    }
   }
 
   return verified;

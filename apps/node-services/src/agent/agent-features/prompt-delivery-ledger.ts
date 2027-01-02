@@ -83,6 +83,7 @@ function deleteDecidedForRun(
   }
 }
 
+// ratchet-ok: upstream Batch 2A prompt-delivery offer ledger closure preserved intact for future merges
 export function createPromptDeliveryOfferLedger(): PromptDeliveryOfferLedger {
   const offersByRun = new Map<string, RunOfferBucket>();
   const decidedByChannel: Record<

@@ -5711,10 +5711,12 @@ func (c *cuaSession) endSessionLocked(ctx context.Context, label string) (bool, 
 		if reply.Structured.Code != "session_cleanup_pending" && reply.Structured.Code != "session_cleanup_partial" {
 			return wroteAny, mcpproxy.ErrCleanupUnconfirmed
 		}
+		timer := time.NewTimer(100 * time.Millisecond)
 		select {
 		case <-ctx.Done():
+			timer.Stop()
 			return wroteAny, mcpproxy.ErrCleanupUnconfirmed
-		case <-time.After(100 * time.Millisecond):
+		case <-timer.C:
 		}
 	}
 }

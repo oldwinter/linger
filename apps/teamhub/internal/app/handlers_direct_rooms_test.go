@@ -53,7 +53,6 @@ func (s *directRoomPresenceStub) PrepareRoomPresenceContextsWithIntent(_ context
 }
 
 func newDirectRoomTestContext() (*gin.Context, *httptest.ResponseRecorder) {
-	gin.SetMode(gin.TestMode)
 	recorder := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(recorder)
 	c.Request = httptest.NewRequest(http.MethodPost, "/v0/tenants/tenant-1/direct-rooms", nil)

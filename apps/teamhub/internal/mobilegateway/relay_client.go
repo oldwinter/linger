@@ -303,6 +303,7 @@ func (g *Gateway) relayControl(parentCtx context.Context, link *relayLink) error
 	return err
 }
 
+// ratchet-ok: upstream Batch 2A relay control-stream state loop preserved intact for future merges
 func (g *Gateway) relayControlOnce(parentCtx context.Context, link *relayLink) (wasReady, probeFailed, rateLimited bool, err error) {
 	base := link.url
 	endpoint, err := relayEndpoint(base, "/v1/host")

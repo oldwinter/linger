@@ -65,10 +65,12 @@ func (a *App) startBrowserTakeoverAlerts(push *mobilepush.Worker) {
 				// An older Daemon only supports an immediate snapshot.
 				notice = pendingTakeover(ctx, cfg)
 			default:
+				timer := time.NewTimer(retry)
 				select {
 				case <-ctx.Done():
+					timer.Stop()
 					return
-				case <-time.After(retry):
+				case <-timer.C:
 				}
 				retry = min(time.Minute, 2*retry)
 				continue
@@ -84,20 +86,16 @@ func (a *App) startBrowserTakeoverAlerts(push *mobilepush.Worker) {
 				if !due.IsZero() {
 					delay = min(delay, time.Until(due))
 				}
+				timer := time.NewTimer(delay)
 				select {
 				case <-ctx.Done():
+					timer.Stop()
 					return
-				case <-time.After(delay):
+				case <-timer.C:
 				}
 			}
 		}
 	}()
-}
-
-func (a *App) deliverTakeoverNotice(notice takeoverNotice, alert func(context.Context, string, string, func() bool) error) {
-	a.deliverTakeoverNoticeWithContext(notice, func(ctx context.Context, id, runID, _, _ string, pending func() bool) error {
-		return alert(ctx, id, runID, pending)
-	})
 }
 
 func (a *App) deliverTakeoverNoticeWithContext(notice takeoverNotice, alert func(context.Context, string, string, string, string, func() bool) error) {
