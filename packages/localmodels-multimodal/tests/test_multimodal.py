@@ -3143,26 +3143,31 @@ class MultimodalManagerTests(unittest.TestCase):
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(body)
 
-        calls: List[Tuple[str, bool, Optional[Tuple[str, ...]], str]] = []
+        calls: List[Tuple[str, Optional[str], bool, Optional[Tuple[str, ...]], str]] = []
+        qwen_rev = "d26bb61231c349cf6b7896fa83353113880e1ba3"
+        iris_rev = "adc05b909fb05d4276d26aae5a52b36406b2ef26"
+        zen_rev = "3d5717559ff5bd8b431e66032b285a3fa4a1b20c"
+        mflux_cache_dir = Path(self._tmp.name) / "mflux-cache"
 
         class FakeHFHub:
-            def __init__(self, snaps: Dict[str, str]) -> None:
+            def __init__(self, snaps: Dict[Tuple[str, Optional[str]], str]) -> None:
                 self._snaps = snaps
 
             def snapshot_download(
                 self,
                 *,
                 repo_id: str,
-                revision: str = "main",
+                revision: Optional[str] = "main",
                 local_files_only: bool = False,
                 cache_dir: Optional[str] = None,
                 allow_patterns: Optional[List[str]] = None,
             ) -> str:
-                del revision, cache_dir
+                del cache_dir
                 # P3-4: HF_HUB_OFFLINE=1 must be enforced during offline preflight.
                 calls.append(
                     (
                         repo_id,
+                        revision,
                         bool(local_files_only),
                         tuple(allow_patterns) if allow_patterns else None,
                         os.environ.get("HF_HUB_OFFLINE", ""),
@@ -3170,12 +3175,13 @@ class MultimodalManagerTests(unittest.TestCase):
                 )
                 if not local_files_only or os.environ.get("HF_HUB_OFFLINE") != "1":
                     raise AssertionError("network pull attempted; local_files_only and HF_HUB_OFFLINE=1 required")
-                if repo_id in self._snaps:
-                    return self._snaps[repo_id]
-                raise FileNotFoundError(repo_id)
+                key = (repo_id, revision)
+                if key in self._snaps:
+                    return self._snaps[key]
+                raise FileNotFoundError(str(key))
 
-        # 1. On 32 GiB Mac (auto tier q8), offline preflight falls back cleanly to locally cached q4.
-        fake_hf = FakeHFHub({"mflux-community/flux2-klein-4b-mflux-q4": str(cached_q4_dir)})
+        # 1. On 32 GiB Mac (auto tier q8), offline preflight falls back cleanly to locally cached q4 (revision=None).
+        fake_hf = FakeHFHub({("mflux-community/flux2-klein-4b-mflux-q4", None): str(cached_q4_dir)})
         res = mp.preflight_mflux_model(
             "flux2-klein-4b",
             host_memory_bytes=32 * GIB,
@@ -3191,10 +3197,15 @@ class MultimodalManagerTests(unittest.TestCase):
         self.assertNotIn("snapshot_path", res)
         for v in res["cached_variants"]:
             self.assertNotIn("snapshot_path", v)
-        self.assertTrue(all(local_only and offline_env == "1" for _, local_only, _, offline_env in calls))
+        self.assertTrue(all(local_only and offline_env == "1" for _, _, local_only, _, offline_env in calls))
 
-        # 2. P2-1: Single marker JSON file without weight files MUST be treated as cache MISS.
-        partial_hf = FakeHFHub({"speridlabs/iris-3b": str(marker_only_dir)})
+        # 2. R2 P1 + P2-1: Pinned iris-3b ignores a "main" snapshot and rejects a marker-only pinned snapshot.
+        partial_hf = FakeHFHub(
+            {
+                ("speridlabs/iris-3b", "main"): str(cached_q4_dir),
+                ("speridlabs/iris-3b", iris_rev): str(marker_only_dir),
+            }
+        )
         partial_miss = mp.preflight_mflux_model(
             "iris-3b",
             host_memory_bytes=24 * GIB,
@@ -3207,43 +3218,73 @@ class MultimodalManagerTests(unittest.TestCase):
         self.assertTrue(partial_miss["no_vae"])
         self.assertEqual(partial_miss["default_steps"], 4)
 
-        # 3. P1-1 & P1-2: Qwen-Image-2.1 checks real Qwen/Qwen-Image-2.1 and AiArtLab/zen-image-edit.
-        missing_ste_hf = FakeHFHub({"Qwen/Qwen-Image-2.1": str(cached_qwen_dir)})
-        qwen_miss_ste = mp.preflight_mflux_model(
-            "qwen-image-2.1",
+        # Pinned iris-3b succeeds when cached at exact pinned commit adc05b909fb05d4276d26aae5a52b36406b2ef26.
+        pinned_iris_ok = mp.preflight_mflux_model(
+            "iris-3b",
             host_memory_bytes=24 * GIB,
             offline=True,
-            hf_hub_module=missing_ste_hf,
+            hf_hub_module=FakeHFHub({("speridlabs/iris-3b", iris_rev): str(cached_q4_dir)}),
         )
-        self.assertFalse(qwen_miss_ste["offline_cache_ready"])
-        self.assertEqual(qwen_miss_ste["offline_cache_reason"], "small_text_encoder_not_cached_locally")
-        self.assertEqual(qwen_miss_ste["small_text_encoder_repo"], "AiArtLab/zen-image-edit")
-        self.assertEqual(qwen_miss_ste["prequant_repo"], "")
-        self.assertTrue(qwen_miss_ste["small_text_encoder_active"])
-        self.assertFalse(qwen_miss_ste["small_text_encoder_cached"])
+        self.assertTrue(pinned_iris_ok["offline_cache_ready"])
 
-        # 4. Complete AiArtLab/zen-image-edit with SNAPSHOT_PATTERNS succeeds with 13 GiB peak.
-        calls.clear()
-        ready_qwen_hf = FakeHFHub(
-            {
-                "Qwen/Qwen-Image-2.1": str(cached_qwen_dir),
-                "AiArtLab/zen-image-edit": str(cached_ste_dir),
-            }
-        )
-        qwen_ok = mp.preflight_mflux_model(
-            "qwen-image-2.1",
-            host_memory_bytes=24 * GIB,
-            offline=True,
-            hf_hub_module=ready_qwen_hf,
-        )
-        self.assertTrue(qwen_ok["offline_cache_ready"])
-        self.assertTrue(qwen_ok["small_text_encoder_cached"])
-        self.assertEqual(qwen_ok["selected_repo"], "Qwen/Qwen-Image-2.1")
-        self.assertEqual(qwen_ok["estimated_peak_bytes"], 13 * GIB)
-        self.assertNotIn("snapshot_path", qwen_ok)
-        ste_calls = [c for c in calls if c[0] == "AiArtLab/zen-image-edit"]
-        self.assertEqual(len(ste_calls), 1)
-        self.assertEqual(ste_calls[0][2], mp.MFLUX_SMALL_TEXT_ENCODER_SNAPSHOT_PATTERNS)
+        # 3. R2 P1 & P2: Qwen-Image-2.1 checks pinned Qwen/Qwen-Image-2.1, pinned AiArtLab/zen-image-edit,
+        # AND MFLUX_CACHE_DIR/zen-image-edit/<zen_rev>/text_fusion.safetensors!
+        with mock.patch.dict(os.environ, {"MFLUX_CACHE_DIR": str(mflux_cache_dir)}, clear=False):
+            missing_ste_hf = FakeHFHub({("Qwen/Qwen-Image-2.1", qwen_rev): str(cached_qwen_dir)})
+            qwen_miss_ste = mp.preflight_mflux_model(
+                "qwen-image-2.1",
+                host_memory_bytes=24 * GIB,
+                offline=True,
+                hf_hub_module=missing_ste_hf,
+            )
+            self.assertFalse(qwen_miss_ste["offline_cache_ready"])
+            self.assertEqual(qwen_miss_ste["offline_cache_reason"], "small_text_encoder_not_cached_locally")
+            self.assertEqual(qwen_miss_ste["small_text_encoder_repo"], "AiArtLab/zen-image-edit")
+            self.assertEqual(qwen_miss_ste["prequant_repo"], "")
+            self.assertTrue(qwen_miss_ste["small_text_encoder_active"])
+            self.assertFalse(qwen_miss_ste["small_text_encoder_cached"])
+
+            # R2 P2: All 5 SNAPSHOT_PATTERNS cached at 3d571755... BUT text_fusion.safetensors missing -> MUST FAIL CLOSED.
+            ready_qwen_hf = FakeHFHub(
+                {
+                    ("Qwen/Qwen-Image-2.1", qwen_rev): str(cached_qwen_dir),
+                    ("AiArtLab/zen-image-edit", zen_rev): str(cached_ste_dir),
+                }
+            )
+            qwen_miss_fusion = mp.preflight_mflux_model(
+                "qwen-image-2.1",
+                host_memory_bytes=24 * GIB,
+                offline=True,
+                hf_hub_module=ready_qwen_hf,
+            )
+            self.assertFalse(qwen_miss_fusion["offline_cache_ready"])
+            self.assertFalse(qwen_miss_fusion["small_text_encoder_cached"])
+            self.assertEqual(qwen_miss_fusion["offline_cache_reason"], "small_text_encoder_not_cached_locally")
+
+            # 4. Materializing non-empty text_fusion.safetensors passes preflight at 13 GiB peak.
+            fusion_file = mflux_cache_dir / "zen-image-edit" / zen_rev / "text_fusion.safetensors"
+            fusion_file.parent.mkdir(parents=True, exist_ok=True)
+            fusion_file.write_bytes(b"fusion-weights")
+            calls.clear()
+            qwen_ok = mp.preflight_mflux_model(
+                "qwen-image-2.1",
+                host_memory_bytes=24 * GIB,
+                offline=True,
+                hf_hub_module=ready_qwen_hf,
+            )
+            self.assertTrue(qwen_ok["offline_cache_ready"])
+            self.assertTrue(qwen_ok["small_text_encoder_cached"])
+            self.assertEqual(qwen_ok["selected_repo"], "Qwen/Qwen-Image-2.1")
+            self.assertEqual(qwen_ok["estimated_peak_bytes"], 13 * GIB)
+            self.assertNotIn("snapshot_path", qwen_ok)
+            self.assertNotIn(str(fusion_file), json.dumps(qwen_ok))
+            ste_calls = [c for c in calls if c[0] == "AiArtLab/zen-image-edit"]
+            self.assertEqual(len(ste_calls), 1)
+            self.assertEqual(ste_calls[0][1], zen_rev)
+            self.assertEqual(ste_calls[0][3], mp.MFLUX_SMALL_TEXT_ENCODER_SNAPSHOT_PATTERNS)
+            qwen_calls = [c for c in calls if c[0] == "Qwen/Qwen-Image-2.1"]
+            self.assertEqual(len(qwen_calls), 1)
+            self.assertEqual(qwen_calls[0][1], qwen_rev)
 
         # 5. P1-3: Empty managed dir without weights must NOT bypass preflight.
         empty_managed_dir = Path(self._tmp.name) / "empty-managed-iris"

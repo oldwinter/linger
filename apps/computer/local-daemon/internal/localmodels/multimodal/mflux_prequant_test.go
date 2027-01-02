@@ -157,22 +157,32 @@ func TestMFluxRealPythonHFHubLocalFilesOnlyPreflight(t *testing.T) {
 	}
 
 	// Fake huggingface_hub verifies HF_HUB_OFFLINE=1, local_files_only=True,
+	// exact mflux 0.25.0 pinned revisions (rejecting "main"-only caches for
+	// pinned repos, and requiring revision=None for unpinned prequant repos),
 	// and real allow_patterns for AiArtLab/zen-image-edit.
+	const (
+		qwenRev = "d26bb61231c349cf6b7896fa83353113880e1ba3"
+		irisRev = "adc05b909fb05d4276d26aae5a52b36406b2ef26"
+		zenRev  = "3d5717559ff5bd8b431e66032b285a3fa4a1b20c"
+	)
+	mfluxCacheDir := filepath.Join(tmp, "mflux-cache")
 	fakeHF := "import os\n" +
-		"CACHED = {" +
-		"\"mflux-community/flux2-klein-4b-mflux-q4\": " + strconvQuote(snapQ4) + ", " +
-		"\"speridlabs/iris-3b\": " + strconvQuote(snapMarkerOnly) + ", " +
-		"\"Qwen/Qwen-Image-2.1\": " + strconvQuote(snapQwen) + ", " +
-		"\"AiArtLab/zen-image-edit\": " + strconvQuote(snapZen) +
+		"CACHED = {\n" +
+		"    (\"mflux-community/flux2-klein-4b-mflux-q4\", None): " + strconvQuote(snapQ4) + ",\n" +
+		"    (\"speridlabs/iris-3b\", \"main\"): " + strconvQuote(snapQ4) + ",\n" +
+		"    (\"speridlabs/iris-3b\", " + strconvQuote(irisRev) + "): " + strconvQuote(snapMarkerOnly) + ",\n" +
+		"    (\"Qwen/Qwen-Image-2.1\", " + strconvQuote(qwenRev) + "): " + strconvQuote(snapQwen) + ",\n" +
+		"    (\"AiArtLab/zen-image-edit\", " + strconvQuote(zenRev) + "): " + strconvQuote(snapZen) + ",\n" +
 		"}\n" +
 		"def snapshot_download(repo_id, revision='main', local_files_only=False, cache_dir=None, allow_patterns=None):\n" +
 		"    if not local_files_only or os.environ.get('HF_HUB_OFFLINE') != '1':\n" +
 		"        raise RuntimeError('network pull forbidden')\n" +
 		"    if repo_id == 'AiArtLab/zen-image-edit' and (not allow_patterns or 'text_encoder/model.safetensors' not in allow_patterns):\n" +
 		"        raise RuntimeError('missing zen-image-edit SNAPSHOT_PATTERNS')\n" +
-		"    if repo_id in CACHED:\n" +
-		"        return CACHED[repo_id]\n" +
-		"    raise FileNotFoundError(repo_id)\n"
+		"    key = (repo_id, revision)\n" +
+		"    if key in CACHED:\n" +
+		"        return CACHED[key]\n" +
+		"    raise FileNotFoundError(str(key))\n"
 	if err := os.WriteFile(filepath.Join(siteDir, "huggingface_hub", "__init__.py"), []byte(fakeHF), 0o600); err != nil {
 		t.Fatalf("write fake huggingface_hub: %v", err)
 	}
@@ -190,18 +200,19 @@ func TestMFluxRealPythonHFHubLocalFilesOnlyPreflight(t *testing.T) {
 	if err := os.WriteFile(launcher, []byte(launcherBody), 0o700); err != nil {
 		t.Fatalf("write launcher: %v", err)
 	}
+	preflightEnv := []string{"MFLUX_CACHE_DIR=" + mfluxCacheDir}
 
 	flux2, ok := LookupImagePreset(PresetFlux2Klein4BID)
 	if !ok {
 		t.Fatal("missing flux2-klein-4b")
 	}
-	// 1. On a 32 GiB Mac (auto tier q8), preflight falls back cleanly to cached q4.
+	// 1. On a 32 GiB Mac (auto tier q8), preflight falls back cleanly to cached q4 (revision=None).
 	plan32, err := ResolveMFluxExecutionPlan(flux2, ImageGenerateRequest{Model: flux2.ID}, 32<<30, true)
 	if err != nil {
 		t.Fatalf("ResolveMFluxExecutionPlan: %v", err)
 	}
 	req32 := BuildMFluxCachePreflightRequest(flux2, plan32, 0)
-	res32, err := defaultProbeMFluxCachePreflight(context.Background(), launcher, req32, nil, nil)
+	res32, err := defaultProbeMFluxCachePreflight(context.Background(), launcher, req32, nil, preflightEnv)
 	if err != nil {
 		t.Fatalf("defaultProbeMFluxCachePreflight(hit): %v", err)
 	}
@@ -212,32 +223,97 @@ func TestMFluxRealPythonHFHubLocalFilesOnlyPreflight(t *testing.T) {
 		t.Fatalf("expected offline q4 fallback, got bits=%d repo=%q", res32.SelectedQuantBits, res32.SelectedRepo)
 	}
 
-	// 2. P2-1: Marker-only snapshot (config.json/model_index.json without weights) MUST miss.
+	// 2. P1/P2-1: Pinned iris-3b ignores a valid "main" snapshot and rejects marker-only pinned snapshot.
 	iris, _ := LookupImagePreset(PresetIris3BID)
 	irisPlan, err := ResolveMFluxExecutionPlan(iris, ImageGenerateRequest{Model: iris.ID}, 24<<30, true)
 	if err != nil {
 		t.Fatalf("ResolveMFluxExecutionPlan(iris): %v", err)
 	}
-	irisRes, err := defaultProbeMFluxCachePreflight(context.Background(), launcher, BuildMFluxCachePreflightRequest(iris, irisPlan, 0), nil, nil)
+	irisRes, err := defaultProbeMFluxCachePreflight(context.Background(), launcher, BuildMFluxCachePreflightRequest(iris, irisPlan, 0), nil, preflightEnv)
 	if err != nil {
 		t.Fatalf("defaultProbeMFluxCachePreflight(marker-only): %v", err)
 	}
 	if irisRes.OfflineCacheReady || irisRes.Reason != "not_cached_locally" {
-		t.Fatalf("marker-only snapshot must fail closed as cache miss, got %+v", irisRes)
+		t.Fatalf("marker-only pinned snapshot must fail closed as cache miss, got %+v", irisRes)
 	}
 
-	// 3. P1-1 & P1-2: Qwen-Image-2.1 checks real Qwen/Qwen-Image-2.1 + AiArtLab/zen-image-edit.
+	// 3. R2 P2: Qwen-Image-2.1 with --small-text-encoder MUST fail closed when
+	// AiArtLab/zen-image-edit 5 patterns are cached at pinned rev 3d571755...
+	// BUT MFLUX_CACHE_DIR/zen-image-edit/<rev>/text_fusion.safetensors is missing.
 	qwen, _ := LookupImagePreset(PresetQwenImage21ID)
 	qwenPlan, err := ResolveMFluxExecutionPlan(qwen, ImageGenerateRequest{Model: qwen.ID}, 24<<30, true)
 	if err != nil {
 		t.Fatalf("ResolveMFluxExecutionPlan(qwen): %v", err)
 	}
-	qwenRes, err := defaultProbeMFluxCachePreflight(context.Background(), launcher, BuildMFluxCachePreflightRequest(qwen, qwenPlan, 0), nil, nil)
+	qwenMissFusion, err := defaultProbeMFluxCachePreflight(context.Background(), launcher, BuildMFluxCachePreflightRequest(qwen, qwenPlan, 0), nil, preflightEnv)
 	if err != nil {
-		t.Fatalf("defaultProbeMFluxCachePreflight(qwen): %v", err)
+		t.Fatalf("defaultProbeMFluxCachePreflight(missing text_fusion): %v", err)
+	}
+	if qwenMissFusion.OfflineCacheReady || qwenMissFusion.SmallTextEncoderCached || qwenMissFusion.Reason != "small_text_encoder_not_cached_locally" {
+		t.Fatalf("missing text_fusion.safetensors must fail closed as small_text_encoder_not_cached_locally, got %+v", qwenMissFusion)
+	}
+
+	// Prove end-to-end Generate with missing text_fusion.safetensors fails closed
+	// BEFORE MemoryArbiter.Acquire() (0 LLM evictions).
+	var fusionUnloadCount atomic.Int32
+	fusionArb := NewMemoryArbiter(ArbiterConfig{
+		HostTotalMemoryBytes: 24 << 30,
+		SafeBudgetBytes:      Default24GBSafeBudgetBytes,
+		PinnedBytes:          DefaultPinnedReserveBytes,
+		LLM: NewSnapshotLLMController(
+			func() *wire.LocalModelsSnapshot {
+				return &wire.LocalModelsSnapshot{
+					Available: true,
+					Models:    []wire.LocalModel{{ID: "resident-20b-llm", Engine: localmodels.EngineOMLX, State: "loaded", MemoryBytes: 14 << 30}},
+				}
+			},
+			func(context.Context, string) error {
+				fusionUnloadCount.Add(1)
+				return nil
+			},
+		),
+	})
+	defer fusionArb.Close()
+	fusionAdapter, err := NewMFluxAdapter(MFluxConfig{
+		BinaryPath:                   launcher,
+		Arbiter:                      fusionArb,
+		Env:                          preflightEnv,
+		HostTotalMemoryBytes:         24 << 30,
+		LocalFilesOnly:               true,
+		RequireVerifiedSecurityFloor: true,
+		RuntimeProbe: func(context.Context, string) (MFluxRuntimeProbe, error) {
+			return MFluxRuntimeProbe{MFluxVersion: "0.25.0", PythonVersion: "3.12.8", PillowVersion: "13.0.0", Source: "injected"}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewMFluxAdapter(fusion check): %v", err)
+	}
+	defer func() { _ = fusionAdapter.Close(context.Background()) }()
+	if _, genErr := fusionAdapter.Generate(WithMFluxRequestProbeScope(context.Background()), ImageGenerateRequest{
+		Model:          PresetQwenImage21ID,
+		Prompt:         "missing text_fusion must not evict llm",
+		LocalFilesOnly: true,
+	}); !errors.Is(genErr, ErrMFluxOfflineCacheMiss) {
+		t.Fatalf("expected ErrMFluxOfflineCacheMiss when text_fusion.safetensors missing, got %v", genErr)
+	}
+	if fusionUnloadCount.Load() != 0 {
+		t.Fatalf("missing text_fusion.safetensors evicted LLM %d times, want 0", fusionUnloadCount.Load())
+	}
+
+	// Materialize non-empty text_fusion.safetensors -> Qwen-Image-2.1 preflight now passes!
+	fusionPath := filepath.Join(mfluxCacheDir, "zen-image-edit", zenRev, "text_fusion.safetensors")
+	if err := os.MkdirAll(filepath.Dir(fusionPath), 0o700); err != nil {
+		t.Fatalf("mkdir fusion dir: %v", err)
+	}
+	if err := os.WriteFile(fusionPath, []byte("fusion-weights"), 0o600); err != nil {
+		t.Fatalf("write text_fusion.safetensors: %v", err)
+	}
+	qwenRes, err := defaultProbeMFluxCachePreflight(context.Background(), launcher, BuildMFluxCachePreflightRequest(qwen, qwenPlan, 0), nil, preflightEnv)
+	if err != nil {
+		t.Fatalf("defaultProbeMFluxCachePreflight(qwen ready): %v", err)
 	}
 	if !qwenRes.OfflineCacheReady || !qwenRes.SmallTextEncoderCached || qwenRes.SelectedRepo != "Qwen/Qwen-Image-2.1" {
-		t.Fatalf("expected Qwen/Qwen-Image-2.1 + AiArtLab/zen-image-edit hit, got %+v", qwenRes)
+		t.Fatalf("expected Qwen/Qwen-Image-2.1 + AiArtLab/zen-image-edit + text_fusion hit, got %+v", qwenRes)
 	}
 }
 
@@ -423,7 +499,7 @@ func TestMFluxManagedDirVerificationAndNoPathFlag(t *testing.T) {
 	}
 	fluxPreset, _ := LookupImagePreset(PresetFlux2Klein4BID)
 	plan, _ := ResolveMFluxExecutionPlan(fluxPreset, ImageGenerateRequest{Model: PresetFlux2Klein4BID}, 24<<30, true)
-	errMiss := adapter.ensureOfflineCacheReady(context.Background(), fluxBin, fluxPreset, ImageGenerateRequest{Model: PresetFlux2Klein4BID, LocalFilesOnly: true}, managedFluxDir, &plan)
+	_, errMiss := adapter.ensureOfflineCacheReady(context.Background(), fluxBin, fluxPreset, ImageGenerateRequest{Model: PresetFlux2Klein4BID, LocalFilesOnly: true}, managedFluxDir, &plan)
 	if !errors.Is(errMiss, ErrMFluxOfflineCacheMiss) {
 		t.Fatalf("weightless managed dir must fail offline preflight, got %v", errMiss)
 	}
@@ -548,8 +624,8 @@ func TestMFluxQwenImage21SmallTextEncoderSizingAndCapabilityGating(t *testing.T)
 	if err != nil {
 		t.Fatalf("Qwen-Image-2.1 on 24 GiB Mac failed: %v", err)
 	}
-	if !res.SmallTextEncoderActive || res.PrequantQuantBits != 4 || res.Model != PresetQwenImage21ID {
-		t.Fatalf("unexpected Qwen-Image-2.1 result: model=%q q=%d ste=%v", res.Model, res.PrequantQuantBits, res.SmallTextEncoderActive)
+	if !res.SmallTextEncoderActive || res.PrequantQuantBits != 4 || res.Model != PresetQwenImage21ID || res.CachePreflightSource != MFluxCachePreflightSource {
+		t.Fatalf("unexpected Qwen-Image-2.1 result: model=%q q=%d ste=%v src=%q", res.Model, res.PrequantQuantBits, res.SmallTextEncoderActive, res.CachePreflightSource)
 	}
 	rawArgs, err := os.ReadFile(argsFile)
 	if err != nil {
@@ -813,8 +889,8 @@ func TestMFluxAttachedLoopbackBaseURLPreAcquireGatesAndPayload(t *testing.T) {
 	if err != nil {
 		t.Fatalf("allowed loopback Generate: %v", err)
 	}
-	if !res.SmallTextEncoderActive || res.PrequantQuantBits != 4 {
-		t.Fatalf("unexpected loopback result: q=%d ste=%v", res.PrequantQuantBits, res.SmallTextEncoderActive)
+	if !res.SmallTextEncoderActive || res.PrequantQuantBits != 4 || res.CachePreflightSource != MFluxCachePreflightSource {
+		t.Fatalf("unexpected loopback result: q=%d ste=%v src=%q", res.PrequantQuantBits, res.SmallTextEncoderActive, res.CachePreflightSource)
 	}
 	var payload map[string]any
 	bodyStr, _ := capturedBody.Load().(string)
@@ -823,6 +899,28 @@ func TestMFluxAttachedLoopbackBaseURLPreAcquireGatesAndPayload(t *testing.T) {
 	}
 	if payload["quant_bits"] != float64(4) || payload["small_text_encoder"] != true || payload["local_files_only"] != true {
 		t.Fatalf("sidecar payload missing F2b fields: %+v", payload)
+	}
+
+	// 3. R2 P3-1: When preflight did NOT execute (online attached peer without
+	// LocalFilesOnly / CachePreflight), CachePreflightSource must be empty.
+	onlinePeer, err := NewMFluxAdapter(MFluxConfig{
+		BaseURL:              srv.URL,
+		HTTPClient:           srv.Client(),
+		HostTotalMemoryBytes: 24 << 30,
+	})
+	if err != nil {
+		t.Fatalf("NewMFluxAdapter(online BaseURL): %v", err)
+	}
+	defer func() { _ = onlinePeer.Close(context.Background()) }()
+	onlineRes, err := onlinePeer.Generate(WithMFluxRequestProbeScope(context.Background()), ImageGenerateRequest{
+		Model:  PresetQwenImage21ID,
+		Prompt: "online peer skips preflight",
+	})
+	if err != nil {
+		t.Fatalf("onlinePeer Generate: %v", err)
+	}
+	if onlineRes.CachePreflightSource != "" {
+		t.Fatalf("expected empty CachePreflightSource when preflight did not run, got %q", onlineRes.CachePreflightSource)
 	}
 }
 

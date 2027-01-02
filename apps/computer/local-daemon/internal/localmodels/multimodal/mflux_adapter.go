@@ -40,13 +40,13 @@ const (
 	// bilingual Chinese/English text rendering.
 	PresetZImageTurboID = "z-image-turbo"
 
-	// MFluxFlux2CLI is the upstream filipstrand/mflux v0.24.0 CLI entrypoint for
+	// MFluxFlux2CLI is the upstream filipstrand/mflux v0.25.0 CLI entrypoint for
 	// FLUX.2 Klein 4B text-to-image generation.
 	MFluxFlux2CLI = "mflux-generate-flux2"
-	// MFluxFlux2EditCLI is the upstream filipstrand/mflux v0.24.0 CLI entrypoint
+	// MFluxFlux2EditCLI is the upstream filipstrand/mflux v0.25.0 CLI entrypoint
 	// for FLUX.2 Klein 4B instruction-based image editing (--image-paths).
 	MFluxFlux2EditCLI = "mflux-generate-flux2-edit"
-	// MFluxZImageTurboCLI is the upstream filipstrand/mflux v0.24.0 CLI entrypoint
+	// MFluxZImageTurboCLI is the upstream filipstrand/mflux v0.25.0 CLI entrypoint
 	// for Z-Image-Turbo text-to-image generation.
 	MFluxZImageTurboCLI = "mflux-generate-z-image-turbo"
 
@@ -173,7 +173,7 @@ func LookupImagePreset(modelID string) (ImagePreset, bool) {
 }
 
 // MFluxConfig configures an mflux adapter that runs upstream filipstrand/mflux
-// v0.24.0 one-shot CLIs by default, or attaches to an existing loopback HTTP
+// v0.25.0 one-shot CLIs by default, or attaches to an existing loopback HTTP
 // sidecar when BaseURL is provided.
 type MFluxConfig struct {
 	// BinaryPath optionally overrides the mflux executable for all presets
@@ -541,6 +541,7 @@ func (a *MFluxAdapter) Generate(ctx context.Context, req ImageGenerateRequest) (
 	var resolvedBin string
 	var localModelPath string
 	var plan MFluxExecutionPlan
+	var preflightRan bool
 	hostMemBytes := a.effectiveHostMemoryBytes()
 	if a.attachedBaseURL == "" {
 		resolvedBin, err = a.ResolveBinaryForPreset(preset.ID, isEdit)
@@ -559,7 +560,8 @@ func (a *MFluxAdapter) Generate(ctx context.Context, req ImageGenerateRequest) (
 			return ImageGenerateResult{}, err
 		}
 		localModelPath = a.resolveLocalModelPath(preset)
-		if err := a.ensureOfflineCacheReady(ctx, resolvedBin, preset, normalized, localModelPath, &plan); err != nil {
+		preflightRan, err = a.ensureOfflineCacheReady(ctx, resolvedBin, preset, normalized, localModelPath, &plan)
+		if err != nil {
 			return ImageGenerateResult{}, err
 		}
 	} else {
@@ -578,7 +580,8 @@ func (a *MFluxAdapter) Generate(ctx context.Context, req ImageGenerateRequest) (
 			if a.cfg.CachePreflight == nil {
 				resolvedBin, _ = a.ResolveBinaryForPreset(preset.ID, isEdit)
 			}
-			if err := a.ensureOfflineCacheReady(ctx, resolvedBin, preset, normalized, localModelPath, &plan); err != nil {
+			preflightRan, err = a.ensureOfflineCacheReady(ctx, resolvedBin, preset, normalized, localModelPath, &plan)
+			if err != nil {
 				return ImageGenerateResult{}, err
 			}
 		}
@@ -659,7 +662,9 @@ func (a *MFluxAdapter) Generate(ctx context.Context, req ImageGenerateRequest) (
 		PrequantQuantBits:      plan.SelectedQuantBits,
 		PrequantRepo:           plan.SelectedRepo,
 		SmallTextEncoderActive: plan.SmallTextEncoderActive,
-		CachePreflightSource:   MFluxCachePreflightSource,
+	}
+	if preflightRan {
+		res.CachePreflightSource = MFluxCachePreflightSource
 	}
 	if lease != nil {
 		res.ArbiterStrategy = lease.Strategy
@@ -698,7 +703,7 @@ func (a *MFluxAdapter) Close(ctx context.Context) error {
 
 // ResolveBinaryForPreset locates the executable for presetID (and edit mode).
 // If BinaryPath (or LINGER_LOCAL_MEDIA_MFLUX_BIN) is explicitly configured, it
-// is validated and resolved directly. Otherwise the real upstream mflux v0.24.0
+// is validated and resolved directly. Otherwise the real upstream mflux v0.25.0
 // family CLI (`mflux-generate-flux2`, `mflux-generate-flux2-edit`, or
 // `mflux-generate-z-image-turbo`) is looked up via LookPath (which by default
 // also checks ~/.local/bin, /opt/homebrew/bin, and /usr/local/bin).
@@ -756,7 +761,7 @@ func (a *MFluxAdapter) runOneShotCLISupervised(
 	}
 	localModelPath := a.resolveLocalModelPath(preset)
 	if airgap.Enabled() && strings.TrimSpace(localModelPath) == "" {
-		if err := a.ensureOfflineCacheReady(ctx, bin, preset, req, localModelPath, &plan); err != nil {
+		if _, err := a.ensureOfflineCacheReady(ctx, bin, preset, req, localModelPath, &plan); err != nil {
 			return nil, "", nil, err
 		}
 	}
@@ -1201,6 +1206,7 @@ var allowedSidecarEnvKeys = map[string]struct{}{
 	"HF_HUB_CACHE":              {},
 	"HF_ENDPOINT":               {},
 	"HUGGINGFACE_HUB_CACHE":     {},
+	"MFLUX_CACHE_DIR":           {},
 	"MLX_CACHE_DIR":             {},
 	"METAL_DEVICE_WRAPPER_TYPE": {},
 	"SYSTEMROOT":                {},
