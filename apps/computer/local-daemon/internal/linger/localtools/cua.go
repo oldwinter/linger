@@ -878,6 +878,8 @@ func (c *cuaSession) call(ctx context.Context, name string, args json.RawMessage
 		if blockErr := c.op.checkBlockedComputerCall(ctx, name, args); blockErr != nil {
 			return nil, blockErr
 		}
+		c.op.beginCuaOverlayCall()
+		defer c.op.endCuaOverlayCall()
 	}
 	ctx, release, err := c.op.manager.holdLane(ctx, desktopLane)
 	if err != nil {
@@ -3851,11 +3853,12 @@ func (c *cuaSession) trackActiveWindow(ctx context.Context, arguments map[string
 		return
 	}
 	bundleID, appName, _ := pidAppIdentity(ctx, pid)
-	if c.op != nil && c.op.manager != nil {
-		if c.op.manager.isWindowIdentityBlocked(ctx, pid, bundleID, appName, windowID) {
+	if c.op != nil {
+		if c.op.manager != nil && c.op.manager.isWindowIdentityBlocked(ctx, pid, bundleID, appName, windowID) {
 			return
 		}
-		c.op.manager.recordComputerUseWindow(c.op, pid, bundleID, appName, windowID)
+		c.op.trackCuaOverlayWindow(c.windowShare, c.windowShareTaskID(), pid, bundleID, appName, windowID)
+		return
 	}
 	if c.windowShare != nil {
 		c.windowShare.watchWindowForTask(c.windowShareTaskID(), windowID, pid, appName, bundleID)
@@ -5708,10 +5711,12 @@ func (c *cuaSession) endSessionLocked(ctx context.Context, label string) (bool, 
 		if reply.Structured.Code != "session_cleanup_pending" && reply.Structured.Code != "session_cleanup_partial" {
 			return wroteAny, mcpproxy.ErrCleanupUnconfirmed
 		}
+		timer := time.NewTimer(100 * time.Millisecond)
 		select {
 		case <-ctx.Done():
+			timer.Stop()
 			return wroteAny, mcpproxy.ErrCleanupUnconfirmed
-		case <-time.After(100 * time.Millisecond):
+		case <-timer.C:
 		}
 	}
 }

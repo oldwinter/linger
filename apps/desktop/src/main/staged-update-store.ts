@@ -45,6 +45,7 @@ export {
 };
 
 export const STAGED_METADATA_FILE = "staged-update.json";
+export const WINDOWS_APPLY_RESULT_FILE = "update-apply-result.json";
 export const WINDOWS_RM_RETRY = { maxRetries: 10, retryDelay: 200 } as const;
 
 export interface SignedStagedManifest {
@@ -60,7 +61,12 @@ export interface StagedCompatMetadata {
 
 export type StagedUpdateInstallTarget =
   | { readonly kind: "app-bundle"; readonly appBundle: string }
-  | { readonly kind: "windows-setup"; readonly installDir?: string }
+  | {
+      readonly kind: "windows-setup";
+      readonly installDir?: string;
+      readonly layout?: "flat" | "versioned";
+      readonly versionDir?: string;
+    }
   | { readonly kind: "download" };
 
 export type StagedUpdate =
@@ -79,8 +85,11 @@ export type StagedUpdate =
       readonly pkg: UpdatePackage;
       readonly helperSha256: string;
       readonly exeSha256: string;
+      readonly launcherSha256?: string;
       readonly appAsarSha256: string;
       readonly appUnpackedSha256?: string;
+      readonly treeSha256?: string;
+      readonly criticalSha256?: string;
       readonly signedManifest: SignedStagedManifest;
     } & StagedCompatMetadata)
   | ({
@@ -101,8 +110,11 @@ export interface PersistedStagedUpdate {
   readonly installDir?: string;
   readonly helperSha256?: string;
   readonly exeSha256?: string;
+  readonly launcherSha256?: string;
   readonly appAsarSha256?: string;
   readonly appUnpackedSha256?: string;
+  readonly treeSha256?: string;
+  readonly criticalSha256?: string;
   readonly signedManifest?: SignedStagedManifest;
   readonly requiresCleanRestart?: boolean;
   readonly minCompatibleBridgeProtocol?: number;
@@ -329,6 +341,46 @@ export function stagedMetadataPath(downloadDirectory: string): string {
   return path.join(downloadDirectory, STAGED_METADATA_FILE);
 }
 
+/**
+ * Resolves `filePath` only when it is an absolute path directly inside
+ * `downloadDirectory` and does not point to internal updater state files
+ * (`staged-update.json` or `update-apply-result.json`).
+ */
+export function resolveConfinedDownloadFile(options: {
+  readonly filePath: string;
+  readonly downloadDirectory: string;
+  readonly platform: string;
+}): string | undefined {
+  if (!path.isAbsolute(options.filePath)) return undefined;
+  const resolved = path.resolve(options.filePath);
+  const normalizedDownloadDir = normalizeCleanupPath(
+    options.platform,
+    options.downloadDirectory,
+  );
+  if (
+    normalizeCleanupPath(options.platform, path.dirname(resolved)) !==
+    normalizedDownloadDir
+  ) {
+    return undefined;
+  }
+  const normalizedResolved = normalizeCleanupPath(options.platform, resolved);
+  if (
+    normalizedResolved ===
+      normalizeCleanupPath(
+        options.platform,
+        stagedMetadataPath(options.downloadDirectory),
+      ) ||
+    normalizedResolved ===
+      normalizeCleanupPath(
+        options.platform,
+        path.join(options.downloadDirectory, WINDOWS_APPLY_RESULT_FILE),
+      )
+  ) {
+    return undefined;
+  }
+  return resolved;
+}
+
 export async function verifyPackageStream(
   source: Readable,
   pkg: UpdatePackage,
@@ -392,9 +444,18 @@ export async function writeStagedMetadata(options: {
           installDir: staged.installDir,
           helperSha256: staged.helperSha256,
           exeSha256: staged.exeSha256,
+          ...(staged.launcherSha256 !== undefined
+            ? { launcherSha256: staged.launcherSha256 }
+            : {}),
           appAsarSha256: staged.appAsarSha256,
           ...(staged.appUnpackedSha256 !== undefined
             ? { appUnpackedSha256: staged.appUnpackedSha256 }
+            : {}),
+          ...(staged.treeSha256 !== undefined
+            ? { treeSha256: staged.treeSha256 }
+            : {}),
+          ...(staged.criticalSha256 !== undefined
+            ? { criticalSha256: staged.criticalSha256 }
             : {}),
           signedManifest: staged.signedManifest,
         }
@@ -617,10 +678,25 @@ export function parsePersistedStagedUpdate(options: {
     ) {
       return undefined;
     }
-    let appUnpackedSha256: string | undefined;
-    if (record.appUnpackedSha256 !== undefined) {
-      if (!isSha256Hex(record.appUnpackedSha256)) return undefined;
-      appUnpackedSha256 = record.appUnpackedSha256;
+    const optionalSha256 = (value: unknown): string | null | undefined => {
+      if (value === undefined) return undefined;
+      if (!isSha256Hex(value)) return null;
+      return value;
+    };
+    const appUnpackedSha256 = optionalSha256(record.appUnpackedSha256);
+    const launcherSha256 = optionalSha256(record.launcherSha256);
+    const treeSha256 = optionalSha256(record.treeSha256);
+    const criticalSha256 = optionalSha256(record.criticalSha256);
+    if (
+      appUnpackedSha256 === null ||
+      launcherSha256 === null ||
+      treeSha256 === null ||
+      criticalSha256 === null
+    ) {
+      return undefined;
+    }
+    if (!treeSha256 && criticalSha256) {
+      return undefined;
     }
     const signedManifest = parseSignedStagedManifest(record.signedManifest);
     if (!signedManifest) return undefined;
@@ -647,8 +723,11 @@ export function parsePersistedStagedUpdate(options: {
       pkg,
       helperSha256: record.helperSha256,
       exeSha256: record.exeSha256,
+      ...(launcherSha256 !== undefined ? { launcherSha256 } : {}),
       appAsarSha256: record.appAsarSha256,
       ...(appUnpackedSha256 !== undefined ? { appUnpackedSha256 } : {}),
+      ...(treeSha256 !== undefined ? { treeSha256 } : {}),
+      ...(criticalSha256 !== undefined ? { criticalSha256 } : {}),
       signedManifest,
       ...compat,
     };
@@ -743,9 +822,15 @@ export async function verifyRestoredStagedUpdate(
     if (
       !SHA256_HEX_RE.test(staged.helperSha256) ||
       !SHA256_HEX_RE.test(staged.exeSha256) ||
+      (staged.launcherSha256 !== undefined &&
+        !SHA256_HEX_RE.test(staged.launcherSha256)) ||
       !SHA256_HEX_RE.test(staged.appAsarSha256) ||
       (staged.appUnpackedSha256 !== undefined &&
         !SHA256_HEX_RE.test(staged.appUnpackedSha256)) ||
+      (staged.treeSha256 !== undefined &&
+        !SHA256_HEX_RE.test(staged.treeSha256)) ||
+      (staged.criticalSha256 !== undefined &&
+        !SHA256_HEX_RE.test(staged.criticalSha256)) ||
       !verifySignedManifestForStagedUpdate({
         signedManifest: staged.signedManifest,
         mode: "windows-archive",
@@ -772,6 +857,11 @@ export async function verifyRestoredStagedUpdate(
       if (
         !sha256DigestsEqual(verified.helperSha256, staged.helperSha256) ||
         !sha256DigestsEqual(verified.exeSha256, staged.exeSha256) ||
+        (staged.launcherSha256 !== undefined &&
+          !sha256DigestsEqual(
+            verified.launcherSha256,
+            staged.launcherSha256,
+          )) ||
         !sha256DigestsEqual(verified.appAsarSha256, staged.appAsarSha256)
       ) {
         return false;

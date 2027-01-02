@@ -239,6 +239,7 @@ export class ContextExecutor<TRuntimeSettings> {
   #activationCleanupFailure: ContextRuntimeCleanupError | null = null;
   #deactivationCleanupFailure: ContextRuntimeCleanupError | null = null;
   #activationAbortController: AbortController | null = null;
+  #composePresenceWakeController: AbortController | null = null;
   #activationAborted = false;
   #deactivationPromise: Promise<boolean> | null = null;
   readonly #runtimeRecovery = new RuntimeRecoveryCoordinator({
@@ -417,10 +418,16 @@ export class ContextExecutor<TRuntimeSettings> {
   }
 
   /**
-   * Composes the features and opens the Runtime state. On failure the
-   * caller abandons the instance.
+   * Opens the Runtime state and composes the features. Initializing state
+   * first populates live Session revisions before features hydrate durable
+   * watermarks. On failure the caller abandons the instance.
    */
   async open(): Promise<void> {
+    this.#state = await this.#services.stateFactory({
+      ref: this.ref,
+      configurationRevision: this.configurationRevision,
+      runtime: this.runtime,
+    });
     const { features: composed, survivingIdleTimers } = composeExecutorFeatures(
       {
         record: this.record,
@@ -472,11 +479,6 @@ export class ContextExecutor<TRuntimeSettings> {
       agentName: this.#runtimeAgent.name,
       contextKey: this.key,
       contextKind: this.ref.kind,
-    });
-    this.#state = await this.#services.stateFactory({
-      ref: this.ref,
-      configurationRevision: this.configurationRevision,
-      runtime: this.runtime,
     });
     // Logging must not add a remote authorization read.
     this.#log("info", "shell.created");
@@ -771,6 +773,7 @@ export class ContextExecutor<TRuntimeSettings> {
     source: RunWakeSource = "event",
     wakeTick = nextWaitingSnapshotTick(),
   ): Promise<void> {
+    this.abortComposePresenceWake(new Error("Queued input arrived"));
     // An unused preparation takes the slow path, which re-reads the Agent's
     // configuration once: a profile edit does not notify Agent Service, and
     // TeamHub accepts the first Session only at the revision its Run was
@@ -814,7 +817,11 @@ export class ContextExecutor<TRuntimeSettings> {
     );
   }
 
-  requestActive(reason: string, persistTarget = true): Promise<void> {
+  requestActive(
+    reason: string,
+    persistTarget = true,
+    options?: { readonly wakeLocalModel?: boolean },
+  ): Promise<void> {
     const requestedAt = performance.now();
     const observedTerminalFailureSeq =
       this.#runtimeRecovery.terminalFailureSequence;
@@ -875,7 +882,9 @@ export class ContextExecutor<TRuntimeSettings> {
       });
       try {
         await this.#startRuntime({
-          wakeLocalModel: FOREGROUND_WAKE_ACTIVATION_REASONS.has(reason),
+          wakeLocalModel:
+            FOREGROUND_WAKE_ACTIVATION_REASONS.has(reason) ||
+            options?.wakeLocalModel === true,
           observedTerminalFailureSeq,
         });
         this.#status = "active";
@@ -945,6 +954,9 @@ export class ContextExecutor<TRuntimeSettings> {
     this.#preparation = null;
     this.#lastSuspendRefusedReason = null;
     this.clearIdleTimer();
+    this.abortComposePresenceWake(
+      new Error("Context Runtime suspension requested"),
+    );
     this.#targetResidency = "suspended";
     return this.#appendTransition(async () => {
       if (persistTarget) {
@@ -978,6 +990,7 @@ export class ContextExecutor<TRuntimeSettings> {
 
   requestStop(): Promise<void> {
     this.clearIdleTimer();
+    this.abortComposePresenceWake(new Error("Context Runtime stop requested"));
     return this.#appendTransition(async () => {
       if (this.#status === "stopped") return;
       await this.stop();
@@ -989,9 +1002,9 @@ export class ContextExecutor<TRuntimeSettings> {
     this.clearIdleTimer();
     // Abort a blocked activation first so the queued permanent stop is not
     // held behind it for the full activation deadline.
-    this.abortActivation(
-      new Error("Execution Context is being permanently stopped"),
-    );
+    const reason = new Error("Execution Context is being permanently stopped");
+    this.abortComposePresenceWake(reason);
+    this.abortActivation(reason);
     return this.#appendTransition(async () => {
       await this.#deletePermanent();
       this.#status = "stopped";
@@ -1165,6 +1178,8 @@ export class ContextExecutor<TRuntimeSettings> {
         trigger:
           trigger.kind === "manual" ? "manual" : (action.trigger ?? "periodic"),
         ...(action.instructions ? { instructions: action.instructions } : {}),
+        beforeCompact: (signal) =>
+          features.prepareMaintenance({ trigger, action, signal }),
         signal: AbortSignal.any([
           this.#featureScope.signal,
           AbortSignal.timeout(SESSION_COMPACTION_TIMEOUT_MS),
@@ -1234,6 +1249,7 @@ export class ContextExecutor<TRuntimeSettings> {
       this.#host.isClosing() ||
       this.#host.isDeletingAgent(this.ref.agentId) ||
       this.#idleTimer ||
+      this.#composePresenceWakeController !== null ||
       this.#idleSuspendFailure?.retryAtMs === null ||
       this.#targetResidency !== "active" ||
       (this.#status !== "active" && !this.#isLazyRestoreIdle())
@@ -1273,6 +1289,7 @@ export class ContextExecutor<TRuntimeSettings> {
    */
   renewIdleWindow(): void {
     if (!this.#idleTimer) return;
+    this.#idleSince = Date.now();
     this.clearIdleTimer();
     this.scheduleIdleTimer();
   }
@@ -1285,6 +1302,7 @@ export class ContextExecutor<TRuntimeSettings> {
       const idleTimeoutMs = this.#idleTimeout();
       if (this.#isLazyRestoreIdle()) {
         if (!this.#host.holds(this)) return;
+        if (this.#composePresenceWakeController !== null) return;
         if (this.isBusy()) {
           this.scheduleIdleTimer();
           return;
@@ -1301,7 +1319,8 @@ export class ContextExecutor<TRuntimeSettings> {
         !this.#host.holds(this) ||
         this.#targetResidency !== "active" ||
         this.#status !== "active" ||
-        this.isBusy()
+        this.isBusy() ||
+        this.#composePresenceWakeController !== null
       ) {
         return;
       }
@@ -1317,7 +1336,8 @@ export class ContextExecutor<TRuntimeSettings> {
           if (
             !this.#host.holds(this) ||
             this.#status !== "active" ||
-            this.isBusy()
+            this.isBusy() ||
+            this.#composePresenceWakeController !== null
           )
             return;
         }
@@ -1405,7 +1425,12 @@ export class ContextExecutor<TRuntimeSettings> {
     this.#preparation = null;
     this.#targetResidency = "suspended";
     await this.#host.persistTargetResidency(this.ref, "suspended");
-    if (this.#host.holds(this)) {
+    if (
+      this.#host.holds(this) &&
+      !this.#stopped &&
+      this.#targetResidency === "suspended" &&
+      !this.#activeTransitions.has("activate")
+    ) {
       await this.#host.releaseIdleContext(this, this.survivingIdleTimers());
     }
   }
@@ -1419,6 +1444,7 @@ export class ContextExecutor<TRuntimeSettings> {
   }
 
   usePreparedContext(): void {
+    this.abortComposePresenceWake(new Error("Prepared Context adopted"));
     const preparation = this.#preparation;
     if (!preparation) return;
     this.#preparation = null;
@@ -1565,6 +1591,72 @@ export class ContextExecutor<TRuntimeSettings> {
     } else {
       runtime.provider.prepareForPresence?.(runtime.runtimeSession);
     }
+  }
+
+  /** Cancels an in-flight compose-presence local model wake so higher-priority work never waits behind it. */
+  abortComposePresenceWake(reason: Error): void {
+    this.#composePresenceWakeController?.abort(reason);
+  }
+
+  /**
+   * Wakes a standby local model on an already-ready idle Runtime before a
+   * compose-intent presence prepare, returning whether the Runtime is ready,
+   * must be recycled for a changed instruction tier, or should skip prepare.
+   */
+  async prepareReadyRuntimeForComposePresence(): Promise<
+    "ready" | "tier_changed" | "skip"
+  > {
+    const runtime = this.#activatedRuntime;
+    if (
+      !this.isRuntimeReady() ||
+      runtime === null ||
+      this.activeRunId() !== null ||
+      this.isBusy() ||
+      this.#state?.acceptedInputPending?.() === true
+    ) {
+      return "skip";
+    }
+    if (!runtime.wakeLocalModelForPresence) {
+      return "ready";
+    }
+    const controller = new AbortController();
+    this.#composePresenceWakeController = controller;
+    this.clearIdleTimer();
+    let outcome: "unchanged" | "tier_changed";
+    try {
+      outcome = await runtime.wakeLocalModelForPresence(
+        AbortSignal.any([this.#featureScope.signal, controller.signal]),
+      );
+    } catch (error) {
+      if (!controller.signal.aborted) {
+        this.#log("info", "runtime.presence.compose_wake_failed", { error });
+      }
+      return "skip";
+    } finally {
+      if (this.#composePresenceWakeController === controller) {
+        this.#composePresenceWakeController = null;
+      }
+      if (
+        this.#status === "active" &&
+        this.isRuntimeReady() &&
+        !this.#stopped &&
+        !this.isBusy()
+      ) {
+        this.#idleSince = Date.now();
+        this.scheduleIdleTimer();
+      }
+    }
+    if (
+      controller.signal.aborted ||
+      !this.isRuntimeReady() ||
+      this.#activatedRuntime !== runtime ||
+      this.activeRunId() !== null ||
+      this.isBusy() ||
+      this.#state?.acceptedInputPending?.() === true
+    ) {
+      return "skip";
+    }
+    return outcome === "tier_changed" ? "tier_changed" : "ready";
   }
 
   /** Wakes an active Runtime after durable work arrives outside it. */
@@ -1767,6 +1859,7 @@ export class ContextExecutor<TRuntimeSettings> {
     this.#desiredRuntimeState = "stopped";
     this.#runtimeRecovery.clearPending();
     this.#activationAborted = true;
+    this.abortComposePresenceWake(new Error("Context Runtime stopped"));
     this.#activationAbortController?.abort();
     const gracePeriodMs = options.gracePeriodMs ?? 0;
     const resumable = options.resumeActiveRun === true;
@@ -1881,6 +1974,18 @@ export class ContextExecutor<TRuntimeSettings> {
     // Sticky: a permanent stop follows, so an activation queued behind this
     // call must not start either.
     this.#activationAborted = true;
+    this.abortComposePresenceWake(reason);
+    this.#activationAbortController?.abort(reason);
+  }
+
+  /**
+   * Cancels an in-flight unused preparation activation without poisoning this
+   * executor against later activations (for example suspendContext followed
+   * by resumeContext).
+   */
+  abortUnusedPreparationActivation(reason: Error): void {
+    if (this.#preparation === null) return;
+    this.abortComposePresenceWake(reason);
     this.#activationAbortController?.abort(reason);
   }
 
@@ -1902,6 +2007,7 @@ export class ContextExecutor<TRuntimeSettings> {
     messages: NonEmptyReadonlyArray<Message>,
   ): Promise<{ readonly runId: string }> {
     this.#assertNotStopped();
+    this.abortComposePresenceWake(new Error("Trusted turn submitted"));
     const state = this.#requireState();
     const runId = await state.enqueueTrustedTurn(messages);
     this.#inputEpoch += 1;
@@ -2037,8 +2143,8 @@ export class ContextExecutor<TRuntimeSettings> {
     const state = this.#requireState();
     const features = this.features;
     const wakeLocalModel =
-      this.#preparation === null &&
-      (explicitWakeLocalModel || state.hasPendingWork());
+      explicitWakeLocalModel ||
+      (this.#preparation === null && state.hasPendingWork());
     this.#activationAttempts += 1;
     // Capture the authoritative visible waiting input_ids from one consistent
     // TeamHub snapshot before preflight/activation so authentication_required
@@ -2098,7 +2204,12 @@ export class ContextExecutor<TRuntimeSettings> {
       activationEpoch &&
       this.ref.kind !== "document"
         ? () => {
-            if (loadingNotified || activationSettled) return;
+            if (
+              this.#preparation !== null ||
+              loadingNotified ||
+              activationSettled
+            )
+              return;
             loadingNotified = true;
             preOpenedStatus.promise = (async () => {
               try {
@@ -2324,7 +2435,7 @@ export class ContextExecutor<TRuntimeSettings> {
         // their acceptedNotification payload and are re-rendered with the
         // contributor; other Messages pass through unchanged. There is no
         // silent fallback and nothing transient is persisted.
-        prepareInput: (message) =>
+        prepareInput: (message, inputContext) =>
           features.prepareInput(
             renderAcceptedNotification(
               message as unknown as Record<string, unknown>,
@@ -2337,7 +2448,14 @@ export class ContextExecutor<TRuntimeSettings> {
                   activeRuntime.instructionTier === "minimal",
               },
             ),
+            inputContext,
           ),
+        onRunInputDiscarded: (runId, messageIds, outcome) =>
+          features.onRunInputDiscarded({
+            runId,
+            messageIds,
+            ...(outcome ? { outcome } : {}),
+          }),
         onRunEvent: (event) => features.onRunEvent(event),
         ...(features.hasRunStopHooks
           ? {

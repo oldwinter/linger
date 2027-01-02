@@ -25,6 +25,7 @@ import {
 } from "react";
 import { createPortal } from "react-dom";
 
+import { useTheme } from "@/app/theme";
 import { Button } from "@/components/ui/button";
 import { isDiffableArtifactKind } from "@/features/artifacts/artifact-diff";
 import { ArtifactExportMenu } from "@/features/artifacts/artifact-export-menu";
@@ -61,6 +62,7 @@ import {
 } from "../documents/room-document-actions-menu";
 
 import { ArtifactReadingViewport } from "./artifact-reading-viewport";
+import type { HtmlPreviewEngine } from "./artifact-content-renderer";
 import { ArtifactContentRendererLoader } from "./artifact-content-renderer-loader";
 import {
   downloadArtifactPreview,
@@ -81,6 +83,13 @@ import {
 import { PreviewSessionExpiryNotice } from "./preview-session-expiry-notice";
 import { resolveArtifactPreviewMediaType } from "./artifact-renderer-policy";
 import { filePreviewMessages as m } from "./file-preview.messages";
+import {
+  desktopArtifactPreview,
+  isHttpDocumentPreviewUrl,
+  type DesktopArtifactPreviewMenuItem,
+  type DesktopArtifactPreviewOverlayButton,
+  type DesktopArtifactPreviewOverlaySpec,
+} from "./native-artifact-preview";
 import { useFileDownload, type FileDownloadState } from "./use-file-download";
 
 export type DocumentPreviewTarget = Pick<
@@ -106,9 +115,11 @@ export function ArtifactPreviewSurface({
   document: fullDocument,
   documentActions,
   fullScreen,
+  hidden = false,
   knownVersion,
   node,
   onClose,
+  onOpenDocument,
   onVersionSaved,
   openDocumentHref,
   onToggleFullScreen,
@@ -121,9 +132,11 @@ export function ArtifactPreviewSurface({
   document?: TeamHubDocument;
   documentActions?: RoomDocumentMenuActions;
   fullScreen?: boolean;
+  hidden?: boolean;
   knownVersion?: TeamHubDocumentVersion;
   node: DocumentPreviewTarget;
   onClose?: () => void;
+  onOpenDocument?: () => void;
   onVersionSaved?: (version: TeamHubDocumentVersion) => void;
   openDocumentHref?: string;
   onToggleFullScreen?: () => void;
@@ -148,6 +161,21 @@ export function ArtifactPreviewSurface({
     readonly active: boolean;
     readonly documentId: string;
   }>({ active: false, documentId: node.id });
+  const htmlEngineScopeKey = `${node.id}:${requestedVersionId ?? node.current_version?.id ?? ""}`;
+  const [htmlEngineState, setHtmlEngineState] = useState<{
+    readonly scopeKey: string;
+    readonly engine: HtmlPreviewEngine;
+  }>({ scopeKey: htmlEngineScopeKey, engine: "workbench" });
+  const htmlPreviewEngine: HtmlPreviewEngine =
+    htmlEngineState.scopeKey === htmlEngineScopeKey
+      ? htmlEngineState.engine
+      : "workbench";
+  const setHtmlPreviewEngine = useCallback(
+    (next: HtmlPreviewEngine) => {
+      setHtmlEngineState({ scopeKey: htmlEngineScopeKey, engine: next });
+    },
+    [htmlEngineScopeKey],
+  );
   const mountedRef = useRef(true);
   const activeTransferRef = useRef<AbortController | null>(null);
   const leaveGuardRef = useRef<MarkdownEditorLeaveGuard | null>(null);
@@ -371,6 +399,12 @@ export function ArtifactPreviewSurface({
         replaceActivePreview(null);
       } else if (!isExternalVersionUpdate) {
         replaceRemoteUpdate(null);
+        // Clear the prior preview on an explicit retry (e.g., expired preview
+        // session / HTTP 404) so NativeArtifactPreview waits for the refreshed
+        // preview URL instead of reopening the stale one.
+        if (loadAttempt > 0) {
+          replaceActivePreview(null);
+        }
       }
     }
 
@@ -717,6 +751,54 @@ export function ArtifactPreviewSurface({
     [documentId],
   );
 
+  const isDarkTheme = useTheme().resolved === "dark";
+  const usesNativeHtmlView =
+    !error &&
+    preview?.decision.kind === "html" &&
+    htmlPreviewEngine === "native" &&
+    Boolean(desktopArtifactPreview()) &&
+    isHttpDocumentPreviewUrl(preview.previewUrl);
+
+  const sidebarOverlaySpec: DesktopArtifactPreviewOverlaySpec | null =
+    variant === "sidebar" && usesNativeHtmlView
+      ? buildAttachmentOverlaySpec({
+          dark: isDarkTheme,
+          desktopActions,
+          downloadState: effectiveDownloadState,
+          hasDownloadHandler: Boolean(effectiveOnDownload),
+          hasCancelHandler: Boolean(effectiveOnCancel),
+          hasOpenDocument: Boolean(openDocumentHref),
+          hasPreview: Boolean(preview),
+          t,
+        })
+      : null;
+
+  function handleOverlayAction(actionId: string) {
+    if (actionId === "open-default") {
+      desktopActions?.openWithDefaultApp();
+      return;
+    }
+    if (actionId === "reveal") {
+      desktopActions?.revealInFolder();
+      return;
+    }
+    if (actionId === "cancel-download") {
+      effectiveOnCancel?.();
+      return;
+    }
+    if (actionId === "download") {
+      effectiveOnDownload?.();
+      return;
+    }
+    if (actionId === "open-document" && openDocumentHref) {
+      if (onOpenDocument) {
+        onOpenDocument();
+      } else {
+        window.location.assign(openDocumentHref);
+      }
+    }
+  }
+
   function performClose() {
     lastViewedSession.commitViewed();
     activeTransferRef.current?.abort();
@@ -1019,12 +1101,21 @@ export function ArtifactPreviewSurface({
   return (
     <section className="group/artifact relative flex h-full w-full flex-col overflow-hidden bg-app-surface">
       {variant === "sidebar" ? (
-        <div className="pointer-events-none absolute inset-x-0 top-0 z-10">
-          <FileDownloadProgressBar
-            filename={displayName}
-            state={effectiveDownloadState}
-          />
-        </div>
+        usesNativeHtmlView ? (
+          <div className="shrink-0">
+            <FileDownloadProgressBar
+              filename={displayName}
+              state={effectiveDownloadState}
+            />
+          </div>
+        ) : (
+          <div className="pointer-events-none absolute inset-x-0 top-0 z-10">
+            <FileDownloadProgressBar
+              filename={displayName}
+              state={effectiveDownloadState}
+            />
+          </div>
+        )
       ) : (
         <ArtifactPreviewHeader
           canShowDiffToggle={canShowDiffToggle}
@@ -1136,7 +1227,7 @@ export function ArtifactPreviewSurface({
         </div>
       ) : null}
       <div className="relative flex min-h-0 flex-1 flex-col">
-        {variant === "sidebar" ? (
+        {variant === "sidebar" && !usesNativeHtmlView ? (
           <ArtifactPreviewSidebarActions
             canShowDiffToggle={canShowDiffToggle}
             client={client}
@@ -1259,7 +1350,10 @@ export function ArtifactPreviewSurface({
               <ArtifactContentRendererLoader
                 blob={preview.blob}
                 documentId={documentId}
+                documentVersionId={preview.version.id}
                 filename={preview.version.filename}
+                hidden={hidden}
+                htmlPreviewEngine={htmlPreviewEngine}
                 kind={preview.decision.kind}
                 mediaType={resolveArtifactPreviewMediaType(
                   preview.version.filename,
@@ -1267,6 +1361,11 @@ export function ArtifactPreviewSurface({
                 )}
                 objectUrl={preview.objectUrl}
                 onError={setError}
+                onHtmlPreviewEngineChange={setHtmlPreviewEngine}
+                onOverlayAction={
+                  sidebarOverlaySpec ? handleOverlayAction : undefined
+                }
+                overlaySpec={sidebarOverlaySpec}
                 previewRefreshKey={appliedLoadAttempt}
                 previewUrl={preview.previewUrl}
                 sourceSizeBytes={preview.sourceSizeBytes}
@@ -1289,6 +1388,139 @@ export function ArtifactPreviewSurface({
         : null}
     </section>
   );
+}
+
+// ratchet-ok: upstream Batch 2A attachment overlay spec builder preserved intact for future merges
+function buildAttachmentOverlaySpec({
+  dark,
+  desktopActions,
+  downloadState,
+  hasCancelHandler,
+  hasDownloadHandler,
+  hasOpenDocument,
+  hasPreview,
+  t,
+}: {
+  dark: boolean;
+  desktopActions?: DesktopArtifactFileActions;
+  downloadState: FileDownloadState;
+  hasCancelHandler: boolean;
+  hasDownloadHandler: boolean;
+  hasOpenDocument: boolean;
+  hasPreview: boolean;
+  t: ReturnType<typeof useT>;
+}): DesktopArtifactPreviewOverlaySpec {
+  const isDownloading =
+    downloadState.status === "preparing" ||
+    downloadState.status === "downloading";
+  const showOpenDefault =
+    Boolean(desktopActions) && !desktopActions!.blockedExecutable;
+  const showRevealInPlace =
+    Boolean(desktopActions) && desktopActions!.downloaded && !isDownloading;
+
+  const buttons: DesktopArtifactPreviewOverlayButton[] = [];
+  const menuItems: DesktopArtifactPreviewMenuItem[] = [];
+
+  if (showOpenDefault && desktopActions) {
+    buttons.push({
+      id: "open-default",
+      icon: desktopActions.openingDefault ? "spinner" : "open-default",
+      label: t(m.openWithDefaultApp),
+      disabled: !hasPreview || desktopActions.openingDefault,
+    });
+  }
+
+  if (showRevealInPlace && desktopActions) {
+    buttons.push({
+      id: "reveal",
+      icon: desktopActions.revealing ? "spinner" : "reveal",
+      label: desktopActions.revealLabel,
+      disabled: desktopActions.revealing,
+    });
+  } else if (isDownloading) {
+    buttons.push(
+      hasCancelHandler
+        ? {
+            id: "cancel-download",
+            icon: "cancel",
+            label: t(m.cancelDownload),
+          }
+        : {
+            id: "downloading",
+            icon: "spinner",
+            label: t(m.downloading),
+            disabled: true,
+          },
+    );
+  } else {
+    buttons.push({
+      id: "download",
+      icon: downloadState.status === "error" ? "retry" : "download",
+      label:
+        downloadState.status === "error"
+          ? t(m.retryDownload)
+          : downloadState.status === "done"
+            ? t(m.downloadAgain)
+            : t(m.download),
+      disabled: !hasPreview || !hasDownloadHandler,
+    });
+  }
+
+  if (hasOpenDocument) {
+    menuItems.push({
+      id: "open-document",
+      icon: "open-document",
+      label: t(m.openDocument),
+    });
+  }
+  if (showOpenDefault && desktopActions) {
+    menuItems.push({
+      id: "open-default",
+      icon: desktopActions.openingDefault ? "spinner" : "open-default",
+      label: t(m.openWithDefaultApp),
+      disabled: !hasPreview || desktopActions.openingDefault,
+    });
+  }
+  if (showRevealInPlace && desktopActions) {
+    menuItems.push({
+      id: "reveal",
+      icon: desktopActions.revealing ? "spinner" : "reveal",
+      label: desktopActions.revealLabel,
+      disabled: desktopActions.revealing,
+    });
+  } else if (isDownloading) {
+    menuItems.push({
+      id: hasCancelHandler ? "cancel-download" : "downloading",
+      icon: hasCancelHandler ? "cancel" : "spinner",
+      label: hasCancelHandler ? t(m.cancelDownload) : t(m.downloading),
+      disabled: !hasCancelHandler,
+    });
+  } else {
+    menuItems.push({
+      id: "download",
+      icon: downloadState.status === "error" ? "retry" : "download",
+      label:
+        downloadState.status === "error"
+          ? t(m.retryDownload)
+          : downloadState.status === "done"
+            ? t(m.downloadAgain)
+            : t(m.download),
+      disabled: !hasPreview || !hasDownloadHandler,
+    });
+  }
+
+  return {
+    buttons,
+    menuItems,
+    moreLabel: t(m.moreActions),
+    keepVisible:
+      isDownloading ||
+      downloadState.status === "error" ||
+      Boolean(downloadState.justCompleted) ||
+      Boolean(desktopActions?.openingDefault) ||
+      Boolean(desktopActions?.revealing),
+    dark,
+  };
 }
 
 function ArtifactPreviewSidebarActions({
@@ -1321,7 +1553,9 @@ function ArtifactPreviewSidebarActions({
     downloadState.status === "preparing" ||
     downloadState.status === "downloading";
   const keepVisible =
-    downloadState.status !== "idle" ||
+    isDownloading ||
+    downloadState.status === "error" ||
+    Boolean(downloadState.justCompleted) ||
     Boolean(desktopActions?.openingDefault) ||
     Boolean(desktopActions?.revealing);
   const showOpenDefault =
@@ -1403,6 +1637,7 @@ function ArtifactPreviewSidebarActions({
       <div
         className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-app-border bg-app-surface px-3 py-1.5"
         data-layout="docked"
+        data-preview-sidebar-actions="docked"
         data-testid="artifact-sidebar-actions"
       >
         <div className="flex min-w-0 items-center gap-1.5">
@@ -1428,6 +1663,7 @@ function ArtifactPreviewSidebarActions({
           : "absolute right-2 top-2 z-10 flex items-center gap-0.5 rounded-md bg-popover p-0.5 opacity-0 shadow-md transition-opacity group-hover/artifact:opacity-100 focus-within:opacity-100"
       }
       data-layout="floating"
+      data-preview-sidebar-actions="floating"
       data-testid="artifact-sidebar-actions"
     >
       {canShowDiffToggle ? (

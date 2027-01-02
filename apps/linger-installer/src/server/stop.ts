@@ -86,31 +86,53 @@ export interface StopDependencies {
   killProcess?: (pid: number) => void;
 }
 
+export function bundledDesktopDaemonCandidates(
+  execPath = process.execPath,
+  platform: NodeJS.Platform = process.platform,
+  scriptPath = process.argv[1],
+): string[] {
+  if (!execPath && !scriptPath) return [];
+  const pathApi = platform === "win32" ? path.win32 : path;
+  const binary =
+    platform === "win32"
+      ? "linger-computer-daemon.exe"
+      : "linger-computer-daemon";
+  const dirs: string[] = [];
+  if (execPath) dirs.push(pathApi.dirname(execPath));
+  const winAppDir = defaultWindowsAppDir(execPath, scriptPath, platform);
+  if (
+    winAppDir &&
+    !dirs.some((dir) => dir.toLowerCase() === winAppDir.toLowerCase())
+  ) {
+    dirs.push(winAppDir);
+  }
+  return dirs.flatMap((dir) =>
+    platform === "darwin"
+      ? [
+          pathApi.join(dir, "..", "Resources", "computer", binary),
+          pathApi.join(dir, "resources", "computer", binary),
+        ]
+      : [pathApi.join(dir, "resources", "computer", binary)],
+  );
+}
+
 /**
  * Resolves the Desktop-bundled `linger-computer-daemon` located beside the
- * running `Linger` executable (for example when Windows NSIS uninstall or
- * replacement setup invokes `Linger.exe installer.js --instance desktop --stop`
+ * running `Linger` executable or the versioned `installer.js` app directory
+ * (for example when Windows NSIS uninstall or replacement setup invokes
+ * `Linger.exe installer.js --instance desktop --stop` through shared `node.exe`
  * without `LINGER_COMPUTER_DAEMON` set).
  */
 export function resolveBundledDesktopDaemonExecutable(
   execPath = process.execPath,
   platform: NodeJS.Platform = process.platform,
+  scriptPath = process.argv[1],
 ): string | undefined {
-  if (!execPath) return undefined;
-  const pathApi = platform === "win32" ? path.win32 : path;
-  const exeDir = pathApi.dirname(execPath);
-  const binary =
-    platform === "win32"
-      ? "linger-computer-daemon.exe"
-      : "linger-computer-daemon";
-  const candidates =
-    platform === "darwin"
-      ? [
-          pathApi.join(exeDir, "..", "Resources", "computer", binary),
-          pathApi.join(exeDir, "resources", "computer", binary),
-        ]
-      : [pathApi.join(exeDir, "resources", "computer", binary)];
-  for (const candidate of candidates) {
+  for (const candidate of bundledDesktopDaemonCandidates(
+    execPath,
+    platform,
+    scriptPath,
+  )) {
     const resolved = resolveConfiguredDaemonExecutable({}, candidate, platform);
     if (resolved) return resolved;
   }

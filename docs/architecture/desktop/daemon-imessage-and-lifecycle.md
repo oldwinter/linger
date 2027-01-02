@@ -223,11 +223,12 @@
   failed state with that reason, and Retry runs the migration again. There is
   no downgrade path: an older build reads neither the converted instances nor
   the moved data folder. The bundle ID and
-  Windows AppUserModelID are `com.simplexai.linger.desktop.preview`. On
+  Windows AppUserModelID are `dev.oldwinter.lingerx.desktop`. On
   Windows, `markStartMenuShortcut` (`src/main/start-menu-shortcut.ts`) updates
-  `Linger.lnk` only when `LINGER_DESKTOP_USER_DATA` is unset and the shortcut
-  already targets the current executable (after canonicalizing both absolute
-  paths); write failures log a warning without aborting startup. On Linux,
+  `LingerX.lnk` only when `LINGER_DESKTOP_USER_DATA` is unset and the shortcut
+  already targets the current executable or stable outer thin launcher
+  (`<installDir>\LingerX.exe`, after canonicalizing both absolute paths); write
+  failures log a warning without aborting startup. On Linux,
   `app.setDesktopName("linger.desktop")` runs before `ready`, and packaged
   builds call `ensureLinuxDesktopEntry` (`src/main/linux-desktop-entry.ts`) to
   atomically write/refresh `$XDG_DATA_HOME/applications/linger.desktop`
@@ -239,11 +240,11 @@
   `LINGER_BRIDGE_STATE_DIR`, `LINGER_CHECKOUT`, `LINGER_COMPUTER_DAEMON`, or
   `LINGER_ALLOW_LOOPBACK_TEST_FEED=1`), leaves symlinks untouched, skips
   rewrites when unchanged, and logs write errors without aborting startup. The
-  Windows setup installs into `%LOCALAPPDATA%\Programs\Linger`; on upgrade it
-  closes and removes `%LOCALAPPDATA%\Programs\Simplex` and moves the
-  "Open at login" Run value from `ai.simplex.desktop.preview` to the new id.
-  The uninstaller (per-user, like the setup) first runs
-  `Linger.exe --quit --keep-services`, which a running Linger obeys without
+  Windows setup installs into `%LOCALAPPDATA%\Programs\LingerX` (isolated
+  side-by-side from upstream `%LOCALAPPDATA%\Programs\Linger` and
+  `%LOCALAPPDATA%\Programs\Simplex`).
+  The uninstaller (`Uninstall LingerX.exe`, per-user, like the setup) first runs
+  `LingerX.exe --quit --keep-services`, which a running LingerX obeys without
   asking (skipping its own `--stop`; releases before `--keep-services` still
   match `--quit`), then the bundled
   `installer.js --instance desktop --stop` under `ELECTRON_RUN_AS_NODE`. That
@@ -257,17 +258,18 @@
   and retains the first failure in `stop-first-failure.json`. These bounded
   records contain only allowlisted failure stages, codes and service names,
   never error text or paths; a successful retry keeps the first failure.
-  It keeps `%APPDATA%\Linger` and the Linger home with all their data; a
-  later install starts the services again (resume, or setup's Install).
+  It keeps `%APPDATA%\LingerX` and the LingerX home (`%USERPROFILE%\.lingerx`)
+  with all their data; a later install starts the services again (resume, or
+  setup's Install).
   Manual setup over an installed release stops it the same way with a full
   `--stop` before replacing files (as does the uninstaller), using setup's own
-  `installer.js`, copied to the plugins folder, on the old `Linger.exe`: an
+  `installer.js`, copied to the plugins folder, on the old `LingerX.exe`: an
   earlier release's script may not stop its services (0.1.2's left TeamHub, web
   and node-services running on Windows). Self-updates (`/update`) skip that
-  initial full `--stop` after `Linger.exe --quit --keep-services` so warm external-Node services
-  stay running for the new version's in-place resume; if `Linger.exe` remains
+  initial full `--stop` after `LingerX.exe --quit --keep-services` so warm external-Node services
+  stay running for the new version's in-place resume; if `LingerX.exe` remains
   locked after waiting (for example upgrading from an earlier release whose
-  services ran on `Linger.exe`), `StopLinger` falls back once to `--stop` before
+  services ran on `LingerX.exe`), `StopLinger` falls back once to `--stop` before
   `CloseLinger` prompts. Each install writes `resources\stops-services`; a
   release without it would start on `--quit`, so setup skips `--quit` and runs
   `--stop` directly (CloseLinger asks the person to quit a running app). Retry
@@ -293,7 +295,7 @@
   On Windows the tool cannot prove and end a controller from a kit that has
   no stop command.
   An explicit Quit (the tray, the app menu, the Dock, closing without a
-  tray, or `Linger.exe --quit`) hides the window and closes any floating voice window right away
+  tray, or `LingerX.exe --quit`) hides the window and closes any floating voice window right away
   (`WindowManager.prepareQuit()`, which also blocks `show()` while quitting),
   stops local models via `LocalServer.stopLocalModelsOnQuit(computerDaemon.stateDirectory(), { requestedAt })`
   before `ModuleHost.stop("quit")` terminates `ComputerDaemon` (forwarding the
@@ -322,13 +324,13 @@
   escalation), then runs
   `installer.js --home <default home> [--extra-home <custom>] [--requested-at <epoch-ms>] --stop [--skip-localmodels] --instance desktop`
   using the shared `<home>/desktop/node/v*/node.exe` on Windows when staged
-  (avoiding holding an `installDir\Linger.exe` image handle if teardown exceeds
+  (avoiding holding an `installDir\LingerX.exe` image handle if teardown exceeds
   20 s) or `ELECTRON_RUN_AS_NODE` otherwise, with output in
   `<active home>/installer/quit-stop.log`
   (skipping the spawn if `<active home>/installer/stop-completed.json` already
   records a clean stop covering every target home — and local models too when
   `--skip-localmodels` is omitted — since quit began, so a preserved older
-  Windows `Uninstall Linger.exe` that sends bare `--quit` and runs its own
+  Windows `Uninstall LingerX.exe` that sends bare `--quit` and runs its own
   `--stop` never races or outruns its 10 s lock-wait loop) to stop the
   installation manager and native services (`teamhub`, `livekit`,
   `node-services`, `web`, `postgres`), omitting `--skip-localmodels` when

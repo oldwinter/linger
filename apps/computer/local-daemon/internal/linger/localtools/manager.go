@@ -191,8 +191,13 @@ type Manager struct {
 	// readLoop to exit.
 	computerUseMu      sync.Mutex
 	computerUseWindows map[*operation]map[uint32]activeComputerUseWindow
-	windowShareMu      sync.Mutex
-	windowShare        *windowShareWatcher
+	// windowShareMu guards windowShare, the shared macOS ScreenCaptureKit +
+	// floating PiP helper across all active Operations so concurrent CUA tasks
+	// stack in one preview deck. Never hold windowShareMu while calling close().
+	windowShareMu sync.Mutex
+	windowShare   *windowShareWatcher
+	// cuaOverlayIdleTimeout overrides defaultCuaOverlayIdleTimeout in tests.
+	cuaOverlayIdleTimeout time.Duration
 	// routeMu guards persisted per-owner Domain Route Memory.
 	routeMu      sync.Mutex
 	domainRoutes map[string]map[string]domainRouteRecord
@@ -492,8 +497,18 @@ type operation struct {
 	// holding cuaMu. cuaUnconfirmed means a failed open left a client whose
 	// cleanup is unconfirmed; it stays in cua for close and blocks any second
 	// client.
-	cuaMu              sync.Mutex
-	cuaUnconfirmed     bool
+	cuaMu          sync.Mutex
+	cuaUnconfirmed bool
+	// cuaOverlayMu serializes desktop overlay watch/release transitions, idle
+	// timer lifecycle, and cuaOverlayClosed for this Operation. Lock-order
+	// invariant: cuaOverlayMu precedes manager.computerUseMu, cuaMu,
+	// pauseGate.mu, and windowShareWatcher.mu; never acquire cuaOverlayMu
+	// while holding any of those locks.
+	cuaOverlayMu       sync.Mutex
+	cuaActiveCalls     int
+	cuaIdleTimer       *time.Timer
+	cuaIdleGen         uint64
+	cuaOverlayClosed   bool
 	pauseGate          *pauseGate
 	openKitchenGate    *pauseGate
 	openKitchenStopped atomic.Bool
@@ -1426,6 +1441,7 @@ func (op *operation) close() error {
 			op.manager.agentChromeOwner = nil
 		}
 		op.manager.mu.Unlock()
+		op.closeCuaOverlay()
 		op.manager.clearComputerUseOperation(op)
 		op.releaseHumanTakeover()
 		if op.pauseGate != nil {

@@ -229,6 +229,13 @@ export interface TaskWorktreeSpec {
   readonly baseBranch?: string;
 }
 
+export interface ContextPromptDeliveryState {
+  readonly userMemorySha256?: string;
+  readonly contextResourcesSha256?: string;
+  readonly userMemoryResendRequired?: boolean;
+  readonly contextResourcesResendRequired?: boolean;
+  readonly confirmedRunId?: string;
+}
 export interface ExecutionContextRecord {
   readonly ref: ExecutionContextRef;
   readonly roomKind?: MetaRoomKind;
@@ -243,6 +250,8 @@ export interface ExecutionContextRecord {
   readonly targetResidency: ContextTargetResidency;
   readonly terminalReason?: "room_deleted" | "context_deleted";
   readonly compactionState?: ContextCompactionState;
+  readonly promptDeliveryState?: ContextPromptDeliveryState;
+  readonly lastClaimedRunId?: string;
 }
 
 export interface EnsureExecutionContextResult {

@@ -55,6 +55,7 @@ export interface DecisionProps {
   card: DecisionMessageCard;
   currentActorId?: string;
   messageId: string;
+  onComposeIntent?: () => void;
   onDecision: (decision: RoomCardDecision) => Promise<void> | void;
   roomId?: string;
   roomMemberDecisionAllowed?: boolean;

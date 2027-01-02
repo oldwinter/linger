@@ -3,11 +3,14 @@ import { asError } from "@linger/service-kit";
 import type { ASREvent, ASRProvider, ASRStream } from "./asr.js";
 import { ASREventQueue } from "./event-queue.js";
 import {
+  RmsSpeechActivityDetector,
   SileroSpeechActivityDetector,
   type SpeechActivity,
   type SpeechActivityDetector,
 } from "./voice-activity.js";
 import { VoiceFailure } from "./voice-failure.js";
+
+export { RmsSpeechActivityDetector } from "./voice-activity.js";
 
 const SAMPLE_RATE = 16_000;
 const SAMPLES_PER_MS = SAMPLE_RATE / 1_000;
@@ -62,8 +65,6 @@ const MINIMUM_SPEECH_SAMPLES = 3 * 512;
 // detector heard as a pause, so the cut lands between words.
 const MAXIMUM_CUT_SEARCH_MS = 8_000;
 const RMS_WINDOW_SAMPLES = 512;
-const RMS_SPEECH_ONSET_DB = -40;
-const RMS_SPEECH_HOLD_DB = -46;
 const WARM_UP_SAMPLES = SAMPLE_RATE / 2;
 // The speech sidecar answers audio under its noise floor (int16 RMS 150) as
 // silence without loading a model, so the warm-up clip is a quiet 440 Hz tone
@@ -253,47 +254,6 @@ export function encodePcm16Wav(
     buffer.writeInt16LE(samples[index]!, 44 + index * 2);
   }
   return buffer;
-}
-
-/** Energy-based fallback VAD used when native Silero is unavailable. */
-export class RmsSpeechActivityDetector implements SpeechActivityDetector {
-  private readonly window = new Int16Array(RMS_WINDOW_SAMPLES);
-  private pending = 0;
-  private throughSample = 0;
-  private speech = false;
-  private closed = false;
-
-  async pushPCM(frame: Int16Array): Promise<SpeechActivity[]> {
-    if (this.closed) throw new Error("Local ASR VAD is closed");
-    const activities: SpeechActivity[] = [];
-    let offset = 0;
-    while (offset < frame.length) {
-      const count = Math.min(
-        frame.length - offset,
-        this.window.length - this.pending,
-      );
-      this.window.set(frame.subarray(offset, offset + count), this.pending);
-      this.pending += count;
-      offset += count;
-      if (this.pending < this.window.length) continue;
-      const db = windowLevelDb(this.window);
-      this.speech =
-        db >= (this.speech ? RMS_SPEECH_HOLD_DB : RMS_SPEECH_ONSET_DB);
-      this.throughSample += this.window.length;
-      activities.push({
-        throughSample: this.throughSample,
-        speech: this.speech,
-        levelDb: db,
-      });
-      this.pending = 0;
-    }
-    return activities;
-  }
-
-  close(): void {
-    this.closed = true;
-    this.window.fill(0);
-  }
 }
 
 /**
@@ -2038,7 +1998,6 @@ async function openVad(
     };
   }
 }
-
 interface SegmentWindow {
   /** The window's end, in samples from the start of its segment. */
   readonly endOffset: number;
@@ -2158,13 +2117,6 @@ function updateOutlierResistantEwma(
       : ADAPTIVE_DECODE_EWMA_ALPHA;
   return Math.round(previous * (1 - alpha) + clamped * alpha);
 }
-
-function windowLevelDb(window: Int16Array): number {
-  let sum = 0;
-  for (const sample of window) sum += sample * sample;
-  return 10 * Math.log10(Math.max(sum / window.length, 1) / 32_768 ** 2);
-}
-
 const DIRECT_VOCAB_CONTROL_PATTERN = /[\p{Cc}\p{Cf}\u2028\u2029]/u;
 
 function formatDirectVocabularyPrompt(

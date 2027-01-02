@@ -492,6 +492,8 @@ export interface TeamHubContextRuntimeStateOptions {
    * without returning it; the result runs once that write committed.
    */
   readonly trackOwnRevisionAdvance?: () => () => void;
+  /** Called after a Local Run claim commits on TeamHub. */
+  readonly onRunClaimed?: (runId: string) => void;
   /** Called after a native Runtime Session clear commits on TeamHub. */
   readonly onSessionCleared?: () => void;
   /** Called whenever TeamHub Session state initializes, advances, or clears. */
@@ -527,6 +529,7 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
     | ((state: AcceptedContextState) => void)
     | undefined;
   readonly #trackOwnRevisionAdvance: (() => () => void) | undefined;
+  readonly #onRunClaimed: ((runId: string) => void) | undefined;
   readonly #onSessionCleared: (() => void) | undefined;
   readonly #onSessionRevisionChanged: ((revision: string) => void) | undefined;
   readonly #onClose: (() => void) | undefined;
@@ -588,6 +591,7 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
     this.#epoch = options.client.epoch;
     this.#onInputCommitted = options.onInputCommitted;
     this.#trackOwnRevisionAdvance = options.trackOwnRevisionAdvance;
+    this.#onRunClaimed = options.onRunClaimed;
     this.#onSessionCleared = options.onSessionCleared;
     this.#onSessionRevisionChanged = options.onSessionRevisionChanged;
     this.#onClose = options.onClose;
@@ -753,6 +757,7 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
       return null;
     }
     revisionAdvanced?.();
+    this.#onRunClaimed?.(result.run.run_id);
     this.#locallyQueuedRuns.delete(result.run.run_id);
     const update = result.run.profile_update;
     const profileUpdate = update

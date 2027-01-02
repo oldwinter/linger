@@ -92,16 +92,40 @@
   owned-process cleanup) and `apps/teamhub-cli`'s secondary `validate-private-path`
   fallback when `LINGER_COMPUTER_DAEMON` is configured; its Windows-only
   `apply-windows-update <config-json>`
-  subcommand (`internal/platform/winupdate`) serves Desktop background
-  self-updates by moving its cwd to the config file's folder (Windows
+  subcommand (`internal/platform/winupdate`: platform-neutral `layout.go`,
+  `legacy_cleanup.go`, `cli_layout.go`, Windows orchestration `apply_windows.go`,
+  and Windows filesystem/reparse/registry helpers `fs_windows.go`) serves Desktop
+  background self-updates by moving its cwd to the config file's folder (Windows
   refuses to rename a directory that is any process's cwd), waiting for the
-  exiting Desktop PID, preserving
-  `Uninstall Linger.exe` and `resources\stops-services`, swapping `installDir`
-  atomically with bounded retries and rollback, logging Windows Restart
-  Manager (`RmGetList`) lock holders on metadata or rename failures, updating
-  HKCU `DisplayVersion` when `InstallLocation` matches, removing the empty
-  `.Linger-update-*` wrapper, and relaunching `Linger.exe` detached with that
-  same folder as its cwd; nothing else calls either.
+  exiting Desktop PID, running bounded-parallel full-tree
+  `ComputeStagedTreeSHA256` verification immediately before promotion when
+  `stagedTreeSha256` is supplied, promoting `stagedDir` into
+  `$INSTDIR\app-<version>` without renaming `installDir` as a whole, atomically
+  advancing `$INSTDIR\current.json`, syncing the zero-lock outer thin launcher
+  (`cmd/linger-win-launcher`, compiled as `resources\launcher\LingerX.exe` and
+  copied to `$INSTDIR\LingerX.exe`, preserving genuine first-hop flat binaries
+  under `.LingerX-legacy-exe-*` and transient displaced launchers under
+  `.LingerX-old-launcher-*`), preserving `Uninstall LingerX.exe` +
+  `resources\stops-services` + `resources\app\dist\installer\installer.js`
+  compat markers, logging Windows Restart Manager (`RmGetList`) lock holders
+  and writing structured `update-apply-result.json` failure receipts outside
+  `installDir` on failure, updating HKCU `DisplayVersion` when
+  `InstallLocation` matches, deferring legacy flat cleanup strictly to
+  Desktop post-boot verified allowlist GC (zero Go-side wildcard or pre-boot
+  legacy deletion), removing the empty `.LingerX-update-*` wrapper, retained
+  signed archive, and prior failure receipt on success, and relaunching
+  `app-<version>\LingerX.exe` detached with that same folder as its cwd.
+  `cmd/linger-win-launcher` is a pure-Go `-H=windowsgui` thin launcher that
+  resolves `$INSTDIR\current.json` (with highest-SemVer `app-*` and genuine
+  displaced flat fallback, excluding self/thin-launcher copies), launches
+  `app-<version>\LingerX.exe` with `cwd` outside `installDir` and exits
+  immediately on GUI launches (holding zero lock on `$INSTDIR\LingerX.exe`),
+  and forwards `--quit` / `ELECTRON_RUN_AS_NODE=1` synchronously for NSIS and
+  legacy uninstaller compatibility. `cmd/linger-cli-shim` (bundled at
+  `resources\launcher\linger-cli.exe` and synced to `bin\linger-cli.exe` for
+  `bin\linger.cmd` / `bin\lingerx.cmd`) is a console-subsystem Go CLI shim
+  sharing `winupdate`'s exact JSON parser, descending SemVer fallback policy,
+  and reparse-point containment checks with `cmd/linger-win-launcher`.
 - Chrome invokes `linger-computer-daemon native-messaging` (or the sibling
   `linger-computer native-messaging` launcher) as the Native Messaging host
   `com.heylinger.computer`. Each running Daemon registers its control socket

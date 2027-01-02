@@ -5,17 +5,7 @@ import type {
   AgentType,
 } from "../executor/types.js";
 import type { MetaRoomChannel, MetaRoomKind } from "../executor/context-ref.js";
-import {
-  connectableAppsOnly,
-  connectableAppsRule,
-  connectedAppsAtRunStart,
-  mailCanvasRule,
-  webSearchProvidersLine,
-} from "./connected-apps.js";
-import {
-  PERSONAL_CONTEXT_METHOD_STATIC,
-  renderConnectedAppContextSources,
-} from "./personal-context-method.js";
+import { PERSONAL_CONTEXT_METHOD_STATIC } from "./personal-context-method.js";
 import {
   isWindowsShellDialect,
   type ShellDialect,
@@ -38,11 +28,11 @@ export interface MetaInstructionsInput {
   readonly roomChannel?: MetaRoomChannel;
   /** TeamHub has a Composio API key, so the connected app commands work. */
   readonly connectedApps: boolean;
-  /** Keys of the apps with an account granted to this Agent. */
-  readonly connectedAppKeys: readonly string[];
-  /** Keys of every catalog app the Human can connect. */
-  readonly connectableAppKeys: readonly string[];
-  /** IDs of web search backends with a usable saved API key. */
+  /** Keys of the apps with an account granted to this Agent (delivered via turn context). */
+  readonly connectedAppKeys?: readonly string[];
+  /** Keys of every catalog app the Human can connect (delivered via turn context). */
+  readonly connectableAppKeys?: readonly string[];
+  /** IDs of web search backends with a usable saved API key (delivered via turn context). */
   readonly webSearchKeyBackends?: readonly string[];
   /** Shell syntax dialect matching the connected Local Computer OS. */
   readonly shellDialect?: ShellDialect;
@@ -170,7 +160,7 @@ const renderWorkspace = (shellDialect: ShellDialect): string =>
   - Python: uv --directory ./agent add <package>, then uv --directory ./agent run python .... Prefer python or py -3 over python3.
   - npm and uv are not always installed. If npm, uv, or a system tool you need is missing, ask the user whether to install it. Don't install anything globally (winget, choco, conda, pip --user, npm -g) without the user's yes: that changes the user's computer.`
     : `Your workspace
-- Keep this conversation's files in ./playground/<room-id>/ (see Current context below). ./playground is this conversation's own writable storage; your other conversations don't see it. ./playground/<task-id>/ of each Task you delegated from this Room holds that Task's live output (reopen a file to see its latest committed version; read it, but don't write into it). Scope directories and ./playground may be symlinks: list them with a trailing slash or use find -L, and don't conclude a directory is empty from a command that doesn't follow links.
+- Keep this conversation's files in ./playground/<room-id>/ (see Current context below). ./playground is this conversation's own writable storage; your other conversations don't see it. ./playground/<task-id>/ of each Task you delegated from this Room holds that Task's live output (reopen a file to see its latest committed version; read it, but don't write into it). Scope directories and ./playground may be symlinks: list them with a trailing slash (or built-in ls when available) or scoped find -L ./playground/<scope> -maxdepth ... (never broad find -L over home or drive roots), and don't conclude a directory is empty from a command that doesn't follow links.
 - Keep cwd at the workspace root and use the default non-login shell; login=true or a nested bash -lc can reset PATH.
 - Packages go in this conversation's own project at ./agent:
   - Node: npm --prefix ./agent install <package>. Run CommonJS with NODE_PATH="$(pwd)/agent/node_modules" node ./playground/<scope>/script.cjs. In ES modules, load packages with createRequire(pathToFileURL(path.resolve('agent/package.json'))), and ESM-only packages with import(pathToFileURL(require.resolve('<package>')).href). Run local CLIs as ./agent/node_modules/.bin/<tool>.
@@ -437,17 +427,7 @@ const currentContext = (input: MetaInstructionsInput): string => {
 This conversation is Room ${input.roomId}, ${roomDescription} (room_kind=${input.roomKind}). Keep this conversation's files in ./playground/${input.roomId}/.`;
   const register = input.roomKind === "direct" ? IN_DIRECT_CHAT : IN_ROOM;
   const channelNote = externalChannelNote(input.roomChannel);
-  const apps = input.connectedApps
-    ? `- Connected apps: when this Run started, ${connectedAppsAtRunStart(input.connectedAppKeys)}.${mailCanvasRule(input.connectedAppKeys)}${connectableAppsRule(input.connectableAppKeys)}`
-    : connectableAppsOnly(input.connectableAppKeys).trimStart();
-  const sources = renderConnectedAppContextSources(
-    input.connectedApps,
-    input.connectedAppKeys,
-  );
-  const webSearch = webSearchProvidersLine(input.webSearchKeyBackends);
-  return [where, register, channelNote, apps, sources, webSearch]
-    .filter(Boolean)
-    .join("\n\n");
+  return [where, register, channelNote].filter(Boolean).join("\n\n");
 };
 
 /**

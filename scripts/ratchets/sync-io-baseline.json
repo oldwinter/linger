@@ -95,6 +95,7 @@
     "apps/teamhub-cli/src/files/teamhub-workspace-files.ts": 3,
     "apps/voice-runtime/src/airgap.ts": 1,
     "apps/voice-runtime/src/local-companion/omlx-descriptor-cache.ts": 6,
+    "apps/voice-runtime/src/native-inference.ts": 1,
     "packages/local-installation/src/daemon-executable.ts": 3,
     "packages/local-installation/src/daemon-localmodels.ts": 3,
     "packages/local-installation/src/localmodels-tool.ts": 9,

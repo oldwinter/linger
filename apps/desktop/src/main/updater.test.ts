@@ -906,7 +906,7 @@ describe("UpdaterModule", () => {
       extract: async () => {},
     });
     await bad.updater.check();
-    expectFail(bad.updater, "Update package has no app", "download");
+    expectFail(bad.updater, "Update package has no app", "install");
     expect(readdirSync(bad.downloads)).toEqual([]);
     expect(readdirSync(bad.applications)).toEqual(["LingerX.app"]);
     await bad.host.stop("quit");
@@ -1741,6 +1741,7 @@ describe("UpdaterModule with Windows archive self-update", () => {
   const HELPER_BODY = Buffer.from("MZ-fake-daemon-helper");
   const ARCHIVE_BODY = buildTestZip([
     { name: "Linger/LingerX.exe", data: "MZ-new-linger" },
+    { name: "Linger/resources/launcher/LingerX.exe", data: "MZ-new-launcher" },
     { name: "Linger/resources/app.asar", data: "ASAR-new-linger" },
     {
       name: "Linger/resources/computer/linger-computer-daemon.exe",
@@ -1805,8 +1806,11 @@ describe("UpdaterModule with Windows archive self-update", () => {
 
   const validWinExtract = async (_archive: string, app: string) => {
     const computer = path.join(app, "resources", "computer");
+    const launcher = path.join(app, "resources", "launcher");
     mkdirSync(computer, { recursive: true });
+    mkdirSync(launcher, { recursive: true });
     writeFileSync(path.join(app, "LingerX.exe"), "MZ-new-linger");
+    writeFileSync(path.join(launcher, "LingerX.exe"), "MZ-new-launcher");
     writeFileSync(path.join(app, "resources", "app.asar"), "ASAR-new-linger");
     writeFileSync(
       path.join(computer, "linger-computer-daemon.exe"),
@@ -1897,7 +1901,8 @@ describe("UpdaterModule with Windows archive self-update", () => {
     expect(preparedPaths).toEqual([expectedStaged]);
     expect(order).toEqual(["prepare", "announce:ready"]);
     expect(updater.state()).toEqual({ kind: "ready", version: "0.17.0" });
-    // Downloaded zip was deleted after extraction.
+    // Downloaded zip was moved into the staged wrapper directory (archive.zip)
+    // for 1:1 bijection and 0-byte retry; staged-update.json persists until apply.
     expect(readdirSync(downloads)).toEqual([STAGED_METADATA_FILE]);
 
     setRunning(1);
@@ -1937,8 +1942,12 @@ describe("UpdaterModule with Windows archive self-update", () => {
       parentPid: process.pid,
       installDir,
       stagedDir: expectedStaged,
+      archivePath: path.join(programs, ".LingerX-update-0.17.0", "archive.zip"),
       version: "0.17.0",
       logPath: path.join(logs, "update-apply-0.17.0.log"),
+      resultPath: path.join(downloads, "update-apply-result.json"),
+      stagedSha256: expect.stringMatching(/^[0-9a-f]{64}$/),
+      stagedTreeSha256: expect.stringMatching(/^[0-9a-f]{64}$/),
     });
     await host.stop("update");
   });
@@ -2030,7 +2039,7 @@ describe("UpdaterModule with Windows archive self-update", () => {
       });
 
       await updater.check();
-      expectFail(updater, expectedError, "download");
+      expectFail(updater, expectedError, "install");
       expect(prepareUpdate).not.toHaveBeenCalled();
       expect(readdirSync(programs)).toEqual(["Linger"]);
       expect(readdirSync(downloads)).toEqual([]);
@@ -2285,7 +2294,68 @@ describe("UpdaterModule with Windows archive self-update", () => {
     await updater.install();
     expectFail(updater, "Error: spawn EPERM", "install");
     expect(quits()).toBe(0);
-    expect(readdirSync(downloads)).toEqual([STAGED_METADATA_FILE]);
+    expect(readdirSync(downloads).sort()).toEqual([STAGED_METADATA_FILE]);
+    await host.stop("quit");
+  });
+
+  it("rejects a Windows archive missing resources/launcher/LingerX.exe before staging", async () => {
+    const feed = windowsRelease("0.17.0");
+    const { updater, downloads, host } = await setupWin(feed, {
+      extract: async (_archive, app) => {
+        const computer = path.join(app, "resources", "computer");
+        mkdirSync(computer, { recursive: true });
+        writeFileSync(path.join(app, "LingerX.exe"), "MZ-new-linger");
+        writeFileSync(
+          path.join(app, "resources", "app.asar"),
+          "ASAR-new-linger",
+        );
+        writeFileSync(
+          path.join(computer, "linger-computer-daemon.exe"),
+          HELPER_BODY,
+        );
+      },
+    });
+    await updater.check();
+    expect(updater.state()).toMatchObject({
+      kind: "failed",
+      error: "Update package has no LingerX launcher",
+      phase: "install",
+      errorCode: "unknown",
+      failedVersion: "0.17.0",
+    });
+    expect(existsSync(path.join(downloads, STAGED_METADATA_FILE))).toBe(false);
+    await host.stop("quit");
+  });
+
+  it("does not run versioned Windows GC on a flat install even if a stale current.json exists", async () => {
+    const feed = windowsRelease("0.16.7");
+    const { updater, installDir, host } = await setupWin(feed, {
+      version: "0.16.7",
+      cleanupDelayMs: 0,
+      install: { kind: "windows-setup", layout: "flat" },
+    });
+    const staleVersionDir = path.join(installDir, "app-0.17.0");
+    mkdirSync(path.join(staleVersionDir, "resources", "launcher"), {
+      recursive: true,
+    });
+    writeFileSync(path.join(staleVersionDir, "LingerX.exe"), "broken-new");
+    writeFileSync(
+      path.join(staleVersionDir, "resources", "launcher", "LingerX.exe"),
+      "thin-launcher",
+    );
+    writeFileSync(
+      path.join(installDir, "current.json"),
+      JSON.stringify({ schema: 1, version: "0.17.0", dir: "app-0.17.0" }),
+    );
+    writeFileSync(path.join(installDir, "ffmpeg.dll"), "flat-dll");
+
+    // Start host (triggers #cleanup() at delay 0) and give microtasks time to settle.
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    expect(readFileSync(path.join(installDir, "LingerX.exe"), "utf8")).toBe(
+      "MZ-old-linger",
+    );
+    expect(existsSync(path.join(installDir, "ffmpeg.dll"))).toBe(true);
+    expect(updater.state()).toEqual({ kind: "idle" });
     await host.stop("quit");
   });
 
@@ -2296,6 +2366,10 @@ describe("UpdaterModule with Windows archive self-update", () => {
     zip.addBuffer(
       HELPER_BODY,
       "Linger/resources/computer/linger-computer-daemon.exe",
+    );
+    zip.addBuffer(
+      Buffer.from("MZ-thin-launcher"),
+      "Linger/resources/launcher/LingerX.exe",
     );
     zip.end();
     const chunks: Buffer[] = [];
@@ -2328,7 +2402,14 @@ describe("UpdaterModule with Windows archive self-update", () => {
       mkdirSync(path.join(zipStage, "resources", "computer"), {
         recursive: true,
       });
+      mkdirSync(path.join(zipStage, "resources", "launcher"), {
+        recursive: true,
+      });
       writeFileSync(path.join(zipStage, "LingerX.exe"), "MZ-real-zip-linger");
+      writeFileSync(
+        path.join(zipStage, "resources", "launcher", "LingerX.exe"),
+        "MZ-real-zip-launcher",
+      );
       writeFileSync(
         path.join(zipStage, "resources", "app.asar"),
         "ASAR-real-zip-linger",
@@ -2413,6 +2494,436 @@ describe("UpdaterModule with Windows archive self-update", () => {
       await nonAsciiRun.host.stop("quit");
     },
   );
+
+  it("persists two-layer staged digests and rejects tampered critical files before spawning the Windows apply helper", async () => {
+    const feed = windowsRelease("0.17.0");
+    const { calls, spawn } = recorder();
+    const { updater, programs, downloads, host } = await setupWin(feed, {
+      spawn,
+    });
+    await updater.check();
+    expect(updater.state()).toEqual({ kind: "ready", version: "0.17.0" });
+
+    const persisted = JSON.parse(
+      readFileSync(path.join(downloads, STAGED_METADATA_FILE), "utf8"),
+    ) as Record<string, unknown>;
+    expect(persisted.treeSha256).toMatch(/^[0-9a-f]{64}$/);
+    expect(persisted.criticalSha256).toMatch(/^[0-9a-f]{64}$/);
+    expect(persisted.helperSha256).toMatch(/^[0-9a-f]{64}$/);
+
+    // Tamper with staged LingerX.exe after staging.
+    const stagedApp = path.join(programs, ".LingerX-update-0.17.0", "Linger");
+    writeFileSync(path.join(stagedApp, "LingerX.exe"), "tampered-exe");
+
+    await updater.install();
+    expect(calls).toHaveLength(0);
+    expect(updater.state()).toMatchObject({
+      kind: "failed",
+      phase: "install",
+    });
+    expect(existsSync(stagedApp)).toBe(false);
+    await host.stop("quit");
+  });
+
+  it("authenticates the copied Windows helper binary SHA-256 right before spawning", async () => {
+    const feed = windowsRelease("0.17.0");
+    const { calls, spawn } = recorder();
+    const { updater, downloads, host } = await setupWin(feed, { spawn });
+    await updater.check();
+    expect(updater.state()).toEqual({ kind: "ready", version: "0.17.0" });
+
+    const { copyFile: realCopyFile } =
+      await vi.importActual<typeof import("node:fs/promises")>(
+        "node:fs/promises",
+      );
+    const copySpy = vi
+      .spyOn(fsPromises, "copyFile")
+      .mockImplementation(async (src, dest) => {
+        await realCopyFile(src, dest);
+        if (String(dest).startsWith(path.join(downloads, "update-helper-"))) {
+          writeFileSync(String(dest), "tampered-helper-copy");
+        }
+      });
+    try {
+      await updater.install();
+      expect(calls).toHaveLength(0);
+      expect(updater.state()).toMatchObject({
+        kind: "failed",
+        phase: "install",
+      });
+    } finally {
+      copySpy.mockRestore();
+      await host.stop("quit");
+    }
+  });
+
+  it("retries transient EBUSY locks when hashing the copied helper and preserves staged artifacts if locks persist", async () => {
+    const feed = windowsRelease("0.17.0");
+    const { calls, spawn } = recorder();
+    const { updater, programs, downloads, host } = await setupWin(feed, {
+      spawn,
+      spawnRetryDelayMs: 1,
+    });
+    await updater.check();
+    expect(updater.state()).toEqual({ kind: "ready", version: "0.17.0" });
+
+    const { open: realOpen } =
+      await vi.importActual<typeof import("node:fs/promises")>(
+        "node:fs/promises",
+      );
+    // 1. Transient Defender lock on the copied helper recovers on retry.
+    let helperOpenFailures = 2;
+    const openSpy = vi
+      .spyOn(fsPromises, "open")
+      .mockImplementation(async (target, flags, mode) => {
+        if (
+          String(target).startsWith(path.join(downloads, "update-helper-")) &&
+          helperOpenFailures > 0
+        ) {
+          helperOpenFailures -= 1;
+          throw Object.assign(new Error("EBUSY: resource busy or locked"), {
+            code: "EBUSY",
+          });
+        }
+        return realOpen(target, flags, mode);
+      });
+    try {
+      await updater.install();
+      expect(calls).toHaveLength(1);
+      expect(helperOpenFailures).toBe(0);
+    } finally {
+      openSpy.mockRestore();
+      await host.stop("quit");
+    }
+
+    // 2. Persistent EBUSY lock exhausts retries without deleting stagedDir or metadata.
+    const stagedApp = path.join(programs, ".LingerX-update-0.17.0", "Linger");
+    const run2 = await setupWin(feed, {
+      spawn: recorder().spawn,
+      spawnRetryDelayMs: 1,
+    });
+    await run2.updater.check();
+    const stagedApp2 = path.join(
+      run2.programs,
+      ".LingerX-update-0.17.0",
+      "Linger",
+    );
+    const persistSpy = vi
+      .spyOn(fsPromises, "open")
+      .mockImplementation(async (target, flags, mode) => {
+        if (
+          String(target).startsWith(path.join(run2.downloads, "update-helper-"))
+        ) {
+          throw Object.assign(new Error("EBUSY: scanner lock"), {
+            code: "EBUSY",
+          });
+        }
+        return realOpen(target, flags, mode);
+      });
+    try {
+      await run2.updater.install();
+      expect(run2.updater.state()).toMatchObject({
+        kind: "failed",
+        phase: "install",
+      });
+      expect(existsSync(stagedApp2)).toBe(true);
+      expect(existsSync(path.join(run2.downloads, STAGED_METADATA_FILE))).toBe(
+        true,
+      );
+    } finally {
+      persistSpy.mockRestore();
+      await run2.host.stop("quit");
+    }
+    expect(existsSync(stagedApp)).toBe(true);
+  });
+
+  it("authenticates the copied helper even when restoring a legacy treeSha256-only staged-update.json", async () => {
+    const feed = windowsRelease("0.17.0");
+    const run1 = await setupWin(feed, { spawn: recorder().spawn });
+    await run1.updater.check();
+    expect(run1.updater.state()).toEqual({ kind: "ready", version: "0.17.0" });
+    await run1.host.stop("quit");
+
+    // Strip criticalSha256 to simulate a legacy treeSha256-only persisted record
+    // while retaining required #3222 helperSha256 / signedManifest metadata.
+    const metaPath = path.join(run1.downloads, STAGED_METADATA_FILE);
+    const meta = JSON.parse(readFileSync(metaPath, "utf8")) as Record<
+      string,
+      unknown
+    >;
+    delete meta.criticalSha256;
+    writeFileSync(metaPath, JSON.stringify(meta, null, 2));
+
+    const { calls, spawn } = recorder();
+    const run2 = await setup(feed, {
+      platform: "win32",
+      arch: "x64",
+      downloadDirectory: run1.downloads,
+      logDirectory: run1.logs,
+      install: { kind: "windows-setup", installDir: run1.installDir },
+      extract: validWinExtract,
+      spawn,
+    });
+    expect(run2.updater.state()).toEqual({ kind: "ready", version: "0.17.0" });
+
+    const { copyFile: realCopyFile } =
+      await vi.importActual<typeof import("node:fs/promises")>(
+        "node:fs/promises",
+      );
+    const copySpy = vi
+      .spyOn(fsPromises, "copyFile")
+      .mockImplementation(async (src, dest) => {
+        await realCopyFile(src, dest);
+        if (
+          String(dest).startsWith(path.join(run1.downloads, "update-helper-"))
+        ) {
+          writeFileSync(String(dest), "tampered-legacy-helper-copy");
+        }
+      });
+    try {
+      await run2.updater.install();
+      expect(calls).toHaveLength(0);
+      expect(run2.updater.state()).toMatchObject({
+        kind: "failed",
+        phase: "install",
+      });
+    } finally {
+      copySpy.mockRestore();
+      await run2.host.stop("quit");
+    }
+  });
+
+  it("consumes update-apply-result.json on start and reuses the retained signed archive with 0 bytes downloaded on retry", async () => {
+    const feed = windowsRelease("0.17.0");
+    const archiveSha = createHash("sha256").update(ARCHIVE_BODY).digest("hex");
+    const { updater, programs, downloads, host } = await setupWin(feed, {
+      cleanupDelayMs: 60_000,
+    });
+    await updater.stop();
+    mkdirSync(downloads, { recursive: true });
+    const retainedArchive = path.join(downloads, ARCHIVE);
+    writeFileSync(retainedArchive, ARCHIVE_BODY);
+    writeFileSync(
+      path.join(downloads, "update-apply-result.json"),
+      JSON.stringify({
+        schema: 1,
+        version: "0.17.0",
+        stage: "promote_staged",
+        errorCode: "locked",
+        error: "rename failed: Access is denied.",
+        lockingProcesses: [{ pid: 4242, appName: "Google Chrome" }],
+        archivePath: retainedArchive,
+        stagedSha256: archiveSha,
+      }),
+    );
+
+    await updater.start(host.ctx);
+    expect(updater.state()).toEqual({
+      kind: "failed",
+      error: "Windows update 0.17.0 failed (locked)",
+      phase: "install",
+      errorCode: "locked",
+      lockingApps: ["Google Chrome"],
+      failedVersion: "0.17.0",
+    });
+
+    // Background polls for the same failed version must keep the recovered
+    // failure banner and retained archive intact until manual retry or a newer
+    // version arrives.
+    await updater.applyVerifiedShell(
+      {
+        version: "0.17.0",
+        packages: {
+          "win32-x64-archive": {
+            file: ARCHIVE,
+            sha256: archiveSha,
+            size: ARCHIVE_BODY.length,
+            url: `${RELEASES}/download/desktop-v0.17.0/${ARCHIVE}`,
+          },
+        },
+      },
+      { background: true },
+    );
+    expect(updater.state()).toEqual({
+      kind: "failed",
+      error: "Windows update 0.17.0 failed (locked)",
+      phase: "install",
+      errorCode: "locked",
+      lockingApps: ["Google Chrome"],
+      failedVersion: "0.17.0",
+    });
+    expect(existsSync(retainedArchive)).toBe(true);
+
+    // Clicking Try Again fetches only manifest + sig, verifies retained archive,
+    // and extracts through the single unified tail with 0 package downloads.
+    await updater.check();
+    expect(updater.state()).toEqual({ kind: "ready", version: "0.17.0" });
+    expect(feed.requested).toEqual([
+      `${RELEASES}/download/desktop-channel-stable/manifest.json`,
+      `${RELEASES}/download/desktop-channel-stable/manifest.json.sig`,
+    ]);
+    expect(
+      existsSync(
+        path.join(programs, ".LingerX-update-0.17.0", "Linger", "LingerX.exe"),
+      ),
+    ).toBe(true);
+    await host.stop("quit");
+  });
+
+  it("classifies extraction failures during 0-byte retained-archive retry as phase:install with failedVersion", async () => {
+    const feed = windowsRelease("0.17.0");
+    const archiveSha = createHash("sha256").update(ARCHIVE_BODY).digest("hex");
+    let failExtract = true;
+    const { updater, downloads, host } = await setupWin(feed, {
+      cleanupDelayMs: 60_000,
+      extract: async (archive, app) => {
+        if (failExtract) {
+          throw Object.assign(new Error("ENOSPC: no space left on device"), {
+            code: "ENOSPC",
+          });
+        }
+        await validWinExtract(archive, app);
+      },
+    });
+    await updater.stop();
+    mkdirSync(downloads, { recursive: true });
+    const retainedArchive = path.join(downloads, ARCHIVE);
+    writeFileSync(retainedArchive, ARCHIVE_BODY);
+    writeFileSync(
+      path.join(downloads, "update-apply-result.json"),
+      JSON.stringify({
+        schema: 1,
+        version: "0.17.0",
+        stage: "promote_staged",
+        errorCode: "disk_full",
+        error: "There is not enough space on the disk.",
+        archivePath: retainedArchive,
+        stagedSha256: archiveSha,
+      }),
+    );
+
+    await updater.start(host.ctx);
+    expect(updater.state()).toMatchObject({
+      kind: "failed",
+      phase: "install",
+      errorCode: "disk_full",
+      failedVersion: "0.17.0",
+    });
+
+    // Retry reuses retained archive without transitioning to downloading; an
+    // extraction error must stay phase:"install" (not "check") and preserve the
+    // retained archive for a subsequent retry once disk space is freed.
+    await updater.check();
+    expect(updater.state()).toMatchObject({
+      kind: "failed",
+      phase: "install",
+      errorCode: "disk_full",
+      failedVersion: "0.17.0",
+    });
+    expect(existsSync(retainedArchive)).toBe(true);
+
+    failExtract = false;
+    await updater.check();
+    expect(updater.state()).toEqual({ kind: "ready", version: "0.17.0" });
+    await host.stop("quit");
+  });
+
+  it("allows background polls to auto-recover transient network download failures for the same version", async () => {
+    const baseFeed = windowsRelease("0.17.0");
+    const archiveSha = createHash("sha256").update(ARCHIVE_BODY).digest("hex");
+    let dropPackage = true;
+    const flakyFeed: ReturnType<typeof windowsRelease> = {
+      ...baseFeed,
+      fetch: (async (url: URL, init?: RequestInit) => {
+        if (dropPackage && url.pathname.endsWith(`/${ARCHIVE}`)) {
+          throw new TypeError("fetch failed");
+        }
+        return baseFeed.fetch(url, init);
+      }) as unknown as typeof globalThis.fetch,
+    };
+    const { updater, host } = await setupWin(flakyFeed, {
+      downloadMaxAttempts: 1,
+      downloadRetryDelayMs: 1,
+    });
+
+    await updater.check();
+    expect(updater.state()).toMatchObject({
+      kind: "failed",
+      phase: "download",
+      errorCode: "network",
+      version: "0.17.0",
+    });
+
+    // Once connectivity returns, a background poll for the same 0.17.0 release
+    // must recover cleanly to ready instead of getting stuck in failed.
+    dropPackage = false;
+    const rawManifest =
+      baseFeed.files[
+        `${RELEASES}/download/desktop-channel-stable/manifest.json`
+      ]!;
+    const rawSig =
+      baseFeed.files[
+        `${RELEASES}/download/desktop-channel-stable/manifest.json.sig`
+      ]!.toString("utf8");
+    await updater.applyVerifiedShell(
+      {
+        version: "0.17.0",
+        packages: {
+          "win32-x64-archive": {
+            file: ARCHIVE,
+            sha256: archiveSha,
+            size: ARCHIVE_BODY.length,
+            url: `${RELEASES}/download/v0.17.0/${ARCHIVE}`,
+          },
+        },
+      },
+      {
+        background: true,
+        signedManifest: {
+          manifestBase64: rawManifest.toString("base64"),
+          signature: rawSig,
+        },
+      },
+    );
+    expect(updater.state()).toEqual({ kind: "ready", version: "0.17.0" });
+    await host.stop("quit");
+  });
+
+  it("falls back to re-downloading when a retained signed archive is tampered before retry", async () => {
+    const feed = windowsRelease("0.17.0");
+    const archiveSha = createHash("sha256").update(ARCHIVE_BODY).digest("hex");
+    const { updater, downloads, host } = await setupWin(feed, {
+      cleanupDelayMs: 60_000,
+    });
+    await updater.stop();
+    mkdirSync(downloads, { recursive: true });
+    const retainedArchive = path.join(downloads, ARCHIVE);
+    writeFileSync(retainedArchive, "tampered-zip-bytes");
+    writeFileSync(
+      path.join(downloads, "update-apply-result.json"),
+      JSON.stringify({
+        schema: 1,
+        version: "0.17.0",
+        stage: "promote_staged",
+        errorCode: "locked",
+        error: "Access is denied.",
+        archivePath: retainedArchive,
+        stagedSha256: archiveSha,
+      }),
+    );
+
+    await updater.start(host.ctx);
+    expect(updater.state().kind).toBe("failed");
+
+    await updater.check();
+    expect(updater.state()).toEqual({ kind: "ready", version: "0.17.0" });
+    expect(feed.requested).toEqual([
+      `${RELEASES}/download/desktop-channel-stable/manifest.json`,
+      `${RELEASES}/download/desktop-channel-stable/manifest.json.sig`,
+      `${RELEASES}/download/v0.17.0/${ARCHIVE}`,
+    ]);
+    await host.stop("quit");
+  });
 });
 
 describe("UpdaterModule for a download", () => {
@@ -3589,6 +4100,7 @@ describe("UpdaterModule ready-state re-check", () => {
     const archFeed = createMutableFeed("win32-x64-archive");
     const archZip020 = buildTestZip([
       { name: "Linger/LingerX.exe", data: "MZ-0.2.0" },
+      { name: "Linger/resources/launcher/LingerX.exe", data: "launcher" },
       { name: "Linger/resources/app.asar", data: "ASAR-new" },
       {
         name: "Linger/resources/computer/linger-computer-daemon.exe",
@@ -3597,6 +4109,7 @@ describe("UpdaterModule ready-state re-check", () => {
     ]);
     const archZip022 = buildTestZip([
       { name: "Linger/LingerX.exe", data: "MZ-0.2.2" },
+      { name: "Linger/resources/launcher/LingerX.exe", data: "launcher" },
       { name: "Linger/resources/app.asar", data: "ASAR-new" },
       {
         name: "Linger/resources/computer/linger-computer-daemon.exe",
@@ -3620,7 +4133,9 @@ describe("UpdaterModule ready-state re-check", () => {
       extract: async (archive, directory) => {
         const is022 = readFileSync(archive).equals(archZip022);
         const compDir = path.join(directory, "resources", "computer");
+        const launcherDir = path.join(directory, "resources", "launcher");
         mkdirSync(compDir, { recursive: true });
+        mkdirSync(launcherDir, { recursive: true });
         writeFileSync(
           path.join(directory, "LingerX.exe"),
           is022 ? "MZ-0.2.2" : "MZ-0.2.0",
@@ -3633,6 +4148,7 @@ describe("UpdaterModule ready-state re-check", () => {
           path.join(compDir, "linger-computer-daemon.exe"),
           "helper",
         );
+        writeFileSync(path.join(launcherDir, "LingerX.exe"), "launcher");
       },
     });
     await archRun.updater.check();
@@ -4259,7 +4775,11 @@ describe("updateInstallFor", () => {
         `${installed}\\LingerX.exe`,
         (file) => file === `${installed}\\Uninstall LingerX.exe`,
       ),
-    ).toEqual({ kind: "windows-setup", installDir: installed });
+    ).toEqual({
+      kind: "windows-setup",
+      installDir: installed,
+      layout: "flat",
+    });
     // The portable folder has no uninstaller.
     expect(updateInstallFor("win32", "D:\\LingerX\\LingerX.exe", none)).toEqual(
       {
@@ -5550,6 +6070,7 @@ describe("UpdaterModule legacy cleanup and staged bundle reuse", () => {
   it("rejects Windows archive install if the staged update helper binary changed after extraction and ignores install() after stop()", async () => {
     const winZip = buildTestZip([
       { name: "Linger/LingerX.exe", data: "MZ-app" },
+      { name: "Linger/resources/launcher/LingerX.exe", data: "MZ-launcher" },
       { name: "Linger/resources/app.asar", data: "ASAR-app" },
       {
         name: "Linger/resources/computer/linger-computer-daemon.exe",
@@ -5578,8 +6099,11 @@ describe("UpdaterModule legacy cleanup and staged bundle reuse", () => {
       verifyWindowsAppSignature: async () => {},
       extract: async (_archive, app) => {
         const comp = path.join(app, "resources", "computer");
+        const launcher = path.join(app, "resources", "launcher");
         mkdirSync(comp, { recursive: true });
+        mkdirSync(launcher, { recursive: true });
         writeFileSync(path.join(app, "LingerX.exe"), "MZ-app");
+        writeFileSync(path.join(launcher, "LingerX.exe"), "MZ-launcher");
         writeFileSync(path.join(app, "resources", "app.asar"), "ASAR-app");
         writeFileSync(
           path.join(comp, "linger-computer-daemon.exe"),
@@ -6760,6 +7284,10 @@ describe("UpdaterModule legacy cleanup and staged bundle reuse", () => {
     // Tampering staged LingerX.exe after extraction is caught before launching the Windows helper.
     const winZip = buildTestZip([
       { name: "Linger/LingerX.exe", data: "MZ-original-app" },
+      {
+        name: "Linger/resources/launcher/LingerX.exe",
+        data: "MZ-original-launcher",
+      },
       { name: "Linger/resources/app.asar", data: "ASAR-original-app" },
       {
         name: "Linger/resources/computer/linger-computer-daemon.exe",
@@ -6788,8 +7316,14 @@ describe("UpdaterModule legacy cleanup and staged bundle reuse", () => {
       verifyWindowsAppSignature: verifyWinSig,
       extract: async (_archive, app) => {
         const comp = path.join(app, "resources", "computer");
+        const launcher = path.join(app, "resources", "launcher");
         mkdirSync(comp, { recursive: true });
+        mkdirSync(launcher, { recursive: true });
         writeFileSync(path.join(app, "LingerX.exe"), "MZ-original-app");
+        writeFileSync(
+          path.join(launcher, "LingerX.exe"),
+          "MZ-original-launcher",
+        );
         writeFileSync(
           path.join(app, "resources", "app.asar"),
           "ASAR-original-app",
@@ -8173,6 +8707,7 @@ describe("UpdaterModule persisted staged recovery & quit-time apply (WHI-1900)",
     const archiveFile = "LingerX-0.17.0-windows-x64.zip";
     const winZip = buildTestZip([
       { name: "Linger/LingerX.exe", data: "new" },
+      { name: "Linger/resources/launcher/LingerX.exe", data: "launcher-new" },
       { name: "Linger/resources/app.asar", data: "asar-new" },
       {
         name: "Linger/resources/computer/linger-computer-daemon.exe",
@@ -8215,7 +8750,14 @@ describe("UpdaterModule persisted staged recovery & quit-time apply (WHI-1900)",
       mkdirSync(path.join(directory, "resources", "computer"), {
         recursive: true,
       });
+      mkdirSync(path.join(directory, "resources", "launcher"), {
+        recursive: true,
+      });
       writeFileSync(path.join(directory, "LingerX.exe"), "new");
+      writeFileSync(
+        path.join(directory, "resources", "launcher", "LingerX.exe"),
+        "launcher-new",
+      );
       writeFileSync(path.join(directory, "resources", "app.asar"), "asar-new");
       writeFileSync(
         path.join(
@@ -8466,6 +9008,7 @@ describe("UpdaterModule persisted staged recovery & quit-time apply (WHI-1900)",
     const archiveFile = "LingerX-0.17.0-windows-x64.zip";
     const winZip = buildTestZip([
       { name: "Linger/LingerX.exe", data: "new" },
+      { name: "Linger/resources/launcher/LingerX.exe", data: "launcher-new" },
       { name: "Linger/resources/app.asar", data: "asar-new" },
       {
         name: "Linger/resources/computer/linger-computer-daemon.exe",
@@ -8523,7 +9066,14 @@ describe("UpdaterModule persisted staged recovery & quit-time apply (WHI-1900)",
         mkdirSync(path.join(directory, "resources", "computer"), {
           recursive: true,
         });
+        mkdirSync(path.join(directory, "resources", "launcher"), {
+          recursive: true,
+        });
         writeFileSync(path.join(directory, "LingerX.exe"), "new");
+        writeFileSync(
+          path.join(directory, "resources", "launcher", "LingerX.exe"),
+          "launcher-new",
+        );
         writeFileSync(
           path.join(directory, "resources", "app.asar"),
           "asar-new",
@@ -8587,9 +9137,13 @@ describe("UpdaterModule persisted staged recovery & quit-time apply (WHI-1900)",
     });
     await waitFor(
       () =>
-        readdirSync(downloads).filter((f) => f !== STAGED_METADATA_FILE)
-          .length === 0,
+        readdirSync(downloads).filter(
+          (f) => f !== STAGED_METADATA_FILE && f !== archiveFile,
+        ).length === 0,
     );
+    expect(
+      existsSync(path.join(programs, ".LingerX-update-0.17.0", "archive.zip")),
+    ).toBe(true);
     expect(
       existsSync(path.join(programs, ".LingerX-update-0.17.0", "Linger")),
     ).toBe(true);
@@ -9402,6 +9956,27 @@ describe("UpdaterModule persisted staged recovery & quit-time apply (WHI-1900)",
     } finally {
       await run.host.stop("quit");
     }
+  });
+
+  it("detects versioned and flat Windows setup installs in updateInstallFor", () => {
+    const root = "C:\\Users\\alice\\AppData\\Local\\Programs\\LingerX";
+    const uninstaller = `${root}\\Uninstall LingerX.exe`;
+    const exists = (file: string) =>
+      file.toLowerCase() === uninstaller.toLowerCase();
+
+    expect(
+      updateInstallFor("win32", `${root}\\app-0.2.9\\LingerX.exe`, exists),
+    ).toEqual({
+      kind: "windows-setup",
+      installDir: root,
+      layout: "versioned",
+      versionDir: `${root}\\app-0.2.9`,
+    });
+    expect(updateInstallFor("win32", `${root}\\LingerX.exe`, exists)).toEqual({
+      kind: "windows-setup",
+      installDir: root,
+      layout: "flat",
+    });
   });
 
   it("promotes an in-flight background poll to download when download() is called with autoDownloadUpdates disabled", async () => {

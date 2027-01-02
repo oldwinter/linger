@@ -1,5 +1,6 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { lazy, Suspense, useRef, useState, type ComponentProps } from "react";
+import { useNavigate } from "react-router";
 
 import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
@@ -218,6 +219,7 @@ export function FilePanelTab({
 }) {
   const rootRef = useRef<HTMLDivElement>(null);
   const queryClient = useQueryClient();
+  const navigate = useNavigate();
   const documentHref = documentDetailPath({
     documentId: document.id,
     tenantId: document.tenant_id,
@@ -249,8 +251,10 @@ export function FilePanelTab({
       <div className="flex min-h-0 min-w-0 flex-1 overflow-hidden">
         <ArtifactPreviewSurface
           document={document}
+          hidden={hidden}
           node={document}
           knownVersion={knownVersion}
+          onOpenDocument={() => void navigate(documentHref)}
           onVersionSaved={(savedVersion) => {
             queryClient.setQueryData<TeamHubDocument>(
               documentQueryKey(document.tenant_id, document.id),

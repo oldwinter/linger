@@ -15,7 +15,9 @@ import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import type { TestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 import type { TestRouteRequest } from "@/test/teamhub-test-server";
 import * as loader from "./artifact-preview-loader";
+import { documentCardPresentation } from "./document-card-metadata";
 import { MessageFileAttachment } from "./message-file-attachment";
+import { translate } from "@/i18n/language";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 
@@ -194,7 +196,7 @@ describe("MessageFileAttachment", () => {
       screen.getByRole("button", { name: "Cancel downloading source.m4a" }),
     );
     expect(capturedSignal?.aborted).toBe(true);
-    expect(screen.getByText("Audio · 100 KB")).toBeVisible();
+    expect(screen.getByText("M4A · 100 KB")).toBeVisible();
     expect(
       screen.getByRole("button", { name: "Download source.m4a" }),
     ).toBeVisible();
@@ -302,7 +304,7 @@ describe("MessageFileAttachment", () => {
       }),
     );
     expect(screen.queryByText("Downloaded")).not.toBeInTheDocument();
-    expect(screen.getByText("Audio · 512 B")).toBeVisible();
+    expect(screen.getByText("M4A · 512 B")).toBeVisible();
   });
 
   it("aborts and resets cleanly when download availability toggles off and back on", async () => {
@@ -538,6 +540,10 @@ describe("MessageFileAttachment", () => {
     const download = vi.spyOn(f.runtime.client, "downloadDocumentVersion");
     render(f.element({ filename: "clip.mp4", mediaType: "video/mp4" }));
     const video = await screen.findByLabelText("clip.mp4");
+    expect(video.closest(".card-video-frame")).toHaveClass(
+      "card-video-frame",
+      "rounded-2xl",
+    );
     await waitFor(() =>
       expect(video).toHaveAttribute(
         "src",
@@ -555,14 +561,49 @@ describe("MessageFileAttachment", () => {
     expect(f.onOpen).toHaveBeenCalledOnce();
   });
 
-  it("keeps audio as a file item", async () => {
+  it("renders playable audio as an inline audio player card and falls back to the static audio carrier when unavailable", async () => {
     const f = await fixture();
-    render(f.element({ filename: "song.mp3", mediaType: "audio/mpeg" }));
+    const download = vi.spyOn(f.runtime.client, "downloadDocumentVersion");
+    const { container, rerender } = render(
+      f.element({
+        filename: "song.mp3",
+        mediaType: "audio/mpeg",
+        sizeBytes: 2048,
+      }),
+    );
     expect(screen.getByText("song.mp3")).toBeVisible();
-    expect(screen.queryByLabelText("song.mp3")).not.toBeInTheDocument();
+    const audioCard = container.querySelector("[data-message-audio-card]");
+    expect(audioCard).not.toBeNull();
+    expect(audioCard).toHaveAttribute("data-kind", "audio");
+    expect(audioCard).toHaveAttribute("data-audio-state", "idle");
+    const audioEl = audioCard?.querySelector("audio");
+    expect(audioEl).not.toBeNull();
+    expect(audioEl).toHaveAttribute("preload", "metadata");
+    await waitFor(() =>
+      expect(audioEl).toHaveAttribute(
+        "src",
+        expect.stringContaining(`/v0/document-versions/${f.versionId}/content`),
+      ),
+    );
+    expect(download).not.toHaveBeenCalled();
+
+    rerender(
+      f.element({
+        filename: "song.mp3",
+        mediaType: "audio/mpeg",
+        sizeBytes: 2048,
+        versionId: undefined,
+      }),
+    );
+    expect(container.querySelector("[data-message-audio-card]")).toBeNull();
+    expect(
+      container.querySelector(
+        '.card-file-watercolor[data-kind="audio"] .card-file-cover-stage[data-kind="audio"][data-ext="MP3"]',
+      ),
+    ).not.toBeNull();
   });
 
-  it("renders watercolor cover cards for file attachments and pure-white cards for online documents", async () => {
+  it("renders pure-CSS semantic cards for file attachments and pure-white cards for online documents", async () => {
     const f = await fixture();
     const { container, rerender } = render(
       f.element({
@@ -573,6 +614,7 @@ describe("MessageFileAttachment", () => {
     );
     const pdfCard = container.querySelector("[data-message-file-item]");
     expect(pdfCard).toHaveAttribute("data-file-variant", "attachment");
+    expect(pdfCard).toHaveAttribute("data-kind", "pdf");
     expect(pdfCard).toHaveClass("card-file-watercolor");
     expect(pdfCard?.parentElement).toHaveClass(
       "w-(--chat-card-file-width)",
@@ -581,9 +623,11 @@ describe("MessageFileAttachment", () => {
     );
     expect(
       pdfCard?.querySelectorAll(".card-file-glow-layers img"),
-    ).toHaveLength(4);
+    ).toHaveLength(0);
     expect(
-      pdfCard?.querySelector('.card-file-cover-stage[data-kind="pdf"]'),
+      pdfCard?.querySelector(
+        '.card-file-cover-stage[data-kind="pdf"][data-ext="PDF"]',
+      ),
     ).not.toBeNull();
 
     rerender(
@@ -606,7 +650,7 @@ describe("MessageFileAttachment", () => {
     );
   });
 
-  it("derives cover palettes from resolved file kind and real extensions", async () => {
+  it("resolves all 12 crafted miniature carriers and keeps extensionless binary names generic", async () => {
     const f = await fixture();
     const { container, rerender } = render(
       f.element({
@@ -617,50 +661,94 @@ describe("MessageFileAttachment", () => {
     );
     expect(
       container.querySelector(
-        '.card-file-cover-stage[data-cover-palette="default"]',
+        '.card-file-watercolor[data-kind="generic"] .card-file-cover-stage[data-kind="generic"][data-ext="FILE"]',
       ),
     ).not.toBeNull();
+    expect(screen.getByText("Document · 128 B")).toBeVisible();
 
-    rerender(
-      f.element({
-        filename: "md",
-        mediaType: "application/octet-stream",
-        sizeBytes: 128,
-      }),
-    );
-    expect(
-      container.querySelector(
-        '.card-file-cover-stage[data-cover-palette="default"]',
-      ),
-    ).not.toBeNull();
+    // Exercise the real Room documentCardPresentation -> MessageFileAttachment
+    // path where `iconKind` and `typeLabel` are passed explicitly.
+    for (const binaryName of ["key", "md"] as const) {
+      const presentation = documentCardPresentation(
+        {
+          format: "binary",
+          representation_format: "binary",
+          title: binaryName,
+          version: {
+            filename: binaryName,
+            media_type: "application/octet-stream",
+            size_bytes: 128,
+          },
+        },
+        translate,
+      );
+      expect(presentation.iconKind).toBe("document");
+      expect(presentation.typeLabel).toBe("Document");
+      rerender(
+        f.element({
+          filename: presentation.filename,
+          iconKind: presentation.iconKind,
+          mediaType: "application/octet-stream",
+          sizeBytes: 128,
+          sourceFilename: binaryName,
+          typeLabel: presentation.typeLabel,
+        }),
+      );
+      expect(
+        container.querySelector(
+          '.card-file-watercolor[data-kind="generic"] .card-file-cover-stage[data-kind="generic"][data-ext="FILE"]',
+        ),
+      ).not.toBeNull();
+      expect(screen.getByText("Document · 128 B")).toBeVisible();
+    }
 
-    rerender(
-      f.element({
-        filename: "quarterly-deck",
-        mediaType:
-          "application/vnd.openxmlformats-officedocument.presentationml.presentation",
-        sizeBytes: 4096,
-      }),
-    );
-    expect(
-      container.querySelector(
-        '.card-file-cover-stage[data-kind="presentation"][data-cover-palette="pptx"]',
-      ),
-    ).not.toBeNull();
+    const cases = [
+      ["spec.pdf", "application/pdf", "pdf", "PDF"],
+      [
+        "brief.docx",
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "word",
+        "DOCX",
+      ],
+      [
+        "model.xlsx",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "spreadsheet",
+        "XLSX",
+      ],
+      [
+        "quarterly-deck",
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        "presentation",
+        "PPTX",
+      ],
+      ["guide.md", "text/markdown", "markdown", "MD"],
+      ["scrubber.tsx", "text/plain", "code", "TSX"],
+      ["dashboard.html", "text/html", "html", "HTML"],
+      ["tokens.zip", "application/zip", "archive", "ZIP"],
+      ["capture.mkv", "video/x-matroska", "video", "MKV"],
+      ["diagram.svg", "image/svg+xml", "image", "SVG"],
+      ["memo.mp3", "audio/mpeg", "audio", "MP3"],
+      ["reset.command", "application/octet-stream", "generic", "CMD"],
+    ] as const;
 
-    rerender(
-      f.element({
-        filename: "quarterly-brief",
-        mediaType:
-          "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-        sizeBytes: 4096,
-      }),
-    );
-    expect(
-      container.querySelector(
-        '.card-file-cover-stage[data-cover-palette="docx"]',
-      ),
-    ).not.toBeNull();
+    for (const [filename, mediaType, expectedKind, expectedExt] of cases) {
+      rerender(
+        f.element({
+          filename,
+          mediaType,
+          sizeBytes: 4096,
+          // Exercise the static lake-green audio carrier fallback when no
+          // playable stream version is attached.
+          ...(expectedKind === "audio" ? { versionId: undefined } : {}),
+        }),
+      );
+      expect(
+        container.querySelector(
+          `.card-file-watercolor[data-kind="${expectedKind}"] .card-file-cover-stage[data-kind="${expectedKind}"][data-ext="${expectedExt}"]`,
+        ),
+      ).not.toBeNull();
+    }
   });
 });
 

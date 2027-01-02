@@ -544,7 +544,7 @@ func TestAssistantVisibleWorkspaceSameDigestReuseRepairsDeletedDirAndSingleAlter
 	if err != nil {
 		t.Fatalf("single alter_ego own task link was NOT restored at %s: %v", ownLink, err)
 	}
-	expectedTaskDir := storage.taskDirectory(*first.View.SharedTaskScope, "task-solo-1")
+	expectedTaskDir := filepath.Join(sharedTaskRoomDir(storage.root, storage.compactRoomComponents(*first.View.SharedTaskScope)), "task-solo-1")
 	if filepath.Clean(linkTarget) != filepath.Clean(expectedTaskDir) {
 		t.Fatalf("restored link target=%q want %q", linkTarget, expectedTaskDir)
 	}

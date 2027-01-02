@@ -119,15 +119,19 @@ Detailed contracts for local model library snapshots, `ModelQueue` concurrency a
 - For local Pi Run selection and prompt sizing:
   `runtimeModelCatalogForComputer()` overlays `runner.local_models`
   `effective_posture.context_tokens` when `state === "loaded"` and restores
-  nominal `context_tokens` when a model returns to standby. Foreground
-  Context activations (`queued_input`, `trusted_turn`,
-  `preparation_input_recovery`, pending-work recovery, and `prepareNextRun`)
-  call `RunnerGateway.ensureLocalModelLoaded()` (`DEFAULT_LOCAL_MODEL_LOAD_WAIT_MS`,
-  10 minutes matching Daemon `defaultEnsureLoadTimeout`) before resolving
-  `instructionTier` so standby local Pi models load and report their real
-  posture before prompts are rendered (raising `LocalModelUnavailableError` /
-  `local_model_unavailable` if loading fails), while background, presence, and
-  empty restore activations skip model wake. `ensureLocalModelLoaded()` retries
+  nominal `context_tokens` when a model returns to standby. Foreground Context
+  activations (`queued_input`, `trusted_turn`, `preparation_input_recovery`,
+  pending-work recovery, and `prepareNextRun`) and compose-intent presence
+  (`warmPrefix: true` on cold activation or via `wakeLocalModelForPresence` on
+  an already-ready idle Runtime) call `RunnerGateway.ensureLocalModelLoaded()`
+  (`DEFAULT_LOCAL_MODEL_LOAD_WAIT_MS`, 10 minutes matching Daemon
+  `defaultEnsureLoadTimeout`) before resolving `instructionTier` so standby
+  local Pi models load and report their real posture before prompts are
+  rendered (raising `LocalModelUnavailableError` / `local_model_unavailable` if
+  loading fails; compose-intent presence skips opening `loading_local_model`
+  Room status while prepared without a queued Run and abandons cleanly without
+  tearing down an active Context on wake failure), while background, browse-only
+  presence, and empty restore activations skip model wake. `ensureLocalModelLoaded()` retries
   downloaded `"failed"` rows (failing fast only on `absent`, `downloading`, and
   stopped-download error codes `DOWNLOAD_FAILED`, `NETWORK_UNAVAILABLE`,
   `DISK_INSUFFICIENT`), ignores unchanged pre-retry `"failed"` rows from

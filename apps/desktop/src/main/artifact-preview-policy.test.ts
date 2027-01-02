@@ -517,7 +517,7 @@ describe("isBlockedArtifactRequest SSRF guard", () => {
     ).resolves.toEqual({ blocked: true, reason: "invalid_resolved_ip" });
 
     // Reserved internal suffixes, cloud metadata, and single-label hostnames
-    // are blocked before DNS resolution even when Fake-IP proxy mode is on.
+    // are blocked before DNS resolution.
     calls.length = 0;
     const fakeIpResolver = async (
       hostname: string,
@@ -544,13 +544,10 @@ describe("isBlockedArtifactRequest SSRF guard", () => {
           `http://${internalHost}/secret`,
           isolatedPolicy,
           fakeIpResolver,
-          { allowProxyFakeIpRange: true },
         ),
       ).resolves.toEqual({ blocked: true, reason: "non_public_host" });
       await expect(
-        resolveAndPinPublicHost(internalHost, fakeIpResolver, {
-          allowProxyFakeIpRange: true,
-        }),
+        resolveAndPinPublicHost(internalHost, fakeIpResolver),
       ).resolves.toEqual({ ok: false, reason: "non_public_host" });
     }
     expect(calls).toEqual([]);
@@ -701,13 +698,13 @@ describe("classifyArtifactPermission", () => {
     );
   });
 
-  it("enforces strict direct DNS pinning while scoping Clash Fake-IP 198.18.0.0/15 strictly to non-literal proxied domains", async () => {
+  it("enforces strict local DNS pinning and unconditionally rejects Clash/Surge Fake-IP 198.18.0.0/15", async () => {
     expect(isBenchmarkFakeIpAddress("198.18.0.1")).toBe(true);
     expect(isBenchmarkFakeIpAddress("198.19.255.254")).toBe(true);
     expect(isBenchmarkFakeIpAddress("93.184.216.34")).toBe(false);
     expect(isNonPublicIpAddress("198.18.0.1")).toBe(true);
 
-    // Direct mode blocks 198.18.0.0/15 both as literal IP and as DNS answer.
+    // Blocks 198.18.0.0/15 unconditionally both as literal IP and as DNS answer.
     expect(
       await resolveAndPinPublicHost("198.18.0.1", async () => [
         "93.184.216.34",
@@ -716,40 +713,16 @@ describe("classifyArtifactPermission", () => {
     expect(
       await resolveAndPinPublicHost("google.com", async () => ["198.18.0.42"]),
     ).toEqual({ ok: false, reason: "resolved_non_public_ip" });
-
-    // Upstream proxy mode allows non-literal domain DNS answers in 198.18.0.0/15
-    // (Clash Fake-IP), while still blocking literal 198.18.x.x and any mixed or
-    // loopback/private/metadata DNS answer.
     expect(
-      await resolveAndPinPublicHost(
+      await resolveAndPinPublicHost("mixed-evil.example", async () => [
         "198.18.0.42",
-        async () => ["93.184.216.34"],
-        { allowProxyFakeIpRange: true },
-      ),
-    ).toEqual({ ok: false, reason: "non_public_host" });
-    expect(
-      await resolveAndPinPublicHost("google.com", async () => ["198.18.0.42"], {
-        allowProxyFakeIpRange: true,
-      }),
-    ).toEqual({
-      ok: true,
-      address: "198.18.0.42",
-      family: 4,
-      isLiteralIp: false,
-    });
-    expect(
-      await resolveAndPinPublicHost(
-        "mixed-evil.example",
-        async () => ["198.18.0.42", "127.0.0.1"],
-        { allowProxyFakeIpRange: true },
-      ),
+        "127.0.0.1",
+      ]),
     ).toEqual({ ok: false, reason: "resolved_non_public_ip" });
     expect(
-      await resolveAndPinPublicHost(
-        "metadata.nip.io",
-        async () => ["169.254.169.254"],
-        { allowProxyFakeIpRange: true },
-      ),
+      await resolveAndPinPublicHost("metadata.nip.io", async () => [
+        "169.254.169.254",
+      ]),
     ).toEqual({ ok: false, reason: "resolved_non_public_ip" });
     // Non-first malformed or non-global-unicast resolved entries fail closed.
     expect(
@@ -759,11 +732,10 @@ describe("classifyArtifactPermission", () => {
       ]),
     ).toEqual({ ok: false, reason: "invalid_resolved_ip" });
     expect(
-      await resolveAndPinPublicHost(
-        "bad-second-fakeip.example",
-        async () => ["198.18.0.42", "not-an-ip"],
-        { allowProxyFakeIpRange: true },
-      ),
+      await resolveAndPinPublicHost("bad-second-fakeip.example", async () => [
+        "93.184.216.34",
+        "not-an-ip",
+      ]),
     ).toEqual({ ok: false, reason: "invalid_resolved_ip" });
     expect(
       await resolveAndPinPublicHost("ipv4-translated.example", async () => [

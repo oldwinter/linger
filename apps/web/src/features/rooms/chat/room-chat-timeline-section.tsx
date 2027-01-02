@@ -16,6 +16,7 @@ import { isRunWorking } from "@/features/teamhub/run-status";
 import type {
   TeamHubActorRef,
   TeamHubMessage,
+  TeamHubRunStatus,
   TeamHubWorkItem,
 } from "@/features/teamhub/teamhub-types";
 import type { TenantRunningTask } from "../use-room-activity";
@@ -34,6 +35,7 @@ import {
 } from "./earlier-conversation";
 import { formatMessageTime, timelineMessages } from "./message-grouping";
 import { JumpToLatestButton } from "./jump-to-latest-button";
+import { notifyRoomComposePresence } from "../use-room-presence";
 import {
   MessageSkillOpenProvider,
   type MessageSkillReference,
@@ -218,6 +220,32 @@ interface RoomChatTimelineSectionProps {
   data: RoomChatData;
   showHelperIntro: boolean;
   state: RoomChatConversationState;
+}
+
+/**
+ * Whether interacting with a pending question card in this Room may send a
+ * best-effort compose-intent presence hint.
+ */
+export function canNotifyRoomCardComposeIntent(input: {
+  readonly participation?: string;
+  readonly channel?: string | null;
+  readonly direct: boolean;
+  readonly directPeerDeleted: boolean;
+  readonly directPeerOffline?: boolean;
+  readonly directPeerBlockedPlugin?: boolean;
+  readonly runStatuses: readonly TeamHubRunStatus[];
+}): boolean {
+  return (
+    input.participation !== "left" &&
+    !input.channel &&
+    !(
+      input.direct &&
+      (input.directPeerDeleted ||
+        input.directPeerOffline ||
+        input.directPeerBlockedPlugin)
+    ) &&
+    !input.runStatuses.some(isRunWorking)
+  );
 }
 
 /** The scrolling Room timeline, including a linked Message outside it. */
@@ -408,6 +436,22 @@ export function RoomChatTimelineSection({
     room.kind === "direct" && room.direct_peer?.kind === "agent"
       ? room.direct_peer
       : undefined;
+  const canNotifyCardComposeIntent = canNotifyRoomCardComposeIntent({
+    channel: room.channel,
+    direct: room.kind === "direct",
+    directPeerBlockedPlugin: Boolean(actions.directPeerState.blockedPlugin),
+    directPeerDeleted: actions.directPeerState.deleted,
+    directPeerOffline:
+      actions.directPeerState.runtimeIssue?.connection_status === "offline",
+    participation: room.participation,
+    runStatuses: agentStreaming.runStatuses,
+  });
+  const onCardComposeIntent = useCallback(() => {
+    if (!canNotifyCardComposeIntent || document.visibilityState === "hidden") {
+      return;
+    }
+    notifyRoomComposePresence(client, room.id);
+  }, [canNotifyCardComposeIntent, client, room.id]);
   const hasVisibleConversation = Boolean(
     visibleMessages.length ||
     conversation.pendingMessages.length ||
@@ -791,6 +835,9 @@ export function RoomChatTimelineSection({
           mentionableActorIds={canCompose ? mentionableActorIds : undefined}
           memberActorIds={memberActorIds}
           onCancel={delivery.cancelMessage}
+          onCardComposeIntent={
+            canNotifyCardComposeIntent ? onCardComposeIntent : undefined
+          }
           onCardDecision={actions.timelineActions.onCardDecision}
           onCloseLinkedSource={navigation.closeLinkedMessage}
           onToggleReaction={

@@ -51,7 +51,7 @@ function runSmokeCommand(label, executable, args, timeoutMs, extraEnv = {}) {
         );
         return;
       }
-      resolve(stdout);
+      resolve({ stdout, stderr });
     });
   });
 }
@@ -60,7 +60,7 @@ export async function probeBundledPowerShell(
   executable,
   { nodeExecutable, expectedVersion = "7.6.10", timeoutMs = 15_000 } = {},
 ) {
-  const versionOutput = await runSmokeCommand(
+  const { stdout: versionOutput } = await runSmokeCommand(
     "PowerShell smoke",
     executable,
     [
@@ -81,7 +81,7 @@ export async function probeBundledPowerShell(
     const quotedNode = nodeExecutable.replaceAll("'", "''");
     const expectedArg = '[{"question":"a b"}]';
     const command = `& '${quotedNode}' -e 'process.stdout.write(process.argv[1])' '${expectedArg}'`;
-    const echoed = await runSmokeCommand(
+    const { stdout: echoed } = await runSmokeCommand(
       "PowerShell smoke",
       executable,
       ["-NoProfile", "-NonInteractive", "-Command", command],
@@ -93,13 +93,39 @@ export async function probeBundledPowerShell(
       );
     }
   }
+  const utf8Sample = "caf\u00e9-\u4f60\u597d";
+  const utf8Command = [
+    "$OutputEncoding = [System.Text.UTF8Encoding]::new($false)",
+    "try { [Console]::OutputEncoding = $OutputEncoding } catch {}",
+    "$ProgressPreference = 'SilentlyContinue'",
+    "if ($PSVersionTable.PSEdition -ne 'Core') { $PSDefaultParameterValues['Out-File:Encoding'] = 'utf8'; $PSDefaultParameterValues['Set-Content:Encoding'] = 'utf8' }",
+    "$sample = 'caf' + [char]0x00E9 + '-' + [char]0x4F60 + [char]0x597D",
+    "$tmp = [System.IO.Path]::GetTempFileName()",
+    "try { Write-Progress -Activity 'smoke' -Status 'utf8'; $sample | Out-File -FilePath $tmp; $a = (Get-Content -Raw -Encoding UTF8 -Path $tmp).Trim(); Set-Content -Path $tmp -Value $a; (Get-Content -Raw -Encoding UTF8 -Path $tmp).Trim() } finally { Remove-Item -LiteralPath $tmp -ErrorAction SilentlyContinue }",
+  ].join("; ");
+  const { stdout: utf8Output, stderr: utf8Stderr } = await runSmokeCommand(
+    "PowerShell smoke",
+    executable,
+    ["-NoProfile", "-NonInteractive", "-Command", utf8Command],
+    timeoutMs,
+  );
+  if (utf8Stderr.trim().length > 0) {
+    throw new Error(
+      `PowerShell smoke: unexpected stderr output: ${utf8Stderr.trim()}`,
+    );
+  }
+  if (utf8Output.trim() !== utf8Sample) {
+    throw new Error(
+      `PowerShell smoke: UTF-8 file round-trip mismatch: expected ${utf8Sample}, got ${utf8Output.trim() || "(empty)"}`,
+    );
+  }
 }
 
 export async function probeBundledGitBash(
   executable,
   { timeoutMs = 15_000 } = {},
 ) {
-  const versionOutput = await runSmokeCommand(
+  const { stdout: versionOutput } = await runSmokeCommand(
     "Git Bash smoke",
     executable,
     ["--version"],
@@ -112,7 +138,7 @@ export async function probeBundledGitBash(
     );
   }
   const expectedArg = '[{"question":"a b"}]';
-  const echoed = await runSmokeCommand(
+  const { stdout: echoed } = await runSmokeCommand(
     "Git Bash smoke",
     executable,
     ["-c", 'printf "%s" "$1"', "_", expectedArg],
@@ -216,8 +242,8 @@ async function main() {
     );
   const resources = join(dirname(process.execPath), "resources");
   const node = join(resources, "runtime", "bin", "node.exe");
-  const daemon = join(resources, "computer", "linger-computer-daemon.exe");
   const installer = join(resources, "app", "dist", "installer", "installer.js");
+  const daemon = join(resources, "computer", "linger-computer-daemon.exe");
   const bundledPi = join(resources, "cli", "computer-tools", "bin", "pi.exe");
   const extension = join(
     resources,
@@ -227,8 +253,8 @@ async function main() {
     "pi-mcp.mjs",
   );
   await access(node);
-  await access(daemon);
   await access(installer);
+  await access(daemon);
   await access(bundledPi);
   await access(extension);
   const shells = await resolveWindowsSmokeShells(resources);
@@ -264,8 +290,8 @@ async function main() {
   }
   await runPackagedInstallerPiSmoke({
     nodeExecutable: node,
-    daemonExecutable: daemon,
     installerEntry: installer,
+    daemonExecutable: daemon,
     home,
     bundledPi,
     extension,

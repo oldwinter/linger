@@ -96,6 +96,7 @@ type relayLink struct {
 	authToken       string
 	cancel          context.CancelFunc
 	ready           atomic.Bool
+	nudge           chan struct{}
 }
 
 // Config is everything the Gateway needs; the app builds it from config.
@@ -147,7 +148,7 @@ type Gateway struct {
 	logger           *slog.Logger
 
 	pairing *rateLimiter
-	// spareIdleTimeout overrides relaySilenceTimeout on idle Relay spare
+	// spareIdleTimeout overrides defaultRelaySpareIdleTimeout on idle Relay spare
 	// sockets in tests.
 	spareIdleTimeout time.Duration
 	pendingTimeout   time.Duration
@@ -164,13 +165,26 @@ type Gateway struct {
 	lanPort               int
 	manualVirtualNetHosts []string
 	// relays is the node list in order; links holds one link per node URL
-	// once Run has started.
+	// once Run has started. monitorCancel stops monitorRelays when links drops
+	// to zero.
 	relays         []Relay
 	links          map[string]*relayLink
 	runCtx         context.Context
+	monitorCancel  context.CancelFunc
 	relayWG        sync.WaitGroup
 	airgapHooks    map[uint64]func()
 	nextAirgapHook uint64
+
+	// Optional hooks and timeouts overridden in tests.
+	clock                    func() time.Time
+	netSnapshot              func() (string, error)
+	relayMonitorInterval     time.Duration
+	relayWakeThreshold       time.Duration
+	relayControlPingInterval time.Duration
+	relayControlReadTimeout  time.Duration
+	relayControlProbeTimeout time.Duration
+	relayBackoffBase         time.Duration
+	relayBackoffCap          time.Duration
 }
 
 func cloneRelays(src []Relay) []Relay {
@@ -199,6 +213,13 @@ func New(cfg Config, handler http.Handler, phones Phones, logger *slog.Logger) *
 		manualVirtualNetHostsPath: cfg.ManualVirtualNetHostsPath,
 		interfaceAddrsFn:          cfg.InterfaceAddrsFunc,
 		manualVirtualNetHosts:     manualHosts,
+		relayMonitorInterval:      defaultRelayMonitorInterval,
+		relayWakeThreshold:        defaultRelayWakeThreshold,
+		relayControlPingInterval:  defaultRelayControlPingInterval,
+		relayControlReadTimeout:   defaultRelayControlReadTimeout,
+		relayControlProbeTimeout:  defaultRelayControlProbeTimeout,
+		relayBackoffBase:          defaultRelayBackoffBase,
+		relayBackoffCap:           defaultRelayBackoffCap,
 	}
 	g.relayChain = newRelayChainManager(cfg, g)
 	return g
@@ -284,6 +305,10 @@ func (g *Gateway) HostID() string { return g.key.HostID() }
 // PublicKey is the computer's static public key a pairing code carries.
 func (g *Gateway) PublicKey() []byte { return g.key.Public() }
 
+// StaticDH computes X25519(host_static_priv, peerPublic) for sealing push
+// preview envelopes bound to this computer's pinned identity.
+func (g *Gateway) StaticDH(peerPublic []byte) ([]byte, error) { return g.key.DH(peerPublic) }
+
 // Relays lists the nodes the Gateway links to, in order; a pairing code and
 // the welcome carry them so a phone can use any.
 func (g *Gateway) Relays() []Relay {
@@ -320,6 +345,10 @@ func (g *Gateway) reconcileRelaysLocked() {
 			link.cancel()
 			delete(g.links, u)
 		}
+		if g.monitorCancel != nil {
+			g.monitorCancel()
+			g.monitorCancel = nil
+		}
 		return
 	}
 	wanted := map[string]Relay{}
@@ -350,6 +379,7 @@ func (g *Gateway) reconcileRelaysLocked() {
 			staticPublicKey: relay.StaticPublicKey,
 			authToken:       relay.AuthToken,
 			cancel:          cancel,
+			nudge:           make(chan struct{}, 1),
 		}
 		g.links[url] = link
 		g.relayWG.Add(1)
@@ -357,6 +387,18 @@ func (g *Gateway) reconcileRelaysLocked() {
 			defer g.relayWG.Done()
 			g.runRelayLink(ctx, link)
 		}()
+	}
+	if len(g.links) > 0 && g.monitorCancel == nil {
+		monitorCtx, cancel := context.WithCancel(g.runCtx)
+		g.monitorCancel = cancel
+		g.relayWG.Add(1)
+		go func() {
+			defer g.relayWG.Done()
+			g.monitorRelays(monitorCtx)
+		}()
+	} else if len(g.links) == 0 && g.monitorCancel != nil {
+		g.monitorCancel()
+		g.monitorCancel = nil
 	}
 }
 
@@ -382,6 +424,10 @@ func (g *Gateway) Run(ctx context.Context) {
 	defer func() {
 		g.mu.Lock()
 		g.runCtx = nil
+		if g.monitorCancel != nil {
+			g.monitorCancel()
+			g.monitorCancel = nil
+		}
 		for url, link := range g.links {
 			link.cancel()
 			delete(g.links, url)
@@ -399,6 +445,28 @@ func (g *Gateway) Run(ctx context.Context) {
 	}
 	wg.Wait()
 	<-ctx.Done()
+}
+
+// NudgeRelays wakes every Relay link out of reconnect backoff or triggers an
+// immediate liveness probe on active control links (for example after system
+// wake or a local network interface change).
+func (g *Gateway) NudgeRelays(reason string) {
+	g.mu.Lock()
+	links := make([]*relayLink, 0, len(g.links))
+	for _, link := range g.links {
+		links = append(links, link)
+	}
+	g.mu.Unlock()
+	if len(links) == 0 {
+		return
+	}
+	g.logger.Info("mobile.relay_nudged", "reason", reason, "links", len(links))
+	for _, link := range links {
+		select {
+		case link.nudge <- struct{}{}:
+		default:
+		}
+	}
 }
 
 // Approve lets a pending phone's live sessions work with its new device
@@ -577,13 +645,6 @@ func (g *Gateway) setLANPort(port int) {
 	g.mu.Lock()
 	g.lanURLs, g.lanPort = nil, port
 	g.mu.Unlock()
-}
-
-func (g *Gateway) relaySpareIdleTimeout() time.Duration {
-	if g.spareIdleTimeout > 0 {
-		return g.spareIdleTimeout
-	}
-	return relaySilenceTimeout
 }
 
 func deadline(d time.Duration) time.Time { return time.Now().Add(d) }

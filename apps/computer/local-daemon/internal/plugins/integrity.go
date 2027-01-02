@@ -1,6 +1,7 @@
 package plugins
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -43,27 +44,34 @@ const (
 // officialMarketplace equals defaultMarketplace in @linger/service-kit.
 const officialMarketplace = "simplexai-labs/linger-plugins"
 
-// officialPackage reports whether Desktop installed these exact contents from
-// Linger's own marketplace. A local edit makes the package unverified again.
-func officialPackage(root string) bool {
+// packageMarketplace names the marketplace that Desktop installed these exact
+// contents from. A local edit makes the package unverified again.
+func packageMarketplace(root string) string {
 	data, err := privatefs.ReadFile(filepath.Join(root, receiptFile), maxReceiptBytes)
 	if err != nil {
-		return false
+		return ""
 	}
 	var receipt struct {
 		Repo          string `json:"repo"`
 		ContentDigest string `json:"contentDigest"`
 	}
-	if json.Unmarshal(data, &receipt) != nil || receipt.Repo != officialMarketplace {
-		return false
+	if json.Unmarshal(data, &receipt) != nil {
+		return ""
 	}
 	digest, err := hashTree(root, installationContents)
-	return err == nil && digest == receipt.ContentDigest
+	if err != nil || digest != receipt.ContentDigest {
+		return ""
+	}
+	return receipt.Repo
+}
+
+func (spec Spec) official() bool {
+	return spec.marketplace == officialMarketplace
 }
 
 // mayRunLocally applies the Computer-wide switch for unverified plugins.
 func (spec Spec) mayRunLocally(allowUnverified bool) bool {
-	return spec.official || allowUnverified
+	return spec.official() || allowUnverified
 }
 
 // checksFileName holds one packageCheck for each plugin with dependencies.
@@ -117,11 +125,14 @@ func (m *Manager) recordChecks(seen map[string]packageCheck, verified ...Spec) {
 // stampPackage extends a surface digest with the name, size and modification
 // time of every dependency. Reading tens of thousands of files can take
 // minutes on Windows, so only a new stamp is worth reading them again.
-func stampPackage(root, surface string) (string, error) {
+func stampPackage(ctx context.Context, root, surface string) (string, error) {
 	h := sha256.New()
 	_, _ = io.WriteString(h, surface)
 	dir := filepath.Join(root, dependencies)
 	err := filepath.WalkDir(dir, func(path string, _ fs.DirEntry, err error) error {
+		if err == nil {
+			err = ctx.Err()
+		}
 		if err != nil {
 			return err
 		}
@@ -145,10 +156,10 @@ func stampPackage(root, surface string) (string, error) {
 // allowCachedCheck is true. Consent carry-forward, official marketplace
 // verification, owner configuration, and process launch always verify actual
 // dependency bytes.
-func (spec *Spec) verifyPackage(previous Spec, last packageCheck, allowCachedCheck bool) error {
+func (spec *Spec) verifyPackage(ctx context.Context, previous Spec, last packageCheck, allowCachedCheck bool) error {
 	root := spec.sourcePath
 	if info, err := os.Lstat(filepath.Join(root, dependencies)); err == nil && info.IsDir() {
-		digest, err := spec.hashTree(packageSurface)
+		digest, err := spec.hashTree(ctx, packageSurface)
 		if err != nil {
 			return err
 		}
@@ -162,7 +173,7 @@ func (spec *Spec) verifyPackage(previous Spec, last packageCheck, allowCachedChe
 			return nil
 		}
 		// Stamp before reading, so an edit during the read changes the next stamp.
-		if spec.stamp, err = stampPackage(root, digest); err != nil {
+		if spec.stamp, err = stampPackage(ctx, root, digest); err != nil {
 			return err
 		}
 		if allowCachedCheck && last.Stamp != "" && spec.stamp == last.Stamp {
@@ -170,7 +181,7 @@ func (spec *Spec) verifyPackage(previous Spec, last packageCheck, allowCachedChe
 			return nil
 		}
 	}
-	digest, err := spec.hashTree(packageContents)
+	digest, err := spec.hashTree(ctx, packageContents)
 	if err != nil {
 		return err
 	}
@@ -183,7 +194,7 @@ func dependencyCachePath(rel string) bool {
 }
 
 func hashTree(srcRoot string, scope treeScope) (string, error) {
-	return (&Spec{sourcePath: srcRoot}).hashTree(scope)
+	return (&Spec{sourcePath: srcRoot}).hashTree(context.Background(), scope)
 }
 
 func packageTarget(root, path string) (string, error) {
@@ -200,7 +211,7 @@ func packageTarget(root, path string) (string, error) {
 
 // Feed package and Skill digests from the same stream. A second read could
 // approve Skill bytes that were never part of the owner's package fingerprint.
-func (spec *Spec) hashTree(scope treeScope) (string, error) {
+func (spec *Spec) hashTree(ctx context.Context, scope treeScope) (string, error) {
 	srcRoot, skills := spec.sourcePath, spec.Skills
 	spec.hasBin = false
 	byName := make(map[string]hash.Hash, len(skills))
@@ -213,6 +224,9 @@ func (spec *Spec) hashTree(scope treeScope) (string, error) {
 		return "", err
 	}
 	err = filepath.WalkDir(srcRoot, func(path string, d fs.DirEntry, err error) error {
+		if err == nil {
+			err = ctx.Err()
+		}
 		if err != nil {
 			return err
 		}

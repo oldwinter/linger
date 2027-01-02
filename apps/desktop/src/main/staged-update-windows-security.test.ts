@@ -148,8 +148,15 @@ function createWindowsArchiveFixture(options?: {
   mkdirSync(path.join(stagedAppDir, "resources", "computer"), {
     recursive: true,
   });
+  mkdirSync(path.join(stagedAppDir, "resources", "launcher"), {
+    recursive: true,
+  });
   writeFileSync(path.join(installDir, "LingerX.exe"), "MZ-old-lingerx-exe");
   writeFileSync(path.join(stagedAppDir, "LingerX.exe"), "MZ-valid-lingerx-exe");
+  writeFileSync(
+    path.join(stagedAppDir, "resources", "launcher", "LingerX.exe"),
+    "MZ-valid-launcher-exe",
+  );
   writeFileSync(
     path.join(
       stagedAppDir,
@@ -433,6 +440,10 @@ describe("Issue #3111: Windows staged updater integrity hardening", () => {
     it("rejects resources/app.asar tampering during both install() and applyWaitingOnQuit()", async () => {
       const archiveBody = buildTestZip([
         { name: "Linger/LingerX.exe", data: "MZ-legit" },
+        {
+          name: "Linger/resources/launcher/LingerX.exe",
+          data: "MZ-launcher-legit",
+        },
         { name: "Linger/resources/app.asar", data: "ASAR-legit" },
         {
           name: "Linger/resources/computer/linger-computer-daemon.exe",
@@ -474,7 +485,14 @@ describe("Issue #3111: Windows staged updater integrity hardening", () => {
             mkdirSync(path.join(app, "resources", "computer"), {
               recursive: true,
             });
+            mkdirSync(path.join(app, "resources", "launcher"), {
+              recursive: true,
+            });
             writeFileSync(path.join(app, "LingerX.exe"), "MZ-legit");
+            writeFileSync(
+              path.join(app, "resources", "launcher", "LingerX.exe"),
+              "MZ-launcher-legit",
+            );
             writeFileSync(
               path.join(app, "resources", "app.asar"),
               "ASAR-legit",

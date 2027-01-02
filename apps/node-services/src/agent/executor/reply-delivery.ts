@@ -375,6 +375,7 @@ export function stopHookInput(
     runId: execution.runId,
     attempt: event.attempt,
     stopHookActive: event.stopHookActive,
+    ...(event.backgroundWait ? { backgroundWait: true } : {}),
     inputs: execution.observedMessages,
     ...(messageWriteDeclined ? { messageWriteDeclined: true as const } : {}),
     ...(requiresReplyConfirmation

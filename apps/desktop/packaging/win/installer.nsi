@@ -12,6 +12,8 @@ Caption "$(SETUP_CAPTION)"
 BrandingText "LingerX ${VERSION}"
 OutFile "${OUTPUT}"
 !define UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\LingerX"
+!define APP_DIR_NAME "app-${VERSION}"
+!define CURRENT_POINTER "$INSTDIR\current.json"
 InstallDir "$LOCALAPPDATA\Programs\LingerX"
 InstallDirRegKey HKCU "${UNINSTALL_KEY}" "InstallLocation"
 !define APP_ID "dev.oldwinter.lingerx.desktop"
@@ -212,27 +214,28 @@ Function SkipWhenUpdating
   Abort
 FunctionEnd
 
-; A running LingerX or bundled Computer helper holds its files open. Probe
-; helpers non-destructively (append-mode open fails on running images without
-; deleting them) before deleting LingerX.exe, so canceling never breaks an
-; existing install and LingerX.exe stays available for fallback --stop.
-!define CUA_DRIVER_EXE "$INSTDIR\resources\cli\computer-tools\cua\cua-driver.exe"
-!define COMPUTER_DAEMON_EXE "$INSTDIR\resources\computer\linger-computer-daemon.exe"
+!include "versioned-layout.nsh"
+
 !macro CLOSE_LINGER UN
 Function ${UN}CloseLinger
   retry:
   ClearErrors
-  IfFileExists "${CUA_DRIVER_EXE}" 0 +4
-  FileOpen $3 "${CUA_DRIVER_EXE}" a
-  IfErrors locked
-  FileClose $3
-  IfFileExists "${COMPUTER_DAEMON_EXE}" 0 +4
-  FileOpen $3 "${COMPUTER_DAEMON_EXE}" a
-  IfErrors locked
-  FileClose $3
+  Call ${UN}ProbeAppLocks
+  Pop $3
+  StrCmp $3 "1" locked
+  ClearErrors
   IfFileExists "$INSTDIR\LingerX.exe" 0 done
+!if "${UN}" == ""
+  ; Probe outer LingerX.exe non-destructively during install/upgrade so the
+  ; prior binary stays intact for rollback until the new payload is extracted.
+  FileOpen $3 "$INSTDIR\LingerX.exe" a
+  IfErrors locked
+  FileClose $3
+  Goto done
+!else
   Delete "$INSTDIR\LingerX.exe"
   IfErrors 0 done
+!endif
   locked:
   MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "LingerX is running. Quit it from its icon in the notification area, then select Retry." IDRETRY again
   Abort
@@ -310,16 +313,20 @@ Function ${UN}StopLinger
   StrCpy $1 0
   wait:
   ClearErrors
-  IfFileExists "${CUA_DRIVER_EXE}" 0 +4
-  FileOpen $3 "${CUA_DRIVER_EXE}" a
+  Call ${UN}ProbeAppLocks
+  Pop $3
+  StrCmp $3 "1" wait_locked
+  ClearErrors
+!if "${UN}" == ""
+  IfFileExists "$INSTDIR\LingerX.exe" 0 done
+  FileOpen $3 "$INSTDIR\LingerX.exe" a
   IfErrors wait_locked
   FileClose $3
-  IfFileExists "${COMPUTER_DAEMON_EXE}" 0 +4
-  FileOpen $3 "${COMPUTER_DAEMON_EXE}" a
-  IfErrors wait_locked
-  FileClose $3
+  Goto done
+!else
   Delete "$INSTDIR\LingerX.exe"
   IfErrors 0 done
+!endif
   wait_locked:
   IntOp $1 $1 + 1
 !if "${UN}" == ""
@@ -351,12 +358,18 @@ FunctionEnd
 ; by that release's LingerX.exe.
 Function StopEarlierLinger
   IfFileExists "$INSTDIR\LingerX.exe" 0 done
+  Call ResolveActiveVersionDir
   InitPluginsDir
   File "/oname=$PLUGINSDIR\stop.mjs" "${STAGE}\resources\app\dist\installer\installer.js"
   ; The temporary script reads distribution.json beside itself. Use the
   ; installed release's pins, since those are the tools it started.
+  IfFileExists "$ActiveVersionDir\resources\app\dist\installer\distribution.json" 0 check_flat_dist
+  CopyFiles /SILENT "$ActiveVersionDir\resources\app\dist\installer\distribution.json" "$PLUGINSDIR"
+  Goto run_stop
+  check_flat_dist:
   IfFileExists "$INSTDIR\resources\app\dist\installer\distribution.json" 0 +2
   CopyFiles /SILENT "$INSTDIR\resources\app\dist\installer\distribution.json" "$PLUGINSDIR"
+  run_stop:
   StrCpy $R0 "$PLUGINSDIR\stop.mjs"
   Call StopLinger
   done:
@@ -366,10 +379,14 @@ FunctionEnd
 ; open file handle. `setlocal DisableDelayedExpansion` prevents !VAR!
 ; expansion in both the resolved install path (%~dp0) and caller arguments
 ; (%*) under cmd.exe /v:on or parent batch scripts with EnableDelayedExpansion.
-; Resolving the daemon relative to %~dp0 avoids embedding ANSI-encoded $INSTDIR
-; bytes (which break under UTF-8 chcp 65001 on CJK/non-ASCII install paths),
-; avoids %VAR% expansion on literal "%" characters, and avoids NSIS_MAX_STRLEN
-; path truncation. Sets the NSIS error flag if any FileWrite fails.
+; Resolving `bin\linger-cli.exe` relative to `%~dp0` (which shares winupdate's
+; exact JSON parser, descending SemVer ordering, and Windows reparse-point
+; containment with the outer thin launcher `LingerX.exe`, with safe fallback to
+; legacy flat `..\resources\computer\linger-computer-daemon.exe`) avoids
+; embedding ANSI-encoded $INSTDIR bytes (which break under UTF-8 chcp 65001 on
+; CJK/non-ASCII install paths), avoids %VAR% expansion on literal "%" characters,
+; avoids ERRORLEVEL environment shadowing (`goto :eof`), and avoids
+; NSIS_MAX_STRLEN path truncation. Sets the NSIS error flag if any FileWrite fails.
 ; Usage:
 ;   Push $0  ; open file handle
 ;   Call WriteCliCmdWrapper
@@ -380,7 +397,15 @@ Function WriteCliCmdWrapper
   IfErrors write_error
   FileWrite $0 "setlocal DisableDelayedExpansion$\r$\n"
   IfErrors write_error
+  FileWrite $0 'if exist "%~dp0linger-cli.exe" goto :linger_cli_shim$\r$\n'
+  IfErrors write_error
   FileWrite $0 '"%~dp0..\resources\computer\linger-computer-daemon.exe" cli %*$\r$\n'
+  IfErrors write_error
+  FileWrite $0 "goto :eof$\r$\n"
+  IfErrors write_error
+  FileWrite $0 ":linger_cli_shim$\r$\n"
+  IfErrors write_error
+  FileWrite $0 '"%~dp0linger-cli.exe" %*$\r$\n'
   IfErrors write_error
   Pop $0
   ClearErrors
@@ -395,12 +420,17 @@ Section "LingerX"
   SetOutPath "$INSTDIR"
   Call StopEarlierLinger
   Call CloseLinger
-  ; An update replaces the whole app folder.
-  StrCpy $Replacing 1
-  RMDir /r "$INSTDIR\resources"
+  ; Allocate an unused versioned app-<version> folder so open handles inside
+  ; older versions or a preexisting same-version active directory never block
+  ; upgrades and the live installation stays intact if payload extraction fails.
+  Call ChooseInstallVersionDir
+  IfErrors 0 version_dir_ready
+  Abort "Failed to allocate a clean LingerX version directory."
+  version_dir_ready:
   ; Extract the bundled Node.js runtime (with native libzstd) to its final
-  ; destination, then stream-extract the pre-compressed solid .tar.zst payload.
-  SetOutPath "$INSTDIR\resources\runtime\bin"
+  ; destination inside $TargetVersionDir, then stream-extract the pre-compressed
+  ; solid .tar.zst payload into $TargetVersionDir.
+  SetOutPath "$TargetVersionDir\resources\runtime\bin"
   File "${STAGE}\resources\runtime\bin\node.exe"
   InitPluginsDir
   File "/oname=$PLUGINSDIR\extract-payload.mjs" "extract-payload.mjs"
@@ -409,22 +439,137 @@ Section "LingerX"
   SetCompress auto
   DetailPrint "Extracting LingerX application files..."
   System::Call 'Kernel32::SetEnvironmentVariable(t "LINGERX_PAYLOAD_FILE", t "$PLUGINSDIR\payload.tar.zst")'
-  System::Call 'Kernel32::SetEnvironmentVariable(t "LINGERX_EXTRACT_DEST", t "$INSTDIR")'
+  System::Call 'Kernel32::SetEnvironmentVariable(t "LINGERX_EXTRACT_DEST", t "$TargetVersionDir")'
   System::Call 'Kernel32::SetEnvironmentVariable(t "LINGERX_PAYLOAD_SHA256", t "${PAYLOAD_SHA256}")'
-  nsExec::ExecToLog '"$INSTDIR\resources\runtime\bin\node.exe" "$PLUGINSDIR\extract-payload.mjs"'
+  nsExec::ExecToLog '"$TargetVersionDir\resources\runtime\bin\node.exe" "$PLUGINSDIR\extract-payload.mjs"'
   Pop $0
   System::Call 'Kernel32::SetEnvironmentVariable(t "LINGERX_PAYLOAD_FILE", n)'
   System::Call 'Kernel32::SetEnvironmentVariable(t "LINGERX_EXTRACT_DEST", n)'
   System::Call 'Kernel32::SetEnvironmentVariable(t "LINGERX_PAYLOAD_SHA256", n)'
   Delete "$PLUGINSDIR\payload.tar.zst"
-  StrCmp $0 "0" payload_extracted
+  StrCmp $0 "0" verify_extracted_payload
   DetailPrint "Failed to extract LingerX payload (exit code $0)."
+  RMDir /r "$TargetVersionDir"
+  SetErrorLevel 1
+  Abort
+  verify_extracted_payload:
+  IfFileExists "$TargetVersionDir\LingerX.exe" 0 extracted_payload_incomplete
+  IfFileExists "$TargetVersionDir\resources\launcher\LingerX.exe" 0 extracted_payload_incomplete
+  IfFileExists "$TargetVersionDir\resources\launcher\linger-cli.exe" payload_extracted
+  extracted_payload_incomplete:
+  DetailPrint "Extracted LingerX payload is incomplete."
+  RMDir /r "$TargetVersionDir"
   SetErrorLevel 1
   Abort
   payload_extracted:
+  ; Preserve any existing outer LingerX.exe before placing the thin launcher
+  ; and pointing current.json at $TargetAppDirName. Never overwrite an
+  ; existing genuine flat-app backup (.LingerX-legacy-exe-*) during a repeat
+  ; or repair setup before verified startup; store transient displaced thin
+  ; launchers under .LingerX-old-launcher-nsis.exe instead so rollback
+  ; fallback always reaches the genuine flat app and never self-loops.
+  ; Legacy flat runtime files are NEVER deleted by setup before
+  ; $TargetVersionDir\LingerX.exe verifies healthy startup; post-boot GC
+  ; sweeps only explicitly allowlisted files afterward.
+  StrCpy $Replacing 1
   SetOutPath "$INSTDIR"
+  StrCpy $R1 "0"
+  StrCpy $R4 ""
+  IfFileExists "$INSTDIR\LingerX.exe" 0 copy_thin_launcher
+  IfFileExists "$INSTDIR\.LingerX-legacy-exe-*" use_old_launcher_backup
+  IfFileExists "${CURRENT_POINTER}" use_old_launcher_backup
+  StrCpy $R4 "$INSTDIR\.LingerX-legacy-exe-nsis.exe"
+  Goto displace_outer_exe
+  use_old_launcher_backup:
+  StrCpy $R4 "$INSTDIR\.LingerX-old-launcher-nsis.exe"
+  ClearErrors
+  Delete "$R4"
+  IfFileExists "$R4" launcher_displace_failed
+  displace_outer_exe:
+  ClearErrors
+  Rename "$INSTDIR\LingerX.exe" "$R4"
+  IfErrors launcher_displace_failed
+  StrCpy $R1 "1"
+  Goto copy_thin_launcher
+  launcher_displace_failed:
+  RMDir /r "$TargetVersionDir"
+  StrCpy $Replacing 0
+  Abort "Failed to preserve previous LingerX executable."
+  copy_thin_launcher:
+  ClearErrors
+  CopyFiles /SILENT /FILESONLY "$TargetVersionDir\resources\launcher\LingerX.exe" "$INSTDIR\LingerX.exe"
+  IfErrors launcher_copy_failed
+  IfFileExists "$INSTDIR\LingerX.exe" launcher_copy_ok
+  launcher_copy_failed:
+  StrCpy $R5 "1"
+  StrCmp $R1 "1" 0 launcher_copy_abort
+  ClearErrors
+  Rename "$R4" "$INSTDIR\LingerX.exe"
+  IfErrors +2
+  StrCpy $R5 "0"
+  launcher_copy_abort:
+  RMDir /r "$TargetVersionDir"
+  StrCmp $R5 "0" 0 +2
+  StrCpy $Replacing 0
+  Abort "Failed to install LingerX launcher."
+  launcher_copy_ok:
+  StrCpy $R2 "0"
+  IfFileExists "${CURRENT_POINTER}" 0 write_current_pointer
+  ClearErrors
+  Delete "$INSTDIR\.current.json.bak"
+  IfFileExists "$INSTDIR\.current.json.bak" pointer_write_failed
+  ClearErrors
+  Rename "${CURRENT_POINTER}" "$INSTDIR\.current.json.bak"
+  IfErrors pointer_write_failed
+  StrCpy $R2 "1"
+  write_current_pointer:
+  ClearErrors
+  FileOpen $0 "${CURRENT_POINTER}" w
+  IfErrors pointer_write_failed
+  FileWrite $0 '{"schema":1,"version":"${VERSION}","dir":"$TargetAppDirName"}$\n'
+  FileClose $0
+  IfErrors pointer_write_failed
+  IfFileExists "${CURRENT_POINTER}" pointer_write_ok
+  pointer_write_failed:
+  StrCpy $R5 "0"
+  Delete "${CURRENT_POINTER}"
+  StrCmp $R2 "1" 0 pointer_restore_launcher
+  ClearErrors
+  Rename "$INSTDIR\.current.json.bak" "${CURRENT_POINTER}"
+  IfErrors 0 pointer_restore_launcher
+  StrCpy $R5 "1"
+  pointer_restore_launcher:
+  StrCmp $R1 "1" 0 pointer_write_abort
+  Delete "$INSTDIR\LingerX.exe"
+  ClearErrors
+  Rename "$R4" "$INSTDIR\LingerX.exe"
+  IfErrors 0 pointer_write_abort
+  StrCpy $R5 "1"
+  pointer_write_abort:
+  RMDir /r "$TargetVersionDir"
+  StrCmp $R5 "0" 0 +2
+  StrCpy $Replacing 0
+  Abort "Failed to write LingerX version pointer."
+  pointer_write_ok:
+  StrCmp $R2 "1" 0 pointer_backup_done
+  Delete "$INSTDIR\.current.json.bak"
+  pointer_backup_done:
+  ClearErrors
+  ; Preserve root compatibility markers for legacy uninstallers and --quit
+  ; probing without overwriting an existing flat installer.js before post-boot
+  ; startup verification completes.
+  CreateDirectory "$INSTDIR\resources"
+  IfFileExists "${STOP_MARKER}" stop_marker_done
   FileOpen $0 "${STOP_MARKER}" w
   FileClose $0
+  stop_marker_done:
+  IfFileExists "${INSTALLER_SCRIPT}" compat_stub_done
+  CreateDirectory "$INSTDIR\resources\app\dist\installer"
+  FileOpen $0 "${INSTALLER_SCRIPT}" w
+  FileWrite $0 '// Forwarded by LingerX thin launcher to active app-<version>.$\n'
+  FileClose $0
+  compat_stub_done:
+  ClearErrors
   WriteUninstaller "$INSTDIR\Uninstall LingerX.exe"
   ; The app writes its notification id into this shortcut (index.ts).
   CreateShortcut "$SMPROGRAMS\LingerX.lnk" "$INSTDIR\LingerX.exe"
@@ -445,12 +590,43 @@ Section "LingerX"
   WriteRegStr HKCU "Software\Classes\linger" "URL Protocol" ""
   WriteRegStr HKCU "Software\Classes\linger\DefaultIcon" "" "$INSTDIR\LingerX.exe,0"
   WriteRegStr HKCU "Software\Classes\linger\shell\open\command" "" '"$INSTDIR\LingerX.exe" -- "%1"'
-  ; Install lightweight pure-ASCII CLI wrappers forwarding to linger-computer-daemon.exe
-  ; relative to %~dp0 with DisableDelayedExpansion so neither !VAR!/%VAR% expansion nor
-  ; ANSI-vs-UTF-8 console codepage mismatches can break or hijack invocation; remove any
-  ; partial wrapper if an I/O error occurs.
-  CreateDirectory "$INSTDIR\bin"
+  ; Install lightweight pure-ASCII CLI wrappers + console CLI shim after
+  ; verifying $INSTDIR, $INSTDIR\bin, and each target file are NOT Windows
+  ; reparse points (junctions/symlinks); remove any partial wrapper if an I/O
+  ; error occurs. Because current.json and outer LingerX.exe are already
+  ; committed above, any failure here is logged as a non-fatal warning (leaving
+  ; NSIS errors cleared and skipping the HKCU PATH append) so Desktop can
+  ; reconcile bin\ on the next healthy startup instead of triggering
+  ; .onInstFailed.
   StrCpy $1 0
+  Push "$INSTDIR"
+  Call CheckPathNotReparse
+  IfErrors cli_bin_unsafe
+  Push "$INSTDIR\bin"
+  Call CheckPathNotReparse
+  IfErrors cli_bin_unsafe
+  ClearErrors
+  CreateDirectory "$INSTDIR\bin"
+  IfErrors cli_bin_create_failed
+  Push "$INSTDIR\bin"
+  Call CheckPathNotReparse
+  IfErrors cli_bin_unsafe
+  Push "$INSTDIR\bin\linger-cli.exe"
+  Call CheckPathNotReparse
+  IfErrors cli_shim_failed
+  ClearErrors
+  CopyFiles /SILENT /FILESONLY "$TargetVersionDir\resources\launcher\linger-cli.exe" "$INSTDIR\bin\linger-cli.exe"
+  IfErrors cli_shim_failed
+  IfFileExists "$INSTDIR\bin\linger-cli.exe" linger_cmd_start
+  cli_shim_failed:
+  DetailPrint "Warning: Failed to install CLI shim $INSTDIR\bin\linger-cli.exe."
+  StrCpy $1 1
+  Goto cli_wrappers_done
+
+  linger_cmd_start:
+  Push "$INSTDIR\bin\linger.cmd"
+  Call CheckPathNotReparse
+  IfErrors linger_cmd_failed
   ClearErrors
   FileOpen $0 "$INSTDIR\bin\linger.cmd" w
   IfErrors linger_cmd_failed
@@ -464,10 +640,13 @@ Section "LingerX"
   FileClose $0
   Goto lingerx_cmd_start
   linger_cmd_failed:
-  DetailPrint "Failed to write CLI wrapper $INSTDIR\bin\linger.cmd."
+  DetailPrint "Warning: Failed to write CLI wrapper $INSTDIR\bin\linger.cmd."
   StrCpy $1 1
 
   lingerx_cmd_start:
+  Push "$INSTDIR\bin\lingerx.cmd"
+  Call CheckPathNotReparse
+  IfErrors lingerx_cmd_failed
   ClearErrors
   FileOpen $0 "$INSTDIR\bin\lingerx.cmd" w
   IfErrors lingerx_cmd_failed
@@ -481,13 +660,22 @@ Section "LingerX"
   FileClose $0
   Goto cli_wrappers_done
   lingerx_cmd_failed:
-  DetailPrint "Failed to write CLI wrapper $INSTDIR\bin\lingerx.cmd."
+  DetailPrint "Warning: Failed to write CLI wrapper $INSTDIR\bin\lingerx.cmd."
+  StrCpy $1 1
+  Goto cli_wrappers_done
+
+  cli_bin_create_failed:
+  DetailPrint "Warning: Failed to create CLI directory $INSTDIR\bin."
+  StrCpy $1 1
+  Goto cli_wrappers_done
+
+  cli_bin_unsafe:
+  DetailPrint "Warning: Refusing to write CLI wrappers through reparse point under $INSTDIR\bin."
   StrCpy $1 1
 
   cli_wrappers_done:
   ClearErrors
-  StrCmp $1 "0" +2
-  SetErrors
+  StrCmp $1 "0" 0 cli_path_skip
   ; Idempotently append $INSTDIR\bin to HKCU\Environment\Path as REG_EXPAND_SZ
   ; without expanding %VAR% tokens or truncating PATH values longer than 1024 bytes.
   System::Call 'Kernel32::SetEnvironmentVariable(t "LINGERX_BIN_DIR", t "$INSTDIR\bin")'
@@ -495,6 +683,13 @@ Section "LingerX"
   Pop $0
   System::Call 'Kernel32::SetEnvironmentVariable(t "LINGERX_BIN_DIR", n)'
   System::Call 'User32::SendMessageTimeoutW(p 0xffff, i 0x001A, p 0, t "Environment", i 0x0002, i 5000, *p 0)'
+  Goto cli_path_done
+
+  cli_path_skip:
+  DetailPrint "Warning: LingerX desktop installation succeeded, but CLI setup in $INSTDIR\bin was incomplete; skipping user PATH update and deferring CLI wrapper reconciliation to next healthy startup."
+
+  cli_path_done:
+  ClearErrors
 SectionEnd
 
 ; Neither a silent install nor an update shows the finish page to start

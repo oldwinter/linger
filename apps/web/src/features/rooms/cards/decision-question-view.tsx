@@ -88,6 +88,7 @@ export function QuestionDecision(props: DecisionProps) {
           submitted: false,
         };
   const { answers, stepIndex, stepped, submitted } = activeFormState;
+  const composeNotifiedDecisionIdRef = useRef<string | null>(null);
   const pending = card.status === "pending";
   const questions: InteractionQuestion[] = card.question?.questions ?? [];
   const question = questions[stepIndex];
@@ -125,6 +126,19 @@ export function QuestionDecision(props: DecisionProps) {
             };
       return { ...base, ...updater(base), scopeKey: entityScopeKey };
     });
+  }
+
+  function notifyComposeIntent() {
+    if (
+      !pending ||
+      !canDecide ||
+      !props.onComposeIntent ||
+      composeNotifiedDecisionIdRef.current === card.decision_id
+    ) {
+      return;
+    }
+    composeNotifiedDecisionIdRef.current = card.decision_id;
+    props.onComposeIntent();
   }
 
   function goToStep(next: number) {
@@ -399,10 +413,14 @@ export function QuestionDecision(props: DecisionProps) {
                     }
                     onSelect={
                       canDecide
-                        ? () =>
-                            checkbox
-                              ? toggleCheckbox(activeQuestion, option.id)
-                              : writeAnswer(activeQuestion, option.id)
+                        ? () => {
+                            notifyComposeIntent();
+                            if (checkbox) {
+                              toggleCheckbox(activeQuestion, option.id);
+                            } else {
+                              writeAnswer(activeQuestion, option.id);
+                            }
+                          }
                         : undefined
                     }
                     selected={
@@ -419,8 +437,12 @@ export function QuestionDecision(props: DecisionProps) {
                     checkbox={checkbox}
                     disabled={submitting}
                     key={`${entityScopeKey}:${activeQuestion.id}`}
+                    onBeginWriting={notifyComposeIntent}
                     onConfirm={advanceOrSubmit}
-                    onWrite={(text) => writeAnswer(activeQuestion, text)}
+                    onWrite={(text) => {
+                      if (text.trim() !== "") notifyComposeIntent();
+                      writeAnswer(activeQuestion, text);
+                    }}
                     question={activeQuestion}
                     textareaRef={otherTextareaRef}
                     value={writtenAnswer(activeQuestion, value)}
@@ -465,6 +487,7 @@ export function QuestionDecision(props: DecisionProps) {
 function OtherRow({
   checkbox,
   disabled,
+  onBeginWriting,
   onConfirm,
   onWrite,
   question,
@@ -473,6 +496,7 @@ function OtherRow({
 }: {
   checkbox: boolean;
   disabled?: boolean;
+  onBeginWriting?: () => void;
   onConfirm: () => void;
   onWrite: (text: string) => void;
   question: InteractionQuestion;
@@ -489,7 +513,10 @@ function OtherRow({
       <button
         className="question-choice question-choice-other"
         disabled={disabled}
-        onClick={() => setWriting(true)}
+        onClick={() => {
+          onBeginWriting?.();
+          setWriting(true);
+        }}
         type="button"
       >
         <span

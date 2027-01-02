@@ -339,6 +339,7 @@ func run(args []string) (resultErr error) {
 	} else {
 		baseProviderEnvironment, bundledGitBashPath, toolsNodePath = applyToolInstallationProviderEnv(baseProviderEnvironment, toolInstallation, runtime.GOOS)
 	}
+	baseProviderEnvironment = withWindowsAgentDefaults(baseProviderEnvironment, runtime.GOOS)
 	var resolvedGitBashPath string
 	if runtime.GOOS == "windows" {
 		resolvedGitBashPath = localtools.ResolveWindowsGitBash(bundledGitBashPath, baseProviderEnvironment)
@@ -577,7 +578,10 @@ func run(args []string) (resultErr error) {
 		}
 		rawDiscovered = applyStartupAntigravityLKGCache(rawDiscovered, providerEnvironment, antigravityLKGCache)
 	}
-	discovered := shapeDiscovered(rawDiscovered, localPlugins.StartupSnapshot(context.Background()))
+	scanCtx, stopScan := context.WithCancel(context.Background())
+	defer stopScan()
+	pluginsScanned := startPluginScan(scanCtx, localPlugins, pluginScanWait)
+	discovered := shapeDiscovered(rawDiscovered, localPlugins.CurrentSnapshot())
 	if !standaloneGateway {
 		discovered.Diagnostics = provider.EnrichRuntimeDiagnostics(context.Background(), discovered.Diagnostics, provider.HealthTriggerStartup)
 	}
@@ -611,7 +615,10 @@ func run(args []string) (resultErr error) {
 			"instance_id", computer.AssistantWorkspacesInstanceID,
 			"adopted_count", adopted)
 	}
-	if err := views.UseSharedTaskStorage(lingercontext.LocalSharedTaskStorage(filepath.Join(computer.StateDirectory, "task-workspaces"))); err != nil {
+	if err := views.UseSharedTaskStorage(
+		lingercontext.LocalSharedTaskStorage(filepath.Join(computer.StateDirectory, "t")).
+			WithLegacyRoot(filepath.Join(computer.StateDirectory, "task-workspaces")),
+	); err != nil {
 		return err
 	}
 	localSkills, err := localskills.Open(localskills.Options{
@@ -1437,6 +1444,12 @@ func run(args []string) (resultErr error) {
 		fullSubsystemsWG.Add(1)
 		go func() {
 			defer fullSubsystemsWG.Done()
+			select {
+			case <-pluginsScanned:
+				signalPluginChange(pluginChanges)
+			case <-subCtx.Done():
+				return
+			}
 			monitorPlugins(subCtx, localPlugins, pluginRefresh, pluginChanges, refreshAllowed)
 		}()
 		fullSubsystemsWG.Add(1)
@@ -1687,6 +1700,7 @@ func run(args []string) (resultErr error) {
 		stopCancel()
 	}
 	cancel()
+	stopScan()
 	stopFullSubsystems()
 	monitorErrMu.Lock()
 	monitorErr := lastMonitorErr
@@ -2394,6 +2408,24 @@ const (
 	runtimeMonitorReadyRefreshInterval  = 15 * time.Minute
 )
 
+// pluginScanWait lets a normal start finish its plugin check before connecting.
+const pluginScanWait = 5 * time.Second
+
+// startPluginScan returns when the first plugin check ends or after wait. The
+// first check of a large package reads every file, which can take minutes, so a
+// slow one continues after the Computer connects. The channel closes at its end.
+func startPluginScan(ctx context.Context, manager *plugins.Manager, wait time.Duration) <-chan struct{} {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		manager.StartupSnapshot(ctx)
+	}()
+	select {
+	case <-done:
+	case <-time.After(wait):
+	}
+	return done
+}
 func signalPluginChange(ch chan<- struct{}) {
 	select {
 	case ch <- struct{}{}:
@@ -2968,6 +3000,22 @@ func withBundledPowerShellPath(env map[string]string, powerShellPath, goos strin
 	return withBundledWindowsRuntimeDir(env, powerShellPath, goos)
 }
 
+func hasEnvKeyFold(env map[string]string, name string) bool {
+	for key := range env {
+		if strings.EqualFold(key, name) {
+			return true
+		}
+	}
+	return false
+}
+
+func setEnvDefaultFold(env map[string]string, name, value string) {
+	if hasEnvKeyFold(env, name) {
+		return
+	}
+	env[name] = value
+}
+
 func setEnvFold(env map[string]string, name, value string) {
 	for key := range env {
 		if strings.EqualFold(key, name) {
@@ -2977,13 +3025,29 @@ func setEnvFold(env map[string]string, name, value string) {
 	env[name] = value
 }
 
-func withBundledGitBashPath(env map[string]string, gitBashPath, goos string) map[string]string {
-	if goos != "windows" || strings.TrimSpace(gitBashPath) == "" {
+func withWindowsAgentDefaults(env map[string]string, goos string) map[string]string {
+	if goos != "windows" {
 		return env
 	}
-	updated := withBundledWindowsRuntimeDir(env, gitBashPath, goos)
+	cloned := maps.Clone(env)
+	if cloned == nil {
+		cloned = make(map[string]string, len(localworkspace.WindowsAgentDefaultEnv))
+	}
+	for _, entry := range localworkspace.WindowsAgentDefaultEnv {
+		setEnvDefaultFold(cloned, entry.Key, entry.Value)
+	}
+	return cloned
+}
+
+func withBundledGitBashPath(env map[string]string, gitBashPath, goos string) map[string]string {
+	trimmedPath := strings.TrimSpace(gitBashPath)
+	if goos != "windows" || trimmedPath == "" {
+		return env
+	}
+	updated := withBundledWindowsRuntimeDir(env, trimmedPath, goos)
 	setEnvFold(updated, "MSYS_NO_PATHCONV", "1")
 	setEnvFold(updated, "MSYS2_ARG_CONV_EXCL", "*")
+	setEnvDefaultFold(updated, "CLAUDE_CODE_GIT_BASH_PATH", trimmedPath)
 	return updated
 }
 

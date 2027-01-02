@@ -21,6 +21,11 @@ func TestScriptEvidenceAttachesTheScriptACommandRuns(t *testing.T) {
 	if evidence := ScriptEvidence(fmt.Sprintf(`python3 "%s"`, filepath.Join(workspace, "send.py")), workspace); evidence == nil || evidence.Script == nil {
 		t.Fatalf("absolute path inside the workspace: %+v", evidence)
 	}
+	for _, command := range []string{"/opt/homebrew/opt/python@3.12/bin/python3 send.py", "$VENV/bin/python3 send.py"} {
+		if evidence := ScriptEvidence(command, workspace); evidence == nil || evidence.Script == nil {
+			t.Errorf("%s: %+v", command, evidence)
+		}
+	}
 }
 
 func TestScriptEvidenceHandlesPathsWithSpaces(t *testing.T) {

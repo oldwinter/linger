@@ -77,6 +77,7 @@ export const UNGATED_WELCOME_SERVICE_FEATURES: readonly WelcomeServiceFeature[] 
     "runtime_diagnostics_pending",
     "local_plugins",
     "local_plugin_setup",
+    "local_plugin_media",
     "mcp_diagnosis",
     "mcp_tools_baseline",
   ];

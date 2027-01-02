@@ -203,13 +203,13 @@ func (m *Manager) adoptRuntime(spec Spec, stage string) error {
 // stored grant to these contents. The rest must still be what the owner reviewed.
 func (m *Manager) acceptRuntime(state storedState, spec Spec, reviewed string) error {
 	installed := Spec{ID: spec.ID, sourcePath: spec.sourcePath}
-	if err := installed.verifyPackage(Spec{}, packageCheck{}, false); err != nil {
+	if err := installed.verifyPackage(context.Background(), Spec{}, packageCheck{}, false); err != nil {
 		return errors.New(unverifiablePackageMessage)
 	}
 	if current, err := hashTree(spec.sourcePath, installationContents); err != nil || current != reviewed {
 		return errors.New(changedPackageMessage)
 	}
-	official := officialPackage(spec.sourcePath)
+	official := packageMarketplace(spec.sourcePath) == officialMarketplace
 	entry, hasEntry := state.Plugins[spec.ID]
 	storeUpdated := false
 	if spec.fingerprint != "" && entry.Fingerprint == spec.fingerprint {

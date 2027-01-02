@@ -44,7 +44,7 @@ and aliases.
   memory-state/
     evidence/<date>/sessions/            # raw material and collection checkpoints
     raw/                                # index snapshots
-    single-character-reports.json       # one-time migration, empty object when complete
+    single-character-reports-v2.json    # one-time migration, empty object when complete
     user-memory-projection/              # publication receipt and staging for me/memory.md
 ```
 
@@ -119,8 +119,12 @@ requires at least two non-whitespace characters in the description.
 
 On the first startup with a model provider, Memory checks each subject's
 legacy `linger-memory/1` reports once in the background. Only exact generated
-files with single-character prose throughout and at least two affected body
-fields qualify. Memory saves the matching paths and hashes before generation.
+files with single-character prose throughout qualify. Lists may be empty.
+Daily requires a single-character title and description, Weekly a single-character
+description and work intensity. Memory saves matching paths and hashes before
+generation. The v2 inventory triggers one scan even if the earlier
+`single-character-reports.json` was complete. It skips pending files whose
+contents changed since that scan.
 An empty inventory marks completion, including when nothing matched.
 Later starts only retry outstanding entries. If the Computer is still
 offline at startup, Memory allows it 30 seconds to connect before the first
@@ -235,9 +239,11 @@ Core configuration:
   Room message, Memory prepends the missing timestamp, author and message metadata only to the extraction
   input. Within an attachment, only the attachment heading is restored, including after internal Markdown
   headings. Attachment chunks keep the upload time and have no stored speaker. The document can identify
-  its own speaker in the fact text. Both extraction and storage use the first non-whitespace character
-  of the relevant chunk to locate the enclosing header. Room Raw escapes literal attachment markers in
-  message and document bodies. Identical pending windows with conflicting headers get no prefix.
+  its own speaker in the fact text. Extraction uses the first non-whitespace character of a chunk to locate
+  its enclosing header. When a Room chunk spans multiple messages or attachments, storage matches each fact
+  against the section bodies. Attachment filenames do not count toward the preceding message's score.
+  Room Raw escapes literal attachment markers in message and document bodies. Identical pending windows
+  with conflicting headers get no prefix.
   Restored headers do not affect chunk boundaries, window content hashes or cached extractions.
   For speech, the extractor names the speaker
   in the fact text and preserves questions, guesses, confirmations and corrections. An assistant's guess can
@@ -266,6 +272,9 @@ Core configuration:
   with recall. Windows are recorded by content hash in `memory_index.session_fact_windows`, so only new or changed
   windows are extracted and failed windows retry on the next sync; facts of unchanged windows are rebound to the
   Chunk with the same content in the new Raw version.
+  For a new Room fact whose Chunk holds several messages, the message body sharing the most distinct fact
+  terms supplies its mention time and speaker. A tie keeps the earliest message. The read handle still names
+  the whole Chunk.
 - Fact recall: a Raw Chunk query opens a separate fact channel that recalls facts by keyword (the query's words
   merged with `alternates`); with an event time window, facts inside the window that match the keywords get a second
   vote, fused by RRF, and the response returns at most 30 `facts` at the top level. Without keyword matches it

@@ -1057,10 +1057,9 @@ export class RunnerGateway
   }
 
   exchangeChannel(
-    command: LocalPluginConfigureCommand,
-    request: Parameters<RunnerLocalCapabilities["exchangeChannel"]>[1],
+    ...exchange: Parameters<RunnerLocalCapabilities["exchangeChannel"]>
   ) {
-    return this.#capabilities.exchangeChannel(command, request);
+    return this.#capabilities.exchangeChannel(...exchange);
   }
 
   async configurePlugin(command: LocalPluginConfigureCommand) {

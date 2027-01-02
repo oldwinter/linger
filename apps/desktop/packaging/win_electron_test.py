@@ -34,8 +34,12 @@ class WindowsElectronPackagingTest(unittest.TestCase):
             encoding="utf-8",
         )
         daemon = desktop / "daemon.exe"
+        win_launcher = desktop / "linger-win-launcher.exe"
+        win_cli_shim = desktop / "linger-cli-shim.exe"
         teamhub = desktop / "teamhub.exe"
         daemon.write_bytes(b"daemon")
+        win_launcher.write_bytes(b"launcher")
+        win_cli_shim.write_bytes(b"cli-shim")
         teamhub.write_bytes(b"teamhub")
         entry = desktop / self.win.ELECTRON_MAIN
         entry.parent.mkdir(parents=True)
@@ -43,6 +47,8 @@ class WindowsElectronPackagingTest(unittest.TestCase):
         with (
             patch.object(self.win, "DESKTOP", str(desktop)),
             patch.object(self.win, "DAEMON", str(daemon)),
+            patch.object(self.win, "WIN_LAUNCHER", str(win_launcher)),
+            patch.object(self.win, "WIN_CLI_SHIM", str(win_cli_shim)),
             patch.object(self.win, "TEAMHUB_LAUNCHER", str(teamhub)),
             patch.object(sys, "argv", ["package.py", "--out", str(out)]),
             patch.object(self.win, "check_teamhub"),

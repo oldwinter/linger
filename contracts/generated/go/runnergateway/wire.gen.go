@@ -4651,6 +4651,7 @@ func (PluginDiagnostic) RequiredFields() []string {
 // PluginInventory mirrors the PluginInventory schema shape.
 type PluginInventory struct {
 	Plugins         []PluginDiagnostic `json:"plugins"`
+	MediaDownload   *bool              `json:"media_download,omitempty"`
 	AllowUnverified bool               `json:"allow_unverified"`
 }
 
@@ -6351,9 +6352,11 @@ type PluginChannelRequest struct {
 	Text       string `json:"text,omitempty"`
 	DeliveryID string `json:"delivery_id,omitempty"`
 	VerifyCode string `json:"verify_code,omitempty"`
+	Language   string `json:"language,omitempty"`
 	Filename   string `json:"filename,omitempty"`
 	MediaType  string `json:"media_type,omitempty"`
 	DataBase64 string `json:"data_base64,omitempty"`
+	DataSHA256 string `json:"data_sha256,omitempty"`
 	Active     *bool  `json:"active,omitempty"`
 }
 
@@ -6487,9 +6490,13 @@ type PluginChannelResult struct {
 	State      string                  `json:"state"`
 	Qr         string                  `json:"qr,omitempty"`
 	Peer       string                  `json:"peer,omitempty"`
+	Account    string                  `json:"account,omitempty"`
 	Cursor     string                  `json:"cursor,omitempty"`
 	ExternalID string                  `json:"external_id,omitempty"`
 	Text       string                  `json:"text,omitempty"`
+	Filename   string                  `json:"filename,omitempty"`
+	MediaType  string                  `json:"media_type,omitempty"`
+	DataBase64 string                  `json:"data_base64,omitempty"`
 	Challenge  *PluginChannelChallenge `json:"challenge,omitempty"`
 }
 

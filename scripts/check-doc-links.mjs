@@ -113,16 +113,32 @@ function headingSlug(value) {
     .trim()
     .toLowerCase()
     .replace(/[^\p{L}\p{N}\s-]/gu, "")
-    .replace(/\s+/g, "-");
+    .replace(/\s/g, "-");
 }
 
 /** GitHub-style anchors of every ATX heading in one Markdown document. */
 export function headingAnchors(markdown) {
-  return new Set(
-    [...stripFencedCode(markdown).matchAll(/^#{1,6}\s+(.+?)\s*#*\s*$/gm)].map(
-      (match) => headingSlug(match[1]),
-    ),
-  );
+  const anchors = new Set();
+  const nextSuffix = new Map();
+  for (const match of stripFencedCode(markdown).matchAll(
+    /^#{1,6}\s+(.+?)\s*#*\s*$/gm,
+  )) {
+    const slug = headingSlug(match[1]);
+    let anchor = slug;
+    let suffix = nextSuffix.get(slug) ?? 1;
+    while (anchors.has(anchor)) anchor = `${slug}-${suffix++}`;
+    nextSuffix.set(slug, suffix);
+    anchors.add(anchor);
+  }
+  return anchors;
+}
+
+function hasAnchor(headings, fragment) {
+  try {
+    return headings.has(decodeURIComponent(fragment).toLowerCase());
+  } catch {
+    return false;
+  }
 }
 
 function readAnchors(file) {
@@ -135,7 +151,7 @@ function readAnchors(file) {
 
 /**
  * Returns the local link targets of one Markdown document that do not resolve,
- * including a fragment that names no heading of a linked Markdown file.
+ * including missing headings in this document or another Markdown file.
  * `exists` and `anchors` receive an absolute path.
  */
 export function findBrokenLinks(
@@ -145,14 +161,21 @@ export function findBrokenLinks(
 ) {
   const text = stripInlineCode(stripFencedCode(markdown));
   const broken = [];
+  let localAnchors;
   for (const match of text.matchAll(linkPattern)) {
     const target = match[1];
     if (
       /^[a-z][a-z0-9+.-]*:/i.test(target) ||
-      target.startsWith("#") ||
       target.startsWith("<") ||
       /[<{$]/.test(target)
     ) {
+      continue;
+    }
+    if (target.startsWith("#")) {
+      const fragment = target.slice(1);
+      if (!fragment) continue;
+      localAnchors ??= headingAnchors(markdown);
+      if (!hasAnchor(localAnchors, fragment)) broken.push(target);
       continue;
     }
     const withoutSuffix = target.replace(/[#?].*$/s, "");
@@ -173,14 +196,7 @@ export function findBrokenLinks(
     }
     const fragment = /#([^?]*)/.exec(target)?.[1];
     if (!fragment || !resolved.toLowerCase().endsWith(".md")) continue;
-    let anchor;
-    try {
-      anchor = decodeURIComponent(fragment).toLowerCase();
-    } catch {
-      broken.push(target);
-      continue;
-    }
-    if (!anchors(resolved).has(anchor)) broken.push(target);
+    if (!hasAnchor(anchors(resolved), fragment)) broken.push(target);
   }
   return broken;
 }

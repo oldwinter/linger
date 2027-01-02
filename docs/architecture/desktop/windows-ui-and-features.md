@@ -33,6 +33,69 @@
   `linger-url-preview:<id>`. When that frame's final response refuses
   framing, the window sends `preview.frame-refused`, and the panel offers
   the system browser instead.
+- HTML Document previews in the sidebar and document detail surface use a
+  dedicated isolated `WebContentsView` host (`src/main/artifact-preview-views.ts`
+  for IPC/lifecycle coordination, `src/main/artifact-preview-session.ts` for
+  isolated session/network/permission/teardown control,
+  `src/main/artifact-preview-proxy.ts`, `src/main/artifact-preview-upgrade.ts`,
+  `src/main/artifact-preview-pac.ts`, and `src/main/artifact-preview-upstream.ts`
+  for dual-branch 4-port scheme-separated loopback SSRF & upstream system-proxy
+  HTTP/CONNECT/Upgrade/SOCKS proxying, `src/main/artifact-preview-wiring.ts`
+  for WebContents event and fullscreen wiring,
+  `src/main/artifact-preview-types.ts` for shared host/preview types,
+  `src/main/artifact-preview-policy.ts` for pure SSRF/DNS/IP/permission policy,
+  and `artifactPreview` in the preload API) where each open preview receives
+  its own ephemeral in-memory Electron session partition
+  (`linger-artifact-<nonce>`, `sandbox: true`, `contextIsolation: true`,
+  `nodeIntegration: false`, no preload). This replaces restricted `<iframe>`
+  embedding for HTTP(S) `/v0/document-previews/` URLs while preventing
+  cross-document storage leakage on the shared preview origin and remaining
+  physically isolated from both Linger's `defaultSession` and
+  `persist:linger-preview`: `webRequest.onBeforeRequest` composes
+  `checkDesktopSessionUrl()` (failing closed with `blocked_by_airgap` in
+  Air-Gapped Mode) and cancels disallowed schemes (`file:`, `app:`,
+  `devtools:`), Linger's main origin, and literal or alternate numeric
+  loopback/private/link-local/unspecified/benchmark (`198.18.0.0/15`) IPv4/IPv6
+  addresses synchronously, while `session.setProxy(electronProxyConfig(previewOrigin))`
+  installs an inline `data:` PAC script (`mode: "pac_script"`) that returns
+  `DIRECT` strictly for the active `previewOrigin` and routes `http://`,
+  `https://`, `ws://`, and `wss://` to four dedicated scheme-pinned loopback
+  listeners in `ArtifactPreviewProxy` (which also fails closed immediately and
+  retires in-flight connections/tunnels synchronously via `setAirgapSuspended()`
+  when Air-Gapped Mode turns on). On every route (both direct `DIRECT`/`NO_PROXY`
+  and explicit upstream proxies `HTTP`, `HTTPS`, `SOCKS5`, `SOCKS4/4a`), the
+  proxy enforces strict local SSRF validation without Clash/Surge Fake-IP
+  (`198.18.0.0/15`) proxy delegation: it resolves every hostname locally once
+  (`dns.lookup(..., { all: true })`, fail-closed on lookup errors/timeouts),
+  unconditionally rejects all non-public ranges including `198.18.0.0/15`, and
+  pins the validated public IP on both direct dials (plus re-verifying
+  `socket.remoteAddress` on connect) and explicit upstream proxy forwards
+  (preserving `Host` / TLS SNI) so SSRF enforcement is never delegated to an
+  upstream proxy; external-link navigation (`isSafeExternalLink`) enforces
+  Air-Gap and the same strict local DNS SSRF validation before `openExternal`,
+  approved local preview origin discovery (`document-preview.env`, active only
+  when `localServer.ownsWindow()` is true) fails closed if unreadable, and
+  remote deployments verify isolated `DocumentPreviewPublicOrigin` directly
+  against the trusted `serverUrl` while rejecting protocol downgrades and
+  client-loopback origins from non-loopback servers; navigation stays inside the
+  preview session root while safe external links and `window.open` launch in the
+  OS browser; `<a download>` and Blob exports route through `will-download` into
+  the OS Downloads folder; ergonomic capabilities (`fullscreen`, `pointerLock`,
+  `clipboard-sanitized-write`, `mediaKeySystem`) are allowed for the active
+  main-frame document while hardware and privacy requests (`camera`,
+  `microphone`, `screen`, `geolocation`, `notifications`, `clipboard-read`,
+  `midi`) are bound strictly to the requesting main frame and document URL,
+  require an explicit per-preview user confirmation dialog (macOS camera
+  entitlement `com.apple.security.device.camera` and `NSCameraUsageDescription`
+  remain intentionally disabled in LingerX packaging), and are revoked on
+  sibling navigation, file/tab switch, close-to-tray window hide, or close.
+  Sidebar HTML previews layer a single shared transparent zero-preload
+  `WebContentsView` hover pill (`src/main/artifact-preview-overlay.ts` and
+  `src/main/artifact-preview-overlay-html.ts`, `artifactPreview.setOverlay` /
+  `artifactPreview.onAction` in the preload API), and screen-sharing
+  (`getDisplayMedia`) uses an isolated thumbnail picker window
+  (`src/main/artifact-screen-picker.ts`, coordinated by
+  `ArtifactScreenPickerController`).
 
 - `src/main/modules.ts`: `Module` interface, typed bus and the host that starts
   modules in dependency layers and stops them in reverse.

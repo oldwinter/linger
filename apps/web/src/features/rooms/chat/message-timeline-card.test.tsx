@@ -761,14 +761,14 @@ describe("Room Message timeline cards", () => {
       "schedule.xlsx",
       "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
       "spreadsheet",
-      true,
+      "XLSX",
     ],
-    ["Legacy", "report", "application/vnd.ms-excel", "spreadsheet", true],
-    ["Budget.xlsx", "budget.csv", "text/csv", "spreadsheet", false],
-    ["board.xlsx", "board.pdf", "application/pdf", "pdf", false],
+    ["Legacy", "report", "application/vnd.ms-excel", "spreadsheet", "XLS"],
+    ["Budget.xlsx", "budget.csv", "text/csv", "spreadsheet", "CSV"],
+    ["board.xlsx", "board.pdf", "application/pdf", "pdf", "PDF"],
   ])(
     "keeps the source icon after a rename to %s",
-    async (title, filename, mediaType, kind, excel) => {
+    async (title, filename, mediaType, kind, extBadge) => {
       const message = ordinaryAgentMessage();
       message.segments = [
         {
@@ -793,9 +793,7 @@ describe("Room Message timeline cards", () => {
           "[data-message-file-item] [data-kind]",
         );
         expect(icon).toHaveAttribute("data-kind", kind);
-        expect(
-          Boolean(icon?.querySelector('img[src="/card-logos/excel.svg"]')),
-        ).toBe(excel);
+        expect(icon).toHaveAttribute("data-ext", extBadge);
       });
     },
   );
@@ -3238,6 +3236,47 @@ describe("Room Message timeline cards", () => {
       runtimeActivityFinishedRecord("8", "wait", "succeeded"),
     );
     expect(queueKeys()).toEqual(["read:0"]);
+  });
+
+  it("omits failed and canceled composition phases from the chat status line while keeping succeeded live handoff", () => {
+    const viewFor = (records: TeamHubRuntimePresentationEventRecord[]) =>
+      buildRuntimeTimelineViews({
+        cache: new Map(),
+        runStatuses: [runStatus()],
+        runtimePresentationEventsByRunStatusId: { "run-status-1": records },
+        t: translate,
+      })[0];
+
+    for (const outcome of ["failed", "canceled"] as const) {
+      const settled = viewFor([
+        runtimeActivityStartedRecord(
+          "1",
+          "phase-edit",
+          "tool",
+          "compose_file_change",
+        ),
+        runtimeActivityFinishedRecord("2", "phase-edit", outcome),
+      ]);
+      expect(settled?.lineQueue).toBeUndefined();
+      expect(settled?.line).toMatchObject({ tone: "live", text: "Working" });
+    }
+
+    const succeededHandoff = viewFor([
+      runtimeActivityStartedRecord(
+        "1",
+        "phase-edit",
+        "tool",
+        "compose_file_change",
+      ),
+      runtimeActivityFinishedRecord("2", "phase-edit", "succeeded"),
+    ]);
+    expect(succeededHandoff?.lineQueue?.map((item) => item.key)).toEqual([
+      "phase-edit:0",
+    ]);
+    expect(succeededHandoff?.line).toMatchObject({
+      tone: "live",
+      text: "Preparing file edit",
+    });
   });
 
   it("prioritizes a pending review over recovery and a response over stale thinking", () => {

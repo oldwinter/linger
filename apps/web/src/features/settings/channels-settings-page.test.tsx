@@ -57,7 +57,7 @@ describe("ChannelsSettingsPage", () => {
     ["", "online", "bound"],
     ["?open=plugin.demo.chat&computer=other", "online", "other"],
   ])(
-    "selects a live target for %s with a %s binding",
+    "turns a paused channel on for %s with its Computer %s",
     async (query, status, expected) => {
       const channel = (id: string) => ({
         id,
@@ -90,6 +90,7 @@ describe("ChannelsSettingsPage", () => {
             provider: "plugin.demo.chat",
           },
         })),
+        PATCH: vi.fn(async () => ({ data: {} })),
       };
       renderPage(api, "/t/test/settings/channels" + query, [
         {
@@ -108,13 +109,28 @@ describe("ChannelsSettingsPage", () => {
         await screen.findByRole("switch", { name: "Use separate" }),
       ).toBeEnabled();
       fireEvent.click(screen.getByRole("switch", { name: "Use demo" }));
+      if (expected === "bound") {
+        // The Computer decides whether an updated plugin keeps its login.
+        await waitFor(() =>
+          expect(api.PATCH).toHaveBeenCalledWith("/v0/channels/{provider}", {
+            params: { path: { provider: "plugin.demo.chat" } },
+            body: { enabled: true },
+          }),
+        );
+        expect(api.POST).not.toHaveBeenCalled();
+        return;
+      }
       await waitFor(() =>
         expect(api.POST).toHaveBeenCalledWith(
           "/v0/channels/{provider}/pairings",
           expect.objectContaining({
             params: {
               path: { provider: "plugin.demo.chat" },
-              query: { computer_id: expected, fingerprint: "demo-fp" },
+              query: {
+                computer_id: expected,
+                fingerprint: "demo-fp",
+                language: "en",
+              },
             },
           }),
         ),
@@ -403,6 +419,7 @@ describe("ChannelsSettingsPage", () => {
               provider: "wechat",
               enabled,
               runtime_status: enabled ? "connected" : "disconnected",
+              linked_account_id: "bot_9@im.bot",
               remote_user_id: "u_123@im.wechat",
             },
           ],
@@ -435,6 +452,14 @@ describe("ChannelsSettingsPage", () => {
     })[0]!;
     fireEvent.click(expand);
     expect(expand).toHaveAttribute("aria-expanded", "true");
+    expect(expand).toHaveTextContent("bot_9@im.bot");
+    for (const [label, id] of [
+      ["Another Me's account", "bot_9@im.bot"],
+      ["Only accepts messages from", "u_123@im.wechat"],
+    ])
+      expect(screen.getByText(label!).nextElementSibling).toHaveTextContent(
+        id!,
+      );
 
     fireEvent.click(screen.getByRole("button", { name: "Disconnect" }));
     fireEvent.click(screen.getByRole("button", { name: "Disconnect channel" }));
@@ -452,7 +477,7 @@ describe("ChannelsSettingsPage", () => {
       }),
     );
     // Paused WeChat collapses on toggle-off but keeps its expand trigger so
-    // Account ID, Reconnect, and Disconnect remain accessible while paused.
+    // the accounts, Reconnect, and Disconnect remain accessible while paused.
     await waitFor(() =>
       expect(
         screen.getAllByRole("button", { name: /WeChat/i, expanded: false }),

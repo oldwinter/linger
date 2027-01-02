@@ -196,6 +196,45 @@ request. The Live route must not retry it again, with or without tools.
   (`onBeforeClear` / `onBeforeSessionClear`, only when clearing), fences compaction
   writes with `epoch` and Meta `expected_session_revision`, and resets atomically
   when the native Runtime Session is cleared.
+- Append-only prompt delivery watermarks: `<user-memory>` / `<user-memory-update>`
+  and `<context-resources>` / `<context-resources-update>` (per-user connected
+  apps, connectable apps, `<connected-app-sources>`, and saved web search
+  backends) stay out of `developerInstructions` (`messages[0]`) and are
+  delivered through `prepareInput` so `messages[0]` remains byte-identical
+  across sleep/reactivation and live resource changes do not recycle the active
+  Runtime. `parseAgentEffectiveResources` prefers `runtime_effective_sha256`
+  (covering only Skills and deployment-level `connected_apps`) when present and
+  falls back to legacy `effective_sha256` against older TeamHub builds; TeamHub
+  keeps legacy `effective_sha256` folding per-user app keys and web search
+  backends for rolling-deploy and rollback compatibility with older Agent
+  Services. Ordinary Meta Contexts check `effectiveSha256` and refresh
+  `ContextResourcesTracker` on both activation and `prepareNextRun`;
+  `alter_ego` Task Contexts refresh `ContextResourcesTracker` on activation and
+  each `prepareNextRun` without Skill-digest Runtime replacement (frozen Task
+  Skills stay fixed for the activation); `document` Contexts skip
+  `<context-resources>` and add no `prepareNextRun` resource read.
+  `PromptDeliveryCoordinator` (`agent-features/prompt-delivery.ts`, composing
+  `prompt-delivery-ledger.ts` and `prompt-delivery-store.ts` over the shared
+  CAS queue in `context-state-store.ts` also used by `context-restart`) shares
+  one per-Context 3-state (`absent` / `confirmed(sha)` / `resend_required`)
+  watermark slot across `user-memory-update` and `context-instructions`,
+  hydrating synchronously from `agent_execution_contexts.prompt_delivery_state`
+  and `last_claimed_run_id` (zero added round trips on
+  `user message -> provider_ready`), hydrating cleanly as `absent` when
+  `session_revision === "0"`, trusting persisted SHA-256 digests on resume only
+  when `prompt_delivery_state.confirmed_run_id` matches `last_claimed_run_id`,
+  coalescing terminal promotions, `confirmed_run_id` advancement, and
+  ambiguous-failure / uncertain-steer resend markers into one async
+  `POST /v0/agent-runtime/contexts/prompt-delivery` write fenced by `epoch` and
+  `expected_session_revision`, confirming durable `*_resend_required: true`
+  markers before idle maintenance compaction inside `RunLoop.compactSession`'s
+  `#maintenance` lock via `prepareMaintenance`, retaining durable
+  `*_resend_required: true` across both completed idle maintenance compaction
+  and successful in-run / pre-start compaction (resetting to `absent`/`NULL`
+  only on `onSessionCleared`), marking active Run offers `compacted` on
+  `succeeded` in-run compaction, and marking active Run offers `uncertain`
+  alongside held-channel `resend_required` escalation on `canceled` or unclosed
+  compactions.
 
 ## Structure
 

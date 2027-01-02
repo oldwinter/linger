@@ -38,11 +38,13 @@ var allowedWindowsConsoleSpawns = map[string]string{
 	// the caller's console when run in a terminal and inherit the parent's
 	// windowless console when invoked by the Daemon or Desktop.
 	"cmd/linger-computer-launcher/main.go:runWithIO":            "CLI passthrough launcher keeps caller console for interactive commands",
+	"cmd/linger-cli-shim/main.go:executeCliDaemon":              "CLI passthrough shim keeps caller console for versioned linger/lingerx commands",
 	"cmd/linger-teamhub-launcher/main.go:run":                   "CLI passthrough launcher keeps caller console inside kill-on-close Job",
 	"cmd/linger-pi-launcher/main.go:run":                        "CLI passthrough launcher keeps caller console inside kill-on-close Job",
 	"internal/computercli/runtime_login.go:executeRuntimeLogin": "Interactive runtime sign-in intentionally uses process.PrepareForeground",
 
 	// Visible GUI application and browser launches must not hide their GUI windows.
+	"cmd/linger-win-launcher/launch_windows.go:executeDetachedGUIPlan":             "Launches Electron GUI app-<version>\\Linger.exe detached without hiding its main window",
 	"internal/platform/winupdate/apply_windows.go:launchDetached":                  "Relaunches Electron GUI Linger.exe detached without hiding its main window",
 	"internal/platform/browser/open.go:Open":                                       "Opens the user's visible browser (open/xdg-open on POSIX, GUI rundll32.exe on Windows)",
 	"internal/lingercli/cmd_open.go:openExternalURI":                               "Opens a visible linger:// or lingerx:// URI via process.RunWindowed",

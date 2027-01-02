@@ -5,10 +5,17 @@ import {
   seedRoomUpload,
   seedUploadedDocument,
 } from "@/test/document-scenarios";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import { StrictMode } from "react";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { setThemePreference } from "@/app/theme";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import type { TeamHubDocumentPreviewSession } from "@/features/teamhub/teamhub-types";
@@ -23,7 +30,19 @@ import {
   clearHtmlViewportPreferences,
   readHtmlViewportPreset,
 } from "@/features/rooms/files/html-artifact-workbench-lingerx/html-viewport-preference";
-import { DocumentVersionPreview } from "./document-version-preview";
+import {
+  DocumentVersionPreview,
+  type DocumentSidebarHtmlActions,
+} from "./document-version-preview";
+import {
+  resetDesktopArtifactFileStoreForTests,
+  type DesktopArtifactFilesApi,
+} from "../files/desktop-artifact-files";
+import type {
+  DesktopArtifactPreviewApi,
+  DesktopArtifactPreviewOverlaySpec,
+  DesktopArtifactPreviewState,
+} from "../files/native-artifact-preview";
 import { rememberUploadedImage } from "../files/uploaded-image-preview";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 
@@ -496,6 +515,293 @@ describe("Document Version media preview", () => {
       expect.objectContaining({ size: initialVersion.size_bytes }),
     );
     view.unmount();
+  });
+});
+
+describe("DocumentVersionPreview sidebar HTML actions and desktop overlay", () => {
+  afterEach(() => {
+    setThemePreference("light");
+    resetDesktopArtifactFileStoreForTests();
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  function makeSidebarActions(
+    overrides: Partial<DocumentSidebarHtmlActions> = {},
+  ): DocumentSidebarHtmlActions {
+    return {
+      busy: false,
+      canDelete: true,
+      canDuplicate: true,
+      canExport: true,
+      canRename: true,
+      onCopyLink: vi.fn(),
+      onDelete: vi.fn(),
+      onDuplicate: vi.fn(),
+      onExport: vi.fn(),
+      onOpenDocument: vi.fn(),
+      onRename: vi.fn(),
+      onShowHistory: vi.fn(),
+      openDocumentHref: "/t/t1/documents/doc-1",
+      ...overrides,
+    };
+  }
+
+  function stubDesktopBridge(
+    options: {
+      downloadResult?: Awaited<
+        ReturnType<DesktopArtifactFilesApi["downloadFile"]>
+      >;
+    } = {},
+  ) {
+    let stateListener:
+      | ((id: string, state: DesktopArtifactPreviewState) => void)
+      | undefined;
+    let actionListener: ((id: string, actionId: string) => void) | undefined;
+    const setOverlay = vi.fn(
+      async (_id: string, _spec: DesktopArtifactPreviewOverlaySpec | null) =>
+        undefined,
+    );
+    const artifactPreview: DesktopArtifactPreviewApi = {
+      open: vi.fn(async () => ({ status: "opened" as const })),
+      place: vi.fn(async () => undefined),
+      hide: vi.fn(async () => undefined),
+      reload: vi.fn(async () => undefined),
+      close: vi.fn(async () => undefined),
+      setOverlay,
+      onState: vi.fn((cb) => {
+        stateListener = cb;
+        return () => {
+          stateListener = undefined;
+        };
+      }),
+      onAction: vi.fn((cb) => {
+        actionListener = cb;
+        return () => {
+          actionListener = undefined;
+        };
+      }),
+    };
+    const artifactFiles: DesktopArtifactFilesApi = {
+      openWithDefaultApp: vi.fn(async () => ({
+        ok: true as const,
+        path: "/tmp/page.html",
+      })),
+      downloadFile: vi.fn(
+        async () =>
+          options.downloadResult ?? {
+            ok: true as const,
+            path: "/tmp/page.html",
+            sizeBytes: 128,
+          },
+      ),
+      revealInFolder: vi.fn(async () => ({
+        ok: true as const,
+        path: "/tmp/page.html",
+      })),
+    };
+    vi.stubGlobal("lingerDesktop", {
+      platform: "darwin",
+      artifactPreview,
+      artifactFiles,
+    });
+    return {
+      artifactPreview,
+      artifactFiles,
+      setOverlay,
+      emitState: (id: string, state: DesktopArtifactPreviewState) =>
+        stateListener?.(id, state),
+      emitAction: (id: string, actionId: string) =>
+        actionListener?.(id, actionId),
+    };
+  }
+
+  it("keeps floating document actions and offers Download alongside Retry when sidebar HTML preview fails", async () => {
+    const { runtime } = await mediaDocument("sidebar-html-error");
+    const htmlDoc = await seedRoomUpload(runtime, "sidebar-html-error", {
+      file: new File(["<h1>Hi</h1>"], "report.html", { type: "text/html" }),
+      representationFormat: "html",
+    });
+    runtime.server.on(
+      "POST",
+      "/v0/document-versions/{documentVersionId}/preview-sessions",
+      () =>
+        teamHubErrorResponse(500, "INTERNAL", "Preview service unavailable"),
+    );
+    const actions = makeSidebarActions();
+
+    render(
+      <DocumentVersionPreview
+        client={runtime.client}
+        document={htmlDoc}
+        sidebarHtmlActions={actions}
+      />,
+    );
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Preview service unavailable",
+    );
+    expect(screen.getByRole("button", { name: "Retry preview" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "Download" })).toBeVisible();
+    expect(
+      document.querySelector('[data-preview-sidebar-actions="floating"]'),
+    ).not.toBeNull();
+    expect(screen.getByRole("link", { name: "Open document" })).toHaveAttribute(
+      "href",
+      actions.openDocumentHref,
+    );
+    expect(
+      screen.getByRole("button", { name: "More Document actions" }),
+    ).toBeVisible();
+  });
+
+  it("keeps floating document actions on oversized download-only sidebar HTML documents", async () => {
+    const { runtime } = await mediaDocument("sidebar-html-oversized");
+    const htmlDoc = await seedRoomUpload(runtime, "sidebar-html-oversized", {
+      file: new File(["<h1>Huge</h1>"], "huge.html", { type: "text/html" }),
+      representationFormat: "html",
+    });
+    const version = documentSeeds(runtime).versions.get(
+      htmlDoc.current_version!.id,
+    )!;
+    version.size_bytes = 100 * 1024 * 1024;
+    const actions = makeSidebarActions();
+
+    render(
+      <DocumentVersionPreview
+        client={runtime.client}
+        document={htmlDoc}
+        sidebarHtmlActions={actions}
+      />,
+    );
+
+    expect(
+      await screen.findByRole("button", { name: "Download" }),
+    ).toBeVisible();
+    expect(
+      document.querySelector('[data-preview-sidebar-actions="floating"]'),
+    ).not.toBeNull();
+    expect(
+      screen.getByRole("button", { name: "More Document actions" }),
+    ).toBeVisible();
+  });
+
+  it("gates desktop overlay Download and Open with default app on canExport", async () => {
+    const { runtime } = await mediaDocument("sidebar-html-no-export");
+    const htmlDoc = await seedRoomUpload(runtime, "sidebar-html-no-export", {
+      file: new File(["<h1>Locked</h1>"], "locked.html", { type: "text/html" }),
+      representationFormat: "html",
+    });
+    runtime.server.on(
+      "POST",
+      "/v0/document-versions/{documentVersionId}/preview-sessions",
+      () => ({
+        expires_at: "2026-09-07T12:00:00Z",
+        preview_url:
+          "http://127.0.0.1:7799/v0/document-previews/tok-locked/locked.html",
+      }),
+    );
+    const { artifactPreview, artifactFiles, setOverlay, emitAction } =
+      stubDesktopBridge();
+    const actions = makeSidebarActions({ canExport: false });
+
+    render(
+      <DocumentVersionPreview
+        client={runtime.client}
+        document={htmlDoc}
+        sidebarHtmlActions={actions}
+      />,
+    );
+
+    expect(
+      await screen.findByTestId("html-artifact-workbench"),
+    ).toBeInTheDocument();
+    expect(artifactPreview.open).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByTestId("html-workbench-switch-native"));
+
+    await waitFor(() => expect(artifactPreview.open).toHaveBeenCalled());
+    const { id } = vi.mocked(artifactPreview.open).mock.calls[0]![0];
+    await waitFor(() => expect(setOverlay).toHaveBeenCalled());
+    const lastSpec = vi.mocked(setOverlay).mock.calls.at(-1)?.[1];
+    expect(lastSpec).not.toBeNull();
+    expect(lastSpec?.buttons.map((b) => b.id)).toEqual([]);
+
+    act(() => {
+      emitAction(id, "download");
+      emitAction(id, "open-default");
+    });
+    expect(artifactFiles.downloadFile).not.toHaveBeenCalled();
+    expect(artifactFiles.openWithDefaultApp).not.toHaveBeenCalled();
+    expect(actions.onExport).not.toHaveBeenCalled();
+  });
+
+  it("shows desktop download error banner with Retry and keeps overlay visible on failure", async () => {
+    const { runtime } = await mediaDocument("sidebar-html-dl-error");
+    const htmlDoc = await seedRoomUpload(runtime, "sidebar-html-dl-error", {
+      file: new File(["<h1>Report</h1>"], "report.html", { type: "text/html" }),
+      representationFormat: "html",
+    });
+    runtime.server.on(
+      "POST",
+      "/v0/document-versions/{documentVersionId}/preview-sessions",
+      () => ({
+        expires_at: "2026-09-07T12:00:00Z",
+        preview_url:
+          "http://127.0.0.1:7799/v0/document-previews/tok-report/report.html",
+      }),
+    );
+    const { artifactPreview, artifactFiles, setOverlay, emitAction } =
+      stubDesktopBridge({
+        downloadResult: {
+          ok: false,
+          code: "DOWNLOAD_FAILED",
+          message: "Disk full",
+        },
+      });
+    const actions = makeSidebarActions({ canExport: true });
+
+    render(
+      <DocumentVersionPreview
+        client={runtime.client}
+        document={htmlDoc}
+        sidebarHtmlActions={actions}
+      />,
+    );
+
+    expect(
+      await screen.findByTestId("html-artifact-workbench"),
+    ).toBeInTheDocument();
+    expect(artifactPreview.open).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByTestId("html-workbench-switch-native"));
+
+    await waitFor(() => expect(artifactPreview.open).toHaveBeenCalled());
+    const { id } = vi.mocked(artifactPreview.open).mock.calls[0]![0];
+    await waitFor(() => expect(setOverlay).toHaveBeenCalled());
+
+    act(() => setThemePreference("dark"));
+    await waitFor(() =>
+      expect(vi.mocked(setOverlay).mock.calls.at(-1)?.[1]?.dark).toBe(true),
+    );
+
+    act(() => emitAction(id, "download"));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Disk full");
+    const retryButton = screen.getByRole("button", { name: "Retry download" });
+    expect(retryButton).toBeVisible();
+
+    await waitFor(() => {
+      const spec = vi.mocked(setOverlay).mock.calls.at(-1)?.[1];
+      expect(spec?.keepVisible).toBe(true);
+      expect(spec?.buttons).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ id: "download", icon: "retry" }),
+        ]),
+      );
+    });
+
+    fireEvent.click(retryButton);
+    await waitFor(() =>
+      expect(artifactFiles.downloadFile).toHaveBeenCalledTimes(2),
+    );
   });
 });
 

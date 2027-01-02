@@ -62,7 +62,25 @@ Detailed Runner Gateway transport liveness, plugin inventory, model source, runt
   hints) is emitted only for `pi` runtimes and only to Computer 0.80.0 or later
   (`FIRST_ROOM_PREFIX_WARMUP_COMPUTER_VERSION`, plus source builds reporting
   `dev`), because older Computers reject unknown envelope fields and close the
-  connection.
+  connection. Compose-intent presence hints (`warmPrefix: true`) wake standby
+  local Pi models on cold activation and on already-ready idle Runtimes
+  (recycling an idle Runtime when the loaded model changes `instructionTier`),
+  while browse-only presence hints skip local model wake. Browse-only presence
+  hints stay on `PRESENCE_PREPARATION_CONCURRENCY` (`2`), while compose-intent
+  presence hints bypass it and instead serialize per `composeScopeKey` (each
+  Local Computer ID, concurrency `1`) outside a bounded global compose pool
+  (`COMPOSE_PRESENCE_CONCURRENCY = 16`) so slow local-model loads never starve
+  browse hints or unrelated Computers. Browse-only presence hints for a Context
+  with an in-flight compose wake skip before acquiring
+  `#presencePreparationOperations` or awaiting `runContext` so repeated
+  same-Room heartbeats cannot pin the global browse slots. Lifecycle operations
+  that queue on `runContext` (`updateAgent`, `deleteAgent`, `subscribeUnbind`,
+  terminal store-sync, `suspendContext`, `startContext`, `resumeContext`, and
+  registry `close`) synchronously abort in-flight compose presence wakes before
+  queuing; permanent teardowns also abort unused preparation activations
+  stickily, while `suspendContext` uses non-sticky
+  `abortUnusedPreparationActivation` so a later `resumeContext` on the same
+  executor succeeds.
 - `local_model_unavailable`, `model_gateway_unavailable`,
   `byok_authentication_failed`, and `runtime_failure_detail` in
   `runner.welcome`'s `service_features` go to every Computer that receives the
@@ -116,7 +134,7 @@ Detailed Runner Gateway transport liveness, plugin inventory, model source, runt
   Daemon that sees it emits `run.background_waiting` and
   `run.background_resumed` events. While an Antigravity turn enters
   `waiting_background` (following `end_turn` or a `Stop` hook with
-  `fullyIdle: false` while native background tool calls remain open),
+  `fullyIdle: false` while native non-daemon background tool calls remain open),
   `RunnerOperation` tracks `phase: "waiting_background"` and active
   `background_tools`, `ModelLease.suspend()` yields the `ModelQueue`
   concurrency slot. `ModelLease.resume()` reclaims it through the queue at the
@@ -128,7 +146,15 @@ Detailed Runner Gateway transport liveness, plugin inventory, model source, runt
   model waiters before reconciliation, so a late close preserves the new
   connection's queued resumes. Incoming steers wake the session directly with
   `session/prompt` while active turns receive steers via Antigravity's
-  `PreInvocation` hook (`injectSteps`).
+  `PreInvocation` hook (`injectSteps`). Before waiting up to 30 minutes on
+  shell-only open commands in a Room Run, the Daemon may send a read-only
+  `runtime_hook` `stop` probe (`background_wait: true`,
+  `stop_hook_active: true`): `room-reply-guard` checks TeamHub without blocking
+  or mutating `blockedRuns`, `RunLoop` suppresses `replyConfirmed` whenever the
+  Run resumed an earlier attempt or has any queued/applied steer, and
+  `RemoteCodexProvider` returns `{ action: "allow", reply_confirmed: true }` so
+  the Daemon can settle immediately; older Agent Services short-circuit on
+  `stop_hook_active: true` and omit `reply_confirmed` for safe degradation.
 - `previous_session` on `operation.start` goes only to Computer 0.63.0 or later
   (`FIRST_PREVIOUS_SESSION_COMPUTER_VERSION`), because older Computers reject
   unknown envelope fields and close the connection. On `session_not_found` or

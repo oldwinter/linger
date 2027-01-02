@@ -31,11 +31,26 @@
   and adaptive 30/5 FPS per stream; `pauseGate` remains wired in
   `window_share_darwin.go` for mixed-version compatibility),
   and report active apps and stop commands to the Desktop purple tray indicator
-  (`apps/desktop/src/main/tray.ts`, `tray-icon.ts`, `tray-menu.ts`). The same
-  helper binary also exposes a ScreenCaptureKit-free `--query-daemon` JSON-line
-  mode used by `internal/linger/localtools/cua_mac_query_darwin.go` (mirrored in
-  embedded `mac_cg_query_darwin.swift` for unbundled developer runs, with
-  automatic fallback to `/usr/bin/osascript`).
+  (`apps/desktop/src/main/tray.ts`, `tray-icon.ts`, `tray-menu.ts`). To avoid
+  leaving the macOS screen-sharing indicator and PiP card pinned during idle
+  waits, an Operation releases its tray badge and `stop_task` stream without
+  cancelling the Operation or closing the shared helper both immediately upon
+  entering `waiting_background` (`OperationSpec.OnBackgroundWaiting` ->
+  `Manager.ReleaseOperationComputerUse`) and after 90 seconds of CUA inactivity
+  (`defaultCuaOverlayIdleTimeout`, suppressed while any CUA call is in flight
+  or user-paused, and cleaned up under `cuaOverlayMu` on `op.close()`); later
+  CUA calls on the same Operation re-watch cleanly. For Antigravity/ACP
+  `waiting_background`, `Stop(fullyIdle: true)` skips `waitForTools()` for
+  dropped ACP tool updates, `IsDaemon: true` commands do not hold background
+  wait (still running normal Stop hooks and skipping `park()` while children
+  remain), and shell-only open commands on clean stops probe TeamHub read-only
+  (`background_wait: true`, `stop_hook_active: true`) to settle immediately
+  when a visible final Room reply is confirmed while keeping unreplied,
+  `--continuing`, steered, AlterEgo Task, and orchestration-tool waits intact.
+  The same helper binary also exposes a ScreenCaptureKit-free `--query-daemon`
+  JSON-line mode used by `internal/linger/localtools/cua_mac_query_darwin.go`
+  (mirrored in embedded `mac_cg_query_darwin.swift` for unbundled developer
+  runs, with automatic fallback to `/usr/bin/osascript`).
 - `LINGER_COMPUTER_UI_FEATURES` (parsed exclusively in
   `internal/computerconfig/ui_features.go` and forwarded as canonical JSON
   booleans to `extensions/pi-mcp.mjs` and its sibling modules

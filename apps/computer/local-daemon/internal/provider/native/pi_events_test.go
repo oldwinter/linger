@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -963,6 +964,57 @@ func TestPiMessageDiagnosticsExtractionAndTurnPropagation(t *testing.T) {
 		}
 		assertDiag(t, afterOK.Diagnostics, RuntimeFailureDiagnostics{})
 	})
+}
+
+func TestPiBlockedRepeatBatchFailsWithoutPublishingPartialOutput(t *testing.T) {
+	turn := newTestPiTurn(t)
+	if err := turn.proc.bind(turn); err != nil {
+		t.Fatal(err)
+	}
+	defer turn.proc.unbind(turn)
+	now := time.Now()
+	turn.apply(piAssistantEndFrame(t, "toolUse", "", []any{
+		map[string]any{"type": "text", "text": "Trying again"},
+		map[string]any{"type": "toolCall", "name": "read", "id": "retry"},
+	}, 6), now)
+	turn.proc.answerDialog([]byte(`{"type":"extension_ui_request","id":"guard","method":"setStatus","statusKey":"linger.repeat_loop","statusText":"blocked"}`))
+	if turn.failure == "" || turn.output != "" {
+		t.Fatalf("unexpected repeat-loop outcome before settlement: failure=%q output=%q", turn.failure, turn.output)
+	}
+	turn.markSettled(false)
+	status, failure := turn.settledStatus(false)
+	outcome := turn.outcomeFor(now, status, failure)
+	if status != statusFailed || !strings.Contains(outcome.PublicDetail, "loop guard") || outcome.Output != "" || len(outcome.Usage) != 1 {
+		t.Fatalf("unexpected repeat-loop outcome: %+v", outcome)
+	}
+}
+
+func TestPiIgnoresStrayRepeatLoopStatus(t *testing.T) {
+	for _, tc := range []struct {
+		name, stopReason string
+		settled          bool
+	}{
+		{"final reply", "stop", false},
+		{"already settled tool turn", "toolUse", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			turn := newTestPiTurn(t)
+			if err := turn.proc.bind(turn); err != nil {
+				t.Fatal(err)
+			}
+			defer turn.proc.unbind(turn)
+			turn.apply(piAssistantEndFrame(t, tc.stopReason, "", []any{
+				map[string]any{"type": "text", "text": "Keep this output"},
+			}, 6), time.Now())
+			if tc.settled {
+				turn.markSettled(false)
+			}
+			turn.proc.answerDialog([]byte(`{"type":"extension_ui_request","id":"late","method":"setStatus","statusKey":"linger.repeat_loop","statusText":"blocked"}`))
+			if turn.failure != "" || turn.output != "Keep this output" {
+				t.Fatalf("stray status changed result: failure=%q output=%q", turn.failure, turn.output)
+			}
+		})
+	}
 }
 
 func TestPiCompactionFailureStatusHandoff(t *testing.T) {
@@ -2453,6 +2505,125 @@ func TestPiIncompleteResponseSelfHealingRetryAndOverflowParity(t *testing.T) {
 				turn.apply(piEventFrame{Type: "message_end", Message: raw}, now)
 				if turn.failureCode != "context_too_long" || turn.diagnostics.Code != "contextWindowExceeded" {
 					t.Fatalf("%s: failureCode=%q diagnostics=%+v, want context_too_long/contextWindowExceeded", tc.name, turn.failureCode, turn.diagnostics)
+				}
+			})
+		}
+
+		// Parity matrix for safety-margin dead-zone clamps vs genuine context overflow.
+		clampCases := []struct {
+			name             string
+			contextWindow    int
+			maxTokens        int
+			requestMaxTokens int
+			usage            *piWireUsage
+			wantOverflow     bool
+		}{
+			{
+				name:             "dead_zone_safety_margin_clamp_is_not_overflow",
+				contextWindow:    32768,
+				maxTokens:        8192,
+				requestMaxTokens: 5519,
+				usage:            &piWireUsage{Input: 23020, Output: 5519, TotalTokens: 28539},
+				wantOverflow:     false,
+			},
+			{
+				name:             "genuine_tight_window_overflow",
+				contextWindow:    32768,
+				maxTokens:        8192,
+				requestMaxTokens: 4978,
+				usage:            &piWireUsage{Input: 27224, Output: 4978, TotalTokens: 32202},
+				wantOverflow:     true,
+			},
+			{
+				name:             "severely_squeezed_request_max_tokens_below_2048",
+				contextWindow:    32768,
+				maxTokens:        8192,
+				requestMaxTokens: 1500,
+				usage:            &piWireUsage{Input: 23020, Output: 1500, TotalTokens: 24520},
+				wantOverflow:     true,
+			},
+			{
+				name:             "missing_usage_clamped_fallback",
+				contextWindow:    65536,
+				maxTokens:        4096,
+				requestMaxTokens: 1024,
+				usage:            nil,
+				wantOverflow:     true,
+			},
+			{
+				name:             "cache_read_heavy_dead_zone_is_not_overflow",
+				contextWindow:    32768,
+				maxTokens:        8192,
+				requestMaxTokens: 5519,
+				usage:            &piWireUsage{Input: 1000, CacheRead: 22020, Output: 5519, TotalTokens: 28539},
+				wantOverflow:     false,
+			},
+			{
+				name:             "cache_read_heavy_tight_window_is_overflow",
+				contextWindow:    32768,
+				maxTokens:        8192,
+				requestMaxTokens: 4978,
+				usage:            &piWireUsage{Input: 1000, CacheRead: 26224, Output: 4978, TotalTokens: 32202},
+				wantOverflow:     true,
+			},
+			{
+				name:             "cache_write_heavy_tight_window_is_overflow",
+				contextWindow:    32768,
+				maxTokens:        8192,
+				requestMaxTokens: 4978,
+				usage:            &piWireUsage{Input: 500, CacheWrite: 26000, Output: 4978, TotalTokens: 31478},
+				wantOverflow:     true,
+			},
+			{
+				name:             "cache_write_heavy_zero_output_99_percent_is_overflow",
+				contextWindow:    32768,
+				maxTokens:        8192,
+				requestMaxTokens: 8192,
+				usage:            &piWireUsage{Input: 500, CacheWrite: 32000, Output: 0, TotalTokens: 32500},
+				wantOverflow:     true,
+			},
+			{
+				name:             "total_minus_output_fallback_dead_zone",
+				contextWindow:    32768,
+				maxTokens:        8192,
+				requestMaxTokens: 5519,
+				usage:            &piWireUsage{Output: 5519, TotalTokens: 28539},
+				wantOverflow:     false,
+			},
+			{
+				name:             "small_model_max_tokens_below_2048_clamped",
+				contextWindow:    32768,
+				maxTokens:        1024,
+				requestMaxTokens: 512,
+				usage:            &piWireUsage{Input: 5000, Output: 512, TotalTokens: 5512},
+				wantOverflow:     true,
+			},
+		}
+		for _, tc := range clampCases {
+			t.Run(tc.name, func(t *testing.T) {
+				msg := piWireMessage{
+					Role:       "assistant",
+					StopReason: "length",
+					Usage:      tc.usage,
+				}
+				if got := piLengthIndicatesContextOverflow(msg, tc.contextWindow, tc.maxTokens, tc.requestMaxTokens); got != tc.wantOverflow {
+					t.Fatalf("piLengthIndicatesContextOverflow() = %v, want %v", got, tc.wantOverflow)
+				}
+				turn := newTestPiTurn(t)
+				turn.contextWindow = tc.contextWindow
+				turn.maxTokens = tc.maxTokens
+				turn.observeProviderRequest(fmt.Sprintf(`{"requestMaxTokens":%d,"modelMaxTokens":%d,"contextWindow":%d}`, tc.requestMaxTokens, tc.maxTokens, tc.contextWindow))
+				raw, err := json.Marshal(msg)
+				if err != nil {
+					t.Fatal(err)
+				}
+				turn.apply(piEventFrame{Type: "message_end", Message: raw}, now)
+				if tc.wantOverflow {
+					if turn.failureCode != "context_too_long" || turn.diagnostics.Code != "contextWindowExceeded" {
+						t.Fatalf("%s: failureCode=%q diagnostics=%+v, want context_too_long/contextWindowExceeded", tc.name, turn.failureCode, turn.diagnostics)
+					}
+				} else if !turn.lengthTruncated || turn.failureCode != "" || !turn.diagnostics.empty() {
+					t.Fatalf("%s: truncated=%v failureCode=%q diagnostics=%+v, want non-overflow length truncation", tc.name, turn.lengthTruncated, turn.failureCode, turn.diagnostics)
 				}
 			})
 		}

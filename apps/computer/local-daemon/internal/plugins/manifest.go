@@ -1,6 +1,7 @@
 package plugins
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/xml"
 	"errors"
@@ -181,7 +182,7 @@ type Spec struct {
 	Platforms       []string         `json:"platforms,omitempty" yaml:"platforms,omitempty"`
 	Requirements    []string         `json:"requirements,omitempty" yaml:"requirements,omitempty"`
 	unverified      bool
-	official        bool
+	marketplace     string
 	hasBin          bool
 	surfaceDigest   string
 	stamp           string
@@ -344,7 +345,7 @@ func InstallationDigest(dir, id string) (string, error) {
 // plugin directories). Invalid flat files are skipped. A damaged package
 // retains only its disabled identity so the owner can remove it.
 func LoadLocalManifests(dir string) []Spec {
-	specs, _ := scanLocalManifests(dir, "", nil, nil, storeVerifyPolicy{forceFull: true})
+	specs, _ := scanLocalManifests(context.Background(), dir, "", nil, nil, storeVerifyPolicy{forceFull: true})
 	return specs
 }
 
@@ -352,7 +353,7 @@ func LoadLocalManifests(dir string) []Spec {
 // dependency trees. Flat manifests have arbitrary names, so still check their IDs.
 // Only a missing directory means that nothing is installed. Any other read
 // error leaves the installed set unknown.
-func scanLocalManifests(dir, targetID string, previous map[string]resolvedPlugin, checks map[string]packageCheck, policy storeVerifyPolicy) ([]Spec, error) {
+func scanLocalManifests(ctx context.Context, dir, targetID string, previous map[string]resolvedPlugin, checks map[string]packageCheck, policy storeVerifyPolicy) ([]Spec, error) {
 	if strings.TrimSpace(dir) == "" || !filepath.IsAbs(dir) {
 		return nil, nil
 	}
@@ -413,11 +414,15 @@ func scanLocalManifests(dir, targetID string, previous map[string]resolvedPlugin
 		normalized.fingerprint = fmt.Sprintf("%x", sha256.Sum256(data))
 		if pluginSubDir != "" {
 			normalized.sourcePath = pluginSubDir
-			isOfficialReceipt := officialPackage(pluginSubDir)
+			marketplace := packageMarketplace(pluginSubDir)
+			isOfficialReceipt := marketplace == officialMarketplace
 			_, runtimeErr := os.Lstat(filepath.Join(pluginSubDir, runtimeFolder))
 			hasRuntime := !errors.Is(runtimeErr, os.ErrNotExist)
 			allowCachedCheck := !policy.forceFull && !policy.hasGrant[normalized.ID] && !isOfficialReceipt
-			if err := normalized.verifyPackage(previous[normalized.ID].spec, checks[normalized.ID], allowCachedCheck); err != nil {
+			if err := normalized.verifyPackage(ctx, previous[normalized.ID].spec, checks[normalized.ID], allowCachedCheck); err != nil {
+				if ctx.Err() != nil {
+					return
+				}
 				reason := "unreadable_package"
 				if errors.Is(err, os.ErrInvalid) {
 					reason = "unsupported_package_entry"
@@ -428,16 +433,22 @@ func scanLocalManifests(dir, targetID string, previous map[string]resolvedPlugin
 			}
 			if isOfficialReceipt {
 				if !hasRuntime {
-					normalized.official = true
+					normalized.marketplace = marketplace
 				} else if expected := policy.officialRuntimeFP[normalized.ID]; expected != "" && normalized.fingerprint == expected {
-					normalized.official = true
+					normalized.marketplace = marketplace
 				}
+			} else {
+				normalized.marketplace = marketplace
 			}
 		}
 		seen[normalized.ID] = true
 		out = append(out, normalized)
 	}
 	for _, entry := range entries {
+		// Keep the packages already read, so the next scan can skip them.
+		if ctx.Err() != nil {
+			break
+		}
 		if entry.IsDir() {
 			if (targetID != "" && entry.Name() != targetID) || !pluginIDPattern.MatchString(entry.Name()) || reservedIDs[entry.Name()] {
 				continue
@@ -464,7 +475,7 @@ func scanLocalManifests(dir, targetID string, previous map[string]resolvedPlugin
 		}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
-	return out, nil
+	return out, ctx.Err()
 }
 
 // A recovery fingerprint permits removal only and cannot stand in for consent.

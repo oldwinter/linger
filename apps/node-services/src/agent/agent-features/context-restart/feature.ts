@@ -8,6 +8,7 @@ import {
   type BoundFeatureContext,
   type FeatureDeclaration,
 } from "../contracts.js";
+import { createContextStateStore } from "../context-state-store.js";
 import type { FeatureTimers, TrackBackground } from "../host-ports.js";
 import {
   ALL_LOCAL_RUNTIME_TYPES,
@@ -47,46 +48,6 @@ export interface ContextRestartFeatureDeps {
   readonly trackBackground?: TrackBackground;
   readonly logger?: AgentLogger;
 }
-
-interface PendingPersist {
-  readonly sequence: number;
-  readonly generation: number;
-  readonly state: ContextCompactionState | undefined;
-  readonly expectedSessionRevision: string | undefined;
-  readonly retryOnlyOnRevisionAdvance?: boolean;
-}
-
-const isSessionConflictPersistError = (error: unknown): boolean => {
-  if (!(error instanceof Error)) return false;
-  const { status, code } = error as {
-    readonly status?: unknown;
-    readonly code?: unknown;
-  };
-  return status === 409 && code === "AGENT_RUNTIME_CONFLICT";
-};
-
-const isNonRetryablePersistError = (error: unknown): boolean =>
-  error instanceof Error &&
-  "retryable" in error &&
-  (error as { readonly retryable?: unknown }).retryable === false;
-
-const hasStrictlyHigherSessionRevision = (
-  currentRevision: string | undefined,
-  previousRevision: string | undefined,
-): boolean => {
-  if (
-    currentRevision === undefined ||
-    currentRevision === "0" ||
-    previousRevision === undefined
-  ) {
-    return false;
-  }
-  try {
-    return BigInt(currentRevision) > BigInt(previousRevision);
-  } catch {
-    return false;
-  }
-};
 
 /**
  * Periodic native-context compaction over the Context's durable 12-hour cycle.
@@ -142,13 +103,28 @@ export const createContextRestartFeature = (
         let persistedNoticePending = Boolean(persisted?.noticePending);
 
         let boundContext: BoundFeatureContext | undefined;
-        let generation = 0;
-        let inFlightWrites = 0;
-        let latestQueuedSequence = 0;
-        let persistedSequence = 0;
+        let nextPersistVersion = 0;
+        let persistedVersion = 0;
         let configuring = false;
-        let dirtyPersist: PendingPersist | null = null;
-        let persistChain: Promise<void> = Promise.resolve();
+        const store = createContextStateStore<ContextCompactionState>({
+          ref: context.ref,
+          ...(deps.readSessionRevision
+            ? { readSessionRevision: deps.readSessionRevision }
+            : {}),
+          ...(supported && deps.persistState
+            ? { persistState: deps.persistState }
+            : {}),
+          logEvents: {
+            failed: "context_restart.persist_failed",
+            backgroundFailed: "context_restart.persist_background_failed",
+          },
+          onPersisted: (_ref, state, version) => {
+            if (version > persistedVersion) persistedVersion = version;
+            persistedNoticePending = Boolean(state?.noticePending);
+          },
+          ...(deps.logger ? { logger: deps.logger } : {}),
+        });
+        store.attachTrackBackground(deps.trackBackground);
 
         const currentSnapshot = (): ContextCompactionState | undefined => {
           if (
@@ -178,100 +154,7 @@ export const createContextRestartFeature = (
           };
         };
 
-        const enqueuePersist = (
-          state: ContextCompactionState | undefined,
-          expectedSessionRevision = deps.readSessionRevision?.(context.ref),
-        ): void => {
-          if (!supported || !deps.persistState) return;
-          const persistState = deps.persistState;
-          const targetGeneration = generation;
-          const sequence = ++latestQueuedSequence;
-          dirtyPersist = {
-            sequence,
-            generation: targetGeneration,
-            state,
-            expectedSessionRevision,
-          };
-          inFlightWrites += 1;
-          const next = persistChain.then(async () => {
-            try {
-              if (targetGeneration !== generation) {
-                if (dirtyPersist?.sequence === sequence) dirtyPersist = null;
-                return;
-              }
-              await persistState(context.ref, state, expectedSessionRevision);
-              if (targetGeneration === generation) {
-                persistedSequence = sequence;
-                persistedNoticePending = Boolean(state?.noticePending);
-                if (dirtyPersist?.sequence === sequence) dirtyPersist = null;
-              }
-            } catch (error: unknown) {
-              deps.logger?.log("warn", "context_restart.persist_failed", {
-                agentId: context.ref.agentId,
-                contextKind: context.ref.kind,
-                error,
-              });
-              if (dirtyPersist?.sequence === sequence) {
-                if (targetGeneration !== generation) {
-                  dirtyPersist = null;
-                } else if (isSessionConflictPersistError(error)) {
-                  dirtyPersist = {
-                    ...dirtyPersist,
-                    retryOnlyOnRevisionAdvance: true,
-                  };
-                } else if (isNonRetryablePersistError(error)) {
-                  dirtyPersist = null;
-                }
-              }
-            } finally {
-              inFlightWrites -= 1;
-            }
-          });
-          persistChain = next;
-          deps.trackBackground?.(
-            next,
-            context.ref,
-            "context_restart.persist_background_failed",
-          );
-        };
-
-        const flush = async (): Promise<void> => {
-          while (inFlightWrites > 0) {
-            await persistChain;
-          }
-          if (dirtyPersist && dirtyPersist.generation === generation) {
-            const retry = dirtyPersist;
-            const currentRevision = deps.readSessionRevision?.(context.ref);
-            if (retry.retryOnlyOnRevisionAdvance) {
-              if (
-                !hasStrictlyHigherSessionRevision(
-                  currentRevision,
-                  retry.expectedSessionRevision,
-                )
-              ) {
-                return;
-              }
-              enqueuePersist(retry.state, currentRevision);
-            } else {
-              // Keep the captured non-zero session revision if the session has
-              // since cleared ("0"), so TeamHub rejects pre-clear resurrection
-              // instead of writing under "0".
-              const retryRevision =
-                currentRevision !== undefined &&
-                !(
-                  currentRevision === "0" &&
-                  retry.expectedSessionRevision !== undefined &&
-                  retry.expectedSessionRevision !== "0"
-                )
-                  ? currentRevision
-                  : retry.expectedSessionRevision;
-              enqueuePersist(retry.state, retryRevision);
-            }
-            while (inFlightWrites > 0) {
-              await persistChain;
-            }
-          }
-        };
+        const flush = (): Promise<void> => store.flush();
 
         const compact = (reason: string) => ({
           kind: "compact" as const,
@@ -313,19 +196,20 @@ export const createContextRestartFeature = (
               return false;
             configuring = true;
             const previous = { thresholdPercent, thresholdWindow };
-            const target = generation;
+            const target = store.generation();
             thresholdPercent = percent || undefined;
             thresholdWindow = percent ? window : undefined;
             thresholdDue = false;
             deps.timers.clear(bound, THRESHOLD_TIMER);
-            enqueuePersist(currentSnapshot());
-            const requestedSequence = latestQueuedSequence;
+            const requestedVersion = ++nextPersistVersion;
+            store.enqueue(currentSnapshot(), requestedVersion);
             await flush();
             configuring = false;
-            if (target !== generation || bound.signal.aborted) return false;
-            if (persistedSequence < requestedSequence) {
+            if (target !== store.generation() || bound.signal.aborted)
+              return false;
+            if (persistedVersion < requestedVersion) {
               ({ thresholdPercent, thresholdWindow } = previous);
-              enqueuePersist(currentSnapshot());
+              store.enqueue(currentSnapshot(), ++nextPersistVersion);
               return false;
             }
             return true;
@@ -370,15 +254,15 @@ export const createContextRestartFeature = (
                 deps.timers.set(bound, IDLE_TIMER, lastRunAt + periodMs, {
                   surviveIdleRelease: true,
                 });
-              enqueuePersist(currentSnapshot());
+              store.enqueue(currentSnapshot(), ++nextPersistVersion);
               return;
             }
             // Clear noticePending once a non-succeeded Run consumed it via
             // prepareInput so suspend or restart does not repeat the notice.
             if (typeof notice === "string") {
               notice = undefined;
-              if (persistedNoticePending || dirtyPersist !== null) {
-                enqueuePersist(currentSnapshot());
+              if (persistedNoticePending || store.hasPendingWork()) {
+                store.enqueue(currentSnapshot());
               }
             }
           },
@@ -421,11 +305,11 @@ export const createContextRestartFeature = (
             periodStartedAt = now();
             notice = null;
             deps.timers.clear(bound, IDLE_TIMER);
-            enqueuePersist(currentSnapshot());
+            store.enqueue(currentSnapshot());
           },
           onSessionCleared: () => {
-            const wasInFlight = inFlightWrites > 0;
-            generation += 1;
+            const wasInFlight = store.hasInFlightWrites();
+            store.resetGeneration();
             retryAt = 0;
             thresholdPercent = undefined;
             thresholdWindow = undefined;
@@ -436,13 +320,12 @@ export const createContextRestartFeature = (
             lastRunAt = undefined;
             notice = undefined;
             persistedNoticePending = false;
-            dirtyPersist = null;
             if (boundContext) {
               deps.timers.clear(boundContext, IDLE_TIMER);
               deps.timers.clear(boundContext, THRESHOLD_TIMER);
             }
             if (wasInFlight) {
-              enqueuePersist(undefined);
+              store.enqueue(undefined);
             }
           },
           prepareInput: (_view, message) => {
@@ -452,13 +335,13 @@ export const createContextRestartFeature = (
             // renders identically for this message without leaking to another.
             if (notice === null) {
               notice = message.messageId;
-              enqueuePersist(currentSnapshot());
+              store.enqueue(currentSnapshot());
               return { text: CONTEXT_COMPACTED_NOTICE };
             }
             if (notice !== message.messageId) {
               notice = undefined;
-              if (persistedNoticePending || dirtyPersist !== null) {
-                enqueuePersist(currentSnapshot());
+              if (persistedNoticePending || store.hasPendingWork()) {
+                store.enqueue(currentSnapshot());
               }
               return null;
             }

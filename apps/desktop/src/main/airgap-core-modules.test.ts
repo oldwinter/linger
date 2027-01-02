@@ -671,4 +671,47 @@ describe("Desktop AirgapController & CoreModulesController", () => {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it("synchronously retires HTML artifact preview sessions when enabling Air-Gapped Mode (Finding 7)", async () => {
+    const tmpDir = fs.mkdtempSync(
+      path.join(os.tmpdir(), "linger-desktop-airgap-preview-"),
+    );
+    try {
+      const ctx = makeContext(tmpDir);
+      const events: string[] = [];
+      let releaseDaemon!: () => void;
+      const controller = new AirgapController({
+        homeDir: tmpDir,
+        env: {},
+        resolveServerUrl: () => undefined,
+        resolveDaemon: () => ({
+          setAirgap: async () => {
+            events.push("daemon_start");
+            await new Promise<void>((resolve) => {
+              releaseDaemon = resolve;
+            });
+            events.push("daemon_done");
+            return { acked: true, blockedCount: 0 };
+          },
+        }),
+        resolveArtifactPreviews: () => ({
+          setAirgapSuspended: (suspended: boolean) => {
+            events.push(`preview_suspended:${suspended}`);
+          },
+        }),
+      });
+      await controller.start(ctx);
+      const togglePromise = controller.setEnabled(true, "user");
+      // Before the async daemon RPC even settles, artifact preview retirement
+      // MUST have already run synchronously!
+      expect(events).toContain("preview_suspended:true");
+      await vi.waitFor(() => expect(releaseDaemon).toBeTypeOf("function"));
+      releaseDaemon();
+      await togglePromise;
+      await controller.stop();
+    } finally {
+      setDesktopAirgapEnabledFlag(false);
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

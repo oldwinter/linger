@@ -25,6 +25,11 @@ import {
   type SegmentedTab,
 } from "@/components/ui/segmented-tabs";
 import { Skeleton } from "@/components/ui/skeleton";
+import { ComputerPicker } from "@/features/local-models/computer-picker";
+import {
+  readLastModelsComputer,
+  writeLastModelsComputer,
+} from "@/features/local-models/last-models-computer";
 import {
   modelSourceQueryKey,
   modelSourceQueryOptions,
@@ -40,7 +45,6 @@ import { ToolPanelEmbeddedProvider } from "@/features/settings/tools-lingerx/pan
 import { settingsToolsMessages } from "@/features/settings/tools-lingerx/settings-tools.messages";
 import { teamHubDone } from "@/features/teamhub/teamhub-api";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
-import type { TeamHubLocalComputerPage } from "@/features/teamhub/teamhub-types";
 import { commonMessages } from "@/i18n/common.messages";
 import { settingsDeclutterMessages as dm } from "@/i18n/settings-declutter-lingerx.messages";
 import { useT } from "@/i18n/use-translation";
@@ -72,8 +76,6 @@ import {
   localComputersQueryOptions,
 } from "./local-computer-queries";
 import { RemoveComputerDialog } from "./remove-computer-dialog";
-
-type LocalComputer = TeamHubLocalComputerPage["items"][number];
 
 export type ComputersTab = "devices" | "browser" | "computer-use";
 
@@ -211,6 +213,16 @@ export function ComputersPage() {
     readonly tenantId: string;
     readonly value: boolean;
   }>({ tenantId, value: false });
+  const [computerPickerState, setComputerPickerState] = useState<{
+    readonly tenantId: string;
+    readonly options: readonly {
+      readonly computerId: string;
+      readonly displayName: string;
+      readonly online: boolean;
+    }[];
+    readonly value: string;
+  } | null>(null);
+  const chooseComputerRef = useRef<((computerId: string) => void) | null>(null);
   const hasComputers =
     hasComputersState.tenantId === tenantId ? hasComputersState.value : false;
 
@@ -277,6 +289,23 @@ export function ComputersPage() {
     [tenantId],
   );
 
+  const handleComputerPickerChange = useCallback(
+    (
+      forTenantId: string,
+      next: {
+        readonly options: readonly {
+          readonly computerId: string;
+          readonly displayName: string;
+          readonly online: boolean;
+        }[];
+        readonly value: string;
+      } | null,
+    ) => {
+      setComputerPickerState(next ? { tenantId: forTenantId, ...next } : null);
+    },
+    [],
+  );
+
   const sectionTabs: readonly SegmentedTab<ComputersTab>[] = [
     { id: "devices", label: t(dm.computersTabDevices) },
     { id: "browser", label: t(settingsToolsMessages.toolBrowser) },
@@ -306,19 +335,37 @@ export function ComputersPage() {
     });
   }
 
+  const activeComputerPicker =
+    activeTab === "devices" &&
+    computerPickerState?.tenantId === tenantId &&
+    computerPickerState.options.length > 1 ? (
+      <ComputerPicker
+        onSelect={(computerId) => chooseComputerRef.current?.(computerId)}
+        options={computerPickerState.options}
+        value={computerPickerState.value}
+      />
+    ) : null;
+  const connectButton =
+    activeTab === "devices" && canConnectComputer && hasComputers ? (
+      <Button
+        aria-label={t(computerSetupMessages.label)}
+        onClick={() => openSetupRef.current?.()}
+        size="compact"
+        tone="subtle"
+      >
+        <Icon icon={Add01Icon} size={14} />
+        {t(computersMessages.connect)}
+      </Button>
+    ) : null;
+
   return (
     <SettingsPage
       actions={
-        activeTab === "devices" && canConnectComputer && hasComputers ? (
-          <Button
-            aria-label={t(computerSetupMessages.label)}
-            onClick={() => openSetupRef.current?.()}
-            size="compact"
-            tone="subtle"
-          >
-            <Icon icon={Add01Icon} size={14} />
-            {t(computersMessages.connect)}
-          </Button>
+        activeComputerPicker || connectButton ? (
+          <>
+            {activeComputerPicker}
+            {connectButton}
+          </>
         ) : null
       }
       aria-hidden={activeTab === "devices" && setupOpen ? true : undefined}
@@ -380,8 +427,10 @@ export function ComputersPage() {
           >
             <ComputersDevicesTab
               canConnectComputer={canConnectComputer}
+              chooseComputerRef={chooseComputerRef}
               cliInstallAvailable={cliInstallAvailable}
               key={tenantId}
+              onComputerPickerChange={handleComputerPickerChange}
               onDisplayedComputerChange={handleDisplayedComputerChange}
               onHasComputersChange={handleHasComputersChange}
               onSetupOpenChange={handleSetupOpenChange}
@@ -405,7 +454,9 @@ export function ComputersPage() {
  */
 function ComputersDevicesTab({
   canConnectComputer,
+  chooseComputerRef,
   cliInstallAvailable,
+  onComputerPickerChange,
   onDisplayedComputerChange,
   onHasComputersChange,
   onSetupOpenChange,
@@ -416,7 +467,19 @@ function ComputersDevicesTab({
   tenantId,
 }: {
   readonly canConnectComputer: boolean;
+  readonly chooseComputerRef: RefObject<((computerId: string) => void) | null>;
   readonly cliInstallAvailable: boolean;
+  readonly onComputerPickerChange: (
+    forTenantId: string,
+    next: {
+      readonly options: readonly {
+        readonly computerId: string;
+        readonly displayName: string;
+        readonly online: boolean;
+      }[];
+      readonly value: string;
+    } | null,
+  ) => void;
   readonly onDisplayedComputerChange: (
     forTenantId: string,
     computerId: string | null,
@@ -451,15 +514,30 @@ function ComputersDevicesTab({
 
   // On the desktop, wait to learn which Computer it runs on before picking one.
   const desktopPending = Boolean(desktop && !desktop.settled);
+  const [chosenComputerId, setChosenComputerId] = useState<string | null>(null);
   const [shownComputerId, setShownComputerId] = useState<string | null>(null);
+  const computerById = (id: string | null | undefined) =>
+    inventory.items.find((computer) => computer.computer_id === id);
+  const anyOnline = inventory.items.some(
+    (computer) => computer.status === "online",
+  );
+  const requestedComputer = computerById(requestedComputerId);
+  const eligibleRequestedComputer =
+    requestedComputer && (requestedComputer.status === "online" || !anyOnline)
+      ? requestedComputer
+      : undefined;
+  // Never fall back to the latest `last_seen_at`: heartbeats move it, so each
+  // visit would open a different Computer.
   const selectedComputer = desktopPending
     ? undefined
-    : currentComputer(inventory.items, {
-        desktopComputerId: desktop?.status?.computerId,
-        enrolledComputerId: expectedComputerId,
-        requestedComputerId,
-        shownComputerId,
-      });
+    : (computerById(chosenComputerId) ??
+      eligibleRequestedComputer ??
+      computerById(desktop?.status?.computerId) ??
+      computerById(expectedComputerId) ??
+      computerById(shownComputerId) ??
+      computerById(readLastModelsComputer(tenantId)) ??
+      inventory.items.find((computer) => computer.status === "online") ??
+      inventory.items[0]);
   const selectedComputerId = selectedComputer?.computer_id ?? null;
   if (selectedComputerId && selectedComputerId !== shownComputerId) {
     setShownComputerId(selectedComputerId);
@@ -576,11 +654,47 @@ function ComputersDevicesTab({
   useEffect(
     () =>
       subscribeLocalComputerEnrollment((event) => {
-        if (event.tenantId === tenantId)
-          setExpectedComputerId(event.computerId);
+        if (event.tenantId !== tenantId) return;
+        setExpectedComputerId(event.computerId);
+        setChosenComputerId(event.computerId);
       }),
     [tenantId],
   );
+
+  const chooseComputer = useCallback(
+    (computerId: string) => {
+      setChosenComputerId(computerId);
+      writeLastModelsComputer(tenantId, computerId);
+    },
+    [tenantId],
+  );
+
+  useEffect(() => {
+    chooseComputerRef.current = chooseComputer;
+    return () => {
+      if (chooseComputerRef.current === chooseComputer) {
+        chooseComputerRef.current = null;
+      }
+    };
+  }, [chooseComputer, chooseComputerRef]);
+
+  useEffect(() => {
+    if (selectedComputer && inventory.items.length > 1) {
+      onComputerPickerChange(tenantId, {
+        options: inventory.items.map((computer) => ({
+          computerId: computer.computer_id,
+          displayName: computer.display_name,
+          online: computer.status === "online",
+        })),
+        value: selectedComputer.computer_id,
+      });
+    } else {
+      onComputerPickerChange(tenantId, null);
+    }
+    return () => {
+      onComputerPickerChange(tenantId, null);
+    };
+  }, [inventory.items, onComputerPickerChange, selectedComputer, tenantId]);
 
   return (
     <>
@@ -714,48 +828,4 @@ function ComputersDevicesTab({
       ) : null}
     </>
   );
-}
-
-/**
- * The page always shows one Computer: the one this desktop runs on, else one
- * just connected from this page, else the one already shown while it stays
- * online (or nothing else is), else the online one seen most recently, else
- * the one seen most recently. Heartbeats from other Computers never move it.
- * Other Computers stay enrolled; signing in on a new Computer makes it current.
- */
-function currentComputer(
-  computers: readonly LocalComputer[],
-  {
-    desktopComputerId,
-    enrolledComputerId,
-    requestedComputerId,
-    shownComputerId,
-  }: {
-    desktopComputerId: string | undefined;
-    enrolledComputerId: string | null;
-    requestedComputerId: string | null;
-    shownComputerId: string | null;
-  },
-): LocalComputer | undefined {
-  const byId = (id: string | null | undefined) =>
-    id ? computers.find((computer) => computer.computer_id === id) : undefined;
-  const anyOnline = computers.some((computer) => computer.status === "online");
-  const requested = byId(requestedComputerId);
-  if (requested && (requested.status === "online" || !anyOnline)) {
-    return requested;
-  }
-  const desktop = byId(desktopComputerId) ?? byId(enrolledComputerId);
-  if (desktop) return desktop;
-  const shown = byId(shownComputerId);
-  if (shown && (shown.status === "online" || !anyOnline)) return shown;
-  const byLastSeen = [...computers].sort((a, b) => lastSeen(b) - lastSeen(a));
-  return (
-    byLastSeen.find((computer) => computer.status === "online") ?? byLastSeen[0]
-  );
-}
-
-// RFC 3339 times with and without fractional seconds do not sort as strings.
-function lastSeen(computer: LocalComputer): number {
-  const time = computer.last_seen_at ? Date.parse(computer.last_seen_at) : NaN;
-  return Number.isNaN(time) ? 0 : time;
 }

@@ -17,9 +17,15 @@ import (
 // The Runner Gateway bounds PluginInventory.plugins.
 const maxInstalledPlugins = 32
 
-// publish is the only writer of active grants. The caller holds writeMu.
-// Probe results are immutable once published. Never hold cacheMu across I/O.
+// publish activates grants and stores their inventory. The caller holds writeMu.
 func (m *Manager) publish(next map[string]resolvedPlugin, allowUnverified bool) {
+	m.storeSnapshot(m.activate(next, allowUnverified))
+}
+
+// activate is the only writer of active grants. The caller holds writeMu and
+// stores the returned inventory once, because readers do not wait for writeMu.
+// Probe results are immutable once published. Never hold cacheMu across I/O.
+func (m *Manager) activate(next map[string]resolvedPlugin, allowUnverified bool) Snapshot {
 	m.mutationSeq++
 	previous := m.active
 	for id, item := range next {
@@ -52,8 +58,8 @@ func (m *Manager) publish(next map[string]resolvedPlugin, allowUnverified bool) 
 		}
 	}
 	mounted := m.syncActiveSkills(next, allowUnverified)
-	m.storeSnapshot(m.projectInventory(next, mounted, allowUnverified))
 	m.inventorySeq = m.mutationSeq
+	return m.projectInventory(next, mounted, allowUnverified)
 }
 
 // CurrentSnapshot reads the immutable publication without waiting for disk,
@@ -93,7 +99,7 @@ func (m *Manager) ownerDiagnostic(p resolvedPlugin) wire.PluginDiagnostic {
 func (p resolvedPlugin) publicDiagnostic() wire.PluginDiagnostic {
 	diag := p.diagnostic
 	diag.AllowUnverified = nil
-	if p.spec.official {
+	if p.spec.official() {
 		diag.AllowUnverified = new(true)
 	}
 	return diag
@@ -183,7 +189,7 @@ func (m *Manager) discover(ctx context.Context, baseEnv map[string]string, mode 
 		checks := m.readChecks()
 		policy := m.readStoreVerifyPolicy()
 		m.writeMu.Unlock()
-		specs, scanErr := scanLocalManifests(m.pluginsDir, "", previous, checks, policy)
+		specs, scanErr := scanLocalManifests(ctx, m.pluginsDir, "", previous, checks, policy)
 		m.writeMu.Lock()
 		m.recordChecks(checks, specs...)
 		if start != m.mutationSeq {
@@ -257,16 +263,14 @@ func (m *Manager) discover(ctx context.Context, baseEnv map[string]string, mode 
 			probes.current = nil
 			probes.onConnector = nil
 			m.probes = probes
-			m.publish(next, state.AllowUnverified)
+			snapshot := m.activate(next, state.AllowUnverified)
+			m.lastScan = time.Now()
 			if probes.deferProbes {
 				// A non-nil inventory (even an empty one) acknowledges support.
-				snapshot := m.inventory
 				snapshot.PluginInventory = nil
-				m.storeSnapshot(snapshot)
 				m.lastScan = time.Time{}
-				return m.inventory
 			}
-			m.lastScan = time.Now()
+			m.storeSnapshot(snapshot)
 			break
 		}
 	}

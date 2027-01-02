@@ -281,6 +281,7 @@ export default [
       "apps/web/src/features/teamhub/**",
       "apps/web/src/app/route-error-content.ts",
       "apps/web/src/features/rooms/files/audio-preview-player.tsx",
+      "apps/web/src/features/rooms/files/audio-waveform.ts",
       "apps/web/src/features/rooms/files/office-preview-frame-source.ts",
     ],
     rules: {

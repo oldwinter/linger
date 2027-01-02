@@ -71,5 +71,11 @@ export const htmlArtifactWorkbenchMessages = defineMessages(
     promptTargetLabel: "Element",
     promptTextLabel: "Text",
     promptCoordsLabel: "Position",
+    switchToNativePreview: "Native view",
+    switchToNativePreviewTitle: "Switch to native desktop preview",
+    switchToWorkbenchPreview: "Workbench",
+    switchToWorkbenchPreviewTitle:
+      "Switch back to HTML Workbench (viewport, annotations, console)",
+    nativePreviewToolbarAria: "Native HTML preview controls",
   },
 );

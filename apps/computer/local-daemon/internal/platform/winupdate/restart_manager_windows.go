@@ -75,6 +75,7 @@ func FindLockingProcesses(filePaths []string) ([]LockingProcess, error) {
 		sessionHandle uint32
 		sessionKey    [cchRmSessionKey + 1]uint16
 	)
+	// #nosec G103 -- Win32 RmStartSession synchronously writes the session handle and UTF-16 key.
 	r1, _, _ := procRmStartSession.Call(
 		uintptr(unsafe.Pointer(&sessionHandle)),
 		0,
@@ -85,6 +86,7 @@ func FindLockingProcesses(filePaths []string) ([]LockingProcess, error) {
 	}
 	defer procRmEndSession.Call(uintptr(sessionHandle))
 
+	// #nosec G103 -- Win32 RmRegisterResources reads the pinned UTF-16 pointer slice synchronously.
 	r1, _, _ = procRmRegisterResources.Call(
 		uintptr(sessionHandle),
 		uintptr(len(utf16Ptrs)),
@@ -107,9 +109,11 @@ func FindLockingProcesses(filePaths []string) ([]LockingProcess, error) {
 	for attempt := 0; attempt < rmMaxListAttempts; attempt++ {
 		var listPtr uintptr
 		if len(entries) > 0 {
+			// #nosec G103 -- Win32 RmGetList writes into the caller-allocated RM_PROCESS_INFO buffer synchronously.
 			listPtr = uintptr(unsafe.Pointer(&entries[0]))
 		}
 		procInfo = uint32(len(entries))
+		// #nosec G103 -- Win32 RmGetList borrows the out-parameter pointers only for the duration of the syscall.
 		r1, _, _ = procRmGetList.Call(
 			uintptr(sessionHandle),
 			uintptr(unsafe.Pointer(&procInfoNeeded)),

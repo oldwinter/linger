@@ -70,6 +70,7 @@ function viewContent(...digests: string[]): ContextViewContent {
       if (!viewDigest) throw new Error("unexpected Context View snapshot");
       return { viewDigest, release: () => undefined };
     },
+    publishMedia: () => ({ sha256: "0".repeat(64), release: () => undefined }),
     contentUrl: () => "https://agent.example/v1/context-content/token",
     handle: async () => new Response(null, { status: 404 }),
   };

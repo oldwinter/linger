@@ -604,6 +604,7 @@ func (d *Daemon) acceptRunnerWelcome(ctx, connectionCtx context.Context, stream 
 	d.hostMemoryPressureFeature.Store(slices.Contains(command.ServiceFeatures, serviceFeatureHostMemoryPressure))
 	d.hostMemoryPressurePolicyFeature.Store(slices.Contains(command.ServiceFeatures, serviceFeatureHostMemoryPressurePolicy))
 	d.systemTelemetryPinnedSource.Store(slices.Contains(command.ServiceFeatures, serviceFeatureSystemTelemetryPinnedSource))
+	d.localPluginMedia.Store(slices.Contains(command.ServiceFeatures, serviceFeaturePluginMedia))
 	localModels := slices.Contains(command.ServiceFeatures, serviceFeatureLocalModels)
 	localModelsKit := slices.Contains(command.ServiceFeatures, serviceFeatureLocalModelsKitUpdate)
 	d.localModelsKitCurrentEngines.Store(slices.Contains(command.ServiceFeatures, serviceFeatureLocalModelsKitCurrentEngines))
@@ -1026,6 +1027,7 @@ func (d *Daemon) clearDiagnosticsStream(stream transport.Stream) {
 		d.localPluginSetup.Store(false)
 		d.localGatewayV1.Store(false)
 		d.systemTelemetryPinnedSource.Store(false)
+		d.localPluginMedia.Store(false)
 		cleared = true
 	}
 	if d.localModelsStream == stream {

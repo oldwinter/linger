@@ -3,6 +3,8 @@ export const DAEMON_TARGETS: Record<
   { goos: string; goarch: string; swiftTarget?: string }
 >;
 export function daemonFileName(target: string): string;
+export const winLauncherFileName: string;
+export const winCliShimFileName: string;
 export function run(
   command: string,
   args: string[],
@@ -12,6 +14,14 @@ export function buildDaemon(targets: string[]): Promise<void>;
 export function stageHapticsHelper(
   target: string,
   go?: { goos: string; goarch: string; swiftTarget?: string },
+): Promise<void>;
+export function buildWinLauncher(
+  target: string,
+  outputPath: string,
+): Promise<void>;
+export function buildWinCliShim(
+  target: string,
+  outputPath: string,
 ): Promise<void>;
 export function buildTeamhubLauncher(
   target: string,

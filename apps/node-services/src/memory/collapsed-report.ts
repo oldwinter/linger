@@ -16,8 +16,8 @@ function single(value: unknown): boolean {
 
 /**
  * The affected decoder constrained every prose field to one code point.
- * Require the complete generated layout and independent body fields. A
- * legitimate short title, sparse day or unrecognized layout is insufficient.
+ * Even with empty lists, a Daily has a title and description, and a Weekly
+ * has a description and work intensity. Check all prose, including those pairs.
  */
 export function collapsedReportResources(
   kind: "daily" | "weekly",
@@ -64,17 +64,16 @@ export function collapsedReportResources(
   const sections = Object.values(
     daily ? DAILY_REPORT_SECTIONS : WEEKLY_REPORT_SECTIONS,
   );
-  const blocks = content.split(/^## /mu);
+  // Stop splitting at Sources. A generated link label can contain a heading.
+  const blocks = content.split("\n## ", sections.length + 2);
   if (blocks.length !== sections.length + 2) return;
   const rendered: ReportSection[] = [];
-  let fields = 0;
   for (const [index, section] of sections.entries()) {
     const [heading, ...lines] = blocks[index + 1]!.trimEnd().split("\n");
     if (heading !== section || lines.shift() !== "" || !lines.length) return;
     rendered.push({ heading, body: lines.join("\n") });
     if (section === WEEKLY_REPORT_SECTIONS.workIntensity) {
       if (lines.length !== 1 || !single(lines[0])) return;
-      fields++;
       continue;
     }
     if (
@@ -89,7 +88,6 @@ export function collapsedReportResources(
     for (const line of lines) {
       if (section === DAILY_REPORT_SECTIONS.dailyWork) {
         if (!/^- \*\*\S\*\*: \S$/u.test(line)) return;
-        fields += 2;
       } else {
         if (!line.startsWith("- ")) return;
         const prefix = SUGGESTED_FOCUS_LABEL + ": ";
@@ -100,11 +98,9 @@ export function collapsedReportResources(
         )
           text = text.slice(prefix.length);
         if (!single(text)) return;
-        fields++;
       }
     }
   }
-  if (fields < 2) return;
   // Require a byte-for-byte match, including the generated source links.
   // A hand-written annotation anywhere in the file disqualifies it.
   const canonical = renderReportMarkdown({

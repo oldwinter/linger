@@ -71,6 +71,7 @@ var mobileRoutes = []struct {
 	{"DELETE", "/v0/rooms/:/messages/:/reactions/:"},
 	{"POST", "/v0/rooms/:/messages/:/thread"},
 	{"PUT", "/v0/rooms/:/read-state"},
+	{"PUT", "/v0/rooms/:/push-mode"},
 	{"POST", "/v0/rooms/:/message-attachment-uploads"},
 	{"DELETE", "/v0/rooms/:/message-attachment-uploads/:"},
 	{"GET", "/v0/rooms/:/browser-takeover"},
@@ -140,6 +141,7 @@ var mobileRoutes = []struct {
 	{"GET", "/v0/library/documents"},
 	{"PUT", "/v0/me/phone/push-grant"},
 	{"DELETE", "/v0/me/phone/push-grant"},
+	{"GET", "/v0/me/phone/push-preferences"},
 	{"PUT", "/v0/me/phone/push-preferences"},
 	// The phone says it is looking at a Room, which holds back its pushes.
 	{"POST", "/v0/rooms/:/presence"},

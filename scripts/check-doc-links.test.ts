@@ -66,12 +66,35 @@ describe("findBrokenLinks", () => {
     expect(check("```\nx\n```\n[a](nope.md)")).toEqual(["nope.md"]);
   });
 
-  it("skips schemes, anchors, angle brackets, and placeholders", () => {
+  it("skips schemes, empty fragments, angle brackets, and placeholders", () => {
     const markdown = [
-      "[a](https://example.com/x) [b](mailto:a@b.c) [c](#section)",
+      "[a](https://example.com/x#section) [b](mailto:a@b.c) [c](#)",
       "[d](<nope file.md>) [e](./{name}.md) [f](./<id>.md) [g]($VAR/x.md)",
     ].join("\n");
     expect(check(markdown)).toEqual([]);
+  });
+
+  it("checks same-page fragments against the supplied Markdown", () => {
+    const markdown = [
+      "[setup](#set-up-make) [encoded](#caf%C3%A9)",
+      "[stale](#old-title) [invalid](#bad%ZZ) [example](#example)",
+      "## Set up `make`",
+      "### Café",
+      "```md",
+      "# Example",
+      "```",
+    ].join("\n");
+    expect(check(markdown)).toEqual(["#old-title", "#bad%ZZ", "#example"]);
+  });
+
+  it("numbers repeated headings without colliding with existing anchors", () => {
+    const markdown = [
+      "# Setup",
+      "## Setup-1",
+      "## Setup",
+      "[second](#setup-2) [missing](#setup-3)",
+    ].join("\n");
+    expect(check(markdown)).toEqual(["#setup-3"]);
   });
 
   it("decodes percent-encoded names and strips fragments and queries", () => {
@@ -100,6 +123,15 @@ describe("findBrokenLinks", () => {
     expect([...headingAnchors("```\n# Not a heading\n```\n# Real")]).toEqual([
       "real",
     ]);
+  });
+
+  it("matches GitHub heading anchors around removed punctuation such as ampersands and slashes", () => {
+    const markdown = [
+      "[arch](#1-architecture--isolation) [keys](#2-key--spki-pinning)",
+      "## 1. Architecture & Isolation",
+      "## 2. Key / SPKI Pinning",
+    ].join("\n");
+    expect(check(markdown)).toEqual([]);
   });
 });
 

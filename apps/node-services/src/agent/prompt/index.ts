@@ -35,3 +35,13 @@ export type {
   StaticPrefixBundle,
   StaticPrefixVariants,
 } from "./static-prefixes.js";
+export {
+  computeContextResourcesSha256,
+  renderContextResources,
+  renderContextResourcesBody,
+  REVOKED_CONTEXT_RESOURCES_BODY,
+} from "./context-resources.js";
+export type {
+  ContextResourcesSnapshot,
+  RenderContextResourcesOptions,
+} from "./context-resources.js";

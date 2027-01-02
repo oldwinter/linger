@@ -108,7 +108,12 @@ function createStagedArchive(options?: {
   mkdirSync(installDir, { recursive: true });
   mkdirSync(downloads, { recursive: true });
   mkdirSync(path.join(stagedDir, "resources", "computer"), { recursive: true });
+  mkdirSync(path.join(stagedDir, "resources", "launcher"), { recursive: true });
   writeFileSync(path.join(stagedDir, "LingerX.exe"), "MZ-valid-exe");
+  writeFileSync(
+    path.join(stagedDir, "resources", "launcher", "LingerX.exe"),
+    "MZ-valid-launcher",
+  );
   writeFileSync(
     path.join(stagedDir, "resources", "computer", "linger-computer-daemon.exe"),
     "MZ-valid-helper",

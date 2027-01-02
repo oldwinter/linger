@@ -869,8 +869,8 @@ func TestStatelessMultiPodPairingTokenAndCredentialSealing(t *testing.T) {
 	if fn.lastPollID != "node_pair_1" {
 		t.Fatalf("expected inner node pairing ID node_pair_1, got %q", fn.lastPollID)
 	}
-	if polled.Binding.RemoteUserID != "u@im.wechat" {
-		t.Fatalf("unexpected remote user id: %+v", polled.Binding)
+	if polled.Binding.RemoteUserID != "u@im.wechat" || polled.Binding.LinkedAccountID != "bot@im.bot" {
+		t.Fatalf("unexpected accounts: %+v", polled.Binding)
 	}
 
 	internal, err := podB.ListEnabledInternal(context.Background())
@@ -1497,10 +1497,13 @@ func TestLocalChannelReservesCleanupBeforeLostStartResponse(t *testing.T) {
 		if target.Session == nil || fs.reservation.ID == "" || *target.Session != "local-"+fs.reservation.ID {
 			t.Fatal("start dispatched before reservation")
 		}
+		if target.Language == nil || *target.Language != "zh-CN" {
+			t.Fatal("start lost the owner's language")
+		}
 		session = *target.Session
 		return NodePairingResult{}, context.DeadlineExceeded
 	}
-	_, err := svc.StartPairingOnComputer(t.Context(), "ten_1", "acc_1", "act_1", "plugin.example.chat", "computer", strings.Repeat("a", 64))
+	_, err := svc.StartPairingOnComputer(t.Context(), "ten_1", "acc_1", "act_1", "plugin.example.chat", "computer", strings.Repeat("a", 64), "zh-CN")
 	if !errors.Is(err, context.DeadlineExceeded) || session == "" {
 		t.Fatal(err)
 	}
@@ -1537,7 +1540,7 @@ func TestColdChannelCatalogFailureIsRetryable(t *testing.T) {
 }
 
 func TestPairingRejectsNonCanonicalFingerprintBeforeReservation(t *testing.T) {
-	_, err := (&Service{}).StartPairingOnComputer(t.Context(), "tenant", "account", "actor", "plugin.example.chat", "pc", strings.Repeat("A", 64))
+	_, err := (&Service{}).StartPairingOnComputer(t.Context(), "tenant", "account", "actor", "plugin.example.chat", "pc", strings.Repeat("A", 64), "")
 	if !errors.Is(err, ErrInvalid) {
 		t.Fatalf("got %v", err)
 	}

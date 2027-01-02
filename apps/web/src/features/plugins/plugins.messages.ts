@@ -29,7 +29,7 @@ export const pluginsMessages = defineMessages("plugins", {
   refreshAfterInstall:
     "Installed. Refresh the plugin list on the original Computer.",
   updateWarning:
-    "Review the new version before enabling it again. You may need to sign in or pair channels again.",
+    "Review the new version before enabling it again. It can then use the channel accounts you already connected. You may still need to sign in or pair again.",
   runsCode: "Can run programs on this Computer",
   requirements: "Requires",
   npm: "Installs via npm",
@@ -111,9 +111,6 @@ export const pluginsMessages = defineMessages("plugins", {
     "Settings and credentials will be removed. The unverified package will be kept at {path} for recovery. Separate plugin data is kept.",
   uninstallNotice:
     "Removes the plugin, settings and credentials. Data stored inside its installation folder will be lost. Separate plugin data is kept.",
-  unavailable:
-    "This Agent’s runtime plugin is not ready. Check the plugin or choose another runtime.",
-  manage: "Manage plugins",
   uninstallAria: "Uninstall {name}",
   enableAria: "Enable {name}",
   allowUnverifiedTitle: "Allow unverified local plugins",

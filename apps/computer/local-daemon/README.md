@@ -132,12 +132,15 @@ Routine non-security discovery of un-granted, non-official packages still reads
 the package's own files and npm launchers while comparing the name, size and
 modification time of each dependency against `<StateDirectory>/plugin-checks.json`
 so tens of thousands of unchanged dependencies are not re-read unnecessarily on
-Windows; losing `plugin-checks.json` costs one full read. Explicit discovery,
-daemon startup, owner configuration, browser sign-in, and every new process
-launch or probe immediately verify installed dependency bytes on disk rather
-than relying on cached file metadata, so any byte edit (even with unchanged size
-and modification time) changes the fingerprint, revokes prior consent and
-revokes any official marketplace exception. Between 15-minute full dependency
+Windows; losing `plugin-checks.json` costs one full read. Explicit discovery and
+daemon startup immediately verify installed dependency bytes on disk when
+carrying forward consent or verifying an official receipt, while un-granted,
+non-official packages may reuse a matching disk stamp in either mode. Owner
+configuration, browser sign-in, and every new process launch or probe always
+verify installed dependency bytes on disk immediately rather than relying on
+cached file metadata, so any byte edit (even with unchanged size and
+modification time) changes the fingerprint, revokes prior consent and revokes
+any official marketplace exception. Between 15-minute full dependency
 checks, the one-minute scheduled monitor sweep checks package files and npm
 launchers and may keep previously published discovery metadata until that
 interval expires, while every new runtime, channel or connector launch, probe,
@@ -155,7 +158,10 @@ that the owner reviewed. Discovery can omit the fingerprint. A request that
 supplies one must match the current package, even on refresh. Changing the
 package suspends its previous grant and credentials on rediscovery. A
 byte-for-byte restoration can reuse the original grant until replaced.
-Startup restores Skill mounts. After the control server starts, an independent
+Startup checks the installed packages and restores Skill mounts before the
+Computer connects. A check that takes longer than five seconds, such as the first
+full read of a large package, continues after the connection. Until it ends,
+turns have no plugin tools or Skills. After the control server starts, an independent
 plugin monitor refreshes OAuth grants and probes up to four runtimes or
 connectors at a time. Built-in Runtime diagnostics never wait for that sweep.
 The first complete plugin inventory follows separately. A cold operation with
@@ -532,6 +538,14 @@ identity/Registration/Assignment/Context/Operation stores, and connects only to
 the configured Linger Runner Gateway. Runtime executable paths, process
 environment, and physical workspace paths are resolved locally and never come
 from an Operation wire request.
+
+Shared Task storage lays out new Rooms under
+`<StateDirectory>/t/<roomKey>/<taskId>` (where `<roomKey>` is the 32-hex
+SHA-256 prefix of the NUL-separated tenant, Agent, and origin Room IDs) so
+Windows paths stay well below the 260-character `MAX_PATH` limit. Rooms that
+already exist on disk or have registered SQLite links under
+`<StateDirectory>/task-workspaces/tenants/<key>/agents/<key>/rooms/<key>/tasks/`
+stay pinned to that legacy Room directory without migration.
 
 The Daemon pings the Runner Gateway connection every 10 seconds with WebSocket
 control frames and drops it when no data or Pong arrives for 30 seconds, then
@@ -1522,10 +1536,17 @@ heredoc (`internal/permission/shell_text.go`). Named variables such as `"$id"`,
 `$(...)`, and the positional parameters of a shell function pass.
 
 - Claude checks it in its tool policy, on both the PreToolUse hook and
-  `can_use_tool`. On Windows, Claude's tool policy also refuses Git Bash `find`
-  invocations targeting `/` or `/proc` (`permission.WindowsGitBashRootFind`)
-  before execution or permission review so they cannot hang in MSYS2's
-  `/proc/registry`.
+  `can_use_tool`. On Windows, Claude's tool policy also refuses Git Bash GNU
+  `find` invocations (excluding explicit `System32`/`SysWOW64` `find.exe`
+  text-filter calls) targeting `/`, `/proc`, a Windows drive root (`/c`, `C:/`),
+  parent traversal above home (`~/..`), or an unbounded, deep (`-maxdepth > 2`),
+  or symlink-following (`-L`/`-follow`) user-home root (`~`, `~<user>`, `$HOME`,
+  `$USERPROFILE`, `${USERPROFILE//\\//}`, `$(cygpath -u "$USERPROFILE")`,
+  `/c/Users[/<user>]`, `"/c/Users/$USERNAME"`, `C:/Users[/<user>]`), including
+  relative or default-path `find` calls after chained `cd`/`pushd` into a root
+  or home directory (`permission.WindowsGitBashRootFind`) before execution or
+  permission review so they cannot hang in MSYS2's `/proc/registry` or NTFS
+  junctions and AppData.
 - Codex runs `linger-computer-daemon shell-text-hook` as a
   PreToolUse hook for every shell command. Codex on Windows runs PowerShell,
   so it gets no hook.
@@ -1540,22 +1561,37 @@ heredoc (`internal/permission/shell_text.go`). Named variables such as `"$id"`,
   `pipefail`, a producer killed by `SIGPIPE` when a downstream reader closes
   early (such as `| head`, exit `141`) or a non-zero upstream stage (such as
   `grep` with no matches piped to `wc -l`) fails the pipeline; a command that
-  wants to ignore upstream failures can run `set +o pipefail`. On Windows, when
-  a non-WSL Git Bash runtime (bundled PortableGit or installed Git for Windows)
-  is available and the connected Agent Service advertises `windows_git_bash` in
-  `runner.welcome.service_features`, Pi exposes both `bash` (with `pipefail`,
-  explicit `shellPath` via `LINGER_PI_GIT_BASH_PATH`, `MSYS_NO_PATHCONV=1`,
-  `MSYS2_ARG_CONV_EXCL=*`, UTF-8 locale defaults, a 120-second default timeout,
-  and `teamhub` → `teamhub.exe` dispatch) and `powershell` (overridden to set
-  UTF-8 `$OutputEncoding` and console encodings); on bash-less hosts or older
-  Agent Services, Windows Pi falls back to `powershell` only (skipping
-  `pipefail`). Windows Pi also passes `LINGER_PI_SHELL_TEXT_HOOK` so the
+  wants to ignore upstream failures can run `set +o pipefail`. On Windows, the
+  Daemon applies default-if-absent non-interactive and UTF-8 runtime variables
+  (`PYTHONUTF8=1`, `PYTHONIOENCODING=utf-8`, `GIT_TERMINAL_PROMPT=0`,
+  `GCM_INTERACTIVE=never`, `GIT_PAGER=cat`, `PAGER=cat`, `PIP_NO_INPUT=1`,
+  `GH_PROMPT_DISABLED=1`) to `baseProviderEnvironment` (preserving any explicit
+  case-insensitive caller override), forwards any non-empty values to Codex via
+  `shell_environment_policy.set.*`, and sets default-if-absent
+  `CLAUDE_CODE_GIT_BASH_PATH` when a non-WSL Git Bash runtime is resolved so
+  Claude Code inherits Linger's verified Git Bash unless explicitly overridden.
+  When a non-WSL Git Bash runtime (bundled PortableGit or installed Git for
+  Windows) is available and the connected Agent Service advertises
+  `windows_git_bash` in `runner.welcome.service_features`, Pi exposes both
+  `bash` (with `pipefail`, explicit `shellPath` via `LINGER_PI_GIT_BASH_PATH`,
+  `MSYS_NO_PATHCONV=1`, `MSYS2_ARG_CONV_EXCL=*`, UTF-8 locale defaults, the
+  default-if-absent Windows agent defaults, a 120-second default timeout, and
+  `teamhub` → `teamhub.exe` dispatch) and `powershell` (overridden via
+  `POWERSHELL_UTF8_PREFIX` to set UTF-8 `$OutputEncoding` and console
+  encodings, `$ProgressPreference = 'SilentlyContinue'`, and Windows PowerShell
+  5.1 UTF-8 `$PSDefaultParameterValues` for `Out-File`, `Set-Content`,
+  `Add-Content`, and `Export-Csv`, plus the default-if-absent Windows agent
+  defaults via `spawnHook` and a 120-second default timeout); on bash-less
+  hosts or older Agent Services, Windows Pi falls back to `powershell` only
+  (skipping `pipefail`). Windows Pi also passes `LINGER_PI_SHELL_TEXT_HOOK` so the
   extension invokes `linger-computer-daemon shell-text-hook` in
   `pi.on("tool_call")` before permission review and `pipefail` for both `bash`
-  (fast-pathed on `teamhub` with `$`/backticks or `find`/`find.exe` with `/` or
-  `\`, refusing root/`/proc` `find` searches via
+  (fast-pathed on `teamhub` with `$`/backticks or `find`/`find.exe` with `/`,
+  `\`, `~`, `:`, `$`, or `cd`/`pushd`, refusing root, `/proc`, drive-root,
+  above-home traversal, and unbounded/`-maxdepth > 2`/symlink-following
+  user-home `find` searches — including after chained `cd`/`pushd` — via
   `permission.WindowsGitBashRootFind` so they never traverse MSYS2's
-  `/proc/registry`) and `powershell` calls (`powershell` passes
+  `/proc/registry` or NTFS junctions and AppData) and `powershell` calls (`powershell` passes
   `tool_name: "powershell"` and `powershell_51` for
   `teamhub` commands containing `"`, `<<`, or `$`), refusing
   POSIX heredocs (`<<'EOF'`), unescaped numeric dollar amounts (`$6` in
@@ -1574,23 +1610,54 @@ heredoc (`internal/permission/shell_text.go`). Named variables such as `"$id"`,
   `MCP_UI_TOTAL_BLOCK_THRESHOLD = 6`), and blocks after 2 consecutive guard
   failures (`UI_NO_ACTION` / `UI_LOOP_GUARD`,
   `MCP_UI_GUARD_BLOCK_THRESHOLD = 2`) so repeated failing retries stop early.
-  The same guard also stops a Run that keeps making the same calls of Pi's own
-  tools and getting the same results, failing or not: when the last one, two or
-  three calls (tool and input) have come round with identical results 3 times
-  it adds one warning to the result, and after 5 rounds it blocks every call
-  of that round until the Run does something else (`REPEAT_LOOP_WARN_THRESHOLD = 3`,
-  `REPEAT_LOOP_BLOCK_THRESHOLD = 5`, `REPEAT_LOOP_MAX_PERIOD = 3`). A changed
-  input or result ends the count. `mcp__*` calls are not counted and start the
-  count over, since a UI or browser call can move something and still read the
-  same; calls made by a script (`parentToolCallId`) are ignored.
+  Pi's repeat guard tracks cycles of one to three top-level tool calls with
+  identical inputs and results, including failures. It warns once after three
+  rounds and blocks each call in the cycle after five
+  (`REPEAT_LOOP_WARN_THRESHOLD = 3`, `REPEAT_LOOP_BLOCK_THRESHOLD = 5`,
+  `REPEAT_LOOP_MAX_PERIOD = 3`). A top-level `mcp__*` call resets the cycle
+  because a UI action may change state without changing its output. Calls
+  made by a script (`parentToolCallId`) are ignored.
+
+  From the first block, changing or omitting a `read` limit can still reveal
+  new data. If every unblocked call in the batch successfully rereads the
+  same data at a path and offset in the cycle, those regions stay blocked
+  across limits. The batch counts as one turn without progress, just like
+  a fully blocked batch. A new region, changed data, a read error or other
+  work releases the lock for the whole batch. User input resets the guard.
+
+  After two such turns without progress, the next fully repeat-blocked
+  batch ends the Run. Pi keeps its `toolUse` stop reason and the raw trace,
+  omits the terminal batch from future context and skips automatic post-run
+  compaction. At settlement the extension signals `linger.repeat_loop` so the
+  Daemon reports a non-retryable failure. The separate shell and UI failure
+  guards alone do not trigger this stop.
+
   An automatic compaction (`threshold` or `overflow`) carries no instructions
   from Pi, so `pi-mcp.mjs` gives it the keep requirements an idle compaction
   gets from the Agent Service (`AUTO_COMPACTION_KEEP_INSTRUCTIONS`, the same
   text as `renderCompactInstructions()`; a node-services test holds the two
   equal), and the summary of a long Run keeps the latest requests, Task ids,
-  produced files and the next step however the compaction started. A UI loop
+  produced files and the next step however the compaction started. For small
+  context windows (`<= 65536` tokens), `registerCompactionGuard` also appends
+  `SMALL_WINDOW_COMPACTION_BUDGET_INSTRUCTIONS`, monotonically lowers compaction
+  thinking via `resolveCompactionThinkingLevel` (respecting `thinkingLevelMap`
+  and `compat.thinkingFormat` without ever upgrading a lower level), and caps
+  compaction output tokens proportionally via `resolveCompactionMaxTokens`
+  (leaving `> 65536` models untouched). A UI loop
   compacted without a model request (`buildZeroLlmUiCompaction`) asks for no
-  summary and is left as it is.
+  summary and is left as it is. On small context windows (`<= 65536` tokens),
+  `registerSmallWindowToolOutputGuard` (`tools/pi-tool-output-guard.mjs`) also
+  bounds single text tool results from `read`, `bash`, `powershell`, `grep`,
+  `find`, and `ls` to `smallWindowToolOutputMaxBytes(contextWindow)`
+  (`min(51200, max(8192, floor(contextWindow * 0.375)))`, e.g. `12288` bytes at
+  32K) at UTF-8-safe boundaries without altering image blocks,
+  `[Linger loop guard]` warning blocks, or MCP tools: `read` truncates on line
+  boundaries with a next-`offset` continuation hint (on mid-line truncation of
+  an overlong line, pointing directly at `event.input.path` when present or
+  spilling to a private `0600` temp file when `input.path` is absent), while
+  shell/search tools return a 60% head + 40% tail preview and reuse
+  `event.details.fullOutputPath` when present or spill the full output to a
+  private `0600` temp file when writable.
   `pi-mcp.mjs` also guards automatic `session_before_compact` runs (leaving
   `reason: "manual"` on Pi's native path) with a 3-tier token admission check
   (`estimateCompactionTokens`), bounded 2-attempt compaction retries using soft
@@ -1626,15 +1693,21 @@ heredoc (`internal/permission/shell_text.go`). Named variables such as `"$id"`,
   streaming) and converts `stopReason: "length"` output-cap truncations—and any
   `length`-truncated response containing tool calls—into `stopReason: "error"`
   in `message_end` before Pi's tool loop can run or emit synthetic failed tool
-  results, preserves `usage` and the raw transcript entry for diagnostics, and
-  appends a `context_edit` (`replacement: null`) on `turn_end` so the truncated
-  response is omitted from future model context and post-run overflow
-  compaction/retry. For non-overflow `max_output_tokens` truncations, the guard
-  schedules bounded internal self-healing retries on `agent_before_settle`
-  (default 2 consecutive retries, 6 per Run), coordinating the operation-wide
-  budget across stop-hook continuations through the synchronous
-  `ctx.ui.input("linger.incomplete_response_retry_budget", ...)` dialog (with
-  local-counter fallback on standalone hosts) and appending a
+  results, preserving `usage` and the raw transcript entry for diagnostics. Both
+  `pi-mcp.mjs` (`lengthIndicatesContextOverflow`) and Go
+  (`piLengthIndicatesContextOverflow`) distinguish Pi's client-side context
+  safety-margin clamps from true context overflow: when
+  `requestMaxTokens < modelMaxTokens` yet usage and `contextWindow` show
+  `promptTokens > 0`, `promptTokens + modelMaxTokens <= contextWindow`,
+  `total < contextWindow`, and `requestMaxTokens >= min(modelMaxTokens, 2048)`,
+  the stop stays a recoverable output-cap truncation instead of
+  `context_too_long`. Non-overflow
+  `max_output_tokens` truncations append `context_edit` (`replacement: null`) on
+  `turn_end` and schedule bounded internal self-healing retries on
+  `agent_before_settle` (default 2 consecutive retries, 6 per Run), coordinating
+  the operation-wide budget across stop-hook continuations through the
+  synchronous `ctx.ui.input("linger.incomplete_response_retry_budget", ...)`
+  dialog (with local-counter fallback on standalone hosts) and appending a
   hidden `linger.incomplete_response_retry` `custom_message` guiding the model
   to keep reasoning brief or split large writes/edits into smaller calls before
   continuing in-place; unrecovered retry reminders are omitted via
@@ -1642,14 +1715,21 @@ heredoc (`internal/permission/shell_text.go`). Named variables such as `"$id"`,
   surface `Incomplete response returned, reason: max_output_tokens`. True
   context overflows never enter this retry loop: non-tool-call overflows remain
   `stopReason: "length"` for Pi's overflow compaction recovery, while
-  tool-call overflows terminate immediately with structured
-  `context_length_exceeded` for `RunLoop` session recovery. Daemon preserves
+  tool-call overflows rewrite to `stopReason: "error"` with structured
+  `context_length_exceeded` and defer `context_edit` (`replacement: null`) from
+  `turn_end` to `agent_before_settle` (unless aborted) so Pi's `_checkCompaction`
+  retains explicit overflow recovery eligibility and runs `_omitRecoveryAttempt`
+  plus in-place overflow compaction when compaction is enabled, while omitting
+  the truncated entry and terminating with `context_length_exceeded` for
+  `RunLoop` session recovery when compaction is disabled or already exhausted.
+  Daemon preserves
   abort-grace handling on `stopReason: "aborted"`,
   clears buffered assistant output and trailing text on failed or aborted
   messages while keeping `usage`, failure codes, and diagnostics, and only maps
   an aborted turn to `context_too_long` / `contextWindowExceeded` when
   `abortRequested: true` (while caller cancellation still takes precedence and
   clean replies are preserved).
+
 - Antigravity runs the same `permission.ShellTextRewritten` check inside its
   managed `PreToolUse` hook for `run_command` (except on Windows, where shells
   are PowerShell), returning `{"decision":"deny","reason":...}` so the model

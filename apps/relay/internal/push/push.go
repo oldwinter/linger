@@ -170,6 +170,8 @@ type Alert struct {
 	Kind string
 	// Level is the notification interruption level ("active" or "time-sensitive").
 	Level string
+	// MutableContent requests iOS Notification Service Extension processing (for E2EE previews).
+	MutableContent bool
 	// Data holds the opaque handle fields routed back to the mobile app.
 	Data map[string]string
 	// LiveActivity carries the sanitized payload when Kind is KindLiveActivity.
@@ -178,6 +180,25 @@ type Alert struct {
 
 type backend interface {
 	Deliver(ctx context.Context, msg Alert) (DeliveryStatus, error)
+}
+
+const (
+	minCiphertextLength = 68
+	maxCiphertextLength = 1800
+)
+
+func validCiphertext(value string) bool {
+	if len(value) < minCiphertextLength || len(value) > maxCiphertextLength {
+		return false
+	}
+	for i := 0; i < len(value); i++ {
+		c := value[i]
+		if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' {
+			continue
+		}
+		return false
+	}
+	return true
 }
 
 // Alert texts per kind and interface language. They name the kind of event,
@@ -619,6 +640,10 @@ type sendRequest struct {
 	Kind         string               `json:"kind"`
 	Handle       sendHandle           `json:"handle"`
 	LiveActivity *liveActivityRequest `json:"live_activity,omitempty"`
+	// Ciphertext is an optional end-to-end encrypted preview envelope sealed by
+	// the user's computer for the target phone. The Push Service validates its
+	// shape and forwards it untouched without inspecting or logging it.
+	Ciphertext string `json:"ciphertext,omitempty"`
 }
 
 var (
@@ -770,7 +795,6 @@ func (s *Service) handleSend(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "INVALID_REQUEST")
 		return
 	}
-
 	now := s.options.Now()
 	isLiveActivity := request.Kind == KindLiveActivity
 	var (
@@ -795,7 +819,10 @@ func (s *Service) handleSend(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-
+	if request.Ciphertext != "" && !validCiphertext(request.Ciphertext) {
+		writeError(w, http.StatusBadRequest, "INVALID_REQUEST")
+		return
+	}
 	grant, err := s.open(request.Grant)
 	if err != nil || grant.HostID != request.Handle.HostID {
 		writeError(w, http.StatusUnauthorized, "GRANT_INVALID")
@@ -857,13 +884,17 @@ func (s *Service) handleSend(w http.ResponseWriter, r *http.Request) {
 		if request.Handle.DecisionID != "" {
 			data["decision_id"] = request.Handle.DecisionID
 		}
+		if request.Ciphertext != "" {
+			data["ct"] = request.Ciphertext
+		}
 		msg = Alert{
-			Token: target,
-			Title: alertTitleForKind(request.Kind, grant.Language),
-			Body:  alertBody(request.Kind, grant.Language),
-			Kind:  request.Kind,
-			Level: alert.level,
-			Data:  data,
+			Token:          target,
+			Title:          alertTitleForKind(request.Kind, grant.Language),
+			Body:           alertBody(request.Kind, grant.Language),
+			Kind:           request.Kind,
+			Level:          alert.level,
+			MutableContent: request.Ciphertext != "",
+			Data:           data,
 		}
 	}
 
@@ -907,6 +938,26 @@ func (s *Service) deliver(ctx context.Context, provider Provider, msg Alert) (De
 	return b.Deliver(ctx, msg)
 }
 
+const maxAPNSCollapseIDBytes = 64
+
+// pushCollapseKey derives an APNs-safe (<= 64-byte) collapseId / Android tag.
+// Message alerts hash (room_id, event_id) so distinct Agent replies stack per
+// Room without exceeding APNs's 64-byte apns-collapse-id limit on real IDs;
+// decision and verification alerts keep "<kind>:<room_id>" when <= 64 bytes
+// and hash the room ID otherwise.
+func pushCollapseKey(kind, roomID, eventID string) string {
+	if kind == "message" {
+		sum := sha256.Sum256([]byte(roomID + "\x00" + eventID))
+		return "message:" + hex.EncodeToString(sum[:16])
+	}
+	key := kind + ":" + roomID
+	if len(key) <= maxAPNSCollapseIDBytes {
+		return key
+	}
+	sum := sha256.Sum256([]byte(roomID))
+	return kind + ":" + hex.EncodeToString(sum[:16])
+}
+
 type expoBackend struct {
 	accessToken string
 	url         string
@@ -919,14 +970,18 @@ func (b *expoBackend) Deliver(ctx context.Context, msg Alert) (DeliveryStatus, e
 	if msg.Kind == KindLiveActivity {
 		return DeliveryOK, errors.New("expo backend does not support liveactivity pushes")
 	}
-	// One notification per Room and kind: a new one replaces the last on
-	// iOS (collapseId) and Android (tag), and a Room's alerts group together.
-	room := msg.Data["kind"] + ":" + msg.Data["room_id"]
+	// Message alerts stack per Room (threadId) without overwriting earlier
+	// Agents' unread replies; decision and verification alerts still collapse
+	// per Room and kind.
+	collapseKey := pushCollapseKey(msg.Data["kind"], msg.Data["room_id"], msg.Data["event_id"])
 	message := map[string]any{
 		"to": msg.Token, "title": msg.Title, "body": msg.Body, "data": msg.Data,
 		"sound": "default", "priority": "high",
-		"collapseId": room, "tag": room, "threadId": msg.Data["room_id"],
+		"collapseId": collapseKey, "tag": collapseKey, "threadId": msg.Data["room_id"],
 		"interruptionLevel": msg.Level,
+	}
+	if msg.MutableContent {
+		message["mutableContent"] = true
 	}
 	if msg.Data["kind"] == "verification" {
 		// Do not let a provider queue the alert beyond the maximum page wait.

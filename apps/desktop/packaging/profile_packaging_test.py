@@ -146,6 +146,12 @@ class WinSlimProfileTest(unittest.TestCase):
         daemon = os.path.join(self.root, "linger-computer-daemon.exe")
         with open(daemon, "wb") as out:
             out.write(b"MZ")
+        win_launcher = os.path.join(self.root, "linger-win-launcher.exe")
+        with open(win_launcher, "wb") as out:
+            out.write(b"MZ-launcher")
+        win_cli_shim = os.path.join(self.root, "linger-cli-shim.exe")
+        with open(win_cli_shim, "wb") as out:
+            out.write(b"MZ-cli-shim")
 
         workdir = os.path.join(self.root, "work")
         os.makedirs(workdir, exist_ok=True)
@@ -164,6 +170,8 @@ class WinSlimProfileTest(unittest.TestCase):
         with (
             mock.patch.object(self.win, "DESKTOP", desktop),
             mock.patch.object(self.win, "DAEMON", daemon),
+            mock.patch.object(self.win, "WIN_LAUNCHER", win_launcher),
+            mock.patch.object(self.win, "WIN_CLI_SHIM", win_cli_shim),
             mock.patch.object(self.win, "electron_zip", return_value=electron_zip),
             mock.patch.object(self.win, "pwsh_zip", return_value="pwsh.zip"),
             mock.patch.object(self.win, "git_bash_archive", return_value="git.7z.exe"),
@@ -181,6 +189,8 @@ class WinSlimProfileTest(unittest.TestCase):
                 profile="slim",
                 windows_shell_out=shell_out,
             )
+
+        self.assertTrue(os.path.isfile(os.path.join(stage, "resources", "launcher", "LingerX.exe")))
 
         self.assertFalse(os.path.exists(os.path.join(stage, "resources", "runtime", "pwsh")))
         self.assertFalse(os.path.exists(os.path.join(stage, "resources", "runtime", "git-bash")))

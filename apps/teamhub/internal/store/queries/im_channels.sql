@@ -259,6 +259,13 @@ WITH verified AS (
     ON CONFLICT (binding_id) DO UPDATE
         SET reason = EXCLUDED.reason
     RETURNING binding_id
+), reread AS (
+    -- The Room exists before its first binding, so its Agent may already have
+    -- read a channel without capabilities.
+    UPDATE agent_execution_contexts
+    SET state_revision = state_revision + 1, updated_at = clock_timestamp()
+    WHERE context_kind = 'meta' AND room_id = sqlc.narg(outbound_room_id)::text
+      AND terminal_reason IS NULL
 )
 INSERT INTO im_channel_bindings (
     id, tenant_id, account_id, human_actor_id, provider, enabled,
@@ -370,6 +377,16 @@ cancel AS (
     WHERE p.tenant_id = l.prev_tenant_id
       AND p.human_actor_id = l.prev_human_actor_id
       AND p.provider = l.prev_provider
+),
+reread AS (
+    -- Capabilities are readable only while the binding is enabled.
+    UPDATE agent_execution_contexts context
+    SET state_revision = context.state_revision + 1, updated_at = clock_timestamp()
+    FROM locked l
+    WHERE sqlc.arg(enabled)::boolean
+      AND context.context_kind = 'meta'
+      AND context.room_id = sqlc.narg(outbound_room_id)::text
+      AND context.terminal_reason IS NULL
 )
 UPDATE im_channel_bindings
 SET id = CASE

@@ -39,6 +39,7 @@ import {
   FileDownloadProgressBar,
 } from "./file-download-control";
 import { filePreviewMessages } from "./file-preview.messages";
+import { MessageAudioCard } from "./message-audio-card";
 import { MessageFileItem } from "./message-file-item";
 import { useFileDownload, type FileDownloadState } from "./use-file-download";
 import { chatMessages } from "../chat/chat.messages";
@@ -131,13 +132,25 @@ export function MessageFileAttachment({
     filename: resolvedFilename,
     resetKey: activeDocumentId,
   });
+  const resolvedMediaType = resolveArtifactPreviewMediaType(
+    sourceFilename,
+    mediaType ?? "",
+  );
   const video =
     canOpen &&
     versionId &&
+    client &&
     renderer === "media" &&
-    resolveArtifactPreviewMediaType(sourceFilename, mediaType ?? "").startsWith(
-      "video/",
-    )
+    resolvedMediaType.startsWith("video/")
+      ? versionId
+      : undefined;
+  const audio =
+    canOpen &&
+    versionId &&
+    client &&
+    !isOnlineDocument &&
+    renderer === "media" &&
+    resolvedMediaType.startsWith("audio/")
       ? versionId
       : undefined;
   const icon = (
@@ -160,6 +173,10 @@ export function MessageFileAttachment({
       {voiceAction}
     </span>
   );
+  const detail = fileItemDetail(
+    typeLabel ?? artifactFileTypeLabel(sourceFilename, mediaType, t),
+    sizeBytes,
+  );
   const item = (
     <div
       className={
@@ -174,10 +191,7 @@ export function MessageFileAttachment({
         }
         extraAction={voiceAction}
         desktopActions={desktopActions}
-        detail={fileItemDetail(
-          typeLabel ?? artifactFileTypeLabel(sourceFilename, mediaType, t),
-          sizeBytes,
-        )}
+        detail={detail}
         disabled={disabled}
         downloadState={download.state}
         iconKind={iconKind}
@@ -211,6 +225,26 @@ export function MessageFileAttachment({
       key={video}
       versionId={video}
     />
+  ) : audio ? (
+    <div className="w-(--chat-card-file-width) max-w-full min-w-0">
+      <MessageAudioCard
+        desktopActions={desktopActions}
+        detail={detail}
+        disabled={disabled}
+        documentId={documentId}
+        downloadState={download.state}
+        extraAction={voiceAction}
+        filename={filename}
+        key={audio}
+        mediaType={resolvedMediaType}
+        onCancelDownload={download.cancel}
+        onDownload={download.start}
+        onOpen={canOpen ? onOpen : undefined}
+        sizeBytes={sizeBytes}
+        sourceFilename={sourceFilename}
+        versionId={audio}
+      />
+    </div>
   ) : (
     item
   );
@@ -339,7 +373,7 @@ function MessageVideo({
   if (failed) return fallback;
   return (
     <div
-      className="w-fit max-w-[min(100%,28rem)] overflow-hidden rounded-xl border border-app-border/60 bg-black"
+      className="card-video-frame w-fit max-w-[min(100%,28rem)] overflow-hidden rounded-2xl border border-app-border/60 bg-black"
       onPointerEnter={hoverPreview.handleCardPointerEnter}
       onPointerLeave={hoverPreview.handleCardPointerLeave}
       ref={cardRef}

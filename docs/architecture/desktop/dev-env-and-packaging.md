@@ -61,11 +61,25 @@
 ## Build & Tool Staging Scripts
 
 - `scripts/build-daemon.mjs`: cross-compiles the daemon, stamped with the
-  `apps/computer` release the Gateway checks, and the Windows Desktop TeamHub
-  CLI launcher (`cmd/linger-teamhub-launcher`) to `dist/teamhub-cli/teamhub.exe`.
+  `apps/computer` release the Gateway checks, the Windows Desktop TeamHub CLI
+  launcher (`cmd/linger-teamhub-launcher`) to `dist/teamhub-cli/teamhub.exe`,
+  the zero-lock Windows outer thin launcher (`cmd/linger-win-launcher`) to
+  `dist/computer/win32-x64/linger-win-launcher.exe`, and the console-subsystem
+  CLI shim (`cmd/linger-cli-shim`) to `dist/computer/win32-x64/linger-cli-shim.exe`.
   `make check-desktop` runs `build-daemon.mjs --all` and requires Go. The
   Desktop unit test checks the Windows launcher build arguments with a stub
   process. Windows CI builds and runs the launcher in `teamhub-cli-windows`.
+  `packaging/win/package.py` stamps `linger.ico` + `VersionInfo` onto the thin
+  launcher via `packaging/win/resources.mjs`, bundles `resources/launcher/LingerX.exe`
+  and `resources/launcher/linger-cli.exe` in portable zips (verified by
+  `verify_win_launcher_archive`), and `packaging/win/installer.nsi` +
+  `packaging/win/versioned-layout.nsh` install payloads into
+  `$INSTDIR\app-${VERSION}` (or an unused sibling `app-${VERSION}-<FileTime>`
+  on same-version reinstall), write `$INSTDIR\current.json` + outer thin
+  launcher `$INSTDIR\LingerX.exe` + `bin\{linger-cli.exe,linger.cmd,lingerx.cmd}`
+  (with non-fatal post-commit CLI warning on failure) + legacy uninstaller
+  compat markers, resolve `$INSTDIR\current.json`, and probe all existing
+  `app-*` and flat locks before stop/close.
 - `scripts/stage-computer-tools.mjs`: stages the browser and computer-control
   tools (with `@earendil-works/pi-coding-agent`'s `createMcpExtension` bundled
   beside `jiti`, `@playwright/mcp`, `quickjs-wasi`, and Cua drivers) and their

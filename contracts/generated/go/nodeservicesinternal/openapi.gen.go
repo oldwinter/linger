@@ -4749,9 +4749,12 @@ type InternalIMChannelRevokeResult struct {
 
 // InternalIMChannelTarget defines model for InternalIMChannelTarget.
 type InternalIMChannelTarget struct {
-	ComputerId   string `json:"computer_id"`
-	Fingerprint  string `json:"fingerprint"`
-	OwnerActorId string `json:"owner_actor_id"`
+	ComputerId  string `json:"computer_id"`
+	Fingerprint string `json:"fingerprint"`
+
+	// Language Language tag of the interface the owner pairs from.
+	Language     *string `json:"language,omitempty"`
+	OwnerActorId string  `json:"owner_actor_id"`
 
 	// Session Owner-scoped session reserved for cleanup before contacting a local plugin.
 	Session  *string `json:"session,omitempty"`

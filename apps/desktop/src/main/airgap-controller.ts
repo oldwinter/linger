@@ -65,6 +65,7 @@ export interface AirgapControllerOptions {
   readonly resolveTailscaleMesh?: () => AirgapSuspendableModule | undefined;
   readonly resolveIMessage?: () => AirgapSuspendableModule | undefined;
   readonly resolveUnifiedGateway?: () => AirgapSuspendableModule | undefined;
+  readonly resolveArtifactPreviews?: () => AirgapSuspendableModule | undefined;
   readonly resolveWindow?: () => AirgapWindowTarget | undefined;
 }
 
@@ -230,6 +231,17 @@ export class AirgapController implements Module {
     enabled: boolean,
     source = "desktop",
   ): Promise<DesktopAirgapState> {
+    if (enabled) {
+      // Engage fail-closed Desktop Air-Gap guard and retire active/in-flight
+      // HTML artifact preview connections synchronously on the caller's tick
+      // (before even queuing behind any prior async transition on #syncChain).
+      setDesktopAirgapEnabledFlag(true);
+      try {
+        void this.#resolveArtifactPreviews()?.setAirgapSuspended(true);
+      } catch {
+        // Best-effort synchronous retirement; local suspension still follows.
+      }
+    }
     const run = this.#syncChain.then(() =>
       this.#applyTransition(enabled, source, true),
     );
@@ -280,8 +292,17 @@ export class AirgapController implements Module {
     const now = new Date().toISOString();
     const cleanSource = source.trim() || "desktop";
 
-    // 1. Lock/unlock local Electron guard synchronously BEFORE awaiting any I/O.
+    // 1. Lock/unlock local Electron guard synchronously BEFORE awaiting any I/O,
+    // and synchronously retire active/in-flight HTML artifact preview traffic
+    // when enabling Air-Gapped Mode so zero streams survive the transition.
     setDesktopAirgapEnabledFlag(enabled);
+    if (enabled) {
+      try {
+        void this.#resolveArtifactPreviews()?.setAirgapSuspended(true);
+      } catch {
+        // Best-effort synchronous retirement; local suspension still follows.
+      }
+    }
 
     // 2. Persist atomically to config.json and <LINGER_HOME>/airgap-state.json.
     if (persist) {
@@ -337,11 +358,13 @@ export class AirgapController implements Module {
     const mesh = this.#resolveTailscaleMesh();
     const imessage = this.#resolveIMessage();
     const unifiedGateway = this.#resolveUnifiedGateway();
+    const artifactPreviews = this.#resolveArtifactPreviews();
     await Promise.allSettled([
       mobile?.setAirgapSuspended(enabled),
       mesh?.setAirgapSuspended(enabled),
       imessage?.setAirgapSuspended(enabled),
       unifiedGateway?.setAirgapSuspended(enabled),
+      artifactPreviews?.setAirgapSuspended(enabled),
     ]);
   }
 
@@ -575,6 +598,26 @@ export class AirgapController implements Module {
 
   #resolveUnifiedGateway(): AirgapSuspendableModule | undefined {
     return this.#options.resolveUnifiedGateway?.();
+  }
+
+  #resolveArtifactPreviews(): AirgapSuspendableModule | undefined {
+    if (this.#options.resolveArtifactPreviews) {
+      return this.#options.resolveArtifactPreviews();
+    }
+    try {
+      const wm = this.#ctx?.get<Module>("WindowManager") as unknown as
+        | { setArtifactPreviewsAirgapSuspended?: (suspended: boolean) => void }
+        | undefined;
+      if (wm && typeof wm.setArtifactPreviewsAirgapSuspended === "function") {
+        return {
+          setAirgapSuspended: (suspended: boolean) =>
+            wm.setArtifactPreviewsAirgapSuspended!(suspended),
+        };
+      }
+    } catch {
+      return undefined;
+    }
+    return undefined;
   }
 
   #resolveWindow(): AirgapWindowTarget | undefined {

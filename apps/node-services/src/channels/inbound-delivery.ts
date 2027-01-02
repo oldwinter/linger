@@ -696,6 +696,7 @@ export async function handleInboundChannelMessage(
   };
 
   const attachmentUploadIds: string[] = [];
+  let text = msg.text;
   if (hasAttachments && ctx.teamHub.uploadAttachment) {
     let hadRetryableUploadFailure = false;
     const limit = Math.min(msg.attachments!.length, MAX_INBOUND_ATTACHMENTS);
@@ -712,6 +713,22 @@ export async function handleInboundChannelMessage(
       });
       if (upload.ok) {
         attachmentUploadIds.push(upload.value);
+        if (attachment.transcribe && ctx.teamHub.transcribeAttachment) {
+          ctx.setTypingBestEffort(true);
+          const words = await ctx.teamHub.transcribeAttachment(
+            runner.bindingId,
+            upload.value,
+          );
+          if (words.ok) {
+            text = [text, words.value].filter((part) => part.trim()).join("\n");
+          } else {
+            ctx.logger.log("warn", "channels.inbound_transcription_failed", {
+              binding_id: runner.bindingId,
+              external_id: msg.externalId,
+              status: words.status,
+            });
+          }
+        }
       } else if (upload.retryable) {
         hadRetryableUploadFailure = true;
       } else {
@@ -735,7 +752,8 @@ export async function handleInboundChannelMessage(
       throw new Error("Failed to upload inbound channel attachments");
     }
     if (!trimmedText && attachmentUploadIds.length === 0) {
-      return false;
+      // TeamHub refused every attachment for good. Move past the message.
+      return acknowledgeSkipped(msg.adapterStatePatch);
     }
   }
   if (!trimmedText && attachmentUploadIds.length === 0) return false;
@@ -758,7 +776,7 @@ export async function handleInboundChannelMessage(
   const ingest = await ctx.teamHub.ingestInbound(runner.bindingId, {
     external_id: msg.externalId,
     sender_external_id: msg.senderExternalId,
-    ...(msg.text ? { text: msg.text } : {}),
+    ...(text ? { text } : {}),
     ...(attachmentUploadIds.length > 0
       ? { attachment_upload_ids: attachmentUploadIds }
       : {}),

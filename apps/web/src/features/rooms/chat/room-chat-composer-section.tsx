@@ -564,8 +564,9 @@ export function RoomChatComposerSection({
   const composeWarmupEnabled =
     room.participation !== "left" &&
     !room.channel &&
-    data.messages.data.pages.every((page) => page.items.length === 0) &&
-    !state.linkedPresentedMessage &&
+    !directPeerState.deleted &&
+    !directPeerState.blockedPlugin &&
+    directPeerState.runtimeIssue?.connection_status !== "offline" &&
     !agentStreaming.runStatuses.some(isRunWorking) &&
     backgroundTasks.length === 0 &&
     hasSingleWakeableAgentForCompose({
@@ -574,8 +575,10 @@ export function RoomChatComposerSection({
       directPeerKind: room.direct_peer?.kind,
       memberAgentTypes,
     });
-  const { onUserDraftChange: onComposeWarmupDraftChange } =
-    useRoomComposeWarmup({ client, roomId, enabled: composeWarmupEnabled });
+  const {
+    onImmediateComposeIntent: onComposeWarmupImmediateIntent,
+    onUserDraftChange: onComposeWarmupDraftChange,
+  } = useRoomComposeWarmup({ client, roomId, enabled: composeWarmupEnabled });
   const [dismissedDocsErrorKey, setDismissedDocsErrorKey] = useState<
     number | undefined
   >();
@@ -1994,6 +1997,7 @@ export function RoomChatComposerSection({
             </Suspense>
           }
           onVoiceModePresentation={updateVoiceLiveDraft}
+          onVoiceModeStart={onComposeWarmupImmediateIntent}
           onCancelAttachment={delivery.cancelAttachment}
           onOpenDocumentContext={navigation.openDocumentContext}
           onOpenDocument={navigation.openDocument}

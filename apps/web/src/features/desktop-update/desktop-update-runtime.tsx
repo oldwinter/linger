@@ -1165,6 +1165,13 @@ export function DesktopUpdateRuntime({
       return state.version;
     }
     if (
+      state?.kind === "failed" &&
+      typeof state.failedVersion === "string" &&
+      state.failedVersion.trim()
+    ) {
+      return state.failedVersion;
+    }
+    if (
       typeof rollbackNotice?.fromVersion === "string" &&
       rollbackNotice.fromVersion.trim()
     ) {

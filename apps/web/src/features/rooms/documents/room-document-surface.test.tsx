@@ -59,7 +59,10 @@ import { setArtifactDownloadHandlerForTest } from "@/features/rooms/files/artifa
 import { setPdfPreviewAdapterForTest } from "@/features/rooms/files/pdf-preview-adapter-loader";
 import { setRoomDocumentBlockNoteEditorForTest } from "./room-document-blocknote-editor-loader";
 import { setOpenRoomDocumentSessionForTest } from "./room-document-collaboration";
-import { UnifiedDocumentPage } from "./room-document-surface";
+import {
+  copyDocumentLinkWithFocusWait,
+  UnifiedDocumentPage,
+} from "./room-document-surface";
 
 import type {
   TeamHubDocument,
@@ -2749,6 +2752,45 @@ it("offers Back to Library and Retry on non-403/404 document load errors and hid
   expect(
     within(notFoundMain).queryByRole("button", { name: "Retry" }),
   ).toBeNull();
+});
+
+it("waits for window focus before writing document links and swallows rejected clipboard writes", async () => {
+  const link = {
+    documentId: "doc_1",
+    tenantId: "tenant_1",
+    title: "Dashboard",
+    url: "https://app.example.test/t/tenant_1/documents/doc_1",
+  };
+  let focused = false;
+  const hasFocusSpy = vi
+    .spyOn(window.document, "hasFocus")
+    .mockImplementation(() => focused);
+  const focusSpy = vi.spyOn(window, "focus").mockImplementation(() => {});
+  const write = vi.fn(async () => {});
+
+  try {
+    const pending = copyDocumentLinkWithFocusWait(link, write);
+    await Promise.resolve();
+    expect(focusSpy).toHaveBeenCalledOnce();
+    expect(write).not.toHaveBeenCalled();
+
+    focused = true;
+    window.dispatchEvent(new Event("focus"));
+    await pending;
+    expect(write).toHaveBeenCalledExactlyOnceWith(link);
+
+    // Rejected clipboard write must not surface as an unhandled rejection.
+    const failingWrite = vi.fn(async () => {
+      throw new DOMException("Document is not focused.", "NotAllowedError");
+    });
+    await expect(
+      copyDocumentLinkWithFocusWait(link, failingWrite),
+    ).resolves.toBeUndefined();
+    expect(failingWrite).toHaveBeenCalledOnce();
+  } finally {
+    hasFocusSpy.mockRestore();
+    focusSpy.mockRestore();
+  }
 });
 
 function renderUnifiedDocumentPage(

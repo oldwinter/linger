@@ -347,10 +347,11 @@ func TestPropertySharedTaskSiblingIsolationAndReuseRefresh4f3bcfebe(t *testing.T
 			Role:         sharedTaskRoleAlterEgo,
 			TaskID:       taskID,
 		}
-		if err := storage.prepare(scope); err != nil {
-			rt.Fatalf("storage.prepare: %v", err)
+		roomComponents := storage.compactRoomComponents(scope)
+		if err := storage.prepareRoom(storage.root, roomComponents, scope); err != nil {
+			rt.Fatalf("storage.prepareRoom: %v", err)
 		}
-		taskDir := storage.taskDirectory(scope, taskID)
+		taskDir := filepath.Join(sharedTaskRoomDir(storage.root, roomComponents), taskID)
 		if err := os.WriteFile(filepath.Join(taskDir, "out.txt"), []byte(payload), 0o600); err != nil {
 			rt.Fatalf("write task file: %v", err)
 		}

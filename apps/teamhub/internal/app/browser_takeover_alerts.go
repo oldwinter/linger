@@ -12,8 +12,10 @@ import (
 const takeoverWaitPath = "/browser-takeover/wait"
 
 type takeoverNotice struct {
-	ID    string `json:"id"`
-	RunID string `json:"runId"`
+	ID      string `json:"id"`
+	RunID   string `json:"runId"`
+	Origin  string `json:"origin,omitempty"`
+	AppName string `json:"appName,omitempty"`
 }
 
 func pendingTakeover(ctx context.Context, cfg config.MobileConfig) takeoverNotice {
@@ -63,10 +65,12 @@ func (a *App) startBrowserTakeoverAlerts(push *mobilepush.Worker) {
 				// An older Daemon only supports an immediate snapshot.
 				notice = pendingTakeover(ctx, cfg)
 			default:
+				timer := time.NewTimer(retry)
 				select {
 				case <-ctx.Done():
+					timer.Stop()
 					return
-				case <-time.After(retry):
+				case <-timer.C:
 				}
 				retry = min(time.Minute, 2*retry)
 				continue
@@ -74,7 +78,7 @@ func (a *App) startBrowserTakeoverAlerts(push *mobilepush.Worker) {
 			previous = notice.ID
 			due = time.Time{}
 			if notice.ID != "" && notice.RunID != "" {
-				a.deliverTakeoverNotice(notice, alerts.BrowserTakeover)
+				a.deliverTakeoverNoticeWithContext(notice, alerts.BrowserTakeoverWithContext)
 				due = alerts.NextCheck()
 			}
 			if status == http.StatusNotFound {
@@ -82,21 +86,26 @@ func (a *App) startBrowserTakeoverAlerts(push *mobilepush.Worker) {
 				if !due.IsZero() {
 					delay = min(delay, time.Until(due))
 				}
+				timer := time.NewTimer(delay)
 				select {
 				case <-ctx.Done():
+					timer.Stop()
 					return
-				case <-time.After(delay):
+				case <-timer.C:
 				}
 			}
 		}
 	}()
 }
 
-func (a *App) deliverTakeoverNotice(notice takeoverNotice, alert func(context.Context, string, string, func() bool) error) {
+func (a *App) deliverTakeoverNoticeWithContext(notice takeoverNotice, alert func(context.Context, string, string, string, string, func() bool) error) {
 	ctx, cfg := a.workerContext, a.cfg.Mobile
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
-	if err := alert(ctx, notice.ID, notice.RunID, func() bool { return notice == pendingTakeover(ctx, cfg) }); err != nil && ctx.Err() != context.Canceled {
+	if err := alert(ctx, notice.ID, notice.RunID, notice.Origin, notice.AppName, func() bool {
+		current := pendingTakeover(ctx, cfg)
+		return current.ID == notice.ID && current.RunID == notice.RunID
+	}); err != nil && ctx.Err() != context.Canceled {
 		a.logger.Warn("mobile.takeover_push_failed")
 	}
 }
