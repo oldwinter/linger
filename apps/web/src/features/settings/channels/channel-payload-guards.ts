@@ -108,19 +108,42 @@ export function nonEmptyString(value: unknown): string | undefined {
     : undefined;
 }
 
+export interface ChannelBindingExpectation {
+  readonly expectedProvider?: string;
+  readonly expectedEnabled?: boolean;
+}
+
 /** Validates PATCH /v0/channels/{provider} IMChannelBinding response contract. */
-export function isValidChannelBinding(raw: unknown): raw is IMChannelBinding {
-  return (
-    isRecord(raw) &&
-    nonEmptyString(raw.id) !== undefined &&
-    nonEmptyString(raw.provider) !== undefined &&
-    typeof raw.enabled === "boolean"
-  );
+export function isValidChannelBinding(
+  raw: unknown,
+  expected?: ChannelBindingExpectation,
+): raw is IMChannelBinding {
+  if (!isRecord(raw)) return false;
+  if (nonEmptyString(raw.id) === undefined) return false;
+  const provider = nonEmptyString(raw.provider);
+  if (provider === undefined) return false;
+  if (typeof raw.enabled !== "boolean") return false;
+  if (
+    expected?.expectedProvider !== undefined &&
+    provider.trim() !== expected.expectedProvider.trim()
+  ) {
+    return false;
+  }
+  if (
+    expected?.expectedEnabled !== undefined &&
+    raw.enabled !== expected.expectedEnabled
+  ) {
+    return false;
+  }
+  return true;
 }
 
 /** Returns a validated IMChannelBinding or throws on malformed PATCH payloads. */
-export function assertValidChannelBinding(raw: unknown): IMChannelBinding {
-  if (!isValidChannelBinding(raw)) {
+export function assertValidChannelBinding(
+  raw: unknown,
+  expected?: ChannelBindingExpectation,
+): IMChannelBinding {
+  if (!isValidChannelBinding(raw, expected)) {
     throw new Error("Invalid channel binding response");
   }
   return raw;

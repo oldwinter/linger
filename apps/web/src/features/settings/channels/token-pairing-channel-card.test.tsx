@@ -646,4 +646,52 @@ describe("TokenPairingChannelCard synchronous in-flight mutation locks", () => {
       view.unmount();
     }
   });
+
+  it("rejects 200 OK PATCH responses with mismatched provider or enabled state while keeping card expanded and pairing code intact", async () => {
+    const expiresAt = new Date(Date.now() + 600_000).toISOString();
+    const binding = {
+      id: "imc_tg_patch_mismatch",
+      provider: "telegram",
+      enabled: true,
+      bot_username: "my_lingerx_bot",
+      pairing_active: true,
+      pairing_expires_at: expiresAt,
+      runtime_status: "connected",
+    };
+
+    for (const mismatchedPatch of [
+      { ...binding, provider: "slack", enabled: false },
+      { ...binding, provider: "telegram", enabled: true },
+    ]) {
+      const api = {
+        POST: vi.fn(async () => ({
+          data: {
+            binding,
+            pairing_code: "MISM99",
+            pairing_expires_at: expiresAt,
+          },
+        })),
+        PUT: vi.fn(),
+        PATCH: vi.fn().mockResolvedValueOnce({ data: mismatchedPatch }),
+        DELETE: vi.fn(),
+      };
+
+      const view = renderCard(api, binding);
+      fireEvent.click(
+        screen.getByRole("button", { name: "Generate new code" }),
+      );
+      expect(
+        await screen.findByTestId("telegram-pairing-code"),
+      ).toHaveTextContent("MIS M99");
+
+      fireEvent.click(screen.getByRole("switch", { name: "Use Telegram" }));
+
+      expect(await screen.findByRole("alert")).toBeVisible();
+      expect(screen.getByTestId("telegram-pairing-code")).toHaveTextContent(
+        "MIS M99",
+      );
+      expect(screen.getByTestId("telegram-pairing-panel")).toBeVisible();
+      view.unmount();
+    }
+  });
 });

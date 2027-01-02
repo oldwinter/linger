@@ -509,27 +509,154 @@ describe("useDesktopIMessage bridge and snapshot resilience", () => {
     expect(resolvers).toHaveLength(2);
     expect(latest?.pending).toBe(true);
 
-    // Newer set2 resolves first -> applied, pending stays true while set1 is still in-flight.
+    // Newer set2 resolves first -> applied (returns true), pending stays true while set1 is still in-flight.
+    let p2Ok = false;
     await act(async () => {
       resolvers[1]!({
         ok: true,
         status: { ...CONNECTED_STATUS, handles: ["+15550001", "+15550002"] },
       });
-      await p2;
+      p2Ok = await p2;
     });
+    expect(p2Ok).toBe(true);
     expect(latest?.status?.handles).toEqual(["+15550001", "+15550002"]);
     expect(latest?.pending).toBe(true);
 
-    // Older set1 resolves second -> must NOT clobber set2, pending becomes false.
+    // Older set1 resolves second -> skipped (returns false), must NOT clobber set2, pending becomes false.
+    let p1Ok = true;
     await act(async () => {
       resolvers[0]!({
         ok: true,
         status: { ...CONNECTED_STATUS, handles: ["+15550001"] },
       });
-      await p1;
+      p1Ok = await p1;
     });
+    expect(p1Ok).toBe(false);
     expect(latest?.status?.handles).toEqual(["+15550001", "+15550002"]);
     expect(latest?.pending).toBe(false);
+
+    view.unmount();
+  });
+
+  it("returns false from set() when unmounted before resolution", async () => {
+    let resolveSet!: (value: {
+      ok: true;
+      status: DesktopIMessageStatus;
+    }) => void;
+    const api = {
+      getStatus: vi.fn(async () => CONNECTED_STATUS),
+      onStatus: vi.fn(() => () => {}),
+      set: vi.fn(
+        () =>
+          new Promise<{ ok: true; status: DesktopIMessageStatus }>(
+            (resolve) => {
+              resolveSet = resolve;
+            },
+          ),
+      ),
+      act: vi.fn(async () => CONNECTED_STATUS),
+    };
+    (window as { lingerDesktop?: unknown }).lingerDesktop = { imessage: api };
+
+    let latest: DesktopIMessage | undefined;
+    const view = render(<HookHarness onValue={(v) => (latest = v)} />);
+    await waitFor(() => expect(latest?.status?.enabled).toBe(true));
+
+    let setPromise!: Promise<boolean>;
+    act(() => {
+      setPromise = latest!.set({ handles: ["+15550100"] });
+    });
+
+    view.unmount();
+
+    let setOk = true;
+    await act(async () => {
+      resolveSet({
+        ok: true,
+        status: { ...CONNECTED_STATUS, handles: ["+15550100"] },
+      });
+      setOk = await setPromise;
+    });
+    expect(setOk).toBe(false);
+  });
+
+  it("applies authoritative set() result and returns true when a concurrent succeeding act() resolves first with a stale snapshot", async () => {
+    let resolveSet!: (value: {
+      ok: true;
+      status: DesktopIMessageStatus;
+    }) => void;
+    const actResolvers: Array<(value: DesktopIMessageStatus) => void> = [];
+    const api = {
+      getStatus: vi.fn(async () => CONNECTED_STATUS),
+      onStatus: vi.fn(() => () => {}),
+      set: vi.fn(
+        () =>
+          new Promise<{ ok: true; status: DesktopIMessageStatus }>(
+            (resolve) => {
+              resolveSet = resolve;
+            },
+          ),
+      ),
+      act: vi.fn(
+        () =>
+          new Promise<DesktopIMessageStatus>((resolve) => {
+            actResolvers.push(resolve);
+          }),
+      ),
+    };
+    (window as { lingerDesktop?: unknown }).lingerDesktop = { imessage: api };
+
+    let latest: DesktopIMessage | undefined;
+    const view = render(<HookHarness onValue={(v) => (latest = v)} />);
+    await waitFor(() =>
+      expect(latest?.status?.handles).toEqual(["+14155550100"]),
+    );
+
+    let setPromise!: Promise<boolean>;
+    let actPromise!: Promise<void>;
+    act(() => {
+      setPromise = latest!.set({ handles: ["+15550100"] });
+      actPromise = latest!.act("start_pairing");
+    });
+
+    // Concurrent succeeding act() resolves first with an older pre-write snapshot.
+    await act(async () => {
+      actResolvers.shift()!({
+        ...CONNECTED_STATUS,
+        handles: ["+14155550100"],
+        pairing: { code: "9999", expiresAt: "2027-01-02T00:00:00Z" },
+      });
+      await actPromise;
+    });
+    // Must not flash stale pairing snapshot over in-flight set().
+    expect(latest?.status?.pairing).toBeUndefined();
+
+    // Authoritative set() resolves next -> must apply and return true.
+    let setOk = false;
+    await act(async () => {
+      resolveSet({
+        ok: true,
+        status: { ...CONNECTED_STATUS, handles: ["+15550100"] },
+      });
+      setOk = await setPromise;
+    });
+    expect(setOk).toBe(true);
+    expect(latest?.status?.handles).toEqual(["+15550100"]);
+
+    // A later standalone act() when no set() is in-flight applies normally.
+    let followUpAct!: Promise<void>;
+    act(() => {
+      followUpAct = latest!.act("start_pairing");
+    });
+    await act(async () => {
+      actResolvers.shift()!({
+        ...CONNECTED_STATUS,
+        handles: ["+15550100"],
+        pairing: { code: "4321", expiresAt: "2027-01-02T00:00:00Z" },
+      });
+      await followUpAct;
+    });
+    expect(latest?.status?.pairing?.code).toBe("4321");
 
     view.unmount();
   });

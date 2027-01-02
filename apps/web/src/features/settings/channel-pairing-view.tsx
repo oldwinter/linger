@@ -9,7 +9,10 @@ import { wikiGardenShareMessages } from "@/features/wiki/wiki-share-url.messages
 import { useTranslation } from "@/i18n/use-translation";
 import { writeClipboardText } from "@/lib/clipboard";
 
-import { pairingPartsFor } from "./channels/channel-payload-guards";
+import {
+  nonEmptyString,
+  pairingPartsFor,
+} from "./channels/channel-payload-guards";
 import { channelsMessages as messages } from "./channels.messages";
 import { QrCodeGraphic } from "./qr-code-graphic";
 
@@ -79,11 +82,18 @@ function textFor(item: Pick<Part, "label" | "translations">, language: string) {
   const translations = isRecord(item.translations)
     ? item.translations
     : undefined;
-  const exact = translations?.[language];
-  if (typeof exact === "string" && exact) return exact;
-  const base = translations?.[language.split("-")[0]!];
-  if (typeof base === "string" && base) return base;
-  return typeof item.label === "string" ? item.label : undefined;
+  const exact = nonEmptyString(translations?.[language]);
+  if (exact) return exact;
+  const base = nonEmptyString(translations?.[language.split("-")[0]!]);
+  if (base) return base;
+  const label = nonEmptyString(item.label);
+  if (label) return label;
+  if (!translations) return undefined;
+  for (const entry of Object.values(translations)) {
+    const fallback = nonEmptyString(entry);
+    if (fallback) return fallback.trim();
+  }
+  return undefined;
 }
 
 function PairingField({

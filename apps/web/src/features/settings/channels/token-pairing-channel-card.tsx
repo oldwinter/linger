@@ -451,6 +451,7 @@ export function TokenPairingChannelCard({
               body: { enabled },
             }),
           ),
+          { expectedProvider: provider, expectedEnabled: enabled },
         );
       } finally {
         toggleInFlightRef.current = false;

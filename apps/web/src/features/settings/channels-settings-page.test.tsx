@@ -1465,4 +1465,117 @@ describe("ChannelsSettingsPage", () => {
     expect(input).toBeVisible();
     expect(input).toHaveValue("246810");
   });
+
+  it("keeps PairedChannelCard expanded and shows an alert when PATCH returns mismatched provider or enabled state", async () => {
+    for (const mismatchedPatch of [
+      {
+        id: "imc_wc_mismatch",
+        provider: "slack",
+        enabled: false,
+        runtime_status: "disconnected",
+      },
+      {
+        id: "imc_wc_mismatch",
+        provider: "wechat",
+        enabled: true,
+        runtime_status: "connected",
+      },
+    ]) {
+      const api = {
+        GET: vi.fn(async () => ({
+          data: {
+            available: true,
+            supported_providers: ["wechat"],
+            plugins: [
+              {
+                id: "wechat",
+                name: "WeChat",
+                pairing_hint: "scan",
+                capabilities: ["text"],
+                max_text_chars: 3800,
+              },
+            ],
+            bindings: [
+              {
+                id: "imc_wc_mismatch",
+                provider: "wechat",
+                enabled: true,
+                runtime_status: "connected",
+                remote_user_id: "u_mismatch@im.wechat",
+              },
+            ],
+          },
+        })),
+        POST: vi.fn(),
+        PATCH: vi.fn().mockResolvedValueOnce({ data: mismatchedPatch }),
+        DELETE: vi.fn(),
+      };
+
+      const view = renderPage(api);
+      expect(await screen.findByText("Connected")).toBeVisible();
+      fireEvent.click(
+        screen.getAllByRole("button", { name: /WeChat/i, expanded: false })[0]!,
+      );
+      expect(screen.getByRole("button", { name: "Disconnect" })).toBeVisible();
+
+      fireEvent.click(screen.getByRole("switch", { name: "Use WeChat" }));
+
+      expect(await screen.findByRole("alert")).toHaveTextContent(
+        "Could not update channel. Try again.",
+      );
+      expect(screen.getByRole("button", { name: "Disconnect" })).toBeVisible();
+      view.unmount();
+    }
+  });
+
+  it("renders first non-empty fallback translation when a pairing notice only has an unmatched locale", async () => {
+    const api = {
+      GET: vi.fn(async () => ({
+        data: {
+          available: true,
+          supported_providers: ["wechat"],
+          plugins: [
+            {
+              id: "wechat",
+              name: "WeChat",
+              pairing_hint: "scan",
+              capabilities: ["text"],
+              max_text_chars: 3800,
+            },
+          ],
+          bindings: [],
+        },
+      })),
+      POST: vi.fn(async () => ({
+        data: {
+          pairing_id: "pair_unmatched_locale",
+          provider: "wechat",
+          status: "waiting_action",
+          challenge: {
+            type: "view",
+            components: [
+              {
+                type: "notice",
+                translations: {
+                  de: "   ",
+                  fr: "  Confirmer sur votre appareil  ",
+                },
+              },
+            ],
+          },
+        },
+      })),
+    };
+
+    renderPage(api);
+    const weChatSwitch = await screen.findByRole("switch", {
+      name: "Use WeChat",
+    });
+    await waitFor(() => expect(weChatSwitch).toBeEnabled());
+    fireEvent.click(weChatSwitch);
+
+    expect(
+      await screen.findByText("Confirmer sur votre appareil"),
+    ).toBeVisible();
+  });
 });

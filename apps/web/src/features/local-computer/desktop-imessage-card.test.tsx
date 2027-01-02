@@ -756,4 +756,33 @@ describe("DesktopIMessageCard", () => {
     expect(screen.queryByText("+15550100")).toBeNull();
     expect(screen.getByRole("button", { name: "Retry" })).toBeEnabled();
   });
+
+  it("disables OpenMessagesLink inside IMessageIntroDialog while imessage.pending is true", () => {
+    const actFn = vi.fn(async () => undefined);
+    const baseIMessage = {
+      status: STATUS,
+      error: undefined,
+      pending: false,
+      set: vi.fn(async () => true),
+      act: actFn,
+      clearError: vi.fn(),
+    };
+    const { rerender } = render(
+      <DesktopIMessageDetail imessage={baseIMessage} status={STATUS} />,
+    );
+
+    fireEvent.click(screen.getByRole("switch", { name: "Use iMessage" }));
+    const messagesBtn = screen.getByRole("button", { name: "Messages" });
+    expect(messagesBtn).toBeEnabled();
+
+    rerender(
+      <DesktopIMessageDetail
+        imessage={{ ...baseIMessage, pending: true }}
+        status={STATUS}
+      />,
+    );
+    expect(screen.getByRole("button", { name: "Messages" })).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: "Messages" }));
+    expect(actFn).not.toHaveBeenCalled();
+  });
 });

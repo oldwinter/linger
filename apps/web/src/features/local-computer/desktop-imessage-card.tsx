@@ -456,10 +456,12 @@ function OpenMessagesLink({
 // Explains, before anything is set up, why Messages on this Mac needs an
 // Apple ID of Another Me's own and what that costs the person.
 function IMessageIntroDialog({
+  disabled,
   onCancel,
   onContinue,
   onOpenMessages,
 }: {
+  disabled?: boolean;
   onCancel: () => void;
   onContinue: () => void;
   onOpenMessages: () => void;
@@ -474,6 +476,7 @@ function IMessageIntroDialog({
             link: (text) => (
               <OpenMessagesLink
                 className="text-foreground"
+                disabled={disabled}
                 onClick={onOpenMessages}
               >
                 {text}
@@ -678,6 +681,7 @@ export function DesktopIMessageDetail({
 
       {introOpen ? (
         <IMessageIntroDialog
+          disabled={imessage.pending}
           onCancel={() => setIntroOpen(false)}
           onOpenMessages={() => void imessage.act("open_messages")}
           onContinue={() => {

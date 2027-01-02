@@ -48,8 +48,10 @@ export function useDesktopIMessage(): DesktopIMessage | undefined {
   const mountedRef = useRef(true);
   const inFlightSetCountRef = useRef(0);
   const epochRef = useRef(0);
-  const mutationSeqRef = useRef(0);
-  const appliedMutationSeqRef = useRef(0);
+  const setSeqRef = useRef(0);
+  const appliedSetSeqRef = useRef(0);
+  const actSeqRef = useRef(0);
+  const appliedActSeqRef = useRef(0);
   const inFlightActions = useRef(
     new Map<DesktopIMessageAction, Promise<void>>(),
   );
@@ -115,7 +117,7 @@ export function useDesktopIMessage(): DesktopIMessage | undefined {
       if (!api) return false;
       inFlightSetCountRef.current += 1;
       epochRef.current += 1;
-      const writeSeq = ++mutationSeqRef.current;
+      const mySetSeq = ++setSeqRef.current;
       if (mountedRef.current) {
         setPending(true);
         setError(undefined);
@@ -134,11 +136,12 @@ export function useDesktopIMessage(): DesktopIMessage | undefined {
           if (mountedRef.current) setError("failed");
           return false;
         }
-        if (mountedRef.current && writeSeq > appliedMutationSeqRef.current) {
-          appliedMutationSeqRef.current = writeSeq;
-          epochRef.current += 1;
-          setStatus(normalized);
+        if (!mountedRef.current || mySetSeq <= appliedSetSeqRef.current) {
+          return false;
         }
+        appliedSetSeqRef.current = mySetSeq;
+        epochRef.current += 1;
+        setStatus(normalized);
         return true;
       } catch {
         if (mountedRef.current) setError("failed");
@@ -162,7 +165,8 @@ export function useDesktopIMessage(): DesktopIMessage | undefined {
       const existing = inFlightActions.current.get(action);
       if (existing) return existing;
       epochRef.current += 1;
-      const writeSeq = ++mutationSeqRef.current;
+      const startSetSeq = setSeqRef.current;
+      const myActSeq = ++actSeqRef.current;
       if (mountedRef.current) setError(undefined);
       let call: Promise<unknown>;
       try {
@@ -183,8 +187,12 @@ export function useDesktopIMessage(): DesktopIMessage | undefined {
             setError("failed");
             return;
           }
-          if (writeSeq > appliedMutationSeqRef.current) {
-            appliedMutationSeqRef.current = writeSeq;
+          if (
+            inFlightSetCountRef.current === 0 &&
+            setSeqRef.current === startSetSeq &&
+            myActSeq > appliedActSeqRef.current
+          ) {
+            appliedActSeqRef.current = myActSeq;
             epochRef.current += 1;
             setStatus(normalized);
           }

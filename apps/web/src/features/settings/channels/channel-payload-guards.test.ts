@@ -209,8 +209,46 @@ describe("channel-payload-guards", () => {
     expect(isValidChannelBinding(valid)).toBe(true);
     expect(assertValidChannelBinding(valid)).toEqual(valid);
     expect(
+      isValidChannelBinding(valid, {
+        expectedProvider: "discord",
+        expectedEnabled: false,
+      }),
+    ).toBe(true);
+    expect(
+      assertValidChannelBinding(
+        { ...valid, provider: "  discord  " },
+        { expectedProvider: "discord", expectedEnabled: false },
+      ),
+    ).toEqual({ ...valid, provider: "  discord  " });
+    expect(
       isValidChannelBinding({ id: "imc_2", provider: "wechat", enabled: true }),
     ).toBe(true);
+
+    // Wrong provider or wrong enabled state must fail expectation checks.
+    expect(
+      isValidChannelBinding(
+        { id: "imc_1", provider: "slack", enabled: false },
+        { expectedProvider: "discord", expectedEnabled: false },
+      ),
+    ).toBe(false);
+    expect(() =>
+      assertValidChannelBinding(
+        { id: "imc_1", provider: "slack", enabled: false },
+        { expectedProvider: "discord", expectedEnabled: false },
+      ),
+    ).toThrow("Invalid channel binding response");
+    expect(
+      isValidChannelBinding(
+        { id: "imc_1", provider: "discord", enabled: true },
+        { expectedProvider: "discord", expectedEnabled: false },
+      ),
+    ).toBe(false);
+    expect(() =>
+      assertValidChannelBinding(
+        { id: "imc_1", provider: "discord", enabled: true },
+        { expectedProvider: "discord", expectedEnabled: false },
+      ),
+    ).toThrow("Invalid channel binding response");
 
     for (const invalid of [
       null,
@@ -326,6 +364,20 @@ describe("channel-payload-guards", () => {
         challenge: {
           type: "view",
           components: [{ type: "notice", label: "Waiting" }],
+        },
+      },
+      {
+        pairing_id: "p_notice_unmatched_locale",
+        provider: "sample",
+        status: "waiting_action",
+        challenge: {
+          type: "view",
+          components: [
+            {
+              type: "notice",
+              translations: { de: "Bitte auf dem Geraet bestaetigen" },
+            },
+          ],
         },
       },
       {

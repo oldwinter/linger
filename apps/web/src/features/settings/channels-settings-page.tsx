@@ -886,6 +886,7 @@ export function ChannelsSettingsPage() {
             body: { enabled },
           }),
         ),
+        { expectedProvider: provider, expectedEnabled: enabled },
       ),
     onMutate: () => setErrorProvider(undefined),
     onSuccess: () =>
