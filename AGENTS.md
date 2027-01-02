@@ -22,3 +22,10 @@ Commands: `pnpm dev`, `make check BASE=<target-ref>` (`ALL=1` for all fast check
 - Run focused tests and affected fast checks locally; run heavy integration/E2E/container suites only when changing their harness or proving DB/concurrency/recovery semantics.
 - Read the nearest `AGENTS.md` (if one exists) and `GLOSSARY.md` for product naming (`Mobile App`, `Relay`, `Pairing`, `Bean`).
 - Fork upstream-sync runbook (`simplexai-labs/linger` to `oldwinter/linger`): [docs/upstream-sync.md](docs/upstream-sync.md).
+
+## Reference Playbooks
+
+- [Where Does X Go?](docs/agents-md-refs/where-does-x-go.md): subsystem ownership router.
+- [Testing & Anti-Slop](docs/agents-md-refs/testing-and-anti-slop.md): anti-slop bar, fake clocks, op-count perf, background runs.
+- [Ratchets & Code Health](docs/agents-md-refs/ratchets-and-code-health.md): one-way ratchets, `--prune`, `perf-scan.mjs`.
+- [PR Contract & Merge](docs/agents-md-refs/pr-contract-and-merge.md): 6-section PRs, out-of-repo media, `--match-head-commit`.

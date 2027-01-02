@@ -76,17 +76,18 @@ Never "fix" a flaky test by raising `sleep()` delays or adding retries.
   - Add targeted `bench()` suites for CPU-heavy transforms (`packages/document-model` reconciliation, `apps/web` markdown/message formatting, `packages/service-kit` regex/ledger operations).
   - Keep fixtures deterministic and self-contained so benchmarks execute cleanly in `<5s`.
 
-### Repository Readiness Gates (`scripts/ci/readiness-gates.mjs`)
+### Repository Ratchet & Hygiene Gates
 
-Every new or edited source file must stay well below the ratchet limits:
+Every new or edited source file must pass the active repository gates:
 
-- **Lines per file**: `<= 1500` (target `< 260` for skill scripts).
-- **Decision points per file**: `<= 400` (`if|for|while|case|catch|&&|\|\||\?\?`, target `< 80` for skill scripts).
-- **Duplicate lines**: Zero new normalized lines `>= 80` chars duplicated across two or more non-test source files.
-- **Tech-debt markers**: Any `TODO` or `FIXME` comment must link an issue (`TODO(#123)`).
-- **English-only**: Zero CJK ideographs in any code, test, or skill documentation file.
+- **File size ratchet**: New production files under `apps/` and `packages/` stay `<= 1000` LOC (target `< 260` for skill scripts), enforced by `scripts/file-size-ratchet.mjs`.
+- **Agent context budget**: Root `AGENTS.md`, nested `AGENTS.md`, `.agents/skills/*/SKILL.md` descriptions, and scoped `.claude/rules/*.md` stay within `scripts/ci/check-agent-context-budget.mjs`.
+- **Root cleanliness**: Top-level entries and PR binary media additions pass `scripts/ci/check-root-cleanliness.mjs`.
+- **Formatting, lint & English-only**: Zero Prettier/ESLint errors and zero CJK ideographs outside allowed locale/changelog/manual paths via `scripts/ci/check-changed-files.sh`.
 
 ```bash
-node scripts/ci/readiness-gates.mjs all
+node scripts/file-size-ratchet.mjs --check
+node scripts/ci/check-agent-context-budget.mjs
+node scripts/ci/check-root-cleanliness.mjs
 bash scripts/ci/check-changed-files.sh origin/main --worktree
 ```

@@ -1,17 +1,31 @@
+import path from "node:path";
+
 import { describe, expect, it } from "vitest";
 
-import { findBrokenLinks, headingAnchors } from "./check-doc-links.mjs";
+import {
+  findBrokenBacktickPaths,
+  findBrokenLinks,
+  headingAnchors,
+  isBacktickCheckedDoc,
+} from "./check-doc-links.mjs";
 
-const root = "/repo";
+const root = path.resolve("/repo");
+const repoPath = (rel: string) => path.resolve(root, rel);
 const present = new Set([
-  "/repo/docs/a.md",
-  "/repo/docs/with space.md",
-  "/repo/docs/café.md",
-  "/repo/README.md",
+  repoPath("docs/a.md"),
+  repoPath("docs/with space.md"),
+  repoPath("docs/café.md"),
+  repoPath("README.md"),
+  repoPath("mobile/README.md"),
+  repoPath("scripts/ci/check-agent-context-budget.mjs"),
+  repoPath("apps/desktop"),
+  repoPath("apps/desktop/scripts/build-daemon.mjs"),
+  repoPath("apps/teamhub/tests/testsupport/database"),
+  repoPath(".agents/skills/verify-linger/scripts/verify.sh"),
 ]);
 const headings: Record<string, string> = {
-  "/repo/docs/with space.md": "# H",
-  "/repo/README.md": "# Read me\n## Set-up `make` (v2)",
+  [repoPath("docs/with space.md")]: "# H",
+  [repoPath("README.md")]: "# Read me\n## Set-up `make` (v2)",
 };
 const options = {
   root,
@@ -20,6 +34,8 @@ const options = {
 };
 const check = (markdown: string, file = "docs/index.md") =>
   findBrokenLinks(markdown, file, options);
+const checkBackticks = (markdown: string, file = "AGENTS.md") =>
+  findBrokenBacktickPaths(markdown, file, options);
 
 describe("findBrokenLinks", () => {
   it("resolves relative and root-absolute links", () => {
@@ -84,5 +100,86 @@ describe("findBrokenLinks", () => {
     expect([...headingAnchors("```\n# Not a heading\n```\n# Real")]).toEqual([
       "real",
     ]);
+  });
+});
+
+describe("isBacktickCheckedDoc", () => {
+  it("selects root AGENTS.md, scoped rules, architecture docs, refs, and skill definitions", () => {
+    expect(isBacktickCheckedDoc("AGENTS.md")).toBe(true);
+    expect(isBacktickCheckedDoc(".claude/rules/formal-verification.md")).toBe(
+      true,
+    );
+    expect(
+      isBacktickCheckedDoc(
+        "docs/architecture/teamhub/http-security-and-previews.md",
+      ),
+    ).toBe(true);
+    expect(isBacktickCheckedDoc("docs/agents-md-refs/where-does-x-go.md")).toBe(
+      true,
+    );
+    expect(
+      isBacktickCheckedDoc(".agents/skills/linger-perf-audit/SKILL.md"),
+    ).toBe(true);
+    expect(isBacktickCheckedDoc("README.md")).toBe(false);
+    expect(isBacktickCheckedDoc("docs/manual/01-quickstart.md")).toBe(false);
+  });
+});
+
+describe("findBrokenBacktickPaths", () => {
+  it("passes on existing root-relative, skill-relative, and architecture-owner paths", () => {
+    expect(
+      checkBackticks(
+        "Read `mobile/README.md` and run `node scripts/ci/check-agent-context-budget.mjs`.",
+      ),
+    ).toEqual([]);
+    expect(
+      checkBackticks(
+        "Run `scripts/verify.sh`.",
+        ".agents/skills/verify-linger/SKILL.md",
+      ),
+    ).toEqual([]);
+    expect(
+      checkBackticks(
+        "Uses `scripts/build-daemon.mjs`.",
+        "docs/architecture/desktop/dev-env-and-packaging.md",
+      ),
+    ).toEqual([]);
+    expect(
+      checkBackticks(
+        "Uses `tests/testsupport/database.Suite`.",
+        "docs/architecture/teamhub/persistence-migrations-and-testing.md",
+      ),
+    ).toEqual([]);
+  });
+
+  it("reports missing repo paths in standalone spans and inline commands", () => {
+    expect(
+      checkBackticks(
+        "See `docs/mobile.md` and run `node scripts/ci/readiness-gates.mjs all`.",
+      ),
+    ).toEqual(["docs/mobile.md", "scripts/ci/readiness-gates.mjs"]);
+  });
+
+  it("ignores non-path slash tokens, placeholders, globs, URLs, build outputs, and fenced blocks", () => {
+    const markdown = [
+      "Ignore `application/json`, `L0/L1/L2`, `origin/main`, `/v0/rooms`, `@linger/web`, `--config=docs/nope.md`.",
+      "Ignore `docs/<slug>.md`, `apps/{web,desktop}/src/`, `docs/architecture/**`, `apps/.../foo.ts`, `apps/web/dist/app.js`.",
+      "Ignore `https://example.com/docs/nope.md` and `mailto:a@b.c`.",
+      "```sh",
+      "`docs/missing-in-fence.md`",
+      "```",
+    ].join("\n");
+    expect(checkBackticks(markdown)).toEqual([]);
+  });
+
+  it("resolves ./ paths relative to a preceding cd directory in inline commands", () => {
+    expect(
+      checkBackticks(
+        "Run `cd apps/desktop && node ./scripts/build-daemon.mjs` and `cd apps/desktop && node ./scripts/missing.mjs`.",
+      ),
+    ).toEqual(["scripts/missing.mjs"]);
+    expect(
+      checkBackticks("Run `cd apps/nonexistent && node ./scripts/run.mjs`."),
+    ).toEqual(["apps/nonexistent", "scripts/run.mjs"]);
   });
 });

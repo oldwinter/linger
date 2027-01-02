@@ -92,6 +92,6 @@ Load only the playbook covering the files you are auditing:
 - [ ] Baseline metric captured before edits; post-fix delta reproduced with the identical command.
 - [ ] Lossless Grade (`L0`/`L1`/`L2`) assigned and justified with zero functional or security regressions.
 - [ ] `node .agents/skills/linger-perf-audit/scripts/perf-scan.mjs --base origin/main` reports zero new `error` findings.
-- [ ] `node scripts/ci/readiness-gates.mjs all` and `bash scripts/ci/check-changed-files.sh origin/main --worktree` pass cleanly.
+- [ ] `node scripts/file-size-ratchet.mjs --check`, `node scripts/ci/check-agent-context-budget.mjs`, and `bash scripts/ci/check-changed-files.sh origin/main --worktree` pass cleanly.
 - [ ] Affected `make check BASE=origin/main` targets pass (including `go test -race` for Go and `make check-web-build` for Web).
 - [ ] Isolated worktree and temporary databases cleaned up; host LingerX state and `evolution/**` untouched.
