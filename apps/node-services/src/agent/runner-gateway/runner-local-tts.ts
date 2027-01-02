@@ -425,6 +425,8 @@ export class RunnerLocalTts {
 
   readonly #streamWaiters = new Map<string, StreamWaiter>();
 
+  readonly #relayOwners = new Map<string, ConnectedRunner>();
+
   readonly #snapshotRelay: RunnerSnapshotRelay<LocalTtsSnapshot>;
 
   constructor(
@@ -456,7 +458,7 @@ export class RunnerLocalTts {
     }
     connection.localTtsRevision = frame.revision;
     connection.localTtsSnapshot = frame.local_tts;
-    this.#snapshotRelay.enqueue(connection.runnerId, frame.local_tts);
+    this.#enqueueSnapshot(connection, frame.local_tts);
   }
 
   async act(command: LocalTtsActionCommand): Promise<LocalTtsActionAck> {
@@ -1247,6 +1249,10 @@ export class RunnerLocalTts {
   }
 
   disconnected(connection: ConnectedRunner): void {
+    if (this.#relayOwners.get(connection.runnerId) === connection) {
+      this.#relayOwners.delete(connection.runnerId);
+      this.#snapshotRelay.cancel(connection.runnerId);
+    }
     for (const [commandId, waiter] of this.#actionWaiters) {
       if (waiter.connection !== connection) continue;
       this.#actionWaiters.delete(commandId);
@@ -1271,6 +1277,23 @@ export class RunnerLocalTts {
         }
       }
     }
+  }
+
+  close(): void {
+    this.#relayOwners.clear();
+    this.#snapshotRelay.close();
+  }
+
+  #enqueueSnapshot(
+    connection: ConnectedRunner,
+    snapshot: LocalTtsSnapshot,
+  ): void {
+    const previousOwner = this.#relayOwners.get(connection.runnerId);
+    if (previousOwner && previousOwner !== connection) {
+      this.#snapshotRelay.cancel(connection.runnerId);
+    }
+    this.#relayOwners.set(connection.runnerId, connection);
+    this.#snapshotRelay.enqueue(connection.runnerId, snapshot);
   }
 
   #requireCapableConnection(

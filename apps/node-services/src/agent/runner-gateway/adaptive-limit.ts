@@ -145,6 +145,8 @@ const BATCH_SCALE_TOLERANCE = 2.0;
 const BATCH_CONFIRM_WINS = 2;
 /** Consecutive transient overloads required before stepping down a confirmed limit. */
 const TRANSIENT_DROP_THRESHOLD = 2;
+/** Maximum distinct batch keys retained per endpoint to prevent unbounded growth. */
+export const MAX_BATCH_BASELINES = 64;
 
 interface Latencies {
   readonly baseline: number[];
@@ -217,6 +219,14 @@ export class AdaptiveLimit {
       this.range.fixed === true ||
       this.range.pinned === true ||
       this.range.passthrough === true
+    );
+  }
+
+  /** Whether this limit has adapted away from its configured range defaults. */
+  hasAdaptedLimit(): boolean {
+    return (
+      !this.#isPinned &&
+      (this.#limit !== this.range.initial || this.#ceiling !== undefined)
     );
   }
 
@@ -337,6 +347,7 @@ export class AdaptiveLimit {
     const avgOutputTokens = sample.totalOutputTokens / sample.sampleCount;
 
     if (sample.concurrency === this.#limit && this.#probing === undefined) {
+      this.#batchBaselines.delete(sample.batchKey);
       this.#batchBaselines.set(sample.batchKey, {
         level: this.#limit,
         batchTps,
@@ -344,6 +355,11 @@ export class AdaptiveLimit {
         avgOutputTokens,
         wins: 0,
       });
+      while (this.#batchBaselines.size > MAX_BATCH_BASELINES) {
+        const oldestKey = this.#batchBaselines.keys().next().value;
+        if (oldestKey === undefined) break;
+        this.#batchBaselines.delete(oldestKey);
+      }
       return { outcome: "baseline_recorded", batchTps };
     }
 
@@ -380,6 +396,8 @@ export class AdaptiveLimit {
       const ratio = batchTps / baseline.batchTps;
       if (ratio >= BATCH_TPS_MIN_GAIN) {
         baseline.wins += 1;
+        this.#batchBaselines.delete(sample.batchKey);
+        this.#batchBaselines.set(sample.batchKey, baseline);
         if (baseline.wins >= BATCH_CONFIRM_WINS) {
           const target = this.#probing;
           this.#probing = undefined;

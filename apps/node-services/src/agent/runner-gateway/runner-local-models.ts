@@ -185,6 +185,7 @@ export class RunnerLocalModels {
   readonly #snapshotWaiters = new Set<SnapshotWaiter>();
   readonly #pendingLoads = new Map<string, PendingLoadEntry>();
   readonly #disconnectedConnections = new WeakSet<ConnectedRunner>();
+  readonly #relayOwners = new Map<string, ConnectedRunner>();
 
   readonly #snapshotRelay: RunnerSnapshotRelay<LocalModelsSnapshot>;
 
@@ -234,7 +235,7 @@ export class RunnerLocalModels {
         });
       });
     this.#notifySnapshotWaiters(connection);
-    this.#snapshotRelay.enqueue(connection.runnerId, frame.local_models);
+    this.#enqueueSnapshot(connection, frame.local_models);
   }
 
   /**
@@ -681,6 +682,10 @@ export class RunnerLocalModels {
   /** Fails every action still waiting on this connection. */
   disconnected(connection: ConnectedRunner): void {
     this.#disconnectedConnections.add(connection);
+    if (this.#relayOwners.get(connection.runnerId) === connection) {
+      this.#relayOwners.delete(connection.runnerId);
+      this.#snapshotRelay.cancel(connection.runnerId);
+    }
     for (const [key, pending] of this.#pendingLoads) {
       if (pending.connection === connection) {
         this.#pendingLoads.delete(key);
@@ -696,6 +701,23 @@ export class RunnerLocalModels {
         waiter.reject(new LocalComputerOfflineError());
       }
     }
+  }
+
+  close(): void {
+    this.#relayOwners.clear();
+    this.#snapshotRelay.close();
+  }
+
+  #enqueueSnapshot(
+    connection: ConnectedRunner,
+    snapshot: LocalModelsSnapshot,
+  ): void {
+    const previousOwner = this.#relayOwners.get(connection.runnerId);
+    if (previousOwner && previousOwner !== connection) {
+      this.#snapshotRelay.cancel(connection.runnerId);
+    }
+    this.#relayOwners.set(connection.runnerId, connection);
+    this.#snapshotRelay.enqueue(connection.runnerId, snapshot);
   }
 }
 
