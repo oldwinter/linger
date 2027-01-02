@@ -142,9 +142,10 @@ func analyzePosixShellCommandStringWithFallback(raw string, depth int, allowTail
 	subshellDepth := 0
 	subshellOverflowed := false
 	var (
-		seenStaticSeg map[posixSegDedupKey]struct{}
-		seenVarSeg    map[posixSegDedupKey]struct{}
-		seenPlainExe  map[string]struct{}
+		seenStaticSeg        map[posixSegDedupKey]struct{}
+		seenVarSeg           map[posixSegDedupKey]struct{}
+		seenPlainExe         map[string]struct{}
+		seenMapfileCallbacks map[string]struct{}
 	)
 	if len(segs) > 8 {
 		capHint := min(len(segs), 64)
@@ -740,6 +741,42 @@ func analyzePosixShellCommandStringWithFallback(raw string, depth int, allowTail
 			var envCands []*permission.Desktop
 			envCands, envHasFD = inspectPosixRuntimeEnvBindings(segEnvBindings, argv[0], depth, allowTailFallback)
 			out = append(out, envCands...)
+		}
+		if strings.EqualFold(argv[0], "mapfile") || strings.EqualFold(argv[0], "readarray") {
+			mf := parsePosixMapfileArgs(argv, argvFlags)
+			if mf.mutatedHome {
+				homeMutated = true
+			}
+			if !inIsolatedSubshell {
+				if len(mf.callbacks) > 0 || mf.hasDynamicOption || mf.hasDynamicTarget {
+					taintAllVars()
+				} else {
+					for _, k := range mf.tainted {
+						taintVar(k)
+					}
+				}
+			}
+			if mf.hasDynamicOption {
+				out = append(out, windowsFailClosedBlockedAppDesktop("dynamic POSIX mapfile option"))
+			}
+			for _, cb := range mf.callbacks {
+				trimmedCB := strings.TrimSpace(cb)
+				if trimmedCB == "" {
+					continue
+				}
+				if seenMapfileCallbacks == nil {
+					seenMapfileCallbacks = make(map[string]struct{}, 4)
+				}
+				if _, dup := seenMapfileCallbacks[trimmedCB]; dup {
+					continue
+				}
+				seenMapfileCallbacks[trimmedCB] = struct{}{}
+				out = append(out, analyzePosixMapfileCallback(trimmedCB, depth, allowTailFallback)...)
+			}
+			if seg.unsafe && seg.rawText != "" {
+				out = append(out, extractWindowsCommandArgCandidatesPlainWithFallback(seg.rawText, true, 0, allowTailFallback)...)
+			}
+			return
 		}
 		if strings.EqualFold(argv[0], "eval") && len(argv) > 1 {
 			taintAllVars()

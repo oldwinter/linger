@@ -1377,6 +1377,62 @@ func TestBlockedApps3764DifferentialRealBinaries(t *testing.T) {
 		},
 	}
 
+	bashSupportsMapfile := bashPath != "" && exec.Command(bashPath, "-c", "type mapfile >/dev/null 2>&1").Run() == nil
+	mapfileDiffBin := ""
+	if bashSupportsMapfile {
+		mapfileDiffBin = bashPath
+	}
+	cases = append(cases,
+		diffCase{
+			name:         "diff R2 bash mapfile -C 1Password -c 1 a <<< x",
+			binPath:      mapfileDiffBin,
+			execArgs:     []string{"-c", "mapfile -C 1Password -c 1 a <<< x"},
+			launchName:   "bash",
+			launchArgs:   []string{"-c", "mapfile -C 1Password -c 1 a <<< x"},
+			expectCanary: true,
+		},
+		diffCase{
+			name:         "diff R2 bash readarray -C 1Password -c 1 a <<< x",
+			binPath:      mapfileDiffBin,
+			execArgs:     []string{"-c", "readarray -C 1Password -c 1 a <<< x"},
+			launchName:   "bash",
+			launchArgs:   []string{"-c", "readarray -C 1Password -c 1 a <<< x"},
+			expectCanary: true,
+		},
+		diffCase{
+			name:         "diff R2 bash a=1 mapfile -C ${a}Password -c 1 arr <<< x",
+			binPath:      mapfileDiffBin,
+			execArgs:     []string{"-c", `a=1; mapfile -C "${a}Password" -c 1 arr <<< x`},
+			launchName:   "bash",
+			launchArgs:   []string{"-c", `a=1; mapfile -C "${a}Password" -c 1 arr <<< x`},
+			expectCanary: true,
+		},
+		diffCase{
+			name:         "diff R2 bash mapfile -tC1Password -c 1 a <<< x",
+			binPath:      mapfileDiffBin,
+			execArgs:     []string{"-c", "mapfile -tC1Password -c 1 a <<< x"},
+			launchName:   "bash",
+			launchArgs:   []string{"-c", "mapfile -tC1Password -c 1 a <<< x"},
+			expectCanary: true,
+		},
+		diffCase{
+			name:         "diff R2 bash mapfile -d' ' -C 1Password -c 1 a <<< 'x y'",
+			binPath:      mapfileDiffBin,
+			execArgs:     []string{"-c", "mapfile -d' ' -C 1Password -c 1 a <<< 'x y'"},
+			launchName:   "bash",
+			launchArgs:   []string{"-c", "mapfile -d' ' -C 1Password -c 1 a <<< 'x y'"},
+			expectCanary: true,
+		},
+		diffCase{
+			name:         "diff R2 bash mapfile -C eval -c 1 a <<< ';1Password'",
+			binPath:      mapfileDiffBin,
+			execArgs:     []string{"-c", "mapfile -C eval -c 1 a <<< ';1Password'"},
+			launchName:   "bash",
+			launchArgs:   []string{"-c", "mapfile -C eval -c 1 a <<< ';1Password'"},
+			expectCanary: true,
+		},
+	)
+
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			if tc.binPath != "" {
@@ -1604,6 +1660,40 @@ func TestBlockedApps3764StressTimingBudgetAndLinearScaling(t *testing.T) {
 			}),
 			expectBlocked: false,
 		},
+
+		// R2: Bounded <=60KiB repeated `mapfile -C echo -c 1 a <<< x\n` (`15k/30k/60k` + blocked tail)
+		{
+			name: "R2 bash 15k mapfile -C echo (500x)",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", strings.Repeat("mapfile -C echo -c 1 a <<< x\n", 500)},
+			}),
+			expectBlocked: false,
+		},
+		{
+			name: "R2 bash 30k mapfile -C echo (1000x)",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", strings.Repeat("mapfile -C echo -c 1 a <<< x\n", 1000)},
+			}),
+			expectBlocked: false,
+		},
+		{
+			name: "R2 bash 60k mapfile -C echo (2000x)",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", strings.Repeat("mapfile -C echo -c 1 a <<< x\n", 2000)},
+			}),
+			expectBlocked: false,
+		},
+		{
+			name: "R2 bash 60k mapfile -C echo + 1Password tail blocked",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", strings.Repeat("mapfile -C echo -c 1 a <<< x\n", 1995) + "mapfile -C 1Password -c 1 a <<< x\n"},
+			}),
+			expectBlocked: true,
+		},
 	}
 
 	for _, wl := range workloads {
@@ -1619,5 +1709,255 @@ func TestBlockedApps3764StressTimingBudgetAndLinearScaling(t *testing.T) {
 				t.Fatalf("%s exceeded 150ms single-gate budget: g1=%v g2=%v g3=%v", wl.name, g1, g2, g3)
 			}
 		})
+	}
+}
+
+func TestBlockedApps3764R2MapfileReadarrayCallbacksAll3Gates(t *testing.T) {
+	op, store := newWin11Issue3162BackupFixture(t)
+	reviewer := new3764Reviewer(op, store)
+
+	blockedCases := []struct {
+		name string
+		args string
+	}{
+		{
+			name: "R2 mapfile -C 1Password -c 1 a <<< x",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", "mapfile -C 1Password -c 1 a <<< x"},
+			}),
+		},
+		{
+			name: "R2 readarray -C 1Password -c 1 a <<< x",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", "readarray -C 1Password -c 1 a <<< x"},
+			}),
+		},
+		{
+			name: "R2 a=1 mapfile -C ${a}Password -c 1 arr <<< x",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", `a=1; mapfile -C "${a}Password" -c 1 arr <<< x`},
+			}),
+		},
+		{
+			name: "R2 mapfile -C1Password attached callback",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", "mapfile -C1Password -c 1 a <<< x"},
+			}),
+		},
+		{
+			name: "R2 mapfile -tC 1Password bundled short flags",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", "mapfile -tC 1Password -c 1 a <<< x"},
+			}),
+		},
+		{
+			name: "R2 mapfile -tC1Password bundled attached callback",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", "mapfile -tC1Password -c 1 a <<< x"},
+			}),
+		},
+		{
+			name: "R2 _=1 builtin mapfile -C quoted concat 1Pass\"\"word",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", `_=1 builtin mapfile -C '1Pass""word' -c 1 a <<< x`},
+			}),
+		},
+		{
+			name: "R2 _=1 mapfile -C eval 1Pass\"\"word",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", `_=1 mapfile -C "eval 1Pass\"\"word" -c 1 a <<< x`},
+			}),
+		},
+		{
+			name: "R2 a=echo; a=1; mapfile -C ${a}Password",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", `a=echo; a=1; mapfile -C "${a}Password" -c 1 a <<< x`},
+			}),
+		},
+		{
+			name: "R2 mapfile -C eval 1Password",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", "mapfile -C 'eval 1Password' -c 1 a <<< x"},
+			}),
+		},
+		{
+			name: "R2 dynamic tainted cb=$UNTRUSTED mapfile -C $cb",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", `cb=$UNTRUSTED; mapfile -C "$cb" -c 1 a <<< x`},
+			}),
+		},
+		{
+			name: "R2 dynamic unresolved mapfile -C $cb",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", `mapfile -C "$cb" -c 1 a <<< x`},
+			}),
+		},
+		{
+			name: "R2 mapfile -d' ' attached space delim then -C 1Password",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", "mapfile -d' ' -C 1Password -c 1 a <<< 'x y'"},
+			}),
+		},
+		{
+			name: "R2 mapfile -dC then -C 1Password",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", "mapfile -dC -C 1Password -c 1 a <<< x"},
+			}),
+		},
+		{
+			name: "R2 mapfile -C bare eval executing line payload",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", "mapfile -C eval -c 1 a <<< ';1Password'"},
+			}),
+		},
+		{
+			name: "R2 mapfile -C var-constructed eval callback",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", `mapfile -C 'e=ev; ${e}al' -c 1 a <<< ';1Password'`},
+			}),
+		},
+		{
+			name: "R2 mapfile -C callback mutating outer variable",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", `a=echo; mapfile -C "a=1; :" -c 1 arr <<< x; ${a}Password`},
+			}),
+		},
+		{
+			name: "R2 trap DEBUG mapfile -C mutating outer variable",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", `trap 'mapfile -C "a=1; :" -c 1 arr <<< x' DEBUG; a=echo; :; ${a}Password`},
+			}),
+		},
+		{
+			name: "R2 static var option f=-C mapfile $f 1Password",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", "f=-C; mapfile $f 1Password -c 1 a <<< x"},
+			}),
+		},
+		{
+			name: "R2 dynamic option mapfile $UNTRUSTED 1Password",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", "mapfile $UNTRUSTED 1Password -c 1 a <<< x"},
+			}),
+		},
+		{
+			name: "R2 builtin mapfile -C 1Password without leading assign",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", "builtin mapfile -C 1Password -c 1 a <<< x"},
+			}),
+		},
+		{
+			name: "R2 command mapfile -C 1Password without leading assign",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", "command mapfile -C 1Password -c 1 a <<< x"},
+			}),
+		},
+		{
+			name: "R2 builtin mapfile -t a mutates prior binding",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", "a=echo; builtin mapfile -t a <<< 1; ${a}Password"},
+			}),
+		},
+	}
+
+	for _, tc := range blockedCases {
+		t.Run(tc.name, func(t *testing.T) {
+			assertWindowsIssue3283BlockedAll3Gates(t, op, store, "launch_app", tc.args)
+		})
+	}
+
+	benignControls := []struct {
+		name string
+		args string
+	}{
+		{
+			name: "R2 benign 1 mapfile -t arr <<< x",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", "mapfile -t arr <<< x"},
+			}),
+		},
+		{
+			name: "R2 benign 2 mapfile -C echo -c 1 arr <<< x",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", "mapfile -C echo -c 1 arr <<< x"},
+			}),
+		},
+		{
+			name: "R2 benign 3 mapfile -dC arr <<< x (C is -d delimiter)",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", "mapfile -dC arr <<< x"},
+			}),
+		},
+		{
+			name: "R2 benign 4 mapfile -tdC arr <<< x",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", "mapfile -tdC arr <<< x"},
+			}),
+		},
+		{
+			name: "R2 benign 5 readarray -t arr <<< x",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", "readarray -t arr <<< x"},
+			}),
+		},
+		{
+			name: "R2 benign 6 mapfile -d '' -t arr <<< x",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", "mapfile -d '' -t arr <<< x"},
+			}),
+		},
+		{
+			name: "R2 benign 7 a=echo; mapfile -C \"$a\" -c 1 arr <<< x",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", `a=echo; mapfile -C "$a" -c 1 arr <<< x`},
+			}),
+		},
+		{
+			name: "R2 benign 8 mapfile -- arr <<< x",
+			args: mustMarshal3764(t, map[string]any{
+				"name":                 "bash",
+				"additional_arguments": []string{"-c", "mapfile -- arr <<< x"},
+			}),
+		},
+	}
+
+	totalDriverCalls := 0
+	for _, tc := range benignControls {
+		t.Run(tc.name, func(t *testing.T) {
+			totalDriverCalls += assert3764AllowedAll3GatesWithDriver(t, op, reviewer, tc.args)
+		})
+	}
+	if totalDriverCalls != 8 {
+		t.Fatalf("expected R2 benign mapfile suite driverCalls == 8, got %d", totalDriverCalls)
 	}
 }

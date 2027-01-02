@@ -322,6 +322,14 @@ func analyzePosixTrapCommand(argv []string, depth int, allowTailFallback bool) (
 			taintAll = true
 			continue
 		}
+		if head == "mapfile" || head == "readarray" {
+			mf := parsePosixMapfileArgs(trapCmdArgv, nil)
+			taintedVars = append(taintedVars, mf.tainted...)
+			if len(mf.callbacks) > 0 || mf.hasDynamicOption || mf.hasDynamicTarget {
+				taintAll = true
+			}
+			continue
+		}
 		if dt, refs, all, _, handled := extractPosixDeclareSpecialMutations(trapCmdArgv); handled {
 			if all {
 				taintAll = true

@@ -212,37 +212,11 @@ func extractPosixVarMutations(segArgv []string) (tainted []string, appends map[s
 		}
 		return tainted, nil, mutatedHome, true
 	case "mapfile", "readarray":
-		for i := 1; i < len(segArgv); i++ {
-			t := strings.TrimSpace(segArgv[i])
-			if t == "" || t == "--" {
-				continue
-			}
-			if strings.HasPrefix(t, "<") || strings.HasPrefix(t, ">") {
-				break
-			}
-			if strings.HasPrefix(t, "-") && t != "-" {
-				for j := 1; j < len(t); j++ {
-					switch t[j] {
-					case 'd', 'n', 'O', 's', 'u', 'C', 'c':
-						if j+1 >= len(t) && i+1 < len(segArgv) {
-							i++
-						}
-						j = len(t)
-					}
-				}
-				continue
-			}
-			if isValidPosixVarName(t) {
-				tainted = append(tainted, t)
-				if t == "HOME" {
-					mutatedHome = true
-				}
-			}
+		mf := parsePosixMapfileArgs(segArgv, nil)
+		if len(mf.callbacks) > 0 || mf.hasDynamicOption || mf.hasDynamicTarget {
+			return mf.tainted, nil, mf.mutatedHome, false
 		}
-		if len(tainted) == 0 {
-			tainted = []string{"MAPFILE"}
-		}
-		return tainted, nil, mutatedHome, true
+		return mf.tainted, nil, mf.mutatedHome, true
 	case "unset":
 		for i := 1; i < len(segArgv); i++ {
 			t := strings.TrimSpace(segArgv[i])
@@ -492,4 +466,128 @@ func hexNibble(c byte) (byte, bool) {
 	default:
 		return 0, false
 	}
+}
+
+type posixMapfileParseResult struct {
+	tainted          []string
+	mutatedHome      bool
+	callbacks        []string
+	hasDynamicOption bool
+	hasDynamicTarget bool
+}
+
+// parsePosixMapfileArgs parses bash `mapfile` / `readarray` options and target
+// array variables, capturing every `-C <callback>` argument (including attached
+// `-C<cb>` and bundled short flags like `-tC <cb>` / `-tC<cb>` while respecting
+// `--` end-of-options and option arguments such as `-dC` or `-d' '`).
+func parsePosixMapfileArgs(argv []string, flags []uint8) posixMapfileParseResult {
+	var res posixMapfileParseResult
+	endOfOpts := false
+	for i := 1; i < len(argv); i++ {
+		rawTok := argv[i]
+		if rawTok == "" {
+			continue
+		}
+		var tokFlag uint8
+		if i < len(flags) {
+			tokFlag = flags[i]
+		}
+		isQuoted := tokFlag&posixTokQuoted != 0
+		isSingleOnly := tokFlag&posixTokSingleQuotedOnly != 0
+		if !endOfOpts {
+			if rawTok == "--" {
+				endOfOpts = true
+				continue
+			}
+			trimmed := strings.TrimSpace(rawTok)
+			if !isQuoted && (strings.HasPrefix(trimmed, "<") || strings.HasPrefix(trimmed, ">")) {
+				break
+			}
+			if strings.HasPrefix(rawTok, "-") && rawTok != "-" {
+				for j := 1; j < len(rawTok); j++ {
+					switch rawTok[j] {
+					case 'C':
+						var cb string
+						if j+1 < len(rawTok) {
+							cb = rawTok[j+1:]
+						} else if i+1 < len(argv) {
+							i++
+							cb = argv[i]
+						}
+						res.callbacks = append(res.callbacks, cb)
+						j = len(rawTok)
+					case 'd', 'n', 'O', 's', 'u', 'c':
+						if j+1 >= len(rawTok) && i+1 < len(argv) {
+							i++
+						}
+						j = len(rawTok)
+					case 't':
+						// No-argument flag; continue scanning bundled short flags.
+					case '$':
+						if !isSingleOnly {
+							res.hasDynamicOption = true
+						}
+						j = len(rawTok)
+					default:
+						if !isSingleOnly && rawTok[j] == '{' && tokenHasBraceExpansionSyntax(rawTok) && (len(flags) == 0 || tokFlag&posixTokUnquotedBrace != 0) {
+							res.hasDynamicOption = true
+							j = len(rawTok)
+						}
+					}
+				}
+				continue
+			}
+			if !isSingleOnly && strings.ContainsRune(rawTok, '$') {
+				res.hasDynamicOption = true
+				continue
+			}
+			if tokenHasBraceExpansionSyntax(rawTok) && (len(flags) == 0 || tokFlag&posixTokUnquotedBrace != 0) {
+				res.hasDynamicOption = true
+				continue
+			}
+			endOfOpts = true
+		}
+		target := strings.TrimSpace(rawTok)
+		if isValidPosixVarName(target) {
+			res.tainted = append(res.tainted, target)
+			if target == "HOME" {
+				res.mutatedHome = true
+			}
+		} else if !isSingleOnly && strings.ContainsRune(target, '$') {
+			res.hasDynamicTarget = true
+		}
+	}
+	if len(res.tainted) == 0 {
+		res.tainted = []string{"MAPFILE"}
+	}
+	return res
+}
+
+// analyzePosixMapfileCallback inspects a bash `mapfile`/`readarray -C`
+// callback string. Bash invokes `eval "<callback> <index> <line>"` in the
+// current shell, so depth exhaustion or `eval` callbacks (which would
+// re-evaluate untrusted input lines) fail closed while concrete benign
+// callbacks such as `echo` remain allowed.
+func analyzePosixMapfileCallback(cb string, depth int, allowTailFallback bool) []*permission.Desktop {
+	trimmed := strings.TrimSpace(cb)
+	if trimmed == "" {
+		return nil
+	}
+	if depth >= maxWindowsCommandInspectDepth {
+		return []*permission.Desktop{windowsFailClosedBlockedAppDesktop("POSIX mapfile callback inspection depth exceeded")}
+	}
+	var out []*permission.Desktop
+	for _, seg := range splitPosixShellSegments(trimmed) {
+		groupArgv, _, groupFlags := stripPosixGroupingTokensWithFlags(seg.argv, seg.quoted, seg.tokFlags)
+		if len(groupArgv) == 0 {
+			continue
+		}
+		stripRes := stripPosixEnvAndPrefixesDetailed(groupArgv, groupFlags, depth, allowTailFallback, false)
+		if len(stripRes.argv) > 0 && strings.EqualFold(stripRes.argv[0], "eval") {
+			out = append(out, windowsFailClosedBlockedAppDesktop("dynamic POSIX mapfile eval callback"))
+			break
+		}
+	}
+	out = append(out, analyzePosixEmbeddedCommand(trimmed+` "$MAPFILE_LINE"`, depth, allowTailFallback)...)
+	return out
 }
