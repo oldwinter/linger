@@ -832,7 +832,9 @@ describe("SavingsLedger", () => {
         fsPromiseHooks.beforeWriteOrOpen = (targetPath) => {
           if (
             !swappedBeforeOpen &&
-            targetPath.startsWith(stateDir) &&
+            (targetPath.startsWith(stateDir) ||
+              targetPath.startsWith("/proc/self/fd/")) &&
+            path.basename(targetPath).startsWith(".savings-ledger.json.") &&
             targetPath.endsWith(".tmp")
           ) {
             swappedBeforeOpen = true;
@@ -856,6 +858,9 @@ describe("SavingsLedger", () => {
         expect(
           fs.existsSync(path.join(outsideDir, "savings-ledger.json")),
         ).toBe(false);
+        if (process.platform === "linux") {
+          expect(await readdir(outsideDir)).toEqual([]);
+        }
         for (const entry of await readdir(outsideDir)) {
           const entryStat = fs.lstatSync(path.join(outsideDir, entry));
           expect(entryStat.size).toBe(0);

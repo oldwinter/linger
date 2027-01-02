@@ -529,7 +529,6 @@ export async function writeConfinedFileAtomic(
     writeConfinedFileInDirFd(dirFd, baseName, payloadBuf, {
       label,
       fileMode,
-      openViaParentPath: true,
       ...(options.linuxFdCheck ? { linuxFdCheck: options.linuxFdCheck } : {}),
     }),
   );
