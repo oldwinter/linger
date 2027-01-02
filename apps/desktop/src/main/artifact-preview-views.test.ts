@@ -1981,4 +1981,47 @@ describe("ArtifactPreviewViews", () => {
       expect.objectContaining({ error: expect.stringContaining("pasteboard") }),
     );
   });
+
+  it("closes active preview session connections and clears cached remote origin approvals when Air-Gapped Mode engages (Finding 7)", async () => {
+    const remoteServer = "https://remote.linger.example";
+    const remoteOrigin = "https://preview.remote.linger.example";
+    const remoteDocUrl = `${remoteOrigin}/v0/document-previews/tok-remote/index.html`;
+    const resolveRemotePreviewOrigin = vi.fn(async () => remoteOrigin);
+    const { call, page, previews } = setup({
+      serverUrl: () => remoteServer,
+      approvedPreviewOrigins: async () => new Set<string>(),
+      resolveRemotePreviewOrigin,
+    });
+    page.url = `${remoteServer}/rooms/room-1`;
+
+    const firstOpen = await call(IPC.artifactPreviewOpen, {
+      id: "remote-1",
+      url: remoteDocUrl,
+      filename: "report.html",
+      documentVersionId: "ver_1",
+    });
+    expect(firstOpen).toEqual({ status: "opened" });
+    expect(resolveRemotePreviewOrigin).toHaveBeenCalledTimes(1);
+
+    const view = state.views[0]!;
+    const viewSession = view.options.webPreferences.session;
+    viewSession.closeAllConnections.mockClear();
+
+    // Engaging Air-Gap synchronously closes active session connections and
+    // clears cached remote origin approvals.
+    previews.setAirgapSuspended(true);
+    expect(viewSession.closeAllConnections).toHaveBeenCalledTimes(1);
+
+    // Reopening a second preview after Air-Gap clears MUST re-authorize the
+    // remote origin rather than reusing the pre-airgap cached approval.
+    previews.setAirgapSuspended(false);
+    const secondOpen = await call(IPC.artifactPreviewOpen, {
+      id: "remote-2",
+      url: remoteDocUrl,
+      filename: "report.html",
+      documentVersionId: "ver_1",
+    });
+    expect(secondOpen).toEqual({ status: "opened" });
+    expect(resolveRemotePreviewOrigin).toHaveBeenCalledTimes(2);
+  });
 });

@@ -132,6 +132,8 @@ import {
   type SourceArchive,
   type SourceDependencies,
 } from "./local-server.js";
+import { isManagedLocalServerConfig } from "./local-server-installer-api.js";
+import { createDesktopStartupHealthTracker } from "./windows-startup-verdict.js";
 import {
   ensureLinuxDesktopEntry,
   LINUX_DESKTOP_ENTRY_NAME,
@@ -660,6 +662,21 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
   effectiveRuntimeRefs.computerToolsDir = effectiveComputerToolsDir;
   effectiveRuntimeRefs.windowsRuntimeDir = stagedRuntime.windowsRuntimeDir;
 
+  const startupHealth = createDesktopStartupHealthTracker({
+    readConfig: () => config.get(),
+    getLocalServerPhase: () => localServer.status().phase,
+    isDaemonConnected: () =>
+      daemonRef.current?.daemonInstanceSnapshot().connected ?? false,
+    isDaemonPendingBinaryRotation: () =>
+      daemonRef.current?.pendingBinaryRotation() ?? false,
+    isInitialAttachSettled: () =>
+      daemonRef.current?.initialAttachSettled() ?? false,
+    hasPendingDeferredUpgrade: () =>
+      deferredUpgradeRef.current?.hasPendingUpgrade() ?? false,
+    isManagedLocalServer: isManagedLocalServerConfig,
+    isStandaloneGateway: isStandaloneGatewayInstall,
+  });
+
   const updater = new UpdaterModule({
     version: VERSION,
     platform: process.platform,
@@ -693,6 +710,8 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
       (daemonRef.current?.initialAttachSettled() ?? true) &&
       !(deferredUpgradeRef.current?.hasPendingUpgrade() ?? false) &&
       !(daemonRef.current?.pendingBinaryRotation() ?? false),
+    isCurrentVersionStartupVerified: () =>
+      startupHealth.isCurrentVersionStartupVerified(),
     onCleanupReplacedBundlesAllowed: createPruneStagedRuntimesCallback({
       getHome: () => localServer.home,
       stagedRuntime,
@@ -1235,6 +1254,9 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
   bus.on("release.committed", (appVersion) => {
     syncAboutPanelVersion(app, appVersion, shellVersion);
   });
+  startupHealth.attachBus(bus, () => {
+    updater.requestDeferredCleanup();
+  });
   bus.on("release.rolled_back", () => {
     void activeAppVersion().then((effectiveVersion) => {
       syncAboutPanelVersion(app, effectiveVersion, shellVersion);
@@ -1471,6 +1493,10 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
       getTranslator: () => translator(config.get().language ?? "en"),
       onStopHostDriver: () => void daemon.stopHostDriver(),
       resolveUnifiedGateway: () => localVaultsHost.unifiedGateway,
+      resolveArtifactPreviews: () => ({
+        setAirgapSuspended: (suspended) =>
+          windows.setArtifactPreviewsAirgapSuspended(suspended),
+      }),
     });
   const gatewayModeController = new GatewayModeController({
     ...(localVaultsHost.unifiedGateway

@@ -2,11 +2,18 @@ import path from "node:path";
 
 export const WINDOWS_UNINSTALLER_FILE = "Uninstall LingerX.exe";
 export const WINDOWS_CURRENT_POINTER_FILE = "current.json";
+export const WINDOWS_HEALTHY_VERSIONS_FILE = "healthy-versions.json";
 export const WINDOWS_LEGACY_EXE_PREFIX = ".lingerx-legacy-exe-";
+export const WINDOWS_OLD_LAUNCHER_PREFIX = ".lingerx-old-launcher-";
 export const WINDOWS_LAUNCHER_REL_PARTS = [
   "resources",
   "launcher",
   "LingerX.exe",
+] as const;
+export const WINDOWS_CLI_SHIM_REL_PARTS = [
+  "resources",
+  "launcher",
+  "linger-cli.exe",
 ] as const;
 export const WINDOWS_LEGACY_INSTALLER_SCRIPT_REL_PARTS = [
   "resources",
@@ -20,33 +27,22 @@ export const WINDOWS_LEGACY_INSTALLER_STUB_CONTENT =
 
 /**
  * Pure 7-bit ASCII, encoding-independent cmd.exe CLI wrapper for
- * `bin\linger.cmd` and `bin\lingerx.cmd`. Resolves `current.json` (validating
- * `"schema":1` and matching only real `app-*` subdirectories on disk) to
- * `<installDir>\app-<version>\resources\computer\linger-computer-daemon.exe`,
- * with safe fallback to legacy flat `<installDir>\resources\computer\...` or
- * existing `app-*` directories. Preserves `setlocal DisableDelayedExpansion`
- * and `%~dp0`-relative resolution with zero `$INSTDIR` embedding (#2827, #3031).
+ * `bin\linger.cmd` and `bin\lingerx.cmd`. Delegates to `%~dp0linger-cli.exe`
+ * (the console-subsystem Go CLI shim sharing `winupdate`'s exact validated
+ * `current.json` JSON parser, descending SemVer ordering, and Windows
+ * reparse-point containment with `LingerX.exe`), with safe fallback to legacy
+ * flat `<installDir>\resources\computer\linger-computer-daemon.exe`. Preserves
+ * `setlocal DisableDelayedExpansion`, `goto :eof` exit-code propagation, and
+ * `%~dp0`-relative resolution with zero `$INSTDIR` embedding (#2827, #3031).
  */
 export const WINDOWS_CLI_CMD_WRAPPER_LINES = [
   "@echo off",
   "setlocal DisableDelayedExpansion",
-  'set "LINGER_ROOT=%~dp0.."',
-  'set "LINGER_CLI_DAEMON="',
-  'if not exist "%LINGER_ROOT%\\current.json" goto :linger_flat_or_scan',
-  "if not defined SystemRoot goto :linger_scan_fallback",
-  '"%SystemRoot%\\System32\\findstr.exe" /r /c:"\\"schema\\"[ ]*:[ ]*1[,} ]" /c:"\\"schema\\"[ ]*:[ ]*1$" <"%LINGER_ROOT%\\current.json" >nul 2>nul || goto :linger_scan_fallback',
-  'for /d %%D in ("%LINGER_ROOT%\\app-*") do if not defined LINGER_CLI_DAEMON if exist "%%~fD\\resources\\computer\\linger-computer-daemon.exe" "%SystemRoot%\\System32\\findstr.exe" /l /c:"\\"dir\\":\\"%%~nxD\\"" /c:"\\"dir\\": \\"%%~nxD\\"" <"%LINGER_ROOT%\\current.json" >nul 2>nul && set "LINGER_CLI_DAEMON=%%~fD\\resources\\computer\\linger-computer-daemon.exe"',
-  "if defined LINGER_CLI_DAEMON goto :linger_run",
-  ":linger_scan_fallback",
-  'for /d %%D in ("%LINGER_ROOT%\\app-*") do if exist "%%~fD\\resources\\computer\\linger-computer-daemon.exe" set "LINGER_CLI_DAEMON=%%~fD\\resources\\computer\\linger-computer-daemon.exe"',
-  "if defined LINGER_CLI_DAEMON goto :linger_run",
-  ":linger_flat_or_scan",
-  'if exist "%LINGER_ROOT%\\resources\\computer\\linger-computer-daemon.exe" set "LINGER_CLI_DAEMON=%LINGER_ROOT%\\resources\\computer\\linger-computer-daemon.exe"',
-  "if defined LINGER_CLI_DAEMON goto :linger_run",
-  'for /d %%D in ("%LINGER_ROOT%\\app-*") do if exist "%%~fD\\resources\\computer\\linger-computer-daemon.exe" set "LINGER_CLI_DAEMON=%%~fD\\resources\\computer\\linger-computer-daemon.exe"',
-  'if not defined LINGER_CLI_DAEMON set "LINGER_CLI_DAEMON=%LINGER_ROOT%\\resources\\computer\\linger-computer-daemon.exe"',
-  ":linger_run",
-  '"%LINGER_CLI_DAEMON%" cli %*',
+  'if exist "%~dp0linger-cli.exe" goto :linger_cli_shim',
+  '"%~dp0..\\resources\\computer\\linger-computer-daemon.exe" cli %*',
+  "goto :eof",
+  ":linger_cli_shim",
+  '"%~dp0linger-cli.exe" %*',
 ] as const;
 
 export const WINDOWS_CLI_CMD_WRAPPER_CONTENT = `${WINDOWS_CLI_CMD_WRAPPER_LINES.join("\r\n")}\r\n`;
@@ -204,11 +200,10 @@ const LEGACY_RESOURCES_APP_INSTALLER_ENTRIES = new Set([
   "installer.js.map",
 ]);
 
-const LEGACY_RESOURCES_APP_INSTALLER_PREFIXES = [
-  "bundled-localmodels-",
-  "teamhub-",
-  "runtime-",
-] as const;
+const LEGACY_INSTALLER_BUNDLED_MODELS_RE =
+  /^bundled-localmodels-(?:kit|runtime)\.(?:tgz|tar\.gz|tar\.zst)$/;
+const LEGACY_INSTALLER_RUNTIME_ARCHIVE_RE =
+  /^(?:teamhub|runtime)-(?:win32|darwin|linux)-(?:x64|arm64)\.(?:tgz|tar\.gz|tar\.zst|zip)$/;
 
 export function extractVersionFromWindowsAppDir(
   name: string,
@@ -296,7 +291,8 @@ export function isWindowsLegacyFlatRootCleanupCandidate(name: string): boolean {
   const lower = name.toLowerCase();
   if (
     lower.startsWith(WINDOWS_LEGACY_EXE_PREFIX) ||
-    lower.startsWith(".linger-legacy-exe-")
+    lower.startsWith(".linger-legacy-exe-") ||
+    lower.startsWith(WINDOWS_OLD_LAUNCHER_PREFIX)
   ) {
     return true;
   }
@@ -307,7 +303,7 @@ export function isWindowsLegacyFlatRootCleanupCandidate(name: string): boolean {
  * Explicit allowlist of confirmed LingerX-owned entries along legacy flat
  * `resources/app` (depth 0), `resources/app/dist` (depth 1), and
  * `resources/app/dist/installer` (depth 2). Unknown user files at any level
- * are preserved.
+ * (including files sharing prefixes like `runtime-notes.txt`) are preserved.
  */
 export function isWindowsLegacyResourcesAppCleanupCandidate(
   depth: 0 | 1 | 2,
@@ -323,8 +319,9 @@ export function isWindowsLegacyResourcesAppCleanupCandidate(
   if (LEGACY_RESOURCES_APP_INSTALLER_ENTRIES.has(lower)) {
     return true;
   }
-  return LEGACY_RESOURCES_APP_INSTALLER_PREFIXES.some((prefix) =>
-    lower.startsWith(prefix),
+  return (
+    LEGACY_INSTALLER_BUNDLED_MODELS_RE.test(lower) ||
+    LEGACY_INSTALLER_RUNTIME_ARCHIVE_RE.test(lower)
   );
 }
 
@@ -348,13 +345,13 @@ export interface DesktopLoginItemAdapter {
 
 /**
  * Pins Windows "Open at login" (HKCU\...\Run\<AppUserModelID>) to the stable
- * outer thin launcher (`<installDir>\Linger.exe`) on versioned installations
+ * outer thin launcher (`<installDir>\LingerX.exe`) on versioned installations
  * so auto-start never breaks after an old `app-<version>` directory is swept.
  *
  * Note: Electron's Windows `setLoginItemSettings` writes or deletes a single
  * registry value keyed by `AppUserModelID` (ignoring `path` when
  * `openAtLogin: false`). Writing `openAtLogin: true` with `targetPath`
- * overwrites any stale per-version `app-<ver>\Linger.exe` value in place, so
+ * overwrites any stale per-version `app-<ver>\LingerX.exe` value in place, so
  * callers must NOT follow it with `openAtLogin: false`.
  */
 export function createDesktopLoginItemAdapter(options: {

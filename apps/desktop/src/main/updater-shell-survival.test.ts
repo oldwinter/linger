@@ -19,6 +19,7 @@ import {
 } from "./computer-daemon.js";
 import type { DesktopConfig } from "./config.js";
 import { createCanSurviveShellRestart } from "./deferred-upgrade-wiring.js";
+import { EventBus } from "./modules.js";
 import { stubModule, tempDirectory, testHost } from "./test-support.js";
 import {
   UpdaterModule,
@@ -393,6 +394,7 @@ describe("UpdaterModule zero-interrupt Shell update survival & cleanup hold", ()
       checkDelayMs: 60 * 60_000,
       cleanupDelayMs: 0,
       canCleanupReplacedBundles: () => allowCleanup,
+      isCurrentVersionStartupVerified: () => allowCleanup,
     });
     const host = testHost([stubModule("Config"), runtime, updater], {
       autoInstallUpdatesWhenIdle: false,
@@ -418,6 +420,140 @@ describe("UpdaterModule zero-interrupt Shell update survival & cleanup hold", ()
         expect(existsSync(oldestDir)).toBe(false);
       });
       expect(existsSync(path.join(installDir, "custom.dll"))).toBe(true);
+      expect(existsSync(prevDir)).toBe(true);
+      expect(existsSync(activeDir)).toBe(true);
+    } finally {
+      await host.stop("quit");
+    }
+  });
+
+  it("refuses Windows post-boot GC beyond both idle and post-busy timers when initial-attach fell back or local-server startup failed (Finding 6)", async () => {
+    const { createDesktopStartupHealthTracker } =
+      await import("./windows-startup-verdict.js");
+    const feed = signedRelease("0.23.0");
+    const root = tempDirectory();
+    const installDir = path.join(root, "LingerX");
+    const activeDir = path.join(installDir, "app-0.22.0");
+    const prevDir = path.join(installDir, "app-0.21.0");
+    const downloads = path.join(root, "updates");
+    const thinBytes = Buffer.from("thin-launcher-0.22.0");
+    mkdirSync(path.join(activeDir, "resources", "launcher"), {
+      recursive: true,
+    });
+    mkdirSync(prevDir, { recursive: true });
+    writeFileSync(path.join(activeDir, "LingerX.exe"), "electron-0.22.0");
+    writeFileSync(
+      path.join(activeDir, "resources", "launcher", "LingerX.exe"),
+      thinBytes,
+    );
+    writeFileSync(path.join(prevDir, "LingerX.exe"), "electron-0.21.0");
+    writeFileSync(path.join(installDir, "LingerX.exe"), thinBytes);
+    writeFileSync(
+      path.join(installDir, "current.json"),
+      JSON.stringify({ schema: 1, version: "0.22.0", dir: "app-0.22.0" }),
+    );
+    writeFileSync(path.join(installDir, "ffmpeg.dll"), "legacy-dll");
+    writeFileSync(
+      path.join(installDir, ".LingerX-legacy-exe-nsis.exe"),
+      "genuine-flat-exe",
+    );
+
+    // Simulate managed local-server startup that failed (phase="failed") AND
+    // initialAttachSettled=true from fallback without bridge_connected.
+    let localPhase: "idle" | "preparing" | "ready" | "failed" = "failed";
+    let daemonConnected = false;
+    const tracker = createDesktopStartupHealthTracker({
+      readConfig: () => ({
+        appMode: "full",
+        computerId: "comp-1",
+        serverUrl: "http://127.0.0.1:3100",
+        localServer: true,
+        standaloneGatewaySetup: false,
+      }),
+      getLocalServerPhase: () => localPhase,
+      isDaemonConnected: () => daemonConnected,
+      isDaemonPendingBinaryRotation: () => false,
+      isInitialAttachSettled: () => true,
+      hasPendingDeferredUpgrade: () => false,
+      isManagedLocalServer: () => true,
+      isStandaloneGateway: () => false,
+    });
+
+    const runtime = {
+      ...stubModule("ComputerDaemon"),
+      running: () => 0,
+      modelInvokes: () => 0,
+    } as unknown as ComputerDaemonModule;
+    const updater = new UpdaterModule({
+      version: "0.22.0",
+      platform: "win32",
+      arch: "x64",
+      install: {
+        kind: "windows-setup",
+        layout: "versioned",
+        installDir,
+        versionDir: activeDir,
+      },
+      downloadDirectory: downloads,
+      logDirectory: path.join(root, "logs"),
+      restart: async () => {},
+      quit: async () => {},
+      openExternal: async () => {},
+      announce: () => {},
+      fetch: feed.fetch,
+      publicKey: feed.publicKey,
+      checkDelayMs: 60 * 60_000,
+      cleanupDelayMs: 0,
+      // Even though replaced-bundle lease gate is TRUE (initialAttachSettled=true,
+      // no pending upgrade, no binary rotation), startupHealth is FALSE!
+      canCleanupReplacedBundles: () => true,
+      isCurrentVersionStartupVerified: () =>
+        tracker.isCurrentVersionStartupVerified(),
+    });
+    const bus = new EventBus();
+    const host = testHost(
+      [stubModule("Config"), runtime, updater],
+      { autoInstallUpdatesWhenIdle: false },
+      bus,
+    );
+    tracker.attachBus(bus, () => updater.requestDeferredCleanup());
+    await host.start();
+    try {
+      // Trigger BOTH the initial cleanup timer AND the post-busy local-server
+      // timer (local-server.busy -> false) while startup is failed.
+      bus.emit("local-server.busy", true);
+      bus.emit("local-server.busy", false);
+      await new Promise((resolve) => setTimeout(resolve, 60));
+
+      // Original flat exe and legacy files MUST survive untouched!
+      expect(tracker.isCurrentVersionStartupVerified()).toBe(false);
+      expect(
+        existsSync(path.join(installDir, ".LingerX-legacy-exe-nsis.exe")),
+      ).toBe(true);
+      expect(existsSync(path.join(installDir, "ffmpeg.dll"))).toBe(true);
+      expect(existsSync(prevDir)).toBe(true);
+
+      // Even if local server becomes ready, without positive daemon bridge
+      // connection startup still remains unverified.
+      localPhase = "ready";
+      bus.emit("local-server.changed");
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      expect(tracker.isCurrentVersionStartupVerified()).toBe(false);
+      expect(
+        existsSync(path.join(installDir, ".LingerX-legacy-exe-nsis.exe")),
+      ).toBe(true);
+
+      // Once the daemon bridge genuinely connects AND local server is ready,
+      // startup verifies positive and deferred post-boot GC proceeds cleanly.
+      daemonConnected = true;
+      bus.emit("computer.bridge_connected");
+      await vi.waitFor(() => {
+        expect(tracker.isCurrentVersionStartupVerified()).toBe(true);
+        expect(
+          existsSync(path.join(installDir, ".LingerX-legacy-exe-nsis.exe")),
+        ).toBe(false);
+        expect(existsSync(path.join(installDir, "ffmpeg.dll"))).toBe(false);
+      });
       expect(existsSync(prevDir)).toBe(true);
       expect(existsSync(activeDir)).toBe(true);
     } finally {

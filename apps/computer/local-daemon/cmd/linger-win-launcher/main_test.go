@@ -433,4 +433,87 @@ func TestRunLauncherFallsBackToPriorHealthyVersionOrDisplacedFlatExeOnLaunchFail
 			t.Fatalf("must not fall back after started sync command exits non-zero; attempted=%v", attempted)
 		}
 	})
+
+	t.Run("never selects .LingerX-old-launcher-*, thin-launcher copy by SHA-256, or self-loops past recursion depth", func(t *testing.T) {
+		installDir, launcherExe := setupFakeVersionedInstall(t, []string{"0.2.9"}, "0.2.9")
+		thinBytes := []byte("MZ-thin-launcher-bytes-v0.2.9")
+		if err := os.WriteFile(launcherExe, thinBytes, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		bundledLauncher := filepath.Join(installDir, "app-0.2.9", "resources", "launcher", "LingerX.exe")
+		if err := os.MkdirAll(filepath.Dir(bundledLauncher), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(bundledLauncher, thinBytes, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		oldLauncher := filepath.Join(installDir, ".LingerX-old-launcher-nsis.exe")
+		if err := os.WriteFile(oldLauncher, []byte("MZ-previous-thin-launcher"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		copiedThin := filepath.Join(installDir, ".LingerX-legacy-exe-copied-thin.exe")
+		if err := os.WriteFile(copiedThin, thinBytes, 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		environ, getenv := makeMapEnv(map[string]string{})
+		plans, err := buildLaunchPlans(
+			launcherExe,
+			nil,
+			environ,
+			getenv,
+			readPointerNoReparse,
+			validateVersionedTargetNoReparse,
+			isRegularFileNoReparse,
+			isDirectoryNoReparse,
+		)
+		if err != nil {
+			t.Fatalf("buildLaunchPlans failed: %v", err)
+		}
+		if len(plans) != 1 || plans[0].program != filepath.Join(installDir, "app-0.2.9", "LingerX.exe") {
+			t.Fatalf("expected only versioned app plan with zero launcher self-loop fallbacks, got %+v", plans)
+		}
+
+		realFlat := filepath.Join(installDir, ".LingerX-legacy-exe-nsis.exe")
+		if err := os.WriteFile(realFlat, []byte("MZ-genuine-flat-electron-app"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		plansWithFlat, err := buildLaunchPlans(
+			launcherExe,
+			nil,
+			environ,
+			getenv,
+			readPointerNoReparse,
+			validateVersionedTargetNoReparse,
+			isRegularFileNoReparse,
+			isDirectoryNoReparse,
+		)
+		if err != nil {
+			t.Fatalf("buildLaunchPlans with genuine flat failed: %v", err)
+		}
+		if len(plansWithFlat) != 2 || plansWithFlat[1].program != realFlat {
+			t.Fatalf("expected genuine flat fallback %s, got %+v", realFlat, plansWithFlat)
+		}
+		if !slices.Contains(plansWithFlat[1].env, "LINGERX_WIN_LAUNCHER_DEPTH=1") {
+			t.Fatalf("expected LINGERX_WIN_LAUNCHER_DEPTH=1 on flat fallback env, got %v", plansWithFlat[1].env)
+		}
+
+		nestedEnv, nestedGetenv := makeMapEnv(map[string]string{"LINGERX_WIN_LAUNCHER_DEPTH": "1"})
+		nestedPlans, err := buildLaunchPlans(
+			launcherExe,
+			nil,
+			nestedEnv,
+			nestedGetenv,
+			readPointerNoReparse,
+			validateVersionedTargetNoReparse,
+			isRegularFileNoReparse,
+			isDirectoryNoReparse,
+		)
+		if err != nil {
+			t.Fatalf("buildLaunchPlans at depth 1 failed: %v", err)
+		}
+		if len(nestedPlans) != 1 {
+			t.Fatalf("expected recursion guard to omit flat fallback at depth 1, got %+v", nestedPlans)
+		}
+	})
 }

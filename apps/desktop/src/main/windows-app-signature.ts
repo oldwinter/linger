@@ -273,10 +273,12 @@ async function resolveWindowsSignatureTargets(
     const exePath = path.join(stagedTarget, "LingerX.exe");
     const helperPath = path.join(computerDir, "linger-computer-daemon.exe");
     const launcherPath = path.join(launcherDir, "LingerX.exe");
-    const [exeInfo, helperInfo, launcherInfo] = await Promise.all([
+    const cliShimPath = path.join(launcherDir, "linger-cli.exe");
+    const [exeInfo, helperInfo, launcherInfo, cliShimInfo] = await Promise.all([
       fsOps.lstat(exePath).catch(() => undefined),
       fsOps.lstat(helperPath).catch(() => undefined),
       fsOps.lstat(launcherPath).catch(() => undefined),
+      fsOps.lstat(cliShimPath).catch(() => undefined),
     ]);
     if (!exeInfo || exeInfo.isSymbolicLink() || !exeInfo.isFile()) {
       throw new UpdateVerificationError(
@@ -311,6 +313,16 @@ async function resolveWindowsSignatureTargets(
       throw new UpdateVerificationError(
         "Staged Windows thin launcher must not be hard-linked",
       );
+    }
+    if (cliShimInfo) {
+      if (cliShimInfo.isSymbolicLink() || !cliShimInfo.isFile()) {
+        throw new UpdateVerificationError("Staged Windows CLI shim is invalid");
+      }
+      if (cliShimInfo.nlink !== 1) {
+        throw new UpdateVerificationError(
+          "Staged Windows CLI shim must not be hard-linked",
+        );
+      }
     }
     if (process.platform === "win32") {
       try {
@@ -352,10 +364,28 @@ async function resolveWindowsSignatureTargets(
           "Staged Windows thin launcher is missing or invalid",
         );
       }
+      if (cliShimInfo) {
+        try {
+          await assertCanonicalChildPath(
+            cliShimPath,
+            launcherDirReal,
+            fsOps,
+            "Staged Windows CLI shim is invalid",
+            "win32",
+          );
+        } catch {
+          throw new UpdateVerificationError(
+            "Staged Windows CLI shim is invalid",
+          );
+        }
+      }
     }
     return [
       { label: "LingerX.exe", path: exePath },
       { label: "resources/launcher/LingerX.exe", path: launcherPath },
+      ...(cliShimInfo
+        ? [{ label: "resources/launcher/linger-cli.exe", path: cliShimPath }]
+        : []),
       { label: "update helper", path: helperPath },
     ];
   }

@@ -93,6 +93,9 @@ describe("isWindowsLegacyFlatRootCleanupCandidate", () => {
     expect(
       isWindowsLegacyFlatRootCleanupCandidate(".Linger-legacy-exe-12345"),
     ).toBe(true);
+    expect(
+      isWindowsLegacyFlatRootCleanupCandidate(".LingerX-old-launcher-nsis.exe"),
+    ).toBe(true);
     expect(isWindowsLegacyFlatRootCleanupCandidate("LingerX.exe")).toBe(false);
     expect(
       isWindowsLegacyFlatRootCleanupCandidate("Uninstall LingerX.exe"),
@@ -143,9 +146,43 @@ describe("isWindowsLegacyResourcesAppCleanupCandidate", () => {
     expect(
       isWindowsLegacyResourcesAppCleanupCandidate(
         2,
-        "bundled-localmodels-0.2.9.tgz",
+        "bundled-localmodels-kit.tgz",
       ),
     ).toBe(true);
+    expect(
+      isWindowsLegacyResourcesAppCleanupCandidate(
+        2,
+        "bundled-localmodels-runtime.tgz",
+      ),
+    ).toBe(true);
+    expect(
+      isWindowsLegacyResourcesAppCleanupCandidate(
+        2,
+        "teamhub-win32-x64.tar.zst",
+      ),
+    ).toBe(true);
+    expect(
+      isWindowsLegacyResourcesAppCleanupCandidate(
+        2,
+        "runtime-win32-x64.tar.zst",
+      ),
+    ).toBe(true);
+    // Open-ended prefix lookalikes MUST be preserved (Finding 2).
+    expect(
+      isWindowsLegacyResourcesAppCleanupCandidate(2, "runtime-notes.txt"),
+    ).toBe(false);
+    expect(
+      isWindowsLegacyResourcesAppCleanupCandidate(2, "teamhub-notes.md"),
+    ).toBe(false);
+    expect(
+      isWindowsLegacyResourcesAppCleanupCandidate(
+        2,
+        "bundled-localmodels-notes.txt",
+      ),
+    ).toBe(false);
+    expect(isWindowsLegacyResourcesAppCleanupCandidate(2, "personal.txt")).toBe(
+      false,
+    );
     expect(
       isWindowsLegacyResourcesAppCleanupCandidate(2, "user-backup.dat"),
     ).toBe(false);
@@ -160,6 +197,7 @@ describe("compareWindowsAppVersionDirs and CLI wrapper", () => {
       "app-0.2.9-canary.2",
       "app-0.2.9-canary.13",
       "app-0.2.9",
+      "app-0.2.9-134170000000000000",
     ];
     dirs.sort(compareWindowsAppVersionDirs);
     expect(dirs).toEqual([
@@ -167,18 +205,22 @@ describe("compareWindowsAppVersionDirs and CLI wrapper", () => {
       "app-0.2.9-canary.2",
       "app-0.2.9-canary.13",
       "app-0.2.9",
+      "app-0.2.9-134170000000000000",
       "app-0.2.10",
     ]);
   });
 
-  it("emits pure 7-bit ASCII DisableDelayedExpansion wrapper resolving current.json without $INSTDIR", () => {
+  it("emits pure 7-bit ASCII DisableDelayedExpansion wrapper delegating to linger-cli.exe without $INSTDIR", () => {
     expect(WINDOWS_CLI_CMD_WRAPPER_CONTENT).toContain(
       "setlocal DisableDelayedExpansion\r\n",
     );
     expect(WINDOWS_CLI_CMD_WRAPPER_CONTENT).toContain(
-      'set "LINGER_ROOT=%~dp0.."',
+      'if exist "%~dp0linger-cli.exe" goto :linger_cli_shim',
     );
-    expect(WINDOWS_CLI_CMD_WRAPPER_CONTENT).toContain("current.json");
+    expect(WINDOWS_CLI_CMD_WRAPPER_CONTENT).toContain(
+      '"%~dp0linger-cli.exe" %*',
+    );
+    expect(WINDOWS_CLI_CMD_WRAPPER_CONTENT).toContain("goto :eof");
     expect(WINDOWS_CLI_CMD_WRAPPER_CONTENT).not.toContain("$INSTDIR");
     expect(WINDOWS_CLI_CMD_WRAPPER_CONTENT).not.toMatch(/\bcall\s+"/i);
   });

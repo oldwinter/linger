@@ -660,7 +660,12 @@ describe("Issue #3222: Win11 updater cryptographic ZIP-to-Tree binding & hardeni
         import.meta.dirname,
         "../../../computer/local-daemon/internal/platform/winupdate/apply_windows.go",
       );
+      const removeGoPath = path.resolve(
+        import.meta.dirname,
+        "../../../computer/local-daemon/internal/platform/winupdate/remove_windows.go",
+      );
       const applyGo = readFileSync(applyGoPath, "utf8");
+      const removeGo = readFileSync(removeGoPath, "utf8");
       expect(applyGo).toContain('RetainedArchiveFileName = "archive.zip"');
       expect(applyGo).toContain("cleanupWrapperDir(");
       const relaunchIdx = applyGo.indexOf(
@@ -675,8 +680,9 @@ describe("Issue #3222: Win11 updater cryptographic ZIP-to-Tree binding & hardeni
         "renameWithRetry(ctx, deps.renameFn, validated.stagedDir, targetAppDir",
       );
       expect(applyGo).toContain("cleanupWrapperDir(ctx, validated.wrapperDir");
-      expect(applyGo).toContain("FILE_ATTRIBUTE_REPARSE_POINT");
+      expect(removeGo).toContain("FILE_ATTRIBUTE_REPARSE_POINT");
       expect(applyGo).not.toContain("os.RemoveAll(");
+      expect(removeGo).not.toContain("os.RemoveAll(");
 
       // 2. End-to-end UpdaterModule apply lifecycle: archive.zip stays intact
       //    through restore and pre-swap verification, then post-swap helper

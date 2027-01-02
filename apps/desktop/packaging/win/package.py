@@ -52,10 +52,12 @@ from native_bundle import (  # noqa: E402
 )
 DAEMON = os.path.join(DESKTOP, "dist", "computer", "win32-x64", "linger-computer-daemon.exe")
 WIN_LAUNCHER = os.path.join(DESKTOP, "dist", "computer", "win32-x64", "linger-win-launcher.exe")
+WIN_CLI_SHIM = os.path.join(DESKTOP, "dist", "computer", "win32-x64", "linger-cli-shim.exe")
 TEAMHUB_LAUNCHER = os.path.join(DESKTOP, "dist", "teamhub-cli", "teamhub.exe")
 ELECTRON_ARCHIVE_APP = "LingerX/resources/app/"
 ELECTRON_MAIN = "dist/main/index.mjs"
 WIN_ARCHIVE_LAUNCHER = "LingerX/resources/launcher/LingerX.exe"
+WIN_ARCHIVE_CLI_SHIM = "LingerX/resources/launcher/linger-cli.exe"
 TEAMHUB_ARCHIVE_LAUNCHER = "LingerX/resources/app/dist/teamhub-cli/teamhub.exe"
 TEAMHUB_ARCHIVE_LEGACY_CMD = "LingerX/resources/app/dist/teamhub-cli/teamhub.cmd"
 PWSH_VERSION = "7.6.10"
@@ -228,8 +230,9 @@ def verify_electron_archive(archive):
 
 
 def verify_win_launcher_archive(archive):
-    """Exits unless the finished zip holds a non-empty bundled Windows thin launcher."""
+    """Exits unless the finished zip holds non-empty bundled Windows thin launcher and CLI shim."""
     _verify_archive_entry(archive, WIN_ARCHIVE_LAUNCHER)
+    _verify_archive_entry(archive, WIN_ARCHIVE_CLI_SHIM)
 
 
 def verify_pwsh_archive(archive):
@@ -445,6 +448,7 @@ def stage_app(
     launcher_dir = os.path.join(resources, "launcher")
     os.makedirs(launcher_dir)
     shutil.copy2(WIN_LAUNCHER, os.path.join(launcher_dir, "LingerX.exe"))
+    shutil.copy2(WIN_CLI_SHIM, os.path.join(launcher_dir, "linger-cli.exe"))
     computer_tools.copy(resources, "win32-x64")
     if profile == "slim":
         if windows_shell_out:
@@ -583,6 +587,9 @@ def main():
                  "`LINGER_DESKTOP_DAEMON_TARGETS=win32-x64 node build.mjs` first")
     if not os.path.isfile(WIN_LAUNCHER) or os.path.getsize(WIN_LAUNCHER) <= 0:
         sys.exit("dist/ is missing dist/computer/win32-x64/linger-win-launcher.exe; run "
+                 "`LINGER_DESKTOP_DAEMON_TARGETS=win32-x64 node build.mjs` first")
+    if not os.path.isfile(WIN_CLI_SHIM) or os.path.getsize(WIN_CLI_SHIM) <= 0:
+        sys.exit("dist/ is missing dist/computer/win32-x64/linger-cli-shim.exe; run "
                  "`LINGER_DESKTOP_DAEMON_TARGETS=win32-x64 node build.mjs` first")
     if not os.path.isfile(TEAMHUB_LAUNCHER) or os.path.getsize(TEAMHUB_LAUNCHER) <= 0:
         sys.exit("dist/ is missing dist/teamhub-cli/teamhub.exe for win32-x64; run "

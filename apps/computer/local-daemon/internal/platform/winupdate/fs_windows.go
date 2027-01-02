@@ -186,6 +186,26 @@ func verifyRegularFileNoReparse(filePath string) error {
 	return nil
 }
 
+func verifySingleLinkRegularFileNoReparse(filePath string) error {
+	if err := verifyDirChainNoReparse(filepath.Dir(filePath)); err != nil {
+		return err
+	}
+	info, err := statNoReparse(filePath)
+	if err != nil {
+		return err
+	}
+	if info.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+		return fmt.Errorf("reparse point rejected: %s", filePath)
+	}
+	if info.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY != 0 {
+		return fmt.Errorf("expected regular file: %s", filePath)
+	}
+	if info.NumberOfLinks != 1 {
+		return fmt.Errorf("hard-linked file rejected (%d links): %s", info.NumberOfLinks, filePath)
+	}
+	return nil
+}
+
 // IsRegularFileNoReparse reports whether target exists as a regular,
 // non-reparse file without following symlinks or junctions.
 func IsRegularFileNoReparse(target string) bool {
@@ -202,6 +222,37 @@ func IsDirectoryNoReparse(target string) bool {
 // non-reparse directory containing a real non-reparse exePath.
 func ValidateVersionedTargetNoReparse(versionDir, exePath string) bool {
 	return IsDirectoryNoReparse(versionDir) && IsRegularFileNoReparse(exePath)
+}
+
+// ValidateCliDaemonTargetNoReparse reports whether a versioned app-<version>
+// directory and its full chain to resources\computer\linger-computer-daemon.exe
+// contain zero reparse points and both LingerX.exe and the daemon are regular files.
+func ValidateCliDaemonTargetNoReparse(versionDir, daemonExe string) bool {
+	if !IsDirectoryNoReparse(versionDir) {
+		return false
+	}
+	if !IsRegularFileNoReparse(filepath.Join(versionDir, "LingerX.exe")) {
+		return false
+	}
+	resourcesDir := filepath.Join(versionDir, "resources")
+	computerDir := filepath.Join(resourcesDir, "computer")
+	return IsDirectoryNoReparse(resourcesDir) &&
+		IsDirectoryNoReparse(computerDir) &&
+		IsRegularFileNoReparse(daemonExe)
+}
+
+// ValidateFlatCliDaemonNoReparse reports whether a legacy flat installDir and
+// its resources\computer\linger-computer-daemon.exe chain contain zero reparse
+// points and the daemon binary is a regular file.
+func ValidateFlatCliDaemonNoReparse(installDir, daemonExe string) bool {
+	if !IsDirectoryNoReparse(installDir) {
+		return false
+	}
+	resourcesDir := filepath.Join(installDir, "resources")
+	computerDir := filepath.Join(resourcesDir, "computer")
+	return IsDirectoryNoReparse(resourcesDir) &&
+		IsDirectoryNoReparse(computerDir) &&
+		IsRegularFileNoReparse(daemonExe)
 }
 
 // ReadPointerNoReparse reads a bounded current.json file without following

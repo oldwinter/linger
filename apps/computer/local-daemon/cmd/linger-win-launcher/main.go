@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/winupdate"
@@ -243,6 +244,23 @@ func buildVersionedLaunchPlan(
 	}, nil
 }
 
+func launcherRecursionDepth(environ []string, getenv envLookup) int {
+	raw, ok := lookupEnvCaseInsensitive(environ, getenv, winupdate.LauncherDepthEnvKey)
+	if !ok {
+		return 0
+	}
+	depth, err := strconv.Atoi(strings.TrimSpace(raw))
+	if err != nil || depth < 0 {
+		return 0
+	}
+	return depth
+}
+
+func withEnvKey(environ []string, key, value string) []string {
+	filtered := filterOutEnvKey(environ, key)
+	return append(filtered, key+"="+value)
+}
+
 func buildLaunchPlans(
 	executable string,
 	args []string,
@@ -272,11 +290,14 @@ func buildLaunchPlans(
 	// On a first-hop flat-to-versioned upgrade (before post-boot verified GC
 	// sweeps legacy flat files), append the preserved displaced flat binary
 	// (.LingerX-legacy-exe-*) as a final rollback fallback so a broken new
-	// version cannot strand the user.
+	// version cannot strand the user. Strictly exclude self, thin-launcher
+	// copies (matched by SHA-256), and .LingerX-old-launcher-* backups, and
+	// guard against nested fallback recursion via LINGERX_WIN_LAUNCHER_DEPTH.
 	runAsNode := isElectronRunAsNode(getenv)
 	isLegacyStop := runAsNode && len(args) > 0 && isLegacyRootInstallerScript(installDir, args[0])
-	if !isLegacyStop {
-		if displaced := winupdate.FindDisplacedLegacyFlatExe(installDir, isRegular); displaced != "" {
+	depth := launcherRecursionDepth(environ, getenv)
+	if !isLegacyStop && depth < 1 {
+		if displaced := winupdate.FindDisplacedLegacyFlatExeSafe(installDir, executable, isRegular); displaced != "" {
 			mode := modeDetachedGUI
 			workDir := chooseSafeWorkingDir(installDir, getenv, isDir)
 			if runAsNode || hasQuitFlag(args) {
@@ -286,7 +307,7 @@ func buildLaunchPlans(
 			plans = append(plans, launchPlan{
 				program: displaced,
 				args:    append([]string(nil), args...),
-				env:     environ,
+				env:     withEnvKey(environ, winupdate.LauncherDepthEnvKey, strconv.Itoa(depth+1)),
 				workDir: workDir,
 				mode:    mode,
 			})

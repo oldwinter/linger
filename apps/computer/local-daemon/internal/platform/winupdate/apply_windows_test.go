@@ -1733,3 +1733,212 @@ func TestApplyPreservesUnknownFilesAndRollbackStatePreBoot(t *testing.T) {
 		}
 	}
 }
+
+func TestApplyDesktopShapedCanonicalArchivePathImmediateQuitAndRetry(t *testing.T) {
+	// Finding 1 cross-boundary regression: Desktop ALWAYS places stagedDir at
+	// <root>\.LingerX-update-<version>\Linger and retained archivePath at
+	// <root>\.LingerX-update-<version>\archive.zip (same wrapper parent).
+	t.Run("immediate install with canonical wrapper archivePath succeeds and cleans wrapper", func(t *testing.T) {
+		_, installDir, wrapperDir, stagedDir := setupDirs(t, true)
+		archivePath := filepath.Join(wrapperDir, RetainedArchiveFileName)
+		if err := os.WriteFile(archivePath, []byte("PK-desktop-signed-zip"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		treeHash, err := ComputeStagedTreeSHA256(stagedDir, verifyDirNoReparse, openRegularFileForReadNoReparse)
+		if err != nil {
+			t.Fatal(err)
+		}
+		logPath := filepath.Join(t.TempDir(), "apply.log")
+		resultPath := filepath.Join(t.TempDir(), ApplyResultFileName)
+		var relaunched []string
+		deps := defaultApplyDeps()
+		deps.relaunchFn = func(exePath, _ string) error {
+			relaunched = append(relaunched, exePath)
+			return nil
+		}
+
+		err = apply(context.Background(), Request{
+			InstallDir:       installDir,
+			StagedDir:        stagedDir,
+			ArchivePath:      archivePath,
+			Version:          "0.17.0",
+			SkipRegistry:     true,
+			LogPath:          logPath,
+			ResultPath:       resultPath,
+			StagedSHA256:     strings.Repeat("b", 64),
+			StagedTreeSHA256: treeHash,
+			Relaunch:         boolPtr(true),
+		}, deps)
+		if err != nil {
+			t.Fatalf("Desktop-shaped immediate apply failed: %v", err)
+		}
+		if _, statErr := os.Lstat(archivePath); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("expected canonical archive.zip cleaned after success, err=%v", statErr)
+		}
+		if _, statErr := os.Lstat(wrapperDir); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("expected wrapperDir cleaned after success, err=%v", statErr)
+		}
+		if len(relaunched) != 1 || !strings.EqualFold(relaunched[0], filepath.Join(installDir, "app-0.17.0", "LingerX.exe")) {
+			t.Fatalf("expected relaunch of app-0.17.0\\LingerX.exe, got %v", relaunched)
+		}
+	})
+
+	t.Run("apply on quit (Relaunch=false) accepts Desktop-shaped canonical archivePath", func(t *testing.T) {
+		_, installDir, wrapperDir, stagedDir := setupDirs(t, true)
+		archivePath := filepath.Join(wrapperDir, RetainedArchiveFileName)
+		if err := os.WriteFile(archivePath, []byte("PK-quit-signed-zip"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		var relaunched []string
+		deps := defaultApplyDeps()
+		deps.relaunchFn = func(exePath, _ string) error {
+			relaunched = append(relaunched, exePath)
+			return nil
+		}
+
+		err := apply(context.Background(), Request{
+			InstallDir:   installDir,
+			StagedDir:    stagedDir,
+			ArchivePath:  archivePath,
+			Version:      "0.17.0",
+			SkipRegistry: true,
+			Relaunch:     boolPtr(false),
+		}, deps)
+		if err != nil {
+			t.Fatalf("Desktop-shaped quit apply failed: %v", err)
+		}
+		if len(relaunched) != 0 {
+			t.Fatalf("expected zero relaunches on quit apply, got %v", relaunched)
+		}
+		if _, statErr := os.Stat(filepath.Join(installDir, "app-0.17.0", "LingerX.exe")); statErr != nil {
+			t.Fatalf("expected promoted app-0.17.0\\LingerX.exe: %v", statErr)
+		}
+	})
+
+	t.Run("retained-ZIP failure writes receipt and preserves archive.zip for retry, then retry succeeds", func(t *testing.T) {
+		_, installDir, wrapperDir, stagedDir := setupDirs(t, true)
+		archivePath := filepath.Join(wrapperDir, RetainedArchiveFileName)
+		if err := os.WriteFile(archivePath, []byte("PK-retry-signed-zip"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		resultPath := filepath.Join(t.TempDir(), ApplyResultFileName)
+		depsFail := defaultApplyDeps()
+		depsFail.promoteTimeout = 40 * time.Millisecond
+		depsFail.retryInterval = 10 * time.Millisecond
+		depsFail.relaunchFn = func(_, _ string) error { return nil }
+		depsFail.renameFn = func(from, _ string) error {
+			return &os.PathError{Op: "rename", Path: from, Err: windows.ERROR_SHARING_VIOLATION}
+		}
+
+		req := Request{
+			InstallDir:   installDir,
+			StagedDir:    stagedDir,
+			ArchivePath:  archivePath,
+			Version:      "0.17.0",
+			SkipRegistry: true,
+			ResultPath:   resultPath,
+			StagedSHA256: strings.Repeat("c", 64),
+		}
+		if err := apply(context.Background(), req, depsFail); err == nil {
+			t.Fatal("expected initial locked promote to fail")
+		}
+		// Failure receipt MUST be written AND archive.zip MUST remain intact for retry.
+		rawReceipt, readErr := os.ReadFile(resultPath)
+		if readErr != nil {
+			t.Fatalf("expected failure receipt at %s: %v", resultPath, readErr)
+		}
+		var receipt ApplyResult
+		if err := json.Unmarshal(rawReceipt, &receipt); err != nil || !strings.EqualFold(receipt.ArchivePath, archivePath) {
+			t.Fatalf("unexpected failure receipt: %+v (err=%v)", receipt, err)
+		}
+		if _, statErr := os.Stat(archivePath); statErr != nil {
+			t.Fatalf("retained archive.zip must survive failure for retry: %v", statErr)
+		}
+
+		// Retry with the exact same Desktop-shaped request succeeds and clears receipt + wrapper.
+		depsOK := defaultApplyDeps()
+		depsOK.relaunchFn = func(_, _ string) error { return nil }
+		if err := apply(context.Background(), req, depsOK); err != nil {
+			t.Fatalf("retained-ZIP retry failed: %v", err)
+		}
+		if _, statErr := os.Lstat(resultPath); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("expected previous failure receipt cleared after retry, err=%v", statErr)
+		}
+	})
+
+	t.Run("rejects unsafe archivePath inside installDir, inside stagedDir, non-canonical wrapper file, or reparse/directory", func(t *testing.T) {
+		_, installDir, wrapperDir, stagedDir := setupDirs(t, true)
+		inInstall := filepath.Join(installDir, "archive.zip")
+		inStaged := filepath.Join(stagedDir, "archive.zip")
+		nonCanonical := filepath.Join(wrapperDir, "other.zip")
+		dirArchive := filepath.Join(t.TempDir(), "archive-dir")
+		for _, f := range []string{inInstall, inStaged, nonCanonical} {
+			if err := os.WriteFile(f, []byte("PK"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.MkdirAll(dirArchive, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		for _, bad := range []string{inInstall, inStaged, nonCanonical, dirArchive, filepath.Join(wrapperDir, RetainedArchiveFileName)} {
+			_, err := validateRequest(Request{
+				InstallDir:   installDir,
+				StagedDir:    stagedDir,
+				ArchivePath:  bad,
+				Version:      "0.17.0",
+				SkipRegistry: true,
+			})
+			if err == nil {
+				t.Fatalf("expected validateRequest to reject unsafe/missing archivePath %q", bad)
+			}
+		}
+	})
+}
+
+func TestSyncOuterLauncherSeparatesFlatBackupFromOldThinLauncher(t *testing.T) {
+	// Finding 5: second/versioned upgrade before verified boot MUST NOT overwrite
+	// or create a second fallback-eligible .LingerX-legacy-exe-* holding a thin launcher.
+	_, installDir, _, stagedDir := setupDirs(t, true)
+	existingFlat := filepath.Join(installDir, ".LingerX-legacy-exe-nsis.exe")
+	if err := os.WriteFile(existingFlat, []byte("MZ-original-flat-app"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	deps := defaultApplyDeps()
+	deps.relaunchFn = func(_, _ string) error { return nil }
+
+	// Run apply (even on firstHop=true, existingFlat already exists -> displaced outer
+	// must be stored under OldLauncherPrefix, never LegacyExePrefix!).
+	if err := apply(context.Background(), Request{
+		InstallDir:   installDir,
+		StagedDir:    stagedDir,
+		Version:      "0.17.0",
+		SkipRegistry: true,
+	}, deps); err != nil {
+		t.Fatalf("apply failed: %v", err)
+	}
+	gotFlat, err := os.ReadFile(existingFlat)
+	if err != nil || string(gotFlat) != "MZ-original-flat-app" {
+		t.Fatalf("original flat backup altered: %q (err=%v)", string(gotFlat), err)
+	}
+	entries, err := os.ReadDir(installDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacyCount := 0
+	oldLauncherCount := 0
+	for _, entry := range entries {
+		lower := strings.ToLower(entry.Name())
+		if strings.HasPrefix(lower, strings.ToLower(LegacyExePrefix)) {
+			legacyCount++
+		}
+		if strings.HasPrefix(lower, strings.ToLower(OldLauncherPrefix)) {
+			oldLauncherCount++
+		}
+	}
+	if legacyCount != 1 {
+		t.Fatalf("expected exactly 1 genuine flat backup under %s, got %d", LegacyExePrefix, legacyCount)
+	}
+	if oldLauncherCount != 1 {
+		t.Fatalf("expected displaced outer exe stored under %s, got %d", OldLauncherPrefix, oldLauncherCount)
+	}
+}

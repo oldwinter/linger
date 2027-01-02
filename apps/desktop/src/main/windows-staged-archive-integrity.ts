@@ -325,6 +325,9 @@ function mismatchMessageForRelPath(relPosix: string): string {
   if (relPosix === "resources/launcher/LingerX.exe") {
     return "Staged Windows thin launcher does not match its verified checksum";
   }
+  if (relPosix === "resources/launcher/linger-cli.exe") {
+    return "Staged Windows CLI shim does not match its verified checksum";
+  }
   if (relPosix === "resources/computer/linger-computer-daemon.exe") {
     return "Staged Windows update helper does not match its verified checksum";
   }

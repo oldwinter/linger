@@ -14,7 +14,9 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
   WINDOWS_CLI_CMD_WRAPPER_CONTENT,
+  WINDOWS_CLI_SHIM_REL_PARTS,
   WINDOWS_CURRENT_POINTER_FILE,
+  WINDOWS_HEALTHY_VERSIONS_FILE,
   WINDOWS_LAUNCHER_REL_PARTS,
   WINDOWS_LEGACY_INSTALLER_SCRIPT_REL_PARTS,
   WINDOWS_LEGACY_INSTALLER_STUB_CONTENT,
@@ -44,6 +46,9 @@ function seedVersion(
     const launcherPath = path.join(versionDir, ...WINDOWS_LAUNCHER_REL_PARTS);
     mkdirSync(path.dirname(launcherPath), { recursive: true });
     writeFileSync(launcherPath, options.launcherBytes);
+    const cliShimPath = path.join(versionDir, ...WINDOWS_CLI_SHIM_REL_PARTS);
+    mkdirSync(path.dirname(cliShimPath), { recursive: true });
+    writeFileSync(cliShimPath, Buffer.from(`cli-shim-${dirName}`));
   }
   return versionDir;
 }
@@ -496,7 +501,8 @@ describe("cleanupVersionedWindowsInstall", () => {
     expect(existsSync(path.join(installDir, "ffmpeg.dll"))).toBe(true);
 
     // Once activeDir itself boots healthy, sweeps only staleDir while preserving
-    // activeDir, protectedDir (and top rollback dir), and sweeps confirmed legacy flat files.
+    // activeDir, protectedDir (failed newer app-0.2.10), AND healthy predecessor
+    // priorDir (app-0.2.8) — failed protectedDir MUST NOT consume the rollback slot!
     const ran = await cleanupVersionedWindowsInstall({
       installDir,
       runningVersionDir: activeDir,
@@ -509,10 +515,140 @@ describe("cleanupVersionedWindowsInstall", () => {
     expect(ran.sweptLegacyFlat).toBe(true);
     expect(existsSync(activeDir)).toBe(true);
     expect(existsSync(protectedDir)).toBe(true);
+    expect(existsSync(priorDir)).toBe(true);
     expect(existsSync(staleDir)).toBe(false);
-    // Because protectedDir (app-0.2.10) is the highest other semver dir, retainPreviousCount=1
-    // keeps app-0.2.10 while older app-0.2.8 and app-0.2.7 are swept unless explicitly protected.
-    expect(existsSync(priorDir)).toBe(false);
+    const healthyRecord = JSON.parse(
+      readFileSync(
+        path.join(installDir, WINDOWS_HEALTHY_VERSIONS_FILE),
+        "utf8",
+      ),
+    ) as { schema: number; verified: string[] };
+    expect(healthyRecord.schema).toBe(1);
+    expect(healthyRecord.verified).toContain("app-0.2.9");
+  });
+
+  it("preserves unrelated app-* user files/dirs and prefix-sharing installer files during production GC (Finding 2)", async () => {
+    const installDir = mkInstallDir();
+    const thinBytes = Buffer.from("thin-launcher-0.2.9");
+    const activeDir = seedVersion(installDir, "app-0.2.9", {
+      launcherBytes: thinBytes,
+    });
+    const priorDir = seedVersion(installDir, "app-0.2.8", {
+      launcherBytes: thinBytes,
+    });
+    const staleDir = seedVersion(installDir, "app-0.2.7", {
+      launcherBytes: thinBytes,
+    });
+    seedLegacyFlatFiles(installDir);
+    writeFileSync(path.join(installDir, "LingerX.exe"), thinBytes);
+    writeFileSync(
+      path.join(installDir, WINDOWS_CURRENT_POINTER_FILE),
+      JSON.stringify({ schema: 1, version: "0.2.9", dir: "app-0.2.9" }),
+    );
+    // Seed exact Finding 2 user files that share app-* or installer prefixes.
+    const appNotes = path.join(installDir, "app-notes.txt");
+    const appDataDir = path.join(installDir, "app-data");
+    const appDataFile = path.join(appDataDir, "personal.md");
+    const fakeSemverUserDir = path.join(installDir, "app-9.9.9");
+    const fakeSemverUserFile = path.join(fakeSemverUserDir, "personal.md");
+    const unknownDll = path.join(installDir, "unknown.dll");
+    const customDat = path.join(installDir, "resources", "app", "custom.dat");
+    const runtimeNotes = path.join(
+      installDir,
+      "resources",
+      "app",
+      "dist",
+      "installer",
+      "runtime-notes.txt",
+    );
+    const personalTxt = path.join(
+      installDir,
+      "resources",
+      "app",
+      "dist",
+      "installer",
+      "personal.txt",
+    );
+    const bundledKit = path.join(
+      installDir,
+      "resources",
+      "app",
+      "dist",
+      "installer",
+      "bundled-localmodels-kit.tgz",
+    );
+    mkdirSync(appDataDir, { recursive: true });
+    mkdirSync(fakeSemverUserDir, { recursive: true });
+    writeFileSync(appNotes, "keep-app-notes");
+    writeFileSync(appDataFile, "keep-personal-md");
+    writeFileSync(fakeSemverUserFile, "keep-unmanaged-semver-dir");
+    writeFileSync(unknownDll, "keep-unknown-dll");
+    writeFileSync(customDat, "keep-custom-dat");
+    writeFileSync(runtimeNotes, "keep-runtime-notes");
+    writeFileSync(personalTxt, "keep-personal-txt");
+    writeFileSync(bundledKit, "sweep-bundled-kit");
+    // Transient old launcher backup IS swept; genuine unknown files are NOT.
+    const oldLauncher = path.join(installDir, ".LingerX-old-launcher-nsis.exe");
+    writeFileSync(oldLauncher, "sweep-old-launcher");
+
+    const res = await cleanupVersionedWindowsInstall({
+      installDir,
+      runningVersionDir: activeDir,
+      startupVerified: true,
+    });
+    expect(res).toEqual({
+      ran: true,
+      outerConfirmed: true,
+      sweptLegacyFlat: true,
+    });
+    expect(readFileSync(appNotes, "utf8")).toBe("keep-app-notes");
+    expect(readFileSync(appDataFile, "utf8")).toBe("keep-personal-md");
+    expect(readFileSync(fakeSemverUserFile, "utf8")).toBe(
+      "keep-unmanaged-semver-dir",
+    );
+    expect(readFileSync(unknownDll, "utf8")).toBe("keep-unknown-dll");
+    expect(readFileSync(customDat, "utf8")).toBe("keep-custom-dat");
+    expect(readFileSync(runtimeNotes, "utf8")).toBe("keep-runtime-notes");
+    expect(readFileSync(personalTxt, "utf8")).toBe("keep-personal-txt");
+    expect(existsSync(bundledKit)).toBe(false);
+    expect(existsSync(oldLauncher)).toBe(false);
+    expect(existsSync(staleDir)).toBe(false);
+    expect(existsSync(priorDir)).toBe(true);
+    expect(existsSync(activeDir)).toBe(true);
+  });
+
+  it("keeps healthy predecessor app-0.2.8 even when an unverified newer app-0.2.10 exists without protectedDirs (Finding 3)", async () => {
+    const installDir = mkInstallDir();
+    const thinBytes = Buffer.from("thin-launcher-0.2.9");
+    const activeDir = seedVersion(installDir, "app-0.2.9", {
+      launcherBytes: thinBytes,
+    });
+    const healthyPrevDir = seedVersion(installDir, "app-0.2.8", {
+      launcherBytes: thinBytes,
+    });
+    const unverifiedNewerDir = seedVersion(installDir, "app-0.2.10", {
+      launcherBytes: thinBytes,
+    });
+    writeFileSync(path.join(installDir, "LingerX.exe"), thinBytes);
+    writeFileSync(
+      path.join(installDir, WINDOWS_CURRENT_POINTER_FILE),
+      JSON.stringify({ schema: 1, version: "0.2.9", dir: "app-0.2.9" }),
+    );
+    writeFileSync(
+      path.join(installDir, WINDOWS_HEALTHY_VERSIONS_FILE),
+      JSON.stringify({ schema: 1, verified: ["app-0.2.8"] }),
+    );
+
+    const res = await cleanupVersionedWindowsInstall({
+      installDir,
+      runningVersionDir: activeDir,
+      startupVerified: true,
+      retainPreviousCount: 1,
+    });
+    expect(res.ran).toBe(true);
+    expect(existsSync(activeDir)).toBe(true);
+    expect(existsSync(healthyPrevDir)).toBe(true);
+    expect(existsSync(unverifiedNewerDir)).toBe(false);
   });
 
   it("aborts GC completely when installDir itself is a symlink or junction, leaving outside launcher, DLLs, and resources untouched", async () => {
@@ -767,6 +903,33 @@ describe("cleanupVersionedWindowsInstall", () => {
       );
       expect(existsSync(path.join(installDir, "resources", "computer"))).toBe(
         true,
+      );
+    }
+
+    // 6. bin/linger-cli.exe sync succeeds on safe regular bin dir and preserves
+    //    legacy resources/computer when bin/linger-cli.exe is a symlink.
+    {
+      const { installDir, activeDir } = setupVersioned();
+      seedLegacyFlatFiles(installDir);
+      const binDir = path.join(installDir, "bin");
+      mkdirSync(binDir, { recursive: true });
+      writeFileSync(path.join(binDir, "linger.cmd"), "old-wrapper");
+      writeFileSync(path.join(binDir, "lingerx.cmd"), "old-wrapper");
+
+      const res = await cleanupVersionedWindowsInstall({
+        installDir,
+        runningVersionDir: activeDir,
+        startupVerified: true,
+      });
+      expect(res.outerConfirmed).toBe(true);
+      expect(readFileSync(path.join(binDir, "linger-cli.exe"), "utf8")).toBe(
+        "cli-shim-app-0.2.9",
+      );
+      expect(readFileSync(path.join(binDir, "linger.cmd"), "utf8")).toBe(
+        WINDOWS_CLI_CMD_WRAPPER_CONTENT,
+      );
+      expect(existsSync(path.join(installDir, "resources", "computer"))).toBe(
+        false,
       );
     }
   });

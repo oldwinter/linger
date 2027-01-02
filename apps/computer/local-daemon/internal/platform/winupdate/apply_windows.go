@@ -602,8 +602,8 @@ func cleanupAfterApply(ctx context.Context, validated validatedRequest, launcher
 	if validated.wrapperDir != "" {
 		cleanupWrapperDir(ctx, validated.wrapperDir, deps.cleanupTimeout, deps.retryInterval, logger)
 	}
-	if validated.archivePath != "" {
-		if err := os.Remove(validated.archivePath); err != nil && !isNotExist(err) {
+	if validated.archivePath != "" && !IsCanonicalRetainedArchivePath(validated.wrapperDir, validated.archivePath) {
+		if err := removeWithRetry(ctx, validated.archivePath, deps.cleanupTimeout, deps.retryInterval, false); err != nil && !isNotExist(err) {
 			logger.printf("cleanup signed archive %s skipped: %v", validated.archivePath, err)
 		}
 	}
@@ -697,7 +697,16 @@ func syncOuterLauncher(
 		swapTimeout = deps.firstHopLauncherSwapTimeout
 	}
 
-	displaced := filepath.Join(installDir, fmt.Sprintf("%s%d", LegacyExePrefix, deps.nowFn().UnixMilli()))
+	// Preserve a genuine displaced flat full-app binary under LegacyExePrefix
+	// ONLY on the first flat-to-versioned hop when no genuine flat backup
+	// already exists. Displaced thin launchers (versioned-to-versioned upgrades
+	// or repeat hops before verified boot) use OldLauncherPrefix so they are
+	// never eligible as launch fallbacks.
+	displacedPrefix := OldLauncherPrefix
+	if firstHop && FindDisplacedLegacyFlatExe(installDir, IsRegularFileNoReparse) == "" {
+		displacedPrefix = LegacyExePrefix
+	}
+	displaced := filepath.Join(installDir, fmt.Sprintf("%s%d", displacedPrefix, deps.nowFn().UnixMilli()))
 	if err := renameWithRetry(ctx, deps.renameFn, destLauncher, displaced, swapTimeout, deps.retryInterval); err != nil {
 		if !isNotExist(err) {
 			_ = os.Remove(tempLauncher)
@@ -888,8 +897,14 @@ func validateRequest(req Request) (validatedRequest, error) {
 		if err != nil {
 			return validatedRequest{}, err
 		}
-		if pathWithin(cleanedArchive, installDir) || pathWithin(cleanedArchive, stagedDir) || (wrapperDir != "" && pathWithin(cleanedArchive, wrapperDir)) {
+		if pathWithin(cleanedArchive, installDir) || pathWithin(cleanedArchive, stagedDir) {
 			return validatedRequest{}, errors.New("archivePath must lie outside installDir and stagedDir")
+		}
+		if wrapperDir != "" && pathWithin(cleanedArchive, wrapperDir) && !IsCanonicalRetainedArchivePath(wrapperDir, cleanedArchive) {
+			return validatedRequest{}, errors.New("archivePath inside staged wrapper must be the canonical archive.zip file")
+		}
+		if err := verifySingleLinkRegularFileNoReparse(cleanedArchive); err != nil {
+			return validatedRequest{}, fmt.Errorf("archivePath invalid: %w", err)
 		}
 		archivePath = cleanedArchive
 	}

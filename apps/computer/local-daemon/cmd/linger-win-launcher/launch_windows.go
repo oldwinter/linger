@@ -10,6 +10,7 @@ import (
 	"golang.org/x/sys/windows"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/winupdate"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process"
 )
 
 var (
@@ -49,6 +50,7 @@ func executeLaunchPlan(plan launchPlan, stdin io.Reader, stdout, stderr io.Write
 
 func executeSyncPlan(plan launchPlan, stdin io.Reader, stdout, stderr io.Writer) error {
 	cmd := exec.Command(plan.program, plan.args...)
+	process.HideWindow(cmd)
 	cmd.Env = plan.env
 	if plan.workDir != "" {
 		cmd.Dir = plan.workDir
@@ -56,22 +58,20 @@ func executeSyncPlan(plan launchPlan, stdin io.Reader, stdout, stderr io.Writer)
 	cmd.Stdin = stdin
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr
-	cmd.SysProcAttr = &syscall.SysProcAttr{
-		HideWindow:    true,
-		CreationFlags: windows.CREATE_NO_WINDOW,
-	}
 	return cmd.Run()
 }
 
 func executeDetachedGUIPlan(plan launchPlan) error {
 	cmd := exec.Command(plan.program, plan.args...)
+	process.PrepareForeground(cmd)
 	cmd.Env = plan.env
 	if plan.workDir != "" {
 		cmd.Dir = plan.workDir
 	}
-	cmd.SysProcAttr = &syscall.SysProcAttr{
-		CreationFlags: windows.CREATE_NEW_PROCESS_GROUP,
+	if cmd.SysProcAttr == nil {
+		cmd.SysProcAttr = &syscall.SysProcAttr{}
 	}
+	cmd.SysProcAttr.CreationFlags |= windows.CREATE_NEW_PROCESS_GROUP
 	if err := cmd.Start(); err != nil {
 		return err
 	}

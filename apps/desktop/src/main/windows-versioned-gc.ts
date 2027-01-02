@@ -15,17 +15,25 @@ import { sha256Hex } from "@linger/service-kit/node";
 
 import {
   WINDOWS_CLI_CMD_WRAPPER_CONTENT,
+  WINDOWS_CLI_SHIM_REL_PARTS,
   WINDOWS_CURRENT_POINTER_FILE,
   WINDOWS_LAUNCHER_REL_PARTS,
   WINDOWS_LEGACY_FLAT_RESOURCE_SUBDIRS,
   WINDOWS_LEGACY_INSTALLER_SCRIPT_REL_PARTS,
   WINDOWS_LEGACY_INSTALLER_STUB_CONTENT,
   compareWindowsAppVersionDirs,
-  isWindowsAppVersionDirName,
   isWindowsLegacyFlatRootCleanupCandidate,
   isWindowsLegacyResourcesAppCleanupCandidate,
   parseCurrentPointer,
 } from "./windows-install-layout.js";
+import {
+  inspectSafeDirSegment,
+  isManagedWindowsVersionDir,
+  isSafeRegularOrMissingFile,
+  normalizeWindowsGcPath as normalizePath,
+  readHealthyVersionDirs,
+  writeHealthyVersionDirs,
+} from "./windows-versioned-gc-state.js";
 
 export interface WindowsVersionedGcLogger {
   info(event: string, fields?: Record<string, unknown>): void;
@@ -55,11 +63,6 @@ export interface WindowsVersionedGcOptions {
 export interface OuterLauncherSyncResult {
   readonly confirmed: boolean;
   readonly swapped: boolean;
-}
-
-function normalizePath(target: string, platform: NodeJS.Platform): string {
-  const resolved = path.resolve(target);
-  return platform === "win32" ? resolved.toLowerCase() : resolved;
 }
 
 function rmOptions(recursive = false): {
@@ -96,58 +99,6 @@ async function readRegularFileWithSha256(
     return { bytes, sha256: sha256Hex(bytes) };
   } catch {
     return undefined;
-  }
-}
-
-type SafeDirStatus = "ok" | "missing" | "unsafe";
-
-async function inspectSafeDirSegment(
-  dirPath: string,
-  expectedRealPath: string,
-  platform: NodeJS.Platform,
-): Promise<SafeDirStatus> {
-  let info;
-  try {
-    info = await lstat(dirPath);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return "missing";
-    return "unsafe";
-  }
-  if (info.isSymbolicLink() || !info.isDirectory()) return "unsafe";
-  try {
-    const resolved = await realpath(dirPath);
-    if (
-      normalizePath(resolved, platform) !==
-      normalizePath(expectedRealPath, platform)
-    ) {
-      return "unsafe";
-    }
-  } catch {
-    return "unsafe";
-  }
-  return "ok";
-}
-
-async function isSafeRegularOrMissingFile(
-  filePath: string,
-  expectedParentRealPath: string,
-  platform: NodeJS.Platform,
-): Promise<boolean> {
-  let info;
-  try {
-    info = await lstat(filePath);
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code === "ENOENT";
-  }
-  if (info.isSymbolicLink() || !info.isFile()) return false;
-  try {
-    const resolved = await realpath(filePath);
-    return (
-      normalizePath(path.dirname(resolved), platform) ===
-      normalizePath(expectedParentRealPath, platform)
-    );
-  } catch {
-    return false;
   }
 }
 
@@ -412,7 +363,7 @@ export async function syncOuterWindowsLauncher(options: {
   );
   const displacedPath = path.join(
     options.installDir,
-    `.LingerX-legacy-exe-${Date.now()}`,
+    `.LingerX-old-launcher-gc-${Date.now()}`,
   );
   let displaced = false;
 
@@ -468,7 +419,9 @@ export async function syncOuterWindowsLauncher(options: {
 async function syncVersionedCliCmdWrappers(options: {
   readonly installDir: string;
   readonly realInstallDir: string;
+  readonly activeVersionDir: string;
   readonly platform: NodeJS.Platform;
+  readonly doRename: (from: string, to: string) => Promise<void>;
   readonly log?: WindowsVersionedGcLogger;
 }): Promise<boolean> {
   const binDir = path.join(options.installDir, "bin");
@@ -482,6 +435,59 @@ async function syncVersionedCliCmdWrappers(options: {
   if (binStatus === "unsafe") {
     options.log?.warn("update.cleanup_skipped_unsafe_path", { path: "bin" });
     return false;
+  }
+
+  const shimSourcePath = path.join(
+    options.activeVersionDir,
+    ...WINDOWS_CLI_SHIM_REL_PARTS,
+  );
+  const shimSource = await readRegularFileWithSha256(shimSourcePath);
+  if (!shimSource) {
+    options.log?.warn("update.cli_shim_source_unavailable", {
+      source: path.basename(options.activeVersionDir),
+    });
+    return false;
+  }
+  const shimDestPath = path.join(binDir, "linger-cli.exe");
+  if (
+    !(await isSafeRegularOrMissingFile(
+      shimDestPath,
+      expectedBinReal,
+      options.platform,
+    ))
+  ) {
+    options.log?.warn("update.cleanup_skipped_unsafe_path", {
+      path: "bin/linger-cli.exe",
+    });
+    return false;
+  }
+  const currentShim = await readRegularFileWithSha256(
+    shimDestPath,
+    shimSource.bytes.length,
+  );
+  if (!currentShim || currentShim.sha256 !== shimSource.sha256) {
+    const tempShimPath = path.join(
+      binDir,
+      `.linger-cli-gc-${randomUUID().slice(0, 8)}.exe`,
+    );
+    try {
+      await writeFile(tempShimPath, shimSource.bytes, { mode: 0o755 });
+      await options.doRename(tempShimPath, shimDestPath);
+    } catch (error) {
+      await rm(tempShimPath, rmOptions()).catch(() => undefined);
+      options.log?.warn("update.cli_shim_sync_failed", {
+        path: "bin/linger-cli.exe",
+        error: String(error),
+      });
+      return false;
+    }
+    const verifiedShim = await readRegularFileWithSha256(
+      shimDestPath,
+      shimSource.bytes.length,
+    );
+    if (!verifiedShim || verifiedShim.sha256 !== shimSource.sha256) {
+      return false;
+    }
   }
 
   for (const wrapperName of ["linger.cmd", "lingerx.cmd"] as const) {
@@ -606,16 +612,48 @@ export async function cleanupVersionedWindowsInstall(
     return { ran: false, outerConfirmed: false, sweptLegacyFlat: false };
   }
 
-  const protectedDirs = new Set<string>([
-    normalizePath(activeDirPath, platform),
-  ]);
+  const callerProtectedDirs = new Set<string>();
   if (options.protectedDirs) {
     for (const dir of options.protectedDirs) {
-      protectedDirs.add(normalizePath(dir, platform));
+      callerProtectedDirs.add(normalizePath(dir, platform));
     }
   }
+  const protectedDirs = new Set<string>([
+    normalizePath(activeDirPath, platform),
+    ...callerProtectedDirs,
+  ]);
 
   const entries = await readdir(options.installDir).catch(() => [] as string[]);
+  const managedDirs = new Map<
+    string,
+    { readonly name: string; readonly full: string; readonly hasExe: boolean }
+  >();
+  for (const name of entries) {
+    const verdict = await isManagedWindowsVersionDir(
+      options.installDir,
+      realInstallDir,
+      name,
+      platform,
+    );
+    if (!verdict.managed) continue;
+    const full = path.join(options.installDir, name);
+    managedDirs.set(name.toLowerCase(), { name, full, hasExe: verdict.hasExe });
+  }
+
+  const priorHealthyOrder = await readHealthyVersionDirs(
+    options.installDir,
+    realInstallDir,
+    platform,
+  );
+  const healthyRank = new Map<string, number>();
+  priorHealthyOrder.forEach((dirName, idx) => {
+    healthyRank.set(dirName.toLowerCase(), idx);
+  });
+
+  // Compute the healthy rollback allowance EXCLUDING caller-protected failed
+  // directories (e.g. failed newer app-0.2.10 from windows-apply-recovery.ts)
+  // AND excluding unverified newer directories so a failed newer payload can
+  // NEVER displace the last verified-healthy predecessor (e.g. app-0.2.8).
   const retainPreviousCount = Math.max(
     0,
     Math.floor(options.retainPreviousCount ?? 1),
@@ -624,49 +662,64 @@ export async function cleanupVersionedWindowsInstall(
     const priorHealthyDirs: Array<{
       readonly name: string;
       readonly full: string;
+      readonly verifiedRank: number;
     }> = [];
-    for (const name of entries) {
-      if (!isWindowsAppVersionDirName(name)) continue;
-      const full = path.join(options.installDir, name);
+    for (const candidate of managedDirs.values()) {
+      if (!candidate.hasExe) continue;
+      const normalized = normalizePath(candidate.full, platform);
       if (
-        normalizePath(full, platform) === normalizePath(activeDirPath, platform)
+        normalized === normalizePath(activeDirPath, platform) ||
+        callerProtectedDirs.has(normalized)
       ) {
         continue;
       }
-      const dirStatus = await inspectSafeDirSegment(
-        full,
-        path.join(realInstallDir, name),
-        platform,
-      );
-      if (dirStatus !== "ok") continue;
-      const candidateExe = await lstat(path.join(full, "LingerX.exe")).catch(
-        () => undefined,
-      );
-      if (!candidateExe?.isFile() || candidateExe.isSymbolicLink()) continue;
-      priorHealthyDirs.push({ name, full });
+      const rank = healthyRank.get(candidate.name.toLowerCase());
+      const isNewerThanActive =
+        compareWindowsAppVersionDirs(candidate.name, pointer.dir) > 0;
+      if (rank === undefined && isNewerThanActive) {
+        // Never let an unverified newer directory (such as a failed upgrade
+        // left behind by setup or apply) consume a healthy rollback slot.
+        continue;
+      }
+      priorHealthyDirs.push({
+        name: candidate.name,
+        full: candidate.full,
+        verifiedRank: rank ?? Number.POSITIVE_INFINITY,
+      });
     }
-    priorHealthyDirs.sort((a, b) =>
-      compareWindowsAppVersionDirs(b.name, a.name),
-    );
+    priorHealthyDirs.sort((a, b) => {
+      if (a.verifiedRank !== b.verifiedRank) {
+        return a.verifiedRank - b.verifiedRank;
+      }
+      return compareWindowsAppVersionDirs(b.name, a.name);
+    });
     for (const kept of priorHealthyDirs.slice(0, retainPreviousCount)) {
       protectedDirs.add(normalizePath(kept.full, platform));
     }
   }
 
+  const doRename =
+    options.renameFn ??
+    ((from: string, to: string) => renameRetrying(from, to, { platform }));
   const launcherSync = await syncOuterWindowsLauncher({
     installDir: options.installDir,
     activeVersionDir: activeDirPath,
     version: pointer.version,
     platform,
-    ...(options.renameFn ? { renameFn: options.renameFn } : {}),
+    renameFn: doRename,
     ...(options.log ? { log: options.log } : {}),
   });
 
+  const survivingManagedNames = new Set<string>();
   for (const name of entries) {
     const full = path.join(options.installDir, name);
     const normalized = normalizePath(full, platform);
-    if (isWindowsAppVersionDirName(name)) {
-      if (protectedDirs.has(normalized)) continue;
+    const managed = managedDirs.get(name.toLowerCase());
+    if (managed) {
+      if (protectedDirs.has(normalized)) {
+        survivingManagedNames.add(name.toLowerCase());
+        continue;
+      }
       await rm(full, rmOptions(true)).catch((error) => {
         options.log?.warn("update.cleanup_failed", {
           path: name,
@@ -688,6 +741,16 @@ export async function cleanupVersionedWindowsInstall(
     }
   }
 
+  await writeHealthyVersionDirs({
+    installDir: options.installDir,
+    realInstallDir,
+    activeDirName: pointer.dir,
+    priorVerified: priorHealthyOrder,
+    existingManagedNames: survivingManagedNames,
+    platform,
+    doRename,
+  });
+
   if (!launcherSync.confirmed) {
     return { ran: true, outerConfirmed: false, sweptLegacyFlat: false };
   }
@@ -695,7 +758,9 @@ export async function cleanupVersionedWindowsInstall(
   const cliWrappersReady = await syncVersionedCliCmdWrappers({
     installDir: options.installDir,
     realInstallDir,
+    activeVersionDir: activeDirPath,
     platform,
+    doRename,
     ...(options.log ? { log: options.log } : {}),
   });
 

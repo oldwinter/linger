@@ -611,4 +611,55 @@ describe("verifyWindowsAppBundleSignature and index.ts wiring", () => {
     expect(bundleUpdaterBlock![0]).toContain("rawManifestBytes");
     expect(bundleUpdaterBlock![0]).toContain("signedManifest:");
   });
+
+  it("verifies Authenticode signature parity on resources/launcher/linger-cli.exe whenever bundled", async () => {
+    const f = createStagedWindowsApp();
+    const cliShim = path.join(
+      f.stagedDir,
+      "resources",
+      "launcher",
+      "linger-cli.exe",
+    );
+    writeFileSync(cliShim, "MZ-cli-shim");
+    const validPub: WindowsAuthenticodeDetails = {
+      status: "Valid",
+      subject: "CN=LingerX Publisher",
+      issuer: "CN=Trusted Root CA",
+      thumbprint: "AABBCCDD",
+    };
+    const tampered: WindowsAuthenticodeDetails = {
+      status: "HashMismatch",
+      subject: "CN=LingerX Publisher",
+      issuer: "CN=Trusted Root CA",
+      thumbprint: "AABBCCDD",
+    };
+
+    await expect(
+      verifyWindowsAppBundleSignature(
+        f.stagedDir,
+        f.runningExe,
+        makeProbe({
+          [f.runningExe]: validPub,
+          [f.stagedExe]: validPub,
+          [f.stagedLauncher]: validPub,
+          [cliShim]: validPub,
+          [f.stagedHelper]: validPub,
+        }),
+      ),
+    ).resolves.toBeUndefined();
+
+    await expect(
+      verifyWindowsAppBundleSignature(
+        f.stagedDir,
+        f.runningExe,
+        makeProbe({
+          [f.runningExe]: validPub,
+          [f.stagedExe]: validPub,
+          [f.stagedLauncher]: validPub,
+          [cliShim]: tampered,
+          [f.stagedHelper]: validPub,
+        }),
+      ),
+    ).rejects.toThrow(/linger-cli\.exe.*HashMismatch/i);
+  });
 });

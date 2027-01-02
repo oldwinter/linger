@@ -9,8 +9,12 @@ import { afterEach, expect, it, vi } from "vitest";
 import {
   DAEMON_TARGETS,
   buildTeamhubLauncher,
+  buildWinCliShim,
+  buildWinLauncher,
   daemonFileName,
   stageHapticsHelper,
+  winCliShimFileName,
+  winLauncherFileName,
 } from "../../scripts/build-daemon.mjs";
 
 const spawn = vi.hoisted(() =>
@@ -80,4 +84,33 @@ it("rejects an unknown target in buildTeamhubLauncher", async () => {
 it("skips stageHapticsHelper safely for non-macOS targets", async () => {
   await expect(stageHapticsHelper("linux-x64")).resolves.toBeUndefined();
   await expect(stageHapticsHelper("win32-x64")).resolves.toBeUndefined();
+});
+
+it("builds Windows GUI thin launcher (-H=windowsgui) and console CLI shim (no -H=windowsgui)", async () => {
+  expect(winLauncherFileName).toBe("linger-win-launcher.exe");
+  expect(winCliShimFileName).toBe("linger-cli-shim.exe");
+  const root = mkdtempSync(path.join(tmpdir(), "build-daemon-win-"));
+  roots.push(root);
+
+  spawn.mockClear();
+  const launcherOut = path.join(root, winLauncherFileName);
+  const launcherChild = new EventEmitter();
+  spawn.mockReturnValueOnce(launcherChild);
+  const launcherBuild = buildWinLauncher("win32-x64", launcherOut);
+  launcherChild.emit("close", 0);
+  await launcherBuild;
+  const [, launcherArgs] = spawn.mock.calls[0]!;
+  expect(launcherArgs.at(-1)).toBe("./cmd/linger-win-launcher");
+  expect(launcherArgs).toContain("-s -w -H=windowsgui");
+
+  const cliOut = path.join(root, winCliShimFileName);
+  const cliChild = new EventEmitter();
+  spawn.mockReturnValueOnce(cliChild);
+  const cliBuild = buildWinCliShim("win32-x64", cliOut);
+  cliChild.emit("close", 0);
+  await cliBuild;
+  const [, cliArgs] = spawn.mock.calls[1]!;
+  expect(cliArgs.at(-1)).toBe("./cmd/linger-cli-shim");
+  expect(cliArgs).toContain("-s -w");
+  expect(cliArgs).not.toContain("-s -w -H=windowsgui");
 });

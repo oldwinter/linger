@@ -737,6 +737,10 @@ export class WindowManagerModule implements Module {
     if (shouldShow) this.show();
   }
 
+  setArtifactPreviewsAirgapSuspended(suspended: boolean): void {
+    this.#artifactPreviews.setAirgapSuspended(suspended);
+  }
+
   async stop(): Promise<void> {
     this.#quitting = true;
     this.#pendingShowBeforeStart = false;

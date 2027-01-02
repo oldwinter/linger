@@ -357,6 +357,10 @@ export interface UpdaterOptions {
   // `.LingerX-old-*` bundles so startup cleanup defers removing them until
   // deferred background rotation finishes.
   readonly canCleanupReplacedBundles?: () => boolean;
+  // Positive startup-health verdict for the currently running Desktop version.
+  // Fails closed (false) when omitted so Windows post-boot versioned GC NEVER
+  // sweeps legacy flat files or rollback payloads before verified startup.
+  readonly isCurrentVersionStartupVerified?: () => boolean;
   // Invoked when replaced-bundle cleanup is permitted so stale content-addressed
   // staged runtimes under `<home>/store/runtime/` are pruned even after ordinary
   // idle Shell updates.
@@ -1624,6 +1628,7 @@ export class UpdaterModule implements Module {
   #cleanupOnce: Promise<void> | undefined;
   #cleanupRunning = false;
   #deferredReplacedCleanup = false;
+  #deferredWindowsVersionedCleanup = false;
   #restorePromise: Promise<void> | undefined;
   #checking: Promise<void> | undefined;
   #retiringCheck: Promise<void> | undefined;
@@ -5285,7 +5290,7 @@ export class UpdaterModule implements Module {
               helperPath,
               [WINDOWS_APPLY_COMMAND, configPath],
               // Windows refuses to rename a directory that is a process's
-              // cwd, and Linger.exe usually runs with installDir as its cwd.
+              // cwd, and LingerX.exe usually runs with installDir as its cwd.
               {
                 detached: true,
                 stdio: "ignore",
@@ -6008,14 +6013,16 @@ export class UpdaterModule implements Module {
    * cleanup once deferred background daemon/backend rotation completes.
    */
   requestDeferredCleanup(): void {
-    if (this.#stopped || !this.#deferredReplacedCleanup) return;
-    if (
-      this.#options.canCleanupReplacedBundles &&
-      !this.#options.canCleanupReplacedBundles()
-    ) {
-      return;
-    }
-    this.#deferredReplacedCleanup = false;
+    if (this.#stopped) return;
+    const canReplaced = this.#canCleanupReplacedBundlesNow();
+    const runReplaced = this.#deferredReplacedCleanup && canReplaced;
+    const runWindowsVersioned =
+      this.#deferredWindowsVersionedCleanup &&
+      canReplaced &&
+      this.#isCurrentVersionStartupVerifiedNow();
+    if (!runReplaced && !runWindowsVersioned) return;
+    if (runReplaced) this.#deferredReplacedCleanup = false;
+    if (runWindowsVersioned) this.#deferredWindowsVersionedCleanup = false;
     void this.#cleanup({
       preserveVerifiedNewer: this.#allowPreserveStaged,
     });
@@ -6260,6 +6267,12 @@ export class UpdaterModule implements Module {
     return this.#options.canCleanupReplacedBundles
       ? this.#options.canCleanupReplacedBundles()
       : true;
+  }
+
+  #isCurrentVersionStartupVerifiedNow(): boolean {
+    return this.#options.isCurrentVersionStartupVerified
+      ? this.#options.isCurrentVersionStartupVerified()
+      : false;
   }
 
   #isReplacedBundleName(name: string): boolean {
@@ -6534,13 +6547,15 @@ export class UpdaterModule implements Module {
       versionedInstall.installDir &&
       versionedInstall.versionDir
     ) {
-      if (!this.#canCleanupReplacedBundlesNow()) {
-        this.#deferredReplacedCleanup = true;
+      const startupVerified = this.#isCurrentVersionStartupVerifiedNow();
+      if (!this.#canCleanupReplacedBundlesNow() || !startupVerified) {
+        this.#deferredWindowsVersionedCleanup = true;
       } else {
+        this.#deferredWindowsVersionedCleanup = false;
         await cleanupVersionedWindowsInstall({
           installDir: versionedInstall.installDir,
           runningVersionDir: versionedInstall.versionDir,
-          startupVerified: true,
+          startupVerified,
           ...(this.#rollbackProtectedWindowsDir
             ? { protectedDirs: new Set([this.#rollbackProtectedWindowsDir]) }
             : {}),
@@ -6879,7 +6894,7 @@ export function appBundleOf(execPath: string): string | undefined {
 }
 
 // How a packaged app at execPath takes updates. A Windows installation from
-// the setup program has its uninstaller beside Linger.exe (installer.nsi);
+// the setup program has its uninstaller beside LingerX.exe (installer.nsi);
 // the portable folder has none.
 export function updateInstallFor(
   platform: string,

@@ -397,6 +397,56 @@ func TestResolveVersionDirCandidatesAndFindDisplacedLegacyFlatExe(t *testing.T) 
 	if got := FindDisplacedLegacyFlatExe(installDir, nil); got != newBackup {
 		t.Fatalf("FindDisplacedLegacyFlatExe = %q, want newest %q", got, newBackup)
 	}
+	// Transient thin-launcher backups (.LingerX-old-launcher-*) must be cleaned
+	// by post-boot GC but NEVER selected as flat rollback fallbacks.
+	oldLauncherBackup := filepath.Join(installDir, ".LingerX-old-launcher-9999999999999")
+	if err := os.WriteFile(oldLauncherBackup, []byte("thin-launcher"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if !IsLegacyFlatRootCleanupCandidate(filepath.Base(oldLauncherBackup)) {
+		t.Fatalf("expected %s to be a post-boot GC candidate", filepath.Base(oldLauncherBackup))
+	}
+	if got := FindDisplacedLegacyFlatExe(installDir, nil); got != newBackup {
+		t.Fatalf("FindDisplacedLegacyFlatExe must ignore .LingerX-old-launcher-*, got %q", got)
+	}
+
+	// Finding 2 regression: open-ended prefixes under resources/app/dist/installer
+	// must NEVER match unrelated user files like runtime-notes.txt or personal.txt.
+	for _, preserved := range []string{
+		"runtime-notes.txt",
+		"teamhub-notes.md",
+		"bundled-localmodels-notes.txt",
+		"personal.txt",
+	} {
+		if IsLegacyResourcesAppCleanupCandidate(2, preserved) {
+			t.Fatalf("IsLegacyResourcesAppCleanupCandidate(2, %q) must be false", preserved)
+		}
+	}
+	for _, shipped := range []string{
+		"native",
+		"source",
+		"distribution.json",
+		"manifest.json",
+		"seed-manifest.json",
+		"installer.js.map",
+		"bundled-localmodels-kit.tgz",
+		"bundled-localmodels-runtime.tgz",
+		"teamhub-win32-x64.tar.zst",
+		"runtime-win32-x64.tar.zst",
+	} {
+		if !IsLegacyResourcesAppCleanupCandidate(2, shipped) {
+			t.Fatalf("IsLegacyResourcesAppCleanupCandidate(2, %q) must be true", shipped)
+		}
+	}
+
+	// Finding 1 canonical retained archive helper check.
+	wrapper := filepath.Join(installDir, ".LingerX-update-0.17.0")
+	if !IsCanonicalRetainedArchivePath(wrapper, filepath.Join(wrapper, "archive.zip")) {
+		t.Fatal("expected canonical wrapper/archive.zip to match")
+	}
+	if IsCanonicalRetainedArchivePath(wrapper, filepath.Join(wrapper, "other.zip")) {
+		t.Fatal("non-canonical wrapper/other.zip must not match")
+	}
 }
 
 func TestComputeStagedTreeSHA256DeterministicAndRejectsSymlinks(t *testing.T) {

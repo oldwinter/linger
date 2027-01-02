@@ -2198,4 +2198,127 @@ describe("ArtifactPreviewProxy DNS-pinning SSRF guard", () => {
     await new Promise((resolve) => setTimeout(resolve, 30));
     expect(uncaught).toEqual([]);
   });
+
+  it("retires in-flight DNS/route authorizations and destroys already-open streams synchronously when Air-Gapped Mode turns ON, and requires fresh authorization after turning OFF (Finding 7)", async () => {
+    const { setDesktopAirgapEnabledFlag } = await import("./airgap-guard.js");
+    setDesktopAirgapEnabledFlag(false);
+    disposables.push(() => setDesktopAirgapEnabledFlag(false));
+
+    // 1. Delayed DNS resolver across Air-Gap OFF -> ON transition:
+    //    must reject with 403 and make ZERO outbound socket dials.
+    let releaseDns!: (addrs: string[]) => void;
+    let dnsCalls = 0;
+    const dialCalls: string[] = [];
+    let openUpstreamSocket: PassThrough | undefined;
+
+    const proxy = new ArtifactPreviewProxy({
+      serverUrl: () => "http://127.0.0.1:3100",
+      resolveHost: async () => {
+        dnsCalls += 1;
+        if (dnsCalls === 1) {
+          return await new Promise<string[]>((resolve) => {
+            releaseDns = resolve;
+          });
+        }
+        return ["93.184.216.34"];
+      },
+      connectSocket: (opts) => {
+        const host = "host" in opts ? String(opts.host) : "";
+        dialCalls.push(host);
+        const upstream = new PassThrough() as PassThrough & {
+          remoteAddress?: string;
+          setTimeout: (ms: number, cb?: () => void) => unknown;
+        };
+        upstream.remoteAddress = host;
+        upstream.setTimeout = () => upstream;
+        openUpstreamSocket = upstream;
+        queueMicrotask(() => {
+          upstream.emit("connect");
+        });
+        return upstream as unknown as Socket;
+      },
+    });
+    disposables.push(() => proxy.dispose());
+    const ports = await proxy.ensureStarted();
+
+    const delayedClient = net.connect({ host: "127.0.0.1", port: ports.https });
+    await new Promise<void>((resolve) =>
+      delayedClient.once("connect", resolve),
+    );
+    const delayedClosed = new Promise<string>((resolve) => {
+      const chunks: Buffer[] = [];
+      delayedClient.on("data", (c) =>
+        chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)),
+      );
+      delayedClient.once("close", () =>
+        resolve(Buffer.concat(chunks).toString("utf8")),
+      );
+      delayedClient.on("error", () => undefined);
+    });
+    delayedClient.write(
+      "CONNECT delayed.example:443 HTTP/1.1\r\nHost: delayed.example:443\r\n\r\n",
+    );
+    await vi.waitFor(() => expect(dnsCalls).toBe(1));
+
+    // Flip Air-Gap ON while DNS resolution is still in flight!
+    setDesktopAirgapEnabledFlag(true);
+    proxy.retireActiveConnectionsForAirgap();
+    releaseDns(["93.184.216.34"]);
+
+    await delayedClosed;
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    expect(dialCalls).toEqual([]);
+
+    // 2. Turn Air-Gap OFF, establish a live CONNECT tunnel, then flip ON:
+    //    both the live client stream and upstream socket must be destroyed synchronously!
+    setDesktopAirgapEnabledFlag(false);
+    const liveClient = net.connect({ host: "127.0.0.1", port: ports.https });
+    await new Promise<void>((resolve) => liveClient.once("connect", resolve));
+    const established = new Promise<void>((resolve) => {
+      liveClient.once("data", (chunk) => {
+        if (chunk.toString("utf8").includes("200 Connection Established")) {
+          resolve();
+        }
+      });
+    });
+    let liveClosed = false;
+    liveClient.once("close", () => {
+      liveClosed = true;
+    });
+    liveClient.on("error", () => undefined);
+    liveClient.write(
+      "CONNECT stream.example:443 HTTP/1.1\r\nHost: stream.example:443\r\n\r\n",
+    );
+    await established;
+    expect(dnsCalls).toBe(2);
+    expect(dialCalls).toEqual(["93.184.216.34"]);
+    expect(openUpstreamSocket?.destroyed).toBe(false);
+    expect(proxy.activeSocketCount).toBeGreaterThan(0);
+
+    // Flip Air-Gap ON and retire synchronously: open stream is immediately torn down.
+    setDesktopAirgapEnabledFlag(true);
+    proxy.retireActiveConnectionsForAirgap();
+    expect(openUpstreamSocket?.destroyed).toBe(true);
+    expect(proxy.activeSocketCount).toBe(0);
+    await vi.waitFor(() => expect(liveClosed).toBe(true));
+
+    // 3. Turn Air-Gap OFF again: must run a fresh DNS/authorization decision (dnsCalls === 3).
+    setDesktopAirgapEnabledFlag(false);
+    const afterClient = net.connect({ host: "127.0.0.1", port: ports.https });
+    await new Promise<void>((resolve) => afterClient.once("connect", resolve));
+    const afterEstablished = new Promise<void>((resolve) => {
+      afterClient.once("data", (chunk) => {
+        if (chunk.toString("utf8").includes("200 Connection Established")) {
+          resolve();
+        }
+      });
+    });
+    afterClient.on("error", () => undefined);
+    afterClient.write(
+      "CONNECT after.example:443 HTTP/1.1\r\nHost: after.example:443\r\n\r\n",
+    );
+    await afterEstablished;
+    expect(dnsCalls).toBe(3);
+    afterClient.destroy();
+  });
 });

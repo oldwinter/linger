@@ -169,6 +169,10 @@ export class ArtifactPreviewSessionController {
     return this.#proxy.ports;
   }
 
+  retireForAirgap(): void {
+    this.#proxy.retireActiveConnectionsForAirgap();
+  }
+
   dispose(): void {
     this.#proxy.dispose();
   }

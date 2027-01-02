@@ -38,6 +38,7 @@ var allowedWindowsConsoleSpawns = map[string]string{
 	// the caller's console when run in a terminal and inherit the parent's
 	// windowless console when invoked by the Daemon or Desktop.
 	"cmd/linger-computer-launcher/main.go:runWithIO":            "CLI passthrough launcher keeps caller console for interactive commands",
+	"cmd/linger-cli-shim/main.go:executeCliDaemon":              "CLI passthrough shim keeps caller console for versioned linger/lingerx commands",
 	"cmd/linger-teamhub-launcher/main.go:run":                   "CLI passthrough launcher keeps caller console inside kill-on-close Job",
 	"cmd/linger-pi-launcher/main.go:run":                        "CLI passthrough launcher keeps caller console inside kill-on-close Job",
 	"internal/computercli/runtime_login.go:executeRuntimeLogin": "Interactive runtime sign-in intentionally uses process.PrepareForeground",

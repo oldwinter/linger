@@ -6,6 +6,8 @@ import (
 	"io"
 	"os"
 	"os/exec"
+
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process"
 )
 
 func isRegularFileNoReparse(target string) bool {
@@ -28,6 +30,7 @@ func readPointerNoReparse(pointerPath string) ([]byte, error) {
 
 func executeLaunchPlan(plan launchPlan, stdin io.Reader, stdout, stderr io.Writer) error {
 	cmd := exec.Command(plan.program, plan.args...)
+	process.PrepareForeground(cmd)
 	cmd.Env = plan.env
 	if plan.workDir != "" {
 		cmd.Dir = plan.workDir

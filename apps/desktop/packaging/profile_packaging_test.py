@@ -149,6 +149,9 @@ class WinSlimProfileTest(unittest.TestCase):
         win_launcher = os.path.join(self.root, "linger-win-launcher.exe")
         with open(win_launcher, "wb") as out:
             out.write(b"MZ-launcher")
+        win_cli_shim = os.path.join(self.root, "linger-cli-shim.exe")
+        with open(win_cli_shim, "wb") as out:
+            out.write(b"MZ-cli-shim")
 
         workdir = os.path.join(self.root, "work")
         os.makedirs(workdir, exist_ok=True)
@@ -168,6 +171,7 @@ class WinSlimProfileTest(unittest.TestCase):
             mock.patch.object(self.win, "DESKTOP", desktop),
             mock.patch.object(self.win, "DAEMON", daemon),
             mock.patch.object(self.win, "WIN_LAUNCHER", win_launcher),
+            mock.patch.object(self.win, "WIN_CLI_SHIM", win_cli_shim),
             mock.patch.object(self.win, "electron_zip", return_value=electron_zip),
             mock.patch.object(self.win, "pwsh_zip", return_value="pwsh.zip"),
             mock.patch.object(self.win, "git_bash_archive", return_value="git.7z.exe"),

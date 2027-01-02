@@ -186,6 +186,7 @@ export function createDesktopAirgapControllers(options: {
   readonly getTranslator: () => Translate;
   readonly onStopHostDriver: () => void;
   readonly resolveUnifiedGateway?: () => AirgapSuspendableModule | undefined;
+  readonly resolveArtifactPreviews?: () => AirgapSuspendableModule | undefined;
 }): {
   readonly airgapController: AirgapController;
   readonly coreModulesController: CoreModulesController;
@@ -198,6 +199,9 @@ export function createDesktopAirgapControllers(options: {
     resolveSessionCookie: options.resolveSessionCookie,
     ...(options.resolveUnifiedGateway
       ? { resolveUnifiedGateway: options.resolveUnifiedGateway }
+      : {}),
+    ...(options.resolveArtifactPreviews
+      ? { resolveArtifactPreviews: options.resolveArtifactPreviews }
       : {}),
     confirmDisable: createAirgapDisableConfirmer(
       options.dialogApi,

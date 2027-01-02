@@ -553,6 +553,25 @@ export class ArtifactPreviewViews {
     }
   }
 
+  setAirgapSuspended(suspended: boolean): void {
+    if (!suspended) return;
+    // Synchronously bump the proxy airgap epoch and destroy every open socket
+    // and in-flight request, clear cached remote origin approvals so turning
+    // Air-Gap back OFF requires fresh authorization, and close all connections
+    // on every active preview Electron session.
+    this.#sessions.retireForAirgap();
+    this.#remoteApprovedOrigins.clear();
+    for (const preview of this.#previews.values()) {
+      try {
+        if (typeof preview.viewSession?.closeAllConnections === "function") {
+          void preview.viewSession.closeAllConnections().catch(() => undefined);
+        }
+      } catch {
+        // Best-effort connection close on active preview session.
+      }
+    }
+  }
+
   #place(id: string, value: unknown): void {
     const preview = this.#previews.get(id);
     const page = this.#host.content();

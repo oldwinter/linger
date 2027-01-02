@@ -10,6 +10,96 @@
 ;     `$INSTDIR` so locked helpers in any installed version are always caught.
 
 Var ActiveVersionDir
+Var TargetAppDirName
+Var TargetVersionDir
+
+; Helper: verify a path is not a Windows reparse point (junction/symlink/mount
+; point). Missing paths (GetFileAttributesW == -1) are considered safe.
+; Sets the NSIS error flag if the path exists and has FILE_ATTRIBUTE_REPARSE_POINT
+; (0x0400). Preserves all caller registers ($0-$8) and stack balance.
+; Usage:
+;   Push "<path>"
+;   Call CheckPathNotReparse
+Function CheckPathNotReparse
+  Exch $0
+  Push $1
+  ClearErrors
+  System::Call 'kernel32::GetFileAttributesW(w r0) i .r1'
+  IntCmp $1 -1 reparse_safe
+  IntOp $1 $1 & 0x0400
+  IntCmp $1 0 reparse_safe
+  Pop $1
+  Pop $0
+  SetErrors
+  Return
+  reparse_safe:
+  Pop $1
+  Pop $0
+  ClearErrors
+FunctionEnd
+
+; Helper: choose an unused versioned payload directory under $INSTDIR so a
+; same-version reinstall never destroys an existing active app-${VERSION}
+; directory before payload extraction and verification succeed. Matches the
+; 10+ digit suffixed SemVer pattern parsed by winupdate.ExtractVersionFromAppDir
+; and windows-install-layout.ts (`app-<semver>-<digits>[-<n>]`).
+Function ChooseInstallVersionDir
+  Push $0
+  Push $1
+  Push $2
+  Push $3
+
+  StrCpy $TargetAppDirName "${APP_DIR_NAME}"
+  StrCpy $TargetVersionDir "$INSTDIR\${APP_DIR_NAME}"
+  IfFileExists "$TargetVersionDir\*.*" choose_sibling
+  IfFileExists "$TargetVersionDir" choose_sibling
+  Goto choose_done
+
+  choose_sibling:
+  StrCpy $1 ""
+  System::Call 'kernel32::GetSystemTimeAsFileTime(*l .r1)'
+  StrCpy $0 $1 1
+  StrCmp $0 "-" fallback_ts
+  StrLen $2 $1
+  IntCmp $2 10 ts_ready fallback_ts ts_ready
+  fallback_ts:
+  StrCpy $1 "1000000000"
+  ts_ready:
+  StrCpy $TargetAppDirName "${APP_DIR_NAME}-$1"
+  StrCpy $TargetVersionDir "$INSTDIR\$TargetAppDirName"
+  IfFileExists "$TargetVersionDir\*.*" choose_counter_init
+  IfFileExists "$TargetVersionDir" choose_counter_init
+  Goto choose_done
+
+  choose_counter_init:
+  StrCpy $3 1
+  choose_counter_loop:
+  StrCpy $TargetAppDirName "${APP_DIR_NAME}-$1-$3"
+  StrCpy $TargetVersionDir "$INSTDIR\$TargetAppDirName"
+  IfFileExists "$TargetVersionDir\*.*" choose_counter_next
+  IfFileExists "$TargetVersionDir" choose_counter_next
+  Goto choose_done
+  choose_counter_next:
+  IntOp $3 $3 + 1
+  IntCmp $3 100 choose_counter_loop choose_counter_loop choose_exhausted
+
+  choose_exhausted:
+  StrCpy $TargetAppDirName ""
+  StrCpy $TargetVersionDir ""
+  Pop $3
+  Pop $2
+  Pop $1
+  Pop $0
+  SetErrors
+  Return
+
+  choose_done:
+  ClearErrors
+  Pop $3
+  Pop $2
+  Pop $1
+  Pop $0
+FunctionEnd
 
 ; Helper: verify a candidate directory name from current.json starts with
 ; `app-`, contains no path separators or `..`, and exists with `LingerX.exe`.

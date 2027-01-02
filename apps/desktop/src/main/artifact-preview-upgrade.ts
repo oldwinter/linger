@@ -41,6 +41,7 @@ export type UpgradeRouteDecision =
       readonly kind: "direct";
       readonly address: string;
       readonly family: 4 | 6;
+      readonly airgapEpoch: number;
     }
   | {
       readonly kind: "proxy";
@@ -48,6 +49,7 @@ export type UpgradeRouteDecision =
       readonly upstreamHost: string;
       readonly isLiteralIp: boolean;
       readonly family: 4 | 6;
+      readonly airgapEpoch: number;
     };
 
 export interface ArtifactUpgradeContext {
@@ -55,9 +57,11 @@ export interface ArtifactUpgradeContext {
   readonly listenerProtocol: ArtifactUpstreamProtocol;
   readonly ownProxyPorts: () => OwnProxyPortSet | undefined;
   readonly isDisposed: () => boolean;
+  readonly isAirgapRetired: (epoch: number) => boolean;
   readonly upstreamTlsCa?: string | Buffer;
   readonly connectSocket?: (options: NetConnectOpts) => Socket;
   readonly trackSocket: (socket: Duplex) => void;
+  readonly trackRequest: (req: http.ClientRequest) => void;
   readonly warnBlocked: (
     host: string,
     port: number,
@@ -180,9 +184,11 @@ function wireUpstreamUpgrade(
     readonly targetHostname: string;
     readonly targetPort: number;
     readonly verifyPublicPeer: boolean;
+    readonly airgapEpoch: number;
     readonly resumeSocket?: boolean;
   },
 ): void {
+  ctx.trackRequest(upstreamReq);
   let responded = false;
   let upgraded = false;
 
@@ -230,9 +236,19 @@ function wireUpstreamUpgrade(
   });
 
   upstreamReq.on("upgrade", (upstreamRes, upstreamSocket, upstreamHead) => {
-    if (responded || ctx.isDisposed() || clientSocket.destroyed) {
+    if (
+      responded ||
+      ctx.isDisposed() ||
+      clientSocket.destroyed ||
+      ctx.isAirgapRetired(options.airgapEpoch)
+    ) {
       upstreamSocket.destroy();
-      clientSocket.destroy();
+      if (!responded && ctx.isAirgapRetired(options.airgapEpoch)) {
+        responded = true;
+        writeSocketError(clientSocket, "403 Forbidden");
+      } else {
+        clientSocket.destroy();
+      }
       return;
     }
     if (rejectNonPublicPeer(upstreamSocket.remoteAddress)) {
@@ -269,9 +285,18 @@ function wireUpstreamUpgrade(
   });
 
   upstreamReq.on("response", (upstreamRes) => {
-    if (responded || ctx.isDisposed() || clientSocket.destroyed) {
+    if (
+      responded ||
+      ctx.isDisposed() ||
+      clientSocket.destroyed ||
+      ctx.isAirgapRetired(options.airgapEpoch)
+    ) {
       upstreamRes.resume();
       upstreamReq.destroy();
+      if (!responded && ctx.isAirgapRetired(options.airgapEpoch)) {
+        responded = true;
+        writeSocketError(clientSocket, "403 Forbidden");
+      }
       return;
     }
     if (rejectNonPublicPeer(upstreamRes.socket?.remoteAddress)) {
@@ -416,9 +441,17 @@ export async function handleArtifactUpgrade(
       return;
     }
     ctx.trackSocket(tunnelSocket);
-    if (ctx.isDisposed() || clientSocket.destroyed) {
+    if (
+      ctx.isDisposed() ||
+      clientSocket.destroyed ||
+      ctx.isAirgapRetired(decision.airgapEpoch)
+    ) {
       tunnelSocket.destroy();
-      clientSocket.destroy();
+      if (ctx.isAirgapRetired(decision.airgapEpoch)) {
+        writeSocketError(clientSocket, "403 Forbidden");
+      } else {
+        clientSocket.destroy();
+      }
       return;
     }
     try {
@@ -434,12 +467,18 @@ export async function handleArtifactUpgrade(
         targetHostname: parsed.hostname,
         targetPort: port,
         verifyPublicPeer: false,
+        airgapEpoch: decision.airgapEpoch,
         resumeSocket: true,
       });
     } catch {
       tunnelSocket.destroy();
       writeSocketError(clientSocket, "502 Bad Gateway");
     }
+    return;
+  }
+
+  if (ctx.isAirgapRetired(decision.airgapEpoch)) {
+    writeSocketError(clientSocket, "403 Forbidden");
     return;
   }
 
@@ -463,5 +502,6 @@ export async function handleArtifactUpgrade(
     targetHostname: parsed.hostname,
     targetPort: port,
     verifyPublicPeer: true,
+    airgapEpoch: decision.airgapEpoch,
   });
 }

@@ -88,18 +88,25 @@ it("stops an earlier release before an install replaces its files", () => {
     "AddSize ${PAYLOAD_UNPACKED_KB}",
     "Call StopEarlierLinger",
     "Call CloseLinger",
-    'RMDir /r "${VERSION_DIR}"',
+    "Call ChooseInstallVersionDir",
     'File "${STAGE}\\resources\\runtime\\bin\\node.exe"',
     'File "/oname=$PLUGINSDIR\\extract-payload.mjs" "extract-payload.mjs"',
     "SetCompress off",
     'File "/oname=$PLUGINSDIR\\payload.tar.zst" "payload.tar.zst"',
     "SetCompress auto",
-    'nsExec::ExecToLog \'"${VERSION_DIR}\\resources\\runtime\\bin\\node.exe" "$PLUGINSDIR\\extract-payload.mjs"\'',
+    'nsExec::ExecToLog \'"$TargetVersionDir\\resources\\runtime\\bin\\node.exe" "$PLUGINSDIR\\extract-payload.mjs"\'',
     'Delete "$PLUGINSDIR\\payload.tar.zst"',
+    'IfFileExists "$TargetVersionDir\\LingerX.exe" 0 extracted_payload_incomplete',
+    'IfFileExists "$TargetVersionDir\\resources\\launcher\\LingerX.exe" 0 extracted_payload_incomplete',
+    'IfFileExists "$TargetVersionDir\\resources\\launcher\\linger-cli.exe" payload_extracted',
     "StrCpy $Replacing 1",
     'SetOutPath "$INSTDIR"',
-    'Rename "$INSTDIR\\LingerX.exe" "$INSTDIR\\.LingerX-legacy-exe-nsis.exe"',
-    'CopyFiles /SILENT /FILESONLY "${VERSION_DIR}\\resources\\launcher\\LingerX.exe" "$INSTDIR\\LingerX.exe"',
+    'IfFileExists "$INSTDIR\\.LingerX-legacy-exe-*" use_old_launcher_backup',
+    'IfFileExists "${CURRENT_POINTER}" use_old_launcher_backup',
+    'StrCpy $R4 "$INSTDIR\\.LingerX-legacy-exe-nsis.exe"',
+    'StrCpy $R4 "$INSTDIR\\.LingerX-old-launcher-nsis.exe"',
+    'Rename "$INSTDIR\\LingerX.exe" "$R4"',
+    'CopyFiles /SILENT /FILESONLY "$TargetVersionDir\\resources\\launcher\\LingerX.exe" "$INSTDIR\\LingerX.exe"',
     'FileOpen $0 "${CURRENT_POINTER}" w',
     'IfFileExists "${STOP_MARKER}" stop_marker_done',
     'FileOpen $0 "${STOP_MARKER}" w',
@@ -129,7 +136,7 @@ it("stores payload.tar.zst uncompressed and verifies SHA-256 via bundled Node 26
   expect(section).toContain("LINGERX_EXTRACT_DEST");
   expect(section).toContain("LINGERX_PAYLOAD_SHA256");
   expect(section).toContain("${PAYLOAD_SHA256}");
-  expect(section).toContain('StrCmp $0 "0" payload_extracted');
+  expect(section).toContain('StrCmp $0 "0" verify_extracted_payload');
   expect(section).toContain("Abort");
 });
 
@@ -339,13 +346,17 @@ it("shows an update only its progress page while gating welcome and finish behin
   );
 });
 
-it("starts the earlier app after a failed update only if no file was replaced", () => {
+it("starts the earlier app after a failed update only if no file was replaced and stages into an unused sibling dir before touching active files (Finding 4)", () => {
+  const section = block('Section "LingerX"', "SectionEnd");
+  expect(section).not.toContain('RMDir /r "${VERSION_DIR}"');
   order(
-    block('Section "LingerX"', "SectionEnd"),
+    section,
     "Call CloseLinger",
-    'IfFileExists "${VERSION_DIR}\\LingerX.exe" 0 remove_stale_version_dir',
-    "StrCpy $Replacing 1",
-    'RMDir /r "${VERSION_DIR}"',
+    "Call ChooseInstallVersionDir",
+    'RMDir /r "$TargetVersionDir"',
+    "verify_extracted_payload:",
+    'IfFileExists "$TargetVersionDir\\LingerX.exe" 0 extracted_payload_incomplete',
+    'RMDir /r "$TargetVersionDir"',
     "payload_extracted:",
     "StrCpy $Replacing 1",
   );
@@ -785,23 +796,27 @@ it("keeps versioned-layout.nsh minimal: validates schema:1 and safe app-* dir in
   ).toBe("C:\\Linger");
 });
 
-it("preserves prior outer LingerX.exe and current.json with rollback on failure, performs zero wildcard or pre-boot legacy flat deletions, and never clobbers an existing flat installer.js", () => {
+it("preserves prior outer LingerX.exe and current.json with rollback on failure, separates flat vs thin-launcher backups, performs zero wildcard or pre-boot legacy flat deletions, and never clobbers an existing flat installer.js (Findings 4 & 5)", () => {
   const section = block('Section "LingerX"', "SectionEnd");
   order(
     section,
-    'Rename "$INSTDIR\\LingerX.exe" "$INSTDIR\\.LingerX-legacy-exe-nsis.exe"',
-    'CopyFiles /SILENT /FILESONLY "${VERSION_DIR}\\resources\\launcher\\LingerX.exe" "$INSTDIR\\LingerX.exe"',
+    'IfFileExists "$INSTDIR\\.LingerX-legacy-exe-*" use_old_launcher_backup',
+    'IfFileExists "${CURRENT_POINTER}" use_old_launcher_backup',
+    'StrCpy $R4 "$INSTDIR\\.LingerX-legacy-exe-nsis.exe"',
+    'StrCpy $R4 "$INSTDIR\\.LingerX-old-launcher-nsis.exe"',
+    'Rename "$INSTDIR\\LingerX.exe" "$R4"',
+    'CopyFiles /SILENT /FILESONLY "$TargetVersionDir\\resources\\launcher\\LingerX.exe" "$INSTDIR\\LingerX.exe"',
     "IfErrors launcher_copy_failed",
     'IfFileExists "$INSTDIR\\LingerX.exe" launcher_copy_ok',
-    'Rename "$INSTDIR\\.LingerX-legacy-exe-nsis.exe" "$INSTDIR\\LingerX.exe"',
+    'Rename "$R4" "$INSTDIR\\LingerX.exe"',
     'Abort "Failed to install LingerX launcher."',
     'Rename "${CURRENT_POINTER}" "$INSTDIR\\.current.json.bak"',
     'FileOpen $0 "${CURRENT_POINTER}" w',
-    'FileWrite $0 \'{"schema":1,"version":"${VERSION}","dir":"${APP_DIR_NAME}"}$\\n\'',
+    'FileWrite $0 \'{"schema":1,"version":"${VERSION}","dir":"$TargetAppDirName"}$\\n\'',
     "IfErrors pointer_write_failed",
     'IfFileExists "${CURRENT_POINTER}" pointer_write_ok',
     'Rename "$INSTDIR\\.current.json.bak" "${CURRENT_POINTER}"',
-    'Rename "$INSTDIR\\.LingerX-legacy-exe-nsis.exe" "$INSTDIR\\LingerX.exe"',
+    'Rename "$R4" "$INSTDIR\\LingerX.exe"',
     'Abort "Failed to write LingerX version pointer."',
     'IfFileExists "${STOP_MARKER}" stop_marker_done',
     'FileOpen $0 "${STOP_MARKER}" w',
@@ -1176,9 +1191,27 @@ const expandNsisTemplate = (
     } else if (template.startsWith("$INSTDIR", index)) {
       out += vars.get("$INSTDIR") ?? "";
       index += "$INSTDIR".length;
-    } else if (next !== undefined && /^[0-9]$/.test(next)) {
-      out += vars.get(`$${next}`) ?? "";
-      index += 2;
+    } else if (template.startsWith("${", index)) {
+      const close = template.indexOf("}", index + 2);
+      if (close === -1) {
+        throw new Error(
+          `Unterminated NSIS define in ${JSON.stringify(template)}`,
+        );
+      }
+      const key = template.slice(index, close + 1);
+      out += vars.get(key) ?? "";
+      index = close + 1;
+    } else if (next !== undefined && /^[A-Za-z_0-9]$/.test(next)) {
+      const match = /^\$(?:[0-9]|R[0-9]|[A-Za-z_][A-Za-z0-9_]*)/.exec(
+        template.slice(index),
+      );
+      if (!match) {
+        throw new Error(
+          `Unsupported NSIS variable/escape at offset ${index} in ${JSON.stringify(template)}`,
+        );
+      }
+      out += vars.get(match[0]) ?? "";
+      index += match[0].length;
     } else {
       throw new Error(
         `Unsupported NSIS variable/escape at offset ${index} in ${JSON.stringify(template)}`,
@@ -1243,10 +1276,17 @@ const runNsisBlockWithVfs = (options: {
   readonly entryBlock: CompiledNsisBlock;
   readonly functions: ReadonlyMap<string, CompiledNsisBlock>;
   readonly instDir: string;
+  readonly initialVars?: Readonly<Record<string, string>>;
+  readonly initialDirs?: ReadonlySet<string>;
+  readonly initialFiles?: ReadonlyMap<string, string>;
+  readonly reparsePaths?: ReadonlySet<string>;
   readonly initialStack?: readonly string[];
   readonly preOpenedHandles?: ReadonlyMap<string, string>;
   readonly failFileOpenPaths?: ReadonlySet<string>;
+  readonly failCopyDestinations?: ReadonlySet<string>;
+  readonly failRenameSources?: ReadonlySet<string>;
   readonly failOnFileWriteCall?: number;
+  readonly fakeFileTime?: string;
 }) => {
   expect(
     options.instDir.length,
@@ -1266,16 +1306,34 @@ const runNsisBlockWithVfs = (options: {
   ]);
   const vars = new Map<string, string>(sentinelRegs);
   vars.set("$INSTDIR", truncateNsisString(options.instDir));
+  vars.set("${VERSION}", "0.2.9");
+  vars.set("${APP_DIR_NAME}", "app-0.2.9");
+  vars.set(
+    "${CURRENT_POINTER}",
+    `${truncateNsisString(options.instDir)}\\current.json`,
+  );
+  if (options.initialVars) {
+    for (const [key, value] of Object.entries(options.initialVars)) {
+      vars.set(key, truncateNsisString(value));
+    }
+  }
 
   const stack: string[] = [
     "caller-stack-sentinel",
     ...(options.initialStack ?? []),
   ];
-  const createdDirs = new Set<string>();
-  const files = new Map<string, string>();
+  const createdDirs = new Set<string>([
+    options.instDir,
+    ...(options.initialDirs ?? []),
+  ]);
+  const files = new Map<string, string>(options.initialFiles ?? []);
+  const reparseLower = new Set<string>(
+    [...(options.reparsePaths ?? [])].map((p) => p.toLowerCase()),
+  );
   const writeChunks = new Map<string, string[]>();
   const openHandles = new Map<string, string>();
   const detailLogs: string[] = [];
+  let abortedMessage: string | undefined;
   let nextHandleId = 1;
   let errorFlag = false;
   let fileWriteCallCount = 0;
@@ -1287,6 +1345,48 @@ const runNsisBlockWithVfs = (options: {
       writeChunks.set(filePath, []);
     }
   }
+
+  const hasWildcardOrExactPath = (pattern: string): boolean => {
+    const lowerPat = pattern.toLowerCase();
+    if (lowerPat.endsWith("\\*.*")) {
+      const dirPrefix = lowerPat.slice(0, -4);
+      for (const dir of createdDirs) {
+        if (dir.toLowerCase() === dirPrefix) return true;
+      }
+      for (const file of files.keys()) {
+        if (file.toLowerCase().startsWith(`${dirPrefix}\\`)) return true;
+      }
+      return false;
+    }
+    if (lowerPat.includes("*")) {
+      const escaped = lowerPat
+        .replace(/[.+?^${}()|[\]\\]/g, "\\$&")
+        .replace(/\*/g, "[^\\\\]*");
+      const re = new RegExp(`^${escaped}$`, "i");
+      for (const file of files.keys()) {
+        if (re.test(file)) return true;
+      }
+      for (const dir of createdDirs) {
+        if (re.test(dir)) return true;
+      }
+      return false;
+    }
+    for (const file of files.keys()) {
+      if (file.toLowerCase() === lowerPat) return true;
+    }
+    for (const dir of createdDirs) {
+      if (dir.toLowerCase() === lowerPat) return true;
+    }
+    return false;
+  };
+
+  const findFileKey = (target: string): string | undefined => {
+    const lower = target.toLowerCase();
+    for (const key of files.keys()) {
+      if (key.toLowerCase() === lower) return key;
+    }
+    return undefined;
+  };
 
   let totalSteps = 0;
   const maxSteps = 200_000;
@@ -1560,6 +1660,133 @@ const runNsisBlockWithVfs = (options: {
           pc = resolveJump(a1, pc);
           break;
         }
+        case "SetOutPath": {
+          if (a1 !== undefined) {
+            createdDirs.add(expandNsisTemplate(a1, vars));
+          }
+          pc += 1;
+          break;
+        }
+        case "StrLen": {
+          if (!a1 || a2 === undefined) {
+            throw new Error("StrLen requires dest and src operands");
+          }
+          vars.set(a1, String(expandNsisTemplate(a2, vars).length));
+          pc += 1;
+          break;
+        }
+        case "IntOp": {
+          if (!a1 || a2 === undefined || !a3 || a4 === undefined) {
+            throw new Error("IntOp requires dest, lhs, op, rhs operands");
+          }
+          const lhs = parseNsisInt(expandNsisTemplate(a2, vars));
+          const rhs = parseNsisInt(expandNsisTemplate(a4, vars));
+          let result: number;
+          if (a3 === "+") result = lhs + rhs;
+          else if (a3 === "&") result = lhs & rhs;
+          else throw new Error(`Unsupported IntOp operator: ${a3}`);
+          vars.set(a1, String(result));
+          pc += 1;
+          break;
+        }
+        case "IntCmp": {
+          if (a1 === undefined || a2 === undefined) {
+            throw new Error("IntCmp requires two integer operands");
+          }
+          const lhs = parseNsisInt(expandNsisTemplate(a1, vars));
+          const rhs = parseNsisInt(expandNsisTemplate(a2, vars));
+          const jump = lhs === rhs ? a3 : lhs < rhs ? a4 : inst[5];
+          pc = resolveJump(jump, pc);
+          break;
+        }
+        case "IfFileExists": {
+          if (a1 === undefined) {
+            throw new Error("IfFileExists requires path operand");
+          }
+          const target = expandNsisTemplate(a1, vars);
+          pc = resolveJump(hasWildcardOrExactPath(target) ? a2 : a3, pc);
+          break;
+        }
+        case "CopyFiles": {
+          const nonFlags = inst.slice(1).filter((tok) => !tok.startsWith("/"));
+          const src = expandNsisTemplate(nonFlags[0] ?? "", vars);
+          const dst = expandNsisTemplate(nonFlags[1] ?? "", vars);
+          const srcKey = findFileKey(src);
+          if (srcKey === undefined || options.failCopyDestinations?.has(dst)) {
+            errorFlag = true;
+          } else {
+            files.set(dst, files.get(srcKey) ?? "");
+          }
+          pc += 1;
+          break;
+        }
+        case "Rename": {
+          if (a1 === undefined || a2 === undefined) {
+            throw new Error("Rename requires src and dst operands");
+          }
+          const src = expandNsisTemplate(a1, vars);
+          const dst = expandNsisTemplate(a2, vars);
+          const srcKey = findFileKey(src);
+          if (
+            srcKey === undefined ||
+            findFileKey(dst) !== undefined ||
+            options.failRenameSources?.has(src)
+          ) {
+            errorFlag = true;
+          } else {
+            const val = files.get(srcKey) ?? "";
+            files.delete(srcKey);
+            files.set(dst, val);
+          }
+          pc += 1;
+          break;
+        }
+        case "RMDir": {
+          const nonFlags = inst.slice(1).filter((tok) => !tok.startsWith("/"));
+          const target = expandNsisTemplate(nonFlags[0] ?? "", vars);
+          const lower = target.toLowerCase();
+          for (const dir of [...createdDirs]) {
+            const dLower = dir.toLowerCase();
+            if (dLower === lower || dLower.startsWith(`${lower}\\`)) {
+              createdDirs.delete(dir);
+            }
+          }
+          for (const file of [...files.keys()]) {
+            if (file.toLowerCase().startsWith(`${lower}\\`)) {
+              files.delete(file);
+            }
+          }
+          pc += 1;
+          break;
+        }
+        case "Abort": {
+          abortedMessage =
+            a1 !== undefined ? expandNsisTemplate(a1, vars) : "Aborted";
+          return;
+        }
+        case "System::Call": {
+          if (a1 === undefined) {
+            throw new Error("System::Call requires spec operand");
+          }
+          const spec = a1;
+          if (spec.includes("GetFileAttributesW")) {
+            const targetPath = vars.get("$0") ?? "";
+            const lower = targetPath.toLowerCase();
+            if (reparseLower.has(lower)) {
+              vars.set("$1", String(0x0410));
+            } else if (hasWildcardOrExactPath(targetPath)) {
+              vars.set("$1", String(0x0020));
+            } else {
+              vars.set("$1", "-1");
+            }
+          } else if (spec.includes("GetSystemTimeAsFileTime")) {
+            vars.set("$1", options.fakeFileTime ?? "134170000000000000");
+          } else {
+            throw new Error(`Unsupported System::Call in VM: ${spec}`);
+          }
+          pc += 1;
+          break;
+        }
         default:
           throw new Error(`Unsupported NSIS instruction in wrapper VM: ${op}`);
       }
@@ -1575,6 +1802,7 @@ const runNsisBlockWithVfs = (options: {
     openHandles,
     detailLogs,
     errorFlag,
+    abortedMessage,
     fileWriteCallCount,
     remainingStack: stack,
     registers: vars,
@@ -1689,9 +1917,7 @@ const expandCmdBatchLine = (
 };
 
 interface CmdWrapperVirtualFs {
-  readonly currentJson?: string;
-  readonly appDirs?: readonly string[];
-  readonly appDirsWithDaemon?: ReadonlySet<string>;
+  readonly hasCliShim?: boolean;
   readonly hasFlatDaemon?: boolean;
 }
 
@@ -1707,24 +1933,6 @@ const normalizeWinSimPath = (raw: string): string => {
     }
   }
   return out.join("\\");
-};
-
-const simulateFindstr = (
-  mode: "r" | "l",
-  patterns: readonly string[],
-  input: string,
-): boolean => {
-  const lines = input.split(/\r?\n/);
-  for (const pat of patterns) {
-    const unescaped = pat.replace(/\\"/g, '"');
-    if (mode === "l") {
-      if (lines.some((line) => line.includes(unescaped))) return true;
-    } else {
-      const re = new RegExp(unescaped);
-      if (lines.some((line) => re.test(line))) return true;
-    }
-  }
-  return false;
 };
 
 const simulateCmdBatchWrapper = (
@@ -1755,60 +1963,20 @@ const simulateCmdBatchWrapper = (
     }
   }
 
-  const envState: Record<string, string> = {
-    SystemRoot: "C:\\Windows",
-    ...options.env,
-  };
-  const getEnv = (name: string): string | undefined => {
-    const upper = name.toUpperCase();
-    for (const [k, v] of Object.entries(envState)) {
-      if (k.toUpperCase() === upper) return v;
-    }
-    return undefined;
-  };
-  const setEnv = (name: string, value: string): void => {
-    const upper = name.toUpperCase();
-    for (const k of Object.keys(envState)) {
-      if (k.toUpperCase() === upper) delete envState[k];
-    }
-    if (value !== "") envState[name] = value;
-  };
-
+  const binNorm = normalizeWinSimPath(options.wrapperDir).toLowerCase();
   const rootNorm = normalizeWinSimPath(`${options.wrapperDir}..`).toLowerCase();
   const vfs: CmdWrapperVirtualFs = options.vfs ?? { hasFlatDaemon: true };
   const existsInVfs = (targetPath: string): boolean => {
     const norm = normalizeWinSimPath(targetPath).toLowerCase();
-    if (norm === `${rootNorm}\\current.json`) {
-      return vfs.currentJson !== undefined;
+    if (norm === `${binNorm}\\linger-cli.exe`) {
+      return vfs.hasCliShim === true;
     }
     if (
       norm === `${rootNorm}\\resources\\computer\\linger-computer-daemon.exe`
     ) {
       return vfs.hasFlatDaemon === true;
     }
-    for (const dirName of vfs.appDirs ?? []) {
-      if (
-        norm ===
-        `${rootNorm}\\${dirName.toLowerCase()}\\resources\\computer\\linger-computer-daemon.exe`
-      ) {
-        return vfs.appDirsWithDaemon
-          ? vfs.appDirsWithDaemon.has(dirName)
-          : true;
-      }
-    }
     return false;
-  };
-
-  const extractFindstrSpecs = (
-    stmt: string,
-  ): { readonly mode: "r" | "l"; readonly patterns: readonly string[] } => {
-    const mode: "r" | "l" = /findstr\.exe"\s+\/l\b/i.test(stmt) ? "l" : "r";
-    const patterns: string[] = [];
-    const re = /\/c:"((?:\\"|[^"])*)"/g;
-    for (const m of stmt.matchAll(re)) {
-      patterns.push(m[1]!);
-    }
-    return { mode, patterns };
   };
 
   let delayedExpansion = options.delayedExpansionInitiallyOn;
@@ -1816,7 +1984,7 @@ const simulateCmdBatchWrapper = (
   let delayedExpansionAtInvocation = delayedExpansion;
   let pc = 0;
 
-  for (let steps = 0; pc < rawLines.length && steps < 500; steps++) {
+  for (let steps = 0; pc < rawLines.length && steps < 200; steps++) {
     const rawLine = rawLines[pc]!;
     const trimmedRaw = rawLine.trim();
     if (trimmedRaw.startsWith(":")) {
@@ -1825,7 +1993,7 @@ const simulateCmdBatchWrapper = (
     }
     const expanded = expandCmdBatchLine(
       rawLine,
-      envState,
+      options.env,
       { ...options.args, wrapperDir: options.wrapperDir },
       delayedExpansion,
     );
@@ -1845,116 +2013,15 @@ const simulateCmdBatchWrapper = (
       pc += 1;
       continue;
     }
-    const setMatch = /^set\s+"([^"=]+)=(.*)"$/i.exec(trimmed);
-    if (setMatch) {
-      setEnv(setMatch[1]!, setMatch[2]!);
-      pc += 1;
-      continue;
+    if (/^goto\s+:eof$/i.test(trimmed)) {
+      break;
     }
-    const ifNotExistGoto =
-      /^if\s+not\s+exist\s+"([^"]+)"\s+goto\s+:?([A-Za-z0-9_]+)$/i.exec(
-        trimmed,
-      );
-    if (ifNotExistGoto) {
-      pc = !existsInVfs(ifNotExistGoto[1]!)
-        ? labels.get(ifNotExistGoto[2]!.toLowerCase())!
+    const ifExistGoto =
+      /^if\s+exist\s+"([^"]+)"\s+goto\s+:?([A-Za-z0-9_]+)$/i.exec(trimmed);
+    if (ifExistGoto) {
+      pc = existsInVfs(ifExistGoto[1]!)
+        ? labels.get(ifExistGoto[2]!.toLowerCase())!
         : pc + 1;
-      continue;
-    }
-    const ifNotDefinedGoto =
-      /^if\s+not\s+defined\s+([A-Za-z0-9_]+)\s+goto\s+:?([A-Za-z0-9_]+)$/i.exec(
-        trimmed,
-      );
-    if (ifNotDefinedGoto) {
-      pc =
-        getEnv(ifNotDefinedGoto[1]!) === undefined
-          ? labels.get(ifNotDefinedGoto[2]!.toLowerCase())!
-          : pc + 1;
-      continue;
-    }
-    const ifDefinedGoto =
-      /^if\s+defined\s+([A-Za-z0-9_]+)\s+goto\s+:?([A-Za-z0-9_]+)$/i.exec(
-        trimmed,
-      );
-    if (ifDefinedGoto) {
-      pc =
-        getEnv(ifDefinedGoto[1]!) !== undefined
-          ? labels.get(ifDefinedGoto[2]!.toLowerCase())!
-          : pc + 1;
-      continue;
-    }
-    const ifExistSet = /^if\s+exist\s+"([^"]+)"\s+set\s+"([^"=]+)=(.*)"$/i.exec(
-      trimmed,
-    );
-    if (ifExistSet) {
-      if (existsInVfs(ifExistSet[1]!)) {
-        setEnv(ifExistSet[2]!, ifExistSet[3]!);
-      }
-      pc += 1;
-      continue;
-    }
-    const ifNotDefinedSet =
-      /^if\s+not\s+defined\s+([A-Za-z0-9_]+)\s+set\s+"([^"=]+)=(.*)"$/i.exec(
-        trimmed,
-      );
-    if (ifNotDefinedSet) {
-      if (getEnv(ifNotDefinedSet[1]!) === undefined) {
-        setEnv(ifNotDefinedSet[2]!, ifNotDefinedSet[3]!);
-      }
-      pc += 1;
-      continue;
-    }
-    const findstrOrGoto =
-      /^"[^"]*findstr\.exe"\s+.*\|\|\s+goto\s+:?([A-Za-z0-9_]+)$/i.exec(
-        trimmed,
-      );
-    if (findstrOrGoto) {
-      const { mode, patterns } = extractFindstrSpecs(trimmed);
-      const matched =
-        vfs.currentJson !== undefined &&
-        simulateFindstr(mode, patterns, vfs.currentJson);
-      pc = matched ? pc + 1 : labels.get(findstrOrGoto[1]!.toLowerCase())!;
-      continue;
-    }
-    const forDirMatch =
-      /^for\s+\/d\s+%D\s+in\s+\("([^"]+)"\)\s+do\s+(.*)$/i.exec(trimmed);
-    if (forDirMatch) {
-      const body = forDirMatch[2]!;
-      const rootPrefix = `${options.wrapperDir.replace(/\\+$/, "")}\\..`;
-      const resolvedRoot = normalizeWinSimPath(rootPrefix);
-      for (const dirName of vfs.appDirs ?? []) {
-        const fullDir = `${resolvedRoot}\\${dirName}`;
-        const instantiated = body
-          .replace(/%~fD/g, fullDir)
-          .replace(/%~nxD/g, dirName);
-        if (/^if\s+not\s+defined\s+LINGER_CLI_DAEMON\s+/i.test(instantiated)) {
-          if (getEnv("LINGER_CLI_DAEMON") !== undefined) continue;
-          const rest = instantiated.replace(
-            /^if\s+not\s+defined\s+LINGER_CLI_DAEMON\s+/i,
-            "",
-          );
-          const existMatch = /^if\s+exist\s+"([^"]+)"\s+(.*)$/i.exec(rest);
-          if (!existMatch || !existsInVfs(existMatch[1]!)) continue;
-          const [findPart, setPart] = existMatch[2]!.split(" && ");
-          const { mode, patterns } = extractFindstrSpecs(findPart!);
-          if (
-            vfs.currentJson !== undefined &&
-            simulateFindstr(mode, patterns, vfs.currentJson)
-          ) {
-            const setSub = /^set\s+"([^"=]+)=(.*)"$/i.exec(setPart!.trim());
-            if (setSub) setEnv(setSub[1]!, setSub[2]!);
-          }
-        } else {
-          const existSet =
-            /^if\s+exist\s+"([^"]+)"\s+set\s+"([^"=]+)=(.*)"$/i.exec(
-              instantiated,
-            );
-          if (existSet && existsInVfs(existSet[1]!)) {
-            setEnv(existSet[2]!, existSet[3]!);
-          }
-        }
-      }
-      pc += 1;
       continue;
     }
 
@@ -1963,7 +2030,7 @@ const simulateCmdBatchWrapper = (
     );
     delayedExpansionAtInvocation = delayedExpansion;
     commandLine = expanded;
-    break;
+    pc += 1;
   }
   expect(commandLine).not.toBeNull();
   return {
@@ -1972,7 +2039,7 @@ const simulateCmdBatchWrapper = (
   };
 };
 
-it("emits pure-ASCII DisableDelayedExpansion %~dp0 versioned-aware wrappers via WriteCliCmdWrapper with zero orphaned NSIS functions (#2827, #3031)", () => {
+it("emits pure-ASCII DisableDelayedExpansion %~dp0 CLI wrappers delegating to linger-cli.exe via WriteCliCmdWrapper with zero orphaned NSIS functions (#2827, #3031, Findings 8 & 9)", () => {
   expect(script.indexOf("Function WriteCliCmdWrapper")).toBeGreaterThanOrEqual(
     0,
   );
@@ -1998,11 +2065,11 @@ it("emits pure-ASCII DisableDelayedExpansion %~dp0 versioned-aware wrappers via 
     wrapperFn,
     '"@echo off$\\r$\\n"',
     '"setlocal DisableDelayedExpansion$\\r$\\n"',
-    "'set \"LINGER_ROOT=%~dp0..\"$\\r$\\n'",
-    "current.json",
-    "findstr.exe",
-    "app-*",
-    '"%LINGER_CLI_DAEMON%" cli %*',
+    'if exist "%~dp0linger-cli.exe" goto :linger_cli_shim',
+    '"%~dp0..\\resources\\computer\\linger-computer-daemon.exe" cli %*',
+    "goto :eof",
+    ":linger_cli_shim",
+    '"%~dp0linger-cli.exe" %*',
   );
 
   // Every batch FileWrite in installer.nsi lives inside WriteCliCmdWrapper so
@@ -2018,7 +2085,7 @@ it("emits pure-ASCII DisableDelayedExpansion %~dp0 versioned-aware wrappers via 
     (line) => !wrapperFileWrites.includes(line),
   );
   expect(nonWrapperFileWrites).toEqual([
-    'FileWrite $0 \'{"schema":1,"version":"${VERSION}","dir":"${APP_DIR_NAME}"}$\\n\'',
+    'FileWrite $0 \'{"schema":1,"version":"${VERSION}","dir":"$TargetAppDirName"}$\\n\'',
     "FileWrite $0 '// Forwarded by LingerX thin launcher to active app-<version>.$\\n'",
   ]);
 
@@ -2031,7 +2098,7 @@ it("emits pure-ASCII DisableDelayedExpansion %~dp0 versioned-aware wrappers via 
   const muiCallbacks = new Set<string>();
   const calledFunctions = new Set<string>();
   const definedFunctions = new Set<string>();
-  for (const line of getActiveNsisLines(script)) {
+  for (const line of getActiveNsisLines(`${script}\n${versionedHelper}`)) {
     const muiMatch = /^!define\s+MUI_PAGE_CUSTOMFUNCTION_\w+\s+(\S+)$/.exec(
       line,
     );
@@ -2069,8 +2136,8 @@ it("emits pure-ASCII DisableDelayedExpansion %~dp0 versioned-aware wrappers via 
   }
 });
 
-it("executes the real installer.nsi CLI wrapper caller block and emits encoding-independent DisableDelayedExpansion wrappers resolving versioned app-* and legacy flat layouts across adversarial paths (#2827, #3031)", () => {
-  const functions = parseNsisFunctions(script);
+it("executes the real installer.nsi CLI wrapper caller block with reparse checks and emits encoding-independent DisableDelayedExpansion wrappers across adversarial paths (#2827, #3031, Findings 8 & 9)", () => {
+  const functions = parseNsisFunctions(`${script}\n${versionedHelper}`);
   const wrapperFn = functions.get("WriteCliCmdWrapper");
   expect(wrapperFn).toBeDefined();
 
@@ -2081,7 +2148,8 @@ it("executes the real installer.nsi CLI wrapper caller block and emits encoding-
   expect(encodeCp936ChunkWithLimit(cp936CjkPrefix).truncated).toBe(true);
 
   const maxCallerInstDirChars =
-    NSIS_MAX_STRING_CHARS - "\\bin\\lingerx.cmd".length;
+    NSIS_MAX_STRING_CHARS -
+    "\\app-0.2.9\\resources\\launcher\\linger-cli.exe".length;
   const maxPlainCallerPath = `C:\\${"a".repeat(maxCallerInstDirChars - 3)}`;
   const maxPercentCallerPath = "%".repeat(maxCallerInstDirChars);
 
@@ -2174,10 +2242,14 @@ it("executes the real installer.nsi CLI wrapper caller block and emits encoding-
   }
 
   for (const testCase of cases) {
+    const targetVersionDir = `${testCase.instDir}\\app-0.2.9`;
+    const shimSrc = `${targetVersionDir}\\resources\\launcher\\linger-cli.exe`;
     const run = runNsisBlockWithVfs({
       entryBlock: callerBlock,
       functions,
       instDir: testCase.instDir,
+      initialVars: { $TargetVersionDir: targetVersionDir },
+      initialFiles: new Map([[shimSrc, "MZ-cli-shim"]]),
     });
 
     const expectedBinDir = `${testCase.instDir}\\bin`;
@@ -2196,14 +2268,12 @@ it("executes the real installer.nsi CLI wrapper caller block and emits encoding-
       );
     }
 
+    const expectedShimPath = `${expectedBinDir}\\linger-cli.exe`;
+    expect(run.files.get(expectedShimPath)).toBe("MZ-cli-shim");
     const expectedWrapperPaths = [
       `${expectedBinDir}\\linger.cmd`,
       `${expectedBinDir}\\lingerx.cmd`,
     ];
-    expect([...run.files.keys()], `${testCase.label} written wrappers`).toEqual(
-      expectedWrapperPaths,
-    );
-
     for (const wrapperPath of expectedWrapperPaths) {
       const actualContent = run.files.get(wrapperPath) ?? "";
       expect(actualContent, `${testCase.label} (${wrapperPath})`).toBe(
@@ -2228,36 +2298,30 @@ it("executes the real installer.nsi CLI wrapper caller block and emits encoding-
         );
       }
 
-      // 1. Versioned layout: current.json selects app-0.2.9 even when app-0.2.10 exists.
+      // 1. Versioned layout with bin\linger-cli.exe delegates directly to linger-cli.exe
+      //    (which shares winupdate's exact JSON parser, SemVer ordering & reparse checks).
       const versionedSim = simulateCmdBatchWrapper(actualContent, {
         delayedExpansionInitiallyOn: true,
         wrapperDir: `${expectedBinDir}\\`,
         env,
         args,
-        vfs: {
-          currentJson: '{"schema":1,"version":"0.2.9","dir":"app-0.2.9"}\n',
-          appDirs: ["app-0.2.8", "app-0.2.9", "app-0.2.10"],
-        },
+        vfs: { hasCliShim: true },
       });
       expect(versionedSim.delayedExpansionAtInvocation).toBe(false);
       expect(
         versionedSim.commandLine,
         `${testCase.label} versioned expansion (${wrapperPath})`,
       ).toBe(
-        `"${testCase.instDir}\\app-0.2.9\\resources\\computer\\linger-computer-daemon.exe" cli --msg "!HIJACK_VAR!" --env "%TEMP%"`,
+        `"${expectedBinDir}\\linger-cli.exe" --msg "!HIJACK_VAR!" --env "%TEMP%"`,
       );
 
-      // 2. Legacy flat install (or post-rollback flat state without current.json):
-      //    falls back cleanly to flat resources\computer\linger-computer-daemon.exe.
+      // 2. Legacy flat install without linger-cli.exe falls back to flat daemon.
       const flatSim = simulateCmdBatchWrapper(actualContent, {
         delayedExpansionInitiallyOn: true,
         wrapperDir: `${expectedBinDir}\\`,
         env,
         args,
-        vfs: {
-          hasFlatDaemon: true,
-          appDirs: ["app-0.2.9"],
-        },
+        vfs: { hasCliShim: false, hasFlatDaemon: true },
       });
       expect(flatSim.delayedExpansionAtInvocation).toBe(false);
       expect(
@@ -2268,57 +2332,198 @@ it("executes the real installer.nsi CLI wrapper caller block and emits encoding-
       );
     }
   }
+});
 
-  // Verify schema:10, traversal, and missing current.json fallback behavior.
-  const plainBin = "C:\\Users\\Alice\\LingerX\\bin\\";
-  expect(
-    simulateCmdBatchWrapper(EXPECTED_CLI_CMD_WRAPPER, {
-      delayedExpansionInitiallyOn: true,
-      wrapperDir: plainBin,
-      env,
-      args,
-      vfs: {
-        currentJson: '{"schema":10,"version":"0.2.8","dir":"app-0.2.8"}\n',
-        appDirs: ["app-0.2.8", "app-0.2.9"],
-      },
-    }).commandLine,
-  ).toBe(
-    '"C:\\Users\\Alice\\LingerX\\app-0.2.9\\resources\\computer\\linger-computer-daemon.exe" cli --msg "!HIJACK_VAR!" --env "%TEMP%"',
+it("refuses CLI shim and wrapper installation through reparse points in installer.nsi (Finding 8)", () => {
+  const functions = parseNsisFunctions(`${script}\n${versionedHelper}`);
+  const callerBlock = compileNsisBlock(extractCliWrapperCallerBlock(script));
+  const instDir = "C:\\Users\\Alice\\LingerX";
+  const targetVersionDir = `${instDir}\\app-0.2.9`;
+  const shimSrc = `${targetVersionDir}\\resources\\launcher\\linger-cli.exe`;
+  const binDir = `${instDir}\\bin`;
+  const shimDst = `${binDir}\\linger-cli.exe`;
+  const lingerCmd = `${binDir}\\linger.cmd`;
+  const lingerxCmd = `${binDir}\\lingerx.cmd`;
+
+  for (const reparseTarget of [
+    instDir,
+    binDir,
+    shimDst,
+    lingerCmd,
+    lingerxCmd,
+  ]) {
+    const run = runNsisBlockWithVfs({
+      entryBlock: callerBlock,
+      functions,
+      instDir,
+      initialVars: { $TargetVersionDir: targetVersionDir },
+      initialFiles: new Map([[shimSrc, "MZ-cli-shim"]]),
+      reparsePaths: new Set([reparseTarget]),
+    });
+    expect(
+      run.errorFlag,
+      `reparse at ${reparseTarget} must set errorFlag`,
+    ).toBe(true);
+    expect(run.openHandles.size, `reparse at ${reparseTarget} handles`).toBe(0);
+    expect(run.remainingStack, `reparse at ${reparseTarget} stack`).toEqual([
+      "caller-stack-sentinel",
+    ]);
+    if (reparseTarget === instDir || reparseTarget === binDir) {
+      expect(run.files.has(shimDst)).toBe(false);
+      expect(run.files.has(lingerCmd)).toBe(false);
+      expect(run.files.has(lingerxCmd)).toBe(false);
+    } else if (reparseTarget === shimDst) {
+      expect(run.files.has(shimDst)).toBe(false);
+      expect(run.files.has(lingerCmd)).toBe(false);
+      expect(run.files.has(lingerxCmd)).toBe(false);
+    } else {
+      expect(run.files.has(reparseTarget)).toBe(false);
+    }
+  }
+});
+
+it("executes real installer.nsi ChooseInstallVersionDir and launcher/pointer swap proving same-version reinstall and repeat-setup flat preservation (Findings 4 & 5)", () => {
+  const functions = parseNsisFunctions(`${script}\n${versionedHelper}`);
+  const instDir = "C:\\Users\\Alice\\LingerX";
+  const chooseFn = functions.get("ChooseInstallVersionDir");
+  expect(chooseFn).toBeDefined();
+
+  // Finding 4: when app-0.2.9 already exists and is active, ChooseInstallVersionDir
+  // allocates an unused sibling app-0.2.9-<filetime> without deleting app-0.2.9!
+  const activeDir = `${instDir}\\app-0.2.9`;
+  const activeExe = `${activeDir}\\LingerX.exe`;
+  const pointerPath = `${instDir}\\current.json`;
+  const activePointer = '{"schema":1,"version":"0.2.9","dir":"app-0.2.9"}\n';
+  const chooseRun = runNsisBlockWithVfs({
+    entryBlock: chooseFn!,
+    functions,
+    instDir,
+    initialDirs: new Set([activeDir]),
+    initialFiles: new Map([
+      [activeExe, "ACTIVE-LIVE-0.2.9"],
+      [pointerPath, activePointer],
+    ]),
+    fakeFileTime: "134170000000000001",
+  });
+  expect(chooseRun.errorFlag).toBe(false);
+  expect(chooseRun.registers.get("$TargetAppDirName")).toBe(
+    "app-0.2.9-134170000000000001",
   );
-  expect(
-    simulateCmdBatchWrapper(EXPECTED_CLI_CMD_WRAPPER, {
-      delayedExpansionInitiallyOn: true,
-      wrapperDir: plainBin,
-      env,
-      args,
-      vfs: {
-        currentJson: '{"schema":1,"version":"0.2.9","dir":"../evil"}\n',
-        appDirs: ["app-0.2.8", "app-0.2.9"],
-      },
-    }).commandLine,
-  ).toBe(
-    '"C:\\Users\\Alice\\LingerX\\app-0.2.9\\resources\\computer\\linger-computer-daemon.exe" cli --msg "!HIJACK_VAR!" --env "%TEMP%"',
+  expect(chooseRun.registers.get("$TargetVersionDir")).toBe(
+    `${instDir}\\app-0.2.9-134170000000000001`,
   );
-  expect(
-    simulateCmdBatchWrapper(EXPECTED_CLI_CMD_WRAPPER, {
-      delayedExpansionInitiallyOn: true,
-      wrapperDir: plainBin,
-      env,
-      args,
-      vfs: {
-        hasFlatDaemon: false,
-        appDirs: ["app-0.2.8", "app-0.2.9"],
-      },
-    }).commandLine,
-  ).toBe(
-    '"C:\\Users\\Alice\\LingerX\\app-0.2.9\\resources\\computer\\linger-computer-daemon.exe" cli --msg "!HIJACK_VAR!" --env "%TEMP%"',
+  // Existing active payload and pointer stay 100% untouched!
+  expect(chooseRun.files.get(activeExe)).toBe("ACTIVE-LIVE-0.2.9");
+  expect(chooseRun.files.get(pointerPath)).toBe(activePointer);
+
+  // Extract the real launcher + pointer transaction block from Section "LingerX".
+  const section = block('Section "LingerX"', "SectionEnd");
+  const txStart = section.indexOf("payload_extracted:");
+  const txEnd = section.indexOf("pointer_backup_done:");
+  expect(txStart).toBeGreaterThan(-1);
+  expect(txEnd).toBeGreaterThan(txStart);
+  const txBlock = compileNsisBlock(
+    section.slice(txStart, txEnd + "pointer_backup_done:".length),
   );
+
+  // Finding 5 (Install #1 on flat install): preserves genuine flat app under
+  // .LingerX-legacy-exe-nsis.exe and installs thin launcher + current.json.
+  const firstDir = `${instDir}\\app-0.2.9`;
+  const install1 = runNsisBlockWithVfs({
+    entryBlock: txBlock,
+    functions,
+    instDir,
+    initialVars: {
+      $TargetAppDirName: "app-0.2.9",
+      $TargetVersionDir: firstDir,
+    },
+    initialDirs: new Set([firstDir]),
+    initialFiles: new Map([
+      [`${instDir}\\LingerX.exe`, "GENUINE-FLAT-ELECTRON-APP"],
+      [`${firstDir}\\LingerX.exe`, "NEW-VERSIONED-APP-1"],
+      [`${firstDir}\\resources\\launcher\\LingerX.exe`, "THIN-LAUNCHER-1"],
+    ]),
+  });
+  expect(install1.abortedMessage).toBeUndefined();
+  expect(install1.files.get(`${instDir}\\.LingerX-legacy-exe-nsis.exe`)).toBe(
+    "GENUINE-FLAT-ELECTRON-APP",
+  );
+  expect(install1.files.get(`${instDir}\\LingerX.exe`)).toBe("THIN-LAUNCHER-1");
+  expect(install1.files.get(pointerPath)).toBe(
+    '{"schema":1,"version":"0.2.9","dir":"app-0.2.9"}\n',
+  );
+
+  // Finding 5 (Install #2 before first healthy boot): MUST keep genuine flat app
+  // in .LingerX-legacy-exe-nsis.exe untouched and save thin launcher 1 under
+  // .LingerX-old-launcher-nsis.exe!
+  const secondDir = `${instDir}\\app-0.2.9-134170000000000001`;
+  const install2Files = new Map(install1.files);
+  install2Files.set(`${secondDir}\\LingerX.exe`, "NEW-VERSIONED-APP-2");
+  install2Files.set(
+    `${secondDir}\\resources\\launcher\\LingerX.exe`,
+    "THIN-LAUNCHER-2",
+  );
+  const install2 = runNsisBlockWithVfs({
+    entryBlock: txBlock,
+    functions,
+    instDir,
+    initialVars: {
+      $TargetAppDirName: "app-0.2.9-134170000000000001",
+      $TargetVersionDir: secondDir,
+    },
+    initialDirs: new Set([firstDir, secondDir]),
+    initialFiles: install2Files,
+  });
+  expect(install2.abortedMessage).toBeUndefined();
+  expect(install2.files.get(`${instDir}\\.LingerX-legacy-exe-nsis.exe`)).toBe(
+    "GENUINE-FLAT-ELECTRON-APP",
+  );
+  expect(install2.files.get(`${instDir}\\.LingerX-old-launcher-nsis.exe`)).toBe(
+    "THIN-LAUNCHER-1",
+  );
+  expect(install2.files.get(`${instDir}\\LingerX.exe`)).toBe("THIN-LAUNCHER-2");
+  expect(install2.files.get(pointerPath)).toBe(
+    '{"schema":1,"version":"0.2.9","dir":"app-0.2.9-134170000000000001"}\n',
+  );
+
+  // Finding 4 + 5 (Failed Install #2 during pointer write): rolls back outer
+  // launcher to THIN-LAUNCHER-1, restores prior current.json -> app-0.2.9,
+  // removes ONLY the failed sibling dir, AND keeps GENUINE-FLAT-ELECTRON-APP intact!
+  const failedInstall2 = runNsisBlockWithVfs({
+    entryBlock: txBlock,
+    functions,
+    instDir,
+    initialVars: {
+      $TargetAppDirName: "app-0.2.9-134170000000000001",
+      $TargetVersionDir: secondDir,
+    },
+    initialDirs: new Set([firstDir, secondDir]),
+    initialFiles: new Map(install2Files),
+    failFileOpenPaths: new Set([pointerPath]),
+  });
+  expect(failedInstall2.abortedMessage).toContain("pointer");
+  expect(failedInstall2.registers.get("$Replacing")).toBe("0");
+  expect(
+    failedInstall2.files.get(`${instDir}\\.LingerX-legacy-exe-nsis.exe`),
+  ).toBe("GENUINE-FLAT-ELECTRON-APP");
+  expect(failedInstall2.files.get(`${instDir}\\LingerX.exe`)).toBe(
+    "THIN-LAUNCHER-1",
+  );
+  expect(failedInstall2.files.get(pointerPath)).toBe(
+    '{"schema":1,"version":"0.2.9","dir":"app-0.2.9"}\n',
+  );
+  expect(failedInstall2.files.get(`${firstDir}\\LingerX.exe`)).toBe(
+    "NEW-VERSIONED-APP-1",
+  );
+  expect(failedInstall2.files.has(`${secondDir}\\LingerX.exe`)).toBe(false);
 });
 
 it("cleans up partial CLI wrappers and sets the NSIS error flag on FileOpen or mid-stream FileWrite failures (#2827, #3031)", () => {
-  const functions = parseNsisFunctions(script);
+  const functions = parseNsisFunctions(`${script}\n${versionedHelper}`);
   const callerBlock = compileNsisBlock(extractCliWrapperCallerBlock(script));
   const instDir = `C:\\Users\\Alice\\${"\u4e2d".repeat(140)}\\dir_100%OS%_test`;
+  const targetVersionDir = `${instDir}\\app-0.2.9`;
+  const shimSrc = `${targetVersionDir}\\resources\\launcher\\linger-cli.exe`;
   const lingerCmd = `${instDir}\\bin\\linger.cmd`;
   const lingerxCmd = `${instDir}\\bin\\lingerx.cmd`;
 
@@ -2327,6 +2532,8 @@ it("cleans up partial CLI wrappers and sets the NSIS error flag on FileOpen or m
     entryBlock: callerBlock,
     functions,
     instDir,
+    initialVars: { $TargetVersionDir: targetVersionDir },
+    initialFiles: new Map([[shimSrc, "MZ-cli-shim"]]),
   });
   expect(baseline.errorFlag).toBe(false);
   expect(baseline.fileWriteCallCount).toBe(
@@ -2339,6 +2546,8 @@ it("cleans up partial CLI wrappers and sets the NSIS error flag on FileOpen or m
     entryBlock: callerBlock,
     functions,
     instDir,
+    initialVars: { $TargetVersionDir: targetVersionDir },
+    initialFiles: new Map([[shimSrc, "MZ-cli-shim"]]),
     failFileOpenPaths: new Set([lingerCmd]),
   });
   expect(openFailLinger.errorFlag).toBe(true);
@@ -2352,6 +2561,8 @@ it("cleans up partial CLI wrappers and sets the NSIS error flag on FileOpen or m
     entryBlock: callerBlock,
     functions,
     instDir,
+    initialVars: { $TargetVersionDir: targetVersionDir },
+    initialFiles: new Map([[shimSrc, "MZ-cli-shim"]]),
     failFileOpenPaths: new Set([lingerxCmd]),
   });
   expect(openFailLingerx.errorFlag).toBe(true);
@@ -2368,6 +2579,8 @@ it("cleans up partial CLI wrappers and sets the NSIS error flag on FileOpen or m
       entryBlock: callerBlock,
       functions,
       instDir,
+      initialVars: { $TargetVersionDir: targetVersionDir },
+      initialFiles: new Map([[shimSrc, "MZ-cli-shim"]]),
       failOnFileWriteCall: failAt,
     });
     expect(writeFail.errorFlag, `linger.cmd write #${failAt} errorFlag`).toBe(
@@ -2406,6 +2619,8 @@ it("cleans up partial CLI wrappers and sets the NSIS error flag on FileOpen or m
       entryBlock: callerBlock,
       functions,
       instDir,
+      initialVars: { $TargetVersionDir: targetVersionDir },
+      initialFiles: new Map([[shimSrc, "MZ-cli-shim"]]),
       failOnFileWriteCall: failAt,
     });
     expect(
@@ -2508,12 +2723,16 @@ describe("real Windows cmd.exe CLI wrapper execution (#3031)", () => {
     );
     const probeOut = path.join(probeCwd, "probe-out.json");
 
-    const functions = parseNsisFunctions(script);
+    const functions = parseNsisFunctions(`${script}\n${versionedHelper}`);
     const callerBlock = compileNsisBlock(extractCliWrapperCallerBlock(script));
     const generated = runNsisBlockWithVfs({
       entryBlock: callerBlock,
       functions,
       instDir: "C:\\LingerX",
+      initialVars: { $TargetVersionDir: "C:\\LingerX\\app-0.2.9" },
+      initialFiles: new Map([
+        ["C:\\LingerX\\app-0.2.9\\resources\\launcher\\linger-cli.exe", "MZ"],
+      ]),
     });
     expect(generated.errorFlag).toBe(false);
     const lingerCmdContent = generated.files.get(
@@ -2525,9 +2744,48 @@ describe("real Windows cmd.exe CLI wrapper execution (#3031)", () => {
     expect(lingerCmdContent).toBe(EXPECTED_CLI_CMD_WRAPPER);
     expect(lingerxCmdContent).toBe(EXPECTED_CLI_CMD_WRAPPER);
 
+    let builtCliShimPath: string | undefined;
+    const ensureWindowsCliShim = (): string => {
+      if (builtCliShimPath && existsSync(builtCliShimPath)) {
+        return builtCliShimPath;
+      }
+      const prebuilt = path.resolve(
+        path.dirname(fileURLToPath(import.meta.url)),
+        "../../dist/computer/win32-x64/linger-cli-shim.exe",
+      );
+      if (existsSync(prebuilt)) {
+        builtCliShimPath = prebuilt;
+        return prebuilt;
+      }
+      const localDaemonDir = path.resolve(
+        path.dirname(fileURLToPath(import.meta.url)),
+        "../../../computer/local-daemon",
+      );
+      const outShim = path.join(work, "linger-cli-shim.exe");
+      const buildRes = spawnSync(
+        "go",
+        ["build", "-trimpath", "-o", outShim, "./cmd/linger-cli-shim"],
+        {
+          cwd: localDaemonDir,
+          encoding: "utf8",
+          windowsHide: true,
+        },
+      );
+      expect(
+        buildRes.status,
+        `go build ./cmd/linger-cli-shim failed: ${buildRes.stderr}`,
+      ).toBe(0);
+      builtCliShimPath = outShim;
+      return outShim;
+    };
+
     const installAt = (
       dirName: string,
-      opts: { readonly layout?: "versioned" | "flat" } = {},
+      opts: {
+        readonly layout?: "versioned" | "flat";
+        readonly currentJson?: string | null;
+        readonly versions?: readonly string[];
+      } = {},
     ) => {
       const layout = opts.layout ?? "versioned";
       const instDir = path.join(work, dirName);
@@ -2550,35 +2808,29 @@ describe("real Windows cmd.exe CLI wrapper execution (#3031)", () => {
         stageFakeDaemonExe(daemonExe);
         return { instDir, binDir, daemonExe };
       }
-      // Versioned layout: seed active app-0.2.9 plus prior rollback app-0.2.8.
-      const prevDaemonDir = path.join(
-        instDir,
-        "app-0.2.8",
-        "resources",
-        "computer",
-      );
-      const activeDaemonDir = path.join(
-        instDir,
-        "app-0.2.9",
-        "resources",
-        "computer",
-      );
-      mkdirSync(prevDaemonDir, { recursive: true });
-      mkdirSync(activeDaemonDir, { recursive: true });
-      stageFakeDaemonExe(
-        path.join(prevDaemonDir, "linger-computer-daemon.exe"),
-      );
-      const daemonExe = path.join(
-        activeDaemonDir,
-        "linger-computer-daemon.exe",
-      );
-      stageFakeDaemonExe(daemonExe);
-      writeFileSync(
-        path.join(instDir, "current.json"),
-        '{"schema":1,"version":"0.2.9","dir":"app-0.2.9"}\n',
-        "utf8",
-      );
-      return { instDir, binDir, daemonExe };
+      copyFileSync(ensureWindowsCliShim(), path.join(binDir, "linger-cli.exe"));
+      const versions = opts.versions ?? ["0.2.8", "0.2.9"];
+      let activeDaemonExe = "";
+      for (const ver of versions) {
+        const verDir = path.join(instDir, `app-${ver}`);
+        const daemonDir = path.join(verDir, "resources", "computer");
+        mkdirSync(daemonDir, { recursive: true });
+        writeFileSync(path.join(verDir, "LingerX.exe"), `MZ-app-${ver}`);
+        const daemonExe = path.join(daemonDir, "linger-computer-daemon.exe");
+        stageFakeDaemonExe(daemonExe);
+        if (ver === "0.2.9" || activeDaemonExe === "") {
+          activeDaemonExe = daemonExe;
+        }
+      }
+      if (opts.currentJson !== null) {
+        writeFileSync(
+          path.join(instDir, "current.json"),
+          opts.currentJson ??
+            '{"schema":1,"version":"0.2.9","dir":"app-0.2.9"}\n',
+          "utf8",
+        );
+      }
+      return { instDir, binDir, daemonExe: activeDaemonExe };
     };
 
     const readProbe = (): ProbeRecord => {
@@ -2982,6 +3234,71 @@ describe("real Windows cmd.exe CLI wrapper execution (#3031)", () => {
           normalizeWinPath(flatInst.daemonExe),
         );
         expect(probe.argv).toEqual(["--version", "--layout", "flat"]);
+      } finally {
+        ws.cleanup();
+      }
+    },
+  );
+
+  it.runIf(process.platform === "win32")(
+    "matches GUI launcher version selection for reformatted JSON whitespace and descending SemVer fallback without pointer (Finding 9)",
+    () => {
+      const ws = createProbeWorkspace();
+      try {
+        // 1. Valid schema 1 pointer with whitespace around colons selects 0.2.9 even when 0.2.10 exists.
+        const spacedInst = ws.installAt("dir_json_whitespace", {
+          versions: ["0.2.8", "0.2.9", "0.2.10"],
+          currentJson:
+            '{\n  "schema" : 1 ,\n  "version" : "0.2.9" ,\n  "dir" : "app-0.2.9"\n}\n',
+        });
+        const envSpaced = mergeWinEnv({
+          LINGER_TEST_PROBE_OUT: ws.probeOut,
+          PATH: `${spacedInst.binDir};${getCurrentPath()}`,
+          PATHEXT: ".COM;.EXE;.BAT;.CMD",
+        });
+        ws.clearProbe();
+        const resSpaced = ws.runCmdLine("linger --version --case spaced", {
+          env: envSpaced,
+        });
+        expect(resSpaced.status, `stderr: ${resSpaced.stderr}`).toBe(0);
+        expect(normalizeWinPath(ws.readProbe().execPath)).toBe(
+          normalizeWinPath(
+            path.join(
+              spacedInst.instDir,
+              "app-0.2.9",
+              "resources",
+              "computer",
+              "linger-computer-daemon.exe",
+            ),
+          ),
+        );
+
+        // 2. Missing current.json & no flat daemon selects highest SemVer app-0.2.10 even when created first.
+        const fallbackInst = ws.installAt("dir_semver_fallback", {
+          versions: ["0.2.10", "0.2.9"],
+          currentJson: null,
+        });
+        const envFallback = mergeWinEnv({
+          LINGER_TEST_PROBE_OUT: ws.probeOut,
+          PATH: `${fallbackInst.binDir};${getCurrentPath()}`,
+          PATHEXT: ".COM;.EXE;.BAT;.CMD",
+        });
+        ws.clearProbe();
+        const resFallback = ws.runCmdLine("linger --version --case semver", {
+          env: envFallback,
+        });
+        expect(resFallback.status, `stderr: ${resFallback.stderr}`).toBe(0);
+        expect(normalizeWinPath(ws.readProbe().execPath)).toBe(
+          normalizeWinPath(
+            path.join(
+              fallbackInst.instDir,
+              "app-0.2.10",
+              "resources",
+              "computer",
+              "linger-computer-daemon.exe",
+            ),
+          ),
+        );
       } finally {
         ws.cleanup();
       }

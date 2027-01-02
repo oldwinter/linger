@@ -958,16 +958,23 @@ right: 10px`): hidden and fully pass-through while idle, fading in on pointer
   absent, it falls back cleanly to downloading and running `setup.exe`
   (`/update /relaunch`).
   Windows versioned layout helpers (`src/main/windows-install-layout.ts`) and
-  idle startup GC (`src/main/windows-versioned-gc.ts`) detect both legacy flat
-  (`<installDir>\Linger.exe`) and versioned
-  (`<installDir>\app-<version>\Linger.exe`) NSIS installs via
+  post-boot verified startup GC (`src/main/windows-versioned-gc.ts`,
+  `src/main/windows-versioned-gc-state.ts`, `src/main/windows-startup-verdict.ts`)
+  detect both legacy flat (`<installDir>\LingerX.exe` beside
+  `Uninstall LingerX.exe`) and versioned
+  (`<installDir>\app-<version>\LingerX.exe`) NSIS installs via
   `parseWindowsInstallLayout`, keep Start Menu shortcuts (`start-menu-shortcut.ts`),
   relaunch targets, and Windows "Open at login" (`createDesktopLoginItemAdapter`)
-  pinned to the stable outer `<installDir>\Linger.exe` thin launcher, and during
-  idle `#cleanup()` directly compare outer `<installDir>\Linger.exe` SHA-256
-  against `<activeVersionDir>\resources\launcher\Linger.exe` (swapping atomically
-  when outdated and sweeping legacy flat runtime files strictly after positive
-  SHA-256 confirmation) while removing superseded `app-*` folders.
+  pinned to the stable outer `<installDir>\LingerX.exe` thin launcher, and ONLY
+  after positive startup health verification (`DesktopStartupHealthTracker`)
+  directly compare outer `<installDir>\LingerX.exe` SHA-256 against
+  `<activeVersionDir>\resources\launcher\LingerX.exe`, sync
+  `bin\linger-cli.exe` and `bin\{linger,lingerx}.cmd` with reparse containment,
+  record verified-healthy predecessors in `healthy-versions.json` (retaining
+  both recovery-protected failed directories and the last verified-healthy
+  rollback predecessor), sweep only confirmed managed `app-*` directories and
+  explicitly allowlisted legacy flat files (never unknown user files), and
+  preserve `Uninstall LingerX.exe` + legacy uninstaller compat markers.
   Staged shell update persistence and startup recovery live in
   `src/main/staged-update-store.ts` (with two-layer Windows staged digest
   helpers in `src/main/windows-staged-digest.ts` and post-exit Windows apply

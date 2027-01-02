@@ -59,6 +59,7 @@ export const daemonFileName = (target) =>
     : "linger-computer-daemon";
 
 export const winLauncherFileName = "linger-win-launcher.exe";
+export const winCliShimFileName = "linger-cli-shim.exe";
 
 export function run(command, args, options = {}) {
   return new Promise((resolve, reject) => {
@@ -127,6 +128,10 @@ async function buildSingleDaemonTarget(target, version, goParallel) {
     await buildWinLauncher(
       target,
       path.join(desktop, "dist/computer", target, winLauncherFileName),
+    );
+    await buildWinCliShim(
+      target,
+      path.join(desktop, "dist/computer", target, winCliShimFileName),
     );
   }
 }
@@ -283,6 +288,40 @@ export async function buildWinLauncher(target, outputPath) {
   ).catch((error) => {
     if (error?.code === "ENOENT") throw error;
     throw new Error(`Go build of the Windows launcher for ${target} failed`);
+  });
+}
+
+export async function buildWinCliShim(target, outputPath) {
+  const go = DAEMON_TARGETS[target];
+  if (!go || go.goos !== "windows")
+    throw new Error(
+      `Windows CLI shim requires a Windows target, got ${target}`,
+    );
+  const resolvedOutput = path.resolve(outputPath);
+  await run(
+    "go",
+    [
+      "build",
+      "-trimpath",
+      "-buildvcs=false",
+      "-ldflags",
+      "-s -w",
+      "-o",
+      resolvedOutput,
+      "./cmd/linger-cli-shim",
+    ],
+    {
+      cwd: localDaemon,
+      env: {
+        ...process.env,
+        CGO_ENABLED: "0",
+        GOOS: go.goos,
+        GOARCH: go.goarch,
+      },
+    },
+  ).catch((error) => {
+    if (error?.code === "ENOENT") throw error;
+    throw new Error(`Go build of the Windows CLI shim for ${target} failed`);
   });
 }
 

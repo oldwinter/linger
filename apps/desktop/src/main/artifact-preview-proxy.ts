@@ -14,6 +14,12 @@ import {
   recordDesktopAirgapBlocked,
 } from "./airgap-guard.js";
 import {
+  buildArtifactPreviewElectronProxyConfig,
+  buildArtifactPreviewPacScript,
+  type ArtifactPreviewElectronProxyConfig,
+  type ArtifactPreviewProxyPorts,
+} from "./artifact-preview-pac.js";
+import {
   defaultArtifactHostResolver,
   isLoopbackOrPrivateHost,
   isNonPublicIpAddress,
@@ -41,17 +47,12 @@ import {
 
 const SOCKET_IDLE_TIMEOUT_MS = 60_000;
 
-export interface ArtifactPreviewProxyPorts {
-  readonly http: number;
-  readonly https: number;
-  readonly ws: number;
-  readonly wss: number;
-}
-
-export interface ArtifactPreviewElectronProxyConfig {
-  readonly mode: "pac_script";
-  readonly pacScript: string;
-}
+export {
+  buildArtifactPreviewElectronProxyConfig,
+  buildArtifactPreviewPacScript,
+  type ArtifactPreviewElectronProxyConfig,
+  type ArtifactPreviewProxyPorts,
+};
 
 export interface ArtifactPreviewProxyOptions {
   readonly serverUrl: () => string | undefined;
@@ -74,88 +75,6 @@ export interface ArtifactPreviewProxyOptions {
   readonly upstreamTlsCa?: string | Buffer;
   /** Optional server factory override (used by tests to inject startup errors). */
   readonly createServer?: (requestListener: http.RequestListener) => Server;
-}
-
-function normalizePreviewOriginForPac(
-  previewOrigin: string | undefined,
-): string {
-  if (!previewOrigin) return "";
-  try {
-    const parsed = new URL(previewOrigin);
-    if (
-      (parsed.protocol !== "http:" && parsed.protocol !== "https:") ||
-      parsed.username ||
-      parsed.password
-    ) {
-      return "";
-    }
-    return parsed.origin.toLowerCase();
-  } catch {
-    return "";
-  }
-}
-
-/**
- * Generates an inline PAC script for an isolated Electron preview session that
- * dispatches every outbound request to its scheme-specific loopback listener:
- * `http://` -> `ports.http`, `https://` -> `ports.https`, `ws://` -> `ports.ws`,
- * `wss://` -> `ports.wss`.
- *
- * Only the active preview origin (exact scheme + host + port) returns `DIRECT`;
- * unknown schemes or runtime errors fail closed to `ports.https`. Because each
- * TCP listener encodes the exact originating URL scheme, concurrent `https://`
- * and `wss://` `CONNECT host:443` tunnels on the same host and port are
- * distinguished with zero shared state or race conditions.
- *
- * Note: Chromium's `pac_script` mode retains implicit bypass rules for literal
- * loopback and link-local hosts (`127.0.0.0/8`, `localhost`, `[::1]`,
- * `169.254.0.0/16`), so synchronous `webRequest.onBeforeRequest` policy
- * filtering (`classifyArtifactRequest`) remains the mandatory first gate for
- * literal non-public hosts, while all domains (including DNS aliases) and
- * RFC 1918 literals flow through this PAC to the scheme-pinned listeners.
- */
-export function buildArtifactPreviewPacScript(
-  ports: ArtifactPreviewProxyPorts,
-  previewOrigin?: string,
-): string {
-  const normalizedPreview = normalizePreviewOriginForPac(previewOrigin);
-  return [
-    "function FindProxyForURL(url, host) {",
-    "  try {",
-    '    var lower = String(url || "").toLowerCase();',
-    ...(normalizedPreview
-      ? [
-          `    var preview = ${JSON.stringify(normalizedPreview)};`,
-          '    if (lower === preview || lower.indexOf(preview + "/") === 0 || lower.indexOf(preview + "?") === 0 || lower.indexOf(preview + "#") === 0) {',
-          '      return "DIRECT";',
-          "    }",
-        ]
-      : []),
-    `    if (lower.indexOf("wss://") === 0) return "PROXY 127.0.0.1:${ports.wss}";`,
-    `    if (lower.indexOf("ws://") === 0) return "PROXY 127.0.0.1:${ports.ws}";`,
-    `    if (lower.indexOf("https://") === 0) return "PROXY 127.0.0.1:${ports.https}";`,
-    `    if (lower.indexOf("http://") === 0) return "PROXY 127.0.0.1:${ports.http}";`,
-    `    return "PROXY 127.0.0.1:${ports.https}";`,
-    "  } catch (e) {",
-    `    return "PROXY 127.0.0.1:${ports.https}";`,
-    "  }",
-    "}",
-  ].join("\n");
-}
-
-/**
- * Builds the Electron `session.setProxy()` configuration carrying the inline
- * scheme-routing PAC script as a self-contained `data:` URL.
- */
-export function buildArtifactPreviewElectronProxyConfig(
-  ports: ArtifactPreviewProxyPorts,
-  previewOrigin?: string,
-): ArtifactPreviewElectronProxyConfig {
-  const script = buildArtifactPreviewPacScript(ports, previewOrigin);
-  return {
-    mode: "pac_script",
-    pacScript: `data:application/x-ns-proxy-autoconfig;charset=utf-8,${encodeURIComponent(script)}`,
-  };
 }
 
 function stripHopByHopHeaders(
@@ -229,7 +148,9 @@ export class ArtifactPreviewProxy {
   #ownPortSet: ReadonlySet<number> | undefined;
   #starting: Promise<ArtifactPreviewProxyPorts> | undefined;
   #disposed = false;
+  #airgapEpoch = 0;
   readonly #activeSockets = new Set<Duplex>();
+  readonly #activeRequests = new Set<http.ClientRequest>();
 
   constructor(options: ArtifactPreviewProxyOptions) {
     this.#options = options;
@@ -299,14 +220,27 @@ export class ArtifactPreviewProxy {
     }
   }
 
-  dispose(): void {
-    this.#disposed = true;
-    this.#ports = undefined;
-    this.#ownPortSet = undefined;
+  /**
+   * Synchronously retires all in-flight route/DNS authorizations and active
+   * preview sockets/requests when Desktop Air-Gapped Mode turns ON.
+   */
+  retireActiveConnectionsForAirgap(): void {
+    this.#airgapEpoch += 1;
+    for (const req of this.#activeRequests) {
+      req.destroy(new Error("Closed by Desktop Air-Gapped Mode"));
+    }
+    this.#activeRequests.clear();
     for (const socket of this.#activeSockets) {
       socket.destroy();
     }
     this.#activeSockets.clear();
+  }
+
+  dispose(): void {
+    this.#disposed = true;
+    this.#ports = undefined;
+    this.#ownPortSet = undefined;
+    this.retireActiveConnectionsForAirgap();
     const servers = this.#servers;
     this.#servers = [];
     for (const server of servers) {
@@ -331,6 +265,7 @@ export class ArtifactPreviewProxy {
           listenerProtocol,
           ownProxyPorts: () => this.#ownPortSet,
           isDisposed: () => this.#disposed,
+          isAirgapRetired: (epoch) => this.#isAirgapRetired(epoch),
           ...(this.#options.upstreamTlsCa !== undefined
             ? { upstreamTlsCa: this.#options.upstreamTlsCa }
             : {}),
@@ -338,6 +273,7 @@ export class ArtifactPreviewProxy {
             ? { connectSocket: this.#options.connectSocket }
             : {}),
           trackSocket: (socket) => this.#trackSocket(socket),
+          trackRequest: (upstreamReq) => this.#trackRequest(upstreamReq),
           warnBlocked: (host, port, reason, method) =>
             this.#warnBlocked(host, port, reason, method),
           authorizeAndRoute: (protocol, hostname, port, method, isAborted) =>
@@ -445,6 +381,33 @@ export class ArtifactPreviewProxy {
     });
   }
 
+  #trackRequest(upstreamReq: http.ClientRequest): void {
+    if (this.#activeRequests.has(upstreamReq)) return;
+    this.#activeRequests.add(upstreamReq);
+    upstreamReq.once("close", () => {
+      this.#activeRequests.delete(upstreamReq);
+    });
+  }
+
+  #isAirgapRetired(startEpoch: number): boolean {
+    return isDesktopAirgapEnabled() || this.#airgapEpoch !== startEpoch;
+  }
+
+  #rejectAirgap(
+    protocol: ArtifactUpstreamProtocol,
+    hostname: string,
+    port: number,
+    method: string,
+  ): UpgradeRouteDecision {
+    recordDesktopAirgapBlocked(
+      "artifact_preview",
+      method,
+      `${protocol}//${formatAuthorityHost(hostname)}:${port}`,
+    );
+    this.#warnBlocked(hostname, port, "blocked_by_airgap", method);
+    return { kind: "reject", status: 403 };
+  }
+
   #warnBlocked(
     host: string,
     port: number,
@@ -513,14 +476,9 @@ export class ArtifactPreviewProxy {
     method: string,
     isAborted: () => boolean,
   ): Promise<UpgradeRouteDecision> {
-    if (isDesktopAirgapEnabled()) {
-      recordDesktopAirgapBlocked(
-        "artifact_preview",
-        method,
-        `${protocol}//${formatAuthorityHost(hostname)}:${port}`,
-      );
-      this.#warnBlocked(hostname, port, "blocked_by_airgap", method);
-      return { kind: "reject", status: 403 };
+    const startEpoch = this.#airgapEpoch;
+    if (this.#isAirgapRetired(startEpoch)) {
+      return this.#rejectAirgap(protocol, hostname, port, method);
     }
     if (matchesServerHostPort(hostname, port, this.#options.serverUrl())) {
       this.#warnBlocked(hostname, port, "main_server_origin", method);
@@ -533,6 +491,9 @@ export class ArtifactPreviewProxy {
 
     const route = await this.#resolveUpstream(protocol, hostname, port);
     if (this.#disposed || isAborted()) return { kind: "aborted" };
+    if (this.#isAirgapRetired(startEpoch)) {
+      return this.#rejectAirgap(protocol, hostname, port, method);
+    }
     if (route.kind === "error") {
       this.#warnBlocked(hostname, port, route.reason, method);
       return { kind: "reject", status: 502 };
@@ -544,6 +505,9 @@ export class ArtifactPreviewProxy {
     // enforcement to an upstream system proxy.
     const pinned = await resolveAndPinPublicHost(hostname, resolver);
     if (this.#disposed || isAborted()) return { kind: "aborted" };
+    if (this.#isAirgapRetired(startEpoch)) {
+      return this.#rejectAirgap(protocol, hostname, port, method);
+    }
     if (!pinned.ok) {
       this.#warnBlocked(hostname, port, pinned.reason, method);
       return { kind: "reject", status: 403 };
@@ -561,12 +525,14 @@ export class ArtifactPreviewProxy {
         upstreamHost: pinned.address,
         isLiteralIp: true,
         family: pinned.family,
+        airgapEpoch: startEpoch,
       };
     }
     return {
       kind: "direct",
       address: pinned.address,
       family: pinned.family,
+      airgapEpoch: startEpoch,
     };
   }
 
@@ -621,12 +587,25 @@ export class ArtifactPreviewProxy {
         writeSocketError(clientSocket, "502 Bad Gateway");
         return;
       }
-      if (this.#disposed || clientSocket.destroyed) {
+      if (
+        this.#disposed ||
+        clientSocket.destroyed ||
+        this.#isAirgapRetired(decision.airgapEpoch)
+      ) {
         upstream.destroy();
-        clientSocket.destroy();
+        if (this.#isAirgapRetired(decision.airgapEpoch)) {
+          writeSocketError(clientSocket, "403 Forbidden");
+        } else {
+          clientSocket.destroy();
+        }
         return;
       }
       this.#bridgeTunnel(clientSocket, upstream, head);
+      return;
+    }
+
+    if (this.#isAirgapRetired(decision.airgapEpoch)) {
+      writeSocketError(clientSocket, "403 Forbidden");
       return;
     }
 
@@ -652,8 +631,15 @@ export class ArtifactPreviewProxy {
     });
 
     upstream.once("connect", () => {
-      if (this.#disposed || clientSocket.destroyed) {
+      if (
+        this.#disposed ||
+        clientSocket.destroyed ||
+        this.#isAirgapRetired(decision.airgapEpoch)
+      ) {
         upstream.destroy();
+        if (this.#isAirgapRetired(decision.airgapEpoch)) {
+          writeSocketError(clientSocket, "403 Forbidden");
+        }
         return;
       }
       // Defense-in-depth: re-verify the connected socket's peer IP before
@@ -694,6 +680,7 @@ export class ArtifactPreviewProxy {
     res: ServerResponse,
     upstreamReq: http.ClientRequest,
   ): void {
+    this.#trackRequest(upstreamReq);
     upstreamReq.setTimeout(SOCKET_IDLE_TIMEOUT_MS, () => {
       upstreamReq.destroy(new Error("Upstream timeout"));
     });
@@ -717,10 +704,16 @@ export class ArtifactPreviewProxy {
     port: number,
     isLiteralIp: boolean,
     family: 4 | 6,
+    airgapEpoch: number,
     parsed: URL,
     req: IncomingMessage,
     res: ServerResponse,
   ): Promise<void> {
+    if (this.#isAirgapRetired(airgapEpoch)) {
+      res.writeHead(403, { connection: "close" });
+      res.end("Forbidden");
+      return;
+    }
     const headers = stripHopByHopHeaders(req.headers, parsed.host);
     if (route.kind === "http" || route.kind === "https") {
       const auth = proxyAuthorizationHeader(route);
@@ -801,9 +794,14 @@ export class ArtifactPreviewProxy {
       return;
     }
     this.#trackSocket(tunnelSocket);
-    if (this.#disposed || req.destroyed) {
+    if (this.#disposed || req.destroyed || this.#isAirgapRetired(airgapEpoch)) {
       tunnelSocket.destroy();
-      res.destroy();
+      if (this.#isAirgapRetired(airgapEpoch) && !res.headersSent) {
+        res.writeHead(403, { connection: "close" });
+        res.end("Forbidden");
+      } else {
+        res.destroy();
+      }
       return;
     }
     try {
@@ -895,10 +893,17 @@ export class ArtifactPreviewProxy {
         port,
         decision.isLiteralIp,
         decision.family,
+        decision.airgapEpoch,
         parsed,
         req,
         res,
       );
+      return;
+    }
+
+    if (this.#isAirgapRetired(decision.airgapEpoch)) {
+      res.writeHead(403, { connection: "close" });
+      res.end("Forbidden");
       return;
     }
 
