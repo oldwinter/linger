@@ -41,4 +41,31 @@ describe("latestPlan", () => {
       "Stop requested. The agent will not take the next step.",
     );
   });
+
+  it("coerces malformed plan.updated step content and status safely (#3813 P1-6)", () => {
+    const malformed = [
+      {
+        event: {
+          explanation: { bad: 2 },
+          steps: [
+            { content: { bad: 1 }, status: "in_progress" },
+            null,
+            { content: "Ship patch", status: { invalid: true } },
+          ],
+          type: "plan.updated",
+        },
+        event_ordinal: "1",
+        segment_id: "segment-1",
+      },
+    ] as unknown as TeamHubRuntimePresentationEventRecord[];
+
+    const steps = latestPlan(malformed);
+    expect(steps).toEqual([
+      { content: "", status: "in_progress" },
+      { content: "Ship patch", status: "pending" },
+    ]);
+    expect(planStepLabel({ bad: 1 } as unknown as "pending")).toBe(
+      "Still ahead",
+    );
+  });
 });

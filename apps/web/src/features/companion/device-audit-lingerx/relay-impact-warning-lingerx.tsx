@@ -65,17 +65,19 @@ export function useRelayImpactConfirm({
 
   const scopeKey = `${confirmEpoch}\0${relayIdsKey}`;
   const activeScopeRef = useRef<string | null>(scopeKey);
+  const seqRef = useRef(0);
+  const inFlightKeyRef = useRef<string | null>(null);
   useEffect(() => {
     activeScopeRef.current = scopeKey;
     return () => {
       activeScopeRef.current = null;
+      inFlightKeyRef.current = null;
     };
   }, [scopeKey]);
 
-  const seqRef = useRef(0);
-
   function clearPendingConfirm() {
     seqRef.current += 1;
+    inFlightKeyRef.current = null;
     setPendingConfirm(null);
   }
 
@@ -88,6 +90,11 @@ export function useRelayImpactConfirm({
     action: "disable" | "remove",
   ) {
     if (airGapped) return;
+    const requestScope = scopeKey;
+    const requestKey = `${requestScope}\0${action}\0${entry.id}`;
+    if (auditBridge && inFlightKeyRef.current === requestKey) {
+      return;
+    }
     const remainingEnabledRelays = relays.filter(
       (item) => item.enabled && item.id !== entry.id,
     ).length;
@@ -103,7 +110,6 @@ export function useRelayImpactConfirm({
     });
     const fallbackNeedsWarning =
       fallback.affectedCount > 0 || fallback.wouldLeaveNoEnabledRelays;
-    const requestScope = scopeKey;
     const seq = ++seqRef.current;
 
     if (action === "remove") {
@@ -159,12 +165,18 @@ export function useRelayImpactConfirm({
       }
     };
 
+    inFlightKeyRef.current = requestKey;
     void auditBridge
       .previewRelayImpact({ action, relayId: entry.id })
       .then((res) =>
         res.ok ? settle(res.preview, false) : settle(fallback, true),
       )
-      .catch(() => settle(fallback, true));
+      .catch(() => settle(fallback, true))
+      .finally(() => {
+        if (inFlightKeyRef.current === requestKey) {
+          inFlightKeyRef.current = null;
+        }
+      });
   }
 
   return {

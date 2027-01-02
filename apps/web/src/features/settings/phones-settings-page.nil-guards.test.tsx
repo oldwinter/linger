@@ -185,11 +185,192 @@ describe("PhonesSettingsPage Go nil-slice guards (#602)", () => {
 
     await act(async () => {
       rawPush?.(null);
+      rawPush?.({});
       await Promise.resolve();
     });
     expect(screen.getByText("Paired Desk Phone")).toBeVisible();
     expect(screen.getByTestId("desktop-tab-count-companion")).toHaveTextContent(
       "1",
     );
+  });
+
+  it("keeps tab badge synced on run()->null, survives non-function onState unsubscribe, and ignores stale getState() after push (#3813 P1-1/P1-2)", async () => {
+    const listeners: Array<(next: unknown) => void> = [];
+    const initialResolvers: Array<(value: unknown) => void> = [];
+    const staleState = {
+      addresses: { lan: [], tailscale: [] },
+      config: { advertiseMdns: true, enabled: false, port: 48210, tls: true },
+      desktopVersion: "1.0.0",
+      devices: [],
+      hostId: "host-1",
+      hostName: "Studio Mac",
+      mdnsActive: false,
+      running: false,
+      shortFingerprint: "AABB",
+      tlsFingerprint: "AA:BB",
+    };
+    const activeState = {
+      ...staleState,
+      addresses: { lan: ["192.168.1.20"], tailscale: [] },
+      config: { advertiseMdns: true, enabled: true, port: 48210, tls: true },
+      devices: [
+        {
+          activeConnections: 1,
+          activeSse: true,
+          createdAt: "2026-12-01T00:00:00Z",
+          deviceId: "dev-qa-1",
+          deviceName: "QA Synthetic iPhone",
+          lastSeenAt: "2026-12-02T00:00:00Z",
+          platform: "ios",
+          sessionMode: "dedicated",
+        },
+      ],
+      listenPort: 48210,
+      mdnsActive: true,
+      reachableUrls: ["https://192.168.1.20:48210"],
+      running: true,
+    };
+
+    defineGlobalProperty(window, "lingerDesktop", {
+      value: {
+        mobileCompanion: {
+          getState: vi.fn(
+            () =>
+              new Promise((resolve) => {
+                initialResolvers.push(resolve);
+              }),
+          ),
+          onState: vi.fn((cb: (next: unknown) => void) => {
+            listeners.push(cb);
+            return undefined;
+          }),
+          openWindow: vi.fn(async () => undefined),
+          run: vi.fn(async () => null),
+        },
+      },
+    });
+
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on("GET", "/v0/me/phones", () => ({ items: [] }));
+    runtime.server.on("GET", "/v0/mobile/relays", () => ({
+      items: [],
+      links_off: false,
+    }));
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    const { unmount } = render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <PhonesSettingsPage />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    await act(async () => {
+      for (const listener of listeners) {
+        listener({});
+        listener(activeState);
+      }
+      await Promise.resolve();
+    });
+    expect(screen.getByText("QA Synthetic iPhone")).toBeVisible();
+    expect(screen.getByTestId("desktop-tab-count-companion")).toHaveTextContent(
+      "1",
+    );
+
+    // Late stale getState() must not overwrite the fresher pushed state or badge.
+    await act(async () => {
+      for (const resolve of initialResolvers) {
+        resolve(staleState);
+      }
+      await Promise.resolve();
+    });
+    expect(screen.getByText("QA Synthetic iPhone")).toBeVisible();
+    expect(screen.getByTestId("desktop-tab-count-companion")).toHaveTextContent(
+      "1",
+    );
+
+    // run() -> null must preserve paired gateway + tab badge and show sanitized error.
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Open Pairing" }));
+      await Promise.resolve();
+    });
+    expect(screen.getByText("QA Synthetic iPhone")).toBeVisible();
+    expect(screen.getByTestId("desktop-tab-count-companion")).toHaveTextContent(
+      "1",
+    );
+    expect(
+      screen.getByText("Could not load Mobile Companion status."),
+    ).toBeVisible();
+
+    expect(() => unmount()).not.toThrow();
+  });
+
+  it("surfaces sanitized error feedback when approving a pending phone fails (#3813 P2/P3)", async () => {
+    defineGlobalProperty(window, "lingerDesktop", { value: undefined });
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on("GET", "/v0/session", () => ({
+      account_id: runtime.seed.identity.account.id,
+      created_at: "2026-10-15T00:00:00Z",
+      expires_at: "2026-10-16T00:00:00Z",
+      id: "session-test",
+      identity: runtime.seed.identity,
+      mobile_enabled: true,
+    }));
+    runtime.server.on("GET", "/v0/me/phones", () => ({
+      items: [
+        {
+          confirmation_code: "123456",
+          connected: false,
+          id: "phone-pending-1",
+          name: "Pending Phone",
+          paired_at: "2026-10-15T00:00:00Z",
+          platform: "ios",
+          push_enabled: false,
+          status: "pending",
+        },
+      ],
+    }));
+    runtime.server.on("GET", "/v0/mobile/relays", () => ({
+      items: [],
+      links_off: false,
+    }));
+    runtime.server.on("POST", "/v0/me/phones/{phoneId}/approve", () =>
+      Response.json(
+        {
+          error: {
+            code: "INTERNAL",
+            message:
+              "EACCES: open '/Users/qa-user/.lingerx/phones.db' permission denied",
+          },
+        },
+        { status: 500 },
+      ),
+    );
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <PhonesSettingsPage />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    const approveButton = await screen.findByRole("button", {
+      name: /Approve Pending Phone/i,
+    });
+    fireEvent.click(approveButton);
+
+    const alert = await screen.findByRole("alert");
+    expect(alert).toBeVisible();
+    expect(alert.textContent).not.toContain("/Users/qa-user");
+    expect(alert.textContent).not.toContain("phones.db");
   });
 });

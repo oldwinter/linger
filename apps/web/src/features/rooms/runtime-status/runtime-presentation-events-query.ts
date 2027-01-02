@@ -3,10 +3,16 @@ import { queryOptions } from "@tanstack/react-query";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 import type {
+  TeamHubRuntimeExecutionFailure,
   TeamHubRuntimePresentationEventPage,
   TeamHubRuntimePresentationEventRecord,
 } from "@/features/teamhub/teamhub-types";
-import { isPlainRecord, safeString } from "@/lib/payload-records";
+import {
+  isPlainRecord,
+  nonEmptyString,
+  safeString,
+  safeStringArray,
+} from "@/lib/payload-records";
 import { roomRuntimePresentationEventsQueryKey } from "../room-queries";
 
 type SequenceErrorReason =
@@ -47,12 +53,167 @@ function normalizeActivityContentBlocks(raw: unknown) {
   return blocks;
 }
 
-/** Sanitizes runtime presentation activity blocks at ingest so malformed content never reaches React or command parsers. */
+type PlanStepStatus = "canceled" | "completed" | "in_progress" | "pending";
+type StoppedOutcome = "canceled" | "completed" | "failed";
+type ActiveStatus = "queued" | "thinking" | "waiting_background" | "working";
+
+const VALID_PLAN_STEP_STATUSES = new Set<PlanStepStatus>([
+  "canceled",
+  "completed",
+  "in_progress",
+  "pending",
+]);
+const VALID_STOPPED_OUTCOMES = new Set<StoppedOutcome>([
+  "canceled",
+  "completed",
+  "failed",
+]);
+const VALID_ACTIVE_STATUSES = new Set<ActiveStatus>([
+  "queued",
+  "thinking",
+  "waiting_background",
+  "working",
+]);
+const FAILURE_STRING_FIELDS = [
+  "runtime_type",
+  "runtime_version",
+  "detail",
+  "quota_resets_at",
+  "profile_id",
+  "account_email",
+  "executable_override",
+  "executable_override_source",
+  "message",
+  "reason",
+  "summary",
+] as const;
+
+function normalizeExecutionFailure(
+  raw: unknown,
+): TeamHubRuntimeExecutionFailure | undefined {
+  if (!isPlainRecord(raw)) return undefined;
+  const code =
+    typeof raw.code === "string" && raw.code.trim().length > 0
+      ? raw.code
+      : "unclassified";
+  const normalized: Record<string, unknown> = { code };
+  for (const key of FAILURE_STRING_FIELDS) {
+    if (typeof raw[key] === "string") {
+      normalized[key] = raw[key];
+    }
+  }
+  if (isPlainRecord(raw.mcp_diagnosis)) {
+    normalized.mcp_diagnosis = raw.mcp_diagnosis;
+  }
+  return normalized as unknown as TeamHubRuntimeExecutionFailure;
+}
+
+function normalizeStatusChangedEvent(
+  event: Record<string, unknown>,
+): TeamHubRuntimePresentationEventRecord["event"] {
+  if (event.status === "stopped") {
+    const outcome: StoppedOutcome =
+      typeof event.outcome === "string" &&
+      VALID_STOPPED_OUTCOMES.has(event.outcome as StoppedOutcome)
+        ? (event.outcome as StoppedOutcome)
+        : "failed";
+    const failure = normalizeExecutionFailure(event.failure);
+    const unconfirmedInputIds =
+      event.unconfirmed_input_ids !== undefined
+        ? safeStringArray(event.unconfirmed_input_ids)
+        : undefined;
+    const next: Record<string, unknown> = {
+      ...event,
+      type: "status.changed",
+      status: "stopped",
+      outcome,
+    };
+    if (failure !== undefined) {
+      next.failure = failure;
+    } else {
+      delete next.failure;
+    }
+    if (unconfirmedInputIds !== undefined) {
+      next.unconfirmed_input_ids = unconfirmedInputIds;
+    } else {
+      delete next.unconfirmed_input_ids;
+    }
+    return next as TeamHubRuntimePresentationEventRecord["event"];
+  }
+  const status: ActiveStatus =
+    typeof event.status === "string" &&
+    VALID_ACTIVE_STATUSES.has(event.status as ActiveStatus)
+      ? (event.status as ActiveStatus)
+      : "working";
+  const next: Record<string, unknown> = {
+    ...event,
+    type: "status.changed",
+    status,
+  };
+  if (event.stage === "loading_local_model" || event.stage === "yielded") {
+    next.stage = event.stage;
+  } else {
+    delete next.stage;
+  }
+  if (
+    typeof event.queue_ahead === "number" &&
+    Number.isFinite(event.queue_ahead)
+  ) {
+    next.queue_ahead = event.queue_ahead;
+  } else {
+    delete next.queue_ahead;
+  }
+  if (typeof event.title === "string") {
+    next.title = event.title;
+  } else {
+    delete next.title;
+  }
+  return next as TeamHubRuntimePresentationEventRecord["event"];
+}
+
+function normalizePlanSteps(
+  raw: unknown,
+): Array<{ content: string; status: PlanStepStatus }> {
+  if (!Array.isArray(raw)) return [];
+  const steps: Array<{ content: string; status: PlanStepStatus }> = [];
+  for (const item of raw) {
+    if (!isPlainRecord(item)) continue;
+    const status: PlanStepStatus =
+      typeof item.status === "string" &&
+      VALID_PLAN_STEP_STATUSES.has(item.status as PlanStepStatus)
+        ? (item.status as PlanStepStatus)
+        : "pending";
+    steps.push({
+      content: safeString(item.content),
+      status,
+    });
+  }
+  return steps;
+}
+
+/** Sanitizes runtime presentation events at ingest so malformed content, failure details, or plan steps never reach React or parsers. */
 export function normalizeRuntimePresentationEventRecord(
   record: TeamHubRuntimePresentationEventRecord,
 ): TeamHubRuntimePresentationEventRecord {
   const event = record?.event;
   if (!isPlainRecord(event)) return record;
+  if (event.type === "status.changed") {
+    return {
+      ...record,
+      event: normalizeStatusChangedEvent(event),
+    };
+  }
+  if (event.type === "plan.updated") {
+    const explanation = nonEmptyString(event.explanation);
+    return {
+      ...record,
+      event: {
+        type: "plan.updated",
+        ...(explanation !== null ? { explanation } : {}),
+        steps: normalizePlanSteps(event.steps),
+      },
+    };
+  }
   if (event.type === "activity.started") {
     return {
       ...record,

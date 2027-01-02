@@ -377,4 +377,50 @@ describe("runtimeRunTriggerLabel & formatRuntimeFailureDiagnostics", () => {
       }),
     ).toContain("LINGER_ANTIGRAVITY_PATH");
   });
+
+  it("handles non-string failure detail, code, and timestamps without throwing (#3813 P1-4)", () => {
+    const badObject = { toString: null } as unknown as string;
+    expect(
+      runtimeFailureMessage(translate, {
+        code: "model_not_offered",
+        detail: { bad: 1 } as unknown as string,
+      }),
+    ).toBe(translate(m.failureModelNotOffered));
+    expect(
+      runtimeFailureReason(translate, {
+        code: badObject as unknown as "unclassified",
+        detail: badObject,
+      }),
+    ).toBeUndefined();
+    expect(
+      runtimeFailureDiagnostic({
+        code: badObject as unknown as "unclassified",
+        runtime_type: badObject as unknown as "codex",
+        runtime_version: badObject,
+      }),
+    ).toBeUndefined();
+    expect(formatQuotaResetRemaining(badObject, translate)).toBeUndefined();
+    expect(
+      runtimeExecutableOverrideHint(translate, {
+        executable_override: badObject,
+        executable_override_source: "env",
+        runtime_type: badObject as unknown as "codex",
+      }),
+    ).toBeUndefined();
+    expect(
+      formatRuntimeFailureDiagnostics({
+        failure: {
+          account_email: badObject,
+          code: "model_not_offered",
+          detail: { bad: 1 } as unknown as string,
+          executable_override: badObject,
+          profile_id: badObject,
+          quota_resets_at: badObject,
+        },
+        latestActivity: badObject,
+        runId: "run-bad",
+        stopReason: badObject,
+      }),
+    ).toBe("Run ID: run-bad\nDiagnostic: model_not_offered");
+  });
 });

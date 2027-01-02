@@ -1,4 +1,5 @@
 import type { TeamHubRuntimePresentationEventRecord } from "@/features/teamhub/teamhub-types";
+import { isPlainRecord, safeString } from "@/lib/payload-records";
 
 export interface SteerPlanStep {
   content: string;
@@ -12,6 +13,20 @@ const stepLabel: Record<SteerPlanStep["status"], string> = {
   pending: "Still ahead",
 };
 
+const validStepStatuses = new Set<SteerPlanStep["status"]>([
+  "canceled",
+  "completed",
+  "in_progress",
+  "pending",
+]);
+
+function normalizePlanStepStatus(value: unknown): SteerPlanStep["status"] {
+  return typeof value === "string" &&
+    validStepStatuses.has(value as SteerPlanStep["status"])
+    ? (value as SteerPlanStep["status"])
+    : "pending";
+}
+
 export function steerRunPath(tenantId: string, roomId: string) {
   return `/t/${encodeURIComponent(tenantId)}/rooms/${encodeURIComponent(roomId)}/steer`;
 }
@@ -21,18 +36,27 @@ export function latestPlan(
   records: readonly TeamHubRuntimePresentationEventRecord[],
 ): SteerPlanStep[] {
   let steps: SteerPlanStep[] = [];
+  if (!Array.isArray(records)) return steps;
   for (const record of records) {
+    if (!record || !isPlainRecord(record.event)) continue;
     if (record.event.type !== "plan.updated") continue;
-    steps = record.event.steps.map((step) => ({
-      content: step.content,
-      status: step.status,
-    }));
+    const rawSteps: readonly unknown[] = Array.isArray(record.event.steps)
+      ? record.event.steps
+      : [];
+    steps = rawSteps
+      .filter((step): step is Record<string, unknown> => isPlainRecord(step))
+      .map((step) => ({
+        content: safeString(step.content),
+        status: normalizePlanStepStatus(step.status),
+      }));
   }
   return steps;
 }
 
 export function planStepLabel(status: SteerPlanStep["status"]) {
-  return stepLabel[status];
+  return typeof status === "string" && Object.hasOwn(stepLabel, status)
+    ? stepLabel[status]
+    : stepLabel.pending;
 }
 
 export function stopResultCopy(

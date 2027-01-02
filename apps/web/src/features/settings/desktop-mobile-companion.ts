@@ -210,6 +210,21 @@ function normalizeCompanionPairingOutcome(
   };
 }
 
+/**
+ * Validates that a raw Desktop IPC payload represents a genuine Mobile Companion
+ * state snapshot rather than null, a primitive, or an empty/unrecognized object.
+ */
+export function parseDesktopMobileCompanionState(
+  raw: unknown,
+): DesktopMobileCompanionState | null {
+  if (!isPlainRecord(raw)) return null;
+  const hasRunning = typeof raw.running === "boolean";
+  const hasConfigEnabled =
+    isPlainRecord(raw.config) && typeof raw.config.enabled === "boolean";
+  if (!hasRunning && !hasConfigEnabled) return null;
+  return normalizeDesktopMobileCompanionState(raw);
+}
+
 /** Returns the Electron desktop Mobile Companion bridge when running in LingerX Desktop. */
 export function desktopMobileCompanion():
   | DesktopMobileCompanionBridge
@@ -232,15 +247,36 @@ export function desktopMobileCompanion():
   if (cached) return cached;
 
   const wrapped: DesktopMobileCompanionBridge = {
-    getState: async () =>
-      normalizeDesktopMobileCompanionState(await candidate.getState()),
-    onState: (callback) =>
-      candidate.onState((rawNext) => {
-        if (!isPlainRecord(rawNext)) return;
-        callback(normalizeDesktopMobileCompanionState(rawNext));
-      }),
-    run: async (command) =>
-      normalizeDesktopMobileCompanionState(await candidate.run(command)),
+    getState: async () => {
+      const parsed = parseDesktopMobileCompanionState(
+        await candidate.getState(),
+      );
+      if (!parsed) {
+        throw new TypeError("Invalid Mobile Companion state snapshot");
+      }
+      return parsed;
+    },
+    onState: (callback) => {
+      const rawUnsub: unknown = candidate.onState((rawNext) => {
+        const parsed = parseDesktopMobileCompanionState(rawNext);
+        if (!parsed) return;
+        callback(parsed);
+      });
+      return () => {
+        if (typeof rawUnsub === "function") {
+          (rawUnsub as () => void)();
+        }
+      };
+    },
+    run: async (command) => {
+      const parsed = parseDesktopMobileCompanionState(
+        await candidate.run(command),
+      );
+      if (!parsed) {
+        throw new TypeError("Invalid Mobile Companion state snapshot");
+      }
+      return parsed;
+    },
     openWindow: () =>
       typeof candidate.openWindow === "function"
         ? candidate.openWindow()

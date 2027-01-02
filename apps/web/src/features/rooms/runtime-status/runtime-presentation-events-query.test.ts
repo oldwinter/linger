@@ -168,6 +168,67 @@ describe("Runtime presentation event query", () => {
       expect(previous.items).toEqual([statusRecord("1")]);
     },
   );
+
+  it("normalizes malformed status.changed failure objects and plan.updated steps at query ingest (#3813 P1-4/P1-6)", async () => {
+    const { client, server } = createTestTeamHubRuntime();
+    server.on("GET", EVENTS_PATH, () => ({
+      has_more: false,
+      items: [
+        {
+          event: {
+            explanation: { bad: 2 },
+            steps: [
+              { content: { bad: 1 }, status: "in_progress" },
+              null,
+              { content: "Real step", status: { weird: true } },
+            ],
+            type: "plan.updated",
+          },
+          event_ordinal: "1",
+          segment_id: "segment-1",
+        },
+        {
+          event: {
+            failure: {
+              code: "model_not_offered",
+              detail: { bad: 1 },
+              message: { bad: 3 },
+              runtime_type: "codex",
+            },
+            outcome: "failed",
+            status: "stopped",
+            type: "status.changed",
+          },
+          event_ordinal: "2",
+          segment_id: "segment-1",
+        },
+      ],
+      published_through_ordinal: "2",
+    }));
+
+    const result = await collectRuntimePresentationEvents(
+      client,
+      "room-1",
+      "run-status-1",
+    );
+
+    expect(result.items[0]?.event).toEqual({
+      steps: [
+        { content: "", status: "in_progress" },
+        { content: "Real step", status: "pending" },
+      ],
+      type: "plan.updated",
+    });
+    expect(result.items[1]?.event).toEqual({
+      failure: {
+        code: "model_not_offered",
+        runtime_type: "codex",
+      },
+      outcome: "failed",
+      status: "stopped",
+      type: "status.changed",
+    });
+  });
 });
 
 const EVENTS_PATH =
