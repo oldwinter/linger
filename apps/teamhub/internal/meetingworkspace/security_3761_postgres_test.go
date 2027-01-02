@@ -257,13 +257,25 @@ func TestSecurity3761P1_2BStaleAndNonCreatorRecordingNeverLocksRetentionOrCreato
 		},
 	})
 
-	// 1. Bob starts an uncompleted (complete:false) segment directly on Alice's dont_save capture AND
-	// another uncompleted segment on Bob's meeting referencing Alice's capture as continuation source.
+	// 1. Non-creator Bob is rejected with ErrForbidden when attempting to start
+	// a segment directly on Alice's dont_save capture, while a legacy non-creator
+	// recording row plus a cross-meeting reference on Bob's own capture still
+	// never block Alice's dont_save cleanup.
 	if _, err := svc.ResumeMeetingCapture(ctx, ResumeCaptureInput{
 		AccountID: bobAcc, TenantID: tenantID, OwnerActorID: bobAct, MeetingID: capDontSav,
 		IdempotencyKey: "sec3761-2b-bob-sabotage-direct", Complete: false,
-	}); err != nil {
-		t.Fatalf("Bob direct resume start: %v", err)
+	}); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("non-creator Bob direct resume start expected ErrForbidden, got %v", err)
+	}
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO meeting_capture_segments(
+			id, tenant_id, owner_actor_id, meeting_capture_session_id, segment_index,
+			status, timeline_offset_ms, duration_ms, transcript_segments, started_at, updated_at
+		) VALUES (
+			'mcseg_legacy_2b_ds', $1, $2, $3, 1, 'recording', 60000, 0, '[]'::jsonb, $4, $4
+		)
+	`, tenantID, bobAct, capDontSav, now); err != nil {
+		t.Fatal(err)
 	}
 	if _, err := svc.ResumeMeetingCapture(ctx, ResumeCaptureInput{
 		AccountID: bobAcc, TenantID: tenantID, OwnerActorID: bobAct, MeetingID: capBobMain,
@@ -313,24 +325,40 @@ func TestSecurity3761P1_2BStaleAndNonCreatorRecordingNeverLocksRetentionOrCreato
 		t.Fatalf("P1-2B VIOLATION: expired creator recording segment permanently blocked dont_save sweep (report=%+v)", rep2)
 	}
 
-	// 3. Bob starts complete:false on Carol's forever meeting -> Carol is NOT locked out of ResumeMeetingCapture or RetranscribeMeeting!
+	// 3. Non-creator Bob is rejected with ErrForbidden on Carol's forever meeting,
+	// AND legacy non-creator recording rows still never lock creator Carol out of
+	// RetranscribeMeeting or ResumeMeetingCapture!
 	if _, err := svc.ResumeMeetingCapture(ctx, ResumeCaptureInput{
 		AccountID: bobAcc, TenantID: tenantID, OwnerActorID: bobAct, MeetingID: capForever,
 		IdempotencyKey: "sec3761-2b-bob-lock-carol-1", Complete: false,
-	}); err != nil {
+	}); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("non-creator Bob resume on Carol meeting expected ErrForbidden, got %v", err)
+	}
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO meeting_capture_segments(
+			id, tenant_id, owner_actor_id, meeting_capture_session_id, segment_index,
+			status, timeline_offset_ms, duration_ms, transcript_segments, started_at, updated_at
+		) VALUES (
+			'mcseg_legacy_2b_carol_1', $1, $2, $3, 1, 'recording', 60000, 0, '[]'::jsonb, $4, $4
+		)
+	`, tenantID, bobAct, capForever, now); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := svc.RetranscribeMeeting(ctx, RetranscribeMeetingInput{
 		AccountID: carolAcc, TenantID: tenantID, OwnerActorID: carolAct, MeetingID: capForever,
 		ConfirmReplaceTranscript: true, IdempotencyKey: "sec3761-2b-carol-retranscribe",
 	}); err != nil {
-		t.Fatalf("P1-2B VIOLATION: Bob uncompleted segment locked creator Carol out of RetranscribeMeeting: %v", err)
+		t.Fatalf("P1-2B VIOLATION: legacy non-creator segment locked creator Carol out of RetranscribeMeeting: %v", err)
 	}
 
-	if _, err := svc.ResumeMeetingCapture(ctx, ResumeCaptureInput{
-		AccountID: bobAcc, TenantID: tenantID, OwnerActorID: bobAct, MeetingID: capForever,
-		IdempotencyKey: "sec3761-2b-bob-lock-carol-2", Complete: false,
-	}); err != nil {
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO meeting_capture_segments(
+			id, tenant_id, owner_actor_id, meeting_capture_session_id, segment_index,
+			status, timeline_offset_ms, duration_ms, transcript_segments, started_at, updated_at
+		) VALUES (
+			'mcseg_legacy_2b_carol_2', $1, $2, $3, 1, 'recording', 60000, 0, '[]'::jsonb, $4, $4
+		)
+	`, tenantID, bobAct, capForever, now); err != nil {
 		t.Fatal(err)
 	}
 	carolRes, err := svc.ResumeMeetingCapture(ctx, ResumeCaptureInput{
@@ -339,7 +367,7 @@ func TestSecurity3761P1_2BStaleAndNonCreatorRecordingNeverLocksRetentionOrCreato
 		Audio: ContinuationAudioMetadata{DocumentVersionID: "dver_2b_carol_s1", DurationMS: 15_000},
 	})
 	if err != nil || carolRes.Segment.SegmentIndex != 1 {
-		t.Fatalf("P1-2B VIOLATION: Bob uncompleted segment locked creator Carol out of ResumeMeetingCapture: res=%+v err=%v", carolRes, err)
+		t.Fatalf("P1-2B VIOLATION: legacy non-creator segment locked creator Carol out of ResumeMeetingCapture: res=%+v err=%v", carolRes, err)
 	}
 }
 

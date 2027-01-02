@@ -492,7 +492,8 @@ func (m *HLSMaterializer) joinSegments(
 		return err
 	}
 	if output, commandErr := runBoundedCombinedOutput(ctx, materializationTimeout, ffmpeg,
-		"-hide_banner", "-loglevel", "error", "-y",
+		"-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+		"-protocol_whitelist", "file",
 		"-f", inputFormat, "-i", transportPath,
 		"-map", "0:a:0", "-c:a", "copy", "-movflags", "+faststart", outputPath,
 	); commandErr != nil {
@@ -546,8 +547,9 @@ func (m *HLSMaterializer) excludeMediaRanges(ctx context.Context, inputPath, tem
 		return "", err
 	}
 	if output, commandErr := runBoundedCombinedOutput(ctx, materializationTimeout, ffmpeg,
-		"-hide_banner", "-loglevel", "error", "-y",
-		"-i", inputPath, "-map", "0:a:0", "-c:a", "copy", "-bsf:a", bitstream,
+		"-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+		"-protocol_whitelist", "file", "-enable_drefs", "0", "-use_absolute_path", "0",
+		"-f", "mov", "-i", inputPath, "-map", "0:a:0", "-c:a", "copy", "-bsf:a", bitstream,
 		"-movflags", "+faststart", outputPath,
 	); commandErr != nil {
 		return "", fmt.Errorf("exclude Voice media audio: %w: %s", commandErr, strings.TrimSpace(string(output)))
@@ -572,8 +574,9 @@ func (m *HLSMaterializer) trimToRange(
 		return "", err
 	}
 	if output, commandErr := runBoundedCombinedOutput(ctx, materializationTimeout, ffmpeg,
-		"-hide_banner", "-loglevel", "error", "-y",
-		"-ss", fmt.Sprintf("%.3f", float64(startMS)/1000),
+		"-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+		"-protocol_whitelist", "file", "-enable_drefs", "0", "-use_absolute_path", "0",
+		"-f", "mov", "-ss", fmt.Sprintf("%.3f", float64(startMS)/1000),
 		"-i", joinedPath, "-t", fmt.Sprintf("%.3f", float64(durationMS)/1000),
 		"-map", "0:a:0", "-c:a", "copy", "-movflags", "+faststart", outputPath,
 	); commandErr != nil {
@@ -809,7 +812,8 @@ func (m *HLSMaterializer) probe(ctx context.Context, file string) (int64, error)
 		return 0, err
 	}
 	output, stderr, err := runBoundedStdout(ctx, voiceMediaProbeTimeout, maxFFprobeOutputBytes+1, ffprobe,
-		"-v", "error", "-show_entries", "format=duration:stream=codec_type",
+		"-v", "error", "-protocol_whitelist", "file", "-f", "mov",
+		"-show_entries", "format=duration:stream=codec_type",
 		"-of", "json", file,
 	)
 	if err != nil {

@@ -1557,6 +1557,43 @@ SELECT EXISTS (
       AND status IN ('recording', 'finalizing')
 )::boolean;
 
+-- name: CheckContinuationCaptureCreatesCycle :one
+-- Walks existing continuation links starting from target_capture_session_id
+-- (bounded to 64 hops with cycle detection) to reject self-loops, 2-cycles
+-- (A <-> B), and multi-hop cycles (A -> B -> C -> A) fail-closed before
+-- inserting or completing a continuation link.
+WITH RECURSIVE chain(capture_id, depth, visited) AS (
+    SELECT
+        sqlc.arg(target_capture_session_id)::text,
+        0::integer,
+        ARRAY[sqlc.arg(target_capture_session_id)::text]::text[]
+    UNION ALL
+    SELECT
+        seg.continuation_capture_session_id,
+        chain.depth + 1,
+        chain.visited || seg.continuation_capture_session_id
+    FROM chain
+    JOIN public.meeting_capture_segments seg
+      ON seg.tenant_id = sqlc.arg(tenant_id)::text
+     AND seg.meeting_capture_session_id = chain.capture_id
+     AND seg.continuation_capture_session_id IS NOT NULL
+    WHERE chain.depth < 64
+      AND NOT (seg.continuation_capture_session_id = ANY(chain.visited))
+)
+SELECT (
+    sqlc.arg(source_capture_session_id)::text = sqlc.arg(target_capture_session_id)::text
+    OR EXISTS (
+        SELECT 1
+        FROM chain
+        WHERE chain.capture_id = sqlc.arg(source_capture_session_id)::text
+    )
+    OR EXISTS (
+        SELECT 1
+        FROM chain
+        WHERE chain.depth >= 64
+    )
+)::boolean AS creates_cycle;
+
 -- name: ResolveAuthorizedContinuationCaptureAudio :one
 -- Resolves immutable server-owned audio metadata exclusively from an authorized,
 -- finalized continuation capture_sessions row in the same tenant and room.
@@ -2663,13 +2700,23 @@ WHERE meeting_capture_session_id = sqlc.arg(capture_session_id)::text
 -- name: MarkLinkedContinuationSegmentsAudioDeleted :exec
 -- Syncs finalized continuation segment links pointing at an independent
 -- continuation capture once that capture's own retention sweep deletes its audio.
-UPDATE public.meeting_capture_segments
-SET audio_deleted_at = sqlc.arg(deleted_at)::timestamptz,
-    updated_at = clock_timestamp()
-WHERE tenant_id = sqlc.arg(tenant_id)::text
-  AND continuation_capture_session_id = sqlc.arg(continuation_capture_session_id)::text
-  AND status NOT IN ('recording', 'finalizing')
-  AND audio_deleted_at IS NULL;
+-- Locks target rows in deterministic id order and preserves updated_at so
+-- external retention propagation never deadlocks or invalidates another
+-- capture's segment mutation snapshot.
+WITH locked_links AS (
+    SELECT id
+    FROM public.meeting_capture_segments
+    WHERE tenant_id = sqlc.arg(tenant_id)::text
+      AND continuation_capture_session_id = sqlc.arg(continuation_capture_session_id)::text
+      AND status NOT IN ('recording', 'finalizing')
+      AND audio_deleted_at IS NULL
+    ORDER BY id ASC
+    FOR UPDATE
+)
+UPDATE public.meeting_capture_segments seg
+SET audio_deleted_at = sqlc.arg(deleted_at)::timestamptz
+FROM locked_links
+WHERE seg.id = locked_links.id;
 
 -- name: RecordCaptureAudioDeletionFailure :exec
 -- Persists an honest failure state, backoff retry timestamp, and partial
