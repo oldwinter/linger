@@ -25,6 +25,7 @@ import {
   parseCliArgs,
   parseJsonStrict,
   pruneFileSizeBaseline,
+  resolveCiPrBaseRef,
   runCli,
   updateFileSizeBaseline,
   validateBaseline,
@@ -1441,16 +1442,143 @@ describe("file-size-ratchet fixture enforcement", () => {
     ).toBe(1);
     expect(badBaseRun.stderr).toContain("Failed to resolve git merge-base");
   });
+
+  it("resolves CI PR base refs from GITHUB_BASE_REF across origin, fork, shallow merge-commit, and local fallbacks", () => {
+    const repo = makeTempDir("file-size-ratchet-ci-base-");
+    const baselinePath = path.join(repo, "baseline.json");
+    runIsolatedGit(repo, ["init", "-q", "-b", "main"]);
+    runIsolatedGit(repo, ["config", "user.name", "Test"]);
+    runIsolatedGit(repo, ["config", "user.email", "test@example.invalid"]);
+
+    writeRepoFile(repo, "apps/web/src/base.ts", makeLines(20));
+    writeBaseline(baselinePath, {});
+    runIsolatedGit(repo, ["add", "."]);
+    runIsolatedGit(repo, ["commit", "-q", "-m", "chore: initial upstream"]);
+    const upstreamSha = runIsolatedGit(repo, ["rev-parse", "HEAD"]).trim();
+
+    // Advance main with an untouched drifted file (> 500 LOC) to simulate concurrent main merge.
+    writeRepoFile(repo, "apps/web/src/untouched-drift.ts", makeLines(520));
+    runIsolatedGit(repo, ["add", "."]);
+    runIsolatedGit(repo, ["commit", "-q", "-m", "feat: concurrent main drift"]);
+    const forkMainSha = runIsolatedGit(repo, ["rev-parse", "HEAD"]).trim();
+
+    // PR branch touches only a clean file.
+    runIsolatedGit(repo, ["checkout", "-q", "-b", "feat/pr"]);
+    writeRepoFile(repo, "apps/web/src/clean-pr.ts", makeLines(30));
+    runIsolatedGit(repo, ["add", "."]);
+    runIsolatedGit(repo, ["commit", "-q", "-m", "feat: clean pr file"]);
+
+    // 1) Unset GITHUB_BASE_REF -> null (strict full-repo mode fails on untouched drift).
+    expect(resolveCiPrBaseRef(repo, {})).toBeNull();
+    expect(resolveCiPrBaseRef(repo, { GITHUB_BASE_REF: "   " })).toBeNull();
+    expect(() =>
+      resolveCiPrBaseRef(repo, { GITHUB_BASE_REF: "--upload-pack=evil" }),
+    ).toThrow(/Invalid GITHUB_BASE_REF/);
+
+    // 2) Local branch fallback when no remote refs exist.
+    expect(resolveCiPrBaseRef(repo, { GITHUB_BASE_REF: "main" })).toBe(
+      "refs/heads/main",
+    );
+
+    // 3) Unresolvable GITHUB_BASE_REF returns null (fail-closed into strict mode).
+    expect(
+      resolveCiPrBaseRef(repo, { GITHUB_BASE_REF: "nonexistent-branch" }),
+    ).toBeNull();
+
+    // 4) origin/main present (standard GitHub Actions checkout) -> resolves origin/main.
+    runIsolatedGit(repo, [
+      "update-ref",
+      "refs/remotes/origin/main",
+      forkMainSha,
+    ]);
+    const originResolved = resolveCiPrBaseRef(repo, {
+      GITHUB_BASE_REF: "main",
+    });
+    expect(originResolved).toBe("origin/main");
+
+    // Live-test pattern under GITHUB_BASE_REF=main: untouched drift warns and passes,
+    // while PR-touched overage still fails.
+    const prPass = checkFileSizeRatchet({
+      rootDir: repo,
+      baselinePath,
+      base: originResolved ?? undefined,
+    });
+    expect(prPass.ok).toBe(true);
+    expect(prPass.scopeMode).toBe("pr-touched");
+    expect(prPass.violations).toEqual([]);
+    expect(prPass.warnings).toEqual([
+      expect.objectContaining({
+        path: "apps/web/src/untouched-drift.ts",
+        scope: "untouched_baseline_drift",
+      }),
+    ]);
+
+    writeRepoFile(repo, "apps/web/src/pr-oversized.ts", makeLines(515));
+    const prFail = checkFileSizeRatchet({
+      rootDir: repo,
+      baselinePath,
+      base: originResolved ?? undefined,
+    });
+    expect(prFail.ok).toBe(false);
+    expect(prFail.violations).toEqual([
+      expect.objectContaining({
+        path: "apps/web/src/pr-oversized.ts",
+        kind: "new_file_exceeds_limit",
+      }),
+    ]);
+    fs.rmSync(path.join(repo, "apps/web/src/pr-oversized.ts"));
+
+    // 5) Fork setup where origin/main tracks older upstream and oldwinter/main tracks fork main
+    // -> selects closer merge-base oldwinter/main.
+    runIsolatedGit(repo, [
+      "update-ref",
+      "refs/remotes/origin/main",
+      upstreamSha,
+    ]);
+    runIsolatedGit(repo, [
+      "update-ref",
+      "refs/remotes/oldwinter/main",
+      forkMainSha,
+    ]);
+    expect(resolveCiPrBaseRef(repo, { GITHUB_BASE_REF: "main" })).toBe(
+      "oldwinter/main",
+    );
+
+    // 6) Shallow PR merge-commit checkout without remote refs -> resolves HEAD^1.
+    const prSha = runIsolatedGit(repo, ["rev-parse", "HEAD"]).trim();
+    runIsolatedGit(repo, ["checkout", "-q", "--detach", forkMainSha]);
+    runIsolatedGit(repo, ["merge", "--no-ff", "--no-edit", prSha]);
+    runIsolatedGit(repo, ["update-ref", "-d", "refs/remotes/origin/main"]);
+    runIsolatedGit(repo, ["update-ref", "-d", "refs/remotes/oldwinter/main"]);
+    runIsolatedGit(repo, ["branch", "-D", "main"]);
+    expect(resolveCiPrBaseRef(repo, { GITHUB_BASE_REF: "main" })).toBe(
+      "HEAD^1",
+    );
+    const mergePass = checkFileSizeRatchet({
+      rootDir: repo,
+      baselinePath,
+      base: "HEAD^1",
+    });
+    expect(mergePass.ok).toBe(true);
+    expect(mergePass.violations).toEqual([]);
+    expect(mergePass.warnings).toHaveLength(1);
+  });
 });
 
 describe("live repository G1 file-size ratchet self-check", () => {
   it("passes with zero violations against the live repository and committed baseline", () => {
+    const ciBaseRef = resolveCiPrBaseRef(DEFAULT_REPO_ROOT);
     const result = checkFileSizeRatchet({
       rootDir: DEFAULT_REPO_ROOT,
       baselinePath: DEFAULT_BASELINE_PATH,
+      ...(ciBaseRef ? { base: ciBaseRef } : {}),
     });
     expect(result.violations).toEqual([]);
     expect(result.ok).toBe(true);
+    expect(result.scopeMode).toBe(ciBaseRef ? "pr-touched" : "all");
+    if (!ciBaseRef) {
+      expect(result.warnings).toEqual([]);
+    }
     expect(result.newFileMaxLines).toBe(500);
     expect(result.scannedCount).toBeGreaterThan(1000);
     expect(result.baselineCount).toBeGreaterThan(0);
@@ -1470,11 +1598,14 @@ describe("live repository G1 file-size ratchet self-check", () => {
       expect(count, filePath).toBeGreaterThan(parsed.newFileMaxLines);
     }
 
-    const cli = spawnSync(process.execPath, [CLI_PATH], {
+    const cliArgs = ciBaseRef
+      ? [CLI_PATH, "--check", "--base", ciBaseRef]
+      : [CLI_PATH];
+    const cli = spawnSync(process.execPath, cliArgs, {
       cwd: DEFAULT_REPO_ROOT,
       encoding: "utf8",
     });
-    expect(cli.status).toBe(0);
+    expect(cli.status, cli.stderr).toBe(0);
     expect(cli.stdout).toContain("file-size-ratchet: PASS");
     expect(cli.stderr).toBe("");
   });

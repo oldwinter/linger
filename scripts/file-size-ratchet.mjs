@@ -724,6 +724,112 @@ export function resolveTouchedFiles(
   };
 }
 
+/**
+ * Resolves the pull-request base ref when running inside a GitHub Actions
+ * pull_request context (`GITHUB_BASE_REF` set). Returns `null` outside PR CI
+ * (local runs, `push: main`, `schedule`, `merge_group`, `workflow_dispatch`)
+ * or when no PR base ref can be resolved (failing closed into strict full-repo
+ * checking).
+ */
+export function resolveCiPrBaseRef(
+  rootDir = DEFAULT_REPO_ROOT,
+  env = process.env,
+  { gitExec = null } = {},
+) {
+  const rawBaseRef = String(env?.GITHUB_BASE_REF ?? "").trim();
+  if (!rawBaseRef) return null;
+  const branch = rawBaseRef.replace(/^refs\/heads\//, "").trim();
+  if (!branch || branch.startsWith("-")) {
+    throw new Error(
+      `Invalid GITHUB_BASE_REF value: ${JSON.stringify(rawBaseRef)}`,
+    );
+  }
+
+  const runGit =
+    gitExec ??
+    ((args) =>
+      execFileSync("git", [...GIT_BASE_ARGS, ...args], {
+        cwd: rootDir,
+        encoding: "utf8",
+        env: buildIsolatedGitEnv(env),
+        stdio: ["ignore", "pipe", "pipe"],
+        maxBuffer: 8 * 1024 * 1024,
+      }));
+
+  const resolveMergeBase = (ref) => {
+    try {
+      const baseSha = runGit([
+        "rev-parse",
+        "--verify",
+        `${ref}^{commit}`,
+      ]).trim();
+      if (!baseSha) return null;
+      const mergeBase = runGit([
+        "merge-base",
+        `${baseSha}^{commit}`,
+        "HEAD^{commit}",
+      ]).trim();
+      return mergeBase || null;
+    } catch {
+      return null;
+    }
+  };
+
+  const isStrictDescendant = (ancestorSha, descendantSha) => {
+    if (!ancestorSha || !descendantSha || ancestorSha === descendantSha) {
+      return false;
+    }
+    try {
+      runGit(["merge-base", "--is-ancestor", ancestorSha, descendantSha]);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  // Probe standard CI & fork remote refs. When both origin/<branch> and
+  // oldwinter/<branch> exist (e.g. a fork checkout where origin tracks
+  // upstream), prefer whichever merge-base is strictly closer to HEAD,
+  // keeping origin/<branch> on ties.
+  const remoteCandidates = [
+    `origin/${branch}`,
+    `oldwinter/${branch}`,
+    `refs/remotes/origin/${branch}`,
+    `refs/remotes/oldwinter/${branch}`,
+  ];
+  let bestRemote = null;
+  for (const candidate of remoteCandidates) {
+    const mergeBase = resolveMergeBase(candidate);
+    if (!mergeBase) continue;
+    if (!bestRemote || isStrictDescendant(bestRemote.mergeBase, mergeBase)) {
+      bestRemote = { ref: candidate, mergeBase };
+    }
+  }
+  if (bestRemote) return bestRemote.ref;
+
+  // Fallback for shallow pull_request merge-commit checkouts (refs/pull/<n>/merge)
+  // where remote tracking refs were not fetched: HEAD^1 is the target base branch.
+  try {
+    const secondParent = runGit([
+      "rev-parse",
+      "--verify",
+      "HEAD^2^{commit}",
+    ]).trim();
+    if (secondParent && resolveMergeBase("HEAD^1")) {
+      return "HEAD^1";
+    }
+  } catch {
+    // HEAD is not a merge commit; continue to local branch fallback.
+  }
+
+  // Fallback for local/temporary git repositories with no configured remotes.
+  if (resolveMergeBase(`refs/heads/${branch}`)) {
+    return `refs/heads/${branch}`;
+  }
+
+  return null;
+}
+
 export function partitionViolationsByTouched(violations, touchedFiles) {
   if (!touchedFiles) {
     return {

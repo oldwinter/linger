@@ -12,6 +12,7 @@ import {
   buildIsolatedGitEnv,
   compareCodepoint,
   formatBaselineJson as formatFileSizeBaseline,
+  resolveCiPrBaseRef,
 } from "../file-size-ratchet.mjs";
 import {
   DEFAULT_BASELINE_PATH as CODE_HEALTH_BASELINE_PATH,
@@ -1329,31 +1330,44 @@ describe("unified run-ratchets.mjs orchestrator & live repository checks", () =>
     const healthBaseline = loadCodeHealthBaseline(CODE_HEALTH_BASELINE_PATH);
     expect(Object.keys(healthBaseline.metrics)).toEqual([...METRIC_NAMES]);
 
-    // Real CLI spawn against the live repository using portable HEAD..HEAD
-    // (works in CI with origin/*, local forks with oldwinter/*, and shallow clones).
-    const cli = spawnSync(
-      process.execPath,
-      [
-        RUN_RATCHETS_CLI,
-        "--check",
-        "--base",
-        "HEAD",
-        "--head",
-        "HEAD",
-        "--json",
-      ],
-      {
-        cwd: DEFAULT_REPO_ROOT,
-        encoding: "utf8",
-      },
-    );
+    // Real CLI spawn against the live repository:
+    // - In GitHub Actions pull_request context (GITHUB_BASE_REF set), run PR-touched
+    //   scoping against the resolved CI base ref so untouched main drift warns without
+    //   causing false-red PR CI while PR-touched violations still fail.
+    // - Outside PR CI (local runs, push: main, schedule), enforce strict full-repo
+    //   baselines (--strict-all) while exercising all 6 checks through the CLI.
+    const ciBaseRef = resolveCiPrBaseRef(DEFAULT_REPO_ROOT);
+    const cliArgs = ciBaseRef
+      ? [RUN_RATCHETS_CLI, "--check", "--base", ciBaseRef, "--json"]
+      : [
+          RUN_RATCHETS_CLI,
+          "--check",
+          "--base",
+          "HEAD",
+          "--head",
+          "HEAD",
+          "--strict-all",
+          "--json",
+        ];
+    const cli = spawnSync(process.execPath, cliArgs, {
+      cwd: DEFAULT_REPO_ROOT,
+      encoding: "utf8",
+    });
     expect(cli.status, cli.stderr).toBe(0);
     const parsed = JSON.parse(cli.stdout) as {
       ok: boolean;
+      scopeMode: string;
+      strictAll: boolean;
       failedChecks: string[];
+      warnings: unknown[];
       checks: Array<{ id: string; ok: boolean }>;
     };
     expect(parsed.ok).toBe(true);
+    expect(parsed.scopeMode).toBe(ciBaseRef ? "pr-touched" : "all");
+    expect(parsed.strictAll).toBe(!ciBaseRef);
+    if (!ciBaseRef) {
+      expect(parsed.warnings).toEqual([]);
+    }
     expect(parsed.failedChecks).toEqual([]);
     expect(parsed.checks.map((c) => c.id)).toEqual([
       "file-size-ratchet",
