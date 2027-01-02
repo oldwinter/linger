@@ -287,6 +287,44 @@ describe("Package C: Long user prompt auto-fold", () => {
     expect(toggle).toHaveTextContent("Show more");
   });
 
+  it("keeps plain Group Room own messages unfolded while still folding @Agent prompts", async () => {
+    const plainGroupMsg = makeMessage({
+      author: HUMAN,
+      id: "msg-group-plain-long",
+      raw_message: LONG_PROMPT,
+    });
+    const plainGroupView = renderMessageRow(plainGroupMsg, {
+      directAgentPeer: undefined,
+    });
+    expect(
+      plainGroupView.container.querySelector(
+        '[data-prompt-fold-toggle="true"]',
+      ),
+    ).toBeNull();
+    expect(plainGroupView.container.querySelector("[data-clamped]")).toBeNull();
+    plainGroupView.unmount();
+
+    const mentionedGroupMsg = makeMessage({
+      author: HUMAN,
+      id: "msg-group-agent-long",
+      raw_message: `@Nova ${LONG_PROMPT}`,
+      segments: [
+        {
+          content: "@Nova",
+          target: AGENT.id,
+          target_type: "agent",
+          type: "reference",
+        },
+        { content: ` ${LONG_PROMPT}`, type: "text" },
+      ],
+    });
+    renderMessageRow(mentionedGroupMsg, { directAgentPeer: undefined });
+    const toggle = await screen.findByRole("button", {
+      name: "Expand full message",
+    });
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+  });
+
   it("renders Chinese Show more / Show less labels when zh-CN locale is active", async () => {
     await setLanguage("zh-CN");
     render(

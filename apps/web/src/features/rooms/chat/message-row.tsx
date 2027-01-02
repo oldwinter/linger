@@ -1249,10 +1249,13 @@ function ConversationMessageRow({
                         .join("\u0001")
                     : ""
                 }\u0000${mentionKey}`;
-                const promptPlainText =
-                  isOwn && message.author.kind === "human"
-                    ? run.blocks.map((block) => block.body).join("\n")
-                    : "";
+                const foldableUserPrompt =
+                  isOwn &&
+                  message.author.kind === "human" &&
+                  Boolean(targetBot);
+                const promptPlainText = foldableUserPrompt
+                  ? run.blocks.map((block) => block.body).join("\n")
+                  : "";
                 return (
                   <Fragment key={`run:${index}`}>
                     <MessageBubble
@@ -1270,7 +1273,7 @@ function ConversationMessageRow({
                       onContextMenu={handleMessageContextMenu}
                       style={botBubble?.style}
                     >
-                      {isOwn && message.author.kind === "human" ? (
+                      {foldableUserPrompt ? (
                         <CollapsibleUserPrompt plainText={promptPlainText}>
                           {run.blocks.map(renderText)}
                         </CollapsibleUserPrompt>

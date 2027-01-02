@@ -53,6 +53,7 @@ beforeAll(async () => {
     import("../decision-card"),
     import("../decision-runtime-permission-view"),
     import("../decision-cli-action-view"),
+    import("./approval-keyboard-shortcuts"),
   ]);
 });
 
@@ -192,8 +193,29 @@ function passDockCooldown() {
   });
 }
 
+async function flushLazyShortcuts() {
+  for (let i = 0; i < 4; i += 1) {
+    await act(async () => {
+      await Promise.resolve();
+    });
+  }
+}
+
+function stubPointerMedia(coarse: boolean) {
+  vi.stubGlobal(
+    "matchMedia",
+    vi.fn((query: string) => ({
+      addEventListener: vi.fn(),
+      matches: coarse ? query === "(hover: none), (pointer: coarse)" : false,
+      media: query,
+      removeEventListener: vi.fn(),
+    })),
+  );
+}
+
 afterEach(() => {
   vi.useRealTimers();
+  vi.unstubAllGlobals();
   resetLanguageForTest();
   resetApprovalUxStoreForTest();
 });
@@ -622,8 +644,9 @@ describe("DockedApprovalCard scoped keyboard shortcuts, state reset & i18n", () 
     expect(screen.getByTestId("dock-inactive")).toBeInTheDocument();
   });
 
-  it("resets detailsOpen cleanly across consecutive approvals via decisionKey and gates Enter hint on keyboardEligible", () => {
+  it("resets detailsOpen cleanly across consecutive approvals via decisionKey and gates Enter hint on keyboardEligible", async () => {
     vi.useFakeTimers();
+    stubPointerMedia(false);
     const scopeKey = makeApprovalUxScopeKey(TENANT_ID, ROOM_ID);
     const firstMsg = makeApprovalMessage(
       "msg-1",
@@ -657,6 +680,7 @@ describe("DockedApprovalCard scoped keyboard shortcuts, state reset & i18n", () 
       });
       registerMockInlineCard(scopeKey, { decisionId: "dec-1", version: 1 });
     });
+    await flushLazyShortcuts();
     passDockCooldown();
 
     // Enter hint appears when keyboardEligible and ready.
@@ -688,6 +712,7 @@ describe("DockedApprovalCard scoped keyboard shortcuts, state reset & i18n", () 
   it("renders zh-CN copy and preserves complete EN + zh-CN parity in approvalUxMessages", async () => {
     await setLanguage("zh-CN");
     vi.useFakeTimers();
+    stubPointerMedia(false);
     const scopeKey = makeApprovalUxScopeKey(TENANT_ID, ROOM_ID);
     const msg = makeApprovalMessage("msg-1", makeApprovalCard());
     const { container } = render(
@@ -711,6 +736,7 @@ describe("DockedApprovalCard scoped keyboard shortcuts, state reset & i18n", () 
         version: 1,
       });
     });
+    await flushLazyShortcuts();
     passDockCooldown();
 
     const shortcutBar = container.querySelector(
@@ -844,8 +870,9 @@ describe("DockedApprovalCard inline visibility, shortcut gating & room scope", (
     ).toBeNull();
   });
 
-  it("hides the shortcut bar without keyboard eligibility or on touch pointers", () => {
+  it("hides the shortcut bar without keyboard eligibility or on touch pointers and shows it on fine pointers", () => {
     vi.useFakeTimers();
+    stubPointerMedia(false);
     const scopeKey = makeApprovalUxScopeKey(TENANT_ID, ROOM_ID);
     const msg = makeApprovalMessage("msg-1", makeApprovalCard());
     act(() => {
@@ -867,15 +894,21 @@ describe("DockedApprovalCard inline visibility, shortcut gating & room scope", (
     ).toBeNull();
     ineligible.unmount();
 
-    vi.stubGlobal(
-      "matchMedia",
-      vi.fn((query: string) => ({
-        addEventListener: vi.fn(),
-        matches: query === "(hover: none), (pointer: coarse)",
-        media: query,
-        removeEventListener: vi.fn(),
-      })),
+    const fine = render(
+      <DockedApprovalCard
+        card={msg.card as DecisionMessageCard}
+        keyboardEligible
+        onDismiss={vi.fn()}
+        registeredCard={null}
+        scopeKey={scopeKey}
+      />,
     );
+    expect(
+      fine.container.querySelector('[data-docked-approval-shortcuts="true"]'),
+    ).not.toBeNull();
+    fine.unmount();
+
+    stubPointerMedia(true);
     const touch = render(
       <DockedApprovalCard
         card={msg.card as DecisionMessageCard}
@@ -890,7 +923,7 @@ describe("DockedApprovalCard inline visibility, shortcut gating & room scope", (
     ).toBeNull();
   });
 
-  it("forwards Enter from a docked card only to the keyboard host of the same room", () => {
+  it("forwards Enter from a docked card only to the keyboard host of the same room", async () => {
     const scopeA = makeApprovalUxScopeKey(TENANT_ID, "room-a");
     const scopeB = makeApprovalUxScopeKey(TENANT_ID, "room-b");
     const approveA = vi.fn();
@@ -926,6 +959,7 @@ describe("DockedApprovalCard inline visibility, shortcut gating & room scope", (
       registerMockInlineCard(scopeA, { approveSpy: approveA });
       registerMockInlineCard(scopeB, { approveSpy: approveB });
     });
+    await flushLazyShortcuts();
 
     const dockB = screen.getByTestId("dock-b");
     dockB.focus();

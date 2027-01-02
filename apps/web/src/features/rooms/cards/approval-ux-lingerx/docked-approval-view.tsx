@@ -84,8 +84,13 @@ function isInteractiveControl(element: Element | null): boolean {
 }
 
 function prefersFinePointer(): boolean {
-  if (typeof window === "undefined" || !window.matchMedia) return true;
-  return !window.matchMedia("(hover: none), (pointer: coarse)").matches;
+  if (
+    typeof window === "undefined" ||
+    typeof window.matchMedia !== "function"
+  ) {
+    return true;
+  }
+  return !window.matchMedia("(hover: none), (pointer: coarse)")?.matches;
 }
 
 const primaryButtonClass =
