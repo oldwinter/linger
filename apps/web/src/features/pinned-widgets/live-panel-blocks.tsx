@@ -149,7 +149,9 @@ export function LivePanelBlockView({
         "rounded-xl border border-border/45 bg-app-surface-soft/55",
         compact ? "p-2.5" : "p-3.5",
       )}
-      data-block-kind={block.kind}
+      data-block-kind={
+        typeof block.kind === "string" ? block.kind : "markdown_note"
+      }
       data-testid={`live-panel-block-${block.id}`}
     >
       <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
@@ -770,8 +772,14 @@ function ChartBlockBody({
     useState<LivePanelChartType | null>(null);
   const [selectedCategory, setSelectedCategory] = useState<string>("all");
 
-  const activeType: LivePanelChartType =
-    localChartType ?? block.chart_type ?? "line";
+  const blockChartType: LivePanelChartType =
+    block.chart_type === "line" ||
+    block.chart_type === "bar" ||
+    block.chart_type === "area" ||
+    block.chart_type === "table"
+      ? block.chart_type
+      : "line";
+  const activeType: LivePanelChartType = localChartType ?? blockChartType;
   const allPoints = filterObjects<LivePanelChartPoint>(block.points);
   const categories = Array.from(
     new Set(
@@ -1126,6 +1134,16 @@ function ActionBarBlockBody({
   const [prompt, setPrompt] = useState("");
 
   const actions = filterObjects<LivePanelAction>(block.actions);
+  const pendingApprovalAction = pendingApproval
+    ? actions.find((a) => a.id === pendingApproval.actionId)
+    : undefined;
+  const approvalTargetSummary = pendingApproval
+    ? safeText(pendingApproval.preview?.target_summary).trim() ||
+      safeText(pendingApprovalAction?.label).trim()
+    : "";
+  const approvalPayloadPreview = pendingApproval
+    ? safeText(pendingApproval.preview?.payload_preview).trim()
+    : "";
 
   function handleSaveAction() {
     const trimmedLabel = label.trim();
@@ -1250,30 +1268,36 @@ function ActionBarBlockBody({
             <span>{t(m.approvalGuardrailTitle)}</span>
           </div>
           <p className="text-[11px] opacity-90">{t(m.approvalGuardrailHint)}</p>
-          <div className="space-y-1 rounded-lg bg-background/80 p-2 text-[11px] text-foreground">
-            <div>
-              <span className="font-medium">{t(m.approvalTargetLabel)}: </span>
-              <span>{pendingApproval.preview.target_summary}</span>
+          {approvalTargetSummary || approvalPayloadPreview ? (
+            <div
+              className="space-y-1 rounded-lg bg-background/80 p-2 text-[11px] text-foreground"
+              data-testid={`live-panel-approval-preview-${pendingApproval.actionId}`}
+            >
+              {approvalTargetSummary ? (
+                <div>
+                  <span className="font-medium">
+                    {t(m.approvalTargetLabel)}:{" "}
+                  </span>
+                  <span>{approvalTargetSummary}</span>
+                </div>
+              ) : null}
+              {approvalPayloadPreview ? (
+                <div className="[overflow-wrap:anywhere]">
+                  <span className="font-medium">
+                    {t(m.approvalPreviewLabel)}:{" "}
+                  </span>
+                  <span>{approvalPayloadPreview}</span>
+                </div>
+              ) : null}
             </div>
-            {pendingApproval.preview.payload_preview ? (
-              <div className="[overflow-wrap:anywhere]">
-                <span className="font-medium">
-                  {t(m.approvalPreviewLabel)}:{" "}
-                </span>
-                <span>{pendingApproval.preview.payload_preview}</span>
-              </div>
-            ) : null}
-          </div>
+          ) : null}
           <div className="flex flex-wrap items-center gap-2">
             <Button
               data-voice-risk="confirm"
               disabled={actionBusyId === pendingApproval.actionId}
               onClick={() => {
-                const targetAction = actions.find(
-                  (a) => a.id === pendingApproval.actionId,
-                );
-                if (targetAction && onRunAction) {
-                  void onRunAction(block.id, targetAction, true);
+                if (pendingApprovalAction && onRunAction) {
+                  void onRunAction(block.id, pendingApprovalAction, true);
                 }
               }}
               size="compact"
@@ -1295,12 +1319,12 @@ function ActionBarBlockBody({
         </div>
       ) : null}
 
-      {actionStatusMessage ? (
+      {safeText(actionStatusMessage) ? (
         <p
           className="rounded-lg border border-border bg-card px-2.5 py-1.5 text-[11px] text-foreground"
           role="status"
         >
-          {actionStatusMessage}
+          {safeText(actionStatusMessage)}
         </p>
       ) : null}
 

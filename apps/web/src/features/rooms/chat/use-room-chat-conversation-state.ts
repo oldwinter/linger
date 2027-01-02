@@ -16,6 +16,7 @@ import type { AgentMemoryActivityEvent } from "./activity-group/activity-group-m
 
 import { useDesktopComputer } from "../../local-computer/desktop-computer";
 import { useT } from "@/i18n/use-translation";
+import { isPlainRecord } from "@/lib/payload-records";
 import { readRoomComposerDraft } from "../room-drafts";
 import {
   anotherMeQueryOptions,
@@ -806,12 +807,23 @@ export function useRoomComposerOptions(
       if (member.actor.kind === "agent") roomAgentIds.add(member.actor.id);
     }
     const skillOptions: MessageSkillOption[] = [];
-    const manifestsByIdentity = new Map(
-      skillManifests.map((manifest) => [
-        `${manifest.skill_id}\u0000${manifest.manifest_version}`,
-        manifest,
-      ]),
-    );
+    const manifestsByIdentity = new Map<string, TeamHubSkillManifest>();
+    for (const manifest of Array.isArray(skillManifests)
+      ? skillManifests
+      : []) {
+      if (
+        !isPlainRecord(manifest) ||
+        typeof manifest.skill_id !== "string" ||
+        !manifest.skill_id
+      ) {
+        continue;
+      }
+      const version =
+        typeof manifest.manifest_version === "string"
+          ? manifest.manifest_version
+          : "";
+      manifestsByIdentity.set(`${manifest.skill_id}\u0000${version}`, manifest);
+    }
     const computersById = new Map(
       localComputers.map((computer) => [computer.computer_id, computer]),
     );
@@ -831,7 +843,11 @@ export function useRoomComposerOptions(
         seenNames.add(skill.name.toLocaleLowerCase());
         skillOptions.push({
           agent: agent.actor,
-          description: skill.description ?? manifest?.description,
+          description:
+            skill.description ??
+            (typeof manifest?.description === "string"
+              ? manifest.description
+              : undefined),
           manifestVersion: skill.manifest_version,
           name: skill.name,
           skillId: skill.skill_id,

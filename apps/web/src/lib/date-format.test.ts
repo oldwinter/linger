@@ -265,4 +265,26 @@ describe("date-format", () => {
     expect(formatDateTime("0")).toBe("");
     expect(formatDateTime("2026-02-30T01:02:03Z")).toBe("");
   });
+
+  it("never throws TypeError on objects with broken primitive coercion like { toString: null } (#3688)", () => {
+    const now = Date.parse("2026-12-26T08:30:00.000Z");
+    const brokenInputs: unknown[] = [
+      { toString: null },
+      { valueOf: null, toString: null },
+      Object.create(null),
+      {},
+      [1],
+      Symbol("bad"),
+    ];
+
+    for (const input of brokenInputs) {
+      expect(() => parseValidTimestamp(input as never)).not.toThrow();
+      expect(parseValidTimestamp(input as never)).toBeNull();
+      expect(formatDateTime(input as never)).toBe("");
+      expect(formatShortTime(input as never)).toBe("");
+      expect(formatAdaptiveTimestamp(input as never, { now })).toBe("");
+      expect(formatUpdatedAt(input as never, now)).toBe("—");
+      expect(dayKey(input as never)).toBe("");
+    }
+  });
 });

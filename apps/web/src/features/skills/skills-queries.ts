@@ -6,7 +6,6 @@ import {
 import { useMemo } from "react";
 
 import type { MessageSkillOption } from "@/features/rooms/chat/message-composer-references";
-import { loadAllManifestPages } from "@/features/rooms/members/manifest-pages";
 import { skillBindingsKey } from "@/features/rooms/members/agent-can-do";
 import { tenantAgentsQueryKey } from "@/features/rooms/room-queries";
 import {
@@ -34,28 +33,17 @@ import {
   isLocalSkillRuntime,
   type LocalSkillRuntimeType,
 } from "./skill-frontmatter";
+import {
+  normalizeSkillManifests,
+  skillManifestsQueryKey,
+  skillManifestsQueryOptions,
+} from "./skill-manifests-query";
 
-export function skillManifestsQueryKey(tenantId: string) {
-  return ["teamhub", tenantId, "skill-manifests"] as const;
-}
-
-export function skillManifestsQueryOptions(
-  client: TeamHubClient,
-  tenantId: string,
-) {
-  return queryOptions({
-    queryKey: skillManifestsQueryKey(tenantId),
-    queryFn: () =>
-      loadAllManifestPages((page) =>
-        teamHubData(
-          client.api.GET("/v0/tenants/{tenantId}/skill-manifests", {
-            params: { path: { tenantId }, query: page },
-          }),
-        ),
-      ),
-    staleTime: 60_000,
-  });
-}
+export {
+  normalizeSkillManifests,
+  skillManifestsQueryKey,
+  skillManifestsQueryOptions,
+};
 
 export function skillManifestContentQueryKey(
   tenantId: string,

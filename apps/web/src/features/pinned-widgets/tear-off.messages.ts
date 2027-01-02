@@ -36,7 +36,10 @@ export const tearOffMessages = defineMessages("tearOff", {
 
 /** Formats a briefing target duration consistently in minutes/seconds across Tear-Off and Library. */
 export function formatBriefingDuration(seconds: number, t: Translate): string {
-  const safeSeconds = Math.max(0, Math.round(seconds));
+  const safeSeconds =
+    typeof seconds === "number" && Number.isFinite(seconds)
+      ? Math.max(0, Math.round(seconds))
+      : 0;
   if (safeSeconds >= 60 && safeSeconds % 60 === 0) {
     return t(tearOffMessages.minutes, { minutes: safeSeconds / 60 });
   }

@@ -13,7 +13,7 @@ import {
   useRoomMessagePresentations,
 } from "./room-message-presentations";
 import { useRoomMessageWindowTrim } from "./room-message-window";
-import { replaceLoadedRoomMessage } from "./room-projection";
+import { replaceLoadedRoomMessage } from "./room-message-cache";
 import { useFocusComposerOnEntry } from "./use-focus-composer-on-entry";
 import { createLocalMessageId } from "./use-room-message-delivery";
 import { usePrefetchPanelAfterPaint } from "./use-prefetch-panel-after-paint";

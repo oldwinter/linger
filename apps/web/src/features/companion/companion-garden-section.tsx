@@ -159,10 +159,12 @@ export function CompanionGardenSection({
   >(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [copyError, setCopyError] = useState<string | null>(null);
-  const [domainDrafts, setDomainDrafts] = useState<Record<string, string>>({});
+  const [domainDrafts, setDomainDrafts] = useState<ReadonlyMap<string, string>>(
+    () => new Map(),
+  );
   const [domainResponses, setDomainResponses] = useState<
-    Record<string, CompanionGardenCustomDomainResponse>
-  >({});
+    ReadonlyMap<string, CompanionGardenCustomDomainResponse>
+  >(() => new Map());
   const copyTimerRef = useRef<number | undefined>(undefined);
   const publishInFlightRef = useRef(false);
   const unpublishInFlightRef = useRef(false);
@@ -265,7 +267,11 @@ export function CompanionGardenSection({
       if (!response || typeof response.slug !== "string" || !response.slug) {
         return;
       }
-      setDomainResponses((prev) => ({ ...prev, [response.slug]: response }));
+      setDomainResponses((prev) => {
+        const next = new Map(prev);
+        next.set(response.slug, response);
+        return next;
+      });
       void invalidateCompanionQueries(queryClient, tenantId);
     },
     onSettled: () => {
@@ -407,8 +413,8 @@ export function CompanionGardenSection({
                 garden.custom_domain_status,
               );
               const domainInput =
-                domainDrafts[garden.slug] ?? garden.custom_domain ?? "";
-              const domainInfo = domainResponses[garden.slug];
+                domainDrafts.get(garden.slug) ?? garden.custom_domain ?? "";
+              const domainInfo = domainResponses.get(garden.slug);
               const activeDomain =
                 (typeof domainInfo?.domain === "string"
                   ? domainInfo.domain
@@ -592,10 +598,12 @@ export function CompanionGardenSection({
                           label={t(m.gardenCustomDomainLabel)}
                           onChange={(event) => {
                             customDomainMutation.reset();
-                            setDomainDrafts((prev) => ({
-                              ...prev,
-                              [garden.slug]: event.target.value,
-                            }));
+                            const nextValue = event.target.value;
+                            setDomainDrafts((prev) => {
+                              const next = new Map(prev);
+                              next.set(garden.slug, nextValue);
+                              return next;
+                            });
                           }}
                           placeholder={t(m.gardenCustomDomainPlaceholder)}
                           type="text"

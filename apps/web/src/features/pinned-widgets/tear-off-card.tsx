@@ -21,6 +21,11 @@ import type { TeamHubRoomListItem } from "@/features/teamhub/teamhub-types";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
+import { safeString } from "@/lib/payload-records";
+import {
+  normalizeBriefing,
+  normalizePinnedBriefingResponse,
+} from "./pinned-widget-normalize";
 import {
   createPinnedWidget,
   deletePinnedWidget,
@@ -47,7 +52,7 @@ type Rooms = TeamHubRoomListItem[];
 type Outline = components["schemas"]["PinnedBriefingResponse"];
 type Card = PinnedWidget & { summary_json: { briefing: Briefing } };
 
-function renderBriefing(
+async function renderBriefing(
   client: TeamHubClient,
   card: PinnedWidget,
   body: Omit<
@@ -56,14 +61,16 @@ function renderBriefing(
   >,
   signal: AbortSignal,
 ) {
-  return teamHubData(
-    client.api.POST(
-      "/v0/tenants/{tenantId}/pinned-widgets/{widgetId}/briefing",
-      {
-        params: { path: { tenantId: card.tenant_id, widgetId: card.id } },
-        body: { expected_updated_at: card.updated_at, ...body },
-        signal,
-      },
+  return normalizePinnedBriefingResponse(
+    await teamHubData(
+      client.api.POST(
+        "/v0/tenants/{tenantId}/pinned-widgets/{widgetId}/briefing",
+        {
+          params: { path: { tenantId: card.tenant_id, widgetId: card.id } },
+          body: { expected_updated_at: card.updated_at, ...body },
+          signal,
+        },
+      ),
     ),
   );
 }
@@ -356,8 +363,17 @@ function Editor({ card, rooms }: { card: Card; rooms: Rooms }) {
       mountedRef.current = false;
     };
   }, []);
-  const settings = draft?.settings ?? card.summary_json.briefing;
-  const title = draft?.title ?? card.title;
+  const baseBriefing = useMemo<Briefing>(
+    () =>
+      normalizeBriefing(card.summary_json?.briefing) ?? {
+        days: 1,
+        room_ids: [],
+        seconds: 60,
+      },
+    [card.summary_json?.briefing],
+  );
+  const settings = draft?.settings ?? baseBriefing;
+  const title = draft?.title ?? safeString(card.title);
   const stale = draft && draft.version !== card.updated_at;
   const valid = !!title.trim() && settings.room_ids.length > 0;
   const { days, seconds, room_ids: ids } = settings;

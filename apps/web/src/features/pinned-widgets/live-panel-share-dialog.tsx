@@ -30,6 +30,7 @@ import {
   isRejectedUrlInput,
   sanitizeCompanionPublicUrl,
 } from "@/lib/garden-payload-guards";
+import { safeString } from "@/lib/payload-records";
 
 import {
   LIVE_PANEL_DANGER_ALERT_CLASS,
@@ -86,9 +87,9 @@ function LivePanelShareDialogContent({
   const revokeSeqRef = useRef(0);
   const copyTimerRef = useRef<number | null>(null);
 
-  const [title, setTitle] = useState(widget.title);
-  const [description, setDescription] = useState(
-    widget.panel_spec?.subtitle ?? "",
+  const [title, setTitle] = useState(() => safeString(widget.title));
+  const [description, setDescription] = useState(() =>
+    safeString(widget.panel_spec?.subtitle),
   );
   const [allowTeamLiveRefresh, setAllowTeamLiveRefresh] = useState(true);
   const [publishToCompanion, setPublishToCompanion] = useState(false);
@@ -146,7 +147,7 @@ function LivePanelShareDialogContent({
         targetTenantId,
         targetWidgetId,
         {
-          title: title.trim() || widget.title,
+          title: title.trim() || safeString(widget.title),
           description: description.trim() || undefined,
           allow_team_live_refresh: allowTeamLiveRefresh,
           publish_to_companion:
