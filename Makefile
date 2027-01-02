@@ -4,7 +4,7 @@
 .PHONY: check-computer check-computer-go check-computer-go-lint-race check-computer-go-unit check-computer-release check-node-services check-node-services-static check-node-services-tests check-node-services-postgres check-voice-runtime
 .PHONY: check-teamhub check-teamhub-static check-teamhub-test check-teamhub-tooling check-teamhub-integration check-relay check-companion-cloud
 .PHONY: check-teamhub-integration-process check-teamhub-integration-migrations
-.PHONY: check-contracts check-packages check-scripts check-scripts-fast check-windows-console-spawns check-scripts-heavy check-docs check-repository check-repository-gate check-tear
+.PHONY: check-contracts check-packages check-scripts check-scripts-fast check-windows-console-spawns check-scripts-heavy check-docs check-ratchets check-repository check-repository-gate check-tear
 .PHONY: check-web-build check-node-services-build check-build check-voice-runtime-build
 .PHONY: check-release-cache-core check-release-cache
 .PHONY: check-container-web check-container-node-services check-container-other check-containers
@@ -64,7 +64,7 @@ SCRIPT_FAST_PURE_TESTS = $(filter-out $(SCRIPT_FAST_SPAWN_TESTS),$(SCRIPT_FAST_P
 # beside one lane that runs the heavy test suites one after another: their
 # timed tests fail when they share the CPU. BASE reaches the built-in Skill
 # immutability check inside check-teamhub.
-FAST_CHECKS := check-repository check-docs check-contracts check-packages \
+FAST_CHECKS := check-repository check-docs check-ratchets check-contracts check-packages \
 	check-voice-runtime check-teamhub-cli check-chrome-extension check-installer check-desktop \
 	check-teamhub check-teamhub-tooling check-scripts-fast check-windows-console-spawns check-relay check-companion-cloud
 HEAVY_CHECKS := check-web check-node-services check-computer
@@ -318,6 +318,15 @@ check-scripts-heavy:
 check-docs:
 	node scripts/check-doc-links.mjs
 	node scripts/ci/changelog.mjs validate
+
+RATCHETS_BASE = $(if $(filter-out 0000000000000000000000000000000000000000,$(strip $(BASE))),--base '$(BASE)')
+
+check-ratchets:
+	@if [ -f scripts/ratchets/run-ratchets.mjs ]; then \
+		node scripts/ratchets/run-ratchets.mjs --check $(RATCHETS_BASE); \
+	else \
+		node scripts/file-size-ratchet.mjs --check; \
+	fi
 
 check-repository-gate:
 	@test -n "$(strip $(BASE))" || { echo "Usage: make check-repository-gate BASE=<target-ref>" >&2; exit 2; }
